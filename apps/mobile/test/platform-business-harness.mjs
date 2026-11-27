@@ -239,3 +239,14 @@ export async function connectShared(t, f, options) {
   await result.store.listSessions();
   return result;
 }
+
+export async function connectExclusive(t, f, options) {
+  const result = makeStore(f, options);
+  t.after(() => result.store.disconnect());
+  const connected = await result.store.connect({ hostId: f.verifiedBinding.hostId, registrationId: f.registrationId });
+  assert.deepEqual(connected, { ok: true }, result.transport.sockets[0]?.error);
+  assert.equal(result.store.getSnapshot().mode, "exclusive");
+  await result.store.loadCapabilities();
+  await result.store.listSessions();
+  return result;
+}

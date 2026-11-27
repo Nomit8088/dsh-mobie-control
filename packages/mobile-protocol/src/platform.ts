@@ -5,6 +5,7 @@ export const PLATFORM_SCHEMA_VERSION = 1 as const;
 export const PLATFORM_OVERLAY_ENROLL_PATH = '/api/v1/overlay/enroll' as const;
 export const PLATFORM_OVERLAY_NODES_PATH = '/api/v1/overlay/nodes' as const;
 export const PLATFORM_BUSINESS_BINDINGS_PATH = '/api/v1/business-bindings' as const;
+export const PLATFORM_BUSINESS_CONNECT_PATH = '/api/v1/business-connect' as const;
 export interface PlatformBindingSubject extends PlatformSubject {
   platformId: string; platformOrigin: string; deviceKeyFingerprint: string;
 }

@@ -3,6 +3,7 @@ export declare const PLATFORM_SCHEMA_VERSION: 1;
 export declare const PLATFORM_OVERLAY_ENROLL_PATH: "/api/v1/overlay/enroll";
 export declare const PLATFORM_OVERLAY_NODES_PATH: "/api/v1/overlay/nodes";
 export declare const PLATFORM_BUSINESS_BINDINGS_PATH: "/api/v1/business-bindings";
+export declare const PLATFORM_BUSINESS_CONNECT_PATH: "/api/v1/business-connect";
 export interface PlatformBindingSubject extends PlatformSubject {
     platformId: string;
     platformOrigin: string;

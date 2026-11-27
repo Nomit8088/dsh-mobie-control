@@ -23,13 +23,16 @@ import {
   PLATFORM_APP_PUSH_WEBHOOK_TEST_PATH,
   PLATFORM_APP_VERSION_REPORT_PATH,
   PLATFORM_BUSINESS_BINDINGS_PATH,
+  PLATFORM_BUSINESS_CONNECT_PATH,
   PLATFORM_OVERLAY_ENROLL_PATH,
   PLATFORM_OVERLAY_NODES_PATH,
   PLATFORM_PUSH_CAPABILITIES_PATH,
   type BusinessLease,
   type PhoneRegistration,
   type PlatformAppVersionReport,
+  type PlatformBusinessBinding,
   type PlatformInstance,
+  type PlatformInstancePresence,
   type PlatformSigned,
 } from "@dsh-mobile/protocol";
 import type { DeviceCrypto } from "../contracts/crypto.ts";
@@ -57,7 +60,7 @@ export const diagnosticPaths: ReadonlySet<string> = new Set([
   PLATFORM_TRUST_KEYS_PATH, PLATFORM_TRUST_TIME_PATH, PLATFORM_CHALLENGE_PATH,
   PLATFORM_LOGIN_PATH, PLATFORM_REFRESH_PATH, PLATFORM_LOGOUT_PATH, PLATFORM_REGISTER_PHONE_PATH,
   PLATFORM_INSTANCES_PATH, PLATFORM_REGISTRATIONS_PATH, PLATFORM_BUSINESS_LEASES_PATH,
-  PLATFORM_BUSINESS_BINDINGS_PATH, PLATFORM_APP_VERSION_REPORT_PATH, PLATFORM_OVERLAY_ENROLL_PATH, PLATFORM_OVERLAY_NODES_PATH,
+  PLATFORM_BUSINESS_BINDINGS_PATH, PLATFORM_BUSINESS_CONNECT_PATH, PLATFORM_APP_VERSION_REPORT_PATH, PLATFORM_OVERLAY_ENROLL_PATH, PLATFORM_OVERLAY_NODES_PATH,
   PLATFORM_APP_PROFILE_PATH, PLATFORM_APP_PROFILE_NAME_PATH, PLATFORM_APP_PROFILE_PASSWORD_PATH,
   PLATFORM_PUSH_CAPABILITIES_PATH, PLATFORM_APP_PUSH_CHANNEL_PATH, PLATFORM_APP_PUSH_PREFERENCES_PATH, PLATFORM_APP_PUSH_RESOLVE_PATH, PLATFORM_APP_PUSH_STATUS_PATH,
   PLATFORM_APP_PUSH_WEBHOOKS_PATH, PLATFORM_APP_PUSH_WEBHOOK_SAVE_PATH, PLATFORM_APP_PUSH_WEBHOOK_DELETE_PATH, PLATFORM_APP_PUSH_WEBHOOK_TEST_PATH,
@@ -125,6 +128,12 @@ export interface PlatformLogoutOutcome {
 export interface PlatformActivation {
   readonly lease: BusinessLease;
   readonly signedLease: PlatformSigned<"business-lease">;
+}
+
+export interface PlatformBusinessConnectBundle {
+  readonly binding: PlatformBusinessBinding;
+  readonly activation: PlatformActivation;
+  readonly presence: PlatformInstancePresence | null;
 }
 
 /** Why the current account/connection was invalidated (drives a synchronous business teardown). */

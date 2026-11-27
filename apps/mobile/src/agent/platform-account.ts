@@ -49,9 +49,11 @@ import {
   parsePlatformAppVersionReport,
   PLATFORM_APP_VERSION_REPORT_PATH,
   PLATFORM_BUSINESS_BINDINGS_PATH,
+  PLATFORM_BUSINESS_CONNECT_PATH,
   PLATFORM_INSTANCE_PRESENCE_HEADER,
   PLATFORM_INSTANCE_PRESENCE_VERSION,
   parsePlatformBusinessBinding,
+  parsePlatformBusinessConnectResponse,
   parsePlatformComputerDirectory,
   platformBindingIdFromDigest,
   platformBindingIdInput,
@@ -211,6 +213,7 @@ import {
   type PlatformAccountResult,
   type PlatformAccountSuccess,
   type PlatformActivation,
+  type PlatformBusinessConnectBundle,
   type PlatformInvalidation,
   type PlatformInvalidationReason,
   type PlatformLogoutOutcome,
@@ -229,6 +232,7 @@ export type {
   PlatformAccountResult,
   PlatformAccountSuccess,
   PlatformActivation,
+  PlatformBusinessConnectBundle,
   PlatformInvalidation,
   PlatformInvalidationReason,
   PlatformLogoutOutcome,
@@ -385,6 +389,8 @@ export class PlatformAccountClient {
     inFlight: Promise<void> | null;
   } | null = null;
   private futureSchemaBlocked = false;
+  /** Remember when an older Gateway does not implement POST /api/v1/business-connect. */
+  private businessConnectUnsupported = false;
   /**
    * Serializes every account-lifecycle mutation (login / logout / switch / activate / acceptScope) so
    * two of them can never interleave their durable transitions. `refresh` is NOT queued here — it is
@@ -1033,6 +1039,7 @@ export class PlatformAccountClient {
     if (!written.ok) return written;
 
     this.pendingRefresh = null;
+    this.businessConnectUnsupported = false;
     if (switching) {
       // Switch complete: clear the marker. A failure here is recoverable — recovery re-runs an
       // idempotent retirement and keeps the just-persisted login, so it is safe to surface.
@@ -1072,6 +1079,7 @@ export class PlatformAccountClient {
     if (now >= current.absoluteExpiresAt) {
       // Login absolute lifetime reached: must reauthenticate; a refresh may never extend it.
       this.pendingRefresh = null;
+    this.businessConnectUnsupported = false;
       return fail("unauthorized", false);
     }
 
@@ -1136,6 +1144,7 @@ export class PlatformAccountClient {
       if (!currentLogin()) return fail("stale-generation", true);
       const requestStillCurrent = currentRequest();
       this.pendingRefresh = null;
+    this.businessConnectUnsupported = false;
       // A completed credential rotation and profile belong to the active login across task changes.
       this.publishSession(next, profile ?? this.accountProfile);
       return requestStillCurrent ? ok(next) : fail("stale-generation", true);
@@ -1583,7 +1592,19 @@ export class PlatformAccountClient {
     if (!res.ok) return res;
     if (res.value.status !== 200 || res.value.origin !== this.origin) return fail("invalid-response", false);
     const envelope = safeJson(res.value.body);
-    const binding = parsePlatformBusinessBinding(envelope && typeof envelope === "object" && "binding" in envelope ? envelope.binding : null);
+    return this.verifyBindingPayload(
+      envelope && typeof envelope === "object" && "binding" in envelope ? envelope.binding : null,
+      session,
+      input,
+    );
+  }
+
+  private async verifyBindingPayload(
+    rawBinding: unknown,
+    session: PlatformSessionRecord,
+    input: { hostId: string; registrationId: string },
+  ): Promise<PlatformAccountResult<PlatformBusinessBinding>> {
+    const binding = parsePlatformBusinessBinding(rawBinding);
     const trust = this.trust;
     if (!binding || trust === null || binding.platformId !== trust.keyset.issuer || binding.platformOrigin !== this.origin
       || binding.accountId !== session.accountId || binding.hostId !== input.hostId || binding.registrationId !== input.registrationId
@@ -1596,6 +1617,73 @@ export class PlatformAccountClient {
     })))));
     if (binding.bindingId !== expectedBindingId) return fail("invalid-response", false);
     return ok(binding);
+  }
+
+  /**
+   * Batched pre-connect preflight (POST /api/v1/business-connect) that fetches binding, signed lease,
+   * and optional presence in a single proof-gated request. Seamlessly falls back to the legacy
+   * parallel `getBusinessBinding + activate` flow against older Gateways.
+   */
+  prepareBusinessConnect(input: {
+    hostId: string;
+    registrationId: string;
+    signal?: AbortSignal;
+    timeoutMs?: number;
+  }): Promise<PlatformAccountResult<PlatformBusinessConnectBundle>> {
+    return this.withLifecycle(() => this.prepareBusinessConnectInner(input));
+  }
+
+  private async prepareBusinessConnectInner(input: {
+    hostId: string;
+    registrationId: string;
+    signal?: AbortSignal;
+    timeoutMs?: number;
+  }): Promise<PlatformAccountResult<PlatformBusinessConnectBundle>> {
+    const fallback = async (): Promise<PlatformAccountResult<PlatformBusinessConnectBundle>> => {
+      const [binding, activation] = await Promise.all([
+        this.getBusinessBinding({ hostId: input.hostId, registrationId: input.registrationId, signal: input.signal }),
+        this.activateInner(input),
+      ]);
+      if (!binding.ok) return binding;
+      if (!activation.ok) return activation;
+      return ok({ binding: binding.value, activation: activation.value, presence: null });
+    };
+    if (this.businessConnectUnsupported) return fallback();
+
+    const access = await this.ensureAccess();
+    if (!access.ok) return access;
+    const session = access.value;
+    const res = await this.proven({
+      path: PLATFORM_BUSINESS_CONNECT_PATH,
+      method: "POST",
+      body: { hostId: input.hostId, registrationId: input.registrationId },
+      identity: { deviceId: this.deviceId ?? session.deviceId, publicKey: null, hostId: input.hostId, registrationId: input.registrationId },
+      credential: { scheme: "bearer", token: session.accessToken },
+      signal: input.signal,
+      timeoutMs: input.timeoutMs,
+    });
+    if (!res.ok) {
+      const unsupported = res.status === 404 || res.status === 405 || res.status === 501
+        || (res.status === 400 && res.code === "request/invalid");
+      if (unsupported) {
+        this.businessConnectUnsupported = true;
+        return fallback();
+      }
+      return res;
+    }
+    if (res.value.status !== 200 || res.value.origin !== this.origin) return fail("invalid-response", false);
+    const parsed = parsePlatformBusinessConnectResponse(safeJson(res.value.body));
+    if (parsed === null) return fail("invalid-response", false);
+
+    // Verify lease first (also bootstraps/rotates trust keys if needed before binding verification).
+    const activation = await this.verifySignedLeasePayload(parsed.lease, session, input, res.value.generation);
+    if (!activation.ok) return activation;
+    const binding = await this.verifyBindingPayload(parsed.binding, session, input);
+    if (!binding.ok) return binding;
+    if (input.signal?.aborted) return fail("cancelled", true);
+    if (!platformGenerationMatches(res.value.generation, this.generation)
+      || this.session?.loginSessionId !== session.loginSessionId) return fail("stale-generation", true);
+    return ok({ binding: binding.value, activation: activation.value, presence: parsed.presence });
   }
 
   /**
@@ -1621,8 +1709,16 @@ export class PlatformAccountClient {
     });
     if (!res.ok) return res;
     if (res.value.status !== 200) return statusFailure(res.value.status, res.value.body);
+    return this.verifySignedLeasePayload(safeJson(res.value.body), session, input, res.value.generation);
+  }
 
-    const signed = parsePlatformSigned(safeJson(res.value.body));
+  private async verifySignedLeasePayload(
+    rawSigned: unknown,
+    session: PlatformSessionRecord,
+    input: { hostId: string; registrationId: string; signal?: AbortSignal; timeoutMs?: number },
+    generation: PlatformTransportGeneration,
+  ): Promise<PlatformAccountResult<PlatformActivation>> {
+    const signed = parsePlatformSigned(rawSigned);
     if (signed === null || signed.purpose !== "business-lease") return fail("invalid-response", false);
     const lease = parseBusinessLease(signed.payload);
     if (lease === null) return fail("invalid-response", false);
@@ -1652,7 +1748,7 @@ export class PlatformAccountClient {
       const refreshed = await this.bootstrapTrustKeys({ signal: input.signal, timeoutMs: input.timeoutMs });
       if (!refreshed.ok) return refreshed;
       if (input.signal?.aborted) return fail("cancelled", true);
-      if (!platformGenerationMatches(res.value.generation, this.generation)
+      if (!platformGenerationMatches(generation, this.generation)
         || this.session?.loginSessionId !== session.loginSessionId) return fail("stale-generation", true);
       if (refreshed.value.keyset.version > priorVersion) {
         trustState = refreshed.value;
@@ -1676,7 +1772,7 @@ export class PlatformAccountClient {
     }
 
     if (input.signal?.aborted) return fail("cancelled", true);
-    if (!platformGenerationMatches(res.value.generation, this.generation)
+    if (!platformGenerationMatches(generation, this.generation)
       || this.session?.loginSessionId !== session.loginSessionId) return fail("stale-generation", true);
     return ok({ lease, signedLease: signed });
   }
@@ -1937,6 +2033,7 @@ export class PlatformAccountClient {
     // session resurrected in memory.
     this.publishSession(null);
     this.pendingRefresh = null;
+    this.businessConnectUnsupported = false;
     this.scope = null;
     try { await this.onLoginRetired?.(); } catch { return fail("storage", true); }
     if (scope !== null) {

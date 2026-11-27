@@ -397,6 +397,10 @@ major 不等于 `mobile/v2` 时返回 `protocol/version-unsupported` / 4002。�
 | `session/references/list` | `{sessionId,query,quoted}` | 可用状态与宿主文件、目录或会话引用候选。只在固定所有者连接及宿主引用服务可用时协商 |
 | `session/turn-diff/summary` | `{sessionId,seq}` | `TurnDiffSummary` 或 `null`。协商 `session/turn-diff` 后按 `workspace/changes` 原始序号读取工作区相对路径、计数及文件索引 |
 | `session/turn-diff/patch` | `{sessionId,seq,index}` | `TurnDiffPatch` 或 `null`。通过同一事件及文件索引读取宿主差异，可能返回二进制或超限状态 |
+| `workspace/git-diff/summary` | `{sessionId}` | `WorkspaceGitDiffSummary`。协商 `workspace/git-diff` 后读取当前会话工作区累计 Git 变更摘要（已暂存/未暂存/未跟踪）；限独占连接（§5.19） |
+| `workspace/git-diff/patch` | `{sessionId,path}` | `WorkspaceGitDiffPatch`。按工作区相对路径读取单文件累计 unified diff，二进制或超限显式返回对应状态（§5.19） |
+| `workspace/tree` | `{sessionId,path?,cursor?,limit?}` | `WorkspaceTreeResult`。协商 `workspace/tree` 后按目录分页惰性列举工作区只读文件树，自动过滤 `.git` 与符号链接越界；限独占连接（§5.19） |
+| `workspace/file/read` | `{sessionId,path}` | `WorkspaceFileReadResult`。读取工作区内受限大小的纯文本文件供只读预览；拒绝 `.git`、符号链接逃逸、二进制与超限文件（§5.19） |
 | `skill/list` | `{sessionId}` 或 `{draft:true,workspaceId?}` | `{skills,truncated?}`；新草稿无 Agent，不提供命令冲突判断 |
 
 `ModelSelection = {provider,model,reasoningEffort?}`。模型、预设或含它们的混合补丁要求空闲，仅 permission 的更新可在运行中经宿主官方 `/permission` 修改并读回。DSH 0.2.2-rc.4 的 `selectModel` 另在后台保存新会话的宿主默认模型与思考强度，Bridge 依据会话投影读回当前会话的选择值。托管共享会话仅允许当前会话所有者更改设置及执行已列出的宿主命令，写入记录原 `operationId` 并接受结算核验。独享沿用固定 owner 授权。独立连接继续检查 operator。完整类型见[方法映射](../../packages/mobile-protocol/src/methods.ts)和[配置类型](../../packages/mobile-protocol/src/controls.ts)。
@@ -1201,6 +1205,19 @@ effects 闭合为 `{type:"insert"|"copy"|"toast",text}` 或 `{type:"refresh"}`�
 | `nas/read` | `{resourceId,path,offset,length,version?}` | `{bytesBase64,offset,size,version}` |
 
 `path` 是相对目录分段数组，空数组表示共享目录根。拒绝绝对路径、`..` 和链接，文件只能从本地配置的共享目录根下读取。首个窗口从偏移量 0 开始，后续窗口携相同文件版本，版本变化需要重新打开。目录最多 200 项，单文件最多 20 MiB，每个原始窗口最多 64 KiB。大小、安全检查和线格式见[共享类型](../../packages/mobile-protocol/src/platform-nas.ts)。
+
+### 5.19 工作区累计 Git Diff 与只读文件树
+
+可选能力位 `workspace/git-diff` 与 `workspace/tree` 仅在独占模式连接（不加入共享模式方法白名单）上由 Bridge 按需公布，所有请求均以当前会话 `sessionId` 的工作区根目录 `cwd` 为边界并复核连接与会话授权。
+
+| 方法 | 请求 | 结果 |
+| --- | --- | --- |
+| `workspace/git-diff/summary` | `{sessionId}` | `{isGitRepo,branch?,files:[{index,path,added,deleted,status,staged?,unstaged?,untracked?}],total,added,deleted,limited}` |
+| `workspace/git-diff/patch` | `{sessionId,path}` | `{kind:'text',coarse,before,after,hunks}` / `{kind:'binary'}` / `{kind:'too-large',bytes}` / `{kind:'unavailable'}` |
+| `workspace/tree` | `{sessionId,path?,cursor?,limit?}` | `{path,entries:[{name,path,kind:'dir'\|'file',size?}],hasMore,nextCursor?}` |
+| `workspace/file/read` | `{sessionId,path}` | `{path,name,bytes,content}` |
+
+Bridge 仅通过无 shell 拼接的 `execFile("git", [...])`（带 `--` 分隔符与超时预算）采集工作区累计改动；路径解析拒绝绝对路径、`..`、NUL、`.git` 目录及任意符号链接逃逸（逐段 `lstat` + `realpath` containment + `O_NOFOLLOW`/`fstat`）。单次 `git diff` 最多列举 200 文件、单文件 diff 复用 `TURN_DIFF_LIMITS`；文件树单页上限 200 项；只读文件读取上限 256 KiB，遇到二进制或超大文件显式返回错误而不静默截断。共享类型与校验见[工作区审查契约](../../packages/mobile-protocol/src/workspace-review.ts)。
 
 ## 6. 订阅、持久事件与 assistant 流
 

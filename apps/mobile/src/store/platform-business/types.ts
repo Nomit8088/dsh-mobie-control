@@ -33,7 +33,9 @@ import type { PlatformConnection } from "../../transport/platform-connections.ts
 import { applyArchivedFilter } from "../../ui/codex/session-organization.ts";
 import type { ComputerAccessCheck } from "../platform-computers.ts";
 import type { PlatformRecentSessions } from "../platform-recent.ts";
+import type { PlatformOfflineOutbox } from "../platform-outbox.ts";
 import type { PlatformRuntimeFence, PlatformScope } from "../platform-scope.ts";
+import type { ApprovalRiskLevel } from "../../chat/approval-risk.ts";
 
 export interface PlatformBindingSubject {
   readonly platformId: string;
@@ -69,10 +71,34 @@ export interface SessionAttachmentData {
 export const SESSION_ATTACHMENT_CACHE_MAX_ENTRIES = 8;
 export const SESSION_ATTACHMENT_CACHE_MAX_BYTES = 12 * 1024 * 1024;
 
+export interface PlatformHostOverviewPendingItem {
+  readonly hostId: string;
+  readonly sessionId: string;
+  readonly sessionTitle?: string;
+  readonly workspaceId?: string;
+  readonly kind: "approval" | "question";
+  readonly pendingId: string;
+  readonly summary: string;
+  readonly toolName?: string;
+  readonly risk?: ApprovalRiskLevel;
+  readonly createdAt: number;
+  readonly expiresAt?: number;
+}
+
+export interface PlatformHostOverviewRunningItem {
+  readonly hostId: string;
+  readonly sessionId: string;
+  readonly sessionTitle?: string;
+  readonly workspaceId?: string;
+  readonly updatedAt?: number;
+}
+
 export interface PlatformHostOverview {
   readonly checkedAt: number;
   readonly running?: number;
   readonly pending?: number;
+  readonly pendingItems?: readonly PlatformHostOverviewPendingItem[];
+  readonly runningSessions?: readonly PlatformHostOverviewRunningItem[];
 }
 
 export interface PlatformWorkspace {
@@ -139,7 +165,9 @@ export type PlatformBusinessConnectResult = { ok: true } | PlatformAccountFailur
 
 export interface PlatformBusinessOptions {
   account: Pick<PlatformAccountClient, "getSession" | "getAuthorizedSession" | "getScope" | "getDeviceId" | "getDeviceKeyFingerprint" | "currentGeneration" |
-    "getTrust" | "sampleTrustedTime" | "ensureBusinessTime" | "activate" | "acceptScope" | "getBusinessBinding" | "recordConnectionDiagnostic">;
+    "getTrust" | "sampleTrustedTime" | "ensureBusinessTime" | "activate" | "acceptScope" | "getBusinessBinding" | "recordConnectionDiagnostic"> & {
+    prepareBusinessConnect?: PlatformAccountClient["prepareBusinessConnect"];
+  };
   platformId: string;
   platformOrigin: string;
   crypto: DeviceCrypto;
@@ -152,6 +180,7 @@ export interface PlatformBusinessOptions {
   settings?: KeyValueStore;
   newSessionSettings?: KeyValueStore;
   recent?: PlatformRecentSessions;
+  outbox?: PlatformOfflineOutbox;
   onHostAccessChecked?: (result: ComputerAccessCheck) => void;
   createDownloadSink?: (rawName: string) => DownloadTempSink;
   deleteDownloadFile?: (uri: string | undefined) => void;

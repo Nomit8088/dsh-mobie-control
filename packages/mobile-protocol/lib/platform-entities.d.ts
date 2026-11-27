@@ -1,4 +1,5 @@
-import type { PlatformApproval, PlatformMode, PlatformRole, PlatformStatus } from './platform.ts';
+/** Phase A centre/local storage contracts. Never serialize secret-bearing records as API views. */
+import { type PlatformApproval, type PlatformBusinessBinding, type PlatformMode, type PlatformRole, type PlatformSigned, type PlatformStatus } from './platform.ts';
 export declare const PLATFORM_WEB_IDLE_MS = 1800000;
 export declare const PLATFORM_WEB_ABSOLUTE_MS = 43200000;
 export declare const PLATFORM_APP_ACCESS_MS = 900000;
@@ -69,6 +70,12 @@ export interface PlatformComputerDirectory {
     rows: readonly PlatformInstance[];
     presence: readonly PlatformInstancePresence[];
 }
+export interface PlatformBusinessConnectResponse {
+    schemaVersion: 1;
+    binding: PlatformBusinessBinding;
+    lease: PlatformSigned<'business-lease'>;
+    presence: PlatformInstancePresence | null;
+}
 export interface InstanceMembership {
     schemaVersion: 1;
     accountId: string;
@@ -119,6 +126,8 @@ export interface OneTimeCredential {
 export declare function parsePlatformUser(value: unknown): PlatformUser | null;
 export declare function parsePhoneRegistration(value: unknown): PhoneRegistration | null;
 export declare function parsePlatformInstance(value: unknown): PlatformInstance | null;
+export declare function parsePlatformInstancePresence(value: unknown): PlatformInstancePresence | null;
+export declare function parsePlatformBusinessConnectResponse(value: unknown): PlatformBusinessConnectResponse | null;
 export declare function parsePlatformComputerDirectory(value: unknown): PlatformComputerDirectory | null;
 export declare function parseInstanceMembership(value: unknown): InstanceMembership | null;
 export declare function parsePhoneInstanceGrant(value: unknown): PhoneInstanceGrant | null;

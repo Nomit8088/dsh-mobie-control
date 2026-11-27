@@ -99,6 +99,7 @@ export declare class Bridge {
     private readonly recentLogs;
     private readonly responseFences;
     private readonly turnDiffs;
+    private workspaceReview;
     private readonly platformTest;
     constructor(ctx: BridgeContext, config: BridgeConfig, platformTest?: Pick<PlatformPlaneOptions, "coordinatedTest" | "transport" | "clock" | "now">);
     get hostDescriptor(): HostDescriptor;

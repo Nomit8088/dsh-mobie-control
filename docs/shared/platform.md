@@ -22,7 +22,7 @@
 | `GET /auth/web-csrf`、`POST /auth/{login,activate,reset-password,logout}` | Web 启动/会话 Cookie 与 CSRF。写操作检查精确 Origin；Web 会话 30 分钟闲置、12 小时绝对到期。 |
 | `POST /auth/{login,refresh,logout}` | App 登录密码与设备钥证明，刷新使用 refresh Bearer，退出使用 access Bearer。访问凭据 15 分钟，登录绝对到期 30 天；轮换不延长绝对期限。 |
 | `POST /registrations/phones`、`GET /app/{instances,registrations}` | App access Bearer 和 `app-register` 证明。新设备登记待审核，库存限制为当前账户。 |
-| `POST /business-leases`、`POST /business-bindings` | App access Bearer 和 `lease-request` 证明，请求 `{hostId,registrationId}`。分别返回签名租约和可信业务绑定。 |
+| `POST /business-leases`、`POST /business-bindings`、`POST /business-connect` | App access Bearer 和 `lease-request` 证明，请求 `{hostId,registrationId}`。前两者分别返回签名租约和可信业务绑定；`/business-connect` 在一次证明请求中原子复核同一准入策略并签发 `{schemaVersion:1,binding,lease,presence}`（压缩建连 RTT）。 |
 | `POST /bridge/registrations` | 宿主 `host-register` 证明。首次公钥自签只建立待审核记录，随注册可上报版本、固定域和业务端点。 |
 | `GET /bridge/control`、`POST /bridge/control-acks` | 登记实例钥，分别使用 `host-control` 和 `host-control-ack`。 |
 | `GET /me`、`GET /me/{instances,registrations}`、`POST /me/{profile,password}` | 当前 Web 会话。资料和密码写入需精确 Origin 与 CSRF。 |
@@ -32,7 +32,7 @@
 
 `GET /api/v1/app/instances` 携带 `X-Platform-Instance-Presence: 1` 时可返回 `{schemaVersion:1,rows,presence}`。`rows` 保留实例数组，`presence` 是 `{hostId,state,validForMs}` 数组。`state` 为 `online` 或 `offline`，仅对符合当前账号资格的电脑报告。依据为网关 60 秒内是否收到 Bridge 签名联系，网关重启后尚未联系过的电脑省略状态。App 按单调时钟判断 `validForMs`，缺失、过期或刷新失败视为未知。该信号用于展示和拨号调度，业务授权继续走 binding、租约与 Bridge 握手。旧 App 不带请求头时仍收到原数组。新 App 接受旧网关的数组响应，扩展结果超出传输容量时也可回退原数组。
 
-`/business-leases` 的 `permission/denied` 响应可附 `reason: missing-member` 或 `missing-phone-grant`，未知宿主与缺成员使用同一结果。`revision/conflict` 要求重读权威状态，`operation/conflict` 表示同 ID 参数不一致。结果未明须按原 ID 核实。
+`/business-leases` 与 `/business-connect` 的 `permission/denied` 响应可附 `reason: missing-member` 或 `missing-phone-grant`，未知宿主与缺成员使用同一结果。App 优先调用 `/business-connect`，遇到旧版 Gateway（`404`/`405`/`501` 或 challenge 路径未知返回 `400 request/invalid`）时自动回退至并发 `/business-bindings` + `/business-leases` 并在当前登录期内缓存降级标记。`revision/conflict` 要求重读权威状态，`operation/conflict` 表示同 ID 参数不一致。结果未明须按原 ID 核实。
 
 ### 自助资料和密码
 

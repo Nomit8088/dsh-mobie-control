@@ -6,7 +6,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import {
-  PLATFORM_BUSINESS_BINDINGS_PATH, PLATFORM_MAX_LIFETIME_MS, parsePlatformBusinessBinding,
+  PLATFORM_BUSINESS_BINDINGS_PATH, PLATFORM_BUSINESS_CONNECT_PATH, PLATFORM_MAX_LIFETIME_MS,
+  parsePlatformBusinessBinding, parsePlatformBusinessConnectResponse,
   platformBindingIdFromDigest, platformBindingIdInput, platformCanonicalJson, platformSigningBytes,
 } from '@dsh-mobile/protocol';
 import { platformId } from '../src/platform-common.ts';
@@ -626,4 +627,111 @@ test('bridge registrations transport the whole-domain endpoint and reject malfor
     body: { hostId: strayHost, publicKey: strayKey.raw, displayName: 'Stray', description: 'Unknown field',
       osVersion: 'fixture', dshVersion: 'fixture', bridgeVersion: 'fixture', unexpected: true } });
   expectError(await stray.send(), 400, 'request/invalid');
+});
+
+test('POST business-connect atomically returns binding, signed lease, and presence with full proof and policy enforcement', async t => {
+  const env = await httpSetup(t);
+  const admin = env.bootstrap();
+  await activate(env.call, admin.token);
+  const accountId = admin.account.accountId;
+  const phone = identityKey();
+  const login = expectJson(await (async () => {
+    const identity = { deviceId, publicKey: phone.raw };
+    const bodyDigest = digest(platformCanonicalJson({ clientType: 'app', username, password }));
+    const challenge = expectJson(await post(env.call, '/api/v1/auth/challenges',
+      { path: '/api/v1/auth/login', bodyDigest, ...identity, hostId: null, registrationId: null }, {}), 201);
+    const unsigned = { schemaVersion: 1, purpose: 'app-proof', issuer: challenge.issuer, audience: challenge.audience,
+      kid: phone.fingerprint, payload: { schemaVersion: 1, keyFingerprint: phone.fingerprint, challenge } };
+    const signature = sign(null, platformSigningBytes(unsigned), phone.privateKey).toString('base64url');
+    return post(env.call, '/api/v1/auth/login', { clientType: 'app', username, password }, {
+      'X-Platform-Proof': Buffer.from(platformCanonicalJson({ ...unsigned, signature })).toString('base64url'),
+      'X-Platform-Identity': Buffer.from(platformCanonicalJson({ deviceId, publicKey: phone.raw, hostId: null, registrationId: null })).toString('base64url'),
+    });
+  })(), 200);
+  const registerPhone = await prepareProof(env.call, { path: '/api/v1/registrations/phones', key: phone,
+    token: login.accessToken, identity: { deviceId }, body: { deviceId, publicKey: phone.raw } });
+  const registration = expectJson(await registerPhone.send(), 202);
+
+  const bridge = identityKey();
+  await env.stop();
+  env.withControl(control => {
+    control.registerHost({ hostId, publicKey: bridge.raw, displayName: 'Connect host',
+      description: 'Connect fixture', osVersion: 'fixture', dshVersion: 'fixture', bridgeVersion: 'fixture',
+      fixedOwnerDomainId: domainId, endpoint });
+    const submit = (type, payload, expectedRevision) =>
+      control.submit(accountId, { type, payload, expectedRevision, operationId: platformId('op_') });
+    const ackFor = delivery => {
+      const result = { operationId: delivery.operationId, status: 'applied', resultRevision: delivery.desiredRevision,
+        controlCursor: delivery.cursor, error: null };
+      return { ...result, resultDigest: controlAckResultDigest(hostId, delivery, result) };
+    };
+    const applyNext = () => {
+      const delivery = control.poll(hostId).deliveries[0];
+      assert.ok(delivery);
+      control.ack(hostId, ackFor(delivery));
+    };
+    submit('instance.approval.set', { hostId, approved: true }, 0);
+    control.claimFixedOwner(accountId, { hostId, domainId, ownerAccountId: accountId,
+      operationId: platformId('op_'), expectedRevision: 1, consent: wholeDomainConsent });
+    applyNext();
+    submit('instance.member.set', { hostId, accountId, status: 'enabled' }, 2);
+    applyNext();
+    submit('registration.approval.set', { registrationId: registration.registrationId, approved: true }, 0);
+    submit('instance.phone-grant.set', { hostId, accountId, registrationId: registration.registrationId,
+      deviceId, status: 'enabled' }, 3);
+    applyNext();
+  });
+  await env.restart();
+
+  // Before any bridge contact, presence is null (unobserved).
+  const firstProof = await prepareProof(env.call, { path: PLATFORM_BUSINESS_CONNECT_PATH, key: phone, token: login.accessToken,
+    identity: { deviceId, hostId, registrationId: registration.registrationId },
+    body: { hostId, registrationId: registration.registrationId } });
+  const first = expectJson(await firstProof.send(), 200);
+  const parsedFirst = parsePlatformBusinessConnectResponse(first);
+  assert.ok(parsedFirst);
+  assert.equal(parsedFirst.binding.hostId, hostId);
+  assert.equal(parsedFirst.lease.payload.hostId, hostId);
+  assert.equal(parsedFirst.lease.payload.loginSessionId, login.principal.loginSessionId);
+  assert.equal(parsedFirst.presence, null);
+
+  // Proof replay must be rejected.
+  expectError(await firstProof.send(), 401, 'auth/replay');
+
+  // Lease was recorded in lease_max and audit log.
+  const recorded = env.withControl((_, local) => ({
+    leaseMax: local.db.prepare('SELECT expires_at FROM platform_control_lease_max WHERE host_id=? AND login_session_id=?')
+      .get(hostId, login.principal.loginSessionId),
+    audit: local.db.prepare("SELECT subject FROM platform_audit WHERE event='lease.issue' AND actor=? ORDER BY id DESC LIMIT 1")
+      .get(accountId),
+  }));
+  assert.equal(recorded.leaseMax?.expires_at, parsedFirst.lease.payload.expiresAt);
+  assert.equal(recorded.audit?.subject, hostId);
+
+  // After bridge polls control, presence becomes online.
+  const bridgePoll = await prepareProof(env.call, { path: '/api/v1/bridge/control', method: 'GET', key: bridge,
+    identity: { hostId }, body: { afterCursor: 3, reconcileOperationIds: [], waitMs: 0 } });
+  expectJson(await bridgePoll.send(), 200);
+
+  const secondProof = await prepareProof(env.call, { path: PLATFORM_BUSINESS_CONNECT_PATH, key: phone, token: login.accessToken,
+    identity: { deviceId, hostId, registrationId: registration.registrationId },
+    body: { hostId, registrationId: registration.registrationId } });
+  const second = parsePlatformBusinessConnectResponse(expectJson(await secondProof.send(), 200));
+  assert.ok(second);
+  assert.equal(second.presence?.hostId, hostId);
+  assert.equal(second.presence?.state, 'online');
+  assert.ok((second.presence?.validForMs ?? 0) > 0);
+
+  // Unauthenticated request is rejected.
+  expectError(await post(env.call, PLATFORM_BUSINESS_CONNECT_PATH, { hostId, registrationId: registration.registrationId }),
+    401, 'auth/invalid');
+
+  // Unknown host returns non-oracle 403 permission/denied + missing-member and records no lease.
+  const unknownHost = `h_${'9'.repeat(32)}`;
+  const deniedProof = await prepareProof(env.call, { path: PLATFORM_BUSINESS_CONNECT_PATH, key: phone, token: login.accessToken,
+    identity: { deviceId, hostId: unknownHost, registrationId: registration.registrationId },
+    body: { hostId: unknownHost, registrationId: registration.registrationId } });
+  const deniedRes = await deniedProof.send();
+  assert.equal(deniedRes.status, 403);
+  assert.deepEqual(deniedRes.json(), { error: 'permission/denied', reason: 'missing-member' });
 });

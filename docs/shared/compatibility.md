@@ -11,7 +11,7 @@
 
 `mobile/v3` 的必需能力为 `account/context/v2`、`platform/lease/v1` 和 `session/access/v1`（历史 `mobile/v1`、`mobile/v2` 独立链路已移除，不再接受 `/mobile/v2` 升级）。共享连接还受会话 ACL 与该模式的方法白名单限制。升级时保留 DSH 会话、项目以及 App 的本地助手数据；旧远端授权和未确认操作不得自动继承或重放。实际迁移见[Bridge](../bridge/development.md)、[网关](../gateway/operations.md)与[平台协议](platform.md)。
 
-手机版本报告使用已登录设备的持钥证明，Bridge 和 DSH 版本随宿主登记。缺少可选版本报告时显示未上报，业务准入仍使用策略和实际能力。电脑在线状态支持旧版目录响应，旧网关与新 App 组合会显示未知并按原流程连接。旧版 App 继续接受新版网关的原数组响应。
+手机版本报告使用已登录设备的持钥证明，Bridge 和 DSH 版本随宿主登记。缺少可选版本报告时显示未上报，业务准入仍使用策略和实际能力。电脑在线状态支持旧版目录响应，旧网关与新 App 组合会显示未知并按原流程连接。旧版 App 继续接受新版网关的原数组响应。新版 Gateway 新增 `POST /api/v1/business-connect` 合并签发 binding、lease 与 presence；新 App 优先使用该接口，面对旧版 Gateway（返回 `404`/`405`/`501` 或 challenge 未知路径 `400 request/invalid`）时自动无缝降级至原有的 `/business-bindings` + `/business-leases` 并发路径。
 
 ## 宿主能力与可选扩展
 
@@ -25,7 +25,7 @@ Bridge 声明 DSH `>=0.2.1-rc.2 <0.3.0`。升级宿主时按[宿主实现事实]
 | NAS 共享目录 | 需要支持 NAS 的 Gateway、配置挂载的 `mobile/v3` Bridge，以及能识别 `nas/read/v1` 的 App。旧实例上报的资源不自动取得 NAS 权限。 |
 | 自助账号修改 | 新版 Gateway 提供 App 带设备证明的资料和改密接口。旧 Gateway 可继续登录，App 保留缓存资料，原生写入需要更新 Gateway。 |
 | 交付物扩展 | `file/resource` 需要文件服务，`file/preview` 另需 `officeToPdf.convert` 及转换代次。缺少扩展时保留支持的单文件读取。 |
-| 会话输入控制 | 模型、命令和技能按宿主能力及当前会话权限开放。缺少配置写入能力时可显示已读到的模型，缺少命令执行时目录仅供查看。手机附件需 `attachment` 能力。输入引用和回合差异分别协商 `session/references/list` 和 `session/turn-diff`。缺少能力时引用面板显示不可用，时间线省略 diff。压缩时限修复需同时升级 App 和 Bridge。 |
+| 会话输入控制 | 模型、命令和技能按宿主能力及当前会话权限开放。缺少配置写入能力时可显示已读到的模型，缺少命令执行时目录仅供查看。手机附件需 `attachment` 能力。输入引用、回合差异、工作区累计 Git Diff 与只读文件树分别协商 `session/references/list`、`session/turn-diff`、`workspace/git-diff` 和 `workspace/tree`（后两者限独占连接）。缺少能力时引用面板显示不可用，时间线省略 diff，会话详情自动隐藏工作区变更与文件树入口。压缩时限修复需同时升级 App 和 Bridge。 |
 | 历史消息图片 | `session/attachment` 只在宿主具备对应方法时协商。缺失时保留图片占位和文字。 |
 | 手机控制 | `device-control/v2` 独立协商，远端执行还需 App 接线及手机自身授权。目前托管 App 的控制入口面向本地助手。 |
 | Android 原生扩展 | 原生模块按实际存在性开放语音、诊断、预览及剪贴板能力。新增原生接线须重建 APK 并按目标设备验证。 |

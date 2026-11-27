@@ -12,7 +12,9 @@ import {
   CAP_SESSION_ATTACHMENT,
   CAP_SESSION_REFERENCES,
   CAP_SESSION_TURN_DIFF,
+  CAP_WORKSPACE_GIT_DIFF,
   CAP_WORKSPACE_LIST,
+  CAP_WORKSPACE_TREE,
   DEFAULT_LIMITS,
   SCHEDULE_MAX_PROMPT_BYTES,
   SESSION_ATTACHMENT_LIMITS,
@@ -32,6 +34,9 @@ import {
   parseSessionAttachmentValue,
   parseTurnDiffPatch,
   parseTurnDiffSummary,
+  parseWorkspaceFileReadValue,
+  parseWorkspaceGitDiffSummary,
+  parseWorkspaceTreeValue,
   PLATFORM_BUSINESS_PATH,
   platformBindingIdFromDigest,
   platformBindingIdInput,
@@ -80,6 +85,10 @@ import {
   type SessionJobOutputValue,
   type SessionPage,
   type SessionRecord,
+  type TurnDiffPatch,
+  type WorkspaceFileReadValue,
+  type WorkspaceGitDiffSummary,
+  type WorkspaceTreeValue,
 } from "@dsh-mobile/protocol";
 import { runAttachmentUpload } from "../attachments/upload.ts";
 import { buildSendContent, type AttachmentUploadState, type DraftAttachment } from "../attachments/types.ts";
@@ -88,6 +97,7 @@ import { NewSessionDrafts, type NewSessionDraft, type NewSessionDraftPending, ty
 import { composerPrompt, draftKey, isDraftSkillName, type PersistedDraft, type PersistedDraftAttachment } from "../chat/draft.ts";
 import { existingDraftStorage } from "../chat/existing-draft-storage.ts";
 import { createChatReducer } from "../chat/index.ts";
+import { classifyApprovalRisk } from "../chat/approval-risk.ts";
 import { encodeReadingPosition, parseReadingPosition, readingPositionKey } from "../chat/reading-position.ts";
 import type { ChatEventMeta, ChatReducer, ChatViewState } from "../contracts/chat.ts";
 import type { PlatformAccountClient, PlatformAccountFailure } from "../agent/platform-account.ts";
@@ -158,6 +168,8 @@ import {
   type PlatformBusinessSession,
   type PlatformBusinessState,
   type PlatformHostOverview,
+  type PlatformHostOverviewPendingItem,
+  type PlatformHostOverviewRunningItem,
   type PlatformWorkspace,
   type SessionAttachmentData,
   type VerifiedPlatformBinding,
@@ -171,6 +183,8 @@ export type {
   PlatformBusinessSession,
   PlatformBusinessState,
   PlatformHostOverview,
+  PlatformHostOverviewPendingItem,
+  PlatformHostOverviewRunningItem,
   SessionAttachmentData,
   VerifiedPlatformBinding,
 };
@@ -181,7 +195,7 @@ export class PlatformBusinessStore {
   private active: Active | null = null;
   private attempt: AbortController | null = null;
   private attemptHostId: string | null = null;
-  private overview: AbortController | null = null;
+  private readonly overviewControllers = new Set<AbortController>();
   private listeners = new Set<() => void>();
   private listGeneration = 0;
   private historyGeneration = 0;
@@ -307,8 +321,8 @@ export class PlatformBusinessStore {
   }
 
   disconnect(): void {
-    this.overview?.abort();
-    this.overview = null;
+    for (const controller of this.overviewControllers) controller.abort();
+    this.overviewControllers.clear();
     for (const stop of this.attachmentStops.values()) stop.abort();
     this.attachmentStops.clear();
     this.sessionAttachmentCache.clear();
@@ -367,14 +381,26 @@ export class PlatformBusinessStore {
       // The device proves its own logged-in account to the center and receives the host enrollment;
       // this is the only producer of a binding the store can trust.
       nextStage("binding");
-      const [incoming, activation] = await Promise.all([
-        account.getBusinessBinding({
+      let incoming: Awaited<ReturnType<PlatformAccountClient["getBusinessBinding"]>>;
+      let activation: Awaited<ReturnType<PlatformAccountClient["activate"]>>;
+      if (typeof account.prepareBusinessConnect === "function") {
+        const prepared = await account.prepareBusinessConnect({
           hostId: subject.hostId, registrationId: subject.registrationId, signal: controller.signal,
-        }),
-        account.activate({
-          hostId: subject.hostId, registrationId: subject.registrationId, signal: controller.signal,
-        }),
-      ]);
+        });
+        if (!isCurrent()) return failed("stale-generation");
+        if (!prepared.ok) return rejected(prepared);
+        incoming = { ok: true, value: prepared.value.binding };
+        activation = { ok: true, value: prepared.value.activation };
+      } else {
+        [incoming, activation] = await Promise.all([
+          account.getBusinessBinding({
+            hostId: subject.hostId, registrationId: subject.registrationId, signal: controller.signal,
+          }),
+          account.activate({
+            hostId: subject.hostId, registrationId: subject.registrationId, signal: controller.signal,
+          }),
+        ]);
+      }
       if (!isCurrent()) return failed("stale-generation");
       if (!incoming.ok) return rejected(incoming);
       const bindingTime = account.sampleTrustedTime();
@@ -545,6 +571,7 @@ export class PlatformBusinessStore {
     if (!result.failure || !hostAccessDenied(result.failure)) return;
     this.revokeConnections(subject => subject.hostId === result.hostId && subject.registrationId === result.registrationId);
     this.options.recent?.forgetHost(result.hostId);
+    this.options.outbox?.forgetHost(result.hostId);
     this.noteDraftHostDenied(result.hostId);
     this.options.onHostAccessChecked?.(result);
   }
@@ -577,6 +604,7 @@ export class PlatformBusinessStore {
     if ((this.active && !allowed.has(this.active.identity.hostId))
       || (this.attemptHostId && !allowed.has(this.attemptHostId))) this.disconnect();
     this.options.recent?.reconcileHosts(allowedHostIds);
+    this.options.outbox?.reconcileHosts(allowedHostIds);
   }
 
   noteDraftHostDenied(hostId: string): void {
@@ -591,12 +619,12 @@ export class PlatformBusinessStore {
     const { account } = this.options;
     const session = account.getAuthorizedSession();
     const subject = this.subject(input.hostId, input.registrationId);
-    if (!session || !subject || this.overview || input.signal.aborted) throw unavailable();
+    if (!session || !subject || input.signal.aborted) throw unavailable();
     const controller = new AbortController();
     const cancel = () => controller.abort();
     input.signal.addEventListener("abort", cancel, { once: true });
     const timer = setTimeout(cancel, 15_000);
-    this.overview = controller;
+    this.overviewControllers.add(controller);
     const retired = new Set<string>();
     let rpc: PlatformBusinessRpcView | undefined;
     try {
@@ -627,26 +655,72 @@ export class PlatformBusinessStore {
         return sessionSummary(row);
       }).filter(item => !retired.has(item.sessionId) && !this.retiredOn(connection).has(item.sessionId)) : null;
       const now = account.sampleTrustedTime().now;
-      const ids = visible === null ? null : new Set(visible.map((row) => row.sessionId));
+      const sessionById = visible === null ? null : new Map(visible.map((row) => [row.sessionId, row]));
       let pending: number | undefined;
-      if (ids && Array.isArray(decisions?.items)) {
-        const keys = new Set<string>();
+      let pendingItems: PlatformHostOverviewPendingItem[] | undefined;
+      if (sessionById && Array.isArray(decisions?.items)) {
+        const seen = new Set<string>();
+        const items: PlatformHostOverviewPendingItem[] = [];
         for (const value of decisions.items) {
           const item = parsePending(value);
-          if (item?.answerable && ids.has(item.sessionId) && (item.expiresAt === undefined || item.expiresAt > now)) {
-            keys.add(pendingKey(item));
-          }
+          if (!item || !item.answerable || !sessionById.has(item.sessionId)
+            || (item.expiresAt !== undefined && item.expiresAt <= now)) continue;
+          const key = pendingKey(item);
+          if (seen.has(key)) continue;
+          seen.add(key);
+          const ownerSession = sessionById.get(item.sessionId);
+          const summaryText = summarizeOverviewPending(item);
+          items.push({
+            hostId: input.hostId,
+            sessionId: item.sessionId,
+            ...(ownerSession?.title ? { sessionTitle: ownerSession.title } : {}),
+            ...(item.workspaceId ?? ownerSession?.workspaceId ? { workspaceId: item.workspaceId ?? ownerSession?.workspaceId } : {}),
+            kind: item.kind,
+            pendingId: item.pendingId,
+            summary: summaryText,
+            ...(item.kind === "approval" ? {
+              toolName: item.toolName,
+              risk: classifyApprovalRisk({
+                toolName: item.toolName,
+                commandText: item.commandText,
+                diffText: item.diffText,
+                reason: item.reason,
+                displayReason: item.displayReason,
+              }),
+            } : {}),
+            createdAt: item.createdAt,
+            ...(item.expiresAt === undefined ? {} : { expiresAt: item.expiresAt }),
+          });
         }
-        pending = keys.size;
+        items.sort((a, b) => b.createdAt - a.createdAt);
+        pending = items.length;
+        pendingItems = items.slice(0, 50);
       }
       const running = visible?.every((item) => item.running !== undefined) ? visible.filter((item) => item.running).length : undefined;
-      return { checkedAt: Date.now(), ...(running === undefined ? {} : { running }), ...(pending === undefined ? {} : { pending }) };
+      const runningSessions: PlatformHostOverviewRunningItem[] | undefined = visible === null ? undefined : visible
+        .filter((item) => item.running === true)
+        .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))
+        .slice(0, 20)
+        .map((item) => ({
+          hostId: input.hostId,
+          sessionId: item.sessionId,
+          ...(item.title ? { sessionTitle: item.title } : {}),
+          ...(item.workspaceId ? { workspaceId: item.workspaceId } : {}),
+          ...(item.updatedAt === undefined ? {} : { updatedAt: item.updatedAt }),
+        }));
+      return {
+        checkedAt: Date.now(),
+        ...(running === undefined ? {} : { running }),
+        ...(pending === undefined ? {} : { pending }),
+        ...(pendingItems === undefined ? {} : { pendingItems }),
+        ...(runningSessions === undefined ? {} : { runningSessions }),
+      };
     } finally {
       clearTimeout(timer);
       input.signal.removeEventListener("abort", cancel);
       cancel();
       rpc?.close();
-      if (this.overview === controller) this.overview = null;
+      this.overviewControllers.delete(controller);
     }
   }
 
@@ -730,6 +804,7 @@ export class PlatformBusinessStore {
     const { identity } = connection;
     this.compactionAttempts.delete(this.compactionAttemptKey(connection, sessionId));
     this.options.recent?.forgetSession(identity, sessionId);
+    this.options.outbox?.forgetSession(identity, sessionId);
     void this.options.notifications?.retireSession(identity, identity, sessionId).catch(() => {
       const state = this.connectionNotifications.get(connection);
       if (state) state.nativeReady = false;
@@ -1291,6 +1366,79 @@ export class PlatformBusinessStore {
       if (!platformScopeMatches(active.identity, target.scope)) return;
       return this.openReminderSession(active, target.sessionId, stillCurrent, target.pending, { revision: target.accessRevision });
     } catch { /* Denied or unreachable targets cannot open a session. */ }
+  }
+
+  async openHostSession(
+    input: {
+      hostId: string;
+      registrationId: string;
+      displayName?: string;
+      sessionId: string;
+      pending?: { kind: "approval" | "question"; pendingId: string };
+    },
+    isCurrent: () => boolean,
+  ): Promise<{ ok: true; pendingSettled?: boolean } | { ok: false }> {
+    const session = this.options.account.getAuthorizedSession();
+    const subject = this.subject(input.hostId, input.registrationId);
+    const stillCurrent = () =>
+      isCurrent() &&
+      session !== null &&
+      subject !== null &&
+      this.currentSubject(subject);
+    if (!stillCurrent() || this.attempt !== null) return { ok: false };
+    try {
+      if (
+        this.active?.identity.hostId !== input.hostId ||
+        this.active.identity.registrationId !== input.registrationId ||
+        !this.active.isCurrent()
+      ) {
+        const result = await this.connect(
+          { hostId: input.hostId, registrationId: input.registrationId, displayName: input.displayName },
+          { isCurrent: stillCurrent },
+        );
+        if (!result.ok || !stillCurrent()) return { ok: false };
+      }
+      const active = this.requireSessionRead();
+      if (active.identity.hostId !== input.hostId || active.identity.registrationId !== input.registrationId) {
+        return { ok: false };
+      }
+      if (active.retiredSessions.has(input.sessionId)) return { ok: false };
+      if (this.state.caps.length === 0) await this.loadCapabilities();
+      if (!stillCurrent() || this.active !== active) return { ok: false };
+      await this.listSessions();
+      if (!stillCurrent() || this.active !== active || !this.hasSession(active, input.sessionId)) return { ok: false };
+      let focus: Pick<PendingItem, "sessionId" | "kind" | "pendingId"> | null = null;
+      let pendingSettled = false;
+      if (input.pending) {
+        await this.refreshPending().catch(() => {});
+        if (!stillCurrent() || this.active !== active) return { ok: false };
+        const now = this.options.account.sampleTrustedTime().now;
+        const found = this.state.pending.some(
+          (item) =>
+            item.sessionId === input.sessionId &&
+            item.kind === input.pending!.kind &&
+            item.pendingId === input.pending!.pendingId &&
+            item.answerable &&
+            (item.expiresAt === undefined || item.expiresAt > now),
+        );
+        if (found) focus = { ...input.pending, sessionId: input.sessionId };
+        else pendingSettled = true;
+      }
+      const selectionAttempt = this.historyGeneration + 1;
+      await this.openSelection(input.sessionId, () => stillCurrent() && this.active === active, focus);
+      if (
+        stillCurrent() &&
+        this.active === active &&
+        this.hasSession(active, input.sessionId) &&
+        this.historyGeneration === selectionAttempt &&
+        this.state.sessionId === input.sessionId
+      ) {
+        return { ok: true, ...(pendingSettled ? { pendingSettled: true } : {}) };
+      }
+      return { ok: false };
+    } catch {
+      return { ok: false };
+    }
   }
 
   async openResolvedPush(target: PushResolveResponse, registrationId: string, isCurrent: () => boolean): Promise<PlatformBusinessState["active"] | undefined> {
@@ -2182,6 +2330,70 @@ export class PlatformBusinessStore {
     return parseTurnDiffPatch(await this.readTurnDiff(sessionId, seq, index, signal));
   }
 
+  async readWorkspaceGitDiffSummary(sessionId: string, signal: AbortSignal): Promise<WorkspaceGitDiffSummary | null> {
+    const active = this.requireSessionRead();
+    if (this.state.sessionId !== sessionId || !this.state.caps.includes(CAP_WORKSPACE_GIT_DIFF)) throw denied();
+    if (signal.aborted) throw unavailable();
+    const guard = this.selection(active, sessionId);
+    const options = { sessionId, isCurrent: () => !signal.aborted && guard.request.isCurrent() };
+    const result = await guard.settle<unknown>(active.rpc.request("workspace/git-diff/summary", { sessionId }, options), true);
+    if (signal.aborted) throw unavailable();
+    guard.check();
+    return parseWorkspaceGitDiffSummary(result);
+  }
+
+  async readWorkspaceGitDiffPatch(sessionId: string, path: string, signal: AbortSignal): Promise<TurnDiffPatch | null> {
+    const active = this.requireSessionRead();
+    if (this.state.sessionId !== sessionId || !this.state.caps.includes(CAP_WORKSPACE_GIT_DIFF)) throw denied();
+    if (signal.aborted) throw unavailable();
+    const guard = this.selection(active, sessionId);
+    const options = { sessionId, isCurrent: () => !signal.aborted && guard.request.isCurrent() };
+    const result = await guard.settle<unknown>(active.rpc.request("workspace/git-diff/patch", { sessionId, path }, options), true);
+    if (signal.aborted) throw unavailable();
+    guard.check();
+    return parseTurnDiffPatch(result);
+  }
+
+  async readWorkspaceTree(
+    sessionId: string,
+    args: { path?: string; cursor?: string; limit?: number } = {},
+    signal?: AbortSignal,
+  ): Promise<WorkspaceTreeValue> {
+    const active = this.requireSessionRead();
+    if (this.state.sessionId !== sessionId || !this.state.caps.includes(CAP_WORKSPACE_TREE)) throw denied();
+    if (signal?.aborted) throw unavailable();
+    const guard = this.selection(active, sessionId);
+    const options = { sessionId, isCurrent: () => signal?.aborted !== true && guard.request.isCurrent() };
+    const result = await guard.settle<unknown>(
+      active.rpc.request(
+        "workspace/tree",
+        {
+          sessionId,
+          ...(args.path === undefined ? {} : { path: args.path }),
+          ...(args.cursor === undefined ? {} : { cursor: args.cursor }),
+          ...(args.limit === undefined ? {} : { limit: args.limit }),
+        },
+        options,
+      ),
+      true,
+    );
+    if (signal?.aborted) throw unavailable();
+    guard.check();
+    return parseWorkspaceTreeValue(result);
+  }
+
+  async readWorkspaceFile(sessionId: string, path: string, signal?: AbortSignal): Promise<WorkspaceFileReadValue> {
+    const active = this.requireSessionRead();
+    if (this.state.sessionId !== sessionId || !this.state.caps.includes(CAP_WORKSPACE_TREE)) throw denied();
+    if (signal?.aborted) throw unavailable();
+    const guard = this.selection(active, sessionId);
+    const options = { sessionId, isCurrent: () => signal?.aborted !== true && guard.request.isCurrent() };
+    const result = await guard.settle<unknown>(active.rpc.request("workspace/file/read", { sessionId, path }, options), true);
+    if (signal?.aborted) throw unavailable();
+    guard.check();
+    return parseWorkspaceFileReadValue(result);
+  }
+
   private async readTurnDiff(sessionId: string, seq: number, index: number | undefined, signal: AbortSignal) {
     const active = this.requireSessionRead();
     if (this.state.sessionId !== sessionId || !this.state.caps.includes(CAP_SESSION_TURN_DIFF)) throw denied();
@@ -2714,4 +2926,20 @@ export class PlatformBusinessStore {
   async readPreviewResources(paths: readonly string[]): Promise<Record<string, ViewerResource>> {
     return readDeliverablePreviewResources(this.deliverableHost(), paths);
   }
+}
+
+function summarizeOverviewPending(item: PendingItem): string {
+  const clip = (raw: string): string => {
+    const clean = raw.replace(/\s+/g, " ").trim();
+    return clean.length <= 120 ? clean : `${clean.slice(0, 119)}…`;
+  };
+  if (item.kind === "approval") {
+    const detail = item.commandText?.trim() || item.displayReason?.trim() || item.reason?.trim() || "";
+    return detail ? clip(`${item.toolName}: ${detail}`) : clip(item.toolName || "工具审批");
+  }
+  const first = item.questions[0] as { question?: unknown; header?: unknown } | undefined;
+  const prompt = (typeof first?.question === "string" && first.question.trim()) ||
+    (typeof first?.header === "string" && first.header.trim()) ||
+    "等待回答";
+  return clip(prompt);
 }

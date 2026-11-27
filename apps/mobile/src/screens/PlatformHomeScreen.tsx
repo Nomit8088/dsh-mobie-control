@@ -5,13 +5,20 @@ import whaleMark from "../../assets/brand/whale-maid.png";
 import type { PlatformAccountClient } from "../agent/platform-account.ts";
 import type { PlatformOverlay } from "../agent/platform-overlay.ts";
 import { useAppStore } from "../store/AppStoreProvider.tsx";
-import type { PlatformBusinessConnectResult, PlatformBusinessStore, PlatformHostOverview } from "../store/platform-business.ts";
+import type {
+  PlatformBusinessConnectResult,
+  PlatformBusinessStore,
+  PlatformHostOverview,
+  PlatformHostOverviewPendingItem,
+  PlatformHostOverviewRunningItem,
+} from "../store/platform-business.ts";
 import type { NewSessionDraftTarget } from "../chat/new-session-draft.ts";
 import type { PlatformRecentSessions } from "../store/platform-recent.ts";
 import { computerPresence, computerPresentation, emptyComputers, hostAccessDenied, noComputersSubscription, type ComputerIconKey, type PlatformComputers } from "../store/platform-computers.ts";
 import type { SessionRecoveryStatus } from "./PlatformCachedChatScreen.tsx";
 import { CachedHomeSessions } from "../ui/codex/CachedHomeSessions.tsx";
 import { ComputerIcon } from "../ui/codex/ComputerIcon.tsx";
+import { GlobalInboxSheet, type GlobalInboxHostEntry } from "../ui/codex/GlobalInboxSheet.tsx";
 import { PlatformBusinessPanel } from "../ui/codex/PlatformBusinessPanel.tsx";
 import { overlayLabels, useOverlayState } from "../ui/codex/PlatformAccountControls.tsx";
 import { ActionButton, Hint, ListRow, text } from "../ui/codex/Primitives.tsx";
@@ -102,6 +109,8 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
   const dial = useRef<{ hostId: string; controller: AbortController } | null>(null);
   const [drawer, setDrawer] = useState(false);
   const [computerPicker, setComputerPicker] = useState(false);
+  const [inboxOpen, setInboxOpen] = useState(false);
+  const [inboxOpening, setInboxOpening] = useState<string | null>(null);
   const [overviewRequest, setOverviewRequest] = useState(0);
   const [overview, setOverview] = useState<ReadonlyMap<string, PlatformHostOverview | "loading" | "unavailable">>(new Map());
   const [overviewBusy, setOverviewBusy] = useState(false);
@@ -226,15 +235,16 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
   }, [accountId, active, business, connectingId, directory, forceDial, foreground, isCurrentHome, overlay, ready, retryDenied,
     targetCanConnect, targetDenied, targetHostId, targetOriginalName, targetPresence, targetRetry]);
 
+  const overviewActive = inboxOpen || computerPicker;
   useEffect(() => {
     setOverview(new Map());
     setOverviewBusy(false);
     const controller = new AbortController();
     const { signal } = controller;
-    if (!overviewRequest || !computerPicker || !visible || !foreground || !business || !ready || !instances.rows || instances.failure || connectingId) return;
+    if (!overviewRequest || !overviewActive || !visible || !foreground || !business || !ready || !instances.rows || instances.failure || connectingId) return;
     const registrationId = overlay?.getReadyRegistrationId();
     if (!registrationId) return;
-    const hosts = instances.rows.filter((item) => instanceAvailability(item, accountId).connect);
+    const connectableHosts = instances.rows.filter((item) => instanceAvailability(item, accountId).connect);
     const stop = () => {
       controller.abort();
       setOverview(new Map());
@@ -244,24 +254,79 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
     const app = AppState.addEventListener("change", (next) => { if (next !== "active") stop(); });
     const expiry = setTimeout(stop, 90_000);
     setOverviewBusy(true);
-    setOverview(new Map(hosts.map((item) => [item.hostId, "loading"] as const)));
+    setOverview(new Map(connectableHosts.map((item) => [item.hostId, "loading"] as const)));
     void (async () => {
-      for (const item of hosts) {
-        if (signal.aborted || !isCurrentHome() || overlay?.getReadyRegistrationId() !== registrationId) break;
-        const summary = await business.readHostOverview({ hostId: item.hostId, registrationId, signal })
-          .catch(() => "unavailable" as const);
-        if (!signal.aborted && isCurrentHome() && overlay?.getReadyRegistrationId() === registrationId) {
-          setOverview((previous) => new Map(previous).set(item.hostId, summary));
+      let cursor = 0;
+      const runWorker = async () => {
+        while (cursor < connectableHosts.length) {
+          const item = connectableHosts[cursor++]!;
+          if (signal.aborted || !isCurrentHome() || overlay?.getReadyRegistrationId() !== registrationId) break;
+          const summary = await business.readHostOverview({ hostId: item.hostId, registrationId, signal })
+            .catch(() => "unavailable" as const);
+          if (!signal.aborted && isCurrentHome() && overlay?.getReadyRegistrationId() === registrationId) {
+            setOverview((previous) => new Map(previous).set(item.hostId, summary));
+          }
         }
-      }
+      };
+      await Promise.all([runWorker(), runWorker()]);
       if (!signal.aborted) setOverviewBusy(false);
     })();
     return () => { controller.abort(); app.remove(); clearTimeout(expiry); };
-  }, [accountId, active, business, computerPicker, connectingId, foreground, isCurrentHome, instances.rows, instances.failure, overlay, overviewRequest, ready, visible]);
+  }, [accountId, active, business, connectingId, foreground, isCurrentHome, instances.rows, instances.failure, overlay, overviewActive, overviewRequest, ready, visible]);
 
   const closeComputerPicker = () => {
     setComputerPicker(false);
-    setOverviewRequest(0);
+    if (!inboxOpen) setOverviewRequest(0);
+  };
+  const openGlobalInbox = () => {
+    Keyboard.dismiss();
+    setComputerPicker(false);
+    setInboxOpen(true);
+    setOverviewRequest((request) => request + 1);
+  };
+  const closeGlobalInbox = () => {
+    setInboxOpen(false);
+    setInboxOpening(null);
+    if (!computerPicker) setOverviewRequest(0);
+  };
+  const openFromInbox = (
+    target: {
+      hostId: string;
+      hostTitle: string;
+      sessionId: string;
+      pending?: { kind: "approval" | "question"; pendingId: string };
+    },
+    key: string,
+  ) => {
+    const registrationId = overlay?.getReadyRegistrationId();
+    if (!business || !registrationId || inboxOpening !== null) return;
+    cancelDial();
+    setRetry(null);
+    setNotice("");
+    setForcedHost(null);
+    setInboxOpening(key);
+    setSelection({ hostId: target.hostId, reconnect: true, retryDenied: true });
+    void business
+      .openHostSession(
+        {
+          hostId: target.hostId,
+          registrationId,
+          displayName: target.hostTitle,
+          sessionId: target.sessionId,
+          ...(target.pending ? { pending: target.pending } : {}),
+        },
+        () => isCurrentHome() && overlay?.getReadyRegistrationId() === registrationId,
+      )
+      .then((result) => {
+        if (!isCurrentHome()) return;
+        setInboxOpening(null);
+        if (result.ok) {
+          closeGlobalInbox();
+          if (result.pendingSettled) showToast("该待处理项已结算，已打开对应会话", "info");
+        } else {
+          showToast("无法打开目标会话，请检查电脑连接或权限", "warn");
+        }
+      });
   };
   const computers = new Map<string, Computer>();
   for (const instance of instances.rows ?? []) {
@@ -355,6 +420,24 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
               selected={selected} disabled={!pressable} onPress={pressable ? () => chooseComputer(computer.hostId) : undefined} />;
           })}
         </ComputerRail>
+        {business && Boolean(available?.length) && (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="全局待处理收件箱"
+            disabled={connectingId !== null}
+            onPress={openGlobalInbox}
+            style={({ pressed }) => [
+              styles.inboxChip,
+              {
+                borderColor: colors.border,
+                backgroundColor: pressed ? colors.bgRow : colors.bgPillIdle,
+                opacity: connectingId !== null ? 0.45 : 1,
+              },
+            ]}
+          >
+            <Text style={text(fonts.tiny, { color: colors.text, weight: "600" })}>收件箱</Text>
+          </Pressable>
+        )}
         <MenuButton label="电脑管理与任务概览" onPress={() => { Keyboard.dismiss(); setComputerPicker(true); }}>
           <View style={styles.moreIcon}>
             <DotIcon size={3} color={colors.textSecondary} /><DotIcon size={3} color={colors.textSecondary} /><DotIcon size={3} color={colors.textSecondary} />
@@ -385,10 +468,15 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
       </View>}
     </>}
     <CodexSheet visible={visible && computerPicker} title="选择电脑" bottomInset={insets.bottom} onClose={closeComputerPicker}>
-      {business && ready && !instances.failure && Boolean(available?.length) &&
-        <ActionButton label={overviewBusy ? "正在读取任务概览…" : overviewRequest ? "刷新任务概览" : "查看各电脑任务"}
-          style={{ marginHorizontal: metrics.space.xl }} disabled={overviewBusy || connectingId !== null}
-          onPress={() => setOverviewRequest((request) => request + 1)} />}
+      {business && ready && !instances.failure && Boolean(available?.length) && (
+        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: metrics.space.sm, marginHorizontal: metrics.space.xl }}>
+          <ActionButton label="全局收件箱" variant="primary" size="sm" disabled={connectingId !== null}
+            onPress={openGlobalInbox} />
+          <ActionButton label={overviewBusy ? "正在读取任务概览…" : overviewRequest ? "刷新任务概览" : "查看各电脑任务"}
+            size="sm" disabled={overviewBusy || connectingId !== null}
+            onPress={() => setOverviewRequest((request) => request + 1)} />
+        </View>
+      )}
       {[...computers.values()].map(computer => {
         const mode = computer.instance?.mode === "shared" ? "共享" : computer.instance?.mode === "exclusive" ? "独享" : undefined;
         const connectedHere = active?.hostId === computer.hostId;
@@ -418,6 +506,45 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
           business.disconnect();
         }} />}
     </CodexSheet>
+    <GlobalInboxSheet
+      visible={visible && inboxOpen}
+      bottomInset={insets.bottom}
+      hosts={[...computers.values()].map<GlobalInboxHostEntry>((computer) => ({
+        hostId: computer.hostId,
+        title: computer.title,
+        iconKey: computer.iconKey,
+        presence: computerPresence(instances, computer.hostId),
+        canConnect: Boolean(computer.instance && instanceAvailability(computer.instance, accountId).connect),
+        denied: instances.denied.has(computer.hostId),
+      }))}
+      overviews={overview}
+      busy={overviewBusy}
+      ready={ready}
+      openingKey={inboxOpening}
+      onRefresh={() => setOverviewRequest((request) => request + 1)}
+      onClose={closeGlobalInbox}
+      onOpenPending={(item: PlatformHostOverviewPendingItem, hostTitle: string) =>
+        openFromInbox(
+          {
+            hostId: item.hostId,
+            hostTitle,
+            sessionId: item.sessionId,
+            pending: { kind: item.kind, pendingId: item.pendingId },
+          },
+          `${item.hostId}:${item.kind}:${item.pendingId}`,
+        )
+      }
+      onOpenRunning={(item: PlatformHostOverviewRunningItem, hostTitle: string) =>
+        openFromInbox(
+          {
+            hostId: item.hostId,
+            hostTitle,
+            sessionId: item.sessionId,
+          },
+          `run:${item.hostId}:${item.sessionId}`,
+        )
+      }
+    />
     <Drawer visible={visible && drawer} onClose={() => setDrawer(false)} title="Cetus"
       brand={<Image source={whaleMark} style={{ width: 34, height: 34 }} resizeMode="contain" />}>
       <View style={[styles.accountEntry, { backgroundColor: colors.bgRow, borderColor: colors.border }]}>
@@ -542,6 +669,8 @@ const styles = StyleSheet.create({
   computerChips: { paddingLeft: metrics.space.lg, paddingRight: metrics.space.xs, gap: metrics.space.sm, alignItems: "center" },
   computerChip: { maxWidth: 195, minHeight: 44, paddingHorizontal: 14, paddingVertical: metrics.space.sm,
     flexDirection: "row", alignItems: "center", gap: metrics.space.sm, borderRadius: 22, borderWidth: 1 },
+  inboxChip: { minHeight: 36, paddingHorizontal: 12, borderRadius: 18, borderWidth: 1,
+    alignItems: "center", justifyContent: "center" },
   moreIcon: { flexDirection: "row", alignItems: "center", gap: 3 },
   connectionStatus: { flexDirection: "row", alignItems: "center", gap: metrics.space.sm,
     paddingHorizontal: metrics.space.xl, paddingVertical: metrics.space.sm },

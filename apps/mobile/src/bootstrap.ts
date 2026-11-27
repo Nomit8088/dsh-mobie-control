@@ -59,6 +59,7 @@ import { createPlatformNotificationRuntime } from "./native/platform-notificatio
 import { resolvePlatformOrigin } from "./contracts/platform-transport.ts";
 import { PlatformBusinessStore } from "./store/platform-business.ts";
 import { PlatformRecentSessions } from "./store/platform-recent.ts";
+import { PlatformOfflineOutbox } from "./store/platform-outbox.ts";
 import { allowsCachedHost, computerPresence, PlatformComputers } from "./store/platform-computers.ts";
 import { PlatformBackground } from "./store/platform-background.ts";
 import { PlatformPush } from "./store/platform-push.ts";
@@ -120,6 +121,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
   let platformAccount: PlatformAccountClient | undefined;
   let platformBusiness: PlatformBusinessStore | undefined;
   let platformRecent: PlatformRecentSessions | undefined;
+  let platformOutbox: PlatformOfflineOutbox | undefined;
   let platformComputers: PlatformComputers | undefined;
   let platformBackground: PlatformBackground | undefined;
   let platformPush: PlatformPush | undefined;
@@ -137,6 +139,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
       update = createNativeUpdateBridge(platformOrigin);
       const platformStorage = createNativePlatformStore();
       const recent = new PlatformRecentSessions(platformStorage);
+      const outbox = new PlatformOfflineOutbox(platformStorage);
       const platformClient = createPlatformAccountClient({
         transport: platformTransport,
         crypto,
@@ -156,6 +159,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
             platformBackground?.invalidate();
             platformBusiness?.invalidateConnections();
             recent.setSession(null);
+            outbox.setSession(null);
             platformOverlay?.invalidate();
           }
           platformBusiness?.disconnect();
@@ -163,9 +167,11 @@ export async function createAppDependencies(): Promise<AppDependencies> {
         onLoginRetired: async () => {
           if (platformPush?.invalidate() === false) throw new Error("Local push retirement failed");
           await recent.retireLogin();
+          await outbox.retireLogin();
         },
         onRegistrationChanged: () => platformOverlay?.refresh(),
         onScopeRetired: async (scope) => {
+          outbox.retireScope(scope);
           const retired = await notifications.retire(scope);
           if (!retired.completed) throw new Error("Platform notification retirement did not complete");
         },
@@ -176,6 +182,8 @@ export async function createAppDependencies(): Promise<AppDependencies> {
         throw new Error("Platform account state could not be recovered: " + initialized.error);
       }
       await recent.init(platformClient.getAuthorizedSession());
+      await outbox.init(platformClient.getAuthorizedSession());
+      platformOutbox = outbox;
       const computers = new PlatformComputers({ account: platformClient, storage: platformStorage,
         onListVerified: allowed => platformBusiness?.reconcileHosts(allowed) });
       computers.syncSession();
@@ -203,6 +211,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
       platformClient.subscribeSession(() => {
         computers.syncSession();
         recent.setSession(platformClient.getAuthorizedSession());
+        outbox.setSession(platformClient.getAuthorizedSession());
         syncNativeLogin();
         platformBackground?.schedule();
       });
@@ -216,6 +225,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
         settings: settingsStore,
         newSessionSettings: createSecureStore("dsh-mobile/new-session-drafts/v1/", { strict: true }),
         recent,
+        outbox,
         verifiedRegistration: computers.getRegistration,
         allowsReminder: (hostId, kind) => platformBackground?.allowsReminder(hostId, kind) ?? false,
         onPendingReminderClosed: (hostId, eventId) => platformPush?.retireEvent(hostId, eventId),
@@ -235,6 +245,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
           }
           syncNativeLogin();
           recent.confirmRegistration(registration);
+          outbox.confirmRegistration(registration);
           platformBackground?.schedule();
         },
       });
@@ -384,6 +395,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
     ...(platformOverlay ? { platformOverlay } : {}),
     ...(platformBusiness ? { platformBusiness } : {}),
     ...(platformRecent ? { platformRecent } : {}),
+    ...(platformOutbox ? { platformOutbox } : {}),
     ...(platformComputers ? { platformComputers } : {}),
     ...(platformBackground ? { platformBackground } : {}),
     ...(platformPush ? { platformPush } : {}),

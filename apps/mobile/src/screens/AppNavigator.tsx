@@ -71,6 +71,7 @@ export function AppNavigator() {
   const cachedRow = cachedHost?.sessionList?.find(row => row.sessionId === cachedChat?.sessionId)
     ?? cachedHost?.sessions.find(row => row.sessionId === cachedChat?.sessionId);
   const cachedWorkspace = cachedHost?.workspaces?.find(row => row.workspaceId === cachedRow?.workspaceId)?.title;
+  const cachedHostScope = cachedChat ? recent?.getCachedHostScope(cachedChat.hostId) ?? null : null;
   const history = cachedChat ? recent?.getHistory(cachedChat.hostId, cachedChat.sessionId, cachedChat.bindingId) ?? null : null;
   const visibleHost = newSession?.scope.hostId ?? cachedChat?.hostId ?? active?.hostId;
   const computerTitle = useSyncExternalStore(platformComputers?.subscribe ?? noComputersSubscription, () => visibleHost
@@ -215,7 +216,9 @@ export function AppNavigator() {
     {route.name === "home" && liveChat && business && businessState?.active && selected !== null &&
       <PlatformChatScreen key={`${JSON.stringify(businessState.active)}:${selected}`} business={business} state={businessState}
         sessionId={selected} computerTitle={computerTitle} onBack={closeChat} />}
-    {cachedChat && <PlatformCachedChatScreen key={`${cachedChat.bindingId}:${cachedChat.sessionId}`} title={cachedRow?.title || cachedChat.sessionId}
+    {cachedChat && <PlatformCachedChatScreen key={`${cachedChat.bindingId}:${cachedChat.sessionId}`}
+      sessionId={cachedChat.sessionId} scope={cachedHostScope?.scope ?? null} registrationEpoch={cachedHostScope?.registrationEpoch}
+      title={cachedRow?.title || cachedChat.sessionId}
       computer={computerTitle || cachedHost?.displayName || "电脑"} workspace={cachedWorkspace} history={history}
       status={cachedChatStatus} onBack={closeChat} onRetry={retryChat} />}
     {route.name === "platform_account" && platformAccount &&

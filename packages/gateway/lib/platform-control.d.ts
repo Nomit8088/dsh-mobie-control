@@ -1,4 +1,4 @@
-import { type BusinessLease, type ControlOperation, type HostPolicySnapshot, type LoginRevocation, type PhoneRegistration, type PlatformBusinessBinding, type PlatformComputerDirectory, type PlatformInstance, type PlatformSessionInventoryReport } from '@dsh-mobile/protocol';
+import { type BusinessLease, type ControlOperation, type HostPolicySnapshot, type LoginRevocation, type PhoneRegistration, type PlatformBusinessBinding, type PlatformComputerDirectory, type PlatformInstance, type PlatformInstancePresence, type PlatformSessionInventoryReport } from '@dsh-mobile/protocol';
 import { type PlatformControlTestCapability } from './platform-control-test-capability.ts';
 import { type OverlayView } from './platform-overlay.ts';
 import { ControlSyncPendingError, controlAckResultDigest, hostAliasMaxLength, phoneAliasMaxLength, type ConsoleDelivery, type ConsoleHost, type ConsoleHostAccess, type ConsoleOperation, type ConsolePhone, type ControlAck, type ControlDelivery, type ControlDeliveryResult, type ControlIntent, type ControlPoll, type ControlStore, type HostRegistrationInput, type LeaseEligibilityInput, type PhoneRegistrationInput } from './platform-control-helpers.ts';
@@ -46,6 +46,7 @@ export declare class PlatformControl {
     } | null;
     private instanceRows;
     instances(accountId: string, admin?: boolean): PlatformInstance[];
+    hostPresence(hostId: string, now: number): PlatformInstancePresence | null;
     appComputerDirectory(accountId: string, now: number): PlatformComputerDirectory;
     private registrationRows;
     private registrationView;

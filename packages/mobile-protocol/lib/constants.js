@@ -53,6 +53,8 @@ export const BRIDGE_CAPABILITIES = [
     "workspace/create",
     "workspace/rename",
     "workspace/remove",
+    "workspace/git-diff",
+    "workspace/tree",
     "control/catalog",
     /** Host slash-command catalog for the current session. Conditional. */
     "command/list",

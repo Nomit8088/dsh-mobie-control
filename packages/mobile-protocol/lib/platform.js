@@ -5,6 +5,7 @@ export const PLATFORM_SCHEMA_VERSION = 1;
 export const PLATFORM_OVERLAY_ENROLL_PATH = '/api/v1/overlay/enroll';
 export const PLATFORM_OVERLAY_NODES_PATH = '/api/v1/overlay/nodes';
 export const PLATFORM_BUSINESS_BINDINGS_PATH = '/api/v1/business-bindings';
+export const PLATFORM_BUSINESS_CONNECT_PATH = '/api/v1/business-connect';
 /** Domain-separated tuple. Consumers hash its UTF-8 bytes with SHA-256. */
 export function platformBindingIdInput(s) {
     return JSON.stringify(['dsh-mobile/platform-binding/v1', s.platformId, s.platformOrigin, s.hostId,

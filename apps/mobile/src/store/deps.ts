@@ -23,6 +23,7 @@ import type { PlatformOverlay } from "../agent/platform-overlay.ts";
 import type { PlatformAccountClient } from "../agent/platform-account.ts";
 import type { PlatformBusinessStore } from "./platform-business.ts";
 import type { PlatformRecentSessions } from "./platform-recent.ts";
+import type { PlatformOfflineOutbox } from "./platform-outbox.ts";
 import type { PlatformComputers } from "./platform-computers.ts";
 import type { PlatformBackground } from "./platform-background.ts";
 import type { NotificationSettings } from "../native/notification-settings.ts";
@@ -40,6 +41,7 @@ export interface AppDependencies {
   /** Business sessions/approval/files backed by a platform-authorized instance. */
   platformBusiness?: PlatformBusinessStore;
   platformRecent?: PlatformRecentSessions;
+  platformOutbox?: PlatformOfflineOutbox;
   platformComputers?: PlatformComputers;
   platformBackground?: PlatformBackground;
   platformPush?: PlatformPush;

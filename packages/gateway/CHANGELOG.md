@@ -4,6 +4,7 @@
 
 ## Unreleased
 
+- 新增批量建连预检接口 `POST /api/v1/business-connect`（沿用 `lease-request` 持钥证明与原有成员/手机授权/策略/租约账本校验，未放宽任何安全检查），单次请求原子返回 `{ schemaVersion: 1, binding, lease, presence }` 并压缩 App 冷启动与重连 RTT；拒绝对齐 `/api/v1/business-leases` 的结构化 `reason`（防未知宿主枚举）。[平台接口](../../docs/shared/platform.md#http-与持钥证明)
 - 新增非 FCM 离线提醒通道（轻量 Webhook 通知桥），SQLite schema 升级至 11（兼容 1–10 迁移）：支持飞书、企业微信、钉钉、Bark、Gotify 与通用 Webhook，提供账号级配置、电脑/事件筛选、在线抑制、冷却与「试发测试提醒」；沿用 `push/v1` 事件去重、短期授权证据、会话 ACL 与撤销围栏，严格只发送脱敏提醒；内置 SSRF/DNS 重绑定防护（强制公网 HTTPS、禁私网/回环/Tailscale IP、禁 3xx、限响应体积与超时）、URL/密钥脱敏、指数退避重试与 5 次失败自动熔断；新增 Web 后台 `/me/webhooks` 与 `/api/v1/me/webhooks*`、App 持钥接口 `/api/v1/app/push/webhooks*` 及 `X-Platform-Push-Version: 2` 多 provider 能力协商（旧客户端向后兼容）。可通过 `CETUS_WEBHOOK_PUSH_DISABLED=1` 全局关闭。[独立推送运维](../../docs/gateway/operations.md#独立推送)
 - 拆分 `platform-control.ts`（抽出 `platform-control-helpers.ts`、`platform-control-policy.ts`），保持既有导出与行为不变；清理发行版测试夹具中的 `mobile/v2` 引用（保留拒绝验证）。
 - 重做账号关系画布与实例权限侧栏，明确设备审核、成员资格、手机授权和 Bridge 同步状态。重复提交相同审核决定不会再推进修订。 [管理设备与账号](../../docs/gateway/operations.md#管理设备与账号)

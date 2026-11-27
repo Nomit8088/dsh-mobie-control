@@ -4,7 +4,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { isPlatformBase64url, parsePlatformSessionInventoryReport, parsePlatformSigned, parsePlatformTimeRequest,
   parseOverlayEnrollRequest, parseOverlayNodeRequest, parsePlatformAppVersionReport, parseSessionShareAuthorizationRequest, platformCanonicalJson, platformShareTargetBytes,
   PLATFORM_OVERLAY_ENROLL_PATH as enrollPath, PLATFORM_OVERLAY_NODES_PATH as nodePath, PLATFORM_APP_VERSION_REPORT_PATH, PLATFORM_BRIDGE_SESSION_REPORTS_PATH,
-  PLATFORM_BUSINESS_BINDINGS_PATH, PLATFORM_INSTANCE_PRESENCE_HEADER, PLATFORM_INSTANCE_PRESENCE_VERSION,
+  PLATFORM_BUSINESS_BINDINGS_PATH, PLATFORM_BUSINESS_CONNECT_PATH, PLATFORM_INSTANCE_PRESENCE_HEADER, PLATFORM_INSTANCE_PRESENCE_VERSION,
   PLATFORM_APP_PROFILE_PATH, PLATFORM_APP_PROFILE_NAME_PATH, PLATFORM_APP_PROFILE_PASSWORD_PATH,
   PLATFORM_SHARE_AUTHORIZATIONS_PATH, PLATFORM_SHARE_RECEIPT_LIFETIME_MS,
   PLATFORM_NAS_REPORT_PATH, PLATFORM_NAS_AUTHORIZE_PATH, parseNasAuthorization, parseNasReport,
@@ -64,6 +64,7 @@ const proofRoutes = {
   [PLATFORM_APP_PUSH_WEBHOOK_TEST_PATH]: ['app-register', 'POST', false],
   '/api/v1/business-leases': ['lease-request', 'POST', false],
   [PLATFORM_BUSINESS_BINDINGS_PATH]: ['lease-request', 'POST', false],
+  [PLATFORM_BUSINESS_CONNECT_PATH]: ['lease-request', 'POST', false],
   '/api/v1/bridge/registrations': ['host-register', 'POST', true],
   '/api/v1/bridge/control': ['host-control', 'GET', true],
   '/api/v1/bridge/control-acks': ['host-control-ack', 'POST', true],
@@ -486,6 +487,25 @@ export class PlatformApi {
             && subject.deviceId === current.issuer, 'auth/invalid');
           return { binding: this.control.businessBinding({ accountId: subject.accountId, hostId: input.hostId,
             registrationId: input.registrationId, deviceId: subject.deviceId, now, loginSessionId: current.loginSessionId ?? undefined }) };
+        })); return;
+      }
+      case PLATFORM_BUSINESS_CONNECT_PATH: {
+        const input = exact(body, { hostId: hostIdCheck, registrationId: registrationCheck });
+        jsonResponse(res, 200, consume(now => {
+          const current = identity();
+          const subject = current.subject;
+          requirePlatform(subject && current.loginSessionId && input.hostId === subject.hostId
+            && input.registrationId === subject.registrationId && subject.deviceId === current.issuer, 'auth/invalid');
+          const claims = this.control.leaseEligibility({ hostId: input.hostId, registrationId: input.registrationId,
+            accountId: subject.accountId, loginSessionId: current.loginSessionId });
+          requirePlatform(claims.deviceKeyFingerprint === current.keyFingerprint, 'auth/invalid');
+          const binding = this.control.businessBinding({ accountId: subject.accountId, hostId: input.hostId,
+            registrationId: input.registrationId, deviceId: subject.deviceId, now, loginSessionId: current.loginSessionId });
+          const lease: BusinessLease = { ...claims, leaseId: platformId('lease_') };
+          const signed = this.signing.issue({ schemaVersion: 1, purpose: 'business-lease', payload: lease }, { kind: 'host', hostId: input.hostId });
+          this.control.recordLease(lease);
+          const presence = this.control.hostPresence(input.hostId, now);
+          return { schemaVersion: 1 as const, binding, lease: signed, presence };
         })); return;
       }
       case PLATFORM_SHARE_AUTHORIZATIONS_PATH: {

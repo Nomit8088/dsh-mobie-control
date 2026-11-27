@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { ActivityIndicator, Modal, Pressable, ScrollView, Text, View } from "react-native";
-import type { TurnDiffPatch, TurnDiffSummary } from "@dsh-mobile/protocol";
+import type { TurnDiffFile, TurnDiffPatch, TurnDiffSummary } from "@dsh-mobile/protocol";
 import type { DiffLineSelection, DiffQuotedLine } from "../../chat/diff-quote.ts";
 import type { PlatformBusinessStore } from "../../store/platform-business.ts";
 import { useTheme } from "../../theme/ThemeProvider.tsx";
@@ -48,6 +48,8 @@ export function TurnDiffModal({
   eventSeq,
   summary,
   initialIndex,
+  headerSubtitle,
+  loadPatch,
   onClose,
   onQuoteDiff,
 }: {
@@ -57,6 +59,8 @@ export function TurnDiffModal({
   eventSeq: number;
   summary: TurnDiffSummary;
   initialIndex: number;
+  headerSubtitle?: string | undefined;
+  loadPatch?: ((file: TurnDiffFile, signal: AbortSignal) => Promise<TurnDiffPatch | null>) | undefined;
   onClose: () => void;
   onQuoteDiff?: ((selection: DiffLineSelection) => void) | undefined;
 }) {
@@ -92,9 +96,12 @@ export function TurnDiffModal({
         setPatchCache((previous) => ({ ...previous, [fileIndex]: value }));
       }
     };
-    void business.readTurnDiffPatch(sessionId, eventSeq, fileIndex, abort.signal).then(settle).catch(() => settle(null));
+    const fetchPatch = loadPatch
+      ? loadPatch(activeFile, abort.signal)
+      : business.readTurnDiffPatch(sessionId, eventSeq, fileIndex, abort.signal);
+    void fetchPatch.then(settle).catch(() => settle(null));
     return () => abort.abort();
-  }, [activeFile, business, eventSeq, fileIndex, hasCached, sessionId, visible]);
+  }, [activeFile, business, eventSeq, fileIndex, hasCached, loadPatch, sessionId, visible]);
 
   const language = activeFile ? diffLanguageForPath(activeFile.path) : null;
   const syntaxPalette = SYNTAX_COLORS[resolvedScheme];
@@ -269,7 +276,7 @@ export function TurnDiffModal({
             </Text>
             {activeFile ? (
               <Text numberOfLines={1} ellipsizeMode="middle" style={text(fonts.micro, { color: colors.textSecondary })}>
-                {`${activeFile.path} · +${activeFile.added} −${activeFile.deleted}`}
+                {[headerSubtitle, `${activeFile.path} · +${activeFile.added} −${activeFile.deleted}`].filter(Boolean).join(" · ")}
               </Text>
             ) : null}
           </View>

@@ -276,6 +276,14 @@ export class PlatformControl {
     return this.instanceRows(accountId, admin).map(row => row.host);
   }
 
+  hostPresence(hostId: string, now: number): PlatformInstancePresence | null {
+    const { contact, lastContactAt } = this.hostContact(hostId, now);
+    if (contact === 'unobserved' || lastContactAt === null) return null;
+    const validForMs = contact === 'online'
+      ? PLATFORM_INSTANCE_PRESENCE_MS - Math.max(0, now - lastContactAt) : PLATFORM_INSTANCE_PRESENCE_MS;
+    return { hostId, state: contact, validForMs };
+  }
+
   appComputerDirectory(accountId: string, now: number): PlatformComputerDirectory {
     const rows: PlatformInstance[] = [];
     const presence: PlatformInstancePresence[] = [];
@@ -283,11 +291,8 @@ export class PlatformControl {
       rows.push(host);
       if (memberStatus !== 'enabled' || host.status !== 'enabled' || host.approval !== 'approved'
         || (host.mode === 'exclusive' && host.exclusiveOwnerAccountId !== accountId)) continue;
-      const { contact, lastContactAt } = this.hostContact(host.hostId, now);
-      if (contact === 'unobserved' || lastContactAt === null) continue;
-      const validForMs = contact === 'online'
-        ? PLATFORM_INSTANCE_PRESENCE_MS - Math.max(0, now - lastContactAt) : PLATFORM_INSTANCE_PRESENCE_MS;
-      presence.push({ hostId: host.hostId, state: contact, validForMs });
+      const item = this.hostPresence(host.hostId, now);
+      if (item) presence.push(item);
     }
     return { schemaVersion: 1, rows, presence };
   }

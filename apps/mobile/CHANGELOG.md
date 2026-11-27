@@ -4,6 +4,10 @@
 
 ## Unreleased
 
+- 建连 RTT 压缩：App 优先通过 `POST /api/v1/business-connect` 单次持钥请求获取 binding、lease 与 presence，遇旧版 Gateway 自动无缝降级回原有的并发 `/business-bindings` + `/business-leases` 路径并按当前登录期缓存降级标记。
+- 跨电脑全局待处理收件箱：扩展 `PlatformBusinessStore` 多机并发只读概览并新增 `openHostSession`，在 `PlatformHomeScreen` 提供「收件箱」入口与 `GlobalInboxSheet`（仅前台内存态、关闭/切后台/90 秒后清空），聚合各台可连接电脑的待审批（含风险级别）/待回答卡片、运行中会话及不可达/未知状态，点击可一键切换目标电脑并直达目标会话与对应待处理项。
+- 弱网/离线待发队列：新增按「平台 + 登录 + 设备钥 + 登记代次 + 电脑绑定 + 会话」隔离的本机加密待发队列 `PlatformOfflineOutbox`；在 `PlatformCachedChatScreen` 底部支持离线撰写、查看、编辑与删除；恢复连接进入 `PlatformChatScreen` 后严禁自动静默发送，而是在输入区上方展示 `OfflineOutboxBar` 由用户逐条显式「确认发送」、编辑或移除，登出/换号/失权/单会话撤销时自动退役清理。
+- 工作区累计 Git Diff 与只读文件树：协商 `workspace/git-diff` 与 `workspace/tree` 后在会话详情新增「工作区变更」与「工作区文件」入口；累计 Git Diff 直接复用 `TurnDiffModal`（Prism 语法高亮、横屏切换、点击行范围引用回输入框），只读文件树（`WorkspaceTreeSheet`）支持分页懒加载目录并复用 `DeliverablePreviewModal` 离线查看受限源码。
 - 新增 Webhook 离线提醒管理页（`设置 → 通知与后台 → Webhook 离线提醒` 及单台电脑「电脑设置 → 通知 → Webhook 离线提醒」直达入口，`WebhookSettingsScreen` + `store/platform-webhooks.ts`）与平台持钥 API 客户端方法，支持按当前电脑筛选/预选新建通道、查看每台电脑关联状态摘要、增删改飞书/企业微信/钉钉/Bark/Gotify/通用 Webhook、查看健康/熔断状态并一键试发测试提醒；推送能力协商兼容多 provider 列表。
 - 全屏高亮 Diff 审查与横屏适配：放开 `app.json` 横屏旋转并新增可选原生 `setScreenOrientation` 能力，在交付物预览弹窗与全屏 Diff 审查弹窗支持快捷横竖屏切换；回合差异内联面板与新建 `TurnDiffModal` 接入 Prism 语法高亮、文件切换、自动换行开关，以及点击代码行框选范围引用回输入框（`diff-quote.ts`）。
 - 长粘贴自动转文本附件：在支持附件的会话与新建会话输入区取消硬截断，粘贴超过 4000 字符的长文本时保留原草稿并自动生成 `.txt` 缓存附件加入上传列表（`long-text.ts` + `createTextAttachment`）。

@@ -1,5 +1,5 @@
-import { CAP_ATTACHMENT, CAP_PLATFORM_SESSION_ACCESS, CAP_SESSION_ATTACHMENT, CAP_SESSION_REFERENCES, CAP_SESSION_TURN_DIFF, GOAL_MAX_OBJECTIVE_CHARS, type SessionGoalAction, type DeliverableTarget, type HostCommandSummary, type HostSkillSummary, type ImageMediaType, type ModelSelection, type QuestionItem, type SessionJob, type SessionRecord, type SessionSubagent, type TurnDiffSummary } from "@dsh-mobile/protocol";
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { CAP_ATTACHMENT, CAP_PLATFORM_SESSION_ACCESS, CAP_SESSION_ATTACHMENT, CAP_SESSION_REFERENCES, CAP_SESSION_TURN_DIFF, CAP_WORKSPACE_GIT_DIFF, CAP_WORKSPACE_TREE, GOAL_MAX_OBJECTIVE_CHARS, utf8, type SessionGoalAction, type DeliverableTarget, type HostCommandSummary, type HostSkillSummary, type ImageMediaType, type ModelSelection, type QuestionItem, type SessionJob, type SessionRecord, type SessionSubagent, type TurnDiffSummary, type WorkspaceTreeEntry } from "@dsh-mobile/protocol";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { Alert, Animated, AppState, Easing, FlatList, Keyboard, Pressable, Share, Text, TextInput, View } from "react-native";
 
 import { getNativeModule } from "../../modules/dsh-mobile-native/index.ts";
@@ -39,6 +39,9 @@ import { FileTypeBadge } from "../ui/codex/FileTypeBadge.tsx";
 import { activeTurnIndexFromVisibleRows, extractTurnAnchors, type TurnAnchor } from "../ui/codex/turn-scrubber-model.ts";
 import { TurnDiffModal } from "../ui/codex/TurnDiffModal.tsx";
 import { TurnDiffPanel } from "../ui/codex/TurnDiffPanel.tsx";
+import { OfflineOutboxBar } from "../ui/codex/OfflineOutboxBar.tsx";
+import { WorkspaceTreeSheet } from "../ui/codex/WorkspaceTreeSheet.tsx";
+import type { OfflineOutboxItem } from "../store/platform-outbox.ts";
 import { CodexComposer, ComposerIconButton } from "../ui/codex/Composer.tsx";
 import { ComposerSuggestions, type ComposerSuggestion } from "../ui/codex/ComposerSuggestions.tsx";
 import { CameraIcon, ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, CloseIcon, FileIcon, GalleryIcon, RefreshIcon, SparkIcon, StopIcon } from "../ui/codex/icons.tsx";
@@ -79,6 +82,10 @@ import {
   type SubagentDetailState,
 } from "./platform-chat/types.ts";
 
+const noOutboxSub = () => () => {};
+const EMPTY_OUTBOX_SNAPSHOT = { revision: 0, totalItems: 0 } as const;
+const emptyOutboxSnap = () => EMPTY_OUTBOX_SNAPSHOT;
+
 export function PlatformChatScreen({ business, state, sessionId, computerTitle, onBack }: {
   business: PlatformBusinessStore;
   state: PlatformBusinessState;
@@ -92,6 +99,11 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
   const insets = useScreenInsets();
   const showToast = useAppStore((storeState) => storeState.showToast);
   const pluginClipboard = useAppStore((storeState) => storeState.deps.pluginClipboard);
+  const platformOutbox = useAppStore((storeState) => storeState.deps.platformOutbox);
+  const outboxSnap = useSyncExternalStore(
+    platformOutbox?.subscribe ?? noOutboxSub,
+    platformOutbox?.getSnapshot ?? emptyOutboxSnap,
+  );
   const owner = state.active;
   const mounted = useRef(false);
   const action = useRef(false);
@@ -158,7 +170,23 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
   const [imagePreview, setImagePreview] = useState<ImagePreviewState | null>(null);
   const [imagePreviewNotice, setImagePreviewNotice] = useState("");
   const imagePreviewAbort = useRef<AbortController | null>(null);
-  const [diffModal, setDiffModal] = useState<{ eventSeq: number; summary: TurnDiffSummary; initialIndex: number } | null>(null);
+  const [diffModal, setDiffModal] = useState<{
+    kind: "turn" | "workspace";
+    eventSeq: number;
+    summary: TurnDiffSummary;
+    initialIndex: number;
+    headerSubtitle?: string | undefined;
+  } | null>(null);
+  const [workspaceFilePreview, setWorkspaceFilePreview] = useState<{
+    path: string;
+    name: string;
+    loading: boolean;
+    file?: { name: string; mode: "code" | "markdown"; bytes: Uint8Array } | undefined;
+    error?: { message: string; retry?: boolean } | undefined;
+  } | null>(null);
+  const workspaceFileAbort = useRef<AbortController | null>(null);
+  const [outboxSendingId, setOutboxSendingId] = useState<string | null>(null);
+  const [outboxUnknownIds, setOutboxUnknownIds] = useState<ReadonlySet<string>>(() => new Set());
 
   useEffect(() => () => pluginClipboard?.retire(), [pluginClipboard]);
 
@@ -318,6 +346,12 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
   const canReadModel = state.caps.includes("session/settings/get");
   const canListCommands = state.caps.includes("command/list");
   const canListSkills = state.caps.includes("skill/list");
+  const canReadWorkspaceGitDiff = state.caps.includes(CAP_WORKSPACE_GIT_DIFF);
+  const canReadWorkspaceTree = state.caps.includes(CAP_WORKSPACE_TREE);
+  const outboxItems = useMemo(
+    () => (platformOutbox && owner ? platformOutbox.getItems(owner, sessionId) : []),
+    [outboxSnap.revision, owner, platformOutbox, sessionId],
+  );
   const composerTrigger = useComposerTrigger(draft.text, canWrite && draftReady && !busy && sheet === null,
     canListCommands || !canListSkills ? "commands" : "skills");
   const trigger = composerTrigger.trigger;
@@ -446,9 +480,16 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
     setImagePreview(null);
     setImagePreviewNotice("");
     setDiffModal(null);
+    workspaceFileAbort.current?.abort();
+    workspaceFileAbort.current = null;
+    setWorkspaceFilePreview(null);
+    setOutboxSendingId(null);
+    setOutboxUnknownIds(new Set());
     return () => {
       imagePreviewAbort.current?.abort();
       imagePreviewAbort.current = null;
+      workspaceFileAbort.current?.abort();
+      workspaceFileAbort.current = null;
     };
   }, [business, owner, sessionId]);
   useEffect(() => { reloadModel(); }, [business, owner, sessionId, canReadModel]);
@@ -1063,6 +1104,105 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
   });
   const selectFile = (seq: number, index: number) => openFile({ seq, index, mode: "preview", fromList: false });
 
+  const openWorkspaceGitDiff = () => run(async () => {
+    const controller = new AbortController();
+    const summary = await business.readWorkspaceGitDiffSummary(sessionId, controller.signal);
+    if (!current()) return;
+    if (summary === null) return "当前会话没有可用的工作区目录";
+    if (!summary.isGitRepo) return "当前工作区不是 Git 仓库";
+    if (summary.files.length === 0) {
+      return `工作区暂无未提交变更${summary.branch ? `（${summary.branch}）` : ""}`;
+    }
+    closeSheet();
+    setDiffModal({
+      kind: "workspace",
+      eventSeq: 0,
+      summary,
+      initialIndex: summary.files[0]?.index ?? 0,
+      headerSubtitle: summary.branch ? `${summary.branch} · 工作区累计变更` : "工作区累计变更",
+    });
+  }, "暂时无法读取工作区 Git 变更");
+
+  const openWorkspaceFile = (entry: WorkspaceTreeEntry) => {
+    if (!current() || !canReadWorkspaceTree) return;
+    if (entry.readable === false) {
+      showToast("文件超过只读预览上限（256 KiB）", "warn");
+      return;
+    }
+    workspaceFileAbort.current?.abort();
+    const controller = new AbortController();
+    workspaceFileAbort.current = controller;
+    setWorkspaceFilePreview({ path: entry.path, name: entry.name, loading: true });
+    void business
+      .readWorkspaceFile(sessionId, entry.path, controller.signal)
+      .then((result) => {
+        if (controller.signal.aborted || !current()) return;
+        const mode = previewMode(result.name, "text") === "markdown" ? "markdown" : "code";
+        setWorkspaceFilePreview({
+          path: result.path,
+          name: result.name,
+          loading: false,
+          file: { name: result.name, mode, bytes: utf8(result.content) },
+        });
+      })
+      .catch((error: unknown) => {
+        if (controller.signal.aborted || !current()) return;
+        const code = error instanceof PlatformBusinessRpcError ? error.code : undefined;
+        const message =
+          code === "file/binary-unsupported"
+            ? "二进制或非 UTF-8 文件不支持源码预览"
+            : code === "file/too-large"
+              ? "文件超过只读预览上限（256 KiB），未截断显示"
+              : code === "file/resource-forbidden"
+                ? "路径超出工作区安全边界或为符号链接，已拒绝读取"
+                : failureLabel(error, "暂时无法读取此工作区文件");
+        setWorkspaceFilePreview({
+          path: entry.path,
+          name: entry.name,
+          loading: false,
+          error: { message, retry: code !== "file/binary-unsupported" && code !== "file/too-large" && code !== "file/resource-forbidden" },
+        });
+      });
+  };
+
+  const confirmSendOutboxItem = (item: OfflineOutboxItem) => {
+    if (!owner || !platformOutbox || !canWrite || action.current || outboxSendingId !== null || !current()) return;
+    action.current = true;
+    setBusy(true);
+    setOutboxSendingId(item.id);
+    setNotice("");
+    void business
+      .sendMessage([{ type: "text", text: item.text }], "queue", { clearDraft: false })
+      .then(() => {
+        if (!current()) return;
+        platformOutbox.remove(owner, sessionId, item.id);
+        setOutboxUnknownIds((prev) => {
+          if (!prev.has(item.id)) return prev;
+          const next = new Set(prev);
+          next.delete(item.id);
+          return next;
+        });
+        showToast("已发送离线暂存消息", "success");
+      })
+      .catch((error: unknown) => {
+        if (!current()) return;
+        const code = error instanceof PlatformBusinessRpcError ? error.code : undefined;
+        if (code === "operation/unknown" || code === "transport/request-timeout" || code === "authority/unavailable") {
+          setOutboxUnknownIds((prev) => new Set([...prev, item.id]));
+          showToast("发送结果未知，请先核对对话历史后再决定是否移除", "warn");
+        } else {
+          showToast(failureLabel(error, "未能发送离线暂存消息"), "error");
+        }
+      })
+      .finally(() => {
+        action.current = false;
+        if (current()) {
+          setBusy(false);
+          setOutboxSendingId(null);
+        }
+      });
+  };
+
   const showNotice = (value: string, warning = false) => value.length > 0 && <Text accessibilityLiveRegion="polite"
     style={text(fonts.tiny, { color: warning ? colors.warn : colors.textSecondary })}>{value}</Text>;
   const button = (label: string, onPress: () => void, disabled = false) =>
@@ -1180,8 +1320,24 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
       sheetBody = <>
         {state.chat?.metrics && <SessionStatistics value={state.chat.metrics} />}
         {button(supportsFollow ? state.following ? "重新同步会话" : "接收会话更新" : "刷新会话历史", refresh)}
-        {(state.caps.includes("file") || canReadModel || hasMoreActions || planInDetails || queueInDetails || activitiesInDetails) && (
+        {(state.caps.includes("file") || canReadWorkspaceGitDiff || canReadWorkspaceTree || canReadModel || hasMoreActions || planInDetails || queueInDetails || activitiesInDetails) && (
           <Card style={cardGroup}>
+            {canReadWorkspaceGitDiff && (
+              <SheetRow
+                title="工作区变更（Git Diff）"
+                note="查看当前工作区累计改动"
+                onPress={openWorkspaceGitDiff}
+                trailing={<ChevronRightIcon color={colors.textSecondary} />}
+              />
+            )}
+            {canReadWorkspaceTree && (
+              <SheetRow
+                title="工作区文件"
+                note="只读浏览源码目录"
+                onPress={() => pushSheet("workspace-tree")}
+                trailing={<ChevronRightIcon color={colors.textSecondary} />}
+              />
+            )}
             {state.caps.includes("file") && <SheetRow title="交付文件" trailing={<ChevronRightIcon color={colors.textSecondary} />} onPress={() => {
               pushSheet("files");
               if (business.getSnapshot().files === null) refreshFiles();
@@ -1388,6 +1544,18 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
         <Text selectable style={text(fonts.small, { color: colors.textSecondary, lineHeight: Math.round(fonts.small * 1.45) })}>{reasoning}</Text>
       </Card>;
       break;
+    case "workspace-tree":
+      sheetBody = canReadWorkspaceTree ? (
+        <WorkspaceTreeSheet
+          business={business}
+          sessionId={sessionId}
+          busy={busy}
+          onOpenFile={openWorkspaceFile}
+        />
+      ) : (
+        <Text style={muted}>此电脑未提供工作区文件只读浏览</Text>
+      );
+      break;
     case "attachments":
       sheetBody = !allowAttachments ? <Text style={muted}>此电脑未开放附件</Text> : busy || !draftReady ?
         <Text accessibilityLiveRegion="polite" style={muted}>{busy ? "正在处理当前操作…" : "正在恢复会话草稿…"}</Text> : <Card style={cardGroup}>
@@ -1592,7 +1760,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
         renderItem={({ item }) => item.kind === "turnDiff" ? <TurnDiffPanel business={business} sessionId={sessionId} eventSeq={item.eventSeq}
           onOpenFullScreen={(summary, fileIndex) => {
             Keyboard.dismiss();
-            setDiffModal({ eventSeq: item.eventSeq, summary, initialIndex: fileIndex });
+            setDiffModal({ kind: "turn", eventSeq: item.eventSeq, summary, initialIndex: fileIndex });
           }} /> :
           <ChatRow row={item} expandedTools={expandedTools} onToggleTools={toggleTools}
           compactionOutcomeUnknown={pendingCompaction?.status === "unknown" && item.kind === "item" && item.item.id === compactCommand?.id}
@@ -1611,6 +1779,22 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
         )}
         {floatingJumpButton}
       </View>
+      {owner && platformOutbox && outboxItems.length > 0 && (
+        <OfflineOutboxBar
+          mode="confirm"
+          items={outboxItems}
+          canSend={canWrite}
+          busy={busy}
+          sendingId={outboxSendingId}
+          unknownIds={outboxUnknownIds}
+          onConfirmSend={confirmSendOutboxItem}
+          onEdit={(itemId, nextText) => {
+            const res = platformOutbox.update(owner, sessionId, itemId, nextText);
+            if (!res.ok) showToast(res.reason === "too-long" ? "内容超出长度限制" : "未能更新离线待发消息", "warn");
+          }}
+          onRemove={(itemId) => platformOutbox.remove(owner, sessionId, itemId)}
+        />
+      )}
       {canWrite ? <CodexComposer value={draft.text} onChange={editComposerText} {...composerTrigger.input} suggestions={suggestions}
         maxLength={allowAttachments ? null : DRAFT_LIMIT}
         onSend={() => {
@@ -1810,8 +1994,43 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
         eventSeq={diffModal.eventSeq}
         summary={diffModal.summary}
         initialIndex={diffModal.initialIndex}
+        headerSubtitle={diffModal.headerSubtitle}
+        loadPatch={
+          diffModal.kind === "workspace"
+            ? (file, signal) => business.readWorkspaceGitDiffPatch(sessionId, file.path, signal)
+            : undefined
+        }
         onClose={() => setDiffModal(null)}
         onQuoteDiff={canWrite && draftReady ? quoteDiff : undefined}
+      />
+    )}
+    {workspaceFilePreview !== null && (
+      <DeliverablePreviewModal
+        visible
+        title={workspaceFilePreview.name}
+        subtitle={
+          workspaceFilePreview.file
+            ? `${workspaceFilePreview.path} · ${formatByteSize(workspaceFilePreview.file.bytes.byteLength)}`
+            : workspaceFilePreview.path
+        }
+        file={workspaceFilePreview.file ?? null}
+        loading={workspaceFilePreview.loading}
+        error={workspaceFilePreview.error}
+        onClose={() => {
+          workspaceFileAbort.current?.abort();
+          workspaceFileAbort.current = null;
+          setWorkspaceFilePreview(null);
+        }}
+        onRetry={
+          workspaceFilePreview.error?.retry
+            ? () =>
+                openWorkspaceFile({
+                  name: workspaceFilePreview.name,
+                  path: workspaceFilePreview.path,
+                  kind: "file",
+                })
+            : undefined
+        }
       />
     )}
     <ToastHost bottomOffset={insets.bottom + 116} />

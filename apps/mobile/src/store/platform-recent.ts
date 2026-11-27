@@ -312,6 +312,11 @@ export class PlatformRecentSessions {
     return host ? { ...host.scope } : null;
   }
 
+  getCachedHostScope(hostId: string): { scope: PlatformScope; registrationEpoch: number } | null {
+    const host = this.state.hosts.find(row => row.hostId === hostId);
+    return host ? { scope: { ...host.scope }, registrationEpoch: host.registrationEpoch } : null;
+  }
+
   isCacheTarget(hostId: string, sessionId: string, bindingId?: string): boolean {
     const host = this.cachedHost(hostId, bindingId);
     return !!host && (host.sessions.some(row => row.sessionId === sessionId)

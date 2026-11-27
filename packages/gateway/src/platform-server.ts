@@ -1,6 +1,7 @@
 import { timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type RequestListener, type ServerResponse } from 'node:http';
 import { createServer as createHttpsServer, type ServerOptions as HttpsOptions } from 'node:https';
+import { PLATFORM_BUSINESS_CONNECT_PATH } from '@dsh-mobile/protocol';
 import { PlatformReleaseCatalog, PlatformReleaseError } from './platform-release.ts';
 import { requireRelease } from './platform-release-contract.ts';
 import { MAX_ARTIFACT_BYTES } from './updates.ts';
@@ -197,7 +198,7 @@ export async function startPlatform(options: PlatformStoreOptions & { signingKey
         if (!req.complete) res.setHeader('Connection', 'close');
         if (failure.status === 429) res.setHeader('Retry-After', '60');
         if (path.startsWith('/api/') || !/^\/[A-Za-z0-9_/-]*$/.test(path)) {
-          const detail = path === '/api/v1/business-leases' && failure instanceof LeasePermissionError
+          const detail = (path === '/api/v1/business-leases' || path === PLATFORM_BUSINESS_CONNECT_PATH) && failure instanceof LeasePermissionError
             ? { reason: failure.reason } : {};
           jsonResponse(res, failure.status, { error: failure.code, ...detail });
         }

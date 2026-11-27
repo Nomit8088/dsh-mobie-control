@@ -1,5 +1,5 @@
 /** Phase A centre/local storage contracts. Never serialize secret-bearing records as API views. */
-import { isPlatformBase64url, platformExact, platformInteger, PLATFORM_MAX_LIFETIME_MS } from "./platform.js";
+import { isPlatformBase64url, parseBusinessLease, parsePlatformBusinessBinding, parsePlatformSigned, platformExact, platformInteger, PLATFORM_MAX_LIFETIME_MS, } from "./platform.js";
 import { platformParseData } from "./platform-data.js";
 export const PLATFORM_WEB_IDLE_MS = 1_800_000;
 export const PLATFORM_WEB_ABSOLUTE_MS = 43_200_000;
@@ -62,6 +62,37 @@ function instanceValid(v) {
         && (v.mode === null ? v.appliedRevision === 0 && v.policyIssuedAt === null && v.policyExpiresAt === null
             : v.appliedRevision > 0 && v.policyIssuedAt !== null && v.policyExpiresAt !== null
                 && v.policyExpiresAt > v.policyIssuedAt && v.policyExpiresAt - v.policyIssuedAt <= PLATFORM_MAX_LIFETIME_MS);
+}
+export function parsePlatformInstancePresence(value) {
+    return parse(value, item => exact(item, {
+        hostId: host,
+        state: enumOf(['online', 'offline']),
+        validForMs: ms => positive(ms) && ms <= PLATFORM_INSTANCE_PRESENCE_MS,
+    }));
+}
+export function parsePlatformBusinessConnectResponse(value) {
+    return parse(value, v => {
+        if (!exact(v, {
+            schemaVersion: literal,
+            binding: b => parsePlatformBusinessBinding(b) !== null,
+            lease: l => {
+                const signed = parsePlatformSigned(l);
+                return signed !== null && signed.purpose === 'business-lease' && parseBusinessLease(signed.payload) !== null;
+            },
+            presence: nullable(p => parsePlatformInstancePresence(p) !== null),
+        }))
+            return false;
+        const response = v;
+        if (response.lease.payload.hostId !== response.binding.hostId
+            || response.lease.payload.accountId !== response.binding.accountId
+            || response.lease.payload.registrationId !== response.binding.registrationId
+            || response.lease.payload.deviceId !== response.binding.deviceId
+            || response.lease.payload.deviceKeyFingerprint !== response.binding.deviceKeyFingerprint)
+            return false;
+        if (response.presence !== null && response.presence.hostId !== response.binding.hostId)
+            return false;
+        return true;
+    });
 }
 export function parsePlatformComputerDirectory(value) {
     return parse(value, v => {

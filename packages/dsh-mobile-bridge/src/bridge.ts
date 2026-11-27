@@ -18,6 +18,16 @@ import { CAP_SESSION_ATTACHMENT, parseSessionAttachmentArgs } from "@dsh-mobile/
 import { SessionAttachmentService } from "./session-attachment.ts";
 import { CAP_SESSION_TURN_DIFF, TURN_DIFF_LIMITS, parseTurnDiffArgs } from "@dsh-mobile/protocol";
 import { TurnDiffService, type WorkspaceChangesLike } from "./turn-diff.ts";
+import {
+  CAP_WORKSPACE_GIT_DIFF,
+  CAP_WORKSPACE_TREE,
+  WORKSPACE_REVIEW_LIMITS,
+  parseWorkspaceFileReadArgs,
+  parseWorkspaceGitDiffPatchArgs,
+  parseWorkspaceGitDiffSummaryArgs,
+  parseWorkspaceTreeArgs,
+} from "@dsh-mobile/protocol";
+import { WorkspaceReviewService } from "./workspace-review.ts";
 import { NotificationService } from "./notifications.ts";
 import { CAP_NOTIFICATION_PENDING, CAP_NOTIFICATION_SUBSCRIBE, PUSH_CAPABILITY, PUSH_EVENT_LIFETIME_MS,
   parseNotificationSubscribeArgs, type PendingNotificationEvent } from "@dsh-mobile/protocol";
@@ -169,6 +179,7 @@ export class Bridge {
 
   private readonly responseFences = new WeakMap<ReqFrame, () => void>();
   private readonly turnDiffs = new TurnDiffService(() => this.optionalService<WorkspaceChangesLike>("workspaceChanges"));
+  private workspaceReview: WorkspaceReviewService | undefined;
 
   private readonly platformTest: Pick<PlatformPlaneOptions, "coordinatedTest" | "transport" | "clock" | "now"> | undefined;
 
@@ -343,6 +354,14 @@ export class Bridge {
       manualOrder,
     });
     this.sessions = sessions;
+    this.workspaceReview = new WorkspaceReviewService({
+      resolveSessionCwd: async (sessionId) => {
+        const { items } = await sessions.list({ archived: "show" });
+        const match = items.find((item) => item.sessionId === sessionId);
+        if (!match) throw new BridgeError("session/not-found");
+        return match.cwd;
+      },
+    });
 
     // `fileUploads` is a Host service that exists wherever `sessionController`
     // does (implementation-facts.md §A4/§5.10). It stays optional structurally so
@@ -1067,6 +1086,43 @@ export class Bridge {
           authorize();
           return makeResOk(id, value);
         }
+        case "workspace/git-diff/summary":
+        case "workspace/git-diff/patch": {
+          if (!this.workspaceReview) throw new BridgeError("protocol/unsupported-capability");
+          const context = this.previewContext(connection, CAP_WORKSPACE_GIT_DIFF, objectGuard);
+          const generation = connection.generation;
+          const authorize = () => {
+            context.authorize();
+            if (connection.generation !== generation) throw new BridgeError("protocol/not-authenticated");
+          };
+          this.responseFences.set(frame, authorize);
+          const maxBytes = Math.min(TURN_DIFF_LIMITS.patchBytes, (this.config.outboundMaxBytes ?? DEFAULT_LIMITS.maxFrameBytes) -
+            Buffer.byteLength(JSON.stringify(makeResOk(id, null))) - 64);
+          const signal = AbortSignal.any([connection.signal, AbortSignal.timeout(WORKSPACE_REVIEW_LIMITS.gitTimeoutMs + 2_000)]);
+          const value = frame.method === "workspace/git-diff/summary"
+            ? await this.workspaceReview.gitDiffSummary(parseWorkspaceGitDiffSummaryArgs(args), maxBytes, signal, authorize)
+            : await this.workspaceReview.gitDiffPatch(parseWorkspaceGitDiffPatchArgs(args), maxBytes, signal, authorize);
+          authorize();
+          return makeResOk(id, value);
+        }
+        case "workspace/tree":
+        case "workspace/file/read": {
+          if (!this.workspaceReview) throw new BridgeError("protocol/unsupported-capability");
+          const context = this.previewContext(connection, CAP_WORKSPACE_TREE, objectGuard);
+          const generation = connection.generation;
+          const authorize = () => {
+            context.authorize();
+            if (connection.generation !== generation) throw new BridgeError("protocol/not-authenticated");
+          };
+          this.responseFences.set(frame, authorize);
+          const maxBytes = (this.config.outboundMaxBytes ?? DEFAULT_LIMITS.maxFrameBytes) -
+            Buffer.byteLength(JSON.stringify(makeResOk(id, null))) - 64;
+          const value = frame.method === "workspace/tree"
+            ? await this.workspaceReview.tree(parseWorkspaceTreeArgs(args), maxBytes, authorize)
+            : await this.workspaceReview.readFile(parseWorkspaceFileReadArgs(args), maxBytes, authorize);
+          authorize();
+          return makeResOk(id, value);
+        }
         case "session/attachment": {
           if (!this.sessionAttachments.available) throw new BridgeError("session/attachment-unavailable");
           const generation = connection.generation;
@@ -1581,6 +1637,7 @@ export class Bridge {
       if (["session/settings/get", "session/settings/update"].includes(cap) && this.controls?.settingsAvailable !== true) continue;
       if (cap === CAP_SESSION_ATTACHMENT && !this.sessionAttachments.available) continue;
       if (cap === CAP_SESSION_TURN_DIFF && !this.turnDiffs.available) continue;
+      if ((cap === CAP_WORKSPACE_GIT_DIFF || cap === CAP_WORKSPACE_TREE) && !this.workspaceReview) continue;
       if (cap === CAP_ATTACHMENT && this.attachments?.available !== true) continue;
       if (cap === CAP_FILE && this.files?.available !== true) continue;
       if (cap === CAP_FILE_RESOURCE && !this.filePreviews) continue;
