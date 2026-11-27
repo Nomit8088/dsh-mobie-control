@@ -485,23 +485,9 @@ function fakeFileUploads() {
   };
 }
 
-function bridgeFixture({ attachments, platformCaps, authorize = () => undefined } = {}) {
+function bridgeFixture({ attachments, platformCaps = ["attachment"], authorize = () => undefined } = {}) {
   const bridge = new Bridge({ get: () => undefined }, { dataDir: ".tmp/unused-attachment-dispatch" });
-  const now = Date.now();
-  bridge.store = {
-    current: {
-      devices: { d1: { deviceId: "d1" } },
-      bindings: {
-        b1: {
-          bindingId: "b1",
-          deviceId: "d1",
-          role: "operator",
-          authEpoch: 1,
-          certificateExpiresAt: now + 60_000,
-        },
-      },
-    },
-  };
+  bridge.store = { current: { version: 3 } };
   const prompts = [];
   bridge.sessions = {
     prompt: async (args) => {
@@ -510,15 +496,16 @@ function bridgeFixture({ attachments, platformCaps, authorize = () => undefined 
     },
   };
   if (attachments !== undefined) bridge.attachments = attachments;
-  const connection = { bindingId: "b1", deviceId: "d1", authEpoch: 1, close: () => undefined };
-  if (platformCaps !== undefined) {
-    bridge.store = { current: { devices: {}, bindings: {} } };
-    bridge.platformPlane = { admission: { recheckConnection: () => ({ admit: true }) } };
-    Object.assign(connection, { platformMode: true, platformPrincipal: { accountId: "account1" },
-      platformAuthorization: { mode: "exclusive" }, negotiatedCapabilities: platformCaps, capturePublicationGuard: () => authorize });
-  }
+  let admitted = { admit: true };
+  bridge.platformPlane = { admission: { recheckConnection: () => admitted } };
+  const connection = {
+    bindingId: "b1", deviceId: "d1", authEpoch: 1, close: () => undefined,
+    platformMode: true, platformPrincipal: { accountId: "account1" },
+    platformAuthorization: { mode: "exclusive" }, negotiatedCapabilities: platformCaps,
+    capturePublicationGuard: () => authorize,
+  };
   const rpc = (method, args) => bridge.handleRequest(connection, { t: "req", id: "r1", method, args });
-  return { bridge, prompts, rpc };
+  return { bridge, prompts, rpc, revoke: () => { admitted = { admit: false, code: "auth/binding-revoked" }; } };
 }
 
 function liveAttachments() {
@@ -694,15 +681,15 @@ test("text-only sends keep working and malformed attachment args fail before sta
 
 test("session/send with a revoked binding is rejected before attachment resolution", async () => {
   const live = liveAttachments();
-  const { bridge, prompts, rpc } = bridgeFixture({ attachments: live.service });
-  bridge.store.current.bindings.b1.revokedAt = Date.now();
+  const { prompts, rpc, revoke } = bridgeFixture({ attachments: live.service });
+  revoke();
   const response = await rpc("session/send", {
     sessionId: "s1",
     requestId: "r_revoked001",
     content: [{ type: "image", attachmentId: "att_whatever1" }],
   });
   assert.equal(response.ok, false);
-  assert.equal(response.error.code, "auth/binding-revoked");
+  assert.equal(response.error.code, "auth/role-forbidden");
   assert.equal(prompts.length, 0);
 });
 

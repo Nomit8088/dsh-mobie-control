@@ -1,14 +1,10 @@
 /**
- * Durable bridge state: host identity, TLS material, devices and bindings.
- * Writes are serialized and atomic (tmp file + rename).
- *
- * Security note (P1): the JSON file contains the host Ed25519 private key. It
- * lives under the bridge data directory with best-effort 0600 permissions on
- * POSIX; on Windows the ACL of the user profile is the effective boundary.
+ * Durable bridge state: host identity, TLS material, manual session order,
+ * and device grants. Writes are serialized and atomic (tmp file + rename).
  */
 import { mkdir, readFile, rename, writeFile, chmod } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { b64urlDecode, b64urlEncode, nowMs, parseAccountOwner, BridgeError, } from "@dsh-mobile/protocol";
+import { b64urlDecode, b64urlEncode, nowMs, BridgeError, } from "@dsh-mobile/protocol";
 export const STORE_VERSION = 3;
 export class BridgeStore {
     dataDir;
@@ -34,16 +30,10 @@ export class BridgeStore {
         const parsed = JSON.parse(raw);
         const version = parsed.version;
         if (version === 1 || version === 2) {
-            throw new BridgeError("account/schema-upgrade-required", "back up the old instance and explicitly initialize a new account data directory; existing authorization is not imported");
+            throw new BridgeError("account/schema-upgrade-required", "back up the old instance and explicitly initialize a new account data directory");
         }
         if (version !== STORE_VERSION)
             throw new Error("unsupported bridge store version " + String(version));
-        if (parsed.owner !== undefined)
-            parsed.owner = parseAccountOwner(parsed.owner);
-        // An uninitialized store may expose local setup only, never existing records.
-        if (parsed.owner === undefined && (Object.keys(parsed.devices).length > 0 || Object.keys(parsed.bindings).length > 0 || Object.keys(parsed.pairings).length > 0 || Object.keys(parsed.deviceGrants ?? {}).length > 0)) {
-            throw new BridgeError("account/not-initialized", "account ownership is missing from a nonempty authorization store");
-        }
         this.data = parsed;
         return parsed;
     }
@@ -98,9 +88,6 @@ export function newStoreData(input) {
         version: STORE_VERSION,
         host: input.host,
         tls: input.tls,
-        devices: {},
-        bindings: {},
-        pairings: {},
         hostBootCount: 0,
     };
 }

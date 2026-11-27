@@ -93,13 +93,8 @@ function rpcFixture({ updateQueue = true } = {}) {
   const bridge = new Bridge({ get: () => undefined, sessionController: { ...(updateQueue ? { updateQueue: async () => ({ accepted: true }) } : {}) } }, {
     dataDir: ".tmp/unused-session-queue",
   });
-  const now = Date.now();
-  bridge.store = {
-    current: {
-      devices: { d1: { deviceId: "d1" } },
-      bindings: { b1: { bindingId: "b1", deviceId: "d1", role: "operator", authEpoch: 1, certificateExpiresAt: now + 60_000 } },
-    },
-  };
+  bridge.store = { current: { version: 3 } };
+  bridge.platformPlane = { admission: { recheckConnection: () => ({ admit: true }) } };
   const calls = [];
   bridge.sessions = {
     updateQueue: async (args) => {
@@ -107,7 +102,10 @@ function rpcFixture({ updateQueue = true } = {}) {
       return { accepted: true };
     },
   };
-  const connection = { bindingId: "b1", deviceId: "d1", authEpoch: 1, close: () => undefined };
+  const connection = {
+    platformMode: true, platformPrincipal: { accountId: "acc_1" }, platformAuthorization: { mode: "exclusive" },
+    bindingId: "b1", deviceId: "d1", authEpoch: 1, capturePublicationGuard: () => () => {}, close: () => undefined,
+  };
   const rpc = (method, args) => bridge.handleRequest(connection, { t: "req", id: "r1", method, args });
   return { bridge, calls, rpc };
 }

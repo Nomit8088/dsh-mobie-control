@@ -8,6 +8,7 @@ import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 
 /** One native node per Android process, shared by foreground and Headless JS runtimes. */
@@ -16,11 +17,13 @@ internal class CetusTailnet private constructor(context: Context) {
   private val intents = TailnetIntentGate()
   private val root = File(context.noBackupFilesDir, "cetus-tailnet")
   private val preference = AtomicFile(File(context.noBackupFilesDir, "cetus-tailnet-mode.json"))
-  private val networkFeed = TailnetNetworkFeed(context.applicationContext)
+  private val networkFeed = TailnetNetworkFeed(context.applicationContext) { triggerMonitorRefresh() }
   private val listeners = CopyOnWriteArraySet<() -> Unit>()
   private val monitor = Executors.newSingleThreadScheduledExecutor { runnable ->
     Thread(runnable, "cetus-tailnet-status").apply { isDaemon = true }
   }
+  private var monitorTask: ScheduledFuture<*>? = null
+  private var monitorDelayMs: Long = 0L
   private val recovery = runCatching {
     preference.openRead().use {
       val saved = JSONObject(it.readBytes().toString(Charsets.UTF_8))
@@ -38,8 +41,31 @@ internal class CetusTailnet private constructor(context: Context) {
   private var tailscaleDeviceId: String? = null
   private var hostname: String? = null
 
-  init {
-    monitor.scheduleWithFixedDelay({ runCatching { status() } }, 2, 2, TimeUnit.SECONDS)
+  private fun scheduleMonitorLocked(forceReschedule: Boolean = false) {
+    if (node == null || !enabled || intents.paused || state == "stopped") {
+      monitorTask?.cancel(false)
+      monitorTask = null
+      monitorDelayMs = 0L
+      return
+    }
+    val desiredDelayMs = if (state == "running" && online) 30_000L else 2_000L
+    if (!forceReschedule && monitorTask != null && !monitorTask!!.isDone && !monitorTask!!.isCancelled && monitorDelayMs == desiredDelayMs) {
+      return
+    }
+    monitorTask?.cancel(false)
+    monitorDelayMs = desiredDelayMs
+    monitorTask = monitor.schedule({
+      synchronized(lock) {
+        monitorTask = null
+        monitorDelayMs = 0L
+      }
+      runCatching { status() }
+    }, desiredDelayMs, TimeUnit.MILLISECONDS)
+  }
+
+  private fun triggerMonitorRefresh() {
+    if (!enabled || intents.paused) return
+    runCatching { monitor.execute { runCatching { status() } } }
   }
 
   companion object {
@@ -173,6 +199,7 @@ internal class CetusTailnet private constructor(context: Context) {
       if (enabled && node == null) runCatching { startLocked() }
       refreshLocked()
     }
+    scheduleMonitorLocked()
     snapshotLocked()
   }
 
@@ -188,6 +215,7 @@ internal class CetusTailnet private constructor(context: Context) {
     enabled = true
     startLocked()
     refreshLocked()
+    scheduleMonitorLocked()
     snapshotLocked()
   }
 
@@ -197,6 +225,7 @@ internal class CetusTailnet private constructor(context: Context) {
     enabled = true
     startLocked(forceRestart = true)
     refreshLocked()
+    scheduleMonitorLocked()
     snapshotLocked()
   }
 
@@ -205,6 +234,7 @@ internal class CetusTailnet private constructor(context: Context) {
     enabled = true
     startLocked(authKey, hostname)
     refreshLocked()
+    scheduleMonitorLocked()
     snapshotLocked()
   }
 
@@ -217,6 +247,7 @@ internal class CetusTailnet private constructor(context: Context) {
       throw PinnedTransportException("ERR_TAILNET_LOGIN", "无法发起网络登录，请重试")
     }
     refreshLocked()
+    scheduleMonitorLocked()
     snapshotLocked()
   }
 
@@ -232,6 +263,7 @@ internal class CetusTailnet private constructor(context: Context) {
     authUrl = null
     runCatching { previous?.stop() }
     networkFeed.close()
+    scheduleMonitorLocked()
     snapshotLocked()
   }
 
@@ -256,6 +288,7 @@ internal class CetusTailnet private constructor(context: Context) {
     } finally {
       runCatching { previous?.stop() }
       networkFeed.close()
+      scheduleMonitorLocked()
     }
     snapshotLocked()
   }

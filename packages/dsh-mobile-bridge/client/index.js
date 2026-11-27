@@ -33,8 +33,6 @@ window.__ModuleLoader__.load({
     var NS = "mobile-bridge";
     /** Bundle package name, the key `plugins.bundle.config` is registered under. */
     var BUNDLE = "@dsh-mobile/bridge";
-    /** The local bindings page uses the same DSH Web origin and session. */
-    var BINDINGS_PATH = "/mobile-bridge/bindings";
 
     var inject = ["slots", "locale", "configForms"];
 
@@ -52,9 +50,6 @@ window.__ModuleLoader__.load({
       reset: "重置为默认",
       overridden: "已覆盖",
       restartHint: "改动只写入当前 profile；bridge 在启动时读取这些值，因此需要重启 DSH 才生效。",
-      bindingsTitle: "本机设备绑定",
-      bindingsHint: "查看或撤销现有本机绑定。新手机请在 Cetus App 登录平台并完成登记。",
-      bindingsOpen: "管理本机设备绑定",
       restarted: "需重启",
       invalid: "有字段格式不正确，先修正再保存。",
       "f:hostName": "电脑显示名称",
@@ -87,9 +82,6 @@ window.__ModuleLoader__.load({
       reset: "Reset to default",
       overridden: "Overridden",
       restartHint: "Changes are written to the active profile only; the bridge reads them at start-up, so a DSH restart is required.",
-      bindingsTitle: "Local device bindings",
-      bindingsHint: "View or revoke existing local bindings. To enroll a new phone, sign in to the platform in the Cetus app and complete device enrollment.",
-      bindingsOpen: "Manage local device bindings",
       restarted: "needs restart",
       invalid: "Some fields are invalid; fix them before saving.",
       "f:hostName": "Computer display name",
@@ -308,12 +300,6 @@ window.__ModuleLoader__.load({
         });
 
         return h("div", { style: S.card },
-          h("div", { style: S.bindingsBox },
-            h("h3", { style: S.heading }, t("bindingsTitle")),
-            h("p", { style: S.hint }, t("bindingsHint")),
-            h("a", { style: S.link, href: BINDINGS_PATH, target: "_blank", rel: "noreferrer" }, t("bindingsOpen")),
-          ),
-          h("div", { style: S.divider }),
           h("h3", { style: S.heading }, t("title")),
           h("p", { style: S.intro }, t("intro")),
           rows,

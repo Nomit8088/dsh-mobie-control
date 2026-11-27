@@ -255,22 +255,13 @@ test("a non-integer number draft is refused, not coerced", () => {
   assert.deepEqual(result.ops, []);
 });
 
-test("settings links to local bindings and points new phones to platform enrollment", () => {
+test("settings page renders configuration without legacy local bindings or QR pairing links", () => {
   const { exported } = materialize();
-  for (const [language, button, enrollment] of [
-    ["en", "Manage local device bindings", /sign in to the platform in the Cetus app/],
-    ["zh", "管理本机设备绑定", /在 Cetus App 登录平台并完成登记/],
-  ]) {
+  for (const language of ["en", "zh"]) {
     const { ctx, slotRegistrations } = fakeCtx({ language, snapshot: { status: "ready", value: {} } });
     exported.apply(ctx);
     const page = slotRegistrations[0].component({ view: "detail" });
-    const management = page.children[0];
-    const link = management.children.find((child) => child.type === "a");
-    assert.equal(link.props.href, "/mobile-bridge/bindings");
-    assert.equal(link.props.rel, "noreferrer");
-    assert.deepEqual(link.children, [button]);
     const rendered = JSON.stringify(page);
-    assert.match(rendered, enrollment);
-    assert.doesNotMatch(rendered, /\/mobile-bridge\/pair|\bQR\b|扫码|token=/i);
+    assert.doesNotMatch(rendered, /\/mobile-bridge\/bindings|\/mobile-bridge\/pair|\bQR\b|扫码|token=/i);
   }
 });

@@ -60,7 +60,7 @@ function fixture({ mode = "exclusive", fixedOwner = true, accountId = "owner", s
 }
 
 test("reference RPC advertises only to the fixed owner with available host services", async () => {
-  for (const options of [{ mode: "legacy" }, { mode: "shared" }, { fixedOwner: false }, { accountId: "other" }, { sources: false }]) {
+  for (const options of [{ mode: "shared" }, { fixedOwner: false }, { accountId: "other" }, { sources: false }]) {
     const { caps, calls, connection, request } = fixture(options);
     assert.equal(caps.includes(CAP_SESSION_REFERENCES), false);
     const response = await request();

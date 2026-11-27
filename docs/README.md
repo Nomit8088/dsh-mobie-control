@@ -14,11 +14,11 @@
 
 - [系统架构](shared/architecture.md)覆盖模块职责、数据流和工具归属。
 - [公网平台与 mobile/v3](shared/platform.md)覆盖登录、审核、overlay、权限、握手与生产准入。
-- [Bridge 业务与 APK 更新协议](shared/protocol.md)覆盖独立 `mobile/v2`、共用业务方法及独立更新分发。
+- [Bridge 业务与 APK 更新协议](shared/protocol.md)覆盖共用业务方法及独立更新分发。
 - [安全与权限](shared/security.md)覆盖身份、传输、手机能力、文件和更新的信任边界。
 - [兼容与依赖](shared/compatibility.md)覆盖升级要求和可选能力。
 - [宿主实现事实](shared/implementation-facts.md)覆盖 Bridge 依赖的带版本 DSH 行为。
-- [功能现状与验收](shared/feature-matrix.md)记录当前实现和环境验收范围。
+- [功能现状与环境依赖](shared/feature-matrix.md)记录当前实现与部署/环境前提。
 
 ## 仓库维护
 

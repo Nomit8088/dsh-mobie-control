@@ -100,19 +100,16 @@ pnpm deploy:v3:apply    # pnpm build:bridge -> 冷启动 -> 轮询 /admin/debug�
 
 共享模式准入目前由 `coordinatedTest` 隔离夹具提供同根完整清单、同步全写者围栏和恢复水位证据。生产 provider 的当前授权路径为固定 owner 独享。共享、换主和迁移的生产边界见[现状表](../shared/feature-matrix.md)。
 
-## 已有独立绑定
+## 迁移与旧状态存储
 
-未配置平台的 Bridge 接受持有有效 `host-local` 绑定的 `/mobile/v2` 客户端。升级时保留现有 `dataDir`，其中保存本机 owner、绑定、主机身份和 TLS 材料。使用绑定管理页查看或吊销授权。已吊销、过期或丢失的绑定所对应的设备，以及新设备，需经 Gateway 平台登记后使用 `/mobile/v3`。
+已移除 `/mobile/v2` 配对与直连绑定管理页，所有设备均需经 Gateway 平台登记后使用 `/mobile/v3`。升级时可保留现有 `dataDir` 以延续主机身份与 TLS 材料；当前 [store.ts](../../packages/dsh-mobile-bridge/src/store.ts) 读取旧 schema 1/2 时返回 `account/schema-upgrade-required` 而不覆盖原文件。详情见[兼容规则](../shared/compatibility.md)。
 
-当前 `bridge-state.json` 使用 schema 3。读取旧 schema 1/2 时返回 `account/schema-upgrade-required`，原文件保留。备份旧目录，配置新的 `dataDir` 并按托管流程登记。[授权存储](../../packages/dsh-mobile-bridge/src/store.ts) · [兼容规则](../shared/compatibility.md)
+## Tailscale 接入与诊断
 
-## Tailscale 接入与现场验收
+1. 电脑入网后用 `tailscale ip -4` 核实本机地址，访问策略和主机防火墙放行业务监听端口，管理面仅监听 loopback（提供 JSON 格式 `/admin/health`、`/admin/info`、`/admin/debug`）。自动选择监听地址时可省略 `host`。
+2. 打开托管 App，完成[平台登录和手机入网](../app/usage.md)。两端以 binding 中的 endpoint 和 pin 建立 `/mobile/v3` Tailnet 业务连接。电脑重登入网且地址变化时保留 `dataDir` 和原主机钥，重启对应 profile 重新上报地址，App 下次获取 binding 时使用最新地址。若固定了 `host`，同步更新监听配置。
 
-1. 电脑入网后用 `tailscale ip -4` 核实本机地址，访问策略和主机防火墙放行业务监听端口，管理面保持 loopback。自动选择监听地址时可省略 `host`。
-2. 打开托管 App，完成[平台登录和手机入网](../app/usage.md)。两端以 binding 中的 endpoint 和 pin 建立 Tailnet 业务连接。电脑重登入网且地址变化时保留 `dataDir` 和原主机钥，重启对应 profile 重新上报地址，App 下次获取 binding 时使用最新地址。若固定了 `host`，同步更新监听配置。
-3. 从实际 App 和加载中的 Bridge 验证连接、权限及会话操作。按目标环境覆盖平台登记、单手机撤销、Wi-Fi/蜂窝切换、锁屏及暂停恢复。有存量独立客户端的环境另核对已有绑定重连与本机吊销。记录 APK 版本、宿主版本、加载路径、监听地址及实测结果。
-
-连接失败先检查 Tailnet、策略、监听 IP/端口、绑定和 SPKI pin。托管模式还须检查审核状态和 provider、认领及 checkpoint。独立模式检查已有绑定、证书有效期和本机 owner。`tailscale ping` 只反映当前探测节点的路径。业务采用端到端 Tailnet 直连。
+连接失败先检查 Tailnet、策略、监听 IP/端口、绑定、SPKI pin 以及审核状态、provider、认领与 checkpoint。`tailscale ping` 只反映当前探测节点的路径。业务采用端到端 Tailnet 直连。
 
 ## 宿主业务适配与排障
 

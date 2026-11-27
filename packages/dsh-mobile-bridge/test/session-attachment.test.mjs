@@ -115,10 +115,17 @@ test("missing host method and host errors degrade safely without leaking host di
 function rpcFixture() {
   const loaded = image(32); const ctx = { sessionController: { attachment: async () => loaded }, get: () => undefined };
   const bridge = new Bridge(ctx, { dataDir: ".tmp/unused-history-image" });
-  bridge.store = { current: { devices: { d1: { deviceId: "d1" } }, bindings: { b1: { bindingId: "b1", deviceId: "d1", role: "operator", authEpoch: 1, certificateExpiresAt: Date.now() + 60000 } } } };
-  const connection = { id: "c1", generation: 1, state: "ready", bindingId: "b1", deviceId: "d1", authEpoch: 1, negotiatedCapabilities: [CAP_SESSION_ATTACHMENT], close() {}, send() { return true; } };
+  bridge.store = { current: { version: 3 } };
+  let admitted = { admit: true };
+  bridge.platformPlane = { admission: { recheckConnection: () => admitted } };
+  const connection = {
+    id: "c1", generation: 1, state: "ready", bindingId: "b1", deviceId: "d1", authEpoch: 1,
+    platformMode: true, platformPrincipal: { accountId: "acc_1" }, platformAuthorization: { mode: "exclusive" },
+    capturePublicationGuard: () => () => { if (!admitted.admit) throw new BridgeError(admitted.code); },
+    negotiatedCapabilities: [CAP_SESSION_ATTACHMENT], close() {}, send() { return true; },
+  };
   const args = { sessionId: "s1", attachmentId: loaded.attachment.attachmentId };
-  return { bridge, ctx, connection, args, rpc: () => bridge.handleRequest(connection, { t: "req", id: "r1", method: CAP_SESSION_ATTACHMENT, args }) };
+  return { bridge, ctx, connection, args, deny: (code = "auth/binding-revoked") => { admitted = { admit: false, code }; }, rpc: () => bridge.handleRequest(connection, { t: "req", id: "r1", method: CAP_SESSION_ATTACHMENT, args }) };
 }
 
 test("a host without a session controller does not advertise durable image reads", async () => {
@@ -141,17 +148,14 @@ test("dispatch advertises only actual host support and requires negotiated read 
   assert.equal((await h.rpc()).error.code, "session/attachment-unavailable");
 });
 
-test("dispatch rechecks binding, certificate, epoch and generation before releasing asynchronous data", async () => {
-  for (const change of ["device", "closed", "certificate", "epoch", "revoked", "generation", "binding"]) {
+test("dispatch rechecks binding, lease, revocation and generation before releasing asynchronous data", async () => {
+  for (const change of ["closed", "expired", "revoked", "generation"]) {
     const h = rpcFixture(); const gate = deferred(); h.ctx.sessionController.attachment = () => gate.promise;
     const waiting = h.rpc();
-    if (change === "device") h.connection.deviceId = "other";
     if (change === "closed") h.connection.state = "closed";
-    if (change === "certificate") h.bridge.store.current.bindings.b1.certificateExpiresAt = 0;
-    if (change === "epoch") h.connection.authEpoch = 2;
-    if (change === "revoked") h.bridge.store.current.bindings.b1.revokedAt = Date.now();
+    if (change === "expired") h.deny("auth/expired");
+    if (change === "revoked") h.deny("auth/binding-revoked");
     if (change === "generation") h.connection.generation++;
-    if (change === "binding") h.connection.bindingId = "foreign";
     gate.resolve(image(32));
     const result = await waiting; assert.equal(result.ok, false, change); assert.equal(result.value, undefined);
   }

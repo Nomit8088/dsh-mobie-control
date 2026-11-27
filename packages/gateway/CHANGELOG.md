@@ -4,6 +4,7 @@
 
 ## Unreleased
 
+- 拆分 `platform-control.ts`（抽出 `platform-control-helpers.ts`、`platform-control-policy.ts`），保持既有导出与行为不变；清理发行版测试夹具中的 `mobile/v2` 引用（保留拒绝验证）。
 - 重做账号关系画布与实例权限侧栏，明确设备审核、成员资格、手机授权和 Bridge 同步状态。重复提交相同审核决定不会再推进修订。 [管理设备与账号](../../docs/gateway/operations.md#管理设备与账号)
 - 按签名密钥和信任清单期限生成实例策略。旧版已排队、仍有效且从未签名或发出的策略按原操作和修订重新界定期限，恢复 Bridge 投递。 [实例业务启用条件](../../docs/gateway/operations.md#实例业务启用条件)
 

@@ -21,11 +21,3 @@ export function isTailnetHost(value) {
     }
     return host.endsWith(".ts.net") && host.length <= 253 && host.split(".").every((label) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label));
 }
-export function assertTailnetEndpoint(value) {
-    const endpoint = new URL(value);
-    if (endpoint.protocol !== "wss:" || !isTailnetHost(endpoint.hostname) || endpoint.pathname !== "/mobile/v2" ||
-        endpoint.username !== "" || endpoint.password !== "" || endpoint.search !== "" || endpoint.hash !== "") {
-        throw new TypeError("business endpoint must be a tailnet wss:// host at /mobile/v2");
-    }
-    return endpoint;
-}

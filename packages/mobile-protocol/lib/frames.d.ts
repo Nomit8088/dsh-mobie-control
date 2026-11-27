@@ -1,77 +1,17 @@
 /**
- * mobile/v2 wire frames: server-side constructors, client-side parsers and the
- * exact frame shapes frozen by docs/shared/protocol.md §2–§7.
+ * Business wire frames: server-side constructors, client-side parsers and
+ * shared frame shapes (docs/shared/protocol.md §4–§7).
  */
-import { PROTOCOL_VERSION, type Limits } from "./constants.ts";
+import { type Limits } from "./constants.ts";
 import { type WireError } from "./errors.ts";
 import { type DeviceControlEventFrame, type DeviceControlRequest } from "./device-control.ts";
 import type { NotificationEventFrame, PendingNotificationFrame } from "./notifications.ts";
-export type TransportKind = "tailnet";
 export interface HostInfo {
     hostId: string;
     name: string;
     platform: string;
     dshVersion: string;
     bridgeVersion: string;
-}
-export interface BindingInfo {
-    bindingId: string;
-    role: "operator";
-    authEpoch: number;
-    certificateExpiresAt: number;
-    authMode: "host-local";
-    authLeaseExpiresAt?: number;
-}
-export interface ChallengeFrame {
-    t: "challenge";
-    v: typeof PROTOCOL_VERSION;
-    hostId: string;
-    hostName: string;
-    hostBootId: string;
-    nonce: string;
-    issuedAt: number;
-    expiresAt: number;
-    transport: {
-        kind: TransportKind;
-    };
-    hostProof: {
-        alg: "Ed25519";
-        sig: string;
-    };
-    /** Optional extension offer; old peers need not send new hello capabilities. */
-    caps?: string[];
-}
-export interface HelloFrame {
-    t: "hello";
-    v: string;
-    nonce: string;
-    hostId: string;
-    deviceId: string;
-    bindingId: string;
-    authEpoch: number;
-    proof: {
-        alg: string;
-        sig: string;
-    };
-    app?: {
-        name?: string;
-        version?: string;
-        platform?: string;
-    };
-    caps?: string[];
-}
-export interface HelloOkFrame {
-    t: "hello_ok";
-    v: typeof PROTOCOL_VERSION;
-    hostBootId: string;
-    generation: number;
-    host: HostInfo;
-    binding: BindingInfo;
-    caps: string[];
-    limits: Limits;
-    time: number;
-    /** Present once the instance owner authorized this exact binding. */
-    accountContext?: import("./account.ts").AccountContext;
 }
 export interface PingFrame {
     t: "ping";
@@ -288,8 +228,8 @@ export interface DeviceToolProgressFrame {
     done?: number;
     total?: number;
 }
-export type InboundFrame = HelloFrame | ReqFrame | PingFrame | ByeFrame | ClientResFrame | DeviceToolResultFrame | DeviceToolProgressFrame | DeviceControlEventFrame;
-export type OutboundFrame = ChallengeFrame | HelloOkFrame | PongFrame | ErrorFrame | ByeFrame | ResFrame | EventFrame | NotificationEventFrame | PendingNotificationFrame | import("./platform-session-access.ts").SessionAccessRevokedFrame | AssistantFrame | SubEndFrame | ApprovalRequestFrame | QuestionRequestFrame | InteractionClosedFrame | BindingRevokedFrame | DeviceToolCallFrame | DeviceToolCancelFrame | DeviceControlRequest | DeviceControlEventFrame;
+export type InboundFrame = ReqFrame | PingFrame | ByeFrame | ClientResFrame | DeviceToolResultFrame | DeviceToolProgressFrame | DeviceControlEventFrame;
+export type OutboundFrame = PongFrame | ErrorFrame | ByeFrame | ResFrame | EventFrame | NotificationEventFrame | PendingNotificationFrame | import("./platform-session-access.ts").SessionAccessRevokedFrame | AssistantFrame | SubEndFrame | ApprovalRequestFrame | QuestionRequestFrame | InteractionClosedFrame | BindingRevokedFrame | DeviceToolCallFrame | DeviceToolCancelFrame | DeviceControlRequest | DeviceControlEventFrame;
 export declare function encodeFrame(frame: OutboundFrame | InboundFrame): string;
 export declare function frameByteLength(text: string): number;
 /** Parse and validate one inbound client frame. */
@@ -300,8 +240,6 @@ export declare function makeErrorFrame(error: WireError): ErrorFrame;
 export declare function makeBye(code: number, reason?: string): ByeFrame;
 export declare function makePong(at: number): PongFrame;
 export declare function makeHeads(): Limits;
-export declare function makeChallenge(input: Omit<ChallengeFrame, "t" | "v">): ChallengeFrame;
-export declare function makeHelloOk(input: Omit<HelloOkFrame, "t" | "v">): HelloOkFrame;
 export declare function makeEventFrame(input: Omit<EventFrame, "t">): EventFrame;
 export declare function makeAssistantFrame(input: Omit<AssistantFrame, "t">): AssistantFrame;
 export declare function makeSubEnd(input: Omit<SubEndFrame, "t">): SubEndFrame;

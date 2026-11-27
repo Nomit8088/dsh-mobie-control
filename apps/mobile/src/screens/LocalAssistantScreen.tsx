@@ -13,8 +13,8 @@ import { ActionButton, Badge, Card, text, type BadgeTone } from "../ui/codex/Pri
 import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
 import { ToastHost } from "../ui/components/ToastHost.tsx";
 import { KeyboardViewport } from "../ui/hooks/KeyboardViewport.tsx";
+import { CodexSegmented, CodexSwitch } from "../ui/codex/Controls.tsx";
 import { useScreenInsets } from "../ui/hooks/useScreenInsets.ts";
-import { NeuSegmented, NeuSwitch } from "../ui/neu/controls.tsx";
 import { changeModelRoute, needsLegacyConfirmation, stopLocalAssistant } from "./local-assistant-control.ts";
 
 type Settings = ModelSettings & { signedIn: boolean };
@@ -287,13 +287,13 @@ export function LocalAssistantScreen() {
           </Card>
           {settingsOpen ? <Card style={{ gap: metrics.space.sm }}>
             <Text style={text(fonts.small, { color: colors.text, weight: "600" })}>模型设置</Text>
-            <NeuSegmented<ModelSource> value={draft.source} onChange={selectSource} accessibilityLabel="模型来源" options={[{ value: "account", label: "账号登录" }, { value: "deepseek", label: "API 密钥" }, { value: "custom", label: "自定义" }]} />
+            <CodexSegmented<ModelSource> value={draft.source} onChange={selectSource} accessibilityLabel="模型来源" options={[{ value: "account", label: "账号登录" }, { value: "deepseek", label: "API 密钥" }, { value: "custom", label: "自定义" }]} />
             {draft.source === "account" ? <>
               <Text style={text(fonts.tiny, { color: colors.textSecondary })}>在 DeepSeek 官方页面选择手机号验证码或微信等可用方式，授权凭证仅保存在本机，无需 API Key（实验性兼容接入）。</Text>
               <ActionButton label={signingIn ? "取消登录" : settings?.signedIn ? "退出 DeepSeek" : "前往 DeepSeek 官网登录"} variant="secondary" disabled={busy || saving} onPress={() => void (signingIn ? cancelSignIn() : settings?.signedIn ? signOut() : signIn())} />
             </> : <>
               {draft.source === "custom" ? <>
-                <NeuSegmented value={draft.protocol} onChange={(protocol) => setDraft(changeModelRoute(draft, { protocol }))} accessibilityLabel="模型协议" options={[{ value: "openai-chat", label: "OpenAI Chat" }, { value: "anthropic", label: "Anthropic" }]} />
+                <CodexSegmented value={draft.protocol} onChange={(protocol) => setDraft(changeModelRoute(draft, { protocol }))} accessibilityLabel="模型协议" options={[{ value: "openai-chat", label: "OpenAI Chat" }, { value: "anthropic", label: "Anthropic" }]} />
                 <TextInput accessibilityLabel="模型服务地址" value={draft.baseUrl} onChangeText={(baseUrl) => setDraft(changeModelRoute(draft, { baseUrl }))} placeholder="https://example.com/v1" placeholderTextColor={colors.textTertiary} autoCapitalize="none" autoCorrect={false} style={fieldStyle} />
               </> : <Text style={text(fonts.tiny, { color: colors.textSecondary })}>使用你自己的 DeepSeek API 密钥，凭证保存在本机安全存储。</Text>}
               <TextInput accessibilityLabel="API Key" value={apiKey} onChangeText={setApiKey} placeholder={settings?.source === draft.source && settings.hasApiKey ? "已保存密钥；留空保留" : "输入此服务的 API Key"} placeholderTextColor={colors.textTertiary} autoCapitalize="none" autoCorrect={false} secureTextEntry style={fieldStyle} />
@@ -302,7 +302,7 @@ export function LocalAssistantScreen() {
             {draft.source === "custom" ? <View style={{ gap: metrics.space.sm }}>
               <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.md }}>
                 <View style={{ flex: 1 }}><Text style={text(fonts.small, { color: colors.text })}>当前模型路由支持图片</Text></View>
-                <NeuSwitch accessibilityLabel="当前模型路由支持图片" value={draft.inputModalities?.includes("image") === true} disabled={saving || busy || signingIn} onValueChange={(supported) => setDraft({ ...draft, inputModalities: supported ? ["text", "image"] : ["text"] })} />
+                <CodexSwitch accessibilityLabel="当前模型路由支持图片" value={draft.inputModalities?.includes("image") === true} disabled={saving || busy || signingIn} onValueChange={(supported) => setDraft({ ...draft, inputModalities: supported ? ["text", "image"] : ["text"] })} />
               </View>
               <Text style={text(fonts.tiny, { color: colors.textTertiary })}>仅在确认此服务地址、协议和模型 ID 支持图片输入时开启。更换任一项后会关闭；先保存新路由，再重新开启。图片会发往此服务，未开启时拒绝视觉模式，结构化工具仍可用。</Text>
             </View> : null}

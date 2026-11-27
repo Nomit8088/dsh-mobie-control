@@ -1,12 +1,10 @@
-/** mobile/v2 protocol package: the single source of truth for bridge, probe and app. */
+/** Shared protocol package: the single source of truth for bridge, gateway and app. */
 export * from "./constants.js";
 export * from "./errors.js";
 export * from "./account.js";
 export * from "./util.js";
 export * from "./sign.js";
-export * from "./cert.js";
 export * from "./update.js";
-export * from "./qr.js";
 export * from "./frames.js";
 export * from "./goals.js";
 export * from "./controls.js";

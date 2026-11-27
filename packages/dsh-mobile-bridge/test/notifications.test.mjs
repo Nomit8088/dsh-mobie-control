@@ -107,13 +107,20 @@ function rpcFixture() {
   const { service } = fixture();
   const bridge = new Bridge({ sessionController: {}, get: () => undefined }, { dataDir: ".tmp/unused-notifications" });
   bridge.notifications = service;
-  bridge.store = { current: { devices: { d1: { deviceId: "d1" } }, bindings: { b1: { bindingId: "b1", deviceId: "d1", role: "operator", authEpoch: 1, certificateExpiresAt: Date.now() + 60000 } } } };
-  const connection = { id: "p1", bindingId: "b1", deviceId: "d1", authEpoch: 1, negotiatedCapabilities: [CAP_NOTIFICATION_SUBSCRIBE], close() {}, send() { return true; } };
-  return { bridge, connection, rpc: args => bridge.handleRequest(connection, { t: "req", id: "r1", method: "notification/subscribe", args }) };
+  bridge.store = { current: { version: 3 } };
+  let admitted = { admit: true };
+  bridge.platformPlane = { admission: { recheckConnection: () => admitted } };
+  const connection = {
+    id: "p1", bindingId: "b1", deviceId: "d1", authEpoch: 1,
+    platformMode: true, platformPrincipal: { accountId: "acc_1" }, platformAuthorization: { mode: "exclusive" },
+    capturePublicationGuard: () => () => { if (!admitted.admit) throw new BridgeError(admitted.code); },
+    negotiatedCapabilities: [CAP_NOTIFICATION_SUBSCRIBE], close() {}, send() { return true; },
+  };
+  return { bridge, connection, deny: (code = "auth/binding-revoked") => { admitted = { admit: false, code }; }, rpc: args => bridge.handleRequest(connection, { t: "req", id: "r1", method: "notification/subscribe", args }) };
 }
 
 test("RPC gates capability and binding authorization before replay, with unsubscribe", async () => {
-  const { bridge, connection, rpc } = rpcFixture();
+  const { bridge, connection, deny, rpc } = rpcFixture();
   assert.equal(bridge.capabilities().includes(CAP_NOTIFICATION_SUBSCRIBE), true);
   connection.negotiatedCapabilities = [];
   assert.equal((await rpc({})).error.code, "protocol/unknown-method");
@@ -122,16 +129,15 @@ test("RPC gates capability and binding authorization before replay, with unsubsc
   assert.equal((await rpc({})).ok, true);
   const unsub = await bridge.handleRequest(connection, { t: "req", id: "r2", method: "notification/unsubscribe", args: {} });
   assert.deepEqual(unsub.value, {});
-  bridge.store.current.bindings.b1.revokedAt = Date.now();
+  deny("auth/binding-revoked");
   const denied = await rpc({});
-  assert.equal(denied.error.code, "auth/binding-revoked");
+  assert.equal(denied.error.code, "auth/role-forbidden");
 });
 
-test("RPC rejects viewer roles and cross-binding credentials", async () => {
-  for (const mode of ["viewer", "epoch"]) {
-    const { bridge, connection, rpc } = rpcFixture();
-    if (mode === "viewer") bridge.store.current.bindings.b1.role = "viewer";
-    if (mode === "epoch") connection.authEpoch = 2;
+test("RPC rejects expired and revoked credentials", async () => {
+  for (const mode of ["expired", "revoked"]) {
+    const { deny, rpc } = rpcFixture();
+    deny(mode === "expired" ? "auth/expired" : "auth/binding-revoked");
     assert.equal((await rpc({})).ok, false, mode);
   }
 });

@@ -1,6 +1,6 @@
 # 当前安全与权限模型
 
-状态：当前维护。覆盖公网平台、独立 Bridge、App 本机权限、文件及 APK。协议细节见[平台](platform.md)与[业务和更新](protocol.md)。
+状态：当前维护。覆盖公网平台、Bridge 业务连接、App 本机权限、文件及 APK。协议细节见[平台](platform.md)与[业务和更新](protocol.md)。
 
 ## 平台控制面与业务授权
 
@@ -14,13 +14,10 @@ Bridge 在接受连接、执行业务和发布异步内容时复核持钥身份�
 
 手机跨电脑任务概览使用每台宿主独立的业务绑定、租约和 SPKI 校验，复用已有会话读授权，仅在前台按需查询。App 在内存保留获授权的会话运行与待处理计数，查看期间沿用原业务 scope。关闭概览、切换连接或退到后台时结束查询并清除展示。[App 开发](../app/development.md#平台登录手机接入与托管连接)
 
-## 独立 Bridge 身份与连接
+## Bridge 管理面与连接边界
 
-- 独立客户端使用已有 Ed25519 设备身份、绑定证书和主机 SPKI pin，经 Tailnet 使用 `/mobile/v2` 的主机与设备签名认证。transport 为 `tailnet`，authMode 为 `host-local`。新设备通过平台登记。
-- Bridge 在握手时验证签名，并在握手及逐请求时核对设备、绑定、证书期限、吊销和严格相等的 `authEpoch`。异步完成后再次核对原连接与授权。
-- 本地授权与网络 ACL 分别执行。不同手机各用独立绑定，只有证明持有同一绑定的重连才能替换旧连接。现行托管 App 使用平台授权，旧独立绑定和远端控制来源权限不导入。见[兼容规则](compatibility.md)。
-- 独立 Bridge 以本机数据目录内的实例 owner 为权威，hello 和之后的发布复核绑定的 `accountId` 与策略版本。旧 schema 1/2 授权库需备份，失效绑定的设备经平台重新登记。见[账号权威](../../packages/dsh-mobile-bridge/src/account-authority.ts)。
-- DSH 浏览器会话和 loopback admin token 分别保护各自的本机绑定管理入口。设备业务连接通过已有绑定独立鉴权。见 [Bridge 鉴权](../../packages/dsh-mobile-bridge/src/auth.ts)。
+- 业务 WebSocket 仅在 `/mobile/v3` 上接受平台授权连接；`/mobile/v2` 与本机扫码配对/网页管理入口已移除。
+- 本机 admin 仅监听 loopback，并通过 `admin.token` Bearer/query 鉴权开放 JSON 诊断（`/admin/health`、`/admin/info`、`/admin/debug`）。见[Admin 服务](../../packages/dsh-mobile-bridge/src/admin.ts)与[兼容规则](compatibility.md)。
 
 ## App 内嵌 Tailscale
 

@@ -75,22 +75,25 @@ test("a turn diff request accepts numbers only and cannot carry any path", () =>
   assert.throws(() => parseTurnDiffArgs({ ...coordinates, index: 0, path: "src/app.ts" }, true), { code: "protocol/args-invalid" });
 });
 
-test("Bridge only exposes an operator's negotiated diff read and fences a late response", async () => {
+test("Bridge only exposes an exclusive peer's negotiated diff read and fences a late response", async () => {
   let settle;
   const files = [file("src/app.ts")];
   let host = { summary: () => ({ files, total: 1 }), diff: () => new Promise((resolve) => { settle = resolve; }) };
   const bridge = new Bridge({ get: (name) => name === "workspaceChanges" ? host : undefined }, {});
-  const binding = { bindingId: "b1", deviceId: "d1", role: "operator", authEpoch: 1, certificateExpiresAt: Date.now() + 60_000 };
-  bridge.store = { current: { devices: { d1: { deviceId: "d1" } }, bindings: { b1: binding } } };
+  bridge.store = { current: { version: 3 } };
+  let admitted = { admit: true };
+  bridge.platformPlane = { admission: { recheckConnection: () => admitted } };
   const connection = { id: "c1", generation: 1, state: "ready", bindingId: "b1", deviceId: "d1", authEpoch: 1,
+    platformMode: true, platformPrincipal: { accountId: "acc_1" }, platformAuthorization: { mode: "exclusive" },
+    capturePublicationGuard: () => () => { if (!admitted.admit) throw new BridgeError(admitted.code); },
     negotiatedCapabilities: [CAP_SESSION_TURN_DIFF], signal, close() {}, send() { return true; } };
   const request = (kind, args = coordinates) => bridge.handleRequest(connection, { t: "req", id: "r1", method: `session/turn-diff/${kind}`, args });
   assert.equal(bridge.platformCapabilities(false).includes(CAP_SESSION_TURN_DIFF), true);
   assert.equal(bridge.platformCapabilities(true).includes(CAP_SESSION_TURN_DIFF), false);
   assert.equal((await request("summary")).value.total, 1);
-  binding.role = "viewer";
+  admitted = { admit: false, code: "auth/role-forbidden" };
   assert.equal((await request("summary")).error.code, "auth/role-forbidden");
-  binding.role = "operator";
+  admitted = { admit: true };
   const reading = request("patch", { ...coordinates, index: 0 });
   connection.generation++;
   settle(replacement);

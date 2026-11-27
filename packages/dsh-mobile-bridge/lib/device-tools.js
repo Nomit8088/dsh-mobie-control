@@ -447,9 +447,9 @@ export class DeviceToolChannel {
         if (bindingId === undefined || deviceId === undefined || authEpoch === undefined) {
             throw new BridgeError("protocol/not-authenticated");
         }
-        const binding = this.store.current.bindings[bindingId];
-        if (binding === undefined)
-            throw new BridgeError("auth/unknown-binding");
+        const auth = this.authorize(connection);
+        if (!auth.ok)
+            throw new BridgeError(auth.code);
         await this.store.mutate((data) => {
             const grants = data.deviceGrants ?? (data.deviceGrants = {});
             // One grant per (binding, toolId, scope): re-granting refreshes it.
@@ -500,14 +500,15 @@ export class DeviceToolChannel {
         return Object.entries(this.store.current.deviceGrants ?? {}).map(([grantId, grant]) => ({ ...grant, grantId }));
     }
     effectiveGrantsFor(connection) {
-        const binding = connection.bindingId === undefined ? undefined : this.store.current.bindings[connection.bindingId];
-        if (binding === undefined)
+        if (connection.bindingId === undefined || connection.authEpoch === undefined)
+            return [];
+        if (!this.authorize(connection).ok)
             return [];
         const now = this.now();
         return Object.values(this.store.current.deviceGrants ?? {}).filter((grant) => {
             if (grant.bindingId !== connection.bindingId)
                 return false;
-            if (grant.authEpoch !== binding.authEpoch)
+            if (grant.authEpoch !== connection.authEpoch)
                 return false;
             if (grant.expiresAt !== undefined && grant.expiresAt <= now)
                 return false;

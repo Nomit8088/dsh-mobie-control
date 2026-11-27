@@ -6,7 +6,7 @@
 
 | 模块 | 职责 | 源码入口 |
 | --- | --- | --- |
-| Bridge | 已有独立绑定的鉴权与吊销、平台登记和准入、Tailnet 业务连接、DSH 会话适配、pending 仲裁与宿主文件读取 | [插件](../../packages/dsh-mobile-bridge/src/index.ts) · [Bridge](../../packages/dsh-mobile-bridge/src/bridge.ts) |
+| Bridge | 平台登记与 `/mobile/v3` 业务准入、Tailnet 业务连接、DSH 会话适配、pending 仲裁与宿主文件读取 | [插件](../../packages/dsh-mobile-bridge/src/index.ts) · [Bridge](../../packages/dsh-mobile-bridge/src/bridge.ts) |
 | App | 平台登录、手机接入、实例与会话、聊天投影、交付物、本地助手和 Android 权限 | [App](../../apps/mobile/App.tsx) · [依赖组装](../../apps/mobile/src/bootstrap.ts) |
 | Gateway | 公网账户、审核、策略、overlay 与管理台，另有 APK 签名校验、发布及分发 | [平台](../../packages/gateway/src/platform-server.ts) · [分发](../../packages/gateway/src/server.ts) |
 | 内部共享协议 | 握手、JSON 帧、类型、签名、能力及更新清单 | [导出](../../packages/mobile-protocol/src/index.ts) |
@@ -21,7 +21,7 @@
 更新  App → 同一 Gateway 公网 HTTPS → 当前发布的 APK
 ```
 
-平台审核后，App 领取一次性 overlay key 并上报 Cloud 节点。对业务，App 取得租约和绑定，通过宿主公钥及 SPKI 验证连接；Bridge 重验平台签发的授权、本机策略与会话资格。独立 Bridge 使用本地授权的 `mobile/v2`，配置平台的 Bridge 使用 `mobile/v3`。见[平台协议](platform.md)及[业务与更新协议](protocol.md)。
+平台审核后，App 领取一次性 overlay key 并上报 Cloud 节点。对业务，App 取得租约和绑定，通过宿主公钥及 SPKI 验证连接；Bridge 重验平台签发的授权、本机策略与会话资格，统一使用 `/mobile/v3`。见[平台协议](platform.md)及[业务与更新协议](protocol.md)。
 
 ## 会话与手机端
 

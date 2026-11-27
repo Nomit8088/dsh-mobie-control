@@ -36,7 +36,6 @@ import { CAP_DEVICE_CONTROL_V2 } from "@dsh-mobile/protocol";
 import type { DeviceCapabilityReport } from "@dsh-mobile/protocol";
 import { FileService, type FileSystemLike } from "./files.ts";
 import { FilePreviewService, type OfficeConverterLike } from "./file-preview.ts";
-import { checkConnectionAuthorization } from "./auth.ts";
 import { PendingManager, type PendingRecord } from "./pending.ts";
 import { PendingFreshness } from "./pending-freshness.ts";
 import { OwnerEventClient } from "./owner-client.ts";
@@ -47,7 +46,6 @@ import { CAP_SESSION_REFERENCES, type AccountContextV2 } from "@dsh-mobile/proto
 import { SessionReferenceService } from "./session-references.ts";
 import { ControlSettingsService } from "./control-settings.ts";
 import { WorkspaceService, type WorkspaceControllerLike, type WorkspaceRegistryLike } from "./workspaces.ts";
-import { AccountAuthority } from "./account-authority.ts";
 import { BridgeStore, identityFromStored, newStoreData, type StoreData } from "./store.ts";
 import { generateTlsMaterial, localTailnetAddresses, pickTailnetAddress, validateTlsMaterial } from "./tls.ts";
 import { BRIDGE_VERSION, plainBridgeConfig, type BridgeConfig, type HostDescriptor } from "./types.ts";
@@ -57,8 +55,29 @@ import { PlatformNasFiles } from "./platform-nas.ts";
 import { PlatformSessionError, platformSessionHostRequestId, type PlatformBusinessOperationResult, type PlatformSessionActor } from "./platform-session-service.ts";
 import { CAP_PLATFORM_SESSION_ACCESS, SESSION_ACCESS_REVOKED_EVENT, isPlatformBusinessOperationId, parseSessionAccessSetArgs } from "@dsh-mobile/protocol";
 import { bindPlatformProvider, serviceName, type PlatformVerifiedProvider } from "./platform-provider.ts";
-import { registerWebPages, WEB_PAGES_PATH } from "./web-pages.ts";
 import type { ArchivedFilter, AttachmentKind, CommandExecuteValue, ImageMediaType, QueueItemAction, SendContentPart, SessionControlSettings, SessionSettingsPatch } from "@dsh-mobile/protocol";
+
+import { dispatchExtensionRpc } from "./bridge-rpc-extensions.ts";
+import {
+  ORGANIZATION_CAPS,
+  PLATFORM_COLLECTION_METHODS,
+  PLATFORM_SESSION_METHODS,
+  PLATFORM_SHARED_METHODS,
+  optionalBoolean,
+  optionalNumber,
+  optionalString,
+  parseArchivedFilter,
+  parseQueueAction,
+  parseSendArgs,
+  parseSettingsPatch,
+  platformBusinessEndpointReport,
+  platformBusinessError,
+  preExecuteAdapter,
+  requireString,
+  type ValidatedSend,
+} from "./bridge-rpc-helpers.ts";
+
+export { preExecuteAdapter, platformBusinessEndpointReport };
 
 export interface BridgeContext {
   sessionController: SessionControllerLike;
@@ -98,350 +117,6 @@ export interface BridgeContext {
   /** Cordis owns this service until its disposer or the bridge fiber unloads. */
   provide?(name: "mobileInteractions", value: MobileInteractionsService): () => void;
 }
-
-interface ValidatedSend {
-  sessionId: string;
-  requestId: string;
-  mode: "queue" | "steer";
-  content: SendContentPart[];
-  clientTimeZone?: string;
-}
-
-/** Client-minted upload ids are URL-safe and stable across reconnects. */
-const UPLOAD_ID_PATTERN = /^[A-Za-z0-9._-]{8,128}$/;
-/** Bridge-minted attachment ids cited by prompt content parts. */
-const ATTACHMENT_ID_PATTERN = /^att_[A-Za-z0-9_-]{8,96}$/;
-/** Guard rail for malformed clients; the 256 KiB inbound frame is the real cap. */
-const MAX_SEND_CONTENT_PARTS = 64;
-const IMAGE_MEDIA_TYPES: readonly ImageMediaType[] = ["image/png", "image/jpeg", "image/webp", "image/gif"];
-const ARCHIVED_FILTERS: readonly ArchivedFilter[] = ["hide", "show", "only"];
-
-/**
- * Capabilities that need the whole Workspace-organization surface (protocol
- * §2.3): the archive and pin sets live in the registry, and reorder needs the
- * registry session-move verb. Advertised only when all of them exist, so the
- * phone never renders an affordance that would call a dead method.
- */
-const ORGANIZATION_CAPS: readonly string[] = [
-  "session/archive",
-  "session/unarchive",
-  "session/pin",
-  "session/unpin",
-  "session/reorder",
-];
-
-function asObject(value: unknown): Record<string, unknown> {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) throw new BridgeError("protocol/args-invalid");
-  return value as Record<string, unknown>;
-}
-
-function requireString(args: Record<string, unknown>, key: string): string {
-  const value = args[key];
-  if (typeof value !== "string" || value.length === 0) throw new BridgeError("protocol/args-invalid", key + " must be a non-empty string");
-  return value;
-}
-
-function optionalString(args: Record<string, unknown>, key: string): string | undefined {
-  const value = args[key];
-  if (value === undefined) return undefined;
-  if (typeof value !== "string") throw new BridgeError("protocol/args-invalid", key + " must be a string");
-  return value;
-}
-
-function optionalNumber(args: Record<string, unknown>, key: string): number | undefined {
-  const value = args[key];
-  if (value === undefined) return undefined;
-  if (typeof value !== "number" || !Number.isSafeInteger(value)) throw new BridgeError("protocol/args-invalid", key + " must be a safe integer");
-  return value;
-}
-
-function optionalBoolean(args: Record<string, unknown>, key: string): boolean | undefined {
-  const value = args[key];
-  if (value === undefined) return undefined;
-  if (typeof value !== "boolean") throw new BridgeError("protocol/args-invalid", key + " must be a boolean");
-  return value;
-}
-
-/**
- * Optional `archived` argument of `session/list` and `session/search`
- * (protocol §5.8.2). Absent keeps the v1 behaviour of hiding archived rows; an
- * unknown value is a client bug and must not be silently downgraded to the
- * default, because that would hide rows the caller explicitly asked to see.
- */
-function parseArchivedFilter(args: Record<string, unknown>): ArchivedFilter | undefined {
-  const value = args.archived;
-  if (value === undefined) return undefined;
-  if (typeof value !== "string" || !ARCHIVED_FILTERS.includes(value as ArchivedFilter)) {
-    throw new BridgeError("protocol/args-invalid", "archived must be hide, show or only");
-  }
-  return value as ArchivedFilter;
-}
-
-/** Bound on one queue edit, matching the shared inbound-prompt shape. */
-const MAX_QUEUE_EDIT_CHARS = 32_000;
-
-/**
- * Validate one `session/queue/update` action (protocol §5.13).
- *
- * Closed union: an unknown `kind` is a client bug, never something to forward to
- * the host. `edit` is restricted to text blocks here as well as upstream
- * (`session/attachment-invalid`), so the phone gets `protocol/args-invalid`
- * before an attachment path could ever reach the queue.
- */
-function parseQueueAction(args: Record<string, unknown>): QueueItemAction {
-  const raw = asObject(args.action);
-  if (raw.kind === "remove") return { kind: "remove" };
-  if (raw.kind === "steer") return { kind: "steer" };
-  if (raw.kind !== "edit") throw new BridgeError("protocol/args-invalid", "action.kind must be edit, remove or steer");
-  const rawContent = raw.content;
-  if (!Array.isArray(rawContent) || rawContent.length === 0) throw new BridgeError("protocol/args-invalid", "action.content must be a non-empty array");
-  let chars = 0;
-  const content: { type: "text"; text: string }[] = [];
-  for (const part of rawContent) {
-    const block = asObject(part);
-    if (block.type !== "text" || typeof block.text !== "string") {
-      throw new BridgeError("protocol/args-invalid", "queue edits accept text blocks only");
-    }
-    chars += block.text.length;
-    if (chars > MAX_QUEUE_EDIT_CHARS) throw new BridgeError("protocol/args-invalid", "queue edit content is too long");
-    content.push({ type: "text", text: block.text });
-  }
-  if (!content.some((block) => block.text.trim().length > 0)) {
-    throw new BridgeError("protocol/args-invalid", "action.content must include non-whitespace text");
-  }
-  return { kind: "edit", content };
-}
-
-function platformBusinessError(code: string): BridgeError {
-  if (code === "resource/not-found") return new BridgeError("session/not-found");
-  return new BridgeError(code);
-}
-
-function parseSendArgs(args: Record<string, unknown>): ValidatedSend {
-  const sessionId = requireString(args, "sessionId");
-  const requestId = requireString(args, "requestId");
-  if (!/^[A-Za-z0-9._-]{8,128}$/.test(requestId)) throw new BridgeError("protocol/args-invalid", "requestId must be 8-128 URL-safe characters");
-  const mode = args.mode === undefined ? "queue" : args.mode;
-  if (mode !== "queue" && mode !== "steer") throw new BridgeError("protocol/args-invalid", "mode must be queue or steer");
-  const rawContent = args.content;
-  if (!Array.isArray(rawContent) || rawContent.length === 0) throw new BridgeError("protocol/args-invalid", "content must be a non-empty array");
-  if (rawContent.length > MAX_SEND_CONTENT_PARTS) throw new BridgeError("protocol/args-invalid", "content has too many parts");
-  const content: SendContentPart[] = [];
-  let sendable = false;
-  for (const part of rawContent) {
-    const item = asObject(part);
-    if (item.type === "text") {
-      if (typeof item.text !== "string") throw new BridgeError("protocol/args-invalid", "text content part requires a string text");
-      content.push({ type: "text", text: item.text });
-      if (item.text.trim().length > 0) sendable = true;
-      continue;
-    }
-    if (item.type === "image" || item.type === "file") {
-      if (typeof item.attachmentId !== "string" || !ATTACHMENT_ID_PATTERN.test(item.attachmentId)) {
-        throw new BridgeError("protocol/args-invalid", "attachmentId must match att_[A-Za-z0-9_-]{8,96}");
-      }
-      content.push(item.type === "image" ? { type: "image", attachmentId: item.attachmentId } : { type: "file", attachmentId: item.attachmentId });
-      sendable = true;
-      continue;
-    }
-    throw new BridgeError("protocol/args-invalid", "unsupported content part type");
-  }
-  if (!sendable) throw new BridgeError("protocol/args-invalid", "content must contain non-whitespace text or an attachment");
-  const clientTimeZone = optionalString(args, "clientTimeZone");
-  return { sessionId, requestId, mode, content, ...(clientTimeZone === undefined ? {} : { clientTimeZone }) };
-}
-
-interface ValidatedAttachmentBegin {
-  uploadId: string;
-  sessionId: string;
-  kind: AttachmentKind;
-  name?: string;
-  mediaType?: ImageMediaType;
-  byteLength: number;
-}
-
-function parseUploadId(args: Record<string, unknown>, key = "uploadId"): string {
-  const uploadId = requireString(args, key);
-  if (!UPLOAD_ID_PATTERN.test(uploadId)) {
-    throw new BridgeError("protocol/args-invalid", key + " must be 8-128 URL-safe characters");
-  }
-  return uploadId;
-}
-
-/**
- * Deliverable coordinates (protocol §5.11): `{seq, index}` only. The phone
- * never supplies a path — the host resolves it from its own durable log.
- */
-function parseDeliverableTarget(args: Record<string, unknown>): { seq: number; index: number } {
-  const target = args.target;
-  if (typeof target !== "object" || target === null || Array.isArray(target)) {
-    throw new BridgeError("protocol/args-invalid", "target must be {seq, index}");
-  }
-  const { seq, index } = target as { seq?: unknown; index?: unknown };
-  if (typeof seq !== "number" || !Number.isSafeInteger(seq) || seq < 0) {
-    throw new BridgeError("protocol/args-invalid", "target.seq must be a non-negative integer");
-  }
-  if (typeof index !== "number" || !Number.isSafeInteger(index) || index < 0) {
-    throw new BridgeError("protocol/args-invalid", "target.index must be a non-negative integer");
-  }
-  return { seq, index };
-}
-
-function previewVersions(args: Record<string, unknown>): { expectedVersion?: string; expectedSourceVersion?: string } {
-  const expectedVersion = optionalString(args, "expectedVersion");
-  const expectedSourceVersion = optionalString(args, "expectedSourceVersion");
-  return { ...(expectedVersion === undefined ? {} : { expectedVersion }), ...(expectedSourceVersion === undefined ? {} : { expectedSourceVersion }) };
-}
-function previewWindow(args: Record<string, unknown>): { offset?: number; length?: number } {
-  const offset = optionalNumber(args, "offset");
-  const length = optionalNumber(args, "length");
-  return { ...(offset === undefined ? {} : { offset }), ...(length === undefined ? {} : { length }) };
-}
-
-function parseFilePurpose(value: unknown): "preview" | "download" {
-  if (value !== "preview" && value !== "download") {
-    throw new BridgeError("protocol/args-invalid", "purpose must be preview or download");
-  }
-  return value;
-}
-
-function parseAttachmentBeginArgs(args: Record<string, unknown>): ValidatedAttachmentBegin {
-  const uploadId = parseUploadId(args);
-  const sessionId = requireString(args, "sessionId");
-  const kind = requireString(args, "kind");
-  if (kind !== "image" && kind !== "file") throw new BridgeError("protocol/args-invalid", "kind must be image or file");
-  const byteLength = args.byteLength;
-  if (typeof byteLength !== "number" || !Number.isSafeInteger(byteLength) || byteLength <= 0) {
-    throw new BridgeError("protocol/args-invalid", "byteLength must be a positive safe integer");
-  }
-  const name = optionalString(args, "name");
-  if (name !== undefined && name.length === 0) {
-    throw new BridgeError("protocol/args-invalid", "name must be a non-empty display name");
-  }
-  let mediaType: ImageMediaType | undefined;
-  if (kind === "image") {
-    const raw = requireString(args, "mediaType");
-    if (!IMAGE_MEDIA_TYPES.includes(raw as ImageMediaType)) {
-      throw new BridgeError("protocol/args-invalid", "image mediaType must be image/png, image/jpeg, image/webp or image/gif");
-    }
-    mediaType = raw as ImageMediaType;
-  } else if (args.mediaType !== undefined) {
-    throw new BridgeError("protocol/args-invalid", "file attachments must not carry a mediaType");
-  }
-  return {
-    uploadId,
-    sessionId,
-    kind,
-    ...(name === undefined ? {} : { name }),
-    ...(mediaType === undefined ? {} : { mediaType }),
-    byteLength,
-  };
-}
-
-function parseAttachmentChunkArgs(args: Record<string, unknown>): { uploadId: string; index: number; data: string } {
-  const uploadId = parseUploadId(args);
-  const index = args.index;
-  if (typeof index !== "number" || !Number.isSafeInteger(index) || index < 0) {
-    throw new BridgeError("protocol/args-invalid", "index must be a non-negative safe integer");
-  }
-  const data = requireString(args, "data");
-  return { uploadId, index, data };
-}
-
-function parseSettingsPatch(args: Record<string, unknown>): SessionSettingsPatch {
-  if (Object.keys(args).some((key) => !["sessionId", "model", "preset", "permission"].includes(key))) {
-    throw new BridgeError("protocol/args-invalid", "unknown session setting");
-  }
-  const sessionId = requireString(args, "sessionId");
-  const preset = optionalString(args, "preset");
-  const permission = optionalString(args, "permission");
-  if ([preset, permission].some((value) => value !== undefined && (value.trim().length === 0 || value.length > 256))) {
-    throw new BridgeError("protocol/args-invalid", "setting id must be 1-256 characters");
-  }
-  let model: SessionSettingsPatch["model"];
-  if (args.model !== undefined) {
-    const value = asObject(args.model);
-    if (Object.keys(value).some((key) => !["provider", "model", "reasoningEffort"].includes(key))) {
-      throw new BridgeError("protocol/args-invalid", "unknown model selection field");
-    }
-    const provider = requireString(value, "provider");
-    const modelId = requireString(value, "model");
-    const reasoningEffort = optionalString(value, "reasoningEffort");
-    if (provider.length > 256 || modelId.length > 512 || (reasoningEffort !== undefined && (reasoningEffort.length === 0 || reasoningEffort.length > 128))) {
-      throw new BridgeError("protocol/args-invalid", "model selection too long or empty");
-    }
-    model = { provider, model: modelId, ...(reasoningEffort === undefined ? {} : { reasoningEffort }) };
-  }
-  if (model === undefined && preset === undefined && permission === undefined) throw new BridgeError("protocol/args-invalid", "empty setting change");
-  return { sessionId, ...(model === undefined ? {} : { model }), ...(preset === undefined ? {} : { preset }), ...(permission === undefined ? {} : { permission }) };
-}
-
-/**
- * Adapter between the cordis `tools/pre-execute` waterfall and the device
- * channel's single-argument gate handler.
- *
- * Cordis runs waterfall listeners outermost-first and a listener that does not
- * call `next()` vetoes the rest of the chain; dsh-tools then reads the gate as
- * `gate.kind`, so returning `undefined` is not a pass-through — it is a
- * TypeError. Every tool this bridge does not gate (including tools owned by
- * other plugins) must therefore be delegated with `next()`.
- *
- * Exported so the delegation contract is testable without booting a bridge.
- */
-export function preExecuteAdapter(
-  handler: (toolName: string, args: Record<string, unknown>) => { kind: "ask"; reason: string; displayReason?: string } | undefined,
-): (exec: unknown, next: () => unknown) => unknown {
-  return (exec, next) => {
-    const record = (typeof exec === "object" && exec !== null ? exec : {}) as { name?: unknown; arguments?: unknown };
-    const result = handler(
-      String(record.name ?? ""),
-      (typeof record.arguments === "object" && record.arguments !== null ? record.arguments : {}) as Record<string, unknown>,
-    );
-    return result === undefined ? next() : result;
-  };
-}
-
-/**
- * Build the late business-endpoint report once `transport.start()` knows the
- * advertised WS URL (`wsUrl`). Returns null when there is nothing to report: no
- * trusted platform plane / verified provider identity, or no advertised business
- * endpoint (the transport advertises `/mobile/v3` only while the platform is
- * business-available, otherwise it returns an empty `wsUrl`). The TLS material
- * keeps the SPKI fingerprint base64url; the gateway stores a standard-base64
- * SHA-256 pin, so it is re-encoded here.
- *
- * Exported so the "skip when there is nothing to report" contract is testable
- * without booting a bridge.
- */
-export function platformBusinessEndpointReport(input: {
-  available: boolean;
-  wsUrl: string;
-  spkiFingerprint: string;
-}): { socketUrl: string; tlsSpkiSha256B64: string } | null {
-  if (!input.available || input.wsUrl === "" || input.spkiFingerprint === "") return null;
-  return { socketUrl: input.wsUrl, tlsSpkiSha256B64: Buffer.from(input.spkiFingerprint, "base64url").toString("base64") };
-}
-
-const PLATFORM_SESSION_METHODS = new Set([
-  "session/access/get", "session/access/set", "session/history", "session/subscribe", "session/projections",
-  "session/attachment", "session/activity", "session/activity/history", "session/job/output", "session/job/kill",
-  "session/send", "session/stop", "session/queue/update", "session/rename", "session/goal/get", "session/goal/update",
-  "session/archive", "session/unarchive", "session/pin", "session/unpin", "session/reorder",
-  "session/settings/get", "session/settings/update", "command/list", "command/execute", "skill/list",
-  "schedule/get", "schedule/history", "schedule/update", "schedule/delete", "schedule/pause", "schedule/resume", "schedule/run",
-  "plugin/interactions/list", "plugin/interactions/invoke", "plugin/interactions/cancel",
-  "file/list", "file/stat", "file/read", "file/read/abort", "file/preview/stat", "file/preview/read", "file/preview/abort",
-  "file/resource/stat", "file/resource/read", "file/resource/abort", "attachment/begin",
-]);
-const PLATFORM_COLLECTION_METHODS = new Set([
-  "session/list", "session/list/page", "session/search", "workspace/list", "pending/list", "notification/subscribe",
-]);
-const PLATFORM_SHARED_METHODS = new Set([
-  ...PLATFORM_SESSION_METHODS, ...PLATFORM_COLLECTION_METHODS,
-  "host/info", "control/catalog", "session/create", "session/fork", "session/operation/get", "session/unsubscribe",
-  "notification/unsubscribe", "approval/respond", "question/respond", "attachment/chunk", "attachment/commit", "attachment/abort",
-  "schedule/catalog", "nas/list", "nas/directory", "nas/read",
-]);
 
 export class Bridge {
   private readonly sessionAttachments: SessionAttachmentService;
@@ -749,6 +424,16 @@ export class Bridge {
       this.log("warn", "tools service exposes no register(): device tool channel withheld");
     }
     if (toolsRuntime !== undefined) {
+      const authorizeDevice = (connection: DeviceConnectionInfo): { ok: true } | { ok: false; code: string } => {
+        const live = this.transport?.readyConnections().find((item) => item.id === connection.id);
+        if (!live) return { ok: false, code: "protocol/not-authenticated" };
+        try {
+          live.capturePublicationGuard()();
+          return { ok: true };
+        } catch (error) {
+          return { ok: false, code: error instanceof BridgeError ? error.code : "auth/binding-revoked" };
+        }
+      };
       try {
         this.deviceTools = new DeviceToolChannel({
           tools: toolsRuntime,
@@ -756,10 +441,7 @@ export class Bridge {
           // Write tools are opt-in (config default false): read-only unless the
           // operator explicitly enables the mutating surface.
           writeEnabled: this.config.deviceWriteEnabled === true,
-          authorize: (connection: DeviceConnectionInfo) => {
-            const result = checkConnectionAuthorization(store.current, connection.bindingId, connection.authEpoch);
-            return result.ok ? { ok: true } : { ok: false, code: result.code };
-          },
+          authorize: authorizeDevice,
           // DSH approval hook for write tools: `{kind:'ask'}` per call (the
           // official pre-execute waterfall calls ctx.approval.request).
           registerPreExecute:
@@ -773,10 +455,7 @@ export class Bridge {
         this.deviceControl = new DeviceControlChannel({
           tools: toolsRuntime,
           hostBootId: this.hostBootId,
-          authorize: (connection) => {
-            const result = checkConnectionAuthorization(store.current, connection.bindingId, connection.authEpoch);
-            return result.ok ? { ok: true } : { ok: false, code: result.code };
-          },
+          authorize: authorizeDevice,
           getService: (name) => this.optionalService(name),
           on: (event, handler) => this.ctx.on(event, handler as (...args: never[]) => unknown),
           log: (message) => this.log("warn", message),
@@ -893,19 +572,6 @@ export class Bridge {
         onPlatformUnavailableUpgrade: () => { void platformPlane?.tryRecoverProvider().catch(() => undefined); },
       },
       {
-        onReady: (connection) => {
-          this.log(
-            "info",
-            "phone authenticated: device=" +
-              (connection.deviceId ?? "?") +
-              " binding=" +
-              (connection.bindingId ?? "?") +
-              " transport=" +
-              connection.transportKind,
-          );
-          pending?.sendSnapshotTo(connection);
-          this.deviceControl?.connect(this.deviceConnection(connection));
-        },
         onPlatformReady: (connection, principal, context) => {
           this.log(
             "info",
@@ -974,46 +640,23 @@ export class Bridge {
 
     const admin = new AdminServer({
       info: async () => this.adminInfo(),
-      accountStatus: () => this.adminAccountStatus(),
-      initializeAccount: (input) => this.adminInitializeAccount(input),
-      bindings: () => this.adminBindings(),
-      revoke: (input) => this.adminRevoke(input),
       debug: () => this.adminDebug(),
       token: () => this.adminToken,
       log: (level, message) => this.log(level, message),
     });
     this.admin = admin;
-    // The admin listener must never be able to take the rest of the bridge down
-    // with it. It binds a configurable port, and a second DSH instance (or a
-    // leftover probe) on that port would otherwise throw EADDRINUSE here and
-    // abort start() — which is exactly how the in-GUI pages
-    // used to become unreachable without a single visible error.
     try {
       await admin.start(adminHost, adminPort);
-      // Printed exactly once per start so the operator can click through to the
-      // device list. It is a local-only secret; §17.1 keeps it out of evidence
-      // logs (probe/e2e redact `token=`), and the token file is 0600 best-effort.
-      //
-      // `ctx.logger.info` has NO visible sink in DSH 0.2.1-rc.2: cordis's default
-      // exporter only buffers, and app-boot forwards warn/error into its startup
-      // report. An info line is therefore invisible in a normal `dsh web` run —
-      // which is exactly how the operator ended up with a plugin they could not
-      // enter. Anything the user must SEE goes through console.log.
-      this.announce("mobile-bridge admin (loopback only): " + admin.browserUrl);
+      this.announce("mobile-bridge admin (loopback only): " + admin.url + "/debug?token=" + encodeURIComponent(this.adminToken));
       if (this.adminTokenCreated) this.log("info", "generated new admin token at " + this.adminTokenPath);
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
       this.log(
         "error",
         "admin port " + adminHost + ":" + adminPort + " is unavailable (" + detail + "); " +
-          "the loopback admin page is off. The in-GUI pages under /mobile-bridge keep working, " +
-          "and another DSH may be holding that port. Change adminPort in the plugin configuration if this one needs it.",
+          "the loopback admin API is off. Change adminPort in the plugin configuration if this one needs it.",
       );
     }
-
-    // Registered OUTSIDE the block above on purpose: the GUI entry point is the
-    // primary way in, and it does not depend on the loopback listener binding.
-    this.registerGuiPages();
 
     this.maintenanceTimer = setInterval(() => {
       this.sessions?.maintainInternalWatches();
@@ -1183,68 +826,23 @@ export class Bridge {
     const id = frame.id;
     const store = this.store;
     if (store === undefined) return makeResError(id, new BridgeError("internal/bridge-error", "store not ready").toWire());
-    // Legacy pairing-store authorization applies ONLY to mobile/v2 connections.
-    // A mobile/v3 platform connection is authorized by its durable platform
-    // principal + admission gate below — never by the legacy devices/bindings.
-    let legacyAuthorization: { role: string; deviceId: string; certificateExpiresAt: number } | undefined;
-    if (!connection.platformMode) {
-      const authorization = checkConnectionAuthorization(store.current, connection.bindingId, connection.authEpoch);
-      if (!authorization.ok) {
-        // docs/shared/protocol.md §8.3/§8.5 #4: every request re-checks revocation/epoch.
-        // Pending answers get the specific interaction/revoked code (§8.5 #5);
-        // every method then closes the still-open socket.
-        const isInteractionAnswer = frame.method === "approval/respond" || frame.method === "question/respond";
-        const failure = isInteractionAnswer && authorization.code === "auth/binding-revoked"
-          ? new BridgeError("interaction/revoked")
-          : new BridgeError(authorization.code);
-        setImmediate(() => {
-          const closeCode = authorization.code === "auth/binding-revoked"
-            ? 4001
-            : 4003;
-          connection.close(closeCode, authorization.code, true);
-        });
-        return makeResError(id, failure.toWire());
-      }
-      legacyAuthorization = {
-        role: authorization.binding.role,
-        deviceId: authorization.binding.deviceId,
-        certificateExpiresAt: authorization.binding.certificateExpiresAt,
-      };
+    if (!connection.platformMode || connection.platformPrincipal === undefined) {
+      return makeResError(id, new BridgeError("protocol/not-authenticated", "platform principal required").toWire());
     }
-    // Branch-level role/device/certificate checks below work for both transports:
-    // a v3 platform connection is an exclusive owner (operator-equivalent) whose
-    // device identity is already the verified principal, and whose binding is
-    // authorized by the admission gate rather than a legacy certificate.
-    const effectiveRole = connection.platformMode ? "operator" : legacyAuthorization!.role;
-    const effectiveDeviceId = connection.platformMode ? connection.deviceId : legacyAuthorization!.deviceId;
-    const effectiveCertExpiry = connection.platformMode ? Number.POSITIVE_INFINITY : legacyAuthorization!.certificateExpiresAt;
-    // Platform business connections run every request through the durable
-    // admission gate: a principal that is not the current confirmed exclusive
-    // owner (or whose policy/lease/login is no longer valid) is refused before
-    // any business branch runs. Admin never gets an implicit business pass.
-    // Fail-closed: a platform/v3 connection with no verified principal, or a
-    // plane that is not healthy/trusted, is denied rather than skipped.
-    if (connection.platformMode) {
-      if (connection.platformPrincipal === undefined) {
-        return makeResError(id, new BridgeError("protocol/not-authenticated", "platform principal required").toWire());
-      }
-      if (this.platformPlane === undefined) {
-        return makeResError(id, new BridgeError("auth/role-forbidden", "platform admission denied: authority/unavailable").toWire());
-      }
-      // C-01: every request re-runs the FULL connection authorization — current
-      // platform binding, binding certificate, lease and login-absolute deadlines
-      // against trusted time, then the durable principal/policy/revocation
-      // recheck. A merely-"accepted" connection therefore cannot keep acting on
-      // stale authority after a supersede/revoke/re-bind/expiry.
-      const authorization = connection.platformAuthorization;
-      if (authorization === undefined) {
-        return makeResError(id, new BridgeError("protocol/not-authenticated", "platform authorization required").toWire());
-      }
-      const decision = this.platformPlane.admission.recheckConnection(authorization);
-      if (!decision.admit) {
-        return makeResError(id, new BridgeError("auth/role-forbidden", "platform admission denied: " + decision.code).toWire());
-      }
+    if (this.platformPlane === undefined) {
+      return makeResError(id, new BridgeError("auth/role-forbidden", "platform admission denied: authority/unavailable").toWire());
     }
+    const authorization = connection.platformAuthorization;
+    if (authorization === undefined) {
+      return makeResError(id, new BridgeError("protocol/not-authenticated", "platform authorization required").toWire());
+    }
+    const decision = this.platformPlane.admission.recheckConnection(authorization);
+    if (!decision.admit) {
+      return makeResError(id, new BridgeError("auth/role-forbidden", "platform admission denied: " + decision.code).toWire());
+    }
+    const effectiveRole = "operator" as const;
+    const effectiveDeviceId = connection.deviceId;
+    const effectiveCertExpiry = Number.POSITIVE_INFINITY;
     try {
       const args = frame.args;
       const shared = connection.platformMode && connection.platformAuthorization?.mode === "shared";
@@ -1298,10 +896,6 @@ export class Bridge {
         ...(objectGuard ? { authorize: objectGuard } : {}),
       });
       switch (frame.method) {
-        case "nas/list":
-        case "nas/directory":
-        case "nas/read":
-          return await this.handleNasRequest(connection, frame);
         case "host/info":
           return makeResOk(id, {
             host: this.hostDescriptor,
@@ -1309,60 +903,6 @@ export class Bridge {
             limits: { ...DEFAULT_LIMITS },
             authEpoch: connection.authEpoch ?? 0,
           });
-        case "schedule/catalog":
-        case "schedule/get":
-        case "schedule/history":
-        case "schedule/update":
-        case "schedule/delete":
-        case "schedule/pause":
-        case "schedule/resume":
-        case "schedule/run": {
-          const method = frame.method;
-          const read = method === "schedule/catalog" || method === "schedule/get" || method === "schedule/history";
-          const cap = method === "schedule/catalog" || method === "schedule/get" ? "schedule/read" : method;
-          const guard = this.interactionGuard(connection, cap, !read);
-          const operations = {
-            "schedule/catalog": () => this.schedules.catalog(args), "schedule/get": () => this.schedules.get(args),
-            "schedule/history": () => this.schedules.history(args), "schedule/update": () => this.schedules.update(args),
-            "schedule/delete": () => this.schedules.delete(args), "schedule/pause": () => this.schedules.pause(args),
-            "schedule/resume": () => this.schedules.resume(args), "schedule/run": () => this.schedules.run(args),
-          };
-          const value = await operations[method]();
-          // A durable Host mutation may have committed. Do not replay it or
-          // deliver its result after the initiating connection loses authority.
-          guard();
-          return makeResOk(id, value);
-        }
-        case "plugin/interactions/list":
-        case "plugin/interactions/invoke":
-        case "plugin/interactions/cancel": {
-          const parsed = frame.method === "plugin/interactions/list" ? parsePluginInteractionsListArgs(args)
-            : frame.method === "plugin/interactions/invoke" ? parsePluginInteractionsInvokeArgs(args) : parsePluginInteractionsCancelArgs(args);
-          const guard = this.interactionGuard(connection, CAP_PLUGIN_INTERACTIONS, true);
-          const session = this.pluginSessionGuard(connection, parsed.sessionId, guard, frame.method === "plugin/interactions/list");
-          await session();
-          guard();
-          const owner = { deviceId: connection.deviceId!, connection, assertCurrent: guard };
-          const value = frame.method === "plugin/interactions/list" ? this.pluginInteractions.list(owner, args)
-            : frame.method === "plugin/interactions/cancel" ? this.pluginInteractions.cancel(owner, args)
-              : await this.pluginInteractions.invoke(owner, args);
-          guard();
-          await session();
-          guard();
-          return makeResOk(id, value);
-        }
-        case "notification/subscribe": {
-          if (effectiveRole !== "operator") throw new BridgeError("auth/role-forbidden");
-          if (effectiveDeviceId !== connection.deviceId) throw new BridgeError("auth/unknown-binding");
-          if (effectiveCertExpiry <= Date.now()) throw new BridgeError("auth/certificate-expired");
-          if (!this.notifications || !connection.negotiatedCapabilities.includes(CAP_NOTIFICATION_SUBSCRIBE)) throw new BridgeError("protocol/unknown-method");
-          return makeResOk(id, this.notifications.subscribe(connection, parseNotificationSubscribeArgs(args)));
-        }
-        case "notification/unsubscribe": {
-          if (!this.notifications || !connection.negotiatedCapabilities.includes(CAP_NOTIFICATION_SUBSCRIBE)) throw new BridgeError("protocol/unknown-method");
-          this.notifications.unsubscribe(connection.id, true);
-          return makeResOk(id, {});
-        }
         case "workspace/list": {
           const workspaceService = this.requireWorkspaces();
           return makeResOk(id, workspaceService.list(await this.requireSessions().listVisible(listScope), listScope?.canRead));
@@ -1611,114 +1151,30 @@ export class Bridge {
           return makeResOk(id, await this.activity.kill({ sessionId: requireString(args, "sessionId"), jobId: requireString(args, "jobId"), reason: optionalString(args, "reason") }, objectGuard));
         case "session/projections":
           return makeResOk(id, await this.requireSessions().projections({ sessionId: requireString(args, "sessionId") }));
-        case "attachment/begin":
-          return makeResOk(id, this.requireAttachments().begin(parseAttachmentBeginArgs(args), attachmentScope()));
-        case "attachment/chunk":
-          return makeResOk(id, this.requireAttachments().chunk(parseAttachmentChunkArgs(args), attachmentScope()));
-        case "attachment/commit":
-          return makeResOk(id, await this.requireAttachments().commit({ uploadId: parseUploadId(args) }, attachmentScope()));
-        case "attachment/abort":
-          return makeResOk(id, this.requireAttachments().abort({ uploadId: parseUploadId(args) }, attachmentScope()));
-        case "file/list":
-          return makeResOk(id, await this.requireFiles().list(fileScope(), {
-            sessionId: requireString(args, "sessionId"),
-            ...(optionalNumber(args, "turnWindow") === undefined ? {} : { turnWindow: optionalNumber(args, "turnWindow") }),
-            ...(optionalNumber(args, "maxItems") === undefined ? {} : { maxItems: optionalNumber(args, "maxItems") }),
-          }));
-        case "file/stat":
-          return makeResOk(id, await this.requireFiles().stat(fileScope(), {
-            sessionId: requireString(args, "sessionId"),
-            target: parseDeliverableTarget(args),
-            ...(optionalString(args, "expectedVersion") === undefined ? {} : { expectedVersion: optionalString(args, "expectedVersion") }),
-          }));
-        case "file/read":
-          return makeResOk(id, await this.requireFiles().read(fileScope(), connection.id, {
-            sessionId: requireString(args, "sessionId"),
-            target: parseDeliverableTarget(args),
-            ...(optionalNumber(args, "offset") === undefined ? {} : { offset: optionalNumber(args, "offset") }),
-            ...(optionalNumber(args, "length") === undefined ? {} : { length: optionalNumber(args, "length") }),
-            ...(args.purpose === undefined ? {} : { purpose: parseFilePurpose(args.purpose) }),
-            ...(optionalString(args, "expectedVersion") === undefined ? {} : { expectedVersion: optionalString(args, "expectedVersion") }),
-          }));
-        case "file/read/abort":
-          return makeResOk(id, this.requireFiles().abort(fileScope(), connection.id, {
-            sessionId: requireString(args, "sessionId"),
-            target: parseDeliverableTarget(args),
-          }));
-        case "file/preview/stat":
-        case "file/preview/read": {
-          const ctx = this.previewContext(connection, CAP_FILE_PREVIEW, objectGuard);
-          if (args.format !== "pdf") throw new BridgeError("protocol/args-invalid");
-          const parsed: FilePreviewArgs = { sessionId: requireString(args, "sessionId"), target: parseDeliverableTarget(args), format: "pdf", ...previewVersions(args) };
-          const service = this.requireFilePreviews();
-          return makeResOk(id, frame.method === "file/preview/stat" ? await service.previewStat(ctx, parsed) : await service.previewRead(ctx, { ...parsed, ...previewWindow(args) }));
-        }
-        case "file/preview/abort": {
-          const ctx = this.previewContext(connection, CAP_FILE_PREVIEW, objectGuard);
-          if (args.format !== "pdf") throw new BridgeError("protocol/args-invalid");
-          return makeResOk(id, this.requireFilePreviews().abort(ctx, { sessionId: requireString(args, "sessionId"), target: parseDeliverableTarget(args) }, "pdf"));
-        }
-        case "file/resource/stat":
-        case "file/resource/read": {
-          const ctx = this.previewContext(connection, CAP_FILE_RESOURCE, objectGuard);
-          const parsed: FileResourceArgs = { sessionId: requireString(args, "sessionId"), target: parseDeliverableTarget(args), relativePath: requireString(args, "relativePath"), ...previewVersions(args) };
-          const service = this.requireFilePreviews();
-          return makeResOk(id, frame.method === "file/resource/stat" ? await service.resourceStat(ctx, parsed) : await service.resourceRead(ctx, { ...parsed, ...previewWindow(args) }));
-        }
-        case "file/resource/abort":
-          return makeResOk(id, this.requireFilePreviews().abort(this.previewContext(connection, CAP_FILE_RESOURCE, objectGuard), { sessionId: requireString(args, "sessionId"), target: parseDeliverableTarget(args) }, "resource"));
-        case "device/capabilities": {
-          if (!Array.isArray(args.tools)) throw new BridgeError("protocol/args-invalid", "tools must be an array");
-          const reports = (args.tools as unknown[]).map((entry): DeviceCapabilityReport => {
-            if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
-              throw new BridgeError("protocol/args-invalid", "tools[] entries must be objects");
-            }
-            const record = entry as Record<string, unknown>;
-            const state = requireString(record, "state");
-            if (state !== "granted" && state !== "partial" && state !== "denied" && state !== "unavailable" && state !== "unsupported") {
-              throw new BridgeError("protocol/args-invalid", "tools[].state is not a known state");
-            }
-            const version = optionalNumber(record, "v");
-            const granted = record.granted;
-            return {
-              id: requireString(record, "id"),
-              v: version ?? 1,
-              ...(granted === undefined || !Array.isArray(granted) ? {} : { granted: granted as string[] }),
-              state,
-            };
-          });
-          const value = await this.requireDeviceTools().setCapabilities(
-            this.deviceConnection(connection),
-            reports,
-          );
-          return makeResOk(id, value);
-        }
-        case "device/tools/list":
-          return makeResOk(id, { grants: this.requireDeviceTools().listGrants() });
-        case "device/grant":
-          return makeResOk(id, await this.requireDeviceTools().grant(
-            { id: connection.id, deviceId: connection.deviceId, bindingId: connection.bindingId, authEpoch: connection.authEpoch, send: (frame) => connection.send(frame) },
-            { toolId: requireString(args, "toolId"), scope: requireString(args, "scope"), ...(optionalNumber(args, "expiresAt") === undefined ? {} : { expiresAt: optionalNumber(args, "expiresAt") }) },
-          ));
-        case "device/revoke":
-          await this.requireDeviceTools().revoke(
-            { id: connection.id, deviceId: connection.deviceId, bindingId: connection.bindingId, authEpoch: connection.authEpoch, send: (frame) => connection.send(frame) },
-            { ...(args.toolId === undefined ? {} : { toolId: requireString(args, "toolId") }), ...(args.scope === undefined ? {} : { scope: requireString(args, "scope") }) },
-          );
-          return makeResOk(id, {});
-        case "pending/list":
-          return makeResOk(id, this.requirePending().list(shared ? connection : undefined, listScope?.canRead));
-        case "approval/respond": {
-          const value = requireString(args, "value");
-          if (value !== "allowed-once" && value !== "rejected") throw new BridgeError("protocol/args-invalid", "approval value must be allowed-once or rejected");
-          return makeResOk(id, await this.requirePending().respond(connection.deviceId ?? "", connection.bindingId, requireString(args, "pendingId"), "approval", { value }));
-        }
-        case "question/respond": {
-          if (!Array.isArray(args.answers)) throw new BridgeError("protocol/args-invalid", "answers must be an array");
-          return makeResOk(id, await this.requirePending().respond(connection.deviceId ?? "", connection.bindingId, requireString(args, "pendingId"), "question", { answers: args.answers as Array<{ id: string; selected: string[]; custom?: string }> }));
-        }
-        default:
+        default: {
+          const extensionResponse = await dispatchExtensionRpc({
+            shared,
+            listScope,
+            objectGuard,
+            handleNasRequest: (conn, reqFrame) => this.handleNasRequest(conn, reqFrame),
+            interactionGuard: (conn, cap, mutation) => this.interactionGuard(conn, cap, mutation),
+            pluginSessionGuard: (conn, sessionId, g, allowArchived) => this.pluginSessionGuard(conn, sessionId, g, allowArchived),
+            attachmentScope,
+            fileScope,
+            previewContext: (conn, cap, g) => this.previewContext(conn, cap, g),
+            deviceConnection: (conn) => this.deviceConnection(conn),
+            schedules: this.schedules,
+            pluginInteractions: this.pluginInteractions,
+            notifications: this.notifications,
+            attachments: () => this.requireAttachments(),
+            files: () => this.requireFiles(),
+            filePreviews: () => this.requireFilePreviews(),
+            deviceTools: () => this.requireDeviceTools(),
+            pending: () => this.requirePending(),
+          }, connection, frame);
+          if (extensionResponse !== undefined) return extensionResponse;
           throw new BridgeError("protocol/unknown-method", "unknown method " + frame.method);
+        }
       }
     } catch (error) {
       const businessError = error instanceof PlatformSessionError
@@ -1788,11 +1244,7 @@ export class Bridge {
   }
 
   private notificationConnectionCurrent(connection: MobileConnection): boolean {
-    if (connection.platformMode) return this.platformCurrent(connection);
-    if (!this.store) return false;
-    const authorization = checkConnectionAuthorization(this.store.current, connection.bindingId, connection.authEpoch);
-    return authorization.ok && authorization.binding.role === "operator" && authorization.binding.deviceId === connection.deviceId
-      && authorization.binding.certificateExpiresAt > Date.now();
+    return this.platformCurrent(connection);
   }
 
   private readyRegistrations(): ReadonlySet<string> {
@@ -2205,19 +1657,16 @@ export class Bridge {
     }
   }
 
-  private interactionGuard(connection: MobileConnection, capability: string, operator: boolean): () => void {
+  private interactionGuard(connection: MobileConnection, capability: string, _operator: boolean): () => void {
     const scope = this.connectionScope(connection);
     const { id, generation, authEpoch } = connection;
+    const connectionGuard = connection.capturePublicationGuard();
     const guard = () => {
       if (this.stopped || connection.id !== id || connection.generation !== generation || connection.authEpoch !== authEpoch ||
           connection.deviceId !== scope.deviceId || connection.bindingId !== scope.bindingId || connection.state !== "ready" ||
           !this.transport?.readyConnections().includes(connection)) throw new BridgeError("protocol/not-authenticated");
       if (!connection.negotiatedCapabilities.includes(capability) || !this.capabilities().includes(capability)) throw new BridgeError("protocol/unsupported-capability");
-      const result = this.store && checkConnectionAuthorization(this.store.current, scope.bindingId, authEpoch);
-      if (!result || !result.ok) throw new BridgeError(result && !result.ok ? result.code : "protocol/not-authenticated");
-      if (result.binding.deviceId !== scope.deviceId || result.binding.bindingId !== scope.bindingId) throw new BridgeError("auth/unknown-binding");
-      if (operator && result.binding.role !== "operator") throw new BridgeError("auth/role-forbidden");
-      if (result.binding.certificateExpiresAt <= Date.now()) throw new BridgeError("auth/certificate-expired");
+      connectionGuard();
     };
     guard();
     return guard;
@@ -2256,12 +1705,7 @@ export class Bridge {
     const scope = this.connectionScope(connection);
     const authorize = () => {
       if (connection.state !== "ready" || !connection.negotiatedCapabilities.includes(capability)) throw new BridgeError("protocol/unsupported-capability");
-      if (connection.platformMode) { objectGuard?.(); return; }
-      const result = this.store && checkConnectionAuthorization(this.store.current, connection.bindingId, connection.authEpoch);
-      if (!result || !result.ok) throw new BridgeError(result && !result.ok ? result.code : "protocol/not-authenticated");
-      if (result.binding.role !== "operator") throw new BridgeError("auth/role-forbidden");
-      if (result.binding.deviceId !== scope.deviceId || result.binding.bindingId !== scope.bindingId) throw new BridgeError("auth/unknown-binding");
-      if (result.binding.certificateExpiresAt <= Date.now()) throw new BridgeError("auth/certificate-expired");
+      objectGuard?.();
     };
     authorize();
     return { connectionId: connection.id, scope, authorize };
@@ -2379,118 +1823,6 @@ export class Bridge {
     };
   }
 
-  private accountAuthority(): AccountAuthority {
-    if (this.store === undefined) throw new BridgeError("internal/bridge-error", "bridge store not loaded");
-    return new AccountAuthority(this.store, nowMs);
-  }
-
-  private adminAccountStatus(): Record<string, unknown> {
-    return this.accountAuthority().status();
-  }
-
-  private async adminInitializeAccount(input: unknown): Promise<Record<string, unknown>> {
-    const owner = await this.accountAuthority().initialize(input);
-    return { initialized: true, owner };
-  }
-
-  private adminBindings(): Record<string, unknown> {
-    const data = this.store?.current;
-    if (data === undefined) return { items: [] };
-    return {
-      hostId: this.hostId,
-      items: Object.values(data.bindings).map((binding) => {
-        const device = data.devices[binding.deviceId];
-        return {
-          bindingId: binding.bindingId,
-          deviceId: binding.deviceId,
-          deviceName: device?.name ?? null,
-          platform: device?.platform ?? null,
-          role: binding.role,
-          authEpoch: binding.authEpoch,
-          createdAt: binding.createdAt,
-          certificateExpiresAt: binding.certificateExpiresAt,
-          revokedAt: binding.revokedAt ?? null,
-        };
-      }),
-    };
-  }
-
-  private async adminRevoke(input: unknown): Promise<Record<string, unknown>> {
-    const body = asObject(input);
-    const bindingId = optionalString(body, "bindingId");
-    const deviceId = optionalString(body, "deviceId");
-    if (bindingId === undefined && deviceId === undefined) throw new BridgeError("protocol/args-invalid", "bindingId or deviceId required");
-    // Test/diagnostic hatch: keep sockets open so the per-request authorization
-    // check (§8.5 #4) can be exercised deterministically. It never skips the
-    // revocation itself; a revoked device's next request is still rejected.
-    const closeConnections = optionalBoolean(body, "closeConnections") !== false;
-    const store = this.store;
-    if (store === undefined) throw new BridgeError("internal/bridge-error", "store not ready");
-    const revokedBindings: string[] = [];
-    const revokedDevices: string[] = [];
-    const revokedEpochs = new Map<string, number>();
-    await store.mutate((state) => {
-      if (bindingId !== undefined) {
-        const binding = state.bindings[bindingId];
-        if (binding === undefined) throw new BridgeError("auth/unknown-binding");
-        // Repeating a revoke must not increment the epoch again.
-        if (binding.revokedAt === undefined) {
-          binding.revokedAt = nowMs();
-          binding.authEpoch += 1;
-          revokedEpochs.set(bindingId, binding.authEpoch);
-        }
-        revokedBindings.push(bindingId);
-      }
-      if (deviceId !== undefined) {
-        const device = state.devices[deviceId];
-        if (device === undefined) throw new BridgeError("auth/unknown-binding");
-        device.revokedAt = nowMs();
-        revokedDevices.push(deviceId);
-        for (const binding of Object.values(state.bindings)) {
-          if (binding.deviceId !== deviceId || binding.revokedAt !== undefined) continue;
-          binding.revokedAt = nowMs();
-          binding.authEpoch += 1;
-          revokedBindings.push(binding.bindingId);
-          revokedEpochs.set(binding.bindingId, binding.authEpoch);
-        }
-      }
-    });
-    let closedConnections = 0;
-    const revokeConnections = (bindingIdForFrame: string, connections: MobileConnection[], reason: "device-revoked" | "binding-revoked"): void => {
-      const epoch = revokedEpochs.get(bindingIdForFrame) ?? store.current.bindings[bindingIdForFrame]?.authEpoch ?? 0;
-      for (const connection of connections) {
-        this.pluginInteractions.revokeConnection(connection);
-        connection.send({
-          t: "binding/revoked",
-          bindingId: connection.bindingId ?? bindingIdForFrame,
-          authEpoch: revokedEpochs.get(connection.bindingId ?? bindingIdForFrame) ?? epoch,
-          reason,
-          at: nowMs(),
-        });
-        if (closeConnections) {
-          connection.close(4001, "revoked");
-          closedConnections += 1;
-        }
-      }
-    };
-    for (const revokedDevice of revokedDevices) {
-      const connections = this.transport?.activeConnectionsForDevice(revokedDevice) ?? [];
-      this.pending?.onDeviceRevoked(revokedDevice, connections);
-      const deviceBindings = Object.values(store.current.bindings).filter((binding) => binding.deviceId === revokedDevice);
-      for (const binding of deviceBindings) revokeConnections(binding.bindingId, connections.filter((connection) => connection.bindingId === binding.bindingId), "device-revoked");
-    }
-    const deviceBound = new Set(
-      revokedDevices.flatMap((revokedDevice) => Object.values(store.current.bindings).filter((binding) => binding.deviceId === revokedDevice).map((binding) => binding.bindingId)),
-    );
-    for (const revokedBinding of revokedBindings) {
-      if (deviceBound.has(revokedBinding)) continue;
-      const connections = this.transport?.activeConnectionsForBinding(revokedBinding) ?? [];
-      this.pending?.onBindingRevoked(revokedBinding, connections);
-      revokeConnections(revokedBinding, connections, "binding-revoked");
-    }
-    return { revoked: true, bindings: revokedBindings, devices: revokedDevices, closeConnections, closedConnections };
-  }
-
   private log(level: "info" | "warn" | "error", message: string): void {
     this.recentLogs.push(new Date().toISOString() + " " + level + " " + message);
     if (this.recentLogs.length > 500) this.recentLogs.shift();
@@ -2518,69 +1850,6 @@ export class Bridge {
       console.log("[mobile-bridge] " + message);
     } catch {
       // Never let a closed stdout break start-up.
-    }
-  }
-
-  /**
-   * Serve the legacy device bindings pages from the DSH Web server, so the GUI has
-   * an entry point a user can actually click (see web-pages.ts for why). Both
-   * halves are optional: without a route registry or the browser-session guard
-   * the plugin keeps working through the loopback admin listener alone.
-   */
-  private registerGuiPages(): void {
-    // Narrow to the non-optional shapes once; both are read structurally because
-    // a headless profile may compose a web server without them.
-    type RegisterFn = NonNullable<BridgeContext["webServer"]["register"]>;
-    type AuthorizeFn = NonNullable<BridgeContext["connection"]["authorizeIndex"]>;
-    type IsAuthenticatedFn = NonNullable<BridgeContext["connection"]["isAuthenticated"]>;
-    const candidate = { webServer: this.ctx.webServer, connection: this.ctx.connection };
-    if (typeof candidate.webServer.register !== "function" || typeof candidate.connection.authorizeIndex !== "function") {
-      this.log("warn", "host has no web route registry or browser-session guard: /mobile-bridge pages are not registered (use the loopback admin URL)");
-      return;
-    }
-    // Prefer the real service object as the receiver (prototype methods read
-    // private state off `this`); only widen the static type where the optional
-    // checks above have already proven the member exists.
-    const webServer = candidate.webServer as { getOrigin(): string; register: RegisterFn };
-    const connection = candidate.connection as {
-      authenticatedUrl(baseUrl: string): string;
-      authorizeIndex: AuthorizeFn;
-      isAuthenticated?: IsAuthenticatedFn;
-    };
-    let base: string;
-    try {
-      base = this.ctx.webServer.getOrigin();
-    } catch (error) {
-      this.log("warn", "web server has no origin yet: /mobile-bridge pages are not registered (" + (error instanceof Error ? error.message : String(error)) + ")");
-      return;
-    }
-    try {
-      const dispose = registerWebPages({
-        // Pass the SERVICE objects, not lifted methods: `register`/`authorizeIndex`
-        // are prototype methods that read `this.exact` / `this.prefixes` /
-        // `this.secret`, so calling them off a `{ register }` wrapper throws
-        // "Cannot read properties of undefined (reading 'has')" at register time.
-        webServer,
-        connection,
-        // `getOrigin`'s protocol is the listener's own, never a forwarded
-        // header, so it is the only honest source for the cookie's Secure flag.
-        secure: base.startsWith("https:"),
-        deps: {
-          accountStatus: () => this.adminAccountStatus(),
-          initializeAccount: (input) => this.adminInitializeAccount(input),
-          bindings: () => this.adminBindings(),
-          revoke: (input) => this.adminRevoke(input),
-          hostInfo: () => this.adminInfo(),
-          log: (level, message) => this.log(level, message),
-        },
-      });
-      this.shutdownDisposers.push(dispose);
-      const url = base + WEB_PAGES_PATH + "/bindings";
-      this.announce("mobile-bridge bindings in the DSH Web UI: " + url);
-    } catch (error) {
-      // A duplicate route means another bridge instance already claimed the
-      // prefix; the admin listener below is still a working fallback.
-      this.log("warn", "could not register /mobile-bridge pages: " + (error instanceof Error ? error.message : String(error)));
     }
   }
 

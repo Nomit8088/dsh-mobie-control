@@ -1,10 +1,6 @@
 /**
- * Durable bridge state: host identity, TLS material, devices and bindings.
- * Writes are serialized and atomic (tmp file + rename).
- *
- * Security note (P1): the JSON file contains the host Ed25519 private key. It
- * lives under the bridge data directory with best-effort 0600 permissions on
- * POSIX; on Windows the ACL of the user profile is the effective boundary.
+ * Durable bridge state: host identity, TLS material, manual session order,
+ * and device grants. Writes are serialized and atomic (tmp file + rename).
  */
 import { mkdir, readFile, rename, writeFile, chmod } from "node:fs/promises";
 import { dirname, join } from "node:path";
@@ -13,8 +9,6 @@ import {
   b64urlEncode,
   nowMs,
   type Ed25519Identity,
-  parseAccountOwner,
-  type AccountOwner,
   BridgeError,
 } from "@dsh-mobile/protocol";
 import type { TlsMaterial } from "./types.ts";
@@ -31,61 +25,23 @@ export interface StoredHost {
 
 export type StoredTls = TlsMaterial;
 
-export interface StoredDevice {
-  deviceId: string;
-  publicKey: string;
-  name?: string;
-  platform?: string;
-  appVersion?: string;
-  createdAt: number;
-  revokedAt?: number;
-}
-
-export interface StoredBinding {
-  bindingId: string;
-  deviceId: string;
-  hostId: string;
-  role: "operator";
-  authEpoch: number;
-  certificateExpiresAt: number;
-  authMode: "host-local";
-  /** Assigned by the local instance owner, never by a phone or network identity. */
-  accountId: string;
-  policyRevision: number;
-  createdAt: number;
-  revokedAt?: number;
-}
-
 export interface StoreData {
   version: typeof STORE_VERSION;
   host: StoredHost;
   tls: StoredTls;
-  /** Absent only in a fresh, closed-to-business instance awaiting local setup. */
-  owner?: AccountOwner;
-  devices: Record<string, StoredDevice>;
-  bindings: Record<string, StoredBinding>;
-  /** Historical enrollment records retained in v3 stores for the owner safety check. */
-  pairings: Record<string, unknown>;
   hostBootCount: number;
   /**
    * Bridge-owned manual session order per container (docs/shared/protocol.md §5.8.4),
-   * keyed by workspaceId or the `__ungrouped__` sentinel, and holding the
-   * complete membership order the user dragged into place.
-   *
-   * DSH's own list is ordered by `updatedAt` and `WorkspaceView.sessionIds`
-   * supplies membership rather than display order, so the phone's drag order has
-   * no host-side home and lives here instead. Absent in stores written before
-   * this feature; readers treat a missing map as "no manual order anywhere".
-   * Authorization generation resets preserve this user-owned data.
+   * keyed by workspaceId or the `__ungrouped__` sentinel.
    */
   manualOrders?: Record<string, string[]>;
-  /**
-   * Device tool grants (protocol §5.12.4), keyed by grant id. The bridge is
-   * the authorization authority: the phone's `device/capabilities` report is
-   * advisory and cross-checked against this table. Absent in stores written
-   * before the device channel existed — readers treat it as "no grants".
-   */
+  /** Device tool grants (protocol §5.12.4), keyed by grant id. */
   deviceGrants?: Record<string, StoredDeviceGrant>;
+  /** Legacy fields tolerated when reading existing host bridge-state.json files. */
+  owner?: unknown;
+  devices?: Record<string, unknown>;
+  bindings?: Record<string, unknown>;
+  pairings?: Record<string, unknown>;
 }
 
 /** One user-issued device scope authorization (bridge-side truth). */
@@ -132,14 +88,9 @@ export class BridgeStore {
     const parsed = JSON.parse(raw) as StoreData;
     const version: number = parsed.version;
     if (version === 1 || version === 2) {
-      throw new BridgeError("account/schema-upgrade-required", "back up the old instance and explicitly initialize a new account data directory; existing authorization is not imported");
+      throw new BridgeError("account/schema-upgrade-required", "back up the old instance and explicitly initialize a new account data directory");
     }
     if (version !== STORE_VERSION) throw new Error("unsupported bridge store version " + String(version));
-    if (parsed.owner !== undefined) parsed.owner = parseAccountOwner(parsed.owner);
-    // An uninitialized store may expose local setup only, never existing records.
-    if (parsed.owner === undefined && (Object.keys(parsed.devices).length > 0 || Object.keys(parsed.bindings).length > 0 || Object.keys(parsed.pairings).length > 0 || Object.keys(parsed.deviceGrants ?? {}).length > 0)) {
-      throw new BridgeError("account/not-initialized", "account ownership is missing from a nonempty authorization store");
-    }
     this.data = parsed;
     return parsed;
   }
@@ -206,9 +157,6 @@ export function newStoreData(input: {
     version: STORE_VERSION,
     host: input.host,
     tls: input.tls,
-    devices: {},
-    bindings: {},
-    pairings: {},
     hostBootCount: 0,
   };
 }

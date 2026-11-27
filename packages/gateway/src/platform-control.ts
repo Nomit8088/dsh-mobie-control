@@ -1,148 +1,90 @@
 import { FixedDomains, wholeDomainConsent, businessBindingId, validEndpoint, type BusinessEndpoint } from './platform-fixed-domain.ts';
 import { type SQLInputValue } from 'node:sqlite';
 import {
-  PLATFORM_ERROR_CODES, PLATFORM_INSTANCE_PRESENCE_MS, PLATFORM_MAX_LIFETIME_MS, PLATFORM_MAX_SIGNED_BYTES,
+  PLATFORM_INSTANCE_PRESENCE_MS,
   decideControlAdmission, decidePlatformPolicyInstall,
   isPlatformBase64url, isRestrictiveControl,
   parseBusinessLease, parseControlOperation, parseHostPolicySnapshot, parseInstanceMembership, parsePlatformSessionInventoryReport,
   parseLoginRevocation, parsePhoneInstanceGrant, parsePhoneRegistration, parsePlatformBusinessBinding, parsePlatformInstance,
-  platformCanonicalJson, platformEpochsEqual, platformExact, platformInteger, platformLeaseExpiresAt, platformRevocationRetainUntil,
+  platformCanonicalJson, platformEpochsEqual, platformInteger, platformRevocationRetainUntil,
   type BusinessLease, type ControlOperation, type HostPolicySnapshot, type InstanceMembership,
-  type LoginRevocation, type PhoneInstanceGrant, type PhoneRegistration, type PlatformBusinessBinding, type PlatformErrorCode,
-  type PlatformComputerDirectory, type PlatformInstance, type PlatformInstancePresence, type PlatformRole,
+  type LoginRevocation, type PhoneInstanceGrant, type PhoneRegistration, type PlatformBusinessBinding,
+  type PlatformComputerDirectory, type PlatformInstance, type PlatformInstancePresence,
   type PlatformSessionInventoryReport, type PlatformStatus, type PlatformSubject,
 } from '@dsh-mobile/protocol';
-import { LeasePermissionError, PlatformHttpError, platformId, requirePlatform, sha256 } from './platform-common.ts';
+import { LeasePermissionError, platformId, requirePlatform, sha256 } from './platform-common.ts';
 import { isVerifiedControlFixture, type PlatformControlTestCapability } from './platform-control-test-capability.ts';
-import type { PlatformStore } from './platform-store.ts';
+import { overlayView, queueOverlayRevocation, type OverlayView } from './platform-overlay.ts';
+import {
+  ControlSyncPendingError,
+  controlAckResultDigest,
+  createControlOperation,
+  digestCheck,
+  hostAliasMaxLength,
+  hostIdCheck,
+  increment,
+  normalizeDisplayAlias,
+  parseStoredGrant,
+  parseStoredHost,
+  parseStoredOperation,
+  parseStoredPhone,
+  parseStoredRevocation,
+  parseStoredSnapshot,
+  phoneAliasMaxLength,
+  prefixedId,
+  sessionInventoryLifetimeMs,
+  controlAckWaitMs,
+  verifyAckShape,
+  type AccountRow,
+  type ConsoleDelivery,
+  type ConsoleDeliveryRow,
+  type ConsoleHost,
+  type ConsoleHostAccess,
+  type ConsoleOperation,
+  type ConsolePhone,
+  type ConsolePhoneRow,
+  type ControlAck,
+  type ControlDelivery,
+  type ControlDeliveryResult,
+  type ControlIntent,
+  type ControlPoll,
+  type ControlStore,
+  type DeliveryRow,
+  type GrantRow,
+  type HostRegistrationInput,
+  type HostRow,
+  type LeaseEligibilityInput,
+  type LoginRow,
+  type PhoneRegistrationInput,
+  type PhoneRow,
+  type ProjectionAllowance,
+  type QueueIntent,
+  type SessionInventory,
+} from './platform-control-helpers.ts';
+import { assembleHostPolicySnapshot, evaluateLeaseSubject } from './platform-control-policy.ts';
 
 export { CONTROL_SCHEMA } from './platform-control-schema.ts';
-
-type ControlStore = Pick<PlatformStore, 'db' | 'transaction' | 'audit' | 'origin' | 'issuer'>;
-
-type Intent<T> = T extends ControlOperation ? Pick<T, 'operationId' | 'type' | 'expectedRevision' | 'payload'> : never;
-export type ControlIntent = Intent<ControlOperation>;
-
-export class ControlSyncPendingError extends PlatformHttpError {
-  constructor() { super('revision/conflict'); }
-}
-export type HostRegistrationInput = Pick<PlatformInstance, 'hostId' | 'publicKey' | 'displayName' | 'description' | 'osVersion' | 'dshVersion' | 'bridgeVersion'> & {fixedOwnerDomainId?: string; endpoint?: BusinessEndpoint};
-export type PhoneRegistrationInput = Pick<PhoneRegistration, 'deviceId' | 'publicKey'>;
-export type LeaseEligibilityInput = Pick<BusinessLease, 'hostId' | 'registrationId' | 'accountId' | 'loginSessionId'>;
-export interface ControlAck {
-  operationId: string;
-  status: 'applied' | 'blocked' | 'failed' | 'unknown';
-  resultRevision: number | null;
-  controlCursor: number;
-  resultDigest: string;
-  error: PlatformErrorCode | null;
-}
-export type ControlDelivery = { cursor: number; operationId: string; desiredRevision: number; baseAppliedRevision: number } & (
-  { kind: 'operation'; operation: ControlOperation; snapshot: HostPolicySnapshot | null }
-  | { kind: 'login-revocation'; revocation: LoginRevocation; snapshot: HostPolicySnapshot | null }
-  | { kind: 'policy'; snapshot: HostPolicySnapshot | null }
-);
-export interface ControlDeliveryResult {
-  delivery: ControlDelivery;
-  ack: ControlAck;
-  operation: ControlOperation | null;
-}
-export interface ControlPoll {
-  desiredRevision: number;
-  appliedRevision: number;
-  controlCursor: number;
-  /** Highest pending restriction, including those still behind the cursor's next delivery. */
-  restrictionPendingRevision: number | null;
-  deliveries: ControlDelivery[];
-  /** At most one explicitly requested result, in the caller's priority order. */
-  reconciliation: ControlDeliveryResult[];
-  /** Present only while the host is bound to a whole-domain fixed owner. */
-  fixedOwnerCheckpoint?: { domainId: string; ownerId: string; policyRevision: number; controlCursor: number };
-  /** Current phone bindings for a fixed owner or an isolated shared host, ordered by registration ID. */
-  phoneBindings?: { bindingId: string; accountId: string; registrationId: string; deviceId: string; publicKey: string }[];
-}
-
-type HostRow = { entity: string; delivered_cursor: number; consumed_cursor: number; next_cursor: number };
-type PhoneRow = { entity: string; revision: number };
-type ConsolePhoneRow = PhoneRow & { display_alias: string | null };
-type AccountRow = { account_id: string; status: 'active' | 'disabled' | 'invited'; role: PlatformRole; account_epoch: number };
-type LoginRow = { account_id: string; client_type: 'web' | 'app'; device_key_fingerprint: string | null;
-  absolute_expires_at: number; access_expires_at: number; revoked_at: number | null };
-type GrantRow = { entity: string; device_id: string };
-type SessionInventory = PlatformSessionInventoryReport & { observedAt: number; desiredRevision: number };
-const sessionInventoryLifetimeMs = 60_000;
-const controlAckWaitMs = 60_000;
-export type ConsoleDelivery = Pick<ControlDelivery, 'kind' | 'operationId' | 'desiredRevision' | 'baseAppliedRevision' | 'cursor'> & {
-  hostId: string;
-  hostDesiredRevision: number;
-  hostAppliedRevision: number;
-  contact: ConsoleHost['contact'];
-  queuedAt: number | null;
-  terminalAckAt: number | null;
-  terminalAck: ControlAck | null;
-  provisionalAckAt: number | null;
-  provisionalAck: ControlAck | null;
-  state: 'pending' | 'unverified' | 'unknown' | 'applied' | 'blocked' | 'failed';
+export {
+  ControlSyncPendingError,
+  controlAckResultDigest,
+  phoneAliasMaxLength,
+  hostAliasMaxLength,
+  type ControlIntent,
+  type HostRegistrationInput,
+  type PhoneRegistrationInput,
+  type LeaseEligibilityInput,
+  type ControlAck,
+  type ControlDelivery,
+  type ControlDeliveryResult,
+  type ControlPoll,
+  type ConsoleDelivery,
+  type ConsolePhone,
+  type ConsoleHostAccess,
+  type ConsoleHost,
+  type ConsoleOperation,
 };
-import { overlayView, queueOverlayRevocation, type OverlayView } from './platform-overlay.ts';
 
-export const phoneAliasMaxLength = 128;
-export type ConsolePhone = PhoneRegistration & OverlayView & { alias: string | null; revision: number; lastAppActivityAt: number | null };
-export type ConsoleHostAccess = {
-  members: { accountId: string; desired: PlatformStatus; applied: PlatformStatus | null; current: boolean }[];
-  grants: { accountId: string; registrationId: string; desired: PlatformStatus; applied: PlatformStatus | null; current: boolean }[];
-};
-export const hostAliasMaxLength = 128;
-export type ConsoleHost = {
-  alias: string | null;
-  displayName: string;
-  host: PlatformInstance;
-  contact: 'online' | 'offline' | 'unobserved';
-  lastContactAt: number | null;
-  policy: 'unconfirmed' | 'current' | 'expired';
-  sync: 'unconfirmed' | 'synced' | 'pending' | 'unverified' | 'diverged';
-};
-export type ConsoleOperation = {
-  deliveries: ConsoleDelivery[];
-  deliveryTracking: 'recorded' | 'historical' | 'restricted';
-} & ({ operation: ControlOperation } | { operation: null; revocation: Pick<LoginRevocation, 'operationId' | 'accountId' | 'revokedAt'> });
 export type ConsoleInventory = ReturnType<PlatformControl['unassignedSessions']> & { supported: boolean };
-type DeliveryRow = { cursor: number; body: string; ack: string | null; restrictive: number; projection: string | null };
-type ConsoleDeliveryRow = DeliveryRow & { host_id: string; queued_at: number | null; ack_at: number | null };
-type ProjectionAllowance = {
-  hostApproval?: boolean;
-  hostStatus?: boolean;
-  member?: string;
-  grant?: string;
-  registration?: string;
-  account?: string;
-  deniedAccount?: string;
-};
-type QueueIntent = { kind: 'operation'; operation: ControlOperation } | { kind: 'login-revocation'; revocation: LoginRevocation }
-  | { kind: 'policy'; operationId: string };
-
-const hostIdCheck = (value: unknown) => typeof value === 'string' && /^h_[0-9a-f]{32}$/.test(value);
-const prefixedId = (value: unknown, prefix: string) => typeof value === 'string' && value.startsWith(prefix)
-  && isPlatformBase64url(value.slice(prefix.length), 16);
-const digestCheck = (value: unknown): value is string => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
-
-function normalizeDisplayAlias(value: string, maxLength: number): string | null {
-  requirePlatform(typeof value === 'string' && value.length <= maxLength && !/[\p{Cc}\p{Zl}\p{Zp}]/u.test(value));
-  return value.trim() || null;
-}
-
-const increment = (value: number) => {
-  requirePlatform(platformInteger(value + 1), 'authority/unavailable');
-  return value + 1;
-};
-
-/** Digest the result fields against the original host delivery, before authenticating the ACK body. */
-export function controlAckResultDigest(hostId: string,
-  delivery: Pick<ControlDelivery, 'operationId' | 'cursor' | 'desiredRevision'>,
-  result: Omit<ControlAck, 'resultDigest'>): string {
-  requirePlatform(result.operationId === delivery.operationId && result.controlCursor === delivery.cursor, 'revision/conflict');
-  return sha256(platformCanonicalJson({ hostId, desiredRevision: delivery.desiredRevision, ...result }));
-}
 
 /** Phase B control authority. Route handlers must verify current login and PoP within the outer transaction. */
 export class PlatformControl {
@@ -532,17 +474,7 @@ export class PlatformControl {
   }
 
   private newOperation(actor: string, input: ControlIntent, now: number): ControlOperation {
-    requirePlatform(platformExact(input, {
-      operationId: id => prefixedId(id, 'op_'), type: value => typeof value === 'string',
-      expectedRevision: platformInteger, payload: () => true,
-    }));
-    const { operationId, type, expectedRevision, payload } = input;
-    const operation = parseControlOperation({ operationId, type, expectedRevision, payload, schemaVersion: 1,
-      requestedBy: actor, status: 'submitted', requestedAt: now, updatedAt: now, desiredRevision: expectedRevision + 1,
-      resultRevision: null, controlCursor: 0, payloadHash: '0'.repeat(64), lastReconciledAt: null, error: null });
-    requirePlatform(operation);
-    const payloadHash = sha256(platformCanonicalJson({ type: operation.type, payload: operation.payload, expectedRevision }));
-    return { ...operation, payloadHash };
+    return createControlOperation(actor, input, now);
   }
 
   /** Treat a fresh browser operation ID for an unchanged review as a read, not an epoch change. */
@@ -974,70 +906,28 @@ export class PlatformControl {
 
   private buildSnapshot(host: PlatformInstance, revision: number, now: number, allowance: ProjectionAllowance = {}): HostPolicySnapshot | null {
     if (host.mode === null) return null;
-    const old = this.snapshot(host.hostId, host.appliedRevision);
-    const oldMembers = new Map(old?.members.map(member => [member.accountId, member]));
-    const oldGrants = new Map(old?.phoneGrants.map(grant => [grant.registrationId, grant]));
-    const oldEpochs = new Map(old?.subjectEpochs.map(epoch => [epoch.registrationId, epoch]));
-    // Restrictive snapshots can cross unresolved operations. Copy old positive fields unless this
-    // revision explicitly admits the positive change. Always include known restrictions and epochs.
-    const members = this.members(host.hostId).flatMap(member => {
-      const prior = oldMembers.get(member.accountId);
-      const status = member.status === 'enabled' && member.accountId !== allowance.member
-        ? prior?.status : member.status;
-      return status ? [{ accountId: member.accountId, status, membershipEpoch: member.membershipEpoch }] : [];
-    });
-    const projectedMembers = new Map(members.map(member => [member.accountId, member]));
-    const phoneGrants: HostPolicySnapshot['phoneGrants'] = [];
-    const subjectEpochs: HostPolicySnapshot['subjectEpochs'] = [];
-    const grants = this.all<GrantRow>('SELECT entity,device_id FROM platform_control_grants WHERE host_id=? ORDER BY registration_id', host.hostId);
-    for (const row of grants) {
-      const grant = parsePhoneInstanceGrant(JSON.parse(row.entity));
-      requirePlatform(grant, 'authority/unavailable');
-      const prior = oldGrants.get(grant.registrationId);
-      const member = projectedMembers.get(grant.accountId);
-      const status = grant.status === 'enabled' && grant.registrationId !== allowance.grant ? prior?.status : grant.status;
-      if (!status || !member) continue;
+    const grantRows = this.all<GrantRow>('SELECT entity,device_id FROM platform_control_grants WHERE host_id=? ORDER BY registration_id', host.hostId);
+    const grants = grantRows.map(row => {
+      const grant = parseStoredGrant(row.entity);
       const phoneRow = this.phoneRow(grant.registrationId);
       const account = this.account(grant.accountId);
       requirePlatform(phoneRow && account, 'authority/unavailable');
-      const phone = this.readPhone(phoneRow);
-      const oldEpoch = oldEpochs.get(grant.registrationId);
-      const subject = { accountId: grant.accountId, hostId: grant.hostId, registrationId: grant.registrationId, deviceId: row.device_id };
-      phoneGrants.push({ ...subject, status, grantEpoch: grant.grantEpoch });
-      const accountEnabled = account.status === 'active' && grant.accountId !== allowance.deniedAccount
-        && (grant.accountId === allowance.account || oldEpoch?.accountStatus === 'active' || !oldEpoch);
-      subjectEpochs.push({ ...subject,
-        accountStatus: accountEnabled ? 'active' : 'disabled',
-        registrationStatus: phone.status === 'enabled' && grant.registrationId !== allowance.registration && oldEpoch ? oldEpoch.registrationStatus : phone.status,
-        registrationApproval: phone.approval === 'approved' && grant.registrationId !== allowance.registration && oldEpoch ? oldEpoch.registrationApproval : phone.approval,
-        authEpoch: { account: account.account_epoch, host: host.hostEpoch, registration: phone.registrationEpoch,
-          membership: member.membershipEpoch, grant: grant.grantEpoch } });
-    }
-    const revokedLoginSessions = this.all<{ body: string }>(`SELECT body FROM platform_control_revocations
-      WHERE host_id=? AND retain_until>? ORDER BY login_session_id`, host.hostId, now).map(row => {
-      const revocation = parseLoginRevocation(JSON.parse(row.body));
-      requirePlatform(revocation, 'authority/unavailable');
-      return revocation;
+      return { grant, deviceId: row.device_id, phone: parseStoredPhone(phoneRow.entity), account };
     });
-    const claim = this.domains.claim(host.hostId);
-    const expiresAt = Math.min(now + PLATFORM_MAX_LIFETIME_MS, this.policySigningDeadline());
-    requirePlatform(expiresAt > now, 'authority/unavailable');
-    const policy = parseHostPolicySnapshot({ schemaVersion: 1, hostId: host.hostId, policyRevision: revision,
-      ...(claim ? {fixedOwnerDomainId: claim.domain_id} : {}),
-      mode: host.mode, exclusiveOwnerAccountId: host.exclusiveOwnerAccountId,
-      hostEpoch: host.hostEpoch,
-      hostStatus: old && host.status === 'enabled' && !allowance.hostStatus ? old.hostStatus : host.status,
-      hostApproval: old && host.approval === 'approved' && !allowance.hostApproval ? old.hostApproval : host.approval,
-      issuedAt: now, expiresAt, members, phoneGrants, subjectEpochs, revokedLoginSessions });
-    if (!policy) return null;
-    try {
-      // Leave room for the signing context and delivery envelope within the canonical limit.
-      if (Buffer.byteLength(platformCanonicalJson(policy)) > PLATFORM_MAX_SIGNED_BYTES - 8192) return null;
-    } catch (error) {
-      if (error instanceof TypeError) return null;
-      throw error;
-    }
-    return policy;
+    const revokedLoginSessions = this.all<{ body: string }>(`SELECT body FROM platform_control_revocations
+      WHERE host_id=? AND retain_until>? ORDER BY login_session_id`, host.hostId, now).map(row => parseStoredRevocation(row.body));
+    return assembleHostPolicySnapshot({
+      host,
+      revision,
+      now,
+      allowance,
+      old: this.snapshot(host.hostId, host.appliedRevision),
+      memberships: this.members(host.hostId),
+      grants,
+      revokedLoginSessions,
+      fixedOwnerDomainId: this.domains.claim(host.hostId)?.domain_id,
+      policySigningDeadline: this.policySigningDeadline(),
+    });
   }
 
   private persistSnapshot(snapshot: HostPolicySnapshot): void {
@@ -1321,12 +1211,7 @@ export class PlatformControl {
 
   ack(hostId: string, ack: ControlAck): ControlDeliveryResult {
     return this.store.transaction(now => {
-      requirePlatform(platformExact(ack, { operationId: id => prefixedId(id, 'op_'),
-        status: status => ['applied', 'blocked', 'failed', 'unknown'].some(s => s === status),
-        resultRevision: revision => revision === null || platformInteger(revision), controlCursor: platformInteger,
-        resultDigest: digestCheck, error: error => error === null || PLATFORM_ERROR_CODES.some(code => code === error) }));
-      requirePlatform((ack.status === 'applied') === (ack.resultRevision !== null)
-        && (ack.status === 'blocked' || ack.status === 'failed') === (ack.error !== null));
+      verifyAckShape(ack);
       const hostRow = this.hostRow(hostId);
       requirePlatform(hostRow, 'resource/not-found');
       const host = this.host(hostId);
@@ -1426,54 +1311,34 @@ export class PlatformControl {
   private liveLeaseSubject(input: LeaseEligibilityInput, now: number, requireAccessToken: boolean): {
     claims: Omit<BusinessLease, 'leaseId'>; snapshot: HostPolicySnapshot;
   } {
-      const account = this.activeAccount(input.accountId);
-      const login = this.login(input.loginSessionId);
-      requirePlatform(login?.account_id === input.accountId && login.client_type === 'app'
-        && login.revoked_at === null, 'auth/invalid');
-      requirePlatform(login.absolute_expires_at > now && (!requireAccessToken || login.access_expires_at > now), 'auth/expired');
-      // Callers must not learn whether another account's host exists: an unknown host is
-      // reported exactly like a missing membership.
-      if (!this.hostRow(input.hostId)) throw new LeasePermissionError('missing-member');
-      const host = this.host(input.hostId);
-      requirePlatform(this.fixedConfirmed(host) || isVerifiedControlFixture(this.fixture, host.hostId, host.publicKey), 'instance/mode-blocked');
-      requirePlatform(host.mode !== null && host.pendingModeOperationId === null, 'instance/mode-blocked');
-      requirePlatform(!this.hasUnrepresentableRestriction(host), 'authority/unavailable');
-      requirePlatform(host.status === 'enabled' && host.approval === 'approved'
-        && (host.mode !== 'exclusive' || host.exclusiveOwnerAccountId === input.accountId), 'permission/denied');
-      const phoneRow = this.phoneRow(input.registrationId);
-      requirePlatform(phoneRow, 'resource/not-found');
-      const phone = this.readPhone(phoneRow);
-      requirePlatform(phone.accountId === input.accountId && phone.deviceKeyFingerprint === login.device_key_fingerprint, 'permission/denied');
-      requirePlatform(phone.approval === 'approved' && phone.status === 'enabled', 'device/not-approved');
-      const member = this.member(input.hostId, input.accountId);
-      // A missing or disabled membership is reported exactly like an unknown host (see above).
-      if (member?.status !== 'enabled') throw new LeasePermissionError('missing-member');
-      const grantRow = this.get<GrantRow>('SELECT entity,device_id FROM platform_control_grants WHERE host_id=? AND registration_id=?', input.hostId, input.registrationId);
-      const grant = grantRow ? parsePhoneInstanceGrant(JSON.parse(grantRow.entity)) : null;
-      if (grant?.status !== 'enabled' || grantRow?.device_id !== phone.deviceId || grant.accountId !== input.accountId
-        || grant.hostId !== input.hostId || grant.registrationId !== input.registrationId) {
-        throw new LeasePermissionError('missing-phone-grant');
-      }
-      const snapshot = this.snapshot(host.hostId);
-      requirePlatform(snapshot && snapshot.expiresAt > now, 'auth/expired');
-      const authEpoch = { account: account.account_epoch, host: host.hostEpoch, registration: phone.registrationEpoch,
-        membership: member.membershipEpoch, grant: grant.grantEpoch };
-      const subject = { accountId: input.accountId, hostId: input.hostId, registrationId: input.registrationId, deviceId: phone.deviceId };
-      const matches = (s: PlatformSubject) => s.accountId === subject.accountId && s.hostId === subject.hostId
-        && s.registrationId === subject.registrationId && s.deviceId === subject.deviceId;
-      const appliedMember = snapshot.members.find(m => m.accountId === account.account_id);
-      const appliedGrant = snapshot.phoneGrants.find(matches);
-      const appliedEpoch = snapshot.subjectEpochs.find(matches);
-      requirePlatform(snapshot.mode === host.mode && snapshot.exclusiveOwnerAccountId === host.exclusiveOwnerAccountId
-        && snapshot.hostStatus === 'enabled' && snapshot.hostApproval === 'approved' && snapshot.hostEpoch === host.hostEpoch
-        && appliedMember?.status === 'enabled' && appliedMember.membershipEpoch === authEpoch.membership
-        && appliedGrant?.status === 'enabled' && appliedGrant.grantEpoch === authEpoch.grant && appliedEpoch?.accountStatus === 'active'
-        && appliedEpoch.registrationStatus === 'enabled' && appliedEpoch.registrationApproval === 'approved'
-        && platformEpochsEqual(appliedEpoch.authEpoch, authEpoch)
-        && !snapshot.revokedLoginSessions.some(r => r.loginSessionId === input.loginSessionId), 'permission/denied');
-      return { snapshot, claims: { ...subject, schemaVersion: 1, loginSessionId: input.loginSessionId,
-        deviceKeyFingerprint: phone.deviceKeyFingerprint, authEpoch, policyRevision: snapshot.policyRevision, issuedAt: now,
-        expiresAt: platformLeaseExpiresAt(now, login.absolute_expires_at), loginAbsoluteExpiresAt: login.absolute_expires_at } };
+    const account = this.activeAccount(input.accountId);
+    const login = this.login(input.loginSessionId);
+    // Callers must not learn whether another account's host exists: an unknown host is
+    // reported exactly like a missing membership.
+    if (!this.hostRow(input.hostId)) throw new LeasePermissionError('missing-member');
+    const host = this.host(input.hostId);
+    requirePlatform(this.fixedConfirmed(host) || isVerifiedControlFixture(this.fixture, host.hostId, host.publicKey), 'instance/mode-blocked');
+    requirePlatform(host.mode !== null && host.pendingModeOperationId === null, 'instance/mode-blocked');
+    requirePlatform(!this.hasUnrepresentableRestriction(host), 'authority/unavailable');
+    const phoneRow = this.phoneRow(input.registrationId);
+    requirePlatform(phoneRow, 'resource/not-found');
+    const phone = this.readPhone(phoneRow);
+    const grantRow = this.get<GrantRow>('SELECT entity,device_id FROM platform_control_grants WHERE host_id=? AND registration_id=?', input.hostId, input.registrationId);
+    const grant = grantRow ? parsePhoneInstanceGrant(JSON.parse(grantRow.entity)) : null;
+    return evaluateLeaseSubject({
+      account,
+      login,
+      accountId: input.accountId,
+      loginSessionId: input.loginSessionId,
+      host,
+      phone,
+      member: this.member(input.hostId, input.accountId),
+      grant,
+      grantDeviceId: grantRow?.device_id,
+      snapshot: this.snapshot(host.hostId),
+      now,
+      requireAccessToken,
+    });
   }
 
   /** Require an applied host mode and policy before accepting push authorization from the host. */

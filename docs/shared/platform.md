@@ -1,6 +1,6 @@
 # 公网平台与 mobile/v3 契约
 
-状态：当前维护。适用于 Gateway 控制面、托管 App 和配置平台的 Bridge。部署、管理和恢复操作见[网关运维](../gateway/operations.md)。独立 Bridge 的 `mobile/v2`、共用业务方法和 APK 分发见[共享协议](protocol.md)。
+状态：当前维护。适用于 Gateway 控制面、托管 App 和配置平台的 Bridge。部署、管理和恢复操作见[网关运维](../gateway/operations.md)。共用业务方法和 APK 分发见[共享协议](protocol.md)。
 
 ## 网络与信任
 

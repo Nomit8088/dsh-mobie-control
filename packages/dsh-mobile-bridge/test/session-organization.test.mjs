@@ -407,13 +407,8 @@ test("workspace/list reports the pin set only when the registry exposes one", ()
 
 function bridgeFixture() {
   const bridge = new Bridge({ get: () => undefined }, { dataDir: ".tmp/unused-session-organization" });
-  const now = Date.now();
-  bridge.store = {
-    current: {
-      devices: { d1: { deviceId: "d1" } },
-      bindings: { b1: { bindingId: "b1", deviceId: "d1", role: "operator", authEpoch: 1, certificateExpiresAt: now + 60_000 } },
-    },
-  };
+  bridge.store = { current: { version: 3 } };
+  bridge.platformPlane = { admission: { recheckConnection: () => ({ admit: true }) } };
   const calls = [];
   bridge.sessions = {
     list: async (args) => {
@@ -450,7 +445,10 @@ function bridgeFixture() {
       return { workspaceId: "w1", sessionIds: ["s1"] };
     },
   };
-  const connection = { bindingId: "b1", deviceId: "d1", authEpoch: 1, close: () => undefined };
+  const connection = {
+    platformMode: true, platformPrincipal: { accountId: "acc_1" }, platformAuthorization: { mode: "exclusive" },
+    bindingId: "b1", deviceId: "d1", authEpoch: 1, capturePublicationGuard: () => () => {}, close: () => undefined,
+  };
   const rpc = (method, args) => bridge.handleRequest(connection, { t: "req", id: "r1", method, args });
   return { bridge, calls, rpc };
 }

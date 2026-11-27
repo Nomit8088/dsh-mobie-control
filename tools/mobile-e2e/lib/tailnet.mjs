@@ -1,6 +1,6 @@
 import { networkInterfaces } from 'node:os';
 import { isIP } from 'node:net';
-import { isTailnetHost, assertTailnetEndpoint } from '../../../packages/mobile-protocol/src/index.ts';
+import { isTailnetHost, PLATFORM_BUSINESS_PATH } from '../../../packages/mobile-protocol/src/index.ts';
 
 /** Resolve an explicit local bind address without DNS lookups or network traffic. */
 export function resolveTailnetHost(value, interfaces = networkInterfaces()) {
@@ -18,15 +18,18 @@ export function resolveTailnetHost(value, interfaces = networkInterfaces()) {
   return host;
 }
 
-export function tailnetWsUrl(host, port) {
-  const endpoint = 'wss://' + (isIP(host) === 6 ? '[' + host + ']' : host) + ':' + port + '/mobile/v2';
-  assertTailnetEndpoint(endpoint);
+export function assertTailnetSocketUrl(value) {
+  const endpoint = new URL(value);
+  if (endpoint.protocol !== 'wss:' || !isTailnetHost(endpoint.hostname)
+    || endpoint.pathname !== PLATFORM_BUSINESS_PATH
+    || endpoint.username || endpoint.password || endpoint.search || endpoint.hash) {
+    throw new Error('invalid tailnet mobile/v3 WebSocket URL: ' + value);
+  }
   return endpoint;
 }
 
-export function pairClaimUrl(wsUrl) {
-  const endpoint = assertTailnetEndpoint(wsUrl);
-  endpoint.protocol = 'https:';
-  endpoint.pathname += '/pair/claim';
-  return endpoint.href;
+export function tailnetWsUrl(host, port) {
+  const endpoint = 'wss://' + (isIP(host) === 6 ? '[' + host + ']' : host) + ':' + port + PLATFORM_BUSINESS_PATH;
+  assertTailnetSocketUrl(endpoint);
+  return endpoint;
 }

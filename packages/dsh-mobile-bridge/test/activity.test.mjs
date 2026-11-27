@@ -147,9 +147,13 @@ test('invalid pagination and output limits fail before service side effects', as
 test('bridge dispatch advertises only available operations and rechecks revoked bindings', async () => {
   const { ctx } = fixture();
   const bridge = new Bridge(ctx, { dataDir: '.tmp/activity-unused' });
-  const now = Date.now();
-  bridge.store = { current: { devices: { d1: { deviceId: 'd1' } }, bindings: { b1: { bindingId: 'b1', deviceId: 'd1', role: 'operator', authEpoch: 1, certificateExpiresAt: now + 60000 } } } };
-  const connection = { bindingId: 'b1', deviceId: 'd1', authEpoch: 1, close() {} };
+  bridge.store = { current: { version: 3 } };
+  let admitted = { admit: true };
+  bridge.platformPlane = { admission: { recheckConnection: () => admitted } };
+  const connection = {
+    platformMode: true, platformPrincipal: { accountId: 'acc_1' }, platformAuthorization: { mode: 'exclusive' },
+    bindingId: 'b1', deviceId: 'd1', authEpoch: 1, capturePublicationGuard: () => () => {}, close() {},
+  };
   const rpc = (method, args) => bridge.handleRequest(connection, { t: 'req', id: 'r1', method, args });
   assert.ok(bridge.capabilities().includes('session/activity'));
   assert.ok(bridge.capabilities().includes('session/job/kill'));
@@ -158,8 +162,8 @@ test('bridge dispatch advertises only available operations and rechecks revoked 
   assert.equal((await rpc('session/job/output', { sessionId: 'parent', jobId: 'own' })).ok, true);
   assert.equal((await rpc('session/job/kill', { sessionId: 'parent', jobId: 'own' })).value.status, 'requested');
   assert.equal((await rpc('session/job/output', { sessionId: 'parent', jobId: 'own', from: 'bad' })).error.code, 'protocol/args-invalid');
-  bridge.store.current.bindings.b1.revokedAt = now;
-  assert.equal((await rpc('session/job/kill', { sessionId: 'parent', jobId: 'own' })).error.code, 'auth/binding-revoked');
+  admitted = { admit: false, code: 'auth/binding-revoked' };
+  assert.equal((await rpc('session/job/kill', { sessionId: 'parent', jobId: 'own' })).error.code, 'auth/role-forbidden');
   const missing = new Bridge({ get: () => undefined }, {});
   assert.ok(missing.capabilities().includes('session/activity'));
   for (const cap of ['session/activity/history', 'session/job/output', 'session/job/kill']) assert.equal(missing.capabilities().includes(cap), false);

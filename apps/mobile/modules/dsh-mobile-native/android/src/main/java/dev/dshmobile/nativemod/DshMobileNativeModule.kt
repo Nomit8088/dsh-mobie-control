@@ -56,7 +56,19 @@ class DshMobileNativeModule : Module() {
 
   // Platform (phase C, items 16-18): an independent, system-CA HTTPS client over the embedded
   // Tailnet plus the encrypted platform credential store. Configured once at bootstrap from JS.
-  @Volatile private var platformTransport: PlatformApiTransport? = null
+  private val platformHandlers by lazy {
+    NativePlatformHandlers(appContext.applicationContext, networkWorkers, ::notifications)
+  }
+  private val deviceFsHandlers by lazy {
+    NativeDeviceFsHandlers(
+      contextProvider = { appContext.reactContext ?: appContext.applicationContext },
+      activityProvider = { appContext.currentActivity },
+      safFilesProvider = ::safFiles,
+      mediaStateProvider = ::deviceMediaState,
+      hasPermission = ::hasPermission,
+      fsRootProvider = ::deviceFsRoot,
+    )
+  }
   private val platformSecureStore by lazy { PlatformSecureStore.get(appContext.applicationContext) }
 
   private val documentPicker by lazy { DeviceDocumentPicker(appContext.applicationContext) }
@@ -200,22 +212,6 @@ class DshMobileNativeModule : Module() {
   companion object {
     /** Request code for ACTION_OPEN_DOCUMENT_TREE; the result callback keys on this. */
     private const val SAF_TREE_REQUEST_CODE = 4712
-
-    /** `MediaStore.DATE_ADDED` is unix **seconds**; the JS contract carries milliseconds. */
-    private const val MILLIS_PER_SECOND = 1000L
-
-    // MediaStore column names, taken from the platform declarations rather than from
-    // Java interface constants: Images.Media/Video.Media only *declare* their own
-    // EXTERNAL_CONTENT_URI and inherit the rest from ImageColumns/VideoColumns ->
-    // MediaStore.MediaColumns -> BaseColumns, so re-deriving them here keeps every
-    // string verified against android.jar (values in the comment on each line).
-    private const val MEDIA_COLUMN_ID = "_id" // BaseColumns._ID
-    private const val MEDIA_COLUMN_DISPLAY_NAME = "_display_name" // MediaColumns.DISPLAY_NAME
-    private const val MEDIA_COLUMN_DATE_ADDED = "date_added" // MediaColumns.DATE_ADDED
-    private const val MEDIA_COLUMN_WIDTH = "width" // MediaColumns.WIDTH
-    private const val MEDIA_COLUMN_HEIGHT = "height" // MediaColumns.HEIGHT
-    private const val MEDIA_COLUMN_MIME_TYPE = "mime_type" // MediaColumns.MIME_TYPE
-    private const val MEDIA_COLUMN_SIZE = "_size" // MediaColumns.SIZE
   }
 
   override fun definition() = ModuleDefinition {
@@ -537,142 +533,43 @@ class DshMobileNativeModule : Module() {
     // ------------------------------------------------------------------------------------
 
     AsyncFunction("platformTransportConfigure") { origin: String, bootId: String, promise: Promise ->
-      try {
-        // Durably mark this install as platform-configured BEFORE any platform state is usable, so a
-        // later untagged headless entrypoint (e.g. cold-start service start) is classified
-        // configured-and-fenced, never legacy. If the marker cannot be persisted we fail closed and
-        // refuse to hand out a transport.
-        if (!notifications().markPlatformConfigured()) {
-          throw IllegalStateException("platform configured marker could not be persisted")
-        }
-        platformTransport?.dispose()
-        val created = PlatformApiTransport(origin, bootId)
-        platformTransport = created
-        promise.resolve(created.currentGeneration().toNativeMap())
-      } catch (error: Throwable) {
-        promise.rejectNative(error)
-      }
+      platformHandlers.transportConfigure(origin, bootId, promise)
     }
 
     AsyncFunction("platformTransportGeneration") { promise: Promise ->
-      try {
-        promise.resolve(requirePlatformTransport().currentGeneration().toNativeMap())
-      } catch (error: Throwable) {
-        promise.rejectNative(error)
-      }
+      platformHandlers.transportGeneration(promise)
     }
 
     AsyncFunction("platformTransportBumpConnection") { promise: Promise ->
-      try {
-        val current = requirePlatformTransport()
-        current.bumpConnection()
-        promise.resolve(current.currentGeneration().toNativeMap())
-      } catch (error: Throwable) {
-        promise.rejectNative(error)
-      }
+      platformHandlers.transportBumpConnection(promise)
     }
 
     AsyncFunction("platformTransportBumpTask") { promise: Promise ->
-      try {
-        val current = requirePlatformTransport()
-        current.bumpTask()
-        promise.resolve(current.currentGeneration().toNativeMap())
-      } catch (error: Throwable) {
-        promise.rejectNative(error)
-      }
+      platformHandlers.transportBumpTask(promise)
     }
 
     AsyncFunction("platformTransportBumpAll") { promise: Promise ->
-      try {
-        val current = requirePlatformTransport()
-        current.bumpAll()
-        promise.resolve(current.currentGeneration().toNativeMap())
-      } catch (error: Throwable) {
-        promise.rejectNative(error)
-      }
+      platformHandlers.transportBumpAll(promise)
     }
 
     AsyncFunction("platformTransportSetGeneration") { generation: Map<String, Any?>, promise: Promise ->
-      try {
-        val current = requirePlatformTransport()
-        val bootId = generation["bootId"] as? String
-          ?: throw IllegalArgumentException("bootId required")
-        require(bootId == current.currentGeneration().bootId) { "platform generation bootId mismatch" }
-        val connectionGeneration = (generation["connectionGeneration"] as? Number)?.toLong()
-          ?: throw IllegalArgumentException("connectionGeneration required")
-        val taskGeneration = (generation["taskGeneration"] as? Number)?.toLong()
-          ?: throw IllegalArgumentException("taskGeneration required")
-        current.adoptGeneration(connectionGeneration, taskGeneration)
-        promise.resolve(current.currentGeneration().toNativeMap())
-      } catch (error: Throwable) {
-        promise.rejectNative(error)
-      }
+      platformHandlers.transportSetGeneration(generation, promise)
     }
 
     AsyncFunction("platformTransportCancelAll") { promise: Promise ->
-      try {
-        platformTransport?.cancelAll()
-        promise.resolve(null)
-      } catch (error: Throwable) {
-        promise.rejectNative(error)
-      }
+      platformHandlers.transportCancelAll(promise)
     }
 
     AsyncFunction("platformTransportCancel") { requestId: Int, promise: Promise ->
-      try {
-        platformTransport?.cancel(requestId)
-        promise.resolve(null)
-      } catch (error: Throwable) {
-        promise.rejectNative(error)
-      }
+      platformHandlers.transportCancel(requestId, promise)
     }
 
     AsyncFunction("platformTransportDispose") { promise: Promise ->
-      try {
-        platformTransport?.dispose()
-        platformTransport = null
-        promise.resolve(null)
-      } catch (error: Throwable) {
-        promise.rejectNative(error)
-      }
+      platformHandlers.transportDispose(promise)
     }
 
     AsyncFunction("platformRequest") { path: String, method: String, body: String?, credentialToken: String?, headers: Map<String, String>?, options: Map<String, Any?>, promise: Promise ->
-      try {
-        val current = requirePlatformTransport()
-        val fence = requireFence(options)
-        val generation = PlatformGeneration(fence.bootId, fence.connectionGeneration, fence.taskGeneration)
-        val requestId = (options["requestId"] as? Number)?.toInt()?.takeIf { it > 0 }
-          ?: throw IllegalArgumentException("invalid platform requestId")
-        val timeoutMs = (options["timeoutMs"] as? Number)?.toLong()?.takeIf { it > 0 }
-          ?: throw IllegalArgumentException("invalid platform timeoutMs")
-        networkWorkers.execute {
-          try {
-            val response = current.request(
-              path = path,
-              method = method,
-              body = body,
-              credentialToken = credentialToken,
-              extraHeaders = headers ?: emptyMap(),
-              generation = generation,
-              timeoutMs = timeoutMs,
-              requestId = requestId,
-            )
-            promise.resolve(
-              mapOf(
-                "origin" to response.origin,
-                "status" to response.status,
-                "body" to response.body,
-                "connectionGeneration" to response.connectionGeneration,
-              ),
-            )
-          } catch (error: Throwable) {
-            promise.rejectNative(error)
-          }
-        }
-      } catch (error: Throwable) {
-        promise.rejectNative(error)
-      }
+      platformHandlers.request(path, method, body, credentialToken, headers, options, promise)
     }
 
     AsyncFunction("platformSecureGet") { key: String, promise: Promise ->
@@ -714,162 +611,63 @@ class DshMobileNativeModule : Module() {
     // ------------------------------------------------------------------------------------
 
     Function("platformNotificationsSetLogin") { loginKey: String? ->
-      val context = appContext.applicationContext
-      notifications().setPlatformLogin(loginKey) { CetusBackgroundService.platformLoginChanged(context) }
+      platformHandlers.notificationsSetLogin(loginKey)
     }
 
     AsyncFunction("platformNotificationsBindScopeForLogin") { scopeJson: Map<String, Any?>, fenceJson: Map<String, Any?>, loginKey: String, promise: Promise ->
-      try {
-        promise.resolve(notifications().bindPlatformScope(requireScope(scopeJson), requireFence(fenceJson), loginKey))
-      } catch (error: Throwable) {
-        promise.rejectNative(error)
-      }
+      platformHandlers.notificationsBindScopeForLogin(scopeJson, fenceJson, loginKey, promise)
     }
 
     AsyncFunction("platformNotificationsRebindScopeForLogin") { scopeJson: Map<String, Any?>, fenceJson: Map<String, Any?>, loginKey: String, promise: Promise ->
-      try {
-        promise.resolve(notifications().bindPlatformScope(requireScope(scopeJson), requireFence(fenceJson), loginKey, freshProof = true))
-      } catch (error: Throwable) {
-        promise.rejectNative(error)
-      }
+      platformHandlers.notificationsRebindScopeForLogin(scopeJson, fenceJson, loginKey, promise)
     }
 
     AsyncFunction("platformNotificationsCancel") { scopeJson: Map<String, Any?>, fenceJson: Map<String, Any?>, id: String, promise: Promise ->
-      try {
-        promise.resolve(notifications().cancelPlatformNotification(requireScope(scopeJson), requireFence(fenceJson), id))
-      } catch (error: Throwable) {
-        promise.rejectNative(error)
-      }
+      platformHandlers.notificationsCancel(scopeJson, fenceJson, id, promise)
     }
 
     AsyncFunction("platformNotificationsBindScope") { scopeJson: Map<String, Any?>, fenceJson: Map<String, Any?>, promise: Promise ->
-      try {
-        val scope = requireScope(scopeJson)
-        val fence = requireFence(fenceJson)
-        promise.resolve(notifications().bindPlatformScope(scope, fence))
-      } catch (error: Throwable) {
-        promise.rejectNative(error)
-      }
+      platformHandlers.notificationsBindScope(scopeJson, fenceJson, promise)
     }
 
     AsyncFunction("platformNotificationsUnbindScope") { scopeJson: Map<String, Any?>, fenceJson: Map<String, Any?>, promise: Promise ->
-      try {
-        promise.resolve(notifications().unbindPlatformScope(requireScope(scopeJson), requireFence(fenceJson)))
-      } catch (error: Throwable) {
-        promise.rejectNative(error)
-      }
+      platformHandlers.notificationsUnbindScope(scopeJson, fenceJson, promise)
     }
 
     AsyncFunction("platformNotificationsRetireSession") { scopeJson: Map<String, Any?>, fenceJson: Map<String, Any?>, sessionId: String, promise: Promise ->
-      try {
-        promise.resolve(notifications().retirePlatformSession(requireScope(scopeJson), requireFence(fenceJson), sessionId))
-      } catch (error: Throwable) {
-        promise.rejectNative(error)
-      }
+      platformHandlers.notificationsRetireSession(scopeJson, fenceJson, sessionId, promise)
     }
 
     AsyncFunction("platformNotificationsClearScope") { promise: Promise ->
-      try {
-        promise.resolve(notifications().clearPlatformScope())
-      } catch (error: Throwable) {
-        promise.rejectNative(error)
-      }
+      platformHandlers.notificationsClearScope(promise)
     }
 
     AsyncFunction("platformNotificationsActiveScope") { promise: Promise ->
-      try {
-        promise.resolve(notifications().activePlatformScope()?.toNativeMap())
-      } catch (error: Throwable) {
-        promise.rejectNative(error)
-      }
+      platformHandlers.notificationsActiveScope(promise)
     }
 
     AsyncFunction("platformNotificationsRetireScope") { scopeJson: Map<String, Any?>, categories: List<String>, promise: Promise ->
-      try {
-        val scope = requireScope(scopeJson)
-        val outcome = notifications().retirePlatformScope(scope, categories)
-        promise.resolve(
-          mapOf(
-            "scopeKey" to outcome.scopeKey,
-            "completed" to outcome.completed,
-            "failedStep" to outcome.failedStep,
-            "retired" to outcome.retired,
-          ),
-        )
-      } catch (error: Throwable) {
-        promise.rejectNative(error)
-      }
+      platformHandlers.notificationsRetireScope(scopeJson, categories, promise)
     }
 
     AsyncFunction("platformNotificationsHeadlessDecision") { origin: String, scopeJson: Map<String, Any?>?, fenceJson: Map<String, Any?>?, bootId: String, credentialsAvailable: Boolean, deviceLocked: Boolean, actionRequiresUserPresence: Boolean, promise: Promise ->
-      try {
-        val originEnum = runCatching { PlatformHeadlessFence.Origin.valueOf(origin) }
-          .getOrElse { throw IllegalArgumentException("invalid headless origin") }
-        val decision = notifications().headlessDecision(
-          origin = originEnum,
-          incomingScope = scopeFromJsonMap(scopeJson),
-          incomingFence = fenceFromJsonMap(fenceJson),
-          bootId = bootId,
-          credentialsAvailable = credentialsAvailable,
-          deviceLocked = deviceLocked,
-          actionRequiresUserPresence = actionRequiresUserPresence,
-        )
-        promise.resolve(
-          mapOf(
-            "outcome" to decision.outcome.name,
-            "reason" to decision.reason,
-            "fenced" to decision.fenced,
-          ),
-        )
-      } catch (error: Throwable) {
-        promise.rejectNative(error)
-      }
+      platformHandlers.notificationsHeadlessDecision(origin, scopeJson, fenceJson, bootId, credentialsAvailable, deviceLocked, actionRequiresUserPresence, promise)
     }
 
     AsyncFunction("platformNotificationsInbox") { scopeJson: Map<String, Any?>, promise: Promise ->
-      try {
-        promise.resolve(PlatformNotificationInbox.get(appContext.applicationContext).inbox(requireScope(scopeJson)))
-      } catch (error: Throwable) {
-        promise.rejectNative(error)
-      }
+      platformHandlers.notificationsInbox(scopeJson, promise)
     }
 
     AsyncFunction("platformNotificationsRecord") { scopeJson: Map<String, Any?>, fenceJson: Map<String, Any?>, recordJson: Map<String, Any?>, promise: Promise ->
-      try {
-        val scope = requireScope(scopeJson)
-        val fence = requireFence(fenceJson)
-        val recordId = recordJson["recordId"] as? String ?: throw IllegalArgumentException("recordId required")
-        val kind = recordJson["kind"] as? String ?: throw IllegalArgumentException("kind required")
-        val actionIds = (recordJson["actionIds"] as? List<*>)?.map { it?.toString() ?: "" } ?: emptyList()
-        val createdAt = (recordJson["createdAt"] as? Number)?.toLong() ?: System.currentTimeMillis()
-        val expiresAt = (recordJson["expiresAt"] as? Number)?.toLong()
-        val sessionId = (recordJson["sessionId"] as? String)?.also { require(it.length in 1..256) { "Invalid sessionId" } }
-        val ok = PlatformNotificationInbox.get(appContext.applicationContext)
-          .record(scope, fence, recordId, kind, actionIds, createdAt, expiresAt, sessionId)
-        promise.resolve(ok)
-      } catch (error: Throwable) {
-        promise.rejectNative(error)
-      }
+      platformHandlers.notificationsRecord(scopeJson, fenceJson, recordJson, promise)
     }
 
     AsyncFunction("platformNotificationsMarkRetired") { scopeJson: Map<String, Any?>, categories: List<String>, promise: Promise ->
-      try {
-        promise.resolve(
-          notifications().retirePlatformScope(requireScope(scopeJson), categories).retired,
-        )
-      } catch (error: Throwable) {
-        promise.rejectNative(error)
-      }
+      platformHandlers.notificationsMarkRetired(scopeJson, categories, promise)
     }
 
     AsyncFunction("platformNotificationsClearRecords") { scopeJson: Map<String, Any?>, promise: Promise ->
-      try {
-        promise.resolve(
-          PlatformNotificationInbox.get(appContext.applicationContext).clearRecords(requireScope(scopeJson)),
-        )
-      } catch (error: Throwable) {
-        promise.rejectNative(error)
-      }
+      platformHandlers.notificationsClearRecords(scopeJson, promise)
     }
 
     // ------------------------------------------------------------------------------------
@@ -994,7 +792,7 @@ class DshMobileNativeModule : Module() {
 
     AsyncFunction("requestUpdateManifest") { promise: Promise ->
       try {
-        val origin = requirePlatformTransport().origin
+        val origin = platformHandlers.requireTransport().origin
         networkWorkers.execute {
           try {
             promise.resolve(updater.requestManifest(origin))
@@ -1014,7 +812,7 @@ class DshMobileNativeModule : Module() {
       expectedSizeBytes: Double,
       promise: Promise ->
       try {
-        val origin = requirePlatformTransport().origin.origin
+        val origin = platformHandlers.requireTransport().origin.origin
         val spec = UpdateDownloadRequest.create(origin, fileUrl, expectedSha256, expectedSizeBytes)
         updater.download(spec, updateListenerOwner) { result, error ->
           if (error != null) promise.rejectNative(error) else promise.resolve(result)
@@ -1026,7 +824,7 @@ class DshMobileNativeModule : Module() {
 
     AsyncFunction("getUpdateDownloadState") { promise: Promise ->
       try {
-        promise.resolve(updater.getState(requirePlatformTransport().origin.origin))
+        promise.resolve(updater.getState(platformHandlers.requireTransport().origin.origin))
       } catch (error: Throwable) {
         promise.rejectNative(error)
       }
@@ -1037,7 +835,7 @@ class DshMobileNativeModule : Module() {
       try {
         val activity = appContext.currentActivity
           ?: throw PinnedTransportException("ERR_UPDATE_FOREGROUND_REQUIRED", "return to the app before installing")
-        updater.install(path, requirePlatformTransport().origin.origin, activity) { error ->
+        updater.install(path, platformHandlers.requireTransport().origin.origin, activity) { error ->
           if (error != null) promise.rejectNative(error) else promise.resolve(null)
         }
       } catch (error: Throwable) {
@@ -1115,224 +913,27 @@ class DshMobileNativeModule : Module() {
     }.runOnQueue(Queues.MAIN)
 
     AsyncFunction("deviceFsList") { root: String, max: Double, promise: Promise ->
-      if (root.startsWith("content:")) {
-        try { promise.resolve(safFiles().list(root, max.toInt())) }
-        catch (error: Throwable) { promise.rejectNative(error) }
-        return@AsyncFunction
-      }
-      try {
-        val base = java.io.File(deviceFsRoot())
-        val target = java.io.File(root)
-        if (target != base && !target.canonicalPath.startsWith(base.canonicalPath + "/")) {
-          throw IllegalArgumentException("root outside the app's allowed roots")
-        }
-        if (!target.exists() || !target.isDirectory) {
-          throw IllegalArgumentException("root is not a directory")
-        }
-        val entries = target.listFiles()
-          ?.sortedBy { it.name }
-          ?.take(max.toInt().coerceAtMost(200))
-          ?.map { file ->
-            mapOf(
-              "name" to file.name,
-              "path" to file.absolutePath,
-              "kind" to if (file.isDirectory) "directory" else "file",
-              *(if (file.isFile) arrayOf("bytes" to file.length()) else emptyArray<Pair<String, Any>>()),
-            )
-          }
-          ?: emptyList<Map<String, Any?>>()
-        promise.resolve(entries)
-      } catch (error: Throwable) {
-        promise.rejectNative(error)
-      }
+      deviceFsHandlers.list(root, max, promise)
     }
 
     /** Window read: at most `maxBytes` raw bytes, returned as standard base64. */
     AsyncFunction("deviceFsRead") { path: String, offset: Double, maxBytes: Double, promise: Promise ->
-      if (path.startsWith("content:")) {
-        try { promise.resolve(safFiles().read(path, offset.toLong(), maxBytes.toInt())) }
-        catch (error: Throwable) { promise.rejectNative(error) }
-        return@AsyncFunction
-      }
-      try {
-        val base = java.io.File(deviceFsRoot())
-        val file = java.io.File(path)
-        if (!file.canonicalPath.startsWith(base.canonicalPath + "/") && file != base) {
-          throw IllegalArgumentException("path outside the app's allowed roots")
-        }
-        if (!file.exists() || !file.isFile) throw IllegalArgumentException("not a regular file")
-        val size = file.length()
-        val start = offset.toLong().coerceIn(0, size)
-        val length = maxBytes.toLong().coerceAtMost(180 * 1024).coerceAtMost(size - start)
-        java.io.RandomAccessFile(file, "r").use { raf ->
-          raf.seek(start)
-          val buffer = ByteArray(length.toInt())
-          raf.readFully(buffer)
-          val encoded = android.util.Base64.encodeToString(buffer, android.util.Base64.NO_WRAP)
-          promise.resolve(
-            mapOf(
-              "data" to encoded,
-              "bytes" to size,
-              "eof" to (start + length >= size),
-            )
-          )
-        }
-      } catch (error: Throwable) {
-        promise.rejectNative(error)
-      }
+      deviceFsHandlers.read(path, offset, maxBytes, promise)
     }
 
-    /**
-     * Most recent media items (MediaStore), photos **and** video clips
-     * (docs/protocol.md §5.12.5 `device_media_recent`). Metadata only — never bytes.
-     *
-     * Images and video live in two separate MediaStore collections on Android (two
-     * distinct `EXTERNAL_CONTENT_URI` roots), so each is queried for the same bounded
-     * candidate window, tagged with its `kind`, then merged by `DATE_ADDED` descending
-     * and clipped to [limit]. The `days` filter is applied to both queries.
-     */
+    /** Most recent media items (MediaStore), photos **and** video clips. Metadata only — never bytes. */
     AsyncFunction("deviceMediaRecent") { limit: Double, days: Double?, promise: Promise ->
-      try {
-        if (deviceMediaState() == "denied") throw SecurityException("media read permission not granted")
-        val context = appContext.reactContext ?: appContext.applicationContext
-        val now = System.currentTimeMillis()
-        val since = if (days != null) now - (days.toLong() * 86_400_000L) else 0L
-        val count = limit.toInt().coerceAtMost(100)
-
-        /**
-         * One collection query. `collectionUri` is Images.Media or Video.Media
-         * `EXTERNAL_CONTENT_URI` (each declares its own); the projection is the shared
-         * MediaStore column set, so the same seven indices apply to both.
-         */
-        fun queryCollection(
-          collectionUri: android.net.Uri,
-          kind: String,
-        ): List<Map<String, Any?>> {
-          val projection = arrayOf(
-            MEDIA_COLUMN_ID,
-            MEDIA_COLUMN_DISPLAY_NAME,
-            MEDIA_COLUMN_DATE_ADDED,
-            MEDIA_COLUMN_WIDTH,
-            MEDIA_COLUMN_HEIGHT,
-            MEDIA_COLUMN_MIME_TYPE,
-            MEDIA_COLUMN_SIZE,
-          )
-          val selection = if (since > 0) "$MEDIA_COLUMN_DATE_ADDED >= ?" else null
-          val selectionArgs = if (since > 0) arrayOf((since / MILLIS_PER_SECOND).toString()) else null
-          val rows = mutableListOf<Map<String, Any?>>()
-          context.contentResolver.query(
-            collectionUri,
-            projection,
-            selection,
-            selectionArgs,
-            "$MEDIA_COLUMN_DATE_ADDED DESC",
-          )?.use { cursor ->
-            while (cursor.moveToNext() && rows.size < count) {
-              rows.add(
-                mapOf(
-                  "id" to cursor.getLong(0),
-                  "name" to cursor.getString(1),
-                  "dateAddedMs" to (cursor.getLong(2) * MILLIS_PER_SECOND),
-                  "width" to cursor.getInt(3),
-                  "height" to cursor.getInt(4),
-                  "mime" to cursor.getString(5),
-                  "bytes" to cursor.getLong(6),
-                  "kind" to kind,
-                )
-              )
-            }
-          }
-          return rows
-        }
-
-        val selected = android.os.Build.VERSION.SDK_INT >= 34 &&
-          hasPermission(android.Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED)
-        val legacy = android.os.Build.VERSION.SDK_INT < 33 &&
-          hasPermission(android.Manifest.permission.READ_EXTERNAL_STORAGE)
-        val images = if (legacy || selected || hasPermission(android.Manifest.permission.READ_MEDIA_IMAGES)) queryCollection(
-          android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-          "image",
-        ) else emptyList()
-        val videos = if (legacy || selected || hasPermission(android.Manifest.permission.READ_MEDIA_VIDEO)) queryCollection(
-          android.provider.MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
-          "video",
-        ) else emptyList()
-
-        // Each collection is already DATE_ADDED DESC; sort the merged list by the
-        // long-valued `dateAddedMs` (no cast) and clip once across both kinds.
-        val items = (images + videos)
-          .sortedByDescending { (it["dateAddedMs"] as? Long) ?: 0L }
-          .take(count)
-
-        promise.resolve(items)
-      } catch (error: Throwable) {
-        promise.rejectNative(error)
-      }
+      deviceFsHandlers.mediaRecent(limit, days, promise)
     }
 
     /** Upcoming calendar events (CalendarContract.Instances). */
     AsyncFunction("deviceCalendarUpcoming") { days: Double, max: Double, promise: Promise ->
-      try {
-        if (!hasPermission(android.Manifest.permission.READ_CALENDAR)) {
-          throw SecurityException("READ_CALENDAR not granted")
-        }
-        val context = appContext.reactContext ?: appContext.applicationContext
-        val now = System.currentTimeMillis()
-        val until = now + (days.toLong().coerceIn(1, 31) * 86_400_000L)
-        val builder = android.provider.CalendarContract.Instances.CONTENT_URI.buildUpon()
-        android.content.ContentUris.appendId(builder, now)
-        android.content.ContentUris.appendId(builder, until)
-        val projection = arrayOf(
-          android.provider.CalendarContract.Instances.TITLE,
-          android.provider.CalendarContract.Instances.BEGIN,
-          android.provider.CalendarContract.Instances.END,
-          android.provider.CalendarContract.Instances.ALL_DAY,
-          android.provider.CalendarContract.Instances.CALENDAR_DISPLAY_NAME,
-        )
-        val events = mutableListOf<Map<String, Any?>>()
-        context.contentResolver.query(builder.build(), projection, null, null, "${android.provider.CalendarContract.Instances.BEGIN} ASC")
-          ?.use { cursor ->
-            while (cursor.moveToNext() && events.size < max.toInt().coerceAtMost(100)) {
-              events.add(
-                mapOf(
-                  "title" to cursor.getString(0),
-                  "beginMs" to cursor.getLong(1),
-                  "endMs" to cursor.getLong(2),
-                  "allDay" to (cursor.getInt(3) == 1),
-                  "calendar" to cursor.getString(4),
-                )
-              )
-            }
-          }
-        promise.resolve(events)
-      } catch (error: Throwable) {
-        promise.rejectNative(error)
-      }
+      deviceFsHandlers.calendarUpcoming(days, max, promise)
     }
 
     /** Write bytes (standard base64) into one app-dir file. D2 write path for path-backed roots. */
     AsyncFunction("deviceFsWrite") { path: String, dataBase64: String, append: Boolean, promise: Promise ->
-      if (path.startsWith("content:")) {
-        try { promise.resolve(safFiles().write(path, dataBase64, append)) }
-        catch (error: Throwable) { promise.rejectNative(error) }
-        return@AsyncFunction
-      }
-      try {
-        val base = java.io.File(deviceFsRoot())
-        val file = java.io.File(path)
-        if (!file.canonicalPath.startsWith(base.canonicalPath + "/") && file != base) {
-          throw IllegalArgumentException("path outside the app's allowed roots")
-        }
-        file.parentFile?.mkdirs()
-        val bytes = android.util.Base64.decode(dataBase64, android.util.Base64.NO_WRAP)
-        java.io.FileOutputStream(file, append).use { out ->
-          out.write(bytes)
-          out.flush()
-        }
-        promise.resolve(mapOf("bytes" to bytes.size.toLong()))
-      } catch (error: Throwable) {
-        promise.rejectNative(error)
-      }
+      deviceFsHandlers.write(path, dataBase64, append, promise)
     }
 
     /**
@@ -1473,55 +1074,17 @@ class DshMobileNativeModule : Module() {
 
     /** ACTION_INSERT calendar draft — no permission, user saves. */
     AsyncFunction("openCalendarDraft") { title: String, beginMs: Double?, endMs: Double?, note: String?, promise: Promise ->
-      try {
-        val activity = appContext.currentActivity
-          ?: throw IllegalArgumentException("return to the app first")
-        val intent = android.content.Intent(android.content.Intent.ACTION_INSERT)
-          .setData(android.provider.CalendarContract.Events.CONTENT_URI)
-          .putExtra(android.provider.CalendarContract.Events.TITLE, title)
-        if (beginMs != null) {
-          intent.putExtra(android.provider.CalendarContract.EXTRA_EVENT_BEGIN_TIME, beginMs.toLong())
-        }
-        if (endMs != null) {
-          intent.putExtra(android.provider.CalendarContract.EXTRA_EVENT_END_TIME, endMs.toLong())
-        }
-        if (note != null) intent.putExtra(android.provider.CalendarContract.Events.DESCRIPTION, note)
-        intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
-        activity.startActivity(intent)
-        promise.resolve(true)
-      } catch (error: Throwable) {
-        promise.rejectNative(error)
-      }
+      deviceFsHandlers.openCalendarDraft(title, beginMs, endMs, note, promise)
     }
 
     /** ACTION_SENDTO smsto: draft — no permission, user sends. */
     AsyncFunction("openSmsDraft") { phoneNumber: String, body: String, promise: Promise ->
-      try {
-        val activity = appContext.currentActivity
-          ?: throw IllegalArgumentException("return to the app first")
-        val intent = android.content.Intent(android.content.Intent.ACTION_SENDTO)
-          .setData(android.net.Uri.parse("smsto:" + phoneNumber))
-          .putExtra("sms_body", body)
-        intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
-        activity.startActivity(intent)
-        promise.resolve(true)
-      } catch (error: Throwable) {
-        promise.rejectNative(error)
-      }
+      deviceFsHandlers.openSmsDraft(phoneNumber, body, promise)
     }
 
     /** Deep link / web open — leaves the app; T0 confirm gate applies. */
     AsyncFunction("openDeepLink") { url: String, promise: Promise ->
-      try {
-        val activity = appContext.currentActivity
-          ?: throw IllegalArgumentException("return to the app first")
-        val intent = android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url))
-        intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
-        activity.startActivity(intent)
-        promise.resolve(true)
-      } catch (error: Throwable) {
-        promise.rejectNative(error)
-      }
+      deviceFsHandlers.openDeepLink(url, promise)
     }
   }
 
@@ -1538,21 +1101,6 @@ class DshMobileNativeModule : Module() {
     return dir.absolutePath
   }
 
-  private fun requirePlatformTransport(): PlatformApiTransport =
-    platformTransport ?: throw PlatformApiException(PlatformApiException.INVALID_REQUEST, "platform transport not configured")
-
-  private fun scopeFromJsonMap(map: Map<String, Any?>?): PlatformNotificationActionPolicy.Scope? =
-    if (map == null) null else PlatformNotificationInbox.scopeFromJson(JSONObject(map))
-
-  private fun fenceFromJsonMap(map: Map<String, Any?>?): PlatformNotificationActionPolicy.Fence? =
-    if (map == null) null else PlatformNotificationInbox.fenceFromJson(JSONObject(map))
-
-  private fun requireScope(map: Map<String, Any?>): PlatformNotificationActionPolicy.Scope =
-    scopeFromJsonMap(map) ?: throw IllegalArgumentException("invalid platform scope")
-
-  private fun requireFence(map: Map<String, Any?>): PlatformNotificationActionPolicy.Fence =
-    fenceFromJsonMap(map) ?: throw IllegalArgumentException("invalid platform fence")
-
   /** True when one Android runtime permission is currently granted to this app. */
   private fun hasPermission(name: String): Boolean {
     val context = appContext.reactContext ?: appContext.applicationContext
@@ -1566,13 +1114,13 @@ private fun DeviceIdentity.toNativeMap(): Map<String, Any?> = mapOf(
   "storageMode" to storageMode
 )
 
-private fun PlatformGeneration.toNativeMap(): Map<String, Any?> = mapOf(
+internal fun PlatformGeneration.toNativeMap(): Map<String, Any?> = mapOf(
   "bootId" to bootId,
   "connectionGeneration" to connectionGeneration,
   "taskGeneration" to taskGeneration
 )
 
-private fun PlatformNotificationActionPolicy.Scope.toNativeMap(): Map<String, Any?> = mapOf(
+internal fun PlatformNotificationActionPolicy.Scope.toNativeMap(): Map<String, Any?> = mapOf(
   "accountId" to accountId,
   "hostId" to hostId,
   "registrationId" to registrationId,
@@ -1584,7 +1132,7 @@ private fun PlatformNotificationActionPolicy.Scope.toNativeMap(): Map<String, An
  * For `ERR_TLS_PIN_MISMATCH` the message is the observed SPKI pin so the JS adapter can raise
  * `TlsPinMismatchError(expected, actual)` as required by contracts/transport.ts.
  */
-private fun Promise.rejectNative(error: Throwable) {
+internal fun Promise.rejectNative(error: Throwable) {
   when (error) {
     is DeviceControlException -> reject(error.code, error.message, null)
     is UpdateIntegrityException -> reject(error.code, error.message, error)

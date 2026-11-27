@@ -15,15 +15,15 @@ import {
   resolveAssistantDisplayName,
 } from "../theme/appearance-identity.ts";
 import { pickCustomAvatarImage } from "../theme/avatar-picker.ts";
-import { type FontScaleName, type ThemeMode } from "../theme/neumorphism.ts";
+import { type FontScaleName, type ThemeMode } from "../theme/types.ts";
 import { useTheme } from "../theme/ThemeProvider.tsx";
 import { SessionAvatar } from "../ui/brand/SessionAvatar.tsx";
+import { CodexSwitch } from "../ui/codex/Controls.tsx";
 import { DiagnosticsCard } from "../ui/codex/DiagnosticsCard.tsx";
 import { InfoIcon, LaptopIcon, RefreshIcon } from "../ui/codex/icons.tsx";
 import { ManagementGroup, ManagementHero, ManagementPage, ManagementRow } from "../ui/codex/ManagementPage.tsx";
 import { ActionButton, text } from "../ui/codex/Primitives.tsx";
 import { metrics, useCodexColors, useCodexFonts, useCodexFontScale } from "../ui/codex/tokens.ts";
-import { NeuSwitch } from "../ui/neu/controls.tsx";
 import { AppUpdateCard } from "../update/AppUpdateCard.tsx";
 import { APP_BUILD_LABEL, APP_VERSION_FALLBACK } from "../version.ts";
 
@@ -413,7 +413,7 @@ function AppearanceSwitch({ label, subtitle, value, onValueChange }: {
 }) {
   return (
     <ManagementRow label={label} subtitle={subtitle} value={(
-      <NeuSwitch value={value} onValueChange={onValueChange} accessibilityLabel={label} accessibilityHint={subtitle} />
+      <CodexSwitch value={value} onValueChange={onValueChange} accessibilityLabel={label} accessibilityHint={subtitle} />
     )} />
   );
 }

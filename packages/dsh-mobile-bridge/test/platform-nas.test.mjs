@@ -182,7 +182,7 @@ test("mobile/v3 dispatch validates paths, intersects grants, and excludes legacy
   assert.equal(bridge.capabilities().includes(CAP_NAS), false);
   const legacy = await bridge.handleRequest({ platformMode: false, bindingId: connection.bindingId, authEpoch: 1 },
     { t: "req", id: "legacy", method: "nas/list", args: {} });
-  assert.equal(legacy.error.code, "protocol/unknown-method");
+  assert.equal(legacy.error.code, "protocol/not-authenticated");
   assert.ok(connection.negotiatedCapabilities.includes(CAP_NAS));
   const caps = connection.negotiatedCapabilities;
   connection.negotiatedCapabilities = [];

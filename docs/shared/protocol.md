@@ -1,14 +1,14 @@
 # Bridge 业务与 APK 更新协议
 
-状态：当前维护。本文定义独立 Bridge 的 `mobile/v2`、与平台业务共用的方法和 APK 更新分发。托管 App 使用的 `mobile/v3` 握手、策略、会话 ACL 及原操作契约见[公网平台协议](platform.md)。
+状态：当前维护。本文定义 Host/Bridge 共用业务方法、帧格式与 APK 更新分发。当前 `mobile/v3` 握手、策略、会话 ACL 及原操作契约见[公网平台协议](platform.md)（已彻底移除废弃的 `mobile/v2` 独立链路）。
 
 ## 1. 范围与责任
 
-托管 App 经内嵌 Tailscale 使用 `/mobile/v3` 连接 Bridge，由平台签发授权，Bridge 按当前策略执行。独立 Bridge 为持有已有有效绑定的兼容客户端提供 `/mobile/v2`，本机管理面支持查看和吊销绑定。Gateway 提供 APK 分发和公网控制面。
+托管 App 经内嵌 Tailscale 使用 `/mobile/v3` 连接 Bridge，由平台签发授权，Bridge 按当前策略执行（不再提供 `/mobile/v2` 或本机扫码配对/管理页面；本机 admin 仅保留 loopback JSON 诊断接口）。Gateway 提供 APK 分发和公网控制面。
 
-会话业务仍适配 `ctx.sessionController`；持久事件、assistant 流、审批提问与可选能力见 §4–§7。本文的 DSH owner `$events` 仲裁是宿主内部服务，与 APK 分发 Gateway 无关。适用的宿主版本与 API 见[会话控制与事件](implementation-facts.md#会话控制与事件)、[审批、提问和 owner 会话](implementation-facts.md#审批提问和-owner-会话)及[工作区](implementation-facts.md#工作区)。
+会话业务适配 `ctx.sessionController`；持久事件、assistant 流、审批提问与可选能力见 §4–§7。本文的 DSH owner `$events` 仲裁是宿主内部服务，与 APK 分发 Gateway 无关。适用的宿主版本与 API 见[会话控制与事件](implementation-facts.md#会话控制与事件)、[审批、提问和 owner 会话](implementation-facts.md#审批提问和-owner-会话)及[工作区](implementation-facts.md#工作区)。
 
-源码依据：[常量](../../packages/mobile-protocol/src/constants.ts)、[帧](../../packages/mobile-protocol/src/frames.ts)、[签名](../../packages/mobile-protocol/src/sign.ts)、[证书](../../packages/mobile-protocol/src/cert.ts)、[端点校验](../../packages/mobile-protocol/src/tailnet.ts)。
+源码依据：[常量](../../packages/mobile-protocol/src/constants.ts)、[帧](../../packages/mobile-protocol/src/frames.ts)、[签名](../../packages/mobile-protocol/src/sign.ts)、[端点校验](../../packages/mobile-protocol/src/tailnet.ts)。
 
 ## 2. 传输与生命周期
 
@@ -16,17 +16,15 @@
 
 ```text
 托管 App → 内嵌 Tailscale → pinned /mobile/v3 WSS → Bridge → DSH
-已有绑定的独立客户端 → Tailnet → pinned /mobile/v2 WSS → Bridge → DSH
 托管 App → Gateway 公网 HTTPS → 当前发布的 Android APK
 ```
 
-独立连接的 `TransportKind = "tailnet"`，仅接受 `wss://<tailnet-host>:<port>/mobile/v2`。合法 host 是规范的 `100.64.0.0/10` IPv4、`fd7a:115c:a1e0:` Tailscale IPv6 或有效 `.ts.net` 名称；拒绝公共/LAN/loopback 地址、userinfo、query、fragment 及错误路径。`.ts.net` 实际拨号还必须能从当前节点网络图解析。节点暂停、退出或未就绪时停止业务拨号，不退回系统 socket、旧地址或公网中继。Tailscale 的 UDP/DERP 路径不由 `tailnet` 字段证明，缺测量显示未知。
+`TransportKind = "tailnet"` 仅接受 `wss://<tailnet-host>:<port>/mobile/v3`。合法 host 是规范的 `100.64.0.0/10` IPv4、`fd7a:115c:a1e0:` Tailscale IPv6 或有效 `.ts.net` 名称；拒绝公共/LAN/loopback 地址、userinfo、query、fragment 及错误路径。`.ts.net` 实际拨号还必须能从当前节点网络图解析。节点暂停、退出或未就绪时停止业务拨号，不退回系统 socket、旧地址或公网中继。Tailscale 的 UDP/DERP 路径不由 `tailnet` 字段证明，缺测量显示未知。
 
 ### 2.2 端点
 
-- `wss://<tailnet-host>:3780/mobile/v2` 为已有有效绑定的独立客户端提供业务 WebSocket。
-- DSH Web 同源 `/mobile-bridge` 转到 `/mobile-bridge/bindings`，以 DSH 浏览器会话鉴权。`POST /mobile-bridge/revoke` 吊销本机授权。
-- Bridge 的本机管理面默认监听 `127.0.0.1:3781`。`GET /admin/bindings` 返回绑定列表，浏览器导航到 `/` 或 `/admin` 也显示该列表。`POST /admin/revoke` 吊销本机授权。管理请求需要本机 admin token。
+- `wss://<tailnet-host>:3780/mobile/v3` 为托管客户端提供业务 WebSocket；`/mobile/v2` 等未知路径返回 404。
+- Bridge 的本机管理面默认监听 `127.0.0.1:3781`，仅提供带 admin token 鉴权的 JSON 接口 `/admin/health`、`/admin/info`、`/admin/debug`（不含 `/mobile/v2` HTML 页面或绑定吊销入口）。
 
 ### 2.3 帧编码
 

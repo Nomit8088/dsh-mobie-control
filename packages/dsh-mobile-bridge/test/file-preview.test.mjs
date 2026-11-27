@@ -161,9 +161,16 @@ function rpcFixture(name = "report.docx") {
   const h = fixture(name);
   const bridge = new Bridge({ sessionController: {}, get: () => undefined }, { dataDir: ".tmp/unused-preview" });
   bridge.files = h.files; bridge.filePreviews = h.service;
-  bridge.store = { current: { devices: { d1: { deviceId: "d1" } }, bindings: { b1: { bindingId: "b1", deviceId: "d1", role: "operator", authEpoch: 1, certificateExpiresAt: Date.now() + 60000 } } } };
-  const connection = { id: "conn1", state: "ready", bindingId: "b1", deviceId: "d1", authEpoch: 1, negotiatedCapabilities: [CAP_FILE_PREVIEW, CAP_FILE_RESOURCE], close() {}, send() { return true; } };
-  return { h, bridge, connection, rpc: (method, value) => bridge.handleRequest(connection, { t: "req", id: "r1", method, args: value }) };
+  bridge.store = { current: { version: 3 } };
+  let admitted = { admit: true };
+  bridge.platformPlane = { admission: { recheckConnection: () => admitted } };
+  const connection = {
+    id: "conn1", state: "ready", bindingId: "b1", deviceId: "d1", authEpoch: 1,
+    platformMode: true, platformPrincipal: { accountId: "acc_1" }, platformAuthorization: { mode: "exclusive" },
+    capturePublicationGuard: () => () => { if (!admitted.admit) throw new BridgeError(admitted.code); },
+    negotiatedCapabilities: [CAP_FILE_PREVIEW, CAP_FILE_RESOURCE], close() {}, send() { return true; },
+  };
+  return { h, bridge, connection, deny: (code = "auth/binding-revoked") => { admitted = { admit: false, code }; }, rpc: (method, value) => bridge.handleRequest(connection, { t: "req", id: "r1", method, args: value }) };
 }
 
 test("dispatch gates new capabilities, validates inputs and retains old file semantics", async () => {
@@ -185,14 +192,12 @@ test("dispatch gates new capabilities, validates inputs and retains old file sem
   assert.equal((await rpc("file/preview/read", { ...pdfArgs, expectedVersion: converted.value.version })).error.code, "file/conflict");
 });
 
-test("dispatch rejects closed peers, mismatched device, expired certificate and revoked binding", async () => {
-  for (const mode of ["closed", "device", "certificate", "epoch", "revoked"]) {
-    const { bridge, connection, rpc } = rpcFixture();
+test("dispatch rejects closed peers, expired leases and revoked bindings", async () => {
+  for (const mode of ["closed", "expired", "revoked"]) {
+    const { connection, deny, rpc } = rpcFixture();
     if (mode === "closed") connection.state = "closed";
-    if (mode === "device") connection.deviceId = "other";
-    if (mode === "certificate") bridge.store.current.bindings.b1.certificateExpiresAt = 0;
-    if (mode === "epoch") connection.authEpoch = 2;
-    if (mode === "revoked") bridge.store.current.bindings.b1.revokedAt = Date.now();
+    if (mode === "expired") deny("auth/expired");
+    if (mode === "revoked") deny("auth/binding-revoked");
     assert.equal((await rpc("file/preview/stat", pdfArgs)).ok, false, mode);
   }
 });

@@ -4,7 +4,7 @@ import { ActivityIndicator, AppState, BackHandler, View } from "react-native";
 
 import { viewableDeliverableMode } from "../preview/deliverable-view.ts";
 import { previewMode, renderByteLimit } from "../preview/model.ts";
-import { saveBytesToPhone } from "../preview/save-to-phone.ts";
+import { createTempDownloadSink, deleteTempFile, saveBytesToPhone, saveTempFileToPhone } from "../preview/save-to-phone.ts";
 import { PlatformBusinessRpcError } from "../protocol/platform-client.ts";
 import type { PlatformNasClient } from "../protocol/platform-nas.ts";
 import { useAppStoreApi } from "../store/AppStoreProvider.tsx";
@@ -81,14 +81,22 @@ function NasBrowser({ client, computerTitle, isPageCurrent, onExit }: {
   const fileRequest = useRef<AbortController | null>(null);
   const savingRequest = useRef<AbortController | null>(null);
 
+  const tempUriRef = useRef<string | undefined>(undefined);
+
+  const releaseTempFile = useCallback(() => {
+    deleteTempFile(tempUriRef.current);
+    tempUriRef.current = undefined;
+  }, []);
+
   const closeFile = useCallback(() => {
     fileRequest.current?.abort();
     fileRequest.current = null;
     savingRequest.current = null;
+    releaseTempFile();
     setFileState(null);
     setSaving(false);
     setNotice("");
-  }, []);
+  }, [releaseTempFile]);
   const browse = useCallback((next: Location) => {
     closeFile();
     listRequest.current?.abort();
@@ -104,7 +112,8 @@ function NasBrowser({ client, computerTitle, isPageCurrent, onExit }: {
     // Layout cleanup invalidates even a save whose Android directory picker is still open.
     listRequest.current?.abort();
     fileRequest.current?.abort();
-  }, []);
+    releaseTempFile();
+  }, [releaseTempFile]);
 
   useEffect(() => {
     let suspended = AppState.currentState !== "active";
@@ -161,8 +170,21 @@ function NasBrowser({ client, computerTitle, isPageCurrent, onExit }: {
     const isCurrent = () => fileRequest.current === controller && !controller.signal.aborted && viewIsCurrent()
       && AppState.currentState === "active";
     setFileState({ selection, controller });
-    void client.read(selection.target, { signal: controller.signal, isCurrent }, limit).then(bytes => {
-      if (isCurrent()) setFileState({ selection, controller, file: { name: selection.name, mode: selection.mode, bytes } });
+    const page = { signal: controller.signal, isCurrent };
+    const fetchFile = selection.mode === "download"
+      ? client.readToSink(selection.target, page, limit, createTempDownloadSink(selection.name)).then((outcome): PreviewFile => {
+        if (!isCurrent()) {
+          deleteTempFile(outcome.uri);
+        } else {
+          tempUriRef.current = outcome.uri;
+        }
+        return { name: selection.name, mode: selection.mode, bytes: new Uint8Array(0), tempFileUri: outcome.uri, byteLength: outcome.byteLength };
+      })
+      : client.read(selection.target, page, limit).then((bytes): PreviewFile => ({
+        name: selection.name, mode: selection.mode, bytes,
+      }));
+    void fetchFile.then(file => {
+      if (isCurrent()) setFileState({ selection, controller, file });
     }, error => {
       if (!isCurrent()) return;
       const code = failureCode(error);
@@ -180,7 +202,11 @@ function NasBrowser({ client, computerTitle, isPageCurrent, onExit }: {
     savingRequest.current = request;
     setSaving(true);
     setNotice("");
-    void saveBytesToPhone(file.name, file.bytes, file.mode === "pdf" ? "application/pdf" : "application/octet-stream", current)
+    const mimeType = file.mode === "pdf" ? "application/pdf" : "application/octet-stream";
+    const savePromise = file.tempFileUri
+      ? saveTempFileToPhone(file.name, file.tempFileUri, mimeType, current)
+      : saveBytesToPhone(file.name, file.bytes, mimeType, current);
+    void savePromise
       .then(saved => { if (saved && current()) setNotice("已保存到选择的文件夹"); },
         () => { if (current()) setNotice("未保存文件"); })
       .finally(() => {
@@ -230,7 +256,7 @@ function NasBrowser({ client, computerTitle, isPageCurrent, onExit }: {
       </>}
     </ManagementPage>
     {fileState && <DeliverablePreviewModal visible title={fileState.selection.name}
-      subtitle={file ? `${file.mode === "download" ? "下载文件" : "只读预览"} · ${formatByteSize(file.bytes.byteLength)}` : formatByteSize(fileState.selection.size)}
+      subtitle={file ? `${file.mode === "download" ? "下载文件" : "只读预览"} · ${formatByteSize(file.byteLength ?? file.bytes.byteLength)}` : formatByteSize(fileState.selection.size)}
       file={file} error={error} loading={!file && !error} busy={saving} notice={notice}
       onClose={() => { if (fileRequest.current === fileState.controller) closeFile(); }}
       onRetry={() => { if (fileRequest.current === fileState.controller) openFile(fileState.selection); }}

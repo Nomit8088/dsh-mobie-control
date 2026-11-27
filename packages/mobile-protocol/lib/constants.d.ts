@@ -1,5 +1,4 @@
-export declare const PROTOCOL_VERSION: "mobile/v2";
-/** Defaults announced in hello_ok.limits; the server may narrow them. */
+/** Defaults announced for connection limits; the bridge may narrow them. */
 export declare const DEFAULT_LIMITS: {
     readonly maxFrameBytes: number;
     readonly pingIntervalMs: 25000;
@@ -59,7 +58,7 @@ export interface Limits {
  * actually composes a workspace controller. Phones MUST fall back to a flat
  * session list when it is absent; they must not treat that as an error.
  */
-export declare const BRIDGE_CAPABILITIES: readonly ["account/context/v1", "schedule/read", "schedule/history", "schedule/update", "schedule/delete", "schedule/pause", "schedule/resume", "schedule/run", "plugin/interactions/v1", "host/info", "notification/subscribe", "notification/pending", "workspace/list", "workspace/create", "workspace/rename", "workspace/remove", "control/catalog", "command/list", "command/execute", "skill/list", "session/settings/get", "session/settings/update", "session/list", "session/list/page", "session/search", "session/create", "session/rename", "session/fork", "session/archive", "session/unarchive", "session/pin", "session/unpin", "session/reorder", "session/history", "session/attachment", "session/turn-diff", "session/send", "session/queue", "session/stop", "session/subscribe", "session/activity", "session/activity/history", "session/job/output", "session/job/kill", "session/projections", "session/goal/get", "session/goal/update", "session/assistantStream", "attachment", "pending/list", "approval", "question", "file", "file/preview", "file/resource", "device"];
+export declare const BRIDGE_CAPABILITIES: readonly ["schedule/read", "schedule/history", "schedule/update", "schedule/delete", "schedule/pause", "schedule/resume", "schedule/run", "plugin/interactions/v1", "host/info", "notification/subscribe", "notification/pending", "workspace/list", "workspace/create", "workspace/rename", "workspace/remove", "control/catalog", "command/list", "command/execute", "skill/list", "session/settings/get", "session/settings/update", "session/list", "session/list/page", "session/search", "session/create", "session/rename", "session/fork", "session/archive", "session/unarchive", "session/pin", "session/unpin", "session/reorder", "session/history", "session/attachment", "session/turn-diff", "session/send", "session/queue", "session/stop", "session/subscribe", "session/activity", "session/activity/history", "session/job/output", "session/job/kill", "session/projections", "session/goal/get", "session/goal/update", "session/assistantStream", "attachment", "pending/list", "approval", "question", "file", "file/preview", "file/resource", "device"];
 /** Capability bit gating the attachment upload + prompt content surface. */
 export declare const CAP_SESSION_GOAL_GET: "session/goal/get";
 export declare const CAP_SESSION_GOAL_UPDATE: "session/goal/update";
@@ -165,15 +164,6 @@ export declare const DEVICE_TOOL_RESULT_MAX_BYTES: number;
  * with when the user scrolls back.
  */
 export declare const DEFAULT_SNAPSHOT_MAX_BYTES: number;
-/** Nonce / challenge lifetime (protocol.md §3.3.1). */
-export declare const CHALLENGE_TTL_MS = 30000;
-/** Pair code lifetime and claimed-record idempotency window (protocol.md §3.2.1/§3.2.3). */
-export declare const PAIR_CODE_TTL_MS = 60000;
-export declare const PAIR_CLAIMED_RETENTION_MS = 120000;
-export declare const PAIR_CLAIMING_TIMEOUT_MS = 30000;
-export declare const PAIR_MAX_FAILURES_PER_MINUTE = 5;
-/** Binding certificate default validity (protocol.md §3.2.2). */
-export declare const BINDING_CERT_TTL_MS: number;
 export declare const OUTBOUND_BUFFER_MAX_BYTES: number;
 export declare const OUTBOUND_BUFFER_MAX_FRAMES = 2000;
 export declare const MAX_CONNECTIONS_PER_HOST = 8;

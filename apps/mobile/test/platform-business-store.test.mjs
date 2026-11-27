@@ -363,17 +363,17 @@ test("business store refuses a missing, mismatched, or tampered producer binding
   });
   assert.deepEqual(await missing.store.connect({ hostId: HOST_ID, registrationId: f.registrationId }),
     { ok: false, error: "resource/not-found", recoverable: true, stage: "binding" });
-  assert.deepEqual(missing.account.calls, ["ensureBusinessTime", "getBusinessBinding"]);
+  assert.deepEqual(missing.account.calls, ["ensureBusinessTime", "getBusinessBinding", "activate"]);
   assert.equal(missing.transport.opened.length, 0);
 
-  // A descriptor for a different host cannot be bound to this subject: refused before activation.
+  // A descriptor for a different host cannot be bound to this subject: refused before opening a socket.
   const f2 = fixture();
   const mismatched = makeStore(f2, {
     accountOptions: { binding: async () => ({ ok: true, value: { ...f2.verifiedBinding, hostId: `h_${"9".repeat(32)}` } }) },
   });
   assert.deepEqual(await mismatched.store.connect({ hostId: HOST_ID, registrationId: f2.registrationId }),
     { ok: false, error: "binding-invalid", stage: "binding" });
-  assert.deepEqual(mismatched.account.calls, ["ensureBusinessTime", "getBusinessBinding"]);
+  assert.deepEqual(mismatched.account.calls, ["ensureBusinessTime", "getBusinessBinding", "activate"]);
   assert.equal(mismatched.transport.opened.length, 0);
 
   // The id is derived from the subject tuple, so a producer cannot re-label the enrollment.

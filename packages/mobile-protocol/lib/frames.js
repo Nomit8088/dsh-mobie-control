@@ -1,8 +1,8 @@
 /**
- * mobile/v2 wire frames: server-side constructors, client-side parsers and the
- * exact frame shapes frozen by docs/shared/protocol.md §2–§7.
+ * Business wire frames: server-side constructors, client-side parsers and
+ * shared frame shapes (docs/shared/protocol.md §4–§7).
  */
-import { MAX_INBOUND_FRAME_BYTES, DEFAULT_LIMITS, PROTOCOL_VERSION } from "./constants.js";
+import { MAX_INBOUND_FRAME_BYTES, DEFAULT_LIMITS } from "./constants.js";
 import { BridgeError } from "./errors.js";
 import { utf8 } from "./util.js";
 import { isDeviceControlMethod, validateDeviceControlArgs, parseDeviceControlEvent } from "./device-control.js";
@@ -42,28 +42,6 @@ export function parseInboundFrame(text, negotiatedCapabilities) {
     const frame = asRecord(decoded, "frame");
     const type = asString(frame.t, "t");
     switch (type) {
-        case "hello": {
-            const proof = asRecord(frame.proof, "proof");
-            const authEpoch = asInt(frame.authEpoch, "authEpoch");
-            if (authEpoch <= 0)
-                throw new BridgeError("protocol/bad-frame", "authEpoch must be positive");
-            const app = frame.app === undefined ? undefined : asRecord(frame.app, "app");
-            const caps = frame.caps === undefined ? undefined : Array.isArray(frame.caps) && frame.caps.every((item) => typeof item === "string") ? frame.caps : undefined;
-            if (frame.caps !== undefined && caps === undefined)
-                throw new BridgeError("protocol/bad-frame", "caps must be a string array");
-            return {
-                t: "hello",
-                v: asString(frame.v, "v"),
-                nonce: asString(frame.nonce, "nonce"),
-                hostId: asString(frame.hostId, "hostId"),
-                deviceId: asString(frame.deviceId, "deviceId"),
-                bindingId: asString(frame.bindingId, "bindingId"),
-                authEpoch,
-                proof: { alg: String(proof.alg), sig: asString(proof.sig, "proof.sig") },
-                ...(app === undefined ? {} : { app: app }),
-                ...(caps === undefined ? {} : { caps }),
-            };
-        }
         case "req": {
             const id = asString(frame.id, "id");
             const method = asString(frame.method, "method");
@@ -144,12 +122,6 @@ export function makePong(at) {
 }
 export function makeHeads() {
     return { ...DEFAULT_LIMITS };
-}
-export function makeChallenge(input) {
-    return { t: "challenge", v: PROTOCOL_VERSION, ...input };
-}
-export function makeHelloOk(input) {
-    return { t: "hello_ok", v: PROTOCOL_VERSION, ...input };
 }
 export function makeEventFrame(input) {
     return { t: "event", ...input };

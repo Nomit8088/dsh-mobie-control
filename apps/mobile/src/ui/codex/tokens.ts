@@ -6,7 +6,7 @@
  * palette for the active theme.
  */
 import { useMemo } from "react";
-import { FONT_SCALE_FACTORS } from "../../theme/neumorphism.ts";
+import { FONT_SCALE_FACTORS } from "../../theme/types.ts";
 import { useTheme } from "../../theme/ThemeProvider.tsx";
 import { codexColors, scaledCodexFonts, type CodexColors, type CodexFontSizes } from "./palette.ts";
 
@@ -23,8 +23,8 @@ export {
 
 /** Resolved palette for the current theme. */
 export function useCodexColors(): CodexColors {
-  const { tokens } = useTheme();
-  return codexColors(tokens.scheme);
+  const { resolvedScheme } = useTheme();
+  return codexColors(resolvedScheme);
 }
 
 /** Multiplier corresponding to the active font-size preference. */

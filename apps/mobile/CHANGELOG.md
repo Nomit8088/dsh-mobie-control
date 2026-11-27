@@ -4,6 +4,9 @@
 
 ## Unreleased
 
+- 移除 `mobile/v2` 残留链路支持，`assertBusinessRoute` 仅允许 `/mobile/v3`；统一 UI 组件库到 `ui/codex/`（补充 `ui/codex/Controls.tsx` 与 `theme/types.ts`），删除废弃的 `ui/neu/`、`theme/neumorphism.ts` 及未使用组件。
+- 续航、内存与重连 RTT 优化：Android 原生 `CetusTailnet` 改为网络变更事件驱动与稳态退避轮询（从固定 2s 改为切换态 2s / 稳态 30s），`PlatformOverlay` 就绪稳态退避到 60s（前台）/ 180s（后台）；`openHost` 并发请求 `getBusinessBinding` 与 `activate` 减少建连 RTT；交付物原样下载及 NAS 文件保存支持流式写入本地缓存临时文件并分块拷贝至 SAF，避免大文件整块驻留 JS 堆内存。
+- 模块拆分：拆出 `agent/platform-account-wire.ts`、`store/platform-business/{types,parsers,files}.ts`、`screens/platform-chat/{types,helpers,SessionPendingCard}.ts(x)` 以及 Kotlin `NativePlatformHandlers.kt` 与 `NativeDeviceFsHandlers.kt`，保持对外契约与接口不变。
 - 账号管理支持在 App 内查看资料、修改显示名称和密码。改密后回到登录页。
 - 托管实例公布 NAS 读取能力时，首页侧栏可打开「NAS 文件」，通过当前电脑浏览获授权的共享目录、预览文件或保存副本。
 

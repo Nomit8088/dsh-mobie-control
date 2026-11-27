@@ -280,8 +280,8 @@ for (const reason of ["abort", "policy expiry", "untrusted clock"]) {
 
 test("route guard allows only exact pinned business paths", () => {
   assertBusinessRoute("wss://100.64.0.8/mobile/v3", "socket");
-  for (const path of ["/mobile/v3/", "/mobile/v3?", "/x/../mobile/v3", "/%2e/mobile/v3", "/mobile/v3/pair/claim"]) {
+  for (const path of ["/mobile/v2", "/mobile/v3/", "/mobile/v3?", "/x/../mobile/v3", "/%2e/mobile/v3", "/mobile/v3/pair/claim"]) {
     assert.throws(() => assertBusinessRoute(`wss://100.64.0.8${path}`, "socket"));
   }
-  assert.throws(() => assertBusinessRoute("https://100.64.0.8/mobile/v3", "request"));
+  assert.throws(() => assertBusinessRoute("https://100.64.0.8/mobile/v3", "socket"));
 });

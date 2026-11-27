@@ -2,28 +2,61 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Bridge } from '../src/bridge.ts';
 import { SessionService } from '../src/sessions.ts';
-import { CAP_PLUGIN_INTERACTIONS, SCHEDULE_CAPABILITIES } from '@dsh-mobile/protocol';
+import { BridgeError, CAP_PLUGIN_INTERACTIONS, SCHEDULE_CAPABILITIES } from '@dsh-mobile/protocol';
 
 const record = { id: 'task1', kind: 'every', title: 'Check', prompt: 'Check service', scheduledAt: '2026-11-05T10:00:00.000Z', everySeconds: 60 };
 const cas = { sessionId: 's1', id: record.id, expected: record, expectedStatus: 'active' };
 const deferred = () => { let resolve; const promise = new Promise(r => { resolve = r; }); return { promise, resolve }; };
 const turn = () => new Promise(setImmediate);
 
-// Drive the real Bridge request/capability/close seams with the exact connection
-// object selected by an authenticated transport. Only network IO is replaced.
+// Drive the real Bridge request/capability/close seams with a v3 platformMode
+// connection selected by an authenticated transport. Only network IO is replaced.
 class FakeTransport {
   connections = [];
-  constructor(bridge) { this.bridge = bridge; }
+  generationCounter = 0;
+  constructor(bridge, getAdmit) {
+    this.bridge = bridge;
+    this.getAdmit = getAdmit;
+  }
   readyConnections() { return this.connections.filter(c => c.state === 'ready'); }
   activeConnectionsForBinding(id) { return this.connections.filter(c => c.bindingId === id); }
   activeConnectionsForDevice(id) { return this.connections.filter(c => c.deviceId === id); }
   connect(caps = this.bridge.capabilities()) {
-    const connection = { id: `c${this.connections.length + 1}`, deviceId: 'd1', bindingId: 'b1', authEpoch: 1, generation: 1,
-      state: 'ready', negotiatedCapabilities: caps, sent: [],
-      send(frame) { this.sent.push(frame); }, close: () => this.disconnect(connection) };
-    this.connections.push(connection); return connection;
+    const generation = ++this.generationCounter;
+    const connection = {
+      id: `c${this.connections.length + 1}`,
+      deviceId: 'd1',
+      bindingId: 'b1',
+      authEpoch: 1,
+      generation,
+      state: 'ready',
+      platformMode: true,
+      platformPrincipal: { accountId: 'acc_1', hostId: 'host', deviceId: 'd1', bindingId: 'b1', registrationId: 'r1', loginSessionId: 'ls_1' },
+      platformAuthorization: { mode: 'exclusive', principal: { accountId: 'acc_1', registrationId: 'r1' } },
+      negotiatedCapabilities: caps,
+      sent: [],
+      capturePublicationGuard: () => {
+        const expectedGen = connection.generation;
+        return () => {
+          if (connection.state !== 'ready' || !this.connections.includes(connection) || connection.generation !== expectedGen) {
+            throw new BridgeError('protocol/not-authenticated');
+          }
+          const decision = this.getAdmit();
+          if (!decision.admit) {
+            throw new BridgeError(decision.code);
+          }
+        };
+      },
+      send(frame) { this.sent.push(frame); },
+      close: () => this.disconnect(connection),
+    };
+    this.connections.push(connection);
+    return connection;
   }
-  disconnect(connection) { connection.state = 'closed'; this.bridge.onConnectionClosed(connection, 1000, 'test close'); }
+  disconnect(connection) {
+    connection.state = 'closed';
+    this.bridge.onConnectionClosed(connection, 1000, 'test close');
+  }
   async request(connection, method, args = {}) {
     const response = await this.bridge.handleRequest(connection, { t: 'req', id: `request-${method}`, method, args });
     if (connection.state === 'ready') connection.send(response);
@@ -34,6 +67,7 @@ class FakeTransport {
 
 function harness(t, options = {}) {
   const calls = [], providers = new Map(), disposers = [], agent = {}, rows = [{ sessionId: 's1', blank: false }];
+  let admit = { admit: true };
   const controller = {
     resolveAgent: async id => id === 's1' ? { agent } : { error: { code: 'not_found' } },
     list: async () => ({ items: structuredClone(rows) }),
@@ -48,17 +82,23 @@ function harness(t, options = {}) {
     resume: args => { calls.push(['resume', args]); return { id: record.id, changed: true, record, status: 'active' }; },
     run: args => { calls.push(['run', args]); return { id: record.id, requestId: args.requestId, outcome: 'unknown' }; },
   };
-  const ctx = { sessionController: controller, get: name => name === 'schedule' && options.schedule !== false ? host : providers.get(name),
+  const ctx = {
+    sessionController: controller,
+    get: name => name === 'schedule' && options.schedule !== false ? host : providers.get(name),
     logger: { info() {}, warn() {}, error() {} },
-    provide: options.provide === false ? undefined : (name, value) => { assert.equal(name, 'mobileInteractions'); providers.set(name, value); return () => providers.delete(name); },
+    provide: options.provide === false ? undefined : (name, value) => {
+      assert.equal(name, 'mobileInteractions');
+      providers.set(name, value);
+      return () => providers.delete(name);
+    },
   };
   const bridge = new Bridge(ctx, { dataDir: '.tmp/unused-interaction-integration' });
-  bridge.store = { current: { devices: { d1: { deviceId: 'd1' } }, bindings: {
-    b1: { bindingId: 'b1', deviceId: 'd1', role: 'operator', authEpoch: 1, certificateExpiresAt: Date.now() + 60_000 },
-  } }, mutate: async action => action(bridge.store.current) };
+  bridge.store = { current: { devices: { d1: { deviceId: 'd1' } }, bindings: {} }, mutate: async action => action(bridge.store.current) };
+  bridge.platformPlane = { admission: { recheckConnection: () => admit }, async stop() {} };
   bridge.sessions = new SessionService(controller);
   bridge.initializePluginInteractions();
-  const transport = new FakeTransport(bridge); bridge.transport = transport;
+  const transport = new FakeTransport(bridge, () => admit);
+  bridge.transport = transport;
   const connection = transport.connect();
   const caller = { effect: effect => { const dispose = effect(); disposers.push(dispose); return dispose; } };
   const register = (invoke = () => [{ type: 'insert', text: 'draft' }]) => providers.get('mobileInteractions').register(caller,
@@ -67,8 +107,11 @@ function harness(t, options = {}) {
   const card = async () => { const response = await rpc('plugin/interactions/list', { sessionId: 's1' }); assert.equal(response.ok, true, JSON.stringify(response)); return response.value.views[0]; };
   const invokeArgs = view => ({ sessionId: 's1', viewId: view.viewId, token: view.token, actionId: view.actions[0].actionId, requestId: 'stable-request-1' });
   t.after(async () => { for (const d of disposers) d(); await bridge.stop(); });
-  return { bridge, controller, host, ctx, providers, connection, transport, rpc, calls, rows, register, card, invokeArgs,
-    binding: bridge.store.current.bindings.b1 };
+  return {
+    bridge, controller, host, ctx, providers, connection, transport, rpc, calls, rows, register, card, invokeArgs,
+    deny: (code) => { admit = { admit: false, code }; },
+    allow: () => { admit = { admit: true }; },
+  };
 }
 
 test('actual Bridge advertises live supported capabilities and registers a usable Cordis plugin service', async t => {
@@ -112,21 +155,22 @@ test('capability support is conditional and each of eleven methods refuses unneg
   for (const cap of [...SCHEDULE_CAPABILITIES, CAP_PLUGIN_INTERACTIONS]) assert.equal(noServices.bridge.capabilities().includes(cap), false);
 });
 
-test('viewer can read schedules but cannot mutate schedules or use plugin authority', async t => {
-  const h = harness(t); h.binding.role = 'viewer';
-  assert.equal((await h.rpc('schedule/catalog')).ok, true);
+test('revoked or denied platform admission refuses schedules and plugin interactions', async t => {
+  const h = harness(t);
+  h.deny('auth/role-forbidden');
+  assert.equal((await h.rpc('schedule/catalog')).error.code, 'auth/role-forbidden');
   for (const method of ['schedule/update', 'schedule/delete', 'schedule/pause', 'schedule/resume', 'schedule/run'])
     assert.equal((await h.rpc(method, { ...cas, title: 'Changed', requestId: 'run-1' })).error.code, 'auth/role-forbidden');
   assert.equal((await h.rpc('plugin/interactions/list', { sessionId: 's1' })).error.code, 'auth/role-forbidden');
-  assert.equal(h.calls.length, 1);
+  assert.equal(h.calls.length, 0);
 });
 
 for (const [label, invalidate, code] of [
   ['replaced connection', h => { h.transport.connections = []; h.transport.connect(); }, 'protocol/not-authenticated'],
   ['generation changed', h => h.connection.generation++, 'protocol/not-authenticated'],
-  ['binding revoked', h => { h.binding.revokedAt = Date.now(); }, 'auth/binding-revoked'],
-  ['role removed', h => { h.binding.role = 'viewer'; }, 'auth/role-forbidden'],
-  ['certificate expired', h => { h.binding.certificateExpiresAt = 0; }, 'auth/certificate-expired'],
+  ['binding revoked', h => { h.deny('auth/binding-revoked'); }, 'auth/binding-revoked'],
+  ['role removed', h => { h.deny('auth/role-forbidden'); }, 'auth/role-forbidden'],
+  ['certificate expired', h => { h.deny('auth/expired'); }, 'auth/expired'],
 ]) test(`schedule mutation cannot deliver success after ${label} during Host await`, async t => {
   const h = harness(t), d = deferred(); let calls = 0;
   h.host.run = () => { calls++; return d.promise; };
@@ -150,7 +194,7 @@ for (const stage of ['resolve', 'list']) test(`connection authority is checked a
   const h = harness(t), d = deferred(); let calls = 0;
   h.register(() => { calls++; return []; }); const view = await h.card();
   if (stage === 'resolve') h.controller.resolveAgent = () => d.promise; else h.controller.list = () => d.promise;
-  const pending = h.rpc('plugin/interactions/invoke', h.invokeArgs(view)); await turn(); h.binding.role = 'viewer';
+  const pending = h.rpc('plugin/interactions/invoke', h.invokeArgs(view)); await turn(); h.deny('auth/role-forbidden');
   d.resolve(stage === 'resolve' ? { agent: {} } : { items: h.rows });
   assert.equal((await pending).error.code, 'auth/role-forbidden'); assert.equal(calls, 0);
 });
@@ -184,9 +228,9 @@ test('session archive dispatch revokes a pending plugin lease before waiting for
 });
 
 for (const [label, invalidate, code] of [
-  ['epoch', h => h.binding.authEpoch++, 'auth/epoch-mismatch'],
-  ['role', h => { h.binding.role = 'viewer'; }, 'auth/role-forbidden'],
-  ['certificate', h => { h.binding.certificateExpiresAt = 0; }, 'auth/certificate-expired'],
+  ['epoch', h => h.deny('auth/epoch-mismatch'), 'auth/epoch-mismatch'],
+  ['role', h => h.deny('auth/role-forbidden'), 'auth/role-forbidden'],
+  ['certificate', h => h.deny('auth/expired'), 'auth/expired'],
 ]) test(`plugin result rechecks ${label} after the provider await`, async t => {
   const h = harness(t), d = deferred(), entered = deferred();
   h.register(() => { entered.resolve(); return d.promise; });
@@ -202,10 +246,12 @@ test('agent identity replacement between list and invoke invalidates the old car
   assert.equal(calls, 0);
 });
 
-test('admin revocation aborts plugin work even when closeConnections is false', async t => {
+test('connection revocation aborts plugin work cleanly', async t => {
   const h = harness(t), d = deferred(), entered = deferred(); let signal;
   h.register((_input, event) => { signal = event.signal; entered.resolve(); return d.promise; });
   const view = await h.card(), pending = h.rpc('plugin/interactions/invoke', h.invokeArgs(view)); await entered.promise;
-  await h.bridge.adminRevoke({ bindingId: 'b1', closeConnections: false }); assert.equal(signal.aborted, true);
+  h.deny('auth/binding-revoked');
+  h.bridge.pluginInteractions.revokeConnection(h.connection);
+  assert.equal(signal.aborted, true);
   d.resolve([{ type: 'toast', text: 'late' }]); assert.equal((await pending).ok, false);
 });

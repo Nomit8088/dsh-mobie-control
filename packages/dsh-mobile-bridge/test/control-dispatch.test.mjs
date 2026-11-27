@@ -7,12 +7,7 @@ import { CommandCatalogService } from '../src/command-catalog.ts';
 function fixture({ revoked = false, exclusive = false, resolveAgent } = {}) {
   const calls = [];
   const bridge = new Bridge({ get: () => undefined }, { dataDir: '.tmp/unused-control-dispatch' });
-  const now = Date.now();
-  bridge.store = { current: {
-    devices: { d1: { deviceId: 'd1' } },
-    bindings: { b1: { bindingId: 'b1', deviceId: 'd1', role: 'operator', authEpoch: 1,
-      certificateExpiresAt: now + 60000, ...(revoked ? { revokedAt: now } : {}) } },
-  } };
+  bridge.store = { current: { version: 3 } };
   bridge.workspaces = {
     available: true, managementAvailable: true,
     create: async (args) => { calls.push(['create', args]); return { workspaceId: 'w1' }; },
@@ -25,8 +20,14 @@ function fixture({ revoked = false, exclusive = false, resolveAgent } = {}) {
     get: async ({ sessionId }) => ({ sessionId, blank: true, running: false }),
     update: async (args, authorize) => { authorize?.(); calls.push(['update', args]); return { ...args, blank: true, running: false }; },
   };
-  const connection = { bindingId: 'b1', deviceId: 'd1', authEpoch: 1, close: () => undefined };
-  let authorizeCurrent = true;
+  let authorizeCurrent = !revoked;
+  bridge.platformPlane = { admission: { recheckConnection: () => ({ admit: authorizeCurrent, code: 'auth/binding-revoked' }) } };
+  const connection = {
+    platformMode: true, platformPrincipal: { accountId: 'owner' }, platformAuthorization: { mode: 'exclusive' },
+    bindingId: 'b1', deviceId: 'd1', authEpoch: 1, close: () => undefined,
+    negotiatedCapabilities: ['control/catalog', 'session/settings/get', 'session/settings/update', 'workspace/list', 'workspace/create', 'workspace/rename', 'workspace/remove', 'command/list', 'command/execute', 'skill/list'],
+    capturePublicationGuard: () => () => { if (!authorizeCurrent) throw new BridgeError('auth/binding-revoked'); },
+  };
   if (exclusive) {
     const command = { name: 'compact' };
     const commands = { list: () => [command], find: (_agent, name) => name === command.name ? command : undefined,
@@ -41,12 +42,7 @@ function fixture({ revoked = false, exclusive = false, resolveAgent } = {}) {
         return { agent: { session: {}, status: 'idle' } };
       },
     });
-    bridge.store = { current: { devices: {}, bindings: {} } };
-    bridge.platformPlane = { admission: { recheckConnection: () => ({ admit: authorizeCurrent }) } };
-    Object.assign(connection, { platformMode: true, platformPrincipal: { accountId: 'owner' }, platformAuthorization: { mode: 'exclusive' },
-      negotiatedCapabilities: bridge.platformCapabilities(false), capturePublicationGuard: () => () => {
-        if (!authorizeCurrent) throw new BridgeError('auth/binding-revoked');
-      } });
+    Object.assign(connection, { negotiatedCapabilities: bridge.platformCapabilities(false) });
   }
   const rpc = (method, args) => bridge.handleRequest(connection, { t: 'req', id: 'r1', method, args });
   return { bridge, calls, rpc };
@@ -93,7 +89,7 @@ test('every new write rechecks binding revocation before any host call', async (
   ]) {
     const response = await rpc(method, args);
     assert.equal(response.ok, false);
-    assert.equal(response.error.code, 'auth/binding-revoked');
+    assert.equal(response.error.code, 'auth/role-forbidden');
   }
   assert.deepEqual(calls, []);
 });

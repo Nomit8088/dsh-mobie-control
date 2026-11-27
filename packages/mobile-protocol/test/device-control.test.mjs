@@ -13,7 +13,7 @@ import {
   negotiateDeviceControlCapabilities, negotiateDeviceControlLimits, decodeDeviceControlChunk,
   assertDeviceControlFrameBudget, projectDeviceControlTask,
 } from '../src/device-control.ts';
-import { encodeFrame, parseInboundFrame, makeChallenge } from '../src/frames.ts';
+import { encodeFrame, parseInboundFrame } from '../src/frames.ts';
 import { ERROR_DEFINITIONS, FATAL_CODES } from '../src/errors.ts';
 
 const caps = [CAP_DEVICE_CONTROL_V2];
@@ -78,9 +78,6 @@ test('v2 requires both peers to opt in; legacy capability never implies support'
   assert.deepEqual(negotiateDeviceControlCapabilities(caps, [CAP_DEVICE]), []);
   assert.equal(BRIDGE_CAPABILITIES.includes(CAP_DEVICE_CONTROL_V2), false);
   rejects(() => parseDeviceControlRequest({ t: 'req', id: 'rpc:1', method: 'device/control/open', args: requestExamples['device/control/open'] }, [CAP_DEVICE]), 'protocol/unsupported-capability');
-  const oldChallenge = makeChallenge({ hostId: 'h', hostName: 'name', hostBootId: 'boot', nonce: 'nonce', issuedAt: 1, expiresAt: 2, transport: { kind: 'lan' }, hostProof: { alg: 'Ed25519', sig: 'sig' } });
-  assert.equal(Object.hasOwn(oldChallenge, 'caps'), false);
-  assert.deepEqual(makeChallenge({ ...oldChallenge, caps }).caps, caps);
 });
 
 test('owner and generation fields reject missing, forged, oversized and unsafe identities', () => {

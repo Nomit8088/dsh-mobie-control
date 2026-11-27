@@ -83,9 +83,14 @@ test("host transition and stale-agent errors preserve distinct non-retryable wir
 function rpcFixture(override) {
   const { ctx, calls, host } = fixture(override);
   const bridge = new Bridge(ctx, { dataDir: ".tmp/unused-session-goal" });
-  bridge.store = { current: { devices: { d1: { deviceId: "d1" } }, bindings: { b1: { bindingId: "b1", deviceId: "d1", role: "operator", authEpoch: 1, certificateExpiresAt: Date.now() + 60000 } } } };
-  const connection = { bindingId: "b1", deviceId: "d1", authEpoch: 1, close() {} };
-  return { bridge, calls, host, rpc: (method, args) => bridge.handleRequest(connection, { t: "req", id: "r1", method, args }) };
+  bridge.store = { current: { version: 3 } };
+  let admitted = { admit: true };
+  bridge.platformPlane = { admission: { recheckConnection: () => admitted } };
+  const connection = {
+    platformMode: true, platformPrincipal: { accountId: "acc_1" }, platformAuthorization: { mode: "exclusive" },
+    bindingId: "b1", deviceId: "d1", authEpoch: 1, capturePublicationGuard: () => () => {}, close() {},
+  };
+  return { bridge, calls, host, deny: (code = "auth/role-forbidden") => { admitted = { admit: false, code }; }, rpc: (method, args) => bridge.handleRequest(connection, { t: "req", id: "r1", method, args }) };
 }
 
 test("read and mutation capabilities are independently gated on real local Goal methods", () => {
@@ -111,9 +116,9 @@ test("RPC dispatch validates goal updates before invoking host", async () => {
   assert.equal((await rpc("session/goal/update", { sessionId: "s1", ref, action: { kind: "pause" } })).value.goal.phase, "paused");
 });
 
-test("goal/update rejects a tampered viewer binding before host lookup or mutation", async () => {
-  const { bridge, rpc, calls, host } = rpcFixture();
-  bridge.store.current.bindings.b1.role = "viewer";
+test("goal/update rejects a denied connection before host lookup or mutation", async () => {
+  const { deny, rpc, calls, host } = rpcFixture();
+  deny("auth/role-forbidden");
   let reads = 0;
   host.get = () => { reads += 1; return initial; };
   const result = await rpc("session/goal/update", { sessionId: "s1", ref, action: { kind: "clear" } });

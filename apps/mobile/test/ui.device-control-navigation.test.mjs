@@ -22,7 +22,7 @@ const hooks = registerHooks({
       if (specifier.endsWith('tokens.ts') || specifier === './tokens.ts') return { url: stub + 'tokens', shortCircuit: true };
       if (specifier.endsWith('/icons.tsx')) return { url: stub + 'icons', shortCircuit: true };
       if (specifier.endsWith('/Motion.tsx') || specifier === './Motion.tsx') return { url: stub + 'motion', shortCircuit: true };
-      if (specifier.endsWith('controls.tsx')) return { url: stub + 'controls', shortCircuit: true };
+      if (specifier.endsWith('Controls.tsx')) return { url: stub + 'controls', shortCircuit: true };
       if (specifier.endsWith('ToastHost.tsx')) return { url: stub + 'toast', shortCircuit: true };
       if (specifier.endsWith('useScreenInsets.ts')) return { url: stub + 'insets', shortCircuit: true };
     }
@@ -41,7 +41,7 @@ const hooks = registerHooks({
         tokens: `export const metrics=globalThis.__deviceControlPalette.metrics;export const useCodexColors=()=>globalThis.__deviceControlPalette.colors;export const useCodexFonts=()=>globalThis.__deviceControlPalette.metrics.font;export const useCodexFontScale=()=>1;`,
         icons: `export const ChevronLeftIcon='ChevronLeftIcon',ChevronRightIcon='ChevronRightIcon';`,
         motion: `export const ScalePressable='Pressable';`,
-        controls: `export const NeuSwitch=({accessibilityLabel,...props})=>({type:'Switch',props:{...props,accessibilityLabel}});`,
+        controls: `export const CodexSwitch=({accessibilityLabel,...props})=>({type:'Switch',props:{...props,accessibilityLabel}});`,
         toast: `export const ToastHost=()=>null;`,
         insets: `export const useScreenInsets=()=>({top:24,bottom:12});`,
       };

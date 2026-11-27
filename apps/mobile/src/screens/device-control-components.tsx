@@ -4,7 +4,7 @@ import { useEffect, useRef } from "react";
 import { ChevronRightIcon } from "../ui/codex/icons.tsx";
 import { text } from "../ui/codex/Primitives.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
-import { NeuSwitch } from "../ui/neu/controls.tsx";
+import { CodexSwitch } from "../ui/codex/Controls.tsx";
 
 export function ControlBody({ children, muted = false }: { children: ReactNode; muted?: boolean }) {
   const colors = useCodexColors();
@@ -37,7 +37,7 @@ export function ControlRow({ title, subtitle, value, onPress, disabled = false }
 export function ControlToggle({ label, detail, value, disabled = false, onChange }: { label: string; detail?: string; value: boolean; disabled?: boolean; onChange: (value: boolean) => void }) {
   return <Pressable accessibilityRole="switch" accessibilityLabel={label} accessibilityState={{ checked: value, disabled }} disabled={disabled} onPress={() => onChange(!value)} style={{ minHeight: 56, paddingHorizontal: 16, paddingVertical: 12, flexDirection: "row", alignItems: "center", gap: 16 }}>
     <View style={{ flex: 1, gap: 4 }}><ControlBody>{label}</ControlBody>{detail ? <ControlBody muted>{detail}</ControlBody> : null}</View>
-    <View pointerEvents="none" importantForAccessibility="no-hide-descendants" style={{ minHeight: 44, justifyContent: "center" }}><NeuSwitch value={value} disabled={disabled} onValueChange={onChange} accessibilityLabel={label} /></View>
+    <View pointerEvents="none" importantForAccessibility="no-hide-descendants" style={{ minHeight: 44, justifyContent: "center" }}><CodexSwitch value={value} disabled={disabled} onValueChange={onChange} accessibilityLabel={label} /></View>
   </Pressable>;
 }
 export function ControlSearch({ query, onChange, label }: { query: string; onChange: (value: string) => void; label: string }) {

@@ -100,11 +100,6 @@ import { platformGenerationMatches } from "../contracts/platform-transport.ts";
 import type { PinnedTransport } from "../contracts/transport.ts";
 import { assertBusinessRoute } from "../native/business-route.ts";
 import type { PlatformNotificationRuntime } from "../native/platform-notification-runtime.ts";
-import { readPreviewBytes } from "../preview/derived-reader.ts";
-import { deliverablePreviewAction, resourceRelativePath, viewableDeliverableMode } from "../preview/deliverable-view.ts";
-import { encodeBase64, previewMode, renderByteLimit, resourceMime } from "../preview/model.ts";
-import { downloadDeliverable } from "../preview/reader.ts";
-import { normalizeResourcePath, VIEWER_LIMITS, type ViewerMode, type ViewerResource } from "../preview/viewer/model.ts";
 import { businessRecord, PlatformBusinessRpcError, type PlatformBusinessRpcView } from "../protocol/platform-client.ts";
 import { createPlatformNasClient, type PlatformNasStatus } from "../protocol/platform-nas.ts";
 import { PlatformConnections, type PlatformConnection, type PlatformConnectionSubject } from "../transport/platform-connections.ts";
@@ -113,447 +108,72 @@ import type { PlatformRecentSessions } from "./platform-recent.ts";
 import { applyArchivedFilter, applyArchivedSet } from "../ui/codex/session-organization.ts";
 import { hostAccessDenied, type ComputerAccessCheck } from "./platform-computers.ts";
 import { createPlatformScope, platformFenceMatches, platformScopeKey, platformScopeMatches, type PlatformRuntimeFence, type PlatformScope } from "./platform-scope.ts";
+import {
+  loadDeliverableFiles,
+  previewDeliverableText,
+  readDeliverableFile,
+  readDeliverablePreviewResources,
+  type DeliverableHostContext,
+} from "./platform-business/files.ts";
+import {
+  isAssistantInner,
+  isSessionRecord,
+  isValidPermissionId,
+  isValidPresetId,
+  parseActivity,
+  parseActivityHistory,
+  parseControlCatalog,
+  parseGoal,
+  parseJobOutput,
+  parseNamedRows,
+  parsePending,
+  parsePluginInvoke,
+  parsePluginViews,
+  parseSchedules,
+  parseSessionControl,
+  projectionEnvelope,
+  queueAction,
+  scheduleCas,
+  sendContent,
+  sessionSummary,
+  validateBinding,
+} from "./platform-business/parsers.ts";
+import {
+  CHAT_PUBLISH_DELAY_MS,
+  SESSION_ATTACHMENT_CACHE_MAX_BYTES,
+  SESSION_ATTACHMENT_CACHE_MAX_ENTRIES,
+  badFrame,
+  denied,
+  emptySelection,
+  emptyState,
+  lostSession,
+  pendingKey,
+  unavailable,
+  visiblePlatformSessions,
+  type ActiveSessionState as Active,
+  type ConnectionNotifications,
+  type PlatformBindingSubject,
+  type PlatformBusinessConnectResult,
+  type PlatformBusinessOptions as Options,
+  type PlatformBusinessSession,
+  type PlatformBusinessState,
+  type PlatformHostOverview,
+  type PlatformWorkspace,
+  type SessionAttachmentData,
+  type VerifiedPlatformBinding,
+} from "./platform-business/types.ts";
+import type { ViewerResource } from "../preview/viewer/model.ts";
 
-export interface PlatformBindingSubject {
-  readonly platformId: string;
-  readonly platformOrigin: string;
-  readonly accountId: string;
-  readonly hostId: string;
-  readonly registrationId: string;
-  readonly deviceId: string;
-  readonly deviceKeyFingerprint: string;
-}
-
-/** Only an independently authenticated provider may construct this descriptor. */
-export type VerifiedPlatformBinding = Readonly<PlatformBusinessBinding>;
-
-export interface PlatformBusinessSession {
-  readonly sessionId: string;
-  readonly title?: string;
-  readonly workspaceId?: string;
-  readonly archived?: boolean;
-  readonly pinned?: boolean;
-  readonly running?: boolean;
-  readonly updatedAt?: number;
-}
-
-export interface SessionAttachmentData {
-  readonly attachmentId: string;
-  readonly mediaType: ImageMediaType;
-  readonly bytes: Uint8Array;
-  readonly width: number;
-  readonly height: number;
-}
-
-const SESSION_ATTACHMENT_CACHE_MAX_ENTRIES = 8;
-const SESSION_ATTACHMENT_CACHE_MAX_BYTES = 12 * 1024 * 1024;
-
-export interface PlatformHostOverview {
-  readonly checkedAt: number;
-  readonly running?: number;
-  readonly pending?: number;
-}
-
-interface PlatformWorkspace {
-  readonly workspaceId: string;
-  readonly title: string;
-  readonly sessionCount: number;
-}
-
-export function visiblePlatformSessions(state: PlatformBusinessState) {
-  const byWorkspace = state.workspaceId === null ? state.sessions : state.sessions?.filter((row) => row.workspaceId === state.workspaceId) ?? null;
-  return byWorkspace === null ? null : applyArchivedFilter(byWorkspace, state.archivedFilter ?? "hide");
-}
-
-export interface PlatformBusinessState {
-  readonly active: (PlatformScope & PlatformRuntimeFence) | null;
-  readonly hostLabel: string | null;
-  readonly onlineReminders: boolean;
-  readonly workspaces: readonly PlatformWorkspace[] | null;
-  readonly workspaceId: string | null;
-  readonly archivedFilter: ArchivedFilter;
-  readonly archivedSessionIds?: readonly string[] | undefined;
-  readonly sessions: readonly PlatformBusinessSession[] | null;
-  readonly sessionId: string | null;
-  readonly history: SessionPage | null;
-  readonly historyStatus: "loading" | "failed" | null;
-  /** Reducer projection for the open subscription. Null when the host has no `session/subscribe`. */
-  readonly chat: ChatViewState | null;
-  readonly following: boolean;
-  readonly mode: AccountContextV2["mode"] | null;
-  readonly canCreate: boolean;
-  readonly canFork: boolean;
-  readonly caps: readonly string[];
-  readonly access: SessionAccessView | null;
-  readonly pending: readonly PendingItem[];
-  readonly recentTurns: readonly HostNotificationEvent[];
-  readonly pendingFocus: Pick<PendingItem, "sessionId" | "kind" | "pendingId"> | null;
-  readonly goal: SessionGoalValue | null;
-  readonly activity: SessionActivityValue | null;
-  readonly commands: readonly HostCommandSummary[] | null;
-  readonly skills: readonly HostSkillSummary[] | null;
-  readonly schedules: readonly ScheduleCatalogEntry[] | null;
-  readonly pluginViews: readonly PluginInteractionView[] | null;
-  readonly files: readonly FileListItem[] | null;
-  readonly filesTruncated: boolean;
-  readonly preview: { name: string; text: string } | null;
-  readonly fileBytes: {
-    name: string;
-    bytes: Uint8Array;
-    mode: "download" | ViewerMode;
-    derived?: boolean;
-    missingFonts?: readonly string[];
-    sourceVersion?: string;
-    target?: DeliverableTarget;
-  } | null;
-  readonly accessLost: boolean;
-}
-
-export type PlatformBusinessConnectResult = { ok: true } | PlatformAccountFailure | (PlatformFailureDiagnostics & {
-  ok: false;
-  error: "binding-unavailable" | "binding-invalid" | "connection-unavailable";
-});
-
-interface Options {
-  account: Pick<PlatformAccountClient, "getSession" | "getAuthorizedSession" | "getScope" | "getDeviceId" | "getDeviceKeyFingerprint" | "currentGeneration" |
-    "getTrust" | "sampleTrustedTime" | "ensureBusinessTime" | "activate" | "acceptScope" | "getBusinessBinding" | "recordConnectionDiagnostic">;
-  platformId: string;
-  platformOrigin: string;
-  crypto: DeviceCrypto;
-  transport: PinnedTransport;
-  notifications?: PlatformNotificationRuntime;
-  verifiedRegistration?: () => { registrationId: string; epoch: number } | null;
-  onPendingReminderClosed?: (hostId: string, eventId: string) => void;
-  allowsReminder?: (hostId: string, kind: "turn-result" | "approval" | "question") => boolean;
-  /** Optional settings bucket for composer drafts and reading anchors. */
-  settings?: KeyValueStore;
-  newSessionSettings?: KeyValueStore;
-  recent?: PlatformRecentSessions;
-  onHostAccessChecked?: (result: ComputerAccessCheck) => void;
-}
-
-interface Active {
-  readonly controller: AbortController;
-  readonly identity: PlatformScope & PlatformRuntimeFence;
-  readonly context: AccountContextV2;
-  readonly rpc: PlatformBusinessRpcView;
-  readonly connection: PlatformConnection;
-  readonly isCurrent: () => boolean;
-  readonly retiredSessions: Set<string>;
-  pendingSync?: Promise<void>;
-  pendingChanges?: Map<string, PendingItem | null>;
-  follow?: { subId: string; sessionId: string; cursor: number };
-  followAttempt?: Promise<void>;
-  followOpening?: { sessionId: string; events: Record<string, unknown>[] };
-}
-
-interface ConnectionNotifications {
-  caps?: readonly string[];
-  sync?: Promise<void>;
-  subscribed: boolean;
-  nativeReady: boolean;
-  cursor?: NotificationCursor;
-  readonly pending: Map<string, PendingNotificationEvent>;
-}
-
-const emptySelection = {
-  sessionId: null, pendingFocus: null, history: null, historyStatus: null, chat: null, following: false, access: null,
-  files: null, filesTruncated: false, preview: null, fileBytes: null, accessLost: false,
-  goal: null, activity: null, commands: null, skills: null, schedules: null, pluginViews: null,
+export { visiblePlatformSessions };
+export type {
+  PlatformBindingSubject,
+  PlatformBusinessConnectResult,
+  PlatformBusinessSession,
+  PlatformBusinessState,
+  PlatformHostOverview,
+  SessionAttachmentData,
+  VerifiedPlatformBinding,
 };
-/** Coalesce live assistant chunks so a burst does not republish the whole tree per frame. */
-const CHAT_PUBLISH_DELAY_MS = 60;
-
-function sendContent(message: string | readonly SendContentPart[]): SendContentPart[] {
-  if (typeof message === "string") {
-    const text = message.trim();
-    if (text.length === 0 || text.length > 4000) throw unavailable();
-    return [{ type: "text", text }];
-  }
-  if (message.length === 0 || message.length > 8) throw unavailable();
-  const content: SendContentPart[] = [];
-  for (const part of message) {
-    if (part?.type === "text") {
-      if (typeof part.text !== "string") throw unavailable();
-      const text = part.text.trim();
-      if (text.length === 0 || text.length > 4000) throw unavailable();
-      content.push({ type: "text", text });
-    } else if ((part?.type === "image" || part?.type === "file") && typeof part.attachmentId === "string"
-      && part.attachmentId.length > 0 && part.attachmentId.length <= 200) {
-      content.push({ type: part.type, attachmentId: part.attachmentId });
-    } else throw unavailable();
-  }
-  return content;
-}
-
-function queueAction(action: QueueItemAction): QueueItemAction {
-  if (action?.kind === "remove" || action?.kind === "steer") return { kind: action.kind };
-  if (action?.kind !== "edit" || !Array.isArray(action.content) || action.content.length === 0 || action.content.length > 8) throw unavailable();
-  const content: { type: "text"; text: string }[] = [];
-  for (const part of action.content) {
-    if (part?.type !== "text" || typeof part.text !== "string") throw unavailable();
-    const text = part.text.trim();
-    if (text.length === 0 || text.length > 4000) throw unavailable();
-    content.push({ type: "text", text });
-  }
-  return { kind: "edit", content };
-}
-
-function projectionEnvelope(result: unknown, asOfSeq: number): Record<string, unknown> {
-  if (result === null) return { kind: "sequenced", asOfSeq, values: {} };
-  if (typeof result !== "object" || result === null || Array.isArray(result)) throw badFrame();
-  const record = result as Record<string, unknown>;
-  if (record.kind === undefined) return record;
-  if ((record.kind === "sequenced" || record.kind === "migration-required")
-    && typeof record.values === "object" && record.values !== null && !Array.isArray(record.values)) return record;
-  throw badFrame();
-}
-
-function sessionSummary(item: Record<string, unknown>): PlatformBusinessSession {
-  if (typeof item.sessionId !== "string" || item.sessionId === "" || item.sessionId.length > 512) throw badFrame();
-  return {
-    sessionId: item.sessionId,
-    ...(typeof item.title === "string" && { title: item.title }),
-    ...(typeof item.workspaceId === "string" && { workspaceId: item.workspaceId }),
-    ...(item.archived === true ? { archived: true } : {}),
-    ...(item.pinned === true ? { pinned: true } : {}),
-    ...(typeof item.running === "boolean" ? { running: item.running } : {}),
-    ...(typeof item.updatedAt === "number" && Number.isFinite(item.updatedAt) && item.updatedAt > 0 ? { updatedAt: item.updatedAt } : {}),
-  };
-}
-
-function parseGoal(value: unknown): SessionGoalValue {
-  const row = businessRecord(value);
-  const goal = row?.goal;
-  if (!row || (goal !== null && !isGoalView(goal))) throw badFrame();
-  return { goal: goal as SessionGoalValue["goal"] };
-}
-
-function isGoalView(value: unknown): boolean {
-  const row = businessRecord(value);
-  return row !== undefined && typeof row.id === "string" && row.id.length > 0 && typeof row.revision === "number"
-    && typeof row.objective === "string" && (row.phase === "active" || row.phase === "paused" || row.phase === "blocked" || row.phase === "complete");
-}
-
-function parseActivity(value: unknown, sessionId: string): SessionActivityValue {
-  const row = businessRecord(value);
-  const support = businessRecord(row?.support);
-  if (!row || row.sessionId !== sessionId || !Array.isArray(row.subagents) || !Array.isArray(row.jobs) || row.truncated !== true && row.truncated !== false
-    || support === undefined) throw badFrame();
-  return row as unknown as SessionActivityValue;
-}
-
-function parseNamedRows<Key extends "commands" | "skills">(value: unknown, key: Key): Key extends "commands" ? HostCommandSummary[] : HostSkillSummary[] {
-  const row = businessRecord(value);
-  const items = row?.[key];
-  if (!Array.isArray(items) || !items.every((item) => {
-    const named = businessRecord(item);
-    return named !== undefined && typeof named.name === "string" && typeof named.description === "string";
-  })) throw badFrame();
-  return items as Key extends "commands" ? HostCommandSummary[] : HostSkillSummary[];
-}
-
-function isModelSelection(value: unknown): value is ModelSelection {
-  const row = businessRecord(value);
-  return typeof row?.provider === "string" && row.provider.length > 0 && typeof row.model === "string" && row.model.length > 0
-    && (row.reasoningEffort === undefined || typeof row.reasoningEffort === "string");
-}
-
-function isControlOption(value: unknown): value is ControlOption {
-  const row = businessRecord(value);
-  return row !== undefined && typeof row.id === "string" && row.id.length > 0 && typeof row.label === "string"
-    && (row.description === undefined || typeof row.description === "string");
-}
-
-function isValidPresetId(value: unknown): value is string {
-  return typeof value === "string" && value.length > 0 && value.length <= 256 && value.trim() === value && !/[\u0000-\u001f\u007f]/.test(value);
-}
-
-function isValidPermissionId(value: unknown): value is string {
-  return typeof value === "string" && value !== "custom" && /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(value);
-}
-
-function parseControlCatalog(value: unknown): ControlCatalog {
-  const row = businessRecord(value);
-  if (!row || !Array.isArray(row.models) || !row.models.every((item) => {
-    const option = businessRecord(item);
-    return option !== undefined && isModelSelection(option) && typeof option.id === "string" && typeof option.label === "string"
-      && (option.reasoningEfforts === undefined || Array.isArray(option.reasoningEfforts) && option.reasoningEfforts.every((effort) => typeof effort === "string"));
-  }) || typeof row.canSelectModel !== "boolean") throw badFrame();
-  if (row.presets !== undefined && (!Array.isArray(row.presets) || !row.presets.every(isControlOption))) throw badFrame();
-  if (row.permissions !== undefined && (!Array.isArray(row.permissions) || !row.permissions.every(isControlOption))) throw badFrame();
-  if (row.canSelectPreset !== undefined && typeof row.canSelectPreset !== "boolean") throw badFrame();
-  if (row.canSelectPermission !== undefined && typeof row.canSelectPermission !== "boolean") throw badFrame();
-  if (row.canManageWorkspaces !== undefined && typeof row.canManageWorkspaces !== "boolean") throw badFrame();
-  return {
-    ...row,
-    models: row.models as ControlCatalog["models"],
-    presets: (row.presets ?? []) as ControlCatalog["presets"],
-    permissions: (row.permissions ?? []) as ControlCatalog["permissions"],
-    canSelectModel: row.canSelectModel,
-    canSelectPreset: row.canSelectPreset ?? false,
-    canSelectPermission: row.canSelectPermission ?? false,
-    canManageWorkspaces: row.canManageWorkspaces ?? false,
-  };
-}
-
-function parseSessionControl(value: unknown, sessionId: string): SessionControlSettings {
-  const row = businessRecord(value);
-  if (!row || row.sessionId !== sessionId || typeof row.blank !== "boolean" || typeof row.running !== "boolean"
-    || (row.model !== undefined && !isModelSelection(row.model))
-    || (row.preset !== undefined && (typeof row.preset !== "string" || row.preset.length === 0))
-    || (row.permission !== undefined && (typeof row.permission !== "string" || row.permission.length === 0))) throw badFrame();
-  return row as unknown as SessionControlSettings;
-}
-
-function parseJobRecord(value: unknown, sessionId: string, jobId: string): SessionJob {
-  const job = businessRecord(value);
-  const output = businessRecord(job?.output);
-  if (!job || job.id !== jobId || job.owner !== sessionId || typeof job.kind !== "string" || typeof job.label !== "string"
-    || !["running", "stopping", "completed", "killed", "failed"].includes(String(job.status))
-    || !Number.isSafeInteger(job.startedAt) || (job.startedAt as number) < 0
-    || (job.finishedAt !== undefined && (!Number.isSafeInteger(job.finishedAt) || (job.finishedAt as number) < 0))
-    || (job.progress !== undefined && typeof job.progress !== "string")
-    || (job.detail !== undefined && typeof job.detail !== "string")
-    || !output || !Number.isSafeInteger(output.total) || (output.total as number) < 0
-    || !Number.isSafeInteger(output.earliest) || (output.earliest as number) < 0) throw badFrame();
-  return job as unknown as SessionJob;
-}
-
-function parseJobOutput(value: unknown, sessionId: string, jobId: string): SessionJobOutputValue {
-  const row = businessRecord(value);
-  if (!row || row.sessionId !== sessionId || !Array.isArray(row.chunks)
-    || !Number.isSafeInteger(row.next) || (row.next as number) < 0
-    || typeof row.lossy !== "boolean" || typeof row.truncated !== "boolean") throw badFrame();
-  const job = parseJobRecord(row.job, sessionId, jobId);
-  const chunks: SessionJobChunk[] = row.chunks.map((entry) => {
-    const chunk = businessRecord(entry);
-    if (!chunk || !Number.isSafeInteger(chunk.at) || (chunk.at as number) < 0 || typeof chunk.text !== "string"
-      || (chunk.channel !== undefined && chunk.channel !== "stdout" && chunk.channel !== "stderr" && chunk.channel !== "log")
-      || (chunk.gapBefore !== undefined && chunk.gapBefore !== true)) throw badFrame();
-    return chunk as unknown as SessionJobChunk;
-  });
-  return { sessionId, job, chunks, next: row.next as number, lossy: row.lossy, truncated: row.truncated };
-}
-
-function parseActivityHistory(value: unknown, sessionId: string, childSessionId: string): SessionActivityHistoryValue {
-  const row = businessRecord(value);
-  if (!row || row.sessionId !== sessionId || row.childSessionId !== childSessionId
-    || !Number.isSafeInteger(row.cursor) || (row.cursor as number) < 0
-    || typeof row.hasMore !== "boolean" || typeof row.truncated !== "boolean"
-    || !Array.isArray(row.records) || !row.records.every(isSessionRecord)) throw badFrame();
-  return {
-    sessionId,
-    childSessionId,
-    cursor: row.cursor as number,
-    records: row.records,
-    hasMore: row.hasMore,
-    truncated: row.truncated,
-  };
-}
-
-function scheduleCas(entry: ScheduleCatalogEntry) {
-  const { sessionId, status, lastDelivery: _last, ...expected } = entry;
-  return { sessionId, id: entry.id, expected, expectedStatus: status };
-}
-
-function parseSchedules(value: unknown): ScheduleCatalogEntry[] {
-  const rows = businessRecord(value)?.schedules;
-  if (!Array.isArray(rows)) throw badFrame();
-  return rows.map((row) => {
-    const record = businessRecord(row);
-    if (record === undefined || typeof record.id !== "string" || typeof record.sessionId !== "string"
-      || typeof record.title !== "string" || (record.status !== "active" && record.status !== "paused" && record.status !== "inactive")) throw badFrame();
-    return row as ScheduleCatalogEntry;
-  });
-}
-
-function parsePluginViews(value: unknown): PluginInteractionView[] {
-  const views = businessRecord(value)?.views;
-  if (!Array.isArray(views)) throw badFrame();
-  return views.map((row) => {
-    const view = businessRecord(row);
-    if (view === undefined || typeof view.viewId !== "string" || typeof view.token !== "string" || typeof view.title !== "string" || !Array.isArray(view.actions)) throw badFrame();
-    return row as PluginInteractionView;
-  });
-}
-
-function parsePluginInvoke(value: unknown): PluginInteractionsInvokeValue {
-  const row = businessRecord(value);
-  if ((row?.status !== "completed" && row?.status !== "unknown") || !Array.isArray(row.effects)) throw badFrame();
-  return { status: row.status, effects: row.effects as PluginInteractionsInvokeValue["effects"] };
-}
-
-function isAssistantInner(value: unknown): value is AssistantInnerFrame {
-  const frame = businessRecord(value);
-  return frame?.type === "start" || frame?.type === "chunk" || frame?.type === "end";
-}
-
-function isSessionRecord(value: unknown): value is SessionRecord {
-  const record = businessRecord(value);
-  const event = businessRecord(record?.event);
-  return record?.type === "event" && typeof event?.type === "string" && Number.isSafeInteger(event.seq) && Number.isSafeInteger(event.time);
-}
-const emptyState: PlatformBusinessState = {
-  ...emptySelection, active: null, hostLabel: null, onlineReminders: false, workspaces: null, workspaceId: null, archivedFilter: "hide", sessions: null, mode: null, canCreate: false, canFork: false, caps: [], pending: [], recentTurns: [],
-};
-const unavailable = () => new PlatformBusinessRpcError("authority/unavailable");
-const lostSession = () => new PlatformBusinessRpcError("resource/not-found");
-const denied = () => new PlatformBusinessRpcError("permission/denied");
-const badFrame = () => new PlatformBusinessRpcError("protocol/bad-frame");
-
-const pendingKey = (item: Pick<PendingItem, "kind" | "pendingId">) => `${item.kind}:${item.pendingId}`;
-
-function isQuestion(value: unknown): value is QuestionItem {
-  const row = businessRecord(value);
-  return !!row && typeof row.id === "string" && row.id.length > 0 && typeof row.question === "string"
-    && [row.detail, row.header].every((text) => text === undefined || typeof text === "string")
-    && [row.multiSelect, row.allowCustom].every((flag) => flag === undefined || typeof flag === "boolean")
-    && (row.options === undefined || (Array.isArray(row.options) && row.options.every((value) => {
-      const option = businessRecord(value);
-      return !!option && typeof option.label === "string" && (option.description === undefined || typeof option.description === "string");
-    })));
-}
-
-function parsePending(value: unknown): PendingItem | null {
-  const row = businessRecord(value);
-  if (!row || typeof row.sessionId !== "string" || !row.sessionId || typeof row.pendingId !== "string" || !row.pendingId
-    || typeof row.agentId !== "string" || typeof row.answerable !== "boolean" || !Number.isSafeInteger(row.createdAt)
-    || (row.expiresAt !== undefined && !Number.isSafeInteger(row.expiresAt))) return null;
-  if (row.kind === "approval" && typeof row.toolName === "string" && [row.callId, row.commandText, row.diffText, row.reason, row.displayReason].every((text) => text === undefined || typeof text === "string")) {
-    return row as unknown as PendingItem;
-  }
-  if (row.kind === "question" && typeof row.callId === "string" && (row.phase === "open" || row.phase === "continued")
-    && (row.answerPath === "waterfall" || row.answerPath === "answer") && Array.isArray(row.questions) && row.questions.length > 0
-    && row.questions.every(isQuestion)) return row as unknown as PendingItem;
-  return null;
-}
-
-function validateBinding(value: VerifiedPlatformBinding, subject: PlatformBindingSubject, now: number): VerifiedPlatformBinding {
-  const keys = ["platformId", "platformOrigin", "accountId", "hostId", "registrationId", "deviceId", "deviceKeyFingerprint"] satisfies (keyof PlatformBindingSubject)[];
-  if (!keys.every((key) => value[key] === subject[key]) || !Number.isSafeInteger(value.expiresAt) || value.expiresAt <= now) {
-    throw unavailable();
-  }
-  createPlatformScope(value);
-  const url = assertBusinessRoute(value.socketUrl, "socket");
-  if (url.pathname !== PLATFORM_BUSINESS_PATH) throw unavailable();
-  const pin = base64Decode(value.tlsSpkiSha256B64);
-  const key = b64urlDecode(value.hostPublicKey);
-  if (pin.length !== 32 || base64Encode(pin) !== value.tlsSpkiSha256B64
-    || key.length !== 32 || b64urlEncode(key) !== value.hostPublicKey
-    || toHex(sha256(key)) !== value.hostKeyFingerprint) throw unavailable();
-  // The id is derived from the subject tuple, not chosen by the producer: a binding re-issued for
-  // another host/account/device cannot keep a previously trusted id.
-  if (value.bindingId !== platformBindingIdFromDigest(toHex(sha256(utf8(platformBindingIdInput(subject)))))) {
-    throw unavailable();
-  }
-  // The platform binding carries the SPKI pin in the standard padded base64 wire form, while the
-  // pinned transport (native PinnedTransport.validatePin) takes base64url without padding. Normalize
-  // once here: passing the wire form through made the native call reject before it dialed, which the
-  // UI could only report as a generic connection failure.
-  return { ...subject, bindingId: value.bindingId, socketUrl: url.href, tlsSpkiSha256B64: b64urlEncode(pin),
-    hostPublicKey: value.hostPublicKey, hostKeyFingerprint: value.hostKeyFingerprint, expiresAt: value.expiresAt };
-}
 
 /** Platform view state belongs to one accepted authority and is discarded on retirement. */
 export class PlatformBusinessStore {
@@ -618,7 +238,11 @@ export class PlatformBusinessStore {
   };
 
   private publish(next: PlatformBusinessState): void {
+    const previousUri = this.state.fileBytes?.tempFileUri;
     this.state = next;
+    if (previousUri && previousUri !== next.fileBytes?.tempFileUri) {
+      this.options.deleteDownloadFile?.(previousUri);
+    }
     for (const listener of this.listeners) listener();
   }
 
@@ -743,9 +367,14 @@ export class PlatformBusinessStore {
       // The device proves its own logged-in account to the center and receives the host enrollment;
       // this is the only producer of a binding the store can trust.
       nextStage("binding");
-      const incoming = await account.getBusinessBinding({
-        hostId: subject.hostId, registrationId: subject.registrationId, signal: controller.signal,
-      });
+      const [incoming, activation] = await Promise.all([
+        account.getBusinessBinding({
+          hostId: subject.hostId, registrationId: subject.registrationId, signal: controller.signal,
+        }),
+        account.activate({
+          hostId: subject.hostId, registrationId: subject.registrationId, signal: controller.signal,
+        }),
+      ]);
       if (!isCurrent()) return failed("stale-generation");
       if (!incoming.ok) return rejected(incoming);
       const bindingTime = account.sampleTrustedTime();
@@ -755,7 +384,6 @@ export class PlatformBusinessStore {
         return rejected({ ok: false, error: "binding-invalid" });
       }
       nextStage("activate");
-      const activation = await account.activate({ hostId: subject.hostId, registrationId: subject.registrationId, signal: controller.signal });
       if (!activation.ok) return rejected(activation);
       nextStage("ws");
       const nonce = b64urlEncode(await options.crypto.randomBytes(32));
@@ -3048,211 +2676,37 @@ export class PlatformBusinessStore {
     if (this.state.preview || this.state.fileBytes) this.publish({ ...this.state, preview: null, fileBytes: null });
   }
 
-  private fileRequest(target: DeliverableTarget) {
-    const active = this.requireSessionRead();
-    const { sessionId } = this.state;
-    if (sessionId === null) throw lostSession();
-    if (!this.state.caps.includes("file")) throw new PlatformBusinessRpcError("protocol/unsupported-capability");
-    const { seq, index } = target;
-    if (!Number.isSafeInteger(seq) || seq < 0 || !Number.isSafeInteger(index) || index < 0) {
-      throw new PlatformBusinessRpcError("request/invalid");
-    }
-    const guard = this.selection(active, sessionId);
-    this.closeFile();
-    const controller = new AbortController();
-    this.currentFile = controller;
-    const isCurrent = () => !controller.signal.aborted && this.currentFile === controller && guard.request.isCurrent();
-    const check = () => { guard.check(); if (!isCurrent()) throw lostSession(); };
-    const args = { sessionId, target: { seq, index } };
-    const request = { sessionId, isCurrent };
-    const settle = async <T>(result: Promise<T>): Promise<T> => {
-      let value: T;
-      try {
-        value = await result;
-      } catch (error) {
-        if (isCurrent() && error instanceof PlatformBusinessRpcError && error.code === "resource/not-found") {
-          this.retireSession(active, sessionId);
-        }
-        throw error;
-      }
-      check();
-      return value;
+  private deliverableHost(): DeliverableHostContext {
+    return {
+      options: this.options,
+      requireSessionRead: () => this.requireSessionRead(),
+      getActive: () => this.active,
+      getState: () => this.state,
+      publish: (next) => this.publish(next),
+      selection: (active, sessionId) => this.selection(active, sessionId),
+      retireSession: (active, sessionId) => this.retireSession(active, sessionId),
+      setCurrentFile: (controller) => { this.currentFile = controller; },
+      getCurrentFile: () => this.currentFile,
+      setResourceAbort: (controller) => { this.resourceAbort = controller; },
+      getResourceAbort: () => this.resourceAbort,
+      closeFile: () => this.closeFile(),
     };
-    const stat = async () => {
-      const value = await settle(active.rpc.request("file/stat", args, request));
-      if (!value || businessRecord(value)?.absent === true) throw new PlatformBusinessRpcError("file/not-found");
-      if (value.inWorkspace !== true) throw new PlatformBusinessRpcError("file/workspace-unverified");
-      if (typeof value.name !== "string" || !value.name || !["text", "binary", "unknown"].includes(value.kind)) throw badFrame();
-      if (typeof value.version !== "string" || !value.version) throw new PlatformBusinessRpcError("file/unavailable");
-      if (value.bytes !== undefined && (!Number.isSafeInteger(value.bytes) || value.bytes < 0)) throw badFrame();
-      if (value.bytes !== undefined && value.bytes > DEFAULT_LIMITS.fileMaxBytes) throw new PlatformBusinessRpcError("file/too-large");
-      return { ...value, version: value.version };
-    };
-    return { active, args, check, request, settle, stat, signal: controller.signal };
   }
 
   async loadFiles(): Promise<void> {
-    const active = this.requireSessionRead();
-    const { sessionId } = this.state;
-    if (sessionId === null) throw lostSession();
-    if (!this.state.caps.includes("file")) throw new PlatformBusinessRpcError("protocol/unsupported-capability");
-    const guard = this.selection(active, sessionId);
-    const result = await guard.settle(active.rpc.request("file/list", { sessionId, maxItems: 30 }, guard.request), true);
-    guard.check();
-    if (result?.sessionId !== sessionId || typeof result.truncated !== "boolean" || !Array.isArray(result.items)
-      || !result.items.every((item) => item && typeof item.name === "string"
-        && Number.isSafeInteger(item.seq) && item.seq >= 0 && Number.isSafeInteger(item.index) && item.index >= 0)) throw badFrame();
-    this.publish({ ...this.state, files: result.items, filesTruncated: result.truncated });
+    return loadDeliverableFiles(this.deliverableHost());
   }
 
   async previewText(target: DeliverableTarget): Promise<void> {
-    const { active, args, check, stat: getStat, request, settle } = this.fileRequest(target);
-    const stat = await getStat();
-    if (stat.kind !== "text") throw new PlatformBusinessRpcError("file/preview-unsupported");
-    if (stat.previewable !== true) throw new PlatformBusinessRpcError("file/preview-too-large");
-    // A bounded, in-memory preview. Never persist host bytes or expose resource URLs to this panel.
-    const length = 8192;
-    const read = await settle(active.rpc.request("file/read", {
-      ...args, offset: 0, length, purpose: "preview", expectedVersion: stat.version,
-    }, request));
-    if (read?.kind !== "text" || read.offset !== 0 || !Number.isSafeInteger(read.length) || read.length < 0 || read.length > length
-      || typeof read.data !== "string" || read.data.length > Math.ceil(length / 3) * 4) throw badFrame();
-    if (read.version !== stat.version) throw new PlatformBusinessRpcError("file/conflict");
-    const bytes = base64Decode(read.data);
-    if (bytes.length !== read.length || base64Encode(bytes) !== read.data) throw badFrame();
-    check();
-    this.publish({ ...this.state, preview: { name: stat.name, text: fromUtf8(bytes) + (read.eof ? "" : "\n…") } });
+    return previewDeliverableText(this.deliverableHost(), target);
   }
 
   async readFile(target: DeliverableTarget, requestedMode: "download" | "pdf" | "view" | "preview" = "preview"): Promise<void> {
-    const { active, args, check, request, settle, stat: getStat, signal } = this.fileRequest(target);
-    const stat = await getStat();
-    if (stat.bytes === undefined) throw new PlatformBusinessRpcError("file/unavailable");
-    const kind = previewMode(stat.name, stat.kind);
-    const mode = requestedMode === "preview" ? deliverablePreviewAction(stat.name, stat.kind, this.state.caps) : requestedMode;
-    const storedMode = mode === "view" ? viewableDeliverableMode(stat.name, stat.kind) : mode;
-    const derived = mode === "pdf" && kind === "office";
-    if (storedMode === null || (mode === "pdf" && kind !== "pdf" && (!derived || !this.state.caps.includes("file/preview")))) {
-      throw new PlatformBusinessRpcError("file/preview-unsupported");
-    }
-    if (mode !== "download" && !derived && stat.bytes > renderByteLimit(kind)) {
-      throw new PlatformBusinessRpcError("file/preview-too-large");
-    }
-    const pdfArgs = { ...args, format: "pdf" as const, expectedSourceVersion: stat.version };
-    const abort = () => {
-      if (this.active !== active || !active.isCurrent() || active.retiredSessions.has(args.sessionId)) return;
-      const operation = derived ? active.rpc.request("file/preview/abort", { ...args, format: "pdf" })
-        : active.rpc.request("file/read/abort", args);
-      void operation.catch(() => {});
-    };
-    signal.addEventListener("abort", abort, { once: true });
-    try {
-      let bytes: Uint8Array;
-      let missingFonts: string[] | undefined;
-      if (derived) {
-        const rendered = await settle(active.rpc.request("file/preview/stat", pdfArgs, request));
-        if (!rendered || typeof rendered.sourceVersion !== "string" || typeof rendered.version !== "string" || !rendered.version
-          || !Number.isSafeInteger(rendered.bytes) || rendered.bytes < 0 || !Array.isArray(rendered.missingFonts)
-          || !rendered.missingFonts.every((font) => typeof font === "string")) throw badFrame();
-        if (rendered.sourceVersion !== stat.version) throw new PlatformBusinessRpcError("file/conflict");
-        const maxBytes = renderByteLimit("pdf");
-        if (rendered.bytes > maxBytes) throw new PlatformBusinessRpcError("file/preview-too-large");
-        bytes = await readPreviewBytes(async (offset, length) => {
-          const value = await settle(active.rpc.request("file/preview/read", { ...pdfArgs, expectedVersion: rendered.version, offset, length }, request));
-          if (!value) throw badFrame();
-          if (value.sourceVersion !== stat.version || value.version !== rendered.version) throw new PlatformBusinessRpcError("file/conflict");
-          return value;
-        }, { ...rendered, maxBytes, chunkBytes: DEFAULT_LIMITS.fileReadChunkBytes, signal });
-        missingFonts = rendered.missingFonts;
-      } else {
-        bytes = new Uint8Array(stat.bytes);
-        const result = await downloadDeliverable({ stat: async () => stat, read: async (window) => {
-          const value = await settle(active.rpc.request("file/read", window, request));
-          if (!value) throw badFrame();
-          if (value.version !== stat.version) throw new PlatformBusinessRpcError("file/conflict");
-          if (value.bytes !== stat.bytes || value.kind !== stat.kind || (value.offset + value.length === stat.bytes && !value.eof)) throw badFrame();
-          return value;
-        } }, { sessionId: args.sessionId, ...args.target }, {
-          purpose: "download", expectedVersion: stat.version, chunkBytes: DEFAULT_LIMITS.fileReadChunkBytes, signal,
-        }, async (chunk, offset) => { check(); bytes.set(chunk, offset); });
-        if (result.received !== stat.bytes) throw badFrame();
-      }
-      check();
-      this.publish({
-        ...this.state,
-        fileBytes: {
-          name: stat.name, mode: storedMode, bytes, ...(missingFonts === undefined ? {} : { missingFonts }),
-          ...(derived ? { derived: true } : {}),
-          ...(mode === "download" ? {} : { sourceVersion: stat.version, target: args.target }),
-        },
-      });
-    } finally {
-      signal.removeEventListener("abort", abort);
-    }
+    return readDeliverableFile(this.deliverableHost(), target, requestedMode);
   }
 
   /** Read viewer-discovered HTML/Markdown dependencies. The caller remounts the document without a native bridge. */
   async readPreviewResources(paths: readonly string[]): Promise<Record<string, ViewerResource>> {
-    const active = this.requireSessionRead();
-    const file = this.state.fileBytes;
-    const sessionId = this.state.sessionId;
-    if (!file?.target || !file.sourceVersion || sessionId === null || (file.mode !== "markdown" && file.mode !== "html")) throw denied();
-    if (!this.state.caps.includes("file/resource") || paths.length > VIEWER_LIMITS.resources) throw denied();
-    const unique: string[] = [];
-    for (const path of paths) {
-      if (normalizeResourcePath(path) !== path) throw denied();
-      if (!unique.includes(path)) unique.push(path);
-    }
-    if (unique.length === 0) return {};
-    const guard = this.selection(active, sessionId);
-    this.resourceAbort?.abort();
-    const controller = new AbortController();
-    this.resourceAbort = controller;
-    const signal = controller.signal;
-    const root = { sessionId, target: file.target };
-    const abort = () => {
-      if (this.active !== active || !active.isCurrent() || active.retiredSessions.has(sessionId)) return;
-      void active.rpc.request("file/resource/abort", root).catch(() => {});
-    };
-    signal.addEventListener("abort", abort, { once: true });
-    try {
-      const resources: Record<string, ViewerResource> = {};
-      let total = file.bytes.byteLength;
-      for (const path of unique) {
-        const request = {
-          sessionId,
-          isCurrent: () => !signal.aborted && this.resourceAbort === controller && guard.request.isCurrent() && this.state.fileBytes === file,
-        };
-        const check = () => { guard.check(); if (!request.isCurrent()) throw lostSession(); };
-        const relativePath = resourceRelativePath(path);
-        const stat: FileResourceStatValue = await active.rpc.request("file/resource/stat", { ...root, relativePath, expectedSourceVersion: file.sourceVersion }, request);
-        check();
-        if (!stat || stat.sourceVersion !== file.sourceVersion || typeof stat.version !== "string" || stat.version.length === 0
-          || !Number.isSafeInteger(stat.bytes) || stat.bytes < 0 || stat.bytes > VIEWER_LIMITS.resourceBytes) throw badFrame();
-        if (total + stat.bytes > VIEWER_LIMITS.totalBytes) throw denied();
-        const bytes = await readPreviewBytes(async (offset, length) => {
-          check();
-          const value = await active.rpc.request("file/resource/read", {
-            ...root, relativePath, expectedSourceVersion: file.sourceVersion, expectedVersion: stat.version, offset, length,
-          }, request);
-          check();
-          return value;
-        }, {
-          bytes: stat.bytes, maxBytes: VIEWER_LIMITS.resourceBytes, version: stat.version, sourceVersion: file.sourceVersion,
-          chunkBytes: DEFAULT_LIMITS.fileReadChunkBytes, signal,
-        });
-        check();
-        total += bytes.byteLength;
-        const mime = resourceMime(path);
-        if (mime === "application/octet-stream") throw denied();
-        resources[path] = { base64: encodeBase64(bytes), mime };
-      }
-      guard.check();
-      if (this.state.fileBytes !== file) throw lostSession();
-      return resources;
-    } finally {
-      signal.removeEventListener("abort", abort);
-      if (this.resourceAbort === controller) this.resourceAbort = null;
-    }
+    return readDeliverablePreviewResources(this.deliverableHost(), paths);
   }
 }

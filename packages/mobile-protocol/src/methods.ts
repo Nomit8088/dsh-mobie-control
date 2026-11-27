@@ -1,5 +1,4 @@
-/** mobile/v2 method args and values (docs/shared/protocol.md §5, §7). */
-import type { AccountContext } from "./account.ts";
+/** Business method args and values (docs/shared/protocol.md §5, §7). */
 import type { SessionAttachmentArgs, SessionAttachmentValue } from "./session-attachment.ts";
 import type { TurnDiffArgs, TurnDiffPatch, TurnDiffPatchArgs, TurnDiffSummary } from "./turn-diff.ts";
 import type { ScheduleMethodArgsMap, ScheduleMethodValueMap } from "./schedules.ts";
@@ -445,7 +444,6 @@ export interface MethodArgsMap extends DeviceControlMethodArgsMap, ScheduleMetho
 }
 
 export type MethodValueMap = DeviceControlMethodValueMap & ScheduleMethodValueMap & PluginInteractionMethodValueMap & {
-  "account/context": AccountContext;
   "session/attachment": SessionAttachmentValue;
   "session/turn-diff/summary": TurnDiffSummary | null;
   "session/turn-diff/patch": TurnDiffPatch | null;

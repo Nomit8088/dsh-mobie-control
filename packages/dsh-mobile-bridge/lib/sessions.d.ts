@@ -1,34 +1,19 @@
 /**
- * DSH session adapter: maps mobile/v2 session methods onto
+ * DSH session adapter: maps mobile/v3 session methods onto
  * ctx.sessionController, owns per-connection follow subscriptions and forwards
  * raw durable events + assistant frames without changing seq/type
  * (docs/shared/protocol.md §5–§6).
  */
 import type { SessionAttachmentControllerLike } from "./session-attachment.ts";
-import { BridgeError, type ArchivedFilter, type OutboundFrame, type RawSessionEvent, type ResFrame, type SessionRecord, type SessionSnapshot, type SessionSummary, type SessionListPageArgs, type SessionListPageValue, type ImageMediaType, type QueueItemAction } from "@dsh-mobile/protocol";
+import { type ArchivedFilter, type OutboundFrame, type RawSessionEvent, type ResFrame, type SessionRecord, type SessionSnapshot, type SessionSummary, type SessionListPageArgs, type SessionListPageValue, type QueueItemAction } from "@dsh-mobile/protocol";
+import { RAW_LIST_TTL_MS, MAX_RAW_LIST_CACHE_ROWS, LIST_SNAPSHOT_TTL_MS, MAX_LIST_SNAPSHOTS, UNGROUPED_CONTAINER_KEY, mapUpstreamError, mapCreateError, hostCreationErrorSessionId, mapSessionSummary, containerKeyFor, effectiveContainerOrder, reorderContainer, projectSessionOrder, type ManualOrderStore, type SearchPage } from "./sessions-organization.ts";
+import { truncateEventLeaves, promptHashMaterial, fitSnapshotToBudget, fitPageToBudget, type DsPromptContentPart } from "./sessions-budget.ts";
+export { RAW_LIST_TTL_MS, MAX_RAW_LIST_CACHE_ROWS, LIST_SNAPSHOT_TTL_MS, MAX_LIST_SNAPSHOTS, UNGROUPED_CONTAINER_KEY, mapUpstreamError, mapCreateError, hostCreationErrorSessionId, mapSessionSummary, containerKeyFor, effectiveContainerOrder, reorderContainer, projectSessionOrder, truncateEventLeaves, promptHashMaterial, fitSnapshotToBudget, fitPageToBudget, type ManualOrderStore, type DsPromptContentPart, };
 export interface MobileSink {
     readonly id: string;
     readonly signal?: AbortSignal;
     send(frame: OutboundFrame): boolean;
 }
-/**
- * One already-resolved prompt content part (protocol §5.10.4). These are the
- * exact shapes handed to `sessionController.prompt`: the bridge resolves
- * `attachmentId` references into DSH image base64 / file receipts first, so the
- * DSH API never sees bridge-internal ids.
- */
-export type DsPromptContentPart = {
-    type: "text";
-    text: string;
-} | {
-    type: "image";
-    mediaType: ImageMediaType;
-    data: string;
-    name?: string;
-} | {
-    type: "file";
-    receiptId: string;
-};
 export interface SessionControllerLike extends SessionAttachmentControllerLike {
     list(request: unknown, signal: AbortSignal): Promise<{
         items: readonly Record<string, unknown>[];
@@ -189,188 +174,6 @@ export interface SessionListScope {
     canRead(sessionId: string): boolean;
     authorize(): void;
     connectionId?: string;
-}
-/**
- * How long one upstream session scan may be reused.
- *
- * The dominant cost of a `session/list/page` root request on a real host is the
- * upstream full scan, not the page itself. Measured on the host this was fixed
- * against: 1076 session logs totalling 967.8 MB of `session.v3.jsonl.zstd`
- * across 32 workspaces, where one full scan has a floor of roughly 2.8 s —
- * ~783 ms just to enumerate the session directories before a single file is
- * read, plus ~1985 ms to read a 4 KB header from each log even on a warm
- * cache. That floor is why 1000 ms was the wrong lifetime: a 1 s cache can
- * never bridge a 2.8 s scan, so every workspace switch paid the whole scan
- * again and read as a multi-second stall.
- *
- * The upstream controller returns ALL sessions ordered by activity and cannot
- * filter by workspace, so `workspace/list` counts and every workspace's first
- * page are all derived from this one scan. Any lifetime must stay well under
- * the scan's own cost for the cache to pay for itself, and 30 s comfortably
- * covers a user clicking between workspaces several times.
- *
- * The tradeoff of the longer window: changes made OUTSIDE the bridge (another
- * client, a terminal, a turn finishing on the desktop) can be up to this stale.
- * Changes made THROUGH the bridge are never stale, because every mutating method
- * calls `invalidateList()`, which retires this cache immediately and bumps
- * `listEpoch` so an in-flight pre-mutation scan cannot resurrect the old rows.
- */
-export declare const RAW_LIST_TTL_MS = 30000;
-/**
- * Count bound on one cached scan.
- *
- * Deliberately a row count, not a byte budget. A byte bound was considered and
- * rejected: measuring the serialized size of ~1000 summary rows on every cache
- * fill would add work to the exact hot path this cache exists to avoid, and the
- * realistic failure shape here is "very many small session directories", which a
- * count already captures. The cap is not a truncation — an over-cap scan is
- * still returned in full, it is simply not cached, so a pathological host falls
- * back to per-call scans instead of pinning an arbitrarily large array for the
- * whole TTL.
- *
- * Concretely: a host with more than 20k sessions degrades to UNCACHED — still
- * correct and complete, just slower (every read rescans). Results are never
- * truncated or dropped by this bound. The measured host has ~1076, i.e. 20x
- * headroom.
- */
-export declare const MAX_RAW_LIST_CACHE_ROWS = 20000;
-/**
- * Lifetime of one list snapshot — the immutable `items` a cursor pages through.
- *
- * This outlives {@link RAW_LIST_TTL_MS} on purpose and stays correct: the
- * snapshot owns a private copy of the rows, so paging never re-reads the scan
- * cache, and `snapshot.epoch` retires it the moment `invalidateList()` bumps
- * `listEpoch`, so a mutation can never be paged past. The window only bounds how
- * long a user may keep scrolling a list they already opened.
- */
-export declare const LIST_SNAPSHOT_TTL_MS = 60000;
-/**
- * How many list snapshots to retain.
- *
- * Each distinct (archived, workspaceId, query) triple gets its own snapshot, so
- * a user who opens a workspace, pages it, switches to another and comes back
- * needs one live snapshot per scope touched. The cap must therefore exceed the
- * number of workspaces a user plausibly pages through in one run of clicking —
- * this host has ~32 — or scrolling one workspace evicts another workspace's live
- * cursor and the phone gets a spurious "list changed, reload" restart. Eviction
- * stays FIFO.
- */
-export declare const MAX_LIST_SNAPSHOTS = 32;
-export declare function mapUpstreamError(error: unknown): BridgeError;
-/**
- * Create-specific mapping: the Workspace verbs a create can fail through must
- * stay distinguishable on the phone (protocol §5.9.3), because each one needs a
- * different user action — refresh workspaces, fix host config, or nothing.
- */
-export declare function mapCreateError(error: unknown): BridgeError;
-/** Internal candidate for reconciliation. A Host failure is never completion evidence. */
-export declare function hostCreationErrorSessionId(error: unknown): string | null;
-/**
- * Map one host SessionSummary row to the mobile/v2 projection. Only the title
- * is kept from the official projection block: the full projection hints make a
- * 70-session list exceed the 1 MiB bridge->mobile frame budget.
- */
-export declare function mapSessionSummary(row: Record<string, unknown>, workspaceId?: string): SessionSummary;
-/**
- * Container key for sessions the workspace registry does not account
- * (docs/shared/protocol.md §5.8.4). These render under "Ungrouped"; they have no
- * workspaceId, yet they still get a bridge-owned manual order of their own, so
- * the sentinel is a first-class container id on the wire.
- */
-export declare const UNGROUPED_CONTAINER_KEY = "__ungrouped__";
-/**
- * Read/write port for the bridge-owned manual session order (protocol §5.8.4).
- * bridge.ts implements it over `BridgeStore.manualOrders`, which keeps the
- * ordering logic below free of storage concerns and directly unit-testable.
- */
-export interface ManualOrderStore {
-    get(key: string): readonly string[] | undefined;
-    set(key: string, sessionIds: readonly string[], authorize?: () => void): Promise<void>;
-}
-/** The one container a session belongs to: its Workspace, or the ungrouped sentinel. */
-export declare function containerKeyFor(workspaceId: string | undefined): string;
-/**
- * Effective display order of one container (protocol §5.8.4):
- *
- *   [...members the saved order does not know (upstream relative order), ...saved members still present]
- *
- * A session created after the user last dragged has no saved slot, so it
- * surfaces first instead of being buried under an order that predates it. Ids
- * that left the container are dropped, which is also what keeps a stale store
- * from resurrecting a deleted session. The result holds exactly the same id
- * multiset as `members`, so the caller can map it back onto the slots the
- * container already occupies.
- */
-export declare function effectiveContainerOrder(members: readonly string[], saved: readonly string[] | undefined): string[];
-/**
- * DOM-insertBefore-like move inside one container. `beforeSessionId` absent means
- * "move to the end"; an anchor equal to the moved session is a no-op rather than
- * an accidental move to the end.
- */
-export declare function reorderContainer(members: readonly string[], sessionId: string, beforeSessionId: string | undefined): string[];
-/**
- * `session/list` order projection (protocol §5.8.2):
- *
- *  1. pinned sessions first, in `pinnedSessionIds` order (most recently pinned first);
- *  2. every other session keeps its upstream position — the bridge never re-sorts
- *     the host list, because DSH orders sessions by `updatedAt` and a
- *     registry-order projection would flip the phone to "oldest created first";
- *  3. a saved manual order permutes the members of its own container *within the
- *     slots that container already occupies*, so containers without a saved order
- *     — and hosts that never dragged anything — come out in upstream order.
- */
-export declare function projectSessionOrder(items: readonly SessionSummary[], pinnedSessionIds: readonly string[] | undefined, savedOrders?: Record<string, readonly string[]> | undefined): SessionSummary[];
-/** Recursively cap long string leaves so one event frame stays under the wire limit. */
-export declare function truncateEventLeaves(event: RawSessionEvent, maxString?: number): {
-    event: RawSessionEvent;
-    truncated: boolean;
-};
-/**
- * Default payload-free hash material for `session/send` idempotency. Attachment
- * image parts are reduced to metadata: hashing a 20 MiB base64 string on every
- * retry would burn CPU and is unnecessary — the same attachment always yields
- * the same media type/name/length.
- */
-export declare function promptHashMaterial(content: readonly DsPromptContentPart[]): unknown;
-/**
- * Shrink a subscribe snapshot until its `res` frame fits `budget` bytes.
- *
- * The window DSH hands back is budgeted in *messages* (`maxMessages`), but one
- * message drags along every `turn/start`, `step/*`, `tool/call`, `tool/result`
- * and `request/header` event of its turn, so a 50-message window routinely
- * reaches several megabytes. A frame over `maxFrameBytes` is not deliverable at
- * all — the transport aborts the whole connection (`4006`) — so the bridge must
- * degrade the *window* instead of shipping an unsendable frame.
- *
- * Degradation order, most to least valuable:
- *
- *  1. clip long leaves (§6.2) — every record survives, only oversized leaves
- *     lose their tail, and each clipped record reports `truncated`/`originalBytes`;
- *  2. drop the OLDEST records wholesale and set `hasMore: true`, which is the
- *     signal the phone already uses to page backwards through `session/history`.
- *     Recent fidelity beats window depth: a deep window of gutted messages is
- *     worse than a short window of intact ones;
- *  3. only if the newest record alone still does not fit, clip its leaves hard;
- *  4. if even a structure-only record cannot fit, return an empty window with
- *     `hasMore: true` rather than a frame that would kill the connection.
- *
- * `cursor` is never touched: the tail must stay contiguous from `cursor+1`, and
- * the erased prefix is recoverable by paging. Structural fields (`type`, `seq`,
- * `time`, `surfaceOp`, `sourceEventSeqs`) are preserved per §6.2.
- */
-export declare function fitSnapshotToBudget(subId: string, snapshot: SessionSnapshot, budget: number, log?: (level: string, message: string) => void): SessionSnapshot;
-/**
- * Fit a `session/history` page under the frame budget.
- *
- * Paging walks backwards from `beforeSeq`. Keep the newest contiguous suffix
- * adjacent to that boundary: the phone uses the minimum returned seq as its next
- * `beforeSeq`, so dropping the newer end would permanently skip those records.
- */
-export declare function fitPageToBudget(records: SessionRecord[], budget: number): SessionRecord[];
-interface SearchPage {
-    items: SessionSummary[];
-    hasMore: boolean;
-    nextCursor?: string;
 }
 export declare class SessionService {
     private readonly controller;

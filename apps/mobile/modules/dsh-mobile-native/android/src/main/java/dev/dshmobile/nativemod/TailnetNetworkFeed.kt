@@ -10,7 +10,10 @@ import org.json.JSONObject
 import java.net.NetworkInterface
 
 /** Process-owned Android facts for Go netmon. No VPN, binding, or socket protection. */
-internal class TailnetNetworkFeed(context: Context) : AutoCloseable {
+internal class TailnetNetworkFeed(
+  context: Context,
+  private val onNetworkChanged: (() -> Unit)? = null,
+) : AutoCloseable {
   private val connectivity = context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
   private val lock = Any()
   private var lease = 0L
@@ -18,16 +21,23 @@ internal class TailnetNetworkFeed(context: Context) : AutoCloseable {
   private var registered = false
   private var lastSnapshot: String? = null
   private val callback = object : ConnectivityManager.NetworkCallback() {
-    override fun onAvailable(network: Network) { refresh(network) }
-    override fun onLinkPropertiesChanged(network: Network, properties: LinkProperties) { refresh(network) }
-    override fun onLost(network: Network) = synchronized(lock) {
-      if (lease != 0L) runCatching {
-        if (connectivity.activeNetwork == network) {
-          publishValueLocked(JSONObject().put("interfaces", JSONArray())
-            .put("defaultInterface", "").put("gateway", "").toString())
-        } else publishLocked()
+    override fun onAvailable(network: Network) {
+      if (refresh(network)) onNetworkChanged?.let { runCatching { it() } }
+    }
+    override fun onLinkPropertiesChanged(network: Network, properties: LinkProperties) {
+      if (refresh(network)) onNetworkChanged?.let { runCatching { it() } }
+    }
+    override fun onLost(network: Network) {
+      val changed = synchronized(lock) {
+        if (lease == 0L) return@synchronized false
+        runCatching {
+          if (connectivity.activeNetwork == network) {
+            publishValueLocked(JSONObject().put("interfaces", JSONArray())
+              .put("defaultInterface", "").put("gateway", "").toString())
+          } else publishLocked()
+        }.getOrDefault(false)
       }
-      Unit
+      if (changed) onNetworkChanged?.let { runCatching { it() } }
     }
   }
 
@@ -61,15 +71,15 @@ internal class TailnetNetworkFeed(context: Context) : AutoCloseable {
     }
   }
 
-  private fun refresh(trigger: Network?) = synchronized(lock) {
-    if (lease == 0L) return@synchronized
+  private fun refresh(trigger: Network?): Boolean = synchronized(lock) {
+    if (lease == 0L) return@synchronized false
     // A delayed old-network callback must not publish its LinkProperties. Query
     // the actual current default instead, preserving VPN/Clash system routing.
-    if (trigger != null && connectivity.activeNetwork != trigger) return@synchronized
-    runCatching { publishLocked() }
+    if (trigger != null && connectivity.activeNetwork != trigger) return@synchronized false
+    runCatching { publishLocked() }.getOrDefault(false)
   }
 
-  private fun publishLocked() {
+  private fun publishLocked(): Boolean {
     val network = connectivity.activeNetwork
     val properties = network?.let { connectivity.getLinkProperties(it) }
     val interfaces = JSONArray()
@@ -103,20 +113,21 @@ internal class TailnetNetworkFeed(context: Context) : AutoCloseable {
     if (properties != null) add(properties)
     // If the default changed during collection, discard rather than publishing
     // an internally inconsistent old interface/default pair.
-    if (connectivity.activeNetwork != network) return
+    if (connectivity.activeNetwork != network) return false
     val defaultName = properties?.interfaceName?.takeIf { it in usedNames } ?: ""
     val gateway = if (defaultName.isEmpty()) "" else properties?.routes
       ?.firstOrNull { it.isDefaultRoute && it.gateway != null && !it.gateway!!.isAnyLocalAddress }
       ?.gateway?.hostAddress?.substringBefore('%') ?: ""
     val value = JSONObject().put("interfaces", interfaces).put("defaultInterface", defaultName)
       .put("gateway", gateway).toString()
-    publishValueLocked(value)
+    return publishValueLocked(value)
   }
 
-  private fun publishValueLocked(value: String) {
-    if (value == lastSnapshot) return
+  private fun publishValueLocked(value: String): Boolean {
+    if (value == lastSnapshot) return false
     Tailnet.updateNetworkJSON(lease, ++revision, value)
     lastSnapshot = value
+    return true
   }
 
   override fun close() = synchronized(ownerLock) {

@@ -39,6 +39,7 @@ import { createDeepSeekAccount } from "./agent/account.ts";
 import { createNativeSkillContext } from "./agent/context.ts";
 import { createSecureStore } from "./storage/secure-store.ts";
 import { createPluginClipboard } from "./plugins/clipboard.ts";
+import { createTempDownloadSink, deleteTempFile } from "./preview/save-to-phone.ts";
 import {
   createNativeCrypto,
   createNativePlatformNotificationBridge,
@@ -219,6 +220,8 @@ export async function createAppDependencies(): Promise<AppDependencies> {
         allowsReminder: (hostId, kind) => platformBackground?.allowsReminder(hostId, kind) ?? false,
         onPendingReminderClosed: (hostId, eventId) => platformPush?.retireEvent(hostId, eventId),
         onHostAccessChecked: result => computers.noteHostAccess(result),
+        createDownloadSink: createTempDownloadSink,
+        deleteDownloadFile: deleteTempFile,
       });
       const business = platformBusiness;
       platformOverlay = new PlatformOverlay(platformClient, tailnet, {

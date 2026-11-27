@@ -1,13 +1,12 @@
 /**
- * mobile/v2 wire frames: server-side constructors, client-side parsers and the
- * exact frame shapes frozen by docs/shared/protocol.md §2–§7.
+ * Business wire frames: server-side constructors, client-side parsers and
+ * shared frame shapes (docs/shared/protocol.md §4–§7).
  */
-import { MAX_INBOUND_FRAME_BYTES, DEFAULT_LIMITS, PROTOCOL_VERSION, type Limits } from "./constants.ts";
+import { MAX_INBOUND_FRAME_BYTES, DEFAULT_LIMITS, type Limits } from "./constants.ts";
 import { BridgeError, type WireError } from "./errors.ts";
 import { utf8 } from "./util.ts";
 import { isDeviceControlMethod, validateDeviceControlArgs, parseDeviceControlEvent, type DeviceControlEventFrame, type DeviceControlRequest } from "./device-control.ts";
 import type { NotificationEventFrame, PendingNotificationFrame } from "./notifications.ts";
-export type TransportKind = "tailnet";
 
 export interface HostInfo {
   hostId: string;
@@ -15,57 +14,6 @@ export interface HostInfo {
   platform: string;
   dshVersion: string;
   bridgeVersion: string;
-}
-
-export interface BindingInfo {
-  bindingId: string;
-  role: "operator";
-  authEpoch: number;
-  certificateExpiresAt: number;
-  authMode: "host-local";
-  authLeaseExpiresAt?: number;
-}
-
-export interface ChallengeFrame {
-  t: "challenge";
-  v: typeof PROTOCOL_VERSION;
-  hostId: string;
-  hostName: string;
-  hostBootId: string;
-  nonce: string;
-  issuedAt: number;
-  expiresAt: number;
-  transport: { kind: TransportKind };
-  hostProof: { alg: "Ed25519"; sig: string };
-  /** Optional extension offer; old peers need not send new hello capabilities. */
-  caps?: string[];
-}
-
-export interface HelloFrame {
-  t: "hello";
-  v: string;
-  nonce: string;
-  hostId: string;
-  deviceId: string;
-  bindingId: string;
-  authEpoch: number;
-  proof: { alg: string; sig: string };
-  app?: { name?: string; version?: string; platform?: string };
-  caps?: string[];
-}
-
-export interface HelloOkFrame {
-  t: "hello_ok";
-  v: typeof PROTOCOL_VERSION;
-  hostBootId: string;
-  generation: number;
-  host: HostInfo;
-  binding: BindingInfo;
-  caps: string[];
-  limits: Limits;
-  time: number;
-  /** Present once the instance owner authorized this exact binding. */
-  accountContext?: import("./account.ts").AccountContext;
 }
 
 export interface PingFrame { t: "ping"; at: number }
@@ -282,10 +230,8 @@ export interface DeviceToolProgressFrame {
   total?: number;
 }
 
-export type InboundFrame = HelloFrame | ReqFrame | PingFrame | ByeFrame | ClientResFrame | DeviceToolResultFrame | DeviceToolProgressFrame | DeviceControlEventFrame;
+export type InboundFrame = ReqFrame | PingFrame | ByeFrame | ClientResFrame | DeviceToolResultFrame | DeviceToolProgressFrame | DeviceControlEventFrame;
 export type OutboundFrame =
-  | ChallengeFrame
-  | HelloOkFrame
   | PongFrame
   | ErrorFrame
   | ByeFrame
@@ -342,26 +288,6 @@ export function parseInboundFrame(text: string, negotiatedCapabilities?: readonl
   const frame = asRecord(decoded, "frame");
   const type = asString(frame.t, "t");
   switch (type) {
-    case "hello": {
-      const proof = asRecord(frame.proof, "proof");
-      const authEpoch = asInt(frame.authEpoch, "authEpoch");
-      if (authEpoch <= 0) throw new BridgeError("protocol/bad-frame", "authEpoch must be positive");
-      const app = frame.app === undefined ? undefined : asRecord(frame.app, "app");
-      const caps = frame.caps === undefined ? undefined : Array.isArray(frame.caps) && frame.caps.every((item) => typeof item === "string") ? (frame.caps as string[]) : undefined;
-      if (frame.caps !== undefined && caps === undefined) throw new BridgeError("protocol/bad-frame", "caps must be a string array");
-      return {
-        t: "hello",
-        v: asString(frame.v, "v"),
-        nonce: asString(frame.nonce, "nonce"),
-        hostId: asString(frame.hostId, "hostId"),
-        deviceId: asString(frame.deviceId, "deviceId"),
-        bindingId: asString(frame.bindingId, "bindingId"),
-        authEpoch,
-        proof: { alg: String(proof.alg), sig: asString(proof.sig, "proof.sig") },
-        ...(app === undefined ? {} : { app: app as HelloFrame["app"] }),
-        ...(caps === undefined ? {} : { caps }),
-      };
-    }
     case "req": {
       const id = asString(frame.id, "id");
       const method = asString(frame.method, "method");
@@ -443,14 +369,6 @@ export function makePong(at: number): PongFrame {
 
 export function makeHeads(): Limits {
   return { ...DEFAULT_LIMITS };
-}
-
-export function makeChallenge(input: Omit<ChallengeFrame, "t" | "v">): ChallengeFrame {
-  return { t: "challenge", v: PROTOCOL_VERSION, ...input };
-}
-
-export function makeHelloOk(input: Omit<HelloOkFrame, "t" | "v">): HelloOkFrame {
-  return { t: "hello_ok", v: PROTOCOL_VERSION, ...input };
 }
 
 export function makeEventFrame(input: Omit<EventFrame, "t">): EventFrame {

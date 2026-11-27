@@ -62,7 +62,7 @@ function findTagEnd(source, start) {
 
 /**
  * Text nodes whose style is a raw inline object but which never set a colour.
- * Style objects built from helpers (`text()`, `textStyle()`) are reported
+ * Style objects built from helpers (`text()`) are reported
  * separately by `tsc` and are not this test's concern.
  */
 function findUncolouredInlineTextStyles() {

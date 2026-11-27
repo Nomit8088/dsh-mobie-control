@@ -1,6 +1,4 @@
-/** Required account context for the exclusive-owner instance authorization model. */
-import { BridgeError } from "./errors.js";
-export const CAP_ACCOUNT_CONTEXT = "account/context/v1";
+/** Shared account action constants and identifier validation. */
 export const ACCOUNT_ACTIONS = Object.freeze([
     "workspace/read",
     "workspace/write",
@@ -13,105 +11,7 @@ export const ACCOUNT_ACTIONS = Object.freeze([
     "file/write",
     "device/use",
 ]);
-const CONTROL_CHARACTERS = /[\u0000-\u001f\u007f-\u009f]/;
-const PROTOTYPE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
-const EXPECTED_KEYS = ["hostId", "bindingId", "deviceId", "accountId", "authEpoch"];
-function invalid() { throw new BridgeError("account/context-invalid"); }
-/** Accept JSON-style own data fields, never inherited values or accessors. */
-function object(value, allowed) {
-    if (value === null || typeof value !== "object" || Array.isArray(value))
-        return invalid();
-    const prototype = Object.getPrototypeOf(value);
-    if (prototype !== Object.prototype && prototype !== null)
-        return invalid();
-    const fields = Object.create(null);
-    for (const key of Reflect.ownKeys(value)) {
-        if (typeof key !== "string" || PROTOTYPE_KEYS.has(key) || allowed && !allowed.includes(key))
-            return invalid();
-        const descriptor = Object.getOwnPropertyDescriptor(value, key);
-        if (!descriptor || !("value" in descriptor))
-            return invalid();
-        fields[key] = descriptor.value;
-    }
-    return fields;
-}
 /** Account IDs encode 16 random bytes as a 22-character base64url identifier. */
 export function isAccountId(value) {
     return typeof value === "string" && /^acc_[A-Za-z0-9_-]{22}$/.test(value);
-}
-function accountId(value) { return isAccountId(value) ? value : invalid(); }
-function identifier(value) {
-    return typeof value === "string" && value.length >= 1 && value.length <= 256 && !CONTROL_CHARACTERS.test(value) ? value : invalid();
-}
-function displayName(value) {
-    if (typeof value !== "string" || CONTROL_CHARACTERS.test(value))
-        return invalid();
-    const trimmed = value.trim();
-    return trimmed.length >= 1 && trimmed.length <= 80 ? trimmed : invalid();
-}
-function positiveInteger(value) {
-    return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : invalid();
-}
-function actions(value) {
-    if (!Array.isArray(value) || value.length !== ACCOUNT_ACTIONS.length)
-        return invalid();
-    const parsed = [];
-    for (const action of value) {
-        if (typeof action !== "string" || !ACCOUNT_ACTIONS.includes(action) || parsed.includes(action))
-            return invalid();
-        parsed.push(action);
-    }
-    return parsed;
-}
-/** Validate the authenticated scope and return a detached whitelist projection. */
-export function parseAccountContext(value, expected) {
-    const item = object(value);
-    if (item.version !== 1 || item.role !== "operator" || item.scope !== "instance")
-        return invalid();
-    const parsed = {
-        version: 1,
-        accountId: accountId(item.accountId),
-        displayName: displayName(item.displayName),
-        ownerAccountId: accountId(item.ownerAccountId),
-        hostId: identifier(item.hostId),
-        bindingId: identifier(item.bindingId),
-        deviceId: identifier(item.deviceId),
-        role: "operator",
-        scope: "instance",
-        policyRevision: positiveInteger(item.policyRevision),
-        authEpoch: positiveInteger(item.authEpoch),
-        actions: actions(item.actions),
-    };
-    if (parsed.ownerAccountId !== parsed.accountId)
-        return invalid();
-    if (expected !== undefined) {
-        const constraints = object(expected, EXPECTED_KEYS);
-        for (const key of EXPECTED_KEYS) {
-            if (Object.hasOwn(constraints, key) && constraints[key] !== parsed[key])
-                return invalid();
-        }
-    }
-    return parsed;
-}
-export function parseAccountOwnerInitializeArgs(value) {
-    const args = object(value, ["hostId", "accountId", "displayName", "confirm"]);
-    if (args.confirm !== true)
-        return invalid();
-    return {
-        hostId: identifier(args.hostId),
-        ...(Object.hasOwn(args, "accountId") ? { accountId: accountId(args.accountId) } : {}),
-        displayName: displayName(args.displayName),
-        confirm: true,
-    };
-}
-export function parseAccountOwner(value) {
-    const item = object(value, ["accountId", "displayName", "policyRevision", "initializedAt"]);
-    if (typeof item.initializedAt !== "number" || !Number.isSafeInteger(item.initializedAt) || item.initializedAt < 0)
-        return invalid();
-    return {
-        accountId: accountId(item.accountId),
-        displayName: displayName(item.displayName),
-        policyRevision: positiveInteger(item.policyRevision),
-        initializedAt: item.initializedAt,
-    };
 }

@@ -1,4 +1,4 @@
-import { nowMs, type Ed25519Identity, type AccountOwner } from "@dsh-mobile/protocol";
+import { nowMs, type Ed25519Identity } from "@dsh-mobile/protocol";
 import type { TlsMaterial } from "./types.ts";
 export declare const STORE_VERSION = 3;
 export interface StoredHost {
@@ -9,59 +9,23 @@ export interface StoredHost {
     createdAt: number;
 }
 export type StoredTls = TlsMaterial;
-export interface StoredDevice {
-    deviceId: string;
-    publicKey: string;
-    name?: string;
-    platform?: string;
-    appVersion?: string;
-    createdAt: number;
-    revokedAt?: number;
-}
-export interface StoredBinding {
-    bindingId: string;
-    deviceId: string;
-    hostId: string;
-    role: "operator";
-    authEpoch: number;
-    certificateExpiresAt: number;
-    authMode: "host-local";
-    /** Assigned by the local instance owner, never by a phone or network identity. */
-    accountId: string;
-    policyRevision: number;
-    createdAt: number;
-    revokedAt?: number;
-}
 export interface StoreData {
     version: typeof STORE_VERSION;
     host: StoredHost;
     tls: StoredTls;
-    /** Absent only in a fresh, closed-to-business instance awaiting local setup. */
-    owner?: AccountOwner;
-    devices: Record<string, StoredDevice>;
-    bindings: Record<string, StoredBinding>;
-    /** Historical enrollment records retained in v3 stores for the owner safety check. */
-    pairings: Record<string, unknown>;
     hostBootCount: number;
     /**
      * Bridge-owned manual session order per container (docs/shared/protocol.md §5.8.4),
-     * keyed by workspaceId or the `__ungrouped__` sentinel, and holding the
-     * complete membership order the user dragged into place.
-     *
-     * DSH's own list is ordered by `updatedAt` and `WorkspaceView.sessionIds`
-     * supplies membership rather than display order, so the phone's drag order has
-     * no host-side home and lives here instead. Absent in stores written before
-     * this feature; readers treat a missing map as "no manual order anywhere".
-     * Authorization generation resets preserve this user-owned data.
+     * keyed by workspaceId or the `__ungrouped__` sentinel.
      */
     manualOrders?: Record<string, string[]>;
-    /**
-     * Device tool grants (protocol §5.12.4), keyed by grant id. The bridge is
-     * the authorization authority: the phone's `device/capabilities` report is
-     * advisory and cross-checked against this table. Absent in stores written
-     * before the device channel existed — readers treat it as "no grants".
-     */
+    /** Device tool grants (protocol §5.12.4), keyed by grant id. */
     deviceGrants?: Record<string, StoredDeviceGrant>;
+    /** Legacy fields tolerated when reading existing host bridge-state.json files. */
+    owner?: unknown;
+    devices?: Record<string, unknown>;
+    bindings?: Record<string, unknown>;
+    pairings?: Record<string, unknown>;
 }
 /** One user-issued device scope authorization (bridge-side truth). */
 export interface StoredDeviceGrant {

@@ -9,7 +9,7 @@
  *  - TLS peer SPKI pin mismatch aborts before any frame/identity byte is written;
  *  - the Ed25519 private key never crosses into JS; only signatures/public keys do.
  */
-import { assertBusinessRoute } from "./business-route.ts";
+import { assertBusinessRoute, assertTailnetRequestUrl } from "./business-route.ts";
 import { PermissionsAndroid, Platform } from "react-native";
 import type { DeviceCrypto, DeviceIdentity } from "../contracts/crypto.ts";
 import type { KeyValueStore } from "../contracts/storage.ts";
@@ -219,7 +219,7 @@ export function createNativeTransport(): PinnedTransport {
       expectedSpkiB64: string,
       options?: PinnedRequestOptions
     ): Promise<PinnedHttpResponse> {
-      assertBusinessRoute(url, "request");
+      assertTailnetRequestUrl(url);
       const signal = options?.signal;
       if (signal?.aborted) throw requestAborted();
       const requestId = nextRequestId++;

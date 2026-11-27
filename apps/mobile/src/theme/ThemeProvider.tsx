@@ -12,12 +12,10 @@ import { AccessibilityInfo, useColorScheme } from "react-native";
 import { getNativeModule } from "../../modules/dsh-mobile-native/index.ts";
 import type { KeyValueStore } from "../contracts/storage.ts";
 import {
-  makeNeuTokens,
   type FontScaleName,
-  type NeuTokens,
   type ResolvedScheme,
   type ThemeMode,
-} from "./neumorphism.ts";
+} from "./types.ts";
 import {
   isValidAvatarDataUri,
   normalizeAssistantName,
@@ -57,7 +55,6 @@ const DEFAULT_SETTINGS: AppearanceSettings = {
 };
 
 export interface ThemeContextValue {
-  tokens: NeuTokens;
   settings: AppearanceSettings;
   assistantAvatarUri: string | null;
   resolvedScheme: ResolvedScheme;
@@ -254,20 +251,10 @@ export function ThemeProvider({ settingsStore, children }: ThemeProviderProps) {
   const resolvedScheme: ResolvedScheme =
     settings.mode === "light" ? "light" : settings.mode === "dark" ? "dark" : systemScheme === "dark" ? "dark" : "light";
 
-  const tokens = useMemo(
-    () =>
-      makeNeuTokens(resolvedScheme, {
-        fontScale: settings.fontScale,
-        simplifiedShadows: settings.simplifiedShadows,
-      }),
-    [resolvedScheme, settings.fontScale, settings.simplifiedShadows],
-  );
-
   const reduceMotion = systemReduceMotion || settings.simplifiedShadows;
 
   const value = useMemo<ThemeContextValue>(
     () => ({
-      tokens,
       settings,
       assistantAvatarUri,
       resolvedScheme,
@@ -286,7 +273,6 @@ export function ThemeProvider({ settingsStore, children }: ThemeProviderProps) {
       resetAssistantIdentity,
     }),
     [
-      tokens,
       settings,
       assistantAvatarUri,
       resolvedScheme,

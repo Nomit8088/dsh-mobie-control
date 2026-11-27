@@ -1,22 +1,99 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { generateKeyPairSync, randomBytes, sign } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { MobileConnection, MobileTransport } from "../src/transport.ts";
+import { AuthorityStore } from "../src/platform-authority.ts";
+import { PlatformAdmissionGate } from "../src/platform-admission.ts";
+import { PlatformHandshakeSession } from "../src/platform-handshake.ts";
+import { PlatformTrustStore } from "../src/platform-trust.ts";
+import { sha256Hex, verifyEd25519 } from "../src/platform-http.ts";
 import { SessionService } from "../src/sessions.ts";
 import {
-  authProofContext, b64urlEncode, deriveDeviceId, generateEd25519Identity, signText,
+  PLATFORM_REQUIRED_CAPABILITIES,
+  platformCanonicalJson,
+  platformSigningBytes,
 } from "@dsh-mobile/protocol";
+import { createPlatformBusinessHandshakeClient } from "../../../apps/mobile/src/contracts/platform-handshake.ts";
 
 const MIB = 1024 * 1024;
+const id = (prefix) => `${prefix}${randomBytes(16).toString("base64url")}`;
+const PLATFORM = "plat_hist";
+const ORIGIN = "https://platform.example.com";
+const HOST_ID = `h_${"1".repeat(32)}`;
+const DEVICE_ID = `d_${"2".repeat(32)}`;
+const BINDING_ID = `b_${"3".repeat(32)}`;
+const DAY = 86_400_000;
+
+function keypair() {
+  const pair = generateKeyPairSync("ed25519");
+  const raw = Buffer.from(pair.publicKey.export({ format: "der", type: "spki" }).subarray(-32));
+  return { pair, raw, b64: raw.toString("base64url"), fingerprint: sha256Hex(raw) };
+}
+
+function signEnvelope(unsigned, privateKey) {
+  return { ...unsigned, signature: sign(null, platformSigningBytes(unsigned), privateKey).toString("base64url") };
+}
 
 async function connect(t, onRequest, maxFrameBytes = MIB) {
-  const host = await generateEd25519Identity();
-  const phone = await generateEd25519Identity();
-  const deviceId = await deriveDeviceId(phone.publicKey);
+  const dir = mkdtempSync(join(tmpdir(), "bridge-hist-v3-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const platform = keypair();
+  const host = keypair();
+  const device = keypair();
   const now = Date.now();
+  const accountId = id("acc_");
+  const registrationId = id("reg_");
+  const authEpoch = { account: 1, host: 1, registration: 1, membership: 1, grant: 1 };
+
+  const policy = {
+    schemaVersion: 1, hostId: HOST_ID, policyRevision: 1, mode: "exclusive",
+    hostEpoch: 1, hostStatus: "enabled", hostApproval: "approved", exclusiveOwnerAccountId: accountId,
+    issuedAt: now - 1000, expiresAt: now + 12 * 3600 * 1000,
+    members: [{ accountId, status: "enabled", membershipEpoch: 1 }],
+    phoneGrants: [{ accountId, hostId: HOST_ID, registrationId, deviceId: DEVICE_ID, status: "enabled", grantEpoch: 1 }],
+    subjectEpochs: [{ accountId, hostId: HOST_ID, registrationId, deviceId: DEVICE_ID, authEpoch,
+      accountStatus: "active", registrationStatus: "enabled", registrationApproval: "approved" }],
+    revokedLoginSessions: [],
+  };
+
+  const trust = new PlatformTrustStore({ filePath: join(dir, "trust.json"), origin: ORIGIN, platformId: PLATFORM });
+  trust.load();
+  assert.equal(trust.bootstrap(signEnvelope({
+    schemaVersion: 1, purpose: "keyset", issuer: PLATFORM,
+    audience: { kind: "platform", platformId: PLATFORM }, kid: platform.fingerprint,
+    payload: {
+      schemaVersion: 1, issuer: PLATFORM, version: 1, issuedAt: now - 1000, expiresAt: now + 6 * DAY,
+      keys: [{ kid: platform.fingerprint, algorithm: "Ed25519", publicKey: platform.b64,
+        purposes: ["keyset", "business-lease", "host-policy", "login-revocation", "platform-time"],
+        notBefore: now - 1000, expiresAt: now + 6 * DAY }],
+    },
+  }, platform.pair.privateKey)).ok, true);
+
+  const authority = new AuthorityStore({ filePath: join(dir, "authority.json"), hostId: HOST_ID });
+  authority.load({ freshOk: true });
+  authority.mutate((draft) => { draft.policy = policy; draft.policyRevision = policy.policyRevision; });
+
+  const binding = {
+    bindingId: BINDING_ID, deviceId: DEVICE_ID, devicePublicKey: device.b64,
+    deviceKeyFingerprint: device.fingerprint, certificateExpiresAt: now + 2 * DAY,
+  };
+  const resolveBinding = (value) => (value === BINDING_ID ? binding : undefined);
+  const trustedTime = () => ({ now, lastTrustedNow: now - 1000, trusted: true });
+  const hostSigner = { fingerprint: host.fingerprint, publicKey: host.b64, sign: (m) => new Uint8Array(sign(null, m, host.pair.privateKey)) };
+  const admission = new PlatformAdmissionGate({ authority, hostId: HOST_ID, time: trustedTime, halted: () => false, verified: () => true, resolveBinding });
+  const createSession = () => new PlatformHandshakeSession({
+    hostId: HOST_ID, hostSigner, trust, authority, resolveBinding,
+    time: trustedTime, verify: verifyEd25519, origin: ORIGIN, now: () => now,
+  });
+
   const frames = [], closes = [], listeners = new Map(), waiters = new Map();
   const next = (type) => new Promise((resolve) => waiters.set(type, resolve));
   const socket = {
     readyState: 1,
+    bufferedAmount: 0,
     on(name, handler) { listeners.set(name, handler); return this; },
     send(text, callback) {
       const frame = JSON.parse(text);
@@ -27,32 +104,57 @@ async function connect(t, onRequest, maxFrameBytes = MIB) {
     },
     close(code, reason) { closes.push({ code, reason }); this.readyState = 3; },
   };
-  const caps = [];
   const ready = Promise.withResolvers();
   const transport = new MobileTransport({
-    store: { current: {
-      devices: { [deviceId]: { deviceId, publicKey: b64urlEncode(phone.publicKey), createdAt: now } },
-      bindings: { b: { bindingId: "b", deviceId, hostId: "host", role: "operator", authEpoch: 1,
-        certificateExpiresAt: now + 60000, authMode: "host-local", createdAt: now } },
-    } },
-    hostIdentity: host, hostId: "host", hostName: "test", platform: "win32",
-    dshVersion: "test", bridgeVersion: "test", tls: {}, caps, hostBootId: "boot",
-    bindHost: "100.101.102.103", port: 0,
-    maxFrameBytes,
-  }, { onReady: ready.resolve, onRequest, onClose() {} }, () => {});
-  const challenged = next("challenge");
+    store: { current: { devices: {}, bindings: {} } },
+    hostIdentity: { publicKey: host.raw, privateKey: Buffer.from(host.pair.privateKey.export({ format: "der", type: "pkcs8" })) },
+    hostId: HOST_ID, hostName: "test", platform: "win32",
+    dshVersion: "test", bridgeVersion: "test", tls: {}, caps: [], hostBootId: "boot",
+    bindHost: "100.101.102.103", port: 0, maxFrameBytes,
+    platformRequired: true, isPlatformAvailable: () => true,
+    platformTransport: { origin: ORIGIN, createSession, admission },
+  }, { onPlatformReady: ready.resolve, onRequest, onClose() {} }, () => {});
+
   const connection = new MobileConnection(transport, socket, "127.0.0.1", () => now);
   t.after(() => connection.close(1000, "test"));
-  const challenge = await challenged;
   const receive = (text) => listeners.get("message")(Buffer.from(text), false);
-  const helloOk = next("hello_ok");
-  receive(JSON.stringify({
-    t: "hello", v: "mobile/v2", hostId: "host", deviceId, bindingId: "b", authEpoch: 1,
-    nonce: challenge.nonce, caps,
-    proof: { alg: "Ed25519", sig: await signText(phone.privateKey,
-      authProofContext(challenge.nonce, "host", deviceId, "b", 1)) },
-  }));
-  const hello = await helloOk;
+
+  const client = createPlatformBusinessHandshakeClient({
+    lease: signEnvelope({
+      schemaVersion: 1, purpose: "business-lease", issuer: PLATFORM,
+      audience: { kind: "host", hostId: HOST_ID }, kid: platform.fingerprint,
+      payload: {
+        schemaVersion: 1, accountId, hostId: HOST_ID, registrationId, deviceId: DEVICE_ID,
+        leaseId: id("lease_"), loginSessionId: id("ls_"), deviceKeyFingerprint: device.fingerprint,
+        authEpoch, policyRevision: 1, issuedAt: now, expiresAt: now + DAY, loginAbsoluteExpiresAt: now + 2 * DAY,
+      },
+    }, platform.pair.privateKey),
+    bindingId: BINDING_ID,
+    connectionNonce: randomBytes(32).toString("base64url"),
+    deviceId: DEVICE_ID,
+    deviceKeyFingerprint: device.fingerprint,
+    hostId: HOST_ID,
+    hostKeyFingerprint: host.fingerprint,
+    hostPublicKey: host.b64,
+    platformId: PLATFORM,
+    keyset: () => trust.keyset,
+    origin: ORIGIN,
+    capabilities: PLATFORM_REQUIRED_CAPABILITIES,
+    sign: async (bytes) => sign(null, bytes, device.pair.privateKey).toString("base64url"),
+    verify: verifyEd25519,
+    sha256Hex: (bytes) => sha256Hex(Buffer.from(bytes)),
+    time: () => ({ now: Date.now(), lastTrustedNow: 0, trusted: true }),
+    isCurrent: () => true,
+  });
+
+  const challenged = next("platform/challenge");
+  receive(platformCanonicalJson(client.offer()));
+  const challenge = await challenged;
+  const hello = await client.handleChallenge(challenge);
+  assert.equal(hello.kind, "hello");
+  const accepted = next("platform/accepted");
+  receive(platformCanonicalJson(hello.frame));
+  await accepted;
   await ready.promise;
   return { connection, frames, closes, next, receive };
 }
@@ -67,15 +169,14 @@ for (const maxFrameBytes of [MIB, 64 * 1024]) {
     const h = await connect(t, async (_connection, request) => ({ t: "res", id: request.id, ok: true,
       value: await service.page(request.args) }), maxFrameBytes);
     const response = h.next("res");
-    h.receive(JSON.stringify({ t: "req", id: "c_history", method: "session/history",
+    h.receive(platformCanonicalJson({ t: "req", id: "c_history", method: "session/history",
       args: { sessionId: "s1", throughSeq: 100, beforeSeq: 101 } }));
     const wire = await response;
-    const page = wire;
-    assert.equal(page.ok, true);
-    assert.ok(page.value.records.length > 0);
-    assert.ok(page.value.records.length < records.length);
-    assert.equal(page.value.records.at(-1).event.seq, 100);
-    assert.equal(page.value.hasMore, true);
+    assert.equal(wire.ok, true);
+    assert.ok(wire.value.records.length > 0);
+    assert.ok(wire.value.records.length < records.length);
+    assert.equal(wire.value.records.at(-1).event.seq, 100);
+    assert.equal(wire.value.hasMore, true);
     assert.ok(Buffer.byteLength(JSON.stringify(wire)) <= maxFrameBytes);
     assert.equal(h.connection.state, "ready");
     assert.deepEqual(h.closes, []);

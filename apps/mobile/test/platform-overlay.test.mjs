@@ -260,3 +260,37 @@ test("errored enrolled node recovers via restart and falls back to stop+start wh
     assert.equal(overlay.getSnapshot(), "ready");
   }
 });
+
+test("steady ready polling backs off to 60s foreground and 180s background", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { overlay, phone, calls, running } = fixture(t, { initialNode: undefined });
+  Object.assign(phone, { approval: "approved", overlayStatus: "enrolled", overlayHostname: hostname });
+  void running;
+
+  overlay.setForeground(true);
+  await settle();
+  assert.equal(overlay.getSnapshot(), "ready");
+  const countAtReady = calls.length;
+
+  t.mock.timers.tick(59_999);
+  await settle();
+  assert.equal(calls.length, countAtReady);
+
+  t.mock.timers.tick(1);
+  await settle();
+  assert.equal(calls.length, countAtReady + 1);
+
+  overlay.setBackgroundRetention(true);
+  overlay.setForeground(false);
+  await settle();
+  const countBg = calls.length;
+
+  t.mock.timers.tick(179_999);
+  await settle();
+  assert.equal(calls.length, countBg);
+
+  t.mock.timers.tick(1);
+  await settle();
+  assert.equal(calls.length, countBg + 1);
+  overlay.setBackgroundRetention(false);
+});

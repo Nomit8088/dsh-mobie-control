@@ -7,6 +7,10 @@ export interface PlatformOverlayOptions {
   now?: () => number;
   offlineRestartDelayMs?: number;
   restartCooldownMs?: number;
+  foregroundPollMs?: number;
+  backgroundPollMs?: number;
+  steadyForegroundPollMs?: number;
+  steadyBackgroundPollMs?: number;
   onRegistrationChecked?: (registration: { registrationId: string; epoch: number } | null) => void;
 }
 
@@ -36,6 +40,10 @@ export class PlatformOverlay {
   private readonly now: () => number;
   private readonly offlineRestartDelayMs: number;
   private readonly restartCooldownMs: number;
+  private readonly foregroundPollMs: number;
+  private readonly backgroundPollMs: number;
+  private readonly steadyForegroundPollMs: number;
+  private readonly steadyBackgroundPollMs: number;
   private readonly onRegistrationChecked: PlatformOverlayOptions["onRegistrationChecked"];
 
   constructor(account: PlatformAccountClient, tailnet: TailnetRuntime, options: PlatformOverlayOptions = {}) {
@@ -44,6 +52,10 @@ export class PlatformOverlay {
     this.now = options.now ?? Date.now;
     this.offlineRestartDelayMs = options.offlineRestartDelayMs ?? 15_000;
     this.restartCooldownMs = options.restartCooldownMs ?? 30_000;
+    this.foregroundPollMs = options.foregroundPollMs ?? 5_000;
+    this.backgroundPollMs = options.backgroundPollMs ?? 30_000;
+    this.steadyForegroundPollMs = options.steadyForegroundPollMs ?? 60_000;
+    this.steadyBackgroundPollMs = options.steadyBackgroundPollMs ?? 180_000;
     this.onRegistrationChecked = options.onRegistrationChecked;
   }
 
@@ -64,6 +76,7 @@ export class PlatformOverlay {
     this.foreground = active;
     if (active) this.refresh();
     else if (!this.backgroundRetention) this.pausePolling();
+    else if (!this.active) this.scheduleNext();
   }
 
   setBackgroundRetention(enabled: boolean): void {
@@ -141,10 +154,20 @@ export class PlatformOverlay {
       this.active = undefined;
       if (this.foreground || this.backgroundRetention) {
         this.failures = this.state === "retrying" ? Math.min(5, this.failures + 1) : 0;
-        const delay = this.failures ? Math.min(60_000, 2_000 * 2 ** (this.failures - 1)) : this.foreground ? 5_000 : 30_000;
-        this.timer = setTimeout(() => this.refresh(), this.wake ? 0 : delay);
+        this.scheduleNext(this.wake ? 0 : undefined);
       }
     }
+  }
+
+  private scheduleNext(overrideDelayMs?: number): void {
+    clearTimeout(this.timer);
+    if (!this.foreground && !this.backgroundRetention) return;
+    const steady = this.state === "ready" && this.failures === 0;
+    const baseDelay = this.foreground
+      ? (steady ? this.steadyForegroundPollMs : this.foregroundPollMs)
+      : (steady ? this.steadyBackgroundPollMs : this.backgroundPollMs);
+    const delay = overrideDelayMs ?? (this.failures ? Math.min(60_000, 2_000 * 2 ** (this.failures - 1)) : baseDelay);
+    this.timer = setTimeout(() => this.refresh(), delay);
   }
 
   private retryUnlessAdmissionDenied() {

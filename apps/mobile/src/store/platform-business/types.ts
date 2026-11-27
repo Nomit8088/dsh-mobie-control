@@ -1,0 +1,202 @@
+import type {
+  AccountContextV2,
+  ArchivedFilter,
+  FileListItem,
+  HostCommandSummary,
+  HostNotificationEvent,
+  HostSkillSummary,
+  ImageMediaType,
+  NotificationCursor,
+  PendingItem,
+  PendingNotificationEvent,
+  PlatformBusinessBinding,
+  PluginInteractionView,
+  ScheduleCatalogEntry,
+  SessionAccessView,
+  SessionActivityValue,
+  SessionGoalValue,
+  SessionPage,
+  DeliverableTarget,
+} from "@dsh-mobile/protocol";
+import type { PlatformAccountClient, PlatformAccountFailure } from "../../agent/platform-account.ts";
+import type { ChatViewState } from "../../contracts/chat.ts";
+import type { DeviceCrypto } from "../../contracts/crypto.ts";
+import type { PlatformNotificationDestination } from "../../contracts/notifications.ts";
+import type { PlatformFailureDiagnostics } from "../../contracts/platform-diagnostics.ts";
+import type { KeyValueStore } from "../../contracts/storage.ts";
+import type { PinnedTransport } from "../../contracts/transport.ts";
+import type { PlatformNotificationRuntime } from "../../native/platform-notification-runtime.ts";
+import { PlatformBusinessRpcError, type PlatformBusinessRpcView } from "../../protocol/platform-client.ts";
+import type { DownloadTempSink } from "../../preview/reader.ts";
+import type { ViewerMode } from "../../preview/viewer/model.ts";
+import type { PlatformConnection } from "../../transport/platform-connections.ts";
+import { applyArchivedFilter } from "../../ui/codex/session-organization.ts";
+import type { ComputerAccessCheck } from "../platform-computers.ts";
+import type { PlatformRecentSessions } from "../platform-recent.ts";
+import type { PlatformRuntimeFence, PlatformScope } from "../platform-scope.ts";
+
+export interface PlatformBindingSubject {
+  readonly platformId: string;
+  readonly platformOrigin: string;
+  readonly accountId: string;
+  readonly hostId: string;
+  readonly registrationId: string;
+  readonly deviceId: string;
+  readonly deviceKeyFingerprint: string;
+}
+
+/** Only an independently authenticated provider may construct this descriptor. */
+export type VerifiedPlatformBinding = Readonly<PlatformBusinessBinding>;
+
+export interface PlatformBusinessSession {
+  readonly sessionId: string;
+  readonly title?: string;
+  readonly workspaceId?: string;
+  readonly archived?: boolean;
+  readonly pinned?: boolean;
+  readonly running?: boolean;
+  readonly updatedAt?: number;
+}
+
+export interface SessionAttachmentData {
+  readonly attachmentId: string;
+  readonly mediaType: ImageMediaType;
+  readonly bytes: Uint8Array;
+  readonly width: number;
+  readonly height: number;
+}
+
+export const SESSION_ATTACHMENT_CACHE_MAX_ENTRIES = 8;
+export const SESSION_ATTACHMENT_CACHE_MAX_BYTES = 12 * 1024 * 1024;
+
+export interface PlatformHostOverview {
+  readonly checkedAt: number;
+  readonly running?: number;
+  readonly pending?: number;
+}
+
+export interface PlatformWorkspace {
+  readonly workspaceId: string;
+  readonly title: string;
+  readonly sessionCount: number;
+}
+
+export function visiblePlatformSessions(state: PlatformBusinessState) {
+  const byWorkspace = state.workspaceId === null ? state.sessions : state.sessions?.filter((row) => row.workspaceId === state.workspaceId) ?? null;
+  return byWorkspace === null ? null : applyArchivedFilter(byWorkspace, state.archivedFilter ?? "hide");
+}
+
+export interface PlatformBusinessState {
+  readonly active: (PlatformScope & PlatformRuntimeFence) | null;
+  readonly hostLabel: string | null;
+  readonly onlineReminders: boolean;
+  readonly workspaces: readonly PlatformWorkspace[] | null;
+  readonly workspaceId: string | null;
+  readonly archivedFilter: ArchivedFilter;
+  readonly archivedSessionIds?: readonly string[] | undefined;
+  readonly sessions: readonly PlatformBusinessSession[] | null;
+  readonly sessionId: string | null;
+  readonly history: SessionPage | null;
+  readonly historyStatus: "loading" | "failed" | null;
+  /** Reducer projection for the open subscription. Null when the host has no `session/subscribe`. */
+  readonly chat: ChatViewState | null;
+  readonly following: boolean;
+  readonly mode: AccountContextV2["mode"] | null;
+  readonly canCreate: boolean;
+  readonly canFork: boolean;
+  readonly caps: readonly string[];
+  readonly access: SessionAccessView | null;
+  readonly pending: readonly PendingItem[];
+  readonly recentTurns: readonly HostNotificationEvent[];
+  readonly pendingFocus: Pick<PendingItem, "sessionId" | "kind" | "pendingId"> | null;
+  readonly goal: SessionGoalValue | null;
+  readonly activity: SessionActivityValue | null;
+  readonly commands: readonly HostCommandSummary[] | null;
+  readonly skills: readonly HostSkillSummary[] | null;
+  readonly schedules: readonly ScheduleCatalogEntry[] | null;
+  readonly pluginViews: readonly PluginInteractionView[] | null;
+  readonly files: readonly FileListItem[] | null;
+  readonly filesTruncated: boolean;
+  readonly preview: { name: string; text: string } | null;
+  readonly fileBytes: {
+    name: string;
+    bytes: Uint8Array;
+    byteLength?: number;
+    tempFileUri?: string;
+    mode: "download" | ViewerMode;
+    derived?: boolean;
+    missingFonts?: readonly string[];
+    sourceVersion?: string;
+    target?: DeliverableTarget;
+  } | null;
+  readonly accessLost: boolean;
+}
+
+export type PlatformBusinessConnectResult = { ok: true } | PlatformAccountFailure | (PlatformFailureDiagnostics & {
+  ok: false;
+  error: "binding-unavailable" | "binding-invalid" | "connection-unavailable";
+});
+
+export interface PlatformBusinessOptions {
+  account: Pick<PlatformAccountClient, "getSession" | "getAuthorizedSession" | "getScope" | "getDeviceId" | "getDeviceKeyFingerprint" | "currentGeneration" |
+    "getTrust" | "sampleTrustedTime" | "ensureBusinessTime" | "activate" | "acceptScope" | "getBusinessBinding" | "recordConnectionDiagnostic">;
+  platformId: string;
+  platformOrigin: string;
+  crypto: DeviceCrypto;
+  transport: PinnedTransport;
+  notifications?: PlatformNotificationRuntime;
+  verifiedRegistration?: () => { registrationId: string; epoch: number } | null;
+  onPendingReminderClosed?: (hostId: string, eventId: string) => void;
+  allowsReminder?: (hostId: string, kind: "turn-result" | "approval" | "question") => boolean;
+  /** Optional settings bucket for composer drafts and reading anchors. */
+  settings?: KeyValueStore;
+  newSessionSettings?: KeyValueStore;
+  recent?: PlatformRecentSessions;
+  onHostAccessChecked?: (result: ComputerAccessCheck) => void;
+  createDownloadSink?: (rawName: string) => DownloadTempSink;
+  deleteDownloadFile?: (uri: string | undefined) => void;
+}
+
+export interface ActiveSessionState {
+  readonly controller: AbortController;
+  readonly identity: PlatformScope & PlatformRuntimeFence;
+  readonly context: AccountContextV2;
+  readonly rpc: PlatformBusinessRpcView;
+  readonly connection: PlatformConnection;
+  readonly isCurrent: () => boolean;
+  readonly retiredSessions: Set<string>;
+  pendingSync?: Promise<void>;
+  pendingChanges?: Map<string, PendingItem | null>;
+  follow?: { subId: string; sessionId: string; cursor: number };
+  followAttempt?: Promise<void>;
+  followOpening?: { sessionId: string; events: Record<string, unknown>[] };
+}
+
+export interface ConnectionNotifications {
+  caps?: readonly string[];
+  sync?: Promise<void>;
+  subscribed: boolean;
+  nativeReady: boolean;
+  cursor?: NotificationCursor;
+  readonly pending: Map<string, PendingNotificationEvent>;
+}
+
+export const emptySelection = {
+  sessionId: null, pendingFocus: null, history: null, historyStatus: null, chat: null, following: false, access: null,
+  files: null, filesTruncated: false, preview: null, fileBytes: null, accessLost: false,
+  goal: null, activity: null, commands: null, skills: null, schedules: null, pluginViews: null,
+};
+
+export const emptyState: PlatformBusinessState = {
+  ...emptySelection, active: null, hostLabel: null, onlineReminders: false, workspaces: null, workspaceId: null, archivedFilter: "hide", sessions: null, mode: null, canCreate: false, canFork: false, caps: [], pending: [], recentTurns: [],
+};
+
+/** Coalesce live assistant chunks so a burst does not republish the whole tree per frame. */
+export const CHAT_PUBLISH_DELAY_MS = 60;
+
+export const unavailable = () => new PlatformBusinessRpcError("authority/unavailable");
+export const lostSession = () => new PlatformBusinessRpcError("resource/not-found");
+export const denied = () => new PlatformBusinessRpcError("permission/denied");
+export const badFrame = () => new PlatformBusinessRpcError("protocol/bad-frame");
+
+export const pendingKey = (item: Pick<PendingItem, "kind" | "pendingId">) => `${item.kind}:${item.pendingId}`;

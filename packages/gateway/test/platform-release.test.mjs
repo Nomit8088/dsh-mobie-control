@@ -69,12 +69,12 @@ function registerBridge(target = 'universal', version = '1.2.3') {
 }
 
 function bridgeInput(version = '1.2.3', artifacts = [registerBridge('universal', version)]) {
-  return { product: 'bridge', version, artifacts, compatibility: { protocol: 'mobile/v2', dsh: '>=0.48.0 <1.0.0' },
+  return { product: 'bridge', version, artifacts, compatibility: { protocol: 'mobile/v3', dsh: '>=0.48.0 <1.0.0' },
     upgradeInstructions: 'Install the pinned package from the local administrator tool.' };
 }
 
 function appInput(versionCode = 12, version = '1.2.3') {
-  return { product: 'app', version, versionCode, compatibility: { protocol: 'mobile/v2', capabilities: ['mobile-update'] } };
+  return { product: 'app', version, versionCode, compatibility: { protocol: 'mobile/v3', capabilities: ['mobile-update'] } };
 }
 
 function makeOperation(release, action = 'publish', expectedFeedRevision = 0, operationId = 'operation_fixture') {
@@ -412,7 +412,7 @@ test('draft registration controls references, target identity, product independe
   const bridge = await catalog.validate(second.releaseId, actor, authorize);
   const app = catalog.createDraft(appInput(), actor, authorize);
   assert.equal(app.version, bridge.version);
-  const gatewayInput = { ...bridgeInput(), product: 'gateway', compatibility: { protocol: 'mobile/v2' }, artifacts: [
+  const gatewayInput = { ...bridgeInput(), product: 'gateway', compatibility: { protocol: 'mobile/v3' }, artifacts: [
     { target: 'linux-arm64', kind: 'image', reference: `ghcr.io/nomit8088/dsh-gateway@sha256:${digest('arm')}` },
     { target: 'linux-amd64', kind: 'image', reference: `ghcr.io/nomit8088/dsh-gateway@sha256:${digest('amd')}` },
   ] };

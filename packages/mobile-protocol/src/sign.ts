@@ -1,9 +1,5 @@
-/**
- * Ed25519 identities and the frozen mobile/v2 signing contexts.
- * Signing contexts are defined in docs/shared/protocol.md §3.3.4; every context is a
- * newline-separated UTF-8 string with a fixed version prefix.
- */
-import { b64urlDecode, b64urlEncode, concatBytes, toBufferSource, utf8 } from "./util.ts";
+/** Ed25519 identity generation, signing, and verification primitives. */
+import { b64urlDecode, b64urlEncode, toBufferSource, utf8 } from "./util.ts";
 
 export interface Ed25519Identity {
   /** Raw 32-byte public key. */
@@ -46,24 +42,3 @@ export async function verifyText(publicKeyRaw: Uint8Array, context: string, sign
     return false;
   }
 }
-
-/** §3.3.4 pairing claim: DSHMOBILE-PAIR-CLAIM-V2\n{code}\n{hostId}\n{deviceId} */
-export function pairClaimContext(code: string, hostId: string, deviceId: string): string {
-  return ["DSHMOBILE-PAIR-CLAIM-V2", code, hostId, deviceId].join("\n");
-}
-
-/** §3.3.1 host proof: DSHMOBILE-HOST-PROOF-V2\n{nonce}\n{hostId}\n{transportKind} */
-export function hostProofContext(nonce: string, hostId: string, transportKind: string): string {
-  return ["DSHMOBILE-HOST-PROOF-V2", nonce, hostId, transportKind].join("\n");
-}
-
-/** §3.3.2 device hello proof: DSHMOBILE-AUTH-V2\n{nonce}\n{hostId}\n{deviceId}\n{bindingId}\n{authEpoch} */
-export function authProofContext(nonce: string, hostId: string, deviceId: string, bindingId: string, authEpoch: number): string {
-  return ["DSHMOBILE-AUTH-V2", nonce, hostId, deviceId, bindingId, String(authEpoch)].join("\n");
-}
-
-/** §3.2.1 certificate signature context: DSHMOBILE-CERT-V2\n{canonical body json} */
-export function certificateContext(bodyJson: string): Uint8Array {
-  return concatBytes(utf8("DSHMOBILE-CERT-V2\n"), utf8(bodyJson));
-}
-

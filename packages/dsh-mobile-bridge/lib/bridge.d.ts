@@ -3,6 +3,8 @@ import { type MobileInteractionsService } from "./plugin-interactions.ts";
 import { type SessionControllerLike } from "./sessions.ts";
 import { type BridgeConfig, type HostDescriptor } from "./types.ts";
 import { type PlatformPlaneOptions } from "./platform-plane.ts";
+import { platformBusinessEndpointReport, preExecuteAdapter } from "./bridge-rpc-helpers.ts";
+export { preExecuteAdapter, platformBusinessEndpointReport };
 export interface BridgeContext {
     sessionController: SessionControllerLike;
     userQuestions: {
@@ -47,43 +49,6 @@ export interface BridgeContext {
     /** Cordis owns this service until its disposer or the bridge fiber unloads. */
     provide?(name: "mobileInteractions", value: MobileInteractionsService): () => void;
 }
-/**
- * Adapter between the cordis `tools/pre-execute` waterfall and the device
- * channel's single-argument gate handler.
- *
- * Cordis runs waterfall listeners outermost-first and a listener that does not
- * call `next()` vetoes the rest of the chain; dsh-tools then reads the gate as
- * `gate.kind`, so returning `undefined` is not a pass-through — it is a
- * TypeError. Every tool this bridge does not gate (including tools owned by
- * other plugins) must therefore be delegated with `next()`.
- *
- * Exported so the delegation contract is testable without booting a bridge.
- */
-export declare function preExecuteAdapter(handler: (toolName: string, args: Record<string, unknown>) => {
-    kind: "ask";
-    reason: string;
-    displayReason?: string;
-} | undefined): (exec: unknown, next: () => unknown) => unknown;
-/**
- * Build the late business-endpoint report once `transport.start()` knows the
- * advertised WS URL (`wsUrl`). Returns null when there is nothing to report: no
- * trusted platform plane / verified provider identity, or no advertised business
- * endpoint (the transport advertises `/mobile/v3` only while the platform is
- * business-available, otherwise it returns an empty `wsUrl`). The TLS material
- * keeps the SPKI fingerprint base64url; the gateway stores a standard-base64
- * SHA-256 pin, so it is re-encoded here.
- *
- * Exported so the "skip when there is nothing to report" contract is testable
- * without booting a bridge.
- */
-export declare function platformBusinessEndpointReport(input: {
-    available: boolean;
-    wsUrl: string;
-    spkiFingerprint: string;
-}): {
-    socketUrl: string;
-    tlsSpkiSha256B64: string;
-} | null;
 export declare class Bridge {
     private readonly sessionAttachments;
     private readonly activity;
@@ -223,11 +188,6 @@ export declare class Bridge {
     private requirePending;
     adminDebug(): Record<string, unknown>;
     private adminInfo;
-    private accountAuthority;
-    private adminAccountStatus;
-    private adminInitializeAccount;
-    private adminBindings;
-    private adminRevoke;
     private log;
     /**
      * Print an operator-facing line to the process stdout.
@@ -238,12 +198,5 @@ export declare class Bridge {
      * through `console.log`, the same way `dsh web:` announces its own URL.
      */
     private announce;
-    /**
-     * Serve the legacy device bindings pages from the DSH Web server, so the GUI has
-     * an entry point a user can actually click (see web-pages.ts for why). Both
-     * halves are optional: without a route registry or the browser-session guard
-     * the plugin keeps working through the loopback admin listener alone.
-     */
-    private registerGuiPages;
     stop(): Promise<void>;
 }

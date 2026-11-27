@@ -1,7 +1,7 @@
 /**
- * Tailnet WSS transport for mobile/v3 and existing mobile/v2 bindings,
- * with challenge/hello authentication, per-binding supersede, app-level ping,
- * idle timeout and outbound backpressure (docs/shared/protocol.md §2).
+ * Tailnet WSS transport for mobile/v3 business connections, with canonical-JSON
+ * platform handshake, per-binding supersede, app-level ping, idle timeout, and
+ * outbound backpressure (docs/shared/platform.md & protocol.md).
  */
 import { createServer, type Server } from "node:https";
 import type { AddressInfo } from "node:net";
@@ -23,33 +23,32 @@ import {
   encodeFrame,
   frameByteLength,
   makeBye,
-  makeChallenge,
   makeErrorFrame,
-  makeHelloOk,
   makePong,
   makeResError,
   parseInboundFrame,
-  type BindingInfo,
   type ClientResFrame,
   type DeviceToolProgressFrame,
   type DeviceToolResultFrame,
   type DeviceControlEventFrame,
-  CAP_DEVICE_CONTROL_V2,
-  type HelloFrame,
   type InboundFrame,
   type OutboundFrame,
   type ReqFrame,
   type ResFrame,
   type Ed25519Identity,
   isTailnetHost,
+  type AccountContextV2,
+  type Principal,
+  type PlatformBusinessHandshake,
+  PLATFORM_BUSINESS_PATH,
+  PLATFORM_REQUIRED_CAPABILITIES,
+  parsePlatformCanonicalWire,
+  platformCanonicalJson,
 } from "@dsh-mobile/protocol";
-import { checkConnectionAuthorization, createChallenge, verifyHello, type AuthenticatedDevice, type ChallengeState } from "./auth.ts";
 import type { BridgeStore } from "./store.ts";
 import type { TlsMaterial } from "./types.ts";
-import type { PlatformHandshakeSession, HandshakeStep } from "./platform-handshake.ts";
+import type { PlatformHandshakeSession } from "./platform-handshake.ts";
 import type { PlatformAdmissionGate, PlatformConnectionAuthorization } from "./platform-admission.ts";
-import type { AccountContextV2, Principal, PlatformBusinessHandshake } from "@dsh-mobile/protocol";
-import { PLATFORM_BUSINESS_PATH, PLATFORM_REQUIRED_CAPABILITIES, parsePlatformCanonicalWire, platformCanonicalJson } from "@dsh-mobile/protocol";
 
 /** Optional platform (mobile/v3) business-transport wiring. Absent ⇒ /mobile/v3 404s. */
 export interface PlatformTransportOptions {
@@ -62,7 +61,6 @@ export interface PlatformTransportOptions {
   /** Object-fenced optional capabilities, selected from the active host composition. */
   capabilities?: (context: AccountContextV2) => readonly string[];
 }
-
 
 export interface TransportDeps {
   store: BridgeStore;
@@ -77,26 +75,13 @@ export interface TransportDeps {
   hostBootId: string;
   bindHost: string;
   port: number;
-  /**
-   * Bridge→mobile frame ceiling (`hello_ok.limits.maxFrameBytes`). Defaults to
-   * {@link DEFAULT_LIMITS}. Callers that build payloads (session snapshots,
-   * history pages) must budget against the same value, or a payload that fits
-   * their assumption still aborts the connection here.
-   */
+  /** Bridge→mobile frame ceiling (`limits.maxFrameBytes`). Defaults to {@link DEFAULT_LIMITS}. */
   maxFrameBytes?: number;
   /** Present only when the platform business plane is configured. */
   platformTransport?: PlatformTransportOptions;
-  /**
-   * True when a platform origin/platform id is explicitly configured. In that
-   * mode the legacy mobile/v2 handshake (no platform principal) is refused so it
-   * cannot become a business-access bypass; only mobile/v3 is accepted.
-   */
+  /** True when a platform origin/platform id is configured (503 vs 404 when temporarily unavailable). */
   platformRequired?: boolean;
-  /**
-   * Live availability probe for the platform business plane. When it returns
-   * false, `/mobile/v3` upgrades are refused (fail closed). Defaults to
-   * "platformTransport is wired" when omitted.
-   */
+  /** Live availability probe for the platform business plane. */
   isPlatformAvailable?: () => boolean;
   /** Optional diagnostic reason when `isPlatformAvailable()` returns false. */
   platformUnavailableReason?: () => string;
@@ -106,26 +91,12 @@ export interface TransportDeps {
 
 /** Result of deciding how to route an inbound WebSocket upgrade path. */
 export type TransportUpgrade =
-  | { action: "v2" }
   | { action: "v3" }
   | { action: "reject"; reason: string; status?: 404 | 503 };
 
 /**
- * Pure, side-effect-free upgrade routing. Kept separate from the listener so the
- * fail-closed rules are unit-testable:
- *   - `/mobile/v3` is served only when the platform transport is wired; otherwise
- *     rejected (business plane not configured/failed).
- *   - `/mobile/v2` is rejected whenever the platform plane is explicitly
- *     configured, because that legacy handshake carries no platform principal and
- *     must never grant business access in platform mode.
- *   - every other path is rejected.
- *
- * `rawTarget` is the RAW HTTP request target (`request.url`), matched EXACTLY.
- * We deliberately do NOT run it through `new URL(..., base).pathname`: that
- * normalizes `/mobile/v3?x=1`, `/mobile/v3/`, `/%2e/mobile/v3` or
- * `/foo/../mobile/v3` down to `/mobile/v3` and would smuggle an upgrade past the
- * exact-route decision. Only a byte-exact `/mobile/v3` (or `/mobile/v2`) is a
- * candidate; any query/fragment/normalized variant is rejected.
+ * Pure, side-effect-free upgrade routing. Matches `rawTarget` byte-exactly
+ * (no `new URL` normalization) and accepts only `/mobile/v3` when available.
  */
 export function decideTransportUpgrade(
   rawTarget: string,
@@ -143,19 +114,15 @@ export function decideTransportUpgrade(
       reason: "platform business path unavailable",
     };
   }
-  if (rawTarget === "/mobile/v2") {
-    return platformRequired ? { action: "reject", status: 404, reason: "platform mode requires mobile/v3" } : { action: "v2" };
-  }
   return { action: "reject", status: 404, reason: "unknown path" };
 }
 
 export interface TransportCallbacks {
-  onReady(connection: MobileConnection, auth: AuthenticatedDevice): void;
   onRequest(connection: MobileConnection, frame: ReqFrame): Promise<ResFrame> | ResFrame;
   onClose(connection: MobileConnection, code: number, reason: string): void;
   /** Fired after a mobile/v3 platform handshake fully verifies and admits the principal. */
   onPlatformReady?(connection: MobileConnection, principal: Principal, context: AccountContextV2): void;
-  /** Optional synchronous principal/policy fence, after the local binding check. */
+  /** Optional synchronous principal/policy fence. */
   authorizePublication?(connection: MobileConnection): void;
   /** Last object check in the same turn that writes an RPC response. */
   authorizeResponse?(connection: MobileConnection, request: ReqFrame): void;
@@ -221,16 +188,14 @@ export class MobileConnection {
   bindingId: string | undefined;
   deviceId: string | undefined;
   authEpoch: number | undefined;
-  /** True when this connection is a mobile/v3 platform business connection. */
-  readonly platformMode: boolean;
+  /** Always true for mobile/v3 platform business connections. */
+  readonly platformMode = true as const;
   /** The verified platform principal once the business handshake is accepted. */
   platformPrincipal: Principal | undefined;
   platformContext: AccountContextV2 | undefined;
   /** The full admission authorization (principal + binding + deadlines) captured at accept. */
   platformAuthorization: PlatformConnectionAuthorization | undefined;
   private platformSession: PlatformHandshakeSession | undefined;
-  private challenge: ChallengeState | undefined;
-  private helloInProgress = false;
   private challengeTimer: NodeJS.Timeout | undefined;
   private idleTimer: NodeJS.Timeout | undefined;
   private closedNotified = false;
@@ -250,51 +215,22 @@ export class MobileConnection {
     remoteIp: string,
     now: () => number,
     transportKind: "tailnet" = "tailnet",
-    platform = false
   ) {
     this.transport = transport;
     this.socket = socket;
     this.now = now;
     this.transportKind = transportKind;
-    this.platformMode = platform;
     this.id = "conn_" + Math.random().toString(36).slice(2, 10);
     this.remoteIp = remoteIp;
     this.openedAt = now();
     socket.on("message", (data, isBinary) => void this.handleMessage(data, isBinary));
     socket.on("close", (code, reason) => this.handleSocketClose(code, reason.toString()));
     socket.on("error", (error) => this.transport.log("warn", "mobile connection error: " + error.message));
-    if (platform) {
-      // mobile/v3: the App drives the business handshake with a platform/offer
-      // first; the bridge arms a timeout and waits (it must NOT send a v2
-      // challenge, which would leak an unrelated handshake on this path).
-      this.platformSession = transport.deps.platformTransport?.createSession();
-      this.challengeTimer = setTimeout(() => {
-        if (this.state === "awaiting-hello") this.closeWithError(new BridgeError("auth/challenge-expired"));
-      }, CHALLENGE_TIMEOUT_MS);
-    } else {
-      void this.beginChallenge();
-    }
-  }
-
-  private async beginChallenge(): Promise<void> {
-    const challenge = await createChallenge(this.transport.hostIdentity, this.transport.hostId, this.transportKind, this.now());
-    if (this.state !== "awaiting-hello") return;
-    this.challenge = challenge.state;
+    this.platformSession = transport.deps.platformTransport?.createSession();
     this.challengeTimer = setTimeout(() => {
       if (this.state === "awaiting-hello") this.closeWithError(new BridgeError("auth/challenge-expired"));
     }, CHALLENGE_TIMEOUT_MS);
-    const frame = makeChallenge({
-      hostId: this.transport.hostId,
-      hostName: this.transport.hostName,
-      hostBootId: this.transport.hostBootId,
-      nonce: challenge.state.nonce,
-      issuedAt: challenge.state.issuedAt,
-      expiresAt: challenge.state.expiresAt,
-      transport: { kind: this.transportKind },
-      hostProof: challenge.hostProof,
-      ...(this.transport.deps.caps.some((cap) => cap === CAP_DEVICE_CONTROL_V2) ? { caps: [...this.transport.deps.caps] } : {}),
-    });
-    this.send(frame);
+    this.challengeTimer.unref?.();
   }
 
   private async handleMessage(data: WebSocket.RawData, isBinary: boolean): Promise<void> {
@@ -303,124 +239,20 @@ export class MobileConnection {
       this.closeWithError(new BridgeError("protocol/bad-frame", "binary frames are not supported"));
       return;
     }
-    const text = data.toString();
-    if (this.platformMode) {
-      await this.handlePlatformMessage(text);
-      return;
-    }
-    let frame: InboundFrame;
-    try {
-      frame = parseInboundFrame(text, this.negotiatedCapabilities);
-    } catch (error) {
-      this.closeWithError(error instanceof BridgeError ? error : new BridgeError("protocol/bad-frame"));
-      return;
-    }
-    try {
-      if (frame.t === "hello") {
-        await this.handleHello(frame);
-      } else if (frame.t === "ping") {
-        if (this.state !== "closed") this.send(makePong(frame.at));
-      } else if (frame.t === "bye") {
-        this.close(frame.code, frame.reason ?? "client bye", false);
-      } else if (frame.t === "req") {
-        await this.handleRequest(frame);
-      } else if (frame.t === "res") {
-        if (this.state !== "ready") throw new BridgeError("protocol/bad-frame", "res before hello");
-        this.transport.callbacks.onDeviceRes?.(this, frame);
-      } else if (frame.t === "device/tool/result") {
-        if (this.state !== "ready") throw new BridgeError("protocol/bad-frame", "device result before hello");
-        this.transport.callbacks.onDeviceResult?.(this, frame);
-      } else if (frame.t === "device/control/event") {
-        if (this.state !== "ready") throw new BridgeError("protocol/bad-frame", "control event before hello");
-        this.transport.callbacks.onDeviceControlEvent?.(this, frame);
-      } else if (frame.t === "device/tool/progress") {
-        this.transport.callbacks.onDeviceProgress?.(this, frame);
-      }
-    } catch (error) {
-      if (error instanceof BridgeError) this.closeWithError(error);
-      else this.closeWithError(new BridgeError("internal/bridge-error", error instanceof Error ? error.message : String(error)));
-    }
-  }
-
-  private async handleHello(frame: HelloFrame): Promise<void> {
-    if (this.state !== "awaiting-hello" || this.challenge === undefined || this.helloInProgress) {
-      throw new BridgeError("protocol/bad-frame", "hello already handled");
-    }
-    this.helloInProgress = true;
-    const auth = await verifyHello({
-      data: this.transport.storeData,
-      hello: frame,
-      challenge: this.challenge,
-      hostId: this.transport.hostId,
-      caps: this.transport.deps.caps,
-      now: this.now(),
-    });
-    // Signature verification yields: disconnect/revocation can win meanwhile.
-    if (this.state !== "awaiting-hello") return;
-    const currentAuth = checkConnectionAuthorization(this.transport.storeData, auth.binding.bindingId, frame.authEpoch, this.now());
-    if (!currentAuth.ok) throw new BridgeError(currentAuth.code);
-    if (this.now() >= currentAuth.binding.certificateExpiresAt) throw new BridgeError("auth/certificate-expired");
-    this.transport.checkReadyCapacity(auth.binding.bindingId);
-    this.state = "ready";
-    this.negotiatedCapabilities = this.transport.deps.caps.filter((cap) => cap !== CAP_DEVICE_CONTROL_V2 || frame.caps?.includes(cap) === true);
-    this.bindingId = auth.binding.bindingId;
-    this.deviceId = auth.device.deviceId;
-    this.authEpoch = auth.binding.authEpoch;
-    if (this.challengeTimer !== undefined) clearTimeout(this.challengeTimer);
-    this.challengeTimer = undefined;
-    this.generation = this.transport.nextGeneration();
-    this.publicationScope = {
-      generation: this.generation,
-      bindingId: this.bindingId,
-      deviceId: this.deviceId,
-      authEpoch: this.authEpoch,
-    };
-    // Supersede any older live connection for the same binding.
-    this.transport.supersede(auth.binding.bindingId, this);
-    const binding: BindingInfo = {
-      bindingId: auth.binding.bindingId,
-      role: "operator",
-      authEpoch: auth.binding.authEpoch,
-      certificateExpiresAt: auth.certificateExpiresAt,
-      authMode: "host-local",
-    };
-    const helloSent = this.send(
-      makeHelloOk({
-        hostBootId: this.transport.hostBootId,
-        generation: this.generation,
-        host: this.transport.hostDescriptor,
-        binding,
-        caps: [...this.negotiatedCapabilities],
-        // Advertise the ceiling actually enforced by send(), so the phone can
-        // budget its own payloads against the same number.
-        limits: { ...DEFAULT_LIMITS, maxFrameBytes: this.transport.maxFrameBytes },
-        time: this.now(),
-        ...(auth.accountContext === undefined ? {} : { accountContext: auth.accountContext }),
-      }),
-    );
-    if (!helloSent || this.state !== "ready") return;
-    this.transport.callbacks.onReady(this, auth);
+    await this.handlePlatformMessage(data.toString());
   }
 
   private sendPlatformFrame(frame: PlatformBusinessHandshake): boolean {
-    // The platform handshake is a canonical-JSON wire in BOTH directions: the
-    // consumer parses it with the same strict decoder this connection applies to
-    // inbound frames (C-01), so every byte the bridge signs/proves must be
-    // reproducible canonical JSON — never a JSON.stringify key order.
     return this.sendText(platformCanonicalJson(frame));
   }
 
   private async handlePlatformMessage(text: string): Promise<void> {
-    let raw: unknown;
-    // Strict canonical decode (C-01): rejects duplicate members, non-canonical
-    // number/key ordering and a BOM/prefix that a plain JSON.parse would accept at
-    // the handshake trust boundary.
     const parsed = parsePlatformCanonicalWire(Buffer.from(text, "utf8"));
     if (!parsed.ok) {
       this.closeWithError(new BridgeError("protocol/bad-frame", "platform frame is not canonical JSON"));
       return;
     }
-    raw = parsed.value;
+    const raw = parsed.value;
     try {
       if (this.state === "awaiting-hello") {
         const session = this.platformSession;
@@ -464,10 +296,8 @@ export class MobileConnection {
         this.closeWithError(new BridgeError("protocol/bad-frame", "expected platform/offer"));
         return;
       }
-      // Ready: reuse the existing request/response envelope for business calls;
-      // the admission gate is applied in the dispatcher using platformPrincipal.
       if (this.state !== "ready") return;
-      if (this.platformMode && this.platformPrincipal === undefined) {
+      if (this.platformPrincipal === undefined) {
         this.closeWithError(new BridgeError("protocol/not-authenticated", "platform principal missing"));
         return;
       }
@@ -481,6 +311,10 @@ export class MobileConnection {
       if (frame.t === "ping") this.send(makePong(frame.at));
       else if (frame.t === "bye") this.close(frame.code, frame.reason ?? "client bye", false);
       else if (frame.t === "req") await this.handleRequest(frame);
+      else if (frame.t === "res") this.transport.callbacks.onDeviceRes?.(this, frame);
+      else if (frame.t === "device/tool/result") this.transport.callbacks.onDeviceResult?.(this, frame);
+      else if (frame.t === "device/control/event") this.transport.callbacks.onDeviceControlEvent?.(this, frame);
+      else if (frame.t === "device/tool/progress") this.transport.callbacks.onDeviceProgress?.(this, frame);
       else this.closeWithError(new BridgeError("protocol/bad-frame", "unsupported platform frame"));
     } catch (error) {
       if (error instanceof BridgeError) this.closeWithError(error);
@@ -488,30 +322,18 @@ export class MobileConnection {
     }
   }
 
-  /**
-   * Promote a verified platform handshake to a ready business connection.
-   * Returns false (and leaves the connection un-ready) when the local durable
-   * binding is missing, revoked, or does not belong to the same device — the
-   * caller must then reject, never accept.
-   */
+  /** Promote a verified platform handshake to a ready business connection. */
   private acceptPlatform(principal: Principal, context: AccountContextV2, authorization: PlatformConnectionAuthorization): boolean {
     if (this.state !== "awaiting-hello") return false;
-    // v3 never consults the legacy pairing store (`storeData.devices`/`bindings`):
-    // the principal was already derived from the verified platform binding
-    // provider inside the handshake session. Authorization is the live admission
-    // gate — absent a gate (business plane unwired) we fail closed. The accept
-    // re-validates the FULL authorization (current binding + certificate + lease +
-    // login-absolute deadlines), not just the principal (C-01).
     const gate = this.transport.deps.platformTransport?.admission;
     if (gate === undefined) return false;
     const decision = gate.recheckConnection(authorization);
     if (!decision.admit) return false;
+    this.transport.checkReadyCapacity(principal.bindingId);
     this.state = "ready";
     this.bindingId = principal.bindingId;
     this.deviceId = principal.deviceId;
     this.authEpoch = principal.authEpoch.account;
-    // v3 advertises the platform capability set, never the host's full business
-    // capability set (C-05) — reverse/device-control caps stay v2-only.
     this.negotiatedCapabilities = [...new Set([
       ...PLATFORM_REQUIRED_CAPABILITIES,
       ...(this.transport.deps.platformTransport?.capabilities?.(context) ?? []),
@@ -546,8 +368,6 @@ export class MobileConnection {
     } catch (error) {
       response = makeResError(frame.id, toWireError(error));
     }
-    // A dispatched mutation may already have committed. Retire its result; never
-    // invoke the callback again or hand it to a replacement connection.
     if (this.state !== "ready" || this.generation !== generation) return;
     try {
       guard();
@@ -555,7 +375,6 @@ export class MobileConnection {
       const failure = error instanceof BridgeError ? error : new BridgeError("auth/unknown-binding");
       const answer = frame.method === "approval/respond" || frame.method === "question/respond";
       const responseError = answer && failure.code === "auth/binding-revoked" ? new BridgeError("interaction/revoked") : failure;
-      // Only the freshly constructed failure is allowed past a lost binding.
       this.sendControl(makeResError(frame.id, responseError.toWire()));
       this.closeWithError(failure);
       return;
@@ -578,25 +397,13 @@ export class MobileConnection {
         || this.deviceId !== scope.deviceId || this.authEpoch !== scope.authEpoch) {
         throw new BridgeError("protocol/not-authenticated", "connection is no longer current");
       }
-      if (this.platformMode) {
-        // v3 fence: never consult the legacy pairing store. The durable platform
-        // authorization (principal + binding + deadlines) + the live admission
-        // gate ARE the check; re-validate deadlines and the current binding too (C-01).
-        const gate = this.transport.deps.platformTransport?.admission;
-        if (this.platformAuthorization === undefined || gate === undefined) {
-          throw new BridgeError("protocol/not-authenticated", "platform principal missing");
-        }
-        const decision = gate.recheckConnection(this.platformAuthorization);
-        if (!decision.admit) {
-          throw new BridgeError(decision.code === "auth/expired" ? "auth/expired" : "auth/binding-revoked", "platform admission fence denied: " + decision.code);
-        }
-      } else {
-        const authorization = checkConnectionAuthorization(this.transport.storeData, scope.bindingId, scope.authEpoch, this.now());
-        if (!authorization.ok) throw new BridgeError(authorization.code);
-        if (authorization.binding.deviceId !== scope.deviceId || authorization.device.deviceId !== scope.deviceId
-          || authorization.binding.hostId !== this.transport.hostId) {
-          throw new BridgeError("auth/unknown-binding");
-        }
+      const gate = this.transport.deps.platformTransport?.admission;
+      if (this.platformAuthorization === undefined || gate === undefined) {
+        throw new BridgeError("protocol/not-authenticated", "platform principal missing");
+      }
+      const decision = gate.recheckConnection(this.platformAuthorization);
+      if (!decision.admit) {
+        throw new BridgeError(decision.code === "auth/expired" ? "auth/expired" : "auth/binding-revoked", "platform admission fence denied: " + decision.code);
       }
       this.transport.callbacks.authorizePublication?.(this);
     };
@@ -607,14 +414,11 @@ export class MobileConnection {
     this.idleTimer = setTimeout(() => {
       if (this.state === "ready") this.closeWithError(new BridgeError("transport/idle-timeout"));
     }, DEFAULT_LIMITS.idleTimeoutMs);
+    this.idleTimer.unref?.();
   }
 
   send(frame: OutboundFrame): boolean {
     switch (frame.t) {
-      // Handshake, heartbeat and teardown must work before ready or after local
-      // revocation. All content-bearing responses and streams use the guard.
-      case "challenge":
-      case "hello_ok":
       case "pong":
       case "error":
       case "bye":
@@ -639,9 +443,6 @@ export class MobileConnection {
     }
     const wireBytes = frameByteLength(text);
     if (wireBytes > this.transport.maxFrameBytes) {
-      // A frame that is simply too big is a deterministic failure: reconnecting
-      // and re-subscribing would rebuild the very same payload, so this must NOT
-      // masquerade as retryable backpressure (4006) or the phone loops forever.
       this.transport.log("warn", "outbound frame exceeds maxFrameBytes; closing connection for resync");
       this.closeWithError(new BridgeError("transport/frame-too-large", "outbound frame exceeds maxFrameBytes"));
       return false;
@@ -782,20 +583,17 @@ export class MobileTransport {
     }
   }
 
-  registerConnection(socket: TransportSocketLike, remoteIp: string, platform = false): MobileConnection | undefined {
-    // A separate bounded handshake pool lets a full host authenticate a
-    // replacement without trusting a claimed binding or evicting another phone.
+  registerConnection(socket: TransportSocketLike, remoteIp: string): MobileConnection | undefined {
     const pending = [...this.connections].filter((connection) => connection.state === "awaiting-hello").length;
     if (pending >= MAX_CONNECTIONS_PER_HOST) {
       socket.close(CLOSE_CODES.rateLimited, "too many pending connections");
       return undefined;
     }
-    const connection = new MobileConnection(this, socket, remoteIp, this.now, "tailnet", platform);
+    const connection = new MobileConnection(this, socket, remoteIp, this.now, "tailnet");
     this.connections.add(connection);
     socket.on("close", () => this.connections.delete(connection));
     return connection;
   }
-
 
   async start(): Promise<{ wsUrl: string; httpUrl: string; listenAddress: string; port: number }> {
     if (!isTailnetHost(this.deps.bindHost)) throw new Error("bridge listener requires a Tailscale IP address");
@@ -806,9 +604,6 @@ export class MobileTransport {
     });
     const wss = new RealWebSocketServer({ noServer: true });
     httpsServer.on("upgrade", (request, socket, head) => {
-      // Match the EXACT raw request target for the route decision (no `new URL`
-      // pathname normalization) so `/mobile/v3?x=1`, trailing-slash or
-      // dot-segment variants cannot reach the v3 route.
       const rawTarget = request.url ?? "/";
       const upgrade = decideTransportUpgrade(
         rawTarget,
@@ -832,19 +627,12 @@ export class MobileTransport {
         socket.destroy();
         return;
       }
-      const isV3 = upgrade.action === "v3";
       wss.handleUpgrade(request, socket, head, (ws) => {
-        // mobile/v2 is a request/response + streaming protocol over small JSON
-        // frames, so Nagle's algorithm adds nothing but latency: it holds a
-        // small frame back until the previous segment is ACKed, which on a
-        // mobile/cellular RTT is felt directly as "every tap
-        // takes a second". Both knobs are no-ops once the socket is a WS stream,
-        // so they are set here on the raw TCP socket before the first frame.
         const raw = request.socket;
         raw.setNoDelay(true);
         raw.setKeepAlive(true, 30_000);
         const remoteIp = request.socket.remoteAddress ?? "unknown";
-        this.registerConnection(ws, remoteIp, isV3);
+        this.registerConnection(ws, remoteIp);
       });
     });
     await new Promise<void>((resolve, reject) => {
@@ -857,24 +645,16 @@ export class MobileTransport {
     const port = address?.port ?? this.deps.port;
     const advertisedHost = this.deps.bindHost;
     const hostForUrl = advertisedHost.includes(":") ? "[" + advertisedHost + "]" : advertisedHost;
-    const platformRequired = this.deps.platformRequired === true;
     const platformAvailable = this.deps.isPlatformAvailable
       ? this.deps.isPlatformAvailable()
       : this.deps.platformTransport !== undefined;
-    // Only advertise a path the upgrade handler will actually accept. When the
-    // platform plane is required but no verified provider makes it available there
-    // is no acceptable business endpoint, so advertise none (and say so) instead
-    // of publishing a /mobile/v3 URL (or, worse, a legacy /mobile/v2 URL) that
-    // every upgrade would reject.
-    let advertisePath: string | null;
-    if (platformRequired) advertisePath = platformAvailable ? PLATFORM_BUSINESS_PATH : null;
-    else advertisePath = "/mobile/v2";
+    const advertisePath = platformAvailable ? PLATFORM_BUSINESS_PATH : null;
     const wsUrl = advertisePath === null ? "" : "wss://" + hostForUrl + ":" + port + advertisePath;
     if (advertisePath === null) {
       const detail = this.deps.platformUnavailableReason?.() ?? "platform authority not ready";
-      this.log("warn", "platform business endpoint waiting (" + detail + "); /mobile/v3 answers HTTP 503 until ready, and legacy /mobile/v2 is blocked in platform mode");
+      this.log("warn", "platform business endpoint waiting (" + detail + "); /mobile/v3 answers HTTP 503 until ready");
     } else {
-      this.log("info", advertisePath + " listening on " + wsUrl + (platformRequired ? "" : " (SPKI " + this.deps.tls.spkiFingerprint + ")"));
+      this.log("info", advertisePath + " listening on " + wsUrl);
     }
     return {
       wsUrl,

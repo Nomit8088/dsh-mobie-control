@@ -17,6 +17,8 @@ export interface PreviewFile {
   mode: ViewerMode | "download";
   name: string;
   bytes: Uint8Array;
+  byteLength?: number | undefined;
+  tempFileUri?: string | undefined;
   missingFonts?: readonly string[] | undefined;
 }
 
@@ -36,7 +38,7 @@ export function DeliverablePreview({ file, loadResources, fill = false }: {
 }) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
-  const { tokens } = useTheme();
+  const { resolvedScheme } = useTheme();
   const { height } = useWindowDimensions();
   const allowResources = loadResources !== undefined && (file.mode === "markdown" || file.mode === "html");
   const [viewer, setViewer] = useState(() => initialViewerState(file, allowResources));
@@ -44,7 +46,7 @@ export function DeliverablePreview({ file, loadResources, fill = false }: {
     setViewer(initialViewerState(file, allowResources));
   }
   const { resources, interactive } = viewer;
-  const nonce = useMemo(() => randomUUID(), [file, resources, interactive, tokens.scheme]);
+  const nonce = useMemo(() => randomUUID(), [file, resources, interactive, resolvedScheme]);
   const discovery = useRef<{ nonce: string; handled: boolean } | null>(null);
   useLayoutEffect(() => {
     // Scope native messages and async results to the currently mounted WebView.
@@ -56,7 +58,7 @@ export function DeliverablePreview({ file, loadResources, fill = false }: {
     try {
       const textual = file.mode === "markdown" || file.mode === "html" || file.mode === "code";
       const input = {
-        mode: file.mode, name: file.name, nonce, dark: tokens.scheme === "dark",
+        mode: file.mode, name: file.name, nonce, dark: resolvedScheme === "dark",
         ...(textual ? { content: new TextDecoder("utf-8", { fatal: true }).decode(file.bytes) } : { base64: encodeBase64(file.bytes) }),
         ...(resources !== undefined ? { resources } : {}),
         ...(file.mode === "html" ? { interactive } : {}),
@@ -65,7 +67,7 @@ export function DeliverablePreview({ file, loadResources, fill = false }: {
     } catch (error) {
       return { html: "", discovering: false, error: error instanceof Error ? error.message : "无法渲染此文件" };
     }
-  }, [file, nonce, interactive, resources, tokens.scheme]);
+  }, [file, nonce, interactive, resources, resolvedScheme]);
   function updateResources(loaded: Record<string, ViewerResource>, keepInteractive: boolean) {
     setViewer(current => current === viewer ? { ...current, resources: loaded, interactive: keepInteractive } : current);
   }
@@ -269,7 +271,7 @@ export function DeliverablePreviewModal({
                   <View style={{ flex: 1, gap: 2 }}>
                     <Text selectable style={text(fonts.body, { color: colors.text, weight: "600" })}>{file.name}</Text>
                     <Text style={text(fonts.tiny, { color: colors.textSecondary })}>
-                      {`${formatByteSize(file.bytes.byteLength)} · 此格式暂不支持内嵌预览`}
+                      {`${formatByteSize(file.byteLength ?? file.bytes.byteLength)} · 此格式暂不支持内嵌预览`}
                     </Text>
                   </View>
                 </View>

@@ -1,9 +1,7 @@
-/** Frozen mobile/v2 constants (see docs/shared/protocol.md §2–§4). */
-import { CAP_ACCOUNT_CONTEXT } from "./account.js";
+/** Shared protocol constants and capabilities (see docs/shared/protocol.md). */
 import { SCHEDULE_CAPABILITIES } from "./schedules.js";
 import { CAP_PLUGIN_INTERACTIONS } from "./plugin-interactions.js";
-export const PROTOCOL_VERSION = "mobile/v2";
-/** Defaults announced in hello_ok.limits; the server may narrow them. */
+/** Defaults announced for connection limits; the bridge may narrow them. */
 export const DEFAULT_LIMITS = {
     maxFrameBytes: 1024 * 1024,
     pingIntervalMs: 25_000,
@@ -46,7 +44,6 @@ export const DEFAULT_LIMITS = {
  * session list when it is absent; they must not treat that as an error.
  */
 export const BRIDGE_CAPABILITIES = [
-    CAP_ACCOUNT_CONTEXT,
     ...SCHEDULE_CAPABILITIES,
     CAP_PLUGIN_INTERACTIONS,
     "host/info",
@@ -211,15 +208,6 @@ export const DEVICE_TOOL_RESULT_MAX_BYTES = 180 * 1024;
  * with when the user scrolls back.
  */
 export const DEFAULT_SNAPSHOT_MAX_BYTES = 192 * 1024;
-/** Nonce / challenge lifetime (protocol.md §3.3.1). */
-export const CHALLENGE_TTL_MS = 30_000;
-/** Pair code lifetime and claimed-record idempotency window (protocol.md §3.2.1/§3.2.3). */
-export const PAIR_CODE_TTL_MS = 60_000;
-export const PAIR_CLAIMED_RETENTION_MS = 120_000;
-export const PAIR_CLAIMING_TIMEOUT_MS = 30_000;
-export const PAIR_MAX_FAILURES_PER_MINUTE = 5;
-/** Binding certificate default validity (protocol.md §3.2.2). */
-export const BINDING_CERT_TTL_MS = 180 * 24 * 60 * 60 * 1000;
 export const OUTBOUND_BUFFER_MAX_BYTES = 2 * 1024 * 1024;
 export const OUTBOUND_BUFFER_MAX_FRAMES = 2000;
 export const MAX_CONNECTIONS_PER_HOST = 8;

@@ -69,10 +69,10 @@ test("failed mutations do not leak uncommitted authorization and later writes st
   const failure = new Error("fixture disk failure");
   const write = t.mock.method(store, "writeData", async () => { throw failure; });
   await assert.rejects(store.mutate((state) => {
-    state.devices.uncommitted = { deviceId: "uncommitted", publicKey: "bad", createdAt: 3 };
+    state.manualOrders = { w1: ["s1"] };
     state.hostBootCount = 999;
   }), (error) => error === failure);
-  assert.deepEqual(store.current.devices, {});
+  assert.equal(store.current.manualOrders, undefined);
   assert.equal(store.current.hostBootCount, 0);
   assert.deepEqual(JSON.parse(await readFile(store.filePath, "utf8")), data);
   write.mock.restore();

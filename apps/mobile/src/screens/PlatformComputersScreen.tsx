@@ -18,8 +18,8 @@ import { overlayLabels, useOverlayState } from "../ui/codex/PlatformAccountContr
 import { failureLabel, instanceAvailability, sourceLabel } from "../ui/codex/platform-account-view.ts";
 import { ActionButton, Hint, text } from "../ui/codex/Primitives.tsx";
 import { CodexSheet } from "../ui/codex/Sheet.tsx";
+import { CodexSwitch } from "../ui/codex/Controls.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
-import { NeuSwitch } from "../ui/neu/controls.tsx";
 
 const REMINDERS = [
   { kind: "approval", label: "审批", capability: "notification/pending", channel: "cetus-interactions" },
@@ -267,7 +267,7 @@ export function PlatformComputerDetailScreen({ hostId }: { hostId: string }) {
     <ManagementGroup title="连接" hint={!backgroundEnabled && !backgroundBlock ? "开启后会在锁屏或切换 App 时尝试保持这台电脑在线，可能增加耗电。" : undefined}>
       <ManagementRow label="前台状态" value={connected ? "当前连接" : restriction ? "授权受限" : "未连接"} />
       <ManagementRow label="后台长连接" subtitle={backgroundBlock ?? backgroundStatus} value={
-        <NeuSwitch value={backgroundEnabled} disabled={savingConnection || !!backgroundBlock}
+        <CodexSwitch value={backgroundEnabled} disabled={savingConnection || !!backgroundBlock}
           accessibilityLabel="后台长连接" accessibilityHint={backgroundBlock ?? backgroundStatus}
           onValueChange={value => void saveConnectionPreference({ backgroundEnabled: value })} />
       } />
@@ -281,12 +281,12 @@ export function PlatformComputerDetailScreen({ hostId }: { hostId: string }) {
     <ManagementGroup title="通知">
       <ManagementRow label="提醒" subtitle={hasReminders && backgroundHost?.preferences.reminders === null
         ? `沿用旧版回合提醒 · ${reminderStatus}` : reminderStatus} value={
-        <NeuSwitch value={hasReminders} disabled={savingConnection || !!preferenceBlock}
+        <CodexSwitch value={hasReminders} disabled={savingConnection || !!preferenceBlock}
           accessibilityLabel="提醒" accessibilityHint={reminderStatus}
           onValueChange={enabled => void saveConnectionPreference({ reminders: { enabled, kinds: explicitKinds } }, enabled)} />
       } />
       <ManagementRow label="独立推送" subtitle={pushLabel} value={
-        <NeuSwitch value={pushEnabled} disabled={savingConnection || !!pushBlock}
+        <CodexSwitch value={pushEnabled} disabled={savingConnection || !!pushBlock}
           accessibilityLabel="独立推送" accessibilityHint={pushLabel}
           onValueChange={enabled => void saveConnectionPreference({ pushEnabled: enabled,
             ...(enabled && backgroundHost?.preferences.reminders === null && { reminders: { enabled: true, kinds: explicitKinds } }),
@@ -298,7 +298,7 @@ export function PlatformComputerDetailScreen({ hostId }: { hostId: string }) {
         const hint = preferenceBlock ?? (unsupported ? "电脑未提供此类在线提醒"
           : notifications?.channels?.[channel] === false ? "Android 通知通道已关闭" : undefined);
         return <ManagementRow key={kind} label={label} subtitle={hint} value={
-          <NeuSwitch value={selected} disabled={savingConnection || !!preferenceBlock || (unsupported && !selected && !pushEnabled)}
+          <CodexSwitch value={selected} disabled={savingConnection || !!preferenceBlock || (unsupported && !selected && !pushEnabled)}
             accessibilityLabel={`${label}提醒`} accessibilityHint={hint} onValueChange={enabled => {
               const kinds: readonly PlatformReminderKind[] = enabled ? [...reminders.kinds, kind] : reminders.kinds.filter(item => item !== kind);
               void saveConnectionPreference({ reminders: { enabled: true, kinds } }, enabled);

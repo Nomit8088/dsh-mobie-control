@@ -1,6 +1,6 @@
 /**
  * Deliverable byte reader (protocol §5.11): chunked window reads over the
- * pinned mobile/v2 socket, with version-conflict handling and cooperative
+ * pinned mobile/v3 socket, with version-conflict handling and cooperative
  * abort. RN-free on purpose so the window loop, conflict rules and base64
  * decode stay unit-testable under `node --test`.
  *
@@ -114,6 +114,19 @@ export interface DownloadOutcome {
   received: number;
 }
 
+/** Streaming byte destination backed by temp storage so large downloads stay off JS heap. */
+export interface DownloadTempSink {
+  write(chunk: Uint8Array): void | Promise<void>;
+  reset(): void | Promise<void>;
+  finish(): { uri: string; byteLength: number };
+  cleanup(): void;
+}
+
+export interface TempDownloadOutcome extends DownloadOutcome {
+  uri: string;
+  byteLength: number;
+}
+
 /**
  * Stream one deliverable to `sink(chunk, offset)` in sequential windows until
  * EOF. Chunks arrive in order and are never re-delivered; on `file/conflict`
@@ -156,5 +169,24 @@ export async function downloadDeliverable(
     if (value.eof || chunk.length === 0) {
       return { ...(version === undefined ? {} : { version }), received };
     }
+  }
+}
+
+/** Stream deliverable chunks into a disposable temp sink, cleaning up on abort or error. */
+export async function downloadDeliverableToSink(
+  api: DeliverableFileApi,
+  ref: DeliverableRef,
+  options: DownloadOptions,
+  sink: DownloadTempSink,
+): Promise<TempDownloadOutcome> {
+  try {
+    const outcome = await downloadDeliverable(api, ref, options, async (chunk) => {
+      await sink.write(chunk);
+    });
+    const completed = sink.finish();
+    return { ...outcome, ...completed };
+  } catch (error) {
+    sink.cleanup();
+    throw error;
   }
 }
