@@ -1,11 +1,10 @@
 import { useState, type ReactNode } from "react";
 import { FlatList, Pressable, StyleSheet, Text, View } from "react-native";
-import type { RecentPlatformHost } from "../../store/platform-recent.ts";
+import type { OfflinePlatformSession, RecentPlatformHost } from "../../store/platform-recent.ts";
 import { useScreenInsets } from "../hooks/useScreenInsets.ts";
-import { CardIconTile } from "./FileTypeBadge.tsx";
-import { HomePinnedBadge, HomeSessionHeading, HomeSessionRow, HomeWorkspacePicker, HomeWorkspaceSheet, WorkspaceIcon } from "./HomeSessionList.tsx";
+import { HomePinnedBadge, HomeSessionHeading, HomeSessionRow, HomeWorkspaceGroupHeader, HomeWorkspacePicker, HomeWorkspaceSheet } from "./HomeSessionList.tsx";
 import { cachedHomeRows, formatRelativeTime } from "./home-sessions.ts";
-import { ChevronRightIcon } from "./icons.tsx";
+import { areAllGroupsExpanded, buildWorkspaceGroups, flattenWorkspaceTree, type WorkspaceTreeItem } from "./home-workspace-tree.ts";
 import { Hint, text } from "./Primitives.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
 
@@ -21,51 +20,110 @@ export function CachedHomeSessions({ host, status, visible, onSelectWorkspace, o
   const insets = useScreenInsets();
   const [picker, setPicker] = useState(false);
   const [otherExpanded, setOtherExpanded] = useState(false);
+  const [groupOverrides, setGroupOverrides] = useState<Record<string, boolean>>({});
   const { workspace, counts, rows, total } = cachedHomeRows(host, otherExpanded);
+  const groupedMode = !workspace && (host.workspaces?.length ?? 0) > 0;
+  const cachedOrdered = new Map<string, OfflinePlatformSession>(host.sessionList?.map(row => [row.sessionId, row]));
+  for (const session of host.sessions) if (!cachedOrdered.has(session.sessionId)) cachedOrdered.set(session.sessionId, session);
+  const workspaceGroups = groupedMode
+    ? buildWorkspaceGroups({
+      sessions: [...cachedOrdered.values()],
+      workspaces: host.workspaces ?? [],
+      unassignedTitle: "其他会话",
+    })
+    : [];
+  const treeItems = groupedMode
+    ? flattenWorkspaceTree(workspaceGroups, groupOverrides, { collapseWorkspacesByDefault: true })
+    : [];
+  const allExpanded = groupedMode
+    ? areAllGroupsExpanded(workspaceGroups, groupOverrides, { collapseWorkspacesByDefault: true })
+    : false;
   const now = Date.now();
   const select = (id: string | null) => {
     setOtherExpanded(false);
+    setGroupOverrides({});
     onSelectWorkspace(id);
     setPicker(false);
   };
+  const toggleAllGroups = () => {
+    const nextExpanded = !allExpanded;
+    const next: Record<string, boolean> = {};
+    for (const group of workspaceGroups) {
+      if (group.sessions.length > 0) next[group.id] = nextExpanded;
+    }
+    setGroupOverrides(next);
+  };
+  const header = <HomeSessionHeading title={`${host.sessionList === null ? "最近打开" : "会话"} · ${total}`}
+    trailing={<View style={styles.status}>
+      {groupedMode && workspaceGroups.some(group => group.sessions.length > 0) && (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={allExpanded ? "收起全部工作区分组" : "展开全部工作区分组"}
+          onPress={toggleAllGroups}
+          style={({ pressed }) => [styles.expandAllBtn, { backgroundColor: colors.bgRow, opacity: pressed ? 0.72 : 1 }]}
+        >
+          <Text style={text(fonts.micro, { color: colors.textSecondary, weight: "600" })}>
+            {allExpanded ? "全部收起" : "全部展开"}
+          </Text>
+        </Pressable>
+      )}
+      <Text style={text(fonts.tiny, { color: colors.textSecondary })}>本机缓存</Text>
+      {status}
+    </View>} />;
+  const empty = <Hint style={styles.hint}>{workspace ? "这个工作区没有已缓存的会话" : "没有已缓存的会话"}</Hint>;
+  const footer = host.listPartial ? <Hint style={styles.hint}>当前显示部分会话，连接后可查看完整列表。</Hint> : undefined;
   return <>
     {!!host.workspaces?.length && <HomeWorkspacePicker title={workspace ? workspace.title || workspace.workspaceId : "全部工作区"}
       detail={`${host.workspaces.length} 个工作区`} onPress={() => setPicker(true)} />}
-    <FlatList data={rows} keyExtractor={row => row.key} style={{ flex: 1 }}
-      contentContainerStyle={{ paddingBottom: metrics.space.xxl + insets.bottom }}
-      ListHeaderComponent={<HomeSessionHeading title={`${host.sessionList === null ? "最近打开" : "会话"} · ${total}`}
-        trailing={<View style={styles.status}>
-          <Text style={text(fonts.tiny, { color: colors.textSecondary })}>本机缓存</Text>
-          {status}
-        </View>} />}
-      ListEmptyComponent={<Hint style={styles.hint}>{workspace ? "这个工作区没有已缓存的会话" : "没有已缓存的会话"}</Hint>}
-      ListFooterComponent={host.listPartial ? <Hint style={styles.hint}>当前显示部分会话，连接后可查看完整列表。</Hint> : undefined}
-      renderItem={({ item }) => {
-        if (item.kind === "group") {
-          const workspaceId = item.workspaceId;
-          const open = workspaceId === null && otherExpanded;
-          return <Pressable accessibilityRole="button" accessibilityState={workspaceId === null ? { expanded: open } : undefined}
-            accessibilityLabel={`${item.title}，${item.count} 个已缓存会话`}
-            onPress={workspaceId === null ? () => setOtherExpanded(!open) : () => select(workspaceId)}
-            style={({ pressed }) => [styles.group, {
-              backgroundColor: pressed || open ? colors.bgRow : colors.bgElevated,
-              borderColor: colors.border,
-            }]}>
-            <CardIconTile size={32} tone="neutral">
-              <WorkspaceIcon color={colors.textSecondary} />
-            </CardIconTile>
-            <Text numberOfLines={1} style={text(fonts.small, { flex: 1, color: colors.text, weight: "600" })}>{item.title}</Text>
-            <Text style={text(fonts.tiny, { color: colors.textSecondary })}>{item.count}</Text>
-            <View style={open && styles.expanded}><ChevronRightIcon size={16} color={colors.textSecondary} /></View>
-          </Pressable>;
-        }
-        const { session } = item;
-        return <HomeSessionRow title={session.title || session.sessionId} timeLabel={formatRelativeTime(session.updatedAt, now)}
-          stateKind={session.pinned ? "pinned" : "idle"}
-          context={session.pinned ? "置顶" : ""} onPress={() => onOpen(session.sessionId)}>
-          {session.pinned && <HomePinnedBadge />}
-        </HomeSessionRow>;
-      }} />
+    {groupedMode ? (
+      <FlatList<WorkspaceTreeItem<OfflinePlatformSession>>
+        data={treeItems}
+        keyExtractor={item => item.key}
+        style={{ flex: 1 }}
+        contentContainerStyle={{ paddingBottom: metrics.space.xxl + insets.bottom }}
+        ListHeaderComponent={header}
+        ListEmptyComponent={empty}
+        ListFooterComponent={footer}
+        renderItem={({ item }) => {
+          if (item.kind === "group") {
+            const { group, expanded } = item;
+            return (
+              <HomeWorkspaceGroupHeader
+                title={group.title}
+                count={group.sessionCount}
+                kind={group.kind}
+                expanded={expanded}
+                expandable={group.sessions.length > 0}
+                onToggle={() => setGroupOverrides(prev => ({ ...prev, [group.id]: !expanded }))}
+                onFocus={group.workspaceId !== null ? () => select(group.workspaceId) : undefined}
+              />
+            );
+          }
+          const { session } = item;
+          return <HomeSessionRow title={session.title || session.sessionId} timeLabel={formatRelativeTime(session.updatedAt, now)}
+            stateKind={session.pinned ? "pinned" : "idle"}
+            treeLine={{ isFirst: item.isFirst, isLast: item.isLast }}
+            context={session.pinned ? "置顶" : ""} onPress={() => onOpen(session.sessionId)}>
+            {session.pinned && <HomePinnedBadge />}
+          </HomeSessionRow>;
+        }}
+      />
+    ) : (
+      <FlatList data={rows} keyExtractor={row => row.key} style={{ flex: 1 }}
+        contentContainerStyle={{ paddingBottom: metrics.space.xxl + insets.bottom }}
+        ListHeaderComponent={header}
+        ListEmptyComponent={empty}
+        ListFooterComponent={footer}
+        renderItem={({ item }) => {
+          if (item.kind !== "session") return null;
+          const { session } = item;
+          return <HomeSessionRow title={session.title || session.sessionId} timeLabel={formatRelativeTime(session.updatedAt, now)}
+            stateKind={session.pinned ? "pinned" : "idle"}
+            context={session.pinned ? "置顶" : ""} onPress={() => onOpen(session.sessionId)}>
+            {session.pinned && <HomePinnedBadge />}
+          </HomeSessionRow>;
+        }} />
+    )}
     <HomeWorkspaceSheet visible={visible && picker} workspaces={host.workspaces} workspaceId={workspace?.workspaceId ?? null}
       bottomInset={insets.bottom} onClose={() => setPicker(false)} onSelect={select}
       countLabel={row => `${counts.get(row.workspaceId) ?? 0} 个已缓存会话`} />
@@ -74,9 +132,6 @@ export function CachedHomeSessions({ host, status, visible, onSelectWorkspace, o
 
 const styles = StyleSheet.create({
   status: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: metrics.space.sm },
-  group: { minHeight: 52, marginHorizontal: metrics.space.lg, marginBottom: metrics.space.sm,
-    paddingHorizontal: metrics.space.md, paddingVertical: metrics.space.sm, borderRadius: metrics.radius.card,
-    borderWidth: 1, flexDirection: "row", alignItems: "center", gap: metrics.space.md },
-  expanded: { transform: [{ rotate: "90deg" }] },
+  expandAllBtn: { minHeight: 32, minWidth: 44, paddingHorizontal: 10, borderRadius: 12, alignItems: "center", justifyContent: "center" },
   hint: { paddingHorizontal: metrics.space.lg, paddingVertical: metrics.space.sm },
 });

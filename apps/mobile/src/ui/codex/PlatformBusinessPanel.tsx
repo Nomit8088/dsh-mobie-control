@@ -12,8 +12,9 @@ import { CodexSheet, SheetRow } from "./Sheet.tsx";
 import { copyOrShareText } from "./copy-text.ts";
 import { CardIconTile } from "./FileTypeBadge.tsx";
 import { HomeSessionCell, HomeSessionDragContext, HomeSessionGrip, useHomeSessionDrag } from "./HomeSessionDrag.tsx";
-import { HomePinnedBadge, HomeSessionHeading, HomeSessionRow, HomeWorkspacePicker, HomeWorkspaceSheet } from "./HomeSessionList.tsx";
+import { HomePinnedBadge, HomeSessionHeading, HomeSessionRow, HomeWorkspaceGroupHeader, HomeWorkspacePicker, HomeWorkspaceSheet } from "./HomeSessionList.tsx";
 import { formatRelativeTime, recentTurnLabels } from "./home-sessions.ts";
+import { areAllGroupsExpanded, buildWorkspaceGroups, flattenWorkspaceTree, type WorkspaceTreeItem } from "./home-workspace-tree.ts";
 import { AlertCircleIcon, ArchiveIcon, ChevronRightIcon, CloseIcon, CopyIcon, ForkIcon, PinIcon, PlusIcon, QuestionCircleIcon, RefreshIcon, SearchIcon } from "./icons.tsx";
 import { ScalePressable } from "./Motion.tsx";
 import {
@@ -61,6 +62,7 @@ export function PlatformBusinessPanel({ business, visible, computerTitle, render
   const [confirmFork, setConfirmFork] = useState(false);
   const [showCopyId, setShowCopyId] = useState(false);
   const [recentClock, setRecentClock] = useState(Date.now);
+  const [groupOverrides, setGroupOverrides] = useState<Record<string, boolean>>({});
   const searchField = useRef<React.ComponentRef<typeof TextInput>>(null);
   const initialized = useRef(false);
   const wasVisible = useRef(visible);
@@ -154,7 +156,8 @@ export function PlatformBusinessPanel({ business, visible, computerTitle, render
     const session = sessionById.get(id);
     return session ? [session] : [];
   }) : workspaceSessions;
-  const canReorder = canReorderGroup({ reorderCapability: caps.includes("session/reorder"), searching: search || found !== null });
+  const groupedMode = state.workspaceId === null && !search && found === null && state.workspaces !== null && state.workspaces.length > 0 && rows !== null;
+  const canReorder = !groupedMode && canReorderGroup({ reorderCapability: caps.includes("session/reorder"), searching: search || found !== null });
   const drag = useHomeSessionDrag({ rows, revision: state.sessions, enabled: canReorder && visible && sheet === null && !busy,
     canStart: () => !inFlight.current && !rowRefresh.current && current() && homeVisible.current && AppState.currentState === "active",
     onDrop: (sessionId, beforeSessionId, settled) => {
@@ -287,6 +290,153 @@ export function PlatformBusinessPanel({ business, visible, computerTitle, render
       <ActivityIndicator size="small" color={colors.textSecondary} /><Text accessibilityLiveRegion="polite" style={muted}>同步中</Text>
     </View>)}
   </>;
+  const pendingSessionIds = new Set(pendingLabelsBySession.keys());
+  const workspaceGroups = groupedMode && rows
+    ? buildWorkspaceGroups({ sessions: rows, workspaces: state.workspaces ?? [], pendingSessionIds })
+    : [];
+  const treeItems = groupedMode ? flattenWorkspaceTree(workspaceGroups, groupOverrides) : [];
+  const allGroupsExpanded = groupedMode ? areAllGroupsExpanded(workspaceGroups, groupOverrides) : false;
+
+  function toggleWorkspaceGroup(groupId: string, expanded: boolean) {
+    setGroupOverrides(prev => ({ ...prev, [groupId]: !expanded }));
+  }
+
+  function toggleAllWorkspaceGroups() {
+    const nextExpanded = !allGroupsExpanded;
+    const next: Record<string, boolean> = {};
+    for (const group of workspaceGroups) {
+      if (group.sessions.length > 0) next[group.id] = nextExpanded;
+    }
+    setGroupOverrides(next);
+  }
+
+  function renderSessionRow(
+    row: PlatformBusinessSession,
+    options?: {
+      treeLine?: { isFirst: boolean; isLast: boolean };
+      showWorkspaceBadge?: boolean;
+      disableDrag?: boolean;
+    },
+  ) {
+    const title = row.title || row.sessionId;
+    const archived = isArchivedSession(row);
+    const showWorkspace = options?.showWorkspaceBadge ?? (state.workspaceId === null || search);
+    const workspaceLabel = showWorkspace && row.workspaceId ? workspaceById.get(row.workspaceId)?.title : undefined;
+    const pendingLabels = pendingLabelsBySession.get(row.sessionId);
+    const recentLabel = recentLabels.get(row.sessionId);
+    const recentTone = recentTones.get(row.sessionId) ?? "muted";
+    const timeLabel = formatRelativeTime(row.updatedAt, recentClock);
+    const context = [...(pendingLabels ?? []), row.running && "运行中", recentLabel, row.pinned && "置顶",
+      archived && "已归档", workspaceLabel].filter(Boolean).join(" · ");
+    const reorder = options?.disableDrag ? undefined : reorderActions.get(row.sessionId);
+    const grip = reorder && (reorder.up || reorder.down)
+      ? <HomeSessionGrip row={row} label={title} disabled={busy} canMoveUp={reorder.up} canMoveDown={reorder.down} />
+      : (!options?.disableDrag && canReorder ? <View style={styles.gripInset} /> : undefined);
+    const stateKind = pendingLabels ? "pending" : row.running ? "running" : archived ? "archived" : row.pinned ? "pinned" : "idle";
+    return <HomeSessionRow title={title} grip={grip} context={context} timeLabel={timeLabel} muted={archived}
+      stateKind={stateKind}
+      treeLine={options?.treeLine}
+      dotColor={pendingLabels ? colors.warn : row.running ? colors.online : undefined}
+      disabled={busy || !canOpen || drag.activeId !== null} manageDisabled={busy || drag.activeId !== null} onManage={() => manage(row)}
+      onPress={() => openSession(() => business.openHistory(row.sessionId), "暂时无法打开会话")}>
+      {pendingLabels && [...pendingLabels].map(label => <Badge key={label} label={label} tone={label === "待审批" ? "warn" : "idle"} />)}
+      {row.running && <Badge label="运行中" tone="running" />}
+      {recentLabel && <Badge label={recentLabel} tone={recentTone} />}
+      {row.pinned && <HomePinnedBadge />}
+      {archived && <Badge label="已归档" tone="muted" />}
+      {workspaceLabel && <View style={{ backgroundColor: colors.bgRow, borderRadius: 6, paddingHorizontal: 6, paddingVertical: 2, maxWidth: "100%" }}>
+        <Text numberOfLines={1} style={text(fonts.micro, { color: colors.textSecondary, weight: "500" })}>{workspaceLabel}</Text>
+      </View>}
+    </HomeSessionRow>;
+  }
+
+  const listHeader = <>
+    {!search && state.pending.length > 0 && <>
+      <SectionHeader title={`待处理 · ${state.pending.length}`} tone="alert" />
+      {state.pending.map(item => {
+        const session = sessionById.get(item.sessionId);
+        const workspaceId = session?.workspaceId ?? item.workspaceId;
+        return <PendingHomeRow key={`${item.kind}:${item.pendingId}`} item={item}
+          sessionTitle={session?.title || item.sessionId} workspaceTitle={workspaceId ? workspaceById.get(workspaceId)?.title : undefined}
+          onPress={busy || !canOpen ? undefined : () => openSession(() => business.openPending(item), "暂时无法打开待处理事项")} />;
+      })}
+    </>}
+    <HomeSessionHeading title={found ? `搜索结果 · ${rows?.length ?? 0}` : rows ? `会话 · ${rows.length}` : "会话"}
+      trailing={<View style={styles.sessionActions}>
+        {groupedMode && workspaceGroups.some(group => group.sessions.length > 0) && (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={allGroupsExpanded ? "收起全部工作区分组" : "展开全部工作区分组"}
+            disabled={busy}
+            onPress={toggleAllWorkspaceGroups}
+            style={({ pressed }) => [styles.expandAllButton, {
+              backgroundColor: colors.bgRow,
+              opacity: busy ? 0.45 : pressed ? 0.72 : 1,
+            }]}
+          >
+            <Text style={text(fonts.micro, { color: colors.textSecondary, weight: "600" })}>
+              {allGroupsExpanded ? "全部收起" : "全部展开"}
+            </Text>
+          </Pressable>
+        )}
+        {!search && showArchivedFilterButton({ workspacesAvailable: state.workspaces !== null }) && (
+          <View style={{ position: "relative" }}>
+            <IconAction label={`筛选会话，当前：${archivedFilterLabel(state.archivedFilter)}`} disabled={busy}
+              onPress={() => { Keyboard.dismiss(); setSheet("filter"); }}>
+              <ArchiveIcon size={18} color={!isDefaultArchivedFilter(state.archivedFilter) ? colors.text : colors.textSecondary} />
+            </IconAction>
+            {!isDefaultArchivedFilter(state.archivedFilter) && (
+              <View pointerEvents="none" style={{ position: "absolute", top: 9, right: 9, width: 7, height: 7, borderRadius: 3.5, backgroundColor: colors.warn }} />
+            )}
+          </View>
+        )}
+        {!search && caps.includes("schedule/read") && <IconAction label="查看定时计划" disabled={busy} onPress={() => {
+          setSheet("schedules");
+          run(async () => { await business.loadSchedules(); }, "无法读取定时计划");
+        }}><ScheduleIcon color={colors.textSecondary} /></IconAction>}
+        <IconAction label="刷新会话" disabled={busy} onPress={() => run(refresh)}><RefreshIcon size={18} color={colors.textSecondary} /></IconAction>
+        {canCreate && <ScalePressable accessibilityRole="button" accessibilityLabel="新建会话" accessibilityState={{ disabled: busy }}
+          disabled={busy} onPress={createSession} containerStyle={styles.createButton}
+          style={({ pressed }) => ({
+            minHeight: 44,
+            paddingHorizontal: metrics.space.md + 2,
+            borderRadius: 16,
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "center",
+            gap: 6,
+            backgroundColor: colors.text,
+            opacity: busy ? 0.45 : pressed ? 0.84 : 1,
+          })}>
+          <PlusIcon size={13} color={colors.invert} />
+          <Text style={text(fonts.small, { color: colors.invert, weight: "600" })}>新建</Text>
+        </ScalePressable>}
+      </View>} />
+    {!search && !isDefaultArchivedFilter(state.archivedFilter) && (
+      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingHorizontal: metrics.space.xl, paddingBottom: metrics.space.sm, gap: metrics.space.sm }}>
+        <Badge label={archivedFilterLabel(state.archivedFilter)} tone="idle" />
+        <Pressable accessibilityRole="button" accessibilityLabel="恢复隐藏已归档" disabled={busy}
+          onPress={() => run(async () => { await business.setArchivedFilter("hide"); }, "无法切换筛选")}
+          style={({ pressed }) => ({ minHeight: 34, paddingHorizontal: metrics.space.sm, justifyContent: "center", opacity: busy ? 0.45 : pressed ? 0.7 : 1 })}>
+          <Text style={text(fonts.tiny, { color: colors.textSecondary, weight: "600" })}>恢复默认</Text>
+        </Pressable>
+      </View>
+    )}
+  </>;
+
+  const listEmpty = rows === null
+    ? <Hint style={{ padding: metrics.space.xl }}>{refreshing ? "正在读取会话…" : "暂无可显示的会话"}</Hint>
+    : <Hint style={{ padding: metrics.space.xl }}>
+        {found ? "没有匹配的会话" : state.archivedFilter === "only" ? "没有已归档的会话" : "这个工作区还没有可见会话"}
+      </Hint>;
+
+  const listFooter = found?.nextCursor
+    ? <ActionButton label="更多搜索结果" disabled={busy || found.query !== query.trim()} onPress={() => searchSessions(true)}
+        style={{ alignSelf: "center", marginTop: metrics.space.lg }} />
+    : undefined;
+
+  const listRefreshControl = <RefreshControl refreshing={refreshing} onRefresh={() => run(refresh)} colors={[colors.text]} tintColor={colors.text} />;
+
   return <>
     {renderHeader(caps.includes("session/search") ? () => {
       if (search) searchField.current?.focus();
@@ -308,120 +458,66 @@ export function PlatformBusinessPanel({ business, visible, computerTitle, render
     </View>}
     {state.accessLost && <Text accessibilityLiveRegion="polite" style={[muted, { color: colors.warn, paddingHorizontal: metrics.space.xl }]}>此会话的访问权限已失效</Text>}
     {(notice || (busy && !refreshing && !drag.saving)) && sheet === null ? <Text accessibilityLiveRegion="polite" style={[muted, { paddingHorizontal: metrics.space.xl }]}>{notice || "操作提交中…"}</Text> : null}
-    <HomeSessionDragContext.Provider value={drag}>
-    <FlatList<PlatformBusinessSession>
-      data={drag.rows}
-      CellRendererComponent={HomeSessionCell}
-      scrollEnabled={!drag.activeId}
-      removeClippedSubviews={false}
-      onLayout={event => drag.onViewport(event.nativeEvent.layout.height)}
-      onScroll={event => drag.onScroll(event.nativeEvent.contentOffset.y)}
-      scrollEventThrottle={16}
-      extraData={[pendingLabelsBySession, recentClock, recentLabels, state.archivedFilter, state.pending, busy, canReorder, canOpen]}
-      keyExtractor={(row) => row.sessionId}
-      style={{ flex: 1 }}
-      keyboardShouldPersistTaps="handled"
-      contentContainerStyle={{ paddingBottom: metrics.space.xxl + insets.bottom }}
-      refreshControl={<RefreshControl refreshing={refreshing} onRefresh={() => run(refresh)} colors={[colors.text]} tintColor={colors.text} />}
-      ListHeaderComponent={<>
-        {!search && state.pending.length > 0 && <>
-          <SectionHeader title={`待处理 · ${state.pending.length}`} tone="alert" />
-          {state.pending.map(item => {
-            const session = sessionById.get(item.sessionId);
-            const workspaceId = session?.workspaceId ?? item.workspaceId;
-            return <PendingHomeRow key={`${item.kind}:${item.pendingId}`} item={item}
-              sessionTitle={session?.title || item.sessionId} workspaceTitle={workspaceId ? workspaceById.get(workspaceId)?.title : undefined}
-              onPress={busy || !canOpen ? undefined : () => openSession(() => business.openPending(item), "暂时无法打开待处理事项")} />;
-          })}
-        </>}
-        <HomeSessionHeading title={found ? `搜索结果 · ${rows?.length ?? 0}` : rows ? `会话 · ${rows.length}` : "会话"}
-          trailing={<View style={styles.sessionActions}>
-            {!search && showArchivedFilterButton({ workspacesAvailable: state.workspaces !== null }) && (
-              <View style={{ position: "relative" }}>
-                <IconAction label={`筛选会话，当前：${archivedFilterLabel(state.archivedFilter)}`} disabled={busy}
-                  onPress={() => { Keyboard.dismiss(); setSheet("filter"); }}>
-                  <ArchiveIcon size={18} color={!isDefaultArchivedFilter(state.archivedFilter) ? colors.text : colors.textSecondary} />
-                </IconAction>
-                {!isDefaultArchivedFilter(state.archivedFilter) && (
-                  <View pointerEvents="none" style={{ position: "absolute", top: 9, right: 9, width: 7, height: 7, borderRadius: 3.5, backgroundColor: colors.warn }} />
-                )}
-              </View>
-            )}
-            {!search && caps.includes("schedule/read") && <IconAction label="查看定时计划" disabled={busy} onPress={() => {
-              setSheet("schedules");
-              run(async () => { await business.loadSchedules(); }, "无法读取定时计划");
-            }}><ScheduleIcon color={colors.textSecondary} /></IconAction>}
-            <IconAction label="刷新会话" disabled={busy} onPress={() => run(refresh)}><RefreshIcon size={18} color={colors.textSecondary} /></IconAction>
-            {canCreate && <ScalePressable accessibilityRole="button" accessibilityLabel="新建会话" accessibilityState={{ disabled: busy }}
-              disabled={busy} onPress={createSession} containerStyle={styles.createButton}
-              style={({ pressed }) => ({
-                minHeight: 44,
-                paddingHorizontal: metrics.space.md + 2,
-                borderRadius: 16,
-                flexDirection: "row",
-                alignItems: "center",
-                justifyContent: "center",
-                gap: 6,
-                backgroundColor: colors.text,
-                opacity: busy ? 0.45 : pressed ? 0.84 : 1,
-              })}>
-              <PlusIcon size={13} color={colors.invert} />
-              <Text style={text(fonts.small, { color: colors.invert, weight: "600" })}>新建</Text>
-            </ScalePressable>}
-          </View>} />
-        {!search && !isDefaultArchivedFilter(state.archivedFilter) && (
-          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingHorizontal: metrics.space.xl, paddingBottom: metrics.space.sm, gap: metrics.space.sm }}>
-            <Badge label={archivedFilterLabel(state.archivedFilter)} tone="idle" />
-            <Pressable accessibilityRole="button" accessibilityLabel="恢复隐藏已归档" disabled={busy}
-              onPress={() => run(async () => { await business.setArchivedFilter("hide"); }, "无法切换筛选")}
-              style={({ pressed }) => ({ minHeight: 34, paddingHorizontal: metrics.space.sm, justifyContent: "center", opacity: busy ? 0.45 : pressed ? 0.7 : 1 })}>
-              <Text style={text(fonts.tiny, { color: colors.textSecondary, weight: "600" })}>恢复默认</Text>
-            </Pressable>
-          </View>
-        )}
-      </>}
-      ListEmptyComponent={rows === null
-        ? <Hint style={{ padding: metrics.space.xl }}>{refreshing ? "正在读取会话…" : "暂无可显示的会话"}</Hint>
-        : <Hint style={{ padding: metrics.space.xl }}>
-            {found ? "没有匹配的会话" : state.archivedFilter === "only" ? "没有已归档的会话" : "这个工作区还没有可见会话"}
-          </Hint>}
-      ListFooterComponent={found?.nextCursor
-        ? <ActionButton label="更多搜索结果" disabled={busy || found.query !== query.trim()} onPress={() => searchSessions(true)}
-            style={{ alignSelf: "center", marginTop: metrics.space.lg }} />
-        : undefined}
-      renderItem={({ item: row }) => {
-        const title = row.title || row.sessionId;
-        const archived = isArchivedSession(row);
-        const showWorkspace = state.workspaceId === null || search;
-        const workspaceLabel = showWorkspace && row.workspaceId ? workspaceById.get(row.workspaceId)?.title : undefined;
-        const pendingLabels = pendingLabelsBySession.get(row.sessionId);
-        const recentLabel = recentLabels.get(row.sessionId);
-        const recentTone = recentTones.get(row.sessionId) ?? "muted";
-        const timeLabel = formatRelativeTime(row.updatedAt, recentClock);
-        const context = [...(pendingLabels ?? []), row.running && "运行中", recentLabel, row.pinned && "置顶",
-          archived && "已归档", workspaceLabel].filter(Boolean).join(" · ");
-        const reorder = reorderActions.get(row.sessionId);
-        const grip = reorder && (reorder.up || reorder.down)
-          ? <HomeSessionGrip row={row} label={title} disabled={busy} canMoveUp={reorder.up} canMoveDown={reorder.down} />
-          : canReorder ? <View style={styles.gripInset} /> : undefined;
-        const stateKind = pendingLabels ? "pending" : row.running ? "running" : archived ? "archived" : row.pinned ? "pinned" : "idle";
-        return <HomeSessionRow title={title} grip={grip} context={context} timeLabel={timeLabel} muted={archived}
-          stateKind={stateKind}
-          dotColor={pendingLabels ? colors.warn : row.running ? colors.online : undefined}
-          disabled={busy || !canOpen || drag.activeId !== null} manageDisabled={busy || drag.activeId !== null} onManage={() => manage(row)}
-          onPress={() => openSession(() => business.openHistory(row.sessionId), "暂时无法打开会话")}>
-          {pendingLabels && [...pendingLabels].map(label => <Badge key={label} label={label} tone={label === "待审批" ? "warn" : "idle"} />)}
-          {row.running && <Badge label="运行中" tone="running" />}
-          {recentLabel && <Badge label={recentLabel} tone={recentTone} />}
-          {row.pinned && <HomePinnedBadge />}
-          {archived && <Badge label="已归档" tone="muted" />}
-          {workspaceLabel && <View style={{ backgroundColor: colors.bgRow, borderRadius: 6, paddingHorizontal: 6, paddingVertical: 2, maxWidth: "100%" }}>
-            <Text numberOfLines={1} style={text(fonts.micro, { color: colors.textSecondary, weight: "500" })}>{workspaceLabel}</Text>
-          </View>}
-        </HomeSessionRow>;
-      }}
-    />
-    </HomeSessionDragContext.Provider>
+    {groupedMode ? (
+      <FlatList<WorkspaceTreeItem<PlatformBusinessSession>>
+        data={treeItems}
+        extraData={[pendingLabelsBySession, recentClock, recentLabels, state.archivedFilter, state.pending, busy, canOpen, groupOverrides]}
+        keyExtractor={(item) => item.key}
+        style={{ flex: 1 }}
+        keyboardShouldPersistTaps="handled"
+        contentContainerStyle={{ paddingBottom: metrics.space.xxl + insets.bottom }}
+        refreshControl={listRefreshControl}
+        ListHeaderComponent={listHeader}
+        ListEmptyComponent={listEmpty}
+        ListFooterComponent={listFooter}
+        renderItem={({ item }) => {
+          if (item.kind === "group") {
+            const { group, expanded } = item;
+            return (
+              <HomeWorkspaceGroupHeader
+                title={group.title}
+                count={group.sessionCount}
+                kind={group.kind}
+                expanded={expanded}
+                expandable={group.sessions.length > 0}
+                pendingCount={group.pendingCount}
+                runningCount={group.runningCount}
+                disabled={busy}
+                onToggle={() => toggleWorkspaceGroup(group.id, expanded)}
+                onFocus={group.workspaceId !== null ? () => selectWorkspace(group.workspaceId) : undefined}
+              />
+            );
+          }
+          return renderSessionRow(item.session, {
+            treeLine: { isFirst: item.isFirst, isLast: item.isLast },
+            showWorkspaceBadge: item.groupId === "__pinned__",
+            disableDrag: true,
+          });
+        }}
+      />
+    ) : (
+      <HomeSessionDragContext.Provider value={drag}>
+      <FlatList<PlatformBusinessSession>
+        data={drag.rows}
+        CellRendererComponent={HomeSessionCell}
+        scrollEnabled={!drag.activeId}
+        removeClippedSubviews={false}
+        onLayout={event => drag.onViewport(event.nativeEvent.layout.height)}
+        onScroll={event => drag.onScroll(event.nativeEvent.contentOffset.y)}
+        scrollEventThrottle={16}
+        extraData={[pendingLabelsBySession, recentClock, recentLabels, state.archivedFilter, state.pending, busy, canReorder, canOpen]}
+        keyExtractor={(row) => row.sessionId}
+        style={{ flex: 1 }}
+        keyboardShouldPersistTaps="handled"
+        contentContainerStyle={{ paddingBottom: metrics.space.xxl + insets.bottom }}
+        refreshControl={listRefreshControl}
+        ListHeaderComponent={listHeader}
+        ListEmptyComponent={listEmpty}
+        ListFooterComponent={listFooter}
+        renderItem={({ item: row }) => renderSessionRow(row)}
+      />
+      </HomeSessionDragContext.Provider>
+    )}
     <HomeWorkspaceSheet visible={visible && sheet === "workspaces"} workspaces={state.workspaces} workspaceId={state.workspaceId}
       bottomInset={insets.bottom} onClose={closeSheet} onSelect={selectWorkspace} countLabel={row => `${row.sessionCount} 个可见会话`} />
     <CodexSheet visible={visible && sheet === "filter"} title="筛选会话" bottomInset={insets.bottom} onClose={closeSheet}>
@@ -592,7 +688,7 @@ function PendingHomeRow({ item, sessionTitle, workspaceTitle, onPress }: {
   const context = [sessionTitle, workspaceTitle, !item.answerable && "仅查看"].filter(Boolean).join(" · ");
   const isApproval = item.kind === "approval";
   const content = <>
-    <CardIconTile size={34} tone={isApproval ? "amber" : "cyan"}>
+    <CardIconTile size={34} tone="neutral">
       {isApproval ? <AlertCircleIcon size={16} color={colors.warn} /> : <QuestionCircleIcon size={16} color={colors.text} />}
     </CardIconTile>
     <View style={{ flex: 1, gap: 4, minWidth: 0 }}>
@@ -604,7 +700,7 @@ function PendingHomeRow({ item, sessionTitle, workspaceTitle, onPress }: {
     </View>
     {onPress && <ChevronRightIcon color={colors.textSecondary} />}
   </>;
-  const cardStyle = [styles.pendingCard, { borderColor: isApproval ? colors.warn : colors.borderStrong, backgroundColor: colors.bgElevated }];
+  const cardStyle = [styles.pendingCard, { borderColor: colors.borderStrong, backgroundColor: colors.bgElevated }];
   if (!onPress) return <View style={[cardStyle, styles.pendingInner]}>{content}</View>;
   return <View style={cardStyle}>
     <Pressable accessibilityRole="button" accessibilityLabel={[label, subject, context].filter(Boolean).join("，")}
@@ -646,6 +742,7 @@ const styles = StyleSheet.create({
   forkConfirm: { paddingHorizontal: metrics.space.xl, paddingVertical: metrics.space.sm, gap: metrics.space.lg },
   forkActions: { flexDirection: "row", flexWrap: "wrap", justifyContent: "flex-end", gap: metrics.space.sm },
   sessionActions: { maxWidth: "100%", flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 4 },
+  expandAllButton: { minHeight: 36, minWidth: 44, paddingHorizontal: 10, borderRadius: 12, alignItems: "center", justifyContent: "center" },
   createButton: { marginLeft: metrics.space.xs },
   pendingCard: { marginHorizontal: metrics.space.lg, marginBottom: metrics.space.sm, borderRadius: metrics.radius.card, borderWidth: 1, overflow: "hidden" },
   pendingInner: { minHeight: 56, flexDirection: "row", alignItems: "center", gap: metrics.space.md, paddingHorizontal: metrics.space.md, paddingVertical: metrics.space.md },

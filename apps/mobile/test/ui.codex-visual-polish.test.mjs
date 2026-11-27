@@ -17,6 +17,11 @@ import {
   normalizeAvatarPreset,
   resolveAssistantDisplayName,
 } from "../src/theme/appearance-identity.ts";
+import {
+  areAllGroupsExpanded,
+  buildWorkspaceGroups,
+  flattenWorkspaceTree,
+} from "../src/ui/codex/home-workspace-tree.ts";
 
 test("classifyFileIcon classifies DSH deliverables and diff paths across POSIX and Windows paths", () => {
   assert.deepEqual(classifyFileIcon("GTA6_兼容层_优化建议_v2_2026-11-26.md"), { kind: "markdown", badge: "MD" });
@@ -143,4 +148,61 @@ test("appearance identity helpers sanitize assistant names, monograms, presets, 
   assert.equal(normalizeAvatarPreset("custom", false), "whale");
   assert.equal(normalizeAvatarPreset("custom", true), "custom");
   assert.equal(normalizeAvatarPreset("unknown", true), "whale");
+});
+
+test("buildWorkspaceGroups and flattenWorkspaceTree organize pinned, workspace, and unassigned hierarchy", () => {
+  const workspaces = [
+    { workspaceId: "ws-default", title: "default-workspace", sessionCount: 2 },
+    { workspaceId: "ws-empty", title: "empty-workspace", sessionCount: 0 },
+    { workspaceId: "ws-mobile", title: "dsh-mobile", sessionCount: 2 },
+  ];
+  const sessions = [
+    { sessionId: "s-pin", title: "置顶排查", workspaceId: "ws-mobile", pinned: true, updatedAt: "2026-11-27T01:00:00Z" },
+    { sessionId: "s-run", title: "重建树状列表", workspaceId: "ws-mobile", running: true, updatedAt: "2026-11-27T02:00:00Z" },
+    { sessionId: "s-1", title: "GTA6 调度", workspaceId: "ws-default", updatedAt: "2026-11-27T01:30:00Z" },
+    { sessionId: "s-2", title: "D 盘清理", workspaceId: "ws-default", updatedAt: "2026-11-27T01:10:00Z" },
+    { sessionId: "s-extra", title: "未知工作区会话", workspaceId: "ws-extra", updatedAt: "2026-11-27T00:50:00Z" },
+    { sessionId: "s-none", title: "游离会话", updatedAt: "2026-11-27T00:40:00Z" },
+  ];
+  const pendingSessionIds = new Set(["s-2"]);
+
+  const groups = buildWorkspaceGroups({ sessions, workspaces, pendingSessionIds });
+  assert.deepEqual(
+    groups.map(g => ({ id: g.id, kind: g.kind, workspaceId: g.workspaceId, count: g.sessionCount, pending: g.pendingCount, running: g.runningCount })),
+    [
+      { id: "__pinned__", kind: "pinned", workspaceId: null, count: 1, pending: 0, running: 0 },
+      { id: "ws:ws-default", kind: "workspace", workspaceId: "ws-default", count: 2, pending: 1, running: 0 },
+      { id: "ws:ws-mobile", kind: "workspace", workspaceId: "ws-mobile", count: 1, pending: 0, running: 1 },
+      { id: "ws:ws-extra", kind: "workspace", workspaceId: "ws-extra", count: 1, pending: 0, running: 0 },
+      { id: "__unassigned__", kind: "unassigned", workspaceId: null, count: 1, pending: 0, running: 0 },
+    ],
+  );
+
+  // Default expand: pinned + live (pending/running) groups expanded; passive groups collapsed when total > 3
+  const defaultFlat = flattenWorkspaceTree(groups);
+  assert.deepEqual(
+    defaultFlat.map(item => item.kind === "group" ? `G:${item.group.id}:${item.expanded}` : `S:${item.session.sessionId}:${item.isFirst}:${item.isLast}`),
+    [
+      "G:__pinned__:true",
+      "S:s-pin:true:true",
+      "G:ws:ws-default:true",
+      "S:s-1:true:false",
+      "S:s-2:false:true",
+      "G:ws:ws-mobile:true",
+      "S:s-run:true:true",
+      "G:ws:ws-extra:false",
+      "G:__unassigned__:false",
+    ],
+  );
+  assert.equal(areAllGroupsExpanded(groups), false);
+
+  // Explicit overrides + expand all / collapse all behavior
+  const allOpen = { "__pinned__": true, "ws:ws-default": true, "ws:ws-mobile": true, "ws:ws-extra": true, "__unassigned__": true };
+  assert.equal(areAllGroupsExpanded(groups, allOpen), true);
+  assert.equal(flattenWorkspaceTree(groups, { ...allOpen, "ws:ws-default": false }).some(item => item.kind === "session" && item.session.sessionId === "s-1"), false);
+
+  // Cached collapse-by-default keeps pinned + active expanded and leaves passive workspace groups collapsed
+  const cachedFlat = flattenWorkspaceTree(groups, {}, { collapseWorkspacesByDefault: true });
+  assert.equal(cachedFlat.find(item => item.kind === "group" && item.group.id === "ws:ws-extra")?.expanded, false);
+  assert.equal(cachedFlat.find(item => item.kind === "group" && item.group.id === "__pinned__")?.expanded, true);
 });
