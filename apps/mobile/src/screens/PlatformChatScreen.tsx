@@ -1,6 +1,6 @@
 import { CAP_ATTACHMENT, CAP_PLATFORM_SESSION_ACCESS, CAP_SESSION_ATTACHMENT, CAP_SESSION_REFERENCES, CAP_SESSION_TURN_DIFF, GOAL_MAX_OBJECTIVE_CHARS, type SessionGoalAction, type DeliverableTarget, type HostCommandSummary, type HostSkillSummary, type ImageMediaType, type ModelSelection, type QuestionItem, type SessionJob, type SessionRecord, type SessionSubagent } from "@dsh-mobile/protocol";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { Alert, AppState, FlatList, Keyboard, Pressable, Share, Text, TextInput, View } from "react-native";
+import { Alert, Animated, AppState, Easing, FlatList, Keyboard, Pressable, Share, Text, TextInput, View } from "react-native";
 
 import { getNativeModule } from "../../modules/dsh-mobile-native/index.ts";
 import { DEFAULT_ATTACHMENT_LIMITS } from "../attachments/limits.ts";
@@ -33,6 +33,9 @@ import { AttachmentDock } from "../ui/codex/AttachmentDock.tsx";
 import { copyOrShareText } from "../ui/codex/copy-text.ts";
 import { DeliverablePreviewModal } from "../ui/codex/DeliverablePreview.tsx";
 import { ChatRow, CompactionStatusRow } from "../ui/codex/ChatRows.tsx";
+import { ChatTurnScrubber } from "../ui/codex/ChatTurnScrubber.tsx";
+import { FileTypeBadge } from "../ui/codex/FileTypeBadge.tsx";
+import { activeTurnIndexFromVisibleRows, extractTurnAnchors, type TurnAnchor } from "../ui/codex/turn-scrubber-model.ts";
 import { TurnDiffPanel } from "../ui/codex/TurnDiffPanel.tsx";
 import { CodexComposer, ComposerIconButton } from "../ui/codex/Composer.tsx";
 import { ComposerSuggestions, type ComposerSuggestion } from "../ui/codex/ComposerSuggestions.tsx";
@@ -217,7 +220,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
 }) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
-  const { settings } = useTheme();
+  const { settings, reduceMotion } = useTheme();
   const insets = useScreenInsets();
   const showToast = useAppStore((storeState) => storeState.showToast);
   const pluginClipboard = useAppStore((storeState) => storeState.deps.pluginClipboard);
@@ -268,6 +271,8 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
   const [expandedTools, setExpandedTools] = useState<ReadonlySet<string>>(() => new Set());
   const [reasoning, setReasoning] = useState("");
   const [awayFromLatest, setAwayFromLatest] = useState(false);
+  const [activeTurnIndex, setActiveTurnIndex] = useState(-1);
+  const jumpAnim = useRef(new Animated.Value(0)).current;
   const transcriptRef = useRef<FlatList<TranscriptRow>>(null);
   const [forkPoint, setForkPoint] = useState<{ atSeq: number; turn?: number; time: number } | null>(null);
   const [forkNotice, setForkNotice] = useState("");
@@ -1449,7 +1454,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
           const office = previewMode(name, kind) === "office";
           return <Card key={`${seq}:${index}`}>
             <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm }}>
-              <FileIcon size={16} color={colors.textSecondary} />
+              <FileTypeBadge name={name} size={36} />
               <Text selectable style={text(fonts.small, { color: colors.text, weight: "600", flex: 1 })}>{name}</Text>
             </View>
             {inWorkspace === true && absent !== true ? <View style={{ flexDirection: "row", flexWrap: "wrap", gap: metrics.space.sm }}>
@@ -1487,9 +1492,53 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
 
   const initialLoading = state.history === null && (refreshing || state.historyStatus === "loading");
   const olderLoading = loadingOlder || state.chat?.loadingHistory === true;
+  const turnAnchors = useMemo(() => extractTurnAnchors(rows), [rows]);
+  const turnAnchorsRef = useRef(turnAnchors);
+  turnAnchorsRef.current = turnAnchors;
+  const rowsRef = useRef(rows);
+  rowsRef.current = rows;
+  const viewabilityConfig = useRef({ itemVisiblePercentThreshold: 20 });
+  const onViewableItemsChanged = useRef(({ viewableItems }: { viewableItems: Array<{ index?: number | null | undefined }> }) => {
+    const indices = viewableItems.map((entry) => entry.index).filter((value): value is number => typeof value === "number");
+    const next = activeTurnIndexFromVisibleRows(turnAnchorsRef.current, indices);
+    setActiveTurnIndex((prev) => (prev === next ? prev : next));
+  });
+  useEffect(() => {
+    if (turnAnchors.length === 0) {
+      setActiveTurnIndex(-1);
+    } else if (activeTurnIndex < 0 || activeTurnIndex >= turnAnchors.length) {
+      setActiveTurnIndex(turnAnchors.length - 1);
+    }
+  }, [activeTurnIndex, turnAnchors.length]);
+  useEffect(() => {
+    const target = awayFromLatest ? 1 : 0;
+    if (reduceMotion) {
+      jumpAnim.setValue(target);
+      return;
+    }
+    Animated.timing(jumpAnim, {
+      toValue: target,
+      duration: awayFromLatest ? 180 : 140,
+      easing: awayFromLatest ? Easing.out(Easing.cubic) : Easing.in(Easing.cubic),
+      useNativeDriver: true,
+      isInteraction: false,
+    }).start();
+  }, [awayFromLatest, jumpAnim, reduceMotion]);
+  const scrollToTurn = (anchor: TurnAnchor) => {
+    Keyboard.dismiss();
+    const listRows = rowsRef.current;
+    const index = listRows.findIndex((row) => row.key === anchor.rowKey);
+    const targetIndex = index >= 0 ? index : anchor.rowIndex;
+    if (targetIndex < 0 || targetIndex >= listRows.length) return;
+    transcriptRef.current?.scrollToIndex({
+      index: targetIndex,
+      animated: !reduceMotion,
+      viewPosition: 0.75,
+    });
+  };
   const jumpToLatest = () => {
     Keyboard.dismiss();
-    transcriptRef.current?.scrollToOffset({ offset: 0, animated: true });
+    transcriptRef.current?.scrollToOffset({ offset: 0, animated: !reduceMotion });
   };
   const settledCompact = compactOutcome && chatForRows ? findCompactionCommand(chatForRows.items, compactOutcome.afterSeq, compactOutcome.commandId) : undefined;
   const compactDisplay = compactOutcome && settledCompact?.status !== "success" && settledCompact?.status !== "error" ? compactOutcome : undefined;
@@ -1504,12 +1553,64 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
         pendingApproval={pendingApproval} setPendingApproval={setPendingApproval} />
     </View>)}
   </View> : undefined;
-  const latestShortcut = awayFromLatest && <View style={{ alignItems: "flex-end" }}>
-    <Pill onPress={jumpToLatest} accessibilityLabel={pendingCount ? `定位到${pendingCount}项待处理` : "回到最新"} style={{ minHeight: 44 }}>
-      <ChevronDownIcon color={colors.textSecondary} />
-      <Text style={muted}>{pendingCount ? `待处理 · ${pendingCount}` : "回到最新"}</Text>
-    </Pill>
-  </View>;
+  const jumpScale = jumpAnim.interpolate({ inputRange: [0, 1], outputRange: [0.85, 1] });
+  const jumpTranslateY = jumpAnim.interpolate({ inputRange: [0, 1], outputRange: [10, 0] });
+  const floatingJumpButton = (
+    <Animated.View
+      pointerEvents={awayFromLatest ? "auto" : "none"}
+      style={{
+        position: "absolute",
+        right: 16,
+        bottom: 12,
+        opacity: jumpAnim,
+        transform: [{ scale: jumpScale }, { translateY: jumpTranslateY }],
+      }}
+    >
+      {pendingCount > 0 ? (
+        <Pill
+          onPress={jumpToLatest}
+          accessibilityLabel={`定位到${pendingCount}项待处理`}
+          style={{
+            minHeight: 44,
+            borderRadius: 22,
+            borderColor: colors.warn,
+            backgroundColor: colors.bgElevated,
+            elevation: 5,
+            shadowColor: "#000000",
+            shadowOpacity: 0.22,
+            shadowRadius: 8,
+            shadowOffset: { width: 0, height: 3 },
+          }}
+        >
+          <ChevronDownIcon size={13} color={colors.warn} />
+          <Text style={text(fonts.small, { color: colors.warn, weight: "600" })}>{`待处理 · ${pendingCount}`}</Text>
+        </Pill>
+      ) : (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="回到最新"
+          onPress={jumpToLatest}
+          style={({ pressed }) => ({
+            width: 44,
+            height: 44,
+            borderRadius: 22,
+            alignItems: "center",
+            justifyContent: "center",
+            borderWidth: 1,
+            borderColor: colors.borderStrong,
+            backgroundColor: pressed ? colors.bgRow : colors.bgElevated,
+            elevation: 5,
+            shadowColor: "#000000",
+            shadowOpacity: 0.22,
+            shadowRadius: 8,
+            shadowOffset: { width: 0, height: 3 },
+          })}
+        >
+          <ChevronDownIcon size={15} color={colors.text} />
+        </Pressable>
+      )}
+    </Animated.View>
+  );
   const avatarStatus = sessionAvatarFromChat({
     connection: !supportsFollow ? "history" : state.following ? "live" : initialLoading || refreshing ? "connecting" : "disconnected",
     chat: state.chat,
@@ -1554,8 +1655,20 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
     </View>
     {sessionPanels}
     <KeyboardViewport>
+      <View style={{ flex: 1, position: "relative" }}>
       <FlatList<TranscriptRow> ref={transcriptRef} inverted data={rows} extraData={expandedTools} keyExtractor={(row) => row.key} style={{ flex: 1 }} keyboardShouldPersistTaps="handled"
         onScroll={({ nativeEvent }) => setAwayFromLatest(nativeEvent.contentOffset.y > 112)} scrollEventThrottle={64}
+        onViewableItemsChanged={onViewableItemsChanged.current}
+        viewabilityConfig={viewabilityConfig.current}
+        onScrollToIndexFailed={(info) => {
+          transcriptRef.current?.scrollToOffset({ offset: Math.max(0, info.averageItemLength * info.index), animated: false });
+          setTimeout(() => {
+            if (!mounted.current) return;
+            if (info.index < rowsRef.current.length) {
+              transcriptRef.current?.scrollToIndex({ index: info.index, animated: !reduceMotion, viewPosition: 0.75 });
+            }
+          }, 80);
+        }}
         maintainVisibleContentPosition={{ minIndexForVisible: 0, autoscrollToTopThreshold: 36 }}
         contentContainerStyle={{ paddingHorizontal: metrics.space.lg, paddingVertical: metrics.space.sm, gap: metrics.space.md }}
         ListEmptyComponent={state.history === null || pendingHere.length === 0 ? <View style={{ alignItems: "center", paddingVertical: metrics.space.xl, gap: metrics.space.sm }}>
@@ -1581,6 +1694,11 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
           } : undefined}
           {...(state.caps.includes("file") ? { onOpenDeliverable: selectFile } : {})}
           {...(state.caps.includes(CAP_SESSION_ATTACHMENT) ? { onOpenImageAttachment: openImageAttachment } : {})} />} />
+        {settings.showSessionTurnScrubber && (
+          <ChatTurnScrubber anchors={turnAnchors} activeIndex={activeTurnIndex} hasMore={state.chat?.hasMore === true} onSelectTurn={scrollToTurn} />
+        )}
+        {floatingJumpButton}
+      </View>
       {canWrite ? <CodexComposer value={draft.text} onChange={editComposerText} {...composerTrigger.input} suggestions={suggestions}
         onSend={() => {
           if (!compactDraft) { send(); return; }
@@ -1603,7 +1721,6 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
         sendLabel={activeTurn ? "排队发送" : "发送消息"}
         placeholder={activeTurn ? "追加消息…" : "发送消息…"} disabled={busy || !draftReady} canSend={canSend}
         sending={sending} bottomInset={insets.bottom} dock={queueDock} accessory={<>
-          {latestShortcut}
           {draft.attachments.length > 0 && <AttachmentDock drafts={draft.attachments} uploads={uploads} disabled={busy}
             onRemove={removeAttachment} onRetry={(item) => run(async () => await uploadDraft(item) ? "附件已上传" : "附件上传失败，可重试或移除")} />}
           {draft.skill && <Pressable accessibilityRole="button" accessibilityLabel={`移除技能 ${draft.skill}`} disabled={busy}
@@ -1623,7 +1740,6 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
           {showNotice(draftNotice, true)}
           {sheet === null && showNotice(busy && !sending ? "操作提交中…" : notice)}
         </>} /> : <View style={{ paddingHorizontal: metrics.space.lg, paddingBottom: insets.bottom }}>
-          {latestShortcut}
           {queueDock}
            {sheet === null && showNotice(busy ? "操作提交中…" : notice)}
         </View>}

@@ -2,7 +2,9 @@ import { Pressable, Text, View } from "react-native";
 
 import type { ChatToolItem } from "../../contracts/chat.ts";
 import { clampText } from "../../store/logic.ts";
-import { GearIcon } from "./icons.tsx";
+import { CardIconTile, ToolKindIcon } from "./FileTypeBadge.tsx";
+import { ChevronRightIcon, GearIcon } from "./icons.tsx";
+import { PulseView, RotatingChevron } from "./Motion.tsx";
 import { Badge, text } from "./Primitives.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
 import { summarizeToolArgs, toolGroupSummary } from "./tool-presentation.ts";
@@ -22,11 +24,12 @@ export function ToolCallPill({ item, onOpen }: { item: ChatToolItem; onOpen: (it
   const name = item.toolName || "工具";
   const summary = summarizeToolArgs(item.argsText);
   const borderColor = item.status === "error" ? colors.danger : colors.border;
+  const iconColor = item.status === "error" ? colors.danger : item.status === "running" ? colors.online : colors.textSecondary;
   return <Pressable accessibilityRole="button" accessibilityLabel={`工具调用 ${name}，${status.label}，查看详情`}
-    onPress={() => onOpen(item)} style={({ pressed }) => ({ minHeight: 44, paddingHorizontal: metrics.space.md,
-      paddingVertical: metrics.space.xs, borderRadius: 10, backgroundColor: colors.bgElevated, borderWidth: 1, borderColor,
+    onPress={() => onOpen(item)} style={({ pressed }) => ({ minHeight: 46, paddingHorizontal: metrics.space.md,
+      paddingVertical: metrics.space.xs, borderRadius: 12, backgroundColor: colors.bgElevated, borderWidth: 1, borderColor,
       flexDirection: "row", alignItems: "center", gap: metrics.space.sm, opacity: pressed ? 0.75 : 1 })}>
-    <GearIcon size={14} color={item.status === "error" ? colors.danger : colors.textSecondary} />
+    <ToolKindIcon toolName={item.toolName} size={15} color={iconColor} />
     <Text numberOfLines={1} ellipsizeMode="middle" style={text(fonts.small, {
       color: colors.text, mono: true, weight: "600", flexShrink: 1, maxWidth: summary ? "42%" : undefined,
     })}>{name}</Text>
@@ -34,8 +37,10 @@ export function ToolCallPill({ item, onOpen }: { item: ChatToolItem; onOpen: (it
       : <View style={{ flex: 1 }} />}
     {item.view && <Text style={text(fonts.micro, { color: colors.textTertiary })}>卡片</Text>}
     {item.truncated && <Text style={text(fonts.micro, { color: colors.warn })}>截断</Text>}
-    <Badge label={status.label} tone={status.tone} />
-    <Text style={text(fonts.tiny, { color: colors.textTertiary })}>▸</Text>
+    <PulseView active={item.status === "running"} minOpacity={0.55} duration={850}>
+      <Badge label={status.label} tone={status.tone} />
+    </PulseView>
+    <ChevronRightIcon size={11} color={colors.textTertiary} />
   </Pressable>;
 }
 
@@ -48,18 +53,24 @@ export function ToolCallGroup({ items, expanded, onToggle, onOpen }: {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
   const summary = toolGroupSummary(items);
-  const tone = summary.errors > 0 ? colors.danger : summary.running > 0 ? colors.accent : colors.textSecondary;
-  return <View style={{ borderRadius: 10, borderWidth: 1, borderColor: summary.errors > 0 ? colors.danger : colors.border,
+  const tone = summary.errors > 0 ? colors.danger : summary.running > 0 ? colors.online : colors.textSecondary;
+  const tileTone = summary.errors > 0 ? "red" : summary.running > 0 ? "green" : "neutral";
+  return <View style={{ borderRadius: 12, borderWidth: 1, borderColor: summary.errors > 0 ? colors.danger : colors.border,
     backgroundColor: colors.bgElevated, overflow: "hidden" }}>
     <Pressable accessibilityRole="button" accessibilityState={{ expanded }}
       accessibilityLabel={`工具调用 ${items.length} 次，${summary.status}，${expanded ? "收起" : "展开"}`}
       onPress={onToggle} style={({ pressed }) => ({ minHeight: 48, paddingHorizontal: metrics.space.md, paddingVertical: metrics.space.sm,
         flexDirection: "row", alignItems: "center", gap: metrics.space.sm, opacity: pressed ? 0.75 : 1 })}>
-      <GearIcon size={14} color={tone} />
-      <Text style={text(fonts.small, { flex: 1, color: tone, weight: "500" })}>
+      <CardIconTile size={26} tone={tileTone}>
+        <GearIcon size={13} color={tone} />
+      </CardIconTile>
+      <Text style={text(fonts.small, { flex: 1, color: summary.errors > 0 ? colors.danger : colors.text, weight: "500" })}>
         {`${items.length} 次工具调用${summary.errors ? ` · ${summary.errors} 项失败` : ""}${summary.running ? ` · ${summary.running} 项执行中` : ""}`}
       </Text>
-      <Text style={text(fonts.tiny, { color: colors.textTertiary })}>{expanded ? "收起 ▾" : "展开 ▸"}</Text>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+        <Text style={text(fonts.tiny, { color: colors.textTertiary })}>{expanded ? "收起" : "展开"}</Text>
+        <RotatingChevron expanded={expanded} collapsedDeg={-90} expandedDeg={0} size={11} color={colors.textTertiary} />
+      </View>
     </Pressable>
     {expanded && <View style={{ borderTopWidth: 1, borderTopColor: colors.border, padding: metrics.space.sm, gap: metrics.space.xs }}>
       {items.map((item) => <ToolCallPill key={item.id} item={item} onOpen={onOpen} />)}

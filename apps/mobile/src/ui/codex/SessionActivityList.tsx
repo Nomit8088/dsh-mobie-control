@@ -4,7 +4,7 @@ import { Pressable, ScrollView, Text, View } from "react-native";
 
 import { JobStatusBadge, JobStopButton } from "./ActivityDetailViews.tsx";
 import { jobSummaryLabel, type JobOutputBuffer } from "./activity-helpers.ts";
-import { ChevronDownIcon } from "./icons.tsx";
+import { RotatingChevron } from "./Motion.tsx";
 import { ActionButton, Badge, Card, text } from "./Primitives.tsx";
 import { SessionActionIcon } from "./SessionActionIcon.tsx";
 import { formatByteSize } from "./session-progress.ts";
@@ -129,9 +129,7 @@ function ActivityRow({ kind, label, expanded, divider, indent = 0, status, actio
         <SessionActionIcon kind={kind} />
         <Text numberOfLines={1} style={text(fonts.small, { color: colors.text, weight: "600", flex: 1, minWidth: 0 })}>{label}</Text>
         {status}
-        <View style={{ transform: [{ rotate: expanded ? "180deg" : "0deg" }] }}>
-          <ChevronDownIcon color={colors.textSecondary} />
-        </View>
+        <RotatingChevron expanded={expanded} collapsedDeg={0} expandedDeg={180} color={colors.textSecondary} />
       </Pressable>
       {action}
     </View>

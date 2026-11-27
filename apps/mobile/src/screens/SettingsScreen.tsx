@@ -1,18 +1,27 @@
 import { platformPushStatusLabel, unsupportedPlatformPush } from "../store/platform-push.ts";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
-import { Image, Pressable, Text, View, useWindowDimensions } from "react-native";
+import { Image, Pressable, Text, TextInput, View, useWindowDimensions } from "react-native";
 
 import whaleMark from "../../assets/brand/whale-maid.png";
 import { useNotificationSettings } from "../native/notification-settings.ts";
 import { useAppStore } from "../store/AppStoreProvider.tsx";
 import { emptyPlatformBackground, type PlatformBackgroundServiceState } from "../store/platform-background.ts";
 import { noComputersSubscription } from "../store/platform-computers.ts";
+import {
+  ASSISTANT_AVATAR_PRESETS,
+  DEFAULT_ASSISTANT_NAME,
+  MAX_ASSISTANT_NAME_LENGTH,
+  normalizeAssistantName,
+  resolveAssistantDisplayName,
+} from "../theme/appearance-identity.ts";
+import { pickCustomAvatarImage } from "../theme/avatar-picker.ts";
 import { type FontScaleName, type ThemeMode } from "../theme/neumorphism.ts";
 import { useTheme } from "../theme/ThemeProvider.tsx";
+import { SessionAvatar } from "../ui/brand/SessionAvatar.tsx";
 import { DiagnosticsCard } from "../ui/codex/DiagnosticsCard.tsx";
 import { InfoIcon, LaptopIcon, RefreshIcon } from "../ui/codex/icons.tsx";
 import { ManagementGroup, ManagementHero, ManagementPage, ManagementRow } from "../ui/codex/ManagementPage.tsx";
-import { text } from "../ui/codex/Primitives.tsx";
+import { ActionButton, text } from "../ui/codex/Primitives.tsx";
 import { metrics, useCodexColors, useCodexFonts, useCodexFontScale } from "../ui/codex/tokens.ts";
 import { NeuSwitch } from "../ui/neu/controls.tsx";
 import { AppUpdateCard } from "../update/AppUpdateCard.tsx";
@@ -180,8 +189,51 @@ export function SettingsNotificationsScreen() {
 
 export function SettingsAppearanceScreen() {
   const back = useAppStore((state) => state.back);
-  const { settings, setMode, setFontScale, setSimplifiedShadows,
-    setShowSessionGoal, setShowSessionSendQueue, setShowSessionActivities } = useTheme();
+  const showToast = useAppStore((state) => state.showToast);
+  const colors = useCodexColors();
+  const fonts = useCodexFonts();
+  const {
+    settings,
+    assistantAvatarUri,
+    setMode,
+    setFontScale,
+    setSimplifiedShadows,
+    setShowSessionGoal,
+    setShowSessionSendQueue,
+    setShowSessionActivities,
+    setShowSessionTurnScrubber,
+    setAssistantName,
+    setAssistantAvatarPreset,
+    setCustomAssistantAvatar,
+    resetAssistantIdentity,
+  } = useTheme();
+  const [draftName, setDraftName] = useState(settings.assistantName);
+  const [pickingAvatar, setPickingAvatar] = useState(false);
+
+  useEffect(() => {
+    setDraftName(settings.assistantName);
+  }, [settings.assistantName]);
+
+  const normalizedDraft = normalizeAssistantName(draftName);
+  const nameChanged = normalizedDraft !== settings.assistantName;
+  const hasCustomIdentity =
+    settings.assistantName !== "" || settings.assistantAvatarPreset !== "whale" || assistantAvatarUri !== null;
+
+  const chooseCustomAvatar = () => {
+    if (pickingAvatar) return;
+    setPickingAvatar(true);
+    void pickCustomAvatarImage()
+      .then((result) => {
+        if (result.ok) {
+          setCustomAssistantAvatar(result.dataUri);
+          showToast("已更新会话头像图标", "success");
+        } else if (!result.cancelled && result.error) {
+          showToast(result.error, "warn");
+        }
+      })
+      .finally(() => setPickingAvatar(false));
+  };
+
   return (
     <ManagementPage title="外观与显示" onBack={back}>
       <ManagementGroup title="主题">
@@ -189,16 +241,165 @@ export function SettingsAppearanceScreen() {
       </ManagementGroup>
       <ManagementGroup title="显示">
         <AppearanceChoices<FontScaleName> label="字号大小" options={FONT_OPTIONS} value={settings.fontScale} onChange={setFontScale} />
-        <AppearanceSwitch label="减少动画" subtitle="关闭头像呼吸与进度动画"
+        <AppearanceSwitch label="减少动画" subtitle="关闭头像呼吸、面板滑入与交互动效"
           value={settings.simplifiedShadows} onValueChange={setSimplifiedShadows} />
       </ManagementGroup>
-      <ManagementGroup title="会话页面" hint="开启后在主会话显示，关闭后可在右上角「会话详情」查看。设置应用于所有会话。">
+      <ManagementGroup title="会话页面" hint="开启后在主会话显示，关闭后可在右上角「会话详情」查看（记录转轮关闭后不再显示右侧刻度）。设置应用于所有会话。">
         <AppearanceSwitch label="计划" subtitle="在会话顶部显示计划和操作"
           value={settings.showSessionGoal} onValueChange={setShowSessionGoal} />
         <AppearanceSwitch label="发送队列" subtitle="在输入框上方显示待发送消息"
           value={settings.showSessionSendQueue} onValueChange={setShowSessionSendQueue} />
         <AppearanceSwitch label="子代理与后台任务" subtitle="运行状态、记录与输出"
           value={settings.showSessionActivities} onValueChange={setShowSessionActivities} />
+        <AppearanceSwitch label="记录转轮" subtitle="在会话右侧显示快速定位刻度与轮次缩略"
+          value={settings.showSessionTurnScrubber} onValueChange={setShowSessionTurnScrubber} />
+      </ManagementGroup>
+      <ManagementGroup title="会话助手标识" hint="自定义会话顶栏和助手回复左上角的头像图标与显示名称，仅保存在本机。">
+        <View style={{ padding: metrics.space.md, gap: metrics.space.md }}>
+          <View style={{
+            flexDirection: "row",
+            alignItems: "center",
+            gap: metrics.space.md,
+            padding: metrics.space.md,
+            borderRadius: 12,
+            borderWidth: 1,
+            borderColor: colors.border,
+            backgroundColor: colors.bgRow,
+          }}>
+            <SessionAvatar status="processing" variant="header" nameOverride={draftName} />
+            <SessionAvatar status="history" variant="reply" nameOverride={draftName} />
+            <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+              <Text numberOfLines={1} style={text(fonts.body, { color: colors.text, weight: "600" })}>
+                {resolveAssistantDisplayName(draftName)}
+              </Text>
+              <Text style={text(fonts.micro, { color: colors.textTertiary })}>顶栏与回复署名预览</Text>
+            </View>
+          </View>
+
+          <View style={{ gap: metrics.space.xs }}>
+            <Text style={text(fonts.small, { color: colors.textSecondary, weight: "600" })}>显示名称</Text>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm }}>
+              <TextInput
+                accessibilityLabel="会话助手显示名称"
+                placeholder={DEFAULT_ASSISTANT_NAME}
+                placeholderTextColor={colors.textTertiary}
+                maxLength={MAX_ASSISTANT_NAME_LENGTH}
+                value={draftName}
+                onChangeText={setDraftName}
+                returnKeyType="done"
+                style={{
+                  flex: 1,
+                  minHeight: 44,
+                  paddingHorizontal: metrics.space.md,
+                  borderRadius: 12,
+                  borderWidth: 1,
+                  borderColor: colors.border,
+                  backgroundColor: colors.bgRow,
+                  color: colors.text,
+                  fontSize: fonts.body,
+                }}
+              />
+              <ActionButton
+                label="保存名称"
+                size="sm"
+                variant="primary"
+                disabled={!nameChanged}
+                style={{ minHeight: 44 }}
+                onPress={() => {
+                  setAssistantName(draftName);
+                  showToast("已更新会话显示名称", "success");
+                }}
+              />
+            </View>
+          </View>
+
+          <View style={{ gap: metrics.space.xs }}>
+            <Text style={text(fonts.small, { color: colors.textSecondary, weight: "600" })}>头像图标</Text>
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: metrics.space.sm }}>
+              {ASSISTANT_AVATAR_PRESETS.map((preset) => {
+                const selected = settings.assistantAvatarPreset === preset.id;
+                return (
+                  <Pressable
+                    key={preset.id}
+                    accessibilityRole="radio"
+                    accessibilityLabel={`头像预设 ${preset.label}`}
+                    accessibilityState={{ checked: selected }}
+                    onPress={() => setAssistantAvatarPreset(preset.id)}
+                    style={({ pressed }) => ({
+                      minHeight: 44,
+                      paddingHorizontal: metrics.space.md,
+                      paddingVertical: metrics.space.xs,
+                      borderRadius: 12,
+                      borderWidth: 1,
+                      borderColor: selected ? colors.borderStrong : colors.border,
+                      backgroundColor: selected ? colors.bgPill : pressed ? colors.bgRow : colors.bg,
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: metrics.space.xs,
+                    })}
+                  >
+                    <SessionAvatar status="history" variant="reply" presetOverride={preset.id} nameOverride={draftName} />
+                    <Text style={text(fonts.small, { color: selected ? colors.text : colors.textSecondary, weight: selected ? "600" : "400" })}>
+                      {preset.label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+              {assistantAvatarUri !== null && (
+                <Pressable
+                  accessibilityRole="radio"
+                  accessibilityLabel="头像预设 自定义图"
+                  accessibilityState={{ checked: settings.assistantAvatarPreset === "custom" }}
+                  onPress={() => setAssistantAvatarPreset("custom")}
+                  style={({ pressed }) => ({
+                    minHeight: 44,
+                    paddingHorizontal: metrics.space.md,
+                    paddingVertical: metrics.space.xs,
+                    borderRadius: 12,
+                    borderWidth: 1,
+                    borderColor: settings.assistantAvatarPreset === "custom" ? colors.borderStrong : colors.border,
+                    backgroundColor: settings.assistantAvatarPreset === "custom" ? colors.bgPill : pressed ? colors.bgRow : colors.bg,
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: metrics.space.xs,
+                  })}
+                >
+                  <SessionAvatar status="history" variant="reply" presetOverride="custom" avatarUriOverride={assistantAvatarUri} />
+                  <Text style={text(fonts.small, {
+                    color: settings.assistantAvatarPreset === "custom" ? colors.text : colors.textSecondary,
+                    weight: settings.assistantAvatarPreset === "custom" ? "600" : "400",
+                  })}>
+                    自定义图
+                  </Text>
+                </Pressable>
+              )}
+            </View>
+          </View>
+
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: metrics.space.sm }}>
+            <ActionButton
+              label={pickingAvatar ? "正在选择图片…" : "从相册选择图标"}
+              size="sm"
+              disabled={pickingAvatar}
+              style={{ minHeight: 44 }}
+              onPress={chooseCustomAvatar}
+            />
+            {hasCustomIdentity && (
+              <ActionButton
+                label="恢复默认"
+                size="sm"
+                variant="secondary"
+                disabled={pickingAvatar}
+                style={{ minHeight: 44 }}
+                onPress={() => {
+                  resetAssistantIdentity();
+                  setDraftName("");
+                  showToast("已恢复默认头像与名称", "info");
+                }}
+              />
+            )}
+          </View>
+        </View>
       </ManagementGroup>
     </ManagementPage>
   );

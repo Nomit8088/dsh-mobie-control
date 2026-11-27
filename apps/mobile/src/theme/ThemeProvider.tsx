@@ -18,12 +18,19 @@ import {
   type ResolvedScheme,
   type ThemeMode,
 } from "./neumorphism.ts";
+import {
+  isValidAvatarDataUri,
+  normalizeAssistantName,
+  normalizeAvatarPreset,
+  type AssistantAvatarPreset,
+} from "./appearance-identity.ts";
 
 /**
  * Logical key inside the bootstrap-provided settings store
  * (`createSecureStore("dsh-mobile/settings/v1/")` namespaces it physically).
  */
 export const SETTINGS_STORAGE_KEY = "appearance";
+export const SETTINGS_AVATAR_STORAGE_KEY = "appearance.avatar";
 
 export interface AppearanceSettings {
   mode: ThemeMode;
@@ -32,6 +39,9 @@ export interface AppearanceSettings {
   showSessionGoal: boolean;
   showSessionSendQueue: boolean;
   showSessionActivities: boolean;
+  showSessionTurnScrubber: boolean;
+  assistantName: string;
+  assistantAvatarPreset: AssistantAvatarPreset;
 }
 
 const DEFAULT_SETTINGS: AppearanceSettings = {
@@ -41,11 +51,15 @@ const DEFAULT_SETTINGS: AppearanceSettings = {
   showSessionGoal: true,
   showSessionSendQueue: true,
   showSessionActivities: true,
+  showSessionTurnScrubber: true,
+  assistantName: "",
+  assistantAvatarPreset: "whale",
 };
 
 export interface ThemeContextValue {
   tokens: NeuTokens;
   settings: AppearanceSettings;
+  assistantAvatarUri: string | null;
   resolvedScheme: ResolvedScheme;
   reduceMotion: boolean;
   settingsLoaded: boolean;
@@ -55,11 +69,16 @@ export interface ThemeContextValue {
   setShowSessionGoal(value: boolean): void;
   setShowSessionSendQueue(value: boolean): void;
   setShowSessionActivities(value: boolean): void;
+  setShowSessionTurnScrubber(value: boolean): void;
+  setAssistantName(name: string): void;
+  setAssistantAvatarPreset(preset: AssistantAvatarPreset): void;
+  setCustomAssistantAvatar(dataUri: string | null): void;
+  resetAssistantIdentity(): void;
 }
 
 const ThemeContext = createContext<ThemeContextValue | null>(null);
 
-function parseSettings(raw: string | null): AppearanceSettings {
+function parseSettings(raw: string | null, hasCustomAvatar: boolean): AppearanceSettings {
   if (raw === null) return DEFAULT_SETTINGS;
   try {
     const parsed: unknown = JSON.parse(raw);
@@ -67,7 +86,15 @@ function parseSettings(raw: string | null): AppearanceSettings {
     const record = parsed as Record<string, unknown>;
     const mode = record.mode;
     const fontScale = record.fontScale;
-    const { simplifiedShadows, showSessionGoal, showSessionSendQueue, showSessionActivities } = record;
+    const {
+      simplifiedShadows,
+      showSessionGoal,
+      showSessionSendQueue,
+      showSessionActivities,
+      showSessionTurnScrubber,
+      assistantName,
+      assistantAvatarPreset,
+    } = record;
     return {
       mode: mode === "light" || mode === "dark" || mode === "system" ? mode : DEFAULT_SETTINGS.mode,
       fontScale:
@@ -78,6 +105,9 @@ function parseSettings(raw: string | null): AppearanceSettings {
       showSessionGoal: typeof showSessionGoal === "boolean" ? showSessionGoal : DEFAULT_SETTINGS.showSessionGoal,
       showSessionSendQueue: typeof showSessionSendQueue === "boolean" ? showSessionSendQueue : DEFAULT_SETTINGS.showSessionSendQueue,
       showSessionActivities: typeof showSessionActivities === "boolean" ? showSessionActivities : DEFAULT_SETTINGS.showSessionActivities,
+      showSessionTurnScrubber: typeof showSessionTurnScrubber === "boolean" ? showSessionTurnScrubber : DEFAULT_SETTINGS.showSessionTurnScrubber,
+      assistantName: normalizeAssistantName(assistantName),
+      assistantAvatarPreset: normalizeAvatarPreset(assistantAvatarPreset, hasCustomAvatar),
     };
   } catch {
     return DEFAULT_SETTINGS;
@@ -92,20 +122,27 @@ export interface ThemeProviderProps {
 export function ThemeProvider({ settingsStore, children }: ThemeProviderProps) {
   const systemScheme = useColorScheme();
   const [settings, setSettings] = useState<AppearanceSettings>(DEFAULT_SETTINGS);
+  const [assistantAvatarUri, setAssistantAvatarUri] = useState<string | null>(null);
   const [settingsLoaded, setSettingsLoaded] = useState(false);
   const [systemReduceMotion, setSystemReduceMotion] = useState(false);
   const currentSettings = useRef<AppearanceSettings>(DEFAULT_SETTINGS);
+  const avatarUriRef = useRef<string | null>(null);
   const loadedStore = useRef<KeyValueStore | null>(null);
   const pendingWrite = useRef(Promise.resolve());
 
   useEffect(() => {
     let cancelled = false;
-    settingsStore
-      .get(SETTINGS_STORAGE_KEY)
-      .then((raw) => {
+    Promise.all([
+      settingsStore.get(SETTINGS_STORAGE_KEY),
+      settingsStore.get(SETTINGS_AVATAR_STORAGE_KEY).catch(() => null),
+    ])
+      .then(([raw, rawAvatar]) => {
         if (cancelled) return;
-        const next = parseSettings(raw);
+        const validAvatar = isValidAvatarDataUri(rawAvatar) ? rawAvatar : null;
+        const next = parseSettings(raw, validAvatar !== null);
+        avatarUriRef.current = validAvatar;
         currentSettings.current = next;
+        setAssistantAvatarUri(validAvatar);
         setSettings(next);
         loadedStore.current = settingsStore;
         setSettingsLoaded(true);
@@ -170,6 +207,49 @@ export function ThemeProvider({ settingsStore, children }: ThemeProviderProps) {
   const setShowSessionGoal = useCallback((showSessionGoal: boolean) => update({ showSessionGoal }), [update]);
   const setShowSessionSendQueue = useCallback((showSessionSendQueue: boolean) => update({ showSessionSendQueue }), [update]);
   const setShowSessionActivities = useCallback((showSessionActivities: boolean) => update({ showSessionActivities }), [update]);
+  const setShowSessionTurnScrubber = useCallback(
+    (showSessionTurnScrubber: boolean) => update({ showSessionTurnScrubber }),
+    [update],
+  );
+  const setAssistantName = useCallback(
+    (name: string) => update({ assistantName: normalizeAssistantName(name) }),
+    [update],
+  );
+  const setAssistantAvatarPreset = useCallback(
+    (preset: AssistantAvatarPreset) =>
+      update({ assistantAvatarPreset: normalizeAvatarPreset(preset, avatarUriRef.current !== null) }),
+    [update],
+  );
+  const setCustomAssistantAvatar = useCallback(
+    (dataUri: string | null) => {
+      if (loadedStore.current !== settingsStore) return;
+      if (dataUri !== null && !isValidAvatarDataUri(dataUri)) return;
+      avatarUriRef.current = dataUri;
+      setAssistantAvatarUri(dataUri);
+      pendingWrite.current = pendingWrite.current
+        .then(() =>
+          dataUri === null
+            ? settingsStore.delete(SETTINGS_AVATAR_STORAGE_KEY)
+            : settingsStore.set(SETTINGS_AVATAR_STORAGE_KEY, dataUri),
+        )
+        .catch(() => undefined);
+      if (dataUri !== null) {
+        update({ assistantAvatarPreset: "custom" });
+      } else if (currentSettings.current.assistantAvatarPreset === "custom") {
+        update({ assistantAvatarPreset: "whale" });
+      }
+    },
+    [settingsStore, update],
+  );
+  const resetAssistantIdentity = useCallback(() => {
+    if (loadedStore.current !== settingsStore) return;
+    avatarUriRef.current = null;
+    setAssistantAvatarUri(null);
+    pendingWrite.current = pendingWrite.current
+      .then(() => settingsStore.delete(SETTINGS_AVATAR_STORAGE_KEY))
+      .catch(() => undefined);
+    update({ assistantName: "", assistantAvatarPreset: "whale" });
+  }, [settingsStore, update]);
 
   const resolvedScheme: ResolvedScheme =
     settings.mode === "light" ? "light" : settings.mode === "dark" ? "dark" : systemScheme === "dark" ? "dark" : "light";
@@ -189,6 +269,7 @@ export function ThemeProvider({ settingsStore, children }: ThemeProviderProps) {
     () => ({
       tokens,
       settings,
+      assistantAvatarUri,
       resolvedScheme,
       reduceMotion,
       settingsLoaded,
@@ -198,9 +279,31 @@ export function ThemeProvider({ settingsStore, children }: ThemeProviderProps) {
       setShowSessionGoal,
       setShowSessionSendQueue,
       setShowSessionActivities,
+      setShowSessionTurnScrubber,
+      setAssistantName,
+      setAssistantAvatarPreset,
+      setCustomAssistantAvatar,
+      resetAssistantIdentity,
     }),
-    [tokens, settings, resolvedScheme, reduceMotion, settingsLoaded, setMode, setFontScale,
-      setSimplifiedShadows, setShowSessionGoal, setShowSessionSendQueue, setShowSessionActivities],
+    [
+      tokens,
+      settings,
+      assistantAvatarUri,
+      resolvedScheme,
+      reduceMotion,
+      settingsLoaded,
+      setMode,
+      setFontScale,
+      setSimplifiedShadows,
+      setShowSessionGoal,
+      setShowSessionSendQueue,
+      setShowSessionActivities,
+      setShowSessionTurnScrubber,
+      setAssistantName,
+      setAssistantAvatarPreset,
+      setCustomAssistantAvatar,
+      resetAssistantIdentity,
+    ],
   );
 
   return <ThemeContext.Provider value={value}>{children}</ThemeContext.Provider>;

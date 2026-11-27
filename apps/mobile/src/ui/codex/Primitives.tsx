@@ -3,8 +3,9 @@
  * Colours resolve from the active palette for light and dark themes.
  */
 import type { ReactNode } from "react";
-import { Pressable, Text, View, type StyleProp, type TextStyle, type ViewStyle } from "react-native";
+import { Pressable, StyleSheet, Text, View, type StyleProp, type TextStyle, type ViewStyle } from "react-native";
 
+import { ScalePressable } from "./Motion.tsx";
 import { useCodexColors, useCodexFonts, useCodexFontScale, metrics, type CodexColors } from "./tokens.ts";
 
 /**
@@ -163,13 +164,44 @@ export function ActionButton({
   const fontScale = useCodexFontScale();
   const background = variant === "primary" ? colors.text : variant === "danger" ? colors.dangerSoft : colors.bgPill;
   const ink = variant === "primary" ? colors.invert : variant === "danger" ? colors.danger : colors.text;
+  const flatStyle = style ? StyleSheet.flatten(style) : undefined;
+  const containerStyle: ViewStyle | undefined = flatStyle
+    ? {
+        ...(flatStyle.alignSelf !== undefined ? { alignSelf: flatStyle.alignSelf } : {}),
+        ...(flatStyle.flex !== undefined ? { flex: flatStyle.flex } : {}),
+        ...(flatStyle.flexGrow !== undefined ? { flexGrow: flatStyle.flexGrow } : {}),
+        ...(flatStyle.flexShrink !== undefined ? { flexShrink: flatStyle.flexShrink } : {}),
+        ...(flatStyle.margin !== undefined ? { margin: flatStyle.margin } : {}),
+        ...(flatStyle.marginHorizontal !== undefined ? { marginHorizontal: flatStyle.marginHorizontal } : {}),
+        ...(flatStyle.marginVertical !== undefined ? { marginVertical: flatStyle.marginVertical } : {}),
+        ...(flatStyle.marginTop !== undefined ? { marginTop: flatStyle.marginTop } : {}),
+        ...(flatStyle.marginRight !== undefined ? { marginRight: flatStyle.marginRight } : {}),
+        ...(flatStyle.marginBottom !== undefined ? { marginBottom: flatStyle.marginBottom } : {}),
+        ...(flatStyle.marginLeft !== undefined ? { marginLeft: flatStyle.marginLeft } : {}),
+      }
+    : undefined;
+  const innerStyle: ViewStyle | undefined = flatStyle
+    ? {
+        ...flatStyle,
+        margin: undefined,
+        marginHorizontal: undefined,
+        marginVertical: undefined,
+        marginTop: undefined,
+        marginRight: undefined,
+        marginBottom: undefined,
+        marginLeft: undefined,
+        alignSelf: undefined,
+      }
+    : undefined;
+
   return (
-    <Pressable
+    <ScalePressable
       accessibilityRole="button"
       accessibilityLabel={accessibilityLabel ?? label}
       accessibilityState={{ disabled }}
       disabled={disabled}
       onPress={onPress}
+      containerStyle={containerStyle}
       style={({ pressed }) => [
         {
           backgroundColor: background,
@@ -180,15 +212,15 @@ export function ActionButton({
           borderRadius: size === "sm" ? 14 : 16,
           alignItems: "center",
           justifyContent: "center",
-          opacity: disabled ? 0.45 : pressed ? 0.78 : 1,
+          opacity: disabled ? 0.45 : pressed ? 0.84 : 1,
         },
-        style,
+        innerStyle,
       ]}
     >
       <Text style={text(size === "sm" ? fonts.small : Math.round(14 * fontScale * 2) / 2, { color: ink, weight: "600", textAlign: "center" })}>
         {label}
       </Text>
-    </Pressable>
+    </ScalePressable>
   );
 }
 

@@ -5,15 +5,17 @@ import { visiblePlatformSessions, type PlatformBusinessSession, type PlatformBus
 import { useAppStore } from "../../store/AppStoreProvider.tsx";
 import type { NewSessionDraftTarget } from "../../chat/new-session-draft.ts";
 import { useScreenInsets } from "../hooks/useScreenInsets.ts";
-import { ActionButton, Badge, Card, Hint, ListRow, SectionHeader, text } from "./Primitives.tsx";
+import { ActionButton, Badge, Card, Hint, SectionHeader, text } from "./Primitives.tsx";
 import { ScheduleDetailSheet } from "./ScheduleDetailSheet.tsx";
 import { SCHEDULE_STATUS_LABELS, formatScheduleRule, scheduleFailureLabel } from "./schedule-format.ts";
 import { CodexSheet, SheetRow } from "./Sheet.tsx";
 import { copyOrShareText } from "./copy-text.ts";
+import { CardIconTile } from "./FileTypeBadge.tsx";
 import { HomeSessionCell, HomeSessionDragContext, HomeSessionGrip, useHomeSessionDrag } from "./HomeSessionDrag.tsx";
 import { HomePinnedBadge, HomeSessionHeading, HomeSessionRow, HomeWorkspacePicker, HomeWorkspaceSheet } from "./HomeSessionList.tsx";
 import { formatRelativeTime, recentTurnLabels } from "./home-sessions.ts";
-import { ArchiveIcon, ChevronRightIcon, CloseIcon, CopyIcon, ForkIcon, PinIcon, RefreshIcon, SearchIcon } from "./icons.tsx";
+import { AlertCircleIcon, ArchiveIcon, ChevronRightIcon, CloseIcon, CopyIcon, ForkIcon, PinIcon, PlusIcon, QuestionCircleIcon, RefreshIcon, SearchIcon } from "./icons.tsx";
+import { ScalePressable } from "./Motion.tsx";
 import {
   ARCHIVED_FILTER_OPTIONS,
   archivedFilterLabel,
@@ -350,8 +352,22 @@ export function PlatformBusinessPanel({ business, visible, computerTitle, render
               run(async () => { await business.loadSchedules(); }, "无法读取定时计划");
             }}><ScheduleIcon color={colors.textSecondary} /></IconAction>}
             <IconAction label="刷新会话" disabled={busy} onPress={() => run(refresh)}><RefreshIcon size={18} color={colors.textSecondary} /></IconAction>
-            {canCreate && <ActionButton label="新建" accessibilityLabel="新建会话" size="sm" variant="primary" disabled={busy}
-              style={styles.createButton} onPress={createSession} />}
+            {canCreate && <ScalePressable accessibilityRole="button" accessibilityLabel="新建会话" accessibilityState={{ disabled: busy }}
+              disabled={busy} onPress={createSession} containerStyle={styles.createButton}
+              style={({ pressed }) => ({
+                minHeight: 44,
+                paddingHorizontal: metrics.space.md + 2,
+                borderRadius: 16,
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "center",
+                gap: 6,
+                backgroundColor: colors.text,
+                opacity: busy ? 0.45 : pressed ? 0.84 : 1,
+              })}>
+              <PlusIcon size={13} color={colors.invert} />
+              <Text style={text(fonts.small, { color: colors.invert, weight: "600" })}>新建</Text>
+            </ScalePressable>}
           </View>} />
         {!search && !isDefaultArchivedFilter(state.archivedFilter) && (
           <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingHorizontal: metrics.space.xl, paddingBottom: metrics.space.sm, gap: metrics.space.sm }}>
@@ -388,7 +404,9 @@ export function PlatformBusinessPanel({ business, visible, computerTitle, render
         const grip = reorder && (reorder.up || reorder.down)
           ? <HomeSessionGrip row={row} label={title} disabled={busy} canMoveUp={reorder.up} canMoveDown={reorder.down} />
           : canReorder ? <View style={styles.gripInset} /> : undefined;
+        const stateKind = pendingLabels ? "pending" : row.running ? "running" : archived ? "archived" : row.pinned ? "pinned" : "idle";
         return <HomeSessionRow title={title} grip={grip} context={context} timeLabel={timeLabel} muted={archived}
+          stateKind={stateKind}
           dotColor={pendingLabels ? colors.warn : row.running ? colors.online : undefined}
           disabled={busy || !canOpen || drag.activeId !== null} manageDisabled={busy || drag.activeId !== null} onManage={() => manage(row)}
           onPress={() => openSession(() => business.openHistory(row.sessionId), "暂时无法打开会话")}>
@@ -397,7 +415,9 @@ export function PlatformBusinessPanel({ business, visible, computerTitle, render
           {recentLabel && <Badge label={recentLabel} tone={recentTone} />}
           {row.pinned && <HomePinnedBadge />}
           {archived && <Badge label="已归档" tone="muted" />}
-          {workspaceLabel && <Text numberOfLines={1} style={text(fonts.tiny, { color: colors.textTertiary, flexShrink: 1 })}>{workspaceLabel}</Text>}
+          {workspaceLabel && <View style={{ backgroundColor: colors.bgRow, borderRadius: 6, paddingHorizontal: 6, paddingVertical: 2, maxWidth: "100%" }}>
+            <Text numberOfLines={1} style={text(fonts.micro, { color: colors.textSecondary, weight: "500" })}>{workspaceLabel}</Text>
+          </View>}
         </HomeSessionRow>;
       }}
     />
@@ -570,15 +590,28 @@ function PendingHomeRow({ item, sessionTitle, workspaceTitle, onPress }: {
   const question = item.kind === "question" ? (item.questions[0] as QuestionItem | undefined) : undefined;
   const subject = item.kind === "approval" ? item.toolName.trim() : question?.header?.trim() || question?.question.trim();
   const context = [sessionTitle, workspaceTitle, !item.answerable && "仅查看"].filter(Boolean).join(" · ");
-  return <ListRow onPress={onPress} accessibilityLabel={[label, subject, context].filter(Boolean).join("，")}
-    style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.md, paddingVertical: metrics.space.md }}>
-    <Badge label={label} tone={item.kind === "approval" ? "warn" : "idle"} />
-    <View style={{ flex: 1, gap: metrics.space.xs }}>
-      <Text numberOfLines={2} style={text(fonts.body, { color: colors.text, weight: "600" })}>{subject || sessionTitle}</Text>
+  const isApproval = item.kind === "approval";
+  const content = <>
+    <CardIconTile size={34} tone={isApproval ? "amber" : "cyan"}>
+      {isApproval ? <AlertCircleIcon size={16} color={colors.warn} /> : <QuestionCircleIcon size={16} color={colors.text} />}
+    </CardIconTile>
+    <View style={{ flex: 1, gap: 4, minWidth: 0 }}>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.xs }}>
+        <Badge label={label} tone={isApproval ? "warn" : "idle"} />
+        <Text numberOfLines={1} style={text(fonts.body, { color: colors.text, weight: "600", flex: 1 })}>{subject || sessionTitle}</Text>
+      </View>
       {(subject || workspaceTitle || !item.answerable) && <Text numberOfLines={2} style={text(fonts.small, { color: colors.textSecondary })}>{context}</Text>}
     </View>
     {onPress && <ChevronRightIcon color={colors.textSecondary} />}
-  </ListRow>;
+  </>;
+  const cardStyle = [styles.pendingCard, { borderColor: isApproval ? colors.warn : colors.borderStrong, backgroundColor: colors.bgElevated }];
+  if (!onPress) return <View style={[cardStyle, styles.pendingInner]}>{content}</View>;
+  return <View style={cardStyle}>
+    <Pressable accessibilityRole="button" accessibilityLabel={[label, subject, context].filter(Boolean).join("，")}
+      onPress={onPress} style={({ pressed }) => [styles.pendingInner, { backgroundColor: pressed ? colors.bgRow : "transparent" }]}>
+      {content}
+    </Pressable>
+  </View>;
 }
 
 const scheduledAtFormat = new Intl.DateTimeFormat(undefined, { year: "numeric", month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" });
@@ -602,18 +635,20 @@ function IconAction({ label, children, onPress, disabled = false }: {
 }) {
   const colors = useCodexColors();
   return <Pressable accessibilityRole="button" accessibilityLabel={label} accessibilityState={{ disabled }} disabled={disabled} onPress={onPress}
-    style={({ pressed }) => ({ width: 44, height: 44, borderRadius: 22, alignItems: "center", justifyContent: "center",
+    style={({ pressed }) => ({ width: 40, height: 40, borderRadius: 20, alignItems: "center", justifyContent: "center",
       backgroundColor: pressed ? colors.bgRow : "transparent", opacity: disabled ? 0.45 : 1 })}>
     {children}
   </Pressable>;
 }
 
 const styles = StyleSheet.create({
-  gripInset: { width: 32 },
+  gripInset: { width: 26 },
   forkConfirm: { paddingHorizontal: metrics.space.xl, paddingVertical: metrics.space.sm, gap: metrics.space.lg },
   forkActions: { flexDirection: "row", flexWrap: "wrap", justifyContent: "flex-end", gap: metrics.space.sm },
-  sessionActions: { maxWidth: "100%", flexDirection: "row", flexWrap: "wrap", alignItems: "center" },
-  createButton: { minHeight: 44, marginLeft: metrics.space.xs },
+  sessionActions: { maxWidth: "100%", flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 4 },
+  createButton: { marginLeft: metrics.space.xs },
+  pendingCard: { marginHorizontal: metrics.space.lg, marginBottom: metrics.space.sm, borderRadius: metrics.radius.card, borderWidth: 1, overflow: "hidden" },
+  pendingInner: { minHeight: 56, flexDirection: "row", alignItems: "center", gap: metrics.space.md, paddingHorizontal: metrics.space.md, paddingVertical: metrics.space.md },
   syncStatus: { flexDirection: "row", alignItems: "center", gap: metrics.space.xs },
   scheduleIcon: { width: 14, height: 14, borderRadius: 7, borderWidth: 1.5 },
   scheduleIconHands: { width: 4, height: 5, position: "absolute", top: 2, left: 5, borderLeftWidth: 1.5, borderBottomWidth: 1.5 },

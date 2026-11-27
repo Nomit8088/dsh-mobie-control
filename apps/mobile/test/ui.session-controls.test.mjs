@@ -13,6 +13,7 @@ const stubs = {
   'react/jsx-runtime': 'export const Fragment = Symbol(); export const jsx = (type, props) => ({ type, props }); export const jsxs = jsx;',
   'react-native': 'export const View = "View", Text = "Text", Pressable = "Pressable", ScrollView = "ScrollView", TextInput = "TextInput", ActivityIndicator = "ActivityIndicator"; export const useWindowDimensions = () => globalThis.__sessionUi.dimensions; export const AppState = { addEventListener: () => ({ remove() {} }) };',
   './icons.tsx': 'export const ArrowUpIcon = "ArrowUpIcon", ChevronDownIcon = "ChevronDownIcon", MicIcon = "MicIcon", PlusIcon = "PlusIcon", SlidersIcon = "SlidersIcon", StopIcon = "StopIcon";',
+  './Motion.tsx': 'export const ScalePressable = "Pressable";',
   './tokens.ts': 'export const { metrics, colors } = globalThis.__sessionUiPalette; export const useCodexColors = () => colors, useCodexFonts = () => metrics.font;',
   './Primitives.tsx': 'export const text = (fontSize, style) => ({ fontSize, ...style }); export const ActionButton = "ActionButton", Badge = "Badge", Card = "Card", Pill = "Pill";',
   './SessionPermissionPicker.tsx': 'export const PermissionPresetIcon = "PermissionPresetIcon";',

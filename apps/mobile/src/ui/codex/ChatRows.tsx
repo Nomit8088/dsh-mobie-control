@@ -6,9 +6,12 @@ import { messageText } from "../../chat/message-quote.ts";
 import { messageDate, type TranscriptRow, type TurnForkPoint } from "../../chat/transcript.ts";
 import type { ChatAttachmentView, ChatItem, ChatToolItem } from "../../contracts/chat.ts";
 import { SessionAvatar } from "../brand/SessionAvatar.tsx";
+import { resolveAssistantDisplayName } from "../../theme/appearance-identity.ts";
 import { useTheme } from "../../theme/ThemeProvider.tsx";
-import { ChevronDownIcon, ChevronRightIcon, CopyIcon, FileIcon, ForkIcon, GalleryIcon } from "./icons.tsx";
+import { CardIconTile, FileTypeBadge } from "./FileTypeBadge.tsx";
+import { ChevronRightIcon, CopyIcon, FileIcon, ForkIcon, GalleryIcon, SlashIcon, ThinkIcon } from "./icons.tsx";
 import { MarkdownBlock } from "./MarkdownBlock.tsx";
+import { PulseView, RotatingChevron } from "./Motion.tsx";
 import { text } from "./Primitives.tsx";
 import { formatByteSize } from "./session-progress.ts";
 import { ToolCallGroup } from "./ToolCallViews.tsx";
@@ -151,6 +154,7 @@ function AssistantBubble({ content, reasoning, time, truncated, streaming = fals
 }) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
+  const { settings } = useTheme();
   const hasText = content.trim().length > 0;
   const hasReasoning = reasoning !== undefined && reasoning.trim().length > 0 && onOpenReasoning !== undefined;
   const canCopy = !streaming && hasText && onCopyText !== undefined;
@@ -159,23 +163,29 @@ function AssistantBubble({ content, reasoning, time, truncated, streaming = fals
   return <View style={{ alignSelf: "flex-start", width: "94%", gap: metrics.space.xs }}>
     <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm }}>
       <SessionAvatar status="history" variant="reply" />
-      <Text style={text(fonts.small, { color: colors.textSecondary, weight: "600", flexShrink: 1 })}>DeepSeek Harness</Text>
+      <Text style={text(fonts.small, { color: colors.textSecondary, weight: "600", flexShrink: 1 })}>
+        {resolveAssistantDisplayName(settings.assistantName)}
+      </Text>
     </View>
     <View style={{ paddingHorizontal: metrics.space.lg, paddingVertical: metrics.space.md, borderRadius: 18, borderBottomLeftRadius: 4,
       backgroundColor: colors.bg, borderWidth: 1, borderColor: streaming ? colors.borderStrong : colors.border, gap: metrics.space.sm }}>
       {hasReasoning && <Pressable accessibilityRole="button" accessibilityLabel="查看思考过程"
         onPress={() => onOpenReasoning(reasoning)} style={({ pressed }) => ({ minHeight: 44, flexDirection: "row", alignItems: "center",
           gap: metrics.space.sm, paddingHorizontal: metrics.space.md, paddingVertical: metrics.space.xs,
-          backgroundColor: colors.bgElevated, borderRadius: 8, borderWidth: 1, borderColor: colors.border, opacity: pressed ? 0.7 : 1 })}>
-        <Text style={text(fonts.small, { color: colors.text })}>🧠</Text>
+          backgroundColor: colors.bgElevated, borderRadius: 10, borderWidth: 1, borderColor: colors.border, opacity: pressed ? 0.7 : 1 })}>
+        <ThinkIcon size={15} color={colors.textSecondary} />
         <Text style={text(fonts.small, { color: colors.textSecondary, weight: "500", flex: 1 })}>
           {streaming && !hasText ? "深度思考中 · 点击查看" : "深度思考 · 点击查看"}
         </Text>
-        <Text style={text(fonts.tiny, { color: colors.textTertiary })}>▸</Text>
+        <ChevronRightIcon size={11} color={colors.textTertiary} />
       </Pressable>}
       {hasText && <MarkdownBlock source={content} linksEnabled={linksEnabled} onCopyCode={onCopyText} />}
       {streaming && !hasText && !hasReasoning && <Text style={text(fonts.body, { color: colors.textSecondary })}>正在组织回答…</Text>}
-      {streaming && (hasText || !hasReasoning) && <Text importantForAccessibility="no" style={text(fonts.small, { color: colors.warn })}>▍</Text>}
+      {streaming && (hasText || !hasReasoning) && (
+        <PulseView active={streaming} minOpacity={0.2} duration={650} style={{ alignSelf: "flex-start" }}>
+          <Text importantForAccessibility="no" style={text(fonts.small, { color: colors.warn })}>▍</Text>
+        </PulseView>
+      )}
       {truncated && <Text style={text(fonts.tiny, { color: colors.warn })}>内容过长 · 已截断</Text>}
     </View>
     {(time !== undefined || canCopy || canQuote || canFork) && <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 2 }}>
@@ -285,8 +295,7 @@ function CompactionSummary({ item, onCopyText }: {
         <Text style={text(fonts.small, { color: colors.text, weight: "600" })}>上下文已压缩</Text>
         {meta ? <Text style={text(fonts.small, { color: colors.textSecondary })}>· {meta}</Text> : null}
       </View>
-      {expanded ? <View style={{ transform: [{ rotate: "180deg" }] }}><ChevronDownIcon color={colors.textSecondary} /></View>
-        : <ChevronDownIcon color={colors.textSecondary} />}
+      <RotatingChevron expanded={expanded} collapsedDeg={0} expandedDeg={180} color={colors.textSecondary} />
     </Pressable>
     {expanded && <View style={{ marginLeft: 9, marginBottom: metrics.space.md, paddingLeft: metrics.space.md,
       borderLeftWidth: 1, borderLeftColor: colors.border, gap: metrics.space.xs }}>
@@ -346,23 +355,34 @@ export function ChatRow({ row, expandedTools, onToggleTools, onOpenTool, onOpenR
   }
   if (item.kind === "command") return <View style={{ alignSelf: "flex-start", maxWidth: "94%", padding: metrics.space.md,
     gap: metrics.space.xs, borderWidth: 1, borderRadius: metrics.radius.card, borderColor: colors.border, backgroundColor: colors.bgElevated }}>
-    <Text style={text(fonts.small, { color: item.status === "error" ? colors.danger : colors.text, weight: "500" })}>
-      {`/${item.name} · ${item.status === "running" ? "执行中" : item.status === "success" ? "已执行" : "执行失败"}`}
-    </Text>
+    <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm }}>
+      <CardIconTile size={28} tone={item.status === "error" ? "red" : "neutral"}>
+        <SlashIcon size={13} color={item.status === "error" ? colors.danger : colors.textSecondary} />
+      </CardIconTile>
+      <Text style={text(fonts.small, { color: item.status === "error" ? colors.danger : colors.text, weight: "600", flexShrink: 1 })}>
+        {`/${item.name} · ${item.status === "running" ? "执行中" : item.status === "success" ? "已执行" : "执行失败"}`}
+      </Text>
+    </View>
     {item.text && <Text selectable style={muted}>{item.text}</Text>}
     <MessageTime time={item.time} />
   </View>;
   if (item.kind === "unknown") return <Text style={muted}>未识别事件 · {item.eventType}</Text>;
   return <View style={{ gap: metrics.space.xs }}>
-    {item.files.map((file) => <Pressable key={`${file.seq}:${file.index}`} accessibilityRole={onOpenDeliverable ? "button" : undefined}
-      accessibilityLabel={`${onOpenDeliverable ? "打开交付文件" : "交付文件"} ${file.name}`}
-      disabled={!onOpenDeliverable} onPress={() => onOpenDeliverable?.(file.seq, file.index)}
-      style={({ pressed }) => ({ minHeight: 48, flexDirection: "row", alignItems: "center", gap: metrics.space.sm,
-        paddingHorizontal: metrics.space.md, paddingVertical: metrics.space.sm, borderWidth: 1, borderRadius: metrics.radius.card,
-        borderColor: colors.border, backgroundColor: pressed ? colors.bgRow : colors.bgElevated })}>
-      <FileIcon color={colors.textSecondary} />
-      <Text numberOfLines={2} style={text(fonts.small, { flex: 1, color: colors.text, weight: "500" })}>{file.name}</Text>
-      {onOpenDeliverable && <ChevronRightIcon color={colors.textSecondary} />}
-    </Pressable>)}
+    {item.files.map((file) => {
+      const description = file.description?.trim();
+      return <Pressable key={`${file.seq}:${file.index}`} accessibilityRole={onOpenDeliverable ? "button" : undefined}
+        accessibilityLabel={`${onOpenDeliverable ? "打开交付文件" : "交付文件"} ${file.name}${description ? `，${description}` : ""}`}
+        disabled={!onOpenDeliverable} onPress={() => onOpenDeliverable?.(file.seq, file.index)}
+        style={({ pressed }) => ({ minHeight: 58, flexDirection: "row", alignItems: "center", gap: metrics.space.md,
+          paddingHorizontal: metrics.space.md, paddingVertical: metrics.space.md, borderWidth: 1, borderRadius: metrics.radius.card,
+          borderColor: colors.border, backgroundColor: pressed ? colors.bgRow : colors.bgElevated })}>
+        <FileTypeBadge name={file.name} ext={file.ext} size={40} />
+        <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
+          <Text numberOfLines={2} style={text(fonts.body, { color: colors.text, weight: "600" })}>{file.name}</Text>
+          {description ? <Text numberOfLines={2} style={text(fonts.tiny, { color: colors.textSecondary, lineHeight: Math.round(fonts.tiny * 1.4) })}>{description}</Text> : null}
+        </View>
+        {onOpenDeliverable && <ChevronRightIcon size={14} color={colors.textSecondary} />}
+      </Pressable>;
+    })}
   </View>;
 }

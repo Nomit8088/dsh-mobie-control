@@ -1,10 +1,11 @@
 /**
  * Minimal Codex mobile sheets and drawer with plain list rows.
  */
-import { Fragment, type ReactNode } from "react";
+import { Fragment, useEffect, useRef, useState, type ReactNode } from "react";
+import { Animated, Easing, Modal, Pressable, ScrollView, Text, View } from "react-native";
+import { useTheme } from "../../theme/ThemeProvider.tsx";
 import { KeyboardViewport } from "../hooks/KeyboardViewport.tsx";
 import { useScreenInsets } from "../hooks/useScreenInsets.ts";
-import { Modal, Pressable, ScrollView, Text, View } from "react-native";
 
 import { ChevronLeftIcon, CloseIcon } from "./icons.tsx";
 import { text } from "./Primitives.tsx";
@@ -23,23 +24,76 @@ export interface SheetProps {
   avoidKeyboard?: boolean;
 }
 
+const SHEET_SLIDE_OFFSET = 260;
+const DRAWER_SLIDE_OFFSET = -320;
+
 export function CodexSheet({ visible, onClose, onBack, headerAction, title, subtitle, children, bottomInset, scroll = true, avoidKeyboard = false }: SheetProps) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
+  const { reduceMotion } = useTheme();
   const insets = useScreenInsets();
   const resolvedBottom = Math.max(bottomInset, insets.bottom);
   const Viewport = avoidKeyboard ? KeyboardViewport : Fragment;
+  const [rendered, setRendered] = useState(visible);
+  const renderedRef = useRef(rendered);
+  renderedRef.current = rendered;
+  const progress = useRef(new Animated.Value(visible ? 1 : 0)).current;
+  const animToken = useRef(0);
+
+  useEffect(() => {
+    const token = ++animToken.current;
+    progress.stopAnimation();
+    if (visible) {
+      setRendered(true);
+      if (reduceMotion) {
+        progress.setValue(1);
+        return;
+      }
+      progress.setValue(0);
+      Animated.timing(progress, {
+        toValue: 1,
+        duration: 240,
+        easing: Easing.out(Easing.cubic),
+        useNativeDriver: true,
+        isInteraction: false,
+      }).start();
+      return;
+    }
+    if (!renderedRef.current) return;
+    if (reduceMotion) {
+      progress.setValue(0);
+      setRendered(false);
+      return;
+    }
+    Animated.timing(progress, {
+      toValue: 0,
+      duration: 180,
+      easing: Easing.in(Easing.cubic),
+      useNativeDriver: true,
+      isInteraction: false,
+    }).start(({ finished }) => {
+      if (finished && animToken.current === token) setRendered(false);
+    });
+  }, [progress, reduceMotion, visible]);
+
+  const translateY = progress.interpolate({
+    inputRange: [0, 1],
+    outputRange: [SHEET_SLIDE_OFFSET, 0],
+  });
+
   return (
-    <Modal visible={visible} transparent animationType="fade" statusBarTranslucent onRequestClose={onBack ?? onClose}>
+    <Modal visible={rendered} transparent animationType="none" statusBarTranslucent onRequestClose={onBack ?? onClose}>
       <Viewport>
       <View style={{ flex: 1, justifyContent: "flex-end" }}>
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="关闭面板"
-          onPress={onClose}
-          style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0, backgroundColor: colors.overlay }}
-        />
-        <View
+        <Animated.View style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0, opacity: progress }}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="关闭面板"
+            onPress={onClose}
+            style={{ flex: 1, backgroundColor: colors.overlay }}
+          />
+        </Animated.View>
+        <Animated.View
           style={{
             backgroundColor: colors.bgSheet,
             borderTopLeftRadius: metrics.radius.sheet,
@@ -49,6 +103,7 @@ export function CodexSheet({ visible, onClose, onBack, headerAction, title, subt
             paddingTop: metrics.space.sm,
             paddingBottom: resolvedBottom + metrics.space.lg,
             maxHeight: "86%",
+            transform: [{ translateY }],
           }}
         >
           <View style={{ alignItems: "center", paddingBottom: metrics.space.sm }}>
@@ -113,7 +168,7 @@ export function CodexSheet({ visible, onClose, onBack, headerAction, title, subt
           ) : (
             children
           )}
-        </View>
+        </Animated.View>
       </View>
       </Viewport>
     </Modal>
@@ -198,11 +253,60 @@ export function Drawer({
 }) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
+  const { reduceMotion } = useTheme();
   const insets = useScreenInsets();
+  const [rendered, setRendered] = useState(visible);
+  const renderedRef = useRef(rendered);
+  renderedRef.current = rendered;
+  const progress = useRef(new Animated.Value(visible ? 1 : 0)).current;
+  const animToken = useRef(0);
+
+  useEffect(() => {
+    const token = ++animToken.current;
+    progress.stopAnimation();
+    if (visible) {
+      setRendered(true);
+      if (reduceMotion) {
+        progress.setValue(1);
+        return;
+      }
+      progress.setValue(0);
+      Animated.timing(progress, {
+        toValue: 1,
+        duration: 240,
+        easing: Easing.out(Easing.cubic),
+        useNativeDriver: true,
+        isInteraction: false,
+      }).start();
+      return;
+    }
+    if (!renderedRef.current) return;
+    if (reduceMotion) {
+      progress.setValue(0);
+      setRendered(false);
+      return;
+    }
+    Animated.timing(progress, {
+      toValue: 0,
+      duration: 180,
+      easing: Easing.in(Easing.cubic),
+      useNativeDriver: true,
+      isInteraction: false,
+    }).start(({ finished }) => {
+      if (finished && animToken.current === token) setRendered(false);
+    });
+  }, [progress, reduceMotion, visible]);
+
+  const translateX = progress.interpolate({
+    inputRange: [0, 1],
+    outputRange: [DRAWER_SLIDE_OFFSET, 0],
+  });
+
   return (
-    <Modal visible={visible} transparent animationType="fade" statusBarTranslucent onRequestClose={onClose}>
-      <View style={{ flex: 1, flexDirection: "row", backgroundColor: colors.overlay }}>
-        <View
+    <Modal visible={rendered} transparent animationType="none" statusBarTranslucent onRequestClose={onClose}>
+      <View style={{ flex: 1, flexDirection: "row" }}>
+        <Animated.View style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0, opacity: progress, backgroundColor: colors.overlay }} />
+        <Animated.View
           style={{
             width: "84%",
             backgroundColor: colors.bgElevated,
@@ -210,6 +314,7 @@ export function Drawer({
             borderRightColor: colors.border,
             paddingTop: metrics.space.lg + insets.top,
             paddingBottom: insets.bottom + metrics.space.sm,
+            transform: [{ translateX }],
           }}
         >
           <View style={{ paddingHorizontal: metrics.space.lg, paddingBottom: metrics.space.sm }}>
@@ -232,7 +337,7 @@ export function Drawer({
           {footer === undefined ? null : (
             <View style={{ paddingHorizontal: metrics.space.xl, paddingTop: metrics.space.md }}>{footer}</View>
           )}
-        </View>
+        </Animated.View>
         <Pressable accessible={false} importantForAccessibility="no" onPress={onClose} style={{ flex: 1 }} />
       </View>
     </Modal>

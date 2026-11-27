@@ -10,6 +10,8 @@ import {
   toggleQuestionOption,
   type QuestionDrafts,
 } from "../../store/logic.ts";
+import { CardIconTile } from "./FileTypeBadge.tsx";
+import { QuestionCircleIcon } from "./icons.tsx";
 import { ActionButton, Badge, text } from "./Primitives.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
 
@@ -60,6 +62,9 @@ export function QuestionRequestCard({
       }}
     >
       <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm }}>
+        <CardIconTile size={32} tone="cyan">
+          <QuestionCircleIcon size={16} color={colors.text} />
+        </CardIconTile>
         <Badge label="待回答" tone="idle" />
         <Text numberOfLines={2} style={text(fonts.body, { weight: "600", color: colors.text, flex: 1 })}>
           {`${questions.length} 个问题（${phaseLabel}）`}

@@ -2,6 +2,7 @@ import { useState, type ReactNode } from "react";
 import { FlatList, Pressable, StyleSheet, Text, View } from "react-native";
 import type { RecentPlatformHost } from "../../store/platform-recent.ts";
 import { useScreenInsets } from "../hooks/useScreenInsets.ts";
+import { CardIconTile } from "./FileTypeBadge.tsx";
 import { HomePinnedBadge, HomeSessionHeading, HomeSessionRow, HomeWorkspacePicker, HomeWorkspaceSheet, WorkspaceIcon } from "./HomeSessionList.tsx";
 import { cachedHomeRows, formatRelativeTime } from "./home-sessions.ts";
 import { ChevronRightIcon } from "./icons.tsx";
@@ -46,8 +47,13 @@ export function CachedHomeSessions({ host, status, visible, onSelectWorkspace, o
           return <Pressable accessibilityRole="button" accessibilityState={workspaceId === null ? { expanded: open } : undefined}
             accessibilityLabel={`${item.title}，${item.count} 个已缓存会话`}
             onPress={workspaceId === null ? () => setOtherExpanded(!open) : () => select(workspaceId)}
-            style={({ pressed }) => [styles.group, { backgroundColor: pressed || open ? colors.bgRow : colors.bgElevated }]}>
-            <WorkspaceIcon color={colors.textSecondary} />
+            style={({ pressed }) => [styles.group, {
+              backgroundColor: pressed || open ? colors.bgRow : colors.bgElevated,
+              borderColor: colors.border,
+            }]}>
+            <CardIconTile size={32} tone="neutral">
+              <WorkspaceIcon color={colors.textSecondary} />
+            </CardIconTile>
             <Text numberOfLines={1} style={text(fonts.small, { flex: 1, color: colors.text, weight: "600" })}>{item.title}</Text>
             <Text style={text(fonts.tiny, { color: colors.textSecondary })}>{item.count}</Text>
             <View style={open && styles.expanded}><ChevronRightIcon size={16} color={colors.textSecondary} /></View>
@@ -55,6 +61,7 @@ export function CachedHomeSessions({ host, status, visible, onSelectWorkspace, o
         }
         const { session } = item;
         return <HomeSessionRow title={session.title || session.sessionId} timeLabel={formatRelativeTime(session.updatedAt, now)}
+          stateKind={session.pinned ? "pinned" : "idle"}
           context={session.pinned ? "置顶" : ""} onPress={() => onOpen(session.sessionId)}>
           {session.pinned && <HomePinnedBadge />}
         </HomeSessionRow>;
@@ -67,9 +74,9 @@ export function CachedHomeSessions({ host, status, visible, onSelectWorkspace, o
 
 const styles = StyleSheet.create({
   status: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: metrics.space.sm },
-  group: { minHeight: 44, marginHorizontal: metrics.space.lg, marginBottom: metrics.space.xs,
+  group: { minHeight: 52, marginHorizontal: metrics.space.lg, marginBottom: metrics.space.sm,
     paddingHorizontal: metrics.space.md, paddingVertical: metrics.space.sm, borderRadius: metrics.radius.card,
-    flexDirection: "row", alignItems: "center", gap: metrics.space.sm },
+    borderWidth: 1, flexDirection: "row", alignItems: "center", gap: metrics.space.md },
   expanded: { transform: [{ rotate: "90deg" }] },
   hint: { paddingHorizontal: metrics.space.lg, paddingVertical: metrics.space.sm },
 });

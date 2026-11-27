@@ -1,0 +1,146 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { classifyFileIcon, classifyToolKind } from "../src/ui/codex/file-icon-kind.ts";
+import {
+  activeTurnIndexFromVisibleRows,
+  extractTurnAnchors,
+  scrubberTickMetrics,
+  stripMarkdownForPreview,
+} from "../src/ui/codex/turn-scrubber-model.ts";
+import {
+  assistantMonogram,
+  DEFAULT_ASSISTANT_NAME,
+  isValidAvatarDataUri,
+  MAX_AVATAR_DATA_URI_CHARS,
+  normalizeAssistantName,
+  normalizeAvatarPreset,
+  resolveAssistantDisplayName,
+} from "../src/theme/appearance-identity.ts";
+
+test("classifyFileIcon classifies DSH deliverables and diff paths across POSIX and Windows paths", () => {
+  assert.deepEqual(classifyFileIcon("GTA6_兼容层_优化建议_v2_2026-11-26.md"), { kind: "markdown", badge: "MD" });
+  assert.deepEqual(classifyFileIcon("tools/ui-preview/out/chat-activity-composer-preview.html"), { kind: "html", badge: "HTML" });
+  assert.deepEqual(classifyFileIcon("D:\\Game\\GTA6\\GTA6 launch\\Bench-Sample.ps1"), { kind: "code", badge: "</>" });
+  assert.deepEqual(classifyFileIcon("D:/Game/GTA6/Tune-6-ka1qux-records.cmd"), { kind: "code", badge: "</>" });
+  assert.deepEqual(classifyFileIcon("apps/mobile/src/ui/codex/ChatRows.tsx"), { kind: "code", badge: "</>" });
+  assert.deepEqual(classifyFileIcon("report.xlsx"), { kind: "sheet", badge: "XLS" });
+  assert.deepEqual(classifyFileIcon("manual.PDF"), { kind: "pdf", badge: "PDF" });
+  assert.deepEqual(classifyFileIcon("screenshot.webp"), { kind: "image", badge: "IMG" });
+  assert.deepEqual(classifyFileIcon("crashes.log"), { kind: "log", badge: "" });
+  assert.deepEqual(classifyFileIcon("bundle.tar.gz"), { kind: "archive", badge: "ZIP" });
+  assert.deepEqual(classifyFileIcon("Makefile"), { kind: "file", badge: "" });
+  assert.deepEqual(classifyFileIcon(".gitignore"), { kind: "file", badge: "" });
+  assert.deepEqual(classifyFileIcon("README", "md"), { kind: "markdown", badge: "MD" });
+});
+
+test("classifyToolKind groups tool names by semantic category", () => {
+  assert.equal(classifyToolKind("bash"), "terminal");
+  assert.equal(classifyToolKind("run_command"), "terminal");
+  assert.equal(classifyToolKind("ripgrep_search"), "search");
+  assert.equal(classifyToolKind("glob"), "search");
+  assert.equal(classifyToolKind("web_fetch"), "web");
+  assert.equal(classifyToolKind("invoke_subagent"), "agent");
+  assert.equal(classifyToolKind("read_file"), "file");
+  assert.equal(classifyToolKind("apply_patch"), "file");
+  assert.equal(classifyToolKind("present"), "file");
+  assert.equal(classifyToolKind("custom_plugin_op"), "tool");
+  assert.equal(classifyToolKind(undefined), "tool");
+});
+
+test("stripMarkdownForPreview flattens links, formatting, and code blocks cleanly", () => {
+  const input = [
+    "### 1. 结论",
+    "请看 [更新后的交互预览](tools/ui-preview/out/preview.html) 和 **核心修改**：",
+    "- 第一步 `pnpm test:app`",
+    "```ts",
+    "const x = 1;",
+    "```",
+  ].join("\n");
+  const stripped = stripMarkdownForPreview(input);
+  assert.equal(stripped, "1. 结论 请看 更新后的交互预览 和 核心修改： 第一步 pnpm test:app const x = 1;");
+});
+
+test("extractTurnAnchors builds chronological anchors from inverted TranscriptRow[]", () => {
+  // Inverted order: index 0 is newest, last index is oldest.
+  const rows = [
+    { kind: "streaming", key: "streaming", text: "正在**分析**最新输出", reasoningText: "" },
+    { kind: "item", key: "u3", item: { kind: "user", id: "u3", seq: 6, time: 3000, text: "第三轮问题" } },
+    { kind: "item", key: "a2", item: { kind: "assistant", id: "a2", seq: 5, time: 2100, text: "这是第二轮的[答复](https://example.com)" } },
+    { kind: "item", key: "u2", item: { kind: "user", id: "u2", seq: 4, time: 2000, text: "", attachments: [{ kind: "image", name: "crash.png" }] } },
+    { kind: "item", key: "a1", item: { kind: "assistant", id: "a1", seq: 3, time: 1100, text: "第一轮回复正文" } },
+    { kind: "tool-group", key: "tg1", items: [] },
+    { kind: "item", key: "u1", item: { kind: "user", id: "u1", seq: 1, time: 1000, text: "第一轮提问" } },
+    { kind: "date", key: "d1", label: "2026年11月26日" },
+  ];
+
+  const anchors = extractTurnAnchors(rows);
+  assert.equal(anchors.length, 3);
+  assert.deepEqual(
+    anchors.map((a) => ({
+      turnNumber: a.turnNumber,
+      rowKey: a.rowKey,
+      rowIndex: a.rowIndex,
+      userText: a.userText,
+      assistantPreview: a.assistantPreview,
+      time: a.time,
+    })),
+    [
+      { turnNumber: 1, rowKey: "u1", rowIndex: 6, userText: "第一轮提问", assistantPreview: "第一轮回复正文", time: 1000 },
+      { turnNumber: 2, rowKey: "u2", rowIndex: 3, userText: "[附件] crash.png", assistantPreview: "这是第二轮的答复", time: 2000 },
+      { turnNumber: 3, rowKey: "u3", rowIndex: 1, userText: "第三轮问题", assistantPreview: "正在分析最新输出", time: 3000 },
+    ],
+  );
+  assert.deepEqual(extractTurnAnchors([]), []);
+});
+
+test("activeTurnIndexFromVisibleRows resolves visible and long-reply owning turns", () => {
+  const anchors = [
+    { turnNumber: 1, rowKey: "u1", rowIndex: 10, userText: "1", assistantPreview: "", time: 1 },
+    { turnNumber: 2, rowKey: "u2", rowIndex: 6, userText: "2", assistantPreview: "", time: 2 },
+    { turnNumber: 3, rowKey: "u3", rowIndex: 2, userText: "3", assistantPreview: "", time: 3 },
+  ];
+  assert.equal(activeTurnIndexFromVisibleRows([], [0]), -1);
+  assert.equal(activeTurnIndexFromVisibleRows(anchors, []), 2);
+  // Visible anchor directly in view (prefer earliest visible turn at top of viewport)
+  assert.equal(activeTurnIndexFromVisibleRows(anchors, [7, 6, 5, 2]), 1);
+  // Long assistant reply filling viewport (rows 4, 3 belong to turn 2 at rowIndex 6)
+  assert.equal(activeTurnIndexFromVisibleRows(anchors, [4, 3]), 1);
+  // Latest rows at bottom (row 1, 0 belong to turn 3 at rowIndex 2)
+  assert.equal(activeTurnIndexFromVisibleRows(anchors, [1, 0]), 2);
+  // Scrolled past oldest turn header (row 12) clamps to oldest turn 0
+  assert.equal(activeTurnIndexFromVisibleRows(anchors, [12, 11]), 0);
+});
+
+test("scrubberTickMetrics produces smooth fish-eye tick geometry around activeIndex", () => {
+  assert.deepEqual(scrubberTickMetrics(4, 4), { width: 18, opacity: 1, active: true });
+  assert.deepEqual(scrubberTickMetrics(3, 4), { width: 12, opacity: 0.65, active: false });
+  assert.deepEqual(scrubberTickMetrics(6, 4), { width: 8, opacity: 0.42, active: false });
+  assert.deepEqual(scrubberTickMetrics(0, 4), { width: 5, opacity: 0.25, active: false });
+});
+
+test("appearance identity helpers sanitize assistant names, monograms, presets, and avatar data URIs", () => {
+  assert.equal(normalizeAssistantName(null), "");
+  assert.equal(normalizeAssistantName("   "), "");
+  assert.equal(normalizeAssistantName("  Cetus\u0007   Helper \n Pro  "), "Cetus Helper Pro");
+  assert.equal([...normalizeAssistantName("鲸".repeat(40))].length, 32);
+
+  assert.equal(resolveAssistantDisplayName(""), DEFAULT_ASSISTANT_NAME);
+  assert.equal(resolveAssistantDisplayName("  小鲸助手 "), "小鲸助手");
+  assert.equal(assistantMonogram(""), "D");
+  assert.equal(assistantMonogram("alpha"), "A");
+  assert.equal(assistantMonogram("小鲸助手"), "小");
+
+  assert.equal(isValidAvatarDataUri("data:image/jpeg;base64,AAAA=="), true);
+  assert.equal(isValidAvatarDataUri("data:image/png;base64,iVBORw0KGgo="), true);
+  assert.equal(isValidAvatarDataUri("data:image/webp;base64,UklGRg=="), true);
+  assert.equal(isValidAvatarDataUri("https://example.com/avatar.png"), false);
+  assert.equal(isValidAvatarDataUri("file:///data/user/0/avatar.jpg"), false);
+  assert.equal(isValidAvatarDataUri("data:image/svg+xml;base64,PHN2Zz4="), false);
+  assert.equal(isValidAvatarDataUri("data:image/jpeg;base64," + "A".repeat(MAX_AVATAR_DATA_URI_CHARS)), false);
+
+  assert.equal(normalizeAvatarPreset("spark", false), "spark");
+  assert.equal(normalizeAvatarPreset("custom", false), "whale");
+  assert.equal(normalizeAvatarPreset("custom", true), "custom");
+  assert.equal(normalizeAvatarPreset("unknown", true), "whale");
+});

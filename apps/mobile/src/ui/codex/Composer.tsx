@@ -2,6 +2,7 @@ import { useState, type ReactNode } from "react";
 import { ActivityIndicator, Pressable, Text, TextInput, useWindowDimensions, View } from "react-native";
 import type { InputSelection } from "../../chat/input-trigger.ts";
 import { ArrowUpIcon, ChevronDownIcon, MicIcon, PlusIcon, SlidersIcon } from "./icons.tsx";
+import { ScalePressable } from "./Motion.tsx";
 import { text } from "./Primitives.tsx";
 import { PermissionPresetIcon } from "./SessionPermissionPicker.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
@@ -23,12 +24,12 @@ export function ComposerIconButton({ label, hint, children, onPress, onLongPress
   filled?: boolean;
 }) {
   const colors = useCodexColors();
-  return <Pressable accessibilityRole="button" accessibilityLabel={label} accessibilityHint={hint} accessibilityState={{ disabled, busy }}
+  return <ScalePressable pressedScale={0.94} accessibilityRole="button" accessibilityLabel={label} accessibilityHint={hint} accessibilityState={{ disabled, busy }}
     disabled={disabled} onPress={onPress} onLongPress={onLongPress} delayLongPress={350}
     style={({ pressed }) => ({ width: 44, height: 44, borderRadius: 22, alignItems: "center", justifyContent: "center",
-      opacity: disabled ? 0.42 : pressed ? 0.68 : 1, backgroundColor: filled ? colors.text : pressed ? colors.bgPill : "transparent" })}>
+      opacity: disabled ? 0.42 : pressed ? 0.76 : 1, backgroundColor: filled ? colors.text : pressed ? colors.bgPill : "transparent" })}>
     {children}
-  </Pressable>;
+  </ScalePressable>;
 }
 
 /** The capsule is a fixed sibling of the transcript inside the keyboard viewport. */

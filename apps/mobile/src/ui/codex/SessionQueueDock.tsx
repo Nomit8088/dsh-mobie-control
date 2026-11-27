@@ -3,7 +3,8 @@ import { Pressable, ScrollView, Text, TextInput, View } from "react-native";
 
 import type { QueuedMessageView } from "../../chat/queue.ts";
 import { ComposerIconButton } from "./Composer.tsx";
-import { ArrowUpIcon, ChevronDownIcon } from "./icons.tsx";
+import { ArrowUpIcon } from "./icons.tsx";
+import { RotatingChevron } from "./Motion.tsx";
 import { ActionButton, text } from "./Primitives.tsx";
 import { SessionActionIcon } from "./SessionActionIcon.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
@@ -36,7 +37,7 @@ export function SessionQueueDock({ items, busy, canUpdate, canSteer, onSave, onD
         backgroundColor: pressed ? colors.bgPill : "transparent" })}>
       <SessionActionIcon kind="queue" />
       <Text style={text(fonts.small, { color: colors.text, flex: 1 })}>{label}</Text>
-      <View style={{ transform: [{ rotate: open ? "180deg" : "0deg" }] }}><ChevronDownIcon /></View>
+      <RotatingChevron expanded={open} collapsedDeg={0} expandedDeg={180} color={colors.textSecondary} />
     </Pressable>}
     {open && <ScrollView keyboardShouldPersistTaps="handled" nestedScrollEnabled style={{ maxHeight: 184 }}>
       {items.map((item, index) => <View key={item.id} style={{ minHeight: 44, flexDirection: "row", alignItems: "center",

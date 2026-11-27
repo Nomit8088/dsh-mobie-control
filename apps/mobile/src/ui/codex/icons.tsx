@@ -855,3 +855,291 @@ export function SparkIcon({ size = 16, color, style }: IconProps) {
     </View>
   );
 }
+
+/** Speech bubble outline for session rows. */
+export function ChatBubbleIcon({ size = 16, color, style }: IconProps) {
+  const ink = useIconColor(color, "secondary");
+  const stroke = Math.max(1.35, size * 0.09);
+  const tail = Math.max(3, size * 0.24);
+  return (
+    <View style={[{ width: size, height: size, alignItems: "center", justifyContent: "center" }, style]}>
+      <View
+        style={{
+          width: size * 0.92,
+          height: size * 0.74,
+          borderRadius: size * 0.24,
+          borderBottomLeftRadius: size * 0.08,
+          borderWidth: stroke,
+          borderColor: ink,
+          marginBottom: size * 0.08,
+          paddingHorizontal: size * 0.18,
+          justifyContent: "center",
+          gap: Math.max(2, size * 0.11),
+        }}
+      >
+        <View style={{ width: "86%", height: stroke, borderRadius: stroke, backgroundColor: ink }} />
+        <View style={{ width: "58%", height: stroke, borderRadius: stroke, backgroundColor: ink }} />
+      </View>
+      <View
+        style={{
+          position: "absolute",
+          left: size * 0.12,
+          bottom: size * 0.04,
+          width: tail,
+          height: tail,
+          borderLeftWidth: stroke,
+          borderBottomWidth: stroke,
+          borderColor: ink,
+          transform: [{ skewY: "-28deg" }],
+        }}
+      />
+    </View>
+  );
+}
+
+/** Geometric lightbulb icon for deep thinking cards. */
+export function ThinkIcon({ size = 16, color, style }: IconProps) {
+  const ink = useIconColor(color, "secondary");
+  const stroke = Math.max(1.35, size * 0.09);
+  const bulb = size * 0.62;
+  return (
+    <View style={[{ width: size, height: size, alignItems: "center", justifyContent: "center" }, style]}>
+      <View
+        style={{
+          width: bulb,
+          height: bulb,
+          borderRadius: bulb / 2,
+          borderWidth: stroke,
+          borderColor: ink,
+          marginBottom: size * 0.18,
+        }}
+      />
+      <View
+        style={{
+          position: "absolute",
+          bottom: size * 0.15,
+          width: size * 0.34,
+          height: stroke,
+          borderRadius: stroke,
+          backgroundColor: ink,
+        }}
+      />
+      <View
+        style={{
+          position: "absolute",
+          bottom: size * 0.02,
+          width: size * 0.24,
+          height: stroke,
+          borderRadius: stroke,
+          backgroundColor: ink,
+        }}
+      />
+    </View>
+  );
+}
+
+/** Compact `< / >` outline for code tools and edit summaries. */
+export function CodeBracketsIcon({ size = 16, color, style }: IconProps) {
+  const ink = useIconColor(color, "secondary");
+  const stroke = Math.max(1.4, size * 0.095);
+  const arm = size * 0.32;
+  return (
+    <View style={[{ width: size, height: size, alignItems: "center", justifyContent: "center" }, style]}>
+      <View
+        style={{
+          position: "absolute",
+          left: size * 0.08,
+          width: arm,
+          height: arm,
+          borderLeftWidth: stroke,
+          borderBottomWidth: stroke,
+          borderColor: ink,
+          transform: [{ rotate: "45deg" }],
+        }}
+      />
+      <View
+        style={{
+          width: stroke,
+          height: size * 0.68,
+          borderRadius: stroke,
+          backgroundColor: ink,
+          transform: [{ rotate: "18deg" }],
+        }}
+      />
+      <View
+        style={{
+          position: "absolute",
+          right: size * 0.08,
+          width: arm,
+          height: arm,
+          borderTopWidth: stroke,
+          borderRightWidth: stroke,
+          borderColor: ink,
+          transform: [{ rotate: "45deg" }],
+        }}
+      />
+    </View>
+  );
+}
+
+/** Terminal frame with `>_` prompt for shell tools. */
+export function TerminalPromptIcon({ size = 16, color, style }: IconProps) {
+  const ink = useIconColor(color, "secondary");
+  const stroke = Math.max(1.35, size * 0.09);
+  return (
+    <View
+      style={[
+        {
+          width: size,
+          height: size * 0.84,
+          borderWidth: stroke,
+          borderColor: ink,
+          borderRadius: size * 0.18,
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "center",
+          gap: size * 0.14,
+        },
+        style,
+      ]}
+    >
+      <View
+        style={{
+          width: size * 0.24,
+          height: size * 0.24,
+          borderTopWidth: stroke,
+          borderRightWidth: stroke,
+          borderColor: ink,
+          transform: [{ rotate: "45deg" }],
+        }}
+      />
+      <View style={{ width: size * 0.22, height: stroke, borderRadius: stroke, backgroundColor: ink, marginTop: size * 0.14 }} />
+    </View>
+  );
+}
+
+/** Globe outline for web tools and HTML cards. */
+export function GlobeIcon({ size = 16, color, style }: IconProps) {
+  const ink = useIconColor(color, "secondary");
+  const stroke = Math.max(1.25, size * 0.085);
+  return (
+    <View
+      style={[
+        {
+          width: size,
+          height: size,
+          borderRadius: size / 2,
+          borderWidth: stroke,
+          borderColor: ink,
+          alignItems: "center",
+          justifyContent: "center",
+          overflow: "hidden",
+        },
+        style,
+      ]}
+    >
+      <View style={{ position: "absolute", width: size * 0.48, height: size, borderRadius: size * 0.24, borderWidth: stroke, borderColor: ink }} />
+      <View style={{ position: "absolute", width: size, height: stroke, backgroundColor: ink }} />
+    </View>
+  );
+}
+
+/** Exclamation circle for pending approval cards. */
+export function AlertCircleIcon({ size = 16, color, style }: IconProps) {
+  const ink = useIconColor(color, "secondary");
+  const stroke = Math.max(1.35, size * 0.09);
+  return (
+    <View
+      style={[
+        {
+          width: size,
+          height: size,
+          borderRadius: size / 2,
+          borderWidth: stroke,
+          borderColor: ink,
+          alignItems: "center",
+          justifyContent: "center",
+          gap: Math.max(1.4, size * 0.08),
+        },
+        style,
+      ]}
+    >
+      <View style={{ width: stroke, height: size * 0.34, borderRadius: stroke, backgroundColor: ink }} />
+      <View style={{ width: stroke, height: stroke, borderRadius: stroke, backgroundColor: ink }} />
+    </View>
+  );
+}
+
+/** Question-mark circle for pending question cards. */
+export function QuestionCircleIcon({ size = 16, color, style }: IconProps) {
+  const ink = useIconColor(color, "secondary");
+  const stroke = Math.max(1.35, size * 0.09);
+  const hook = size * 0.34;
+  return (
+    <View
+      style={[
+        {
+          width: size,
+          height: size,
+          borderRadius: size / 2,
+          borderWidth: stroke,
+          borderColor: ink,
+          alignItems: "center",
+          justifyContent: "center",
+        },
+        style,
+      ]}
+    >
+      <View
+        style={{
+          width: hook,
+          height: hook,
+          borderRadius: hook / 2,
+          borderWidth: stroke,
+          borderBottomColor: "transparent",
+          borderLeftColor: "transparent",
+          borderTopColor: ink,
+          borderRightColor: ink,
+          transform: [{ rotate: "-15deg" }],
+          marginBottom: size * 0.08,
+        }}
+      />
+      <View style={{ position: "absolute", bottom: size * 0.16, width: stroke, height: stroke, borderRadius: stroke, backgroundColor: ink }} />
+    </View>
+  );
+}
+
+/** Compact clock outline for timestamps and schedules. */
+export function ClockIcon({ size = 14, color, style }: IconProps) {
+  const ink = useIconColor(color, "tertiary");
+  const stroke = Math.max(1.25, size * 0.095);
+  return (
+    <View
+      style={[
+        {
+          width: size,
+          height: size,
+          borderRadius: size / 2,
+          borderWidth: stroke,
+          borderColor: ink,
+          alignItems: "center",
+          justifyContent: "center",
+        },
+        style,
+      ]}
+    >
+      <View
+        style={{
+          position: "absolute",
+          top: size * 0.22,
+          left: size * 0.46,
+          width: size * 0.24,
+          height: size * 0.3,
+          borderLeftWidth: stroke,
+          borderBottomWidth: stroke,
+          borderColor: ink,
+        }}
+      />
+    </View>
+  );
+}

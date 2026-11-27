@@ -1,6 +1,9 @@
 import { useState } from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
 
+import { CardIconTile } from "./FileTypeBadge.tsx";
+import { AlertCircleIcon } from "./icons.tsx";
+import { RotatingChevron } from "./Motion.tsx";
 import { ActionButton, Badge, text } from "./Primitives.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
 
@@ -38,6 +41,9 @@ export function ApprovalRequestCard({ toolName, displayReason, reason, commandTe
   return <View style={{ backgroundColor: colors.bgElevated, borderRadius: metrics.radius.card, borderWidth: 1,
     borderColor: colors.borderStrong, padding: metrics.space.md, gap: metrics.space.sm }}>
     <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm }}>
+      <CardIconTile size={32} tone="amber">
+        <AlertCircleIcon size={16} color={colors.warn} />
+      </CardIconTile>
       <Badge label="待审批" tone="warn" />
       <Text numberOfLines={2} style={text(fonts.body, { weight: "600", color: colors.text, flex: 1 })}>{toolName}</Text>
     </View>
@@ -46,10 +52,11 @@ export function ApprovalRequestCard({ toolName, displayReason, reason, commandTe
     {(command || diff) && <View style={{ gap: metrics.space.xs }}>
       {collapsible && <Pressable accessibilityRole="button" accessibilityLabel={expanded ? "收起详情" : "展开完整内容"}
         onPress={() => setExpanded((value) => !value)}
-        style={({ pressed }) => ({ minHeight: 34, alignSelf: "flex-start", justifyContent: "center", opacity: pressed ? 0.7 : 1 })}>
+        style={({ pressed }) => ({ minHeight: 34, alignSelf: "flex-start", flexDirection: "row", alignItems: "center", gap: 6, opacity: pressed ? 0.7 : 1 })}>
         <Text style={text(fonts.tiny, { color: colors.textSecondary, weight: "600" })}>
-          {expanded ? "收起命令 / 差异 ▾" : "展开命令 / 差异 ▸"}
+          {expanded ? "收起命令 / 差异" : "展开命令 / 差异"}
         </Text>
+        <RotatingChevron expanded={expanded} collapsedDeg={-90} expandedDeg={0} size={10} color={colors.textSecondary} />
       </Pressable>}
       {!collapsible || !expanded ? <View style={monoBox}>
         {command ? <>

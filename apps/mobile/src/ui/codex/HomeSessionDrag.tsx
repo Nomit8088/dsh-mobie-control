@@ -194,7 +194,7 @@ export function HomeSessionCell({ item, index, onLayout, style, onFocusCapture, 
   }, [cells, id, currentCell]);
   const raised = drag?.activeId === id;
   return <Animated.View onFocusCapture={onFocusCapture} style={[style, { transform: [{ translateY: currentCell.offset }] },
-    raised && [styles.raised, { backgroundColor: colors.bgElevated, shadowColor: colors.overlay }]]}
+    raised && [styles.raised, { shadowColor: colors.overlay }]]}
     onLayout={event => {
       const { y, height } = event.nativeEvent.layout;
       currentCell.frame = { index, y, height };
@@ -213,6 +213,7 @@ export function HomeSessionGrip({ row, label, disabled, canMoveUp, canMoveDown }
 }) {
   const drag = useContext(HomeSessionDragContext);
   const colors = useCodexColors();
+  const active = drag?.activeId === row.sessionId;
   return <View accessible accessibilityRole="adjustable" accessibilityLabel={`拖拽排序，${label}`} accessibilityState={{ disabled }}
     accessibilityActions={[...(canMoveUp ? [{ name: "decrement", label: "向上移动" }] : []),
       ...(canMoveDown ? [{ name: "increment", label: "向下移动" }] : [])]}
@@ -225,12 +226,12 @@ export function HomeSessionGrip({ row, label, disabled, canMoveUp, canMoveDown }
     onResponderRelease={event => drag?.release(event.nativeEvent.pageY)}
     onResponderTerminationRequest={() => !drag?.activeId}
     onResponderTerminate={() => drag?.cancel()}
-    style={styles.grip}>
-    <GripIcon size={13} color={drag?.activeId === row.sessionId ? colors.text : colors.textTertiary} />
+    style={[styles.grip, { opacity: active ? 1 : 0.55 }]}>
+    <GripIcon size={12} color={active ? colors.text : colors.textTertiary} />
   </View>;
 }
 
 const styles = StyleSheet.create({
-  grip: { width: 32, minHeight: 44, alignItems: "center", justifyContent: "center" },
-  raised: { zIndex: 2, elevation: 6, borderRadius: metrics.radius.card, shadowOpacity: 0.2, shadowRadius: 10, shadowOffset: { width: 0, height: 4 } },
+  grip: { width: 26, minHeight: 48, alignItems: "center", justifyContent: "center" },
+  raised: { zIndex: 2, elevation: 8, backgroundColor: "transparent", borderRadius: metrics.radius.card, shadowOpacity: 0.24, shadowRadius: 12, shadowOffset: { width: 0, height: 6 } },
 });

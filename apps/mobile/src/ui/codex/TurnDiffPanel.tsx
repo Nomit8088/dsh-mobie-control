@@ -2,7 +2,8 @@ import { useEffect, useState } from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
 import type { TurnDiffPatch, TurnDiffSummary } from "@dsh-mobile/protocol";
 import type { PlatformBusinessStore } from "../../store/platform-business.ts";
-import { ChevronDownIcon, ChevronRightIcon } from "./icons.tsx";
+import { FileTypeBadge } from "./FileTypeBadge.tsx";
+import { RotatingChevron } from "./Motion.tsx";
 import { text } from "./Primitives.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
 
@@ -100,16 +101,23 @@ function TurnDiffContent({ business, sessionId, eventSeq }: Props) {
   if (!summary || summary.total === 0 || summary.files.length === 0) return null;
   const hiddenCount = summary.files.length - DEFAULT_VISIBLE_FILES;
   const availableFiles = allFiles ? summary.files : summary.files.slice(0, DEFAULT_VISIBLE_FILES);
+  const singleFile = summary.total === 1 ? summary.files[0] : undefined;
+  const singleSlash = singleFile ? singleFile.path.lastIndexOf("/") : -1;
+  const singleFileName = singleFile ? singleFile.path.slice(singleSlash + 1) : "";
+  const headerTitle = summary.total === 1 && singleFileName ? `已编辑 ${singleFileName}` : `已编辑 ${summary.total} 个文件`;
   const setOpenFile = (index: number | null) => {
     setLoadedPatch(undefined);
     setOpenIndex(index);
   };
   return <View style={{ marginVertical: metrics.space.xs, borderWidth: 1, borderColor: colors.border,
     borderRadius: metrics.radius.card, backgroundColor: colors.bgElevated, overflow: "hidden" }}>
-    <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "baseline", paddingHorizontal: metrics.space.md,
-      paddingTop: metrics.space.sm, gap: metrics.space.sm }}>
-      <Text accessibilityRole="header" style={text(fonts.small, { color: colors.text, weight: "600" })}>本轮文件变更 · {summary.total} 个</Text>
-      <Counts added={summary.added} deleted={summary.deleted} />
+    <View style={{ flexDirection: "row", alignItems: "center", paddingHorizontal: metrics.space.md,
+      paddingVertical: metrics.space.md, gap: metrics.space.md, borderBottomWidth: 1, borderBottomColor: colors.hairline }}>
+      <FileTypeBadge name={singleFile ? singleFile.path : "changes.ts"} kind={summary.total === 1 ? undefined : "code"} size={40} />
+      <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
+        <Text accessibilityRole="header" numberOfLines={1} style={text(fonts.body, { color: colors.text, weight: "600" })}>{headerTitle}</Text>
+        <Counts added={summary.added} deleted={summary.deleted} />
+      </View>
     </View>
     {availableFiles.map((file, position) => {
       const open = openIndex === file.index;
@@ -121,7 +129,7 @@ function TurnDiffContent({ business, sessionId, eventSeq }: Props) {
           onPress={() => setOpenFile(open ? null : file.index)} style={({ pressed }) => ({ minHeight: 44, flexDirection: "row",
             alignItems: "center", gap: metrics.space.sm, paddingHorizontal: metrics.space.md,
             backgroundColor: pressed ? colors.bgPill : "transparent" })}>
-          {open ? <ChevronDownIcon size={10} color={colors.textSecondary} /> : <ChevronRightIcon size={10} color={colors.textSecondary} />}
+          <RotatingChevron expanded={open} collapsedDeg={-90} expandedDeg={0} size={10} color={colors.textSecondary} />
           <View style={{ flex: 1, flexDirection: "row", alignItems: "baseline", gap: 6 }}>
             <Text numberOfLines={1} style={text(fonts.small, { color: colors.text, weight: "600", flexShrink: 1 })}>{name}</Text>
             {slash >= 0 && <Text numberOfLines={1} ellipsizeMode="middle" style={text(fonts.micro, { color: colors.textTertiary, flexShrink: 1 })}>
