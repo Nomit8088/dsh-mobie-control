@@ -37,6 +37,7 @@ import {
   jpegNameFor,
   makeAttachmentLocalId,
 } from "./limits.ts";
+import { makePastedTextFilename } from "./long-text.ts";
 
 export { splitIntoChunks } from "./bytes.ts";
 
@@ -267,6 +268,47 @@ export async function pickFromFiles(input: AttachmentPickInput): Promise<Attachm
     return error === undefined ? { attachments } : { attachments, error };
   } catch (cause) {
     return { attachments: [], error: `选择文件失败：${errorText(cause)}` };
+  }
+}
+
+/**
+ * Materialize an in-memory UTF-8 text snippet as a cached `.txt` attachment
+ * draft so oversized pastes upload through the standard `attachment/*` flow.
+ */
+export function createTextAttachment(
+  text: string,
+  input: AttachmentPickInput,
+  options?: { name?: string },
+): AttachmentPickResult {
+  const maxCount = effectiveMaxCount(input);
+  if (maxCount <= 0) {
+    return { attachments: [], error: attachmentCountError(1, 0) };
+  }
+  const bytes = new TextEncoder().encode(text);
+  if (bytes.length <= 0) {
+    return { attachments: [], error: "粘贴内容为空，未生成文本附件" };
+  }
+  const sizeError = attachmentSizeError(bytes.length, input.limits.maxBytes, "file");
+  if (sizeError !== undefined) {
+    return { attachments: [], error: sizeError };
+  }
+  const localId = makeAttachmentLocalId();
+  const name = sanitizeDisplayName(options?.name) ?? makePastedTextFilename();
+  try {
+    const file = new File(Paths.cache, `${localId}.txt`);
+    file.create({ overwrite: true });
+    file.write(bytes);
+    return {
+      attachments: [{
+        localId,
+        kind: "file",
+        name,
+        byteLength: bytes.length,
+        uri: file.uri,
+      }],
+    };
+  } catch {
+    return { attachments: [], error: "无法将长文本保存为附件" };
   }
 }
 

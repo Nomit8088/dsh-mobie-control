@@ -314,6 +314,7 @@ export interface DshMobileNativeApi {
    * the durable native cache and platform mode update; repeated modes are no-ops.
    */
   syncSplashTheme(mode: "light" | "dark" | "system"): Promise<void>;
+  setScreenOrientation?(mode: "portrait" | "landscape" | "unspecified"): Promise<boolean>;
 
   // ---- pinned transport (contracts/transport.ts) -------------------------------------
   /** HTTPS GET/POST over a TLS connection whose peer SPKI must equal `expectedSpkiB64`. */

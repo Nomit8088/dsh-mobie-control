@@ -8,6 +8,7 @@ import { buildViewerDocument, parseViewerMessage, viewerNeedsResourceDiscovery, 
 import type { ViewerMode } from "../../preview/viewer/model.ts";
 import { useTheme } from "../../theme/ThemeProvider.tsx";
 import { useScreenInsets } from "../hooks/useScreenInsets.ts";
+import { useModalOrientation } from "../hooks/useScreenOrientation.ts";
 import { ActionButton, Card, text } from "./Primitives.tsx";
 import { ChevronLeftIcon, CloseIcon, FileIcon } from "./icons.tsx";
 import { formatByteSize } from "./session-progress.ts";
@@ -137,6 +138,7 @@ export function DeliverablePreviewModal({
   const colors = useCodexColors();
   const fonts = useCodexFonts();
   const insets = useScreenInsets();
+  const orientation = useModalOrientation(visible);
   const showDownloadOriginal = Boolean(onDownloadOriginal && !error && file && file.mode !== "download");
   const showFooter = Boolean(notice) || showDownloadOriginal;
 
@@ -181,6 +183,27 @@ export function DeliverablePreviewModal({
               </Text>
             ) : null}
           </View>
+          {orientation.supported ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={orientation.isLandscape ? "切换为竖屏" : "切换为横屏"}
+              onPress={orientation.toggleLandscape}
+              style={({ pressed }) => ({
+                minHeight: 38,
+                paddingHorizontal: metrics.space.sm + 2,
+                borderRadius: metrics.radius.chip,
+                borderWidth: 1,
+                borderColor: colors.border,
+                backgroundColor: pressed ? colors.bgRow : colors.bgPillIdle,
+                alignItems: "center",
+                justifyContent: "center",
+              })}
+            >
+              <Text style={text(fonts.small, { color: colors.text, weight: "600" })}>
+                {orientation.isLandscape ? "竖屏" : "横屏"}
+              </Text>
+            </Pressable>
+          ) : null}
           {onShare ? (
             <Pressable
               accessibilityRole="button"

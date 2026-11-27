@@ -322,6 +322,18 @@ class DshMobileNativeModule : Module() {
       }
     }.runOnQueue(Queues.MAIN)
 
+    AsyncFunction("setScreenOrientation") { mode: String ->
+      val activity = appContext.currentActivity ?: return@AsyncFunction false
+      val orientation = when (mode) {
+        "landscape" -> android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        "portrait" -> android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        "unspecified" -> android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        else -> throw IllegalArgumentException("unsupported screen orientation: $mode")
+      }
+      activity.requestedOrientation = orientation
+      true
+    }.runOnQueue(Queues.MAIN)
+
     OnCreate {
       // A lazily created module may miss the Activity's earlier resume event.
       speechRecognizer.setForeground((appContext.reactContext as? com.facebook.react.bridge.ReactContext)?.lifecycleState == com.facebook.react.common.LifecycleState.RESUMED)

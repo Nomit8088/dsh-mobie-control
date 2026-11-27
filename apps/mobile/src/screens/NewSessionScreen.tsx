@@ -2,7 +2,8 @@ import { CAP_ATTACHMENT, CAP_SESSION_REFERENCES, CAP_WORKSPACE_LIST, type Contro
 import { useEffect, useRef, useState } from "react";
 import { Alert, Keyboard, Pressable, Text, View } from "react-native";
 import { DEFAULT_ATTACHMENT_LIMITS } from "../attachments/limits.ts";
-import { isPickedAttachmentInCache, pickFromCamera, pickFromFiles, pickFromLibrary, readPickedAttachmentBytes } from "../attachments/picker.ts";
+import { evaluateComposerTextChange } from "../attachments/long-text.ts";
+import { createTextAttachment, isPickedAttachmentInCache, pickFromCamera, pickFromFiles, pickFromLibrary, readPickedAttachmentBytes } from "../attachments/picker.ts";
 import type { AttachmentUploadState } from "../attachments/types.ts";
 import { composerPrompt, isDraftSkillName } from "../chat/draft.ts";
 import { rankInputCandidates, replaceTrigger, type InputTrigger } from "../chat/input-trigger.ts";
@@ -419,10 +420,40 @@ export function NewSessionScreen({ business, state, target, computerTitle, onCha
       </View>
     )}
     {!allowed ? <View style={{ padding: metrics.space.xl }}><Hint>当前账号或电脑绑定已变化。重新连接原电脑后可查看草稿。</Hint></View> : <KeyboardViewport>
-      <CodexComposer expanded value={draft.text} {...composerTrigger.input} suggestions={suggestions} onChange={value => {
+      <CodexComposer expanded value={draft.text} {...composerTrigger.input} suggestions={suggestions}
+        maxLength={!connected || online.includes(CAP_ATTACHMENT) ? null : 4000}
+        onChange={value => {
         if (editingDisabled) return;
-        composerTrigger.onChange(value);
-        edit({ ...latest.current, text: value });
+        const allowPasteAttachment = !connected || online.includes(CAP_ATTACHMENT);
+        const decision = evaluateComposerTextChange(latest.current.text, value, {
+          limit: 4000,
+          allowAttachment: allowPasteAttachment,
+          remainingAttachments: DEFAULT_ATTACHMENT_LIMITS.maxCount - latest.current.attachments.length,
+          maxAttachmentBytes: DEFAULT_ATTACHMENT_LIMITS.maxBytes,
+        });
+        if (decision.kind === "accept") {
+          composerTrigger.onChange(decision.text);
+          edit({ ...latest.current, text: decision.text });
+          return;
+        }
+        if (decision.kind === "convert-to-attachment") {
+          composerTrigger.onChange(decision.keepText);
+          const remaining = DEFAULT_ATTACHMENT_LIMITS.maxCount - latest.current.attachments.length;
+          const result = createTextAttachment(decision.attachmentText, {
+            limits: DEFAULT_ATTACHMENT_LIMITS,
+            maxCount: remaining,
+          });
+          if (result.attachments.length > 0) {
+            edit({
+              ...latest.current,
+              text: decision.keepText,
+              attachments: [...latest.current.attachments, ...result.attachments],
+            });
+          }
+          setNotice(result.error ?? "超长粘贴已自动转为文本附件");
+          return;
+        }
+        setNotice(decision.reason);
       }} placeholder="输入首条消息…" inputLabel="首条消息" onSend={send} sendLabel={draft.sessionId ? "发送首条消息" : "创建并发送"}
         disabled={editingDisabled} canSend={canSend && promptReady} sending={sending} bottomInset={insets.bottom}
         onAttachments={editingDisabled ? undefined : () => selectSheet("attachments")}

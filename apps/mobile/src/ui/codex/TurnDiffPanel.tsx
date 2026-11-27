@@ -2,6 +2,8 @@ import { useEffect, useState } from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
 import type { TurnDiffPatch, TurnDiffSummary } from "@dsh-mobile/protocol";
 import type { PlatformBusinessStore } from "../../store/platform-business.ts";
+import { useTheme } from "../../theme/ThemeProvider.tsx";
+import { diffLanguageForPath, SYNTAX_COLORS, tokenizeCodeLine } from "./diff-highlight.ts";
 import { FileTypeBadge } from "./FileTypeBadge.tsx";
 import { RotatingChevron } from "./Motion.tsx";
 import { text } from "./Primitives.tsx";
@@ -13,6 +15,7 @@ type Props = {
   business: Pick<PlatformBusinessStore, "readTurnDiffSummary" | "readTurnDiffPatch">;
   sessionId: string;
   eventSeq: number;
+  onOpenFullScreen?: ((summary: TurnDiffSummary, fileIndex: number) => void) | undefined;
 };
 
 function Counts({ added, deleted }: { added: number; deleted: number }) {
@@ -24,16 +27,30 @@ function Counts({ added, deleted }: { added: number; deleted: number }) {
   </View>;
 }
 
-function Patch({ path, patch }: { path: string; patch: TurnDiffPatch | null | undefined }) {
+function Patch({ path, patch, onOpenFullScreen }: {
+  path: string;
+  patch: TurnDiffPatch | null | undefined;
+  onOpenFullScreen?: (() => void) | undefined;
+}) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
+  const { resolvedScheme } = useTheme();
+  const syntaxPalette = SYNTAX_COLORS[resolvedScheme];
+  const language = diffLanguageForPath(path);
   const message = patch === undefined ? "正在读取文件差异…" : patch === null ? "此文件差异暂不可用" :
     patch.kind === "binary" ? "二进制文件" : patch.kind === "oversized" || patch.kind === "too-large" ? "文件差异过大，无法显示" :
     patch.kind === "text" && patch.hunks.length === 0 ? "没有文本行变更" : null;
   const mono = text(fonts.micro, { mono: true, color: colors.text });
   return <View style={{ marginHorizontal: metrics.space.sm, marginBottom: metrics.space.sm, borderWidth: 1,
     borderColor: colors.border, borderRadius: 7, overflow: "hidden" }}>
-    <Text selectable style={[mono, { backgroundColor: colors.bgRow, color: colors.textSecondary, padding: 8 }]}>{path}</Text>
+    <View style={{ flexDirection: "row", alignItems: "center", backgroundColor: colors.bgRow, paddingHorizontal: 8, paddingVertical: 6, gap: 8 }}>
+      <Text selectable style={[mono, { color: colors.textSecondary, flex: 1 }]}>{path}</Text>
+      {onOpenFullScreen && <Pressable accessibilityRole="button" accessibilityLabel={`全屏查看 ${path}`}
+        onPress={onOpenFullScreen} style={({ pressed }) => ({ paddingHorizontal: 8, paddingVertical: 4, borderRadius: 6,
+          backgroundColor: pressed ? colors.bgPill : colors.bgPillIdle, borderWidth: 1, borderColor: colors.border })}>
+        <Text style={text(fonts.micro, { color: colors.text, weight: "600" })}>全屏</Text>
+      </Pressable>}
+    </View>
     {message && <Text style={text(fonts.micro, { color: colors.textSecondary, padding: 8 })}>{message}</Text>}
     {patch?.kind === "text" && patch.hunks.length > 0 && <>
       {patch.coarse && <Text style={text(fonts.micro, { color: colors.textSecondary, padding: 8 })}>以整文件替换形式显示</Text>}
@@ -50,13 +67,24 @@ function Patch({ path, patch }: { path: string; patch: TurnDiffPatch | null | un
                 {hunk.lines.map((line, index) => {
                   const added = line.startsWith("+");
                   const removed = line.startsWith("-");
+                  const prefix = added ? "+" : removed ? "-" : line.startsWith(" ") ? " " : "";
+                  const content = prefix ? line.slice(1) : line;
                   const oldLabel = added ? "" : String(oldLine++);
                   const newLabel = removed ? "" : String(newLine++);
                   const label = `${oldLabel.padStart(4)} ${newLabel.padStart(4)}  `;
+                  const segments = tokenizeCodeLine(content, language);
                   return <Text key={index} selectable style={[mono, { paddingHorizontal: 8 },
                     added ? { color: colors.online, backgroundColor: colors.onlineSoft } :
                       removed ? { color: colors.danger, backgroundColor: colors.dangerSoft } : undefined]}>
-                    <Text style={{ color: colors.textSecondary }}>{label}</Text>{line}
+                    <Text style={{ color: colors.textSecondary }}>{label}</Text>
+                    <Text style={{ color: added ? colors.online : removed ? colors.danger : colors.textSecondary }}>{prefix}</Text>
+                    {segments.map((seg, segIndex) => (
+                      <Text key={segIndex} style={{
+                        color: seg.kind === "plain"
+                          ? (added ? colors.online : removed ? colors.danger : syntaxPalette.plain)
+                          : syntaxPalette[seg.kind],
+                      }}>{seg.text}</Text>
+                    ))}
                   </Text>;
                 })}
               </View>;
@@ -72,7 +100,7 @@ export function TurnDiffPanel(props: Props) {
   return <TurnDiffContent key={JSON.stringify([props.sessionId, props.eventSeq])} {...props} />;
 }
 
-function TurnDiffContent({ business, sessionId, eventSeq }: Props) {
+function TurnDiffContent({ business, sessionId, eventSeq, onOpenFullScreen }: Props) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
   const [summary, setSummary] = useState<TurnDiffSummary | null>(null);
@@ -118,6 +146,13 @@ function TurnDiffContent({ business, sessionId, eventSeq }: Props) {
         <Text accessibilityRole="header" numberOfLines={1} style={text(fonts.body, { color: colors.text, weight: "600" })}>{headerTitle}</Text>
         <Counts added={summary.added} deleted={summary.deleted} />
       </View>
+      {onOpenFullScreen && <Pressable accessibilityRole="button" accessibilityLabel="全屏审查本轮文件差异"
+        onPress={() => onOpenFullScreen(summary, openIndex ?? summary.files[0]?.index ?? 0)}
+        style={({ pressed }) => ({ minHeight: 34, paddingHorizontal: metrics.space.sm + 2, borderRadius: metrics.radius.chip,
+          borderWidth: 1, borderColor: colors.border, backgroundColor: pressed ? colors.bgRow : colors.bgPillIdle,
+          alignItems: "center", justifyContent: "center" })}>
+        <Text style={text(fonts.tiny, { color: colors.text, weight: "600" })}>全屏审查</Text>
+      </Pressable>}
     </View>
     {availableFiles.map((file, position) => {
       const open = openIndex === file.index;
@@ -138,7 +173,8 @@ function TurnDiffContent({ business, sessionId, eventSeq }: Props) {
           </View>
           <Counts added={file.added} deleted={file.deleted} />
         </Pressable>
-        {open && <Patch path={file.path} patch={loadedPatch?.index === file.index ? loadedPatch.patch : undefined} />}
+        {open && <Patch path={file.path} patch={loadedPatch?.index === file.index ? loadedPatch.patch : undefined}
+          onOpenFullScreen={onOpenFullScreen ? () => onOpenFullScreen(summary, file.index) : undefined} />}
       </View>;
     })}
     {hiddenCount > 0 && <Pressable accessibilityRole="button" accessibilityState={{ expanded: allFiles }} onPress={() => {

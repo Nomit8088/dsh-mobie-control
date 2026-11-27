@@ -1,13 +1,14 @@
 import { useState } from "react";
-import { Pressable, ScrollView, Text, View } from "react-native";
+import { Pressable, ScrollView, Text, TextInput, View } from "react-native";
 
+import { classifyApprovalRisk, MAX_REJECTION_REASON_CHARS, REJECTION_REASON_PRESETS, type ApprovalRiskLevel } from "../../chat/approval-risk.ts";
 import { CardIconTile } from "./FileTypeBadge.tsx";
 import { AlertCircleIcon } from "./icons.tsx";
 import { RotatingChevron } from "./Motion.tsx";
-import { ActionButton, Badge, text } from "./Primitives.tsx";
+import { ActionButton, Badge, Pill, text } from "./Primitives.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
 
-export function ApprovalRequestCard({ toolName, displayReason, reason, commandText, diffText, answerable, busy = false, confirming, onConfirmChange, onRespond }: {
+export function ApprovalRequestCard({ toolName, displayReason, reason, commandText, diffText, answerable, busy = false, confirming, riskLevel, canRejectWithReason = false, onConfirmChange, onRespond, onRejectWithReason }: {
   toolName: string;
   displayReason?: string | undefined;
   reason?: string | undefined;
@@ -16,12 +17,19 @@ export function ApprovalRequestCard({ toolName, displayReason, reason, commandTe
   answerable: boolean;
   busy?: boolean;
   confirming: boolean;
+  riskLevel?: ApprovalRiskLevel | undefined;
+  canRejectWithReason?: boolean | undefined;
   onConfirmChange: (confirming: boolean) => void;
   onRespond: (value: "allowed-once" | "rejected") => void;
+  onRejectWithReason?: ((reason: string) => void) | undefined;
 }) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
   const [expanded, setExpanded] = useState(false);
+  const [rejectingWithReason, setRejectingWithReason] = useState(false);
+  const [rejectReason, setRejectReason] = useState("");
+  const risk = riskLevel ?? classifyApprovalRisk({ toolName, commandText, diffText, reason, displayReason });
+  const showRejectWithReason = Boolean(canRejectWithReason && onRejectWithReason);
   const muted = text(fonts.small, { color: colors.textSecondary, lineHeight: Math.round(fonts.small * 1.45) });
   const command = commandText?.trim();
   const diff = diffText?.trim();
@@ -45,6 +53,7 @@ export function ApprovalRequestCard({ toolName, displayReason, reason, commandTe
         <AlertCircleIcon size={16} color={colors.warn} />
       </CardIconTile>
       <Badge label="待审批" tone="warn" />
+      <Badge label={risk === "low" ? "低风险" : "需确认"} tone={risk === "low" ? "online" : "muted"} />
       <Text numberOfLines={2} style={text(fonts.body, { weight: "600", color: colors.text, flex: 1 })}>{toolName}</Text>
     </View>
     {displayReason?.trim() ? <Text style={muted}>{displayReason.trim()}</Text> : null}
@@ -80,12 +89,63 @@ export function ApprovalRequestCard({ toolName, displayReason, reason, commandTe
         </View>
       </ScrollView>}
     </View>}
-    {answerable ? <View style={{ flexDirection: "row", flexWrap: "wrap", gap: metrics.space.sm, paddingTop: metrics.space.xs }}>
-      {confirming ? <>
-        <ActionButton label="确认允许一次" variant="primary" disabled={busy} onPress={() => onRespond("allowed-once")} />
-        <ActionButton label="取消" disabled={busy} onPress={() => onConfirmChange(false)} />
-      </> : <ActionButton label="允许一次" disabled={busy} onPress={() => onConfirmChange(true)} />}
-      <ActionButton label="拒绝" variant="danger" disabled={busy} onPress={() => onRespond("rejected")} />
+    {answerable ? <View style={{ gap: metrics.space.sm, paddingTop: metrics.space.xs }}>
+      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: metrics.space.sm }}>
+        {risk === "low" ? (
+          <ActionButton label="允许一次" variant="primary" disabled={busy} onPress={() => onRespond("allowed-once")} />
+        ) : confirming ? <>
+          <ActionButton label="确认允许一次" variant="primary" disabled={busy} onPress={() => onRespond("allowed-once")} />
+          <ActionButton label="取消" disabled={busy} onPress={() => onConfirmChange(false)} />
+        </> : (
+          <ActionButton label="允许一次" disabled={busy} onPress={() => { setRejectingWithReason(false); onConfirmChange(true); }} />
+        )}
+        <ActionButton label="拒绝" variant="danger" disabled={busy} onPress={() => { setRejectingWithReason(false); onRespond("rejected"); }} />
+        {showRejectWithReason && !rejectingWithReason ? (
+          <ActionButton label="拒绝并说明" disabled={busy} onPress={() => { onConfirmChange(false); setRejectingWithReason(true); }} />
+        ) : null}
+      </View>
+      {showRejectWithReason && rejectingWithReason ? (
+        <View style={{ gap: metrics.space.sm, padding: metrics.space.md, borderRadius: 12, borderWidth: 1,
+          borderColor: colors.border, backgroundColor: colors.bgRow }}>
+          <Text style={text(fonts.tiny, { color: colors.textSecondary, weight: "600" })}>向 Agent 说明拒绝原因</Text>
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: metrics.space.xs }}>
+            {REJECTION_REASON_PRESETS.map((preset) => (
+              <Pill key={preset} tone={rejectReason.trim() === preset ? "active" : "idle"}
+                onPress={busy ? undefined : () => setRejectReason(preset)}>
+                <Text style={text(fonts.tiny, { color: colors.text })}>{preset}</Text>
+              </Pill>
+            ))}
+          </View>
+          <TextInput
+            accessibilityLabel="拒绝原因"
+            placeholder="说明拒绝原因或修改建议…"
+            placeholderTextColor={colors.textTertiary}
+            value={rejectReason}
+            onChangeText={setRejectReason}
+            editable={!busy}
+            multiline
+            maxLength={MAX_REJECTION_REASON_CHARS}
+            style={{
+              minHeight: 72,
+              maxHeight: 140,
+              textAlignVertical: "top",
+              color: colors.text,
+              fontSize: fonts.small,
+              lineHeight: Math.round(fonts.small * 1.45),
+              backgroundColor: colors.bg,
+              borderRadius: 10,
+              borderWidth: 1,
+              borderColor: colors.border,
+              padding: metrics.space.sm,
+            }}
+          />
+          <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "flex-end", gap: metrics.space.sm }}>
+            <ActionButton label="取消" size="sm" disabled={busy} onPress={() => setRejectingWithReason(false)} />
+            <ActionButton label="拒绝并发送理由" size="sm" variant="danger" disabled={busy || !rejectReason.trim()}
+              onPress={() => onRejectWithReason?.(rejectReason.trim())} />
+          </View>
+        </View>
+      ) : null}
     </View> : <Text style={text(fonts.tiny, { color: colors.textSecondary })}>当前仅可查看，请在电脑端或由会话所有者处理。</Text>}
   </View>;
 }

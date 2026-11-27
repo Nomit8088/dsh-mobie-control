@@ -4,6 +4,9 @@
 
 ## Unreleased
 
+- 全屏高亮 Diff 审查与横屏适配：放开 `app.json` 横屏旋转并新增可选原生 `setScreenOrientation` 能力，在交付物预览弹窗与全屏 Diff 审查弹窗支持快捷横竖屏切换；回合差异内联面板与新建 `TurnDiffModal` 接入 Prism 语法高亮、文件切换、自动换行开关，以及点击代码行框选范围引用回输入框（`diff-quote.ts`）。
+- 长粘贴自动转文本附件：在支持附件的会话与新建会话输入区取消硬截断，粘贴超过 4000 字符的长文本时保留原草稿并自动生成 `.txt` 缓存附件加入上传列表（`long-text.ts` + `createTextAttachment`）。
+- 审批分级与带理由拒绝：新增保守风险分级（`approval-risk.ts`），对只读工具与安全只读/测试命令支持一键「允许一次」，高危/写操作保留二次确认；新增「拒绝并说明」快捷短语与自定义理由输入，提交拒绝后自动向会话发送说明消息且保留当前输入草稿（`sendMessage(..., { clearDraft: false })`）。
 - 移除 `mobile/v2` 残留链路支持，`assertBusinessRoute` 仅允许 `/mobile/v3`；统一 UI 组件库到 `ui/codex/`（补充 `ui/codex/Controls.tsx` 与 `theme/types.ts`），删除废弃的 `ui/neu/`、`theme/neumorphism.ts` 及未使用组件。
 - 续航、内存与重连 RTT 优化：Android 原生 `CetusTailnet` 改为网络变更事件驱动与稳态退避轮询（从固定 2s 改为切换态 2s / 稳态 30s），`PlatformOverlay` 就绪稳态退避到 60s（前台）/ 180s（后台）；`openHost` 并发请求 `getBusinessBinding` 与 `activate` 减少建连 RTT；交付物原样下载及 NAS 文件保存支持流式写入本地缓存临时文件并分块拷贝至 SAF，避免大文件整块驻留 JS 堆内存。
 - 模块拆分：拆出 `agent/platform-account-wire.ts`、`store/platform-business/{types,parsers,files}.ts`、`screens/platform-chat/{types,helpers,SessionPendingCard}.ts(x)` 以及 Kotlin `NativePlatformHandlers.kt` 与 `NativeDeviceFsHandlers.kt`，保持对外契约与接口不变。

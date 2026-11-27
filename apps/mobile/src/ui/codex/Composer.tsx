@@ -35,7 +35,7 @@ export function ComposerIconButton({ label, hint, children, onPress, onLongPress
 /** The capsule is a fixed sibling of the transcript inside the keyboard viewport. */
 export function CodexComposer({ value, onChange, selection, onSelectionChange, onFocusChange, onSend, onSendOptions, onAttachments, modelControl,
   permissionControl, onVoice, reserveSendOptions = false, inputLabel = "平台会话消息", sendLabel, voiceLabel = "语音输入", voiceBusy = false, voiceDisabled = false,
-  placeholder, disabled, canSend, sending, bottomInset, accessory, suggestions, dock, expanded = false }: {
+  placeholder, disabled, canSend, sending, bottomInset, accessory, suggestions, dock, expanded = false, maxLength = 4000 }: {
   value: string;
   onChange: (next: string) => void;
   selection?: InputSelection | undefined;
@@ -54,6 +54,7 @@ export function CodexComposer({ value, onChange, selection, onSelectionChange, o
   voiceBusy?: boolean;
   voiceDisabled?: boolean;
   expanded?: boolean;
+  maxLength?: number | null | undefined;
   placeholder: string;
   disabled: boolean;
   canSend: boolean;
@@ -98,7 +99,8 @@ export function CodexComposer({ value, onChange, selection, onSelectionChange, o
   </ComposerIconButton>;
   const input = <TextInput accessibilityLabel={inputLabel} accessibilityHint="回车换行，使用发送按钮提交"
     placeholder={placeholder} placeholderTextColor={colors.textTertiary} value={value} onChangeText={onChange}
-    editable={!disabled} multiline submitBehavior="newline" textAlignVertical="top" maxLength={4000}
+    editable={!disabled} multiline submitBehavior="newline" textAlignVertical="top"
+    {...(typeof maxLength === "number" ? { maxLength } : {})}
     selection={selection} onSelectionChange={onSelectionChange && ((event) => onSelectionChange(event.nativeEvent.selection))}
     onFocus={onFocusChange && (() => onFocusChange(true))} onBlur={onFocusChange && (() => onFocusChange(false))}
     onContentSizeChange={({ nativeEvent }) => {

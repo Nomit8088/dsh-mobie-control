@@ -1732,7 +1732,11 @@ export class PlatformBusinessStore {
     return result.sessionId;
   }
 
-  async sendMessage(message: string | readonly SendContentPart[], mode: "queue" | "steer" = "queue"): Promise<void> {
+  async sendMessage(
+    message: string | readonly SendContentPart[],
+    mode: "queue" | "steer" = "queue",
+    options?: { clearDraft?: boolean },
+  ): Promise<void> {
     const active = this.requireSessionRead();
     const { sessionId, history } = this.state;
     if (!this.state.caps.includes("session/send")) throw denied();
@@ -1743,16 +1747,17 @@ export class PlatformBusinessStore {
     const authorization = settings ? this.chatDraftAuthorization(active) : null;
     const storage = settings && authorization ? existingDraftStorage(settings) : null;
     const key = draftKey(platformScopeKey(active.identity), sessionId);
+    const clearDraft = options?.clearDraft !== false;
     const send = async () => {
       guard.check();
       const operationId = await this.operationId();
       guard.check();
       await guard.settle(this.submitMessage(active, sessionId, operationId, content, mode, guard.request.isCurrent), true);
       // An acknowledged send clears the preceding draft even if its socket has closed.
-      if (authorization?.isCurrent() && !active.retiredSessions.has(sessionId)) await storage?.clear(key).catch(() => {});
+      if (clearDraft && authorization?.isCurrent() && !active.retiredSessions.has(sessionId)) await storage?.clear(key).catch(() => {});
       guard.check();
     };
-    if (storage) await storage.run(key, send);
+    if (storage && clearDraft) await storage.run(key, send);
     else await send();
   }
 

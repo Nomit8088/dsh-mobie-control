@@ -1,13 +1,15 @@
-import { CAP_ATTACHMENT, CAP_PLATFORM_SESSION_ACCESS, CAP_SESSION_ATTACHMENT, CAP_SESSION_REFERENCES, CAP_SESSION_TURN_DIFF, GOAL_MAX_OBJECTIVE_CHARS, type SessionGoalAction, type DeliverableTarget, type HostCommandSummary, type HostSkillSummary, type ImageMediaType, type ModelSelection, type QuestionItem, type SessionJob, type SessionRecord, type SessionSubagent } from "@dsh-mobile/protocol";
+import { CAP_ATTACHMENT, CAP_PLATFORM_SESSION_ACCESS, CAP_SESSION_ATTACHMENT, CAP_SESSION_REFERENCES, CAP_SESSION_TURN_DIFF, GOAL_MAX_OBJECTIVE_CHARS, type SessionGoalAction, type DeliverableTarget, type HostCommandSummary, type HostSkillSummary, type ImageMediaType, type ModelSelection, type QuestionItem, type SessionJob, type SessionRecord, type SessionSubagent, type TurnDiffSummary } from "@dsh-mobile/protocol";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Alert, Animated, AppState, Easing, FlatList, Keyboard, Pressable, Share, Text, TextInput, View } from "react-native";
 
 import { getNativeModule } from "../../modules/dsh-mobile-native/index.ts";
 import { DEFAULT_ATTACHMENT_LIMITS } from "../attachments/limits.ts";
-import { pickFromCamera, pickFromFiles, pickFromLibrary, readAttachmentBytes } from "../attachments/picker.ts";
+import { evaluateComposerTextChange } from "../attachments/long-text.ts";
+import { createTextAttachment, pickFromCamera, pickFromFiles, pickFromLibrary, readAttachmentBytes } from "../attachments/picker.ts";
 import { buildSendContent, hasSendableContent, type AttachmentUploadState, type DraftAttachment } from "../attachments/types.ts";
 import { ChatRowsCache, createChatReducer, findCompactionCommand, queueStripSummary } from "../chat/index.ts";
 import { renderConversationMarkdown } from "../chat/conversation-export.ts";
+import { appendDiffQuote, type DiffLineSelection } from "../chat/diff-quote.ts";
 import { composerPrompt, isDraftSkillName } from "../chat/draft.ts";
 import { rankInputCandidates, replaceTrigger, type InputTrigger } from "../chat/input-trigger.ts";
 import type { QueuedMessageView } from "../chat/queue.ts";
@@ -35,6 +37,7 @@ import { ChatRow, CompactionStatusRow } from "../ui/codex/ChatRows.tsx";
 import { ChatTurnScrubber } from "../ui/codex/ChatTurnScrubber.tsx";
 import { FileTypeBadge } from "../ui/codex/FileTypeBadge.tsx";
 import { activeTurnIndexFromVisibleRows, extractTurnAnchors, type TurnAnchor } from "../ui/codex/turn-scrubber-model.ts";
+import { TurnDiffModal } from "../ui/codex/TurnDiffModal.tsx";
 import { TurnDiffPanel } from "../ui/codex/TurnDiffPanel.tsx";
 import { CodexComposer, ComposerIconButton } from "../ui/codex/Composer.tsx";
 import { ComposerSuggestions, type ComposerSuggestion } from "../ui/codex/ComposerSuggestions.tsx";
@@ -155,6 +158,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
   const [imagePreview, setImagePreview] = useState<ImagePreviewState | null>(null);
   const [imagePreviewNotice, setImagePreviewNotice] = useState("");
   const imagePreviewAbort = useRef<AbortController | null>(null);
+  const [diffModal, setDiffModal] = useState<{ eventSeq: number; summary: TurnDiffSummary; initialIndex: number } | null>(null);
 
   useEffect(() => () => pluginClipboard?.retire(), [pluginClipboard]);
 
@@ -394,6 +398,16 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
     }
     changeText(next);
   };
+  const quoteDiff = (selection: DiffLineSelection) => {
+    if (!canWrite || !draftReady || action.current) return;
+    const next = appendDiffQuote(latestDraft.current.text, selection);
+    if (next.length > DRAFT_LIMIT) {
+      showToast(`草稿最多可输入 ${DRAFT_LIMIT} 个字符，未能加入代码引用`, "warn");
+      return;
+    }
+    changeText(next);
+    setDiffModal(null);
+  };
 
   const openSheet = (next: Sheet) => {
     speechRef.current?.cancel();
@@ -431,6 +445,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
     imagePreviewAbort.current = null;
     setImagePreview(null);
     setImagePreviewNotice("");
+    setDiffModal(null);
     return () => {
       imagePreviewAbort.current?.abort();
       imagePreviewAbort.current = null;
@@ -540,10 +555,38 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
       reloadCatalog("skills");
     }
   };
+  const attachPastedText = (keepText: string, attachmentText: string) => run(async () => {
+    speechRef.current?.cancel();
+    const limits = DEFAULT_ATTACHMENT_LIMITS;
+    const remaining = limits.maxCount - latestDraft.current.attachments.length;
+    const picked = createTextAttachment(attachmentText, { limits, maxCount: remaining });
+    const created = picked.attachments[0];
+    if (!created) return picked.error ?? "未能将粘贴内容转为附件";
+    const baseDraft = latestDraft.current;
+    changeDraft({ ...baseDraft, text: keepText, attachments: [...baseDraft.attachments, created] });
+    const uploaded = await uploadDraft(created);
+    if (!current()) return;
+    return uploaded ? "超长粘贴已自动转为文本附件" : "已转为文本附件，但上传失败，可重试或移除";
+  }, "无法将超长粘贴保存为附件");
   const editComposerText = (value: string) => {
     if (action.current) return;
-    composerTrigger.onChange(value);
-    changeText(value);
+    const decision = evaluateComposerTextChange(latestDraft.current.text, value, {
+      limit: DRAFT_LIMIT,
+      allowAttachment: allowAttachments,
+      remainingAttachments: DEFAULT_ATTACHMENT_LIMITS.maxCount - latestDraft.current.attachments.length,
+      maxAttachmentBytes: DEFAULT_ATTACHMENT_LIMITS.maxBytes,
+    });
+    if (decision.kind === "accept") {
+      composerTrigger.onChange(decision.text);
+      changeDraft({ ...latestDraft.current, text: decision.text });
+      return;
+    }
+    if (decision.kind === "convert-to-attachment") {
+      composerTrigger.onChange(decision.keepText);
+      attachPastedText(decision.keepText, decision.attachmentText);
+      return;
+    }
+    if (current()) setNotice(decision.reason);
   };
   const insertSkill = (skill: HostSkillSummary, at?: InputTrigger) => {
     if (!current() || !canWrite || !draftReady || action.current || skill.commandConflict || !isDraftSkillName(skill.name)) return;
@@ -1415,7 +1458,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
       borderWidth: 1, borderColor: colors.warn, borderRadius: metrics.radius.card, padding: metrics.space.xs,
     } : undefined}>
       <SessionPendingCard item={item} busy={busy} business={business} sessionId={sessionId} run={run}
-        pendingApproval={pendingApproval} setPendingApproval={setPendingApproval} />
+        pendingApproval={pendingApproval} setPendingApproval={setPendingApproval} canRejectWithReason={canWrite} />
     </View>)}
   </View> : undefined;
   const jumpScale = jumpAnim.interpolate({ inputRange: [0, 1], outputRange: [0.85, 1] });
@@ -1546,7 +1589,11 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
         ListHeaderComponent={pendingHeader}
         ListFooterComponent={state.chat?.hasMore || olderLoading ? <ActionButton label={olderLoading ? "正在加载更早的消息…" : "加载更早的消息"}
           variant="secondary" disabled={busy || olderLoading} onPress={loadOlder} /> : undefined}
-        renderItem={({ item }) => item.kind === "turnDiff" ? <TurnDiffPanel business={business} sessionId={sessionId} eventSeq={item.eventSeq} /> :
+        renderItem={({ item }) => item.kind === "turnDiff" ? <TurnDiffPanel business={business} sessionId={sessionId} eventSeq={item.eventSeq}
+          onOpenFullScreen={(summary, fileIndex) => {
+            Keyboard.dismiss();
+            setDiffModal({ eventSeq: item.eventSeq, summary, initialIndex: fileIndex });
+          }} /> :
           <ChatRow row={item} expandedTools={expandedTools} onToggleTools={toggleTools}
           compactionOutcomeUnknown={pendingCompaction?.status === "unknown" && item.kind === "item" && item.item.id === compactCommand?.id}
           onOpenTool={openTool} onOpenReasoning={openReasoning} onCopyText={copyText}
@@ -1565,6 +1612,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
         {floatingJumpButton}
       </View>
       {canWrite ? <CodexComposer value={draft.text} onChange={editComposerText} {...composerTrigger.input} suggestions={suggestions}
+        maxLength={allowAttachments ? null : DRAFT_LIMIT}
         onSend={() => {
           if (!compactDraft) { send(); return; }
           const value = latestDraft.current.text;
@@ -1752,6 +1800,18 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
               .catch(() => { if (mounted.current) setImagePreviewNotice("未保存图片"); });
           },
         } : undefined}
+      />
+    )}
+    {diffModal !== null && (
+      <TurnDiffModal
+        visible
+        business={business}
+        sessionId={sessionId}
+        eventSeq={diffModal.eventSeq}
+        summary={diffModal.summary}
+        initialIndex={diffModal.initialIndex}
+        onClose={() => setDiffModal(null)}
+        onQuoteDiff={canWrite && draftReady ? quoteDiff : undefined}
       />
     )}
     <ToastHost bottomOffset={insets.bottom + 116} />
