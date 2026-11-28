@@ -1,0 +1,608 @@
+import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, test } from "node:test";
+import {
+  BOT_CAP_CORE,
+  BOT_CAP_SEARCH,
+  BotError,
+  b64urlEncode,
+  computeBotBindingId,
+} from "@dsh-mobile/protocol";
+import {
+  BotAdmissionController,
+  BotAppHandshakeClient,
+  BotLedger,
+  generateBotEd25519KeyPair,
+  nodeSha256Hex,
+  projectBotCatalog,
+  signBotEnvelope,
+  validateBotRuntimeConfig,
+} from "../lib/index.js";
+
+function createAdmissionFixture(overrides = {}) {
+  const dir = mkdtempSync(join(tmpdir(), "cetus-m1-admission-"));
+  const ledger = new BotLedger(join(dir, "ledger.sqlite"));
+  const baseNow = overrides.baseNow ?? 1_780_000_000_000;
+  let currentNow = baseNow;
+  let trustedTime = true;
+
+  const gatewayKey = generateBotEd25519KeyPair();
+  const nodeKey = generateBotEd25519KeyPair();
+  const deviceKey1 = generateBotEd25519KeyPair();
+  const deviceKey2 = generateBotEd25519KeyPair();
+
+  const platformId = "plat_cetus_m1";
+  const platformOrigin = "https://platform.example.com";
+  const nodeId = "bn_0123456789abcdef0123456789abcdef";
+  const botId = "bot_research";
+  const accountId = `acc_${b64urlEncode(randomBytes(16))}`;
+  const registrationId1 = `reg_${b64urlEncode(randomBytes(16))}`;
+  const registrationId2 = `reg_${b64urlEncode(randomBytes(16))}`;
+  const deviceId1 = "d_0123456789abcdef0123456789abcdef";
+  const deviceId2 = "d_fedcba9876543210fedcba9876543210";
+  const loginSessionId1 = `ls_${b64urlEncode(randomBytes(16))}`;
+  const loginSessionId2 = `ls_${b64urlEncode(randomBytes(16))}`;
+
+  const config = validateBotRuntimeConfig({
+    nodeId,
+    platformId,
+    platformOrigin,
+    dataDir: dir,
+    providers: {
+      openai: { providerId: "openai", apiKey: "sk-secret-must-never-leak" },
+    },
+    bots: [
+      {
+        botId,
+        displayName: "Research Bot",
+        description: "Personal research assistant",
+        definitionRevision: 3,
+        systemPrompt: "LOCAL_SECRET_SYSTEM_PROMPT_DO_NOT_LEAK",
+        defaultModel: "openai/gpt-4.1-mini",
+        allowedModels: ["openai/gpt-4.1-mini", "ollama/qwen3:8b"],
+        capabilityPacks: ["core", "search"],
+      },
+    ],
+  });
+
+  const keyset = {
+    schemaVersion: 1,
+    issuer: platformId,
+    version: 2,
+    issuedAt: baseNow - 60_000,
+    expiresAt: baseNow + 6 * 86_400_000,
+    keys: [
+      {
+        kid: "gw_bot_k1",
+        algorithm: "Ed25519",
+        publicKey: gatewayKey.publicKeyB64Url,
+        purposes: ["bot-lease", "bot-policy", "bot-login-revocation"],
+        notBefore: baseNow - 60_000,
+        expiresAt: baseNow + 6 * 86_400_000,
+      },
+    ],
+  };
+
+  ledger.advanceTrustedClock(baseNow, baseNow);
+  ledger.saveKeyset(keyset, baseNow);
+
+  const defaultEpoch = overrides.leaseEpoch ?? {
+    account: 1,
+    node: 1,
+    registration: 1,
+    botGrant: 1,
+  };
+  const policyEpoch = overrides.policyEpoch ?? { ...defaultEpoch };
+
+  const makeDeviceBundle = (which = 1, custom = {}) => {
+    const devKey = which === 1 ? deviceKey1 : deviceKey2;
+    const regId = which === 1 ? registrationId1 : registrationId2;
+    const devId = which === 1 ? deviceId1 : deviceId2;
+    const loginId = which === 1 ? loginSessionId1 : loginSessionId2;
+    const leaseId = `lease_${b64urlEncode(randomBytes(16))}`;
+    const leaseIssuedAt = baseNow - 1_000;
+    const leaseExpiresAt = custom.leaseExpiresAt ?? overrides.leaseExpiresAt ?? baseNow + 3_600_000;
+    const loginAbsoluteExpiresAt = custom.loginAbsoluteExpiresAt ?? baseNow + 7 * 86_400_000;
+    const authEpoch = custom.authEpoch ?? defaultEpoch;
+
+    const leasePayload = {
+      schemaVersion: 1,
+      nodeId,
+      botId,
+      accountId,
+      registrationId: regId,
+      deviceId: devId,
+      leaseId,
+      loginSessionId: loginId,
+      deviceKeyFingerprint: devKey.fingerprint,
+      authEpoch,
+      policyRevision: 10,
+      issuedAt: leaseIssuedAt,
+      expiresAt: leaseExpiresAt,
+      loginAbsoluteExpiresAt,
+    };
+
+    const signedLease = signBotEnvelope(
+      {
+        schemaVersion: 1,
+        purpose: "bot-lease",
+        issuer: platformId,
+        audience: { kind: "bot-node", nodeId },
+        kid: "gw_bot_k1",
+        payload: leasePayload,
+      },
+      gatewayKey.privateKey,
+    );
+
+    const bindingId = computeBotBindingId(
+      {
+        platformId,
+        platformOrigin,
+        nodeId,
+        botId,
+        accountId,
+        registrationId: regId,
+        deviceId: devId,
+        deviceKeyFingerprint: devKey.fingerprint,
+      },
+      nodeSha256Hex,
+    );
+
+    const binding = {
+      schemaVersion: 1,
+      platformId,
+      platformOrigin,
+      nodeId,
+      botId,
+      accountId,
+      registrationId: regId,
+      deviceId: devId,
+      deviceKeyFingerprint: devKey.fingerprint,
+      bindingId,
+      transport: "public-wss",
+      socketUrl: "wss://bots.example.com/bot/v1",
+      tlsSpkiSha256B64: null,
+      nodePublicKey: nodeKey.publicKeyB64Url,
+      nodeKeyFingerprint: nodeKey.fingerprint,
+      definitionRevision: 3,
+      grantEpoch: authEpoch.botGrant,
+      leaseId,
+      expiresAt: leaseExpiresAt,
+      ...(custom.bindingPatch ?? {}),
+    };
+
+    return { devKey, regId, devId, loginId, leaseId, binding, signedLease };
+  };
+
+  let policyRevision = 10;
+  const makeSignedPolicy = (patch = {}) => {
+    const rev = patch.policyRevision ?? policyRevision++;
+    const policyPayload = {
+      schemaVersion: 1,
+      nodeId,
+      policyRevision: rev,
+      nodeEpoch: policyEpoch.node,
+      nodeStatus: "enabled",
+      nodeApproval: "approved",
+      issuedAt: baseNow - 1_000,
+      expiresAt: overrides.policyExpiresAt ?? baseNow + 3_600_000,
+      bots: [
+        {
+          botId,
+          status: "enabled",
+          definitionRevision: 3,
+          allowedModels: ["openai/gpt-4.1-mini", "ollama/qwen3:8b"],
+          capabilityPacks: ["core", "search"],
+        },
+      ],
+      grants: [
+        {
+          botId,
+          accountId,
+          role: "user",
+          status: "enabled",
+          grantEpoch: policyEpoch.botGrant,
+        },
+      ],
+      subjectEpochs: [
+        {
+          nodeId,
+          botId,
+          accountId,
+          registrationId: registrationId1,
+          deviceId: deviceId1,
+          devicePublicKey: deviceKey1.publicKeyB64Url,
+          deviceKeyFingerprint: deviceKey1.fingerprint,
+          authEpoch: policyEpoch,
+          accountStatus: "active",
+          registrationStatus: "enabled",
+          registrationApproval: "approved",
+        },
+        {
+          nodeId,
+          botId,
+          accountId,
+          registrationId: registrationId2,
+          deviceId: deviceId2,
+          devicePublicKey: deviceKey2.publicKeyB64Url,
+          deviceKeyFingerprint: deviceKey2.fingerprint,
+          authEpoch: policyEpoch,
+          accountStatus: "active",
+          registrationStatus: "enabled",
+          registrationApproval: "approved",
+        },
+      ],
+      revokedLoginSessions: [],
+      ...patch,
+    };
+
+    return signBotEnvelope(
+      {
+        schemaVersion: 1,
+        purpose: "bot-policy",
+        issuer: platformId,
+        audience: { kind: "bot-node", nodeId },
+        kid: "gw_bot_k1",
+        payload: policyPayload,
+      },
+      gatewayKey.privateKey,
+    );
+  };
+
+  const getTime = () => ({
+    now: currentNow,
+    lastTrustedNow: baseNow,
+    trusted: trustedTime,
+  });
+
+  const controller = new BotAdmissionController({
+    config,
+    nodeKeyPair: nodeKey,
+    ledger,
+    getTime,
+  });
+
+  if (overrides.skipInitialPolicy !== true) {
+    controller.applySignedPolicy(makeSignedPolicy());
+  }
+
+  const device1 = makeDeviceBundle(1);
+  const device2 = makeDeviceBundle(2);
+
+  const createAppClient = (bundle = device1, customBinding = bundle.binding) =>
+    new BotAppHandshakeClient({
+      binding: customBinding,
+      lease: bundle.signedLease,
+      deviceKeyPair: bundle.devKey,
+      time: getTime,
+    });
+
+  const createCustomNodeController = customKey =>
+    new BotAdmissionController({
+      config,
+      nodeKeyPair: customKey,
+      ledger,
+      getTime,
+    });
+
+  return {
+    dir,
+    config,
+    ledger,
+    controller,
+    baseNow,
+    nodeId,
+    botId,
+    accountId,
+    nodeKey,
+    gatewayKey,
+    device1,
+    device2,
+    setNow: next => {
+      currentNow = next;
+    },
+    setTrustedTime: val => {
+      trustedTime = val;
+    },
+    makeSignedPolicy,
+    makeDeviceBundle,
+    createAppClient,
+    createCustomNodeController,
+    cleanup() {
+      ledger.close();
+      rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+describe("M1 admission & config: mutual Ed25519 handshake, runtime fence, and isolation", () => {
+  test("config validation rejects host-script and projectBotCatalog strips local secrets/prompts", () => {
+    const fx = createAdmissionFixture();
+    try {
+      const catalog = projectBotCatalog(fx.config);
+      assert.equal(catalog.length, 1);
+      assert.equal(catalog[0].botId, fx.botId);
+      assert.equal("systemPrompt" in catalog[0], false);
+      const json = JSON.stringify(catalog);
+      assert.equal(json.includes("LOCAL_SECRET_SYSTEM_PROMPT"), false);
+      assert.equal(json.includes("sk-secret-must-never-leak"), false);
+
+      assert.throws(
+        () =>
+          validateBotRuntimeConfig({
+            ...fx.config,
+            bots: [{ ...fx.config.bots[0], capabilityPacks: ["core", "host-script"] }],
+          }),
+        err => err instanceof BotError && err.code === "capability/forbidden",
+      );
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  test("completes full 4-step mutual Ed25519 handshake and builds BotContextV1", () => {
+    const fx = createAdmissionFixture();
+    try {
+      const app = fx.createAppClient();
+      const node = fx.controller.createHandshakeSession();
+
+      const offer = app.createOffer([BOT_CAP_CORE, BOT_CAP_SEARCH]);
+      const step1 = node.handleOffer(offer);
+      assert.equal(step1.ok, true);
+      assert.equal(step1.state, "awaiting-hello");
+      assert.equal(step1.frame.t, "bot/challenge");
+
+      const appRes = app.respondToChallenge(step1.frame);
+      assert.equal(appRes.ok, true);
+      assert.equal(appRes.hello.t, "bot/hello");
+
+      const step2 = node.handleHello(appRes.hello);
+      assert.equal(step2.ok, true);
+      assert.equal(step2.state, "accepted");
+      assert.equal(step2.frame.t, "bot/accepted");
+      assert.equal(step2.session.context.protocolVersion, "bot/v1");
+      assert.equal(step2.session.context.threadId, `main:${fx.botId}:${fx.accountId}`);
+      assert.deepEqual(step2.session.context.negotiatedCaps, [BOT_CAP_CORE, BOT_CAP_SEARCH]);
+      assert.deepEqual(step2.session.context.modelCatalog, ["openai/gpt-4.1-mini", "ollama/qwen3:8b"]);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  test("rejects rogue MITM node key and tampered nodePublicKey with auth/node-key-mismatch", () => {
+    const fx = createAdmissionFixture();
+    try {
+      const attackerKey = generateBotEd25519KeyPair();
+
+      // Case A: Rogue node signs node-proof with attacker private key
+      const appA = fx.createAppClient();
+      const rogueNode = fx.createCustomNodeController(attackerKey).createHandshakeSession();
+      const chA = rogueNode.handleOffer(appA.createOffer());
+      assert.equal(chA.ok, true);
+      const respA = appA.respondToChallenge(chA.frame);
+      assert.equal(respA.ok, false);
+      assert.equal(respA.code, "auth/node-key-mismatch");
+
+      // Case B: Tampered nodePublicKey inside client binding
+      const tamperedBinding = {
+        ...fx.device1.binding,
+        nodePublicKey: attackerKey.publicKeyB64Url,
+      };
+      const appB = fx.createAppClient(fx.device1, tamperedBinding);
+      const genuineNode = fx.controller.createHandshakeSession();
+      const chB = genuineNode.handleOffer(appB.createOffer());
+      assert.equal(chB.ok, true);
+      const respB = appB.respondToChallenge(chB.frame);
+      assert.equal(respB.ok, false);
+      assert.equal(respB.code, "auth/node-key-mismatch");
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  test("rejects expired lease, challenge replay across sessions, and all 4 authEpoch mismatches", () => {
+    // Expired lease
+    const fxExp = createAdmissionFixture();
+    try {
+      fxExp.setNow(fxExp.baseNow + 3_600_000);
+      const res = fxExp.controller.createHandshakeSession().handleOffer(fxExp.createAppClient().createOffer());
+      assert.equal(res.ok, false);
+      assert.equal(res.code, "auth/expired");
+    } finally {
+      fxExp.cleanup();
+    }
+
+    // Replay on same & fresh session (persisted in ledger.sqlite)
+    const fxReplay = createAdmissionFixture();
+    try {
+      const app = fxReplay.createAppClient();
+      const node1 = fxReplay.controller.createHandshakeSession();
+      const ch = node1.handleOffer(app.createOffer());
+      assert.equal(ch.ok, true);
+      const hello = app.respondToChallenge(ch.frame);
+      assert.equal(hello.ok, true);
+      assert.equal(node1.handleHello(hello.hello).ok, true);
+
+      const replaySame = node1.handleHello(hello.hello);
+      assert.equal(replaySame.ok, false);
+      assert.equal(replaySame.code, "auth/replay");
+
+      const node2 = fxReplay.controller.createHandshakeSession();
+      const replayOther = node2.handleHello(hello.hello);
+      assert.equal(replayOther.ok, false);
+      assert.equal(replayOther.code, "auth/replay");
+    } finally {
+      fxReplay.cleanup();
+    }
+
+    // All 4 authEpoch dimensions
+    for (const dim of ["account", "node", "registration", "botGrant"]) {
+      const fx = createAdmissionFixture({
+        policyEpoch: { account: 1, node: 1, registration: 1, botGrant: 1, [dim]: 2 },
+      });
+      try {
+        const res = fx.controller.createHandshakeSession().handleOffer(fx.createAppClient().createOffer());
+        assert.equal(res.ok, false, `epoch mismatch on ${dim} must fail`);
+        assert.equal(res.code, "permission/denied");
+      } finally {
+        fx.cleanup();
+      }
+    }
+  });
+
+  test("isolates single-phone revocation from 2nd phone and account-level grant/schedules (ADR-2)", () => {
+    const fx = createAdmissionFixture();
+    try {
+      // Authenticate both phones for the SAME account
+      const authPhone = bundle => {
+        const app = fx.createAppClient(bundle);
+        const hs = fx.controller.createHandshakeSession();
+        const c = hs.handleOffer(app.createOffer());
+        assert.equal(c.ok, true);
+        const h = app.respondToChallenge(c.frame);
+        assert.equal(h.ok, true);
+        const acc = hs.handleHello(h.hello);
+        assert.equal(acc.ok, true);
+        return acc.session;
+      };
+
+      const sessionPhone1 = authPhone(fx.device1);
+      const sessionPhone2 = authPhone(fx.device2);
+      assert.equal(fx.controller.checkRuntimeAccess(sessionPhone1).allowed, true);
+      assert.equal(fx.controller.checkRuntimeAccess(sessionPhone2).allowed, true);
+      assert.equal(fx.controller.checkScheduleAccess(fx.botId, fx.accountId).allowed, true);
+
+      // Revoke ONLY phone 1's registration & bump phone 1's registrationEpoch
+      const basePolicy = fx.ledger.getSignedPolicy().payload;
+      const updatedSubjectEpochs = basePolicy.subjectEpochs.map(se =>
+        se.registrationId === fx.device1.regId
+          ? {
+              ...se,
+              registrationStatus: "revoked",
+              authEpoch: { ...se.authEpoch, registration: 2 },
+            }
+          : se,
+      );
+      fx.controller.applySignedPolicy(
+        fx.makeSignedPolicy({ subjectEpochs: updatedSubjectEpochs }),
+      );
+
+      // Phone 1 is immediately denied
+      const p1Fence = fx.controller.checkRuntimeAccess(sessionPhone1);
+      assert.equal(p1Fence.allowed, false);
+      assert.equal(p1Fence.revokeReason, "registration_revoked");
+
+      // Phone 2 AND account-level schedule trigger remain ALLOWED!
+      assert.equal(fx.controller.checkRuntimeAccess(sessionPhone2).allowed, true);
+      assert.equal(fx.controller.checkScheduleAccess(fx.botId, fx.accountId).allowed, true);
+
+      // Revoking loginSessionId2 kicks ONLY Phone 2 while account schedules remain ALLOWED
+      fx.controller.applySignedPolicy(
+        fx.makeSignedPolicy({
+          subjectEpochs: updatedSubjectEpochs,
+          revokedLoginSessions: [
+            {
+              schemaVersion: 1,
+              nodeId: fx.nodeId,
+              accountId: fx.accountId,
+              loginSessionId: fx.device2.loginId,
+              operationId: `op_${b64urlEncode(randomBytes(16))}`,
+              revokedAt: fx.baseNow,
+              maxIssuedLeaseExpiresAt: fx.baseNow + 3_600_000,
+              retainUntil: fx.baseNow + 3_600_000 + 300_000,
+            },
+          ],
+        }),
+      );
+      const p2Fence = fx.controller.checkRuntimeAccess(sessionPhone2);
+      assert.equal(p2Fence.allowed, false);
+      assert.equal(p2Fence.revokeReason, "login_revoked");
+      assert.equal(fx.controller.checkScheduleAccess(fx.botId, fx.accountId).allowed, true);
+
+      // Revoking account-level BotGrant blocks account schedules too!
+      fx.controller.applySignedPolicy(
+        fx.makeSignedPolicy({
+          grants: [
+            {
+              botId: fx.botId,
+              accountId: fx.accountId,
+              role: "user",
+              status: "revoked",
+              grantEpoch: 2,
+            },
+          ],
+          subjectEpochs: updatedSubjectEpochs,
+        }),
+      );
+      const schedFence = fx.controller.checkScheduleAccess(fx.botId, fx.accountId);
+      assert.equal(schedFence.allowed, false);
+      assert.equal(schedFence.reason, "grant_revoked");
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  test("fails closed when policy snapshot is expired, missing, or trusted clock is untrusted/rolled back", () => {
+    // Expired policy while lease still valid
+    const fxExp = createAdmissionFixture({
+      policyExpiresAt: 1_780_000_000_000 + 60_000,
+      leaseExpiresAt: 1_780_000_000_000 + 3_600_000,
+    });
+    try {
+      const app = fxExp.createAppClient();
+      const hs = fxExp.controller.createHandshakeSession();
+      const ch = hs.handleOffer(app.createOffer());
+      assert.equal(ch.ok, true);
+      const hello = app.respondToChallenge(ch.frame);
+      assert.equal(hello.ok, true);
+      const accepted = hs.handleHello(hello.hello);
+      assert.equal(accepted.ok, true);
+
+      // Advance clock past policy expiry (lease still valid for 59m)
+      fxExp.setNow(fxExp.baseNow + 60_000);
+      const fence = fxExp.controller.checkRuntimeAccess(accepted.session);
+      assert.equal(fence.allowed, false);
+      assert.equal(fence.code, "authority/unavailable");
+      assert.equal(fence.revokeReason, "policy_expired");
+      assert.equal(fxExp.controller.checkScheduleAccess(fxExp.botId, fxExp.accountId).allowed, false);
+
+      // New handshake also rejected with authority/unavailable
+      const resNew = fxExp.controller.createHandshakeSession().handleOffer(fxExp.createAppClient().createOffer());
+      assert.equal(resNew.ok, false);
+      assert.equal(resNew.code, "authority/unavailable");
+    } finally {
+      fxExp.cleanup();
+    }
+
+    // Clock rollback below persisted monotonic high-water fails closed
+    const fxClock = createAdmissionFixture();
+    try {
+      fxClock.ledger.advanceTrustedClock(fxClock.baseNow + 50_000);
+      fxClock.setNow(fxClock.baseNow + 10_000); // rolled back!
+      const resRollback = fxClock.controller.createHandshakeSession().handleOffer(fxClock.createAppClient().createOffer());
+      assert.equal(resRollback.ok, false);
+      assert.equal(resRollback.code, "authority/unavailable");
+
+      fxClock.setNow(fxClock.baseNow + 60_000);
+      fxClock.setTrustedTime(false);
+      const resUntrusted = fxClock.controller.createHandshakeSession().handleOffer(fxClock.createAppClient().createOffer());
+      assert.equal(resUntrusted.ok, false);
+      assert.equal(resUntrusted.code, "authority/unavailable");
+    } finally {
+      fxClock.cleanup();
+    }
+
+    // Missing policy snapshot fails closed
+    const fxMissing = createAdmissionFixture({ skipInitialPolicy: true });
+    try {
+      const res = fxMissing.controller.createHandshakeSession().handleOffer(fxMissing.createAppClient().createOffer());
+      assert.equal(res.ok, false);
+      assert.equal(res.code, "authority/unavailable");
+    } finally {
+      fxMissing.cleanup();
+    }
+  });
+});

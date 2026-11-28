@@ -1,0 +1,71 @@
+import { type Tool } from "@mastra/core/tools";
+import { type PublicMcpServerConfig } from "../config.ts";
+import type { BotLedger } from "../ledger.ts";
+import type { BotActorScope } from "../types.ts";
+export interface SearchResultItem {
+    readonly title: string;
+    readonly url: string;
+    readonly snippet: string;
+}
+export type SearchBackend = (input: {
+    readonly query: string;
+    readonly maxResults: number;
+    readonly signal: AbortSignal;
+}) => Promise<readonly SearchResultItem[]>;
+export interface BotSearchCapabilityOptions {
+    readonly backend?: SearchBackend;
+    readonly maxResultBytes?: number;
+    readonly timeoutMs?: number;
+    readonly defaultMaxResults?: number;
+    readonly maxDailySearches?: number;
+    readonly publicMcpServers?: readonly PublicMcpServerConfig[];
+    readonly now?: () => number;
+}
+export declare const DEFAULT_SEARCH_MAX_RESULT_BYTES: number;
+export declare const DEFAULT_SEARCH_TIMEOUT_MS = 10000;
+export declare const DEFAULT_SEARCH_MAX_RESULTS = 5;
+/**
+ * Validates that a mounted MCP server is strictly a public, read-only HTTP(S) endpoint
+ * with NO injected private credentials, cookies, OAuth providers, or stdio shell commands.
+ */
+export declare function validatePublicReadOnlyMcpServer(server: PublicMcpServerConfig): URL;
+export declare function createWebSearchTool(params: {
+    readonly scope: BotActorScope;
+    readonly ledger: BotLedger;
+    readonly backend: SearchBackend;
+    readonly maxResultBytes?: number;
+    readonly timeoutMs?: number;
+    readonly defaultMaxResults?: number;
+    readonly maxDailySearches?: number;
+    readonly signal?: AbortSignal;
+    readonly now?: () => number;
+}): Tool<{
+    query: string;
+    maxResults?: number | undefined;
+}, {
+    results: {
+        title: string;
+        url: string;
+        snippet: string;
+    }[];
+    truncated: boolean;
+    bytes: number;
+}, unknown, unknown, import("@mastra/core/tools").ToolExecutionContext<unknown, unknown, unknown>, "bot_web_search", unknown>;
+export interface LoadedPublicMcpTools {
+    readonly tools: Record<string, Tool<any, any, any, any, any, any>>;
+    disconnect(): Promise<void>;
+}
+/**
+ * Mounts public read-only MCP servers via `@mastra/mcp` (`registerProcessHooks: false`),
+ * enforcing zero private credential injection, read-only tool filtering, daily search quota,
+ * per-call timeout, and response byte bounds.
+ */
+export declare function loadPublicReadOnlyMcpTools(servers: readonly PublicMcpServerConfig[], params: {
+    readonly scope: BotActorScope;
+    readonly ledger: BotLedger;
+    readonly maxResultBytes?: number;
+    readonly timeoutMs?: number;
+    readonly maxDailySearches?: number;
+    readonly signal?: AbortSignal;
+    readonly now?: () => number;
+}): Promise<LoadedPublicMcpTools>;

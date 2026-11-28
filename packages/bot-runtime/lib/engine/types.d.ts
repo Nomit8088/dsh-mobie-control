@@ -1,0 +1,86 @@
+import type { BotAttachmentRef, BotConfirmClosedReason, BotConfirmDecision, BotDeliverableSummary, BotHistoryPage, BotPendingConfirmation, BotSchedule, BotScheduleCreateArgs, BotScheduleUpdateArgs, BotTurnTerminalStatus, BotTurnUsage, BotWireError } from "@dsh-mobile/protocol";
+import type { BotActorScope } from "../types.ts";
+export type BotScheduleInput = BotScheduleCreateArgs;
+export type BotSchedulePatch = Omit<BotScheduleUpdateArgs, "scheduleId">;
+export type BotStreamEvent = {
+    readonly type: "started";
+    readonly turnId: string;
+    readonly requestId: string;
+    readonly threadId: string;
+    readonly model: string;
+    readonly startedAt: number;
+} | {
+    readonly type: "delta";
+    readonly turnId: string;
+    readonly threadId: string;
+    readonly kind: "text" | "reasoning";
+    readonly delta: string;
+    readonly at: number;
+} | {
+    readonly type: "tool_progress";
+    readonly turnId: string;
+    readonly threadId: string;
+    readonly toolCallId: string;
+    readonly toolName: string;
+    readonly phase: "started" | "progress" | "completed" | "failed" | "awaiting_confirmation";
+    readonly summary?: string;
+    readonly deliverableIds?: readonly string[];
+    readonly at: number;
+} | {
+    readonly type: "confirm_request";
+    readonly turnId: string;
+    readonly threadId: string;
+    readonly confirmation: BotPendingConfirmation;
+} | {
+    readonly type: "confirm_closed";
+    readonly confirmId: string;
+    readonly turnId: string;
+    readonly threadId: string;
+    readonly reason: BotConfirmClosedReason;
+    readonly at: number;
+} | {
+    readonly type: "terminal";
+    readonly turnId: string;
+    readonly requestId: string;
+    readonly threadId: string;
+    readonly status: BotTurnTerminalStatus;
+    readonly text?: string;
+    readonly usage?: BotTurnUsage;
+    readonly deliverables?: readonly BotDeliverableSummary[];
+    readonly error?: BotWireError;
+    readonly finishedAt: number;
+};
+export interface BotSendTurnInput {
+    readonly scope: BotActorScope;
+    readonly turnId: string;
+    readonly requestId: string;
+    readonly text: string;
+    readonly attachments?: readonly BotAttachmentRef[];
+    readonly modelOverride?: string;
+    readonly signal: AbortSignal;
+    /** Optional synchronous runtime fence checked before start, per chunk, and before tool resume. */
+    readonly assertAccess?: () => void;
+}
+export interface BotRespondConfirmationInput {
+    readonly scope: BotActorScope;
+    readonly confirmId: string;
+    readonly turnId: string;
+    readonly toolCallId: string;
+    readonly argsDigest: string;
+    readonly decision: BotConfirmDecision;
+}
+export interface BotEngine {
+    start(): Promise<void>;
+    stop(): Promise<void>;
+    sendTurnStream(input: BotSendTurnInput): AsyncIterable<BotStreamEvent>;
+    cancelTurn(scope: BotActorScope, turnId: string, reason?: string): Promise<void>;
+    respondConfirmation(input: BotRespondConfirmationInput): Promise<void>;
+    listHistory(scope: BotActorScope, cursor?: string, limit?: number): Promise<BotHistoryPage>;
+    listSchedules(scope: BotActorScope): Promise<readonly BotSchedule[]>;
+    createSchedule(scope: BotActorScope, spec: BotScheduleInput): Promise<BotSchedule>;
+    updateSchedule(scope: BotActorScope, scheduleId: string, patch: BotSchedulePatch): Promise<BotSchedule>;
+    pauseSchedule(scope: BotActorScope, scheduleId: string): Promise<void>;
+    deleteSchedule(scope: BotActorScope, scheduleId: string): Promise<void>;
+    suspendAllForUser(botId: string, accountId: string): Promise<void>;
+    purgeUserData(botId: string, accountId: string): Promise<void>;
+}

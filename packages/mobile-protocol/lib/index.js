@@ -33,3 +33,4 @@ export * from "./platform-version.js";
 export * from "./platform-nas.js";
 export * from "./push.js";
 export * from "./push-webhook.js";
+export * from "./bot.js";

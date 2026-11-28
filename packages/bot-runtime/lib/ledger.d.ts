@@ -1,0 +1,293 @@
+import { type BotGrantStatus, type BotKeyset, type BotPendingConfirmation, type BotSigned, type BotTurnTerminalStatus, type BotTurnUsage } from "@dsh-mobile/protocol";
+export type BotTurnIntentStatus = "intent" | "dispatched" | BotTurnTerminalStatus;
+export type BotScheduleLedgerStatus = "pending" | "active" | "paused" | "revoked" | "deleted" | "completed";
+export type BotConfirmationLedgerStatus = "pending" | "approved" | "declined" | "expired" | "cancelled" | "revoked";
+export interface BotTurnIntentRecord {
+    readonly botId: string;
+    readonly accountId: string;
+    readonly requestId: string;
+    readonly turnId: string;
+    readonly threadId: string;
+    readonly argsDigest: string;
+    readonly status: BotTurnIntentStatus;
+    readonly model: string | null;
+    readonly usage: BotTurnUsage | null;
+    readonly errorCode: string | null;
+    readonly errorMessage: string | null;
+    readonly createdAt: number;
+    readonly updatedAt: number;
+}
+export type BeginTurnIntentResult = {
+    readonly kind: "created";
+    readonly record: BotTurnIntentRecord;
+} | {
+    readonly kind: "in_flight";
+    readonly record: BotTurnIntentRecord;
+} | {
+    readonly kind: "settled";
+    readonly record: BotTurnIntentRecord;
+} | {
+    readonly kind: "unknown";
+    readonly record: BotTurnIntentRecord;
+} | {
+    readonly kind: "conflict";
+    readonly record: BotTurnIntentRecord;
+} | {
+    readonly kind: "busy";
+    readonly activeTurnId: string;
+};
+export interface BotScheduleOwnerRow {
+    readonly scheduleId: string;
+    readonly botId: string;
+    readonly accountId: string;
+    readonly agentId: string;
+    readonly threadId: string;
+    readonly resourceId: string;
+    readonly name: string | null;
+    readonly cron: string | null;
+    readonly runAt: number | null;
+    readonly status: BotScheduleLedgerStatus;
+    readonly createdAt: number;
+    readonly updatedAt: number;
+}
+export type ScheduleTriggerGateResult = {
+    readonly allowed: true;
+    readonly owner: BotScheduleOwnerRow;
+} | {
+    readonly allowed: false;
+    readonly reason: string;
+    readonly owner?: BotScheduleOwnerRow;
+};
+export interface BotDailyUsageRow {
+    readonly dayKey: string;
+    readonly botId: string;
+    readonly accountId: string;
+    readonly turnsCount: number;
+    readonly tokensUsed: number;
+    readonly searchCalls: number;
+    readonly updatedAt: number;
+}
+export interface BotConfirmationRow extends BotPendingConfirmation {
+    readonly nodeId: string;
+    readonly botId: string;
+    readonly accountId: string;
+    readonly status: BotConfirmationLedgerStatus;
+    readonly settledAt: number | null;
+}
+export interface BotAuditEntry {
+    readonly id?: number;
+    readonly at: number;
+    readonly event: string;
+    readonly nodeId: string;
+    readonly botId: string | null;
+    readonly accountId: string | null;
+    readonly subject: string | null;
+    readonly outcome: string;
+}
+export declare const DEFAULT_MAX_ACTIVE_SCHEDULES = 5;
+export declare const DEFAULT_MIN_SCHEDULE_INTERVAL_SEC = 1800;
+/**
+ * Computes the minimum recurrence interval in seconds for a 5-field (standard cron)
+ * or 6-field (croner with seconds) cron expression. Returns `null` if invalid.
+ */
+export declare function computeCronMinIntervalSec(cron: string): number | null;
+/**
+ * Authoritative security & control ledger (`ledger.sqlite`) backed by Node
+ * built-in `node:sqlite`. Physically separated from Mastra's `mastra.sqlite`
+ * per ADR-3.
+ */
+export declare class BotLedger {
+    #private;
+    constructor(dbPath: string);
+    private runTransaction;
+    getTrustedClockHighWater(): number;
+    advanceTrustedClock(serverTimeMs: number, updatedAt?: number): number;
+    saveKeyset(keyset: BotKeyset, now?: number): void;
+    getKeyset(): BotKeyset | null;
+    saveSignedPolicy(signedPolicy: BotSigned<"bot-policy">, now?: number, options?: {
+        allowRevisionReset?: boolean;
+    }): void;
+    clearSignedPolicy(now?: number): void;
+    getSignedPolicy(): BotSigned<"bot-policy"> | null;
+    hasConsumedChallenge(challengeId: string): boolean;
+    consumeChallenge(challengeId: string, expiresAt: number, now?: number): boolean;
+    pruneExpiredChallenges(now?: number): number;
+    private mapTurnRow;
+    beginTurnIntent(input: {
+        botId: string;
+        accountId: string;
+        requestId: string;
+        turnId: string;
+        threadId: string;
+        argsDigest: string;
+        model?: string | null;
+        now?: number;
+    }): BeginTurnIntentResult;
+    markTurnDispatched(turnId: string, now?: number): void;
+    settleTurn(turnId: string, status: BotTurnTerminalStatus, details?: {
+        usage?: BotTurnUsage;
+        errorCode?: string;
+        errorMessage?: string;
+    }, now?: number): void;
+    /**
+     * Startup crash reconciliation:
+     * - Any previously `dispatched` turn becomes `unknown` (NEVER silently replayed).
+     * - Any never-dispatched `intent` turn becomes `incomplete`.
+     */
+    reconcileCrashedTurns(now?: number): {
+        unknownTurnIds: string[];
+        incompleteTurnIds: string[];
+    };
+    getTurnById(turnId: string): BotTurnIntentRecord | null;
+    getTurnByRequestId(botId: string, accountId: string, requestId: string): BotTurnIntentRecord | null;
+    getActiveTurn(botId: string, accountId: string): BotTurnIntentRecord | null;
+    setUserModel(botId: string, accountId: string, model: string, allowedModels: readonly string[], now?: number): string;
+    getUserModel(botId: string, accountId: string, allowedModels?: readonly string[]): string | null;
+    getDailyUsage(botId: string, accountId: string, now?: number): BotDailyUsageRow;
+    checkAndReserveTurnQuota(botId: string, accountId: string, quotas: {
+        maxDailyTurns: number;
+        maxDailyTokens: number;
+    }, now?: number): BotDailyUsageRow;
+    recordTokenUsage(botId: string, accountId: string, totalTokens: number, now?: number): BotDailyUsageRow;
+    checkAndConsumeSearchQuota(botId: string, accountId: string, maxDailySearches: number, now?: number): BotDailyUsageRow;
+    setGrantStatus(botId: string, accountId: string, status: BotGrantStatus, grantEpoch?: number, now?: number): void;
+    getGrantStatus(botId: string, accountId: string): {
+        status: BotGrantStatus;
+        grantEpoch: number;
+    } | null;
+    private mapScheduleRow;
+    validateCronCadence(cron: string, minScheduleIntervalSec?: number): number;
+    /**
+     * Reserves an authoritative schedule slot in `ledger.sqlite` BEFORE creating
+     * the row in Mastra (`mastra.sqlite`), enforcing active count and cadence quotas.
+     */
+    reserveScheduleSlot(input: {
+        scheduleId: string;
+        botId: string;
+        accountId: string;
+        agentId: string;
+        threadId: string;
+        resourceId: string;
+        name?: string | null;
+        cron?: string | null;
+        runAt?: number | null;
+        targetStatus?: "active" | "paused";
+        maxActiveSchedules?: number;
+        minScheduleIntervalSec?: number;
+        now?: number;
+    }): BotScheduleOwnerRow;
+    registerSchedule(input: {
+        scheduleId: string;
+        botId: string;
+        accountId: string;
+        agentId: string;
+        threadId: string;
+        resourceId: string;
+        name?: string | null;
+        cron?: string | null;
+        runAt?: number | null;
+        status?: BotScheduleLedgerStatus;
+        now?: number;
+    }): void;
+    activateSchedule(scheduleId: string, targetStatus?: "active" | "paused" | "completed", now?: number): void;
+    updateScheduleOwnership(scheduleId: string, botId: string, accountId: string, patch: {
+        name?: string;
+        cron?: string;
+        runAt?: number;
+        status?: "active" | "paused";
+    }, quotas?: {
+        maxActiveSchedules?: number;
+        minScheduleIntervalSec?: number;
+        now?: number;
+    }): BotScheduleOwnerRow;
+    getScheduleOwner(scheduleId: string): BotScheduleOwnerRow | null;
+    listSchedulesForUser(botId: string, accountId: string): BotScheduleOwnerRow[];
+    listPendingSchedules(): BotScheduleOwnerRow[];
+    markScheduleStatus(scheduleId: string, status: BotScheduleLedgerStatus, now?: number): void;
+    suspendUserSchedules(botId: string, accountId: string, status?: "paused" | "revoked", now?: number): string[];
+    revokeUserGrant(botId: string, accountId: string, nextGrantEpoch: number, now?: number): void;
+    checkScheduleTriggerAllowed(scheduleId: string, agentId?: string): ScheduleTriggerGateResult;
+    private mapConfirmationRow;
+    createConfirmation(input: {
+        confirmId: string;
+        nodeId: string;
+        botId: string;
+        accountId: string;
+        turnId: string;
+        toolCallId: string;
+        toolName: string;
+        title: string;
+        summary: string;
+        argsDigest: string;
+        argsPreview: Record<string, unknown>;
+        ttlMs?: number;
+        now?: number;
+    }): BotConfirmationRow;
+    getConfirmation(confirmId: string): BotConfirmationRow | null;
+    /**
+     * Atomically validates strong binding `(nodeId, botId, accountId, turnId, toolCallId, argsDigest)`,
+     * enforces TTL and single-use consumption, and settles the confirmation lease.
+     */
+    consumeConfirmation(input: {
+        confirmId: string;
+        nodeId: string;
+        botId: string;
+        accountId: string;
+        turnId: string;
+        toolCallId: string;
+        argsDigest: string;
+        approved: boolean;
+        now?: number;
+    }): BotConfirmationRow;
+    retireConfirmationsForTurn(turnId: string, reason: "cancelled" | "revoked" | "expired", now?: number): BotConfirmationRow[];
+    retireConfirmationsForUser(botId: string, accountId: string, reason: "cancelled" | "revoked" | "expired", now?: number): BotConfirmationRow[];
+    expireStaleConfirmations(now?: number): BotConfirmationRow[];
+    listPendingConfirmations(botId: string, accountId: string, now?: number): BotPendingConfirmation[];
+    appendAudit(entry: {
+        at?: number;
+        event: string;
+        nodeId: string;
+        botId?: string | null;
+        accountId?: string | null;
+        subject?: string | null;
+        outcome: string;
+    }): void;
+    listAudit(limit?: number): BotAuditEntry[];
+    purgeUserRecords(botId: string, accountId: string, now?: number): void;
+    close(): void;
+}
+export interface SchedulePrepareHookContext {
+    readonly agentId: string;
+    readonly schedule: {
+        readonly id: string;
+        readonly agentId: string;
+        readonly threadId?: unknown;
+        readonly resourceId?: unknown;
+    };
+    readonly trigger: {
+        readonly kind: "cron" | "once" | "manual";
+        readonly firedAt: Date;
+    };
+}
+export interface SchedulePrepareDecisionEvent {
+    readonly scheduleId: string;
+    readonly agentId: string;
+    readonly allowed: boolean;
+    readonly reason: string;
+    readonly accountId?: string;
+    readonly botId?: string;
+    readonly triggerKind: "cron" | "once" | "manual";
+}
+export declare function createLedgerSchedulePrepareHook(ledger: BotLedger, options?: {
+    nodeId?: string;
+    onDecision?: (event: SchedulePrepareDecisionEvent) => void;
+    isPolicyFresh?: () => boolean;
+    checkScheduleAccess?: (botId: string, accountId: string) => {
+        allowed: boolean;
+        reason?: string;
+    };
+    onUnauthorizedSchedule?: (scheduleId: string, owner?: BotScheduleOwnerRow) => void | Promise<void>;
+}): (ctx: SchedulePrepareHookContext) => Promise<{
+    threadId: string;
+    resourceId: string;
+} | null>;

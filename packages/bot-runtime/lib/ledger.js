@@ -1,0 +1,1314 @@
+import { DatabaseSync } from "node:sqlite";
+import { BOT_DEFAULT_LIMITS, BotError, parseBotKeyset, parseBotSigned, } from "@dsh-mobile/protocol";
+export const DEFAULT_MAX_ACTIVE_SCHEDULES = 5;
+export const DEFAULT_MIN_SCHEDULE_INTERVAL_SEC = 1800; // 30 minutes
+// ---------------------------------------------------------------------------
+// Pure-TS 5/6-field cron minimum interval analyzer (no extra dependencies)
+// ---------------------------------------------------------------------------
+const MONTH_NAMES = {
+    jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6,
+    jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12,
+};
+const DOW_NAMES = {
+    sun: 0, mon: 1, tue: 2, wed: 3, thu: 4, fri: 5, sat: 6,
+};
+function parseCronField(raw, min, max, names, normalizeSevenToZero = false) {
+    const out = new Set();
+    const parts = raw.trim().toLowerCase().split(",");
+    if (parts.length === 0)
+        return null;
+    const parseValue = (token) => {
+        if (names && Object.hasOwn(names, token))
+            return names[token];
+        if (!/^\d+$/.test(token))
+            return null;
+        const n = Number(token);
+        if (normalizeSevenToZero && n === 7)
+            return 0;
+        if (n < min || n > max)
+            return null;
+        return n;
+    };
+    for (const part of parts) {
+        if (!part)
+            return null;
+        const slashParts = part.split("/");
+        if (slashParts.length > 2)
+            return null;
+        const rangePart = slashParts[0];
+        let step = 1;
+        if (slashParts.length === 2) {
+            if (!/^[1-9]\d*$/.test(slashParts[1]))
+                return null;
+            step = Number(slashParts[1]);
+        }
+        if (rangePart === "*") {
+            for (let v = min; v <= max; v += step)
+                out.add(v);
+            continue;
+        }
+        const dashIdx = rangePart.indexOf("-");
+        if (dashIdx !== -1) {
+            const start = parseValue(rangePart.slice(0, dashIdx));
+            const end = parseValue(rangePart.slice(dashIdx + 1));
+            if (start === null || end === null || end < start)
+                return null;
+            for (let v = start; v <= end; v += step)
+                out.add(v);
+            continue;
+        }
+        const single = parseValue(rangePart);
+        if (single === null)
+            return null;
+        if (slashParts.length === 2) {
+            for (let v = single; v <= max; v += step)
+                out.add(v);
+        }
+        else {
+            out.add(single);
+        }
+    }
+    return out.size > 0 ? out : null;
+}
+function minSortedCyclicGap(values, period) {
+    const sorted = [...values].sort((a, b) => a - b);
+    if (sorted.length <= 1)
+        return period;
+    let best = period;
+    for (let i = 1; i < sorted.length; i++) {
+        best = Math.min(best, sorted[i] - sorted[i - 1]);
+    }
+    best = Math.min(best, period - sorted[sorted.length - 1] + sorted[0]);
+    return best;
+}
+/**
+ * Computes the minimum recurrence interval in seconds for a 5-field (standard cron)
+ * or 6-field (croner with seconds) cron expression. Returns `null` if invalid.
+ */
+export function computeCronMinIntervalSec(cron) {
+    if (typeof cron !== "string")
+        return null;
+    const trimmed = cron.trim();
+    if (!trimmed)
+        return null;
+    const fields = trimmed.split(/\s+/);
+    if (fields.length !== 5 && fields.length !== 6)
+        return null;
+    const hasSec = fields.length === 6;
+    const secField = hasSec ? fields[0] : "0";
+    const minField = fields[hasSec ? 1 : 0];
+    const hourField = fields[hasSec ? 2 : 1];
+    const domField = fields[hasSec ? 3 : 2];
+    const monthField = fields[hasSec ? 4 : 3];
+    const dowField = fields[hasSec ? 5 : 4];
+    const secs = parseCronField(secField, 0, 59);
+    const mins = parseCronField(minField, 0, 59);
+    const hours = parseCronField(hourField, 0, 23);
+    const doms = parseCronField(domField, 1, 31);
+    const months = parseCronField(monthField, 1, 12, MONTH_NAMES);
+    const dows = parseCronField(dowField, 0, 6, DOW_NAMES, true);
+    if (!secs || !mins || !hours || !doms || !months || !dows)
+        return null;
+    // Sub-minute recurrence (multiple seconds per minute)
+    if (secs.size > 1) {
+        return minSortedCyclicGap(secs, 60);
+    }
+    // Exact simulation of day-level / minute-level gaps across 32 days handles
+    // cross-hour boundaries (e.g. `55 1 * * *` + `0 2 * * *` -> 5 min gap) and
+    // dom/dow interactions accurately.
+    const domWildcard = domField.trim() === "*";
+    const dowWildcard = dowField.trim() === "*";
+    const secVal = [...secs][0];
+    const sortedMins = [...mins].sort((a, b) => a - b);
+    const sortedHours = [...hours].sort((a, b) => a - b);
+    // Collect matching epoch-seconds over up to 400 days until we gather at least 16 occurrences
+    // (or 2 full active days to capture intra-day + midnight wrap-around gaps).
+    const occurrences = [];
+    const startDay = Date.UTC(2026, 0, 1);
+    const maxDays = 400;
+    let activeDaysSeen = 0;
+    for (let d = 0; d < maxDays; d++) {
+        const dt = new Date(startDay + d * 86_400_000);
+        const month = dt.getUTCMonth() + 1;
+        if (!months.has(month))
+            continue;
+        const dom = dt.getUTCDate();
+        const dow = dt.getUTCDay();
+        const dayMatches = domWildcard && dowWildcard
+            ? true
+            : domWildcard
+                ? dows.has(dow)
+                : dowWildcard
+                    ? doms.has(dom)
+                    : doms.has(dom) || dows.has(dow);
+        if (!dayMatches)
+            continue;
+        activeDaysSeen++;
+        const dayBaseSec = Math.floor(dt.getTime() / 1000);
+        for (const h of sortedHours) {
+            for (const m of sortedMins) {
+                occurrences.push(dayBaseSec + h * 3600 + m * 60 + secVal);
+                if (occurrences.length >= 256 && activeDaysSeen >= 2)
+                    break;
+            }
+            if (occurrences.length >= 256 && activeDaysSeen >= 2)
+                break;
+        }
+        if (occurrences.length >= 64 && activeDaysSeen >= 3)
+            break;
+    }
+    if (occurrences.length < 2) {
+        // Yearly or rarer schedule (>= 1 year)
+        return 365 * 86_400;
+    }
+    let minGap = Number.POSITIVE_INFINITY;
+    for (let i = 1; i < occurrences.length; i++) {
+        const gap = occurrences[i] - occurrences[i - 1];
+        if (gap > 0 && gap < minGap)
+            minGap = gap;
+    }
+    return Number.isFinite(minGap) ? minGap : null;
+}
+function utcDayKey(timestampMs) {
+    return new Date(timestampMs).toISOString().slice(0, 10);
+}
+function sanitizeAuditField(value, maxLen) {
+    if (value === undefined || value === null)
+        return null;
+    const cleaned = value.replace(/[\u0000-\u001f\u007f]/g, " ").trim();
+    if (!cleaned)
+        return null;
+    return cleaned.length > maxLen ? cleaned.slice(0, maxLen) : cleaned;
+}
+// ---------------------------------------------------------------------------
+// Unified BotLedger backed by Node built-in `node:sqlite`
+// ---------------------------------------------------------------------------
+/**
+ * Authoritative security & control ledger (`ledger.sqlite`) backed by Node
+ * built-in `node:sqlite`. Physically separated from Mastra's `mastra.sqlite`
+ * per ADR-3.
+ */
+export class BotLedger {
+    #db;
+    #closed = false;
+    constructor(dbPath) {
+        this.#db = new DatabaseSync(dbPath);
+        this.#db.exec("PRAGMA journal_mode = WAL;");
+        this.#db.exec("PRAGMA foreign_keys = ON;");
+        this.#db.exec("PRAGMA busy_timeout = 5000;");
+        this.#db.exec(`
+      CREATE TABLE IF NOT EXISTS node_trust_state (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        keyset_json TEXT,
+        signed_policy_json TEXT,
+        policy_revision INTEGER,
+        policy_expires_at INTEGER,
+        last_trusted_now INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS consumed_challenges (
+        challenge_id TEXT PRIMARY KEY,
+        expires_at INTEGER NOT NULL,
+        consumed_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS bot_grants (
+        bot_id TEXT NOT NULL,
+        account_id TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('enabled', 'disabled', 'revoked')),
+        grant_epoch INTEGER NOT NULL DEFAULT 1,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (bot_id, account_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS turn_intents (
+        bot_id TEXT NOT NULL,
+        account_id TEXT NOT NULL,
+        request_id TEXT NOT NULL,
+        turn_id TEXT NOT NULL UNIQUE,
+        thread_id TEXT NOT NULL,
+        args_digest TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (
+          status IN ('intent', 'dispatched', 'completed', 'cancelled', 'failed', 'incomplete', 'unknown')
+        ),
+        model TEXT,
+        usage_json TEXT,
+        error_code TEXT,
+        error_message TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (bot_id, account_id, request_id)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_turn_intents_active
+        ON turn_intents (bot_id, account_id, status);
+
+      CREATE TABLE IF NOT EXISTS user_model_prefs (
+        bot_id TEXT NOT NULL,
+        account_id TEXT NOT NULL,
+        model TEXT NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (bot_id, account_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS daily_usage (
+        day_key TEXT NOT NULL,
+        bot_id TEXT NOT NULL,
+        account_id TEXT NOT NULL,
+        turns_count INTEGER NOT NULL DEFAULT 0,
+        tokens_used INTEGER NOT NULL DEFAULT 0,
+        search_calls INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (day_key, bot_id, account_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS bot_schedules (
+        schedule_id TEXT PRIMARY KEY,
+        bot_id TEXT NOT NULL,
+        account_id TEXT NOT NULL,
+        agent_id TEXT NOT NULL,
+        thread_id TEXT NOT NULL,
+        resource_id TEXT NOT NULL,
+        name TEXT,
+        cron TEXT,
+        run_at INTEGER,
+        status TEXT NOT NULL CHECK (
+          status IN ('pending', 'active', 'paused', 'revoked', 'deleted', 'completed')
+        ),
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_bot_schedules_owner
+        ON bot_schedules (bot_id, account_id, status);
+
+      CREATE TABLE IF NOT EXISTS confirmations (
+        confirm_id TEXT PRIMARY KEY,
+        node_id TEXT NOT NULL,
+        bot_id TEXT NOT NULL,
+        account_id TEXT NOT NULL,
+        turn_id TEXT NOT NULL,
+        tool_call_id TEXT NOT NULL,
+        tool_name TEXT NOT NULL,
+        title TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        args_digest TEXT NOT NULL,
+        args_preview_json TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (
+          status IN ('pending', 'approved', 'declined', 'expired', 'cancelled', 'revoked')
+        ),
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL,
+        settled_at INTEGER
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_confirmations_owner
+        ON confirmations (bot_id, account_id, status);
+      CREATE INDEX IF NOT EXISTS idx_confirmations_turn
+        ON confirmations (turn_id, status);
+
+      CREATE TABLE IF NOT EXISTS audit_log (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        at INTEGER NOT NULL,
+        event TEXT NOT NULL,
+        node_id TEXT NOT NULL,
+        bot_id TEXT,
+        account_id TEXT,
+        subject TEXT,
+        outcome TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_audit_log_at
+        ON audit_log (at DESC);
+    `);
+        // Ensure singleton row exists
+        this.#db
+            .prepare(`
+        INSERT OR IGNORE INTO node_trust_state (id, last_trusted_now, updated_at)
+        VALUES (1, 0, ?)
+      `)
+            .run(Date.now());
+    }
+    runTransaction(fn) {
+        this.#db.exec("BEGIN IMMEDIATE;");
+        try {
+            const result = fn();
+            this.#db.exec("COMMIT;");
+            return result;
+        }
+        catch (error) {
+            this.#db.exec("ROLLBACK;");
+            throw error;
+        }
+    }
+    // -------------------------------------------------------------------------
+    // Trust state, signed policy snapshot & monotonic trusted clock
+    // -------------------------------------------------------------------------
+    getTrustedClockHighWater() {
+        const row = this.#db
+            .prepare("SELECT last_trusted_now FROM node_trust_state WHERE id = 1")
+            .get();
+        return row?.last_trusted_now ?? 0;
+    }
+    advanceTrustedClock(serverTimeMs, updatedAt = Date.now()) {
+        if (!Number.isSafeInteger(serverTimeMs) || serverTimeMs < 0) {
+            throw new BotError("auth/time-untrusted", "invalid trusted timestamp");
+        }
+        return this.runTransaction(() => {
+            const current = this.getTrustedClockHighWater();
+            const next = Math.max(current, serverTimeMs);
+            this.#db
+                .prepare("UPDATE node_trust_state SET last_trusted_now = ?, updated_at = ? WHERE id = 1")
+                .run(next, updatedAt);
+            return next;
+        });
+    }
+    saveKeyset(keyset, now = Date.now()) {
+        const parsed = parseBotKeyset(keyset);
+        if (!parsed)
+            throw new BotError("auth/invalid", "invalid BotKeyset");
+        this.#db
+            .prepare("UPDATE node_trust_state SET keyset_json = ?, updated_at = ? WHERE id = 1")
+            .run(JSON.stringify(parsed), now);
+    }
+    getKeyset() {
+        const row = this.#db
+            .prepare("SELECT keyset_json FROM node_trust_state WHERE id = 1")
+            .get();
+        if (!row?.keyset_json)
+            return null;
+        try {
+            return parseBotKeyset(JSON.parse(row.keyset_json));
+        }
+        catch {
+            return null;
+        }
+    }
+    saveSignedPolicy(signedPolicy, now = Date.now(), options = {}) {
+        const parsed = parseBotSigned(signedPolicy);
+        if (!parsed || parsed.purpose !== "bot-policy") {
+            throw new BotError("auth/invalid", "invalid signed bot-policy envelope");
+        }
+        const payload = parsed.payload;
+        this.runTransaction(() => {
+            const prev = this.#db
+                .prepare("SELECT policy_revision FROM node_trust_state WHERE id = 1")
+                .get();
+            if (!options.allowRevisionReset &&
+                prev?.policy_revision != null &&
+                payload.policyRevision < prev.policy_revision) {
+                throw new BotError("permission/denied", "policy revision rollback rejected");
+            }
+            this.#db
+                .prepare(`
+          UPDATE node_trust_state
+          SET signed_policy_json = ?, policy_revision = ?, policy_expires_at = ?, updated_at = ?
+          WHERE id = 1
+        `)
+                .run(JSON.stringify(parsed), payload.policyRevision, payload.expiresAt, now);
+            // Synchronize authoritative bot_grants mirror atomically with policy snapshot
+            const seenKeys = new Set();
+            const upsertGrant = this.#db.prepare(`
+        INSERT INTO bot_grants (bot_id, account_id, status, grant_epoch, updated_at)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(bot_id, account_id) DO UPDATE SET
+          status = excluded.status,
+          grant_epoch = excluded.grant_epoch,
+          updated_at = excluded.updated_at
+      `);
+            for (const grant of payload.grants) {
+                seenKeys.add(`${grant.botId}\0${grant.accountId}`);
+                upsertGrant.run(grant.botId, grant.accountId, grant.status, grant.grantEpoch, now);
+            }
+            // Any previously enabled grant omitted from the complete snapshot becomes revoked
+            const existingGrants = this.#db
+                .prepare("SELECT bot_id, account_id, status, grant_epoch FROM bot_grants")
+                .all();
+            for (const row of existingGrants) {
+                if (!seenKeys.has(`${row.bot_id}\0${row.account_id}`) && row.status !== "revoked") {
+                    upsertGrant.run(row.bot_id, row.account_id, "revoked", row.grant_epoch + 1, now);
+                }
+            }
+        });
+    }
+    clearSignedPolicy(now = Date.now()) {
+        this.#db
+            .prepare(`
+        UPDATE node_trust_state
+        SET signed_policy_json = NULL, policy_revision = NULL, policy_expires_at = NULL, updated_at = ?
+        WHERE id = 1
+      `)
+            .run(now);
+    }
+    getSignedPolicy() {
+        const row = this.#db
+            .prepare("SELECT signed_policy_json FROM node_trust_state WHERE id = 1")
+            .get();
+        if (!row?.signed_policy_json)
+            return null;
+        try {
+            const parsed = parseBotSigned(JSON.parse(row.signed_policy_json));
+            return parsed && parsed.purpose === "bot-policy" ? parsed : null;
+        }
+        catch {
+            return null;
+        }
+    }
+    // -------------------------------------------------------------------------
+    // Handshake single-use challenge store
+    // -------------------------------------------------------------------------
+    hasConsumedChallenge(challengeId) {
+        const row = this.#db
+            .prepare("SELECT 1 AS found FROM consumed_challenges WHERE challenge_id = ?")
+            .get(challengeId);
+        return row?.found === 1;
+    }
+    consumeChallenge(challengeId, expiresAt, now = Date.now()) {
+        const res = this.#db
+            .prepare(`
+        INSERT OR IGNORE INTO consumed_challenges (challenge_id, expires_at, consumed_at)
+        VALUES (?, ?, ?)
+      `)
+            .run(challengeId, expiresAt, now);
+        return Number(res.changes) === 1;
+    }
+    pruneExpiredChallenges(now = Date.now()) {
+        const res = this.#db
+            .prepare("DELETE FROM consumed_challenges WHERE expires_at <= ?")
+            .run(now);
+        return Number(res.changes);
+    }
+    // -------------------------------------------------------------------------
+    // Turn requestId idempotency, serial concurrency & crash recovery
+    // -------------------------------------------------------------------------
+    mapTurnRow(row) {
+        return {
+            botId: row.bot_id,
+            accountId: row.account_id,
+            requestId: row.request_id,
+            turnId: row.turn_id,
+            threadId: row.thread_id,
+            argsDigest: row.args_digest,
+            status: row.status,
+            model: row.model,
+            usage: row.usage_json ? JSON.parse(row.usage_json) : null,
+            errorCode: row.error_code,
+            errorMessage: row.error_message,
+            createdAt: row.created_at,
+            updatedAt: row.updated_at,
+        };
+    }
+    beginTurnIntent(input) {
+        const now = input.now ?? Date.now();
+        return this.runTransaction(() => {
+            const existing = this.#db
+                .prepare(`
+          SELECT * FROM turn_intents
+          WHERE bot_id = ? AND account_id = ? AND request_id = ?
+        `)
+                .get(input.botId, input.accountId, input.requestId);
+            if (existing) {
+                const record = this.mapTurnRow(existing);
+                if (record.argsDigest !== input.argsDigest) {
+                    return { kind: "conflict", record };
+                }
+                if (record.status === "unknown") {
+                    return { kind: "unknown", record };
+                }
+                if (record.status === "intent" || record.status === "dispatched") {
+                    return { kind: "in_flight", record };
+                }
+                return { kind: "settled", record };
+            }
+            // Enforce single-user single-bot serial concurrency (= 1 active turn)
+            const active = this.#db
+                .prepare(`
+          SELECT turn_id FROM turn_intents
+          WHERE bot_id = ? AND account_id = ? AND status IN ('intent', 'dispatched')
+          LIMIT 1
+        `)
+                .get(input.botId, input.accountId);
+            if (active) {
+                return { kind: "busy", activeTurnId: active.turn_id };
+            }
+            this.#db
+                .prepare(`
+          INSERT INTO turn_intents (
+            bot_id, account_id, request_id, turn_id, thread_id, args_digest,
+            status, model, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, 'intent', ?, ?, ?)
+        `)
+                .run(input.botId, input.accountId, input.requestId, input.turnId, input.threadId, input.argsDigest, input.model ?? null, now, now);
+            return {
+                kind: "created",
+                record: {
+                    botId: input.botId,
+                    accountId: input.accountId,
+                    requestId: input.requestId,
+                    turnId: input.turnId,
+                    threadId: input.threadId,
+                    argsDigest: input.argsDigest,
+                    status: "intent",
+                    model: input.model ?? null,
+                    usage: null,
+                    errorCode: null,
+                    errorMessage: null,
+                    createdAt: now,
+                    updatedAt: now,
+                },
+            };
+        });
+    }
+    markTurnDispatched(turnId, now = Date.now()) {
+        const res = this.#db
+            .prepare(`
+        UPDATE turn_intents
+        SET status = 'dispatched', updated_at = ?
+        WHERE turn_id = ? AND status = 'intent'
+      `)
+            .run(now, turnId);
+        if (Number(res.changes) !== 1) {
+            throw new BotError("turn/not-found", `turn ${turnId} is not in intent state`);
+        }
+    }
+    settleTurn(turnId, status, details = {}, now = Date.now()) {
+        this.#db
+            .prepare(`
+        UPDATE turn_intents
+        SET status = ?,
+            usage_json = COALESCE(?, usage_json),
+            error_code = COALESCE(?, error_code),
+            error_message = COALESCE(?, error_message),
+            updated_at = ?
+        WHERE turn_id = ?
+      `)
+            .run(status, details.usage ? JSON.stringify(details.usage) : null, details.errorCode ?? null, details.errorMessage ? details.errorMessage.slice(0, 512) : null, now, turnId);
+    }
+    /**
+     * Startup crash reconciliation:
+     * - Any previously `dispatched` turn becomes `unknown` (NEVER silently replayed).
+     * - Any never-dispatched `intent` turn becomes `incomplete`.
+     */
+    reconcileCrashedTurns(now = Date.now()) {
+        return this.runTransaction(() => {
+            const dispatched = this.#db
+                .prepare("SELECT turn_id FROM turn_intents WHERE status = 'dispatched'")
+                .all();
+            const intents = this.#db
+                .prepare("SELECT turn_id FROM turn_intents WHERE status = 'intent'")
+                .all();
+            if (dispatched.length > 0) {
+                this.#db
+                    .prepare(`
+            UPDATE turn_intents
+            SET status = 'unknown',
+                error_code = 'turn/result-unknown',
+                error_message = 'process restarted while turn was dispatched',
+                updated_at = ?
+            WHERE status = 'dispatched'
+          `)
+                    .run(now);
+            }
+            if (intents.length > 0) {
+                this.#db
+                    .prepare(`
+            UPDATE turn_intents
+            SET status = 'incomplete',
+                error_code = 'turn/failed',
+                error_message = 'process restarted before turn dispatch',
+                updated_at = ?
+            WHERE status = 'intent'
+          `)
+                    .run(now);
+            }
+            return {
+                unknownTurnIds: dispatched.map(r => r.turn_id),
+                incompleteTurnIds: intents.map(r => r.turn_id),
+            };
+        });
+    }
+    getTurnById(turnId) {
+        const row = this.#db
+            .prepare("SELECT * FROM turn_intents WHERE turn_id = ?")
+            .get(turnId);
+        return row ? this.mapTurnRow(row) : null;
+    }
+    getTurnByRequestId(botId, accountId, requestId) {
+        const row = this.#db
+            .prepare("SELECT * FROM turn_intents WHERE bot_id = ? AND account_id = ? AND request_id = ?")
+            .get(botId, accountId, requestId);
+        return row ? this.mapTurnRow(row) : null;
+    }
+    getActiveTurn(botId, accountId) {
+        const row = this.#db
+            .prepare(`
+        SELECT * FROM turn_intents
+        WHERE bot_id = ? AND account_id = ? AND status IN ('intent', 'dispatched')
+        ORDER BY created_at DESC LIMIT 1
+      `)
+            .get(botId, accountId);
+        return row ? this.mapTurnRow(row) : null;
+    }
+    // -------------------------------------------------------------------------
+    // User model preferences (strict allowedModels whitelist)
+    // -------------------------------------------------------------------------
+    setUserModel(botId, accountId, model, allowedModels, now = Date.now()) {
+        if (!allowedModels.includes(model)) {
+            throw new BotError("turn/model-not-allowed", `model "${model}" is not allowed for bot ${botId}`);
+        }
+        this.#db
+            .prepare(`
+        INSERT INTO user_model_prefs (bot_id, account_id, model, updated_at)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(bot_id, account_id) DO UPDATE SET
+          model = excluded.model,
+          updated_at = excluded.updated_at
+      `)
+            .run(botId, accountId, model, now);
+        return model;
+    }
+    getUserModel(botId, accountId, allowedModels) {
+        const row = this.#db
+            .prepare("SELECT model FROM user_model_prefs WHERE bot_id = ? AND account_id = ?")
+            .get(botId, accountId);
+        if (!row)
+            return null;
+        if (allowedModels && !allowedModels.includes(row.model))
+            return null;
+        return row.model;
+    }
+    // -------------------------------------------------------------------------
+    // Daily turn/token budget & search quota accounting
+    // -------------------------------------------------------------------------
+    getDailyUsage(botId, accountId, now = Date.now()) {
+        const dayKey = utcDayKey(now);
+        const row = this.#db
+            .prepare("SELECT * FROM daily_usage WHERE day_key = ? AND bot_id = ? AND account_id = ?")
+            .get(dayKey, botId, accountId);
+        if (!row) {
+            return { dayKey, botId, accountId, turnsCount: 0, tokensUsed: 0, searchCalls: 0, updatedAt: now };
+        }
+        return {
+            dayKey: row.day_key,
+            botId: row.bot_id,
+            accountId: row.account_id,
+            turnsCount: row.turns_count,
+            tokensUsed: row.tokens_used,
+            searchCalls: row.search_calls,
+            updatedAt: row.updated_at,
+        };
+    }
+    checkAndReserveTurnQuota(botId, accountId, quotas, now = Date.now()) {
+        const dayKey = utcDayKey(now);
+        return this.runTransaction(() => {
+            this.#db
+                .prepare(`
+          INSERT OR IGNORE INTO daily_usage (day_key, bot_id, account_id, turns_count, tokens_used, search_calls, updated_at)
+          VALUES (?, ?, ?, 0, 0, 0, ?)
+        `)
+                .run(dayKey, botId, accountId, now);
+            const current = this.getDailyUsage(botId, accountId, now);
+            if (current.turnsCount >= quotas.maxDailyTurns) {
+                throw new BotError("turn/quota-exceeded", "daily turn quota exceeded", {
+                    limit: quotas.maxDailyTurns,
+                    used: current.turnsCount,
+                });
+            }
+            if (current.tokensUsed >= quotas.maxDailyTokens) {
+                throw new BotError("turn/quota-exceeded", "daily token budget exceeded", {
+                    limit: quotas.maxDailyTokens,
+                    used: current.tokensUsed,
+                });
+            }
+            this.#db
+                .prepare(`
+          UPDATE daily_usage
+          SET turns_count = turns_count + 1, updated_at = ?
+          WHERE day_key = ? AND bot_id = ? AND account_id = ?
+        `)
+                .run(now, dayKey, botId, accountId);
+            return { ...current, turnsCount: current.turnsCount + 1, updatedAt: now };
+        });
+    }
+    recordTokenUsage(botId, accountId, totalTokens, now = Date.now()) {
+        const delta = Math.max(0, Math.floor(totalTokens));
+        const dayKey = utcDayKey(now);
+        return this.runTransaction(() => {
+            this.#db
+                .prepare(`
+          INSERT INTO daily_usage (day_key, bot_id, account_id, turns_count, tokens_used, search_calls, updated_at)
+          VALUES (?, ?, ?, 0, ?, 0, ?)
+          ON CONFLICT(day_key, bot_id, account_id) DO UPDATE SET
+            tokens_used = tokens_used + excluded.tokens_used,
+            updated_at = excluded.updated_at
+        `)
+                .run(dayKey, botId, accountId, delta, now);
+            return this.getDailyUsage(botId, accountId, now);
+        });
+    }
+    checkAndConsumeSearchQuota(botId, accountId, maxDailySearches, now = Date.now()) {
+        const dayKey = utcDayKey(now);
+        return this.runTransaction(() => {
+            this.#db
+                .prepare(`
+          INSERT OR IGNORE INTO daily_usage (day_key, bot_id, account_id, turns_count, tokens_used, search_calls, updated_at)
+          VALUES (?, ?, ?, 0, 0, 0, ?)
+        `)
+                .run(dayKey, botId, accountId, now);
+            const current = this.getDailyUsage(botId, accountId, now);
+            if (current.searchCalls >= maxDailySearches) {
+                throw new BotError("search/quota-exceeded", "daily search quota exceeded", {
+                    limit: maxDailySearches,
+                    used: current.searchCalls,
+                });
+            }
+            this.#db
+                .prepare(`
+          UPDATE daily_usage
+          SET search_calls = search_calls + 1, updated_at = ?
+          WHERE day_key = ? AND bot_id = ? AND account_id = ?
+        `)
+                .run(now, dayKey, botId, accountId);
+            return { ...current, searchCalls: current.searchCalls + 1, updatedAt: now };
+        });
+    }
+    // -------------------------------------------------------------------------
+    // Grants & authoritative schedule ownership table
+    // -------------------------------------------------------------------------
+    setGrantStatus(botId, accountId, status, grantEpoch = 1, now = Date.now()) {
+        this.#db
+            .prepare(`
+        INSERT INTO bot_grants (bot_id, account_id, status, grant_epoch, updated_at)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(bot_id, account_id) DO UPDATE SET
+          status = excluded.status,
+          grant_epoch = excluded.grant_epoch,
+          updated_at = excluded.updated_at
+      `)
+            .run(botId, accountId, status, grantEpoch, now);
+    }
+    getGrantStatus(botId, accountId) {
+        const row = this.#db
+            .prepare("SELECT status, grant_epoch FROM bot_grants WHERE bot_id = ? AND account_id = ?")
+            .get(botId, accountId);
+        if (!row)
+            return null;
+        return { status: row.status, grantEpoch: row.grant_epoch };
+    }
+    mapScheduleRow(row) {
+        return {
+            scheduleId: row.schedule_id,
+            botId: row.bot_id,
+            accountId: row.account_id,
+            agentId: row.agent_id,
+            threadId: row.thread_id,
+            resourceId: row.resource_id,
+            name: row.name,
+            cron: row.cron,
+            runAt: row.run_at,
+            status: row.status,
+            createdAt: row.created_at,
+            updatedAt: row.updated_at,
+        };
+    }
+    validateCronCadence(cron, minScheduleIntervalSec = DEFAULT_MIN_SCHEDULE_INTERVAL_SEC) {
+        const intervalSec = computeCronMinIntervalSec(cron);
+        if (intervalSec === null) {
+            throw new BotError("schedule/invalid-params", `invalid cron expression: ${cron}`);
+        }
+        if (intervalSec < minScheduleIntervalSec) {
+            throw new BotError("schedule/interval-too-short", `cron interval (${intervalSec}s) is shorter than minimum allowed (${minScheduleIntervalSec}s)`, { intervalSec, minScheduleIntervalSec });
+        }
+        return intervalSec;
+    }
+    /**
+     * Reserves an authoritative schedule slot in `ledger.sqlite` BEFORE creating
+     * the row in Mastra (`mastra.sqlite`), enforcing active count and cadence quotas.
+     */
+    reserveScheduleSlot(input) {
+        const now = input.now ?? Date.now();
+        const maxActive = input.maxActiveSchedules ?? DEFAULT_MAX_ACTIVE_SCHEDULES;
+        const minIntervalSec = input.minScheduleIntervalSec ?? DEFAULT_MIN_SCHEDULE_INTERVAL_SEC;
+        if (input.cron) {
+            this.validateCronCadence(input.cron, minIntervalSec);
+        }
+        return this.runTransaction(() => {
+            if ((input.targetStatus ?? "active") === "active") {
+                const countRow = this.#db
+                    .prepare(`
+            SELECT COUNT(*) AS cnt FROM bot_schedules
+            WHERE bot_id = ? AND account_id = ? AND status IN ('pending', 'active')
+          `)
+                    .get(input.botId, input.accountId);
+                if (countRow.cnt >= maxActive) {
+                    throw new BotError("schedule/quota-exceeded", `active schedule limit (${maxActive}) reached`, {
+                        limit: maxActive,
+                        active: countRow.cnt,
+                    });
+                }
+            }
+            this.#db
+                .prepare(`
+          INSERT INTO bot_schedules (
+            schedule_id, bot_id, account_id, agent_id, thread_id, resource_id,
+            name, cron, run_at, status, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+        `)
+                .run(input.scheduleId, input.botId, input.accountId, input.agentId, input.threadId, input.resourceId, input.name ?? null, input.cron ?? null, input.runAt ?? null, now, now);
+            return {
+                scheduleId: input.scheduleId,
+                botId: input.botId,
+                accountId: input.accountId,
+                agentId: input.agentId,
+                threadId: input.threadId,
+                resourceId: input.resourceId,
+                name: input.name ?? null,
+                cron: input.cron ?? null,
+                runAt: input.runAt ?? null,
+                status: "pending",
+                createdAt: now,
+                updatedAt: now,
+            };
+        });
+    }
+    registerSchedule(input) {
+        const ts = input.now ?? Date.now();
+        this.#db
+            .prepare(`
+        INSERT INTO bot_schedules (
+          schedule_id, bot_id, account_id, agent_id, thread_id, resource_id,
+          name, cron, run_at, status, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(schedule_id) DO UPDATE SET
+          name = COALESCE(excluded.name, bot_schedules.name),
+          cron = COALESCE(excluded.cron, bot_schedules.cron),
+          run_at = COALESCE(excluded.run_at, bot_schedules.run_at),
+          status = excluded.status,
+          updated_at = excluded.updated_at
+      `)
+            .run(input.scheduleId, input.botId, input.accountId, input.agentId, input.threadId, input.resourceId, input.name ?? null, input.cron ?? null, input.runAt ?? null, input.status ?? "active", ts, ts);
+    }
+    activateSchedule(scheduleId, targetStatus = "active", now = Date.now()) {
+        this.#db
+            .prepare("UPDATE bot_schedules SET status = ?, updated_at = ? WHERE schedule_id = ?")
+            .run(targetStatus, now, scheduleId);
+    }
+    updateScheduleOwnership(scheduleId, botId, accountId, patch, quotas = {}) {
+        const now = quotas.now ?? Date.now();
+        const maxActive = quotas.maxActiveSchedules ?? DEFAULT_MAX_ACTIVE_SCHEDULES;
+        const minIntervalSec = quotas.minScheduleIntervalSec ?? DEFAULT_MIN_SCHEDULE_INTERVAL_SEC;
+        if (patch.cron !== undefined) {
+            this.validateCronCadence(patch.cron, minIntervalSec);
+        }
+        return this.runTransaction(() => {
+            const owner = this.getScheduleOwner(scheduleId);
+            if (!owner || owner.status === "deleted") {
+                throw new BotError("schedule/not-found");
+            }
+            if (owner.botId !== botId || owner.accountId !== accountId) {
+                throw new BotError("schedule/forbidden");
+            }
+            if (patch.status === "active" && owner.status !== "active") {
+                const countRow = this.#db
+                    .prepare(`
+            SELECT COUNT(*) AS cnt FROM bot_schedules
+            WHERE bot_id = ? AND account_id = ? AND status IN ('pending', 'active') AND schedule_id != ?
+          `)
+                    .get(botId, accountId, scheduleId);
+                if (countRow.cnt >= maxActive) {
+                    throw new BotError("schedule/quota-exceeded", `active schedule limit (${maxActive}) reached`);
+                }
+            }
+            const nextName = patch.name !== undefined ? patch.name : owner.name;
+            const nextCron = patch.cron !== undefined ? patch.cron : owner.cron;
+            const nextRunAt = patch.runAt !== undefined ? patch.runAt : owner.runAt;
+            const nextStatus = patch.status !== undefined ? patch.status : owner.status;
+            this.#db
+                .prepare(`
+          UPDATE bot_schedules
+          SET name = ?, cron = ?, run_at = ?, status = ?, updated_at = ?
+          WHERE schedule_id = ?
+        `)
+                .run(nextName, nextCron, nextRunAt, nextStatus, now, scheduleId);
+            return {
+                ...owner,
+                name: nextName,
+                cron: nextCron,
+                runAt: nextRunAt,
+                status: nextStatus,
+                updatedAt: now,
+            };
+        });
+    }
+    getScheduleOwner(scheduleId) {
+        const row = this.#db
+            .prepare("SELECT * FROM bot_schedules WHERE schedule_id = ?")
+            .get(scheduleId);
+        return row ? this.mapScheduleRow(row) : null;
+    }
+    listSchedulesForUser(botId, accountId) {
+        const rows = this.#db
+            .prepare(`
+        SELECT * FROM bot_schedules
+        WHERE bot_id = ? AND account_id = ? AND status != 'deleted'
+        ORDER BY created_at ASC
+      `)
+            .all(botId, accountId);
+        return rows.map(r => this.mapScheduleRow(r));
+    }
+    listPendingSchedules() {
+        const rows = this.#db
+            .prepare("SELECT * FROM bot_schedules WHERE status = 'pending'")
+            .all();
+        return rows.map(r => this.mapScheduleRow(r));
+    }
+    markScheduleStatus(scheduleId, status, now = Date.now()) {
+        this.#db
+            .prepare("UPDATE bot_schedules SET status = ?, updated_at = ? WHERE schedule_id = ?")
+            .run(status, now, scheduleId);
+    }
+    suspendUserSchedules(botId, accountId, status = "paused", now = Date.now()) {
+        return this.runTransaction(() => {
+            const rows = this.#db
+                .prepare(`
+          SELECT schedule_id FROM bot_schedules
+          WHERE bot_id = ? AND account_id = ? AND status IN ('pending', 'active', 'paused')
+        `)
+                .all(botId, accountId);
+            if (rows.length > 0) {
+                this.#db
+                    .prepare(`
+            UPDATE bot_schedules
+            SET status = ?, updated_at = ?
+            WHERE bot_id = ? AND account_id = ? AND status IN ('pending', 'active', 'paused')
+          `)
+                    .run(status, now, botId, accountId);
+            }
+            return rows.map(r => r.schedule_id);
+        });
+    }
+    revokeUserGrant(botId, accountId, nextGrantEpoch, now = Date.now()) {
+        this.runTransaction(() => {
+            this.setGrantStatus(botId, accountId, "revoked", nextGrantEpoch, now);
+            this.#db
+                .prepare(`
+          UPDATE bot_schedules
+          SET status = 'revoked', updated_at = ?
+          WHERE bot_id = ? AND account_id = ? AND status IN ('pending', 'active', 'paused')
+        `)
+                .run(now, botId, accountId);
+        });
+    }
+    checkScheduleTriggerAllowed(scheduleId, agentId) {
+        const owner = this.getScheduleOwner(scheduleId);
+        if (!owner) {
+            return { allowed: false, reason: "schedule_not_registered_in_ledger" };
+        }
+        if (agentId !== undefined && owner.agentId !== agentId) {
+            return { allowed: false, reason: "agent_id_mismatch", owner };
+        }
+        if (owner.status !== "active") {
+            return { allowed: false, reason: `schedule_status_${owner.status}`, owner };
+        }
+        const grant = this.getGrantStatus(owner.botId, owner.accountId);
+        if (!grant || grant.status !== "enabled") {
+            return {
+                allowed: false,
+                reason: grant ? `grant_${grant.status}` : "grant_missing",
+                owner,
+            };
+        }
+        return { allowed: true, owner };
+    }
+    // -------------------------------------------------------------------------
+    // Confirmation card leases (strongly bound, single-use, TTL)
+    // -------------------------------------------------------------------------
+    mapConfirmationRow(row) {
+        return {
+            confirmId: row.confirm_id,
+            nodeId: row.node_id,
+            botId: row.bot_id,
+            accountId: row.account_id,
+            turnId: row.turn_id,
+            toolCallId: row.tool_call_id,
+            toolName: row.tool_name,
+            title: row.title,
+            summary: row.summary,
+            argsDigest: row.args_digest,
+            argsPreview: JSON.parse(row.args_preview_json),
+            status: row.status,
+            createdAt: row.created_at,
+            expiresAt: row.expires_at,
+            settledAt: row.settled_at,
+        };
+    }
+    createConfirmation(input) {
+        const now = input.now ?? Date.now();
+        const ttlMs = input.ttlMs ?? BOT_DEFAULT_LIMITS.confirmationTtlMs;
+        const expiresAt = now + ttlMs;
+        this.#db
+            .prepare(`
+        INSERT INTO confirmations (
+          confirm_id, node_id, bot_id, account_id, turn_id, tool_call_id, tool_name,
+          title, summary, args_digest, args_preview_json, status, created_at, expires_at, settled_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, NULL)
+      `)
+            .run(input.confirmId, input.nodeId, input.botId, input.accountId, input.turnId, input.toolCallId, input.toolName, input.title, input.summary, input.argsDigest, JSON.stringify(input.argsPreview), now, expiresAt);
+        return {
+            confirmId: input.confirmId,
+            nodeId: input.nodeId,
+            botId: input.botId,
+            accountId: input.accountId,
+            turnId: input.turnId,
+            toolCallId: input.toolCallId,
+            toolName: input.toolName,
+            title: input.title,
+            summary: input.summary,
+            argsDigest: input.argsDigest,
+            argsPreview: input.argsPreview,
+            status: "pending",
+            createdAt: now,
+            expiresAt,
+            settledAt: null,
+        };
+    }
+    getConfirmation(confirmId) {
+        const row = this.#db
+            .prepare("SELECT * FROM confirmations WHERE confirm_id = ?")
+            .get(confirmId);
+        return row ? this.mapConfirmationRow(row) : null;
+    }
+    /**
+     * Atomically validates strong binding `(nodeId, botId, accountId, turnId, toolCallId, argsDigest)`,
+     * enforces TTL and single-use consumption, and settles the confirmation lease.
+     */
+    consumeConfirmation(input) {
+        const now = input.now ?? Date.now();
+        const outcome = this.runTransaction(() => {
+            const existing = this.getConfirmation(input.confirmId);
+            if (!existing) {
+                return { ok: false, code: "confirm/not-found" };
+            }
+            if (existing.nodeId !== input.nodeId ||
+                existing.botId !== input.botId ||
+                existing.accountId !== input.accountId ||
+                existing.turnId !== input.turnId ||
+                existing.toolCallId !== input.toolCallId ||
+                existing.argsDigest !== input.argsDigest) {
+                return { ok: false, code: "confirm/mismatch" };
+            }
+            if (existing.status !== "pending") {
+                return {
+                    ok: false,
+                    code: existing.status === "expired" ? "confirm/expired" : "confirm/already-consumed",
+                };
+            }
+            if (now >= existing.expiresAt) {
+                this.#db
+                    .prepare("UPDATE confirmations SET status = 'expired', settled_at = ? WHERE confirm_id = ?")
+                    .run(now, input.confirmId);
+                return { ok: false, code: "confirm/expired" };
+            }
+            const nextStatus = input.approved ? "approved" : "declined";
+            this.#db
+                .prepare("UPDATE confirmations SET status = ?, settled_at = ? WHERE confirm_id = ? AND status = 'pending'")
+                .run(nextStatus, now, input.confirmId);
+            return { ok: true, row: { ...existing, status: nextStatus, settledAt: now } };
+        });
+        if (!outcome.ok) {
+            throw new BotError(outcome.code);
+        }
+        return outcome.row;
+    }
+    retireConfirmationsForTurn(turnId, reason, now = Date.now()) {
+        return this.runTransaction(() => {
+            const rows = this.#db
+                .prepare("SELECT * FROM confirmations WHERE turn_id = ? AND status = 'pending'")
+                .all(turnId);
+            if (rows.length > 0) {
+                this.#db
+                    .prepare("UPDATE confirmations SET status = ?, settled_at = ? WHERE turn_id = ? AND status = 'pending'")
+                    .run(reason, now, turnId);
+            }
+            return rows.map(r => ({ ...this.mapConfirmationRow(r), status: reason, settledAt: now }));
+        });
+    }
+    retireConfirmationsForUser(botId, accountId, reason, now = Date.now()) {
+        return this.runTransaction(() => {
+            const rows = this.#db
+                .prepare("SELECT * FROM confirmations WHERE bot_id = ? AND account_id = ? AND status = 'pending'")
+                .all(botId, accountId);
+            if (rows.length > 0) {
+                this.#db
+                    .prepare(`
+            UPDATE confirmations
+            SET status = ?, settled_at = ?
+            WHERE bot_id = ? AND account_id = ? AND status = 'pending'
+          `)
+                    .run(reason, now, botId, accountId);
+            }
+            return rows.map(r => ({ ...this.mapConfirmationRow(r), status: reason, settledAt: now }));
+        });
+    }
+    expireStaleConfirmations(now = Date.now()) {
+        return this.runTransaction(() => {
+            const rows = this.#db
+                .prepare("SELECT * FROM confirmations WHERE status = 'pending' AND expires_at <= ?")
+                .all(now);
+            if (rows.length > 0) {
+                this.#db
+                    .prepare("UPDATE confirmations SET status = 'expired', settled_at = ? WHERE status = 'pending' AND expires_at <= ?")
+                    .run(now, now);
+            }
+            return rows.map(r => ({ ...this.mapConfirmationRow(r), status: "expired", settledAt: now }));
+        });
+    }
+    listPendingConfirmations(botId, accountId, now = Date.now()) {
+        this.expireStaleConfirmations(now);
+        const rows = this.#db
+            .prepare(`
+        SELECT * FROM confirmations
+        WHERE bot_id = ? AND account_id = ? AND status = 'pending' AND expires_at > ?
+        ORDER BY created_at ASC
+      `)
+            .all(botId, accountId, now);
+        return rows.map(r => {
+            const c = this.mapConfirmationRow(r);
+            return {
+                confirmId: c.confirmId,
+                turnId: c.turnId,
+                toolCallId: c.toolCallId,
+                toolName: c.toolName,
+                title: c.title,
+                summary: c.summary,
+                argsDigest: c.argsDigest,
+                argsPreview: c.argsPreview,
+                createdAt: c.createdAt,
+                expiresAt: c.expiresAt,
+            };
+        });
+    }
+    // -------------------------------------------------------------------------
+    // Strictly sanitized audit log (never stores body, prompt, cookie, or key)
+    // -------------------------------------------------------------------------
+    appendAudit(entry) {
+        const at = entry.at ?? Date.now();
+        const event = sanitizeAuditField(entry.event, 96) ?? "unknown";
+        const nodeId = sanitizeAuditField(entry.nodeId, 96) ?? "unknown";
+        const botId = sanitizeAuditField(entry.botId, 96);
+        const accountId = sanitizeAuditField(entry.accountId, 96);
+        const subject = sanitizeAuditField(entry.subject, 128);
+        const outcome = sanitizeAuditField(entry.outcome, 128) ?? "unknown";
+        this.#db
+            .prepare(`
+        INSERT INTO audit_log (at, event, node_id, bot_id, account_id, subject, outcome)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+      `)
+            .run(at, event, nodeId, botId, accountId, subject, outcome);
+    }
+    listAudit(limit = 200) {
+        const rows = this.#db
+            .prepare("SELECT id, at, event, node_id, bot_id, account_id, subject, outcome FROM audit_log ORDER BY id DESC LIMIT ?")
+            .all(Math.min(Math.max(1, limit), 1000));
+        return rows.map(r => ({
+            id: r.id,
+            at: r.at,
+            event: r.event,
+            nodeId: r.node_id,
+            botId: r.bot_id,
+            accountId: r.account_id,
+            subject: r.subject,
+            outcome: r.outcome,
+        }));
+    }
+    // -------------------------------------------------------------------------
+    // Purge user operational records (preserving sanitized audit trail)
+    // -------------------------------------------------------------------------
+    purgeUserRecords(botId, accountId, now = Date.now()) {
+        this.runTransaction(() => {
+            this.#db.prepare("DELETE FROM user_model_prefs WHERE bot_id = ? AND account_id = ?").run(botId, accountId);
+            this.#db.prepare("DELETE FROM daily_usage WHERE bot_id = ? AND account_id = ?").run(botId, accountId);
+            this.#db.prepare("DELETE FROM turn_intents WHERE bot_id = ? AND account_id = ?").run(botId, accountId);
+            this.#db.prepare("DELETE FROM confirmations WHERE bot_id = ? AND account_id = ?").run(botId, accountId);
+            this.#db
+                .prepare("UPDATE bot_schedules SET status = 'deleted', updated_at = ? WHERE bot_id = ? AND account_id = ?")
+                .run(now, botId, accountId);
+        });
+    }
+    close() {
+        if (this.#closed)
+            return;
+        this.#closed = true;
+        this.#db.close();
+    }
+}
+export function createLedgerSchedulePrepareHook(ledger, options = {}) {
+    return async (ctx) => {
+        const deny = (reason, owner) => {
+            options.onDecision?.({
+                scheduleId: ctx.schedule.id,
+                agentId: ctx.agentId,
+                allowed: false,
+                reason,
+                accountId: owner?.accountId,
+                botId: owner?.botId,
+                triggerKind: ctx.trigger.kind,
+            });
+            if (options.nodeId) {
+                ledger.appendAudit({
+                    event: "schedule.trigger",
+                    nodeId: options.nodeId,
+                    botId: owner?.botId ?? null,
+                    accountId: owner?.accountId ?? null,
+                    subject: ctx.schedule.id,
+                    outcome: `denied:${reason}`,
+                });
+            }
+            if (options.onUnauthorizedSchedule) {
+                void Promise.resolve(options.onUnauthorizedSchedule(ctx.schedule.id, owner)).catch(() => { });
+            }
+            return null;
+        };
+        if (options.isPolicyFresh && !options.isPolicyFresh()) {
+            return deny("policy_expired");
+        }
+        const gate = ledger.checkScheduleTriggerAllowed(ctx.schedule.id, ctx.agentId);
+        if (!gate.allowed) {
+            return deny(gate.reason, gate.owner);
+        }
+        if (options.checkScheduleAccess) {
+            const access = options.checkScheduleAccess(gate.owner.botId, gate.owner.accountId);
+            if (!access.allowed) {
+                return deny(access.reason ?? "policy_denied", gate.owner);
+            }
+        }
+        if ((typeof ctx.schedule.threadId === "string" && ctx.schedule.threadId !== gate.owner.threadId) ||
+            (typeof ctx.schedule.resourceId === "string" && ctx.schedule.resourceId !== gate.owner.resourceId)) {
+            return deny("schedule_scope_mismatch", gate.owner);
+        }
+        options.onDecision?.({
+            scheduleId: ctx.schedule.id,
+            agentId: ctx.agentId,
+            allowed: true,
+            reason: "authorized",
+            accountId: gate.owner.accountId,
+            botId: gate.owner.botId,
+            triggerKind: ctx.trigger.kind,
+        });
+        if (options.nodeId) {
+            ledger.appendAudit({
+                event: "schedule.trigger",
+                nodeId: options.nodeId,
+                botId: gate.owner.botId,
+                accountId: gate.owner.accountId,
+                subject: ctx.schedule.id,
+                outcome: "allowed",
+            });
+        }
+        return {
+            threadId: gate.owner.threadId,
+            resourceId: gate.owner.resourceId,
+        };
+    };
+}

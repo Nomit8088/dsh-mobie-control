@@ -1,0 +1,1645 @@
+import { randomBytes, randomUUID } from "node:crypto";
+import { mkdirSync } from "node:fs";
+import { join } from "node:path";
+import { Mastra } from "@mastra/core";
+import { Agent } from "@mastra/core/agent";
+import { RequestContext } from "@mastra/core/request-context";
+import { LibSQLStore } from "@mastra/libsql";
+import { Memory, asUserTurn } from "@mastra/memory";
+import {
+  BOT_DEFAULT_LIMITS,
+  BotError,
+  botAgentId,
+  botMainThreadId,
+  botResourceId,
+  botValueCanonicalJson,
+  toBotWireError,
+  type BotActiveTurnSnapshot,
+  type BotDeliverableSummary,
+  type BotHistoryItem,
+  type BotHistoryPage,
+  type BotPendingConfirmation,
+  type BotSchedule,
+  type BotTurnTerminalStatus,
+  type BotTurnUsage,
+} from "@dsh-mobile/protocol";
+import { nodeSha256Hex, type BotAdmissionController } from "../admission.ts";
+import {
+  assembleBotTools,
+  type BotScheduleToolOperations,
+  type BotToolMap,
+} from "../capabilities/registry.ts";
+import type { BotSandboxFs } from "../capabilities/sandbox-fs.ts";
+import {
+  loadPublicReadOnlyMcpTools,
+  type BotSearchCapabilityOptions,
+  type LoadedPublicMcpTools,
+} from "../capabilities/search.ts";
+import {
+  resolveProviderCredentials,
+  type BotDefinitionConfig,
+  type BotRuntimeConfig,
+} from "../config.ts";
+import {
+  createLedgerSchedulePrepareHook,
+  type BotLedger,
+  type SchedulePrepareDecisionEvent,
+} from "../ledger.ts";
+import type { BotActorScope } from "../types.ts";
+import type {
+  BotEngine,
+  BotRespondConfirmationInput,
+  BotScheduleInput,
+  BotSchedulePatch,
+  BotSendTurnInput,
+  BotStreamEvent,
+} from "./types.ts";
+
+export type BotModelResolver = (
+  modelId: string,
+  context: { readonly botId: string; readonly accountId?: string },
+) => unknown;
+
+export interface MastraEngineOptions {
+  readonly config: BotRuntimeConfig;
+  readonly ledger: BotLedger;
+  readonly sandbox: BotSandboxFs;
+  readonly admission?: BotAdmissionController;
+  readonly mastraDbPath?: string;
+  readonly modelResolver?: BotModelResolver;
+  readonly searchByBot?: Readonly<Record<string, BotSearchCapabilityOptions>>;
+  readonly defaultSearch?: BotSearchCapabilityOptions;
+  readonly browserToolsProvider?: (scope: BotActorScope) => BotToolMap;
+  readonly extraToolsProvider?: (scope: BotActorScope) => BotToolMap;
+  readonly schedulerTickIntervalMs?: number;
+  readonly confirmationTtlMs?: number;
+  readonly maxSteps?: number;
+  readonly now?: () => number;
+  readonly onSchedulePrepareDecision?: (event: SchedulePrepareDecisionEvent) => void;
+  readonly onScheduleFinish?: (event: { scheduleId: string; outcome: string; runId?: string }) => void;
+  readonly onScheduleError?: (event: { scheduleId: string; phase: string; message: string }) => void;
+}
+
+interface PendingApprovalWaiter {
+  readonly confirmId: string;
+  readonly turnId: string;
+  readonly botId: string;
+  readonly accountId: string;
+  readonly toolCallId: string;
+  readonly resolve: (outcome:
+    | { readonly kind: "decision"; readonly approved: boolean; readonly reason?: string }
+    | { readonly kind: "aborted"; readonly reason: "cancelled" | "revoked" | "expired" }) => void;
+  readonly timer: NodeJS.Timeout;
+}
+
+interface ActiveTurnHandle {
+  readonly turnId: string;
+  readonly requestId: string;
+  readonly botId: string;
+  readonly accountId: string;
+  readonly threadId: string;
+  readonly model: string;
+  readonly startedAt: number;
+  readonly controller: AbortController;
+  status: "running" | "awaiting_confirmation";
+  abortReason: "cancelled" | "revoked" | "shutdown" | null;
+  lastSeq: number;
+}
+
+const RC_MODEL = "botModel";
+const RC_TOOLS = "botTools";
+const RC_SCOPE = "botActorScope";
+
+function unwrapUserTurnMarkup(text: string): string {
+  const m = /^<turn\b[^>]*>\n([\s\S]*)\n<\/turn>$/.exec(text);
+  if (!m) return text;
+  return m[1]!
+    .replaceAll("&lt;", "<")
+    .replaceAll("&gt;", ">")
+    .replaceAll("&amp;", "&");
+}
+
+function extractMessageText(message: { content?: unknown }): string {
+  const content = message.content;
+  if (typeof content === "string") return unwrapUserTurnMarkup(content);
+  if (content && typeof content === "object") {
+    const rec = content as { content?: unknown; parts?: unknown };
+    if (typeof rec.content === "string" && rec.content.length > 0) {
+      return unwrapUserTurnMarkup(rec.content);
+    }
+    if (Array.isArray(rec.parts)) {
+      const texts: string[] = [];
+      for (const part of rec.parts) {
+        if (part && typeof part === "object" && (part as { type?: unknown }).type === "text") {
+          const t = (part as { text?: unknown }).text;
+          if (typeof t === "string") texts.push(t);
+        }
+      }
+      if (texts.length > 0) return unwrapUserTurnMarkup(texts.join(""));
+    }
+  }
+  return "";
+}
+
+function toRecordPreview(value: unknown): Record<string, unknown> {
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    return value as Record<string, unknown>;
+  }
+  return value === undefined ? {} : { value };
+}
+
+function describeToolApproval(toolName: string, args: Record<string, unknown>): { title: string; summary: string } {
+  switch (toolName) {
+    case "bot_schedule_create": {
+      const cadence = typeof args.cron === "string" ? args.cron : `at ${String(args.runAt ?? "")}`;
+      return {
+        title: "Confirm schedule creation",
+        summary: `Create schedule${args.name ? ` "${String(args.name)}"` : ""} (${cadence})`,
+      };
+    }
+    case "bot_schedule_update":
+      return {
+        title: "Confirm schedule update",
+        summary: `Update schedule ${String(args.scheduleId ?? "")}`,
+      };
+    case "bot_schedule_pause":
+      return {
+        title: "Confirm schedule pause",
+        summary: `Pause schedule ${String(args.scheduleId ?? "")}`,
+      };
+    case "bot_schedule_delete":
+      return {
+        title: "Confirm schedule deletion",
+        summary: `Delete schedule ${String(args.scheduleId ?? "")}`,
+      };
+    default:
+      return {
+        title: `Confirm tool ${toolName}`,
+        summary: `Approve invocation of ${toolName}`,
+      };
+  }
+}
+
+function normalizeUsage(raw: unknown): BotTurnUsage | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const r = raw as Record<string, unknown>;
+  const inputTokens =
+    typeof r.inputTokens === "number" && Number.isFinite(r.inputTokens)
+      ? Math.max(0, Math.floor(r.inputTokens))
+      : typeof r.promptTokens === "number" && Number.isFinite(r.promptTokens)
+        ? Math.max(0, Math.floor(r.promptTokens))
+        : 0;
+  const outputTokens =
+    typeof r.outputTokens === "number" && Number.isFinite(r.outputTokens)
+      ? Math.max(0, Math.floor(r.outputTokens))
+      : typeof r.completionTokens === "number" && Number.isFinite(r.completionTokens)
+        ? Math.max(0, Math.floor(r.completionTokens))
+        : 0;
+  const totalTokens =
+    typeof r.totalTokens === "number" && Number.isFinite(r.totalTokens)
+      ? Math.max(0, Math.floor(r.totalTokens))
+      : inputTokens + outputTokens;
+  if (inputTokens === 0 && outputTokens === 0 && totalTokens === 0) return undefined;
+  return { inputTokens, outputTokens, totalTokens };
+}
+
+/**
+ * Mastra 1.86.0 implementation of `BotEngine` (Apache-2.0 non-EE subpaths only).
+ *
+ * Key invariants enforced:
+ * - Physical DB split: Mastra `mastra.sqlite` vs authoritative `ledger.sqlite`.
+ * - Every Bot maps to `agentId = "bot:${botId}"`; every `(botId, accountId)` gets
+ *   deterministic `resourceId = "${botId}:${accountId}"` and `threadId = "main:${botId}:${accountId}"`.
+ * - Every user turn is wrapped via `asUserTurn(...)`.
+ * - Every threaded schedule ensures the target main thread exists first (preventing
+ *   Mastra `AgentScheduleWorker` `selfClean` deleting the schedule on `thread-missing`).
+ * - Threadless schedules are strictly prohibited.
+ * - `schedules.prepare` always re-checks `ledger.sqlite` + fresh admission policy,
+ *   pins `{ threadId, resourceId }`, and returns `null` + async pause compensation on denial.
+ */
+export class MastraEngine implements BotEngine {
+  readonly #config: BotRuntimeConfig;
+  readonly #botsById: ReadonlyMap<string, BotDefinitionConfig>;
+  readonly #ledger: BotLedger;
+  readonly #sandbox: BotSandboxFs;
+  readonly #admission?: BotAdmissionController;
+  readonly #storage: LibSQLStore;
+  readonly #memory: Memory;
+  readonly #mastra: Mastra;
+  readonly #agents = new Map<string, Agent>();
+  readonly #options: MastraEngineOptions;
+  readonly #now: () => number;
+
+  readonly #activeTurns = new Map<string, ActiveTurnHandle>();
+  readonly #approvalWaiters = new Map<string, PendingApprovalWaiter>();
+  readonly #mcpClients: LoadedPublicMcpTools[] = [];
+  #started = false;
+  #stopped = false;
+
+  constructor(options: MastraEngineOptions) {
+    this.#options = options;
+    this.#config = options.config;
+    this.#botsById = new Map(options.config.bots.map(b => [b.botId, b]));
+    this.#ledger = options.ledger;
+    this.#sandbox = options.sandbox;
+    this.#admission = options.admission;
+    this.#now = options.now ?? (() => Date.now());
+
+    mkdirSync(options.config.dataDir, { recursive: true });
+    const mastraDbPath = options.mastraDbPath ?? join(options.config.dataDir, "mastra.sqlite");
+
+    this.#storage = new LibSQLStore({
+      id: `bot-runtime-libsql-${options.config.nodeId}`,
+      url: `file:${mastraDbPath}`,
+    });
+    this.#memory = new Memory({
+      storage: this.#storage,
+      options: {
+        lastMessages: 40,
+      },
+    });
+
+    const agentsRecord: Record<string, Agent> = {};
+    for (const bot of options.config.bots) {
+      const aid = botAgentId(bot.botId);
+      const agent = new Agent({
+        id: aid,
+        name: bot.displayName,
+        instructions: bot.systemPrompt,
+        model: ({ requestContext }: { requestContext: RequestContext }) => {
+          const override = requestContext?.get(RC_MODEL as never) as string | undefined;
+          const scope = requestContext?.get(RC_SCOPE as never) as BotActorScope | undefined;
+          const selected =
+            override ??
+            (scope ? this.#ledger.getUserModel(bot.botId, scope.accountId, bot.allowedModels) : null) ??
+            bot.defaultModel;
+          return this.resolveModelConfig(bot, selected, scope?.accountId) as any;
+        },
+        tools: ({ requestContext }: { requestContext: RequestContext }) => {
+          const injected = requestContext?.get(RC_TOOLS as never) as BotToolMap | undefined;
+          return (injected ?? {}) as any;
+        },
+        memory: this.#memory,
+      });
+      this.#agents.set(bot.botId, agent);
+      agentsRecord[aid] = agent;
+    }
+
+    const prepareHook = createLedgerSchedulePrepareHook(this.#ledger, {
+      nodeId: this.#config.nodeId,
+      isPolicyFresh: this.#admission ? () => this.#admission!.isPolicyFresh() : undefined,
+      checkScheduleAccess: this.#admission
+        ? (botId, accountId) => this.#admission!.checkScheduleAccess(botId, accountId)
+        : undefined,
+      onDecision: evt => this.#options.onSchedulePrepareDecision?.(evt),
+      onUnauthorizedSchedule: async (scheduleId, owner) => {
+        if (owner && owner.status === "active") {
+          this.#ledger.markScheduleStatus(scheduleId, "paused", this.#now());
+        }
+        await this.#mastra.schedules.pause(scheduleId).catch(() => {});
+      },
+    });
+
+    this.#mastra = new Mastra({
+      logger: false,
+      storage: this.#storage,
+      agents: agentsRecord,
+      notifications: { dispatch: { enabled: false } },
+      scheduler: { tickIntervalMs: options.schedulerTickIntervalMs ?? 500 },
+      schedules: {
+        prepare: prepareHook as any,
+        onFinish: evt => {
+          this.#options.onScheduleFinish?.({
+            scheduleId: evt.schedule.id,
+            outcome: evt.outcome,
+            runId: evt.runId,
+          });
+        },
+        onError: evt => {
+          this.#options.onScheduleError?.({
+            scheduleId: evt.schedule.id,
+            phase: evt.phase,
+            message: evt.error.message,
+          });
+        },
+      },
+    });
+  }
+
+  get mastra(): Mastra {
+    return this.#mastra;
+  }
+
+  get memory(): Memory {
+    return this.#memory;
+  }
+
+  getActiveTurnSnapshot(botId: string, accountId: string): BotActiveTurnSnapshot | null {
+    for (const handle of this.#activeTurns.values()) {
+      if (handle.botId === botId && handle.accountId === accountId) {
+        return {
+          turnId: handle.turnId,
+          requestId: handle.requestId,
+          threadId: handle.threadId,
+          status: handle.status,
+          model: handle.model,
+          startedAt: handle.startedAt,
+          lastSeq: handle.lastSeq,
+        };
+      }
+    }
+    return null;
+  }
+
+  private getBotConfigOrThrow(botId: string): BotDefinitionConfig {
+    const bot = this.#botsById.get(botId);
+    if (!bot) {
+      throw new BotError("permission/denied", `unknown bot: ${botId}`);
+    }
+    return bot;
+  }
+
+  private getAgentOrThrow(botId: string): Agent {
+    const agent = this.#agents.get(botId);
+    if (!agent) {
+      throw new BotError("permission/denied", `agent not found for bot: ${botId}`);
+    }
+    return agent;
+  }
+
+  private resolveModelConfig(bot: BotDefinitionConfig, modelId: string, accountId?: string): unknown {
+    if (!bot.allowedModels.includes(modelId)) {
+      throw new BotError("turn/model-not-allowed", `model "${modelId}" is not in allowedModels for ${bot.botId}`);
+    }
+    if (this.#options.modelResolver) {
+      return this.#options.modelResolver(modelId, { botId: bot.botId, accountId });
+    }
+    const slashIdx = modelId.indexOf("/");
+    const providerId = slashIdx > 0 ? modelId.slice(0, slashIdx) : "openai-compatible";
+    const creds = resolveProviderCredentials(this.#config, providerId);
+    if (creds.baseUrl) {
+      return {
+        id: modelId as `${string}/${string}`,
+        url: creds.baseUrl,
+        apiKey: creds.apiKey ?? (providerId === "ollama" ? "ollama" : undefined),
+        ...(creds.headers ? { headers: { ...creds.headers } } : {}),
+        ...(creds.api ? { api: creds.api } : {}),
+      };
+    }
+    if (creds.apiKey || creds.headers || creds.api) {
+      return {
+        id: modelId as `${string}/${string}`,
+        ...(creds.apiKey ? { apiKey: creds.apiKey } : {}),
+        ...(creds.headers ? { headers: { ...creds.headers } } : {}),
+        ...(creds.api ? { api: creds.api } : {}),
+      };
+    }
+    return modelId;
+  }
+
+  /**
+   * Idempotently ensures the deterministic user main thread exists in Mastra Memory.
+   * Required before creating any threaded schedule to prevent Mastra 1.86.0
+   * `AgentScheduleWorker` `selfClean` from deleting the schedule on `thread-missing`.
+   */
+  async ensureMainThread(botId: string, accountId: string): Promise<{ threadId: string; resourceId: string }> {
+    const threadId = botMainThreadId(botId, accountId);
+    const resourceId = botResourceId(botId, accountId);
+    const existing = await this.#memory.getThreadById({ threadId });
+    if (!existing) {
+      await this.#memory.createThread({
+        threadId,
+        resourceId,
+        title: `${botId} main`,
+        metadata: { botId, accountId },
+      });
+    }
+    return { threadId, resourceId };
+  }
+
+  async start(): Promise<void> {
+    if (this.#started) return;
+    await this.#storage.init();
+
+    const now = this.#now();
+    // 1. Reconcile any crashed in-flight turns -> dispatched becomes `unknown` (never replayed)
+    const crashed = this.#ledger.reconcileCrashedTurns(now);
+    if (crashed.unknownTurnIds.length > 0) {
+      this.#ledger.appendAudit({
+        at: now,
+        event: "engine.reconcile_turns",
+        nodeId: this.#config.nodeId,
+        subject: `unknown:${crashed.unknownTurnIds.length}`,
+        outcome: "reconciled",
+      });
+    }
+
+    // 2. Reconcile orphan pending schedules in ledger.sqlite against Mastra schedule store
+    const pendingRows = this.#ledger.listPendingSchedules();
+    for (const row of pendingRows) {
+      const mastraRow = await this.#mastra.schedules.get(row.scheduleId).catch(() => null);
+      if (!mastraRow) {
+        this.#ledger.markScheduleStatus(row.scheduleId, "deleted", now);
+      } else if (mastraRow.status === "active" || mastraRow.status === "paused" || mastraRow.status === "completed") {
+        this.#ledger.activateSchedule(row.scheduleId, mastraRow.status, now);
+      }
+    }
+
+    // 3. Defensive sweep: pause any active Mastra agent schedule whose ledger row is missing or non-active
+    for (const bot of this.#config.bots) {
+      const activeMastra = await this.#mastra.schedules
+        .list({ agentId: botAgentId(bot.botId), status: "active" })
+        .catch(() => []);
+      for (const s of activeMastra) {
+        const owner = this.#ledger.getScheduleOwner(s.id);
+        if (!owner || owner.status !== "active") {
+          await this.#mastra.schedules.pause(s.id).catch(() => {});
+        }
+      }
+    }
+
+    // 4. Explicitly start Mastra workers so schedules actually fire
+    await this.#mastra.startWorkers();
+    this.#started = true;
+    this.#stopped = false;
+  }
+
+  async stop(): Promise<void> {
+    if (this.#stopped) return;
+    this.#stopped = true;
+    this.#started = false;
+
+    // Abort all in-flight turns & settle waiting approval promises
+    for (const handle of this.#activeTurns.values()) {
+      handle.abortReason = "shutdown";
+      handle.controller.abort(new BotError("turn/cancelled", "engine shutting down"));
+    }
+    for (const waiter of this.#approvalWaiters.values()) {
+      clearTimeout(waiter.timer);
+      waiter.resolve({ kind: "aborted", reason: "cancelled" });
+    }
+    this.#approvalWaiters.clear();
+
+    for (const mcp of this.#mcpClients.splice(0)) {
+      await mcp.disconnect().catch(() => {});
+    }
+
+    await this.#mastra.shutdown({ drainTimeout: 3_000 }).catch(() => {});
+    await this.#storage.close().catch(() => {});
+  }
+
+  private makeScheduleOps(): BotScheduleToolOperations {
+    return {
+      listSchedules: scope => this.listSchedules(scope),
+      createSchedule: (scope, spec) => this.createSchedule(scope, spec),
+      updateSchedule: (scope, scheduleId, patch) => this.updateSchedule(scope, scheduleId, patch),
+      pauseSchedule: (scope, scheduleId) => this.pauseSchedule(scope, scheduleId),
+      deleteSchedule: (scope, scheduleId) => this.deleteSchedule(scope, scheduleId),
+    };
+  }
+
+  private async assembleTurnTools(
+    bot: BotDefinitionConfig,
+    scope: BotActorScope,
+    signal: AbortSignal,
+    assertAccess?: () => void,
+  ): Promise<{ tools: BotToolMap; cleanup: () => Promise<void> }> {
+    const searchCfg = this.#options.searchByBot?.[bot.botId] ?? this.#options.defaultSearch;
+    const mcpCleanups: Array<() => Promise<void>> = [];
+    const extraTools: BotToolMap = {
+      ...(this.#options.extraToolsProvider ? this.#options.extraToolsProvider(scope) : {}),
+    };
+
+    const mcpServers = searchCfg?.publicMcpServers ?? bot.publicMcpServers;
+    if (scope.capabilityPacks.includes("search") && mcpServers && mcpServers.length > 0) {
+      const loaded = await loadPublicReadOnlyMcpTools(mcpServers, {
+        scope,
+        ledger: this.#ledger,
+        maxResultBytes: searchCfg?.maxResultBytes,
+        timeoutMs: searchCfg?.timeoutMs,
+        maxDailySearches: searchCfg?.maxDailySearches,
+        signal,
+        now: this.#now,
+      });
+      Object.assign(extraTools, loaded.tools);
+      this.#mcpClients.push(loaded);
+      mcpCleanups.push(async () => {
+        await loaded.disconnect().catch(() => {});
+      });
+    }
+
+    const assembled = assembleBotTools({
+      scope,
+      ledger: this.#ledger,
+      scheduleOps: this.makeScheduleOps(),
+      search: searchCfg,
+      browserToolsProvider: this.#options.browserToolsProvider,
+      extraTools,
+      signal,
+    });
+
+    // Wrap tool execution with synchronous access re-check before invoking tool body
+    const fencedTools: BotToolMap = {};
+    for (const [key, tool] of Object.entries(assembled)) {
+      if (!assertAccess || !tool.execute) {
+        fencedTools[key] = tool;
+        continue;
+      }
+      const origExecute = tool.execute.bind(tool);
+      const wrapped = Object.create(Object.getPrototypeOf(tool)) as typeof tool;
+      Object.assign(wrapped, tool, {
+        execute: async (inputData: unknown, ctx: unknown) => {
+          assertAccess();
+          return origExecute(inputData as any, ctx as any);
+        },
+      });
+      fencedTools[key] = wrapped;
+    }
+
+    return {
+      tools: fencedTools,
+      cleanup: async () => {
+        for (const fn of mcpCleanups) await fn();
+      },
+    };
+  }
+
+  private resolveTurnModel(bot: BotDefinitionConfig, scope: BotActorScope, modelOverride?: string): string {
+    const allowed = scope.allowedModels.filter(m => bot.allowedModels.includes(m));
+    const effectiveAllowed = allowed.length > 0 ? allowed : bot.allowedModels;
+
+    if (modelOverride !== undefined) {
+      if (!effectiveAllowed.includes(modelOverride)) {
+        throw new BotError("turn/model-not-allowed", `modelOverride "${modelOverride}" is not allowed`);
+      }
+      return modelOverride;
+    }
+
+    const pref = this.#ledger.getUserModel(scope.botId, scope.accountId, effectiveAllowed);
+    if (pref) return pref;
+    if (!effectiveAllowed.includes(bot.defaultModel)) {
+      throw new BotError("turn/model-not-allowed", `defaultModel "${bot.defaultModel}" is not allowed`);
+    }
+    return bot.defaultModel;
+  }
+
+  async *sendTurnStream(input: BotSendTurnInput): AsyncIterable<BotStreamEvent> {
+    const { scope, turnId, requestId, text, attachments, modelOverride, signal, assertAccess } = input;
+    const bot = this.getBotConfigOrThrow(scope.botId);
+    const agent = this.getAgentOrThrow(scope.botId);
+
+    assertAccess?.();
+
+    const effectiveModel = this.resolveTurnModel(bot, scope, modelOverride);
+    const threadId = botMainThreadId(scope.botId, scope.accountId);
+    const resourceId = botResourceId(scope.botId, scope.accountId);
+
+    // Validate all referenced attachments belong to (botId, accountId) sandbox
+    const attachmentContextLines: string[] = [];
+    if (attachments && attachments.length > 0) {
+      for (const att of attachments) {
+        const verified = await this.#sandbox.readAttachment(
+          { botId: scope.botId, accountId: scope.accountId },
+          att.attachmentId,
+        );
+        if (verified.ref.sha256 !== att.sha256) {
+          throw new BotError("attachment/invalid-chunk", `attachment digest mismatch for ${att.attachmentId}`);
+        }
+        attachmentContextLines.push(
+          `[Attachment: ${verified.ref.fileName} (${verified.ref.mimeType}, ${verified.ref.bytes} bytes, id=${verified.ref.attachmentId})]`,
+        );
+      }
+    }
+
+    const argsDigest = nodeSha256Hex(
+      Buffer.from(
+        botValueCanonicalJson({
+          text,
+          threadId,
+          attachments: (attachments ?? []).map(a => ({ id: a.attachmentId, sha256: a.sha256 })),
+          modelOverride: modelOverride ?? null,
+        }),
+        "utf8",
+      ),
+    );
+
+    const now = this.#now();
+    const intent = this.#ledger.beginTurnIntent({
+      botId: scope.botId,
+      accountId: scope.accountId,
+      requestId,
+      turnId,
+      threadId,
+      argsDigest,
+      model: effectiveModel,
+      now,
+    });
+
+    if (intent.kind === "conflict") {
+      throw new BotError("turn/request-id-conflict");
+    }
+    if (intent.kind === "unknown") {
+      throw new BotError("turn/result-unknown");
+    }
+    if (intent.kind === "busy") {
+      throw new BotError("turn/busy", `turn ${intent.activeTurnId} is currently active`);
+    }
+    if (intent.kind === "settled") {
+      yield {
+        type: "terminal",
+        turnId: intent.record.turnId,
+        requestId,
+        threadId,
+        status: intent.record.status as BotTurnTerminalStatus,
+        ...(intent.record.usage ? { usage: intent.record.usage } : {}),
+        ...(intent.record.errorCode
+          ? {
+              error: {
+                code: intent.record.errorCode as any,
+                message: intent.record.errorMessage ?? intent.record.errorCode,
+                retryable: false,
+              },
+            }
+          : {}),
+        finishedAt: intent.record.updatedAt,
+      };
+      return;
+    }
+    if (intent.kind === "in_flight") {
+      throw new BotError("turn/busy", `requestId ${requestId} is already in flight as ${intent.record.turnId}`);
+    }
+
+    // Check & reserve daily turn / token budget
+    try {
+      this.#ledger.checkAndReserveTurnQuota(
+        scope.botId,
+        scope.accountId,
+        {
+          maxDailyTurns: scope.quotas.maxDailyTurns,
+          maxDailyTokens: scope.quotas.maxDailyTokens,
+        },
+        now,
+      );
+    } catch (error) {
+      const wire = toBotWireError(error, "turn/quota-exceeded");
+      this.#ledger.settleTurn(
+        turnId,
+        "failed",
+        { errorCode: wire.code, errorMessage: wire.message },
+        this.#now(),
+      );
+      throw error;
+    }
+
+    const turnController = new AbortController();
+    const handle: ActiveTurnHandle = {
+      turnId,
+      requestId,
+      botId: scope.botId,
+      accountId: scope.accountId,
+      threadId,
+      model: effectiveModel,
+      startedAt: now,
+      controller: turnController,
+      status: "running",
+      abortReason: null,
+      lastSeq: 0,
+    };
+    this.#activeTurns.set(turnId, handle);
+
+    const onExternalAbort = () => {
+      if (!handle.abortReason) handle.abortReason = "cancelled";
+      turnController.abort(signal.reason);
+    };
+    if (signal.aborted) {
+      onExternalAbort();
+    } else {
+      signal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+
+    const deliverables: BotDeliverableSummary[] = [];
+    let fullText = "";
+    let totalUsage: BotTurnUsage = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
+    let hasUsage = false;
+    let settled = false;
+    let toolsCleanup: (() => Promise<void>) | null = null;
+
+    try {
+      await this.ensureMainThread(scope.botId, scope.accountId);
+      assertAccess?.();
+
+      const assembled = await this.assembleTurnTools(bot, scope, turnController.signal, assertAccess);
+      toolsCleanup = assembled.cleanup;
+
+      this.#ledger.markTurnDispatched(turnId, this.#now());
+
+      const buildRequestContext = () => {
+        const rc = new RequestContext();
+        rc.set(RC_MODEL as never, effectiveModel as never);
+        rc.set(RC_TOOLS as never, assembled.tools as never);
+        rc.set(RC_SCOPE as never, scope as never);
+        return rc;
+      };
+
+      yield {
+        type: "started",
+        turnId,
+        requestId,
+        threadId,
+        model: effectiveModel,
+        startedAt: now,
+      };
+
+      const composedText =
+        attachmentContextLines.length > 0
+          ? `${text}\n\n${attachmentContextLines.join("\n")}`
+          : text;
+      const authoredMessage = asUserTurn(
+        { id: scope.accountId, name: scope.accountId, role: "user" },
+        composedText,
+      );
+
+      let currentStream: any = await agent.stream([authoredMessage as any], {
+        memory: { thread: threadId, resource: resourceId },
+        requestContext: buildRequestContext(),
+        abortSignal: turnController.signal,
+        maxSteps: this.#options.maxSteps ?? 10,
+      });
+
+      let continueLoop = true;
+      while (continueLoop) {
+        continueLoop = false;
+        let pendingApproval:
+          | { runId: string; toolCallId: string; toolName: string; args: Record<string, unknown> }
+          | null = null;
+
+        for await (const chunk of currentStream.fullStream as AsyncIterable<any>) {
+          assertAccess?.();
+          if (turnController.signal.aborted) {
+            break;
+          }
+
+          const cType = chunk?.type;
+          const payload = chunk?.payload ?? chunk;
+
+          if (cType === "text-delta") {
+            const delta = typeof payload?.text === "string" ? payload.text : "";
+            if (delta.length > 0) {
+              fullText += delta;
+              yield {
+                type: "delta",
+                turnId,
+                threadId,
+                kind: "text",
+                delta,
+                at: this.#now(),
+              };
+            }
+          } else if (cType === "reasoning-delta") {
+            const delta = typeof payload?.text === "string" ? payload.text : "";
+            if (delta.length > 0) {
+              yield {
+                type: "delta",
+                turnId,
+                threadId,
+                kind: "reasoning",
+                delta,
+                at: this.#now(),
+              };
+            }
+          } else if (cType === "tool-call") {
+            yield {
+              type: "tool_progress",
+              turnId,
+              threadId,
+              toolCallId: String(payload?.toolCallId ?? ""),
+              toolName: String(payload?.toolName ?? ""),
+              phase: "started",
+              at: this.#now(),
+            };
+          } else if (cType === "tool-result") {
+            const isErr = Boolean(payload?.isError);
+            yield {
+              type: "tool_progress",
+              turnId,
+              threadId,
+              toolCallId: String(payload?.toolCallId ?? ""),
+              toolName: String(payload?.toolName ?? ""),
+              phase: isErr ? "failed" : "completed",
+              at: this.#now(),
+            };
+          } else if (cType === "tool-error") {
+            yield {
+              type: "tool_progress",
+              turnId,
+              threadId,
+              toolCallId: String(payload?.toolCallId ?? ""),
+              toolName: String(payload?.toolName ?? ""),
+              phase: "failed",
+              at: this.#now(),
+            };
+          } else if (cType === "tool-call-approval") {
+            pendingApproval = {
+              runId: String(payload?.runId ?? currentStream.runId ?? ""),
+              toolCallId: String(payload?.toolCallId ?? ""),
+              toolName: String(payload?.toolName ?? ""),
+              args: toRecordPreview(payload?.args),
+            };
+          } else if (cType === "finish") {
+            const segUsage = normalizeUsage(payload?.output?.usage ?? payload?.usage);
+            if (segUsage) {
+              hasUsage = true;
+              totalUsage = {
+                inputTokens: totalUsage.inputTokens + segUsage.inputTokens,
+                outputTokens: totalUsage.outputTokens + segUsage.outputTokens,
+                totalTokens: totalUsage.totalTokens + segUsage.totalTokens,
+              };
+            }
+          }
+        }
+
+        // Capture usage fallback from stream.usage promise if finish chunk omitted it
+        if (!hasUsage && currentStream?.usage) {
+          const fallbackUsage = normalizeUsage(await Promise.resolve(currentStream.usage).catch(() => null));
+          if (fallbackUsage) {
+            hasUsage = true;
+            totalUsage = fallbackUsage;
+          }
+        }
+
+        if (turnController.signal.aborted) {
+          break;
+        }
+
+        if (pendingApproval) {
+          const confirmId = `cfm_${randomBytes(12).toString("base64url")}`;
+          const argsDigest = nodeSha256Hex(
+            Buffer.from(botValueCanonicalJson(pendingApproval.args), "utf8"),
+          );
+          const { title, summary } = describeToolApproval(pendingApproval.toolName, pendingApproval.args);
+          const ttlMs = this.#options.confirmationTtlMs ?? BOT_DEFAULT_LIMITS.confirmationTtlMs;
+          const created = this.#ledger.createConfirmation({
+            confirmId,
+            nodeId: scope.nodeId,
+            botId: scope.botId,
+            accountId: scope.accountId,
+            turnId,
+            toolCallId: pendingApproval.toolCallId,
+            toolName: pendingApproval.toolName,
+            title,
+            summary,
+            argsDigest,
+            argsPreview: pendingApproval.args,
+            ttlMs,
+            now: this.#now(),
+          });
+
+          const confirmation: BotPendingConfirmation = {
+            confirmId: created.confirmId,
+            turnId: created.turnId,
+            toolCallId: created.toolCallId,
+            toolName: created.toolName,
+            title: created.title,
+            summary: created.summary,
+            argsDigest: created.argsDigest,
+            argsPreview: created.argsPreview,
+            createdAt: created.createdAt,
+            expiresAt: created.expiresAt,
+          };
+
+          handle.status = "awaiting_confirmation";
+          // Register approval waiter BEFORE yielding confirm_request so in-process
+          // callers responding immediately inside `for await` never miss the waiter.
+          const approvalPromise = this.waitForConfirmation({
+            confirmId,
+            turnId,
+            botId: scope.botId,
+            accountId: scope.accountId,
+            toolCallId: pendingApproval.toolCallId,
+            ttlMs,
+            signal: turnController.signal,
+            handle,
+          });
+
+          yield {
+            type: "tool_progress",
+            turnId,
+            threadId,
+            toolCallId: pendingApproval.toolCallId,
+            toolName: pendingApproval.toolName,
+            phase: "awaiting_confirmation",
+            summary,
+            at: this.#now(),
+          };
+          yield {
+            type: "confirm_request",
+            turnId,
+            threadId,
+            confirmation,
+          };
+
+          const decisionOutcome = await approvalPromise;
+          handle.status = "running";
+
+          if (decisionOutcome.kind === "aborted") {
+            const retired = this.#ledger.retireConfirmationsForTurn(
+              turnId,
+              decisionOutcome.reason,
+              this.#now(),
+            );
+            for (const c of retired) {
+              yield {
+                type: "confirm_closed",
+                confirmId: c.confirmId,
+                turnId,
+                threadId,
+                reason: decisionOutcome.reason,
+                at: this.#now(),
+              };
+            }
+            if (decisionOutcome.reason === "expired") {
+              const finishedAt = this.#now();
+              const err = new BotError("confirm/expired").toWire();
+              this.#ledger.settleTurn(
+                turnId,
+                "incomplete",
+                {
+                  ...(hasUsage ? { usage: totalUsage } : {}),
+                  errorCode: err.code,
+                  errorMessage: err.message,
+                },
+                finishedAt,
+              );
+              settled = true;
+              yield {
+                type: "terminal",
+                turnId,
+                requestId,
+                threadId,
+                status: "incomplete",
+                ...(fullText ? { text: fullText } : {}),
+                ...(hasUsage ? { usage: totalUsage } : {}),
+                error: err,
+                finishedAt,
+              };
+              return;
+            }
+            break;
+          }
+
+          yield {
+            type: "confirm_closed",
+            confirmId,
+            turnId,
+            threadId,
+            reason: decisionOutcome.approved ? "approved" : "declined",
+            at: this.#now(),
+          };
+
+          // Re-verify runtime access fence strictly BEFORE resuming the tool!
+          assertAccess?.();
+          if (turnController.signal.aborted) break;
+
+          if (decisionOutcome.approved) {
+            currentStream = await agent.approveToolCall({
+              runId: pendingApproval.runId,
+              toolCallId: pendingApproval.toolCallId,
+              memory: { thread: threadId, resource: resourceId },
+              requestContext: buildRequestContext(),
+              abortSignal: turnController.signal,
+            });
+          } else {
+            currentStream = await agent.declineToolCall({
+              runId: pendingApproval.runId,
+              toolCallId: pendingApproval.toolCallId,
+              reason: decisionOutcome.reason ?? "User declined confirmation card",
+              memory: { thread: threadId, resource: resourceId },
+              requestContext: buildRequestContext(),
+              abortSignal: turnController.signal,
+            });
+          }
+          continueLoop = true;
+        }
+      }
+
+      // Check post-loop abort / revocation status
+      if (turnController.signal.aborted) {
+        const retired = this.#ledger.retireConfirmationsForTurn(
+          turnId,
+          handle.abortReason === "revoked" ? "revoked" : "cancelled",
+          this.#now(),
+        );
+        for (const c of retired) {
+          yield {
+            type: "confirm_closed",
+            confirmId: c.confirmId,
+            turnId,
+            threadId,
+            reason: handle.abortReason === "revoked" ? "revoked" : "cancelled",
+            at: this.#now(),
+          };
+        }
+
+        const finishedAt = this.#now();
+        if (hasUsage) {
+          this.#ledger.recordTokenUsage(scope.botId, scope.accountId, totalUsage.totalTokens, finishedAt);
+        }
+        const status: BotTurnTerminalStatus =
+          handle.abortReason === "revoked"
+            ? "failed"
+            : handle.abortReason === "shutdown"
+              ? "incomplete"
+              : "cancelled";
+        const err =
+          handle.abortReason === "revoked"
+            ? new BotError("permission/denied", "access revoked while turn was in progress").toWire()
+            : undefined;
+        this.#ledger.settleTurn(
+          turnId,
+          status,
+          {
+            ...(hasUsage ? { usage: totalUsage } : {}),
+            ...(err ? { errorCode: err.code, errorMessage: err.message } : {}),
+          },
+          finishedAt,
+        );
+        settled = true;
+        yield {
+          type: "terminal",
+          turnId,
+          requestId,
+          threadId,
+          status,
+          ...(fullText ? { text: fullText } : {}),
+          ...(hasUsage ? { usage: totalUsage } : {}),
+          ...(err ? { error: err } : {}),
+          finishedAt,
+        };
+        return;
+      }
+
+      const finishedAt = this.#now();
+      if (hasUsage) {
+        this.#ledger.recordTokenUsage(scope.botId, scope.accountId, totalUsage.totalTokens, finishedAt);
+      }
+      this.#ledger.settleTurn(
+        turnId,
+        "completed",
+        hasUsage ? { usage: totalUsage } : {},
+        finishedAt,
+      );
+      settled = true;
+      this.#ledger.appendAudit({
+        at: finishedAt,
+        event: "turn.completed",
+        nodeId: scope.nodeId,
+        botId: scope.botId,
+        accountId: scope.accountId,
+        subject: turnId,
+        outcome: "completed",
+      });
+      yield {
+        type: "terminal",
+        turnId,
+        requestId,
+        threadId,
+        status: "completed",
+        text: fullText,
+        ...(hasUsage ? { usage: totalUsage } : {}),
+        ...(deliverables.length > 0 ? { deliverables } : {}),
+        finishedAt,
+      };
+    } catch (error) {
+      const finishedAt = this.#now();
+      const isRevoke =
+        handle.abortReason === "revoked" ||
+        (error instanceof BotError &&
+          (error.code === "permission/denied" ||
+            error.code === "authority/unavailable" ||
+            error.code === "auth/expired"));
+      const isCancel = !isRevoke && (turnController.signal.aborted || (error instanceof BotError && error.code === "turn/cancelled"));
+
+      const retired = this.#ledger.retireConfirmationsForTurn(
+        turnId,
+        isRevoke ? "revoked" : "cancelled",
+        finishedAt,
+      );
+      for (const c of retired) {
+        yield {
+          type: "confirm_closed",
+          confirmId: c.confirmId,
+          turnId,
+          threadId,
+          reason: isRevoke ? "revoked" : isCancel ? "cancelled" : "turn_ended",
+          at: finishedAt,
+        };
+      }
+
+      if (hasUsage) {
+        this.#ledger.recordTokenUsage(scope.botId, scope.accountId, totalUsage.totalTokens, finishedAt);
+      }
+
+      const status: BotTurnTerminalStatus = isCancel ? "cancelled" : "failed";
+      const wireErr = isCancel ? undefined : toBotWireError(error, "turn/failed");
+      if (!settled) {
+        this.#ledger.settleTurn(
+          turnId,
+          status,
+          {
+            ...(hasUsage ? { usage: totalUsage } : {}),
+            ...(wireErr ? { errorCode: wireErr.code, errorMessage: wireErr.message } : {}),
+          },
+          finishedAt,
+        );
+        settled = true;
+      }
+      this.#ledger.appendAudit({
+        at: finishedAt,
+        event: "turn.finished",
+        nodeId: scope.nodeId,
+        botId: scope.botId,
+        accountId: scope.accountId,
+        subject: turnId,
+        outcome: wireErr ? `${status}:${wireErr.code}` : status,
+      });
+
+      yield {
+        type: "terminal",
+        turnId,
+        requestId,
+        threadId,
+        status,
+        ...(fullText ? { text: fullText } : {}),
+        ...(hasUsage ? { usage: totalUsage } : {}),
+        ...(wireErr ? { error: wireErr } : {}),
+        finishedAt,
+      };
+    } finally {
+      signal.removeEventListener("abort", onExternalAbort);
+      this.#activeTurns.delete(turnId);
+      if (toolsCleanup) await toolsCleanup();
+    }
+  }
+
+  private waitForConfirmation(params: {
+    readonly confirmId: string;
+    readonly turnId: string;
+    readonly botId: string;
+    readonly accountId: string;
+    readonly toolCallId: string;
+    readonly ttlMs: number;
+    readonly signal: AbortSignal;
+    readonly handle: ActiveTurnHandle;
+  }): Promise<
+    | { readonly kind: "decision"; readonly approved: boolean; readonly reason?: string }
+    | { readonly kind: "aborted"; readonly reason: "cancelled" | "revoked" | "expired" }
+  > {
+    return new Promise(resolve => {
+      if (params.signal.aborted) {
+        resolve({
+          kind: "aborted",
+          reason: params.handle.abortReason === "revoked" ? "revoked" : "cancelled",
+        });
+        return;
+      }
+
+      const cleanup = () => {
+        clearTimeout(timer);
+        params.signal.removeEventListener("abort", onAbort);
+        this.#approvalWaiters.delete(params.confirmId);
+      };
+
+      const onAbort = () => {
+        cleanup();
+        resolve({
+          kind: "aborted",
+          reason: params.handle.abortReason === "revoked" ? "revoked" : "cancelled",
+        });
+      };
+
+      const timer = setTimeout(() => {
+        cleanup();
+        resolve({ kind: "aborted", reason: "expired" });
+      }, params.ttlMs);
+      timer.unref?.();
+
+      params.signal.addEventListener("abort", onAbort, { once: true });
+
+      this.#approvalWaiters.set(params.confirmId, {
+        confirmId: params.confirmId,
+        turnId: params.turnId,
+        botId: params.botId,
+        accountId: params.accountId,
+        toolCallId: params.toolCallId,
+        timer,
+        resolve: outcome => {
+          cleanup();
+          resolve(outcome);
+        },
+      });
+    });
+  }
+
+  async cancelTurn(scope: BotActorScope, turnId: string, reason?: string): Promise<void> {
+    const handle = this.#activeTurns.get(turnId);
+    if (!handle) {
+      const stored = this.#ledger.getTurnById(turnId);
+      if (!stored || stored.botId !== scope.botId || stored.accountId !== scope.accountId) {
+        throw new BotError("turn/not-found");
+      }
+      return;
+    }
+    if (handle.botId !== scope.botId || handle.accountId !== scope.accountId) {
+      throw new BotError("permission/denied", "cannot cancel another user's turn");
+    }
+    handle.abortReason = "cancelled";
+    handle.controller.abort(new BotError("turn/cancelled", reason ?? "cancelled by user"));
+  }
+
+  async respondConfirmation(input: BotRespondConfirmationInput): Promise<void> {
+    const { scope, confirmId, turnId, toolCallId, argsDigest, decision } = input;
+    const now = this.#now();
+
+    // Atomic verification & single-use consumption in ledger.sqlite BEFORE waking tool execution
+    this.#ledger.consumeConfirmation({
+      confirmId,
+      nodeId: scope.nodeId,
+      botId: scope.botId,
+      accountId: scope.accountId,
+      turnId,
+      toolCallId,
+      argsDigest,
+      approved: decision.approved,
+      now,
+    });
+
+    this.#ledger.appendAudit({
+      at: now,
+      event: "confirmation.responded",
+      nodeId: scope.nodeId,
+      botId: scope.botId,
+      accountId: scope.accountId,
+      subject: confirmId,
+      outcome: decision.approved ? "approved" : "declined",
+    });
+
+    const waiter = this.#approvalWaiters.get(confirmId);
+    if (waiter) {
+      waiter.resolve({
+        kind: "decision",
+        approved: decision.approved,
+        reason: decision.approved ? undefined : decision.reason,
+      });
+    }
+  }
+
+  async listHistory(scope: BotActorScope, cursor?: string, limit = 50): Promise<BotHistoryPage> {
+    const expectedThreadId = botMainThreadId(scope.botId, scope.accountId);
+    const threadId = scope.threadId || expectedThreadId;
+    if (threadId !== expectedThreadId) {
+      throw new BotError("permission/denied", "history access outside user main thread is denied");
+    }
+    const resourceId = botResourceId(scope.botId, scope.accountId);
+    const memoryStore = await this.#storage.getStore("memory");
+    if (!memoryStore) {
+      return { threadId, items: [], nextCursor: null, hasMore: false };
+    }
+
+    const thread = await memoryStore.getThreadById({ threadId });
+    if (!thread) {
+      return { threadId, items: [], nextCursor: null, hasMore: false };
+    }
+    if (thread.resourceId !== resourceId) {
+      throw new BotError("permission/denied", "thread resourceId mismatch");
+    }
+
+    const pageSize = Math.min(Math.max(1, limit), 200);
+    const offset = cursor !== undefined ? Number.parseInt(cursor, 10) : 0;
+    if (!Number.isSafeInteger(offset) || offset < 0) {
+      throw new BotError("protocol/args-invalid", "invalid history cursor");
+    }
+
+    const all = await memoryStore.listMessages({
+      threadId,
+      resourceId,
+      perPage: false,
+    });
+    const sorted = [...all.messages].sort(
+      (a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime(),
+    );
+    const slice = sorted.slice(offset, offset + pageSize);
+    const hasMore = offset + slice.length < sorted.length;
+
+    const items: BotHistoryItem[] = slice.map(m => {
+      const r = String(m.role);
+      const role: BotHistoryItem["role"] =
+        r === "user" || r === "assistant" || r === "system" || r === "tool" ? r : "assistant";
+      return {
+        messageId: String(m.id),
+        role,
+        text: extractMessageText(m),
+        createdAt: new Date(m.createdAt).getTime(),
+      };
+    });
+
+    return {
+      threadId,
+      items,
+      nextCursor: hasMore ? String(offset + slice.length) : null,
+      hasMore,
+    };
+  }
+
+  // -------------------------------------------------------------------------
+  // Threaded schedule CRUD (strictly isolated by (botId, accountId) + ledger truth)
+  // -------------------------------------------------------------------------
+
+  private toBotSchedule(scope: BotActorScope, mastraRow: any): BotSchedule {
+    return {
+      scheduleId: mastraRow.id,
+      botId: scope.botId,
+      threadId: mastraRow.threadId ?? botMainThreadId(scope.botId, scope.accountId),
+      ...(mastraRow.name !== undefined ? { name: mastraRow.name } : {}),
+      prompt: mastraRow.prompt,
+      ...(mastraRow.cron ? { cron: mastraRow.cron } : {}),
+      ...(mastraRow.runAt !== undefined ? { runAt: mastraRow.runAt } : {}),
+      ...(mastraRow.endAt !== undefined ? { endAt: mastraRow.endAt } : {}),
+      ...(mastraRow.timezone !== undefined ? { timezone: mastraRow.timezone } : {}),
+      status: mastraRow.status,
+      ...(mastraRow.nextFireAt !== undefined ? { nextFireAt: mastraRow.nextFireAt } : {}),
+      ...(mastraRow.lastFireAt !== undefined ? { lastFireAt: mastraRow.lastFireAt } : {}),
+      createdAt: mastraRow.createdAt,
+      updatedAt: mastraRow.updatedAt,
+    };
+  }
+
+  async listSchedules(scope: BotActorScope): Promise<readonly BotSchedule[]> {
+    const agentId = botAgentId(scope.botId);
+    const resourceId = botResourceId(scope.botId, scope.accountId);
+    const threadId = botMainThreadId(scope.botId, scope.accountId);
+
+    const ledgerRows = this.#ledger.listSchedulesForUser(scope.botId, scope.accountId);
+    const ownedIds = new Set(ledgerRows.map(r => r.scheduleId));
+    const mastraRows = await this.#mastra.schedules.list({ agentId, resourceId, threadId });
+
+    return mastraRows
+      .filter(s => ownedIds.has(s.id))
+      .map(s => this.toBotSchedule(scope, s));
+  }
+
+  async createSchedule(scope: BotActorScope, spec: BotScheduleInput): Promise<BotSchedule> {
+    this.getBotConfigOrThrow(scope.botId);
+    const hasCron = typeof spec.cron === "string" && spec.cron.trim().length > 0;
+    const hasRunAt = spec.runAt !== undefined;
+    if (hasCron === hasRunAt) {
+      throw new BotError("schedule/invalid-params", "schedule requires exactly one of cron or runAt");
+    }
+
+    const agentId = botAgentId(scope.botId);
+    const { threadId, resourceId } = await this.ensureMainThread(scope.botId, scope.accountId);
+    const scheduleId = `agent_${randomUUID()}`;
+    const now = this.#now();
+
+    // 1. Reserve slot in authoritative ledger.sqlite first (checks active count & min interval!)
+    this.#ledger.reserveScheduleSlot({
+      scheduleId,
+      botId: scope.botId,
+      accountId: scope.accountId,
+      agentId,
+      threadId,
+      resourceId,
+      name: spec.name,
+      cron: spec.cron,
+      runAt: spec.runAt,
+      targetStatus: spec.status ?? "active",
+      maxActiveSchedules: scope.quotas.maxActiveSchedules,
+      minScheduleIntervalSec: scope.quotas.minScheduleIntervalSec,
+      now,
+    });
+
+    // 2. Create threaded schedule in Mastra (strictly pinned agentId/threadId/resourceId)
+    try {
+      const created = await this.#mastra.schedules.create({
+        id: scheduleId,
+        agentId,
+        threadId,
+        resourceId,
+        prompt: spec.prompt,
+        ...(spec.name !== undefined ? { name: spec.name } : {}),
+        ...(spec.cron !== undefined ? { cron: spec.cron } : {}),
+        ...(spec.runAt !== undefined ? { runAt: spec.runAt } : {}),
+        ...(spec.endAt !== undefined ? { endAt: spec.endAt } : {}),
+        ...(spec.timezone !== undefined ? { timezone: spec.timezone } : {}),
+        ...(spec.status !== undefined ? { status: spec.status } : {}),
+      });
+
+      const finalStatus =
+        created.status === "paused" || created.status === "completed" ? created.status : "active";
+      this.#ledger.activateSchedule(created.id, finalStatus, this.#now());
+      this.#ledger.appendAudit({
+        at: this.#now(),
+        event: "schedule.create",
+        nodeId: scope.nodeId,
+        botId: scope.botId,
+        accountId: scope.accountId,
+        subject: created.id,
+        outcome: "ok",
+      });
+      return this.toBotSchedule(scope, created);
+    } catch (error) {
+      this.#ledger.markScheduleStatus(scheduleId, "deleted", this.#now());
+      if (error instanceof BotError) throw error;
+      throw new BotError(
+        "schedule/invalid-params",
+        error instanceof Error ? error.message : String(error),
+      );
+    }
+  }
+
+  async updateSchedule(scope: BotActorScope, scheduleId: string, patch: BotSchedulePatch): Promise<BotSchedule> {
+    const owner = this.#ledger.getScheduleOwner(scheduleId);
+    if (!owner || owner.status === "deleted") {
+      throw new BotError("schedule/not-found");
+    }
+    if (owner.botId !== scope.botId || owner.accountId !== scope.accountId) {
+      throw new BotError("schedule/forbidden");
+    }
+
+    // Validate cadence & quota before mutating Mastra
+    if (patch.cron !== undefined) {
+      this.#ledger.validateCronCadence(patch.cron, scope.quotas.minScheduleIntervalSec);
+    }
+
+    const updated = await this.#mastra.schedules.update(scheduleId, {
+      ...(patch.name !== undefined ? { name: patch.name } : {}),
+      ...(patch.prompt !== undefined ? { prompt: patch.prompt } : {}),
+      ...(patch.cron !== undefined ? { cron: patch.cron } : {}),
+      ...(patch.runAt !== undefined ? { runAt: patch.runAt } : {}),
+      ...(patch.endAt !== undefined ? { endAt: patch.endAt } : {}),
+      ...(patch.timezone !== undefined ? { timezone: patch.timezone } : {}),
+      ...(patch.status !== undefined ? { status: patch.status } : {}),
+    });
+
+    this.#ledger.updateScheduleOwnership(
+      scheduleId,
+      scope.botId,
+      scope.accountId,
+      {
+        ...(patch.name !== undefined ? { name: patch.name } : {}),
+        ...(patch.cron !== undefined ? { cron: patch.cron } : {}),
+        ...(patch.runAt !== undefined ? { runAt: patch.runAt } : {}),
+        ...(updated.status === "active" || updated.status === "paused" ? { status: updated.status } : {}),
+      },
+      {
+        maxActiveSchedules: scope.quotas.maxActiveSchedules,
+        minScheduleIntervalSec: scope.quotas.minScheduleIntervalSec,
+        now: this.#now(),
+      },
+    );
+
+    this.#ledger.appendAudit({
+      at: this.#now(),
+      event: "schedule.update",
+      nodeId: scope.nodeId,
+      botId: scope.botId,
+      accountId: scope.accountId,
+      subject: scheduleId,
+      outcome: "ok",
+    });
+
+    return this.toBotSchedule(scope, updated);
+  }
+
+  async pauseSchedule(scope: BotActorScope, scheduleId: string): Promise<void> {
+    const owner = this.#ledger.getScheduleOwner(scheduleId);
+    if (!owner || owner.status === "deleted") {
+      throw new BotError("schedule/not-found");
+    }
+    if (owner.botId !== scope.botId || owner.accountId !== scope.accountId) {
+      throw new BotError("schedule/forbidden");
+    }
+    this.#ledger.markScheduleStatus(scheduleId, "paused", this.#now());
+    await this.#mastra.schedules.pause(scheduleId).catch(() => {});
+    this.#ledger.appendAudit({
+      at: this.#now(),
+      event: "schedule.pause",
+      nodeId: scope.nodeId,
+      botId: scope.botId,
+      accountId: scope.accountId,
+      subject: scheduleId,
+      outcome: "ok",
+    });
+  }
+
+  async deleteSchedule(scope: BotActorScope, scheduleId: string): Promise<void> {
+    const owner = this.#ledger.getScheduleOwner(scheduleId);
+    if (!owner || owner.status === "deleted") {
+      throw new BotError("schedule/not-found");
+    }
+    if (owner.botId !== scope.botId || owner.accountId !== scope.accountId) {
+      throw new BotError("schedule/forbidden");
+    }
+    this.#ledger.markScheduleStatus(scheduleId, "deleted", this.#now());
+    await this.#mastra.schedules.delete(scheduleId).catch(() => {});
+    this.#ledger.appendAudit({
+      at: this.#now(),
+      event: "schedule.delete",
+      nodeId: scope.nodeId,
+      botId: scope.botId,
+      accountId: scope.accountId,
+      subject: scheduleId,
+      outcome: "ok",
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // Revocation suspension & user data purge
+  // -------------------------------------------------------------------------
+
+  async suspendAllForUser(botId: string, accountId: string): Promise<void> {
+    const now = this.#now();
+
+    // 1. Abort all in-flight turns for (botId, accountId)
+    for (const handle of this.#activeTurns.values()) {
+      if (handle.botId === botId && handle.accountId === accountId) {
+        handle.abortReason = "revoked";
+        handle.controller.abort(new BotError("permission/denied", "user access suspended"));
+      }
+    }
+
+    // 2. Retire all pending confirmation cards & unblock any waiters
+    const retired = this.#ledger.retireConfirmationsForUser(botId, accountId, "revoked", now);
+    for (const c of retired) {
+      const waiter = this.#approvalWaiters.get(c.confirmId);
+      if (waiter) {
+        waiter.resolve({ kind: "aborted", reason: "revoked" });
+      }
+    }
+
+    // 3. Suspend schedules in ledger & pause in Mastra
+    const scheduleIds = this.#ledger.suspendUserSchedules(botId, accountId, "paused", now);
+    for (const id of scheduleIds) {
+      await this.#mastra.schedules.pause(id).catch(() => {});
+    }
+
+    const mastraRows = await this.#mastra.schedules
+      .list({ agentId: botAgentId(botId), resourceId: botResourceId(botId, accountId) })
+      .catch(() => []);
+    for (const row of mastraRows) {
+      if (row.status === "active") {
+        await this.#mastra.schedules.pause(row.id).catch(() => {});
+      }
+    }
+
+    this.#ledger.appendAudit({
+      at: now,
+      event: "user.suspended",
+      nodeId: this.#config.nodeId,
+      botId,
+      accountId,
+      subject: `schedules:${scheduleIds.length}`,
+      outcome: "ok",
+    });
+  }
+
+  async purgeUserData(botId: string, accountId: string): Promise<void> {
+    await this.suspendAllForUser(botId, accountId);
+    const now = this.#now();
+    const resourceId = botResourceId(botId, accountId);
+    const mainThreadId = botMainThreadId(botId, accountId);
+
+    // Delete all Mastra schedules owned by this (botId, accountId)
+    const mastraSchedules = await this.#mastra.schedules
+      .list({ agentId: botAgentId(botId), resourceId })
+      .catch(() => []);
+    for (const s of mastraSchedules) {
+      await this.#mastra.schedules.delete(s.id).catch(() => {});
+    }
+    const ledgerSchedules = this.#ledger.listSchedulesForUser(botId, accountId);
+    for (const s of ledgerSchedules) {
+      await this.#mastra.schedules.delete(s.scheduleId).catch(() => {});
+    }
+
+    // Delete user's main thread & memory records
+    const existingThread = await this.#memory.getThreadById({ threadId: mainThreadId }).catch(() => null);
+    if (existingThread) {
+      await this.#memory.deleteThread(mainThreadId).catch(() => {});
+    }
+
+    // Delete user sandbox files
+    await this.#sandbox.purgeUserData(botId, accountId);
+
+    // Clean operational records in ledger.sqlite (keeps audit_log)
+    this.#ledger.purgeUserRecords(botId, accountId, now);
+
+    this.#ledger.appendAudit({
+      at: now,
+      event: "user.purged",
+      nodeId: this.#config.nodeId,
+      botId,
+      accountId,
+      subject: resourceId,
+      outcome: "ok",
+    });
+  }
+}

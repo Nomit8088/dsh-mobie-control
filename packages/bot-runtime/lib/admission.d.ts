@@ -1,0 +1,190 @@
+import { createPrivateKey, type KeyObject } from "node:crypto";
+import { type BotAcceptedFrame, type BotAccessRevokedReason, type BotActiveTurnSnapshot, type BotAuthEpoch, type BotBinding, type BotChallengeFrame, type BotContextV1, type BotDefinitionPolicyEntry, type BotErrorCode, type BotHandshakeRejectCode, type BotHelloFrame, type BotKeyset, type BotLease, type BotNodePolicySnapshot, type BotOfferFrame, type BotPurpose, type BotRejectedFrame, type BotSha256Hex, type BotSigned, type BotSubjectEpochEntry, type BotUnsigned, type BotVerify, type PlatformTime } from "@dsh-mobile/protocol";
+import { type BotDefinitionConfig, type BotRuntimeConfig } from "./config.ts";
+import type { BotLedger } from "./ledger.ts";
+import type { BotActorScope } from "./types.ts";
+export interface Ed25519KeyPair {
+    readonly publicKeyB64Url: string;
+    readonly fingerprint: string;
+    readonly privateKey: KeyObject;
+    readonly publicKey: KeyObject;
+}
+export declare const nodeSha256Hex: BotSha256Hex;
+export declare const nodeVerifyEd25519: BotVerify;
+export declare function generateBotEd25519KeyPair(): Ed25519KeyPair;
+export declare function signBotEnvelope<P extends BotPurpose>(unsigned: BotUnsigned<P> & {
+    readonly purpose: P;
+}, privateKey: KeyObject): BotSigned<P>;
+export interface BotAuthenticatedSession {
+    readonly nodeId: string;
+    readonly botId: string;
+    readonly accountId: string;
+    readonly registrationId: string;
+    readonly deviceId: string;
+    readonly loginSessionId: string;
+    readonly deviceKeyFingerprint: string;
+    readonly leaseId: string;
+    readonly bindingId: string;
+    readonly authEpoch: BotAuthEpoch;
+    readonly leaseExpiresAt: number;
+    readonly loginAbsoluteExpiresAt: number;
+    readonly scope: BotActorScope;
+    readonly context: BotContextV1;
+}
+export type BotRuntimeFenceResult = {
+    readonly allowed: true;
+    readonly policy: BotNodePolicySnapshot;
+} | {
+    readonly allowed: false;
+    readonly code: BotErrorCode;
+    readonly revokeReason: BotAccessRevokedReason;
+    readonly currentEpoch?: BotAuthEpoch;
+};
+export type BotNodeHandshakeStep = {
+    readonly ok: true;
+    readonly state: "awaiting-hello";
+    readonly frame: BotChallengeFrame;
+} | {
+    readonly ok: true;
+    readonly state: "accepted";
+    readonly frame: BotAcceptedFrame;
+    readonly session: BotAuthenticatedSession;
+} | {
+    readonly ok: false;
+    readonly frame: BotRejectedFrame;
+    readonly code: BotHandshakeRejectCode;
+};
+export interface PolicyApplyDiff {
+    readonly policyRevision: number;
+    readonly revokedUserBots: ReadonlyArray<{
+        readonly botId: string;
+        readonly accountId: string;
+    }>;
+    readonly revokedLoginSessions: readonly string[];
+}
+export interface BotAdmissionControllerOptions {
+    readonly config: BotRuntimeConfig;
+    readonly nodeKeyPair: Ed25519KeyPair;
+    readonly ledger: BotLedger;
+    readonly getTime: () => PlatformTime;
+    readonly getKeyset?: () => BotKeyset | null;
+    readonly getSignedPolicy?: () => BotSigned<"bot-policy"> | null;
+    readonly getActiveTurnSnapshot?: (botId: string, accountId: string) => BotActiveTurnSnapshot | null;
+}
+/**
+ * Authoritative `/bot/v1` admission & runtime fence controller.
+ *
+ * Responsibilities:
+ * - Verifies Gateway-signed `BotNodePolicySnapshot` and caches verified policy
+ *   signature while synchronously re-checking clock monotonicity, snapshot TTL,
+ *   4-dimension `authEpoch`, `loginRevocations`, and grant/registration states
+ *   on every handshake step, streaming chunk, tool step, heartbeat, and schedule fire.
+ * - Fails closed (`authority/unavailable`) whenever the local signed policy is
+ *   missing, invalid, expired, or the node clock is untrusted / rolled back.
+ */
+export declare class BotAdmissionController {
+    #private;
+    constructor(options: BotAdmissionControllerOptions);
+    get nodeId(): string;
+    get platformId(): string;
+    get platformOrigin(): string;
+    get nodeKeyPair(): Ed25519KeyPair;
+    get ledger(): BotLedger;
+    getBotConfig(botId: string): BotDefinitionConfig | undefined;
+    /**
+     * Computes effective trusted time incorporating the monotonic high-water mark
+     * persisted in `ledger.sqlite`. Any clock rollback below `lastTrustedNow` fails closed.
+     */
+    getEffectiveTime(): PlatformTime;
+    getKeyset(): BotKeyset | null;
+    getSignedPolicyEnvelope(): BotSigned<"bot-policy"> | null;
+    /**
+     * Verifies a Gateway-signed `BotNodePolicySnapshot`, persists it into `ledger.sqlite`,
+     * and returns any newly revoked `(botId, accountId)` grants or `loginSessionId`s so
+     * callers can immediately abort in-flight streams and pause schedules.
+     */
+    applySignedPolicy(signedPolicy: BotSigned<"bot-policy">, options?: {
+        allowRevisionReset?: boolean;
+    }): PolicyApplyDiff;
+    /**
+     * Loads and verifies the current signed policy snapshot (fail-closed if missing,
+     * expired, invalid signature, or untrusted/rolled-back clock).
+     */
+    loadFreshPolicy(time?: PlatformTime): {
+        readonly ok: true;
+        readonly policy: BotNodePolicySnapshot;
+    } | {
+        readonly ok: false;
+        readonly code: "authority/unavailable";
+        readonly reason: BotAccessRevokedReason;
+    };
+    isPolicyFresh(): boolean;
+    /**
+     * Account-level schedule access check (ADR-2):
+     * - Fails closed when policy is expired or clock is untrusted.
+     * - Denies when node/bot is disabled/revoked, BotGrant is revoked/disabled, or account is disabled.
+     * - Crucially: disabling/revoking a SINGLE phone registration does NOT block account-level schedules!
+     */
+    checkScheduleAccess(botId: string, accountId: string): {
+        readonly allowed: true;
+        readonly policy: BotNodePolicySnapshot;
+    } | {
+        readonly allowed: false;
+        readonly reason: string;
+    };
+    /**
+     * Synchronous runtime access fence invoked on every streaming chunk, tool step,
+     * RPC call, and heartbeat.
+     */
+    checkRuntimeAccess(session: {
+        readonly nodeId: string;
+        readonly botId: string;
+        readonly accountId: string;
+        readonly registrationId: string;
+        readonly deviceId: string;
+        readonly loginSessionId: string;
+        readonly deviceKeyFingerprint: string;
+        readonly authEpoch: BotAuthEpoch;
+        readonly leaseExpiresAt: number;
+        readonly loginAbsoluteExpiresAt: number;
+    }): BotRuntimeFenceResult;
+    evaluatePolicyForLease(policy: BotNodePolicySnapshot, lease: Pick<BotLease, "nodeId" | "botId" | "accountId" | "registrationId" | "deviceId" | "loginSessionId" | "deviceKeyFingerprint" | "authEpoch" | "expiresAt" | "loginAbsoluteExpiresAt">, time: PlatformTime): {
+        readonly ok: true;
+        readonly subjectEpoch: BotSubjectEpochEntry;
+        readonly botPolicy: BotDefinitionPolicyEntry;
+        readonly localBot: BotDefinitionConfig;
+    } | {
+        readonly ok: false;
+        readonly code: BotHandshakeRejectCode;
+        readonly revokeReason: BotAccessRevokedReason;
+        readonly currentEpoch?: BotAuthEpoch;
+    };
+    buildActorScope(lease: BotLease, localBot: BotDefinitionConfig, botPolicy: BotDefinitionPolicyEntry): BotActorScope;
+    getActiveTurnSnapshot(botId: string, accountId: string): BotActiveTurnSnapshot | null;
+    createHandshakeSession(): BotNodeHandshakeSession;
+}
+export declare class BotNodeHandshakeSession {
+    #private;
+    constructor(controller: BotAdmissionController);
+    handleOffer(rawFrame: unknown): BotNodeHandshakeStep;
+    handleHello(rawFrame: unknown): BotNodeHandshakeStep;
+}
+export type BotAppHandshakeResult = {
+    readonly ok: true;
+    readonly hello: BotHelloFrame;
+} | {
+    readonly ok: false;
+    readonly code: BotHandshakeRejectCode;
+};
+export declare class BotAppHandshakeClient {
+    #private;
+    constructor(deps: {
+        binding: BotBinding;
+        lease: BotSigned<"bot-lease">;
+        deviceKeyPair: Ed25519KeyPair;
+        time: () => PlatformTime;
+    });
+    createOffer(caps?: readonly string[]): BotOfferFrame;
+    respondToChallenge(rawFrame: unknown): BotAppHandshakeResult;
+}
+export { createPrivateKey };

@@ -33,3 +33,4 @@ export * from "./platform-version.ts";
 export * from "./platform-nas.ts";
 export * from "./push.ts";
 export * from "./push-webhook.ts";
+export * from "./bot.ts";

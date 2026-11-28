@@ -1,6 +1,6 @@
 # 独立 Bot 运行时与双轨权限模型架构设计
 
-状态：**M0 原型门禁已通过（2026-11-28），具备进入 M1 实施条件**。本文沉淀独立 Bot 运行时（`packages/bot-runtime`）、“工作台 + Bot”三轨正交权限模型与分阶段落地规范。当前仓库已落地 `packages/bot-runtime`（`0.0.0`）脚手架与 M0 原型回归，尚未接入生产业务与 Gateway/App 对接；已上线行为仍以[系统架构](../shared/architecture.md)、[公网平台协议](../shared/platform.md)、[业务协议](../shared/protocol.md)与[安全与权限模型](../shared/security.md)为准，待后续里程碑完成后按[文档维护约定](../documentation.md)合入正式规范。
+状态：**M1 核心闭环门禁已通过（2026-11-28），具备进入 M2 实施条件**。本文沉淀独立 Bot 运行时（`packages/bot-runtime`）、“工作台 + Bot”三轨正交权限模型与分阶段落地规范。当前仓库已落地 `packages/mobile-protocol/src/bot.ts` 正式 `/bot/v1` 跨端线协议（纯 TS、零 `node:*`）以及 `packages/bot-runtime`（`0.0.0`）的统一 `ledger.sqlite` 真源、`config.ts`、`admission.ts`、`core + search` 能力包、隔离沙箱 FS、`MastraEngine` 与 `/bot/v1` WebSocket 服务端；只读隔离浏览器集成、Gateway v12 双轨控制面与 App 双形态对接按 M2–M4 推进。已上线行为仍以[系统架构](../shared/architecture.md)、[公网平台协议](../shared/platform.md)、[业务协议](../shared/protocol.md)与[安全与权限模型](../shared/security.md)为准，待后续里程碑完成后按[文档维护约定](../documentation.md)合入正式规范。
 
 - **日期**：2026-11-28
 - **适用范围**：新增独立模块 `packages/bot-runtime`（规划为独立第四产品 `bot/vX.Y.Z`），以及 `packages/mobile-protocol`、`packages/gateway`、`apps/mobile`（含 Android 原生公网 WSS 通道增量）的对接；`packages/dsh-mobile-bridge` 保持零改动。
@@ -203,6 +203,7 @@ Gateway 继续作为唯一的公网账号与设备审核控制面，往下派生
 | `@mastra/libsql` | `1.32.0` | 稳定版（Apache-2.0）；peer 要求 `@mastra/core >= 1.86.0`，含 `@libsql/client` |
 | `zod` | `^4.2.0` | 满足 `@mastra/core` 与 `@mastra/mcp` 共同 peer 约束 |
 | `playwright-core` | `1.65.1` | 严格匹配本机共享工具链预装 Chromium Headless Shell rev 1255 |
+| `ws` | `^8.22.0` | 与根包对齐的 `/bot/v1` WebSocket 服务端传输（配 devDep `@types/ws@^8.18.0`，零新增构建脚本） |
 
 升级策略：精确锁死上述正式版（不用 `^` 跨 minor，不跟 `-alpha`）；待 `@mastra/core@1.87.0` 正式发布后整组评估升级并同步切换仓库外只读参考仓 tag（见[本机工具链](../shared/local-toolchain.md#仓库外参考源码只读)）。
 
@@ -442,6 +443,16 @@ M0 5 项门禁原型已在 `packages/bot-runtime`（Node `v24.22.3` + pnpm `11.7
    - `http.request` 同时传 `agent: false` 与 `createConnection` 时，Node.js 会创建默认匿名 `Agent` 并**忽略** `options.createConnection`；必须为每次代理请求构造一次性 `new http.Agent({ keepAlive: false })` 并覆写 `createConnection` 拨向已校验的字面 IP，同时对上游强制 `Connection: close`，防止复用连接跨越 DNS 重绑定窗口；
    - 在 `await` 异步 DNS 解析前必须同步调用 `req.pause()`，否则无 body 的 `GET` 请求会在等待期间丢失 `end` 事件导致上游挂死；停服时调用 `server.closeAllConnections()` 避免 keep-alive 拖住退出。
 4. **`@mastra/libsql@1.32.0` 依赖安全与 WAL 在线备份实测**：`@mastra/libsql@1.32.0` → `@libsql/client@0.18.0` → `libsql@0.5.29` 通过平台可选预编译原生包分发（macOS arm64 `@libsql/darwin-arm64` 约 7.5 MB；Debian 12 bookworm / GLIBC 2.36 arm64 容器内 `@libsql/linux-arm64-gnu` 正常加载，依赖总计约 129 MB），全部新增 162 个依赖**零 `preinstall/install/postinstall` 脚本**，根 `pnpm-workspace.yaml` 的 `allowBuilds` **无需任何修改**。`LibSQLStore` 默认启用 `WAL` 模式；在连接保持打开期间，`VACUUM INTO` 与 Node 24 内置 `node:sqlite` `backup()` API 均在 macOS 与 Linux arm64 容器内实测产出通过 `PRAGMA integrity_check = ok` 且可独立重新打开的完整一致快照。
+
+### 8.2 M1 核心闭环验证结论与实测实现事实（2026-11-28）
+
+M1 6 项核心交付已在 `packages/mobile-protocol` 与 `packages/bot-runtime` 落地并通过全仓门禁（Node `v24.22.3` + pnpm `11.7.0`：`mobile-protocol` 144 pass、`bot-runtime` 25 pass 含保留的 M0 回归与 `*/ee` 守卫、`bridge` 601 pass / 5 skipped、`gateway` 168 pass / 2 skipped、`app` 1082 pass / 1 skipped，全仓 typecheck 与 `pnpm docs:check` 零错误；额外完成本机 Ollama `ollama/qwen3:8b` OpenAI-compatible 实时流式冒烟通过）。同时沉淀以下实测实现事实，供 M2–M4 沿用：
+
+1. **Mastra `1.86.0` 工具审批恢复必须重传 `requestContext`**：实测与源码确认，`agent.approveToolCall` / `agent.declineToolCall` 执行恢复时使用的是**本次调用传入的新 `requestContext`**，不会自动沿用挂起前的上下文；`MastraEngine` 在每次审批恢复时显式重建并注入当前用户的 `scope`、`tools` 与 `model`。
+2. **`@mastra/mcp@2.11.0` 必须设置 `registerProcessHooks: false`**：`MCPClient` 默认向进程注册全局退出/信号监听（且调用 `disconnect()` 后不自动移除），多租户常驻服务与单测场景必须显式关闭，由 `MastraEngine.stop()` 统一断开连接。
+3. **流式审批 waiter 须先于 `yield confirm_request` 注册**：`sendTurnStream` 为异步生成器，在 `yield` 处暂停；若调用方在消费 `confirm_request` 当步同步调用 `respondConfirmation`，晚于 `yield` 注册的 waiter 会错过唤醒。`MastraEngine` 已在 `yield` 之前创建并登记审批 promise。
+4. **SQLite 事务内过期校验先提交再抛错**：`ledger.ts` 的 `consumeConfirmation` 在检测到 `now >= expiresAt` 时须在事务内更新 `status = 'expired'` 并提交，退出事务后再抛 `BotError("confirm/expired")`，避免抛错触发 `ROLLBACK` 导致过期记录仍残留为 `pending`。
+5. **本地 Ollama OpenAI-compatible 流式端点默认不回传 `usage`**：本机 `ollama/qwen3:8b` 实时冒烟（26.8s，200 条 delta，终态 `completed`）验证了自定义 OpenAI-compatible 端点接线，但流式 `finish` 块未包含 token 用量；若生产使用同类本地/自建端点并对 token 预算强计量，应显式启用 `stream_options.include_usage` 或配置本地字符估算兜底。
 
 ---
 

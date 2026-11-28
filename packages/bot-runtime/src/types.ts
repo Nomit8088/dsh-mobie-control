@@ -1,8 +1,14 @@
-/** Core version and M0/V1 scope types for @dsh-mobile/bot-runtime. */
+/** Core version and V1 scope types for @dsh-mobile/bot-runtime. */
+import {
+  botAgentId,
+  botMainThreadId,
+  botResourceId,
+  type BotCapabilityPack,
+} from "@dsh-mobile/protocol";
 
 export const BOT_RUNTIME_VERSION = "0.0.0" as const;
 
-export type BotCapabilityPack = "core" | "search" | "browser" | "media-openfilm";
+export { botAgentId, botMainThreadId, botResourceId, type BotCapabilityPack };
 
 export interface BotActorQuotas {
   readonly maxActiveSchedules: number;
@@ -10,6 +16,7 @@ export interface BotActorQuotas {
   readonly maxBrowserMinutesPerTurn: number;
   readonly maxDailyTurns: number;
   readonly maxDailyTokens: number;
+  readonly maxDailySearches?: number;
 }
 
 export interface BotActorScope {
@@ -22,12 +29,4 @@ export interface BotActorScope {
   readonly allowedModels: readonly string[];
   readonly capabilityPacks: readonly BotCapabilityPack[];
   readonly quotas: BotActorQuotas;
-}
-
-export function botResourceId(botId: string, accountId: string): string {
-  return `${botId}:${accountId}`;
-}
-
-export function botMainThreadId(botId: string, accountId: string): string {
-  return `main:${botId}:${accountId}`;
 }

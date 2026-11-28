@@ -1,0 +1,1079 @@
+import {
+  createHash,
+  createPrivateKey,
+  createPublicKey,
+  generateKeyPairSync,
+  randomBytes,
+  sign as cryptoSign,
+  verify as cryptoVerify,
+  type KeyObject,
+} from "node:crypto";
+import {
+  BOT_DEFAULT_LIMITS,
+  BOT_PROTOCOL_PATH,
+  BOT_PROTOCOL_VERSION,
+  BotError,
+  PLATFORM_CHALLENGE_LIFETIME_MS,
+  b64urlDecode,
+  b64urlEncode,
+  botAuthEpochsEqual,
+  botMainThreadId,
+  botSigningBytes,
+  checkPlatformTime,
+  computeBotBindingId,
+  computeBotOfferDigest,
+  parseBotHandshakeFrame,
+  verifyBotAppProof,
+  verifyBotNodeProof,
+  verifyBotSigned,
+  type BotAcceptedFrame,
+  type BotAccessRevokedReason,
+  type BotActiveTurnSnapshot,
+  type BotAuthEpoch,
+  type BotBinding,
+  type BotChallengeFrame,
+  type BotContextV1,
+  type BotDefinitionPolicyEntry,
+  type BotErrorCode,
+  type BotHandshakeChallenge,
+  type BotHandshakeRejectCode,
+  type BotHelloFrame,
+  type BotKeyset,
+  type BotLease,
+  type BotNodePolicySnapshot,
+  type BotOfferFrame,
+  type BotPurpose,
+  type BotRejectedFrame,
+  type BotSha256Hex,
+  type BotSigned,
+  type BotSubjectEpochEntry,
+  type BotUnsigned,
+  type BotVerify,
+  type PlatformTime,
+} from "@dsh-mobile/protocol";
+import { resolveBotQuotas, type BotDefinitionConfig, type BotRuntimeConfig } from "./config.ts";
+import type { BotLedger } from "./ledger.ts";
+import type { BotActorScope } from "./types.ts";
+
+// ---------------------------------------------------------------------------
+// Node.js Ed25519 / SHA-256 adapters for @dsh-mobile/protocol callbacks
+// ---------------------------------------------------------------------------
+
+const ED25519_SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
+
+export interface Ed25519KeyPair {
+  readonly publicKeyB64Url: string;
+  readonly fingerprint: string;
+  readonly privateKey: KeyObject;
+  readonly publicKey: KeyObject;
+}
+
+export const nodeSha256Hex: BotSha256Hex = (data: Uint8Array): string =>
+  createHash("sha256").update(data).digest("hex");
+
+export const nodeVerifyEd25519: BotVerify = (
+  rawPublicKey: Uint8Array,
+  message: Uint8Array,
+  signature: Uint8Array,
+): boolean => {
+  if (rawPublicKey.length !== 32 || signature.length !== 64) return false;
+  try {
+    const der = Buffer.concat([ED25519_SPKI_PREFIX, Buffer.from(rawPublicKey)]);
+    const key = createPublicKey({ key: der, format: "der", type: "spki" });
+    return cryptoVerify(null, Buffer.from(message), key, Buffer.from(signature));
+  } catch {
+    return false;
+  }
+};
+
+export function generateBotEd25519KeyPair(): Ed25519KeyPair {
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const spki = publicKey.export({ format: "der", type: "spki" });
+  const rawPub = spki.subarray(spki.length - 32);
+  const publicKeyB64Url = b64urlEncode(rawPub);
+  const fingerprint = nodeSha256Hex(rawPub);
+  return { publicKeyB64Url, fingerprint, privateKey, publicKey };
+}
+
+export function signBotEnvelope<P extends BotPurpose>(
+  unsigned: BotUnsigned<P> & { readonly purpose: P },
+  privateKey: KeyObject,
+): BotSigned<P> {
+  const bytes = botSigningBytes(unsigned);
+  const sig = cryptoSign(null, Buffer.from(bytes), privateKey);
+  return {
+    ...unsigned,
+    signature: b64urlEncode(sig),
+  } as unknown as BotSigned<P>;
+}
+
+// ---------------------------------------------------------------------------
+// Authenticated session descriptor & runtime fence result types
+// ---------------------------------------------------------------------------
+
+export interface BotAuthenticatedSession {
+  readonly nodeId: string;
+  readonly botId: string;
+  readonly accountId: string;
+  readonly registrationId: string;
+  readonly deviceId: string;
+  readonly loginSessionId: string;
+  readonly deviceKeyFingerprint: string;
+  readonly leaseId: string;
+  readonly bindingId: string;
+  readonly authEpoch: BotAuthEpoch;
+  readonly leaseExpiresAt: number;
+  readonly loginAbsoluteExpiresAt: number;
+  readonly scope: BotActorScope;
+  readonly context: BotContextV1;
+}
+
+export type BotRuntimeFenceResult =
+  | { readonly allowed: true; readonly policy: BotNodePolicySnapshot }
+  | {
+      readonly allowed: false;
+      readonly code: BotErrorCode;
+      readonly revokeReason: BotAccessRevokedReason;
+      readonly currentEpoch?: BotAuthEpoch;
+    };
+
+export type BotNodeHandshakeStep =
+  | { readonly ok: true; readonly state: "awaiting-hello"; readonly frame: BotChallengeFrame }
+  | {
+      readonly ok: true;
+      readonly state: "accepted";
+      readonly frame: BotAcceptedFrame;
+      readonly session: BotAuthenticatedSession;
+    }
+  | { readonly ok: false; readonly frame: BotRejectedFrame; readonly code: BotHandshakeRejectCode };
+
+export interface PolicyApplyDiff {
+  readonly policyRevision: number;
+  readonly revokedUserBots: ReadonlyArray<{ readonly botId: string; readonly accountId: string }>;
+  readonly revokedLoginSessions: readonly string[];
+}
+
+export interface BotAdmissionControllerOptions {
+  readonly config: BotRuntimeConfig;
+  readonly nodeKeyPair: Ed25519KeyPair;
+  readonly ledger: BotLedger;
+  readonly getTime: () => PlatformTime;
+  readonly getKeyset?: () => BotKeyset | null;
+  readonly getSignedPolicy?: () => BotSigned<"bot-policy"> | null;
+  readonly getActiveTurnSnapshot?: (botId: string, accountId: string) => BotActiveTurnSnapshot | null;
+}
+
+function rejectStep(code: BotHandshakeRejectCode, message?: string): BotNodeHandshakeStep {
+  return {
+    ok: false,
+    code,
+    frame: message ? { t: "bot/rejected", code, message } : { t: "bot/rejected", code },
+  };
+}
+
+/**
+ * Authoritative `/bot/v1` admission & runtime fence controller.
+ *
+ * Responsibilities:
+ * - Verifies Gateway-signed `BotNodePolicySnapshot` and caches verified policy
+ *   signature while synchronously re-checking clock monotonicity, snapshot TTL,
+ *   4-dimension `authEpoch`, `loginRevocations`, and grant/registration states
+ *   on every handshake step, streaming chunk, tool step, heartbeat, and schedule fire.
+ * - Fails closed (`authority/unavailable`) whenever the local signed policy is
+ *   missing, invalid, expired, or the node clock is untrusted / rolled back.
+ */
+export class BotAdmissionController {
+  readonly #config: BotRuntimeConfig;
+  readonly #botsById: ReadonlyMap<string, BotDefinitionConfig>;
+  readonly #nodeKeyPair: Ed25519KeyPair;
+  readonly #ledger: BotLedger;
+  readonly #getTime: () => PlatformTime;
+  readonly #getKeysetOverride?: () => BotKeyset | null;
+  readonly #getSignedPolicyOverride?: () => BotSigned<"bot-policy"> | null;
+  readonly #getActiveTurnSnapshot?: (botId: string, accountId: string) => BotActiveTurnSnapshot | null;
+
+  // Signature verification memoization for hot-path runtime chunk checks.
+  // Expiry, clock trust, and every policy field are ALWAYS checked live.
+  #verifiedPolicyCache: {
+    readonly rawSig: string;
+    readonly keysetVersion: number;
+    readonly kid: string;
+    readonly envelope: BotSigned<"bot-policy">;
+  } | null = null;
+
+  constructor(options: BotAdmissionControllerOptions) {
+    this.#config = options.config;
+    this.#botsById = new Map(options.config.bots.map(b => [b.botId, b]));
+    this.#nodeKeyPair = options.nodeKeyPair;
+    this.#ledger = options.ledger;
+    this.#getTime = options.getTime;
+    this.#getKeysetOverride = options.getKeyset;
+    this.#getSignedPolicyOverride = options.getSignedPolicy;
+    this.#getActiveTurnSnapshot = options.getActiveTurnSnapshot;
+  }
+
+  get nodeId(): string {
+    return this.#config.nodeId;
+  }
+
+  get platformId(): string {
+    return this.#config.platformId;
+  }
+
+  get platformOrigin(): string {
+    return this.#config.platformOrigin;
+  }
+
+  get nodeKeyPair(): Ed25519KeyPair {
+    return this.#nodeKeyPair;
+  }
+
+  get ledger(): BotLedger {
+    return this.#ledger;
+  }
+
+  getBotConfig(botId: string): BotDefinitionConfig | undefined {
+    return this.#botsById.get(botId);
+  }
+
+  /**
+   * Computes effective trusted time incorporating the monotonic high-water mark
+   * persisted in `ledger.sqlite`. Any clock rollback below `lastTrustedNow` fails closed.
+   */
+  getEffectiveTime(): PlatformTime {
+    const raw = this.#getTime();
+    const persistedHighWater = this.#ledger.getTrustedClockHighWater();
+    return {
+      now: raw.now,
+      lastTrustedNow: Math.max(raw.lastTrustedNow, persistedHighWater),
+      trusted: raw.trusted,
+    };
+  }
+
+  getKeyset(): BotKeyset | null {
+    return this.#getKeysetOverride ? this.#getKeysetOverride() : this.#ledger.getKeyset();
+  }
+
+  getSignedPolicyEnvelope(): BotSigned<"bot-policy"> | null {
+    return this.#getSignedPolicyOverride
+      ? this.#getSignedPolicyOverride()
+      : this.#ledger.getSignedPolicy();
+  }
+
+  /**
+   * Verifies a Gateway-signed `BotNodePolicySnapshot`, persists it into `ledger.sqlite`,
+   * and returns any newly revoked `(botId, accountId)` grants or `loginSessionId`s so
+   * callers can immediately abort in-flight streams and pause schedules.
+   */
+  applySignedPolicy(
+    signedPolicy: BotSigned<"bot-policy">,
+    options: { allowRevisionReset?: boolean } = {},
+  ): PolicyApplyDiff {
+    const time = this.getEffectiveTime();
+    const keyset = this.getKeyset();
+    if (!keyset) {
+      throw new BotError("authority/unavailable", "platform keyset not bootstrapped");
+    }
+
+    const prevPolicy = this.getSignedPolicyEnvelope()?.payload ?? null;
+    const verified = verifyBotSigned(signedPolicy, {
+      purpose: "bot-policy",
+      issuer: this.#config.platformId,
+      audience: { kind: "bot-node", nodeId: this.#config.nodeId },
+      keyset,
+      time,
+      verify: nodeVerifyEd25519,
+    });
+    if (!verified.ok) {
+      throw new BotError(verified.error, "signed policy snapshot verification failed");
+    }
+
+    const nextPolicy = verified.value.payload;
+    if (nextPolicy.nodeId !== this.#config.nodeId) {
+      throw new BotError("auth/invalid", "policy snapshot nodeId mismatch");
+    }
+
+    this.#ledger.saveSignedPolicy(verified.value, time.now, options);
+    this.#verifiedPolicyCache = {
+      rawSig: verified.value.signature,
+      keysetVersion: keyset.version,
+      kid: verified.value.kid,
+      envelope: verified.value,
+    };
+
+    const revokedUserBots: Array<{ botId: string; accountId: string }> = [];
+    const seen = new Set<string>();
+    const addRevoked = (botId: string, accountId: string) => {
+      const k = `${botId}\0${accountId}`;
+      if (!seen.has(k)) {
+        seen.add(k);
+        revokedUserBots.push({ botId, accountId });
+      }
+    };
+
+    for (const grant of nextPolicy.grants) {
+      if (grant.status !== "enabled") {
+        addRevoked(grant.botId, grant.accountId);
+      }
+    }
+    if (prevPolicy) {
+      for (const prevGrant of prevPolicy.grants) {
+        if (prevGrant.status === "enabled") {
+          const next = nextPolicy.grants.find(
+            g => g.botId === prevGrant.botId && g.accountId === prevGrant.accountId,
+          );
+          if (!next || next.status !== "enabled" || next.grantEpoch !== prevGrant.grantEpoch) {
+            addRevoked(prevGrant.botId, prevGrant.accountId);
+          }
+        }
+      }
+    }
+
+    // Account-level disable affects all grants for that account
+    for (const se of nextPolicy.subjectEpochs) {
+      if (se.accountStatus !== "active") {
+        addRevoked(se.botId, se.accountId);
+      }
+    }
+
+    this.#ledger.appendAudit({
+      at: time.now,
+      event: "policy.applied",
+      nodeId: this.#config.nodeId,
+      subject: `rev:${nextPolicy.policyRevision}`,
+      outcome: "ok",
+    });
+
+    return {
+      policyRevision: nextPolicy.policyRevision,
+      revokedUserBots,
+      revokedLoginSessions: nextPolicy.revokedLoginSessions.map(r => r.loginSessionId),
+    };
+  }
+
+  /**
+   * Loads and verifies the current signed policy snapshot (fail-closed if missing,
+   * expired, invalid signature, or untrusted/rolled-back clock).
+   */
+  loadFreshPolicy(
+    time: PlatformTime = this.getEffectiveTime(),
+  ):
+    | { readonly ok: true; readonly policy: BotNodePolicySnapshot }
+    | { readonly ok: false; readonly code: "authority/unavailable"; readonly reason: BotAccessRevokedReason } {
+    const clock = checkPlatformTime(time);
+    if (!clock.ok) {
+      return { ok: false, code: "authority/unavailable", reason: "time_untrusted" };
+    }
+    const keyset = this.getKeyset();
+    const signedPolicy = this.getSignedPolicyEnvelope();
+    if (!keyset || !signedPolicy) {
+      return { ok: false, code: "authority/unavailable", reason: "policy_expired" };
+    }
+
+    // Fast path: reuse verified signature only if identical snapshot & keyset version,
+    // while strictly re-checking every expiry boundary live.
+    if (
+      this.#verifiedPolicyCache &&
+      this.#verifiedPolicyCache.rawSig === signedPolicy.signature &&
+      this.#verifiedPolicyCache.keysetVersion === keyset.version &&
+      this.#verifiedPolicyCache.kid === signedPolicy.kid &&
+      this.#verifiedPolicyCache.envelope.payload.policyRevision === signedPolicy.payload.policyRevision
+    ) {
+      const key = keyset.keys.find(k => k.kid === signedPolicy.kid);
+      const p = signedPolicy.payload;
+      if (
+        key &&
+        time.now < keyset.expiresAt &&
+        time.now >= key.notBefore &&
+        time.now < key.expiresAt &&
+        time.now < p.expiresAt &&
+        p.nodeId === this.#config.nodeId
+      ) {
+        return { ok: true, policy: p };
+      }
+    }
+
+    const verified = verifyBotSigned(signedPolicy, {
+      purpose: "bot-policy",
+      issuer: this.#config.platformId,
+      audience: { kind: "bot-node", nodeId: this.#config.nodeId },
+      keyset,
+      time,
+      verify: nodeVerifyEd25519,
+    });
+    if (!verified.ok || verified.value.payload.nodeId !== this.#config.nodeId) {
+      return { ok: false, code: "authority/unavailable", reason: "policy_expired" };
+    }
+
+    this.#verifiedPolicyCache = {
+      rawSig: verified.value.signature,
+      keysetVersion: keyset.version,
+      kid: verified.value.kid,
+      envelope: verified.value,
+    };
+    return { ok: true, policy: verified.value.payload };
+  }
+
+  isPolicyFresh(): boolean {
+    return this.loadFreshPolicy().ok;
+  }
+
+  /**
+   * Account-level schedule access check (ADR-2):
+   * - Fails closed when policy is expired or clock is untrusted.
+   * - Denies when node/bot is disabled/revoked, BotGrant is revoked/disabled, or account is disabled.
+   * - Crucially: disabling/revoking a SINGLE phone registration does NOT block account-level schedules!
+   */
+  checkScheduleAccess(
+    botId: string,
+    accountId: string,
+  ): { readonly allowed: true; readonly policy: BotNodePolicySnapshot } | { readonly allowed: false; readonly reason: string } {
+    const fresh = this.loadFreshPolicy();
+    if (!fresh.ok) {
+      return { allowed: false, reason: fresh.reason };
+    }
+    const policy = fresh.policy;
+    if (policy.nodeStatus !== "enabled" || policy.nodeApproval !== "approved") {
+      return { allowed: false, reason: "node_disabled" };
+    }
+    const localBot = this.#botsById.get(botId);
+    const policyBot = policy.bots.find(b => b.botId === botId);
+    if (!localBot || (localBot.status ?? "enabled") !== "enabled" || !policyBot || policyBot.status !== "enabled") {
+      return { allowed: false, reason: "bot_disabled" };
+    }
+    const grant = policy.grants.find(g => g.botId === botId && g.accountId === accountId);
+    if (!grant || grant.status !== "enabled") {
+      return { allowed: false, reason: grant ? `grant_${grant.status}` : "grant_missing" };
+    }
+    const accountDisabled = policy.subjectEpochs.some(
+      se => se.accountId === accountId && se.accountStatus !== "active",
+    );
+    if (accountDisabled) {
+      return { allowed: false, reason: "account_disabled" };
+    }
+    return { allowed: true, policy };
+  }
+
+  /**
+   * Synchronous runtime access fence invoked on every streaming chunk, tool step,
+   * RPC call, and heartbeat.
+   */
+  checkRuntimeAccess(session: {
+    readonly nodeId: string;
+    readonly botId: string;
+    readonly accountId: string;
+    readonly registrationId: string;
+    readonly deviceId: string;
+    readonly loginSessionId: string;
+    readonly deviceKeyFingerprint: string;
+    readonly authEpoch: BotAuthEpoch;
+    readonly leaseExpiresAt: number;
+    readonly loginAbsoluteExpiresAt: number;
+  }): BotRuntimeFenceResult {
+    const time = this.getEffectiveTime();
+    const fresh = this.loadFreshPolicy(time);
+    if (!fresh.ok) {
+      return { allowed: false, code: "authority/unavailable", revokeReason: fresh.reason };
+    }
+    if (time.now >= session.leaseExpiresAt || time.now >= session.loginAbsoluteExpiresAt) {
+      return { allowed: false, code: "auth/expired", revokeReason: "lease_expired" };
+    }
+
+    const evalRes = this.evaluatePolicyForLease(fresh.policy, {
+      nodeId: session.nodeId,
+      botId: session.botId,
+      accountId: session.accountId,
+      registrationId: session.registrationId,
+      deviceId: session.deviceId,
+      loginSessionId: session.loginSessionId,
+      deviceKeyFingerprint: session.deviceKeyFingerprint,
+      authEpoch: session.authEpoch,
+      expiresAt: session.leaseExpiresAt,
+      loginAbsoluteExpiresAt: session.loginAbsoluteExpiresAt,
+    }, time);
+
+    if (!evalRes.ok) {
+      return {
+        allowed: false,
+        code: evalRes.code,
+        revokeReason: evalRes.revokeReason,
+        ...(evalRes.currentEpoch ? { currentEpoch: evalRes.currentEpoch } : {}),
+      };
+    }
+
+    return { allowed: true, policy: fresh.policy };
+  }
+
+  evaluatePolicyForLease(
+    policy: BotNodePolicySnapshot,
+    lease: Pick<
+      BotLease,
+      | "nodeId"
+      | "botId"
+      | "accountId"
+      | "registrationId"
+      | "deviceId"
+      | "loginSessionId"
+      | "deviceKeyFingerprint"
+      | "authEpoch"
+      | "expiresAt"
+      | "loginAbsoluteExpiresAt"
+    >,
+    time: PlatformTime,
+  ):
+    | {
+        readonly ok: true;
+        readonly subjectEpoch: BotSubjectEpochEntry;
+        readonly botPolicy: BotDefinitionPolicyEntry;
+        readonly localBot: BotDefinitionConfig;
+      }
+    | {
+        readonly ok: false;
+        readonly code: BotHandshakeRejectCode;
+        readonly revokeReason: BotAccessRevokedReason;
+        readonly currentEpoch?: BotAuthEpoch;
+      } {
+    if (time.now >= lease.expiresAt || time.now >= lease.loginAbsoluteExpiresAt) {
+      return { ok: false, code: "auth/expired", revokeReason: "lease_expired" };
+    }
+    if (policy.nodeStatus !== "enabled" || policy.nodeApproval !== "approved") {
+      return { ok: false, code: "permission/denied", revokeReason: "node_revoked" };
+    }
+    if (policy.nodeEpoch !== lease.authEpoch.node) {
+      return { ok: false, code: "permission/denied", revokeReason: "epoch_mismatch" };
+    }
+    if (
+      policy.revokedLoginSessions.some(
+        r => r.nodeId === policy.nodeId && r.loginSessionId === lease.loginSessionId,
+      )
+    ) {
+      return { ok: false, code: "permission/denied", revokeReason: "login_revoked" };
+    }
+
+    const localBot = this.#botsById.get(lease.botId);
+    const botPolicy = policy.bots.find(b => b.botId === lease.botId);
+    if (!localBot || (localBot.status ?? "enabled") !== "enabled" || !botPolicy || botPolicy.status !== "enabled") {
+      return { ok: false, code: "permission/denied", revokeReason: "grant_disabled" };
+    }
+
+    const grant = policy.grants.find(g => g.botId === lease.botId && g.accountId === lease.accountId);
+    if (!grant || grant.status !== "enabled") {
+      return {
+        ok: false,
+        code: "permission/denied",
+        revokeReason: grant?.status === "disabled" ? "grant_disabled" : "grant_revoked",
+      };
+    }
+    if (grant.grantEpoch !== lease.authEpoch.botGrant) {
+      return { ok: false, code: "permission/denied", revokeReason: "epoch_mismatch" };
+    }
+
+    const subjectEpoch = policy.subjectEpochs.find(
+      s =>
+        s.nodeId === lease.nodeId &&
+        s.botId === lease.botId &&
+        s.accountId === lease.accountId &&
+        s.registrationId === lease.registrationId &&
+        s.deviceId === lease.deviceId,
+    );
+    if (!subjectEpoch) {
+      return { ok: false, code: "permission/denied", revokeReason: "registration_revoked" };
+    }
+    if (subjectEpoch.accountStatus !== "active") {
+      return {
+        ok: false,
+        code: "permission/denied",
+        revokeReason: "account_disabled",
+        currentEpoch: subjectEpoch.authEpoch,
+      };
+    }
+    if (subjectEpoch.registrationStatus !== "enabled" || subjectEpoch.registrationApproval !== "approved") {
+      return {
+        ok: false,
+        code: "permission/denied",
+        revokeReason: "registration_revoked",
+        currentEpoch: subjectEpoch.authEpoch,
+      };
+    }
+    if (subjectEpoch.deviceKeyFingerprint !== lease.deviceKeyFingerprint) {
+      return { ok: false, code: "auth/invalid", revokeReason: "registration_revoked" };
+    }
+    if (!botAuthEpochsEqual(subjectEpoch.authEpoch, lease.authEpoch)) {
+      return {
+        ok: false,
+        code: "permission/denied",
+        revokeReason: "epoch_mismatch",
+        currentEpoch: subjectEpoch.authEpoch,
+      };
+    }
+    if (nodeSha256Hex(b64urlDecode(subjectEpoch.devicePublicKey)) !== subjectEpoch.deviceKeyFingerprint) {
+      return { ok: false, code: "auth/invalid", revokeReason: "registration_revoked" };
+    }
+
+    return { ok: true, subjectEpoch, botPolicy, localBot };
+  }
+
+  buildActorScope(
+    lease: BotLease,
+    localBot: BotDefinitionConfig,
+    botPolicy: BotDefinitionPolicyEntry,
+  ): BotActorScope {
+    // Effective allowedModels is the intersection of local node config and Gateway policy
+    const allowedModels = localBot.allowedModels.filter(m => botPolicy.allowedModels.includes(m));
+    const effectiveModels = allowedModels.length > 0 ? allowedModels : [...localBot.allowedModels];
+    const capabilityPacks = botPolicy.capabilityPacks
+      ? localBot.capabilityPacks.filter(p => botPolicy.capabilityPacks!.includes(p))
+      : [...localBot.capabilityPacks];
+
+    return {
+      nodeId: this.#config.nodeId,
+      botId: lease.botId,
+      accountId: lease.accountId,
+      threadId: botMainThreadId(lease.botId, lease.accountId),
+      botGrantEpoch: lease.authEpoch.botGrant,
+      allowedModels: effectiveModels,
+      capabilityPacks: capabilityPacks.includes("core") ? capabilityPacks : ["core", ...capabilityPacks],
+      quotas: resolveBotQuotas(this.#config, localBot),
+    };
+  }
+
+  getActiveTurnSnapshot(botId: string, accountId: string): BotActiveTurnSnapshot | null {
+    return this.#getActiveTurnSnapshot ? this.#getActiveTurnSnapshot(botId, accountId) : null;
+  }
+
+  createHandshakeSession(): BotNodeHandshakeSession {
+    return new BotNodeHandshakeSession(this);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Node-side 4-step `/bot/v1` handshake session
+// ---------------------------------------------------------------------------
+
+export class BotNodeHandshakeSession {
+  readonly #controller: BotAdmissionController;
+  #stage: "offer" | "hello" | "done" | "failed" = "offer";
+  #expectedAppChallenge: BotHandshakeChallenge | null = null;
+  #verifiedLease: BotLease | null = null;
+  #offerBinding: BotBinding | null = null;
+  #negotiatedCaps: readonly string[] = [];
+
+  constructor(controller: BotAdmissionController) {
+    this.#controller = controller;
+  }
+
+  handleOffer(rawFrame: unknown): BotNodeHandshakeStep {
+    if (this.#stage !== "offer") {
+      this.#stage = "failed";
+      return rejectStep("auth/invalid");
+    }
+
+    const parsed = parseBotHandshakeFrame(rawFrame);
+    if (!parsed || parsed.t !== "bot/offer") {
+      this.#stage = "failed";
+      const maybeSchema =
+        rawFrame && typeof rawFrame === "object" && "schemaVersion" in rawFrame
+          ? (rawFrame as { schemaVersion?: unknown }).schemaVersion
+          : undefined;
+      return rejectStep(maybeSchema !== undefined && maybeSchema !== 1 ? "protocol/incompatible" : "auth/invalid");
+    }
+    const offer: BotOfferFrame = parsed;
+
+    const time = this.#controller.getEffectiveTime();
+    const keyset = this.#controller.getKeyset();
+    if (!keyset) {
+      this.#stage = "failed";
+      return rejectStep("authority/unavailable");
+    }
+
+    // 1. Offline verification of Gateway-signed BotLease
+    const leaseRes = verifyBotSigned(offer.lease, {
+      purpose: "bot-lease",
+      issuer: this.#controller.platformId,
+      audience: { kind: "bot-node", nodeId: this.#controller.nodeId },
+      keyset,
+      time,
+      verify: nodeVerifyEd25519,
+    });
+    if (!leaseRes.ok) {
+      this.#stage = "failed";
+      this.#controller.ledger.appendAudit({
+        at: time.now,
+        event: "handshake.offer",
+        nodeId: this.#controller.nodeId,
+        botId: offer.binding.botId,
+        accountId: offer.binding.accountId,
+        subject: offer.binding.deviceId,
+        outcome: `rejected:${leaseRes.error}`,
+      });
+      return rejectStep(leaseRes.error);
+    }
+    const lease = leaseRes.value.payload;
+
+    // 2. Verify binding identity consistency with verified lease & node
+    const expectedBindingId = computeBotBindingId(
+      {
+        platformId: this.#controller.platformId,
+        platformOrigin: this.#controller.platformOrigin,
+        nodeId: lease.nodeId,
+        botId: lease.botId,
+        accountId: lease.accountId,
+        registrationId: lease.registrationId,
+        deviceId: lease.deviceId,
+        deviceKeyFingerprint: lease.deviceKeyFingerprint,
+      },
+      nodeSha256Hex,
+    );
+    if (
+      offer.binding.platformId !== this.#controller.platformId ||
+      offer.binding.platformOrigin !== this.#controller.platformOrigin ||
+      offer.binding.nodeId !== this.#controller.nodeId ||
+      offer.binding.botId !== lease.botId ||
+      offer.binding.accountId !== lease.accountId ||
+      offer.binding.registrationId !== lease.registrationId ||
+      offer.binding.deviceId !== lease.deviceId ||
+      offer.binding.deviceKeyFingerprint !== lease.deviceKeyFingerprint ||
+      offer.binding.leaseId !== lease.leaseId ||
+      offer.binding.bindingId !== expectedBindingId
+    ) {
+      this.#stage = "failed";
+      return rejectStep("auth/invalid");
+    }
+
+    // 3. Load and verify fresh local signed policy snapshot (fail-closed)
+    const policyRes = this.#controller.loadFreshPolicy(time);
+    if (!policyRes.ok) {
+      this.#stage = "failed";
+      return rejectStep(policyRes.code);
+    }
+
+    const admission = this.#controller.evaluatePolicyForLease(policyRes.policy, lease, time);
+    if (!admission.ok) {
+      this.#stage = "failed";
+      this.#controller.ledger.appendAudit({
+        at: time.now,
+        event: "handshake.offer",
+        nodeId: this.#controller.nodeId,
+        botId: lease.botId,
+        accountId: lease.accountId,
+        subject: lease.deviceId,
+        outcome: `rejected:${admission.revokeReason}`,
+      });
+      return rejectStep(admission.code);
+    }
+
+    // 4. Construct bound challenges (node -> device, then app -> node) & sign node-proof
+    const offerDigest = computeBotOfferDigest(offer, nodeSha256Hex);
+    const challengeId = `ch_${b64urlEncode(randomBytes(16))}`;
+    const nonce = b64urlEncode(randomBytes(32));
+    const baseChallenge = {
+      schemaVersion: 1 as const,
+      challengeId,
+      nonce,
+      purpose: "bot-handshake" as const,
+      issuer: this.#controller.nodeId,
+      subject: {
+        nodeId: lease.nodeId,
+        botId: lease.botId,
+        accountId: lease.accountId,
+        registrationId: lease.registrationId,
+        deviceId: lease.deviceId,
+      },
+      origin: this.#controller.platformOrigin,
+      path: BOT_PROTOCOL_PATH,
+      offerDigest,
+      connectionNonce: offer.connectionNonce,
+      loginSessionId: lease.loginSessionId,
+      leaseId: lease.leaseId,
+      bindingId: offer.binding.bindingId,
+      issuedAt: time.now,
+      expiresAt: time.now + PLATFORM_CHALLENGE_LIFETIME_MS,
+    };
+
+    const nodeChallenge: BotHandshakeChallenge = {
+      ...baseChallenge,
+      audience: { kind: "device", deviceId: lease.deviceId },
+    };
+    const appChallenge: BotHandshakeChallenge = {
+      ...baseChallenge,
+      audience: { kind: "bot-node", nodeId: this.#controller.nodeId },
+    };
+
+    const nodeProof = signBotEnvelope(
+      {
+        schemaVersion: 1,
+        purpose: "node-proof",
+        issuer: this.#controller.nodeId,
+        audience: { kind: "device", deviceId: lease.deviceId },
+        kid: this.#controller.nodeKeyPair.fingerprint,
+        payload: {
+          schemaVersion: 1,
+          challenge: nodeChallenge,
+          keyFingerprint: this.#controller.nodeKeyPair.fingerprint,
+        },
+      },
+      this.#controller.nodeKeyPair.privateKey,
+    );
+
+    this.#expectedAppChallenge = appChallenge;
+    this.#verifiedLease = lease;
+    this.#offerBinding = offer.binding;
+    this.#negotiatedCaps = [...offer.caps];
+    this.#stage = "hello";
+
+    return {
+      ok: true,
+      state: "awaiting-hello",
+      frame: { t: "bot/challenge", proof: nodeProof },
+    };
+  }
+
+  handleHello(rawFrame: unknown): BotNodeHandshakeStep {
+    const parsed = parseBotHandshakeFrame(rawFrame);
+    if (!parsed || parsed.t !== "bot/hello") {
+      this.#stage = "failed";
+      return rejectStep("auth/invalid");
+    }
+    const hello: BotHelloFrame = parsed;
+
+    // Distinguish explicit replay of an already-consumed challenge even out of order / on fresh session
+    if (this.#controller.ledger.hasConsumedChallenge(hello.proof.payload.challenge.challengeId)) {
+      this.#stage = "failed";
+      return rejectStep("auth/replay");
+    }
+
+    if (
+      this.#stage !== "hello" ||
+      !this.#expectedAppChallenge ||
+      !this.#verifiedLease ||
+      !this.#offerBinding
+    ) {
+      this.#stage = "failed";
+      return rejectStep("auth/invalid");
+    }
+
+    const challenge = this.#expectedAppChallenge;
+    const lease = this.#verifiedLease;
+    const binding = this.#offerBinding;
+    const time = this.#controller.getEffectiveTime();
+
+    const policyRes = this.#controller.loadFreshPolicy(time);
+    if (!policyRes.ok) {
+      this.#stage = "failed";
+      return rejectStep(policyRes.code);
+    }
+
+    const admission = this.#controller.evaluatePolicyForLease(policyRes.policy, lease, time);
+    if (!admission.ok) {
+      this.#stage = "failed";
+      this.#controller.ledger.appendAudit({
+        at: time.now,
+        event: "handshake.hello",
+        nodeId: this.#controller.nodeId,
+        botId: lease.botId,
+        accountId: lease.accountId,
+        subject: lease.deviceId,
+        outcome: `rejected:${admission.revokeReason}`,
+      });
+      return rejectStep(admission.code);
+    }
+
+    const appVerified = verifyBotAppProof(hello.proof, {
+      expectedChallenge: challenge,
+      devicePublicKey: admission.subjectEpoch.devicePublicKey,
+      deviceKeyFingerprint: admission.subjectEpoch.deviceKeyFingerprint,
+      isChallengeConsumed: id => this.#controller.ledger.hasConsumedChallenge(id),
+      time,
+      verify: nodeVerifyEd25519,
+      sha256Hex: nodeSha256Hex,
+    });
+    if (!appVerified.ok) {
+      this.#stage = "failed";
+      this.#controller.ledger.appendAudit({
+        at: time.now,
+        event: "handshake.hello",
+        nodeId: this.#controller.nodeId,
+        botId: lease.botId,
+        accountId: lease.accountId,
+        subject: lease.deviceId,
+        outcome: `rejected:${appVerified.error}`,
+      });
+      return rejectStep(appVerified.error);
+    }
+
+    // Consume challenge single-use atomically in ledger.sqlite
+    const consumed = this.#controller.ledger.consumeChallenge(
+      challenge.challengeId,
+      challenge.expiresAt,
+      time.now,
+    );
+    if (!consumed) {
+      this.#stage = "failed";
+      return rejectStep("auth/replay");
+    }
+
+    this.#stage = "done";
+    const scope = this.#controller.buildActorScope(lease, admission.localBot, admission.botPolicy);
+    const selectedModel = this.#controller.ledger.getUserModel(
+      lease.botId,
+      lease.accountId,
+      scope.allowedModels,
+    );
+    const pendingConfirmations = this.#controller.ledger.listPendingConfirmations(
+      lease.botId,
+      lease.accountId,
+      time.now,
+    );
+    const activeTurn = this.#controller.getActiveTurnSnapshot(lease.botId, lease.accountId);
+
+    const context: BotContextV1 = {
+      schemaVersion: 1,
+      protocolVersion: BOT_PROTOCOL_VERSION,
+      nodeId: this.#controller.nodeId,
+      botId: lease.botId,
+      accountId: lease.accountId,
+      registrationId: lease.registrationId,
+      deviceId: lease.deviceId,
+      leaseId: lease.leaseId,
+      bindingId: binding.bindingId,
+      threadId: scope.threadId,
+      negotiatedCaps: this.#negotiatedCaps,
+      limits: {
+        maxFrameBytes: BOT_DEFAULT_LIMITS.maxFrameBytes,
+        maxAttachmentBytes: BOT_DEFAULT_LIMITS.maxAttachmentBytes,
+        maxAttachmentChunkBytes: BOT_DEFAULT_LIMITS.maxAttachmentChunkBytes,
+        maxDeliverableChunkBytes: BOT_DEFAULT_LIMITS.maxDeliverableChunkBytes,
+        confirmationTtlMs: BOT_DEFAULT_LIMITS.confirmationTtlMs,
+      },
+      authEpoch: lease.authEpoch,
+      policyRevision: policyRes.policy.policyRevision,
+      leaseExpiresAt: lease.expiresAt,
+      policyExpiresAt: policyRes.policy.expiresAt,
+      selectedModel,
+      modelCatalog: [...scope.allowedModels],
+      capabilityPacks: [...scope.capabilityPacks],
+      activeTurn,
+      pendingConfirmations,
+    };
+
+    const session: BotAuthenticatedSession = {
+      nodeId: this.#controller.nodeId,
+      botId: lease.botId,
+      accountId: lease.accountId,
+      registrationId: lease.registrationId,
+      deviceId: lease.deviceId,
+      loginSessionId: lease.loginSessionId,
+      deviceKeyFingerprint: lease.deviceKeyFingerprint,
+      leaseId: lease.leaseId,
+      bindingId: binding.bindingId,
+      authEpoch: lease.authEpoch,
+      leaseExpiresAt: lease.expiresAt,
+      loginAbsoluteExpiresAt: lease.loginAbsoluteExpiresAt,
+      scope,
+      context,
+    };
+
+    this.#controller.ledger.appendAudit({
+      at: time.now,
+      event: "handshake.accepted",
+      nodeId: this.#controller.nodeId,
+      botId: lease.botId,
+      accountId: lease.accountId,
+      subject: lease.deviceId,
+      outcome: "ok",
+    });
+
+    return {
+      ok: true,
+      state: "accepted",
+      session,
+      frame: { t: "bot/accepted", context },
+    };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// App-side handshake client (built on @dsh-mobile/protocol verifyBotNodeProof)
+// ---------------------------------------------------------------------------
+
+export type BotAppHandshakeResult =
+  | { readonly ok: true; readonly hello: BotHelloFrame }
+  | { readonly ok: false; readonly code: BotHandshakeRejectCode };
+
+export class BotAppHandshakeClient {
+  readonly #binding: BotBinding;
+  readonly #lease: BotSigned<"bot-lease">;
+  readonly #deviceKeyPair: Ed25519KeyPair;
+  readonly #getTime: () => PlatformTime;
+  #offer: BotOfferFrame | null = null;
+
+  constructor(deps: {
+    binding: BotBinding;
+    lease: BotSigned<"bot-lease">;
+    deviceKeyPair: Ed25519KeyPair;
+    time: () => PlatformTime;
+  }) {
+    this.#binding = deps.binding;
+    this.#lease = deps.lease;
+    this.#deviceKeyPair = deps.deviceKeyPair;
+    this.#getTime = deps.time;
+  }
+
+  createOffer(caps: readonly string[] = ["bot/v1/core"]): BotOfferFrame {
+    const offer: BotOfferFrame = {
+      t: "bot/offer",
+      schemaVersion: 1,
+      caps: [...caps],
+      binding: this.#binding,
+      connectionNonce: b64urlEncode(randomBytes(32)),
+      lease: this.#lease,
+    };
+    this.#offer = offer;
+    return offer;
+  }
+
+  respondToChallenge(rawFrame: unknown): BotAppHandshakeResult {
+    if (!this.#offer) return { ok: false, code: "auth/invalid" };
+    const parsed = parseBotHandshakeFrame(rawFrame);
+    if (!parsed || parsed.t !== "bot/challenge") {
+      return { ok: false, code: "auth/invalid" };
+    }
+
+    const verified = verifyBotNodeProof(parsed.proof, {
+      binding: this.#binding,
+      offer: this.#offer,
+      time: this.#getTime(),
+      verify: nodeVerifyEd25519,
+      sha256Hex: nodeSha256Hex,
+    });
+    if (!verified.ok) {
+      return { ok: false, code: verified.error };
+    }
+
+    const ch = verified.value.payload.challenge;
+    const appChallenge: BotHandshakeChallenge = {
+      ...ch,
+      audience: { kind: "bot-node", nodeId: this.#binding.nodeId },
+    };
+
+    const appProof = signBotEnvelope(
+      {
+        schemaVersion: 1,
+        purpose: "app-proof",
+        issuer: this.#binding.deviceId,
+        audience: { kind: "bot-node", nodeId: this.#binding.nodeId },
+        kid: this.#deviceKeyPair.fingerprint,
+        payload: {
+          schemaVersion: 1,
+          challenge: appChallenge,
+          keyFingerprint: this.#deviceKeyPair.fingerprint,
+        },
+      },
+      this.#deviceKeyPair.privateKey,
+    );
+
+    return { ok: true, hello: { t: "bot/hello", proof: appProof } };
+  }
+}
+
+export { createPrivateKey };

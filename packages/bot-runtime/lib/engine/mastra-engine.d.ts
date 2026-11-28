@@ -1,0 +1,93 @@
+import { Mastra } from "@mastra/core";
+import { Memory } from "@mastra/memory";
+import { type BotActiveTurnSnapshot, type BotHistoryPage, type BotSchedule } from "@dsh-mobile/protocol";
+import { type BotAdmissionController } from "../admission.ts";
+import { type BotToolMap } from "../capabilities/registry.ts";
+import type { BotSandboxFs } from "../capabilities/sandbox-fs.ts";
+import { type BotSearchCapabilityOptions } from "../capabilities/search.ts";
+import { type BotRuntimeConfig } from "../config.ts";
+import { type BotLedger, type SchedulePrepareDecisionEvent } from "../ledger.ts";
+import type { BotActorScope } from "../types.ts";
+import type { BotEngine, BotRespondConfirmationInput, BotScheduleInput, BotSchedulePatch, BotSendTurnInput, BotStreamEvent } from "./types.ts";
+export type BotModelResolver = (modelId: string, context: {
+    readonly botId: string;
+    readonly accountId?: string;
+}) => unknown;
+export interface MastraEngineOptions {
+    readonly config: BotRuntimeConfig;
+    readonly ledger: BotLedger;
+    readonly sandbox: BotSandboxFs;
+    readonly admission?: BotAdmissionController;
+    readonly mastraDbPath?: string;
+    readonly modelResolver?: BotModelResolver;
+    readonly searchByBot?: Readonly<Record<string, BotSearchCapabilityOptions>>;
+    readonly defaultSearch?: BotSearchCapabilityOptions;
+    readonly browserToolsProvider?: (scope: BotActorScope) => BotToolMap;
+    readonly extraToolsProvider?: (scope: BotActorScope) => BotToolMap;
+    readonly schedulerTickIntervalMs?: number;
+    readonly confirmationTtlMs?: number;
+    readonly maxSteps?: number;
+    readonly now?: () => number;
+    readonly onSchedulePrepareDecision?: (event: SchedulePrepareDecisionEvent) => void;
+    readonly onScheduleFinish?: (event: {
+        scheduleId: string;
+        outcome: string;
+        runId?: string;
+    }) => void;
+    readonly onScheduleError?: (event: {
+        scheduleId: string;
+        phase: string;
+        message: string;
+    }) => void;
+}
+/**
+ * Mastra 1.86.0 implementation of `BotEngine` (Apache-2.0 non-EE subpaths only).
+ *
+ * Key invariants enforced:
+ * - Physical DB split: Mastra `mastra.sqlite` vs authoritative `ledger.sqlite`.
+ * - Every Bot maps to `agentId = "bot:${botId}"`; every `(botId, accountId)` gets
+ *   deterministic `resourceId = "${botId}:${accountId}"` and `threadId = "main:${botId}:${accountId}"`.
+ * - Every user turn is wrapped via `asUserTurn(...)`.
+ * - Every threaded schedule ensures the target main thread exists first (preventing
+ *   Mastra `AgentScheduleWorker` `selfClean` deleting the schedule on `thread-missing`).
+ * - Threadless schedules are strictly prohibited.
+ * - `schedules.prepare` always re-checks `ledger.sqlite` + fresh admission policy,
+ *   pins `{ threadId, resourceId }`, and returns `null` + async pause compensation on denial.
+ */
+export declare class MastraEngine implements BotEngine {
+    #private;
+    constructor(options: MastraEngineOptions);
+    get mastra(): Mastra;
+    get memory(): Memory;
+    getActiveTurnSnapshot(botId: string, accountId: string): BotActiveTurnSnapshot | null;
+    private getBotConfigOrThrow;
+    private getAgentOrThrow;
+    private resolveModelConfig;
+    /**
+     * Idempotently ensures the deterministic user main thread exists in Mastra Memory.
+     * Required before creating any threaded schedule to prevent Mastra 1.86.0
+     * `AgentScheduleWorker` `selfClean` from deleting the schedule on `thread-missing`.
+     */
+    ensureMainThread(botId: string, accountId: string): Promise<{
+        threadId: string;
+        resourceId: string;
+    }>;
+    start(): Promise<void>;
+    stop(): Promise<void>;
+    private makeScheduleOps;
+    private assembleTurnTools;
+    private resolveTurnModel;
+    sendTurnStream(input: BotSendTurnInput): AsyncIterable<BotStreamEvent>;
+    private waitForConfirmation;
+    cancelTurn(scope: BotActorScope, turnId: string, reason?: string): Promise<void>;
+    respondConfirmation(input: BotRespondConfirmationInput): Promise<void>;
+    listHistory(scope: BotActorScope, cursor?: string, limit?: number): Promise<BotHistoryPage>;
+    private toBotSchedule;
+    listSchedules(scope: BotActorScope): Promise<readonly BotSchedule[]>;
+    createSchedule(scope: BotActorScope, spec: BotScheduleInput): Promise<BotSchedule>;
+    updateSchedule(scope: BotActorScope, scheduleId: string, patch: BotSchedulePatch): Promise<BotSchedule>;
+    pauseSchedule(scope: BotActorScope, scheduleId: string): Promise<void>;
+    deleteSchedule(scope: BotActorScope, scheduleId: string): Promise<void>;
+    suspendAllForUser(botId: string, accountId: string): Promise<void>;
+    purgeUserData(botId: string, accountId: string): Promise<void>;
+}
