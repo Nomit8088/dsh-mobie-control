@@ -71,6 +71,8 @@ interface StoredArtifactMeta {
   readonly bytes: number;
   readonly sha256: string;
   readonly createdAt: number;
+  /** Optional confined sandbox relative path (e.g. `downloads/<id>_<safeName>`). Defaults to `deliverables/<id>.bin`. */
+  readonly relPath?: string;
 }
 
 function isContained(rootReal: string, candidate: string): boolean {
@@ -84,8 +86,14 @@ function assertSafeScopeId(value: string, label: string): void {
   }
 }
 
-function sanitizeFileName(raw: string): string {
-  const base = basename(raw).replace(/[\u0000-\u001f\u007f/\\]/g, "_").trim();
+export function sanitizeFileName(raw: string): string {
+  // Normalize Windows & POSIX path separators before taking basename so `..\..\evil.txt`
+  // or `../evil.txt` can never smuggle directory components into sandbox filenames.
+  const normalized = String(raw ?? "").replaceAll("\\", "/");
+  const base = basename(normalized)
+    .replace(/[\u0000-\u001f\u007f/\\]/g, "_")
+    .replace(/^\.+/, "")
+    .trim();
   if (!base || base === "." || base === "..") {
     throw new BotError("protocol/args-invalid", "invalid fileName");
   }
@@ -338,7 +346,10 @@ export class BotSandboxFs {
   }
 
   /**
-   * Computes total regular-file bytes inside a user's sandbox without following any symlinks.
+   * Computes total regular-file bytes inside a user's artifact sandbox directories
+   * (`staging`, `attachments`, `deliverables`, `downloads`) without following any symlinks.
+   * Excludes Chromium's `browser-profile/` cache directory so browser metadata does not
+   * skew attachment/download storage quotas (while `purgeUserData` still wipes everything).
    */
   async getUserUsageBytes(scope: BotSandboxScope): Promise<number> {
     const userRoot = await this.ensureUserRoot(scope);
@@ -359,8 +370,35 @@ export class BotSandboxFs {
       }
     };
 
-    await walk(userRoot);
+    for (const sub of ["staging", "attachments", "deliverables", "downloads"] as const) {
+      const subDir = join(userRoot, sub);
+      const st = await lstat(subDir).catch(() => null);
+      if (st && !st.isSymbolicLink() && st.isDirectory()) {
+        await walk(subDir);
+      }
+    }
     return total;
+  }
+
+  /**
+   * Confines and creates (if missing) a direct subdirectory under the user's sandbox root,
+   * validating via `resolveConfinedSandboxPath` to reject any symlink or traversal escape.
+   */
+  async ensureConfinedSubdir(scope: BotSandboxScope, relDir: string): Promise<string> {
+    const userRoot = await this.ensureUserRoot(scope);
+    const resolved = await resolveConfinedSandboxPath(userRoot, relDir, { allowMissingLeaf: true });
+    if (resolved.stats) {
+      if (resolved.stats.isSymbolicLink() || !resolved.stats.isDirectory()) {
+        throw new BotError("deliverable/forbidden", `sandbox subdirectory "${relDir}" is not a real directory`);
+      }
+      return resolved.absPath;
+    }
+    await mkdir(resolved.absPath, { mode: 0o700 });
+    const confirmed = await resolveConfinedSandboxPath(userRoot, relDir);
+    if (!confirmed.stats || confirmed.stats.isSymbolicLink() || !confirmed.stats.isDirectory()) {
+      throw new BotError("deliverable/forbidden", `failed to verify sandbox subdirectory "${relDir}"`);
+    }
+    return confirmed.absPath;
   }
 
   /**
@@ -677,6 +715,121 @@ export class BotSandboxFs {
     };
   }
 
+  /**
+   * Writes a controlled browser download directly into `bots/<botId>/users/<accountId>/downloads/`
+   * with strict filename sanitization, MIME whitelist, single-file size cap, and sandbox total
+   * quota enforcement, and registers deliverable metadata for authenticated `bot/deliverable/read`.
+   */
+  async registerDownloadDeliverable(
+    scope: BotSandboxScope,
+    input: {
+      fileName: string;
+      mimeType: string;
+      data: Uint8Array | Buffer;
+      maxBytes?: number;
+      allowedMimeTypes?: readonly string[];
+      now?: number;
+    },
+  ): Promise<{ summary: BotDeliverableSummary; savedRelPath: string }> {
+    const now = input.now ?? Date.now();
+    const normalizedMime = input.mimeType.split(";", 1)[0]!.trim().toLowerCase();
+    const allowedMimes = input.allowedMimeTypes ?? this.#limits.allowedMimeTypes;
+    if (!allowedMimes.includes(normalizedMime)) {
+      throw new BotError(
+        "attachment/mime-not-allowed",
+        `download MIME type "${normalizedMime || "unknown"}" is not allowed`,
+      );
+    }
+
+    const buf = Buffer.from(input.data);
+    const maxFileBytes = Math.min(input.maxBytes ?? this.#limits.maxAttachmentBytes, this.#limits.maxAttachmentBytes);
+    if (buf.length > maxFileBytes) {
+      throw new BotError("attachment/too-large", `download exceeds ${maxFileBytes} byte limit`, {
+        bytes: buf.length,
+        limitBytes: maxFileBytes,
+      });
+    }
+
+    const fileName = sanitizeFileName(input.fileName);
+    const userRoot = await this.ensureUserRoot(scope);
+    const usedBytes = await this.getUserUsageBytes(scope);
+    if (usedBytes + buf.length > this.#limits.maxUserSandboxBytes) {
+      throw new BotError("attachment/quota-exceeded", "user sandbox storage quota exceeded", {
+        usedBytes,
+        requestedBytes: buf.length,
+        limitBytes: this.#limits.maxUserSandboxBytes,
+      });
+    }
+
+    const deliverableId = `dlv_${randomBytes(12).toString("base64url")}`;
+    const sha256 = createHash("sha256").update(buf).digest("hex");
+    const safeStoredFile = `${deliverableId}_${fileName}`.slice(0, 220);
+    const savedRelPath = `downloads/${safeStoredFile}`;
+
+    const dlTarget = await resolveConfinedSandboxPath(userRoot, savedRelPath, {
+      allowMissingLeaf: true,
+    });
+    const metaTarget = await resolveConfinedSandboxPath(userRoot, `deliverables/${deliverableId}.meta.json`, {
+      allowMissingLeaf: true,
+    });
+
+    const meta: StoredArtifactMeta = {
+      id: deliverableId,
+      botId: scope.botId,
+      accountId: scope.accountId,
+      fileName,
+      mimeType: normalizedMime,
+      bytes: buf.length,
+      sha256,
+      createdAt: now,
+      relPath: savedRelPath,
+    };
+
+    await writeConfinedExclusive(dlTarget.absPath, buf);
+    await writeConfinedExclusive(metaTarget.absPath, JSON.stringify(meta));
+
+    return {
+      summary: {
+        deliverableId,
+        fileName,
+        mimeType: normalizedMime,
+        bytes: buf.length,
+        sha256,
+        createdAt: now,
+      },
+      savedRelPath,
+    };
+  }
+
+  async getDeliverableSummary(
+    scope: BotSandboxScope,
+    deliverableId: string,
+  ): Promise<BotDeliverableSummary | null> {
+    if (!SAFE_ARTIFACT_ID_RE.test(deliverableId)) {
+      return null;
+    }
+    const userRoot = await this.ensureUserRoot(scope);
+    let metaResolved: { absPath: string; stats: Awaited<ReturnType<typeof lstat>> | null };
+    try {
+      metaResolved = await resolveConfinedSandboxPath(userRoot, `deliverables/${deliverableId}.meta.json`);
+    } catch {
+      return null;
+    }
+    const { slice: metaBytes } = await readConfinedFileSlice(metaResolved.absPath, 0, 64 * 1024, 64 * 1024);
+    const meta = JSON.parse(metaBytes.toString("utf8")) as StoredArtifactMeta;
+    if (meta.botId !== scope.botId || meta.accountId !== scope.accountId) {
+      throw new BotError("deliverable/forbidden");
+    }
+    return {
+      deliverableId: meta.id,
+      fileName: meta.fileName,
+      mimeType: meta.mimeType,
+      bytes: meta.bytes,
+      sha256: meta.sha256,
+      createdAt: meta.createdAt,
+    };
+  }
+
   async readDeliverableChunk(
     scope: BotSandboxScope,
     args: BotDeliverableReadArgs,
@@ -695,7 +848,8 @@ export class BotSandboxFs {
       throw new BotError("deliverable/forbidden");
     }
 
-    const binResolved = await resolveConfinedSandboxPath(userRoot, `deliverables/${args.deliverableId}.bin`);
+    const targetRelPath = meta.relPath ?? `deliverables/${args.deliverableId}.bin`;
+    const binResolved = await resolveConfinedSandboxPath(userRoot, targetRelPath);
     const offset = args.offset ?? 0;
     const reqLen = args.length ?? this.#limits.maxDeliverableChunkBytes;
     if (reqLen <= 0 || reqLen > this.#limits.maxDeliverableChunkBytes) {

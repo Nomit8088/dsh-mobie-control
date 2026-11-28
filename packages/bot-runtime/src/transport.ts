@@ -398,6 +398,17 @@ export class BotWssServer {
       }
     }
 
+    // Also close idle browser contexts belonging to revoked users even if their WS already closed
+    for (const activeUser of this.#engine.listActiveBrowserUsers?.() ?? []) {
+      const uk = this.userKey(activeUser.botId, activeUser.accountId);
+      if (suspendedUsers.has(uk)) continue;
+      const schedCheck = this.#admission.checkScheduleAccess(activeUser.botId, activeUser.accountId);
+      if (!schedCheck.allowed) {
+        suspendedUsers.add(uk);
+        await this.#engine.suspendAllForUser(activeUser.botId, activeUser.accountId);
+      }
+    }
+
     return revokedCount;
   }
 
@@ -670,6 +681,9 @@ export class BotWssServer {
           const fenceBeforeRead = this.#admission.checkRuntimeAccess(session);
           if (!fenceBeforeRead.allowed) {
             this.revokeConnection(conn, fenceBeforeRead.revokeReason, fenceBeforeRead.currentEpoch);
+            if (isAccountOrGrantRevoke(fenceBeforeRead.revokeReason)) {
+              void this.#engine.suspendAllForUser(session.botId, session.accountId);
+            }
             throw new BotError(fenceBeforeRead.code);
           }
           value = await this.#sandbox.readDeliverableChunk(

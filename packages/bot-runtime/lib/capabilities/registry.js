@@ -10,7 +10,7 @@ const FORBIDDEN_CAPABILITY_PACKS = new Set([
     "host-fs",
     "local-shell",
 ]);
-const FORBIDDEN_TOOL_NAME_RE = /(?:^|[_.:-])(shell|bash|sh|zsh|cmd|powershell|pwsh|exec|execfile|spawn|terminal|pty|eval|host[_-]?script|run[_-]?command|system[_-]?command|child[_-]?process)(?:$|[_.:-])/i;
+const FORBIDDEN_TOOL_NAME_RE = /(?:^|[_.:-])(shell|bash|sh|zsh|cmd|powershell|pwsh|exec|execfile|spawn|terminal|pty|eval|evaluate|host[_-]?script|run[_-]?command|run[_-]?script|system[_-]?command|child[_-]?process)(?:$|[_.:-])/i;
 /**
  * Evaluates whether a capability pack is allowed and implemented in the current runtime.
  * - `core`, `search`: supported in M1
@@ -178,7 +178,7 @@ export function assembleBotTools(options) {
             });
         }
         if (pack === "browser" && options.browserToolsProvider) {
-            Object.assign(tools, options.browserToolsProvider(options.scope));
+            Object.assign(tools, options.browserToolsProvider(options.scope, { signal: options.signal }));
         }
     }
     if (options.extraTools) {

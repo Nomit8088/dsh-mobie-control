@@ -259,6 +259,7 @@ export class BotLedger {
         turns_count INTEGER NOT NULL DEFAULT 0,
         tokens_used INTEGER NOT NULL DEFAULT 0,
         search_calls INTEGER NOT NULL DEFAULT 0,
+        browser_pages INTEGER NOT NULL DEFAULT 0,
         updated_at INTEGER NOT NULL,
         PRIMARY KEY (day_key, bot_id, account_id)
       );
@@ -321,7 +322,27 @@ export class BotLedger {
 
       CREATE INDEX IF NOT EXISTS idx_audit_log_at
         ON audit_log (at DESC);
+
+      CREATE TABLE IF NOT EXISTS browser_egress_audit (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        at INTEGER NOT NULL,
+        node_id TEXT NOT NULL,
+        bot_id TEXT,
+        account_id TEXT,
+        target_host TEXT NOT NULL,
+        target_port INTEGER NOT NULL,
+        outcome TEXT NOT NULL CHECK (outcome IN ('allowed', 'blocked')),
+        reason TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_browser_egress_audit_at
+        ON browser_egress_audit (at DESC);
     `);
+        // Smoothly migrate existing M1 `daily_usage` tables lacking `browser_pages`.
+        const dailyCols = this.#db.prepare("PRAGMA table_info(daily_usage)").all();
+        if (!dailyCols.some(col => col.name === "browser_pages")) {
+            this.#db.exec("ALTER TABLE daily_usage ADD COLUMN browser_pages INTEGER NOT NULL DEFAULT 0;");
+        }
         // Ensure singleton row exists
         this.#db
             .prepare(`
@@ -687,7 +708,16 @@ export class BotLedger {
             .prepare("SELECT * FROM daily_usage WHERE day_key = ? AND bot_id = ? AND account_id = ?")
             .get(dayKey, botId, accountId);
         if (!row) {
-            return { dayKey, botId, accountId, turnsCount: 0, tokensUsed: 0, searchCalls: 0, updatedAt: now };
+            return {
+                dayKey,
+                botId,
+                accountId,
+                turnsCount: 0,
+                tokensUsed: 0,
+                searchCalls: 0,
+                browserPages: 0,
+                updatedAt: now,
+            };
         }
         return {
             dayKey: row.day_key,
@@ -696,6 +726,7 @@ export class BotLedger {
             turnsCount: row.turns_count,
             tokensUsed: row.tokens_used,
             searchCalls: row.search_calls,
+            browserPages: row.browser_pages ?? 0,
             updatedAt: row.updated_at,
         };
     }
@@ -704,8 +735,8 @@ export class BotLedger {
         return this.runTransaction(() => {
             this.#db
                 .prepare(`
-          INSERT OR IGNORE INTO daily_usage (day_key, bot_id, account_id, turns_count, tokens_used, search_calls, updated_at)
-          VALUES (?, ?, ?, 0, 0, 0, ?)
+          INSERT OR IGNORE INTO daily_usage (day_key, bot_id, account_id, turns_count, tokens_used, search_calls, browser_pages, updated_at)
+          VALUES (?, ?, ?, 0, 0, 0, 0, ?)
         `)
                 .run(dayKey, botId, accountId, now);
             const current = this.getDailyUsage(botId, accountId, now);
@@ -737,8 +768,8 @@ export class BotLedger {
         return this.runTransaction(() => {
             this.#db
                 .prepare(`
-          INSERT INTO daily_usage (day_key, bot_id, account_id, turns_count, tokens_used, search_calls, updated_at)
-          VALUES (?, ?, ?, 0, ?, 0, ?)
+          INSERT INTO daily_usage (day_key, bot_id, account_id, turns_count, tokens_used, search_calls, browser_pages, updated_at)
+          VALUES (?, ?, ?, 0, ?, 0, 0, ?)
           ON CONFLICT(day_key, bot_id, account_id) DO UPDATE SET
             tokens_used = tokens_used + excluded.tokens_used,
             updated_at = excluded.updated_at
@@ -752,8 +783,8 @@ export class BotLedger {
         return this.runTransaction(() => {
             this.#db
                 .prepare(`
-          INSERT OR IGNORE INTO daily_usage (day_key, bot_id, account_id, turns_count, tokens_used, search_calls, updated_at)
-          VALUES (?, ?, ?, 0, 0, 0, ?)
+          INSERT OR IGNORE INTO daily_usage (day_key, bot_id, account_id, turns_count, tokens_used, search_calls, browser_pages, updated_at)
+          VALUES (?, ?, ?, 0, 0, 0, 0, ?)
         `)
                 .run(dayKey, botId, accountId, now);
             const current = this.getDailyUsage(botId, accountId, now);
@@ -771,6 +802,33 @@ export class BotLedger {
         `)
                 .run(now, dayKey, botId, accountId);
             return { ...current, searchCalls: current.searchCalls + 1, updatedAt: now };
+        });
+    }
+    checkAndConsumeBrowserPageQuota(botId, accountId, maxDailyBrowserPages, now = Date.now()) {
+        const dayKey = utcDayKey(now);
+        return this.runTransaction(() => {
+            this.#db
+                .prepare(`
+          INSERT OR IGNORE INTO daily_usage (day_key, bot_id, account_id, turns_count, tokens_used, search_calls, browser_pages, updated_at)
+          VALUES (?, ?, ?, 0, 0, 0, 0, ?)
+        `)
+                .run(dayKey, botId, accountId, now);
+            const current = this.getDailyUsage(botId, accountId, now);
+            if (current.browserPages >= maxDailyBrowserPages) {
+                throw new BotError("turn/quota-exceeded", "browser/quota-exceeded: daily browser page quota exceeded", {
+                    browserCode: "browser/quota-exceeded",
+                    limit: maxDailyBrowserPages,
+                    used: current.browserPages,
+                });
+            }
+            this.#db
+                .prepare(`
+          UPDATE daily_usage
+          SET browser_pages = browser_pages + 1, updated_at = ?
+          WHERE day_key = ? AND bot_id = ? AND account_id = ?
+        `)
+                .run(now, dayKey, botId, accountId);
+            return { ...current, browserPages: current.browserPages + 1, updatedAt: now };
         });
     }
     // -------------------------------------------------------------------------
@@ -1220,6 +1278,60 @@ export class BotLedger {
             accountId: r.account_id,
             subject: r.subject,
             outcome: r.outcome,
+        }));
+    }
+    /**
+     * Records a strictly sanitized browser egress decision in `browser_egress_audit`
+     * AND mirrors metadata to `audit_log`. NEVER stores URL paths, query parameters,
+     * page bodies, form data, or cookies.
+     */
+    recordBrowserEgressAudit(entry) {
+        const at = entry.at ?? Date.now();
+        const nodeId = sanitizeAuditField(entry.nodeId, 96) ?? "unknown";
+        const botId = sanitizeAuditField(entry.botId, 96);
+        const accountId = sanitizeAuditField(entry.accountId, 96);
+        const rawHost = sanitizeAuditField(entry.targetHost, 253) ?? "<invalid>";
+        const targetHost = rawHost.split(/[/?#\s]/, 1)[0] || "<invalid>";
+        const targetPort = Number.isInteger(entry.targetPort) && entry.targetPort >= 0 && entry.targetPort <= 65535
+            ? entry.targetPort
+            : 0;
+        const outcome = entry.outcome === "allowed" ? "allowed" : "blocked";
+        const reason = sanitizeAuditField(entry.reason, 128) ?? outcome;
+        this.#db
+            .prepare(`
+        INSERT INTO browser_egress_audit (at, node_id, bot_id, account_id, target_host, target_port, outcome, reason)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `)
+            .run(at, nodeId, botId, accountId, targetHost, targetPort, outcome, reason);
+        this.appendAudit({
+            at,
+            event: "browser.egress",
+            nodeId,
+            botId,
+            accountId,
+            subject: `${targetHost}:${targetPort}`,
+            outcome: `${outcome}:${reason}`,
+        });
+    }
+    listBrowserEgressAudit(limit = 200) {
+        const rows = this.#db
+            .prepare(`
+        SELECT id, at, node_id, bot_id, account_id, target_host, target_port, outcome, reason
+        FROM browser_egress_audit
+        ORDER BY id DESC
+        LIMIT ?
+      `)
+            .all(Math.min(Math.max(1, limit), 1000));
+        return rows.map(r => ({
+            id: r.id,
+            at: r.at,
+            nodeId: r.node_id,
+            botId: r.bot_id,
+            accountId: r.account_id,
+            targetHost: r.target_host,
+            targetPort: r.target_port,
+            outcome: r.outcome,
+            reason: r.reason,
         }));
     }
     // -------------------------------------------------------------------------

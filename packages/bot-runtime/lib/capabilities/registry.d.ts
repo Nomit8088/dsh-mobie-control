@@ -39,13 +39,16 @@ export declare function assertNoForbiddenTools(tools: BotToolMap): void;
  * creation/update/pause/deletion goes through a strongly bound user confirmation card.
  */
 export declare function createCoreScheduleTools(scope: BotActorScope, scheduleOps: BotScheduleToolOperations): BotToolMap;
+export type BotBrowserToolsProvider = (scope: BotActorScope, context?: {
+    readonly signal?: AbortSignal;
+}) => BotToolMap;
 export interface AssembleBotToolsOptions {
     readonly scope: BotActorScope;
     readonly ledger: BotLedger;
     readonly scheduleOps?: BotScheduleToolOperations;
     readonly search?: BotSearchCapabilityOptions;
-    /** M2 extension hook: absent in M1 so `browser` pack remains unmounted / unavailable. */
-    readonly browserToolsProvider?: (scope: BotActorScope) => BotToolMap;
+    /** M2 browser toolset factory (mounted only when `scope.capabilityPacks` includes `"browser"`). */
+    readonly browserToolsProvider?: BotBrowserToolsProvider;
     /** Optional read-only extra tools (e.g. pre-loaded public MCP tools or test tools). Still checked by `assertNoForbiddenTools`. */
     readonly extraTools?: BotToolMap;
     /** When true, throws `capability/unavailable` if `browser` or `media-openfilm` is requested without a provider. */

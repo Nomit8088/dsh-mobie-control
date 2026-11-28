@@ -1,8 +1,9 @@
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { BotAdmissionController, } from "./admission.js";
+import { BotBrowserManager, } from "./capabilities/browser.js";
 import { BotSandboxFs } from "./capabilities/sandbox-fs.js";
-import { validateBotRuntimeConfig } from "./config.js";
+import { resolveBotBrowserConfig, validateBotRuntimeConfig, } from "./config.js";
 import { MastraEngine } from "./engine/mastra-engine.js";
 import { BotLedger } from "./ledger.js";
 import { BotWssServer } from "./transport.js";
@@ -14,14 +15,16 @@ export * from "./config.js";
 export * from "./admission.js";
 export * from "./capabilities/sandbox-fs.js";
 export * from "./capabilities/search.js";
+export * from "./capabilities/browser.js";
 export * from "./capabilities/registry.js";
 export * from "./engine/types.js";
 export * from "./engine/mastra-engine.js";
 export * from "./transport.js";
 /**
  * Reusable assembly entry wiring `BotLedger` (`ledger.sqlite`), `BotSandboxFs`,
- * `BotAdmissionController`, `MastraEngine` (`mastra.sqlite`), and `BotWssServer` (`/bot/v1`)
- * with coordinated startup and graceful shutdown (including `closeAllConnections()`).
+ * `BotBrowserManager` (when enabled), `BotAdmissionController`, `MastraEngine`
+ * (`mastra.sqlite`), and `BotWssServer` (`/bot/v1`) with coordinated startup and
+ * graceful shutdown (including closing all Chromium contexts and `closeAllConnections()`).
  */
 export function createBotRuntimeServer(options) {
     const config = validateBotRuntimeConfig(options.config);
@@ -33,6 +36,24 @@ export function createBotRuntimeServer(options) {
             const now = Date.now();
             return { now, lastTrustedNow: ledger.getTrustedClockHighWater(), trusted: true };
         });
+    const resolvedBrowserConfig = resolveBotBrowserConfig(config);
+    const effectiveBrowserConfig = options.browser?.config
+        ? { ...resolvedBrowserConfig, ...options.browser.config }
+        : resolvedBrowserConfig;
+    const browser = options.browserManager ??
+        (effectiveBrowserConfig.enabled
+            ? new BotBrowserManager({
+                nodeId: config.nodeId,
+                config: effectiveBrowserConfig,
+                ledger,
+                sandbox,
+                resolve: options.browser?.resolve,
+                connect: options.browser?.connect,
+                now: options.browser?.now ?? (() => getTime().now),
+                turnBrowserBudgetMs: options.browser?.turnBrowserBudgetMs,
+                rateLimitWindowMs: options.browser?.rateLimitWindowMs,
+            })
+            : null);
     let serverRef = null;
     const admission = new BotAdmissionController({
         config,
@@ -48,6 +69,7 @@ export function createBotRuntimeServer(options) {
         ledger,
         sandbox,
         admission,
+        browserManager: browser ?? undefined,
         mastraDbPath: options.mastraDbPath,
         modelResolver: options.modelResolver,
         searchByBot: options.searchByBot,
@@ -78,6 +100,7 @@ export function createBotRuntimeServer(options) {
         config,
         ledger,
         sandbox,
+        browser,
         admission,
         engine,
         server,
@@ -88,6 +111,9 @@ export function createBotRuntimeServer(options) {
         async stop() {
             await server.close();
             await engine.stop();
+            if (browser) {
+                await browser.closeAll().catch(() => { });
+            }
             ledger.close();
         },
     };

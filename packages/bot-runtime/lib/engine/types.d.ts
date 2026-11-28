@@ -83,4 +83,8 @@ export interface BotEngine {
     deleteSchedule(scope: BotActorScope, scheduleId: string): Promise<void>;
     suspendAllForUser(botId: string, accountId: string): Promise<void>;
     purgeUserData(botId: string, accountId: string): Promise<void>;
+    listActiveBrowserUsers?(): ReadonlyArray<{
+        readonly botId: string;
+        readonly accountId: string;
+    }>;
 }

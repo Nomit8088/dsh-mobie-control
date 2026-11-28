@@ -31,7 +31,7 @@ const FORBIDDEN_CAPABILITY_PACKS = new Set<string>([
 ]);
 
 const FORBIDDEN_TOOL_NAME_RE =
-  /(?:^|[_.:-])(shell|bash|sh|zsh|cmd|powershell|pwsh|exec|execfile|spawn|terminal|pty|eval|host[_-]?script|run[_-]?command|system[_-]?command|child[_-]?process)(?:$|[_.:-])/i;
+  /(?:^|[_.:-])(shell|bash|sh|zsh|cmd|powershell|pwsh|exec|execfile|spawn|terminal|pty|eval|evaluate|host[_-]?script|run[_-]?command|run[_-]?script|system[_-]?command|child[_-]?process)(?:$|[_.:-])/i;
 
 export type CapabilityPackSupportStatus =
   | { readonly supported: true }
@@ -187,13 +187,18 @@ export function createCoreScheduleTools(
   };
 }
 
+export type BotBrowserToolsProvider = (
+  scope: BotActorScope,
+  context?: { readonly signal?: AbortSignal },
+) => BotToolMap;
+
 export interface AssembleBotToolsOptions {
   readonly scope: BotActorScope;
   readonly ledger: BotLedger;
   readonly scheduleOps?: BotScheduleToolOperations;
   readonly search?: BotSearchCapabilityOptions;
-  /** M2 extension hook: absent in M1 so `browser` pack remains unmounted / unavailable. */
-  readonly browserToolsProvider?: (scope: BotActorScope) => BotToolMap;
+  /** M2 browser toolset factory (mounted only when `scope.capabilityPacks` includes `"browser"`). */
+  readonly browserToolsProvider?: BotBrowserToolsProvider;
   /** Optional read-only extra tools (e.g. pre-loaded public MCP tools or test tools). Still checked by `assertNoForbiddenTools`. */
   readonly extraTools?: BotToolMap;
   /** When true, throws `capability/unavailable` if `browser` or `media-openfilm` is requested without a provider. */
@@ -241,7 +246,7 @@ export function assembleBotTools(options: AssembleBotToolsOptions): BotToolMap {
     }
 
     if (pack === "browser" && options.browserToolsProvider) {
-      Object.assign(tools, options.browserToolsProvider(options.scope));
+      Object.assign(tools, options.browserToolsProvider(options.scope, { signal: options.signal }));
     }
   }
 

@@ -2,7 +2,8 @@ import { Mastra } from "@mastra/core";
 import { Memory } from "@mastra/memory";
 import { type BotActiveTurnSnapshot, type BotHistoryPage, type BotSchedule } from "@dsh-mobile/protocol";
 import { type BotAdmissionController } from "../admission.ts";
-import { type BotToolMap } from "../capabilities/registry.ts";
+import type { BotBrowserManager } from "../capabilities/browser.ts";
+import { type BotBrowserToolsProvider, type BotToolMap } from "../capabilities/registry.ts";
 import type { BotSandboxFs } from "../capabilities/sandbox-fs.ts";
 import { type BotSearchCapabilityOptions } from "../capabilities/search.ts";
 import { type BotRuntimeConfig } from "../config.ts";
@@ -22,7 +23,8 @@ export interface MastraEngineOptions {
     readonly modelResolver?: BotModelResolver;
     readonly searchByBot?: Readonly<Record<string, BotSearchCapabilityOptions>>;
     readonly defaultSearch?: BotSearchCapabilityOptions;
-    readonly browserToolsProvider?: (scope: BotActorScope) => BotToolMap;
+    readonly browserManager?: BotBrowserManager;
+    readonly browserToolsProvider?: BotBrowserToolsProvider;
     readonly extraToolsProvider?: (scope: BotActorScope) => BotToolMap;
     readonly schedulerTickIntervalMs?: number;
     readonly confirmationTtlMs?: number;
@@ -59,6 +61,11 @@ export declare class MastraEngine implements BotEngine {
     constructor(options: MastraEngineOptions);
     get mastra(): Mastra;
     get memory(): Memory;
+    get browserManager(): BotBrowserManager | null;
+    listActiveBrowserUsers(): ReadonlyArray<{
+        readonly botId: string;
+        readonly accountId: string;
+    }>;
     getActiveTurnSnapshot(botId: string, accountId: string): BotActiveTurnSnapshot | null;
     private getBotConfigOrThrow;
     private getAgentOrThrow;

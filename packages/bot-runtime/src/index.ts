@@ -5,10 +5,19 @@ import {
   BotAdmissionController,
   type Ed25519KeyPair,
 } from "./admission.ts";
+import {
+  BotBrowserManager,
+  type BotBrowserManagerOptions,
+} from "./capabilities/browser.ts";
 import { BotSandboxFs, type BotSandboxLimits } from "./capabilities/sandbox-fs.ts";
-import type { BotToolMap } from "./capabilities/registry.ts";
+import type { BotBrowserToolsProvider, BotToolMap } from "./capabilities/registry.ts";
 import type { BotSearchCapabilityOptions } from "./capabilities/search.ts";
-import { validateBotRuntimeConfig, type BotRuntimeConfig } from "./config.ts";
+import {
+  resolveBotBrowserConfig,
+  validateBotRuntimeConfig,
+  type BotBrowserConfig,
+  type BotRuntimeConfig,
+} from "./config.ts";
 import { MastraEngine, type BotModelResolver } from "./engine/mastra-engine.ts";
 import { BotLedger, type SchedulePrepareDecisionEvent } from "./ledger.ts";
 import { BotWssServer } from "./transport.ts";
@@ -22,10 +31,18 @@ export * from "./config.ts";
 export * from "./admission.ts";
 export * from "./capabilities/sandbox-fs.ts";
 export * from "./capabilities/search.ts";
+export * from "./capabilities/browser.ts";
 export * from "./capabilities/registry.ts";
 export * from "./engine/types.ts";
 export * from "./engine/mastra-engine.ts";
 export * from "./transport.ts";
+
+export type BotRuntimeBrowserOptions = Omit<
+  BotBrowserManagerOptions,
+  "nodeId" | "ledger" | "sandbox" | "config"
+> & {
+  readonly config?: Partial<BotBrowserConfig>;
+};
 
 export interface BotRuntimeServerOptions {
   readonly config: BotRuntimeConfig;
@@ -39,7 +56,9 @@ export interface BotRuntimeServerOptions {
   readonly modelResolver?: BotModelResolver;
   readonly searchByBot?: Readonly<Record<string, BotSearchCapabilityOptions>>;
   readonly defaultSearch?: BotSearchCapabilityOptions;
-  readonly browserToolsProvider?: (scope: BotActorScope) => BotToolMap;
+  readonly browserManager?: BotBrowserManager;
+  readonly browser?: BotRuntimeBrowserOptions;
+  readonly browserToolsProvider?: BotBrowserToolsProvider;
   readonly extraToolsProvider?: (scope: BotActorScope) => BotToolMap;
   readonly schedulerTickIntervalMs?: number;
   readonly confirmationTtlMs?: number;
@@ -55,6 +74,7 @@ export interface RunningBotRuntime {
   readonly config: BotRuntimeConfig;
   readonly ledger: BotLedger;
   readonly sandbox: BotSandboxFs;
+  readonly browser: BotBrowserManager | null;
   readonly admission: BotAdmissionController;
   readonly engine: MastraEngine;
   readonly server: BotWssServer;
@@ -64,8 +84,9 @@ export interface RunningBotRuntime {
 
 /**
  * Reusable assembly entry wiring `BotLedger` (`ledger.sqlite`), `BotSandboxFs`,
- * `BotAdmissionController`, `MastraEngine` (`mastra.sqlite`), and `BotWssServer` (`/bot/v1`)
- * with coordinated startup and graceful shutdown (including `closeAllConnections()`).
+ * `BotBrowserManager` (when enabled), `BotAdmissionController`, `MastraEngine`
+ * (`mastra.sqlite`), and `BotWssServer` (`/bot/v1`) with coordinated startup and
+ * graceful shutdown (including closing all Chromium contexts and `closeAllConnections()`).
  */
 export function createBotRuntimeServer(options: BotRuntimeServerOptions): RunningBotRuntime {
   const config = validateBotRuntimeConfig(options.config);
@@ -79,6 +100,26 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
       const now = Date.now();
       return { now, lastTrustedNow: ledger.getTrustedClockHighWater(), trusted: true };
     });
+
+  const resolvedBrowserConfig = resolveBotBrowserConfig(config);
+  const effectiveBrowserConfig: BotBrowserConfig = options.browser?.config
+    ? { ...resolvedBrowserConfig, ...options.browser.config }
+    : resolvedBrowserConfig;
+  const browser =
+    options.browserManager ??
+    (effectiveBrowserConfig.enabled
+      ? new BotBrowserManager({
+          nodeId: config.nodeId,
+          config: effectiveBrowserConfig,
+          ledger,
+          sandbox,
+          resolve: options.browser?.resolve,
+          connect: options.browser?.connect,
+          now: options.browser?.now ?? (() => getTime().now),
+          turnBrowserBudgetMs: options.browser?.turnBrowserBudgetMs,
+          rateLimitWindowMs: options.browser?.rateLimitWindowMs,
+        })
+      : null);
 
   let serverRef: BotWssServer | null = null;
   const admission = new BotAdmissionController({
@@ -97,6 +138,7 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
     ledger,
     sandbox,
     admission,
+    browserManager: browser ?? undefined,
     mastraDbPath: options.mastraDbPath,
     modelResolver: options.modelResolver,
     searchByBot: options.searchByBot,
@@ -129,6 +171,7 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
     config,
     ledger,
     sandbox,
+    browser,
     admission,
     engine,
     server,
@@ -139,6 +182,9 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
     async stop() {
       await server.close();
       await engine.stop();
+      if (browser) {
+        await browser.closeAll().catch(() => {});
+      }
       ledger.close();
     },
   };

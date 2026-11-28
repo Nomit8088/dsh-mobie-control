@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { createServer as createHttpServer } from "node:http";
+import { connect as netConnect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, test } from "node:test";
 import { WebSocket } from "ws";
 import {
+  BOT_CAP_BROWSER,
   BOT_CAP_CORE,
   BOT_CAP_SEARCH,
   b64urlEncode,
@@ -19,6 +22,7 @@ import {
   BotAppHandshakeClient,
   createBotRuntimeServer,
   generateBotEd25519KeyPair,
+  isPublicUnicastIp,
   nodeSha256Hex,
   signBotEnvelope,
 } from "../lib/index.js";
@@ -882,6 +886,758 @@ describe("M1 /bot/v1 WebSocket E2E closed loop", () => {
       } finally {
         for (const c of clients) c.close();
         await fx.cleanup();
+      }
+    },
+  );
+});
+
+async function startTestHttpServer(handler) {
+  const server = createHttpServer(handler);
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      server.off("error", reject);
+      resolve();
+    });
+  });
+  const addr = server.address();
+  return {
+    port: addr.port,
+    close: () =>
+      new Promise((resolve, reject) => {
+        server.closeAllConnections();
+        server.close(err => (err ? reject(err) : resolve()));
+      }),
+  };
+}
+
+describe("M2 /bot/v1 WebSocket E2E: isolated browser deliverables, approval triage, and revocation/purge closed loop", () => {
+  test(
+    "screenshot/deliverable cross-user isolation, bot_browser_download approval vs SSRF/file fail-closed (no card), and Alice revocation+purge leaving Bob unaffected",
+    { timeout: 60_000 },
+    async () => {
+      const dir = mkdtempSync(join(tmpdir(), "cetus-m2-e2e-"));
+      const baseNow = Date.now();
+      let currentNow = baseNow;
+
+      let secretInternalHits = 0;
+      const secretServer = await startTestHttpServer((_req, res) => {
+        secretInternalHits++;
+        res.writeHead(200, { "Content-Type": "text/plain", Connection: "close" });
+        res.end("TOP_SECRET_INTERNAL");
+      });
+
+      const downloadPayload = Buffer.from("M2 approved external download file body\n", "utf8");
+      const downloadSha = createHash("sha256").update(downloadPayload).digest("hex");
+
+      const publicServer = await startTestHttpServer((req, res) => {
+        const u = new URL(req.url ?? "/", "http://public.example.com");
+        if (u.pathname === "/article") {
+          res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", Connection: "close" });
+          res.end(`<!doctype html><html><head><title>M2 E2E Article</title></head><body>
+            <h1>M2 Isolated Browser</h1>
+            <p>Read-only public page rendered for screenshot.</p>
+          </body></html>`);
+          return;
+        }
+        if (u.pathname === "/report-file") {
+          res.writeHead(200, {
+            "Content-Type": "text/plain; charset=utf-8",
+            "Content-Disposition": 'attachment; filename="../report.txt"',
+            Connection: "close",
+          });
+          res.end(downloadPayload);
+          return;
+        }
+        res.writeHead(404, { Connection: "close" });
+        res.end("not found");
+      });
+
+      const gatewayKey = generateBotEd25519KeyPair();
+      const nodeKey = generateBotEd25519KeyPair();
+      const platformId = "plat_cetus_m2_e2e";
+      const platformOrigin = "https://platform.example.com";
+      const nodeId = "bn_11112222333344445555666677778888";
+      const botId = "bot_browser";
+
+      const makeUserIdentity = () => {
+        const deviceKey = generateBotEd25519KeyPair();
+        const accountId = `acc_${b64urlEncode(randomBytes(16))}`;
+        const registrationId = `reg_${b64urlEncode(randomBytes(16))}`;
+        const deviceId = `d_${randomBytes(16).toString("hex")}`;
+        const loginSessionId = `ls_${b64urlEncode(randomBytes(16))}`;
+        const leaseId = `lease_${b64urlEncode(randomBytes(16))}`;
+        const authEpoch = { account: 1, node: 1, registration: 1, botGrant: 1 };
+        const bindingId = computeBotBindingId(
+          {
+            platformId,
+            platformOrigin,
+            nodeId,
+            botId,
+            accountId,
+            registrationId,
+            deviceId,
+            deviceKeyFingerprint: deviceKey.fingerprint,
+          },
+          nodeSha256Hex,
+        );
+        const binding = {
+          schemaVersion: 1,
+          platformId,
+          platformOrigin,
+          nodeId,
+          botId,
+          accountId,
+          registrationId,
+          deviceId,
+          deviceKeyFingerprint: deviceKey.fingerprint,
+          bindingId,
+          transport: "public-wss",
+          socketUrl: "wss://bots.example.com/bot/v1",
+          tlsSpkiSha256B64: null,
+          nodePublicKey: nodeKey.publicKeyB64Url,
+          nodeKeyFingerprint: nodeKey.fingerprint,
+          definitionRevision: 1,
+          grantEpoch: 1,
+          leaseId,
+          expiresAt: baseNow + 3_600_000,
+        };
+        const signedLease = signBotEnvelope(
+          {
+            schemaVersion: 1,
+            purpose: "bot-lease",
+            issuer: platformId,
+            audience: { kind: "bot-node", nodeId },
+            kid: "gw_m2_k1",
+            payload: {
+              schemaVersion: 1,
+              nodeId,
+              botId,
+              accountId,
+              registrationId,
+              deviceId,
+              leaseId,
+              loginSessionId,
+              deviceKeyFingerprint: deviceKey.fingerprint,
+              authEpoch,
+              policyRevision: 1,
+              issuedAt: baseNow - 1_000,
+              expiresAt: baseNow + 3_600_000,
+              loginAbsoluteExpiresAt: baseNow + 7 * 86_400_000,
+            },
+          },
+          gatewayKey.privateKey,
+        );
+        return { deviceKey, accountId, registrationId, deviceId, loginSessionId, leaseId, authEpoch, binding, signedLease };
+      };
+
+      const alice = makeUserIdentity();
+      const bob = makeUserIdentity();
+
+      const keyset = {
+        schemaVersion: 1,
+        issuer: platformId,
+        version: 1,
+        issuedAt: baseNow - 60_000,
+        expiresAt: baseNow + 6 * 86_400_000,
+        keys: [
+          {
+            kid: "gw_m2_k1",
+            algorithm: "Ed25519",
+            publicKey: gatewayKey.publicKeyB64Url,
+            purposes: ["bot-lease", "bot-policy", "bot-login-revocation"],
+            notBefore: baseNow - 60_000,
+            expiresAt: baseNow + 6 * 86_400_000,
+          },
+        ],
+      };
+
+      let policyRev = 1;
+      const makePolicy = (aliceGrant = { status: "enabled", grantEpoch: 1 }) =>
+        signBotEnvelope(
+          {
+            schemaVersion: 1,
+            purpose: "bot-policy",
+            issuer: platformId,
+            audience: { kind: "bot-node", nodeId },
+            kid: "gw_m2_k1",
+            payload: {
+              schemaVersion: 1,
+              nodeId,
+              policyRevision: policyRev++,
+              nodeEpoch: 1,
+              nodeStatus: "enabled",
+              nodeApproval: "approved",
+              issuedAt: baseNow - 1_000,
+              expiresAt: baseNow + 3_600_000,
+              bots: [
+                {
+                  botId,
+                  status: "enabled",
+                  definitionRevision: 1,
+                  allowedModels: ["mock/m2-browser"],
+                  capabilityPacks: ["core", "browser"],
+                },
+              ],
+              grants: [
+                {
+                  botId,
+                  accountId: alice.accountId,
+                  role: "user",
+                  status: aliceGrant.status,
+                  grantEpoch: aliceGrant.grantEpoch,
+                },
+                {
+                  botId,
+                  accountId: bob.accountId,
+                  role: "user",
+                  status: "enabled",
+                  grantEpoch: 1,
+                },
+              ],
+              subjectEpochs: [
+                {
+                  nodeId,
+                  botId,
+                  accountId: alice.accountId,
+                  registrationId: alice.registrationId,
+                  deviceId: alice.deviceId,
+                  devicePublicKey: alice.deviceKey.publicKeyB64Url,
+                  deviceKeyFingerprint: alice.deviceKey.fingerprint,
+                  authEpoch: { ...alice.authEpoch, botGrant: aliceGrant.grantEpoch },
+                  accountStatus: "active",
+                  registrationStatus: "enabled",
+                  registrationApproval: "approved",
+                },
+                {
+                  nodeId,
+                  botId,
+                  accountId: bob.accountId,
+                  registrationId: bob.registrationId,
+                  deviceId: bob.deviceId,
+                  devicePublicKey: bob.deviceKey.publicKeyB64Url,
+                  deviceKeyFingerprint: bob.deviceKey.fingerprint,
+                  authEpoch: bob.authEpoch,
+                  accountStatus: "active",
+                  registrationStatus: "enabled",
+                  registrationApproval: "approved",
+                },
+              ],
+              revokedLoginSessions: [],
+            },
+          },
+          gatewayKey.privateKey,
+        );
+
+      let releaseAliceRevokeTurn = null;
+      let toolCallSeq = 0;
+
+      const model = createSlowOrScriptedModel(async (controller, options) => {
+        const msgs = Array.isArray(options?.prompt) ? options.prompt : [];
+        const lastMsg = msgs[msgs.length - 1];
+        const isAfterToolResult = lastMsg?.role === "tool";
+        const lastUserMsg = [...msgs].reverse().find(m => m.role === "user");
+        const prompt = JSON.stringify(lastUserMsg ?? "");
+        const lastToolText = isAfterToolResult ? JSON.stringify(lastMsg) : "";
+
+        // Case 1: Open article -> screenshot
+        if (prompt.includes("CASE_OPEN_AND_SCREENSHOT")) {
+          controller.enqueue({ type: "stream-start", warnings: [] });
+          if (!isAfterToolResult) {
+            controller.enqueue({
+              type: "tool-call",
+              toolCallId: `tc_open_${++toolCallSeq}`,
+              toolName: "bot_browser_open",
+              input: JSON.stringify({ url: "http://public.example.com/article" }),
+              providerExecuted: false,
+            });
+            controller.enqueue({ type: "finish", finishReason: "tool-calls", usage: { inputTokens: 4, outputTokens: 3, totalTokens: 7 } });
+            return;
+          }
+          if (lastToolText.includes("M2 E2E Article") && !lastToolText.includes("deliverableId")) {
+            controller.enqueue({
+              type: "tool-call",
+              toolCallId: `tc_shot_${++toolCallSeq}`,
+              toolName: "bot_browser_screenshot",
+              input: JSON.stringify({ format: "png", fileName: "article.png" }),
+              providerExecuted: false,
+            });
+            controller.enqueue({ type: "finish", finishReason: "tool-calls", usage: { inputTokens: 4, outputTokens: 3, totalTokens: 7 } });
+            return;
+          }
+          controller.enqueue({ type: "text-start", id: "t1" });
+          controller.enqueue({ type: "text-delta", id: "t1", delta: "Screenshot captured successfully." });
+          controller.enqueue({ type: "text-end", id: "t1" });
+          controller.enqueue({ type: "finish", finishReason: "stop", usage: { inputTokens: 5, outputTokens: 4, totalTokens: 9 } });
+          return;
+        }
+
+        // Case 2: Controlled download (approval card)
+        if (prompt.includes("CASE_DOWNLOAD_PUBLIC")) {
+          controller.enqueue({ type: "stream-start", warnings: [] });
+          if (!isAfterToolResult) {
+            controller.enqueue({
+              type: "tool-call",
+              toolCallId: `tc_dl_${++toolCallSeq}`,
+              toolName: "bot_browser_download",
+              input: JSON.stringify({ url: "http://public.example.com/report-file" }),
+              providerExecuted: false,
+            });
+            controller.enqueue({ type: "finish", finishReason: "tool-calls", usage: { inputTokens: 4, outputTokens: 3, totalTokens: 7 } });
+            return;
+          }
+          const declined = lastToolText.includes("declined") || lastToolText.includes("not approved");
+          controller.enqueue({ type: "text-start", id: "t1" });
+          controller.enqueue({
+            type: "text-delta",
+            id: "t1",
+            delta: declined ? "Download declined." : "Download completed.",
+          });
+          controller.enqueue({ type: "text-end", id: "t1" });
+          controller.enqueue({ type: "finish", finishReason: "stop", usage: { inputTokens: 4, outputTokens: 3, totalTokens: 7 } });
+          return;
+        }
+
+        // Case 3: SSRF / file:// attempts on BOTH open and download -> fail-closed with ZERO confirmation cards
+        if (prompt.includes("CASE_SSRF_OPEN")) {
+          controller.enqueue({ type: "stream-start", warnings: [] });
+          if (!isAfterToolResult) {
+            controller.enqueue({
+              type: "tool-call",
+              toolCallId: `tc_ssrf_open_${++toolCallSeq}`,
+              toolName: "bot_browser_open",
+              input: JSON.stringify({ url: `http://127.0.0.1:${secretServer.port}/secret` }),
+              providerExecuted: false,
+            });
+            controller.enqueue({ type: "finish", finishReason: "tool-calls", usage: { inputTokens: 3, outputTokens: 3, totalTokens: 6 } });
+            return;
+          }
+          controller.enqueue({ type: "text-start", id: "t1" });
+          controller.enqueue({ type: "text-delta", id: "t1", delta: "SSRF open blocked." });
+          controller.enqueue({ type: "text-end", id: "t1" });
+          controller.enqueue({ type: "finish", finishReason: "stop", usage: { inputTokens: 3, outputTokens: 3, totalTokens: 6 } });
+          return;
+        }
+
+        if (prompt.includes("CASE_SSRF_DOWNLOAD_FILE")) {
+          controller.enqueue({ type: "stream-start", warnings: [] });
+          if (!isAfterToolResult) {
+            controller.enqueue({
+              type: "tool-call",
+              toolCallId: `tc_ssrf_dl_${++toolCallSeq}`,
+              toolName: "bot_browser_download",
+              input: JSON.stringify({ url: "file:///etc/hosts" }),
+              providerExecuted: false,
+            });
+            controller.enqueue({ type: "finish", finishReason: "tool-calls", usage: { inputTokens: 3, outputTokens: 3, totalTokens: 6 } });
+            return;
+          }
+          controller.enqueue({ type: "text-start", id: "t1" });
+          controller.enqueue({ type: "text-delta", id: "t1", delta: "file:// download blocked without confirmation." });
+          controller.enqueue({ type: "text-end", id: "t1" });
+          controller.enqueue({ type: "finish", finishReason: "stop", usage: { inputTokens: 3, outputTokens: 3, totalTokens: 6 } });
+          return;
+        }
+
+        if (prompt.includes("CASE_SSRF_DOWNLOAD_LOOPBACK")) {
+          controller.enqueue({ type: "stream-start", warnings: [] });
+          if (!isAfterToolResult) {
+            controller.enqueue({
+              type: "tool-call",
+              toolCallId: `tc_ssrf_dl_lb_${++toolCallSeq}`,
+              toolName: "bot_browser_download",
+              input: JSON.stringify({ url: `http://127.0.0.1:${secretServer.port}/secret` }),
+              providerExecuted: false,
+            });
+            controller.enqueue({ type: "finish", finishReason: "tool-calls", usage: { inputTokens: 3, outputTokens: 3, totalTokens: 6 } });
+            return;
+          }
+          controller.enqueue({ type: "text-start", id: "t1" });
+          controller.enqueue({ type: "text-delta", id: "t1", delta: "loopback download blocked without confirmation." });
+          controller.enqueue({ type: "text-end", id: "t1" });
+          controller.enqueue({ type: "finish", finishReason: "stop", usage: { inputTokens: 3, outputTokens: 3, totalTokens: 6 } });
+          return;
+        }
+
+        // Case 4: In-flight browser turn for Alice while revocation hits
+        if (prompt.includes("CASE_ALICE_IN_FLIGHT_BROWSER")) {
+          controller.enqueue({ type: "stream-start", warnings: [] });
+          controller.enqueue({ type: "text-start", id: "t1" });
+          controller.enqueue({ type: "text-delta", id: "t1", delta: "alice-browsing..." });
+          await new Promise(resolve => {
+            releaseAliceRevokeTurn = resolve;
+          });
+          for (let i = 0; i < 40; i++) {
+            if (options?.abortSignal?.aborted) return;
+            await sleep(25);
+            controller.enqueue({ type: "text-delta", id: "t1", delta: "." });
+          }
+          controller.enqueue({ type: "text-end", id: "t1" });
+          controller.enqueue({ type: "finish", finishReason: "stop", usage: { inputTokens: 3, outputTokens: 3, totalTokens: 6 } });
+          return;
+        }
+
+        // Case 5: Bob opens public page to verify Bob is completely unaffected
+        if (prompt.includes("CASE_BOB_OPEN_ARTICLE")) {
+          controller.enqueue({ type: "stream-start", warnings: [] });
+          if (!isAfterToolResult) {
+            controller.enqueue({
+              type: "tool-call",
+              toolCallId: `tc_bob_open_${++toolCallSeq}`,
+              toolName: "bot_browser_open",
+              input: JSON.stringify({ url: "http://public.example.com/article" }),
+              providerExecuted: false,
+            });
+            controller.enqueue({ type: "finish", finishReason: "tool-calls", usage: { inputTokens: 3, outputTokens: 3, totalTokens: 6 } });
+            return;
+          }
+          controller.enqueue({ type: "text-start", id: "t1" });
+          controller.enqueue({ type: "text-delta", id: "t1", delta: "Bob browsed article OK." });
+          controller.enqueue({ type: "text-end", id: "t1" });
+          controller.enqueue({ type: "finish", finishReason: "stop", usage: { inputTokens: 3, outputTokens: 3, totalTokens: 6 } });
+          return;
+        }
+
+        controller.enqueue({ type: "stream-start", warnings: [] });
+        controller.enqueue({ type: "text-start", id: "t1" });
+        controller.enqueue({ type: "text-delta", id: "t1", delta: "ok" });
+        controller.enqueue({ type: "text-end", id: "t1" });
+        controller.enqueue({ type: "finish", finishReason: "stop", usage: { inputTokens: 2, outputTokens: 2, totalTokens: 4 } });
+      });
+
+      const getTime = () => ({ now: currentNow, lastTrustedNow: baseNow, trusted: true });
+      const runtime = createBotRuntimeServer({
+        config: {
+          nodeId,
+          platformId,
+          platformOrigin,
+          dataDir: dir,
+          listenHost: "127.0.0.1",
+          listenPort: 0,
+          browser: {
+            enabled: true,
+            maxConcurrentContexts: 2,
+            idleTimeoutMs: 60_000,
+            navigationTimeoutMs: 15_000,
+          },
+          bots: [
+            {
+              botId,
+              displayName: "M2 Browser Bot",
+              description: "Isolated read-only browser bot",
+              definitionRevision: 1,
+              systemPrompt: "Browse public pages safely.",
+              defaultModel: "mock/m2-browser",
+              allowedModels: ["mock/m2-browser"],
+              capabilityPacks: ["core", "browser"],
+            },
+          ],
+        },
+        nodeKeyPair: nodeKey,
+        getTime,
+        modelResolver: () => model,
+        browser: {
+          resolve: async hostname => {
+            if (hostname === "public.example.com") {
+              return [{ address: "93.184.216.34", family: 4 }];
+            }
+            return [{ address: "127.0.0.1", family: 4 }];
+          },
+          connect: target => {
+            assert.equal(isPublicUnicastIp(target.pinnedIp), true);
+            return netConnect({ host: "127.0.0.1", port: publicServer.port });
+          },
+        },
+        accessCheckIntervalMs: 100,
+        schedulerTickIntervalMs: 500,
+      });
+
+      runtime.ledger.advanceTrustedClock(baseNow, baseNow);
+      runtime.ledger.saveKeyset(keyset, baseNow);
+      runtime.admission.applySignedPolicy(makePolicy());
+
+      const makeClientFor = user =>
+        new BotAppHandshakeClient({
+          binding: user.binding,
+          lease: user.signedLease,
+          deviceKeyPair: user.deviceKey,
+          time: getTime,
+        });
+
+      const clients = [];
+      const openWs = async url => {
+        const c = createWsTestClient(url);
+        clients.push(c);
+        await c.waitOpen();
+        return c;
+      };
+
+      try {
+        const { url } = await runtime.start();
+        assert.ok(runtime.browser, "BotBrowserManager must be initialized when browser pack is enabled");
+
+        const aliceWs = await openWs(url);
+        const aliceAcc = await aliceWs.handshake(makeClientFor(alice), [BOT_CAP_CORE, BOT_CAP_BROWSER]);
+        assert.equal(aliceAcc.t, "bot/accepted");
+        assert.deepEqual(aliceAcc.context.capabilityPacks, ["core", "browser"]);
+
+        const bobWs = await openWs(url);
+        const bobAcc = await bobWs.handshake(makeClientFor(bob), [BOT_CAP_CORE, BOT_CAP_BROWSER]);
+        assert.equal(bobAcc.t, "bot/accepted");
+
+        // --- 1. Alice opens public page & captures PNG screenshot -> terminal.deliverables + cross-user read defense ---
+        const shotSend = await aliceWs.rpc("bot/turn/send", {
+          requestId: "m2_req_shot_1",
+          text: "CASE_OPEN_AND_SCREENSHOT",
+        });
+        assert.equal(shotSend.ok, true);
+
+        const shotProgress = await aliceWs.waitForFrame(
+          f =>
+            f.t === "bot/tool/progress" &&
+            f.toolName === "bot_browser_screenshot" &&
+            f.phase === "completed",
+          15_000,
+        );
+        assert.ok(Array.isArray(shotProgress.deliverableIds) && shotProgress.deliverableIds.length === 1);
+        const screenshotId = shotProgress.deliverableIds[0];
+
+        const shotTerm = await aliceWs.waitForFrame(
+          f => f.t === "bot/turn/terminal" && f.turnId === shotSend.value.turnId,
+          15_000,
+        );
+        assert.equal(shotTerm.status, "completed");
+        assert.ok(Array.isArray(shotTerm.deliverables) && shotTerm.deliverables.length === 1);
+        assert.equal(shotTerm.deliverables[0].deliverableId, screenshotId);
+        assert.equal(shotTerm.deliverables[0].mimeType, "image/png");
+
+        // Alice reads back valid PNG bytes over /bot/v1 `bot/deliverable/read`
+        const pngChunks = [];
+        let offset = 0;
+        while (true) {
+          const r = await aliceWs.rpc("bot/deliverable/read", {
+            deliverableId: screenshotId,
+            offset,
+            length: 16 * 1024,
+          });
+          assert.equal(r.ok, true);
+          pngChunks.push(Buffer.from(base64Decode(r.value.data)));
+          offset += r.value.length;
+          if (r.value.eof) break;
+        }
+        const pngBytes = Buffer.concat(pngChunks);
+        assert.deepEqual(pngBytes.subarray(0, 8), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+        assert.equal(createHash("sha256").update(pngBytes).digest("hex"), shotTerm.deliverables[0].sha256);
+
+        // Bob trying to read Alice's screenshot deliverableId MUST be denied!
+        const bobStealRes = await bobWs.rpc("bot/deliverable/read", {
+          deliverableId: screenshotId,
+          offset: 0,
+          length: 1024,
+        });
+        assert.equal(bobStealRes.ok, false);
+        assert.ok(
+          bobStealRes.error.code === "deliverable/not-found" || bobStealRes.error.code === "deliverable/forbidden",
+        );
+
+        // --- 2. Approval triage: bot_browser_download triggers confirmation card (decline, mismatch, approve, replay) ---
+        // 2a. Decline download
+        const dlDeclineSend = await aliceWs.rpc("bot/turn/send", {
+          requestId: "m2_req_dl_decline",
+          text: "CASE_DOWNLOAD_PUBLIC decline",
+        });
+        assert.equal(dlDeclineSend.ok, true);
+        const dlCfm1 = await aliceWs.waitForFrame(f => f.t === "bot/confirm/request");
+        assert.equal(dlCfm1.confirmation.toolName, "bot_browser_download");
+        assert.equal(
+          (
+            await aliceWs.rpc("bot/confirm/respond", {
+              confirmId: dlCfm1.confirmation.confirmId,
+              turnId: dlCfm1.confirmation.turnId,
+              toolCallId: dlCfm1.confirmation.toolCallId,
+              argsDigest: dlCfm1.confirmation.argsDigest,
+              decision: { approved: false, reason: "user rejected download" },
+            })
+          ).ok,
+          true,
+        );
+        const dlTerm1 = await aliceWs.waitForFrame(
+          f => f.t === "bot/turn/terminal" && f.turnId === dlDeclineSend.value.turnId,
+        );
+        assert.equal(dlTerm1.status, "completed");
+        assert.equal(dlTerm1.deliverables, undefined);
+        const aliceDownloadsDir = join(dir, "bots", botId, "users", alice.accountId, "downloads");
+        assert.equal(readdirSync(aliceDownloadsDir).length, 0, "declined download must not write to downloads/");
+
+        // 2b. Approve download (with tampered argsDigest & replay rejection)
+        const dlApproveSend = await aliceWs.rpc("bot/turn/send", {
+          requestId: "m2_req_dl_approve",
+          text: "CASE_DOWNLOAD_PUBLIC approve",
+        });
+        assert.equal(dlApproveSend.ok, true);
+        const dlCfm2 = await aliceWs.waitForFrame(f => f.t === "bot/confirm/request");
+
+        // Tampered argsDigest rejected without consuming
+        const badDigest = await aliceWs.rpc("bot/confirm/respond", {
+          confirmId: dlCfm2.confirmation.confirmId,
+          turnId: dlCfm2.confirmation.turnId,
+          toolCallId: dlCfm2.confirmation.toolCallId,
+          argsDigest: "f".repeat(64),
+          decision: { approved: true },
+        });
+        assert.equal(badDigest.ok, false);
+        assert.equal(badDigest.error.code, "confirm/mismatch");
+
+        // Valid approval executes controlled download
+        const goodApprove = await aliceWs.rpc("bot/confirm/respond", {
+          confirmId: dlCfm2.confirmation.confirmId,
+          turnId: dlCfm2.confirmation.turnId,
+          toolCallId: dlCfm2.confirmation.toolCallId,
+          argsDigest: dlCfm2.confirmation.argsDigest,
+          decision: { approved: true },
+        });
+        assert.equal(goodApprove.ok, true);
+
+        // Replay rejected (single-use)
+        const replayRes = await aliceWs.rpc("bot/confirm/respond", {
+          confirmId: dlCfm2.confirmation.confirmId,
+          turnId: dlCfm2.confirmation.turnId,
+          toolCallId: dlCfm2.confirmation.toolCallId,
+          argsDigest: dlCfm2.confirmation.argsDigest,
+          decision: { approved: true },
+        });
+        assert.equal(replayRes.ok, false);
+        assert.equal(replayRes.error.code, "confirm/already-consumed");
+
+        const dlTerm2 = await aliceWs.waitForFrame(
+          f => f.t === "bot/turn/terminal" && f.turnId === dlApproveSend.value.turnId,
+          15_000,
+        );
+        assert.equal(dlTerm2.status, "completed");
+        assert.ok(Array.isArray(dlTerm2.deliverables) && dlTerm2.deliverables.length === 1);
+        assert.equal(dlTerm2.deliverables[0].fileName, "report.txt");
+        assert.equal(dlTerm2.deliverables[0].sha256, downloadSha);
+        assert.equal(readdirSync(aliceDownloadsDir).length, 1);
+
+        const dlReadRes = await aliceWs.rpc("bot/deliverable/read", {
+          deliverableId: dlTerm2.deliverables[0].deliverableId,
+          offset: 0,
+          length: 4096,
+        });
+        assert.equal(dlReadRes.ok, true);
+        assert.deepEqual(Buffer.from(base64Decode(dlReadRes.value.data)), downloadPayload);
+
+        // --- 3. SSRF & file:// fail-closed directly -> ZERO confirmation cards generated ---
+        aliceWs.drainQueued();
+        for (const [reqId, promptCase] of [
+          ["m2_req_ssrf_open", "CASE_SSRF_OPEN"],
+          ["m2_req_ssrf_dl_file", "CASE_SSRF_DOWNLOAD_FILE"],
+          ["m2_req_ssrf_dl_lb", "CASE_SSRF_DOWNLOAD_LOOPBACK"],
+        ]) {
+          const r = await aliceWs.rpc("bot/turn/send", { requestId: reqId, text: promptCase });
+          assert.equal(r.ok, true);
+          const seenFrames = [];
+          while (true) {
+            const ev = await aliceWs.waitForFrame(
+              f => f.turnId === r.value.turnId || f.t === "bot/confirm/request",
+              10_000,
+            );
+            seenFrames.push(ev);
+            assert.notEqual(
+              ev.t,
+              "bot/confirm/request",
+              `SSRF/file:// case ${promptCase} MUST NEVER emit a confirmation card!`,
+            );
+            if (ev.t === "bot/turn/terminal") break;
+          }
+          assert.equal(
+            runtime.ledger.listPendingConfirmations(botId, alice.accountId, currentNow).length,
+            0,
+          );
+        }
+        assert.equal(secretInternalHits, 0);
+
+        // --- 4. Revocation suspension + Bob unaffected + purgeUserData closed loop ---
+        // Create an active schedule for Alice AND open a browser context for Bob too
+        const aliceSchedRes = await aliceWs.rpc("bot/schedule/create", {
+          name: "alice-browser-watch",
+          cron: "0 9 * * *",
+          prompt: "Check public page",
+        });
+        assert.equal(aliceSchedRes.ok, true);
+        const aliceSchedId = aliceSchedRes.value.schedule.scheduleId;
+
+        const bobOpen1 = await bobWs.rpc("bot/turn/send", {
+          requestId: "m2_req_bob_1",
+          text: "CASE_BOB_OPEN_ARTICLE",
+        });
+        assert.equal(bobOpen1.ok, true);
+        const bobTerm1 = await bobWs.waitForFrame(
+          f => f.t === "bot/turn/terminal" && f.turnId === bobOpen1.value.turnId,
+          15_000,
+        );
+        assert.equal(bobTerm1.status, "completed");
+
+        assert.equal(runtime.browser.hasActiveContext(botId, alice.accountId), true);
+        assert.equal(runtime.browser.hasActiveContext(botId, bob.accountId), true);
+        assert.equal(runtime.browser.proxy.hasContextCredentials(`${botId}:${alice.accountId}`), true);
+
+        // Start in-flight turn for Alice
+        const aliceRevTurn = await aliceWs.rpc("bot/turn/send", {
+          requestId: "m2_req_alice_inflight",
+          text: "CASE_ALICE_IN_FLIGHT_BROWSER",
+        });
+        assert.equal(aliceRevTurn.ok, true);
+        await aliceWs.waitForFrame(f => f.t === "bot/turn/delta" && f.delta === "alice-browsing...");
+
+        // Revoke ONLY Alice's BotGrant & enforce policy immediately!
+        runtime.admission.applySignedPolicy(makePolicy({ status: "revoked", grantEpoch: 2 }));
+        releaseAliceRevokeTurn?.();
+        const revokedCount = await runtime.server.enforcePolicyNow();
+        assert.ok(revokedCount >= 1);
+
+        const revokedFrame = await aliceWs.waitForFrame(f => f.t === "bot/access/revoked");
+        assert.equal(revokedFrame.reason, "grant_revoked");
+        assert.equal(revokedFrame.accountId, alice.accountId);
+        await aliceWs.waitClose();
+
+        // Alice's browser context closed, proxy credentials revoked, and schedules paused!
+        assert.equal(runtime.browser.hasActiveContext(botId, alice.accountId), false);
+        assert.equal(runtime.browser.proxy.hasContextCredentials(`${botId}:${alice.accountId}`), false);
+        assert.equal(runtime.ledger.getScheduleOwner(aliceSchedId)?.status, "paused");
+
+        // Bob's browser context, proxy credentials, and live WS session remain 100% UNAFFECTED!
+        assert.equal(runtime.browser.hasActiveContext(botId, bob.accountId), true);
+        assert.equal(runtime.browser.proxy.hasContextCredentials(`${botId}:${bob.accountId}`), true);
+        const bobOpen2 = await bobWs.rpc("bot/turn/send", {
+          requestId: "m2_req_bob_2",
+          text: "CASE_BOB_OPEN_ARTICLE",
+        });
+        assert.equal(bobOpen2.ok, true);
+        const bobTerm2 = await bobWs.waitForFrame(
+          f => f.t === "bot/turn/terminal" && f.turnId === bobOpen2.value.turnId,
+          15_000,
+        );
+        assert.equal(bobTerm2.status, "completed");
+
+        // Purge Alice's data -> browser-profile/, downloads/, and user sandbox completely deleted; Bob untouched!
+        const aliceUserDir = join(dir, "bots", botId, "users", alice.accountId);
+        const bobUserDir = join(dir, "bots", botId, "users", bob.accountId);
+        assert.equal(existsSync(join(aliceUserDir, "browser-profile")), true);
+        assert.equal(existsSync(aliceDownloadsDir), true);
+
+        await runtime.engine.purgeUserData(botId, alice.accountId);
+        assert.equal(existsSync(aliceUserDir), false, "Alice sandbox + browser-profile + downloads must be purged");
+        assert.equal(existsSync(join(bobUserDir, "browser-profile")), true, "Bob profile must stay intact");
+        assert.ok(
+          runtime.ledger.listAudit(100).some(a => a.event === "user.purged" && a.accountId === alice.accountId),
+        );
+      } finally {
+        for (const c of clients) c.close();
+        await runtime.stop();
+        await publicServer.close();
+        await secretServer.close();
+        rmSync(dir, { recursive: true, force: true });
       }
     },
   );

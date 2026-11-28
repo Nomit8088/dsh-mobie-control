@@ -1,6 +1,8 @@
 import { readFileSync } from "node:fs";
 import {
+  BOT_ALLOWED_ATTACHMENT_MIME_TYPES,
   BOT_CAPABILITY_PACKS,
+  BOT_DEFAULT_LIMITS,
   BotError,
   isBotId,
   isBotNodeId,
@@ -13,6 +15,7 @@ import { DEFAULT_MAX_ACTIVE_SCHEDULES, DEFAULT_MIN_SCHEDULE_INTERVAL_SEC } from 
 import type { BotActorQuotas } from "./types.ts";
 
 export const DEFAULT_MAX_DAILY_SEARCHES = 50;
+export const DEFAULT_MAX_DAILY_BROWSER_PAGES = 100;
 
 export const DEFAULT_BOT_ACTOR_QUOTAS: BotActorQuotas = {
   maxActiveSchedules: DEFAULT_MAX_ACTIVE_SCHEDULES,
@@ -21,6 +24,60 @@ export const DEFAULT_BOT_ACTOR_QUOTAS: BotActorQuotas = {
   maxDailyTurns: 100,
   maxDailyTokens: 200_000,
   maxDailySearches: DEFAULT_MAX_DAILY_SEARCHES,
+  maxDailyBrowserPages: DEFAULT_MAX_DAILY_BROWSER_PAGES,
+};
+
+export interface BotBrowserConfig {
+  readonly enabled: boolean;
+  /** Maximum concurrent isolated Chromium contexts across the node (1–4, default 2). */
+  readonly maxConcurrentContexts: number;
+  /** Idle inactivity threshold before closing a user's browser context (default 5 min). */
+  readonly idleTimeoutMs: number;
+  /** Single-step navigation timeout (default 20s). */
+  readonly navigationTimeoutMs: number;
+  /** Per-(botId, accountId, targetHost) sliding-window egress rate limit per minute. */
+  readonly maxDomainRequestsPerMinute: number;
+  /** Per-(botId, accountId) daily page open quota persisted in ledger.sqlite. */
+  readonly maxDailyBrowserPages: number;
+  /** Maximum single downloaded file size in bytes (bounded by sandbox attachment limit). */
+  readonly maxDownloadBytes: number;
+  /** Maximum UTF-8 bytes returned by DOM text/structure extraction (default 32 KiB). */
+  readonly maxExtractBytes: number;
+  /** Maximum screenshot byte size (default 5 MiB). */
+  readonly maxScreenshotBytes: number;
+  /** Maximum tabs/pages allowed per isolated context (1–2, default 2). */
+  readonly maxPagesPerContext: number;
+  /** Optional node-level domain allowlist (local-only; never projected in catalog). */
+  readonly allowedDomains?: readonly string[];
+  /** Optional node-level domain blocklist (local-only; never projected in catalog). */
+  readonly blockedDomains?: readonly string[];
+  /** Allowed destination TCP ports (default [80, 443]). */
+  readonly allowedPorts?: readonly number[];
+  /** Allowed MIME types for `bot_browser_download` (defaults to BOT_ALLOWED_ATTACHMENT_MIME_TYPES). */
+  readonly allowedDownloadMimeTypes?: readonly string[];
+  /** Optional local Chromium executable path (local-only; NEVER exposed in catalog). */
+  readonly executablePath?: string;
+  /**
+   * Explicit opt-in for restricted containers where Chromium sandboxing is unavailable.
+   * Default `false` (never silently enabled); audited whenever enabled.
+   */
+  readonly allowNoSandbox?: boolean;
+}
+
+export const DEFAULT_BOT_BROWSER_CONFIG: BotBrowserConfig = {
+  enabled: false,
+  maxConcurrentContexts: 2,
+  idleTimeoutMs: 5 * 60_000,
+  navigationTimeoutMs: 20_000,
+  maxDomainRequestsPerMinute: 30,
+  maxDailyBrowserPages: DEFAULT_MAX_DAILY_BROWSER_PAGES,
+  maxDownloadBytes: 10 * 1024 * 1024,
+  maxExtractBytes: 32 * 1024,
+  maxScreenshotBytes: 5 * 1024 * 1024,
+  maxPagesPerContext: 2,
+  allowedPorts: [80, 443],
+  allowedDownloadMimeTypes: BOT_ALLOWED_ATTACHMENT_MIME_TYPES,
+  allowNoSandbox: false,
 };
 
 export interface BotModelProviderConfig {
@@ -64,6 +121,7 @@ export interface BotRuntimeConfig {
   readonly listenHost?: string;
   readonly listenPort?: number;
   readonly defaultQuotas?: Partial<BotActorQuotas>;
+  readonly browser?: Partial<BotBrowserConfig>;
   readonly providers?: Readonly<Record<string, BotModelProviderConfig>>;
   readonly bots: readonly BotDefinitionConfig[];
 }
@@ -91,8 +149,66 @@ const DEFAULT_PROVIDER_BASE_URLS: Readonly<Record<string, string>> = {
   ollama: "http://127.0.0.1:11434/v1",
 };
 
+const DOMAIN_RULE_RE =
+  /^(?:\*\.)?\.?[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
+
 function isPositiveFiniteInt(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
+
+function validateDomainRuleList(list: unknown, label: string): readonly string[] | undefined {
+  if (list === undefined) return undefined;
+  if (!Array.isArray(list)) {
+    throw new BotError("protocol/args-invalid", `${label} must be an array of domain rules`);
+  }
+  const out: string[] = [];
+  for (const item of list) {
+    if (typeof item !== "string") {
+      throw new BotError("protocol/args-invalid", `${label} contains non-string domain rule`);
+    }
+    const normalized = item.trim().toLowerCase();
+    if (!normalized || normalized.length > 253 || !DOMAIN_RULE_RE.test(normalized)) {
+      throw new BotError("protocol/args-invalid", `invalid domain rule in ${label}: "${item}"`);
+    }
+    out.push(normalized);
+  }
+  return out;
+}
+
+/**
+ * Resolves the effective node-level browser configuration.
+ * - If `config.browser.enabled` is omitted, defaults to `true` when any bot declares
+ *   the `"browser"` capability pack, otherwise `false`.
+ * - Sensitive local-only fields (`executablePath`, `allowedDomains`, `blockedDomains`)
+ *   stay strictly inside the runtime and are never projected by `projectBotCatalog`.
+ */
+export function resolveBotBrowserConfig(config: BotRuntimeConfig): BotBrowserConfig {
+  const anyBotUsesBrowser = Array.isArray(config.bots)
+    ? config.bots.some(b => Array.isArray(b.capabilityPacks) && b.capabilityPacks.includes("browser"))
+    : false;
+  const raw = config.browser ?? {};
+  const enabled = raw.enabled ?? anyBotUsesBrowser;
+  return {
+    enabled,
+    maxConcurrentContexts: raw.maxConcurrentContexts ?? DEFAULT_BOT_BROWSER_CONFIG.maxConcurrentContexts,
+    idleTimeoutMs: raw.idleTimeoutMs ?? DEFAULT_BOT_BROWSER_CONFIG.idleTimeoutMs,
+    navigationTimeoutMs: raw.navigationTimeoutMs ?? DEFAULT_BOT_BROWSER_CONFIG.navigationTimeoutMs,
+    maxDomainRequestsPerMinute:
+      raw.maxDomainRequestsPerMinute ?? DEFAULT_BOT_BROWSER_CONFIG.maxDomainRequestsPerMinute,
+    maxDailyBrowserPages: raw.maxDailyBrowserPages ?? DEFAULT_BOT_BROWSER_CONFIG.maxDailyBrowserPages,
+    maxDownloadBytes: raw.maxDownloadBytes ?? DEFAULT_BOT_BROWSER_CONFIG.maxDownloadBytes,
+    maxExtractBytes: raw.maxExtractBytes ?? DEFAULT_BOT_BROWSER_CONFIG.maxExtractBytes,
+    maxScreenshotBytes: raw.maxScreenshotBytes ?? DEFAULT_BOT_BROWSER_CONFIG.maxScreenshotBytes,
+    maxPagesPerContext: raw.maxPagesPerContext ?? DEFAULT_BOT_BROWSER_CONFIG.maxPagesPerContext,
+    ...(raw.allowedDomains !== undefined ? { allowedDomains: [...raw.allowedDomains] } : {}),
+    ...(raw.blockedDomains !== undefined ? { blockedDomains: [...raw.blockedDomains] } : {}),
+    allowedPorts: raw.allowedPorts ? [...raw.allowedPorts] : DEFAULT_BOT_BROWSER_CONFIG.allowedPorts,
+    allowedDownloadMimeTypes: raw.allowedDownloadMimeTypes
+      ? [...raw.allowedDownloadMimeTypes]
+      : DEFAULT_BOT_BROWSER_CONFIG.allowedDownloadMimeTypes,
+    ...(raw.executablePath !== undefined ? { executablePath: raw.executablePath } : {}),
+    allowNoSandbox: raw.allowNoSandbox ?? false,
+  };
 }
 
 export function resolveBotQuotas(
@@ -124,6 +240,11 @@ export function resolveBotQuotas(
       bot.quotas?.maxDailySearches ??
       config.defaultQuotas?.maxDailySearches ??
       DEFAULT_BOT_ACTOR_QUOTAS.maxDailySearches,
+    maxDailyBrowserPages:
+      bot.quotas?.maxDailyBrowserPages ??
+      config.defaultQuotas?.maxDailyBrowserPages ??
+      config.browser?.maxDailyBrowserPages ??
+      DEFAULT_BOT_ACTOR_QUOTAS.maxDailyBrowserPages,
   };
 }
 
@@ -197,9 +318,61 @@ export function validateBotRuntimeConfig(config: BotRuntimeConfig): BotRuntimeCo
       !isPositiveFiniteInt(quotas.maxBrowserMinutesPerTurn) ||
       !isPositiveFiniteInt(quotas.maxDailyTurns) ||
       !isPositiveFiniteInt(quotas.maxDailyTokens) ||
-      !isPositiveFiniteInt(quotas.maxDailySearches ?? DEFAULT_MAX_DAILY_SEARCHES)
+      !isPositiveFiniteInt(quotas.maxDailySearches ?? DEFAULT_MAX_DAILY_SEARCHES) ||
+      !isPositiveFiniteInt(quotas.maxDailyBrowserPages ?? DEFAULT_MAX_DAILY_BROWSER_PAGES)
     ) {
       throw new BotError("protocol/args-invalid", `bot ${bot.botId} has invalid positive quotas`);
+    }
+  }
+
+  if (config.browser !== undefined) {
+    if (!config.browser || typeof config.browser !== "object") {
+      throw new BotError("protocol/args-invalid", "browser config must be an object");
+    }
+    const browserCfg = resolveBotBrowserConfig(config);
+    if (typeof browserCfg.enabled !== "boolean") {
+      throw new BotError("protocol/args-invalid", "browser.enabled must be a boolean");
+    }
+    if (
+      !isPositiveFiniteInt(browserCfg.maxConcurrentContexts) ||
+      browserCfg.maxConcurrentContexts < 1 ||
+      browserCfg.maxConcurrentContexts > 4
+    ) {
+      throw new BotError("protocol/args-invalid", "browser.maxConcurrentContexts must be an integer between 1 and 4");
+    }
+    if (
+      !isPositiveFiniteInt(browserCfg.idleTimeoutMs) ||
+      !isPositiveFiniteInt(browserCfg.navigationTimeoutMs) ||
+      !isPositiveFiniteInt(browserCfg.maxDomainRequestsPerMinute) ||
+      !isPositiveFiniteInt(browserCfg.maxDailyBrowserPages) ||
+      !isPositiveFiniteInt(browserCfg.maxDownloadBytes) ||
+      browserCfg.maxDownloadBytes > BOT_DEFAULT_LIMITS.maxAttachmentBytes ||
+      !isPositiveFiniteInt(browserCfg.maxExtractBytes) ||
+      !isPositiveFiniteInt(browserCfg.maxScreenshotBytes) ||
+      !isPositiveFiniteInt(browserCfg.maxPagesPerContext) ||
+      browserCfg.maxPagesPerContext > 2
+    ) {
+      throw new BotError("protocol/args-invalid", "browser config contains invalid numeric limits");
+    }
+    validateDomainRuleList(config.browser.allowedDomains, "browser.allowedDomains");
+    validateDomainRuleList(config.browser.blockedDomains, "browser.blockedDomains");
+    if (config.browser.allowedPorts !== undefined) {
+      if (
+        !Array.isArray(config.browser.allowedPorts) ||
+        config.browser.allowedPorts.length === 0 ||
+        !config.browser.allowedPorts.every(p => isPositiveFiniteInt(p) && p <= 65535)
+      ) {
+        throw new BotError("protocol/args-invalid", "browser.allowedPorts must be non-empty valid TCP port numbers");
+      }
+    }
+    if (
+      config.browser.executablePath !== undefined &&
+      (typeof config.browser.executablePath !== "string" || config.browser.executablePath.trim().length === 0)
+    ) {
+      throw new BotError("protocol/args-invalid", "browser.executablePath must be a non-empty string");
+    }
+    if (config.browser.allowNoSandbox !== undefined && typeof config.browser.allowNoSandbox !== "boolean") {
+      throw new BotError("protocol/args-invalid", "browser.allowNoSandbox must be a boolean");
     }
   }
 

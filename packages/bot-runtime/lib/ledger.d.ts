@@ -65,7 +65,19 @@ export interface BotDailyUsageRow {
     readonly turnsCount: number;
     readonly tokensUsed: number;
     readonly searchCalls: number;
+    readonly browserPages: number;
     readonly updatedAt: number;
+}
+export interface BotBrowserEgressAuditEntry {
+    readonly id?: number;
+    readonly at: number;
+    readonly nodeId: string;
+    readonly botId: string | null;
+    readonly accountId: string | null;
+    readonly targetHost: string;
+    readonly targetPort: number;
+    readonly outcome: "allowed" | "blocked";
+    readonly reason: string;
 }
 export interface BotConfirmationRow extends BotPendingConfirmation {
     readonly nodeId: string;
@@ -150,6 +162,7 @@ export declare class BotLedger {
     }, now?: number): BotDailyUsageRow;
     recordTokenUsage(botId: string, accountId: string, totalTokens: number, now?: number): BotDailyUsageRow;
     checkAndConsumeSearchQuota(botId: string, accountId: string, maxDailySearches: number, now?: number): BotDailyUsageRow;
+    checkAndConsumeBrowserPageQuota(botId: string, accountId: string, maxDailyBrowserPages: number, now?: number): BotDailyUsageRow;
     setGrantStatus(botId: string, accountId: string, status: BotGrantStatus, grantEpoch?: number, now?: number): void;
     getGrantStatus(botId: string, accountId: string): {
         status: BotGrantStatus;
@@ -253,6 +266,22 @@ export declare class BotLedger {
         outcome: string;
     }): void;
     listAudit(limit?: number): BotAuditEntry[];
+    /**
+     * Records a strictly sanitized browser egress decision in `browser_egress_audit`
+     * AND mirrors metadata to `audit_log`. NEVER stores URL paths, query parameters,
+     * page bodies, form data, or cookies.
+     */
+    recordBrowserEgressAudit(entry: {
+        at?: number;
+        nodeId: string;
+        botId?: string | null;
+        accountId?: string | null;
+        targetHost: string;
+        targetPort: number;
+        outcome: "allowed" | "blocked";
+        reason: string;
+    }): void;
+    listBrowserEgressAudit(limit?: number): BotBrowserEgressAuditEntry[];
     purgeUserRecords(botId: string, accountId: string, now?: number): void;
     close(): void;
 }

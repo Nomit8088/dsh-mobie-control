@@ -24,8 +24,10 @@ import {
   type BotTurnUsage,
 } from "@dsh-mobile/protocol";
 import { nodeSha256Hex, type BotAdmissionController } from "../admission.ts";
+import type { BotBrowserManager } from "../capabilities/browser.ts";
 import {
   assembleBotTools,
+  type BotBrowserToolsProvider,
   type BotScheduleToolOperations,
   type BotToolMap,
 } from "../capabilities/registry.ts";
@@ -69,7 +71,8 @@ export interface MastraEngineOptions {
   readonly modelResolver?: BotModelResolver;
   readonly searchByBot?: Readonly<Record<string, BotSearchCapabilityOptions>>;
   readonly defaultSearch?: BotSearchCapabilityOptions;
-  readonly browserToolsProvider?: (scope: BotActorScope) => BotToolMap;
+  readonly browserManager?: BotBrowserManager;
+  readonly browserToolsProvider?: BotBrowserToolsProvider;
   readonly extraToolsProvider?: (scope: BotActorScope) => BotToolMap;
   readonly schedulerTickIntervalMs?: number;
   readonly confirmationTtlMs?: number;
@@ -172,12 +175,42 @@ function describeToolApproval(toolName: string, args: Record<string, unknown>): 
         title: "Confirm schedule deletion",
         summary: `Delete schedule ${String(args.scheduleId ?? "")}`,
       };
+    case "bot_browser_download": {
+      let hostLabel = "external host";
+      try {
+        const parsed = new URL(String(args.url ?? ""));
+        if (parsed.hostname) hostLabel = parsed.hostname;
+      } catch {
+        // leave generic label
+      }
+      return {
+        title: "Confirm file download",
+        summary: `Download external file from ${hostLabel}`,
+      };
+    }
     default:
       return {
         title: `Confirm tool ${toolName}`,
         summary: `Approve invocation of ${toolName}`,
       };
   }
+}
+
+function extractDeliverableIdsFromToolResult(result: unknown): string[] {
+  if (!result || typeof result !== "object") return [];
+  const rec = result as Record<string, unknown>;
+  const ids: string[] = [];
+  if (typeof rec.deliverableId === "string" && rec.deliverableId.length > 0) {
+    ids.push(rec.deliverableId);
+  }
+  if (Array.isArray(rec.deliverableIds)) {
+    for (const id of rec.deliverableIds) {
+      if (typeof id === "string" && id.length > 0 && !ids.includes(id)) {
+        ids.push(id);
+      }
+    }
+  }
+  return ids;
 }
 
 function normalizeUsage(raw: unknown): BotTurnUsage | undefined {
@@ -223,6 +256,7 @@ export class MastraEngine implements BotEngine {
   readonly #ledger: BotLedger;
   readonly #sandbox: BotSandboxFs;
   readonly #admission?: BotAdmissionController;
+  readonly #browserManager: BotBrowserManager | null;
   readonly #storage: LibSQLStore;
   readonly #memory: Memory;
   readonly #mastra: Mastra;
@@ -243,6 +277,7 @@ export class MastraEngine implements BotEngine {
     this.#ledger = options.ledger;
     this.#sandbox = options.sandbox;
     this.#admission = options.admission;
+    this.#browserManager = options.browserManager ?? null;
     this.#now = options.now ?? (() => Date.now());
 
     mkdirSync(options.config.dataDir, { recursive: true });
@@ -332,6 +367,14 @@ export class MastraEngine implements BotEngine {
 
   get memory(): Memory {
     return this.#memory;
+  }
+
+  get browserManager(): BotBrowserManager | null {
+    return this.#browserManager;
+  }
+
+  listActiveBrowserUsers(): ReadonlyArray<{ readonly botId: string; readonly accountId: string }> {
+    return this.#browserManager ? this.#browserManager.listActiveContextUsers() : [];
   }
 
   getActiveTurnSnapshot(botId: string, accountId: string): BotActiveTurnSnapshot | null {
@@ -458,7 +501,12 @@ export class MastraEngine implements BotEngine {
       }
     }
 
-    // 4. Explicitly start Mastra workers so schedules actually fire
+    // 4. Start managed browser egress proxy if enabled (no Chromium launched until tool use)
+    if (this.#browserManager && this.#browserManager.config.enabled) {
+      await this.#browserManager.start();
+    }
+
+    // 5. Explicitly start Mastra workers so schedules actually fire
     await this.#mastra.startWorkers();
     this.#started = true;
     this.#stopped = false;
@@ -479,6 +527,11 @@ export class MastraEngine implements BotEngine {
       waiter.resolve({ kind: "aborted", reason: "cancelled" });
     }
     this.#approvalWaiters.clear();
+
+    // Gracefully close all active Chromium contexts & egress filtering proxy (zero stray child procs)
+    if (this.#browserManager) {
+      await this.#browserManager.closeAll().catch(() => {});
+    }
 
     for (const mcp of this.#mcpClients.splice(0)) {
       await mcp.disconnect().catch(() => {});
@@ -528,12 +581,18 @@ export class MastraEngine implements BotEngine {
       });
     }
 
+    const effectiveBrowserProvider: BotBrowserToolsProvider | undefined =
+      this.#options.browserToolsProvider ??
+      (this.#browserManager && this.#browserManager.config.enabled
+        ? (actorScope, ctx) => this.#browserManager!.createToolsForTurn(actorScope, ctx)
+        : undefined);
+
     const assembled = assembleBotTools({
       scope,
       ledger: this.#ledger,
       scheduleOps: this.makeScheduleOps(),
       search: searchCfg,
-      browserToolsProvider: this.#options.browserToolsProvider,
+      browserToolsProvider: effectiveBrowserProvider,
       extraTools,
       signal,
     });
@@ -718,6 +777,7 @@ export class MastraEngine implements BotEngine {
     }
 
     const deliverables: BotDeliverableSummary[] = [];
+    const seenDeliverableIds = new Set<string>();
     let fullText = "";
     let totalUsage: BotTurnUsage = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
     let hasUsage = false;
@@ -818,7 +878,23 @@ export class MastraEngine implements BotEngine {
               at: this.#now(),
             };
           } else if (cType === "tool-result") {
-            const isErr = Boolean(payload?.isError);
+            const rawResult = payload?.result;
+            const isStructuredError = Boolean(
+              rawResult && typeof rawResult === "object" && (rawResult as { error?: unknown }).error === true,
+            );
+            const isErr = Boolean(payload?.isError) || isStructuredError;
+            const deliverableIds = isErr ? [] : extractDeliverableIdsFromToolResult(rawResult);
+            for (const dlvId of deliverableIds) {
+              if (!seenDeliverableIds.has(dlvId)) {
+                seenDeliverableIds.add(dlvId);
+                const summary = await this.#sandbox
+                  .getDeliverableSummary({ botId: scope.botId, accountId: scope.accountId }, dlvId)
+                  .catch(() => null);
+                if (summary) {
+                  deliverables.push(summary);
+                }
+              }
+            }
             yield {
               type: "tool_progress",
               turnId,
@@ -826,6 +902,7 @@ export class MastraEngine implements BotEngine {
               toolCallId: String(payload?.toolCallId ?? ""),
               toolName: String(payload?.toolName ?? ""),
               phase: isErr ? "failed" : "completed",
+              ...(deliverableIds.length > 0 ? { deliverableIds } : {}),
               at: this.#now(),
             };
           } else if (cType === "tool-error") {
@@ -1591,13 +1668,18 @@ export class MastraEngine implements BotEngine {
       }
     }
 
+    // 4. Close active Chromium browser context & revoke its egress proxy credentials immediately
+    const browserClosed = this.#browserManager
+      ? await this.#browserManager.closeUserContext(botId, accountId, "revoked").catch(() => false)
+      : false;
+
     this.#ledger.appendAudit({
       at: now,
       event: "user.suspended",
       nodeId: this.#config.nodeId,
       botId,
       accountId,
-      subject: `schedules:${scheduleIds.length}`,
+      subject: `schedules:${scheduleIds.length},browser:${browserClosed ? "closed" : "none"}`,
       outcome: "ok",
     });
   }

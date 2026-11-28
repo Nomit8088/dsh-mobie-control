@@ -9,6 +9,7 @@ export interface BotActorQuotas {
     readonly maxDailyTurns: number;
     readonly maxDailyTokens: number;
     readonly maxDailySearches?: number;
+    readonly maxDailyBrowserPages?: number;
 }
 export interface BotActorScope {
     readonly nodeId: string;

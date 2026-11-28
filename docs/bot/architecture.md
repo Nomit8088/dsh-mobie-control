@@ -1,6 +1,6 @@
 # 独立 Bot 运行时与双轨权限模型架构设计
 
-状态：**M1 核心闭环门禁已通过（2026-11-28），具备进入 M2 实施条件**。本文沉淀独立 Bot 运行时（`packages/bot-runtime`）、“工作台 + Bot”三轨正交权限模型与分阶段落地规范。当前仓库已落地 `packages/mobile-protocol/src/bot.ts` 正式 `/bot/v1` 跨端线协议（纯 TS、零 `node:*`）以及 `packages/bot-runtime`（`0.0.0`）的统一 `ledger.sqlite` 真源、`config.ts`、`admission.ts`、`core + search` 能力包、隔离沙箱 FS、`MastraEngine` 与 `/bot/v1` WebSocket 服务端；只读隔离浏览器集成、Gateway v12 双轨控制面与 App 双形态对接按 M2–M4 推进。已上线行为仍以[系统架构](../shared/architecture.md)、[公网平台协议](../shared/platform.md)、[业务协议](../shared/protocol.md)与[安全与权限模型](../shared/security.md)为准，待后续里程碑完成后按[文档维护约定](../documentation.md)合入正式规范。
+状态：**M2 只读隔离浏览器与安全闭环门禁已通过（2026-11-28），具备进入 M3 实施条件**。本文沉淀独立 Bot 运行时（`packages/bot-runtime`）、“工作台 + Bot”三轨正交权限模型与分阶段落地规范。当前仓库已落地 `packages/mobile-protocol/src/bot.ts` 正式 `/bot/v1` 跨端线协议（纯 TS、零 `node:*`）以及 `packages/bot-runtime`（`0.0.0`）的统一 `ledger.sqlite` 真源、`config.ts`、`admission.ts`、`core + search + browser` 能力包、隔离沙箱 FS、增强进程内防 SSRF 过滤代理、`BotBrowserManager`、`MastraEngine` 与 `/bot/v1` WebSocket 服务端；Gateway v12 双轨控制面与 App 双形态对接按 M3–M4 推进。已上线行为仍以[系统架构](../shared/architecture.md)、[公网平台协议](../shared/platform.md)、[业务协议](../shared/protocol.md)与[安全与权限模型](../shared/security.md)为准，待后续里程碑完成后按[文档维护约定](../documentation.md)合入正式规范。
 
 - **日期**：2026-11-28
 - **适用范围**：新增独立模块 `packages/bot-runtime`（规划为独立第四产品 `bot/vX.Y.Z`），以及 `packages/mobile-protocol`、`packages/gateway`、`apps/mobile`（含 Android 原生公网 WSS 通道增量）的对接；`packages/dsh-mobile-bridge` 保持零改动。
@@ -453,6 +453,16 @@ M1 6 项核心交付已在 `packages/mobile-protocol` 与 `packages/bot-runtime`
 3. **流式审批 waiter 须先于 `yield confirm_request` 注册**：`sendTurnStream` 为异步生成器，在 `yield` 处暂停；若调用方在消费 `confirm_request` 当步同步调用 `respondConfirmation`，晚于 `yield` 注册的 waiter 会错过唤醒。`MastraEngine` 已在 `yield` 之前创建并登记审批 promise。
 4. **SQLite 事务内过期校验先提交再抛错**：`ledger.ts` 的 `consumeConfirmation` 在检测到 `now >= expiresAt` 时须在事务内更新 `status = 'expired'` 并提交，退出事务后再抛 `BotError("confirm/expired")`，避免抛错触发 `ROLLBACK` 导致过期记录仍残留为 `pending`。
 5. **本地 Ollama OpenAI-compatible 流式端点默认不回传 `usage`**：本机 `ollama/qwen3:8b` 实时冒烟（26.8s，200 条 delta，终态 `completed`）验证了自定义 OpenAI-compatible 端点接线，但流式 `finish` 块未包含 token 用量；若生产使用同类本地/自建端点并对 token 预算强计量，应显式启用 `stream_options.include_usage` 或配置本地字符估算兜底。
+
+### 8.3 M2 实测结论与避坑记录（2026-11-28）
+
+M2 只读隔离浏览器与安全闭环已在 `packages/bot-runtime` 落地并通过全仓门禁（Node `v24.22.3` + pnpm `11.7.0` + Playwright `1.65.1` Chromium Headless Shell rev 1255：`bot-runtime` 30 pass、`mobile-protocol` 144 pass、`bridge` 601 pass / 5 skipped、`gateway` 168 pass / 2 skipped、`app` 1082 pass / 1 skipped；零改动 `mobile-protocol / bridge / gateway / app`；全仓 typecheck、`pnpm docs:check`、`git diff --check` 零错误且退出后零残留 `chrome-headless-shell` 进程）。以下实测避坑事实已固化进实现并供后续 M3–M4 沿用：
+
+1. **Mastra `1.86.0` `beforeApproval` 钩子抛错默认「继续进入审批门禁」**：核对 `tool-approval-verdict.ts` 并实测确认，`runBeforeApprovalChecks` 捕获除内部 `FGADeniedError` 外的异常后仅记日志并返回 `undefined`，不会阻断 `tool-call-approval`；因此 `bot_browser_download` 的 `beforeApproval` 必须将 URL 静态校验、域名策略与 DNS 解析全部包裹在 `try/catch` 中，任何非法或异常场景显式返回 `{ proceed: false, output }`，确保 SSRF / `file://` 请求 100% fail-closed 且绝不生成确认卡片。
+2. **Playwright `context.route("**/*", ...)` 不拦截顶层 `data:` 导航与服务端 `302` 跳转**：Chromium Headless Shell rev 1255 实测确认，`context.route` 可拦截 `file://`（`ERR_BLOCKED_BY_CLIENT`），Chromium 原生拒绝 `chrome://version`（`ERR_INVALID_URL`），但顶层 `data:text/html,...` 导航不经 `context.route`，且 HTTP `302` 重定向跳转也不再次进入 `context.route`。因此必须三层叠加：① 工具前置与后置 URL 校验；② `page.on("framenavigated")` 仅对非 `http:`/`https:`/`about:blank` 主框架导航异步复位至 `about:blank`（避免与代理 `403` 响应触发的正常错误处理产生导航竞态）；③ 进程内防 SSRF 过滤代理（`<-loopback>` + IP 钉死 + `X-Bot-Egress-Blocked` 响应头，用于精确区分代理阻断与远端站点自身 `403/429`）。
+3. **受控下载暂存与 `browser-profile/` 须与用户沙箱配额解耦**：Chromium 持久化 `userDataDir`（`browser-profile/`）冷启动即占用数 MB 缓存，且 `dl.saveAs()` 落盘在 `staging/browser-dl/` 内；`BotSandboxFs.getUserUsageBytes` 只统计 `staging / attachments / deliverables / downloads` 四类业务目录（`purgeUserData` 仍完整擦除整个用户目录含 `browser-profile/`），且 `downloadFile` 在将暂存文件读入校验缓冲后立即删除 `.part` 再调 `registerDownloadDeliverable`，避免配额双倍计费。
+4. **受控下载临时页与 `maxPagesPerContext` 并发页上限的同步竞态**：`context.newPage()` 会在返回赋值 `internalDownloadPage` 前同步触发 `context.on("page")`；须先置位 `creatingInternalDownloadPage` 标记，防止 `maxPagesPerContext = 1` 时内部受控下载页被弹窗/标签页上限护栏误关。
+5. **动态凭据撤销需同时打断活跃出网连接并防范 DNS 异步 TOCTOU**：`revokeContextCredentials(contextKey)` 除立即从内存表删除凭据并销毁该上下文全部活跃 client/upstream socket 外，代理在 `await resolveAndValidateEgressTarget(...)` 返回后、拨号上游前再次复核 `cred.revoked`，彻底消除退权与异步 DNS 解析并发时的窗口；`BotWssServer.enforcePolicyNow()` 同时巡检无活跃 WS 的闲置浏览器上下文，确保退权后上下文与凭据均立即回收。
 
 ---
 

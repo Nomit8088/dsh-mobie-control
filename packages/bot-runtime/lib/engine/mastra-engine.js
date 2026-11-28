@@ -78,12 +78,44 @@ function describeToolApproval(toolName, args) {
                 title: "Confirm schedule deletion",
                 summary: `Delete schedule ${String(args.scheduleId ?? "")}`,
             };
+        case "bot_browser_download": {
+            let hostLabel = "external host";
+            try {
+                const parsed = new URL(String(args.url ?? ""));
+                if (parsed.hostname)
+                    hostLabel = parsed.hostname;
+            }
+            catch {
+                // leave generic label
+            }
+            return {
+                title: "Confirm file download",
+                summary: `Download external file from ${hostLabel}`,
+            };
+        }
         default:
             return {
                 title: `Confirm tool ${toolName}`,
                 summary: `Approve invocation of ${toolName}`,
             };
     }
+}
+function extractDeliverableIdsFromToolResult(result) {
+    if (!result || typeof result !== "object")
+        return [];
+    const rec = result;
+    const ids = [];
+    if (typeof rec.deliverableId === "string" && rec.deliverableId.length > 0) {
+        ids.push(rec.deliverableId);
+    }
+    if (Array.isArray(rec.deliverableIds)) {
+        for (const id of rec.deliverableIds) {
+            if (typeof id === "string" && id.length > 0 && !ids.includes(id)) {
+                ids.push(id);
+            }
+        }
+    }
+    return ids;
 }
 function normalizeUsage(raw) {
     if (!raw || typeof raw !== "object")
@@ -126,6 +158,7 @@ export class MastraEngine {
     #ledger;
     #sandbox;
     #admission;
+    #browserManager;
     #storage;
     #memory;
     #mastra;
@@ -144,6 +177,7 @@ export class MastraEngine {
         this.#ledger = options.ledger;
         this.#sandbox = options.sandbox;
         this.#admission = options.admission;
+        this.#browserManager = options.browserManager ?? null;
         this.#now = options.now ?? (() => Date.now());
         mkdirSync(options.config.dataDir, { recursive: true });
         const mastraDbPath = options.mastraDbPath ?? join(options.config.dataDir, "mastra.sqlite");
@@ -225,6 +259,12 @@ export class MastraEngine {
     }
     get memory() {
         return this.#memory;
+    }
+    get browserManager() {
+        return this.#browserManager;
+    }
+    listActiveBrowserUsers() {
+        return this.#browserManager ? this.#browserManager.listActiveContextUsers() : [];
     }
     getActiveTurnSnapshot(botId, accountId) {
         for (const handle of this.#activeTurns.values()) {
@@ -343,7 +383,11 @@ export class MastraEngine {
                 }
             }
         }
-        // 4. Explicitly start Mastra workers so schedules actually fire
+        // 4. Start managed browser egress proxy if enabled (no Chromium launched until tool use)
+        if (this.#browserManager && this.#browserManager.config.enabled) {
+            await this.#browserManager.start();
+        }
+        // 5. Explicitly start Mastra workers so schedules actually fire
         await this.#mastra.startWorkers();
         this.#started = true;
         this.#stopped = false;
@@ -363,6 +407,10 @@ export class MastraEngine {
             waiter.resolve({ kind: "aborted", reason: "cancelled" });
         }
         this.#approvalWaiters.clear();
+        // Gracefully close all active Chromium contexts & egress filtering proxy (zero stray child procs)
+        if (this.#browserManager) {
+            await this.#browserManager.closeAll().catch(() => { });
+        }
         for (const mcp of this.#mcpClients.splice(0)) {
             await mcp.disconnect().catch(() => { });
         }
@@ -401,12 +449,16 @@ export class MastraEngine {
                 await loaded.disconnect().catch(() => { });
             });
         }
+        const effectiveBrowserProvider = this.#options.browserToolsProvider ??
+            (this.#browserManager && this.#browserManager.config.enabled
+                ? (actorScope, ctx) => this.#browserManager.createToolsForTurn(actorScope, ctx)
+                : undefined);
         const assembled = assembleBotTools({
             scope,
             ledger: this.#ledger,
             scheduleOps: this.makeScheduleOps(),
             search: searchCfg,
-            browserToolsProvider: this.#options.browserToolsProvider,
+            browserToolsProvider: effectiveBrowserProvider,
             extraTools,
             signal,
         });
@@ -560,6 +612,7 @@ export class MastraEngine {
             signal.addEventListener("abort", onExternalAbort, { once: true });
         }
         const deliverables = [];
+        const seenDeliverableIds = new Set();
         let fullText = "";
         let totalUsage = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
         let hasUsage = false;
@@ -646,7 +699,21 @@ export class MastraEngine {
                         };
                     }
                     else if (cType === "tool-result") {
-                        const isErr = Boolean(payload?.isError);
+                        const rawResult = payload?.result;
+                        const isStructuredError = Boolean(rawResult && typeof rawResult === "object" && rawResult.error === true);
+                        const isErr = Boolean(payload?.isError) || isStructuredError;
+                        const deliverableIds = isErr ? [] : extractDeliverableIdsFromToolResult(rawResult);
+                        for (const dlvId of deliverableIds) {
+                            if (!seenDeliverableIds.has(dlvId)) {
+                                seenDeliverableIds.add(dlvId);
+                                const summary = await this.#sandbox
+                                    .getDeliverableSummary({ botId: scope.botId, accountId: scope.accountId }, dlvId)
+                                    .catch(() => null);
+                                if (summary) {
+                                    deliverables.push(summary);
+                                }
+                            }
+                        }
                         yield {
                             type: "tool_progress",
                             turnId,
@@ -654,6 +721,7 @@ export class MastraEngine {
                             toolCallId: String(payload?.toolCallId ?? ""),
                             toolName: String(payload?.toolName ?? ""),
                             phase: isErr ? "failed" : "completed",
+                            ...(deliverableIds.length > 0 ? { deliverableIds } : {}),
                             at: this.#now(),
                         };
                     }
@@ -1307,13 +1375,17 @@ export class MastraEngine {
                 await this.#mastra.schedules.pause(row.id).catch(() => { });
             }
         }
+        // 4. Close active Chromium browser context & revoke its egress proxy credentials immediately
+        const browserClosed = this.#browserManager
+            ? await this.#browserManager.closeUserContext(botId, accountId, "revoked").catch(() => false)
+            : false;
         this.#ledger.appendAudit({
             at: now,
             event: "user.suspended",
             nodeId: this.#config.nodeId,
             botId,
             accountId,
-            subject: `schedules:${scheduleIds.length}`,
+            subject: `schedules:${scheduleIds.length},browser:${browserClosed ? "closed" : "none"}`,
             outcome: "ok",
         });
     }

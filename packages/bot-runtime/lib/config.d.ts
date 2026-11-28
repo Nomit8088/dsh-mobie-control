@@ -1,7 +1,45 @@
 import { type BotCapabilityPack, type BotDefinitionStatus, type BotDescriptor } from "@dsh-mobile/protocol";
 import type { BotActorQuotas } from "./types.ts";
 export declare const DEFAULT_MAX_DAILY_SEARCHES = 50;
+export declare const DEFAULT_MAX_DAILY_BROWSER_PAGES = 100;
 export declare const DEFAULT_BOT_ACTOR_QUOTAS: BotActorQuotas;
+export interface BotBrowserConfig {
+    readonly enabled: boolean;
+    /** Maximum concurrent isolated Chromium contexts across the node (1–4, default 2). */
+    readonly maxConcurrentContexts: number;
+    /** Idle inactivity threshold before closing a user's browser context (default 5 min). */
+    readonly idleTimeoutMs: number;
+    /** Single-step navigation timeout (default 20s). */
+    readonly navigationTimeoutMs: number;
+    /** Per-(botId, accountId, targetHost) sliding-window egress rate limit per minute. */
+    readonly maxDomainRequestsPerMinute: number;
+    /** Per-(botId, accountId) daily page open quota persisted in ledger.sqlite. */
+    readonly maxDailyBrowserPages: number;
+    /** Maximum single downloaded file size in bytes (bounded by sandbox attachment limit). */
+    readonly maxDownloadBytes: number;
+    /** Maximum UTF-8 bytes returned by DOM text/structure extraction (default 32 KiB). */
+    readonly maxExtractBytes: number;
+    /** Maximum screenshot byte size (default 5 MiB). */
+    readonly maxScreenshotBytes: number;
+    /** Maximum tabs/pages allowed per isolated context (1–2, default 2). */
+    readonly maxPagesPerContext: number;
+    /** Optional node-level domain allowlist (local-only; never projected in catalog). */
+    readonly allowedDomains?: readonly string[];
+    /** Optional node-level domain blocklist (local-only; never projected in catalog). */
+    readonly blockedDomains?: readonly string[];
+    /** Allowed destination TCP ports (default [80, 443]). */
+    readonly allowedPorts?: readonly number[];
+    /** Allowed MIME types for `bot_browser_download` (defaults to BOT_ALLOWED_ATTACHMENT_MIME_TYPES). */
+    readonly allowedDownloadMimeTypes?: readonly string[];
+    /** Optional local Chromium executable path (local-only; NEVER exposed in catalog). */
+    readonly executablePath?: string;
+    /**
+     * Explicit opt-in for restricted containers where Chromium sandboxing is unavailable.
+     * Default `false` (never silently enabled); audited whenever enabled.
+     */
+    readonly allowNoSandbox?: boolean;
+}
+export declare const DEFAULT_BOT_BROWSER_CONFIG: BotBrowserConfig;
 export interface BotModelProviderConfig {
     readonly providerId: string;
     /** Local-only secret; NEVER exported in projected catalog or audit logs. */
@@ -40,6 +78,7 @@ export interface BotRuntimeConfig {
     readonly listenHost?: string;
     readonly listenPort?: number;
     readonly defaultQuotas?: Partial<BotActorQuotas>;
+    readonly browser?: Partial<BotBrowserConfig>;
     readonly providers?: Readonly<Record<string, BotModelProviderConfig>>;
     readonly bots: readonly BotDefinitionConfig[];
 }
@@ -50,6 +89,14 @@ export interface ResolvedProviderCredentials {
     readonly headers?: Readonly<Record<string, string>>;
     readonly api?: "chat" | "responses";
 }
+/**
+ * Resolves the effective node-level browser configuration.
+ * - If `config.browser.enabled` is omitted, defaults to `true` when any bot declares
+ *   the `"browser"` capability pack, otherwise `false`.
+ * - Sensitive local-only fields (`executablePath`, `allowedDomains`, `blockedDomains`)
+ *   stay strictly inside the runtime and are never projected by `projectBotCatalog`.
+ */
+export declare function resolveBotBrowserConfig(config: BotRuntimeConfig): BotBrowserConfig;
 export declare function resolveBotQuotas(config: BotRuntimeConfig, bot: BotDefinitionConfig): BotActorQuotas;
 export declare function validateBotRuntimeConfig(config: BotRuntimeConfig): BotRuntimeConfig;
 export declare function loadBotRuntimeConfig(filePath: string): BotRuntimeConfig;
