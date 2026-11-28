@@ -20,7 +20,15 @@
 - [宿主实现事实](shared/implementation-facts.md)覆盖 Bridge 依赖的带版本 DSH 行为。
 - [功能现状与环境依赖](shared/feature-matrix.md)记录当前实现与部署/环境前提。
 
+## 本机开发环境
+
+- [本机 macOS 工具链](shared/local-toolchain.md)记录本机外置盘上的 Node、Docker/Colima、Playwright 与 Android 构建工具链及使用入口。
+
+## 设计规划
+
+- [独立 Bot 架构与权限设计](bot/architecture.md)记录独立 Bot 运行时（`packages/bot-runtime`）、三轨正交权限模型与分阶段落地计划（设计定稿，待实施）。
+
 ## 仓库维护
 
 - [项目工作约定](../AGENTS.md)与[文档工作约定](AGENTS.md)。
-- [文档维护](documentation.md)与[独立发布](releases.md)。
+- [文档维护](documentation.md)、[独立发布](releases.md)与[本机工具链](shared/local-toolchain.md)。
