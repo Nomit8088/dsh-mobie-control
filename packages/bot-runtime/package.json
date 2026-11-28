@@ -1,0 +1,41 @@
+{
+  "name": "@dsh-mobile/bot-runtime",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "description": "Standalone multi-tenant Personal Agent / Bot runtime for Cetus",
+  "main": "./lib/index.js",
+  "types": "./lib/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./lib/index.d.ts",
+      "default": "./lib/index.js"
+    },
+    "./src/*": "./src/*",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib/**"
+  ],
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "build": "pnpm --filter @dsh-mobile/protocol build && tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.build.json --noEmit",
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "@dsh-mobile/protocol": "workspace:*",
+    "@mastra/core": "1.86.0",
+    "@mastra/libsql": "1.32.0",
+    "@mastra/mcp": "2.11.0",
+    "@mastra/memory": "1.41.3",
+    "playwright-core": "1.65.1",
+    "zod": "^4.2.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.9.0"
+  }
+}
