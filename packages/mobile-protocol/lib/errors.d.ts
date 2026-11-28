@@ -1,4 +1,4 @@
-/** mobile/v2 error codes and wire error envelopes (docs/shared/protocol.md §4.3). */
+/** Business wire error codes and envelopes (docs/shared/protocol.md §4.3). */
 export interface WireError {
     code: string;
     message: string;

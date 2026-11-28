@@ -26,7 +26,7 @@ export const Config = z.object({
    * local Tailscale IP. Other network addresses are rejected.
    */
   host: z.string(),
-  /** TLS listener port for the phone-facing `mobile/v2` WebSocket. */
+  /** TLS listener port for the phone-facing `/mobile/v3` WebSocket. */
   port: z
     .number()
     .step(1)

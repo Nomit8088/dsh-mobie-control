@@ -24,7 +24,7 @@ export declare const Config: z<Schemastery.ObjectS<NoInfer<{
      * local Tailscale IP. Other network addresses are rejected.
      */
     host: z<string, string, "plain">;
-    /** TLS listener port for the phone-facing `mobile/v2` WebSocket. */
+    /** TLS listener port for the phone-facing `/mobile/v3` WebSocket. */
     port: z<number, number, "volatile-defined">;
     /** Display name advertised in `challenge`/`hello_ok`. */
     hostName: z<string, string, "volatile">;
@@ -101,7 +101,7 @@ export declare const Config: z<Schemastery.ObjectS<NoInfer<{
      * local Tailscale IP. Other network addresses are rejected.
      */
     host: z<string, string, "plain">;
-    /** TLS listener port for the phone-facing `mobile/v2` WebSocket. */
+    /** TLS listener port for the phone-facing `/mobile/v3` WebSocket. */
     port: z<number, number, "volatile-defined">;
     /** Display name advertised in `challenge`/`hello_ok`. */
     hostName: z<string, string, "volatile">;

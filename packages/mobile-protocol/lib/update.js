@@ -26,7 +26,7 @@
  */
 import { signBytes, verifyBytes } from "./sign.js";
 import { b64urlDecode, b64urlEncode, concatBytes, utf8 } from "./util.js";
-/** Frozen manifest format tag (distinct from `mobile/v2`, which it rides alongside). */
+/** Frozen manifest format tag (distinct from the business wire protocol). */
 export const UPDATE_MANIFEST_VERSION = "dshmobile/update-apk/v1";
 /** Fixed signing order — adding a field here is a protocol change. */
 export const APK_UPDATE_FIELD_ORDER = [

@@ -4,7 +4,7 @@
 
 ## 构建与运行
 
-使用 Node.js 24 和仓库锁定的 pnpm，从仓库根目录运行。
+使用 Node.js 24 和仓库锁定的 pnpm，从仓库根目录运行。本机 macOS 的工具链入口见[本机 macOS 工具链](../shared/local-toolchain.md)。
 
 ```powershell
 pnpm install --frozen-lockfile

@@ -1,6 +1,6 @@
 # 功能现状与环境依赖
 
-状态：当前维护。源码基线为 App 0.6.10 / Android versionCode 24、Bridge 0.2.0、Gateway 0.0.0。环境结论以目标部署、实际宿主和设备记录为准。[发布规范](../releases.md)
+状态：当前维护。源码基线为 App 0.6.11 / Android versionCode 25、Bridge 0.2.0、Gateway 0.0.0。环境结论以目标部署、实际宿主和设备记录为准。[发布规范](../releases.md)
 
 ## 当前实现
 

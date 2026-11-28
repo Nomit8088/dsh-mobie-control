@@ -33,7 +33,7 @@ pwsh -File tools/android-env/build-android.ps1 -Release
 
 ### macOS 与外置磁盘工具链
 
-Windows 之外可用 [`build-android.sh`](../../tools/android-env/build-android.sh) 在 macOS 构建 Release APK。JDK、Android SDK、NDK、Go 与 Gradle 缓存都放在仓库外的一个目录，可整体置于外置 APFS 磁盘（默认 `CETUS_TOOLCHAIN=/Volumes/EXT-1TB/android-toolchain`，目录布局与一次性安装命令见[构建环境说明](../../tools/android-env/README.md#macos-and-external-toolchains)）。
+Windows 之外可用 [`build-android.sh`](../../tools/android-env/build-android.sh) 在 macOS 构建 Release APK。JDK、Android SDK、NDK、Go 与 Gradle 缓存都放在仓库外的一个目录，可整体置于外置 APFS 磁盘（默认 `CETUS_TOOLCHAIN=/Volumes/EXT-1TB/android-toolchain`，目录布局与一次性安装命令见[构建环境说明](../../tools/android-env/README.md#macos-and-external-toolchains)）。本机实际的工具链路径、版本和 `env.sh` 入口见[本机 macOS 工具链](../shared/local-toolchain.md)。
 
 ```sh
 EXPO_PUBLIC_PLATFORM_ORIGIN=https://<公网 Gateway origin> \

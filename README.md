@@ -29,7 +29,7 @@ Gateway 使用 Node.js + SQLite，账号与审核控制面和 APK 分发使用�
 
 参与开发先读[项目 Agent 工作约定](AGENTS.md)，文档调整遵循[文档维护约定](docs/documentation.md)。
 
-推荐 Node.js 24、pnpm 11.7.0；App 原生构建另需 JDK 17 和 Android SDK。首次安装：
+推荐 Node.js 24、pnpm 11.7.0；App 原生构建另需 JDK 17 和 Android SDK。本机 macOS 的外置盘工具链与入口见[本机 macOS 工具链](docs/shared/local-toolchain.md)。首次安装：
 
 ```powershell
 pnpm install --frozen-lockfile

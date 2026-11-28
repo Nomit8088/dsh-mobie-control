@@ -1,6 +1,6 @@
 # Bridge 开发与配置
 
-状态：当前维护。适用 `@dsh-mobile/bridge` 的构建、DSH 安装、托管和独立连接。命令从仓库根目录执行，推荐 Node.js 24，使用根锁文件与 pnpm 工作区。
+状态：当前维护。适用 `@dsh-mobile/bridge` 的构建、DSH 安装、托管和独立连接。命令从仓库根目录执行，推荐 Node.js 24，使用根锁文件与 pnpm 工作区。本机 macOS 的工具链入口见[本机 macOS 工具链](../shared/local-toolchain.md)。
 
 ## 构建与检查
 

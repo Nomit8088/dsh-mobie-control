@@ -114,8 +114,8 @@ export declare class Bridge {
      * Build and start the platform plane when a trusted public HTTPS origin is
      * configured. Trust bootstrap is best-effort: a network failure halts new
      * platform authorization (the handshake then rejects with
-     * `authority/unavailable`) but never prevents the legacy mobile/v2 bridge
-     * from starting.
+     * `authority/unavailable`); it never prevents the `/mobile/v3` transport
+     * from starting (upgrades then answer 503 until a provider is verified).
      */
     private startPlatformPlane;
     private handleRequest;

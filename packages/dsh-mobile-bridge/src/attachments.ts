@@ -1,5 +1,5 @@
 /**
- * Host-side attachment staging for `mobile/v2` (docs/shared/protocol.md §5.10).
+ * Host-side attachment staging for the `/mobile/v3` business connection (docs/shared/protocol.md §5.10).
  *
  * The phone never sends attachment bytes inside `session/send`: it streams them
  * with `attachment/begin|chunk|commit` and then cites the bridge-minted

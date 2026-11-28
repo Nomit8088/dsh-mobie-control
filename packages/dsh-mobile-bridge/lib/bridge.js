@@ -529,7 +529,7 @@ export class Bridge {
             // Business (mobile/v3) WS admission is gated on the *verified-provider*
             // availability, not merely a running control loop: in production there is
             // no verified provider, so `businessAvailable` is false and /mobile/v3 is
-            // refused at the upgrade. Legacy /mobile/v2 is unaffected when unconfigured.
+            // refused at the upgrade (it answers HTTP 503 until a provider verifies).
             isPlatformAvailable: () => platformPlane !== undefined && platformPlane.businessAvailable,
             platformUnavailableReason: () => platformPlane?.businessAvailabilityDiagnostics().reason ?? "platform-plane-uninitialized",
             onPlatformUnavailableUpgrade: () => { void platformPlane?.tryRecoverProvider().catch(() => undefined); },
@@ -702,8 +702,8 @@ export class Bridge {
      * Build and start the platform plane when a trusted public HTTPS origin is
      * configured. Trust bootstrap is best-effort: a network failure halts new
      * platform authorization (the handshake then rejects with
-     * `authority/unavailable`) but never prevents the legacy mobile/v2 bridge
-     * from starting.
+     * `authority/unavailable`); it never prevents the `/mobile/v3` transport
+     * from starting (upgrades then answer 503 until a provider is verified).
      */
     async startPlatformPlane() {
         const configuredOrigin = this.config.platformOrigin;
