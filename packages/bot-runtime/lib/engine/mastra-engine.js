@@ -238,10 +238,13 @@ export class MastraEngine {
             schedules: {
                 prepare: prepareHook,
                 onFinish: evt => {
+                    const owner = this.#ledger.getScheduleOwner(evt.schedule.id);
                     this.#options.onScheduleFinish?.({
                         scheduleId: evt.schedule.id,
                         outcome: evt.outcome,
                         runId: evt.runId,
+                        ...(owner ? { botId: owner.botId, accountId: owner.accountId, threadId: owner.threadId } : {}),
+                        at: this.#now(),
                     });
                 },
                 onError: evt => {

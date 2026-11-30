@@ -1,8 +1,9 @@
-import { type PlatformErrorCode } from '@dsh-mobile/protocol';
+import { BOT_KEYSET_UPGRADE_REQUIRED_CODE, type PlatformErrorCode } from '@dsh-mobile/protocol';
+export type GatewayHttpErrorCode = PlatformErrorCode | typeof BOT_KEYSET_UPGRADE_REQUIRED_CODE;
 export declare class PlatformHttpError extends Error {
     readonly status: number;
-    readonly code: PlatformErrorCode;
-    constructor(code: PlatformErrorCode, status?: number);
+    readonly code: GatewayHttpErrorCode;
+    constructor(code: GatewayHttpErrorCode, status?: number);
 }
 export type LeasePermissionReason = 'missing-member' | 'missing-phone-grant';
 export declare class LeasePermissionError extends PlatformHttpError {
@@ -11,4 +12,4 @@ export declare class LeasePermissionError extends PlatformHttpError {
 }
 export declare function platformId(prefix: string): string;
 export declare function sha256(value: string | Uint8Array): string;
-export declare function requirePlatform(condition: unknown, code?: PlatformErrorCode): asserts condition;
+export declare function requirePlatform(condition: unknown, code?: GatewayHttpErrorCode): asserts condition;

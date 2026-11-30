@@ -1,4 +1,6 @@
+import { BOT_MIN_APP_VERSION } from '@dsh-mobile/protocol';
 import type { PlatformAccount } from './platform-auth.ts';
+import type { ConsoleBotNodeView } from './platform-bots.ts';
 import { CONSOLE_ROUTES, escape, form, hidden, page, type ConsoleContext } from './platform-console.ts';
 import { hostPath, operationPath, phonePath, reviewReceipt, userPath } from './platform-console-control.ts';
 import type { ConsoleHost, ConsoleHostAccess, ConsoleOperation, ConsolePhone } from './platform-control.ts';
@@ -12,12 +14,13 @@ export const relationshipControlPath = '/admin/relationships';
 
 type Instance = { view: ConsoleHost; access: ConsoleHostAccess; settled: boolean };
 type RelationshipSelection = { accountId?: string; review?: ConsoleOperation; resourceOperation?: ResourceOperation;
-  saved?: boolean; unchangedReview?: boolean; error?: { message: string; node?: string } };
+  saved?: boolean; botSaved?: boolean; firstBotGrant?: boolean; unchangedReview?: boolean; error?: { message: string; node?: string } };
 
 export function consoleRelationships(context: ConsoleContext, accounts: PlatformAccount[], instances: Instance[], phones: ConsolePhone[],
-  resources: ResourceView[], nas: ConsoleNas[], selection: RelationshipSelection = {}): string {
+  resources: ResourceView[], nas: ConsoleNas[], selection: RelationshipSelection = {}, botNodes: ConsoleBotNodeView[] = []): string {
   const data = {
     csrf: context.csrf, control: CONSOLE_ROUTES.control, relationshipControl: relationshipControlPath,
+    botMinAppVersion: BOT_MIN_APP_VERSION,
     selectedAccount: selection.accountId ?? context.principal.account.accountId,
     selectedNode: selection.error?.node,
     accounts: accounts.map(a => ({ id: a.accountId, kind: 'account', name: a.displayName, username: a.username,
@@ -34,20 +37,31 @@ export function consoleRelationships(context: ConsoleContext, accounts: Platform
       hostId: r.hostId, resourceId: r.resourceId, type: r.resourceType, status: r.status, revision: r.revision,
       grants: r.grants, href: `${hostPath(r.hostId)}/resources/${r.resourceId}` })),
     nas: nas.map(r => ({ id: r.resourceId, kind: 'nas', name: r.displayName, accounts: r.accounts, paths: r.paths })),
+    botNodes: botNodes.map(n => ({ id: n.nodeId, kind: 'botNode', name: n.displayName, transport: n.transport,
+      approval: n.approval, status: n.status, contact: n.contact, policy: n.policy, revision: n.desiredRevision,
+      appliedRevision: n.appliedRevision, runtimeVersion: n.runtimeVersion })),
+    bots: botNodes.flatMap(n => n.bots.map(b => ({ id: `${n.nodeId}_${b.botId}`, kind: 'bot', nodeId: n.nodeId, botId: b.botId,
+      name: b.displayName, description: b.description, status: b.status, definitionRevision: b.definitionRevision,
+      capabilityPacks: b.capabilityPacks, allowedModels: b.allowedModels, grants: b.grants }))),
   };
   const json = JSON.stringify(data).replaceAll('<', '\\u003c');
   const options = data.accounts.map(a => `<option value="${escape(a.id)}"${a.id === data.selectedAccount ? ' selected' : ''}>${escape(a.name)} · @${escape(a.username)}</option>`).join('');
   const create = form(relationshipControlPath, context.csrf, hidden('type', 'nas.create') + hidden('resourceId', newNasId())
     + hidden('workspaceAccount', data.selectedAccount) + '<label for="nas-name">共享目录名称</label><input id="nas-name" name="displayName" required maxlength="128" placeholder="例如 项目归档">', '登记 NAS 共享目录');
   const resourceNotice = selection.resourceOperation ? `<p class="notice" role="status">资源授权已提交 <a href="${operationPath(selection.resourceOperation.operationId)}">查看操作与审计</a></p>` : '';
+  const botNotice = selection.botSaved
+    ? selection.firstBotGrant
+      ? `<p id="relationship-bot-saved" class="notice" role="status">Bot 授权已保存。请提示该账号将 App 升级至 ${escape(BOT_MIN_APP_VERSION)} 或更高版本后再连接 Bot。</p>`
+      : '<p id="relationship-bot-saved" class="notice" role="status">Bot 节点或授权设置已保存。</p>'
+    : '';
   const refresh = `${relationshipsPath}/${data.selectedAccount}${selection.error?.node ? `#${selection.error.node}` : ''}`;
-  const body = `${reviewReceipt(selection.review)}${resourceNotice}${selection.saved ? '<p id="relationship-saved" class="notice" role="status">关联设置已保存。</p>' : ''}
+  const body = `${reviewReceipt(selection.review)}${resourceNotice}${botNotice}${selection.saved ? '<p id="relationship-saved" class="notice" role="status">关联设置已保存。</p>' : ''}
     ${selection.unchangedReview ? '<p class="notice" role="status">该审核决定已记录。</p>' : ''}
     ${selection.error ? `<p role="alert">${escape(selection.error.message)} <a href="${escape(refresh)}">刷新状态</a></p>` : ''}
     <div class="relationship" id="relationship" hidden>
       <div class="relationship-bar">
         <label for="relationship-account">账号 <select id="relationship-account">${options}</select></label>
-        <div class="relationship-views" role="group" aria-label="关系视图"><button type="button" id="relationship-instances" aria-pressed="true">实例访问</button><button type="button" id="relationship-resources" aria-pressed="false">资源访问</button></div>
+        <div class="relationship-views" role="group" aria-label="关系视图"><button type="button" id="relationship-instances" aria-pressed="true">实例访问</button><button type="button" id="relationship-resources" aria-pressed="false">资源访问</button><button type="button" id="relationship-bots" aria-pressed="false">Bot 访问</button></div>
         <button type="button" class="button-quiet" id="relationship-review" aria-pressed="false">设备审核 <span id="relationship-review-count"></span></button>
       </div>
       <div class="relationship-work">
@@ -57,6 +71,7 @@ export function consoleRelationships(context: ConsoleContext, accounts: Platform
             <div class="relationship-tray" id="relationship-host-shelf"><div id="relationship-host-tray"></div></div>
             <div class="relationship-tray" id="relationship-nas-shelf"><h2>NAS 共享目录</h2><div id="relationship-nas-tray"></div></div>
             <div class="relationship-tray" id="relationship-resource-shelf"><h2>实例上报资源</h2><div id="relationship-resource-tray"></div></div>
+            <div class="relationship-tray" id="relationship-bot-shelf"><h2>独立 Bot 目录</h2><div id="relationship-bot-tray"></div></div>
           </div>
           <div class="relationship-canvas" id="relationship-canvas" role="region" tabindex="0" aria-label="账号关系画布"><div class="relationship-grid" id="relationship-grid"></div><canvas id="relationship-wires" aria-hidden="true"></canvas></div>
           <div class="relationship-footer">

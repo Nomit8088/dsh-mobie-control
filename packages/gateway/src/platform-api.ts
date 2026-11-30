@@ -1,7 +1,15 @@
 import { randomBytes } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { isPlatformBase64url, parsePlatformSessionInventoryReport, parsePlatformSigned, parsePlatformTimeRequest,
+import {
+  BOT_CONTROL_MAX_WAIT_MS, BOT_NODE_IDENTITY_HEADER, BOT_NODE_POLL_HEADER, BOT_NODE_PROOF_HEADER,
+  PLATFORM_APP_BOTS_PATH, PLATFORM_APP_BOT_PUSH_PREFERENCES_PATH, PLATFORM_APP_BOT_PUSH_RESOLVE_PATH, PLATFORM_APP_BOT_PUSH_STATUS_PATH,
+  PLATFORM_BOT_CONNECT_PATH, PLATFORM_BOT_NODE_CHALLENGES_PATH, PLATFORM_BOT_NODE_CONTROL_ACKS_PATH, PLATFORM_BOT_NODE_CONTROL_PATH,
+  PLATFORM_BOT_NODE_PUSH_EVENTS_PATH, PLATFORM_BOT_NODE_REGISTER_PATH, PLATFORM_BOT_NODE_REPORT_PATH, PLATFORM_BOT_TRUST_KEYS_PATH,
+  botCanonicalJson, isBotNodeId, isPlatformBase64url,
+  parseBotConnectRequest, parseBotNodeChallengeRequest, parseBotNodeControlPollRequest, parseBotNodeHttpSignedProof,
+  parseBotPushEventRequest, parseBotPushPreferencesRequest, parseBotPushResolveRequest, parseBotPushStatusRequest,
+  parsePlatformSessionInventoryReport, parsePlatformSigned, parsePlatformTimeRequest,
   parseOverlayEnrollRequest, parseOverlayNodeRequest, parsePlatformAppVersionReport, parseSessionShareAuthorizationRequest, platformCanonicalJson, platformShareTargetBytes,
   PLATFORM_OVERLAY_ENROLL_PATH as enrollPath, PLATFORM_OVERLAY_NODES_PATH as nodePath, PLATFORM_APP_VERSION_REPORT_PATH, PLATFORM_BRIDGE_SESSION_REPORTS_PATH,
   PLATFORM_BUSINESS_BINDINGS_PATH, PLATFORM_BUSINESS_CONNECT_PATH, PLATFORM_INSTANCE_PRESENCE_HEADER, PLATFORM_INSTANCE_PRESENCE_VERSION,
@@ -14,9 +22,12 @@ import { isPlatformBase64url, parsePlatformSessionInventoryReport, parsePlatform
   PLATFORM_PUSH_CAPABILITIES_VERSION, PLATFORM_PUSH_CAPABILITIES_VERSION_HEADER,
   parsePushChannelRequest, parsePushPreferencesRequest, parsePushResolveRequest, parsePushStatusRequest, parsePushEventRequest, parsePushRecipientsRequest,
   parseWebhookDeleteRequest, parseWebhookSaveRequest, parseWebhookTestRequest,
-  type BusinessLease, type HostPolicySnapshot } from '@dsh-mobile/protocol';
+  type BotNodeProofPurpose, type BusinessLease, type HostPolicySnapshot,
+} from '@dsh-mobile/protocol';
 import { PlatformOverlay } from './platform-overlay.ts';
 import { PlatformAuth } from './platform-auth.ts';
+import { PlatformBots, PlatformBotProofs, type BotNodeProofIdentity } from './platform-bots.ts';
+import { PlatformBotPush } from './platform-bot-push.ts';
 import { PlatformControl, type ControlAck, type ControlDelivery, type ControlIntent } from './platform-control.ts';
 import { validEndpoint, type BusinessEndpoint } from './platform-fixed-domain.ts';
 import { PlatformHttpError, platformId, requirePlatform, sha256 } from './platform-common.ts';
@@ -50,6 +61,7 @@ const proofRoutes = {
   '/api/v1/registrations/phones': ['app-register', 'POST', false],
   '/api/v1/app/instances': ['app-register', 'GET', false],
   '/api/v1/app/registrations': ['app-register', 'GET', false],
+  [PLATFORM_APP_BOTS_PATH]: ['app-register', 'GET', false],
   [PLATFORM_APP_PROFILE_PATH]: ['app-register', 'GET', false],
   [PLATFORM_APP_PROFILE_NAME_PATH]: ['app-register', 'POST', false],
   [PLATFORM_APP_PROFILE_PASSWORD_PATH]: ['app-register', 'POST', false],
@@ -58,6 +70,9 @@ const proofRoutes = {
   [PLATFORM_APP_PUSH_PREFERENCES_PATH]: ['app-register', 'POST', false],
   [PLATFORM_APP_PUSH_RESOLVE_PATH]: ['app-register', 'POST', false],
   [PLATFORM_APP_PUSH_STATUS_PATH]: ['app-register', 'POST', false],
+  [PLATFORM_APP_BOT_PUSH_PREFERENCES_PATH]: ['app-register', 'POST', false],
+  [PLATFORM_APP_BOT_PUSH_RESOLVE_PATH]: ['app-register', 'POST', false],
+  [PLATFORM_APP_BOT_PUSH_STATUS_PATH]: ['app-register', 'POST', false],
   [PLATFORM_APP_PUSH_WEBHOOKS_PATH]: ['app-register', 'GET', false],
   [PLATFORM_APP_PUSH_WEBHOOK_SAVE_PATH]: ['app-register', 'POST', false],
   [PLATFORM_APP_PUSH_WEBHOOK_DELETE_PATH]: ['app-register', 'POST', false],
@@ -65,6 +80,7 @@ const proofRoutes = {
   '/api/v1/business-leases': ['lease-request', 'POST', false],
   [PLATFORM_BUSINESS_BINDINGS_PATH]: ['lease-request', 'POST', false],
   [PLATFORM_BUSINESS_CONNECT_PATH]: ['lease-request', 'POST', false],
+  [PLATFORM_BOT_CONNECT_PATH]: ['lease-request', 'POST', false],
   '/api/v1/bridge/registrations': ['host-register', 'POST', true],
   '/api/v1/bridge/control': ['host-control', 'GET', true],
   '/api/v1/bridge/control-acks': ['host-control-ack', 'POST', true],
@@ -73,16 +89,27 @@ const proofRoutes = {
   [PLATFORM_BRIDGE_PUSH_RECIPIENTS_PATH]: ['host-control', 'POST', true],
   [PLATFORM_BRIDGE_PUSH_EVENTS_PATH]: ['host-control', 'POST', true],
 } as const;
+const botNodeRoutes: Record<string, readonly [BotNodeProofPurpose, 'POST' | 'GET']> = {
+  [PLATFORM_BOT_NODE_REGISTER_PATH]: ['bot-node-register', 'POST'],
+  [PLATFORM_BOT_NODE_REPORT_PATH]: ['bot-node-control', 'POST'],
+  [PLATFORM_BOT_NODE_CONTROL_PATH]: ['bot-node-control', 'GET'],
+  [PLATFORM_BOT_NODE_CONTROL_ACKS_PATH]: ['bot-node-control-ack', 'POST'],
+  [PLATFORM_BOT_NODE_PUSH_EVENTS_PATH]: ['bot-node-push', 'POST'],
+};
+const botNodePathCheck = (p: unknown): p is keyof typeof botNodeRoutes => typeof p === 'string' && Object.hasOwn(botNodeRoutes, p);
 const pathCheck = (p: unknown): p is keyof typeof proofRoutes => typeof p === 'string' && Object.hasOwn(proofRoutes, p);
 const jsonType = /^application\/json(?:;\s*charset=utf-8)?$/i;
 const requestIdCheck = (v: unknown): v is string => operationIdCheck(v) || isPlatformBase64url(v, 16);
 type Target = { path: keyof typeof proofRoutes; bodyDigest: string; deviceId: string | null; publicKey: string | null; hostId: string | null; registrationId: string | null };
 const isAppPushPath = (path: Target['path']) => path === PLATFORM_APP_PUSH_CHANNEL_PATH || path === PLATFORM_APP_PUSH_PREFERENCES_PATH
   || path === PLATFORM_APP_PUSH_RESOLVE_PATH || path === PLATFORM_APP_PUSH_STATUS_PATH;
+const isAppBotPushPath = (path: Target['path']) => path === PLATFORM_APP_BOT_PUSH_PREFERENCES_PATH
+  || path === PLATFORM_APP_BOT_PUSH_RESOLVE_PATH || path === PLATFORM_APP_BOT_PUSH_STATUS_PATH;
 const isAppWebhookPath = (path: Target['path']) => path === PLATFORM_APP_PUSH_WEBHOOKS_PATH
   || path === PLATFORM_APP_PUSH_WEBHOOK_SAVE_PATH || path === PLATFORM_APP_PUSH_WEBHOOK_DELETE_PATH
   || path === PLATFORM_APP_PUSH_WEBHOOK_TEST_PATH;
 const targetFields = { deviceId: nullable(deviceIdCheck), publicKey: nullable(publicKeyCheck), hostId: nullable(hostIdCheck), registrationId: nullable(registrationCheck) };
+const botNodeIdentityFields = { nodeId: isBotNodeId, publicKey: nullable(publicKeyCheck) };
 
 function bearer(req: IncomingMessage): string {
   const value = header(req, 'authorization');
@@ -96,20 +123,27 @@ export class PlatformApi {
   private readonly resources: PlatformResources;
   private readonly nas: PlatformNas;
   private readonly proofs: PlatformProofs;
+  private readonly botProofs: PlatformBotProofs;
   private readonly web: PlatformWeb;
   private readonly versions: PlatformVersionInventory;
   private readonly releaseWeb: PlatformReleaseWeb;
   private readonly polling = new Set<string>();
+  private readonly botPolling = new Set<string>();
 
   private readonly store: PlatformStore;
   private readonly auth: PlatformAuth;
   private readonly control: PlatformControl;
   private readonly signing: PlatformSigning;
   private readonly push: PlatformPush;
+  private readonly bots: PlatformBots;
+  private readonly botPush: PlatformBotPush;
 
   constructor(store: PlatformStore, auth: PlatformAuth, control: PlatformControl, signing: PlatformSigning,
-    releases?: PlatformReleaseCatalog, overlay = new PlatformOverlay(store), push = new PlatformPush(store, control)) {
+    releases?: PlatformReleaseCatalog, overlay = new PlatformOverlay(store), push = new PlatformPush(store, control),
+    bots = new PlatformBots(store, control, signing), botPush = new PlatformBotPush(store, control, bots, null, push.webhooks)) {
     this.push = push;
+    this.bots = bots;
+    this.botPush = botPush;
     this.overlay = overlay;
     this.store = store;
     this.auth = auth;
@@ -118,8 +152,9 @@ export class PlatformApi {
     this.resources = new PlatformResources(store, control);
     this.nas = new PlatformNas(store, control);
     this.proofs = new PlatformProofs(store);
+    this.botProofs = new PlatformBotProofs(store);
     this.versions = new PlatformVersionInventory(store, control);
-    this.web = new PlatformWeb(store, auth, control, this.versions, overlay, push.webhooks);
+    this.web = new PlatformWeb(store, auth, control, this.versions, overlay, push.webhooks, bots);
     this.releaseWeb = new PlatformReleaseWeb(store, auth, control, this.versions, releases);
   }
 
@@ -147,7 +182,7 @@ export class PlatformApi {
     }
     requirePlatform(deviceId && publicKey === null);
     if (path === PLATFORM_APP_PROFILE_PATH || path === PLATFORM_APP_PROFILE_NAME_PATH || path === PLATFORM_APP_PROFILE_PASSWORD_PATH
-      || isAppWebhookPath(path)) {
+      || path === PLATFORM_APP_BOTS_PATH || path === PLATFORM_BOT_CONNECT_PATH || isAppWebhookPath(path)) {
       requirePlatform(header(req, 'cookie') === undefined, 'auth/invalid');
     }
     const principal = path === '/api/v1/auth/refresh' ? this.auth.appRefreshPrincipal(bearer(req))
@@ -159,11 +194,17 @@ export class PlatformApi {
       && row.key_fingerprint === principal.deviceKeyFingerprint, 'auth/invalid');
     let subject: ProofIdentity['subject'] = null;
     if (kind === 'lease-request') {
-      requirePlatform(hostId && registrationId);
-      const registration = this.control.phoneKey(principal.account.accountId, registrationId);
-      requirePlatform(registration?.deviceId === deviceId && registration.keyFingerprint === row.key_fingerprint, 'device/not-approved');
-      subject = { accountId: principal.account.accountId, deviceId, hostId, registrationId };
-    } else if (isAppPushPath(path)) {
+      if (path === PLATFORM_BOT_CONNECT_PATH) {
+        requirePlatform(hostId === null && registrationId);
+        const registration = this.control.phoneKey(principal.account.accountId, registrationId);
+        requirePlatform(registration?.deviceId === deviceId && registration.keyFingerprint === row.key_fingerprint, 'device/not-approved');
+      } else {
+        requirePlatform(hostId && registrationId);
+        const registration = this.control.phoneKey(principal.account.accountId, registrationId);
+        requirePlatform(registration?.deviceId === deviceId && registration.keyFingerprint === row.key_fingerprint, 'device/not-approved');
+        subject = { accountId: principal.account.accountId, deviceId, hostId, registrationId };
+      }
+    } else if (isAppPushPath(path) || isAppBotPushPath(path)) {
       requirePlatform(hostId === null && registrationId && header(req, 'cookie') === undefined, 'auth/invalid');
       const phone = this.control.overlayPhone(principal.account.accountId, registrationId);
       requirePlatform(phone?.deviceId === deviceId && phone.deviceKeyFingerprint === row.key_fingerprint
@@ -240,11 +281,35 @@ export class PlatformApi {
       this.store.rate('trust:keys', 600, 60_000);
       jsonResponse(res, 200, this.signing.keyset(version)); return;
     }
+    if (method === 'GET' && path === PLATFORM_BOT_TRUST_KEYS_PATH) {
+      emptyBody(req);
+      const value = header(req, 'x-platform-keyset-version');
+      const version = value === undefined ? undefined : Number(value);
+      requirePlatform(version === undefined || (String(version) === value && positiveCheck(version)));
+      this.store.rate('trust:bot-keys', 600, 60_000);
+      jsonResponse(res, 200, this.signing.botKeyset(version)); return;
+    }
     if (method === 'POST' && path === '/api/v1/trust/time') {
       this.store.rate('trust:time', 600, 60_000);
       const body = parsePlatformTimeRequest(await jsonBody(req));
       requirePlatform(body && body.origin === this.store.origin && (body.audience.kind !== 'platform' || body.audience.platformId === this.store.issuer));
       jsonResponse(res, 200, this.signing.time(body)); return;
+    }
+    if (method === 'POST' && path === PLATFORM_BOT_NODE_CHALLENGES_PATH) {
+      requirePlatform(header(req, 'authorization') === undefined && header(req, 'cookie') === undefined, 'auth/invalid');
+      this.store.rate('bot:proof:issue', 600, 60_000);
+      const target = parseBotNodeChallengeRequest(await jsonBody(req));
+      requirePlatform(target && botNodePathCheck(target.path));
+      this.store.rate(`bot:proof:issue:${target.nodeId}`, 180, 60_000);
+      const [purpose, expectedMethod] = botNodeRoutes[target.path]!;
+      jsonResponse(res, 201, this.botProofs.create(
+        { path: target.path, bodyDigest: target.bodyDigest, purpose, method: expectedMethod },
+        () => this.botNodeIdentity(target.path, target.nodeId, target.publicKey),
+      ));
+      return;
+    }
+    if (botNodePathCheck(path) && method === botNodeRoutes[path]![1] && header(req, BOT_NODE_PROOF_HEADER) !== undefined) {
+      await this.provenBotNode(req, res, path); return;
     }
     if (method === 'POST' && path === '/api/v1/auth/challenges') {
       this.store.rate('proof:issue:ingress', 6_600, 60_000);
@@ -265,7 +330,9 @@ export class PlatformApi {
       await this.proven(req, res, path); return;
     }
     if (await this.releaseWeb.handle(req, res, path) || await this.web.handle(req, res, path)) return;
-    if (pathCheck(path) && method === proofRoutes[path][1]) throw new PlatformHttpError('auth/invalid');
+    if ((pathCheck(path) && method === proofRoutes[path][1]) || (botNodePathCheck(path) && method === botNodeRoutes[path]![1])) {
+      throw new PlatformHttpError('auth/invalid');
+    }
     throw new PlatformHttpError('resource/not-found');
   }
 
@@ -337,6 +404,21 @@ export class PlatformApi {
         const input = parsePushResolveRequest(body);
         requirePlatform(input);
         jsonResponse(res, 200, consume(now => this.push.resolve(pushIdentity(input.registrationId), input.deliveryId, now))); return;
+      }
+      case PLATFORM_APP_BOT_PUSH_PREFERENCES_PATH: {
+        const input = parseBotPushPreferencesRequest(body);
+        requirePlatform(input);
+        jsonResponse(res, 200, consume(now => this.botPush.writePreferences(pushIdentity(input.registrationId), input, now))); return;
+      }
+      case PLATFORM_APP_BOT_PUSH_STATUS_PATH: {
+        const input = parseBotPushStatusRequest(body);
+        requirePlatform(input);
+        jsonResponse(res, 200, consume(now => this.botPush.status(pushIdentity(input.registrationId), input.nodeId, input.botId, now))); return;
+      }
+      case PLATFORM_APP_BOT_PUSH_RESOLVE_PATH: {
+        const input = parseBotPushResolveRequest(body);
+        requirePlatform(input);
+        jsonResponse(res, 200, consume(now => this.botPush.resolve(pushIdentity(input.registrationId), input.deliveryId, now))); return;
       }
       case PLATFORM_APP_PUSH_WEBHOOKS_PATH: {
         const result = consume(() => {
@@ -460,6 +542,34 @@ export class PlatformApi {
           if (path === '/api/v1/app/registrations') return this.control.registrations(accountId);
           return header(req, PLATFORM_INSTANCE_PRESENCE_HEADER) === PLATFORM_INSTANCE_PRESENCE_VERSION
             ? this.control.appComputerDirectory(accountId, now) : this.control.instances(accountId);
+        }));
+        return;
+      }
+      case PLATFORM_APP_BOTS_PATH: {
+        jsonResponse(res, 200, consume(now => {
+          const current = this.auth.appAccessPrincipal(bearer(req), identity().keyFingerprint);
+          requirePlatform(current, 'auth/invalid');
+          return this.bots.appBots(current.account.accountId, now);
+        }));
+        return;
+      }
+      case PLATFORM_BOT_CONNECT_PATH: {
+        const input = parseBotConnectRequest(body);
+        requirePlatform(input);
+        jsonResponse(res, 200, consume(now => {
+          const device = identity();
+          const current = this.auth.appAccessPrincipal(bearer(req), device.keyFingerprint);
+          requirePlatform(current && device.loginSessionId === current.loginSessionId
+            && context.registrationId === input.registrationId, 'auth/invalid');
+          return this.bots.botConnect({
+            accountId: current.account.accountId,
+            loginSessionId: current.loginSessionId,
+            deviceId: device.issuer,
+            deviceKeyFingerprint: device.keyFingerprint,
+            nodeId: input.nodeId,
+            botId: input.botId,
+            registrationId: input.registrationId,
+          }, now);
         }));
         return;
       }
@@ -621,6 +731,128 @@ export class PlatformApi {
           return { hostId, now, result: this.controlResult(hostId, ack, now) };
         });
         this.control.noteHostContact(hostId, now);
+        jsonResponse(res, 200, result); return;
+      }
+    }
+  }
+
+  private botNodeIdentity(path: string, nodeId: string, publicKey: string | null): BotNodeProofIdentity {
+    requirePlatform(isBotNodeId(nodeId));
+    const pinned = (path === PLATFORM_BOT_NODE_REPORT_PATH || path === PLATFORM_BOT_NODE_PUSH_EVENTS_PATH)
+      ? this.bots.approvedNodeKey(nodeId)
+      : this.bots.nodeKey(nodeId);
+    if (path === PLATFORM_BOT_NODE_REGISTER_PATH) {
+      requirePlatform(publicKey && (!pinned || pinned.publicKey === publicKey), 'auth/invalid');
+      return { nodeId, publicKey, keyFingerprint: ed25519Fingerprint(publicKey) };
+    }
+    requirePlatform(pinned && publicKey === null, 'auth/invalid');
+    return { nodeId, ...pinned };
+  }
+
+  private async pollBotNode(
+    req: IncomingMessage,
+    res: ServerResponse,
+    nodeId: string,
+    afterCursor: number,
+    reconcileOperationIds: readonly string[],
+    waitMs: number,
+  ): Promise<unknown> {
+    requirePlatform(this.botPolling.size < 128 && !this.botPolling.has(nodeId), 'rate/limited');
+    this.botPolling.add(nodeId);
+    const ac = new AbortController();
+    const abort = () => ac.abort();
+    req.once('close', abort);
+    res.once('close', abort);
+    const deadline = performance.now() + Math.min(waitMs, BOT_CONTROL_MAX_WAIT_MS);
+    try {
+      while (!res.destroyed && !req.socket.destroyed) {
+        const { response, now } = this.store.transaction(now => {
+          requirePlatform(this.bots.nodeKey(nodeId), 'auth/invalid');
+          return { response: this.bots.poll(nodeId, afterCursor, reconcileOperationIds, now), now };
+        });
+        this.bots.noteNodeContact(nodeId, now);
+        if (response.deliveries.length || response.reconciliation.length || response.restrictionPendingRevision !== null
+          || performance.now() >= deadline) {
+          return response;
+        }
+        const remaining = Math.max(1, Math.min(1_000, deadline - performance.now()));
+        await this.bots.waitForNodeActivity(nodeId, remaining, ac.signal);
+      }
+      return null;
+    } finally {
+      req.off('close', abort);
+      res.off('close', abort);
+      this.botPolling.delete(nodeId);
+    }
+  }
+
+  private async provenBotNode(req: IncomingMessage, res: ServerResponse, path: string): Promise<void> {
+    requirePlatform(header(req, 'authorization') === undefined && header(req, 'cookie') === undefined, 'auth/invalid');
+    this.store.rate('bot:proof:use', 600, 60_000);
+    const [purpose, method] = botNodeRoutes[path]!;
+    const proof = parseBotNodeHttpSignedProof(encodedHeader(req, BOT_NODE_PROOF_HEADER));
+    requirePlatform(proof, 'auth/invalid');
+    const context = exact(encodedHeader(req, BOT_NODE_IDENTITY_HEADER), botNodeIdentityFields);
+    let body: unknown;
+    let bodyDigest: string;
+    if (method === 'GET') {
+      emptyBody(req);
+      const poll = parseBotNodeControlPollRequest(encodedHeader(req, BOT_NODE_POLL_HEADER));
+      requirePlatform(poll);
+      body = poll;
+      bodyDigest = sha256(botCanonicalJson(poll));
+    } else {
+      const bytes = await readBytes(req, jsonType);
+      body = parseCanonical(bytes);
+      bodyDigest = sha256(bytes);
+    }
+    const request = { path, method, purpose, bodyDigest };
+    const identity = () => this.botNodeIdentity(path, context.nodeId, context.publicKey);
+    const id = proof.payload.challenge.challengeId;
+    const consume = <T>(fn: (now: number) => T): T => this.botProofs.consume(id, proof, request, identity, fn);
+    switch (path) {
+      case PLATFORM_BOT_NODE_REGISTER_PATH: {
+        const { registered, now } = consume(now => {
+          const node = identity();
+          const registered = this.bots.registerNode(body);
+          requirePlatform(registered.nodeId === node.nodeId && registered.publicKey === node.publicKey, 'auth/invalid');
+          return { registered, now };
+        });
+        this.bots.noteNodeContact(registered.nodeId, now);
+        jsonResponse(res, 202, registered); return;
+      }
+      case PLATFORM_BOT_NODE_REPORT_PATH: {
+        const { nodeId, now, result } = consume(now => {
+          const nodeId = identity().nodeId;
+          return { nodeId, now, result: this.bots.reportCatalog(nodeId, body, now) };
+        });
+        this.bots.noteNodeContact(nodeId, now);
+        jsonResponse(res, 200, result); return;
+      }
+      case PLATFORM_BOT_NODE_CONTROL_PATH: {
+        const pollInput = parseBotNodeControlPollRequest(body);
+        requirePlatform(pollInput);
+        const { nodeId, now } = consume(now => ({ nodeId: identity().nodeId, now }));
+        this.bots.noteNodeContact(nodeId, now);
+        const result = await this.pollBotNode(req, res, nodeId, pollInput.afterCursor, pollInput.reconcileOperationIds, pollInput.waitMs);
+        if (!res.destroyed) jsonResponse(res, 200, result); return;
+      }
+      case PLATFORM_BOT_NODE_CONTROL_ACKS_PATH: {
+        const { nodeId, now, result } = consume(now => {
+          const nodeId = identity().nodeId;
+          return { nodeId, now, result: this.bots.ack(nodeId, body, now) };
+        });
+        this.bots.noteNodeContact(nodeId, now);
+        jsonResponse(res, 200, result); return;
+      }
+      case PLATFORM_BOT_NODE_PUSH_EVENTS_PATH: {
+        const input = parseBotPushEventRequest(body);
+        requirePlatform(input);
+        const { nodeId, now, result } = consume(now => {
+          const nodeId = identity().nodeId;
+          return { nodeId, now, result: this.botPush.writeEvent(nodeId, input, now) };
+        });
+        this.bots.noteNodeContact(nodeId, now);
         jsonResponse(res, 200, result); return;
       }
     }

@@ -1,4 +1,5 @@
 import type { PlatformAccount } from './platform-auth.ts';
+import type { ConsoleBotNodeView } from './platform-bots.ts';
 import { type ConsoleContext } from './platform-console.ts';
 import type { ConsoleHost, ConsoleHostAccess, ConsoleOperation, ConsolePhone } from './platform-control.ts';
 import type { ConsoleNas } from './platform-nas.ts';
@@ -15,11 +16,13 @@ type RelationshipSelection = {
     review?: ConsoleOperation;
     resourceOperation?: ResourceOperation;
     saved?: boolean;
+    botSaved?: boolean;
+    firstBotGrant?: boolean;
     unchangedReview?: boolean;
     error?: {
         message: string;
         node?: string;
     };
 };
-export declare function consoleRelationships(context: ConsoleContext, accounts: PlatformAccount[], instances: Instance[], phones: ConsolePhone[], resources: ResourceView[], nas: ConsoleNas[], selection?: RelationshipSelection): string;
+export declare function consoleRelationships(context: ConsoleContext, accounts: PlatformAccount[], instances: Instance[], phones: ConsolePhone[], resources: ResourceView[], nas: ConsoleNas[], selection?: RelationshipSelection, botNodes?: ConsoleBotNodeView[]): string;
 export {};

@@ -1,5 +1,6 @@
 import { type ServerOptions as HttpsOptions } from 'node:https';
 import type { OverlayCloud } from './platform-overlay-cloud.ts';
+import { PlatformBots } from './platform-bots.ts';
 import type { PushProvider } from './platform-push-provider.ts';
 import { type PlatformWebhookOptions } from './platform-webhook.ts';
 import type { ApkSignatureConfig } from './platform-apk-signature.ts';
@@ -11,6 +12,7 @@ import { PlatformStore, type PlatformStoreOptions } from './platform-store.ts';
 export declare function platformServices(store: PlatformStore, fixture?: PlatformControlTestCapability, signing?: PlatformSigning): {
     control: PlatformControl;
     auth: PlatformAuth;
+    bots: PlatformBots;
 };
 export interface PlatformDistributionOptions {
     root: string;

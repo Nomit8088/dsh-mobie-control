@@ -150,6 +150,119 @@ export function buildWebhookRequest(channel, rawUrl, secret, context, now) {
         }
     }
 }
+const BOT_EVENT_COPY = {
+    'bot/turn-ended': {
+        title: '[Cetus Bot] 回合已完成',
+        summary: 'Bot 回合已完成，请打开 Cetus App 查看结果。',
+        urgent: false,
+    },
+    'bot/confirm-request': {
+        title: '[Cetus Bot] 待确认操作',
+        summary: '有新的待确认操作等待处理，请打开 Cetus App 查看详情。',
+        urgent: true,
+    },
+    'bot/schedule-fired': {
+        title: '[Cetus Bot] 定时任务已触发',
+        summary: 'Bot 定时任务已触发，请打开 Cetus App 查看结果。',
+        urgent: false,
+    },
+};
+function sanitizeDisplayName(name, fallback) {
+    const cleaned = name.replace(/[\u0000-\u001f\u007f-\u009f]/gu, '').trim();
+    if (!cleaned)
+        return fallback;
+    return Array.from(cleaned).slice(0, 80).join('');
+}
+/**
+ * Formats strictly desensitized Bot notification payloads.
+ * Zero conversation text, prompts, tool args, or local paths ever leave Gateway.
+ */
+export function buildBotWebhookRequest(channel, rawUrl, secret, context, now) {
+    const copy = BOT_EVENT_COPY[context.kind];
+    const botName = sanitizeDisplayName(context.botDisplayName, '未命名 Bot');
+    const when = formatUtcTime(context.occurredAt);
+    const title = copy.title;
+    const body = `Bot：${botName}\n时间：${when}\n${copy.summary}`;
+    const urgent = copy.urgent;
+    const textContent = `${title}\n${body}`;
+    switch (channel) {
+        case 'feishu': {
+            const payload = { msg_type: 'text', content: { text: textContent } };
+            if (secret) {
+                const timestamp = String(Math.floor(now / 1000));
+                payload.timestamp = timestamp;
+                payload.sign = createHmac('sha256', `${timestamp}\n${secret}`).digest('base64');
+            }
+            return { url: rawUrl, headers: { 'content-type': 'application/json; charset=utf-8' }, body: JSON.stringify(payload) };
+        }
+        case 'wecom':
+            return {
+                url: rawUrl,
+                headers: { 'content-type': 'application/json; charset=utf-8' },
+                body: JSON.stringify({ msgtype: 'text', text: { content: textContent } }),
+            };
+        case 'dingtalk': {
+            let targetUrl = rawUrl;
+            if (secret) {
+                const timestamp = String(now);
+                const sign = createHmac('sha256', secret).update(`${timestamp}\n${secret}`).digest('base64');
+                const parsed = new URL(rawUrl);
+                parsed.searchParams.set('timestamp', timestamp);
+                parsed.searchParams.set('sign', sign);
+                targetUrl = parsed.toString();
+            }
+            return {
+                url: targetUrl,
+                headers: { 'content-type': 'application/json; charset=utf-8' },
+                body: JSON.stringify({ msgtype: 'text', text: { content: textContent } }),
+            };
+        }
+        case 'bark': {
+            const headers = { 'content-type': 'application/json; charset=utf-8' };
+            if (secret)
+                headers.authorization = `Bearer ${secret}`;
+            return {
+                url: rawUrl,
+                headers,
+                body: JSON.stringify({ title, body, group: 'Cetus Bot', level: urgent ? 'timeSensitive' : 'active' }),
+            };
+        }
+        case 'gotify': {
+            const headers = { 'content-type': 'application/json; charset=utf-8' };
+            if (secret)
+                headers['x-gotify-key'] = secret;
+            return {
+                url: rawUrl,
+                headers,
+                body: JSON.stringify({ title, message: body, priority: urgent ? 8 : 5 }),
+            };
+        }
+        case 'generic': {
+            const payload = JSON.stringify({
+                schemaVersion: 1,
+                targetKind: 'bot',
+                event: context.kind,
+                bot: { nodeId: context.nodeId, botId: context.botId, displayName: botName },
+                occurredAt: context.occurredAt,
+                expiresAt: context.expiresAt,
+                title,
+                summary: copy.summary,
+            });
+            const timestamp = String(Math.floor(now / 1000));
+            const headers = {
+                'content-type': 'application/json; charset=utf-8',
+                'x-cetus-event': context.kind,
+                'x-cetus-delivery': context.deliveryId,
+                'x-cetus-timestamp': timestamp,
+            };
+            if (secret) {
+                const sig = createHmac('sha256', secret).update(`${timestamp}.${payload}`).digest('hex');
+                headers['x-cetus-signature-256'] = `sha256=${sig}`;
+            }
+            return { url: rawUrl, headers, body: payload };
+        }
+    }
+}
 function tryJsonObject(raw) {
     try {
         const parsed = JSON.parse(raw);

@@ -10,7 +10,8 @@ import { PlatformSigning } from './platform-signing.ts';
 import { PlatformStore, witnessOutsideDirectory } from './platform-store.ts';
 
 export const platformCommands = ['platform-init', 'platform-start', 'platform-bootstrap', 'platform-recover',
-  'platform-status', 'platform-audit', 'platform-publish-keyset'] as const;
+  'platform-status', 'platform-audit', 'platform-publish-keyset',
+  'platform-bot-init-keyset', 'platform-bot-publish-keyset'] as const;
 
 export interface PlatformCliOptions {
   'data-dir'?: string; witness?: string; origin?: string; 'signing-key-file'?: string;
@@ -42,7 +43,8 @@ export async function runPlatformCommand(cmd: string, values: PlatformCliOptions
   }
   const options = { dbPath, origin, witnessPath };
   const keyFile = values['signing-key-file'];
-  if (cmd === 'platform-start' || cmd === 'platform-init' || cmd === 'platform-publish-keyset') {
+  if (cmd === 'platform-start' || cmd === 'platform-init' || cmd === 'platform-publish-keyset'
+    || cmd === 'platform-bot-init-keyset' || cmd === 'platform-bot-publish-keyset') {
     if (!keyFile) throw new Error('platform signing requires --signing-key-file <Ed25519 PEM>');
   }
   if (cmd === 'platform-start') {
@@ -90,14 +92,27 @@ export async function runPlatformCommand(cmd: string, values: PlatformCliOptions
     return;
   }
   if ((cmd === 'platform-bootstrap' || cmd === 'platform-recover') && !values.username) throw new Error('--username required');
-  if (cmd === 'platform-publish-keyset' && !values['keyset-file']) throw new Error('--keyset-file required');
+  if ((cmd === 'platform-publish-keyset' || cmd === 'platform-bot-publish-keyset') && !values['keyset-file']) throw new Error('--keyset-file required');
   const signingKey = keyFile ? readFileSync(resolve(keyFile)) : null;
   const candidate = values['keyset-file'] ? parseCanonical(readFileSync(resolve(values['keyset-file']))) : null;
   const store = new PlatformStore({ ...options, initialize: cmd === 'platform-init' });
   try {
-    if (cmd === 'platform-init' || cmd === 'platform-publish-keyset') {
+    if (cmd === 'platform-init') {
       const signing = new PlatformSigning(store, signingKey!);
-      const result = cmd === 'platform-init' ? signing.initialize() : signing.publish(candidate);
+      const result = store.transaction(() => {
+        const fresh = store.db.prepare('SELECT 1 FROM platform_trust LIMIT 1').get() === undefined;
+        const primary = signing.initialize();
+        if (fresh) signing.initializeBotKeyset({ recordAudit: false });
+        return primary;
+      });
+      console.log(JSON.stringify({ issuer: store.issuer, kid: signing.kid, version: result.payload.version }));
+    } else if (cmd === 'platform-publish-keyset') {
+      const signing = new PlatformSigning(store, signingKey!);
+      const result = signing.publish(candidate);
+      console.log(JSON.stringify({ issuer: store.issuer, kid: signing.kid, version: result.payload.version }));
+    } else if (cmd === 'platform-bot-init-keyset' || cmd === 'platform-bot-publish-keyset') {
+      const signing = new PlatformSigning(store, signingKey!);
+      const result = cmd === 'platform-bot-init-keyset' ? signing.initializeBotKeyset() : signing.publishBotKeyset(candidate);
       console.log(JSON.stringify({ issuer: store.issuer, kid: signing.kid, version: result.payload.version }));
     } else {
       const { auth } = platformServices(store);

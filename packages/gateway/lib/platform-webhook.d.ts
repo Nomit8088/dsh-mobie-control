@@ -9,9 +9,9 @@ export interface PlatformWebhookOptions {
 export declare function webhookPushEnabledFromEnv(env?: NodeJS.ProcessEnv): boolean;
 export declare class PlatformWebhook {
     readonly enabled: boolean;
+    readonly transport: WebhookTransport;
     private readonly store;
     private readonly control;
-    private readonly transport;
     constructor(store: PlatformStore, control: PlatformControl, options?: PlatformWebhookOptions);
     private get;
     private all;

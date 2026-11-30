@@ -267,7 +267,7 @@ export class BotAdmissionController {
    */
   applySignedPolicy(
     signedPolicy: BotSigned<"bot-policy">,
-    options: { allowRevisionReset?: boolean } = {},
+    options: { allowRevisionReset?: boolean; controlCursor?: number } = {},
   ): PolicyApplyDiff {
     const time = this.getEffectiveTime();
     const keyset = this.getKeyset();
@@ -348,6 +348,50 @@ export class BotAdmissionController {
       policyRevision: nextPolicy.policyRevision,
       revokedUserBots,
       revokedLoginSessions: nextPolicy.revokedLoginSessions.map(r => r.loginSessionId),
+    };
+  }
+
+  /**
+   * Verifies a Gateway-signed standalone `bot-login-revocation` envelope and persists it
+   * into `ledger.sqlite` (optionally advancing `control_cursor` atomically).
+   */
+  applyLoginRevocation(
+    signedRevocation: BotSigned<"bot-login-revocation">,
+    options: { controlCursor?: number } = {},
+  ): { readonly loginSessionId: string; readonly accountId: string; readonly operationId: string } {
+    const time = this.getEffectiveTime();
+    const keyset = this.getKeyset();
+    if (!keyset) {
+      throw new BotError("authority/unavailable", "platform keyset not bootstrapped");
+    }
+    const verified = verifyBotSigned(signedRevocation, {
+      purpose: "bot-login-revocation",
+      issuer: this.#config.platformId,
+      audience: { kind: "bot-node", nodeId: this.#config.nodeId },
+      keyset,
+      time,
+      verify: nodeVerifyEd25519,
+    });
+    if (!verified.ok) {
+      throw new BotError(verified.error, "signed login revocation verification failed");
+    }
+    const payload = verified.value.payload;
+    if (payload.nodeId !== this.#config.nodeId) {
+      throw new BotError("auth/invalid", "login revocation nodeId mismatch");
+    }
+    this.#ledger.recordLoginRevocation(payload, time.now, options.controlCursor);
+    this.#ledger.appendAudit({
+      at: time.now,
+      event: "login.revoked",
+      nodeId: this.#config.nodeId,
+      accountId: payload.accountId,
+      subject: payload.loginSessionId,
+      outcome: "ok",
+    });
+    return {
+      loginSessionId: payload.loginSessionId,
+      accountId: payload.accountId,
+      operationId: payload.operationId,
     };
   }
 
@@ -545,7 +589,8 @@ export class BotAdmissionController {
     if (
       policy.revokedLoginSessions.some(
         r => r.nodeId === policy.nodeId && r.loginSessionId === lease.loginSessionId,
-      )
+      ) ||
+      this.#ledger.isLoginSessionRevoked(lease.loginSessionId, time.now)
     ) {
       return { ok: false, code: "permission/denied", revokeReason: "login_revoked" };
     }

@@ -8,6 +8,8 @@ import { MAX_ARTIFACT_BYTES } from './updates.ts';
 import { PlatformOverlay } from './platform-overlay.ts';
 import type { OverlayCloud } from './platform-overlay-cloud.ts';
 import { PlatformApi } from './platform-api.ts';
+import { PlatformBots } from './platform-bots.ts';
+import { PlatformBotPush } from './platform-bot-push.ts';
 import { PlatformPush } from './platform-push.ts';
 import type { PushProvider } from './platform-push-provider.ts';
 import { PlatformWebhook, type PlatformWebhookOptions } from './platform-webhook.ts';
@@ -23,9 +25,20 @@ import { PlatformSigning } from './platform-signing.ts';
 import { PlatformStore, type PlatformStoreOptions } from './platform-store.ts';
 
 export function platformServices(store: PlatformStore, fixture?: PlatformControlTestCapability, signing?: PlatformSigning) {
-  const control = new PlatformControl(store, fixture, signing && (() => signing.hostPolicySigningDeadline()));
+  let bots: PlatformBots | undefined;
+  const control = new PlatformControl(
+    store,
+    fixture,
+    signing && (() => signing.hostPolicySigningDeadline()),
+    (now, accountId, registrationId, restrictive, parentOperationId) => {
+      bots?.projectPhoneChange(now, accountId, registrationId, restrictive, parentOperationId);
+    },
+  );
+  bots = new PlatformBots(store, control, signing);
+  const activeBots = bots;
   const auth = new PlatformAuth(store, (loginId, accountId, now, parentOperationId) => {
     control.projectLoginRevocation(now, accountId, loginId, now, parentOperationId);
+    activeBots.projectLoginRevocation(now, accountId, loginId, now, parentOperationId);
     if (!signing) return;
     for (const revocation of control.loginRevocations(loginId)) {
       try {
@@ -37,8 +50,21 @@ export function platformServices(store: PlatformStore, fixture?: PlatformControl
         store.audit(now, 'revocation.signing-pending', 'local:signer', revocation.operationId);
       }
     }
-  }, (accountId, now, parentOperationId) => control.projectAccountPolicy(now, accountId, parentOperationId));
-  return { control, auth };
+    if (signing.hasBotKeyset()) {
+      for (const revocation of activeBots.loginRevocations(loginId)) {
+        try {
+          signing.signBotLoginRevocation(revocation, revocation.operationId);
+        } catch (error) {
+          if (!(error instanceof PlatformHttpError) || (error.code !== 'authority/unavailable' && error.code !== 'bot/keyset-upgrade-required')) throw error;
+          store.audit(now, 'bot.revocation.signing-pending', 'local:signer', revocation.operationId);
+        }
+      }
+    }
+  }, (accountId, now, parentOperationId) => {
+    control.projectAccountPolicy(now, accountId, parentOperationId);
+    activeBots.projectAccountPolicy(now, accountId, parentOperationId);
+  });
+  return { control, auth, bots: activeBots };
 }
 
 export interface PlatformDistributionOptions {
@@ -135,7 +161,7 @@ export async function startPlatform(options: PlatformStoreOptions & { signingKey
   try {
     const signing = new PlatformSigning(store, options.signingKey);
     signing.assertActive();
-    const { control, auth } = platformServices(store, options.fixture, signing);
+    const { control, auth, bots } = platformServices(store, options.fixture, signing);
     if (options.distribution) {
       releases = new PlatformReleaseCatalog(store, options.distribution.root, options.distribution.updatePublicKey,
         { apkSignature: options.distribution.apkSignature });
@@ -143,7 +169,8 @@ export async function startPlatform(options: PlatformStoreOptions & { signingKey
     }
     const webhooks = new PlatformWebhook(store, control, options.webhookPush);
     const push = new PlatformPush(store, control, options.pushProvider, webhooks);
-    const api = new PlatformApi(store, auth, control, signing, releases, overlay, push);
+    const botPush = new PlatformBotPush(store, control, bots, options.pushProvider, webhooks);
+    const api = new PlatformApi(store, auth, control, signing, releases, overlay, push, bots, botPush);
     const expectedHost = new URL(options.origin).host;
     const serverOptions = { maxHeaderSize: 16 * 1024, headersTimeout: timeouts.headersMs,
       requestTimeout: Math.max(timeouts.requestMs, timeouts.uploadMs) };
@@ -233,9 +260,10 @@ export async function startPlatform(options: PlatformStoreOptions & { signingKey
     }
     overlay.start();
     push.start();
+    botPush.start();
     let closing: Promise<void> | undefined;
     return { port, distributionPort, timeouts, close() {
-      closing ??= Promise.all([...listeners.map(stop), push.close(), overlay.close()]).then(() => {
+      closing ??= Promise.all([...listeners.map(stop), push.close(), botPush.close(), overlay.close()]).then(() => {
         try { releases?.close(); } finally { store.close(); }
       });
       return closing;

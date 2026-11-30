@@ -1,0 +1,254 @@
+// Schema v12: standalone Bot control plane, independent Bot keyset trust state,
+// and Bot push/webhook tables. Zero foreign keys reference platform_control_hosts.
+export const BOT_TABLES = [
+    'platform_bot_trust',
+    'platform_bot_keysets',
+    'platform_bot_signed_delivery',
+    'platform_bot_challenges',
+    'platform_bot_nodes',
+    'platform_bot_registrations',
+    'platform_bot_grants',
+    'platform_bot_node_policies',
+    'platform_bot_node_operations',
+    'platform_bot_node_outbox',
+    'platform_bot_lease_max',
+    'platform_bot_revocations',
+    'platform_bot_push_preferences',
+    'platform_bot_push_subscriptions',
+    'platform_bot_push_events',
+    'platform_bot_push_deliveries',
+    'platform_bot_webhook_deliveries',
+];
+export const BOT_SCHEMA = `
+  CREATE TABLE platform_bot_trust (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    state TEXT NOT NULL,
+    envelope TEXT NOT NULL
+  ) STRICT;
+
+  CREATE TABLE platform_bot_keysets (
+    version INTEGER PRIMARY KEY,
+    envelope TEXT NOT NULL
+  ) STRICT;
+
+  CREATE TABLE platform_bot_signed_delivery (
+    purpose TEXT NOT NULL,
+    object_id TEXT NOT NULL,
+    envelope TEXT NOT NULL,
+    PRIMARY KEY (purpose, object_id)
+  ) STRICT;
+
+  CREATE TABLE platform_bot_challenges (
+    id TEXT PRIMARY KEY,
+    payload TEXT NOT NULL,
+    key_fingerprint TEXT NOT NULL,
+    retain_until INTEGER NOT NULL,
+    consumed_at INTEGER
+  ) STRICT;
+  CREATE INDEX platform_bot_challenge_retention ON platform_bot_challenges(retain_until);
+
+  CREATE TABLE platform_bot_nodes (
+    node_id TEXT PRIMARY KEY,
+    public_key TEXT NOT NULL,
+    key_fingerprint TEXT NOT NULL,
+    transport TEXT NOT NULL CHECK (transport IN ('public-wss', 'tailnet-wss')),
+    endpoint TEXT NOT NULL,
+    tls_spki_sha256_b64 TEXT,
+    display_name TEXT NOT NULL,
+    display_alias TEXT,
+    approval TEXT NOT NULL CHECK (approval IN ('pending', 'approved', 'rejected')),
+    status TEXT NOT NULL CHECK (status IN ('enabled', 'disabled', 'revoked')),
+    node_epoch INTEGER NOT NULL CHECK (node_epoch > 0),
+    desired_revision INTEGER NOT NULL DEFAULT 0 CHECK (desired_revision >= 0),
+    applied_revision INTEGER NOT NULL DEFAULT 0 CHECK (applied_revision >= 0),
+    policy_issued_at INTEGER,
+    policy_expires_at INTEGER,
+    delivered_cursor INTEGER NOT NULL DEFAULT 0,
+    consumed_cursor INTEGER NOT NULL DEFAULT 0,
+    next_cursor INTEGER NOT NULL DEFAULT 0,
+    last_contact_at INTEGER,
+    runtime_version TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    CHECK (0 <= consumed_cursor AND consumed_cursor <= delivered_cursor AND delivered_cursor <= next_cursor)
+  ) STRICT;
+
+  CREATE TABLE platform_bot_registrations (
+    node_id TEXT NOT NULL REFERENCES platform_bot_nodes(node_id),
+    bot_id TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    description TEXT NOT NULL,
+    avatar TEXT,
+    capabilities_json TEXT NOT NULL,
+    allowed_models_json TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('enabled', 'disabled')),
+    definition_revision INTEGER NOT NULL CHECK (definition_revision > 0),
+    report_revision INTEGER NOT NULL CHECK (report_revision > 0),
+    reported_at INTEGER NOT NULL,
+    PRIMARY KEY (node_id, bot_id)
+  ) STRICT;
+
+  CREATE TABLE platform_bot_grants (
+    node_id TEXT NOT NULL,
+    bot_id TEXT NOT NULL,
+    account_id TEXT NOT NULL REFERENCES platform_users(account_id),
+    role TEXT NOT NULL CHECK (role IN ('manager', 'user')),
+    status TEXT NOT NULL CHECK (status IN ('enabled', 'disabled', 'revoked')),
+    grant_epoch INTEGER NOT NULL CHECK (grant_epoch > 0),
+    revision INTEGER NOT NULL CHECK (revision > 0),
+    actor_id TEXT NOT NULL REFERENCES platform_users(account_id),
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (node_id, bot_id, account_id),
+    FOREIGN KEY (node_id, bot_id) REFERENCES platform_bot_registrations(node_id, bot_id)
+  ) STRICT;
+  CREATE INDEX platform_bot_grants_account ON platform_bot_grants(account_id, node_id, bot_id);
+
+  CREATE TABLE platform_bot_node_policies (
+    node_id TEXT NOT NULL REFERENCES platform_bot_nodes(node_id),
+    revision INTEGER NOT NULL,
+    body TEXT NOT NULL,
+    PRIMARY KEY (node_id, revision)
+  ) STRICT;
+
+  CREATE TABLE platform_bot_node_operations (
+    operation_id TEXT PRIMARY KEY,
+    node_id TEXT REFERENCES platform_bot_nodes(node_id),
+    type TEXT NOT NULL,
+    actor_id TEXT NOT NULL,
+    payload_hash TEXT NOT NULL,
+    body TEXT NOT NULL,
+    status TEXT NOT NULL,
+    requested_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  ) STRICT;
+  CREATE INDEX platform_bot_node_operations_node ON platform_bot_node_operations(node_id, requested_at DESC);
+
+  CREATE TABLE platform_bot_node_outbox (
+    node_id TEXT NOT NULL REFERENCES platform_bot_nodes(node_id),
+    cursor INTEGER NOT NULL,
+    operation_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    restrictive INTEGER NOT NULL CHECK (restrictive IN (0, 1)),
+    body TEXT NOT NULL,
+    ack TEXT,
+    parent_operation_id TEXT,
+    queued_at INTEGER NOT NULL,
+    ack_at INTEGER,
+    PRIMARY KEY (node_id, cursor),
+    UNIQUE (node_id, operation_id)
+  ) STRICT;
+  CREATE INDEX platform_bot_outbox_parent ON platform_bot_node_outbox(parent_operation_id, node_id, cursor)
+    WHERE parent_operation_id IS NOT NULL;
+
+  CREATE TABLE platform_bot_lease_max (
+    node_id TEXT NOT NULL REFERENCES platform_bot_nodes(node_id),
+    login_session_id TEXT NOT NULL,
+    account_id TEXT NOT NULL REFERENCES platform_users(account_id),
+    expires_at INTEGER NOT NULL,
+    PRIMARY KEY (node_id, login_session_id)
+  ) STRICT;
+  CREATE INDEX platform_bot_lease_login ON platform_bot_lease_max(login_session_id, node_id);
+
+  CREATE TABLE platform_bot_revocations (
+    node_id TEXT NOT NULL REFERENCES platform_bot_nodes(node_id),
+    login_session_id TEXT NOT NULL,
+    retain_until INTEGER NOT NULL,
+    body TEXT NOT NULL,
+    PRIMARY KEY (node_id, login_session_id)
+  ) STRICT;
+  CREATE INDEX platform_bot_revocation_expiry ON platform_bot_revocations(node_id, retain_until);
+
+  CREATE TABLE platform_bot_push_preferences (
+    registration_id TEXT NOT NULL REFERENCES platform_push_channels(registration_id) ON DELETE CASCADE,
+    node_id TEXT NOT NULL,
+    bot_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    kinds TEXT NOT NULL,
+    PRIMARY KEY (registration_id, node_id, bot_id),
+    FOREIGN KEY (node_id, bot_id) REFERENCES platform_bot_registrations(node_id, bot_id)
+  ) STRICT;
+
+  CREATE TABLE platform_bot_push_subscriptions (
+    subscription_id TEXT PRIMARY KEY,
+    registration_id TEXT NOT NULL,
+    node_id TEXT NOT NULL,
+    bot_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    enabled_at INTEGER NOT NULL,
+    UNIQUE (registration_id, node_id, bot_id, kind),
+    FOREIGN KEY (registration_id, node_id, bot_id)
+      REFERENCES platform_bot_push_preferences(registration_id, node_id, bot_id) ON DELETE CASCADE
+  ) STRICT;
+  CREATE INDEX platform_bot_push_sub_candidates
+    ON platform_bot_push_subscriptions(node_id, bot_id, kind, registration_id);
+
+  CREATE TABLE platform_bot_push_events (
+    node_id TEXT NOT NULL REFERENCES platform_bot_nodes(node_id),
+    event_id TEXT NOT NULL,
+    bot_id TEXT,
+    account_id TEXT,
+    thread_id TEXT,
+    kind TEXT,
+    confirm_id TEXT,
+    target_digest TEXT,
+    policy_revision INTEGER,
+    occurred_at INTEGER,
+    expires_at INTEGER NOT NULL,
+    retain_until INTEGER NOT NULL,
+    revoked INTEGER NOT NULL CHECK (revoked IN (0, 1)),
+    PRIMARY KEY (node_id, event_id)
+  ) STRICT;
+  CREATE INDEX platform_bot_push_event_retention ON platform_bot_push_events(retain_until);
+
+  CREATE TABLE platform_bot_push_deliveries (
+    delivery_id TEXT PRIMARY KEY,
+    node_id TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    bot_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    subscription_id TEXT NOT NULL,
+    registration_id TEXT NOT NULL,
+    login_id TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    epochs TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('queued', 'sending', 'accepted', 'invalidated')),
+    next_at INTEGER NOT NULL,
+    claim_until INTEGER,
+    attempt_id TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    dispatched_at INTEGER,
+    accepted_at INTEGER,
+    UNIQUE (node_id, event_id, registration_id, login_id),
+    FOREIGN KEY (node_id, event_id) REFERENCES platform_bot_push_events(node_id, event_id) ON DELETE CASCADE
+  ) STRICT;
+  CREATE INDEX platform_bot_push_due ON platform_bot_push_deliveries(state, next_at);
+  CREATE INDEX platform_bot_push_claims ON platform_bot_push_deliveries(state, claim_until);
+  CREATE INDEX platform_bot_push_delivery_channel
+    ON platform_bot_push_deliveries(registration_id, login_id, generation);
+  CREATE INDEX platform_bot_push_delivery_subscription ON platform_bot_push_deliveries(subscription_id);
+
+  CREATE TABLE platform_bot_webhook_deliveries (
+    delivery_id TEXT PRIMARY KEY,
+    node_id TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    bot_id TEXT NOT NULL,
+    webhook_id TEXT NOT NULL REFERENCES platform_push_webhooks(webhook_id) ON DELETE CASCADE,
+    account_id TEXT NOT NULL,
+    account_epoch INTEGER NOT NULL,
+    node_epoch INTEGER NOT NULL,
+    grant_epoch INTEGER NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('queued', 'sending', 'accepted', 'failed', 'invalidated')),
+    next_at INTEGER NOT NULL,
+    claim_until INTEGER,
+    attempt_id TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    dispatched_at INTEGER,
+    accepted_at INTEGER,
+    error_code TEXT,
+    UNIQUE (node_id, event_id, webhook_id),
+    FOREIGN KEY (node_id, event_id) REFERENCES platform_bot_push_events(node_id, event_id) ON DELETE CASCADE
+  ) STRICT;
+  CREATE INDEX platform_bot_webhook_due ON platform_bot_webhook_deliveries(state, next_at);
+  CREATE INDEX platform_bot_webhook_claims ON platform_bot_webhook_deliveries(state, claim_until);
+  CREATE INDEX platform_bot_webhook_by_hook ON platform_bot_webhook_deliveries(webhook_id);
+`;

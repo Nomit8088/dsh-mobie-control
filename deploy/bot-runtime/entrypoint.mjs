@@ -1,0 +1,98 @@
+#!/usr/bin/env node
+import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
+import { b64urlEncode } from "@dsh-mobile/protocol";
+import { createBotRuntimeServer, loadBotRuntimeConfig } from "@dsh-mobile/bot-runtime";
+
+function loadOrCreateNodeKeyPair(keyPath, autoInit) {
+  let privateKey;
+  if (existsSync(keyPath)) {
+    const pem = readFileSync(keyPath, "utf8");
+    privateKey = createPrivateKey(pem);
+    if (privateKey.asymmetricKeyType !== "ed25519") {
+      throw new Error(`BOT_NODE_KEY_PATH (${keyPath}) must contain an Ed25519 PKCS#8 PEM private key`);
+    }
+  } else if (autoInit) {
+    mkdirSync(dirname(keyPath), { recursive: true });
+    const generated = generateKeyPairSync("ed25519");
+    privateKey = generated.privateKey;
+    const pem = privateKey.export({ format: "pem", type: "pkcs8" });
+    writeFileSync(keyPath, pem, { mode: 0o600, flag: "wx" });
+    process.stderr.write(`[bot-runtime] generated new Ed25519 node key at ${keyPath}\n`);
+  } else {
+    throw new Error(
+      `Node Ed25519 key not found at ${keyPath}. Pre-generate an Ed25519 PKCS#8 key or set BOT_AUTO_INIT_KEY=1.`,
+    );
+  }
+
+  const publicKey = createPublicKey(privateKey);
+  const spki = publicKey.export({ format: "der", type: "spki" });
+  const rawPub = spki.subarray(spki.length - 32);
+  const publicKeyB64Url = b64urlEncode(rawPub);
+  const fingerprint = createHash("sha256").update(rawPub).digest("hex");
+  return { publicKeyB64Url, fingerprint, privateKey, publicKey };
+}
+
+async function main() {
+  const configPath = process.env.BOT_CONFIG_PATH || "/etc/cetus-bot/bots.json";
+  const keyPath = process.env.BOT_NODE_KEY_PATH || "/etc/cetus-bot/node-ed25519.pem";
+  const autoInit = process.env.BOT_AUTO_INIT_KEY === "1";
+
+  const baseConfig = loadBotRuntimeConfig(configPath);
+  const config = {
+    ...baseConfig,
+    ...(process.env.BOT_DATA_DIR ? { dataDir: process.env.BOT_DATA_DIR } : {}),
+    ...(process.env.BOT_LISTEN_HOST ? { listenHost: process.env.BOT_LISTEN_HOST } : {}),
+    ...(process.env.BOT_LISTEN_PORT ? { listenPort: Number(process.env.BOT_LISTEN_PORT) } : {}),
+  };
+
+  const nodeKeyPair = loadOrCreateNodeKeyPair(keyPath, autoInit);
+  const runtime = createBotRuntimeServer({
+    config,
+    nodeKeyPair,
+    platformSync: {
+      enabled: true,
+      autoStart: true,
+      runtimeVersion: process.env.BOT_RUNTIME_VERSION || "0.1.0-m3",
+      ...(process.env.BOT_GATEWAY_LOOPBACK_URL
+        ? { gatewayLoopbackUrl: process.env.BOT_GATEWAY_LOOPBACK_URL }
+        : {}),
+      onSyncError(error, phase) {
+        const message = error instanceof Error ? error.message : String(error);
+        process.stderr.write(`[bot-runtime] sync error (${phase}): ${message}\n`);
+      },
+      onNotificationError(error) {
+        const message = error instanceof Error ? error.message : String(error);
+        process.stderr.write(`[bot-runtime] notification error: ${message}\n`);
+      },
+    },
+  });
+
+  let shuttingDown = false;
+  const shutdown = async signal => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    process.stderr.write(`[bot-runtime] received ${signal}, shutting down gracefully...\n`);
+    try {
+      await runtime.stop();
+      process.exit(0);
+    } catch (error) {
+      process.stderr.write(`[bot-runtime] shutdown error: ${error instanceof Error ? error.message : String(error)}\n`);
+      process.exit(1);
+    }
+  };
+
+  process.once("SIGINT", () => void shutdown("SIGINT"));
+  process.once("SIGTERM", () => void shutdown("SIGTERM"));
+
+  const listening = await runtime.start();
+  process.stderr.write(
+    `[bot-runtime] listening on ${listening.url} (nodeId=${config.nodeId}, keyFingerprint=${nodeKeyPair.fingerprint.slice(0, 16)}...)\n`,
+  );
+}
+
+main().catch(error => {
+  process.stderr.write(`[bot-runtime] fatal startup error: ${error instanceof Error ? error.stack || error.message : String(error)}\n`);
+  process.exit(1);
+});

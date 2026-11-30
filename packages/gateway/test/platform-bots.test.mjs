@@ -1,0 +1,1009 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { createHash, generateKeyPairSync, randomBytes, sign } from 'node:crypto';
+import { closeSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { request } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+import {
+  BOT_KEYSET_UPGRADE_REQUIRED_CODE,
+  BOT_MIN_APP_VERSION,
+  BOT_NODE_IDENTITY_HEADER,
+  BOT_NODE_POLL_HEADER,
+  BOT_NODE_PROOF_HEADER,
+  PLATFORM_APP_BOTS_PATH,
+  PLATFORM_APP_BOT_PUSH_PREFERENCES_PATH,
+  PLATFORM_APP_BOT_PUSH_RESOLVE_PATH,
+  PLATFORM_APP_BOT_PUSH_STATUS_PATH,
+  PLATFORM_APP_PUSH_CHANNEL_PATH,
+  PLATFORM_APP_PUSH_RESOLVE_PATH,
+  PLATFORM_APP_PUSH_WEBHOOK_SAVE_PATH,
+  PLATFORM_BOT_CONNECT_PATH,
+  PLATFORM_BOT_NODE_CHALLENGES_PATH,
+  PLATFORM_BOT_NODE_CONTROL_ACKS_PATH,
+  PLATFORM_BOT_NODE_CONTROL_PATH,
+  PLATFORM_BOT_NODE_PUSH_EVENTS_PATH,
+  PLATFORM_BOT_NODE_REGISTER_PATH,
+  PLATFORM_BOT_NODE_REPORT_PATH,
+  PLATFORM_BOT_TRUST_KEYS_PATH,
+  PLATFORM_BUSINESS_CONNECT_PATH,
+  PLATFORM_KEY_PREPUBLISH_MS,
+  b64urlEncode,
+  bootstrapBotTrust,
+  botCanonicalJson,
+  botNodeControlAckDigestBytes,
+  botNodeHttpProofSigningBytes,
+  makeBotPushEventId,
+  parseAppBotsResponse,
+  parseBotConnectResponse,
+  parseBotKeyset,
+  parseBotNodeControlPollResponse,
+  parseBotPushPreferencesResponse,
+  parseBotPushResolveResponse,
+  parseBotPushStatusResponse,
+  parseBotSigned,
+  parsePlatformKeyset,
+  parsePlatformSigned,
+  platformCanonicalJson,
+  platformSigningBytes,
+  rotateBotKeyset,
+  verifyBotSigned,
+} from '@dsh-mobile/protocol';
+import { platformId, sha256 } from '../src/platform-common.ts';
+import { controlAckResultDigest } from '../src/platform-control.ts';
+import { wholeDomainConsent } from '../src/platform-fixed-domain.ts';
+import { startPlatform } from '../src/platform-server.ts';
+import { PlatformSigning, ed25519Fingerprint, verifyEd25519 } from '../src/platform-signing.ts';
+import { PlatformStore } from '../src/platform-store.ts';
+import { removeBotSchema } from './push-schema-fixture.mjs';
+
+const origin = 'https://bot-platform.fixture.example.com';
+const hostHeader = new URL(origin).host;
+const cliPath = fileURLToPath(new URL('../src/cli.ts', import.meta.url));
+const NOW = 1_800_000_000_000;
+
+const rawKey = key => key.export({ format: 'der', type: 'spki' }).subarray(-32).toString('base64url');
+const pemKey = key => key.privateKey.export({ type: 'pkcs8', format: 'pem' });
+const b64Header = value => Buffer.from(botCanonicalJson(value), 'utf8').toString('base64url');
+const sha256Hex = bytes => createHash('sha256').update(bytes).digest('hex');
+
+function sendHttp(port, method, path, body = undefined, headers = {}) {
+  const payload = body === undefined ? undefined : typeof body === 'string' ? body : botCanonicalJson(body);
+  return new Promise((resolve, reject) => {
+    const req = request({
+      host: '127.0.0.1',
+      port,
+      method,
+      path,
+      headers: {
+        Host: hostHeader,
+        ...(payload === undefined ? {} : {
+          'Content-Type': headers['Content-Type'] ?? 'application/json; charset=utf-8',
+          'Content-Length': Buffer.byteLength(payload),
+        }),
+        ...headers,
+      },
+    }, res => {
+      const chunks = [];
+      res.on('data', c => chunks.push(c));
+      res.on('end', () => {
+        const text = Buffer.concat(chunks).toString('utf8');
+        let json;
+        try { json = text ? JSON.parse(text) : null; } catch { json = null; }
+        resolve({ status: res.statusCode, headers: res.headers, text, json });
+      });
+    });
+    req.on('error', reject);
+    if (payload !== undefined) req.write(payload);
+    req.end();
+  });
+}
+
+function runCli(root, label, args) {
+  const stdoutPath = join(root, `${label}.stdout`);
+  const stderrPath = join(root, `${label}.stderr`);
+  const stdout = openSync(stdoutPath, 'wx', 0o600);
+  const stderr = openSync(stderrPath, 'wx', 0o600);
+  const flags = process.execArgv.filter(arg => arg === '--experimental-transform-types');
+  let child;
+  try {
+    child = spawn(process.execPath, [...flags, cliPath, ...args], { stdio: ['ignore', stdout, stderr] });
+  } finally {
+    closeSync(stdout);
+    closeSync(stderr);
+  }
+  return new Promise((resolve, reject) => {
+    child.once('error', reject);
+    child.once('close', code => {
+      resolve({
+        code,
+        stdout: readFileSync(stdoutPath, 'utf8'),
+        stderr: readFileSync(stderrPath, 'utf8'),
+      });
+    });
+  });
+}
+
+async function appRequest(port, method, path, { accessToken, deviceId, deviceKey, publicKey = null, hostId = null, registrationId = null, body = undefined }) {
+  const bodyStr = method === 'GET' ? '' : platformCanonicalJson(body ?? {});
+  const bodyDigest = sha256(bodyStr);
+  const authHeaders = accessToken ? { Authorization: `Bearer ${accessToken}` } : {};
+  const chRes = await sendHttp(port, 'POST', '/api/v1/auth/challenges', {
+    path, bodyDigest, deviceId, publicKey, hostId, registrationId,
+  }, authHeaders);
+  if (chRes.status !== 201) return chRes;
+  const challenge = chRes.json;
+  const keyFp = ed25519Fingerprint(rawKey(deviceKey.publicKey));
+  const unsigned = {
+    schemaVersion: 1,
+    purpose: 'app-proof',
+    issuer: deviceId,
+    audience: challenge.audience,
+    kid: keyFp,
+    payload: { schemaVersion: 1, challenge, keyFingerprint: keyFp },
+  };
+  const signature = sign(null, platformSigningBytes(unsigned), deviceKey.privateKey).toString('base64url');
+  const proof = { ...unsigned, signature };
+  return sendHttp(port, method, path, method === 'GET' ? undefined : bodyStr, {
+    ...authHeaders,
+    'X-Platform-Proof': Buffer.from(platformCanonicalJson(proof), 'utf8').toString('base64url'),
+    'X-Platform-Identity': Buffer.from(platformCanonicalJson({ deviceId, publicKey, hostId, registrationId }), 'utf8').toString('base64url'),
+  });
+}
+
+async function botNodeRequest(port, method, path, { nodeId, nodeKey, includePublicKey = false, body = undefined, poll = undefined }) {
+  const pubB64 = rawKey(nodeKey.publicKey);
+  const fp = ed25519Fingerprint(pubB64);
+  const payloadStr = method === 'GET' ? botCanonicalJson(poll) : botCanonicalJson(body);
+  const bodyDigest = sha256(payloadStr);
+  const chRes = await sendHttp(port, 'POST', PLATFORM_BOT_NODE_CHALLENGES_PATH, {
+    path,
+    bodyDigest,
+    nodeId,
+    publicKey: includePublicKey ? pubB64 : null,
+  });
+  if (chRes.status !== 201) return chRes;
+  const challenge = chRes.json;
+  const unsigned = {
+    schemaVersion: 1,
+    purpose: 'bot-node-http-proof',
+    issuer: nodeId,
+    audience: challenge.audience,
+    kid: fp,
+    payload: { schemaVersion: 1, challenge, keyFingerprint: fp },
+  };
+  const signature = sign(null, botNodeHttpProofSigningBytes(unsigned), nodeKey.privateKey).toString('base64url');
+  const proof = { ...unsigned, signature };
+  return sendHttp(port, method, path, method === 'GET' ? undefined : payloadStr, {
+    [BOT_NODE_PROOF_HEADER]: b64Header(proof),
+    [BOT_NODE_IDENTITY_HEADER]: b64Header({ nodeId, publicKey: includePublicKey ? pubB64 : null }),
+    ...(method === 'GET' ? { [BOT_NODE_POLL_HEADER]: b64Header(poll) } : {}),
+  });
+}
+
+async function loginWebAdmin(port, username, password) {
+  const csrfRes = await sendHttp(port, 'GET', '/api/v1/auth/web-csrf');
+  assert.equal(csrfRes.status, 200);
+  const preauthCookie = csrfRes.headers['set-cookie'][0].split(';')[0];
+  const loginRes = await sendHttp(port, 'POST', '/api/v1/auth/login', {
+    clientType: 'web', username, password,
+  }, {
+    Origin: origin,
+    Cookie: preauthCookie,
+    'X-CSRF-Token': csrfRes.json.csrf,
+  });
+  assert.equal(loginRes.status, 200);
+  const sessionCookie = loginRes.headers['set-cookie'][0].split(';')[0];
+  const sessionCsrfRes = await sendHttp(port, 'GET', '/api/v1/auth/web-csrf', undefined, { Cookie: sessionCookie });
+  assert.equal(sessionCsrfRes.status, 200);
+  return {
+    cookie: sessionCookie,
+    csrf: sessionCsrfRes.json.csrf,
+    accountId: loginRes.json.account.accountId,
+    headers: { Origin: origin, Cookie: sessionCookie, 'X-CSRF-Token': sessionCsrfRes.json.csrf },
+  };
+}
+
+async function createAndActivateAppUser(port, adminWeb, username, password) {
+  const createRes = await sendHttp(port, 'POST', '/api/v1/admin/users', {
+    operationId: platformId('op_'),
+    username,
+    displayName: username,
+    role: 'user',
+  }, adminWeb.headers);
+  assert.equal(createRes.status, 201);
+  const csrfRes = await sendHttp(port, 'GET', '/api/v1/auth/web-csrf');
+  const preauthCookie = csrfRes.headers['set-cookie'][0].split(';')[0];
+  const actRes = await sendHttp(port, 'POST', '/api/v1/auth/activate', {
+    token: createRes.json.token,
+    password,
+  }, {
+    Origin: origin,
+    Cookie: preauthCookie,
+    'X-CSRF-Token': csrfRes.json.csrf,
+  });
+  assert.equal(actRes.status, 200);
+  const deviceKey = generateKeyPairSync('ed25519');
+  const deviceId = `d_${randomBytes(16).toString('hex')}`;
+  const loginRes = await appRequest(port, 'POST', '/api/v1/auth/login', {
+    deviceId,
+    deviceKey,
+    publicKey: rawKey(deviceKey.publicKey),
+    body: { clientType: 'app', username, password },
+  });
+  assert.equal(loginRes.status, 200);
+  const accessToken = loginRes.json.accessToken;
+  const regRes = await appRequest(port, 'POST', '/api/v1/registrations/phones', {
+    accessToken,
+    deviceId,
+    deviceKey,
+    body: { deviceId, publicKey: rawKey(deviceKey.publicKey) },
+  });
+  assert.equal(regRes.status, 202);
+  const registrationId = regRes.json.registrationId;
+  const approveRes = await sendHttp(port, 'POST', '/api/v1/admin/control-operations', {
+    operationId: platformId('op_'),
+    type: 'registration.approval.set',
+    expectedRevision: 0,
+    payload: { registrationId, approved: true },
+  }, adminWeb.headers);
+  assert.equal(approveRes.status, 200);
+  return {
+    accountId: createRes.json.account.accountId,
+    username,
+    deviceId,
+    deviceKey,
+    accessToken,
+    registrationId,
+    loginSessionId: loginRes.json.principal.loginSessionId,
+  };
+}
+
+test('Schema v11->v12 lossless migration preserves DSH data, returns bot/keyset-upgrade-required until CLI activation, and rotates BotKeyset smoothly', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'cetus-bot-v12-migrate-'));
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+
+  const dataDir = join(root, 'authority');
+  const witnessPath = join(root, 'witness', 'witness.sqlite');
+  const key = generateKeyPairSync('ed25519');
+  const keyPath = join(root, 'signer.pem');
+  writeFileSync(keyPath, pemKey(key), { mode: 0o600 });
+
+  // 1. Initialize via CLI (v12 fresh init creates both main keyset and Bot keyset)
+  const initArgs = ['--data-dir', dataDir, '--origin', origin, '--witness', witnessPath, '--signing-key-file', keyPath];
+  const initRes = await runCli(root, 'init', ['platform-init', ...initArgs]);
+  assert.equal(initRes.code, 0, initRes.stderr);
+  const initJson = JSON.parse(initRes.stdout);
+  assert.equal(initJson.version, 1);
+  const bootArgs = ['--data-dir', dataDir, '--origin', origin, '--witness', witnessPath];
+  const bootRes = await runCli(root, 'bootstrap', ['platform-bootstrap', ...bootArgs, '--username', 'root', '--display-name', 'Root']);
+  assert.equal(bootRes.code, 0, bootRes.stderr);
+
+  // Activate root password
+  const dbPath = join(dataDir, 'platform.sqlite');
+  let now = Date.now();
+  const clock = { wall: () => now, monotonic: () => now };
+
+  // Strip back to Schema v11 (simulating a pre-M3 production Gateway database!)
+  const rawDb = new DatabaseSync(dbPath);
+  try {
+    removeBotSchema(rawDb);
+    rawDb.exec('PRAGMA user_version=11;');
+  } finally {
+    rawDb.close();
+  }
+
+  // Reopen server -> upgrades v11 -> v12 losslessly WITHOUT initializing Bot keyset yet
+  const server1 = await startPlatform({ dbPath, witnessPath, origin, signingKey: pemKey(key), port: 0, clock });
+  try {
+    // Live DSH keyset MUST remain 100% closed & valid for legacy parsePlatformKeyset
+    const mainKeysRes = await sendHttp(server1.port, 'GET', '/api/v1/trust/keys');
+    assert.equal(mainKeysRes.status, 200);
+    const parsedMain = parsePlatformSigned(mainKeysRes.json.keyset);
+    assert.ok(parsedMain && parsedMain.purpose === 'keyset');
+    const mainKeyset = parsePlatformKeyset(parsedMain.payload);
+    assert.ok(mainKeyset, 'GET /api/v1/trust/keys MUST remain parseable by legacy DSH parsePlatformKeyset');
+    for (const k of mainKeyset.keys) {
+      assert.equal(k.purposes.some(p => p.startsWith('bot-')), false, 'DSH keyset must never contain bot-* purposes');
+    }
+
+    // Bot keyset endpoint returns explicit 503 bot/keyset-upgrade-required on upgraded v11->v12 DB
+    const botKeysBefore = await sendHttp(server1.port, 'GET', PLATFORM_BOT_TRUST_KEYS_PATH);
+    assert.equal(botKeysBefore.status, 503);
+    assert.equal(botKeysBefore.json.error, BOT_KEYSET_UPGRADE_REQUIRED_CODE);
+  } finally {
+    await server1.close();
+  }
+
+  // Verify SQLite upgraded to user_version = 12 and retained root account
+  const checkDb = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    assert.equal(checkDb.prepare('PRAGMA user_version').get().user_version, 12);
+    assert.equal(checkDb.prepare('SELECT count(*) AS n FROM platform_users').get().n, 1);
+  } finally {
+    checkDb.close();
+  }
+
+  // 2. Operator runs zero-downtime CLI `platform-bot-init-keyset`
+  const botInitRes = await runCli(root, 'bot-init', ['platform-bot-init-keyset', ...initArgs]);
+  assert.equal(botInitRes.code, 0, botInitRes.stderr);
+  const botInitJson = JSON.parse(botInitRes.stdout);
+  assert.equal(botInitJson.version, 1);
+
+  // 3. Operator rotates BotKeyset via `platform-bot-publish-keyset` (v1 -> v2 with pre-published next key)
+  const storeForCandidate = new PlatformStore({ dbPath, witnessPath, origin });
+  const signingForCandidate = new PlatformSigning(storeForCandidate, pemKey(key));
+  const v1Envelope = signingForCandidate.botKeyset().keyset;
+  const nextKey = generateKeyPairSync('ed25519');
+  const nextPub = rawKey(nextKey.publicKey);
+  const v2Candidate = {
+    ...v1Envelope.payload,
+    version: 2,
+    issuedAt: Date.now(),
+    expiresAt: Date.now() + 7 * 86_400_000,
+    keys: [
+      ...v1Envelope.payload.keys,
+      {
+        kid: ed25519Fingerprint(nextPub),
+        publicKey: nextPub,
+        algorithm: 'Ed25519',
+        notBefore: Date.now() + PLATFORM_KEY_PREPUBLISH_MS + 60_000,
+        expiresAt: Date.now() + 30 * 86_400_000,
+        purposes: ['bot-lease', 'bot-policy', 'bot-login-revocation', 'bot-keyset'],
+      },
+    ],
+  };
+  storeForCandidate.close();
+  const candidatePath = join(root, 'bot-keyset-v2.json');
+  writeFileSync(candidatePath, botCanonicalJson(v2Candidate));
+
+  const pubRes = await runCli(root, 'bot-publish', ['platform-bot-publish-keyset', ...initArgs, '--keyset-file', candidatePath]);
+  assert.equal(pubRes.code, 0, pubRes.stderr);
+  assert.equal(JSON.parse(pubRes.stdout).version, 2);
+
+  // 4. Verify GET /api/v1/trust/bot-keys serves v2 and rotates cleanly from v1 trust state
+  const server2 = await startPlatform({ dbPath, witnessPath, origin, signingKey: pemKey(key), port: 0 });
+  try {
+    const botKeysRes = await sendHttp(server2.port, 'GET', PLATFORM_BOT_TRUST_KEYS_PATH, undefined, {
+      'x-platform-keyset-version': '1',
+    });
+    assert.equal(botKeysRes.status, 200);
+    assert.equal(botKeysRes.json.latestVersion, 2);
+    const v2Signed = parseBotSigned(botKeysRes.json.keyset);
+    assert.ok(v2Signed && v2Signed.purpose === 'bot-keyset');
+    const v2Parsed = parseBotKeyset(v2Signed.payload);
+    assert.equal(v2Parsed.version, 2);
+    assert.equal(v2Parsed.keys.length, 2);
+
+    const trustV1 = bootstrapBotTrust(v1Envelope.payload);
+    const rotated = rotateBotKeyset(trustV1, v2Signed, {
+      issuer: v1Envelope.issuer,
+      audience: { kind: 'platform', platformId: v1Envelope.issuer },
+      time: { now: Date.now(), lastTrustedNow: Date.now(), trusted: true },
+      verify: verifyEd25519,
+    });
+    assert.equal(rotated.ok, true);
+    assert.equal(rotated.value.keyset.version, 2);
+  } finally {
+    await server2.close();
+  }
+});
+
+test('Bot control plane, Console Relationships UI, orthogonal DSH/Bot isolation, and desensitized FCM+Webhook push', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'cetus-bot-control-e2e-'));
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+
+  const dataDir = join(root, 'authority');
+  const dbPath = join(dataDir, 'platform.sqlite');
+  const witnessPath = join(root, 'witness', 'witness.sqlite');
+  const signingKeyPair = generateKeyPairSync('ed25519');
+  const keyPath = join(root, 'signer.pem');
+  writeFileSync(keyPath, pemKey(signingKeyPair), { mode: 0o600 });
+
+  const initRes = await runCli(root, 'init', [
+    'platform-init', '--data-dir', dataDir, '--origin', origin, '--witness', witnessPath,
+    '--signing-key-file', keyPath,
+  ]);
+  assert.equal(initRes.code, 0, initRes.stderr);
+  const bootRes = await runCli(root, 'bootstrap', [
+    'platform-bootstrap', '--data-dir', dataDir, '--origin', origin, '--witness', witnessPath,
+    '--username', 'admin', '--display-name', 'Admin',
+  ]);
+  assert.equal(bootRes.code, 0, bootRes.stderr);
+  const { token: adminToken } = JSON.parse(bootRes.stdout);
+
+  // Mock FCM provider + captured Webhook transport (zero external network!)
+  const sentFcm = [];
+  const mockFcmProvider = {
+    name: 'fcm',
+    async prepare() {
+      return {
+        async send(message) {
+          sentFcm.push(message);
+          return { status: 'accepted' };
+        },
+      };
+    },
+  };
+  const sentWebhooks = [];
+  const mockWebhookTransport = {
+    async send(req) {
+      sentWebhooks.push(req);
+      return { status: 200, body: JSON.stringify({ code: 0 }), errorCode: null };
+    },
+  };
+
+  const baseNow = Date.now();
+  let now = baseNow;
+  const clock = { wall: () => now, monotonic: () => now - baseNow };
+  const server = await startPlatform({
+    dbPath,
+    witnessPath,
+    origin,
+    signingKey: pemKey(signingKeyPair),
+    port: 0,
+    clock,
+    pushProvider: mockFcmProvider,
+    webhookPush: {
+      enabled: true,
+      transport: mockWebhookTransport,
+      resolveUrl: async () => ['93.184.216.34'],
+    },
+  });
+  t.after(() => server.close());
+
+  // Activate admin & login web session
+  const csrfPre = await sendHttp(server.port, 'GET', '/api/v1/auth/web-csrf');
+  const preCookie = csrfPre.headers['set-cookie'][0].split(';')[0];
+  const actAdmin = await sendHttp(server.port, 'POST', '/api/v1/auth/activate', {
+    token: adminToken, password: 'AdminPassword123!',
+  }, { Origin: origin, Cookie: preCookie, 'X-CSRF-Token': csrfPre.json.csrf });
+  assert.equal(actAdmin.status, 200);
+  const adminWeb = await loginWebAdmin(server.port, 'admin', 'AdminPassword123!');
+
+  // Create pure Bot user (Alice) & pure DSH user (Bob)
+  const alice = await createAndActivateAppUser(server.port, adminWeb, 'alice', 'AlicePass123!');
+  const bob = await createAndActivateAppUser(server.port, adminWeb, 'bob', 'BobPass123!');
+
+  // Register and activate a live fixed-owner DSH host owned by Bob (so we can verify pure Bot user Alice gets 403 permission/denied on /api/v1/business-connect!)
+  const dshHostKey = generateKeyPairSync('ed25519');
+  const dshHostId = `h_${'a'.repeat(32)}`;
+  const dshDomainId = 'b'.repeat(64);
+  {
+    const dshHostCall = async (method, path, body, includePub = false) => {
+      const payloadStr = method === 'GET' ? platformCanonicalJson(body) : platformCanonicalJson(body);
+      const bodyDigest = sha256(payloadStr);
+      const pub = includePub ? rawKey(dshHostKey.publicKey) : null;
+      const ch = await sendHttp(server.port, 'POST', '/api/v1/auth/challenges', {
+        path, bodyDigest, deviceId: null, publicKey: pub, hostId: dshHostId, registrationId: null,
+      });
+      assert.equal(ch.status, 201, JSON.stringify(ch.json));
+      const fp = ed25519Fingerprint(rawKey(dshHostKey.publicKey));
+      const unsigned = {
+        schemaVersion: 1, purpose: 'host-proof', issuer: dshHostId,
+        audience: ch.json.audience, kid: fp, payload: { schemaVersion: 1, challenge: ch.json, keyFingerprint: fp },
+      };
+      const proof = { ...unsigned, signature: sign(null, platformSigningBytes(unsigned), dshHostKey.privateKey).toString('base64url') };
+      return sendHttp(server.port, method, path, method === 'GET' ? undefined : payloadStr, {
+        'X-Platform-Proof': Buffer.from(platformCanonicalJson(proof), 'utf8').toString('base64url'),
+        'X-Platform-Identity': Buffer.from(platformCanonicalJson({
+          deviceId: null, publicKey: pub, hostId: dshHostId, registrationId: null,
+        }), 'utf8').toString('base64url'),
+        ...(method === 'GET' ? { 'X-Platform-Poll': Buffer.from(payloadStr, 'utf8').toString('base64url') } : {}),
+      });
+    };
+    const regHost = await dshHostCall('POST', '/api/v1/bridge/registrations', {
+      hostId: dshHostId, publicKey: rawKey(dshHostKey.publicKey), displayName: 'DSH Host',
+      description: 'DSH', osVersion: 'Linux', dshVersion: '0.3.0', bridgeVersion: '0.2.0',
+      fixedOwnerDomainId: dshDomainId,
+      endpoint: { socketUrl: 'wss://100.64.0.10:8443/mobile/v3', tlsSpkiSha256B64: Buffer.alloc(32, 7).toString('base64') },
+    }, true);
+    assert.equal(regHost.status, 202);
+    assert.equal((await sendHttp(server.port, 'POST', '/api/v1/admin/control-operations', {
+      operationId: platformId('op_'), type: 'instance.approval.set', expectedRevision: 0,
+      payload: { hostId: dshHostId, approved: true },
+    }, adminWeb.headers)).status, 200);
+    assert.equal((await sendHttp(server.port, 'POST', '/api/v1/admin/control-operations', {
+      operationId: platformId('op_'), type: 'fixed-owner.claim', expectedRevision: 1,
+      hostId: dshHostId, ownerAccountId: bob.accountId, domainId: dshDomainId, consent: wholeDomainConsent,
+    }, adminWeb.headers)).status, 202);
+    let dshCursor = 0;
+    for (let i = 0; i < 3; i++) {
+      const p = await dshHostCall('GET', '/api/v1/bridge/control', { afterCursor: dshCursor, reconcileOperationIds: [], waitMs: 0 });
+      assert.equal(p.status, 200);
+      if (!p.json.deliveries.length) break;
+      const d = p.json.deliveries[0];
+      const result = { operationId: d.operationId, status: 'applied', resultRevision: d.desiredRevision, controlCursor: d.cursor, error: null };
+      const ackRes = await dshHostCall('POST', '/api/v1/bridge/control-acks', {
+        ...result, resultDigest: controlAckResultDigest(dshHostId, d, result),
+      });
+      assert.equal(ackRes.status, 200, JSON.stringify(ackRes.json));
+      dshCursor = d.cursor;
+    }
+  }
+
+  // 1. Bot node registers itself (pending)
+  const nodeKey = generateKeyPairSync('ed25519');
+  const nodeId = `bn_${'1'.repeat(32)}`;
+  const regNodeRes = await botNodeRequest(server.port, 'POST', PLATFORM_BOT_NODE_REGISTER_PATH, {
+    nodeId,
+    nodeKey,
+    includePublicKey: true,
+    body: {
+      schemaVersion: 1,
+      nodeId,
+      publicKey: rawKey(nodeKey.publicKey),
+      displayName: 'Home Bot Node',
+      transport: 'public-wss',
+      endpoint: 'wss://bots.example.com/bot/v1',
+      tlsSpkiSha256B64: null,
+      runtimeVersion: '0.1.0-m3',
+    },
+  });
+  assert.equal(regNodeRes.status, 202);
+  assert.equal(regNodeRes.json.approval, 'pending');
+
+  // Pending node cannot report catalog yet
+  const unapprovedReport = await botNodeRequest(server.port, 'POST', PLATFORM_BOT_NODE_REPORT_PATH, {
+    nodeId,
+    nodeKey,
+    body: {
+      schemaVersion: 1,
+      reportRevision: 1,
+      bots: [{
+        botId: 'researcher',
+        displayName: 'Research Bot',
+        description: 'Helps search public web docs',
+        avatar: null,
+        status: 'enabled',
+        definitionRevision: 1,
+        allowedModels: ['openai/gpt-4o-mini'],
+        capabilityPacks: ['core', 'search'],
+      }],
+    },
+  });
+  assert.equal(unapprovedReport.status, 401);
+
+  // 2. Admin approves Bot node via Console Relationships HTML form (with Origin + CSRF)
+  const relPage1 = await sendHttp(server.port, 'GET', `/console/relationships/${alice.accountId}`, undefined, {
+    Cookie: adminWeb.cookie,
+  });
+  assert.equal(relPage1.status, 200);
+  assert.match(relPage1.text, /Bot 访问/);
+  assert.match(relPage1.text, /Home Bot Node/);
+
+  const approveForm = new URLSearchParams({
+    csrf: adminWeb.csrf,
+    workspaceAccount: alice.accountId,
+    type: 'bot.node.approval.set',
+    nodeId,
+    approval: 'yes',
+    expectedRevision: '0',
+    operationId: platformId('op_'),
+  }).toString();
+  const approveNodeRes = await sendHttp(server.port, 'POST', '/admin/relationships', approveForm, {
+    Origin: origin,
+    Cookie: adminWeb.cookie,
+    'Content-Type': 'application/x-www-form-urlencoded',
+  });
+  assert.equal(approveNodeRes.status, 303);
+  assert.equal(approveNodeRes.headers.location, `/console/relationships/${alice.accountId}/bot-saved#${nodeId}`);
+
+  // 3. Node catalog report strictly rejects sensitive fields (systemPrompt / apiKey)
+  const leakyReport = await botNodeRequest(server.port, 'POST', PLATFORM_BOT_NODE_REPORT_PATH, {
+    nodeId,
+    nodeKey,
+    body: {
+      schemaVersion: 1,
+      reportRevision: 1,
+      bots: [{
+        botId: 'researcher',
+        displayName: 'Research Bot',
+        description: 'Helps search',
+        avatar: null,
+        status: 'enabled',
+        definitionRevision: 1,
+        allowedModels: ['openai/gpt-4o-mini'],
+        capabilityPacks: ['core', 'search'],
+        systemPrompt: 'TOP_SECRET_PROMPT_NEVER_UPLOAD',
+      }],
+    },
+  });
+  assert.equal(leakyReport.status, 400);
+
+  // Clean sanitized catalog report succeeds
+  const cleanReport = await botNodeRequest(server.port, 'POST', PLATFORM_BOT_NODE_REPORT_PATH, {
+    nodeId,
+    nodeKey,
+    body: {
+      schemaVersion: 1,
+      reportRevision: 1,
+      bots: [{
+        botId: 'researcher',
+        displayName: 'Research Bot',
+        description: 'Helps search public web docs',
+        avatar: null,
+        status: 'enabled',
+        definitionRevision: 1,
+        allowedModels: ['openai/gpt-4o-mini'],
+        capabilityPacks: ['core', 'search'],
+      }],
+    },
+  });
+  assert.equal(cleanReport.status, 200);
+  assert.equal(cleanReport.json.acceptedCount, 1);
+
+  // 4. Admin grants Alice her FIRST BotGrant via Console form -> redirects to bot-saved-first with min App version notice
+  const grantForm = new URLSearchParams({
+    csrf: adminWeb.csrf,
+    workspaceAccount: alice.accountId,
+    type: 'bot.grant.set',
+    nodeId,
+    botId: 'researcher',
+    accountId: alice.accountId,
+    status: 'enabled',
+    role: 'user',
+    operationId: platformId('op_'),
+  }).toString();
+  const grantRes = await sendHttp(server.port, 'POST', '/admin/relationships', grantForm, {
+    Origin: origin,
+    Cookie: adminWeb.cookie,
+    'Content-Type': 'application/x-www-form-urlencoded',
+  });
+  assert.equal(grantRes.status, 303);
+  assert.equal(grantRes.headers.location, `/console/relationships/${alice.accountId}/bot-saved-first#${nodeId}_researcher`);
+
+  const firstGrantPage = await sendHttp(server.port, 'GET', `/console/relationships/${alice.accountId}/bot-saved-first`, undefined, {
+    Cookie: adminWeb.cookie,
+  });
+  assert.equal(firstGrantPage.status, 200);
+  assert.ok(firstGrantPage.text.includes(BOT_MIN_APP_VERSION), 'First BotGrant notice must display minimum App version');
+
+  // 5. Node long-polls & ACKs all queued control deliveries until caught up
+  const botKeysetRes = await sendHttp(server.port, 'GET', PLATFORM_BOT_TRUST_KEYS_PATH);
+  assert.equal(botKeysetRes.status, 200);
+  const botKeyset = parseBotKeyset(parseBotSigned(botKeysetRes.json.keyset).payload);
+
+  let cursor = 0;
+  let appliedSnapshot = null;
+  for (let i = 0; i < 6; i++) {
+    const pollRes = await botNodeRequest(server.port, 'GET', PLATFORM_BOT_NODE_CONTROL_PATH, {
+      nodeId, nodeKey, poll: { afterCursor: cursor, reconcileOperationIds: [], waitMs: 0 },
+    });
+    assert.equal(pollRes.status, 200);
+    const parsedPoll = parseBotNodeControlPollResponse(pollRes.json);
+    assert.ok(parsedPoll);
+    if (parsedPoll.deliveries.length === 0) break;
+    const delivery = parsedPoll.deliveries[0];
+    assert.ok(delivery.snapshot);
+    const verifiedSnap = verifyBotSigned(delivery.snapshot, {
+      purpose: 'bot-policy',
+      issuer: botKeyset.issuer,
+      audience: { kind: 'bot-node', nodeId },
+      keyset: botKeyset,
+      time: { now, lastTrustedNow: now, trusted: true },
+      verify: verifyEd25519,
+    });
+    assert.equal(verifiedSnap.ok, true);
+    appliedSnapshot = verifiedSnap.value.payload;
+    const ackFields = {
+      operationId: delivery.operationId,
+      status: 'applied',
+      resultRevision: delivery.desiredRevision,
+      controlCursor: delivery.cursor,
+      error: null,
+    };
+    const ackRes = await botNodeRequest(server.port, 'POST', PLATFORM_BOT_NODE_CONTROL_ACKS_PATH, {
+      nodeId,
+      nodeKey,
+      body: {
+        ...ackFields,
+        resultDigest: sha256Hex(botNodeControlAckDigestBytes(nodeId, delivery.desiredRevision, ackFields)),
+      },
+    });
+    assert.equal(ackRes.status, 200);
+    cursor = delivery.cursor;
+  }
+  assert.ok(appliedSnapshot && appliedSnapshot.grants.some(g => g.accountId === alice.accountId && g.status === 'enabled'));
+
+  // 6. Orthogonal DSH / Bot isolation
+  // Alice (pure Bot user) sees her Bot and connects cleanly via /api/v1/bot-connect
+  const aliceBotsRes = await appRequest(server.port, 'GET', PLATFORM_APP_BOTS_PATH, {
+    accessToken: alice.accessToken, deviceId: alice.deviceId, deviceKey: alice.deviceKey,
+  });
+  assert.equal(aliceBotsRes.status, 200);
+  const parsedAliceBots = parseAppBotsResponse(aliceBotsRes.json);
+  assert.ok(parsedAliceBots);
+  assert.equal(parsedAliceBots.bots.length, 1);
+  assert.equal(parsedAliceBots.bots[0].bot.botId, 'researcher');
+  assert.equal(parsedAliceBots.bots[0].presence, 'online');
+
+  const aliceConnectRes = await appRequest(server.port, 'POST', PLATFORM_BOT_CONNECT_PATH, {
+    accessToken: alice.accessToken,
+    deviceId: alice.deviceId,
+    deviceKey: alice.deviceKey,
+    registrationId: alice.registrationId,
+    body: { nodeId, botId: 'researcher', registrationId: alice.registrationId },
+  });
+  assert.equal(aliceConnectRes.status, 200);
+  const parsedConnect = parseBotConnectResponse(aliceConnectRes.json);
+  assert.ok(parsedConnect);
+  assert.equal(parsedConnect.binding.botId, 'researcher');
+  assert.equal(parsedConnect.binding.socketUrl, 'wss://bots.example.com/bot/v1');
+  const verifiedLease = verifyBotSigned(parsedConnect.lease, {
+    purpose: 'bot-lease',
+    issuer: botKeyset.issuer,
+    audience: { kind: 'bot-node', nodeId },
+    keyset: botKeyset,
+    time: { now, lastTrustedNow: now, trusted: true },
+    verify: verifyEd25519,
+  });
+  assert.equal(verifiedLease.ok, true);
+
+  // Pure Bot user Alice calling DSH /api/v1/business-connect MUST be rejected (permission/denied)
+  const aliceDshConnect = await appRequest(server.port, 'POST', PLATFORM_BUSINESS_CONNECT_PATH, {
+    accessToken: alice.accessToken,
+    deviceId: alice.deviceId,
+    deviceKey: alice.deviceKey,
+    hostId: dshHostId,
+    registrationId: alice.registrationId,
+    body: { hostId: dshHostId, registrationId: alice.registrationId },
+  });
+  assert.equal(aliceDshConnect.status, 403);
+  assert.equal(aliceDshConnect.json.error, 'permission/denied');
+
+  // Bob (no BotGrant) gets empty /api/v1/app/bots and 403 on /api/v1/bot-connect
+  const bobBotsRes = await appRequest(server.port, 'GET', PLATFORM_APP_BOTS_PATH, {
+    accessToken: bob.accessToken, deviceId: bob.deviceId, deviceKey: bob.deviceKey,
+  });
+  assert.equal(bobBotsRes.status, 200);
+  assert.deepEqual(bobBotsRes.json.bots, []);
+  const bobConnectRes = await appRequest(server.port, 'POST', PLATFORM_BOT_CONNECT_PATH, {
+    accessToken: bob.accessToken,
+    deviceId: bob.deviceId,
+    deviceKey: bob.deviceKey,
+    registrationId: bob.registrationId,
+    body: { nodeId, botId: 'researcher', registrationId: bob.registrationId },
+  });
+  assert.equal(bobConnectRes.status, 403);
+  assert.equal(bobConnectRes.json.error, 'permission/denied');
+
+  // 7. Bot Push & Webhook (opaque bpd_/bps_/bpe_ FCM + desensitized Webhook + resolve + DSH pd_ isolation)
+  const chanRes = await appRequest(server.port, 'POST', PLATFORM_APP_PUSH_CHANNEL_PATH, {
+    accessToken: alice.accessToken,
+    deviceId: alice.deviceId,
+    deviceKey: alice.deviceKey,
+    registrationId: alice.registrationId,
+    body: {
+      schemaVersion: 1,
+      requestId: `req_${b64urlEncode(randomBytes(12))}`,
+      registrationId: alice.registrationId,
+      channelGeneration: 1,
+      action: 'bind',
+      provider: 'fcm',
+      token: 'fcm-token-alice-001',
+    },
+  });
+  assert.equal(chanRes.status, 200);
+
+  const prefRes = await appRequest(server.port, 'POST', PLATFORM_APP_BOT_PUSH_PREFERENCES_PATH, {
+    accessToken: alice.accessToken,
+    deviceId: alice.deviceId,
+    deviceKey: alice.deviceKey,
+    registrationId: alice.registrationId,
+    body: {
+      schemaVersion: 1,
+      requestId: `req_${b64urlEncode(randomBytes(12))}`,
+      registrationId: alice.registrationId,
+      channelGeneration: 1,
+      nodeId,
+      botId: 'researcher',
+      revision: 1,
+      kinds: ['bot/turn-ended', 'bot/confirm-request', 'bot/schedule-fired'],
+    },
+  });
+  assert.equal(prefRes.status, 200);
+  assert.ok(parseBotPushPreferencesResponse(prefRes.json));
+
+  const statusRes = await appRequest(server.port, 'POST', PLATFORM_APP_BOT_PUSH_STATUS_PATH, {
+    accessToken: alice.accessToken,
+    deviceId: alice.deviceId,
+    deviceKey: alice.deviceKey,
+    registrationId: alice.registrationId,
+    body: { schemaVersion: 1, registrationId: alice.registrationId, nodeId, botId: 'researcher' },
+  });
+  assert.equal(statusRes.status, 200);
+  const parsedStatus = parseBotPushStatusResponse(statusRes.json);
+  assert.equal(parsedStatus.channelState, 'active');
+  assert.equal(parsedStatus.channelActive, true);
+  assert.equal(parsedStatus.nodeAvailable, true);
+
+  // Configure an account-level Generic Webhook for Alice
+  const whSaveRes = await appRequest(server.port, 'POST', PLATFORM_APP_PUSH_WEBHOOK_SAVE_PATH, {
+    accessToken: alice.accessToken,
+    deviceId: alice.deviceId,
+    deviceKey: alice.deviceKey,
+    body: {
+      schemaVersion: 1,
+      webhookId: null,
+      name: 'Alice Bot Webhook',
+      channel: 'generic',
+      url: 'https://hooks.example.com/bot-alert',
+      secret: 'hook-secret-123',
+      clearSecret: false,
+      enabled: true,
+      hostIds: [],
+      kinds: ['approval/request', 'session/turn-ended'],
+      whenOfflineOnly: false,
+      cooldownSeconds: 0,
+    },
+  });
+  assert.equal(whSaveRes.status, 200);
+
+  // Node publishes a sanitized bot/confirm-request push event
+  const confirmId = 'cfm_test001';
+  const threadId = `main:researcher:${alice.accountId}`;
+  const eventId = makeBotPushEventId(nodeId, 'researcher', 'bot/confirm-request', threadId, confirmId, sha256Hex);
+  const pubEvtRes = await botNodeRequest(server.port, 'POST', PLATFORM_BOT_NODE_PUSH_EVENTS_PATH, {
+    nodeId,
+    nodeKey,
+    body: {
+      schemaVersion: 1,
+      action: 'publish',
+      requestId: `req_${b64urlEncode(randomBytes(16))}`,
+      eventId,
+      botId: 'researcher',
+      accountId: alice.accountId,
+      threadId,
+      kind: 'bot/confirm-request',
+      confirmId,
+      policyRevision: appliedSnapshot.policyRevision,
+      occurredAt: now,
+      expiresAt: now + 300_000,
+    },
+  });
+  assert.equal(pubEvtRes.status, 200);
+  assert.equal(pubEvtRes.json.state, 'recorded');
+  assert.equal(pubEvtRes.json.queued, 2);
+
+  // Wait for async FCM + Webhook drain
+  for (let i = 0; i < 40 && (sentFcm.length < 1 || sentWebhooks.length < 1); i++) {
+    await delay(25);
+  }
+  assert.equal(sentFcm.length, 1);
+  assert.equal(sentWebhooks.length, 1);
+
+  // Verify FCM payload is strictly opaque bpd_/bps_/bpe_ data-only
+  const fcmMsg = sentFcm[0];
+  assert.match(fcmMsg.data.deliveryId, /^bpd_/);
+  assert.match(fcmMsg.data.subscriptionId, /^bps_/);
+  assert.equal(fcmMsg.data.eventId, eventId);
+  assert.deepEqual(Object.keys(fcmMsg.data).sort(), ['channelGeneration', 'deliveryId', 'eventId', 'expiresAt', 'subscriptionId', 'v']);
+
+  // Verify Webhook payload is strictly desensitized (zero chat/prompt/path content)
+  const whBody = JSON.parse(sentWebhooks[0].body);
+  assert.equal(whBody.targetKind, 'bot');
+  assert.equal(whBody.event, 'bot/confirm-request');
+  assert.equal(whBody.bot.displayName, 'Research Bot');
+  assert.equal(whBody.bot.nodeId, nodeId);
+  assert.equal(whBody.bot.botId, 'researcher');
+  assert.equal(sentWebhooks[0].body.includes('TOP_SECRET_PROMPT'), false);
+
+  // Alice resolves bpd_ via /api/v1/app/bot-push/resolve
+  const resolveRes = await appRequest(server.port, 'POST', PLATFORM_APP_BOT_PUSH_RESOLVE_PATH, {
+    accessToken: alice.accessToken,
+    deviceId: alice.deviceId,
+    deviceKey: alice.deviceKey,
+    registrationId: alice.registrationId,
+    body: { schemaVersion: 1, registrationId: alice.registrationId, deliveryId: fcmMsg.data.deliveryId },
+  });
+  assert.equal(resolveRes.status, 200);
+  const resolved = parseBotPushResolveResponse(resolveRes.json);
+  assert.ok(resolved);
+  assert.equal(resolved.targetKind, 'bot');
+  assert.equal(resolved.nodeId, nodeId);
+  assert.equal(resolved.botId, 'researcher');
+  assert.equal(resolved.threadId, threadId);
+  assert.equal(resolved.confirmId, confirmId);
+
+  // Legacy DSH /api/v1/app/push/resolve MUST reject bpd_ cleanly (unchanged pd_ contract)
+  const dshResolveBpd = await appRequest(server.port, 'POST', PLATFORM_APP_PUSH_RESOLVE_PATH, {
+    accessToken: alice.accessToken,
+    deviceId: alice.deviceId,
+    deviceKey: alice.deviceKey,
+    registrationId: alice.registrationId,
+    body: { schemaVersion: 1, registrationId: alice.registrationId, deliveryId: fcmMsg.data.deliveryId },
+  });
+  assert.equal(dshResolveBpd.status, 400);
+
+  // Bob cannot resolve Alice's bpd_
+  const bobResolve = await appRequest(server.port, 'POST', PLATFORM_APP_BOT_PUSH_RESOLVE_PATH, {
+    accessToken: bob.accessToken,
+    deviceId: bob.deviceId,
+    deviceKey: bob.deviceKey,
+    registrationId: bob.registrationId,
+    body: { schemaVersion: 1, registrationId: bob.registrationId, deliveryId: fcmMsg.data.deliveryId },
+  });
+  assert.equal(bobResolve.status, 404);
+
+  // 8. Revoking Alice's BotGrant activates revocation fence (subsequent push delivers 0 notifications)
+  const revokeRes = await sendHttp(server.port, 'POST', '/api/v1/admin/bot-operations', {
+    type: 'bot.grant.set',
+    operationId: platformId('op_'),
+    nodeId,
+    botId: 'researcher',
+    accountId: alice.accountId,
+    status: 'revoked',
+  }, adminWeb.headers);
+  assert.equal(revokeRes.status, 202);
+
+  // Node applies revocation snapshot
+  const revPoll = await botNodeRequest(server.port, 'GET', PLATFORM_BOT_NODE_CONTROL_PATH, {
+    nodeId, nodeKey, poll: { afterCursor: cursor, reconcileOperationIds: [], waitMs: 0 },
+  });
+  assert.equal(revPoll.status, 200);
+  const revDel = revPoll.json.deliveries[0];
+  const revAckFields = {
+    operationId: revDel.operationId, status: 'applied', resultRevision: revDel.desiredRevision,
+    controlCursor: revDel.cursor, error: null,
+  };
+  await botNodeRequest(server.port, 'POST', PLATFORM_BOT_NODE_CONTROL_ACKS_PATH, {
+    nodeId,
+    nodeKey,
+    body: {
+      ...revAckFields,
+      resultDigest: sha256Hex(botNodeControlAckDigestBytes(nodeId, revDel.desiredRevision, revAckFields)),
+    },
+  });
+  cursor = revDel.cursor;
+
+  const postRevokeEvt = makeBotPushEventId(nodeId, 'researcher', 'bot/turn-ended', threadId, 'turn_after_revoke', sha256Hex);
+  const postRevokePub = await botNodeRequest(server.port, 'POST', PLATFORM_BOT_NODE_PUSH_EVENTS_PATH, {
+    nodeId,
+    nodeKey,
+    body: {
+      schemaVersion: 1,
+      action: 'publish',
+      requestId: `req_${b64urlEncode(randomBytes(16))}`,
+      eventId: postRevokeEvt,
+      botId: 'researcher',
+      accountId: alice.accountId,
+      threadId,
+      kind: 'bot/turn-ended',
+      policyRevision: revDel.desiredRevision,
+      occurredAt: now,
+      expiresAt: now + 300_000,
+    },
+  });
+  assert.equal(postRevokePub.status, 403);
+  assert.equal(postRevokePub.json.error, 'permission/denied');
+  await delay(100);
+  assert.equal(sentFcm.length, 1, 'Revoked account must receive zero further FCM deliveries');
+  assert.equal(sentWebhooks.length, 1, 'Revoked account must receive zero further Webhook deliveries');
+
+  // 9. Admin rotates Bot node key -> old key is immediately rejected, new key authenticates cleanly
+  const newNodeKey = generateKeyPairSync('ed25519');
+  const rotateOpRes = await sendHttp(server.port, 'POST', '/api/v1/admin/bot-operations', {
+    type: 'bot.node.key.rotate',
+    operationId: platformId('op_'),
+    nodeId,
+    publicKey: rawKey(newNodeKey.publicKey),
+    expectedRevision: revDel.desiredRevision,
+  }, adminWeb.headers);
+  assert.equal(rotateOpRes.status, 202);
+
+  const oldKeyPoll = await botNodeRequest(server.port, 'GET', PLATFORM_BOT_NODE_CONTROL_PATH, {
+    nodeId, nodeKey, poll: { afterCursor: cursor, reconcileOperationIds: [], waitMs: 0 },
+  });
+  assert.equal(oldKeyPoll.status, 401);
+
+  const newKeyPoll = await botNodeRequest(server.port, 'GET', PLATFORM_BOT_NODE_CONTROL_PATH, {
+    nodeId, nodeKey: newNodeKey, poll: { afterCursor: cursor, reconcileOperationIds: [], waitMs: 0 },
+  });
+  assert.equal(newKeyPoll.status, 200);
+  assert.equal(newKeyPoll.json.deliveries.length, 1);
+});

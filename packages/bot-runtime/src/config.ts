@@ -6,10 +6,13 @@ import {
   BotError,
   isBotId,
   isBotNodeId,
+  isPlatformBase64url,
   isPublicPlatformOrigin,
+  parseBotSocketUrl,
   type BotCapabilityPack,
   type BotDefinitionStatus,
   type BotDescriptor,
+  type BotTransportKind,
 } from "@dsh-mobile/protocol";
 import { DEFAULT_MAX_ACTIVE_SCHEDULES, DEFAULT_MIN_SCHEDULE_INTERVAL_SEC } from "./ledger.ts";
 import type { BotActorQuotas } from "./types.ts";
@@ -115,11 +118,15 @@ export interface BotDefinitionConfig {
 
 export interface BotRuntimeConfig {
   readonly nodeId: string;
+  readonly nodeDisplayName?: string;
   readonly platformId: string;
   readonly platformOrigin: string;
   readonly dataDir: string;
   readonly listenHost?: string;
   readonly listenPort?: number;
+  readonly transport?: BotTransportKind;
+  readonly publicEndpoint?: string;
+  readonly tlsSpkiSha256B64?: string | null;
   readonly defaultQuotas?: Partial<BotActorQuotas>;
   readonly browser?: Partial<BotBrowserConfig>;
   readonly providers?: Readonly<Record<string, BotModelProviderConfig>>;
@@ -263,6 +270,23 @@ export function validateBotRuntimeConfig(config: BotRuntimeConfig): BotRuntimeCo
   }
   if (typeof config.dataDir !== "string" || config.dataDir.trim().length === 0) {
     throw new BotError("protocol/args-invalid", "dataDir is required");
+  }
+  if (config.nodeDisplayName !== undefined && (typeof config.nodeDisplayName !== "string" || config.nodeDisplayName.trim().length === 0)) {
+    throw new BotError("protocol/args-invalid", "nodeDisplayName must be a non-empty string");
+  }
+  const transport: BotTransportKind = config.transport ?? "public-wss";
+  if (transport !== "public-wss" && transport !== "tailnet-wss") {
+    throw new BotError("protocol/args-invalid", `invalid transport: ${String(config.transport)}`);
+  }
+  if (config.publicEndpoint !== undefined && !parseBotSocketUrl(config.publicEndpoint, transport)) {
+    throw new BotError("protocol/args-invalid", `invalid publicEndpoint for ${transport}: ${String(config.publicEndpoint)}`);
+  }
+  if (
+    config.tlsSpkiSha256B64 !== undefined &&
+    config.tlsSpkiSha256B64 !== null &&
+    !isPlatformBase64url(config.tlsSpkiSha256B64, 32)
+  ) {
+    throw new BotError("protocol/args-invalid", "tlsSpkiSha256B64 must be a 32-byte base64url digest or null");
   }
   if (!Array.isArray(config.bots) || config.bots.length === 0) {
     throw new BotError("protocol/args-invalid", "at least one bot definition is required");

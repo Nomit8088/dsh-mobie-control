@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
-import { isNasDisplayName, isNasResourceId, isPlatformSessionId, isWebhookChannel, isWebhookId, parseWebhookSaveRequest, platformCanonicalJson, PLATFORM_DISPLAY_NAME_MAX_LENGTH, PLATFORM_WEB_PROFILE_PATH, PLATFORM_WEB_WEBHOOKS_PATH, } from '@dsh-mobile/protocol';
+import { BOT_MIN_APP_VERSION, isBotId, isBotNodeId, isNasDisplayName, isNasResourceId, isPlatformSessionId, isWebhookChannel, isWebhookId, parseWebhookSaveRequest, platformCanonicalJson, PLATFORM_DISPLAY_NAME_MAX_LENGTH, PLATFORM_WEB_PROFILE_PATH, PLATFORM_WEB_WEBHOOKS_PATH, } from '@dsh-mobile/protocol';
 import { consoleRelationships, relationshipControlPath, relationshipsPath } from "./platform-console-relationships.js";
+import { PlatformBots } from "./platform-bots.js";
 import { PlatformNas } from "./platform-nas.js";
 import { code, CONSOLE_ROUTES, consoleAccount, consoleCredential, consoleLogin, consolePersonal, consoleUsers, page, rows, time } from "./platform-console.js";
 import { consoleWebhooks, WEBHOOK_CONSOLE_ROUTES } from "./platform-console-webhooks.js";
@@ -11,7 +12,7 @@ import { consoleDevices, consoleInstance, consoleInstances, consoleOperation, co
 import { ControlSyncPendingError, phoneAliasMaxLength } from "./platform-control.js";
 import { PlatformHttpError, requirePlatform, sha256 } from "./platform-common.js";
 import { wholeDomainConsent } from "./platform-fixed-domain.js";
-import { accountCheck, checkCsrf, cookie, emptyBody, exact, exactWithOptional, fingerprintCheck, formBody, header, hostIdCheck, htmlResponse, jsonBody, jsonResponse, literal, operationIdCheck, positiveCheck, registrationCheck, roleCheck, textCheck } from "./platform-http-wire.js";
+import { accountCheck, checkCsrf, cookie, emptyBody, exact, exactWithOptional, fingerprintCheck, formBody, header, hostIdCheck, htmlResponse, integerCheck, jsonBody, jsonResponse, literal, operationIdCheck, positiveCheck, publicKeyCheck, registrationCheck, roleCheck, textCheck } from "./platform-http-wire.js";
 import { PlatformVersionInventory } from "./platform-version.js";
 import { PlatformWebhook } from "./platform-webhook.js";
 const sessionCookie = '__Host-cetus-platform';
@@ -31,7 +32,7 @@ const consolePages = new Set([CONSOLE_ROUTES.overview, CONSOLE_ROUTES.users, CON
 const instanceDetail = /^\/console\/instances\/(h_[0-9a-f]{32})\/(?:(members|operations)|(resources)(?:\/(res_[A-Za-z0-9_-]{22}))?)$/;
 const consoleDetail = /^\/console\/(users|devices|instances|operations|audit)\/([A-Za-z0-9_-]+)$/;
 const reviewDetail = /^\/console\/(devices|instances)\/([A-Za-z0-9_-]+)\/review\/(op_[A-Za-z0-9_-]{22})$/;
-const relationshipDetail = /^\/console\/relationships(?:\/(acc_[A-Za-z0-9_-]{22})(?:\/(saved|review-unchanged|op_[A-Za-z0-9_-]{22}))?)?$/;
+const relationshipDetail = /^\/console\/relationships(?:\/(acc_[A-Za-z0-9_-]{22})(?:\/(saved|bot-saved|bot-saved-first|review-unchanged|op_[A-Za-z0-9_-]{22}))?)?$/;
 const webhookEditPage = /^\/me\/webhooks\/(wh_[A-Za-z0-9_-]{22})$/;
 const webhookApiItem = /^\/api\/v1\/me\/webhooks\/(wh_[A-Za-z0-9_-]{22})(?:\/(delete|test))?$/;
 const workspaceOperations = new Set(['instance.approval.set', 'registration.approval.set', 'instance.member.set', 'instance.phone-grant.set', 'resource.grant.set']);
@@ -48,7 +49,8 @@ export class PlatformWeb {
     nas;
     versions;
     webhooks;
-    constructor(store, auth, control, versions = new PlatformVersionInventory(store, control), overlay, webhooks = new PlatformWebhook(store, control)) {
+    bots;
+    constructor(store, auth, control, versions = new PlatformVersionInventory(store, control), overlay, webhooks = new PlatformWebhook(store, control), bots = new PlatformBots(store, control)) {
         this.overlay = overlay;
         this.store = store;
         this.auth = auth;
@@ -57,6 +59,7 @@ export class PlatformWeb {
         this.resources = new PlatformResources(store, control);
         this.nas = new PlatformNas(store, control);
         this.webhooks = webhooks;
+        this.bots = bots;
     }
     renderWebhooksPage(context, editId, banner) {
         const accountId = context.principal.account.accountId;
@@ -202,8 +205,9 @@ export class PlatformWeb {
                 const resourceOp = operationIdCheck(id) && !operation ? this.resources.operation(accountId, id) : undefined;
                 requirePlatform(!operationIdCheck(id) || operation || resourceOp, 'resource/not-found');
                 return consoleRelationships(context, directory, hosts.map(view => ({ view, access: this.control.consoleHostAccess(accountId, view, true),
-                    settled: this.control.consoleHostSettled(view.host) })), phones, this.resources.list(accountId), this.nas.console(accountId, now), { accountId: focus?.[1], review: operation, saved: id === 'saved', unchangedReview: id === 'review-unchanged',
-                    resourceOperation: resourceOp ?? undefined, error: relationshipError });
+                    settled: this.control.consoleHostSettled(view.host) })), phones, this.resources.list(accountId), this.nas.console(accountId, now), { accountId: focus?.[1], review: operation, saved: id === 'saved', botSaved: id === 'bot-saved' || id === 'bot-saved-first',
+                    firstBotGrant: id === 'bot-saved-first', unchangedReview: id === 'review-unchanged',
+                    resourceOperation: resourceOp ?? undefined, error: relationshipError }, this.bots.consoleBotNodes(accountId, now));
             }
             if (path === CONSOLE_ROUTES.overview) {
                 const resources = this.resources.list(accountId);
@@ -252,6 +256,7 @@ export class PlatformWeb {
     }
     saveNas(form, session) {
         const fields = { csrf: textCheck, workspaceAccount: accountCheck, resourceId: isNasResourceId };
+        const botRoleCheck = (v) => v === 'user' || v === 'manager';
         return this.store.transaction(() => {
             const current = this.auth.webPrincipal(session, false);
             requirePlatform(current?.account.role === 'admin', 'permission/denied');
@@ -273,10 +278,97 @@ export class PlatformWeb {
                     this.nas.setGrant(accountId, input.resourceId, input.accountId, input.granted === 'yes');
                     break;
                 }
+                case 'bot.node.approval.set': {
+                    const input = exact(form, {
+                        csrf: textCheck, workspaceAccount: accountCheck, type: literal('bot.node.approval.set'),
+                        nodeId: isBotNodeId, approval: review, expectedRevision: revision, operationId: operationIdCheck,
+                    });
+                    this.bots.approveNode(accountId, {
+                        operationId: input.operationId, nodeId: input.nodeId,
+                        approved: input.approval === 'yes', expectedRevision: Number(input.expectedRevision),
+                    });
+                    return `${relationshipsPath}/${input.workspaceAccount}/bot-saved#${input.nodeId}`;
+                }
+                case 'bot.node.status.set': {
+                    const input = exact(form, {
+                        csrf: textCheck, workspaceAccount: accountCheck, type: literal('bot.node.status.set'),
+                        nodeId: isBotNodeId, status: access, expectedRevision: revision, operationId: operationIdCheck,
+                    });
+                    this.bots.setNodeStatus(accountId, {
+                        operationId: input.operationId, nodeId: input.nodeId,
+                        status: input.status, expectedRevision: Number(input.expectedRevision),
+                    });
+                    return `${relationshipsPath}/${input.workspaceAccount}/bot-saved#${input.nodeId}`;
+                }
+                case 'bot.grant.set': {
+                    const input = exactWithOptional(form, {
+                        csrf: textCheck, workspaceAccount: accountCheck, type: literal('bot.grant.set'),
+                        nodeId: isBotNodeId, botId: isBotId, accountId: accountCheck, status: access, operationId: operationIdCheck,
+                    }, { role: botRoleCheck });
+                    const result = this.bots.setBotGrant(accountId, {
+                        operationId: input.operationId, nodeId: input.nodeId, botId: input.botId,
+                        accountId: input.accountId, status: input.status, role: input.role,
+                    });
+                    const tag = result.isFirstGrantForAccount ? 'bot-saved-first' : 'bot-saved';
+                    return `${relationshipsPath}/${input.workspaceAccount}/${tag}#${input.nodeId}_${input.botId}`;
+                }
                 default: throw new PlatformHttpError('request/invalid');
             }
             return `${relationshipsPath}/${form.workspaceAccount}/saved#${form.resourceId}`;
         });
+    }
+    submitBotAdminOperation(actorId, body) {
+        requirePlatform(body !== null && typeof body === 'object' && !Array.isArray(body));
+        const type = body.type;
+        const boolCheck = (v) => typeof v === 'boolean';
+        const botRoleCheck = (v) => v === 'user' || v === 'manager';
+        switch (type) {
+            case 'bot.node.approval.set': {
+                const input = exact(body, {
+                    type: literal('bot.node.approval.set'), operationId: operationIdCheck, nodeId: isBotNodeId,
+                    approved: boolCheck, expectedRevision: integerCheck,
+                });
+                return { status: 202, body: { operation: this.bots.approveNode(actorId, input) } };
+            }
+            case 'bot.node.status.set': {
+                const input = exact(body, {
+                    type: literal('bot.node.status.set'), operationId: operationIdCheck, nodeId: isBotNodeId,
+                    status: access, expectedRevision: integerCheck,
+                });
+                return { status: 202, body: { operation: this.bots.setNodeStatus(actorId, input) } };
+            }
+            case 'bot.node.key.rotate': {
+                const input = exact(body, {
+                    type: literal('bot.node.key.rotate'), operationId: operationIdCheck, nodeId: isBotNodeId,
+                    publicKey: publicKeyCheck, expectedRevision: integerCheck,
+                });
+                return { status: 202, body: { operation: this.bots.rotateNodeKey(actorId, input) } };
+            }
+            case 'bot.node.alias.set': {
+                const input = exact(body, {
+                    type: literal('bot.node.alias.set'), nodeId: isBotNodeId, alias: textCheck,
+                });
+                this.bots.setNodeAlias(actorId, input.nodeId, input.alias);
+                return { status: 200, body: { updated: true } };
+            }
+            case 'bot.grant.set': {
+                const input = exactWithOptional(body, {
+                    type: literal('bot.grant.set'), operationId: operationIdCheck, nodeId: isBotNodeId,
+                    botId: isBotId, accountId: accountCheck, status: access,
+                }, { role: botRoleCheck });
+                const result = this.bots.setBotGrant(actorId, input);
+                return {
+                    status: 202,
+                    body: {
+                        operation: result.operation,
+                        isFirstGrantForAccount: result.isFirstGrantForAccount,
+                        minAppVersion: BOT_MIN_APP_VERSION,
+                    },
+                };
+            }
+            default:
+                throw new PlatformHttpError('request/invalid');
+        }
     }
     controlIntent(form, actor) {
         const { type, target, operationId } = form;
@@ -395,7 +487,7 @@ export class PlatformWeb {
             || path === CONSOLE_ROUTES.logout || path === '/api/v1/auth/logout' || path === CONSOLE_ROUTES.changePassword || path === '/api/v1/me/password'
             || path === CONSOLE_ROUTES.changeProfile || path === PLATFORM_WEB_PROFILE_PATH
             || path === CONSOLE_ROUTES.createAccount || path === '/api/v1/admin/users' || accountAction || operationPath || sessionInventoryPath
-            || ['/api/v1/admin/instances', '/api/v1/admin/registrations', '/api/v1/admin/audit', '/admin/control', '/api/v1/admin/control-operations', relationshipControlPath].includes(path);
+            || ['/api/v1/admin/instances', '/api/v1/admin/registrations', '/api/v1/admin/bot-nodes', '/api/v1/admin/bot-operations', '/api/v1/admin/audit', '/admin/control', '/api/v1/admin/control-operations', relationshipControlPath].includes(path);
         if (!known)
             return false;
         const session = cookie(req, sessionCookie);
@@ -440,6 +532,8 @@ export class PlatformWeb {
                 jsonResponse(res, 200, this.control.instances(accountId, adminPath));
             else if (path.endsWith('/registrations'))
                 jsonResponse(res, 200, this.control.registrations(accountId, adminPath));
+            else if (path === '/api/v1/admin/bot-nodes')
+                jsonResponse(res, 200, this.store.transaction(now => this.bots.consoleBotNodes(accountId, now)));
             else if (path === '/api/v1/admin/audit')
                 jsonResponse(res, 200, this.store.db.prepare('SELECT id,at,event,actor,subject,detail FROM platform_audit ORDER BY id DESC LIMIT 100').all());
             else if (operationPath) {
@@ -523,6 +617,11 @@ export class PlatformWeb {
             }
             return true;
         }
+        if (!html && path === '/api/v1/admin/bot-operations') {
+            const outcome = this.submitBotAdminOperation(accountId, input);
+            jsonResponse(res, outcome.status, outcome.body);
+            return true;
+        }
         if (form && path === relationshipControlPath) {
             try {
                 this.redirect(res, this.saveNas(form, session));
@@ -531,9 +630,15 @@ export class PlatformWeb {
                 if (!(error instanceof PlatformHttpError) || error.status >= 500)
                     throw error;
                 const home = accountCheck(form.workspaceAccount) ? `${relationshipsPath}/${form.workspaceAccount}` : relationshipsPath;
-                htmlResponse(res, error.status, this.browserPage(context, home, undefined, {
-                    message: '关联设置未保存。请核对当前账号、实例和共享目录。', node: isNasResourceId(form.resourceId) ? form.resourceId : undefined,
-                }));
+                const node = isNasResourceId(form.resourceId)
+                    ? form.resourceId
+                    : isBotNodeId(form.nodeId)
+                        ? (isBotId(form.botId) ? `${form.nodeId}_${form.botId}` : form.nodeId)
+                        : undefined;
+                const message = form.type?.startsWith('bot.')
+                    ? 'Bot 节点或授权设置未保存。请核对当前状态、版本号与权限条件后重试。'
+                    : '关联设置未保存。请核对当前账号、实例和共享目录。';
+                htmlResponse(res, error.status, this.browserPage(context, home, undefined, { message, node }));
             }
             return true;
         }

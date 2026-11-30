@@ -4,14 +4,17 @@ export const RELATIONSHIP_SCRIPT = String.raw `(() => {
   const dataNode = get('data');
   if (!dataNode) return;
   const data = JSON.parse(dataNode.textContent);
-  const nodes = new Map([...data.accounts, ...data.phones, ...data.hosts, ...data.resources, ...data.nas].map(node => [node.id, node]));
+  data.botNodes ||= [];
+  data.bots ||= [];
+  const nodes = new Map([...data.accounts, ...data.phones, ...data.hosts, ...data.resources, ...data.nas, ...data.botNodes, ...data.bots].map(node => [node.id, node]));
   const labels = {
     account: '账号', phone: '手机登记', host: 'DSH 实例', resource: '上报资源', nas: 'NAS 共享目录',
+    botNode: 'Bot 节点', bot: 'Bot',
     active: '已启用', invited: '待激活', disabled: '已停用', enabled: '已启用', revoked: '已撤销',
     approved: '已批准', rejected: '已拒绝', pending: '待审核', shared: '共享', exclusive: '独享',
-    online: '在线', offline: '离线', unobserved: '尚无联系', current: '有效', expired: '已过期', unconfirmed: '待确认',
+    online: '在线', offline: '离线', unobserved: '尚无联系', unknown: '尚无联系', current: '有效', expired: '已过期', unconfirmed: '待确认',
     waiting: '等待读取上报', ready: '可读取', unavailable: '共享目录不可读', stale: '读取上报已过期',
-    enrolled: '已入网', revoke_pending: '节点待撤销',
+    enrolled: '已入网', revoke_pending: '节点待撤销', user: '普通用户', manager: 'Bot 管理员',
   };
   const label = value => labels[value] || '待确认';
   const make = (tag, className, value) => {
@@ -37,6 +40,7 @@ export const RELATIONSHIP_SCRIPT = String.raw `(() => {
   if (model.selected?.kind === 'phone' && model.selected.accountId !== model.account.id) model.selected = null;
   model.selected ||= model.account;
   if (['nas', 'resource'].includes(model.selected.kind)) model.view = 'resources';
+  else if (['botNode', 'bot'].includes(model.selected.kind)) model.view = 'bots';
   model.receiver = model.selected.kind === 'phone' ? model.selected : model.account;
   let marker;
   let connections = [];
@@ -66,6 +70,8 @@ export const RELATIONSHIP_SCRIPT = String.raw `(() => {
   };
   const member = (host, account) => host?.members.find(item => item.accountId === account.id);
   const phoneGrant = (host, phone) => host?.grants.find(item => item.registrationId === phone.id);
+  const botGrant = (bot, account) => bot?.grants.find(item => item.accountId === account.id);
+  const accountHasAnyBotGrant = account => data.bots.some(bot => bot.grants.some(g => g.accountId === account.id && g.status === 'enabled'));
   const usablePhone = phone => phone.approval === 'approved' && phone.status === 'enabled' && phone.overlay === 'enrolled';
   const matchingPhones = () => data.phones.filter(phone => phone.accountId === model.account.id);
   const controlId = () => 'op_' + btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(16))))
@@ -103,6 +109,18 @@ export const RELATIONSHIP_SCRIPT = String.raw `(() => {
       return { source, receiver, action: data.control, fields: { type: 'resource.grant.set', target: source.hostId, resourceId: source.resourceId,
         accountId: receiver.id, granted: 'yes', expectedRevision: source.revision }, title: '授予接入资源访问', impact: '只变更这项资源的账号访问权。' };
     }
+    if (source.kind === 'bot') {
+      const botNode = nodes.get(source.nodeId);
+      const current = botGrant(source, receiver);
+      if (receiver.kind !== 'account' || !botNode || botNode.approval !== 'approved' || botNode.status !== 'enabled'
+        || source.status !== 'enabled' || current?.status === 'enabled') return null;
+      const firstHint = !accountHasAnyBotGrant(receiver)
+        ? ' 首次授予 Bot 访问权：请确保该账号使用的 App 已升级至 ' + (data.botMinAppVersion || '0.2.0') + ' 或更高版本。'
+        : '';
+      return { source, receiver, action: data.relationshipControl, fields: { type: 'bot.grant.set', nodeId: source.nodeId, botId: source.botId,
+        accountId: receiver.id, status: 'enabled', role: 'user', operationId: controlId() },
+        title: '授予账号 Bot 访问', impact: '该账号下已审核且启用的手机将可连接此 Bot。' + firstHint };
+    }
     if (source.kind !== 'host' || !source.settled || !source.mode || source.approval !== 'approved' || source.status !== 'enabled'
       || (source.mode === 'exclusive' && source.owner !== model.account.id)) return null;
     const membership = member(source, model.account);
@@ -135,6 +153,7 @@ export const RELATIONSHIP_SCRIPT = String.raw `(() => {
       model.view = 'instances';
     } else if (node.kind === 'account') model.receiver = model.account;
     else if (node.kind === 'nas' || node.kind === 'resource') model.view = 'resources';
+    else if (node.kind === 'botNode' || node.kind === 'bot') model.view = 'bots';
     render();
     document.querySelector('[data-node="' + node.id + '"]')?.focus({ preventScroll: true });
   }
@@ -143,7 +162,7 @@ export const RELATIONSHIP_SCRIPT = String.raw `(() => {
     if (!next) return;
     model.pending = next;
     model.selected = next.source;
-    model.view = next.source.kind === 'host' ? 'instances' : 'resources';
+    model.view = next.source.kind === 'host' ? 'instances' : (next.source.kind === 'bot' || next.source.kind === 'botNode') ? 'bots' : 'resources';
     model.review = false;
     render();
     get('confirm')?.focus();
@@ -213,13 +232,15 @@ export const RELATIONSHIP_SCRIPT = String.raw `(() => {
       element.dataset.kind = node.kind;
       element.setAttribute('aria-pressed', String(node.id === model.selected.id));
       const identity = make('span', 'relationship-node-identity');
-      identity.append(make('span', 'relationship-symbol', ({ account: '@', phone: '▯', host: '▤', resource: '▱', nas: '▱' })[node.kind]));
+      identity.append(make('span', 'relationship-symbol', ({ account: '@', phone: '▯', host: '▤', resource: '▱', nas: '▱', botNode: '◈', bot: '◎' })[node.kind]));
       identity.firstChild.setAttribute('aria-hidden', 'true');
       const title = make('span', 'relationship-node-title');
       title.append(make('strong', '', node.name));
       const subtitle = node.kind === 'account' ? '@' + node.username + ' · ' + (node.role === 'admin' ? '管理员' : '普通用户')
         : node.kind === 'phone' ? label(node.approval) + ' · ' + label(node.status)
         : node.kind === 'host' ? label(node.mode) + ' · ' + label(node.contact)
+        : node.kind === 'botNode' ? label(node.approval) + ' · ' + label(node.contact)
+        : node.kind === 'bot' ? node.botId + ' · ' + label(node.status)
         : node.kind === 'nas' ? '共享目录' : node.type + ' · ' + label(node.status);
       title.append(make('small', '', subtitle));
       identity.append(title);
@@ -245,7 +266,21 @@ export const RELATIONSHIP_SCRIPT = String.raw `(() => {
       element.append(stack);
       graph.append(element);
     };
-    if (model.view === 'resources') {
+    if (model.view === 'bots') {
+      const visibleBots = data.bots.filter(b => b.id === model.selected.id || b.nodeId === model.selected.id || botGrant(b, account));
+      const botNodeIds = new Set(visibleBots.map(b => b.nodeId));
+      if (model.selected.kind === 'botNode') botNodeIds.add(model.selected.id);
+      const visibleNodes = data.botNodes.filter(n => botNodeIds.has(n.id) || n.approval === 'pending');
+      column('账号', [account], '');
+      column('Bot', visibleBots, '暂无已授权 Bot');
+      column('Bot 节点', visibleNodes, '暂无已登记 Bot 节点');
+      for (const bot of visibleBots) {
+        const grant = botGrant(bot, account);
+        if (grant) edge(account, bot, grant.applied ? 'access' : grant.status === 'enabled' ? 'pending' : 'blocked');
+        const botNode = nodes.get(bot.nodeId);
+        if (botNode) edge(bot, botNode, 'identity');
+      }
+    } else if (model.view === 'resources') {
       const resources = [...data.nas.filter(node => node.accounts.includes(account.id) || node.id === model.selected.id),
         ...data.resources.filter(node => node.id === model.selected.id || node.grants.some(item => item.accountId === account.id && (item.applied || item.pendingOperationId)))];
       const hostIds = new Set(resources.flatMap(resource => resource.kind === 'nas' ? resource.paths.map(path => path.hostId) : [resource.hostId]));
@@ -292,6 +327,7 @@ export const RELATIONSHIP_SCRIPT = String.raw `(() => {
     graph.style.zoom = String(zoom);
     get('zoom').value = Math.round(zoom * 100) + '%';
     const legend = model.view === 'resources' ? [['owner', '账号授权'], ['access', '实例读取'], ['identity', '实例上报']]
+      : model.view === 'bots' ? [['access', '已生效 Bot 授权'], ['identity', '所属 Bot 节点']]
       : [['identity', '手机登记'], ['owner', '固定所有者'], ['access', model.selected.kind === 'phone' ? '成员与手机授权' : '实例成员']];
     get('legend').replaceChildren(...[...legend, ['pending', '待同步或不可用']].map(([tone, text]) => make('span', 'legend-' + tone, text)));
     requestAnimationFrame(draw);
@@ -300,11 +336,14 @@ export const RELATIONSHIP_SCRIPT = String.raw `(() => {
   function renderTrays() {
     const receiver = get('receiver');
     const instances = model.view === 'instances';
+    const resourcesView = model.view === 'resources';
+    const botsView = model.view === 'bots';
     receiver.closest('label').hidden = !instances;
     get('host-shelf').hidden = !instances;
-    get('nas-shelf').hidden = instances;
-    get('resource-shelf').hidden = instances;
-    get('create').hidden = instances;
+    get('nas-shelf').hidden = !resourcesView;
+    get('resource-shelf').hidden = !resourcesView;
+    get('bot-shelf').hidden = !botsView;
+    get('create').hidden = !resourcesView;
     const active = document.activeElement === receiver;
     receiver.replaceChildren(...[model.account, ...matchingPhones()].map(node => {
       const option = make('option', '', node.name + ' · ' + label(node.kind));
@@ -337,9 +376,22 @@ export const RELATIONSHIP_SCRIPT = String.raw `(() => {
         select.addEventListener('change', () => focus(nodes.get(select.value)));
         if (data.nas.length) container.append(select);
       }
+      if (id === 'bot-tray') {
+        const select = make('select', 'relationship-library');
+        select.setAttribute('aria-label', '查看 Bot 节点');
+        select.append(make('option', '', '查看 Bot 节点'));
+        for (const botNode of data.botNodes) {
+          const option = make('option', '', botNode.name + ' · ' + label(botNode.approval));
+          option.value = botNode.id;
+          select.append(option);
+        }
+        select.addEventListener('change', () => focus(nodes.get(select.value)));
+        if (data.botNodes.length) container.append(select);
+      }
       if (!container.childElementCount) container.append(make('small', '', empty));
     };
     if (instances) tray('host-tray', data.hosts, model.receiver, '暂无可关联实例。点击画布中的实例可查看和变更现有权限。');
+    else if (botsView) tray('bot-tray', data.bots, model.account, '暂无待授权 Bot。审核并启用 Bot 节点后可在此为账号连线授权。');
     else {
       tray('nas-tray', data.nas, model.account, '暂无待授权 NAS');
       tray('resource-tray', data.resources, model.account, '暂无待授权资源');
@@ -361,7 +413,7 @@ export const RELATIONSHIP_SCRIPT = String.raw `(() => {
       for (const item of pendingReviews()) {
         details.append(button(label(item.kind) + ' · ' + item.name, () => {
           if (item.kind === 'phone') model.account = nodes.get(item.accountId);
-          model.view = 'instances';
+          model.view = item.kind === 'botNode' ? 'bots' : 'instances';
           model.receiver = model.account;
           focus(item);
         }, 'relationship-item'));
@@ -395,6 +447,8 @@ export const RELATIONSHIP_SCRIPT = String.raw `(() => {
       for (const host of hosts) renderRelationLink(details, host, phoneGrant(host, node));
     } else if (node.kind === 'host') renderHostAccess(node, details);
     else if (node.kind === 'nas') renderNas(node, details);
+    else if (node.kind === 'botNode') renderBotNode(node, details);
+    else if (node.kind === 'bot') renderBot(node, details);
     else if (node.kind === 'resource') {
       details.append(facts([['类型', node.type], ['上报实例', nodes.get(node.hostId)?.name || node.hostId], ['连接', label(node.status)]]));
     }
@@ -512,7 +566,93 @@ export const RELATIONSHIP_SCRIPT = String.raw `(() => {
     }
   }
 
-  const pendingReviews = () => [...data.phones, ...data.hosts].filter(node => node.approval === 'pending' && node.status !== 'revoked');
+  function renderBotNode(node, details) {
+    details.append(facts([
+      ['节点 ID', node.id],
+      ['传输通道', node.transport],
+      ['在线状态', label(node.contact)],
+      ['节点审核', label(node.approval)],
+      ['访问状态', label(node.status)],
+      ['策略修订', node.appliedRevision + ' / ' + node.revision + ' · ' + label(node.policy)],
+      ['运行时版本', node.runtimeVersion],
+    ]));
+    if (node.status !== 'revoked') {
+      const isPending = node.approval === 'pending';
+      const box = make(isPending ? 'div' : 'details', 'relationship-review-box');
+      box.append(make(isPending ? 'h3' : 'summary', '', isPending ? '审核 Bot 节点' : '更改 Bot 节点审核'));
+      const reviewForm = submitForm(data.relationshipControl, {
+        type: 'bot.node.approval.set', nodeId: node.id, expectedRevision: node.revision, operationId: controlId(),
+      }, '保存审核决定');
+      const heading = make('label', '', '审核决定');
+      const selector = make('select');
+      selector.name = 'approval';
+      selector.required = true;
+      for (const [value, text] of [['', '选择审核决定'], ['yes', '批准'], ['no', '拒绝']]) {
+        if ((value === 'yes' && node.approval === 'approved') || (value === 'no' && node.approval === 'rejected')) continue;
+        const option = make('option', '', text);
+        option.value = value;
+        selector.append(option);
+      }
+      heading.append(selector);
+      reviewForm.prepend(heading);
+      box.append(reviewForm);
+      details.append(box);
+
+      const statusBox = make('details', 'relationship-review-box');
+      statusBox.append(make('summary', '', '启停或吊销节点'));
+      const statusForm = submitForm(data.relationshipControl, {
+        type: 'bot.node.status.set', nodeId: node.id, expectedRevision: node.revision, operationId: controlId(),
+      }, '更新节点状态');
+      const statusLabel = make('label', '', '目标状态');
+      const statusSel = make('select');
+      statusSel.name = 'status';
+      statusSel.required = true;
+      for (const [value, text] of [['enabled', '启用'], ['disabled', '停用'], ['revoked', '永久吊销']]) {
+        if (value === node.status) continue;
+        const option = make('option', '', text);
+        option.value = value;
+        statusSel.append(option);
+      }
+      statusLabel.append(statusSel);
+      statusForm.prepend(statusLabel);
+      statusBox.append(statusForm);
+      details.append(statusBox);
+    }
+    const nodeBots = data.bots.filter(b => b.nodeId === node.id);
+    details.append(make('h3', '', '上报 Bot 目录'));
+    if (!nodeBots.length) details.append(make('p', 'muted', '该节点尚未上报 Bot。'));
+    for (const bot of nodeBots) {
+      const item = button('', () => focus(bot), 'relationship-item relationship-access-link');
+      item.append(make('span', '', bot.name), badge(label(bot.status), bot.status === 'enabled' ? 'relation-access' : 'relation-blocked'));
+      details.append(item);
+    }
+  }
+
+  function renderBot(bot, details) {
+    const botNode = nodes.get(bot.nodeId);
+    const grant = botGrant(bot, model.account);
+    details.append(facts([
+      ['Bot ID', bot.botId],
+      ['所属节点', botNode?.name || bot.nodeId],
+      ['简介', bot.description || '无'],
+      ['状态', label(bot.status)],
+      ['能力包', bot.capabilityPacks.length ? bot.capabilityPacks.join(', ') : '无'],
+      ['允许模型', bot.allowedModels.length ? bot.allowedModels.join(', ') : '无'],
+      ['当前账号授权', grant ? label(grant.status) + (grant.applied ? ' · 已同步' : ' · 待同步') : '未授权'],
+    ]));
+    const grantPlan = plan(bot, model.account);
+    if (grantPlan) details.append(button('授予当前账号访问权', () => confirm(grantPlan), 'relationship-item'));
+    if (grant && grant.status === 'enabled') {
+      details.append(button('撤销当前账号 Bot 授权', () => confirm({
+        source: bot, receiver: model.account, action: data.relationshipControl,
+        fields: { type: 'bot.grant.set', nodeId: bot.nodeId, botId: bot.botId, accountId: model.account.id, status: 'revoked', role: grant.role, operationId: controlId() },
+        title: '撤销 Bot 授权', impact: '该账号将立即失去此 Bot 的访问权限，进行中的会话与定时任务将被挂起。',
+      }), 'relationship-item'));
+    }
+    if (botNode) details.append(button('查看所属节点：' + botNode.name, () => focus(botNode), 'button-quiet'));
+  }
+
+  const pendingReviews = () => [...data.phones, ...data.hosts, ...data.botNodes].filter(node => node.approval === 'pending' && node.status !== 'revoked');
 
   function render() {
     get('account').value = model.account.id;
@@ -524,6 +664,7 @@ export const RELATIONSHIP_SCRIPT = String.raw `(() => {
     get('review').setAttribute('aria-pressed', String(model.review));
     get('instances').setAttribute('aria-pressed', String(model.view === 'instances'));
     get('resources').setAttribute('aria-pressed', String(model.view === 'resources'));
+    get('bots').setAttribute('aria-pressed', String(model.view === 'bots'));
     renderGraph();
     renderTrays();
     renderInspector();
@@ -564,7 +705,7 @@ export const RELATIONSHIP_SCRIPT = String.raw `(() => {
     focus(model.account);
   });
   get('receiver').addEventListener('change', event => focus(nodes.get(event.currentTarget.value)));
-  for (const view of ['instances', 'resources']) get(view).addEventListener('click', () => {
+  for (const view of ['instances', 'resources', 'bots']) get(view).addEventListener('click', () => {
     model.view = view;
     focus(model.account);
   });

@@ -1,4 +1,4 @@
-import { type BotCapabilityPack, type BotDefinitionStatus, type BotDescriptor } from "@dsh-mobile/protocol";
+import { type BotCapabilityPack, type BotDefinitionStatus, type BotDescriptor, type BotTransportKind } from "@dsh-mobile/protocol";
 import type { BotActorQuotas } from "./types.ts";
 export declare const DEFAULT_MAX_DAILY_SEARCHES = 50;
 export declare const DEFAULT_MAX_DAILY_BROWSER_PAGES = 100;
@@ -72,11 +72,15 @@ export interface BotDefinitionConfig {
 }
 export interface BotRuntimeConfig {
     readonly nodeId: string;
+    readonly nodeDisplayName?: string;
     readonly platformId: string;
     readonly platformOrigin: string;
     readonly dataDir: string;
     readonly listenHost?: string;
     readonly listenPort?: number;
+    readonly transport?: BotTransportKind;
+    readonly publicEndpoint?: string;
+    readonly tlsSpkiSha256B64?: string | null;
     readonly defaultQuotas?: Partial<BotActorQuotas>;
     readonly browser?: Partial<BotBrowserConfig>;
     readonly providers?: Readonly<Record<string, BotModelProviderConfig>>;

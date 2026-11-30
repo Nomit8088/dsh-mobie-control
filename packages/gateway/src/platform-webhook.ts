@@ -135,9 +135,9 @@ export function webhookPushEnabledFromEnv(env = process.env): boolean {
 
 export class PlatformWebhook {
   readonly enabled: boolean;
+  readonly transport: WebhookTransport;
   private readonly store: PlatformStore;
   private readonly control: PlatformControl;
-  private readonly transport: WebhookTransport;
 
   constructor(store: PlatformStore, control: PlatformControl, options: PlatformWebhookOptions = {}) {
     this.store = store;

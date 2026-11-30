@@ -1,19 +1,22 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { type PlatformErrorCode } from '@dsh-mobile/protocol';
+import { BOT_KEYSET_UPGRADE_REQUIRED_CODE, type PlatformErrorCode } from '@dsh-mobile/protocol';
 
-const errorStatus: Partial<Record<PlatformErrorCode, number>> = {
+export type GatewayHttpErrorCode = PlatformErrorCode | typeof BOT_KEYSET_UPGRADE_REQUIRED_CODE;
+
+const errorStatus: Partial<Record<GatewayHttpErrorCode, number>> = {
   'request/invalid': 400, 'request/too-large': 413,
   'permission/denied': 403, 'device/not-approved': 403, 'resource/not-found': 404,
   'revision/conflict': 409, 'operation/conflict': 409, 'instance/mode-blocked': 409,
   'account/last-admin': 409, 'rate/limited': 429, 'authority/unavailable': 503,
   'overlay/already-enrolled': 409, 'overlay/mismatch': 409, 'overlay/unavailable': 503,
   'auth/time-untrusted': 503, 'trust/rollback': 503, 'trust/key-conflict': 503,
+  [BOT_KEYSET_UPGRADE_REQUIRED_CODE]: 503,
 };
 
 export class PlatformHttpError extends Error {
   readonly status: number;
-  readonly code: PlatformErrorCode;
-  constructor(code: PlatformErrorCode, status = errorStatus[code] ?? 401) {
+  readonly code: GatewayHttpErrorCode;
+  constructor(code: GatewayHttpErrorCode, status = errorStatus[code] ?? 401) {
     super(code);
     this.code = code;
     this.status = status;
@@ -38,6 +41,6 @@ export function sha256(value: string | Uint8Array): string {
   return createHash('sha256').update(value).digest('hex');
 }
 
-export function requirePlatform(condition: unknown, code: PlatformErrorCode = 'request/invalid'): asserts condition {
+export function requirePlatform(condition: unknown, code: GatewayHttpErrorCode = 'request/invalid'): asserts condition {
   if (!condition) throw new PlatformHttpError(code);
 }

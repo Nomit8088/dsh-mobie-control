@@ -14,17 +14,19 @@ export class PlatformControl {
     domains;
     fixture;
     policySigningDeadline;
+    onPhoneChanged;
     sessionInventories = new Map();
     hostContacts = new Map();
     /** Record only authenticated Bridge contact, after the proof transaction commits. */
     noteHostContact(hostId, now) {
         this.hostContacts.set(hostId, Math.max(now, this.hostContacts.get(hostId) ?? now));
     }
-    constructor(store, fixture, policySigningDeadline = () => Infinity) {
+    constructor(store, fixture, policySigningDeadline = () => Infinity, onPhoneChanged) {
         this.store = store;
         this.domains = new FixedDomains(store.db);
         this.fixture = fixture;
         this.policySigningDeadline = policySigningDeadline;
+        this.onPhoneChanged = onPhoneChanged;
     }
     get(sql, ...parameters) {
         return this.store.db.prepare(sql).get(...parameters);
@@ -596,6 +598,7 @@ export class PlatformControl {
         const result = this.insertOperation(this.localResult(operation), null);
         for (const host of hosts)
             this.queuePolicy(now, host, restrictive, restrictive ? {} : { registration: phone.registrationId }, result.operationId);
+        this.onPhoneChanged?.(now, phone.accountId, phone.registrationId, restrictive, result.operationId);
         return result;
     }
     submitHost(operation, now) {

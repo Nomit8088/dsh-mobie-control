@@ -104,6 +104,10 @@ export declare const BOT_ERROR_DEFINITIONS: {
         readonly retryable: true;
         readonly message: "fresh signed node policy unavailable";
     };
+    readonly "bot/keyset-upgrade-required": {
+        readonly retryable: true;
+        readonly message: "gateway bot keyset has not been initialized yet";
+    };
     readonly "turn/busy": {
         readonly retryable: true;
         readonly message: "another turn is already active for this bot and user";
@@ -883,3 +887,333 @@ export declare function parseBotClientFrame(rawText: string, maxBytes?: number):
  */
 export declare function parseBotServerFrame(rawText: string, maxBytes?: number): BotServerFrame;
 export { PLATFORM_CHALLENGE_LIFETIME_MS, PLATFORM_CLOCK_TOLERANCE_MS, PLATFORM_MAX_LIFETIME_MS };
+export declare const PLATFORM_BOT_TRUST_KEYS_PATH: "/api/v1/trust/bot-keys";
+export declare const PLATFORM_BOT_NODE_CHALLENGES_PATH: "/api/v1/bot-nodes/challenges";
+export declare const PLATFORM_BOT_NODE_REGISTER_PATH: "/api/v1/bot-nodes/register";
+export declare const PLATFORM_BOT_NODE_REPORT_PATH: "/api/v1/bot-nodes/report";
+export declare const PLATFORM_BOT_NODE_CONTROL_PATH: "/api/v1/bot-nodes/control";
+export declare const PLATFORM_BOT_NODE_CONTROL_ACKS_PATH: "/api/v1/bot-nodes/control-acks";
+export declare const PLATFORM_BOT_NODE_PUSH_EVENTS_PATH: "/api/v1/bot-nodes/push/events";
+export declare const PLATFORM_APP_BOTS_PATH: "/api/v1/app/bots";
+export declare const PLATFORM_BOT_CONNECT_PATH: "/api/v1/bot-connect";
+export declare const PLATFORM_APP_BOT_PUSH_PREFERENCES_PATH: "/api/v1/app/bot-push/preferences";
+export declare const PLATFORM_APP_BOT_PUSH_STATUS_PATH: "/api/v1/app/bot-push/status";
+export declare const PLATFORM_APP_BOT_PUSH_RESOLVE_PATH: "/api/v1/app/bot-push/resolve";
+export declare const BOT_KEYSET_UPGRADE_REQUIRED_CODE: "bot/keyset-upgrade-required";
+export declare const BOT_MIN_APP_VERSION: "0.7.0";
+export declare const BOT_NODE_PRESENCE_MS: 60000;
+export declare const BOT_CONTROL_MAX_WAIT_MS: 25000;
+export declare const BOT_PUSH_EVENT_LIFETIME_MS: 600000;
+export declare const BOT_NODE_PROOF_HEADER: "x-bot-node-proof";
+export declare const BOT_NODE_IDENTITY_HEADER: "x-bot-node-identity";
+export declare const BOT_NODE_POLL_HEADER: "x-bot-node-poll";
+export interface BotKeyHistory {
+    readonly kid: string;
+    readonly publicKey: string;
+    readonly purposes: readonly BotPurpose[];
+    readonly notBefore: number;
+    readonly expiresAt: number;
+    readonly maxSignedExpiresAt: number;
+}
+export interface BotTrustState {
+    readonly keyset: BotKeyset;
+    readonly keyHistory: readonly BotKeyHistory[];
+}
+export declare function parseBotTrustState(value: unknown): BotTrustState | null;
+export declare function bootstrapBotTrust(value: unknown): BotTrustState | null;
+export declare function recordBotSignedLifetime(state: BotTrustState, verifiedOrIssued: BotSigned): BotTrustState | null;
+export declare function canIssueBotLease(key: BotKey, keyset: BotKeyset, issuedAt: number): boolean;
+export declare function rotateBotKeyset(state: BotTrustState, signed: unknown, context: Omit<BotVerifySignedContext<"bot-keyset">, "purpose" | "keyset">): BotResult<BotTrustState, BotHandshakeRejectCode>;
+export declare const BOT_NODE_PROOF_PURPOSES: readonly ["bot-node-register", "bot-node-control", "bot-node-control-ack", "bot-node-push"];
+export type BotNodeProofPurpose = (typeof BOT_NODE_PROOF_PURPOSES)[number];
+export interface BotNodeChallengeRequest {
+    readonly path: string;
+    readonly bodyDigest: string;
+    readonly nodeId: string;
+    readonly publicKey: string | null;
+}
+export interface BotNodeHttpChallenge {
+    readonly schemaVersion: 1;
+    readonly challengeId: string;
+    readonly nonce: string;
+    readonly purpose: BotNodeProofPurpose;
+    readonly issuer: string;
+    readonly audience: {
+        readonly kind: "platform";
+        readonly platformId: string;
+    };
+    readonly origin: string;
+    readonly method: "POST" | "GET";
+    readonly path: string;
+    readonly bodyDigest: string;
+    readonly issuedAt: number;
+    readonly expiresAt: number;
+}
+export interface BotNodeHttpProofPayload {
+    readonly schemaVersion: 1;
+    readonly challenge: BotNodeHttpChallenge;
+    readonly keyFingerprint: string;
+}
+export interface BotNodeHttpSignedProof {
+    readonly schemaVersion: 1;
+    readonly purpose: "bot-node-http-proof";
+    readonly issuer: string;
+    readonly audience: {
+        readonly kind: "platform";
+        readonly platformId: string;
+    };
+    readonly kid: string;
+    readonly payload: BotNodeHttpProofPayload;
+    readonly signature: string;
+}
+export declare const parseBotNodeChallengeRequest: (v: unknown) => BotNodeChallengeRequest | null;
+export declare const parseBotNodeHttpChallenge: (v: unknown) => BotNodeHttpChallenge | null;
+export declare const parseBotNodeHttpSignedProof: (v: unknown) => BotNodeHttpSignedProof | null;
+export declare function botNodeHttpProofSigningBytes(value: Omit<BotNodeHttpSignedProof, "signature"> | BotNodeHttpSignedProof): Uint8Array;
+export interface BotNodeHttpProofVerifyContext {
+    readonly nodeId: string;
+    readonly publicKey: string;
+    readonly keyFingerprint: string;
+    readonly expectedChallenge: BotNodeHttpChallenge;
+    readonly time: PlatformTime;
+    readonly verify: BotVerify;
+}
+export declare function verifyBotNodeHttpProof(value: unknown, context: BotNodeHttpProofVerifyContext): BotResult<BotNodeHttpSignedProof, BotHandshakeRejectCode>;
+export declare const parseBotDescriptor: (v: unknown) => BotDescriptor | null;
+export interface BotNodeRegisterRequest {
+    readonly schemaVersion: 1;
+    readonly nodeId: string;
+    readonly publicKey: string;
+    readonly displayName: string;
+    readonly transport: BotTransportKind;
+    readonly endpoint: string;
+    readonly tlsSpkiSha256B64: string | null;
+    readonly runtimeVersion: string;
+}
+export interface BotNodeRegisterResponse {
+    readonly schemaVersion: 1;
+    readonly nodeId: string;
+    readonly publicKey: string;
+    readonly keyFingerprint: string;
+    readonly displayName: string;
+    readonly transport: BotTransportKind;
+    readonly endpoint: string;
+    readonly tlsSpkiSha256B64: string | null;
+    readonly approval: BotApprovalStatus;
+    readonly status: BotNodeStatus;
+    readonly nodeEpoch: number;
+    readonly desiredRevision: number;
+    readonly appliedRevision: number;
+    readonly runtimeVersion: string;
+    readonly createdAt: number;
+    readonly updatedAt: number;
+}
+export declare function parseBotNodeRegisterRequest(value: unknown): BotNodeRegisterRequest | null;
+export declare function parseBotNodeRegisterResponse(value: unknown): BotNodeRegisterResponse | null;
+export interface BotNodeReportRequest {
+    readonly schemaVersion: 1;
+    readonly reportRevision: number;
+    readonly bots: readonly BotDescriptor[];
+}
+export interface BotNodeReportResponse {
+    readonly schemaVersion: 1;
+    readonly nodeId: string;
+    readonly reportRevision: number;
+    readonly acceptedCount: number;
+    readonly reportedAt: number;
+}
+export declare function parseBotNodeReportRequest(value: unknown): BotNodeReportRequest | null;
+export declare function parseBotNodeReportResponse(value: unknown): BotNodeReportResponse | null;
+export interface BotNodeControlPollRequest {
+    readonly afterCursor: number;
+    readonly reconcileOperationIds: readonly string[];
+    readonly waitMs: number;
+}
+export declare function parseBotNodeControlPollRequest(value: unknown): BotNodeControlPollRequest | null;
+export declare const BOT_NODE_CONTROL_ACK_STATUSES: readonly ["applied", "failed", "unknown"];
+export type BotNodeControlAckStatus = (typeof BOT_NODE_CONTROL_ACK_STATUSES)[number];
+export interface BotNodeControlAckRequest {
+    readonly operationId: string;
+    readonly status: BotNodeControlAckStatus;
+    readonly resultRevision: number | null;
+    readonly controlCursor: number;
+    readonly error: string | null;
+    readonly resultDigest: string;
+}
+export declare const parseBotNodeControlAckRequest: (value: unknown) => BotNodeControlAckRequest | null;
+export declare function botNodeControlAckDigestBytes(nodeId: string, desiredRevision: number, result: Omit<BotNodeControlAckRequest, "resultDigest">): Uint8Array;
+export type BotNodeControlDeliveryKind = "policy" | "login-revocation" | "operation";
+export interface BotNodeControlDelivery {
+    readonly cursor: number;
+    readonly operationId: string;
+    readonly kind: BotNodeControlDeliveryKind;
+    readonly desiredRevision: number;
+    readonly baseAppliedRevision: number;
+    readonly snapshot: BotSigned<"bot-policy"> | null;
+    readonly revocation: BotSigned<"bot-login-revocation"> | null;
+}
+export interface BotNodeControlReconciliation {
+    readonly delivery: BotNodeControlDelivery;
+    readonly ack: BotNodeControlAckRequest;
+}
+export interface BotNodeControlPollResponse {
+    readonly schemaVersion: 1;
+    readonly nodeId: string;
+    readonly desiredRevision: number;
+    readonly appliedRevision: number;
+    readonly controlCursor: number;
+    readonly restrictionPendingRevision: number | null;
+    readonly deliveries: readonly BotNodeControlDelivery[];
+    readonly reconciliation: readonly BotNodeControlReconciliation[];
+}
+export declare const parseBotNodeControlDelivery: (value: unknown) => BotNodeControlDelivery | null;
+export declare function parseBotNodeControlPollResponse(value: unknown): BotNodeControlPollResponse | null;
+export declare const BOT_NODE_PRESENCE_STATES: readonly ["online", "offline", "unknown"];
+export type BotNodePresenceState = (typeof BOT_NODE_PRESENCE_STATES)[number];
+export interface BotNodePresence {
+    readonly nodeId: string;
+    readonly state: BotNodePresenceState;
+    readonly validForMs: number | null;
+}
+export interface AppBotDirectoryItem {
+    readonly nodeId: string;
+    readonly nodeDisplayName: string;
+    readonly bot: BotDescriptor;
+    readonly role: BotGrantRole;
+    readonly grantEpoch: number;
+    readonly presence: BotNodePresenceState;
+    readonly presenceValidForMs: number | null;
+}
+export interface AppBotsResponse {
+    readonly schemaVersion: 1;
+    readonly bots: readonly AppBotDirectoryItem[];
+}
+export interface BotConnectRequest {
+    readonly nodeId: string;
+    readonly botId: string;
+    readonly registrationId: string;
+}
+export interface BotConnectResponse {
+    readonly schemaVersion: 1;
+    readonly binding: BotBinding;
+    readonly lease: BotSigned<"bot-lease">;
+    readonly presence: BotNodePresence;
+}
+export declare function parseAppBotsResponse(value: unknown): AppBotsResponse | null;
+export declare function parseBotConnectRequest(value: unknown): BotConnectRequest | null;
+export declare function parseBotConnectResponse(value: unknown): BotConnectResponse | null;
+export declare const BOT_PUSH_KINDS: readonly ["bot/turn-ended", "bot/confirm-request", "bot/schedule-fired"];
+export type BotPushKind = (typeof BOT_PUSH_KINDS)[number];
+export declare const isBotPushEventId: (v: unknown) => v is string;
+export declare const isBotPushDeliveryId: (v: unknown) => v is string;
+export declare const isBotPushSubscriptionId: (v: unknown) => v is string;
+export declare function botPushEventIdentityBytes(nodeId: string, botId: string, kind: BotPushKind, threadId: string, source: string | number): Uint8Array;
+export declare function makeBotPushEventId(nodeId: string, botId: string, kind: BotPushKind, threadId: string, source: string | number, sha256Hex: BotSha256Hex): string;
+export interface BotPushPublishRequest {
+    readonly schemaVersion: 1;
+    readonly action: "publish";
+    readonly requestId: string;
+    readonly eventId: string;
+    readonly botId: string;
+    readonly accountId: string;
+    readonly threadId: string;
+    readonly kind: BotPushKind;
+    readonly confirmId?: string;
+    readonly policyRevision: number;
+    readonly occurredAt: number;
+    readonly expiresAt: number;
+    readonly online?: boolean;
+}
+export interface BotPushRevokeRequest {
+    readonly schemaVersion: 1;
+    readonly action: "revoke";
+    readonly requestId: string;
+    readonly eventId: string;
+    readonly expiresAt: number;
+}
+export type BotPushEventRequest = BotPushPublishRequest | BotPushRevokeRequest;
+export type BotPushEventResponse = {
+    readonly schemaVersion: 1;
+    readonly eventId: string;
+} & ({
+    readonly state: "recorded";
+    readonly queued: number;
+    readonly accepted: number;
+    readonly invalidated: number;
+} | {
+    readonly state: "revoked";
+});
+export interface BotPushPreferencesRequest {
+    readonly schemaVersion: 1;
+    readonly requestId: string;
+    readonly registrationId: string;
+    readonly channelGeneration: number;
+    readonly nodeId: string;
+    readonly botId: string;
+    readonly revision: number;
+    readonly kinds: readonly BotPushKind[];
+}
+export interface BotPushSubscription {
+    readonly kind: BotPushKind;
+    readonly subscriptionId: string;
+}
+export interface BotPushPreferencesResponse {
+    readonly schemaVersion: 1;
+    readonly revision: number;
+    readonly subscriptions: readonly BotPushSubscription[];
+}
+export interface BotPushStatusRequest {
+    readonly schemaVersion: 1;
+    readonly registrationId: string;
+    readonly nodeId: string;
+    readonly botId: string;
+}
+export type BotPushStatusResponse = {
+    readonly schemaVersion: 1;
+    readonly nodeAvailable: boolean;
+} & ({
+    readonly channelGeneration: null;
+    readonly channelActive: false;
+    readonly channelState: "missing";
+} | {
+    readonly channelGeneration: number;
+    readonly channelActive: true;
+    readonly channelState: "active";
+} | {
+    readonly channelGeneration: number;
+    readonly channelActive: false;
+    readonly channelState: "retired" | "invalid-token";
+});
+export interface BotPushResolveRequest {
+    readonly schemaVersion: 1;
+    readonly registrationId: string;
+    readonly deliveryId: string;
+}
+export interface BotPushResolveResponse {
+    readonly schemaVersion: 1;
+    readonly targetKind: "bot";
+    readonly nodeId: string;
+    readonly botId: string;
+    readonly threadId: string;
+    readonly kind: BotPushKind;
+    readonly confirmId?: string;
+    readonly eventId: string;
+    readonly expiresAt: number;
+}
+export interface BotPushProviderData {
+    readonly v: "1";
+    readonly deliveryId: string;
+    readonly subscriptionId: string;
+    readonly eventId: string;
+    readonly channelGeneration: string;
+    readonly expiresAt: string;
+}
+export declare function parseBotPushEventRequest(value: unknown): BotPushEventRequest | null;
+export declare function parseBotPushEventResponse(value: unknown): BotPushEventResponse | null;
+export declare function parseBotPushPreferencesRequest(value: unknown): BotPushPreferencesRequest | null;
+export declare function parseBotPushPreferencesResponse(value: unknown): BotPushPreferencesResponse | null;
+export declare function parseBotPushStatusRequest(value: unknown): BotPushStatusRequest | null;
+export declare function parseBotPushStatusResponse(value: unknown): BotPushStatusResponse | null;
+export declare function parseBotPushResolveRequest(value: unknown): BotPushResolveRequest | null;
+export declare function parseBotPushResolveResponse(value: unknown): BotPushResolveResponse | null;
+export declare function parseBotPushProviderData(value: unknown): BotPushProviderData | null;

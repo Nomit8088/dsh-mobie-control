@@ -191,6 +191,46 @@ export class BotAdmissionController {
         };
     }
     /**
+     * Verifies a Gateway-signed standalone `bot-login-revocation` envelope and persists it
+     * into `ledger.sqlite` (optionally advancing `control_cursor` atomically).
+     */
+    applyLoginRevocation(signedRevocation, options = {}) {
+        const time = this.getEffectiveTime();
+        const keyset = this.getKeyset();
+        if (!keyset) {
+            throw new BotError("authority/unavailable", "platform keyset not bootstrapped");
+        }
+        const verified = verifyBotSigned(signedRevocation, {
+            purpose: "bot-login-revocation",
+            issuer: this.#config.platformId,
+            audience: { kind: "bot-node", nodeId: this.#config.nodeId },
+            keyset,
+            time,
+            verify: nodeVerifyEd25519,
+        });
+        if (!verified.ok) {
+            throw new BotError(verified.error, "signed login revocation verification failed");
+        }
+        const payload = verified.value.payload;
+        if (payload.nodeId !== this.#config.nodeId) {
+            throw new BotError("auth/invalid", "login revocation nodeId mismatch");
+        }
+        this.#ledger.recordLoginRevocation(payload, time.now, options.controlCursor);
+        this.#ledger.appendAudit({
+            at: time.now,
+            event: "login.revoked",
+            nodeId: this.#config.nodeId,
+            accountId: payload.accountId,
+            subject: payload.loginSessionId,
+            outcome: "ok",
+        });
+        return {
+            loginSessionId: payload.loginSessionId,
+            accountId: payload.accountId,
+            operationId: payload.operationId,
+        };
+    }
+    /**
      * Loads and verifies the current signed policy snapshot (fail-closed if missing,
      * expired, invalid signature, or untrusted/rolled-back clock).
      */
@@ -319,7 +359,8 @@ export class BotAdmissionController {
         if (policy.nodeEpoch !== lease.authEpoch.node) {
             return { ok: false, code: "permission/denied", revokeReason: "epoch_mismatch" };
         }
-        if (policy.revokedLoginSessions.some(r => r.nodeId === policy.nodeId && r.loginSessionId === lease.loginSessionId)) {
+        if (policy.revokedLoginSessions.some(r => r.nodeId === policy.nodeId && r.loginSessionId === lease.loginSessionId) ||
+            this.#ledger.isLoginSessionRevoked(lease.loginSessionId, time.now)) {
             return { ok: false, code: "permission/denied", revokeReason: "login_revoked" };
         }
         const localBot = this.#botsById.get(lease.botId);

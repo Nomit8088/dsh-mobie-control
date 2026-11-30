@@ -57,9 +57,9 @@ export function webhookPushEnabledFromEnv(env = process.env) {
 }
 export class PlatformWebhook {
     enabled;
+    transport;
     store;
     control;
-    transport;
     constructor(store, control, options = {}) {
         this.store = store;
         this.control = control;

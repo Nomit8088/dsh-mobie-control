@@ -19,6 +19,7 @@ import {
   type BotPushFrame,
   type BotReqFrame,
   type BotServerFrame,
+  type BotTurnTerminalStatus,
 } from "@dsh-mobile/protocol";
 import {
   nodeSha256Hex,
@@ -44,6 +45,33 @@ export interface BotWssServerOptions {
   readonly maxBufferedEventsPerTurn?: number;
   readonly maxRetainedTurnsPerUser?: number;
   readonly now?: () => number;
+  readonly onTurnTerminal?: (event: {
+    readonly botId: string;
+    readonly accountId: string;
+    readonly threadId: string;
+    readonly turnId: string;
+    readonly status: BotTurnTerminalStatus;
+    readonly at: number;
+    readonly hasActiveConnection: boolean;
+  }) => void;
+  readonly onConfirmRequest?: (event: {
+    readonly botId: string;
+    readonly accountId: string;
+    readonly threadId: string;
+    readonly turnId: string;
+    readonly confirmId: string;
+    readonly expiresAt: number;
+    readonly at: number;
+    readonly hasActiveConnection: boolean;
+  }) => void;
+  readonly onConfirmClosed?: (event: {
+    readonly botId: string;
+    readonly accountId: string;
+    readonly threadId: string;
+    readonly turnId: string;
+    readonly confirmId: string;
+    readonly at: number;
+  }) => void;
 }
 
 interface TurnBuffer {
@@ -175,6 +203,22 @@ export class BotWssServer {
 
   get activeConnectionCount(): number {
     return this.#connections.size;
+  }
+
+  hasActiveUserConnection(botId: string, accountId: string): boolean {
+    for (const conn of this.#connections) {
+      if (
+        !conn.closed &&
+        conn.authenticated &&
+        conn.session &&
+        conn.session.botId === botId &&
+        conn.session.accountId === accountId &&
+        conn.ws.readyState === WebSocket.OPEN
+      ) {
+        return true;
+      }
+    }
+    return false;
   }
 
   getActiveTurnSnapshot(botId: string, accountId: string): BotActiveTurnSnapshot | null {
@@ -968,6 +1012,38 @@ export class BotWssServer {
         this.sendFrame(sub, frame);
         sub.lastSentSeqByTurn.set(buf.turnId, seq);
       }
+    }
+
+    if (event.type === "terminal") {
+      this.#options.onTurnTerminal?.({
+        botId: buf.botId,
+        accountId: buf.accountId,
+        threadId: buf.threadId,
+        turnId: event.turnId,
+        status: event.status,
+        at: event.finishedAt,
+        hasActiveConnection: this.hasActiveUserConnection(buf.botId, buf.accountId),
+      });
+    } else if (event.type === "confirm_request") {
+      this.#options.onConfirmRequest?.({
+        botId: buf.botId,
+        accountId: buf.accountId,
+        threadId: buf.threadId,
+        turnId: event.turnId,
+        confirmId: event.confirmation.confirmId,
+        expiresAt: event.confirmation.expiresAt,
+        at: event.confirmation.createdAt,
+        hasActiveConnection: this.hasActiveUserConnection(buf.botId, buf.accountId),
+      });
+    } else if (event.type === "confirm_closed") {
+      this.#options.onConfirmClosed?.({
+        botId: buf.botId,
+        accountId: buf.accountId,
+        threadId: buf.threadId,
+        turnId: event.turnId,
+        confirmId: event.confirmId,
+        at: event.at,
+      });
     }
   }
 

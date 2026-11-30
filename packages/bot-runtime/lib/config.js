@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { BOT_ALLOWED_ATTACHMENT_MIME_TYPES, BOT_CAPABILITY_PACKS, BOT_DEFAULT_LIMITS, BotError, isBotId, isBotNodeId, isPublicPlatformOrigin, } from "@dsh-mobile/protocol";
+import { BOT_ALLOWED_ATTACHMENT_MIME_TYPES, BOT_CAPABILITY_PACKS, BOT_DEFAULT_LIMITS, BotError, isBotId, isBotNodeId, isPlatformBase64url, isPublicPlatformOrigin, parseBotSocketUrl, } from "@dsh-mobile/protocol";
 import { DEFAULT_MAX_ACTIVE_SCHEDULES, DEFAULT_MIN_SCHEDULE_INTERVAL_SEC } from "./ledger.js";
 export const DEFAULT_MAX_DAILY_SEARCHES = 50;
 export const DEFAULT_MAX_DAILY_BROWSER_PAGES = 100;
@@ -138,6 +138,21 @@ export function validateBotRuntimeConfig(config) {
     }
     if (typeof config.dataDir !== "string" || config.dataDir.trim().length === 0) {
         throw new BotError("protocol/args-invalid", "dataDir is required");
+    }
+    if (config.nodeDisplayName !== undefined && (typeof config.nodeDisplayName !== "string" || config.nodeDisplayName.trim().length === 0)) {
+        throw new BotError("protocol/args-invalid", "nodeDisplayName must be a non-empty string");
+    }
+    const transport = config.transport ?? "public-wss";
+    if (transport !== "public-wss" && transport !== "tailnet-wss") {
+        throw new BotError("protocol/args-invalid", `invalid transport: ${String(config.transport)}`);
+    }
+    if (config.publicEndpoint !== undefined && !parseBotSocketUrl(config.publicEndpoint, transport)) {
+        throw new BotError("protocol/args-invalid", `invalid publicEndpoint for ${transport}: ${String(config.publicEndpoint)}`);
+    }
+    if (config.tlsSpkiSha256B64 !== undefined &&
+        config.tlsSpkiSha256B64 !== null &&
+        !isPlatformBase64url(config.tlsSpkiSha256B64, 32)) {
+        throw new BotError("protocol/args-invalid", "tlsSpkiSha256B64 must be a 32-byte base64url digest or null");
     }
     if (!Array.isArray(config.bots) || config.bots.length === 0) {
         throw new BotError("protocol/args-invalid", "at least one bot definition is required");

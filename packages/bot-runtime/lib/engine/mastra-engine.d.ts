@@ -35,6 +35,10 @@ export interface MastraEngineOptions {
         scheduleId: string;
         outcome: string;
         runId?: string;
+        botId?: string;
+        accountId?: string;
+        threadId?: string;
+        at?: number;
     }) => void;
     readonly onScheduleError?: (event: {
         scheduleId: string;

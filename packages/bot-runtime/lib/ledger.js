@@ -1,5 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
-import { BOT_DEFAULT_LIMITS, BotError, parseBotKeyset, parseBotSigned, } from "@dsh-mobile/protocol";
+import { BOT_DEFAULT_LIMITS, BotError, parseBotKeyset, parseBotLoginRevocation, parseBotSigned, parseBotTrustState, parsePlatformKeyset, } from "@dsh-mobile/protocol";
 export const DEFAULT_MAX_ACTIVE_SCHEDULES = 5;
 export const DEFAULT_MIN_SCHEDULE_INTERVAL_SEC = 1800; // 30 minutes
 // ---------------------------------------------------------------------------
@@ -337,11 +337,38 @@ export class BotLedger {
 
       CREATE INDEX IF NOT EXISTS idx_browser_egress_audit_at
         ON browser_egress_audit (at DESC);
+
+      CREATE TABLE IF NOT EXISTS revoked_login_sessions (
+        login_session_id TEXT PRIMARY KEY,
+        node_id TEXT NOT NULL,
+        account_id TEXT NOT NULL,
+        operation_id TEXT NOT NULL,
+        revoked_at INTEGER NOT NULL,
+        retain_until INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_revoked_login_sessions_retain
+        ON revoked_login_sessions (retain_until);
     `);
         // Smoothly migrate existing M1 `daily_usage` tables lacking `browser_pages`.
         const dailyCols = this.#db.prepare("PRAGMA table_info(daily_usage)").all();
         if (!dailyCols.some(col => col.name === "browser_pages")) {
             this.#db.exec("ALTER TABLE daily_usage ADD COLUMN browser_pages INTEGER NOT NULL DEFAULT 0;");
+        }
+        // Smoothly migrate existing M1/M2 `node_trust_state` tables with M3 sync columns.
+        const trustCols = this.#db.prepare("PRAGMA table_info(node_trust_state)").all();
+        const trustColNames = new Set(trustCols.map(col => col.name));
+        if (!trustColNames.has("bot_trust_state_json")) {
+            this.#db.exec("ALTER TABLE node_trust_state ADD COLUMN bot_trust_state_json TEXT;");
+        }
+        if (!trustColNames.has("platform_keyset_json")) {
+            this.#db.exec("ALTER TABLE node_trust_state ADD COLUMN platform_keyset_json TEXT;");
+        }
+        if (!trustColNames.has("control_cursor")) {
+            this.#db.exec("ALTER TABLE node_trust_state ADD COLUMN control_cursor INTEGER NOT NULL DEFAULT 0;");
+        }
+        if (!trustColNames.has("last_report_revision")) {
+            this.#db.exec("ALTER TABLE node_trust_state ADD COLUMN last_report_revision INTEGER NOT NULL DEFAULT 0;");
         }
         // Ensure singleton row exists
         this.#db
@@ -406,6 +433,109 @@ export class BotLedger {
             return null;
         }
     }
+    saveBotTrustState(state, now = Date.now()) {
+        const parsed = parseBotTrustState(state);
+        if (!parsed)
+            throw new BotError("auth/invalid", "invalid BotTrustState");
+        this.#db
+            .prepare("UPDATE node_trust_state SET bot_trust_state_json = ?, keyset_json = ?, updated_at = ? WHERE id = 1")
+            .run(JSON.stringify(parsed), JSON.stringify(parsed.keyset), now);
+    }
+    getBotTrustState() {
+        const row = this.#db
+            .prepare("SELECT bot_trust_state_json FROM node_trust_state WHERE id = 1")
+            .get();
+        if (!row?.bot_trust_state_json)
+            return null;
+        try {
+            return parseBotTrustState(JSON.parse(row.bot_trust_state_json));
+        }
+        catch {
+            return null;
+        }
+    }
+    savePlatformKeyset(keyset, now = Date.now()) {
+        const parsed = parsePlatformKeyset(keyset);
+        if (!parsed)
+            throw new BotError("auth/invalid", "invalid PlatformKeyset");
+        this.#db
+            .prepare("UPDATE node_trust_state SET platform_keyset_json = ?, updated_at = ? WHERE id = 1")
+            .run(JSON.stringify(parsed), now);
+    }
+    getPlatformKeyset() {
+        const row = this.#db
+            .prepare("SELECT platform_keyset_json FROM node_trust_state WHERE id = 1")
+            .get();
+        if (!row?.platform_keyset_json)
+            return null;
+        try {
+            return parsePlatformKeyset(JSON.parse(row.platform_keyset_json));
+        }
+        catch {
+            return null;
+        }
+    }
+    getControlCursor() {
+        const row = this.#db
+            .prepare("SELECT control_cursor FROM node_trust_state WHERE id = 1")
+            .get();
+        return row?.control_cursor ?? 0;
+    }
+    setControlCursor(cursor, now = Date.now()) {
+        if (!Number.isSafeInteger(cursor) || cursor < 0) {
+            throw new BotError("protocol/args-invalid", "invalid control cursor");
+        }
+        this.#db
+            .prepare("UPDATE node_trust_state SET control_cursor = max(control_cursor, ?), updated_at = ? WHERE id = 1")
+            .run(cursor, now);
+    }
+    getLastReportRevision() {
+        const row = this.#db
+            .prepare("SELECT last_report_revision FROM node_trust_state WHERE id = 1")
+            .get();
+        return row?.last_report_revision ?? 0;
+    }
+    setLastReportRevision(revision, now = Date.now()) {
+        if (!Number.isSafeInteger(revision) || revision < 0) {
+            throw new BotError("protocol/args-invalid", "invalid report revision");
+        }
+        this.#db
+            .prepare("UPDATE node_trust_state SET last_report_revision = max(last_report_revision, ?), updated_at = ? WHERE id = 1")
+            .run(revision, now);
+    }
+    recordLoginRevocation(revocation, now = Date.now(), controlCursor) {
+        const parsed = parseBotLoginRevocation(revocation);
+        if (!parsed)
+            throw new BotError("auth/invalid", "invalid BotLoginRevocation");
+        this.runTransaction(() => {
+            this.#db
+                .prepare(`
+          INSERT INTO revoked_login_sessions (login_session_id, node_id, account_id, operation_id, revoked_at, retain_until)
+          VALUES (?, ?, ?, ?, ?, ?)
+          ON CONFLICT(login_session_id) DO UPDATE SET
+            retain_until = max(retain_until, excluded.retain_until),
+            operation_id = excluded.operation_id
+        `)
+                .run(parsed.loginSessionId, parsed.nodeId, parsed.accountId, parsed.operationId, parsed.revokedAt, parsed.retainUntil);
+            if (controlCursor !== undefined) {
+                this.#db
+                    .prepare("UPDATE node_trust_state SET control_cursor = max(control_cursor, ?), updated_at = ? WHERE id = 1")
+                    .run(controlCursor, now);
+            }
+        });
+    }
+    isLoginSessionRevoked(loginSessionId, now) {
+        const row = this.#db
+            .prepare("SELECT retain_until FROM revoked_login_sessions WHERE login_session_id = ?")
+            .get(loginSessionId);
+        return row !== undefined && row.retain_until > now;
+    }
+    pruneExpiredLoginRevocations(now) {
+        const res = this.#db
+            .prepare("DELETE FROM revoked_login_sessions WHERE retain_until <= ?")
+            .run(now);
+        return Number(res.changes);
+    }
     saveSignedPolicy(signedPolicy, now = Date.now(), options = {}) {
         const parsed = parseBotSigned(signedPolicy);
         if (!parsed || parsed.purpose !== "bot-policy") {
@@ -421,13 +551,25 @@ export class BotLedger {
                 payload.policyRevision < prev.policy_revision) {
                 throw new BotError("permission/denied", "policy revision rollback rejected");
             }
-            this.#db
-                .prepare(`
-          UPDATE node_trust_state
-          SET signed_policy_json = ?, policy_revision = ?, policy_expires_at = ?, updated_at = ?
-          WHERE id = 1
-        `)
-                .run(JSON.stringify(parsed), payload.policyRevision, payload.expiresAt, now);
+            if (options.controlCursor !== undefined) {
+                this.#db
+                    .prepare(`
+            UPDATE node_trust_state
+            SET signed_policy_json = ?, policy_revision = ?, policy_expires_at = ?,
+                control_cursor = max(control_cursor, ?), updated_at = ?
+            WHERE id = 1
+          `)
+                    .run(JSON.stringify(parsed), payload.policyRevision, payload.expiresAt, options.controlCursor, now);
+            }
+            else {
+                this.#db
+                    .prepare(`
+            UPDATE node_trust_state
+            SET signed_policy_json = ?, policy_revision = ?, policy_expires_at = ?, updated_at = ?
+            WHERE id = 1
+          `)
+                    .run(JSON.stringify(parsed), payload.policyRevision, payload.expiresAt, now);
+            }
             // Synchronize authoritative bot_grants mirror atomically with policy snapshot
             const seenKeys = new Set();
             const upsertGrant = this.#db.prepare(`
@@ -451,6 +593,18 @@ export class BotLedger {
                     upsertGrant.run(row.bot_id, row.account_id, "revoked", row.grant_epoch + 1, now);
                 }
             }
+            // Synchronize login revocations carried in snapshot and prune expired entries
+            const upsertRev = this.#db.prepare(`
+        INSERT INTO revoked_login_sessions (login_session_id, node_id, account_id, operation_id, revoked_at, retain_until)
+        VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(login_session_id) DO UPDATE SET
+          retain_until = max(retain_until, excluded.retain_until),
+          operation_id = excluded.operation_id
+      `);
+            for (const rev of payload.revokedLoginSessions) {
+                upsertRev.run(rev.loginSessionId, rev.nodeId, rev.accountId, rev.operationId, rev.revokedAt, rev.retainUntil);
+            }
+            this.#db.prepare("DELETE FROM revoked_login_sessions WHERE retain_until <= ?").run(now);
         });
     }
     clearSignedPolicy(now = Date.now()) {

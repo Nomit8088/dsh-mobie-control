@@ -1,4 +1,4 @@
-import { type BotGrantStatus, type BotKeyset, type BotPendingConfirmation, type BotSigned, type BotTurnTerminalStatus, type BotTurnUsage } from "@dsh-mobile/protocol";
+import { type BotGrantStatus, type BotKeyset, type BotLoginRevocation, type BotPendingConfirmation, type BotSigned, type BotTrustState, type BotTurnTerminalStatus, type BotTurnUsage, type PlatformKeyset } from "@dsh-mobile/protocol";
 export type BotTurnIntentStatus = "intent" | "dispatched" | BotTurnTerminalStatus;
 export type BotScheduleLedgerStatus = "pending" | "active" | "paused" | "revoked" | "deleted" | "completed";
 export type BotConfirmationLedgerStatus = "pending" | "approved" | "declined" | "expired" | "cancelled" | "revoked";
@@ -116,8 +116,20 @@ export declare class BotLedger {
     advanceTrustedClock(serverTimeMs: number, updatedAt?: number): number;
     saveKeyset(keyset: BotKeyset, now?: number): void;
     getKeyset(): BotKeyset | null;
+    saveBotTrustState(state: BotTrustState, now?: number): void;
+    getBotTrustState(): BotTrustState | null;
+    savePlatformKeyset(keyset: PlatformKeyset, now?: number): void;
+    getPlatformKeyset(): PlatformKeyset | null;
+    getControlCursor(): number;
+    setControlCursor(cursor: number, now?: number): void;
+    getLastReportRevision(): number;
+    setLastReportRevision(revision: number, now?: number): void;
+    recordLoginRevocation(revocation: BotLoginRevocation, now?: number, controlCursor?: number): void;
+    isLoginSessionRevoked(loginSessionId: string, now: number): boolean;
+    pruneExpiredLoginRevocations(now: number): number;
     saveSignedPolicy(signedPolicy: BotSigned<"bot-policy">, now?: number, options?: {
         allowRevisionReset?: boolean;
+        controlCursor?: number;
     }): void;
     clearSignedPolicy(now?: number): void;
     getSignedPolicy(): BotSigned<"bot-policy"> | null;

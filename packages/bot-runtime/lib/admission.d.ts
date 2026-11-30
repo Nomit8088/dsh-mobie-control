@@ -105,7 +105,19 @@ export declare class BotAdmissionController {
      */
     applySignedPolicy(signedPolicy: BotSigned<"bot-policy">, options?: {
         allowRevisionReset?: boolean;
+        controlCursor?: number;
     }): PolicyApplyDiff;
+    /**
+     * Verifies a Gateway-signed standalone `bot-login-revocation` envelope and persists it
+     * into `ledger.sqlite` (optionally advancing `control_cursor` atomically).
+     */
+    applyLoginRevocation(signedRevocation: BotSigned<"bot-login-revocation">, options?: {
+        controlCursor?: number;
+    }): {
+        readonly loginSessionId: string;
+        readonly accountId: string;
+        readonly operationId: string;
+    };
     /**
      * Loads and verifies the current signed policy snapshot (fail-closed if missing,
      * expired, invalid signature, or untrusted/rolled-back clock).

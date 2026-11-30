@@ -1,10 +1,19 @@
-import type { PushKind, WebhookChannel, WebhookErrorCode } from '@dsh-mobile/protocol';
+import type { BotPushKind, PushKind, WebhookChannel, WebhookErrorCode } from '@dsh-mobile/protocol';
 import type { WebhookHttpRequest, WebhookHttpResult } from './platform-webhook-net.ts';
 export type WebhookEventKind = PushKind | 'webhook/test';
 export interface WebhookNotificationContext {
     kind: WebhookEventKind;
     hostId: string;
     hostDisplayName: string;
+    occurredAt: number;
+    expiresAt: number;
+    deliveryId: string;
+}
+export interface BotWebhookNotificationContext {
+    kind: BotPushKind;
+    nodeId: string;
+    botId: string;
+    botDisplayName: string;
     occurredAt: number;
     expiresAt: number;
     deliveryId: string;
@@ -20,4 +29,9 @@ export interface WebhookEvaluation {
  * Zero session content, prompts, commands, approval details, or diffs ever leave Gateway.
  */
 export declare function buildWebhookRequest(channel: WebhookChannel, rawUrl: string, secret: string | null, context: WebhookNotificationContext, now: number): WebhookHttpRequest;
+/**
+ * Formats strictly desensitized Bot notification payloads.
+ * Zero conversation text, prompts, tool args, or local paths ever leave Gateway.
+ */
+export declare function buildBotWebhookRequest(channel: WebhookChannel, rawUrl: string, secret: string | null, context: BotWebhookNotificationContext, now: number): WebhookHttpRequest;
 export declare function evaluateWebhookResponse(channel: WebhookChannel, result: WebhookHttpResult): WebhookEvaluation;

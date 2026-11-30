@@ -7,6 +7,8 @@ import type { BotSearchCapabilityOptions } from "./capabilities/search.ts";
 import { type BotBrowserConfig, type BotRuntimeConfig } from "./config.ts";
 import { MastraEngine, type BotModelResolver } from "./engine/mastra-engine.ts";
 import { BotLedger, type SchedulePrepareDecisionEvent } from "./ledger.ts";
+import { BotNotificationPublisher } from "./notifications.ts";
+import { BotPlatformSync } from "./platform-sync.ts";
 import { BotWssServer } from "./transport.ts";
 import type { BotActorScope } from "./types.ts";
 export * from "./types.ts";
@@ -15,6 +17,8 @@ export * from "./egress-proxy.ts";
 export * from "./ledger.ts";
 export * from "./config.ts";
 export * from "./admission.ts";
+export * from "./platform-sync.ts";
+export * from "./notifications.ts";
 export * from "./capabilities/sandbox-fs.ts";
 export * from "./capabilities/search.ts";
 export * from "./capabilities/browser.ts";
@@ -22,6 +26,21 @@ export * from "./capabilities/registry.ts";
 export * from "./engine/types.ts";
 export * from "./engine/mastra-engine.ts";
 export * from "./transport.ts";
+export interface BotRuntimePlatformSyncOptions {
+    readonly enabled?: boolean;
+    readonly autoStart?: boolean;
+    readonly runtimeVersion?: string;
+    readonly pollWaitMs?: number;
+    readonly initialRetryMs?: number;
+    readonly maxRetryMs?: number;
+    readonly trustRefreshIntervalMs?: number;
+    readonly gatewayLoopbackUrl?: string;
+    readonly getWallClockMs?: () => number;
+    readonly getMonotonicMs?: () => number;
+    readonly onSyncError?: (error: unknown, phase: string) => void;
+    readonly onNotificationError?: (error: unknown) => void;
+    readonly notificationRetryDelayMs?: number;
+}
 export type BotRuntimeBrowserOptions = Omit<BotBrowserManagerOptions, "nodeId" | "ledger" | "sandbox" | "config"> & {
     readonly config?: Partial<BotBrowserConfig>;
 };
@@ -46,11 +65,16 @@ export interface BotRuntimeServerOptions {
     readonly handshakeTimeoutMs?: number;
     readonly idleTimeoutMs?: number;
     readonly accessCheckIntervalMs?: number;
+    readonly platformSync?: BotRuntimePlatformSyncOptions;
     readonly onSchedulePrepareDecision?: (event: SchedulePrepareDecisionEvent) => void;
     readonly onScheduleFinish?: (event: {
         scheduleId: string;
         outcome: string;
         runId?: string;
+        botId?: string;
+        accountId?: string;
+        threadId?: string;
+        at?: number;
     }) => void;
     readonly onScheduleError?: (event: {
         scheduleId: string;
@@ -66,6 +90,8 @@ export interface RunningBotRuntime {
     readonly admission: BotAdmissionController;
     readonly engine: MastraEngine;
     readonly server: BotWssServer;
+    readonly platformSync: BotPlatformSync | null;
+    readonly notifications: BotNotificationPublisher | null;
     start(): Promise<{
         host: string;
         port: number;
@@ -76,7 +102,7 @@ export interface RunningBotRuntime {
 /**
  * Reusable assembly entry wiring `BotLedger` (`ledger.sqlite`), `BotSandboxFs`,
  * `BotBrowserManager` (when enabled), `BotAdmissionController`, `MastraEngine`
- * (`mastra.sqlite`), and `BotWssServer` (`/bot/v1`) with coordinated startup and
- * graceful shutdown (including closing all Chromium contexts and `closeAllConnections()`).
+ * (`mastra.sqlite`), `BotWssServer` (`/bot/v1`), optional `BotPlatformSync`, and
+ * `BotNotificationPublisher` with coordinated startup and graceful shutdown.
  */
 export declare function createBotRuntimeServer(options: BotRuntimeServerOptions): RunningBotRuntime;

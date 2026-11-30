@@ -79,7 +79,15 @@ export interface MastraEngineOptions {
   readonly maxSteps?: number;
   readonly now?: () => number;
   readonly onSchedulePrepareDecision?: (event: SchedulePrepareDecisionEvent) => void;
-  readonly onScheduleFinish?: (event: { scheduleId: string; outcome: string; runId?: string }) => void;
+  readonly onScheduleFinish?: (event: {
+    scheduleId: string;
+    outcome: string;
+    runId?: string;
+    botId?: string;
+    accountId?: string;
+    threadId?: string;
+    at?: number;
+  }) => void;
   readonly onScheduleError?: (event: { scheduleId: string; phase: string; message: string }) => void;
 }
 
@@ -344,10 +352,13 @@ export class MastraEngine implements BotEngine {
       schedules: {
         prepare: prepareHook as any,
         onFinish: evt => {
+          const owner = this.#ledger.getScheduleOwner(evt.schedule.id);
           this.#options.onScheduleFinish?.({
             scheduleId: evt.schedule.id,
             outcome: evt.outcome,
             runId: evt.runId,
+            ...(owner ? { botId: owner.botId, accountId: owner.accountId, threadId: owner.threadId } : {}),
+            at: this.#now(),
           });
         },
         onError: evt => {

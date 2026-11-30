@@ -11,7 +11,8 @@ import { inspectSqlite } from "./sqlite-inspect.js";
 import { OVERLAY_SCHEMA } from "./platform-overlay.js";
 import { PUSH_SCHEMA, WEBHOOK_SCHEMA } from "./platform-push-schema.js";
 import { NAS_SCHEMA } from "./platform-nas.js";
-const VERSION = 11;
+import { BOT_SCHEMA, BOT_TABLES } from "./platform-bot-schema.js";
+const VERSION = 12;
 const WITNESS_VERSION = 2;
 const APPLICATION_ID = 0x43455450; // CETP
 const WITNESS_ID = 0x43455457; // CETW
@@ -80,7 +81,8 @@ function checkSchema(db, id) {
                 && (version < 9 || hasTables(db, ['platform_push_hosts', 'platform_push_channels', 'platform_push_preferences', 'platform_push_subscriptions',
                     'platform_push_events', 'platform_push_acl', 'platform_push_deliveries', 'platform_push_requests']))
                 && (version < 10 || hasTables(db, ['platform_nas_resources', 'platform_nas_paths', 'platform_nas_grants']))
-                && (version < 11 || hasTables(db, ['platform_push_webhooks', 'platform_webhook_deliveries'])))
+                && (version < 11 || hasTables(db, ['platform_push_webhooks', 'platform_webhook_deliveries']))
+                && (version < 12 || hasTables(db, BOT_TABLES)))
                 return 'ready';
         }
     }
@@ -187,7 +189,8 @@ export class PlatformStore {
                 const now = Math.trunc(this.clock.wall());
                 requirePlatform(platformInteger(now), 'auth/time-untrusted');
                 db.exec(CORE_SCHEMA + AUTH_SCHEMA + CONTROL_SCHEMA + FIXED_DOMAIN_SCHEMA + PLATFORM_VERSION_SCHEMA
-                    + CONTROL_DELIVERY_SCHEMA + RESOURCE_SCHEMA + HOST_ALIAS_SCHEMA + OVERLAY_SCHEMA + PHONE_ALIAS_SCHEMA + PUSH_SCHEMA + NAS_SCHEMA + WEBHOOK_SCHEMA);
+                    + CONTROL_DELIVERY_SCHEMA + RESOURCE_SCHEMA + HOST_ALIAS_SCHEMA + OVERLAY_SCHEMA + PHONE_ALIAS_SCHEMA
+                    + PUSH_SCHEMA + NAS_SCHEMA + WEBHOOK_SCHEMA + BOT_SCHEMA);
                 db.prepare('INSERT INTO platform_meta VALUES (1, ?, 1, ?, ?)').run(witness.issuer, now, this.origin);
                 db.exec(`PRAGMA user_version=${VERSION}; PRAGMA application_id=${APPLICATION_ID};`);
             }
@@ -213,7 +216,9 @@ export class PlatformStore {
             if (version < 10)
                 db.exec(NAS_SCHEMA);
             if (version < 11)
-                db.exec(WEBHOOK_SCHEMA + `PRAGMA user_version=${VERSION};`);
+                db.exec(WEBHOOK_SCHEMA);
+            if (version < 12)
+                db.exec(BOT_SCHEMA + `PRAGMA user_version=${VERSION};`);
             this.issuer = meta.issuer;
             this.sample(meta.trusted_now);
             db.exec('COMMIT');

@@ -1,0 +1,36 @@
+# Example Caddy configuration for a standalone Bot node on its own public subdomain.
+# IMPORTANT: Keep this separate from the Gateway origin's deploy/Caddyfile.
+# Gateway's public origin rejects ALL WebSocket upgrades; Bot traffic uses its own
+# dedicated subdomain exposing ONLY /bot/v1 WSS.
+
+{$BOT_PUBLIC_HOST} {
+	encode zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "no-referrer"
+		-Server
+	}
+
+	# Expose ONLY /bot/v1 WebSocket upgrade to the local loopback bot-runtime.
+	@bot_ws {
+		path /bot/v1
+		header Connection *Upgrade*
+		header Upgrade websocket
+	}
+
+	handle @bot_ws {
+		reverse_proxy 127.0.0.1:{$BOT_LISTEN_PORT:8788} {
+			header_up Host {http.request.host}
+			header_up X-Forwarded-Proto https
+			flush_interval -1
+		}
+	}
+
+	# Block /healthz and all other non-/bot/v1 paths on the public internet.
+	handle {
+		respond "not found" 404
+	}
+}

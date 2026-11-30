@@ -1,4 +1,4 @@
-import { type BotActiveTurnSnapshot } from "@dsh-mobile/protocol";
+import { type BotActiveTurnSnapshot, type BotTurnTerminalStatus } from "@dsh-mobile/protocol";
 import { type BotAdmissionController } from "./admission.ts";
 import type { BotSandboxFs } from "./capabilities/sandbox-fs.ts";
 import type { BotEngine } from "./engine/types.ts";
@@ -17,6 +17,33 @@ export interface BotWssServerOptions {
     readonly maxBufferedEventsPerTurn?: number;
     readonly maxRetainedTurnsPerUser?: number;
     readonly now?: () => number;
+    readonly onTurnTerminal?: (event: {
+        readonly botId: string;
+        readonly accountId: string;
+        readonly threadId: string;
+        readonly turnId: string;
+        readonly status: BotTurnTerminalStatus;
+        readonly at: number;
+        readonly hasActiveConnection: boolean;
+    }) => void;
+    readonly onConfirmRequest?: (event: {
+        readonly botId: string;
+        readonly accountId: string;
+        readonly threadId: string;
+        readonly turnId: string;
+        readonly confirmId: string;
+        readonly expiresAt: number;
+        readonly at: number;
+        readonly hasActiveConnection: boolean;
+    }) => void;
+    readonly onConfirmClosed?: (event: {
+        readonly botId: string;
+        readonly accountId: string;
+        readonly threadId: string;
+        readonly turnId: string;
+        readonly confirmId: string;
+        readonly at: number;
+    }) => void;
 }
 /**
  * `/bot/v1` WebSocket transport server (designed to sit behind a TLS reverse proxy
@@ -29,6 +56,7 @@ export declare class BotWssServer {
     get port(): number;
     get url(): string;
     get activeConnectionCount(): number;
+    hasActiveUserConnection(botId: string, accountId: string): boolean;
     getActiveTurnSnapshot(botId: string, accountId: string): BotActiveTurnSnapshot | null;
     listen(): Promise<{
         host: string;

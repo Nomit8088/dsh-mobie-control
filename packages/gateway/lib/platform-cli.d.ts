@@ -1,4 +1,4 @@
-export declare const platformCommands: readonly ["platform-init", "platform-start", "platform-bootstrap", "platform-recover", "platform-status", "platform-audit", "platform-publish-keyset"];
+export declare const platformCommands: readonly ["platform-init", "platform-start", "platform-bootstrap", "platform-recover", "platform-status", "platform-audit", "platform-publish-keyset", "platform-bot-init-keyset", "platform-bot-publish-keyset"];
 export interface PlatformCliOptions {
     'data-dir'?: string;
     witness?: string;

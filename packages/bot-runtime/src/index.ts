@@ -20,6 +20,8 @@ import {
 } from "./config.ts";
 import { MastraEngine, type BotModelResolver } from "./engine/mastra-engine.ts";
 import { BotLedger, type SchedulePrepareDecisionEvent } from "./ledger.ts";
+import { BotNotificationPublisher } from "./notifications.ts";
+import { BotPlatformSync } from "./platform-sync.ts";
 import { BotWssServer } from "./transport.ts";
 import type { BotActorScope } from "./types.ts";
 
@@ -29,6 +31,8 @@ export * from "./egress-proxy.ts";
 export * from "./ledger.ts";
 export * from "./config.ts";
 export * from "./admission.ts";
+export * from "./platform-sync.ts";
+export * from "./notifications.ts";
 export * from "./capabilities/sandbox-fs.ts";
 export * from "./capabilities/search.ts";
 export * from "./capabilities/browser.ts";
@@ -36,6 +40,22 @@ export * from "./capabilities/registry.ts";
 export * from "./engine/types.ts";
 export * from "./engine/mastra-engine.ts";
 export * from "./transport.ts";
+
+export interface BotRuntimePlatformSyncOptions {
+  readonly enabled?: boolean;
+  readonly autoStart?: boolean;
+  readonly runtimeVersion?: string;
+  readonly pollWaitMs?: number;
+  readonly initialRetryMs?: number;
+  readonly maxRetryMs?: number;
+  readonly trustRefreshIntervalMs?: number;
+  readonly gatewayLoopbackUrl?: string;
+  readonly getWallClockMs?: () => number;
+  readonly getMonotonicMs?: () => number;
+  readonly onSyncError?: (error: unknown, phase: string) => void;
+  readonly onNotificationError?: (error: unknown) => void;
+  readonly notificationRetryDelayMs?: number;
+}
 
 export type BotRuntimeBrowserOptions = Omit<
   BotBrowserManagerOptions,
@@ -65,8 +85,17 @@ export interface BotRuntimeServerOptions {
   readonly handshakeTimeoutMs?: number;
   readonly idleTimeoutMs?: number;
   readonly accessCheckIntervalMs?: number;
+  readonly platformSync?: BotRuntimePlatformSyncOptions;
   readonly onSchedulePrepareDecision?: (event: SchedulePrepareDecisionEvent) => void;
-  readonly onScheduleFinish?: (event: { scheduleId: string; outcome: string; runId?: string }) => void;
+  readonly onScheduleFinish?: (event: {
+    scheduleId: string;
+    outcome: string;
+    runId?: string;
+    botId?: string;
+    accountId?: string;
+    threadId?: string;
+    at?: number;
+  }) => void;
   readonly onScheduleError?: (event: { scheduleId: string; phase: string; message: string }) => void;
 }
 
@@ -78,6 +107,8 @@ export interface RunningBotRuntime {
   readonly admission: BotAdmissionController;
   readonly engine: MastraEngine;
   readonly server: BotWssServer;
+  readonly platformSync: BotPlatformSync | null;
+  readonly notifications: BotNotificationPublisher | null;
   start(): Promise<{ host: string; port: number; url: string }>;
   stop(): Promise<void>;
 }
@@ -85,8 +116,8 @@ export interface RunningBotRuntime {
 /**
  * Reusable assembly entry wiring `BotLedger` (`ledger.sqlite`), `BotSandboxFs`,
  * `BotBrowserManager` (when enabled), `BotAdmissionController`, `MastraEngine`
- * (`mastra.sqlite`), and `BotWssServer` (`/bot/v1`) with coordinated startup and
- * graceful shutdown (including closing all Chromium contexts and `closeAllConnections()`).
+ * (`mastra.sqlite`), `BotWssServer` (`/bot/v1`), optional `BotPlatformSync`, and
+ * `BotNotificationPublisher` with coordinated startup and graceful shutdown.
  */
 export function createBotRuntimeServer(options: BotRuntimeServerOptions): RunningBotRuntime {
   const config = validateBotRuntimeConfig(options.config);
@@ -94,12 +125,20 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
 
   const ledger = new BotLedger(options.ledgerDbPath ?? join(config.dataDir, "ledger.sqlite"));
   const sandbox = new BotSandboxFs(config.dataDir, options.sandboxLimits);
+
+  let platformSyncRef: BotPlatformSync | null = null;
+  const syncEnabled = options.platformSync?.enabled === true;
   const getTime =
     options.getTime ??
-    (() => {
-      const now = Date.now();
-      return { now, lastTrustedNow: ledger.getTrustedClockHighWater(), trusted: true };
-    });
+    (syncEnabled
+      ? () =>
+          platformSyncRef
+            ? platformSyncRef.getTrustedTime()
+            : { now: Date.now(), lastTrustedNow: ledger.getTrustedClockHighWater(), trusted: false }
+      : () => {
+          const now = Date.now();
+          return { now, lastTrustedNow: ledger.getTrustedClockHighWater(), trusted: true };
+        });
 
   const resolvedBrowserConfig = resolveBotBrowserConfig(config);
   const effectiveBrowserConfig: BotBrowserConfig = options.browser?.config
@@ -122,6 +161,8 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
       : null);
 
   let serverRef: BotWssServer | null = null;
+  let notificationsRef: BotNotificationPublisher | null = null;
+
   const admission = new BotAdmissionController({
     config,
     nodeKeyPair: options.nodeKeyPair,
@@ -149,7 +190,19 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
     confirmationTtlMs: options.confirmationTtlMs,
     now: () => getTime().now,
     onSchedulePrepareDecision: options.onSchedulePrepareDecision,
-    onScheduleFinish: options.onScheduleFinish,
+    onScheduleFinish: evt => {
+      if (evt.botId && evt.accountId && evt.threadId && evt.outcome !== "skipped") {
+        notificationsRef?.notifyScheduleFired({
+          botId: evt.botId,
+          accountId: evt.accountId,
+          threadId: evt.threadId,
+          scheduleId: evt.scheduleId,
+          runId: evt.runId,
+          at: evt.at,
+        });
+      }
+      options.onScheduleFinish?.(evt);
+    },
     onScheduleError: options.onScheduleError,
   });
 
@@ -164,8 +217,78 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
     idleTimeoutMs: options.idleTimeoutMs,
     accessCheckIntervalMs: options.accessCheckIntervalMs,
     now: () => getTime().now,
+    onTurnTerminal: evt => {
+      if (evt.status === "completed" || evt.status === "failed" || evt.status === "incomplete") {
+        notificationsRef?.notifyTurnEnded({
+          botId: evt.botId,
+          accountId: evt.accountId,
+          threadId: evt.threadId,
+          turnId: evt.turnId,
+          at: evt.at,
+        });
+      }
+    },
+    onConfirmRequest: evt => {
+      notificationsRef?.notifyConfirmRequest({
+        botId: evt.botId,
+        accountId: evt.accountId,
+        threadId: evt.threadId,
+        turnId: evt.turnId,
+        confirmId: evt.confirmId,
+        expiresAt: evt.expiresAt,
+        at: evt.at,
+      });
+    },
+    onConfirmClosed: evt => {
+      notificationsRef?.revokeConfirmNotification({
+        botId: evt.botId,
+        accountId: evt.accountId,
+        threadId: evt.threadId,
+        confirmId: evt.confirmId,
+        at: evt.at,
+      });
+    },
   });
   serverRef = server;
+
+  if (syncEnabled) {
+    const syncOpts = options.platformSync!;
+    const platformSync = new BotPlatformSync({
+      config,
+      nodeKeyPair: options.nodeKeyPair,
+      ledger,
+      admission,
+      runtimeVersion: syncOpts.runtimeVersion,
+      pollWaitMs: syncOpts.pollWaitMs,
+      initialRetryMs: syncOpts.initialRetryMs,
+      maxRetryMs: syncOpts.maxRetryMs,
+      trustRefreshIntervalMs: syncOpts.trustRefreshIntervalMs,
+      gatewayLoopbackUrl: syncOpts.gatewayLoopbackUrl,
+      getWallClockMs: syncOpts.getWallClockMs,
+      getMonotonicMs: syncOpts.getMonotonicMs,
+      onSyncError: syncOpts.onSyncError,
+      onPolicyApplied: async diff => {
+        for (const revoked of diff.revokedUserBots) {
+          await engine.suspendAllForUser(revoked.botId, revoked.accountId);
+        }
+        await server.enforcePolicyNow();
+      },
+      onLoginRevoked: async () => {
+        // Single login revocation affects ONLY connections using that loginSessionId;
+        // account-level schedules MUST remain intact!
+        await server.enforcePolicyNow();
+      },
+    });
+    platformSyncRef = platformSync;
+    notificationsRef = new BotNotificationPublisher({
+      nodeId: config.nodeId,
+      admission,
+      publishEvent: (req, signal) => platformSync.publishPushEvent(req, signal),
+      now: () => getTime().now,
+      retryDelayMs: syncOpts.notificationRetryDelayMs,
+      onError: err => syncOpts.onNotificationError?.(err),
+    });
+  }
 
   return {
     config,
@@ -175,11 +298,23 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
     admission,
     engine,
     server,
+    platformSync: platformSyncRef,
+    notifications: notificationsRef,
     async start() {
       await engine.start();
-      return server.listen();
+      const listening = await server.listen();
+      if (platformSyncRef && options.platformSync?.autoStart !== false) {
+        platformSyncRef.start();
+      }
+      return listening;
     },
     async stop() {
+      if (platformSyncRef) {
+        await platformSyncRef.stop();
+      }
+      if (notificationsRef) {
+        await notificationsRef.stop();
+      }
       await server.close();
       await engine.stop();
       if (browser) {

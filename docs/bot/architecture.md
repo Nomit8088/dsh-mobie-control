@@ -464,6 +464,17 @@ M2 只读隔离浏览器与安全闭环已在 `packages/bot-runtime` 落地并�
 4. **受控下载临时页与 `maxPagesPerContext` 并发页上限的同步竞态**：`context.newPage()` 会在返回赋值 `internalDownloadPage` 前同步触发 `context.on("page")`；须先置位 `creatingInternalDownloadPage` 标记，防止 `maxPagesPerContext = 1` 时内部受控下载页被弹窗/标签页上限护栏误关。
 5. **动态凭据撤销需同时打断活跃出网连接并防范 DNS 异步 TOCTOU**：`revokeContextCredentials(contextKey)` 除立即从内存表删除凭据并销毁该上下文全部活跃 client/upstream socket 外，代理在 `await resolveAndValidateEgressTarget(...)` 返回后、拨号上游前再次复核 `cred.revoked`，彻底消除退权与异步 DNS 解析并发时的窗口；`BotWssServer.enforcePolicyNow()` 同时巡检无活跃 WS 的闲置浏览器上下文，确保退权后上下文与凭据均立即回收。
 
+### 8.4 M3 实测结论与实现事实（2026-11-30）
+
+M3 全部 6 项核心交付（`mobile-protocol` 控制面与 Bot 推送契约、Gateway Schema v12 与独立 Bot keyset / 控制台关系画布 / 零正文推送、`bot-runtime` `platform-sync.ts` 与 `notifications.ts`、`deploy/bot-runtime/` 容器与双库在线备份脚本、以及 Gateway↔`bot-runtime` 真实回环 E2E）已落地并通过全仓门禁（Node `v24.22.3` + pnpm `11.7.0`：`mobile-protocol` 146 pass、`gateway` 170 pass / 2 skipped、`bot-runtime` 31 pass 含 `*/ee` 静态守卫与真实回环 E2E、`deploy/platform.test.mjs` 1 pass / 1 skipped、`bridge` 601 pass / 5 skipped、`app` 1082 pass / 1 skipped；`packages/dsh-mobile-bridge`、`apps/mobile`、`deploy/Caddyfile`、`tools/release/module-release.mjs` 与 `pnpm-workspace.yaml` 全程零改动；全仓 typecheck、`pnpm docs:check` 与 `git diff --check` 零错误）。同时沉淀以下实测实现事实供 M4 沿用：
+
+1. **独立 Bot Keyset 端点与现网零中断升级**：`GET /api/v1/trust/keys` 保持原有 DSH 闭合 `purposes` 枚举不变（避免现网旧 Bridge / 旧 APK 的 `parsePlatformKeyset` 拒绝未知 purpose）；Bot 信任链通过独立端点 `GET /api/v1/trust/bot-keys` 签发 `{ latestVersion, keyset: BotSigned<"bot-keyset"> }`（含 `bot-lease` / `bot-policy` / `bot-login-revocation` / `bot-keyset`）。全新 `platform-init` 自动初始化两套 keyset；存量 v11→v12 无损迁移后若尚未激活 Bot keyset，Bot 端点返回 `503 bot/keyset-upgrade-required` 而不影响任何 DSH 流量，管理员可零中断运行 `platform-bot-init-keyset` / `platform-bot-publish-keyset` 激活与平滑轮换。
+2. **双 Keyset 引导与时间锚点不变量**：`POST /api/v1/trust/time` 使用主平台 `PlatformKeyset` 签发，因此 `BotPlatformSync` 同时同步 `/api/v1/trust/keys`（验签时间）与 `/api/v1/trust/bot-keys`（验签 `bot-policy` / `bot-lease` / `bot-login-revocation`）；`advancePlatformTime` 严格要求 `anchor.trustedNow === persistedLastTrustedNow`，运行期内保持已落库的时间锚点不可变并按单调时钟增量推进即可满足该不变量。
+3. **`/api/v1/bot-connect` 与现有 `PlatformChallenge` 兼容**：为保持 `PlatformChallenge.subject`（要求 `hostId: h_*`）闭合校验零修改，App 侧 `/api/v1/bot-connect` 复用 `POST /api/v1/auth/challenges` 的 `lease-request`（`hostId: null`、`registrationId` 绑定手机登记、`subject: null`），将 `{ nodeId, botId, registrationId }` 通过 `bodyDigest`、Bearer 登录态与设备 Ed25519 PoP 强绑定。
+4. **先持久化并执行退权，后回执 ACK**：`BotPlatformSync` 收到 `GET /api/v1/bot-nodes/control` 投递后，先在单一 SQLite 事务中原子写入 `signed_policy_json`、`bot_grants`、`revoked_login_sessions` 与 `control_cursor`，再调用 `engine.suspendAllForUser` 与 `server.enforcePolicyNow()` 中断受影响连接/在途流/浏览器上下文/定时任务，最后才向 `POST /api/v1/bot-nodes/control-acks` 发送规范摘要回执；停用单台手机或撤销单次登录仅踢该手机/登录连接，不挂起账号级定时任务。
+5. **脱敏推送与确认卡片闭环撤销**：`PlatformBotPush` 与 `BotNotificationPublisher` 复用既有 `platform_push_channels`（FCM 仅下发不透明 `bpd_`/`bps_`/`bpe_` 数据载荷）与 `platform_push_webhooks`（复用 `platform-webhook-net.ts` SSRF 防护与脱敏模板），全程不落库、不外发任何聊天正文、系统提示词、工具参数或本地路径；确认卡片关闭（`bot/confirm/closed`）自动向 Gateway 发送 `revoke`，即时作废待投递与待解析的确认推送。
+6. **生产单写者双库在线备份**：`deploy/bot-runtime/backup-sqlite.mjs` 使用 Node 24 内置 `node:sqlite`（优先 `backup()`，回退 `VACUUM INTO`）对运行中的 `ledger.sqlite` 与 `mastra.sqlite` 生成一致性快照并执行 `PRAGMA integrity_check = ok` 与 SHA-256 `manifest.json` 校验，实测在活跃 WAL 写入期间产出完整可恢复备份。
+
 ---
 
 ## 9. 明确的非目标与已拍板决策归档

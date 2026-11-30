@@ -1,8 +1,9 @@
 import { createPrivateKey, createPublicKey, sign, verify } from 'node:crypto';
-import { PLATFORM_KEYSET_LIFETIME_MS, PLATFORM_CHALLENGE_LIFETIME_MS, PLATFORM_REPLAY_RETENTION_MS, bootstrapPlatformTrust, canIssuePlatformLease, parsePlatformKeyset, parsePlatformSigned, parsePlatformTrustState, platformCanonicalJson, platformSignedLifetime, platformSigningBytes, recordPlatformSignedLifetime, rotatePlatformKeyset, verifyPlatformSigned, } from '@dsh-mobile/protocol';
+import { BOT_KEYSET_UPGRADE_REQUIRED_CODE, PLATFORM_KEYSET_LIFETIME_MS, PLATFORM_CHALLENGE_LIFETIME_MS, PLATFORM_REPLAY_RETENTION_MS, bootstrapBotTrust, bootstrapPlatformTrust, botCanonicalJson, botSignedLifetime, botSigningBytes, canIssueBotLease, canIssuePlatformLease, parseBotKeyset, parseBotSigned, parseBotTrustState, parsePlatformKeyset, parsePlatformSigned, parsePlatformTrustState, platformCanonicalJson, platformSignedLifetime, platformSigningBytes, recordBotSignedLifetime, recordPlatformSignedLifetime, rotateBotKeyset, rotatePlatformKeyset, verifyPlatformSigned, } from '@dsh-mobile/protocol';
 import { requirePlatform, sha256 } from "./platform-common.js";
 const requiredSignaturePurposes = ['business-lease', 'host-policy', 'login-revocation', 'keyset', 'platform-time'];
 const signaturePurposes = [...requiredSignaturePurposes, 'session-share-receipt'];
+const botSignaturePurposes = ['bot-lease', 'bot-policy', 'bot-login-revocation', 'bot-keyset'];
 const SPKI_ED25519 = Buffer.from('302a300506032b6570032100', 'hex');
 const timeContext = (now) => ({ now, lastTrustedNow: now, trusted: true });
 export const verifyEd25519 = (publicKey, message, signature) => {
@@ -200,5 +201,194 @@ export class PlatformSigning {
                     .run(body.purpose, stableId, platformCanonicalJson(envelope));
             return envelope;
         });
+    }
+    // ---------------------------------------------------------------------------
+    // Standalone Bot keyset management & signing (isolated from DSH PlatformKeyset)
+    // ---------------------------------------------------------------------------
+    hasBotKeyset() {
+        return this.store.db.prepare('SELECT 1 FROM platform_bot_trust WHERE singleton=1').get() !== undefined;
+    }
+    signedBot(unsigned) {
+        const signature = sign(null, botSigningBytes(unsigned), this.privateKey).toString('base64url');
+        const envelope = parseBotSigned({ ...unsigned, signature });
+        requirePlatform(envelope && envelope.purpose === unsigned.purpose, 'authority/unavailable');
+        return envelope;
+    }
+    getBotTrust() {
+        const row = this.store.db.prepare('SELECT state,envelope FROM platform_bot_trust WHERE singleton=1').get();
+        requirePlatform(row, BOT_KEYSET_UPGRADE_REQUIRED_CODE);
+        const state = parseBotTrustState(JSON.parse(String(row.state)));
+        const envelope = parseBotSigned(JSON.parse(String(row.envelope)));
+        requirePlatform(state?.keyset.issuer === this.store.issuer && envelope?.purpose === 'bot-keyset'
+            && botCanonicalJson(state.keyset) === botCanonicalJson(envelope.payload), 'trust/key-conflict');
+        return { state, envelope };
+    }
+    persistBotKeyset(state, envelope) {
+        this.store.db.prepare('INSERT INTO platform_bot_keysets VALUES (?,?)')
+            .run(state.keyset.version, botCanonicalJson(envelope));
+        this.store.db.prepare(`INSERT INTO platform_bot_trust VALUES (1,?,?)
+      ON CONFLICT(singleton) DO UPDATE SET state=excluded.state,envelope=excluded.envelope`)
+            .run(botCanonicalJson(state), botCanonicalJson(envelope));
+    }
+    botKeysetEnvelope(keyset) {
+        return this.signedBot({
+            schemaVersion: 1,
+            purpose: 'bot-keyset',
+            issuer: this.store.issuer,
+            audience: { kind: 'platform', platformId: this.store.issuer },
+            kid: this.kid,
+            payload: keyset,
+        });
+    }
+    initializeBotKeyset(options = {}) {
+        return this.store.transaction(now => {
+            const existing = this.store.db.prepare('SELECT 1 FROM platform_bot_trust LIMIT 1').get();
+            if (existing) {
+                const { state, envelope } = this.getBotTrust();
+                const key = state.keyset.keys.find(key => key.kid === this.kid && key.publicKey === this.publicKey);
+                requirePlatform(key, 'trust/key-conflict');
+                return envelope;
+            }
+            const expiresAt = now + PLATFORM_KEYSET_LIFETIME_MS;
+            const keyset = {
+                schemaVersion: 1,
+                issuer: this.store.issuer,
+                version: 1,
+                issuedAt: now,
+                expiresAt,
+                keys: [{
+                        kid: this.kid,
+                        publicKey: this.publicKey,
+                        algorithm: 'Ed25519',
+                        notBefore: now,
+                        expiresAt: now + 30 * 86_400_000,
+                        purposes: [...botSignaturePurposes],
+                    }],
+            };
+            const envelope = this.botKeysetEnvelope(keyset);
+            const state = bootstrapBotTrust(keyset);
+            requirePlatform(state, 'authority/unavailable');
+            this.persistBotKeyset(state, envelope);
+            if (options.recordAudit !== false) {
+                this.store.audit(now, 'bot-keyset.initialized', 'local:operator', this.kid);
+            }
+            return envelope;
+        });
+    }
+    publishBotKeyset(candidate) {
+        const next = parseBotKeyset(candidate);
+        requirePlatform(next);
+        return this.store.transaction(now => {
+            const { state, envelope: current } = this.getBotTrust();
+            if (next.version === state.keyset.version) {
+                requirePlatform(botCanonicalJson(next) === botCanonicalJson(state.keyset), 'trust/key-conflict');
+                return current;
+            }
+            requirePlatform(next.issuer === this.store.issuer && next.version === state.keyset.version + 1
+                && next.issuedAt <= now && next.expiresAt > now, 'trust/key-conflict');
+            const leaseMaximum = this.store.db.prepare(`SELECT max(expires_at) AS expires_at
+        FROM platform_bot_lease_max WHERE expires_at>?`).get(now)?.expires_at;
+            if (typeof leaseMaximum === 'number') {
+                const reservedUntil = leaseMaximum + PLATFORM_REPLAY_RETENTION_MS;
+                requirePlatform(Number.isSafeInteger(reservedUntil) && next.expiresAt >= reservedUntil, 'trust/key-conflict');
+            }
+            for (const key of next.keys) {
+                requirePlatform(key.kid === ed25519Fingerprint(key.publicKey)
+                    && key.purposes.every(p => botSignaturePurposes.some(allowed => p === allowed)), 'trust/key-conflict');
+                const wasPublished = state.keyHistory.some(old => old.kid === key.kid);
+                if (wasPublished) {
+                    requirePlatform(state.keyset.keys.some(old => old.kid === key.kid), 'trust/key-conflict');
+                }
+                else {
+                    requirePlatform(key.notBefore >= now + 86_400_000, 'trust/key-conflict');
+                }
+            }
+            const envelope = this.botKeysetEnvelope(next);
+            const rotated = rotateBotKeyset(state, envelope, {
+                issuer: this.store.issuer,
+                audience: { kind: 'platform', platformId: this.store.issuer },
+                time: timeContext(now),
+                verify: verifyEd25519,
+            });
+            requirePlatform(rotated.ok, 'trust/key-conflict');
+            this.persistBotKeyset(rotated.value, envelope);
+            this.store.audit(now, 'bot-keyset.published', 'local:operator', this.kid, String(next.version));
+            return envelope;
+        });
+    }
+    botKeyset(afterVersion) {
+        return this.store.transaction(now => {
+            const { state, envelope } = this.getBotTrust();
+            requirePlatform(state.keyset.expiresAt > now, 'authority/unavailable');
+            requirePlatform(afterVersion === undefined || afterVersion <= state.keyset.version, 'trust/rollback');
+            if (afterVersion === undefined || afterVersion === state.keyset.version) {
+                return { latestVersion: state.keyset.version, keyset: envelope };
+            }
+            const row = this.store.db.prepare('SELECT envelope FROM platform_bot_keysets WHERE version=?').get(afterVersion + 1);
+            const next = row ? parseBotSigned(JSON.parse(String(row.envelope))) : null;
+            requirePlatform(next?.purpose === 'bot-keyset' && next.payload.expiresAt > now, 'authority/unavailable');
+            return { latestVersion: state.keyset.version, keyset: next };
+        });
+    }
+    botPolicySigningDeadline() {
+        const { state } = this.getBotTrust();
+        const key = state.keyset.keys.find(candidate => candidate.kid === this.kid && candidate.publicKey === this.publicKey);
+        requirePlatform(key && key.purposes.includes('bot-policy'), 'authority/unavailable');
+        return Math.min(state.keyset.expiresAt, key.expiresAt);
+    }
+    cachedBotDelivery(purpose, stableId) {
+        const row = this.store.db.prepare('SELECT envelope FROM platform_bot_signed_delivery WHERE purpose=? AND object_id=?')
+            .get(purpose, stableId);
+        if (!row)
+            return null;
+        const parsed = parseBotSigned(JSON.parse(String(row.envelope)));
+        requirePlatform(parsed?.purpose === purpose, 'trust/key-conflict');
+        return parsed;
+    }
+    issueBot(purpose, payload, nodeId, stableId) {
+        return this.store.transaction(now => {
+            const { state } = this.getBotTrust();
+            const audience = { kind: 'bot-node', nodeId };
+            if (stableId !== undefined) {
+                const cached = this.store.db.prepare('SELECT envelope FROM platform_bot_signed_delivery WHERE purpose=? AND object_id=?')
+                    .get(purpose, stableId);
+                if (cached) {
+                    const envelope = parseBotSigned(JSON.parse(String(cached.envelope)));
+                    requirePlatform(envelope?.purpose === purpose && botCanonicalJson(envelope.payload) === botCanonicalJson(payload)
+                        && botCanonicalJson(envelope.audience) === botCanonicalJson(audience), 'trust/key-conflict');
+                    return envelope;
+                }
+            }
+            const key = state.keyset.keys.find(candidate => candidate.kid === this.kid && candidate.publicKey === this.publicKey);
+            requirePlatform(key && key.purposes.includes(purpose) && state.keyset.issuedAt <= now, 'authority/unavailable');
+            const unsigned = { schemaVersion: 1, purpose, issuer: this.store.issuer, audience, kid: this.kid, payload };
+            const lifetime = botSignedLifetime({ ...unsigned, signature: '' });
+            requirePlatform(key.notBefore <= lifetime.issuedAt && lifetime.issuedAt <= now && now < lifetime.expiresAt
+                && key.expiresAt >= lifetime.expiresAt && state.keyset.expiresAt >= lifetime.expiresAt, 'authority/unavailable');
+            if (purpose === 'bot-lease') {
+                const safetyEnd = lifetime.expiresAt + PLATFORM_REPLAY_RETENTION_MS;
+                requirePlatform(canIssueBotLease(key, state.keyset, lifetime.issuedAt) && Number.isSafeInteger(safetyEnd)
+                    && key.expiresAt >= safetyEnd && state.keyset.expiresAt >= safetyEnd
+                    && key.purposes.includes('bot-login-revocation'), 'authority/unavailable');
+            }
+            const envelope = this.signedBot(unsigned);
+            const recorded = recordBotSignedLifetime(state, envelope);
+            requirePlatform(recorded, 'trust/key-conflict');
+            this.store.db.prepare('UPDATE platform_bot_trust SET state=? WHERE singleton=1').run(botCanonicalJson(recorded));
+            if (stableId !== undefined) {
+                this.store.db.prepare('INSERT INTO platform_bot_signed_delivery VALUES (?,?,?)')
+                    .run(purpose, stableId, botCanonicalJson(envelope));
+            }
+            return envelope;
+        });
+    }
+    signBotLease(lease) {
+        return this.issueBot('bot-lease', lease, lease.nodeId);
+    }
+    signBotPolicy(snapshot, stableId) {
+        return this.issueBot('bot-policy', snapshot, snapshot.nodeId, stableId);
+    }
+    signBotLoginRevocation(revocation, stableId) {
+        return this.issueBot('bot-login-revocation', revocation, revocation.nodeId, stableId);
     }
 }

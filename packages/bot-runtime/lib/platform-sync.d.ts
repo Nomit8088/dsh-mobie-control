@@ -1,0 +1,85 @@
+import { type BotKeyset, type BotNodeControlPollResponse, type BotNodeRegisterResponse, type BotNodeReportResponse, type BotPushEventRequest, type BotPushEventResponse, type PlatformKeyset, type PlatformTime } from "@dsh-mobile/protocol";
+import { type BotAdmissionController, type Ed25519KeyPair, type PolicyApplyDiff } from "./admission.ts";
+import { type BotRuntimeConfig } from "./config.ts";
+import type { BotLedger } from "./ledger.ts";
+export interface BotPlatformSyncOptions {
+    readonly config: BotRuntimeConfig;
+    readonly nodeKeyPair: Ed25519KeyPair;
+    readonly ledger: BotLedger;
+    readonly admission: BotAdmissionController;
+    readonly runtimeVersion?: string;
+    readonly pollWaitMs?: number;
+    readonly initialRetryMs?: number;
+    readonly maxRetryMs?: number;
+    readonly trustRefreshIntervalMs?: number;
+    /**
+     * Optional HTTP loopback target URL (e.g. `http://127.0.0.1:8444`) used when
+     * communicating with a local Gateway listener behind loopback while preserving
+     * the canonical `Host` header of `config.platformOrigin`.
+     */
+    readonly gatewayLoopbackUrl?: string;
+    readonly getWallClockMs?: () => number;
+    readonly getMonotonicMs?: () => number;
+    readonly onPolicyApplied?: (diff: PolicyApplyDiff) => Promise<void> | void;
+    readonly onLoginRevoked?: (revocation: {
+        readonly loginSessionId: string;
+        readonly accountId: string;
+        readonly operationId: string;
+    }) => Promise<void> | void;
+    readonly onSyncError?: (error: unknown, phase: string) => void;
+}
+export declare class PlatformSyncHttpError extends Error {
+    readonly status: number;
+    readonly code: string;
+    constructor(status: number, code: string, message?: string);
+}
+/**
+ * Gateway control-plane synchronizer for a standalone `bot-runtime` node:
+ * - Bootstraps & rotates `BotKeyset` (`GET /api/v1/trust/bot-keys`) and main
+ *   `PlatformKeyset` (`GET /api/v1/trust/keys`) for signed time (`POST /api/v1/trust/time`).
+ * - Registers node identity (`POST /api/v1/bot-nodes/register`) and reports
+ *   strictly sanitized Bot catalog (`POST /api/v1/bot-nodes/report`).
+ * - Runs persistent long-poll (`GET /api/v1/bot-nodes/control`) and idempotent
+ *   ACK (`POST /api/v1/bot-nodes/control-acks`), always persisting policy /
+ *   revocations and enforcing runtime cuts BEFORE ACKing Gateway.
+ * - Exposes `publishPushEvent` (`POST /api/v1/bot-nodes/push/events`) with the
+ *   same single-use challenge Ed25519 proof authentication.
+ */
+export declare class BotPlatformSync {
+    #private;
+    constructor(options: BotPlatformSyncOptions);
+    get isRunning(): boolean;
+    get nodeApproved(): boolean;
+    private sampleClock;
+    /**
+     * Computes trusted platform time from the current signed anchor and monotonic clock.
+     * Fails closed (`trusted: false`) before bootstrap or on clock rollback.
+     */
+    getTrustedTime(): PlatformTime;
+    private requestJson;
+    /**
+     * Synchronizes both the main `PlatformKeyset` (for `/api/v1/trust/time`) and
+     * the independent `BotKeyset` (`GET /api/v1/trust/bot-keys`).
+     */
+    syncKeysets(signal?: AbortSignal): Promise<{
+        botKeyset: BotKeyset;
+        platformKeyset: PlatformKeyset;
+    }>;
+    /**
+     * Obtains a freshly signed platform timestamp from `POST /api/v1/trust/time`,
+     * verifies it against `PlatformKeyset`, updates the monotonic high-water mark
+     * in `ledger.sqlite`, and returns trusted time.
+     */
+    syncTrustedTime(signal?: AbortSignal): Promise<PlatformTime>;
+    bootstrapTrust(signal?: AbortSignal): Promise<void>;
+    private authenticatedNodeRequest;
+    registerNode(signal?: AbortSignal): Promise<BotNodeRegisterResponse>;
+    reportCatalog(signal?: AbortSignal, force?: boolean): Promise<BotNodeReportResponse | null>;
+    private processDelivery;
+    pollOnce(waitMs?: number, signal?: AbortSignal): Promise<BotNodeControlPollResponse>;
+    publishPushEvent(request: BotPushEventRequest, signal?: AbortSignal): Promise<BotPushEventResponse>;
+    private sleep;
+    start(): void;
+    stop(): Promise<void>;
+    private runLoop;
+}

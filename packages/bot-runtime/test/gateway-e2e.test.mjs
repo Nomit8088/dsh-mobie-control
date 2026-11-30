@@ -1,0 +1,1048 @@
+import assert from "node:assert/strict";
+import { createHash, generateKeyPairSync, randomBytes, sign } from "node:crypto";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { request } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { WebSocket } from "ws";
+import {
+  BOT_CAP_CORE,
+  BOT_CAP_SEARCH,
+  PLATFORM_APP_BOTS_PATH,
+  PLATFORM_APP_BOT_PUSH_PREFERENCES_PATH,
+  PLATFORM_APP_BOT_PUSH_RESOLVE_PATH,
+  PLATFORM_APP_PUSH_CHANNEL_PATH,
+  PLATFORM_APP_PUSH_WEBHOOK_SAVE_PATH,
+  PLATFORM_BOT_CONNECT_PATH,
+  botCanonicalJson,
+  encodeBotFrame,
+  parseBotServerFrame,
+  platformCanonicalJson,
+  platformSigningBytes,
+} from "@dsh-mobile/protocol";
+import {
+  BotAppHandshakeClient,
+  createBotRuntimeServer,
+  generateBotEd25519KeyPair,
+} from "../lib/index.js";
+import { platformId, sha256 } from "../../gateway/lib/platform-common.js";
+import { startPlatform } from "../../gateway/lib/platform-server.js";
+import { PlatformSigning, ed25519Fingerprint } from "../../gateway/lib/platform-signing.js";
+import { PlatformStore } from "../../gateway/lib/platform-store.js";
+import { PlatformAuth } from "../../gateway/lib/platform-auth.js";
+import { backupBotRuntimeDatabases } from "../../../deploy/bot-runtime/backup-sqlite.mjs";
+
+const ORIGIN = "https://gateway-bot-e2e.fixture.example.com";
+const HOST_HEADER = new URL(ORIGIN).host;
+const BASE_EPOCH = Date.now();
+
+const rawPub = key => key.export({ format: "der", type: "spki" }).subarray(-32).toString("base64url");
+const pemPrivate = key => key.privateKey.export({ type: "pkcs8", format: "pem" });
+
+function httpJson(port, method, path, body = undefined, headers = {}) {
+  const payload = body === undefined ? undefined : typeof body === "string" ? body : botCanonicalJson(body);
+  return new Promise((resolve, reject) => {
+    const req = request(
+      {
+        host: "127.0.0.1",
+        port,
+        method,
+        path,
+        headers: {
+          Host: HOST_HEADER,
+          ...(payload === undefined
+            ? {}
+            : {
+                "Content-Type": headers["Content-Type"] ?? "application/json; charset=utf-8",
+                "Content-Length": Buffer.byteLength(payload),
+              }),
+          ...headers,
+        },
+      },
+      res => {
+        const chunks = [];
+        res.on("data", c => chunks.push(c));
+        res.on("end", () => {
+          const text = Buffer.concat(chunks).toString("utf8");
+          let json = null;
+          try {
+            json = text ? JSON.parse(text) : null;
+          } catch {
+            json = null;
+          }
+          resolve({ status: res.statusCode, headers: res.headers, text, json });
+        });
+      },
+    );
+    req.on("error", reject);
+    if (payload !== undefined) req.write(payload);
+    req.end();
+  });
+}
+
+async function appCall(port, method, path, { accessToken, deviceId, deviceKey, publicKey = null, hostId = null, registrationId = null, body = undefined }) {
+  const bodyStr = method === "GET" ? "" : platformCanonicalJson(body ?? {});
+  const bodyDigest = sha256(bodyStr);
+  const authHeaders = accessToken ? { Authorization: `Bearer ${accessToken}` } : {};
+  const chRes = await httpJson(
+    port,
+    "POST",
+    "/api/v1/auth/challenges",
+    { path, bodyDigest, deviceId, publicKey, hostId, registrationId },
+    authHeaders,
+  );
+  if (chRes.status !== 201) return chRes;
+  const challenge = chRes.json;
+  const fp = ed25519Fingerprint(rawPub(deviceKey.publicKey));
+  const unsigned = {
+    schemaVersion: 1,
+    purpose: "app-proof",
+    issuer: deviceId,
+    audience: challenge.audience,
+    kid: fp,
+    payload: { schemaVersion: 1, challenge, keyFingerprint: fp },
+  };
+  const signature = sign(null, platformSigningBytes(unsigned), deviceKey.privateKey).toString("base64url");
+  const proof = { ...unsigned, signature };
+  return httpJson(port, method, path, method === "GET" ? undefined : bodyStr, {
+    ...authHeaders,
+    "X-Platform-Proof": Buffer.from(platformCanonicalJson(proof), "utf8").toString("base64url"),
+    "X-Platform-Identity": Buffer.from(
+      platformCanonicalJson({ deviceId, publicKey, hostId, registrationId }),
+      "utf8",
+    ).toString("base64url"),
+  });
+}
+
+async function loginAdminWeb(port, username, password) {
+  const csrfPre = await httpJson(port, "GET", "/api/v1/auth/web-csrf");
+  assert.equal(csrfPre.status, 200);
+  const preCookie = csrfPre.headers["set-cookie"][0].split(";")[0];
+  const loginRes = await httpJson(
+    port,
+    "POST",
+    "/api/v1/auth/login",
+    { clientType: "web", username, password },
+    { Origin: ORIGIN, Cookie: preCookie, "X-CSRF-Token": csrfPre.json.csrf },
+  );
+  assert.equal(loginRes.status, 200);
+  const sessionCookie = loginRes.headers["set-cookie"][0].split(";")[0];
+  const csrfRes = await httpJson(port, "GET", "/api/v1/auth/web-csrf", undefined, { Cookie: sessionCookie });
+  assert.equal(csrfRes.status, 200);
+  return {
+    cookie: sessionCookie,
+    csrf: csrfRes.json.csrf,
+    accountId: loginRes.json.account.accountId,
+    headers: { Origin: ORIGIN, Cookie: sessionCookie, "X-CSRF-Token": csrfRes.json.csrf },
+  };
+}
+
+async function registerAndApprovePhone(port, adminWeb, username, password) {
+  const deviceKey = generateKeyPairSync("ed25519");
+  const deviceId = `d_${randomBytes(16).toString("hex")}`;
+  const loginRes = await appCall(port, "POST", "/api/v1/auth/login", {
+    deviceId,
+    deviceKey,
+    publicKey: rawPub(deviceKey.publicKey),
+    body: { clientType: "app", username, password },
+  });
+  assert.equal(loginRes.status, 200, JSON.stringify(loginRes.json));
+  const accessToken = loginRes.json.accessToken;
+  const regRes = await appCall(port, "POST", "/api/v1/registrations/phones", {
+    accessToken,
+    deviceId,
+    deviceKey,
+    body: { deviceId, publicKey: rawPub(deviceKey.publicKey) },
+  });
+  assert.equal(regRes.status, 202);
+  const registrationId = regRes.json.registrationId;
+  const appvRes = await httpJson(
+    port,
+    "POST",
+    "/api/v1/admin/control-operations",
+    {
+      operationId: platformId("op_"),
+      type: "registration.approval.set",
+      expectedRevision: 0,
+      payload: { registrationId, approved: true },
+    },
+    adminWeb.headers,
+  );
+  assert.equal(appvRes.status, 200);
+  return {
+    accountId: loginRes.json.principal.account.accountId,
+    loginSessionId: loginRes.json.principal.loginSessionId,
+    deviceId,
+    deviceKey,
+    deviceKeyPair: {
+      publicKeyB64Url: rawPub(deviceKey.publicKey),
+      fingerprint: ed25519Fingerprint(rawPub(deviceKey.publicKey)),
+      privateKey: deviceKey.privateKey,
+      publicKey: deviceKey.publicKey,
+    },
+    accessToken,
+    registrationId,
+  };
+}
+
+function createWsClient(url) {
+  const ws = new WebSocket(url);
+  const queue = [];
+  const waiters = [];
+  let closed = false;
+  let closeInfo = null;
+
+  const pushFrame = frame => {
+    const idx = waiters.findIndex(w => w.predicate(frame));
+    if (idx !== -1) {
+      const [w] = waiters.splice(idx, 1);
+      clearTimeout(w.timer);
+      w.resolve(frame);
+    } else {
+      queue.push(frame);
+    }
+  };
+
+  ws.on("message", raw => {
+    pushFrame(parseBotServerFrame(raw.toString("utf8")));
+  });
+  ws.on("close", (code, reason) => {
+    closed = true;
+    closeInfo = { code, reason: reason.toString("utf8") };
+    for (const w of waiters.splice(0)) {
+      clearTimeout(w.timer);
+      w.reject(new Error(`WS closed (${code}: ${closeInfo.reason}) while waiting; queued=${JSON.stringify(queue)}`));
+    }
+  });
+
+  const openPromise = new Promise((resolve, reject) => {
+    ws.once("open", resolve);
+    ws.once("error", reject);
+  });
+
+  let seq = 0;
+  return {
+    get closed() {
+      return closed;
+    },
+    async waitOpen() {
+      await openPromise;
+    },
+    send(frame) {
+      ws.send(encodeBotFrame(frame));
+    },
+    waitForFrame(predicate, timeoutMs = 8_000) {
+      const idx = queue.findIndex(predicate);
+      if (idx !== -1) return Promise.resolve(queue.splice(idx, 1)[0]);
+      if (closed) return Promise.reject(new Error(`WS already closed (${closeInfo?.code})`));
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          const pos = waiters.findIndex(w => w.resolve === resolve);
+          if (pos !== -1) waiters.splice(pos, 1);
+          reject(new Error(`Timed out waiting for frame; queued=${JSON.stringify(queue.map(f => f.t))}`));
+        }, timeoutMs);
+        waiters.push({ predicate, resolve, reject, timer });
+      });
+    },
+    async rpc(method, args = {}) {
+      const id = `rpc_${++seq}`;
+      this.send({ t: "req", id, method, args });
+      return this.waitForFrame(f => f.t === "res" && f.id === id);
+    },
+    async handshake(appClient) {
+      const offer = appClient.createOffer([BOT_CAP_CORE, BOT_CAP_SEARCH]);
+      this.send(offer);
+      const step1 = await this.waitForFrame(f => f.t === "bot/challenge" || f.t === "bot/rejected");
+      if (step1.t === "bot/rejected") return step1;
+      const resp = appClient.respondToChallenge(step1);
+      assert.equal(resp.ok, true, `App challenge check failed: ${JSON.stringify(resp)}`);
+      this.send(resp.hello);
+      return this.waitForFrame(f => f.t === "bot/accepted" || f.t === "bot/rejected");
+    },
+    async waitClose(timeoutMs = 5_000) {
+      if (closed) return closeInfo;
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("waitClose timed out")), timeoutMs);
+        ws.once("close", (code, reason) => {
+          clearTimeout(timer);
+          resolve({ code, reason: reason.toString("utf8") });
+        });
+      });
+    },
+    close() {
+      if (!closed && ws.readyState === WebSocket.OPEN) ws.close();
+      else if (!closed) ws.terminate();
+    },
+  };
+}
+
+async function waitUntil(predicate, timeoutMs = 6_000, label = "condition") {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    if (await predicate()) return;
+    await delay(25);
+  }
+  throw new Error(`Timed out after ${timeoutMs}ms waiting for ${label}`);
+}
+
+test("Real loopback Gateway <-> bot-runtime E2E: full lifecycle, revocation closure, 2-phone isolation, outage fail-closed/recovery, desensitized push & live WAL backup", async t => {
+  const root = mkdtempSync(join(tmpdir(), "cetus-m3-gateway-bot-e2e-"));
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+
+  const gwDataDir = join(root, "gateway");
+  const dbPath = join(gwDataDir, "platform.sqlite");
+  const witnessPath = join(root, "witness", "witness.sqlite");
+  const botDataDir = join(root, "bot-data");
+
+  // Controlled synchronized virtual clock shared across Gateway & bot-runtime
+  let virtualNow = BASE_EPOCH;
+  let virtualMono = 1_000;
+  const advanceClock = ms => {
+    virtualNow += ms;
+    virtualMono += ms;
+  };
+  const gwClock = { wall: () => virtualNow, monotonic: () => virtualMono };
+
+  // 1. Bootstrap Gateway authority (main keyset + Bot keyset + admin + Alice)
+  const gwSigningKey = generateKeyPairSync("ed25519");
+  let platformIdStr;
+  let adminToken;
+  {
+    const store = new PlatformStore({ dbPath, witnessPath, origin: ORIGIN, initialize: true, clock: gwClock });
+    platformIdStr = store.issuer;
+    const signing = new PlatformSigning(store, pemPrivate(gwSigningKey));
+    signing.initialize();
+    signing.initializeBotKeyset({ recordAudit: false });
+    const auth = new PlatformAuth(store);
+    const boot = auth.bootstrap("admin", "Admin");
+    adminToken = boot.token;
+    store.close();
+  }
+
+  const sentFcm = [];
+  const mockFcm = {
+    name: "fcm",
+    async prepare() {
+      return {
+        async send(msg) {
+          sentFcm.push(msg);
+          return { status: "accepted" };
+        },
+      };
+    },
+  };
+  const sentWebhooks = [];
+  const mockWebhookTransport = {
+    async send(req) {
+      sentWebhooks.push(req);
+      return { status: 200, body: '{"ok":true}', errorCode: null };
+    },
+  };
+
+  let gateway = await startPlatform({
+    dbPath,
+    witnessPath,
+    origin: ORIGIN,
+    signingKey: pemPrivate(gwSigningKey),
+    port: 0,
+    clock: gwClock,
+    pushProvider: mockFcm,
+    webhookPush: {
+      enabled: true,
+      transport: mockWebhookTransport,
+      resolveUrl: async () => ["93.184.216.34"],
+    },
+  });
+  const gatewayPort = gateway.port;
+  t.after(async () => {
+    if (gateway) await gateway.close();
+  });
+
+  // Activate admin & create Alice
+  {
+    const csrfPre = await httpJson(gatewayPort, "GET", "/api/v1/auth/web-csrf");
+    const preCookie = csrfPre.headers["set-cookie"][0].split(";")[0];
+    const actRes = await httpJson(
+      gatewayPort,
+      "POST",
+      "/api/v1/auth/activate",
+      { token: adminToken, password: "AdminPassword123!" },
+      { Origin: ORIGIN, Cookie: preCookie, "X-CSRF-Token": csrfPre.json.csrf },
+    );
+    assert.equal(actRes.status, 200);
+  }
+  const adminWeb = await loginAdminWeb(gatewayPort, "admin", "AdminPassword123!");
+
+  let aliceAccountId;
+  {
+    const createRes = await httpJson(
+      gatewayPort,
+      "POST",
+      "/api/v1/admin/users",
+      { operationId: platformId("op_"), username: "alice", displayName: "Alice", role: "user" },
+      adminWeb.headers,
+    );
+    assert.equal(createRes.status, 201);
+    aliceAccountId = createRes.json.account.accountId;
+    const csrfPre = await httpJson(gatewayPort, "GET", "/api/v1/auth/web-csrf");
+    const preCookie = csrfPre.headers["set-cookie"][0].split(";")[0];
+    const actRes = await httpJson(
+      gatewayPort,
+      "POST",
+      "/api/v1/auth/activate",
+      { token: createRes.json.token, password: "AlicePassword123!" },
+      { Origin: ORIGIN, Cookie: preCookie, "X-CSRF-Token": csrfPre.json.csrf },
+    );
+    assert.equal(actRes.status, 200);
+  }
+
+  const phone1 = await registerAndApprovePhone(gatewayPort, adminWeb, "alice", "AlicePassword123!");
+  const phone2 = await registerAndApprovePhone(gatewayPort, adminWeb, "alice", "AlicePassword123!");
+
+  // 2. Start real bot-runtime with BotPlatformSync + BotNotificationPublisher + BrowserManager stub + scripted model
+  const nodeKeyPair = generateBotEd25519KeyPair();
+  const nodeId = `bn_${"a".repeat(32)}`;
+
+  // Lightweight browser context tracker (verifies closeUserContext on revocation without leaking Chromium)
+  const activeBrowserContexts = new Set();
+  const closedBrowserContexts = [];
+  const browserManagerStub = {
+    config: { enabled: false },
+    listActiveContextUsers() {
+      return [...activeBrowserContexts].map(key => {
+        const [botId, accountId] = key.split("\0");
+        return { botId, accountId };
+      });
+    },
+    async closeUserContext(botId, accountId) {
+      const key = `${botId}\0${accountId}`;
+      if (activeBrowserContexts.delete(key)) {
+        closedBrowserContexts.push({ botId, accountId });
+        return true;
+      }
+      return false;
+    },
+    async closeAll() {
+      activeBrowserContexts.clear();
+    },
+  };
+
+  let streamMode = "fast";
+  let slowStreamAborted = false;
+  let slowStreamStartedResolve = null;
+  let confirmToolTriggered = false;
+  const scheduleFinishes = [];
+  const schedulePrepareDecisions = [];
+
+  const mockModel = {
+    specificationVersion: "v2",
+    provider: "m3-e2e-mock",
+    modelId: "m3-e2e",
+    supportedUrls: {},
+    async doStream(options) {
+      const stream = new ReadableStream({
+        async start(controller) {
+          if (streamMode === "slow") {
+            controller.enqueue({ type: "text-start", id: "t1" });
+            controller.enqueue({ type: "text-delta", id: "t1", delta: "Starting slow stream..." });
+            slowStreamStartedResolve?.();
+            await new Promise((resolve, reject) => {
+              const onAbort = () => {
+                slowStreamAborted = true;
+                reject(new Error("aborted"));
+              };
+              if (options.abortSignal?.aborted) {
+                onAbort();
+                return;
+              }
+              options.abortSignal?.addEventListener("abort", onAbort, { once: true });
+            }).catch(() => {});
+            controller.close();
+            return;
+          }
+          if (streamMode === "confirm-tool" && !confirmToolTriggered) {
+            confirmToolTriggered = true;
+            controller.enqueue({
+              type: "tool-call",
+              toolCallId: "tc_sched_1",
+              toolName: "bot_schedule_create",
+              input: JSON.stringify({
+                name: "Secret Cron",
+                prompt: "SECRET_CRON_PROMPT_DO_NOT_LEAK",
+                cron: "0 * * * *",
+              }),
+            });
+            controller.enqueue({
+              type: "finish",
+              finishReason: "tool-calls",
+              usage: { inputTokens: 4, outputTokens: 4, totalTokens: 8 },
+            });
+            controller.close();
+            return;
+          }
+          controller.enqueue({ type: "text-start", id: "t1" });
+          controller.enqueue({ type: "text-delta", id: "t1", delta: "SUPER_SECRET_REPLY_ABC" });
+          controller.enqueue({ type: "text-end", id: "t1" });
+          controller.enqueue({
+            type: "finish",
+            finishReason: "stop",
+            usage: { inputTokens: 5, outputTokens: 7, totalTokens: 12 },
+          });
+          controller.close();
+        },
+      });
+      return { stream };
+    },
+    async doGenerate() {
+      return {
+        content: [{ type: "text", text: "SCHEDULED_SECRET_RUN_OUTPUT" }],
+        finishReason: "stop",
+        usage: { inputTokens: 3, outputTokens: 3, totalTokens: 6 },
+        warnings: [],
+      };
+    },
+  };
+
+  const runtime = createBotRuntimeServer({
+    config: {
+      nodeId,
+      nodeDisplayName: "M3 E2E Bot Node",
+      platformId: platformIdStr,
+      platformOrigin: ORIGIN,
+      dataDir: botDataDir,
+      listenHost: "127.0.0.1",
+      listenPort: 0,
+      transport: "public-wss",
+      publicEndpoint: "wss://m3-bots.example.com/bot/v1",
+      tlsSpkiSha256B64: null,
+      providers: {
+        openai: { providerId: "openai", apiKey: "sk-local-only-secret-never-upload" },
+      },
+      bots: [
+        {
+          botId: "researcher",
+          displayName: "Research Bot",
+          description: "M3 E2E Research Assistant",
+          definitionRevision: 1,
+          systemPrompt: "LOCAL_ONLY_SYSTEM_PROMPT_SECRET",
+          defaultModel: "openai/gpt-4o-mini",
+          allowedModels: ["openai/gpt-4o-mini"],
+          capabilityPacks: ["core", "search"],
+        },
+      ],
+    },
+    nodeKeyPair,
+    modelResolver: () => mockModel,
+    browserManager: browserManagerStub,
+    schedulerTickIntervalMs: 120,
+    accessCheckIntervalMs: 150,
+    idleTimeoutMs: 48 * 60 * 60_000,
+    platformSync: {
+      enabled: true,
+      autoStart: true,
+      pollWaitMs: 500,
+      initialRetryMs: 100,
+      maxRetryMs: 400,
+      trustRefreshIntervalMs: 60_000,
+      gatewayLoopbackUrl: `http://127.0.0.1:${gatewayPort}`,
+      getWallClockMs: () => virtualNow,
+      getMonotonicMs: () => virtualMono,
+      notificationRetryDelayMs: 50,
+    },
+    onSchedulePrepareDecision: evt => schedulePrepareDecisions.push(evt),
+    onScheduleFinish: evt => scheduleFinishes.push(evt),
+  });
+  const listening = await runtime.start();
+  t.after(async () => {
+    await runtime.stop();
+  });
+
+  // -------------------------------------------------------------------------
+  // Scenario 1: Auto-register -> Admin approve -> Auto-report -> Grant Alice -> Connect & Chat
+  // -------------------------------------------------------------------------
+  await waitUntil(async () => {
+    const res = await httpJson(gatewayPort, "GET", "/api/v1/admin/bot-nodes", undefined, { Cookie: adminWeb.cookie });
+    return res.status === 200 && res.json.some(n => n.nodeId === nodeId && n.approval === "pending");
+  }, 6_000, "node registration");
+
+  const approveNodeRes = await httpJson(
+    gatewayPort,
+    "POST",
+    "/api/v1/admin/bot-operations",
+    {
+      type: "bot.node.approval.set",
+      operationId: platformId("op_"),
+      nodeId,
+      approved: true,
+      expectedRevision: 0,
+    },
+    adminWeb.headers,
+  );
+  assert.equal(approveNodeRes.status, 202);
+
+  // Wait until bot-runtime automatically receives approval and reports its sanitized catalog
+  await waitUntil(async () => {
+    const res = await httpJson(gatewayPort, "GET", "/api/v1/admin/bot-nodes", undefined, { Cookie: adminWeb.cookie });
+    const node = res.json.find(n => n.nodeId === nodeId);
+    return node && node.approval === "approved" && node.bots.some(b => b.botId === "researcher");
+  }, 6_000, "sanitized catalog report");
+
+  // Grant Alice access to researcher
+  const grantAliceRes = await httpJson(
+    gatewayPort,
+    "POST",
+    "/api/v1/admin/bot-operations",
+    {
+      type: "bot.grant.set",
+      operationId: platformId("op_"),
+      nodeId,
+      botId: "researcher",
+      accountId: aliceAccountId,
+      status: "enabled",
+      role: "user",
+    },
+    adminWeb.headers,
+  );
+  assert.equal(grantAliceRes.status, 202);
+  assert.equal(grantAliceRes.json.isFirstGrantForAccount, true);
+
+  // Wait until bot-runtime long-polls, persists, and ACKs the policy containing Alice's grant
+  await waitUntil(async () => {
+    const res = await httpJson(gatewayPort, "GET", "/api/v1/admin/bot-nodes", undefined, { Cookie: adminWeb.cookie });
+    const node = res.json.find(n => n.nodeId === nodeId);
+    const bot = node?.bots.find(b => b.botId === "researcher");
+    return bot?.grants.some(g => g.accountId === aliceAccountId && g.applied === true);
+  }, 6_000, "policy grant sync & ACK");
+
+  // Alice's App discovers researcher online & connects via /api/v1/bot-connect
+  const appBots = await appCall(gatewayPort, "GET", PLATFORM_APP_BOTS_PATH, {
+    accessToken: phone1.accessToken,
+    deviceId: phone1.deviceId,
+    deviceKey: phone1.deviceKey,
+  });
+  assert.equal(appBots.status, 200);
+  assert.equal(appBots.json.bots.length, 1);
+  assert.equal(appBots.json.bots[0].presence, "online");
+
+  const connectPhone = async phone => {
+    const connRes = await appCall(gatewayPort, "POST", PLATFORM_BOT_CONNECT_PATH, {
+      accessToken: phone.accessToken,
+      deviceId: phone.deviceId,
+      deviceKey: phone.deviceKey,
+      registrationId: phone.registrationId,
+      body: { nodeId, botId: "researcher", registrationId: phone.registrationId },
+    });
+    assert.equal(connRes.status, 200, JSON.stringify(connRes.json));
+    const appClient = new BotAppHandshakeClient({
+      binding: connRes.json.binding,
+      lease: connRes.json.lease,
+      deviceKeyPair: phone.deviceKeyPair,
+      time: () => ({ now: virtualNow, lastTrustedNow: virtualNow, trusted: true }),
+    });
+    const ws = createWsClient(listening.url);
+    await ws.waitOpen();
+    const accepted = await ws.handshake(appClient);
+    assert.equal(accepted.t, "bot/accepted", JSON.stringify(accepted));
+    return { ws, accepted, connect: connRes.json };
+  };
+
+  // Configure Alice's FCM channel + Bot push prefs + Generic Webhook BEFORE chat turns
+  assert.equal(
+    (
+      await appCall(gatewayPort, "POST", PLATFORM_APP_PUSH_CHANNEL_PATH, {
+        accessToken: phone1.accessToken,
+        deviceId: phone1.deviceId,
+        deviceKey: phone1.deviceKey,
+        registrationId: phone1.registrationId,
+        body: {
+          schemaVersion: 1,
+          requestId: `req_chan_${randomBytes(8).toString("hex")}`,
+          registrationId: phone1.registrationId,
+          channelGeneration: 1,
+          action: "bind",
+          provider: "fcm",
+          token: "fcm-token-alice-p1",
+        },
+      })
+    ).status,
+    200,
+  );
+  assert.equal(
+    (
+      await appCall(gatewayPort, "POST", PLATFORM_APP_BOT_PUSH_PREFERENCES_PATH, {
+        accessToken: phone1.accessToken,
+        deviceId: phone1.deviceId,
+        deviceKey: phone1.deviceKey,
+        registrationId: phone1.registrationId,
+        body: {
+          schemaVersion: 1,
+          requestId: `req_pref_${randomBytes(8).toString("hex")}`,
+          registrationId: phone1.registrationId,
+          channelGeneration: 1,
+          nodeId,
+          botId: "researcher",
+          revision: 1,
+          kinds: ["bot/turn-ended", "bot/confirm-request", "bot/schedule-fired"],
+        },
+      })
+    ).status,
+    200,
+  );
+  assert.equal(
+    (
+      await appCall(gatewayPort, "POST", PLATFORM_APP_PUSH_WEBHOOK_SAVE_PATH, {
+        accessToken: phone1.accessToken,
+        deviceId: phone1.deviceId,
+        deviceKey: phone1.deviceKey,
+        body: {
+          schemaVersion: 1,
+          webhookId: null,
+          name: "E2E Webhook",
+          channel: "generic",
+          url: "https://hooks.example.com/e2e-bot",
+          secret: "e2e-secret",
+          clearSecret: false,
+          enabled: true,
+          hostIds: [],
+          kinds: ["approval/request", "session/turn-ended"],
+          whenOfflineOnly: false,
+          cooldownSeconds: 0,
+        },
+      })
+    ).status,
+    200,
+  );
+
+  // Handshake & send a real turn (also verifies desensitized push wiring)
+  const conn1 = await connectPhone(phone1);
+  const turn1Res = await conn1.ws.rpc("bot/turn/send", {
+    requestId: "req_turn_1",
+    text: "SUPER_SECRET_USER_MESSAGE_XYZ",
+  });
+  assert.equal(turn1Res.ok, true);
+  const term1 = await conn1.ws.waitForFrame(f => f.t === "bot/turn/terminal");
+  assert.equal(term1.status, "completed");
+
+  // Trigger a confirmation card turn (`bot/confirm-request`) and decline it
+  streamMode = "confirm-tool";
+  const turnConfirmRes = await conn1.ws.rpc("bot/turn/send", {
+    requestId: "req_turn_confirm",
+    text: "Schedule something sensitive",
+  });
+  assert.equal(turnConfirmRes.ok, true);
+  const confirmFrame = await conn1.ws.waitForFrame(f => f.t === "bot/confirm/request");
+  assert.ok(confirmFrame.confirmation.confirmId);
+  await runtime.notifications.flush();
+  await waitUntil(() => sentFcm.length >= 2 && sentWebhooks.length >= 2, 5_000, "turn-ended + confirm-request push");
+
+  // Verify App resolves BOTH bpd_ push deliveries cleanly BEFORE confirmation closes
+  const resolvedList = [];
+  for (const fcm of sentFcm) {
+    const res = await appCall(gatewayPort, "POST", PLATFORM_APP_BOT_PUSH_RESOLVE_PATH, {
+      accessToken: phone1.accessToken,
+      deviceId: phone1.deviceId,
+      deviceKey: phone1.deviceKey,
+      registrationId: phone1.registrationId,
+      body: { schemaVersion: 1, registrationId: phone1.registrationId, deliveryId: fcm.data.deliveryId },
+    });
+    assert.equal(res.status, 200, JSON.stringify(res.json));
+    assert.equal(res.json.targetKind, "bot");
+    assert.equal(res.json.botId, "researcher");
+    resolvedList.push({ deliveryId: fcm.data.deliveryId, ...res.json });
+  }
+  const confirmDelivery = resolvedList.find(r => r.kind === "bot/confirm-request");
+  assert.ok(confirmDelivery && confirmDelivery.confirmId === confirmFrame.confirmation.confirmId);
+
+  const declineRes = await conn1.ws.rpc("bot/confirm/respond", {
+    confirmId: confirmFrame.confirmation.confirmId,
+    turnId: confirmFrame.turnId,
+    toolCallId: confirmFrame.confirmation.toolCallId,
+    argsDigest: confirmFrame.confirmation.argsDigest,
+    decision: { approved: false },
+  });
+  assert.equal(declineRes.ok, true);
+  await conn1.ws.waitForFrame(f => f.t === "bot/turn/terminal");
+  await runtime.notifications.flush();
+  streamMode = "fast";
+
+  // Once confirmation closes, its pending push delivery is revoked (resolve returns 404)
+  const revokedConfirmResolve = await appCall(gatewayPort, "POST", PLATFORM_APP_BOT_PUSH_RESOLVE_PATH, {
+    accessToken: phone1.accessToken,
+    deviceId: phone1.deviceId,
+    deviceKey: phone1.deviceKey,
+    registrationId: phone1.registrationId,
+    body: { schemaVersion: 1, registrationId: phone1.registrationId, deliveryId: confirmDelivery.deliveryId },
+  });
+  assert.equal(revokedConfirmResolve.status, 404);
+
+  // Verify ZERO content leakage across FCM, Webhook, and Gateway SQLite!
+  const allFcmStr = JSON.stringify(sentFcm);
+  const allWebhookStr = JSON.stringify(sentWebhooks);
+  const gwDbBytes = readFileSync(dbPath).toString("utf8");
+  for (const secret of [
+    "LOCAL_ONLY_SYSTEM_PROMPT_SECRET",
+    "sk-local-only-secret-never-upload",
+    "SUPER_SECRET_USER_MESSAGE_XYZ",
+    "SUPER_SECRET_REPLY_ABC",
+    "SECRET_CRON_PROMPT_DO_NOT_LEAK",
+  ]) {
+    assert.equal(allFcmStr.includes(secret), false, `FCM leaked secret: ${secret}`);
+    assert.equal(allWebhookStr.includes(secret), false, `Webhook leaked secret: ${secret}`);
+    assert.equal(gwDbBytes.includes(secret), false, `Gateway SQLite leaked secret: ${secret}`);
+  }
+
+  // -------------------------------------------------------------------------
+  // Scenario 2: Revocation SLA closure (in-flight stream + browser context + active schedule)
+  // -------------------------------------------------------------------------
+  const schedCreateRes = await conn1.ws.rpc("bot/schedule/create", {
+    name: "Alice Hourly",
+    prompt: "Check status",
+    cron: "0 * * * *",
+  });
+  assert.equal(schedCreateRes.ok, true);
+  const aliceScheduleId = schedCreateRes.value.schedule.scheduleId;
+
+  // Mark an active browser context for Alice
+  activeBrowserContexts.add(`researcher\0${aliceAccountId}`);
+
+  // Start slow streaming turn
+  streamMode = "slow";
+  slowStreamAborted = false;
+  const slowStarted = new Promise(r => {
+    slowStreamStartedResolve = r;
+  });
+  const slowTurnRes = await conn1.ws.rpc("bot/turn/send", {
+    requestId: "req_slow_revoke",
+    text: "Run long job",
+  });
+  assert.equal(slowTurnRes.ok, true);
+  await slowStarted;
+
+  // Revoke Alice's BotGrant on Gateway!
+  const revokeStart = Date.now();
+  const revokeOp = await httpJson(
+    gatewayPort,
+    "POST",
+    "/api/v1/admin/bot-operations",
+    {
+      type: "bot.grant.set",
+      operationId: platformId("op_"),
+      nodeId,
+      botId: "researcher",
+      accountId: aliceAccountId,
+      status: "revoked",
+    },
+    adminWeb.headers,
+  );
+  assert.equal(revokeOp.status, 202);
+
+  // Assert full revocation closure: WS receives bot/access/revoked, stream aborts, browser closes, schedule pauses!
+  const revokedFrame = await conn1.ws.waitForFrame(f => f.t === "bot/access/revoked", 5_000);
+  assert.equal(revokedFrame.reason, "grant_revoked");
+  await conn1.ws.waitClose(5_000);
+  await waitUntil(() => slowStreamAborted, 5_000, "in-flight stream abort");
+  assert.equal(activeBrowserContexts.size, 0, "Alice's browser context must be closed on grant revoke");
+  assert.ok(closedBrowserContexts.some(c => c.botId === "researcher" && c.accountId === aliceAccountId));
+  const schedOwnerAfterRevoke = runtime.ledger.getScheduleOwner(aliceScheduleId);
+  assert.ok(
+    schedOwnerAfterRevoke.status === "paused" || schedOwnerAfterRevoke.status === "revoked",
+    `expected schedule paused/revoked, got ${schedOwnerAfterRevoke.status}`,
+  );
+  assert.ok(Date.now() - revokeStart < 5_000, "Revocation SLA must close promptly");
+  streamMode = "fast";
+
+  // -------------------------------------------------------------------------
+  // Scenario 3: 2-Phone Granular Isolation (ADR-2)
+  // -------------------------------------------------------------------------
+  // Re-enable Alice's BotGrant
+  assert.equal(
+    (
+      await httpJson(
+        gatewayPort,
+        "POST",
+        "/api/v1/admin/bot-operations",
+        {
+          type: "bot.grant.set",
+          operationId: platformId("op_"),
+          nodeId,
+          botId: "researcher",
+          accountId: aliceAccountId,
+          status: "enabled",
+          role: "user",
+        },
+        adminWeb.headers,
+      )
+    ).status,
+    202,
+  );
+  await waitUntil(async () => {
+    const res = await httpJson(gatewayPort, "GET", "/api/v1/admin/bot-nodes", undefined, { Cookie: adminWeb.cookie });
+    const bot = res.json.find(n => n.nodeId === nodeId)?.bots.find(b => b.botId === "researcher");
+    return bot?.grants.some(g => g.accountId === aliceAccountId && g.applied === true);
+  }, 6_000, "re-enabled grant sync");
+
+  // Connect BOTH phone1 and phone2 simultaneously
+  const p1Conn = await connectPhone(phone1);
+  const p2Conn = await connectPhone(phone2);
+
+  // Create a one-shot schedule that will fire right after phone1 is disabled!
+  const oneShotFireAt = Date.now() + 900;
+  const oneShotRes = await p2Conn.ws.rpc("bot/schedule/create", {
+    name: "Survives Single Phone Disable",
+    prompt: "Run account-level task",
+    runAt: oneShotFireAt,
+  });
+  assert.equal(oneShotRes.ok, true);
+  const survivingScheduleId = oneShotRes.value.schedule.scheduleId;
+
+  // Disable ONLY phone1 on Gateway!
+  const disableP1Res = await httpJson(
+    gatewayPort,
+    "POST",
+    "/api/v1/admin/control-operations",
+    {
+      operationId: platformId("op_"),
+      type: "registration.status.set",
+      expectedRevision: 1,
+      payload: { registrationId: phone1.registrationId, status: "disabled" },
+    },
+    adminWeb.headers,
+  );
+  assert.equal(disableP1Res.status, 200);
+
+  // phone1 MUST be kicked with registration_revoked; phone2 MUST stay connected and chat!
+  const p1Revoked = await p1Conn.ws.waitForFrame(f => f.t === "bot/access/revoked", 5_000);
+  assert.equal(p1Revoked.reason, "registration_revoked");
+  await p1Conn.ws.waitClose(5_000);
+
+  assert.equal(p2Conn.ws.closed, false, "Phone 2 must remain connected when only Phone 1 is disabled");
+  const p2Turn = await p2Conn.ws.rpc("bot/turn/send", {
+    requestId: "req_phone2_ok",
+    text: "Hello from Phone 2",
+  });
+  assert.equal(p2Turn.ok, true);
+  const p2Term = await p2Conn.ws.waitForFrame(f => f.t === "bot/turn/terminal");
+  assert.equal(p2Term.status, "completed");
+
+  // Account-level schedule MUST still fire even though phone1 was disabled!
+  await waitUntil(
+    () =>
+      schedulePrepareDecisions.some(d => d.scheduleId === survivingScheduleId && d.allowed === true) &&
+      scheduleFinishes.some(e => e.scheduleId === survivingScheduleId && e.outcome !== "skipped"),
+    6_000,
+    "account-level schedule firing after single-phone disable",
+  );
+  await runtime.notifications.flush();
+  await waitUntil(
+    () => sentWebhooks.some(req => JSON.parse(req.body).event === "bot/schedule-fired"),
+    5_000,
+    "bot/schedule-fired webhook notification",
+  );
+
+  // -------------------------------------------------------------------------
+  // Scenario 4: Live Online WAL Backup while runtime is running & actively writing
+  // -------------------------------------------------------------------------
+  const backupOutDir = join(root, "backups", "snap-1");
+  runtime.ledger.appendAudit({
+    at: virtualNow,
+    event: "backup.marker",
+    nodeId,
+    accountId: aliceAccountId,
+    subject: "live-wal-check",
+    outcome: "ok",
+  });
+  const backupResult = await backupBotRuntimeDatabases({
+    dataDir: botDataDir,
+    outputDir: backupOutDir,
+    now: virtualNow,
+  });
+  assert.equal(existsSync(backupResult.manifestPath), true);
+  assert.equal(backupResult.manifest.databases.length, 2);
+  for (const entry of backupResult.manifest.databases) {
+    assert.equal(entry.integrityCheck, "ok");
+    const actualHash = createHash("sha256").update(readFileSync(join(backupOutDir, entry.file))).digest("hex");
+    assert.equal(actualHash, entry.sha256);
+  }
+  const verifyLedgerSnap = new DatabaseSync(join(backupOutDir, "ledger.sqlite"), { readOnly: true });
+  try {
+    const marker = verifyLedgerSnap
+      .prepare("SELECT subject FROM audit_log WHERE event = 'backup.marker'")
+      .get();
+    assert.equal(marker?.subject, "live-wal-check");
+  } finally {
+    verifyLedgerSnap.close();
+  }
+
+  // -------------------------------------------------------------------------
+  // Scenario 5: Gateway Outage Fail-Closed & Automatic Recovery
+  // -------------------------------------------------------------------------
+  await gateway.close();
+  gateway = null;
+
+  // Advance clock past policy TTL (24h + 1m) while Gateway is unreachable
+  advanceClock(24 * 60 * 60_000 + 60_000);
+
+  // Active WS (phone2) must be kicked with policy_expired
+  const p2Expired = await p2Conn.ws.waitForFrame(f => f.t === "bot/access/revoked", 5_000);
+  assert.equal(p2Expired.reason, "policy_expired");
+  await p2Conn.ws.waitClose(5_000);
+
+  // New connection during outage must fail closed with authority/unavailable
+  {
+    const staleClient = new BotAppHandshakeClient({
+      binding: p2Conn.connect.binding,
+      lease: p2Conn.connect.lease,
+      deviceKeyPair: phone2.deviceKeyPair,
+      time: () => ({ now: virtualNow, lastTrustedNow: virtualNow, trusted: true }),
+    });
+    const wsOutage = createWsClient(listening.url);
+    await wsOutage.waitOpen();
+    const res = await wsOutage.handshake(staleClient);
+    assert.equal(res.t, "bot/rejected");
+    assert.ok(res.code === "authority/unavailable" || res.code === "auth/expired", `unexpected outage reject: ${res.code}`);
+    wsOutage.close();
+  }
+
+  // Schedule access must fail closed during outage
+  assert.equal(runtime.admission.checkScheduleAccess("researcher", aliceAccountId).allowed, false);
+
+  // Restart Gateway on the SAME loopback port -> bot-runtime auto-recovers time & renewed policy!
+  gateway = await startPlatform({
+    dbPath,
+    witnessPath,
+    origin: ORIGIN,
+    signingKey: pemPrivate(gwSigningKey),
+    port: gatewayPort,
+    clock: gwClock,
+    pushProvider: mockFcm,
+    webhookPush: {
+      enabled: true,
+      transport: mockWebhookTransport,
+      resolveUrl: async () => ["93.184.216.34"],
+    },
+  });
+
+  await waitUntil(() => runtime.admission.isPolicyFresh(), 8_000, "bot-runtime automatic policy recovery after Gateway restart");
+
+  // Re-login phone2 (since 17m passed > 15m access token TTL) & reconnect cleanly!
+  const p2Relogin = await appCall(gatewayPort, "POST", "/api/v1/auth/login", {
+    deviceId: phone2.deviceId,
+    deviceKey: phone2.deviceKey,
+    publicKey: rawPub(phone2.deviceKey.publicKey),
+    body: { clientType: "app", username: "alice", password: "AlicePassword123!" },
+  });
+  assert.equal(p2Relogin.status, 200);
+  const phone2Fresh = { ...phone2, accessToken: p2Relogin.json.accessToken };
+  const p2Recovered = await connectPhone(phone2Fresh);
+  const p2RecoveredTurn = await p2Recovered.ws.rpc("bot/turn/send", {
+    requestId: "req_recovered_ok",
+    text: "Back online after Gateway outage!",
+  });
+  assert.equal(p2RecoveredTurn.ok, true);
+  const p2RecoveredTerm = await p2Recovered.ws.waitForFrame(f => f.t === "bot/turn/terminal");
+  assert.equal(p2RecoveredTerm.status, "completed");
+  p2Recovered.ws.close();
+});

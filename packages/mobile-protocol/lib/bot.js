@@ -10,7 +10,7 @@
  */
 import { b64urlDecode, base64Decode, utf8 } from "./util.js";
 import { isTailnetHost } from "./tailnet.js";
-import { PLATFORM_CHALLENGE_LIFETIME_MS, PLATFORM_CLOCK_TOLERANCE_MS, PLATFORM_KEYSET_LIFETIME_MS, PLATFORM_MAX_LIFETIME_MS, PLATFORM_MAX_REVOCATIONS, PLATFORM_REPLAY_RETENTION_MS, isPlatformBase64url, isPublicPlatformOrigin, platformExact, platformInteger, } from "./platform.js";
+import { PLATFORM_CHALLENGE_LIFETIME_MS, PLATFORM_CLOCK_TOLERANCE_MS, PLATFORM_KEY_PREPUBLISH_MS, PLATFORM_KEYSET_LIFETIME_MS, PLATFORM_MAX_LIFETIME_MS, PLATFORM_MAX_REVOCATIONS, PLATFORM_REPLAY_RETENTION_MS, isPlatformBase64url, isPublicPlatformOrigin, platformExact, platformInteger, } from "./platform.js";
 import { platformDataSnapshot, platformParseData } from "./platform-data.js";
 import { checkPlatformTime, checkPlatformWindow, platformCanonicalJson, } from "./platform-sign.js";
 // ---------------------------------------------------------------------------
@@ -88,6 +88,7 @@ export const BOT_ERROR_DEFINITIONS = {
     "auth/time-untrusted": { retryable: true, message: "trusted authority clock unavailable" },
     "permission/denied": { retryable: false, message: "bot authorization denied or revoked" },
     "authority/unavailable": { retryable: true, message: "fresh signed node policy unavailable" },
+    "bot/keyset-upgrade-required": { retryable: true, message: "gateway bot keyset has not been initialized yet" },
     "turn/busy": { retryable: true, message: "another turn is already active for this bot and user" },
     "turn/not-found": { retryable: false, message: "turn not found" },
     "turn/request-id-conflict": { retryable: false, message: "requestId already bound to different request content" },
@@ -1667,3 +1668,632 @@ export function parseBotServerFrame(rawText, maxBytes = BOT_DEFAULT_LIMITS.maxFr
     }
 }
 export { PLATFORM_CHALLENGE_LIFETIME_MS, PLATFORM_CLOCK_TOLERANCE_MS, PLATFORM_MAX_LIFETIME_MS };
+// ---------------------------------------------------------------------------
+// M3 Gateway HTTP Control-Plane, Trust Rotation, App Directory & Bot Push Contracts
+// ---------------------------------------------------------------------------
+export const PLATFORM_BOT_TRUST_KEYS_PATH = "/api/v1/trust/bot-keys";
+export const PLATFORM_BOT_NODE_CHALLENGES_PATH = "/api/v1/bot-nodes/challenges";
+export const PLATFORM_BOT_NODE_REGISTER_PATH = "/api/v1/bot-nodes/register";
+export const PLATFORM_BOT_NODE_REPORT_PATH = "/api/v1/bot-nodes/report";
+export const PLATFORM_BOT_NODE_CONTROL_PATH = "/api/v1/bot-nodes/control";
+export const PLATFORM_BOT_NODE_CONTROL_ACKS_PATH = "/api/v1/bot-nodes/control-acks";
+export const PLATFORM_BOT_NODE_PUSH_EVENTS_PATH = "/api/v1/bot-nodes/push/events";
+export const PLATFORM_APP_BOTS_PATH = "/api/v1/app/bots";
+export const PLATFORM_BOT_CONNECT_PATH = "/api/v1/bot-connect";
+export const PLATFORM_APP_BOT_PUSH_PREFERENCES_PATH = "/api/v1/app/bot-push/preferences";
+export const PLATFORM_APP_BOT_PUSH_STATUS_PATH = "/api/v1/app/bot-push/status";
+export const PLATFORM_APP_BOT_PUSH_RESOLVE_PATH = "/api/v1/app/bot-push/resolve";
+export const BOT_KEYSET_UPGRADE_REQUIRED_CODE = "bot/keyset-upgrade-required";
+export const BOT_MIN_APP_VERSION = "0.7.0";
+export const BOT_NODE_PRESENCE_MS = 60_000;
+export const BOT_CONTROL_MAX_WAIT_MS = 25_000;
+export const BOT_PUSH_EVENT_LIFETIME_MS = 600_000;
+export const BOT_NODE_PROOF_HEADER = "x-bot-node-proof";
+export const BOT_NODE_IDENTITY_HEADER = "x-bot-node-identity";
+export const BOT_NODE_POLL_HEADER = "x-bot-node-poll";
+export function parseBotTrustState(value) {
+    return platformParseData(value, v => {
+        if (!platformExact(v, {
+            keyset: k => checkBotKeyset(k),
+            keyHistory: h => Array.isArray(h) && h.length > 0 && h.length <= 10_000,
+        })) {
+            return false;
+        }
+        const state = v;
+        const seen = new Set();
+        for (const entry of state.keyHistory) {
+            if (!platformExact(entry, {
+                kid: shortText,
+                publicKey: x => isPlatformBase64url(x, 32),
+                purposes: checkArray(oneOf(BOT_PURPOSES), p => p, BOT_PURPOSES.length),
+                notBefore: platformInteger,
+                expiresAt: platformInteger,
+                maxSignedExpiresAt: platformInteger,
+            }) ||
+                entry.expiresAt <= entry.notBefore ||
+                entry.purposes.length === 0 ||
+                seen.has(entry.kid)) {
+                return false;
+            }
+            seen.add(entry.kid);
+        }
+        return state.keyset.keys.every(key => state.keyHistory.some(h => h.kid === key.kid &&
+            h.publicKey === key.publicKey &&
+            botCanonicalJson(h.purposes) === botCanonicalJson(key.purposes) &&
+            h.notBefore === key.notBefore &&
+            h.expiresAt === key.expiresAt));
+    });
+}
+export function bootstrapBotTrust(value) {
+    const keyset = parseBotKeyset(value);
+    if (!keyset)
+        return null;
+    return {
+        keyset,
+        keyHistory: keyset.keys.map(({ kid, publicKey, purposes, notBefore, expiresAt }) => ({
+            kid,
+            publicKey,
+            purposes: [...purposes],
+            notBefore,
+            expiresAt,
+            maxSignedExpiresAt: 0,
+        })),
+    };
+}
+export function recordBotSignedLifetime(state, verifiedOrIssued) {
+    const checked = parseBotTrustState(state);
+    const signed = parseBotSigned(verifiedOrIssued);
+    if (!checked || !signed)
+        return null;
+    const key = checked.keyHistory.find(k => k.kid === signed.kid);
+    if (!key || signed.issuer !== checked.keyset.issuer || !key.purposes.includes(signed.purpose))
+        return null;
+    const end = botSignedLifetime(signed).expiresAt;
+    return {
+        keyset: checked.keyset,
+        keyHistory: checked.keyHistory.map(k => ({
+            ...k,
+            purposes: [...k.purposes],
+            maxSignedExpiresAt: k.kid === signed.kid ? Math.max(k.maxSignedExpiresAt, end) : k.maxSignedExpiresAt,
+        })),
+    };
+}
+export function canIssueBotLease(key, keyset, issuedAt) {
+    const trusted = parseBotKeyset(keyset);
+    if (!trusted)
+        return false;
+    const member = trusted.keys.find(k => k.kid === key.kid);
+    if (!member || botCanonicalJson(member) !== botCanonicalJson(key))
+        return false;
+    const expiresAt = issuedAt + PLATFORM_MAX_LIFETIME_MS;
+    return (platformInteger(issuedAt) &&
+        Number.isSafeInteger(expiresAt) &&
+        member.purposes.includes("bot-lease") &&
+        issuedAt >= member.notBefore &&
+        issuedAt >= trusted.issuedAt &&
+        member.expiresAt >= expiresAt &&
+        trusted.expiresAt >= expiresAt);
+}
+export function rotateBotKeyset(state, signed, context) {
+    const checked = parseBotTrustState(state);
+    if (!checked)
+        return { ok: false, error: "auth/invalid" };
+    const verified = verifyBotSigned(signed, { ...context, purpose: "bot-keyset", keyset: checked.keyset });
+    if (!verified.ok)
+        return verified;
+    const next = verified.value.payload;
+    if (next.version <= checked.keyset.version || next.issuedAt < checked.keyset.issuedAt) {
+        return { ok: false, error: "auth/invalid" };
+    }
+    if (checked.keyHistory.some(k => k.maxSignedExpiresAt > context.time.now && k.maxSignedExpiresAt > next.expiresAt)) {
+        return { ok: false, error: "auth/invalid" };
+    }
+    const history = new Map();
+    const identity = (k) => botCanonicalJson({ publicKey: k.publicKey, purposes: k.purposes });
+    for (const k of checked.keyHistory) {
+        history.set(k.kid, { ...k, purposes: [...k.purposes] });
+    }
+    for (const old of checked.keyset.keys) {
+        const replacement = next.keys.find(k => k.kid === old.kid);
+        if (replacement && (replacement.notBefore !== old.notBefore || replacement.expiresAt < old.expiresAt)) {
+            return { ok: false, error: "auth/invalid" };
+        }
+        if (!replacement) {
+            const retireAt = Math.max(old.expiresAt, history.get(old.kid).maxSignedExpiresAt) + PLATFORM_REPLAY_RETENTION_MS;
+            if (!Number.isSafeInteger(retireAt) || context.time.now < retireAt) {
+                return { ok: false, error: "auth/invalid" };
+            }
+        }
+    }
+    for (const k of next.keys) {
+        const prior = history.get(k.kid);
+        if (prior && (identity(prior) !== identity(k) || prior.notBefore !== k.notBefore || k.expiresAt < prior.expiresAt)) {
+            return { ok: false, error: "auth/invalid" };
+        }
+        if (!prior &&
+            (!Number.isSafeInteger(next.issuedAt + PLATFORM_KEY_PREPUBLISH_MS) ||
+                k.notBefore < next.issuedAt + PLATFORM_KEY_PREPUBLISH_MS)) {
+            return { ok: false, error: "auth/invalid" };
+        }
+        history.set(k.kid, {
+            kid: k.kid,
+            publicKey: k.publicKey,
+            purposes: [...k.purposes],
+            notBefore: k.notBefore,
+            expiresAt: k.expiresAt,
+            maxSignedExpiresAt: prior?.maxSignedExpiresAt ?? 0,
+        });
+    }
+    const updated = recordBotSignedLifetime({ keyset: next, keyHistory: [...history.values()] }, verified.value);
+    return updated ? { ok: true, value: updated } : { ok: false, error: "auth/invalid" };
+}
+// ---------------------------------------------------------------------------
+// Bot node HTTP challenge & proof (independent of DSH PlatformChallenge)
+// ---------------------------------------------------------------------------
+export const BOT_NODE_PROOF_PURPOSES = [
+    "bot-node-register",
+    "bot-node-control",
+    "bot-node-control-ack",
+    "bot-node-push",
+];
+const isBotNodePath = p => typeof p === "string" && /^\/api\/v1\/bot-nodes\/[A-Za-z0-9/_-]+$/.test(p) && !p.includes("//");
+const checkPlatformOnlyAudience = v => platformExact(v, { kind: literal("platform"), platformId: shortText });
+const checkBotNodeChallengeRequest = v => platformExact(v, {
+    path: isBotNodePath,
+    bodyDigest: isSha256Hex,
+    nodeId: isBotNodeId,
+    publicKey: nullable(k => isPlatformBase64url(k, 32)),
+});
+const checkBotNodeHttpChallenge = v => {
+    if (!platformExact(v, {
+        schemaVersion: literal(1),
+        challengeId: isChallengeId,
+        nonce: n => isPlatformBase64url(n, 32),
+        purpose: oneOf(BOT_NODE_PROOF_PURPOSES),
+        issuer: isBotNodeId,
+        audience: checkPlatformOnlyAudience,
+        origin: isPublicPlatformOrigin,
+        method: oneOf(["POST", "GET"]),
+        path: isBotNodePath,
+        bodyDigest: isSha256Hex,
+        issuedAt: platformInteger,
+        expiresAt: platformInteger,
+    })) {
+        return false;
+    }
+    return checkLifetime(v, PLATFORM_CHALLENGE_LIFETIME_MS);
+};
+const checkBotNodeHttpProofPayload = v => platformExact(v, {
+    schemaVersion: literal(1),
+    challenge: checkBotNodeHttpChallenge,
+    keyFingerprint: isSha256Hex,
+});
+const checkBotNodeHttpSignedProof = v => {
+    if (!platformExact(v, {
+        schemaVersion: literal(1),
+        purpose: literal("bot-node-http-proof"),
+        issuer: isBotNodeId,
+        audience: checkPlatformOnlyAudience,
+        kid: isSha256Hex,
+        payload: checkBotNodeHttpProofPayload,
+        signature: s => isPlatformBase64url(s, 64),
+    })) {
+        return false;
+    }
+    const s = v;
+    return (s.issuer === s.payload.challenge.issuer &&
+        s.kid === s.payload.keyFingerprint &&
+        sameBotAudience(s.audience, s.payload.challenge.audience));
+};
+export const parseBotNodeChallengeRequest = (v) => platformParseData(v, checkBotNodeChallengeRequest);
+export const parseBotNodeHttpChallenge = (v) => platformParseData(v, checkBotNodeHttpChallenge);
+export const parseBotNodeHttpSignedProof = (v) => platformParseData(v, checkBotNodeHttpSignedProof);
+export function botNodeHttpProofSigningBytes(value) {
+    const snapshot = platformDataSnapshot(value);
+    if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)) {
+        throw new TypeError("Invalid bot node HTTP proof envelope");
+    }
+    const parsed = parseBotNodeHttpSignedProof(Object.hasOwn(snapshot, "signature") ? snapshot : { ...snapshot, signature: "A".repeat(86) });
+    if (!parsed)
+        throw new TypeError("Invalid bot node HTTP proof envelope");
+    const { signature: _ignored, ...unsigned } = parsed;
+    return utf8(botCanonicalJson(unsigned));
+}
+export function verifyBotNodeHttpProof(value, context) {
+    const challenge = parseBotNodeHttpChallenge(context.expectedChallenge);
+    if (!challenge || !isPlatformBase64url(context.publicKey, 32) || !isSha256Hex(context.keyFingerprint)) {
+        return { ok: false, error: "auth/invalid" };
+    }
+    const signed = parseBotNodeHttpSignedProof(value);
+    if (!signed)
+        return { ok: false, error: "auth/invalid" };
+    if (signed.issuer !== context.nodeId ||
+        signed.kid !== context.keyFingerprint ||
+        signed.payload.keyFingerprint !== context.keyFingerprint ||
+        botCanonicalJson(signed.payload.challenge) !== botCanonicalJson(challenge)) {
+        return { ok: false, error: "auth/invalid" };
+    }
+    const win = checkPlatformWindow(challenge.issuedAt, challenge.expiresAt, context.time);
+    if (!win.ok) {
+        return {
+            ok: false,
+            error: win.error === "auth/time-untrusted" ? "authority/unavailable" : "auth/expired",
+        };
+    }
+    try {
+        if (!context.verify(b64urlDecode(context.publicKey), botNodeHttpProofSigningBytes(signed), b64urlDecode(signed.signature))) {
+            return { ok: false, error: "auth/invalid" };
+        }
+    }
+    catch {
+        return { ok: false, error: "auth/invalid" };
+    }
+    return { ok: true, value: signed };
+}
+// ---------------------------------------------------------------------------
+// Bot node registration, catalog report, control long-poll & ACK
+// ---------------------------------------------------------------------------
+const safeDescription = v => typeof v === "string" && v.length <= 512 && !/[\p{Cc}\p{Cs}]/u.test(v);
+const safeDisplayName = v => shortText(v) && v.trim() === v && [...v].length <= 80;
+const safeAvatar = v => shortText(v) && v.length <= 256;
+const safeVersionText = v => shortText(v) && v.trim() === v && v.length <= 64;
+const checkBotDescriptor = v => platformExact(v, {
+    botId: isBotId,
+    displayName: safeDisplayName,
+    description: safeDescription,
+    avatar: nullable(safeAvatar),
+    status: oneOf(["enabled", "disabled"]),
+    definitionRevision: positiveInt,
+    allowedModels: checkArray(isModelId, m => m, BOT_MAX_MODELS_PER_BOT),
+    capabilityPacks: checkArray(checkBotCapabilityPack, p => p, BOT_CAPABILITY_PACKS.length),
+}) &&
+    v.allowedModels.length > 0 &&
+    v.capabilityPacks.includes("core");
+export const parseBotDescriptor = (v) => platformParseData(v, checkBotDescriptor);
+const checkBotNodeEndpointFields = (transport, endpoint, spki) => {
+    if (!isValidBotSocketUrl(endpoint, transport))
+        return false;
+    if (transport === "public-wss" && spki !== null)
+        return false;
+    if (transport === "tailnet-wss" && spki === null)
+        return false;
+    return true;
+};
+export function parseBotNodeRegisterRequest(value) {
+    return platformParseData(value, v => {
+        if (!platformExact(v, {
+            schemaVersion: literal(1),
+            nodeId: isBotNodeId,
+            publicKey: k => isPlatformBase64url(k, 32),
+            displayName: safeDisplayName,
+            transport: oneOf(["public-wss", "tailnet-wss"]),
+            endpoint: shortText,
+            tlsSpkiSha256B64: nullable(isSpkiB64),
+            runtimeVersion: safeVersionText,
+        })) {
+            return false;
+        }
+        const r = v;
+        return checkBotNodeEndpointFields(r.transport, r.endpoint, r.tlsSpkiSha256B64);
+    });
+}
+export function parseBotNodeRegisterResponse(value) {
+    return platformParseData(value, v => {
+        if (!platformExact(v, {
+            schemaVersion: literal(1),
+            nodeId: isBotNodeId,
+            publicKey: k => isPlatformBase64url(k, 32),
+            keyFingerprint: isSha256Hex,
+            displayName: safeDisplayName,
+            transport: oneOf(["public-wss", "tailnet-wss"]),
+            endpoint: shortText,
+            tlsSpkiSha256B64: nullable(isSpkiB64),
+            approval: oneOf(["pending", "approved", "rejected"]),
+            status: oneOf(["enabled", "disabled", "revoked"]),
+            nodeEpoch: positiveInt,
+            desiredRevision: platformInteger,
+            appliedRevision: platformInteger,
+            runtimeVersion: safeVersionText,
+            createdAt: platformInteger,
+            updatedAt: platformInteger,
+        })) {
+            return false;
+        }
+        const r = v;
+        return checkBotNodeEndpointFields(r.transport, r.endpoint, r.tlsSpkiSha256B64);
+    });
+}
+export function parseBotNodeReportRequest(value) {
+    return platformParseData(value, v => platformExact(v, {
+        schemaVersion: literal(1),
+        reportRevision: positiveInt,
+        bots: checkArray(checkBotDescriptor, b => b.botId, BOT_MAX_BOTS_PER_NODE),
+    }));
+}
+export function parseBotNodeReportResponse(value) {
+    return platformParseData(value, v => platformExact(v, {
+        schemaVersion: literal(1),
+        nodeId: isBotNodeId,
+        reportRevision: positiveInt,
+        acceptedCount: platformInteger,
+        reportedAt: platformInteger,
+    }));
+}
+export function parseBotNodeControlPollRequest(value) {
+    return platformParseData(value, v => platformExact(v, {
+        afterCursor: platformInteger,
+        reconcileOperationIds: checkArray(isOperationId, id => id, 16),
+        waitMs: x => platformInteger(x) && x <= BOT_CONTROL_MAX_WAIT_MS,
+    }));
+}
+export const BOT_NODE_CONTROL_ACK_STATUSES = ["applied", "failed", "unknown"];
+const checkBotControlAckErrorCode = v => typeof v === "string" && v.length > 0 && v.length <= 128 && /^[a-z][a-z0-9/_-]+$/.test(v);
+const checkBotNodeControlAckRequest = v => {
+    if (!platformExact(v, {
+        operationId: isOperationId,
+        status: oneOf(BOT_NODE_CONTROL_ACK_STATUSES),
+        resultRevision: nullable(positiveInt),
+        controlCursor: positiveInt,
+        error: nullable(checkBotControlAckErrorCode),
+        resultDigest: isSha256Hex,
+    })) {
+        return false;
+    }
+    const a = v;
+    return (a.status === "applied") === (a.resultRevision !== null) && (a.status === "failed") === (a.error !== null);
+};
+export const parseBotNodeControlAckRequest = (value) => platformParseData(value, checkBotNodeControlAckRequest);
+export function botNodeControlAckDigestBytes(nodeId, desiredRevision, result) {
+    return utf8(botCanonicalJson({
+        nodeId,
+        desiredRevision,
+        operationId: result.operationId,
+        status: result.status,
+        resultRevision: result.resultRevision,
+        controlCursor: result.controlCursor,
+        error: result.error,
+    }));
+}
+const checkBotNodeControlDelivery = v => platformExact(v, {
+    cursor: positiveInt,
+    operationId: isOperationId,
+    kind: oneOf(["policy", "login-revocation", "operation"]),
+    desiredRevision: platformInteger,
+    baseAppliedRevision: platformInteger,
+    snapshot: nullable(s => checkBotSigned(s) && s.purpose === "bot-policy"),
+    revocation: nullable(r => checkBotSigned(r) && r.purpose === "bot-login-revocation"),
+});
+const checkBotNodeControlReconciliation = v => platformExact(v, {
+    delivery: checkBotNodeControlDelivery,
+    ack: checkBotNodeControlAckRequest,
+});
+export const parseBotNodeControlDelivery = (value) => platformParseData(value, checkBotNodeControlDelivery);
+export function parseBotNodeControlPollResponse(value) {
+    return platformParseData(value, v => platformExact(v, {
+        schemaVersion: literal(1),
+        nodeId: isBotNodeId,
+        desiredRevision: platformInteger,
+        appliedRevision: platformInteger,
+        controlCursor: platformInteger,
+        restrictionPendingRevision: nullable(positiveInt),
+        deliveries: checkArray(checkBotNodeControlDelivery, d => String(d.cursor), 16),
+        reconciliation: checkArray(checkBotNodeControlReconciliation, r => r.delivery.operationId, 16),
+    }));
+}
+// ---------------------------------------------------------------------------
+// App-side Bot directory & /api/v1/bot-connect contracts
+// ---------------------------------------------------------------------------
+export const BOT_NODE_PRESENCE_STATES = ["online", "offline", "unknown"];
+const checkBotNodePresence = v => platformExact(v, {
+    nodeId: isBotNodeId,
+    state: oneOf(BOT_NODE_PRESENCE_STATES),
+    validForMs: nullable(platformInteger),
+});
+const checkAppBotDirectoryItem = v => platformExact(v, {
+    nodeId: isBotNodeId,
+    nodeDisplayName: safeDisplayName,
+    bot: checkBotDescriptor,
+    role: oneOf(["manager", "user"]),
+    grantEpoch: positiveInt,
+    presence: oneOf(BOT_NODE_PRESENCE_STATES),
+    presenceValidForMs: nullable(platformInteger),
+});
+export function parseAppBotsResponse(value) {
+    return platformParseData(value, v => platformExact(v, {
+        schemaVersion: literal(1),
+        bots: checkArray(checkAppBotDirectoryItem, item => `${item.nodeId}:${item.bot.botId}`, BOT_MAX_GRANTS),
+    }));
+}
+export function parseBotConnectRequest(value) {
+    return platformParseData(value, v => platformExact(v, {
+        nodeId: isBotNodeId,
+        botId: isBotId,
+        registrationId: isRegistrationId,
+    }));
+}
+export function parseBotConnectResponse(value) {
+    return platformParseData(value, v => platformExact(v, {
+        schemaVersion: literal(1),
+        binding: checkBotBinding,
+        lease: l => checkBotSigned(l) && l.purpose === "bot-lease",
+        presence: checkBotNodePresence,
+    }));
+}
+// ---------------------------------------------------------------------------
+// Bot Push & Webhook event contracts (isolated from DSH pd_ / pe_ / ps_)
+// ---------------------------------------------------------------------------
+export const BOT_PUSH_KINDS = [
+    "bot/turn-ended",
+    "bot/confirm-request",
+    "bot/schedule-fired",
+];
+export const isBotPushEventId = (v) => typeof v === "string" && /^bpe_[0-9a-f]{64}$/.test(v);
+export const isBotPushDeliveryId = (v) => typeof v === "string" && v.startsWith("bpd_") && isPlatformBase64url(v.slice(4), 24);
+export const isBotPushSubscriptionId = (v) => typeof v === "string" && v.startsWith("bps_") && isPlatformBase64url(v.slice(4), 24);
+const isBotPushRequestId = v => typeof v === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{7,127}$/.test(v);
+const isBotPushRef = v => typeof v === "string" &&
+    v.length > 0 &&
+    v.length <= 256 &&
+    v === v.trim() &&
+    !/[\u0000-\u001f\u007f-\u009f\ud800-\udfff]/u.test(v);
+const checkBotPushKind = oneOf(BOT_PUSH_KINDS);
+export function botPushEventIdentityBytes(nodeId, botId, kind, threadId, source) {
+    if (!isBotNodeId(nodeId) ||
+        !isBotId(botId) ||
+        !checkBotPushKind(kind) ||
+        !isBotPushRef(threadId) ||
+        !(typeof source === "number" ? platformInteger(source) : isBotPushRef(source))) {
+        throw new TypeError("invalid bot push event identity");
+    }
+    return utf8(botCanonicalJson(["cetus-bot-push/v1", nodeId, botId, kind, threadId, source]));
+}
+export function makeBotPushEventId(nodeId, botId, kind, threadId, source, sha256Hex) {
+    return `bpe_${sha256Hex(botPushEventIdentityBytes(nodeId, botId, kind, threadId, source))}`;
+}
+const checkDecimalPositive = v => typeof v === "string" && /^[1-9][0-9]{0,15}$/.test(v) && positiveInt(Number(v));
+const checkBool = v => typeof v === "boolean";
+export function parseBotPushEventRequest(value) {
+    return platformParseData(value, v => {
+        if (!isPlainRecord(v))
+            return false;
+        if (v.action === "revoke") {
+            return platformExact(v, {
+                schemaVersion: literal(1),
+                action: literal("revoke"),
+                requestId: isBotPushRequestId,
+                eventId: isBotPushEventId,
+                expiresAt: positiveInt,
+            });
+        }
+        if (v.action !== "publish")
+            return false;
+        const isConfirm = v.kind === "bot/confirm-request";
+        const fields = {
+            schemaVersion: literal(1),
+            action: literal("publish"),
+            requestId: isBotPushRequestId,
+            eventId: isBotPushEventId,
+            botId: isBotId,
+            accountId: isAccountId,
+            threadId: isBotPushRef,
+            kind: checkBotPushKind,
+            policyRevision: positiveInt,
+            occurredAt: positiveInt,
+            expiresAt: positiveInt,
+            ...(isConfirm ? { confirmId: isBotPushRef } : {}),
+            ...(Object.hasOwn(v, "online") ? { online: checkBool } : {}),
+        };
+        if (!platformExact(v, fields))
+            return false;
+        const req = v;
+        return req.expiresAt > req.occurredAt && req.expiresAt - req.occurredAt <= BOT_PUSH_EVENT_LIFETIME_MS;
+    });
+}
+export function parseBotPushEventResponse(value) {
+    return platformParseData(value, v => platformExact(v, {
+        schemaVersion: literal(1),
+        eventId: isBotPushEventId,
+        state: literal("revoked"),
+    }) ||
+        platformExact(v, {
+            schemaVersion: literal(1),
+            eventId: isBotPushEventId,
+            state: literal("recorded"),
+            queued: platformInteger,
+            accepted: platformInteger,
+            invalidated: platformInteger,
+        }));
+}
+export function parseBotPushPreferencesRequest(value) {
+    return platformParseData(value, v => platformExact(v, {
+        schemaVersion: literal(1),
+        requestId: isBotPushRequestId,
+        registrationId: isRegistrationId,
+        channelGeneration: positiveInt,
+        nodeId: isBotNodeId,
+        botId: isBotId,
+        revision: positiveInt,
+        kinds: checkArray(checkBotPushKind, k => k, BOT_PUSH_KINDS.length),
+    }));
+}
+const checkBotPushSubscription = v => platformExact(v, {
+    kind: checkBotPushKind,
+    subscriptionId: isBotPushSubscriptionId,
+});
+export function parseBotPushPreferencesResponse(value) {
+    return platformParseData(value, v => {
+        if (!platformExact(v, {
+            schemaVersion: literal(1),
+            revision: positiveInt,
+            subscriptions: checkArray(checkBotPushSubscription, s => s.kind, BOT_PUSH_KINDS.length),
+        })) {
+            return false;
+        }
+        const res = v;
+        return new Set(res.subscriptions.map(s => s.subscriptionId)).size === res.subscriptions.length;
+    });
+}
+export function parseBotPushStatusRequest(value) {
+    return platformParseData(value, v => platformExact(v, {
+        schemaVersion: literal(1),
+        registrationId: isRegistrationId,
+        nodeId: isBotNodeId,
+        botId: isBotId,
+    }));
+}
+export function parseBotPushStatusResponse(value) {
+    const base = { schemaVersion: literal(1), nodeAvailable: checkBool };
+    return platformParseData(value, v => platformExact(v, {
+        ...base,
+        channelGeneration: x => x === null,
+        channelActive: literal(false),
+        channelState: literal("missing"),
+    }) ||
+        platformExact(v, {
+            ...base,
+            channelGeneration: positiveInt,
+            channelActive: literal(true),
+            channelState: literal("active"),
+        }) ||
+        platformExact(v, {
+            ...base,
+            channelGeneration: positiveInt,
+            channelActive: literal(false),
+            channelState: oneOf(["retired", "invalid-token"]),
+        }));
+}
+export function parseBotPushResolveRequest(value) {
+    return platformParseData(value, v => platformExact(v, {
+        schemaVersion: literal(1),
+        registrationId: isRegistrationId,
+        deliveryId: isBotPushDeliveryId,
+    }));
+}
+export function parseBotPushResolveResponse(value) {
+    return platformParseData(value, v => {
+        if (!isPlainRecord(v))
+            return false;
+        const isConfirm = v.kind === "bot/confirm-request";
+        return platformExact(v, {
+            schemaVersion: literal(1),
+            targetKind: literal("bot"),
+            nodeId: isBotNodeId,
+            botId: isBotId,
+            threadId: isBotPushRef,
+            kind: checkBotPushKind,
+            ...(isConfirm ? { confirmId: isBotPushRef } : {}),
+            eventId: isBotPushEventId,
+            expiresAt: positiveInt,
+        });
+    });
+}
+export function parseBotPushProviderData(value) {
+    return platformParseData(value, v => platformExact(v, {
+        v: literal("1"),
+        deliveryId: isBotPushDeliveryId,
+        subscriptionId: isBotPushSubscriptionId,
+        eventId: isBotPushEventId,
+        channelGeneration: checkDecimalPositive,
+        expiresAt: checkDecimalPositive,
+    }));
+}

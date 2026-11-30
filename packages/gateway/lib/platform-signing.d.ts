@@ -1,4 +1,4 @@
-import { type PlatformAudience, type PlatformPurpose, type PlatformSigned, type PlatformTimeRequest, type PlatformVerify } from '@dsh-mobile/protocol';
+import { type BotLease, type BotLoginRevocation, type BotNodePolicySnapshot, type BotSigned, type PlatformAudience, type PlatformPurpose, type PlatformSigned, type PlatformTimeRequest, type PlatformVerify } from '@dsh-mobile/protocol';
 import type { PlatformStore } from './platform-store.ts';
 export declare const verifyEd25519: PlatformVerify;
 export declare function ed25519Fingerprint(publicKey: string): string;
@@ -25,4 +25,23 @@ export declare class PlatformSigning {
     hostPolicySigningDeadline(): number;
     cachedDelivery(purpose: 'host-policy' | 'login-revocation' | 'session-share-receipt', stableId: string): PlatformSigned | null;
     issue<T extends Exclude<PlatformPurpose, 'keyset' | 'app-proof' | 'host-proof'>>(body: Pick<PlatformSigned<T>, 'schemaVersion' | 'purpose' | 'payload'>, audience: PlatformAudience, stableId?: string): PlatformSigned;
+    hasBotKeyset(): boolean;
+    private signedBot;
+    private getBotTrust;
+    private persistBotKeyset;
+    private botKeysetEnvelope;
+    initializeBotKeyset(options?: {
+        recordAudit?: boolean;
+    }): BotSigned<'bot-keyset'>;
+    publishBotKeyset(candidate: unknown): BotSigned<'bot-keyset'>;
+    botKeyset(afterVersion?: number): {
+        latestVersion: number;
+        keyset: BotSigned<'bot-keyset'>;
+    };
+    botPolicySigningDeadline(): number;
+    cachedBotDelivery<T extends 'bot-policy' | 'bot-login-revocation'>(purpose: T, stableId: string): BotSigned<T> | null;
+    private issueBot;
+    signBotLease(lease: BotLease): BotSigned<'bot-lease'>;
+    signBotPolicy(snapshot: BotNodePolicySnapshot, stableId?: string): BotSigned<'bot-policy'>;
+    signBotLoginRevocation(revocation: BotLoginRevocation, stableId?: string): BotSigned<'bot-login-revocation'>;
 }

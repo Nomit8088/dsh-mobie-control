@@ -92,6 +92,7 @@ export class PlatformControl {
   private readonly domains: FixedDomains;
   private readonly fixture: PlatformControlTestCapability | undefined;
   private readonly policySigningDeadline: () => number;
+  private readonly onPhoneChanged?: (now: number, accountId: string, registrationId: string, restrictive: boolean, parentOperationId?: string) => void;
   private readonly sessionInventories = new Map<string, SessionInventory>();
   private readonly hostContacts = new Map<string, number>();
 
@@ -100,11 +101,17 @@ export class PlatformControl {
     this.hostContacts.set(hostId, Math.max(now, this.hostContacts.get(hostId) ?? now));
   }
 
-  constructor(store: ControlStore, fixture?: PlatformControlTestCapability, policySigningDeadline = () => Infinity) {
+  constructor(
+    store: ControlStore,
+    fixture?: PlatformControlTestCapability,
+    policySigningDeadline = () => Infinity,
+    onPhoneChanged?: (now: number, accountId: string, registrationId: string, restrictive: boolean, parentOperationId?: string) => void,
+  ) {
     this.store = store;
     this.domains = new FixedDomains(store.db);
     this.fixture = fixture;
     this.policySigningDeadline = policySigningDeadline;
+    this.onPhoneChanged = onPhoneChanged;
   }
 
   private get<T>(sql: string, ...parameters: SQLInputValue[]): T | undefined {
@@ -714,6 +721,7 @@ export class PlatformControl {
       platformCanonicalJson(phone), phone.status, operation.desiredRevision, phone.registrationId);
     const result = this.insertOperation(this.localResult(operation), null);
     for (const host of hosts) this.queuePolicy(now, host, restrictive, restrictive ? {} : { registration: phone.registrationId }, result.operationId);
+    this.onPhoneChanged?.(now, phone.accountId, phone.registrationId, restrictive, result.operationId);
     return result;
   }
 

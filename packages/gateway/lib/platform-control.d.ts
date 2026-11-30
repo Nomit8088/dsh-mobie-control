@@ -13,11 +13,12 @@ export declare class PlatformControl {
     private readonly domains;
     private readonly fixture;
     private readonly policySigningDeadline;
+    private readonly onPhoneChanged?;
     private readonly sessionInventories;
     private readonly hostContacts;
     /** Record only authenticated Bridge contact, after the proof transaction commits. */
     noteHostContact(hostId: string, now: number): void;
-    constructor(store: ControlStore, fixture?: PlatformControlTestCapability, policySigningDeadline?: () => number);
+    constructor(store: ControlStore, fixture?: PlatformControlTestCapability, policySigningDeadline?: () => number, onPhoneChanged?: (now: number, accountId: string, registrationId: string, restrictive: boolean, parentOperationId?: string) => void);
     private get;
     private all;
     private run;

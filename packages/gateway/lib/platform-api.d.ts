@@ -1,6 +1,8 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { PlatformOverlay } from './platform-overlay.ts';
 import { PlatformAuth } from './platform-auth.ts';
+import { PlatformBots } from './platform-bots.ts';
+import { PlatformBotPush } from './platform-bot-push.ts';
 import { PlatformControl } from './platform-control.ts';
 import { PlatformSigning } from './platform-signing.ts';
 import type { PlatformStore } from './platform-store.ts';
@@ -11,16 +13,20 @@ export declare class PlatformApi {
     private readonly resources;
     private readonly nas;
     private readonly proofs;
+    private readonly botProofs;
     private readonly web;
     private readonly versions;
     private readonly releaseWeb;
     private readonly polling;
+    private readonly botPolling;
     private readonly store;
     private readonly auth;
     private readonly control;
     private readonly signing;
     private readonly push;
-    constructor(store: PlatformStore, auth: PlatformAuth, control: PlatformControl, signing: PlatformSigning, releases?: PlatformReleaseCatalog, overlay?: PlatformOverlay, push?: PlatformPush);
+    private readonly bots;
+    private readonly botPush;
+    constructor(store: PlatformStore, auth: PlatformAuth, control: PlatformControl, signing: PlatformSigning, releases?: PlatformReleaseCatalog, overlay?: PlatformOverlay, push?: PlatformPush, bots?: PlatformBots, botPush?: PlatformBotPush);
     private identity;
     private signPolicy;
     private controlResult;
@@ -28,4 +34,7 @@ export declare class PlatformApi {
     private poll;
     handle(req: IncomingMessage, res: ServerResponse, path: string): Promise<void>;
     private proven;
+    private botNodeIdentity;
+    private pollBotNode;
+    private provenBotNode;
 }

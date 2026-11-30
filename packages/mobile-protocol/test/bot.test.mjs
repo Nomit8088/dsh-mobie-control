@@ -5,32 +5,82 @@ import { describe, test } from "node:test";
 import {
   BOT_CAP_CORE,
   BOT_DEFAULT_LIMITS,
+  BOT_KEYSET_UPGRADE_REQUIRED_CODE,
+  BOT_NODE_PROOF_PURPOSES,
   BOT_PROTOCOL_PATH,
   BOT_PROTOCOL_VERSION,
+  BOT_PUSH_KINDS,
   BotError,
+  PLATFORM_APP_BOT_PUSH_PREFERENCES_PATH,
+  PLATFORM_APP_BOT_PUSH_RESOLVE_PATH,
+  PLATFORM_APP_BOT_PUSH_STATUS_PATH,
+  PLATFORM_APP_BOTS_PATH,
+  PLATFORM_BOT_CONNECT_PATH,
+  PLATFORM_BOT_NODE_CHALLENGES_PATH,
+  PLATFORM_BOT_NODE_CONTROL_ACKS_PATH,
+  PLATFORM_BOT_NODE_CONTROL_PATH,
+  PLATFORM_BOT_NODE_PUSH_EVENTS_PATH,
+  PLATFORM_BOT_NODE_REGISTER_PATH,
+  PLATFORM_BOT_NODE_REPORT_PATH,
+  PLATFORM_BOT_TRUST_KEYS_PATH,
   b64urlEncode,
   base64Encode,
+  bootstrapBotTrust,
   botAuthEpochsEqual,
   botBindingIdFromDigest,
   botBindingIdInput,
   botCanonicalJson,
   botMainThreadId,
+  botNodeControlAckDigestBytes,
+  botNodeHttpProofSigningBytes,
   botResourceId,
   botSigningBytes,
   botValueCanonicalJson,
+  canIssueBotLease,
   computeBotBindingId,
   computeBotOfferDigest,
   encodeBotFrame,
   isBotPublicDnsHostname,
+  isBotPushDeliveryId,
+  isBotPushEventId,
+  isBotPushSubscriptionId,
   isValidBotSocketUrl,
+  makeBotPushEventId,
+  parseAppBotsResponse,
   parseBotBinding,
   parseBotClientFrame,
+  parseBotConnectRequest,
+  parseBotConnectResponse,
+  parseBotDescriptor,
   parseBotHandshakeFrame,
+  parseBotNodeChallengeRequest,
+  parseBotNodeControlAckRequest,
+  parseBotNodeControlPollRequest,
+  parseBotNodeControlPollResponse,
+  parseBotNodeHttpChallenge,
+  parseBotNodeHttpSignedProof,
   parseBotNodePolicySnapshot,
+  parseBotNodeRegisterRequest,
+  parseBotNodeRegisterResponse,
+  parseBotNodeReportRequest,
+  parseBotNodeReportResponse,
+  parseBotPushEventRequest,
+  parseBotPushEventResponse,
+  parseBotPushPreferencesRequest,
+  parseBotPushPreferencesResponse,
+  parseBotPushProviderData,
+  parseBotPushResolveRequest,
+  parseBotPushResolveResponse,
+  parseBotPushStatusRequest,
+  parseBotPushStatusResponse,
   parseBotRpcArgs,
   parseBotServerFrame,
   parseBotSocketUrl,
+  parseBotTrustState,
+  recordBotSignedLifetime,
+  rotateBotKeyset,
   verifyBotAppProof,
+  verifyBotNodeHttpProof,
   verifyBotNodeProof,
   verifyBotSigned,
 } from "../src/index.ts";
@@ -703,5 +753,390 @@ describe("bot/v1 cross-platform wire protocol", () => {
         ),
       err => err instanceof BotError && err.code === "protocol/bad-frame",
     );
+  });
+
+  test("M3 control-plane path constants, Bot node HTTP challenge/proof and keyset trust rotation", () => {
+    assert.equal(PLATFORM_BOT_TRUST_KEYS_PATH, "/api/v1/trust/bot-keys");
+    assert.equal(PLATFORM_BOT_NODE_CHALLENGES_PATH, "/api/v1/bot-nodes/challenges");
+    assert.equal(PLATFORM_BOT_NODE_REGISTER_PATH, "/api/v1/bot-nodes/register");
+    assert.equal(PLATFORM_BOT_NODE_REPORT_PATH, "/api/v1/bot-nodes/report");
+    assert.equal(PLATFORM_BOT_NODE_CONTROL_PATH, "/api/v1/bot-nodes/control");
+    assert.equal(PLATFORM_BOT_NODE_CONTROL_ACKS_PATH, "/api/v1/bot-nodes/control-acks");
+    assert.equal(PLATFORM_BOT_NODE_PUSH_EVENTS_PATH, "/api/v1/bot-nodes/push/events");
+    assert.equal(PLATFORM_APP_BOTS_PATH, "/api/v1/app/bots");
+    assert.equal(PLATFORM_BOT_CONNECT_PATH, "/api/v1/bot-connect");
+    assert.equal(PLATFORM_APP_BOT_PUSH_PREFERENCES_PATH, "/api/v1/app/bot-push/preferences");
+    assert.equal(PLATFORM_APP_BOT_PUSH_STATUS_PATH, "/api/v1/app/bot-push/status");
+    assert.equal(PLATFORM_APP_BOT_PUSH_RESOLVE_PATH, "/api/v1/app/bot-push/resolve");
+    assert.equal(BOT_KEYSET_UPGRADE_REQUIRED_CODE, "bot/keyset-upgrade-required");
+    assert.deepEqual(BOT_NODE_PROOF_PURPOSES, [
+      "bot-node-register",
+      "bot-node-control",
+      "bot-node-control-ack",
+      "bot-node-push",
+    ]);
+
+    const fx = makeFixture();
+    const challengeReq = {
+      path: PLATFORM_BOT_NODE_REGISTER_PATH,
+      bodyDigest: sha256Hex(Buffer.from("{}", "utf8")),
+      nodeId: fx.nodeId,
+      publicKey: fx.node.publicKey,
+    };
+    assert.deepEqual(parseBotNodeChallengeRequest(challengeReq), challengeReq);
+    assert.equal(parseBotNodeChallengeRequest({ ...challengeReq, path: "/api/v1/auth/login" }), null);
+
+    const challenge = {
+      schemaVersion: 1,
+      challengeId: `ch_${b64urlEncode(randomBytes(16))}`,
+      nonce: b64urlEncode(randomBytes(32)),
+      purpose: "bot-node-register",
+      issuer: fx.nodeId,
+      audience: { kind: "platform", platformId: fx.platformId },
+      origin: fx.platformOrigin,
+      method: "POST",
+      path: PLATFORM_BOT_NODE_REGISTER_PATH,
+      bodyDigest: challengeReq.bodyDigest,
+      issuedAt: fx.now,
+      expiresAt: fx.now + 60_000,
+    };
+    assert.deepEqual(parseBotNodeHttpChallenge(challenge), challenge);
+    const unsignedProof = {
+      schemaVersion: 1,
+      purpose: "bot-node-http-proof",
+      issuer: fx.nodeId,
+      audience: challenge.audience,
+      kid: fx.node.fingerprint,
+      payload: {
+        schemaVersion: 1,
+        challenge,
+        keyFingerprint: fx.node.fingerprint,
+      },
+    };
+    const sig = cryptoSign(null, Buffer.from(botNodeHttpProofSigningBytes(unsignedProof)), fx.node.privateKey);
+    const signedProof = { ...unsignedProof, signature: b64urlEncode(sig) };
+    assert.deepEqual(parseBotNodeHttpSignedProof(signedProof), signedProof);
+    assert.equal(
+      verifyBotNodeHttpProof(signedProof, {
+        nodeId: fx.nodeId,
+        publicKey: fx.node.publicKey,
+        keyFingerprint: fx.node.fingerprint,
+        expectedChallenge: challenge,
+        time: fx.time,
+        verify: verifyEd25519,
+      }).ok,
+      true,
+    );
+    // Tampered bodyDigest rejected
+    assert.equal(
+      verifyBotNodeHttpProof(signedProof, {
+        nodeId: fx.nodeId,
+        publicKey: fx.node.publicKey,
+        keyFingerprint: fx.node.fingerprint,
+        expectedChallenge: { ...challenge, bodyDigest: "0".repeat(64) },
+        time: fx.time,
+        verify: verifyEd25519,
+      }).ok,
+      false,
+    );
+
+    // BotTrustState bootstrap, lifetime tracking and rotation
+    const keyset1 = {
+      schemaVersion: 1,
+      issuer: fx.platformId,
+      version: 1,
+      issuedAt: fx.now,
+      expiresAt: fx.now + 7 * 86_400_000,
+      keys: [
+        {
+          kid: fx.gw.fingerprint,
+          algorithm: "Ed25519",
+          publicKey: fx.gw.publicKey,
+          purposes: ["bot-lease", "bot-policy", "bot-login-revocation", "bot-keyset"],
+          notBefore: fx.now,
+          expiresAt: fx.now + 30 * 86_400_000,
+        },
+      ],
+    };
+    const trust1 = bootstrapBotTrust(keyset1);
+    assert.ok(trust1);
+    assert.deepEqual(parseBotTrustState(trust1), trust1);
+    assert.equal(canIssueBotLease(keyset1.keys[0], keyset1, fx.now), true);
+
+    const leaseSignedBy1 = signBot(
+      {
+        schemaVersion: 1,
+        purpose: "bot-lease",
+        issuer: fx.platformId,
+        audience: { kind: "bot-node", nodeId: fx.nodeId },
+        kid: fx.gw.fingerprint,
+        payload: fx.signedLease.payload,
+      },
+      fx.gw.privateKey,
+    );
+    const trustWithWater = recordBotSignedLifetime(trust1, leaseSignedBy1);
+    assert.ok(trustWithWater);
+    assert.equal(trustWithWater.keyHistory[0].maxSignedExpiresAt, fx.signedLease.payload.expiresAt);
+
+    const gw2 = genKey();
+    const keyset2 = {
+      schemaVersion: 1,
+      issuer: fx.platformId,
+      version: 2,
+      issuedAt: fx.now + 1000,
+      expiresAt: fx.now + 7 * 86_400_000,
+      keys: [
+        ...keyset1.keys,
+        {
+          kid: gw2.fingerprint,
+          algorithm: "Ed25519",
+          publicKey: gw2.publicKey,
+          purposes: ["bot-lease", "bot-policy", "bot-login-revocation", "bot-keyset"],
+          notBefore: fx.now + 1000 + 86_400_000,
+          expiresAt: fx.now + 31 * 86_400_000,
+        },
+      ],
+    };
+    const signedKs2 = signBot(
+      {
+        schemaVersion: 1,
+        purpose: "bot-keyset",
+        issuer: fx.platformId,
+        audience: { kind: "platform", platformId: fx.platformId },
+        kid: fx.gw.fingerprint,
+        payload: keyset2,
+      },
+      fx.gw.privateKey,
+    );
+    const rotated = rotateBotKeyset(trustWithWater, signedKs2, {
+      issuer: fx.platformId,
+      audience: { kind: "platform", platformId: fx.platformId },
+      time: { now: fx.now + 2000, lastTrustedNow: fx.now + 2000, trusted: true },
+      verify: verifyEd25519,
+    });
+    assert.equal(rotated.ok, true);
+    if (rotated.ok) {
+      assert.equal(rotated.value.keyset.version, 2);
+      assert.equal(rotated.value.keyHistory.length, 2);
+    }
+  });
+
+  test("M3 register/report/control/ack, App directory/connect and Bot push parsers enforce exact schemas", () => {
+    const fx = makeFixture();
+    const regReq = {
+      schemaVersion: 1,
+      nodeId: fx.nodeId,
+      publicKey: fx.node.publicKey,
+      displayName: "Primary Bot Node",
+      transport: "public-wss",
+      endpoint: "wss://bots.example.com/bot/v1",
+      tlsSpkiSha256B64: null,
+      runtimeVersion: "0.0.0",
+    };
+    assert.deepEqual(parseBotNodeRegisterRequest(regReq), regReq);
+    assert.equal(parseBotNodeRegisterRequest({ ...regReq, endpoint: "wss://127.0.0.1/bot/v1" }), null);
+
+    const regRes = {
+      schemaVersion: 1,
+      nodeId: fx.nodeId,
+      publicKey: fx.node.publicKey,
+      keyFingerprint: fx.node.fingerprint,
+      displayName: "Primary Bot Node",
+      transport: "public-wss",
+      endpoint: "wss://bots.example.com/bot/v1",
+      tlsSpkiSha256B64: null,
+      approval: "pending",
+      status: "enabled",
+      nodeEpoch: 1,
+      desiredRevision: 0,
+      appliedRevision: 0,
+      runtimeVersion: "0.0.0",
+      createdAt: fx.now,
+      updatedAt: fx.now,
+    };
+    assert.deepEqual(parseBotNodeRegisterResponse(regRes), regRes);
+
+    const descriptor = {
+      botId: fx.botId,
+      displayName: "Research Bot",
+      description: "Web research assistant",
+      avatar: null,
+      status: "enabled",
+      definitionRevision: 2,
+      allowedModels: ["openai/gpt-4.1-mini"],
+      capabilityPacks: ["core", "search"],
+    };
+    assert.deepEqual(parseBotDescriptor(descriptor), descriptor);
+    // Sensitive fields like systemPrompt / apiKey MUST be rejected
+    assert.equal(parseBotDescriptor({ ...descriptor, systemPrompt: "secret" }), null);
+    assert.equal(parseBotDescriptor({ ...descriptor, apiKey: "sk-123" }), null);
+
+    const reportReq = { schemaVersion: 1, reportRevision: 1, bots: [descriptor] };
+    assert.deepEqual(parseBotNodeReportRequest(reportReq), reportReq);
+    assert.equal(parseBotNodeReportRequest({ ...reportReq, bots: [{ ...descriptor, systemPrompt: "leak" }] }), null);
+    assert.deepEqual(
+      parseBotNodeReportResponse({ schemaVersion: 1, nodeId: fx.nodeId, reportRevision: 1, acceptedCount: 1, reportedAt: fx.now }),
+      { schemaVersion: 1, nodeId: fx.nodeId, reportRevision: 1, acceptedCount: 1, reportedAt: fx.now },
+    );
+
+    const pollReq = { afterCursor: 0, reconcileOperationIds: [], waitMs: 25_000 };
+    assert.deepEqual(parseBotNodeControlPollRequest(pollReq), pollReq);
+    assert.equal(parseBotNodeControlPollRequest({ ...pollReq, waitMs: 30_000 }), null);
+
+    const opId = `op_${b64urlEncode(randomBytes(16))}`;
+    const ackBody = {
+      operationId: opId,
+      status: "applied",
+      resultRevision: 10,
+      controlCursor: 1,
+      error: null,
+    };
+    const ack = {
+      ...ackBody,
+      resultDigest: sha256Hex(botNodeControlAckDigestBytes(fx.nodeId, 10, ackBody)),
+    };
+    assert.deepEqual(parseBotNodeControlAckRequest(ack), ack);
+    assert.equal(parseBotNodeControlAckRequest({ ...ack, resultRevision: null }), null);
+
+    const pollRes = {
+      schemaVersion: 1,
+      nodeId: fx.nodeId,
+      desiredRevision: 10,
+      appliedRevision: 0,
+      controlCursor: 0,
+      restrictionPendingRevision: null,
+      deliveries: [
+        {
+          cursor: 1,
+          operationId: opId,
+          kind: "policy",
+          desiredRevision: 10,
+          baseAppliedRevision: 0,
+          snapshot: fx.signedPolicy,
+          revocation: null,
+        },
+      ],
+      reconciliation: [],
+    };
+    assert.deepEqual(parseBotNodeControlPollResponse(pollRes), pollRes);
+
+    const appBots = {
+      schemaVersion: 1,
+      bots: [
+        {
+          nodeId: fx.nodeId,
+          nodeDisplayName: "Primary Bot Node",
+          bot: descriptor,
+          role: "user",
+          grantEpoch: 1,
+          presence: "online",
+          presenceValidForMs: 55_000,
+        },
+      ],
+    };
+    assert.deepEqual(parseAppBotsResponse(appBots), appBots);
+
+    const connectReq = { nodeId: fx.nodeId, botId: fx.botId, registrationId: fx.registrationId };
+    assert.deepEqual(parseBotConnectRequest(connectReq), connectReq);
+    const connectRes = {
+      schemaVersion: 1,
+      binding: fx.binding,
+      lease: fx.signedLease,
+      presence: { nodeId: fx.nodeId, state: "online", validForMs: 50_000 },
+    };
+    assert.deepEqual(parseBotConnectResponse(connectRes), connectRes);
+
+    // Bot push contracts
+    assert.deepEqual(BOT_PUSH_KINDS, ["bot/turn-ended", "bot/confirm-request", "bot/schedule-fired"]);
+    const bpe = makeBotPushEventId(fx.nodeId, fx.botId, "bot/confirm-request", "main:bot_research:acc_1", "cfm_1", sha256Hex);
+    assert.equal(isBotPushEventId(bpe), true);
+    const bpd = `bpd_${b64urlEncode(randomBytes(24))}`;
+    const bps = `bps_${b64urlEncode(randomBytes(24))}`;
+    assert.equal(isBotPushDeliveryId(bpd), true);
+    assert.equal(isBotPushSubscriptionId(bps), true);
+    assert.equal(isBotPushDeliveryId(`pd_${b64urlEncode(randomBytes(24))}`), false);
+
+    const pushPub = {
+      schemaVersion: 1,
+      action: "publish",
+      requestId: "req_push_12345",
+      eventId: bpe,
+      botId: fx.botId,
+      accountId: fx.accountId,
+      threadId: "main:bot_research:acc_1",
+      kind: "bot/confirm-request",
+      confirmId: "cfm_1",
+      policyRevision: 10,
+      occurredAt: fx.now,
+      expiresAt: fx.now + 60_000,
+      online: false,
+    };
+    assert.deepEqual(parseBotPushEventRequest(pushPub), pushPub);
+    // Reject extra content field (zero content leakage)
+    assert.equal(parseBotPushEventRequest({ ...pushPub, text: "secret chat message" }), null);
+    // Confirm event without confirmId rejected
+    const { confirmId: _c, ...missingConfirm } = pushPub;
+    assert.equal(parseBotPushEventRequest(missingConfirm), null);
+
+    const pushRevoke = {
+      schemaVersion: 1,
+      action: "revoke",
+      requestId: "req_revoke_12345",
+      eventId: bpe,
+      expiresAt: fx.now + 60_000,
+    };
+    assert.deepEqual(parseBotPushEventRequest(pushRevoke), pushRevoke);
+    assert.deepEqual(
+      parseBotPushEventResponse({ schemaVersion: 1, eventId: bpe, state: "recorded", queued: 1, accepted: 0, invalidated: 0 }),
+      { schemaVersion: 1, eventId: bpe, state: "recorded", queued: 1, accepted: 0, invalidated: 0 },
+    );
+
+    const prefsReq = {
+      schemaVersion: 1,
+      requestId: "req_prefs_12345",
+      registrationId: fx.registrationId,
+      channelGeneration: 1,
+      nodeId: fx.nodeId,
+      botId: fx.botId,
+      revision: 1,
+      kinds: ["bot/turn-ended", "bot/confirm-request"],
+    };
+    assert.deepEqual(parseBotPushPreferencesRequest(prefsReq), prefsReq);
+    assert.deepEqual(
+      parseBotPushPreferencesResponse({ schemaVersion: 1, revision: 1, subscriptions: [{ kind: "bot/turn-ended", subscriptionId: bps }] }),
+      { schemaVersion: 1, revision: 1, subscriptions: [{ kind: "bot/turn-ended", subscriptionId: bps }] },
+    );
+
+    const statusReq = { schemaVersion: 1, registrationId: fx.registrationId, nodeId: fx.nodeId, botId: fx.botId };
+    assert.deepEqual(parseBotPushStatusRequest(statusReq), statusReq);
+    assert.deepEqual(
+      parseBotPushStatusResponse({ schemaVersion: 1, nodeAvailable: true, channelGeneration: 1, channelActive: true, channelState: "active" }),
+      { schemaVersion: 1, nodeAvailable: true, channelGeneration: 1, channelActive: true, channelState: "active" },
+    );
+
+    const resolveReq = { schemaVersion: 1, registrationId: fx.registrationId, deliveryId: bpd };
+    assert.deepEqual(parseBotPushResolveRequest(resolveReq), resolveReq);
+    const resolveRes = {
+      schemaVersion: 1,
+      targetKind: "bot",
+      nodeId: fx.nodeId,
+      botId: fx.botId,
+      threadId: "main:bot_research:acc_1",
+      kind: "bot/confirm-request",
+      confirmId: "cfm_1",
+      eventId: bpe,
+      expiresAt: fx.now + 60_000,
+    };
+    assert.deepEqual(parseBotPushResolveResponse(resolveRes), resolveRes);
+
+    const providerData = {
+      v: "1",
+      deliveryId: bpd,
+      subscriptionId: bps,
+      eventId: bpe,
+      channelGeneration: "1",
+      expiresAt: String(fx.now + 60_000),
+    };
+    assert.deepEqual(parseBotPushProviderData(providerData), providerData);
   });
 });
