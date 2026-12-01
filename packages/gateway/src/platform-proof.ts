@@ -7,7 +7,8 @@ import { PlatformHttpError, platformId, requirePlatform } from './platform-commo
 import { ed25519Fingerprint, verifyEd25519 } from './platform-signing.ts';
 import type { PlatformStore } from './platform-store.ts';
 
-export type ProofIdentity = { issuer: string; publicKey: string; keyFingerprint: string; loginSessionId: string | null; subject: PlatformSubject | null };
+export type ProofIdentity = { issuer: string; publicKey: string; keyFingerprint: string; loginSessionId: string | null;
+  subject: PlatformSubject | null; registrationId?: string | undefined };
 export type ProofRequest = { method: 'POST' | 'GET'; path: string; bodyDigest: string; purpose: PlatformProofPurpose; host: boolean };
 
 export class PlatformProofs {
@@ -30,18 +31,20 @@ export class PlatformProofs {
       const current = identity();
       const challenge = this.challenge(now, platformId('ch_'), randomBytes(32).toString('base64url'), request, current);
       this.store.db.prepare('DELETE FROM platform_challenges WHERE retain_until<=?').run(now);
-      this.store.db.prepare('INSERT INTO platform_challenges VALUES (?,?,?,?,NULL)')
-        .run(challenge.challengeId, platformCanonicalJson(challenge), current.keyFingerprint, challenge.expiresAt + PLATFORM_REPLAY_RETENTION_MS);
+      this.store.db.prepare(`INSERT INTO platform_challenges (id,payload,key_fingerprint,retain_until,registration_id) VALUES (?,?,?,?,?)`)
+        .run(challenge.challengeId, platformCanonicalJson(challenge), current.keyFingerprint,
+          challenge.expiresAt + PLATFORM_REPLAY_RETENTION_MS, current.registrationId ?? null);
       return challenge;
     });
   }
 
   private verify(now: number, id: string, proof: unknown, request: ProofRequest, identity: ProofIdentity): void {
-    const row = this.store.db.prepare('SELECT payload,key_fingerprint,consumed_at FROM platform_challenges WHERE id=?').get(id);
+    const row = this.store.db.prepare('SELECT payload,key_fingerprint,consumed_at,registration_id FROM platform_challenges WHERE id=?').get(id);
     requirePlatform(row, 'auth/invalid');
     requirePlatform(row.consumed_at === null, 'auth/replay');
     const stored = parsePlatformChallenge(JSON.parse(String(row.payload)));
     requirePlatform(stored && row.key_fingerprint === identity.keyFingerprint
+      && (row.registration_id ?? null) === (identity.registrationId ?? null)
       && identity.keyFingerprint === ed25519Fingerprint(identity.publicKey), 'auth/invalid');
     const expected = this.challenge(stored.issuedAt, id, stored.nonce, request, identity);
     requirePlatform(platformCanonicalJson(expected) === platformCanonicalJson(stored), 'auth/invalid');

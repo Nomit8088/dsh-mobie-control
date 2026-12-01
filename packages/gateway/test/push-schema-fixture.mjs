@@ -1,5 +1,14 @@
 // Reconstruct historical databases from the initialized current schema.
+export function removePersonalBotSchema(db) {
+  db.exec(`DROP TABLE IF EXISTS platform_bot_personal_operations; DROP TABLE IF EXISTS platform_bot_personal_items;
+    DROP TABLE IF EXISTS platform_bot_personal_nodes; DROP TABLE IF EXISTS platform_bot_personal_accounts;`);
+  if (db.prepare('PRAGMA table_info(platform_challenges)').all().some(row => row.name === 'registration_id')) {
+    db.exec('ALTER TABLE platform_challenges DROP COLUMN registration_id;');
+  }
+}
+
 export function removeBotSchema(db) {
+  removePersonalBotSchema(db);
   db.exec(`
     DROP TABLE IF EXISTS platform_bot_webhook_deliveries;
     DROP TABLE IF EXISTS platform_bot_push_deliveries;

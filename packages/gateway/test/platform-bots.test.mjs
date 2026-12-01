@@ -16,6 +16,9 @@ import {
   BOT_NODE_POLL_HEADER,
   BOT_NODE_PROOF_HEADER,
   PLATFORM_APP_BOTS_PATH,
+  PLATFORM_APP_PERSONAL_BOTS_PATH,
+  PLATFORM_APP_PERSONAL_BOT_OPERATIONS_PATH,
+  PLATFORM_BOT_NODE_PERSONAL_SYNC_PATH,
   PLATFORM_APP_BOT_PUSH_PREFERENCES_PATH,
   PLATFORM_APP_BOT_PUSH_RESOLVE_PATH,
   PLATFORM_APP_BOT_PUSH_STATUS_PATH,
@@ -32,12 +35,16 @@ import {
   PLATFORM_BOT_TRUST_KEYS_PATH,
   PLATFORM_BUSINESS_CONNECT_PATH,
   PLATFORM_KEY_PREPUBLISH_MS,
+  b64urlDecode,
   b64urlEncode,
   bootstrapBotTrust,
   botCanonicalJson,
   botNodeControlAckDigestBytes,
   botNodeHttpProofSigningBytes,
+  botPersonalCommandSigningBytes,
   makeBotPushEventId,
+  parseBotPersonalAppDirectory,
+  parseBotPersonalNodeSyncResponse,
   parseAppBotsResponse,
   parseBotConnectResponse,
   parseBotKeyset,
@@ -319,10 +326,10 @@ test('Schema v11->v12 lossless migration preserves DSH data, returns bot/keyset-
     await server1.close();
   }
 
-  // Verify SQLite upgraded to user_version = 12 and retained root account
+  // Verify SQLite upgraded to the current schema and retained the root account.
   const checkDb = new DatabaseSync(dbPath, { readOnly: true });
   try {
-    assert.equal(checkDb.prepare('PRAGMA user_version').get().user_version, 12);
+    assert.equal(checkDb.prepare('PRAGMA user_version').get().user_version, 13);
     assert.equal(checkDb.prepare('SELECT count(*) AS n FROM platform_users').get().n, 1);
   } finally {
     checkDb.close();
@@ -1006,4 +1013,231 @@ test('Bot control plane, Console Relationships UI, orthogonal DSH/Bot isolation,
   });
   assert.equal(newKeyPoll.status, 200);
   assert.equal(newKeyPoll.json.deliveries.length, 1);
+});
+
+test('personal Bot creation: eligibility, signed node apply, owner-only access, quota, disable, and replay', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'cetus-personal-bots-'));
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+  const dataDir = join(root, 'authority');
+  const witnessPath = join(root, 'witness', 'witness.sqlite');
+  const signingKeyPair = generateKeyPairSync('ed25519');
+  const keyPath = join(root, 'signer.pem');
+  writeFileSync(keyPath, pemKey(signingKeyPair), { mode: 0o600 });
+  assert.equal((await runCli(root, 'init', ['platform-init', '--data-dir', dataDir, '--origin', origin,
+    '--witness', witnessPath, '--signing-key-file', keyPath])).code, 0);
+  const boot = await runCli(root, 'bootstrap', ['platform-bootstrap', '--data-dir', dataDir, '--origin', origin,
+    '--witness', witnessPath, '--username', 'admin', '--display-name', 'Admin']);
+  assert.equal(boot.code, 0, boot.stderr);
+  const { token: adminToken } = JSON.parse(boot.stdout);
+  const baseNow = Date.now();
+  let now = baseNow;
+  const server = await startPlatform({
+    dbPath: join(dataDir, 'platform.sqlite'), witnessPath, origin, signingKey: pemKey(signingKeyPair), port: 0,
+    clock: { wall: () => now, monotonic: () => now - baseNow },
+  });
+  t.after(() => server.close());
+
+  const csrfPre = await sendHttp(server.port, 'GET', '/api/v1/auth/web-csrf');
+  await sendHttp(server.port, 'POST', '/api/v1/auth/activate', { token: adminToken, password: 'AdminPassword123!' }, {
+    Origin: origin, Cookie: csrfPre.headers['set-cookie'][0].split(';')[0], 'X-CSRF-Token': csrfPre.json.csrf,
+  });
+  const adminWeb = await loginWebAdmin(server.port, 'admin', 'AdminPassword123!');
+  const alice = await createAndActivateAppUser(server.port, adminWeb, 'alice', 'AlicePass123!');
+  const bob = await createAndActivateAppUser(server.port, adminWeb, 'bob', 'BobPass123!');
+
+  const nodeKey = generateKeyPairSync('ed25519');
+  const nodeId = `bn_${'2'.repeat(32)}`;
+  assert.equal((await botNodeRequest(server.port, 'POST', PLATFORM_BOT_NODE_REGISTER_PATH, {
+    nodeId, nodeKey, includePublicKey: true,
+    body: { schemaVersion: 1, nodeId, publicKey: rawKey(nodeKey.publicKey), displayName: 'Personal Node',
+      transport: 'public-wss', endpoint: 'wss://bots.example.com/bot/v1', tlsSpkiSha256B64: null, runtimeVersion: '0.1.0' },
+  })).status, 202);
+  const approve = new URLSearchParams({
+    csrf: adminWeb.csrf, workspaceAccount: alice.accountId, type: 'bot.node.approval.set', nodeId,
+    approval: 'yes', expectedRevision: '0', operationId: platformId('op_'),
+  }).toString();
+  assert.equal((await sendHttp(server.port, 'POST', '/admin/relationships', approve, {
+    Origin: origin, Cookie: adminWeb.cookie, 'Content-Type': 'application/x-www-form-urlencoded',
+  })).status, 303);
+  assert.equal((await botNodeRequest(server.port, 'POST', PLATFORM_BOT_NODE_REPORT_PATH, {
+    nodeId, nodeKey,
+    body: { schemaVersion: 1, reportRevision: 1, bots: [{
+      botId: 'researcher', displayName: 'Research Template', description: 'Template', avatar: null,
+      status: 'enabled', definitionRevision: 1, allowedModels: ['mock/model'], capabilityPacks: ['core', 'search'],
+    }] },
+  })).status, 200);
+
+  // The node attests that it supports personal templates before an account can be enabled.
+  const attest = await botNodeRequest(server.port, 'POST', PLATFORM_BOT_NODE_PERSONAL_SYNC_PATH, {
+    nodeId, nodeKey, body: { schemaVersion: 1, templateId: 'researcher', acknowledgements: [] },
+  });
+  assert.equal(attest.status, 200, attest.text);
+  assert.deepEqual(attest.json.commands, []);
+
+  const personalSettings = new URLSearchParams({
+    csrf: adminWeb.csrf, type: 'settings', target: `${nodeId}/researcher`, expectedRevision: '0', limit: '1', enabled: 'yes',
+  }).toString();
+  const settingsRes = await sendHttp(server.port, 'POST', `/admin/users/${alice.accountId}/personal-bots`, personalSettings, {
+    ...adminWeb.headers, 'Content-Type': 'application/x-www-form-urlencoded',
+  });
+  assert.equal(settingsRes.status, 303, settingsRes.text);
+  const accountPage = await sendHttp(server.port, 'GET', `/console/users/${alice.accountId}`, undefined, { Cookie: adminWeb.cookie });
+  assert.equal(accountPage.status, 200);
+  assert.match(accountPage.text, /个人 Bot/);
+  assert.match(accountPage.text, /已占用 0 \/ 1/);
+
+  const personalCall = (user, method, path, body) => appRequest(server.port, method, path, {
+    accessToken: user.accessToken, deviceId: user.deviceId, deviceKey: user.deviceKey,
+    registrationId: user.registrationId, body,
+  });
+  const emptyList = await personalCall(alice, 'GET', PLATFORM_APP_PERSONAL_BOTS_PATH);
+  assert.equal(emptyList.status, 200, emptyList.text);
+  const emptyDirectory = parseBotPersonalAppDirectory(emptyList.json);
+  assert.ok(emptyDirectory);
+  assert.deepEqual(emptyDirectory.creation, { limit: 1, used: 0, available: true });
+  assert.deepEqual(emptyDirectory.bots, []);
+
+  const operationId = platformId('op_');
+  const created = await personalCall(alice, 'POST', PLATFORM_APP_PERSONAL_BOT_OPERATIONS_PATH, {
+    operationId, type: 'create', displayName: 'Private Research', avatar: 'star:teal',
+  });
+  assert.equal(created.status, 200, created.text);
+  assert.equal(created.json.state, 'preparing');
+  assert.equal(created.json.displayName, 'Private Research');
+  const personalBotId = created.json.botId;
+
+  // A fresh personal Bot has no authorization visible to anyone, and a second account cannot modify it.
+  assert.equal((await personalCall(bob, 'GET', PLATFORM_APP_PERSONAL_BOTS_PATH)).json.bots.length, 0);
+  const bobUpdate = await personalCall(bob, 'POST', PLATFORM_APP_PERSONAL_BOT_OPERATIONS_PATH, {
+    operationId: platformId('op_'), type: 'update', nodeId, botId: personalBotId, expectedRevision: 1,
+    displayName: 'Hijacked', avatar: 'star:teal',
+  });
+  assert.equal(bobUpdate.status, 404);
+  const aliceBotsBefore = await appRequest(server.port, 'GET', PLATFORM_APP_BOTS_PATH, {
+    accessToken: alice.accessToken, deviceId: alice.deviceId, deviceKey: alice.deviceKey,
+  });
+  assert.equal(aliceBotsBefore.status, 200, aliceBotsBefore.text);
+  assert.equal(aliceBotsBefore.json.bots.length, 0);
+
+  // Retrying a create with the same operation ID returns the original Bot, never a second one.
+  const replayed = await personalCall(alice, 'POST', PLATFORM_APP_PERSONAL_BOT_OPERATIONS_PATH, {
+    operationId, type: 'create', displayName: 'Private Research', avatar: 'star:teal',
+  });
+  assert.equal(replayed.status, 200, replayed.text);
+  assert.equal(replayed.json.botId, personalBotId);
+  assert.equal(replayed.json.state, 'preparing');
+  const limit = await personalCall(alice, 'POST', PLATFORM_APP_PERSONAL_BOT_OPERATIONS_PATH, {
+    operationId: platformId('op_'), type: 'create', displayName: 'Second', avatar: 'moon:violet',
+  });
+  assert.equal(limit.status, 409);
+  assert.equal(limit.json.error, 'bot/personal-limit');
+
+  // Node fetches the signed upsert, applies it to Mastra, and ACKs with a sanitized descriptor.
+  const sync = await botNodeRequest(server.port, 'POST', PLATFORM_BOT_NODE_PERSONAL_SYNC_PATH, {
+    nodeId, nodeKey, body: { schemaVersion: 1, templateId: 'researcher', acknowledgements: [] },
+  });
+  assert.equal(sync.status, 200, sync.text);
+  const syncBody = parseBotPersonalNodeSyncResponse(sync.json);
+  assert.ok(syncBody);
+  assert.equal(syncBody.commands.length, 1);
+  const command = syncBody.commands[0];
+  assert.equal(command.payload.botId, personalBotId);
+  assert.equal(command.payload.ownerAccountId, alice.accountId);
+  assert.equal(command.payload.change.type, 'upsert');
+  const keyset = parseBotKeyset(parseBotSigned((await sendHttp(server.port, 'GET', PLATFORM_BOT_TRUST_KEYS_PATH)).json.keyset).payload);
+  const key = keyset.keys.find(candidate => candidate.kid === command.keyId);
+  assert.ok(key);
+  assert.ok(verifyEd25519(b64urlDecode(key.publicKey), botPersonalCommandSigningBytes(command.payload), b64urlDecode(command.signature)));
+
+  const descriptor = {
+    botId: personalBotId, displayName: 'Private Research', description: '', avatar: 'star:teal', status: 'enabled',
+    definitionRevision: 1, allowedModels: ['mock/model'], capabilityPacks: ['core', 'search'],
+  };
+  const ack = await botNodeRequest(server.port, 'POST', PLATFORM_BOT_NODE_PERSONAL_SYNC_PATH, {
+    nodeId, nodeKey,
+    body: { schemaVersion: 1, templateId: 'researcher', acknowledgements: [{
+      operationId, botId: personalBotId, revision: 1, status: 'applied', descriptor, error: null,
+    }] },
+  });
+  assert.equal(ack.status, 200, ack.text);
+  assert.equal(ack.json.commands.length, 0);
+  const preparing = await personalCall(alice, 'GET', PLATFORM_APP_PERSONAL_BOTS_PATH);
+  assert.equal(preparing.json.bots[0].state, 'preparing');
+
+  // The owner grant reaches the node through the normal signed policy; only then does it become usable.
+  let cursor = 0;
+  let granted = false;
+  for (let attempt = 0; attempt < 8 && !granted; attempt++) {
+    const policyPoll = await botNodeRequest(server.port, 'GET', PLATFORM_BOT_NODE_CONTROL_PATH, {
+      nodeId, nodeKey, poll: { afterCursor: cursor, reconcileOperationIds: [], waitMs: 0 },
+    });
+    assert.equal(policyPoll.status, 200, policyPoll.text);
+    const policyDelivery = policyPoll.json.deliveries[0];
+    if (!policyDelivery) break;
+    const policySnapshot = verifyBotSigned(policyDelivery.snapshot, {
+      purpose: 'bot-policy', issuer: keyset.issuer, audience: { kind: 'bot-node', nodeId }, keyset,
+      time: { now, lastTrustedNow: now, trusted: true }, verify: verifyEd25519,
+    });
+    assert.equal(policySnapshot.ok, true);
+    const bots = policySnapshot.value.payload.bots;
+    const grants = policySnapshot.value.payload.grants;
+    granted = bots.some(bot => bot.botId === personalBotId && bot.status === 'enabled')
+      && grants.some(grant => grant.botId === personalBotId && grant.accountId === alice.accountId
+        && grant.role === 'user' && grant.status === 'enabled');
+    const ackFields = {
+      operationId: policyDelivery.operationId, status: 'applied', resultRevision: policyDelivery.desiredRevision,
+      controlCursor: policyDelivery.cursor, error: null,
+    };
+    assert.equal((await botNodeRequest(server.port, 'POST', PLATFORM_BOT_NODE_CONTROL_ACKS_PATH, {
+      nodeId, nodeKey, body: { ...ackFields, resultDigest: sha256Hex(botNodeControlAckDigestBytes(nodeId, policyDelivery.desiredRevision, ackFields)) },
+    })).status, 200);
+    cursor = policyDelivery.cursor;
+  }
+  assert.equal(granted, true, 'personal Bot definition and owner grant must reach the node policy');
+
+  const ready = await personalCall(alice, 'GET', PLATFORM_APP_PERSONAL_BOTS_PATH);
+  assert.equal(ready.json.bots[0].state, 'ready');
+  const directory = await appRequest(server.port, 'GET', PLATFORM_APP_BOTS_PATH, {
+    accessToken: alice.accessToken, deviceId: alice.deviceId, deviceKey: alice.deviceKey,
+  });
+  assert.equal(directory.status, 200);
+  assert.deepEqual(directory.json.bots.map(item => [item.bot.botId, item.role]), [[personalBotId, 'user']]);
+  const connect = await personalCall(alice, 'POST', PLATFORM_BOT_CONNECT_PATH, {
+    nodeId, botId: personalBotId, registrationId: alice.registrationId,
+  });
+  assert.equal(connect.status, 200, connect.text);
+  assert.equal((await personalCall(bob, 'POST', PLATFORM_BOT_CONNECT_PATH, {
+    nodeId, botId: personalBotId, registrationId: bob.registrationId,
+  })).status, 403);
+
+  // Admin can stop a single personal Bot; access and the directory entry disappear while the quota is retained.
+  const disableRes = await sendHttp(server.port, 'POST', `/admin/users/${alice.accountId}/personal-bots`, new URLSearchParams({
+    csrf: adminWeb.csrf, type: 'disable', nodeId, botId: personalBotId, expectedRevision: '1', operationId: platformId('op_'),
+  }).toString(), { ...adminWeb.headers, 'Content-Type': 'application/x-www-form-urlencoded' });
+  assert.equal(disableRes.status, 303, disableRes.text);
+  const disabled = await personalCall(alice, 'GET', PLATFORM_APP_PERSONAL_BOTS_PATH);
+  assert.equal(disabled.json.bots[0].state, 'disabled');
+  const aliceBotsAfter = await appRequest(server.port, 'GET', PLATFORM_APP_BOTS_PATH, {
+    accessToken: alice.accessToken, deviceId: alice.deviceId, deviceKey: alice.deviceKey,
+  });
+  assert.equal(aliceBotsAfter.status, 200, aliceBotsAfter.text);
+  assert.equal(aliceBotsAfter.json.bots.length, 0);
+  assert.equal((await personalCall(alice, 'POST', PLATFORM_BOT_CONNECT_PATH, {
+    nodeId, botId: personalBotId, registrationId: alice.registrationId,
+  })).status, 403);
+  const deniedCreate = await personalCall(alice, 'POST', PLATFORM_APP_PERSONAL_BOT_OPERATIONS_PATH, {
+    operationId: platformId('op_'), type: 'create', displayName: 'After disable', avatar: 'leaf:teal',
+  });
+  assert.equal(deniedCreate.status, 409);
+  assert.equal(deniedCreate.json.error, 'bot/personal-limit');
+
+  // Disabling self-creation leaves existing Bots usable, but blocks new ones once the quota is raised.
+  assert.equal((await sendHttp(server.port, 'POST', `/admin/users/${alice.accountId}/personal-bots`, new URLSearchParams({
+    csrf: adminWeb.csrf, type: 'settings', target: `${nodeId}/researcher`, expectedRevision: '1', limit: '2', enabled: 'no',
+  }).toString(), { ...adminWeb.headers, 'Content-Type': 'application/x-www-form-urlencoded' })).status, 303);
+  const closed = await personalCall(alice, 'GET', PLATFORM_APP_PERSONAL_BOTS_PATH);
+  assert.equal(closed.json.creation, null);
+  assert.equal((await personalCall(alice, 'POST', PLATFORM_APP_PERSONAL_BOT_OPERATIONS_PATH, {
+    operationId: platformId('op_'), type: 'create', displayName: 'No eligibility', avatar: 'wave:blue',
+  })).status, 403);
 });

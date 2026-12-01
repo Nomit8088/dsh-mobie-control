@@ -7,6 +7,7 @@ import {
   PLATFORM_WEB_PROFILE_PATH, PLATFORM_WEB_WEBHOOKS_PATH, type PushKind, type WebhookSaveRequest,
 } from '@dsh-mobile/protocol';
 import { consoleRelationships, relationshipControlPath, relationshipsPath } from './platform-console-relationships.ts';
+import { consolePersonalBots } from './platform-console-personal-bots.ts';
 import { PlatformBots } from './platform-bots.ts';
 import { PlatformNas } from './platform-nas.ts';
 import { code, CONSOLE_ROUTES, consoleAccount, consoleCredential, consoleLogin, consolePersonal, consoleUsers, page, rows, time, type ConsoleContext } from './platform-console.ts';
@@ -273,7 +274,8 @@ export class PlatformWeb {
         return members.length ? [{ view, access: { members, grants: [] } }] : [];
       });
       return consoleAccount(context, account, relatedAccountAccess(phones.filter(phone => phone.accountId === account.accountId), memberships)
-        + accountResources(account.accountId, this.resources.list(accountId, { accountId: account.accountId }), new Map(hosts.map(v => [v.host.hostId, v.displayName])), true));
+        + accountResources(account.accountId, this.resources.list(accountId, { accountId: account.accountId }), new Map(hosts.map(v => [v.host.hostId, v.displayName])), true)
+        + consolePersonalBots(context, account.accountId, this.bots.personalAccountView(account.accountId, now)));
     });
   }
 
@@ -494,6 +496,7 @@ export class PlatformWeb {
       return true;
     }
     const accountAction = /^\/(?:api\/v1\/)?admin\/users\/(acc_[A-Za-z0-9_-]{22})\/(reinvite|reset|invitations|password-resets)$/.exec(path);
+    const personalBotAction = method === 'POST' ? /^\/admin\/users\/(acc_[A-Za-z0-9_-]{22})\/personal-bots$/.exec(path) : null;
     const operationPath = /^\/(?:api\/v1\/)?(?:admin\/)?operations\/(op_[A-Za-z0-9_-]{22})$/.exec(path);
     const sessionInventoryPath = /^\/api\/v1\/admin\/instances\/(h_[0-9a-f]{32})\/unassigned-sessions$/.exec(path);
     const webhookEdit = webhookEditPage.exec(path);
@@ -505,7 +508,7 @@ export class PlatformWeb {
       || path === CONSOLE_ROUTES.me || path === '/' || path === '/api/v1/me' || path === '/api/v1/me/instances' || path === '/api/v1/me/registrations'
       || path === CONSOLE_ROUTES.logout || path === '/api/v1/auth/logout' || path === CONSOLE_ROUTES.changePassword || path === '/api/v1/me/password'
       || path === CONSOLE_ROUTES.changeProfile || path === PLATFORM_WEB_PROFILE_PATH
-      || path === CONSOLE_ROUTES.createAccount || path === '/api/v1/admin/users' || accountAction || operationPath || sessionInventoryPath
+      || path === CONSOLE_ROUTES.createAccount || path === '/api/v1/admin/users' || accountAction || personalBotAction || operationPath || sessionInventoryPath
       || ['/api/v1/admin/instances', '/api/v1/admin/registrations', '/api/v1/admin/bot-nodes', '/api/v1/admin/bot-operations', '/api/v1/admin/audit', '/admin/control', '/api/v1/admin/control-operations', relationshipControlPath].includes(path);
     if (!known) return false;
     const session = cookie(req, sessionCookie);
@@ -551,6 +554,31 @@ export class PlatformWeb {
       return true;
     }
     const input = form ?? await jsonBody(req);
+    if (personalBotAction && form) {
+      const targetId = personalBotAction[1];
+      requirePlatform(accountCheck(targetId));
+      try {
+        if (form.type === 'settings') {
+          const fields = exact(form, { csrf: textCheck, type: literal('settings'), target: textCheck,
+            expectedRevision: revision, limit: positiveRevision, enabled: review });
+          const [nodeId, templateId, invalid] = fields.target.split('/');
+          requirePlatform(isBotNodeId(nodeId) && isBotId(templateId) && invalid === undefined);
+          this.bots.setPersonalBotAccount(accountId, targetId, { nodeId, templateId,
+            limit: Number(fields.limit), enabled: fields.enabled === 'yes', expectedRevision: Number(fields.expectedRevision) });
+        } else {
+          const fields = exact(form, { csrf: textCheck, type: literal('disable'), nodeId: isBotNodeId,
+            botId: isBotId, expectedRevision: positiveRevision, operationId: operationIdCheck });
+          this.bots.disablePersonalBot(accountId, targetId, fields.nodeId, fields.botId,
+            Number(fields.expectedRevision), fields.operationId);
+        }
+        this.redirect(res, `${userPath(targetId)}#personal-bots`);
+      } catch (error) {
+        if (!(error instanceof PlatformHttpError) || (error.status >= 500 && error.code !== 'bot/personal-unavailable')) throw error;
+        const detail = error.code === 'bot/personal-unavailable' ? '节点或模板暂不可用。' : '请核对账号、节点、模板和当前状态后重试。';
+        htmlResponse(res, error.status, page('个人 Bot 设置未保存', `<p role="alert">${detail}</p><p>${link(`${userPath(targetId)}#personal-bots`, '返回个人 Bot')}</p>`, context, CONSOLE_ROUTES.users));
+      }
+      return true;
+    }
     if (path === PLATFORM_WEB_WEBHOOKS_PATH) {
       const payload = parseWebhookSaveRequest(input);
       requirePlatform(payload);

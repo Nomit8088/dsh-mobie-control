@@ -26,7 +26,7 @@
 
 ## 设计规划
 
-- [独立 Bot 架构与权限设计](bot/architecture.md)记录独立 Bot 运行时（`packages/bot-runtime`）、三轨正交权限模型、P0 架构决策（ADR-1 至 ADR-7）与 M0–M4 落地计划（M0 原型与 M1 核心引擎闭环均已通过，具备进入 M2 条件）。
+- [独立 Bot 架构与权限设计](bot/architecture.md)记录独立 Bot 运行时（`packages/bot-runtime`）、三轨正交权限模型、P0 架构决策（ADR-1 至 ADR-8）、M0–M4 落地记录与 M4.5 个人 Bot 自建设计。
 
 ## 仓库维护
 

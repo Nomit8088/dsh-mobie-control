@@ -4,6 +4,11 @@
 
 ## Unreleased
 
+- 个人 Bot 自建（M4.5）：
+  - **创建与设置**：首页 Bots 区新增「创建 Bot」，创建页仅收集名称与预设头像（默认 `whale:blue`），受理后进入会话页等待节点就绪；「Bot 设置」支持改名/换头像、编辑「使用说明」与删除。欢迎语为本地固定文案，不产生模型调用；个人 Bot 名称与头像贯穿首页卡片、会话顶栏与回复署名。
+  - **可靠创建**：`BotStore` 新增 personal 分片，创建操作 ID 与未决结果写入安全存储，重启后可继续原请求；`preparing` 轮询 Gateway 状态，`ready` 后才连接 `/bot/v1`。旧 Gateway、无资格账号与关闭自建状态均温和降级，不显示创建入口。
+  - **边界**：首版个人 Bot 不协商定时任务、浏览器或任意脚本；使用说明仅保存在节点，账号共享日额度，退出/换号/登记代次变化清理个人状态与缓存。
+  - **验证**：`pnpm typecheck:app`、`pnpm test:app` 通过（1101 pass / 1 skipped，新增个人 Bot 状态与创建恢复单测）；真机创建流程、节点断线恢复与管理员停用待现场验收。
 - 独立 Bot 运行时接入与双形态 App（M4）：
   - **两层准入门控解耦**：拆分「手机登记获批」与「Tailscale Overlay 就绪」两层门控（`platform-admission-policy.ts` + `PlatformOverlay` `overlayRequired` 按需模式 + `PlatformAdmission`）；手机登记获批即进入首页并结束 `BootSplash`，纯 Bot 账号（0 台 DSH 实例）全程免调用 `POST /api/v1/overlay/enroll` 与启动内嵌 Tailscale，双形态账号在后台按需启用工作台网络且不阻塞顶部 Bots。
   - **Android 原生公网 WSS 与 Bot 推送扩展**：新增 `PublicWssPolicy.kt`、`PublicWssTransport.kt` 及 `PublicWssPolicyTest.kt`，基于系统 CA + SNI + 禁 3xx 与 `PlatformGenerationGate` 代次围栏承载 `/bot/v1` 公网连接，彻底隔离 Tailscale SOCKS 与 `DeviceControlRuntime`（硬禁远端 Bot 反向调用手机控制）；扩展 `CetusPushPolicy.kt` / `CetusPushStore.kt` / `CetusPushNotifications.kt` / `PlatformPush` 识别 `bpe_`/`bpd_`/`bps_` Bot 推送并在无需 Tailscale 就绪时经 `POST /api/v1/app/bot-push/resolve` 直达目标 Bot 会话，锁屏零正文泄露且与 DSH `pe_`/`pd_`/`ps_` 前缀严格隔离。

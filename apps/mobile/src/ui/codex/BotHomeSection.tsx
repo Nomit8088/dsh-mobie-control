@@ -1,9 +1,11 @@
 import { ActivityIndicator, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
-import type { AppBotDirectoryItem, BotCapabilityPack } from "@dsh-mobile/protocol";
-import type { BotStoreSnapshot } from "../../store/bot-store.ts";
+import type { AppBotDirectoryItem, BotCapabilityPack, BotPersonalItem } from "@dsh-mobile/protocol";
+import { canCreatePersonalBot, type BotStoreSnapshot } from "../../store/bot-store.ts";
+import { BotAvatar } from "./BotAvatar.tsx";
+import { personalBotError, personalBotStateLabel } from "./personal-bot-view.ts";
 import type { CachedBotSummary } from "../../store/bot-cache.ts";
 import { ActionButton, Badge, Card, Hint, text } from "./Primitives.tsx";
-import { ChevronRightIcon, DotIcon, RefreshIcon, SparkIcon } from "./icons.tsx";
+import { ChevronRightIcon, DotIcon, PlusIcon, RefreshIcon, SparkIcon } from "./icons.tsx";
 import { failureLabel } from "./platform-account-view.ts";
 import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
 
@@ -12,6 +14,7 @@ export interface BotHomeSectionProps {
   compact?: boolean;
   onOpenLocalAssistant: () => void;
   onOpenBot: (nodeId: string, botId: string) => void;
+  onCreateBot: () => void;
   onRefresh?: () => void;
 }
 
@@ -23,6 +26,8 @@ interface DisplayBotRow {
   readonly nodeDisplayName: string;
   readonly description: string;
   readonly packs: readonly BotCapabilityPack[];
+  readonly avatar: string | null;
+  readonly personalState?: BotPersonalItem["state"];
   readonly status: "online" | "offline" | "unknown" | "cached";
   readonly hasCache: boolean;
 }
@@ -48,6 +53,7 @@ function mergeDisplayBots(
         nodeId: item.nodeId,
         botId: item.bot.botId,
         displayName: item.bot.displayName,
+        avatar: item.bot.avatar,
         nodeDisplayName: item.nodeDisplayName,
         description: item.bot.description ?? "",
         packs: item.bot.capabilityPacks,
@@ -61,6 +67,7 @@ function mergeDisplayBots(
     nodeId: bot.nodeId,
     botId: bot.botId,
     displayName: bot.displayName,
+    avatar: bot.avatar,
     nodeDisplayName: bot.nodeDisplayName,
     description: bot.description,
     packs: bot.capabilityPacks,
@@ -73,6 +80,10 @@ function statusMeta(
   row: DisplayBotRow,
   colors: ReturnType<typeof useCodexColors>,
 ): { label: string; dotColor: string; tone: "online" | "warn" | "muted" } {
+  if (row.personalState && row.personalState !== "ready") {
+    const failed = row.personalState === "failed";
+    return { label: personalBotStateLabel[row.personalState], dotColor: failed ? colors.warn : colors.textTertiary, tone: failed ? "warn" : "muted" };
+  }
   if (row.status === "online") {
     return { label: "在线", dotColor: colors.online, tone: "online" };
   }
@@ -93,26 +104,47 @@ function statusMeta(
   };
 }
 
-function initialGlyph(name: string): string {
-  const trimmed = name.trim();
-  if (!trimmed) return "B";
-  return ([...trimmed][0] ?? "B").toUpperCase();
-}
-
 export function BotHomeSection({
   snapshot,
   compact = false,
   onOpenLocalAssistant,
   onOpenBot,
+  onCreateBot,
   onRefresh,
 }: BotHomeSectionProps) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
   const status = snapshot?.directoryStatus ?? "idle";
-  const refreshing = snapshot?.refreshingDirectory === true;
+  const personal = snapshot?.personal;
+  const refreshing = snapshot?.refreshingDirectory === true || personal?.refreshing === true;
   const unsupported = status === "unsupported";
   const keysetUpgrade = status === "keyset-upgrade-required";
-  const rows = unsupported ? [] : mergeDisplayBots(snapshot?.bots ?? [], snapshot?.cachedBots ?? []);
+  const managed = unsupported ? [] : mergeDisplayBots(snapshot?.bots ?? [], snapshot?.cachedBots ?? []);
+  const personalBots = personal?.directory?.bots ?? [];
+  const managedByKey = new Map(managed.map(row => [row.key, row]));
+  const rows = personalBots.flatMap((item): DisplayBotRow[] => {
+    const key = `${item.nodeId}:${item.botId}`;
+    const match = managedByKey.get(key);
+    managedByKey.delete(key);
+    if (item.state === "deleted") return [];
+    return [{ key, nodeId: item.nodeId, botId: item.botId, displayName: item.displayName, avatar: item.avatar,
+      nodeDisplayName: "个人 Bot", description: "", packs: match?.packs ?? [], status: match?.status ?? "unknown",
+      hasCache: match?.hasCache ?? false, personalState: item.state }];
+  }).concat([...managedByKey.values()]);
+  const createLabel = personal?.createIntent ? "继续创建" : personal && canCreatePersonalBot(personal) && !keysetUpgrade ? "创建 Bot" : null;
+  const createAction = createLabel && <Pressable accessibilityRole="button" accessibilityLabel={createLabel} onPress={onCreateBot}
+    style={({ pressed }) => [styles.createButton, { backgroundColor: pressed ? colors.bgPill : colors.bgElevated, borderColor: colors.border }]}>
+    <PlusIcon size={15} color={colors.text} />
+    <Text style={text(fonts.small, { color: colors.text, weight: "600" })}>{createLabel}</Text>
+  </Pressable>;
+  const emptyTitle = createLabel === "创建 Bot" ? "还没有个人 Bot" : "暂无已授权的远端 Bot";
+  const emptyDetail = createLabel === "创建 Bot" ? "创建后可在这里打开你的个人 Bot。"
+    : personal?.directory?.creation && !personal.directory.creation.available ? "当前没有可用的个人 Bot 名额。"
+      : unsupported ? "当前服务支持使用本机助手。" : "请联系平台管理员为你分配远端 Bot 权限，或先使用上方的本机助手。";
+  const showEmpty = rows.length === 0 && !createLabel?.startsWith("继续") && !personal?.error && !keysetUpgrade
+    && (status === "ready" || unsupported) && !personal?.refreshing;
+  const personalNotice = personal?.journalError ? "暂时无法读取本机的个人 Bot 创建记录。"
+    : personal?.error ? personalBotError(personal.error) : null;
   const errorText =
     status === "error" && snapshot?.directoryError
       ? failureLabel(snapshot.directoryError, "读取 Bot 目录")
@@ -126,8 +158,9 @@ export function BotHomeSection({
             Bots
           </Text>
           <View style={styles.headerRight}>
+            {createAction}
             {refreshing && <ActivityIndicator size="small" color={colors.textSecondary} />}
-            {!unsupported && onRefresh && (
+            {(!unsupported || personalNotice) && onRefresh && (
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel="刷新 Bot 列表"
@@ -189,11 +222,7 @@ export function BotHomeSection({
                   },
                 ]}
               >
-                <View style={[styles.compactAvatar, { backgroundColor: colors.bgElevated, borderColor: colors.border }]}>
-                  <Text style={text(fonts.small, { color: colors.text, weight: "600" })}>
-                    {initialGlyph(row.displayName)}
-                  </Text>
-                </View>
+                <BotAvatar avatar={row.avatar} name={row.displayName} size={32} />
                 <View style={styles.compactBody}>
                   <View style={styles.compactTitleLine}>
                     <DotIcon size={6} color={meta.dotColor} />
@@ -212,9 +241,9 @@ export function BotHomeSection({
         {keysetUpgrade && (
           <Hint style={styles.compactNotice}>当前安装包未启用新版远端 Bot 签名校验，请更新 App。</Hint>
         )}
-        {errorText && rows.length === 0 && (
-          <Hint style={styles.compactNotice}>{errorText}</Hint>
-        )}
+        {personalNotice && <Hint style={styles.compactNotice} accessibilityLiveRegion="polite">{personalNotice}</Hint>}
+        {errorText && rows.length === 0 && <Hint style={styles.compactNotice}>{errorText}</Hint>}
+        {showEmpty && <Hint style={styles.compactNotice}>{emptyTitle} · {emptyDetail}</Hint>}
       </View>
     );
   }
@@ -225,7 +254,10 @@ export function BotHomeSection({
         <Text accessibilityRole="header" style={text(fonts.header, { color: colors.text, weight: "600" })}>
           Bots
         </Text>
-        {refreshing && <ActivityIndicator size="small" color={colors.textSecondary} />}
+        <View style={styles.headerRight}>
+          {refreshing && <ActivityIndicator size="small" color={colors.textSecondary} />}
+          {createAction}
+        </View>
       </View>
 
       <Pressable
@@ -256,6 +288,11 @@ export function BotHomeSection({
         </View>
         <ChevronRightIcon size={12} color={colors.textTertiary} />
       </Pressable>
+
+      {personalNotice && <Card style={{ gap: metrics.space.sm }}>
+        <Hint accessibilityLiveRegion="polite">{personalNotice}</Hint>
+        {onRefresh && <ActionButton label="刷新个人 Bot" disabled={refreshing} onPress={onRefresh} style={{ minHeight: 44, alignSelf: "flex-start" }} />}
+      </Card>}
 
       {keysetUpgrade && (
         <Card style={{ gap: metrics.space.xs }}>
@@ -304,11 +341,7 @@ export function BotHomeSection({
               },
             ]}
           >
-            <View style={[styles.fullAvatar, { backgroundColor: colors.bgRow, borderColor: colors.borderStrong }]}>
-              <Text style={text(fonts.title, { color: colors.text, weight: "600" })}>
-                {initialGlyph(row.displayName)}
-              </Text>
-            </View>
+            <BotAvatar avatar={row.avatar} name={row.displayName} />
             <View style={styles.cardBody}>
               <View style={styles.cardTitleRow}>
                 <Text numberOfLines={1} style={text(fonts.body, { color: colors.text, weight: "600", flex: 1 })}>
@@ -341,12 +374,10 @@ export function BotHomeSection({
         );
       })}
 
-      {!unsupported && !keysetUpgrade && status === "ready" && rows.length === 0 && (
-        <Card style={{ gap: metrics.space.xs }}>
-          <Text style={text(fonts.body, { color: colors.text, weight: "600" })}>暂无已授权的远端 Bot</Text>
-          <Hint>请联系平台管理员为你分配远端 Bot 权限，或先使用上方的本机助手。</Hint>
-        </Card>
-      )}
+      {showEmpty && <Card style={{ gap: metrics.space.xs }}>
+        <Text style={text(fonts.body, { color: colors.text, weight: "600" })}>{emptyTitle}</Text>
+        <Hint>{emptyDetail}</Hint>
+      </Card>}
     </View>
   );
 }
@@ -368,10 +399,19 @@ const styles = StyleSheet.create({
     alignItems: "center",
     gap: metrics.space.xs,
   },
+  createButton: {
+    minHeight: 44,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: metrics.space.xs,
+    paddingHorizontal: metrics.space.md,
+    borderWidth: 1,
+    borderRadius: 14,
+  },
   smallIconBtn: {
-    width: 34,
-    height: 34,
-    borderRadius: 17,
+    width: 44,
+    height: 44,
+    borderRadius: 22,
     alignItems: "center",
     justifyContent: "center",
   },

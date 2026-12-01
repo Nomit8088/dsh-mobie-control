@@ -30,6 +30,7 @@ Bridge 声明 DSH `>=0.2.1-rc.2 <0.3.0`。升级宿主时按[宿主实现事实]
 | 宿主机开发预览 | `dev-preview/v1` 仅在独占模式且 Bridge 启用预览时协商。旧 Bridge 未声明时 App 自动隐藏入口；新 Bridge 搭配缺少 `devPreviewStart` 原生方法的旧 APK 时显式提示更新安装包，不回退明文直连或外部浏览器；缺少原生截屏方法时提示使用系统截屏后从相册添加。 |
 | 手机控制 | `device-control/v2` 独立协商，远端执行还需 App 接线及手机自身授权。目前托管 App 的控制入口面向本地助手。 |
 | Android 原生扩展 | 原生模块按实际存在性开放语音、诊断、预览及剪贴板能力。新增原生接线须重建 APK 并按目标设备验证。 |
+| 个人 Bot 自建 | 需要 Gateway Schema v13 的 `/api/v1/app/bots/personal` 与 `/api/v1/bot-nodes/personal/sync`、配置了 `personalBotTemplateId` 的 `bot-runtime`，以及支持 `bot/v1/personal-settings` 的新 App。旧 Gateway 返回 404/405/501 时 App 隐藏创建入口并保留原有 Bot 列表；未配置个人模板的节点不进入可选节点；旧 App 继续使用原有 `/api/v1/app/bots` 与聊天协议。 |
 
 同一业务版本中的可选能力以客户端和服务端的协商交集开放。新增字段缺失时按约定降级或显示未知；必需字段、签名上下文和旧语义变化按破坏性变更处理。字段和响应见[业务协议](protocol.md)。
 
@@ -45,7 +46,7 @@ Bridge 声明 DSH `>=0.2.1-rc.2 <0.3.0`。升级宿主时按[宿主实现事实]
 | --- | --- |
 | 产品版本 | 各包独立递增。App 同步 Expo 版本与 `versionCode`；产品 tag 固定该版协议、lockfile 与脚本。 |
 | 内部 protocol 版本 | 内部 workspace 依赖，运行时用线协议及 capability 决定兼容性。 |
-| 共享接口 | 验证所有消费者、可选能力组合、缺失降级及不同协议版本拒绝。 |
+| 共享接口 | 验证所有消费者、可选能力组合、缺失降级及不同协议版本拒绝。个人 Bot 的 create/update/delete 操作 ID、节点命令签名域与 ACK 摘要均须按原值重放；过期或已撤销的节点命令不得再产生定义。 |
 | App 原生或更新信任 | 重建并签名 APK，核对安装顺序、更新公钥、包签名及真机链路。 |
 | Bridge / Gateway 源码 | 重建依赖和跟踪的 `lib`，按目标 DSH 或网关部署验证。 |
 

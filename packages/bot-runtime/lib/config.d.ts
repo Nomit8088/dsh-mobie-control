@@ -1,4 +1,5 @@
 import { type BotCapabilityPack, type BotDefinitionStatus, type BotDescriptor, type BotTransportKind } from "@dsh-mobile/protocol";
+import { type BotLedger, type PersonalBotDefinition } from "./ledger.ts";
 import type { BotActorQuotas } from "./types.ts";
 export declare const DEFAULT_MAX_DAILY_SEARCHES = 50;
 export declare const DEFAULT_MAX_DAILY_BROWSER_PAGES = 100;
@@ -84,8 +85,15 @@ export interface BotRuntimeConfig {
     readonly defaultQuotas?: Partial<BotActorQuotas>;
     readonly browser?: Partial<BotBrowserConfig>;
     readonly providers?: Readonly<Record<string, BotModelProviderConfig>>;
+    readonly personalBotTemplateId?: string;
     readonly bots: readonly BotDefinitionConfig[];
 }
+export interface EffectiveBotDefinition extends BotDefinitionConfig {
+    readonly personalOwnerAccountId?: string;
+}
+export declare function getPersonalBotTemplate(config: BotRuntimeConfig): BotDefinitionConfig | undefined;
+export declare function resolvePersonalBotDefinition(config: BotRuntimeConfig, definition: PersonalBotDefinition): EffectiveBotDefinition | undefined;
+export declare function getEffectiveBotDefinition(config: BotRuntimeConfig, staticBots: ReadonlyMap<string, BotDefinitionConfig>, ledger: BotLedger, botId: string): EffectiveBotDefinition | undefined;
 export interface ResolvedProviderCredentials {
     readonly providerId: string;
     readonly apiKey?: string;
@@ -113,4 +121,5 @@ export declare function resolveProviderCredentials(config: BotRuntimeConfig, pro
  * Projects sanitized Bot descriptors safe to report to Gateway or return to clients.
  * Strips local-only fields (`systemPrompt`, provider secrets, `dataDir`, internal paths).
  */
+export declare function projectBotDescriptor(bot: BotDefinitionConfig): BotDescriptor;
 export declare function projectBotCatalog(config: BotRuntimeConfig): BotDescriptor[];

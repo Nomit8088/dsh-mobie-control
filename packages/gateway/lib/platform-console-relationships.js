@@ -27,7 +27,7 @@ export function consoleRelationships(context, accounts, instances, phones, resou
         nas: nas.map(r => ({ id: r.resourceId, kind: 'nas', name: r.displayName, accounts: r.accounts, paths: r.paths })),
         botNodes: botNodes.map(n => ({ id: n.nodeId, kind: 'botNode', name: n.displayName, transport: n.transport,
             approval: n.approval, status: n.status, contact: n.contact, policy: n.policy, revision: n.desiredRevision,
-            appliedRevision: n.appliedRevision, runtimeVersion: n.runtimeVersion })),
+            appliedRevision: n.appliedRevision, runtimeVersion: n.runtimeVersion, personalBotCount: n.personalBotCount })),
         bots: botNodes.flatMap(n => n.bots.map(b => ({ id: `${n.nodeId}_${b.botId}`, kind: 'bot', nodeId: n.nodeId, botId: b.botId,
             name: b.displayName, description: b.description, status: b.status, definitionRevision: b.definitionRevision,
             capabilityPacks: b.capabilityPacks, allowedModels: b.allowedModels, grants: b.grants }))),

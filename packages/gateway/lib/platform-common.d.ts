@@ -1,5 +1,5 @@
 import { BOT_KEYSET_UPGRADE_REQUIRED_CODE, type PlatformErrorCode } from '@dsh-mobile/protocol';
-export type GatewayHttpErrorCode = PlatformErrorCode | typeof BOT_KEYSET_UPGRADE_REQUIRED_CODE;
+export type GatewayHttpErrorCode = PlatformErrorCode | typeof BOT_KEYSET_UPGRADE_REQUIRED_CODE | 'bot/personal-limit' | 'bot/personal-unavailable';
 export declare class PlatformHttpError extends Error {
     readonly status: number;
     readonly code: GatewayHttpErrorCode;

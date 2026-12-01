@@ -6,6 +6,7 @@ export type ProofIdentity = {
     keyFingerprint: string;
     loginSessionId: string | null;
     subject: PlatformSubject | null;
+    registrationId?: string | undefined;
 };
 export type ProofRequest = {
     method: 'POST' | 'GET';

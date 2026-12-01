@@ -17,7 +17,10 @@ import { bytesToHex } from "@noble/hashes/utils.js";
 import {
   BOT_ALLOWED_ATTACHMENT_MIME_TYPES,
   BOT_DEFAULT_LIMITS,
+  BOT_CAP_PERSONAL_SETTINGS,
   BotError,
+  parseBotPersonalMutation,
+  parseBotPersonalSettings,
   base64Decode,
   b64urlEncode,
   type AppBotDirectoryItem,
@@ -30,6 +33,10 @@ import {
   type BotHistoryItem,
   type BotHistoryPage,
   type BotPendingConfirmation,
+  type BotPersonalAppDirectory,
+  type BotPersonalAvatar,
+  type BotPersonalItem,
+  type BotPersonalMutation,
   type BotPushFrame,
   type BotSchedule,
   type BotScheduleCreateArgs,
@@ -41,10 +48,13 @@ import type {
   AppBotsDirectoryResult,
   PlatformAccountClient,
   PlatformAccountFailure,
+  PlatformAccountResult,
 } from "../agent/platform-account.ts";
 import { encodeBase64 } from "../preview/model.ts";
 import type { DeviceCrypto } from "../contracts/crypto.ts";
 import type { PlatformSessionRecord } from "../contracts/platform-session.ts";
+import { platformGenerationMatches } from "../contracts/platform-transport.ts";
+import type { KeyValueStore } from "../contracts/storage.ts";
 import type { PinnedTransport, PublicWssTransport } from "../contracts/transport.ts";
 import { connectBotSession, type BotConnectionHandle } from "../transport/bot-connection.ts";
 import { BotCache, type BotCacheRegistration, type BotCacheScopeTuple, type CachedBotSummary } from "./bot-cache.ts";
@@ -133,6 +143,7 @@ export interface ActiveBotSessionSnapshot {
   readonly historyCursor: string | null;
   readonly hasMoreHistory: boolean;
   readonly loadingHistory: boolean;
+  readonly historyLoaded: boolean;
   readonly streaming: BotStreamingTurn | null;
   readonly inFlightRequest: BotInFlightTurnRequest | null;
   readonly pendingConfirmations: readonly BotConfirmationEntry[];
@@ -147,6 +158,37 @@ export interface ActiveBotSessionSnapshot {
   readonly lastError: string | null;
 }
 
+type PersonalCreateIntent = Extract<BotPersonalMutation, { type: "create" }>;
+
+interface PersonalBotsSnapshot {
+  readonly scope: number | null;
+  readonly status: "idle" | "ready" | "unsupported" | "error";
+  readonly refreshing: boolean;
+  readonly directory: BotPersonalAppDirectory | null;
+  readonly error: PlatformAccountFailure | null;
+  readonly createIntent: PersonalCreateIntent | null;
+  readonly submitting: boolean;
+  readonly journalError: boolean;
+}
+
+const emptyPersonalBots: PersonalBotsSnapshot = {
+  scope: null, status: "idle", refreshing: false, directory: null, error: null,
+  createIntent: null, submitting: false, journalError: false,
+};
+
+export function canCreatePersonalBot(personal: PersonalBotsSnapshot): boolean {
+  return personal.scope !== null && personal.status === "ready" && personal.error === null && !personal.journalError
+    && personal.directory?.creation?.available === true && !personal.createIntent && !personal.submitting;
+}
+
+function stalePersonalRequest() {
+  return { ok: false, error: "stale-generation", recoverable: true } as const;
+}
+
+function unknownPersonalOutcome(failure: PlatformAccountFailure): boolean {
+  return failure.recoverable === true && (failure.status === undefined || failure.status >= 500);
+}
+
 export interface BotStoreSnapshot {
   readonly directoryStatus: BotDirectoryStatus;
   readonly bots: readonly AppBotDirectoryItem[];
@@ -154,6 +196,7 @@ export interface BotStoreSnapshot {
   readonly directoryError: PlatformAccountFailure | null;
   readonly refreshingDirectory: boolean;
   readonly checkedAt: number | null;
+  readonly personal: PersonalBotsSnapshot;
   readonly active: ActiveBotSessionSnapshot | null;
 }
 
@@ -166,7 +209,8 @@ export interface BotStoreOptions {
     | "ensureBusinessTime"
     | "sampleTrustedTime"
     | "currentGeneration"
-  >;
+  > & Partial<Pick<PlatformAccountClient, "listPersonalBots" | "mutatePersonalBot">>;
+  readonly personalStorage?: Pick<KeyValueStore, "get" | "set" | "delete">;
   readonly crypto: DeviceCrypto;
   readonly publicTransport: PublicWssTransport;
   readonly pinnedTransport?: Pick<PinnedTransport, "openSocket">;
@@ -246,6 +290,12 @@ export class BotStore {
   private sessionGeneration = 0;
 
   private directoryAbort: AbortController | null = null;
+  private personalAbort: AbortController | null = null;
+  private mutationAbort: AbortController | null = null;
+  private personalPoll: ReturnType<typeof setTimeout> | null = null;
+  private personalScope = 0;
+  private personalStorageKey: string | null = null;
+  private personalJournal: Promise<void> = Promise.resolve();
   private connectAbort: AbortController | null = null;
   private connection: BotConnectionHandle | null = null;
   private lastTrackedTurn: { turnId: string; lastSeq: number } | null = null;
@@ -264,6 +314,7 @@ export class BotStore {
       directoryError: null,
       refreshingDirectory: false,
       checkedAt: null,
+      personal: emptyPersonalBots,
       active: null,
     };
     options.cache.subscribe(() => {
@@ -324,6 +375,10 @@ export class BotStore {
     } else {
       this.directoryAbort?.abort();
       this.directoryAbort = null;
+      this.personalAbort?.abort();
+      this.personalAbort = null;
+      if (this.snapshot.personal.refreshing) this.setPersonal({ refreshing: false });
+      this.schedulePersonalPoll();
     }
   }
 
@@ -334,6 +389,12 @@ export class BotStore {
     this.registration = registration;
     this.options.cache.confirmRegistration(registration);
     if (changed) {
+      this.resetPersonalAuthorization();
+      if (registration && this.owner && this.options.account.listPersonalBots) {
+        this.setPersonal({ scope: this.personalScope });
+        this.restorePersonalCreateIntent(this.owner, registration);
+        if (this.foreground) void this.refreshPersonalDirectory();
+      }
       // Registration revoked or epoch bumped: tear down any active connection immediately.
       if (this.connection || this.connectAbort) {
         this.teardownConnection("registration-changed");
@@ -362,6 +423,7 @@ export class BotStore {
     this.registration = null;
     this.directoryAbort?.abort();
     this.directoryAbort = null;
+    this.resetPersonalAuthorization();
     this.teardownConnection("session-invalidated");
     this.options.publicTransport.closeAll?.();
     this.options.cache.setSession(null);
@@ -372,6 +434,7 @@ export class BotStore {
       directoryError: null,
       refreshingDirectory: false,
       checkedAt: null,
+      personal: emptyPersonalBots,
       active: null,
     });
   }
@@ -383,6 +446,10 @@ export class BotStore {
 
   async refreshDirectory(): Promise<void> {
     this.syncSession();
+    await Promise.all([this.refreshBotDirectory(), this.refreshPersonalDirectory()]);
+  }
+
+  private async refreshBotDirectory(): Promise<void> {
     const session = this.owner;
     if (!session) return;
     const gen = this.sessionGeneration;
@@ -428,10 +495,13 @@ export class BotStore {
       return;
     }
 
-    const bots = payload.bots;
-    if (this.registration) {
-      this.options.cache.reconcileDirectory(bots);
-    }
+    const bots = payload.bots.flatMap(item => {
+      const personal = this.findPersonalBot(item.nodeId, item.bot.botId);
+      if (!personal) return [item];
+      if (personal.state !== "ready") return [];
+      return [{ ...item, bot: { ...item.bot, displayName: personal.displayName, avatar: personal.avatar } }];
+    });
+    if (this.registration) this.options.cache.reconcileDirectory(bots);
 
     // Check if the currently open Bot was removed from the directory or had its grantEpoch changed.
     const active = this.snapshot.active;
@@ -439,7 +509,9 @@ export class BotStore {
     if (active) {
       const match = bots.find(b => b.nodeId === active.nodeId && b.bot.botId === active.botId);
       const currentGrantEpoch = active.context?.authEpoch.botGrant;
-      if (!match || (currentGrantEpoch !== undefined && match.grantEpoch !== currentGrantEpoch)) {
+      const personal = this.findPersonalBot(active.nodeId, active.botId);
+      const awaitingFirstGrant = personal?.state === "ready" && currentGrantEpoch === undefined;
+      if ((!match && !awaitingFirstGrant) || (match && currentGrantEpoch !== undefined && match.grantEpoch !== currentGrantEpoch)) {
         this.teardownConnection("grant-changed");
         this.options.cache.retireBot(active.nodeId, active.botId);
         nextActive = {
@@ -451,7 +523,7 @@ export class BotStore {
           revokedReason: "grant_revoked",
           lastError: "该 Bot 的授权已撤销或变更，本地缓存已清理",
         };
-      } else {
+      } else if (match) {
         nextActive = {
           ...active,
           displayName: match.bot.displayName,
@@ -473,11 +545,207 @@ export class BotStore {
     });
   }
 
+  private setPersonal(update: Partial<PersonalBotsSnapshot>): void {
+    this.publish({ ...this.snapshot, personal: { ...this.snapshot.personal, ...update } });
+    this.schedulePersonalPoll();
+  }
+
+  private schedulePersonalPoll(): void {
+    if (this.personalPoll) clearTimeout(this.personalPoll);
+    this.personalPoll = null;
+    const personal = this.snapshot.personal;
+    if (!this.foreground || personal.refreshing || !personal.directory?.bots.some(item => item.state === "preparing" || item.state === "deleting")) return;
+    this.personalPoll = setTimeout(() => {
+      this.personalPoll = null;
+      void this.refreshPersonalDirectory();
+    }, personal.error ? 10_000 : 3_000);
+  }
+
+  private resetPersonalAuthorization(): void {
+    this.personalScope++;
+    this.personalAbort?.abort();
+    this.personalAbort = null;
+    this.mutationAbort?.abort();
+    this.mutationAbort = null;
+    this.clearPersonalCreateJournal();
+    this.personalStorageKey = null;
+    this.setPersonal(emptyPersonalBots);
+  }
+
+  private restorePersonalCreateIntent(session: PlatformSessionRecord, registration: BotCacheRegistration): void {
+    const storage = this.options.personalStorage;
+    if (!storage) return;
+    const scope = this.personalScope;
+    const tuple = [session.platformOrigin, session.platformId, session.accountId, session.loginSessionId,
+      session.deviceId, session.deviceKeyFingerprint, registration.registrationId, registration.epoch];
+    const key = `cetus.bot.personal.create.v1.${this.sha256Hex(new TextEncoder().encode(JSON.stringify(tuple)))}`;
+    this.personalStorageKey = key;
+    this.personalJournal = this.personalJournal.then(async () => {
+      if (this.personalScope !== scope) return;
+      try {
+        const saved = await storage.get(key);
+        if (this.personalScope !== scope) return;
+        const intent = saved === null ? null : parseBotPersonalMutation(JSON.parse(saved));
+        this.setPersonal({ createIntent: intent?.type === "create" ? intent : null });
+      } catch {
+        if (this.personalScope === scope) this.setPersonal({ journalError: true });
+      }
+    });
+  }
+
+  private clearPersonalCreateJournal(): void {
+    const key = this.personalStorageKey;
+    if (key) this.personalJournal = this.personalJournal.then(() => this.options.personalStorage?.delete(key)).catch(() => {});
+  }
+
+  async refreshPersonalDirectory(): Promise<void> {
+    const registration = this.registration;
+    const account = this.options.account;
+    const scope = this.snapshot.personal.scope;
+    if (!registration || scope === null || !account.listPersonalBots || this.personalAbort) return;
+    const generation = account.currentGeneration();
+    const controller = new AbortController();
+    this.personalAbort = controller;
+    const current = () => !controller.signal.aborted && this.personalScope === scope
+      && platformGenerationMatches(generation, account.currentGeneration())
+      && sameSession(this.owner, account.getAuthorizedSession());
+    this.setPersonal({ refreshing: true });
+    try {
+      await this.personalJournal;
+      if (!current()) return;
+      const result = await account.listPersonalBots(registration.registrationId, controller.signal);
+      if (!current()) return;
+      if (!result.ok) {
+        this.setPersonal({ status: "error", error: result });
+        return;
+      }
+      const directory = result.value;
+      const becameReady = directory?.bots.some(item => item.state === "ready"
+        && this.findPersonalBot(item.nodeId, item.botId)?.state === "preparing");
+      const intent = this.snapshot.personal.createIntent;
+      const reconciled = !this.snapshot.personal.submitting && intent
+        && directory?.bots.some(item => item.operationId === intent.operationId);
+      if (reconciled) this.clearPersonalCreateJournal();
+      this.setPersonal({ status: directory ? "ready" : "unsupported", error: null, directory,
+        ...(reconciled ? { createIntent: null } : {}) });
+      this.enforcePersonalAvailability();
+      if (becameReady) void this.refreshBotDirectory();
+    } catch {
+      if (current()) this.setPersonal({ status: "error", error: { ok: false, error: "network", recoverable: true } });
+    } finally {
+      if (this.personalAbort === controller) {
+        this.personalAbort = null;
+        this.setPersonal({ refreshing: false });
+      }
+    }
+  }
+
+  findPersonalBot(nodeId: string, botId: string): BotPersonalItem | undefined {
+    return this.snapshot.personal.directory?.bots.find(item => item.nodeId === nodeId && item.botId === botId);
+  }
+
+  async newPersonalOperationId(): Promise<string> {
+    return `op_${b64urlEncode(await this.options.crypto.randomBytes(16))}`;
+  }
+
+  async createPersonalBot(scope: number, displayName: string, avatar: BotPersonalAvatar): Promise<PlatformAccountResult<BotPersonalItem>> {
+    const personal = this.snapshot.personal;
+    if (personal.scope !== scope) return stalePersonalRequest();
+    let intent = personal.createIntent;
+    if (!intent) {
+      if (!canCreatePersonalBot(personal)) return { ok: false, error: "conflict", recoverable: true };
+      let operationId: string;
+      try { operationId = await this.newPersonalOperationId(); }
+      catch { return { ok: false, error: "storage", recoverable: true }; }
+      intent = this.snapshot.personal.createIntent ?? { type: "create", operationId, displayName: displayName.trim(), avatar };
+    }
+    return this.mutatePersonalBot(scope, intent);
+  }
+
+  async mutatePersonalBot(scope: number, input: BotPersonalMutation): Promise<PlatformAccountResult<BotPersonalItem>> {
+    const registration = this.registration;
+    const account = this.options.account;
+    if (!registration || this.snapshot.personal.scope !== scope || !account.mutatePersonalBot) return stalePersonalRequest();
+    if (this.mutationAbort) return { ok: false, error: "conflict", recoverable: true };
+    const mutation = parseBotPersonalMutation(input);
+    if (!mutation) return { ok: false, error: "invalid-input", recoverable: false };
+    if (mutation.type !== "create" && !this.findPersonalBot(mutation.nodeId, mutation.botId)) return stalePersonalRequest();
+    const generation = account.currentGeneration();
+    const controller = new AbortController();
+    this.mutationAbort = controller;
+    const current = () => !controller.signal.aborted && this.personalScope === scope
+      && platformGenerationMatches(generation, account.currentGeneration())
+      && sameSession(this.owner, account.getAuthorizedSession());
+    this.setPersonal({ submitting: true });
+    try {
+      if (mutation.type === "create") {
+        const key = this.personalStorageKey;
+        if (key && this.snapshot.personal.createIntent?.operationId !== mutation.operationId) {
+          const write = this.personalJournal.then(async () => {
+            if (current()) await this.options.personalStorage?.set(key, JSON.stringify(mutation));
+          });
+          this.personalJournal = write.catch(() => {});
+          try { await write; }
+          catch { return { ok: false, error: "storage", recoverable: true }; }
+        }
+        if (this.personalScope === scope) this.setPersonal({ createIntent: mutation });
+      }
+      if (!current()) return stalePersonalRequest();
+      let result: PlatformAccountResult<BotPersonalItem>;
+      try { result = await account.mutatePersonalBot(registration.registrationId, mutation, controller.signal); }
+      catch { result = { ok: false, error: "network", recoverable: true }; }
+      if (!current()) return stalePersonalRequest();
+      if (result.ok && mutation.type !== "create" && (result.value.botId !== mutation.botId || result.value.nodeId !== mutation.nodeId)) {
+        result = { ok: false, error: "invalid-response", recoverable: true };
+      }
+      if (mutation.type === "create" && (result.ok || !unknownPersonalOutcome(result))) {
+        this.clearPersonalCreateJournal();
+        this.setPersonal({ createIntent: null });
+      }
+      if (result.ok) {
+        const existing = this.snapshot.personal.directory;
+        const item = result.value;
+        const bots = existing?.bots ?? [];
+        const otherBots = bots.filter(bot => bot.nodeId !== item.nodeId || bot.botId !== item.botId);
+        const previous = this.findPersonalBot(item.nodeId, item.botId);
+        this.personalAbort?.abort();
+        this.personalAbort = null;
+        this.setPersonal({ directory: {
+          schemaVersion: 1, creation: mutation.type === "update" ? existing?.creation ?? null : null,
+          bots: [...otherBots, previous && previous.revision > item.revision ? previous : item],
+        }, refreshing: false });
+        this.enforcePersonalAvailability();
+        if (item.state === "ready" || item.state === "deleted" || item.state === "deleting") void this.refreshBotDirectory();
+        void this.refreshPersonalDirectory();
+      } else if (result.status !== undefined) {
+        void this.refreshPersonalDirectory();
+      }
+      return result;
+    } finally {
+      if (this.mutationAbort === controller) {
+        this.mutationAbort = null;
+        this.setPersonal({ submitting: false });
+      }
+    }
+  }
+
+  private enforcePersonalAvailability(): void {
+    const active = this.snapshot.active;
+    for (const item of this.snapshot.personal.directory?.bots ?? []) {
+      if (item.state === "ready") continue;
+      if (active?.nodeId === item.nodeId && active.botId === item.botId) this.closeBot();
+      if (item.state !== "preparing") this.options.cache.retireBot(item.nodeId, item.botId);
+    }
+  }
+
   /** Open a Bot session: hydrates encrypted offline cache immediately, then connects `/bot/v1`. */
   async openBot(nodeId: string, botId: string): Promise<void> {
     this.syncSession();
     const session = this.owner;
     if (!session) return;
+
+    const personal = this.findPersonalBot(nodeId, botId);
+    if (personal && personal.state !== "ready") return;
 
     // Tear down any previous bot connection
     if (this.snapshot.active && (this.snapshot.active.nodeId !== nodeId || this.snapshot.active.botId !== botId)) {
@@ -506,7 +774,7 @@ export class BotStore {
     const activeSnapshot: ActiveBotSessionSnapshot = {
       nodeId,
       botId,
-      displayName: dirEntry?.bot.displayName ?? cachedEntry?.displayName ?? botId,
+      displayName: personal?.displayName ?? dirEntry?.bot.displayName ?? cachedEntry?.displayName ?? botId,
       nodeDisplayName: dirEntry?.nodeDisplayName ?? cachedEntry?.nodeDisplayName ?? nodeId,
       description: dirEntry?.bot.description ?? cachedEntry?.description ?? "",
       connectionState: "connecting",
@@ -517,6 +785,7 @@ export class BotStore {
       historyCursor: null,
       hasMoreHistory: cachedHistory?.partial ?? false,
       loadingHistory: false,
+      historyLoaded: false,
       streaming: null,
       inFlightRequest: null,
       pendingConfirmations: [],
@@ -718,6 +987,7 @@ export class BotStore {
       this.updateActive(a => ({
         ...a,
         messages: merged,
+        historyLoaded: true,
         historyCursor: historyRaw.nextCursor,
         hasMoreHistory: historyRaw.hasMore,
       }));
@@ -1309,6 +1579,28 @@ export class BotStore {
 
   // ----- Personal Schedules CRUD (`bot/schedule/*`) -----------------------
 
+  async personalSettings(nodeId: string, botId: string, update?: { expectedRevision: number; instructions: string }, signal?: AbortSignal) {
+    const conn = this.connection;
+    const active = this.snapshot.active;
+    const scope = this.snapshot.personal.scope;
+    const generation = this.options.account.currentGeneration();
+    const current = () => this.connection === conn && !signal?.aborted && scope === this.snapshot.personal.scope
+      && platformGenerationMatches(generation, this.options.account.currentGeneration())
+      && sameSession(this.owner, this.options.account.getAuthorizedSession())
+      && this.findPersonalBot(nodeId, botId)?.state === "ready";
+    if (!conn?.isOpen() || active?.nodeId !== nodeId || active.botId !== botId || !current()
+      || !conn.context.negotiatedCaps.includes(BOT_CAP_PERSONAL_SETTINGS)) {
+      throw new Error("请连接此 Bot 后再检查使用说明");
+    }
+    const raw = update
+      ? await conn.rpc("bot/personal/settings/set", update, { signal })
+      : await conn.rpc("bot/personal/settings/get", {}, { signal });
+    if (!current()) throw new Error("连接已更新，请重新读取使用说明");
+    const settings = parseBotPersonalSettings(raw);
+    if (!settings) throw new Error("无法读取使用说明");
+    return settings;
+  }
+
   async refreshSchedules(): Promise<readonly BotSchedule[]> {
     const active = this.snapshot.active;
     const conn = this.connection;
@@ -1566,6 +1858,7 @@ export const emptyBotStoreSnapshot: BotStoreSnapshot = {
   directoryError: null,
   refreshingDirectory: false,
   checkedAt: null,
+  personal: emptyPersonalBots,
   active: null,
 };
 export const noBotStoreSubscription = () => () => {};

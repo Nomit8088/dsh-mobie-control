@@ -6,6 +6,8 @@ import {
   PLATFORM_APP_BOTS_PATH, PLATFORM_APP_BOT_PUSH_PREFERENCES_PATH, PLATFORM_APP_BOT_PUSH_RESOLVE_PATH, PLATFORM_APP_BOT_PUSH_STATUS_PATH,
   PLATFORM_BOT_CONNECT_PATH, PLATFORM_BOT_NODE_CHALLENGES_PATH, PLATFORM_BOT_NODE_CONTROL_ACKS_PATH, PLATFORM_BOT_NODE_CONTROL_PATH,
   PLATFORM_BOT_NODE_PUSH_EVENTS_PATH, PLATFORM_BOT_NODE_REGISTER_PATH, PLATFORM_BOT_NODE_REPORT_PATH, PLATFORM_BOT_TRUST_KEYS_PATH,
+  PLATFORM_APP_PERSONAL_BOTS_PATH, PLATFORM_APP_PERSONAL_BOT_OPERATIONS_PATH, PLATFORM_BOT_NODE_PERSONAL_SYNC_PATH,
+  parseBotPersonalMutation, parseBotPersonalNodeSyncRequest,
   botCanonicalJson, isBotNodeId, isPlatformBase64url,
   parseBotConnectRequest, parseBotNodeChallengeRequest, parseBotNodeControlPollRequest, parseBotNodeHttpSignedProof,
   parseBotPushEventRequest, parseBotPushPreferencesRequest, parseBotPushResolveRequest, parseBotPushStatusRequest,
@@ -62,6 +64,8 @@ const proofRoutes = {
   '/api/v1/app/instances': ['app-register', 'GET', false],
   '/api/v1/app/registrations': ['app-register', 'GET', false],
   [PLATFORM_APP_BOTS_PATH]: ['app-register', 'GET', false],
+  [PLATFORM_APP_PERSONAL_BOTS_PATH]: ['app-register', 'GET', false],
+  [PLATFORM_APP_PERSONAL_BOT_OPERATIONS_PATH]: ['app-register', 'POST', false],
   [PLATFORM_APP_PROFILE_PATH]: ['app-register', 'GET', false],
   [PLATFORM_APP_PROFILE_NAME_PATH]: ['app-register', 'POST', false],
   [PLATFORM_APP_PROFILE_PASSWORD_PATH]: ['app-register', 'POST', false],
@@ -92,6 +96,7 @@ const proofRoutes = {
 const botNodeRoutes: Record<string, readonly [BotNodeProofPurpose, 'POST' | 'GET']> = {
   [PLATFORM_BOT_NODE_REGISTER_PATH]: ['bot-node-register', 'POST'],
   [PLATFORM_BOT_NODE_REPORT_PATH]: ['bot-node-control', 'POST'],
+  [PLATFORM_BOT_NODE_PERSONAL_SYNC_PATH]: ['bot-node-control', 'POST'],
   [PLATFORM_BOT_NODE_CONTROL_PATH]: ['bot-node-control', 'GET'],
   [PLATFORM_BOT_NODE_CONTROL_ACKS_PATH]: ['bot-node-control-ack', 'POST'],
   [PLATFORM_BOT_NODE_PUSH_EVENTS_PATH]: ['bot-node-push', 'POST'],
@@ -105,6 +110,7 @@ const isAppPushPath = (path: Target['path']) => path === PLATFORM_APP_PUSH_CHANN
   || path === PLATFORM_APP_PUSH_RESOLVE_PATH || path === PLATFORM_APP_PUSH_STATUS_PATH;
 const isAppBotPushPath = (path: Target['path']) => path === PLATFORM_APP_BOT_PUSH_PREFERENCES_PATH
   || path === PLATFORM_APP_BOT_PUSH_RESOLVE_PATH || path === PLATFORM_APP_BOT_PUSH_STATUS_PATH;
+const isAppPersonalBotPath = (path: Target['path']) => path === PLATFORM_APP_PERSONAL_BOTS_PATH || path === PLATFORM_APP_PERSONAL_BOT_OPERATIONS_PATH;
 const isAppWebhookPath = (path: Target['path']) => path === PLATFORM_APP_PUSH_WEBHOOKS_PATH
   || path === PLATFORM_APP_PUSH_WEBHOOK_SAVE_PATH || path === PLATFORM_APP_PUSH_WEBHOOK_DELETE_PATH
   || path === PLATFORM_APP_PUSH_WEBHOOK_TEST_PATH;
@@ -204,7 +210,7 @@ export class PlatformApi {
         requirePlatform(registration?.deviceId === deviceId && registration.keyFingerprint === row.key_fingerprint, 'device/not-approved');
         subject = { accountId: principal.account.accountId, deviceId, hostId, registrationId };
       }
-    } else if (isAppPushPath(path) || isAppBotPushPath(path)) {
+    } else if (isAppPushPath(path) || isAppBotPushPath(path) || isAppPersonalBotPath(path)) {
       requirePlatform(hostId === null && registrationId && header(req, 'cookie') === undefined, 'auth/invalid');
       const phone = this.control.overlayPhone(principal.account.accountId, registrationId);
       requirePlatform(phone?.deviceId === deviceId && phone.deviceKeyFingerprint === row.key_fingerprint
@@ -215,7 +221,8 @@ export class PlatformApi {
       // authorized against the caller's account in the enroll/report handler.
       requirePlatform(hostId === null);
     } else requirePlatform(hostId === null && registrationId === null);
-    return { issuer: deviceId, publicKey: row.public_key, keyFingerprint: row.key_fingerprint, loginSessionId: principal.loginSessionId, subject };
+    return { issuer: deviceId, publicKey: row.public_key, keyFingerprint: row.key_fingerprint, loginSessionId: principal.loginSessionId, subject,
+      ...(isAppPersonalBotPath(path) && registrationId ? { registrationId } : {}) };
   }
 
   private signPolicy(snapshot: HostPolicySnapshot | null) {
@@ -553,6 +560,20 @@ export class PlatformApi {
         }));
         return;
       }
+      case PLATFORM_APP_PERSONAL_BOTS_PATH:
+      case PLATFORM_APP_PERSONAL_BOT_OPERATIONS_PATH: {
+        requirePlatform(context.registrationId, 'device/not-approved');
+        const registrationId = context.registrationId;
+        const input = path === PLATFORM_APP_PERSONAL_BOT_OPERATIONS_PATH ? parseBotPersonalMutation(body) : null;
+        requirePlatform(path === PLATFORM_APP_PERSONAL_BOTS_PATH || input);
+        const result = consume(now => {
+          const principal = pushIdentity(registrationId);
+          return input ? this.bots.mutatePersonalBot(principal.accountId, input, now)
+            : this.bots.personalAppDirectory(principal.accountId, now);
+        });
+        jsonResponse(res, 200, result);
+        return;
+      }
       case PLATFORM_BOT_CONNECT_PATH: {
         const input = parseBotConnectRequest(body);
         requirePlatform(input);
@@ -738,7 +759,7 @@ export class PlatformApi {
 
   private botNodeIdentity(path: string, nodeId: string, publicKey: string | null): BotNodeProofIdentity {
     requirePlatform(isBotNodeId(nodeId));
-    const pinned = (path === PLATFORM_BOT_NODE_REPORT_PATH || path === PLATFORM_BOT_NODE_PUSH_EVENTS_PATH)
+    const pinned = (path === PLATFORM_BOT_NODE_REPORT_PATH || path === PLATFORM_BOT_NODE_PUSH_EVENTS_PATH || path === PLATFORM_BOT_NODE_PERSONAL_SYNC_PATH)
       ? this.bots.approvedNodeKey(nodeId)
       : this.bots.nodeKey(nodeId);
     if (path === PLATFORM_BOT_NODE_REGISTER_PATH) {
@@ -827,6 +848,12 @@ export class PlatformApi {
           return { nodeId, now, result: this.bots.reportCatalog(nodeId, body, now) };
         });
         this.bots.noteNodeContact(nodeId, now);
+        jsonResponse(res, 200, result); return;
+      }
+      case PLATFORM_BOT_NODE_PERSONAL_SYNC_PATH: {
+        const input = parseBotPersonalNodeSyncRequest(body);
+        requirePlatform(input);
+        const result = consume(now => this.bots.syncPersonalBots(identity().nodeId, input, now));
         jsonResponse(res, 200, result); return;
       }
       case PLATFORM_BOT_NODE_CONTROL_PATH: {

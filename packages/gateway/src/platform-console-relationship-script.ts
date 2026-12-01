@@ -575,6 +575,7 @@ export const RELATIONSHIP_SCRIPT = String.raw`(() => {
       ['访问状态', label(node.status)],
       ['策略修订', node.appliedRevision + ' / ' + node.revision + ' · ' + label(node.policy)],
       ['运行时版本', node.runtimeVersion],
+      ['个人 Bot 名额已占用', String(node.personalBotCount)],
     ]));
     if (node.status !== 'revoked') {
       const isPending = node.approval === 'pending';

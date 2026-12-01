@@ -9,6 +9,17 @@ export declare const BOT_CAP_BROWSER: "bot/v1/browser";
 export declare const BOT_CAP_SCHEDULES: "bot/v1/schedules";
 export declare const BOT_CAP_ATTACHMENTS: "bot/v1/attachments";
 export declare const BOT_CAP_CONFIRMATIONS: "bot/v1/confirmations";
+export declare const BOT_CAP_PERSONAL_SETTINGS: "bot/v1/personal-settings";
+export declare const BOT_PERSONAL_MAX_NAME = 80;
+export declare const BOT_PERSONAL_MAX_INSTRUCTIONS = 4000;
+export declare const BOT_PERSONAL_MAX_PER_ACCOUNT = 32;
+export declare const BOT_PERSONAL_COMMAND_LIFETIME_MS = 120000;
+export declare const BOT_PERSONAL_SYNC_BATCH = 16;
+export declare const BOT_PERSONAL_AVATAR_SHAPES: readonly ["whale", "wave", "star", "moon", "leaf", "spark"];
+export declare const BOT_PERSONAL_AVATAR_COLORS: readonly ["slate", "blue", "teal", "amber", "rose", "violet"];
+export type BotPersonalAvatar = `${(typeof BOT_PERSONAL_AVATAR_SHAPES)[number]}:${(typeof BOT_PERSONAL_AVATAR_COLORS)[number]}`;
+export declare const BOT_PERSONAL_DEFAULT_AVATAR: BotPersonalAvatar;
+export declare function isBotPersonalAvatar(value: unknown): value is BotPersonalAvatar;
 export declare const BOT_CAPABILITY_PACKS: readonly ["core", "search", "browser", "media-openfilm"];
 export type BotCapabilityPack = (typeof BOT_CAPABILITY_PACKS)[number];
 export type BotTransportKind = "public-wss" | "tailnet-wss";
@@ -100,6 +111,10 @@ export declare const BOT_ERROR_DEFINITIONS: {
         readonly retryable: false;
         readonly message: "bot authorization denied or revoked";
     };
+    readonly "personal/settings-conflict": {
+        readonly retryable: false;
+        readonly message: "personal bot instructions changed since they were loaded";
+    };
     readonly "authority/unavailable": {
         readonly retryable: true;
         readonly message: "fresh signed node policy unavailable";
@@ -107,6 +122,14 @@ export declare const BOT_ERROR_DEFINITIONS: {
     readonly "bot/keyset-upgrade-required": {
         readonly retryable: true;
         readonly message: "gateway bot keyset has not been initialized yet";
+    };
+    readonly "bot/personal-limit": {
+        readonly retryable: false;
+        readonly message: "personal bot count limit reached";
+    };
+    readonly "bot/personal-unavailable": {
+        readonly retryable: true;
+        readonly message: "personal bot template or node is currently unavailable";
     };
     readonly "turn/busy": {
         readonly retryable: true;
@@ -688,6 +711,11 @@ export interface BotRpcArgsMap {
     "bot/history": BotHistoryArgs;
     "bot/confirm/respond": BotConfirmRespondArgs;
     "bot/model/set": BotModelSetArgs;
+    "bot/personal/settings/get": Record<string, never>;
+    "bot/personal/settings/set": {
+        readonly expectedRevision: number;
+        readonly instructions: string;
+    };
     "bot/schedule/list": BotScheduleListArgs;
     "bot/schedule/create": BotScheduleCreateArgs;
     "bot/schedule/update": BotScheduleUpdateArgs;
@@ -895,6 +923,9 @@ export declare const PLATFORM_BOT_NODE_CONTROL_PATH: "/api/v1/bot-nodes/control"
 export declare const PLATFORM_BOT_NODE_CONTROL_ACKS_PATH: "/api/v1/bot-nodes/control-acks";
 export declare const PLATFORM_BOT_NODE_PUSH_EVENTS_PATH: "/api/v1/bot-nodes/push/events";
 export declare const PLATFORM_APP_BOTS_PATH: "/api/v1/app/bots";
+export declare const PLATFORM_APP_PERSONAL_BOTS_PATH: "/api/v1/app/bots/personal";
+export declare const PLATFORM_APP_PERSONAL_BOT_OPERATIONS_PATH: "/api/v1/app/bots/personal/operations";
+export declare const PLATFORM_BOT_NODE_PERSONAL_SYNC_PATH: "/api/v1/bot-nodes/personal/sync";
 export declare const PLATFORM_BOT_CONNECT_PATH: "/api/v1/bot-connect";
 export declare const PLATFORM_APP_BOT_PUSH_PREFERENCES_PATH: "/api/v1/app/bot-push/preferences";
 export declare const PLATFORM_APP_BOT_PUSH_STATUS_PATH: "/api/v1/app/bot-push/status";
@@ -1088,6 +1119,94 @@ export interface AppBotsResponse {
     readonly schemaVersion: 1;
     readonly bots: readonly AppBotDirectoryItem[];
 }
+export declare const BOT_PERSONAL_STATES: readonly ["preparing", "ready", "failed", "disabled", "deleting", "deleted"];
+export type BotPersonalState = (typeof BOT_PERSONAL_STATES)[number];
+export interface BotPersonalItem {
+    readonly nodeId: string;
+    readonly botId: string;
+    readonly displayName: string;
+    readonly avatar: BotPersonalAvatar;
+    readonly revision: number;
+    readonly operationId: string;
+    readonly state: BotPersonalState;
+}
+export interface BotPersonalAppDirectory {
+    readonly schemaVersion: 1;
+    readonly creation: {
+        readonly limit: number;
+        readonly used: number;
+        readonly available: boolean;
+    } | null;
+    readonly bots: readonly BotPersonalItem[];
+}
+interface BotPersonalAppearance {
+    readonly displayName: string;
+    readonly avatar: BotPersonalAvatar;
+}
+type BotPersonalTarget = {
+    readonly nodeId: string;
+    readonly botId: string;
+    readonly expectedRevision: number;
+};
+export type BotPersonalMutation = {
+    readonly operationId: string;
+} & (({
+    readonly type: "create";
+} & BotPersonalAppearance) | ({
+    readonly type: "update";
+} & BotPersonalTarget & BotPersonalAppearance) | ({
+    readonly type: "delete";
+} & BotPersonalTarget));
+export interface BotPersonalSettings {
+    readonly revision: number;
+    readonly instructions: string;
+}
+export declare const parseBotPersonalItem: (value: unknown) => BotPersonalItem | null;
+export declare const parseBotPersonalAppDirectory: (value: unknown) => BotPersonalAppDirectory | null;
+export declare const parseBotPersonalMutation: (value: unknown) => BotPersonalMutation | null;
+export declare const parseBotPersonalSettings: (value: unknown) => BotPersonalSettings | null;
+export interface BotPersonalCommand {
+    readonly schemaVersion: 1;
+    readonly platformId: string;
+    readonly nodeId: string;
+    readonly operationId: string;
+    readonly botId: string;
+    readonly ownerAccountId: string;
+    readonly templateId: string;
+    readonly revision: number;
+    readonly issuedAt: number;
+    readonly expiresAt: number;
+    readonly change: ({
+        readonly type: "upsert";
+    } & BotPersonalAppearance) | {
+        readonly type: "delete";
+    };
+}
+export interface BotPersonalSignedCommand {
+    readonly payload: BotPersonalCommand;
+    readonly keyId: string;
+    readonly signature: string;
+}
+export declare function botPersonalCommandSigningBytes(payload: BotPersonalCommand): Uint8Array;
+export interface BotPersonalNodeAck {
+    readonly operationId: string;
+    readonly botId: string;
+    readonly revision: number;
+    readonly status: "applied" | "failed";
+    readonly descriptor: BotDescriptor | null;
+    readonly error: "template-unavailable" | "revision-conflict" | "apply-failed" | null;
+}
+export interface BotPersonalNodeSyncRequest {
+    readonly schemaVersion: 1;
+    readonly templateId: string;
+    readonly acknowledgements: readonly BotPersonalNodeAck[];
+}
+export interface BotPersonalNodeSyncResponse {
+    readonly schemaVersion: 1;
+    readonly commands: readonly BotPersonalSignedCommand[];
+}
+export declare const parseBotPersonalNodeSyncRequest: (value: unknown) => BotPersonalNodeSyncRequest | null;
+export declare const parseBotPersonalNodeSyncResponse: (value: unknown) => BotPersonalNodeSyncResponse | null;
 export interface BotConnectRequest {
     readonly nodeId: string;
     readonly botId: string;

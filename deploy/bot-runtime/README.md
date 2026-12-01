@@ -18,11 +18,11 @@
    sudo chown -R 10001:10001 /etc/cetus-bot
    sudo chmod 600 /etc/cetus-bot/node-ed25519.pem
    ```
-   将 `bots.json`（含 `nodeId`、`platformId`、`platformOrigin`、`publicEndpoint`、`bots[]`）放入 `/etc/cetus-bot/bots.json`，并复制 `.env.example` 为 `/etc/cetus-bot/bot.env`（`chmod 600`）填入模型 API Key。
+   将 `bots.json`（含 `nodeId`、`platformId`、`platformOrigin`、`publicEndpoint`、`bots[]`）放入 `/etc/cetus-bot/bots.json`。如启用「用户自建个人 Bot」，再增加 `personalBotTemplateId: "<模板 botId>"`；模板必须是已配置且仅含 `core`/`search` 的 Bot。，并复制 `.env.example` 为 `/etc/cetus-bot/bot.env`（`chmod 600`）填入模型 API Key。
 
 2. **确认 Gateway 已启用 Bot 信任链**：
    - 全新初始化的 Gateway（`platform-init`）已自动创建独立 Bot keyset（`GET /api/v1/trust/bot-keys`）。
-   - 从 Schema v11 升级至 v12 的存量 Gateway 需执行一次零中断激活命令：
+   - 从 Schema v11/v12 升级至 v13 的存量 Gateway 需执行一次零中断激活命令：
      ```bash
      node packages/gateway/lib/cli.js platform-bot-init-keyset \
        --data-dir "$CETUS_PLATFORM_DATA_DIR" \
@@ -42,6 +42,7 @@
    - 登录 Gateway 管理台 → 「账号关系」→ 切换至「Bot 访问」或打开「设备审核」批准新注册的 Bot 节点。
    - 审核通过后，Bot 节点自动上报脱敏 Bot 目录并开始长轮询策略快照。
    - 在「Bot 访问」视图中为目标账号勾选授权（首次授予某账号 Bot 权限时界面会提示最低所需 App 版本）。
+   - 如需开放个人 Bot 自建，进入目标账号详情 →「个人 Bot」→「自建资格设置」，选择已声明个人模板的在线节点与模板、设置名额并保存。节点启动时会在 `personal/sync` 中声明 `personalBotTemplateId`；未声明或模板失效的节点不会出现在可选列表。
 
 ## 一致性在线备份与恢复
 

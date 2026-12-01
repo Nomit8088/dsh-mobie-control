@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Animated, Easing, Pressable, Text, View } from "react-native";
 import { isDurableAttachmentId } from "@dsh-mobile/protocol";
 
@@ -140,7 +140,7 @@ function UserBubble({ item, onCopyText, onQuoteMessage, onOpenImageAttachment }:
   </View>;
 }
 
-function AssistantBubble({ content, reasoning, time, truncated, streaming = false, linksEnabled = true, onOpenReasoning, onCopyText, onQuote, onFork }: {
+function AssistantBubble({ content, reasoning, time, truncated, streaming = false, linksEnabled = true, onOpenReasoning, onCopyText, onQuote, onFork, assistantIdentity }: {
   content: string;
   reasoning?: string | undefined;
   time?: number;
@@ -151,6 +151,7 @@ function AssistantBubble({ content, reasoning, time, truncated, streaming = fals
   onCopyText?: ((value: string) => void) | undefined;
   onQuote?: (() => void) | undefined;
   onFork?: (() => void) | undefined;
+  assistantIdentity?: { name: string; avatar: ReactNode } | undefined;
 }) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
@@ -162,9 +163,9 @@ function AssistantBubble({ content, reasoning, time, truncated, streaming = fals
   const canFork = !streaming && hasText && onFork !== undefined;
   return <View style={{ alignSelf: "flex-start", width: "94%", gap: metrics.space.xs }}>
     <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm }}>
-      <SessionAvatar status="history" variant="reply" />
+      {assistantIdentity?.avatar ?? <SessionAvatar status="history" variant="reply" />}
       <Text style={text(fonts.small, { color: colors.textSecondary, weight: "600", flexShrink: 1 })}>
-        {resolveAssistantDisplayName(settings.assistantName)}
+        {assistantIdentity?.name ?? resolveAssistantDisplayName(settings.assistantName)}
       </Text>
     </View>
     <View style={{ paddingHorizontal: metrics.space.lg, paddingVertical: metrics.space.md, borderRadius: 18, borderBottomLeftRadius: 4,
@@ -197,18 +198,19 @@ function AssistantBubble({ content, reasoning, time, truncated, streaming = fals
   </View>;
 }
 
-export function ChatMessageRow({ item, linksEnabled = true, onCopyText, onQuoteMessage, onOpenImageAttachment, onFork }: {
+export function ChatMessageRow({ item, linksEnabled = true, onCopyText, onQuoteMessage, onOpenImageAttachment, onFork, assistantIdentity }: {
   item: Message;
   linksEnabled?: boolean;
   onCopyText?: ((value: string) => void) | undefined;
   onQuoteMessage?: ((item: ChatItem) => void) | undefined;
   onOpenImageAttachment?: ((attachment: ChatAttachmentView) => void) | undefined;
   onFork?: (() => void) | undefined;
+  assistantIdentity?: { name: string; avatar: ReactNode } | undefined;
 }) {
   return item.kind === "user"
     ? <UserBubble item={item} onCopyText={onCopyText} onQuoteMessage={onQuoteMessage} onOpenImageAttachment={onOpenImageAttachment} />
     : <AssistantBubble content={item.text} time={item.time} truncated={item.truncated} linksEnabled={linksEnabled}
-        onCopyText={onCopyText} onFork={onFork}
+        onCopyText={onCopyText} onFork={onFork} assistantIdentity={assistantIdentity}
         onQuote={onQuoteMessage && messageText(item) !== null ? () => onQuoteMessage(item) : undefined} />;
 }
 

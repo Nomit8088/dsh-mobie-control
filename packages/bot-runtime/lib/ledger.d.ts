@@ -1,4 +1,4 @@
-import { type BotGrantStatus, type BotKeyset, type BotLoginRevocation, type BotPendingConfirmation, type BotSigned, type BotTrustState, type BotTurnTerminalStatus, type BotTurnUsage, type PlatformKeyset } from "@dsh-mobile/protocol";
+import { type BotGrantStatus, type BotKeyset, type BotLoginRevocation, type BotPendingConfirmation, type BotPersonalCommand, type BotPersonalNodeAck, type BotPersonalSettings, type BotSigned, type BotTrustState, type BotTurnTerminalStatus, type BotTurnUsage, type PlatformKeyset } from "@dsh-mobile/protocol";
 export type BotTurnIntentStatus = "intent" | "dispatched" | BotTurnTerminalStatus;
 export type BotScheduleLedgerStatus = "pending" | "active" | "paused" | "revoked" | "deleted" | "completed";
 export type BotConfirmationLedgerStatus = "pending" | "approved" | "declined" | "expired" | "cancelled" | "revoked";
@@ -20,6 +20,7 @@ export interface BotTurnIntentRecord {
 export type BeginTurnIntentResult = {
     readonly kind: "created";
     readonly record: BotTurnIntentRecord;
+    readonly personalTokenReservation?: number;
 } | {
     readonly kind: "in_flight";
     readonly record: BotTurnIntentRecord;
@@ -68,6 +69,24 @@ export interface BotDailyUsageRow {
     readonly browserPages: number;
     readonly updatedAt: number;
 }
+export interface PersonalBotDefinition {
+    readonly botId: string;
+    readonly platformId: string;
+    readonly nodeId: string;
+    readonly ownerAccountId: string;
+    readonly templateId: string;
+    readonly operationId: string;
+    readonly revision: number;
+    readonly displayName: string;
+    readonly avatar: string | null;
+    readonly deleted: boolean;
+    readonly ready: boolean;
+}
+export interface PersonalDailyUsage {
+    readonly turnsCount: number;
+    readonly tokensUsed: number;
+    readonly searchCalls: number;
+}
 export interface BotBrowserEgressAuditEntry {
     readonly id?: number;
     readonly at: number;
@@ -112,6 +131,15 @@ export declare class BotLedger {
     #private;
     constructor(dbPath: string);
     private runTransaction;
+    getPersonalBotDefinition(botId: string): PersonalBotDefinition | null;
+    listPersonalBotDefinitions(): PersonalBotDefinition[];
+    beginPersonalOperation(command: BotPersonalCommand, commandDigest: string, configuredTemplateId: string, templateAvailable: boolean): PersonalBotDefinition | null;
+    private savePersonalOperationResult;
+    finishPersonalOperation(ack: BotPersonalNodeAck): void;
+    listPersonalAcknowledgements(platformId: string, nodeId: string, templateId: string, limit: number): BotPersonalNodeAck[];
+    acknowledgePersonalOperations(acks: readonly BotPersonalNodeAck[]): void;
+    getPersonalSettings(botId: string, accountId: string): BotPersonalSettings;
+    setPersonalSettings(botId: string, accountId: string, expectedRevision: number, instructions: string): BotPersonalSettings;
     getTrustedClockHighWater(): number;
     advanceTrustedClock(serverTimeMs: number, updatedAt?: number): number;
     saveKeyset(keyset: BotKeyset, now?: number): void;
@@ -145,6 +173,10 @@ export declare class BotLedger {
         threadId: string;
         argsDigest: string;
         model?: string | null;
+        personalQuotas?: {
+            maxDailyTurns: number;
+            maxDailyTokens: number;
+        };
         now?: number;
     }): BeginTurnIntentResult;
     markTurnDispatched(turnId: string, now?: number): void;
@@ -152,7 +184,9 @@ export declare class BotLedger {
         usage?: BotTurnUsage;
         errorCode?: string;
         errorMessage?: string;
+        personalUsageComplete?: boolean;
     }, now?: number): void;
+    private writeTurnSettlement;
     /**
      * Startup crash reconciliation:
      * - Any previously `dispatched` turn becomes `unknown` (NEVER silently replayed).
@@ -167,6 +201,10 @@ export declare class BotLedger {
     getActiveTurn(botId: string, accountId: string): BotTurnIntentRecord | null;
     setUserModel(botId: string, accountId: string, model: string, allowedModels: readonly string[], now?: number): string;
     getUserModel(botId: string, accountId: string, allowedModels?: readonly string[]): string | null;
+    getPersonalDailyUsage(accountId: string, now?: number): PersonalDailyUsage;
+    private requirePersonalOwner;
+    private reservePersonalTurn;
+    checkAndConsumePersonalSearchQuota(botId: string, accountId: string, limit: number, now?: number): void;
     getDailyUsage(botId: string, accountId: string, now?: number): BotDailyUsageRow;
     checkAndReserveTurnQuota(botId: string, accountId: string, quotas: {
         maxDailyTurns: number;

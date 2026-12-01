@@ -138,7 +138,10 @@ export function createWebSearchTool(params) {
     const maxResultBytes = params.maxResultBytes ?? DEFAULT_SEARCH_MAX_RESULT_BYTES;
     const timeoutMs = params.timeoutMs ?? DEFAULT_SEARCH_TIMEOUT_MS;
     const defaultMaxResults = params.defaultMaxResults ?? DEFAULT_SEARCH_MAX_RESULTS;
-    const maxDailySearches = params.maxDailySearches ?? params.scope.quotas.maxDailySearches ?? DEFAULT_MAX_DAILY_SEARCHES;
+    const quota = params.scope.quotas.maxDailySearches ?? DEFAULT_MAX_DAILY_SEARCHES;
+    const maxDailySearches = params.scope.personalDefinitionRevision === undefined
+        ? params.maxDailySearches ?? quota
+        : Math.min(params.maxDailySearches ?? quota, quota);
     const nowFn = params.now ?? (() => Date.now());
     return createTool({
         id: "bot_web_search",
@@ -160,7 +163,12 @@ export function createWebSearchTool(params) {
         execute: async (inputData) => {
             const ts = nowFn();
             try {
-                params.ledger.checkAndConsumeSearchQuota(params.scope.botId, params.scope.accountId, maxDailySearches, ts);
+                if (params.scope.personalDefinitionRevision !== undefined) {
+                    params.ledger.checkAndConsumePersonalSearchQuota(params.scope.botId, params.scope.accountId, maxDailySearches, ts);
+                }
+                else {
+                    params.ledger.checkAndConsumeSearchQuota(params.scope.botId, params.scope.accountId, maxDailySearches, ts);
+                }
             }
             catch (error) {
                 params.ledger.appendAudit({

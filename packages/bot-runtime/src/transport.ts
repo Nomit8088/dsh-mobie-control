@@ -1,8 +1,10 @@
 import { randomBytes } from "node:crypto";
 import { createServer as createHttpServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { Duplex } from "node:stream";
+import { setTimeout as delay } from "node:timers/promises";
 import { WebSocket, WebSocketServer, type RawData } from "ws";
 import {
+  BOT_CAP_PERSONAL_SETTINGS,
   BOT_DEFAULT_LIMITS,
   BOT_PROTOCOL_PATH,
   BOT_PROTOCOL_VERSION,
@@ -159,6 +161,7 @@ export class BotWssServer {
   readonly #turnsById = new Map<string, TurnBuffer>();
   readonly #turnsByUser = new Map<string, string[]>();
   readonly #turnsByReqKey = new Map<string, string>();
+  readonly #personalRpcs = new Map<string, Set<Promise<void>>>();
   #sweepTimer: NodeJS.Timeout | null = null;
   #listening = false;
   #port = 0;
@@ -456,6 +459,36 @@ export class BotWssServer {
     return revokedCount;
   }
 
+  async drainPersonalUser(botId: string, accountId: string): Promise<void> {
+    for (const conn of this.#connections) {
+      if (conn.session?.botId === botId && conn.session.accountId === accountId) {
+        this.revokeConnection(conn, "grant_revoked");
+      }
+    }
+    const key = this.userKey(botId, accountId);
+    const pending = this.#personalRpcs.get(key);
+    if (pending?.size) {
+      const timer = new AbortController();
+      try {
+        await Promise.race([
+          Promise.allSettled(pending),
+          delay(2_000, undefined, { signal: timer.signal }).then(() => { throw new BotError("turn/busy", "waiting for personal Bot requests to stop"); }),
+        ]);
+      } finally {
+        timer.abort();
+      }
+    }
+    for (const buf of this.#turnsById.values()) {
+      if (buf.botId !== botId || buf.accountId !== accountId) continue;
+      buf.controller.abort(new BotError("permission/denied", "personal Bot deleted"));
+      buf.subscribers.clear();
+      buf.events.length = 0;
+      this.#turnsById.delete(buf.turnId);
+      this.#turnsByReqKey.delete(this.reqKey(botId, accountId, buf.requestId));
+    }
+    this.#turnsByUser.delete(key);
+  }
+
   private revokeConnection(
     conn: ConnectionContext,
     reason: BotAccessRevokedReason,
@@ -623,7 +656,22 @@ export class BotWssServer {
       return;
     }
 
-    await this.handleRpc(conn, conn.session, frame);
+    const session = conn.session;
+    const request = this.handleRpc(conn, session, frame);
+    if (session.scope.personalDefinitionRevision === undefined) {
+      await request;
+      return;
+    }
+    const key = this.userKey(session.botId, session.accountId);
+    const pending = this.#personalRpcs.get(key) ?? new Set<Promise<void>>();
+    this.#personalRpcs.set(key, pending);
+    pending.add(request);
+    try {
+      await request;
+    } finally {
+      pending.delete(request);
+      if (pending.size === 0) this.#personalRpcs.delete(key);
+    }
   }
 
   private async handleRpc(
@@ -632,8 +680,23 @@ export class BotWssServer {
     frame: BotReqFrame,
   ): Promise<void> {
     try {
+      const personal = session.scope.personalDefinitionRevision !== undefined;
+      if (personal && frame.method.startsWith("bot/schedule/")) {
+        throw new BotError("capability/unavailable", "personal Bot schedules are disabled");
+      }
+      if (frame.method.startsWith("bot/personal/settings/") &&
+          (!personal || !session.context.negotiatedCaps.includes(BOT_CAP_PERSONAL_SETTINGS) ||
+           this.#admission.getBotConfig(session.botId)?.personalOwnerAccountId !== session.accountId)) {
+        throw new BotError("permission/denied", "personal Bot settings require the owner and negotiated capability");
+      }
       let value: unknown;
       switch (frame.method) {
+        case "bot/personal/settings/get":
+          value = this.#ledger.getPersonalSettings(session.botId, session.accountId);
+          break;
+        case "bot/personal/settings/set":
+          value = this.#ledger.setPersonalSettings(session.botId, session.accountId, frame.args.expectedRevision, frame.args.instructions);
+          break;
         case "bot/turn/send":
           value = await this.rpcTurnSend(conn, session, frame.args);
           break;
@@ -857,6 +920,7 @@ export class BotWssServer {
 
     const firstEvent = firstStep.value;
     if (firstEvent.type === "terminal") {
+      await iterator.return?.();
       // Idempotent replay of an already settled turn from ledger
       return {
         turnId: firstEvent.turnId,

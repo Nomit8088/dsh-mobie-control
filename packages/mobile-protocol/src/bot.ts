@@ -46,6 +46,23 @@ export const BOT_CAP_BROWSER = "bot/v1/browser" as const;
 export const BOT_CAP_SCHEDULES = "bot/v1/schedules" as const;
 export const BOT_CAP_ATTACHMENTS = "bot/v1/attachments" as const;
 export const BOT_CAP_CONFIRMATIONS = "bot/v1/confirmations" as const;
+export const BOT_CAP_PERSONAL_SETTINGS = "bot/v1/personal-settings" as const;
+
+export const BOT_PERSONAL_MAX_NAME = 80;
+export const BOT_PERSONAL_MAX_INSTRUCTIONS = 4_000;
+export const BOT_PERSONAL_MAX_PER_ACCOUNT = 32;
+export const BOT_PERSONAL_COMMAND_LIFETIME_MS = 120_000;
+export const BOT_PERSONAL_SYNC_BATCH = 16;
+export const BOT_PERSONAL_AVATAR_SHAPES = ["whale", "wave", "star", "moon", "leaf", "spark"] as const;
+export const BOT_PERSONAL_AVATAR_COLORS = ["slate", "blue", "teal", "amber", "rose", "violet"] as const;
+export type BotPersonalAvatar = `${(typeof BOT_PERSONAL_AVATAR_SHAPES)[number]}:${(typeof BOT_PERSONAL_AVATAR_COLORS)[number]}`;
+export const BOT_PERSONAL_DEFAULT_AVATAR: BotPersonalAvatar = "whale:blue";
+
+export function isBotPersonalAvatar(value: unknown): value is BotPersonalAvatar {
+  if (typeof value !== "string") return false;
+  return BOT_PERSONAL_AVATAR_SHAPES.some(shape =>
+    BOT_PERSONAL_AVATAR_COLORS.some(color => value === `${shape}:${color}`));
+}
 
 export const BOT_CAPABILITY_PACKS = ["core", "search", "browser", "media-openfilm"] as const;
 export type BotCapabilityPack = (typeof BOT_CAPABILITY_PACKS)[number];
@@ -128,8 +145,11 @@ export const BOT_ERROR_DEFINITIONS = {
   "auth/node-key-mismatch": { retryable: false, message: "node proof does not match attested nodePublicKey" },
   "auth/time-untrusted": { retryable: true, message: "trusted authority clock unavailable" },
   "permission/denied": { retryable: false, message: "bot authorization denied or revoked" },
+  "personal/settings-conflict": { retryable: false, message: "personal bot instructions changed since they were loaded" },
   "authority/unavailable": { retryable: true, message: "fresh signed node policy unavailable" },
   "bot/keyset-upgrade-required": { retryable: true, message: "gateway bot keyset has not been initialized yet" },
+  "bot/personal-limit": { retryable: false, message: "personal bot count limit reached" },
+  "bot/personal-unavailable": { retryable: true, message: "personal bot template or node is currently unavailable" },
   "turn/busy": { retryable: true, message: "another turn is already active for this bot and user" },
   "turn/not-found": { retryable: false, message: "turn not found" },
   "turn/request-id-conflict": { retryable: false, message: "requestId already bound to different request content" },
@@ -727,6 +747,8 @@ export interface BotRpcArgsMap {
   "bot/history": BotHistoryArgs;
   "bot/confirm/respond": BotConfirmRespondArgs;
   "bot/model/set": BotModelSetArgs;
+  "bot/personal/settings/get": Record<string, never>;
+  "bot/personal/settings/set": { readonly expectedRevision: number; readonly instructions: string };
   "bot/schedule/list": BotScheduleListArgs;
   "bot/schedule/create": BotScheduleCreateArgs;
   "bot/schedule/update": BotScheduleUpdateArgs;
@@ -748,6 +770,8 @@ export const BOT_RPC_METHODS: readonly BotRpcMethod[] = [
   "bot/history",
   "bot/confirm/respond",
   "bot/model/set",
+  "bot/personal/settings/get",
+  "bot/personal/settings/set",
   "bot/schedule/list",
   "bot/schedule/create",
   "bot/schedule/update",
@@ -2104,6 +2128,20 @@ export function parseBotRpcArgs<M extends BotRpcMethod>(method: M, rawArgs: unkn
       return args as unknown as BotRpcArgsMap[M];
     }
 
+    case "bot/personal/settings/get": {
+      if (!platformExact(args, {})) {
+        throw new BotError("protocol/args-invalid", "invalid personal Bot settings query");
+      }
+      return args as unknown as BotRpcArgsMap[M];
+    }
+
+    case "bot/personal/settings/set": {
+      if (!platformExact(args, { expectedRevision: positiveInt, instructions: checkBotPersonalInstructions })) {
+        throw new BotError("protocol/args-invalid", "invalid personal Bot settings");
+      }
+      return args as unknown as BotRpcArgsMap[M];
+    }
+
     case "bot/schedule/list": {
       if (!checkOptionalKeys(args, ["threadId"])) {
         throw new BotError("protocol/args-invalid", "unexpected field in bot/schedule/list");
@@ -2632,6 +2670,9 @@ export const PLATFORM_BOT_NODE_CONTROL_ACKS_PATH = "/api/v1/bot-nodes/control-ac
 export const PLATFORM_BOT_NODE_PUSH_EVENTS_PATH = "/api/v1/bot-nodes/push/events" as const;
 
 export const PLATFORM_APP_BOTS_PATH = "/api/v1/app/bots" as const;
+export const PLATFORM_APP_PERSONAL_BOTS_PATH = "/api/v1/app/bots/personal" as const;
+export const PLATFORM_APP_PERSONAL_BOT_OPERATIONS_PATH = "/api/v1/app/bots/personal/operations" as const;
+export const PLATFORM_BOT_NODE_PERSONAL_SYNC_PATH = "/api/v1/bot-nodes/personal/sync" as const;
 export const PLATFORM_BOT_CONNECT_PATH = "/api/v1/bot-connect" as const;
 export const PLATFORM_APP_BOT_PUSH_PREFERENCES_PATH = "/api/v1/app/bot-push/preferences" as const;
 export const PLATFORM_APP_BOT_PUSH_STATUS_PATH = "/api/v1/app/bot-push/status" as const;
@@ -3008,7 +3049,7 @@ const safeDescription: Check = v =>
   typeof v === "string" && v.length <= 512 && !/[\p{Cc}\p{Cs}]/u.test(v);
 
 const safeDisplayName: Check = v =>
-  shortText(v) && (v as string).trim() === v && [...(v as string)].length <= 80;
+  shortText(v) && (v as string).trim() === v && [...(v as string)].length <= BOT_PERSONAL_MAX_NAME;
 
 const safeAvatar: Check = v =>
   shortText(v) && (v as string).length <= 256;
@@ -3319,6 +3360,163 @@ export interface AppBotsResponse {
   readonly schemaVersion: 1;
   readonly bots: readonly AppBotDirectoryItem[];
 }
+
+export const BOT_PERSONAL_STATES = ["preparing", "ready", "failed", "disabled", "deleting", "deleted"] as const;
+export type BotPersonalState = (typeof BOT_PERSONAL_STATES)[number];
+
+export interface BotPersonalItem {
+  readonly nodeId: string;
+  readonly botId: string;
+  readonly displayName: string;
+  readonly avatar: BotPersonalAvatar;
+  readonly revision: number;
+  readonly operationId: string;
+  readonly state: BotPersonalState;
+}
+
+export interface BotPersonalAppDirectory {
+  readonly schemaVersion: 1;
+  readonly creation: { readonly limit: number; readonly used: number; readonly available: boolean } | null;
+  readonly bots: readonly BotPersonalItem[];
+}
+
+interface BotPersonalAppearance {
+  readonly displayName: string;
+  readonly avatar: BotPersonalAvatar;
+}
+
+type BotPersonalTarget = { readonly nodeId: string; readonly botId: string; readonly expectedRevision: number };
+
+export type BotPersonalMutation = { readonly operationId: string } & (
+  | ({ readonly type: "create" } & BotPersonalAppearance)
+  | ({ readonly type: "update" } & BotPersonalTarget & BotPersonalAppearance)
+  | ({ readonly type: "delete" } & BotPersonalTarget)
+);
+
+export interface BotPersonalSettings {
+  readonly revision: number;
+  readonly instructions: string;
+}
+
+const checkBotPersonalInstructions: Check = value =>
+  typeof value === "string" && value.length <= BOT_PERSONAL_MAX_INSTRUCTIONS &&
+  !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\p{Cs}]/u.test(value);
+const personalAppearanceFields = { displayName: safeDisplayName, avatar: isBotPersonalAvatar };
+const personalTargetFields = { nodeId: isBotNodeId, botId: isBotId, expectedRevision: positiveInt };
+const checkBotPersonalItem: Check = value => platformExact(value, {
+  nodeId: isBotNodeId, botId: isBotId, revision: positiveInt, operationId: isOperationId,
+  state: oneOf(BOT_PERSONAL_STATES), ...personalAppearanceFields,
+});
+
+export const parseBotPersonalItem = (value: unknown): BotPersonalItem | null =>
+  platformParseData<BotPersonalItem>(value, checkBotPersonalItem);
+
+export const parseBotPersonalAppDirectory = (value: unknown): BotPersonalAppDirectory | null =>
+  platformParseData<BotPersonalAppDirectory>(value, item => platformExact(item, {
+    schemaVersion: literal(1),
+    creation: nullable(config => platformExact(config, {
+      limit: count => positiveInt(count) && Number(count) <= BOT_PERSONAL_MAX_PER_ACCOUNT,
+      used: platformInteger,
+      available: flag => typeof flag === "boolean",
+    })),
+    bots: checkArray<BotPersonalItem>(checkBotPersonalItem, ({ nodeId, botId }) => `${nodeId}:${botId}`, 256),
+  }));
+
+export const parseBotPersonalMutation = (value: unknown): BotPersonalMutation | null =>
+  platformParseData<BotPersonalMutation>(value, item => {
+    if (!isPlainRecord(item)) return false;
+    const operationId = isOperationId;
+    switch (item.type) {
+      case "create": return platformExact(item, { type: literal("create"), operationId, ...personalAppearanceFields });
+      case "update": return platformExact(item, { type: literal("update"), operationId, ...personalTargetFields, ...personalAppearanceFields });
+      case "delete": return platformExact(item, { type: literal("delete"), operationId, ...personalTargetFields });
+      default: return false;
+    }
+  });
+
+export const parseBotPersonalSettings = (value: unknown): BotPersonalSettings | null =>
+  platformParseData<BotPersonalSettings>(value, item => platformExact(item, {
+    revision: positiveInt, instructions: checkBotPersonalInstructions,
+  }));
+
+export interface BotPersonalCommand {
+  readonly schemaVersion: 1;
+  readonly platformId: string;
+  readonly nodeId: string;
+  readonly operationId: string;
+  readonly botId: string;
+  readonly ownerAccountId: string;
+  readonly templateId: string;
+  readonly revision: number;
+  readonly issuedAt: number;
+  readonly expiresAt: number;
+  readonly change: ({ readonly type: "upsert" } & BotPersonalAppearance) | { readonly type: "delete" };
+}
+
+export interface BotPersonalSignedCommand {
+  readonly payload: BotPersonalCommand;
+  readonly keyId: string;
+  readonly signature: string;
+}
+
+export function botPersonalCommandSigningBytes(payload: BotPersonalCommand): Uint8Array {
+  return utf8(`dshmobile-bot-personal-command/v1\n${botCanonicalJson(payload)}`);
+}
+
+export interface BotPersonalNodeAck {
+  readonly operationId: string;
+  readonly botId: string;
+  readonly revision: number;
+  readonly status: "applied" | "failed";
+  readonly descriptor: BotDescriptor | null;
+  readonly error: "template-unavailable" | "revision-conflict" | "apply-failed" | null;
+}
+
+export interface BotPersonalNodeSyncRequest {
+  readonly schemaVersion: 1;
+  readonly templateId: string;
+  readonly acknowledgements: readonly BotPersonalNodeAck[];
+}
+
+export interface BotPersonalNodeSyncResponse {
+  readonly schemaVersion: 1;
+  readonly commands: readonly BotPersonalSignedCommand[];
+}
+
+const checkBotPersonalNodeAck: Check = value => platformExact(value, {
+  operationId: isOperationId, botId: isBotId, revision: positiveInt,
+  status: oneOf(["applied", "failed"]), descriptor: nullable(checkBotDescriptor),
+  error: nullable(oneOf(["template-unavailable", "revision-conflict", "apply-failed"])),
+}) && ((value as BotPersonalNodeAck).status === "applied"
+  ? (value as BotPersonalNodeAck).error === null
+  : (value as BotPersonalNodeAck).descriptor === null && (value as BotPersonalNodeAck).error !== null);
+
+export const parseBotPersonalNodeSyncRequest = (value: unknown): BotPersonalNodeSyncRequest | null =>
+  platformParseData<BotPersonalNodeSyncRequest>(value, item => platformExact(item, {
+    schemaVersion: literal(1), templateId: isBotId,
+    acknowledgements: checkArray<BotPersonalNodeAck>(checkBotPersonalNodeAck, ({ operationId }) => operationId, BOT_PERSONAL_SYNC_BATCH),
+  }));
+
+const checkBotPersonalCommand: Check = value => platformExact(value, {
+  schemaVersion: literal(1), platformId: shortText, nodeId: isBotNodeId, operationId: isOperationId,
+  botId: isBotId, ownerAccountId: isAccountId, templateId: isBotId, revision: positiveInt,
+  issuedAt: positiveInt, expiresAt: positiveInt,
+  change: change => platformExact(change, { type: literal("upsert"), ...personalAppearanceFields }) ||
+    platformExact(change, { type: literal("delete") }),
+}) && (value as BotPersonalCommand).expiresAt > (value as BotPersonalCommand).issuedAt &&
+  (value as BotPersonalCommand).expiresAt - (value as BotPersonalCommand).issuedAt <= BOT_PERSONAL_COMMAND_LIFETIME_MS;
+
+const checkBotPersonalSignedCommand: Check = value => platformExact(value, {
+  payload: checkBotPersonalCommand,
+  keyId: isSha256Hex,
+  signature: signature => isPlatformBase64url(signature, 64),
+});
+
+export const parseBotPersonalNodeSyncResponse = (value: unknown): BotPersonalNodeSyncResponse | null =>
+  platformParseData<BotPersonalNodeSyncResponse>(value, item => platformExact(item, {
+    schemaVersion: literal(1),
+    commands: checkArray<BotPersonalSignedCommand>(checkBotPersonalSignedCommand, ({ payload }) => payload.operationId, BOT_PERSONAL_SYNC_BATCH),
+  }));
 
 export interface BotConnectRequest {
   readonly nodeId: string;

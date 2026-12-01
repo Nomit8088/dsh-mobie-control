@@ -1,6 +1,7 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { Mastra } from "@mastra/core";
 import { Agent } from "@mastra/core/agent";
 import { RequestContext } from "@mastra/core/request-context";
@@ -10,11 +11,12 @@ import { BOT_DEFAULT_LIMITS, BotError, botAgentId, botMainThreadId, botResourceI
 import { nodeSha256Hex } from "../admission.js";
 import { assembleBotTools, } from "../capabilities/registry.js";
 import { loadPublicReadOnlyMcpTools, } from "../capabilities/search.js";
-import { resolveProviderCredentials, } from "../config.js";
+import { getEffectiveBotDefinition, getPersonalBotTemplate, resolveBotQuotas, resolvePersonalBotDefinition, resolveProviderCredentials, } from "../config.js";
 import { createLedgerSchedulePrepareHook, } from "../ledger.js";
 const RC_MODEL = "botModel";
 const RC_TOOLS = "botTools";
 const RC_SCOPE = "botActorScope";
+const RC_PERSONAL_INSTRUCTIONS = "botPersonalInstructions";
 function unwrapUserTurnMarkup(text) {
     const m = /^<turn\b[^>]*>\n([\s\S]*)\n<\/turn>$/.exec(text);
     if (!m)
@@ -117,6 +119,22 @@ function extractDeliverableIdsFromToolResult(result) {
     }
     return ids;
 }
+function completePersonalUsage(raw) {
+    if (!raw || typeof raw !== "object")
+        return undefined;
+    const { inputTokens, outputTokens, totalTokens } = raw;
+    if (typeof inputTokens !== "number" || typeof outputTokens !== "number" ||
+        !Number.isSafeInteger(inputTokens) || !Number.isSafeInteger(outputTokens) ||
+        inputTokens <= 0 || outputTokens < 0)
+        return undefined;
+    const sum = inputTokens + outputTokens;
+    if (!Number.isSafeInteger(sum))
+        return undefined;
+    if (totalTokens !== undefined && (typeof totalTokens !== "number" || !Number.isSafeInteger(totalTokens) || totalTokens < sum)) {
+        return undefined;
+    }
+    return { inputTokens, outputTokens, totalTokens: typeof totalTokens === "number" ? totalTokens : sum };
+}
 function normalizeUsage(raw) {
     if (!raw || typeof raw !== "object")
         return undefined;
@@ -193,34 +211,18 @@ export class MastraEngine {
         });
         const agentsRecord = {};
         for (const bot of options.config.bots) {
-            const aid = botAgentId(bot.botId);
-            const agent = new Agent({
-                id: aid,
-                name: bot.displayName,
-                instructions: bot.systemPrompt,
-                model: ({ requestContext }) => {
-                    const override = requestContext?.get(RC_MODEL);
-                    const scope = requestContext?.get(RC_SCOPE);
-                    const selected = override ??
-                        (scope ? this.#ledger.getUserModel(bot.botId, scope.accountId, bot.allowedModels) : null) ??
-                        bot.defaultModel;
-                    return this.resolveModelConfig(bot, selected, scope?.accountId);
-                },
-                tools: ({ requestContext }) => {
-                    const injected = requestContext?.get(RC_TOOLS);
-                    return (injected ?? {});
-                },
-                memory: this.#memory,
-            });
+            const agent = this.createAgent(bot);
             this.#agents.set(bot.botId, agent);
-            agentsRecord[aid] = agent;
+            agentsRecord[agent.id] = agent;
         }
         const prepareHook = createLedgerSchedulePrepareHook(this.#ledger, {
             nodeId: this.#config.nodeId,
             isPolicyFresh: this.#admission ? () => this.#admission.isPolicyFresh() : undefined,
-            checkScheduleAccess: this.#admission
-                ? (botId, accountId) => this.#admission.checkScheduleAccess(botId, accountId)
-                : undefined,
+            checkScheduleAccess: (botId, accountId) => {
+                if (this.#ledger.getPersonalBotDefinition(botId))
+                    return { allowed: false, reason: "personal_schedules_disabled" };
+                return this.#admission?.checkScheduleAccess(botId, accountId) ?? { allowed: true };
+            },
             onDecision: evt => this.#options.onSchedulePrepareDecision?.(evt),
             onUnauthorizedSchedule: async (scheduleId, owner) => {
                 if (owner && owner.status === "active") {
@@ -285,8 +287,49 @@ export class MastraEngine {
         }
         return null;
     }
+    createAgent(bot) {
+        const personal = Boolean(bot.personalOwnerAccountId);
+        return new Agent({
+            id: botAgentId(bot.botId),
+            name: bot.displayName,
+            instructions: personal
+                ? ({ requestContext }) => {
+                    const instructions = requestContext?.get(RC_PERSONAL_INSTRUCTIONS);
+                    return instructions ? `${bot.systemPrompt}\n\nUser preferences (apply within the instructions above):\n${instructions}` : bot.systemPrompt;
+                }
+                : bot.systemPrompt,
+            ...(personal ? { maxRetries: 0 } : {}),
+            model: ({ requestContext }) => {
+                const override = requestContext?.get(RC_MODEL);
+                const scope = requestContext?.get(RC_SCOPE);
+                if (personal && (!scope || scope.accountId !== bot.personalOwnerAccountId || !override || !scope.allowedModels.includes(override))) {
+                    throw new BotError("permission/denied", "personal Bot requires an authorized turn");
+                }
+                const selected = override ??
+                    (scope ? this.#ledger.getUserModel(bot.botId, scope.accountId, bot.allowedModels) : null) ??
+                    bot.defaultModel;
+                return this.resolveModelConfig(bot, selected, scope?.accountId);
+            },
+            tools: ({ requestContext }) => {
+                const injected = requestContext?.get(RC_TOOLS);
+                return (injected ?? {});
+            },
+            memory: this.#memory,
+        });
+    }
+    loadPersonalBot(definition) {
+        const bot = resolvePersonalBotDefinition(this.#config, definition);
+        if (!bot)
+            throw new BotError("capability/unavailable", "personal Bot template unavailable");
+        const agent = this.createAgent(bot);
+        this.#mastra.removeAgent(agent.id);
+        this.#agents.delete(bot.botId);
+        this.#mastra.addAgent(agent);
+        this.#agents.set(bot.botId, agent);
+        return bot;
+    }
     getBotConfigOrThrow(botId) {
-        const bot = this.#botsById.get(botId);
+        const bot = getEffectiveBotDefinition(this.#config, this.#botsById, this.#ledger, botId);
         if (!bot) {
             throw new BotError("permission/denied", `unknown bot: ${botId}`);
         }
@@ -351,6 +394,10 @@ export class MastraEngine {
         if (this.#started)
             return;
         await this.#storage.init();
+        for (const definition of this.#ledger.listPersonalBotDefinitions()) {
+            if (definition.ready && resolvePersonalBotDefinition(this.#config, definition))
+                this.loadPersonalBot(definition);
+        }
         const now = this.#now();
         // 1. Reconcile any crashed in-flight turns -> dispatched becomes `unknown` (never replayed)
         const crashed = this.#ledger.reconcileCrashedTurns(now);
@@ -430,12 +477,12 @@ export class MastraEngine {
         };
     }
     async assembleTurnTools(bot, scope, signal, assertAccess) {
-        const searchCfg = this.#options.searchByBot?.[bot.botId] ?? this.#options.defaultSearch;
+        const personal = Boolean(bot.personalOwnerAccountId);
+        const searchId = personal ? getPersonalBotTemplate(this.#config)?.botId : bot.botId;
+        const searchCfg = (searchId ? this.#options.searchByBot?.[searchId] : undefined) ?? this.#options.defaultSearch;
         const mcpCleanups = [];
-        const extraTools = {
-            ...(this.#options.extraToolsProvider ? this.#options.extraToolsProvider(scope) : {}),
-        };
-        const mcpServers = searchCfg?.publicMcpServers ?? bot.publicMcpServers;
+        const extraTools = personal ? {} : { ...this.#options.extraToolsProvider?.(scope) };
+        const mcpServers = personal ? undefined : searchCfg?.publicMcpServers ?? bot.publicMcpServers;
         if (scope.capabilityPacks.includes("search") && mcpServers && mcpServers.length > 0) {
             const loaded = await loadPublicReadOnlyMcpTools(mcpServers, {
                 scope,
@@ -459,9 +506,9 @@ export class MastraEngine {
         const assembled = assembleBotTools({
             scope,
             ledger: this.#ledger,
-            scheduleOps: this.makeScheduleOps(),
-            search: searchCfg,
-            browserToolsProvider: effectiveBrowserProvider,
+            scheduleOps: personal ? undefined : this.makeScheduleOps(),
+            search: personal && searchCfg ? { ...searchCfg, now: this.#now } : searchCfg,
+            browserToolsProvider: personal ? undefined : effectiveBrowserProvider,
             extraTools,
             signal,
         });
@@ -492,7 +539,7 @@ export class MastraEngine {
     }
     resolveTurnModel(bot, scope, modelOverride) {
         const allowed = scope.allowedModels.filter(m => bot.allowedModels.includes(m));
-        const effectiveAllowed = allowed.length > 0 ? allowed : bot.allowedModels;
+        const effectiveAllowed = allowed.length > 0 || bot.personalOwnerAccountId ? allowed : bot.allowedModels;
         if (modelOverride !== undefined) {
             if (!effectiveAllowed.includes(modelOverride)) {
                 throw new BotError("turn/model-not-allowed", `modelOverride "${modelOverride}" is not allowed`);
@@ -502,14 +549,19 @@ export class MastraEngine {
         const pref = this.#ledger.getUserModel(scope.botId, scope.accountId, effectiveAllowed);
         if (pref)
             return pref;
-        if (!effectiveAllowed.includes(bot.defaultModel)) {
-            throw new BotError("turn/model-not-allowed", `defaultModel "${bot.defaultModel}" is not allowed`);
-        }
-        return bot.defaultModel;
+        if (effectiveAllowed.includes(bot.defaultModel))
+            return bot.defaultModel;
+        if (bot.personalOwnerAccountId && effectiveAllowed[0])
+            return effectiveAllowed[0];
+        throw new BotError("turn/model-not-allowed", `defaultModel "${bot.defaultModel}" is not allowed`);
     }
     async *sendTurnStream(input) {
         const { scope, turnId, requestId, text, attachments, modelOverride, signal, assertAccess } = input;
         const bot = this.getBotConfigOrThrow(scope.botId);
+        const personal = Boolean(bot.personalOwnerAccountId);
+        if (personal && (bot.personalOwnerAccountId !== scope.accountId || scope.personalDefinitionRevision !== bot.definitionRevision)) {
+            throw new BotError("permission/denied", "personal Bot owner and current definition required");
+        }
         const agent = this.getAgentOrThrow(scope.botId);
         assertAccess?.();
         const effectiveModel = this.resolveTurnModel(bot, scope, modelOverride);
@@ -541,6 +593,7 @@ export class MastraEngine {
             threadId,
             argsDigest,
             model: effectiveModel,
+            ...(personal ? { personalQuotas: resolveBotQuotas(this.#config, bot) } : {}),
             now,
         });
         if (intent.kind === "conflict") {
@@ -578,10 +631,11 @@ export class MastraEngine {
         }
         // Check & reserve daily turn / token budget
         try {
-            this.#ledger.checkAndReserveTurnQuota(scope.botId, scope.accountId, {
-                maxDailyTurns: scope.quotas.maxDailyTurns,
-                maxDailyTokens: scope.quotas.maxDailyTokens,
-            }, now);
+            if (!personal)
+                this.#ledger.checkAndReserveTurnQuota(scope.botId, scope.accountId, {
+                    maxDailyTurns: scope.quotas.maxDailyTurns,
+                    maxDailyTokens: scope.quotas.maxDailyTokens,
+                }, now);
         }
         catch (error) {
             const wire = toBotWireError(error, "turn/quota-exceeded");
@@ -589,6 +643,8 @@ export class MastraEngine {
             throw error;
         }
         const turnController = new AbortController();
+        let finishHandle;
+        const done = new Promise(resolve => { finishHandle = resolve; });
         const handle = {
             turnId,
             requestId,
@@ -598,6 +654,7 @@ export class MastraEngine {
             model: effectiveModel,
             startedAt: now,
             controller: turnController,
+            done,
             status: "running",
             abortReason: null,
             lastSeq: 0,
@@ -619,6 +676,7 @@ export class MastraEngine {
         let fullText = "";
         let totalUsage = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
         let hasUsage = false;
+        let personalUsageComplete = false;
         let settled = false;
         let toolsCleanup = null;
         try {
@@ -626,12 +684,19 @@ export class MastraEngine {
             assertAccess?.();
             const assembled = await this.assembleTurnTools(bot, scope, turnController.signal, assertAccess);
             toolsCleanup = assembled.cleanup;
+            assertAccess?.();
+            turnController.signal.throwIfAborted();
+            const personalInstructions = personal
+                ? this.#ledger.getPersonalSettings(scope.botId, scope.accountId).instructions
+                : "";
             this.#ledger.markTurnDispatched(turnId, this.#now());
             const buildRequestContext = () => {
                 const rc = new RequestContext();
                 rc.set(RC_MODEL, effectiveModel);
                 rc.set(RC_TOOLS, assembled.tools);
                 rc.set(RC_SCOPE, scope);
+                if (personalInstructions)
+                    rc.set(RC_PERSONAL_INSTRUCTIONS, personalInstructions);
                 return rc;
             };
             yield {
@@ -646,11 +711,37 @@ export class MastraEngine {
                 ? `${text}\n\n${attachmentContextLines.join("\n")}`
                 : text;
             const authoredMessage = asUserTurn({ id: scope.accountId, name: scope.accountId, role: "user" }, composedText);
+            assertAccess?.();
+            turnController.signal.throwIfAborted();
+            const tokenReservation = intent.personalTokenReservation;
             let currentStream = await agent.stream([authoredMessage], {
                 memory: { thread: threadId, resource: resourceId },
                 requestContext: buildRequestContext(),
                 abortSignal: turnController.signal,
                 maxSteps: this.#options.maxSteps ?? 10,
+                ...(tokenReservation === undefined ? {} : {
+                    maxProcessorRetries: 0,
+                    modelSettings: { maxOutputTokens: Math.min(4_096, tokenReservation) },
+                    prepareStep: ({ steps, messages, systemMessages }) => {
+                        assertAccess?.();
+                        turnController.signal.throwIfAborted();
+                        let priorTokens = 0;
+                        for (const step of steps) {
+                            const usage = completePersonalUsage(step.usage);
+                            if (!usage)
+                                throw new BotError("turn/quota-exceeded", "personal Bot requires complete model usage before continuing");
+                            priorTokens += usage.totalTokens;
+                        }
+                        // Account for history, system text, and search-tool framing before each provider call.
+                        // UTF-8 bytes are a conservative proxy for common tokenizers. Providers can add framing.
+                        const inputBudget = Buffer.byteLength(JSON.stringify([systemMessages, messages]), "utf8") +
+                            256 + 1_024 * Object.keys(assembled.tools).length;
+                        const maxOutputTokens = Math.min(4_096, tokenReservation - priorTokens - inputBudget);
+                        if (maxOutputTokens < 1)
+                            throw new BotError("turn/quota-exceeded", "personal Bot context exceeds the remaining token budget");
+                        return { modelSettings: { maxOutputTokens } };
+                    },
+                }),
             });
             let continueLoop = true;
             while (continueLoop) {
@@ -747,8 +838,15 @@ export class MastraEngine {
                             args: toRecordPreview(payload?.args),
                         };
                     }
+                    else if (personal && (cType === "error" || cType === "tripwire")) {
+                        throw new BotError("turn/failed", "personal Bot model run failed");
+                    }
                     else if (cType === "finish") {
-                        const segUsage = normalizeUsage(payload?.output?.usage ?? payload?.usage);
+                        const rawUsage = payload?.output?.usage ?? payload?.usage;
+                        const completeUsage = personal ? completePersonalUsage(rawUsage) : undefined;
+                        if (personal)
+                            personalUsageComplete = completeUsage !== undefined;
+                        const segUsage = completeUsage ?? normalizeUsage(rawUsage);
                         if (segUsage) {
                             hasUsage = true;
                             totalUsage = {
@@ -771,6 +869,8 @@ export class MastraEngine {
                     break;
                 }
                 if (pendingApproval) {
+                    if (personal)
+                        throw new BotError("capability/unavailable", "personal Bots cannot run approval tools");
                     const confirmId = `cfm_${randomBytes(12).toString("base64url")}`;
                     const argsDigest = nodeSha256Hex(Buffer.from(botValueCanonicalJson(pendingApproval.args), "utf8"));
                     const { title, summary } = describeToolApproval(pendingApproval.toolName, pendingApproval.args);
@@ -917,7 +1017,7 @@ export class MastraEngine {
                     };
                 }
                 const finishedAt = this.#now();
-                if (hasUsage) {
+                if (hasUsage && !personal) {
                     this.#ledger.recordTokenUsage(scope.botId, scope.accountId, totalUsage.totalTokens, finishedAt);
                 }
                 const status = handle.abortReason === "revoked"
@@ -947,10 +1047,10 @@ export class MastraEngine {
                 return;
             }
             const finishedAt = this.#now();
-            if (hasUsage) {
+            if (hasUsage && !personal) {
                 this.#ledger.recordTokenUsage(scope.botId, scope.accountId, totalUsage.totalTokens, finishedAt);
             }
-            this.#ledger.settleTurn(turnId, "completed", hasUsage ? { usage: totalUsage } : {}, finishedAt);
+            this.#ledger.settleTurn(turnId, "completed", { ...(hasUsage ? { usage: totalUsage } : {}), personalUsageComplete }, finishedAt);
             settled = true;
             this.#ledger.appendAudit({
                 at: finishedAt,
@@ -992,7 +1092,7 @@ export class MastraEngine {
                     at: finishedAt,
                 };
             }
-            if (hasUsage) {
+            if (hasUsage && !personal) {
                 this.#ledger.recordTokenUsage(scope.botId, scope.accountId, totalUsage.totalTokens, finishedAt);
             }
             const status = isCancel ? "cancelled" : "failed";
@@ -1027,9 +1127,16 @@ export class MastraEngine {
         }
         finally {
             signal.removeEventListener("abort", onExternalAbort);
-            this.#activeTurns.delete(turnId);
-            if (toolsCleanup)
-                await toolsCleanup();
+            try {
+                if (personal && !settled)
+                    this.#ledger.settleTurn(turnId, "unknown", {}, this.#now());
+                if (toolsCleanup)
+                    await toolsCleanup();
+            }
+            finally {
+                this.#activeTurns.delete(turnId);
+                finishHandle();
+            }
         }
     }
     waitForConfirmation(params) {
@@ -1190,7 +1297,13 @@ export class MastraEngine {
             updatedAt: mastraRow.updatedAt,
         };
     }
+    assertSchedulesEnabled(botId) {
+        if (this.#ledger.getPersonalBotDefinition(botId)) {
+            throw new BotError("capability/unavailable", "personal Bot schedules are disabled");
+        }
+    }
     async listSchedules(scope) {
+        this.assertSchedulesEnabled(scope.botId);
         const agentId = botAgentId(scope.botId);
         const resourceId = botResourceId(scope.botId, scope.accountId);
         const threadId = botMainThreadId(scope.botId, scope.accountId);
@@ -1202,6 +1315,7 @@ export class MastraEngine {
             .map(s => this.toBotSchedule(scope, s));
     }
     async createSchedule(scope, spec) {
+        this.assertSchedulesEnabled(scope.botId);
         this.getBotConfigOrThrow(scope.botId);
         const hasCron = typeof spec.cron === "string" && spec.cron.trim().length > 0;
         const hasRunAt = spec.runAt !== undefined;
@@ -1264,6 +1378,7 @@ export class MastraEngine {
         }
     }
     async updateSchedule(scope, scheduleId, patch) {
+        this.assertSchedulesEnabled(scope.botId);
         const owner = this.#ledger.getScheduleOwner(scheduleId);
         if (!owner || owner.status === "deleted") {
             throw new BotError("schedule/not-found");
@@ -1306,6 +1421,7 @@ export class MastraEngine {
         return this.toBotSchedule(scope, updated);
     }
     async pauseSchedule(scope, scheduleId) {
+        this.assertSchedulesEnabled(scope.botId);
         const owner = this.#ledger.getScheduleOwner(scheduleId);
         if (!owner || owner.status === "deleted") {
             throw new BotError("schedule/not-found");
@@ -1326,6 +1442,7 @@ export class MastraEngine {
         });
     }
     async deleteSchedule(scope, scheduleId) {
+        this.assertSchedulesEnabled(scope.botId);
         const owner = this.#ledger.getScheduleOwner(scheduleId);
         if (!owner || owner.status === "deleted") {
             throw new BotError("schedule/not-found");
@@ -1392,26 +1509,53 @@ export class MastraEngine {
             outcome: "ok",
         });
     }
-    async purgeUserData(botId, accountId) {
+    async deletePersonalBot(definition) {
+        const { botId, ownerAccountId } = definition;
+        this.#mastra.removeAgent(botAgentId(botId));
+        this.#agents.delete(botId);
+        await this.purgeUserData(botId, ownerAccountId, true);
+    }
+    async purgeUserData(botId, accountId, strict = false) {
         await this.suspendAllForUser(botId, accountId);
+        if (strict) {
+            const turns = [...this.#activeTurns.values()].filter(t => t.botId === botId && t.accountId === accountId);
+            if (turns.length) {
+                const timer = new AbortController();
+                try {
+                    await Promise.race([
+                        Promise.all(turns.map(turn => turn.done)),
+                        delay(2_000, undefined, { signal: timer.signal }).then(() => { throw new BotError("turn/busy", "waiting for personal Bot turn to stop"); }),
+                    ]);
+                }
+                finally {
+                    timer.abort();
+                }
+            }
+        }
         const now = this.#now();
         const resourceId = botResourceId(botId, accountId);
         const mainThreadId = botMainThreadId(botId, accountId);
         // Delete all Mastra schedules owned by this (botId, accountId)
+        const tolerate = (fallback) => (error) => {
+            if (strict)
+                throw error;
+            return fallback;
+        };
         const mastraSchedules = await this.#mastra.schedules
             .list({ agentId: botAgentId(botId), resourceId })
-            .catch(() => []);
+            .catch(tolerate([]));
         for (const s of mastraSchedules) {
-            await this.#mastra.schedules.delete(s.id).catch(() => { });
+            await this.#mastra.schedules.delete(s.id).catch(tolerate(undefined));
         }
-        const ledgerSchedules = this.#ledger.listSchedulesForUser(botId, accountId);
-        for (const s of ledgerSchedules) {
-            await this.#mastra.schedules.delete(s.scheduleId).catch(() => { });
+        if (!strict) {
+            for (const s of this.#ledger.listSchedulesForUser(botId, accountId)) {
+                await this.#mastra.schedules.delete(s.scheduleId).catch(() => { });
+            }
         }
         // Delete user's main thread & memory records
-        const existingThread = await this.#memory.getThreadById({ threadId: mainThreadId }).catch(() => null);
+        const existingThread = await this.#memory.getThreadById({ threadId: mainThreadId }).catch(tolerate(null));
         if (existingThread) {
-            await this.#memory.deleteThread(mainThreadId).catch(() => { });
+            await this.#memory.deleteThread(mainThreadId).catch(tolerate(undefined));
         }
         // Delete user sandbox files
         await this.#sandbox.purgeUserData(botId, accountId);

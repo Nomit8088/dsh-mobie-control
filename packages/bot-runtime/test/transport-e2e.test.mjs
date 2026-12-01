@@ -10,6 +10,8 @@ import { WebSocket } from "ws";
 import {
   BOT_CAP_BROWSER,
   BOT_CAP_CORE,
+  BOT_CAP_PERSONAL_SETTINGS,
+  BOT_CAP_SCHEDULES,
   BOT_CAP_SEARCH,
   b64urlEncode,
   base64Decode,
@@ -24,6 +26,7 @@ import {
   generateBotEd25519KeyPair,
   isPublicUnicastIp,
   nodeSha256Hex,
+  projectBotDescriptor,
   signBotEnvelope,
 } from "../lib/index.js";
 
@@ -165,7 +168,7 @@ function createSlowOrScriptedModel(handler) {
   };
 }
 
-function createE2eHarness(modelHandler) {
+function createE2eHarness(modelHandler, { personal = false, ownerAccountId, defaultQuotas } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "cetus-m1-e2e-"));
   const baseNow = Date.now();
   let currentNow = baseNow;
@@ -177,7 +180,8 @@ function createE2eHarness(modelHandler) {
   const platformId = "plat_cetus_e2e";
   const platformOrigin = "https://platform.example.com";
   const nodeId = "bn_0123456789abcdef0123456789abcdef";
-  const botId = "bot_assistant";
+  const templateId = "bot_assistant";
+  const botId = personal ? "bot_personal_fixture" : templateId;
   const accountId = `acc_${b64urlEncode(randomBytes(16))}`;
   const registrationId = `reg_${b64urlEncode(randomBytes(16))}`;
   const deviceId = "d_0123456789abcdef0123456789abcdef";
@@ -339,9 +343,11 @@ function createE2eHarness(modelHandler) {
       dataDir: dir,
       listenHost: "127.0.0.1",
       listenPort: 0,
+      defaultQuotas,
+      ...(personal ? { personalBotTemplateId: templateId } : {}),
       bots: [
         {
-          botId,
+          botId: templateId,
           displayName: "E2E Assistant",
           description: "End-to-end test bot",
           definitionRevision: 1,
@@ -359,6 +365,19 @@ function createE2eHarness(modelHandler) {
     schedulerTickIntervalMs: 500,
   });
 
+  if (personal) {
+    const command = {
+      schemaVersion: 1, platformId, nodeId, templateId, botId, ownerAccountId: ownerAccountId ?? accountId,
+      operationId: `op_${b64urlEncode(randomBytes(16))}`, revision: 1,
+      issuedAt: baseNow, expiresAt: baseNow + 60_000,
+      change: { type: "upsert", displayName: "Private fixture", avatar: "whale:blue" },
+    };
+    const definition = runtime.ledger.beginPersonalOperation(command, "fixture", templateId, true);
+    const descriptor = projectBotDescriptor(runtime.engine.loadPersonalBot(definition));
+    runtime.ledger.finishPersonalOperation({
+      operationId: command.operationId, botId, revision: 1, status: "applied", descriptor, error: null,
+    });
+  }
   runtime.ledger.advanceTrustedClock(baseNow, baseNow);
   runtime.ledger.saveKeyset(keyset, baseNow);
   runtime.admission.applySignedPolicy(makePolicy());
@@ -387,6 +406,78 @@ function createE2eHarness(modelHandler) {
     },
   };
 }
+
+test("personal Bot negotiates owner settings, disables schedule/browser, and applies metered instructions", async t => {
+  let providerCall;
+  const fx = createE2eHarness(async (controller, options) => {
+    providerCall = options;
+    controller.enqueue({ type: "stream-start", warnings: [] });
+    controller.enqueue({ type: "text-start", id: "t1" });
+    controller.enqueue({ type: "text-delta", id: "t1", delta: "ok" });
+    controller.enqueue({ type: "text-end", id: "t1" });
+    controller.enqueue({ type: "finish", finishReason: "stop", usage: { inputTokens: 10, outputTokens: 2, totalTokens: 12 } });
+  }, { personal: true, defaultQuotas: { maxDailyTokens: 2_000 } });
+  t.after(() => fx.cleanup());
+  const listening = await fx.runtime.start();
+  const caps = [BOT_CAP_CORE, BOT_CAP_PERSONAL_SETTINGS, BOT_CAP_SCHEDULES, BOT_CAP_BROWSER];
+  const ws = createWsTestClient(listening.url);
+  t.after(() => ws.close());
+  await ws.waitOpen();
+  const accepted = await ws.handshake(fx.makeAppClient(), caps);
+  assert.equal(accepted.t, "bot/accepted");
+  assert.deepEqual(accepted.context.negotiatedCaps, [BOT_CAP_CORE, BOT_CAP_PERSONAL_SETTINGS]);
+  assert.deepEqual((await ws.rpc("bot/personal/settings/get")).value, { revision: 1, instructions: "" });
+  const instructions = "Prefer compact metric measurements.";
+  assert.deepEqual((await ws.rpc("bot/personal/settings/set", { expectedRevision: 1, instructions })).value,
+    { revision: 2, instructions });
+  assert.equal((await ws.rpc("bot/personal/settings/set", { expectedRevision: 1, instructions: "stale" })).error.code,
+    "personal/settings-conflict");
+  assert.equal((await ws.rpc("bot/schedule/list")).error.code, "capability/unavailable");
+
+  const withoutOffer = createWsTestClient(listening.url);
+  t.after(() => withoutOffer.close());
+  await withoutOffer.waitOpen();
+  const noSettings = await withoutOffer.handshake(fx.makeAppClient(), [BOT_CAP_CORE]);
+  assert.deepEqual(noSettings.context.negotiatedCaps, [BOT_CAP_CORE]);
+  assert.equal((await withoutOffer.rpc("bot/personal/settings/get")).error.code, "permission/denied");
+
+  // The template's default is absent from the live policy, but an allowed alternative exists.
+  fx.runtime.admission.applySignedPolicy(fx.makePolicy({ bots: [{
+    botId: fx.botId, status: "enabled", definitionRevision: 1, allowedModels: ["mock/model-b"], capabilityPacks: ["core"],
+  }] }));
+  const narrowed = createWsTestClient(listening.url);
+  t.after(() => narrowed.close());
+  await narrowed.waitOpen();
+  assert.equal((await narrowed.handshake(fx.makeAppClient(), caps)).t, "bot/accepted");
+  const sent = await narrowed.rpc("bot/turn/send", { requestId: "req_personal", text: "How far?" });
+  assert.equal(sent.value.model, "mock/model-b");
+  const terminal = await narrowed.waitForFrame(frame => frame.t === "bot/turn/terminal");
+  assert.equal(terminal.status, "completed", JSON.stringify(terminal));
+  assert.match(JSON.stringify(providerCall.prompt), new RegExp(instructions));
+  assert.ok(providerCall.maxOutputTokens > 0 && providerCall.maxOutputTokens < 2_000, JSON.stringify(providerCall));
+  assert.equal(fx.runtime.ledger.getPersonalDailyUsage(fx.accountId).tokensUsed, 12);
+
+  // A policy with no allowed intersection also fences already accepted sockets.
+  fx.runtime.admission.applySignedPolicy(fx.makePolicy({ bots: [{
+    botId: fx.botId, status: "enabled", definitionRevision: 1, allowedModels: ["mock/unavailable"], capabilityPacks: ["core"],
+  }] }));
+  const noIntersection = createWsTestClient(listening.url);
+  t.after(() => noIntersection.close());
+  await noIntersection.waitOpen();
+  assert.equal((await noIntersection.handshake(fx.makeAppClient(), caps)).code, "permission/denied");
+});
+
+test("personal Bot rejects a nonowner even with a valid enabled policy grant", async t => {
+  const fx = createE2eHarness(() => assert.fail("nonowner cannot reach the model"), {
+    personal: true, ownerAccountId: "acc_other_owner",
+  });
+  t.after(() => fx.cleanup());
+  const listening = await fx.runtime.start();
+  const ws = createWsTestClient(listening.url);
+  t.after(() => ws.close());
+  await ws.waitOpen();
+  assert.equal((await ws.handshake(fx.makeAppClient(), [BOT_CAP_CORE, BOT_CAP_PERSONAL_SETTINGS])).code, "permission/denied");
+});
 
 describe("M1 /bot/v1 WebSocket E2E closed loop", () => {
   test(

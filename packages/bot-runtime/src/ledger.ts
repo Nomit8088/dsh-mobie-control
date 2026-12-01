@@ -4,6 +4,7 @@ import {
   BotError,
   parseBotKeyset,
   parseBotLoginRevocation,
+  parseBotPersonalSettings,
   parseBotSigned,
   parseBotTrustState,
   parsePlatformKeyset,
@@ -11,6 +12,9 @@ import {
   type BotKeyset,
   type BotLoginRevocation,
   type BotPendingConfirmation,
+  type BotPersonalCommand,
+  type BotPersonalNodeAck,
+  type BotPersonalSettings,
   type BotSigned,
   type BotTrustState,
   type BotTurnTerminalStatus,
@@ -56,7 +60,7 @@ export interface BotTurnIntentRecord {
 }
 
 export type BeginTurnIntentResult =
-  | { readonly kind: "created"; readonly record: BotTurnIntentRecord }
+  | { readonly kind: "created"; readonly record: BotTurnIntentRecord; readonly personalTokenReservation?: number }
   | { readonly kind: "in_flight"; readonly record: BotTurnIntentRecord }
   | { readonly kind: "settled"; readonly record: BotTurnIntentRecord }
   | { readonly kind: "unknown"; readonly record: BotTurnIntentRecord }
@@ -91,6 +95,26 @@ export interface BotDailyUsageRow {
   readonly searchCalls: number;
   readonly browserPages: number;
   readonly updatedAt: number;
+}
+
+export interface PersonalBotDefinition {
+  readonly botId: string;
+  readonly platformId: string;
+  readonly nodeId: string;
+  readonly ownerAccountId: string;
+  readonly templateId: string;
+  readonly operationId: string;
+  readonly revision: number;
+  readonly displayName: string;
+  readonly avatar: string | null;
+  readonly deleted: boolean;
+  readonly ready: boolean;
+}
+
+export interface PersonalDailyUsage {
+  readonly turnsCount: number;
+  readonly tokensUsed: number;
+  readonly searchCalls: number;
 }
 
 export interface BotBrowserEgressAuditEntry {
@@ -394,6 +418,49 @@ export class BotLedger {
         PRIMARY KEY (day_key, bot_id, account_id)
       );
 
+      CREATE TABLE IF NOT EXISTS personal_bot_definitions (
+        bot_id TEXT PRIMARY KEY,
+        platform_id TEXT NOT NULL,
+        node_id TEXT NOT NULL,
+        owner_account_id TEXT NOT NULL,
+        template_id TEXT NOT NULL,
+        operation_id TEXT NOT NULL,
+        revision INTEGER NOT NULL,
+        display_name TEXT NOT NULL,
+        avatar TEXT,
+        deleted INTEGER NOT NULL,
+        ready INTEGER NOT NULL DEFAULT 0,
+        instructions TEXT NOT NULL DEFAULT '',
+        settings_revision INTEGER NOT NULL DEFAULT 1
+      );
+
+      CREATE TABLE IF NOT EXISTS personal_bot_operations (
+        operation_id TEXT PRIMARY KEY,
+        bot_id TEXT NOT NULL,
+        platform_id TEXT NOT NULL,
+        node_id TEXT NOT NULL,
+        template_id TEXT NOT NULL,
+        command_digest TEXT NOT NULL,
+        result_json TEXT,
+        acknowledged INTEGER NOT NULL DEFAULT 0
+      );
+
+      CREATE TABLE IF NOT EXISTS personal_daily_usage (
+        day_key TEXT NOT NULL,
+        account_id TEXT NOT NULL,
+        turns_count INTEGER NOT NULL DEFAULT 0,
+        tokens_used INTEGER NOT NULL DEFAULT 0,
+        search_calls INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (day_key, account_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS personal_token_reservations (
+        turn_id TEXT PRIMARY KEY,
+        account_id TEXT NOT NULL,
+        day_key TEXT NOT NULL,
+        tokens INTEGER NOT NULL
+      );
+
       CREATE TABLE IF NOT EXISTS bot_schedules (
         schedule_id TEXT PRIMARY KEY,
         bot_id TEXT NOT NULL,
@@ -522,6 +589,139 @@ export class BotLedger {
       this.#db.exec("ROLLBACK;");
       throw error;
     }
+  }
+
+  // -------------------------------------------------------------------------
+  // Personal Bot definitions, settings and sync results
+  // -------------------------------------------------------------------------
+
+  getPersonalBotDefinition(botId: string): PersonalBotDefinition | null {
+    const row = this.#db.prepare(`
+      SELECT bot_id AS botId, platform_id AS platformId, node_id AS nodeId,
+        owner_account_id AS ownerAccountId, template_id AS templateId, operation_id AS operationId,
+        revision, display_name AS displayName, avatar, deleted, ready
+      FROM personal_bot_definitions WHERE bot_id = ?
+    `).get(botId) as (Omit<PersonalBotDefinition, "deleted" | "ready"> & { deleted: number; ready: number }) | undefined;
+    return row ? { ...row, deleted: row.deleted === 1, ready: row.ready === 1 } : null;
+  }
+
+  listPersonalBotDefinitions(): PersonalBotDefinition[] {
+    const rows = this.#db.prepare("SELECT bot_id FROM personal_bot_definitions").all() as Array<{ bot_id: string }>;
+    return rows.flatMap(({ bot_id }) => {
+      const definition = this.getPersonalBotDefinition(bot_id);
+      return definition ? [definition] : [];
+    });
+  }
+
+  beginPersonalOperation(
+    command: BotPersonalCommand,
+    commandDigest: string,
+    configuredTemplateId: string,
+    templateAvailable: boolean,
+  ): PersonalBotDefinition | null {
+    const { operationId, botId, platformId, nodeId, templateId, ownerAccountId, revision, change } = command;
+    return this.runTransaction(() => {
+      const previous = this.#db.prepare(`
+        SELECT command_digest, result_json FROM personal_bot_operations WHERE operation_id = ?
+      `).get(operationId) as { command_digest: string; result_json: string | null } | undefined;
+      if (previous && previous.command_digest !== commandDigest) {
+        throw new BotError("auth/invalid", "personal operation ID reused for a different command");
+      }
+      if (previous?.result_json) {
+        this.#db.prepare("UPDATE personal_bot_operations SET acknowledged = 0, template_id = ? WHERE operation_id = ?")
+          .run(configuredTemplateId, operationId);
+        return null;
+      }
+      if (!previous) {
+        this.#db.prepare(`
+          INSERT INTO personal_bot_operations (operation_id, bot_id, platform_id, node_id, template_id, command_digest)
+          VALUES (?, ?, ?, ?, ?, ?)
+        `).run(operationId, botId, platformId, nodeId, configuredTemplateId, commandDigest);
+      }
+
+      const fail = (error: NonNullable<BotPersonalNodeAck["error"]>) => {
+        this.savePersonalOperationResult({ operationId, botId, revision, status: "failed", descriptor: null, error });
+        return null;
+      };
+      if (!templateAvailable) return fail("template-unavailable");
+      const current = this.getPersonalBotDefinition(botId);
+      if (current?.operationId === operationId) return current;
+      if (current && (current.revision >= revision || current.ownerAccountId !== ownerAccountId ||
+          current.templateId !== templateId || current.platformId !== platformId || current.nodeId !== nodeId ||
+          (current.deleted && change.type === "upsert"))) return fail("revision-conflict");
+
+      const deleted = change.type === "delete";
+      this.#db.prepare(`
+        INSERT INTO personal_bot_definitions (
+          bot_id, platform_id, node_id, owner_account_id, template_id, operation_id, revision, display_name, avatar, deleted
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT (bot_id) DO UPDATE SET
+          operation_id = excluded.operation_id, revision = excluded.revision,
+          display_name = excluded.display_name, avatar = excluded.avatar, deleted = excluded.deleted, ready = 0,
+          instructions = CASE WHEN excluded.deleted = 1 THEN '' ELSE personal_bot_definitions.instructions END
+      `).run(botId, platformId, nodeId, ownerAccountId, templateId, operationId, revision,
+        change.type === "upsert" ? change.displayName : "", change.type === "upsert" ? change.avatar : null, deleted ? 1 : 0);
+      return this.getPersonalBotDefinition(botId);
+    });
+  }
+
+  private savePersonalOperationResult(ack: BotPersonalNodeAck): void {
+    this.#db.prepare(`
+      UPDATE personal_bot_operations SET result_json = ?, acknowledged = 0
+      WHERE operation_id = ? AND result_json IS NULL
+    `).run(JSON.stringify(ack), ack.operationId);
+  }
+
+  finishPersonalOperation(ack: BotPersonalNodeAck): void {
+    this.runTransaction(() => {
+      if (ack.status === "applied") {
+        const result = this.#db.prepare(`
+          UPDATE personal_bot_definitions SET ready = 1 WHERE bot_id = ? AND operation_id = ? AND revision = ?
+        `).run(ack.botId, ack.operationId, ack.revision);
+        if (Number(result.changes) !== 1) throw new BotError("internal/error", "personal definition changed during activation");
+      }
+      this.savePersonalOperationResult(ack);
+    });
+  }
+
+  listPersonalAcknowledgements(platformId: string, nodeId: string, templateId: string, limit: number): BotPersonalNodeAck[] {
+    const rows = this.#db.prepare(`
+      SELECT result_json FROM personal_bot_operations
+      WHERE platform_id = ? AND node_id = ? AND template_id = ? AND acknowledged = 0 AND result_json IS NOT NULL
+      ORDER BY rowid LIMIT ?
+    `).all(platformId, nodeId, templateId, limit) as Array<{ result_json: string }>;
+    return rows.map(row => JSON.parse(row.result_json) as BotPersonalNodeAck);
+  }
+
+  acknowledgePersonalOperations(acks: readonly BotPersonalNodeAck[]): void {
+    if (acks.length === 0) return;
+    this.runTransaction(() => {
+      const update = this.#db.prepare("UPDATE personal_bot_operations SET acknowledged = 1 WHERE operation_id = ?");
+      for (const ack of acks) update.run(ack.operationId);
+    });
+  }
+
+  getPersonalSettings(botId: string, accountId: string): BotPersonalSettings {
+    const settings = this.#db.prepare(`
+      SELECT settings_revision AS revision, instructions FROM personal_bot_definitions
+      WHERE bot_id = ? AND owner_account_id = ? AND ready = 1 AND deleted = 0
+    `).get(botId, accountId) as unknown as BotPersonalSettings | undefined;
+    if (!settings) throw new BotError("permission/denied", "personal Bot owner required");
+    return settings;
+  }
+
+  setPersonalSettings(botId: string, accountId: string, expectedRevision: number, instructions: string): BotPersonalSettings {
+    const updated = parseBotPersonalSettings({ revision: expectedRevision + 1, instructions });
+    if (!updated || !Number.isSafeInteger(expectedRevision) || expectedRevision < 1) {
+      throw new BotError("protocol/args-invalid", "invalid personal Bot settings");
+    }
+    return this.runTransaction(() => {
+      const current = this.getPersonalSettings(botId, accountId);
+      if (current.revision !== expectedRevision) throw new BotError("personal/settings-conflict");
+      this.#db.prepare("UPDATE personal_bot_definitions SET settings_revision = ?, instructions = ? WHERE bot_id = ?")
+        .run(updated.revision, updated.instructions, botId);
+      return updated;
+    });
   }
 
   // -------------------------------------------------------------------------
@@ -859,6 +1059,7 @@ export class BotLedger {
     threadId: string;
     argsDigest: string;
     model?: string | null;
+    personalQuotas?: { maxDailyTurns: number; maxDailyTokens: number };
     now?: number;
   }): BeginTurnIntentResult {
     const now = input.now ?? Date.now();
@@ -917,8 +1118,12 @@ export class BotLedger {
           now,
         );
 
+      const personalTokenReservation = input.personalQuotas
+        ? this.reservePersonalTurn(input.botId, input.accountId, input.turnId, input.personalQuotas, now)
+        : undefined;
       return {
         kind: "created",
+        ...(personalTokenReservation === undefined ? {} : { personalTokenReservation }),
         record: {
           botId: input.botId,
           accountId: input.accountId,
@@ -954,8 +1159,44 @@ export class BotLedger {
   settleTurn(
     turnId: string,
     status: BotTurnTerminalStatus,
-    details: { usage?: BotTurnUsage; errorCode?: string; errorMessage?: string } = {},
+    details: {
+      usage?: BotTurnUsage;
+      errorCode?: string;
+      errorMessage?: string;
+      personalUsageComplete?: boolean;
+    } = {},
     now = Date.now(),
+  ): void {
+    const reservation = this.#db.prepare(`
+      SELECT account_id, day_key, tokens FROM personal_token_reservations WHERE turn_id = ?
+    `).get(turnId) as { account_id: string; day_key: string; tokens: number } | undefined;
+    if (!reservation) {
+      this.writeTurnSettlement(turnId, status, details, now);
+      return;
+    }
+    this.runTransaction(() => {
+      const result = this.#db.prepare("DELETE FROM personal_token_reservations WHERE turn_id = ?").run(turnId);
+      if (Number(result.changes) !== 1) return;
+      const tokens = details.usage?.totalTokens ?? 0;
+      // An interrupted turn may have consumed unreported tokens. Keep the full charge and
+      // also account for any known overage. Successful complete telemetry may refund it.
+      const reported = Number.isSafeInteger(tokens) && tokens > 0 ? tokens : reservation.tokens;
+      const charge = status === "completed" && details.personalUsageComplete
+        ? reported
+        : Math.max(reported, reservation.tokens);
+      this.#db.prepare(`
+        UPDATE personal_daily_usage SET tokens_used = min(?, tokens_used + ?)
+        WHERE day_key = ? AND account_id = ?
+      `).run(Number.MAX_SAFE_INTEGER, charge - reservation.tokens, reservation.day_key, reservation.account_id);
+      this.writeTurnSettlement(turnId, status, details, now);
+    });
+  }
+
+  private writeTurnSettlement(
+    turnId: string,
+    status: BotTurnTerminalStatus,
+    details: { usage?: BotTurnUsage; errorCode?: string; errorMessage?: string },
+    now: number,
   ): void {
     this.#db
       .prepare(`
@@ -1017,6 +1258,8 @@ export class BotLedger {
           .run(now);
       }
 
+      // Charges were committed before dispatch. A restart retires their settlement handles.
+      this.#db.prepare("DELETE FROM personal_token_reservations").run();
       return {
         unknownTurnIds: dispatched.map(r => r.turn_id),
         incompleteTurnIds: intents.map(r => r.turn_id),
@@ -1087,6 +1330,63 @@ export class BotLedger {
   // -------------------------------------------------------------------------
   // Daily turn/token budget & search quota accounting
   // -------------------------------------------------------------------------
+
+  getPersonalDailyUsage(accountId: string, now = Date.now()): PersonalDailyUsage {
+    return this.#db.prepare(`
+      SELECT turns_count AS turnsCount, tokens_used AS tokensUsed, search_calls AS searchCalls
+      FROM personal_daily_usage WHERE day_key = ? AND account_id = ?
+    `).get(utcDayKey(now), accountId) as PersonalDailyUsage | undefined ??
+      { turnsCount: 0, tokensUsed: 0, searchCalls: 0 };
+  }
+
+  private requirePersonalOwner(botId: string, accountId: string): void {
+    const definition = this.getPersonalBotDefinition(botId);
+    if (!definition?.ready || definition.deleted || definition.ownerAccountId !== accountId) {
+      throw new BotError("permission/denied", "personal Bot owner required");
+    }
+  }
+
+  // Called inside the same transaction that creates the intent. Reserve the remaining
+  // daily balance up front so different personal Bots cannot concurrently spend it.
+  private reservePersonalTurn(
+    botId: string,
+    accountId: string,
+    turnId: string,
+    quotas: { maxDailyTurns: number; maxDailyTokens: number },
+    now: number,
+  ): number {
+    this.requirePersonalOwner(botId, accountId);
+    const current = this.getPersonalDailyUsage(accountId, now);
+    if (current.turnsCount >= quotas.maxDailyTurns) {
+      throw new BotError("turn/quota-exceeded", "daily personal turn quota exceeded");
+    }
+    const available = quotas.maxDailyTokens - current.tokensUsed;
+    if (available <= 0) throw new BotError("turn/quota-exceeded", "daily personal token budget exceeded");
+
+    const dayKey = utcDayKey(now);
+    this.#db.prepare(`
+      INSERT INTO personal_daily_usage (day_key, account_id, turns_count, tokens_used)
+      VALUES (?, ?, 1, ?)
+      ON CONFLICT (day_key, account_id) DO UPDATE SET
+        turns_count = turns_count + 1, tokens_used = tokens_used + excluded.tokens_used
+    `).run(dayKey, accountId, available);
+    this.#db.prepare(`
+      INSERT INTO personal_token_reservations (turn_id, account_id, day_key, tokens) VALUES (?, ?, ?, ?)
+    `).run(turnId, accountId, dayKey, available);
+    return available;
+  }
+
+  checkAndConsumePersonalSearchQuota(botId: string, accountId: string, limit: number, now = Date.now()): void {
+    this.runTransaction(() => {
+      this.requirePersonalOwner(botId, accountId);
+      const current = this.getPersonalDailyUsage(accountId, now);
+      if (current.searchCalls >= limit) throw new BotError("search/quota-exceeded", "daily personal search quota exceeded");
+      this.#db.prepare(`
+        INSERT INTO personal_daily_usage (day_key, account_id, search_calls) VALUES (?, ?, 1)
+        ON CONFLICT (day_key, account_id) DO UPDATE SET search_calls = search_calls + 1
+      `).run(utcDayKey(now), accountId);
+    });
+  }
 
   getDailyUsage(botId: string, accountId: string, now = Date.now()): BotDailyUsageRow {
     const dayKey = utcDayKey(now);

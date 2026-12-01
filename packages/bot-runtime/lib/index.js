@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { BotAdmissionController, } from "./admission.js";
 import { BotBrowserManager, } from "./capabilities/browser.js";
 import { BotSandboxFs } from "./capabilities/sandbox-fs.js";
-import { resolveBotBrowserConfig, validateBotRuntimeConfig, } from "./config.js";
+import { projectBotDescriptor, resolveBotBrowserConfig, validateBotRuntimeConfig, } from "./config.js";
 import { MastraEngine } from "./engine/mastra-engine.js";
 import { BotLedger } from "./ledger.js";
 import { BotNotificationPublisher } from "./notifications.js";
@@ -166,6 +166,14 @@ export function createBotRuntimeServer(options) {
             getWallClockMs: syncOpts.getWallClockMs,
             getMonotonicMs: syncOpts.getMonotonicMs,
             onSyncError: syncOpts.onSyncError,
+            onPersonalDefinition: async (definition) => {
+                if (definition.deleted) {
+                    await server.drainPersonalUser(definition.botId, definition.ownerAccountId);
+                    await engine.deletePersonalBot(definition);
+                    return null;
+                }
+                return projectBotDescriptor(engine.loadPersonalBot(definition));
+            },
             onPolicyApplied: async (diff) => {
                 for (const revoked of diff.revokedUserBots) {
                     await engine.suspendAllForUser(revoked.botId, revoked.accountId);

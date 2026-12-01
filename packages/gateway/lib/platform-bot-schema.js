@@ -1,4 +1,4 @@
-// Schema v12: standalone Bot control plane, independent Bot keyset trust state,
+// Schema v13: standalone Bot control plane plus personal Bot ownership, independent Bot keyset trust state,
 // and Bot push/webhook tables. Zero foreign keys reference platform_control_hosts.
 export const BOT_TABLES = [
     'platform_bot_trust',
@@ -19,6 +19,63 @@ export const BOT_TABLES = [
     'platform_bot_push_deliveries',
     'platform_bot_webhook_deliveries',
 ];
+export const PERSONAL_BOT_TABLES = [
+    'platform_bot_personal_accounts',
+    'platform_bot_personal_nodes',
+    'platform_bot_personal_items',
+    'platform_bot_personal_operations',
+];
+export const PERSONAL_BOT_SCHEMA = `
+  ALTER TABLE platform_challenges ADD COLUMN registration_id TEXT;
+
+  CREATE TABLE platform_bot_personal_accounts (
+    account_id TEXT PRIMARY KEY REFERENCES platform_users(account_id),
+    node_id TEXT NOT NULL REFERENCES platform_bot_nodes(node_id),
+    template_id TEXT NOT NULL,
+    bot_limit INTEGER NOT NULL CHECK (bot_limit > 0),
+    enabled INTEGER NOT NULL CHECK (enabled IN (0,1)),
+    revision INTEGER NOT NULL CHECK (revision > 0)
+  ) STRICT;
+
+  CREATE TABLE platform_bot_personal_nodes (
+    node_id TEXT PRIMARY KEY REFERENCES platform_bot_nodes(node_id),
+    template_id TEXT NOT NULL,
+    node_epoch INTEGER NOT NULL CHECK (node_epoch > 0),
+    seen_at INTEGER NOT NULL
+  ) STRICT;
+
+  CREATE TABLE platform_bot_personal_items (
+    node_id TEXT NOT NULL REFERENCES platform_bot_nodes(node_id),
+    bot_id TEXT NOT NULL,
+    owner_account_id TEXT NOT NULL REFERENCES platform_users(account_id),
+    template_id TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    avatar TEXT NOT NULL,
+    current_operation_id TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('preparing','ready','failed','disabled','deleting','deleted')),
+    revision INTEGER NOT NULL CHECK (revision > 0),
+    policy_revision INTEGER,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (node_id, bot_id)
+  ) STRICT;
+  CREATE INDEX platform_bot_personal_items_owner ON platform_bot_personal_items(owner_account_id, created_at DESC);
+
+  CREATE TABLE platform_bot_personal_operations (
+    operation_id TEXT PRIMARY KEY,
+    node_id TEXT NOT NULL,
+    bot_id TEXT NOT NULL,
+    actor_id TEXT NOT NULL REFERENCES platform_users(account_id),
+    revision INTEGER NOT NULL CHECK (revision > 0),
+    type TEXT NOT NULL CHECK (type IN ('create','update','delete','disable')),
+    status TEXT NOT NULL CHECK (status IN ('queued','awaiting_policy','applied','failed')),
+    payload_hash TEXT NOT NULL,
+    ack_hash TEXT,
+    created_at INTEGER NOT NULL,
+    FOREIGN KEY (node_id, bot_id) REFERENCES platform_bot_personal_items(node_id, bot_id)
+  ) STRICT;
+  CREATE INDEX platform_bot_personal_operations_pending ON platform_bot_personal_operations(node_id, status, created_at);
+`;
 export const BOT_SCHEMA = `
   CREATE TABLE platform_bot_trust (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),

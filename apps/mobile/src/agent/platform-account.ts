@@ -119,6 +119,14 @@ import {
   type WebhookTestResponse,
   BOT_KEYSET_UPGRADE_REQUIRED_CODE,
   PLATFORM_APP_BOTS_PATH,
+  PLATFORM_APP_PERSONAL_BOTS_PATH,
+  PLATFORM_APP_PERSONAL_BOT_OPERATIONS_PATH,
+  parseBotPersonalAppDirectory,
+  parseBotPersonalItem,
+  parseBotPersonalMutation,
+  type BotPersonalAppDirectory,
+  type BotPersonalItem,
+  type BotPersonalMutation,
   PLATFORM_APP_BOT_PUSH_PREFERENCES_PATH,
   PLATFORM_APP_BOT_PUSH_RESOLVE_PATH,
   PLATFORM_APP_BOT_PUSH_STATUS_PATH,
@@ -1724,6 +1732,40 @@ export class PlatformAccountClient {
     const parsed = parseAppBotsResponse(safeJson(res.value.body));
     if (parsed === null) return fail("invalid-response", false);
     return ok({ supported: true, bots: parsed.bots });
+  }
+
+  async listPersonalBots(registrationId: string, signal?: AbortSignal): Promise<PlatformAccountResult<BotPersonalAppDirectory | null>> {
+    const result = await this.personalBotRequest(PLATFORM_APP_PERSONAL_BOTS_PATH, registrationId, parseBotPersonalAppDirectory, signal);
+    if (!result.ok && (result.status === 404 || result.status === 405 || result.status === 501 ||
+      (result.status === 400 && result.code === "request/invalid"))) return ok(null);
+    return result;
+  }
+
+  mutatePersonalBot(registrationId: string, input: BotPersonalMutation, signal?: AbortSignal): Promise<PlatformAccountResult<BotPersonalItem>> {
+    const body = parseBotPersonalMutation(input);
+    if (!body) return Promise.resolve(fail("invalid-input", false));
+    return this.personalBotRequest(PLATFORM_APP_PERSONAL_BOT_OPERATIONS_PATH, registrationId, parseBotPersonalItem, signal, body);
+  }
+
+  private async personalBotRequest<T>(path: string, registrationId: string, parseResponse: (input: unknown) => T | null,
+    signal?: AbortSignal, body?: BotPersonalMutation): Promise<PlatformAccountResult<T>> {
+    const generation = this.generation;
+    const access = await this.ensureAccess();
+    if (!access.ok) return access;
+    const session = access.value;
+    const current = () => !signal?.aborted && platformGenerationMatches(generation, this.generation)
+      && this.getAuthorizedSession()?.loginSessionId === session.loginSessionId;
+    if (!current()) return fail("stale-generation", true);
+    const result = await this.proven({
+      path, method: body ? "POST" : "GET", body, signal,
+      identity: { deviceId: session.deviceId, publicKey: null, hostId: null, registrationId },
+      credential: { scheme: "bearer", token: session.accessToken },
+      expectedProfileLogin: session.loginSessionId,
+    });
+    if (!current()) return fail("stale-generation", true);
+    if (!result.ok) return result;
+    const value = result.value.origin === this.origin ? parseResponse(safeJson(result.value.body)) : null;
+    return value ? ok(value) : fail("invalid-response", false);
   }
 
   /**

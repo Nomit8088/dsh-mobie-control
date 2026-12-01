@@ -1,5 +1,5 @@
 import { createPrivateKey, createPublicKey, sign, verify } from 'node:crypto';
-import { BOT_KEYSET_UPGRADE_REQUIRED_CODE, PLATFORM_KEYSET_LIFETIME_MS, PLATFORM_CHALLENGE_LIFETIME_MS, PLATFORM_REPLAY_RETENTION_MS, bootstrapBotTrust, bootstrapPlatformTrust, botCanonicalJson, botSignedLifetime, botSigningBytes, canIssueBotLease, canIssuePlatformLease, parseBotKeyset, parseBotSigned, parseBotTrustState, parsePlatformKeyset, parsePlatformSigned, parsePlatformTrustState, platformCanonicalJson, platformSignedLifetime, platformSigningBytes, recordBotSignedLifetime, recordPlatformSignedLifetime, rotateBotKeyset, rotatePlatformKeyset, verifyPlatformSigned, } from '@dsh-mobile/protocol';
+import { BOT_KEYSET_UPGRADE_REQUIRED_CODE, PLATFORM_KEYSET_LIFETIME_MS, PLATFORM_CHALLENGE_LIFETIME_MS, PLATFORM_REPLAY_RETENTION_MS, BOT_PERSONAL_COMMAND_LIFETIME_MS, bootstrapBotTrust, bootstrapPlatformTrust, botCanonicalJson, botPersonalCommandSigningBytes, botSignedLifetime, botSigningBytes, canIssueBotLease, canIssuePlatformLease, parseBotKeyset, parseBotSigned, parseBotTrustState, parsePlatformKeyset, parsePlatformSigned, parsePlatformTrustState, platformCanonicalJson, platformSignedLifetime, platformSigningBytes, recordBotSignedLifetime, recordPlatformSignedLifetime, rotateBotKeyset, rotatePlatformKeyset, verifyPlatformSigned, } from '@dsh-mobile/protocol';
 import { requirePlatform, sha256 } from "./platform-common.js";
 const requiredSignaturePurposes = ['business-lease', 'host-policy', 'login-revocation', 'keyset', 'platform-time'];
 const signaturePurposes = [...requiredSignaturePurposes, 'session-share-receipt'];
@@ -381,6 +381,16 @@ export class PlatformSigning {
             }
             return envelope;
         });
+    }
+    signBotPersonalCommand(command, now) {
+        const { state } = this.getBotTrust();
+        const key = state.keyset.keys.find(candidate => candidate.kid === this.kid && candidate.publicKey === this.publicKey);
+        const expiresAt = Math.min(now + BOT_PERSONAL_COMMAND_LIFETIME_MS, key?.expiresAt ?? 0, state.keyset.expiresAt);
+        requirePlatform(key?.purposes.includes('bot-policy') && key.notBefore <= now && state.keyset.issuedAt <= now
+            && expiresAt > now, 'authority/unavailable');
+        const payload = { ...command, platformId: this.store.issuer, issuedAt: now, expiresAt };
+        const signature = sign(null, botPersonalCommandSigningBytes(payload), this.privateKey).toString('base64url');
+        return { payload, keyId: this.kid, signature };
     }
     signBotLease(lease) {
         return this.issueBot('bot-lease', lease, lease.nodeId);

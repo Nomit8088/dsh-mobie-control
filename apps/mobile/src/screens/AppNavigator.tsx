@@ -11,6 +11,9 @@ import { PlatformCachedChatScreen, type SessionRecoveryStatus } from "./Platform
 import { PlatformHomeScreen } from "./PlatformHomeScreen.tsx";
 import { PlatformNasScreen } from "./PlatformNasScreen.tsx";
 import { BotChatScreen } from "./BotChatScreen.tsx";
+import { CreatePersonalBotScreen } from "./CreatePersonalBotScreen.tsx";
+import { getEmptyBotStoreSnapshot, noBotStoreSubscription } from "../store/bot-store.ts";
+import { platformGenerationMatches } from "../contracts/platform-transport.ts";
 import { LocalAssistantScreen } from "./LocalAssistantScreen.tsx";
 import { DeviceControlScreen } from "./DeviceControlScreen.tsx";
 import { SettingsAboutScreen, SettingsAppearanceScreen, SettingsNotificationsScreen, SettingsScreen } from "./SettingsScreen.tsx";
@@ -35,7 +38,10 @@ export function AppNavigator() {
   const routes = useAppStore((state) => state.routes);
   const route = routes[routes.length - 1] ?? { name: "home" as const };
   const { platformBusiness: business, platformAccount, platformOverlay, platformComputers, platformRecent: recent,
-    platformPush, pluginClipboard, observePlatformNotificationTaps } = useAppStore(state => state.deps);
+    platformPush, pluginClipboard, observePlatformNotificationTaps, botStore } = useAppStore(state => state.deps);
+  const botScope = useSyncExternalStore(botStore?.subscribe ?? noBotStoreSubscription,
+    () => (botStore?.getSnapshot() ?? getEmptyBotStoreSnapshot()).personal.scope);
+  const routeScope = route.name === "bot_create" || route.name === "bot_chat" ? route.personalScope : undefined;
   const back = useAppStore(state => state.back);
   const businessState = useSyncExternalStore(business?.subscribe ?? noBusinessSubscription, business?.getSnapshot ?? noBusinessState);
   const cache = useSyncExternalStore(recent?.subscribe ?? noBusinessSubscription, recent?.getSnapshot ?? noRecent);
@@ -180,6 +186,10 @@ export function AppNavigator() {
     return () => { revision++; stopOnline?.(); stopPush?.(); };
   }, [business, observePlatformNotificationTaps, platformComputers, platformPush, ready, store]);
 
+  useLayoutEffect(() => {
+    if (routeScope !== undefined && routeScope !== botScope && store.getState().routes.at(-1) === route) back();
+  }, [back, botScope, route, routeScope, store]);
+
   useEffect(() => {
     if (!ready || !platformPush) return;
     return platformPush.observeBotOpens((target, authorized) => {
@@ -249,6 +259,19 @@ export function AppNavigator() {
     {route.name === "settings_about" && <SettingsAboutScreen />}
     {route.name === "device_control" && <DeviceControlScreen />}
     {route.name === "local_assistant" && <LocalAssistantScreen />}
-    {route.name === "bot_chat" && <BotChatScreen key={`${route.nodeId}:${route.botId}`} nodeId={route.nodeId} botId={route.botId} />}
+    {route.name === "bot_create" && botStore && platformAccount && routeScope === botScope && (() => {
+      const generation = platformAccount.currentGeneration();
+      return <CreatePersonalBotScreen key={route.personalScope} store={botStore} scope={route.personalScope} onBack={back}
+        onAccepted={item => {
+          const routes = store.getState().routes;
+          if (routes.at(-1) !== route || botStore.getSnapshot().personal.scope !== route.personalScope
+            || !platformGenerationMatches(generation, platformAccount.currentGeneration())) return;
+          store.setState({ routes: [...routes.slice(0, -1), {
+            name: "bot_chat", nodeId: item.nodeId, botId: item.botId, personalScope: route.personalScope,
+          }] });
+        }} />;
+    })()}
+    {route.name === "bot_chat" && (routeScope === undefined || routeScope === botScope) &&
+      <BotChatScreen key={`${route.nodeId}:${route.botId}`} nodeId={route.nodeId} botId={route.botId} personalScope={route.personalScope} />}
   </View>;
 }

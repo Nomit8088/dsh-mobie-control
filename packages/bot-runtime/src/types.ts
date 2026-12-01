@@ -27,6 +27,7 @@ export interface BotActorScope {
   /** Deterministic single main thread key in V1: `main:${botId}:${accountId}`. */
   readonly threadId: string;
   readonly botGrantEpoch: number;
+  readonly personalDefinitionRevision?: number;
   readonly allowedModels: readonly string[];
   readonly capabilityPacks: readonly BotCapabilityPack[];
   readonly quotas: BotActorQuotas;

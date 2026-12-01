@@ -29,6 +29,7 @@ import {
 import {
   BOT_ALLOWED_ATTACHMENT_MIME_TYPES,
   BOT_CAP_ATTACHMENTS,
+  BOT_CAP_PERSONAL_SETTINGS,
   BOT_CAP_SCHEDULES,
   BOT_DEFAULT_LIMITS,
   type BotAttachmentRef,
@@ -45,6 +46,9 @@ import { useAppStore } from "../store/AppStoreProvider.tsx";
 import type { BotLoadedDeliverable, BotStoreSnapshot } from "../store/bot-store.ts";
 import { ApprovalRequestCard } from "../ui/codex/ApprovalRequestCard.tsx";
 import { ChatMessageRow } from "../ui/codex/ChatRows.tsx";
+import { BotAvatar } from "../ui/codex/BotAvatar.tsx";
+import { personalBotError, personalBotStateLabel } from "../ui/codex/personal-bot-view.ts";
+import { PersonalBotSettings } from "./PersonalBotSettings.tsx";
 import { CodexComposer } from "../ui/codex/Composer.tsx";
 import { DeliverablePreviewModal, type PreviewFile } from "../ui/codex/DeliverablePreview.tsx";
 import {
@@ -54,6 +58,7 @@ import {
   DotIcon,
   FileIcon,
   GalleryIcon,
+  GearIcon,
   RefreshIcon,
   StopIcon,
   ThinkIcon,
@@ -70,6 +75,7 @@ import { useScreenInsets } from "../ui/hooks/useScreenInsets.ts";
 export interface BotChatScreenProps {
   nodeId: string;
   botId: string;
+  personalScope?: number;
 }
 
 const noSubscription = () => () => {};
@@ -176,7 +182,7 @@ function defaultTimeZone(): string {
   }
 }
 
-export function BotChatScreen({ nodeId, botId }: BotChatScreenProps) {
+export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenProps) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
   const insets = useScreenInsets();
@@ -188,6 +194,11 @@ export function BotChatScreen({ nodeId, botId }: BotChatScreenProps) {
     ? snapshot.active
     : null;
 
+  const personal = snapshot?.personal;
+  const personalItem = personal?.directory?.bots.find(item => item.nodeId === nodeId && item.botId === botId);
+  const lifecycle = personalItem?.state ?? (personalScope === undefined ? undefined : "unverified");
+  const canConnect = lifecycle === undefined || lifecycle === "ready";
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [draft, setDraft] = useState("");
   const draftRef = useRef("");
   const draftRevision = useRef(0);
@@ -221,12 +232,16 @@ export function BotChatScreen({ nodeId, botId }: BotChatScreenProps) {
   const scrollRef = useRef<ComponentRef<typeof ScrollView>>(null);
 
   useEffect(() => {
-    if (!botStore) return;
+    if (!botStore || !canConnect) return;
     void botStore.openBot(nodeId, botId);
     return () => {
       botStore.closeBot();
     };
-  }, [botStore, nodeId, botId]);
+  }, [botStore, nodeId, botId, canConnect]);
+
+  useEffect(() => {
+    if (!canConnect) void botStore?.refreshPersonalDirectory();
+  }, [botStore, canConnect]);
 
   const updateDraft = useCallback((next: string) => {
     draftRevision.current += 1;
@@ -462,8 +477,58 @@ export function BotChatScreen({ nodeId, botId }: BotChatScreenProps) {
   }
 
   const badge = active ? connectionBadge(active.connectionState, offlineReadOnly) : { label: "连接中", tone: "warn" as const };
-  const title = active?.displayName || botId;
-  const subtitle = active?.nodeDisplayName || nodeId;
+  const liveEntry = snapshot?.bots.find(item => item.nodeId === nodeId && item.bot.botId === botId);
+  const cachedEntry = snapshot?.cachedBots.find(item => item.nodeId === nodeId && item.botId === botId);
+  const title = personalItem?.displayName ?? liveEntry?.bot.displayName ?? cachedEntry?.displayName ?? active?.displayName ?? "Bot";
+  const avatar = personalItem?.avatar ?? liveEntry?.bot.avatar ?? cachedEntry?.avatar ?? null;
+  const subtitle = personalItem ? "个人 Bot" : active?.nodeDisplayName ?? liveEntry?.nodeDisplayName ?? "远端 Bot";
+  const identity = { name: title, avatar: <BotAvatar avatar={avatar} name={title} size={25} /> };
+  const ownerScope = personal?.scope ?? null;
+  const canManage = !!personalItem && ownerScope !== null && (lifecycle === "ready" || lifecycle === "failed" || lifecycle === "disabled");
+  const settingsButton = canManage && <Pressable accessibilityRole="button" accessibilityLabel="Bot 设置" onPress={() => {
+    Keyboard.dismiss();
+    setSettingsOpen(true);
+  }} style={({ pressed }) => [styles.headerBtn, { backgroundColor: pressed ? colors.bgRow : "transparent" }]}>
+    <GearIcon size={18} color={colors.text} />
+  </Pressable>;
+  const settings = canManage && <PersonalBotSettings visible={settingsOpen} item={personalItem} scope={ownerScope} store={botStore}
+    instructionsAvailable={isConnected && caps.includes(BOT_CAP_PERSONAL_SETTINGS)} onClose={() => setSettingsOpen(false)} />;
+
+  if (!canConnect) {
+    const label = lifecycle === "unverified" ? "正在核对 Bot" : personalBotStateLabel[lifecycle!];
+    const notice = lifecycle === "preparing" ? "正在为你的个人 Bot 准备服务。就绪后会自动连接，也可以稍后从首页打开。"
+      : lifecycle === "failed" ? "这次准备未能完成。可回到首页查看创建名额后再试。"
+        : lifecycle === "deleting" ? "已停用访问，正在清理 Bot 数据。"
+          : lifecycle === "deleted" ? "此个人 Bot 已删除。"
+            : lifecycle === "disabled" ? "此个人 Bot 已停用。" : "正在读取你的个人 Bot 状态。";
+    const waitForStatus = lifecycle === "preparing" || lifecycle === "deleting" || lifecycle === "unverified";
+    const retry = waitForStatus || lifecycle === "failed";
+    return <View style={[styles.screen, { backgroundColor: colors.bg, paddingTop: insets.top }]}>
+      <View style={[styles.header, { backgroundColor: colors.bgHeader, borderBottomColor: colors.border }]}>
+        <Pressable accessibilityRole="button" accessibilityLabel="返回首页" onPress={back}
+          style={({ pressed }) => [styles.headerBtn, { backgroundColor: pressed ? colors.bgRow : "transparent" }]}>
+          <ChevronLeftIcon size={18} color={colors.text} />
+        </Pressable>
+        <BotAvatar avatar={avatar} name={title} size={38} />
+        <View style={styles.headerTitleBox}>
+          <Text accessibilityRole="header" numberOfLines={1} style={text(fonts.header, { color: colors.text, weight: "600" })}>{title}</Text>
+          <Hint>个人 Bot</Hint>
+        </View>
+        {settingsButton}
+      </View>
+      <ScrollView contentContainerStyle={{ flexGrow: 1, justifyContent: "center", padding: metrics.space.xl, paddingBottom: insets.bottom + metrics.space.xl }}>
+        <Card style={{ padding: metrics.space.xl, gap: metrics.space.md, alignItems: "flex-start" }}>
+          {waitForStatus && !personal?.error && <ActivityIndicator color={colors.textSecondary} />}
+          <Text accessibilityRole="header" accessibilityLiveRegion="polite" style={text(fonts.large, { color: colors.text, weight: "700" })}>{label}</Text>
+          <Hint>{notice}</Hint>
+          {personal?.error && <Text accessibilityLiveRegion="polite" style={text(fonts.small, { color: colors.danger })}>{personalBotError(personal.error)}</Text>}
+          {retry && <ActionButton label="刷新状态" disabled={personal?.refreshing} onPress={() => void botStore.refreshPersonalDirectory()} />}
+          {!waitForStatus && <ActionButton label="返回首页" onPress={back} />}
+        </Card>
+      </ScrollView>
+      {settings}
+    </View>;
+  }
 
   return (
     <KeyboardAvoidingView
@@ -480,8 +545,9 @@ export function BotChatScreen({ nodeId, botId }: BotChatScreenProps) {
         >
           <ChevronLeftIcon size={18} color={colors.text} />
         </Pressable>
+        <BotAvatar avatar={avatar} name={title} size={38} />
         <View style={styles.headerTitleBox}>
-          <Text numberOfLines={1} style={text(fonts.header, { color: colors.text, weight: "600" })}>
+          <Text accessibilityRole="header" numberOfLines={1} style={text(fonts.header, { color: colors.text, weight: "600" })}>
             {title}
           </Text>
           <View style={styles.headerMeta}>
@@ -520,6 +586,7 @@ export function BotChatScreen({ nodeId, botId }: BotChatScreenProps) {
         >
           <RefreshIcon size={17} color={colors.text} />
         </Pressable>
+        {settingsButton}
       </View>
 
       {/* Status banners */}
@@ -577,7 +644,12 @@ export function BotChatScreen({ nodeId, botId }: BotChatScreenProps) {
           />
         )}
 
-        {active && active.messages.length === 0 && !active.streaming && (
+        {personalItem && isConnected && active?.historyLoaded && active.messages.length === 0 && !active.hasMoreHistory && !active.streaming && (
+          <ChatMessageRow item={{ id: "personal-bot-welcome", seq: 0, kind: "assistant", time: 0,
+            text: "你好！我是你的个人 Bot。你可以问我问题、和我一起整理想法，或告诉我你想完成的事。" }}
+            assistantIdentity={identity} linksEnabled={false} />
+        )}
+        {!personalItem && active && active.messages.length === 0 && !active.streaming && (
           <View style={styles.emptyState}>
             {active.connectionState === "connecting" ? (
               <>
@@ -616,6 +688,7 @@ export function BotChatScreen({ nodeId, botId }: BotChatScreenProps) {
                 ...(msg.truncated ? { truncated: true } : {}),
               }}
               linksEnabled={!offlineReadOnly}
+              assistantIdentity={identity}
               onCopyText={pluginClipboard ? handleCopyText : undefined}
             />
             {msg.deliverables && msg.deliverables.length > 0 && (
@@ -655,8 +728,8 @@ export function BotChatScreen({ nodeId, botId }: BotChatScreenProps) {
           <View style={[styles.streamingBox, { borderColor: colors.borderStrong, backgroundColor: colors.bg }]}>
             <View style={styles.streamingTopRow}>
               <View style={styles.streamingLabelRow}>
-                <ActivityIndicator size="small" color={colors.accent} />
-                <Text style={text(fonts.small, { color: colors.textSecondary, weight: "600" })}>
+                <BotAvatar avatar={avatar} name={title} size={25} />
+                <Text style={text(fonts.small, { color: colors.textSecondary, weight: "600", flexShrink: 1 })}>
                   {title} 正在回复…
                 </Text>
               </View>

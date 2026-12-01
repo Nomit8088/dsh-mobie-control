@@ -147,6 +147,7 @@ export function createCoreScheduleTools(scope, scheduleOps) {
  */
 export function assembleBotTools(options) {
     const packs = options.scope.capabilityPacks;
+    const personal = options.scope.personalDefinitionRevision !== undefined;
     const tools = {};
     for (const pack of packs) {
         const status = checkCapabilityPackSupport(pack, {
@@ -161,7 +162,7 @@ export function assembleBotTools(options) {
             }
             continue;
         }
-        if (pack === "core" && options.scheduleOps) {
+        if (pack === "core" && options.scheduleOps && !personal) {
             Object.assign(tools, createCoreScheduleTools(options.scope, options.scheduleOps));
         }
         if (pack === "search" && options.search?.backend) {
@@ -177,11 +178,11 @@ export function assembleBotTools(options) {
                 now: options.search.now,
             });
         }
-        if (pack === "browser" && options.browserToolsProvider) {
+        if (pack === "browser" && options.browserToolsProvider && !personal) {
             Object.assign(tools, options.browserToolsProvider(options.scope, { signal: options.signal }));
         }
     }
-    if (options.extraTools) {
+    if (options.extraTools && !personal) {
         Object.assign(tools, options.extraTools);
     }
     assertNoForbiddenTools(tools);

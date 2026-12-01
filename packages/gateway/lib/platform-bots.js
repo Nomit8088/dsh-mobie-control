@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { BOT_KEYSET_UPGRADE_REQUIRED_CODE, BOT_NODE_PRESENCE_MS, PLATFORM_CHALLENGE_LIFETIME_MS, PLATFORM_MAX_LIFETIME_MS, PLATFORM_MAX_SIGNED_BYTES, PLATFORM_REPLAY_RETENTION_MS, botAuthEpochsEqual, botCanonicalJson, botNodeControlAckDigestBytes, computeBotBindingId, isBotId, isBotNodeId, isPlatformAccountId, isPlatformBase64url, parseBotBinding, parseBotLease, parseBotLoginRevocation, parseBotNodeControlAckRequest, parseBotNodeHttpChallenge, parseBotNodePolicySnapshot, parseBotNodeRegisterRequest, parseBotNodeReportRequest, parsePhoneRegistration, platformInteger, platformLeaseExpiresAt, platformRevocationRetainUntil, verifyBotNodeHttpProof, } from '@dsh-mobile/protocol';
+import { BOT_KEYSET_UPGRADE_REQUIRED_CODE, BOT_MAX_BOTS_PER_NODE, BOT_NODE_PRESENCE_MS, BOT_PERSONAL_DEFAULT_AVATAR, BOT_PERSONAL_MAX_PER_ACCOUNT, BOT_PERSONAL_SYNC_BATCH, PLATFORM_CHALLENGE_LIFETIME_MS, PLATFORM_MAX_LIFETIME_MS, PLATFORM_MAX_SIGNED_BYTES, PLATFORM_REPLAY_RETENTION_MS, botAuthEpochsEqual, botCanonicalJson, botNodeControlAckDigestBytes, computeBotBindingId, isBotId, isBotNodeId, isBotPersonalAvatar, isPlatformAccountId, isPlatformBase64url, parseBotBinding, parseBotLease, parseBotLoginRevocation, parseBotNodeControlAckRequest, parseBotNodeHttpChallenge, parseBotNodePolicySnapshot, parseBotNodeRegisterRequest, parseBotNodeReportRequest, parsePhoneRegistration, platformInteger, platformLeaseExpiresAt, platformRevocationRetainUntil, verifyBotNodeHttpProof, } from '@dsh-mobile/protocol';
 import { PlatformHttpError, platformId, requirePlatform, sha256 } from "./platform-common.js";
 import { increment, normalizeDisplayAlias, prefixedId } from "./platform-control-helpers.js";
 import { ed25519Fingerprint, verifyEd25519 } from "./platform-signing.js";
@@ -479,7 +479,14 @@ export class PlatformBots {
         requirePlatform(input);
         const node = this.requireNode(nodeId);
         requirePlatform(node.approval === 'approved' && node.status === 'enabled', 'permission/denied');
-        const existingRows = this.all('SELECT * FROM platform_bot_registrations WHERE node_id=? ORDER BY bot_id', nodeId);
+        const existingRows = this.all(`SELECT r.* FROM platform_bot_registrations r WHERE r.node_id=?
+      AND NOT EXISTS (SELECT 1 FROM platform_bot_personal_items p WHERE p.node_id=r.node_id AND p.bot_id=r.bot_id) ORDER BY r.bot_id`, nodeId);
+        const personalRows = this.all(`SELECT bot_id,state FROM platform_bot_personal_items WHERE node_id=?`, nodeId);
+        const personalIds = new Set(personalRows.map(row => row.bot_id));
+        requirePlatform(input.bots.every(bot => !personalIds.has(bot.botId)), 'operation/conflict');
+        const activePersonalCount = personalRows.filter(row => row.state !== 'deleted' && row.state !== 'failed').length;
+        const staticIds = new Set([...existingRows.map(row => row.bot_id), ...input.bots.map(bot => bot.botId)]);
+        requirePlatform(staticIds.size + activePersonalCount <= BOT_MAX_BOTS_PER_NODE, 'bot/personal-unavailable');
         const maxReported = existingRows.reduce((max, row) => Math.max(max, row.report_revision), 0);
         if (maxReported > 0 && input.reportRevision === maxReported) {
             const existingById = new Map(existingRows.map(r => [r.bot_id, r]));
@@ -572,6 +579,7 @@ export class PlatformBots {
             if (replay)
                 return { operation: replay, isFirstGrantForAccount: false };
             const node = this.requireNode(input.nodeId);
+            requirePlatform(!this.personalBot(input.nodeId, input.botId), 'permission/denied');
             const bot = this.get('SELECT * FROM platform_bot_registrations WHERE node_id=? AND bot_id=?', input.nodeId, input.botId);
             requirePlatform(bot, 'resource/not-found');
             const account = this.account(input.accountId);
@@ -831,6 +839,7 @@ export class PlatformBots {
             if (stored.snapshot) {
                 requirePlatform(stored.snapshot.policyRevision >= node.applied_revision, 'revision/conflict');
                 this.run('UPDATE platform_bot_nodes SET applied_revision=?,policy_issued_at=?,policy_expires_at=?,updated_at=?,last_contact_at=? WHERE node_id=?', stored.snapshot.policyRevision, stored.snapshot.issuedAt, stored.snapshot.expiresAt, now, now, nodeId);
+                this.reconcilePersonalPolicy(stored.snapshot, now);
             }
             else {
                 this.run('UPDATE platform_bot_nodes SET updated_at=?,last_contact_at=? WHERE node_id=?', now, now, nodeId);
@@ -857,6 +866,297 @@ export class PlatformBots {
     // ---------------------------------------------------------------------------
     // App-side directory, /api/v1/bot-connect & Push eligibility
     // ---------------------------------------------------------------------------
+    personalBot(nodeId, botId) {
+        return this.get('SELECT * FROM platform_bot_personal_items WHERE node_id=? AND bot_id=?', nodeId, botId);
+    }
+    personalAccount(accountId) {
+        return this.get('SELECT * FROM platform_bot_personal_accounts WHERE account_id=?', accountId);
+    }
+    personalCount(accountId) {
+        return Number(this.get(`SELECT count(*) AS total FROM platform_bot_personal_items
+      WHERE owner_account_id=? AND state NOT IN ('deleted','failed')`, accountId)?.total ?? 0);
+    }
+    personalRows(accountId) {
+        return this.all(`SELECT * FROM platform_bot_personal_items WHERE owner_account_id=?
+      ORDER BY CASE WHEN state IN ('deleted','failed') THEN 1 ELSE 0 END, created_at DESC, bot_id LIMIT 128`, accountId);
+    }
+    personalItem(row) {
+        return {
+            nodeId: row.node_id, botId: row.bot_id, displayName: row.display_name, avatar: row.avatar,
+            revision: row.revision, operationId: row.current_operation_id, state: row.state,
+        };
+    }
+    personalTemplate(nodeId, templateId) {
+        return this.get(`SELECT r.* FROM platform_bot_registrations r WHERE r.node_id=? AND r.bot_id=?
+      AND r.status='enabled' AND NOT EXISTS (SELECT 1 FROM platform_bot_personal_items p WHERE p.node_id=r.node_id AND p.bot_id=r.bot_id)
+      AND NOT EXISTS (SELECT 1 FROM json_each(r.capabilities_json) WHERE value NOT IN ('core','search'))`, nodeId, templateId);
+    }
+    personalNodeAvailable(nodeId, templateId, now) {
+        return Boolean(this.get(`SELECT 1 FROM platform_bot_personal_nodes p JOIN platform_bot_nodes n ON n.node_id=p.node_id
+      WHERE p.node_id=? AND p.template_id=? AND p.node_epoch=n.node_epoch AND p.seen_at>? AND n.approval='approved' AND n.status='enabled'`, nodeId, templateId, now - BOT_NODE_PRESENCE_MS) && this.personalTemplate(nodeId, templateId));
+    }
+    personalNodeHasCapacity(nodeId) {
+        const row = this.get(`SELECT
+      (SELECT count(*) FROM platform_bot_registrations r WHERE r.node_id=? AND NOT EXISTS
+        (SELECT 1 FROM platform_bot_personal_items p WHERE p.node_id=r.node_id AND p.bot_id=r.bot_id))
+      + (SELECT count(*) FROM platform_bot_personal_items WHERE node_id=? AND state NOT IN ('deleted','failed')) AS total`, nodeId, nodeId);
+        return Number(row?.total) < BOT_MAX_BOTS_PER_NODE;
+    }
+    personalAppDirectory(accountId, now) {
+        this.activeAccount(accountId);
+        const config = this.personalAccount(accountId);
+        const used = this.personalCount(accountId);
+        const creation = config?.enabled ? {
+            limit: config.bot_limit, used,
+            available: used < config.bot_limit && this.personalNodeAvailable(config.node_id, config.template_id, now)
+                && this.personalNodeHasCapacity(config.node_id),
+        } : null;
+        return { schemaVersion: 1, creation, bots: this.personalRows(accountId).map(row => this.personalItem(row)) };
+    }
+    personalAccountView(accountId, now) {
+        const config = this.personalAccount(accountId);
+        const settings = config ? {
+            nodeId: config.node_id, templateId: config.template_id, limit: config.bot_limit,
+            enabled: Boolean(config.enabled), revision: config.revision,
+        } : null;
+        const nodes = this.all(`SELECT n.node_id,
+      coalesce(n.display_alias,n.display_name) AS node_name, p.template_id FROM platform_bot_personal_nodes p
+      JOIN platform_bot_nodes n ON n.node_id=p.node_id WHERE p.seen_at>? AND p.node_epoch=n.node_epoch
+      AND n.approval='approved' AND n.status='enabled' ORDER BY node_name`, now - BOT_NODE_PRESENCE_MS)
+            .filter(node => this.personalTemplate(node.node_id, node.template_id))
+            .map(node => ({ nodeId: node.node_id, nodeName: node.node_name, templateId: node.template_id }));
+        const bots = this.personalRows(accountId).map(row => ({
+            nodeId: row.node_id, botId: row.bot_id, templateId: row.template_id, state: row.state,
+            createdAt: row.created_at, revision: row.revision, operationId: row.current_operation_id,
+            applied: this.get('SELECT status FROM platform_bot_personal_operations WHERE operation_id=?', row.current_operation_id)?.status === 'applied',
+        }));
+        return { settings, used: this.personalCount(accountId), nodes, bots };
+    }
+    setPersonalBotAccount(actorId, accountId, input) {
+        this.store.transaction(now => {
+            this.admin(actorId);
+            requirePlatform(this.account(accountId), 'resource/not-found');
+            requirePlatform(isBotNodeId(input.nodeId) && isBotId(input.templateId) && Number.isSafeInteger(input.limit)
+                && input.limit > 0 && input.limit <= BOT_PERSONAL_MAX_PER_ACCOUNT);
+            const existing = this.personalAccount(accountId);
+            requirePlatform((existing?.revision ?? 0) === input.expectedRevision, 'revision/conflict');
+            if (existing && (existing.node_id !== input.nodeId || existing.template_id !== input.templateId)) {
+                // Keep the account on the same ledger after it has been assigned any personal Bot.
+                requirePlatform(!this.get('SELECT 1 FROM platform_bot_personal_items WHERE owner_account_id=? LIMIT 1', accountId), 'revision/conflict');
+            }
+            if (input.enabled)
+                requirePlatform(this.personalNodeAvailable(input.nodeId, input.templateId, now), 'bot/personal-unavailable');
+            else
+                requirePlatform(existing?.node_id === input.nodeId && existing.template_id === input.templateId, 'permission/denied');
+            const revision = increment(input.expectedRevision);
+            this.run(`INSERT INTO platform_bot_personal_accounts (account_id,node_id,template_id,bot_limit,enabled,revision) VALUES (?,?,?,?,?,?)
+        ON CONFLICT(account_id) DO UPDATE SET node_id=excluded.node_id, template_id=excluded.template_id,
+          bot_limit=excluded.bot_limit, enabled=excluded.enabled, revision=excluded.revision`, accountId, input.nodeId, input.templateId, input.limit, input.enabled ? 1 : 0, revision);
+            this.store.audit(now, 'bot.personal.account.set', actorId, accountId, `${input.nodeId}:${input.templateId}:${input.limit}:${input.enabled}`);
+        });
+    }
+    recordPersonalOperation(row, actorId, type, status, hash, now) {
+        this.run(`INSERT INTO platform_bot_personal_operations (operation_id,node_id,bot_id,actor_id,revision,type,status,payload_hash,created_at)
+      VALUES (?,?,?,?,?,?,?,?,?)`, row.current_operation_id, row.node_id, row.bot_id, actorId, row.revision, type, status, hash, now);
+        this.store.audit(now, `bot.personal.${type}`, actorId, `${row.node_id}:${row.bot_id}`, row.current_operation_id);
+    }
+    stopPersonalAccess(row, now) {
+        const grant = this.get(`SELECT * FROM platform_bot_grants WHERE node_id=? AND bot_id=? AND account_id=?`, row.node_id, row.bot_id, row.owner_account_id);
+        if (!grant || grant.status === 'revoked')
+            return row.policy_revision;
+        this.run(`UPDATE platform_bot_grants SET status='revoked',grant_epoch=?,revision=?,updated_at=?
+      WHERE node_id=? AND bot_id=? AND account_id=?`, increment(grant.grant_epoch), increment(grant.revision), now, row.node_id, row.bot_id, row.owner_account_id);
+        this.run(`UPDATE platform_bot_registrations SET status='disabled' WHERE node_id=? AND bot_id=?`, row.node_id, row.bot_id);
+        const revision = this.enqueuePolicy(now, row.node_id, 'operation', platformId('op_'), true, row.current_operation_id);
+        queueMicrotask(() => this.notifyNode(row.node_id));
+        return revision;
+    }
+    mutatePersonalBot(accountId, input, now) {
+        return this.store.transaction(() => {
+            this.activeAccount(accountId);
+            const hash = sha256(botCanonicalJson(input));
+            const replay = this.get('SELECT * FROM platform_bot_personal_operations WHERE operation_id=?', input.operationId);
+            if (replay) {
+                requirePlatform(replay.actor_id === accountId && replay.payload_hash === hash, 'operation/conflict');
+                const row = this.personalBot(replay.node_id, replay.bot_id);
+                requirePlatform(row?.owner_account_id === accountId, 'permission/denied');
+                return this.personalItem(row);
+            }
+            if (input.type === 'create') {
+                const config = this.personalAccount(accountId);
+                requirePlatform(config?.enabled, 'permission/denied');
+                requirePlatform(this.personalCount(accountId) < config.bot_limit, 'bot/personal-limit');
+                requirePlatform(this.personalNodeAvailable(config.node_id, config.template_id, now)
+                    && this.personalNodeHasCapacity(config.node_id), 'bot/personal-unavailable');
+                const botId = platformId('personal_');
+                requirePlatform(!this.get('SELECT 1 FROM platform_bot_registrations WHERE node_id=? AND bot_id=?', config.node_id, botId), 'operation/conflict');
+                const row = {
+                    node_id: config.node_id, bot_id: botId, owner_account_id: accountId, template_id: config.template_id,
+                    display_name: input.displayName, avatar: input.avatar, current_operation_id: input.operationId,
+                    state: 'preparing', revision: 1, policy_revision: null, created_at: now,
+                };
+                this.run(`INSERT INTO platform_bot_personal_items VALUES (?,?,?,?,?,?,?,'preparing',1,NULL,?,?)`, row.node_id, row.bot_id, accountId, row.template_id, row.display_name, row.avatar, input.operationId, now, now);
+                this.recordPersonalOperation(row, accountId, 'create', 'queued', hash, now);
+                return this.personalItem(row);
+            }
+            const row = this.personalBot(input.nodeId, input.botId);
+            requirePlatform(row?.owner_account_id === accountId, 'resource/not-found');
+            requirePlatform(row.revision === input.expectedRevision, 'revision/conflict');
+            const next = { ...row, current_operation_id: input.operationId, revision: increment(row.revision) };
+            if (input.type === 'update') {
+                requirePlatform(row.state === 'ready', 'revision/conflict');
+                requirePlatform(this.personalNodeAvailable(row.node_id, row.template_id, now), 'bot/personal-unavailable');
+                next.state = 'preparing';
+                next.policy_revision = null;
+                next.display_name = input.displayName;
+                next.avatar = input.avatar;
+            }
+            else {
+                requirePlatform(row.state === 'ready' || row.state === 'disabled' || row.state === 'failed', 'revision/conflict');
+                next.state = 'deleting';
+                next.policy_revision = this.stopPersonalAccess(next, now);
+            }
+            this.updatePersonalItem(next, now);
+            this.recordPersonalOperation(next, accountId, input.type, 'queued', hash, now);
+            return this.personalItem(next);
+        });
+    }
+    updatePersonalItem(row, now) {
+        this.run(`UPDATE platform_bot_personal_items SET display_name=?,avatar=?,current_operation_id=?,state=?,revision=?,policy_revision=?,updated_at=?
+      WHERE node_id=? AND bot_id=?`, row.display_name, row.avatar, row.current_operation_id, row.state, row.revision, row.policy_revision, now, row.node_id, row.bot_id);
+    }
+    disablePersonalBot(actorId, ownerId, nodeId, botId, expectedRevision, operationId) {
+        this.store.transaction(now => {
+            this.admin(actorId);
+            requirePlatform(prefixedId(operationId, 'op_'));
+            const row = this.personalBot(nodeId, botId);
+            requirePlatform(row?.owner_account_id === ownerId, 'resource/not-found');
+            const hash = sha256(botCanonicalJson({ type: 'disable', ownerId, nodeId, botId, expectedRevision }));
+            const replay = this.get('SELECT * FROM platform_bot_personal_operations WHERE operation_id=?', operationId);
+            if (replay) {
+                requirePlatform(replay.actor_id === actorId && replay.payload_hash === hash, 'operation/conflict');
+                return;
+            }
+            requirePlatform(row.revision === expectedRevision && (row.state === 'ready' || row.state === 'preparing'), 'revision/conflict');
+            const next = { ...row, current_operation_id: operationId, revision: increment(row.revision), state: 'disabled' };
+            next.policy_revision = this.stopPersonalAccess(next, now);
+            this.run(`UPDATE platform_bot_personal_operations SET status='failed' WHERE operation_id=? AND status IN ('queued','awaiting_policy')`, row.current_operation_id);
+            this.updatePersonalItem(next, now);
+            this.recordPersonalOperation(next, actorId, 'disable', next.policy_revision === null ? 'applied' : 'awaiting_policy', hash, now);
+        });
+    }
+    syncPersonalBots(nodeId, input, now) {
+        return this.store.transaction(() => {
+            const node = this.requireNode(nodeId);
+            requirePlatform(node.approval === 'approved' && node.status === 'enabled', 'permission/denied');
+            requirePlatform(this.signing, 'authority/unavailable');
+            this.run(`INSERT INTO platform_bot_personal_nodes (node_id,template_id,node_epoch,seen_at) VALUES (?,?,?,?)
+        ON CONFLICT(node_id) DO UPDATE SET template_id=excluded.template_id,node_epoch=excluded.node_epoch,seen_at=excluded.seen_at`, nodeId, input.templateId, node.node_epoch, now);
+            for (const ack of input.acknowledgements)
+                this.ackPersonalBot(nodeId, ack, now);
+            const pending = this.all(`SELECT p.*,o.type AS operation_type
+        FROM platform_bot_personal_operations o JOIN platform_bot_personal_items p ON p.current_operation_id=o.operation_id
+        WHERE o.node_id=? AND o.status='queued' AND (o.type<>'delete' OR p.policy_revision IS NULL OR p.policy_revision<=?)
+        ORDER BY o.created_at,o.operation_id LIMIT ?`, nodeId, node.applied_revision, BOT_PERSONAL_SYNC_BATCH);
+            const commands = pending.map(row => this.signing.signBotPersonalCommand({
+                schemaVersion: 1, nodeId, operationId: row.current_operation_id, botId: row.bot_id,
+                ownerAccountId: row.owner_account_id, revision: row.revision, templateId: row.template_id,
+                change: row.operation_type === 'delete' ? { type: 'delete' }
+                    : { type: 'upsert', displayName: row.display_name, avatar: row.avatar },
+            }, now));
+            return { schemaVersion: 1, commands };
+        });
+    }
+    ackPersonalBot(nodeId, ack, now) {
+        const operation = this.get('SELECT * FROM platform_bot_personal_operations WHERE operation_id=?', ack.operationId);
+        requirePlatform(operation?.node_id === nodeId && operation.bot_id === ack.botId && operation.revision === ack.revision
+            && operation.type !== 'disable', 'operation/conflict');
+        const hash = sha256(botCanonicalJson(ack));
+        if (operation.ack_hash !== null) {
+            requirePlatform(operation.ack_hash === hash, 'operation/conflict');
+            return;
+        }
+        const row = this.personalBot(nodeId, ack.botId);
+        requirePlatform(row, 'resource/not-found');
+        if (row.current_operation_id !== ack.operationId)
+            return; // Superseded by a restrictive action.
+        requirePlatform(operation.status === 'queued', 'operation/conflict');
+        let status = 'applied';
+        if (ack.status === 'failed') {
+            status = 'failed';
+            row.state = 'failed';
+            if (operation.type !== 'create') {
+                row.state = 'disabled';
+                if (operation.type === 'update') {
+                    const previous = this.get('SELECT * FROM platform_bot_registrations WHERE node_id=? AND bot_id=?', nodeId, ack.botId);
+                    if (previous?.status === 'enabled' && previous.avatar !== null && isBotPersonalAvatar(previous.avatar)) {
+                        row.display_name = previous.display_name;
+                        row.avatar = previous.avatar;
+                        row.state = 'ready';
+                    }
+                }
+            }
+        }
+        else if (operation.type === 'delete') {
+            requirePlatform(ack.descriptor === null, 'operation/conflict');
+            this.run('DELETE FROM platform_bot_push_preferences WHERE node_id=? AND bot_id=?', nodeId, ack.botId);
+            this.run('DELETE FROM platform_bot_grants WHERE node_id=? AND bot_id=?', nodeId, ack.botId);
+            this.run('DELETE FROM platform_bot_registrations WHERE node_id=? AND bot_id=?', nodeId, ack.botId);
+            row.state = 'deleted';
+            row.display_name = '已删除的 Bot';
+            row.avatar = BOT_PERSONAL_DEFAULT_AVATAR;
+            row.policy_revision = null;
+            this.enqueuePolicy(now, nodeId, 'policy', platformId('op_'), true, ack.operationId);
+            queueMicrotask(() => this.notifyNode(nodeId));
+        }
+        else {
+            status = this.publishPersonalBot(row, operation.type, ack.descriptor, now);
+        }
+        this.updatePersonalItem(row, now);
+        this.run(`UPDATE platform_bot_personal_operations SET status=?,ack_hash=? WHERE operation_id=?`, status, hash, ack.operationId);
+        this.store.audit(now, 'bot.personal.ack', nodeId, ack.botId, `${ack.operationId}:${ack.error ?? status}`);
+    }
+    publishPersonalBot(row, action, descriptor, now) {
+        const template = this.personalTemplate(row.node_id, row.template_id);
+        const allowedModels = template ? JSON.parse(template.allowed_models_json) : [];
+        const allowedPacks = template ? JSON.parse(template.capabilities_json) : [];
+        requirePlatform(descriptor && descriptor.botId === row.bot_id && descriptor.definitionRevision === row.revision
+            && descriptor.displayName === row.display_name && descriptor.avatar === row.avatar && descriptor.description === ''
+            && descriptor.status === 'enabled' && descriptor.allowedModels.every(model => allowedModels.includes(model))
+            && descriptor.capabilityPacks.every(pack => allowedPacks.includes(pack)), 'operation/conflict');
+        const active = this.account(row.owner_account_id)?.status === 'active';
+        this.run(`INSERT INTO platform_bot_registrations (node_id,bot_id,display_name,description,avatar,capabilities_json,allowed_models_json,
+      status,definition_revision,report_revision,reported_at) VALUES (?,?,?,'',?,?,?,?,?,1,?)
+      ON CONFLICT(node_id,bot_id) DO UPDATE SET display_name=excluded.display_name, avatar=excluded.avatar,
+        capabilities_json=excluded.capabilities_json, allowed_models_json=excluded.allowed_models_json, status=excluded.status,
+        definition_revision=excluded.definition_revision, reported_at=excluded.reported_at`, row.node_id, row.bot_id, row.display_name, row.avatar, botCanonicalJson(descriptor.capabilityPacks), botCanonicalJson(descriptor.allowedModels), active ? 'enabled' : 'disabled', row.revision, now);
+        if (action === 'create' && active) {
+            this.run(`INSERT INTO platform_bot_grants (node_id,bot_id,account_id,role,status,grant_epoch,revision,actor_id,updated_at)
+        VALUES (?,?,?,'user','enabled',1,1,?,?)`, row.node_id, row.bot_id, row.owner_account_id, row.owner_account_id, now);
+        }
+        row.state = active ? 'preparing' : 'disabled';
+        row.policy_revision = this.enqueuePolicy(now, row.node_id, 'operation', platformId('op_'), !active, row.current_operation_id);
+        queueMicrotask(() => this.notifyNode(row.node_id));
+        return 'awaiting_policy';
+    }
+    reconcilePersonalPolicy(snapshot, now) {
+        const rows = this.all(`SELECT p.*,o.type AS operation_type
+      FROM platform_bot_personal_items p JOIN platform_bot_personal_operations o ON p.current_operation_id=o.operation_id
+      WHERE p.node_id=? AND p.policy_revision<=? AND o.status='awaiting_policy'`, snapshot.nodeId, snapshot.policyRevision);
+        for (const row of rows) {
+            const definition = snapshot.bots.find(bot => bot.botId === row.bot_id);
+            const grant = snapshot.grants.find(item => item.botId === row.bot_id && item.accountId === row.owner_account_id);
+            if (row.state === 'preparing') {
+                if (definition?.definitionRevision !== row.revision || definition.status !== 'enabled' || grant?.status !== 'enabled')
+                    continue;
+                row.state = 'ready';
+            }
+            else if (definition?.status === 'enabled' && grant?.status === 'enabled')
+                continue;
+            this.updatePersonalItem(row, now);
+            this.run(`UPDATE platform_bot_personal_operations SET status='applied' WHERE operation_id=?`, row.current_operation_id);
+        }
+    }
     appBots(accountId, now) {
         this.activeAccount(accountId);
         const rows = this.all(`SELECT n.node_id, n.display_name AS node_display_name, n.display_alias AS node_alias,
@@ -865,8 +1165,10 @@ export class PlatformBots {
        FROM platform_bot_grants g
        JOIN platform_bot_registrations r ON r.node_id=g.node_id AND r.bot_id=g.bot_id
        JOIN platform_bot_nodes n ON n.node_id=g.node_id
+       LEFT JOIN platform_bot_personal_items p ON p.node_id=g.node_id AND p.bot_id=g.bot_id
        WHERE g.account_id=? AND g.status='enabled' AND r.status='enabled'
          AND n.approval='approved' AND n.status='enabled'
+         AND (p.bot_id IS NULL OR (p.owner_account_id=g.account_id AND (p.state='ready' OR (p.state='preparing' AND p.revision>1))))
        ORDER BY n.node_id, r.bot_id`, accountId);
         const bots = rows.map(row => {
             const pres = this.nodePresence(row.node_id, now);
@@ -906,6 +1208,9 @@ export class PlatformBots {
         requirePlatform(phone.approval === 'approved' && phone.status === 'enabled', 'device/not-approved');
         const node = this.nodeRow(input.nodeId);
         requirePlatform(node && node.approval === 'approved' && node.status === 'enabled', 'permission/denied');
+        const personal = this.personalBot(input.nodeId, input.botId);
+        requirePlatform(!personal || (personal.owner_account_id === input.accountId &&
+            (personal.state === 'ready' || (personal.state === 'preparing' && personal.revision > 1))), 'permission/denied');
         const bot = this.get('SELECT * FROM platform_bot_registrations WHERE node_id=? AND bot_id=?', input.nodeId, input.botId);
         requirePlatform(bot && bot.status === 'enabled', 'permission/denied');
         const grant = this.get('SELECT * FROM platform_bot_grants WHERE node_id=? AND bot_id=? AND account_id=?', input.nodeId, input.botId, input.accountId);
@@ -1067,7 +1372,11 @@ export class PlatformBots {
             const pres = this.nodePresence(node.node_id, now);
             const snapshot = this.appliedSnapshot(node.node_id);
             const policy = node.policy_expires_at === null ? 'unconfirmed' : now < node.policy_expires_at ? 'current' : 'expired';
-            const botRows = this.all('SELECT * FROM platform_bot_registrations WHERE node_id=? ORDER BY bot_id', node.node_id);
+            const botRows = this.all(`SELECT r.* FROM platform_bot_registrations r WHERE r.node_id=?
+        AND NOT EXISTS (SELECT 1 FROM platform_bot_personal_items p WHERE p.node_id=r.node_id AND p.bot_id=r.bot_id)
+        ORDER BY r.bot_id`, node.node_id);
+            const personalBotCount = Number(this.get(`SELECT count(*) AS total FROM platform_bot_personal_items
+        WHERE node_id=? AND state NOT IN ('deleted','failed')`, node.node_id)?.total ?? 0);
             const grantRows = this.all('SELECT * FROM platform_bot_grants WHERE node_id=? ORDER BY bot_id, account_id', node.node_id);
             const grantsByBot = new Map();
             for (const g of grantRows) {
@@ -1115,6 +1424,7 @@ export class PlatformBots {
                 contact: pres.state,
                 lastContactAt: node.last_contact_at,
                 runtimeVersion: node.runtime_version,
+                personalBotCount,
                 bots,
             };
         });

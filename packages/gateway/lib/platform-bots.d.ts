@@ -1,4 +1,4 @@
-import { type AppBotsResponse, type BotApprovalStatus, type BotAuthEpoch, type BotCapabilityPack, type BotConnectResponse, type BotDefinitionStatus, type BotGrantRole, type BotGrantStatus, type BotLoginRevocation, type BotNodeControlAckRequest, type BotNodeControlDelivery, type BotNodeControlPollResponse, type BotNodeHttpChallenge, type BotNodePolicySnapshot, type BotNodePresence, type BotNodeProofPurpose, type BotNodeRegisterResponse, type BotNodeReportResponse, type BotNodeStatus, type BotTransportKind } from '@dsh-mobile/protocol';
+import { type AppBotsResponse, type BotApprovalStatus, type BotAuthEpoch, type BotCapabilityPack, type BotConnectResponse, type BotDefinitionStatus, type BotGrantRole, type BotGrantStatus, type BotLoginRevocation, type BotNodeControlAckRequest, type BotNodeControlDelivery, type BotNodeControlPollResponse, type BotNodeHttpChallenge, type BotNodePolicySnapshot, type BotNodePresence, type BotNodeProofPurpose, type BotNodeRegisterResponse, type BotNodeReportResponse, type BotNodeStatus, type BotPersonalAppDirectory, type BotPersonalItem, type BotPersonalMutation, type BotPersonalNodeSyncRequest, type BotPersonalNodeSyncResponse, type BotPersonalState, type BotTransportKind } from '@dsh-mobile/protocol';
 import type { PlatformControl } from './platform-control.ts';
 import { type PlatformSigning } from './platform-signing.ts';
 import type { PlatformStore } from './platform-store.ts';
@@ -13,6 +13,32 @@ export type BotNodeProofRequest = {
     path: string;
     bodyDigest: string;
     purpose: BotNodeProofPurpose;
+};
+export type PersonalBotAccountSettings = {
+    nodeId: string;
+    templateId: string;
+    limit: number;
+    enabled: boolean;
+    revision: number;
+};
+export type PersonalBotAccountView = {
+    settings: PersonalBotAccountSettings | null;
+    used: number;
+    nodes: readonly {
+        nodeId: string;
+        nodeName: string;
+        templateId: string;
+    }[];
+    bots: readonly {
+        nodeId: string;
+        botId: string;
+        templateId: string;
+        state: BotPersonalState;
+        createdAt: number;
+        revision: number;
+        operationId: string;
+        applied: boolean;
+    }[];
 };
 export interface BotOperationRecord {
     readonly operationId: string;
@@ -62,6 +88,7 @@ export interface ConsoleBotNodeView {
     readonly contact: 'online' | 'offline' | 'unknown';
     readonly lastContactAt: number | null;
     readonly runtimeVersion: string;
+    readonly personalBotCount: number;
     readonly bots: readonly ConsoleBotView[];
 }
 export interface BotConnectInput {
@@ -181,6 +208,28 @@ export declare class PlatformBots {
         delivery: BotNodeControlDelivery;
         ack: BotNodeControlAckRequest;
     };
+    private personalBot;
+    private personalAccount;
+    private personalCount;
+    private personalRows;
+    private personalItem;
+    private personalTemplate;
+    private personalNodeAvailable;
+    private personalNodeHasCapacity;
+    personalAppDirectory(accountId: string, now: number): BotPersonalAppDirectory;
+    personalAccountView(accountId: string, now: number): PersonalBotAccountView;
+    setPersonalBotAccount(actorId: string, accountId: string, input: Omit<PersonalBotAccountSettings, 'revision'> & {
+        expectedRevision: number;
+    }): void;
+    private recordPersonalOperation;
+    private stopPersonalAccess;
+    mutatePersonalBot(accountId: string, input: BotPersonalMutation, now: number): BotPersonalItem;
+    private updatePersonalItem;
+    disablePersonalBot(actorId: string, ownerId: string, nodeId: string, botId: string, expectedRevision: number, operationId: string): void;
+    syncPersonalBots(nodeId: string, input: BotPersonalNodeSyncRequest, now: number): BotPersonalNodeSyncResponse;
+    private ackPersonalBot;
+    private publishPersonalBot;
+    private reconcilePersonalPolicy;
     appBots(accountId: string, now: number): AppBotsResponse;
     private evaluateBotAccess;
     botConnect(input: BotConnectInput, now: number): BotConnectResponse;

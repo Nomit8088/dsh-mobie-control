@@ -46,8 +46,9 @@ export type ScreenRoute =
   | { name: "device_control" }
   /** On-device assistant (需求③, D3): offline skills + optional cloud loop. */
   | { name: "local_assistant" }
+  | { name: "bot_create"; personalScope: number }
   /** Independent remote Bot conversation (`/bot/v1`, M4). */
-  | { name: "bot_chat"; nodeId: string; botId: string };
+  | { name: "bot_chat"; nodeId: string; botId: string; personalScope?: number };
 
 export interface ToastState {
   id: number;

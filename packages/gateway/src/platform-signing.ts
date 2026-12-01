@@ -2,13 +2,14 @@ import { createPrivateKey, createPublicKey, sign, verify, type KeyObject } from 
 import {
   BOT_KEYSET_UPGRADE_REQUIRED_CODE,
   PLATFORM_KEYSET_LIFETIME_MS, PLATFORM_CHALLENGE_LIFETIME_MS, PLATFORM_REPLAY_RETENTION_MS,
-  bootstrapBotTrust, bootstrapPlatformTrust, botCanonicalJson, botSignedLifetime, botSigningBytes,
+  BOT_PERSONAL_COMMAND_LIFETIME_MS,
+  bootstrapBotTrust, bootstrapPlatformTrust, botCanonicalJson, botPersonalCommandSigningBytes, botSignedLifetime, botSigningBytes,
   canIssueBotLease, canIssuePlatformLease, parseBotKeyset, parseBotSigned, parseBotTrustState,
   parsePlatformKeyset, parsePlatformSigned, parsePlatformTrustState, platformCanonicalJson,
   platformSignedLifetime, platformSigningBytes, recordBotSignedLifetime, recordPlatformSignedLifetime,
   rotateBotKeyset, rotatePlatformKeyset, verifyPlatformSigned,
   type BotKeyset, type BotLease, type BotLoginRevocation, type BotNodePolicySnapshot,
-  type BotSigned, type BotSignedPayloadMap, type BotTrustState, type BotUnsigned,
+  type BotPersonalCommand, type BotPersonalSignedCommand, type BotSigned, type BotSignedPayloadMap, type BotTrustState, type BotUnsigned,
   type PlatformAudience, type PlatformKeyset, type PlatformPurpose, type PlatformSigned,
   type PlatformTimeRequest, type PlatformTrustState, type PlatformUnsigned, type PlatformVerify,
 } from '@dsh-mobile/protocol';
@@ -427,6 +428,17 @@ export class PlatformSigning {
       }
       return envelope;
     });
+  }
+
+  signBotPersonalCommand(command: Omit<BotPersonalCommand, 'issuedAt' | 'expiresAt' | 'platformId'>, now: number): BotPersonalSignedCommand {
+    const { state } = this.getBotTrust();
+    const key = state.keyset.keys.find(candidate => candidate.kid === this.kid && candidate.publicKey === this.publicKey);
+    const expiresAt = Math.min(now + BOT_PERSONAL_COMMAND_LIFETIME_MS, key?.expiresAt ?? 0, state.keyset.expiresAt);
+    requirePlatform(key?.purposes.includes('bot-policy') && key.notBefore <= now && state.keyset.issuedAt <= now
+      && expiresAt > now, 'authority/unavailable');
+    const payload = { ...command, platformId: this.store.issuer, issuedAt: now, expiresAt };
+    const signature = sign(null, botPersonalCommandSigningBytes(payload), this.privateKey).toString('base64url');
+    return { payload, keyId: this.kid, signature };
   }
 
   signBotLease(lease: BotLease): BotSigned<'bot-lease'> {

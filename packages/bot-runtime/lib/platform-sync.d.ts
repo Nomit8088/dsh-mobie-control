@@ -1,7 +1,7 @@
-import { type BotKeyset, type BotNodeControlPollResponse, type BotNodeRegisterResponse, type BotNodeReportResponse, type BotPushEventRequest, type BotPushEventResponse, type PlatformKeyset, type PlatformTime } from "@dsh-mobile/protocol";
+import { type BotDescriptor, type BotKeyset, type BotNodeControlPollResponse, type BotNodeRegisterResponse, type BotNodeReportResponse, type BotPushEventRequest, type BotPushEventResponse, type PlatformKeyset, type PlatformTime } from "@dsh-mobile/protocol";
 import { type BotAdmissionController, type Ed25519KeyPair, type PolicyApplyDiff } from "./admission.ts";
 import { type BotRuntimeConfig } from "./config.ts";
-import type { BotLedger } from "./ledger.ts";
+import type { BotLedger, PersonalBotDefinition } from "./ledger.ts";
 export interface BotPlatformSyncOptions {
     readonly config: BotRuntimeConfig;
     readonly nodeKeyPair: Ed25519KeyPair;
@@ -26,6 +26,7 @@ export interface BotPlatformSyncOptions {
         readonly accountId: string;
         readonly operationId: string;
     }) => Promise<void> | void;
+    readonly onPersonalDefinition?: (definition: PersonalBotDefinition) => Promise<BotDescriptor | null> | BotDescriptor | null;
     readonly onSyncError?: (error: unknown, phase: string) => void;
 }
 export declare class PlatformSyncHttpError extends Error {
@@ -77,6 +78,9 @@ export declare class BotPlatformSync {
     reportCatalog(signal?: AbortSignal, force?: boolean): Promise<BotNodeReportResponse | null>;
     private processDelivery;
     pollOnce(waitMs?: number, signal?: AbortSignal): Promise<BotNodeControlPollResponse>;
+    private processPersonalCommand;
+    syncPersonalOnce(signal?: AbortSignal): Promise<void>;
+    private exchangePersonal;
     publishPushEvent(request: BotPushEventRequest, signal?: AbortSignal): Promise<BotPushEventResponse>;
     private sleep;
     start(): void;

@@ -6,8 +6,8 @@ import type { BotBrowserManager } from "../capabilities/browser.ts";
 import { type BotBrowserToolsProvider, type BotToolMap } from "../capabilities/registry.ts";
 import type { BotSandboxFs } from "../capabilities/sandbox-fs.ts";
 import { type BotSearchCapabilityOptions } from "../capabilities/search.ts";
-import { type BotRuntimeConfig } from "../config.ts";
-import { type BotLedger, type SchedulePrepareDecisionEvent } from "../ledger.ts";
+import { type BotRuntimeConfig, type EffectiveBotDefinition } from "../config.ts";
+import { type BotLedger, type PersonalBotDefinition, type SchedulePrepareDecisionEvent } from "../ledger.ts";
 import type { BotActorScope } from "../types.ts";
 import type { BotEngine, BotRespondConfirmationInput, BotScheduleInput, BotSchedulePatch, BotSendTurnInput, BotStreamEvent } from "./types.ts";
 export type BotModelResolver = (modelId: string, context: {
@@ -71,6 +71,8 @@ export declare class MastraEngine implements BotEngine {
         readonly accountId: string;
     }>;
     getActiveTurnSnapshot(botId: string, accountId: string): BotActiveTurnSnapshot | null;
+    private createAgent;
+    loadPersonalBot(definition: PersonalBotDefinition): EffectiveBotDefinition;
     private getBotConfigOrThrow;
     private getAgentOrThrow;
     private resolveModelConfig;
@@ -94,11 +96,13 @@ export declare class MastraEngine implements BotEngine {
     respondConfirmation(input: BotRespondConfirmationInput): Promise<void>;
     listHistory(scope: BotActorScope, cursor?: string, limit?: number): Promise<BotHistoryPage>;
     private toBotSchedule;
+    private assertSchedulesEnabled;
     listSchedules(scope: BotActorScope): Promise<readonly BotSchedule[]>;
     createSchedule(scope: BotActorScope, spec: BotScheduleInput): Promise<BotSchedule>;
     updateSchedule(scope: BotActorScope, scheduleId: string, patch: BotSchedulePatch): Promise<BotSchedule>;
     pauseSchedule(scope: BotActorScope, scheduleId: string): Promise<void>;
     deleteSchedule(scope: BotActorScope, scheduleId: string): Promise<void>;
     suspendAllForUser(botId: string, accountId: string): Promise<void>;
-    purgeUserData(botId: string, accountId: string): Promise<void>;
+    deletePersonalBot(definition: PersonalBotDefinition): Promise<void>;
+    purgeUserData(botId: string, accountId: string, strict?: boolean): Promise<void>;
 }

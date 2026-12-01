@@ -1,6 +1,6 @@
 # 独立 Bot 运行时与双轨权限模型架构设计
 
-状态：**M0–M4 V1 代码基线与自动化验证门禁已全部通过（2026-12-01），待真机与生产部署验收**。本文沉淀独立 Bot 运行时（`packages/bot-runtime`）、“工作台 + Bot”三轨正交权限模型与分阶段落地规范。当前仓库已完整落地 `packages/mobile-protocol/src/bot.ts` 正式 `/bot/v1` 跨端线协议（纯 TS、零 `node:*`）、`packages/bot-runtime`（`0.0.0`）的统一 `ledger.sqlite` 真源与只读隔离浏览器及平台同步闭环、`packages/gateway` Schema v12 双轨控制面与零正文 Bot 推送，以及 `apps/mobile` 双形态首页、免 Tailnet 两层准入门控、Android 原生 `PublicWssTransport` / Bot 推送识别、`/bot/v1` 连接器、`BotStore` / `BotCache` 与独立 `BotChatScreen`。对外生效契约与验收边界已同步合入[系统架构](../shared/architecture.md)、[公网平台协议](../shared/platform.md)、[安全与权限模型](../shared/security.md)、[功能现状与环境依赖](../shared/feature-matrix.md)及 App 指南；本文继续保留作为 Bot 运行时全量架构与 M0–M4 实测验收记录。
+状态：**M0–M4 V1 代码基线、M4.5 个人 Bot 自建代码基线与自动化验证门禁已通过（2026-12-01），待真机与生产部署验收**。本文沉淀独立 Bot 运行时（`packages/bot-runtime`）、“工作台 + Bot”三轨正交权限模型与分阶段落地规范。当前仓库已完整落地 `packages/mobile-protocol/src/bot.ts` 正式 `/bot/v1` 跨端线协议（纯 TS、零 `node:*`）、`packages/bot-runtime`（`0.0.0`）的统一 `ledger.sqlite` 真源与只读隔离浏览器及平台同步闭环、`packages/gateway` Schema v12 双轨控制面（M4.5 升级至 v13）与零正文 Bot 推送，以及 `apps/mobile` 双形态首页、免 Tailnet 两层准入门控、Android 原生 `PublicWssTransport` / Bot 推送识别、`/bot/v1` 连接器、`BotStore` / `BotCache` 与独立 `BotChatScreen`；M4.5 在同一基线上增加账号级个人 Bot 自建、节点持久定义、共享用量池与 Gateway 管理台。对外生效契约与验收边界已同步合入[系统架构](../shared/architecture.md)、[公网平台协议](../shared/platform.md)、[安全与权限模型](../shared/security.md)、[功能现状与环境依赖](../shared/feature-matrix.md)及 App 指南；本文继续保留作为 Bot 运行时全量架构与 M0–M4 实测验收记录。
 
 - **日期**：2026-12-01
 - **适用范围**：新增独立模块 `packages/bot-runtime`（规划为独立第四产品 `bot/vX.Y.Z`），以及 `packages/mobile-protocol`、`packages/gateway`、`apps/mobile`（含 Android 原生公网 WSS 通道增量）的对接；`packages/dsh-mobile-bridge` 保持零改动。
@@ -515,3 +515,52 @@ M4 全部 6 项核心交付（Android 原生 `PublicWssTransport` 与 `bpe_`/`bp
 | **ADR-5** | Gateway Bot 控制面与推送 | 复用 `platform-control` 签名策略/操作账本/outbox cursor/ack 状态机；独立 Bot 推送与 Webhook 投递表避开 `host_id` 外键；新增 `bot-lease` / `bot-policy` purpose 不阻断现网 DSH，经 keyset 轮换平滑启用 |
 | **ADR-6** | App 准入与原生网络增量 | 拆分「手机登记获批」与「Tailscale Overlay 就绪」两层门控；Android 新增受代次围栏保护的原生 `PublicWssTransport`（需补 JVM 单测并重打 APK） |
 | **ADR-7** | V1 收敛与仓库发布归属 | V1 聚焦 `core + search + 只读浏览器` 与单主会话；`packages/bot-runtime` 规划为独立第四产品（`bot/vX.Y.Z`），M0–M3 内部开发态演进，M3 验收后接入发布工具 |
+| **ADR-8** | 个人 Bot 自建边界 | 仅允许获节点模板授权的普通账号创建私有 Bot；每账号数量受限、按账号共用日用量池；Gateway 保存归属与生命周期，`bot-runtime` 保存使用说明并动态装载；首版模板固定 `core + search`，不开放定时任务、浏览器与任意脚本，管理员可停用单只 Bot。 |
+
+
+---
+
+## 10. M4.5 个人 Bot 自建（2026-12-01）
+
+状态：代码与本地自动化验证完成，待真机与生产部署验收。本节记录在 M0–M4 基线上新增的「用户自己创建 Bot」能力；M0–M4 的历史验收结论保持原基线。
+
+### 10.1 产品与权限边界
+
+- **交互顺序**：首页 Bots 区「创建 Bot」→ 只填名称并选择头像（默认 `whale:blue`）→ 创建后进入该 Bot 的会话页等待节点就绪 → 「Bot 设置」内编辑名称、头像与「使用说明」。不为创建流程引入模板、模型或权限选择题。
+- **可见范围**：个人 Bot 只对所有者签发 `BotGrant`，其他账号即使持有节点策略中的授权记录也在 Gateway 租约签发与节点准入两处被拒绝。平台管理员只具有运行管理能力，不获得业务对话权限。
+- **首版能力**：个人 Bot 始终由节点管理员配置的单一 `personalBotTemplateId` 派生，模板必须为 `core`（可含 `search`），不得含 `browser`、`media-openfilm` 或 `host-script`。个人 Bot 首版不协商定时任务、浏览器、注入式自定义工具或模板 MCP 凭据。
+- **账号级额度**：Gateway 按账号配置 `limit` 与默认节点/模板；节点按 `(accountId, UTC 日)` 维护共享回合、Token 与搜索计数。删除重建不重置当日用量；未知用量保守占用。删除或停用不会清除当日预算。
+- **名称与头像**：名称为 1–80 个 Unicode 字符；头像为协议枚举 `shape:color`，只使用 Cetus 预设图案与主题色，不接受远端图片 URL，避免把个人头像变成本地文件或 SSRF 入口。
+
+### 10.2 Gateway（Schema v13）
+
+- 新增 `platform_bot_personal_accounts`（账号 → 节点、模板、名额、是否允许创建、修订号）、`platform_bot_personal_nodes`（节点对个人模板能力的最近声明与节点代次）、`platform_bot_personal_items`（归属、名称、头像、生命周期、当前操作 ID、策略修订）与 `platform_bot_personal_operations`（创建/更新/删除操作、幂等摘要、节点 ACK 摘要、状态）。
+- App 接口：`GET /api/v1/app/bots/personal` 返回创建资格与当前账号个人 Bot 列表；`POST /api/v1/app/bots/personal/operations` 接受 `create | update | delete`，创建返回 `preparing`，更新/删除带 `expectedRevision`。两类请求均使用 `app-register` 设备证明并把 `registrationId` 绑定进 challenge，只有已批准手机可操作。
+- 节点接口：`POST /api/v1/bot-nodes/personal/sync` 由节点用既有 `bot-node-control` 证明上报模板 ID 与 ACK，Gateway 返回带类型的签名命令。命令使用 Bot keyset 的 `bot-policy` 用途密钥做分离签名（签名域 `dshmobile-bot-personal-command/v1`），有效期不超过 120 秒；重试可重新签发同一语义操作，不以签名时间判断幂等。
+- 状态机：`preparing`（定义已创建）→ 节点 ACK `applied` 且写入脱敏目录 → 建立所有者 `BotGrant` 并排队策略 → 节点应用策略并 ACK → `ready`。节点定义写入失败、模板不可用或修订冲突进入 `failed`；管理员停用进入 `disabled`；用户删除先 `deleting`，节点确认删除后进入 `deleted` 并保留操作记录供对账。
+- 幂等：同一 `operationId` 与相同参数重放返回原 Bot；参数不同返回 `operation/conflict`；创建中的 Bot 占用名额。节点 ACK 使用规范化摘要，重复 ACK 幂等，旧操作不能覆盖新修订。
+- 管理台：账号详情新增「个人 Bot」区，显示已占用/名额与状态，可配置默认节点、模板、名额与自建开关，可停用单只 Bot；关系画布的「可关联」目录过滤个人 Bot，避免把私有 Bot 当作运营分发对象。
+- 目录一致性：节点全量上报继续只包含静态运营 Bot；个人 Bot 由 ACK 中的脱敏目录写入 Gateway，容量按静态声明与个人项共同受每节点 256 只上限约束，避免全量上报漏报导致误停用。
+
+### 10.3 `bot-runtime`
+
+- `BotRuntimeConfig` 新增可选 `personalBotTemplateId`，必须引用已配置、启用且仅含 `core`/`search` 的静态 Bot；未配置的节点完全不启用个人同步。
+- `ledger.sqlite` 新增个人定义、设置修订、操作结果与账号日用量表。定义持久化后重启仍可恢复同一 `botId`、`(botId, accountId)` 主会话、记忆、沙箱与个人设置。
+- `MastraEngine` 在动态定义通过校验后注册 `bot:<botId>` Agent；启动时加载全部未删除定义。个人定义的模型与能力取「模板 ∩ Gateway 策略」交集，交集为空时 fail-closed 拒绝推理，不回退到节点本地清单。
+- 个人 Bot 的 `bot/personal/settings/get|set` 只允许所有者在已协商 `bot/v1/personal-settings` 的连接上调用；修订号 CAS 冲突返回 `personal/settings-conflict`。使用说明保存在节点，不进入 Gateway 目录或推送正文。
+- 个人同步与静态目录分离：静态 `reportCatalog` 仍只上报模板与运营 Bot；个人命令通过独立同步端点处理。节点对个人模板的轮询采用较短的策略等待，使创建在正常网络下可在一两个轮询周期内就绪。
+- 账号共享计量：回合开始时事务性预留剩余 Token 预算并占用一次回合，结束后按实际用量结算；`unknown`、失败或缺少 usage 时保守占用，不因重试或删除重置。搜索与未来的浏览器页面配额共享同一账号日账。首版个人 Bot 不协商定时任务，避免未纳入该计量路径的后台触发绕开账户预算。
+
+### 10.4 协议与兼容
+
+- `packages/mobile-protocol/src/bot.ts` 新增 `BOT_CAP_PERSONAL_SETTINGS`、`BOT_PERSONAL_*` 限制与头像枚举、个人目录/操作/设置解析器、个人节点同步请求/响应、`BotPersonalCommand` 与 `botPersonalCommandSigningBytes`。
+- 旧 App：`GET /api/v1/app/bots/personal` 对旧客户端不存在；旧 App 继续使用原有 `/api/v1/app/bots`、`/bot-connect` 与聊天协议，不显示创建入口。
+- 旧 Gateway：新 App 遇到 `404/405/501` 或 challenge `400 request/invalid` 时把个人目录视为不支持，继续展示已授权 Bot，不阻断工作台或本机助手。
+- 旧节点：未声明个人模板的节点不会出现在管理台可选节点中；已配置个人账号的节点若离线或模板失效，App 显示「暂时不可用」，不创建半成品 Bot。
+
+### 10.5 验证
+
+- `pnpm test:protocol`、`pnpm typecheck`、`pnpm typecheck:gateway`、`pnpm typecheck:app` 与本轮新增的 Gateway / App 个人 Bot 单测通过。
+- `pnpm test:gateway` 覆盖个人 Bot 资格、幂等创建、节点签名命令验签、ACK、目录与租约、所有者隔离、名额、停用与自建关闭。
+- `pnpm --filter @dsh-mobile/bot-runtime test` 覆盖个人定义崩溃恢复与删除、设置 CAS、账号预算、所有者专用连接与真实 Gateway 回环 E2E；本机缺少 Chromium Headless Shell 时浏览器相关 M2 用例按环境跳过/失败记录，与个人 Bot 无关。
+- 待真机验收：Android 创建页视觉与键盘返回、节点离线/超时后的创建恢复、真机切换账号后旧 scope 不复用，以及管理员停用后节点在途回合中止。

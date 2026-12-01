@@ -25,6 +25,20 @@ export const BOT_CAP_BROWSER = "bot/v1/browser";
 export const BOT_CAP_SCHEDULES = "bot/v1/schedules";
 export const BOT_CAP_ATTACHMENTS = "bot/v1/attachments";
 export const BOT_CAP_CONFIRMATIONS = "bot/v1/confirmations";
+export const BOT_CAP_PERSONAL_SETTINGS = "bot/v1/personal-settings";
+export const BOT_PERSONAL_MAX_NAME = 80;
+export const BOT_PERSONAL_MAX_INSTRUCTIONS = 4_000;
+export const BOT_PERSONAL_MAX_PER_ACCOUNT = 32;
+export const BOT_PERSONAL_COMMAND_LIFETIME_MS = 120_000;
+export const BOT_PERSONAL_SYNC_BATCH = 16;
+export const BOT_PERSONAL_AVATAR_SHAPES = ["whale", "wave", "star", "moon", "leaf", "spark"];
+export const BOT_PERSONAL_AVATAR_COLORS = ["slate", "blue", "teal", "amber", "rose", "violet"];
+export const BOT_PERSONAL_DEFAULT_AVATAR = "whale:blue";
+export function isBotPersonalAvatar(value) {
+    if (typeof value !== "string")
+        return false;
+    return BOT_PERSONAL_AVATAR_SHAPES.some(shape => BOT_PERSONAL_AVATAR_COLORS.some(color => value === `${shape}:${color}`));
+}
 export const BOT_CAPABILITY_PACKS = ["core", "search", "browser", "media-openfilm"];
 export const BOT_ALLOWED_ATTACHMENT_MIME_TYPES = [
     "image/png",
@@ -87,8 +101,11 @@ export const BOT_ERROR_DEFINITIONS = {
     "auth/node-key-mismatch": { retryable: false, message: "node proof does not match attested nodePublicKey" },
     "auth/time-untrusted": { retryable: true, message: "trusted authority clock unavailable" },
     "permission/denied": { retryable: false, message: "bot authorization denied or revoked" },
+    "personal/settings-conflict": { retryable: false, message: "personal bot instructions changed since they were loaded" },
     "authority/unavailable": { retryable: true, message: "fresh signed node policy unavailable" },
     "bot/keyset-upgrade-required": { retryable: true, message: "gateway bot keyset has not been initialized yet" },
+    "bot/personal-limit": { retryable: false, message: "personal bot count limit reached" },
+    "bot/personal-unavailable": { retryable: true, message: "personal bot template or node is currently unavailable" },
     "turn/busy": { retryable: true, message: "another turn is already active for this bot and user" },
     "turn/not-found": { retryable: false, message: "turn not found" },
     "turn/request-id-conflict": { retryable: false, message: "requestId already bound to different request content" },
@@ -180,6 +197,8 @@ export const BOT_RPC_METHODS = [
     "bot/history",
     "bot/confirm/respond",
     "bot/model/set",
+    "bot/personal/settings/get",
+    "bot/personal/settings/set",
     "bot/schedule/list",
     "bot/schedule/create",
     "bot/schedule/update",
@@ -1202,6 +1221,18 @@ export function parseBotRpcArgs(method, rawArgs) {
             }
             return args;
         }
+        case "bot/personal/settings/get": {
+            if (!platformExact(args, {})) {
+                throw new BotError("protocol/args-invalid", "invalid personal Bot settings query");
+            }
+            return args;
+        }
+        case "bot/personal/settings/set": {
+            if (!platformExact(args, { expectedRevision: positiveInt, instructions: checkBotPersonalInstructions })) {
+                throw new BotError("protocol/args-invalid", "invalid personal Bot settings");
+            }
+            return args;
+        }
         case "bot/schedule/list": {
             if (!checkOptionalKeys(args, ["threadId"])) {
                 throw new BotError("protocol/args-invalid", "unexpected field in bot/schedule/list");
@@ -1679,6 +1710,9 @@ export const PLATFORM_BOT_NODE_CONTROL_PATH = "/api/v1/bot-nodes/control";
 export const PLATFORM_BOT_NODE_CONTROL_ACKS_PATH = "/api/v1/bot-nodes/control-acks";
 export const PLATFORM_BOT_NODE_PUSH_EVENTS_PATH = "/api/v1/bot-nodes/push/events";
 export const PLATFORM_APP_BOTS_PATH = "/api/v1/app/bots";
+export const PLATFORM_APP_PERSONAL_BOTS_PATH = "/api/v1/app/bots/personal";
+export const PLATFORM_APP_PERSONAL_BOT_OPERATIONS_PATH = "/api/v1/app/bots/personal/operations";
+export const PLATFORM_BOT_NODE_PERSONAL_SYNC_PATH = "/api/v1/bot-nodes/personal/sync";
 export const PLATFORM_BOT_CONNECT_PATH = "/api/v1/bot-connect";
 export const PLATFORM_APP_BOT_PUSH_PREFERENCES_PATH = "/api/v1/app/bot-push/preferences";
 export const PLATFORM_APP_BOT_PUSH_STATUS_PATH = "/api/v1/app/bot-push/status";
@@ -1934,7 +1968,7 @@ export function verifyBotNodeHttpProof(value, context) {
 // Bot node registration, catalog report, control long-poll & ACK
 // ---------------------------------------------------------------------------
 const safeDescription = v => typeof v === "string" && v.length <= 512 && !/[\p{Cc}\p{Cs}]/u.test(v);
-const safeDisplayName = v => shortText(v) && v.trim() === v && [...v].length <= 80;
+const safeDisplayName = v => shortText(v) && v.trim() === v && [...v].length <= BOT_PERSONAL_MAX_NAME;
 const safeAvatar = v => shortText(v) && v.length <= 256;
 const safeVersionText = v => shortText(v) && v.trim() === v && v.length <= 64;
 const checkBotDescriptor = v => platformExact(v, {
@@ -2084,6 +2118,70 @@ export function parseBotNodeControlPollResponse(value) {
 // App-side Bot directory & /api/v1/bot-connect contracts
 // ---------------------------------------------------------------------------
 export const BOT_NODE_PRESENCE_STATES = ["online", "offline", "unknown"];
+export const BOT_PERSONAL_STATES = ["preparing", "ready", "failed", "disabled", "deleting", "deleted"];
+const checkBotPersonalInstructions = value => typeof value === "string" && value.length <= BOT_PERSONAL_MAX_INSTRUCTIONS &&
+    !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\p{Cs}]/u.test(value);
+const personalAppearanceFields = { displayName: safeDisplayName, avatar: isBotPersonalAvatar };
+const personalTargetFields = { nodeId: isBotNodeId, botId: isBotId, expectedRevision: positiveInt };
+const checkBotPersonalItem = value => platformExact(value, {
+    nodeId: isBotNodeId, botId: isBotId, revision: positiveInt, operationId: isOperationId,
+    state: oneOf(BOT_PERSONAL_STATES), ...personalAppearanceFields,
+});
+export const parseBotPersonalItem = (value) => platformParseData(value, checkBotPersonalItem);
+export const parseBotPersonalAppDirectory = (value) => platformParseData(value, item => platformExact(item, {
+    schemaVersion: literal(1),
+    creation: nullable(config => platformExact(config, {
+        limit: count => positiveInt(count) && Number(count) <= BOT_PERSONAL_MAX_PER_ACCOUNT,
+        used: platformInteger,
+        available: flag => typeof flag === "boolean",
+    })),
+    bots: checkArray(checkBotPersonalItem, ({ nodeId, botId }) => `${nodeId}:${botId}`, 256),
+}));
+export const parseBotPersonalMutation = (value) => platformParseData(value, item => {
+    if (!isPlainRecord(item))
+        return false;
+    const operationId = isOperationId;
+    switch (item.type) {
+        case "create": return platformExact(item, { type: literal("create"), operationId, ...personalAppearanceFields });
+        case "update": return platformExact(item, { type: literal("update"), operationId, ...personalTargetFields, ...personalAppearanceFields });
+        case "delete": return platformExact(item, { type: literal("delete"), operationId, ...personalTargetFields });
+        default: return false;
+    }
+});
+export const parseBotPersonalSettings = (value) => platformParseData(value, item => platformExact(item, {
+    revision: positiveInt, instructions: checkBotPersonalInstructions,
+}));
+export function botPersonalCommandSigningBytes(payload) {
+    return utf8(`dshmobile-bot-personal-command/v1\n${botCanonicalJson(payload)}`);
+}
+const checkBotPersonalNodeAck = value => platformExact(value, {
+    operationId: isOperationId, botId: isBotId, revision: positiveInt,
+    status: oneOf(["applied", "failed"]), descriptor: nullable(checkBotDescriptor),
+    error: nullable(oneOf(["template-unavailable", "revision-conflict", "apply-failed"])),
+}) && (value.status === "applied"
+    ? value.error === null
+    : value.descriptor === null && value.error !== null);
+export const parseBotPersonalNodeSyncRequest = (value) => platformParseData(value, item => platformExact(item, {
+    schemaVersion: literal(1), templateId: isBotId,
+    acknowledgements: checkArray(checkBotPersonalNodeAck, ({ operationId }) => operationId, BOT_PERSONAL_SYNC_BATCH),
+}));
+const checkBotPersonalCommand = value => platformExact(value, {
+    schemaVersion: literal(1), platformId: shortText, nodeId: isBotNodeId, operationId: isOperationId,
+    botId: isBotId, ownerAccountId: isAccountId, templateId: isBotId, revision: positiveInt,
+    issuedAt: positiveInt, expiresAt: positiveInt,
+    change: change => platformExact(change, { type: literal("upsert"), ...personalAppearanceFields }) ||
+        platformExact(change, { type: literal("delete") }),
+}) && value.expiresAt > value.issuedAt &&
+    value.expiresAt - value.issuedAt <= BOT_PERSONAL_COMMAND_LIFETIME_MS;
+const checkBotPersonalSignedCommand = value => platformExact(value, {
+    payload: checkBotPersonalCommand,
+    keyId: isSha256Hex,
+    signature: signature => isPlatformBase64url(signature, 64),
+});
+export const parseBotPersonalNodeSyncResponse = (value) => platformParseData(value, item => platformExact(item, {
+    schemaVersion: literal(1),
+    commands: checkArray(checkBotPersonalSignedCommand, ({ payload }) => payload.operationId, BOT_PERSONAL_SYNC_BATCH),
+}));
 const checkBotNodePresence = v => platformExact(v, {
     nodeId: isBotNodeId,
     state: oneOf(BOT_NODE_PRESENCE_STATES),

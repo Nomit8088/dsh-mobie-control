@@ -13,6 +13,7 @@ import { BotSandboxFs, type BotSandboxLimits } from "./capabilities/sandbox-fs.t
 import type { BotBrowserToolsProvider, BotToolMap } from "./capabilities/registry.ts";
 import type { BotSearchCapabilityOptions } from "./capabilities/search.ts";
 import {
+  projectBotDescriptor,
   resolveBotBrowserConfig,
   validateBotRuntimeConfig,
   type BotBrowserConfig,
@@ -267,6 +268,14 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
       getWallClockMs: syncOpts.getWallClockMs,
       getMonotonicMs: syncOpts.getMonotonicMs,
       onSyncError: syncOpts.onSyncError,
+      onPersonalDefinition: async definition => {
+        if (definition.deleted) {
+          await server.drainPersonalUser(definition.botId, definition.ownerAccountId);
+          await engine.deletePersonalBot(definition);
+          return null;
+        }
+        return projectBotDescriptor(engine.loadPersonalBot(definition));
+      },
       onPolicyApplied: async diff => {
         for (const revoked of diff.revokedUserBots) {
           await engine.suspendAllForUser(revoked.botId, revoked.accountId);

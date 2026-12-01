@@ -77,6 +77,7 @@ export declare class BotWssServer {
      * aborted, and is closed immediately.
      */
     enforcePolicyNow(): Promise<number>;
+    drainPersonalUser(botId: string, accountId: string): Promise<void>;
     private revokeConnection;
     private sweepConnections;
     private onClientMessage;

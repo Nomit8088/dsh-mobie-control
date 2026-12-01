@@ -10,8 +10,11 @@ import { setTimeout as delay } from "node:timers/promises";
 import { WebSocket } from "ws";
 import {
   BOT_CAP_CORE,
+  BOT_CAP_PERSONAL_SETTINGS,
   BOT_CAP_SEARCH,
   PLATFORM_APP_BOTS_PATH,
+  PLATFORM_APP_PERSONAL_BOTS_PATH,
+  PLATFORM_APP_PERSONAL_BOT_OPERATIONS_PATH,
   PLATFORM_APP_BOT_PUSH_PREFERENCES_PATH,
   PLATFORM_APP_BOT_PUSH_RESOLVE_PATH,
   PLATFORM_APP_PUSH_CHANNEL_PATH,
@@ -252,8 +255,8 @@ function createWsClient(url) {
       this.send({ t: "req", id, method, args });
       return this.waitForFrame(f => f.t === "res" && f.id === id);
     },
-    async handshake(appClient) {
-      const offer = appClient.createOffer([BOT_CAP_CORE, BOT_CAP_SEARCH]);
+    async handshake(appClient, caps = [BOT_CAP_CORE, BOT_CAP_SEARCH]) {
+      const offer = appClient.createOffer(caps);
       this.send(offer);
       const step1 = await this.waitForFrame(f => f.t === "bot/challenge" || f.t === "bot/rejected");
       if (step1.t === "bot/rejected") return step1;
@@ -288,7 +291,7 @@ async function waitUntil(predicate, timeoutMs = 6_000, label = "condition") {
   throw new Error(`Timed out after ${timeoutMs}ms waiting for ${label}`);
 }
 
-test("Real loopback Gateway <-> bot-runtime E2E: full lifecycle, revocation closure, 2-phone isolation, outage fail-closed/recovery, desensitized push & live WAL backup", async t => {
+test("Real loopback Gateway <-> bot-runtime E2E: full lifecycle, revocation closure, 2-phone isolation, outage fail-closed/recovery, desensitized push & live WAL backup, plus personal Bot provisioning and restart", async t => {
   const root = mkdtempSync(join(tmpdir(), "cetus-m3-gateway-bot-e2e-"));
   t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
 
@@ -506,7 +509,7 @@ test("Real loopback Gateway <-> bot-runtime E2E: full lifecycle, revocation clos
     },
   };
 
-  const runtime = createBotRuntimeServer({
+  const runtimeOptions = {
     config: {
       nodeId,
       nodeDisplayName: "M3 E2E Bot Node",
@@ -518,6 +521,7 @@ test("Real loopback Gateway <-> bot-runtime E2E: full lifecycle, revocation clos
       transport: "public-wss",
       publicEndpoint: "wss://m3-bots.example.com/bot/v1",
       tlsSpkiSha256B64: null,
+      personalBotTemplateId: "researcher",
       providers: {
         openai: { providerId: "openai", apiKey: "sk-local-only-secret-never-upload" },
       },
@@ -554,8 +558,9 @@ test("Real loopback Gateway <-> bot-runtime E2E: full lifecycle, revocation clos
     },
     onSchedulePrepareDecision: evt => schedulePrepareDecisions.push(evt),
     onScheduleFinish: evt => scheduleFinishes.push(evt),
-  });
-  const listening = await runtime.start();
+  };
+  let runtime = createBotRuntimeServer(runtimeOptions);
+  let listening = await runtime.start();
   t.after(async () => {
     await runtime.stop();
   });
@@ -627,13 +632,13 @@ test("Real loopback Gateway <-> bot-runtime E2E: full lifecycle, revocation clos
   assert.equal(appBots.json.bots.length, 1);
   assert.equal(appBots.json.bots[0].presence, "online");
 
-  const connectPhone = async phone => {
+  const connectPhone = async (phone, botId = "researcher", caps) => {
     const connRes = await appCall(gatewayPort, "POST", PLATFORM_BOT_CONNECT_PATH, {
       accessToken: phone.accessToken,
       deviceId: phone.deviceId,
       deviceKey: phone.deviceKey,
       registrationId: phone.registrationId,
-      body: { nodeId, botId: "researcher", registrationId: phone.registrationId },
+      body: { nodeId, botId, registrationId: phone.registrationId },
     });
     assert.equal(connRes.status, 200, JSON.stringify(connRes.json));
     const appClient = new BotAppHandshakeClient({
@@ -644,7 +649,7 @@ test("Real loopback Gateway <-> bot-runtime E2E: full lifecycle, revocation clos
     });
     const ws = createWsClient(listening.url);
     await ws.waitOpen();
-    const accepted = await ws.handshake(appClient);
+    const accepted = await ws.handshake(appClient, caps);
     assert.equal(accepted.t, "bot/accepted", JSON.stringify(accepted));
     return { ws, accepted, connect: connRes.json };
   };
@@ -1045,4 +1050,65 @@ test("Real loopback Gateway <-> bot-runtime E2E: full lifecycle, revocation clos
   const p2RecoveredTerm = await p2Recovered.ws.waitForFrame(f => f.t === "bot/turn/terminal");
   assert.equal(p2RecoveredTerm.status, "completed");
   p2Recovered.ws.close();
+
+  // Personal enablement, signed definition delivery, policy grant, first turn, and reload.
+  const freshAdmin = await loginAdminWeb(gatewayPort, "admin", "AdminPassword123!");
+  const personalForm = new URLSearchParams({
+    csrf: freshAdmin.csrf, type: "settings", target: `${nodeId}/researcher`, expectedRevision: "0", limit: "2", enabled: "yes",
+  }).toString();
+  const setup = await httpJson(gatewayPort, "POST", `/admin/users/${aliceAccountId}/personal-bots`, personalForm, {
+    ...freshAdmin.headers, "Content-Type": "application/x-www-form-urlencoded",
+  });
+  assert.equal(setup.status, 303, setup.text);
+  const personalCall = (method, path, body) => appCall(gatewayPort, method, path, {
+    accessToken: phone2Fresh.accessToken, deviceId: phone2Fresh.deviceId, deviceKey: phone2Fresh.deviceKey,
+    registrationId: phone2Fresh.registrationId, body,
+  });
+  const created = await personalCall("POST", PLATFORM_APP_PERSONAL_BOT_OPERATIONS_PATH, {
+    operationId: platformId("op_"), type: "create", displayName: "Private Research", avatar: "star:teal",
+  });
+  assert.equal(created.status, 200, JSON.stringify(created.json));
+  assert.equal(created.json.state, "preparing");
+  const { botId: personalBotId } = created.json;
+  const waitForPersonalState = state => waitUntil(async () => {
+    const directory = await personalCall("GET", PLATFORM_APP_PERSONAL_BOTS_PATH);
+    assert.equal(directory.status, 200, JSON.stringify(directory.json));
+    return directory.json.bots.some(bot => bot.botId === personalBotId && bot.state === state);
+  }, 8_000, `personal Bot ${state}`);
+  await waitForPersonalState("ready");
+  const personalCaps = [BOT_CAP_CORE, BOT_CAP_PERSONAL_SETTINGS];
+  const personalConnection = await connectPhone(phone2Fresh, personalBotId, personalCaps);
+  assert.deepEqual(personalConnection.accepted.context.negotiatedCaps, personalCaps);
+  const settings = { revision: 2, instructions: "Prefer short summaries." };
+  const setSettings = await personalConnection.ws.rpc("bot/personal/settings/set", {
+    expectedRevision: 1, instructions: settings.instructions,
+  });
+  assert.deepEqual(setSettings.value, settings);
+  const first = await personalConnection.ws.rpc("bot/turn/send", { requestId: "req_personal_first", text: "First private message" });
+  assert.equal(first.ok, true, JSON.stringify(first));
+  const firstTerminal = await personalConnection.ws.waitForFrame(frame => frame.t === "bot/turn/terminal");
+  assert.equal(firstTerminal.status, "completed", JSON.stringify(firstTerminal));
+  assert.equal(runtime.ledger.getPersonalDailyUsage(aliceAccountId, virtualNow).tokensUsed, 12);
+  personalConnection.ws.close();
+
+  await runtime.stop();
+  runtime = createBotRuntimeServer(runtimeOptions);
+  listening = await runtime.start();
+  await waitUntil(() => runtime.admission.isPolicyFresh(), 8_000, "restarted node's trusted policy");
+  const restarted = await connectPhone(phone2Fresh, personalBotId, personalCaps);
+  assert.deepEqual((await restarted.ws.rpc("bot/personal/settings/get")).value, settings);
+  const retained = await restarted.ws.rpc("bot/history");
+  assert.ok(JSON.stringify(retained.value).includes("First private message"));
+  assert.equal(runtime.ledger.getPersonalDailyUsage(aliceAccountId, virtualNow).tokensUsed, 12);
+  restarted.ws.close();
+
+  const removed = await personalCall("POST", PLATFORM_APP_PERSONAL_BOT_OPERATIONS_PATH, {
+    operationId: platformId("op_"), type: "delete", nodeId, botId: personalBotId, expectedRevision: 1,
+  });
+  assert.equal(removed.status, 200, JSON.stringify(removed.json));
+  assert.equal(removed.json.state, "deleting");
+  await waitForPersonalState("deleted");
+  assert.equal(runtime.admission.getBotConfig(personalBotId), undefined);
+  assert.equal(await runtime.engine.memory.getThreadById({ threadId: personalConnection.accepted.context.threadId }), null);
+  assert.equal(runtime.ledger.getPersonalDailyUsage(aliceAccountId, virtualNow).tokensUsed, 12);
 });

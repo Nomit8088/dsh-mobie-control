@@ -410,8 +410,16 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
 
   const openBot = useCallback((nodeId: string, botId: string) => {
     Keyboard.dismiss();
-    navigate({ name: "bot_chat", nodeId, botId });
-  }, [navigate]);
+    const personalScope = botStore?.findPersonalBot(nodeId, botId) ? botStore.getSnapshot().personal.scope ?? undefined : undefined;
+    navigate({ name: "bot_chat", nodeId, botId, personalScope });
+  }, [botStore, navigate]);
+
+  const openCreateBot = useCallback(() => {
+    const scope = botStore?.getSnapshot().personal.scope;
+    if (scope == null) return;
+    Keyboard.dismiss();
+    navigate({ name: "bot_create", personalScope: scope });
+  }, [botStore, navigate]);
 
   const openLocalAssistant = useCallback(() => {
     Keyboard.dismiss();
@@ -448,6 +456,7 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
           compact
           onOpenLocalAssistant={openLocalAssistant}
           onOpenBot={openBot}
+          onCreateBot={openCreateBot}
           onRefresh={() => void botStore.refreshDirectory()}
         />
       )}
@@ -519,6 +528,7 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
           snapshot={botState}
           onOpenLocalAssistant={openLocalAssistant}
           onOpenBot={openBot}
+          onCreateBot={openCreateBot}
           onRefresh={refreshBotsAndDirectory}
         />
       </ScrollView>

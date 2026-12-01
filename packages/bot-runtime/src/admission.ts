@@ -9,6 +9,10 @@ import {
   type KeyObject,
 } from "node:crypto";
 import {
+  BOT_CAP_BROWSER,
+  BOT_CAP_PERSONAL_SETTINGS,
+  BOT_CAP_SCHEDULES,
+  BOT_CAP_SEARCH,
   BOT_DEFAULT_LIMITS,
   BOT_PROTOCOL_PATH,
   BOT_PROTOCOL_VERSION,
@@ -51,7 +55,13 @@ import {
   type BotVerify,
   type PlatformTime,
 } from "@dsh-mobile/protocol";
-import { resolveBotQuotas, type BotDefinitionConfig, type BotRuntimeConfig } from "./config.ts";
+import {
+  getEffectiveBotDefinition,
+  resolveBotQuotas,
+  type BotDefinitionConfig,
+  type BotRuntimeConfig,
+  type EffectiveBotDefinition,
+} from "./config.ts";
 import type { BotLedger } from "./ledger.ts";
 import type { BotActorScope } from "./types.ts";
 
@@ -232,8 +242,8 @@ export class BotAdmissionController {
     return this.#ledger;
   }
 
-  getBotConfig(botId: string): BotDefinitionConfig | undefined {
-    return this.#botsById.get(botId);
+  getBotConfig(botId: string): EffectiveBotDefinition | undefined {
+    return getEffectiveBotDefinition(this.#config, this.#botsById, this.#ledger, botId);
   }
 
   /**
@@ -480,9 +490,10 @@ export class BotAdmissionController {
     if (policy.nodeStatus !== "enabled" || policy.nodeApproval !== "approved") {
       return { allowed: false, reason: "node_disabled" };
     }
-    const localBot = this.#botsById.get(botId);
+    const localBot = this.getBotConfig(botId);
     const policyBot = policy.bots.find(b => b.botId === botId);
-    if (!localBot || (localBot.status ?? "enabled") !== "enabled" || !policyBot || policyBot.status !== "enabled") {
+    if (!localBot || (localBot.status ?? "enabled") !== "enabled" || !policyBot || policyBot.status !== "enabled" ||
+        !this.personalPolicyAllows(localBot, policyBot, accountId)) {
       return { allowed: false, reason: "bot_disabled" };
     }
     const grant = policy.grants.find(g => g.botId === botId && g.accountId === accountId);
@@ -513,6 +524,7 @@ export class BotAdmissionController {
     readonly authEpoch: BotAuthEpoch;
     readonly leaseExpiresAt: number;
     readonly loginAbsoluteExpiresAt: number;
+    readonly scope?: BotActorScope;
   }): BotRuntimeFenceResult {
     const time = this.getEffectiveTime();
     const fresh = this.loadFreshPolicy(time);
@@ -545,7 +557,24 @@ export class BotAdmissionController {
       };
     }
 
+    const { localBot, botPolicy } = evalRes;
+    const scope = session.scope;
+    if (localBot.personalOwnerAccountId && scope && (
+      scope.personalDefinitionRevision !== localBot.definitionRevision ||
+      scope.allowedModels.some(model => !botPolicy.allowedModels.includes(model)) ||
+      scope.capabilityPacks.some(pack => pack !== "core" && botPolicy.capabilityPacks && !botPolicy.capabilityPacks.includes(pack))
+    )) {
+      return { allowed: false, code: "permission/denied", revokeReason: "grant_disabled" };
+    }
     return { allowed: true, policy: fresh.policy };
+  }
+
+  private personalPolicyAllows(bot: EffectiveBotDefinition, policy: BotDefinitionPolicyEntry, accountId: string): boolean {
+    return !bot.personalOwnerAccountId || (
+      bot.personalOwnerAccountId === accountId &&
+      bot.definitionRevision === policy.definitionRevision &&
+      bot.allowedModels.some(model => policy.allowedModels.includes(model))
+    );
   }
 
   evaluatePolicyForLease(
@@ -569,7 +598,7 @@ export class BotAdmissionController {
         readonly ok: true;
         readonly subjectEpoch: BotSubjectEpochEntry;
         readonly botPolicy: BotDefinitionPolicyEntry;
-        readonly localBot: BotDefinitionConfig;
+        readonly localBot: EffectiveBotDefinition;
       }
     | {
         readonly ok: false;
@@ -595,9 +624,10 @@ export class BotAdmissionController {
       return { ok: false, code: "permission/denied", revokeReason: "login_revoked" };
     }
 
-    const localBot = this.#botsById.get(lease.botId);
+    const localBot = this.getBotConfig(lease.botId);
     const botPolicy = policy.bots.find(b => b.botId === lease.botId);
-    if (!localBot || (localBot.status ?? "enabled") !== "enabled" || !botPolicy || botPolicy.status !== "enabled") {
+    if (!localBot || (localBot.status ?? "enabled") !== "enabled" || !botPolicy || botPolicy.status !== "enabled" ||
+        !this.personalPolicyAllows(localBot, botPolicy, lease.accountId)) {
       return { ok: false, code: "permission/denied", revokeReason: "grant_disabled" };
     }
 
@@ -660,12 +690,13 @@ export class BotAdmissionController {
 
   buildActorScope(
     lease: BotLease,
-    localBot: BotDefinitionConfig,
+    localBot: EffectiveBotDefinition,
     botPolicy: BotDefinitionPolicyEntry,
   ): BotActorScope {
-    // Effective allowedModels is the intersection of local node config and Gateway policy
     const allowedModels = localBot.allowedModels.filter(m => botPolicy.allowedModels.includes(m));
-    const effectiveModels = allowedModels.length > 0 ? allowedModels : [...localBot.allowedModels];
+    const effectiveModels = allowedModels.length > 0 || localBot.personalOwnerAccountId
+      ? allowedModels
+      : [...localBot.allowedModels];
     const capabilityPacks = botPolicy.capabilityPacks
       ? localBot.capabilityPacks.filter(p => botPolicy.capabilityPacks!.includes(p))
       : [...localBot.capabilityPacks];
@@ -676,6 +707,7 @@ export class BotAdmissionController {
       accountId: lease.accountId,
       threadId: botMainThreadId(lease.botId, lease.accountId),
       botGrantEpoch: lease.authEpoch.botGrant,
+      ...(localBot.personalOwnerAccountId ? { personalDefinitionRevision: localBot.definitionRevision } : {}),
       allowedModels: effectiveModels,
       capabilityPacks: capabilityPacks.includes("core") ? capabilityPacks : ["core", ...capabilityPacks],
       quotas: resolveBotQuotas(this.#config, localBot),
@@ -701,7 +733,7 @@ export class BotNodeHandshakeSession {
   #expectedAppChallenge: BotHandshakeChallenge | null = null;
   #verifiedLease: BotLease | null = null;
   #offerBinding: BotBinding | null = null;
-  #negotiatedCaps: readonly string[] = [];
+  #offeredCaps: readonly string[] = [];
 
   constructor(controller: BotAdmissionController) {
     this.#controller = controller;
@@ -863,7 +895,7 @@ export class BotNodeHandshakeSession {
     this.#expectedAppChallenge = appChallenge;
     this.#verifiedLease = lease;
     this.#offerBinding = offer.binding;
-    this.#negotiatedCaps = [...offer.caps];
+    this.#offeredCaps = [...offer.caps];
     this.#stage = "hello";
 
     return {
@@ -970,6 +1002,13 @@ export class BotNodeHandshakeSession {
       time.now,
     );
     const activeTurn = this.#controller.getActiveTurnSnapshot(lease.botId, lease.accountId);
+    const personal = scope.personalDefinitionRevision !== undefined;
+    const negotiatedCaps = this.#offeredCaps.filter(cap => {
+      if (cap === BOT_CAP_PERSONAL_SETTINGS) return personal;
+      if (!personal) return true;
+      if (cap === BOT_CAP_SCHEDULES || cap === BOT_CAP_BROWSER) return false;
+      return cap !== BOT_CAP_SEARCH || scope.capabilityPacks.includes("search");
+    });
 
     const context: BotContextV1 = {
       schemaVersion: 1,
@@ -982,7 +1021,7 @@ export class BotNodeHandshakeSession {
       leaseId: lease.leaseId,
       bindingId: binding.bindingId,
       threadId: scope.threadId,
-      negotiatedCaps: this.#negotiatedCaps,
+      negotiatedCaps,
       limits: {
         maxFrameBytes: BOT_DEFAULT_LIMITS.maxFrameBytes,
         maxAttachmentBytes: BOT_DEFAULT_LIMITS.maxAttachmentBytes,

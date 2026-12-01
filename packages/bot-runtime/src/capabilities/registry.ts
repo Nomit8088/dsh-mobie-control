@@ -211,6 +211,7 @@ export interface AssembleBotToolsOptions {
  */
 export function assembleBotTools(options: AssembleBotToolsOptions): BotToolMap {
   const packs = options.scope.capabilityPacks as readonly string[];
+  const personal = options.scope.personalDefinitionRevision !== undefined;
   const tools: BotToolMap = {};
 
   for (const pack of packs) {
@@ -227,7 +228,7 @@ export function assembleBotTools(options: AssembleBotToolsOptions): BotToolMap {
       continue;
     }
 
-    if (pack === "core" && options.scheduleOps) {
+    if (pack === "core" && options.scheduleOps && !personal) {
       Object.assign(tools, createCoreScheduleTools(options.scope, options.scheduleOps));
     }
 
@@ -245,12 +246,12 @@ export function assembleBotTools(options: AssembleBotToolsOptions): BotToolMap {
       });
     }
 
-    if (pack === "browser" && options.browserToolsProvider) {
+    if (pack === "browser" && options.browserToolsProvider && !personal) {
       Object.assign(tools, options.browserToolsProvider(options.scope, { signal: options.signal }));
     }
   }
 
-  if (options.extraTools) {
+  if (options.extraTools && !personal) {
     Object.assign(tools, options.extraTools);
   }
 

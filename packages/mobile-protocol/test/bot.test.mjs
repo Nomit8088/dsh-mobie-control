@@ -15,6 +15,8 @@ import {
   PLATFORM_APP_BOT_PUSH_RESOLVE_PATH,
   PLATFORM_APP_BOT_PUSH_STATUS_PATH,
   PLATFORM_APP_BOTS_PATH,
+  PLATFORM_APP_PERSONAL_BOTS_PATH,
+  PLATFORM_APP_PERSONAL_BOT_OPERATIONS_PATH,
   PLATFORM_BOT_CONNECT_PATH,
   PLATFORM_BOT_NODE_CHALLENGES_PATH,
   PLATFORM_BOT_NODE_CONTROL_ACKS_PATH,
@@ -22,6 +24,7 @@ import {
   PLATFORM_BOT_NODE_PUSH_EVENTS_PATH,
   PLATFORM_BOT_NODE_REGISTER_PATH,
   PLATFORM_BOT_NODE_REPORT_PATH,
+  PLATFORM_BOT_NODE_PERSONAL_SYNC_PATH,
   PLATFORM_BOT_TRUST_KEYS_PATH,
   b64urlEncode,
   base64Encode,
@@ -33,6 +36,7 @@ import {
   botMainThreadId,
   botNodeControlAckDigestBytes,
   botNodeHttpProofSigningBytes,
+  botPersonalCommandSigningBytes,
   botResourceId,
   botSigningBytes,
   botValueCanonicalJson,
@@ -43,10 +47,16 @@ import {
   isBotPublicDnsHostname,
   isBotPushDeliveryId,
   isBotPushEventId,
+  isBotPersonalAvatar,
   isBotPushSubscriptionId,
   isValidBotSocketUrl,
   makeBotPushEventId,
   parseAppBotsResponse,
+  parseBotPersonalAppDirectory,
+  parseBotPersonalMutation,
+  parseBotPersonalNodeSyncRequest,
+  parseBotPersonalNodeSyncResponse,
+  parseBotPersonalSettings,
   parseBotBinding,
   parseBotClientFrame,
   parseBotConnectRequest,
@@ -1138,5 +1148,71 @@ describe("bot/v1 cross-platform wire protocol", () => {
       expiresAt: String(fx.now + 60_000),
     };
     assert.deepEqual(parseBotPushProviderData(providerData), providerData);
+  });
+});
+
+
+describe("personal Bot protocol", () => {
+  test("validates the app directory, typed mutations and owner-only settings", () => {
+    assert.equal(PLATFORM_APP_PERSONAL_BOTS_PATH, "/api/v1/app/bots/personal");
+    assert.equal(PLATFORM_APP_PERSONAL_BOT_OPERATIONS_PATH, "/api/v1/app/bots/personal/operations");
+    assert.equal(PLATFORM_BOT_NODE_PERSONAL_SYNC_PATH, "/api/v1/bot-nodes/personal/sync");
+    assert.equal(isBotPersonalAvatar("whale:blue"), true);
+    assert.equal(isBotPersonalAvatar("whale"), false);
+    assert.equal(isBotPersonalAvatar("dragon:blue"), false);
+    const item = {
+      nodeId: `bn_${"a".repeat(32)}`,
+      botId: "personal_abc",
+      displayName: "私人助手",
+      avatar: "whale:blue",
+      revision: 2,
+      operationId: `op_${b64urlEncode(randomBytes(16))}`,
+      state: "ready",
+    };
+    assert.deepEqual(parseBotPersonalAppDirectory({
+      schemaVersion: 1, creation: { limit: 5, used: 1, available: true }, bots: [item],
+    }), { schemaVersion: 1, creation: { limit: 5, used: 1, available: true }, bots: [item] });
+    assert.equal(parseBotPersonalAppDirectory({ schemaVersion: 1, creation: null, bots: [item] }).creation, null);
+    assert.equal(parseBotPersonalAppDirectory({
+      schemaVersion: 1, creation: { limit: 5, used: 1, available: true }, bots: [{ ...item, avatar: "bad" }],
+    }), null);
+
+    const create = { operationId: `op_${b64urlEncode(randomBytes(16))}`, type: "create", displayName: "新 Bot", avatar: "star:teal" };
+    assert.deepEqual(parseBotPersonalMutation(create), create);
+    const update = { ...create, type: "update", nodeId: item.nodeId, botId: item.botId, expectedRevision: 2 };
+    assert.deepEqual(parseBotPersonalMutation(update), update);
+    assert.equal(parseBotPersonalMutation({ ...update, expectedRevision: 0 }), null);
+    assert.equal(parseBotPersonalMutation({ ...create, displayName: " x " }), null);
+    assert.deepEqual(parseBotPersonalSettings({ revision: 3, instructions: "简洁一些" }), { revision: 3, instructions: "简洁一些" });
+    assert.equal(parseBotPersonalSettings({ revision: 3, instructions: "\u0001bad" }), null);
+  });
+
+  test("parses signed personal commands and ACKs and keeps the signing domain stable", () => {
+    const payload = {
+      schemaVersion: 1, platformId: "platform_fixture", nodeId: `bn_${"d".repeat(32)}`,
+      operationId: `op_${b64urlEncode(randomBytes(16))}`, botId: "personal_x", ownerAccountId: `acc_${b64urlEncode(randomBytes(16))}`,
+      templateId: "researcher", revision: 1, issuedAt: 1_800_000_000_000, expiresAt: 1_800_000_000_000 + 120_000,
+      change: { type: "upsert", displayName: "X", avatar: "wave:teal" },
+    };
+    const first = Buffer.from(botPersonalCommandSigningBytes(payload));
+    const second = Buffer.from(botPersonalCommandSigningBytes({ ...payload, change: { ...payload.change } }));
+    assert.deepEqual(first, second);
+    assert.match(first.toString("utf8"), /^dshmobile-bot-personal-command\/v1\n/);
+    const response = {
+      schemaVersion: 1,
+      commands: [{ payload, keyId: "a".repeat(64), signature: b64urlEncode(randomBytes(64)) }],
+    };
+    assert.deepEqual(parseBotPersonalNodeSyncResponse(response), response);
+    assert.equal(parseBotPersonalNodeSyncResponse({ ...response, commands: [{ ...response.commands[0], signature: "short" }] }), null);
+    const request = {
+      schemaVersion: 1, templateId: "researcher",
+      acknowledgements: [{ operationId: payload.operationId, botId: payload.botId, revision: 1,
+        status: "applied", descriptor: {
+          botId: payload.botId, displayName: "X", description: "", avatar: "wave:teal", status: "enabled",
+          definitionRevision: 1, allowedModels: ["mock/model"], capabilityPacks: ["core", "search"],
+        }, error: null }],
+    };
+    assert.deepEqual(parseBotPersonalNodeSyncRequest(request), request);
+    assert.equal(parseBotPersonalNodeSyncRequest({ ...request, acknowledgements: [{ ...request.acknowledgements[0], error: "apply-failed" }] }), null);
   });
 });

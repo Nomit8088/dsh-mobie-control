@@ -1,6 +1,6 @@
 import { createPrivateKey, type KeyObject } from "node:crypto";
 import { type BotAcceptedFrame, type BotAccessRevokedReason, type BotActiveTurnSnapshot, type BotAuthEpoch, type BotBinding, type BotChallengeFrame, type BotContextV1, type BotDefinitionPolicyEntry, type BotErrorCode, type BotHandshakeRejectCode, type BotHelloFrame, type BotKeyset, type BotLease, type BotNodePolicySnapshot, type BotOfferFrame, type BotPurpose, type BotRejectedFrame, type BotSha256Hex, type BotSigned, type BotSubjectEpochEntry, type BotUnsigned, type BotVerify, type PlatformTime } from "@dsh-mobile/protocol";
-import { type BotDefinitionConfig, type BotRuntimeConfig } from "./config.ts";
+import { type BotRuntimeConfig, type EffectiveBotDefinition } from "./config.ts";
 import type { BotLedger } from "./ledger.ts";
 import type { BotActorScope } from "./types.ts";
 export interface Ed25519KeyPair {
@@ -90,7 +90,7 @@ export declare class BotAdmissionController {
     get platformOrigin(): string;
     get nodeKeyPair(): Ed25519KeyPair;
     get ledger(): BotLedger;
-    getBotConfig(botId: string): BotDefinitionConfig | undefined;
+    getBotConfig(botId: string): EffectiveBotDefinition | undefined;
     /**
      * Computes effective trusted time incorporating the monotonic high-water mark
      * persisted in `ledger.sqlite`. Any clock rollback below `lastTrustedNow` fails closed.
@@ -159,19 +159,21 @@ export declare class BotAdmissionController {
         readonly authEpoch: BotAuthEpoch;
         readonly leaseExpiresAt: number;
         readonly loginAbsoluteExpiresAt: number;
+        readonly scope?: BotActorScope;
     }): BotRuntimeFenceResult;
+    private personalPolicyAllows;
     evaluatePolicyForLease(policy: BotNodePolicySnapshot, lease: Pick<BotLease, "nodeId" | "botId" | "accountId" | "registrationId" | "deviceId" | "loginSessionId" | "deviceKeyFingerprint" | "authEpoch" | "expiresAt" | "loginAbsoluteExpiresAt">, time: PlatformTime): {
         readonly ok: true;
         readonly subjectEpoch: BotSubjectEpochEntry;
         readonly botPolicy: BotDefinitionPolicyEntry;
-        readonly localBot: BotDefinitionConfig;
+        readonly localBot: EffectiveBotDefinition;
     } | {
         readonly ok: false;
         readonly code: BotHandshakeRejectCode;
         readonly revokeReason: BotAccessRevokedReason;
         readonly currentEpoch?: BotAuthEpoch;
     };
-    buildActorScope(lease: BotLease, localBot: BotDefinitionConfig, botPolicy: BotDefinitionPolicyEntry): BotActorScope;
+    buildActorScope(lease: BotLease, localBot: EffectiveBotDefinition, botPolicy: BotDefinitionPolicyEntry): BotActorScope;
     getActiveTurnSnapshot(botId: string, accountId: string): BotActiveTurnSnapshot | null;
     createHandshakeSession(): BotNodeHandshakeSession;
 }

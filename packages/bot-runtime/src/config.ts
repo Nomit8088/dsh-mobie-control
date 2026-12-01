@@ -14,7 +14,12 @@ import {
   type BotDescriptor,
   type BotTransportKind,
 } from "@dsh-mobile/protocol";
-import { DEFAULT_MAX_ACTIVE_SCHEDULES, DEFAULT_MIN_SCHEDULE_INTERVAL_SEC } from "./ledger.ts";
+import {
+  DEFAULT_MAX_ACTIVE_SCHEDULES,
+  DEFAULT_MIN_SCHEDULE_INTERVAL_SEC,
+  type BotLedger,
+  type PersonalBotDefinition,
+} from "./ledger.ts";
 import type { BotActorQuotas } from "./types.ts";
 
 export const DEFAULT_MAX_DAILY_SEARCHES = 50;
@@ -130,7 +135,57 @@ export interface BotRuntimeConfig {
   readonly defaultQuotas?: Partial<BotActorQuotas>;
   readonly browser?: Partial<BotBrowserConfig>;
   readonly providers?: Readonly<Record<string, BotModelProviderConfig>>;
+  readonly personalBotTemplateId?: string;
   readonly bots: readonly BotDefinitionConfig[];
+}
+
+export interface EffectiveBotDefinition extends BotDefinitionConfig {
+  readonly personalOwnerAccountId?: string;
+}
+
+export function getPersonalBotTemplate(config: BotRuntimeConfig): BotDefinitionConfig | undefined {
+  if (!config.personalBotTemplateId) return undefined;
+  const template = config.bots.find(bot => bot.botId === config.personalBotTemplateId);
+  return template && (template.status ?? "enabled") === "enabled" &&
+    template.capabilityPacks.includes("core") &&
+    template.capabilityPacks.every(pack => pack === "core" || pack === "search")
+    ? template
+    : undefined;
+}
+
+export function resolvePersonalBotDefinition(
+  config: BotRuntimeConfig,
+  definition: PersonalBotDefinition,
+): EffectiveBotDefinition | undefined {
+  const template = getPersonalBotTemplate(config);
+  if (!template || definition.deleted || definition.templateId !== template.botId ||
+      definition.nodeId !== config.nodeId || definition.platformId !== config.platformId ||
+      config.bots.some(bot => bot.botId === definition.botId)) return undefined;
+  return {
+    botId: definition.botId,
+    displayName: definition.displayName,
+    description: "",
+    avatar: definition.avatar,
+    status: "enabled",
+    definitionRevision: definition.revision,
+    systemPrompt: template.systemPrompt,
+    defaultModel: template.defaultModel,
+    allowedModels: template.allowedModels,
+    capabilityPacks: template.capabilityPacks,
+    quotas: template.quotas,
+    personalOwnerAccountId: definition.ownerAccountId,
+  };
+}
+
+export function getEffectiveBotDefinition(
+  config: BotRuntimeConfig,
+  staticBots: ReadonlyMap<string, BotDefinitionConfig>,
+  ledger: BotLedger,
+  botId: string,
+): EffectiveBotDefinition | undefined {
+  const personal = ledger.getPersonalBotDefinition(botId);
+  if (personal) return personal.ready ? resolvePersonalBotDefinition(config, personal) : undefined;
+  return staticBots.get(botId);
 }
 
 export interface ResolvedProviderCredentials {
@@ -349,6 +404,11 @@ export function validateBotRuntimeConfig(config: BotRuntimeConfig): BotRuntimeCo
     }
   }
 
+  if (config.personalBotTemplateId !== undefined &&
+      (!isBotId(config.personalBotTemplateId) || !getPersonalBotTemplate(config))) {
+    throw new BotError("protocol/args-invalid", "personalBotTemplateId must reference an enabled core/search Bot");
+  }
+
   if (config.browser !== undefined) {
     if (!config.browser || typeof config.browser !== "object") {
       throw new BotError("protocol/args-invalid", "browser config must be an object");
@@ -436,8 +496,8 @@ export function resolveProviderCredentials(
  * Projects sanitized Bot descriptors safe to report to Gateway or return to clients.
  * Strips local-only fields (`systemPrompt`, provider secrets, `dataDir`, internal paths).
  */
-export function projectBotCatalog(config: BotRuntimeConfig): BotDescriptor[] {
-  return config.bots.map(bot => ({
+export function projectBotDescriptor(bot: BotDefinitionConfig): BotDescriptor {
+  return {
     botId: bot.botId,
     displayName: bot.displayName,
     description: bot.description,
@@ -446,5 +506,9 @@ export function projectBotCatalog(config: BotRuntimeConfig): BotDescriptor[] {
     definitionRevision: bot.definitionRevision,
     allowedModels: [...bot.allowedModels],
     capabilityPacks: [...bot.capabilityPacks],
-  }));
+  };
+}
+
+export function projectBotCatalog(config: BotRuntimeConfig): BotDescriptor[] {
+  return config.bots.map(projectBotDescriptor);
 }

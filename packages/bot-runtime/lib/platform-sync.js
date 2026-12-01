@@ -1,9 +1,9 @@
 import { randomBytes, sign as cryptoSign } from "node:crypto";
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
-import { BOT_CONTROL_MAX_WAIT_MS, BOT_NODE_IDENTITY_HEADER, BOT_NODE_POLL_HEADER, BOT_NODE_PROOF_HEADER, BotError, PLATFORM_BOT_NODE_CHALLENGES_PATH, PLATFORM_BOT_NODE_CONTROL_ACKS_PATH, PLATFORM_BOT_NODE_CONTROL_PATH, PLATFORM_BOT_NODE_PUSH_EVENTS_PATH, PLATFORM_BOT_NODE_REGISTER_PATH, PLATFORM_BOT_NODE_REPORT_PATH, PLATFORM_BOT_TRUST_KEYS_PATH, PLATFORM_TIME_PATH, advancePlatformTime, b64urlEncode, bootstrapBotTrust, botCanonicalJson, botNodeControlAckDigestBytes, botNodeHttpProofSigningBytes, parseBotKeyset, parseBotNodeControlAckRequest, parseBotNodeControlPollResponse, parseBotNodeHttpChallenge, parseBotNodeRegisterResponse, parseBotNodeReportResponse, parseBotPushEventResponse, parseBotSigned, parsePlatformKeyset, parsePlatformSigned, platformCanonicalJson, rotateBotKeyset, verifyBotSigned, verifyPlatformTimeResponse, } from "@dsh-mobile/protocol";
+import { BOT_CONTROL_MAX_WAIT_MS, BOT_NODE_IDENTITY_HEADER, BOT_NODE_POLL_HEADER, BOT_NODE_PROOF_HEADER, BOT_PERSONAL_SYNC_BATCH, BotError, PLATFORM_BOT_NODE_CHALLENGES_PATH, PLATFORM_BOT_NODE_CONTROL_ACKS_PATH, PLATFORM_BOT_NODE_CONTROL_PATH, PLATFORM_BOT_NODE_PERSONAL_SYNC_PATH, PLATFORM_BOT_NODE_PUSH_EVENTS_PATH, PLATFORM_BOT_NODE_REGISTER_PATH, PLATFORM_BOT_NODE_REPORT_PATH, PLATFORM_BOT_TRUST_KEYS_PATH, PLATFORM_TIME_PATH, advancePlatformTime, b64urlDecode, b64urlEncode, bootstrapBotTrust, botCanonicalJson, botNodeControlAckDigestBytes, botNodeHttpProofSigningBytes, botPersonalCommandSigningBytes, checkPlatformWindow, parseBotKeyset, parseBotNodeControlAckRequest, parseBotNodeControlPollResponse, parseBotNodeHttpChallenge, parseBotNodeRegisterResponse, parseBotNodeReportResponse, parseBotPersonalNodeSyncResponse, parseBotPushEventResponse, parseBotSigned, parsePlatformKeyset, parsePlatformSigned, platformCanonicalJson, rotateBotKeyset, verifyBotSigned, verifyPlatformTimeResponse, } from "@dsh-mobile/protocol";
 import { nodeSha256Hex, nodeVerifyEd25519, } from "./admission.js";
-import { projectBotCatalog } from "./config.js";
+import { getPersonalBotTemplate, projectBotCatalog } from "./config.js";
 const MAX_RESPONSE_BYTES = 1024 * 1024;
 const REQUEST_TIMEOUT_MS = 32_000;
 const DEFAULT_POLL_WAIT_MS = 20_000;
@@ -11,6 +11,8 @@ const DEFAULT_INITIAL_RETRY_MS = 500;
 const DEFAULT_MAX_RETRY_MS = 15_000;
 const DEFAULT_TRUST_REFRESH_MS = 60_000;
 const MAX_CONSUMED_TIME_CHALLENGES = 128;
+const PERSONAL_POLICY_POLL_WAIT_MS = 4_000;
+const PERSONAL_REQUEST_TIMEOUT_MS = 5_000;
 export class PlatformSyncHttpError extends Error {
     status;
     code;
@@ -55,12 +57,15 @@ export class BotPlatformSync {
     #onPolicyApplied;
     #onLoginRevoked;
     #onSyncError;
+    #onPersonalDefinition;
     #bootId = `boot_${b64urlEncode(randomBytes(12))}`;
     #consumedTimeChallenges = [];
     #timeAnchor = null;
     #lastTrustSyncMonotonic = -Infinity;
     #lastReportedCatalogDigest = null;
     #nodeApproved = false;
+    #personalSyncUnsupported = false;
+    #personalSyncInFlight = null;
     #running = false;
     #abortController = null;
     #loopPromise = null;
@@ -80,6 +85,7 @@ export class BotPlatformSync {
         this.#onPolicyApplied = options.onPolicyApplied;
         this.#onLoginRevoked = options.onLoginRevoked;
         this.#onSyncError = options.onSyncError;
+        this.#onPersonalDefinition = options.onPersonalDefinition;
     }
     get isRunning() {
         return this.#running;
@@ -376,6 +382,12 @@ export class BotPlatformSync {
             path: PLATFORM_BOT_NODE_CHALLENGES_PATH,
             bodyText: botCanonicalJson(chReq),
             signal: opts.signal,
+        }).catch(error => {
+            if (opts.path === PLATFORM_BOT_NODE_PERSONAL_SYNC_PATH && error instanceof PlatformSyncHttpError &&
+                error.status === 400 && error.code === "request/invalid") {
+                throw new PlatformSyncHttpError(404, "personal/sync-unsupported");
+            }
+            throw error;
         });
         const challenge = parseBotNodeHttpChallenge(chRes.body);
         if (!challenge ||
@@ -570,6 +582,103 @@ export class BotPlatformSync {
         }
         return parsed;
     }
+    async processPersonalCommand(signed, templateId) {
+        const command = signed.payload;
+        if (command.nodeId !== this.#config.nodeId || command.platformId !== this.#config.platformId) {
+            throw new BotError("auth/invalid", "personal Bot command scope mismatch");
+        }
+        const time = this.getTrustedTime();
+        const keyset = this.#ledger.getKeyset();
+        if (!keyset || keyset.issuer !== command.platformId ||
+            !checkPlatformWindow(keyset.issuedAt, keyset.expiresAt, time).ok ||
+            !checkPlatformWindow(command.issuedAt, command.expiresAt, time).ok) {
+            throw new BotError("auth/expired", "personal Bot command or signing keyset expired");
+        }
+        const key = keyset.keys.find(k => k.kid === signed.keyId);
+        if (!key || key.algorithm !== "Ed25519" || !key.purposes.includes("bot-policy") ||
+            time.now < key.notBefore || time.now >= key.expiresAt || key.notBefore > command.issuedAt ||
+            key.expiresAt < command.expiresAt || keyset.expiresAt < command.expiresAt ||
+            !nodeVerifyEd25519(b64urlDecode(key.publicKey), botPersonalCommandSigningBytes(command), b64urlDecode(signed.signature))) {
+            throw new BotError("auth/invalid", "invalid personal Bot command signature or signing key");
+        }
+        const { schemaVersion, platformId, nodeId, operationId, botId, templateId: commandTemplateId, ownerAccountId, revision, change } = command;
+        const digest = nodeSha256Hex(Buffer.from(botCanonicalJson({
+            schemaVersion, platformId, nodeId, operationId, botId, templateId: commandTemplateId, ownerAccountId, revision, change,
+        }), "utf8"));
+        const templateAvailable = commandTemplateId === templateId &&
+            getPersonalBotTemplate(this.#config)?.botId === templateId && !this.#config.bots.some(bot => bot.botId === botId);
+        const definition = this.#ledger.beginPersonalOperation(command, digest, templateId, templateAvailable);
+        if (!definition)
+            return;
+        let descriptor;
+        try {
+            if (!this.#onPersonalDefinition)
+                throw new BotError("internal/error", "personal Bot runtime unavailable");
+            descriptor = await this.#onPersonalDefinition(definition);
+            if (definition.deleted !== (descriptor === null))
+                throw new BotError("internal/error", "personal Bot ACK descriptor mismatch");
+        }
+        catch (error) {
+            // A deletion is already fenced by its tombstone. Keep cleanup pending for retry.
+            if (definition.deleted)
+                throw error;
+            this.#ledger.finishPersonalOperation({ operationId, botId, revision, status: "failed", descriptor: null, error: "apply-failed" });
+            throw error;
+        }
+        this.#ledger.finishPersonalOperation({ operationId, botId, revision, status: "applied", descriptor, error: null });
+    }
+    async syncPersonalOnce(signal) {
+        if (!this.#config.personalBotTemplateId || this.#personalSyncUnsupported)
+            return;
+        if (this.#personalSyncInFlight)
+            return this.#personalSyncInFlight;
+        this.#personalSyncInFlight = this.exchangePersonal(this.#config.personalBotTemplateId, signal);
+        try {
+            await this.#personalSyncInFlight;
+        }
+        finally {
+            this.#personalSyncInFlight = null;
+        }
+    }
+    async exchangePersonal(templateId, signal) {
+        const acknowledgements = this.#ledger.listPersonalAcknowledgements(this.#config.platformId, this.#config.nodeId, templateId, BOT_PERSONAL_SYNC_BATCH);
+        const body = { schemaVersion: 1, templateId, acknowledgements };
+        const timeout = AbortSignal.timeout(PERSONAL_REQUEST_TIMEOUT_MS);
+        let response;
+        try {
+            response = await this.authenticatedNodeRequest({
+                path: PLATFORM_BOT_NODE_PERSONAL_SYNC_PATH,
+                method: "POST",
+                purpose: "bot-node-control",
+                body,
+                signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+            });
+        }
+        catch (error) {
+            if (error instanceof PlatformSyncHttpError && [404, 405, 501].includes(error.status)) {
+                this.#personalSyncUnsupported = true;
+                return;
+            }
+            throw error;
+        }
+        const parsed = parseBotPersonalNodeSyncResponse(response.body);
+        if (!parsed)
+            throw new BotError("authority/unavailable", "invalid personal Bot node sync response");
+        this.#ledger.acknowledgePersonalOperations(acknowledgements);
+        for (const command of parsed.commands) {
+            if (signal?.aborted)
+                break;
+            try {
+                await this.processPersonalCommand(command, templateId);
+            }
+            catch (error) {
+                this.#onSyncError?.(error, "personal-command");
+                // Avoid letting a slow delete batch postpone subsequent policy polls.
+                if (command.payload.change.type === "delete")
+                    break;
+            }
+        }
+    }
     async publishPushEvent(request, signal) {
         const res = await this.authenticatedNodeRequest({
             path: PLATFORM_BOT_NODE_PUSH_EVENTS_PATH,
@@ -645,10 +754,21 @@ export class BotPlatformSync {
                         this.#nodeApproved = false;
                     }
                 }
-                const polled = await this.pollOnce(this.#pollWaitMs, signal);
+                const personalEnabled = this.#config.personalBotTemplateId && !this.#personalSyncUnsupported;
+                const waitMs = personalEnabled ? Math.min(this.#pollWaitMs, PERSONAL_POLICY_POLL_WAIT_MS) : this.#pollWaitMs;
+                const polled = await this.pollOnce(waitMs, signal);
                 // If approval just transitioned via policy snapshot, report catalog immediately
                 if (this.#nodeApproved && this.#lastReportedCatalogDigest === null) {
                     await this.reportCatalog(signal);
+                }
+                if (this.#nodeApproved && personalEnabled) {
+                    try {
+                        await this.syncPersonalOnce(signal);
+                    }
+                    catch (error) {
+                        if (!signal.aborted)
+                            this.#onSyncError?.(error, "personal-sync");
+                    }
                 }
                 // If we got deliveries, immediately poll again without waiting
                 if (polled.deliveries.length > 0) {

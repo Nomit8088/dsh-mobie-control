@@ -8,6 +8,7 @@ const errorStatus = {
     'overlay/already-enrolled': 409, 'overlay/mismatch': 409, 'overlay/unavailable': 503,
     'auth/time-untrusted': 503, 'trust/rollback': 503, 'trust/key-conflict': 503,
     [BOT_KEYSET_UPGRADE_REQUIRED_CODE]: 503,
+    'bot/personal-limit': 409, 'bot/personal-unavailable': 503,
 };
 export class PlatformHttpError extends Error {
     status;
