@@ -48,6 +48,23 @@ class DshMobilePushModule : Module() {
       require(CetusPushPolicy.hostId.matches(hostId) && CetusPushPolicy.eventId.matches(eventId))
       push().retireEvent(scopeKey, hostId, eventId)
     }
+    Function("setBotPreferenceIntent") { scopeKey: String, nodeId: String, botId: String, revision: Double, kinds: List<String> ->
+      require(CetusPushPolicy.botNodeId.matches(nodeId) && CetusPushPolicy.botId.matches(botId) &&
+        kinds.toSet().size == kinds.size && CetusPushPolicy.botKinds.containsAll(kinds))
+      push().setBotPreferenceIntent(scopeKey, nodeId, botId, positive(revision), kinds.toSet())
+    }
+    Function("applyBotPreference") { scopeKey: String, generation: Double, nodeId: String, botId: String, revision: Double, subscriptions: List<Map<String, String>> ->
+      require(CetusPushPolicy.botNodeId.matches(nodeId) && CetusPushPolicy.botId.matches(botId) &&
+        subscriptions.size <= CetusPushPolicy.botKinds.size)
+      val byKind = subscriptions.associate { it.getValue("kind") to it.getValue("subscriptionId") }
+      require(byKind.size == subscriptions.size)
+      push().applyBotPreference(scopeKey, positive(generation), nodeId, botId, positive(revision), byKind)
+    }
+    Function("retireBotEvent") { scopeKey: String, nodeId: String, botId: String, eventId: String ->
+      require(CetusPushPolicy.botNodeId.matches(nodeId) && CetusPushPolicy.botId.matches(botId) &&
+        CetusPushPolicy.botEventId.matches(eventId))
+      push().retireBotEvent(scopeKey, nodeId, botId, eventId)
+    }
     AsyncFunction("drainOpens") {
       val push = push()
       push.captureActivityIntent(appContext.currentActivity?.intent)

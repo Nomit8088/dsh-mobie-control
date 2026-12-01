@@ -179,7 +179,7 @@ internal class PinnedTransport(
     if (disposed || !operationIsCurrent()) throw PinnedTransportException("ERR_SOCKET_CLOSED", "传输或排队的网络操作已结束")
     val request = Request.Builder().url(trimmed).build()
     val rawUri = try { java.net.URI(url) } catch (_: java.net.URISyntaxException) { null }
-    if (rawUri == null || (rawUri.rawPath != "/mobile/v2" && rawUri.rawPath != "/mobile/v3") ||
+    if (rawUri == null || (rawUri.rawPath != "/mobile/v2" && rawUri.rawPath != "/mobile/v3" && rawUri.rawPath != "/bot/v1") ||
       rawUri.rawPath != request.url.encodedPath || rawUri.rawUserInfo != null ||
       rawUri.rawQuery != null || rawUri.rawFragment != null) {
       throw PinnedTransportException("ERR_INVALID_ARGUMENT", "电脑业务 WebSocket 路径无效")

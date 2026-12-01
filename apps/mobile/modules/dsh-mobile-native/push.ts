@@ -1,6 +1,6 @@
 import { requireOptionalNativeModule } from "expo";
 import type { EventEmitter } from "expo";
-import type { PushKind, PushSubscription } from "@dsh-mobile/protocol";
+import type { BotPushKind, BotPushSubscription, PushKind, PushSubscription } from "@dsh-mobile/protocol";
 
 export interface NativePushScope {
   /** SHA-256 fingerprint of the platform, login, device-key and registration identity. */
@@ -28,12 +28,14 @@ export interface NativePushState {
   /** Locally installed Gateway ACK. Delivery status is separate. */
   activeChannelGeneration: number | null;
   preferences: Array<{ hostId: string; revision: number; kinds: PushKind[]; synced: boolean }>;
+  botPreferences?: Array<{ nodeId: string; botId: string; revision: number; kinds: BotPushKind[]; synced: boolean }>;
 }
 
 export interface NativePushOpen {
   deliveryId: string;
   scopeKey: string;
   expiresAt: number;
+  targetKind?: "host" | "bot";
 }
 
 type NativePushEvents = { onPushStateChanged: () => void; onPushOpen: () => void };
@@ -53,6 +55,10 @@ export interface NativePlatformPush extends EventEmitter<NativePushEvents> {
   applyPreference(scopeKey: string, channelGeneration: number, hostId: string, revision: number, subscriptions: PushSubscription[]): boolean;
   /** Withdraw a closed event locally and fence any late delivery for it. */
   retireEvent(scopeKey: string, hostId: string, eventId: string): boolean;
+  /** Bot push preference & event lifecycle (M4; optional on older APKs). */
+  setBotPreferenceIntent?(scopeKey: string, nodeId: string, botId: string, revision: number, kinds: BotPushKind[]): boolean;
+  applyBotPreference?(scopeKey: string, channelGeneration: number, nodeId: string, botId: string, revision: number, subscriptions: BotPushSubscription[]): boolean;
+  retireBotEvent?(scopeKey: string, nodeId: string, botId: string, eventId: string): boolean;
   drainOpens(): Promise<NativePushOpen[]>;
   ackOpen(deliveryId: string): Promise<boolean>;
 }

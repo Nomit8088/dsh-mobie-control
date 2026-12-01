@@ -1,4 +1,6 @@
 import type { PlatformPush } from "./platform-push.ts";
+import type { BotCache } from "./bot-cache.ts";
+import type { BotStore } from "./bot-store.ts";
 import type { PlatformNotificationDestination } from "../contracts/notifications.ts";
 /**
  * Runtime dependency container injected into the UI/store by the app bootstrap
@@ -45,6 +47,10 @@ export interface AppDependencies {
   platformComputers?: PlatformComputers;
   platformBackground?: PlatformBackground;
   platformPush?: PlatformPush;
+  /** Keystore-encrypted isolated offline text cache for remote Bots (`/bot/v1`). */
+  botCache?: BotCache;
+  /** Independent remote Bot directory & `/bot/v1` conversation store. */
+  botStore?: BotStore;
   observePlatformNotificationTaps?: (open: (target: PlatformNotificationDestination) => void) => () => void;
   notificationSettings?: NotificationSettings;
   /**

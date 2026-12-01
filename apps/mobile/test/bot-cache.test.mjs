@@ -1,0 +1,260 @@
+/**
+ * M4 Keystore-backed isolated Bot offline text cache (`BotCache`) tests:
+ *  - Full isolation tuple (`platformId × platformOrigin × accountId × loginSessionId ×
+ *    deviceId × deviceKeyFingerprint × registrationId × registrationEpoch × nodeId ×
+ *    botId × botGrantEpoch`);
+ *  - Byte/message budget enforcement (`96 KiB` total / `24 KiB` per bot / `40` messages);
+ *  - Plain-text only persistence (ignores system/tool messages);
+ *  - Exact retirement on revocation, directory removal, grantEpoch change, registrationEpoch
+ *    change, account switch, and logout (`retireLogin`).
+ */
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  BOT_CACHE_LIMITS,
+  BOT_CACHE_STORAGE_KEY,
+  BotCache,
+  botCacheScopeKey,
+} from "../src/store/bot-cache.ts";
+
+function createMemoryStore() {
+  const map = new Map();
+  return {
+    map,
+    async get(key) { return map.has(key) ? map.get(key) : null; },
+    async set(key, value) { map.set(key, value); },
+    async delete(key) { map.delete(key); },
+  };
+}
+
+function makeSession(overrides = {}) {
+  return {
+    platformId: "plat_1",
+    platformOrigin: "https://platform.example.com",
+    accountId: "acc_alice",
+    loginSessionId: "login_alice_1",
+    deviceId: "dev_phone_1",
+    deviceKeyFingerprint: "a".repeat(64),
+    ...overrides,
+  };
+}
+
+const NODE_ALPHA = "bn_" + "a".repeat(32);
+
+function makeBotItem(overrides = {}) {
+  return {
+    nodeId: NODE_ALPHA,
+    nodeDisplayName: "Alpha Node",
+    bot: {
+      botId: "research",
+      displayName: "Research Bot",
+      description: "Helps with research",
+      avatar: null,
+      capabilityPacks: ["core", "search"],
+      allowedModels: ["deepseek-chat"],
+    },
+    role: "user",
+    grantEpoch: 1,
+    presence: "online",
+    presenceValidForMs: 30_000,
+    ...overrides,
+  };
+}
+
+test("BotCache scope key separates every single dimension of the isolation tuple", () => {
+  const base = {
+    platformId: "plat_1",
+    platformOrigin: "https://platform.example.com",
+    accountId: "acc_alice",
+    loginSessionId: "login_1",
+    deviceId: "dev_1",
+    deviceKeyFingerprint: "a".repeat(64),
+    registrationId: "reg_1",
+    registrationEpoch: 1,
+    nodeId: "node_alpha",
+    botId: "research",
+    botGrantEpoch: 1,
+  };
+  const baseKey = botCacheScopeKey(base);
+  const mutations = [
+    { platformId: "plat_2" },
+    { platformOrigin: "https://other.example.com" },
+    { accountId: "acc_bob" },
+    { loginSessionId: "login_2" },
+    { deviceId: "dev_2" },
+    { deviceKeyFingerprint: "b".repeat(64) },
+    { registrationId: "reg_2" },
+    { registrationEpoch: 2 },
+    { nodeId: "node_beta" },
+    { botId: "writer" },
+    { botGrantEpoch: 2 },
+  ];
+  for (const mutation of mutations) {
+    assert.notEqual(
+      botCacheScopeKey({ ...base, ...mutation }),
+      baseKey,
+      `scope key must change when mutating ${Object.keys(mutation).join(",")}`,
+    );
+  }
+});
+
+test("BotCache persists and restores offline history only for exact matching tuple and drops non-text roles", async () => {
+  const store = createMemoryStore();
+  const session = makeSession();
+  const cache1 = new BotCache(store);
+  await cache1.init(session);
+  cache1.confirmRegistration({ registrationId: "reg_1", epoch: 4 });
+  cache1.reconcileDirectory([makeBotItem()]);
+
+  cache1.recordHistory(
+    {
+      ...session,
+      registrationId: "reg_1",
+      registrationEpoch: 4,
+      nodeId: NODE_ALPHA,
+      botId: "research",
+      botGrantEpoch: 1,
+    },
+    [
+      { messageId: "m1", role: "user", text: "你好", createdAt: 1000 },
+      { messageId: "m2", role: "tool", text: "huge raw tool dump", createdAt: 1001 },
+      { messageId: "m3", role: "system", text: "system prompt", createdAt: 1002 },
+      { messageId: "m4", role: "assistant", text: "你好！我可以帮你整理资料。", createdAt: 1003 },
+    ],
+    false,
+  );
+  await cache1.flush();
+  assert.ok(store.map.has(BOT_CACHE_STORAGE_KEY));
+
+  // Restore into a fresh instance with same session & registration.
+  const cache2 = new BotCache(store);
+  await cache2.init(session);
+  cache2.confirmRegistration({ registrationId: "reg_1", epoch: 4 });
+  assert.equal(cache2.getSnapshot().bots.length, 1);
+  const history = cache2.getActiveHistory(NODE_ALPHA, "research");
+  assert.ok(history);
+  assert.deepEqual(
+    history.messages.map(m => ({ id: m.messageId, role: m.role, text: m.text })),
+    [
+      { id: "m1", role: "user", text: "你好" },
+      { id: "m4", role: "assistant", text: "你好！我可以帮你整理资料。" },
+    ],
+  );
+
+  // Mismatched grantEpoch must NOT match.
+  assert.equal(cache2.getActiveHistory(NODE_ALPHA, "research", 2), null);
+
+  // Mismatched accountId or loginSessionId must restore empty and never leak Alice's messages.
+  const cacheBob = new BotCache(store);
+  await cacheBob.init(makeSession({ accountId: "acc_bob", loginSessionId: "login_bob_1" }));
+  assert.equal(cacheBob.getSnapshot().bots.length, 0);
+  assert.equal(cacheBob.getActiveHistory(NODE_ALPHA, "research"), null);
+});
+
+test("BotCache retires entries precisely on revocation, directory removal, grantEpoch bump, registrationEpoch bump, and logout", async () => {
+  const store = createMemoryStore();
+  const session = makeSession();
+  const cache = new BotCache(store);
+  await cache.init(session);
+  cache.confirmRegistration({ registrationId: "reg_1", epoch: 1 });
+
+  const botA = makeBotItem({ nodeId: "node_a", bot: { ...makeBotItem().bot, botId: "bot_a", displayName: "Bot A" }, grantEpoch: 1 });
+  const botB = makeBotItem({ nodeId: "node_b", bot: { ...makeBotItem().bot, botId: "bot_b", displayName: "Bot B" }, grantEpoch: 1 });
+  const botC = makeBotItem({ nodeId: "node_c", bot: { ...makeBotItem().bot, botId: "bot_c", displayName: "Bot C" }, grantEpoch: 1 });
+  cache.reconcileDirectory([botA, botB, botC]);
+
+  for (const [nodeId, botId] of [["node_a", "bot_a"], ["node_b", "bot_b"], ["node_c", "bot_c"]]) {
+    cache.recordHistory(
+      { ...session, registrationId: "reg_1", registrationEpoch: 1, nodeId, botId, botGrantEpoch: 1 },
+      [{ messageId: `m_${botId}`, role: "user", text: `hi ${botId}`, createdAt: 1000 }],
+      false,
+    );
+  }
+  await cache.flush();
+  assert.equal(cache.getSnapshot().bots.length, 3);
+
+  // 1) Revoking bot_a removes only bot_a.
+  cache.retireBot("node_a", "bot_a");
+  assert.equal(cache.getActiveHistory("node_a", "bot_a"), null);
+  assert.ok(cache.getActiveHistory("node_b", "bot_b"));
+  assert.ok(cache.getActiveHistory("node_c", "bot_c"));
+
+  // 2) Directory update removes bot_c and bumps bot_b grantEpoch 1 -> 2 (old grantEpoch history dropped).
+  cache.reconcileDirectory([{ ...botB, grantEpoch: 2 }]);
+  assert.equal(cache.getActiveHistory("node_c", "bot_c"), null);
+  assert.equal(cache.getActiveHistory("node_b", "bot_b", 1), null);
+  assert.equal(cache.getActiveHistory("node_b", "bot_b", 2), null);
+  assert.equal(cache.getSnapshot().bots.length, 1);
+  assert.equal(cache.getSnapshot().bots[0].grantEpoch, 2);
+
+  // Save new history under grantEpoch 2, then bump registrationEpoch 1 -> 2 -> old reg epoch wiped.
+  cache.recordHistory(
+    { ...session, registrationId: "reg_1", registrationEpoch: 1, nodeId: "node_b", botId: "bot_b", botGrantEpoch: 2 },
+    [{ messageId: "m_b2", role: "assistant", text: "new epoch", createdAt: 2000 }],
+    false,
+  );
+  assert.ok(cache.getActiveHistory("node_b", "bot_b", 2));
+  cache.confirmRegistration({ registrationId: "reg_1", epoch: 2 });
+  assert.equal(cache.getSnapshot().bots.length, 0);
+  assert.equal(cache.getActiveHistory("node_b", "bot_b", 2), null);
+
+  // 3) Re-seed and logout -> durably deletes storage key.
+  cache.reconcileDirectory([{ ...botB, grantEpoch: 2 }]);
+  await cache.flush();
+  assert.ok(store.map.has(BOT_CACHE_STORAGE_KEY));
+  await cache.retireLogin();
+  assert.equal(store.map.has(BOT_CACHE_STORAGE_KEY), false);
+  assert.equal(cache.getSnapshot().bots.length, 0);
+});
+
+test("BotCache enforces 96 KiB total record cap and 40-message / 24 KiB per-bot budget", async () => {
+  const store = createMemoryStore();
+  const session = makeSession();
+  const cache = new BotCache(store);
+  await cache.init(session);
+  cache.confirmRegistration({ registrationId: "reg_1", epoch: 1 });
+
+  const bots = Array.from({ length: 8 }, (_, idx) =>
+    makeBotItem({
+      nodeId: `node_${idx}`,
+      bot: { ...makeBotItem().bot, botId: `bot_${idx}`, displayName: `Bot ${idx}` },
+      grantEpoch: 1,
+    }),
+  );
+  cache.reconcileDirectory(bots);
+
+  for (let idx = 0; idx < bots.length; idx++) {
+    const messages = Array.from({ length: 50 }, (_, m) => ({
+      messageId: `m_${idx}_${m}`,
+      role: m % 2 === 0 ? "user" : "assistant",
+      text: `msg-${idx}-${m}-` + "x".repeat(900),
+      createdAt: 1000 + idx * 100 + m,
+    }));
+    cache.recordHistory(
+      {
+        ...session,
+        registrationId: "reg_1",
+        registrationEpoch: 1,
+        nodeId: `node_${idx}`,
+        botId: `bot_${idx}`,
+        botGrantEpoch: 1,
+      },
+      messages,
+      false,
+    );
+  }
+  await cache.flush();
+
+  const serialized = store.map.get(BOT_CACHE_STORAGE_KEY);
+  assert.ok(typeof serialized === "string");
+  assert.ok(
+    Buffer.byteLength(serialized, "utf8") <= BOT_CACHE_LIMITS.maxRecordBytes,
+    `serialized cache ${Buffer.byteLength(serialized, "utf8")} must stay <= ${BOT_CACHE_LIMITS.maxRecordBytes}`,
+  );
+  for (const bot of cache.getSnapshot().bots) {
+    const history = cache.getActiveHistory(bot.nodeId, bot.botId);
+    if (history) {
+      assert.ok(history.messages.length <= BOT_CACHE_LIMITS.maxMessagesPerBot);
+    }
+  }
+});

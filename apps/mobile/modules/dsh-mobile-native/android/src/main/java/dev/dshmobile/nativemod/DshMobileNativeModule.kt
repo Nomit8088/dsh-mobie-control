@@ -59,10 +59,12 @@ class DshMobileNativeModule : Module() {
     }
   }
 
-  // Platform (phase C, items 16-18): an independent, system-CA HTTPS client over the embedded
-  // Tailnet plus the encrypted platform credential store. Configured once at bootstrap from JS.
+  // Platform (phase C, items 16-18): an independent, system-CA HTTPS client + public WSS client
+  // plus the encrypted platform credential store. Configured once at bootstrap from JS.
   private val platformHandlers by lazy {
-    NativePlatformHandlers(appContext.applicationContext, networkWorkers, ::notifications)
+    NativePlatformHandlers(appContext.applicationContext, networkWorkers, ::notifications) { event ->
+      sendEvent("onPublicWssEvent", event)
+    }
   }
   private val deviceFsHandlers by lazy {
     NativeDeviceFsHandlers(
@@ -222,7 +224,7 @@ class DshMobileNativeModule : Module() {
   override fun definition() = ModuleDefinition {
     Name("DshMobileNative")
 
-    Events("onSocketEvent", "onUpdateDownloadEvent", "onNotificationAction", "onSpeechEvent", "onBackgroundState")
+    Events("onSocketEvent", "onPublicWssEvent", "onUpdateDownloadEvent", "onNotificationAction", "onSpeechEvent", "onBackgroundState")
 
     // Synchronous JSI setter retires a queued MAIN effect before it touches the clipboard.
     Function("setPluginCopyOwner") { token: String ->
@@ -413,6 +415,7 @@ class DshMobileNativeModule : Module() {
       tailnet.removeRetirementListener(tailnetRetirement)
       devPreviewProxy.dispose()
       transport.dispose()
+      platformHandlers.dispose()
       networkWorkers.shutdownNow()
       DeviceControlRuntime.release(controlRuntime())
     }
@@ -562,13 +565,14 @@ class DshMobileNativeModule : Module() {
 
     AsyncFunction("openSocket") { url: String, expectedSpkiB64: String, socketId: Int, promise: Promise ->
       val operationIsCurrent = tailnet.operationFence(url)
+      val isBotPath = url.trim().endsWith("/bot/v1")
       networkWorkers.execute {
         try {
-          controlRuntime().setRemoteSocket(socketId)
+          if (!isBotPath) controlRuntime().setRemoteSocket(socketId)
           transport.openSocket(url, expectedSpkiB64, socketId, operationIsCurrent)
           promise.resolve(null)
         } catch (error: Throwable) {
-          controlRuntime().stopRemote(socketId)
+          if (!isBotPath) controlRuntime().stopRemote(socketId)
           promise.rejectNative(error)
         }
       }
@@ -635,6 +639,22 @@ class DshMobileNativeModule : Module() {
 
     AsyncFunction("platformRequest") { path: String, method: String, body: String?, credentialToken: String?, headers: Map<String, String>?, options: Map<String, Any?>, promise: Promise ->
       platformHandlers.request(path, method, body, credentialToken, headers, options, promise)
+    }
+
+    AsyncFunction("publicWssOpen") { url: String, socketId: Int, generation: Map<String, Any?>, headers: Map<String, String>?, promise: Promise ->
+      platformHandlers.publicWssOpen(url, socketId, generation, headers, promise)
+    }
+
+    AsyncFunction("publicWssSend") { socketId: Int, text: String, promise: Promise ->
+      platformHandlers.publicWssSend(socketId, text, promise)
+    }
+
+    AsyncFunction("publicWssClose") { socketId: Int, code: Int, reason: String, promise: Promise ->
+      platformHandlers.publicWssClose(socketId, code, reason, promise)
+    }
+
+    AsyncFunction("publicWssCloseAll") { promise: Promise ->
+      platformHandlers.publicWssCloseAll(promise)
     }
 
     AsyncFunction("platformSecureGet") { key: String, promise: Promise ->
@@ -1217,6 +1237,11 @@ internal fun Promise.rejectNative(error: Throwable) {
       error.cause
     )
     is PlatformApiException -> reject(
+      error.code,
+      error.message,
+      error.cause
+    )
+    is PublicWssException -> reject(
       error.code,
       error.message,
       error.cause

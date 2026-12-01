@@ -1,0 +1,1572 @@
+/**
+ * Pure-TS state store for independent remote Bots (`/bot/v1`, M4).
+ *
+ * Zero React Native imports so `node --test` drives the complete lifecycle directly:
+ *  - Bot directory refresh (`GET /api/v1/app/bots`) with old-Gateway `404` & `503 keyset` graceful degradation;
+ *  - On-demand `/bot/v1` session connection, 4-step Ed25519 handshake, `bot/history` load, and heartbeat;
+ *  - Reconnection with `bot/turn/subscribe({ afterSeq })` and gap/snapshot reconciliation;
+ *  - Streaming delta + tool progress projection, explicit cancellation, and strict NO auto-replay on `unknown` turns;
+ *  - Confirmation cards (6-tuple binding, single-submit guard, `bot/confirm/closed` synchronization);
+ *  - Whitelist model switching (`bot/model/set`), personal schedules CRUD (`bot/schedule/*`);
+ *  - Chunked attachment upload (`bot/attachment/*`) and verified chunked deliverable reads (`bot/deliverable/read`);
+ *  - Offline read-only fallback via Keystore-encrypted `BotCache`;
+ *  - Immediate disconnect + cache retirement on `bot/access/revoked`, logout, account switch, or registrationEpoch bump.
+ */
+import { sha256 } from "@noble/hashes/sha2.js";
+import { bytesToHex } from "@noble/hashes/utils.js";
+import {
+  BOT_ALLOWED_ATTACHMENT_MIME_TYPES,
+  BOT_DEFAULT_LIMITS,
+  BotError,
+  base64Decode,
+  b64urlEncode,
+  type AppBotDirectoryItem,
+  type BotAccessRevokedReason,
+  type BotAttachmentRef,
+  type BotConfirmDecision,
+  type BotContextV1,
+  type BotDeliverableChunk,
+  type BotDeliverableSummary,
+  type BotHistoryItem,
+  type BotHistoryPage,
+  type BotPendingConfirmation,
+  type BotPushFrame,
+  type BotSchedule,
+  type BotScheduleCreateArgs,
+  type BotScheduleUpdateArgs,
+  type BotSha256Hex,
+  type BotVerify,
+} from "@dsh-mobile/protocol";
+import type {
+  AppBotsDirectoryResult,
+  PlatformAccountClient,
+  PlatformAccountFailure,
+} from "../agent/platform-account.ts";
+import { encodeBase64 } from "../preview/model.ts";
+import type { DeviceCrypto } from "../contracts/crypto.ts";
+import type { PlatformSessionRecord } from "../contracts/platform-session.ts";
+import type { PinnedTransport, PublicWssTransport } from "../contracts/transport.ts";
+import { connectBotSession, type BotConnectionHandle } from "../transport/bot-connection.ts";
+import { BotCache, type BotCacheRegistration, type BotCacheScopeTuple, type CachedBotSummary } from "./bot-cache.ts";
+
+export type BotDirectoryStatus =
+  | "idle"
+  | "loading"
+  | "ready"
+  | "unsupported"
+  | "keyset-upgrade-required"
+  | "error";
+
+export type BotConnectionState =
+  | "idle"
+  | "connecting"
+  | "connected"
+  | "reconnecting"
+  | "offline"
+  | "revoked"
+  | "error";
+
+export interface BotToolActivity {
+  readonly toolCallId: string;
+  readonly toolName: string;
+  readonly phase: "started" | "progress" | "completed" | "failed" | "awaiting_confirmation";
+  readonly summary?: string;
+  readonly deliverableIds?: readonly string[];
+  readonly at: number;
+}
+
+export interface BotChatMessage {
+  readonly messageId: string;
+  readonly role: "user" | "assistant";
+  readonly text: string;
+  readonly createdAt: number;
+  readonly truncated?: true;
+  readonly deliverables?: readonly BotDeliverableSummary[];
+}
+
+export interface BotStreamingTurn {
+  readonly turnId: string;
+  readonly requestId: string;
+  readonly threadId: string;
+  readonly model: string;
+  readonly startedAt: number;
+  readonly lastSeq: number;
+  readonly text: string;
+  readonly reasoning: string;
+  readonly tools: readonly BotToolActivity[];
+}
+
+export interface BotInFlightTurnRequest {
+  readonly requestId: string;
+  readonly text: string;
+  readonly outcome: "sending" | "dispatched" | "unknown";
+  readonly turnId?: string;
+  readonly message?: string;
+}
+
+export interface BotConfirmationEntry {
+  readonly confirmation: BotPendingConfirmation;
+  readonly submitting: boolean;
+  readonly error?: string;
+}
+
+export interface BotLoadedDeliverable {
+  readonly deliverableId: string;
+  readonly fileName: string;
+  readonly mimeType: string;
+  readonly bytes: Uint8Array;
+  readonly byteLength: number;
+  readonly sha256: string;
+}
+
+export interface ActiveBotSessionSnapshot {
+  readonly nodeId: string;
+  readonly botId: string;
+  readonly displayName: string;
+  readonly nodeDisplayName: string;
+  readonly description: string;
+  readonly connectionState: BotConnectionState;
+  readonly offlineReadOnly: boolean;
+  readonly offlineSavedAt: number | null;
+  readonly context: BotContextV1 | null;
+  readonly messages: readonly BotChatMessage[];
+  readonly historyCursor: string | null;
+  readonly hasMoreHistory: boolean;
+  readonly loadingHistory: boolean;
+  readonly streaming: BotStreamingTurn | null;
+  readonly inFlightRequest: BotInFlightTurnRequest | null;
+  readonly pendingConfirmations: readonly BotConfirmationEntry[];
+  readonly selectedModel: string | null;
+  readonly modelCatalog: readonly string[];
+  readonly savingModel: boolean;
+  readonly schedules: readonly BotSchedule[];
+  readonly schedulesLoading: boolean;
+  readonly schedulesError: string | null;
+  readonly deliverables: readonly BotDeliverableSummary[];
+  readonly revokedReason: BotAccessRevokedReason | null;
+  readonly lastError: string | null;
+}
+
+export interface BotStoreSnapshot {
+  readonly directoryStatus: BotDirectoryStatus;
+  readonly bots: readonly AppBotDirectoryItem[];
+  readonly cachedBots: readonly CachedBotSummary[];
+  readonly directoryError: PlatformAccountFailure | null;
+  readonly refreshingDirectory: boolean;
+  readonly checkedAt: number | null;
+  readonly active: ActiveBotSessionSnapshot | null;
+}
+
+export interface BotStoreOptions {
+  readonly account: Pick<
+    PlatformAccountClient,
+    | "getAuthorizedSession"
+    | "listBots"
+    | "connectBot"
+    | "ensureBusinessTime"
+    | "sampleTrustedTime"
+    | "currentGeneration"
+  >;
+  readonly crypto: DeviceCrypto;
+  readonly publicTransport: PublicWssTransport;
+  readonly pinnedTransport?: Pick<PinnedTransport, "openSocket">;
+  readonly cache: BotCache;
+  readonly sha256Hex?: BotSha256Hex;
+  readonly verify?: BotVerify;
+  readonly now?: () => number;
+  readonly heartbeatIntervalMs?: number;
+  readonly onBotRevoked?: (event: { nodeId: string; botId: string; reason: BotAccessRevokedReason }) => void;
+  readonly onConfirmClosed?: (event: { nodeId: string; botId: string; confirmId: string }) => void;
+}
+
+function defaultSha256Hex(bytes: Uint8Array): string {
+  return bytesToHex(sha256(bytes));
+}
+
+function sameSession(a: PlatformSessionRecord | null, b: PlatformSessionRecord | null): boolean {
+  return (
+    a === b ||
+    (a !== null &&
+      b !== null &&
+      a.loginSessionId === b.loginSessionId &&
+      a.accountId === b.accountId &&
+      a.deviceId === b.deviceId &&
+      a.deviceKeyFingerprint === b.deviceKeyFingerprint &&
+      a.platformOrigin === b.platformOrigin &&
+      a.platformId === b.platformId)
+  );
+}
+
+function mergeHistoryItems(
+  existing: readonly BotChatMessage[],
+  incoming: readonly BotHistoryItem[],
+  mode: "replace" | "prepend",
+): BotChatMessage[] {
+  const mapped: BotChatMessage[] = [];
+  for (const item of incoming) {
+    if (item.role !== "user" && item.role !== "assistant") continue;
+    mapped.push({
+      messageId: item.messageId,
+      role: item.role,
+      text: item.text,
+      createdAt: item.createdAt,
+    });
+  }
+  if (mode === "replace") {
+    // Preserve deliverables attached to known messageIds in memory.
+    const deliverablesById = new Map(existing.filter(m => m.deliverables?.length).map(m => [m.messageId, m.deliverables!] as const));
+    return mapped.map(m => {
+      const deliv = deliverablesById.get(m.messageId);
+      return deliv ? { ...m, deliverables: deliv } : m;
+    });
+  }
+  const seen = new Set(existing.map(m => m.messageId));
+  const older = mapped.filter(m => !seen.has(m.messageId));
+  return [...older, ...existing];
+}
+
+function toHistoryItemsForCache(messages: readonly BotChatMessage[]): BotHistoryItem[] {
+  return messages.map(m => ({
+    messageId: m.messageId,
+    role: m.role,
+    text: m.text,
+    createdAt: m.createdAt,
+  }));
+}
+
+export class BotStore {
+  private readonly options: BotStoreOptions;
+  private readonly sha256Hex: BotSha256Hex;
+  private readonly now: () => number;
+  private readonly listeners = new Set<() => void>();
+
+  private owner: PlatformSessionRecord | null = null;
+  private registration: BotCacheRegistration | null = null;
+  private foreground = false;
+  private sessionGeneration = 0;
+
+  private directoryAbort: AbortController | null = null;
+  private connectAbort: AbortController | null = null;
+  private connection: BotConnectionHandle | null = null;
+  private lastTrackedTurn: { turnId: string; lastSeq: number } | null = null;
+  private readonly deliverableCache = new Map<string, BotLoadedDeliverable>();
+
+  private snapshot: BotStoreSnapshot;
+
+  constructor(options: BotStoreOptions) {
+    this.options = options;
+    this.sha256Hex = options.sha256Hex ?? defaultSha256Hex;
+    this.now = options.now ?? Date.now;
+    this.snapshot = {
+      directoryStatus: "idle",
+      bots: [],
+      cachedBots: options.cache.getSnapshot().bots,
+      directoryError: null,
+      refreshingDirectory: false,
+      checkedAt: null,
+      active: null,
+    };
+    options.cache.subscribe(() => {
+      const cachedBots = options.cache.getSnapshot().bots;
+      if (cachedBots !== this.snapshot.cachedBots) {
+        this.publish({ ...this.snapshot, cachedBots });
+      }
+    });
+  }
+
+  readonly getSnapshot = (): BotStoreSnapshot => this.snapshot;
+
+  readonly subscribe = (listener: () => void): (() => void) => {
+    this.listeners.add(listener);
+    return () => { this.listeners.delete(listener); };
+  };
+
+  private publish(next: BotStoreSnapshot): void {
+    this.snapshot = next;
+    for (const listener of this.listeners) {
+      try { listener(); } catch { /* UI observer */ }
+    }
+  }
+
+  private updateActive(updater: (active: ActiveBotSessionSnapshot) => ActiveBotSessionSnapshot): void {
+    const active = this.snapshot.active;
+    if (!active) return;
+    const next = updater(active);
+    if (next !== active) {
+      this.publish({ ...this.snapshot, active: next });
+    }
+  }
+
+  /** Sync with the active platform login session (called on boot and login/logout/switch). */
+  syncSession(): void {
+    const session = this.options.account.getAuthorizedSession();
+    if (sameSession(this.owner, session)) return;
+    this.invalidate();
+    this.owner = session;
+    this.options.cache.setSession(session);
+    if (this.foreground && session) {
+      void this.refreshDirectory();
+    }
+  }
+
+  setForeground(foreground: boolean): void {
+    if (this.foreground === foreground) return;
+    this.foreground = foreground;
+    if (foreground) {
+      this.syncSession();
+      if (this.owner) {
+        void this.refreshDirectory();
+        const active = this.snapshot.active;
+        if (active && (active.connectionState === "offline" || active.connectionState === "error") && this.registration) {
+          void this.reconnectActive();
+        }
+      }
+    } else {
+      this.directoryAbort?.abort();
+      this.directoryAbort = null;
+    }
+  }
+
+  confirmRegistration(registration: BotCacheRegistration | null): void {
+    const changed =
+      this.registration?.registrationId !== registration?.registrationId ||
+      this.registration?.epoch !== registration?.epoch;
+    this.registration = registration;
+    this.options.cache.confirmRegistration(registration);
+    if (changed) {
+      // Registration revoked or epoch bumped: tear down any active connection immediately.
+      if (this.connection || this.connectAbort) {
+        this.teardownConnection("registration-changed");
+        if (this.snapshot.active) {
+          this.updateActive(a => ({
+            ...a,
+            connectionState: registration ? "offline" : "revoked",
+            offlineReadOnly: registration !== null,
+            lastError: registration ? "手机登记已更新，请重新连接" : "手机登记已失效",
+          }));
+        }
+      }
+      if (registration && this.snapshot.bots.length > 0) {
+        this.options.cache.reconcileDirectory(this.snapshot.bots);
+      }
+      if (registration && this.snapshot.active && this.foreground && this.snapshot.active.connectionState === "offline") {
+        void this.reconnectActive();
+      }
+    }
+  }
+
+  /** Synchronous fence on logout, account switch, or session expiration. */
+  invalidate(): void {
+    this.sessionGeneration++;
+    this.owner = null;
+    this.registration = null;
+    this.directoryAbort?.abort();
+    this.directoryAbort = null;
+    this.teardownConnection("session-invalidated");
+    this.options.publicTransport.closeAll?.();
+    this.options.cache.setSession(null);
+    this.publish({
+      directoryStatus: "idle",
+      bots: [],
+      cachedBots: [],
+      directoryError: null,
+      refreshingDirectory: false,
+      checkedAt: null,
+      active: null,
+    });
+  }
+
+  async retireLogin(): Promise<void> {
+    this.invalidate();
+    await this.options.cache.retireLogin();
+  }
+
+  async refreshDirectory(): Promise<void> {
+    this.syncSession();
+    const session = this.owner;
+    if (!session) return;
+    const gen = this.sessionGeneration;
+    this.directoryAbort?.abort();
+    const controller = new AbortController();
+    this.directoryAbort = controller;
+    this.publish({
+      ...this.snapshot,
+      refreshingDirectory: true,
+      directoryStatus: this.snapshot.directoryStatus === "idle" ? "loading" : this.snapshot.directoryStatus,
+      directoryError: null,
+    });
+
+    const result = await this.options.account
+      .listBots({ signal: controller.signal })
+      .catch(() => ({ ok: false, error: "network", recoverable: true } as const));
+
+    if (controller.signal.aborted || gen !== this.sessionGeneration || !sameSession(this.owner, this.options.account.getAuthorizedSession())) {
+      return;
+    }
+    if (this.directoryAbort === controller) this.directoryAbort = null;
+
+    if (!result.ok) {
+      this.publish({
+        ...this.snapshot,
+        directoryStatus: this.snapshot.bots.length > 0 ? "ready" : "error",
+        directoryError: result,
+        refreshingDirectory: false,
+      });
+      return;
+    }
+
+    const payload: AppBotsDirectoryResult = result.value;
+    if (!payload.supported) {
+      this.publish({
+        ...this.snapshot,
+        directoryStatus: payload.reason === "keyset-upgrade-required" ? "keyset-upgrade-required" : "unsupported",
+        bots: [],
+        directoryError: null,
+        refreshingDirectory: false,
+        checkedAt: this.now(),
+      });
+      return;
+    }
+
+    const bots = payload.bots;
+    if (this.registration) {
+      this.options.cache.reconcileDirectory(bots);
+    }
+
+    // Check if the currently open Bot was removed from the directory or had its grantEpoch changed.
+    const active = this.snapshot.active;
+    let nextActive = active;
+    if (active) {
+      const match = bots.find(b => b.nodeId === active.nodeId && b.bot.botId === active.botId);
+      const currentGrantEpoch = active.context?.authEpoch.botGrant;
+      if (!match || (currentGrantEpoch !== undefined && match.grantEpoch !== currentGrantEpoch)) {
+        this.teardownConnection("grant-changed");
+        this.options.cache.retireBot(active.nodeId, active.botId);
+        nextActive = {
+          ...active,
+          connectionState: "revoked",
+          offlineReadOnly: false,
+          streaming: null,
+          pendingConfirmations: [],
+          revokedReason: "grant_revoked",
+          lastError: "该 Bot 的授权已撤销或变更，本地缓存已清理",
+        };
+      } else {
+        nextActive = {
+          ...active,
+          displayName: match.bot.displayName,
+          nodeDisplayName: match.nodeDisplayName,
+          description: match.bot.description,
+        };
+      }
+    }
+
+    this.publish({
+      ...this.snapshot,
+      directoryStatus: "ready",
+      bots,
+      cachedBots: this.options.cache.getSnapshot().bots,
+      directoryError: null,
+      refreshingDirectory: false,
+      checkedAt: this.now(),
+      active: nextActive,
+    });
+  }
+
+  /** Open a Bot session: hydrates encrypted offline cache immediately, then connects `/bot/v1`. */
+  async openBot(nodeId: string, botId: string): Promise<void> {
+    this.syncSession();
+    const session = this.owner;
+    if (!session) return;
+
+    // Tear down any previous bot connection
+    if (this.snapshot.active && (this.snapshot.active.nodeId !== nodeId || this.snapshot.active.botId !== botId)) {
+      this.teardownConnection("switch-bot");
+    } else if (this.connection?.isOpen() && this.snapshot.active?.nodeId === nodeId && this.snapshot.active?.botId === botId) {
+      return;
+    }
+
+    const dirEntry = this.snapshot.bots.find(b => b.nodeId === nodeId && b.bot.botId === botId);
+    const cachedEntry = this.snapshot.cachedBots.find(b => b.nodeId === nodeId && b.botId === botId);
+    const cachedHistory = this.options.cache.getActiveHistory(nodeId, botId, dirEntry?.grantEpoch);
+
+    const initialMessages: BotChatMessage[] = cachedHistory
+      ? cachedHistory.messages.map(m => ({
+          messageId: m.messageId,
+          role: m.role,
+          text: m.text,
+          createdAt: m.createdAt,
+          ...(m.truncated ? { truncated: true } : {}),
+        }))
+      : [];
+
+    this.lastTrackedTurn = null;
+    this.deliverableCache.clear();
+
+    const activeSnapshot: ActiveBotSessionSnapshot = {
+      nodeId,
+      botId,
+      displayName: dirEntry?.bot.displayName ?? cachedEntry?.displayName ?? botId,
+      nodeDisplayName: dirEntry?.nodeDisplayName ?? cachedEntry?.nodeDisplayName ?? nodeId,
+      description: dirEntry?.bot.description ?? cachedEntry?.description ?? "",
+      connectionState: "connecting",
+      offlineReadOnly: initialMessages.length > 0,
+      offlineSavedAt: cachedHistory?.savedAt ?? null,
+      context: null,
+      messages: initialMessages,
+      historyCursor: null,
+      hasMoreHistory: cachedHistory?.partial ?? false,
+      loadingHistory: false,
+      streaming: null,
+      inFlightRequest: null,
+      pendingConfirmations: [],
+      selectedModel: null,
+      modelCatalog: dirEntry?.bot.allowedModels ? [...dirEntry.bot.allowedModels] : cachedEntry?.allowedModels ? [...cachedEntry.allowedModels] : [],
+      savingModel: false,
+      schedules: [],
+      schedulesLoading: false,
+      schedulesError: null,
+      deliverables: [],
+      revokedReason: null,
+      lastError: null,
+    };
+    this.publish({ ...this.snapshot, active: activeSnapshot });
+
+    await this.dialActiveBot(false);
+  }
+
+  async reconnectActive(): Promise<void> {
+    if (!this.snapshot.active) return;
+    await this.dialActiveBot(true);
+  }
+
+  closeBot(): void {
+    this.teardownConnection("user-closed");
+    this.lastTrackedTurn = null;
+    if (this.snapshot.active !== null) {
+      this.publish({ ...this.snapshot, active: null });
+    }
+  }
+
+  private async dialActiveBot(isReconnect: boolean): Promise<void> {
+    const active = this.snapshot.active;
+    const session = this.owner;
+    if (!active || !session) return;
+
+    const registration = this.registration;
+    if (!registration) {
+      this.updateActive(a => ({
+        ...a,
+        connectionState: "offline",
+        offlineReadOnly: true,
+        lastError: "手机登记尚未确认，当前为离线只读视图",
+      }));
+      return;
+    }
+
+    const gen = this.sessionGeneration;
+    this.teardownConnection("redial");
+    const controller = new AbortController();
+    this.connectAbort = controller;
+    const { nodeId, botId } = active;
+
+    this.updateActive(a => ({
+      ...a,
+      connectionState: isReconnect ? "reconnecting" : "connecting",
+      lastError: null,
+      revokedReason: null,
+    }));
+
+    const isStillTarget = () =>
+      !controller.signal.aborted &&
+      gen === this.sessionGeneration &&
+      sameSession(this.owner, this.options.account.getAuthorizedSession()) &&
+      this.snapshot.active?.nodeId === nodeId &&
+      this.snapshot.active?.botId === botId;
+
+    // 1. Ensure trusted time anchor so `verifyBotNodeProof` verifies against verified authority time.
+    const timeRes = await this.options.account.ensureBusinessTime({ signal: controller.signal });
+    if (!isStillTarget()) return;
+    if (!timeRes.ok) {
+      this.fallbackToOffline(timeRes.code ?? timeRes.error, false);
+      return;
+    }
+
+    // 2. Request `BotBinding + BotLease` via POST /api/v1/bot-connect.
+    const connectRes = await this.options.account.connectBot({
+      nodeId,
+      botId,
+      registrationId: registration.registrationId,
+      signal: controller.signal,
+    });
+    if (!isStillTarget()) return;
+    if (!connectRes.ok) {
+      const revoked =
+        connectRes.status === 403 ||
+        connectRes.code === "permission/denied" ||
+        connectRes.code === "device/not-approved";
+      if (revoked) {
+        this.options.cache.retireBot(nodeId, botId);
+        this.updateActive(a => ({
+          ...a,
+          connectionState: "revoked",
+          offlineReadOnly: false,
+          messages: [],
+          pendingConfirmations: [],
+          revokedReason: "grant_revoked",
+          lastError: connectRes.code === "device/not-approved" ? "手机登记已失效" : "该 Bot 授权已被撤销",
+        }));
+      } else {
+        this.fallbackToOffline(
+          connectRes.code === "bot/keyset-upgrade-required"
+            ? "平台 Bot 密钥尚未升级，请联系管理员"
+            : connectRes.code ?? connectRes.error,
+          false,
+        );
+      }
+      return;
+    }
+
+    const { binding, lease } = connectRes.value;
+    const platformGeneration = this.options.account.currentGeneration();
+
+    // 3. Establish `/bot/v1` connection with full 4-step mutual Ed25519 handshake.
+    try {
+      const conn = await connectBotSession({
+        binding,
+        lease,
+        publicTransport: this.options.publicTransport,
+        pinnedTransport: this.options.pinnedTransport,
+        crypto: this.options.crypto,
+        generation: platformGeneration,
+        isCurrent: isStillTarget,
+        time: () => this.options.account.sampleTrustedTime(),
+        sha256Hex: this.sha256Hex,
+        verify: this.options.verify,
+        signal: controller.signal,
+        heartbeatIntervalMs: this.options.heartbeatIntervalMs,
+        onPush: frame => this.handlePushFrame(nodeId, botId, gen, frame),
+        onRevoked: frame => this.handleRevoked(nodeId, botId, gen, frame.reason),
+        onClosed: info => this.handleSocketClosed(nodeId, botId, gen, conn, info),
+      });
+
+      if (!isStillTarget()) {
+        conn.close(1000, "superseded");
+        return;
+      }
+
+      this.connection = conn;
+      this.connectAbort = null;
+      const ctx = conn.context;
+      const dirEntry = this.snapshot.bots.find(b => b.nodeId === nodeId && b.bot.botId === botId);
+
+      // Update active state to connected with negotiated context.
+      this.updateActive(a => ({
+        ...a,
+        connectionState: "connected",
+        offlineReadOnly: false,
+        offlineSavedAt: null,
+        context: ctx,
+        selectedModel: ctx.selectedModel,
+        modelCatalog: [...ctx.modelCatalog],
+        pendingConfirmations: ctx.pendingConfirmations.map(c => ({ confirmation: c, submitting: false })),
+        lastError: null,
+        revokedReason: null,
+      }));
+
+      // 4. Hydrate history & subscribe to active turn (with `afterSeq` on reconnect!).
+      await this.hydrateAfterConnect(conn, dirEntry, isStillTarget);
+    } catch (error) {
+      if (!isStillTarget()) return;
+      const code = error instanceof BotError ? error.code : "transport/internal";
+      if (code === "permission/denied") {
+        this.options.cache.retireBot(nodeId, botId);
+        this.updateActive(a => ({
+          ...a,
+          connectionState: "revoked",
+          offlineReadOnly: false,
+          messages: [],
+          pendingConfirmations: [],
+          revokedReason: "grant_revoked",
+          lastError: "该 Bot 授权已被撤销",
+        }));
+      } else {
+        const message =
+          code === "auth/node-key-mismatch"
+            ? "节点身份公钥校验失败，已拒绝连接"
+            : error instanceof Error
+              ? error.message
+              : "连接 Bot 失败";
+        this.fallbackToOffline(message, code === "auth/node-key-mismatch");
+      }
+    }
+  }
+
+  private async hydrateAfterConnect(
+    conn: BotConnectionHandle,
+    dirEntry: AppBotDirectoryItem | undefined,
+    isStillTarget: () => boolean,
+  ): Promise<void> {
+    const ctx = conn.context;
+    const prevTracked = this.lastTrackedTurn;
+
+    // Fetch latest persisted history
+    try {
+      const historyRaw = (await conn.rpc("bot/history", { threadId: ctx.threadId, limit: 40 })) as BotHistoryPage;
+      if (!isStillTarget() || this.connection !== conn) return;
+      const merged = mergeHistoryItems(this.snapshot.active?.messages ?? [], historyRaw.items, "replace");
+      this.updateActive(a => ({
+        ...a,
+        messages: merged,
+        historyCursor: historyRaw.nextCursor,
+        hasMoreHistory: historyRaw.hasMore,
+      }));
+      this.persistActiveHistory(merged, historyRaw.hasMore, dirEntry);
+    } catch {
+      /* History failure will still allow subscribe/retry. */
+    }
+
+    if (!isStillTarget() || this.connection !== conn) return;
+
+    // Resume in-progress turn or catch up missed events after reconnect (`afterSeq`).
+    const turnIdToSub = ctx.activeTurn?.turnId ?? prevTracked?.turnId;
+    if (turnIdToSub) {
+      const afterSeq = prevTracked && prevTracked.turnId === turnIdToSub ? prevTracked.lastSeq : 0;
+      try {
+        const sub = (await conn.rpc("bot/turn/subscribe", {
+          threadId: ctx.threadId,
+          turnId: turnIdToSub,
+          afterSeq,
+        })) as {
+          active?: boolean;
+          gap?: boolean;
+          lastSeq?: number;
+          activeTurn?: BotContextV1["activeTurn"];
+          pendingConfirmations?: readonly BotPendingConfirmation[];
+        };
+        if (!isStillTarget() || this.connection !== conn) return;
+        if (sub.pendingConfirmations) {
+          this.updateActive(a => ({
+            ...a,
+            pendingConfirmations: sub.pendingConfirmations!.map(c => ({ confirmation: c, submitting: false })),
+          }));
+        }
+        if (sub.gap || !sub.active) {
+          // Reload history snapshot to ensure zero missing turns if buffer wrapped or turn completed while offline.
+          const refreshed = (await conn.rpc("bot/history", { threadId: ctx.threadId, limit: 40 })) as BotHistoryPage;
+          if (!isStillTarget() || this.connection !== conn) return;
+          const merged = mergeHistoryItems(this.snapshot.active?.messages ?? [], refreshed.items, "replace");
+          this.updateActive(a => ({
+            ...a,
+            messages: merged,
+            historyCursor: refreshed.nextCursor,
+            hasMoreHistory: refreshed.hasMore,
+            ...(sub.active ? {} : { streaming: null }),
+          }));
+          this.persistActiveHistory(merged, refreshed.hasMore, dirEntry);
+        }
+      } catch {
+        /* Subscribe failure is non-fatal; history is already synced. */
+      }
+    }
+
+    if (!isStillTarget() || this.connection !== conn) return;
+    // Load schedules best-effort
+    void this.refreshSchedules();
+  }
+
+  private fallbackToOffline(message: string, securityReject: boolean): void {
+    this.updateActive(a => {
+      const hasCached = a.messages.length > 0 && !securityReject;
+      return {
+        ...a,
+        connectionState: securityReject ? "error" : hasCached ? "offline" : "error",
+        offlineReadOnly: hasCached,
+        lastError: message,
+      };
+    });
+  }
+
+  private handleSocketClosed(
+    nodeId: string,
+    botId: string,
+    gen: number,
+    conn: BotConnectionHandle,
+    info: { code: number; reason: string; revoked?: unknown; error?: BotError },
+  ): void {
+    if (this.connection !== conn) return;
+    this.connection = null;
+    if (gen !== this.sessionGeneration) return;
+    const active = this.snapshot.active;
+    if (!active || active.nodeId !== nodeId || active.botId !== botId) return;
+    if (active.connectionState === "revoked") return;
+
+    // RED LINE: if a turn send was dispatched and socket dropped before terminal, mark as `unknown`
+    // and NEVER auto-replay!
+    const nextInFlight: BotInFlightTurnRequest | null =
+      active.inFlightRequest && active.inFlightRequest.outcome !== "unknown"
+        ? {
+            ...active.inFlightRequest,
+            outcome: "unknown",
+            message: "连接中断，上一轮发送结果未知；重连后请先核对历史，不会自动重发",
+          }
+        : active.inFlightRequest;
+
+    this.updateActive(a => ({
+      ...a,
+      connectionState: "offline",
+      offlineReadOnly: a.messages.length > 0,
+      inFlightRequest: nextInFlight,
+      lastError: info.error?.message ?? "与 Bot 节点的连接已断开",
+    }));
+  }
+
+  private handleRevoked(nodeId: string, botId: string, gen: number, reason: BotAccessRevokedReason): void {
+    if (gen !== this.sessionGeneration) return;
+    this.options.cache.retireBot(nodeId, botId);
+    this.deliverableCache.clear();
+    this.lastTrackedTurn = null;
+    const remainingBots = this.snapshot.bots.filter(b => !(b.nodeId === nodeId && b.bot.botId === botId));
+    const active = this.snapshot.active;
+    const nextActive =
+      active && active.nodeId === nodeId && active.botId === botId
+        ? {
+            ...active,
+            connectionState: "revoked" as const,
+            offlineReadOnly: false,
+            messages: [],
+            streaming: null,
+            inFlightRequest: null,
+            pendingConfirmations: [],
+            deliverables: [],
+            revokedReason: reason,
+            lastError: `Bot 访问权限已撤销（${reason}），本地加密缓存已清理`,
+          }
+        : active;
+    this.publish({
+      ...this.snapshot,
+      bots: remainingBots,
+      cachedBots: this.options.cache.getSnapshot().bots,
+      active: nextActive,
+    });
+    try {
+      this.options.onBotRevoked?.({ nodeId, botId, reason });
+    } catch { /* observer */ }
+  }
+
+  private handlePushFrame(nodeId: string, botId: string, gen: number, frame: BotPushFrame): void {
+    if (gen !== this.sessionGeneration) return;
+    const active = this.snapshot.active;
+    if (!active || active.nodeId !== nodeId || active.botId !== botId) return;
+
+    switch (frame.t) {
+      case "bot/turn/started": {
+        this.lastTrackedTurn = { turnId: frame.turnId, lastSeq: frame.seq };
+        this.updateActive(a => {
+          const sameTurn = a.streaming?.turnId === frame.turnId;
+          return {
+            ...a,
+            streaming: {
+              turnId: frame.turnId,
+              requestId: frame.requestId,
+              threadId: frame.threadId,
+              model: frame.model,
+              startedAt: frame.startedAt,
+              lastSeq: Math.max(sameTurn ? a.streaming!.lastSeq : 0, frame.seq),
+              text: sameTurn ? a.streaming!.text : "",
+              reasoning: sameTurn ? a.streaming!.reasoning : "",
+              tools: sameTurn ? a.streaming!.tools : [],
+            },
+            inFlightRequest:
+              a.inFlightRequest && a.inFlightRequest.requestId === frame.requestId
+                ? { ...a.inFlightRequest, outcome: "dispatched", turnId: frame.turnId }
+                : a.inFlightRequest,
+          };
+        });
+        return;
+      }
+
+      case "bot/turn/delta": {
+        this.updateActive(a => {
+          const current = a.streaming;
+          if (current && current.turnId === frame.turnId && frame.seq <= current.lastSeq) return a;
+          this.lastTrackedTurn = { turnId: frame.turnId, lastSeq: frame.seq };
+          const base: BotStreamingTurn =
+            current && current.turnId === frame.turnId
+              ? current
+              : {
+                  turnId: frame.turnId,
+                  requestId: a.inFlightRequest?.requestId ?? frame.turnId,
+                  threadId: frame.threadId,
+                  model: a.selectedModel ?? a.modelCatalog[0] ?? "",
+                  startedAt: frame.at,
+                  lastSeq: 0,
+                  text: "",
+                  reasoning: "",
+                  tools: [],
+                };
+          return {
+            ...a,
+            streaming: {
+              ...base,
+              lastSeq: frame.seq,
+              text: frame.kind === "text" ? base.text + frame.delta : base.text,
+              reasoning: frame.kind === "reasoning" ? base.reasoning + frame.delta : base.reasoning,
+            },
+          };
+        });
+        return;
+      }
+
+      case "bot/tool/progress": {
+        this.updateActive(a => {
+          const current = a.streaming;
+          if (current && current.turnId === frame.turnId && frame.seq <= current.lastSeq) return a;
+          this.lastTrackedTurn = { turnId: frame.turnId, lastSeq: frame.seq };
+          const base: BotStreamingTurn =
+            current && current.turnId === frame.turnId
+              ? current
+              : {
+                  turnId: frame.turnId,
+                  requestId: a.inFlightRequest?.requestId ?? frame.turnId,
+                  threadId: frame.threadId,
+                  model: a.selectedModel ?? "",
+                  startedAt: frame.at,
+                  lastSeq: 0,
+                  text: "",
+                  reasoning: "",
+                  tools: [],
+                };
+          const activity: BotToolActivity = {
+            toolCallId: frame.toolCallId,
+            toolName: frame.toolName,
+            phase: frame.phase,
+            ...(frame.summary !== undefined ? { summary: frame.summary } : {}),
+            ...(frame.deliverableIds !== undefined ? { deliverableIds: frame.deliverableIds } : {}),
+            at: frame.at,
+          };
+          const idx = base.tools.findIndex(t => t.toolCallId === frame.toolCallId);
+          const tools = idx >= 0
+            ? base.tools.map((t, i) => (i === idx ? activity : t))
+            : [...base.tools, activity];
+          return {
+            ...a,
+            streaming: { ...base, lastSeq: frame.seq, tools },
+          };
+        });
+        return;
+      }
+
+      case "bot/confirm/request": {
+        this.lastTrackedTurn = { turnId: frame.turnId, lastSeq: Math.max(this.lastTrackedTurn?.lastSeq ?? 0, frame.seq) };
+        this.updateActive(a => {
+          if (a.pendingConfirmations.some(c => c.confirmation.confirmId === frame.confirmation.confirmId)) {
+            return a;
+          }
+          return {
+            ...a,
+            pendingConfirmations: [
+              ...a.pendingConfirmations,
+              { confirmation: frame.confirmation, submitting: false },
+            ],
+          };
+        });
+        return;
+      }
+
+      case "bot/confirm/closed": {
+        if (frame.seq !== undefined) {
+          this.lastTrackedTurn = { turnId: frame.turnId, lastSeq: Math.max(this.lastTrackedTurn?.lastSeq ?? 0, frame.seq) };
+        }
+        this.updateActive(a => ({
+          ...a,
+          pendingConfirmations: a.pendingConfirmations.filter(c => c.confirmation.confirmId !== frame.confirmId),
+        }));
+        try {
+          this.options.onConfirmClosed?.({ nodeId, botId, confirmId: frame.confirmId });
+        } catch { /* observer */ }
+        return;
+      }
+
+      case "bot/turn/terminal": {
+        this.lastTrackedTurn = { turnId: frame.turnId, lastSeq: frame.seq };
+        let nextMessagesForCache: BotChatMessage[] | null = null;
+        this.updateActive(a => {
+          const finalText = frame.text ?? (a.streaming?.turnId === frame.turnId ? a.streaming.text : "");
+          const messages = [...a.messages];
+          if (finalText.trim().length > 0 || (frame.deliverables && frame.deliverables.length > 0)) {
+            const assistantMsgId = `turn:${frame.turnId}`;
+            const assistantMsg: BotChatMessage = {
+              messageId: assistantMsgId,
+              role: "assistant",
+              text: finalText,
+              createdAt: frame.finishedAt,
+              ...(frame.deliverables && frame.deliverables.length > 0 ? { deliverables: frame.deliverables } : {}),
+            };
+            const existingIdx = messages.findIndex(m => m.messageId === assistantMsgId);
+            if (existingIdx >= 0) messages[existingIdx] = assistantMsg;
+            else messages.push(assistantMsg);
+          }
+          const knownDeliverableIds = new Set(a.deliverables.map(d => d.deliverableId));
+          const mergedDeliverables = [
+            ...a.deliverables,
+            ...(frame.deliverables ?? []).filter(d => !knownDeliverableIds.has(d.deliverableId)),
+          ];
+          nextMessagesForCache = messages;
+
+          const nextInFlight: BotInFlightTurnRequest | null =
+            frame.status === "unknown"
+              ? {
+                  requestId: frame.requestId,
+                  text: a.inFlightRequest?.text ?? "",
+                  outcome: "unknown",
+                  turnId: frame.turnId,
+                  message: "回合结果未知，请先刷新核对历史记录，不会自动重发",
+                }
+              : a.inFlightRequest?.requestId === frame.requestId
+                ? null
+                : a.inFlightRequest;
+
+          return {
+            ...a,
+            messages,
+            streaming: a.streaming?.turnId === frame.turnId ? null : a.streaming,
+            inFlightRequest: nextInFlight,
+            pendingConfirmations: a.pendingConfirmations.filter(c => c.confirmation.turnId !== frame.turnId),
+            deliverables: mergedDeliverables,
+            lastError:
+              frame.status === "failed"
+                ? frame.error?.message ?? "回合执行失败"
+                : frame.status === "unknown"
+                  ? "回合执行结果未知，请先核对历史"
+                  : a.lastError,
+          };
+        });
+        if (nextMessagesForCache) {
+          const dirEntry = this.snapshot.bots.find(b => b.nodeId === nodeId && b.bot.botId === botId);
+          this.persistActiveHistory(nextMessagesForCache, this.snapshot.active?.hasMoreHistory ?? false, dirEntry);
+        }
+        return;
+      }
+
+      case "bot/access/revoked":
+        return; // Handled in onRevoked
+    }
+  }
+
+  /** Send a turn message. Never auto-replays a previous `unknown` turn. */
+  async sendMessage(
+    text: string,
+    options: { attachments?: readonly BotAttachmentRef[]; modelOverride?: string } = {},
+  ): Promise<{ ok: true; turnId?: string; status: string } | { ok: false; code: string; message: string }> {
+    const active = this.snapshot.active;
+    const conn = this.connection;
+    if (!active || !conn || !conn.isOpen()) {
+      return { ok: false, code: "transport/internal", message: "当前未连接到 Bot 节点" };
+    }
+    if (active.inFlightRequest?.outcome === "unknown") {
+      return {
+        ok: false,
+        code: "turn/result-unknown",
+        message: "上一轮发送结果未知，请先核对历史后再发起新消息",
+      };
+    }
+    if (active.streaming !== null) {
+      return { ok: false, code: "turn/busy", message: "当前已有回合正在执行" };
+    }
+    const trimmed = text.trim();
+    const attachments = options.attachments ?? [];
+    if (!trimmed && attachments.length === 0) {
+      return { ok: false, code: "protocol/args-invalid", message: "请输入内容或添加附件" };
+    }
+
+    const requestId = `req_${b64urlEncode(await this.options.crypto.randomBytes(12))}`;
+    const userMessage: BotChatMessage = {
+      messageId: `local:${requestId}`,
+      role: "user",
+      text: trimmed || `[附件 ${attachments.map(a => a.fileName).join("、")}]`,
+      createdAt: this.now(),
+    };
+
+    this.updateActive(a => ({
+      ...a,
+      messages: [...a.messages, userMessage],
+      inFlightRequest: { requestId, text: trimmed, outcome: "sending" },
+      lastError: null,
+    }));
+
+    try {
+      const res = (await conn.rpc("bot/turn/send", {
+        requestId,
+        text: trimmed,
+        threadId: conn.context.threadId,
+        ...(attachments.length > 0 ? { attachments } : {}),
+        ...(options.modelOverride ? { modelOverride: options.modelOverride } : {}),
+      })) as { turnId?: string; status?: string };
+
+      if (this.connection !== conn) {
+        return { ok: false, code: "transport/internal", message: "连接已变更" };
+      }
+
+      const status = res?.status ?? "started";
+      if (status === "unknown") {
+        this.updateActive(a => ({
+          ...a,
+          inFlightRequest: {
+            requestId,
+            text: trimmed,
+            outcome: "unknown",
+            ...(res?.turnId ? { turnId: res.turnId } : {}),
+            message: "服务端报告该回合结果未知，请先刷新核对历史",
+          },
+          lastError: "回合结果未知，请先核对历史",
+        }));
+        return { ok: false, code: "turn/result-unknown", message: "回合结果未知，请先核对历史" };
+      }
+
+      this.updateActive(a => ({
+        ...a,
+        inFlightRequest:
+          status === "started" || status === "in_flight"
+            ? { requestId, text: trimmed, outcome: "dispatched", ...(res?.turnId ? { turnId: res.turnId } : {}) }
+            : null,
+      }));
+      return { ok: true, ...(res?.turnId ? { turnId: res.turnId } : {}), status };
+    } catch (error) {
+      const botErr = error instanceof BotError ? error : new BotError("turn/failed", error instanceof Error ? error.message : String(error));
+      const isUnknown =
+        botErr.code === "turn/result-unknown" ||
+        botErr.code === "transport/idle-timeout" ||
+        botErr.code === "transport/internal";
+      this.updateActive(a => ({
+        ...a,
+        inFlightRequest: isUnknown
+          ? {
+              requestId,
+              text: trimmed,
+              outcome: "unknown",
+              message: "发送状态未知，请先刷新核对历史，不会自动重发",
+            }
+          : null,
+        lastError: botErr.message,
+      }));
+      return { ok: false, code: botErr.code, message: botErr.message };
+    }
+  }
+
+  /** Reconcile an `unknown` turn by refreshing history + checking active turn (never replays). */
+  async reconcileUnknownTurn(): Promise<void> {
+    const active = this.snapshot.active;
+    const conn = this.connection;
+    if (!active) return;
+    if (!conn || !conn.isOpen()) {
+      await this.reconnectActive();
+      return;
+    }
+    const dirEntry = this.snapshot.bots.find(b => b.nodeId === active.nodeId && b.bot.botId === active.botId);
+    const history = (await conn.rpc("bot/history", { threadId: conn.context.threadId, limit: 40 })) as BotHistoryPage;
+    if (this.connection !== conn) return;
+    const merged = mergeHistoryItems(this.snapshot.active?.messages ?? [], history.items, "replace");
+    this.updateActive(a => ({
+      ...a,
+      messages: merged,
+      historyCursor: history.nextCursor,
+      hasMoreHistory: history.hasMore,
+      inFlightRequest: null,
+      lastError: null,
+    }));
+    this.persistActiveHistory(merged, history.hasMore, dirEntry);
+  }
+
+  async cancelActiveTurn(reason?: string): Promise<boolean> {
+    const active = this.snapshot.active;
+    const conn = this.connection;
+    const turnId = active?.streaming?.turnId ?? active?.inFlightRequest?.turnId;
+    if (!active || !conn || !conn.isOpen() || !turnId) return false;
+    try {
+      await conn.rpc("bot/turn/cancel", {
+        turnId,
+        threadId: conn.context.threadId,
+        ...(reason ? { reason } : {}),
+      });
+      return true;
+    } catch (error) {
+      this.updateActive(a => ({
+        ...a,
+        lastError: error instanceof Error ? error.message : "取消回合失败",
+      }));
+      return false;
+    }
+  }
+
+  /** Respond to a pending confirmation card (single-submit guarded, strict 6-tuple fields). */
+  async respondConfirmation(confirmId: string, decision: BotConfirmDecision): Promise<boolean> {
+    const active = this.snapshot.active;
+    const conn = this.connection;
+    if (!active || !conn || !conn.isOpen()) return false;
+    const entry = active.pendingConfirmations.find(c => c.confirmation.confirmId === confirmId);
+    if (!entry || entry.submitting) return false;
+
+    this.updateActive(a => ({
+      ...a,
+      pendingConfirmations: a.pendingConfirmations.map(c =>
+        c.confirmation.confirmId === confirmId ? { ...c, submitting: true, error: undefined } : c,
+      ),
+    }));
+
+    try {
+      await conn.rpc("bot/confirm/respond", {
+        confirmId: entry.confirmation.confirmId,
+        turnId: entry.confirmation.turnId,
+        toolCallId: entry.confirmation.toolCallId,
+        argsDigest: entry.confirmation.argsDigest,
+        decision,
+      });
+      if (this.connection !== conn) return false;
+      this.updateActive(a => ({
+        ...a,
+        pendingConfirmations: a.pendingConfirmations.filter(c => c.confirmation.confirmId !== confirmId),
+      }));
+      return true;
+    } catch (error) {
+      const botErr = error instanceof BotError ? error : new BotError("internal/error", String(error));
+      const terminal =
+        botErr.code === "confirm/already-consumed" ||
+        botErr.code === "confirm/expired" ||
+        botErr.code === "confirm/closed" ||
+        botErr.code === "confirm/not-found";
+      this.updateActive(a => ({
+        ...a,
+        pendingConfirmations: terminal
+          ? a.pendingConfirmations.filter(c => c.confirmation.confirmId !== confirmId)
+          : a.pendingConfirmations.map(c =>
+              c.confirmation.confirmId === confirmId
+                ? { ...c, submitting: false, error: botErr.message }
+                : c,
+            ),
+      }));
+      return false;
+    }
+  }
+
+  async setModel(model: string): Promise<boolean> {
+    const active = this.snapshot.active;
+    const conn = this.connection;
+    if (!active || !conn || !conn.isOpen()) return false;
+    if (active.modelCatalog.length > 0 && !active.modelCatalog.includes(model)) {
+      this.updateActive(a => ({ ...a, lastError: "所选模型不在该 Bot 的允许白名单内" }));
+      return false;
+    }
+    this.updateActive(a => ({ ...a, savingModel: true, lastError: null }));
+    try {
+      const res = (await conn.rpc("bot/model/set", { model })) as { model?: string };
+      if (this.connection !== conn) return false;
+      this.updateActive(a => ({
+        ...a,
+        selectedModel: res?.model ?? model,
+        savingModel: false,
+      }));
+      return true;
+    } catch (error) {
+      this.updateActive(a => ({
+        ...a,
+        savingModel: false,
+        lastError: error instanceof Error ? error.message : "切换模型失败",
+      }));
+      return false;
+    }
+  }
+
+  async loadMoreHistory(): Promise<void> {
+    const active = this.snapshot.active;
+    const conn = this.connection;
+    if (!active || !conn || !conn.isOpen() || active.loadingHistory || !active.hasMoreHistory || !active.historyCursor) {
+      return;
+    }
+    this.updateActive(a => ({ ...a, loadingHistory: true }));
+    try {
+      const page = (await conn.rpc("bot/history", {
+        threadId: conn.context.threadId,
+        cursor: active.historyCursor,
+        limit: 40,
+      })) as BotHistoryPage;
+      if (this.connection !== conn) return;
+      this.updateActive(a => ({
+        ...a,
+        messages: mergeHistoryItems(a.messages, page.items, "prepend"),
+        historyCursor: page.nextCursor,
+        hasMoreHistory: page.hasMore,
+        loadingHistory: false,
+      }));
+    } catch (error) {
+      this.updateActive(a => ({
+        ...a,
+        loadingHistory: false,
+        lastError: error instanceof Error ? error.message : "加载历史记录失败",
+      }));
+    }
+  }
+
+  // ----- Personal Schedules CRUD (`bot/schedule/*`) -----------------------
+
+  async refreshSchedules(): Promise<readonly BotSchedule[]> {
+    const active = this.snapshot.active;
+    const conn = this.connection;
+    if (!active || !conn || !conn.isOpen()) return [];
+    this.updateActive(a => ({ ...a, schedulesLoading: true, schedulesError: null }));
+    try {
+      const res = (await conn.rpc("bot/schedule/list", { threadId: conn.context.threadId })) as {
+        schedules?: readonly BotSchedule[];
+      };
+      if (this.connection !== conn) return [];
+      const schedules = res?.schedules ?? [];
+      this.updateActive(a => ({ ...a, schedules, schedulesLoading: false, schedulesError: null }));
+      return schedules;
+    } catch (error) {
+      this.updateActive(a => ({
+        ...a,
+        schedulesLoading: false,
+        schedulesError: error instanceof Error ? error.message : "读取定时任务失败",
+      }));
+      return [];
+    }
+  }
+
+  async createSchedule(args: BotScheduleCreateArgs): Promise<BotSchedule> {
+    const conn = this.connection;
+    if (!conn || !conn.isOpen()) throw new BotError("transport/internal", "未连接到 Bot 节点");
+    const res = (await conn.rpc("bot/schedule/create", args)) as { schedule: BotSchedule };
+    await this.refreshSchedules();
+    return res.schedule;
+  }
+
+  async updateSchedule(args: BotScheduleUpdateArgs): Promise<BotSchedule> {
+    const conn = this.connection;
+    if (!conn || !conn.isOpen()) throw new BotError("transport/internal", "未连接到 Bot 节点");
+    const res = (await conn.rpc("bot/schedule/update", args)) as { schedule: BotSchedule };
+    await this.refreshSchedules();
+    return res.schedule;
+  }
+
+  async pauseSchedule(scheduleId: string): Promise<void> {
+    const conn = this.connection;
+    if (!conn || !conn.isOpen()) throw new BotError("transport/internal", "未连接到 Bot 节点");
+    await conn.rpc("bot/schedule/pause", { scheduleId });
+    await this.refreshSchedules();
+  }
+
+  async resumeSchedule(scheduleId: string): Promise<BotSchedule> {
+    return this.updateSchedule({ scheduleId, status: "active" });
+  }
+
+  async deleteSchedule(scheduleId: string): Promise<void> {
+    const conn = this.connection;
+    if (!conn || !conn.isOpen()) throw new BotError("transport/internal", "未连接到 Bot 节点");
+    await conn.rpc("bot/schedule/delete", { scheduleId });
+    await this.refreshSchedules();
+  }
+
+  // ----- Chunked Attachment Upload (`bot/attachment/*`) -------------------
+
+  async uploadAttachment(input: {
+    readonly fileName: string;
+    readonly mimeType: string;
+    readonly bytes: Uint8Array;
+    readonly signal?: AbortSignal;
+    readonly onProgress?: (sentBytes: number, totalBytes: number) => void;
+  }): Promise<BotAttachmentRef> {
+    const conn = this.connection;
+    if (!conn || !conn.isOpen()) {
+      throw new BotError("transport/internal", "未连接到 Bot 节点");
+    }
+    if (!(BOT_ALLOWED_ATTACHMENT_MIME_TYPES as readonly string[]).includes(input.mimeType)) {
+      throw new BotError("attachment/mime-not-allowed", `不支持的附件类型：${input.mimeType}`);
+    }
+    const maxBytes = conn.context.limits.maxAttachmentBytes;
+    if (input.bytes.byteLength <= 0 || input.bytes.byteLength > maxBytes) {
+      throw new BotError("attachment/too-large", `附件大小超出限制（最大 ${Math.floor(maxBytes / (1024 * 1024))} MiB）`);
+    }
+
+    const digest = this.sha256Hex(input.bytes);
+    const uploadId = `up_${b64urlEncode(await this.options.crypto.randomBytes(12))}`;
+    const chunkSize = Math.min(
+      conn.context.limits.maxAttachmentChunkBytes,
+      BOT_DEFAULT_LIMITS.maxAttachmentChunkBytes,
+    );
+
+    await conn.rpc(
+      "bot/attachment/begin",
+      {
+        uploadId,
+        fileName: input.fileName,
+        mimeType: input.mimeType,
+        totalBytes: input.bytes.byteLength,
+        sha256: digest,
+      },
+      { signal: input.signal },
+    );
+
+    try {
+      let seq = 0;
+      for (let offset = 0; offset < input.bytes.byteLength; offset += chunkSize) {
+        if (input.signal?.aborted) throw new BotError("turn/cancelled", "附件上传已取消");
+        const slice = input.bytes.subarray(offset, Math.min(offset + chunkSize, input.bytes.byteLength));
+        await conn.rpc(
+          "bot/attachment/chunk",
+          {
+            uploadId,
+            seq,
+            data: encodeBase64(slice),
+          },
+          { signal: input.signal },
+        );
+        seq++;
+        input.onProgress?.(Math.min(offset + slice.byteLength, input.bytes.byteLength), input.bytes.byteLength);
+      }
+      const committed = (await conn.rpc(
+        "bot/attachment/commit",
+        { uploadId, sha256: digest },
+        { signal: input.signal },
+      )) as { attachment: BotAttachmentRef };
+      return committed.attachment;
+    } catch (error) {
+      if (conn.isOpen()) {
+        await conn.rpc("bot/attachment/abort", { uploadId }).catch(() => undefined);
+      }
+      throw error;
+    }
+  }
+
+  // ----- Chunked Deliverable Reading (`bot/deliverable/read`) -------------
+
+  async readDeliverable(deliverableId: string, signal?: AbortSignal): Promise<BotLoadedDeliverable> {
+    const cached = this.deliverableCache.get(deliverableId);
+    if (cached) return cached;
+
+    const conn = this.connection;
+    if (!conn || !conn.isOpen()) {
+      throw new BotError("transport/internal", "未连接到 Bot 节点");
+    }
+
+    const chunkSize = Math.min(
+      conn.context.limits.maxDeliverableChunkBytes,
+      BOT_DEFAULT_LIMITS.maxDeliverableChunkBytes,
+    );
+
+    const parts: Uint8Array[] = [];
+    let offset = 0;
+    let totalBytes = 0;
+    let fileName = deliverableId;
+    let mimeType = "application/octet-stream";
+    let expectedSha256 = "";
+
+    while (true) {
+      if (signal?.aborted) throw new BotError("turn/cancelled", "读取交付物已取消");
+      const chunk = (await conn.rpc(
+        "bot/deliverable/read",
+        { deliverableId, offset, length: chunkSize },
+        { signal },
+      )) as BotDeliverableChunk;
+
+      if (offset === 0) {
+        totalBytes = chunk.bytes;
+        fileName = chunk.fileName;
+        mimeType = chunk.mimeType;
+        expectedSha256 = chunk.sha256;
+      } else if (chunk.sha256 !== expectedSha256 || chunk.bytes !== totalBytes) {
+        throw new BotError("deliverable/invalid-range", "交付物分片元数据不一致");
+      }
+
+      const decoded = chunk.data.length > 0 ? base64Decode(chunk.data) : new Uint8Array(0);
+      parts.push(decoded);
+      offset += decoded.byteLength;
+      if (chunk.eof || offset >= totalBytes) break;
+      if (decoded.byteLength === 0) break;
+    }
+
+    const combined = new Uint8Array(offset);
+    let cursor = 0;
+    for (const part of parts) {
+      combined.set(part, cursor);
+      cursor += part.byteLength;
+    }
+
+    if (combined.byteLength !== totalBytes || this.sha256Hex(combined) !== expectedSha256) {
+      throw new BotError("deliverable/invalid-range", "交付物校验和或字节长度不匹配");
+    }
+
+    const loaded: BotLoadedDeliverable = {
+      deliverableId,
+      fileName,
+      mimeType,
+      bytes: combined,
+      byteLength: combined.byteLength,
+      sha256: expectedSha256,
+    };
+    if (this.connection === conn) {
+      // Bound in-memory deliverable cache to at most 8 items per open bot session.
+      if (this.deliverableCache.size >= 8) {
+        const oldest = this.deliverableCache.keys().next().value;
+        if (oldest !== undefined) this.deliverableCache.delete(oldest);
+      }
+      this.deliverableCache.set(deliverableId, loaded);
+    }
+    return loaded;
+  }
+
+  private persistActiveHistory(
+    messages: readonly BotChatMessage[],
+    partial: boolean,
+    dirEntry: AppBotDirectoryItem | undefined,
+  ): void {
+    const active = this.snapshot.active;
+    const owner = this.owner;
+    const reg = this.registration;
+    if (!active || !active.context || !owner || owner.platformId === null || !reg) return;
+    const scope: BotCacheScopeTuple = {
+      platformId: owner.platformId,
+      platformOrigin: owner.platformOrigin,
+      accountId: owner.accountId,
+      loginSessionId: owner.loginSessionId,
+      deviceId: owner.deviceId,
+      deviceKeyFingerprint: owner.deviceKeyFingerprint,
+      registrationId: reg.registrationId,
+      registrationEpoch: reg.epoch,
+      nodeId: active.nodeId,
+      botId: active.botId,
+      botGrantEpoch: active.context.authEpoch.botGrant,
+    };
+    this.options.cache.recordHistory(scope, toHistoryItemsForCache(messages), partial, {
+      nodeDisplayName: dirEntry?.nodeDisplayName ?? active.nodeDisplayName,
+      displayName: dirEntry?.bot.displayName ?? active.displayName,
+      description: dirEntry?.bot.description ?? active.description,
+      avatar: dirEntry?.bot.avatar ?? null,
+      role: dirEntry?.role ?? "user",
+      capabilityPacks: active.context.capabilityPacks,
+      allowedModels: active.context.modelCatalog,
+    });
+  }
+
+  private teardownConnection(reason: string): void {
+    this.connectAbort?.abort();
+    this.connectAbort = null;
+    const conn = this.connection;
+    this.connection = null;
+    this.deliverableCache.clear();
+    if (conn) {
+      try { conn.close(1000, reason); } catch { /* ignore */ }
+    }
+  }
+}
+
+export const emptyBotStoreSnapshot: BotStoreSnapshot = {
+  directoryStatus: "idle",
+  bots: [],
+  cachedBots: [],
+  directoryError: null,
+  refreshingDirectory: false,
+  checkedAt: null,
+  active: null,
+};
+export const noBotStoreSubscription = () => () => {};
+export const getEmptyBotStoreSnapshot = () => emptyBotStoreSnapshot;

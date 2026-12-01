@@ -35,6 +35,7 @@ const overlayStatusLabels: Record<PlatformOverlayState, { label: string; tone?: 
   unregistered: { label: "未接入" },
   pending: { label: "等待审核", tone: "warn" },
   blocked: { label: "接入受限", tone: "warn" },
+  approved: { label: "已获批（未启用工作台网络）", tone: "online" },
   enrolling: { label: "正在连接" },
   reporting: { label: "正在确认" },
   ready: { label: "就绪", tone: "online" },

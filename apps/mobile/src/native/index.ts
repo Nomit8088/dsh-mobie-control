@@ -9,7 +9,7 @@
  *  - TLS peer SPKI pin mismatch aborts before any frame/identity byte is written;
  *  - the Ed25519 private key never crosses into JS; only signatures/public keys do.
  */
-import { assertBusinessRoute, assertTailnetRequestUrl } from "./business-route.ts";
+import { assertBotPublicWssRoute, assertBotTailnetRoute, assertBusinessRoute, assertTailnetRequestUrl } from "./business-route.ts";
 import { PermissionsAndroid, Platform } from "react-native";
 import type { DeviceCrypto, DeviceIdentity } from "../contracts/crypto.ts";
 import type { KeyValueStore } from "../contracts/storage.ts";
@@ -40,6 +40,10 @@ import type {
   PinnedSocket,
   PinnedSocketHandlers,
   PinnedTransport,
+  PublicWssOpenOptions,
+  PublicWssSocket,
+  PublicWssSocketHandlers,
+  PublicWssTransport,
   TlsInfo,
 } from "../contracts/transport.ts";
 import {
@@ -49,6 +53,7 @@ import {
   type NativeDeviceIdentity,
   type NativePlatformFenceRecord,
   type NativePlatformScopeRecord,
+  type NativePublicWssEvent,
   type NativeSocketEvent,
 } from "../../modules/dsh-mobile-native/index.ts";
 import type {
@@ -292,6 +297,177 @@ export function createNativeTransport(): PinnedTransport {
           if (!current || current.closed || current.closeRequested) throw new TransportError("控制连接已结束", false);
           await nativeModule.deviceControlBindConnection(socketId, identity.connectionId, identity.sourceId);
         },
+        send(text: string): void {
+          const current = socketStates.get(socketId);
+          if (current === undefined || current.closeRequested) return;
+          nativeModule.sendSocket(socketId, text).catch((error: unknown) => {
+            const active = socketStates.get(socketId);
+            if (active === undefined) return;
+            active.handlers.onError(toTransportError(error, expectedSpkiB64).message, readNativeError(error).code);
+          });
+        },
+        close(code?: number, reason?: string): void {
+          const current = socketStates.get(socketId);
+          if (current === undefined || current.closeRequested) return;
+          current.closeRequested = true;
+          nativeModule.closeSocket(socketId, code ?? 1000, reason ?? "").catch((error: unknown) => {
+            const active = socketStates.get(socketId);
+            if (active === undefined || active.closed) return;
+            active.closed = true;
+            socketStates.delete(socketId);
+            active.handlers.onError(toTransportError(error, expectedSpkiB64).message, readNativeError(error).code);
+            active.handlers.onClose(1006, "close-failed");
+          });
+        },
+      };
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------------------
+// Public WSS transport (`/bot/v1`, ADR-1 / ADR-6) + Tailnet Bot pinned adapter
+// ---------------------------------------------------------------------------------------
+
+interface PublicWssSocketState {
+  handlers: PublicWssSocketHandlers;
+  closed: boolean;
+  closeRequested: boolean;
+}
+
+let nextPublicWssSocketId = 1;
+const publicWssSocketStates = new Map<number, PublicWssSocketState>();
+let publicWssEventSubscription: { remove(): void } | null = null;
+
+function ensurePublicWssEventSubscription(nativeModule: DshMobileNativeModule): void {
+  if (publicWssEventSubscription !== null) return;
+  publicWssEventSubscription = nativeModule.addListener("onPublicWssEvent", (event: NativePublicWssEvent) => {
+    const state = publicWssSocketStates.get(event.socketId);
+    if (state === undefined) return;
+    if (state.closeRequested && event.event !== "close") return;
+    switch (event.event) {
+      case "open":
+        state.handlers.onOpen?.();
+        break;
+      case "text":
+        state.handlers.onText(event.text ?? "");
+        break;
+      case "error":
+        state.handlers.onError(event.message ?? "public wss error", event.errorCode);
+        break;
+      case "close": {
+        if (state.closed) return;
+        state.closed = true;
+        publicWssSocketStates.delete(event.socketId);
+        state.handlers.onClose(event.code ?? 1006, event.reason ?? "");
+        break;
+      }
+      default:
+        break;
+    }
+  });
+}
+
+/**
+ * Android `PublicWssTransport`: system-CA OkHttp WebSocket for `/bot/v1`, fenced natively by
+ * `PlatformGenerationGate` and completely isolated from Tailscale SOCKS and `DeviceControlRuntime`.
+ */
+export function createNativePublicWssTransport(): PublicWssTransport {
+  const nativeModule = getNativeModule();
+
+  return {
+    kind: "android",
+
+    openSocket(
+      url: string,
+      options: PublicWssOpenOptions,
+      handlers: PublicWssSocketHandlers,
+    ): PublicWssSocket {
+      const canonicalUrl = assertBotPublicWssRoute(url);
+      if (
+        typeof nativeModule.publicWssOpen !== "function" ||
+        typeof nativeModule.publicWssSend !== "function" ||
+        typeof nativeModule.publicWssClose !== "function"
+      ) {
+        throw new TransportError("当前安装包版本不支持 Bot 公网通道，请更新 App", false);
+      }
+      const socketId = nextPublicWssSocketId++;
+      ensurePublicWssEventSubscription(nativeModule);
+
+      const state: PublicWssSocketState = { handlers, closed: false, closeRequested: false };
+      publicWssSocketStates.set(socketId, state);
+
+      const headers = options.headers ? { ...options.headers } : null;
+      nativeModule.publicWssOpen(canonicalUrl, socketId, { ...options.generation }, headers).catch((error: unknown) => {
+        const current = publicWssSocketStates.get(socketId);
+        if (current === undefined || current.closed) return;
+        current.closed = true;
+        publicWssSocketStates.delete(socketId);
+        const { code, message } = readNativeError(error);
+        if (!current.closeRequested) current.handlers.onError(message, code);
+        current.handlers.onClose(current.closeRequested ? 1000 : 1006, current.closeRequested ? "closed" : "open-failed");
+      });
+
+      return {
+        send(text: string): void {
+          const current = publicWssSocketStates.get(socketId);
+          if (current === undefined || current.closeRequested) return;
+          nativeModule.publicWssSend!(socketId, text).catch((error: unknown) => {
+            const active = publicWssSocketStates.get(socketId);
+            if (active === undefined) return;
+            const { code, message } = readNativeError(error);
+            active.handlers.onError(message, code);
+          });
+        },
+        close(code?: number, reason?: string): void {
+          const current = publicWssSocketStates.get(socketId);
+          if (current === undefined || current.closeRequested) return;
+          current.closeRequested = true;
+          nativeModule.publicWssClose!(socketId, code ?? 1000, reason ?? "").catch((error: unknown) => {
+            const active = publicWssSocketStates.get(socketId);
+            if (active === undefined || active.closed) return;
+            active.closed = true;
+            publicWssSocketStates.delete(socketId);
+            const { code: nativeCode, message } = readNativeError(error);
+            active.handlers.onError(message, nativeCode);
+            active.handlers.onClose(1006, "close-failed");
+          });
+        },
+      };
+    },
+
+    closeAll(): void {
+      if (typeof nativeModule.publicWssCloseAll === "function") {
+        void nativeModule.publicWssCloseAll().catch(() => undefined);
+      }
+    },
+  };
+}
+
+/**
+ * Reuses the native pinned-TLS socket path specifically for `tailnet-wss` `/bot/v1` nodes,
+ * enforcing `assertBotTailnetRoute` and never binding `DeviceControlRuntime`.
+ */
+export function createNativeBotTailnetTransport(): Pick<PinnedTransport, "kind" | "openSocket"> {
+  const nativeModule = getNativeModule();
+  return {
+    kind: "android",
+    openSocket(url: string, expectedSpkiB64: string, handlers: PinnedSocketHandlers): PinnedSocket {
+      const canonicalUrl = assertBotTailnetRoute(url);
+      const socketId = nextSocketId++;
+      ensureSocketEventSubscription(nativeModule);
+      const state: SocketState = { handlers, closed: false, closeRequested: false };
+      socketStates.set(socketId, state);
+
+      nativeModule.openSocket(canonicalUrl, expectedSpkiB64, socketId).catch((error: unknown) => {
+        const current = socketStates.get(socketId);
+        if (current === undefined || current.closed) return;
+        current.closed = true;
+        socketStates.delete(socketId);
+        if (!current.closeRequested) current.handlers.onError(toTransportError(error, expectedSpkiB64).message, readNativeError(error).code);
+        current.handlers.onClose(current.closeRequested ? 1000 : 1006, current.closeRequested ? "closed" : "open-failed");
+      });
+
+      return {
         send(text: string): void {
           const current = socketStates.get(socketId);
           if (current === undefined || current.closeRequested) return;

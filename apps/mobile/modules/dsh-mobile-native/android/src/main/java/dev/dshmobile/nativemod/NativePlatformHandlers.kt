@@ -9,11 +9,23 @@ internal class NativePlatformHandlers(
   private val applicationContext: Context,
   private val networkWorkers: ExecutorService,
   private val notificationsProvider: () -> CetusNotifications,
+  private val emitPublicWssEvent: (Map<String, Any?>) -> Unit = {},
 ) {
   @Volatile private var platformTransport: PlatformApiTransport? = null
+  @Volatile private var publicWssTransport: PublicWssTransport? = null
 
   fun requireTransport(): PlatformApiTransport =
     platformTransport ?: throw PlatformApiException(PlatformApiException.INVALID_REQUEST, "platform transport not configured")
+
+  private fun requirePublicWss(): PublicWssTransport =
+    publicWssTransport ?: throw PublicWssException(PublicWssException.INVALID_REQUEST, "public wss transport not configured")
+
+  fun dispose() {
+    publicWssTransport?.dispose()
+    publicWssTransport = null
+    platformTransport?.dispose()
+    platformTransport = null
+  }
 
   fun transportConfigure(origin: String, bootId: String, promise: Promise) {
     try {
@@ -24,9 +36,11 @@ internal class NativePlatformHandlers(
       if (!notificationsProvider().markPlatformConfigured()) {
         throw IllegalStateException("platform configured marker could not be persisted")
       }
+      publicWssTransport?.dispose()
       platformTransport?.dispose()
       val created = PlatformApiTransport(origin, bootId)
       platformTransport = created
+      publicWssTransport = PublicWssTransport(created.generationGate, emitPublicWssEvent)
       promise.resolve(created.currentGeneration().toNativeMap())
     } catch (error: Throwable) {
       promise.rejectNative(error)
@@ -45,6 +59,7 @@ internal class NativePlatformHandlers(
     try {
       val current = requireTransport()
       current.bumpConnection()
+      publicWssTransport?.enforceGeneration()
       promise.resolve(current.currentGeneration().toNativeMap())
     } catch (error: Throwable) {
       promise.rejectNative(error)
@@ -55,6 +70,7 @@ internal class NativePlatformHandlers(
     try {
       val current = requireTransport()
       current.bumpTask()
+      publicWssTransport?.enforceGeneration()
       promise.resolve(current.currentGeneration().toNativeMap())
     } catch (error: Throwable) {
       promise.rejectNative(error)
@@ -65,6 +81,7 @@ internal class NativePlatformHandlers(
     try {
       val current = requireTransport()
       current.bumpAll()
+      publicWssTransport?.closeAll("generation-bumped")
       promise.resolve(current.currentGeneration().toNativeMap())
     } catch (error: Throwable) {
       promise.rejectNative(error)
@@ -82,6 +99,7 @@ internal class NativePlatformHandlers(
       val taskGeneration = (generation["taskGeneration"] as? Number)?.toLong()
         ?: throw IllegalArgumentException("taskGeneration required")
       current.adoptGeneration(connectionGeneration, taskGeneration)
+      publicWssTransport?.enforceGeneration()
       promise.resolve(current.currentGeneration().toNativeMap())
     } catch (error: Throwable) {
       promise.rejectNative(error)
@@ -91,6 +109,7 @@ internal class NativePlatformHandlers(
   fun transportCancelAll(promise: Promise) {
     try {
       platformTransport?.cancelAll()
+      publicWssTransport?.closeAll("transport-cancelled")
       promise.resolve(null)
     } catch (error: Throwable) {
       promise.rejectNative(error)
@@ -108,8 +127,58 @@ internal class NativePlatformHandlers(
 
   fun transportDispose(promise: Promise) {
     try {
-      platformTransport?.dispose()
-      platformTransport = null
+      dispose()
+      promise.resolve(null)
+    } catch (error: Throwable) {
+      promise.rejectNative(error)
+    }
+  }
+
+  fun publicWssOpen(
+    url: String,
+    socketId: Int,
+    generationMap: Map<String, Any?>,
+    headers: Map<String, String>?,
+    promise: Promise,
+  ) {
+    try {
+      val wss = requirePublicWss()
+      val fence = requireFence(generationMap)
+      val generation = PlatformGeneration.create(fence.bootId, fence.connectionGeneration, fence.taskGeneration)
+      networkWorkers.execute {
+        try {
+          wss.openSocket(url, socketId, generation, headers ?: emptyMap())
+          promise.resolve(null)
+        } catch (error: Throwable) {
+          promise.rejectNative(error)
+        }
+      }
+    } catch (error: Throwable) {
+      promise.rejectNative(error)
+    }
+  }
+
+  fun publicWssSend(socketId: Int, text: String, promise: Promise) {
+    try {
+      requirePublicWss().sendSocket(socketId, text)
+      promise.resolve(null)
+    } catch (error: Throwable) {
+      promise.rejectNative(error)
+    }
+  }
+
+  fun publicWssClose(socketId: Int, code: Int, reason: String, promise: Promise) {
+    try {
+      publicWssTransport?.closeSocket(socketId, code, reason)
+      promise.resolve(null)
+    } catch (error: Throwable) {
+      promise.rejectNative(error)
+    }
+  }
+
+  fun publicWssCloseAll(promise: Promise) {
+    try {
+      publicWssTransport?.closeAll("client-close-all")
       promise.resolve(null)
     } catch (error: Throwable) {
       promise.rejectNative(error)

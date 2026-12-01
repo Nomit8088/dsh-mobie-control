@@ -117,6 +117,28 @@ import {
   type WebhookSaveRequest,
   type WebhookSaveResponse,
   type WebhookTestResponse,
+  BOT_KEYSET_UPGRADE_REQUIRED_CODE,
+  PLATFORM_APP_BOTS_PATH,
+  PLATFORM_APP_BOT_PUSH_PREFERENCES_PATH,
+  PLATFORM_APP_BOT_PUSH_RESOLVE_PATH,
+  PLATFORM_APP_BOT_PUSH_STATUS_PATH,
+  PLATFORM_BOT_CONNECT_PATH,
+  botBindingIdFromDigest,
+  botBindingIdInput,
+  parseAppBotsResponse,
+  parseBotConnectRequest,
+  parseBotConnectResponse,
+  parseBotPushPreferencesRequest,
+  parseBotPushPreferencesResponse,
+  parseBotPushResolveRequest,
+  parseBotPushResolveResponse,
+  parseBotPushStatusRequest,
+  parseBotPushStatusResponse,
+  type BotConnectResponse,
+  type BotPushPreferencesRequest,
+  type BotPushPreferencesResponse,
+  type BotPushResolveResponse,
+  type BotPushStatusResponse,
   type BusinessLease,
   type PlatformAppVersionReport,
   type PlatformClockSample,
@@ -204,6 +226,7 @@ import {
   safeJson,
   statusFailure,
   transportFailure,
+  type AppBotsDirectoryResult,
   type PasswordChangeNotice,
   type PendingRefresh,
   type PlatformAccountClientOptions,
@@ -225,6 +248,7 @@ import {
 } from "./platform-account-wire.ts";
 
 export type {
+  AppBotsDirectoryResult,
   PlatformAccountClientOptions,
   PlatformAccountErrorCode,
   PlatformAccountErrorDetail,
@@ -391,6 +415,8 @@ export class PlatformAccountClient {
   private futureSchemaBlocked = false;
   /** Remember when an older Gateway does not implement POST /api/v1/business-connect. */
   private businessConnectUnsupported = false;
+  /** Remember when an older Gateway does not implement GET /api/v1/app/bots within this login. */
+  private botsUnsupported = false;
   /**
    * Serializes every account-lifecycle mutation (login / logout / switch / activate / acceptScope) so
    * two of them can never interleave their durable transitions. `refresh` is NOT queued here — it is
@@ -641,6 +667,10 @@ export class PlatformAccountClient {
 
   isFutureSchemaBlocked(): boolean {
     return this.futureSchemaBlocked;
+  }
+
+  isBotsUnsupported(): boolean {
+    return this.botsUnsupported;
   }
 
   /** Current trust anchors (keyset + observed key history), or null before first bootstrap. */
@@ -1040,6 +1070,7 @@ export class PlatformAccountClient {
 
     this.pendingRefresh = null;
     this.businessConnectUnsupported = false;
+    this.botsUnsupported = false;
     if (switching) {
       // Switch complete: clear the marker. A failure here is recoverable — recovery re-runs an
       // idempotent retirement and keeps the just-persisted login, so it is safe to surface.
@@ -1079,7 +1110,8 @@ export class PlatformAccountClient {
     if (now >= current.absoluteExpiresAt) {
       // Login absolute lifetime reached: must reauthenticate; a refresh may never extend it.
       this.pendingRefresh = null;
-    this.businessConnectUnsupported = false;
+      this.businessConnectUnsupported = false;
+      this.botsUnsupported = false;
       return fail("unauthorized", false);
     }
 
@@ -1555,6 +1587,48 @@ export class PlatformAccountClient {
     return this.pushRequest(PLATFORM_APP_PUSH_RESOLVE_PATH, { registrationId, deliveryId }, parsePushResolveRequest, parsePushResolveResponse, signal);
   }
 
+  getBotPushStatus(
+    registrationId: string,
+    nodeId: string,
+    botId: string,
+    signal?: AbortSignal,
+  ): Promise<PlatformAccountResult<BotPushStatusResponse>> {
+    return this.pushRequest(
+      PLATFORM_APP_BOT_PUSH_STATUS_PATH,
+      { registrationId, nodeId, botId },
+      parseBotPushStatusRequest,
+      parseBotPushStatusResponse,
+      signal,
+    );
+  }
+
+  setBotPushPreferences(
+    input: Omit<BotPushPreferencesRequest, "schemaVersion" | "requestId">,
+    signal?: AbortSignal,
+  ): Promise<PlatformAccountResult<BotPushPreferencesResponse>> {
+    return this.pushRequest(
+      PLATFORM_APP_BOT_PUSH_PREFERENCES_PATH,
+      input,
+      parseBotPushPreferencesRequest,
+      parseBotPushPreferencesResponse,
+      signal,
+    );
+  }
+
+  resolveBotPush(
+    registrationId: string,
+    deliveryId: string,
+    signal?: AbortSignal,
+  ): Promise<PlatformAccountResult<BotPushResolveResponse>> {
+    return this.pushRequest(
+      PLATFORM_APP_BOT_PUSH_RESOLVE_PATH,
+      { registrationId, deliveryId },
+      parseBotPushResolveRequest,
+      parseBotPushResolveResponse,
+      signal,
+    );
+  }
+
   private async pushRequest<T, I extends { registrationId: string }>(path: string, input: I,
     parseRequest: (value: unknown) => object | null, parseResponse: (value: unknown) => T | null,
     signal?: AbortSignal): Promise<PlatformAccountResult<T>> {
@@ -1562,8 +1636,13 @@ export class PlatformAccountClient {
     const access = await this.ensureAccess();
     if (!access.ok) return access;
     const session = access.value;
+    const omitRequestId =
+      path === PLATFORM_APP_PUSH_RESOLVE_PATH ||
+      path === PLATFORM_APP_PUSH_STATUS_PATH ||
+      path === PLATFORM_APP_BOT_PUSH_RESOLVE_PATH ||
+      path === PLATFORM_APP_BOT_PUSH_STATUS_PATH;
     const body = parseRequest({ ...input, schemaVersion: 1,
-      ...((path === PLATFORM_APP_PUSH_RESOLVE_PATH || path === PLATFORM_APP_PUSH_STATUS_PATH) ? {} : { requestId: await this.makeRequestId() }) });
+      ...(omitRequestId ? {} : { requestId: await this.makeRequestId() }) });
     if (!body) return fail("invalid-response", false);
     if (signal?.aborted || !platformGenerationMatches(generation, this.generation) || this.getAuthorizedSession()?.loginSessionId !== session.loginSessionId) {
       return fail("stale-generation", true);
@@ -1574,6 +1653,203 @@ export class PlatformAccountClient {
     if (!response.ok) return response;
     const value = parseResponse(safeJson(response.value.body));
     return response.value.origin === this.origin && value ? ok(value) : fail("invalid-response", false);
+  }
+
+  /**
+   * Lists authorized remote Bots for the current account via `GET /api/v1/app/bots`
+   * using standard `app-register` device PoP. Gracefully degrades on older Gateways
+   * (`404 / 405 / 501` or challenge `400 request/invalid`, cached for this login) and
+   * on `503 bot/keyset-upgrade-required`.
+   */
+  async listBots(
+    input: { signal?: AbortSignal; timeoutMs?: number } = {},
+  ): Promise<PlatformAccountResult<AppBotsDirectoryResult>> {
+    if (this.botsUnsupported) {
+      return ok({ supported: false, bots: [], reason: "gateway-unsupported" });
+    }
+    const generation = this.generation;
+    const access = await this.ensureAccess();
+    if (!access.ok) return access;
+    const session = access.value;
+    if (
+      input.signal?.aborted ||
+      !platformGenerationMatches(generation, this.generation) ||
+      this.getAuthorizedSession()?.loginSessionId !== session.loginSessionId
+    ) {
+      return fail("stale-generation", true);
+    }
+    const res = await this.proven({
+      path: PLATFORM_APP_BOTS_PATH,
+      method: "GET",
+      identity: { deviceId: this.deviceId ?? session.deviceId, publicKey: null, hostId: null, registrationId: null },
+      credential: { scheme: "bearer", token: session.accessToken },
+      signal: input.signal,
+      timeoutMs: input.timeoutMs,
+    });
+    if (
+      !platformGenerationMatches(generation, this.generation) ||
+      this.getAuthorizedSession()?.loginSessionId !== session.loginSessionId
+    ) {
+      return fail("stale-generation", true);
+    }
+    if (!res.ok) {
+      const unsupported =
+        res.status === 404 ||
+        res.status === 405 ||
+        res.status === 501 ||
+        (res.status === 400 && res.code === "request/invalid");
+      if (unsupported) {
+        this.botsUnsupported = true;
+        return ok({ supported: false, bots: [], reason: "gateway-unsupported" });
+      }
+      if (res.status === 503 && res.code === BOT_KEYSET_UPGRADE_REQUIRED_CODE) {
+        return ok({ supported: false, bots: [], reason: "keyset-upgrade-required" });
+      }
+      return res;
+    }
+    if (res.value.origin !== this.origin) {
+      return fail("invalid-response", false);
+    }
+    if (res.value.status !== 200) {
+      const code = errorCodeFrom(res.value.body);
+      if (res.value.status === 404 || res.value.status === 405 || res.value.status === 501) {
+        this.botsUnsupported = true;
+        return ok({ supported: false, bots: [], reason: "gateway-unsupported" });
+      }
+      if (res.value.status === 503 && code === BOT_KEYSET_UPGRADE_REQUIRED_CODE) {
+        return ok({ supported: false, bots: [], reason: "keyset-upgrade-required" });
+      }
+      return statusFailure(res.value.status, res.value.body);
+    }
+    const parsed = parseAppBotsResponse(safeJson(res.value.body));
+    if (parsed === null) return fail("invalid-response", false);
+    return ok({ supported: true, bots: parsed.bots });
+  }
+
+  /**
+   * Requests a Gateway-issued `BotBinding + BotLease` via `POST /api/v1/bot-connect`
+   * using the `lease-request` PoP path (`hostId: null`, `registrationId` bound,
+   * `bodyDigest` bound to `{ nodeId, botId, registrationId }`), and locally verifies
+   * every scope/fingerprint/bindingId/expiry invariant before returning.
+   */
+  async connectBot(input: {
+    nodeId: string;
+    botId: string;
+    registrationId: string;
+    signal?: AbortSignal;
+    timeoutMs?: number;
+  }): Promise<PlatformAccountResult<BotConnectResponse>> {
+    const requestBody = parseBotConnectRequest({
+      nodeId: input.nodeId,
+      botId: input.botId,
+      registrationId: input.registrationId,
+    });
+    if (requestBody === null) return fail("invalid-input", false);
+    const generation = this.generation;
+    const access = await this.ensureAccess();
+    if (!access.ok) return access;
+    const session = access.value;
+    const expectedDeviceId = this.deviceId ?? session.deviceId;
+    if (
+      input.signal?.aborted ||
+      !platformGenerationMatches(generation, this.generation) ||
+      this.getAuthorizedSession()?.loginSessionId !== session.loginSessionId
+    ) {
+      return fail("stale-generation", true);
+    }
+    const res = await this.proven({
+      path: PLATFORM_BOT_CONNECT_PATH,
+      method: "POST",
+      body: requestBody,
+      identity: { deviceId: expectedDeviceId, publicKey: null, hostId: null, registrationId: requestBody.registrationId },
+      credential: { scheme: "bearer", token: session.accessToken },
+      signal: input.signal,
+      timeoutMs: input.timeoutMs,
+    });
+    if (!res.ok) return res;
+    if (res.value.origin !== this.origin) {
+      return fail("invalid-response", false);
+    }
+    if (res.value.status !== 200) {
+      return statusFailure(res.value.status, res.value.body);
+    }
+    const parsed = parseBotConnectResponse(safeJson(res.value.body));
+    if (parsed === null) return fail("invalid-response", false);
+
+    const { binding, lease, presence } = parsed;
+    if (
+      binding.platformOrigin !== this.origin ||
+      (this.expectedPlatformId !== null && binding.platformId !== this.expectedPlatformId) ||
+      (this.trust !== null && binding.platformId !== this.trust.keyset.issuer) ||
+      binding.nodeId !== requestBody.nodeId ||
+      binding.botId !== requestBody.botId ||
+      binding.accountId !== session.accountId ||
+      binding.registrationId !== requestBody.registrationId ||
+      binding.deviceId !== expectedDeviceId ||
+      binding.deviceKeyFingerprint !== session.deviceKeyFingerprint ||
+      presence.nodeId !== requestBody.nodeId
+    ) {
+      return fail("invalid-response", false);
+    }
+
+    const expectedBindingId = botBindingIdFromDigest(
+      toHex(
+        await this.digest(
+          utf8(
+            botBindingIdInput({
+              platformId: binding.platformId,
+              platformOrigin: this.origin,
+              nodeId: requestBody.nodeId,
+              botId: requestBody.botId,
+              accountId: session.accountId,
+              registrationId: requestBody.registrationId,
+              deviceId: expectedDeviceId,
+              deviceKeyFingerprint: session.deviceKeyFingerprint,
+            }),
+          ),
+        ),
+      ),
+    );
+    if (binding.bindingId !== expectedBindingId) return fail("invalid-response", false);
+
+    const expectedNodeFingerprint = toHex(await this.digest(b64urlDecode(binding.nodePublicKey)));
+    if (binding.nodeKeyFingerprint !== expectedNodeFingerprint) return fail("invalid-response", false);
+
+    if (
+      lease.purpose !== "bot-lease" ||
+      lease.issuer !== binding.platformId ||
+      lease.audience.kind !== "bot-node" ||
+      lease.audience.nodeId !== requestBody.nodeId
+    ) {
+      return fail("lease-invalid", false);
+    }
+    const lp = lease.payload;
+    if (
+      lp.nodeId !== requestBody.nodeId ||
+      lp.botId !== requestBody.botId ||
+      lp.accountId !== session.accountId ||
+      lp.loginSessionId !== session.loginSessionId ||
+      lp.registrationId !== requestBody.registrationId ||
+      lp.deviceId !== expectedDeviceId ||
+      lp.deviceKeyFingerprint !== session.deviceKeyFingerprint ||
+      lp.leaseId !== binding.leaseId ||
+      lp.expiresAt !== binding.expiresAt ||
+      lp.authEpoch.botGrant !== binding.grantEpoch ||
+      lp.loginAbsoluteExpiresAt !== session.absoluteExpiresAt ||
+      lp.expiresAt > session.absoluteExpiresAt ||
+      this.clock() >= lp.expiresAt
+    ) {
+      return fail("lease-invalid", false);
+    }
+
+    if (
+      input.signal?.aborted ||
+      !platformGenerationMatches(generation, this.generation) ||
+      this.getAuthorizedSession()?.loginSessionId !== session.loginSessionId
+    ) {
+      return fail("stale-generation", true);
+    }
+    return ok(parsed);
   }
 
   /** Read the host's authenticated enrollment through the same proof-gated Serve transport as the lease. */
@@ -2034,6 +2310,7 @@ export class PlatformAccountClient {
     this.publishSession(null);
     this.pendingRefresh = null;
     this.businessConnectUnsupported = false;
+    this.botsUnsupported = false;
     this.scope = null;
     try { await this.onLoginRetired?.(); } catch { return fail("storage", true); }
     if (scope !== null) {

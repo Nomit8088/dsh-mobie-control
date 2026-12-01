@@ -67,10 +67,43 @@ export interface PinnedSocket {
   close(code?: number, reason?: string): void;
 }
 
+import type { PlatformTransportGeneration } from "./platform-transport.ts";
+
 export interface PinnedTransport {
   readonly kind: "node" | "android";
   /** HTTPS request over a connection whose peer certificate SPKI must equal the pin. */
   request(url: string, expectedSpkiB64: string, options?: PinnedRequestOptions): Promise<PinnedHttpResponse>;
   /** WebSocket over a connection whose peer certificate SPKI must equal the pin. */
   openSocket(url: string, expectedSpkiB64: string, handlers: PinnedSocketHandlers): PinnedSocket;
+}
+
+export interface PublicWssSocketHandlers {
+  onOpen?: () => void;
+  /** Exactly one JSON text frame per call (UTF-8). */
+  onText: (text: string) => void;
+  onClose: (code: number, reason: string) => void;
+  onError: (message: string, nativeCode?: string) => void;
+}
+
+export interface PublicWssSocket {
+  send(text: string): void;
+  close(code?: number, reason?: string): void;
+}
+
+export interface PublicWssOpenOptions {
+  /** Platform generation fence; native closes the socket immediately when this generation goes stale. */
+  readonly generation: PlatformTransportGeneration;
+  readonly headers?: Readonly<Record<string, string>>;
+}
+
+/**
+ * Public-DNS WSS transport for `/bot/v1` (ADR-1 / ADR-6):
+ * - uses system CA + hostname/SNI verification + no 3xx redirects;
+ * - bypasses Tailscale SOCKS and never pins ACME leaf SPKI;
+ * - enforces the platform generation fence natively on Android.
+ */
+export interface PublicWssTransport {
+  readonly kind: "node" | "android";
+  openSocket(url: string, options: PublicWssOpenOptions, handlers: PublicWssSocketHandlers): PublicWssSocket;
+  closeAll?(): void;
 }

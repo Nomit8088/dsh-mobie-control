@@ -1,0 +1,761 @@
+/**
+ * M4 end-to-end `/bot/v1` WebSocket client (`bot-connection.ts`) and pure-TS `BotStore` tests:
+ *  - Real `ws` WebSocketServer + `createNodePublicWssTransport({ resolveTestUrl })` + real Ed25519
+ *    mutual handshake (`bot/offer` -> `bot/challenge` -> `bot/hello` -> `bot/accepted`);
+ *  - Spoofed node key rejection (`auth/node-key-mismatch`);
+ *  - Streaming deltas, tool progress, turn cancellation, and `BotCache` persistence + offline fallback;
+ *  - Disconnect + reconnect resuming via `bot/turn/subscribe({ afterSeq })`;
+ *  - Strict NO auto-replay on `unknown` turn + explicit `reconcileUnknownTurn()`;
+ *  - Whitelist model switching (`bot/model/set`) + non-whitelist rejection;
+ *  - Confirmation card approve / reject / single-submit guard / `bot/confirm/closed`;
+ *  - Personal schedules CRUD (`list`, `create`, `update`, `pause`, `resume`, `delete`);
+ *  - Chunked attachment upload (`begin` / `chunk` / `commit`) + MIME rejection;
+ *  - Chunked deliverable read + SHA-256 verification + corruption rejection;
+ *  - In-flight `bot/access/revoked` immediate disconnect + cache retirement.
+ */
+import assert from "node:assert/strict";
+import test from "node:test";
+import { createHash, generateKeyPairSync, sign as nodeSign } from "node:crypto";
+import { setImmediate as yieldImmediate } from "node:timers/promises";
+import { WebSocketServer } from "ws";
+import {
+  BOT_CAP_ATTACHMENTS,
+  BOT_CAP_CONFIRMATIONS,
+  BOT_CAP_CORE,
+  BOT_CAP_SCHEDULES,
+  BOT_CAP_SEARCH,
+  BOT_DEFAULT_LIMITS,
+  BOT_PROTOCOL_PATH,
+  BOT_PROTOCOL_VERSION,
+  b64urlEncode,
+  botCanonicalJson,
+  botSigningBytes,
+  computeBotBindingId,
+  computeBotOfferDigest,
+  encodeBotFrame,
+  parseBotClientFrame,
+  parseBotHandshakeFrame,
+  randomBytes,
+  utf8,
+  verifyBotAppProof,
+} from "@dsh-mobile/protocol";
+import { platformEd25519Verify } from "../src/agent/platform-verify.ts";
+import { BotCache } from "../src/store/bot-cache.ts";
+import { BotStore } from "../src/store/bot-store.ts";
+import { createNodePublicWssTransport } from "../src/transport/public-wss-node.ts";
+import { createNodeDeviceCrypto } from "./support/node.ts";
+
+function rawPublicKey(keyObject) {
+  const der = keyObject.export({ type: "spki", format: "der" });
+  return new Uint8Array(der.subarray(der.length - 32));
+}
+
+function sha256Hex(bytes) {
+  return createHash("sha256").update(Buffer.from(bytes)).digest("hex");
+}
+
+function createMemoryStore() {
+  const map = new Map();
+  return {
+    map,
+    async get(key) { return map.has(key) ? map.get(key) : null; },
+    async set(key, value) { map.set(key, value); },
+    async delete(key) { map.delete(key); },
+  };
+}
+
+function signBotEnvelope(unsigned, privateKey) {
+  const bytes = botSigningBytes(unsigned);
+  const sig = nodeSign(null, Buffer.from(bytes), privateKey);
+  return { ...unsigned, signature: b64urlEncode(new Uint8Array(sig)) };
+}
+
+async function waitFor(predicate, timeoutMs = 4_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise(resolve => setTimeout(resolve, 15));
+  }
+  throw new Error("Timed out waiting for condition");
+}
+
+async function createBotTestHarness(t, options = {}) {
+  const platformId = "plat_bot_e2e";
+  const platformOrigin = "https://platform.example.com";
+  const nodeId = "bn_" + "c".repeat(32);
+  const botId = "research";
+  const accountId = "acc_" + b64urlEncode(randomBytes(16));
+  const loginSessionId = "ls_" + b64urlEncode(randomBytes(16));
+  const registrationId = "reg_" + b64urlEncode(randomBytes(16));
+
+  const issuerKey = generateKeyPairSync("ed25519");
+  const issuerKid = sha256Hex(rawPublicKey(issuerKey.publicKey));
+  const nodeKey = generateKeyPairSync("ed25519");
+  const nodePub = rawPublicKey(nodeKey.publicKey);
+  const nodeKeyFp = sha256Hex(nodePub);
+  const forgedNodeKey = generateKeyPairSync("ed25519");
+
+  const crypto = createNodeDeviceCrypto();
+  const identity = await crypto.ensureIdentity();
+  const deviceKeyFingerprint = sha256Hex(Buffer.from(identity.publicKeyB64url, "base64url"));
+
+  let spoofNodeProof = false;
+  let connectOffline = false;
+  let selectedModel = "deepseek-chat";
+  const modelCatalog = ["deepseek-chat", "deepseek-reasoner"];
+  const history = [
+    { messageId: "h_1", role: "user", text: "之前聊过什么？", createdAt: 1_700_000_000_000 },
+    { messageId: "h_2", role: "assistant", text: "我们之前整理了市场调研。", createdAt: 1_700_000_005_000 },
+  ];
+  let schedules = [
+    {
+      scheduleId: "sch_1",
+      botId,
+      threadId: "thr_main",
+      name: "每日早报",
+      prompt: "整理今日要点",
+      cron: "0 9 * * *",
+      timezone: "Asia/Shanghai",
+      status: "active",
+      createdAt: 1_700_000_000_000,
+      updatedAt: 1_700_000_000_000,
+    },
+  ];
+  const deliverables = new Map();
+  const uploads = new Map();
+  const rpcCalls = [];
+  const activeSockets = new Set();
+  let activeTurnSnapshot = null;
+  let pendingConfirmations = [];
+  let turnHandler = null;
+  let subscribeReplayEvents = [];
+
+  const wss = new WebSocketServer({ port: 0, host: "127.0.0.1", path: BOT_PROTOCOL_PATH });
+  await new Promise(resolve => wss.once("listening", resolve));
+  const wsPort = wss.address().port;
+  t.after(async () => {
+    for (const sock of activeSockets) {
+      try { sock.terminate(); } catch { /* ignore */ }
+    }
+    await new Promise(resolve => wss.close(resolve));
+  });
+
+  wss.on("connection", ws => {
+    activeSockets.add(ws);
+    ws.on("close", () => activeSockets.delete(ws));
+    let phase = "await_offer";
+    let expectedOffer = null;
+    let issuedChallenge = null;
+
+    ws.on("message", raw => {
+      const text = raw.toString("utf8");
+      if (phase === "await_offer") {
+        const frame = parseBotHandshakeFrame(JSON.parse(text));
+        assert.ok(frame && frame.t === "bot/offer", "first frame must be valid bot/offer");
+        expectedOffer = frame;
+        const offerDigest = computeBotOfferDigest(frame, sha256Hex);
+        const now = Date.now();
+        issuedChallenge = {
+          schemaVersion: 1,
+          challengeId: "ch_" + b64urlEncode(randomBytes(16)),
+          nonce: b64urlEncode(randomBytes(32)),
+          purpose: "bot-handshake",
+          issuer: nodeId,
+          audience: { kind: "device", deviceId: frame.binding.deviceId },
+          subject: {
+            nodeId,
+            botId,
+            accountId: frame.binding.accountId,
+            registrationId: frame.binding.registrationId,
+            deviceId: frame.binding.deviceId,
+          },
+          origin: platformOrigin,
+          path: BOT_PROTOCOL_PATH,
+          offerDigest,
+          connectionNonce: frame.connectionNonce,
+          loginSessionId: frame.lease.payload.loginSessionId,
+          leaseId: frame.binding.leaseId,
+          bindingId: frame.binding.bindingId,
+          issuedAt: now,
+          expiresAt: now + 60_000,
+        };
+        const proof = signBotEnvelope(
+          {
+            schemaVersion: 1,
+            purpose: "node-proof",
+            issuer: nodeId,
+            audience: { kind: "device", deviceId: frame.binding.deviceId },
+            kid: nodeKeyFp,
+            payload: {
+              schemaVersion: 1,
+              challenge: issuedChallenge,
+              keyFingerprint: nodeKeyFp,
+            },
+          },
+          spoofNodeProof ? forgedNodeKey.privateKey : nodeKey.privateKey,
+        );
+        phase = "await_hello";
+        ws.send(encodeBotFrame({ t: "bot/challenge", proof }));
+        return;
+      }
+
+      if (phase === "await_hello") {
+        const frame = parseBotHandshakeFrame(JSON.parse(text));
+        assert.ok(frame && frame.t === "bot/hello", "second client frame must be bot/hello");
+        const verifiedApp = verifyBotAppProof(frame.proof, {
+          expectedChallenge: {
+            ...issuedChallenge,
+            audience: { kind: "bot-node", nodeId },
+          },
+          devicePublicKey: identity.publicKeyB64url,
+          deviceKeyFingerprint,
+          isChallengeConsumed: () => false,
+          time: { now: Date.now(), lastTrustedNow: Date.now(), trusted: true },
+          verify: platformEd25519Verify,
+          sha256Hex,
+        });
+        assert.equal(verifiedApp.ok, true, `server must accept real Ed25519 app-proof: ${JSON.stringify(verifiedApp)}`);
+        phase = "ready";
+        const now = Date.now();
+        ws.send(encodeBotFrame({
+          t: "bot/accepted",
+          context: {
+            schemaVersion: 1,
+            protocolVersion: BOT_PROTOCOL_VERSION,
+            nodeId,
+            botId,
+            accountId,
+            registrationId,
+            deviceId: identity.deviceId,
+            leaseId: expectedOffer.binding.leaseId,
+            bindingId: expectedOffer.binding.bindingId,
+            threadId: "thr_main",
+            negotiatedCaps: [BOT_CAP_CORE, BOT_CAP_SEARCH, BOT_CAP_SCHEDULES, BOT_CAP_ATTACHMENTS, BOT_CAP_CONFIRMATIONS],
+            limits: {
+              maxFrameBytes: BOT_DEFAULT_LIMITS.maxFrameBytes,
+              maxAttachmentBytes: BOT_DEFAULT_LIMITS.maxAttachmentBytes,
+              maxAttachmentChunkBytes: BOT_DEFAULT_LIMITS.maxAttachmentChunkBytes,
+              maxDeliverableChunkBytes: BOT_DEFAULT_LIMITS.maxDeliverableChunkBytes,
+              confirmationTtlMs: BOT_DEFAULT_LIMITS.confirmationTtlMs,
+            },
+            authEpoch: expectedOffer.lease.payload.authEpoch,
+            policyRevision: 1,
+            leaseExpiresAt: now + 300_000,
+            policyExpiresAt: now + 300_000,
+            selectedModel,
+            modelCatalog,
+            capabilityPacks: ["core", "search"],
+            activeTurn: activeTurnSnapshot,
+            pendingConfirmations,
+          },
+        }));
+        return;
+      }
+
+      const clientFrame = parseBotClientFrame(text);
+      if (clientFrame.t === "ping") {
+        ws.send(encodeBotFrame({ t: "pong", at: clientFrame.at }));
+        return;
+      }
+      if (clientFrame.t !== "req") return;
+      rpcCalls.push({ method: clientFrame.method, args: clientFrame.args });
+
+      const replyOk = result => ws.send(encodeBotFrame({ t: "res", id: clientFrame.id, ok: true, value: result }));
+      const replyErr = (code, message) => ws.send(encodeBotFrame({ t: "res", id: clientFrame.id, ok: false, error: { code, message, retryable: false } }));
+
+      switch (clientFrame.method) {
+        case "bot/history":
+          return replyOk({ threadId: "thr_main", items: history, nextCursor: null });
+        case "bot/schedule/list":
+          return replyOk({ schedules });
+        case "bot/schedule/create": {
+          const item = {
+            scheduleId: `sch_${schedules.length + 1}`,
+            botId,
+            threadId: "thr_main",
+            name: clientFrame.args.name ?? "新任务",
+            prompt: clientFrame.args.prompt,
+            ...(clientFrame.args.cron ? { cron: clientFrame.args.cron } : {}),
+            ...(clientFrame.args.runAt !== undefined ? { runAt: clientFrame.args.runAt } : {}),
+            timezone: clientFrame.args.timezone ?? "Asia/Shanghai",
+            status: "active",
+            createdAt: Date.now(),
+            updatedAt: Date.now(),
+          };
+          schedules = [...schedules, item];
+          return replyOk({ schedule: item });
+        }
+        case "bot/schedule/update": {
+          schedules = schedules.map(s =>
+            s.scheduleId === clientFrame.args.scheduleId
+              ? { ...s, ...clientFrame.args, updatedAt: Date.now() }
+              : s,
+          );
+          const updated = schedules.find(s => s.scheduleId === clientFrame.args.scheduleId);
+          return replyOk({ schedule: updated });
+        }
+        case "bot/schedule/pause":
+          schedules = schedules.map(s => s.scheduleId === clientFrame.args.scheduleId ? { ...s, status: "paused" } : s);
+          return replyOk({ ok: true });
+        case "bot/schedule/delete":
+          schedules = schedules.filter(s => s.scheduleId !== clientFrame.args.scheduleId);
+          return replyOk({ ok: true });
+        case "bot/model/set":
+          if (!modelCatalog.includes(clientFrame.args.model)) {
+            return replyErr("model/not-allowed", "模型不在白名单中");
+          }
+          selectedModel = clientFrame.args.model;
+          return replyOk({ model: selectedModel });
+        case "bot/turn/send":
+          if (turnHandler) return turnHandler(ws, clientFrame, replyOk, replyErr);
+          return replyOk({ turnId: "turn_default", status: "started" });
+        case "bot/turn/cancel":
+          activeTurnSnapshot = null;
+          return replyOk({ cancelled: true });
+        case "bot/turn/subscribe": {
+          const afterSeq = clientFrame.args.afterSeq ?? 0;
+          replyOk({ subscribed: true, turnId: clientFrame.args.turnId });
+          for (const evt of subscribeReplayEvents) {
+            if (evt.seq > afterSeq) ws.send(encodeBotFrame(evt));
+          }
+          return;
+        }
+        case "bot/confirm/respond": {
+          const confirmId = clientFrame.args.confirmId;
+          pendingConfirmations = pendingConfirmations.filter(c => c.confirmId !== confirmId);
+          replyOk({ accepted: true, confirmId });
+          ws.send(encodeBotFrame({
+            t: "bot/confirm/closed",
+            confirmId,
+            turnId: "turn_confirm",
+            threadId: "thr_main",
+            reason: clientFrame.args.decision.approved ? "approved" : "declined",
+            at: Date.now(),
+          }));
+          return;
+        }
+        case "bot/attachment/begin":
+          uploads.set(clientFrame.args.uploadId, { ...clientFrame.args, chunks: [] });
+          return replyOk({ uploadId: clientFrame.args.uploadId });
+        case "bot/attachment/chunk": {
+          const st = uploads.get(clientFrame.args.uploadId);
+          st.chunks.push(Buffer.from(clientFrame.args.data, "base64"));
+          return replyOk({ seq: clientFrame.args.seq });
+        }
+        case "bot/attachment/commit": {
+          const st = uploads.get(clientFrame.args.uploadId);
+          const full = Buffer.concat(st.chunks);
+          assert.equal(sha256Hex(full), clientFrame.args.sha256);
+          return replyOk({
+            attachment: {
+              attachmentId: `att_${clientFrame.args.uploadId}`,
+              fileName: st.fileName,
+              mimeType: st.mimeType,
+              bytes: full.length,
+              sha256: clientFrame.args.sha256,
+            },
+          });
+        }
+        case "bot/deliverable/read": {
+          const item = deliverables.get(clientFrame.args.deliverableId);
+          if (!item) return replyErr("deliverable/not-found", "not found");
+          const offset = clientFrame.args.offset ?? 0;
+          const maxBytes = clientFrame.args.maxBytes ?? item.chunkSize ?? 8;
+          const slice = item.bytes.subarray(offset, Math.min(offset + maxBytes, item.bytes.length));
+          const eof = offset + slice.length >= item.bytes.length;
+          return replyOk({
+            deliverableId: item.deliverableId,
+            fileName: item.fileName,
+            mimeType: item.mimeType,
+            bytes: item.bytes.length,
+            sha256: item.sha256,
+            offset,
+            length: slice.length,
+            data: Buffer.from(slice).toString("base64"),
+            eof,
+          });
+        }
+        default:
+          return replyErr("protocol/unknown-method", `unknown ${clientFrame.method}`);
+      }
+    });
+  });
+
+  const session = {
+    platformId,
+    platformOrigin,
+    accountId,
+    loginSessionId,
+    deviceId: identity.deviceId,
+    deviceKeyFingerprint,
+    username: "e2e",
+    displayName: "E2E User",
+    role: "user",
+    accessExpiresAt: Date.now() + 900_000,
+    absoluteExpiresAt: Date.now() + 86_400_000,
+  };
+
+  const botDirItem = {
+    nodeId,
+    nodeDisplayName: "E2E Bot Node",
+    bot: {
+      botId,
+      displayName: "Research Bot",
+      description: "Deep research assistant",
+      avatar: null,
+      capabilityPacks: ["core", "search"],
+      allowedModels: modelCatalog,
+    },
+    role: "user",
+    grantEpoch: 3,
+    presence: "online",
+    presenceValidForMs: 30_000,
+  };
+
+  const account = {
+    getAuthorizedSession: () => session,
+    currentGeneration: () => ({ bootId: "boot_e2e", connectionGeneration: 1, taskGeneration: 1 }),
+    sampleTrustedTime: () => ({ now: Date.now(), lastTrustedNow: Date.now(), trusted: true }),
+    ensureBusinessTime: async () => ({ ok: true, value: { now: Date.now(), lastTrustedNow: Date.now(), trusted: true } }),
+    listBots: async () => ({ ok: true, value: { supported: true, bots: [botDirItem] } }),
+    connectBot: async ({ nodeId: targetNodeId, botId: targetBotId, registrationId: regId }) => {
+      if (connectOffline) return { ok: false, error: "network", retryable: true };
+      const now = Date.now();
+      const leaseId = "lease_" + b64urlEncode(randomBytes(16));
+      const bindingId = computeBotBindingId(
+        {
+          platformId,
+          platformOrigin,
+          accountId,
+          registrationId: regId,
+          deviceId: identity.deviceId,
+          deviceKeyFingerprint,
+          nodeId: targetNodeId,
+          nodeKeyFingerprint: nodeKeyFp,
+          botId: targetBotId,
+        },
+        sha256Hex,
+      );
+      const binding = {
+        schemaVersion: 1,
+        nodeId: targetNodeId,
+        botId: targetBotId,
+        accountId,
+        registrationId: regId,
+        deviceId: identity.deviceId,
+        platformId,
+        platformOrigin,
+        deviceKeyFingerprint,
+        bindingId,
+        transport: "public-wss",
+        socketUrl: "wss://bot.example.com/bot/v1",
+        tlsSpkiSha256B64: null,
+        nodePublicKey: b64urlEncode(nodePub),
+        nodeKeyFingerprint: nodeKeyFp,
+        definitionRevision: 1,
+        grantEpoch: 3,
+        leaseId,
+        expiresAt: now + 300_000,
+      };
+      const lease = signBotEnvelope(
+        {
+          schemaVersion: 1,
+          purpose: "bot-lease",
+          issuer: platformId,
+          audience: { kind: "bot-node", nodeId: targetNodeId },
+          kid: issuerKid,
+          payload: {
+            schemaVersion: 1,
+            nodeId: targetNodeId,
+            botId: targetBotId,
+            accountId,
+            registrationId: regId,
+            deviceId: identity.deviceId,
+            leaseId,
+            loginSessionId,
+            deviceKeyFingerprint,
+            authEpoch: { account: 1, node: 1, registration: 1, botGrant: 3 },
+            policyRevision: 1,
+            issuedAt: now,
+            expiresAt: now + 300_000,
+            loginAbsoluteExpiresAt: session.absoluteExpiresAt,
+          },
+        },
+        issuerKey.privateKey,
+      );
+      return { ok: true, value: { schemaVersion: 1, binding, lease } };
+    },
+  };
+
+  const storage = createMemoryStore();
+  const cache = new BotCache(storage);
+  await cache.init(session);
+  const publicTransport = createNodePublicWssTransport({
+    resolveTestUrl: () => `ws://127.0.0.1:${wsPort}${BOT_PROTOCOL_PATH}`,
+  });
+  const revokedEvents = [];
+  const store = new BotStore({
+    account,
+    crypto,
+    publicTransport,
+    cache,
+    heartbeatIntervalMs: 60_000,
+    onBotRevoked: evt => revokedEvents.push(evt),
+  });
+  store.syncSession();
+  store.confirmRegistration({ registrationId, epoch: 1 });
+  store.setForeground(true);
+  t.after(() => store.closeBot());
+
+  return {
+    nodeId,
+    botId,
+    accountId,
+    store,
+    cache,
+    history,
+    deliverables,
+    rpcCalls,
+    activeSockets,
+    revokedEvents,
+    setSpoofNodeProof: v => { spoofNodeProof = v; },
+    setConnectOffline: v => { connectOffline = v; },
+    setTurnHandler: fn => { turnHandler = fn; },
+    setActiveTurnSnapshot: snap => { activeTurnSnapshot = snap; },
+    setSubscribeReplayEvents: evts => { subscribeReplayEvents = evts; },
+    setPendingConfirmations: list => { pendingConfirmations = list; },
+  };
+}
+
+test("BotStore completes 4-step Ed25519 handshake, streams turns, persists BotCache, and falls back to offline read-only", async t => {
+  const h = await createBotTestHarness(t);
+  await h.store.refreshDirectory();
+  assert.equal(h.store.getSnapshot().bots.length, 1);
+
+  h.setTurnHandler((ws, frame, replyOk) => {
+    const turnId = "turn_stream_1";
+    const now = Date.now();
+    replyOk({ turnId, status: "started" });
+    setTimeout(() => {
+      ws.send(encodeBotFrame({
+        t: "bot/turn/started",
+        turnId,
+        requestId: frame.args.requestId,
+        threadId: "thr_main",
+        seq: 1,
+        model: "deepseek-chat",
+        startedAt: now,
+      }));
+      ws.send(encodeBotFrame({
+        t: "bot/tool/progress",
+        turnId,
+        threadId: "thr_main",
+        seq: 2,
+        toolCallId: "tc_1",
+        toolName: "web_search",
+        phase: "started",
+        summary: "正在搜索",
+        at: now + 1,
+      }));
+      ws.send(encodeBotFrame({
+        t: "bot/turn/delta",
+        turnId,
+        threadId: "thr_main",
+        seq: 3,
+        kind: "text",
+        delta: "调研结果：",
+        at: now + 2,
+      }));
+      ws.send(encodeBotFrame({
+        t: "bot/turn/delta",
+        turnId,
+        threadId: "thr_main",
+        seq: 4,
+        kind: "text",
+        delta: "一切顺利。",
+        at: now + 3,
+      }));
+      h.history.push(
+        { messageId: "h_3", role: "user", text: frame.args.text, createdAt: now + 4 },
+        { messageId: "h_4", role: "assistant", text: "调研结果：一切顺利。", createdAt: now + 5 },
+      );
+      ws.send(encodeBotFrame({
+        t: "bot/turn/terminal",
+        turnId,
+        requestId: frame.args.requestId,
+        threadId: "thr_main",
+        seq: 5,
+        status: "completed",
+        text: "调研结果：一切顺利。",
+        deliverables: [],
+        finishedAt: now + 6,
+      }));
+    }, 10);
+  });
+
+  await h.store.openBot(h.nodeId, h.botId);
+  assert.equal(h.store.getSnapshot().active?.connectionState, "connected", `lastError: ${h.store.getSnapshot().active?.lastError}`);
+  assert.equal(h.store.getSnapshot().active?.messages.length, 2);
+
+  const sent = await h.store.sendMessage("帮我查一下最新进展");
+  assert.equal(sent.ok, true);
+  await waitFor(() => h.store.getSnapshot().active?.streaming === null && h.store.getSnapshot().active?.messages.some(m => m.text.includes("一切顺利")));
+  await h.cache.flush();
+
+  // Close and reopen while offline -> must show encrypted BotCache in offlineReadOnly mode!
+  h.store.closeBot();
+  h.setConnectOffline(true);
+  await h.store.openBot(h.nodeId, h.botId);
+  const offlineActive = h.store.getSnapshot().active;
+  assert.equal(offlineActive?.offlineReadOnly, true);
+  assert.equal(offlineActive?.connectionState, "offline");
+  assert.ok(offlineActive?.messages.some(m => m.text.includes("一切顺利")));
+});
+
+test("BotStore rejects spoofed node-proof with auth/node-key-mismatch", async t => {
+  const h = await createBotTestHarness(t);
+  h.setSpoofNodeProof(true);
+  await h.store.openBot(h.nodeId, h.botId);
+  const active = h.store.getSnapshot().active;
+  assert.notEqual(active?.connectionState, "connected");
+  assert.equal(h.rpcCalls.length, 0, "no RPC may be sent after failed node-proof verification");
+});
+
+test("BotStore enforces NO auto-replay on unknown turns, supports reconnect subscribe afterSeq, models, confirmations, schedules, attachments, deliverables, and revocation", async t => {
+  const h = await createBotTestHarness(t);
+  await h.store.refreshDirectory();
+  await h.store.openBot(h.nodeId, h.botId);
+  assert.equal(h.store.getSnapshot().active?.connectionState, "connected", `lastError: ${h.store.getSnapshot().active?.lastError}`);
+
+  // 1) Whitelist model switch succeeds; non-whitelist fails.
+  assert.equal(await h.store.setModel("deepseek-reasoner"), true);
+  assert.equal(h.store.getSnapshot().active?.selectedModel, "deepseek-reasoner");
+  assert.equal(await h.store.setModel("evil-unlisted-model"), false);
+  assert.equal(h.store.getSnapshot().active?.selectedModel, "deepseek-reasoner");
+
+  // 2) Unknown turn outcome blocks duplicate sends and NEVER auto-replays.
+  let sendCount = 0;
+  h.setTurnHandler((_ws, _frame, replyOk) => {
+    sendCount++;
+    replyOk({ turnId: "turn_unk", status: "unknown" });
+  });
+  const unkRes = await h.store.sendMessage("请发邮件");
+  assert.equal(unkRes.ok, false);
+  assert.equal(unkRes.code, "turn/result-unknown");
+  assert.equal(h.store.getSnapshot().active?.inFlightRequest?.outcome, "unknown");
+  const blocked = await h.store.sendMessage("再次尝试");
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.code, "turn/result-unknown");
+  assert.equal(sendCount, 1, "unknown turn must NEVER auto-replay or allow un-reconciled re-send");
+  await h.store.reconcileUnknownTurn();
+  assert.equal(h.store.getSnapshot().active?.inFlightRequest, null);
+  assert.equal(sendCount, 1);
+
+  // 3) Reconnect mid-turn uses `bot/turn/subscribe({ afterSeq })`.
+  h.setActiveTurnSnapshot({
+    turnId: "turn_resume_1",
+    requestId: "req_r1",
+    threadId: "thr_main",
+    status: "running",
+    model: "deepseek-reasoner",
+    startedAt: Date.now() - 1000,
+    lastSeq: 5,
+  });
+  h.setSubscribeReplayEvents([
+    { t: "bot/turn/delta", turnId: "turn_resume_1", threadId: "thr_main", seq: 6, kind: "text", delta: "断线恢复续传成功", at: Date.now() },
+    { t: "bot/turn/terminal", turnId: "turn_resume_1", requestId: "req_r1", threadId: "thr_main", seq: 7, status: "completed", text: "断线恢复续传成功", deliverables: [], finishedAt: Date.now() + 1 },
+  ]);
+  await h.store.reconnectActive();
+  await waitFor(() => h.rpcCalls.some(c => c.method === "bot/turn/subscribe"));
+  assert.ok(h.rpcCalls.some(c => c.method === "bot/turn/subscribe" && c.args.turnId === "turn_resume_1"));
+  h.setActiveTurnSnapshot(null);
+
+  // 4) Confirmation card: single-submit + bot/confirm/closed synchronization.
+  const confirmPayload = {
+    confirmId: "cfm_42",
+    turnId: "turn_confirm",
+    toolCallId: "tc_42",
+    toolName: "browser_submit",
+    title: "提交表单",
+    summary: "确认提交公开表单",
+    argsDigest: "a".repeat(64),
+    argsPreview: { url: "https://example.org/form" },
+    createdAt: Date.now(),
+    expiresAt: Date.now() + 60_000,
+  };
+  for (const sock of h.activeSockets) {
+    sock.send(encodeBotFrame({ t: "bot/confirm/request", turnId: "turn_confirm", threadId: "thr_main", seq: 10, confirmation: confirmPayload }));
+  }
+  await waitFor(() => h.store.getSnapshot().active?.pendingConfirmations.length === 1);
+  const [firstResp, secondResp] = await Promise.all([
+    h.store.respondConfirmation("cfm_42", { approved: true }),
+    h.store.respondConfirmation("cfm_42", { approved: true }),
+  ]);
+  assert.equal(firstResp, true);
+  assert.equal(secondResp, false, "single-submit guard must block concurrent duplicate confirmation");
+  await waitFor(() => h.store.getSnapshot().active?.pendingConfirmations.length === 0);
+
+  // 5) Personal schedules CRUD.
+  const created = await h.store.createSchedule({ name: "晚报", prompt: "汇总", cron: "0 20 * * *", timezone: "Asia/Shanghai" });
+  assert.equal(created.name, "晚报");
+  await h.store.pauseSchedule(created.scheduleId);
+  assert.equal(h.store.getSnapshot().active?.schedules.find(s => s.scheduleId === created.scheduleId)?.status, "paused");
+  await h.store.resumeSchedule(created.scheduleId);
+  assert.equal(h.store.getSnapshot().active?.schedules.find(s => s.scheduleId === created.scheduleId)?.status, "active");
+  await h.store.deleteSchedule(created.scheduleId);
+  assert.equal(h.store.getSnapshot().active?.schedules.some(s => s.scheduleId === created.scheduleId), false);
+
+  // 6) Chunked attachment upload + disallowed MIME rejection.
+  await assert.rejects(
+    () => h.store.uploadAttachment({ fileName: "bad.exe", mimeType: "application/x-msdownload", bytes: new Uint8Array([1, 2, 3]) }),
+    err => err.code === "attachment/mime-not-allowed",
+  );
+  const uploaded = await h.store.uploadAttachment({
+    fileName: "notes.md",
+    mimeType: "text/markdown",
+    bytes: utf8("# Hello Bot\nThis is a test attachment."),
+  });
+  assert.equal(uploaded.fileName, "notes.md");
+  assert.equal(uploaded.mimeType, "text/markdown");
+
+  // 7) Chunked deliverable read with SHA-256 verification + corrupted digest rejection.
+  const reportBytes = utf8("# Final Report\nLine 1\nLine 2\nLine 3");
+  h.deliverables.set("deliv_ok", {
+    deliverableId: "deliv_ok",
+    fileName: "report.md",
+    mimeType: "text/markdown",
+    bytes: reportBytes,
+    sha256: sha256Hex(reportBytes),
+    chunkSize: 10,
+  });
+  const loaded = await h.store.readDeliverable("deliv_ok");
+  assert.equal(Buffer.from(loaded.bytes).toString("utf8"), "# Final Report\nLine 1\nLine 2\nLine 3");
+
+  h.deliverables.set("deliv_bad", {
+    deliverableId: "deliv_bad",
+    fileName: "tampered.md",
+    mimeType: "text/markdown",
+    bytes: reportBytes,
+    sha256: "0".repeat(64),
+    chunkSize: 16,
+  });
+  await assert.rejects(() => h.store.readDeliverable("deliv_bad"));
+
+  // 8) In-flight `bot/access/revoked` disconnects immediately and retires BotCache!
+  await h.cache.flush();
+  assert.ok(h.cache.getActiveHistory(h.nodeId, h.botId), "cache should hold history before revocation");
+  for (const sock of h.activeSockets) {
+    sock.send(encodeBotFrame({
+      t: "bot/access/revoked",
+      nodeId: h.nodeId,
+      botId: h.botId,
+      accountId: h.accountId,
+      reason: "grant_revoked",
+      at: Date.now(),
+    }));
+  }
+  await waitFor(() => h.store.getSnapshot().active?.connectionState === "revoked");
+  assert.equal(h.revokedEvents.length, 1);
+  assert.equal(h.revokedEvents[0].reason, "grant_revoked");
+  assert.equal(h.cache.getActiveHistory(h.nodeId, h.botId), null, "revocation must immediately retire cached history");
+});

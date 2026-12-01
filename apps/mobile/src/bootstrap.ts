@@ -41,10 +41,12 @@ import { createSecureStore } from "./storage/secure-store.ts";
 import { createPluginClipboard } from "./plugins/clipboard.ts";
 import { createTempDownloadSink, deleteTempFile } from "./preview/save-to-phone.ts";
 import {
+  createNativeBotTailnetTransport,
   createNativeCrypto,
   createNativePlatformNotificationBridge,
   createNativePlatformStore,
   createNativePlatformTransport,
+  createNativePublicWssTransport,
   createNativeTailnet,
   createNativeTransport,
   createNativeUpdateBridge,
@@ -53,6 +55,7 @@ import {
 import { getNativeModule } from "../modules/dsh-mobile-native/index.ts";
 import { getNativePlatformPush } from "../modules/dsh-mobile-native/push.ts";
 import { createPlatformAccountClient, type PlatformAccountClient } from "./agent/platform-account.ts";
+import { shouldActivateWorkbenchOverlay } from "./agent/platform-admission-policy.ts";
 import { PlatformOverlay } from "./agent/platform-overlay.ts";
 import { platformSha256 } from "./agent/platform-verify.ts";
 import { createPlatformNotificationRuntime } from "./native/platform-notification-runtime.ts";
@@ -64,6 +67,8 @@ import { PlatformOfflineOutbox } from "./store/platform-outbox.ts";
 import { allowsCachedHost, computerPresence, PlatformComputers } from "./store/platform-computers.ts";
 import { PlatformBackground } from "./store/platform-background.ts";
 import { PlatformPush } from "./store/platform-push.ts";
+import { BotCache } from "./store/bot-cache.ts";
+import { BotStore } from "./store/bot-store.ts";
 import type { PlatformHostPreferences } from "./store/platform-host-preferences.ts";
 import { createPlatformHostPreferences } from "./store/platform-host-preferences.ts";
 import { createPlatformNotificationTaps } from "./native/platform-notification-taps.ts";
@@ -126,6 +131,8 @@ export async function createAppDependencies(): Promise<AppDependencies> {
   let platformComputers: PlatformComputers | undefined;
   let platformBackground: PlatformBackground | undefined;
   let platformPush: PlatformPush | undefined;
+  let botCache: BotCache | undefined;
+  let botStore: BotStore | undefined;
   let update: ApkUpdateBridge | undefined;
   if (PLATFORM_ORIGIN !== "" && PLATFORM_AUTHORITY_ID !== "") {
     try {
@@ -141,6 +148,9 @@ export async function createAppDependencies(): Promise<AppDependencies> {
       const platformStorage = createNativePlatformStore();
       const recent = new PlatformRecentSessions(platformStorage);
       const outbox = new PlatformOfflineOutbox(platformStorage);
+      const localBotCache = new BotCache(platformStorage);
+      const publicWssTransport = createNativePublicWssTransport();
+      const botTailnetTransport = createNativeBotTailnetTransport();
       const platformClient = createPlatformAccountClient({
         transport: platformTransport,
         crypto,
@@ -159,6 +169,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
             platformPush?.invalidate();
             platformBackground?.invalidate();
             platformBusiness?.invalidateConnections();
+            botStore?.invalidate();
             recent.setSession(null);
             outbox.setSession(null);
             platformOverlay?.invalidate();
@@ -169,6 +180,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
           if (platformPush?.invalidate() === false) throw new Error("Local push retirement failed");
           await recent.retireLogin();
           await outbox.retireLogin();
+          await (botStore ? botStore.retireLogin() : localBotCache.retireLogin());
         },
         onRegistrationChanged: () => platformOverlay?.refresh(),
         onScopeRetired: async (scope) => {
@@ -184,7 +196,18 @@ export async function createAppDependencies(): Promise<AppDependencies> {
       }
       await recent.init(platformClient.getAuthorizedSession());
       await outbox.init(platformClient.getAuthorizedSession());
+      await localBotCache.init(platformClient.getAuthorizedSession());
       platformOutbox = outbox;
+      botCache = localBotCache;
+      const localBotStore = new BotStore({
+        account: platformClient,
+        crypto,
+        publicTransport: publicWssTransport,
+        pinnedTransport: botTailnetTransport,
+        cache: localBotCache,
+      });
+      localBotStore.syncSession();
+      botStore = localBotStore;
       const computers = new PlatformComputers({ account: platformClient, storage: platformStorage,
         onListVerified: allowed => platformBusiness?.reconcileHosts(allowed) });
       computers.syncSession();
@@ -209,10 +232,26 @@ export async function createAppDependencies(): Promise<AppDependencies> {
         nativeLoginKey = notifications.setLogin(next) ? next : null;
         platformPush?.schedule();
       };
+      const computeOverlayRequired = (): boolean => {
+        const session = platformClient.getAuthorizedSession();
+        if (!session) return false;
+        const dir = computers.getSnapshot();
+        const authorizedHostCount = (dir.rows ?? []).filter(row => allowsCachedHost(row, session.accountId)).length;
+        return shouldActivateWorkbenchOverlay({
+          authorizedHostCount,
+          cachedHostCount: recent.getSnapshot().hosts.length,
+          hasActiveScope: platformClient.getScope() !== null,
+        });
+      };
+      const syncOverlayRequirement = () => {
+        platformOverlay?.setOverlayRequired(computeOverlayRequired());
+      };
       platformClient.subscribeSession(() => {
         computers.syncSession();
+        localBotStore.syncSession();
         recent.setSession(platformClient.getAuthorizedSession());
         outbox.setSession(platformClient.getAuthorizedSession());
+        syncOverlayRequirement();
         syncNativeLogin();
         platformBackground?.schedule();
       });
@@ -237,10 +276,12 @@ export async function createAppDependencies(): Promise<AppDependencies> {
       });
       const business = platformBusiness;
       platformOverlay = new PlatformOverlay(platformClient, tailnet, {
+        overlayRequired: computeOverlayRequired(),
         onRegistrationChecked: registration => {
           if (!registration) platformPush?.invalidate();
           const previous = computers.getRegistration();
           computers.confirmRegistration(registration);
+          localBotStore.confirmRegistration(registration);
           if (previous && (registration?.registrationId !== previous.registrationId || registration.epoch !== previous.epoch)) {
             platformBackground?.invalidate();
             business.invalidateConnections();
@@ -252,6 +293,8 @@ export async function createAppDependencies(): Promise<AppDependencies> {
         },
       });
       const overlay = platformOverlay;
+      recent.subscribe(syncOverlayRequirement);
+      computers.subscribe(syncOverlayRequirement);
       platformBackground = new PlatformBackground({
         admission: () => {
           const session = platformClient.getAuthorizedSession();
@@ -324,6 +367,8 @@ export async function createAppDependencies(): Promise<AppDependencies> {
       platformAccount = undefined;
       platformBusiness = undefined;
       platformOverlay = undefined;
+      botCache = undefined;
+      botStore = undefined;
     }
   }
 
@@ -401,6 +446,8 @@ export async function createAppDependencies(): Promise<AppDependencies> {
     ...(platformComputers ? { platformComputers } : {}),
     ...(platformBackground ? { platformBackground } : {}),
     ...(platformPush ? { platformPush } : {}),
+    ...(botCache ? { botCache } : {}),
+    ...(botStore ? { botStore } : {}),
     ...(platformBusiness ? { observePlatformNotificationTaps: createPlatformNotificationTaps(nativeModule) } : {}),
     notificationSettings: createNotificationSettings(nativeModule),
     diagnostics: createAppDiagnostics({

@@ -10,6 +10,10 @@ import {
   sha256,
   toHex,
   utf8,
+  PLATFORM_APP_BOTS_PATH,
+  PLATFORM_APP_BOT_PUSH_PREFERENCES_PATH,
+  PLATFORM_APP_BOT_PUSH_RESOLVE_PATH,
+  PLATFORM_APP_BOT_PUSH_STATUS_PATH,
   PLATFORM_APP_PROFILE_NAME_PATH,
   PLATFORM_APP_PROFILE_PASSWORD_PATH,
   PLATFORM_APP_PROFILE_PATH,
@@ -22,11 +26,13 @@ import {
   PLATFORM_APP_PUSH_WEBHOOK_SAVE_PATH,
   PLATFORM_APP_PUSH_WEBHOOK_TEST_PATH,
   PLATFORM_APP_VERSION_REPORT_PATH,
+  PLATFORM_BOT_CONNECT_PATH,
   PLATFORM_BUSINESS_BINDINGS_PATH,
   PLATFORM_BUSINESS_CONNECT_PATH,
   PLATFORM_OVERLAY_ENROLL_PATH,
   PLATFORM_OVERLAY_NODES_PATH,
   PLATFORM_PUSH_CAPABILITIES_PATH,
+  type AppBotDirectoryItem,
   type BusinessLease,
   type PhoneRegistration,
   type PlatformAppVersionReport,
@@ -64,6 +70,8 @@ export const diagnosticPaths: ReadonlySet<string> = new Set([
   PLATFORM_APP_PROFILE_PATH, PLATFORM_APP_PROFILE_NAME_PATH, PLATFORM_APP_PROFILE_PASSWORD_PATH,
   PLATFORM_PUSH_CAPABILITIES_PATH, PLATFORM_APP_PUSH_CHANNEL_PATH, PLATFORM_APP_PUSH_PREFERENCES_PATH, PLATFORM_APP_PUSH_RESOLVE_PATH, PLATFORM_APP_PUSH_STATUS_PATH,
   PLATFORM_APP_PUSH_WEBHOOKS_PATH, PLATFORM_APP_PUSH_WEBHOOK_SAVE_PATH, PLATFORM_APP_PUSH_WEBHOOK_DELETE_PATH, PLATFORM_APP_PUSH_WEBHOOK_TEST_PATH,
+  PLATFORM_APP_BOTS_PATH, PLATFORM_BOT_CONNECT_PATH,
+  PLATFORM_APP_BOT_PUSH_PREFERENCES_PATH, PLATFORM_APP_BOT_PUSH_STATUS_PATH, PLATFORM_APP_BOT_PUSH_RESOLVE_PATH,
 ]);
 
 /** Durable platform trust-anchor store key (keyset + key history). Holds no credentials/business state. */
@@ -135,6 +143,14 @@ export interface PlatformBusinessConnectBundle {
   readonly activation: PlatformActivation;
   readonly presence: PlatformInstancePresence | null;
 }
+
+export type AppBotsDirectoryResult =
+  | { readonly supported: true; readonly bots: readonly AppBotDirectoryItem[] }
+  | {
+      readonly supported: false;
+      readonly bots: readonly AppBotDirectoryItem[];
+      readonly reason: "gateway-unsupported" | "keyset-upgrade-required";
+    };
 
 /** Why the current account/connection was invalidated (drives a synchronous business teardown). */
 export type PlatformInvalidationReason = "logout" | "switch" | "expired" | "key-loss";

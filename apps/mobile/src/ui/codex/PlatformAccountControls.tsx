@@ -7,7 +7,8 @@ import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
 
 export const overlayLabels: Record<PlatformOverlayState, string> = {
   idle: "正在检查手机登记", unregistered: "此手机尚未登记", pending: "手机已登记，等待管理员批准",
-  blocked: "此设备的托管网络已受限，请联系管理员", enrolling: "登记已批准，正在加入托管网络",
+  blocked: "此设备的托管网络已受限，请联系管理员", approved: "手机已获批（工作台按需启用网络）",
+  enrolling: "登记已批准，正在加入托管网络",
   reporting: "正在向平台确认网络状态", ready: "手机已登记，托管网络就绪", retrying: "正在重试托管网络连接",
 };
 const noSubscription = () => () => {};

@@ -1,4 +1,9 @@
-import { PLATFORM_ERROR_CODES } from "@dsh-mobile/protocol";
+import {
+  BOT_ERROR_CODES,
+  BOT_HANDSHAKE_REJECT_CODES,
+  BOT_KEYSET_UPGRADE_REQUIRED_CODE,
+  PLATFORM_ERROR_CODES,
+} from "@dsh-mobile/protocol";
 
 export type PlatformConnectStage = "syncTime" | "binding" | "activate" | "ws" | "handshake" | "acceptScope";
 
@@ -36,11 +41,17 @@ export interface PlatformRequestDiagnostic {
 // Only protocol constants and known native failures can be copied to the clipboard. A free-form
 // code may contain the same sensitive values as an exception message or a response body.
 const knownCodes: ReadonlySet<string> = new Set([
-  ...PLATFORM_ERROR_CODES, "protocol/incompatible",
+  ...PLATFORM_ERROR_CODES,
+  ...BOT_ERROR_CODES,
+  ...BOT_HANDSHAKE_REJECT_CODES,
+  BOT_KEYSET_UPGRADE_REQUIRED_CODE,
+  "protocol/incompatible",
   "binding-invalid", "connection-unavailable", "stale-generation", "time-untrusted",
   "ERR_INVALID_ARGUMENT", "ERR_URL_NOT_SECURE", "ERR_UNEXPECTED_BINARY_FRAME", "ERR_TLS_PIN_MISMATCH",
   "ERR_SOCKET_CLOSED", "ERR_SOCKET_UNKNOWN", "ERR_SOCKET_SEND_FAILED", "ERR_TRANSPORT", "ERR_REQUEST_CANCELLED",
   "ERR_BRIDGE_ENDPOINT_NOT_FOUND", "ERR_BRIDGE_UNAVAILABLE",
+  "ERR_PUBLIC_WSS_POLICY", "ERR_PUBLIC_WSS_REDIRECT", "ERR_PUBLIC_WSS_FRAME_TOO_LARGE",
+  "ERR_PUBLIC_WSS_STALE_GENERATION", "ERR_PUBLIC_WSS_BINARY_FRAME",
   "ERR_TAILNET_PAUSED", "ERR_TAILNET_NOT_READY", "ERR_TAILNET_START", "ERR_NATIVE",
   "ERR_IDENTITY_STORAGE", "ERR_IDENTITY_NOT_INITIALIZED",
   "storage/invalid-key", "storage/read", "storage/write", "storage/delete", "storage/decrypt",

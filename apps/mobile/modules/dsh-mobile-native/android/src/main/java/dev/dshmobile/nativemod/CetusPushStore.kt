@@ -108,19 +108,21 @@ internal class CetusPushStore(context: Context) {
       floor in 0..CetusPushPolicy.MAX_SAFE_INTEGER && (prepared == null || prepared == floor) &&
       (active == null || active == floor && prepared == null) &&
       (active == null && prepared == null || scope != null && tokenVersion != null))
-    val preferences = obj.getJSONObject("preferences").decode(MAX_HOSTS) { hostId, value ->
-      check(CetusPushPolicy.hostId.matches(hostId) && value is JSONObject)
+    val preferences = obj.getJSONObject("preferences").decode(MAX_HOSTS) { targetId, value ->
+      check(CetusPushPolicy.isValidTarget(targetId) && value is JSONObject)
+      val isBot = CetusPushPolicy.isBotTarget(targetId)
+      val allowedKinds = CetusPushPolicy.allowedKindsForTarget(targetId)
       val revision = requireNotNull(CetusPushPolicy.positiveInteger(value.get("revision")))
       val kinds = value.getJSONArray("kinds").let { array ->
-        check(array.length() <= CetusPushPolicy.kinds.size)
+        check(array.length() <= allowedKinds.size)
         (0 until array.length()).map { array.getString(it) }.toSet().also {
-          check(it.size == array.length() && CetusPushPolicy.kinds.containsAll(it))
+          check(it.size == array.length() && allowedKinds.containsAll(it))
         }
       }
       val intent = CetusPushPolicy.Preference(revision, kinds)
       value.optJSONObject("subscriptions")?.let { subscriptions ->
         check(active != null)
-        requireNotNull(intent.apply(revision, subscriptions.decode(CetusPushPolicy.kinds.size) { _, id -> id as String }))
+        requireNotNull(intent.apply(revision, subscriptions.decode(allowedKinds.size) { _, id -> id as String }, isBot = isBot))
       } ?: intent
     }
     val seen = obj.getJSONObject("seen").decode(CetusPushPolicy.MAX_SEEN) { key, value ->
@@ -128,7 +130,7 @@ internal class CetusPushStore(context: Context) {
       requireNotNull(CetusPushPolicy.positiveInteger(value))
     }
     val opens = obj.getJSONObject("opens").decode(MAX_OPENS) { deliveryId, value ->
-      check(active != null && CetusPushPolicy.deliveryId.matches(deliveryId) && value is JSONObject)
+      check(active != null && CetusPushPolicy.isValidDelivery(deliveryId) && value is JSONObject)
       val eventKey = value.getString("eventKey")
       check(CetusPushPolicy.fingerprint.matches(eventKey))
       CetusPushOpen(value.getString("token"), value.getString("hostId"), value.getString("subscriptionId"), eventKey,
@@ -168,7 +170,7 @@ internal class CetusPushStore(context: Context) {
   }
 
   companion object {
-    const val MAX_HOSTS = 128
+    const val MAX_HOSTS = 256
     const val MAX_OPENS = 64
   }
 }

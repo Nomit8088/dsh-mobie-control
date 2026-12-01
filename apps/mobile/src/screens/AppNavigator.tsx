@@ -10,6 +10,7 @@ import { PlatformChatScreen } from "./PlatformChatScreen.tsx";
 import { PlatformCachedChatScreen, type SessionRecoveryStatus } from "./PlatformCachedChatScreen.tsx";
 import { PlatformHomeScreen } from "./PlatformHomeScreen.tsx";
 import { PlatformNasScreen } from "./PlatformNasScreen.tsx";
+import { BotChatScreen } from "./BotChatScreen.tsx";
 import { LocalAssistantScreen } from "./LocalAssistantScreen.tsx";
 import { DeviceControlScreen } from "./DeviceControlScreen.tsx";
 import { SettingsAboutScreen, SettingsAppearanceScreen, SettingsNotificationsScreen, SettingsScreen } from "./SettingsScreen.tsx";
@@ -179,6 +180,17 @@ export function AppNavigator() {
     return () => { revision++; stopOnline?.(); stopPush?.(); };
   }, [business, observePlatformNotificationTaps, platformComputers, platformPush, ready, store]);
 
+  useEffect(() => {
+    if (!ready || !platformPush) return;
+    return platformPush.observeBotOpens((target, authorized) => {
+      if (draftBusy.current || AppState.currentState !== "active" || !authorized()) return;
+      setNewSession(null);
+      store.setState({
+        routes: [{ name: "home" }, { name: "bot_chat", nodeId: target.nodeId, botId: target.botId }],
+      });
+    }, () => Alert.alert("无法打开提醒", "该 Bot 提醒已过期，或当前无法访问该 Bot。"));
+  }, [platformPush, ready, store]);
+
   if (!ready) {
     return (
       <View style={{ flex: 1, alignItems: "center", justifyContent: "center", backgroundColor: colors.bg, gap: metrics.space.md }}>
@@ -237,5 +249,6 @@ export function AppNavigator() {
     {route.name === "settings_about" && <SettingsAboutScreen />}
     {route.name === "device_control" && <DeviceControlScreen />}
     {route.name === "local_assistant" && <LocalAssistantScreen />}
+    {route.name === "bot_chat" && <BotChatScreen key={`${route.nodeId}:${route.botId}`} nodeId={route.nodeId} botId={route.botId} />}
   </View>;
 }

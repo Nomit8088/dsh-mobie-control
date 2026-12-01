@@ -1,4 +1,12 @@
-import { PUSH_CAPABILITY, type PushKind, type PushResolveResponse, type PushStatusResponse } from "@dsh-mobile/protocol";
+import {
+  PUSH_CAPABILITY,
+  isBotPushDeliveryId,
+  type BotPushKind,
+  type BotPushResolveResponse,
+  type PushKind,
+  type PushResolveResponse,
+  type PushStatusResponse,
+} from "@dsh-mobile/protocol";
 import type { PlatformAccountClient } from "../agent/platform-account.ts";
 import type { NativePlatformPush, NativePushScope, NativePushState } from "../../modules/dsh-mobile-native/push.ts";
 import type { PlatformHostPreferences, PlatformReminderKind } from "./platform-host-preferences.ts";
@@ -23,7 +31,10 @@ interface Admission {
 
 interface Options {
   readonly native: NativePlatformPush;
-  readonly account: Pick<PlatformAccountClient, "getPushCapabilities" | "getHostPushStatus" | "updatePushChannel" | "updatePushPreferences" | "resolvePushDelivery">;
+  readonly account: Pick<
+    PlatformAccountClient,
+    "getPushCapabilities" | "getHostPushStatus" | "updatePushChannel" | "updatePushPreferences" | "resolvePushDelivery"
+  > & Partial<Pick<PlatformAccountClient, "getBotPushStatus" | "setBotPushPreferences" | "resolveBotPush">>;
   admission(): Admission | null;
 }
 
@@ -75,6 +86,8 @@ export class PlatformPush {
   private readonly hostStatus = new Map<string, { status: PushStatusResponse; expiresAt: number }>();
   private openFailure?: () => void;
   private openListener?: (target: PushResolveResponse, isCurrent: () => boolean) => void;
+  private botOpenFailure?: () => void;
+  private botOpenListener?: (target: BotPushResolveResponse, isCurrent: () => boolean) => void;
   private readonly opened = new Set<string>();
 
   constructor(options: Options) {
@@ -97,6 +110,17 @@ export class PlatformPush {
       if (this.openListener !== listener) return;
       this.openListener = undefined;
       this.openFailure = undefined;
+    };
+  };
+
+  readonly observeBotOpens = (listener: (target: BotPushResolveResponse, isCurrent: () => boolean) => void, onFailure: () => void) => {
+    this.botOpenListener = listener;
+    this.botOpenFailure = onFailure;
+    this.schedule();
+    return () => {
+      if (this.botOpenListener !== listener) return;
+      this.botOpenListener = undefined;
+      this.botOpenFailure = undefined;
     };
   };
 
@@ -129,6 +153,47 @@ export class PlatformPush {
   retireEvent(hostId: string, eventId: string): void {
     const scopeKey = this.options.admission()?.scope.scopeKey;
     if (scopeKey && scopeKey === this.appliedScope) this.options.native.retireEvent(scopeKey, hostId, eventId);
+  }
+
+  retireBotEvent(nodeId: string, botId: string, eventId: string): void {
+    const scopeKey = this.options.admission()?.scope.scopeKey;
+    if (scopeKey && scopeKey === this.appliedScope) {
+      this.options.native.retireBotEvent?.(scopeKey, nodeId, botId, eventId);
+    }
+  }
+
+  /** Enable or update Bot push preferences on the active FCM channel for one `(nodeId, botId)`. */
+  async syncBotPreferences(
+    nodeId: string,
+    botId: string,
+    kinds: readonly BotPushKind[],
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    const admission = this.options.admission();
+    if (!admission || !this.options.account.setBotPushPreferences || this.appliedScope !== admission.scope.scopeKey) {
+      return false;
+    }
+    const { scopeKey, registrationId } = admission.scope;
+    const state = await this.options.native.getState();
+    if (signal?.aborted || state.scopeKey !== scopeKey || !state.activeChannelGeneration) return false;
+    const previous = state.botPreferences?.find(pref => pref.nodeId === nodeId && pref.botId === botId);
+    const revision = Math.max((previous?.revision ?? 0) + 1, Date.now());
+    this.options.native.setBotPreferenceIntent?.(scopeKey, nodeId, botId, revision, [...kinds]);
+    const result = await this.options.account.setBotPushPreferences(
+      { registrationId, channelGeneration: state.activeChannelGeneration, nodeId, botId, revision, kinds: [...kinds] },
+      signal,
+    );
+    if (!result.ok || result.value.revision !== revision) return false;
+    if (this.options.admission()?.scope.scopeKey !== scopeKey) return false;
+    this.options.native.applyBotPreference?.(
+      scopeKey,
+      state.activeChannelGeneration,
+      nodeId,
+      botId,
+      revision,
+      [...result.value.subscriptions],
+    );
+    return true;
   }
 
   schedule(): void {
@@ -356,19 +421,59 @@ export class PlatformPush {
   }
 
   private async consumeOpen(admission: Admission, current: () => boolean, authorized: () => boolean, signal: AbortSignal): Promise<boolean> {
-    const open = this.openListener;
-    if (!open || !admission.routeReady) return false;
+    const hostOpen = this.openListener;
+    const botOpen = this.botOpenListener;
+    if (!hostOpen && !botOpen) return false;
     const { native, account } = this.options;
-    const target = (await native.drainOpens()).at(-1);
-    if (!target || !current() || target.scopeKey !== admission.scope.scopeKey || this.opened.has(target.deliveryId)) return false;
-    if (target.expiresAt <= Date.now()) { await native.ackOpen(target.deliveryId); return false; }
+    const opens = await native.drainOpens();
+    if (!current()) return false;
+    let target: (typeof opens)[number] | undefined;
+    for (let i = opens.length - 1; i >= 0; i--) {
+      const candidate = opens[i]!;
+      if (candidate.scopeKey !== admission.scope.scopeKey || this.opened.has(candidate.deliveryId)) continue;
+      if (candidate.expiresAt <= Date.now()) {
+        await native.ackOpen(candidate.deliveryId);
+        if (!current()) return false;
+        continue;
+      }
+      const candidateIsBot = candidate.targetKind === "bot" || isBotPushDeliveryId(candidate.deliveryId);
+      if (candidateIsBot) {
+        if (!botOpen || !account.resolveBotPush) continue;
+        target = candidate;
+        break;
+      }
+      if (!hostOpen || !admission.routeReady) continue;
+      target = candidate;
+      break;
+    }
+    if (!target) return false;
+
+    const isBot = target.targetKind === "bot" || isBotPushDeliveryId(target.deliveryId);
+    if (isBot) {
+      // Bot pushes navigate to BotChatScreen over public WSS and NEVER wait for Tailscale (`routeReady`).
+      if (!botOpen || !account.resolveBotPush) return false;
+      const resolved = await account.resolveBotPush(admission.scope.registrationId, target.deliveryId, signal);
+      if (!current() || this.botOpenListener !== botOpen) return false;
+      if (!resolved.ok && resolved.recoverable && resolved.status !== 404) return true;
+      if (!await native.ackOpen(target.deliveryId) || !current()) return false;
+      if (this.opened.size >= 64) this.opened.delete(this.opened.values().next().value!);
+      this.opened.add(target.deliveryId);
+      if (resolved.ok) {
+        botOpen(resolved.value, () => authorized() && this.foreground && this.botOpenListener === botOpen && Date.now() < target.expiresAt);
+      } else {
+        this.botOpenFailure?.();
+      }
+      return false;
+    }
+
+    if (!hostOpen || !admission.routeReady) return false;
     const resolved = await account.resolvePushDelivery(admission.scope.registrationId, target.deliveryId, signal);
-    if (!current() || this.openListener !== open) return false;
+    if (!current() || this.openListener !== hostOpen) return false;
     if (!resolved.ok && resolved.recoverable && resolved.status !== 404) return true;
     if (!await native.ackOpen(target.deliveryId) || !current()) return false;
     if (this.opened.size >= 64) this.opened.delete(this.opened.values().next().value!);
     this.opened.add(target.deliveryId);
-    if (resolved.ok) open(resolved.value, () => authorized() && this.foreground && this.openListener === open && Date.now() < target.expiresAt);
+    if (resolved.ok) hostOpen(resolved.value, () => authorized() && this.foreground && this.openListener === hostOpen && Date.now() < target.expiresAt);
     else this.openFailure?.();
     return false;
   }

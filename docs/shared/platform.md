@@ -23,6 +23,9 @@
 | `POST /auth/{login,refresh,logout}` | App 登录密码与设备钥证明，刷新使用 refresh Bearer，退出使用 access Bearer。访问凭据 15 分钟，登录绝对到期 30 天；轮换不延长绝对期限。 |
 | `POST /registrations/phones`、`GET /app/{instances,registrations}` | App access Bearer 和 `app-register` 证明。新设备登记待审核，库存限制为当前账户。 |
 | `POST /business-leases`、`POST /business-bindings`、`POST /business-connect` | App access Bearer 和 `lease-request` 证明，请求 `{hostId,registrationId}`。前两者分别返回签名租约和可信业务绑定；`/business-connect` 在一次证明请求中原子复核同一准入策略并签发 `{schemaVersion:1,binding,lease,presence}`（压缩建连 RTT）。 |
+| `GET /trust/bot-keys`、`GET /app/bots`、`POST /bot-connect` | 独立 Bot 信任锚与 App 目录/建连接口。`/app/bots` 使用 `app-register` 证明返回当前账号已授权远端 Bot 与在线态；`/bot-connect` 复用 `lease-request` 证明（`hostId:null`，绑定 `registrationId` 与 `{nodeId,botId,registrationId}` 摘要）签发 `BotBinding + BotLease + presence`。 |
+| `POST /bot-nodes/{register,report,control,control-acks}` | 独立 Bot 节点注册、目录上报、长轮询签名策略/退权及规范摘要 ACK（使用 `BotNodeHttpProof`）。 |
+| `POST /app/bot-push/{status,preferences,resolve}`、`POST /bot-nodes/push/{recipients,events}` | 独立 Bot 脱敏推送接口（使用 `bpe_`/`bpd_`/`bps_` 标识前缀，与 DSH `pe_`/`pd_`/`ps_` 隔离；App 侧解析点击目标无需等待 Tailscale）。 |
 | `POST /bridge/registrations` | 宿主 `host-register` 证明。首次公钥自签只建立待审核记录，随注册可上报版本、固定域和业务端点。 |
 | `GET /bridge/control`、`POST /bridge/control-acks` | 登记实例钥，分别使用 `host-control` 和 `host-control-ack`。 |
 | `GET /me`、`GET /me/{instances,registrations}`、`POST /me/{profile,password}` | 当前 Web 会话。资料和密码写入需精确 Origin 与 CSRF。 |
@@ -113,3 +116,11 @@ App 与 Bridge 从同一 HTTPS origin 的 `GET /api/v1/trust/push` 协商 `push/
 账号级 Webhook 通知通道通过 Web 会话接口（`GET/POST /api/v1/me/webhooks`、`POST /api/v1/me/webhooks/<webhookId>{,/delete,/test}`，需 Origin 与 CSRF）及 App 持钥证明接口（`GET /api/v1/app/push/webhooks`、`POST /api/v1/app/push/webhooks/{save,delete,test}`，使用 `app-register` 证明）管理，支持 `feishu`、`wecom`、`dingtalk`、`bark`、`gotify` 和 `generic`。响应仅返回脱敏 `urlMask`、`hasSecret` 与健康/熔断状态，不回显原始 URL 或密钥。[Webhook 契约](../../packages/mobile-protocol/src/push-webhook.ts)
 
 `POST /api/v1/bridge/push/{recipients,events}` 使用登记宿主钥和 `host-control` 证明。v2 请求同时返回手机级 `recipients` 与账号级 `accountRecipients`。Bridge 核对会话可见性、实例策略和待处理状态，并按当前手机 ready 连接提交手机订阅及 `accountAuthorizations`（含账号在线标记）。Gateway 只在新鲜的授权证据和自身准入均有效时尝试投递。FCM payload 只带不透明投递元数据；Webhook 仅发送脱敏通用提醒（电脑名、事件类型与时间），不传输会话正文或详情。App 点击重新核对平台目标并走业务连接，处理仍在 Chat 内完成。[共享契约](../../packages/mobile-protocol/src/push.ts) · [网关运维](../gateway/operations.md#独立推送)
+
+## 独立 Bot 控制面与 `/bot/v1`
+
+独立 Bot 运行时与 DSH 工作台采用正交权限轨（账号级 `BotGrant` + 绑定登录与设备的 `BotLease`），与 DSH `Membership + PhoneGrant` 互不隐含：
+
+- **独立 Bot Keyset**：Gateway 保持 `/api/v1/trust/keys` 闭合 `purposes` 不变以兼容现网旧端，另经 `GET /api/v1/trust/bot-keys` 签发 `BotSigned<"bot-keyset">`（涵盖 `bot-lease`、`bot-policy`、`bot-login-revocation`、`bot-keyset`）。存量 v11→v12 尚未初始化 Bot keyset 时，Bot 端点返回 `503 bot/keyset-upgrade-required`，App 温和降级且不影响任何 DSH 流量；面对不支持 Bot 的旧版 Gateway（`404`/`405`/`501` 或 challenge `400 request/invalid`），App 在当前登录期缓存不支持标记并静默隐藏远端 Bots。
+- **接入域与 4 步握手**：公网 Bot 节点部署在独立公网域名 `wss://<public-dns>/bot/v1`（保持 Gateway Caddy 拒绝 WebSocket upgrade，并预留 `tailnet-wss`）。App 通过原生 `PublicWssTransport`（系统 CA + SNI + 禁 3xx + 代次围栏）发起 4 步双向 Ed25519 握手：`bot/offer`（携带 `BotBinding`、`connectionNonce` 与 Gateway 签名 `BotLease`）→ 节点回 `bot/challenge`（`node-proof`，App 按 `BotBinding.nodePublicKey` 严格验签并绑定 `offerDigest` 与 `connectionNonce`）→ App 回 `bot/hello`（`app-proof`，受众 `bot-node`）→ 节点返回 `bot/accepted`（含 `BotContextV1`、`limits`、`activeTurn`、`pendingConfirmations`、`modelCatalog`）。
+- **有界退权与 Bot 推送**：撤销 `BotGrant`、停用账号或手机后，节点在有界轮询窗口内（`poll ≤ 30s`）持久化策略并立即推送 `bot/access/revoked`、中止在途流/浏览器上下文并拦停定时任务；Gateway 失联超过策略有效期自动 fail-closed。Bot 离线推送复用 `platform_push_channels` 与脱敏 Webhook，标识前缀固定为 `bpe_`/`bpd_`/`bps_`，App 点击后直接调用 `POST /api/v1/app/bot-push/resolve` 并直达 `BotChatScreen`，全程不依赖 Tailscale。详见[Bot 协议源码](../../packages/mobile-protocol/src/bot.ts)与[独立 Bot 架构设计](../bot/architecture.md)。

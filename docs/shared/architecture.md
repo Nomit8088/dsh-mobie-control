@@ -7,21 +7,23 @@
 | 模块 | 职责 | 源码入口 |
 | --- | --- | --- |
 | Bridge | 平台登记与 `/mobile/v3` 业务准入、Tailnet 业务连接、DSH 会话适配、pending 仲裁与宿主文件读取 | [插件](../../packages/dsh-mobile-bridge/src/index.ts) · [Bridge](../../packages/dsh-mobile-bridge/src/bridge.ts) |
-| App | 平台登录、手机接入、实例与会话、聊天投影、交付物、本地助手和 Android 权限 | [App](../../apps/mobile/App.tsx) · [依赖组装](../../apps/mobile/src/bootstrap.ts) |
-| Gateway | 公网账户、审核、策略、overlay 与管理台，另有 APK 签名校验、发布及分发 | [平台](../../packages/gateway/src/platform-server.ts) · [分发](../../packages/gateway/src/server.ts) |
-| 内部共享协议 | 握手、JSON 帧、类型、签名、能力及更新清单 | [导出](../../packages/mobile-protocol/src/index.ts) |
+| Bot Runtime | 独立个人代理运行时（V1 代码基线，规划为第四产品 `bot/vX.Y.Z`）：`/bot/v1` 双向 Ed25519 准入、`ledger.sqlite` 真源、Mastra 引擎、只读隔离浏览器与沙箱 FS | [Bot Runtime](../../packages/bot-runtime/src/index.ts) · [Bot 架构](../bot/architecture.md) |
+| App | 平台登录、两层手机接入、双形态首页（顶部 Bots + 按权显隐工作台）、`/mobile/v3` 与 `/bot/v1` 会话、隔离缓存、交付物、本地助手和 Android 权限 | [App](../../apps/mobile/App.tsx) · [依赖组装](../../apps/mobile/src/bootstrap.ts) |
+| Gateway | 公网账户、审核、DSH + Bot 双轨策略、overlay、零正文推送与管理台，另有 APK 签名校验、发布及分发 | [平台](../../packages/gateway/src/platform-server.ts) · [分发](../../packages/gateway/src/server.ts) |
+| 内部共享协议 | 握手、JSON 帧、类型、签名、能力及更新清单（含 `bot.ts`） | [导出](../../packages/mobile-protocol/src/index.ts) |
 
-三个产品通过 pnpm workspace 复用 protocol，分别管理版本与发布。线协议与 capability 用于运行时协商。[兼容规则](compatibility.md) · [发布规范](../releases.md)
+当前正式发布的三个产品通过 pnpm workspace 复用 protocol，分别管理版本与发布；`packages/bot-runtime` 已完成 M0–M4 V1 代码基线与自动化验证，真机与部署验收后接入独立发布工具。线协议与 capability 用于运行时协商。[兼容规则](compatibility.md) · [发布规范](../releases.md)
 
 ## 网络路径
 
 ```text
-平台  浏览器 / App 系统网络 / Bridge → 公网 HTTPS 反代 → loopback Gateway
-业务  App 内嵌 Tailscale → pinned WSS → Bridge → ctx.sessionController
+平台  浏览器 / App 系统网络 / Bridge / Bot Runtime → 公网 HTTPS 反代 → loopback Gateway
+工作台 App 内嵌 Tailscale → pinned WSS (/mobile/v3) → Bridge → ctx.sessionController
+Bot   App 系统网络 PublicWssTransport → 独立公网域名 WSS (/bot/v1) → Bot Runtime → MastraEngine
 更新  App → 同一 Gateway 公网 HTTPS → 当前发布的 APK
 ```
 
-平台审核后，App 领取一次性 overlay key 并上报 Cloud 节点。对业务，App 取得租约和绑定，通过宿主公钥及 SPKI 验证连接；Bridge 重验平台签发的授权、本机策略与会话资格，统一使用 `/mobile/v3`。见[平台协议](platform.md)及[业务与更新协议](protocol.md)。
+平台审核通过手机登记后，App 即完成第一层准入进入首页。仅当账号拥有获授权 DSH 实例（或本机存在工作台缓存/作用域）时，才按需激活第二层 Tailscale Overlay 并直连 `/mobile/v3`；纯 Bot 用户全程免 Tailscale 入网，直接经独立公网域名的系统 CA WSS（`PublicWssTransport`）与 Gateway 签发的 `BotBinding + BotLease` 完成双向 Ed25519 握手接入 `/bot/v1`。远端 Bot 彻底与 `dsh-mobile-bridge` 和手机 `ControlService` 隔离。见[平台协议](platform.md)、[业务与更新协议](protocol.md)及[Bot 架构](../bot/architecture.md)。
 
 ## 会话与手机端
 

@@ -1,0 +1,659 @@
+/**
+ * Keystore-encrypted offline read-only cache for remote Bots (M4).
+ *
+ * Security & isolation invariants:
+ *  - Every cached entry is strictly keyed by the full isolation tuple:
+ *    `platformId × platformOrigin × accountId × loginSessionId × deviceId × deviceKeyFingerprint
+ *     × registrationId × registrationEpoch × nodeId × botId × botGrantEpoch`.
+ *  - Stores ONLY bounded Bot directory summaries and persisted plain-text conversation messages
+ *    (`role: "user" | "assistant"`). NEVER caches attachment raw bytes, tool large payloads,
+ *    deliverable bytes, unpersisted streaming deltas, or credentials/leases/tokens.
+ *  - Never exported to local diagnostics or logs.
+ *  - Immediately retired on logout, account switch, registrationEpoch change, directory removal,
+ *    grantEpoch change, or `bot/access/revoked`.
+ *  - Zero React Native imports so `node --test` exercises every path directly.
+ */
+import { sha256 } from "@noble/hashes/sha2.js";
+import { bytesToHex } from "@noble/hashes/utils.js";
+import {
+  BOT_CAPABILITY_PACKS,
+  isBotId,
+  isBotNodeId,
+  utf8,
+  type AppBotDirectoryItem,
+  type BotCapabilityPack,
+  type BotGrantRole,
+  type BotHistoryItem,
+} from "@dsh-mobile/protocol";
+import type { PlatformSessionRecord } from "../contracts/platform-session.ts";
+import type { KeyValueStore } from "../contracts/storage.ts";
+
+export const BOT_CACHE_STORAGE_KEY = "dsh-mobile.bot.cache.v1";
+
+export const BOT_CACHE_LIMITS = {
+  maxRecordBytes: 96 * 1024,
+  maxBots: 32,
+  maxMessagesPerBot: 40,
+  maxMessageChars: 8_192,
+  maxMessageBytes: 12 * 1024,
+  maxHistoryBytesPerBot: 24 * 1024,
+  maxTitleChars: 120,
+  maxDescriptionChars: 300,
+} as const;
+
+export type BotCacheSessionOwner = Pick<
+  PlatformSessionRecord,
+  "platformId" | "platformOrigin" | "accountId" | "deviceId" | "deviceKeyFingerprint" | "loginSessionId"
+>;
+
+export interface BotCacheRegistration {
+  readonly registrationId: string;
+  readonly epoch: number;
+}
+
+export interface BotCacheScopeTuple {
+  readonly platformId: string;
+  readonly platformOrigin: string;
+  readonly accountId: string;
+  readonly loginSessionId: string;
+  readonly deviceId: string;
+  readonly deviceKeyFingerprint: string;
+  readonly registrationId: string;
+  readonly registrationEpoch: number;
+  readonly nodeId: string;
+  readonly botId: string;
+  readonly botGrantEpoch: number;
+}
+
+export interface CachedBotMessage {
+  readonly messageId: string;
+  readonly role: "user" | "assistant";
+  readonly text: string;
+  readonly createdAt: number;
+  readonly truncated?: true;
+}
+
+export interface CachedBotHistory {
+  readonly savedAt: number;
+  readonly partial: boolean;
+  readonly messages: readonly CachedBotMessage[];
+}
+
+export interface CachedBotSummary {
+  readonly nodeId: string;
+  readonly nodeDisplayName: string;
+  readonly botId: string;
+  readonly displayName: string;
+  readonly description: string;
+  readonly avatar: string | null;
+  readonly role: BotGrantRole;
+  readonly grantEpoch: number;
+  readonly capabilityPacks: readonly BotCapabilityPack[];
+  readonly allowedModels: readonly string[];
+  readonly updatedAt: number;
+}
+
+interface StoredBotEntry extends CachedBotSummary {
+  readonly scopeKey: string;
+  readonly registrationId: string;
+  readonly registrationEpoch: number;
+  readonly history: CachedBotHistory | null;
+}
+
+export interface BotCacheSnapshot {
+  readonly bots: readonly CachedBotSummary[];
+}
+
+interface StoredBotCacheRecord {
+  readonly version: 1;
+  readonly ownerKey: string;
+  readonly bots: readonly StoredBotEntry[];
+}
+
+const EMPTY_STORED: readonly StoredBotEntry[] = [];
+const EMPTY_SNAPSHOT: BotCacheSnapshot = { bots: [] };
+
+export function botCacheOwnerKey(owner: BotCacheSessionOwner): string {
+  return bytesToHex(
+    sha256(
+      utf8(
+        JSON.stringify([
+          "cetus-bot-cache-owner/v1",
+          owner.platformId,
+          owner.platformOrigin,
+          owner.accountId,
+          owner.loginSessionId,
+          owner.deviceId,
+          owner.deviceKeyFingerprint,
+        ]),
+      ),
+    ),
+  );
+}
+
+/** Deterministic SHA-256 scope key binding every isolation dimension of a cached Bot. */
+export function botCacheScopeKey(scope: BotCacheScopeTuple): string {
+  return bytesToHex(
+    sha256(
+      utf8(
+        JSON.stringify([
+          "cetus-bot-cache-scope/v1",
+          scope.platformId,
+          scope.platformOrigin,
+          scope.accountId,
+          scope.loginSessionId,
+          scope.deviceId,
+          scope.deviceKeyFingerprint,
+          scope.registrationId,
+          scope.registrationEpoch,
+          scope.nodeId,
+          scope.botId,
+          scope.botGrantEpoch,
+        ]),
+      ),
+    ),
+  );
+}
+
+function record(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function isTimestamp(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= 8_640_000_000_000_000;
+}
+
+function isPositiveInt(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
+
+function clip(value: string, maxChars: number): string {
+  if (value.length <= maxChars) return value;
+  const last = value.charCodeAt(maxChars - 1);
+  return value.slice(0, last >= 0xd800 && last <= 0xdbff ? maxChars - 1 : maxChars);
+}
+
+function jsonBytes(value: unknown): number {
+  return utf8(JSON.stringify(value)).length;
+}
+
+function clipMessageText(text: string): { text: string; truncated: boolean } {
+  const charClipped = clip(text, BOT_CACHE_LIMITS.maxMessageChars);
+  if (jsonBytes(charClipped) <= BOT_CACHE_LIMITS.maxMessageBytes) {
+    return { text: charClipped, truncated: charClipped !== text };
+  }
+  let low = 0;
+  let high = charClipped.length;
+  while (low + 1 < high) {
+    const mid = Math.floor((low + high) / 2);
+    if (jsonBytes(clip(charClipped, mid)) <= BOT_CACHE_LIMITS.maxMessageBytes) low = mid;
+    else high = mid;
+  }
+  return { text: clip(charClipped, low), truncated: true };
+}
+
+function projectMessages(
+  rawMessages: readonly { messageId: string; role: string; text: string; createdAt: number; truncated?: boolean }[],
+  savedAt: number,
+  initialPartial: boolean,
+): CachedBotHistory | null {
+  const accepted: CachedBotMessage[] = [];
+  let partial = initialPartial || rawMessages.length > BOT_CACHE_LIMITS.maxMessagesPerBot;
+  // Walk from newest to oldest so budget trimming always preserves the latest messages.
+  for (const entry of rawMessages.slice(-BOT_CACHE_LIMITS.maxMessagesPerBot).reverse()) {
+    if (entry.role !== "user" && entry.role !== "assistant") continue;
+    if (typeof entry.messageId !== "string" || entry.messageId.length === 0 || entry.messageId.length > 256) continue;
+    if (typeof entry.text !== "string" || !entry.text.trim() || !isTimestamp(entry.createdAt)) continue;
+    const clipped = clipMessageText(entry.text);
+    const truncated = entry.truncated === true || clipped.truncated;
+    if (!clipped.text.trim()) continue;
+    partial ||= truncated;
+    accepted.push({
+      messageId: entry.messageId,
+      role: entry.role,
+      text: clipped.text,
+      createdAt: entry.createdAt,
+      ...(truncated ? { truncated: true } : {}),
+    });
+  }
+  const kept: CachedBotMessage[] = [];
+  let bytes = 2;
+  for (const msg of accepted) {
+    const nextBytes = bytes + jsonBytes(msg) + (kept.length > 0 ? 1 : 0);
+    if (nextBytes > BOT_CACHE_LIMITS.maxHistoryBytesPerBot) {
+      partial = true;
+      break;
+    }
+    bytes = nextBytes;
+    kept.push(msg);
+  }
+  return {
+    savedAt,
+    partial,
+    messages: kept.reverse(),
+  };
+}
+
+function parseStoredEntry(value: unknown, owner: BotCacheSessionOwner): StoredBotEntry | null {
+  const row = record(value);
+  if (!row || owner.platformId === null) return null;
+  if (!isBotNodeId(row.nodeId) || !isBotId(row.botId)) return null;
+  if (typeof row.registrationId !== "string" || row.registrationId.length === 0 || row.registrationId.length > 128) return null;
+  if (!isPositiveInt(row.registrationEpoch) || !isPositiveInt(row.grantEpoch)) return null;
+  if (typeof row.displayName !== "string" || typeof row.nodeDisplayName !== "string" || typeof row.description !== "string") return null;
+  if (row.avatar !== null && typeof row.avatar !== "string") return null;
+  if (row.role !== "user" && row.role !== "manager") return null;
+  if (!isTimestamp(row.updatedAt)) return null;
+  if (!Array.isArray(row.capabilityPacks) || !Array.isArray(row.allowedModels)) return null;
+
+  const expectedScopeKey = botCacheScopeKey({
+    platformId: owner.platformId,
+    platformOrigin: owner.platformOrigin,
+    accountId: owner.accountId,
+    loginSessionId: owner.loginSessionId,
+    deviceId: owner.deviceId,
+    deviceKeyFingerprint: owner.deviceKeyFingerprint,
+    registrationId: row.registrationId,
+    registrationEpoch: row.registrationEpoch,
+    nodeId: row.nodeId,
+    botId: row.botId,
+    botGrantEpoch: row.grantEpoch,
+  });
+  if (row.scopeKey !== expectedScopeKey) return null;
+
+  const capabilityPacks = row.capabilityPacks.filter(
+    (p): p is BotCapabilityPack => typeof p === "string" && (BOT_CAPABILITY_PACKS as readonly string[]).includes(p),
+  );
+  const allowedModels = row.allowedModels
+    .filter((m): m is string => typeof m === "string" && m.length > 0 && m.length <= 160)
+    .slice(0, 64);
+
+  let history: CachedBotHistory | null = null;
+  if (row.history !== null && row.history !== undefined) {
+    const h = record(row.history);
+    if (!h || !isTimestamp(h.savedAt) || typeof h.partial !== "boolean" || !Array.isArray(h.messages)) {
+      return null;
+    }
+    history = projectMessages(
+      h.messages.filter((m): m is { messageId: string; role: string; text: string; createdAt: number; truncated?: boolean } => {
+        const rec = record(m);
+        return Boolean(rec && typeof rec.messageId === "string" && typeof rec.role === "string" && typeof rec.text === "string" && isTimestamp(rec.createdAt));
+      }),
+      h.savedAt,
+      h.partial,
+    );
+  }
+
+  return {
+    scopeKey: expectedScopeKey,
+    registrationId: row.registrationId,
+    registrationEpoch: row.registrationEpoch,
+    nodeId: row.nodeId,
+    nodeDisplayName: clip(row.nodeDisplayName.trim(), BOT_CACHE_LIMITS.maxTitleChars) || row.nodeId,
+    botId: row.botId,
+    displayName: clip(row.displayName.trim(), BOT_CACHE_LIMITS.maxTitleChars) || row.botId,
+    description: clip(row.description.trim(), BOT_CACHE_LIMITS.maxDescriptionChars),
+    avatar: row.avatar === null ? null : clip(row.avatar, 256),
+    role: row.role,
+    grantEpoch: row.grantEpoch,
+    capabilityPacks,
+    allowedModels,
+    updatedAt: row.updatedAt,
+    history,
+  };
+}
+
+function fitEntries(
+  initial: readonly StoredBotEntry[],
+  owner: BotCacheSessionOwner | null,
+): { entries: readonly StoredBotEntry[]; serialized: string | null } {
+  if (!owner || owner.platformId === null || initial.length === 0) {
+    return { entries: EMPTY_STORED, serialized: null };
+  }
+  const ownerKey = botCacheOwnerKey(owner);
+  let entries = initial.slice(0, BOT_CACHE_LIMITS.maxBots);
+  while (entries.length > 0) {
+    const payload: StoredBotCacheRecord = { version: 1, ownerKey, bots: entries };
+    const serialized = JSON.stringify(payload);
+    if (utf8(serialized).length <= BOT_CACHE_LIMITS.maxRecordBytes) {
+      return { entries, serialized };
+    }
+    // First evict oldest bot history, preserving directory summaries.
+    let oldestHistoryIdx = -1;
+    let oldestSavedAt = Number.POSITIVE_INFINITY;
+    for (let i = 0; i < entries.length; i++) {
+      const h = entries[i]!.history;
+      if (h && h.savedAt < oldestSavedAt) {
+        oldestSavedAt = h.savedAt;
+        oldestHistoryIdx = i;
+      }
+    }
+    if (oldestHistoryIdx >= 0) {
+      entries = entries.map((entry, idx) => (idx === oldestHistoryIdx ? { ...entry, history: null } : entry));
+      continue;
+    }
+    // Still over budget: evict oldest summary entry.
+    let oldestBotIdx = 0;
+    for (let i = 1; i < entries.length; i++) {
+      if (entries[i]!.updatedAt < entries[oldestBotIdx]!.updatedAt) oldestBotIdx = i;
+    }
+    entries = entries.filter((_, idx) => idx !== oldestBotIdx);
+  }
+  return { entries: EMPTY_STORED, serialized: null };
+}
+
+export class BotCache {
+  private entries: readonly StoredBotEntry[] = EMPTY_STORED;
+  private snapshot: BotCacheSnapshot = EMPTY_SNAPSHOT;
+  private owner: BotCacheSessionOwner | null = null;
+  private registration: BotCacheRegistration | null | undefined;
+  private pending: Promise<void> = Promise.resolve();
+  private revision = 0;
+  private readonly listeners = new Set<() => void>();
+  private readonly storage: KeyValueStore;
+  private readonly now: () => number;
+
+  constructor(storage: KeyValueStore, now = Date.now) {
+    this.storage = storage;
+    this.now = now;
+  }
+
+  readonly getSnapshot = (): BotCacheSnapshot => this.snapshot;
+  readonly subscribe = (listener: () => void): (() => void) => {
+    this.listeners.add(listener);
+    return () => { this.listeners.delete(listener); };
+  };
+
+  /** Wait for any pending storage commit (useful in deterministic unit tests). */
+  flush(): Promise<void> {
+    return this.pending;
+  }
+
+  async init(session: BotCacheSessionOwner | null): Promise<void> {
+    this.owner = session;
+    this.registration = undefined;
+    const rev = ++this.revision;
+    if (this.entries.length > 0) this.publish(EMPTY_STORED);
+    try {
+      const raw = await this.storage.get(BOT_CACHE_STORAGE_KEY).catch(() => undefined);
+      if (this.revision !== rev || raw === null || raw === undefined) return;
+      if (!session || session.platformId === null || raw.length > BOT_CACHE_LIMITS.maxRecordBytes * 2) {
+        await this.storage.delete(BOT_CACHE_STORAGE_KEY).catch(() => {});
+        return;
+      }
+      const parsed = record(JSON.parse(raw));
+      if (
+        !parsed ||
+        parsed.version !== 1 ||
+        parsed.ownerKey !== botCacheOwnerKey(session) ||
+        !Array.isArray(parsed.bots)
+      ) {
+        // Foreign owner or corrupt record: never hydrate; clear safely.
+        await this.storage.delete(BOT_CACHE_STORAGE_KEY).catch(() => {});
+        return;
+      }
+      const loaded: StoredBotEntry[] = [];
+      const seenKeys = new Set<string>();
+      for (const rawEntry of parsed.bots.slice(0, BOT_CACHE_LIMITS.maxBots)) {
+        const entry = parseStoredEntry(rawEntry, session);
+        if (!entry) continue;
+        const pairKey = `${entry.nodeId}:${entry.botId}`;
+        if (seenKeys.has(pairKey)) continue;
+        seenKeys.add(pairKey);
+        loaded.push(entry);
+      }
+      const reg = this.registration as BotCacheRegistration | null | undefined;
+      const filtered =
+        reg === undefined
+          ? loaded
+          : reg === null
+            ? EMPTY_STORED
+            : loaded.filter(e => e.registrationId === reg.registrationId && e.registrationEpoch === reg.epoch);
+      const fitted = fitEntries(filtered, session);
+      if (fitted.serialized !== raw) {
+        this.commit(fitted.entries);
+        await this.pending;
+      } else {
+        this.publish(fitted.entries);
+      }
+    } catch {
+      /* Unreadable optional cache must not block startup. */
+    }
+  }
+
+  setSession(session: BotCacheSessionOwner | null): void {
+    if (
+      session === this.owner ||
+      (session !== null && this.owner !== null && botCacheOwnerKey(session) === botCacheOwnerKey(this.owner))
+    ) {
+      return;
+    }
+    this.owner = session;
+    this.registration = undefined;
+    this.commit(EMPTY_STORED);
+  }
+
+  /** Durably delete all cached Bot data on logout or account switch. */
+  async retireLogin(): Promise<void> {
+    this.owner = null;
+    this.registration = null;
+    ++this.revision;
+    const job = this.pending.then(() => this.storage.delete(BOT_CACHE_STORAGE_KEY));
+    this.pending = job.catch(() => {});
+    if (this.entries.length > 0) this.publish(EMPTY_STORED);
+    await job;
+  }
+
+  /**
+   * Reconcile cached entries against the verified phone registration.
+   * Any entry from a different `registrationId` or `registrationEpoch` is immediately evicted.
+   */
+  confirmRegistration(registration: BotCacheRegistration | null): void {
+    this.registration = registration;
+    const filtered =
+      registration === null
+        ? EMPTY_STORED
+        : this.entries.filter(
+            e => e.registrationId === registration.registrationId && e.registrationEpoch === registration.epoch,
+          );
+    if (filtered.length !== this.entries.length) {
+      this.commit(filtered);
+    }
+  }
+
+  /**
+   * Reconcile cached Bot directory against a verified `GET /api/v1/app/bots` response.
+   * Removes any Bot no longer present in the directory OR whose `grantEpoch` changed,
+   * and updates summaries for authorized Bots.
+   */
+  reconcileDirectory(items: readonly AppBotDirectoryItem[]): void {
+    const owner = this.owner;
+    const reg = this.registration;
+    if (!owner || owner.platformId === null || !reg) return;
+    const now = this.now();
+    const existingByPair = new Map(this.entries.map(e => [`${e.nodeId}:${e.botId}`, e] as const));
+    const next: StoredBotEntry[] = [];
+    for (const item of items.slice(0, BOT_CACHE_LIMITS.maxBots)) {
+      const scopeKey = botCacheScopeKey({
+        platformId: owner.platformId,
+        platformOrigin: owner.platformOrigin,
+        accountId: owner.accountId,
+        loginSessionId: owner.loginSessionId,
+        deviceId: owner.deviceId,
+        deviceKeyFingerprint: owner.deviceKeyFingerprint,
+        registrationId: reg.registrationId,
+        registrationEpoch: reg.epoch,
+        nodeId: item.nodeId,
+        botId: item.bot.botId,
+        botGrantEpoch: item.grantEpoch,
+      });
+      const prev = existingByPair.get(`${item.nodeId}:${item.bot.botId}`);
+      // Preserve cached history ONLY when the exact full scopeKey (including grantEpoch & registrationEpoch) matches!
+      const history = prev && prev.scopeKey === scopeKey ? prev.history : null;
+      next.push({
+        scopeKey,
+        registrationId: reg.registrationId,
+        registrationEpoch: reg.epoch,
+        nodeId: item.nodeId,
+        nodeDisplayName: clip(item.nodeDisplayName.trim(), BOT_CACHE_LIMITS.maxTitleChars) || item.nodeId,
+        botId: item.bot.botId,
+        displayName: clip(item.bot.displayName.trim(), BOT_CACHE_LIMITS.maxTitleChars) || item.bot.botId,
+        description: clip(item.bot.description.trim(), BOT_CACHE_LIMITS.maxDescriptionChars),
+        avatar: item.bot.avatar === null ? null : clip(item.bot.avatar, 256),
+        role: item.role,
+        grantEpoch: item.grantEpoch,
+        capabilityPacks: [...item.bot.capabilityPacks],
+        allowedModels: [...item.bot.allowedModels],
+        updatedAt: now,
+        history,
+      });
+    }
+    this.commit(next);
+  }
+
+  /** Persist plain-text conversation history for one exact Bot scope tuple. */
+  recordHistory(
+    scope: BotCacheScopeTuple,
+    items: readonly BotHistoryItem[],
+    partial: boolean,
+    summaryFallback?: {
+      readonly nodeDisplayName?: string;
+      readonly displayName?: string;
+      readonly description?: string;
+      readonly avatar?: string | null;
+      readonly role?: BotGrantRole;
+      readonly capabilityPacks?: readonly BotCapabilityPack[];
+      readonly allowedModels?: readonly string[];
+    },
+  ): void {
+    const owner = this.owner;
+    const reg = this.registration;
+    if (!owner || owner.platformId === null || !reg) return;
+    if (
+      scope.platformId !== owner.platformId ||
+      scope.platformOrigin !== owner.platformOrigin ||
+      scope.accountId !== owner.accountId ||
+      scope.loginSessionId !== owner.loginSessionId ||
+      scope.deviceId !== owner.deviceId ||
+      scope.deviceKeyFingerprint !== owner.deviceKeyFingerprint ||
+      scope.registrationId !== reg.registrationId ||
+      scope.registrationEpoch !== reg.epoch
+    ) {
+      return;
+    }
+    const expectedKey = botCacheScopeKey(scope);
+    const now = this.now();
+    const history = projectMessages(items, now, partial);
+    const idx = this.entries.findIndex(e => e.nodeId === scope.nodeId && e.botId === scope.botId);
+    const existing = idx >= 0 ? this.entries[idx]! : null;
+    const entry: StoredBotEntry =
+      existing && existing.scopeKey === expectedKey
+        ? { ...existing, updatedAt: now, history }
+        : {
+            scopeKey: expectedKey,
+            registrationId: scope.registrationId,
+            registrationEpoch: scope.registrationEpoch,
+            nodeId: scope.nodeId,
+            nodeDisplayName: clip(summaryFallback?.nodeDisplayName?.trim() || existing?.nodeDisplayName || scope.nodeId, BOT_CACHE_LIMITS.maxTitleChars),
+            botId: scope.botId,
+            displayName: clip(summaryFallback?.displayName?.trim() || existing?.displayName || scope.botId, BOT_CACHE_LIMITS.maxTitleChars),
+            description: clip(summaryFallback?.description?.trim() || existing?.description || "", BOT_CACHE_LIMITS.maxDescriptionChars),
+            avatar: summaryFallback?.avatar ?? existing?.avatar ?? null,
+            role: summaryFallback?.role ?? existing?.role ?? "user",
+            grantEpoch: scope.botGrantEpoch,
+            capabilityPacks: summaryFallback?.capabilityPacks ? [...summaryFallback.capabilityPacks] : existing?.capabilityPacks ?? ["core"],
+            allowedModels: summaryFallback?.allowedModels ? [...summaryFallback.allowedModels] : existing?.allowedModels ?? [],
+            updatedAt: now,
+            history,
+          };
+    const next = idx >= 0
+      ? this.entries.map((row, i) => (i === idx ? entry : row))
+      : [entry, ...this.entries];
+    this.commit(next);
+  }
+
+  /**
+   * Read offline plain-text history ONLY when the caller proves the exact full isolation tuple
+   * (platformId, platformOrigin, accountId, loginSessionId, deviceId, deviceKeyFingerprint,
+   * registrationId, registrationEpoch, nodeId, botId, botGrantEpoch).
+   */
+  getHistory(scope: BotCacheScopeTuple): CachedBotHistory | null {
+    const key = botCacheScopeKey(scope);
+    const found = this.entries.find(e => e.scopeKey === key);
+    if (!found || !found.history) return null;
+    return {
+      savedAt: found.history.savedAt,
+      partial: found.history.partial,
+      messages: found.history.messages,
+    };
+  }
+
+  /** Read offline history for `(nodeId, botId)` under the active owner + confirmed registration + optional grantEpoch. */
+  getActiveHistory(nodeId: string, botId: string, expectedGrantEpoch?: number): CachedBotHistory | null {
+    const owner = this.owner;
+    const reg = this.registration;
+    if (!owner || owner.platformId === null) return null;
+    const entry = this.entries.find(e => e.nodeId === nodeId && e.botId === botId);
+    if (!entry || !entry.history) return null;
+    if (reg !== undefined && (reg === null || entry.registrationId !== reg.registrationId || entry.registrationEpoch !== reg.epoch)) {
+      return null;
+    }
+    if (expectedGrantEpoch !== undefined && entry.grantEpoch !== expectedGrantEpoch) {
+      return null;
+    }
+    const expectedKey = botCacheScopeKey({
+      platformId: owner.platformId,
+      platformOrigin: owner.platformOrigin,
+      accountId: owner.accountId,
+      loginSessionId: owner.loginSessionId,
+      deviceId: owner.deviceId,
+      deviceKeyFingerprint: owner.deviceKeyFingerprint,
+      registrationId: entry.registrationId,
+      registrationEpoch: entry.registrationEpoch,
+      nodeId: entry.nodeId,
+      botId: entry.botId,
+      botGrantEpoch: entry.grantEpoch,
+    });
+    if (entry.scopeKey !== expectedKey) return null;
+    return {
+      savedAt: entry.history.savedAt,
+      partial: entry.history.partial,
+      messages: entry.history.messages,
+    };
+  }
+
+  /** Immediately retire one Bot's cached summary & history (e.g. on `bot/access/revoked` or `permission/denied`). */
+  retireBot(nodeId: string, botId: string): void {
+    const filtered = this.entries.filter(e => !(e.nodeId === nodeId && e.botId === botId));
+    if (filtered.length !== this.entries.length) {
+      this.commit(filtered);
+    }
+  }
+
+  private publish(entries: readonly StoredBotEntry[]): void {
+    this.entries = entries;
+    this.snapshot = {
+      bots: entries.map(({ scopeKey: _k, registrationId: _r, registrationEpoch: _e, history: _h, ...summary }) => summary),
+    };
+    for (const listener of this.listeners) {
+      try { listener(); } catch { /* UI observer */ }
+    }
+  }
+
+  private commit(initial: readonly StoredBotEntry[]): void {
+    const { entries, serialized } = fitEntries(initial, this.owner);
+    const rev = ++this.revision;
+    this.pending = this.pending
+      .then(async () => {
+        if (this.revision !== rev) return;
+        if (serialized === null) await this.storage.delete(BOT_CACHE_STORAGE_KEY);
+        else await this.storage.set(BOT_CACHE_STORAGE_KEY, serialized);
+      })
+      .catch(async () => {
+        await this.storage.delete(BOT_CACHE_STORAGE_KEY).catch(() => {});
+      });
+    this.publish(entries);
+  }
+}

@@ -27,6 +27,7 @@ internal fun createPlatformHttpsClient(): OkHttpClient = OkHttpClient.Builder()
 internal class PlatformApiTransport(configuredOrigin: String, bootId: String) {
   val origin: PlatformOrigin = PlatformTransportPolicy.parseOrigin(configuredOrigin)
   private val gate = PlatformGenerationGate(bootId)
+  internal val generationGate: PlatformGenerationGate get() = gate
   private val client = createPlatformHttpsClient()
   @Volatile private var disposed = false
   private val inFlight = HashMap<Int, okhttp3.Call>()

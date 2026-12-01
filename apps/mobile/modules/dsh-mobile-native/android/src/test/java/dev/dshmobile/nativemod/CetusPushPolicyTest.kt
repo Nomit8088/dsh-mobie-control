@@ -48,5 +48,49 @@ object CetusPushPolicyTest {
     check(CetusPushPolicy.claim(full, onlineKey, now) == null)
     check(CetusPushPolicy.claim(full, onlineKey, now + 1)?.size == 1)
     println("PASS shared online and provider dedup, scope partitioning, and bounded retention")
+
+    // M4 Bot push envelope & policy tests (bpd_ / bps_ / bpe_)
+    val nodeId = "bn_" + "7a".repeat(16)
+    val botId = "research-bot"
+    val botTarget = CetusPushPolicy.botTargetKey(nodeId, botId)
+    check(CetusPushPolicy.isBotTarget(botTarget) && CetusPushPolicy.isValidTarget(botTarget))
+    check(CetusPushPolicy.parseBotTargetKey(botTarget) == (nodeId to botId))
+    val botSub = "bps_" + "b".repeat(32)
+    val botKind = "bot/confirm-request"
+    val botWire = mapOf(
+      "v" to "1",
+      "eventId" to "bpe_" + "ef".repeat(32),
+      "deliveryId" to "bpd_" + "c".repeat(32),
+      "subscriptionId" to botSub,
+      "channelGeneration" to "3",
+      "expiresAt" to (now + 30_000).toString(),
+    )
+    val botMessage = checkNotNull(CetusPushPolicy.envelope(botWire))
+    check(botMessage.targetKind == "bot")
+    check(CetusPushPolicy.isBotDelivery(botMessage.deliveryId))
+    // Mixed host/bot prefixes must always be rejected (never cross-contaminate DSH & Bot push).
+    for (mixed in listOf(
+      botWire + ("deliveryId" to "pd_" + "d".repeat(32)),
+      botWire + ("subscriptionId" to subscription),
+      botWire + ("eventId" to "pe_" + "ab".repeat(32)),
+      wire + ("deliveryId" to "bpd_" + "c".repeat(32)),
+      botWire + ("body" to "leaked-text"),
+    )) {
+      check(CetusPushPolicy.envelope(mixed) == null)
+    }
+    val botPref = CetusPushPolicy.Preference(1, setOf(botKind))
+    check(botPref.apply(1, mapOf(botKind to subscription), isBot = true) == null)
+    val botEnabled = checkNotNull(botPref.apply(1, mapOf(botKind to botSub), isBot = true))
+    val combinedPrefs = mapOf(host to enabled, botTarget to botEnabled)
+    check(CetusPushPolicy.eligibleTarget(botMessage, now, now + 30_000, 3, combinedPrefs) == botTarget)
+    check(CetusPushPolicy.eligibleTarget(botMessage, now, now + 30_000, 2, combinedPrefs) == null)
+    check(CetusPushPolicy.eligibleTarget(botMessage.copy(expiresAt = now), now, now + 30_000, 3, combinedPrefs) == null)
+    // DSH envelope cannot match bot subscription and vice versa.
+    check(CetusPushPolicy.eligibleTarget(message, now, now + 30_000, 2, mapOf(botTarget to botEnabled)) == null)
+    check(CetusPushPolicy.eligibleTarget(botMessage, now, now + 30_000, 3, mapOf(host to enabled)) == null)
+    val botDedupKey = CetusPushPolicy.dedupKey(scope, botTarget, botMessage.eventId)
+    val botSeen = checkNotNull(CetusPushPolicy.claim(seen, botDedupKey, now))
+    check(CetusPushPolicy.claim(botSeen, botDedupKey, now + 1000) == null)
+    println("PASS bot push envelope (bpe_/bpd_/bps_), prefix isolation, scope fence, and dedup")
   }
 }

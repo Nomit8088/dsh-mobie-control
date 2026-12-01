@@ -1,54 +1,46 @@
 import { useState, useSyncExternalStore, type ReactNode } from "react";
 import { ActivityIndicator, Text, View } from "react-native";
 import type { PlatformAccountClient } from "../agent/platform-account.ts";
-import type { PlatformOverlay, PlatformOverlayState } from "../agent/platform-overlay.ts";
+import type { PlatformOverlay } from "../agent/platform-overlay.ts";
+import {
+  PLATFORM_ADMISSION_PROGRESS,
+  canResumePlatformHome,
+  platformStartupProgress,
+} from "../agent/platform-admission-policy.ts";
 import type { PlatformRecentSessions } from "../store/platform-recent.ts";
+import type { BotCache } from "../store/bot-cache.ts";
 import { PlatformEntryPage } from "./PlatformEntryPage.tsx";
 import { ActionButton, Card, text } from "./codex/Primitives.tsx";
 import { failureLabel } from "./codex/platform-account-view.ts";
 import { metrics, useCodexColors, useCodexFonts } from "./codex/tokens.ts";
 
-const progress: Record<PlatformOverlayState, {
-  title: string;
-  detail?: string;
-  indicator: "progress" | "textSecondary" | "warn" | "danger" | "online";
-}> = {
-  idle: { title: "正在查询手机登记", indicator: "progress" },
-  unregistered: { title: "尚未登记", detail: "登记此手机后，管理员可以为你分配实例。", indicator: "textSecondary" },
-  pending: { title: "等待管理员审核", detail: "登记已提交。审核通过后，Cetus 会自动连接托管网络。", indicator: "warn" },
-  blocked: { title: "手机暂时无法接入", detail: "请联系管理员核对登记和网络状态。", indicator: "danger" },
-  enrolling: { title: "正在连接托管网络", indicator: "progress" },
-  reporting: { title: "正在确认网络节点", indicator: "progress" },
-  ready: { title: "手机已就绪", indicator: "online" },
-  retrying: { title: "正在重试接入", detail: "暂时无法确认接入状态。", indicator: "progress" },
-};
-
-export function canResumePlatformHome(phase: PlatformOverlayState, hasPriorConnection: boolean): boolean {
-  return phase === "ready" || (hasPriorConnection && (phase === "idle" || phase === "retrying" || phase === "enrolling" || phase === "reporting"));
-}
-
-export function platformStartupProgress(phase: PlatformOverlayState, hasPriorConnection: boolean): string | null {
-  if (canResumePlatformHome(phase, hasPriorConnection)) return null;
-  return phase === "idle" || phase === "enrolling" || phase === "reporting" ? progress[phase].title : null;
-}
+export { canResumePlatformHome, platformStartupProgress };
 
 const noSubscription = () => () => {};
 
-export function PlatformAdmission({ client, overlay, recent, children }: {
-  client: PlatformAccountClient; overlay: PlatformOverlay; recent?: PlatformRecentSessions | undefined; children: ReactNode;
+export function PlatformAdmission({ client, overlay, recent, botCache, children }: {
+  client: PlatformAccountClient;
+  overlay: PlatformOverlay;
+  recent?: PlatformRecentSessions | undefined;
+  botCache?: BotCache | undefined;
+  children: ReactNode;
 }) {
   const phase = useSyncExternalStore(overlay.subscribe, overlay.getSnapshot);
-  const cached = useSyncExternalStore(recent?.subscribe ?? noSubscription, () => Boolean(recent?.getSnapshot().hosts.length));
+  const approvedRegistration = useSyncExternalStore(overlay.subscribe, overlay.getApprovedRegistration);
+  const cachedHosts = useSyncExternalStore(recent?.subscribe ?? noSubscription, () => Boolean(recent?.getSnapshot().hosts.length));
+  const cachedBots = useSyncExternalStore(botCache?.subscribe ?? noSubscription, () => Boolean(botCache?.getSnapshot().bots.length));
   const [previouslyConnected] = useState(() => client.getScope() !== null);
   const [admitted, setAdmitted] = useState(false);
   const [pendingAction, setPendingAction] = useState<"register" | "logout" | null>(null);
   const [error, setError] = useState("");
   const colors = useCodexColors();
   const fonts = useCodexFonts();
+  const hasApproved = approvedRegistration !== null;
+  const admittedNow = canResumePlatformHome(phase, cachedHosts || cachedBots || previouslyConnected, hasApproved);
   const recovering = phase === "retrying" || phase === "enrolling" || phase === "reporting";
-  if (phase === "ready" && !admitted) setAdmitted(true);
-  if (admitted && phase !== "ready" && !recovering) setAdmitted(false);
-  if (canResumePlatformHome(phase, cached || previouslyConnected) || (recovering && admitted)) {
+  if ((phase === "approved" || phase === "ready") && !admitted) setAdmitted(true);
+  if (admitted && phase !== "approved" && phase !== "ready" && !recovering) setAdmitted(false);
+  if (admittedNow || (recovering && admitted)) {
     return <>{children}</>;
   }
 
@@ -64,7 +56,7 @@ export function PlatformAdmission({ client, overlay, recent, children }: {
     } catch { setError("操作未完成，请重试"); }
     finally { setPendingAction(null); }
   };
-  const status = progress[phase];
+  const status = PLATFORM_ADMISSION_PROGRESS[phase];
 
   return (
     <PlatformEntryPage title="手机接入">

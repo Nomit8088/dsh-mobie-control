@@ -47,6 +47,18 @@ export interface NativeSocketEvent {
   actualSpkiB64?: string;
 }
 
+/** Events emitted by the native public-WSS client (`/bot/v1`). */
+export interface NativePublicWssEvent {
+  socketId: number;
+  event: "open" | "text" | "close" | "error";
+  text?: string;
+  code?: number;
+  reason?: string;
+  message?: string;
+  errorCode?: string;
+  httpStatus?: number;
+}
+
 export interface NativeDeviceIdentity {
   /** "d_" + sha256(raw public key)[0:32] (docs/shared/protocol.md §3.1). */
   deviceId: string;
@@ -453,6 +465,17 @@ export interface DshMobileNativeApi {
     options: NativePlatformFenceRecord & { requestId: number; timeoutMs: number }
   ): Promise<NativePlatformResponse>;
 
+  // ---- public WSS transport for `/bot/v1` (ADR-1 / ADR-6; optional on older APKs) -----
+  publicWssOpen?(
+    url: string,
+    socketId: number,
+    generation: NativePlatformGeneration,
+    headers: Record<string, string> | null
+  ): Promise<null>;
+  publicWssSend?(socketId: number, text: string): Promise<null>;
+  publicWssClose?(socketId: number, code: number, reason: string): Promise<null>;
+  publicWssCloseAll?(): Promise<null>;
+
   // ---- platform secure store (contracts/storage.ts KeyValueStore, phase C item 16) -----
   /** Android Keystore AES-GCM + AtomicFile store; durable on resolve, failures always reject. */
   platformSecureGet(key: string): Promise<string | null>;
@@ -495,6 +518,7 @@ export type DshMobileNativeEvents = {
   onNotificationAction: (action: NativeNotificationAction) => void;
   onBackgroundState: (snapshot: NativeBackgroundState) => void;
   onSocketEvent: (event: NativeSocketEvent) => void;
+  onPublicWssEvent: (event: NativePublicWssEvent) => void;
   onUpdateDownloadEvent: (snapshot: NativeUpdateDownloadState) => void;
 };
 

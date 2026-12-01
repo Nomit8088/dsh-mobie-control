@@ -1,8 +1,8 @@
 # 独立 Bot 运行时与双轨权限模型架构设计
 
-状态：**M2 只读隔离浏览器与安全闭环门禁已通过（2026-11-28），具备进入 M3 实施条件**。本文沉淀独立 Bot 运行时（`packages/bot-runtime`）、“工作台 + Bot”三轨正交权限模型与分阶段落地规范。当前仓库已落地 `packages/mobile-protocol/src/bot.ts` 正式 `/bot/v1` 跨端线协议（纯 TS、零 `node:*`）以及 `packages/bot-runtime`（`0.0.0`）的统一 `ledger.sqlite` 真源、`config.ts`、`admission.ts`、`core + search + browser` 能力包、隔离沙箱 FS、增强进程内防 SSRF 过滤代理、`BotBrowserManager`、`MastraEngine` 与 `/bot/v1` WebSocket 服务端；Gateway v12 双轨控制面与 App 双形态对接按 M3–M4 推进。已上线行为仍以[系统架构](../shared/architecture.md)、[公网平台协议](../shared/platform.md)、[业务协议](../shared/protocol.md)与[安全与权限模型](../shared/security.md)为准，待后续里程碑完成后按[文档维护约定](../documentation.md)合入正式规范。
+状态：**M0–M4 V1 代码基线与自动化验证门禁已全部通过（2026-12-01），待真机与生产部署验收**。本文沉淀独立 Bot 运行时（`packages/bot-runtime`）、“工作台 + Bot”三轨正交权限模型与分阶段落地规范。当前仓库已完整落地 `packages/mobile-protocol/src/bot.ts` 正式 `/bot/v1` 跨端线协议（纯 TS、零 `node:*`）、`packages/bot-runtime`（`0.0.0`）的统一 `ledger.sqlite` 真源与只读隔离浏览器及平台同步闭环、`packages/gateway` Schema v12 双轨控制面与零正文 Bot 推送，以及 `apps/mobile` 双形态首页、免 Tailnet 两层准入门控、Android 原生 `PublicWssTransport` / Bot 推送识别、`/bot/v1` 连接器、`BotStore` / `BotCache` 与独立 `BotChatScreen`。对外生效契约与验收边界已同步合入[系统架构](../shared/architecture.md)、[公网平台协议](../shared/platform.md)、[安全与权限模型](../shared/security.md)、[功能现状与环境依赖](../shared/feature-matrix.md)及 App 指南；本文继续保留作为 Bot 运行时全量架构与 M0–M4 实测验收记录。
 
-- **日期**：2026-11-28
+- **日期**：2026-12-01
 - **适用范围**：新增独立模块 `packages/bot-runtime`（规划为独立第四产品 `bot/vX.Y.Z`），以及 `packages/mobile-protocol`、`packages/gateway`、`apps/mobile`（含 Android 原生公网 WSS 通道增量）的对接；`packages/dsh-mobile-bridge` 保持零改动。
 - **关联文档**：[系统架构](../shared/architecture.md) · [公网平台与 mobile/v3](../shared/platform.md) · [安全与权限模型](../shared/security.md) · [业务与更新协议](../shared/protocol.md) · [兼容与依赖](../shared/compatibility.md) · [独立发布规范](../releases.md) · [本机 macOS 工具链](../shared/local-toolchain.md) · [App 视觉与交互规范](../app/ui-style.md) · [手机控制](../app/device-control.md)
 
@@ -474,6 +474,24 @@ M3 全部 6 项核心交付（`mobile-protocol` 控制面与 Bot 推送契约、
 4. **先持久化并执行退权，后回执 ACK**：`BotPlatformSync` 收到 `GET /api/v1/bot-nodes/control` 投递后，先在单一 SQLite 事务中原子写入 `signed_policy_json`、`bot_grants`、`revoked_login_sessions` 与 `control_cursor`，再调用 `engine.suspendAllForUser` 与 `server.enforcePolicyNow()` 中断受影响连接/在途流/浏览器上下文/定时任务，最后才向 `POST /api/v1/bot-nodes/control-acks` 发送规范摘要回执；停用单台手机或撤销单次登录仅踢该手机/登录连接，不挂起账号级定时任务。
 5. **脱敏推送与确认卡片闭环撤销**：`PlatformBotPush` 与 `BotNotificationPublisher` 复用既有 `platform_push_channels`（FCM 仅下发不透明 `bpd_`/`bps_`/`bpe_` 数据载荷）与 `platform_push_webhooks`（复用 `platform-webhook-net.ts` SSRF 防护与脱敏模板），全程不落库、不外发任何聊天正文、系统提示词、工具参数或本地路径；确认卡片关闭（`bot/confirm/closed`）自动向 Gateway 发送 `revoke`，即时作废待投递与待解析的确认推送。
 6. **生产单写者双库在线备份**：`deploy/bot-runtime/backup-sqlite.mjs` 使用 Node 24 内置 `node:sqlite`（优先 `backup()`，回退 `VACUUM INTO`）对运行中的 `ledger.sqlite` 与 `mastra.sqlite` 生成一致性快照并执行 `PRAGMA integrity_check = ok` 与 SHA-256 `manifest.json` 校验，实测在活跃 WAL 写入期间产出完整可恢复备份。
+
+### 8.5 M4 实测结论与验收记录（2026-12-01）
+
+M4 全部 6 项核心交付（Android 原生 `PublicWssTransport` 与 `bpe_`/`bpd_`/`bps_` 推送识别、`PlatformAccountClient` Bot/推送接口与两层准入门控解耦、`/bot/v1` 客户端连接器 + 11 元组 Keystore 隔离 `BotCache` + 纯 TS `BotStore`、双形态首页与独立 `BotChatScreen`、4 套新增自动化回归测试、以及 V1 正式文档同步）已落地并通过本地自动化门禁：
+
+- **自动化检查与编译实测**（Node `v24.22.3` + pnpm `11.7.0` + Temurin JDK 17 + Android SDK 37 + Gradle `9.4.1`）：
+  - `pnpm typecheck:app`、`pnpm typecheck`、`pnpm typecheck:bridge`、`pnpm typecheck:gateway`、`pnpm --filter @dsh-mobile/bot-runtime typecheck`：全部通过；
+  - `pnpm test:app`：**1096 pass / 0 fail / 1 skipped**（含全部 1082 条既有 DSH 回归 + 14 条新增 M4 单测与端到端测试：`platform-admission-dual-mode.test.mjs`、`bot-cache.test.mjs`、`bot-push.test.mjs`、`bot-connection-and-store.test.mjs`）；
+  - 全仓回归：`pnpm test:protocol`（146 pass）、`pnpm test:bridge`（601 pass / 5 skipped）、`pnpm test:gateway`（170 pass / 2 skipped）、`pnpm --filter @dsh-mobile/bot-runtime test`（31 pass）；
+  - Android 原生 Kotlin JVM 单测（macOS JDK 17 + Kotlin `2.2.21`）：`PlatformTransportPolicyTest`（13 pass）、`PublicWssPolicyTest`（6 pass）、`CetusPushPolicyTest`（4 组含 Bot `bpe_/bpd_/bps_` 隔离与去重全绿）；
+  - Android 打包与原生编译：`pnpm --filter @dsh-mobile/mobile export:android`（941 模块 Hermes `.hbc` 导出成功）；`apps/mobile/android/gradlew :dsh-mobile-native:compileDebugKotlin :dsh-mobile-native:compileReleaseKotlin` 与 `:app:compileDebugKotlin` 全部编译通过；
+  - 边界红线核验：`packages/dsh-mobile-bridge`、`packages/gateway`（源码）、`packages/bot-runtime`、`deploy/Caddyfile`、`tools/release/module-release.mjs` 与 `pnpm-workspace.yaml` 全程零改动。
+- **M4 实测避坑与已固化修复**：
+  1. **Bot 推送点击不得被待处理 DSH 推送饿死**：在双形态手机未启动/未就绪 Tailscale 时，若原生队列同时存在未就绪的 DSH `pd_` 点击与新到的 Bot `bpd_` 点击，`PlatformPush.consumeOpen` 必须倒序扫描选取最新**可立即处理的**点击（跳过 `!routeReady` 的 DSH 项），确保纯 Bot 或 Tailscale 未就绪状态下点击 Bot 推送立即解析并打开 `BotChatScreen`。
+  2. **诊断错误码白名单决定 `503 bot/keyset-upgrade-required` 识别**：`PlatformAccountClient` 的 `errorCodeFrom` 依赖 `contracts/platform-diagnostics.ts` 的 `safePlatformCode` 白名单；须将 `BOT_KEYSET_UPGRADE_REQUIRED_CODE`、`BOT_ERROR_CODES`、`BOT_HANDSHAKE_REJECT_CODES` 及原生 `ERR_PUBLIC_WSS_*` 错误码纳入白名单，同时在 `listBots` 中同时处理 challenge 阶段与目标请求阶段返回的 `404`/`405`/`501` 与 `503 bot/keyset-upgrade-required`，否则降级逻辑会被静默吞成普通 `503`。
+  3. **`PlatformOverlay` 默认值向后兼容**：新增 `overlayRequired` 门控开关时默认保持 `true`（兼容既有单测），由 `bootstrap.ts` 启动时显式按 `shouldActivateWorkbenchOverlay`（获授权 DSH 实例数、本机工作台缓存或已有工作台 scope）动态切换，保证纯 Bot 账号全程零 `POST /api/v1/overlay/enroll` 且零 Tailscale 启动。
+  4. **公网 WSS 彻底隔离手机控制面**：`PublicWssTransport` 复用 `createPlatformHttpsClient()`（系统 CA + SNI + 禁 3xx）并共享 `PlatformGenerationGate`，但绝不向 `DeviceControlRuntime` 登记远端 socket；同时 `DshMobileNativeModule.openSocket` 对 `/bot/v1` 路径也跳过 `controlRuntime().setRemoteSocket`，在原生层硬性封堵远端 Bot 反向调用手机控制。
+- **尚未完成的现场验收（已同步记入[现状表](../shared/feature-matrix.md)）**：签名 Release APK 构建与真机覆盖安装、公网真实 ACME TLS 证书下 Wi-Fi/蜂窝切换重连、锁屏状态下真实 FCM Bot 推送唤醒点击跳转、以及生产 Gateway v12 + `bot-runtime` 容器部署与双库备份恢复演练。
 
 ---
 

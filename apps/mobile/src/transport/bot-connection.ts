@@ -1,0 +1,619 @@
+/**
+ * `/bot/v1` WebSocket client connector (M4).
+ *
+ * Implements the 4-step mutual Ed25519 handshake:
+ *   1) App -> Node: `bot/offer` (with `BotBinding`, `connectionNonce`, signed `BotLease`)
+ *   2) Node -> App: `bot/challenge` (`node-proof`) verified strictly against Gateway-attested
+ *      `BotBinding.nodePublicKey`, `nodeKeyFingerprint`, `offerDigest`, and `connectionNonce`
+ *   3) App -> Node: `bot/hello` (`app-proof` signed by `DeviceCrypto`, audience `bot-node`)
+ *   4) Node -> App: `bot/accepted` (`BotContextV1`, `limits`, `activeTurn`, `pendingConfirmations`, `modelCatalog`)
+ *
+ * Supports RPC request/response, heartbeat ping/pong, generation fencing, and immediate
+ * disconnect + callback on `bot/access/revoked`. Zero React Native imports.
+ */
+import { sha256 } from "@noble/hashes/sha2.js";
+import { bytesToHex } from "@noble/hashes/utils.js";
+import {
+  BOT_CAP_ATTACHMENTS,
+  BOT_CAP_BROWSER,
+  BOT_CAP_CONFIRMATIONS,
+  BOT_CAP_CORE,
+  BOT_CAP_SCHEDULES,
+  BOT_CAP_SEARCH,
+  BOT_DEFAULT_LIMITS,
+  BotError,
+  b64urlEncode,
+  botAuthEpochsEqual,
+  botSigningBytes,
+  checkPlatformTime,
+  encodeBotFrame,
+  fromUtf8,
+  parseBotBinding,
+  parseBotServerFrame,
+  parseBotSigned,
+  verifyBotNodeProof,
+  type BotAccessRevokedFrame,
+  type BotBinding,
+  type BotContextV1,
+  type BotHelloFrame,
+  type BotOfferFrame,
+  type BotPushFrame,
+  type BotReqFrame,
+  type BotRpcArgsMap,
+  type BotRpcMethod,
+  type BotSha256Hex,
+  type BotSigned,
+  type BotVerify,
+  type PlatformTime,
+} from "@dsh-mobile/protocol";
+import { platformEd25519Verify } from "../agent/platform-verify.ts";
+import type { DeviceCrypto } from "../contracts/crypto.ts";
+import type { PlatformTransportGeneration } from "../contracts/platform-transport.ts";
+import type {
+  PinnedSocket,
+  PinnedTransport,
+  PublicWssSocket,
+  PublicWssTransport,
+} from "../contracts/transport.ts";
+
+export const BOT_CLIENT_CAPS = [
+  BOT_CAP_CORE,
+  BOT_CAP_SEARCH,
+  BOT_CAP_BROWSER,
+  BOT_CAP_SCHEDULES,
+  BOT_CAP_ATTACHMENTS,
+  BOT_CAP_CONFIRMATIONS,
+] as const;
+
+const DEFAULT_HANDSHAKE_TIMEOUT_MS = 20_000;
+const DEFAULT_RPC_TIMEOUT_MS = 30_000;
+
+function defaultSha256Hex(bytes: Uint8Array): string {
+  return bytesToHex(sha256(bytes));
+}
+
+export interface BotConnectionCloseInfo {
+  readonly code: number;
+  readonly reason: string;
+  readonly revoked?: BotAccessRevokedFrame;
+  readonly error?: BotError;
+}
+
+export interface BotConnectionHandle {
+  readonly context: BotContextV1;
+  readonly binding: BotBinding;
+  readonly isOpen: () => boolean;
+  rpc<M extends BotRpcMethod>(
+    method: M,
+    args: BotRpcArgsMap[M],
+    options?: { signal?: AbortSignal; timeoutMs?: number },
+  ): Promise<unknown>;
+  ping(timeoutMs?: number): Promise<number>;
+  close(code?: number, reason?: string): void;
+}
+
+export interface BotConnectSessionOptions {
+  readonly binding: BotBinding;
+  readonly lease: BotSigned<"bot-lease">;
+  readonly publicTransport: PublicWssTransport;
+  readonly pinnedTransport?: Pick<PinnedTransport, "openSocket">;
+  readonly crypto: DeviceCrypto;
+  readonly generation: PlatformTransportGeneration;
+  readonly isCurrent: () => boolean;
+  readonly time: () => PlatformTime;
+  readonly sha256Hex?: BotSha256Hex;
+  readonly verify?: BotVerify;
+  readonly signal?: AbortSignal;
+  readonly handshakeTimeoutMs?: number;
+  readonly rpcTimeoutMs?: number;
+  readonly heartbeatIntervalMs?: number;
+  readonly onPush: (frame: BotPushFrame) => void;
+  readonly onRevoked?: (frame: BotAccessRevokedFrame) => void;
+  readonly onClosed: (info: BotConnectionCloseInfo) => void;
+}
+
+interface PendingRpc {
+  readonly resolve: (value: unknown) => void;
+  readonly reject: (error: unknown) => void;
+  readonly timer: ReturnType<typeof setTimeout>;
+  readonly cleanupAbort?: () => void;
+}
+
+export async function connectBotSession(options: BotConnectSessionOptions): Promise<BotConnectionHandle> {
+  const binding = parseBotBinding(options.binding);
+  const signedLease = parseBotSigned(options.lease);
+  if (!binding || !signedLease || signedLease.purpose !== "bot-lease") {
+    throw new BotError("auth/invalid", "invalid bot binding or signed lease");
+  }
+  const lease = signedLease;
+  if (options.signal?.aborted || !options.isCurrent()) {
+    throw new BotError("authority/unavailable", "bot connection cancelled or stale");
+  }
+
+  const initialTime = options.time();
+  if (!checkPlatformTime(initialTime).ok) {
+    throw new BotError("authority/unavailable", "trusted clock unavailable for bot handshake");
+  }
+  if (initialTime.now >= binding.expiresAt || initialTime.now >= lease.payload.expiresAt) {
+    throw new BotError("auth/expired", "bot binding or lease has expired");
+  }
+
+  const sha256Hex = options.sha256Hex ?? defaultSha256Hex;
+  const verify = options.verify ?? platformEd25519Verify;
+  const handshakeTimeoutMs = options.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS;
+  const defaultRpcTimeoutMs = options.rpcTimeoutMs ?? DEFAULT_RPC_TIMEOUT_MS;
+  const heartbeatIntervalMs = options.heartbeatIntervalMs ?? BOT_DEFAULT_LIMITS.heartbeatIntervalMs;
+
+  const connectionNonce = b64urlEncode(await options.crypto.randomBytes(32));
+  if (options.signal?.aborted || !options.isCurrent()) {
+    throw new BotError("authority/unavailable", "bot connection cancelled before dial");
+  }
+
+  const offer: BotOfferFrame = {
+    t: "bot/offer",
+    schemaVersion: 1,
+    caps: [...BOT_CLIENT_CAPS],
+    binding,
+    connectionNonce,
+    lease,
+  };
+
+  return new Promise<BotConnectionHandle>((resolve, reject) => {
+    let raw: PublicWssSocket | PinnedSocket | undefined;
+    let state: "connecting" | "offered" | "signing" | "hello" | "ready" | "closed" = "connecting";
+    let validUntil = binding.expiresAt;
+    let maxFrameBytes: number = BOT_DEFAULT_LIMITS.maxFrameBytes;
+    let reqCounter = 0;
+    const pendingRpcs = new Map<string, PendingRpc>();
+    const pendingPings: Array<{ resolve: (at: number) => void; reject: (err: unknown) => void; timer: ReturnType<typeof setTimeout> }> = [];
+    let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+
+    const failAllPending = (error: unknown) => {
+      for (const [id, entry] of pendingRpcs.entries()) {
+        clearTimeout(entry.timer);
+        entry.cleanupAbort?.();
+        pendingRpcs.delete(id);
+        entry.reject(error);
+      }
+      while (pendingPings.length > 0) {
+        const ping = pendingPings.shift()!;
+        clearTimeout(ping.timer);
+        ping.reject(error);
+      }
+    };
+
+    const stopHeartbeat = () => {
+      if (heartbeatTimer !== null) {
+        clearInterval(heartbeatTimer);
+        heartbeatTimer = null;
+      }
+    };
+
+    const stop = (info: { code: number; reason: string; error?: BotError; revoked?: BotAccessRevokedFrame; closePeer?: boolean }) => {
+      if (state === "closed") return;
+      const wasReady = state === "ready";
+      state = "closed";
+      clearTimeout(hsTimer);
+      stopHeartbeat();
+      options.signal?.removeEventListener("abort", onAbort);
+      const err = info.error ?? new BotError("transport/internal", info.reason || "bot connection closed");
+      failAllPending(err);
+      if (info.closePeer !== false && raw) {
+        try {
+          if (wasReady && info.code === 1000) {
+            raw.send(encodeBotFrame({ t: "bye", code: info.code, reason: info.reason }));
+          }
+        } catch { /* best-effort bye */ }
+        try { raw.close(info.code, info.reason); } catch { /* ignore */ }
+      }
+      if (wasReady) {
+        options.onClosed({
+          code: info.code,
+          reason: info.reason,
+          ...(info.revoked ? { revoked: info.revoked } : {}),
+          ...(info.error ? { error: info.error } : {}),
+        });
+      } else {
+        reject(err);
+      }
+    };
+
+    const onAbort = () => {
+      stop({
+        code: 1000,
+        reason: "aborted",
+        error: new BotError("authority/unavailable", "bot connection aborted"),
+      });
+    };
+
+    const hsTimer = setTimeout(() => {
+      stop({
+        code: 1008,
+        reason: "handshake-timeout",
+        error: new BotError("auth/expired", "bot handshake timed out"),
+      });
+    }, handshakeTimeoutMs);
+
+    const isCurrent = () => !options.signal?.aborted && options.isCurrent();
+
+    const checkLiveAccess = (): BotError | null => {
+      if (!isCurrent()) return new BotError("authority/unavailable", "bot connection generation stale");
+      const sample = options.time();
+      if (!checkPlatformTime(sample).ok) return new BotError("authority/unavailable", "trusted clock unavailable");
+      if (sample.now >= validUntil) return new BotError("auth/expired", "bot lease or policy expired");
+      return null;
+    };
+
+    const sendPing = (timeoutMs = 10_000): Promise<number> => {
+      if (state !== "ready" || !raw) {
+        return Promise.reject(new BotError("transport/internal", "bot connection is not ready"));
+      }
+      const accessErr = checkLiveAccess();
+      if (accessErr) {
+        stop({ code: 1008, reason: accessErr.code, error: accessErr });
+        return Promise.reject(accessErr);
+      }
+      return new Promise<number>((resPing, rejPing) => {
+        const timer = setTimeout(() => {
+          const idx = pendingPings.findIndex(p => p.timer === timer);
+          if (idx >= 0) pendingPings.splice(idx, 1);
+          const timeoutErr = new BotError("transport/idle-timeout", "bot heartbeat ping timed out");
+          rejPing(timeoutErr);
+          stop({ code: 1006, reason: "ping-timeout", error: timeoutErr });
+        }, timeoutMs);
+        pendingPings.push({ resolve: resPing, reject: rejPing, timer });
+        try {
+          raw!.send(encodeBotFrame({ t: "ping", at: options.time().now }));
+        } catch (sendErr) {
+          clearTimeout(timer);
+          const idx = pendingPings.findIndex(p => p.timer === timer);
+          if (idx >= 0) pendingPings.splice(idx, 1);
+          const botErr = new BotError("transport/internal", sendErr instanceof Error ? sendErr.message : "ping send failed");
+          rejPing(botErr);
+          stop({ code: 1006, reason: "ping-send-failed", error: botErr });
+        }
+      });
+    };
+
+    const handleText = async (rawText: string) => {
+      if (state === "closed") return;
+      if (!isCurrent()) {
+        stop({ code: 1000, reason: "generation-stale", error: new BotError("authority/unavailable", "generation stale") });
+        return;
+      }
+
+      let frame: ReturnType<typeof parseBotServerFrame>;
+      try {
+        frame = parseBotServerFrame(rawText, maxFrameBytes);
+      } catch (err) {
+        const botErr = err instanceof BotError ? err : new BotError("protocol/bad-frame", "invalid bot server frame");
+        stop({ code: 1008, reason: botErr.code, error: botErr });
+        return;
+      }
+
+      if (state === "offered") {
+        if (frame.t === "bot/rejected") {
+          stop({ code: 1008, reason: frame.code, error: new BotError(frame.code, frame.message) });
+          return;
+        }
+        if (frame.t !== "bot/challenge") {
+          stop({ code: 1008, reason: "protocol/incompatible", error: new BotError("protocol/incompatible", "expected bot/challenge") });
+          return;
+        }
+        state = "signing";
+        const verified = verifyBotNodeProof(frame.proof, {
+          binding,
+          offer,
+          time: options.time(),
+          verify,
+          sha256Hex,
+        });
+        if (!verified.ok) {
+          stop({ code: 1008, reason: verified.error, error: new BotError(verified.error, "node proof verification failed") });
+          return;
+        }
+
+        const appChallenge = {
+          ...verified.value.payload.challenge,
+          audience: { kind: "bot-node" as const, nodeId: binding.nodeId },
+        };
+        const unsignedAppProof = {
+          schemaVersion: 1 as const,
+          purpose: "app-proof" as const,
+          issuer: binding.deviceId,
+          audience: { kind: "bot-node" as const, nodeId: binding.nodeId },
+          kid: binding.deviceKeyFingerprint,
+          payload: {
+            schemaVersion: 1 as const,
+            challenge: appChallenge,
+            keyFingerprint: binding.deviceKeyFingerprint,
+          },
+        };
+        let signature: string;
+        try {
+          signature = await options.crypto.signText(fromUtf8(botSigningBytes(unsignedAppProof)));
+        } catch {
+          stop({ code: 1008, reason: "auth/invalid", error: new BotError("auth/invalid", "device signing failed") });
+          return;
+        }
+        if (state !== "signing" || !isCurrent()) {
+          stop({ code: 1000, reason: "generation-stale", error: new BotError("authority/unavailable", "stale during signing") });
+          return;
+        }
+        const hello: BotHelloFrame = {
+          t: "bot/hello",
+          proof: { ...unsignedAppProof, signature },
+        };
+        state = "hello";
+        try {
+          raw?.send(encodeBotFrame(hello));
+        } catch (err) {
+          stop({
+            code: 1006,
+            reason: "send-hello-failed",
+            error: new BotError("transport/internal", err instanceof Error ? err.message : "failed to send bot/hello"),
+          });
+        }
+        return;
+      }
+
+      if (state === "hello") {
+        if (frame.t === "bot/rejected") {
+          stop({ code: 1008, reason: frame.code, error: new BotError(frame.code, frame.message) });
+          return;
+        }
+        if (frame.t !== "bot/accepted") {
+          stop({ code: 1008, reason: "protocol/incompatible", error: new BotError("protocol/incompatible", "expected bot/accepted") });
+          return;
+        }
+        const ctx = frame.context;
+        if (
+          ctx.nodeId !== binding.nodeId ||
+          ctx.botId !== binding.botId ||
+          ctx.accountId !== binding.accountId ||
+          ctx.registrationId !== binding.registrationId ||
+          ctx.deviceId !== binding.deviceId ||
+          ctx.leaseId !== binding.leaseId ||
+          ctx.bindingId !== binding.bindingId ||
+          !botAuthEpochsEqual(ctx.authEpoch, lease.payload.authEpoch)
+        ) {
+          stop({ code: 1008, reason: "auth/invalid", error: new BotError("auth/invalid", "accepted context scope mismatch") });
+          return;
+        }
+        validUntil = Math.min(binding.expiresAt, ctx.leaseExpiresAt, ctx.policyExpiresAt);
+        maxFrameBytes = Math.min(BOT_DEFAULT_LIMITS.maxFrameBytes, ctx.limits.maxFrameBytes);
+        const accessErr = checkLiveAccess();
+        if (accessErr) {
+          stop({ code: 1008, reason: accessErr.code, error: accessErr });
+          return;
+        }
+        state = "ready";
+        clearTimeout(hsTimer);
+        if (heartbeatIntervalMs > 0) {
+          heartbeatTimer = setInterval(() => {
+            if (state !== "ready") return;
+            void sendPing().catch(() => { /* stop already called */ });
+          }, heartbeatIntervalMs);
+        }
+
+        const handle: BotConnectionHandle = {
+          context: ctx,
+          binding,
+          isOpen: () => state === "ready",
+          rpc<M extends BotRpcMethod>(
+            method: M,
+            args: BotRpcArgsMap[M],
+            rpcOptions?: { signal?: AbortSignal; timeoutMs?: number },
+          ): Promise<unknown> {
+            if (state !== "ready" || !raw) {
+              return Promise.reject(new BotError("transport/internal", "bot connection is closed"));
+            }
+            const err = checkLiveAccess();
+            if (err) {
+              stop({ code: 1008, reason: err.code, error: err });
+              return Promise.reject(err);
+            }
+            if (rpcOptions?.signal?.aborted) {
+              return Promise.reject(new BotError("turn/cancelled", "rpc aborted"));
+            }
+            const id = `r_${++reqCounter}`;
+            const reqFrame: BotReqFrame<M> = { t: "req", id, method, args } as BotReqFrame<M>;
+            const encoded = encodeBotFrame(reqFrame);
+            return new Promise((resRpc, rejRpc) => {
+              const timeoutMs = rpcOptions?.timeoutMs ?? defaultRpcTimeoutMs;
+              const onRpcAbort = () => {
+                const pending = pendingRpcs.get(id);
+                if (!pending) return;
+                clearTimeout(pending.timer);
+                pendingRpcs.delete(id);
+                rejRpc(new BotError("turn/cancelled", "rpc aborted"));
+              };
+              const timer = setTimeout(() => {
+                const pending = pendingRpcs.get(id);
+                if (!pending) return;
+                pending.cleanupAbort?.();
+                pendingRpcs.delete(id);
+                rejRpc(new BotError("transport/idle-timeout", `bot rpc ${method} timed out`));
+              }, timeoutMs);
+              rpcOptions?.signal?.addEventListener("abort", onRpcAbort, { once: true });
+              pendingRpcs.set(id, {
+                resolve: resRpc,
+                reject: rejRpc,
+                timer,
+                cleanupAbort: rpcOptions?.signal
+                  ? () => rpcOptions.signal?.removeEventListener("abort", onRpcAbort)
+                  : undefined,
+              });
+              try {
+                raw!.send(encoded);
+              } catch (sendErr) {
+                const pending = pendingRpcs.get(id);
+                if (pending) {
+                  clearTimeout(pending.timer);
+                  pending.cleanupAbort?.();
+                  pendingRpcs.delete(id);
+                }
+                const botErr = new BotError(
+                  "transport/internal",
+                  sendErr instanceof Error ? sendErr.message : "failed to send bot rpc",
+                );
+                rejRpc(botErr);
+                stop({ code: 1006, reason: "send-failed", error: botErr });
+              }
+            });
+          },
+          ping: sendPing,
+          close(code = 1000, reason = "client-close") {
+            stop({ code, reason });
+          },
+        };
+        resolve(handle);
+        return;
+      }
+
+      if (state !== "ready") return;
+
+      // Active authenticated frames
+      const accessErr = checkLiveAccess();
+      if (accessErr) {
+        stop({ code: 1008, reason: accessErr.code, error: accessErr });
+        return;
+      }
+
+      switch (frame.t) {
+        case "res": {
+          const entry = pendingRpcs.get(frame.id);
+          if (!entry) return;
+          clearTimeout(entry.timer);
+          entry.cleanupAbort?.();
+          pendingRpcs.delete(frame.id);
+          if (frame.ok) entry.resolve(frame.value);
+          else entry.reject(new BotError(frame.error.code, frame.error.message, frame.error.details));
+          return;
+        }
+        case "pong": {
+          const ping = pendingPings.shift();
+          if (ping) {
+            clearTimeout(ping.timer);
+            ping.resolve(frame.at);
+          }
+          return;
+        }
+        case "bye": {
+          stop({ code: frame.code, reason: frame.reason ?? "peer-bye", closePeer: false });
+          return;
+        }
+        case "error": {
+          const err = new BotError(frame.error.code, frame.error.message, frame.error.details);
+          if (!frame.error.retryable || frame.error.code === "transport/idle-timeout") {
+            stop({ code: 1008, reason: frame.error.code, error: err, closePeer: false });
+          }
+          return;
+        }
+        case "bot/access/revoked": {
+          try { options.onRevoked?.(frame); } catch { /* observer */ }
+          try { options.onPush(frame); } catch { /* observer */ }
+          stop({
+            code: 1008,
+            reason: `revoked:${frame.reason}`,
+            revoked: frame,
+            error: new BotError("permission/denied", `bot access revoked: ${frame.reason}`),
+          });
+          return;
+        }
+        case "bot/turn/started":
+        case "bot/turn/delta":
+        case "bot/tool/progress":
+        case "bot/confirm/request":
+        case "bot/confirm/closed":
+        case "bot/turn/terminal": {
+          options.onPush(frame);
+          return;
+        }
+        default:
+          return;
+      }
+    };
+
+    options.signal?.addEventListener("abort", onAbort, { once: true });
+    if (!isCurrent()) {
+      onAbort();
+      return;
+    }
+
+    const socketHandlers = {
+      onOpen: () => queueMicrotask(() => {
+        if (state !== "connecting") return;
+        if (!isCurrent()) {
+          onAbort();
+          return;
+        }
+        try {
+          state = "offered";
+          raw?.send(encodeBotFrame(offer));
+        } catch (err) {
+          stop({
+            code: 1006,
+            reason: "send-offer-failed",
+            error: new BotError("transport/internal", err instanceof Error ? err.message : "failed to send bot/offer"),
+          });
+        }
+      }),
+      onText: (text: string) => {
+        void handleText(text).catch(err => {
+          stop({
+            code: 1006,
+            reason: "frame-handler-error",
+            error: err instanceof BotError ? err : new BotError("transport/internal", String(err)),
+          });
+        });
+      },
+      onError: (message: string, nativeCode?: string) => {
+        const code = nativeCode === "generation-stale"
+          ? "authority/unavailable"
+          : nativeCode === "frame-too-large"
+            ? "transport/frame-too-large"
+            : "transport/internal";
+        stop({
+          code: 1006,
+          reason: nativeCode ?? "socket-error",
+          error: new BotError(code, message),
+        });
+      },
+      onClose: (code: number, reason: string) => {
+        stop({
+          code,
+          reason: reason || "socket-closed",
+          closePeer: false,
+          error: new BotError("transport/internal", reason || `socket closed (${code})`),
+        });
+      },
+    };
+
+    try {
+      if (binding.transport === "public-wss") {
+        raw = options.publicTransport.openSocket(
+          binding.socketUrl,
+          { generation: options.generation },
+          socketHandlers,
+        );
+      } else {
+        if (!options.pinnedTransport || !binding.tlsSpkiSha256B64) {
+          throw new BotError("protocol/incompatible", "tailnet-wss bot transport unavailable");
+        }
+        raw = options.pinnedTransport.openSocket(
+          binding.socketUrl,
+          binding.tlsSpkiSha256B64,
+          socketHandlers,
+        );
+      }
+      if (!isCurrent()) onAbort();
+    } catch (err) {
+      stop({
+        code: 1006,
+        reason: "open-failed",
+        error: err instanceof BotError ? err : new BotError("transport/internal", err instanceof Error ? err.message : String(err)),
+      });
+    }
+  });
+}

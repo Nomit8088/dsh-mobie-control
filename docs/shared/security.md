@@ -25,6 +25,13 @@ Bridge 在接受连接、执行业务和发布异步内容时复核持钥身份�
 
 业务 SOCKS 监听 loopback，运行期认证不进入 JS；仅允许 tailnet TCP，MagicDNS 使用 SDK 当前网络图，OkHttp 继续校验 Bridge SPKI。原生按路由/连接代次复核派发和结果，暂停、退役或重连使旧回调失效。已派发而结果未知的业务不自动重放。[App 开发](../app/development.md#应用内-tailscale-与平台代发入网)
 
+## 独立 Bot 运行时与公网 WSS 边界
+
+- **两层准入与免 Tailnet 隔离**：手机登记获批（`approval=approved && status=enabled`）即可进入首页；仅当账号拥有获授权 DSH 工作台实例（或本机工作台缓存/作用域）时才按需启动内嵌 Tailscale。纯 Bot 用户全程不调用 `POST /api/v1/overlay/enroll`、不启动用户态 Tailnet 节点。
+- **公网 WSS 安全策略与代次围栏**：Android 原生 [PublicWssPolicy.kt](../../apps/mobile/modules/dsh-mobile-native/android/src/main/java/dev/dshmobile/nativemod/PublicWssPolicy.kt) 与 [PublicWssTransport.kt](../../apps/mobile/modules/dsh-mobile-native/android/src/main/java/dev/dshmobile/nativemod/PublicWssTransport.kt) 仅接受规范公网 DNS `wss://<public-dns>[:port]/bot/v1`（拒绝 IP、`.ts.net`、保留后缀、userinfo、query、fragment、`:443` 非规范写法、3xx 重定向、受限请求头、二进制帧及超 256 KiB 帧）；复用平台系统 CA + 主机名/SNI 校验，共享 `PlatformGenerationGate` 代次围栏（登出、换号、登记变更或 `cancelAll` 时立即关闭活跃 socket 并丢弃迟到帧），不走 Tailscale SOCKS，也不向 `DeviceControlRuntime` 登记远端连接，**在原生层硬性禁止远端 Bot 反向调用手机 `ControlService`**。
+- **隔离加密缓存与严禁静默重放**：[BotCache](../../apps/mobile/src/store/bot-cache.ts) 存放在 Android Keystore 加密存储中，隔离键严格绑定 `platformId × platformOrigin × accountId × loginSessionId × deviceId × deviceKeyFingerprint × registrationId × registrationEpoch × nodeId × botId × botGrantEpoch` 完整元组（总预算 96 KiB、单 Bot 历史 24 KiB / 40 条），仅存目录摘要与已持久纯文字对话，不保存附件字节、交付物字节、工具大载荷、未落盘流或凭据；离线只读展示时强制禁用 Markdown 外部链接（`linksEnabled={false}`），缓存绝不进入诊断导出或日志；登出、换号、`registrationEpoch` 推进、目录移除、`grantEpoch` 变化或收到 `bot/access/revoked` 时立即按精确范围退役。已派发但状态为 `unknown` 的回合发送严禁自动静默重放，须由用户显式核对历史。
+- **脱敏推送与服务端沙箱**：Bot 推送在 Android 原生层严格区分 `bpe_`/`bpd_`/`bps_` 与 DSH `pe_`/`pd_`/`ps_` 前缀（拒绝混用），校验登录/通道代次/期限与去重，锁屏文案零正文泄露；服务端 `bot-runtime` 硬禁任意 Shell/脚本执行，采用目录级沙箱 FS（`lstat`/`realpath`/`O_NOFOLLOW`）与进程内防 SSRF/DNS 重绑定过滤代理隔离只读浏览器。详见[Bot 架构设计](../bot/architecture.md)。
+
 
 ## APK 分发服务
 

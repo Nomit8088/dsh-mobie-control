@@ -14,8 +14,18 @@
 | Android 设置、账号与电脑管理 | 首页侧栏提供账号、NAS 文件、本机助手、电脑管理和设置。支持 App 内改显示名称与改密并安全退役会话；电脑别名与图标偏好保存在本机；设置涵盖通知与后台、手机能力与授权、外观与显示（含自定义会话头像与名称）、关于与更新。[App 使用](../app/usage.md#侧栏账号与电脑管理) |
 | 通知 | 已接入逐台后台连接、在线提醒、系统权限和通道状态、本机试发与可选 FCM 推送。后台服务汇总当前连接数；独立推送及冷启动行为依赖部署中的 FCM/GCM 项目与手机系统后台策略。[安全模型](security.md#通知与后台操作边界) |
 | 交付物和聊天导出 | 会话交付物可离线渲染 Markdown、HTML、代码、图片、表格和 PDF；Office 依赖可选宿主转换，本地脚本、样式和图片依赖可选 `file/resource`；大文件原样下载流式写入本地临时文件后经系统 SAF 导出。对话可先预览 Markdown 再保存。[App 使用](../app/usage.md) |
-| 本地助手、手机控制、诊断 | 本地助手接入模型、设备文件和视觉控制，按资源授权，屏幕敏感内容在出站前遮罩。托管 App 未接线远端 DSH 手机控制。白名单诊断包由系统选择器保存。[手机控制](../app/device-control.md) |
+| 独立 Bot 运行时与双形态 App（V1 代码基线） | Gateway v12 双轨控制面、独立 `/api/v1/trust/bot-keys` 与零正文 Bot 推送；`packages/bot-runtime` 独立运行时（`/bot/v1` 双向 Ed25519、`ledger.sqlite`、Mastra `1.86.0`、`core + search + 只读隔离浏览器`、定时任务、沙箱 FS 与双库备份）；Android App 两层准入门控（纯 Bot 用户免 Tailscale 入网）、原生 `PublicWssTransport`、双形态首页（顶部 Bots + 按权显隐工作台）、独立 `BotChatScreen`、11 元组 Keystore 隔离加密缓存与 `bpe_/bpd_/bps_` 推送识别。[Bot 架构](../bot/architecture.md) · [App 使用](../app/usage.md#bots-与独立-bot-会话) |
+| 本地助手、手机控制、诊断 | 本地助手接入模型、设备文件和视觉控制，按资源授权，屏幕敏感内容在出站前遮罩。托管 App 未接线远端 DSH 或远端 Bot 手机控制。白名单诊断包由系统选择器保存。[手机控制](../app/device-control.md) |
 | APK 更新与版本管理 | 托管 App 从平台 Gateway 获取当前发布，核对签名清单和 APK 字节，再交 Android 检查覆盖安装。Gateway 管理台提供版本库存、制品发布、撤回和原操作核验。可选 Bearer 密钥支持自动创建或复用 App 草稿并暂存 APK。[APK 协议](protocol.md#apk-更新分发) · [发布规范](../releases.md) |
+
+## V1 Bot 与双形态 App 验收状态（2026-12-01）
+
+| 范围 | 状态 | 说明与证据 |
+| --- | --- | --- |
+| 协议、Gateway 控制面、Bot 运行时与 App TS/JS 自动化测试 | 已通过（本地工具链） | `pnpm test:protocol`（146 pass）、`pnpm test:gateway`（170 pass / 2 skipped）、`pnpm --filter @dsh-mobile/bot-runtime test`（31 pass，含真实 Chromium Headless Shell rev 1255 防 SSRF 与 Gateway↔`bot-runtime` 回环 E2E）、`pnpm test:bridge`（601 pass / 5 skipped）、`pnpm test:app`（1096 pass / 1 skipped，含 14 项 M4 新增单测与真实 `/bot/v1` WebSocket 集成测试），全仓 TypeScript 检查通过 |
+| Android 原生策略 JVM 单测、Metro 导出与 Gradle Kotlin 编译 | 已通过（macOS JDK 17 / SDK 37） | `PlatformTransportPolicyTest`（13 pass）、`PublicWssPolicyTest`（6 pass）、`CetusPushPolicyTest`（4 组含 Bot `bpe_/bpd_/bps_` 隔离与去重全绿）；`pnpm --filter @dsh-mobile/mobile export:android`（941 模块 Hermes `.hbc`）及 `./gradlew :dsh-mobile-native:compileDebugKotlin :dsh-mobile-native:compileReleaseKotlin :app:compileDebugKotlin` 全部编译通过 |
+| 签名 Release APK 构建与真机现场验收 | 待验 | 本轮未运行签名 Release APK 打包、真机覆盖安装、公网真实 ACME TLS 证书下 Wi-Fi/蜂窝切换重连、锁屏 FCM Bot 推送点击唤醒，以及纯 Bot/双形态双账号真机切换验收 |
+| 生产部署、容器备份恢复与第四产品发布接线 | 待验 | 生产 Gateway v11→v12 迁移与 Bot keyset 激活、独立公网域名 `bot-runtime` 容器部署与 `backup-sqlite.mjs` 恢复演练，以及将 `packages/bot-runtime` 接入 `tools/release/module-release.mjs` 待真机与现场验收通过后执行 |
 
 ## 部署与环境依赖
 

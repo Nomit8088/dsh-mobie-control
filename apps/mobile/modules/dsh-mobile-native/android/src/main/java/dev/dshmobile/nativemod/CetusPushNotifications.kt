@@ -49,9 +49,16 @@ internal class CetusPushNotifications private constructor(private val context: C
       "generationFloor" to (current?.generationFloor ?: 0L),
       "preparedChannelGeneration" to current?.preparedGeneration?.takeIf { scope != null && provider == "available" },
       "activeChannelGeneration" to current?.activeGeneration?.takeIf { scope != null && provider == "available" },
-      "preferences" to if (scope == null) emptyList() else current.preferences.map { (hostId, preference) ->
-        mapOf("hostId" to hostId, "revision" to preference.revision, "kinds" to preference.kinds.toList(),
-          "synced" to (preference.subscriptions != null))
+      "preferences" to if (scope == null) emptyList() else current.preferences.entries
+        .filter { (targetId, _) -> CetusPushPolicy.hostId.matches(targetId) }
+        .map { (hostId, preference) ->
+          mapOf("hostId" to hostId, "revision" to preference.revision, "kinds" to preference.kinds.toList(),
+            "synced" to (preference.subscriptions != null))
+        },
+      "botPreferences" to if (scope == null) emptyList() else current.preferences.entries.mapNotNull { (targetId, preference) ->
+        val pair = CetusPushPolicy.parseBotTargetKey(targetId) ?: return@mapNotNull null
+        mapOf("nodeId" to pair.first, "botId" to pair.second, "revision" to preference.revision,
+          "kinds" to preference.kinds.toList(), "synced" to (preference.subscriptions != null))
       })
   }
 
@@ -111,7 +118,8 @@ internal class CetusPushNotifications private constructor(private val context: C
 
   private fun tokenSnapshot(expectedEpoch: Long): Map<String, Any?> =
     if (scopeEpoch == expectedEpoch) snapshot() else snapshot() + mapOf("scopeKey" to null, "token" to null,
-      "tokenVersion" to null, "preparedChannelGeneration" to null, "activeChannelGeneration" to null, "preferences" to emptyList<Any>())
+      "tokenVersion" to null, "preparedChannelGeneration" to null, "activeChannelGeneration" to null,
+      "preferences" to emptyList<Any>(), "botPreferences" to emptyList<Any>())
 
   @Synchronized fun refreshToken(scopeKey: String, tokenVersion: String, complete: (Map<String, Any?>) -> Unit) {
     val current = state
@@ -206,10 +214,25 @@ internal class CetusPushNotifications private constructor(private val context: C
     val current = state ?: return false
     if (currentScope(current)?.scopeKey != scopeKey || current.activeGeneration != generation) return false
     val previous = current.preferences[hostId] ?: return false
-    val next = previous.apply(revision, subscriptions) ?: return false
+    val next = previous.apply(revision, subscriptions, isBot = CetusPushPolicy.isBotTarget(hostId)) ?: return false
     if (next == previous) return true
     if (current.preferences.any { (host, pref) -> host != hostId && pref.subscriptions?.values?.any(subscriptions.values::contains) == true }) return false
     return commit(current.copy(preferences = current.preferences + (hostId to next)))
+  }
+
+  @Synchronized fun setBotPreferenceIntent(scopeKey: String, nodeId: String, botId: String, revision: Long, kinds: Set<String>): Boolean {
+    val targetId = CetusPushPolicy.botTargetKey(nodeId, botId)
+    return setPreferenceIntent(scopeKey, targetId, revision, kinds)
+  }
+
+  @Synchronized fun applyBotPreference(scopeKey: String, generation: Long, nodeId: String, botId: String, revision: Long, subscriptions: Map<String, String>): Boolean {
+    val targetId = CetusPushPolicy.botTargetKey(nodeId, botId)
+    return applyPreference(scopeKey, generation, targetId, revision, subscriptions)
+  }
+
+  @Synchronized fun retireBotEvent(scopeKey: String, nodeId: String, botId: String, eventId: String): Boolean {
+    val targetId = CetusPushPolicy.botTargetKey(nodeId, botId)
+    return retireEvent(scopeKey, targetId, eventId)
   }
 
   @Synchronized fun receive(data: Map<String, String>) {
@@ -295,7 +318,12 @@ internal class CetusPushNotifications private constructor(private val context: C
     val (scope, now) = checkedScope(current) ?: return emptyList()
     return current.opens.mapNotNull { (deliveryId, open) ->
       if (!open.tapped || !validOpen(current, open, now)) null
-      else mapOf("deliveryId" to deliveryId, "scopeKey" to scope.scopeKey, "expiresAt" to open.expiresAt)
+      else mapOf(
+        "deliveryId" to deliveryId,
+        "scopeKey" to scope.scopeKey,
+        "expiresAt" to open.expiresAt,
+        "targetKind" to if (CetusPushPolicy.isBotDelivery(deliveryId)) "bot" else "host",
+      )
     }
   }
 

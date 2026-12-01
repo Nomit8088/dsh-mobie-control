@@ -164,10 +164,15 @@ function BootApp() {
   const account = deps?.platformAccount;
   const overlay = deps?.platformOverlay;
   const recent = deps?.platformRecent;
+  const botCache = deps?.botCache;
   const session = useSyncExternalStore(account?.subscribeSession ?? noSubscription, account?.getAuthorizedSession ?? noSession);
   const phase = useSyncExternalStore(overlay?.subscribe ?? noSubscription, overlay?.getSnapshot ?? idleOverlay);
+  const approvedRegistration = useSyncExternalStore(overlay?.subscribe ?? noSubscription, overlay?.getApprovedRegistration ?? noSession);
   const cached = useSyncExternalStore(recent?.subscribe ?? noSubscription, () => Boolean(recent?.getSnapshot().hosts.length));
-  const connection = session && overlay ? platformStartupProgress(phase, cached || account?.getScope() != null) : null;
+  const cachedBots = useSyncExternalStore(botCache?.subscribe ?? noSubscription, () => Boolean(botCache?.getSnapshot().bots.length));
+  const connection = session && overlay
+    ? platformStartupProgress(phase, cached || cachedBots || account?.getScope() != null, approvedRegistration !== null)
+    : null;
 
   useEffect(() => {
     let cancelled = false;
@@ -260,7 +265,7 @@ function ManagedSession({ deps, client, onBootError }: { deps: AppDependencies; 
     return () => { subscription.remove(); overlay?.setForeground(false); };
   }, [overlay]);
   if (!overlay) return <BootStage><Text>托管网络组件不可用，请更新安装包</Text></BootStage>;
-  return <PlatformAdmission client={client} overlay={overlay} recent={deps.platformRecent}>
+  return <PlatformAdmission client={client} overlay={overlay} recent={deps.platformRecent} botCache={deps.botCache}>
     <AuthorizedShell deps={deps} onBootError={onBootError} />
   </PlatformAdmission>;
 }
@@ -278,6 +283,7 @@ function AuthorizedShell({ deps, onBootError }: { deps: AppDependencies; onBootE
       deps.platformBusiness?.setForeground(active);
       deps.platformBackground?.setForeground(active);
       deps.platformPush?.setForeground(active);
+      deps.botStore?.setForeground(active);
     };
     foreground(AppState.currentState === "active");
     const subscription = AppState.addEventListener("change", next => foreground(next === "active"));
@@ -286,6 +292,7 @@ function AuthorizedShell({ deps, onBootError }: { deps: AppDependencies; onBootE
       subscription.remove();
       foreground(false);
       deps.platformBusiness?.disconnect();
+      deps.botStore?.closeBot();
     };
   }, [store, deps, onBootError]);
   return <AppStoreProvider store={store}>

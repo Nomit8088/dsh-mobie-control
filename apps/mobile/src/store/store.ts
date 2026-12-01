@@ -45,7 +45,9 @@ export type ScreenRoute =
   | { name: "platform_nas"; client: PlatformNasClient; computerTitle: string }
   | { name: "device_control" }
   /** On-device assistant (需求③, D3): offline skills + optional cloud loop. */
-  | { name: "local_assistant" };
+  | { name: "local_assistant" }
+  /** Independent remote Bot conversation (`/bot/v1`, M4). */
+  | { name: "bot_chat"; nodeId: string; botId: string };
 
 export interface ToastState {
   id: number;
@@ -227,6 +229,8 @@ export function createAppStore(deps: AppDependencies): StoreApi<AppStore> {
             if (top.hostId === route.hostId) return;
           } else if (route.name === "settings_webhooks" && top.name === "settings_webhooks") {
             if (top.hostId === route.hostId) return;
+          } else if (route.name === "bot_chat" && top.name === "bot_chat") {
+            if (top.nodeId === route.nodeId && top.botId === route.botId) return;
           } else {
             return;
           }
