@@ -1,5 +1,6 @@
 import type { ControlOperation, PlatformStatus } from '@dsh-mobile/protocol';
 import type { PlatformAccount } from './platform-auth.ts';
+import type { ConsoleBotNodeView } from './platform-bots.ts';
 import { accountLabel, code, consoleTable, CONSOLE_ROUTES as routes, escape, form, hidden, icon, mascot, operationForm, page, renameAction, rows, time, type ConsoleContext } from './platform-console.ts';
 import { hostAliasMaxLength, phoneAliasMaxLength } from './platform-control.ts';
 import type { ConsoleDelivery, ConsoleHost, ConsoleHostAccess, ConsoleInventory, ConsoleOperation, ConsolePhone, PlatformControl } from './platform-control.ts';
@@ -65,7 +66,7 @@ const versionProduct: Record<PlatformVersionInventoryItem['product'], string> = 
 const versionNumber = (report: PlatformVersionInventoryItem | undefined) => report?.version
   ? escape(report.version) + (report.versionCode === null ? '' : ` · 构建 ${report.versionCode}`) : '未上报';
 
-export function consoleOverview(context: ConsoleContext, hosts: ConsoleHost[], phones: ConsolePhone[], operations: ConsoleOperation[], versions: PlatformVersionInventoryItem[], resourceAttention = ''): string {
+export function consoleOverview(context: ConsoleContext, hosts: ConsoleHost[], phones: ConsolePhone[], operations: ConsoleOperation[], versions: PlatformVersionInventoryItem[], resourceAttention = '', botNodes: readonly ConsoleBotNodeView[] = []): string {
   const versionCounts = new Map<string, number>();
   for (const report of versions) {
     const label = `${versionProduct[report.product]} ${versionNumber(report)}`;
@@ -74,18 +75,21 @@ export function consoleOverview(context: ConsoleContext, hosts: ConsoleHost[], p
   const pending = [
     ...hosts.filter(({ host }) => host.approval === 'pending').map(hostLink),
     ...phones.filter(phone => phone.approval === 'pending').map(phoneLink),
+    ...botNodes.filter(node => node.approval === 'pending' && node.status !== 'revoked').map(node => link(routes.bots, `Bot 节点 · ${node.displayName}`)),
   ];
   const stats = [
-    ['computer', '已登记电脑', hosts.length, `${routes.devices}#computers`],
-    ['phone', '已登记手机', phones.length, `${routes.devices}#phones`],
-    ['instances', '在线实例', hosts.filter(({ contact }) => contact === 'online').length, routes.instances],
-    ['operations', '待审核设备', pending.length, '#pending-devices'],
+    ['computer', '已登记电脑', hosts.length, `${routes.devices}#computers`, false],
+    ['phone', '已登记手机', phones.length, `${routes.devices}#phones`, false],
+    ['instances', '在线实例', hosts.filter(({ contact }) => contact === 'online').length, routes.instances, false],
+    ['bot', 'Bot 节点', botNodes.length, routes.bots, false],
+    ['operations', '待审核设备', pending.length, '#pending-devices', pending.length > 0],
   ] as const;
-  return page('概览', `<div class="hero"><div class="hero-copy"><h2>你好，${escape(context.principal.account.displayName)}</h2>
-      <p>查看设备登记、实例连接和待处理的审核。</p><a class="button" href="${routes.devices}">管理设备 ${icon('arrow')}</a></div>${mascot('hero-mascot', 260)}</div>
-    <nav class="stats" aria-label="管理概况">${stats.map(([glyph, label, count, path]) => `<a class="stat" href="${path}">${icon(glyph)}<strong>${count}</strong><span>${label}</span></a>`).join('')}</nav>
+  return page('运行概览', `<div class="hero"><div class="hero-copy">${mascot('hero-mascot', 48)}<div><h2>你好，${escape(context.principal.account.displayName)}</h2>
+      <p>查看设备登记、实例连接、Bot 节点状态与待处理审核。</p></div></div>
+      <div class="actions"><a class="button button-primary" href="/console/relationships">账号关系</a><a class="button" href="${routes.devices}">管理设备 ${icon('arrow')}</a></div></div>
+    <nav class="stats" aria-label="管理概况">${stats.map(([glyph, label, count, path, alert]) => `<a class="stat${alert ? ' is-alert' : ''}" href="${path}">${icon(glyph)}<strong>${count}</strong><span>${label}</span></a>`).join('')}</nav>
     <div class="cards">
-      <section class="panel" id="pending-devices" tabindex="-1"><h2>待审核设备</h2>${list(pending, '暂无待审核设备。')}</section>
+      <section class="panel" id="pending-devices" tabindex="-1"><h2>待审核设备与节点</h2>${list(pending, '暂无待审核设备或 Bot 节点。')}</section>
       ${section('待确认操作', list(operations.map(operationListItem), '暂无待确认操作。'))}
     </div>
     ${section('实例运行状态', consoleTable('最近签名联系', ['实例', '连接', '策略', '同步', '最近联系'], hosts.map(view => [

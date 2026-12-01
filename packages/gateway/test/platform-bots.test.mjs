@@ -670,6 +670,16 @@ test('Bot control plane, Console Relationships UI, orthogonal DSH/Bot isolation,
   assert.equal(firstGrantPage.status, 200);
   assert.ok(firstGrantPage.text.includes(BOT_MIN_APP_VERSION), 'First BotGrant notice must display minimum App version');
 
+  const botsCatalogPage = await sendHttp(server.port, 'GET', '/console/bots', undefined, {
+    Cookie: adminWeb.cookie,
+  });
+  assert.equal(botsCatalogPage.status, 200);
+  assert.match(botsCatalogPage.text, /Bot 与节点/);
+  assert.match(botsCatalogPage.text, /Home Bot Node/);
+  assert.match(botsCatalogPage.text, /Research Bot/);
+  assert.match(botsCatalogPage.text, /个人 Bot 自建配额总览/);
+  assert.match(botsCatalogPage.headers['content-security-policy'], /script-src 'sha256-/);
+
   // 5. Node long-polls & ACKs all queued control deliveries until caught up
   const botKeysetRes = await sendHttp(server.port, 'GET', PLATFORM_BOT_TRUST_KEYS_PATH);
   assert.equal(botKeysetRes.status, 200);

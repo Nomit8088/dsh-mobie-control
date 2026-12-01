@@ -1,6 +1,6 @@
 import { isNasResourceId, isWebhookId } from '@dsh-mobile/protocol';
 import { code, CONSOLE_ROUTES as routes, escape, form, page, time } from "./platform-console.js";
-import { link, list, operationPath, section } from "./platform-console-control.js";
+import { link, operationPath, section } from "./platform-console-control.js";
 import { accountCheck, hostIdCheck, operationIdCheck, registrationCheck } from "./platform-http-wire.js";
 export const auditIdCheck = (value) => accountCheck(value) || hostIdCheck(value) || registrationCheck(value) || operationIdCheck(value) || isNasResourceId(value) || isWebhookId(value);
 function summary(row) {
@@ -79,6 +79,7 @@ export function consoleAudit(context, store, id) {
         return `${time(row.at)} · ${code(row.event)} · 操作者 ${code(row.actor)}${subject}${account}${extra ? ` · ${extra}` : ''}`;
     });
     const filter = form(routes.audit, context.csrf, `<p><label for="audit-subject">账号、实例、手机登记、NAS 或操作 ID</label><input id="audit-subject" name="subject" value="${escape(id ?? '')}" required maxlength="34" spellcheck="false" autocomplete="off"></p>`, '查询审计事件');
+    const auditList = events.length ? `<ul class="audit-list">${events.map(item => `<li>${item}</li>`).join('')}</ul>` : '<p>暂无匹配的审计事件。</p>';
     return page('审计日志', section('查询审计', `<search>${filter}</search>`)
-        + section(id ? `${id} 的事件` : '最近事件', list(events, '暂无匹配的审计事件。')), context, routes.audit);
+        + section(id ? `${id} 的事件` : '最近事件', auditList), context, routes.audit);
 }

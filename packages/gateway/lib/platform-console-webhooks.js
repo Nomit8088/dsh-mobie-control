@@ -48,7 +48,7 @@ export function consoleWebhooks(context, options) {
   </section>`;
     const cards = webhooks.length === 0
         ? '<section class="panel"><div class="empty"><strong>尚未配置通知通道</strong><p>在下方添加飞书、企业微信、钉钉、Bark、Gotify 或通用 Webhook 即可接收离线提醒。</p></div></section>'
-        : `<section class="panel"><h2>已配置通道（${webhooks.length} / ${WEBHOOK_MAX_PER_ACCOUNT}）</h2>${webhooks.map(item => {
+        : `<section class="panel"><h2>已配置通道（${webhooks.length} / ${WEBHOOK_MAX_PER_ACCOUNT}）</h2><div class="card-grid">${webhooks.map(item => {
             const circuitOpen = item.circuitOpenUntil !== null && item.circuitOpenUntil > now;
             const pillClass = !item.enabled ? 'off' : circuitOpen ? 'pending' : 'active';
             const statusLabel = !item.enabled ? '已停用' : circuitOpen ? '已熔断' : '正常';
@@ -76,10 +76,10 @@ export function consoleWebhooks(context, options) {
             const actions = `<div class="actions">
         ${enabled ? form(WEBHOOK_CONSOLE_ROUTES.test, csrf, hidden('webhookId', item.webhookId), '试发测试提醒') : ''}
         <a class="button button-quiet" href="${WEBHOOK_CONSOLE_ROUTES.list}/${encodeURIComponent(item.webhookId)}#webhook-editor">编辑</a>
-        ${form(WEBHOOK_CONSOLE_ROUTES.delete, csrf, hidden('webhookId', item.webhookId), '删除')}
+        <details class="danger-fold"><summary>删除</summary><div class="confirm"><p>确认删除通知通道「${escape(item.name)}」？删除后无法恢复。</p>${form(WEBHOOK_CONSOLE_ROUTES.delete, csrf, hidden('webhookId', item.webhookId), '确认删除')}</div></details>
       </div>`;
             return `<article class="card" id="${escape(item.webhookId)}"><h3>${escape(item.name)}</h3>${rows(details)}${actions}</article>`;
-        }).join('')}</section>`;
+        }).join('')}</div></section>`;
     const channelOptions = WEBHOOK_CHANNELS.map(ch => `<option value="${ch}"${(edit?.channel ?? 'feishu') === ch ? ' selected' : ''}>${escape(CHANNEL_LABELS[ch])}</option>`).join('');
     const selectedKinds = new Set(edit?.kinds ?? ['approval/request', 'question/request']);
     const kindCheckboxes = PUSH_KINDS.map(kind => {

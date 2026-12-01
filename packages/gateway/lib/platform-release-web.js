@@ -53,7 +53,7 @@ function label(text, input) { return `<label>${text}${input}</label>`; }
 function input(name, attributes = '', value = '') { return `<input name="${name}" ${attributes} value="${html(value)}">`; }
 function draftForm(csrf) {
     const example = '[{"target":"linux-amd64","kind":"image","reference":"ghcr.io/nomit8088/dsh-gateway@sha256:…"}]';
-    return `<section><h2 id="draft-heading">创建草稿</h2><form action="${ROOT}/draft" method="post" aria-labelledby="draft-heading">${hidden('csrf', csrf)}
+    return `<details class="fold" id="create-draft"><summary id="draft-heading">创建草稿</summary><form action="${ROOT}/draft" method="post" aria-labelledby="draft-heading">${hidden('csrf', csrf)}
     ${label('产品', `<select name="product">${RELEASE_PRODUCTS.map(product => `<option value="${product}">${productName(product)}</option>`).join('')}</select>`)}
     ${label('版本号（主版本.次版本.修订号）', input('version', 'required maxlength="64"'))}
     ${label('Android versionCode（仅 App）', input('versionCode', 'type="number" min="1" max="2100000000"'))}
@@ -63,7 +63,7 @@ function draftForm(csrf) {
     ${label('已测试的组合与手动升级步骤（Bridge 和 Gateway 必填）', '<textarea name="instructions" maxlength="4000"></textarea>')}
     ${label('非 App 的受控制品（JSON 数组，每个目标一个对象）', '<textarea name="artifacts" maxlength="16000" aria-describedby="artifact-example"></textarea>')}
     <p id="artifact-example">示例：<code>${html(example)}</code>。Bridge 软件包条目须提供 <code>sha256</code> 和 <code>sizeBytes</code>。</p>
-    <button type="submit">创建草稿</button></form></section>`;
+    <button type="submit" class="button-primary">创建草稿</button></form></details>`;
 }
 function catalogView(csrf, snapshot) {
     return `${table('分发源', ['产品', '修订号', '当前发布', '当前摘要', '写入状态'], snapshot.feeds.map(feed => [
@@ -112,8 +112,11 @@ function releaseView(release, feed, csrf, now) {
       ${label('SHA-256（Bridge 必填）', input('sha256', 'maxlength="64"'))}${label('大小（字节，Bridge 必填）', input('sizeBytes', 'type="number" min="1"'))}
       <button type="submit">登记制品目标</button></form>` : ''}
     <form action="${link}/validate" method="post">${hidden('csrf', csrf)}<button type="submit">校验制品</button></form></section>` : ''}
-    ${action && !feed.frozen ? operationForm({ operationId: platformId('op_'), releaseId: release.releaseId,
-        expectedRevision: release.revision, expectedFeedRevision: feed.revision, action }, csrf, action === 'publish' ? '发布版本' : '撤回版本') : ''}`;
+    ${action && !feed.frozen ? (action === 'withdraw'
+        ? `<details class="danger-fold"><summary>撤回版本</summary><div class="confirm"><p>撤回后客户端将停止获取该版本分发。</p>${operationForm({ operationId: platformId('op_'), releaseId: release.releaseId,
+            expectedRevision: release.revision, expectedFeedRevision: feed.revision, action }, csrf, '确认撤回版本')}</div></details>`
+        : operationForm({ operationId: platformId('op_'), releaseId: release.releaseId,
+            expectedRevision: release.revision, expectedFeedRevision: feed.revision, action }, csrf, '发布版本')) : ''}`;
 }
 function operationView(operation, csrf) {
     const { operationId, releaseId, phase, actor, createdAt, finishedAt, previousFeedDigest, targetFeedDigest, error, action, expectedRevision, expectedFeedRevision } = operation;

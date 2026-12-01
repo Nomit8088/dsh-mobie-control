@@ -24,5 +24,12 @@ type RelationshipSelection = {
         node?: string;
     };
 };
-export declare function consoleRelationships(context: ConsoleContext, accounts: PlatformAccount[], instances: Instance[], phones: ConsolePhone[], resources: ResourceView[], nas: ConsoleNas[], selection?: RelationshipSelection, botNodes?: ConsoleBotNodeView[]): string;
+export type RelationshipPersonalBotSummary = {
+    enabled: boolean;
+    used: number;
+    limit: number;
+    nodeId: string;
+    templateId: string;
+};
+export declare function consoleRelationships(context: ConsoleContext, accounts: PlatformAccount[], instances: Instance[], phones: ConsolePhone[], resources: ResourceView[], nas: ConsoleNas[], selection?: RelationshipSelection, botNodes?: ConsoleBotNodeView[], personalBots?: ReadonlyMap<string, RelationshipPersonalBotSummary | null>): string;
 export {};

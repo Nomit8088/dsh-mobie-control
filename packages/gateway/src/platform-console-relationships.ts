@@ -16,15 +16,24 @@ type Instance = { view: ConsoleHost; access: ConsoleHostAccess; settled: boolean
 type RelationshipSelection = { accountId?: string; review?: ConsoleOperation; resourceOperation?: ResourceOperation;
   saved?: boolean; botSaved?: boolean; firstBotGrant?: boolean; unchangedReview?: boolean; error?: { message: string; node?: string } };
 
+export type RelationshipPersonalBotSummary = {
+  enabled: boolean;
+  used: number;
+  limit: number;
+  nodeId: string;
+  templateId: string;
+};
+
 export function consoleRelationships(context: ConsoleContext, accounts: PlatformAccount[], instances: Instance[], phones: ConsolePhone[],
-  resources: ResourceView[], nas: ConsoleNas[], selection: RelationshipSelection = {}, botNodes: ConsoleBotNodeView[] = []): string {
+  resources: ResourceView[], nas: ConsoleNas[], selection: RelationshipSelection = {}, botNodes: ConsoleBotNodeView[] = [],
+  personalBots: ReadonlyMap<string, RelationshipPersonalBotSummary | null> = new Map()): string {
   const data = {
     csrf: context.csrf, control: CONSOLE_ROUTES.control, relationshipControl: relationshipControlPath,
     botMinAppVersion: BOT_MIN_APP_VERSION,
     selectedAccount: selection.accountId ?? context.principal.account.accountId,
     selectedNode: selection.error?.node,
     accounts: accounts.map(a => ({ id: a.accountId, kind: 'account', name: a.displayName, username: a.username,
-      role: a.role, status: a.status, href: userPath(a.accountId) })),
+      role: a.role, status: a.status, href: userPath(a.accountId), personalBot: personalBots.get(a.accountId) ?? null })),
     phones: phones.map(p => ({ id: p.registrationId, kind: 'phone', name: p.alias ?? `手机 · ${p.deviceId.slice(-8)}`, accountId: p.accountId,
       approval: p.approval, status: p.status, revision: p.revision, overlay: p.overlayStatus, href: phonePath(p.registrationId) })),
     hosts: instances.map(({ view, access, settled }) => {
@@ -60,10 +69,14 @@ export function consoleRelationships(context: ConsoleContext, accounts: Platform
     ${selection.error ? `<p role="alert">${escape(selection.error.message)} <a href="${escape(refresh)}">刷新状态</a></p>` : ''}
     <div class="relationship" id="relationship" hidden>
       <div class="relationship-bar">
-        <label for="relationship-account">账号 <select id="relationship-account">${options}</select></label>
+        <div class="relationship-account-picker">
+          <input type="search" id="relationship-account-filter" placeholder="筛选账号…" aria-label="筛选账号" autocomplete="off">
+          <label for="relationship-account">账号 <select id="relationship-account">${options}</select></label>
+        </div>
         <div class="relationship-views" role="group" aria-label="关系视图"><button type="button" id="relationship-instances" aria-pressed="true">实例访问</button><button type="button" id="relationship-resources" aria-pressed="false">资源访问</button><button type="button" id="relationship-bots" aria-pressed="false">Bot 访问</button></div>
         <button type="button" class="button-quiet" id="relationship-review" aria-pressed="false">设备审核 <span id="relationship-review-count"></span></button>
       </div>
+      <div class="relationship-pbot-strip" id="relationship-pbot-strip" hidden></div>
       <div class="relationship-work">
         <div class="relationship-main">
           <div class="relationship-trays" id="relationship-trays">
@@ -86,5 +99,5 @@ export function consoleRelationships(context: ConsoleContext, accounts: Platform
     <noscript><p>关系画布需要 JavaScript。仍可通过 <a href="${CONSOLE_ROUTES.users}">账号</a>、<a href="${CONSOLE_ROUTES.instances}">DSH 实例</a>和<a href="${CONSOLE_ROUTES.devices}">设备</a>办理日常管理。</p></noscript>
     <script type="application/json" id="relationship-data">${json}</script>`;
   return page('账号关系', body, context, relationshipsPath, `<script>${RELATIONSHIP_SCRIPT}</script>`,
-    `<a class="button button-quiet" href="${CONSOLE_ROUTES.overview}">运行概览</a>`);
+    `<a class="button button-quiet" href="${CONSOLE_ROUTES.bots}">Bot 与节点</a><a class="button button-quiet" href="${CONSOLE_ROUTES.overview}">运行概览</a>`);
 }

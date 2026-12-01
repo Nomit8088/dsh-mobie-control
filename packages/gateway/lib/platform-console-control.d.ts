@@ -1,4 +1,5 @@
 import type { PlatformAccount } from './platform-auth.ts';
+import type { ConsoleBotNodeView } from './platform-bots.ts';
 import { type ConsoleContext } from './platform-console.ts';
 import type { ConsoleHost, ConsoleHostAccess, ConsoleInventory, ConsoleOperation, ConsolePhone, PlatformControl } from './platform-control.ts';
 import type { PlatformVersionInventoryItem } from './platform-version.ts';
@@ -9,7 +10,7 @@ export declare const operationPath: (id: string) => string;
 export declare function section(title: string, body: string): string;
 export declare function list(items: string[], empty: string): string;
 export declare function link(path: string, label: string): string;
-export declare function consoleOverview(context: ConsoleContext, hosts: ConsoleHost[], phones: ConsolePhone[], operations: ConsoleOperation[], versions: PlatformVersionInventoryItem[], resourceAttention?: string): string;
+export declare function consoleOverview(context: ConsoleContext, hosts: ConsoleHost[], phones: ConsolePhone[], operations: ConsoleOperation[], versions: PlatformVersionInventoryItem[], resourceAttention?: string, botNodes?: readonly ConsoleBotNodeView[]): string;
 export declare function consoleDevices(context: ConsoleContext, accounts: readonly PlatformAccount[], hosts: ConsoleHost[], phones: ConsolePhone[], appVersions: ReadonlyMap<string, PlatformVersionInventoryItem>): string;
 export declare function reviewReceipt(view: ConsoleOperation | undefined): string;
 export declare function consolePhone(context: ConsoleContext, phone: ConsolePhone, peers: ConsolePhone[], accounts: readonly PlatformAccount[], instances: string, report: PlatformVersionInventoryItem | undefined, review?: ConsoleOperation): string;

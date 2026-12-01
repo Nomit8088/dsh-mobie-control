@@ -655,6 +655,28 @@ export const RELATIONSHIP_SCRIPT = String.raw `(() => {
 
   const pendingReviews = () => [...data.phones, ...data.hosts, ...data.botNodes].filter(node => node.approval === 'pending' && node.status !== 'revoked');
 
+  function renderPersonalBotStrip() {
+    const strip = get('pbot-strip');
+    if (!strip) return;
+    if (model.view !== 'bots') { strip.hidden = true; return; }
+    strip.hidden = false;
+    strip.replaceChildren();
+    const info = make('div', 'relationship-pbot-info');
+    const pb = model.account.personalBot;
+    if (pb) {
+      info.append(
+        badge(pb.enabled ? '个人 Bot 自建：已开启' : '个人 Bot 自建：已关闭', pb.enabled ? 'active' : 'off'),
+        make('span', '', '名额已占用 ' + pb.used + ' / ' + pb.limit),
+        make('small', 'muted', '默认节点 ' + pb.nodeId + ' / ' + pb.templateId),
+      );
+    } else {
+      info.append(badge('个人 Bot 自建：未开启', ''), make('small', 'muted', '可在账号详情中分配节点模板与名额'));
+    }
+    const manage = link('管理自建配额 →', model.account.href + '#personal-bots');
+    manage.className = 'button button-quiet';
+    strip.append(info, manage);
+  }
+
   function render() {
     get('account').value = model.account.id;
     const create = get('create').querySelector('[name=workspaceAccount]');
@@ -666,6 +688,7 @@ export const RELATIONSHIP_SCRIPT = String.raw `(() => {
     get('instances').setAttribute('aria-pressed', String(model.view === 'instances'));
     get('resources').setAttribute('aria-pressed', String(model.view === 'resources'));
     get('bots').setAttribute('aria-pressed', String(model.view === 'bots'));
+    renderPersonalBotStrip();
     renderGraph();
     renderTrays();
     renderInspector();
@@ -701,6 +724,16 @@ export const RELATIONSHIP_SCRIPT = String.raw `(() => {
   }
   get('trays').addEventListener('pointermove', moveDrag);
   for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) get('trays').addEventListener(type, endDrag);
+  const accountFilter = get('account-filter');
+  if (accountFilter) {
+    accountFilter.addEventListener('input', () => {
+      const q = accountFilter.value.trim().toLowerCase();
+      const select = get('account');
+      for (const option of select.options) {
+        option.hidden = Boolean(q) && !option.textContent.toLowerCase().includes(q) && option.value !== model.account.id;
+      }
+    });
+  }
   get('account').addEventListener('change', event => {
     model.account = nodes.get(event.currentTarget.value);
     focus(model.account);

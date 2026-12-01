@@ -1,12 +1,12 @@
 import { PLATFORM_DISPLAY_NAME_MAX_LENGTH } from '@dsh-mobile/protocol';
 import { platformId } from "./platform-common.js";
 import { CONSOLE_STYLE } from "./platform-console-style.js";
-import { CONSOLE_FILTER_SCRIPT } from "./platform-console-filter-script.js";
+import { CONSOLE_UI_SCRIPT } from "./platform-console-ui-script.js";
 import { CONSOLE_WHALE_MAID_PATH } from "./platform-console-brand.js";
 export const CONSOLE_ROUTES = {
     home: '/', login: '/login', activate: '/activate', reset: '/reset', logout: '/logout',
     overview: '/console', users: '/console/users', devices: '/console/devices', instances: '/console/instances',
-    operations: '/console/operations', audit: '/console/audit', me: '/me', releases: '/console/releases',
+    bots: '/console/bots', operations: '/console/operations', audit: '/console/audit', me: '/me', releases: '/console/releases',
     versions: '/console/versions', myVersions: '/me/versions', myWebhooks: '/me/webhooks', control: '/admin/control',
     changeProfile: '/me/profile', changePassword: '/me/password', createAccount: '/admin/users/create',
     account: (accountId, action) => `/admin/users/${encodeURIComponent(accountId)}/${action}`,
@@ -24,17 +24,21 @@ export function escape(value) {
 }
 const routes = CONSOLE_ROUTES;
 const icons = {
+    relationships: '<circle cx="6" cy="12" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="M8.3 11 15.7 7.1M8.3 13 15.7 16.9"/>',
     overview: '<rect x="3" y="3" width="7" height="7" rx="1.3"/><rect x="14" y="3" width="7" height="7" rx="1.3"/><rect x="3" y="14" width="7" height="7" rx="1.3"/><rect x="14" y="14" width="7" height="7" rx="1.3"/>',
     users: '<circle cx="10" cy="8" r="3"/><path d="M4 20v-2a4 4 0 0 1 4-4h4a4 4 0 0 1 4 4v2M17 5a3 3 0 0 1 0 6m2 3a4 4 0 0 1 2 4v2"/>',
     computer: '<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M12 16v4m-4 0h8"/>',
     phone: '<rect x="7" y="2.5" width="10" height="19" rx="2"/><path d="M11 18h2"/>',
     instances: '<rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 17.5h.01m4-10h6m-6 10h6"/>',
+    bot: '<rect x="4" y="7" width="16" height="12" rx="3"/><path d="M12 3v4M9 12h.01M15 12h.01M9 16h6"/>',
     releases: '<path d="m3 7 9-4 9 4v10l-9 4-9-4Zm0 0 9 4 9-4m-9 4v10M7.5 5l9 4"/>',
     operations: '<rect x="5" y="4" width="14" height="17" rx="2"/><path d="M9 4V2m6 2V2m-6 8h6m-6 4h6m-6 4h4"/>',
     edit: '<path d="m14.5 5.5 4 4M4 20l4.5-1 12-12a2.8 2.8 0 0 0-4-4l-12 12L4 20Z"/>',
     arrow: '<path d="M4 12h15m-6-6 6 6-6 6"/>',
     search: '<circle cx="10.5" cy="10.5" r="5.5"/><path d="m15 15 4 4"/>',
     bell: '<path d="M18 8a6 6 0 1 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/>',
+    menu: '<path d="M4 7h16M4 12h16M4 17h16"/>',
+    copy: '<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>',
 };
 export function icon(name) {
     return `<svg class="icon" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${icons[name]}</svg>`;
@@ -42,37 +46,65 @@ export function icon(name) {
 export function mascot(className, size) {
     return `<img class="${className}" src="${CONSOLE_WHALE_MAID_PATH}" alt="" width="${size}" height="${size}">`;
 }
-const sections = [
-    ['/console/relationships', '账号关系', 'overview'], [routes.overview, '概览', 'overview'],
-    [routes.users, '账号', 'users'], [routes.devices, '设备', 'computer'],
-    [routes.instances, 'DSH 实例', 'instances'], [routes.releases, '版本管理', 'releases'], [routes.operations, '操作与审计', 'operations'],
+const adminNavGroups = [
+    ['控制中心', [
+            ['/console/relationships', '账号关系', 'relationships'],
+            [routes.overview, '运行概览', 'overview'],
+        ]],
+    ['资产目录', [
+            [routes.users, '账号', 'users'],
+            [routes.devices, '设备', 'computer'],
+            [routes.instances, 'DSH 实例', 'instances'],
+            [routes.bots, 'Bot 与节点', 'bot'],
+        ]],
+    ['分发与追溯', [
+            [routes.releases, '版本管理', 'releases'],
+            [routes.operations, '操作与审计', 'operations'],
+        ]],
 ];
-const personalSections = [[routes.me, '个人中心', 'users'], [routes.myWebhooks, '通知通道', 'bell'], [routes.myVersions, '我的版本', 'releases']];
+const personalNavGroups = [
+    ['个人空间', [
+            [routes.me, '个人中心', 'users'],
+            [routes.myWebhooks, '通知通道', 'bell'],
+            [routes.myVersions, '我的版本', 'releases'],
+        ]],
+];
 const accountRoles = { admin: '管理员', user: '普通用户' };
 const accountStates = { active: '已启用', disabled: '已停用', invited: '待激活' };
+function renderNavGroups(groups, current, group) {
+    return groups.map(([title, items]) => `<div class="nav-group"><div class="nav-group-title">${title}</div>${items.map(([path, label, glyph]) => `<a href="${path}"${path === current ? ' aria-current="page"' : path === group ? ' class="selected"' : ''}>${icon(glyph)}<span>${label}</span></a>`).join('')}</div>`).join('');
+}
 export function page(title, content, context, current, script = '', headingActions = '') {
     const escapedTitle = escape(title);
-    const brand = `<a class="brand" href="${routes.home}" aria-label="Cetus Gateway 首页">${mascot('mark', 48)}<span>Cetus<small>GATEWAY</small></span></a>`;
+    const brand = `<a class="brand" href="${routes.home}" aria-label="Cetus Gateway 首页">${mascot('mark', 34)}<span>Cetus<small>GATEWAY</small></span></a>`;
     const account = context?.principal.account;
     const group = current === routes.audit ? routes.operations : current === routes.versions ? routes.releases : current;
-    const menu = account?.role === 'admin' ? sections : personalSections;
-    const section = menu.find(([path]) => path === group)?.[1] ?? '个人中心';
+    const navGroups = account?.role === 'admin' ? adminNavGroups : personalNavGroups;
+    const flatMenu = navGroups.flatMap(([, items]) => items);
+    const section = flatMenu.find(([path]) => path === group)?.[1] ?? '个人中心';
     const tabs = group === routes.operations ? [[routes.operations, '操作记录'], [routes.audit, '审计日志']]
         : group === routes.releases ? [[routes.releases, '发布目录'], [routes.versions, '版本清单']]
             : group === routes.me || group === routes.myVersions || group === routes.myWebhooks
                 ? [[routes.me, '个人中心'], [routes.myWebhooks, '通知通道'], [routes.myVersions, '我的版本']] : [];
-    const sidebar = account ? `<aside class="sidebar">${brand}<nav class="side" aria-label="主导航">${menu.map(([path, label, glyph]) => `<a href="${path}"${path === current ? ' aria-current="page"' : path === group ? ' class="selected"' : ''}>${icon(glyph)}<span>${label}</span></a>`).join('')}</nav>
-    <a class="person" href="${routes.me}"><span class="avatar" aria-hidden="true">${escape(Array.from(account.displayName)[0] ?? '我')}</span><span class="person-name">${escape(account.displayName)}<small>${accountRoles[account.role]}</small></span>${icon('arrow')}</a></aside>` : '';
+    const navHtml = account ? renderNavGroups(navGroups, current, group) : '';
+    const personCard = account ? `<div class="person"><a class="person-link" href="${routes.me}"><span class="avatar" aria-hidden="true">${escape(Array.from(account.displayName)[0] ?? '我')}</span><span class="person-name">${escape(account.displayName)}<small>${accountRoles[account.role]}</small></span></a></div>` : '';
+    const sidebar = account ? `<aside class="sidebar">${brand}<nav class="side" aria-label="主导航">${navHtml}</nav>${personCard}</aside>
+    <dialog class="nav-drawer" id="console-nav-drawer" aria-label="主导航"><div class="nav-drawer-head">${brand}<button type="button" class="button-quiet" id="console-nav-close">关闭</button></div><nav class="side" aria-label="主导航">${navHtml}</nav>${personCard}</dialog>` : '';
     const heading = `<div class="page-heading"><h1>${escapedTitle}</h1>${headingActions ? `<div class="actions">${headingActions}</div>` : ''}</div>`;
     const tabNav = tabs.length ? `<nav class="tabs" aria-label="${section}">${tabs.map(([path, label]) => `<a href="${path}"${path === current ? ' aria-current="page"' : ''}>${label}</a>`).join('')}</nav>` : '';
     const main = `<main id="main" tabindex="-1">${heading}${tabNav}${content}</main>`;
+    const nonceMatch = /nonce="([^"]+)"/.exec(script);
+    const uiScript = nonceMatch
+        ? `<script nonce="${nonceMatch[1]}">${CONSOLE_UI_SCRIPT}</script>`
+        : `<script>${CONSOLE_UI_SCRIPT}</script>`;
     return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
     <title>${escapedTitle} · Cetus Gateway</title><link rel="icon" type="image/svg+xml" href="${CONSOLE_WHALE_MAID_PATH}"><style>${CONSOLE_STYLE}</style></head><body>
     <a class="skip" href="#main">跳到主要内容</a>${sidebar}${account ? `<div class="shell">
-      <header class="top"><nav aria-label="面包屑"><a href="${routes.home}">控制台</a><span aria-hidden="true">/</span>
-      ${group && section !== title ? `<a href="${group}">${section}</a><span aria-hidden="true">/</span>` : ''}<span aria-current="page">${escapedTitle}</span></nav></header>${main}</div>`
-        : `<div class="auth"><header class="auth-brand">${brand}</header><div class="auth-layout">${main}<div class="auth-art" aria-hidden="true">${mascot('auth-mascot', 384)}</div></div></div>`}
-    ${content.includes('data-table-filter') ? `<script>${CONSOLE_FILTER_SCRIPT}</script>` : ''}${script}</body></html>`;
+      <header class="top"><div class="top-left"><button type="button" class="mobile-nav-btn" id="console-nav-open" aria-label="打开导航菜单">${icon('menu')}</button><nav aria-label="面包屑"><a href="${routes.home}">${account.role === 'admin' ? '控制台' : '个人空间'}</a><span aria-hidden="true">/</span>
+      ${group && section !== title ? `<a href="${group}">${section}</a><span aria-hidden="true">/</span>` : ''}<span aria-current="page">${escapedTitle}</span></nav></div>
+      <div class="top-right"><button type="button" class="button-quiet" id="console-theme-toggle" hidden>深色</button></div></header>${main}</div>`
+        : `<div class="auth"><div class="auth-layout"><div><div class="auth-brand">${brand}</div>${main}</div><div class="auth-art" aria-hidden="true">${mascot('auth-mascot', 220)}<strong>Cetus 统一控制面</strong><p class="muted">管理设备登记、DSH 实例、独立 Bot 授权与离线通知通道。</p></div></div></div>`}
+    ${uiScript}${script}</body></html>`;
 }
 export function consoleTable(title, headings, records, empty = '暂无记录。', filterLabel) {
     if (!records.length)
@@ -179,10 +211,13 @@ function issuedCredential(issue) {
         return '<p role="status">该请求已处理。如需新的凭据，请重新提交。</p>';
     const activation = issue.purpose === 'activate';
     const action = activation ? CONSOLE_ROUTES.activate : CONSOLE_ROUTES.reset;
-    return `<section aria-labelledby="issued-credential">
-    <h2 id="issued-credential">${activation ? '激活码' : '密码重置码'}</h2>
+    const label = activation ? '激活码' : '密码重置码';
+    return `<section class="secret-box" aria-labelledby="issued-credential">
+    <h2 id="issued-credential">${label}</h2>
     <p>请通过私密渠道将此一次性凭据交给 <strong>${escape(issue.account.username)}</strong>。凭据仅在此处显示一次。</p>
-    <p><code>${escape(issue.token)}</code></p>
+    <div class="secret-code-row"><code>${escape(issue.token)}</code>
+      <button type="button" class="button-primary copy-btn" data-copy="${escape(issue.token)}" data-copy-label="${label}已复制" hidden>${icon('copy')}<span>复制${label}</span></button>
+    </div>
     <p>有效期至 ${new Date(issue.expiresAt).toISOString()}。请在<a href="${action}">${activation ? '激活页面' : '密码重置页面'}</a>输入凭据。</p>
   </section>`;
 }
@@ -212,6 +247,7 @@ export function consoleUsers(context, accounts, issue) {
 export function consolePersonal(context, details, profileError) {
     const { csrf, principal } = context;
     const account = principal.account;
+    const logoutForm = `<form class="inline-form" method="post" action="${routes.logout}">${hidden('csrf', csrf)}<button type="submit" class="button-quiet">退出登录</button></form>`;
     return page('个人中心', `<div class="detail-grid">
     <section aria-labelledby="account-profile">
       <h2 id="account-profile">账号资料</h2>
@@ -233,6 +269,5 @@ export function consolePersonal(context, details, profileError) {
         <p><label for="new-password">新密码</label>
           <input id="new-password" name="newPassword" type="password" autocomplete="new-password" required></p>`, '修改密码')}
     </section></div>
-    ${form(routes.logout, csrf, '', '退出登录')}
-    ${details}`, context, routes.me);
+    ${details}`, context, routes.me, '', logoutForm);
 }

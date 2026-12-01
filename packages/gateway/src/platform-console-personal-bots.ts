@@ -31,15 +31,15 @@ export function consolePersonalBots(context: ConsoleContext, accountId: string, 
     : '<p>暂无提供个人 Bot 模板的在线节点。</p>';
   const records = view.bots.map(bot => {
     const canDisable = bot.state === 'ready' || bot.state === 'preparing';
-    const disable = canDisable ? `<details><summary>停用此 Bot</summary><p>停用后将收回该 Bot 的使用权，并停止在途任务。</p>${form(action, context.csrf,
+    const disable = canDisable ? `<details class="danger-fold"><summary>停用此 Bot</summary><div class="confirm"><p>停用后将收回该 Bot 的使用权，并停止在途任务。</p>${form(action, context.csrf,
       hidden('type', 'disable') + hidden('nodeId', bot.nodeId) + hidden('botId', bot.botId)
-      + hidden('expectedRevision', String(bot.revision)) + hidden('operationId', platformId('op_')), '确认停用')}</details>` : '';
+      + hidden('expectedRevision', String(bot.revision)) + hidden('operationId', platformId('op_')), '确认停用')}</div></details>` : '';
     const wait = bot.state === 'disabled' && !bot.applied ? ' · 等待节点确认' : '';
     return [code(bot.botId), code(bot.nodeId), code(bot.templateId), time(bot.createdAt),
       escape(stateLabels[bot.state] + wait), code(bot.operationId), disable];
   });
   const summary = settings ? `已占用 ${view.used} / ${settings.limit} · ${settings.enabled ? '允许创建' : '自建已关闭'}` : '尚未授予自建资格';
   return `<section id="personal-bots"><h2>个人 Bot</h2><p>${escape(summary)}</p>
-    <details><summary>自建资格设置</summary><p>关闭自建资格后，已创建的 Bot 仍可使用。</p>${settingsForm}</details>
+    <details class="fold"><summary>自建资格设置</summary><p>关闭自建资格后，已创建的 Bot 仍可使用。</p>${settingsForm}</details>
     ${consoleTable('个人 Bot 记录', ['Bot ID', '节点', '模板', '创建时间', '状态', '最近操作 ID', '操作'], records, '该账号暂无个人 Bot。')}</section>`;
 }

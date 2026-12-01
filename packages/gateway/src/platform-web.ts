@@ -8,6 +8,7 @@ import {
 } from '@dsh-mobile/protocol';
 import { consoleRelationships, relationshipControlPath, relationshipsPath } from './platform-console-relationships.ts';
 import { consolePersonalBots } from './platform-console-personal-bots.ts';
+import { consoleBots } from './platform-console-bots.ts';
 import { PlatformBots } from './platform-bots.ts';
 import { PlatformNas } from './platform-nas.ts';
 import { code, CONSOLE_ROUTES, consoleAccount, consoleCredential, consoleLogin, consolePersonal, consoleUsers, page, rows, time, type ConsoleContext } from './platform-console.ts';
@@ -39,7 +40,7 @@ const review = (v: unknown): v is 'yes' | 'no' => v === 'yes' || v === 'no';
 const revision = (v: unknown): v is string => typeof v === 'string' && Number.isSafeInteger(Number(v)) && Number(v) >= 0 && v === String(Number(v));
 const positiveRevision = (v: unknown): v is string => revision(v) && v !== '0';
 const consolePages = new Set<string>([CONSOLE_ROUTES.overview, CONSOLE_ROUTES.users, CONSOLE_ROUTES.devices,
-  CONSOLE_ROUTES.instances, CONSOLE_ROUTES.operations, CONSOLE_ROUTES.audit]);
+  CONSOLE_ROUTES.instances, CONSOLE_ROUTES.bots, CONSOLE_ROUTES.operations, CONSOLE_ROUTES.audit]);
 const instanceDetail = /^\/console\/instances\/(h_[0-9a-f]{32})\/(?:(members|operations)|(resources)(?:\/(res_[A-Za-z0-9_-]{22}))?)$/;
 const consoleDetail = /^\/console\/(users|devices|instances|operations|audit)\/([A-Za-z0-9_-]+)$/;
 const reviewDetail = /^\/console\/(devices|instances)\/([A-Za-z0-9_-]+)\/review\/(op_[A-Za-z0-9_-]{22})$/;
@@ -174,14 +175,14 @@ export class PlatformWeb {
       if (path === CONSOLE_ROUTES.me || (path === '/' && principal.account.role !== 'admin')) {
         const sessions = this.store.db.prepare(`SELECT login_session_id,client_type,device_key_fingerprint,created_at,last_active_at,
           access_expires_at,absolute_expires_at,revoked_at FROM platform_login_sessions WHERE account_id=? ORDER BY created_at DESC LIMIT 100`).all(accountId) as BrowserLoginRow[];
-        const logins = section('我的登录会话', list(sessions.map(session => {
+        const logins = `<details class="fold"><summary>我的登录会话（共 ${sessions.length} 条）</summary>${list(sessions.map(session => {
           const current = session.login_session_id === principal.loginSessionId;
           const status = session.revoked_at !== null ? '已撤销' : now >= session.absolute_expires_at ? '已到期'
             : now >= session.access_expires_at ? '访问已到期' : '有效';
           return rows([['登录会话 ID', code(session.login_session_id)], ['客户端', `${session.client_type === 'web' ? '浏览器' : 'App'}${current ? ' · 当前浏览器' : ''}`],
             ['状态', status], ['登录时间', time(session.created_at)], ['最近活动', time(session.last_active_at)], ['访问到期时间', time(session.access_expires_at)],
             ['最终到期时间', time(session.absolute_expires_at)], ...(session.device_key_fingerprint ? [['手机指纹', code(session.device_key_fingerprint)] as [string, string]] : [])]);
-        }), '暂无登录会话。'));
+        }), '暂无登录会话。')}</details>`;
         const instances = this.control.consoleHosts(accountId, now).map(view => ({ view, access: this.control.consoleHostAccess(accountId, view) }));
         return consolePersonal(context, logins + personalAccess(accountId, this.control.consolePhones(accountId), instances, this.appVersions(accountId)) + accountResources(accountId, this.resources.list(accountId),
           new Map(instances.map(({ view }) => [view.host.hostId, view.displayName])), false), profileError);
@@ -214,6 +215,14 @@ export class PlatformWeb {
       }
       const accounts = () => this.auth.listAccounts(principal);
       if (path === CONSOLE_ROUTES.users) return consoleUsers(context, accounts());
+      if (path === CONSOLE_ROUTES.bots) {
+        const directory = accounts();
+        const personalSummaries = directory.map(account => ({
+          account,
+          view: this.bots.personalAccountView(account.accountId, now),
+        }));
+        return consoleBots(context, this.bots.consoleBotNodes(accountId, now), directory, personalSummaries);
+      }
       const hosts = this.control.consoleHosts(accountId, now, true);
       if (path === CONSOLE_ROUTES.instances) return consoleInstances(context, hosts);
       const phones = this.control.consolePhones(accountId, true);
@@ -225,19 +234,24 @@ export class PlatformWeb {
         const operation = operationIdCheck(id) ? this.control.consoleOperation(accountId, id, now) ?? undefined : undefined;
         const resourceOp = operationIdCheck(id) && !operation ? this.resources.operation(accountId, id) : undefined;
         requirePlatform(!operationIdCheck(id) || operation || resourceOp, 'resource/not-found');
+        const personalBotMap = new Map(directory.map(account => {
+          const view = this.bots.personalAccountView(account.accountId, now);
+          const s = view.settings;
+          return [account.accountId, s ? { enabled: s.enabled, used: view.used, limit: s.limit, nodeId: s.nodeId, templateId: s.templateId } : null] as const;
+        }));
         return consoleRelationships(context, directory, hosts.map(view => ({ view, access: this.control.consoleHostAccess(accountId, view, true),
           settled: this.control.consoleHostSettled(view.host) })), phones, this.resources.list(accountId), this.nas.console(accountId, now),
         { accountId: focus?.[1], review: operation, saved: id === 'saved', botSaved: id === 'bot-saved' || id === 'bot-saved-first',
           firstBotGrant: id === 'bot-saved-first', unchangedReview: id === 'review-unchanged',
           resourceOperation: resourceOp ?? undefined, error: relationshipError },
-        this.bots.consoleBotNodes(accountId, now));
+        this.bots.consoleBotNodes(accountId, now), personalBotMap);
       }
       if (path === CONSOLE_ROUTES.overview) {
         const resources = this.resources.list(accountId);
         const offline = resources.filter(r => r.status === 'offline').map(r => `${link(`${hostPath(r.hostId)}/resources/${r.resourceId}`, r.displayName)} · 离线 · 最近上报 ${time(r.lastReportedAt)}`);
         const attention = section('需要关注', list(offline, '暂无离线资源。'))
           + section('最近资源访问变更', resourceChanges(this.resources.operations(accountId).slice(0, 3), resources, accounts()));
-        return consoleOverview(context, hosts, phones, operationViews(true), this.versionItems(), attention);
+        return consoleOverview(context, hosts, phones, operationViews(true), this.versionItems(), attention, this.bots.consoleBotNodes(accountId, now));
       }
       if (path === CONSOLE_ROUTES.devices) return consoleDevices(context, accounts(), hosts, phones, this.appVersions());
       if (group === 'instances') {
