@@ -21,6 +21,9 @@ export interface SessionModelPickerProps {
   /** Extra scope information shown beside the apply action. */
   applyNote?: string;
   applyLabel?: string;
+  title?: string;
+  emptyText?: string;
+  hideProvider?: boolean;
   onRetry?: () => void;
   onReset?: () => void;
   onApply: (selection: ModelSelection) => void;
@@ -50,7 +53,7 @@ export function SessionModelPicker(props: SessionModelPickerProps) {
 }
 
 function ModelSheet({ visible, onClose, bottomInset, models, current, loading = false, saving = false, error, unavailableReason,
-  applyNote, applyLabel = "应用到当前会话", onRetry, onReset, onApply }: SessionModelPickerProps) {
+  applyNote, applyLabel = "应用到当前会话", title = "模型与思考强度", emptyText = "这台电脑没有可选模型", hideProvider = false, onRetry, onReset, onApply }: SessionModelPickerProps) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
   const [query, setQuery] = useState("");
@@ -74,7 +77,7 @@ function ModelSheet({ visible, onClose, bottomInset, models, current, loading = 
     onClose();
   };
 
-  return <CodexSheet visible={visible} onClose={close} title="模型与思考强度" bottomInset={bottomInset} avoidKeyboard>
+  return <CodexSheet visible={visible} onClose={close} title={title} bottomInset={bottomInset} avoidKeyboard>
     <View style={{ paddingHorizontal: metrics.space.xl, gap: metrics.space.md }}>
       {current && (!currentModel || !canEdit) && <Text style={muted}>
         {`当前 · ${currentModel?.label ?? current.model}${current.reasoningEffort !== undefined || currentModel?.reasoningEfforts?.length ?
@@ -117,7 +120,7 @@ function ModelSheet({ visible, onClose, bottomInset, models, current, loading = 
                   backgroundColor: isSelected || pressed ? colors.bgRow : "transparent" })}>
                 <View style={{ flex: 1, minWidth: 0, gap: metrics.space.xs }}>
                   <Text style={text(fonts.body, { color: colors.text, weight: isSelected ? "600" : "500" })}>{model.label}</Text>
-                  <Text style={muted}>{model.provider}</Text>
+                  {!hideProvider ? <Text style={muted}>{model.provider}</Text> : null}
                 </View>
                 {isSelected ? <Text accessible={false} style={text(fonts.body, { color: colors.accent, weight: "600" })}>✓</Text> :
                   isCurrent && <Text style={muted}>当前</Text>}
@@ -125,7 +128,7 @@ function ModelSheet({ visible, onClose, bottomInset, models, current, loading = 
             })}
           </ScrollView>}
       </>}
-      {!loading && models.length === 0 && unavailableReason === undefined && !error && <Text style={muted}>这台电脑没有可选模型</Text>}
+      {!loading && models.length === 0 && unavailableReason === undefined && !error && <Text style={muted}>{emptyText}</Text>}
       {selectedModel && efforts.length > 0 && <View style={{ gap: metrics.space.sm }}>
         <Text accessibilityRole="header" style={text(fonts.body, { color: colors.text, weight: "600" })}>思考强度</Text>
         <View style={{ flexDirection: "row", flexWrap: "wrap", gap: metrics.space.sm }}>

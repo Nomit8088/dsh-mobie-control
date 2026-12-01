@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type ComponentRef, type ReactNode, type RefObject } from "react";
-import { ActivityIndicator, AppState, Image, Keyboard, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import { ActivityIndicator, AppState, Image, Keyboard, Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } from "react-native";
 import { CAP_NAS, type PlatformInstance } from "@dsh-mobile/protocol";
 import whaleMark from "../../assets/brand/whale-maid.png";
 import type { PlatformAccountClient } from "../agent/platform-account.ts";
 import type { PlatformOverlay } from "../agent/platform-overlay.ts";
+import type { KeyValueStore } from "../contracts/storage.ts";
 import { useAppStore } from "../store/AppStoreProvider.tsx";
 import type {
   PlatformBusinessConnectResult,
@@ -14,10 +15,11 @@ import type {
 } from "../store/platform-business.ts";
 import type { NewSessionDraftTarget } from "../chat/new-session-draft.ts";
 import type { PlatformRecentSessions } from "../store/platform-recent.ts";
-import type { BotStore, BotStoreSnapshot } from "../store/bot-store.ts";
+import { canCreatePersonalBot, type BotStore, type BotStoreSnapshot } from "../store/bot-store.ts";
 import { computerPresence, computerPresentation, emptyComputers, hostAccessDenied, noComputersSubscription, type ComputerIconKey, type PlatformComputers } from "../store/platform-computers.ts";
 import type { SessionRecoveryStatus } from "./PlatformCachedChatScreen.tsx";
-import { BotHomeSection } from "../ui/codex/BotHomeSection.tsx";
+import { WhaleModeSwitcher } from "../ui/brand/WhaleModeSwitcher.tsx";
+import { BotHomeSection, resolveDisplayBots } from "../ui/codex/BotHomeSection.tsx";
 import { CachedHomeSessions } from "../ui/codex/CachedHomeSessions.tsx";
 import { ComputerIcon } from "../ui/codex/ComputerIcon.tsx";
 import { GlobalInboxSheet, type GlobalInboxHostEntry } from "../ui/codex/GlobalInboxSheet.tsx";
@@ -25,10 +27,12 @@ import { PlatformBusinessPanel } from "../ui/codex/PlatformBusinessPanel.tsx";
 import { overlayLabels, useOverlayState } from "../ui/codex/PlatformAccountControls.tsx";
 import { ActionButton, Hint, ListRow, text } from "../ui/codex/Primitives.tsx";
 import { CodexSheet, Drawer, SheetRow } from "../ui/codex/Sheet.tsx";
-import { DotIcon, FileIcon, GearIcon, LaptopIcon, MenuIcon, PowerIcon, RefreshIcon, SearchIcon, SparkIcon } from "../ui/codex/icons.tsx";
+import { WorkbenchBotsSection } from "../ui/codex/WorkbenchBotsSection.tsx";
+import { DotIcon, FileIcon, GearIcon, InboxIcon, LaptopIcon, MenuIcon, PlusIcon, PowerIcon, RefreshIcon, SearchIcon, SparkIcon } from "../ui/codex/icons.tsx";
 import { failureLabel, instanceAvailability } from "../ui/codex/platform-account-view.ts";
 import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
 import { ToastHost } from "../ui/components/ToastHost.tsx";
+import { useBotHomePrefs } from "../ui/hooks/useBotHomePrefs.ts";
 import { useScreenInsets } from "../ui/hooks/useScreenInsets.ts";
 
 interface HomeStateProps {
@@ -42,13 +46,14 @@ interface HomeStateProps {
 }
 
 export function PlatformHomeScreen(props: HomeStateProps) {
-  const { platformAccount, platformBusiness, platformOverlay, platformRecent, platformComputers, botStore } = useAppStore(state => state.deps);
+  const { platformAccount, platformBusiness, platformOverlay, platformRecent, platformComputers, botStore, settingsStore } = useAppStore(state => state.deps);
   const session = platformAccount?.getAuthorizedSession();
   const colors = useCodexColors();
   if (!platformAccount || !session) return <View style={{ flex: 1, backgroundColor: colors.bg, justifyContent: "center", padding: metrics.space.xl }}>
     <Hint>平台账号不可用</Hint>
   </View>;
   return <Home key={session.loginSessionId} {...props} client={platformAccount} accountId={session.accountId}
+    platformOrigin={session.platformOrigin} settingsStore={settingsStore}
     loginSessionId={session.loginSessionId} business={platformBusiness} overlay={platformOverlay} recent={platformRecent}
     directory={platformComputers} botStore={botStore} />;
 }
@@ -77,9 +82,11 @@ function retryable(failure: ConnectFailure) {
 }
 
 function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onConnectionStatus, onOpenCachedSession,
-  client, accountId, loginSessionId, business, overlay, recent, directory, botStore, onNewSession }: HomeStateProps & {
+  client, accountId, platformOrigin, settingsStore, loginSessionId, business, overlay, recent, directory, botStore, onNewSession }: HomeStateProps & {
   client: PlatformAccountClient;
   accountId: string;
+  platformOrigin: string;
+  settingsStore: KeyValueStore | undefined;
   loginSessionId: string;
   business: PlatformBusinessStore | undefined;
   overlay: PlatformOverlay | undefined;
@@ -94,6 +101,7 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
   const showToast = useAppStore(state => state.showToast);
   const phase = useOverlayState(overlay);
   const botState = useSyncExternalStore(botStore?.subscribe ?? noSubscription, botStore?.getSnapshot ?? noBotSnapshot);
+  const { store: botPrefsStore, prefs: botPrefs } = useBotHomePrefs(settingsStore, { platformOrigin, accountId });
   const connectedScope = useSyncExternalStore(business?.subscribe ?? noSubscription, () => business?.getSnapshot().active ?? null);
   const active = connectedScope?.accountId === accountId ? connectedScope : null;
   const nasAvailable = useSyncExternalStore(business?.subscribe ?? noSubscription,
@@ -421,11 +429,6 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
     navigate({ name: "bot_create", personalScope: scope });
   }, [botStore, navigate]);
 
-  const openLocalAssistant = useCallback(() => {
-    Keyboard.dismiss();
-    navigate({ name: "local_assistant" });
-  }, [navigate]);
-
   const refreshBotsAndDirectory = useCallback(() => {
     void botStore?.refreshDirectory();
     void directory?.refresh();
@@ -437,39 +440,73 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
     active !== null ||
     client.getScope() !== null,
   );
-  const showPureBotHome = Boolean(botStore) && !hasWorkbench;
+  const personal = botState?.personal;
+  const botKeysetUpgrade = botState?.directoryStatus === "keyset-upgrade-required";
+  const canCreateBot = Boolean(
+    botStore &&
+    !botKeysetUpgrade &&
+    (personal?.createIntent || (personal && canCreatePersonalBot(personal))),
+  );
+  const hasBotSurface = Boolean(
+    botStore &&
+    botState?.directoryStatus !== "unsupported" &&
+    (resolveDisplayBots(botState).length > 0 || canCreateBot),
+  );
+  const canSwitchMode = hasWorkbench && hasBotSurface;
+  const showBotHome = Boolean(botStore) && (!hasWorkbench || (canSwitchMode && botPrefs.homeMode === "bots"));
+  const toggleHomeMode = useCallback(() => {
+    if (!canSwitchMode || !botPrefsStore) return;
+    Keyboard.dismiss();
+    const next = botPrefs.homeMode === "bots" ? "workbench" : "bots";
+    void botPrefsStore.setHomeMode(next);
+  }, [botPrefs.homeMode, botPrefsStore, canSwitchMode]);
+
+  const workbenchBotsTopSection = useCallback(() => {
+    if (!hasWorkbench || !canSwitchMode || !botStore) return null;
+    return (
+      <WorkbenchBotsSection
+        snapshot={botState}
+        prefs={botPrefs}
+        prefsStore={botPrefsStore}
+        onOpenBot={openBot}
+        onCreateBot={canCreateBot ? openCreateBot : undefined}
+        onToast={showToast}
+      />
+    );
+  }, [botPrefs, botPrefsStore, botState, botStore, canCreateBot, canSwitchMode, hasWorkbench, openBot, openCreateBot, showToast]);
+
+  const showInboxAction = Boolean(business && available?.length);
 
   function header(onSearch?: () => void) {
     return <>
       <View style={styles.header}>
         <MenuButton label="打开菜单" onPress={() => { Keyboard.dismiss(); setDrawer(true); }}><MenuIcon color={colors.text} /></MenuButton>
-        <Image source={whaleMark} accessibilityLabel="Cetus" style={{ width: 40, height: 40 }} resizeMode="contain" />
-        {onSearch ? <MenuButton label="搜索会话" onPress={onSearch}><SearchIcon color={colors.text} /></MenuButton>
-          : <MenuButton label="刷新" disabled={listing && (botState?.refreshingDirectory === true || !botStore)} onPress={() => {
-            refreshComputers();
-            void botStore?.refreshDirectory();
-          }}><RefreshIcon color={colors.text} /></MenuButton>}
-      </View>
-      {botStore && (
-        <BotHomeSection
-          snapshot={botState}
-          compact
-          onOpenLocalAssistant={openLocalAssistant}
-          onOpenBot={openBot}
-          onCreateBot={openCreateBot}
-          onRefresh={() => void botStore.refreshDirectory()}
+        <WhaleModeSwitcher
+          mode="workbench"
+          canSwitch={canSwitchMode}
+          showBadge={canSwitchMode}
+          onToggle={toggleHomeMode}
         />
-      )}
-      <View style={styles.workbenchHeaderRow}>
-        <Text accessibilityRole="header" style={text(fonts.tiny, { color: colors.textSecondary, weight: "600" })}>
-          工作台
-        </Text>
-        {!ready && phase && phase !== "idle" && (
-          <Text numberOfLines={1} style={text(fonts.micro, { color: colors.textTertiary, flexShrink: 1 })}>
+        <View style={styles.headerRightGroup}>
+          {showInboxAction ? (
+            <MenuButton label="全局待处理收件箱" disabled={connectingId !== null} onPress={openGlobalInbox}>
+              <InboxIcon size={18} color={colors.text} />
+            </MenuButton>
+          ) : null}
+          {onSearch ? <MenuButton label="搜索会话" onPress={onSearch}><SearchIcon color={colors.text} /></MenuButton>
+            : <MenuButton label="刷新" disabled={listing && (botState?.refreshingDirectory === true || !botStore)} onPress={() => {
+              refreshComputers();
+              void botStore?.refreshDirectory();
+            }}><RefreshIcon color={colors.text} /></MenuButton>}
+        </View>
+      </View>
+      {!ready && phase && phase !== "idle" && (
+        <View style={styles.overlayNoteRow}>
+          <Text numberOfLines={1} style={text(fonts.micro, { color: colors.textTertiary })}>
             {overlayLabels[phase]}
           </Text>
-        )}
-      </View>
+        </View>
+      )}
       <View style={[styles.computerRail, { borderBottomColor: colors.hairline }]}>
         <ComputerRail offset={computerOffset}>
           {[...computers.values()].map(computer => {
@@ -480,24 +517,7 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
               selected={selected} disabled={!pressable} onPress={pressable ? () => chooseComputer(computer.hostId) : undefined} />;
           })}
         </ComputerRail>
-        {business && Boolean(available?.length) && (
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="全局待处理收件箱"
-            disabled={connectingId !== null}
-            onPress={openGlobalInbox}
-            style={({ pressed }) => [
-              styles.inboxChip,
-              {
-                borderColor: colors.border,
-                backgroundColor: pressed ? colors.bgRow : colors.bgPillIdle,
-                opacity: connectingId !== null ? 0.45 : 1,
-              },
-            ]}
-          >
-            <Text style={text(fonts.tiny, { color: colors.text, weight: "600" })}>收件箱</Text>
-          </Pressable>
-        )}
+        <View style={[styles.railDivider, { backgroundColor: colors.border }]} />
         <MenuButton label="电脑管理与任务概览" onPress={() => { Keyboard.dismiss(); setComputerPicker(true); }}>
           <View style={styles.moreIcon}>
             <DotIcon size={3} color={colors.textSecondary} /><DotIcon size={3} color={colors.textSecondary} /><DotIcon size={3} color={colors.textSecondary} />
@@ -511,32 +531,70 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
     </>;
   }
   return <View style={{ flex: 1, backgroundColor: colors.bg, paddingTop: insets.top }}>
-    {showPureBotHome ? <>
+    {showBotHome && botStore ? <>
       <View style={styles.header}>
         <MenuButton label="打开菜单" onPress={() => { Keyboard.dismiss(); setDrawer(true); }}><MenuIcon color={colors.text} /></MenuButton>
-        <Image source={whaleMark} accessibilityLabel="Cetus" style={{ width: 40, height: 40 }} resizeMode="contain" />
-        <MenuButton label="刷新 Bot 列表" disabled={botState?.refreshingDirectory === true} onPress={refreshBotsAndDirectory}>
-          <RefreshIcon color={colors.text} />
-        </MenuButton>
+        <WhaleModeSwitcher
+          mode="bots"
+          canSwitch={canSwitchMode}
+          showBadge
+          onToggle={toggleHomeMode}
+        />
+        {canCreateBot ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={personal?.createIntent ? "继续创建个人 Bot" : "创建个人 Bot"}
+            onPress={openCreateBot}
+            style={({ pressed }) => [
+              styles.botCreateCircle,
+              {
+                borderColor: colors.border,
+                backgroundColor: pressed ? colors.bgRow : colors.bgElevated,
+              },
+            ]}
+          >
+            <PlusIcon size={18} color={colors.text} />
+            {personal?.createIntent ? <View style={[styles.createResumeDot, { backgroundColor: colors.warn }]} /> : null}
+          </Pressable>
+        ) : (
+          <MenuButton label="刷新 Bot 列表" disabled={botState?.refreshingDirectory === true} onPress={refreshBotsAndDirectory}>
+            <RefreshIcon color={colors.text} />
+          </MenuButton>
+        )}
       </View>
       <ScrollView
         style={{ flex: 1 }}
         contentContainerStyle={{ paddingBottom: Math.max(insets.bottom, metrics.space.xl) }}
         keyboardShouldPersistTaps="handled"
+        refreshControl={
+          <RefreshControl
+            refreshing={botState?.refreshingDirectory === true || personal?.refreshing === true}
+            onRefresh={refreshBotsAndDirectory}
+            colors={[colors.text]}
+            tintColor={colors.text}
+          />
+        }
       >
         <BotHomeSection
           snapshot={botState}
-          onOpenLocalAssistant={openLocalAssistant}
+          botStore={botStore}
+          prefs={botPrefs}
+          prefsStore={botPrefsStore}
+          hasWorkbench={hasWorkbench}
           onOpenBot={openBot}
           onCreateBot={openCreateBot}
+          onOpenDrawer={() => { Keyboard.dismiss(); setDrawer(true); }}
           onRefresh={refreshBotsAndDirectory}
+          onToast={showToast}
         />
       </ScrollView>
     </> : live ? <PlatformBusinessPanel key={JSON.stringify(active)} business={business} visible={visible} computerTitle={selectedComputer?.title} renderHeader={header}
+      renderTopSection={workbenchBotsTopSection}
       renderCachedSessions={renderCachedSessions}
       readPreferredWorkspace={() => recent?.getSnapshot().hosts.find(host => host.hostId === active.hostId)?.preferredWorkspaceId ?? null}
       onWorkspaceChange={id => recent?.setPreferredWorkspace(active, id)} onNewSession={onNewSession} onToast={showToast} /> : <>
       {header()}
+      {workbenchBotsTopSection()}
       {renderCachedSessions?.() ?? <View style={{ flex: 1, justifyContent: "center", padding: metrics.space.xxl, gap: metrics.space.md }}>
         <LaptopIcon size={28} color={colors.textSecondary} />
         <Text accessibilityRole="header" style={text(fonts.header, { color: colors.text, weight: "600" })}>
@@ -670,7 +728,7 @@ function ComputerRail({ offset, children }: { offset: RefObject<number>; childre
   const scroll = useRef<ComponentRef<typeof ScrollView>>(null);
   const initialOffset = useRef({ x: offset.current, y: 0 }).current;
   const restored = useRef(false);
-  return <ScrollView ref={scroll} horizontal showsHorizontalScrollIndicator={false} keyboardShouldPersistTaps="handled"
+  return <ScrollView ref={scroll} horizontal fadingEdgeLength={28} showsHorizontalScrollIndicator={false} keyboardShouldPersistTaps="handled"
     style={styles.computerScroll} contentContainerStyle={styles.computerChips} contentOffset={initialOffset} scrollEventThrottle={32}
     onScroll={({ nativeEvent }) => { offset.current = nativeEvent.contentOffset.x; }}
     onContentSizeChange={() => {
@@ -741,19 +799,20 @@ function ComputerPickerRow({ title, iconKey, mode, status, summary, selected, co
 }
 
 const styles = StyleSheet.create({
-  header: { minHeight: 56, flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingHorizontal: metrics.space.lg },
-  workbenchHeaderRow: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: metrics.space.sm,
-    paddingHorizontal: metrics.space.lg, paddingTop: metrics.space.sm },
+  header: { minHeight: 56, flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingHorizontal: metrics.space.md },
+  headerRightGroup: { flexDirection: "row", alignItems: "center", gap: 2 },
+  overlayNoteRow: { paddingHorizontal: metrics.space.lg, paddingBottom: 2 },
+  botCreateCircle: { width: 44, height: 44, borderRadius: 22, borderWidth: 1, alignItems: "center", justifyContent: "center", position: "relative" },
+  createResumeDot: { position: "absolute", top: 7, right: 7, width: 8, height: 8, borderRadius: 4 },
   icon: { width: 44, height: 44, borderRadius: 22, alignItems: "center", justifyContent: "center" },
-  computerRail: { flexDirection: "row", alignItems: "center", gap: metrics.space.sm, borderBottomWidth: StyleSheet.hairlineWidth,
+  computerRail: { flexDirection: "row", alignItems: "center", gap: metrics.space.xs, borderBottomWidth: StyleSheet.hairlineWidth,
     paddingLeft: 0, paddingRight: metrics.space.sm, paddingVertical: metrics.space.sm },
+  railDivider: { width: StyleSheet.hairlineWidth, height: 20, marginLeft: metrics.space.xs },
   computerScroll: { flex: 1 },
   accountEntry: { marginHorizontal: metrics.space.lg, marginBottom: metrics.space.md, borderRadius: 16, borderWidth: 1, overflow: "hidden" },
-  computerChips: { paddingLeft: metrics.space.lg, paddingRight: metrics.space.xs, gap: metrics.space.sm, alignItems: "center" },
+  computerChips: { paddingLeft: metrics.space.lg, paddingRight: metrics.space.md, gap: metrics.space.sm, alignItems: "center" },
   computerChip: { maxWidth: 195, minHeight: 44, paddingHorizontal: 14, paddingVertical: metrics.space.sm,
     flexDirection: "row", alignItems: "center", gap: metrics.space.sm, borderRadius: 22, borderWidth: 1 },
-  inboxChip: { minHeight: 36, paddingHorizontal: 12, borderRadius: 18, borderWidth: 1,
-    alignItems: "center", justifyContent: "center" },
   moreIcon: { flexDirection: "row", alignItems: "center", gap: 3 },
   connectionStatus: { flexDirection: "row", alignItems: "center", gap: metrics.space.sm,
     paddingHorizontal: metrics.space.xl, paddingVertical: metrics.space.sm },

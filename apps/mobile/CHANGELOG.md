@@ -4,6 +4,10 @@
 
 ## Unreleased
 
+- Bot 与双形态前端 UI/UX 全面升级：
+  - **双形态顶栏与工作台电脑栏优化**：双形态顶栏新增无框鲸鱼形态切换器（`WhaleModeSwitcher`，`✦ BOTS / >_ DSH` + `↕`，点击播放弹性轻摆与眨眼动效并遵循「减少动画」，纯工作台用户保持静态鲸鱼零退化）；全局收件箱由电脑栏移至工作台顶栏右侧纯图标入口，电脑横向栏新增 Android 原生边缘淡出（`fadingEdgeLength`）与细竖分隔线。
+  - **Grok 风格纯 Bot 列表、长按悬浮菜单与 Orca 工作台融合**：重构 `BotHomeSection` 为顶部置顶大图标区 + 无边框留白对话行 + 轻量折叠分组（本机助手统一归口至侧栏进入），升级 `BotAvatar` 为协议 6×6 饱和色角色形象与语义状态环；新增按账号隔离的 `bot-home-prefs.ts` 与长按浮层 `BotContextMenu`（置顶、双形态专属「在工作台显示」、个人 Bot 快速改名/删除/刷新）；新增 `WorkbenchBotsSection` 在工作台 `FlatList` 顶部提供可折叠随滚动收起的 `Bots` 快捷区。
+  - **`BotChatScreen` 与 `LocalAssistantScreen` 家族统一**：`BotChatScreen` 切换至 `KeyboardViewport`、瘦身顶栏至 2 个 44dp 按钮（定时例程 + `⋯` 整合设置/详情/重连/交付物）、统一流式与历史气泡、落地单槽边缘横幅与 `afterSeq` 续流提示、独立 6 元组 `BotConfirmationCard`（结构化键值 + TTL 倒计时 + 二次确认）、`BotSchedulesSheet`（自然语言频率预设 + 折叠高级 Cron + 删除二次确认）、人话浏览器步骤与 `DeliverablePreviewModal` 保存/分享接线；`CodexComposer` 新增原位 44dp 红色停止钮且单模型自动收敛为单行胶囊；`LocalAssistantScreen` 同步对齐 `SessionAvatar` 状态环顶栏、单行权限提示条、`ChatMessageRow`、流内确认卡片与 `CodexComposer` 语音/停止体验。
 - 个人 Bot 自建（M4.5）：
   - **创建与设置**：首页 Bots 区新增「创建 Bot」，创建页仅收集名称与预设头像（默认 `whale:blue`），受理后进入会话页等待节点就绪；「Bot 设置」支持改名/换头像、编辑「使用说明」与删除。欢迎语为本地固定文案，不产生模型调用；个人 Bot 名称与头像贯穿首页卡片、会话顶栏与回复署名。
   - **可靠创建**：`BotStore` 新增 personal 分片，创建操作 ID 与未决结果写入安全存储，重启后可继续原请求；`preparing` 轮询 Gateway 状态，`ready` 后才连接 `/bot/v1`。旧 Gateway、无资格账号与关闭自建状态均温和降级，不显示创建入口。

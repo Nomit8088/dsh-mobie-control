@@ -27,12 +27,13 @@ import {
 } from "./session-organization.ts";
 import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
 
-export function PlatformBusinessPanel({ business, visible, computerTitle, renderHeader, renderCachedSessions, readPreferredWorkspace,
+export function PlatformBusinessPanel({ business, visible, computerTitle, renderHeader, renderTopSection, renderCachedSessions, readPreferredWorkspace,
   onWorkspaceChange, onNewSession, onToast }: {
   business: PlatformBusinessStore;
   visible: boolean;
   computerTitle?: string | undefined;
   renderHeader: (onSearch?: () => void) => ReactNode;
+  renderTopSection?: (() => ReactNode) | undefined;
   renderCachedSessions?: ((status: ReactNode) => ReactNode) | undefined;
   readPreferredWorkspace: () => string | null;
   onWorkspaceChange: (id: string | null) => void;
@@ -351,6 +352,7 @@ export function PlatformBusinessPanel({ business, visible, computerTitle, render
   }
 
   const listHeader = <>
+    {!search && renderTopSection?.()}
     {!search && state.pending.length > 0 && <>
       <SectionHeader title={`待处理 · ${state.pending.length}`} tone="alert" />
       {state.pending.map(item => {

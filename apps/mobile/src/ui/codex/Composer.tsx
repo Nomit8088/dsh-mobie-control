@@ -1,7 +1,7 @@
 import { useState, type ReactNode } from "react";
 import { ActivityIndicator, Pressable, Text, TextInput, useWindowDimensions, View } from "react-native";
 import type { InputSelection } from "../../chat/input-trigger.ts";
-import { ArrowUpIcon, ChevronDownIcon, MicIcon, PlusIcon, SlidersIcon } from "./icons.tsx";
+import { ArrowUpIcon, ChevronDownIcon, MicIcon, PlusIcon, SlidersIcon, StopIcon } from "./icons.tsx";
 import { ScalePressable } from "./Motion.tsx";
 import { text } from "./Primitives.tsx";
 import { PermissionPresetIcon } from "./SessionPermissionPicker.tsx";
@@ -33,7 +33,7 @@ export function ComposerIconButton({ label, hint, children, onPress, onLongPress
 }
 
 /** The capsule is a fixed sibling of the transcript inside the keyboard viewport. */
-export function CodexComposer({ value, onChange, selection, onSelectionChange, onFocusChange, onSend, onSendOptions, onAttachments, modelControl,
+export function CodexComposer({ value, onChange, selection, onSelectionChange, onFocusChange, onSend, onStop, stopLabel = "停止生成", stopDisabled = false, onSendOptions, onAttachments, modelControl,
   permissionControl, onVoice, reserveSendOptions = false, inputLabel = "平台会话消息", sendLabel, voiceLabel = "语音输入", voiceBusy = false, voiceDisabled = false,
   placeholder, disabled, canSend, sending, bottomInset, accessory, suggestions, dock, expanded = false, maxLength = 4000 }: {
   value: string;
@@ -42,6 +42,10 @@ export function CodexComposer({ value, onChange, selection, onSelectionChange, o
   onSelectionChange?: ((selection: InputSelection) => void) | undefined;
   onFocusChange?: ((focused: boolean) => void) | undefined;
   onSend: () => void;
+  /** When set, replaces the send circle in place with a 44dp red stop button. */
+  onStop?: (() => void) | undefined;
+  stopLabel?: string;
+  stopDisabled?: boolean;
   onSendOptions?: (() => void) | undefined;
   reserveSendOptions?: boolean;
   onAttachments?: (() => void) | undefined;
@@ -120,9 +124,31 @@ export function CodexComposer({ value, onChange, selection, onSelectionChange, o
   const voice = onVoice && <ComposerIconButton label={voiceLabel} disabled={voiceDisabled} busy={voiceBusy} onPress={onVoice}>
     <MicIcon size={17} color={voiceBusy ? colors.online : colors.textSecondary} />
   </ComposerIconButton>;
-  const send = <ComposerIconButton label={sending ? "正在发送" : sendLabel} disabled={disabled || !canSend} busy={sending} filled onPress={onSend}>
-    {sending ? <ActivityIndicator size="small" color={colors.invert} /> : <ArrowUpIcon size={18} color={colors.invert} />}
-  </ComposerIconButton>;
+  const send = onStop ? (
+    <ScalePressable
+      pressedScale={0.94}
+      accessibilityRole="button"
+      accessibilityLabel={stopLabel}
+      accessibilityState={{ disabled: stopDisabled }}
+      disabled={stopDisabled}
+      onPress={onStop}
+      style={({ pressed }) => ({
+        width: 44,
+        height: 44,
+        borderRadius: 22,
+        alignItems: "center",
+        justifyContent: "center",
+        backgroundColor: colors.dangerSoft,
+        opacity: stopDisabled ? 0.42 : pressed ? 0.76 : 1,
+      })}
+    >
+      <StopIcon size={14} color={colors.danger} />
+    </ScalePressable>
+  ) : (
+    <ComposerIconButton label={sending ? "正在发送" : sendLabel} disabled={disabled || !canSend} busy={sending} filled onPress={onSend}>
+      {sending ? <ActivityIndicator size="small" color={colors.invert} /> : <ArrowUpIcon size={18} color={colors.invert} />}
+    </ComposerIconButton>
+  );
   return <View style={{ backgroundColor: colors.bg, paddingHorizontal: gutter, paddingTop: metrics.space.xs,
     paddingBottom: bottomInset, gap: metrics.space.xs, ...(expanded && { flex: 1 }) }}>
     {accessory}

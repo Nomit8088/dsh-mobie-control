@@ -1,0 +1,189 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  botHomePrefsStorageKey,
+  botPrefKey,
+  createBotHomePrefsStore,
+  DEFAULT_BOT_HOME_PREFS,
+  parseBotHomePrefs,
+} from "../src/store/bot-home-prefs.ts";
+import {
+  buildPresetCron,
+  describeBotSchedule,
+  describeCronExpression,
+  formatBotConfirmation,
+  formatRemainingTtl,
+  humanizeBotTool,
+  parseClockText,
+} from "../src/ui/codex/bot-ui-helpers.ts";
+
+function createMemoryStore() {
+  const map = new Map();
+  return {
+    map,
+    async get(key) {
+      return map.get(key) ?? null;
+    },
+    async set(key, value) {
+      map.set(key, value);
+    },
+    async delete(key) {
+      map.delete(key);
+    },
+  };
+}
+
+test("bot-home-prefs isolates accounts and persists pin, workbench, mode, and cleanup", async () => {
+  const storage = createMemoryStore();
+  const scopeA = { platformOrigin: "https://platform.example.com", accountId: "acc_1" };
+  const scopeB = { platformOrigin: "https://platform.example.com", accountId: "acc_2" };
+  assert.notEqual(botHomePrefsStorageKey(scopeA), botHomePrefsStorageKey(scopeB));
+
+  const storeA = createBotHomePrefsStore(storage, scopeA);
+  const key1 = botPrefKey("bn_1", "bot_research");
+  const key2 = botPrefKey("bn_1", "bot_digest");
+
+  assert.equal(await storeA.togglePinned(key1), true);
+  assert.equal(await storeA.togglePinned(key2), true);
+  assert.deepEqual(storeA.getSnapshot().pinnedKeys, [key2, key1]);
+
+  assert.equal(await storeA.toggleWorkbench(key1), true);
+  await storeA.setHomeMode("bots");
+  await storeA.setWorkbenchBotsCollapsed(true);
+
+  // Fresh store for same account reloads persisted state.
+  const reloadedA = createBotHomePrefsStore(storage, scopeA);
+  const loaded = await reloadedA.load();
+  assert.deepEqual(loaded.pinnedKeys, [key2, key1]);
+  assert.deepEqual(loaded.workbenchKeys, [key1]);
+  assert.equal(loaded.homeMode, "bots");
+  assert.equal(loaded.workbenchBotsCollapsed, true);
+
+  // Different account sees clean defaults.
+  const storeB = createBotHomePrefsStore(storage, scopeB);
+  const loadedB = await storeB.load();
+  assert.deepEqual(loadedB, DEFAULT_BOT_HOME_PREFS);
+
+  // Removing a deleted/revoked key removes it from both pin and workbench lists.
+  await reloadedA.removeKey(key1);
+  assert.deepEqual(reloadedA.getSnapshot().pinnedKeys, [key2]);
+  assert.deepEqual(reloadedA.getSnapshot().workbenchKeys, []);
+});
+
+test("parseBotHomePrefs falls back safely on malformed input", () => {
+  assert.deepEqual(parseBotHomePrefs(null), DEFAULT_BOT_HOME_PREFS);
+  assert.deepEqual(parseBotHomePrefs("not-json"), DEFAULT_BOT_HOME_PREFS);
+  assert.deepEqual(parseBotHomePrefs(JSON.stringify({ version: 99, pinnedKeys: ["a"] })), DEFAULT_BOT_HOME_PREFS);
+  const sanitized = parseBotHomePrefs(
+    JSON.stringify({
+      version: 1,
+      pinnedKeys: ["bn:1", "bn:1", "", "bad\u0000key"],
+      workbenchKeys: ["bn:2"],
+      homeMode: "invalid",
+      workbenchBotsCollapsed: "yes",
+    }),
+  );
+  assert.deepEqual(sanitized.pinnedKeys, ["bn:1"]);
+  assert.deepEqual(sanitized.workbenchKeys, ["bn:2"]);
+  assert.equal(sanitized.homeMode, "workbench");
+  assert.equal(sanitized.workbenchBotsCollapsed, false);
+});
+
+test("humanizeBotTool maps browser, SSRF block, search, and schedule steps cleanly", () => {
+  const webDone = humanizeBotTool({ toolName: "bot_browser_open", phase: "completed", summary: "example.com" });
+  assert.equal(webDone.kind, "web");
+  assert.equal(webDone.label, "已完成只读网页浏览");
+  assert.equal(webDone.blocked, false);
+
+  const blocked = humanizeBotTool({
+    toolName: "bot_browser_navigate",
+    phase: "failed",
+    summary: "blocked private loopback SSRF target",
+  });
+  assert.equal(blocked.blocked, true);
+  assert.match(blocked.label, /隔离保护/);
+
+  const shot = humanizeBotTool({ toolName: "bot_browser_screenshot", phase: "completed" });
+  assert.equal(shot.label, "已截取网页截图");
+
+  const search = humanizeBotTool({ toolName: "bot_search", phase: "started" });
+  assert.equal(search.kind, "search");
+  assert.equal(search.label, "正在联网检索");
+});
+
+test("formatBotConfirmation and formatRemainingTtl build structured 6-tuple verification rows", () => {
+  const sched = formatBotConfirmation({
+    confirmId: "cfm_1",
+    turnId: "t_1",
+    toolCallId: "tc_1",
+    toolName: "bot_schedule_create",
+    title: "确认创建定时例程",
+    summary: "每天 9 点汇总新闻",
+    argsDigest: "abc",
+    argsPreview: { name: "早报", cron: "0 9 * * *", timezone: "Asia/Shanghai", prompt: "汇总 AI 动态" },
+    createdAt: 1000,
+    expiresAt: 1000 + 125_000,
+  });
+  assert.equal(sched.approveLabel, "确认创建");
+  assert.ok(sched.rows.some(r => r.label === "触发频率" && r.value.includes("每天 09:00")));
+  assert.ok(sched.rows.some(r => r.label === "作用范围" && r.value.includes("不触碰手机本机")));
+
+  const dl = formatBotConfirmation({
+    confirmId: "cfm_2",
+    turnId: "t_2",
+    toolCallId: "tc_2",
+    toolName: "bot_browser_download",
+    title: "",
+    summary: "下载 PDF",
+    argsDigest: "def",
+    argsPreview: { url: "https://cdn.example.com/report.pdf", fileName: "report.pdf", maxBytes: 10 * 1024 * 1024 },
+    createdAt: 1000,
+    expiresAt: 1000 + 30_000,
+  });
+  assert.equal(dl.approveLabel, "确认下载");
+  assert.ok(dl.rows.some(r => r.label === "来源域名" && r.value.includes("cdn.example.com")));
+
+  const ttlNormal = formatRemainingTtl(1000 + 125_000, 1000);
+  assert.equal(ttlNormal.label, "剩余 02:05");
+  assert.equal(ttlNormal.expired, false);
+  assert.equal(ttlNormal.urgent, false);
+
+  const ttlUrgent = formatRemainingTtl(1000 + 45_000, 1000);
+  assert.equal(ttlUrgent.urgent, true);
+  assert.equal(ttlUrgent.expired, false);
+
+  const ttlExpired = formatRemainingTtl(1000, 2000);
+  assert.equal(ttlExpired.expired, true);
+  assert.equal(ttlExpired.label, "已过期");
+});
+
+test("schedule helpers translate common Cron expressions and build valid presets", () => {
+  assert.equal(describeCronExpression("0 9 * * *"), "每天 09:00");
+  assert.equal(describeCronExpression("30 8 * * 1-5"), "工作日 08:30");
+  assert.equal(describeCronExpression("0 10 * * 1"), "每周一 10:00");
+  assert.equal(describeCronExpression("*/30 * * * *"), "每隔 30 分钟");
+
+  assert.deepEqual(parseClockText("09:30"), { hour: 9, minute: 30 });
+  assert.deepEqual(parseClockText("9：05"), { hour: 9, minute: 5 });
+  assert.equal(parseClockText("25:00"), null);
+
+  assert.equal(buildPresetCron("daily", 9, 0), "0 9 * * *");
+  assert.equal(buildPresetCron("weekday", 8, 30), "30 8 * * 1-5");
+  assert.equal(buildPresetCron("weekly", 10, 0, 1), "0 10 * * 1");
+
+  const view = describeBotSchedule({
+    scheduleId: "sch_1",
+    botId: "bot_1",
+    threadId: "main:bot_1:acc_1",
+    prompt: "整理新闻",
+    cron: "0 9 * * *",
+    status: "active",
+    nextFireAt: Date.UTC(2026, 11, 2, 1, 0),
+    lastFireAt: Date.UTC(2026, 11, 1, 1, 0),
+    createdAt: 1000,
+    updatedAt: 1000,
+  });
+  assert.equal(view.cadence, "每天 09:00");
+  assert.ok(view.nextLabel?.startsWith("下次 "));
+  assert.ok(view.lastLabel?.startsWith("上次 "));
+});

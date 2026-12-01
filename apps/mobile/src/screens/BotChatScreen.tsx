@@ -1,10 +1,9 @@
 /**
- * Standalone remote Bot chat screen (`/bot/v1`, M4).
+ * Standalone remote Bot chat screen (`/bot/v1`).
  *
  * Strictly decoupled from `PlatformChatScreen.tsx`: reuses only atomic UI components from
- * `src/ui/codex/` (`ChatMessageRow`, `MarkdownBlock`, `CodexComposer`, `SessionModelPicker`,
- * `ApprovalRequestCard`, `DeliverablePreviewModal`, `CodexSheet`, `Primitives`), attachment
- * pickers (`src/attachments/picker.ts`), and native speech-to-draft (`src/speech/native.ts`).
+ * `src/ui/codex/`, attachment pickers (`src/attachments/picker.ts`), deliverable phone save
+ * (`src/preview/save-to-phone.ts`), and native speech-to-draft (`src/speech/native.ts`).
  *
  * Security & product boundaries enforced here:
  *  - No DSH permission shield, Git diff, fork, workspace file tree, or DevPreview.
@@ -17,13 +16,11 @@ import {
   ActivityIndicator,
   AppState,
   Keyboard,
-  KeyboardAvoidingView,
-  Platform,
   Pressable,
   ScrollView,
+  Share,
   StyleSheet,
   Text,
-  TextInput,
   View,
 } from "react-native";
 import {
@@ -34,43 +31,53 @@ import {
   BOT_DEFAULT_LIMITS,
   type BotAttachmentRef,
   type BotDeliverableSummary,
-  type BotSchedule,
   type ControlModelOption,
 } from "@dsh-mobile/protocol";
 import { getNativeModule } from "../../modules/dsh-mobile-native/index.ts";
 import { pickFromFiles, pickFromLibrary, readAttachmentBytes } from "../attachments/picker.ts";
 import type { AttachmentLimits } from "../attachments/types.ts";
+import { saveBytesToPhone } from "../preview/save-to-phone.ts";
 import type { ViewerMode } from "../preview/viewer/model.ts";
 import { createNativeSpeechInput } from "../speech/native.ts";
 import { useAppStore } from "../store/AppStoreProvider.tsx";
+import { botPrefKey } from "../store/bot-home-prefs.ts";
 import type { BotLoadedDeliverable, BotStoreSnapshot } from "../store/bot-store.ts";
-import { ApprovalRequestCard } from "../ui/codex/ApprovalRequestCard.tsx";
+import type { SessionAvatarStatus } from "../ui/brand/session-avatar-status.ts";
+import { BotAvatar, BotAvatarWithRing } from "../ui/codex/BotAvatar.tsx";
+import { BotConfirmationCard } from "../ui/codex/BotConfirmationCard.tsx";
+import { BotSchedulesSheet } from "../ui/codex/BotSchedulesSheet.tsx";
+import { humanizeBotTool, type BotToolPresentationKind } from "../ui/codex/bot-ui-helpers.ts";
 import { ChatMessageRow } from "../ui/codex/ChatRows.tsx";
-import { BotAvatar } from "../ui/codex/BotAvatar.tsx";
-import { personalBotError, personalBotStateLabel } from "../ui/codex/personal-bot-view.ts";
-import { PersonalBotSettings } from "./PersonalBotSettings.tsx";
 import { CodexComposer } from "../ui/codex/Composer.tsx";
+import { CodexSwitch } from "../ui/codex/Controls.tsx";
 import { DeliverablePreviewModal, type PreviewFile } from "../ui/codex/DeliverablePreview.tsx";
+import { CardIconTile, FileTypeBadge } from "../ui/codex/FileTypeBadge.tsx";
 import {
+  AlertCircleIcon,
   ChevronLeftIcon,
+  ChevronRightIcon,
   ClockIcon,
   CloseIcon,
-  DotIcon,
   FileIcon,
   GalleryIcon,
   GearIcon,
-  RefreshIcon,
-  StopIcon,
+  GlobeIcon,
+  SearchIcon,
   ThinkIcon,
 } from "../ui/codex/icons.tsx";
 import { MarkdownBlock } from "../ui/codex/MarkdownBlock.tsx";
-import { ActionButton, Badge, Card, Hint, Pill, text } from "../ui/codex/Primitives.tsx";
+import { PulseView } from "../ui/codex/Motion.tsx";
+import { personalBotError, personalBotStateLabel } from "../ui/codex/personal-bot-view.ts";
+import { ActionButton, Card, Hint, text } from "../ui/codex/Primitives.tsx";
 import { formatByteSize } from "../ui/codex/session-progress.ts";
 import { SessionModelPicker } from "../ui/codex/SessionModelPicker.tsx";
 import { CodexSheet, SheetRow } from "../ui/codex/Sheet.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
 import { ToastHost } from "../ui/components/ToastHost.tsx";
+import { KeyboardViewport } from "../ui/hooks/KeyboardViewport.tsx";
+import { useBotHomePrefs } from "../ui/hooks/useBotHomePrefs.ts";
 import { useScreenInsets } from "../ui/hooks/useScreenInsets.ts";
+import { PersonalBotSettings } from "./PersonalBotSettings.tsx";
 
 export interface BotChatScreenProps {
   nodeId: string;
@@ -110,7 +117,13 @@ function resolveDeliverablePreview(loaded: BotLoadedDeliverable): {
   else if (mime === "text/markdown" || lowerName.endsWith(".md") || lowerName.endsWith(".markdown")) mode = "markdown";
   else if (mime === "text/html" || lowerName.endsWith(".html") || lowerName.endsWith(".htm")) mode = "html";
   else if (mime === "text/csv" || lowerName.endsWith(".csv") || lowerName.endsWith(".xlsx")) mode = "spreadsheet";
-  else if (mime === "application/json" || lowerName.endsWith(".json") || lowerName.endsWith(".ts") || lowerName.endsWith(".js") || lowerName.endsWith(".py")) {
+  else if (
+    mime === "application/json" ||
+    lowerName.endsWith(".json") ||
+    lowerName.endsWith(".ts") ||
+    lowerName.endsWith(".js") ||
+    lowerName.endsWith(".py")
+  ) {
     mode = "code";
   } else if (mime.startsWith("text/")) {
     try {
@@ -130,55 +143,49 @@ function resolveDeliverablePreview(loaded: BotLoadedDeliverable): {
   };
 }
 
-function connectionBadge(
-  state: NonNullable<BotStoreSnapshot["active"]>["connectionState"],
-  offlineReadOnly: boolean,
-): { label: string; tone: "online" | "warn" | "danger" | "muted" } {
-  if (state === "connected") return { label: "已连接", tone: "online" };
-  if (state === "connecting") return { label: "连接中", tone: "warn" };
-  if (state === "reconnecting") return { label: "重连中", tone: "warn" };
-  if (state === "revoked") return { label: "权限已撤销", tone: "danger" };
-  if (offlineReadOnly || state === "offline") return { label: "离线只读", tone: "muted" };
-  if (state === "error") return { label: "连接异常", tone: "danger" };
-  return { label: "未连接", tone: "muted" };
+function deriveBotAvatarStatus(input: {
+  connectionState: NonNullable<BotStoreSnapshot["active"]>["connectionState"] | undefined;
+  offlineReadOnly: boolean;
+  hasPendingConfirm: boolean;
+  hasUnknownTurn: boolean;
+  streaming: NonNullable<BotStoreSnapshot["active"]>["streaming"] | undefined;
+}): { ring: SessionAvatarStatus; label: string; tone: "online" | "warn" | "danger" | "muted" | "accent" } {
+  const { connectionState, offlineReadOnly, hasPendingConfirm, hasUnknownTurn, streaming } = input;
+  if (connectionState === "revoked") return { ring: "failed", label: "权限已收回", tone: "danger" };
+  if (connectionState === "error") return { ring: "failed", label: "连接异常", tone: "danger" };
+  if (connectionState === "connecting") return { ring: "connecting", label: "正在连接…", tone: "muted" };
+  if (connectionState === "reconnecting") return { ring: "disconnected", label: "正在重连续流…", tone: "warn" };
+  if (offlineReadOnly || connectionState === "offline") return { ring: "history", label: "离线只读", tone: "muted" };
+  if (hasUnknownTurn) return { ring: "approval", label: "结果待核对", tone: "warn" };
+  if (hasPendingConfirm) return { ring: "approval", label: "等待确认", tone: "warn" };
+  if (streaming) {
+    const activeTool = streaming.tools.find(t => t.phase === "started" || t.phase === "progress");
+    if (activeTool) {
+      const kind = humanizeBotTool(activeTool).kind;
+      if (kind === "web" || kind === "search") return { ring: "searching", label: "正在检索浏览…", tone: "accent" };
+      return { ring: "processing", label: "正在处理…", tone: "accent" };
+    }
+    if (!streaming.text.trim() && streaming.reasoning.trim()) {
+      return { ring: "thinking", label: "正在思考…", tone: "accent" };
+    }
+    return { ring: "processing", label: "正在回复…", tone: "accent" };
+  }
+  if (connectionState === "connected") return { ring: "completed", label: "在线", tone: "online" };
+  return { ring: "idle", label: "未连接", tone: "muted" };
 }
 
-function toolPhaseLabel(phase: string): string {
-  switch (phase) {
-    case "started": return "运行中";
-    case "progress": return "处理中";
-    case "completed": return "已完成";
-    case "failed": return "失败";
-    case "awaiting_confirmation": return "等待确认";
-    default: return phase;
-  }
-}
-
-function formatArgsPreview(preview: unknown): string | undefined {
-  if (preview === undefined || preview === null) return undefined;
-  if (typeof preview === "string") return preview.trim() || undefined;
-  try {
-    return JSON.stringify(preview, null, 2);
-  } catch {
-    return String(preview);
-  }
-}
-
-function formatScheduleTiming(schedule: BotSchedule): string {
-  if (schedule.cron) {
-    return `周期：${schedule.cron}${schedule.timezone ? ` (${schedule.timezone})` : ""}`;
-  }
-  if (schedule.runAt !== undefined) {
-    return `单次：${new Date(schedule.runAt).toLocaleString()}`;
-  }
-  return "未配置触发时间";
-}
-
-function defaultTimeZone(): string {
-  try {
-    return Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Shanghai";
-  } catch {
-    return "Asia/Shanghai";
+function BotToolGlyph({ kind, color }: { kind: BotToolPresentationKind; color: string }) {
+  switch (kind) {
+    case "web":
+      return <GlobeIcon size={13} color={color} />;
+    case "search":
+      return <SearchIcon size={13} color={color} />;
+    case "schedule":
+      return <ClockIcon size={13} color={color} />;
+    case "download":
+      return <FileIcon size={13} color={color} />;
+    default:
+      return <GearIcon size={13} color={color} />;
   }
 }
 
@@ -188,17 +195,42 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
   const insets = useScreenInsets();
   const back = useAppStore(state => state.back);
   const showToast = useAppStore(state => state.showToast);
-  const { botStore, pluginClipboard } = useAppStore(state => state.deps);
+  const {
+    botStore,
+    pluginClipboard,
+    platformAccount,
+    platformComputers,
+    platformRecent,
+    platformBusiness,
+    settingsStore,
+  } = useAppStore(state => state.deps);
   const snapshot = useSyncExternalStore(botStore?.subscribe ?? noSubscription, botStore?.getSnapshot ?? noSnapshot);
-  const active = snapshot?.active && snapshot.active.nodeId === nodeId && snapshot.active.botId === botId
-    ? snapshot.active
-    : null;
+  const active =
+    snapshot?.active && snapshot.active.nodeId === nodeId && snapshot.active.botId === botId
+      ? snapshot.active
+      : null;
+
+  const session = platformAccount?.getAuthorizedSession() ?? null;
+  const { store: prefsStore, prefs } = useBotHomePrefs(
+    settingsStore,
+    session ? { platformOrigin: session.platformOrigin, accountId: session.accountId } : null,
+  );
+  const hasWorkbench = Boolean(
+    (platformComputers?.getSnapshot().rows?.length ?? 0) > 0 ||
+      (platformRecent?.getSnapshot().hosts.length ?? 0) > 0 ||
+      platformBusiness?.getSnapshot().active !== null ||
+      platformAccount?.getScope() !== null,
+  );
+  const currentBotKey = botPrefKey(nodeId, botId);
+  const shownInWorkbench = prefs.workbenchKeys.includes(currentBotKey);
 
   const personal = snapshot?.personal;
   const personalItem = personal?.directory?.bots.find(item => item.nodeId === nodeId && item.botId === botId);
   const lifecycle = personalItem?.state ?? (personalScope === undefined ? undefined : "unverified");
   const canConnect = lifecycle === undefined || lifecycle === "ready";
-  const [settingsOpen, setSettingsOpen] = useState(false);
+
+  const [detailsOpen, setDetailsOpen] = useState(false);
+  const [deliverablesSheetOpen, setDeliverablesSheetOpen] = useState(false);
   const [draft, setDraft] = useState("");
   const draftRef = useRef("");
   const draftRevision = useRef(0);
@@ -210,26 +242,27 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
   const [modelPickerOpen, setModelPickerOpen] = useState(false);
   const [schedulesOpen, setSchedulesOpen] = useState(false);
   const [reasoningSheet, setReasoningSheet] = useState<string | null>(null);
-  const [confirmingIds, setConfirmingIds] = useState<Record<string, boolean>>({});
+  const [savingDeliverable, setSavingDeliverable] = useState(false);
+  const [previewNotice, setPreviewNotice] = useState<string | undefined>(undefined);
   const [previewState, setPreviewState] = useState<{
     visible: boolean;
     summary: BotDeliverableSummary | null;
     loading: boolean;
+    loaded: BotLoadedDeliverable | null;
     file: PreviewFile | null;
     textPreview: { name: string; text: string } | null;
     error: string | null;
-  }>({ visible: false, summary: null, loading: false, file: null, textPreview: null, error: null });
-
-  // Schedule creation form state inside schedules sheet.
-  const [creatingSchedule, setCreatingSchedule] = useState(false);
-  const [scheduleName, setScheduleName] = useState("");
-  const [schedulePrompt, setSchedulePrompt] = useState("");
-  const [scheduleMode, setScheduleMode] = useState<"cron" | "once">("cron");
-  const [scheduleCron, setScheduleCron] = useState("0 9 * * *");
-  const [scheduleMinutesFromNow, setScheduleMinutesFromNow] = useState("30");
-  const [scheduleSubmitting, setScheduleSubmitting] = useState(false);
+  }>({ visible: false, summary: null, loading: false, loaded: null, file: null, textPreview: null, error: null });
 
   const scrollRef = useRef<ComponentRef<typeof ScrollView>>(null);
+  const mounted = useRef(true);
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (!botStore || !canConnect) return;
@@ -265,10 +298,7 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
     });
   }, [nodeId, botId]);
 
-  const speechState = useSyncExternalStore(
-    speechSession.subscribe,
-    speechSession.getSnapshot,
-  );
+  const speechState = useSyncExternalStore(speechSession.subscribe, speechSession.getSnapshot);
 
   useEffect(() => {
     void speechSession.refresh();
@@ -289,33 +319,40 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
     }
   }, [speechSession, speechState.phase]);
 
-  const handleCopyText = useCallback((value: string) => {
-    if (!pluginClipboard) return;
-    void pluginClipboard.copy(value, Date.now() + 3_000).then(
-      () => showToast("已复制到剪贴板", "success"),
-      () => showToast("复制失败", "warn"),
-    );
-  }, [pluginClipboard, showToast]);
+  const handleCopyText = useCallback(
+    (value: string) => {
+      if (!pluginClipboard) return;
+      void pluginClipboard.copy(value, Date.now() + 3_000).then(
+        () => showToast("已复制到剪贴板", "success"),
+        () => showToast("复制失败", "warn"),
+      );
+    },
+    [pluginClipboard, showToast],
+  );
 
   const isConnected = active?.connectionState === "connected";
   const offlineReadOnly = active?.offlineReadOnly === true;
   const revoked = active?.connectionState === "revoked";
+  const isReconnecting = active?.connectionState === "reconnecting";
   const hasUnknownTurn = active?.inFlightRequest?.outcome === "unknown";
   const isSending = active?.inFlightRequest?.outcome === "sending";
   const isStreaming = active?.streaming !== null && active?.streaming !== undefined;
   const caps = active?.context?.negotiatedCaps ?? [];
   const supportsSchedules = caps.includes(BOT_CAP_SCHEDULES) || (active?.schedules.length ?? 0) > 0;
   const supportsAttachments = caps.includes(BOT_CAP_ATTACHMENTS) && isConnected && !offlineReadOnly;
-  const composerDisabled = !isConnected || offlineReadOnly || revoked || hasUnknownTurn || isStreaming || isSending || uploadingAttachment;
+  const composerDisabled =
+    !isConnected || offlineReadOnly || revoked || hasUnknownTurn || isStreaming || isSending || uploadingAttachment;
   const canSend = !composerDisabled && (draft.trim().length > 0 || attachments.length > 0);
+  const activeScheduleCount = (active?.schedules ?? []).filter(item => item.status === "active").length;
 
   const modelOptions: ControlModelOption[] = useMemo(
-    () => (active?.modelCatalog ?? []).map(modelId => ({
-      id: modelId,
-      provider: "Bot 白名单",
-      model: modelId,
-      label: modelId,
-    })),
+    () =>
+      (active?.modelCatalog ?? []).map(modelId => ({
+        id: modelId,
+        provider: "Bot 白名单",
+        model: modelId,
+        label: modelId,
+      })),
     [active?.modelCatalog],
   );
 
@@ -338,134 +375,141 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
     }
   }, [attachments, botStore, canSend, draft, showToast, speechSession, updateDraft]);
 
-  const handlePickAttachment = useCallback(async (source: "library" | "files") => {
-    setAttachmentSheetOpen(false);
-    if (!botStore || !active?.context) return;
-    const maxBytes = active.context.limits.maxAttachmentBytes || BOT_DEFAULT_LIMITS.maxAttachmentBytes;
-    const chunkBytes = active.context.limits.maxAttachmentChunkBytes || BOT_DEFAULT_LIMITS.maxAttachmentChunkBytes;
-    const limits: AttachmentLimits = {
-      maxBytes,
-      chunkBytes,
-      maxCount: 4,
-      ttlMs: 300_000,
-    };
-    const remaining = Math.max(0, 4 - attachments.length);
-    if (remaining <= 0) {
-      showToast("单次最多添加 4 个附件", "warn");
-      return;
-    }
-    const picked = source === "library"
-      ? await pickFromLibrary({ limits, maxCount: remaining })
-      : await pickFromFiles({ limits, maxCount: remaining });
-    if (picked.error) showToast(picked.error, "warn");
-    if (picked.attachments.length === 0) return;
+  const handlePickAttachment = useCallback(
+    async (source: "library" | "files") => {
+      setAttachmentSheetOpen(false);
+      if (!botStore || !active?.context) return;
+      const maxBytes = active.context.limits.maxAttachmentBytes || BOT_DEFAULT_LIMITS.maxAttachmentBytes;
+      const chunkBytes = active.context.limits.maxAttachmentChunkBytes || BOT_DEFAULT_LIMITS.maxAttachmentChunkBytes;
+      const limits: AttachmentLimits = {
+        maxBytes,
+        chunkBytes,
+        maxCount: 4,
+        ttlMs: 300_000,
+      };
+      const remaining = Math.max(0, 4 - attachments.length);
+      if (remaining <= 0) {
+        showToast("单次最多添加 4 个附件", "warn");
+        return;
+      }
+      const picked =
+        source === "library"
+          ? await pickFromLibrary({ limits, maxCount: remaining })
+          : await pickFromFiles({ limits, maxCount: remaining });
+      if (picked.error) showToast(picked.error, "warn");
+      if (picked.attachments.length === 0) return;
 
-    setUploadingAttachment(true);
-    try {
-      const uploaded: BotAttachmentRef[] = [];
-      for (const item of picked.attachments) {
-        const mimeType = inferAttachmentMimeType(item.name, item.mediaType);
-        if (!mimeType) {
-          showToast(`不支持的附件格式：${item.name}`, "warn");
-          continue;
+      setUploadingAttachment(true);
+      try {
+        const uploaded: BotAttachmentRef[] = [];
+        for (const item of picked.attachments) {
+          const mimeType = inferAttachmentMimeType(item.name, item.mediaType);
+          if (!mimeType) {
+            showToast(`不支持的附件格式：${item.name}`, "warn");
+            continue;
+          }
+          const bytes = await readAttachmentBytes(item);
+          const ref = await botStore.uploadAttachment({
+            fileName: item.name,
+            mimeType,
+            bytes,
+          });
+          uploaded.push(ref);
         }
-        const bytes = await readAttachmentBytes(item);
-        const ref = await botStore.uploadAttachment({
-          fileName: item.name,
-          mimeType,
-          bytes,
-        });
-        uploaded.push(ref);
+        if (uploaded.length > 0) {
+          setAttachments(prev => [...prev, ...uploaded]);
+          showToast(`已上传 ${uploaded.length} 个附件`, "success");
+        }
+      } catch (error) {
+        showToast(error instanceof Error ? error.message : "附件上传失败", "error");
+      } finally {
+        setUploadingAttachment(false);
       }
-      if (uploaded.length > 0) {
-        setAttachments(prev => [...prev, ...uploaded]);
-        showToast(`已上传 ${uploaded.length} 个附件`, "success");
-      }
-    } catch (error) {
-      showToast(error instanceof Error ? error.message : "附件上传失败", "error");
-    } finally {
-      setUploadingAttachment(false);
-    }
-  }, [active?.context, attachments.length, botStore, showToast]);
+    },
+    [active?.context, attachments.length, botStore, showToast],
+  );
 
-  const handleOpenDeliverable = useCallback(async (summary: BotDeliverableSummary) => {
-    if (!botStore) return;
-    setPreviewState({
-      visible: true,
-      summary,
-      loading: true,
-      file: null,
-      textPreview: null,
-      error: null,
-    });
-    try {
-      const loaded = await botStore.readDeliverable(summary.deliverableId);
-      const resolved = resolveDeliverablePreview(loaded);
+  const handleOpenDeliverable = useCallback(
+    async (summary: BotDeliverableSummary) => {
+      if (!botStore) return;
+      setPreviewNotice(undefined);
       setPreviewState({
         visible: true,
         summary,
-        loading: false,
-        file: resolved.file ?? null,
-        textPreview: resolved.textPreview ?? null,
-        error: null,
-      });
-    } catch (error) {
-      setPreviewState({
-        visible: true,
-        summary,
-        loading: false,
+        loading: true,
+        loaded: null,
         file: null,
         textPreview: null,
-        error: error instanceof Error ? error.message : "无法读取交付物",
+        error: null,
       });
-    }
-  }, [botStore]);
-
-  const handleCreateSchedule = useCallback(async () => {
-    if (!botStore || scheduleSubmitting) return;
-    const prompt = schedulePrompt.trim();
-    if (!prompt) {
-      showToast("请输入定时任务指令内容", "warn");
-      return;
-    }
-    setScheduleSubmitting(true);
-    try {
-      const name = scheduleName.trim() || undefined;
-      if (scheduleMode === "cron") {
-        const cron = scheduleCron.trim();
-        if (!cron) {
-          showToast("请输入 Cron 表达式", "warn");
-          return;
-        }
-        await botStore.createSchedule({
-          ...(name ? { name } : {}),
-          prompt,
-          cron,
-          timezone: defaultTimeZone(),
+      try {
+        const loaded = await botStore.readDeliverable(summary.deliverableId);
+        const resolved = resolveDeliverablePreview(loaded);
+        if (!mounted.current) return;
+        setPreviewState({
+          visible: true,
+          summary,
+          loading: false,
+          loaded,
+          file: resolved.file ?? null,
+          textPreview: resolved.textPreview ?? null,
+          error: null,
         });
-      } else {
-        const minutes = Number(scheduleMinutesFromNow.trim());
-        if (!Number.isFinite(minutes) || minutes < 1) {
-          showToast("请输入有效的延后分钟数（至少 1 分钟）", "warn");
-          return;
-        }
-        await botStore.createSchedule({
-          ...(name ? { name } : {}),
-          prompt,
-          runAt: Date.now() + Math.round(minutes * 60_000),
-          timezone: defaultTimeZone(),
+      } catch (error) {
+        if (!mounted.current) return;
+        setPreviewState({
+          visible: true,
+          summary,
+          loading: false,
+          loaded: null,
+          file: null,
+          textPreview: null,
+          error: error instanceof Error ? error.message : "无法读取交付物",
         });
       }
-      setScheduleName("");
-      setSchedulePrompt("");
-      setCreatingSchedule(false);
-      showToast("已创建定时任务", "success");
-    } catch (error) {
-      showToast(error instanceof Error ? error.message : "创建定时任务失败", "error");
-    } finally {
-      setScheduleSubmitting(false);
+    },
+    [botStore],
+  );
+
+  const handleSaveDeliverable = useCallback(() => {
+    const loaded = previewState.loaded;
+    if (!loaded || savingDeliverable) return;
+    setSavingDeliverable(true);
+    setPreviewNotice(undefined);
+    void saveBytesToPhone(loaded.fileName, loaded.bytes, loaded.mimeType || "application/octet-stream", () => mounted.current)
+      .then(
+        saved => {
+          if (mounted.current && saved) setPreviewNotice("已保存到所选手机文件夹");
+        },
+        () => {
+          if (mounted.current) setPreviewNotice("未能保存文件，请重试");
+        },
+      )
+      .finally(() => {
+        if (mounted.current) setSavingDeliverable(false);
+      });
+  }, [previewState.loaded, savingDeliverable]);
+
+  const handleShareDeliverable = useCallback(() => {
+    if (previewState.textPreview) {
+      void Share.share({ message: previewState.textPreview.text }).catch(() => {
+        if (mounted.current) setPreviewNotice("暂时无法分享此内容");
+      });
+      return;
     }
-  }, [botStore, scheduleCron, scheduleMinutesFromNow, scheduleMode, scheduleName, schedulePrompt, scheduleSubmitting, showToast]);
+    const loaded = previewState.loaded;
+    if (!loaded) return;
+    if (loaded.mimeType.startsWith("text/") || loaded.mimeType === "application/json") {
+      try {
+        const decoded = new TextDecoder("utf-8", { fatal: true }).decode(loaded.bytes);
+        void Share.share({ message: decoded }).catch(() => {
+          if (mounted.current) setPreviewNotice("暂时无法分享此内容");
+        });
+      } catch {
+        setPreviewNotice("二进制文件请使用「保存到手机」后分享");
+      }
+    }
+  }, [previewState.loaded, previewState.textPreview]);
 
   if (!botStore) {
     return (
@@ -476,91 +520,234 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
     );
   }
 
-  const badge = active ? connectionBadge(active.connectionState, offlineReadOnly) : { label: "连接中", tone: "warn" as const };
   const liveEntry = snapshot?.bots.find(item => item.nodeId === nodeId && item.bot.botId === botId);
   const cachedEntry = snapshot?.cachedBots.find(item => item.nodeId === nodeId && item.botId === botId);
   const title = personalItem?.displayName ?? liveEntry?.bot.displayName ?? cachedEntry?.displayName ?? active?.displayName ?? "Bot";
   const avatar = personalItem?.avatar ?? liveEntry?.bot.avatar ?? cachedEntry?.avatar ?? null;
-  const subtitle = personalItem ? "个人 Bot" : active?.nodeDisplayName ?? liveEntry?.nodeDisplayName ?? "远端 Bot";
-  const identity = { name: title, avatar: <BotAvatar avatar={avatar} name={title} size={25} /> };
+  const currentModelLabel = active?.selectedModel || modelOptions[0]?.label || undefined;
+  const identity = { name: title, avatar: <BotAvatar avatar={avatar} name={title} size={22} /> };
   const ownerScope = personal?.scope ?? null;
-  const canManage = !!personalItem && ownerScope !== null && (lifecycle === "ready" || lifecycle === "failed" || lifecycle === "disabled");
-  const settingsButton = canManage && <Pressable accessibilityRole="button" accessibilityLabel="Bot 设置" onPress={() => {
-    Keyboard.dismiss();
-    setSettingsOpen(true);
-  }} style={({ pressed }) => [styles.headerBtn, { backgroundColor: pressed ? colors.bgRow : "transparent" }]}>
-    <GearIcon size={18} color={colors.text} />
-  </Pressable>;
-  const settings = canManage && <PersonalBotSettings visible={settingsOpen} item={personalItem} scope={ownerScope} store={botStore}
-    instructionsAvailable={isConnected && caps.includes(BOT_CAP_PERSONAL_SETTINGS)} onClose={() => setSettingsOpen(false)} />;
+  const canManagePersonal =
+    Boolean(personalItem) &&
+    ownerScope !== null &&
+    (lifecycle === "ready" || lifecycle === "failed" || lifecycle === "disabled");
 
+  const avatarMeta = deriveBotAvatarStatus({
+    connectionState: active?.connectionState,
+    offlineReadOnly,
+    hasPendingConfirm: (active?.pendingConfirmations.length ?? 0) > 0,
+    hasUnknownTurn,
+    streaming: active?.streaming,
+  });
+
+  const workbenchToggle =
+    hasWorkbench && prefsStore
+      ? {
+          enabled: shownInWorkbench,
+          onToggle: () => {
+            void prefsStore.toggleWorkbench(currentBotKey).then(shown => {
+              showToast(shown ? `已在工作台显示「${title}」` : `已从工作台移除「${title}」`, "info");
+            });
+          },
+        }
+      : undefined;
+
+  const summaryParts = [personalItem ? "个人 Bot" : "已授权 Bot", currentModelLabel].filter(Boolean).join(" · ");
+
+  // Non-ready personal Bot lifecycle stage (preparing / failed / deleting / deleted / disabled / unverified)
   if (!canConnect) {
     const label = lifecycle === "unverified" ? "正在核对 Bot" : personalBotStateLabel[lifecycle!];
-    const notice = lifecycle === "preparing" ? "正在为你的个人 Bot 准备服务。就绪后会自动连接，也可以稍后从首页打开。"
-      : lifecycle === "failed" ? "这次准备未能完成。可回到首页查看创建名额后再试。"
-        : lifecycle === "deleting" ? "已停用访问，正在清理 Bot 数据。"
-          : lifecycle === "deleted" ? "此个人 Bot 已删除。"
-            : lifecycle === "disabled" ? "此个人 Bot 已停用。" : "正在读取你的个人 Bot 状态。";
+    const notice =
+      lifecycle === "preparing"
+        ? "正在为你的个人 Bot 初始化专属隔离空间。就绪后会自动连接，也可以先返回首页稍后再进。"
+        : lifecycle === "failed"
+          ? "这次准备未能完成。可刷新状态，或点右上角 ⋯ 删除后释放名额重新创建。"
+          : lifecycle === "deleting"
+            ? "已停用访问，正在清理对话历史、交付物与定时例程。"
+            : lifecycle === "deleted"
+              ? "此个人 Bot 已删除。"
+              : lifecycle === "disabled"
+                ? "此个人 Bot 已停用。"
+                : "正在读取你的个人 Bot 状态。";
     const waitForStatus = lifecycle === "preparing" || lifecycle === "deleting" || lifecycle === "unverified";
     const retry = waitForStatus || lifecycle === "failed";
-    return <View style={[styles.screen, { backgroundColor: colors.bg, paddingTop: insets.top }]}>
-      <View style={[styles.header, { backgroundColor: colors.bgHeader, borderBottomColor: colors.border }]}>
-        <Pressable accessibilityRole="button" accessibilityLabel="返回首页" onPress={back}
-          style={({ pressed }) => [styles.headerBtn, { backgroundColor: pressed ? colors.bgRow : "transparent" }]}>
-          <ChevronLeftIcon size={18} color={colors.text} />
-        </Pressable>
-        <BotAvatar avatar={avatar} name={title} size={38} />
-        <View style={styles.headerTitleBox}>
-          <Text accessibilityRole="header" numberOfLines={1} style={text(fonts.header, { color: colors.text, weight: "600" })}>{title}</Text>
-          <Hint>个人 Bot</Hint>
+    const stageRingStatus: SessionAvatarStatus = waitForStatus ? "connecting" : "failed";
+
+    return (
+      <View style={[styles.screen, { backgroundColor: colors.bg, paddingTop: insets.top }]}>
+        <View style={[styles.header, { backgroundColor: colors.bgHeader, borderBottomColor: colors.border }]}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="返回首页"
+            onPress={back}
+            style={({ pressed }) => [styles.headerBtn, { backgroundColor: pressed ? colors.bgRow : "transparent" }]}
+          >
+            <ChevronLeftIcon size={18} color={colors.text} />
+          </Pressable>
+          <BotAvatarWithRing avatar={avatar} name={title} status={stageRingStatus} size={36} />
+          <View style={styles.headerTitleBox}>
+            <Text accessibilityRole="header" numberOfLines={1} style={text(fonts.title, { color: colors.text, weight: "600" })}>
+              {title}
+            </Text>
+            <Text numberOfLines={1} style={text(fonts.micro, { color: colors.textSecondary })}>
+              {label} · 个人 Bot
+            </Text>
+          </View>
+          {canManagePersonal ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Bot 设置"
+              onPress={() => {
+                Keyboard.dismiss();
+                setDetailsOpen(true);
+              }}
+              style={({ pressed }) => [styles.headerBtn, { backgroundColor: pressed ? colors.bgRow : "transparent" }]}
+            >
+              <Text style={text(fonts.large, { color: colors.textSecondary, weight: "600" })}>⋯</Text>
+            </Pressable>
+          ) : null}
         </View>
-        {settingsButton}
+        <ScrollView
+          contentContainerStyle={{
+            flexGrow: 1,
+            justifyContent: "center",
+            alignItems: "center",
+            padding: metrics.space.xxl,
+            paddingBottom: insets.bottom + metrics.space.xxl,
+            gap: metrics.space.md,
+          }}
+        >
+          <BotAvatarWithRing avatar={avatar} name={title} status={stageRingStatus} size={82} />
+          {waitForStatus && !personal?.error ? <ActivityIndicator color={colors.textSecondary} /> : null}
+          <Text accessibilityRole="header" accessibilityLiveRegion="polite" style={text(fonts.large, { color: colors.text, weight: "700", textAlign: "center" })}>
+            {label}
+          </Text>
+          <Hint style={{ textAlign: "center" }}>{notice}</Hint>
+          {personal?.error ? (
+            <Text accessibilityLiveRegion="polite" style={text(fonts.small, { color: colors.danger, textAlign: "center" })}>
+              {personalBotError(personal.error)}
+            </Text>
+          ) : null}
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: metrics.space.sm, justifyContent: "center" }}>
+            {retry ? (
+              <ActionButton
+                label="刷新状态"
+                variant="primary"
+                disabled={personal?.refreshing}
+                onPress={() => void botStore.refreshPersonalDirectory()}
+              />
+            ) : null}
+            {!waitForStatus ? <ActionButton label="返回首页" onPress={back} /> : null}
+          </View>
+        </ScrollView>
+        {canManagePersonal && personalItem && ownerScope !== null ? (
+          <PersonalBotSettings
+            visible={detailsOpen}
+            item={personalItem}
+            scope={ownerScope}
+            store={botStore}
+            instructionsAvailable={false}
+            summarySubtitle={summaryParts}
+            workbenchToggle={workbenchToggle}
+            onDeleted={() => {
+              void prefsStore?.removeKey(currentBotKey);
+            }}
+            onClose={() => setDetailsOpen(false)}
+          />
+        ) : null}
       </View>
-      <ScrollView contentContainerStyle={{ flexGrow: 1, justifyContent: "center", padding: metrics.space.xl, paddingBottom: insets.bottom + metrics.space.xl }}>
-        <Card style={{ padding: metrics.space.xl, gap: metrics.space.md, alignItems: "flex-start" }}>
-          {waitForStatus && !personal?.error && <ActivityIndicator color={colors.textSecondary} />}
-          <Text accessibilityRole="header" accessibilityLiveRegion="polite" style={text(fonts.large, { color: colors.text, weight: "700" })}>{label}</Text>
-          <Hint>{notice}</Hint>
-          {personal?.error && <Text accessibilityLiveRegion="polite" style={text(fonts.small, { color: colors.danger })}>{personalBotError(personal.error)}</Text>}
-          {retry && <ActionButton label="刷新状态" disabled={personal?.refreshing} onPress={() => void botStore.refreshPersonalDirectory()} />}
-          {!waitForStatus && <ActionButton label="返回首页" onPress={back} />}
-        </Card>
-      </ScrollView>
-      {settings}
-    </View>;
+    );
   }
 
+  const subColor =
+    avatarMeta.tone === "danger"
+      ? colors.danger
+      : avatarMeta.tone === "warn"
+        ? colors.warn
+        : avatarMeta.tone === "online"
+          ? colors.online
+          : colors.textSecondary;
+
+  // Single-slot prioritized edge banner (strictly at most 1 banner visible at a time)
+  const edgeBanner = revoked ? (
+    <View style={[styles.banner, { backgroundColor: colors.dangerSoft, borderBottomColor: colors.border }]}>
+      <Text style={text(fonts.small, { color: colors.danger, flex: 1 })}>
+        {active?.lastError || "你对该 Bot 的访问权限已失效，本机离线缓存已自动清理。"}
+      </Text>
+      <ActionButton label="返回首页" size="sm" onPress={back} />
+    </View>
+  ) : hasUnknownTurn ? (
+    <View style={[styles.banner, { backgroundColor: colors.bgElevated, borderBottomColor: colors.border }]}>
+      <Text style={text(fonts.tiny, { color: colors.warn, flex: 1 })}>
+        {active?.inFlightRequest?.message || "上一轮发送结果未知，为防重复执行不会自动重发，请先核对历史。"}
+      </Text>
+      <ActionButton label="核对历史" size="sm" onPress={() => void botStore.reconcileUnknownTurn()} />
+    </View>
+  ) : offlineReadOnly ? (
+    <View style={[styles.banner, { backgroundColor: colors.bgRow, borderBottomColor: colors.border }]}>
+      <Text style={text(fonts.tiny, { color: colors.textSecondary, flex: 1 })}>
+        离线只读 · 外部链接已禁用
+        {active?.offlineSavedAt ? ` · 缓存于 ${new Date(active.offlineSavedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}` : ""}
+      </Text>
+      <ActionButton label="重连" size="sm" onPress={() => void botStore.reconnectActive()} />
+    </View>
+  ) : active?.lastError ? (
+    <View style={[styles.banner, { backgroundColor: colors.dangerSoft, borderBottomColor: colors.border }]}>
+      <Text style={text(fonts.tiny, { color: colors.danger, flex: 1 })}>{active.lastError}</Text>
+      <ActionButton label="重连" size="sm" onPress={() => void botStore.reconnectActive()} />
+    </View>
+  ) : null;
+
+  const deliverables = active?.deliverables ?? [];
+  const canShareLoaded = Boolean(
+    previewState.textPreview ||
+      (previewState.loaded &&
+        (previewState.loaded.mimeType.startsWith("text/") || previewState.loaded.mimeType === "application/json")),
+  );
+
   return (
-    <KeyboardAvoidingView
-      style={[styles.screen, { backgroundColor: colors.bg, paddingTop: insets.top }]}
-      behavior={Platform.OS === "ios" ? "padding" : undefined}
-    >
-      {/* Header */}
+    <View style={[styles.screen, { backgroundColor: colors.bg, paddingTop: insets.top }]}>
+      {/* Slim Header: Back + Ringed BotAvatar + Title/Status + ONLY 2 right buttons (Schedules + ⋯) */}
       <View style={[styles.header, { backgroundColor: colors.bgHeader, borderBottomColor: colors.border }]}>
         <Pressable
           accessibilityRole="button"
           accessibilityLabel="返回首页"
-          onPress={back}
+          onPress={() => {
+            speechSession.cancel();
+            Keyboard.dismiss();
+            back();
+          }}
           style={({ pressed }) => [styles.headerBtn, { backgroundColor: pressed ? colors.bgRow : "transparent" }]}
         >
           <ChevronLeftIcon size={18} color={colors.text} />
         </Pressable>
-        <BotAvatar avatar={avatar} name={title} size={38} />
+
+        <BotAvatarWithRing avatar={avatar} name={title} status={avatarMeta.ring} size={36} />
+
         <View style={styles.headerTitleBox}>
-          <Text accessibilityRole="header" numberOfLines={1} style={text(fonts.header, { color: colors.text, weight: "600" })}>
+          <Text accessibilityRole="header" numberOfLines={1} style={text(fonts.title, { color: colors.text, weight: "600" })}>
             {title}
           </Text>
           <View style={styles.headerMeta}>
-            <Text numberOfLines={1} style={text(fonts.micro, { color: colors.textSecondary, flexShrink: 1 })}>
-              {subtitle}
+            <Text numberOfLines={1} style={text(fonts.micro, { color: subColor, weight: "600" })}>
+              {avatarMeta.label}
             </Text>
-            <Badge label={badge.label} tone={badge.tone} />
+            {currentModelLabel && modelOptions.length <= 1 ? (
+              <Text numberOfLines={1} style={text(fonts.micro, { color: colors.textTertiary, flexShrink: 1 })}>
+                · {currentModelLabel}
+              </Text>
+            ) : personalItem ? (
+              <Text numberOfLines={1} style={text(fonts.micro, { color: colors.textTertiary })}>
+                · 个人 Bot
+              </Text>
+            ) : null}
           </View>
         </View>
-        {supportsSchedules && !revoked && (
+
+        {supportsSchedules && !revoked ? (
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel="定时任务"
+            accessibilityLabel={activeScheduleCount > 0 ? `定时例程，${activeScheduleCount} 条启用中` : "定时例程"}
             onPress={() => {
               Keyboard.dismiss();
               setSchedulesOpen(true);
@@ -568,367 +755,318 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
             }}
             style={({ pressed }) => [styles.headerBtn, { backgroundColor: pressed ? colors.bgRow : "transparent" }]}
           >
-            <ClockIcon size={17} color={colors.text} />
+            <ClockIcon size={18} color={colors.text} />
+            {activeScheduleCount > 0 ? (
+              <View style={[styles.schedDot, { backgroundColor: colors.online }]} />
+            ) : null}
           </Pressable>
-        )}
+        ) : null}
+
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel="刷新或重连 Bot"
-          disabled={active?.connectionState === "connecting" || active?.connectionState === "reconnecting"}
-          onPress={() => void botStore.reconnectActive()}
-          style={({ pressed }) => [
-            styles.headerBtn,
-            {
-              backgroundColor: pressed ? colors.bgRow : "transparent",
-              opacity: active?.connectionState === "connecting" || active?.connectionState === "reconnecting" ? 0.45 : 1,
-            },
-          ]}
+          accessibilityLabel="Bot 设置与详情"
+          onPress={() => {
+            Keyboard.dismiss();
+            setDetailsOpen(true);
+          }}
+          style={({ pressed }) => [styles.headerBtn, { backgroundColor: pressed ? colors.bgRow : "transparent" }]}
         >
-          <RefreshIcon size={17} color={colors.text} />
+          <Text style={text(fonts.large, { color: colors.textSecondary, weight: "600" })}>⋯</Text>
         </Pressable>
-        {settingsButton}
       </View>
 
-      {/* Status banners */}
-      {revoked && (
-        <View style={[styles.banner, { backgroundColor: colors.dangerSoft, borderBottomColor: colors.border }]}>
-          <Text style={text(fonts.small, { color: colors.danger, flex: 1 })}>
-            {active?.lastError || "你对该 Bot 的访问权限已失效，本机离线缓存已清理。"}
-          </Text>
-          <ActionButton label="返回首页" size="sm" onPress={back} />
-        </View>
-      )}
+      {edgeBanner}
 
-      {!revoked && offlineReadOnly && (
-        <View style={[styles.banner, { backgroundColor: colors.bgRow, borderBottomColor: colors.border }]}>
-          <Text style={text(fonts.tiny, { color: colors.textSecondary, flex: 1 })}>
-            离线只读模式 · 仅展示本机加密缓存，外部链接已禁用
-            {active?.offlineSavedAt ? ` · 缓存于 ${new Date(active.offlineSavedAt).toLocaleString()}` : ""}
-          </Text>
-          <ActionButton label="重连" size="sm" onPress={() => void botStore.reconnectActive()} />
-        </View>
-      )}
-
-      {hasUnknownTurn && (
-        <View style={[styles.banner, { backgroundColor: colors.bgElevated, borderBottomColor: colors.border }]}>
-          <Text style={text(fonts.tiny, { color: colors.warn, flex: 1 })}>
-            {active?.inFlightRequest?.message || "上一轮发送结果未知，不会自动重发，请先核对历史。"}
-          </Text>
-          <ActionButton label="核对历史" size="sm" onPress={() => void botStore.reconcileUnknownTurn()} />
-        </View>
-      )}
-
-      {!revoked && !offlineReadOnly && active?.lastError && !hasUnknownTurn && (
-        <View style={[styles.banner, { backgroundColor: colors.dangerSoft, borderBottomColor: colors.border }]}>
-          <Text style={text(fonts.tiny, { color: colors.danger, flex: 1 })}>{active.lastError}</Text>
-        </View>
-      )}
-
-      {/* Transcript */}
-      <ScrollView
-        ref={scrollRef}
-        style={styles.transcript}
-        contentContainerStyle={styles.transcriptContent}
-        keyboardShouldPersistTaps="handled"
-        onContentSizeChange={() => {
-          if (isStreaming) scrollRef.current?.scrollToEnd({ animated: false });
-        }}
-      >
-        {active?.hasMoreHistory && (
-          <ActionButton
-            label={active.loadingHistory ? "正在加载历史…" : "加载更早消息"}
-            size="sm"
-            disabled={active.loadingHistory}
-            onPress={() => void botStore.loadMoreHistory()}
-            style={{ alignSelf: "center" }}
-          />
-        )}
-
-        {personalItem && isConnected && active?.historyLoaded && active.messages.length === 0 && !active.hasMoreHistory && !active.streaming && (
-          <ChatMessageRow item={{ id: "personal-bot-welcome", seq: 0, kind: "assistant", time: 0,
-            text: "你好！我是你的个人 Bot。你可以问我问题、和我一起整理想法，或告诉我你想完成的事。" }}
-            assistantIdentity={identity} linksEnabled={false} />
-        )}
-        {!personalItem && active && active.messages.length === 0 && !active.streaming && (
-          <View style={styles.emptyState}>
-            {active.connectionState === "connecting" ? (
-              <>
-                <ActivityIndicator color={colors.textSecondary} />
-                <Hint>正在建立端到端鉴权会话…</Hint>
-              </>
-            ) : (
-              <>
-                <Text style={text(fonts.title, { color: colors.text, weight: "600", textAlign: "center" })}>
-                  {title}
-                </Text>
-                {active.description ? (
-                  <Text style={text(fonts.small, { color: colors.textSecondary, textAlign: "center" })}>
-                    {active.description}
-                  </Text>
-                ) : null}
-                <Hint style={{ textAlign: "center" }}>
-                  {offlineReadOnly
-                    ? "当前暂无本机缓存对话，连上节点后即可开始对话。"
-                    : "发送一条消息开始对话。"}
-                </Hint>
-              </>
-            )}
-          </View>
-        )}
-
-        {active?.messages.map((msg, index) => (
-          <View key={msg.messageId} style={{ gap: metrics.space.xs }}>
-            <ChatMessageRow
-              item={{
-                id: msg.messageId,
-                seq: index + 1,
-                kind: msg.role,
-                text: msg.text,
-                time: msg.createdAt,
-                ...(msg.truncated ? { truncated: true } : {}),
-              }}
-              linksEnabled={!offlineReadOnly}
-              assistantIdentity={identity}
-              onCopyText={pluginClipboard ? handleCopyText : undefined}
+      <KeyboardViewport>
+        <ScrollView
+          ref={scrollRef}
+          style={styles.transcript}
+          contentContainerStyle={styles.transcriptContent}
+          keyboardShouldPersistTaps="handled"
+          onContentSizeChange={() => {
+            if (isStreaming) scrollRef.current?.scrollToEnd({ animated: false });
+          }}
+        >
+          {active?.hasMoreHistory ? (
+            <ActionButton
+              label={active.loadingHistory ? "正在加载历史…" : "加载更早消息"}
+              size="sm"
+              disabled={active.loadingHistory}
+              onPress={() => void botStore.loadMoreHistory()}
+              style={{ alignSelf: "center" }}
             />
-            {msg.deliverables && msg.deliverables.length > 0 && (
-              <View style={styles.deliverableStrip}>
-                {msg.deliverables.map(deliv => (
+          ) : null}
+
+          {active && active.messages.length === 0 && !active.streaming ? (
+            <View style={styles.emptyState}>
+              {active.connectionState === "connecting" ? (
+                <>
+                  <ActivityIndicator color={colors.textSecondary} />
+                  <Hint>{`正在连接 ${title}…`}</Hint>
+                </>
+              ) : (
+                <>
+                  <BotAvatar avatar={avatar} name={title} size={64} />
+                  <Text style={text(fonts.title, { color: colors.text, weight: "600", textAlign: "center" })}>
+                    {title}
+                  </Text>
+                  {active.description ? (
+                    <Text style={text(fonts.small, { color: colors.textSecondary, textAlign: "center" })}>
+                      {active.description}
+                    </Text>
+                  ) : null}
+                  <Hint style={{ textAlign: "center" }}>
+                    {offlineReadOnly ? "当前暂无本机缓存对话，连上节点后即可开始对话。" : "发送一条消息开始对话。"}
+                  </Hint>
+                </>
+              )}
+            </View>
+          ) : null}
+
+          {active?.messages.map((msg, index) => (
+            <View key={msg.messageId} style={{ gap: metrics.space.xs }}>
+              <ChatMessageRow
+                item={{
+                  id: msg.messageId,
+                  seq: index + 1,
+                  kind: msg.role,
+                  text: msg.text,
+                  time: msg.createdAt,
+                  ...(msg.truncated ? { truncated: true } : {}),
+                }}
+                assistantIdentity={identity}
+                linksEnabled={!offlineReadOnly}
+                onCopyText={pluginClipboard ? handleCopyText : undefined}
+              />
+              {msg.deliverables && msg.deliverables.length > 0 ? (
+                <View style={styles.deliverableList}>
+                  {msg.deliverables.map(deliv => (
+                    <Pressable
+                      key={deliv.deliverableId}
+                      accessibilityRole="button"
+                      accessibilityLabel={`预览交付物 ${deliv.fileName}`}
+                      disabled={offlineReadOnly || !isConnected}
+                      onPress={() => void handleOpenDeliverable(deliv)}
+                      style={({ pressed }) => [
+                        styles.deliverableCard,
+                        {
+                          borderColor: colors.border,
+                          backgroundColor: pressed ? colors.bgRow : colors.bgElevated,
+                          opacity: offlineReadOnly || !isConnected ? 0.55 : 1,
+                        },
+                      ]}
+                    >
+                      <FileTypeBadge name={deliv.fileName} size={38} />
+                      <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                        <Text numberOfLines={1} style={text(fonts.small, { color: colors.text, weight: "600" })}>
+                          {deliv.fileName}
+                        </Text>
+                        <Text numberOfLines={1} style={text(fonts.micro, { color: colors.textTertiary })}>
+                          {`${formatByteSize(deliv.bytes)} · ${offlineReadOnly ? "离线暂不可预览" : "点击预览或保存"}`}
+                        </Text>
+                      </View>
+                      <ChevronRightIcon size={13} color={colors.textTertiary} />
+                    </Pressable>
+                  ))}
+                </View>
+              ) : null}
+            </View>
+          ))}
+
+          {/* Unified Streaming Bubble (exact same BotAvatar + name header as ChatMessageRow!) */}
+          {active?.streaming ? (
+            <View style={{ alignSelf: "flex-start", width: "94%", gap: metrics.space.xs }}>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm }}>
+                {identity.avatar}
+                <Text style={text(fonts.small, { color: colors.textSecondary, weight: "600", flexShrink: 1 })}>
+                  {identity.name}
+                </Text>
+              </View>
+              <View style={[styles.streamingBox, { borderColor: colors.borderStrong, backgroundColor: colors.bg }]}>
+                {active.streaming.tools.length > 0 ? (
+                  <View style={styles.toolList}>
+                    {active.streaming.tools.map(tool => {
+                      const view = humanizeBotTool(tool);
+                      const isDone = tool.phase === "completed";
+                      const isErr = tool.phase === "failed";
+                      const tileTone = view.blocked ? "amber" : isErr ? "red" : isDone ? "green" : "blue";
+                      const iconColor = view.blocked
+                        ? colors.warn
+                        : isErr
+                          ? colors.danger
+                          : isDone
+                            ? colors.online
+                            : colors.text;
+                      return (
+                        <View
+                          key={tool.toolCallId}
+                          style={[
+                            styles.toolRow,
+                            {
+                              backgroundColor: colors.bgRow,
+                              borderColor: view.blocked ? colors.warn : colors.hairline,
+                            },
+                          ]}
+                        >
+                          <CardIconTile size={26} tone={tileTone}>
+                            {view.blocked ? (
+                              <AlertCircleIcon size={13} color={colors.warn} />
+                            ) : (
+                              <BotToolGlyph kind={view.kind} color={iconColor} />
+                            )}
+                          </CardIconTile>
+                          <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
+                            <Text numberOfLines={1} style={text(fonts.tiny, { color: colors.text, weight: "600" })}>
+                              {view.label}
+                            </Text>
+                            {view.detail ? (
+                              <Text numberOfLines={1} style={text(fonts.micro, { color: colors.textSecondary })}>
+                                {view.detail}
+                              </Text>
+                            ) : null}
+                          </View>
+                        </View>
+                      );
+                    })}
+                  </View>
+                ) : null}
+
+                {active.streaming.reasoning.trim().length > 0 ? (
                   <Pressable
-                    key={deliv.deliverableId}
                     accessibilityRole="button"
-                    accessibilityLabel={`预览交付物 ${deliv.fileName}`}
-                    disabled={offlineReadOnly || !isConnected}
-                    onPress={() => void handleOpenDeliverable(deliv)}
+                    accessibilityLabel="查看思考过程"
+                    onPress={() => setReasoningSheet(active.streaming?.reasoning ?? null)}
                     style={({ pressed }) => [
-                      styles.deliverableChip,
-                      {
-                        borderColor: colors.border,
-                        backgroundColor: pressed ? colors.bgPill : colors.bgRow,
-                        opacity: offlineReadOnly || !isConnected ? 0.55 : 1,
-                      },
+                      styles.reasoningBtn,
+                      { backgroundColor: colors.bgElevated, borderColor: colors.border, opacity: pressed ? 0.75 : 1 },
                     ]}
                   >
-                    <FileIcon size={14} color={colors.textSecondary} />
-                    <Text numberOfLines={1} style={text(fonts.tiny, { color: colors.text, flexShrink: 1 })}>
-                      {deliv.fileName}
+                    <ThinkIcon size={15} color={colors.textSecondary} />
+                    <Text style={text(fonts.small, { color: colors.textSecondary, weight: "500", flex: 1 })}>
+                      深度思考 · 点击查看
                     </Text>
-                    <Text style={text(fonts.micro, { color: colors.textTertiary })}>
-                      {formatByteSize(deliv.bytes)}
-                    </Text>
+                    <ChevronRightIcon size={11} color={colors.textTertiary} />
                   </Pressable>
-                ))}
-              </View>
-            )}
-          </View>
-        ))}
+                ) : null}
 
-        {/* Active streaming assistant bubble + tool progress */}
-        {active?.streaming && (
-          <View style={[styles.streamingBox, { borderColor: colors.borderStrong, backgroundColor: colors.bg }]}>
-            <View style={styles.streamingTopRow}>
-              <View style={styles.streamingLabelRow}>
-                <BotAvatar avatar={avatar} name={title} size={25} />
-                <Text style={text(fonts.small, { color: colors.textSecondary, weight: "600", flexShrink: 1 })}>
-                  {title} 正在回复…
-                </Text>
+                {active.streaming.text.trim().length > 0 ? (
+                  <MarkdownBlock source={active.streaming.text} linksEnabled={!offlineReadOnly} onCopyCode={handleCopyText} />
+                ) : (
+                  <Text style={text(fonts.body, { color: colors.textSecondary })}>正在组织回答…</Text>
+                )}
+
+                <PulseView active minOpacity={0.2} duration={650} style={{ alignSelf: "flex-start" }}>
+                  <Text importantForAccessibility="no" style={text(fonts.small, { color: colors.warn })}>
+                    ▍
+                  </Text>
+                </PulseView>
               </View>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="停止生成"
-                onPress={() => void botStore.cancelActiveTurn("user_cancelled")}
-                style={({ pressed }) => [
-                  styles.stopBtn,
-                  { borderColor: colors.border, backgroundColor: pressed ? colors.bgRow : colors.bgPillIdle },
-                ]}
-              >
-                <StopIcon size={11} color={colors.danger} />
-                <Text style={text(fonts.tiny, { color: colors.danger, weight: "600" })}>停止</Text>
-              </Pressable>
             </View>
+          ) : null}
 
-            {active.streaming.tools.length > 0 && (
-              <View style={styles.toolList}>
-                {active.streaming.tools.map(tool => (
+          {/* Reconnecting afterSeq resume feedback */}
+          {isReconnecting ? (
+            <View style={[styles.resumeNotice, { backgroundColor: colors.bgElevated, borderColor: colors.borderStrong }]}>
+              <ActivityIndicator size="small" color={colors.textSecondary} />
+              <Text style={text(fonts.tiny, { color: colors.textSecondary, flex: 1 })}>
+                网络波动，正在按序号续接回复…
+              </Text>
+            </View>
+          ) : null}
+
+          {/* Dedicated 6-tuple BotConfirmationCards (D4) */}
+          {active?.pendingConfirmations.map(entry => (
+            <BotConfirmationCard
+              key={entry.confirmation.confirmId}
+              confirmation={entry.confirmation}
+              answerable={isConnected && !offlineReadOnly && !revoked}
+              busy={entry.submitting}
+              error={entry.error}
+              onRespond={decision => {
+                void botStore.respondConfirmation(entry.confirmation.confirmId, decision);
+              }}
+            />
+          ))}
+        </ScrollView>
+
+        {/* Composer: in-place 44dp red Stop button during streaming; single-row capsule when <=1 model; ZERO DSH shield */}
+        <CodexComposer
+          value={draft}
+          onChange={updateDraft}
+          onSend={() => void handleSend()}
+          onStop={isStreaming ? () => void botStore.cancelActiveTurn("user_cancelled") : undefined}
+          stopLabel="停止生成"
+          onAttachments={
+            supportsAttachments
+              ? () => {
+                  Keyboard.dismiss();
+                  setAttachmentSheetOpen(true);
+                }
+              : undefined
+          }
+          modelControl={
+            modelOptions.length > 1 && !offlineReadOnly && !revoked
+              ? {
+                  label: active?.selectedModel || modelOptions[0]?.label || "默认模型",
+                  onPress: () => {
+                    Keyboard.dismiss();
+                    setModelPickerOpen(true);
+                  },
+                }
+              : undefined
+          }
+          onVoice={!composerDisabled && speechState.availability !== "unavailable" ? handleToggleVoice : undefined}
+          voiceBusy={
+            speechState.phase === "listening" ||
+            speechState.phase === "starting" ||
+            speechState.phase === "transcribing"
+          }
+          voiceDisabled={composerDisabled}
+          voiceLabel={speechState.phase === "listening" ? "停止语音输入" : "语音输入"}
+          inputLabel={`发送给 ${title} 的消息`}
+          sendLabel="发送消息"
+          placeholder={
+            revoked
+              ? "访问权限已收回"
+              : offlineReadOnly
+                ? "离线只读模式，暂不可发送消息"
+                : hasUnknownTurn
+                  ? "请先核对上一轮结果"
+                  : isStreaming
+                    ? "正在回复，点右侧红色按钮可停止…"
+                    : `给 ${title} 发消息…`
+          }
+          disabled={composerDisabled}
+          canSend={canSend}
+          sending={isSending || uploadingAttachment}
+          bottomInset={Math.max(insets.bottom, metrics.space.sm)}
+          accessory={
+            attachments.length > 0 ? (
+              <View style={styles.attachmentAccessory}>
+                {attachments.map(att => (
                   <View
-                    key={tool.toolCallId}
-                    style={[styles.toolRow, { backgroundColor: colors.bgRow, borderColor: colors.hairline }]}
+                    key={att.attachmentId}
+                    style={[styles.attachmentPill, { backgroundColor: colors.bgRow, borderColor: colors.border }]}
                   >
-                    <DotIcon
-                      size={6}
-                      color={
-                        tool.phase === "completed"
-                          ? colors.online
-                          : tool.phase === "failed"
-                            ? colors.danger
-                            : colors.warn
-                      }
-                    />
-                    <Text numberOfLines={1} style={text(fonts.tiny, { color: colors.text, weight: "600" })}>
-                      {tool.toolName}
+                    <FileIcon size={13} color={colors.textSecondary} />
+                    <Text numberOfLines={1} style={text(fonts.tiny, { color: colors.text, maxWidth: 150 })}>
+                      {att.fileName}
                     </Text>
-                    <Text numberOfLines={1} style={text(fonts.micro, { color: colors.textSecondary, flex: 1 })}>
-                      {tool.summary || toolPhaseLabel(tool.phase)}
-                    </Text>
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={`移除附件 ${att.fileName}`}
+                      onPress={() => setAttachments(prev => prev.filter(item => item.attachmentId !== att.attachmentId))}
+                      hitSlop={10}
+                    >
+                      <CloseIcon size={12} color={colors.textSecondary} />
+                    </Pressable>
                   </View>
                 ))}
               </View>
-            )}
-
-            {active.streaming.reasoning.trim().length > 0 && (
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="查看思考过程"
-                onPress={() => setReasoningSheet(active.streaming?.reasoning ?? null)}
-                style={({ pressed }) => [
-                  styles.reasoningBtn,
-                  { backgroundColor: colors.bgElevated, borderColor: colors.border, opacity: pressed ? 0.75 : 1 },
-                ]}
-              >
-                <ThinkIcon size={14} color={colors.textSecondary} />
-                <Text style={text(fonts.tiny, { color: colors.textSecondary, weight: "500" })}>
-                  查看深度思考内容
-                </Text>
-              </Pressable>
-            )}
-
-            {active.streaming.text.trim().length > 0 ? (
-              <MarkdownBlock source={active.streaming.text} linksEnabled={!offlineReadOnly} onCopyCode={handleCopyText} />
-            ) : (
-              <Text style={text(fonts.body, { color: colors.textSecondary })}>正在组织回答…</Text>
-            )}
-          </View>
-        )}
-
-        {/* Session deliverables drawer / quick strip */}
-        {active && active.deliverables.length > 0 && !offlineReadOnly && (
-          <Card style={{ gap: metrics.space.xs }}>
-            <Text style={text(fonts.tiny, { color: colors.textSecondary, weight: "600" })}>本会话交付物</Text>
-            <View style={styles.deliverableStrip}>
-              {active.deliverables.map(deliv => (
-                <Pressable
-                  key={deliv.deliverableId}
-                  accessibilityRole="button"
-                  accessibilityLabel={`查看交付物 ${deliv.fileName}`}
-                  disabled={!isConnected}
-                  onPress={() => void handleOpenDeliverable(deliv)}
-                  style={({ pressed }) => [
-                    styles.deliverableChip,
-                    { borderColor: colors.border, backgroundColor: pressed ? colors.bgPill : colors.bgRow },
-                  ]}
-                >
-                  <FileIcon size={14} color={colors.textSecondary} />
-                  <Text numberOfLines={1} style={text(fonts.tiny, { color: colors.text, flexShrink: 1 })}>
-                    {deliv.fileName}
-                  </Text>
-                    <Text style={text(fonts.micro, { color: colors.textTertiary })}>
-                      {formatByteSize(deliv.bytes)}
-                    </Text>
-                  </Pressable>
-                ))}
-              </View>
-            </Card>
-          )}
-
-        {/* Pending confirmations */}
-        {active?.pendingConfirmations.map(entry => {
-          const id = entry.confirmation.confirmId;
-          const confirming = confirmingIds[id] === true;
-          return (
-            <View key={id} style={{ gap: metrics.space.xs }}>
-              <ApprovalRequestCard
-                toolName={entry.confirmation.title || entry.confirmation.toolName}
-                displayReason={entry.confirmation.summary}
-                reason={entry.confirmation.toolName !== entry.confirmation.title ? entry.confirmation.toolName : undefined}
-                commandText={formatArgsPreview(entry.confirmation.argsPreview)}
-                answerable={isConnected && !offlineReadOnly && !revoked}
-                busy={entry.submitting}
-                confirming={confirming}
-                riskLevel="high"
-                canRejectWithReason
-                onConfirmChange={next => setConfirmingIds(prev => ({ ...prev, [id]: next }))}
-                onRespond={value => {
-                  setConfirmingIds(prev => ({ ...prev, [id]: false }));
-                  void botStore.respondConfirmation(id, value === "allowed-once" ? { approved: true } : { approved: false });
-                }}
-                onRejectWithReason={reason => {
-                  setConfirmingIds(prev => ({ ...prev, [id]: false }));
-                  void botStore.respondConfirmation(id, { approved: false, reason });
-                }}
-              />
-              {entry.error ? (
-                <Text style={text(fonts.tiny, { color: colors.danger, paddingHorizontal: metrics.space.xs })}>
-                  {entry.error}
-                </Text>
-              ) : null}
-            </View>
-          );
-        })}
-      </ScrollView>
-
-      {/* Composer (strictly NO permissionControl / no DSH shield) */}
-      <CodexComposer
-        value={draft}
-        onChange={updateDraft}
-        onSend={() => void handleSend()}
-        onAttachments={supportsAttachments ? () => { Keyboard.dismiss(); setAttachmentSheetOpen(true); } : undefined}
-        modelControl={
-          modelOptions.length > 0 && !offlineReadOnly && !revoked
-            ? {
-                label: active?.selectedModel || modelOptions[0]?.label || "默认模型",
-                onPress: () => { Keyboard.dismiss(); setModelPickerOpen(true); },
-              }
-            : undefined
-        }
-        onVoice={
-          !composerDisabled && speechState.availability !== "unavailable"
-            ? handleToggleVoice
-            : undefined
-        }
-        voiceBusy={speechState.phase === "listening" || speechState.phase === "starting" || speechState.phase === "transcribing"}
-        voiceDisabled={composerDisabled}
-        voiceLabel={speechState.phase === "listening" ? "停止语音输入" : "语音输入"}
-        inputLabel={`发送给 ${title} 的消息`}
-        sendLabel="发送消息"
-        placeholder={
-          revoked
-            ? "访问权限已撤销"
-            : offlineReadOnly
-              ? "离线只读模式，暂不可发送消息"
-              : hasUnknownTurn
-                ? "请先核对上一轮结果"
-                : `给 ${title} 发消息…`
-        }
-        disabled={composerDisabled}
-        canSend={canSend}
-        sending={isSending || uploadingAttachment}
-        bottomInset={Math.max(insets.bottom, metrics.space.sm)}
-        accessory={
-          attachments.length > 0 ? (
-            <View style={styles.attachmentAccessory}>
-              {attachments.map(att => (
-                <View
-                  key={att.attachmentId}
-                  style={[styles.attachmentPill, { backgroundColor: colors.bgRow, borderColor: colors.border }]}
-                >
-                  <FileIcon size={13} color={colors.textSecondary} />
-                  <Text numberOfLines={1} style={text(fonts.tiny, { color: colors.text, maxWidth: 150 })}>
-                    {att.fileName}
-                  </Text>
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel={`移除附件 ${att.fileName}`}
-                    onPress={() => setAttachments(prev => prev.filter(item => item.attachmentId !== att.attachmentId))}
-                    hitSlop={8}
-                  >
-                    <CloseIcon size={12} color={colors.textSecondary} />
-                  </Pressable>
-                </View>
-              ))}
-            </View>
-          ) : undefined
-        }
-      />
+            ) : undefined
+          }
+        />
+      </KeyboardViewport>
 
       {/* Attachment source sheet */}
       <CodexSheet
@@ -956,12 +1094,11 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
         visible={modelPickerOpen}
         onClose={() => setModelPickerOpen(false)}
         bottomInset={insets.bottom}
+        title="切换助手模型"
+        emptyText="当前 Bot 没有可选模型"
+        hideProvider
         models={modelOptions}
-        current={
-          active?.selectedModel
-            ? { provider: "Bot 白名单", model: active.selectedModel }
-            : undefined
-        }
+        current={active?.selectedModel ? { provider: "Bot 白名单", model: active.selectedModel } : undefined}
         saving={active?.savingModel === true}
         applyLabel="切换 Bot 模型"
         onApply={selection => {
@@ -976,157 +1113,179 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
         }}
       />
 
-      {/* Personal Schedules Sheet */}
-      <CodexSheet
+      {/* Personal Routine Schedules Sheet (D5) */}
+      <BotSchedulesSheet
         visible={schedulesOpen}
-        title="Bot 定时任务"
         bottomInset={insets.bottom}
-        avoidKeyboard
-        onClose={() => {
-          setSchedulesOpen(false);
-          setCreatingSchedule(false);
+        schedules={active?.schedules ?? []}
+        loading={active?.schedulesLoading === true}
+        error={active?.schedulesError ?? null}
+        canMutate={isConnected && !offlineReadOnly && !revoked}
+        onClose={() => setSchedulesOpen(false)}
+        onRefresh={() => void botStore.refreshSchedules()}
+        onCreate={async args => {
+          await botStore.createSchedule(args);
         }}
-      >
-        <View style={{ paddingHorizontal: metrics.space.xl, gap: metrics.space.md }}>
-          {active?.schedulesError && (
-            <Text style={text(fonts.small, { color: colors.danger })}>{active.schedulesError}</Text>
-          )}
-          {active?.schedulesLoading && (
-            <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm }}>
-              <ActivityIndicator size="small" color={colors.textSecondary} />
-              <Hint>正在读取定时任务…</Hint>
-            </View>
-          )}
-          {!creatingSchedule && (
-            <>
-              <View style={{ flexDirection: "row", gap: metrics.space.sm }}>
-                <ActionButton
-                  label="新建定时任务"
-                  variant="primary"
-                  size="sm"
-                  disabled={!isConnected || offlineReadOnly}
-                  onPress={() => setCreatingSchedule(true)}
-                />
-                <ActionButton
-                  label="刷新"
-                  size="sm"
-                  disabled={!isConnected || active?.schedulesLoading === true}
-                  onPress={() => void botStore.refreshSchedules()}
-                />
-              </View>
-              {(active?.schedules.length ?? 0) === 0 ? (
-                <Hint>当前 Bot 还没有个人定时任务。</Hint>
-              ) : (
-                <ScrollView nestedScrollEnabled style={{ maxHeight: 300 }} contentContainerStyle={{ gap: metrics.space.sm }}>
-                  {active?.schedules.map(item => (
-                    <Card key={item.scheduleId} style={{ gap: metrics.space.xs }}>
-                      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: metrics.space.sm }}>
-                        <Text numberOfLines={1} style={text(fonts.body, { color: colors.text, weight: "600", flex: 1 })}>
-                          {item.name || "未命名定时任务"}
-                        </Text>
-                        <Badge
-                          label={item.status === "active" ? "运行中" : item.status === "paused" ? "已暂停" : item.status}
-                          tone={item.status === "active" ? "online" : "muted"}
-                        />
-                      </View>
-                      <Text numberOfLines={2} style={text(fonts.small, { color: colors.textSecondary })}>
-                        {item.prompt}
-                      </Text>
-                      <Text style={text(fonts.micro, { color: colors.textTertiary })}>
-                        {formatScheduleTiming(item)}
-                      </Text>
-                      {isConnected && !offlineReadOnly && (
-                        <View style={{ flexDirection: "row", gap: metrics.space.sm, paddingTop: metrics.space.xs }}>
-                          {item.status === "active" ? (
-                            <ActionButton
-                              label="暂停"
-                              size="sm"
-                              onPress={() => void botStore.pauseSchedule(item.scheduleId).catch(err => showToast(err instanceof Error ? err.message : "暂停失败", "error"))}
-                            />
-                          ) : item.status === "paused" ? (
-                            <ActionButton
-                              label="恢复"
-                              size="sm"
-                              onPress={() => void botStore.resumeSchedule(item.scheduleId).catch(err => showToast(err instanceof Error ? err.message : "恢复失败", "error"))}
-                            />
-                          ) : null}
-                          <ActionButton
-                            label="删除"
-                            size="sm"
-                            variant="danger"
-                            onPress={() => void botStore.deleteSchedule(item.scheduleId).catch(err => showToast(err instanceof Error ? err.message : "删除失败", "error"))}
-                          />
-                        </View>
-                      )}
-                    </Card>
-                  ))}
-                </ScrollView>
-              )}
-            </>
-          )}
+        onPause={scheduleId => botStore.pauseSchedule(scheduleId)}
+        onResume={async scheduleId => {
+          await botStore.resumeSchedule(scheduleId);
+        }}
+        onDelete={scheduleId => botStore.deleteSchedule(scheduleId)}
+        onToast={showToast}
+      />
 
-          {creatingSchedule && (
-            <View style={{ gap: metrics.space.sm }}>
-              <TextInput
-                accessibilityLabel="定时任务名称"
-                placeholder="任务名称（可选）"
-                placeholderTextColor={colors.textTertiary}
-                value={scheduleName}
-                onChangeText={setScheduleName}
-                style={[styles.inputField, { color: colors.text, borderColor: colors.border, backgroundColor: colors.bgRow, fontSize: fonts.body }]}
-              />
-              <TextInput
-                accessibilityLabel="定时任务提示词"
-                placeholder="到期时自动向 Bot 发送的指令…"
-                placeholderTextColor={colors.textTertiary}
-                value={schedulePrompt}
-                onChangeText={setSchedulePrompt}
-                multiline
-                style={[styles.inputField, { color: colors.text, borderColor: colors.border, backgroundColor: colors.bgRow, fontSize: fonts.body, minHeight: 72, textAlignVertical: "top" }]}
-              />
-              <View style={{ flexDirection: "row", gap: metrics.space.xs }}>
-                <Pill tone={scheduleMode === "cron" ? "active" : "idle"} onPress={() => setScheduleMode("cron")}>
-                  <Text style={text(fonts.tiny, { color: colors.text })}>Cron 周期</Text>
-                </Pill>
-                <Pill tone={scheduleMode === "once" ? "active" : "idle"} onPress={() => setScheduleMode("once")}>
-                  <Text style={text(fonts.tiny, { color: colors.text })}>单次延后</Text>
-                </Pill>
+      {/* Unified Settings & Details Sheet (Personal Bot vs Managed Bot) */}
+      {canManagePersonal && personalItem && ownerScope !== null ? (
+        <PersonalBotSettings
+          visible={detailsOpen}
+          item={personalItem}
+          scope={ownerScope}
+          store={botStore}
+          instructionsAvailable={isConnected && caps.includes(BOT_CAP_PERSONAL_SETTINGS)}
+          summarySubtitle={summaryParts}
+          onReconnect={
+            !revoked && active?.connectionState !== "connecting" && active?.connectionState !== "reconnecting"
+              ? () => void botStore.reconnectActive()
+              : undefined
+          }
+          workbenchToggle={workbenchToggle}
+          deliverablesOption={
+            deliverables.length > 0 && !offlineReadOnly
+              ? {
+                  count: deliverables.length,
+                  latestName: deliverables[0]?.fileName,
+                  onPress: () => setDeliverablesSheetOpen(true),
+                }
+              : undefined
+          }
+          onDeleted={() => {
+            void prefsStore?.removeKey(currentBotKey);
+          }}
+          onClose={() => setDetailsOpen(false)}
+        />
+      ) : (
+        <CodexSheet
+          visible={detailsOpen}
+          title="Bot 详情"
+          bottomInset={insets.bottom}
+          onClose={() => setDetailsOpen(false)}
+        >
+          <View style={{ paddingHorizontal: metrics.space.xl, gap: metrics.space.md }}>
+            <Card style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.md }}>
+              <BotAvatar avatar={avatar} name={title} size={46} />
+              <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                <Text numberOfLines={1} style={text(fonts.body, { color: colors.text, weight: "700" })}>
+                  {title}
+                </Text>
+                <Text numberOfLines={1} style={text(fonts.micro, { color: colors.textSecondary })}>
+                  {summaryParts}
+                </Text>
               </View>
-              {scheduleMode === "cron" ? (
-                <TextInput
-                  accessibilityLabel="Cron 表达式"
-                  placeholder="例如：0 9 * * *（每天上午 9 点）"
-                  placeholderTextColor={colors.textTertiary}
-                  autoCapitalize="none"
-                  autoCorrect={false}
-                  value={scheduleCron}
-                  onChangeText={setScheduleCron}
-                  style={[styles.inputField, { color: colors.text, borderColor: colors.border, backgroundColor: colors.bgRow, fontSize: fonts.small }]}
-                />
-              ) : (
-                <TextInput
-                  accessibilityLabel="延后分钟数"
-                  placeholder="多少分钟后执行（例如 30）"
-                  placeholderTextColor={colors.textTertiary}
-                  keyboardType="number-pad"
-                  value={scheduleMinutesFromNow}
-                  onChangeText={setScheduleMinutesFromNow}
-                  style={[styles.inputField, { color: colors.text, borderColor: colors.border, backgroundColor: colors.bgRow, fontSize: fonts.small }]}
-                />
-              )}
-              <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: metrics.space.sm }}>
-                <ActionButton label="取消" size="sm" disabled={scheduleSubmitting} onPress={() => setCreatingSchedule(false)} />
+              {!revoked ? (
                 <ActionButton
-                  label={scheduleSubmitting ? "正在保存…" : "保存任务"}
-                  variant="primary"
+                  label="重连"
                   size="sm"
-                  disabled={scheduleSubmitting}
-                  onPress={() => void handleCreateSchedule()}
+                  disabled={active?.connectionState === "connecting" || active?.connectionState === "reconnecting"}
+                  onPress={() => {
+                    setDetailsOpen(false);
+                    void botStore.reconnectActive();
+                  }}
                 />
+              ) : null}
+            </Card>
+
+            {workbenchToggle ? (
+              <Pressable
+                accessibilityRole="switch"
+                accessibilityLabel="在工作台显示"
+                accessibilityState={{ checked: workbenchToggle.enabled }}
+                onPress={workbenchToggle.onToggle}
+                style={({ pressed }) => ({
+                  paddingHorizontal: metrics.space.md,
+                  paddingVertical: metrics.space.md,
+                  borderRadius: metrics.radius.card,
+                  borderWidth: 1,
+                  borderColor: colors.border,
+                  backgroundColor: pressed ? colors.bgRow : colors.bgElevated,
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: metrics.space.md,
+                })}
+              >
+                <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                  <Text style={text(fonts.body, { color: colors.text, weight: "600" })}>在工作台显示</Text>
+                  <Text style={text(fonts.micro, { color: colors.textSecondary })}>
+                    开启后在工作台顶部 Bots 折叠区快速进入
+                  </Text>
+                </View>
+                <CodexSwitch
+                  accessibilityLabel="在工作台显示"
+                  value={workbenchToggle.enabled}
+                  onValueChange={() => workbenchToggle.onToggle()}
+                />
+              </Pressable>
+            ) : null}
+
+            {active?.description ? (
+              <Card style={{ gap: metrics.space.xs }}>
+                <Text style={text(fonts.tiny, { color: colors.textTertiary, weight: "600" })}>简介</Text>
+                <Text style={text(fonts.small, { color: colors.textSecondary })}>{active.description}</Text>
+              </Card>
+            ) : null}
+
+            {deliverables.length > 0 && !offlineReadOnly ? (
+              <ActionButton
+                label={`查看本会话全部交付物（${deliverables.length}）`}
+                onPress={() => {
+                  setDetailsOpen(false);
+                  setDeliverablesSheetOpen(true);
+                }}
+              />
+            ) : null}
+
+            <Hint>
+              {`连接状态：${avatarMeta.label}${active?.nodeDisplayName ? ` · 节点：${active.nodeDisplayName}` : ""}`}
+            </Hint>
+          </View>
+        </CodexSheet>
+      )}
+
+      {/* Session Deliverables List Sheet (deduplicated from bottom of transcript) */}
+      <CodexSheet
+        visible={deliverablesSheetOpen}
+        title={`本会话交付物（${deliverables.length}）`}
+        bottomInset={insets.bottom}
+        onClose={() => setDeliverablesSheetOpen(false)}
+      >
+        <ScrollView nestedScrollEnabled style={{ maxHeight: 360, paddingHorizontal: metrics.space.xl }} contentContainerStyle={{ gap: metrics.space.sm }}>
+          {deliverables.map(deliv => (
+            <Pressable
+              key={deliv.deliverableId}
+              accessibilityRole="button"
+              accessibilityLabel={`打开交付物 ${deliv.fileName}`}
+              disabled={!isConnected}
+              onPress={() => {
+                setDeliverablesSheetOpen(false);
+                void handleOpenDeliverable(deliv);
+              }}
+              style={({ pressed }) => [
+                styles.deliverableCard,
+                { borderColor: colors.border, backgroundColor: pressed ? colors.bgRow : colors.bgElevated },
+              ]}
+            >
+              <FileTypeBadge name={deliv.fileName} size={38} />
+              <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                <Text numberOfLines={1} style={text(fonts.small, { color: colors.text, weight: "600" })}>
+                  {deliv.fileName}
+                </Text>
+                <Text style={text(fonts.micro, { color: colors.textTertiary })}>
+                  {`${formatByteSize(deliv.bytes)} · 点击预览或保存`}
+                </Text>
               </View>
-            </View>
-          )}
-        </View>
+              <ChevronRightIcon size={13} color={colors.textTertiary} />
+            </Pressable>
+          ))}
+        </ScrollView>
       </CodexSheet>
 
       {/* Reasoning modal sheet */}
@@ -1143,7 +1302,7 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
         </ScrollView>
       </CodexSheet>
 
-      {/* Deliverable Preview Modal */}
+      {/* Deliverable Preview Modal with Save & Share wired (D4) */}
       <DeliverablePreviewModal
         visible={previewState.visible}
         title={previewState.summary?.fileName ?? "交付物预览"}
@@ -1153,19 +1312,26 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
             : undefined
         }
         loading={previewState.loading}
+        busy={savingDeliverable}
         file={previewState.file}
         textPreview={previewState.textPreview}
+        notice={previewNotice}
         error={previewState.error ? { message: previewState.error, retry: true } : null}
-        onRetry={
-          previewState.summary
-            ? () => void handleOpenDeliverable(previewState.summary!)
+        onRetry={previewState.summary ? () => void handleOpenDeliverable(previewState.summary!) : undefined}
+        onSave={
+          previewState.loaded
+            ? { label: savingDeliverable ? "正在保存…" : "保存到手机", onPress: handleSaveDeliverable }
             : undefined
         }
-        onClose={() => setPreviewState({ visible: false, summary: null, loading: false, file: null, textPreview: null, error: null })}
+        onShare={canShareLoaded ? handleShareDeliverable : undefined}
+        onClose={() => {
+          setPreviewNotice(undefined);
+          setPreviewState({ visible: false, summary: null, loading: false, loaded: null, file: null, textPreview: null, error: null });
+        }}
       />
 
       <ToastHost bottomOffset={insets.bottom + 80} />
-    </KeyboardAvoidingView>
+    </View>
   );
 }
 
@@ -1179,7 +1345,7 @@ const styles = StyleSheet.create({
     alignItems: "center",
     paddingHorizontal: metrics.space.sm,
     borderBottomWidth: StyleSheet.hairlineWidth,
-    gap: metrics.space.xs,
+    gap: metrics.space.sm,
   },
   headerBtn: {
     width: 44,
@@ -1187,6 +1353,15 @@ const styles = StyleSheet.create({
     borderRadius: 22,
     alignItems: "center",
     justifyContent: "center",
+    position: "relative",
+  },
+  schedDot: {
+    position: "absolute",
+    top: 9,
+    right: 9,
+    width: 8,
+    height: 8,
+    borderRadius: 4,
   },
   headerTitleBox: {
     flex: 1,
@@ -1196,7 +1371,7 @@ const styles = StyleSheet.create({
   headerMeta: {
     flexDirection: "row",
     alignItems: "center",
-    gap: metrics.space.xs,
+    gap: 4,
   },
   banner: {
     flexDirection: "row",
@@ -1221,69 +1396,56 @@ const styles = StyleSheet.create({
     gap: metrics.space.sm,
   },
   streamingBox: {
-    padding: metrics.space.md,
+    paddingHorizontal: metrics.space.lg,
+    paddingVertical: metrics.space.md,
     borderRadius: 18,
     borderBottomLeftRadius: 4,
     borderWidth: 1,
     gap: metrics.space.sm,
   },
-  streamingTopRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-    gap: metrics.space.sm,
-  },
-  streamingLabelRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: metrics.space.sm,
-    flex: 1,
-  },
-  stopBtn: {
-    minHeight: 34,
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 5,
-    paddingHorizontal: metrics.space.md,
-    borderRadius: metrics.radius.chip,
-    borderWidth: 1,
-  },
   toolList: {
     gap: metrics.space.xs,
   },
   toolRow: {
+    minHeight: 40,
     flexDirection: "row",
     alignItems: "center",
-    gap: metrics.space.xs,
+    gap: metrics.space.sm,
     paddingHorizontal: metrics.space.sm,
     paddingVertical: 6,
-    borderRadius: 8,
+    borderRadius: 10,
     borderWidth: 1,
   },
   reasoningBtn: {
-    minHeight: 38,
+    minHeight: 44,
     flexDirection: "row",
     alignItems: "center",
-    gap: metrics.space.xs,
+    gap: metrics.space.sm,
     paddingHorizontal: metrics.space.md,
     borderRadius: 10,
     borderWidth: 1,
-    alignSelf: "flex-start",
   },
-  deliverableStrip: {
-    flexDirection: "row",
-    flexWrap: "wrap",
-    gap: metrics.space.xs,
-  },
-  deliverableChip: {
-    minHeight: 38,
-    maxWidth: "100%",
+  resumeNotice: {
     flexDirection: "row",
     alignItems: "center",
-    gap: metrics.space.xs,
+    gap: metrics.space.sm,
     paddingHorizontal: metrics.space.md,
-    paddingVertical: 6,
-    borderRadius: 10,
+    paddingVertical: metrics.space.sm,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderStyle: "dashed",
+  },
+  deliverableList: {
+    gap: metrics.space.xs,
+  },
+  deliverableCard: {
+    minHeight: 58,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: metrics.space.md,
+    paddingHorizontal: metrics.space.md,
+    paddingVertical: metrics.space.sm + 2,
+    borderRadius: metrics.radius.card,
     borderWidth: 1,
   },
   attachmentAccessory: {
@@ -1298,13 +1460,6 @@ const styles = StyleSheet.create({
     paddingHorizontal: metrics.space.sm,
     paddingVertical: 6,
     borderRadius: metrics.radius.chip,
-    borderWidth: 1,
-  },
-  inputField: {
-    minHeight: 44,
-    paddingHorizontal: metrics.space.md,
-    paddingVertical: metrics.space.sm,
-    borderRadius: 10,
     borderWidth: 1,
   },
 });

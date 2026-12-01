@@ -1143,3 +1143,108 @@ export function ClockIcon({ size = 14, color, style }: IconProps) {
     </View>
   );
 }
+
+/** Open inbox tray outline, used for Global Inbox in the top navigation bar. */
+export function InboxIcon({ size = 18, color, style }: IconProps) {
+  const ink = useIconColor(color, "text");
+  const stroke = Math.max(1.6, size * 0.095);
+  return (
+    <View style={[{ width: size, height: size, alignItems: "center", justifyContent: "center" }, style]}>
+      <View
+        style={{
+          width: size * 0.88,
+          height: size * 0.78,
+          borderRadius: Math.max(3, size * 0.2),
+          borderWidth: stroke,
+          borderColor: ink,
+          overflow: "hidden",
+          justifyContent: "flex-end",
+        }}
+      >
+        <View
+          style={{
+            height: size * 0.34,
+            borderTopWidth: stroke,
+            borderTopColor: ink,
+            alignItems: "center",
+          }}
+        >
+          <View
+            style={{
+              width: size * 0.34,
+              height: size * 0.16,
+              marginTop: -stroke,
+              borderLeftWidth: stroke,
+              borderRightWidth: stroke,
+              borderBottomWidth: stroke,
+              borderBottomLeftRadius: size * 0.12,
+              borderBottomRightRadius: size * 0.12,
+              borderColor: ink,
+            }}
+          />
+        </View>
+      </View>
+    </View>
+  );
+}
+
+/** Compact up-down chevron pair (↕), used as the dual-mode whale switcher cue. */
+export function SwapVerticalIcon({ size = 12, color, style }: IconProps) {
+  const ink = useIconColor(color, "tertiary");
+  const stroke = Math.max(1.4, size * 0.13);
+  const wing = size * 0.42;
+  return (
+    <View style={[{ width: size, height: size, alignItems: "center", justifyContent: "space-between", paddingVertical: 1 }, style]}>
+      <View
+        style={{
+          width: wing,
+          height: wing,
+          borderTopWidth: stroke,
+          borderLeftWidth: stroke,
+          borderColor: ink,
+          transform: [{ rotate: "45deg" }, { translateY: size * 0.08 }],
+        }}
+      />
+      <View
+        style={{
+          width: wing,
+          height: wing,
+          borderBottomWidth: stroke,
+          borderRightWidth: stroke,
+          borderColor: ink,
+          transform: [{ rotate: "45deg" }, { translateY: -size * 0.08 }],
+        }}
+      />
+    </View>
+  );
+}
+
+/** Minimal trash bin outline, used for destructive Bot / schedule delete actions. */
+export function TrashIcon({ size = 16, color, style }: IconProps) {
+  const ink = useIconColor(color, "danger");
+  const stroke = Math.max(1.5, size * 0.095);
+  return (
+    <View style={[{ width: size, height: size, alignItems: "center", justifyContent: "center" }, style]}>
+      <View style={{ width: size * 0.34, height: stroke, borderRadius: stroke, backgroundColor: ink, marginBottom: 1.5 }} />
+      <View style={{ width: size * 0.84, height: stroke, borderRadius: stroke, backgroundColor: ink, marginBottom: 1.5 }} />
+      <View
+        style={{
+          width: size * 0.62,
+          height: size * 0.56,
+          borderWidth: stroke,
+          borderTopWidth: 0,
+          borderBottomLeftRadius: Math.max(2, size * 0.14),
+          borderBottomRightRadius: Math.max(2, size * 0.14),
+          borderColor: ink,
+          flexDirection: "row",
+          justifyContent: "space-evenly",
+          alignItems: "center",
+          paddingVertical: 2,
+        }}
+      >
+        <View style={{ width: stroke, height: "70%", borderRadius: stroke, backgroundColor: ink }} />
+        <View style={{ width: stroke, height: "70%", borderRadius: stroke, backgroundColor: ink }} />
+      </View>
+    </View>
+  );
+}
