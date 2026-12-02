@@ -7,6 +7,7 @@
 | 能力 | 当前入口和边界 |
 | --- | --- |
 | 公网平台、登录、手机审核、overlay | Gateway 提供账号关系画布、原地审核、拖拽关联与 App、Bridge API。审核后代发一次性入网凭据，按实际 Cloud 登记确认节点，停用后通过 outbox 追踪云端删除。[网关运维](../gateway/operations.md) |
+| 平台签名信任与自动密钥轮换 | Gateway schema 15：root 只签 keyset 文档，`dsh`/`bot` leaf 钥自动轮换，文档每小时重签；Bridge、App、bot-runtime 按 root 签名应用文档、离线后自动恢复；管理台“签名与信任”页、`/healthz/trust` 与管理员 `system/trust` Webhook 提醒。[平台协议](platform.md#签名信任与密钥轮换) · [运维](../gateway/operations.md#签名信任运维) |
 | NAS 共享目录 | Gateway 核对账号、当前手机与指定读取实例的权限，Bridge 从本地只读挂载提供目录和流式分片文件读取，App 使用当前连接浏览并支持流式写入本地缓存后导出。[平台协议](platform.md#nas-共享目录) |
 | 托管实例与 `mobile/v3` | App 登录后优先经 `POST /api/v1/business-connect` 单次持钥请求获取绑定、短期租约与在线状态（遇旧版 Gateway 自动降级为并发 `/business-bindings` + `/business-leases`）并接入 `/mobile/v3`（已完全移除废弃的 `mobile/v2` 链路）。生产固定 owner 验证宿主 provider、物理历史域、认领和当前 checkpoint；共享及模式转换受完整协调门控约束。[平台协议](platform.md) |
 | Android 首页与会话窗口 | 曾连接电脑的有效登录可直接进入首页，连接恢复与前台探活异步/事件驱动执行。首页按工作区层级树查看在线及本机加密缓存会话、待处理事项和会话搜索，并提供跨电脑「全局收件箱」前台按需聚合待审批/待回答卡片与运行中会话一键直达。离线缓存会话支持向本机加密离线待发队列写入、编辑和删除消息，恢复实时连接后在输入区上方以确认条显式人工确认发送（严禁自动重放）。会话时间线提供富 Markdown、行内折叠工具、命令结果、实时思考、「记录转轮」与悬浮定位钮，顶栏使用带状态环的助手头像，输入区提供模型、思考强度、权限预设、拍照、相册、文件、`@` 引用、`/` 命令与技能，以及排队和介入。组件统一定型为 `ui/codex` 风格。[App 使用](../app/usage.md#实例会话与文件托管首页) |
@@ -17,6 +18,7 @@
 | 独立 Bot 运行时与双形态 App（V1 代码基线） | Gateway v12（个人 Bot 为 v13）双轨控制面、独立 `/api/v1/trust/bot-keys` 与零正文 Bot 推送；`packages/bot-runtime` 独立运行时（`/bot/v1` 双向 Ed25519、`ledger.sqlite`、Mastra `1.86.0`、`core + search + 只读隔离浏览器`、定时任务、沙箱 FS 与双库备份）；Android App 两层准入门控（纯 Bot 用户免 Tailscale 入网）、原生 `PublicWssTransport`、双形态首页（顶部 Bots + 按权显隐工作台）、独立 `BotChatScreen`、11 元组 Keystore 隔离加密缓存与 `bpe_/bpd_/bps_` 推送识别。[Bot 架构](../bot/architecture.md) · [App 使用](../app/usage.md#bots-与独立-bot-会话) |
 | Android Bot 形象 | 个人 Bot 创建及设置、系统 Bot 更换形象使用同一大预览与角色、配件单选控件。系统 Bot 默认 Cetus。配件和系统 Bot 的角色按平台、账号与 Bot 存在本机，个人 Bot 的基本角色经平台同步。显示范围包括 Bots 列表、置顶区、工作台快捷区、会话顶栏和回复署名。会话顶栏及选中预览的配件随头像动效。真机版式与 TalkBack 待验证。[App 使用](../app/usage.md#bots-与独立-bot-会话) |
 | 个人 Bot 自建（M4.5） | 获节点模板授权的账号可在 App 首页创建私有 Bot，填写名称并从六款预设中选择头像。创建后进入会话，可在「Bot 设置」编辑名称、头像和使用说明或删除 Bot。Bot 头像在浅色和深色主题下均采用无边框样式，支持会话状态动效和点选反馈。Gateway Schema v13 保存账号资格、归属、名额、操作账本与节点回执；`bot-runtime` 持久化定义并在重启后恢复，账号共享 UTC 日回合/Token/搜索预算；管理台账号详情查看、停用与关闭自建资格。首版模板固定 `core + search`，不开放定时任务、浏览器或任意脚本。[Bot 架构](../bot/architecture.md#10-m45-个人-bot-自建2026-12-01) · [App 使用](../app/usage.md#个人-bot-创建与设置) |
+| Android 连接应用目录 | Bots 首页左下角可打开原生应用目录，Bot 会话设置、托管 Bot 详情和账号管理也可以进入。目录顶部提供「已连接」，支持分类筛选、底部搜索和查看授权方式，页面绑定当前登录。连接授权、资源管理与外部查询待接入。当前工作区已通过 App 类型检查、App 回归和 Android JS 导出，设备验收待完成。[App 使用](../app/usage.md#连接应用) |
 | 本地助手、手机控制、诊断 | 本地助手接入模型、设备文件和视觉控制，按资源授权，屏幕敏感内容在出站前遮罩。托管 App 未接线远端 DSH 或远端 Bot 手机控制。白名单诊断包由系统选择器保存。[手机控制](../app/device-control.md) |
 | APK 更新与版本管理 | 托管 App 从平台 Gateway 获取当前发布，核对签名清单和 APK 字节，再交 Android 检查覆盖安装。Gateway 管理台提供版本库存、制品发布、撤回和原操作核验。可选 Bearer 密钥支持自动创建或复用 App 草稿并暂存 APK。[APK 协议](protocol.md#apk-更新分发) · [发布规范](../releases.md) |
 
@@ -26,6 +28,8 @@
 | --- | --- | --- |
 | 协议、Gateway 控制面、Bot 运行时与 App TS/JS 自动化测试 | 已通过（本地工具链） | M0–M4：`pnpm test:protocol`（146 pass）、`pnpm test:gateway`（170 pass / 2 skipped）、`pnpm --filter @dsh-mobile/bot-runtime test`（31 pass，含真实 Chromium Headless Shell rev 1255 防 SSRF 与 Gateway↔`bot-runtime` 回环 E2E）、`pnpm test:bridge`（601 pass / 5 skipped）、`pnpm test:app`（1096 pass / 1 skipped），全仓 TypeScript 检查通过。M4.5 新增：`pnpm test:gateway`（171 pass / 2 skipped，含个人 Bot 创建/签名命令/所有者隔离/名额/停用）、`pnpm test:app`（1101 pass / 1 skipped，含个人 Bot 状态与创建恢复）、`bot-runtime` 个人定义/共享计量/设置/真实 Gateway E2E（29 pass；M2 Chromium 浏览器用例因本机未安装 Headless Shell 未通过，列环境限制）。 |
 | Android 原生策略 JVM 单测、Metro 导出与 Gradle Kotlin 编译 | 已通过（macOS JDK 17 / SDK 37） | `PlatformTransportPolicyTest`（13 pass）、`PublicWssPolicyTest`（6 pass）、`CetusPushPolicyTest`（4 组含 Bot `bpe_/bpd_/bps_` 隔离与去重全绿）；`pnpm --filter @dsh-mobile/mobile export:android`（941 模块 Hermes `.hbc`）及 `./gradlew :dsh-mobile-native:compileDebugKotlin :dsh-mobile-native:compileReleaseKotlin :app:compileDebugKotlin` 全部编译通过 |
+| 平台签名信任改造（schema 15）自动化测试 | 已通过（本地工具链，2026-12-03） | 直接运行 `node --test`：protocol 159 pass；gateway 185 pass / 2 skipped（含 2 年规划器仿真、管理台、Webhook、root 轮换）；bridge 605 pass / 5 skipped；App 1131 pass / 1 skipped；bot-runtime 除依赖 Chromium Headless Shell 的浏览器用例外通过（本机未安装 Chromium）。各包 `tsc` 类型检查通过。 |
+| 平台签名信任改造生产上线 | 待验 | 生产 Gateway 就地迁移到 schema 15、Bridge/App/bot-runtime 同批升级、`/healthz/trust` 为绿、真机绑定与业务连接、Bot 连接、人为触发规划器故障验证横幅/Webhook/健康端点、提前轮换一次不中断业务。 |
 | 签名 Release APK 构建与真机现场验收 | 待验 | 本轮未运行签名 Release APK 打包、真机覆盖安装、公网真实 ACME TLS 证书下 Wi-Fi/蜂窝切换重连、锁屏 FCM Bot 推送点击唤醒，以及纯 Bot/双形态双账号真机切换验收 |
 | 生产部署、容器备份恢复与第四产品发布接线 | 待验 | 生产 Gateway v11→v13 迁移与 Bot keyset 激活、独立公网域名 `bot-runtime` 容器部署与 `backup-sqlite.mjs` 恢复演练，以及个人 Bot 真机创建/节点断线恢复/管理员停用验收、将 `packages/bot-runtime` 接入 `tools/release/module-release.mjs` 待真机与现场验收通过后执行 |
 

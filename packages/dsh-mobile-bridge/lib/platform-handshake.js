@@ -40,6 +40,7 @@ function mapDecisionError(error) {
         case "auth/audience":
         case "auth/issuer":
         case "auth/unknown-kid":
+        case "auth/key-revoked":
         case "auth/replay":
         case "request/invalid":
             return "auth/invalid";
@@ -102,11 +103,11 @@ export class PlatformHandshakeSession {
             verify: this.deps.verify ?? (() => false),
         });
         if (!leaseCheck.ok) {
+            if (leaseCheck.error === "auth/unknown-kid")
+                this.deps.onUnknownKid?.();
             this.stage = "failed";
             return reject(mapDecisionError(leaseCheck.error));
         }
-        // Record the signed lifetime high-water (the caller's trust store persists it).
-        this.deps.trust.recordSignedLifetime(leaseCheck.value);
         const lease = parseBusinessLease(leaseCheck.value.payload);
         if (!lease || lease.hostId !== this.deps.hostId) {
             this.stage = "failed";

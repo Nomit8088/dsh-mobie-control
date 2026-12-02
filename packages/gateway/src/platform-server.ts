@@ -23,6 +23,10 @@ import type { PlatformControlTestCapability } from './platform-control-test-capa
 import { header, htmlResponse, jsonResponse, originCheck, safeHeaders, tokenCheck } from './platform-http-wire.ts';
 import { PlatformSigning } from './platform-signing.ts';
 import { PlatformStore, type PlatformStoreOptions } from './platform-store.ts';
+import { SigningUnavailableError } from './trust-authority.ts';
+
+/** Planner cadence; each run is idempotent and cheap. */
+export const TRUST_PLANNER_INTERVAL_MS = 10 * 60_000;
 
 export function platformServices(store: PlatformStore, fixture?: PlatformControlTestCapability, signing?: PlatformSigning) {
   let bots: PlatformBots | undefined;
@@ -45,19 +49,17 @@ export function platformServices(store: PlatformStore, fixture?: PlatformControl
         signing.issue({ schemaVersion: 1, purpose: 'login-revocation', payload: revocation },
           { kind: 'host', hostId: revocation.hostId }, revocation.operationId);
       } catch (error) {
-        if (!(error instanceof PlatformHttpError) || error.code !== 'authority/unavailable') throw error;
+        if (!(error instanceof PlatformHttpError) || (error.code !== 'authority/unavailable' && error.code !== 'authority/signing-unavailable')) throw error;
         // Local denial and a durable outbox take precedence when operator signing is unavailable.
         store.audit(now, 'revocation.signing-pending', 'local:signer', revocation.operationId);
       }
     }
-    if (signing.hasBotKeyset()) {
-      for (const revocation of activeBots.loginRevocations(loginId)) {
-        try {
-          signing.signBotLoginRevocation(revocation, revocation.operationId);
-        } catch (error) {
-          if (!(error instanceof PlatformHttpError) || (error.code !== 'authority/unavailable' && error.code !== 'bot/keyset-upgrade-required')) throw error;
-          store.audit(now, 'bot.revocation.signing-pending', 'local:signer', revocation.operationId);
-        }
+    for (const revocation of activeBots.loginRevocations(loginId)) {
+      try {
+        signing.signBotLoginRevocation(revocation, revocation.operationId);
+      } catch (error) {
+        if (!(error instanceof PlatformHttpError) || (error.code !== 'authority/unavailable' && error.code !== 'authority/signing-unavailable')) throw error;
+        store.audit(now, 'bot.revocation.signing-pending', 'local:signer', revocation.operationId);
       }
     }
   }, (accountId, now, parentOperationId) => {
@@ -141,6 +143,8 @@ export async function startPlatform(options: PlatformStoreOptions & { signingKey
   timeouts?: PlatformTimeoutOptions;
   pushProvider?: PushProvider | readonly PushProvider[] | null;
   webhookPush?: PlatformWebhookOptions;
+  /** Tests only: override the planner cadence (0 disables the timer). */
+  trustPlannerIntervalMs?: number;
 }): Promise<{ port: number; distributionPort?: number; timeouts: ResolvedPlatformTimeouts; close(): Promise<void> }> {
   if (!originCheck(options.origin)) throw new TypeError('platform origin must be a canonical public HTTPS DNS origin');
   const uploadKey = options.distribution?.apkUploadKey;
@@ -160,7 +164,8 @@ export async function startPlatform(options: PlatformStoreOptions & { signingKey
   let releases: PlatformReleaseCatalog | undefined;
   try {
     const signing = new PlatformSigning(store, options.signingKey);
-    signing.assertActive();
+    // Fails closed only when the root itself is unusable; key generation and re-signing are automatic.
+    signing.initialize();
     const { control, auth, bots } = platformServices(store, options.fixture, signing);
     if (options.distribution) {
       releases = new PlatformReleaseCatalog(store, options.distribution.root, options.distribution.updatePublicKey,
@@ -224,9 +229,10 @@ export async function startPlatform(options: PlatformStoreOptions & { signingKey
           ? error : new PlatformHttpError('authority/unavailable');
         if (!req.complete) res.setHeader('Connection', 'close');
         if (failure.status === 429) res.setHeader('Retry-After', '60');
+        if (failure instanceof SigningUnavailableError) res.setHeader('Retry-After', '300');
         if (path.startsWith('/api/') || !/^\/[A-Za-z0-9_/-]*$/.test(path)) {
           const detail = (path === '/api/v1/business-leases' || path === PLATFORM_BUSINESS_CONNECT_PATH) && failure instanceof LeasePermissionError
-            ? { reason: failure.reason } : {};
+            ? { reason: failure.reason } : failure instanceof SigningUnavailableError ? { reason: failure.reason } : {};
           jsonResponse(res, failure.status, { error: failure.code, ...detail });
         }
         else htmlResponse(res, failure.status, page('请求未完成', `<p>${code(failure.code)}</p><p><a href="/">返回管理台</a></p>`));
@@ -261,8 +267,18 @@ export async function startPlatform(options: PlatformStoreOptions & { signingKey
     overlay.start();
     push.start();
     botPush.start();
+    const plannerInterval = options.trustPlannerIntervalMs ?? TRUST_PLANNER_INTERVAL_MS;
+    const runPlanner = () => {
+      try {
+        const result = signing.trust.run();
+        if (result.changed) webhooks.notifyTrustHealth(result.previousLevel, result.status);
+      } catch { /* recorded by the authority; the next round retries */ }
+    };
+    const plannerTimer = plannerInterval > 0 ? setInterval(runPlanner, plannerInterval) : undefined;
+    plannerTimer?.unref();
     let closing: Promise<void> | undefined;
     return { port, distributionPort, timeouts, close() {
+      if (plannerTimer) clearInterval(plannerTimer);
       closing ??= Promise.all([...listeners.map(stop), push.close(), botPush.close(), overlay.close()]).then(() => {
         try { releases?.close(); } finally { store.close(); }
       });

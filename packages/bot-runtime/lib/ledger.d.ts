@@ -1,4 +1,4 @@
-import { type BotGrantStatus, type BotKeyset, type BotLoginRevocation, type BotPendingConfirmation, type BotPersonalCommand, type BotPersonalNodeAck, type BotPersonalSettings, type BotReasoningEffort, type BotSigned, type BotTrustState, type BotTurnTerminalStatus, type BotTurnUsage, type PlatformKeyset } from "@dsh-mobile/protocol";
+import { type BotGrantStatus, type BotLoginRevocation, type BotPendingConfirmation, type BotPersonalCommand, type BotPersonalNodeAck, type BotPersonalSettings, type BotReasoningEffort, type BotSigned, type BotTurnTerminalStatus, type BotTurnUsage, type TrustKeyset, type TrustState } from "@dsh-mobile/protocol";
 export type BotTurnIntentStatus = "intent" | "dispatched" | BotTurnTerminalStatus;
 export type BotScheduleLedgerStatus = "pending" | "active" | "paused" | "revoked" | "deleted" | "completed";
 export type BotConfirmationLedgerStatus = "pending" | "approved" | "declined" | "expired" | "cancelled" | "revoked";
@@ -142,12 +142,14 @@ export declare class BotLedger {
     setPersonalSettings(botId: string, accountId: string, expectedRevision: number, instructions: string): BotPersonalSettings;
     getTrustedClockHighWater(): number;
     advanceTrustedClock(serverTimeMs: number, updatedAt?: number): number;
-    saveKeyset(keyset: BotKeyset, now?: number): void;
-    getKeyset(): BotKeyset | null;
-    saveBotTrustState(state: BotTrustState, now?: number): void;
-    getBotTrustState(): BotTrustState | null;
-    savePlatformKeyset(keyset: PlatformKeyset, now?: number): void;
-    getPlatformKeyset(): PlatformKeyset | null;
+    /**
+     * Unified platform trust (root-signed bundle state, DSH + Bot leaf keys). Rows written by the
+     * pre-v15 single-key BotTrustState do not parse and are re-bootstrapped from the platform.
+     */
+    saveTrustState(state: TrustState, now?: number): void;
+    getTrustState(): TrustState | null;
+    /** Effective keyset (document + permanently revoked kids) for verifying Bot objects and signed time. */
+    getKeyset(): TrustKeyset | null;
     getControlCursor(): number;
     setControlCursor(cursor: number, now?: number): void;
     getLastReportRevision(): number;

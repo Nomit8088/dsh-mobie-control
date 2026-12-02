@@ -117,6 +117,7 @@ export function createBotRuntimeServer(options) {
         idleTimeoutMs: options.idleTimeoutMs,
         accessCheckIntervalMs: options.accessCheckIntervalMs,
         now: () => getTime().now,
+        searchGitHubConnections: syncEnabled ? (request, signal) => platformSyncRef.searchGitHubConnections(request, signal) : undefined,
         onTurnTerminal: evt => {
             if (evt.status === "completed" || evt.status === "failed" || evt.status === "incomplete") {
                 notificationsRef?.notifyTurnEnded({

@@ -1,4 +1,4 @@
-import type { BotAttachmentRef, BotConfirmClosedReason, BotConfirmDecision, BotDeliverableSummary, BotHistoryPage, BotPendingConfirmation, BotSchedule, BotScheduleCreateArgs, BotScheduleUpdateArgs, BotTurnTerminalStatus, BotTurnUsage, BotWireError } from "@dsh-mobile/protocol";
+import type { BotAttachmentRef, BotConnectionSearchResponse, BotConfirmClosedReason, BotConfirmDecision, BotDeliverableSummary, BotHistoryPage, BotPendingConfirmation, BotSchedule, BotScheduleCreateArgs, BotScheduleUpdateArgs, BotTurnTerminalStatus, BotTurnUsage, BotWireError } from "@dsh-mobile/protocol";
 import type { BotActorScope } from "../types.ts";
 export type BotScheduleInput = BotScheduleCreateArgs;
 export type BotSchedulePatch = Omit<BotScheduleUpdateArgs, "scheduleId">;
@@ -50,6 +50,7 @@ export type BotStreamEvent = {
     readonly error?: BotWireError;
     readonly finishedAt: number;
 };
+export type BotTurnGitHubSearch = (query: string, signal: AbortSignal) => Promise<BotConnectionSearchResponse>;
 export interface BotSendTurnInput {
     readonly scope: BotActorScope;
     readonly turnId: string;
@@ -60,6 +61,8 @@ export interface BotSendTurnInput {
     readonly signal: AbortSignal;
     /** Optional synchronous runtime fence checked before start, per chunk, and before tool resume. */
     readonly assertAccess?: () => void;
+    /** Bound by the authenticated interactive transport for the originating user. */
+    readonly searchGitHubConnections?: BotTurnGitHubSearch;
 }
 export interface BotRespondConfirmationInput {
     readonly scope: BotActorScope;

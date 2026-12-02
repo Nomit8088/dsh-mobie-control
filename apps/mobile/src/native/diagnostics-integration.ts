@@ -14,14 +14,19 @@ export function createAppDiagnostics(options: {
   appVersionCode?: number;
   control: Pick<ControlService, "snapshot" | "subscribe">;
   native: DshMobileNativeApi;
+  /** Latest mobile/v3 dial. Omitted fields stay unknown; free-form errors are not accepted. */
+  connectionFacts?: () => unknown;
 }): DiagnosticsRuntime {
   const { native, control } = options;
   const runtime = createDiagnosticsRuntime({
-    getFacts: () => ({ app: {
-      ...(options.appVersion === undefined ? {} : { version: options.appVersion }),
-      ...(options.appVersionCode === undefined ? {} : { buildVersionCode: options.appVersionCode }),
-      platform: "android" as const,
-    } }),
+    getFacts: () => ({
+      app: {
+        ...(options.appVersion === undefined ? {} : { version: options.appVersion }),
+        ...(options.appVersionCode === undefined ? {} : { buildVersionCode: options.appVersionCode }),
+        platform: "android" as const,
+      },
+      ...(options.connectionFacts ? { connection: options.connectionFacts() } : {}),
+    }),
     readSources: {
       ...(typeof native.diagnosticsGetSystemFacts === "function" ? { system: () => native.diagnosticsGetSystemFacts!() } : {}),
       control: async () => {

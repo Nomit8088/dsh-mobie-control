@@ -10,8 +10,9 @@
  */
 import { b64urlDecode, base64Decode, utf8 } from "./util.js";
 import { isTailnetHost } from "./tailnet.js";
-import { PLATFORM_CHALLENGE_LIFETIME_MS, PLATFORM_CLOCK_TOLERANCE_MS, PLATFORM_KEY_PREPUBLISH_MS, PLATFORM_KEYSET_LIFETIME_MS, PLATFORM_MAX_LIFETIME_MS, PLATFORM_MAX_REVOCATIONS, PLATFORM_REPLAY_RETENTION_MS, isPlatformBase64url, isPublicPlatformOrigin, platformExact, platformInteger, } from "./platform.js";
+import { PLATFORM_CHALLENGE_LIFETIME_MS, PLATFORM_CLOCK_TOLERANCE_MS, PLATFORM_MAX_LIFETIME_MS, PLATFORM_MAX_REVOCATIONS, PLATFORM_REPLAY_RETENTION_MS, isPlatformBase64url, isPublicPlatformOrigin, platformExact, platformInteger, } from "./platform.js";
 import { platformDataSnapshot, platformParseData } from "./platform-data.js";
+import { authorizeTrustKey, parseTrustKeyset } from "./trust-keys.js";
 import { checkPlatformTime, checkPlatformWindow, platformCanonicalJson, } from "./platform-sign.js";
 // ---------------------------------------------------------------------------
 // Protocol constants & defaults
@@ -193,7 +194,6 @@ export const BOT_PURPOSES = [
     "bot-lease",
     "bot-policy",
     "bot-login-revocation",
-    "bot-keyset",
     "node-proof",
     "app-proof",
 ];
@@ -621,39 +621,10 @@ const checkBotProof = v => platformExact(v, {
     challenge: checkBotHandshakeChallenge,
     keyFingerprint: isSha256Hex,
 });
-const checkBotKey = v => {
-    if (!platformExact(v, {
-        kid: shortText,
-        algorithm: literal("Ed25519"),
-        publicKey: k => isPlatformBase64url(k, 32),
-        purposes: checkArray(oneOf(BOT_PURPOSES), p => p, BOT_PURPOSES.length),
-        notBefore: platformInteger,
-        expiresAt: platformInteger,
-    })) {
-        return false;
-    }
-    const k = v;
-    return k.expiresAt > k.notBefore && k.purposes.length > 0;
-};
-const checkBotKeyset = v => {
-    if (!platformExact(v, {
-        schemaVersion: literal(1),
-        issuer: shortText,
-        version: positiveInt,
-        issuedAt: platformInteger,
-        expiresAt: platformInteger,
-        keys: checkArray(checkBotKey, k => k.kid, 64),
-    })) {
-        return false;
-    }
-    const ks = v;
-    return checkLifetime(ks, PLATFORM_KEYSET_LIFETIME_MS) && ks.keys.length > 0;
-};
 const botSignedPayloadChecks = {
     "bot-lease": checkBotLease,
     "bot-policy": checkBotNodePolicySnapshot,
     "bot-login-revocation": checkBotLoginRevocation,
-    "bot-keyset": checkBotKeyset,
     "node-proof": checkBotProof,
     "app-proof": checkBotProof,
 };
@@ -663,10 +634,6 @@ function checkBotSignedScope(v) {
         case "bot-policy":
         case "bot-login-revocation":
             return v.audience.kind === "bot-node" && v.audience.nodeId === v.payload.nodeId;
-        case "bot-keyset":
-            return (v.audience.kind === "platform" &&
-                v.audience.platformId === v.issuer &&
-                v.payload.issuer === v.issuer);
         case "node-proof":
             return (isBotNodeId(v.issuer) &&
                 v.audience.kind === "device" &&
@@ -699,7 +666,6 @@ export const parseBotLoginRevocation = (v) => platformParseData(v, checkBotLogin
 export const parseBotNodePolicySnapshot = (v) => platformParseData(v, checkBotNodePolicySnapshot);
 export const parseBotHandshakeChallenge = (v) => platformParseData(v, checkBotHandshakeChallenge);
 export const parseBotProof = (v) => platformParseData(v, checkBotProof);
-export const parseBotKeyset = (v) => platformParseData(v, checkBotKeyset);
 export const parseBotSigned = (v) => platformParseData(v, checkBotSigned);
 // ---------------------------------------------------------------------------
 // Signing bytes & verification (callback-injected verify + sha256Hex)
@@ -728,7 +694,7 @@ export function botSignedLifetime(signed) {
 export function verifyBotSigned(value, context) {
     try {
         const signed = parseBotSigned(value);
-        const keyset = parseBotKeyset(context.keyset);
+        const keyset = parseTrustKeyset(context.keyset);
         if (!signed || !keyset)
             return { ok: false, error: "auth/invalid" };
         if (signed.purpose !== context.purpose)
@@ -739,29 +705,14 @@ export function verifyBotSigned(value, context) {
         if (!sameBotAudience(signed.audience, context.audience)) {
             return { ok: false, error: "auth/invalid" };
         }
-        const clockCheck = checkPlatformTime(context.time);
-        if (!clockCheck.ok)
-            return { ok: false, error: "authority/unavailable" };
-        const ksWindow = checkPlatformWindow(keyset.issuedAt, keyset.expiresAt, context.time);
-        if (!ksWindow.ok) {
-            return {
-                ok: false,
-                error: ksWindow.error === "auth/time-untrusted" ? "authority/unavailable" : "auth/expired",
-            };
-        }
-        const key = keyset.keys.find(k => k.kid === signed.kid);
-        if (!key || key.algorithm !== "Ed25519" || !key.purposes.includes(signed.purpose)) {
-            return { ok: false, error: "auth/invalid" };
-        }
-        if (context.time.now < key.notBefore || context.time.now >= key.expiresAt) {
-            return { ok: false, error: "auth/expired" };
-        }
         const lifetime = botSignedLifetime(signed);
-        if (key.notBefore > lifetime.issuedAt ||
-            (signed.purpose !== "bot-keyset" &&
-                (key.expiresAt < lifetime.expiresAt || keyset.expiresAt < lifetime.expiresAt))) {
-            return { ok: false, error: "auth/expired" };
+        const authorized = authorizeTrustKey(keyset, signed.kid, signed.purpose, lifetime, context.time);
+        if (!authorized.ok) {
+            const error = authorized.error === "auth/time-untrusted" || authorized.error === "trust/stale" ? "authority/unavailable"
+                : authorized.error === "auth/expired" ? "auth/expired" : "auth/invalid";
+            return { ok: false, error };
         }
+        const key = authorized.key;
         const payloadWindow = checkPlatformWindow(lifetime.issuedAt, lifetime.expiresAt, context.time);
         if (!payloadWindow.ok) {
             return {
@@ -1741,7 +1692,6 @@ export { PLATFORM_CHALLENGE_LIFETIME_MS, PLATFORM_CLOCK_TOLERANCE_MS, PLATFORM_M
 // ---------------------------------------------------------------------------
 // M3 Gateway HTTP Control-Plane, Trust Rotation, App Directory & Bot Push Contracts
 // ---------------------------------------------------------------------------
-export const PLATFORM_BOT_TRUST_KEYS_PATH = "/api/v1/trust/bot-keys";
 export const PLATFORM_BOT_NODE_CHALLENGES_PATH = "/api/v1/bot-nodes/challenges";
 export const PLATFORM_BOT_NODE_REGISTER_PATH = "/api/v1/bot-nodes/register";
 export const PLATFORM_BOT_NODE_REPORT_PATH = "/api/v1/bot-nodes/report";
@@ -1764,142 +1714,6 @@ export const BOT_PUSH_EVENT_LIFETIME_MS = 600_000;
 export const BOT_NODE_PROOF_HEADER = "x-bot-node-proof";
 export const BOT_NODE_IDENTITY_HEADER = "x-bot-node-identity";
 export const BOT_NODE_POLL_HEADER = "x-bot-node-poll";
-export function parseBotTrustState(value) {
-    return platformParseData(value, v => {
-        if (!platformExact(v, {
-            keyset: k => checkBotKeyset(k),
-            keyHistory: h => Array.isArray(h) && h.length > 0 && h.length <= 10_000,
-        })) {
-            return false;
-        }
-        const state = v;
-        const seen = new Set();
-        for (const entry of state.keyHistory) {
-            if (!platformExact(entry, {
-                kid: shortText,
-                publicKey: x => isPlatformBase64url(x, 32),
-                purposes: checkArray(oneOf(BOT_PURPOSES), p => p, BOT_PURPOSES.length),
-                notBefore: platformInteger,
-                expiresAt: platformInteger,
-                maxSignedExpiresAt: platformInteger,
-            }) ||
-                entry.expiresAt <= entry.notBefore ||
-                entry.purposes.length === 0 ||
-                seen.has(entry.kid)) {
-                return false;
-            }
-            seen.add(entry.kid);
-        }
-        return state.keyset.keys.every(key => state.keyHistory.some(h => h.kid === key.kid &&
-            h.publicKey === key.publicKey &&
-            botCanonicalJson(h.purposes) === botCanonicalJson(key.purposes) &&
-            h.notBefore === key.notBefore &&
-            h.expiresAt === key.expiresAt));
-    });
-}
-export function bootstrapBotTrust(value) {
-    const keyset = parseBotKeyset(value);
-    if (!keyset)
-        return null;
-    return {
-        keyset,
-        keyHistory: keyset.keys.map(({ kid, publicKey, purposes, notBefore, expiresAt }) => ({
-            kid,
-            publicKey,
-            purposes: [...purposes],
-            notBefore,
-            expiresAt,
-            maxSignedExpiresAt: 0,
-        })),
-    };
-}
-export function recordBotSignedLifetime(state, verifiedOrIssued) {
-    const checked = parseBotTrustState(state);
-    const signed = parseBotSigned(verifiedOrIssued);
-    if (!checked || !signed)
-        return null;
-    const key = checked.keyHistory.find(k => k.kid === signed.kid);
-    if (!key || signed.issuer !== checked.keyset.issuer || !key.purposes.includes(signed.purpose))
-        return null;
-    const end = botSignedLifetime(signed).expiresAt;
-    return {
-        keyset: checked.keyset,
-        keyHistory: checked.keyHistory.map(k => ({
-            ...k,
-            purposes: [...k.purposes],
-            maxSignedExpiresAt: k.kid === signed.kid ? Math.max(k.maxSignedExpiresAt, end) : k.maxSignedExpiresAt,
-        })),
-    };
-}
-export function canIssueBotLease(key, keyset, issuedAt) {
-    const trusted = parseBotKeyset(keyset);
-    if (!trusted)
-        return false;
-    const member = trusted.keys.find(k => k.kid === key.kid);
-    if (!member || botCanonicalJson(member) !== botCanonicalJson(key))
-        return false;
-    const expiresAt = issuedAt + PLATFORM_MAX_LIFETIME_MS;
-    return (platformInteger(issuedAt) &&
-        Number.isSafeInteger(expiresAt) &&
-        member.purposes.includes("bot-lease") &&
-        issuedAt >= member.notBefore &&
-        issuedAt >= trusted.issuedAt &&
-        member.expiresAt >= expiresAt &&
-        trusted.expiresAt >= expiresAt);
-}
-export function rotateBotKeyset(state, signed, context) {
-    const checked = parseBotTrustState(state);
-    if (!checked)
-        return { ok: false, error: "auth/invalid" };
-    const verified = verifyBotSigned(signed, { ...context, purpose: "bot-keyset", keyset: checked.keyset });
-    if (!verified.ok)
-        return verified;
-    const next = verified.value.payload;
-    if (next.version <= checked.keyset.version || next.issuedAt < checked.keyset.issuedAt) {
-        return { ok: false, error: "auth/invalid" };
-    }
-    if (checked.keyHistory.some(k => k.maxSignedExpiresAt > context.time.now && k.maxSignedExpiresAt > next.expiresAt)) {
-        return { ok: false, error: "auth/invalid" };
-    }
-    const history = new Map();
-    const identity = (k) => botCanonicalJson({ publicKey: k.publicKey, purposes: k.purposes });
-    for (const k of checked.keyHistory) {
-        history.set(k.kid, { ...k, purposes: [...k.purposes] });
-    }
-    for (const old of checked.keyset.keys) {
-        const replacement = next.keys.find(k => k.kid === old.kid);
-        if (replacement && (replacement.notBefore !== old.notBefore || replacement.expiresAt < old.expiresAt)) {
-            return { ok: false, error: "auth/invalid" };
-        }
-        if (!replacement) {
-            const retireAt = Math.max(old.expiresAt, history.get(old.kid).maxSignedExpiresAt) + PLATFORM_REPLAY_RETENTION_MS;
-            if (!Number.isSafeInteger(retireAt) || context.time.now < retireAt) {
-                return { ok: false, error: "auth/invalid" };
-            }
-        }
-    }
-    for (const k of next.keys) {
-        const prior = history.get(k.kid);
-        if (prior && (identity(prior) !== identity(k) || prior.notBefore !== k.notBefore || k.expiresAt < prior.expiresAt)) {
-            return { ok: false, error: "auth/invalid" };
-        }
-        if (!prior &&
-            (!Number.isSafeInteger(next.issuedAt + PLATFORM_KEY_PREPUBLISH_MS) ||
-                k.notBefore < next.issuedAt + PLATFORM_KEY_PREPUBLISH_MS)) {
-            return { ok: false, error: "auth/invalid" };
-        }
-        history.set(k.kid, {
-            kid: k.kid,
-            publicKey: k.publicKey,
-            purposes: [...k.purposes],
-            notBefore: k.notBefore,
-            expiresAt: k.expiresAt,
-            maxSignedExpiresAt: prior?.maxSignedExpiresAt ?? 0,
-        });
-    }
-    const updated = recordBotSignedLifetime({ keyset: next, keyHistory: [...history.values()] }, verified.value);
-    return updated ? { ok: true, value: updated } : { ok: false, error: "auth/invalid" };
-}
 // ---------------------------------------------------------------------------
 // Bot node HTTP challenge & proof (independent of DSH PlatformChallenge)
 // ---------------------------------------------------------------------------
@@ -2192,6 +2006,33 @@ export const parseBotPersonalSettings = (value) => platformParseData(value, item
 }));
 export function botPersonalCommandSigningBytes(payload) {
     return utf8(`dshmobile-bot-personal-command/v1\n${botCanonicalJson(payload)}`);
+}
+/**
+ * Verify a Gateway personal-bot command against the unified trust keyset
+ * (bot domain, `bot-personal-command` purpose). The caller still checks
+ * nodeId/platformId binding and operation idempotency.
+ */
+export function verifyBotPersonalCommand(signed, context) {
+    try {
+        const keyset = parseTrustKeyset(context.keyset);
+        if (!keyset || keyset.issuer !== context.issuer || signed.payload.platformId !== context.issuer)
+            return { ok: false, error: "auth/invalid" };
+        const authorized = authorizeTrustKey(keyset, signed.keyId, "bot-personal-command", signed.payload, context.time);
+        if (!authorized.ok) {
+            return { ok: false, error: authorized.error === "auth/time-untrusted" || authorized.error === "trust/stale" ? "authority/unavailable"
+                    : authorized.error === "auth/expired" ? "auth/expired" : "auth/invalid" };
+        }
+        const window = checkPlatformWindow(signed.payload.issuedAt, signed.payload.expiresAt, context.time);
+        if (!window.ok)
+            return { ok: false, error: window.error === "auth/time-untrusted" ? "authority/unavailable" : "auth/expired" };
+        if (!context.verify(b64urlDecode(authorized.key.publicKey), botPersonalCommandSigningBytes(signed.payload), b64urlDecode(signed.signature))) {
+            return { ok: false, error: "auth/invalid" };
+        }
+        return { ok: true, value: signed.payload };
+    }
+    catch {
+        return { ok: false, error: "auth/invalid" };
+    }
 }
 const checkBotPersonalNodeAck = value => platformExact(value, {
     operationId: isOperationId, botId: isBotId, revision: positiveInt,

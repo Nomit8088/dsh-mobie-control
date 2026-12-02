@@ -4,17 +4,19 @@ import { Pressable, ScrollView, StyleSheet, Text, View, useWindowDimensions, typ
 import { screenEdges, useScreenInsets } from "../hooks/useScreenInsets.ts";
 import { useLayoutFrame } from "../hooks/useLayoutFrame.ts";
 import { ToastHost } from "../components/ToastHost.tsx";
-import { ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon } from "./icons.tsx";
+import { ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, CloseIcon } from "./icons.tsx";
 import { Card, text } from "./Primitives.tsx";
 import { metrics, useCodexColors, useCodexFonts, useCodexFontScale } from "./tokens.ts";
 
 const PAGE_INSET = metrics.space.lg;
 const ROW_INSET = metrics.space.md;
 
-export function ManagementPage({ title, onBack, trailing, children, scrollRef, scrollProps, columns = true, scroll = true }: {
+export function ManagementPage({ title, onBack, close = false, trailing, footer, children, scrollRef, scrollProps, columns = true, scroll = true }: {
   title: string;
   onBack: () => void;
+  close?: boolean;
   trailing?: ReactNode;
+  footer?: ReactNode;
   children: ReactNode;
   scrollRef?: Ref<ComponentRef<typeof ScrollView>>;
   scrollProps?: Omit<ScrollViewProps, "children" | "style" | "contentContainerStyle">;
@@ -32,14 +34,18 @@ export function ManagementPage({ title, onBack, trailing, children, scrollRef, s
     <View style={{ flex: 1, backgroundColor: colors.bg, ...screenEdges(insets) }}>
       <View style={{ minHeight: 55, flexDirection: "row", alignItems: "center", gap: 5, paddingHorizontal: metrics.space.sm,
         paddingVertical: 3, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: colors.hairline }}>
-        <ManagementIconButton label="返回" onPress={onBack}><ChevronLeftIcon size={18} color={colors.text} /></ManagementIconButton>
+        <ManagementIconButton label={close ? "关闭" : "返回"} onPress={onBack}>
+          {close ? <CloseIcon size={16} color={colors.text} /> : <ChevronLeftIcon size={18} color={colors.text} />}
+        </ManagementIconButton>
         <Text accessibilityRole="header" style={text(fonts.header, { color: colors.text, weight: "600", flex: 1 })}>{title}</Text>
         {trailing}
       </View>
       {scroll ? <ScrollView ref={scrollRef} keyboardShouldPersistTaps="handled" {...scrollProps} style={{ flex: 1 }}
-        contentContainerStyle={{ padding: PAGE_INSET, paddingBottom: metrics.space.xxl + insets.bottom, gap: metrics.space.lg }}>
+        contentContainerStyle={{ padding: PAGE_INSET, paddingBottom: metrics.space.xxl + (footer ? 0 : insets.bottom), gap: metrics.space.lg }}>
         {body}
       </ScrollView> : <View style={{ flex: 1, minHeight: 0 }}>{children}</View>}
+      {footer ? <View style={{ paddingHorizontal: PAGE_INSET, paddingTop: metrics.space.sm,
+        paddingBottom: Math.max(metrics.space.sm, insets.bottom) }}>{footer}</View> : null}
       <ToastHost bottomOffset={insets.bottom + 72} />
     </View>
   );

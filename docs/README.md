@@ -26,7 +26,7 @@
 
 ## 设计规划
 
-- [独立 Bot 架构与权限设计](bot/architecture.md)记录独立 Bot 运行时（`packages/bot-runtime`）、三轨正交权限模型、P0 架构决策（ADR-1 至 ADR-8）、M0–M4 落地记录与 M4.5 个人 Bot 自建设计。
+- [独立 Bot 架构与权限设计](bot/architecture.md)记录独立 Bot 运行时（`packages/bot-runtime`）、三轨正交权限模型、P0 架构决策（ADR-1 至 ADR-8）、M0–M4 落地记录、M4.5 个人 Bot 自建和应用连接器设计。
 
 ## 仓库维护
 

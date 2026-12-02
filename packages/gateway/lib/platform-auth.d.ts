@@ -77,6 +77,8 @@ export declare class PlatformAuth {
     logout(principal: PlatformPrincipal): void;
     selfProfile(principal: PlatformPrincipal): PlatformProfile;
     changeDisplayName(principal: PlatformPrincipal, input: unknown): PlatformProfile;
+    /** Step-up for dangerous admin actions: re-verify the signed-in account's current password. */
+    confirmPassword(principal: PlatformPrincipal, password: string, source: string): Promise<void>;
     changePassword(principal: PlatformPrincipal, currentPassword: string, newPassword: string, source: string): Promise<void>;
     submitUserOperation(actor: PlatformPrincipal, input: ControlIntent): ControlOperation;
     changeAccount(actor: PlatformPrincipal, accountId: string, patch: AccountPatch): PlatformAccount;

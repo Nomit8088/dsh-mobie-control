@@ -165,7 +165,7 @@ export type PlatformBusinessConnectResult = { ok: true } | PlatformAccountFailur
 
 export interface PlatformBusinessOptions {
   account: Pick<PlatformAccountClient, "getSession" | "getAuthorizedSession" | "getScope" | "getDeviceId" | "getDeviceKeyFingerprint" | "currentGeneration" |
-    "getTrust" | "sampleTrustedTime" | "ensureBusinessTime" | "activate" | "acceptScope" | "getBusinessBinding" | "recordConnectionDiagnostic"> & {
+    "getTrust" | "getEffectiveKeyset" | "sampleTrustedTime" | "ensureBusinessTime" | "activate" | "acceptScope" | "getBusinessBinding" | "recordConnectionDiagnostic"> & {
     prepareBusinessConnect?: PlatformAccountClient["prepareBusinessConnect"];
   };
   platformId: string;

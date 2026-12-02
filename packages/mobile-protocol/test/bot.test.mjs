@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import { createHash, createPublicKey, generateKeyPairSync, randomBytes, sign as cryptoSign, verify as cryptoVerify } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { describe, test } from "node:test";
+import { trustKey, trustKeyset } from "./trust-fixtures.mjs";
 import {
+  PLATFORM_TRUST_KEYS_PATH,
   BOT_CAP_CORE,
   BOT_CAP_REASONING,
   BOT_REASONING_EFFORTS,
@@ -28,10 +30,8 @@ import {
   PLATFORM_BOT_NODE_REGISTER_PATH,
   PLATFORM_BOT_NODE_REPORT_PATH,
   PLATFORM_BOT_NODE_PERSONAL_SYNC_PATH,
-  PLATFORM_BOT_TRUST_KEYS_PATH,
   b64urlEncode,
   base64Encode,
-  bootstrapBotTrust,
   botAuthEpochsEqual,
   botBindingIdFromDigest,
   botBindingIdInput,
@@ -43,7 +43,6 @@ import {
   botResourceId,
   botSigningBytes,
   botValueCanonicalJson,
-  canIssueBotLease,
   computeBotBindingId,
   computeBotOfferDigest,
   encodeBotFrame,
@@ -89,9 +88,6 @@ import {
   parseBotRpcArgs,
   parseBotServerFrame,
   parseBotSocketUrl,
-  parseBotTrustState,
-  recordBotSignedLifetime,
-  rotateBotKeyset,
   verifyBotAppProof,
   verifyBotNodeHttpProof,
   verifyBotNodeProof,
@@ -143,23 +139,10 @@ function makeFixture() {
   const leaseId = `lease_${b64urlEncode(randomBytes(16))}`;
   const opId = `op_${b64urlEncode(randomBytes(16))}`;
 
-  const keyset = {
-    schemaVersion: 1,
-    issuer: platformId,
-    version: 3,
+  const keyset = trustKeyset(platformId, [trustKey(gw.publicKey, { domain: "bot", notBefore: now - 60_000 })], {
     issuedAt: now - 60_000,
-    expiresAt: now + 6 * 86_400_000,
-    keys: [
-      {
-        kid: "gw_k1",
-        algorithm: "Ed25519",
-        publicKey: gw.publicKey,
-        purposes: ["bot-lease", "bot-policy", "bot-login-revocation"],
-        notBefore: now - 60_000,
-        expiresAt: now + 6 * 86_400_000,
-      },
-    ],
-  };
+    version: 3,
+  });
 
   const authEpoch = { account: 1, node: 1, registration: 1, botGrant: 1 };
   const bindingSubject = {
@@ -211,7 +194,7 @@ function makeFixture() {
       purpose: "bot-lease",
       issuer: platformId,
       audience: { kind: "bot-node", nodeId },
-      kid: "gw_k1",
+      kid: keyset.keys[0].kid,
       payload: leasePayload,
     },
     gw.privateKey,
@@ -278,7 +261,7 @@ function makeFixture() {
       purpose: "bot-policy",
       issuer: platformId,
       audience: { kind: "bot-node", nodeId },
-      kid: "gw_k1",
+      kid: keyset.keys[0].kid,
       payload: policyPayload,
     },
     gw.privateKey,
@@ -776,7 +759,7 @@ describe("bot/v1 cross-platform wire protocol", () => {
   });
 
   test("M3 control-plane path constants, Bot node HTTP challenge/proof and keyset trust rotation", () => {
-    assert.equal(PLATFORM_BOT_TRUST_KEYS_PATH, "/api/v1/trust/bot-keys");
+    assert.equal(PLATFORM_TRUST_KEYS_PATH, "/api/v1/trust/keys");
     assert.equal(PLATFORM_BOT_NODE_CHALLENGES_PATH, "/api/v1/bot-nodes/challenges");
     assert.equal(PLATFORM_BOT_NODE_REGISTER_PATH, "/api/v1/bot-nodes/register");
     assert.equal(PLATFORM_BOT_NODE_REPORT_PATH, "/api/v1/bot-nodes/report");
@@ -860,85 +843,13 @@ describe("bot/v1 cross-platform wire protocol", () => {
       false,
     );
 
-    // BotTrustState bootstrap, lifetime tracking and rotation
-    const keyset1 = {
-      schemaVersion: 1,
-      issuer: fx.platformId,
-      version: 1,
-      issuedAt: fx.now,
-      expiresAt: fx.now + 7 * 86_400_000,
-      keys: [
-        {
-          kid: fx.gw.fingerprint,
-          algorithm: "Ed25519",
-          publicKey: fx.gw.publicKey,
-          purposes: ["bot-lease", "bot-policy", "bot-login-revocation", "bot-keyset"],
-          notBefore: fx.now,
-          expiresAt: fx.now + 30 * 86_400_000,
-        },
-      ],
-    };
-    const trust1 = bootstrapBotTrust(keyset1);
-    assert.ok(trust1);
-    assert.deepEqual(parseBotTrustState(trust1), trust1);
-    assert.equal(canIssueBotLease(keyset1.keys[0], keyset1, fx.now), true);
-
-    const leaseSignedBy1 = signBot(
-      {
-        schemaVersion: 1,
-        purpose: "bot-lease",
-        issuer: fx.platformId,
-        audience: { kind: "bot-node", nodeId: fx.nodeId },
-        kid: fx.gw.fingerprint,
-        payload: fx.signedLease.payload,
-      },
-      fx.gw.privateKey,
-    );
-    const trustWithWater = recordBotSignedLifetime(trust1, leaseSignedBy1);
-    assert.ok(trustWithWater);
-    assert.equal(trustWithWater.keyHistory[0].maxSignedExpiresAt, fx.signedLease.payload.expiresAt);
-
-    const gw2 = genKey();
-    const keyset2 = {
-      schemaVersion: 1,
-      issuer: fx.platformId,
-      version: 2,
-      issuedAt: fx.now + 1000,
-      expiresAt: fx.now + 7 * 86_400_000,
-      keys: [
-        ...keyset1.keys,
-        {
-          kid: gw2.fingerprint,
-          algorithm: "Ed25519",
-          publicKey: gw2.publicKey,
-          purposes: ["bot-lease", "bot-policy", "bot-login-revocation", "bot-keyset"],
-          notBefore: fx.now + 1000 + 86_400_000,
-          expiresAt: fx.now + 31 * 86_400_000,
-        },
-      ],
-    };
-    const signedKs2 = signBot(
-      {
-        schemaVersion: 1,
-        purpose: "bot-keyset",
-        issuer: fx.platformId,
-        audience: { kind: "platform", platformId: fx.platformId },
-        kid: fx.gw.fingerprint,
-        payload: keyset2,
-      },
-      fx.gw.privateKey,
-    );
-    const rotated = rotateBotKeyset(trustWithWater, signedKs2, {
-      issuer: fx.platformId,
-      audience: { kind: "platform", platformId: fx.platformId },
-      time: { now: fx.now + 2000, lastTrustedNow: fx.now + 2000, trusted: true },
-      verify: verifyEd25519,
-    });
-    assert.equal(rotated.ok, true);
-    if (rotated.ok) {
-      assert.equal(rotated.value.keyset.version, 2);
-      assert.equal(rotated.value.keyHistory.length, 2);
-    }
+    // Bot objects verify against the unified trust keyset: bot-domain keys only, explicit revocation honored.
+    const dshOnly = { ...fx.keyset, keys: [{ ...fx.keyset.keys[0], domain: "dsh", purposes: ["business-lease"] }] };
+    const leaseContext = { purpose: "bot-lease", issuer: fx.platformId, audience: { kind: "bot-node", nodeId: fx.nodeId }, time: fx.time, verify: verifyEd25519 };
+    assert.equal(verifyBotSigned(fx.signedLease, { ...leaseContext, keyset: fx.keyset }).ok, true);
+    assert.equal(verifyBotSigned(fx.signedLease, { ...leaseContext, keyset: dshOnly }).error, "auth/invalid");
+    assert.equal(verifyBotSigned(fx.signedLease, { ...leaseContext, keyset: { ...fx.keyset, revokedKeys: [fx.keyset.keys[0].kid] } }).error, "auth/invalid");
+    assert.equal(verifyBotSigned(fx.signedLease, { ...leaseContext, keyset: fx.keyset, time: { ...fx.time, now: fx.keyset.expiresAt, lastTrustedNow: fx.keyset.expiresAt } }).error, "authority/unavailable");
   });
 
   test("M3 register/report/control/ack, App directory/connect and Bot push parsers enforce exact schemas", () => {

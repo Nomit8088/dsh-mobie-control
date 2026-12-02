@@ -8,6 +8,7 @@ import {
 } from "@dsh-mobile/protocol";
 import { botPrefKey, type BotHomePrefsStore } from "../store/bot-home-prefs.ts";
 import type { BotStore } from "../store/bot-store.ts";
+import { useAppStore } from "../store/AppStoreProvider.tsx";
 import { botAvatarPreset } from "../theme/appearance-identity.ts";
 import type { BotAvatarAccessory } from "../theme/bot-appearance.ts";
 import { BotIdentityFields } from "../ui/codex/BotAppearancePicker.tsx";
@@ -18,8 +19,10 @@ import { CodexSheet, SheetRow } from "../ui/codex/Sheet.tsx";
 import { personalBotError } from "../ui/codex/personal-bot-view.ts";
 import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
 import { useScreenInsets } from "../ui/hooks/useScreenInsets.ts";
+import { AppConnectionsModal } from "./AppConnectionsScreen.tsx";
 
 export type PersonalBotSettingsPage = "menu" | "identity" | "instructions" | "delete";
+type SettingsPage = PersonalBotSettingsPage | "connections";
 type ProfileMutation = Exclude<BotPersonalMutation, { type: "create" }>;
 
 export interface BotWorkbenchToggleOption {
@@ -67,7 +70,8 @@ export function PersonalBotSettings({
   const colors = useCodexColors();
   const fonts = useCodexFonts();
   const insets = useScreenInsets();
-  const [page, setPage] = useState<PersonalBotSettingsPage>(initialPage);
+  const platformAccount = useAppStore(state => state.deps.platformAccount);
+  const [page, setPage] = useState<SettingsPage>(initialPage);
   const [name, setName] = useState(item.displayName);
   const [avatar, setAvatar] = useState(item.avatar);
   const [accessoryDraft, setAccessoryDraft] = useState<BotAvatarAccessory | null>();
@@ -105,6 +109,10 @@ export function PersonalBotSettings({
   }, [initialPage, item.avatar, item.displayName, item.revision, pending, visible]);
 
   useEffect(() => {
+    if (page === "connections" && item.state !== "ready") setPage("menu");
+  }, [item.state, page]);
+
+  useEffect(() => {
     if (!visible || page !== "instructions" || !instructionsAvailable) return;
     const controller = new AbortController();
     settingsAbort.current = controller;
@@ -124,7 +132,7 @@ export function PersonalBotSettings({
     return () => controller.abort();
   }, [instructionsAvailable, instructionsAttempt, item.botId, item.nodeId, page, store, visible]);
 
-  function choose(next: PersonalBotSettingsPage) {
+  function choose(next: SettingsPage) {
     setError(null);
     setConflict(false);
     if (next === "identity" || next === "delete") setExpectedRevision(pending?.expectedRevision ?? item.revision);
@@ -219,6 +227,13 @@ export function PersonalBotSettings({
       busyRef.current = false;
       setBusy(false);
     }
+  }
+
+  if (page === "connections") {
+    return visible && platformAccount && item.state === "ready"
+      ? <AppConnectionsModal client={platformAccount} target={{ nodeId: item.nodeId, botId: item.botId, displayName: item.displayName }}
+        onClose={() => choose("menu")} />
+      : null;
   }
 
   const validName = name.trim().length > 0 && [...name.trim()].length <= BOT_PERSONAL_MAX_NAME;
@@ -323,6 +338,9 @@ export function PersonalBotSettings({
             ) : (
               <Hint style={{ marginHorizontal: metrics.space.xl }}>使用说明需在 Bot 在线对话中编辑。</Hint>
             )
+          ) : null}
+          {item.state === "ready" && platformAccount?.getAuthorizedSession() ? (
+            <SheetRow title="连接应用" onPress={() => choose("connections")} />
           ) : null}
           {deliverablesOption && deliverablesOption.count > 0 ? (
             <SheetRow

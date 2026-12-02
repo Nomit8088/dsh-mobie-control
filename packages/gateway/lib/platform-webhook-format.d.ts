@@ -1,6 +1,6 @@
 import type { BotPushKind, PushKind, WebhookChannel, WebhookErrorCode } from '@dsh-mobile/protocol';
 import type { WebhookHttpRequest, WebhookHttpResult } from './platform-webhook-net.ts';
-export type WebhookEventKind = PushKind | 'webhook/test';
+export type WebhookEventKind = PushKind | 'webhook/test' | 'system/trust';
 export interface WebhookNotificationContext {
     kind: WebhookEventKind;
     hostId: string;
@@ -8,6 +8,8 @@ export interface WebhookNotificationContext {
     occurredAt: number;
     expiresAt: number;
     deliveryId: string;
+    /** System alerts only: fixed, detail-free summary chosen by the Gateway. */
+    systemSummary?: string;
 }
 export interface BotWebhookNotificationContext {
     kind: BotPushKind;

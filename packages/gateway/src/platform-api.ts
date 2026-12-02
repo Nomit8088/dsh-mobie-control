@@ -5,7 +5,7 @@ import {
   BOT_CONTROL_MAX_WAIT_MS, BOT_NODE_IDENTITY_HEADER, BOT_NODE_POLL_HEADER, BOT_NODE_PROOF_HEADER,
   PLATFORM_APP_BOTS_PATH, PLATFORM_APP_BOT_PUSH_PREFERENCES_PATH, PLATFORM_APP_BOT_PUSH_RESOLVE_PATH, PLATFORM_APP_BOT_PUSH_STATUS_PATH,
   PLATFORM_BOT_CONNECT_PATH, PLATFORM_BOT_NODE_CHALLENGES_PATH, PLATFORM_BOT_NODE_CONTROL_ACKS_PATH, PLATFORM_BOT_NODE_CONTROL_PATH,
-  PLATFORM_BOT_NODE_PUSH_EVENTS_PATH, PLATFORM_BOT_NODE_REGISTER_PATH, PLATFORM_BOT_NODE_REPORT_PATH, PLATFORM_BOT_TRUST_KEYS_PATH,
+  PLATFORM_BOT_NODE_PUSH_EVENTS_PATH, PLATFORM_BOT_NODE_REGISTER_PATH, PLATFORM_BOT_NODE_REPORT_PATH, PLATFORM_TRUST_KEYS_PATH,
   PLATFORM_APP_PERSONAL_BOTS_PATH, PLATFORM_APP_PERSONAL_BOT_OPERATIONS_PATH, PLATFORM_BOT_NODE_PERSONAL_SYNC_PATH,
   parseBotPersonalMutation, parseBotPersonalNodeSyncRequest,
   botCanonicalJson, isBotNodeId, isPlatformBase64url,
@@ -24,8 +24,12 @@ import {
   PLATFORM_PUSH_CAPABILITIES_VERSION, PLATFORM_PUSH_CAPABILITIES_VERSION_HEADER,
   parsePushChannelRequest, parsePushPreferencesRequest, parsePushResolveRequest, parsePushStatusRequest, parsePushEventRequest, parsePushRecipientsRequest,
   parseWebhookDeleteRequest, parseWebhookSaveRequest, parseWebhookTestRequest,
+  PLATFORM_APP_CONNECTIONS_PATH, PLATFORM_BOT_NODE_CONNECTIONS_PATH, PLATFORM_GITHUB_CONNECT_CALLBACK_PATH,
+  botAuthEpochsEqual, parseAppConnectionRequest, parseBotConnectionSearchRequest, verifyBotSigned,
   type BotNodeProofPurpose, type BusinessLease, type HostPolicySnapshot,
 } from '@dsh-mobile/protocol';
+/** Unauthenticated trust health for external monitors. */
+export const PLATFORM_TRUST_HEALTH_PATH = '/healthz/trust' as const;
 import { PlatformOverlay } from './platform-overlay.ts';
 import { PlatformAuth } from './platform-auth.ts';
 import { PlatformBots, PlatformBotProofs, type BotNodeProofIdentity } from './platform-bots.ts';
@@ -160,7 +164,7 @@ export class PlatformApi {
     this.proofs = new PlatformProofs(store);
     this.botProofs = new PlatformBotProofs(store);
     this.versions = new PlatformVersionInventory(store, control);
-    this.web = new PlatformWeb(store, auth, control, this.versions, overlay, push.webhooks, bots);
+    this.web = new PlatformWeb(store, auth, control, this.versions, overlay, push.webhooks, bots, signing.trust);
     this.releaseWeb = new PlatformReleaseWeb(store, auth, control, this.versions, releases);
   }
 
@@ -280,21 +284,18 @@ export class PlatformApi {
       const v2 = header(req, PLATFORM_PUSH_CAPABILITIES_VERSION_HEADER) === PLATFORM_PUSH_CAPABILITIES_VERSION;
       jsonResponse(res, 200, this.push.capabilities(v2)); return;
     }
-    if (method === 'GET' && path === '/api/v1/trust/keys') {
+    if (method === 'GET' && path === PLATFORM_TRUST_KEYS_PATH) {
       emptyBody(req);
-      const value = header(req, 'x-platform-keyset-version');
-      const version = value === undefined ? undefined : Number(value);
-      requirePlatform(version === undefined || (String(version) === value && positiveCheck(version)));
       this.store.rate('trust:keys', 600, 60_000);
-      jsonResponse(res, 200, this.signing.keyset(version)); return;
+      jsonResponse(res, 200, this.signing.bundle()); return;
     }
-    if (method === 'GET' && path === PLATFORM_BOT_TRUST_KEYS_PATH) {
+    if (method === 'GET' && path === PLATFORM_TRUST_HEALTH_PATH) {
       emptyBody(req);
-      const value = header(req, 'x-platform-keyset-version');
-      const version = value === undefined ? undefined : Number(value);
-      requirePlatform(version === undefined || (String(version) === value && positiveCheck(version)));
-      this.store.rate('trust:bot-keys', 600, 60_000);
-      jsonResponse(res, 200, this.signing.botKeyset(version)); return;
+      this.store.rate('trust:health', 600, 60_000);
+      // Public and detail-free: no kid, path or error text; red is 503 for external monitors.
+      const status = this.signing.trust.status();
+      const body = { status: status.level, timeToImpactMs: Math.max(0, status.impactAt - status.now), reason: status.impactReason };
+      jsonResponse(res, status.level === 'red' ? 503 : 200, body); return;
     }
     if (method === 'POST' && path === '/api/v1/trust/time') {
       this.store.rate('trust:time', 600, 60_000);

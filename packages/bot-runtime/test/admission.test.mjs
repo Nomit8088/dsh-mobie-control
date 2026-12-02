@@ -23,6 +23,7 @@ import {
   signBotEnvelope,
   validateBotRuntimeConfig,
 } from "../lib/index.js";
+import { botKid, botTrustState } from "./trust-helper.mjs";
 
 function createAdmissionFixture(overrides = {}) {
   const dir = mkdtempSync(join(tmpdir(), "cetus-m1-admission-"));
@@ -71,26 +72,10 @@ function createAdmissionFixture(overrides = {}) {
     ],
   });
 
-  const keyset = {
-    schemaVersion: 1,
-    issuer: platformId,
-    version: 2,
-    issuedAt: baseNow - 60_000,
-    expiresAt: baseNow + 6 * 86_400_000,
-    keys: [
-      {
-        kid: "gw_bot_k1",
-        algorithm: "Ed25519",
-        publicKey: gatewayKey.publicKeyB64Url,
-        purposes: ["bot-lease", "bot-policy", "bot-login-revocation"],
-        notBefore: baseNow - 60_000,
-        expiresAt: baseNow + 6 * 86_400_000,
-      },
-    ],
-  };
+  const keyset = botTrustState(platformId, gatewayKey.publicKeyB64Url, baseNow);
 
   ledger.advanceTrustedClock(baseNow, baseNow);
-  ledger.saveKeyset(keyset, baseNow);
+  ledger.saveTrustState(keyset, baseNow);
 
   const defaultEpoch = overrides.leaseEpoch ?? {
     account: 1,
@@ -134,7 +119,7 @@ function createAdmissionFixture(overrides = {}) {
         purpose: "bot-lease",
         issuer: platformId,
         audience: { kind: "bot-node", nodeId },
-        kid: "gw_bot_k1",
+        kid: botKid(gatewayKey.publicKeyB64Url),
         payload: leasePayload,
       },
       gatewayKey.privateKey,
@@ -248,7 +233,7 @@ function createAdmissionFixture(overrides = {}) {
         purpose: "bot-policy",
         issuer: platformId,
         audience: { kind: "bot-node", nodeId },
-        kid: "gw_bot_k1",
+        kid: botKid(gatewayKey.publicKeyB64Url),
         payload: policyPayload,
       },
       gatewayKey.privateKey,

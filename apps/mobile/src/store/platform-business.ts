@@ -440,7 +440,7 @@ export class PlatformBusinessStore {
           lease: activation.value.signedLease, bindingId: binding.bindingId, connectionNonce: nonce,
           deviceId: subject.deviceId, deviceKeyFingerprint: subject.deviceKeyFingerprint, hostId: subject.hostId,
           hostKeyFingerprint: binding.hostKeyFingerprint, hostPublicKey: binding.hostPublicKey,
-          platformId: subject.platformId, origin: subject.platformOrigin, keyset: () => account.getTrust()?.keyset ?? null,
+          platformId: subject.platformId, origin: subject.platformOrigin, keyset: () => account.getEffectiveKeyset(),
           sign: (message) => options.crypto.signText(fromUtf8(message)), verify: platformEd25519Verify,
           sha256Hex: (bytes) => toHex(sha256(bytes)), time: () => account.sampleTrustedTime(), isCurrent: bindingCurrent,
         },

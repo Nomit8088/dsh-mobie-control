@@ -16,6 +16,9 @@ export function failureLabel(failure: Failure, fallbackStage: string): string {
     case "ERR_TLS_PIN_MISMATCH": reason = "实例证书指纹不匹配，请联系管理员核对绑定"; break;
     case "auth/expired": reason = "授权已过期，请核对登录状态后重新申请"; break;
     case "authority/unavailable": reason = "平台授权服务暂不可用，请稍后刷新或联系管理员"; break;
+    case "authority/signing-unavailable": reason = "平台签名服务故障，请联系管理员查看“签名与信任”"; break;
+    case "trust/stale": reason = "本机信任信息已过期，联网后会自动更新，请稍后重试"; break;
+    case "auth/key-revoked": reason = "平台签名密钥已撤销，请重新绑定电脑"; break;
     case "rate/limited": reason = "平台请求过于频繁，请稍后重试"; break;
     case "device/not-approved": reason = "手机登记尚未获批或已失效，请检查登记"; break;
     case "instance/mode-blocked": reason = "实例模式受限，请联系管理员核对模式或等待变更完成"; break;
@@ -33,12 +36,42 @@ export function failureLabel(failure: Failure, fallbackStage: string): string {
         case "storage": reason = "本机安全存储失败，请重试"; break;
         case "time-untrusted": case "lease-invalid": reason = "无法验证平台时间或租约，请重新校时并连接"; break;
         case "binding-unavailable": case "binding-invalid": reason = "可信实例绑定不可用，请联系管理员"; break;
-        case "connection-unavailable": reason = "实例连接未完成，请检查内置网络或稍后重试"; break;
+        case "connection-unavailable": reason = "还没连上这台电脑，不用重新绑定"; break;
         default: reason = failure.status === 400 ? "平台未接受请求，请核对输入" : "平台请求未完成";
       }
   }
   const detail = failure.detail === "missing-member" || failure.detail === "missing-phone-grant" ? failure.detail : undefined;
   return [failure.stage ?? fallbackStage, reason, failure.status && `HTTP ${failure.status}`, code ?? failure.error, detail].filter(Boolean).join(" · ");
+}
+
+/** Short retries after a socket that opens and immediately closes. Transport failures keep trying. */
+export const FOREGROUND_CONNECT_RETRY_MS = [1000, 3000, 8000] as const;
+export const FOREGROUND_TRANSPORT_RETRY_MS = [1000, 3000, 8000, 15000, 30000, 60000] as const;
+
+export function foregroundConnectRetryMs(attempts: number, outcome: "ok" | "retry" | "stop"): number | null {
+  if (outcome === "stop") return null;
+  if (outcome === "ok") return FOREGROUND_CONNECT_RETRY_MS[attempts] ?? null;
+  return FOREGROUND_TRANSPORT_RETRY_MS[Math.min(attempts, FOREGROUND_TRANSPORT_RETRY_MS.length - 1)] ?? 60_000;
+}
+
+export function homeConnectionLabel(input: {
+  showConnecting: boolean;
+  connecting: boolean;
+  networkReady: boolean;
+  offlineLabel: string | null;
+  denied: boolean;
+  notice: string;
+  presence: "online" | "offline" | "unknown";
+}): string {
+  if (input.showConnecting) {
+    if (!input.connecting && !input.networkReady) return "正在恢复手机网络…";
+    return input.notice ? `正在重试 · ${input.notice}` : "正在连接电脑…";
+  }
+  if (input.offlineLabel) return input.notice ? `${input.offlineLabel} · ${input.notice}` : input.offlineLabel;
+  if (input.denied) return "此手机未获电脑访问权限";
+  if (input.notice) return input.notice;
+  if (input.presence === "online") return "电脑在线 · 手机未连接";
+  return "电脑未连接 · 状态未知";
 }
 
 const timingLabels = { syncTime: "可信时间", binding: "绑定", activate: "租约", ws: "WSS", handshake: "握手",

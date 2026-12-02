@@ -11,6 +11,7 @@ import { PlatformHttpError, platformId, requirePlatform } from './platform-commo
 import type { PlatformControl } from './platform-control.ts';
 import type { PlatformStore } from './platform-store.ts';
 import { buildWebhookRequest, evaluateWebhookResponse } from './platform-webhook-format.ts';
+import type { TrustStatus } from './trust-authority.ts';
 import { createSecureWebhookTransport, maskWebhookUrl, parseWebhookUrl, type WebhookTransport } from './platform-webhook-net.ts';
 
 const MAX_WEBHOOKS_GLOBAL = 4_096;
@@ -325,6 +326,34 @@ export class PlatformWebhook {
       httpStatus: evaluation.httpStatus,
       webhook,
     };
+  }
+
+  /**
+   * Trust health transition alert. Delivered best-effort to enabled webhooks of
+   * active ADMIN accounts only, regardless of their event-kind filter. The body
+   * carries only the level and remaining time; never kids, paths or errors.
+   */
+  notifyTrustHealth(previous: TrustStatus['level'], status: TrustStatus): void {
+    if (!this.enabled) return;
+    const rows = this.store.transaction(() => this.all<WebhookRow>(`SELECT w.* FROM platform_push_webhooks w
+      JOIN platform_users u ON u.account_id=w.account_id
+      WHERE w.enabled=1 AND u.status='active' AND u.role='admin' AND (w.circuit_open_until IS NULL OR w.circuit_open_until<=?)
+      ORDER BY w.created_at`, status.now));
+    const hours = Math.max(0, Math.floor((status.impactAt - status.now) / 3_600_000));
+    const summary = status.level === 'green'
+      ? `签名信任已恢复正常（${previous} → green）。`
+      : `签名信任状态：${status.level}（${previous} → ${status.level}），约 ${hours} 小时后影响业务。请登录 Gateway 管理台查看“签名与信任”页。`;
+    for (const row of rows) {
+      const req = buildWebhookRequest(row.channel, row.url, row.secret, {
+        kind: 'system/trust', hostId: `h_${'0'.repeat(32)}`, hostDisplayName: 'Cetus Gateway', occurredAt: status.now,
+        expiresAt: status.now + 3_600_000, deliveryId: opaqueId('wd_'), systemSummary: summary,
+      }, status.now);
+      void this.transport.send(req, AbortSignal.timeout(10_000)).then(result => {
+        const evaluation = evaluateWebhookResponse(row.channel, result);
+        this.store.transaction(now => this.store.audit(now, 'webhook.trust-alert', 'local:planner', row.webhook_id,
+          platformCanonicalJson({ level: status.level, ok: evaluation.outcome === 'accepted', errorCode: evaluation.errorCode })));
+      }).catch(() => undefined);
+    }
   }
 
   accountRecipients(hostId: string, kind: PushKind, now: number): PushAccountRecipient[] {

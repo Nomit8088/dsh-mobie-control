@@ -2,8 +2,8 @@
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
-import { b64urlEncode } from "@dsh-mobile/protocol";
-import { createBotRuntimeServer, loadBotRuntimeConfig } from "@dsh-mobile/bot-runtime";
+import { b64urlEncode } from "../../packages/mobile-protocol/lib/index.js";
+import { createBotRuntimeServer, loadBotRuntimeConfig } from "../../packages/bot-runtime/lib/index.js";
 
 function loadOrCreateNodeKeyPair(keyPath, autoInit) {
   let privateKey;

@@ -24,14 +24,13 @@ export declare const PLATFORM_MAX_LIFETIME_MS = 86400000;
 export declare const PLATFORM_CLOCK_TOLERANCE_MS = 5000;
 export declare const PLATFORM_REPLAY_RETENTION_MS = 300000;
 export declare const PLATFORM_CHALLENGE_LIFETIME_MS = 60000;
-export declare const PLATFORM_KEYSET_LIFETIME_MS = 604800000;
 export declare const PLATFORM_KEY_PREPUBLISH_MS = 86400000;
 export declare const PLATFORM_MAX_SIGNED_BYTES = 1048576;
 export declare const PLATFORM_MAX_HTTP_BODY_BYTES = 65536;
 export declare const PLATFORM_MAX_MEMBERS = 1000;
 export declare const PLATFORM_MAX_GRANTS = 10000;
 export declare const PLATFORM_MAX_REVOCATIONS = 10000;
-export declare const PLATFORM_ERROR_CODES: readonly ["request/invalid", "request/too-large", "auth/invalid", "auth/expired", "auth/purpose", "auth/audience", "auth/issuer", "auth/unknown-kid", "auth/replay", "auth/time-untrusted", "trust/rollback", "trust/key-conflict", "permission/denied", "device/not-approved", "resource/not-found", "revision/conflict", "operation/conflict", "instance/mode-blocked", "account/last-admin", "rate/limited", "authority/unavailable", "overlay/already-enrolled", "overlay/mismatch", "overlay/unavailable"];
+export declare const PLATFORM_ERROR_CODES: readonly ["request/invalid", "request/too-large", "auth/invalid", "auth/expired", "auth/purpose", "auth/audience", "auth/issuer", "auth/unknown-kid", "auth/replay", "auth/time-untrusted", "trust/rollback", "trust/key-conflict", "trust/stale", "trust/signature", "auth/key-revoked", "permission/denied", "device/not-approved", "resource/not-found", "revision/conflict", "operation/conflict", "instance/mode-blocked", "account/last-admin", "rate/limited", "authority/unavailable", "authority/signing-unavailable", "overlay/already-enrolled", "overlay/mismatch", "overlay/unavailable"];
 export type PlatformErrorCode = typeof PLATFORM_ERROR_CODES[number];
 export type PlatformResult<T> = {
     ok: true;
@@ -284,22 +283,6 @@ export interface PlatformProof {
     challenge: PlatformChallenge;
     keyFingerprint: string;
 }
-export interface PlatformKey {
-    kid: string;
-    algorithm: 'Ed25519';
-    publicKey: string;
-    purposes: PlatformPurpose[];
-    notBefore: number;
-    expiresAt: number;
-}
-export interface PlatformKeyset {
-    schemaVersion: 1;
-    issuer: string;
-    version: number;
-    issuedAt: number;
-    expiresAt: number;
-    keys: PlatformKey[];
-}
 export interface PlatformTimeRequest {
     schemaVersion: 1;
     challengeId: string;
@@ -332,7 +315,6 @@ export interface PlatformPayloads {
     'business-lease': BusinessLease;
     'host-policy': HostPolicySnapshot;
     'login-revocation': LoginRevocation;
-    keyset: PlatformKeyset;
     'app-proof': PlatformProof;
     'host-proof': PlatformProof;
     'platform-time': PlatformTimeResponse;
@@ -390,7 +372,6 @@ export declare const parseBusinessOperation: (v: unknown) => BusinessOperation |
 export declare const parseSessionAccess: (v: unknown) => SessionAccess | null;
 export declare const parsePlatformChallenge: (v: unknown) => PlatformChallenge | null;
 export declare const parsePlatformProof: (v: unknown) => PlatformProof | null;
-export declare const parsePlatformKeyset: (v: unknown) => PlatformKeyset | null;
 export declare const parsePlatformSigned: (v: unknown) => {
     schemaVersion: 1;
     purpose: "business-lease";
@@ -414,14 +395,6 @@ export declare const parsePlatformSigned: (v: unknown) => {
     audience: PlatformAudience;
     kid: string;
     payload: LoginRevocation;
-    signature: string;
-} | {
-    schemaVersion: 1;
-    purpose: "keyset";
-    issuer: string;
-    audience: PlatformAudience;
-    kid: string;
-    payload: PlatformKeyset;
     signature: string;
 } | {
     schemaVersion: 1;

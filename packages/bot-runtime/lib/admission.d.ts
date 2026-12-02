@@ -1,5 +1,5 @@
 import { createPrivateKey, type KeyObject } from "node:crypto";
-import { type BotAcceptedFrame, type BotAccessRevokedReason, type BotActiveTurnSnapshot, type BotAuthEpoch, type BotBinding, type BotChallengeFrame, type BotContextV1, type BotDefinitionPolicyEntry, type BotErrorCode, type BotHandshakeRejectCode, type BotHelloFrame, type BotKeyset, type BotLease, type BotNodePolicySnapshot, type BotOfferFrame, type BotPurpose, type BotRejectedFrame, type BotSha256Hex, type BotSigned, type BotSubjectEpochEntry, type BotUnsigned, type BotVerify, type PlatformTime } from "@dsh-mobile/protocol";
+import { type BotAcceptedFrame, type BotAccessRevokedReason, type BotActiveTurnSnapshot, type BotAuthEpoch, type BotBinding, type BotChallengeFrame, type BotContextV1, type BotDefinitionPolicyEntry, type BotErrorCode, type BotHandshakeRejectCode, type BotHelloFrame, type TrustKeyset, type BotLease, type BotNodePolicySnapshot, type BotOfferFrame, type BotPurpose, type BotRejectedFrame, type BotSha256Hex, type BotSigned, type BotSubjectEpochEntry, type BotUnsigned, type BotVerify, type PlatformTime } from "@dsh-mobile/protocol";
 import { type BotRuntimeConfig, type EffectiveBotDefinition } from "./config.ts";
 import type { BotLedger } from "./ledger.ts";
 import type { BotActorScope } from "./types.ts";
@@ -28,6 +28,8 @@ export interface BotAuthenticatedSession {
     readonly authEpoch: BotAuthEpoch;
     readonly leaseExpiresAt: number;
     readonly loginAbsoluteExpiresAt: number;
+    /** Server-only accessor for the original authenticated envelope. */
+    readonly getSignedLease: () => BotSigned<"bot-lease">;
     readonly scope: BotActorScope;
     readonly context: BotContextV1;
 }
@@ -67,7 +69,7 @@ export interface BotAdmissionControllerOptions {
     readonly nodeKeyPair: Ed25519KeyPair;
     readonly ledger: BotLedger;
     readonly getTime: () => PlatformTime;
-    readonly getKeyset?: () => BotKeyset | null;
+    readonly getKeyset?: () => TrustKeyset | null;
     readonly getSignedPolicy?: () => BotSigned<"bot-policy"> | null;
     readonly getActiveTurnSnapshot?: (botId: string, accountId: string) => BotActiveTurnSnapshot | null;
 }
@@ -96,7 +98,7 @@ export declare class BotAdmissionController {
      * persisted in `ledger.sqlite`. Any clock rollback below `lastTrustedNow` fails closed.
      */
     getEffectiveTime(): PlatformTime;
-    getKeyset(): BotKeyset | null;
+    getKeyset(): TrustKeyset | null;
     getSignedPolicyEnvelope(): BotSigned<"bot-policy"> | null;
     /**
      * Verifies a Gateway-signed `BotNodePolicySnapshot`, persists it into `ledger.sqlite`,

@@ -22,6 +22,7 @@ import type { SessionRecoveryStatus } from "./PlatformCachedChatScreen.tsx";
 import { requestAvatarMotion, type AvatarMotionRequest } from "../ui/brand/avatar-motion.ts";
 import { WhaleModeSwitcher } from "../ui/brand/WhaleModeSwitcher.tsx";
 import { BotHomeSection, resolveDisplayBots } from "../ui/codex/BotHomeSection.tsx";
+import { BotHomeToolbar } from "../ui/codex/BotHomeToolbar.tsx";
 import { CachedHomeSessions } from "../ui/codex/CachedHomeSessions.tsx";
 import { ComputerIcon } from "../ui/codex/ComputerIcon.tsx";
 import { GlobalInboxSheet, type GlobalInboxHostEntry } from "../ui/codex/GlobalInboxSheet.tsx";
@@ -31,12 +32,14 @@ import { ActionButton, Hint, ListRow, text } from "../ui/codex/Primitives.tsx";
 import { CodexSheet, Drawer, SheetRow } from "../ui/codex/Sheet.tsx";
 import { WorkbenchBotsSection } from "../ui/codex/WorkbenchBotsSection.tsx";
 import { DotIcon, FileIcon, GearIcon, InboxIcon, LaptopIcon, MenuIcon, PlusIcon, PowerIcon, RefreshIcon, SearchIcon, SparkIcon } from "../ui/codex/icons.tsx";
-import { failureLabel, instanceAvailability } from "../ui/codex/platform-account-view.ts";
+import { failureLabel, foregroundConnectRetryMs, homeConnectionLabel, instanceAvailability } from "../ui/codex/platform-account-view.ts";
 import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
 import { ToastHost } from "../ui/components/ToastHost.tsx";
 import { useBotHomePrefs } from "../ui/hooks/useBotHomePrefs.ts";
 import { screenEdges, useScreenInsets } from "../ui/hooks/useScreenInsets.ts";
 import { useLayoutFrame } from "../ui/hooks/useLayoutFrame.ts";
+import { KeyboardViewport } from "../ui/hooks/KeyboardViewport.tsx";
+import { AppConnectionsModal } from "./AppConnectionsScreen.tsx";
 
 interface HomeStateProps {
   visible: boolean;
@@ -70,7 +73,7 @@ const noSubscription = () => () => {};
 const noBotSnapshot = (): BotStoreSnapshot | null => null;
 const emptyRecent: RecentSnapshot = { preferredHostId: null, autoConnectSuppressed: false, hosts: [] };
 const noRecent = () => emptyRecent;
-const retryDelays = [1000, 3000, 8000] as const;
+
 
 function retryable(failure: ConnectFailure) {
   if (hostAccessDenied(failure)) return false;
@@ -132,6 +135,8 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
   const [notice, setNotice] = useState("");
   const dial = useRef<{ hostId: string; controller: AbortController } | null>(null);
   const [drawer, setDrawer] = useState(false);
+  const [botQuery, setBotQuery] = useState("");
+  const [connectionsOpen, setConnectionsOpen] = useState(false);
   const [computerPicker, setComputerPicker] = useState(false);
   const [inboxOpen, setInboxOpen] = useState(false);
   const [inboxOpening, setInboxOpening] = useState<string | null>(null);
@@ -238,7 +243,6 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
       if (forceDial) setForcedHost(null);
       setNotice("");
       // A successful socket that closes immediately also consumes a retry until it stays connected.
-      const delay = retryDelays[attempts];
       void business.connect({ hostId: targetHostId, displayName: targetOriginalName, registrationId, signal })
         .catch(() => ({ ok: false, error: "connection-unavailable" } as const)).then((result: PlatformBusinessConnectResult) => {
           if (signal.aborted || !isCurrentHome() || dial.current?.controller !== controller) return;
@@ -247,8 +251,8 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
             const label = computerPresentation(directory?.getSnapshot() ?? emptyComputers(), targetHostId, targetOriginalName).title;
             setNotice(failureLabel(result, `连接${label}`));
           }
-          setRetry({ hostId: targetHostId, attempts: attempts + 1,
-            nextAt: delay !== undefined && (result.ok || retryable(result)) ? Date.now() + delay : null });
+          const delay = foregroundConnectRetryMs(attempts, result.ok ? "ok" : retryable(result) ? "retry" : "stop");
+          setRetry({ hostId: targetHostId, attempts: attempts + 1, nextAt: delay === null ? null : Date.now() + delay });
         }).finally(() => {
           if (dial.current?.controller !== controller) return;
           dial.current = null;
@@ -377,9 +381,10 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
     && !admissionBlocked && targetRetry?.nextAt !== null && (!selectedOffline || forceDial);
   const showConnecting = connectingId !== null || waitingForConnection;
   const offlineLabel = selectedOffline && selectedComputer ? `${selectedComputer.title} 离线` : null;
-  const connectionLabel = showConnecting ? (connectingId || ready ? "正在连接电脑…" : "正在恢复手机网络…")
-    : offlineLabel || (targetDenied ? "此手机未获电脑访问权限" : notice ? "暂时无法连接电脑"
-      : selectedPresence === "online" ? "电脑在线 · 手机未连接" : "电脑未连接 · 状态未知");
+  const connectionLabel = homeConnectionLabel({
+    showConnecting, connecting: connectingId !== null, networkReady: ready, offlineLabel,
+    denied: targetDenied, notice, presence: selectedPresence,
+  });
   const listNotice = instances.failure && failureLabel(instances.failure, "查询电脑");
   const cachedHost = selectedComputer?.cached;
   const cachedScope = cachedHost && recent?.getCachedScope(cachedHost.hostId);
@@ -464,6 +469,9 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
   );
   const canSwitchMode = hasWorkbench && hasBotSurface;
   const showBotHome = Boolean(botStore) && (!hasWorkbench || (canSwitchMode && botPrefs.homeMode === "bots"));
+  useEffect(() => {
+    if (!visible || !showBotHome) setConnectionsOpen(false);
+  }, [showBotHome, visible]);
   const toggleHomeMode = useCallback(() => {
     if (!canSwitchMode || !botPrefsStore) return;
     Keyboard.dismiss();
@@ -590,6 +598,22 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
       {instances.failure && <ActionButton label="重新查询" style={{ alignSelf: "flex-start" }} onPress={refreshComputers} disabled={listing} />}
     </View>}
   </>;
+  const refreshingBots = botState?.refreshingDirectory === true || personal?.refreshing === true;
+  const botHomeSection = showBotHome && botStore ? <BotHomeSection
+    snapshot={botState}
+    botStore={botStore}
+    prefs={botPrefs}
+    prefsStore={botPrefsStore}
+    hasWorkbench={hasWorkbench}
+    onOpenBot={openBot}
+    onCreateBot={openCreateBot}
+    onOpenDrawer={() => { Keyboard.dismiss(); setDrawer(true); }}
+    onRefresh={refreshBotsAndDirectory}
+    onToast={showToast}
+    searchQuery={botQuery}
+    rail={frame.landscape ? { width: frame.railWidth, refreshing: refreshingBots, onRefresh: refreshBotsAndDirectory } : undefined}
+  /> : null;
+
   return <View style={{ flex: 1, backgroundColor: colors.bg, ...screenEdges(insets) }}>
     {showBotHome && botStore ? <>
       <View style={styles.header}>
@@ -627,44 +651,18 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
           )}
         </View>
       </View>
-      {frame.landscape ? <BotHomeSection
-        snapshot={botState}
-        botStore={botStore}
-        prefs={botPrefs}
-        prefsStore={botPrefsStore}
-        hasWorkbench={hasWorkbench}
-        onOpenBot={openBot}
-        onCreateBot={openCreateBot}
-        onOpenDrawer={() => { Keyboard.dismiss(); setDrawer(true); }}
-        onRefresh={refreshBotsAndDirectory}
-        onToast={showToast}
-        rail={{ width: frame.railWidth, refreshing: botState?.refreshingDirectory === true || personal?.refreshing === true, onRefresh: refreshBotsAndDirectory, bottomInset: insets.bottom }}
-      /> : <ScrollView
-        style={{ flex: 1 }}
-        contentContainerStyle={{ paddingBottom: Math.max(insets.bottom, metrics.space.xl) }}
-        keyboardShouldPersistTaps="handled"
-        refreshControl={
-          <RefreshControl
-            refreshing={botState?.refreshingDirectory === true || personal?.refreshing === true}
-            onRefresh={refreshBotsAndDirectory}
-            colors={[colors.text]}
-            tintColor={colors.text}
-          />
-        }
-      >
-        <BotHomeSection
-          snapshot={botState}
-          botStore={botStore}
-          prefs={botPrefs}
-          prefsStore={botPrefsStore}
-          hasWorkbench={hasWorkbench}
-          onOpenBot={openBot}
-          onCreateBot={openCreateBot}
-          onOpenDrawer={() => { Keyboard.dismiss(); setDrawer(true); }}
-          onRefresh={refreshBotsAndDirectory}
-          onToast={showToast}
-        />
-      </ScrollView>}
+      <KeyboardViewport>
+        {frame.landscape ? botHomeSection : <ScrollView style={{ flex: 1 }} keyboardShouldPersistTaps="handled"
+          refreshControl={<RefreshControl refreshing={refreshingBots} onRefresh={refreshBotsAndDirectory}
+            colors={[colors.text]} tintColor={colors.text} />}>
+          {botHomeSection}
+        </ScrollView>}
+        <BotHomeToolbar query={botQuery} onQueryChange={setBotQuery} onOpenConnections={() => {
+          Keyboard.dismiss();
+          setConnectionsOpen(true);
+        }} />
+      </KeyboardViewport>
+      {visible && connectionsOpen ? <AppConnectionsModal client={client} onClose={() => setConnectionsOpen(false)} /> : null}
     </> : frame.landscape ? <>
       {workbenchChrome(openLandscapeSearch)}
       <View style={{ flex: 1, flexDirection: "row", minHeight: 0 }}>

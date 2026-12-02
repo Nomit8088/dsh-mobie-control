@@ -10,6 +10,7 @@ export declare function platformWebSession(req: IncomingMessage): {
     csrf: string;
 } | null;
 import type { PlatformOverlay } from './platform-overlay.ts';
+import { type TrustAuthority } from './trust-authority.ts';
 export declare class PlatformWeb {
     private readonly overlay?;
     private readonly store;
@@ -20,7 +21,8 @@ export declare class PlatformWeb {
     private readonly versions;
     private readonly webhooks;
     private readonly bots;
-    constructor(store: PlatformStore, auth: PlatformAuth, control: PlatformControl, versions?: PlatformVersionInventory, overlay?: PlatformOverlay, webhooks?: PlatformWebhook, bots?: PlatformBots);
+    private readonly trust?;
+    constructor(store: PlatformStore, auth: PlatformAuth, control: PlatformControl, versions?: PlatformVersionInventory, overlay?: PlatformOverlay, webhooks?: PlatformWebhook, bots?: PlatformBots, trust?: TrustAuthority);
     private renderWebhooksPage;
     private parseWebhookForm;
     private versionItems;
@@ -32,5 +34,10 @@ export declare class PlatformWeb {
     private saveNas;
     private submitBotAdminOperation;
     private controlIntent;
+    /**
+     * Trust operator actions. Each calls the same TrustAuthority method as the planner
+     * timer; emergency revocation additionally re-verifies the admin password.
+     */
+    private trustAction;
     handle(req: IncomingMessage, res: ServerResponse, path: string): Promise<boolean>;
 }

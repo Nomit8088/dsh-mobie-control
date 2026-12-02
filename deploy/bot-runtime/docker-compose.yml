@@ -27,7 +27,7 @@ services:
       BOT_CONFIG_PATH: /etc/cetus-bot/bots.json
       BOT_NODE_KEY_PATH: /etc/cetus-bot/node-ed25519.pem
       BOT_DATA_DIR: /var/lib/cetus-bot
-      BOT_LISTEN_HOST: 127.0.0.1
+      BOT_LISTEN_HOST: ${BOT_LISTEN_HOST:-0.0.0.0}
       BOT_LISTEN_PORT: ${BOT_LISTEN_PORT:-8788}
     ports:
       - "127.0.0.1:${BOT_LISTEN_PORT:-8788}:${BOT_LISTEN_PORT:-8788}"

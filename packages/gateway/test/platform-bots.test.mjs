@@ -32,12 +32,10 @@ import {
   PLATFORM_BOT_NODE_PUSH_EVENTS_PATH,
   PLATFORM_BOT_NODE_REGISTER_PATH,
   PLATFORM_BOT_NODE_REPORT_PATH,
-  PLATFORM_BOT_TRUST_KEYS_PATH,
   PLATFORM_BUSINESS_CONNECT_PATH,
   PLATFORM_KEY_PREPUBLISH_MS,
   b64urlDecode,
   b64urlEncode,
-  bootstrapBotTrust,
   botCanonicalJson,
   botNodeControlAckDigestBytes,
   botNodeHttpProofSigningBytes,
@@ -47,18 +45,19 @@ import {
   parseBotPersonalNodeSyncResponse,
   parseAppBotsResponse,
   parseBotConnectResponse,
-  parseBotKeyset,
   parseBotNodeControlPollResponse,
   parseBotPushPreferencesResponse,
   parseBotPushResolveResponse,
   parseBotPushStatusResponse,
   parseBotSigned,
-  parsePlatformKeyset,
   parsePlatformSigned,
   platformCanonicalJson,
   platformSigningBytes,
-  rotateBotKeyset,
   verifyBotSigned,
+  bootstrapTrust,
+  trustDomainOf,
+  trustEffectiveKeyset,
+  PLATFORM_TRUST_KEYS_PATH,
 } from '@dsh-mobile/protocol';
 import { platformId, sha256 } from '../src/platform-common.ts';
 import { controlAckResultDigest } from '../src/platform-control.ts';
@@ -270,8 +269,8 @@ async function createAndActivateAppUser(port, adminWeb, username, password) {
   };
 }
 
-test('Schema v11->v12 lossless migration preserves DSH data, returns bot/keyset-upgrade-required until CLI activation, and rotates BotKeyset smoothly', async t => {
-  const root = mkdtempSync(join(tmpdir(), 'cetus-bot-v12-migrate-'));
+test('Schema v11->v15 migration preserves accounts, drops single-key keysets and serves one root-signed bundle with dsh and bot leaves', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'cetus-bot-v15-migrate-'));
   t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
 
   const dataDir = join(root, 'authority');
@@ -280,123 +279,61 @@ test('Schema v11->v12 lossless migration preserves DSH data, returns bot/keyset-
   const keyPath = join(root, 'signer.pem');
   writeFileSync(keyPath, pemKey(key), { mode: 0o600 });
 
-  // 1. Initialize via CLI (v12 fresh init creates both main keyset and Bot keyset)
   const initArgs = ['--data-dir', dataDir, '--origin', origin, '--witness', witnessPath, '--signing-key-file', keyPath];
   const initRes = await runCli(root, 'init', ['platform-init', ...initArgs]);
   assert.equal(initRes.code, 0, initRes.stderr);
   const initJson = JSON.parse(initRes.stdout);
-  assert.equal(initJson.version, 1);
+  assert.equal(initJson.keysetVersion, 1);
+  assert.equal(initJson.root, ed25519Fingerprint(rawKey(key.publicKey)));
   const bootArgs = ['--data-dir', dataDir, '--origin', origin, '--witness', witnessPath];
   const bootRes = await runCli(root, 'bootstrap', ['platform-bootstrap', ...bootArgs, '--username', 'root', '--display-name', 'Root']);
   assert.equal(bootRes.code, 0, bootRes.stderr);
 
-  // Activate root password
+  // Rebuild a pre-M3 (v11) authority: no Bot schema, no leaf trust, legacy single-key keyset tables and a cached signed object.
   const dbPath = join(dataDir, 'platform.sqlite');
-  let now = Date.now();
-  const clock = { wall: () => now, monotonic: () => now };
-
-  // Strip back to Schema v11 (simulating a pre-M3 production Gateway database!)
   const rawDb = new DatabaseSync(dbPath);
   try {
     removeBotSchema(rawDb);
-    rawDb.exec('PRAGMA user_version=11;');
+    rawDb.exec(`DROP TABLE trust_planner; DROP TABLE trust_keysets; DROP TABLE trust_keys; DROP TABLE trust_root;
+      CREATE TABLE platform_trust (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), state TEXT NOT NULL, envelope TEXT NOT NULL) STRICT;
+      CREATE TABLE platform_keysets (version INTEGER PRIMARY KEY, envelope TEXT NOT NULL) STRICT;
+      INSERT INTO platform_trust VALUES (1, '{}', '{}'); INSERT INTO platform_keysets VALUES (1, '{}');
+      INSERT INTO platform_signed_delivery VALUES ('host-policy', 'legacy', '{}');
+      PRAGMA user_version=11;`);
   } finally {
     rawDb.close();
   }
 
-  // Reopen server -> upgrades v11 -> v12 losslessly WITHOUT initializing Bot keyset yet
-  const server1 = await startPlatform({ dbPath, witnessPath, origin, signingKey: pemKey(key), port: 0, clock });
+  const server = await startPlatform({ dbPath, witnessPath, origin, signingKey: pemKey(key), port: 0, trustPlannerIntervalMs: 0 });
   try {
-    // Live DSH keyset MUST remain 100% closed & valid for legacy parsePlatformKeyset
-    const mainKeysRes = await sendHttp(server1.port, 'GET', '/api/v1/trust/keys');
-    assert.equal(mainKeysRes.status, 200);
-    const parsedMain = parsePlatformSigned(mainKeysRes.json.keyset);
-    assert.ok(parsedMain && parsedMain.purpose === 'keyset');
-    const mainKeyset = parsePlatformKeyset(parsedMain.payload);
-    assert.ok(mainKeyset, 'GET /api/v1/trust/keys MUST remain parseable by legacy DSH parsePlatformKeyset');
-    for (const k of mainKeyset.keys) {
-      assert.equal(k.purposes.some(p => p.startsWith('bot-')), false, 'DSH keyset must never contain bot-* purposes');
+    const keysRes = await sendHttp(server.port, 'GET', PLATFORM_TRUST_KEYS_PATH);
+    assert.equal(keysRes.status, 200);
+    const trust = bootstrapTrust(keysRes.json, { issuer: keysRes.json.keyset.issuer, verify: verifyEd25519 });
+    assert.equal(trust.ok, true);
+    assert.equal(trust.value.root.kid, initJson.root);
+    const domains = trust.value.keyset.keys.map(k => k.domain).sort();
+    assert.deepEqual(domains, ['bot', 'dsh']);
+    for (const k of trust.value.keyset.keys) {
+      assert.equal(k.purposes.every(purpose => trustDomainOf(purpose) === k.domain), true, 'leaf keys are domain-scoped');
+      assert.notEqual(k.kid, initJson.root, 'the root never signs objects');
     }
-
-    // Bot keyset endpoint returns explicit 503 bot/keyset-upgrade-required on upgraded v11->v12 DB
-    const botKeysBefore = await sendHttp(server1.port, 'GET', PLATFORM_BOT_TRUST_KEYS_PATH);
-    assert.equal(botKeysBefore.status, 503);
-    assert.equal(botKeysBefore.json.error, BOT_KEYSET_UPGRADE_REQUIRED_CODE);
+    assert.equal((await sendHttp(server.port, 'GET', '/api/v1/trust/bot-keys')).status, 404);
+    const health = await sendHttp(server.port, 'GET', '/healthz/trust');
+    assert.equal(health.status, 200);
+    assert.deepEqual(Object.keys(health.json).sort(), ['reason', 'status', 'timeToImpactMs']);
+    assert.equal(health.json.status, 'green');
   } finally {
-    await server1.close();
+    await server.close();
   }
 
-  // Verify SQLite upgraded to the current schema and retained the root account.
   const checkDb = new DatabaseSync(dbPath, { readOnly: true });
   try {
-    assert.equal(checkDb.prepare('PRAGMA user_version').get().user_version, 13);
+    assert.equal(checkDb.prepare('PRAGMA user_version').get().user_version, 15);
     assert.equal(checkDb.prepare('SELECT count(*) AS n FROM platform_users').get().n, 1);
+    assert.equal(checkDb.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE name IN ('platform_trust','platform_keysets','platform_bot_trust','platform_bot_keysets')").get().n, 0);
+    assert.equal(checkDb.prepare("SELECT count(*) AS n FROM platform_signed_delivery WHERE object_id='legacy'").get().n, 0);
   } finally {
     checkDb.close();
-  }
-
-  // 2. Operator runs zero-downtime CLI `platform-bot-init-keyset`
-  const botInitRes = await runCli(root, 'bot-init', ['platform-bot-init-keyset', ...initArgs]);
-  assert.equal(botInitRes.code, 0, botInitRes.stderr);
-  const botInitJson = JSON.parse(botInitRes.stdout);
-  assert.equal(botInitJson.version, 1);
-
-  // 3. Operator rotates BotKeyset via `platform-bot-publish-keyset` (v1 -> v2 with pre-published next key)
-  const storeForCandidate = new PlatformStore({ dbPath, witnessPath, origin });
-  const signingForCandidate = new PlatformSigning(storeForCandidate, pemKey(key));
-  const v1Envelope = signingForCandidate.botKeyset().keyset;
-  const nextKey = generateKeyPairSync('ed25519');
-  const nextPub = rawKey(nextKey.publicKey);
-  const v2Candidate = {
-    ...v1Envelope.payload,
-    version: 2,
-    issuedAt: Date.now(),
-    expiresAt: Date.now() + 7 * 86_400_000,
-    keys: [
-      ...v1Envelope.payload.keys,
-      {
-        kid: ed25519Fingerprint(nextPub),
-        publicKey: nextPub,
-        algorithm: 'Ed25519',
-        notBefore: Date.now() + PLATFORM_KEY_PREPUBLISH_MS + 60_000,
-        expiresAt: Date.now() + 30 * 86_400_000,
-        purposes: ['bot-lease', 'bot-policy', 'bot-login-revocation', 'bot-keyset'],
-      },
-    ],
-  };
-  storeForCandidate.close();
-  const candidatePath = join(root, 'bot-keyset-v2.json');
-  writeFileSync(candidatePath, botCanonicalJson(v2Candidate));
-
-  const pubRes = await runCli(root, 'bot-publish', ['platform-bot-publish-keyset', ...initArgs, '--keyset-file', candidatePath]);
-  assert.equal(pubRes.code, 0, pubRes.stderr);
-  assert.equal(JSON.parse(pubRes.stdout).version, 2);
-
-  // 4. Verify GET /api/v1/trust/bot-keys serves v2 and rotates cleanly from v1 trust state
-  const server2 = await startPlatform({ dbPath, witnessPath, origin, signingKey: pemKey(key), port: 0 });
-  try {
-    const botKeysRes = await sendHttp(server2.port, 'GET', PLATFORM_BOT_TRUST_KEYS_PATH, undefined, {
-      'x-platform-keyset-version': '1',
-    });
-    assert.equal(botKeysRes.status, 200);
-    assert.equal(botKeysRes.json.latestVersion, 2);
-    const v2Signed = parseBotSigned(botKeysRes.json.keyset);
-    assert.ok(v2Signed && v2Signed.purpose === 'bot-keyset');
-    const v2Parsed = parseBotKeyset(v2Signed.payload);
-    assert.equal(v2Parsed.version, 2);
-    assert.equal(v2Parsed.keys.length, 2);
-
-    const trustV1 = bootstrapBotTrust(v1Envelope.payload);
-    const rotated = rotateBotKeyset(trustV1, v2Signed, {
-      issuer: v1Envelope.issuer,
-      audience: { kind: 'platform', platformId: v1Envelope.issuer },
-      time: { now: Date.now(), lastTrustedNow: Date.now(), trusted: true },
-      verify: verifyEd25519,
-    });
-    assert.equal(rotated.ok, true);
-    assert.equal(rotated.value.keyset.version, 2);
-  } finally {
-    await server2.close();
   }
 });
 
@@ -681,9 +618,9 @@ test('Bot control plane, Console Relationships UI, orthogonal DSH/Bot isolation,
   assert.match(botsCatalogPage.headers['content-security-policy'], /script-src 'sha256-/);
 
   // 5. Node long-polls & ACKs all queued control deliveries until caught up
-  const botKeysetRes = await sendHttp(server.port, 'GET', PLATFORM_BOT_TRUST_KEYS_PATH);
+  const botKeysetRes = await sendHttp(server.port, 'GET', PLATFORM_TRUST_KEYS_PATH);
   assert.equal(botKeysetRes.status, 200);
-  const botKeyset = parseBotKeyset(parseBotSigned(botKeysetRes.json.keyset).payload);
+  const botKeyset = trustEffectiveKeyset(bootstrapTrust(botKeysetRes.json, { issuer: botKeysetRes.json.keyset.issuer, verify: verifyEd25519 }).value);
 
   let cursor = 0;
   let appliedSnapshot = null;
@@ -1154,7 +1091,8 @@ test('personal Bot creation: eligibility, signed node apply, owner-only access, 
   assert.equal(command.payload.botId, personalBotId);
   assert.equal(command.payload.ownerAccountId, alice.accountId);
   assert.equal(command.payload.change.type, 'upsert');
-  const keyset = parseBotKeyset(parseBotSigned((await sendHttp(server.port, 'GET', PLATFORM_BOT_TRUST_KEYS_PATH)).json.keyset).payload);
+  const bundle = (await sendHttp(server.port, 'GET', PLATFORM_TRUST_KEYS_PATH)).json;
+  const keyset = trustEffectiveKeyset(bootstrapTrust(bundle, { issuer: bundle.keyset.issuer, verify: verifyEd25519 }).value);
   const key = keyset.keys.find(candidate => candidate.kid === command.keyId);
   assert.ok(key);
   assert.ok(verifyEd25519(b64urlDecode(key.publicKey), botPersonalCommandSigningBytes(command.payload), b64urlDecode(command.signature)));
@@ -1212,10 +1150,12 @@ test('personal Bot creation: eligibility, signed node apply, owner-only access, 
   });
   assert.equal(directory.status, 200);
   assert.deepEqual(directory.json.bots.map(item => [item.bot.botId, item.role]), [[personalBotId, 'user']]);
+  now += 60_000;
   const connect = await personalCall(alice, 'POST', PLATFORM_BOT_CONNECT_PATH, {
     nodeId, botId: personalBotId, registrationId: alice.registrationId,
   });
   assert.equal(connect.status, 200, connect.text);
+  assert.equal(connect.json.lease.payload.expiresAt, connect.json.binding.expiresAt);
   assert.equal((await personalCall(bob, 'POST', PLATFORM_BOT_CONNECT_PATH, {
     nodeId, botId: personalBotId, registrationId: bob.registrationId,
   })).status, 403);

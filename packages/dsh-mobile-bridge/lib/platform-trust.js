@@ -1,26 +1,26 @@
 /**
- * Bridge platform trust store (work item 14, design §9a).
+ * Bridge platform trust store.
  *
  * Responsibilities, all "stop new authorization on any anomaly" biased:
- *   - accept the **first** signing key only from an explicitly configured HTTPS
- *     public platform origin (never from `lease.kid`, an arbitrary URL or a self-signed
- *     certificate), binding the origin + platformId before publishing trust;
- *   - persist the keyset and the per-key high-water `maxSignedExpiresAt` so a
- *     backup rollback or a downgrade cannot resurrect a retired key;
- *   - apply routine keyset rotation through `rotatePlatformKeyset` (old key
- *     signs the new keyset, monotonic version, sufficient overlap);
- *   - keep a persisted trusted-time anchor across boot;
- *   - reject a future schema version **before** any write, and fail closed
- *     (halt) on corruption instead of silently re-bootstrapping.
+ *   - pin the platform ROOT on first contact, only from the explicitly configured
+ *     HTTPS public platform origin and only for the configured platformId;
+ *   - apply newer root-signed trust bundles (`applyTrustBundle`). A document that
+ *     expired while the bridge was offline never blocks recovery: the next bundle
+ *     is verified by the root, not by the old document;
+ *   - persist the trust state and a trusted-time anchor across boot;
+ *   - reject a future schema version before any write. A corrupt body halts;
+ *     only a root-signed key rewrite / chain fork (`trust/key-conflict`) halts at
+ *     runtime. Stale documents, bad responses and rollbacks are rejected and
+ *     retried, never halted.
  *
- * It reuses the protocol's own `bootstrapPlatformTrust` / `rotatePlatformKeyset`
- * / `parsePlatformTrustState` / `recordPlatformSignedLifetime`; it never forks
- * the trust decisions.
+ * Schema 1 (single-key keysets) is migrated by dropping the old trust and
+ * re-pinning the root on the next refresh; the time high-water is kept.
  */
 import { readFileSync } from "node:fs";
-import { PLATFORM_REPLAY_RETENTION_MS, isPublicPlatformOrigin, bootstrapPlatformTrust, parsePlatformSigned, parsePlatformTrustState, recordPlatformSignedLifetime, rotatePlatformKeyset, } from "@dsh-mobile/protocol";
+import { isPublicPlatformOrigin, applyTrustBundle, bootstrapTrust, parseTrustState, trustEffectiveKeyset, } from "@dsh-mobile/protocol";
 import { durableWriteFile } from "./platform-authority.js";
-export const TRUST_SCHEMA_VERSION = 1;
+export const TRUST_SCHEMA_VERSION = 2;
+const LEGACY_TRUST_SCHEMA_VERSION = 1;
 export class TrustSchemaError extends Error {
     constructor(message) {
         super(message);
@@ -103,6 +103,16 @@ export class PlatformTrustStore {
             this.loaded = true;
             throw new TrustSchemaError(`trust: unsupported future schema ${candidate.schemaVersion}`);
         }
+        if (candidate.schemaVersion === LEGACY_TRUST_SCHEMA_VERSION && candidate.origin === this.origin
+            && candidate.platformId === this.platformId) {
+            // Single-key keyset trust is not carried over (and its halts were caused by keyset expiry).
+            // Keep only the monotonic time floor; the root is re-pinned from the configured origin.
+            const lastTrustedNow = typeof candidate.lastTrustedNow === "number" && Number.isSafeInteger(candidate.lastTrustedNow)
+                ? candidate.lastTrustedNow : 0;
+            this.loaded = true;
+            this.commit({ ...this.empty(), lastTrustedNow });
+            return;
+        }
         if (candidate.schemaVersion !== TRUST_SCHEMA_VERSION) {
             throw new TrustSchemaError(`trust: unsupported schema ${candidate.schemaVersion}`);
         }
@@ -120,15 +130,15 @@ export class PlatformTrustStore {
             throw new TrustHaltedError("trust: persisted platformId does not match configured platformId");
         }
         // Corrupt trust body must halt, not silently re-bootstrap.
-        if (candidate.trust != null && parsePlatformTrustState(candidate.trust) === null) {
+        if (candidate.trust != null && parseTrustState(candidate.trust) === null) {
             this.data = { ...candidate, halted: "trust: corrupt trust state" };
             this.loaded = true;
             throw new TrustHaltedError("trust: corrupt trust state");
         }
         // The persisted keyset's issuer must also pin to the configured platform —
         // otherwise a cross-platform key swap would be accepted on restart.
-        const persistedTrust = candidate.trust != null ? parsePlatformTrustState(candidate.trust) : null;
-        if (persistedTrust !== null && persistedTrust.keyset.issuer !== this.platformId) {
+        const persistedTrust = candidate.trust != null ? parseTrustState(candidate.trust) : null;
+        if (persistedTrust !== null && persistedTrust.issuer !== this.platformId) {
             this.data = { ...candidate, halted: "trust: persisted keyset issuer does not match configured platformId" };
             this.loaded = true;
             throw new TrustHaltedError("trust: persisted keyset issuer does not match configured platformId");
@@ -141,8 +151,10 @@ export class PlatformTrustStore {
             throw new Error("trust: not loaded");
         return this.data;
     }
+    /** Effective keyset for object verification (document + permanently revoked kids). */
     get keyset() {
-        return this.current().trust?.keyset ?? null;
+        const trust = this.current().trust;
+        return trust ? trustEffectiveKeyset(trust) : null;
     }
     isHalted() {
         return this.data.halted !== null;
@@ -166,88 +178,40 @@ export class PlatformTrustStore {
             throw new TrustHaltedError(`trust: halted (${this.data.halted})`);
     }
     /**
-     * First-key bootstrap. `keysetEnvelope` is the signed keyset returned by
-     * `GET /api/v1/trust/keys`; trust is only the TOFU of *that* payload over the
-     * configured origin. It must not already be bootstrapped (rotation must go
-     * through `updateKeyset`), and the envelope must be a self-consistent
-     * `keyset` statement for this platform.
+     * First contact. `bundle` is the body of `GET /api/v1/trust/keys` fetched from the
+     * configured origin; the genesis root is pinned from it for the configured platformId.
      */
-    bootstrap(keysetEnvelope) {
+    bootstrap(bundle, verify) {
         this.assertUsable();
         if (this.data.trust !== null)
             return { ok: false, error: "trust/key-conflict" };
-        // Strict parse of the bootstrap envelope (shape + purposes + audience), not a
-        // loose cast — a truncated or cross-purpose envelope must not establish trust.
-        const signed = parsePlatformSigned(keysetEnvelope);
-        if (!signed)
-            return { ok: false, error: "request/invalid" };
-        if (signed.purpose !== "keyset")
-            return { ok: false, error: "request/invalid" };
-        if (signed.issuer !== this.platformId)
-            return { ok: false, error: "auth/issuer" };
-        const audience = signed.audience;
-        if (!audience || audience.kind !== "platform" || audience.platformId !== this.platformId) {
-            return { ok: false, error: "auth/audience" };
-        }
-        const state = bootstrapPlatformTrust(signed.payload);
-        if (state === null)
-            return { ok: false, error: "request/invalid" };
-        // The keyset payload's own issuer must also pin to the configured platform —
-        // never trust a keyset for a different platform even if the envelope issuer matches.
-        if (state.keyset.issuer !== this.platformId)
-            return { ok: false, error: "auth/issuer" };
-        // Record the signed keyset lifetime as the first high-water mark.
-        const withLifetime = recordPlatformSignedLifetime(state, signed) ?? state;
-        this.commit({ ...this.data, trust: withLifetime });
-        return { ok: true, value: withLifetime };
+        const result = bootstrapTrust(bundle, { issuer: this.platformId, verify });
+        if (!result.ok)
+            return result;
+        this.commit({ ...this.data, trust: result.value });
+        return { ok: true, value: result.value };
     }
     /**
-     * Routine keyset update. The current keyset must verify the new envelope and
-     * the version must advance; the new set + high-water are persisted **before**
-     * it is published. Any verify/monotonicity failure stops (halts) trust.
+     * Apply a fetched bundle. Older/identical documents are a no-op. Only a
+     * root-signed rewrite of an existing key or a root-chain fork halts.
      */
-    updateKeyset(keysetEnvelope, context) {
+    updateKeyset(bundle, context) {
         this.assertUsable();
         const current = this.data.trust;
         if (current === null)
             return { ok: false, error: "trust/key-conflict" };
-        const rotated = rotatePlatformKeyset(current, keysetEnvelope, {
-            issuer: this.platformId,
-            audience: { kind: "platform", platformId: this.platformId },
-            time: context.time,
-            verify: context.verify,
-        });
-        if (!rotated.ok) {
-            // A conflict/rollback invalidates the trust chain — stop issuing.
-            this.halt(`keyset-rotation:${rotated.error}`);
-            return rotated;
+        const result = applyTrustBundle(current, bundle, { verify: context.verify });
+        if (!result.ok) {
+            if (result.error === "trust/key-conflict")
+                this.halt(`keyset-rotation:${result.error}`);
+            return result;
         }
-        this.commit({ ...this.data, trust: rotated.value });
-        return { ok: true, value: rotated.value };
-    }
-    /**
-     * Fold a verified-or-issued object's expiry into the per-key high-water. Must
-     * be called (and persisted) before the object is used/published.
-     */
-    recordSignedLifetime(signed) {
-        this.assertUsable();
-        const current = this.data.trust;
-        if (current === null)
-            return;
-        const next = recordPlatformSignedLifetime(current, signed);
-        if (next === null)
-            return; // unknown kid / purpose — no high-water change
-        this.commit({ ...this.data, trust: next });
+        if (result.changed)
+            this.commit({ ...this.data, trust: result.value });
+        return result;
     }
     /** Persist the trusted-time anchor (survives bridge restart). */
     recordTrustedTime(anchor, lastTrustedNow) {
         this.commit({ ...this.data, timeAnchor: anchor, lastTrustedNow: Math.max(this.data.lastTrustedNow, lastTrustedNow) });
-    }
-    /** Earliest moment a still-referenced historical key may be dropped. */
-    keyRetirementAt(kid) {
-        const entry = this.data.trust?.keyHistory.find((key) => key.kid === kid);
-        if (entry === undefined)
-            throw new Error("trust: unknown kid");
-        return Math.max(entry.expiresAt, entry.maxSignedExpiresAt) + PLATFORM_REPLAY_RETENTION_MS;
     }
 }

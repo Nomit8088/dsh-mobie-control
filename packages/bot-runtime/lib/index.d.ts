@@ -1,4 +1,4 @@
-import type { BotKeyset, BotSigned, PlatformTime } from "@dsh-mobile/protocol";
+import type { BotSigned, PlatformTime, TrustKeyset } from "@dsh-mobile/protocol";
 import { BotAdmissionController, type Ed25519KeyPair } from "./admission.ts";
 import { BotBrowserManager, type BotBrowserManagerOptions } from "./capabilities/browser.ts";
 import { BotSandboxFs, type BotSandboxLimits } from "./capabilities/sandbox-fs.ts";
@@ -48,7 +48,7 @@ export interface BotRuntimeServerOptions {
     readonly config: BotRuntimeConfig;
     readonly nodeKeyPair: Ed25519KeyPair;
     readonly getTime?: () => PlatformTime;
-    readonly getKeyset?: () => BotKeyset | null;
+    readonly getKeyset?: () => TrustKeyset | null;
     readonly getSignedPolicy?: () => BotSigned<"bot-policy"> | null;
     readonly ledgerDbPath?: string;
     readonly mastraDbPath?: string;

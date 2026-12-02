@@ -15,6 +15,11 @@ const EVENT_COPY = {
         summary: '会话回合已完成，请打开 Cetus App 查看结果。',
         urgent: false,
     },
+    'system/trust': {
+        title: '[Cetus] 平台签名信任状态变化',
+        summary: '请登录 Gateway 管理台查看“签名与信任”页。',
+        urgent: true,
+    },
     'webhook/test': {
         title: '[Cetus] 通知通道测试',
         summary: '这是一条脱敏测试提醒，说明当前 Webhook 通道配置正常。',
@@ -35,7 +40,9 @@ function humanBody(context) {
     const copy = EVENT_COPY[context.kind];
     const hostName = sanitizeHostName(context.hostDisplayName);
     const when = formatUtcTime(context.occurredAt);
-    const body = `电脑：${hostName}\n时间：${when}\n${copy.summary}`;
+    const body = context.kind === 'system/trust'
+        ? `时间：${when}\n${context.systemSummary ?? copy.summary}`
+        : `电脑：${hostName}\n时间：${when}\n${copy.summary}`;
     return { title: copy.title, body, urgent: copy.urgent };
 }
 /**

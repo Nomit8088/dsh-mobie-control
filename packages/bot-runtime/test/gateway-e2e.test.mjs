@@ -309,7 +309,7 @@ test("Real loopback Gateway <-> bot-runtime E2E: full lifecycle, revocation clos
   };
   const gwClock = { wall: () => virtualNow, monotonic: () => virtualMono };
 
-  // 1. Bootstrap Gateway authority (main keyset + Bot keyset + admin + Alice)
+  // 1. Bootstrap Gateway authority (root + dsh/bot leaf keys + admin + Alice)
   const gwSigningKey = generateKeyPairSync("ed25519");
   let platformIdStr;
   let adminToken;
@@ -318,7 +318,6 @@ test("Real loopback Gateway <-> bot-runtime E2E: full lifecycle, revocation clos
     platformIdStr = store.issuer;
     const signing = new PlatformSigning(store, pemPrivate(gwSigningKey));
     signing.initialize();
-    signing.initializeBotKeyset({ recordAudit: false });
     const auth = new PlatformAuth(store);
     const boot = auth.bootstrap("admin", "Admin");
     adminToken = boot.token;

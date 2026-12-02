@@ -1,5 +1,6 @@
 import { b64urlDecode } from "./util.js";
-import { PLATFORM_CLOCK_TOLERANCE_MS, parsePlatformKeyset, parsePlatformSigned, parsePlatformTimeRequest, platformInteger } from "./platform.js";
+import { PLATFORM_CLOCK_TOLERANCE_MS, parsePlatformSigned, parsePlatformTimeRequest, platformInteger } from "./platform.js";
+import { authorizeTrustKey, parseTrustKeyset } from "./trust-keys.js";
 import { platformCanonicalJson, platformSigningBytes } from "./platform-sign.js";
 export const PLATFORM_TIME_PATH = '/api/v1/trust/time';
 export const PLATFORM_TIME_METHOD = 'POST';
@@ -9,7 +10,7 @@ const sampleValid = (s) => typeof s.bootId === 'string' && s.bootId.length > 0
 /** No trusted clock is required: freshness comes from the exact unpredictable request and bounded local elapsed time. */
 export function verifyPlatformTimeResponse(value, context) {
     try {
-        const signed = parsePlatformSigned(value), request = parsePlatformTimeRequest(context.expected), keys = parsePlatformKeyset(context.keyset);
+        const signed = parsePlatformSigned(value), request = parsePlatformTimeRequest(context.expected), keys = parseTrustKeyset(context.keyset);
         if (!signed || !request || !keys || !platformInteger(context.lastTrustedNow) || !sampleValid(context.started) || !sampleValid(context.received))
             return { ok: false, error: 'request/invalid' };
         if (signed.purpose !== 'platform-time')
@@ -26,16 +27,15 @@ export function verifyPlatformTimeResponse(value, context) {
         if (context.started.bootId !== context.received.bootId || elapsed < 0 || elapsed > PLATFORM_TIME_MAX_ROUND_TRIP_MS
             || context.started.wallClockMs - context.received.wallClockMs > PLATFORM_CLOCK_TOLERANCE_MS)
             return { ok: false, error: 'auth/time-untrusted' };
-        const key = keys.keys.find(k => k.kid === signed.kid);
-        if (!key)
-            return { ok: false, error: 'auth/unknown-kid' };
-        if (!key.purposes.includes('platform-time'))
-            return { ok: false, error: 'auth/purpose' };
         const p = signed.payload, now = Math.max(p.serverTime + elapsed, context.received.wallClockMs);
         // Conservative round-trip upper bound: fail closed a little early, never extend an authorization.
-        if (!Number.isSafeInteger(now) || p.serverTime < context.lastTrustedNow || now >= p.expiresAt
-            || key.notBefore > p.issuedAt || key.expiresAt < p.expiresAt || keys.issuedAt > p.issuedAt || keys.expiresAt < p.expiresAt)
+        if (!Number.isSafeInteger(now) || p.serverTime < context.lastTrustedNow || now >= p.expiresAt)
             return { ok: false, error: 'auth/time-untrusted' };
+        // The key rule is evaluated at the candidate trusted instant derived from this very response.
+        const authorized = authorizeTrustKey(keys, signed.kid, 'platform-time', p, { trusted: true, now, lastTrustedNow: context.lastTrustedNow });
+        if (!authorized.ok)
+            return { ok: false, error: authorized.error === 'auth/expired' ? 'auth/time-untrusted' : authorized.error };
+        const key = authorized.key;
         if (!context.verify(b64urlDecode(key.publicKey), platformSigningBytes(signed), b64urlDecode(signed.signature)))
             return { ok: false, error: 'auth/invalid' };
         const anchor = { bootId: context.received.bootId, monotonicMs: context.received.monotonicMs, wallClockMs: context.received.wallClockMs, trustedNow: now };

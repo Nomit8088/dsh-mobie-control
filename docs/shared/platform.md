@@ -6,10 +6,28 @@
 
 - 浏览器、App 和 Bridge 使用同一个预配置的公网 HTTPS DNS origin。App 的平台请求走 Android 系统网络。客户端使用系统 CA 和主机名验证，禁止重定向。`parsePublicPlatformOrigin` 只接受公网 DNS 名称和默认 HTTPS 端口 443，规范化为不带端口的小写 origin。IP、`ts.net` 及其子域、用户信息、路径（含结尾 `/`）、查询和片段均不接受。Gateway 平台进程在 IPv4 loopback 接受同机反代请求，反代保留原 `Host`。
 - 手机获准入网后，经 App 内嵌 Tailscale 直连精确 `wss://…/mobile/v3` 路径。业务连接校验独立的 Bridge SPKI pin 和登记的宿主公钥。平台 Cookie/Bearer 留在控制面。托管 App 匿名从同一 Gateway 公网 origin 查询签名清单和下载 APK，见 [APK 更新协议](protocol.md#apk-更新分发)。
-- 可信公钥由同 origin 的 `GET /api/v1/trust/keys` 引导，持久绑定 origin 与 `platformId`。请求头 `X-Platform-Keyset-Version` 可用于逐版本取更新；后续由既有可信钥签署，修订递增，同修订只能对账同对象。验证钥和 keyset 必须覆盖对象完整寿命。密钥标识不得复用，签发期限高水位与钥历史持久保留。信任链断裂时停止业务授权，按运维流程重建。
+- 平台签名信任分两层，见下文[签名信任与密钥轮换](#签名信任与密钥轮换)：运维提供的 root 钥只签 keyset 文档和 root 轮换声明；Gateway 自动生成并轮换的 leaf 钥（`dsh`、`bot` 两域）签所有对象。`GET /api/v1/trust/keys` 返回 root 签名的 `{keyset, rootChain}`，首次接触在同 origin 上为配置的 `platformId` 固定 genesis root，之后只接受该 root（或由它签出的轮换链）签名的更高版本。
 - `POST /api/v1/trust/time` 接收 `{schemaVersion:1,challengeId,nonce,origin,audience}`。签名回复完整回显请求，`serverTime=issuedAt`，有效期至多 60 秒。可信时间取保守上界，同一 boot 内按单调时钟推进并持久保留高水位；重启、显著回拨或高水位失配时重新在线引导。签发时钟误差上限 5 秒；到期瞬间即拒绝。信任端点不带 Cookie 或 Bearer。
 
-实现见[公网 origin、密钥与签名](../../packages/mobile-protocol/src/platform.ts)、[时间校验](../../packages/mobile-protocol/src/platform-time.ts)和 [Gateway HTTP](../../packages/gateway/src/platform-api.ts)。
+实现见[公网 origin 与对象契约](../../packages/mobile-protocol/src/platform.ts)、[时间校验](../../packages/mobile-protocol/src/platform-time.ts)和 [Gateway HTTP](../../packages/gateway/src/platform-api.ts)。
+
+## 签名信任与密钥轮换
+
+| 常量 | 值 | 含义 |
+| --- | --- | --- |
+| `PLATFORM_MAX_LIFETIME_MS` | 24h | 租约、策略等对象寿命上限 |
+| `PLATFORM_KEY_PREPUBLISH_MS` | 24h | 新 leaf 钥写入文档到生效（`notBefore`）的常规预发布期 |
+| `PLATFORM_KEY_SIGNING_PERIOD_MS` | 14d | 单把 leaf 钥签名期（`notBefore` 到 `signUntil`） |
+| `PLATFORM_KEY_ROTATION_BUFFER_MS` | 3d | 新旧钥重叠期，也是规划器故障的修复余量 |
+| `PLATFORM_KEY_VERIFY_GRACE_MS` | 24h + 5min + 5s | `verifyUntil − signUntil`，保证签名期内签出的对象及撤销保留期全程可验 |
+| `PLATFORM_KEYSET_FRESHNESS_MS` | 72h | keyset 文档 `expiresAt − issuedAt` 上限；Gateway 每小时重签 |
+
+- **对象验证**（`authorizeTrustKey`，DSH 与 Bot 共用）：kid 在本地有效文档中、未出现在 `revokedKeys`、域与 purpose 匹配；`notBefore ≤ issuedAt ≤ signUntil + 5s`（登录撤销允许更早的 `revokedAt`）；`expiresAt ≤ verifyUntil` 且当前时间早于 `verifyUntil`；本地文档在当前时间未过期，否则返回 `trust/stale`。对象寿命不要求被 keyset 文档覆盖，因此不存在周期性停发窗口。
+- **文档更新**（`applyTrustBundle`）：只校验 root 签名、版本与 `issuedAt` 单调，不要求旧文档仍新鲜；离线任意时长的 Bridge、App 或 Bot 节点联网后自动追上。旧版本或同版本同内容为无操作；外部 root 签名或损坏响应拒绝后重试；只有 root 签名改写既有 kid 或 root 链分叉才是 `trust/key-conflict`（Bridge 停止授权，需运维介入）。
+- **撤销**：文档中移除 kid 仅表示退役；撤销必须写入 `revokedKeys`，消费者永久记住已撤销 kid。紧急撤销后同域替代钥立即生效，Bridge 遇到未知 kid 时限流重拉文档。
+- **租约到期**为上限约束：`issuedAt < expiresAt ≤ min(issuedAt + 24h, loginAbsoluteExpiresAt)`。
+- **错误码**：`authority/signing-unavailable`（503，`reason` 为 `no-active-key`、`keystore` 或 `root-unavailable`，带 `Retry-After`）、`trust/stale`、`trust/signature`、`auth/key-revoked`。
+- 实现见[leaf 钥与授权规则](../../packages/mobile-protocol/src/trust-keys.ts)、[root 签名文档与消费者状态机](../../packages/mobile-protocol/src/trust.ts)与 [Gateway 信任权威](../../packages/gateway/src/trust-authority.ts)。
 
 ## HTTP 与持钥证明
 
@@ -23,7 +41,7 @@
 | `POST /auth/{login,refresh,logout}` | App 登录密码与设备钥证明，刷新使用 refresh Bearer，退出使用 access Bearer。访问凭据 15 分钟，登录绝对到期 30 天；轮换不延长绝对期限。 |
 | `POST /registrations/phones`、`GET /app/{instances,registrations}` | App access Bearer 和 `app-register` 证明。新设备登记待审核，库存限制为当前账户。 |
 | `POST /business-leases`、`POST /business-bindings`、`POST /business-connect` | App access Bearer 和 `lease-request` 证明，请求 `{hostId,registrationId}`。前两者分别返回签名租约和可信业务绑定；`/business-connect` 在一次证明请求中原子复核同一准入策略并签发 `{schemaVersion:1,binding,lease,presence}`（压缩建连 RTT）。 |
-| `GET /trust/bot-keys`、`GET /app/bots`、`POST /bot-connect` | 独立 Bot 信任锚与 App 目录/建连接口。`/app/bots` 使用 `app-register` 证明返回当前账号已授权远端 Bot 与在线态；`/bot-connect` 复用 `lease-request` 证明（`hostId:null`，绑定 `registrationId` 与 `{nodeId,botId,registrationId}` 摘要）签发 `BotBinding + BotLease + presence`。 |
+| `GET /app/bots`、`POST /bot-connect` | App Bot 目录与建连接口（Bot 对象由统一 keyset 中 `bot` 域 leaf 钥签名）。`/app/bots` 使用 `app-register` 证明返回当前账号已授权远端 Bot 与在线态；`/bot-connect` 复用 `lease-request` 证明（`hostId:null`，绑定 `registrationId` 与 `{nodeId,botId,registrationId}` 摘要）签发 `BotBinding + BotLease + presence`。 |
 | `GET /app/bots/personal`、`POST /app/bots/personal/operations` | 个人 Bot 目录与创建/编辑/删除。均使用绑定 `registrationId` 的 `app-register` 设备证明；目录返回创建资格与当前账号个人 Bot，操作使用幂等 `operationId` 与 `expectedRevision`。 |
 | `POST /bot-nodes/{register,report,control,control-acks,personal/sync}` | 独立 Bot 节点注册、目录上报、长轮询签名策略/退权及规范摘要 ACK（使用 `BotNodeHttpProof`）；`personal/sync` 上报个人模板能力并取回分离签名的个人定义命令与 ACK 结果。 |
 | `POST /app/bot-push/{status,preferences,resolve}`、`POST /bot-nodes/push/{recipients,events}` | 独立 Bot 脱敏推送接口（使用 `bpe_`/`bpd_`/`bps_` 标识前缀，与 DSH `pe_`/`pd_`/`ps_` 隔离；App 侧解析点击目标无需等待 Tailscale）。 |
@@ -122,7 +140,7 @@ App 与 Bridge 从同一 HTTPS origin 的 `GET /api/v1/trust/push` 协商 `push/
 
 独立 Bot 运行时与 DSH 工作台采用正交权限轨（账号级 `BotGrant` + 绑定登录与设备的 `BotLease`），与 DSH `Membership + PhoneGrant` 互不隐含：
 
-- **独立 Bot Keyset**：Gateway 保持 `/api/v1/trust/keys` 闭合 `purposes` 不变以兼容现网旧端，另经 `GET /api/v1/trust/bot-keys` 签发 `BotSigned<"bot-keyset">`（涵盖 `bot-lease`、`bot-policy`、`bot-login-revocation`、`bot-keyset`）。存量 v11/v12→v13 尚未初始化 Bot keyset 时，Bot 端点返回 `503 bot/keyset-upgrade-required`，App 温和降级且不影响任何 DSH 流量；面对不支持 Bot 的旧版 Gateway（`404`/`405`/`501` 或 challenge `400 request/invalid`），App 在当前登录期缓存不支持标记并静默隐藏远端 Bots。
+- **统一信任文档**：Bot 对象（`bot-lease`、`bot-policy`、`bot-login-revocation`、个人 Bot 命令 `bot-personal-command`）由同一份 root 签名 keyset 中的 `bot` 域 leaf 钥签名，与 `dsh` 域钥隔离；`/api/v1/trust/bot-keys` 与 `bot/keyset-upgrade-required` 已移除（App 仍兼容旧 Gateway 返回该码时的降级）。面对不支持 Bot 的旧版 Gateway（`404`/`405`/`501` 或 challenge `400 request/invalid`），App 在当前登录期缓存不支持标记并静默隐藏远端 Bots。
 - **接入域与 4 步握手**：公网 Bot 节点部署在独立公网域名 `wss://<public-dns>/bot/v1`（保持 Gateway Caddy 拒绝 WebSocket upgrade，并预留 `tailnet-wss`）。App 通过原生 `PublicWssTransport`（系统 CA + SNI + 禁 3xx + 代次围栏）发起 4 步双向 Ed25519 握手：`bot/offer`（携带 `BotBinding`、`connectionNonce` 与 Gateway 签名 `BotLease`）→ 节点回 `bot/challenge`（`node-proof`，App 按 `BotBinding.nodePublicKey` 严格验签并绑定 `offerDigest` 与 `connectionNonce`）→ App 回 `bot/hello`（`app-proof`，受众 `bot-node`）→ 节点返回 `bot/accepted`（含 `BotContextV1`、`limits`、`activeTurn`、`pendingConfirmations`、`modelCatalog`）。
 - **有界退权与 Bot 推送**：撤销 `BotGrant`、停用账号或手机后，节点在有界轮询窗口内（`poll ≤ 30s`）持久化策略并立即推送 `bot/access/revoked`、中止在途流/浏览器上下文并拦停定时任务；Gateway 失联超过策略有效期自动 fail-closed。Bot 离线推送复用 `platform_push_channels` 与脱敏 Webhook，标识前缀固定为 `bpe_`/`bpd_`/`bps_`，App 点击后直接调用 `POST /api/v1/app/bot-push/resolve` 并直达 `BotChatScreen`，全程不依赖 Tailscale。详见[Bot 协议源码](../../packages/mobile-protocol/src/bot.ts)与[独立 Bot 架构设计](../bot/architecture.md)。
 - **个人 Bot 自建（Schema v13）**：Gateway 为获节点模板授权的账号保存默认节点、模板与名额。App 创建只提交名称和预设头像，返回固定 `botId` 与 `preparing`；节点通过 `bot-nodes/personal/sync` 收到带签名的定义命令并在本地持久化，ACK 的脱敏目录随后进入平台目录。Gateway 建立仅限所有者的 `BotGrant`，节点应用策略后才变为 `ready` 并可签发租约。个人 Bot 始终只对所有者可见；其他账号即使存在授权记录也在租约与节点两处拒绝。首版模板固定 `core + search`，不开放定时任务、浏览器或任意脚本；账号级名额与共享日用量池由 Gateway 与节点分别执行。管理员在账号详情查看、停用或关闭自建资格，关系画布不把个人 Bot 列为可分发对象。

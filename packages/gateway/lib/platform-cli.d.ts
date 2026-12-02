@@ -1,10 +1,13 @@
-export declare const platformCommands: readonly ["platform-init", "platform-start", "platform-bootstrap", "platform-recover", "platform-status", "platform-audit", "platform-publish-keyset", "platform-bot-init-keyset", "platform-bot-publish-keyset"];
+export declare const platformCommands: readonly ["platform-init", "platform-start", "platform-bootstrap", "platform-recover", "platform-status", "platform-audit", "platform-trust-status", "platform-trust-rotate", "platform-trust-revoke", "platform-trust-root-rotate"];
 export interface PlatformCliOptions {
     'data-dir'?: string;
     witness?: string;
     origin?: string;
     'signing-key-file'?: string;
-    'keyset-file'?: string;
+    'new-signing-key-file'?: string;
+    domain?: string;
+    kid?: string;
+    reason?: string;
     username?: string;
     'display-name'?: string;
     port?: string;

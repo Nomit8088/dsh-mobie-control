@@ -1,6 +1,6 @@
-import { type PlatformKeyset, type PlatformResult, type PlatformSigned, type PlatformTime, type PlatformTrustState, type PlatformVerify } from "@dsh-mobile/protocol";
+import { type PlatformVerify, type TrustApplyError, type TrustKeyset, type TrustState } from "@dsh-mobile/protocol";
 import { type AuthorityDurability } from "./platform-authority.ts";
-export declare const TRUST_SCHEMA_VERSION = 1;
+export declare const TRUST_SCHEMA_VERSION = 2;
 export interface TrustTimeAnchor {
     bootId: string;
     monotonicMs: number;
@@ -12,7 +12,7 @@ export interface TrustSnapshot {
     /** The single configured public platform origin this trust is bound to. */
     origin: string;
     platformId: string;
-    trust: PlatformTrustState | null;
+    trust: TrustState | null;
     timeAnchor: TrustTimeAnchor | null;
     lastTrustedNow: number;
     /** Non-null once trust is halted; every subsequent authorization attempt must refuse. */
@@ -47,7 +47,8 @@ export declare class PlatformTrustStore {
      */
     load(): void;
     get state(): TrustSnapshot;
-    get keyset(): PlatformKeyset | null;
+    /** Effective keyset for object verification (document + permanently revoked kids). */
+    get keyset(): TrustKeyset | null;
     isHalted(): boolean;
     private current;
     private commit;
@@ -55,29 +56,30 @@ export declare class PlatformTrustStore {
     halt(reason: string): void;
     private assertUsable;
     /**
-     * First-key bootstrap. `keysetEnvelope` is the signed keyset returned by
-     * `GET /api/v1/trust/keys`; trust is only the TOFU of *that* payload over the
-     * configured origin. It must not already be bootstrapped (rotation must go
-     * through `updateKeyset`), and the envelope must be a self-consistent
-     * `keyset` statement for this platform.
+     * First contact. `bundle` is the body of `GET /api/v1/trust/keys` fetched from the
+     * configured origin; the genesis root is pinned from it for the configured platformId.
      */
-    bootstrap(keysetEnvelope: unknown): PlatformResult<PlatformTrustState>;
+    bootstrap(bundle: unknown, verify: PlatformVerify): {
+        ok: true;
+        value: TrustState;
+    } | {
+        ok: false;
+        error: TrustApplyError;
+    };
     /**
-     * Routine keyset update. The current keyset must verify the new envelope and
-     * the version must advance; the new set + high-water are persisted **before**
-     * it is published. Any verify/monotonicity failure stops (halts) trust.
+     * Apply a fetched bundle. Older/identical documents are a no-op. Only a
+     * root-signed rewrite of an existing key or a root-chain fork halts.
      */
-    updateKeyset(keysetEnvelope: unknown, context: {
-        time: PlatformTime;
+    updateKeyset(bundle: unknown, context: {
         verify: PlatformVerify;
-    }): PlatformResult<PlatformTrustState>;
-    /**
-     * Fold a verified-or-issued object's expiry into the per-key high-water. Must
-     * be called (and persisted) before the object is used/published.
-     */
-    recordSignedLifetime(signed: PlatformSigned): void;
+    }): {
+        ok: true;
+        value: TrustState;
+        changed: boolean;
+    } | {
+        ok: false;
+        error: TrustApplyError;
+    };
     /** Persist the trusted-time anchor (survives bridge restart). */
     recordTrustedTime(anchor: TrustTimeAnchor, lastTrustedNow: number): void;
-    /** Earliest moment a still-referenced historical key may be dropped. */
-    keyRetirementAt(kid: string): number;
 }

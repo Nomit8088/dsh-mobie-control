@@ -16,6 +16,7 @@ import { PlatformSessionService } from '../src/platform-session-service.ts';
 import { newPlatformSessionState } from '../src/platform-session-state.ts';
 import { SessionService } from '../src/sessions.ts';
 import { MobileConnection, MobileTransport } from '../src/transport.ts';
+import { trustBundleFor, trustLeaf } from './trust-fixture.mjs';
 
 const id = (prefix, n) => `${prefix}${Buffer.alloc(16, n).toString('base64url')}`;
 const operationId = (n) => id('bop_', n);
@@ -66,9 +67,7 @@ function fixture(t, options = {}) {
   const publicKey = keys.publicKey.export({ format: 'der', type: 'spki' }).subarray(-32);
   const issuer = 'platform_dispatcher_fixture';
   const kid = sha256Hex(publicKey);
-  const keyset = { schemaVersion: 1, issuer, version: 1, issuedAt: now - 1_000, expiresAt: now + 60_000,
-    keys: [{ algorithm: 'Ed25519', kid, publicKey: publicKey.toString('base64url'),
-      purposes: ['business-lease', 'session-share-receipt'], notBefore: now - 1_000, expiresAt: now + 60_000 }] };
+  const keyset = trustBundleFor(issuer, trustLeaf(publicKey.toString('base64url'), { notBefore: now - 1_000 }), { now, expiresAt: now + 60_000 }).keyset.payload;
   const envelope = (purpose, payload) => {
     const unsigned = { schemaVersion: 1, issuer, audience: { kind: 'host', hostId }, kid, purpose, payload };
     return { ...unsigned, signature: sign(null, platformSigningBytes(unsigned), keys.privateKey).toString('base64url') };

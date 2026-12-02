@@ -1,6 +1,6 @@
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
-import type { BotKeyset, BotSigned, PlatformTime } from "@dsh-mobile/protocol";
+import type { BotSigned, PlatformTime, TrustKeyset } from "@dsh-mobile/protocol";
 import {
   BotAdmissionController,
   type Ed25519KeyPair,
@@ -69,7 +69,7 @@ export interface BotRuntimeServerOptions {
   readonly config: BotRuntimeConfig;
   readonly nodeKeyPair: Ed25519KeyPair;
   readonly getTime?: () => PlatformTime;
-  readonly getKeyset?: () => BotKeyset | null;
+  readonly getKeyset?: () => TrustKeyset | null;
   readonly getSignedPolicy?: () => BotSigned<"bot-policy"> | null;
   readonly ledgerDbPath?: string;
   readonly mastraDbPath?: string;
@@ -218,6 +218,7 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
     idleTimeoutMs: options.idleTimeoutMs,
     accessCheckIntervalMs: options.accessCheckIntervalMs,
     now: () => getTime().now,
+    searchGitHubConnections: syncEnabled ? (request, signal) => platformSyncRef!.searchGitHubConnections(request, signal) : undefined,
     onTurnTerminal: evt => {
       if (evt.status === "completed" || evt.status === "failed" || evt.status === "incomplete") {
         notificationsRef?.notifyTurnEnded({

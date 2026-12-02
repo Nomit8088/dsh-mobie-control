@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { BOT_KEYSET_UPGRADE_REQUIRED_CODE, BOT_MAX_BOTS_PER_NODE, BOT_NODE_PRESENCE_MS, BOT_PERSONAL_DEFAULT_AVATAR, BOT_PERSONAL_MAX_PER_ACCOUNT, BOT_PERSONAL_SYNC_BATCH, PLATFORM_CHALLENGE_LIFETIME_MS, PLATFORM_MAX_LIFETIME_MS, PLATFORM_MAX_SIGNED_BYTES, PLATFORM_REPLAY_RETENTION_MS, botAuthEpochsEqual, botCanonicalJson, botNodeControlAckDigestBytes, computeBotBindingId, isBotId, isBotNodeId, isBotPersonalAvatar, isPlatformAccountId, isPlatformBase64url, parseBotBinding, parseBotLease, parseBotLoginRevocation, parseBotNodeControlAckRequest, parseBotNodeHttpChallenge, parseBotNodePolicySnapshot, parseBotNodeRegisterRequest, parseBotNodeReportRequest, parsePhoneRegistration, platformInteger, platformLeaseExpiresAt, platformRevocationRetainUntil, verifyBotNodeHttpProof, } from '@dsh-mobile/protocol';
+import { BOT_MAX_BOTS_PER_NODE, BOT_NODE_PRESENCE_MS, BOT_PERSONAL_DEFAULT_AVATAR, BOT_PERSONAL_MAX_PER_ACCOUNT, BOT_PERSONAL_SYNC_BATCH, PLATFORM_CHALLENGE_LIFETIME_MS, PLATFORM_MAX_LIFETIME_MS, PLATFORM_MAX_SIGNED_BYTES, PLATFORM_REPLAY_RETENTION_MS, botAuthEpochsEqual, botCanonicalJson, botNodeControlAckDigestBytes, computeBotBindingId, isBotId, isBotNodeId, isBotPersonalAvatar, isPlatformAccountId, isPlatformBase64url, parseBotBinding, parseBotLease, parseBotLoginRevocation, parseBotNodeControlAckRequest, parseBotNodeHttpChallenge, parseBotNodePolicySnapshot, parseBotNodeRegisterRequest, parseBotNodeReportRequest, parsePhoneRegistration, platformInteger, platformLeaseExpiresAt, platformRevocationRetainUntil, verifyBotNodeHttpProof, } from '@dsh-mobile/protocol';
 import { PlatformHttpError, platformId, requirePlatform, sha256 } from "./platform-common.js";
 import { increment, normalizeDisplayAlias, prefixedId } from "./platform-control-helpers.js";
 import { ed25519Fingerprint, verifyEd25519 } from "./platform-signing.js";
@@ -261,7 +261,7 @@ export class PlatformBots {
        VALUES(?,?,?,?,?,?,?,?,?)`, record.operationId, record.nodeId, record.type, record.actorId, payloadHash, botCanonicalJson(record), record.status, record.requestedAt, record.updatedAt);
     }
     buildPolicySnapshot(node, revision, now) {
-        const deadline = this.signing?.hasBotKeyset() ? this.signing.botPolicySigningDeadline() : now + PLATFORM_MAX_LIFETIME_MS;
+        const deadline = this.signing ? this.signing.botPolicySigningDeadline() : now + PLATFORM_MAX_LIFETIME_MS;
         const expiresAt = Math.min(now + PLATFORM_MAX_LIFETIME_MS, deadline);
         requirePlatform(expiresAt > now, 'authority/unavailable');
         const botRows = this.all('SELECT * FROM platform_bot_registrations WHERE node_id=? ORDER BY bot_id', node.node_id);
@@ -1261,10 +1261,9 @@ export class PlatformBots {
     }
     botConnect(input, now) {
         requirePlatform(this.signing, 'authority/unavailable');
-        requirePlatform(this.signing.hasBotKeyset(), BOT_KEYSET_UPGRADE_REQUIRED_CODE);
         const { node, bot, grant, snapshot, eligibility } = this.evaluateBotAccess(input, now, true);
         const leaseId = platformId('lease_');
-        const leaseExpiresAt = platformLeaseExpiresAt(now, eligibility.loginAbsoluteExpiresAt);
+        const leaseExpiresAt = Math.min(platformLeaseExpiresAt(now, eligibility.loginAbsoluteExpiresAt), snapshot.expiresAt);
         const lease = parseBotLease({
             schemaVersion: 1,
             nodeId: input.nodeId,

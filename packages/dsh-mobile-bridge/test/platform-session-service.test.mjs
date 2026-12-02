@@ -9,6 +9,7 @@ import { AuthorityStore } from "../src/platform-authority.ts";
 import { PlatformControlClient } from "../src/platform-control.ts";
 import { sha256Hex, verifyEd25519 } from "../src/platform-http.ts";
 import { PlatformSessionService, platformSessionHostRequestId } from "../src/platform-session-service.ts";
+import { trustBundleFor, trustLeaf } from "./trust-fixture.mjs";
 
 const id = (prefix, n) => `${prefix}${Buffer.alloc(16, n).toString("base64url")}`;
 const op = (n) => id("bop_", n);
@@ -44,9 +45,7 @@ function fixture(t, initial = policy(1, "shared")) {
   const keys = generateKeyPairSync("ed25519");
   const publicKey = keys.publicKey.export({ format: "der", type: "spki" }).subarray(-32);
   const kid = sha256Hex(publicKey);
-  const keyset = { schemaVersion: 1, issuer: ISSUER, version: 1, issuedAt: NOW - 1000, expiresAt: NOW + 3_600_000,
-    keys: [{ algorithm: "Ed25519", kid, publicKey: publicKey.toString("base64url"),
-      purposes: ["business-lease", "host-policy", "session-share-receipt"], notBefore: NOW - 1000, expiresAt: NOW + 3_600_000 }] };
+  const keyset = trustBundleFor(ISSUER, trustLeaf(publicKey.toString("base64url"), { notBefore: NOW - 1000 }), { now: NOW }).keyset.payload;
   const envelope = (purpose, payload) => {
     const unsigned = { schemaVersion: 1, issuer: ISSUER, audience: { kind: "host", hostId: HOST }, kid, purpose, payload };
     return { ...unsigned, signature: sign(null, platformSigningBytes(unsigned), keys.privateKey).toString("base64url") };
@@ -510,7 +509,7 @@ function controlClient(f, sessions, serve) {
   } };
   return new PlatformControlClient({ hostId: HOST, authority: f.authority, sessions, transport, time,
     signer: { fingerprint: "0".repeat(64), publicKey: "0".repeat(43), sign: () => new Uint8Array(64) },
-    trust: { keyset: f.keyset, platformId: ISSUER, recordSignedLifetime: () => true, halt() {} }, verify: verifyEd25519 });
+    trust: { keyset: f.keyset, platformId: ISSUER, halt() {} }, verify: verifyEd25519 });
 }
 
 test("frozen control applies conversion and assignment CAS in one authority commit", async (t) => {

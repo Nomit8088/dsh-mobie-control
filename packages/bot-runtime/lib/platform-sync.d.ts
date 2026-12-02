@@ -1,4 +1,4 @@
-import { type BotDescriptor, type BotKeyset, type BotNodeControlPollResponse, type BotNodeRegisterResponse, type BotNodeReportResponse, type BotPushEventRequest, type BotPushEventResponse, type PlatformKeyset, type PlatformTime } from "@dsh-mobile/protocol";
+import { type BotConnectionSearchRequest, type BotConnectionSearchResponse, type BotDescriptor, type BotNodeControlPollResponse, type BotNodeRegisterResponse, type BotNodeReportResponse, type BotPushEventRequest, type BotPushEventResponse, type PlatformTime, type TrustKeyset } from "@dsh-mobile/protocol";
 import { type BotAdmissionController, type Ed25519KeyPair, type PolicyApplyDiff } from "./admission.ts";
 import { type BotRuntimeConfig } from "./config.ts";
 import type { BotLedger, PersonalBotDefinition } from "./ledger.ts";
@@ -36,8 +36,8 @@ export declare class PlatformSyncHttpError extends Error {
 }
 /**
  * Gateway control-plane synchronizer for a standalone `bot-runtime` node:
- * - Bootstraps & rotates `BotKeyset` (`GET /api/v1/trust/bot-keys`) and main
- *   `PlatformKeyset` (`GET /api/v1/trust/keys`) for signed time (`POST /api/v1/trust/time`).
+ * - Follows the unified root-signed trust bundle (`GET /api/v1/trust/keys`) and signed time
+ *   (`POST /api/v1/trust/time`).
  * - Registers node identity (`POST /api/v1/bot-nodes/register`) and reports
  *   strictly sanitized Bot catalog (`POST /api/v1/bot-nodes/report`).
  * - Runs persistent long-poll (`GET /api/v1/bot-nodes/control`) and idempotent
@@ -59,12 +59,12 @@ export declare class BotPlatformSync {
     getTrustedTime(): PlatformTime;
     private requestJson;
     /**
-     * Synchronizes both the main `PlatformKeyset` (for `/api/v1/trust/time`) and
-     * the independent `BotKeyset` (`GET /api/v1/trust/bot-keys`).
+     * Synchronizes the unified root-signed trust bundle (`GET /api/v1/trust/keys`): DSH leaf keys sign
+     * platform time, Bot leaf keys sign Bot leases, policies, revocations and personal commands.
+     * No trusted clock is needed, so a node that was offline past its document expiry recovers.
      */
     syncKeysets(signal?: AbortSignal): Promise<{
-        botKeyset: BotKeyset;
-        platformKeyset: PlatformKeyset;
+        keyset: TrustKeyset;
     }>;
     /**
      * Obtains a freshly signed platform timestamp from `POST /api/v1/trust/time`,
@@ -81,6 +81,7 @@ export declare class BotPlatformSync {
     private processPersonalCommand;
     syncPersonalOnce(signal?: AbortSignal): Promise<void>;
     private exchangePersonal;
+    searchGitHubConnections(request: BotConnectionSearchRequest, signal: AbortSignal): Promise<BotConnectionSearchResponse>;
     publishPushEvent(request: BotPushEventRequest, signal?: AbortSignal): Promise<BotPushEventResponse>;
     private sleep;
     start(): void;

@@ -1,4 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
+/** Unauthenticated trust health for external monitors. */
+export declare const PLATFORM_TRUST_HEALTH_PATH: "/healthz/trust";
 import { PlatformOverlay } from './platform-overlay.ts';
 import { PlatformAuth } from './platform-auth.ts';
 import { PlatformBots } from './platform-bots.ts';

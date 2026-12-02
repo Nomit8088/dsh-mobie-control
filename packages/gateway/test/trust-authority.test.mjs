@@ -1,0 +1,170 @@
+import assert from 'node:assert/strict';
+import { generateKeyPairSync, randomBytes } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import {
+  PLATFORM_KEYSET_FRESHNESS_MS, applyTrustBundle, bootstrapTrust, trustEffectiveKeyset, verifyPlatformSigned,
+} from '@dsh-mobile/protocol';
+import { PlatformSigning, verifyEd25519 } from '../src/platform-signing.ts';
+import { PlatformStore } from '../src/platform-store.ts';
+import { SigningUnavailableError } from '../src/trust-authority.ts';
+
+const origin = 'https://platform.fixture.example.com';
+const epoch = 1_800_000_000_000;
+const H = 3_600_000, D = 24 * H;
+const pem = key => key.privateKey.export({ type: 'pkcs8', format: 'pem' });
+
+function setup(t) {
+  const root = mkdtempSync(join(tmpdir(), 'cetus-trust-authority-'));
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+  let wall = epoch, mono = 0;
+  const clock = { wall: () => wall, monotonic: () => mono };
+  const options = { dbPath: join(root, 'authority', 'platform.sqlite'), witnessPath: join(root, 'witness', 'witness.sqlite'), origin, clock };
+  const store = new PlatformStore({ ...options, initialize: true });
+  const rootKey = generateKeyPairSync('ed25519');
+  const signing = new PlatformSigning(store, pem(rootKey));
+  t.after(() => { try { store.close(); } catch { /* already closed */ } });
+  return {
+    store, signing, rootKey, options,
+    at(ms) { wall = epoch + ms; mono = ms; },
+    get now() { return wall; },
+  };
+}
+const timeRequest = issuer => ({ schemaVersion: 1, challengeId: `ch_${randomBytes(16).toString('base64url')}`,
+  nonce: randomBytes(32).toString('base64url'), origin, audience: { kind: 'platform', platformId: issuer } });
+const verifyTime = (signed, keyset, now) => verifyPlatformSigned(signed, { purpose: 'platform-time', issuer: keyset.issuer,
+  audience: signed.audience, keyset, time: { trusted: true, now, lastTrustedNow: now }, verify: verifyEd25519 });
+
+test('the planner rotates leaf keys with no operator action; a consumer refreshing every 6h verifies every object', t => {
+  const f = setup(t);
+  let consumer = bootstrapTrust(f.signing.initialize(), { issuer: f.store.issuer, verify: verifyEd25519 }).value;
+  const kids = new Set(), levels = new Set();
+  for (let ms = 0; ms <= 60 * D; ms += H) {
+    f.at(ms);
+    const run = f.signing.trust.run();
+    levels.add(run.status.level);
+    if (ms % (6 * H) === 0) {
+      const applied = applyTrustBundle(consumer, f.signing.bundle(), { verify: verifyEd25519 });
+      assert.equal(applied.ok, true);
+      consumer = applied.value;
+    }
+    const signed = f.signing.time(timeRequest(f.store.issuer));
+    kids.add(signed.kid);
+    const result = verifyTime(signed, trustEffectiveKeyset(consumer), f.now);
+    assert.equal(result.ok, true, `t=${ms / H}h ${result.error}`);
+  }
+  assert.ok(kids.size >= 5, `rotated ${kids.size} dsh keys`);
+  assert.deepEqual([...levels], ['green']);
+  // Retired keys leave the document; the document stays bounded.
+  assert.ok(f.signing.bundle().keyset.payload.keys.length <= 6);
+  const versions = f.store.db.prepare('SELECT count(*) AS n FROM trust_keysets').get().n;
+  assert.ok(versions <= PLATFORM_KEYSET_FRESHNESS_MS / H + 2, `kept ${versions} documents`);
+});
+
+test('a planner outage turns yellow two days and red one day before impact; recovery is automatic; signing failure has an explicit reason', t => {
+  const f = setup(t);
+  f.signing.initialize();
+  // No planner runs: the document still verifies but approaches its 72h freshness end.
+  f.at(25 * H);
+  assert.equal(f.signing.trust.status().level, 'yellow');
+  f.at(50 * H);
+  const status = f.signing.trust.status();
+  assert.equal(status.level, 'red');
+  assert.equal(status.impactReason, 'keyset-freshness');
+  // Recovery is automatic on the next run.
+  assert.equal(f.signing.trust.run().status.level, 'green');
+  // No usable leaf: explicit 503 reason, never generic authority/unavailable.
+  f.store.transaction(() => f.store.db.prepare("UPDATE trust_keys SET private_key='v1.AAAA.AAAA.AAAA'").run());
+  const fresh = new PlatformSigning(f.store, pem(f.rootKey));
+  assert.throws(() => fresh.time(timeRequest(f.store.issuer)), error => error instanceof SigningUnavailableError
+    && error.code === 'authority/signing-unavailable' && error.status === 503 && error.reason === 'keystore');
+});
+
+test('explicit revocation replaces the active key immediately and consumers reject the revoked kid', t => {
+  const f = setup(t);
+  const bundle = f.signing.initialize();
+  let consumer = bootstrapTrust(bundle, { issuer: f.store.issuer, verify: verifyEd25519 }).value;
+  f.at(H);
+  const before = f.signing.time(timeRequest(f.store.issuer));
+  const result = f.signing.trust.revoke(before.kid, 'suspected leak', 'test:admin');
+  assert.equal(result.status.level, 'green');
+  assert.equal(result.status.keys.find(k => k.kid === before.kid).state, 'revoked');
+  const after = f.signing.time(timeRequest(f.store.issuer));
+  assert.notEqual(after.kid, before.kid);
+  consumer = applyTrustBundle(consumer, f.signing.bundle(), { verify: verifyEd25519 }).value;
+  assert.equal(verifyTime(before, trustEffectiveKeyset(consumer), f.now).error, 'auth/key-revoked');
+  assert.equal(verifyTime(after, trustEffectiveKeyset(consumer), f.now).ok, true);
+  assert.throws(() => f.signing.trust.revoke(before.kid, 'again', 'test:admin'), { code: 'operation/conflict' });
+  const audit = f.store.db.prepare("SELECT event, subject FROM platform_audit WHERE event='trust.key.revoked'").all();
+  assert.deepEqual(audit.map(row => ({ ...row })), [{ event: 'trust.key.revoked', subject: before.kid }]);
+});
+
+test('rotate-now pre-publishes a successor without interrupting signing; only one pending key at a time', t => {
+  const f = setup(t);
+  f.signing.initialize();
+  const active = f.signing.time(timeRequest(f.store.issuer)).kid;
+  const result = f.signing.trust.rotateNow('dsh', 'test:admin');
+  const pending = result.status.keys.filter(k => k.domain === 'dsh' && k.state === 'pending');
+  assert.equal(pending.length, 1);
+  assert.equal(pending[0].notBefore, f.now + D);
+  assert.equal(f.signing.time(timeRequest(f.store.issuer)).kid, active);
+  assert.throws(() => f.signing.trust.rotateNow('dsh', 'test:admin'), { code: 'operation/conflict' });
+  f.at(D);
+  f.signing.trust.run();
+  assert.equal(f.signing.time(timeRequest(f.store.issuer)).kid, pending[0].kid);
+});
+
+test('root rotation: the old root signs the link, consumers follow it, and the old key file can no longer sign', t => {
+  const f = setup(t);
+  let consumer = bootstrapTrust(f.signing.initialize(), { issuer: f.store.issuer, verify: verifyEd25519 }).value;
+  const nextRoot = generateKeyPairSync('ed25519');
+  f.at(H);
+  const root = f.signing.trust.rotateRoot(pem(nextRoot), 'local:operator');
+  const bundle = f.signing.bundle();
+  assert.equal(bundle.rootChain.length, 1);
+  assert.equal(bundle.keyset.kid, root.kid);
+  const applied = applyTrustBundle(consumer, bundle, { verify: verifyEd25519 });
+  assert.equal(applied.ok, true);
+  consumer = applied.value;
+  assert.deepEqual(consumer.root, root);
+  // Leaf keys were re-sealed for the new root and keep signing.
+  assert.equal(verifyTime(f.signing.time(timeRequest(f.store.issuer)), trustEffectiveKeyset(consumer), f.now).ok, true);
+  const stale = new PlatformSigning(f.store, pem(f.rootKey));
+  assert.throws(() => stale.time(timeRequest(f.store.issuer)), error => error instanceof SigningUnavailableError && error.reason === 'root-unavailable');
+  assert.equal(stale.trust.run().status.level, 'red');
+  // A fresh consumer accepts the whole chain from the genesis root.
+  assert.equal(bootstrapTrust(bundle, { issuer: f.store.issuer, verify: verifyEd25519 }).ok, true);
+});
+
+test('system/trust alerts reach enabled webhooks of active admins only and carry no key material', async t => {
+  const f = setup(t);
+  f.signing.initialize();
+  const { PlatformWebhook } = await import('../src/platform-webhook.ts');
+  const sent = [];
+  const transport = { async send(request) { sent.push(request); return { status: 200, headers: {}, body: '{}' }; } };
+  const webhook = new PlatformWebhook(f.store, /** control unused here */ {}, { enabled: true, transport });
+  f.store.transaction(now => {
+    const user = f.store.db.prepare(`INSERT INTO platform_users(account_id, username, display_name, role, status, account_epoch, password_hash, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?)`);
+    user.run('acc_admin', 'admin', 'Admin', 'admin', 'active', 'x', now, now);
+    user.run('acc_user', 'user', 'User', 'user', 'active', 'x', now, now);
+    user.run('acc_off', 'off', 'Off', 'admin', 'disabled', 'x', now, now);
+    const hook = f.store.db.prepare(`INSERT INTO platform_push_webhooks(webhook_id, account_id, name, channel, url, url_mask, secret, enabled, host_ids, kinds,
+      when_offline_only, cooldown_seconds, created_at, updated_at, enabled_at) VALUES (?, ?, 'n', 'generic', ?, 'm', NULL, ?, '[]', '[]', 0, 0, ?, ?, ?)`);
+    hook.run('wh_admin', 'acc_admin', 'https://hooks.example.com/admin', 1, now, now, now);
+    hook.run('wh_admin_disabled', 'acc_admin', 'https://hooks.example.com/disabled', 0, now, now, now);
+    hook.run('wh_user', 'acc_user', 'https://hooks.example.com/user', 1, now, now, now);
+    hook.run('wh_off', 'acc_off', 'https://hooks.example.com/off', 1, now, now, now);
+  });
+  f.at(50 * H);
+  const status = f.signing.trust.status();
+  webhook.notifyTrustHealth('green', status);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.deepEqual(sent.map(request => request.url), ['https://hooks.example.com/admin']);
+  const body = sent[0].body;
+  assert.match(body, /red/);
+  for (const key of status.keys) assert.equal(body.includes(key.kid), false);
+  assert.equal(body.includes(status.root.kid), false);
+});

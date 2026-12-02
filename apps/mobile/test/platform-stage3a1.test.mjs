@@ -13,6 +13,7 @@ import {
 } from "@dsh-mobile/protocol";
 import { PlatformAccountClient } from "../src/agent/platform-account.ts";
 import { connectExclusive, fakeTransport, fixture, HISTORY, ok } from "./platform-business-harness.mjs";
+import { trustBundleFor, trustLeaf } from "../../../packages/dsh-mobile-bridge/test/trust-fixture.mjs";
 
 const sha256Hex = (value) => createHash("sha256").update(value).digest("hex");
 
@@ -67,27 +68,7 @@ async function createAccountFixture(t, { supportConnect = true, connectStatus = 
     hostKeyFingerprint: hostKey.fp,
     expiresAt: now + day,
   };
-  const keyset = {
-    schemaVersion: 1,
-    issuer: platformId,
-    version: 1,
-    issuedAt: now - 1000,
-    expiresAt: now + 6 * day,
-    keys: [
-      {
-        kid: platformKey.fp,
-        algorithm: "Ed25519",
-        publicKey: platformKey.b64,
-        purposes: ["keyset", "business-lease", "host-policy", "login-revocation", "platform-time"],
-        notBefore: now - 1000,
-        expiresAt: now + 6 * day,
-      },
-    ],
-  };
-  const signedKeyset = signEnv(
-    { schemaVersion: 1, purpose: "keyset", issuer: platformId, audience: { kind: "platform", platformId }, kid: platformKey.fp, payload: keyset },
-    platformKey.pair.privateKey,
-  );
+  const trustBundle = trustBundleFor(platformId, trustLeaf(platformKey.b64, { notBefore: now - 1000 }), { now });
   const makeLease = () => {
     const leasePayload = {
       schemaVersion: 1,
@@ -132,7 +113,7 @@ async function createAccountFixture(t, { supportConnect = true, connectStatus = 
         body: platformCanonicalJson(payload),
         generation: req.generation,
       });
-      if (req.path === "/api/v1/trust/keys") return respond(200, { latestVersion: 1, keyset: signedKeyset });
+      if (req.path === "/api/v1/trust/keys") return respond(200, trustBundle);
       if (req.path === "/api/v1/trust/time") {
         const body = JSON.parse(req.body);
         return respond(

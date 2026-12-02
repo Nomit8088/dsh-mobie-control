@@ -12,7 +12,10 @@ const options = {
     witness: { type: "string" },
     origin: { type: "string" },
     "signing-key-file": { type: "string" },
-    "keyset-file": { type: "string" },
+    "new-signing-key-file": { type: "string" },
+    domain: { type: "string" },
+    kid: { type: "string" },
+    reason: { type: "string" },
     username: { type: "string" },
     "display-name": { type: "string" },
     "public-ip": { type: "string" },
@@ -44,6 +47,9 @@ Usage:
   Platform commands: ${platformCommands.join(', ')}
   Platform commands require an explicit --data-dir. Writes also require --origin and --witness.
   Signing commands require --signing-key-file. Local account commands require --username.
+  --signing-key-file is the trust ROOT; leaf signing keys rotate automatically.
+  platform-trust-rotate --domain dsh|bot   platform-trust-revoke --kid <kid> --reason <text>
+  platform-trust-root-rotate --new-signing-key-file <PEM> (stop the service first)
   platform-start accepts --update-public-key and optional read-only HTTPS distribution:
     --distribution-port <port> [--distribution-host 127.0.0.1]
     --distribution-cert-file <PEM> --distribution-key-file <PEM>

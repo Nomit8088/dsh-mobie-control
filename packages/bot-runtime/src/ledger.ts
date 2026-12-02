@@ -3,14 +3,10 @@ import {
   BOT_DEFAULT_LIMITS,
   BOT_REASONING_EFFORTS,
   BotError,
-  parseBotKeyset,
   parseBotLoginRevocation,
   parseBotPersonalSettings,
   parseBotSigned,
-  parseBotTrustState,
-  parsePlatformKeyset,
   type BotGrantStatus,
-  type BotKeyset,
   type BotLoginRevocation,
   type BotPendingConfirmation,
   type BotPersonalCommand,
@@ -18,10 +14,12 @@ import {
   type BotPersonalSettings,
   type BotReasoningEffort,
   type BotSigned,
-  type BotTrustState,
   type BotTurnTerminalStatus,
   type BotTurnUsage,
-  type PlatformKeyset,
+  parseTrustState,
+  trustEffectiveKeyset,
+  type TrustKeyset,
+  type TrustState,
 } from "@dsh-mobile/protocol";
 
 export type BotTurnIntentStatus =
@@ -758,64 +756,34 @@ export class BotLedger {
     });
   }
 
-  saveKeyset(keyset: BotKeyset, now = Date.now()): void {
-    const parsed = parseBotKeyset(keyset);
-    if (!parsed) throw new BotError("auth/invalid", "invalid BotKeyset");
+  /**
+   * Unified platform trust (root-signed bundle state, DSH + Bot leaf keys). Rows written by the
+   * pre-v15 single-key BotTrustState do not parse and are re-bootstrapped from the platform.
+   */
+  saveTrustState(state: TrustState, now = Date.now()): void {
+    const parsed = parseTrustState(state);
+    if (!parsed) throw new BotError("auth/invalid", "invalid TrustState");
     this.#db
-      .prepare("UPDATE node_trust_state SET keyset_json = ?, updated_at = ? WHERE id = 1")
+      .prepare("UPDATE node_trust_state SET bot_trust_state_json = ?, keyset_json = NULL, platform_keyset_json = NULL, updated_at = ? WHERE id = 1")
       .run(JSON.stringify(parsed), now);
   }
 
-  getKeyset(): BotKeyset | null {
-    const row = this.#db
-      .prepare("SELECT keyset_json FROM node_trust_state WHERE id = 1")
-      .get() as { keyset_json: string | null } | undefined;
-    if (!row?.keyset_json) return null;
-    try {
-      return parseBotKeyset(JSON.parse(row.keyset_json));
-    } catch {
-      return null;
-    }
-  }
-
-  saveBotTrustState(state: BotTrustState, now = Date.now()): void {
-    const parsed = parseBotTrustState(state);
-    if (!parsed) throw new BotError("auth/invalid", "invalid BotTrustState");
-    this.#db
-      .prepare("UPDATE node_trust_state SET bot_trust_state_json = ?, keyset_json = ?, updated_at = ? WHERE id = 1")
-      .run(JSON.stringify(parsed), JSON.stringify(parsed.keyset), now);
-  }
-
-  getBotTrustState(): BotTrustState | null {
+  getTrustState(): TrustState | null {
     const row = this.#db
       .prepare("SELECT bot_trust_state_json FROM node_trust_state WHERE id = 1")
       .get() as { bot_trust_state_json: string | null } | undefined;
     if (!row?.bot_trust_state_json) return null;
     try {
-      return parseBotTrustState(JSON.parse(row.bot_trust_state_json));
+      return parseTrustState(JSON.parse(row.bot_trust_state_json));
     } catch {
       return null;
     }
   }
 
-  savePlatformKeyset(keyset: PlatformKeyset, now = Date.now()): void {
-    const parsed = parsePlatformKeyset(keyset);
-    if (!parsed) throw new BotError("auth/invalid", "invalid PlatformKeyset");
-    this.#db
-      .prepare("UPDATE node_trust_state SET platform_keyset_json = ?, updated_at = ? WHERE id = 1")
-      .run(JSON.stringify(parsed), now);
-  }
-
-  getPlatformKeyset(): PlatformKeyset | null {
-    const row = this.#db
-      .prepare("SELECT platform_keyset_json FROM node_trust_state WHERE id = 1")
-      .get() as { platform_keyset_json: string | null } | undefined;
-    if (!row?.platform_keyset_json) return null;
-    try {
-      return parsePlatformKeyset(JSON.parse(row.platform_keyset_json));
-    } catch {
-      return null;
-    }
+  /** Effective keyset (document + permanently revoked kids) for verifying Bot objects and signed time. */
+  getKeyset(): TrustKeyset | null {
+    const state = this.getTrustState();
+    return state ? trustEffectiveKeyset(state) : null;
   }
 
   getControlCursor(): number {

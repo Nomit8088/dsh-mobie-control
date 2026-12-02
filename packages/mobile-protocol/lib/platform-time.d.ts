@@ -1,4 +1,5 @@
-import { type PlatformKeyset, type PlatformResult, type PlatformTimeRequest } from './platform.ts';
+import { type PlatformResult, type PlatformTimeRequest } from './platform.ts';
+import { type TrustKeyset } from './trust-keys.ts';
 import { type PlatformTime, type PlatformVerify } from './platform-sign.ts';
 export declare const PLATFORM_TIME_PATH: "/api/v1/trust/time";
 export declare const PLATFORM_TIME_METHOD: "POST";
@@ -17,7 +18,7 @@ export interface PlatformTimeAnchor {
 }
 export interface PlatformTimeBootstrapContext {
     /** Already trusted out-of-band / pinned HTTPS bootstrap keyset; never sourced from this signed response. */
-    keyset: PlatformKeyset;
+    keyset: TrustKeyset;
     issuer: string;
     expected: PlatformTimeRequest;
     consumedChallengeIds: readonly string[];

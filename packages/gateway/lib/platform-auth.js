@@ -280,6 +280,17 @@ export class PlatformAuth {
             return profileView(this.applyAccountPatch(principal, user, patch, now));
         });
     }
+    /** Step-up for dangerous admin actions: re-verify the signed-in account's current password. */
+    async confirmPassword(principal, password, source) {
+        this.rateLimit('password-confirm', source, principal.account.accountId, 30, 5);
+        if (!isPlatformPassword(password))
+            throw new PlatformHttpError('auth/invalid');
+        const user = this.store.transaction(now => this.currentActor(principal, now));
+        if (!await this.passwordMatches(password, user.password_hash)) {
+            this.store.transaction(now => this.store.audit(now, 'account.password-confirm-failed', principal.account.accountId, principal.account.accountId));
+            throw new PlatformHttpError('auth/invalid');
+        }
+    }
     async changePassword(principal, currentPassword, newPassword, source) {
         this.rateLimit('password-change', source, principal.account.accountId, 30, 8);
         requirePlatform(isPlatformPassword(newPassword));

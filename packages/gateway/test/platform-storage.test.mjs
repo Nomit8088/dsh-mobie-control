@@ -11,8 +11,8 @@ import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import {
-  PLATFORM_CHALLENGE_LIFETIME_MS, PLATFORM_CLOCK_TOLERANCE_MS, PLATFORM_KEY_PREPUBLISH_MS,
-  platformSigningBytes, verifyPlatformTimeResponse,
+  PLATFORM_CHALLENGE_LIFETIME_MS, PLATFORM_CLOCK_TOLERANCE_MS,
+  bootstrapTrust, platformSigningBytes, trustEffectiveKeyset, verifyPlatformTimeResponse,
 } from '@dsh-mobile/protocol';
 import { GatewayDb } from '../src/db.ts';
 import { PlatformSigning, verifyEd25519 } from '../src/platform-signing.ts';
@@ -177,7 +177,7 @@ test('version 1 authority stores migrate the fixed-domain and version inventory 
       version: Number(db.prepare('PRAGMA user_version').get()?.user_version),
       tables: db.prepare(`SELECT name FROM sqlite_schema WHERE type='table'
         AND (name LIKE 'platform_fixed_%' OR name LIKE 'platform_%_versions') ORDER BY name`).all().map(row => row.name),
-    })), { version: 13, tables: ['platform_app_versions', 'platform_fixed_claims', 'platform_fixed_hosts', 'platform_host_versions'] });
+    })), { version: 15, tables: ['platform_app_versions', 'platform_fixed_claims', 'platform_fixed_hosts', 'platform_host_versions'] });
   } finally { reopened.close(); }
 });
 
@@ -193,7 +193,7 @@ test('version 8 authority acquires empty push tables and retains the same author
   const migrated = new PlatformStore(f.options);
   try {
     assert.equal(migrated.issuer, issuer);
-    assert.equal(migrated.db.prepare('PRAGMA user_version').get().user_version, 13);
+    assert.equal(migrated.db.prepare('PRAGMA user_version').get().user_version, 15);
     assert.equal(migrated.db.prepare('SELECT count(*) AS n FROM platform_push_deliveries').get().n, 0);
     assert.equal(migrated.db.prepare('SELECT count(*) AS n FROM platform_push_channels').get().n, 0);
   } finally { migrated.close(); }
@@ -212,7 +212,7 @@ test('version 9 authorities migrate to the NAS catalog without importing grants'
   const migrated = new PlatformStore(f.options);
   try {
     assert.equal(migrated.issuer, issuer);
-    assert.equal(migrated.db.prepare('PRAGMA user_version').get().user_version, 13);
+    assert.equal(migrated.db.prepare('PRAGMA user_version').get().user_version, 15);
     for (const table of ['platform_nas_resources', 'platform_nas_paths', 'platform_nas_grants']) {
       assert.equal(migrated.db.prepare(`SELECT count(*) AS total FROM ${table}`).get().total, 0);
     }
@@ -231,7 +231,7 @@ test('version 10 authorities migrate to the webhook push tables cleanly', t => {
   const migrated = new PlatformStore(f.options);
   try {
     assert.equal(migrated.issuer, issuer);
-    assert.equal(migrated.db.prepare('PRAGMA user_version').get().user_version, 13);
+    assert.equal(migrated.db.prepare('PRAGMA user_version').get().user_version, 15);
     for (const table of ['platform_push_webhooks', 'platform_webhook_deliveries']) {
       assert.equal(migrated.db.prepare(`SELECT count(*) AS total FROM ${table}`).get().total, 0);
     }
@@ -260,14 +260,17 @@ const gateLoader = 'data:text/javascript,' + encodeURIComponent(`
   while (!existsSync(process.env.CETUS_TEST_GATE)) await delay(10);
 `);
 
+const trustInitEvents = ['trust.root.initialized', 'trust.key.generated', 'trust.key.generated'];
+
 function platformSnapshot(f) {
   return withSqlite(f.options.dbPath, db => ({
     meta: db.prepare('SELECT issuer,generation,trusted_now FROM platform_meta').get(),
     users: db.prepare('SELECT account_id,username,role,status FROM platform_users ORDER BY username').all(),
     credentials: db.prepare('SELECT credential_id,account_id,purpose,token_hash,invalidated_at FROM platform_credentials ORDER BY rowid').all(),
     audit: db.prepare('SELECT event,actor,subject,detail FROM platform_audit ORDER BY id').all(),
-    trust: db.prepare('SELECT state,envelope FROM platform_trust').get(),
-    keysets: db.prepare('SELECT version,envelope FROM platform_keysets ORDER BY version').all(),
+    trust: db.prepare('SELECT kid,public_key,sequence,chain FROM trust_root').get(),
+    keys: db.prepare('SELECT kid,domain,public_key,state,max_signed_expires_at,revoked_at FROM trust_keys ORDER BY published_at,kid').all(),
+    keysets: db.prepare('SELECT version,envelope FROM trust_keysets ORDER BY version').all(),
     deliveries: db.prepare('SELECT purpose,object_id,envelope FROM platform_signed_delivery ORDER BY purpose,object_id').all(),
     witness: withSqlite(f.options.witnessPath, witness => witness.prepare('SELECT issuer,generation FROM platform_witness').get()),
   }));
@@ -365,7 +368,7 @@ test('process exit around COMMIT recovers only durable bootstrap and fences an o
   assert.equal(pending.users[0].username, 'crash.admin');
   assert.equal(pending.credentials.length, 1);
   assert.equal(pending.credentials[0].invalidated_at, null);
-  assert.deepEqual(pending.audit.map(row => row.event), ['keyset.initialized', 'account.bootstrap']);
+  assert.deepEqual(pending.audit.map(row => row.event), [...trustInitEvents, 'account.bootstrap']);
 
   const recovered = success(await cli(f, 'recover', 'platform-recover', [...f.writerArgs, '--username', 'crash.admin']));
   const reconciled = platformSnapshot(f);
@@ -381,7 +384,7 @@ test('process exit around COMMIT recovers only durable bootstrap and fences an o
   assert.equal(reconciled.credentials[1].credential_id, recovered.credentialId);
   assert.equal(reconciled.credentials[1].token_hash, digest(recovered.token));
   assert.equal(reconciled.credentials[1].invalidated_at, null);
-  assert.deepEqual(reconciled.audit.map(row => row.event), ['keyset.initialized', 'account.bootstrap', 'account.local-recovery']);
+  assert.deepEqual(reconciled.audit.map(row => row.event), [...trustInitEvents, 'account.bootstrap', 'account.local-recovery']);
 
   const retainedWitness = files(f.witnessDir);
   copyFileSync(oldPrimary, f.options.dbPath);
@@ -405,85 +408,52 @@ function timeRequest(issuer) {
     nonce: randomBytes(32).toString('base64url'), origin, audience: { kind: 'platform', platformId: issuer } };
 }
 
-function assertSignature(envelope, key) {
-  assert.ok(verify(null, platformSigningBytes(envelope), key.publicKey, Buffer.from(envelope.signature, 'base64url')));
+/** Objects are signed by a generated leaf key, never by the operator root. */
+function assertLeafSignature(envelope, f, rootKey) {
+  const leaf = platformSnapshot(f).keys.find(key => key.kid === envelope.kid);
+  assert.ok(leaf, 'signed by a published leaf key');
+  assert.notEqual(envelope.kid, platformSnapshot(f).trust.kid);
+  assert.ok(verifyEd25519(Buffer.from(leaf.public_key, 'base64url'), platformSigningBytes(envelope), Buffer.from(envelope.signature, 'base64url')));
+  assert.equal(verify(null, platformSigningBytes(envelope), rootKey.publicKey, Buffer.from(envelope.signature, 'base64url')), false);
 }
 
-function clockState(snapshot, kid) {
-  return JSON.parse(snapshot.trust.state).keyHistory.find(key => key.kid === kid);
+function signedHighWater(snapshot, kid) {
+  return snapshot.keys.find(key => key.kid === kid).max_signed_expires_at;
 }
 
-test('real time signatures bind the challenge and enforce persisted key and keyset lifetime coverage', t => {
+test('time signatures come from the active dsh leaf and verify against the root-signed bundle', t => {
   const f = fixture(t);
   const clock = controlledClock();
   const options = { ...f.options, clock: clock.clock };
-  const firstStore = new PlatformStore({ ...options, initialize: true });
-  let original;
-  let firstTime;
-  try {
-    const signer = new PlatformSigning(firstStore, pem(f.key));
-    original = signer.initialize();
-    assertSignature(original, f.key);
-    const request = timeRequest(firstStore.issuer);
-    firstTime = signer.time(request);
-    assertSignature(firstTime, f.key);
-    assert.deepEqual(firstTime.payload, { schemaVersion: 1, request, serverTime: epoch, issuedAt: epoch, expiresAt: epoch + lifetime });
-    const started = { bootId: 'fixture', monotonicMs: 10, wallClockMs: epoch };
-    const context = { keyset: original.payload, issuer: firstStore.issuer, expected: request, consumedChallengeIds: [],
-      transport: { authenticatedHttps: true, origin, redirected: false }, started,
-      received: { ...started, monotonicMs: 15 }, lastTrustedNow: 0, verify: verifyEd25519 };
-    const verified = verifyPlatformTimeResponse(firstTime, context);
-    assert.equal(verified.ok, true);
-    assert.equal(verified.value.time.now, epoch + 5);
-    assert.equal(verified.value.consumeChallengeId, request.challengeId);
-    assert.deepEqual(verifyPlatformTimeResponse(firstTime, { ...context, expected: timeRequest(firstStore.issuer) }),
-      { ok: false, error: 'auth/invalid' });
-  } finally { firstStore.close(); }
-
-  const before = platformSnapshot(f);
-  assert.equal(clockState(before, original.kid).maxSignedExpiresAt, firstTime.payload.expiresAt);
-  const store = new PlatformStore(options);
+  const store = new PlatformStore({ ...options, initialize: true });
   try {
     const signer = new PlatformSigning(store, pem(f.key));
-    const nextKey = generateKeyPairSync('ed25519');
-    const nextSigner = new PlatformSigning(store, pem(nextKey));
-    const notBefore = epoch + PLATFORM_KEY_PREPUBLISH_MS;
-    const expiresAt = notBefore + 2 * lifetime;
-    const next = { ...original.payload, version: 2, keys: [...original.payload.keys,
-      { kid: nextSigner.kid, algorithm: 'Ed25519', publicKey: nextSigner.publicKey, purposes: ['platform-time'], notBefore, expiresAt }] };
-    assert.throws(() => signer.publish({ ...next, keys: original.payload.keys, expiresAt: firstTime.payload.expiresAt - 1 }),
-      { code: 'trust/key-conflict' });
-    assert.deepEqual(platformSnapshot(f), before);
-    assert.throws(() => signer.publish({ ...next, keys: [next.keys[0], { ...next.keys[1], notBefore: notBefore - 1 }] }),
-      { code: 'trust/key-conflict' });
-    assert.deepEqual(platformSnapshot(f), before);
-    const published = signer.publish(next);
-    assertSignature(published, f.key);
-    assert.deepEqual(signer.keyset(0), { latestVersion: 2, keyset: original });
-    assert.deepEqual(signer.keyset(1), { latestVersion: 2, keyset: published });
-    assert.throws(() => signer.keyset(3), { code: 'trust/rollback' });
-
-    function at(now) { clock.set(now, now - epoch); }
+    const bundle = signer.initialize();
+    const trust = bootstrapTrust(bundle, { issuer: store.issuer, verify: verifyEd25519 });
+    assert.equal(trust.ok, true);
+    assert.equal(bundle.keyset.kid, signer.kid);
+    assert.deepEqual(bundle.keyset.payload.keys.map(key => key.domain).sort(), ['bot', 'dsh']);
     const request = timeRequest(store.issuer);
-    at(notBefore - 1);
-    assert.throws(() => nextSigner.time(request), { code: 'authority/unavailable' });
-    at(expiresAt - lifetime);
-    const atKeyLimit = nextSigner.time(request);
-    assertSignature(atKeyLimit, nextKey);
-    assert.equal(atKeyLimit.payload.expiresAt, expiresAt);
-    const keyLimitState = platformSnapshot(f);
-    assert.equal(clockState(keyLimitState, nextSigner.kid).maxSignedExpiresAt, expiresAt);
-    at(expiresAt - lifetime + 1);
-    assert.throws(() => nextSigner.time(timeRequest(store.issuer)), { code: 'authority/unavailable' });
-    assert.deepEqual(platformSnapshot(f), keyLimitState);
-
-    at(next.expiresAt - lifetime);
-    assert.equal(signer.time(timeRequest(store.issuer)).payload.expiresAt, next.expiresAt);
-    const keysetLimitState = platformSnapshot(f);
-    assert.equal(clockState(keysetLimitState, signer.kid).maxSignedExpiresAt, next.expiresAt);
-    at(next.expiresAt - lifetime + 1);
-    assert.throws(() => signer.time(timeRequest(store.issuer)), { code: 'authority/unavailable' });
-    assert.deepEqual(platformSnapshot(f), keysetLimitState);
+    const signed = signer.time(request);
+    assertLeafSignature(signed, f, f.key);
+    assert.equal(bundle.keyset.payload.keys.find(key => key.kid === signed.kid).domain, 'dsh');
+    assert.deepEqual(signed.payload, { schemaVersion: 1, request, serverTime: epoch, issuedAt: epoch, expiresAt: epoch + lifetime });
+    const started = { bootId: 'fixture', monotonicMs: 10, wallClockMs: epoch };
+    const context = { keyset: trustEffectiveKeyset(trust.value), issuer: store.issuer, expected: request, consumedChallengeIds: [],
+      transport: { authenticatedHttps: true, origin, redirected: false }, started,
+      received: { ...started, monotonicMs: 15 }, lastTrustedNow: 0, verify: verifyEd25519 };
+    const verified = verifyPlatformTimeResponse(signed, context);
+    assert.equal(verified.ok, true);
+    assert.equal(verified.value.time.now, epoch + 5);
+    assert.deepEqual(verifyPlatformTimeResponse(signed, { ...context, expected: timeRequest(store.issuer) }), { ok: false, error: 'auth/invalid' });
+    assert.equal(signedHighWater(platformSnapshot(f), signed.kid), signed.payload.expiresAt);
+    // Leaf private keys are sealed at rest: the database never holds a PEM/DER private key in clear.
+    withSqlite(f.options.dbPath, db => {
+      for (const row of db.prepare('SELECT private_key FROM trust_keys').all()) {
+        assert.match(row.private_key, /^v1\.[\w-]+\.[\w-]+\.[\w-]+$/);
+        assert.equal(row.private_key.includes('PRIVATE KEY'), false);
+      }
+    });
   } finally { store.close(); }
 });
 
@@ -530,7 +500,6 @@ test('a fault after signing and before commit rolls back delivery, lifetime and 
     if (!armed || point !== 'before-commit') return;
     const row = store.db.prepare('SELECT envelope FROM platform_signed_delivery WHERE object_id=?').get('fixture-delivery');
     uncommitted = JSON.parse(row.envelope);
-    assertSignature(uncommitted, f.key);
     throw fault;
   } });
   const request = timeRequest(store.issuer);
@@ -560,13 +529,13 @@ test('a fault after signing and before commit rolls back delivery, lifetime and 
   try {
     const signer = new PlatformSigning(reopened, pem(f.key));
     const committed = issue(signer, reopened);
-    assertSignature(committed, f.key);
+    assertLeafSignature(committed, f, f.key);
     assert.notEqual(committed.signature, uncommitted.signature);
     const after = platformSnapshot(f);
     assert.equal(after.meta.generation, before.meta.generation + 1);
     assert.equal(after.witness.generation, after.meta.generation);
     assert.equal(after.meta.trusted_now, epoch + 501);
-    assert.equal(clockState(after, signer.kid).maxSignedExpiresAt, committed.payload.expiresAt);
+    assert.equal(signedHighWater(after, committed.kid), committed.payload.expiresAt);
     assert.equal(after.audit.filter(row => row.event === 'test.signed').length, 1);
     assert.equal(after.deliveries.length, 1);
     assert.deepEqual(JSON.parse(after.deliveries[0].envelope), committed);

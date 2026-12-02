@@ -8,7 +8,7 @@ test('published public vector verifies independently and matches the built signi
   const vector = JSON.parse(readFileSync(new URL('./platform-vector.json', import.meta.url), 'utf8'));
   const message = Buffer.from(vector.signingBytesBase64url, 'base64url');
   assert.equal(message.toString('utf8'), vector.canonicalUtf8);
-  assert.equal(createHash('sha256').update(message).digest('hex'), '845bfcc3864b84b768e71fcf4fdaf009886d375c66216c0365b370823683de32');
+  assert.equal(createHash('sha256').update(message).digest('hex'), '6f5ef113198f3d69dbf5802893c9577acd562cdc41dfff3bd4bceac555522e07');
   assert.equal(vector.signingBytesSha256, createHash('sha256').update(message).digest('hex'));
   const publicKey = createPublicKey({ key: Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), Buffer.from(vector.publicKeyRawBase64url, 'base64url')]), format: 'der', type: 'spki' });
   assert.equal(verify(null, message, publicKey, Buffer.from(vector.signatureBase64url, 'base64url')), true);

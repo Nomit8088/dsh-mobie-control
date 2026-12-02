@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { deviceActions, diagnosticLines, emptyList, failureLabel, instanceAvailability, refreshedList, registrationLabel, sourceLabel } from "../src/ui/codex/platform-account-view.ts";
+import { deviceActions, diagnosticLines, emptyList, failureLabel, foregroundConnectRetryMs, homeConnectionLabel, instanceAvailability, refreshedList, registrationLabel, sourceLabel } from "../src/ui/codex/platform-account-view.ts";
 
 const device = { accountId: "me", deviceId: "this-phone", deviceKeyFingerprint: "device-key", approval: "approved", status: "enabled" };
 const actions = state => deviceActions(state, device.accountId, device.deviceId, device.deviceKeyFingerprint);
@@ -53,6 +53,25 @@ test("diagnostic labels distinguish blocked grants, stages, network readiness an
   assert.match(failureLabel({ ...failure, code: "ERR_BRIDGE_ENDPOINT_NOT_FOUND", stage: "ws" }, "连接实例"), /ws.*HTTP 404.*ERR_BRIDGE_ENDPOINT_NOT_FOUND/);
   assert.match(failureLabel({ ...failure, error: "storage", stage: "acceptScope" }, "连接实例"), /acceptScope.*安全存储/);
   assert.doesNotMatch(failureLabel({ ...failed, code: "secret-server-body", detail: "secret-detail" }, "连接实例"), /secret/);
+  assert.match(failureLabel({ ok: false, error: "connection-unavailable", stage: "ws" }, "连接电脑"), /还没连上这台电脑，不用重新绑定/);
+});
+
+test("a transport failure stays visible and keeps retrying without asking to rebind", () => {
+  const notice = "ws · 还没连上这台电脑，不用重新绑定 · connection-unavailable";
+  assert.equal(homeConnectionLabel({
+    showConnecting: true, connecting: false, networkReady: true, offlineLabel: null, denied: false, notice, presence: "online",
+  }), `正在重试 · ${notice}`);
+  assert.equal(homeConnectionLabel({
+    showConnecting: false, connecting: false, networkReady: true, offlineLabel: null, denied: false, notice, presence: "online",
+  }), notice);
+  assert.equal(homeConnectionLabel({
+    showConnecting: false, connecting: false, networkReady: true, offlineLabel: "书房电脑 离线", denied: false, notice: "", presence: "offline",
+  }), "书房电脑 离线");
+  assert.equal(foregroundConnectRetryMs(0, "ok"), 1000);
+  assert.equal(foregroundConnectRetryMs(3, "ok"), null);
+  assert.equal(foregroundConnectRetryMs(3, "stop"), null);
+  assert.equal(foregroundConnectRetryMs(3, "retry"), 15000);
+  assert.equal(foregroundConnectRetryMs(9, "retry"), 60000);
 });
 
 test("timeline text includes the five latest request paths, HTTP or transport outcome, and duration", () => {

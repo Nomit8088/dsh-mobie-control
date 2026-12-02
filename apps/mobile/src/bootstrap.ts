@@ -21,6 +21,7 @@ import { utf8 } from "@dsh-mobile/protocol";
 import type { KeyValueStore } from "./contracts/storage.ts";
 import type { ApkUpdateBridge, AppBuildInfo } from "./contracts/update.ts";
 import type { AppDependencies } from "./store/deps.ts";
+import { mobileConnectSnapshot } from "./diagnostics/mobile-connect.ts";
 import { createAppDiagnostics } from "./native/diagnostics-integration.ts";
 import { DeviceExecutor, type WriteGate } from "./device/executor.ts";
 import { authorizeDeviceKernel, DeviceAuthorization } from "./device/authorization.ts";
@@ -457,6 +458,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
       ...(installedBuild === undefined ? {} : { appVersionCode: installedBuild.versionCode }),
       control: controlService,
       native: nativeModule,
+      ...(platformAccount ? { connectionFacts: () => mobileConnectSnapshot(platformAccount.getRequestTimeline()) } : {}),
     }),
     // On-device assistant: T0 offline + T2 cloud over one skill table.
     localAssistant: (() => {

@@ -697,7 +697,7 @@ export class BotWssServer {
             firstRetainedSeq: 1,
             done: false,
         };
-        const assertAccess = () => {
+        const assertAccess = (requireSearch = false) => {
             const check = this.#admission.checkRuntimeAccess(session);
             if (!check.allowed) {
                 // Trigger immediate revocation push on all affected connections for this session/user
@@ -715,7 +715,12 @@ export class BotWssServer {
                 }
                 throw new BotError(check.code, `runtime access revoked: ${check.revokeReason}`);
             }
+            if (requireSearch && check.policy.bots.find(bot => bot.botId === session.botId)?.capabilityPacks?.includes("search") === false) {
+                throw new BotError("capability/unavailable", "GitHub connection search is unavailable for this Bot");
+            }
         };
+        assertAccess();
+        const searchGitHubConnections = this.#options.searchGitHubConnections;
         const iterable = this.#engine.sendTurnStream({
             scope: session.scope,
             turnId,
@@ -725,6 +730,15 @@ export class BotWssServer {
             modelOverride: args.modelOverride,
             signal: controller.signal,
             assertAccess,
+            ...(searchGitHubConnections && session.scope.capabilityPacks.includes("search") ? {
+                searchGitHubConnections: async (query, signal) => {
+                    assertAccess(true);
+                    const result = await searchGitHubConnections({ lease: session.getSignedLease(), query }, signal);
+                    signal.throwIfAborted();
+                    assertAccess(true);
+                    return result;
+                },
+            } : {}),
         });
         const iterator = iterable[Symbol.asyncIterator]();
         // Advance to the first event synchronously before replying so pre-flight errors

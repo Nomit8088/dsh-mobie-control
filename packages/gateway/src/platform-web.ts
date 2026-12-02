@@ -18,7 +18,7 @@ import { accountResources, resourceChanges, resourcePanel, resourceResult } from
 import { auditIdCheck, consoleAudit } from './platform-console-audit.ts';
 import { consoleDevices, consoleInstance, consoleInstances, consoleOperation, consoleOperations, consoleOverview, consolePhone,
   hostPath, link, list, operationPath as consoleOperationPath, personalAccess, phoneAuthorizations, phonePath, relatedAccountAccess, section, userPath } from './platform-console-control.ts';
-import type { CredentialIssue, PlatformAuth } from './platform-auth.ts';
+import type { CredentialIssue, PlatformAuth, PlatformPrincipal } from './platform-auth.ts';
 import { ControlSyncPendingError, phoneAliasMaxLength, type ControlIntent, type PlatformControl } from './platform-control.ts';
 import { PlatformHttpError, requirePlatform, sha256 } from './platform-common.ts';
 import { wholeDomainConsent } from './platform-fixed-domain.ts';
@@ -39,7 +39,7 @@ const access = (v: unknown): v is 'enabled' | 'disabled' | 'revoked' => v === 'e
 const review = (v: unknown): v is 'yes' | 'no' => v === 'yes' || v === 'no';
 const revision = (v: unknown): v is string => typeof v === 'string' && Number.isSafeInteger(Number(v)) && Number(v) >= 0 && v === String(Number(v));
 const positiveRevision = (v: unknown): v is string => revision(v) && v !== '0';
-const consolePages = new Set<string>([CONSOLE_ROUTES.overview, CONSOLE_ROUTES.users, CONSOLE_ROUTES.devices,
+const consolePages = new Set<string>([CONSOLE_ROUTES.overview, CONSOLE_ROUTES.trust, CONSOLE_ROUTES.users, CONSOLE_ROUTES.devices,
   CONSOLE_ROUTES.instances, CONSOLE_ROUTES.bots, CONSOLE_ROUTES.operations, CONSOLE_ROUTES.audit]);
 const instanceDetail = /^\/console\/instances\/(h_[0-9a-f]{32})\/(?:(members|operations)|(resources)(?:\/(res_[A-Za-z0-9_-]{22}))?)$/;
 const consoleDetail = /^\/console\/(users|devices|instances|operations|audit)\/([A-Za-z0-9_-]+)$/;
@@ -58,6 +58,8 @@ export function platformWebSession(req: IncomingMessage): { token: string; csrf:
 }
 
 import type { PlatformOverlay } from './platform-overlay.ts';
+import { consoleTrust, trustOverviewBanner } from './platform-console-trust.ts';
+import { SigningUnavailableError, type TrustAuthority, type TrustRunResult } from './trust-authority.ts';
 
 export class PlatformWeb {
   private readonly overlay?: PlatformOverlay;
@@ -69,8 +71,10 @@ export class PlatformWeb {
   private readonly versions: PlatformVersionInventory;
   private readonly webhooks: PlatformWebhook;
   private readonly bots: PlatformBots;
+  private readonly trust?: TrustAuthority;
 
-  constructor(store: PlatformStore, auth: PlatformAuth, control: PlatformControl, versions = new PlatformVersionInventory(store, control), overlay?: PlatformOverlay, webhooks = new PlatformWebhook(store, control), bots = new PlatformBots(store, control)) {
+  constructor(store: PlatformStore, auth: PlatformAuth, control: PlatformControl, versions = new PlatformVersionInventory(store, control), overlay?: PlatformOverlay, webhooks = new PlatformWebhook(store, control), bots = new PlatformBots(store, control), trust?: TrustAuthority) {
+    this.trust = trust;
     this.overlay = overlay;
     this.store = store;
     this.auth = auth;
@@ -251,7 +255,8 @@ export class PlatformWeb {
         const offline = resources.filter(r => r.status === 'offline').map(r => `${link(`${hostPath(r.hostId)}/resources/${r.resourceId}`, r.displayName)} · 离线 · 最近上报 ${time(r.lastReportedAt)}`);
         const attention = section('需要关注', list(offline, '暂无离线资源。'))
           + section('最近资源访问变更', resourceChanges(this.resources.operations(accountId).slice(0, 3), resources, accounts()));
-        return consoleOverview(context, hosts, phones, operationViews(true), this.versionItems(), attention, this.bots.consoleBotNodes(accountId, now));
+        return consoleOverview(context, hosts, phones, operationViews(true), this.versionItems(), attention, this.bots.consoleBotNodes(accountId, now),
+          this.trust ? trustOverviewBanner(this.trust.status()) : '');
       }
       if (path === CONSOLE_ROUTES.devices) return consoleDevices(context, accounts(), hosts, phones, this.appVersions());
       if (group === 'instances') {
@@ -475,6 +480,44 @@ export class PlatformWeb {
     }
   }
 
+  /**
+   * Trust operator actions. Each calls the same TrustAuthority method as the planner
+   * timer; emergency revocation additionally re-verifies the admin password.
+   */
+  private async trustAction(res: ServerResponse, context: ConsoleContext, actor: PlatformPrincipal, form: Record<string, string>): Promise<void> {
+    const trust = this.trust!;
+    const who = `account:${actor.account.accountId}`;
+    const done = (result: TrustRunResult, message: string) => {
+      if (result.changed) this.webhooks.notifyTrustHealth(result.previousLevel, result.status);
+      htmlResponse(res, 200, consoleTrust(context, result.status, { kind: 'notice', message }));
+    };
+    try {
+      this.store.rate(`trust:console:${actor.account.accountId}`, 10, 60_000);
+      if (form.action === 'resign') {
+        exact(form, { csrf: textCheck, action: literal('resign') });
+        done(trust.resignNow(who), '已重签密钥集。');
+      } else if (form.action === 'run') {
+        exact(form, { csrf: textCheck, action: literal('run') });
+        const result = trust.run(who);
+        done(result, result.status.planner.lastError ? '规划器运行失败，详见状态。' : '规划器已运行。');
+      } else if (form.action === 'rotate') {
+        const fields = exact(form, { csrf: textCheck, action: literal('rotate'), domain: (v: unknown): v is 'dsh' | 'bot' => v === 'dsh' || v === 'bot', confirm: literal('yes') });
+        done(trust.rotateNow(fields.domain, who), '已生成并预发布下一把密钥，24 小时后接替。');
+      } else {
+        const fields = exact(form, { csrf: textCheck, action: literal('revoke'), kid: (v: unknown): v is string => typeof v === 'string' && /^[0-9a-f]{64}$/.test(v),
+          kidPrefix: textCheck, reason: textCheck, password: textCheck });
+        requirePlatform(fields.kidPrefix === fields.kid.slice(0, 12), 'request/invalid');
+        await this.auth.confirmPassword(actor, fields.password, source);
+        done(trust.revoke(fields.kid, fields.reason, who), '密钥已撤销，替代密钥已启用。');
+      }
+    } catch (error) {
+      if (!(error instanceof PlatformHttpError) || error.status >= 500 && !(error instanceof SigningUnavailableError)) throw error;
+      const message = error.code === 'auth/invalid' ? '管理员密码不正确。' : error.code === 'operation/conflict' ? '已有待生效的密钥或该密钥已撤销。'
+        : error.code === 'rate/limited' ? '操作过于频繁，请稍后再试。' : error instanceof SigningUnavailableError ? `签名不可用：${error.reason}` : '请核对输入后重试。';
+      htmlResponse(res, error.status, consoleTrust(context, trust.status(), { kind: 'error', message }));
+    }
+  }
+
   async handle(req: IncomingMessage, res: ServerResponse, path: string): Promise<boolean> {
     const method = req.method;
     const html = browser(path);
@@ -523,6 +566,7 @@ export class PlatformWeb {
       || path === CONSOLE_ROUTES.logout || path === '/api/v1/auth/logout' || path === CONSOLE_ROUTES.changePassword || path === '/api/v1/me/password'
       || path === CONSOLE_ROUTES.changeProfile || path === PLATFORM_WEB_PROFILE_PATH
       || path === CONSOLE_ROUTES.createAccount || path === '/api/v1/admin/users' || accountAction || personalBotAction || operationPath || sessionInventoryPath
+      || path === CONSOLE_ROUTES.trustAction
       || ['/api/v1/admin/instances', '/api/v1/admin/registrations', '/api/v1/admin/bot-nodes', '/api/v1/admin/bot-operations', '/api/v1/admin/audit', '/admin/control', '/api/v1/admin/control-operations', relationshipControlPath].includes(path);
     if (!known) return false;
     const session = cookie(req, sessionCookie);
@@ -545,6 +589,10 @@ export class PlatformWeb {
     if (method === 'GET') {
       if (webhookPage) htmlResponse(res, 200, this.renderWebhooksPage(context, webhookEdit?.[1]));
       else if (path === PLATFORM_WEB_WEBHOOKS_PATH) jsonResponse(res, 200, this.webhooks.list(accountId));
+      else if (path === CONSOLE_ROUTES.trust) {
+        requirePlatform(this.trust, 'resource/not-found');
+        htmlResponse(res, 200, consoleTrust(context, this.trust.status()));
+      }
       else if (path === '/' || path === CONSOLE_ROUTES.me || adminPage) htmlResponse(res, 200, this.browserPage(context, path));
       else if (path === '/api/v1/me') jsonResponse(res, 200, actor);
       else if (path === '/api/v1/admin/users') jsonResponse(res, 200, this.auth.listAccounts(actor));
@@ -565,6 +613,11 @@ export class PlatformWeb {
           jsonResponse(res, 200, operation);
         }
       } else return false;
+      return true;
+    }
+    if (path === CONSOLE_ROUTES.trustAction) {
+      requirePlatform(form && this.trust, 'request/invalid');
+      await this.trustAction(res, context, actor, form);
       return true;
     }
     const input = form ?? await jsonBody(req);

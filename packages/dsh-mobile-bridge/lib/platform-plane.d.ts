@@ -244,11 +244,12 @@ export declare class PlatformPlane {
     startNasReporting(files: PlatformNasFiles, intervalMs?: number): void;
     private refreshOnce;
     /**
-     * Fetch the latest keyset and, when it advanced, apply it through
-     * `updateKeyset` (old key signs the new set, monotonic version). A same-or-older
-     * version is a no-op — never a downgrade. A rotation conflict halts trust
-     * inside the trust store (fail closed) rather than silently accepting.
+     * Fetch the root-signed trust bundle and apply it. Works even after the local
+     * document expired (offline bridge). A same-or-older version is a no-op.
      */
+    /** At most one out-of-band refresh per minute, triggered by an unknown lease kid. */
+    private lastUnknownKidRefresh;
+    private refreshKeysetSoon;
     refreshKeyset(): Promise<void>;
     /**
      * Host-wide stop with the C-03 ordering: stop admission → stop scheduling new

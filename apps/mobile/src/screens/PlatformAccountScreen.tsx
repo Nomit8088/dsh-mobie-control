@@ -17,6 +17,7 @@ import { deviceActions, diagnosticLines, emptyList, failureLabel, refreshedList,
 import { ActionButton, text } from "../ui/codex/Primitives.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
 import { usePlatformAction } from "../ui/codex/usePlatformAction.ts";
+import { AppConnectionsModal } from "./AppConnectionsScreen.tsx";
 
 interface PlatformAccountScreenProps {
   client: PlatformAccountClient;
@@ -58,6 +59,7 @@ function AccountScreen({ client, overlay, clipboard, onBack, session }: Platform
   const { busy, notice, run } = usePlatformAction(client);
   const [registrations, setRegistrations] = useState(emptyList<PlatformPhoneView>);
   const [diagnostics, setDiagnostics] = useState(false);
+  const [connectionsOpen, setConnectionsOpen] = useState(false);
   const [edit, setEdit] = useState<EditAccount | null>(null);
   const [profileFailure, setProfileFailure] = useState<PlatformAccountFailure | null>(null);
   const [confirmSignOut, setConfirmSignOut] = useState(false);
@@ -192,11 +194,13 @@ function AccountScreen({ client, overlay, clipboard, onBack, session }: Platform
         })} />
     </ManagementGroup>
     <ManagementGroup>
+      <ManagementRow label="连接应用" onPress={() => setConnectionsOpen(true)} />
       <ManagementRow label="平台诊断" leading={<InfoIcon size={18} color={colors.textSecondary} />} onPress={() => setDiagnostics(true)} />
       <ManagementRow label="退出登录" leading={<PowerIcon size={18} color={colors.danger} />} tone="danger"
         disabled={busy} onPress={() => setConfirmSignOut(true)} />
     </ManagementGroup>
     {feedback}
+    {connectionsOpen && <AppConnectionsModal client={client} onClose={() => setConnectionsOpen(false)} />}
     {confirmSignOut && <PlatformSignOutSheet onClose={() => setConfirmSignOut(false)} onConfirm={() => {
       setConfirmSignOut(false);
       if (!currentLogin()) return;

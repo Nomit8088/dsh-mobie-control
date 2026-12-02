@@ -1,4 +1,5 @@
-import { type PlatformChallenge, type PlatformAudience, type PlatformKey, type PlatformKeyset, type PlatformPurpose, type PlatformResult, type PlatformSigned } from './platform.ts';
+import { type PlatformChallenge, type PlatformAudience, type PlatformPurpose, type PlatformResult, type PlatformSigned } from './platform.ts';
+import { type TrustKeyset } from './trust-keys.ts';
 /** Cross-runtime injection: publicKey is Ed25519 raw32, signature raw64; no PKCS8/SPKI ambiguity. */
 export type PlatformVerify = (publicKey: Uint8Array, message: Uint8Array, signature: Uint8Array) => boolean;
 /** Deliberately smaller than JSON/JCS: ASCII member names, integer numbers, no lossy values or hooks. */
@@ -17,7 +18,8 @@ export interface PlatformVerifyContext {
     purpose: PlatformPurpose;
     issuer: string;
     audience: PlatformAudience;
-    keyset: PlatformKeyset;
+    /** Effective trusted keyset (see `trustEffectiveKeyset`). */
+    keyset: TrustKeyset;
     time: PlatformTime;
     verify: PlatformVerify;
 }
@@ -27,30 +29,6 @@ export declare function platformSignedLifetime(signed: PlatformSigned): {
     issuedAt: number;
     expiresAt: number;
 };
-/** Signing guard: a retiring key cannot manufacture shortened product leases. */
-export declare function canIssuePlatformLease(key: PlatformKey, keyset: PlatformKeyset, issuedAt: number): boolean;
-/** Persist atomically with issuance/acceptance and retain tombstones after key removal. Never restore lower watermarks. */
-export interface PlatformKeyHistory {
-    kid: string;
-    publicKey: string;
-    purposes: PlatformPurpose[];
-    notBefore: number;
-    expiresAt: number;
-    maxSignedExpiresAt: number;
-}
-export interface PlatformTrustState {
-    keyset: PlatformKeyset;
-    keyHistory: PlatformKeyHistory[];
-}
-/** Storage corruption/missing lifetime high-water is not an implicit fresh bootstrap. */
-export declare function parsePlatformTrustState(value: unknown): PlatformTrustState | null;
-export declare function recordPlatformSignedLifetime(state: PlatformTrustState, verifiedOrIssued: PlatformSigned): PlatformTrustState | null;
-export declare function bootstrapPlatformTrust(value: unknown): PlatformTrustState | null;
-export declare function rotatePlatformKeyset(state: PlatformTrustState, signed: unknown, context: Omit<PlatformVerifyContext, 'purpose' | 'keyset'>): PlatformResult<PlatformTrustState>;
-/** Schedule checks consume persisted publication/high-water evidence; they never manufacture it. */
-export declare function canActivatePlatformKey(firstPublishedAt: number, notBefore: number, time: PlatformTime): boolean;
-export declare function platformKeyRetirementAt(maxSignedExpiresAt: number): number;
-export declare function canRetirePlatformKey(maxSignedExpiresAt: number, time: PlatformTime): boolean;
 export interface PlatformProofVerifyContext {
     purpose: 'app-proof' | 'host-proof';
     issuer: string;

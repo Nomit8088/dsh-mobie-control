@@ -1,44 +1,31 @@
-import { type BotLease, type BotLoginRevocation, type BotNodePolicySnapshot, type BotPersonalCommand, type BotPersonalSignedCommand, type BotSigned, type PlatformAudience, type PlatformPurpose, type PlatformSigned, type PlatformTimeRequest, type PlatformVerify } from '@dsh-mobile/protocol';
+import { type BotLease, type BotLoginRevocation, type BotNodePolicySnapshot, type BotPersonalCommand, type BotPersonalSignedCommand, type BotSigned, type PlatformAudience, type PlatformPurpose, type PlatformSigned, type PlatformTimeRequest, type PlatformVerify, type TrustBundle } from '@dsh-mobile/protocol';
 import type { PlatformStore } from './platform-store.ts';
+import { TrustAuthority } from './trust-authority.ts';
 export declare const verifyEd25519: PlatformVerify;
 export declare function ed25519Fingerprint(publicKey: string): string;
+/**
+ * Signing facade used by the API/control/bot planes. Every object is signed by
+ * the active leaf key of its domain; the operator key is only the trust root.
+ */
 export declare class PlatformSigning {
-    readonly kid: string;
-    readonly publicKey: string;
-    private readonly privateKey;
+    readonly trust: TrustAuthority;
     private readonly store;
-    constructor(store: PlatformStore, pem: string | Buffer);
-    private signed;
-    private getTrust;
-    private persistKeyset;
-    private keysetEnvelope;
-    initialize(): PlatformSigned<'keyset'>;
-    /** Local operator publishes a complete next set. The currently configured old key authorizes the transition. */
-    publish(candidate: unknown): PlatformSigned<'keyset'>;
-    assertActive(): void;
+    constructor(store: PlatformStore, rootPem: string | Buffer);
+    /** Root key id (also the kid of every keyset document). */
+    get kid(): string;
+    /** Create the genesis root and leaf keys if needed and execute one planner step. Throws if signing is impossible. */
+    initialize(): TrustBundle;
+    bundle(): TrustBundle;
+    /** Self-check against the document consumers currently hold: never hand out an object they would reject. */
+    private selfCheck;
+    private domainOf;
     verifyBusinessLease(value: unknown, hostId: string): PlatformSigned<'business-lease'>;
-    keyset(afterVersion?: number): {
-        latestVersion: number;
-        keyset: PlatformSigned<'keyset'>;
-    };
     time(request: PlatformTimeRequest): PlatformSigned;
+    /** Policies may last up to the protocol maximum; the active key always covers that. */
     hostPolicySigningDeadline(): number;
-    cachedDelivery(purpose: 'host-policy' | 'login-revocation' | 'session-share-receipt', stableId: string): PlatformSigned | null;
-    issue<T extends Exclude<PlatformPurpose, 'keyset' | 'app-proof' | 'host-proof'>>(body: Pick<PlatformSigned<T>, 'schemaVersion' | 'purpose' | 'payload'>, audience: PlatformAudience, stableId?: string): PlatformSigned;
-    hasBotKeyset(): boolean;
-    private signedBot;
-    private getBotTrust;
-    private persistBotKeyset;
-    private botKeysetEnvelope;
-    initializeBotKeyset(options?: {
-        recordAudit?: boolean;
-    }): BotSigned<'bot-keyset'>;
-    publishBotKeyset(candidate: unknown): BotSigned<'bot-keyset'>;
-    botKeyset(afterVersion?: number): {
-        latestVersion: number;
-        keyset: BotSigned<'bot-keyset'>;
-    };
     botPolicySigningDeadline(): number;
+    cachedDelivery(purpose: 'host-policy' | 'login-revocation' | 'session-share-receipt', stableId: string): PlatformSigned | null;
+    issue<T extends Exclude<PlatformPurpose, 'app-proof' | 'host-proof'>>(body: Pick<PlatformSigned<T>, 'schemaVersion' | 'purpose' | 'payload'>, audience: PlatformAudience, stableId?: string): PlatformSigned;
     cachedBotDelivery<T extends 'bot-policy' | 'bot-login-revocation'>(purpose: T, stableId: string): BotSigned<T> | null;
     private issueBot;
     signBotPersonalCommand(command: Omit<BotPersonalCommand, 'issuedAt' | 'expiresAt' | 'platformId'>, now: number): BotPersonalSignedCommand;

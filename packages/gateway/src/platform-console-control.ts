@@ -66,7 +66,7 @@ const versionProduct: Record<PlatformVersionInventoryItem['product'], string> = 
 const versionNumber = (report: PlatformVersionInventoryItem | undefined) => report?.version
   ? escape(report.version) + (report.versionCode === null ? '' : ` · 构建 ${report.versionCode}`) : '未上报';
 
-export function consoleOverview(context: ConsoleContext, hosts: ConsoleHost[], phones: ConsolePhone[], operations: ConsoleOperation[], versions: PlatformVersionInventoryItem[], resourceAttention = '', botNodes: readonly ConsoleBotNodeView[] = []): string {
+export function consoleOverview(context: ConsoleContext, hosts: ConsoleHost[], phones: ConsolePhone[], operations: ConsoleOperation[], versions: PlatformVersionInventoryItem[], resourceAttention = '', botNodes: readonly ConsoleBotNodeView[] = [], trustBanner = ''): string {
   const versionCounts = new Map<string, number>();
   for (const report of versions) {
     const label = `${versionProduct[report.product]} ${versionNumber(report)}`;
@@ -84,7 +84,7 @@ export function consoleOverview(context: ConsoleContext, hosts: ConsoleHost[], p
     ['bot', 'Bot 节点', botNodes.length, routes.bots, false],
     ['operations', '待审核设备', pending.length, '#pending-devices', pending.length > 0],
   ] as const;
-  return page('运行概览', `<div class="hero"><div class="hero-copy">${mascot('hero-mascot', 48)}<div><h2>你好，${escape(context.principal.account.displayName)}</h2>
+  return page('运行概览', `${trustBanner}<div class="hero"><div class="hero-copy">${mascot('hero-mascot', 48)}<div><h2>你好，${escape(context.principal.account.displayName)}</h2>
       <p>查看设备登记、实例连接、Bot 节点状态与待处理审核。</p></div></div>
       <div class="actions"><a class="button button-primary" href="/console/relationships">账号关系</a><a class="button" href="${routes.devices}">管理设备 ${icon('arrow')}</a></div></div>
     <nav class="stats" aria-label="管理概况">${stats.map(([glyph, label, count, path, alert]) => `<a class="stat${alert ? ' is-alert' : ''}" href="${path}">${icon(glyph)}<strong>${count}</strong><span>${label}</span></a>`).join('')}</nav>

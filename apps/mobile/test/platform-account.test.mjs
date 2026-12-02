@@ -32,7 +32,10 @@ import {
   fromUtf8,
   generateEd25519Identity,
   parsePlatformChallenge,
-  parsePlatformKeyset,
+  parseTrustKeyset,
+  trustKeyWindows,
+  trustSigningBytes,
+  TRUST_DOMAIN_PURPOSES,
   parsePlatformSigned,
   PLATFORM_KEY_PREPUBLISH_MS,
   PLATFORM_INSTANCE_PRESENCE_HEADER,
@@ -90,6 +93,15 @@ function verifyEd25519(rawPub, message, signature) {
 const issuerPair = generateKeyPairSync("ed25519");
 const issuerRaw = rawOf(issuerPair.publicKey);
 const issuerKid = fingerprintOfRaw(issuerRaw);
+
+// Platform trust ROOT: signs only the keyset document; the issuer key above is the dsh leaf.
+const rootPair = generateKeyPairSync("ed25519");
+const rootRaw = rawOf(rootPair.publicKey);
+const trustRoot = { kid: fingerprintOfRaw(rootRaw), publicKey: b64urlEncode(rootRaw) };
+function dshLeaf(raw, notBefore) {
+  return { kid: fingerprintOfRaw(raw), algorithm: "Ed25519", publicKey: b64urlEncode(raw), domain: "dsh",
+    purposes: [...TRUST_DOMAIN_PURPOSES.dsh], ...trustKeyWindows(notBefore) };
+}
 
 // A key the gateway does NOT control for signing envelopes (used to forge signatures while keeping
 // the honest issuer kid, so a structurally-correct-but-forged envelope must fail verification).
@@ -162,6 +174,9 @@ class FakeGateway {
     this.bindingTamper = null;
     this.keysetVersion = options.keysetVersion ?? 1;
     this.forgeKeyset = false;
+    this.failTrustKeys = false;
+    /** Additional pre-published leaf keys served in the trust document. */
+    this.extraKeys = [];
     this.forgeLease = false;
     this.hostId = "h_" + Buffer.from("host-one-tailnet").toString("hex").padEnd(32, "0").slice(0, 32);
     this.server = null;
@@ -524,34 +539,24 @@ class FakeGateway {
     };
   }
 
+  /** Body of GET /api/v1/trust/keys: a root-signed bundle whose dsh leaf is the issuer key. */
   keysetEnvelope(version = this.keysetVersion) {
+    // Like the real gateway, one version is one immutable signed document.
+    const cacheKey = `${this.issuer}:${version}:${this.forgeKeyset}`;
+    this.bundleCache ??= new Map();
+    if (this.bundleCache.has(cacheKey)) return this.bundleCache.get(cacheKey);
     const now = this.now();
-    const unsigned = {
-      schemaVersion: 1,
-      purpose: "keyset",
-      issuer: this.issuer,
-      audience: { kind: "platform", platformId: this.issuer },
-      kid: issuerKid,
-      payload: {
-        schemaVersion: 1,
-        issuer: this.issuer,
-        version,
-        issuedAt: now - 1_000,
-        expiresAt: now + 6 * 86_400_000,
-        keys: [
-          {
-            kid: issuerKid,
-            algorithm: "Ed25519",
-            publicKey: b64urlEncode(issuerRaw),
-            purposes: ["keyset", "business-lease", "platform-time"],
-            notBefore: now - 1_000,
-            expiresAt: now + 6 * 86_400_000,
-          },
-        ],
-      },
+    const payload = {
+      schemaVersion: 2, issuer: this.issuer, version, issuedAt: now - 1_000, expiresAt: now - 1_000 + 72 * 3_600_000,
+      root: trustRoot, keys: [dshLeaf(issuerRaw, this.issuerNotBefore ?? now - 1_000), ...this.extraKeys], revokedKeys: [],
     };
-    // A forged keyset keeps the honest issuer kid but is signed by a key the gateway does not own.
-    return signEnvelopeWith(unsigned, this.forgeKeyset ? forgedPair.privateKey : issuerPair.privateKey);
+    this.issuerNotBefore ??= now - 1_000;
+    const unsigned = { schemaVersion: 1, purpose: "trust-keyset", issuer: this.issuer, kid: trustRoot.kid, payload };
+    // A forged document names the honest root but is signed by a key the gateway does not own.
+    const signature = nodeSign(null, Buffer.from(trustSigningBytes(unsigned)), this.forgeKeyset ? forgedPair.privateKey : rootPair.privateKey);
+    const bundle = { keyset: { ...unsigned, signature: b64urlEncode(signature) }, rootChain: [] };
+    if (!this.forgeKeyset) this.bundleCache.set(cacheKey, bundle);
+    return bundle;
   }
 
   timeEnvelope(request) {
@@ -635,7 +640,8 @@ class FakeGateway {
         try {
           let result;
           if (req.url === "/api/v1/trust/keys" && req.method === "GET") {
-            result = { status: 200, body: { latestVersion: 1, keyset: this.keysetEnvelope() } };
+            if (this.failTrustKeys) throw new HttpError(503, "authority/unavailable");
+            result = { status: 200, body: this.keysetEnvelope() };
           } else if (req.url === "/api/v1/trust/time" && req.method === "POST") {
             const body = JSON.parse(fromUtf8(bodyBuf));
             // Mirror the production gateway: the echoed request must name THIS authority's origin and
@@ -1804,7 +1810,8 @@ test("trust: bootstrapTrustKeys adopts a signed keyset with no Cookie/Bearer and
     assert.equal(res.ok, true, JSON.stringify(res));
     assert.equal(res.value.keyset.issuer, gateway.issuer);
     assert.equal(res.value.keyset.version, 1);
-    assert.ok(res.value.keyHistory.length >= 1);
+    assert.ok(res.value.seenKeys.length >= 1);
+    assert.deepEqual(res.value.genesisRoot, res.value.root, "the genesis root is pinned on first contact");
     assert.equal(client.getTrust()?.keyset.issuer, gateway.issuer);
 
     // Trust endpoints must never carry credentials.
@@ -1839,6 +1846,7 @@ test("trust: anchors from a replaced platform authority are discarded and re-boo
     // Rebuild: same App data, NEW issuer, and a clock behind the previous high-water.
     clock.value -= 120_000;
     gateway.issuer = "gw-rebuilt";
+    gateway.issuerNotBefore = undefined; // a rebuilt authority publishes fresh key windows
 
     const { client: nextClient } = await makeClient({ gateway, clock, store, seed, bootId: "boot-new", platformId: gateway.issuer });
     assert.equal((await nextClient.init()).ok, true);
@@ -1896,7 +1904,7 @@ test("trust: syncTime bootstraps anchors first and fails closed when the time re
   });
 });
 
-test("business time syncs once, reuses a same-boot anchor and rejects an expired keyset", async () => {
+test("business time syncs once, reuses a same-boot anchor, refreshes an expired document and fails closed only if it cannot", async () => {
   const clock = { value: 1_700_000_000_000 };
   await withGateway({ clock }, async (gateway) => {
     const store = makeStore();
@@ -1916,24 +1924,27 @@ test("business time syncs once, reuses a same-boot anchor and rejects an expired
     assert.equal(rebooted.sampleTrustedTime().trusted, false);
     assert.equal((await rebooted.ensureBusinessTime()).value, "synced");
     assert.equal(timeRequests(), 2);
-    clock.value = rebooted.getTrust().keyset.expiresAt;
+    const expired = rebooted.getTrust().keyset;
+    clock.value = expired.expiresAt;
     assert.equal(rebooted.sampleTrustedTime().trusted, true);
-    assert.equal((await rebooted.ensureBusinessTime()).ok, false, "an anchor alone cannot authorize an expired keyset");
-    assert.equal(timeRequests(), 3);
+    gateway.failTrustKeys = true;
+    assert.equal((await rebooted.ensureBusinessTime()).ok, false, "an anchor alone cannot authorize an expired document");
+    gateway.failTrustKeys = false;
+    gateway.keysetVersion = 2; // the gateway re-signs hourly
+    const recovered = await rebooted.ensureBusinessTime();
+    assert.equal(recovered.ok, true, "the next reachable refresh recovers without operator action " + JSON.stringify(recovered));
+    assert.ok(rebooted.getTrust().keyset.issuedAt > expired.issuedAt);
   });
 });
 
-test("business time refreshes a near-expiry keyset while the current signer can authorize its replacement", async () => {
+test("business time refreshes an aged trust document before reusing the anchor", async () => {
   const clock = { value: 1_700_000_000_000 };
   await withGateway({ clock }, async (gateway) => {
     const { client } = await makeClient({ gateway, clock, store: makeStore(), seed: await makeSeedIdentity() });
     await client.init();
     assert.equal((await client.ensureBusinessTime()).value, "synced");
-    const oldSet = client.getTrust().keyset;
-    clock.value = oldSet.expiresAt - 60_000;
-    const { signature, ...unsigned } = gateway.keysetEnvelope(2);
-    unsigned.payload.keys[0].notBefore = oldSet.keys[0].notBefore;
-    gateway.keysetEnvelope = () => signEnvelope(unsigned);
+    clock.value = client.getTrust().keyset.issuedAt + 6 * 3_600_000;
+    gateway.keysetVersion = 2;
     const before = gateway.requestLog.length;
     assert.equal((await client.ensureBusinessTime()).value, "reused");
     assert.equal(client.getTrust().keyset.version, 2);
@@ -1966,12 +1977,10 @@ test("a warm lease signed by a new key refreshes the keyset and verifies the sam
     const rotated = generateKeyPairSync("ed25519");
     const publicKey = rawOf(rotated.publicKey);
     const kid = fingerprintOfRaw(publicKey);
-    const { signature, ...unsigned } = gateway.keysetEnvelope(2);
-    const { payload } = unsigned;
-    const keys = [...payload.keys, { ...payload.keys[0], kid, publicKey: b64urlEncode(publicKey),
-      purposes: ["business-lease"], notBefore: payload.issuedAt + PLATFORM_KEY_PREPUBLISH_MS }];
-    gateway.keysetEnvelope = () => signEnvelope({ ...unsigned, payload: { ...payload, keys } });
-    clock.value += PLATFORM_KEY_PREPUBLISH_MS;
+    // Emergency rotation: the new leaf is active immediately and this install has not seen it yet.
+    gateway.extraKeys = [dshLeaf(publicKey, clock.value)];
+    gateway.keysetVersion = 2;
+    clock.value += 60_000;
     assert.equal((await client.login({ username: "alice", password: "pw" })).ok, true);
     const phone = await client.registerPhone();
     assert.equal(phone.ok, true);
@@ -2022,7 +2031,7 @@ test("trust: a forged keyset signature is rejected and no anchors are adopted", 
   });
 });
 
-test("trust: a newer keyset version is accepted via signed rotation (verifyPlatformSigned + rotatePlatformKeyset)", async () => {
+test("trust: a newer root-signed document version is adopted (applyTrustBundle)", async () => {
   const clock = { value: 1_700_000_000_000 };
   await withGateway({ clock }, async (gateway) => {
     const store = makeStore();
@@ -2066,7 +2075,7 @@ test("lease: a forged lease signature is rejected as lease-invalid (real Ed25519
 test("time: shared verifyPlatformTimeResponse accepts an honestly signed envelope and rejects tampering", () => {
   const clock = { value: 1_700_000_000_000 };
   const gateway = new FakeGateway({ clock });
-  const keyset = parsePlatformKeyset(gateway.keysetEnvelope().payload);
+  const keyset = parseTrustKeyset(gateway.keysetEnvelope().keyset.payload);
   assert.ok(keyset);
   const request = {
     schemaVersion: 1,

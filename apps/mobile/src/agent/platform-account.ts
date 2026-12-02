@@ -33,12 +33,15 @@
  */
 import {
   advancePlatformTime,
+  PLATFORM_APP_CONNECTIONS_PATH,
+  parseAppConnectionRequest,
+  parseAppConnectionResponse,
+  type AppConnectionRequest,
+  type AppConnectionResponse,
   b64urlDecode,
   b64urlEncode,
   checkPlatformTime,
   checkPlatformWindow,
-  PLATFORM_MAX_LIFETIME_MS,
-  bootstrapPlatformTrust,
   fromUtf8,
   platformCanonicalJson,
   platformExact,
@@ -65,19 +68,15 @@ import {
   PLATFORM_OVERLAY_ENROLL_PATH,
   PLATFORM_OVERLAY_NODES_PATH,
   parsePlatformChallenge,
-  parsePlatformKeyset,
   parsePlatformSigned,
   parsePlatformTimeRequest,
   parsePlatformTimeResponse,
-  parsePlatformTrustState,
   isPlatformPassword,
   parsePlatformProfile,
   parsePlatformProfileNameRequest,
   PLATFORM_APP_PROFILE_PATH,
   PLATFORM_APP_PROFILE_NAME_PATH,
   PLATFORM_APP_PROFILE_PASSWORD_PATH,
-  recordPlatformSignedLifetime,
-  rotatePlatformKeyset,
   sha256,
   toHex,
   utf8,
@@ -152,16 +151,23 @@ import {
   type PlatformClockSample,
   type PlatformInstance,
   type PlatformInstancePresence,
-  type PlatformKeyset,
   type PlatformProfile,
   type PlatformProfilePasswordRequest,
   type PlatformSigned,
   type PlatformTime,
   type PlatformTimeAnchor,
   type PlatformTimeRequest,
-  type PlatformTrustState,
   type PhoneRegistration,
+  applyTrustBundle,
+  bootstrapTrust,
+  parseTrustState,
+  trustEffectiveKeyset,
+  type TrustKeyset,
+  type TrustState,
 } from "@dsh-mobile/protocol";
+
+/** Refresh the root-signed trust bundle when the local document is older than this. */
+const APP_TRUST_REFRESH_MS = 6 * 3_600_000;
 import { platformExceptionCode, safePlatformCode, type PlatformConnectionDiagnostic, type PlatformRequestDiagnostic } from "../contracts/platform-diagnostics.ts";
 import { platformEd25519Verify } from "./platform-verify.ts";
 import type { DeviceCrypto, DeviceIdentity } from "../contracts/crypto.ts";
@@ -383,7 +389,7 @@ export class PlatformAccountClient {
   private scope: PlatformScope | null = null;
   private deviceId: string | null = null;
   private fingerprint: string | null = null;
-  private trust: PlatformTrustState | null = null;
+  private trust: TrustState | null = null;
   /** Boot-scoped verified time anchor (IMMUTABLE within a boot — see sampleTrustedTime). */
   private timeAnchor: PlatformTimeAnchor | null = null;
   /** Highest trusted wall-clock value observed; also the persisted replay/rollback high-water. */
@@ -632,7 +638,8 @@ export class PlatformAccountClient {
       const rawTrust = await this.store.get(PLATFORM_TRUST_STORAGE_KEY);
       const storedTrust = rawTrust === null ? null : safeJson(rawTrust);
       if (this.matchesStoredAuthority(storedTrust) && "trust" in storedTrust) {
-        this.trust = parsePlatformTrustState(storedTrust.trust);
+        // Legacy single-key trust (schema 1) does not parse and is simply re-bootstrapped.
+        this.trust = parseTrustState(storedTrust.trust);
       }
       // A replaced platform authority ships a new issuer id, but the durable store is keyed per
       // install rather than per authority: anchors (and the signed-time high-water) of the PREVIOUS
@@ -681,9 +688,14 @@ export class PlatformAccountClient {
     return this.botsUnsupported;
   }
 
-  /** Current trust anchors (keyset + observed key history), or null before first bootstrap. */
-  getTrust(): PlatformTrustState | null {
+  /** Current trust anchors (root + keyset + seen keys), or null before first bootstrap. */
+  getTrust(): TrustState | null {
     return this.trust;
+  }
+
+  /** Keyset to verify signed objects against: the document plus every kid this install saw revoked. */
+  getEffectiveKeyset(): TrustKeyset | null {
+    return this.trust === null ? null : trustEffectiveKeyset(this.trust);
   }
 
   /** The platform authority issuer recovered from the verified keyset, or null before bootstrap. */
@@ -727,21 +739,6 @@ export class PlatformAccountClient {
     return sample.trusted ? sample : null;
   }
 
-  /**
-   * Verify the detached Ed25519 signature on a signed envelope against one key it carries, with no
-   * wall-clock requirement. Used only for first-contact (TOFU) keyset self-verification, where there
-   * is by definition no prior trusted time; the signature still proves the issuer signed these bytes.
-   */
-  private verifyKeysetSignature(signed: PlatformSigned, keyset: PlatformKeyset): boolean {
-    const key = keyset.keys.find((candidate) => candidate.kid === signed.kid);
-    if (key === undefined || !key.purposes.includes("keyset")) return false;
-    try {
-      return platformEd25519Verify(b64urlDecode(key.publicKey), platformSigningBytes(signed), b64urlDecode(signed.signature));
-    } catch {
-      return false;
-    }
-  }
-
   private restoreTimeState(value: unknown): void {
     if (value === null || typeof value !== "object") return;
     const record = value as Record<string, unknown>;
@@ -772,7 +769,7 @@ export class PlatformAccountClient {
   }
 
   /** Persists the (possibly high-water-advanced) trust state. Returns a storage failure, if any. */
-  private async persistTrust(next: PlatformTrustState): Promise<PlatformAccountResult<void>> {
+  private async persistTrust(next: TrustState): Promise<PlatformAccountResult<void>> {
     try {
       await this.store.set(PLATFORM_TRUST_STORAGE_KEY, platformCanonicalJson({ platformOrigin: this.origin, platformId: this.expectedPlatformId, trust: next }));
       return ok(undefined);
@@ -816,26 +813,24 @@ export class PlatformAccountClient {
   }
 
   private static trustFailure(error: string): PlatformAccountFailure {
-    if (error === "trust/key-conflict" || error === "trust/rollback") return fail("conflict", false, { code: error });
+    if (error === "trust/key-conflict") return fail("conflict", false, { code: error });
     return fail("invalid-response", false, { code: error });
   }
 
   // ----- trust bootstrap / signed time -----------------------------------
 
   /**
-   * Bootstraps / rotates the platform trust anchors from GET /api/v1/trust/keys (no Cookie/Bearer).
+   * Bootstraps / refreshes the platform trust anchors from GET /api/v1/trust/keys (no Cookie/Bearer).
    *
-   * The keyset envelope is fully Ed25519-VERIFIED with the shared `verifyPlatformSigned` +
-   * `platformEd25519Verify`:
-   *  - First contact (TOFU over the hostname-verified single origin): the envelope is self-signed, so
-   *    we verify it against the issuer key it carries (provisional time = its own issuedAt window),
-   *    which proves the issuer signed this exact keyset. A tampered/forged keyset is rejected.
-   *  - Subsequent versions: the new keyset must be signed by a key from the CURRENT trusted keyset,
-   *    verified with `rotatePlatformKeyset` (rollback / key-conflict are refused).
-   * The durable trust-anchor record (incl. per-key `maxSignedExpiresAt` high-water) is written BEFORE
-   * the anchors are adopted in memory, so a corrupt store can never silently downgrade trust.
+   * The body is a root-signed trust bundle, verified with the shared protocol state machine:
+   *  - First contact (TOFU over the hostname-verified single origin, configured platform id): the
+   *    genesis root is pinned and the keyset must verify under it.
+   *  - Later: the bundle must verify under the pinned root (or a root rotation chain from it). No
+   *    trusted clock is needed, so an install that was offline past its document expiry recovers.
+   * Older documents are a no-op; only a root-signed key rewrite / chain fork is a conflict.
+   * The durable record is written BEFORE the anchors are adopted in memory.
    */
-  async bootstrapTrustKeys(input: { signal?: AbortSignal; timeoutMs?: number } = {}): Promise<PlatformAccountResult<PlatformTrustState>> {
+  async bootstrapTrustKeys(input: { signal?: AbortSignal; timeoutMs?: number } = {}): Promise<PlatformAccountResult<TrustState>> {
     const res = await this.send({
       path: PLATFORM_TRUST_KEYS_PATH,
       method: "GET",
@@ -848,49 +843,21 @@ export class PlatformAccountClient {
 
     const body = safeJson(res.value.body);
     if (body === null || typeof body !== "object") return fail("invalid-response", false);
-    const record = body as Record<string, unknown>;
-    const signed = parsePlatformSigned(record.keyset);
-    if (signed === null || signed.purpose !== "keyset") return fail("invalid-response", false);
-    const payload = parsePlatformKeyset(signed.payload);
-    if (payload === null) return fail("invalid-response", false);
-    // Pin the configured platform authority id: a keyset from a different issuer is rejected even
-    // if internally self-signed (defends against a swapped origin/keyset).
-    if (this.expectedPlatformId !== null && payload.issuer !== this.expectedPlatformId) {
+    const issuer = (body as { keyset?: { issuer?: unknown } }).keyset?.issuer;
+    if (typeof issuer !== "string") return fail("invalid-response", false);
+    // Pin the configured platform authority id before any trust decision.
+    if (this.expectedPlatformId !== null && issuer !== this.expectedPlatformId) {
       return fail("invalid-response", false, { code: "platform-id-mismatch" });
     }
-
-    let next: PlatformTrustState;
-    if (this.trust !== null && payload.version <= this.trust.keyset.version) {
-      // Same or older keyset: never downgrade; keep the current trusted anchors.
-      return ok(this.trust);
-    }
-    if (this.trust !== null) {
-      // Rotation must be verified against a TRUSTED clock (the key/keyset validity windows are
-      // meaningful only relative to served time). Without a verified anchor we fail closed.
-      const nowTask = this.verifiedTime();
-      if (nowTask === null) return fail("time-untrusted", true, { code: "time-required" });
-      const rotated = rotatePlatformKeyset(this.trust, signed, {
-        issuer: payload.issuer,
-        audience: { kind: "platform", platformId: payload.issuer },
-        time: nowTask,
-        verify: platformEd25519Verify,
-      });
-      if (!rotated.ok) return PlatformAccountClient.trustFailure(rotated.error);
-      next = rotated.value;
-    } else {
-      // First contact (TOFU over the hostname-verified single origin): verify the detached Ed25519
-      // signature against a 'keyset' key the envelope itself carries. This proves the issuer signed
-      // these exact bytes without inventing a trusted wall clock from the object's own window.
-      if (!this.verifyKeysetSignature(signed, payload)) return fail("invalid-response", false, { code: "trust/signature" });
-      const base = bootstrapPlatformTrust(payload);
-      if (base === null) return fail("invalid-response", false);
-      next = recordPlatformSignedLifetime(base, signed) ?? base;
-    }
-
-    const persisted = await this.persistTrust(next);
+    const applied = this.trust === null
+      ? bootstrapTrust(body, { issuer: this.expectedPlatformId ?? issuer, verify: platformEd25519Verify })
+      : applyTrustBundle(this.trust, body, { verify: platformEd25519Verify });
+    if (!applied.ok) return PlatformAccountClient.trustFailure(applied.error);
+    if (!applied.changed && this.trust !== null) return ok(this.trust);
+    const persisted = await this.persistTrust(applied.value);
     if (!persisted.ok) return persisted;
-    this.trust = next;
-    return ok(next);
+    this.trust = applied.value;
+    return ok(applied.value);
   }
 
   /** Reuse a verified same-boot anchor for business connections, or obtain a new signed sample. */
@@ -900,9 +867,8 @@ export class PlatformAccountClient {
       if (this.timeFutureSchema) return fail("invalid-response", false, { code: "time-future-schema" });
       const time = this.sampleTrustedTime();
       let keyset = this.trust?.keyset;
-      // Refresh while the installed keys can still authenticate the rotation, before leases signed
-      // for the normal lifetime start falling outside the keyset's validity window.
-      if (keyset && checkPlatformTime(time).ok && keyset.expiresAt - time.now <= PLATFORM_MAX_LIFETIME_MS) {
+      // Pick up rotations and revocations regularly; the document is re-signed hourly.
+      if (keyset && checkPlatformTime(time).ok && time.now - keyset.issuedAt >= APP_TRUST_REFRESH_MS) {
         const refreshed = await this.bootstrapTrustKeys(input);
         if (!refreshed.ok) return refreshed;
         if (input.signal?.aborted) return fail("cancelled", true);
@@ -929,7 +895,9 @@ export class PlatformAccountClient {
   async syncTime(input: { signal?: AbortSignal; timeoutMs?: number } = {}): Promise<PlatformAccountResult<PlatformTimeSync>> {
     if (this.timeFutureSchema) return fail("invalid-response", false, { code: "time-future-schema" });
     let trustState = this.trust;
-    if (trustState === null) {
+    // Without a trusted clock the local document's age is unknown: refresh it first (no time needed),
+    // so a time response signed by a newly rotated leaf key verifies.
+    if (trustState === null || this.clock() - trustState.keyset.issuedAt >= APP_TRUST_REFRESH_MS) {
       const boot = await this.bootstrapTrustKeys(input);
       if (!boot.ok) return boot;
       trustState = boot.value;
@@ -963,7 +931,7 @@ export class PlatformAccountClient {
     const signed = parsePlatformSigned(safeJson(res.value.body));
     if (signed === null || signed.purpose !== "platform-time") return fail("invalid-response", false);
     const verified = verifyPlatformTimeResponse(signed, {
-      keyset: trustState.keyset,
+      keyset: trustEffectiveKeyset(trustState),
       issuer: trustState.keyset.issuer,
       expected: request,
       consumedChallengeIds: this.consumedTimeChallenges,
@@ -983,9 +951,7 @@ export class PlatformAccountClient {
     const priorConsumed = this.consumedTimeChallenges;
     this.lastTrustedNow = verified.value.time.lastTrustedNow;
     this.consumedTimeChallenges = [...priorConsumed, verified.value.consumeChallengeId];
-    const withLifetime = recordPlatformSignedLifetime(trustState, signed);
-    const nextTrust = withLifetime === null ? trustState : withLifetime;
-    const persistedTrust = await this.persistTrust(nextTrust);
+    const persistedTrust = await this.persistTrust(trustState);
     if (!persistedTrust.ok) {
       this.lastTrustedNow = priorLast;
       this.consumedTimeChallenges = priorConsumed;
@@ -998,7 +964,7 @@ export class PlatformAccountClient {
       this.consumedTimeChallenges = priorConsumed;
       return fail("storage", true);
     }
-    this.trust = nextTrust;
+    this.trust = trustState;
     this.timeAnchor = verified.value.anchor;
     this.timeNowFloor = verified.value.time.now;
     return ok({ serverTime: verified.value.time.now, issuedAt: payload.issuedAt, expiresAt: payload.expiresAt, trusted: true });
@@ -1734,6 +1700,54 @@ export class PlatformAccountClient {
     return ok({ supported: true, bots: parsed.bots });
   }
 
+  async appConnectionRequest<Request extends AppConnectionRequest>(
+    registrationId: string,
+    request: Request,
+    options: ProfileRequestOptions = {},
+  ): Promise<PlatformAccountResult<Extract<AppConnectionResponse, { action: Request["action"] }> | null>> {
+    const session = this.getAuthorizedSession();
+    if (!session) return fail("not-logged-in", false);
+    const body = parseAppConnectionRequest(request);
+    if (!body) return fail("invalid-input", false);
+    const generation = this.generation;
+    const loginEpoch = this.loginEpoch;
+    const current = () => !options.signal?.aborted && loginEpoch === this.loginEpoch
+      && this.getAuthorizedSession()?.loginSessionId === session.loginSessionId
+      && platformGenerationMatches(generation, this.generation);
+    if (!current() || (options.expectedLoginSessionId !== undefined && options.expectedLoginSessionId !== session.loginSessionId)) {
+      return fail("stale-generation", false);
+    }
+    const access = await this.access();
+    if (!current()) return fail("stale-generation", true);
+    if (!access.ok) return access;
+    const result = await this.proven({
+      path: PLATFORM_APP_CONNECTIONS_PATH,
+      method: "POST",
+      body,
+      signal: options.signal,
+      timeoutMs: options.timeoutMs,
+      expectedProfileLogin: session.loginSessionId,
+      identity: { deviceId: session.deviceId, publicKey: null, hostId: null, registrationId },
+      credential: { scheme: "bearer", token: access.value.accessToken },
+      beforeDispatch: async () => current() ? ok(undefined) : fail("stale-generation", true),
+    });
+    if (!current()) return fail("stale-generation", true);
+    if (!result.ok) {
+      if (body.action === "list" && (result.status === 404 || result.status === 405 || result.status === 501
+        || (result.status === 400 && result.code === "request/invalid"))) return ok(null);
+      return result;
+    }
+    const value = result.value.status === 200 && result.value.origin === this.origin
+      ? parseAppConnectionResponse(safeJson(result.value.body)) : null;
+    if (value?.action !== body.action) return fail("invalid-response", false);
+    if ((body.action === "resources" || body.action === "disconnect")
+      && (value.action !== body.action || value.connectionId !== body.connectionId)) return fail("invalid-response", false);
+    if (body.action === "grant" && (value.action !== "grant" || value.connection.connectionId !== body.connectionId)) {
+      return fail("invalid-response", false);
+    }
+    return ok(value as Extract<AppConnectionResponse, { action: Request["action"] }>);
+  }
+
   async listPersonalBots(registrationId: string, signal?: AbortSignal): Promise<PlatformAccountResult<BotPersonalAppDirectory | null>> {
     const result = await this.personalBotRequest(PLATFORM_APP_PERSONAL_BOTS_PATH, registrationId, parseBotPersonalAppDirectory, signal);
     if (!result.ok && (result.status === 404 || result.status === 405 || result.status === 501 ||
@@ -2052,7 +2066,7 @@ export class PlatformAccountClient {
     // without a verified anchor we refuse to publish an active business scope on a bare lease.
     const time = this.sampleTrustedTime();
     if (!checkPlatformTime(time).ok) return fail("time-untrusted", true, { code: "time-required" });
-    const verifyLease = (keyset: PlatformKeyset, sample: PlatformTime) => verifyPlatformSigned(signed, {
+    const verifyLease = (keyset: TrustKeyset, sample: PlatformTime) => verifyPlatformSigned(signed, {
       purpose: "business-lease",
       issuer: keyset.issuer,
       audience: { kind: "host", hostId: lease.hostId },
@@ -2060,8 +2074,8 @@ export class PlatformAccountClient {
       time: sample,
       verify: platformEd25519Verify,
     });
-    let verified = verifyLease(trustState.keyset, time);
-    if (!verified.ok && (verified.error === "auth/unknown-kid" || verified.error === "auth/expired")) {
+    let verified = verifyLease(trustEffectiveKeyset(trustState), time);
+    if (!verified.ok && (verified.error === "auth/unknown-kid" || verified.error === "auth/expired" || verified.error === "trust/stale")) {
       const priorVersion = trustState.keyset.version;
       const refreshed = await this.bootstrapTrustKeys({ signal: input.signal, timeoutMs: input.timeoutMs });
       if (!refreshed.ok) return refreshed;
@@ -2070,7 +2084,7 @@ export class PlatformAccountClient {
         || this.session?.loginSessionId !== session.loginSessionId) return fail("stale-generation", true);
       if (refreshed.value.keyset.version > priorVersion) {
         trustState = refreshed.value;
-        verified = verifyLease(trustState.keyset, this.sampleTrustedTime());
+        verified = verifyLease(trustEffectiveKeyset(trustState), this.sampleTrustedTime());
       }
     }
     if (!verified.ok) return fail("lease-invalid", false, { code: verified.error });
@@ -2079,15 +2093,6 @@ export class PlatformAccountClient {
 
     const leaseCheck = this.validateLease(lease, input, session);
     if (leaseCheck !== null) return leaseCheck;
-
-    // Record the lease lifetime as an expiry high-water mark so a shortened re-issued lease cannot
-    // truncate the locally observed authorization.
-    const withLifetime = recordPlatformSignedLifetime(trustState, signed);
-    if (withLifetime !== null) {
-      const persisted = await this.persistTrust(withLifetime);
-      if (!persisted.ok) return persisted;
-      this.trust = withLifetime;
-    }
 
     if (input.signal?.aborted) return fail("cancelled", true);
     if (!platformGenerationMatches(generation, this.generation)

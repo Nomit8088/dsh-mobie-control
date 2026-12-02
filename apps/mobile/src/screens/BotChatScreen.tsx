@@ -1186,7 +1186,7 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
           onClose={() => setDetailsOpen(false)}
         />
       ) : detailsOpen && managedDetailsPage === "connections" && platformAccount && !revoked ? (
-        <AppConnectionsModal client={platformAccount} botName={title} onClose={() => setManagedDetailsPage("menu")} />
+        <AppConnectionsModal client={platformAccount} target={{ nodeId, botId, displayName: title }} onClose={() => setManagedDetailsPage("menu")} />
       ) : detailsOpen && managedDetailsPage === "appearance" && canEditManagedAppearance && prefsStore ? (
         <ManagedBotAppearanceSheet
           key={currentBotKey}

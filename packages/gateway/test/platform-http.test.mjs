@@ -25,6 +25,15 @@ import { platformControlFixtureBytes, verifyPlatformControlFixtures } from '../s
 import { platformServices, startPlatform } from '../src/platform-server.ts';
 import { PlatformSigning } from '../src/platform-signing.ts';
 import { PlatformStore } from '../src/platform-store.ts';
+import { bootstrapTrust } from '@dsh-mobile/protocol';
+import { verifyEd25519 } from '../src/platform-signing.ts';
+
+/** Signed objects come from generated leaf keys; look the key up in the authority and verify. */
+function verifyLeaf(env, envelope) {
+  const [row] = env.readDb('SELECT public_key FROM trust_keys WHERE kid=?', envelope.kid);
+  return !!row && envelope.kid !== env.signing.fingerprint
+    && verifyEd25519(Buffer.from(row.public_key, 'base64url'), platformSigningBytes(envelope), Buffer.from(envelope.signature, 'base64url'));
+}
 
 const origin = 'https://gateway.fixture.example.com';
 const host = new URL(origin).host;
@@ -666,17 +675,21 @@ test('approved fixture host applies signed control and a phone lease and receive
   assert.equal(approvedHost.approval, 'approved');
   assert.equal(approvedHost.hostKeyFingerprint, bridge.fingerprint);
 
-  const keyset = expectJson(await call('/api/v1/trust/keys'), 200).keyset;
-  assert.deepEqual(keyset.audience, { kind: 'platform', platformId: keyset.issuer });
+  const bundle = expectJson(await call('/api/v1/trust/keys'), 200);
+  const keyset = bundle.keyset;
+  // The operator key is the root: it signs only the document; objects come from the dsh leaf.
+  assert.equal(keyset.kid, env.signing.fingerprint);
+  assert.equal(keyset.payload.root.publicKey, env.signing.raw);
+  assert.equal(bootstrapTrust(bundle, { issuer: keyset.issuer, verify: verifyEd25519 }).ok, true);
+  const dshLeaf = keyset.payload.keys.find(key => key.domain === 'dsh');
   function verifyEnvelope(envelope, purpose, audience = { kind: 'host', hostId }) {
     assert.equal(envelope.purpose, purpose);
     assert.equal(envelope.issuer, keyset.issuer);
-    assert.equal(envelope.kid, env.signing.fingerprint);
+    assert.equal(envelope.kid, dshLeaf.kid);
     assert.deepEqual(envelope.audience, audience);
-    assert.ok(verify(null, platformSigningBytes(envelope), env.signing.publicKey, Buffer.from(envelope.signature, 'base64url')));
+    assert.ok(verifyLeaf(env, envelope));
     return envelope.payload;
   }
-  assert.equal(verifyEnvelope(keyset, 'keyset', keyset.audience).keys[0].publicKey, env.signing.raw);
 
   const phone = identityKey();
   const login = expectJson(await (await prepareAppLogin(call, phone)).send(), 200);
@@ -818,7 +831,7 @@ test('approved fixture host applies signed control and a phone lease and receive
   expectError(await (await leaseProof(other.accessToken)).send(), 409, 'instance/mode-blocked');
 });
 
-test('relationship edits distinguish pending delivery from stale revisions and recover unsigned legacy policies near trust expiry', async t => {
+test('relationship edits distinguish pending delivery from stale revisions and sign full-lifetime policies', async t => {
   const bridge = identityKey();
   const pin = { hostId, publicKey: bridge.raw };
   const signature = sign(null, platformControlFixtureBytes(pin), bridge.privateKey).toString('base64url');
@@ -858,9 +871,6 @@ test('relationship edits distinguish pending delivery from stale revisions and r
   assert.equal(first.operationId, mode.operationId);
   await ack(first);
 
-  const { keyset } = expectJson(await call('/api/v1/trust/keys'), 200);
-  const deadline = keyset.payload.expiresAt;
-  elapsed = deadline - start - 6 * 60 * 60 * 1000;
   admin = await webLogin(call);
   const fields = { accountId, status: 'enabled' };
   const membership = await edit('instance.member.set', 2, fields);
@@ -878,21 +888,12 @@ test('relationship edits distinguish pending delivery from stale revisions and r
 
   const [{ body }] = env.readDb('SELECT body FROM platform_control_outbox WHERE operation_id=?', id);
   const queued = JSON.parse(body);
-  assert.equal(queued.snapshot.expiresAt, deadline);
-  // Recreate an unsigned head written by the older gateway, with the same payload and revision.
-  const legacySnapshot = { ...queued.snapshot, expiresAt: queued.snapshot.issuedAt + 86_400_000 };
-  assert.ok(legacySnapshot.expiresAt > deadline);
-  const db = new DatabaseSync(join(env.dir, 'authority', 'platform.sqlite'));
-  try {
-    db.prepare('UPDATE platform_control_policies SET body=? WHERE host_id=? AND revision=?')
-      .run(platformCanonicalJson(legacySnapshot), hostId, queued.desiredRevision);
-    db.prepare('UPDATE platform_control_outbox SET body=? WHERE operation_id=?')
-      .run(platformCanonicalJson({ ...queued, snapshot: legacySnapshot }), id);
-  } finally { db.close(); }
+  // Policies always get the full protocol lifetime: the active leaf key covers it by construction.
+  assert.equal(queued.snapshot.expiresAt, queued.snapshot.issuedAt + 86_400_000);
   const applied = (await poll(first.cursor)).deliveries[0];
   assert.equal(applied.operationId, id);
   assert.deepEqual(applied.snapshot.payload, queued.snapshot);
-  assert.ok(verify(null, platformSigningBytes(applied.snapshot), env.signing.publicKey, Buffer.from(applied.snapshot.signature, 'base64url')));
+  assert.ok(verifyLeaf(env, applied.snapshot));
   assert.deepEqual((await poll(first.cursor)).deliveries[0], applied);
   assert.equal((await ack(applied)).ack.status, 'applied');
   assert.match(expectHtml(await call(`${board}/${id}`, { headers: admin.headers })), /关联操作已提交 · 已生效/);
@@ -1126,7 +1127,7 @@ test('shared fixtures sign exact online share metadata, freeze ACL assignments a
   assert.equal(receipt.purpose, 'session-share-receipt');
   assert.equal(receipt.issuer, ownerLease.issuer);
   assert.deepEqual(receipt.audience, { kind: 'host', hostId });
-  assert.ok(verify(null, platformSigningBytes(receipt), env.signing.publicKey, Buffer.from(receipt.signature, 'base64url')));
+  assert.ok(verifyLeaf(env, receipt));
   const { nonce, issuedAt, expiresAt } = receipt.payload;
   assert.equal(Buffer.from(nonce, 'base64url').length, 32);
   assert.ok(issuedAt < expiresAt && expiresAt - issuedAt <= 60_000 && expiresAt <= ownerLease.payload.expiresAt);
@@ -1517,7 +1518,7 @@ test('E-01 and E-02: signed dual-host logout evidence and cross-account phone au
   }
   const assertSigned = (envelope, purpose) => {
     assert.equal(envelope.purpose, purpose);
-    assert.ok(verify(null, platformSigningBytes(envelope), env.signing.publicKey, Buffer.from(envelope.signature, 'base64url')));
+    assert.ok(verifyLeaf(env, envelope));
     return envelope.payload;
   };
   const getPage = async path => expectHtml(await call(path, { headers: admin.headers }));
@@ -1949,4 +1950,50 @@ test('FCM HTTP v1 sends only opaque data and distinguishes rate limits from inva
     assert.deepEqual(await sender.send({ token: 'fixture-provider-token', data, ttlMs: 24_999 }, signal), expected);
   }
   assert.deepEqual(calls, [tokenUrl, fcmUrl, fcmUrl, fcmUrl, fcmUrl]);
+});
+
+test('admin console trust page shows schedule only; actions are CSRF-bound, revocation re-verifies the password', async t => {
+  const env = await setup(t);
+  const { call } = env;
+  assert.equal((await call('/console/trust')).status, 303);
+  await activate(call, env.bootstrap().token);
+  const admin = await webLogin(call);
+  const pageHtml = expectHtml(await call('/console/trust', { headers: admin.headers }));
+  assert.match(pageHtml, /签名与信任/);
+  assert.match(pageHtml, /DSH 电脑 叶子密钥/);
+  assert.match(pageHtml, /Bot 叶子密钥/);
+  for (const { private_key: sealed } of env.readDb('SELECT private_key FROM trust_keys')) assert.equal(pageHtml.includes(sealed), false);
+  assert.equal(pageHtml.includes('PRIVATE KEY'), false);
+  const latestVersion = () => env.readDb('SELECT max(version) AS v FROM trust_keysets')[0].v;
+
+  // CSRF is mandatory.
+  const noCsrf = await call('/admin/trust', { method: 'POST', headers: { ...admin.headers, 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ action: 'resign' }).toString() });
+  assert.notEqual(noCsrf.status, 200);
+
+  const before = latestVersion();
+  assert.match(expectHtml(await postForm(call, '/admin/trust', admin.headers, { action: 'resign' })), /已重签密钥集/);
+  assert.equal(latestVersion(), before + 1);
+
+  expectHtml(await postForm(call, '/admin/trust', admin.headers, { action: 'rotate', domain: 'dsh' }), 400);
+  assert.match(expectHtml(await postForm(call, '/admin/trust', admin.headers, { action: 'rotate', domain: 'dsh', confirm: 'yes' })), /已生成并预发布/);
+  assert.equal(env.readDb("SELECT count(*) AS n FROM trust_keys WHERE domain='dsh'")[0].n, 2);
+
+  const [{ kid }] = env.readDb("SELECT kid FROM trust_keys WHERE domain='bot' ORDER BY published_at LIMIT 1");
+  const revoke = { action: 'revoke', kid, kidPrefix: kid.slice(0, 12), reason: 'drill' };
+  assert.match(expectHtml(await postForm(call, '/admin/trust', admin.headers, { ...revoke, password: 'wrong-password-1' }), 401), /管理员密码不正确/);
+  assert.equal(env.readDb('SELECT revoked_at FROM trust_keys WHERE kid=?', kid)[0].revoked_at, null);
+  expectHtml(await postForm(call, '/admin/trust', admin.headers, { ...revoke, kidPrefix: 'x'.repeat(12), password }), 400);
+  assert.match(expectHtml(await postForm(call, '/admin/trust', admin.headers, { ...revoke, password })), /密钥已撤销/);
+  assert.notEqual(env.readDb('SELECT revoked_at FROM trust_keys WHERE kid=?', kid)[0].revoked_at, null);
+  const bundle = expectJson(await call('/api/v1/trust/keys'), 200);
+  assert.deepEqual(bundle.keyset.payload.revokedKeys, [kid]);
+  assert.equal(bundle.keyset.payload.keys.filter(key => key.domain === 'bot' && !bundle.keyset.payload.revokedKeys.includes(key.kid)).length, 1);
+  const events = env.audit().map(row => row.event);
+  assert.ok(events.includes('trust.key.revoked') && events.includes('account.password-confirm-failed'));
+
+  const health = await call('/healthz/trust');
+  assert.equal(health.status, 200);
+  assert.deepEqual(Object.keys(health.json()).sort(), ['reason', 'status', 'timeToImpactMs']);
+  assert.equal(health.text.includes(kid), false);
 });

@@ -134,7 +134,6 @@ export class PlatformControlClient {
             throw new PlatformSessionError(checked.error);
         if (checked.value.purpose !== "session-share-receipt")
             throw new PlatformSessionError("auth/purpose");
-        this.recordVerifiedLifetime(checked.value);
         return checked.value;
     }
     async reportUnassigned() {
@@ -674,7 +673,6 @@ export class PlatformControlClient {
         // C-04: fold the signed lifetime into the per-key high-water and persist it
         // BEFORE the revocation is used, so a later keyset rotation can never retire
         // the key while a still-replayable revocation exists.
-        this.recordVerifiedLifetime(verified.value);
         return verified.value.payload;
     }
     verifyPolicy(raw) {
@@ -691,24 +689,6 @@ export class PlatformControlClient {
         });
         if (!verified.ok || verified.value.purpose !== "host-policy" || verified.value.payload.hostId !== this.hostId)
             return null;
-        // Persist the signed lifetime before a verified proposal may be used.
-        this.recordVerifiedLifetime(verified.value);
         return verified.value;
-    }
-    /** Durable per-key signed-lifetime high-water; a failed write halts trust. */
-    recordVerifiedLifetime(signed) {
-        try {
-            this.trust.recordSignedLifetime(signed);
-        }
-        catch (error) {
-            const reason = error instanceof Error ? error.message : String(error);
-            try {
-                this.trust.halt(`lifetime:${reason}`);
-            }
-            catch {
-                // An unsuccessful halt also aborts this operation before ACK.
-            }
-            throw new PlatformSessionError("authority/unavailable");
-        }
     }
 }

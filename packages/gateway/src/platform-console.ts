@@ -11,6 +11,7 @@ export const CONSOLE_ROUTES = {
   bots: '/console/bots', operations: '/console/operations', audit: '/console/audit', me: '/me', releases: '/console/releases',
   versions: '/console/versions', myVersions: '/me/versions', myWebhooks: '/me/webhooks', control: '/admin/control',
   changeProfile: '/me/profile', changePassword: '/me/password', createAccount: '/admin/users/create',
+  trust: '/console/trust', trustAction: '/admin/trust',
   account: (accountId: string, action: 'reinvite' | 'reset') => `/admin/users/${encodeURIComponent(accountId)}/${action}`,
 } as const;
 
@@ -46,6 +47,7 @@ const icons = {
   search: '<circle cx="10.5" cy="10.5" r="5.5"/><path d="m15 15 4 4"/>',
   bell: '<path d="M18 8a6 6 0 1 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/>',
   menu: '<path d="M4 7h16M4 12h16M4 17h16"/>',
+  key: '<circle cx="8" cy="15" r="4"/><path d="m10.8 12.2 8.7-8.7M16 7l2.5 2.5M14 9l2 2"/>',
   copy: '<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>',
 } as const;
 
@@ -64,6 +66,7 @@ const adminNavGroups: readonly NavGroup[] = [
   ['控制中心', [
     ['/console/relationships', '账号关系', 'relationships'],
     [routes.overview, '运行概览', 'overview'],
+    [routes.trust, '签名与信任', 'key'],
   ]],
   ['资产目录', [
     [routes.users, '账号', 'users'],

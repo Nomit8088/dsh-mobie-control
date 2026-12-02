@@ -48,7 +48,7 @@ export function attachPlatformApp(t, { plane, binding, lease, signText, sessionI
       getSession: () => session, getAuthorizedSession: () => session, getScope: () => scope,
       getDeviceId: () => session.deviceId, getDeviceKeyFingerprint: () => session.deviceKeyFingerprint,
       bumpConnection: () => (generation = { ...generation, connectionGeneration: generation.connectionGeneration + 1 }),
-      currentGeneration: () => generation, getTrust: () => ({ keyset: plane.trust.keyset }),
+      currentGeneration: () => generation, getTrust: () => ({ keyset: plane.trust.keyset }), getEffectiveKeyset: () => plane.trust.keyset,
       sampleTrustedTime: () => plane.time(), ensureBusinessTime: async () => ({ ok: true, value: 'reused' }),
       recordConnectionDiagnostic: () => {},
       getBusinessBinding: async () => ({ ok: true, value: binding }),

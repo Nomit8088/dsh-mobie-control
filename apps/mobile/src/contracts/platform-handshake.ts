@@ -12,7 +12,7 @@ import {
   type BusinessLease,
   type PlatformBusinessHandshake,
   type PlatformChallenge,
-  type PlatformKeyset,
+  type TrustKeyset,
   type PlatformSigned,
   type PlatformTime,
   type PlatformVerify,
@@ -42,7 +42,8 @@ export interface PlatformBusinessHandshakeDeps {
   hostKeyFingerprint: string;
   hostPublicKey: string;
   platformId: string;
-  keyset: () => PlatformKeyset | null;
+  /** Effective trusted keyset (document + revoked kids). */
+  keyset: () => TrustKeyset | null;
   origin: string;
   capabilities?: readonly string[];
   sign: (message: Uint8Array) => string | Promise<string>;

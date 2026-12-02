@@ -218,6 +218,4 @@ export declare class PlatformControlClient {
     reconcile(operationId: string, afterCursor: number): Promise<ControlAckResponse | null>;
     private verifyRevocation;
     private verifyPolicy;
-    /** Durable per-key signed-lifetime high-water; a failed write halts trust. */
-    private recordVerifiedLifetime;
 }

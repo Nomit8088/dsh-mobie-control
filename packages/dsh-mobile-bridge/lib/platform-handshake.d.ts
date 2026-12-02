@@ -53,6 +53,8 @@ export interface PlatformHandshakeDeps {
     origin: string;
     now?: () => number;
     sharedVerified?: () => boolean;
+    /** Fire-and-forget trust refresh when a lease names a key this bridge has not seen (emergency rotation). */
+    onUnknownKid?: () => void;
 }
 export type HandshakeStep = {
     ok: true;

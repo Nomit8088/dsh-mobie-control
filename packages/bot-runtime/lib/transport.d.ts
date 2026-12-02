@@ -1,4 +1,4 @@
-import { type BotActiveTurnSnapshot, type BotTurnTerminalStatus } from "@dsh-mobile/protocol";
+import { type BotActiveTurnSnapshot, type BotConnectionSearchRequest, type BotConnectionSearchResponse, type BotTurnTerminalStatus } from "@dsh-mobile/protocol";
 import { type BotAdmissionController } from "./admission.ts";
 import type { BotSandboxFs } from "./capabilities/sandbox-fs.ts";
 import type { BotEngine } from "./engine/types.ts";
@@ -17,6 +17,7 @@ export interface BotWssServerOptions {
     readonly maxBufferedEventsPerTurn?: number;
     readonly maxRetainedTurnsPerUser?: number;
     readonly now?: () => number;
+    readonly searchGitHubConnections?: (request: BotConnectionSearchRequest, signal: AbortSignal) => Promise<BotConnectionSearchResponse>;
     readonly onTurnTerminal?: (event: {
         readonly botId: string;
         readonly accountId: string;

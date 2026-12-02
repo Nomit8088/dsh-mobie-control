@@ -29,23 +29,14 @@
    ```
    取值为 `none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`，每个模型的列表非空且不重复；配置有误时节点拒绝启动。不写该字段的现有 `bots.json` 无需改动。个人 Bot 继承模板的配置。强度由 App 通过可选能力 `bot/v1/reasoning` 选择：旧版 App 不协商该能力，握手上下文与 `bot/model/set` 行为保持不变。强度以 `reasoning_effort` 发给 OpenAI 兼容端点，不支持该参数的上游可能忽略或拒绝，只为确认支持的模型配置。升级后首次启动会自动给 `ledger.sqlite` 的 `user_model_prefs` 增加可空列 `reasoning_effort`，无需手工迁移。
 
-2. **确认 Gateway 已启用 Bot 信任链**：
-   - 全新初始化的 Gateway（`platform-init`）已自动创建独立 Bot keyset（`GET /api/v1/trust/bot-keys`）。
-   - 从 Schema v11/v12 升级至 v13 的存量 Gateway 需执行一次零中断激活命令：
-     ```bash
-     node packages/gateway/lib/cli.js platform-bot-init-keyset \
-       --data-dir "$CETUS_PLATFORM_DATA_DIR" \
-       --origin "$CETUS_PLATFORM_ORIGIN" \
-       --witness "$CETUS_WITNESS_PATH" \
-       --signing-key-file "$CETUS_SIGNING_KEY_FILE"
-     ```
+2. **确认 Gateway 信任状态**：Gateway（schema 15 起）在同一份 root 签名 keyset 中自动维护 `bot` 域 leaf 钥，无需任何 Bot keyset 初始化或发布命令。部署前确认 `GET <origin>/healthz/trust` 返回 `"status":"green"`。
 
 3. **启动容器与反代**：
    ```bash
    BOT_CONFIG_DIR=/etc/cetus-bot BOT_ENV_FILE=/etc/cetus-bot/bot.env \
      docker compose -f deploy/bot-runtime/docker-compose.yml up -d --build
    ```
-   节点启动后会自动拉取 `/api/v1/trust/bot-keys`、校准签名时间并向 Gateway 发起 `pending` 节点注册。
+   节点启动后会自动拉取 `/api/v1/trust/keys`（root 签名的统一信任文档）、校准签名时间并向 Gateway 发起 `pending` 节点注册；旧版节点保存的 Bot keyset 信任会被丢弃并重新引导。
 
 4. **在 Gateway 管理台审核并授权**：
    - 登录 Gateway 管理台 → 「账号关系」→ 切换至「Bot 访问」或打开「设备审核」批准新注册的 Bot 节点。

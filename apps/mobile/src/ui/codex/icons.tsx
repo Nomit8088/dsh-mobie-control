@@ -118,6 +118,21 @@ export function PlusIcon({ size = 18, color, style }: IconProps) {
   );
 }
 
+export function ConnectorsIcon({ size = 18, color, style }: IconProps) {
+  const ink = useIconColor(color, "text");
+  const tile = size * 0.4;
+  const gap = size - tile;
+  return (
+    <View style={[{ width: size, height: size }, style]}>
+      {[{ top: 0, left: 0 }, { top: 0, left: gap }, { top: gap, left: 0 }].map(({ top, left }) => (
+        <View key={`${top}:${left}`} style={{ position: "absolute", top, left, width: tile, height: tile,
+          borderWidth: 1.5, borderRadius: 2, borderColor: ink }} />
+      ))}
+      <View style={{ position: "absolute", right: 0, bottom: 0 }}><PlusIcon size={tile} color={ink} /></View>
+    </View>
+  );
+}
+
 /** ⌄ chevron pointing down. */
 export function ChevronDownIcon({ size = 12, color, style }: IconProps) {
   const ink = useIconColor(color, "secondary");

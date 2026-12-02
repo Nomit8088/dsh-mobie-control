@@ -4,18 +4,19 @@ import { parsePublicPlatformOrigin } from '@dsh-mobile/protocol';
 import { overlayCloudFromEnv } from './platform-overlay-cloud.ts';
 import { pushProviderFromEnv } from './platform-push-provider.ts';
 import { webhookPushEnabledFromEnv } from './platform-webhook.ts';
-import { parseCanonical } from './platform-http-wire.ts';
 import { platformServices, startPlatform } from './platform-server.ts';
 import { PlatformSigning } from './platform-signing.ts';
 import { PlatformStore, witnessOutsideDirectory } from './platform-store.ts';
 
 export const platformCommands = ['platform-init', 'platform-start', 'platform-bootstrap', 'platform-recover',
-  'platform-status', 'platform-audit', 'platform-publish-keyset',
-  'platform-bot-init-keyset', 'platform-bot-publish-keyset'] as const;
+  'platform-status', 'platform-audit', 'platform-trust-status', 'platform-trust-rotate', 'platform-trust-revoke',
+  'platform-trust-root-rotate'] as const;
+const signingCommands = new Set(['platform-start', 'platform-init', 'platform-trust-status', 'platform-trust-rotate',
+  'platform-trust-revoke', 'platform-trust-root-rotate']);
 
 export interface PlatformCliOptions {
   'data-dir'?: string; witness?: string; origin?: string; 'signing-key-file'?: string;
-  'keyset-file'?: string; username?: string; 'display-name'?: string; port?: string; limit?: string;
+  'new-signing-key-file'?: string; domain?: string; kid?: string; reason?: string; username?: string; 'display-name'?: string; port?: string; limit?: string;
   'update-public-key'?: string; 'distribution-port'?: string; 'distribution-host'?: string;
   'distribution-cert-file'?: string; 'distribution-key-file'?: string;
   'apk-java-path'?: string; 'apk-apksigner-jar'?: string; 'apk-certificate-sha256'?: string;
@@ -43,10 +44,7 @@ export async function runPlatformCommand(cmd: string, values: PlatformCliOptions
   }
   const options = { dbPath, origin, witnessPath };
   const keyFile = values['signing-key-file'];
-  if (cmd === 'platform-start' || cmd === 'platform-init' || cmd === 'platform-publish-keyset'
-    || cmd === 'platform-bot-init-keyset' || cmd === 'platform-bot-publish-keyset') {
-    if (!keyFile) throw new Error('platform signing requires --signing-key-file <Ed25519 PEM>');
-  }
+  if (signingCommands.has(cmd) && !keyFile) throw new Error('platform signing requires --signing-key-file <Ed25519 root PEM>');
   if (cmd === 'platform-start') {
     const port = Number(values.port ?? 8444);
     if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('invalid port');
@@ -92,28 +90,30 @@ export async function runPlatformCommand(cmd: string, values: PlatformCliOptions
     return;
   }
   if ((cmd === 'platform-bootstrap' || cmd === 'platform-recover') && !values.username) throw new Error('--username required');
-  if ((cmd === 'platform-publish-keyset' || cmd === 'platform-bot-publish-keyset') && !values['keyset-file']) throw new Error('--keyset-file required');
+  if (cmd === 'platform-trust-rotate' && values.domain !== 'dsh' && values.domain !== 'bot') throw new Error('--domain dsh|bot required');
+  if (cmd === 'platform-trust-revoke' && (!values.kid || !values.reason)) throw new Error('--kid and --reason required');
+  if (cmd === 'platform-trust-root-rotate' && !values['new-signing-key-file']) throw new Error('--new-signing-key-file required');
   const signingKey = keyFile ? readFileSync(resolve(keyFile)) : null;
-  const candidate = values['keyset-file'] ? parseCanonical(readFileSync(resolve(values['keyset-file']))) : null;
   const store = new PlatformStore({ ...options, initialize: cmd === 'platform-init' });
   try {
-    if (cmd === 'platform-init') {
+    if (signingCommands.has(cmd)) {
       const signing = new PlatformSigning(store, signingKey!);
-      const result = store.transaction(() => {
-        const fresh = store.db.prepare('SELECT 1 FROM platform_trust LIMIT 1').get() === undefined;
-        const primary = signing.initialize();
-        if (fresh) signing.initializeBotKeyset({ recordAudit: false });
-        return primary;
-      });
-      console.log(JSON.stringify({ issuer: store.issuer, kid: signing.kid, version: result.payload.version }));
-    } else if (cmd === 'platform-publish-keyset') {
-      const signing = new PlatformSigning(store, signingKey!);
-      const result = signing.publish(candidate);
-      console.log(JSON.stringify({ issuer: store.issuer, kid: signing.kid, version: result.payload.version }));
-    } else if (cmd === 'platform-bot-init-keyset' || cmd === 'platform-bot-publish-keyset') {
-      const signing = new PlatformSigning(store, signingKey!);
-      const result = cmd === 'platform-bot-init-keyset' ? signing.initializeBotKeyset() : signing.publishBotKeyset(candidate);
-      console.log(JSON.stringify({ issuer: store.issuer, kid: signing.kid, version: result.payload.version }));
+      const actor = 'local:operator';
+      // Trust output only carries public identities and times; never key material.
+      if (cmd === 'platform-init') {
+        const bundle = signing.initialize();
+        console.log(JSON.stringify({ issuer: store.issuer, root: signing.kid, keysetVersion: bundle.keyset.payload.version }));
+      } else if (cmd === 'platform-trust-status') {
+        console.log(JSON.stringify(signing.trust.run(actor).status, null, 2));
+      } else if (cmd === 'platform-trust-rotate') {
+        console.log(JSON.stringify(signing.trust.rotateNow(values.domain as 'dsh' | 'bot', actor).status, null, 2));
+      } else if (cmd === 'platform-trust-revoke') {
+        console.log(JSON.stringify(signing.trust.revoke(values.kid!, values.reason!, actor).status, null, 2));
+      } else {
+        // Stop the running service first; restart it with --signing-key-file pointing at the new root.
+        const root = signing.trust.rotateRoot(readFileSync(resolve(values['new-signing-key-file']!)), actor);
+        console.log(JSON.stringify({ issuer: store.issuer, root: root.kid }));
+      }
     } else {
       const { auth } = platformServices(store);
       const issue = cmd === 'platform-bootstrap' ? auth.bootstrap(values.username!, values['display-name']) : auth.localRecovery(values.username!);

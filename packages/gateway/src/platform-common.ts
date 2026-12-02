@@ -10,7 +10,8 @@ const errorStatus: Partial<Record<GatewayHttpErrorCode, number>> = {
   'revision/conflict': 409, 'operation/conflict': 409, 'instance/mode-blocked': 409,
   'account/last-admin': 409, 'rate/limited': 429, 'authority/unavailable': 503,
   'overlay/already-enrolled': 409, 'overlay/mismatch': 409, 'overlay/unavailable': 503,
-  'auth/time-untrusted': 503, 'trust/rollback': 503, 'trust/key-conflict': 503,
+  'auth/time-untrusted': 503, 'trust/rollback': 503, 'trust/key-conflict': 503, 'trust/stale': 503,
+  'authority/signing-unavailable': 503,
   [BOT_KEYSET_UPGRADE_REQUIRED_CODE]: 503,
   'bot/personal-limit': 409, 'bot/personal-unavailable': 503,
 };

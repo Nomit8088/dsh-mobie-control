@@ -7,6 +7,7 @@
 | 场景 | 需要配套的能力 | 数据与准入 |
 | --- | --- | --- |
 | 托管 App | 系统网络 HTTPS、平台代发 overlay、`mobile/v3` App 与 Bridge、当前 Gateway | 三端使用同一公网 origin。旧平台世代须用新 authority/见证并重新登记。实例、手机、登录及模式均需有效，生产共享仍受宿主协调门控。 |
+| 平台签名信任（Gateway schema 15） | 同时升级 Gateway、Bridge、App 与 bot-runtime | 新 Gateway 只提供 root 签名的统一 keyset（`/api/v1/trust/bot-keys` 已移除）；旧消费者无法解析，必须同批升级。账号、登记、实例和 `platformId` 原样保留，新消费者丢弃旧格式信任后从同 origin 重新固定 root，无需重新配对。旧单钥签名对象缓存被清空，按需重新签发。 |
 | 托管 App 更新 | 平台 Gateway 公网 HTTPS、签名清单 `dshmobile/update-apk/v1`、Android 覆盖安装签名 | 当前 App 使用构建配置中的平台 origin。仍依赖旧下载源的客户端继续使用其 origin 和 SPKI，保留原清单、账本、审计、TLS 和制品。切换时核对签名、构建号、主机证书及响应字节。 |
 
 `mobile/v3` 的必需能力为 `account/context/v2`、`platform/lease/v1` 和 `session/access/v1`（历史 `mobile/v1`、`mobile/v2` 独立链路已移除，不再接受 `/mobile/v2` 升级）。共享连接还受会话 ACL 与该模式的方法白名单限制。升级时保留 DSH 会话、项目以及 App 的本地助手数据；旧远端授权和未确认操作不得自动继承或重放。实际迁移见[Bridge](../bridge/development.md)、[网关](../gateway/operations.md)与[平台协议](platform.md)。

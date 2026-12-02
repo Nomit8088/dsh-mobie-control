@@ -344,12 +344,17 @@ test('real bridge control client persists-then-ACKs a signed control op, survive
   const leaseEnvelope = expectJson(await (await prepareProof(env.call, { path: '/api/v1/business-leases', key: phone,
     token: login.accessToken, identity: { deviceId, hostId, registrationId }, body: { hostId, registrationId } })).send(), 200);
   // The bridge verifies the lease against its TRUSTED keyset (bootstrapped live).
+  // The operator key is the trust root; objects are signed by the gateway's dsh leaf key.
+  const trustBundle = expectJson(await env.call('/api/v1/trust/keys'), 200);
+  assert.equal(trustBundle.keyset.kid, env.signing.fingerprint);
   function verifyEnvelope(envelope, purpose, audience = { kind: 'host', hostId }) {
     assert.equal(envelope.purpose, purpose);
     assert.equal(envelope.issuer, env.issuer);
-    assert.equal(envelope.kid, env.signing.fingerprint);
+    const leaf = trustBundle.keyset.payload.keys.find(key => key.kid === envelope.kid);
+    assert.equal(leaf?.domain, 'dsh');
+    assert.notEqual(envelope.kid, env.signing.fingerprint);
     assert.deepEqual(envelope.audience, audience);
-    assert.ok(verify(null, platformSigningBytes(envelope), env.signing.publicKey, Buffer.from(envelope.signature, 'base64url')));
+    assert.ok(verifyEd25519(Buffer.from(leaf.publicKey, 'base64url'), platformSigningBytes(envelope), Buffer.from(envelope.signature, 'base64url')));
     return envelope.payload;
   }
   const lease = verifyEnvelope(leaseEnvelope, 'business-lease');
@@ -361,8 +366,7 @@ test('real bridge control client persists-then-ACKs a signed control op, survive
   // The App consumer independently verifies the same lease against this keyset.
   // /trust/keys returns the SIGNED keyset envelope; the consumer verifies against
   // the keyset PAYLOAD (the object with `.keys`).
-  const { keyset: platformKeysetEnvelope } = expectJson(await env.call('/api/v1/trust/keys'), 200);
-  const platformKeyset = platformKeysetEnvelope.payload;
+  const platformKeyset = trustBundle.keyset.payload;
   assert.equal(platformKeyset.issuer, env.issuer);
 
   binding = { bindingId, accountId, registrationId, deviceId, devicePublicKey: phone.raw, deviceKeyFingerprint: phone.fingerprint,

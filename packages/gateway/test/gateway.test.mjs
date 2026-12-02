@@ -263,7 +263,8 @@ test("CLI status/help expose distribution only and retired commands never open a
   const help = invoke("--help");
   assert.equal(help.status, 0, help.stderr);
   assert.match(help.stdout, /APK distribution/);
-  assert.doesNotMatch(help.stdout, /join-code|revoke|worker|relay|uplink/);
+  // Retired top-level commands stay gone; platform-trust-revoke is the trust-key operator command.
+  assert.doesNotMatch(help.stdout, /join-code|(?<![-\w])revoke|worker|relay|uplink/);
   for (const args of [["join-code"], ["revoke"], ["revoke-device", "device_old"], ["revoke-host", "host_old"], ["rotate-worker-credential"], ["start", "--worker-credential", "old-secret"]]) {
     const dataDir = join(dir, "must-not-open");
     const result = invoke(...args, "--data-dir", dataDir);

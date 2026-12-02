@@ -157,8 +157,9 @@ export interface BotHomeSectionProps {
   onOpenDrawer?: () => void;
   onRefresh?: () => void;
   onToast?: (message: string, tone?: "info" | "success" | "warn" | "error") => void;
+  searchQuery?: string;
   /** Landscape moves pinned Bots into a leading column and scrolls the groups beside it. */
-  rail?: { width: number; refreshing: boolean; onRefresh: () => void; bottomInset: number };
+  rail?: { width: number; refreshing: boolean; onRefresh: () => void } | undefined;
 }
 
 /**
@@ -179,6 +180,7 @@ export function BotHomeSection({
   onOpenDrawer,
   onRefresh,
   onToast,
+  searchQuery = "",
   rail,
 }: BotHomeSectionProps) {
   const colors = useCodexColors();
@@ -208,16 +210,20 @@ export function BotHomeSection({
   const pinnedRows = prefs.pinnedKeys
     .map(key => rowByKey.get(key))
     .filter((row): row is DisplayBotRow => row !== undefined);
+  const needle = searchQuery.trim().toLowerCase();
+  const searching = needle.length > 0;
+  const searchResults = searching ? allRows.filter(row => row.displayName.toLowerCase().includes(needle)) : [];
   const unpinnedPersonal = allRows.filter(row => row.isPersonal && !pinnedSet.has(row.key));
   const unpinnedManaged = allRows.filter(row => !row.isPersonal && !pinnedSet.has(row.key));
   // Exactly one visible avatar carries the idle motion. Prefer the pinned
   // stage, fall back to the first visible row, and keep every other avatar
   // still so a long list never turns into a chorus of synchronised blinks.
-  const livelyRowKey = [
+  const visibleRows = searching ? searchResults : [
     ...pinnedRows,
     ...(personalCollapsed ? [] : unpinnedPersonal),
     ...(managedCollapsed ? [] : unpinnedManaged),
-  ].find(row => row.status === "online" && (row.personalState === undefined || row.personalState === "ready"))?.key;
+  ];
+  const livelyRowKey = visibleRows.find(row => row.status === "online" && (row.personalState === undefined || row.personalState === "ready"))?.key;
 
   const createIntent = personal?.createIntent ?? null;
   const canCreate = Boolean(personal && canCreatePersonalBot(personal) && !keysetUpgrade);
@@ -351,7 +357,7 @@ export function BotHomeSection({
       ) : null}
 
       {/* Top Pinned Big-Avatar Stage (Grok-style). Landscape uses the leading rail instead. */}
-      {!rail && pinnedRows.length > 0 ? (
+      {!searching && !rail && pinnedRows.length > 0 ? (
         <View style={styles.pinnedStage}>
           {pinnedRows.map(row => (
             <Pressable
@@ -435,8 +441,12 @@ export function BotHomeSection({
         </View>
       ) : null}
 
+      {searching && allRows.length > 0 ? (
+        searchResults.length > 0 ? searchResults.map(renderRow) : <Hint style={styles.noticePad}>没有匹配的 Bot。</Hint>
+      ) : null}
+
       {/* Personal Bots Collapsible Group */}
-      {unpinnedPersonal.length > 0 ? (
+      {!searching && unpinnedPersonal.length > 0 ? (
         <View style={styles.groupBlock}>
           <Pressable
             accessibilityRole="button"
@@ -456,7 +466,7 @@ export function BotHomeSection({
       ) : null}
 
       {/* Authorized Managed Bots Collapsible Group */}
-      {unpinnedManaged.length > 0 ? (
+      {!searching && unpinnedManaged.length > 0 ? (
         <View style={styles.groupBlock}>
           <Pressable
             accessibilityRole="button"
@@ -608,7 +618,7 @@ export function BotHomeSection({
   if (!rail) return list;
   return (
     <View style={{ flex: 1, flexDirection: "row" }}>
-      <ScrollView style={{ width: rail.width, borderRightWidth: StyleSheet.hairlineWidth, borderRightColor: colors.hairline }}
+      {!searching ? <ScrollView style={{ width: rail.width, borderRightWidth: StyleSheet.hairlineWidth, borderRightColor: colors.hairline }}
         contentContainerStyle={{ paddingTop: metrics.space.sm, paddingBottom: metrics.space.md, alignItems: "center", gap: metrics.space.md }}>
         <Text style={text(fonts.tiny, { color: colors.textTertiary, weight: "600" })}>置顶</Text>
         {pinnedRows.length === 0 ? <Hint style={{ textAlign: "center", paddingHorizontal: metrics.space.sm }}>长按 Bot 可置顶</Hint> : pinnedRows.map(row => (
@@ -633,10 +643,10 @@ export function BotHomeSection({
             </Text>
           </Pressable>
         ))}
-      </ScrollView>
+      </ScrollView> : null}
       <ScrollView style={{ flex: 1 }} keyboardShouldPersistTaps="handled"
         refreshControl={<RefreshControl refreshing={rail.refreshing} onRefresh={rail.onRefresh} colors={[colors.text]} tintColor={colors.text} />}
-        contentContainerStyle={{ paddingBottom: Math.max(rail.bottomInset, metrics.space.xl) }}>
+        contentContainerStyle={{ paddingBottom: metrics.space.xl }}>
         {list}
       </ScrollView>
     </View>

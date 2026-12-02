@@ -52,7 +52,7 @@ const userLink = (id, accounts) => {
 const versionProduct = { app: 'App', bridge: 'Bridge', dsh: 'DSH', gateway: 'Gateway' };
 const versionNumber = (report) => report?.version
     ? escape(report.version) + (report.versionCode === null ? '' : ` · 构建 ${report.versionCode}`) : '未上报';
-export function consoleOverview(context, hosts, phones, operations, versions, resourceAttention = '', botNodes = []) {
+export function consoleOverview(context, hosts, phones, operations, versions, resourceAttention = '', botNodes = [], trustBanner = '') {
     const versionCounts = new Map();
     for (const report of versions) {
         const label = `${versionProduct[report.product]} ${versionNumber(report)}`;
@@ -70,7 +70,7 @@ export function consoleOverview(context, hosts, phones, operations, versions, re
         ['bot', 'Bot 节点', botNodes.length, routes.bots, false],
         ['operations', '待审核设备', pending.length, '#pending-devices', pending.length > 0],
     ];
-    return page('运行概览', `<div class="hero"><div class="hero-copy">${mascot('hero-mascot', 48)}<div><h2>你好，${escape(context.principal.account.displayName)}</h2>
+    return page('运行概览', `${trustBanner}<div class="hero"><div class="hero-copy">${mascot('hero-mascot', 48)}<div><h2>你好，${escape(context.principal.account.displayName)}</h2>
       <p>查看设备登记、实例连接、Bot 节点状态与待处理审核。</p></div></div>
       <div class="actions"><a class="button button-primary" href="/console/relationships">账号关系</a><a class="button" href="${routes.devices}">管理设备 ${icon('arrow')}</a></div></div>
     <nav class="stats" aria-label="管理概况">${stats.map(([glyph, label, count, path, alert]) => `<a class="stat${alert ? ' is-alert' : ''}" href="${path}">${icon(glyph)}<strong>${count}</strong><span>${label}</span></a>`).join('')}</nav>

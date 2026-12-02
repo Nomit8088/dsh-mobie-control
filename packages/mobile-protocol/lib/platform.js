@@ -20,7 +20,6 @@ export const PLATFORM_MAX_LIFETIME_MS = 86_400_000;
 export const PLATFORM_CLOCK_TOLERANCE_MS = 5_000;
 export const PLATFORM_REPLAY_RETENTION_MS = 300_000;
 export const PLATFORM_CHALLENGE_LIFETIME_MS = 60_000;
-export const PLATFORM_KEYSET_LIFETIME_MS = 604_800_000;
 export const PLATFORM_KEY_PREPUBLISH_MS = 86_400_000;
 export const PLATFORM_MAX_SIGNED_BYTES = 1_048_576;
 export const PLATFORM_MAX_HTTP_BODY_BYTES = 65_536;
@@ -30,9 +29,9 @@ export const PLATFORM_MAX_REVOCATIONS = 10_000;
 export const PLATFORM_ERROR_CODES = [
     'request/invalid', 'request/too-large', 'auth/invalid', 'auth/expired', 'auth/purpose', 'auth/audience',
     'auth/issuer', 'auth/unknown-kid', 'auth/replay', 'auth/time-untrusted',
-    'trust/rollback', 'trust/key-conflict', 'permission/denied', 'device/not-approved',
+    'trust/rollback', 'trust/key-conflict', 'trust/stale', 'trust/signature', 'auth/key-revoked', 'permission/denied', 'device/not-approved',
     'resource/not-found', 'revision/conflict', 'operation/conflict', 'instance/mode-blocked',
-    'account/last-admin', 'rate/limited', 'authority/unavailable',
+    'account/last-admin', 'rate/limited', 'authority/unavailable', 'authority/signing-unavailable',
     'overlay/already-enrolled', 'overlay/mismatch', 'overlay/unavailable',
 ];
 export const CONTROL_OPERATION_TYPES = [
@@ -121,7 +120,8 @@ const businessLease = v => platformExact(v, { schemaVersion: literal(1), ...subj
     deviceKeyFingerprint: fingerprint, authEpoch: epoch, policyRevision: positive, issuedAt: platformInteger,
     expiresAt: platformInteger, loginAbsoluteExpiresAt: platformInteger }) && lifetime(v)
     && Number.isSafeInteger(v.issuedAt + PLATFORM_MAX_LIFETIME_MS)
-    && v.expiresAt === Math.min(v.issuedAt + PLATFORM_MAX_LIFETIME_MS, v.loginAbsoluteExpiresAt);
+    // Upper bound only: the issuer may shorten a lease, never extend it past the login.
+    && v.expiresAt <= Math.min(v.issuedAt + PLATFORM_MAX_LIFETIME_MS, v.loginAbsoluteExpiresAt);
 const revocation = v => platformExact(v, { schemaVersion: literal(1), hostId: host, accountId: account, operationId: id('op_'),
     loginSessionId: login, revokedAt: platformInteger, maxIssuedLeaseExpiresAt: platformInteger, retainUntil: platformInteger })
     && v.retainUntil >= Math.max(v.maxIssuedLeaseExpiresAt, v.revokedAt) + PLATFORM_REPLAY_RETENTION_MS;
@@ -222,14 +222,7 @@ const timeResponse = v => platformExact(v, { schemaVersion: literal(1), request:
 const shareReceipt = v => platformExact(v, { schemaVersion: literal(1), operationId: id('bop_'), hostId: host,
     sessionId: text, ownerAccountId: account, sharedWithDigest: fingerprint, expectedAclRevision: positive,
     nonce: n => isPlatformBase64url(n, 32), issuedAt: platformInteger, expiresAt: platformInteger }) && lifetime(v, PLATFORM_SHARE_RECEIPT_LIFETIME_MS);
-const purposes = ['business-lease', 'host-policy', 'login-revocation', 'keyset', 'app-proof', 'host-proof', 'platform-time', 'session-share-receipt'];
-const key = v => platformExact(v, { kid: text, algorithm: literal('Ed25519'), publicKey: k => isPlatformBase64url(k, 32),
-    purposes: array(oneOf(purposes), v => v, purposes.length),
-    notBefore: platformInteger, expiresAt: platformInteger }) && v.expiresAt > v.notBefore && v.purposes.length > 0;
-const keyset = v => platformExact(v, { schemaVersion: literal(1), issuer: text, version: positive,
-    issuedAt: platformInteger, expiresAt: platformInteger, keys: array(key, v => v.kid, 64) })
-    && lifetime(v, PLATFORM_KEYSET_LIFETIME_MS) && v.keys.length > 0;
-const signedChecks = { 'business-lease': businessLease, 'host-policy': policy, 'login-revocation': revocation, keyset,
+const signedChecks = { 'business-lease': businessLease, 'host-policy': policy, 'login-revocation': revocation,
     'app-proof': proof, 'host-proof': proof, 'platform-time': timeResponse, 'session-share-receipt': shareReceipt };
 const signed = v => platformExact(v, { schemaVersion: literal(1), purpose: oneOf(Object.keys(signedChecks)), issuer: text,
     audience, kid: text, payload: p => record(v) && typeof v.purpose === 'string' && Object.hasOwn(signedChecks, v.purpose) && signedChecks[v.purpose](p),
@@ -242,7 +235,6 @@ function signedScope(v) {
         case 'session-share-receipt':
             return v.audience.kind === 'host' && v.audience.hostId === v.payload.hostId;
         case 'platform-time': return sameAudience(v.audience, v.payload.request.audience);
-        case 'keyset': return v.audience.kind === 'platform' && v.audience.platformId === v.issuer && v.payload.issuer === v.issuer;
         case 'app-proof': return device(v.issuer) && sameAudience(v.audience, v.payload.challenge.audience)
             && (v.payload.challenge.subject === null || v.payload.challenge.subject.deviceId === v.issuer);
         case 'host-proof': return host(v.issuer) && sameAudience(v.audience, v.payload.challenge.audience)
@@ -291,7 +283,6 @@ export const parseBusinessOperation = (v) => parse(business, v);
 export const parseSessionAccess = (v) => parse(sessionAccess, v);
 export const parsePlatformChallenge = (v) => parse(challenge, v);
 export const parsePlatformProof = (v) => parse(proof, v);
-export const parsePlatformKeyset = (v) => parse(keyset, v);
 export const parsePlatformSigned = (v) => parse(signed, v);
 export const parsePlatformTimeRequest = (v) => parse(timeRequest, v);
 export const parsePlatformTimeResponse = (v) => parse(timeResponse, v);

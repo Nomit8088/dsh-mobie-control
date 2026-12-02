@@ -24,6 +24,7 @@ import { PlatformHandshakeSession } from "../src/platform-handshake.ts";
 import { PlatformTrustStore } from "../src/platform-trust.ts";
 import { sha256Hex, verifyEd25519 } from "../src/platform-http.ts";
 import { createPlatformBusinessHandshakeClient } from "../../../apps/mobile/src/contracts/platform-handshake.ts";
+import { trustBundleFor } from "./trust-fixture.mjs";
 
 const ORIGIN = "https://gateway.fixture.example.com";
 const PLATFORM = "plat_fixture";
@@ -76,18 +77,9 @@ function signEnvelope(unsigned, privateKey) {
 }
 
 function trustStore(dir, platform) {
-  const now = Date.now();
-  const keysetPayload = {
-    schemaVersion: 1, issuer: PLATFORM, version: 1, issuedAt: now - 1000, expiresAt: now + 6 * DAY,
-    keys: [{ kid: platform.fingerprint, algorithm: "Ed25519", publicKey: platform.b64,
-      purposes: ["keyset", "business-lease", "host-policy", "login-revocation", "platform-time"],
-      notBefore: now - 1000, expiresAt: now + 6 * DAY }],
-  };
-  const envelope = signEnvelope({ schemaVersion: 1, purpose: "keyset", issuer: PLATFORM,
-    audience: { kind: "platform", platformId: PLATFORM }, kid: platform.fingerprint, payload: keysetPayload }, platform.pair.privateKey);
   const store = new PlatformTrustStore({ filePath: join(dir, "trust.json"), origin: ORIGIN, platformId: PLATFORM });
   store.load();
-  assert.equal(store.bootstrap(envelope).ok, true);
+  assert.equal(store.bootstrap(trustBundleFor(PLATFORM, platform.b64), verifyEd25519).ok, true);
   return store;
 }
 

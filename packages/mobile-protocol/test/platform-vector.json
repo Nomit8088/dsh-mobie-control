@@ -1,10 +1,10 @@
 {
   "name": "platform-business-lease-ed25519-v1",
   "publicKeyRawBase64url": "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo",
-  "canonicalUtf8": "{\"audience\":{\"hostId\":\"h_00000000000000000000000000000000\",\"kind\":\"host\"},\"issuer\":\"platform-test\",\"kid\":\"test-k1\",\"payload\":{\"accountId\":\"acc_AAAAAAAAAAAAAAAAAAAAAA\",\"authEpoch\":{\"account\":1,\"grant\":5,\"host\":2,\"membership\":4,\"registration\":3},\"deviceId\":\"d_11111111111111111111111111111111\",\"deviceKeyFingerprint\":\"3333333333333333333333333333333333333333333333333333333333333333\",\"expiresAt\":1086400000,\"hostId\":\"h_00000000000000000000000000000000\",\"issuedAt\":1000000000,\"leaseId\":\"lease_AAAAAAAAAAAAAAAAAAAAAA\",\"loginAbsoluteExpiresAt\":1172800000,\"loginSessionId\":\"ls_AAAAAAAAAAAAAAAAAAAAAA\",\"policyRevision\":7,\"registrationId\":\"reg_AAAAAAAAAAAAAAAAAAAAAA\",\"schemaVersion\":1},\"purpose\":\"business-lease\",\"schemaVersion\":1}",
-  "signingBytesBase64url": "eyJhdWRpZW5jZSI6eyJob3N0SWQiOiJoXzAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwIiwia2luZCI6Imhvc3QifSwiaXNzdWVyIjoicGxhdGZvcm0tdGVzdCIsImtpZCI6InRlc3QtazEiLCJwYXlsb2FkIjp7ImFjY291bnRJZCI6ImFjY19BQUFBQUFBQUFBQUFBQUFBQUFBQUFBIiwiYXV0aEVwb2NoIjp7ImFjY291bnQiOjEsImdyYW50Ijo1LCJob3N0IjoyLCJtZW1iZXJzaGlwIjo0LCJyZWdpc3RyYXRpb24iOjN9LCJkZXZpY2VJZCI6ImRfMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTEiLCJkZXZpY2VLZXlGaW5nZXJwcmludCI6IjMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMiLCJleHBpcmVzQXQiOjEwODY0MDAwMDAsImhvc3RJZCI6ImhfMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiLCJpc3N1ZWRBdCI6MTAwMDAwMDAwMCwibGVhc2VJZCI6ImxlYXNlX0FBQUFBQUFBQUFBQUFBQUFBQUFBQUEiLCJsb2dpbkFic29sdXRlRXhwaXJlc0F0IjoxMTcyODAwMDAwLCJsb2dpblNlc3Npb25JZCI6ImxzX0FBQUFBQUFBQUFBQUFBQUFBQUFBQUEiLCJwb2xpY3lSZXZpc2lvbiI6NywicmVnaXN0cmF0aW9uSWQiOiJyZWdfQUFBQUFBQUFBQUFBQUFBQUFBQUFBQSIsInNjaGVtYVZlcnNpb24iOjF9LCJwdXJwb3NlIjoiYnVzaW5lc3MtbGVhc2UiLCJzY2hlbWFWZXJzaW9uIjoxfQ",
-  "signingBytesSha256": "845bfcc3864b84b768e71fcf4fdaf009886d375c66216c0365b370823683de32",
-  "signatureBase64url": "asDrXCgFUtEHq5jK8QdRdEwcYK30b1MsgZMRGpRCmMQzoGm00KcU_a1ctie4V10xn-6cPjmwigxEeAzbybePCg",
+  "canonicalUtf8": "{\"audience\":{\"hostId\":\"h_00000000000000000000000000000000\",\"kind\":\"host\"},\"issuer\":\"platform-test\",\"kid\":\"21fe31dfa154a261626bf854046fd2271b7bed4b6abe45aa58877ef47f9721b9\",\"payload\":{\"accountId\":\"acc_AAAAAAAAAAAAAAAAAAAAAA\",\"authEpoch\":{\"account\":1,\"grant\":5,\"host\":2,\"membership\":4,\"registration\":3},\"deviceId\":\"d_11111111111111111111111111111111\",\"deviceKeyFingerprint\":\"3333333333333333333333333333333333333333333333333333333333333333\",\"expiresAt\":1086400000,\"hostId\":\"h_00000000000000000000000000000000\",\"issuedAt\":1000000000,\"leaseId\":\"lease_AAAAAAAAAAAAAAAAAAAAAA\",\"loginAbsoluteExpiresAt\":1172800000,\"loginSessionId\":\"ls_AAAAAAAAAAAAAAAAAAAAAA\",\"policyRevision\":7,\"registrationId\":\"reg_AAAAAAAAAAAAAAAAAAAAAA\",\"schemaVersion\":1},\"purpose\":\"business-lease\",\"schemaVersion\":1}",
+  "signingBytesBase64url": "eyJhdWRpZW5jZSI6eyJob3N0SWQiOiJoXzAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwIiwia2luZCI6Imhvc3QifSwiaXNzdWVyIjoicGxhdGZvcm0tdGVzdCIsImtpZCI6IjIxZmUzMWRmYTE1NGEyNjE2MjZiZjg1NDA0NmZkMjI3MWI3YmVkNGI2YWJlNDVhYTU4ODc3ZWY0N2Y5NzIxYjkiLCJwYXlsb2FkIjp7ImFjY291bnRJZCI6ImFjY19BQUFBQUFBQUFBQUFBQUFBQUFBQUFBIiwiYXV0aEVwb2NoIjp7ImFjY291bnQiOjEsImdyYW50Ijo1LCJob3N0IjoyLCJtZW1iZXJzaGlwIjo0LCJyZWdpc3RyYXRpb24iOjN9LCJkZXZpY2VJZCI6ImRfMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTEiLCJkZXZpY2VLZXlGaW5nZXJwcmludCI6IjMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMiLCJleHBpcmVzQXQiOjEwODY0MDAwMDAsImhvc3RJZCI6ImhfMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiLCJpc3N1ZWRBdCI6MTAwMDAwMDAwMCwibGVhc2VJZCI6ImxlYXNlX0FBQUFBQUFBQUFBQUFBQUFBQUFBQUEiLCJsb2dpbkFic29sdXRlRXhwaXJlc0F0IjoxMTcyODAwMDAwLCJsb2dpblNlc3Npb25JZCI6ImxzX0FBQUFBQUFBQUFBQUFBQUFBQUFBQUEiLCJwb2xpY3lSZXZpc2lvbiI6NywicmVnaXN0cmF0aW9uSWQiOiJyZWdfQUFBQUFBQUFBQUFBQUFBQUFBQUFBQSIsInNjaGVtYVZlcnNpb24iOjF9LCJwdXJwb3NlIjoiYnVzaW5lc3MtbGVhc2UiLCJzY2hlbWFWZXJzaW9uIjoxfQ",
+  "signingBytesSha256": "6f5ef113198f3d69dbf5802893c9577acd562cdc41dfff3bd4bceac555522e07",
+  "signatureBase64url": "eWBuRPX8NomXQ9YOrf5xItHJp2GDei4axruw3VLtpRtyqi1aUX_H69iLd0vJJZ2jrt_9DNKEVS81tNsWlcopAw",
   "signed": {
     "schemaVersion": 1,
     "purpose": "business-lease",
@@ -13,7 +13,7 @@
       "kind": "host",
       "hostId": "h_00000000000000000000000000000000"
     },
-    "kid": "test-k1",
+    "kid": "21fe31dfa154a261626bf854046fd2271b7bed4b6abe45aa58877ef47f9721b9",
     "payload": {
       "schemaVersion": 1,
       "accountId": "acc_AAAAAAAAAAAAAAAAAAAAAA",
@@ -35,6 +35,6 @@
       "expiresAt": 1086400000,
       "loginAbsoluteExpiresAt": 1172800000
     },
-    "signature": "asDrXCgFUtEHq5jK8QdRdEwcYK30b1MsgZMRGpRCmMQzoGm00KcU_a1ctie4V10xn-6cPjmwigxEeAzbybePCg"
+    "signature": "eWBuRPX8NomXQ9YOrf5xItHJp2GDei4axruw3VLtpRtyqi1aUX_H69iLd0vJJZ2jrt_9DNKEVS81tNsWlcopAw"
   }
 }

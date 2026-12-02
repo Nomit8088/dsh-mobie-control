@@ -1,7 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import type { SQLInputValue } from 'node:sqlite';
 import {
-  BOT_KEYSET_UPGRADE_REQUIRED_CODE,
   BOT_MAX_BOTS_PER_NODE,
   BOT_NODE_PRESENCE_MS,
   BOT_PERSONAL_DEFAULT_AVATAR,
@@ -613,7 +612,7 @@ export class PlatformBots {
   }
 
   private buildPolicySnapshot(node: BotNodeRow, revision: number, now: number): BotNodePolicySnapshot {
-    const deadline = this.signing?.hasBotKeyset() ? this.signing.botPolicySigningDeadline() : now + PLATFORM_MAX_LIFETIME_MS;
+    const deadline = this.signing ? this.signing.botPolicySigningDeadline() : now + PLATFORM_MAX_LIFETIME_MS;
     const expiresAt = Math.min(now + PLATFORM_MAX_LIFETIME_MS, deadline);
     requirePlatform(expiresAt > now, 'authority/unavailable');
 
@@ -1860,10 +1859,12 @@ export class PlatformBots {
 
   botConnect(input: BotConnectInput, now: number): BotConnectResponse {
     requirePlatform(this.signing, 'authority/unavailable');
-    requirePlatform(this.signing.hasBotKeyset(), BOT_KEYSET_UPGRADE_REQUIRED_CODE);
     const { node, bot, grant, snapshot, eligibility } = this.evaluateBotAccess(input, now, true);
     const leaseId = platformId('lease_');
-    const leaseExpiresAt = platformLeaseExpiresAt(now, eligibility.loginAbsoluteExpiresAt);
+    const leaseExpiresAt = Math.min(
+      platformLeaseExpiresAt(now, eligibility.loginAbsoluteExpiresAt),
+      snapshot.expiresAt,
+    );
     const lease = parseBotLease({
       schemaVersion: 1,
       nodeId: input.nodeId,

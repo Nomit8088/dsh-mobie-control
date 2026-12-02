@@ -1,6 +1,7 @@
 import { b64urlDecode, utf8 } from "./util.js";
-import { PLATFORM_CLOCK_TOLERANCE_MS, PLATFORM_MAX_LIFETIME_MS, PLATFORM_KEY_PREPUBLISH_MS, PLATFORM_REPLAY_RETENTION_MS, isPlatformBase64url, parsePlatformChallenge, parsePlatformKeyset, parsePlatformSigned, platformExact, platformInteger } from "./platform.js";
-import { platformDataSnapshot, platformParseData } from "./platform-data.js";
+import { PLATFORM_CLOCK_TOLERANCE_MS, isPlatformBase64url, parsePlatformChallenge, parsePlatformSigned, platformInteger } from "./platform.js";
+import { platformDataSnapshot } from "./platform-data.js";
+import { authorizeTrustKey, parseTrustKeyset } from "./trust-keys.js";
 /** Deliberately smaller than JSON/JCS: ASCII member names, integer numbers, no lossy values or hooks. */
 export function platformCanonicalJson(value) {
     const active = new Set();
@@ -96,7 +97,7 @@ export function checkPlatformWindow(issuedAt, expiresAt, time) {
 export function verifyPlatformSigned(value, context) {
     try {
         const signed = parsePlatformSigned(value);
-        const keyset = parsePlatformKeyset(context.keyset);
+        const keyset = parseTrustKeyset(context.keyset);
         if (!signed || !keyset)
             return { ok: false, error: 'request/invalid' };
         if (signed.purpose !== context.purpose)
@@ -105,32 +106,16 @@ export function verifyPlatformSigned(value, context) {
             return { ok: false, error: 'auth/issuer' };
         if (platformCanonicalJson(signed.audience) !== platformCanonicalJson(context.audience))
             return { ok: false, error: 'auth/audience' };
-        const clock = checkPlatformWindow(keyset.issuedAt, keyset.expiresAt, context.time);
-        if (!clock.ok)
-            return clock;
-        const key = keyset.keys.find(k => k.kid === signed.kid);
-        if (!key)
-            return { ok: false, error: 'auth/unknown-kid' };
-        if (!key.purposes.includes(signed.purpose))
+        if (signed.purpose === 'app-proof' || signed.purpose === 'host-proof')
             return { ok: false, error: 'auth/purpose' };
-        if (context.time.now < key.notBefore || context.time.now >= key.expiresAt)
-            return { ok: false, error: 'auth/expired' };
         const lifetime = platformSignedLifetime(signed);
-        // A rotation is a signed migration of trust, not an offline authorization under the old keyset.
-        if (key.notBefore > lifetime.issuedAt || (signed.purpose !== 'keyset' && (key.expiresAt < lifetime.expiresAt
-            || keyset.expiresAt < lifetime.expiresAt)))
-            return { ok: false, error: 'auth/expired' };
+        const authorized = authorizeTrustKey(keyset, signed.kid, signed.purpose, lifetime, context.time);
+        if (!authorized.ok)
+            return authorized;
         const window = checkPlatformWindow(lifetime.issuedAt, lifetime.expiresAt, context.time);
         if (!window.ok)
             return window;
-        if ((signed.purpose === 'app-proof' || signed.purpose === 'host-proof')) {
-            const window = checkPlatformWindow(signed.payload.challenge.issuedAt, signed.payload.challenge.expiresAt, context.time);
-            if (!window.ok)
-                return window;
-        }
-        if (signed.purpose === 'keyset' && signed.payload.issuer !== signed.issuer)
-            return { ok: false, error: 'auth/issuer' };
-        if (!context.verify(b64urlDecode(key.publicKey), platformSigningBytes(signed), b64urlDecode(signed.signature)))
+        if (!context.verify(b64urlDecode(authorized.key.publicKey), platformSigningBytes(signed), b64urlDecode(signed.signature)))
             return { ok: false, error: 'auth/invalid' };
         return { ok: true, value: signed };
     }
@@ -145,121 +130,6 @@ export function platformSignedLifetime(signed) {
     if (signed.purpose === 'login-revocation')
         return { issuedAt: signed.payload.revokedAt, expiresAt: signed.payload.retainUntil };
     return signed.payload;
-}
-/** Signing guard: a retiring key cannot manufacture shortened product leases. */
-export function canIssuePlatformLease(key, keyset, issuedAt) {
-    const trusted = parsePlatformKeyset(keyset);
-    if (!trusted)
-        return false;
-    const candidate = parsePlatformKeyset({ ...trusted, keys: [key] })?.keys[0];
-    if (!candidate)
-        return false;
-    const member = trusted.keys.find(k => k.kid === candidate.kid);
-    if (!member || platformCanonicalJson(member) !== platformCanonicalJson(candidate))
-        return false;
-    const expiresAt = issuedAt + PLATFORM_MAX_LIFETIME_MS;
-    return platformInteger(issuedAt) && Number.isSafeInteger(expiresAt) && member.purposes.includes('business-lease')
-        && issuedAt >= member.notBefore && issuedAt >= trusted.issuedAt && member.expiresAt >= expiresAt && trusted.expiresAt >= expiresAt;
-}
-/** Storage corruption/missing lifetime high-water is not an implicit fresh bootstrap. */
-export function parsePlatformTrustState(value) {
-    return platformParseData(value, v => {
-        if (!platformExact(v, { keyset: k => !!parsePlatformKeyset(k), keyHistory: h => Array.isArray(h) && h.length > 0 && h.length <= 10_000 }))
-            return false;
-        const state = v, seen = new Set();
-        for (const entry of state.keyHistory) {
-            if (!platformExact(entry, { kid: x => typeof x === 'string', publicKey: x => isPlatformBase64url(x, 32), purposes: Array.isArray,
-                notBefore: platformInteger, expiresAt: platformInteger, maxSignedExpiresAt: platformInteger }) || seen.has(entry.kid))
-                return false;
-            seen.add(entry.kid);
-            if (!parsePlatformKeyset({ ...state.keyset, keys: [{ kid: entry.kid, algorithm: 'Ed25519', publicKey: entry.publicKey, purposes: entry.purposes, notBefore: entry.notBefore, expiresAt: entry.expiresAt }] }))
-                return false;
-        }
-        return state.keyset.keys.every(key => state.keyHistory.some(h => h.kid === key.kid && h.publicKey === key.publicKey
-            && platformCanonicalJson(h.purposes) === platformCanonicalJson(key.purposes) && h.notBefore === key.notBefore && h.expiresAt === key.expiresAt));
-    });
-}
-export function recordPlatformSignedLifetime(state, verifiedOrIssued) {
-    const checked = parsePlatformTrustState(state), signed = parsePlatformSigned(verifiedOrIssued);
-    if (!checked || !signed)
-        return null;
-    state = checked;
-    const key = state.keyHistory.find(k => k.kid === signed.kid);
-    if (!key || signed.issuer !== state.keyset.issuer || !key.purposes.includes(signed.purpose))
-        return null;
-    const end = platformSignedLifetime(signed).expiresAt;
-    return { keyset: state.keyset, keyHistory: state.keyHistory.map(k => ({ ...k, purposes: [...k.purposes],
-            maxSignedExpiresAt: k.kid === signed.kid ? Math.max(k.maxSignedExpiresAt, end) : k.maxSignedExpiresAt })) };
-}
-export function bootstrapPlatformTrust(value) {
-    const keyset = parsePlatformKeyset(value);
-    if (!keyset)
-        return null;
-    return { keyset, keyHistory: keyset.keys.map(({ kid, publicKey, purposes, notBefore, expiresAt }) => ({ kid, publicKey, purposes: [...purposes],
-            notBefore, expiresAt, maxSignedExpiresAt: 0 })) };
-}
-export function rotatePlatformKeyset(state, signed, context) {
-    const checked = parsePlatformTrustState(state);
-    if (!checked)
-        return { ok: false, error: 'trust/key-conflict' };
-    state = checked;
-    const verified = verifyPlatformSigned(signed, { ...context, purpose: 'keyset', keyset: state.keyset });
-    if (!verified.ok)
-        return verified;
-    if (verified.value.purpose !== 'keyset')
-        return { ok: false, error: 'auth/purpose' };
-    const next = verified.value.payload;
-    if (next.version <= state.keyset.version || next.issuedAt < state.keyset.issuedAt)
-        return { ok: false, error: 'trust/rollback' };
-    // A refreshed keyset cannot cut short any locally observed object. Its publisher
-    // must enforce this against the GLOBAL issued-object ledger for all consumers.
-    if (state.keyHistory.some(k => k.maxSignedExpiresAt > context.time.now && k.maxSignedExpiresAt > next.expiresAt))
-        return { ok: false, error: 'trust/key-conflict' };
-    const history = new Map();
-    const identity = (k) => platformCanonicalJson({ publicKey: k.publicKey, purposes: k.purposes });
-    for (const k of state.keyHistory) {
-        if (!isPlatformBase64url(k.publicKey, 32) || !platformInteger(k.notBefore) || !platformInteger(k.expiresAt)
-            || !platformInteger(k.maxSignedExpiresAt) || history.has(k.kid))
-            return { ok: false, error: 'trust/key-conflict' };
-        history.set(k.kid, { ...k, purposes: [...k.purposes] });
-    }
-    for (const k of state.keyset.keys)
-        if (!history.has(k.kid) || identity(history.get(k.kid)) !== identity(k))
-            return { ok: false, error: 'trust/key-conflict' };
-    for (const old of state.keyset.keys) {
-        const replacement = next.keys.find(k => k.kid === old.kid);
-        if (replacement && (replacement.notBefore !== old.notBefore || replacement.expiresAt < old.expiresAt))
-            return { ok: false, error: 'trust/key-conflict' };
-        if (!replacement && !canRetirePlatformKey(Math.max(old.expiresAt, history.get(old.kid).maxSignedExpiresAt), context.time))
-            return { ok: false, error: 'trust/key-conflict' };
-    }
-    for (const k of next.keys) {
-        const prior = history.get(k.kid);
-        if (prior && (identity(prior) !== identity(k) || prior.notBefore !== k.notBefore || k.expiresAt < prior.expiresAt))
-            return { ok: false, error: 'trust/key-conflict' };
-        if (!history.has(k.kid) && (!Number.isSafeInteger(next.issuedAt + PLATFORM_KEY_PREPUBLISH_MS)
-            || k.notBefore < next.issuedAt + PLATFORM_KEY_PREPUBLISH_MS))
-            return { ok: false, error: 'trust/key-conflict' };
-        history.set(k.kid, { kid: k.kid, publicKey: k.publicKey, purposes: [...k.purposes], notBefore: k.notBefore,
-            expiresAt: k.expiresAt, maxSignedExpiresAt: prior?.maxSignedExpiresAt ?? 0 });
-    }
-    const updated = recordPlatformSignedLifetime({ keyset: next, keyHistory: [...history.values()] }, verified.value);
-    return updated ? { ok: true, value: updated } : { ok: false, error: 'trust/key-conflict' };
-}
-/** Schedule checks consume persisted publication/high-water evidence; they never manufacture it. */
-export function canActivatePlatformKey(firstPublishedAt, notBefore, time) {
-    return platformInteger(firstPublishedAt) && platformInteger(notBefore) && checkPlatformTime(time).ok
-        && Number.isSafeInteger(firstPublishedAt + PLATFORM_KEY_PREPUBLISH_MS)
-        && notBefore >= firstPublishedAt + PLATFORM_KEY_PREPUBLISH_MS && time.now >= notBefore;
-}
-export function platformKeyRetirementAt(maxSignedExpiresAt) {
-    const until = maxSignedExpiresAt + PLATFORM_REPLAY_RETENTION_MS;
-    if (!platformInteger(maxSignedExpiresAt) || !Number.isSafeInteger(until))
-        throw new TypeError('Invalid platform key retirement time');
-    return until;
-}
-export function canRetirePlatformKey(maxSignedExpiresAt, time) {
-    return checkPlatformTime(time).ok && time.now >= platformKeyRetirementAt(maxSignedExpiresAt);
 }
 /** Verifies an identity proof independently of the platform authority signing keyset. */
 export function verifyPlatformProof(value, context) {

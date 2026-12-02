@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { createPrivateKey, createPublicKey, createHash, sign, verify } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import * as p from '../src/index.ts';
+import { trustKey, trustKeyset } from './trust-fixtures.mjs';
 const id = (prefix, n = 0) => prefix + Buffer.alloc(16, n).toString('base64url');
 const nonce = n => Buffer.alloc(32, n).toString('base64url');
 const hostId = 'h_' + '0'.repeat(32), deviceId = 'd_' + '1'.repeat(32), accountId = id('acc_'), now = 1_000_001_000;
@@ -12,8 +13,8 @@ const raw = Buffer.from('d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a6
 const publicKey = createPublicKey({ key: Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), raw]), type: 'spki', format: 'der' });
 const verifyRaw = (key, bytes, signature) => verify(null, bytes, createPublicKey({ key: Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), key]), type: 'spki', format: 'der' }), signature);
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
-const key = { kid: 'test-k1', algorithm: 'Ed25519', publicKey: raw.toString('base64url'), purposes: ['business-lease', 'host-policy', 'login-revocation', 'keyset', 'platform-time', 'session-share-receipt'], notBefore: now - 10_000, expiresAt: now + 604_800_000 };
-const keyset = { schemaVersion: 1, issuer, version: 1, issuedAt: now - 1000, expiresAt: now + 604_799_000, keys: [key] };
+const key = trustKey(raw.toString('base64url'), { notBefore: now - 10_000 });
+const keyset = trustKeyset(issuer, [key], { issuedAt: now - 1000 });
 const signed = (purpose, payload, patch = {}) => { const unsigned = { schemaVersion: 1, purpose, issuer, audience, kid: key.kid, payload, ...patch }; return { ...unsigned, signature: sign(null, p.platformSigningBytes(unsigned), privateKey).toString('base64url') }; };
 const time = { trusted: true, now, lastTrustedNow: now - 1000 };
 const verification = { issuer, keyset, time, verify: verifyRaw };
@@ -45,7 +46,7 @@ else {
       assert.equal(verify(null, bytes, publicKey, Buffer.from(v.signatureBase64url, 'base64url')), true);
       assert.equal(p.verifyPlatformSigned(v.signed, { ...verification, purpose: v.signed.purpose, audience }).ok, true);
     }
-    assert.equal(leaseVector.signingBytesSha256, '845bfcc3864b84b768e71fcf4fdaf009886d375c66216c0365b370823683de32');
+    assert.equal(leaseVector.signingBytesSha256, '6f5ef113198f3d69dbf5802893c9577acd562cdc41dfff3bd4bceac555522e07');
   });
   test('descriptor snapshot never invokes source get/toJSON, including canonical and signing paths', () => {
     const fixtures = [[p.parseBusinessLease, lease], [p.parsePlatformSigned, timeResponse], [p.parseSessionShareReceipt, receipt.payload],
@@ -93,61 +94,32 @@ else {
     assert.equal(p.decidePolicyAdvance({ ...policy, mode: 'exclusive', exclusiveOwnerAccountId: id('acc_', 2) }, restriction).value.exclusiveOwnerAccountId, id('acc_', 2));
     assert.equal(p.decidePolicyAdvance(policy, { ...operation, status: 'applied', resultRevision: 8, payload: { ...operation.payload, hostId: 'h_' + 'f'.repeat(32) } }).error, 'permission/denied');
   });
-  test('first verification rejects short key/keyset, full 24h lease remains valid through exact expiry', () => {
-    const ctx = { ...verification, time: { ...time, now: lease.issuedAt + 1000 }, keyset: { ...keyset, issuedAt: lease.issuedAt, keys: [{ ...key, notBefore: lease.issuedAt - 1 }] }, purpose: 'business-lease', audience };
-    assert.equal(p.verifyPlatformSigned(leaseVector.signed, ctx).ok, true);
-    for (const expiry of [lease.issuedAt + 3_600_000, lease.expiresAt - 1]) {
-      assert.equal(p.verifyPlatformSigned(leaseVector.signed, { ...ctx, keyset: { ...ctx.keyset, keys: [{ ...ctx.keyset.keys[0], expiresAt: expiry }] } }).error, 'auth/expired');
-      assert.equal(p.verifyPlatformSigned(leaseVector.signed, { ...ctx, keyset: { ...ctx.keyset, expiresAt: expiry } }).error, 'auth/expired');
-    }
-    const exact = { ...ctx, keyset: { ...ctx.keyset, expiresAt: lease.expiresAt, keys: [{ ...ctx.keyset.keys[0], expiresAt: lease.expiresAt }] } };
-    assert.equal(p.verifyPlatformSigned(leaseVector.signed, { ...exact, time: { ...time, now: lease.expiresAt - 1 } }).ok, true);
-    assert.equal(p.verifyPlatformSigned(leaseVector.signed, { ...exact, time: { ...time, now: lease.expiresAt } }).error, 'auth/expired');
-    const signingKey = { ...key, expiresAt: now + 86_400_000 };
-    assert.equal(p.canIssuePlatformLease(signingKey, { ...keyset, keys: [signingKey] }, now), true);
-    assert.equal(p.canIssuePlatformLease({ ...signingKey, expiresAt: signingKey.expiresAt - 1 }, { ...keyset, keys: [{ ...signingKey, expiresAt: signingKey.expiresAt - 1 }] }, now), false);
-    for (const patch of [{ kid: 'unpublished' }, { publicKey: nonce(9) }, { purposes: ['business-lease'] }, { notBefore: key.notBefore - 1 }, { expiresAt: key.expiresAt - 1 }]) assert.equal(p.canIssuePlatformLease({ ...key, ...patch }, keyset, now), false);
-    assert.equal(p.canIssuePlatformLease(key, { ...keyset, expiresAt: now + 86_400_000 - 1 }, now), false);
-    assert.equal(p.parseBusinessLease({ ...lease, expiresAt: lease.expiresAt - 1 }), null);
-  });
-  test('real signed rotation cannot shorten an accepted lease through keyset expiry', () => {
-    const current = { ...keyset, issuedAt: lease.issuedAt, keys: [{ ...key, notBefore: lease.issuedAt - 1 }] };
-    const state = p.recordPlatformSignedLifetime(p.bootstrapPlatformTrust(current), leaseVector.signed);
-    const next = { ...current, version: current.version + 1, expiresAt: lease.expiresAt - 1 };
-    const audience = { kind: 'platform', platformId: issuer }, ctx = { ...verification, audience, time: { ...time, now: lease.issuedAt + 1000 } };
-    assert.equal(p.rotatePlatformKeyset(state, signed('keyset', next, { audience }), ctx).error, 'trust/key-conflict');
-    const covers = p.rotatePlatformKeyset(state, signed('keyset', { ...next, expiresAt: lease.expiresAt }, { audience }), ctx);
-    assert.equal(covers.ok, true);
-    assert.equal(covers.value.keyHistory[0].maxSignedExpiresAt, lease.expiresAt);
-    assert.equal(p.verifyPlatformSigned(leaseVector.signed, { ...ctx, audience: { kind: 'host', hostId }, purpose: 'business-lease', keyset: covers.value.keyset, time: { ...time, now: lease.expiresAt - 1 } }).ok, true);
+  test('a full 24h lease stays valid through exact expiry while documents are refreshed; key windows, not keyset expiry, bound it', () => {
+    const H = 3_600_000;
+    const signingKey = trustKey(key.publicKey, { notBefore: lease.issuedAt - 1 });
+    const doc = at => trustKeyset(issuer, [signingKey], { issuedAt: at, expiresAt: at + H });
+    const ctx = { ...verification, purpose: 'business-lease', audience };
+    const at = t => ({ trusted: true, now: t, lastTrustedNow: t });
+    assert.equal(p.verifyPlatformSigned(leaseVector.signed, { ...ctx, keyset: doc(lease.issuedAt), time: at(lease.issuedAt + 1000) }).ok, true);
+    // The document that was current at issuance expires after 1h; that never shortens the lease.
+    assert.equal(p.verifyPlatformSigned(leaseVector.signed, { ...ctx, keyset: doc(lease.expiresAt - 2), time: at(lease.expiresAt - 1) }).ok, true);
+    assert.equal(p.verifyPlatformSigned(leaseVector.signed, { ...ctx, keyset: doc(lease.expiresAt - 2), time: at(lease.expiresAt) }).error, 'auth/expired');
+    // But a consumer whose document is stale stops admitting.
+    assert.equal(p.verifyPlatformSigned(leaseVector.signed, { ...ctx, keyset: doc(lease.issuedAt), time: at(lease.issuedAt + H) }).error, 'trust/stale');
+    // A key that was outside its signing period at issuance cannot authorize the lease.
+    const retired = trustKey(key.publicKey, { notBefore: lease.issuedAt - 2 * H, signingPeriodMs: H - 6000 });
+    assert.equal(p.verifyPlatformSigned(leaseVector.signed, { ...ctx, keyset: trustKeyset(issuer, [retired], { issuedAt: lease.issuedAt }), time: at(lease.issuedAt + 1000) }).error, 'auth/expired');
+    const pending = trustKey(key.publicKey, { notBefore: lease.issuedAt + 1 });
+    assert.equal(p.verifyPlatformSigned(leaseVector.signed, { ...ctx, keyset: trustKeyset(issuer, [pending], { issuedAt: lease.issuedAt }), time: at(lease.issuedAt + 1000) }).error, 'auth/expired');
   });
   test('revocation coverage uses revokedAt/retainUntil with no expiry grace', () => {
     const revocation = { schemaVersion: 1, hostId, accountId, operationId: id('op_'), loginSessionId: id('ls_'), revokedAt: now, maxIssuedLeaseExpiresAt: now + 1000, retainUntil: now + 301_000 };
     const value = signed('login-revocation', revocation), ctx = { ...verification, purpose: 'login-revocation', audience };
     assert.equal(p.verifyPlatformSigned(value, ctx).ok, true);
-    assert.equal(p.verifyPlatformSigned(value, { ...ctx, keyset: { ...keyset, keys: [{ ...key, expiresAt: revocation.retainUntil - 1 }] } }).error, 'auth/expired');
     assert.equal(p.verifyPlatformSigned(value, { ...ctx, time: { ...time, now: revocation.retainUntil } }).error, 'auth/expired');
-  });
-  test('rotation retains persisted per-key lifetime high water and tombstones across deletion/restart', () => {
-    const old = { ...key, kid: 'old', notBefore: now - 600_000, expiresAt: now - 300_000 }, live = { ...key, purposes: ['keyset'] };
-    const keys = { ...keyset, keys: [old, live] }, initial = p.bootstrapPlatformTrust(keys);
-    initial.keyHistory.find(k => k.kid === old.kid).maxSignedExpiresAt = now + 10_000; // persisted outstanding trust/delegation evidence
-    const next = { ...keys, version: 2, keys: [live] }, value = signed('keyset', next, { audience: { kind: 'platform', platformId: issuer } });
-    const ctx = { ...verification, audience: value.audience };
-    assert.equal(p.rotatePlatformKeyset(initial, value, ctx).error, 'trust/key-conflict');
-    const corrupt = JSON.parse(JSON.stringify(initial)); delete corrupt.keyHistory[0].maxSignedExpiresAt;
-    assert.equal(p.parsePlatformTrustState(corrupt), null); assert.equal(p.rotatePlatformKeyset(corrupt, value, ctx).error, 'trust/key-conflict');
-    const regressed = JSON.parse(JSON.stringify(initial)); regressed.keyHistory[0].expiresAt--;
-    assert.equal(p.parsePlatformTrustState(regressed), null);
-    const retired = now + 310_000, restored = JSON.parse(JSON.stringify(initial));
-    assert.equal(p.rotatePlatformKeyset(restored, value, { ...ctx, time: { ...time, now: retired - 1 } }).ok, false);
-    const rotated = p.rotatePlatformKeyset(restored, value, { ...ctx, time: { ...time, now: retired } }); assert.equal(rotated.ok, true);
-    assert.equal(rotated.value.keyHistory.find(k => k.kid === old.kid).maxSignedExpiresAt, now + 10_000);
-    const conflict = { ...next, version: 3, keys: [live, { ...old, publicKey: nonce(1) }] };
-    assert.equal(p.rotatePlatformKeyset(rotated.value, signed('keyset', conflict, { audience: value.audience }), { ...ctx, time: { ...time, now: retired } }).error, 'trust/key-conflict');
-    const recorded = p.recordPlatformSignedLifetime(p.bootstrapPlatformTrust(keyset), receipt);
-    assert.equal(recorded.keyHistory[0].maxSignedExpiresAt, receipt.payload.expiresAt);
-    assert.equal(p.recordPlatformSignedLifetime(recorded, { ...receipt, payload: { ...receipt.payload, expiresAt: now + 1000 } }).keyHistory[0].maxSignedExpiresAt, receipt.payload.expiresAt);
+    // A revocation may reference a revokedAt before the signing key's activation (signed later by a newer key).
+    const newer = trustKey(key.publicKey, { notBefore: now + 1 });
+    assert.equal(p.verifyPlatformSigned(value, { ...ctx, keyset: trustKeyset(issuer, [newer], { issuedAt: now - 1000 }) }).ok, true);
   });
   test('identity proof accepts future issuance through 5000ms while authority key activation has zero tolerance', () => {
     for (const purpose of ['app-proof', 'host-proof']) for (const delta of [1, 1000, 4999, 5000, 5001]) {
@@ -159,7 +131,7 @@ else {
       assert.equal(p.verifyPlatformProof(proof, { purpose, issuer: identity, audience, publicKey: key.publicKey, keyFingerprint: fingerprint, challenge: ch, consumedChallengeIds: [], time, verify: verifyRaw }).ok, delta <= 5000);
     }
     const future = signed('platform-time', { ...timeResponse.payload, serverTime: now + 1, issuedAt: now + 1, expiresAt: now + 60_001 });
-    assert.equal(p.verifyPlatformSigned(future, { ...verification, purpose: 'platform-time', audience, keyset: { ...keyset, keys: [{ ...key, notBefore: now + 1 }] } }).error, 'auth/expired');
+    assert.equal(p.verifyPlatformSigned(future, { ...verification, purpose: 'platform-time', audience, keyset: { ...keyset, keys: [trustKey(key.publicKey, { notBefore: now + 2 })] } }).error, 'auth/expired');
   });
   test('time bootstrap works without trusted local time, binds request/origin/audience and verifies real key', () => {
     const result = p.verifyPlatformTimeResponse(timeResponse, timeContext); assert.equal(result.ok, true); assert.equal(result.value.time.now, now + 100);
@@ -167,7 +139,9 @@ else {
     for (const patch of [{ nonce: nonce(7) }, { challengeId: id('ch_', 1) }, { origin: 'https://other.example.com' }, { audience: { kind: 'host', hostId: 'h_' + 'f'.repeat(32) } }]) assert.equal(verifyTime({ expected: { ...request, ...patch } }).ok, false);
     assert.equal(verifyTime({ consumedChallengeIds: [request.challengeId] }).error, 'auth/replay');
     for (const transport of [{ authenticatedHttps: false }, { redirected: true }, { origin: 'https://evil.example.com' }]) assert.equal(verifyTime({ transport: { ...timeContext.transport, ...transport } }).ok, false);
-    assert.equal(verifyTime({ keyset: { ...keyset, keys: [{ ...key, publicKey: nonce(1) }] } }).error, 'auth/invalid');
+    assert.equal(verifyTime({ keyset: { ...keyset, keys: [{ ...key, publicKey: nonce(1) }] } }).error, 'request/invalid');
+    assert.equal(verifyTime({ keyset: { ...keyset, revokedKeys: [key.kid] } }).error, 'auth/key-revoked');
+    assert.equal(verifyTime({ keyset: trustKeyset(issuer, [key], { issuedAt: now - p.PLATFORM_KEYSET_FRESHNESS_MS }) }).error, 'trust/stale');
     assert.equal(verifyTime({ keyset: { ...keyset, keys: [{ ...key, purposes: ['host-policy'] }] } }).error, 'auth/purpose');
     assert.equal(p.verifyPlatformTimeResponse({ ...timeResponse, signature: nonce(4) }, timeContext).ok, false);
   });

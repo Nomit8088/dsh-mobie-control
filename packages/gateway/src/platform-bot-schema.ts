@@ -1,9 +1,7 @@
-// Schema v13: standalone Bot control plane plus personal Bot ownership, independent Bot keyset trust state,
+// Schema v13: standalone Bot control plane plus personal Bot ownership (Bot keyset trust moved to trust_* in v15),
 // and Bot push/webhook tables. Zero foreign keys reference platform_control_hosts.
 
 export const BOT_TABLES = [
-  'platform_bot_trust',
-  'platform_bot_keysets',
   'platform_bot_signed_delivery',
   'platform_bot_challenges',
   'platform_bot_nodes',
@@ -81,17 +79,6 @@ export const PERSONAL_BOT_SCHEMA = `
 `;
 
 export const BOT_SCHEMA = `
-  CREATE TABLE platform_bot_trust (
-    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
-    state TEXT NOT NULL,
-    envelope TEXT NOT NULL
-  ) STRICT;
-
-  CREATE TABLE platform_bot_keysets (
-    version INTEGER PRIMARY KEY,
-    envelope TEXT NOT NULL
-  ) STRICT;
-
   CREATE TABLE platform_bot_signed_delivery (
     purpose TEXT NOT NULL,
     object_id TEXT NOT NULL,

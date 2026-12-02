@@ -14,12 +14,16 @@ import {
   BOT_CAP_REASONING,
   BOT_CAP_SCHEDULES,
   BOT_CAP_SEARCH,
+  BOT_NODE_PROOF_HEADER,
+  PLATFORM_BOT_NODE_CHALLENGES_PATH,
+  PLATFORM_BOT_NODE_CONNECTIONS_PATH,
   b64urlEncode,
   base64Decode,
   base64Encode,
   computeBotBindingId,
   encodeBotFrame,
   parseBotServerFrame,
+  verifyBotNodeHttpProof,
 } from "@dsh-mobile/protocol";
 import {
   BotAppHandshakeClient,
@@ -27,9 +31,11 @@ import {
   generateBotEd25519KeyPair,
   isPublicUnicastIp,
   nodeSha256Hex,
+  nodeVerifyEd25519,
   projectBotDescriptor,
   signBotEnvelope,
 } from "../lib/index.js";
+import { botKid, botTrustState } from "./trust-helper.mjs";
 
 function sleep(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
@@ -169,7 +175,7 @@ function createSlowOrScriptedModel(handler) {
   };
 }
 
-function createE2eHarness(modelHandler, { personal = false, ownerAccountId, defaultQuotas, botPatch, providers, realModels = false } = {}) {
+function createE2eHarness(modelHandler, { personal = false, ownerAccountId, defaultQuotas, botPatch, providers, realModels = false, platformSync } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "cetus-m1-e2e-"));
   const baseNow = Date.now();
   let currentNow = baseNow;
@@ -189,23 +195,7 @@ function createE2eHarness(modelHandler, { personal = false, ownerAccountId, defa
   const loginSessionId = `ls_${b64urlEncode(randomBytes(16))}`;
   const leaseId = `lease_${b64urlEncode(randomBytes(16))}`;
 
-  const keyset = {
-    schemaVersion: 1,
-    issuer: platformId,
-    version: 1,
-    issuedAt: baseNow - 60_000,
-    expiresAt: baseNow + 6 * 86_400_000,
-    keys: [
-      {
-        kid: "gw_e2e_k1",
-        algorithm: "Ed25519",
-        publicKey: gatewayKey.publicKeyB64Url,
-        purposes: ["bot-lease", "bot-policy", "bot-login-revocation"],
-        notBefore: baseNow - 60_000,
-        expiresAt: baseNow + 6 * 86_400_000,
-      },
-    ],
-  };
+  const keyset = botTrustState(platformId, gatewayKey.publicKeyB64Url, baseNow);
 
   const authEpoch = { account: 1, node: 1, registration: 1, botGrant: 1 };
   const bindingId = computeBotBindingId(
@@ -250,7 +240,7 @@ function createE2eHarness(modelHandler, { personal = false, ownerAccountId, defa
       purpose: "bot-lease",
       issuer: platformId,
       audience: { kind: "bot-node", nodeId },
-      kid: "gw_e2e_k1",
+      kid: botKid(gatewayKey.publicKeyB64Url),
       payload: {
         schemaVersion: 1,
         nodeId,
@@ -279,7 +269,7 @@ function createE2eHarness(modelHandler, { personal = false, ownerAccountId, defa
         purpose: "bot-policy",
         issuer: platformId,
         audience: { kind: "bot-node", nodeId },
-        kid: "gw_e2e_k1",
+        kid: botKid(gatewayKey.publicKeyB64Url),
         payload: {
           schemaVersion: 1,
           nodeId,
@@ -363,6 +353,7 @@ function createE2eHarness(modelHandler, { personal = false, ownerAccountId, defa
     },
     nodeKeyPair: nodeKey,
     getTime,
+    platformSync,
     ...(realModels ? {} : { modelResolver: () => model }),
     accessCheckIntervalMs: 100,
     schedulerTickIntervalMs: 500,
@@ -382,7 +373,7 @@ function createE2eHarness(modelHandler, { personal = false, ownerAccountId, defa
     });
   }
   runtime.ledger.advanceTrustedClock(baseNow, baseNow);
-  runtime.ledger.saveKeyset(keyset, baseNow);
+  runtime.ledger.saveTrustState(keyset, baseNow);
   runtime.admission.applySignedPolicy(makePolicy());
 
   const makeAppClient = () =>
@@ -398,6 +389,7 @@ function createE2eHarness(modelHandler, { personal = false, ownerAccountId, defa
     runtime,
     botId,
     accountId,
+    signedLease,
     makePolicy,
     makeAppClient,
     advanceNow: ms => {
@@ -1102,7 +1094,7 @@ describe("M2 /bot/v1 WebSocket E2E: isolated browser deliverables, approval tria
             purpose: "bot-lease",
             issuer: platformId,
             audience: { kind: "bot-node", nodeId },
-            kid: "gw_m2_k1",
+            kid: botKid(gatewayKey.publicKeyB64Url),
             payload: {
               schemaVersion: 1,
               nodeId,
@@ -1128,23 +1120,7 @@ describe("M2 /bot/v1 WebSocket E2E: isolated browser deliverables, approval tria
       const alice = makeUserIdentity();
       const bob = makeUserIdentity();
 
-      const keyset = {
-        schemaVersion: 1,
-        issuer: platformId,
-        version: 1,
-        issuedAt: baseNow - 60_000,
-        expiresAt: baseNow + 6 * 86_400_000,
-        keys: [
-          {
-            kid: "gw_m2_k1",
-            algorithm: "Ed25519",
-            publicKey: gatewayKey.publicKeyB64Url,
-            purposes: ["bot-lease", "bot-policy", "bot-login-revocation"],
-            notBefore: baseNow - 60_000,
-            expiresAt: baseNow + 6 * 86_400_000,
-          },
-        ],
-      };
+      const keyset = botTrustState(platformId, gatewayKey.publicKeyB64Url, baseNow);
 
       let policyRev = 1;
       const makePolicy = (aliceGrant = { status: "enabled", grantEpoch: 1 }) =>
@@ -1154,7 +1130,7 @@ describe("M2 /bot/v1 WebSocket E2E: isolated browser deliverables, approval tria
             purpose: "bot-policy",
             issuer: platformId,
             audience: { kind: "bot-node", nodeId },
-            kid: "gw_m2_k1",
+            kid: botKid(gatewayKey.publicKeyB64Url),
             payload: {
               schemaVersion: 1,
               nodeId,
@@ -1447,7 +1423,7 @@ describe("M2 /bot/v1 WebSocket E2E: isolated browser deliverables, approval tria
       });
 
       runtime.ledger.advanceTrustedClock(baseNow, baseNow);
-      runtime.ledger.saveKeyset(keyset, baseNow);
+      runtime.ledger.saveTrustState(keyset, baseNow);
       runtime.admission.applySignedPolicy(makePolicy());
 
       const makeClientFor = user =>

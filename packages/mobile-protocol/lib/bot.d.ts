@@ -1,4 +1,5 @@
 import { PLATFORM_CHALLENGE_LIFETIME_MS, PLATFORM_CLOCK_TOLERANCE_MS, PLATFORM_MAX_LIFETIME_MS } from "./platform.ts";
+import { type TrustKeyset } from "./trust-keys.ts";
 import { type PlatformTime, type PlatformVerify } from "./platform-sign.ts";
 export declare const BOT_PROTOCOL_VERSION: "bot/v1";
 export declare const BOT_PROTOCOL_PATH: "/bot/v1";
@@ -301,7 +302,7 @@ export type BotResult<T, E extends BotErrorCode = BotErrorCode> = {
     readonly ok: false;
     readonly error: E;
 };
-export declare const BOT_PURPOSES: readonly ["bot-lease", "bot-policy", "bot-login-revocation", "bot-keyset", "node-proof", "app-proof"];
+export declare const BOT_PURPOSES: readonly ["bot-lease", "bot-policy", "bot-login-revocation", "node-proof", "app-proof"];
 export type BotPurpose = (typeof BOT_PURPOSES)[number];
 export type BotAudience = {
     readonly kind: "bot-node";
@@ -434,27 +435,10 @@ export interface BotProof {
     readonly challenge: BotHandshakeChallenge;
     readonly keyFingerprint: string;
 }
-export interface BotKey {
-    readonly kid: string;
-    readonly algorithm: "Ed25519";
-    readonly publicKey: string;
-    readonly purposes: readonly BotPurpose[];
-    readonly notBefore: number;
-    readonly expiresAt: number;
-}
-export interface BotKeyset {
-    readonly schemaVersion: 1;
-    readonly issuer: string;
-    readonly version: number;
-    readonly issuedAt: number;
-    readonly expiresAt: number;
-    readonly keys: readonly BotKey[];
-}
 export interface BotSignedPayloadMap {
     "bot-lease": BotLease;
     "bot-policy": BotNodePolicySnapshot;
     "bot-login-revocation": BotLoginRevocation;
-    "bot-keyset": BotKeyset;
     "node-proof": BotProof;
     "app-proof": BotProof;
 }
@@ -869,7 +853,6 @@ export declare const parseBotLoginRevocation: (v: unknown) => BotLoginRevocation
 export declare const parseBotNodePolicySnapshot: (v: unknown) => BotNodePolicySnapshot | null;
 export declare const parseBotHandshakeChallenge: (v: unknown) => BotHandshakeChallenge | null;
 export declare const parseBotProof: (v: unknown) => BotProof | null;
-export declare const parseBotKeyset: (v: unknown) => BotKeyset | null;
 export declare const parseBotSigned: (v: unknown) => BotSigned | null;
 /** Canonical UTF-8 signing bytes: UTF8(botCanonicalJson(envelope without signature)). */
 export declare function botSigningBytes(value: BotUnsigned | BotSigned): Uint8Array;
@@ -881,11 +864,12 @@ export interface BotVerifySignedContext<P extends BotPurpose> {
     readonly purpose: P;
     readonly issuer: string;
     readonly audience: BotAudience;
-    readonly keyset: BotKeyset;
+    /** Effective trusted keyset (see `trustEffectiveKeyset`). */
+    readonly keyset: TrustKeyset;
     readonly time: PlatformTime;
     readonly verify: BotVerify;
 }
-export declare function verifyBotSigned<P extends "bot-lease" | "bot-policy" | "bot-login-revocation" | "bot-keyset">(value: unknown, context: BotVerifySignedContext<P>): BotResult<BotSigned<P>, BotHandshakeRejectCode>;
+export declare function verifyBotSigned<P extends "bot-lease" | "bot-policy" | "bot-login-revocation">(value: unknown, context: BotVerifySignedContext<P>): BotResult<BotSigned<P>, BotHandshakeRejectCode>;
 export interface BotNodeProofVerifyContext {
     readonly binding: BotBinding;
     readonly offer: BotOfferFrame;
@@ -929,7 +913,6 @@ export declare function parseBotClientFrame(rawText: string, maxBytes?: number):
  */
 export declare function parseBotServerFrame(rawText: string, maxBytes?: number): BotServerFrame;
 export { PLATFORM_CHALLENGE_LIFETIME_MS, PLATFORM_CLOCK_TOLERANCE_MS, PLATFORM_MAX_LIFETIME_MS };
-export declare const PLATFORM_BOT_TRUST_KEYS_PATH: "/api/v1/trust/bot-keys";
 export declare const PLATFORM_BOT_NODE_CHALLENGES_PATH: "/api/v1/bot-nodes/challenges";
 export declare const PLATFORM_BOT_NODE_REGISTER_PATH: "/api/v1/bot-nodes/register";
 export declare const PLATFORM_BOT_NODE_REPORT_PATH: "/api/v1/bot-nodes/report";
@@ -952,23 +935,6 @@ export declare const BOT_PUSH_EVENT_LIFETIME_MS: 600000;
 export declare const BOT_NODE_PROOF_HEADER: "x-bot-node-proof";
 export declare const BOT_NODE_IDENTITY_HEADER: "x-bot-node-identity";
 export declare const BOT_NODE_POLL_HEADER: "x-bot-node-poll";
-export interface BotKeyHistory {
-    readonly kid: string;
-    readonly publicKey: string;
-    readonly purposes: readonly BotPurpose[];
-    readonly notBefore: number;
-    readonly expiresAt: number;
-    readonly maxSignedExpiresAt: number;
-}
-export interface BotTrustState {
-    readonly keyset: BotKeyset;
-    readonly keyHistory: readonly BotKeyHistory[];
-}
-export declare function parseBotTrustState(value: unknown): BotTrustState | null;
-export declare function bootstrapBotTrust(value: unknown): BotTrustState | null;
-export declare function recordBotSignedLifetime(state: BotTrustState, verifiedOrIssued: BotSigned): BotTrustState | null;
-export declare function canIssueBotLease(key: BotKey, keyset: BotKeyset, issuedAt: number): boolean;
-export declare function rotateBotKeyset(state: BotTrustState, signed: unknown, context: Omit<BotVerifySignedContext<"bot-keyset">, "purpose" | "keyset">): BotResult<BotTrustState, BotHandshakeRejectCode>;
 export declare const BOT_NODE_PROOF_PURPOSES: readonly ["bot-node-register", "bot-node-control", "bot-node-control-ack", "bot-node-push"];
 export type BotNodeProofPurpose = (typeof BOT_NODE_PROOF_PURPOSES)[number];
 export interface BotNodeChallengeRequest {
@@ -1202,6 +1168,17 @@ export interface BotPersonalSignedCommand {
     readonly signature: string;
 }
 export declare function botPersonalCommandSigningBytes(payload: BotPersonalCommand): Uint8Array;
+/**
+ * Verify a Gateway personal-bot command against the unified trust keyset
+ * (bot domain, `bot-personal-command` purpose). The caller still checks
+ * nodeId/platformId binding and operation idempotency.
+ */
+export declare function verifyBotPersonalCommand(signed: BotPersonalSignedCommand, context: {
+    readonly keyset: TrustKeyset;
+    readonly issuer: string;
+    readonly time: PlatformTime;
+    readonly verify: BotVerify;
+}): BotResult<BotPersonalCommand, "auth/invalid" | "auth/expired" | "authority/unavailable">;
 export interface BotPersonalNodeAck {
     readonly operationId: string;
     readonly botId: string;

@@ -10,7 +10,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { platformSigningBytes } from "@dsh-mobile/protocol";
+import { otherRoot, trustBundleFor, trustLeaf } from "./trust-fixture.mjs";
 import { PlatformPlane } from "../src/platform-plane.ts";
 import { sha256Hex, verifyEd25519 } from "../src/platform-http.ts";
 
@@ -25,23 +25,6 @@ function keypair() {
   const raw = Buffer.from(pair.publicKey.export({ format: "der", type: "spki" }).subarray(-32));
   return { pair, raw, b64: raw.toString("base64url"), fingerprint: sha256Hex(raw) };
 }
-function signEnvelope(unsigned, privateKey) {
-  return { ...unsigned, signature: sign(null, platformSigningBytes(unsigned), privateKey).toString("base64url") };
-}
-function keysetEnvelope(signKey, keys, version) {
-  const payload = {
-    schemaVersion: 1, issuer: PLATFORM, version, issuedAt: NOW - 1000, expiresAt: NOW + 6 * DAY,
-    keys,
-  };
-  return signEnvelope({ schemaVersion: 1, purpose: "keyset", issuer: PLATFORM,
-    audience: { kind: "platform", platformId: PLATFORM }, kid: signKey.fingerprint, payload }, signKey.pair.privateKey);
-}
-function keyEntry(key) {
-  return { kid: key.fingerprint, algorithm: "Ed25519", publicKey: key.b64,
-    purposes: ["keyset", "business-lease", "host-policy", "login-revocation", "platform-time"],
-    notBefore: NOW - 1000, expiresAt: NOW + 6 * DAY };
-}
-
 /** A plane with a bootstrapped v1 keyset and a trusted time anchor, plus a fake transport. */
 function makePlane(nextKeyset) {
   const dir = mkdtempSync(join(tmpdir(), "plane-refresh-"));
@@ -65,29 +48,43 @@ function makePlane(nextKeyset) {
     now: () => NOW, verify: verifyEd25519,
   });
   plane.trust.load();
-  assert.equal(plane.trust.bootstrap(keysetEnvelope(platform, [keyEntry(platform)], 1)).ok, true);
+  assert.equal(plane.trust.bootstrap(trustBundleFor(PLATFORM, trustLeaf(platform.b64, { notBefore: NOW - 1000 }), { now: NOW }), verifyEd25519).ok, true);
   plane.trust.recordTrustedTime({ bootId: "boot", monotonicMs: 500, wallClockMs: NOW - 500, trustedNow: NOW - 500 }, NOW - 500);
   return { plane, platform };
 }
 
-test("refreshKeyset applies a monotonic v2 rotation signed by the old key", async () => {
-  const { plane, platform } = makePlane(() => ({ latestVersion: 2, keyset: keysetEnvelope(platform, [keyEntry(platform)], 2) }));
+const leafOf = (key, notBefore = NOW - 1000) => trustLeaf(key.b64, { notBefore });
+
+test("refreshKeyset applies a newer root-signed bundle", async () => {
+  const successor = keypair();
+  const { plane, platform } = makePlane(platform => trustBundleFor(PLATFORM, [leafOf(platform), leafOf(successor, NOW + DAY)], { now: NOW, version: 2 }));
   assert.equal(plane.trust.keyset.version, 1);
   await plane.refreshKeyset();
   assert.equal(plane.trust.keyset.version, 2);
+  assert.equal(plane.trust.keyset.keys.length, 2);
   assert.equal(plane.trust.isHalted(), false);
+  assert.ok(platform);
 });
 
 test("refreshKeyset never downgrades when the origin reports the same version", async () => {
-  const { plane, platform } = makePlane(() => ({ latestVersion: 1, keyset: keysetEnvelope(platform, [keyEntry(platform)], 1) }));
+  const { plane } = makePlane(platform => trustBundleFor(PLATFORM, leafOf(platform), { now: NOW, version: 1 }));
   await plane.refreshKeyset();
   assert.equal(plane.trust.keyset.version, 1);
   assert.equal(plane.trust.isHalted(), false);
 });
 
-test("refreshKeyset halts trust fail-closed when a v2 rotation is signed by an unknown key", async () => {
-  const rogue = keypair();
-  const { plane } = makePlane(() => ({ latestVersion: 2, keyset: keysetEnvelope(rogue, [keyEntry(rogue)], 2) }));
+test("refreshKeyset rejects a bundle from a foreign root without halting (retried next round)", async () => {
+  const { plane } = makePlane(platform => trustBundleFor(PLATFORM, leafOf(platform), { now: NOW, version: 2, root: otherRoot }));
   await assert.rejects(() => plane.refreshKeyset());
-  assert.equal(plane.trust.isHalted(), true, "an unverifiable rotation must halt trust (no silent acceptance)");
+  assert.equal(plane.trust.isHalted(), false);
+  assert.equal(plane.trust.keyset.version, 1);
+});
+
+test("refreshKeyset halts trust when the root rewrites an existing key", async () => {
+  const { plane } = makePlane(platform => {
+    const leaf = leafOf(platform);
+    return trustBundleFor(PLATFORM, { ...leaf, signUntil: leaf.signUntil + 1, verifyUntil: leaf.verifyUntil + 1 }, { now: NOW, version: 2 });
+  });
+  await assert.rejects(() => plane.refreshKeyset());
+  assert.equal(plane.trust.isHalted(), true);
 });

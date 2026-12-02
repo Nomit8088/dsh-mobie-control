@@ -662,8 +662,7 @@ export class PlatformPlane {
         });
         if (response.status !== 200)
             throw new Error(`platform: keyset fetch failed (${response.status})`);
-        const body = response.json();
-        const result = this.trust.bootstrap(body.keyset);
+        const result = this.trust.bootstrap(response.json(), this.verify);
         if (!result.ok)
             throw new Error(`platform: trust bootstrap failed (${result.error})`);
     }
@@ -782,6 +781,7 @@ export class PlatformPlane {
             origin: this.origin,
             now: this.now,
             sharedVerified: () => this.hasCoordinatedTestAuthority(),
+            onUnknownKid: () => this.refreshKeysetSoon(),
         };
         return new PlatformHandshakeSession(deps, this.origin);
     }
@@ -988,11 +988,18 @@ export class PlatformPlane {
         }
     }
     /**
-     * Fetch the latest keyset and, when it advanced, apply it through
-     * `updateKeyset` (old key signs the new set, monotonic version). A same-or-older
-     * version is a no-op — never a downgrade. A rotation conflict halts trust
-     * inside the trust store (fail closed) rather than silently accepting.
+     * Fetch the root-signed trust bundle and apply it. Works even after the local
+     * document expired (offline bridge). A same-or-older version is a no-op.
      */
+    /** At most one out-of-band refresh per minute, triggered by an unknown lease kid. */
+    lastUnknownKidRefresh = 0;
+    refreshKeysetSoon() {
+        const now = Date.now();
+        if (this.stopped || now - this.lastUnknownKidRefresh < 60_000)
+            return;
+        this.lastUnknownKidRefresh = now;
+        void this.track(() => this.refreshKeyset().catch(() => undefined));
+    }
     async refreshKeyset() {
         if (this.trust.isHalted())
             return;
@@ -1003,13 +1010,10 @@ export class PlatformPlane {
         const response = await this.transport.send({ method: "GET", path: "/api/v1/trust/keys", headers: {} });
         if (response.status !== 200)
             throw new Error(`platform: keyset refresh failed (${response.status})`);
-        const body = response.json();
-        const current = this.trust.keyset;
-        if (current === null || body.latestVersion <= current.version)
-            return;
-        const result = this.trust.updateKeyset(body.keyset, { time: this.time(), verify: this.verify });
+        // Older/identical bundles are a no-op; only a root-signed key rewrite halts (inside the store).
+        const result = this.trust.updateKeyset(response.json(), { verify: this.verify });
         if (!result.ok)
-            throw new Error(`platform: keyset rotation failed (${result.error})`);
+            throw new Error(`platform: keyset update failed (${result.error})`);
     }
     /**
      * Host-wide stop with the C-03 ordering: stop admission → stop scheduling new

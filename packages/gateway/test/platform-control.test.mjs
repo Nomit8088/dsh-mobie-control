@@ -123,7 +123,7 @@ test('schema 7 phone registrations migrate and keep console aliases separate fro
   assert.equal(initial.alias, null);
   control.setPhoneAlias(accountId, registration.registrationId, '  值班手机 🐋  ');
   const migrated = reopen();
-  assert.equal(migrated.store.db.prepare('PRAGMA user_version').get().user_version, 13);
+  assert.equal(migrated.store.db.prepare('PRAGMA user_version').get().user_version, 15);
   assert.equal(migrated.control.consolePhones(accountId, true)[0].alias, '值班手机 🐋');
   assert.deepEqual(migrated.control.registrations(accountId, true), [{ ...registration, revision: 0 }]);
   migrated.control.setPhoneAlias(accountId, registration.registrationId, ' ');
@@ -200,7 +200,7 @@ test('phone restrictions track exact deliveries and preserve historical evidence
     ALTER TABLE platform_control_operations DROP COLUMN delivery_tracking;
     PRAGMA user_version=3;`);
   const migrated = reopen();
-  assert.equal(migrated.store.db.prepare('PRAGMA user_version').get().user_version, 13);
+  assert.equal(migrated.store.db.prepare('PRAGMA user_version').get().user_version, 15);
   const legacyResult = operationId => migrated.control.consoleOperation(accountId, operationId, NOW + 30);
   assert.deepEqual(legacyResult(restriction.operationId), { operation: restriction, deliveries: [], deliveryTracking: 'historical' });
   const legacyDirect = legacyResult(direct.operationId);
@@ -466,9 +466,6 @@ test('lease recording and logout projection roll back atomically and affect only
   const lease = issue(l1);
   const unaffected = issue(l2);
   assert.equal(lease.expiresAt, NOW + 7_200_000);
-  const { keyset: { payload: keyset } } = signing.keyset();
-  assert.throws(() => signing.publish({ ...keyset, version: 2, expiresAt: lease.expiresAt }), { code: 'trust/key-conflict' });
-  assert.equal(signing.keyset().latestVersion, 1);
   const logout = () => store.transaction(now => {
     store.db.prepare('UPDATE platform_login_sessions SET revoked_at=? WHERE login_session_id=?').run(now, l1);
     control.projectLoginRevocation(now, accountId, l1);
@@ -545,22 +542,26 @@ test('poll returns one head and one explicitly requested durable full-snapshot r
   assert.deepEqual(control.poll(hostId, 0, 100, [second.operationId]).reconciliation, [unknown]);
 });
 
-test('standalone revocation signs near keyset expiry and a later policy carries the live revocation', t => {
+test('a revocation projected after the issuing key stopped signing is signed by its successor; a later policy carries it', t => {
   const { store, control, registration, init, addLogin, ackFor, advance, submit } = setup(t);
   const signing = new PlatformSigning(store, generateKeyPairSync('ed25519').privateKey.export({ format: 'pem', type: 'pkcs8' }));
-  const { expiresAt: keysetExpiresAt } = signing.initialize().payload;
-  advance(keysetExpiresAt - NOW - PLATFORM_MAX_LIFETIME_MS - PLATFORM_REPLAY_RETENTION_MS);
+  const dshKey = signing.initialize().keyset.payload.keys.find(key => key.domain === 'dsh');
+  // Last second of the first key's signing period; the planner has already pre-published its successor.
+  advance(dshKey.signUntil - NOW - 1000);
+  signing.trust.run();
   init();
   const audience = { kind: 'host', hostId };
   const loginSessionId = addLogin(PLATFORM_MAX_LIFETIME_MS + 60_000);
   const lease = store.transaction(() => {
     const payload = { ...control.leaseEligibility({ hostId, registrationId: registration.registrationId, accountId, loginSessionId }),
       leaseId: platformId('lease_') };
-    signing.issue({ schemaVersion: 1, purpose: 'business-lease', payload }, audience);
+    const signed = signing.issue({ schemaVersion: 1, purpose: 'business-lease', payload }, audience);
+    assert.equal(signed.kid, dshKey.kid);
     control.recordLease(payload);
     return payload;
   });
   advance(2 * PLATFORM_REPLAY_RETENTION_MS);
+  signing.trust.run();
   store.transaction(now => {
     store.db.prepare('UPDATE platform_login_sessions SET revoked_at=? WHERE login_session_id=?').run(now, loginSessionId);
     control.projectLoginRevocation(now, accountId, loginSessionId);
@@ -568,11 +569,12 @@ test('standalone revocation signs near keyset expiry and a later policy carries 
   const delivery = control.poll(hostId).deliveries[0];
   assert.equal(delivery.kind, 'login-revocation');
   assert.equal(delivery.snapshot, null);
-  assert.equal(delivery.revocation.retainUntil, keysetExpiresAt);
+  assert.equal(delivery.revocation.retainUntil, lease.expiresAt + PLATFORM_REPLAY_RETENTION_MS);
   assert.equal(delivery.revocation.maxIssuedLeaseExpiresAt, lease.expiresAt);
-  assert.ok(delivery.revocation.revokedAt + PLATFORM_MAX_LIFETIME_MS > keysetExpiresAt);
   const envelope = signing.issue({ schemaVersion: 1, purpose: 'login-revocation', payload: delivery.revocation }, audience, delivery.operationId);
   assert.deepEqual(envelope.payload, delivery.revocation);
+  assert.notEqual(envelope.kid, dshKey.kid);
+  assert.ok(delivery.revocation.retainUntil <= signing.trust.currentKeyset().keys.find(key => key.kid === envelope.kid).verifyUntil);
   const unknown = control.ack(hostId, ackFor(delivery, 'unknown'));
   submit('instance.member.set', { hostId, accountId: anotherAccount, status: 'revoked' }, delivery.desiredRevision);
   const update = control.poll(hostId).deliveries[0];

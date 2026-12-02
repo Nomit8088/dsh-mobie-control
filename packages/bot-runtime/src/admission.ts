@@ -43,7 +43,7 @@ import {
   type BotHandshakeChallenge,
   type BotHandshakeRejectCode,
   type BotHelloFrame,
-  type BotKeyset,
+  type TrustKeyset,
   type BotLease,
   type BotNodePolicySnapshot,
   type BotOfferFrame,
@@ -135,6 +135,8 @@ export interface BotAuthenticatedSession {
   readonly authEpoch: BotAuthEpoch;
   readonly leaseExpiresAt: number;
   readonly loginAbsoluteExpiresAt: number;
+  /** Server-only accessor for the original authenticated envelope. */
+  readonly getSignedLease: () => BotSigned<"bot-lease">;
   readonly scope: BotActorScope;
   readonly context: BotContextV1;
 }
@@ -169,7 +171,7 @@ export interface BotAdmissionControllerOptions {
   readonly nodeKeyPair: Ed25519KeyPair;
   readonly ledger: BotLedger;
   readonly getTime: () => PlatformTime;
-  readonly getKeyset?: () => BotKeyset | null;
+  readonly getKeyset?: () => TrustKeyset | null;
   readonly getSignedPolicy?: () => BotSigned<"bot-policy"> | null;
   readonly getActiveTurnSnapshot?: (botId: string, accountId: string) => BotActiveTurnSnapshot | null;
 }
@@ -199,7 +201,7 @@ export class BotAdmissionController {
   readonly #nodeKeyPair: Ed25519KeyPair;
   readonly #ledger: BotLedger;
   readonly #getTime: () => PlatformTime;
-  readonly #getKeysetOverride?: () => BotKeyset | null;
+  readonly #getKeysetOverride?: () => TrustKeyset | null;
   readonly #getSignedPolicyOverride?: () => BotSigned<"bot-policy"> | null;
   readonly #getActiveTurnSnapshot?: (botId: string, accountId: string) => BotActiveTurnSnapshot | null;
 
@@ -261,7 +263,7 @@ export class BotAdmissionController {
     };
   }
 
-  getKeyset(): BotKeyset | null {
+  getKeyset(): TrustKeyset | null {
     return this.#getKeysetOverride ? this.#getKeysetOverride() : this.#ledger.getKeyset();
   }
 
@@ -439,8 +441,9 @@ export class BotAdmissionController {
       if (
         key &&
         time.now < keyset.expiresAt &&
-        time.now >= key.notBefore &&
-        time.now < key.expiresAt &&
+        !keyset.revokedKeys.includes(key.kid) &&
+        time.now < key.verifyUntil &&
+        p.expiresAt <= key.verifyUntil &&
         time.now < p.expiresAt &&
         p.nodeId === this.#config.nodeId
       ) {
@@ -737,7 +740,7 @@ export class BotNodeHandshakeSession {
   readonly #controller: BotAdmissionController;
   #stage: "offer" | "hello" | "done" | "failed" = "offer";
   #expectedAppChallenge: BotHandshakeChallenge | null = null;
-  #verifiedLease: BotLease | null = null;
+  #verifiedLease: BotSigned<"bot-lease"> | null = null;
   #offerBinding: BotBinding | null = null;
   #offeredCaps: readonly string[] = [];
 
@@ -899,7 +902,7 @@ export class BotNodeHandshakeSession {
     );
 
     this.#expectedAppChallenge = appChallenge;
-    this.#verifiedLease = lease;
+    this.#verifiedLease = offer.lease;
     this.#offerBinding = offer.binding;
     this.#offeredCaps = [...offer.caps];
     this.#stage = "hello";
@@ -936,7 +939,8 @@ export class BotNodeHandshakeSession {
     }
 
     const challenge = this.#expectedAppChallenge;
-    const lease = this.#verifiedLease;
+    const signedLease = this.#verifiedLease;
+    const lease = signedLease.payload;
     const binding = this.#offerBinding;
     const time = this.#controller.getEffectiveTime();
 
@@ -1073,6 +1077,7 @@ export class BotNodeHandshakeSession {
       authEpoch: lease.authEpoch,
       leaseExpiresAt: lease.expiresAt,
       loginAbsoluteExpiresAt: lease.loginAbsoluteExpiresAt,
+      getSignedLease: () => signedLease,
       scope,
       context,
     };

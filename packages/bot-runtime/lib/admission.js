@@ -255,8 +255,9 @@ export class BotAdmissionController {
             const p = signedPolicy.payload;
             if (key &&
                 time.now < keyset.expiresAt &&
-                time.now >= key.notBefore &&
-                time.now < key.expiresAt &&
+                !keyset.revokedKeys.includes(key.kid) &&
+                time.now < key.verifyUntil &&
+                p.expiresAt <= key.verifyUntil &&
                 time.now < p.expiresAt &&
                 p.nodeId === this.#config.nodeId) {
                 return { ok: true, policy: p };
@@ -610,7 +611,7 @@ export class BotNodeHandshakeSession {
             },
         }, this.#controller.nodeKeyPair.privateKey);
         this.#expectedAppChallenge = appChallenge;
-        this.#verifiedLease = lease;
+        this.#verifiedLease = offer.lease;
         this.#offerBinding = offer.binding;
         this.#offeredCaps = [...offer.caps];
         this.#stage = "hello";
@@ -640,7 +641,8 @@ export class BotNodeHandshakeSession {
             return rejectStep("auth/invalid");
         }
         const challenge = this.#expectedAppChallenge;
-        const lease = this.#verifiedLease;
+        const signedLease = this.#verifiedLease;
+        const lease = signedLease.payload;
         const binding = this.#offerBinding;
         const time = this.#controller.getEffectiveTime();
         const policyRes = this.#controller.loadFreshPolicy(time);
@@ -758,6 +760,7 @@ export class BotNodeHandshakeSession {
             authEpoch: lease.authEpoch,
             leaseExpiresAt: lease.expiresAt,
             loginAbsoluteExpiresAt: lease.loginAbsoluteExpiresAt,
+            getSignedLease: () => signedLease,
             scope,
             context,
         };

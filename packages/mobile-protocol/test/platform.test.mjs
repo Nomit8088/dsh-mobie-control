@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createPrivateKey, createPublicKey, sign, verify, createHash } from 'node:crypto';
 import * as p from '../src/index.ts';
+import { trustKey, trustKeyset } from './trust-fixtures.mjs';
 
 test('App version reports accept only installed-build values and safe integer build codes', () => {
   const build = { versionName: '2.1.0-beta.2', versionCode: 123 };
@@ -76,9 +77,8 @@ const context = { schemaVersion: 1, version: 2, capability: 'account/context/v2'
 // Public RFC 8032 test-only seed. This is never a production signing identity.
 const privateKey = createPrivateKey({ key: Buffer.from('302e020100300506032b6570042204209d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60', 'hex'), format: 'der', type: 'pkcs8' });
 const publicKey = Buffer.from('d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a', 'hex');
-const purposes = ['business-lease', 'host-policy', 'login-revocation', 'keyset', 'app-proof', 'host-proof'];
-const key = { kid: 'test-k1', algorithm: 'Ed25519', publicKey: publicKey.toString('base64url'), purposes, notBefore: issuedAt - 1, expiresAt: issuedAt + 604_800_000 };
-const keyset = { schemaVersion: 1, issuer: 'platform-test', version: 1, issuedAt, expiresAt: issuedAt + 604_800_000, keys: [key] };
+const key = trustKey(publicKey.toString('base64url'), { notBefore: issuedAt - 1 });
+const keyset = trustKeyset('platform-test', [key], { issuedAt });
 const verifyRaw = (raw, bytes, signature) => verify(null, bytes,
   createPublicKey({ key: Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), raw]), type: 'spki', format: 'der' }), signature);
 const envelope = (purpose, payload, audience = { kind: 'host', hostId: subject.hostId }) => ({ schemaVersion: 1, purpose, issuer: 'platform-test', audience, kid: key.kid, payload });
@@ -98,7 +98,7 @@ if (process.argv.includes('--vectors')) {
   test('all core strict contracts parse, copy data, and reject extensions/unsafe structures', () => {
     for (const [parser, fixture] of [[p.parsePrincipal, principal], [p.parseBusinessLease, lease], [p.parseLoginRevocation, revocation],
       [p.parseHostPolicySnapshot, policy], [p.parseControlOperation, control], [p.parseBusinessOperation, business],
-      [p.parseSessionAccess, acl], [p.parseAccountContextV2, context], [p.parsePlatformChallenge, challenge], [p.parsePlatformKeyset, keyset],
+      [p.parseSessionAccess, acl], [p.parseAccountContextV2, context], [p.parsePlatformChallenge, challenge], [p.parseTrustKeyset, keyset],
       [p.parsePlatformSigned, signedLease]]) {
       assert.deepEqual(parser(fixture), fixture); assert.notEqual(parser(fixture), fixture);
       assert.equal(parser({ ...fixture, surprise: true }), null);
@@ -161,8 +161,8 @@ if (process.argv.includes('--vectors')) {
     assert.throws(() => p.platformSigningBytes({ ...signedLease, unsignedExtension: true }));
   });
   test('real Ed25519 vector, purpose/audience/issuer/kid and key purpose boundaries', () => {
-    assert.equal(PLATFORM_TEST_VECTOR.signingBytesSha256, '845bfcc3864b84b768e71fcf4fdaf009886d375c66216c0365b370823683de32');
-    assert.equal(signedLease.signature, 'asDrXCgFUtEHq5jK8QdRdEwcYK30b1MsgZMRGpRCmMQzoGm00KcU_a1ctie4V10xn-6cPjmwigxEeAzbybePCg');
+    assert.equal(PLATFORM_TEST_VECTOR.signingBytesSha256, '6f5ef113198f3d69dbf5802893c9577acd562cdc41dfff3bd4bceac555522e07');
+    assert.equal(signedLease.signature, 'eWBuRPX8NomXQ9YOrf5xItHJp2GDei4axruw3VLtpRtyqi1aUX_H69iLd0vJJZ2jrt_9DNKEVS81tNsWlcopAw');
     assert.equal(verifyRaw(publicKey, bytes, Buffer.from(signedLease.signature, 'base64url')), true);
     assert.equal(p.verifyPlatformSigned(signedLease, verifyContext).ok, true);
     for (const [patch, error] of [[{ purpose: 'host-policy' }, 'auth/purpose'], [{ issuer: 'other' }, 'auth/issuer'],
@@ -173,29 +173,12 @@ if (process.argv.includes('--vectors')) {
     assert.equal(p.verifyPlatformSigned(signedLease, { ...verifyContext, keyset: { ...keyset, keys: [{ ...key, purposes: ['host-proof'] }] } }).error, 'auth/purpose');
     assert.equal(p.verifyPlatformSigned({ ...signedLease, signature: 'A'.repeat(86) }, verifyContext).error, 'auth/invalid');
     assert.equal(p.parsePlatformSigned({ ...signedLease, signature: signedLease.signature + '=' }), null);
-    assert.equal(p.parsePlatformKeyset({ ...keyset, keys: [{ ...key, publicKey: key.publicKey.slice(0, -1) + 'B' }] }), null);
+    assert.equal(p.parseTrustKeyset({ ...keyset, keys: [{ ...key, publicKey: key.publicKey.slice(0, -1) + 'B' }] }), null);
   });
-  test('keyset rotation requires old trusted signature, strictly increasing revision and permanent kid identity', () => {
-    const state = p.bootstrapPlatformTrust(keyset);
-    const rotationContext = { issuer: 'platform-test', audience: { kind: 'platform', platformId: 'platform-test' }, time, verify: verifyRaw };
-    const rotate = (next, trust = state, now = time.now) => p.rotatePlatformKeyset(trust, signed(envelope('keyset', next, rotationContext.audience)), { ...rotationContext, time: { ...time, now } });
-    const k2 = { ...key, kid: 'test-k2', notBefore: issuedAt + 86_400_000, expiresAt: issuedAt + 172_800_000 };
-    const next = { ...keyset, version: 2, keys: [...keyset.keys, k2] };
-    assert.equal(rotate(next).ok, true);
-    assert.equal(rotate(keyset).error, 'trust/rollback');
-    assert.equal(rotate({ ...next, keys: [{ ...key, publicKey: Buffer.alloc(32, 1).toString('base64url') }] }).error, 'trust/key-conflict');
-    assert.equal(rotate({ ...next, keys: [{ ...key, purposes: ['business-lease'] }] }).error, 'trust/key-conflict');
-    assert.equal(rotate({ ...next, keys: [key, { ...k2, notBefore: issuedAt }] }).error, 'trust/key-conflict');
-    assert.equal(rotate({ ...next, keys: [{ ...key, expiresAt: key.expiresAt - 1 }, k2] }).error, 'trust/key-conflict');
-    const trusted2 = rotate(next).value;
-    assert.equal(rotate({ ...next, version: 3, keys: [key] }, trusted2).error, 'trust/key-conflict');
-    const retiredAt = k2.expiresAt + 300_000;
-    const trusted3 = rotate({ ...next, version: 3, keys: [key] }, trusted2, retiredAt).value;
-    assert.ok(trusted3);
-    assert.equal(rotate({ ...next, version: 4, keys: [key, { ...k2, publicKey: Buffer.alloc(32, 2).toString('base64url') }] }, trusted3, retiredAt).error, 'trust/key-conflict');
-    assert.equal(p.canActivatePlatformKey(issuedAt, k2.notBefore, { ...time, now: k2.notBefore }), true);
-    assert.equal(p.canActivatePlatformKey(issuedAt, k2.notBefore - 1, { ...time, now: k2.notBefore }), false);
-    assert.equal(p.canRetirePlatformKey(k2.expiresAt, { ...time, now: retiredAt - 1 }), false);
+  test('platform envelopes no longer carry keysets; keyset trust is root-signed (see trust.test.mjs)', () => {
+    assert.equal(p.parsePlatformSigned({ ...envelope('keyset', keyset, { kind: 'platform', platformId: 'platform-test' }), signature: 'A'.repeat(86) }), null);
+    assert.equal(p.verifyPlatformSigned(signedLease, { ...verifyContext, keyset: { ...keyset, revokedKeys: [key.kid] } }).error, 'auth/key-revoked');
+    assert.equal(p.verifyPlatformSigned(signedLease, { ...verifyContext, time: { ...time, now: keyset.expiresAt, lastTrustedNow: keyset.expiresAt } }).error, 'trust/stale');
   });
   test('identity proofs use the bound raw key independently of platform authority keys', () => {
     const proofEnvelope = signed({ schemaVersion: 1, purpose: 'app-proof', issuer: subject.deviceId,
@@ -215,7 +198,9 @@ if (process.argv.includes('--vectors')) {
     assert.equal(p.checkPlatformWindow(time.now + 5001, time.now + 6000, time).error, 'auth/expired');
     assert.equal(p.checkPlatformWindow(time.now + 5000, time.now + 6000, time).ok, true);
     assert.equal(p.platformLeaseExpiresAt(issuedAt, issuedAt + 1000), issuedAt + 1000);
-    assert.equal(p.parseBusinessLease({ ...lease, expiresAt: lease.expiresAt - 1 }), null);
+    assert.ok(p.parseBusinessLease({ ...lease, expiresAt: lease.expiresAt - 1 }), 'issuer may shorten a lease');
+    assert.equal(p.parseBusinessLease({ ...lease, expiresAt: lease.expiresAt + 1 }), null);
+    assert.equal(p.parseBusinessLease({ ...lease, expiresAt: lease.loginAbsoluteExpiresAt + 1, issuedAt: lease.loginAbsoluteExpiresAt - 1000 }), null);
     assert.throws(() => p.platformLeaseExpiresAt(Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER));
     assert.equal(p.verifyPlatformSigned(signedLease, { ...verifyContext, time: { ...time, now: lease.expiresAt } }).error, 'auth/expired');
   });

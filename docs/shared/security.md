@@ -6,6 +6,8 @@
 
 控制面与浏览器管理使用同一公网 HTTPS origin。App 使用系统 CA 和主机名校验，Gateway 平台上游只听 loopback，TLS 由同机反代处理。一次性手机入网凭据仅发给已批准登记，Gateway 向 Cloud 核对标签、节点和主机名；停用立即使业务授权失效，并持久追踪节点删除。App 的控制面和 APK 下载都校验 Gateway 的系统 CA 和主机名；Bridge 业务连接独立核对 SPKI。见[部署](../../deploy/README.md)和[平台协议](platform.md)。
 
+平台签名分 root 与 leaf 两层。root 钥由运维保管在数据目录和常规备份之外，只签 keyset 文档与 root 轮换声明；业务对象全部由 Gateway 自动轮换的 `dsh`、`bot` 两域 leaf 钥签名，leaf 私钥以 root 派生密钥加密落库。消费者首次接触在配置的 origin 上为配置的 `platformId` 固定 genesis root（与此前相同的同源 HTTPS 首次信任），之后只接受该 root 链签名的更高版本文档。紧急撤销显式写入 `revokedKeys` 并被消费者永久记住；只有 root 签名改写既有 kid 或 root 链分叉才使 Bridge 停止授权。root 泄露时只能更换 `platformId` 并重新配对；管理台会话被盗最多只能触发紧急撤销（需再次输入管理员密码），无法导出或注入密钥。[平台协议](platform.md#签名信任与密钥轮换) · [运维](../gateway/operations.md#签名信任运维)
+
 Bridge 在接受连接、执行业务和发布异步内容时复核持钥身份、租约、登录、策略、连接及会话资格。模式变更由 Bridge 持久提交后确认。共享写入要求当前 owner，其短回执绑定原操作、会话、目标名单和 ACL 修订。管理员通过有限、匿名化清单发起首次分配，会话正文仍须具备业务授权。收件人失权会退役在途结果和订阅；未知按原操作核实。生产固定 owner 需要实际宿主 provider 与物理域，生产共享与模式转换需要完整协调。
 
 实例上报的接入资源按 `hostId`、`resourceId` 和账号独立授权，接入方用原操作回执确认。NAS 共享目录有独立资源 ID，账号授权和实例可读路径必须同时满足。Bridge 使用签名租约和当前实例重新核对准入，列目录及读取前后都复核 Gateway 授权；本机文件访问限定为已配置的只读共享根和普通文件。Gateway 不接收挂载路径、NAS 凭据或文件字节。[网关运维](../gateway/operations.md#nas-共享目录)

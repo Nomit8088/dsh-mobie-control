@@ -21,6 +21,8 @@ export declare const CONSOLE_ROUTES: {
     readonly changeProfile: "/me/profile";
     readonly changePassword: "/me/password";
     readonly createAccount: "/admin/users/create";
+    readonly trust: "/console/trust";
+    readonly trustAction: "/admin/trust";
     readonly account: (accountId: string, action: "reinvite" | "reset") => string;
 };
 export type ConsoleContext = {
@@ -44,6 +46,7 @@ declare const icons: {
     readonly search: "<circle cx=\"10.5\" cy=\"10.5\" r=\"5.5\"/><path d=\"m15 15 4 4\"/>";
     readonly bell: "<path d=\"M18 8a6 6 0 1 0-12 0c0 7-3 9-3 9h18s-3-2-3-9\"/><path d=\"M13.73 21a2 2 0 0 1-3.46 0\"/>";
     readonly menu: "<path d=\"M4 7h16M4 12h16M4 17h16\"/>";
+    readonly key: "<circle cx=\"8\" cy=\"15\" r=\"4\"/><path d=\"m10.8 12.2 8.7-8.7M16 7l2.5 2.5M14 9l2 2\"/>";
     readonly copy: "<rect x=\"9\" y=\"9\" width=\"11\" height=\"11\" rx=\"2\"/><path d=\"M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1\"/>";
 };
 export declare function icon(name: keyof typeof icons): string;

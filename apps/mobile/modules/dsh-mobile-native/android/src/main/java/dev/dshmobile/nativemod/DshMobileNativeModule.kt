@@ -351,8 +351,8 @@ class DshMobileNativeModule : Module() {
     }.runOnQueue(Queues.MAIN)
 
     AsyncFunction("getSystemBarInsets") {
-      val activity = appContext.currentActivity ?: return@AsyncFunction insetMap(0, 0, 0, 0)
-      val decor = activity.window?.decorView ?: return@AsyncFunction insetMap(0, 0, 0, 0)
+      val activity = appContext.currentActivity ?: return@AsyncFunction insetMap(0.0, 0.0, 0.0, 0.0)
+      val decor = activity.window?.decorView ?: return@AsyncFunction insetMap(0.0, 0.0, 0.0, 0.0)
       val bars = ViewCompat.getRootWindowInsets(decor)?.getInsets(
         WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout(),
       )

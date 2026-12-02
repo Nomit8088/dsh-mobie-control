@@ -75,6 +75,21 @@ Release APK 继续使用 [build-android.sh](../../tools/android-env/build-androi
 
 `/Volumes/EXT-1TB/ai` 下有本机 AI 服务环境：Python 3.12.16/uv 0.13.9（`openwebui/venv/`）和约 22 GB 的 Ollama 模型（`qwen3:8b`、`qwen3:14b`、`huihui_ai/qwen3-abliterated:14b`）。这些不是仓库构建依赖；模型文件不要复制进项目目录。
 
+## 本机外置盘 Bot 运行时容器（联调/验收用）
+
+2026-12-01 已在本机 Colima（虚拟磁盘位于 `TOOLCHAIN_ROOT/runtime/lima/`）部署 `@dsh-mobile/bot-runtime` 本地验收节点，编排与配置位于 `/Volumes/EXT-1TB/docker/bot-runtime/`：
+
+| 位置 / 对象 | 用途与说明 |
+| --- | --- |
+| 镜像 `cetus-bot-runtime:local` | 基于 [deploy/bot-runtime/Dockerfile](../../deploy/bot-runtime/Dockerfile) 构建的 `arm64` 镜像（非 root `10001:10001`、Playwright Chromium Headless Shell rev 1255） |
+| `/Volumes/EXT-1TB/docker/bot-runtime/docker-compose.yml` | 单写者容器编排（`read_only: true`、`cap_drop: [ALL]`、`no-new-privileges:true`），宿主机仅回环绑定 `127.0.0.1:8788` |
+| `/Volumes/EXT-1TB/docker/bot-runtime/config/` | `bots.json`（对接 `https://www.timonstack.cloud`，含静态 `assistant` 与个人 Bot 模板 `personal-template`，`publicEndpoint` 预置 `wss://bot.timonstack.cloud/bot/v1`）与测试节点密钥 `node-ed25519.pem`（`noowners` VirtioFS 下 `0644` 供容器只读读取） |
+| `/Volumes/EXT-1TB/docker/bot-runtime/bot.env` | 模型供应商密钥占位符（当前留空；填入本地测试 Key 或启用本机 Ollama 后重启即可生效） |
+| Docker 命名卷 `cetus_bot_runtime_data` | Colima Linux VM 内部 `ext4` 卷（物理存储仍在 `/Volumes/EXT-1TB`），保障 `ledger.sqlite` / `mastra.sqlite` 的 WAL 与 `10001:10001` 权限 |
+| `/Volumes/EXT-1TB/docker/bot-runtime/backup.sh` | 调用容器内 `deploy/bot-runtime/backup-sqlite.mjs` 生成一致性双库快照并导出至 `backups/` |
+
+该部署仅用于本机开发联调与验收，不作为 7×24 生产环境（遵循下方安全边界）。真机通过公网 `/bot/v1` 接入前，需为独立子域名配置公网 DNS、公网 TLS 反代与回源隧道（如指向 `tx_server` Caddy 的反向转发）。
+
 ## 仓库外参考源码（只读）
 
 - Mastra 参考仓：`/Volumes/EXT-1TB/agentPrograms/mastra`（浅克隆 + 稀疏检出 `packages/core`、`packages/memory`、`packages/mcp`、`stores/libsql`）。

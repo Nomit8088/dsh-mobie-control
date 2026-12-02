@@ -342,7 +342,7 @@ export interface BotEngine {
    - 公网反代（Caddy / Let's Encrypt）每 60 天自动轮换叶证书及私钥，且 `bot-runtime` 运行在反代后方并不持有反代 TLS 私钥，硬 pin 叶 SPKI 会导致周期性自动断连；
    - `public-wss` 通过**两层叠加防御**保证防劫持与防冒充：① 传输层采用 Android 原生系统 CA + SNI/主机名校验 + 禁止 3xx 重定向；② 应用层完成基于 Gateway 签名 `BotBinding.nodePublicKey` 的 **Ed25519 双向握手**。即便发生 DNS 劫持或异常 CA 签发假证书，攻击者没有节点私钥也无法伪造 `node-proof`。
 4. **节点侧信任锚与 `BotLease` 校验**：
-   - `bot-runtime` 启动时从预配置的唯一 `platformOrigin` 经 `GET /api/v1/trust/keys` 与 `POST /api/v1/trust/time` 引导并持久保存 Gateway `PlatformTrustState` 与可信时间高水位（与 Bridge 完全同构）；
+   - `bot-runtime` 启动时从预配置的唯一 `platformOrigin` 经 `GET /api/v1/trust/keys` 与 `POST /api/v1/trust/time` 引导并持久保存 Gateway 统一信任状态（root 签名 keyset，schema 15 起 Bot 对象由 `bot` 域 leaf 钥签名，见[平台协议](../shared/platform.md#签名信任与密钥轮换)）与可信时间高水位（与 Bridge 完全同构）；
    - `BotLease` 使用独立 `purpose: "bot-lease"`、`audience: { kind: "bot-node", nodeId }`，内含 `botId, accountId, loginSessionId, registrationId, deviceId, deviceKeyFingerprint, authEpoch: { account, node, registration, botGrant }, policyRevision, issuedAt, expiresAt, loginAbsoluteExpiresAt`。节点本地离线验签并对照最新策略快照，无需按请求回查 Gateway。
 
 ### 6.2 `/bot/v1` 双向认证握手与通道绑定
@@ -537,7 +537,7 @@ M4 全部 6 项核心交付（Android 原生 `PublicWssTransport` 与 `bpe_`/`bp
 
 - 新增 `platform_bot_personal_accounts`（账号 → 节点、模板、名额、是否允许创建、修订号）、`platform_bot_personal_nodes`（节点对个人模板能力的最近声明与节点代次）、`platform_bot_personal_items`（归属、名称、头像、生命周期、当前操作 ID、策略修订）与 `platform_bot_personal_operations`（创建/更新/删除操作、幂等摘要、节点 ACK 摘要、状态）。
 - App 接口：`GET /api/v1/app/bots/personal` 返回创建资格与当前账号个人 Bot 列表；`POST /api/v1/app/bots/personal/operations` 接受 `create | update | delete`，创建返回 `preparing`，更新/删除带 `expectedRevision`。两类请求均使用 `app-register` 设备证明并把 `registrationId` 绑定进 challenge，只有已批准手机可操作。
-- 节点接口：`POST /api/v1/bot-nodes/personal/sync` 由节点用既有 `bot-node-control` 证明上报模板 ID 与 ACK，Gateway 返回带类型的签名命令。命令使用 Bot keyset 的 `bot-policy` 用途密钥做分离签名（签名域 `dshmobile-bot-personal-command/v1`），有效期不超过 120 秒；重试可重新签发同一语义操作，不以签名时间判断幂等。
+- 节点接口：`POST /api/v1/bot-nodes/personal/sync` 由节点用既有 `bot-node-control` 证明上报模板 ID 与 ACK，Gateway 返回带类型的签名命令。命令使用统一 keyset 中 `bot` 域 leaf 钥的 `bot-personal-command` 用途做分离签名（签名域 `dshmobile-bot-personal-command/v1`），有效期不超过 120 秒；重试可重新签发同一语义操作，不以签名时间判断幂等。
 - 状态机：`preparing`（定义已创建）→ 节点 ACK `applied` 且写入脱敏目录 → 建立所有者 `BotGrant` 并排队策略 → 节点应用策略并 ACK → `ready`。节点定义写入失败、模板不可用或修订冲突进入 `failed`；管理员停用进入 `disabled`；用户删除先 `deleting`，节点确认删除后进入 `deleted` 并保留操作记录供对账。
 - 幂等：同一 `operationId` 与相同参数重放返回原 Bot；参数不同返回 `operation/conflict`；创建中的 Bot 占用名额。节点 ACK 使用规范化摘要，重复 ACK 幂等，旧操作不能覆盖新修订。
 - 管理台：账号详情新增「个人 Bot」区，显示已占用/名额与状态，可配置默认节点、模板、名额与自建开关，可停用单只 Bot；关系画布的「可关联」目录过滤个人 Bot，避免把私有 Bot 当作运营分发对象。
@@ -565,3 +565,42 @@ M4 全部 6 项核心交付（Android 原生 `PublicWssTransport` 与 `bpe_`/`bp
 - `pnpm test:gateway` 覆盖个人 Bot 资格、幂等创建、节点签名命令验签、ACK、目录与租约、所有者隔离、名额、停用与自建关闭。
 - `pnpm --filter @dsh-mobile/bot-runtime test` 覆盖个人定义崩溃恢复与删除、设置 CAS、账号预算、所有者专用连接与真实 Gateway 回环 E2E；本机缺少 Chromium Headless Shell 时浏览器相关 M2 用例按环境跳过/失败记录，与个人 Bot 无关。
 - 待真机验收：Android 创建页视觉与键盘返回、节点离线/超时后的创建恢复、真机切换账号后旧 scope 不复用，以及管理员停用后节点在途回合中止。
+
+## 11. 连接应用
+
+Android App 已接入原生「连接应用」目录。Bots 首页左下角的连接器按钮直接打开目录。也可从账号管理、就绪的个人 Bot 设置或已授权的托管 Bot 详情进入。页面复用 Cetus 的管理页、列表和深浅色主题，顶部提供关闭与「已连接」，分类和列表居中滚动，搜索固定在底部。当前目录展示计划支持的应用，连接操作和查询能力待接线，「已连接」显示服务不可用。页面从当前登录会话读取账号身份，换号或登出时关闭。[页面源码](../../apps/mobile/src/screens/AppConnectionsScreen.tsx) · [App 使用](../app/usage.md#连接应用)
+
+### 11.1 授权后的页面行为
+
+授权服务接入后，目录展示当前账号的连接状态与数量。账号管理入口展示通用目录。Bot 设置入口携带当前 Bot 上下文，在管理已有连接时定位到它的授权。已连接视图只显示当前账号的连接，待完成、需重新授权或暂不可用时显示对应状态。公开来源如 Hacker News 无需账号授权，不计入连接数。
+
+1. 点「连接」后展示应用及请求的只读能力。用户在系统浏览器完成 OAuth 或安装，也可按连接器要求扫码或在专用表单录入凭据。回到 App 后以 Gateway 确认的状态为准。
+2. 连接成功后进入管理页。用户可从自己的 Bot 中选择一只，再勾选它可访问的仓库、会话或频道。连接本身只归当前账号。连接后默认没有任何 Bot 授权，授权选择初始为空。
+3. 「移除此 Bot 的访问」只撤销它的授权。「断开应用」清除当前账号下该连接的所有 Bot 授权。账号切换立即清空搜索、表单和连接详情，刷新目标账号的列表。
+4. 用户也可在聊天里说「帮我连接 GitHub」。模型只能提议连接。App 验证会话和来源后显示结构化连接卡片，用户点击后走同一页面。完成授权后可继续原查询。管理员和模型都不能替用户授权。
+
+### 11.2 Gateway 所有权与执行边界
+
+| 记录 | 归属与用途 |
+| --- | --- |
+| `ConnectorDefinition` | 平台维护的目录和可用动作，只包含介绍、配置方式和供应商适配器标识。所有账号可以看到启用的应用目录。 |
+| `Connection` | 按 `platformId + accountId + connectionId` 隔离，记录 `connectorId`、外部身份、状态、授权范围、修订和执行端的加密凭据引用。同一供应商或同一外部身份在不同 Cetus 账号下独立授权。 |
+| `BotConnectionGrant` | 绑定同一平台账号下的连接与 `(nodeId, botId)`，保存允许的动作、资源范围和授权代次。共享 Bot 的每个使用者只获得自己的连接授权。 |
+| `ConnectionAttempt` | 绑定发起账号、登录、设备、连接器和可选的目标 Bot，使用短期一次性 `state`，供应商支持时启用 PKCE。回调校验并消费 `state` 后兑换授权码，App 用原请求 ID 查询结果。 |
+
+App 通过带设备证明的 Gateway 管理接口读取目录、发起连接、修改授权或断开。Gateway 从会话确定账号，所有连接和授权读写都按 `platformId + accountId` 过滤。连接列表、计数、资源缓存、请求轮询和浏览器回跳按同一账号边界校验。外部授权回调先确认原尝试尚有效，再写入原账号。新账号打开旧账号的连接或请求 ID 时返回无此记录。账号切换或登出后丢弃上一代请求的迟到结果。 [现有 App 鉴权入口](../../packages/gateway/src/platform-api.ts)
+
+Bot Runtime 从已认证回合获取 `BotActorScope`。Gateway 校验节点签名和当前 `BotLease`，再求取供应商权限、用户连接授权和当前 Bot 资源授权的交集。连接器执行端在派发前和释放结果前核对权限代次。凭据只由执行端读取。模型只能传检索条件，账号、节点、Bot、连接、资源和权限从服务端上下文解析。撤销时立即关闭新派发，丢弃旧代次的在途结果。聊天内容按需取最少摘录，连接器输出是外部数据。后续实现用可选协议能力协商连接卡片和工具状态。 [现有工具装配](../../packages/bot-runtime/src/engine/mastra-engine.ts) · [现有会话协议](../../packages/mobile-protocol/src/bot.ts)
+
+### 11.3 首批目录与验收
+
+| 应用 | 计划连接方式和范围 |
+| --- | --- |
+| Gmail、Google Drive、Google Calendar | 分别申请用途对应的 Google OAuth 权限。Drive 优先以用户选定文件为访问资源。 |
+| GitHub | GitHub App 安装到选定仓库，运行前复核用户、安装和仓库权限。 |
+| Telegram | 可评估用户自己的 Automata 连接，逐会话授权。接入真实内容前确认同步、保留和平台同意约束。 |
+| Discord | 安装到用户选择的服务器，再按频道授权；执行端校验消息历史权限。 |
+| X | 支持时由用户连接自己的账号或数据服务凭据。TwitterAPI.io 与 SocialData 是待选适配器，实际开通由用户主动触发。 |
+| Reddit、Hacker News | 公开索引或公开 API 可作为直接查询来源。将来需要用户授权的数据再单独开放连接入口。 |
+
+实现顺序为目录及空状态、账号级连接和逐 Bot 授权闭环、单一供应商的真实联调，再逐个平台增加。验收至少覆盖两个账号共享同一托管 Bot、同一账号的两只 Bot 选择不同资源、切换账号期间回调返回、单 Bot 撤权、断开连接后的所有授权撤销，以及旧 App 的兼容降级。

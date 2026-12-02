@@ -9,6 +9,8 @@ import { PlatformControl } from './platform-control.ts';
 import type { PlatformControlTestCapability } from './platform-control-test-capability.ts';
 import { PlatformSigning } from './platform-signing.ts';
 import { PlatformStore, type PlatformStoreOptions } from './platform-store.ts';
+/** Planner cadence; each run is idempotent and cheap. */
+export declare const TRUST_PLANNER_INTERVAL_MS: number;
 export declare function platformServices(store: PlatformStore, fixture?: PlatformControlTestCapability, signing?: PlatformSigning): {
     control: PlatformControl;
     auth: PlatformAuth;
@@ -52,6 +54,8 @@ export declare function startPlatform(options: PlatformStoreOptions & {
     timeouts?: PlatformTimeoutOptions;
     pushProvider?: PushProvider | readonly PushProvider[] | null;
     webhookPush?: PlatformWebhookOptions;
+    /** Tests only: override the planner cadence (0 disables the timer). */
+    trustPlannerIntervalMs?: number;
 }): Promise<{
     port: number;
     distributionPort?: number;

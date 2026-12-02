@@ -14,6 +14,7 @@ import { AuthorityStore } from "../../../packages/dsh-mobile-bridge/src/platform
 import { PlatformHandshakeSession } from "../../../packages/dsh-mobile-bridge/src/platform-handshake.ts";
 import { PlatformTrustStore } from "../../../packages/dsh-mobile-bridge/src/platform-trust.ts";
 import { sha256Hex, verifyEd25519 } from "../../../packages/dsh-mobile-bridge/src/platform-http.ts";
+import { trustBundleFor } from "../../../packages/dsh-mobile-bridge/test/trust-fixture.mjs";
 
 const ORIGIN = "https://gateway.fixture.example.com";
 const SOCKET_URL = "wss://gateway.fixture.ts.net/mobile/v3";
@@ -32,18 +33,9 @@ function signEnvelope(unsigned, privateKey) {
   return { ...unsigned, signature: sign(null, platformSigningBytes(unsigned), privateKey).toString("base64url") };
 }
 function trustStore(dir, platform) {
-  const now = Date.now();
-  const keysetPayload = {
-    schemaVersion: 1, issuer: PLATFORM, version: 1, issuedAt: now - 1000, expiresAt: now + 6 * DAY,
-    keys: [{ kid: platform.fingerprint, algorithm: "Ed25519", publicKey: platform.b64,
-      purposes: ["keyset", "business-lease", "host-policy", "login-revocation", "platform-time"],
-      notBefore: now - 1000, expiresAt: now + 6 * DAY }],
-  };
-  const envelope = signEnvelope({ schemaVersion: 1, purpose: "keyset", issuer: PLATFORM,
-    audience: { kind: "platform", platformId: PLATFORM }, kid: platform.fingerprint, payload: keysetPayload }, platform.pair.privateKey);
   const store = new PlatformTrustStore({ filePath: join(dir, "trust.json"), origin: ORIGIN, platformId: PLATFORM });
   store.load();
-  assert.equal(store.bootstrap(envelope).ok, true);
+  assert.equal(store.bootstrap(trustBundleFor(PLATFORM, platform.b64), verifyEd25519).ok, true);
   return store;
 }
 
@@ -131,6 +123,7 @@ function fakeAccount(f, options = {}) {
       return generation;
     },
     getTrust: () => ({ keyset: f.trust.keyset }),
+    getEffectiveKeyset: () => f.trust.keyset,
     sampleTrustedTime: () => ({ now: f.now, lastTrustedNow: f.now - 1000, trusted }),
     ensureBusinessTime: async () => ({ ok: true, value: "reused" }),
     recordConnectionDiagnostic: () => {},

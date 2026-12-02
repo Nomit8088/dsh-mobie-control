@@ -1,7 +1,7 @@
 import { randomBytes, sign as cryptoSign } from "node:crypto";
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
-import { BOT_CONTROL_MAX_WAIT_MS, BOT_NODE_IDENTITY_HEADER, BOT_NODE_POLL_HEADER, BOT_NODE_PROOF_HEADER, BOT_PERSONAL_SYNC_BATCH, BotError, PLATFORM_BOT_NODE_CHALLENGES_PATH, PLATFORM_BOT_NODE_CONTROL_ACKS_PATH, PLATFORM_BOT_NODE_CONTROL_PATH, PLATFORM_BOT_NODE_PERSONAL_SYNC_PATH, PLATFORM_BOT_NODE_PUSH_EVENTS_PATH, PLATFORM_BOT_NODE_REGISTER_PATH, PLATFORM_BOT_NODE_REPORT_PATH, PLATFORM_BOT_TRUST_KEYS_PATH, PLATFORM_TIME_PATH, advancePlatformTime, b64urlDecode, b64urlEncode, bootstrapBotTrust, botCanonicalJson, botNodeControlAckDigestBytes, botNodeHttpProofSigningBytes, botPersonalCommandSigningBytes, checkPlatformWindow, parseBotKeyset, parseBotNodeControlAckRequest, parseBotNodeControlPollResponse, parseBotNodeHttpChallenge, parseBotNodeRegisterResponse, parseBotNodeReportResponse, parseBotPersonalNodeSyncResponse, parseBotPushEventResponse, parseBotSigned, parsePlatformKeyset, parsePlatformSigned, platformCanonicalJson, rotateBotKeyset, verifyBotSigned, verifyPlatformTimeResponse, } from "@dsh-mobile/protocol";
+import { BOT_CONTROL_MAX_WAIT_MS, BOT_NODE_IDENTITY_HEADER, BOT_NODE_POLL_HEADER, BOT_NODE_PROOF_HEADER, BOT_PERSONAL_SYNC_BATCH, BotError, PLATFORM_BOT_NODE_CHALLENGES_PATH, PLATFORM_BOT_NODE_CONNECTIONS_PATH, PLATFORM_BOT_NODE_CONTROL_ACKS_PATH, PLATFORM_BOT_NODE_CONTROL_PATH, PLATFORM_BOT_NODE_PERSONAL_SYNC_PATH, PLATFORM_BOT_NODE_PUSH_EVENTS_PATH, PLATFORM_BOT_NODE_REGISTER_PATH, PLATFORM_BOT_NODE_REPORT_PATH, PLATFORM_TIME_PATH, advancePlatformTime, b64urlDecode, b64urlEncode, botCanonicalJson, botNodeControlAckDigestBytes, botNodeHttpProofSigningBytes, botPersonalCommandSigningBytes, checkPlatformWindow, parseBotConnectionSearchResponse, parseBotNodeControlAckRequest, parseBotNodeControlPollResponse, parseBotNodeHttpChallenge, parseBotNodeRegisterResponse, parseBotNodeReportResponse, parseBotPersonalNodeSyncResponse, parseBotPushEventResponse, parseBotSigned, parsePlatformSigned, platformCanonicalJson, verifyBotSigned, verifyPlatformTimeResponse, PLATFORM_TRUST_KEYS_PATH, applyTrustBundle, bootstrapTrust, trustEffectiveKeyset, verifyBotPersonalCommand, } from "@dsh-mobile/protocol";
 import { nodeSha256Hex, nodeVerifyEd25519, } from "./admission.js";
 import { getPersonalBotTemplate, projectBotCatalog } from "./config.js";
 const MAX_RESPONSE_BYTES = 1024 * 1024;
@@ -31,8 +31,8 @@ function encodeHeaderJson(value) {
 }
 /**
  * Gateway control-plane synchronizer for a standalone `bot-runtime` node:
- * - Bootstraps & rotates `BotKeyset` (`GET /api/v1/trust/bot-keys`) and main
- *   `PlatformKeyset` (`GET /api/v1/trust/keys`) for signed time (`POST /api/v1/trust/time`).
+ * - Follows the unified root-signed trust bundle (`GET /api/v1/trust/keys`) and signed time
+ *   (`POST /api/v1/trust/time`).
  * - Registers node identity (`POST /api/v1/bot-nodes/register`) and reports
  *   strictly sanitized Bot catalog (`POST /api/v1/bot-nodes/report`).
  * - Runs persistent long-poll (`GET /api/v1/bot-nodes/control`) and idempotent
@@ -209,103 +209,22 @@ export class BotPlatformSync {
         });
     }
     /**
-     * Synchronizes both the main `PlatformKeyset` (for `/api/v1/trust/time`) and
-     * the independent `BotKeyset` (`GET /api/v1/trust/bot-keys`).
+     * Synchronizes the unified root-signed trust bundle (`GET /api/v1/trust/keys`): DSH leaf keys sign
+     * platform time, Bot leaf keys sign Bot leases, policies, revocations and personal commands.
+     * No trusted clock is needed, so a node that was offline past its document expiry recovers.
      */
     async syncKeysets(signal) {
-        // 1. Main PlatformKeyset for signed time verification
-        const mainRes = await this.requestJson({
-            method: "GET",
-            path: "/api/v1/trust/keys",
-            signal,
-        });
-        const mainEnvelope = mainRes.body && typeof mainRes.body === "object" && "keyset" in mainRes.body
-            ? mainRes.body.keyset
-            : mainRes.body;
-        const mainSigned = parsePlatformSigned(mainEnvelope);
-        if (!mainSigned || mainSigned.purpose !== "keyset" || mainSigned.issuer !== this.#config.platformId) {
-            throw new BotError("authority/unavailable", "invalid PlatformKeyset envelope");
+        const res = await this.requestJson({ method: "GET", path: PLATFORM_TRUST_KEYS_PATH, signal });
+        const current = this.#ledger.getTrustState();
+        const applied = current === null
+            ? bootstrapTrust(res.body, { issuer: this.#config.platformId, verify: nodeVerifyEd25519 })
+            : applyTrustBundle(current, res.body, { verify: nodeVerifyEd25519 });
+        if (!applied.ok) {
+            throw new BotError(applied.error === "trust/key-conflict" ? "auth/invalid" : "authority/unavailable", `platform trust bundle rejected: ${applied.error}`);
         }
-        const platformKeyset = parsePlatformKeyset(mainSigned.payload);
-        if (!platformKeyset) {
-            throw new BotError("authority/unavailable", "invalid PlatformKeyset payload");
-        }
-        this.#ledger.savePlatformKeyset(platformKeyset, Math.floor(this.#getWallClockMs()));
-        // 2. Independent BotKeyset (initial bootstrap or version-by-version verified rotation)
-        let trustState = this.#ledger.getBotTrustState();
-        for (let step = 0; step < 32; step++) {
-            const headers = {};
-            if (trustState) {
-                headers["x-platform-keyset-version"] = String(trustState.keyset.version);
-            }
-            const botRes = await this.requestJson({
-                method: "GET",
-                path: PLATFORM_BOT_TRUST_KEYS_PATH,
-                headers,
-                signal,
-            });
-            const botEnvelope = botRes.body && typeof botRes.body === "object" && "keyset" in botRes.body
-                ? botRes.body.keyset
-                : botRes.body;
-            const signed = parseBotSigned(botEnvelope);
-            if (!signed || signed.purpose !== "bot-keyset" || signed.issuer !== this.#config.platformId) {
-                throw new BotError("authority/unavailable", "invalid BotKeyset envelope");
-            }
-            const nextKeyset = parseBotKeyset(signed.payload);
-            if (!nextKeyset) {
-                throw new BotError("authority/unavailable", "invalid BotKeyset payload");
-            }
-            if (!trustState) {
-                const checkTime = {
-                    now: nextKeyset.issuedAt,
-                    lastTrustedNow: nextKeyset.issuedAt,
-                    trusted: true,
-                };
-                const selfCheck = verifyBotSigned(signed, {
-                    purpose: "bot-keyset",
-                    issuer: this.#config.platformId,
-                    audience: { kind: "platform", platformId: this.#config.platformId },
-                    keyset: nextKeyset,
-                    time: checkTime,
-                    verify: nodeVerifyEd25519,
-                });
-                if (!selfCheck.ok) {
-                    throw new BotError("auth/invalid", `BotKeyset bootstrap verification failed: ${selfCheck.error}`);
-                }
-                const bootstrapped = bootstrapBotTrust(nextKeyset);
-                if (!bootstrapped) {
-                    throw new BotError("authority/unavailable", "failed to bootstrap BotTrustState");
-                }
-                this.#ledger.saveBotTrustState(bootstrapped, Math.floor(this.#getWallClockMs()));
-                trustState = bootstrapped;
-                break;
-            }
-            if (nextKeyset.version === trustState.keyset.version) {
-                if (botCanonicalJson(nextKeyset) !== botCanonicalJson(trustState.keyset)) {
-                    throw new BotError("auth/invalid", "conflicting BotKeyset for existing version");
-                }
-                break;
-            }
-            const currentTime = this.getTrustedTime();
-            const effectiveTime = currentTime.trusted
-                ? currentTime
-                : { now: nextKeyset.issuedAt, lastTrustedNow: nextKeyset.issuedAt, trusted: true };
-            const rotated = rotateBotKeyset(trustState, signed, {
-                issuer: this.#config.platformId,
-                audience: { kind: "platform", platformId: this.#config.platformId },
-                time: effectiveTime,
-                verify: nodeVerifyEd25519,
-            });
-            if (!rotated.ok) {
-                throw new BotError(rotated.error, "BotKeyset rotation verification failed");
-            }
-            this.#ledger.saveBotTrustState(rotated.value, Math.floor(this.#getWallClockMs()));
-            trustState = rotated.value;
-        }
-        if (!trustState) {
-            throw new BotError("authority/unavailable", "BotKeyset not available");
-        }
-        return { botKeyset: trustState.keyset, platformKeyset };
+        if (applied.changed)
+            this.#ledger.saveTrustState(applied.value, Math.floor(this.#getWallClockMs()));
+        return { keyset: trustEffectiveKeyset(applied.value) };
     }
     /**
      * Obtains a freshly signed platform timestamp from `POST /api/v1/trust/time`,
@@ -313,10 +232,10 @@ export class BotPlatformSync {
      * in `ledger.sqlite`, and returns trusted time.
      */
     async syncTrustedTime(signal) {
-        let platformKeyset = this.#ledger.getPlatformKeyset();
+        let platformKeyset = this.#ledger.getKeyset();
         if (!platformKeyset) {
             const synced = await this.syncKeysets(signal);
-            platformKeyset = synced.platformKeyset;
+            platformKeyset = synced.keyset;
         }
         const challengeId = makeChallengeId();
         const request = {
@@ -589,17 +508,11 @@ export class BotPlatformSync {
         }
         const time = this.getTrustedTime();
         const keyset = this.#ledger.getKeyset();
-        if (!keyset || keyset.issuer !== command.platformId ||
-            !checkPlatformWindow(keyset.issuedAt, keyset.expiresAt, time).ok ||
-            !checkPlatformWindow(command.issuedAt, command.expiresAt, time).ok) {
-            throw new BotError("auth/expired", "personal Bot command or signing keyset expired");
-        }
-        const key = keyset.keys.find(k => k.kid === signed.keyId);
-        if (!key || key.algorithm !== "Ed25519" || !key.purposes.includes("bot-policy") ||
-            time.now < key.notBefore || time.now >= key.expiresAt || key.notBefore > command.issuedAt ||
-            key.expiresAt < command.expiresAt || keyset.expiresAt < command.expiresAt ||
-            !nodeVerifyEd25519(b64urlDecode(key.publicKey), botPersonalCommandSigningBytes(command), b64urlDecode(signed.signature))) {
-            throw new BotError("auth/invalid", "invalid personal Bot command signature or signing key");
+        if (!keyset)
+            throw new BotError("authority/unavailable", "platform trust not bootstrapped");
+        const verified = verifyBotPersonalCommand(signed, { keyset, issuer: this.#config.platformId, time, verify: nodeVerifyEd25519 });
+        if (!verified.ok) {
+            throw new BotError(verified.error === "auth/invalid" ? "auth/invalid" : "auth/expired", "invalid personal Bot command signature, signing key or freshness");
         }
         const { schemaVersion, platformId, nodeId, operationId, botId, templateId: commandTemplateId, ownerAccountId, revision, change } = command;
         const digest = nodeSha256Hex(Buffer.from(botCanonicalJson({
@@ -678,6 +591,28 @@ export class BotPlatformSync {
                     break;
             }
         }
+    }
+    async searchGitHubConnections(request, signal) {
+        try {
+            const response = await this.authenticatedNodeRequest({
+                path: PLATFORM_BOT_NODE_CONNECTIONS_PATH,
+                method: "POST",
+                purpose: "bot-node-control",
+                body: request,
+                signal,
+            });
+            const parsed = parseBotConnectionSearchResponse(response.body);
+            if (parsed)
+                return parsed;
+        }
+        catch (error) {
+            if (error instanceof PlatformSyncHttpError && ([401, 403, 404, 405, 501].includes(error.status) ||
+                (error.status === 400 && error.code === "request/invalid"))) {
+                throw new BotError("capability/unavailable", "GitHub connection search is unavailable for this Bot");
+            }
+            // Error bodies from the authority are never shared with the model or tool logs.
+        }
+        throw new BotError("search/failed", "GitHub connection search failed");
     }
     async publishPushEvent(request, signal) {
         const res = await this.authenticatedNodeRequest({

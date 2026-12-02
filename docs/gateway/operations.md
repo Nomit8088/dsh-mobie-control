@@ -32,16 +32,26 @@ node packages/gateway/lib/cli.js platform-bootstrap --data-dir $authority --witn
 node packages/gateway/lib/cli.js platform-start --data-dir $authority --witness $witness --origin $origin --signing-key-file $key --port 18444
 ```
 
-`platform-bootstrap` 和 `platform-recover` 的一次性激活或恢复凭据从受控本机终端接收，按用途交付，避免写入守护进程日志。`platform-publish-keyset` 接受预先准备的规范 JSON，使用当前可信签名密钥校验并发布符合契约的下一版 keyset。APK 离线发布私钥单独保管。
+`platform-bootstrap` 和 `platform-recover` 的一次性激活或恢复凭据从受控本机终端接收，按用途交付，避免写入守护进程日志。`--signing-key-file` 是平台签名信任的 root 钥，日常无需任何 keyset 操作，见下文[签名信任运维](#签名信任运维)。APK 离线发布私钥单独保管。
 
 ```powershell
 node packages/gateway/lib/cli.js platform-status --data-dir $authority
 node packages/gateway/lib/cli.js platform-audit --data-dir $authority --limit 50
 node packages/gateway/lib/cli.js platform-recover --data-dir $authority --witness $witness --origin $origin --username lab-admin
-node packages/gateway/lib/cli.js platform-publish-keyset --data-dir $authority --witness $witness --origin $origin --signing-key-file $key --keyset-file '.tmp/platform-keys/next-keyset.json'
+node packages/gateway/lib/cli.js platform-trust-status --data-dir $authority --witness $witness --origin $origin --signing-key-file $key
 ```
 
 `platform-status` 和 `platform-audit` 只读检查主库，拒绝未知 schema 和未 checkpoint 的 WAL。`platform-audit` 默认查询 50 条，可设为 1–500 条。写命令要求见证文件位于 authority 目录之外，实际备份也必须把见证排除在授权库的恢复域之外。检查高水位、issuer 或 origin 失败时，保持授权写入和签发关闭。[平台 CLI](../../packages/gateway/src/platform-cli.ts) · [数据库与见证](../../packages/gateway/src/platform-store.ts)
+
+## 签名信任运维
+
+运维提供的 Ed25519 PEM（`--signing-key-file`）是 **root**：只签 keyset 文档和 root 轮换声明，不签任何业务对象。Gateway 为 `dsh` 与 `bot` 两域自动生成 leaf 钥，私钥以 root 派生的 AES-256-GCM 密钥加密后存入 `trust_keys`，数据库备份单独泄露不会暴露私钥。规划器每 10 分钟运行一次（启动时也运行），提前 24 小时预发布后继钥、与旧钥重叠 3 天切换、过期后退役，并每小时重签 keyset 文档（72 小时新鲜期）。日常不需要人工续期、轮换或发布。规则与常量见[平台协议](../shared/platform.md#签名信任与密钥轮换)。[信任权威](../../packages/gateway/src/trust-authority.ts)
+
+- **root 钥保管**：root 文件放在 authority 数据目录与常规备份之外，权限 `0600`，另做两份离线备份。root 丢失后 leaf 私钥无法解密，只能重建平台信任。
+- **状态与告警**：管理台“签名与信任”页（`/console/trust`，仅管理员）显示状态、离影响业务的时间、root 指纹、文档版本、两域 leaf 钥窗口和规划器结果；不显示私钥材料。`GET /healthz/trust` 无需登录，只返回 `{status, timeToImpactMs, reason}`，红色时为 503，供外部监控轮询。规划器失败立即黄色，离影响业务不足 48 小时黄色、不足 24 小时红色；每次状态变化写审计 `trust.health`，并向启用的**管理员**账号 Webhook 推送 `system/trust` 脱敏提醒。
+- **管理台操作**：立即重签、立即运行规划器、提前轮换（仍预发布 24 小时）与紧急撤销。紧急撤销要求重新输入管理员密码和 kid 前 12 位；该 kid 签发的租约立即失效、手机需重新绑定，同域替代钥立即启用。参数与有效期不能在页面修改，也不提供暂停自动轮换。
+- **CLI**（写命令都需要 `--origin`、`--witness` 与 `--signing-key-file`）：`platform-trust-status` 运行一次规划器并输出状态；`platform-trust-rotate --domain dsh|bot`；`platform-trust-revoke --kid <kid> --reason <text>`；`platform-trust-root-rotate --new-signing-key-file <PEM>`。root 轮换前先停止服务，由旧 root 签署指向新 root 的声明并以新 root 重新加密 leaf 私钥，之后用新 PEM 启动；消费者沿轮换链自动更新，`platformId` 不变。
+- **从 schema 14 升级**：首次以新版本打开数据库会迁移到 schema 15，删除旧 `platform_trust`、`platform_keysets`、`platform_bot_trust`、`platform_bot_keysets` 并清空签名对象缓存；账号、实例、手机登记和策略保留，`platformId` 不变，原签名 PEM 成为 root。升级后的 Bridge、App 与 bot-runtime 会丢弃旧格式信任并从同 origin 重新固定 root，无需重新配对；旧版本消费者无法解析新文档，必须同时升级。
 
 ## 手机 overlay 登记与撤销
 
@@ -176,7 +186,7 @@ CI 从密钥库注入 `CETUS_APK_UPLOAD_KEY`。Windows 本机也可复用当前�
 
 以[部署环境定义](../../deploy/.env.example)为准备份 `platform.sqlite`，使用停服的一致副本或 SQLite 在线备份，并保证 `release-catalog/` 与数据库来自同一一致状态。单独保管平台 Ed25519 私钥、OAuth 凭据、环境文件与 TLS 资产。见证数据库置于独立恢复域，恢复旧授权库时仍使用当代见证高水位。专用账号目录设为 0700，密钥和凭据设为 0600 或等效 ACL。
 
-同一平台迁机时保持 origin、issuer、keyset、数据库和独立见证一致。停止旧服务，核对一致快照与 SHA-256 后启动新服务，加载同域 TLS，以 `/login` 和平台 API 检查状态，抽查手机登记、overlay 节点和版本。避免迁移窗口同时运行两套写实例。已核实的持久手机节点仍属原 tailnet，能按库内设备 ID 及登记证据继续清理。更换控制面 origin 需要新平台信任、独立 authority 与见证，并重新登记手机和电脑。[数据库与见证](../../packages/gateway/src/platform-store.ts) · [部署手册](../../deploy/README.md)
+同一平台迁机时保持 origin、issuer、root 签名 PEM、数据库和独立见证一致。停止旧服务，核对一致快照与 SHA-256 后启动新服务，加载同域 TLS，以 `/login` 和平台 API 检查状态，抽查手机登记、overlay 节点和版本。避免迁移窗口同时运行两套写实例。已核实的持久手机节点仍属原 tailnet，能按库内设备 ID 及登记证据继续清理。更换控制面 origin 需要新平台信任、独立 authority 与见证，并重新登记手机和电脑。[数据库与见证](../../packages/gateway/src/platform-store.ts) · [部署手册](../../deploy/README.md)
 
 ### 回退前检查
 

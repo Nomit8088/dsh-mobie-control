@@ -12,7 +12,9 @@ import { OVERLAY_SCHEMA } from "./platform-overlay.js";
 import { PUSH_SCHEMA, WEBHOOK_SCHEMA } from "./platform-push-schema.js";
 import { NAS_SCHEMA } from "./platform-nas.js";
 import { BOT_SCHEMA, BOT_TABLES, PERSONAL_BOT_SCHEMA, PERSONAL_BOT_TABLES } from "./platform-bot-schema.js";
-const VERSION = 13;
+import { CONNECTION_SCHEMA, CONNECTION_TABLES } from "./platform-connection-schema.js";
+import { TRUST_SCHEMA, TRUST_TABLES } from "./trust-authority.js";
+const VERSION = 15;
 const WITNESS_VERSION = 2;
 const APPLICATION_ID = 0x43455450; // CETP
 const WITNESS_ID = 0x43455457; // CETW
@@ -38,16 +40,15 @@ const CORE_SCHEMA = `
     login_session_id TEXT PRIMARY KEY REFERENCES platform_login_sessions(login_session_id),
     device_id TEXT NOT NULL, public_key TEXT NOT NULL, key_fingerprint TEXT NOT NULL
   ) STRICT;
-  CREATE TABLE platform_trust (
-    singleton INTEGER PRIMARY KEY CHECK (singleton = 1), state TEXT NOT NULL, envelope TEXT NOT NULL
-  ) STRICT;
-  CREATE TABLE platform_keysets (
-    version INTEGER PRIMARY KEY, envelope TEXT NOT NULL
-  ) STRICT;
   CREATE TABLE platform_signed_delivery (
     purpose TEXT NOT NULL, object_id TEXT NOT NULL, envelope TEXT NOT NULL,
     PRIMARY KEY (purpose, object_id)
   ) STRICT;
+`;
+const LEGACY_TRUST_DROP = `
+  DROP TABLE IF EXISTS platform_trust; DROP TABLE IF EXISTS platform_keysets;
+  DROP TABLE IF EXISTS platform_bot_trust; DROP TABLE IF EXISTS platform_bot_keysets;
+  DELETE FROM platform_signed_delivery; DELETE FROM platform_bot_signed_delivery;
 `;
 const WITNESS_SCHEMA = `
   CREATE TABLE platform_witness (
@@ -84,7 +85,9 @@ function checkSchema(db, id) {
                 && (version < 11 || hasTables(db, ['platform_push_webhooks', 'platform_webhook_deliveries']))
                 && (version < 12 || hasTables(db, BOT_TABLES))
                 && (version < 13 || (hasTables(db, PERSONAL_BOT_TABLES)
-                    && db.prepare('PRAGMA table_info(platform_challenges)').all().some(row => row.name === 'registration_id'))))
+                    && db.prepare('PRAGMA table_info(platform_challenges)').all().some(row => row.name === 'registration_id')))
+                && (version < 14 || hasTables(db, CONNECTION_TABLES))
+                && (version < 15 || hasTables(db, TRUST_TABLES)))
                 return 'ready';
         }
     }
@@ -192,7 +195,7 @@ export class PlatformStore {
                 requirePlatform(platformInteger(now), 'auth/time-untrusted');
                 db.exec(CORE_SCHEMA + AUTH_SCHEMA + CONTROL_SCHEMA + FIXED_DOMAIN_SCHEMA + PLATFORM_VERSION_SCHEMA
                     + CONTROL_DELIVERY_SCHEMA + RESOURCE_SCHEMA + HOST_ALIAS_SCHEMA + OVERLAY_SCHEMA + PHONE_ALIAS_SCHEMA
-                    + PUSH_SCHEMA + NAS_SCHEMA + WEBHOOK_SCHEMA + BOT_SCHEMA + PERSONAL_BOT_SCHEMA);
+                    + PUSH_SCHEMA + NAS_SCHEMA + WEBHOOK_SCHEMA + BOT_SCHEMA + PERSONAL_BOT_SCHEMA + CONNECTION_SCHEMA + TRUST_SCHEMA);
                 db.prepare('INSERT INTO platform_meta VALUES (1, ?, 1, ?, ?)').run(witness.issuer, now, this.origin);
                 db.exec(`PRAGMA user_version=${VERSION}; PRAGMA application_id=${APPLICATION_ID};`);
             }
@@ -222,7 +225,14 @@ export class PlatformStore {
             if (version < 12)
                 db.exec(BOT_SCHEMA);
             if (version < 13)
-                db.exec(PERSONAL_BOT_SCHEMA + `PRAGMA user_version=${VERSION};`);
+                db.exec(PERSONAL_BOT_SCHEMA);
+            if (version < 14 && !hasTables(db, CONNECTION_TABLES))
+                db.exec(CONNECTION_SCHEMA);
+            // v15: leaf-key trust. Objects signed under the old single-key keysets are not carried over.
+            if (version < 15)
+                db.exec((hasTables(db, TRUST_TABLES) ? '' : TRUST_SCHEMA) + LEGACY_TRUST_DROP);
+            if (version < VERSION)
+                db.exec(`PRAGMA user_version=${VERSION};`);
             this.issuer = meta.issuer;
             this.sample(meta.trusted_now);
             db.exec('COMMIT');
