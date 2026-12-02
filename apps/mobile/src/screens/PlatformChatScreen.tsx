@@ -1,4 +1,4 @@
-import { CAP_ATTACHMENT, CAP_DEV_PREVIEW, CAP_PLATFORM_SESSION_ACCESS, CAP_SESSION_ATTACHMENT, CAP_SESSION_REFERENCES, CAP_SESSION_TURN_DIFF, CAP_WORKSPACE_GIT_DIFF, CAP_WORKSPACE_TREE, GOAL_MAX_OBJECTIVE_CHARS, utf8, type SessionGoalAction, type DeliverableTarget, type HostCommandSummary, type HostSkillSummary, type ImageMediaType, type ModelSelection, type QuestionItem, type SessionJob, type SessionRecord, type SessionSubagent, type TurnDiffSummary, type WorkspaceTreeEntry } from "@dsh-mobile/protocol";
+import { CAP_ATTACHMENT, CAP_DEV_PREVIEW, CAP_SESSION_QUEUE, CAP_PLATFORM_SESSION_ACCESS, CAP_SESSION_ATTACHMENT, CAP_SESSION_REFERENCES, CAP_SESSION_TURN_DIFF, CAP_WORKSPACE_GIT_DIFF, CAP_WORKSPACE_TREE, GOAL_MAX_OBJECTIVE_CHARS, utf8, type SessionGoalAction, type DeliverableTarget, type HostCommandSummary, type HostSkillSummary, type ImageMediaType, type ModelSelection, type QuestionItem, type SessionJob, type SessionRecord, type SessionSubagent, type TurnDiffSummary, type WorkspaceTreeEntry } from "@dsh-mobile/protocol";
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { Alert, Animated, AppState, Easing, FlatList, Keyboard, Pressable, Share, Text, TextInput, View } from "react-native";
 
@@ -1411,7 +1411,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
     { text: "删除", style: "destructive", onPress: () => run(() => updateQueue(item.id, { kind: "remove" }), "未能确认删除，请重新同步会话后核对") },
   ]);
   const queueContent = queue?.status === "ready" && queue.items.length > 0 ? <SessionQueueDock
-    attached={settings.showSessionSendQueue} items={queue.items} busy={busy} canUpdate={state.caps.includes("session/queue/update")} canSteer={activeTurn && state.following}
+    attached={settings.showSessionSendQueue} items={queue.items} busy={busy} canUpdate={state.caps.includes(CAP_SESSION_QUEUE)} canSteer={activeTurn && state.following}
     onSave={(id, value, done) => run(async () => {
       await updateQueue(id, { kind: "edit", content: [{ type: "text", text: value }] });
       done();

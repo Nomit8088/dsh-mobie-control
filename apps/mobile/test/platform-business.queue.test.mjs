@@ -13,7 +13,7 @@ const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const CAPS = [
   "session/list", "session/history", "session/subscribe", "session/send", "session/stop",
-  "session/queue/update", "session/projections",
+  "session/queue", "session/projections",
 ];
 
 test("managed send accepts content parts, queue actions, and clears the stream after stop", async (t) => {

@@ -1248,3 +1248,18 @@ export function TrashIcon({ size = 16, color, style }: IconProps) {
     </View>
   );
 }
+
+/** ✎ A pencil: a rotated body with a pointed tip and a baseline. */
+export function PencilIcon({ size = 16, color, style }: IconProps) {
+  const ink = useIconColor(color, "secondary");
+  const stroke = Math.max(1.5, size * 0.095);
+  const body = size * 0.24;
+  return (
+    <View style={[{ width: size, height: size, alignItems: "center", justifyContent: "center" }, style]}>
+      <View style={{ width: body, height: size * 0.66, borderWidth: stroke, borderColor: ink, borderTopLeftRadius: body / 2,
+        borderTopRightRadius: body / 2, borderBottomLeftRadius: 1, borderBottomRightRadius: 1,
+        transform: [{ translateY: -size * 0.04 }, { rotate: "45deg" }] }} />
+      <View style={{ position: "absolute", left: size * 0.08, bottom: size * 0.08, width: size * 0.42, height: stroke, borderRadius: stroke, backgroundColor: ink }} />
+    </View>
+  );
+}

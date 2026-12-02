@@ -10,6 +10,7 @@ import {
   CAP_NAS,
   CAP_NOTIFICATION_PENDING,
   CAP_PLATFORM_SESSION_ACCESS,
+  CAP_SESSION_QUEUE,
   CAP_SESSION_ATTACHMENT,
   CAP_SESSION_REFERENCES,
   CAP_SESSION_TURN_DIFF,
@@ -2081,7 +2082,7 @@ export class PlatformBusinessStore {
   async updateQueue(itemId: string, action: QueueItemAction): Promise<void> {
     const active = this.requireSessionRead();
     const { sessionId } = this.state;
-    if (!this.state.caps.includes("session/queue/update") || sessionId === null) throw denied();
+    if (!this.state.caps.includes(CAP_SESSION_QUEUE) || sessionId === null) throw denied();
     if (itemId.trim().length === 0) throw unavailable();
     const normalized = queueAction(action);
     const guard = this.selection(active, sessionId);
