@@ -782,6 +782,29 @@ test("recipient revoke gates live and replay notifications, pending, and late fi
   assert.equal(store.getSnapshot().accessLost, false);
 });
 
+test("an exclusive host's not-found reply never retires a listed session", async (t) => {
+  const f = fixture();
+  const { store } = makeStore(f, { rpc: ({ method }) => {
+    switch (method) {
+      case "host/info": return ok({ caps: ["session/list", "session/history", "session/access/v1"] });
+      case "session/list": return ok({ items: [{ sessionId: "S" }, { sessionId: "T" }] });
+      case "session/history": return ok(HISTORY);
+      case "session/access/get": return error("resource/not-found");
+    }
+  } });
+  t.after(() => store.disconnect());
+  assert.equal((await store.connect({ hostId: HOST_ID, registrationId: f.registrationId })).ok, true);
+  assert.equal(store.getSnapshot().mode, "exclusive");
+  await store.loadCapabilities();
+  await store.listSessions();
+  await store.openHistory("S");
+  await assert.rejects(store.getSessionAccess(), { code: "resource/not-found" });
+  assert.equal(store.getSnapshot().accessLost, false);
+  assert.equal(store.getSnapshot().sessionId, "S");
+  await store.listSessions();
+  assert.deepEqual(store.getSnapshot().sessions.map(({ sessionId }) => sessionId), ["S", "T"]);
+});
+
 test("regrant on the same store cannot publish a history response from the retired connection", async (t) => {
   const f = fixture({ shared: true });
   let oldRequest;
@@ -1116,6 +1139,27 @@ test("historical deliverable fails closed on unavailable sources, workspace, ver
   await assert.rejects(store.readFile(target), { code: "resource/not-found" });
   assert.equal(store.getSnapshot().accessLost, true);
   assert.deepEqual(store.getSnapshot().sessions, [{ sessionId: "T" }]);
+});
+
+test("an exclusive host previews a deliverable outside the session workspace", async (t) => {
+  const f = fixture();
+  const outside = { name: "note.md", kind: "text", inWorkspace: false, previewable: true, bytes: 6, version: "v1" };
+  const { store } = makeStore(f, { rpc: ({ method, args }) => {
+    switch (method) {
+      case "host/info": return ok({ caps: ["session/list", "session/history", "file"] });
+      case "session/list": return ok({ items: [{ sessionId: "S" }] });
+      case "session/history": return ok(HISTORY);
+      case "file/stat": return ok(outside);
+      case "file/read": return ok({ offset: args.offset, length: 6, bytes: 6, data: "YWJjZGVm", kind: "text", version: "v1", eof: true });
+    }
+  } });
+  t.after(() => store.disconnect());
+  assert.equal((await store.connect({ hostId: HOST_ID, registrationId: f.registrationId })).ok, true);
+  await store.loadCapabilities();
+  await store.listSessions();
+  await store.openHistory("S");
+  await store.previewText({ seq: 1, index: 0 });
+  assert.equal(store.getSnapshot().preview.text, "abcdef");
 });
 
 test("historical deliverable discards late windows after sheet close, session switch, and disconnect", async (t) => {

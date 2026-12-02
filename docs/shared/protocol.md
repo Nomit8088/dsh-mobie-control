@@ -966,9 +966,10 @@ DSH 的 `present` 工具会把「最终交付文件」以 `deliverables/presente
 `present` 接受主机上任意可读文件（含工作区外，如 `/tmp`、Downloads）——「模型可单方面扩大可取文件
 集合」是既有 DSH 语义；但本通道把字节**跨设备传出**（比 Web 的本机打开高一级暴露），故：
 
-1. `file/stat` 返回 `inWorkspace`；手机**只有在 `inWorkspace === true` 时才可直接下载**。其余情况
-   ——`false` **或字段缺失**——都必须在首次下载前弹显式确认，展示**完整主机路径**（非 basename、
-   非模型描述）。"未知"绝不能被当成"在工作区内"（fail-closed）。
+1. `file/stat` 返回 `inWorkspace`，bridge 只上报、不拦截。共享电脑上手机**只有在 `inWorkspace === true`
+   时才可读取**，`false` **或字段缺失**一律拒绝（`file/workspace-unverified`），"未知"绝不能被当成
+   "在工作区内"（fail-closed）。独享电脑只有一位所有者，App 不检查 `inWorkspace`，工作区外文件的
+   文本预览、文件预览和下载都不弹确认；`present` 声明的路径仍由宿主解析，审计照常记录 out-of-workspace 标志。
 2. 审计只记坐标、offset、字节数、结果与 out-of-workspace 标志；**永不记录内容**。
 3. 超限一律拒绝而非截断；文本渲染上限由手机自理（防 OOM）。
 

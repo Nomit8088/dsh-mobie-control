@@ -75,7 +75,8 @@ function buildFileRequest(host: DeliverableHostContext, target: DeliverableTarge
   const stat = async () => {
     const value = await settle(active.rpc.request("file/stat", args, request));
     if (!value || businessRecord(value)?.absent === true) throw new PlatformBusinessRpcError("file/not-found");
-    if (value.inWorkspace !== true) throw new PlatformBusinessRpcError("file/workspace-unverified");
+    // An exclusive host has one owner, so files outside the session workspace are readable. Shared hosts keep the boundary.
+    if (value.inWorkspace !== true && active.context.mode !== "exclusive") throw new PlatformBusinessRpcError("file/workspace-unverified");
     if (typeof value.name !== "string" || !value.name || !["text", "binary", "unknown"].includes(value.kind)) throw badFrame();
     if (typeof value.version !== "string" || !value.version) throw new PlatformBusinessRpcError("file/unavailable");
     if (value.bytes !== undefined && (!Number.isSafeInteger(value.bytes) || value.bytes < 0)) throw badFrame();

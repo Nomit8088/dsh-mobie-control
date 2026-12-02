@@ -290,7 +290,8 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
   }, [business, owner, sessionId]);
   useEffect(() => { speechRef.current?.sync(); }, [draft, busy, draftReady]);
 
-  const accessAvailable = state.caps.includes(CAP_PLATFORM_SESSION_ACCESS);
+  // Per-session ACLs exist only in shared mode. An exclusive host advertises the capability but has no such method.
+  const accessAvailable = state.mode === "shared" && state.caps.includes(CAP_PLATFORM_SESSION_ACCESS);
   useEffect(() => {
     if (accessAvailable) run(async () => { await business.getSessionAccess(); }, "无法读取会话访问设置");
   }, [accessAvailable, business, owner, sessionId]);
@@ -603,8 +604,8 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
     });
   };
   useEffect(() => {
-    if (catalogSource === "commands" && state.commands === undefined) reloadCatalog("commands");
-    if (catalogSource === "skills" && state.skills === undefined) reloadCatalog("skills");
+    if (catalogSource === "commands" && state.commands === null) reloadCatalog("commands");
+    if (catalogSource === "skills" && state.skills === null) reloadCatalog("skills");
   }, [catalogSource, owner, sessionId, canListCommands, canListSkills]);
 
   const openCommands = (command?: HostCommandSummary, at?: InputTrigger) => {
@@ -757,8 +758,8 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
       .map(item => ({ key: item.name, name: `/${item.name}`, description: item.description,
         disabled: item.commandConflict, onPick: () => insertSkill(item, trigger) }));
     return <ComposerSuggestions source={composerTrigger.source} onSource={composerTrigger.setSource} items={available ? items : []}
-      loading={reading.loading || available && !reading.error && (commands ? state.commands : state.skills) === undefined}
-      message={!available ? `此电脑未提供${label}目录` : reading.error ?? (items.length === 0 && (commands ? state.commands : state.skills) !== undefined ? `没有匹配的${label}` : undefined)}
+      loading={reading.loading || available && !reading.error && (commands ? state.commands : state.skills) === null}
+      message={!available ? `此电脑未提供${label}目录` : reading.error ?? (items.length === 0 && (commands ? state.commands : state.skills) !== null ? `没有匹配的${label}` : undefined)}
       action={reading.error ? { label: "重试", onPress: () => reloadCatalog(composerTrigger.source) } : undefined} onClose={composerTrigger.dismiss} />;
   })();
   const openSessionDetails = () => {

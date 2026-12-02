@@ -782,8 +782,10 @@ export class PlatformBusinessStore {
         try {
           return await result;
         } catch (error) {
-          if (sessionScopedNotFound && error instanceof PlatformBusinessRpcError && error.code === "resource/not-found"
-            && isCurrent()) this.retireSession(active, sessionId);
+          // Only shared hosts have per-session grants. An exclusive host reports a stale or
+          // locally cancelled request the same way, which must not hide a session the host still lists.
+          if (sessionScopedNotFound && active.context.mode === "shared" && error instanceof PlatformBusinessRpcError
+            && error.code === "resource/not-found" && isCurrent()) this.retireSession(active, sessionId);
           throw error;
         }
       },
