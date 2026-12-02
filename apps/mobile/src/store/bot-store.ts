@@ -60,7 +60,9 @@ import { platformGenerationMatches } from "../contracts/platform-transport.ts";
 import type { KeyValueStore } from "../contracts/storage.ts";
 import type { PinnedTransport, PublicWssTransport } from "../contracts/transport.ts";
 import { connectBotSession, type BotConnectionHandle } from "../transport/bot-connection.ts";
+import { isBotAvatarAccessory, type BotAvatarAccessory } from "../theme/bot-appearance.ts";
 import { BotCache, type BotCacheRegistration, type BotCacheScopeTuple, type CachedBotSummary } from "./bot-cache.ts";
+import { botPrefKey, getBotHomePrefsStore } from "./bot-home-prefs.ts";
 
 export type BotDirectoryStatus =
   | "idle"
@@ -148,6 +150,8 @@ export interface ActiveBotSessionSnapshot {
   readonly loadingHistory: boolean;
   readonly historyLoaded: boolean;
   readonly streaming: BotStreamingTurn | null;
+  /** Most recent successful live terminal observed in this active session. */
+  readonly completedTurnId: string | null;
   readonly inFlightRequest: BotInFlightTurnRequest | null;
   readonly pendingConfirmations: readonly BotConfirmationEntry[];
   readonly selectedModel: string | null;
@@ -177,7 +181,23 @@ function contextReasoning(ctx: BotContextV1): Pick<ActiveBotSessionSnapshot, "mo
   return { modelEfforts: ctx.modelEfforts, selectedReasoningEffort: ctx.selectedReasoningEffort ?? null };
 }
 
-type PersonalCreateIntent = Extract<BotPersonalMutation, { type: "create" }>;
+interface BotTurnReplay {
+  readonly turnId: string;
+  throughSeq: number | null;
+  pendingCompletion: { seq: number; previousCompletedTurnId: string | null } | null;
+}
+
+type PersonalCreateIntent = Extract<BotPersonalMutation, { type: "create" }> & {
+  readonly accessory?: BotAvatarAccessory;
+};
+
+function parsePersonalCreateIntent(saved: unknown): PersonalCreateIntent | null {
+  if (!saved || typeof saved !== "object" || Array.isArray(saved)) return null;
+  const { accessory, ...input } = saved as Record<string, unknown>;
+  const mutation = parseBotPersonalMutation(input);
+  if (mutation?.type !== "create") return null;
+  return isBotAvatarAccessory(accessory) ? { ...mutation, accessory } : mutation;
+}
 
 interface PersonalBotsSnapshot {
   readonly scope: number | null;
@@ -230,6 +250,7 @@ export interface BotStoreOptions {
     | "currentGeneration"
   > & Partial<Pick<PlatformAccountClient, "listPersonalBots" | "mutatePersonalBot">>;
   readonly personalStorage?: Pick<KeyValueStore, "get" | "set" | "delete">;
+  readonly appearanceStorage?: KeyValueStore;
   readonly crypto: DeviceCrypto;
   readonly publicTransport: PublicWssTransport;
   readonly pinnedTransport?: Pick<PinnedTransport, "openSocket">;
@@ -318,6 +339,8 @@ export class BotStore {
   private connectAbort: AbortController | null = null;
   private connection: BotConnectionHandle | null = null;
   private lastTrackedTurn: { turnId: string; lastSeq: number } | null = null;
+  private turnReplay: BotTurnReplay | null = null;
+  private readonly seenTerminalTurnIds = new Set<string>();
   private readonly deliverableCache = new Map<string, BotLoadedDeliverable>();
 
   private snapshot: BotStoreSnapshot;
@@ -444,6 +467,7 @@ export class BotStore {
     this.directoryAbort = null;
     this.resetPersonalAuthorization();
     this.teardownConnection("session-invalidated");
+    this.seenTerminalTurnIds.clear();
     this.options.publicTransport.closeAll?.();
     this.options.cache.setSession(null);
     this.publish({
@@ -604,8 +628,8 @@ export class BotStore {
       try {
         const saved = await storage.get(key);
         if (this.personalScope !== scope) return;
-        const intent = saved === null ? null : parseBotPersonalMutation(JSON.parse(saved));
-        this.setPersonal({ createIntent: intent?.type === "create" ? intent : null });
+        const intent = saved === null ? null : parsePersonalCreateIntent(JSON.parse(saved));
+        this.setPersonal({ createIntent: intent });
       } catch {
         if (this.personalScope === scope) this.setPersonal({ journalError: true });
       }
@@ -615,6 +639,13 @@ export class BotStore {
   private clearPersonalCreateJournal(): void {
     const key = this.personalStorageKey;
     if (key) this.personalJournal = this.personalJournal.then(() => this.options.personalStorage?.delete(key)).catch(() => {});
+  }
+
+  private async savePersonalAccessory(item: BotPersonalItem, accessory: BotAvatarAccessory | null): Promise<void> {
+    const storage = this.options.appearanceStorage;
+    const owner = this.owner;
+    if (!storage || !owner) throw new Error("Bot appearance storage unavailable");
+    await getBotHomePrefsStore(storage, owner).setAppearance(botPrefKey(item.nodeId, item.botId), { avatar: null, accessory });
   }
 
   async refreshPersonalDirectory(): Promise<void> {
@@ -642,8 +673,15 @@ export class BotStore {
       const becameReady = directory?.bots.some(item => item.state === "ready"
         && this.findPersonalBot(item.nodeId, item.botId)?.state === "preparing");
       const intent = this.snapshot.personal.createIntent;
-      const reconciled = !this.snapshot.personal.submitting && intent
-        && directory?.bots.some(item => item.operationId === intent.operationId);
+      const match = !this.snapshot.personal.submitting && intent
+        ? directory?.bots.find(item => item.operationId === intent.operationId)
+        : undefined;
+      let reconciled = match !== undefined;
+      if (match && intent?.accessory) {
+        try { await this.savePersonalAccessory(match, intent.accessory); }
+        catch { reconciled = false; }
+        if (!current() || this.personalAbort !== controller) return;
+      }
       if (reconciled) this.clearPersonalCreateJournal();
       this.setPersonal({ status: directory ? "ready" : "unsupported", error: null, directory,
         ...(reconciled ? { createIntent: null } : {}) });
@@ -667,7 +705,9 @@ export class BotStore {
     return `op_${b64urlEncode(await this.options.crypto.randomBytes(16))}`;
   }
 
-  async createPersonalBot(scope: number, displayName: string, avatar: BotPersonalAvatar): Promise<PlatformAccountResult<BotPersonalItem>> {
+  async createPersonalBot(
+    scope: number, displayName: string, avatar: BotPersonalAvatar, accessory: BotAvatarAccessory | null = null,
+  ): Promise<PlatformAccountResult<BotPersonalItem>> {
     const personal = this.snapshot.personal;
     if (personal.scope !== scope) return stalePersonalRequest();
     let intent = personal.createIntent;
@@ -676,19 +716,29 @@ export class BotStore {
       let operationId: string;
       try { operationId = await this.newPersonalOperationId(); }
       catch { return { ok: false, error: "storage", recoverable: true }; }
-      intent = this.snapshot.personal.createIntent ?? { type: "create", operationId, displayName: displayName.trim(), avatar };
+      intent = this.snapshot.personal.createIntent ?? {
+        type: "create", operationId, displayName: displayName.trim(), avatar, ...(accessory ? { accessory } : {}),
+      };
     }
-    return this.mutatePersonalBot(scope, intent);
+    const { accessory: chosenAccessory, ...mutation } = intent;
+    return this.mutatePersonalBot(scope, mutation, chosenAccessory);
   }
 
-  async mutatePersonalBot(scope: number, input: BotPersonalMutation): Promise<PlatformAccountResult<BotPersonalItem>> {
+  async mutatePersonalBot(
+    scope: number, input: BotPersonalMutation, accessory?: BotAvatarAccessory | null,
+  ): Promise<PlatformAccountResult<BotPersonalItem>> {
     const registration = this.registration;
     const account = this.options.account;
     if (!registration || this.snapshot.personal.scope !== scope || !account.mutatePersonalBot) return stalePersonalRequest();
     if (this.mutationAbort) return { ok: false, error: "conflict", recoverable: true };
     const mutation = parseBotPersonalMutation(input);
-    if (!mutation) return { ok: false, error: "invalid-input", recoverable: false };
+    if (!mutation || (accessory != null && !isBotAvatarAccessory(accessory))) {
+      return { ok: false, error: "invalid-input", recoverable: false };
+    }
     if (mutation.type !== "create" && !this.findPersonalBot(mutation.nodeId, mutation.botId)) return stalePersonalRequest();
+    if (mutation.type !== "delete" && accessory !== undefined && !this.options.appearanceStorage) {
+      return { ok: false, error: "storage", recoverable: true };
+    }
     const generation = account.currentGeneration();
     const controller = new AbortController();
     this.mutationAbort = controller;
@@ -699,15 +749,16 @@ export class BotStore {
     try {
       if (mutation.type === "create") {
         const key = this.personalStorageKey;
+        const intent: PersonalCreateIntent = accessory ? { ...mutation, accessory } : mutation;
         if (key && this.snapshot.personal.createIntent?.operationId !== mutation.operationId) {
           const write = this.personalJournal.then(async () => {
-            if (current()) await this.options.personalStorage?.set(key, JSON.stringify(mutation));
+            if (current()) await this.options.personalStorage?.set(key, JSON.stringify(intent));
           });
           this.personalJournal = write.catch(() => {});
           try { await write; }
           catch { return { ok: false, error: "storage", recoverable: true }; }
         }
-        if (this.personalScope === scope) this.setPersonal({ createIntent: mutation });
+        if (this.personalScope === scope) this.setPersonal({ createIntent: intent });
       }
       if (!current()) return stalePersonalRequest();
       let result: PlatformAccountResult<BotPersonalItem>;
@@ -716,6 +767,11 @@ export class BotStore {
       if (!current()) return stalePersonalRequest();
       if (result.ok && mutation.type !== "create" && (result.value.botId !== mutation.botId || result.value.nodeId !== mutation.nodeId)) {
         result = { ok: false, error: "invalid-response", recoverable: true };
+      }
+      if (result.ok && mutation.type !== "delete" && accessory !== undefined) {
+        try { await this.savePersonalAccessory(result.value, accessory); }
+        catch { return { ok: false, error: "storage", recoverable: true }; }
+        if (!current()) return stalePersonalRequest();
       }
       if (mutation.type === "create" && (result.ok || !unknownPersonalOutcome(result))) {
         this.clearPersonalCreateJournal();
@@ -788,6 +844,7 @@ export class BotStore {
       : [];
 
     this.lastTrackedTurn = null;
+    this.seenTerminalTurnIds.clear();
     this.deliverableCache.clear();
 
     const activeSnapshot: ActiveBotSessionSnapshot = {
@@ -806,6 +863,7 @@ export class BotStore {
       loadingHistory: false,
       historyLoaded: false,
       streaming: null,
+      completedTurnId: null,
       inFlightRequest: null,
       pendingConfirmations: [],
       selectedModel: null,
@@ -833,6 +891,7 @@ export class BotStore {
   closeBot(): void {
     this.teardownConnection("user-closed");
     this.lastTrackedTurn = null;
+    this.seenTerminalTurnIds.clear();
     if (this.snapshot.active !== null) {
       this.publish({ ...this.snapshot, active: null });
     }
@@ -1024,6 +1083,8 @@ export class BotStore {
     const turnIdToSub = ctx.activeTurn?.turnId ?? prevTracked?.turnId;
     if (turnIdToSub) {
       const afterSeq = prevTracked && prevTracked.turnId === turnIdToSub ? prevTracked.lastSeq : 0;
+      const replay: BotTurnReplay = { turnId: turnIdToSub, throughSeq: null, pendingCompletion: null };
+      this.turnReplay = replay;
       try {
         const sub = (await conn.rpc("bot/turn/subscribe", {
           threadId: ctx.threadId,
@@ -1036,6 +1097,16 @@ export class BotStore {
           activeTurn?: BotContextV1["activeTurn"];
           pendingConfirmations?: readonly BotPendingConfirmation[];
         };
+        if (!isStillTarget() || this.turnReplay !== replay) return;
+        // The response's lastSeq covers the buffered frames sent through the push channel.
+        replay.throughSeq = sub.lastSeq ?? Number.POSITIVE_INFINITY;
+        const pending = replay.pendingCompletion;
+        replay.pendingCompletion = null;
+        if (pending && pending.seq > replay.throughSeq) {
+          this.updateActive(a => a.completedTurnId === pending.previousCompletedTurnId
+            ? { ...a, completedTurnId: replay.turnId }
+            : a);
+        }
         if (!isStillTarget() || this.connection !== conn) return;
         if (sub.pendingConfirmations) {
           this.updateActive(a => ({
@@ -1282,6 +1353,19 @@ export class BotStore {
 
       case "bot/turn/terminal": {
         this.lastTrackedTurn = { turnId: frame.turnId, lastSeq: frame.seq };
+        let completedTurnId = active.completedTurnId;
+        if (frame.threadId === active.context?.threadId && !this.seenTerminalTurnIds.has(frame.turnId)) {
+          this.seenTerminalTurnIds.add(frame.turnId);
+          if (frame.status === "completed") {
+            const replay = this.turnReplay;
+            if (replay?.turnId !== frame.turnId || (replay.throughSeq !== null && frame.seq > replay.throughSeq)) {
+              completedTurnId = frame.turnId;
+            } else if (replay.throughSeq === null) {
+              // A push can be delivered in the same batch as the subscribe response.
+              replay.pendingCompletion = { seq: frame.seq, previousCompletedTurnId: completedTurnId };
+            }
+          }
+        }
         let nextMessagesForCache: BotChatMessage[] | null = null;
         this.updateActive(a => {
           const finalText = frame.text ?? (a.streaming?.turnId === frame.turnId ? a.streaming.text : "");
@@ -1323,6 +1407,7 @@ export class BotStore {
             ...a,
             messages,
             streaming: a.streaming?.turnId === frame.turnId ? null : a.streaming,
+            completedTurnId,
             inFlightRequest: nextInFlight,
             pendingConfirmations: a.pendingConfirmations.filter(c => c.confirmation.turnId !== frame.turnId),
             deliverables: mergedDeliverables,
@@ -1881,6 +1966,7 @@ export class BotStore {
     this.connectAbort = null;
     const conn = this.connection;
     this.connection = null;
+    this.turnReplay = null;
     this.deliverableCache.clear();
     if (conn) {
       try { conn.close(1000, reason); } catch { /* ignore */ }

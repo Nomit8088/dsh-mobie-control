@@ -7,6 +7,7 @@ import test from "node:test";
 import { createHash } from "node:crypto";
 import { BOT_CAP_CORE, BOT_CAP_PERSONAL_SETTINGS, b64urlEncode, randomBytes } from "@dsh-mobile/protocol";
 import { BotCache } from "../src/store/bot-cache.ts";
+import { botAppearancePreference, botPrefKey, getBotHomePrefsStore } from "../src/store/bot-home-prefs.ts";
 import { BotStore, canCreatePersonalBot } from "../src/store/bot-store.ts";
 import { createNodeDeviceCrypto } from "./support/node.ts";
 
@@ -79,6 +80,7 @@ async function harness(t, overrides) {
     crypto,
     cache,
     personalStorage: storage,
+    appearanceStorage: storage,
     publicTransport: { closeAll() {} },
     heartbeatIntervalMs: 60_000,
   });
@@ -111,14 +113,17 @@ test("personal eligibility and list states drive the home create entry", async t
 test("uncertain create is journaled and survives app restart with the same operation ID", async t => {
   const h = await harness(t);
   await waitFor(() => h.store.getSnapshot().personal.status === "ready");
-  const result = await h.store.createPersonalBot(h.store.getSnapshot().personal.scope, "Private Helper", "moon:violet");
+  const result = await h.store.createPersonalBot(h.store.getSnapshot().personal.scope, "Private Helper", "moon:violet", "starClip");
   assert.equal(result.ok, false);
   const intent = h.store.getSnapshot().personal.createIntent;
   assert.ok(intent);
   assert.equal(intent.displayName, "Private Helper");
   assert.equal(intent.avatar, "moon:violet");
+  assert.equal(intent.accessory, "starClip");
   assert.equal(h.mutations.length, 1);
-  assert.equal(h.mutations[0].operationId, intent.operationId);
+  assert.deepEqual(h.mutations[0], {
+    type: "create", operationId: intent.operationId, displayName: "Private Helper", avatar: "moon:violet",
+  });
   assert.equal(canCreatePersonalBot(h.store.getSnapshot().personal), false);
 
   // A restart reconstructs the same unresolved request from device-scoped secure storage.
@@ -126,6 +131,48 @@ test("uncertain create is journaled and survives app restart with the same opera
   restarted.store.confirmRegistration({ registrationId, epoch: 1 });
   await waitFor(() => restarted.store.getSnapshot().personal.createIntent !== null);
   assert.equal(restarted.store.getSnapshot().personal.createIntent.operationId, intent.operationId);
+  assert.equal(restarted.store.getSnapshot().personal.createIntent.accessory, "starClip");
+
+  const botId = "personal_helper";
+  const ready = { nodeId, botId, displayName: intent.displayName, avatar: intent.avatar,
+    revision: 1, operationId: intent.operationId, state: "ready" };
+  await waitFor(() => !restarted.store.getSnapshot().personal.refreshing);
+  restarted.setDirectory({ schemaVersion: 1, creation: null, bots: [ready] });
+  await restarted.store.refreshPersonalDirectory();
+  const prefs = getBotHomePrefsStore(restarted.storage, restarted.session);
+  assert.equal(restarted.store.getSnapshot().personal.createIntent, null);
+  assert.deepEqual(botAppearancePreference(await prefs.load(), botPrefKey(nodeId, botId)), {
+    key: botPrefKey(nodeId, botId), avatar: null, accessory: "starClip",
+  });
+});
+
+test("an accepted create keeps its original intent until the accessory is saved", async t => {
+  const botId = "personal_accessory";
+  const h = await harness(t, {
+    mutate: mutation => ({ ok: true, value: {
+      nodeId, botId, revision: 1, state: "ready", operationId: mutation.operationId,
+      displayName: mutation.displayName, avatar: mutation.avatar,
+    } }),
+  });
+  await waitFor(() => h.store.getSnapshot().personal.status === "ready");
+  const scope = h.store.getSnapshot().personal.scope;
+  const save = h.storage.set;
+  h.storage.set = async (key, value) => {
+    if (key.endsWith(".appearance")) throw new Error("storage unavailable");
+    await save(key, value);
+  };
+  const first = await h.store.createPersonalBot(scope, "Decorated Bot", "wave:teal", "cape");
+  assert.equal(first.error, "storage");
+  const intent = h.store.getSnapshot().personal.createIntent;
+  assert.equal(intent.accessory, "cape");
+
+  h.storage.set = save;
+  const retry = await h.store.createPersonalBot(scope, "Changed draft", "star:amber", "bow");
+  assert.equal(retry.ok, true);
+  assert.deepEqual(h.mutations, [h.mutations[0], h.mutations[0]]);
+  assert.equal(h.store.getSnapshot().personal.createIntent, null);
+  const prefs = getBotHomePrefsStore(h.storage, h.session);
+  assert.equal(botAppearancePreference(await prefs.load(), botPrefKey(nodeId, botId)).accessory, "cape");
 });
 
 test("definitive create failure clears the journal and quota errors are user-visible", async t => {

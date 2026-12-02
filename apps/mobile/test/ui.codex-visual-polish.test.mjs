@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { BOT_PERSONAL_AVATAR_COLORS, BOT_PERSONAL_AVATAR_SHAPES } from "@dsh-mobile/protocol";
 
 import { classifyFileIcon, classifyToolKind } from "../src/ui/codex/file-icon-kind.ts";
 import {
@@ -9,7 +10,8 @@ import {
   stripMarkdownForPreview,
 } from "../src/ui/codex/turn-scrubber-model.ts";
 import {
-  assistantMonogram,
+  AVATAR_PRESETS,
+  botAvatarPreset,
   DEFAULT_ASSISTANT_NAME,
   isValidAvatarDataUri,
   MAX_AVATAR_DATA_URI_CHARS,
@@ -124,7 +126,7 @@ test("scrubberTickMetrics produces smooth fish-eye tick geometry around activeIn
   assert.deepEqual(scrubberTickMetrics(0, 4), { width: 5, opacity: 0.25, active: false });
 });
 
-test("appearance identity helpers sanitize assistant names, monograms, presets, and avatar data URIs", () => {
+test("appearance identity helpers sanitize assistant names and avatar data URIs", () => {
   assert.equal(normalizeAssistantName(null), "");
   assert.equal(normalizeAssistantName("   "), "");
   assert.equal(normalizeAssistantName("  Cetus\u0007   Helper \n Pro  "), "Cetus Helper Pro");
@@ -132,9 +134,6 @@ test("appearance identity helpers sanitize assistant names, monograms, presets, 
 
   assert.equal(resolveAssistantDisplayName(""), DEFAULT_ASSISTANT_NAME);
   assert.equal(resolveAssistantDisplayName("  小鲸助手 "), "小鲸助手");
-  assert.equal(assistantMonogram(""), "D");
-  assert.equal(assistantMonogram("alpha"), "A");
-  assert.equal(assistantMonogram("小鲸助手"), "小");
 
   assert.equal(isValidAvatarDataUri("data:image/jpeg;base64,AAAA=="), true);
   assert.equal(isValidAvatarDataUri("data:image/png;base64,iVBORw0KGgo="), true);
@@ -143,11 +142,32 @@ test("appearance identity helpers sanitize assistant names, monograms, presets, 
   assert.equal(isValidAvatarDataUri("file:///data/user/0/avatar.jpg"), false);
   assert.equal(isValidAvatarDataUri("data:image/svg+xml;base64,PHN2Zz4="), false);
   assert.equal(isValidAvatarDataUri("data:image/jpeg;base64," + "A".repeat(MAX_AVATAR_DATA_URI_CHARS)), false);
+});
 
-  assert.equal(normalizeAvatarPreset("spark", false), "spark");
+test("Bot avatars and assistant settings resolve the same presets and support saved identities", () => {
+  assert.deepEqual(AVATAR_PRESETS.map(preset => [preset.id, preset.avatar]), [
+    ["whale", "whale:blue"],
+    ["gpt", "wave:teal"],
+    ["claude", "star:amber"],
+    ["qwen", "spark:blue"],
+    ["glm", "leaf:slate"],
+    ["kimi", "moon:violet"],
+  ]);
+  for (const shape of BOT_PERSONAL_AVATAR_SHAPES) {
+    const preset = AVATAR_PRESETS.find(item => item.avatar.startsWith(`${shape}:`));
+    assert.ok(preset);
+    assert.equal(normalizeAvatarPreset(preset.id, false), preset.id);
+    for (const color of BOT_PERSONAL_AVATAR_COLORS) {
+      assert.equal(botAvatarPreset(`${shape}:${color}`), preset.id);
+    }
+  }
+  assert.equal(botAvatarPreset(null), null);
+  assert.equal(botAvatarPreset("wave:gold"), null);
+  for (const legacy of ["spark", "code", "bubble", "monogram", "unknown"]) {
+    assert.equal(normalizeAvatarPreset(legacy, true), "whale");
+  }
   assert.equal(normalizeAvatarPreset("custom", false), "whale");
   assert.equal(normalizeAvatarPreset("custom", true), "custom");
-  assert.equal(normalizeAvatarPreset("unknown", true), "whale");
 });
 
 test("buildWorkspaceGroups and flattenWorkspaceTree organize pinned, workspace, and unassigned hierarchy", () => {

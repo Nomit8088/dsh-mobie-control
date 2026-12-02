@@ -40,10 +40,11 @@ import { saveBytesToPhone } from "../preview/save-to-phone.ts";
 import type { ViewerMode } from "../preview/viewer/model.ts";
 import { createNativeSpeechInput } from "../speech/native.ts";
 import { useAppStore } from "../store/AppStoreProvider.tsx";
-import { botPrefKey } from "../store/bot-home-prefs.ts";
+import { botAppearancePreference, botPrefKey } from "../store/bot-home-prefs.ts";
 import type { BotLoadedDeliverable, BotStoreSnapshot } from "../store/bot-store.ts";
-import type { SessionAvatarStatus } from "../ui/brand/session-avatar-status.ts";
-import { BotAvatar, BotAvatarWithRing } from "../ui/codex/BotAvatar.tsx";
+import { resolveBotAppearance } from "../theme/bot-appearance.ts";
+import { ChatAvatar } from "../ui/brand/ChatAvatar.tsx";
+import { BotAvatar } from "../ui/codex/BotAvatar.tsx";
 import { BotConfirmationCard } from "../ui/codex/BotConfirmationCard.tsx";
 import { BotSchedulesSheet } from "../ui/codex/BotSchedulesSheet.tsx";
 import { humanizeBotTool, type BotToolPresentationKind } from "../ui/codex/bot-ui-helpers.ts";
@@ -78,6 +79,7 @@ import { ToastHost } from "../ui/components/ToastHost.tsx";
 import { KeyboardViewport } from "../ui/hooks/KeyboardViewport.tsx";
 import { useBotHomePrefs } from "../ui/hooks/useBotHomePrefs.ts";
 import { useScreenInsets } from "../ui/hooks/useScreenInsets.ts";
+import { ManagedBotAppearanceSheet } from "./ManagedBotAppearanceSheet.tsx";
 import { PersonalBotSettings } from "./PersonalBotSettings.tsx";
 
 export interface BotChatScreenProps {
@@ -144,35 +146,35 @@ function resolveDeliverablePreview(loaded: BotLoadedDeliverable): {
   };
 }
 
-function deriveBotAvatarStatus(input: {
+function deriveBotStatus(input: {
   connectionState: NonNullable<BotStoreSnapshot["active"]>["connectionState"] | undefined;
   offlineReadOnly: boolean;
   hasPendingConfirm: boolean;
   hasUnknownTurn: boolean;
   streaming: NonNullable<BotStoreSnapshot["active"]>["streaming"] | undefined;
-}): { ring: SessionAvatarStatus; label: string; tone: "online" | "warn" | "danger" | "muted" | "accent" } {
+}): { label: string; tone: "online" | "warn" | "danger" | "muted"; thinking?: true } {
   const { connectionState, offlineReadOnly, hasPendingConfirm, hasUnknownTurn, streaming } = input;
-  if (connectionState === "revoked") return { ring: "failed", label: "权限已收回", tone: "danger" };
-  if (connectionState === "error") return { ring: "failed", label: "连接异常", tone: "danger" };
-  if (connectionState === "connecting") return { ring: "connecting", label: "正在连接…", tone: "muted" };
-  if (connectionState === "reconnecting") return { ring: "disconnected", label: "正在重连续流…", tone: "warn" };
-  if (offlineReadOnly || connectionState === "offline") return { ring: "history", label: "离线只读", tone: "muted" };
-  if (hasUnknownTurn) return { ring: "approval", label: "结果待核对", tone: "warn" };
-  if (hasPendingConfirm) return { ring: "approval", label: "等待确认", tone: "warn" };
+  if (connectionState === "revoked") return { label: "权限已收回", tone: "danger" };
+  if (connectionState === "error") return { label: "连接异常", tone: "danger" };
+  if (connectionState === "connecting") return { label: "正在连接…", tone: "muted" };
+  if (connectionState === "reconnecting") return { label: "正在重连续流…", tone: "warn" };
+  if (offlineReadOnly || connectionState === "offline") return { label: "离线只读", tone: "muted" };
+  if (hasUnknownTurn) return { label: "结果待核对", tone: "warn" };
+  if (hasPendingConfirm) return { label: "等待确认", tone: "warn" };
   if (streaming) {
     const activeTool = streaming.tools.find(t => t.phase === "started" || t.phase === "progress");
     if (activeTool) {
       const kind = humanizeBotTool(activeTool).kind;
-      if (kind === "web" || kind === "search") return { ring: "searching", label: "正在检索浏览…", tone: "accent" };
-      return { ring: "processing", label: "正在处理…", tone: "accent" };
+      if (kind === "web" || kind === "search") return { label: "正在检索浏览…", tone: "muted" };
+      return { label: "正在处理…", tone: "muted" };
     }
     if (!streaming.text.trim() && streaming.reasoning.trim()) {
-      return { ring: "thinking", label: "正在思考…", tone: "accent" };
+      return { label: "正在思考…", tone: "muted", thinking: true };
     }
-    return { ring: "processing", label: "正在回复…", tone: "accent" };
+    return { label: "正在回复…", tone: "muted" };
   }
-  if (connectionState === "connected") return { ring: "completed", label: "在线", tone: "online" };
-  return { ring: "idle", label: "未连接", tone: "muted" };
+  if (connectionState === "connected") return { label: "在线", tone: "online" };
+  return { label: "未连接", tone: "muted" };
 }
 
 function BotToolGlyph({ kind, color }: { kind: BotToolPresentationKind; color: string }) {
@@ -231,6 +233,7 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
   const canConnect = lifecycle === undefined || lifecycle === "ready";
 
   const [detailsOpen, setDetailsOpen] = useState(false);
+  const [managedAppearanceOpen, setManagedAppearanceOpen] = useState(false);
   const [deliverablesSheetOpen, setDeliverablesSheetOpen] = useState(false);
   const [draft, setDraft] = useState("");
   const draftRef = useRef("");
@@ -522,16 +525,20 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
   const liveEntry = snapshot?.bots.find(item => item.nodeId === nodeId && item.bot.botId === botId);
   const cachedEntry = snapshot?.cachedBots.find(item => item.nodeId === nodeId && item.botId === botId);
   const title = personalItem?.displayName ?? liveEntry?.bot.displayName ?? cachedEntry?.displayName ?? active?.displayName ?? "Bot";
-  const avatar = personalItem?.avatar ?? liveEntry?.bot.avatar ?? cachedEntry?.avatar ?? null;
+  const savedAppearance = botAppearancePreference(prefs, currentBotKey);
+  const appearance = resolveBotAppearance(personalItem?.avatar ?? liveEntry?.bot.avatar ?? cachedEntry?.avatar,
+    personalItem ? { avatar: null, accessory: savedAppearance?.accessory ?? null } : savedAppearance);
+  const { avatar, accessory } = appearance;
+  const canEditManagedAppearance = Boolean(!personalItem && !revoked && (liveEntry || cachedEntry) && prefsStore);
   const currentModelLabel = (selectedModelId ? botModelName(selectedModelId).name : undefined) || modelOptions[0]?.label || undefined;
-  const identity = { name: title, avatar: <BotAvatar avatar={avatar} name={title} size={22} /> };
+  const identity = { name: title, avatar: <BotAvatar avatar={avatar} accessory={accessory} name={title} size={22} /> };
   const ownerScope = personal?.scope ?? null;
   const canManagePersonal =
     Boolean(personalItem) &&
     ownerScope !== null &&
     (lifecycle === "ready" || lifecycle === "failed" || lifecycle === "disabled");
 
-  const avatarMeta = deriveBotAvatarStatus({
+  const botStatus = deriveBotStatus({
     connectionState: active?.connectionState,
     offlineReadOnly,
     hasPendingConfirm: (active?.pendingConfirmations.length ?? 0) > 0,
@@ -570,7 +577,6 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
                 : "正在读取你的个人 Bot 状态。";
     const waitForStatus = lifecycle === "preparing" || lifecycle === "deleting" || lifecycle === "unverified";
     const retry = waitForStatus || lifecycle === "failed";
-    const stageRingStatus: SessionAvatarStatus = waitForStatus ? "connecting" : "failed";
 
     return (
       <View style={[styles.screen, { backgroundColor: colors.bg, paddingTop: insets.top }]}>
@@ -583,7 +589,7 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
           >
             <ChevronLeftIcon size={18} color={colors.text} />
           </Pressable>
-          <BotAvatarWithRing avatar={avatar} name={title} status={stageRingStatus} size={36} />
+          <BotAvatar avatar={avatar} accessory={accessory} name={title} size={36} />
           <View style={styles.headerTitleBox}>
             <Text accessibilityRole="header" numberOfLines={1} style={text(fonts.title, { color: colors.text, weight: "600" })}>
               {title}
@@ -616,7 +622,7 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
             gap: metrics.space.md,
           }}
         >
-          <BotAvatarWithRing avatar={avatar} name={title} status={stageRingStatus} size={82} />
+          <BotAvatar avatar={avatar} accessory={accessory} name={title} size={82} />
           {waitForStatus && !personal?.error ? <ActivityIndicator color={colors.textSecondary} /> : null}
           <Text accessibilityRole="header" accessibilityLiveRegion="polite" style={text(fonts.large, { color: colors.text, weight: "700", textAlign: "center" })}>
             {label}
@@ -645,6 +651,8 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
             item={personalItem}
             scope={ownerScope}
             store={botStore}
+            prefsStore={prefsStore}
+            savedAccessory={accessory}
             instructionsAvailable={false}
             summarySubtitle={summaryParts}
             workbenchToggle={workbenchToggle}
@@ -659,11 +667,11 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
   }
 
   const subColor =
-    avatarMeta.tone === "danger"
+    botStatus.tone === "danger"
       ? colors.danger
-      : avatarMeta.tone === "warn"
+      : botStatus.tone === "warn"
         ? colors.warn
-        : avatarMeta.tone === "online"
+        : botStatus.tone === "online"
           ? colors.online
           : colors.textSecondary;
 
@@ -706,7 +714,6 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
 
   return (
     <View style={[styles.screen, { backgroundColor: colors.bg, paddingTop: insets.top }]}>
-      {/* Slim Header: Back + Ringed BotAvatar + Title/Status + ONLY 2 right buttons (Schedules + ⋯) */}
       <View style={[styles.header, { backgroundColor: colors.bgHeader, borderBottomColor: colors.border }]}>
         <Pressable
           accessibilityRole="button"
@@ -721,7 +728,13 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
           <ChevronLeftIcon size={18} color={colors.text} />
         </Pressable>
 
-        <BotAvatarWithRing avatar={avatar} name={title} status={avatarMeta.ring} size={36} />
+        <ChatAvatar signals={{
+          idle: botStatus.tone === "online" && !active?.inFlightRequest,
+          thinking: botStatus.thinking,
+          completedTurnId: active?.completedTurnId,
+        }}>
+          {motion => <BotAvatar avatar={avatar} accessory={accessory} name={title} size={36} motion={motion} />}
+        </ChatAvatar>
 
         <View style={styles.headerTitleBox}>
           <Text accessibilityRole="header" numberOfLines={1} style={text(fonts.title, { color: colors.text, weight: "600" })}>
@@ -729,7 +742,7 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
           </Text>
           <View style={styles.headerMeta}>
             <Text numberOfLines={1} style={text(fonts.micro, { color: subColor, weight: "600" })}>
-              {avatarMeta.label}
+              {botStatus.label}
             </Text>
             {currentModelLabel && modelOptions.length <= 1 ? (
               <Text numberOfLines={1} style={text(fonts.micro, { color: colors.textTertiary, flexShrink: 1 })}>
@@ -805,7 +818,7 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
                 </>
               ) : (
                 <>
-                  <BotAvatar avatar={avatar} name={title} size={64} />
+                  <BotAvatar avatar={avatar} accessory={accessory} name={title} size={64} />
                   <Text style={text(fonts.title, { color: colors.text, weight: "600", textAlign: "center" })}>
                     {title}
                   </Text>
@@ -1141,6 +1154,8 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
           item={personalItem}
           scope={ownerScope}
           store={botStore}
+          prefsStore={prefsStore}
+          savedAccessory={accessory}
           instructionsAvailable={isConnected && caps.includes(BOT_CAP_PERSONAL_SETTINGS)}
           summarySubtitle={summaryParts}
           onReconnect={
@@ -1163,16 +1178,32 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
           }}
           onClose={() => setDetailsOpen(false)}
         />
+      ) : detailsOpen && managedAppearanceOpen && canEditManagedAppearance && prefsStore ? (
+        <ManagedBotAppearanceSheet
+          key={currentBotKey}
+          botKey={currentBotKey}
+          name={title}
+          appearance={appearance}
+          prefsStore={prefsStore}
+          onBack={() => setManagedAppearanceOpen(false)}
+          onClose={() => {
+            setManagedAppearanceOpen(false);
+            setDetailsOpen(false);
+          }}
+        />
       ) : (
         <CodexSheet
           visible={detailsOpen}
           title="Bot 详情"
           bottomInset={insets.bottom}
-          onClose={() => setDetailsOpen(false)}
+          onClose={() => {
+            setManagedAppearanceOpen(false);
+            setDetailsOpen(false);
+          }}
         >
           <View style={{ paddingHorizontal: metrics.space.xl, gap: metrics.space.md }}>
             <Card style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.md }}>
-              <BotAvatar avatar={avatar} name={title} size={46} />
+              <BotAvatar avatar={avatar} accessory={accessory} name={title} size={46} />
               <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
                 <Text numberOfLines={1} style={text(fonts.body, { color: colors.text, weight: "700" })}>
                   {title}
@@ -1193,6 +1224,10 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
                 />
               ) : null}
             </Card>
+
+            {canEditManagedAppearance ? (
+              <SheetRow title="更换形象" onPress={() => setManagedAppearanceOpen(true)} />
+            ) : null}
 
             {workbenchToggle ? (
               <Pressable
@@ -1244,7 +1279,7 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
             ) : null}
 
             <Hint>
-              {`连接状态：${avatarMeta.label}${active?.nodeDisplayName ? ` · 节点：${active.nodeDisplayName}` : ""}`}
+              {`连接状态：${botStatus.label}${active?.nodeDisplayName ? ` · 节点：${active.nodeDisplayName}` : ""}`}
             </Hint>
           </View>
         </CodexSheet>

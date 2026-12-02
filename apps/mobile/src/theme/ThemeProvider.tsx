@@ -17,6 +17,7 @@ import {
   type ThemeMode,
 } from "./types.ts";
 import {
+  DEFAULT_AVATAR_PRESET,
   isValidAvatarDataUri,
   normalizeAssistantName,
   normalizeAvatarPreset,
@@ -51,7 +52,7 @@ const DEFAULT_SETTINGS: AppearanceSettings = {
   showSessionActivities: true,
   showSessionTurnScrubber: true,
   assistantName: "",
-  assistantAvatarPreset: "whale",
+  assistantAvatarPreset: DEFAULT_AVATAR_PRESET,
 };
 
 export interface ThemeContextValue {
@@ -233,7 +234,7 @@ export function ThemeProvider({ settingsStore, children }: ThemeProviderProps) {
       if (dataUri !== null) {
         update({ assistantAvatarPreset: "custom" });
       } else if (currentSettings.current.assistantAvatarPreset === "custom") {
-        update({ assistantAvatarPreset: "whale" });
+        update({ assistantAvatarPreset: DEFAULT_AVATAR_PRESET });
       }
     },
     [settingsStore, update],
@@ -245,7 +246,7 @@ export function ThemeProvider({ settingsStore, children }: ThemeProviderProps) {
     pendingWrite.current = pendingWrite.current
       .then(() => settingsStore.delete(SETTINGS_AVATAR_STORAGE_KEY))
       .catch(() => undefined);
-    update({ assistantName: "", assistantAvatarPreset: "whale" });
+    update({ assistantName: "", assistantAvatarPreset: DEFAULT_AVATAR_PRESET });
   }, [settingsStore, update]);
 
   const resolvedScheme: ResolvedScheme =

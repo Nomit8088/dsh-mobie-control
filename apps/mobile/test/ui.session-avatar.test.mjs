@@ -3,9 +3,11 @@ import test from "node:test";
 
 import { snapshot, turnEnd, turnStart } from "../../../tools/reducer-fixtures/build.mjs";
 import { createChatReducer } from "../src/chat/index.ts";
+import { AVATAR_MOTION_CLIPS, chatAvatarAction } from "../src/ui/brand/avatar-motion.ts";
 import {
   SESSION_AVATAR_LABELS,
   deriveSessionAvatarStatus,
+  liveSessionAvatarCompletion,
   sessionAvatarFromChat,
   sessionAvatarRing,
 } from "../src/ui/brand/session-avatar-status.ts";
@@ -66,6 +68,37 @@ test("a live turn settlement updates the avatar without a notification or histor
   assert.equal(turnBoundary.running, true);
   reducer.applyEvent(turnEnd(2, 200, 1));
   assert.equal(sessionAvatarFromChat({ ...live, chat: reducer.getState() }), "completed");
+  assert.equal(liveSessionAvatarCompletion(reducer.getState()), "2");
+  reducer.applySnapshot(snapshot({ cursor: 2, records: [turnStart(1, 100, 1), turnEnd(2, 200, 1)] }), "session");
+  assert.equal(liveSessionAvatarCompletion(reducer.getState()), null);
+  const failed = { ...reducer.getState(), turnBoundary: { seq: 3, running: false, reason: { kind: "error" } } };
+  assert.equal(liveSessionAvatarCompletion(failed), null);
+});
+
+test("motion reacts once on entering thinking or on a new successful turn", () => {
+  const idle = { idle: true };
+  const thinking = { idle: false, thinking: true };
+  const success = { idle: true, completedTurnId: "one" };
+  assert.equal(chatAvatarAction(idle, thinking), "think");
+  assert.equal(chatAvatarAction(thinking, thinking), undefined);
+  assert.equal(chatAvatarAction(thinking, idle), undefined);
+  assert.equal(chatAvatarAction(thinking, success), "celebrate");
+  assert.equal(chatAvatarAction(success, success), undefined);
+  assert.equal(chatAvatarAction(success, { ...success, completedTurnId: "two" }), "celebrate");
+});
+
+test("avatar motions return to their resting pose and clear expression overlays", () => {
+  for (const { duration, poses, expressions } of Object.values(AVATAR_MOTION_CLIPS)) {
+    assert.deepEqual(poses[0], [0, 0, 0, 0, 1, 1]);
+    assert.deepEqual(poses.at(-1), [duration, 0, 0, 0, 1, 1]);
+    assert.ok(poses.every(([time], index) => index === 0 || time > poses[index - 1][0]));
+    for (const frames of Object.values(expressions)) {
+      assert.deepEqual(frames[0], [0, 0]);
+      assert.deepEqual(frames.at(-1), [duration, 0]);
+      assert.ok(frames.every(([time, opacity], index) =>
+        (index === 0 || time > frames[index - 1][0]) && opacity >= 0 && opacity <= 1));
+    }
+  }
 });
 
 function luminance(hex) {

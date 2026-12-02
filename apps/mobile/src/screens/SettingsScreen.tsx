@@ -10,8 +10,9 @@ import { useAppStore } from "../store/AppStoreProvider.tsx";
 import { emptyPlatformBackground, type PlatformBackgroundServiceState } from "../store/platform-background.ts";
 import { noComputersSubscription } from "../store/platform-computers.ts";
 import {
-  ASSISTANT_AVATAR_PRESETS,
+  AVATAR_PRESETS,
   DEFAULT_ASSISTANT_NAME,
+  DEFAULT_AVATAR_PRESET,
   MAX_ASSISTANT_NAME_LENGTH,
   normalizeAssistantName,
   resolveAssistantDisplayName,
@@ -19,6 +20,7 @@ import {
 import { pickCustomAvatarImage } from "../theme/avatar-picker.ts";
 import { type FontScaleName, type ThemeMode } from "../theme/types.ts";
 import { useTheme } from "../theme/ThemeProvider.tsx";
+import { AvatarPortrait } from "../ui/brand/AvatarPortrait.tsx";
 import { SessionAvatar } from "../ui/brand/SessionAvatar.tsx";
 import { CodexSwitch } from "../ui/codex/Controls.tsx";
 import { DiagnosticsCard } from "../ui/codex/DiagnosticsCard.tsx";
@@ -258,7 +260,7 @@ export function SettingsAppearanceScreen() {
   const normalizedDraft = normalizeAssistantName(draftName);
   const nameChanged = normalizedDraft !== settings.assistantName;
   const hasCustomIdentity =
-    settings.assistantName !== "" || settings.assistantAvatarPreset !== "whale" || assistantAvatarUri !== null;
+    settings.assistantName !== "" || settings.assistantAvatarPreset !== DEFAULT_AVATAR_PRESET || assistantAvatarUri !== null;
 
   const chooseCustomAvatar = () => {
     if (pickingAvatar) return;
@@ -295,7 +297,7 @@ export function SettingsAppearanceScreen() {
         <AppearanceSwitch label="记录转轮" subtitle="在会话右侧显示快速定位刻度与轮次缩略"
           value={settings.showSessionTurnScrubber} onValueChange={setShowSessionTurnScrubber} />
       </ManagementGroup>
-      <ManagementGroup title="会话助手标识" hint="自定义会话顶栏和助手回复左上角的头像图标与显示名称，仅保存在本机。">
+      <ManagementGroup title="会话助手标识" hint="设置工作台会话顶栏和助手回复使用的头像与名称，仅保存在本机。">
         <View style={{ padding: metrics.space.md, gap: metrics.space.md }}>
           <View style={{
             flexDirection: "row",
@@ -307,8 +309,8 @@ export function SettingsAppearanceScreen() {
             borderColor: colors.border,
             backgroundColor: colors.bgRow,
           }}>
-            <SessionAvatar status="processing" variant="header" nameOverride={draftName} />
-            <SessionAvatar status="history" variant="reply" nameOverride={draftName} />
+            <SessionAvatar status="processing" variant="header" />
+            <SessionAvatar status="history" variant="reply" />
             <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
               <Text numberOfLines={1} style={text(fonts.body, { color: colors.text, weight: "600" })}>
                 {resolveAssistantDisplayName(draftName)}
@@ -357,7 +359,7 @@ export function SettingsAppearanceScreen() {
           <View style={{ gap: metrics.space.xs }}>
             <Text style={text(fonts.small, { color: colors.textSecondary, weight: "600" })}>头像图标</Text>
             <View style={{ flexDirection: "row", flexWrap: "wrap", gap: metrics.space.sm }}>
-              {ASSISTANT_AVATAR_PRESETS.map((preset) => {
+              {AVATAR_PRESETS.map((preset) => {
                 const selected = settings.assistantAvatarPreset === preset.id;
                 return (
                   <Pressable
@@ -379,7 +381,7 @@ export function SettingsAppearanceScreen() {
                       gap: metrics.space.xs,
                     })}
                   >
-                    <SessionAvatar status="history" variant="reply" presetOverride={preset.id} nameOverride={draftName} />
+                    <AvatarPortrait preset={preset.id} size={32} />
                     <Text style={text(fonts.small, { color: selected ? colors.text : colors.textSecondary, weight: selected ? "600" : "400" })}>
                       {preset.label}
                     </Text>
@@ -405,7 +407,7 @@ export function SettingsAppearanceScreen() {
                     gap: metrics.space.xs,
                   })}
                 >
-                  <SessionAvatar status="history" variant="reply" presetOverride="custom" avatarUriOverride={assistantAvatarUri} />
+                  <SessionAvatar status="history" variant="reply" presetOverride="custom" />
                   <Text style={text(fonts.small, {
                     color: settings.assistantAvatarPreset === "custom" ? colors.text : colors.textSecondary,
                     weight: settings.assistantAvatarPreset === "custom" ? "600" : "400",

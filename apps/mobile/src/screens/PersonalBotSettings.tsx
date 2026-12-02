@@ -6,8 +6,12 @@ import {
   type BotPersonalItem,
   type BotPersonalMutation,
 } from "@dsh-mobile/protocol";
+import { botPrefKey, type BotHomePrefsStore } from "../store/bot-home-prefs.ts";
 import type { BotStore } from "../store/bot-store.ts";
-import { BotAvatar, BotIdentityFields } from "../ui/codex/BotAvatar.tsx";
+import { botAvatarPreset } from "../theme/appearance-identity.ts";
+import type { BotAvatarAccessory } from "../theme/bot-appearance.ts";
+import { BotIdentityFields } from "../ui/codex/BotAppearancePicker.tsx";
+import { BotAvatar } from "../ui/codex/BotAvatar.tsx";
 import { CodexSwitch } from "../ui/codex/Controls.tsx";
 import { ActionButton, Hint, text } from "../ui/codex/Primitives.tsx";
 import { CodexSheet, SheetRow } from "../ui/codex/Sheet.tsx";
@@ -34,6 +38,8 @@ export function PersonalBotSettings({
   item,
   scope,
   store,
+  prefsStore,
+  savedAccessory,
   instructionsAvailable,
   initialPage = "menu",
   summarySubtitle,
@@ -47,6 +53,8 @@ export function PersonalBotSettings({
   item: BotPersonalItem;
   scope: number;
   store: BotStore;
+  prefsStore: BotHomePrefsStore | null;
+  savedAccessory: BotAvatarAccessory | null;
   instructionsAvailable: boolean;
   initialPage?: PersonalBotSettingsPage;
   summarySubtitle?: string;
@@ -62,6 +70,11 @@ export function PersonalBotSettings({
   const [page, setPage] = useState<PersonalBotSettingsPage>(initialPage);
   const [name, setName] = useState(item.displayName);
   const [avatar, setAvatar] = useState(item.avatar);
+  const [accessoryDraft, setAccessoryDraft] = useState<BotAvatarAccessory | null>();
+  const pendingAccessory = useRef<BotAvatarAccessory | null | undefined>(undefined);
+  const accessory = accessoryDraft === undefined ? savedAccessory : accessoryDraft;
+  const sameShape = botAvatarPreset(avatar) === botAvatarPreset(item.avatar);
+  const sameProfile = sameShape && name.trim() === item.displayName;
   const [expectedRevision, setExpectedRevision] = useState(item.revision);
   const [busy, setBusy] = useState(false);
   const busyRef = useRef(false);
@@ -83,6 +96,7 @@ export function PersonalBotSettings({
       setExpectedRevision(pending?.expectedRevision ?? item.revision);
       setName(pending?.type === "update" ? pending.displayName : item.displayName);
       setAvatar(pending?.type === "update" ? pending.avatar : item.avatar);
+      setAccessoryDraft(pending?.type === "update" ? pendingAccessory.current : undefined);
       setInstructionsAttempt(0);
       setInstructionsRevision(null);
       setPage(initialPage);
@@ -117,6 +131,7 @@ export function PersonalBotSettings({
     if (next === "identity") {
       setName(pending?.type === "update" ? pending.displayName : item.displayName);
       setAvatar(pending?.type === "update" ? pending.avatar : item.avatar);
+      setAccessoryDraft(pending?.type === "update" ? pendingAccessory.current : undefined);
     }
     if (next === "instructions") {
       setInstructionsAttempt(0);
@@ -139,15 +154,23 @@ export function PersonalBotSettings({
     setError(null);
     Keyboard.dismiss();
     try {
+      if (store.getSnapshot().personal.scope !== scope) return;
+      if (!pending && type === "update" && sameProfile) {
+        if (!prefsStore || accessory === savedAccessory) return;
+        await prefsStore.setAppearance(botPrefKey(item.nodeId, item.botId), { avatar: null, accessory });
+        if (store.getSnapshot().personal.scope === scope) onClose();
+        return;
+      }
+      if (!pending) pendingAccessory.current = type === "update" && accessory !== savedAccessory ? accessory : undefined;
       const target = { nodeId: item.nodeId, botId: item.botId, expectedRevision };
       const operationId = pending?.operationId ?? (await store.newPersonalOperationId());
       const body: ProfileMutation =
         pending ??
         (type === "update"
-          ? { type, operationId, ...target, displayName: name.trim(), avatar }
+          ? { type, operationId, ...target, displayName: name.trim(), avatar: sameShape ? item.avatar : avatar }
           : { type, operationId, ...target });
       setPending(body);
-      const result = await store.mutatePersonalBot(scope, body);
+      const result = await store.mutatePersonalBot(scope, body, pendingAccessory.current);
       if (store.getSnapshot().personal.scope !== scope) return;
       if (result.ok) {
         setPending(null);
@@ -236,7 +259,7 @@ export function PersonalBotSettings({
               gap: metrics.space.md,
             }}
           >
-            <BotAvatar avatar={item.avatar} name={item.displayName} size={46} />
+            <BotAvatar avatar={item.avatar} accessory={savedAccessory} name={item.displayName} size={46} />
             <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
               <Text numberOfLines={1} style={text(fonts.body, { color: colors.text, weight: "700" })}>
                 {item.displayName}
@@ -324,9 +347,12 @@ export function PersonalBotSettings({
             <>
               <BotIdentityFields
                 name={name}
-                avatar={avatar}
+                appearance={{ avatar, accessory }}
                 onName={setName}
-                onAvatar={setAvatar}
+                onAppearance={next => {
+                  setAvatar(next.avatar);
+                  setAccessoryDraft(next.accessory);
+                }}
                 disabled={busy || !!pending}
                 onSubmit={validName ? () => void mutate("update") : undefined}
               />
@@ -338,7 +364,7 @@ export function PersonalBotSettings({
                   conflict ||
                   !validName ||
                   pending?.type === "delete" ||
-                  (!pending && name.trim() === item.displayName && avatar === item.avatar)
+                  (!pending && sameProfile && accessory === savedAccessory)
                 }
                 onPress={() => void mutate("update")}
               />

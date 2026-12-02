@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import type { BotHomePrefsState, BotHomePrefsStore } from "../../store/bot-home-prefs.ts";
 import { canCreatePersonalBot, type BotStoreSnapshot } from "../../store/bot-store.ts";
+import { ManagedBotAppearanceSheet } from "../../screens/ManagedBotAppearanceSheet.tsx";
 import { BotAvatar } from "./BotAvatar.tsx";
 import { BotContextMenu, type BotContextMenuTarget } from "./BotContextMenu.tsx";
 import { botPresenceKind, resolveDisplayBots, type DisplayBotRow } from "./BotHomeSection.tsx";
@@ -40,10 +41,11 @@ export function WorkbenchBotsSection({
   const colors = useCodexColors();
   const fonts = useCodexFonts();
   const [menuTarget, setMenuTarget] = useState<BotContextMenuTarget | null>(null);
+  const [managedAppearanceKey, setManagedAppearanceKey] = useState<string | null>(null);
 
   if (prefs.workbenchKeys.length === 0) return null;
 
-  const allRows = resolveDisplayBots(snapshot);
+  const allRows = resolveDisplayBots(snapshot, prefs);
   const rowByKey = new Map(allRows.map(row => [row.key, row]));
   const optedRows = prefs.workbenchKeys
     .map(key => rowByKey.get(key))
@@ -51,6 +53,7 @@ export function WorkbenchBotsSection({
 
   if (optedRows.length === 0) return null;
 
+  const managedAppearanceRow = optedRows.find(row => row.key === managedAppearanceKey && !row.isPersonal);
   const collapsed = prefs.workbenchBotsCollapsed;
   const onlineRows = optedRows.filter(row => row.status !== "offline");
   const offlineRows = optedRows.filter(row => row.status === "offline");
@@ -69,6 +72,7 @@ export function WorkbenchBotsSection({
       botId: row.botId,
       displayName: row.displayName,
       avatar: row.avatar,
+      accessory: row.accessory,
       isPersonal: row.isPersonal,
       canEditPersonal: false,
       canDeletePersonal: false,
@@ -124,7 +128,7 @@ export function WorkbenchBotsSection({
                   { backgroundColor: pressed ? colors.bgRow : "transparent" },
                 ]}
               >
-                <BotAvatar avatar={row.avatar} name={row.displayName} size={38} presence={botPresenceKind(row)} />
+                <BotAvatar avatar={row.avatar} accessory={row.accessory} name={row.displayName} size={38} presence={botPresenceKind(row)} />
                 <View style={styles.botBody}>
                   <View style={styles.botTop}>
                     <Text numberOfLines={1} style={text(fonts.body, { color: colors.text, weight: "600", flex: 1 })}>
@@ -179,6 +183,10 @@ export function WorkbenchBotsSection({
             onToast?.(`已从工作台移除「${target.displayName}」`, "info");
           });
         }}
+        onEditAppearance={menuTarget && !menuTarget.isPersonal && prefsStore ? () => {
+          setManagedAppearanceKey(menuTarget.key);
+          setMenuTarget(null);
+        } : undefined}
         onOpenMore={() => {
           if (!menuTarget) return;
           const target = menuTarget;
@@ -186,6 +194,16 @@ export function WorkbenchBotsSection({
           onOpenBot(target.nodeId, target.botId);
         }}
       />
+      {managedAppearanceRow && prefsStore ? (
+        <ManagedBotAppearanceSheet
+          key={managedAppearanceRow.key}
+          botKey={managedAppearanceRow.key}
+          name={managedAppearanceRow.displayName}
+          appearance={managedAppearanceRow}
+          prefsStore={prefsStore}
+          onClose={() => setManagedAppearanceKey(null)}
+        />
+      ) : null}
     </View>
   );
 }

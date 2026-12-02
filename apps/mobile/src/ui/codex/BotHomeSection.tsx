@@ -1,7 +1,9 @@
 import { useState } from "react";
 import { ActivityIndicator, Pressable, StyleSheet, Text, View } from "react-native";
-import type { AppBotDirectoryItem, BotCapabilityPack, BotPersonalItem } from "@dsh-mobile/protocol";
-import { botPrefKey, type BotHomePrefsState, type BotHomePrefsStore } from "../../store/bot-home-prefs.ts";
+import { BOT_PERSONAL_DEFAULT_AVATAR, type AppBotDirectoryItem, type BotCapabilityPack, type BotPersonalItem } from "@dsh-mobile/protocol";
+import { botAppearancePreference, botPrefKey, DEFAULT_BOT_HOME_PREFS, type BotHomePrefsState, type BotHomePrefsStore } from "../../store/bot-home-prefs.ts";
+import { resolveBotAppearance, type BotAppearance } from "../../theme/bot-appearance.ts";
+import { ManagedBotAppearanceSheet } from "../../screens/ManagedBotAppearanceSheet.tsx";
 import { canCreatePersonalBot, type BotStore, type BotStoreSnapshot } from "../../store/bot-store.ts";
 import type { CachedBotSummary } from "../../store/bot-cache.ts";
 import { PersonalBotSettings, type PersonalBotSettingsPage } from "../../screens/PersonalBotSettings.tsx";
@@ -13,7 +15,7 @@ import { personalBotError, personalBotStateLabel } from "./personal-bot-view.ts"
 import { failureLabel } from "./platform-account-view.ts";
 import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
 
-export interface DisplayBotRow {
+export interface DisplayBotRow extends BotAppearance {
   readonly key: string;
   readonly nodeId: string;
   readonly botId: string;
@@ -21,7 +23,6 @@ export interface DisplayBotRow {
   readonly nodeDisplayName: string;
   readonly description: string;
   readonly packs: readonly BotCapabilityPack[];
-  readonly avatar: string | null;
   readonly isPersonal: boolean;
   readonly personalItem?: BotPersonalItem;
   readonly personalState?: BotPersonalItem["state"];
@@ -33,6 +34,7 @@ export interface DisplayBotRow {
 function mergeManagedBots(
   live: readonly AppBotDirectoryItem[],
   cached: readonly CachedBotSummary[],
+  prefs: BotHomePrefsState,
 ): DisplayBotRow[] {
   const cacheMap = new Map(cached.map(item => [botPrefKey(item.nodeId, item.botId), item]));
   if (live.length > 0) {
@@ -44,7 +46,7 @@ function mergeManagedBots(
         nodeId: item.nodeId,
         botId: item.bot.botId,
         displayName: item.bot.displayName,
-        avatar: item.bot.avatar,
+        ...resolveBotAppearance(item.bot.avatar, botAppearancePreference(prefs, key)),
         nodeDisplayName: item.nodeDisplayName,
         description: item.bot.description ?? "",
         packs: item.bot.capabilityPacks,
@@ -60,7 +62,7 @@ function mergeManagedBots(
     nodeId: bot.nodeId,
     botId: bot.botId,
     displayName: bot.displayName,
-    avatar: bot.avatar,
+    ...resolveBotAppearance(bot.avatar, botAppearancePreference(prefs, botPrefKey(bot.nodeId, bot.botId))),
     nodeDisplayName: bot.nodeDisplayName,
     description: bot.description,
     packs: bot.capabilityPacks,
@@ -72,10 +74,10 @@ function mergeManagedBots(
 }
 
 /** Merge personal Bots and managed authorized Bots into one de-duplicated ordered list. */
-export function resolveDisplayBots(snapshot: BotStoreSnapshot | null): DisplayBotRow[] {
+export function resolveDisplayBots(snapshot: BotStoreSnapshot | null, prefs = DEFAULT_BOT_HOME_PREFS): DisplayBotRow[] {
   if (!snapshot) return [];
   const unsupported = snapshot.directoryStatus === "unsupported";
-  const managed = unsupported ? [] : mergeManagedBots(snapshot.bots ?? [], snapshot.cachedBots ?? []);
+  const managed = unsupported ? [] : mergeManagedBots(snapshot.bots ?? [], snapshot.cachedBots ?? [], prefs);
   const personalBots = snapshot.personal?.directory?.bots ?? [];
   const managedByKey = new Map(managed.map(row => [row.key, row]));
 
@@ -91,6 +93,7 @@ export function resolveDisplayBots(snapshot: BotStoreSnapshot | null): DisplayBo
         botId: item.botId,
         displayName: item.displayName,
         avatar: item.avatar,
+        accessory: botAppearancePreference(prefs, key)?.accessory ?? null,
         nodeDisplayName: "个人 Bot",
         description: match?.description ?? "",
         packs: match?.packs ?? [],
@@ -191,12 +194,14 @@ export function BotHomeSection({
     initialPage: PersonalBotSettingsPage;
   } | null>(null);
 
-  const allRows = resolveDisplayBots(snapshot);
+  const [managedAppearanceKey, setManagedAppearanceKey] = useState<string | null>(null);
+  const allRows = resolveDisplayBots(snapshot, prefs);
   const pinnedSet = new Set(prefs.pinnedKeys);
   const workbenchSet = new Set(prefs.workbenchKeys);
 
   // Preserve user pin order for top big-avatar stage.
   const rowByKey = new Map(allRows.map(row => [row.key, row]));
+  const managedAppearanceRow = managedAppearanceKey ? rowByKey.get(managedAppearanceKey) : undefined;
   const pinnedRows = prefs.pinnedKeys
     .map(key => rowByKey.get(key))
     .filter((row): row is DisplayBotRow => row !== undefined);
@@ -245,6 +250,7 @@ export function BotHomeSection({
       botId: row.botId,
       displayName: row.displayName,
       avatar: row.avatar,
+      accessory: row.accessory,
       isPersonal: row.isPersonal,
       canEditPersonal: canEdit,
       canDeletePersonal: canDelete,
@@ -300,7 +306,7 @@ export function BotHomeSection({
           },
         ]}
       >
-        <BotAvatar avatar={row.avatar} name={row.displayName} size={46} presence={presence} />
+        <BotAvatar avatar={row.avatar} accessory={row.accessory} name={row.displayName} size={46} presence={presence} />
         <View style={styles.rowBody}>
           <View style={styles.rowTop}>
             <Text numberOfLines={1} style={text(fonts.title, { color: colors.text, weight: "600", flex: 1 })}>
@@ -356,7 +362,7 @@ export function BotHomeSection({
                 },
               ]}
             >
-              <BotAvatar avatar={row.avatar} name={row.displayName} size={74} pinBadge />
+              <BotAvatar avatar={row.avatar} accessory={row.accessory} name={row.displayName} size={74} pinBadge />
               <Text numberOfLines={1} style={text(fonts.small, { color: colors.text, weight: "600", textAlign: "center", maxWidth: 92 })}>
                 {row.displayName}
               </Text>
@@ -456,7 +462,7 @@ export function BotHomeSection({
       {/* Gentle Empty State */}
       {showEmpty ? (
         <View style={styles.emptyStage}>
-          <BotAvatar avatar="wave:amber" name="Bot" size={76} />
+          <BotAvatar avatar={BOT_PERSONAL_DEFAULT_AVATAR} name="Bot" size={76} />
           <Text accessibilityRole="header" style={text(fonts.large, { color: colors.text, weight: "700", textAlign: "center" })}>
             {canCreate ? "创建你的第一个个人 Bot" : "暂无可用远端 Bot"}
           </Text>
@@ -507,6 +513,10 @@ export function BotHomeSection({
             : undefined
         }
         onEditIdentity={menuTarget?.canEditPersonal ? () => openPersonalSettings(menuTarget, "identity") : undefined}
+        onEditAppearance={menuTarget && !menuTarget.isPersonal && prefsStore ? () => {
+          setManagedAppearanceKey(menuTarget.key);
+          setMenuTarget(null);
+        } : undefined}
         onEditInstructions={
           menuTarget?.canEditPersonal
             ? () => {
@@ -542,13 +552,24 @@ export function BotHomeSection({
         }
       />
 
-      {/* PersonalBotSettings launched straight from Home Long-Press Menu */}
+      {managedAppearanceRow && !managedAppearanceRow.isPersonal && prefsStore ? (
+        <ManagedBotAppearanceSheet
+          key={managedAppearanceRow.key}
+          botKey={managedAppearanceRow.key}
+          name={managedAppearanceRow.displayName}
+          appearance={managedAppearanceRow}
+          prefsStore={prefsStore}
+          onClose={() => setManagedAppearanceKey(null)}
+        />
+      ) : null}
       {settingsState && personal?.scope != null ? (
         <PersonalBotSettings
           visible
           item={botStore.findPersonalBot(settingsState.item.nodeId, settingsState.item.botId) ?? settingsState.item}
           scope={personal.scope}
           store={botStore}
+          prefsStore={prefsStore}
+          savedAccessory={botAppearancePreference(prefs, botPrefKey(settingsState.item.nodeId, settingsState.item.botId))?.accessory ?? null}
           instructionsAvailable={false}
           initialPage={settingsState.initialPage}
           workbenchToggle={

@@ -133,7 +133,7 @@ async function createBotTestHarness(t, options = {}) {
   let activeTurnSnapshot = null;
   let pendingConfirmations = [];
   let turnHandler = null;
-  let subscribeReplayEvents = [];
+  let subscribeReplay = { active: false, events: [], liveEvents: [] };
 
   const wss = new WebSocketServer({ port: 0, host: "127.0.0.1", path: BOT_PROTOCOL_PATH });
   await new Promise(resolve => wss.once("listening", resolve));
@@ -145,7 +145,7 @@ async function createBotTestHarness(t, options = {}) {
     await new Promise(resolve => wss.close(resolve));
   });
 
-  wss.on("connection", ws => {
+  wss.on("connection", (ws, request) => {
     activeSockets.add(ws);
     ws.on("close", () => activeSockets.delete(ws));
     let phase = "await_offer";
@@ -321,11 +321,16 @@ async function createBotTestHarness(t, options = {}) {
           activeTurnSnapshot = null;
           return replyOk({ cancelled: true });
         case "bot/turn/subscribe": {
-          const afterSeq = clientFrame.args.afterSeq ?? 0;
-          replyOk({ subscribed: true, turnId: clientFrame.args.turnId });
-          for (const evt of subscribeReplayEvents) {
-            if (evt.seq > afterSeq) ws.send(encodeBotFrame(evt));
-          }
+          const { turnId, afterSeq = 0 } = clientFrame.args;
+          const { active, events, liveEvents } = subscribeReplay;
+          const turnEvents = events.filter(evt => evt.turnId === turnId);
+          const replay = turnEvents.filter(evt => evt.seq > afterSeq);
+          const lastSeq = turnEvents.at(-1)?.seq ?? 0;
+          // TCP can deliver the subscribe response and pushes in one read.
+          request.socket.cork();
+          replyOk({ subscribed: true, turnId, active, lastSeq, replayed: replay.length, gap: false });
+          for (const evt of [...replay, ...liveEvents]) ws.send(encodeBotFrame(evt));
+          request.socket.uncork();
           return;
         }
         case "bot/confirm/respond": {
@@ -530,7 +535,9 @@ async function createBotTestHarness(t, options = {}) {
     setConnectOffline: v => { connectOffline = v; },
     setTurnHandler: fn => { turnHandler = fn; },
     setActiveTurnSnapshot: snap => { activeTurnSnapshot = snap; },
-    setSubscribeReplayEvents: evts => { subscribeReplayEvents = evts; },
+    setSubscribeReplayEvents: (events, { active = false, liveEvents = [] } = {}) => {
+      subscribeReplay = { active, events, liveEvents };
+    },
     setPendingConfirmations: list => { pendingConfirmations = list; },
   };
 }
@@ -604,10 +611,12 @@ test("BotStore completes 4-step Ed25519 handshake, streams turns, persists BotCa
   await h.store.openBot(h.nodeId, h.botId);
   assert.equal(h.store.getSnapshot().active?.connectionState, "connected", `lastError: ${h.store.getSnapshot().active?.lastError}`);
   assert.equal(h.store.getSnapshot().active?.messages.length, 2);
+  assert.equal(h.store.getSnapshot().active?.completedTurnId, null);
 
   const sent = await h.store.sendMessage("帮我查一下最新进展");
   assert.equal(sent.ok, true);
   await waitFor(() => h.store.getSnapshot().active?.streaming === null && h.store.getSnapshot().active?.messages.some(m => m.text.includes("一切顺利")));
+  assert.equal(h.store.getSnapshot().active?.completedTurnId, "turn_stream_1");
   await h.cache.flush();
 
   // Close and reopen while offline -> must show encrypted BotCache in offlineReadOnly mode!
@@ -618,6 +627,85 @@ test("BotStore completes 4-step Ed25519 handshake, streams turns, persists BotCa
   assert.equal(offlineActive?.offlineReadOnly, true);
   assert.equal(offlineActive?.connectionState, "offline");
   assert.ok(offlineActive?.messages.some(m => m.text.includes("一切顺利")));
+  assert.equal(offlineActive?.completedTurnId, null);
+});
+
+test("BotStore signals each successful live turn once and preserves it through history updates", async t => {
+  const h = await createBotTestHarness(t);
+  await h.store.openBot(h.nodeId, h.botId);
+  const completedTurnId = () => h.store.getSnapshot().active?.completedTurnId;
+  assert.equal(completedTurnId(), null);
+
+  h.setTurnHandler((_ws, _frame, replyOk) => {
+    replyOk({ turnId: "turn_ledger", status: "completed", replayed: true });
+  });
+  assert.equal((await h.store.sendMessage("ledger replay")).status, "completed");
+  assert.equal(completedTurnId(), null);
+
+  async function pushTerminal(turnId, status, text = turnId) {
+    const frame = {
+      t: "bot/turn/terminal", turnId, status, text, threadId: "thr_main",
+      requestId: `req_${turnId}`, seq: 1, finishedAt: Date.now(),
+    };
+    for (const sock of h.activeSockets) sock.send(encodeBotFrame(frame));
+    await waitFor(() => h.store.getSnapshot().active?.messages.some(m => m.text === text));
+  }
+
+  await pushTerminal("turn_failed", "failed");
+  assert.equal(completedTurnId(), null);
+  await pushTerminal("turn_live_1", "completed");
+  assert.equal(completedTurnId(), "turn_live_1");
+  for (const status of ["cancelled", "incomplete", "unknown"]) {
+    await pushTerminal(`turn_${status}`, status);
+    assert.equal(completedTurnId(), "turn_live_1");
+  }
+  await h.store.reconcileUnknownTurn();
+  assert.equal(completedTurnId(), "turn_live_1");
+  await pushTerminal("turn_live_2", "completed");
+  assert.equal(completedTurnId(), "turn_live_2");
+  await pushTerminal("turn_live_2", "completed", "duplicate of latest turn");
+  await pushTerminal("turn_live_1", "completed", "duplicate of older turn");
+  assert.equal(completedTurnId(), "turn_live_2");
+});
+
+test("BotStore distinguishes buffered completion from a live completion after reconnect", async t => {
+  const h = await createBotTestHarness(t);
+  const snapshotTurn = turnId => ({
+    turnId, requestId: `req_${turnId}`, threadId: "thr_main", status: "running",
+    model: "deepseek-chat", startedAt: Date.now(), lastSeq: 1,
+  });
+  const terminal = turnId => ({
+    t: "bot/turn/terminal", turnId, requestId: `req_${turnId}`, threadId: "thr_main",
+    seq: 2, status: "completed", text: turnId, finishedAt: Date.now(),
+  });
+  let projectedReplay = false;
+  const completions = new Set();
+  t.after(h.store.subscribe(() => {
+    const active = h.store.getSnapshot().active;
+    if (!active) return;
+    completions.add(active.completedTurnId);
+    projectedReplay ||= active.messages.some(m => m.text === "turn_buffered");
+  }));
+
+  h.setActiveTurnSnapshot(snapshotTurn("turn_buffered"));
+  h.setSubscribeReplayEvents([terminal("turn_buffered")]);
+  await h.store.openBot(h.nodeId, h.botId);
+  await waitFor(() => projectedReplay);
+  assert.deepEqual([...completions], [null]);
+
+  h.setActiveTurnSnapshot(snapshotTurn("turn_resumed"));
+  h.setSubscribeReplayEvents([
+    { t: "bot/turn/delta", turnId: "turn_resumed", threadId: "thr_main", seq: 1, kind: "text", delta: "partial", at: Date.now() },
+  ], { active: true, liveEvents: [terminal("turn_resumed")] });
+  await h.store.reconnectActive();
+  await waitFor(() => h.store.getSnapshot().active?.completedTurnId === "turn_resumed");
+  assert.deepEqual([...completions], [null, "turn_resumed"]);
+
+  h.setActiveTurnSnapshot(null);
+  h.setSubscribeReplayEvents([terminal("turn_resumed")]);
+  await h.store.reconnectActive();
+  assert.equal(h.rpcCalls.filter(c => c.method === "bot/turn/subscribe").at(-1)?.args.afterSeq, 2);
+  assert.equal(h.store.getSnapshot().active?.completedTurnId, "turn_resumed");
 });
 
 test("BotStore rejects spoofed node-proof with auth/node-key-mismatch", async t => {

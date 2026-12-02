@@ -1,12 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  botAppearancePreference,
   botHomePrefsStorageKey,
   botPrefKey,
   createBotHomePrefsStore,
   DEFAULT_BOT_HOME_PREFS,
   parseBotHomePrefs,
 } from "../src/store/bot-home-prefs.ts";
+import { BOT_AVATAR_ACCESSORIES, resolveBotAppearance } from "../src/theme/bot-appearance.ts";
 import {
   buildPresetCron,
   describeBotSchedule,
@@ -87,6 +89,40 @@ test("parseBotHomePrefs falls back safely on malformed input", () => {
   assert.deepEqual(sanitized.workbenchKeys, ["bn:2"]);
   assert.equal(sanitized.homeMode, "workbench");
   assert.equal(sanitized.workbenchBotsCollapsed, false);
+});
+
+test("Bot appearances retain per-account and per-Bot choices with a Cetus fallback", async () => {
+  const storage = createMemoryStore();
+  const scope = { platformOrigin: "https://platform.example.com", accountId: "acc_1" };
+  const store = createBotHomePrefsStore(storage, scope);
+  const key = botPrefKey("bn_1", "assistant");
+  const personal = botPrefKey("bn_1", "personal");
+  const appearance = (avatar, botKey = key, prefs = store) =>
+    resolveBotAppearance(avatar, botAppearancePreference(prefs.getSnapshot(), botKey));
+
+  assert.deepEqual(BOT_AVATAR_ACCESSORIES.map(item => item.id), [null, "scarf", "glasses", "bow", "topHat", "starClip", "cape"]);
+  assert.deepEqual(appearance(null), { avatar: "whale:blue", accessory: null });
+  const selected = { avatar: "moon:violet", accessory: "topHat" };
+  await Promise.all([store.setAppearance(key, selected), store.setAppearance(personal, { avatar: null, accessory: "cape" }), store.togglePinned(key)]);
+  assert.deepEqual(appearance(null), selected);
+  assert.deepEqual(appearance("spark:blue", personal), { avatar: "spark:blue", accessory: "cape" });
+
+  const restarted = createBotHomePrefsStore(storage, scope);
+  await restarted.load();
+  assert.deepEqual(appearance(null, key, restarted), selected);
+  assert.deepEqual(restarted.getSnapshot().pinnedKeys, [key]);
+  const other = createBotHomePrefsStore(storage, { ...scope, accountId: "acc_2" });
+  await other.load();
+  assert.deepEqual(appearance("invalid", key, other), { avatar: "whale:blue", accessory: null });
+
+  await assert.rejects(restarted.setAppearance(key, { avatar: null, accessory: "headset" }), /Invalid Bot appearance/);
+  const save = storage.set;
+  storage.set = async () => { throw new Error("write failed"); };
+  await assert.rejects(restarted.setAppearance(key, { avatar: "wave:teal", accessory: "bow" }), /write failed/);
+  assert.deepEqual(appearance(null, key, restarted), selected);
+  storage.set = save;
+  await restarted.removeKey(key);
+  assert.deepEqual(appearance(null, key, restarted), { avatar: "whale:blue", accessory: null });
 });
 
 test("humanizeBotTool maps browser, SSRF block, search, and schedule steps cleanly", () => {

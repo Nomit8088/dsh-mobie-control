@@ -3,11 +3,11 @@ import { Keyboard, Text, View } from "react-native";
 import {
   BOT_PERSONAL_DEFAULT_AVATAR,
   BOT_PERSONAL_MAX_NAME,
-  type BotPersonalAvatar,
   type BotPersonalItem,
 } from "@dsh-mobile/protocol";
 import { canCreatePersonalBot, type BotStore } from "../store/bot-store.ts";
-import { BotIdentityFields } from "../ui/codex/BotAvatar.tsx";
+import type { BotAppearance } from "../theme/bot-appearance.ts";
+import { BotIdentityFields } from "../ui/codex/BotAppearancePicker.tsx";
 import { ManagementPage } from "../ui/codex/ManagementPage.tsx";
 import { ActionButton, Badge, Card, Hint, text } from "../ui/codex/Primitives.tsx";
 import { personalBotError } from "../ui/codex/personal-bot-view.ts";
@@ -30,7 +30,8 @@ export function CreatePersonalBotScreen({
   const { personal } = useSyncExternalStore(store.subscribe, store.getSnapshot);
   const intent = personal.createIntent;
   const [name, setName] = useState(intent?.displayName ?? "");
-  const [avatar, setAvatar] = useState<BotPersonalAvatar>(intent?.avatar ?? BOT_PERSONAL_DEFAULT_AVATAR);
+  const [appearance, setAppearance] = useState<BotAppearance>({ avatar: BOT_PERSONAL_DEFAULT_AVATAR, accessory: null });
+  const draftAppearance = intent ? { avatar: intent.avatar, accessory: intent.accessory ?? null } : appearance;
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const submitting = useRef(false);
@@ -59,7 +60,7 @@ export function CreatePersonalBotScreen({
     setError(null);
     Keyboard.dismiss();
     try {
-      const result = await store.createPersonalBot(scope, canonicalName, intent?.avatar ?? avatar);
+      const result = await store.createPersonalBot(scope, canonicalName, draftAppearance.avatar, draftAppearance.accessory);
       if (result.ok) onAccepted(result.value);
       else if (store.getSnapshot().personal.scope === scope) setError(personalBotError(result));
     } finally {
@@ -89,10 +90,9 @@ export function CreatePersonalBotScreen({
 
         <BotIdentityFields
           name={intent?.displayName ?? name}
-          avatar={intent?.avatar ?? avatar}
-          subtitle="仅你的账号专属 · 独立记忆与定时例程"
+          appearance={draftAppearance}
           onName={setName}
-          onAvatar={setAvatar}
+          onAppearance={setAppearance}
           disabled={busy || !!intent || !!matched || !scopeCurrent}
           onSubmit={() => void submit()}
         />

@@ -206,6 +206,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
         pinnedTransport: botTailnetTransport,
         cache: localBotCache,
         personalStorage: platformStorage,
+        appearanceStorage: settingsStore,
       });
       localBotStore.syncSession();
       botStore = localBotStore;

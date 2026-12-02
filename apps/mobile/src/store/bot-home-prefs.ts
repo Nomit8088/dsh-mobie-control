@@ -4,17 +4,20 @@
  * Isolation & security invariants:
  *  - Strictly keyed by SHA-256(`[platformOrigin, accountId]`) so switching accounts
  *    or platforms never leaks pinned/workbench Bot preferences.
- *  - Stores ONLY opaque `"${nodeId}:${botId}"` keys and UI booleans/mode strings.
+ *  - Stores opaque `"${nodeId}:${botId}"` keys and local UI choices, including appearance.
  *    Never stores messages, prompts, credentials, or tokens.
  *  - Consumers MUST intersect `pinnedKeys` / `workbenchKeys` with the live authorized
  *    Bot directory; revoked or deleted Bots vanish automatically without trusting
  *    stale local keys.
  *  - Zero React Native imports so `node --test` exercises every path directly.
  */
-import { utf8 } from "@dsh-mobile/protocol";
+import { isBotPersonalAvatar, utf8 } from "@dsh-mobile/protocol";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
 import type { KeyValueStore } from "../contracts/storage.ts";
+import { isBotAvatarAccessory, type BotAppearancePreference } from "../theme/bot-appearance.ts";
+
+type BotAppearanceEntry = BotAppearancePreference & { readonly key: string };
 
 export type DualHomeMode = "workbench" | "bots";
 
@@ -28,8 +31,10 @@ export interface BotHomePrefsState {
   readonly workbenchKeys: readonly string[];
   readonly homeMode: DualHomeMode;
   readonly workbenchBotsCollapsed: boolean;
+  readonly appearances: readonly BotAppearanceEntry[];
 }
 
+const MAX_APPEARANCES = 256;
 const VERSION = 1;
 const MAX_KEYS = 64;
 const MAX_KEY_CHARS = 256;
@@ -40,7 +45,12 @@ export const DEFAULT_BOT_HOME_PREFS: BotHomePrefsState = Object.freeze({
   workbenchKeys: Object.freeze([]),
   homeMode: "workbench",
   workbenchBotsCollapsed: false,
+  appearances: Object.freeze([]),
 });
+
+export function botAppearancePreference(state: BotHomePrefsState, key: string): BotAppearancePreference | undefined {
+  return state.appearances.find(item => item.key === key);
+}
 
 export function botPrefKey(nodeId: string, botId: string): string {
   return `${nodeId}:${botId}`;
@@ -54,14 +64,16 @@ export function botHomePrefsStorageKey(scope: BotHomePrefsScope): string {
   return `dsh-mobile.bot-home-prefs.v1.${bytesToHex(sha256(utf8(JSON.stringify(fields))))}`;
 }
 
+function validBotKey(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && value.length <= MAX_KEY_CHARS && !/[\p{Cc}\p{Cs}]/u.test(value);
+}
+
 function sanitizeKeyList(raw: unknown): readonly string[] {
   if (!Array.isArray(raw)) return [];
   const seen = new Set<string>();
   const out: string[] = [];
   for (const entry of raw) {
-    if (typeof entry !== "string" || entry.length === 0 || entry.length > MAX_KEY_CHARS) continue;
-    if (/[\p{Cc}\p{Cs}]/u.test(entry)) continue;
-    if (seen.has(entry)) continue;
+    if (!validBotKey(entry) || seen.has(entry)) continue;
     seen.add(entry);
     out.push(entry);
     if (out.length >= MAX_KEYS) break;
@@ -86,6 +98,7 @@ export function parseBotHomePrefs(raw: string | null): BotHomePrefsState {
       workbenchKeys: sanitizeKeyList(rec.workbenchKeys),
       homeMode,
       workbenchBotsCollapsed: rec.workbenchBotsCollapsed === true,
+      appearances: DEFAULT_BOT_HOME_PREFS.appearances,
     };
   } catch {
     return DEFAULT_BOT_HOME_PREFS;
@@ -102,6 +115,26 @@ function serializeBotHomePrefs(state: BotHomePrefsState): string {
   });
 }
 
+function parseBotAppearances(raw: string | null): readonly BotAppearanceEntry[] {
+  if (!raw || raw.length > MAX_APPEARANCES * (MAX_KEY_CHARS * 2 + 80)) return [];
+  try {
+    const entries: unknown = JSON.parse(raw);
+    if (!Array.isArray(entries)) return [];
+    const unique = new Map<string, BotAppearanceEntry>();
+    for (const entry of entries) {
+      if (!entry || typeof entry !== "object" || !validBotKey(entry.key) || unique.has(entry.key)) continue;
+      const avatar = isBotPersonalAvatar(entry.avatar) ? entry.avatar : null;
+      const accessory = isBotAvatarAccessory(entry.accessory) ? entry.accessory : null;
+      if (!avatar && !accessory) continue;
+      unique.set(entry.key, { key: entry.key, avatar, accessory });
+      if (unique.size === MAX_APPEARANCES) break;
+    }
+    return [...unique.values()];
+  } catch {
+    return [];
+  }
+}
+
 export interface BotHomePrefsStore {
   subscribe(listener: () => void): () => void;
   getSnapshot(): BotHomePrefsState;
@@ -110,6 +143,7 @@ export interface BotHomePrefsStore {
   toggleWorkbench(key: string): Promise<boolean>;
   setHomeMode(mode: DualHomeMode): Promise<void>;
   setWorkbenchBotsCollapsed(collapsed: boolean): Promise<void>;
+  setAppearance(key: string, preference: BotAppearancePreference): Promise<void>;
   removeKey(key: string): Promise<void>;
 }
 
@@ -123,10 +157,13 @@ export function createBotHomePrefsStore(
   scope: BotHomePrefsScope,
 ): BotHomePrefsStore {
   const storageKey = botHomePrefsStorageKey(scope);
+  const appearanceKey = `${storageKey}.appearance`;
   const listeners = new Set<() => void>();
   let snapshot: BotHomePrefsState = DEFAULT_BOT_HOME_PREFS;
   let loaded = false;
   let queue: Promise<void> = Promise.resolve();
+  let appearanceLoaded = false;
+  let appearanceLoad: Promise<void> | undefined;
 
   const emit = () => {
     for (const listener of listeners) {
@@ -150,6 +187,35 @@ export function createBotHomePrefsStore(
     return queue.then(() => snapshot);
   };
 
+  function loadAppearances(): Promise<void> {
+    if (appearanceLoaded) return Promise.resolve();
+    appearanceLoad ??= storage.get(appearanceKey).then(raw => {
+      appearanceLoaded = true;
+      snapshot = { ...snapshot, appearances: parseBotAppearances(raw) };
+      emit();
+    }).finally(() => { appearanceLoad = undefined; });
+    return appearanceLoad;
+  }
+
+  function setAppearance(key: string, { avatar, accessory }: BotAppearancePreference): Promise<void> {
+    if (!validBotKey(key) || (avatar !== null && !isBotPersonalAvatar(avatar)) ||
+        (accessory !== null && !isBotAvatarAccessory(accessory))) {
+      return Promise.reject(new Error("Invalid Bot appearance"));
+    }
+    const write = queue.then(async () => {
+      await loadAppearances();
+      const previous = botAppearancePreference(snapshot, key);
+      if ((previous?.avatar ?? null) === avatar && (previous?.accessory ?? null) === accessory) return;
+      const remaining = snapshot.appearances.filter(item => item.key !== key);
+      const appearances = avatar || accessory ? [{ key, avatar, accessory }, ...remaining].slice(0, MAX_APPEARANCES) : remaining;
+      await storage.set(appearanceKey, JSON.stringify(appearances));
+      snapshot = { ...snapshot, appearances };
+      emit();
+    });
+    queue = write.catch(() => {});
+    return write;
+  }
+
   return {
     subscribe(listener) {
       listeners.add(listener);
@@ -161,18 +227,21 @@ export function createBotHomePrefsStore(
       return snapshot;
     },
     async load() {
+      const appearance = loadAppearances().catch(() => {});
       await queue;
-      if (loaded) return snapshot;
-      try {
-        const raw = await storage.get(storageKey);
-        if (!loaded) {
-          snapshot = parseBotHomePrefs(raw);
+      if (!loaded) {
+        try {
+          const raw = await storage.get(storageKey);
+          if (!loaded) {
+            snapshot = { ...parseBotHomePrefs(raw), appearances: snapshot.appearances };
+            loaded = true;
+            emit();
+          }
+        } catch {
           loaded = true;
-          emit();
         }
-      } catch {
-        loaded = true;
       }
+      await appearance;
       return snapshot;
     },
     async togglePinned(key) {
@@ -209,13 +278,17 @@ export function createBotHomePrefsStore(
       if (snapshot.workbenchBotsCollapsed === collapsed && loaded) return;
       await commit(current => ({ ...current, workbenchBotsCollapsed: collapsed }));
     },
+    setAppearance,
     async removeKey(key) {
-      if (!snapshot.pinnedKeys.includes(key) && !snapshot.workbenchKeys.includes(key)) return;
-      await commit(current => ({
-        ...current,
-        pinnedKeys: current.pinnedKeys.filter(item => item !== key),
-        workbenchKeys: current.workbenchKeys.filter(item => item !== key),
-      }));
+      const clearAppearance = setAppearance(key, { avatar: null, accessory: null }).catch(() => {});
+      if (snapshot.pinnedKeys.includes(key) || snapshot.workbenchKeys.includes(key)) {
+        await commit(current => ({
+          ...current,
+          pinnedKeys: current.pinnedKeys.filter(item => item !== key),
+          workbenchKeys: current.workbenchKeys.filter(item => item !== key),
+        }));
+      }
+      await clearAppearance;
     },
   };
 }

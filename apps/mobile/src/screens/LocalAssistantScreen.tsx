@@ -15,6 +15,7 @@ import {
 } from "../agent/conversation.ts";
 import { createNativeSpeechInput } from "../speech/native.ts";
 import { useAppStore } from "../store/AppStoreProvider.tsx";
+import { DEFAULT_AVATAR_PRESET } from "../theme/appearance-identity.ts";
 import { SessionAvatar } from "../ui/brand/SessionAvatar.tsx";
 import type { SessionAvatarStatus } from "../ui/brand/session-avatar-status.ts";
 import { ChatMessageRow } from "../ui/codex/ChatRows.tsx";
@@ -93,6 +94,7 @@ export function LocalAssistantScreen() {
   inputRef.current = input;
 
   const [busy, setBusy] = useState(false);
+  const [completedTurnId, setCompletedTurnId] = useState<string | null>(null);
   const [logicalPending, setLogicalPending] = useState(false);
   const [loaded, setLoaded] = useState(false);
   const [signingIn, setSigningIn] = useState(false);
@@ -282,6 +284,9 @@ export function LocalAssistantScreen() {
           controller.abort(timeout);
         }, 120_000);
     try {
+      const completeTurn = () => {
+        if (mounted.current && !controller.signal.aborted) setCompletedTurnId(turnId);
+      };
       const offline = /刚才|上面|上一条|改成|改为/.test(message) ? null : assistant.matchOffline(message);
       if (offline !== null) {
         const id = turnId + ":offline";
@@ -321,6 +326,7 @@ export function LocalAssistantScreen() {
             { role: "assistant", content: offline.summary + "\n" + summary.text },
           ],
         }));
+        if (summary.status === "succeeded") completeTurn();
         return;
       }
       const current = await assistant.getModelSettings();
@@ -333,6 +339,7 @@ export function LocalAssistantScreen() {
       }
       await conversationSave.current;
       const bootstrapOwnsHistory = assistant.subscribeResume !== undefined;
+      let toolFailed = false;
       const result = await assistant.runCloud(
         message,
         async (_skillId, summary, signal) => confirmRisk(summary, signal ?? controller.signal),
@@ -340,6 +347,7 @@ export function LocalAssistantScreen() {
           signal: controller.signal,
           history: priorHistory,
           onEvent: event => {
+            if (event.kind === "tool-rejected" || (event.kind === "tool-result" && !event.ok)) toolFailed = true;
             if (bootstrapOwnsHistory) {
               void refreshConversation().catch(() => {
                 if (mounted.current) setError("任务记录刷新失败");
@@ -368,6 +376,7 @@ export function LocalAssistantScreen() {
           ],
         }));
       }
+      if (!result.pending && !toolFailed) completeTurn();
     } catch (failure) {
       const detail = errorText(failure);
       if (assistant.subscribeResume) {
@@ -529,7 +538,7 @@ export function LocalAssistantScreen() {
   const localIdentity = useMemo(
     () => ({
       name: "本机助手",
-      avatar: <SessionAvatar status="history" variant="reply" presetOverride="spark" />,
+      avatar: <SessionAvatar status="history" variant="reply" presetOverride={DEFAULT_AVATAR_PRESET} />,
     }),
     [],
   );
@@ -568,7 +577,10 @@ export function LocalAssistantScreen() {
         >
           <ChevronLeftIcon size={18} color={colors.text} />
         </Pressable>
-        <SessionAvatar status={avatarStatus} presetOverride="spark" />
+        <SessionAvatar status={avatarStatus} presetOverride={DEFAULT_AVATAR_PRESET} motion={{
+          idle: !busy && !logicalPending && !confirmation,
+          completedTurnId,
+        }} />
         <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
           <Text accessibilityRole="header" numberOfLines={1} style={text(fonts.title, { weight: "600", color: colors.text })}>
             本机助手

@@ -15,9 +15,11 @@ import type {
 } from "../store/platform-business.ts";
 import type { NewSessionDraftTarget } from "../chat/new-session-draft.ts";
 import type { PlatformRecentSessions } from "../store/platform-recent.ts";
+import type { DualHomeMode } from "../store/bot-home-prefs.ts";
 import { canCreatePersonalBot, type BotStore, type BotStoreSnapshot } from "../store/bot-store.ts";
 import { computerPresence, computerPresentation, emptyComputers, hostAccessDenied, noComputersSubscription, type ComputerIconKey, type PlatformComputers } from "../store/platform-computers.ts";
 import type { SessionRecoveryStatus } from "./PlatformCachedChatScreen.tsx";
+import { requestAvatarMotion, type AvatarMotionRequest } from "../ui/brand/avatar-motion.ts";
 import { WhaleModeSwitcher } from "../ui/brand/WhaleModeSwitcher.tsx";
 import { BotHomeSection, resolveDisplayBots } from "../ui/codex/BotHomeSection.tsx";
 import { CachedHomeSessions } from "../ui/codex/CachedHomeSessions.tsx";
@@ -108,6 +110,7 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
     () => business?.getSnapshot().caps.includes(CAP_NAS) === true);
   const { preferredHostId, autoConnectSuppressed, hosts } = useSyncExternalStore(recent?.subscribe ?? noSubscription, recent?.getSnapshot ?? noRecent);
   const [appState, setAppState] = useState(AppState.currentState);
+  const [modeGreeting, setModeGreeting] = useState<{ mode: DualHomeMode; request: AvatarMotionRequest }>();
   const foreground = maintainConnection && appState === "active";
   const keepConnected = useRef(maintainConnection);
   keepConnected.current = maintainConnection;
@@ -458,6 +461,8 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
     if (!canSwitchMode || !botPrefsStore) return;
     Keyboard.dismiss();
     const next = botPrefs.homeMode === "bots" ? "workbench" : "bots";
+    // The two headers mount separately. Carry the gesture to the destination header.
+    setModeGreeting({ mode: next, request: requestAvatarMotion("greet") });
     void botPrefsStore.setHomeMode(next);
   }, [botPrefs.homeMode, botPrefsStore, canSwitchMode]);
 
@@ -487,6 +492,7 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
           mode="workbench"
           canSwitch={canSwitchMode}
           showBadge={canSwitchMode}
+          greeting={visible && modeGreeting?.mode === "workbench" ? modeGreeting.request : undefined}
           onToggle={toggleHomeMode}
         />
         <View style={styles.headerRightGroup}>
@@ -542,6 +548,7 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
           mode="bots"
           canSwitch={canSwitchMode}
           showBadge
+          greeting={visible && modeGreeting?.mode === "bots" ? modeGreeting.request : undefined}
           onToggle={toggleHomeMode}
         />
         <View style={styles.headerRightGroup}>

@@ -1,21 +1,29 @@
+import { BOT_PERSONAL_DEFAULT_AVATAR, isBotPersonalAvatar, type BotPersonalAvatar } from "@dsh-mobile/protocol";
+
 export const DEFAULT_ASSISTANT_NAME = "DeepSeek Harness";
 export const MAX_ASSISTANT_NAME_LENGTH = 32;
 export const MAX_AVATAR_DATA_URI_CHARS = 48_000;
+export const DEFAULT_AVATAR_PRESET = "whale";
 
-export type AssistantAvatarPreset = "whale" | "spark" | "code" | "bubble" | "monogram" | "custom";
+// Bot values retain their existing wire shapes and use canonical colors when selected.
+export const AVATAR_PRESETS = [
+  { id: DEFAULT_AVATAR_PRESET, label: "Cetus 鲸鱼娘", avatar: BOT_PERSONAL_DEFAULT_AVATAR },
+  { id: "gpt", label: "GPT 白龙娘", avatar: "wave:teal" },
+  { id: "claude", label: "Claude 铜橙少女", avatar: "star:amber" },
+  { id: "qwen", label: "Qwen 蓝扇少女", avatar: "spark:blue" },
+  { id: "glm", label: "GLM 阔耳狐娘", avatar: "leaf:slate" },
+  { id: "kimi", label: "Kimi 月白少女", avatar: "moon:violet" },
+] as const satisfies readonly { id: string; label: string; avatar: BotPersonalAvatar }[];
 
-export const ASSISTANT_AVATAR_PRESETS: readonly {
-  id: Exclude<AssistantAvatarPreset, "custom">;
-  label: string;
-}[] = [
-  { id: "whale", label: "小鲸鱼" },
-  { id: "spark", label: "星芒" },
-  { id: "code", label: "代码" },
-  { id: "bubble", label: "气泡" },
-  { id: "monogram", label: "首字" },
-];
+export type AvatarPresetId = (typeof AVATAR_PRESETS)[number]["id"];
+export type AssistantAvatarPreset = AvatarPresetId | "custom";
 
-const BUILTIN_PRESET_IDS = new Set<string>(ASSISTANT_AVATAR_PRESETS.map((item) => item.id));
+export function botAvatarPreset(avatar: unknown): AvatarPresetId | null {
+  if (!isBotPersonalAvatar(avatar)) return null;
+  const [shape] = avatar.split(":");
+  return AVATAR_PRESETS.find(preset => preset.avatar.startsWith(`${shape}:`))?.id ?? null;
+}
+
 const AVATAR_DATA_URI_PATTERN = /^data:image\/(?:jpeg|png|webp);base64,[A-Za-z0-9+/]+=*$/;
 
 export function normalizeAssistantName(raw: unknown): string {
@@ -29,11 +37,6 @@ export function resolveAssistantDisplayName(customName: string): string {
   return normalizeAssistantName(customName) || DEFAULT_ASSISTANT_NAME;
 }
 
-export function assistantMonogram(customName: string): string {
-  const first = [...resolveAssistantDisplayName(customName)][0] ?? "D";
-  return /^[a-z]$/.test(first) ? first.toUpperCase() : first;
-}
-
 export function isValidAvatarDataUri(raw: unknown): raw is string {
   return (
     typeof raw === "string" &&
@@ -45,8 +48,5 @@ export function isValidAvatarDataUri(raw: unknown): raw is string {
 
 export function normalizeAvatarPreset(raw: unknown, hasCustomAvatar: boolean): AssistantAvatarPreset {
   if (raw === "custom" && hasCustomAvatar) return "custom";
-  if (typeof raw === "string" && BUILTIN_PRESET_IDS.has(raw)) {
-    return raw as Exclude<AssistantAvatarPreset, "custom">;
-  }
-  return "whale";
+  return AVATAR_PRESETS.find(preset => preset.id === raw)?.id ?? DEFAULT_AVATAR_PRESET;
 }

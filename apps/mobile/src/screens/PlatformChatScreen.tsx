@@ -27,7 +27,7 @@ import type { PlatformBusinessState, PlatformBusinessStore } from "../store/plat
 import { platformScopeKey } from "../store/platform-scope.ts";
 import { useTheme } from "../theme/ThemeProvider.tsx";
 import { SessionAvatar } from "../ui/brand/SessionAvatar.tsx";
-import { SESSION_AVATAR_LABELS, sessionAvatarFromChat } from "../ui/brand/session-avatar-status.ts";
+import { SESSION_AVATAR_LABELS, liveSessionAvatarCompletion, sessionAvatarFromChat } from "../ui/brand/session-avatar-status.ts";
 import { JobOutputView, SubagentHistoryView } from "../ui/codex/ActivityDetailViews.tsx";
 import { appendJobOutput, oldestRecordSeq, type JobOutputBuffer } from "../ui/codex/activity-helpers.ts";
 import { AttachmentDock } from "../ui/codex/AttachmentDock.tsx";
@@ -1844,7 +1844,11 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
       <ComposerIconButton label="返回会话列表" onPress={() => { speechRef.current?.cancel(); Keyboard.dismiss(); onBack(); }}>
         <ChevronLeftIcon size={18} color={colors.text} />
       </ComposerIconButton>
-      <SessionAvatar status={avatarStatus} />
+      <SessionAvatar status={avatarStatus} motion={{
+        idle: avatarStatus === "idle" || avatarStatus === "completed",
+        thinking: avatarStatus === "thinking",
+        completedTurnId: state.following ? liveSessionAvatarCompletion(state.chat) : null,
+      }} />
       {pendingCount > 0 && state.following ? <Pressable accessibilityRole="button"
         accessibilityLabel={`${title}，${sessionContext}，查看待处理事项，${taskLabel}`} onPress={jumpToLatest}
         style={({ pressed }) => ({ flex: 1, minWidth: 0, minHeight: 44, paddingVertical: metrics.space.xs, justifyContent: "center", opacity: pressed ? 0.72 : 1 })}>

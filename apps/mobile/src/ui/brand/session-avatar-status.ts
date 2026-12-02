@@ -95,6 +95,12 @@ function turnEndOutcome(reason: unknown): TurnOutcome | undefined {
   }
 }
 
+export function liveSessionAvatarCompletion(chat: ChatViewState | null): string | null {
+  const boundary = chat?.turnBoundary;
+  if (!chat || !boundary || boundary.running || boundary.seq <= chat.cursor) return null;
+  return turnEndOutcome(boundary.reason) === "completed" ? String(boundary.seq) : null;
+}
+
 export function sessionAvatarFromChat({ chat, history, recentTurn, running, ...signals }: TranscriptSignals): SessionAvatarStatus {
   if (signals.connection !== "live" || signals.pendingApproval || signals.pendingQuestion) {
     return deriveSessionAvatarStatus(signals);

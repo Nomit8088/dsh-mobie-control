@@ -1,6 +1,7 @@
 import { useEffect, useRef } from "react";
 import { Animated, Modal, Pressable, StyleSheet, Text, View } from "react-native";
 import { useTheme } from "../../theme/ThemeProvider.tsx";
+import type { BotAppearance } from "../../theme/bot-appearance.ts";
 import { BotAvatar } from "./BotAvatar.tsx";
 import {
   ChevronRightIcon,
@@ -14,12 +15,11 @@ import {
 import { text } from "./Primitives.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
 
-export interface BotContextMenuTarget {
+export interface BotContextMenuTarget extends BotAppearance {
   readonly key: string;
   readonly nodeId: string;
   readonly botId: string;
   readonly displayName: string;
-  readonly avatar: string | null;
   readonly isPersonal: boolean;
   readonly canEditPersonal: boolean;
   readonly canDeletePersonal: boolean;
@@ -36,6 +36,7 @@ export interface BotContextMenuProps {
   onTogglePin: () => void;
   onToggleWorkbench?: (() => void) | undefined;
   onEditIdentity?: (() => void) | undefined;
+  onEditAppearance?: (() => void) | undefined;
   onEditInstructions?: (() => void) | undefined;
   onRefresh?: (() => void) | undefined;
   onDelete?: (() => void) | undefined;
@@ -54,6 +55,7 @@ export function BotContextMenu({
   onTogglePin,
   onToggleWorkbench,
   onEditIdentity,
+  onEditAppearance,
   onEditInstructions,
   onRefresh,
   onDelete,
@@ -106,7 +108,7 @@ export function BotContextMenu({
         >
           <Pressable onPress={() => undefined}>
             <View style={[styles.header, { borderBottomColor: colors.hairline }]}>
-              <BotAvatar avatar={target.avatar} name={target.displayName} size={32} />
+              <BotAvatar avatar={target.avatar} accessory={target.accessory} name={target.displayName} size={32} />
               <View style={styles.headerBody}>
                 <Text numberOfLines={1} style={text(fonts.body, { color: colors.text, weight: "700" })}>
                   {target.displayName}
@@ -137,6 +139,15 @@ export function BotContextMenu({
                 label="名称与头像"
                 chevron
                 onPress={onEditIdentity}
+              />
+            )}
+
+            {onEditAppearance && (
+              <MenuRow
+                icon={<GearIcon size={16} color={colors.textSecondary} />}
+                label="更换形象"
+                chevron
+                onPress={onEditAppearance}
               />
             )}
 

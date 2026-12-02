@@ -1,0 +1,209 @@
+import { useState, type ReactNode } from "react";
+import { Image, Pressable, Text, TextInput, View } from "react-native";
+import { BOT_PERSONAL_MAX_NAME, type BotPersonalAvatar } from "@dsh-mobile/protocol";
+import { AVATAR_PRESETS, botAvatarPreset } from "../../theme/appearance-identity.ts";
+import { BOT_AVATAR_ACCESSORIES, type BotAppearance, type BotAvatarAccessory } from "../../theme/bot-appearance.ts";
+import { AvatarPortrait } from "../brand/AvatarPortrait.tsx";
+import { requestAvatarMotion, type AvatarMotionRequest } from "../brand/avatar-motion.ts";
+import { BOT_PICKER_ACCESSORY_IMAGES } from "../brand/bot-avatar-accessory-images.ts";
+import { CircleCloseIcon } from "./icons.tsx";
+import { Hint, text } from "./Primitives.tsx";
+import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
+
+interface BotAppearancePickerProps {
+  name: string;
+  appearance: BotAppearance;
+  onChange: (appearance: BotAppearance) => void;
+  disabled: boolean;
+  subtitle?: string | undefined;
+  /** Small caption under the hero, used when there is no name field. */
+  caption?: string | undefined;
+  /** Optional field rendered between the hero and the two tracks. */
+  children?: ReactNode;
+}
+
+/**
+ * Grok-style appearance editor: one large borderless portrait, then the name
+ * field (optional), then two rows of plain icon choices. No tiles or colored
+ * frames, so the portrait blends into the page background.
+ */
+export function BotAppearancePicker({
+  name, appearance, onChange, disabled, subtitle, caption, children,
+}: BotAppearancePickerProps) {
+  const colors = useCodexColors();
+  const fonts = useCodexFonts();
+  const presetId = botAvatarPreset(appearance.avatar);
+  const selectedPreset = AVATAR_PRESETS.find(preset => preset.id === presetId) ?? AVATAR_PRESETS[0];
+  const selectedAccessory = BOT_AVATAR_ACCESSORIES.find(option => option.id === appearance.accessory) ?? BOT_AVATAR_ACCESSORIES[0];
+  const [picked, setPicked] = useState<{ appearance: BotAppearance; request: AvatarMotionRequest }>();
+  const selectionMotion = !disabled && picked?.appearance.avatar === appearance.avatar &&
+    picked.appearance.accessory === appearance.accessory ? { request: picked.request } : undefined;
+
+  function selectPortrait(avatar: BotPersonalAvatar) {
+    const next = { ...appearance, avatar };
+    setPicked({ appearance: next, request: requestAvatarMotion("celebrate") });
+    if (avatar !== appearance.avatar) onChange(next);
+  }
+
+  function selectAccessory(accessory: BotAvatarAccessory | null) {
+    if (accessory === appearance.accessory) return;
+    const next = { ...appearance, accessory };
+    setPicked({ appearance: next, request: requestAvatarMotion("celebrate") });
+    onChange(next);
+  }
+
+  return (
+    <View style={{ gap: metrics.space.md }}>
+      <View style={{ alignItems: "center", gap: metrics.space.xs, paddingTop: metrics.space.xs }}>
+        <AvatarPortrait
+          preset={selectedPreset.id}
+          size={140}
+          accessory={selectedAccessory.id}
+          motion={selectionMotion}
+        />
+        {caption || subtitle ? (
+          <View style={{ alignItems: "center", gap: 2, paddingHorizontal: metrics.space.lg }}>
+            {caption ? (
+              <Text style={text(fonts.small, { color: colors.textSecondary, textAlign: "center" })}>
+                {caption}
+              </Text>
+            ) : null}
+            {subtitle ? (
+              <Text style={text(fonts.tiny, { color: colors.textTertiary, textAlign: "center" })}>
+                {subtitle}
+              </Text>
+            ) : null}
+          </View>
+        ) : null}
+      </View>
+
+      {children}
+
+      <AppearanceTrack label="角色">
+        {AVATAR_PRESETS.map(preset => {
+          const selected = preset.id === selectedPreset.id;
+          return (
+            <AppearanceTile key={preset.id} label={preset.label} selected={selected} disabled={disabled}
+              onPress={() => selectPortrait(preset.avatar)}>
+              <AvatarPortrait
+                preset={preset.id}
+                size={38}
+                accessory={selected ? selectedAccessory.id : undefined}
+                motion={selected ? selectionMotion : undefined}
+              />
+            </AppearanceTile>
+          );
+        })}
+      </AppearanceTrack>
+
+      <AppearanceTrack label="配件">
+        {BOT_AVATAR_ACCESSORIES.map(({ id, label }) => (
+          <AppearanceTile key={id ?? "none"} label={label} selected={id === selectedAccessory.id} disabled={disabled}
+            onPress={() => selectAccessory(id)}>
+            {id === null ? (
+              <CircleCloseIcon size={20} color={colors.textSecondary} />
+            ) : (
+              <Image source={BOT_PICKER_ACCESSORY_IMAGES[id]} fadeDuration={0} resizeMode="contain"
+                style={{ width: 30, height: 30 }} />
+            )}
+          </AppearanceTile>
+        ))}
+      </AppearanceTrack>
+    </View>
+  );
+}
+
+function AppearanceTrack({ label, children }: { label: string; children: ReactNode }) {
+  const colors = useCodexColors();
+  const fonts = useCodexFonts();
+  return (
+    <View style={{ gap: metrics.space.xs }}>
+      <Text accessibilityRole="header" style={text(fonts.small, { color: colors.textSecondary, weight: "600" })}>{label}</Text>
+      <View accessibilityRole="radiogroup" accessibilityLabel={label} style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "space-between" }}>
+        {children}
+      </View>
+    </View>
+  );
+}
+
+function AppearanceTile({ label, selected, disabled, onPress, children }: {
+  label: string;
+  selected: boolean;
+  disabled: boolean;
+  onPress: () => void;
+  children: ReactNode;
+}) {
+  const colors = useCodexColors();
+  return (
+    <Pressable
+      accessibilityRole="radio"
+      accessibilityLabel={label}
+      accessibilityState={{ checked: selected, disabled }}
+      disabled={disabled}
+      onPress={onPress}
+      style={({ pressed }) => ({
+        width: 44,
+        height: 44,
+        borderRadius: 22,
+        borderWidth: 1.5,
+        borderColor: selected ? colors.borderStrong : "transparent",
+        backgroundColor: "transparent",
+        alignItems: "center",
+        justifyContent: "center",
+        opacity: disabled ? 0.65 : pressed ? 0.72 : 1,
+      })}
+    >
+      {children}
+    </Pressable>
+  );
+}
+
+interface BotIdentityFieldsProps extends Omit<BotAppearancePickerProps, "onChange" | "children" | "caption"> {
+  onName: (name: string) => void;
+  onAppearance: (appearance: BotAppearance) => void;
+  onSubmit?: (() => void) | undefined;
+}
+
+export function BotIdentityFields({ name, appearance, onName, onAppearance, disabled, onSubmit, subtitle }: BotIdentityFieldsProps) {
+  const colors = useCodexColors();
+  const fonts = useCodexFonts();
+  const charCount = [...name.trim()].length;
+  const overLimit = charCount > BOT_PERSONAL_MAX_NAME;
+
+  return (
+    <BotAppearancePicker name={name} appearance={appearance} onChange={onAppearance} disabled={disabled} subtitle={subtitle}>
+      <View style={{ gap: metrics.space.xs }}>
+        <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "baseline", justifyContent: "space-between", columnGap: metrics.space.sm }}>
+          <Text style={text(fonts.small, { color: colors.textSecondary, weight: "600" })}>名称</Text>
+          <Text style={text(fonts.small, { color: overLimit ? colors.danger : colors.textTertiary })}>
+            {`${charCount} / ${BOT_PERSONAL_MAX_NAME}`}
+          </Text>
+        </View>
+        <TextInput
+          accessibilityLabel="Bot 名称"
+          placeholder="为BOT取个名字"
+          placeholderTextColor={colors.textTertiary}
+          value={name}
+          onChangeText={onName}
+          editable={!disabled}
+          returnKeyType="done"
+          autoCorrect={false}
+          {...(onSubmit === undefined ? {} : { onSubmitEditing: onSubmit })}
+          maxLength={BOT_PERSONAL_MAX_NAME * 2}
+          style={text(fonts.large, {
+            color: colors.text,
+            textAlign: "center",
+            minHeight: 56,
+            borderRadius: 28,
+            borderWidth: 1,
+            borderColor: overLimit ? colors.danger : colors.borderStrong,
+            backgroundColor: colors.bgElevated,
+            paddingHorizontal: metrics.space.lg,
+            paddingVertical: metrics.space.sm,
+          })}
+        />
+        {overLimit ? <Hint accessibilityLiveRegion="polite">名称最多 {BOT_PERSONAL_MAX_NAME} 个字符。</Hint> : null}
+      </View>
+    </BotAppearancePicker>
+  );
+}
