@@ -107,6 +107,8 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
   const insets = useScreenInsets();
   const frame = useLayoutFrame();
   const keyboardOpen = useKeyboardOpen();
+  const [landscapeHeaderCollapsed, setLandscapeHeaderCollapsed] = useState(false);
+  const [landscapeProgressCollapsed, setLandscapeProgressCollapsed] = useState(false);
   const showToast = useAppStore((storeState) => storeState.showToast);
   const pluginClipboard = useAppStore((storeState) => storeState.deps.pluginClipboard);
   const platformOutbox = useAppStore((storeState) => storeState.deps.platformOutbox);
@@ -1383,38 +1385,40 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
     <ComposerIconButton label="删除计划" disabled={busy} onPress={() => confirmPlanDeletion(planRef)}><SessionActionIcon kind="delete" /></ComposerIconButton>
   </>;
   const showPlan = settings.showSessionGoal && hasPlan;
-  const landscapeStripLabel = [
-    showPlan ? [planTitle, planSummary].filter(Boolean).join(" ") : "",
-    showActivities ? `子代理 ${runningActivities ?? 0}` : "",
-  ].filter(Boolean).join(" · ");
-  const landscapeStrip = frame.landscape && !keyboardOpen && (showPlan || showActivities) ? <Pressable accessibilityRole="button"
-    accessibilityLabel={`${landscapeStripLabel}，详情`} onPress={() => openSheet("session")}
-    style={({ pressed }) => ({ minHeight: 36, marginTop: metrics.space.sm, borderRadius: 12, backgroundColor: pressed ? colors.bgPill : colors.bgSection,
-      flexDirection: "row", alignItems: "center", paddingHorizontal: metrics.space.md, gap: metrics.space.sm })}>
-    <Text numberOfLines={1} style={text(fonts.small, { color: colors.text, weight: "600", flex: 1 })}>{landscapeStripLabel}</Text>
-    <Text style={text(fonts.tiny, { color: colors.textSecondary })}>详情</Text>
-  </Pressable> : null;
-  const sessionPanels = (showPlan || showActivities) && <Card style={{ ...cardGroup, marginHorizontal: metrics.space.lg, marginTop: metrics.space.xs }}>
-    {showPlan && <Pressable accessibilityRole="button" accessibilityLabel={[`查看${planTitle}`, planSummary].filter(Boolean).join("，")}
-      onPress={() => openSheet("plan")} style={({ pressed }) => ({ minHeight: 44, flexDirection: "row", alignItems: "center",
-        gap: metrics.space.sm, paddingHorizontal: metrics.space.md, backgroundColor: pressed ? colors.bgPill : "transparent" })}>
-      <SessionActionIcon kind="goal" />
-      <Text style={text(fonts.small, { color: colors.text, weight: "600", flex: 1 })}>{planTitle}</Text>
-      {planSummary ? <Text numberOfLines={1} style={text(fonts.tiny, { color: paused ? colors.warn : colors.textSecondary, flexShrink: 1 })}>{planSummary}</Text> : null}
+  const activitySummary = runningActivities === null ? "" : runningActivities > 0 ? `${runningActivities} 项运行中` : "暂无运行中";
+  const progressRow = (kind: "plan" | "activity", divided?: "top" | "left") => {
+    const plan = kind === "plan";
+    const summary = plan ? planSummary : activitySummary;
+    return <Pressable accessibilityRole="button"
+      accessibilityLabel={plan ? [`查看${planTitle}`, summary].filter(Boolean).join("，") : ["子代理与后台任务", summary].filter(Boolean).join("，")}
+      onPress={plan ? () => openSheet("plan") : () => openActivitySheet()}
+      style={({ pressed }) => ({ flex: 1, minWidth: 0, minHeight: 44, flexDirection: "row", alignItems: "center",
+        gap: metrics.space.sm, paddingHorizontal: metrics.space.md,
+        borderTopWidth: divided === "top" ? 1 : 0, borderLeftWidth: divided === "left" ? 1 : 0, borderColor: colors.hairline,
+        backgroundColor: pressed ? colors.bgPill : "transparent" })}>
+      <SessionActionIcon kind={plan ? "goal" : "activity"} />
+      <Text numberOfLines={1} style={text(fonts.small, { color: colors.text, weight: "600", flexShrink: 1 })}>{plan ? planTitle : "子代理与后台任务"}</Text>
+      {summary ? <Text numberOfLines={1} style={text(fonts.tiny, { color: plan && paused ? colors.warn : colors.textSecondary, flex: 1, textAlign: "right" })}>{summary}</Text> : <View style={{ flex: 1 }} />}
       <ChevronRightIcon color={colors.textSecondary} />
-    </Pressable>}
-    {showActivities && <Pressable accessibilityRole="button" onPress={() => openActivitySheet()} style={({ pressed }) => ({
-      minHeight: 44, flexDirection: "row", alignItems: "center", gap: metrics.space.sm, paddingHorizontal: metrics.space.md,
-      borderTopWidth: showPlan ? 1 : 0, borderTopColor: colors.hairline, backgroundColor: pressed ? colors.bgPill : "transparent",
-    })}>
-      <SessionActionIcon kind="activity" />
-      <Text numberOfLines={1} style={text(fonts.small, { color: colors.text, weight: "600", flex: 1 })}>子代理与后台任务</Text>
-      {runningActivities !== null && <Text style={text(fonts.tiny, { color: colors.textSecondary, flexShrink: 1 })}>
-        {runningActivities > 0 ? `${runningActivities} 项运行中` : "暂无运行中"}
-      </Text>}
-      <ChevronRightIcon color={colors.textSecondary} />
-    </Pressable>}
-  </Card>;
+    </Pressable>;
+  };
+  const progressCard = (direction: "column" | "row", plan: boolean, activity: boolean, fill = false) => (plan || activity) ? <Card style={{ ...cardGroup, ...(fill ? { flex: 1 } : null), flexDirection: direction }}>
+    {plan && progressRow("plan")}
+    {activity && progressRow("activity", plan ? (direction === "row" ? "left" : "top") : undefined)}
+  </Card> : null;
+  const sessionPanels = (showPlan || showActivities) ? <View style={{ marginHorizontal: metrics.space.lg, marginTop: metrics.space.xs }}>
+    {progressCard("column", showPlan, showActivities)}
+  </View> : null;
+  const landscapePlan = showPlan;
+  const landscapeActivity = showActivities && (runningActivities ?? 0) > 0;
+  const landscapeProgress = landscapePlan || landscapeActivity;
+  const progressRecall = [landscapePlan ? planTitle : "", landscapeActivity ? "子代理" : ""].filter(Boolean).join(" · ");
+  const landscapePanels = frame.landscape && !keyboardOpen && landscapeProgress && !landscapeProgressCollapsed ? <View style={{ marginHorizontal: metrics.space.lg, marginTop: metrics.space.xs, flexDirection: "row", alignItems: "center" }}>
+    {progressCard(landscapePlan && landscapeActivity ? "row" : "column", landscapePlan, landscapeActivity, true)}
+    <ComposerIconButton label="收起计划和活动" onPress={() => setLandscapeProgressCollapsed(true)}>
+      <View style={{ transform: [{ rotate: "180deg" }] }}><ChevronDownIcon size={14} color={colors.textSecondary} /></View>
+    </ComposerIconButton>
+  </View> : null;
   const updateQueue = async (itemId: string, change: Parameters<PlatformBusinessStore["updateQueue"]>[1]) => {
     if (change.kind === "steer" && !isTurnRunning(business.getSnapshot(), sessionId)) throw new PlatformBusinessRpcError("session/steer-unavailable");
     await business.updateQueue(itemId, change);
@@ -1856,25 +1860,38 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
   </>;
 
   const detailOpen = frame.landscape && sheet !== null && isLandscapeDetailSheet(sheet);
+  const compactHeader = frame.landscape && landscapeHeaderCollapsed;
+  const showProgressRecall = frame.landscape && landscapeProgress && landscapeProgressCollapsed && !keyboardOpen;
+  const titleBlock = compactHeader
+    ? <Text accessibilityRole="header" numberOfLines={1} style={text(fonts.header, { color: colors.text, weight: "600" })}>{title}</Text>
+    : headerText;
   return <View style={{ flex: 1, backgroundColor: colors.bg, ...screenEdges(insets) }}>
     <View style={{ paddingHorizontal: metrics.space.sm, paddingVertical: metrics.space.xs, flexDirection: "row", alignItems: "center",
-      gap: metrics.space.sm, backgroundColor: colors.bgHeader, borderBottomWidth: 1, borderBottomColor: colors.border }}>
+      gap: metrics.space.xs, backgroundColor: colors.bgHeader, borderBottomWidth: 1, borderBottomColor: colors.border }}>
       <ComposerIconButton label="返回会话列表" onPress={() => { speechRef.current?.cancel(); Keyboard.dismiss(); onBack(); }}>
         <ChevronLeftIcon size={18} color={colors.text} />
       </ComposerIconButton>
-      <SessionAvatar status={avatarStatus} motion={{
+      {compactHeader ? null : <SessionAvatar status={avatarStatus} motion={{
         idle: avatarStatus === "idle" || avatarStatus === "completed",
         thinking: avatarStatus === "thinking",
         completedTurnId: state.following ? liveSessionAvatarCompletion(state.chat) : null,
-      }} />
+      }} />}
       {pendingCount > 0 && state.following ? <Pressable accessibilityRole="button"
         accessibilityLabel={`${title}，${sessionContext}，查看待处理事项，${taskLabel}`} onPress={jumpToLatest}
         style={({ pressed }) => ({ flex: 1, minWidth: 0, minHeight: 44, paddingVertical: metrics.space.xs, justifyContent: "center", opacity: pressed ? 0.72 : 1 })}>
-        {headerText}
-      </Pressable> : <View style={{ flex: 1, minWidth: 0, paddingVertical: metrics.space.xs }}>{headerText}</View>}
+        {titleBlock}
+      </Pressable> : <View style={{ flex: 1, minWidth: 0, paddingVertical: metrics.space.xs, justifyContent: "center" }}>{titleBlock}</View>}
       {showStop && <ComposerIconButton label="停止当前会话运行" disabled={busy} onPress={stop}>
         <StopIcon color={colors.textSecondary} />
       </ComposerIconButton>}
+      {showProgressRecall ? <Pressable accessibilityRole="button" accessibilityLabel={`唤出${progressRecall}`} onPress={() => setLandscapeProgressCollapsed(false)}
+        style={({ pressed }) => ({ minHeight: 44, maxWidth: 120, justifyContent: "center", paddingHorizontal: metrics.space.sm, borderRadius: 12,
+          backgroundColor: pressed ? colors.bgPill : "transparent" })}>
+        <Text numberOfLines={1} style={text(fonts.tiny, { color: colors.textSecondary, weight: "600" })}>{progressRecall}</Text>
+      </Pressable> : null}
+      {frame.landscape ? <ComposerIconButton label={compactHeader ? "唤出顶栏" : "收起顶栏"} onPress={() => setLandscapeHeaderCollapsed((collapsed) => !collapsed)}>
+        <View style={compactHeader ? undefined : { transform: [{ rotate: "180deg" }] }}><ChevronDownIcon size={14} color={colors.textSecondary} /></View>
+      </ComposerIconButton> : null}
       <ComposerIconButton label="会话详情" onPress={openSessionDetails}>
         <Text style={text(fonts.large, { color: colors.textSecondary, weight: "600" })}>⋯</Text>
       </ComposerIconButton>
@@ -1890,7 +1907,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
     <View style={{ flex: 1, minWidth: 0 }}>
     <KeyboardViewport>
       <View style={frame.landscape ? { flex: 1, width: "100%", maxWidth: frame.messageMaxWidth, alignSelf: "center" } : { flex: 1 }}>
-      {landscapeStrip}
+      {landscapePanels}
       <View style={{ flex: 1, position: "relative" }}>
       <FlatList<TranscriptRow> ref={transcriptRef} inverted data={rows} extraData={expandedTools} keyExtractor={(row) => row.key} style={{ flex: 1 }} keyboardShouldPersistTaps="handled"
         onScroll={({ nativeEvent }) => setAwayFromLatest(nativeEvent.contentOffset.y > 112)} scrollEventThrottle={64}
