@@ -1,6 +1,7 @@
 import { DatabaseSync } from "node:sqlite";
 import {
   BOT_DEFAULT_LIMITS,
+  BOT_REASONING_EFFORTS,
   BotError,
   parseBotKeyset,
   parseBotLoginRevocation,
@@ -15,6 +16,7 @@ import {
   type BotPersonalCommand,
   type BotPersonalNodeAck,
   type BotPersonalSettings,
+  type BotReasoningEffort,
   type BotSigned,
   type BotTrustState,
   type BotTurnTerminalStatus,
@@ -403,6 +405,7 @@ export class BotLedger {
         account_id TEXT NOT NULL,
         model TEXT NOT NULL,
         updated_at INTEGER NOT NULL,
+        reasoning_effort TEXT,
         PRIMARY KEY (bot_id, account_id)
       );
 
@@ -552,6 +555,12 @@ export class BotLedger {
     const dailyCols = this.#db.prepare("PRAGMA table_info(daily_usage)").all() as Array<{ name: string }>;
     if (!dailyCols.some(col => col.name === "browser_pages")) {
       this.#db.exec("ALTER TABLE daily_usage ADD COLUMN browser_pages INTEGER NOT NULL DEFAULT 0;");
+    }
+
+    // Older `user_model_prefs` tables lack the nullable reasoning effort (NULL = model default).
+    const prefCols = this.#db.prepare("PRAGMA table_info(user_model_prefs)").all() as Array<{ name: string }>;
+    if (!prefCols.some(col => col.name === "reasoning_effort")) {
+      this.#db.exec("ALTER TABLE user_model_prefs ADD COLUMN reasoning_effort TEXT;");
     }
 
     // Smoothly migrate existing M1/M2 `node_trust_state` tables with M3 sync columns.
@@ -1302,20 +1311,42 @@ export class BotLedger {
     model: string,
     allowedModels: readonly string[],
     now = Date.now(),
+    reasoningEffort?: BotReasoningEffort,
   ): string {
     if (!allowedModels.includes(model)) {
       throw new BotError("turn/model-not-allowed", `model "${model}" is not allowed for bot ${botId}`);
     }
+    if (reasoningEffort !== undefined && !(BOT_REASONING_EFFORTS as readonly string[]).includes(reasoningEffort)) {
+      throw new BotError("protocol/args-invalid", "invalid reasoningEffort");
+    }
+    // The effort belongs to the model it was chosen for: omitting it stores NULL (model default).
     this.#db
       .prepare(`
-        INSERT INTO user_model_prefs (bot_id, account_id, model, updated_at)
-        VALUES (?, ?, ?, ?)
+        INSERT INTO user_model_prefs (bot_id, account_id, model, updated_at, reasoning_effort)
+        VALUES (?, ?, ?, ?, ?)
         ON CONFLICT(bot_id, account_id) DO UPDATE SET
           model = excluded.model,
-          updated_at = excluded.updated_at
+          updated_at = excluded.updated_at,
+          reasoning_effort = excluded.reasoning_effort
       `)
-      .run(botId, accountId, model, now);
+      .run(botId, accountId, model, now, reasoningEffort ?? null);
     return model;
+  }
+
+  /** Stored model and reasoning effort; `null` when nothing is stored or the model is no longer allowed. */
+  getUserModelSelection(
+    botId: string,
+    accountId: string,
+    allowedModels?: readonly string[],
+  ): { model: string; reasoningEffort: BotReasoningEffort | null } | null {
+    const row = this.#db
+      .prepare("SELECT model, reasoning_effort AS reasoningEffort FROM user_model_prefs WHERE bot_id = ? AND account_id = ?")
+      .get(botId, accountId) as { model: string; reasoningEffort: string | null } | undefined;
+    if (!row) return null;
+    if (allowedModels && !allowedModels.includes(row.model)) return null;
+    const effort = row.reasoningEffort !== null && (BOT_REASONING_EFFORTS as readonly string[]).includes(row.reasoningEffort)
+      ? row.reasoningEffort as BotReasoningEffort : null;
+    return { model: row.model, reasoningEffort: effort };
   }
 
   getUserModel(botId: string, accountId: string, allowedModels?: readonly string[]): string | null {

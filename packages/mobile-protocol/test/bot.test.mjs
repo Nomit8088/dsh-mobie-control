@@ -4,6 +4,9 @@ import { readFileSync } from "node:fs";
 import { describe, test } from "node:test";
 import {
   BOT_CAP_CORE,
+  BOT_CAP_REASONING,
+  BOT_REASONING_EFFORTS,
+  parseBotContextV1,
   BOT_DEFAULT_LIMITS,
   BOT_KEYSET_UPGRADE_REQUIRED_CODE,
   BOT_NODE_PROOF_PURPOSES,
@@ -600,6 +603,7 @@ describe("bot/v1 cross-platform wire protocol", () => {
         },
       },
       { t: "req", id: "r6", method: "bot/model/set", args: { model: "ollama/qwen3:8b" } },
+      { t: "req", id: "r6b", method: "bot/model/set", args: { model: "ollama/qwen3:8b", reasoningEffort: "high" } },
       { t: "req", id: "r7", method: "bot/schedule/list", args: {} },
       {
         t: "req",
@@ -660,6 +664,12 @@ describe("bot/v1 cross-platform wire protocol", () => {
         }),
       err => err instanceof BotError && err.code === "protocol/args-invalid",
     );
+    for (const reasoningEffort of ["turbo", "", 3, null]) {
+      assert.throws(
+        () => parseBotRpcArgs("bot/model/set", { model: "ollama/qwen3:8b", reasoningEffort }),
+        err => err instanceof BotError && err.code === "protocol/args-invalid",
+      );
+    }
     assert.throws(
       () => parseBotClientFrame("x".repeat(BOT_DEFAULT_LIMITS.maxFrameBytes + 1)),
       err => err instanceof BotError && err.code === "transport/frame-too-large",
@@ -1214,5 +1224,35 @@ describe("personal Bot protocol", () => {
     };
     assert.deepEqual(parseBotPersonalNodeSyncRequest(request), request);
     assert.equal(parseBotPersonalNodeSyncRequest({ ...request, acknowledgements: [{ ...request.acknowledgements[0], error: "apply-failed" }] }), null);
+  });
+});
+
+
+describe("bot context reasoning fields", () => {
+  const sha = "a".repeat(64);
+  const base = () => ({
+    schemaVersion: 1, protocolVersion: BOT_PROTOCOL_VERSION,
+    nodeId: "bn_" + "1".repeat(32), botId: "assistant", accountId: "acc_" + "A".repeat(22),
+    registrationId: "reg_" + "A".repeat(22), deviceId: "d_" + "2".repeat(32), leaseId: "lease_" + "A".repeat(22),
+    bindingId: "bb_" + sha.slice(0, 32), threadId: "main:assistant:acc", negotiatedCaps: [BOT_CAP_CORE],
+    limits: { maxFrameBytes: 1, maxAttachmentBytes: 1, maxAttachmentChunkBytes: 1, maxDeliverableChunkBytes: 1, confirmationTtlMs: 1 },
+    authEpoch: { account: 1, node: 1, registration: 1, botGrant: 1 },
+    policyRevision: 1, leaseExpiresAt: 2, policyExpiresAt: 2, selectedModel: "a/b", modelCatalog: ["a/b", "a/c"],
+    capabilityPacks: ["core"], activeTurn: null, pendingConfirmations: [],
+  });
+  test("constants exist", () => {
+    assert.equal(BOT_CAP_REASONING, "bot/v1/reasoning");
+    assert.ok(BOT_REASONING_EFFORTS.includes("high"));
+  });
+  test("optional keys are validated when present and the base stays exact", () => {
+    const ok = (extra) => parseBotContextV1({ ...base(), ...extra }) !== null;
+    assert.equal(ok({}), true, "the base context itself must be valid");
+    assert.equal(ok({ modelEfforts: { "a/b": ["low", "high"] }, selectedReasoningEffort: "high" }), true);
+    assert.equal(ok({ modelEfforts: { "a/b": ["low"] }, selectedReasoningEffort: null }), true);
+    assert.equal(ok({ modelEfforts: { "a/b": ["low"] }, selectedReasoningEffort: "high" }), false);
+    assert.equal(ok({ selectedReasoningEffort: "high" }), false);
+    assert.equal(ok({ modelEfforts: { "a/b": [] } }), false);
+    assert.equal(ok({ modelEfforts: { "a/b": ["turbo"] } }), false);
+    assert.equal(ok({ unknown: 1 }), false);
   });
 });

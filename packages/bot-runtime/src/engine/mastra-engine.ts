@@ -20,6 +20,7 @@ import {
   type BotHistoryItem,
   type BotHistoryPage,
   type BotPendingConfirmation,
+  type BotReasoningEffort,
   type BotSchedule,
   type BotTurnTerminalStatus,
   type BotTurnUsage,
@@ -126,6 +127,20 @@ interface ActiveTurnHandle {
 }
 
 const RC_MODEL = "botModel";
+
+/**
+ * Provider options carrying the reasoning effort. Mastra's native OpenAI model reads `openai`, the bundled
+ * OpenAI-compatible chat model reads `openai-compatible` and the provider-id key, and sends `reasoning_effort`.
+ */
+function reasoningProviderOptions(modelId: string, effort: BotReasoningEffort): Record<string, Record<string, string>> {
+  const slashIdx = modelId.indexOf("/");
+  const options = { reasoningEffort: effort };
+  return {
+    openai: { ...options },
+    "openai-compatible": { ...options },
+    ...(slashIdx > 0 ? { [modelId.slice(0, slashIdx)]: { ...options } } : {}),
+  };
+}
 const RC_TOOLS = "botTools";
 const RC_SCOPE = "botActorScope";
 const RC_PERSONAL_INSTRUCTIONS = "botPersonalInstructions";
@@ -684,6 +699,23 @@ export class MastraEngine implements BotEngine {
     };
   }
 
+  /**
+   * The stored reasoning effort applies only to a turn on the stored model selection. It is re-checked against
+   * the current definition, so a changed config or allowlist falls back to the model default (`null`).
+   */
+  private resolveTurnReasoningEffort(
+    bot: EffectiveBotDefinition,
+    scope: BotActorScope,
+    effectiveModel: string,
+    modelOverride?: string,
+  ): BotReasoningEffort | null {
+    if (modelOverride !== undefined || !scope.allowedModels.includes(effectiveModel)) return null;
+    const selection = this.#ledger.getUserModelSelection(scope.botId, scope.accountId, scope.allowedModels);
+    if (!selection || selection.model !== effectiveModel || selection.reasoningEffort === null) return null;
+    return bot.modelReasoningEfforts?.[effectiveModel]?.includes(selection.reasoningEffort)
+      ? selection.reasoningEffort : null;
+  }
+
   private resolveTurnModel(bot: EffectiveBotDefinition, scope: BotActorScope, modelOverride?: string): string {
     const allowed = scope.allowedModels.filter(m => bot.allowedModels.includes(m));
     const effectiveAllowed = allowed.length > 0 || bot.personalOwnerAccountId ? allowed : bot.allowedModels;
@@ -714,6 +746,7 @@ export class MastraEngine implements BotEngine {
     assertAccess?.();
 
     const effectiveModel = this.resolveTurnModel(bot, scope, modelOverride);
+    const reasoningEffort = this.resolveTurnReasoningEffort(bot, scope, effectiveModel, modelOverride);
     const threadId = botMainThreadId(scope.botId, scope.accountId);
     const resourceId = botResourceId(scope.botId, scope.accountId);
 
@@ -902,6 +935,7 @@ export class MastraEngine implements BotEngine {
         requestContext: buildRequestContext(),
         abortSignal: turnController.signal,
         maxSteps: this.#options.maxSteps ?? 10,
+        ...(reasoningEffort === null ? {} : { providerOptions: reasoningProviderOptions(effectiveModel, reasoningEffort) }),
         ...(tokenReservation === undefined ? {} : {
           maxProcessorRetries: 0,
           modelSettings: { maxOutputTokens: Math.min(4_096, tokenReservation) },

@@ -1,5 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
-import { BOT_DEFAULT_LIMITS, BotError, parseBotKeyset, parseBotLoginRevocation, parseBotPersonalSettings, parseBotSigned, parseBotTrustState, parsePlatformKeyset, } from "@dsh-mobile/protocol";
+import { BOT_DEFAULT_LIMITS, BOT_REASONING_EFFORTS, BotError, parseBotKeyset, parseBotLoginRevocation, parseBotPersonalSettings, parseBotSigned, parseBotTrustState, parsePlatformKeyset, } from "@dsh-mobile/protocol";
 export const DEFAULT_MAX_ACTIVE_SCHEDULES = 5;
 export const DEFAULT_MIN_SCHEDULE_INTERVAL_SEC = 1800; // 30 minutes
 // ---------------------------------------------------------------------------
@@ -249,6 +249,7 @@ export class BotLedger {
         account_id TEXT NOT NULL,
         model TEXT NOT NULL,
         updated_at INTEGER NOT NULL,
+        reasoning_effort TEXT,
         PRIMARY KEY (bot_id, account_id)
       );
 
@@ -397,6 +398,11 @@ export class BotLedger {
         const dailyCols = this.#db.prepare("PRAGMA table_info(daily_usage)").all();
         if (!dailyCols.some(col => col.name === "browser_pages")) {
             this.#db.exec("ALTER TABLE daily_usage ADD COLUMN browser_pages INTEGER NOT NULL DEFAULT 0;");
+        }
+        // Older `user_model_prefs` tables lack the nullable reasoning effort (NULL = model default).
+        const prefCols = this.#db.prepare("PRAGMA table_info(user_model_prefs)").all();
+        if (!prefCols.some(col => col.name === "reasoning_effort")) {
+            this.#db.exec("ALTER TABLE user_model_prefs ADD COLUMN reasoning_effort TEXT;");
         }
         // Smoothly migrate existing M1/M2 `node_trust_state` tables with M3 sync columns.
         const trustCols = this.#db.prepare("PRAGMA table_info(node_trust_state)").all();
@@ -1026,20 +1032,38 @@ export class BotLedger {
     // -------------------------------------------------------------------------
     // User model preferences (strict allowedModels whitelist)
     // -------------------------------------------------------------------------
-    setUserModel(botId, accountId, model, allowedModels, now = Date.now()) {
+    setUserModel(botId, accountId, model, allowedModels, now = Date.now(), reasoningEffort) {
         if (!allowedModels.includes(model)) {
             throw new BotError("turn/model-not-allowed", `model "${model}" is not allowed for bot ${botId}`);
         }
+        if (reasoningEffort !== undefined && !BOT_REASONING_EFFORTS.includes(reasoningEffort)) {
+            throw new BotError("protocol/args-invalid", "invalid reasoningEffort");
+        }
+        // The effort belongs to the model it was chosen for: omitting it stores NULL (model default).
         this.#db
             .prepare(`
-        INSERT INTO user_model_prefs (bot_id, account_id, model, updated_at)
-        VALUES (?, ?, ?, ?)
+        INSERT INTO user_model_prefs (bot_id, account_id, model, updated_at, reasoning_effort)
+        VALUES (?, ?, ?, ?, ?)
         ON CONFLICT(bot_id, account_id) DO UPDATE SET
           model = excluded.model,
-          updated_at = excluded.updated_at
+          updated_at = excluded.updated_at,
+          reasoning_effort = excluded.reasoning_effort
       `)
-            .run(botId, accountId, model, now);
+            .run(botId, accountId, model, now, reasoningEffort ?? null);
         return model;
+    }
+    /** Stored model and reasoning effort; `null` when nothing is stored or the model is no longer allowed. */
+    getUserModelSelection(botId, accountId, allowedModels) {
+        const row = this.#db
+            .prepare("SELECT model, reasoning_effort AS reasoningEffort FROM user_model_prefs WHERE bot_id = ? AND account_id = ?")
+            .get(botId, accountId);
+        if (!row)
+            return null;
+        if (allowedModels && !allowedModels.includes(row.model))
+            return null;
+        const effort = row.reasoningEffort !== null && BOT_REASONING_EFFORTS.includes(row.reasoningEffort)
+            ? row.reasoningEffort : null;
+        return { model: row.model, reasoningEffort: effort };
     }
     getUserModel(botId, accountId, allowedModels) {
         const row = this.#db

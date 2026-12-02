@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { describe, test } from "node:test";
 import {
   BOT_CAP_CORE,
+  BOT_CAP_REASONING,
   BOT_CAP_SEARCH,
   BotError,
   b64urlEncode,
@@ -18,6 +19,7 @@ import {
   generateBotEd25519KeyPair,
   nodeSha256Hex,
   projectBotCatalog,
+  resolvePersonalBotDefinition,
   signBotEnvelope,
   validateBotRuntimeConfig,
 } from "../lib/index.js";
@@ -64,6 +66,7 @@ function createAdmissionFixture(overrides = {}) {
         defaultModel: "openai/gpt-4.1-mini",
         allowedModels: ["openai/gpt-4.1-mini", "ollama/qwen3:8b"],
         capabilityPacks: ["core", "search"],
+        ...(overrides.botPatch ?? {}),
       },
     ],
   });
@@ -603,6 +606,132 @@ describe("M1 admission & config: mutual Ed25519 handshake, runtime fence, and is
       assert.equal(res.code, "authority/unavailable");
     } finally {
       fxMissing.cleanup();
+    }
+  });
+});
+
+describe("reasoning effort config and handshake context", () => {
+  const baseBot = {
+    botId: "bot_research",
+    displayName: "Research Bot",
+    description: "",
+    definitionRevision: 1,
+    systemPrompt: "prompt",
+    defaultModel: "openai/gpt-4.1-mini",
+    allowedModels: ["openai/gpt-4.1-mini", "ollama/qwen3:8b"],
+    capabilityPacks: ["core"],
+  };
+  const configWith = patch => ({
+    nodeId: "bn_0123456789abcdef0123456789abcdef",
+    platformId: "plat_cetus_m1",
+    platformOrigin: "https://platform.example.com",
+    dataDir: "/tmp/unused",
+    bots: [{ ...baseBot, ...patch }],
+  });
+
+  test("validates modelReasoningEfforts and keeps configs without the field valid", () => {
+    assert.doesNotThrow(() => validateBotRuntimeConfig(configWith({})));
+    assert.doesNotThrow(() => validateBotRuntimeConfig(configWith({
+      modelReasoningEfforts: { "openai/gpt-4.1-mini": ["low", "medium", "high"], "ollama/qwen3:8b": ["none", "max"] },
+    })));
+    const code = patch => {
+      try {
+        validateBotRuntimeConfig(configWith(patch));
+      } catch (error) {
+        return error instanceof BotError ? error.code : String(error);
+      }
+      return "accepted";
+    };
+    assert.equal(code({ modelReasoningEfforts: { "openai/other": ["low"] } }), "turn/model-not-allowed");
+    assert.equal(code({ modelReasoningEfforts: { "openai/gpt-4.1-mini": [] } }), "protocol/args-invalid");
+    assert.equal(code({ modelReasoningEfforts: { "openai/gpt-4.1-mini": ["low", "low"] } }), "protocol/args-invalid");
+    assert.equal(code({ modelReasoningEfforts: { "openai/gpt-4.1-mini": ["turbo"] } }), "protocol/args-invalid");
+    assert.equal(code({ modelReasoningEfforts: { "openai/gpt-4.1-mini": "low" } }), "protocol/args-invalid");
+    assert.equal(code({ modelReasoningEfforts: ["low"] }), "protocol/args-invalid");
+    assert.equal(code({ modelReasoningEfforts: null }), "protocol/args-invalid");
+  });
+
+  test("a personal Bot inherits the template's modelReasoningEfforts", () => {
+    const modelReasoningEfforts = { "openai/gpt-4.1-mini": ["low", "high"] };
+    const config = validateBotRuntimeConfig({
+      ...configWith({ modelReasoningEfforts }),
+      personalBotTemplateId: "bot_research",
+    });
+    const personal = resolvePersonalBotDefinition(config, {
+      botId: "bot_personal_one", displayName: "Mine", avatar: null, ownerAccountId: "acc_owner", templateId: "bot_research",
+      nodeId: config.nodeId, platformId: config.platformId, revision: 1, deleted: false,
+    });
+    assert.deepEqual(personal?.modelReasoningEfforts, modelReasoningEfforts);
+    const plain = validateBotRuntimeConfig({ ...configWith({}), personalBotTemplateId: "bot_research" });
+    const without = resolvePersonalBotDefinition(plain, {
+      botId: "bot_personal_one", displayName: "Mine", avatar: null, ownerAccountId: "acc_owner", templateId: "bot_research",
+      nodeId: plain.nodeId, platformId: plain.platformId, revision: 1, deleted: false,
+    });
+    assert.equal(without !== undefined && "modelReasoningEfforts" in without, false);
+  });
+
+  const handshake = (fx, caps) => {
+    const app = fx.createAppClient();
+    const node = fx.controller.createHandshakeSession();
+    const step1 = node.handleOffer(app.createOffer(caps));
+    const appRes = app.respondToChallenge(step1.frame);
+    const step2 = node.handleHello(appRes.hello);
+    assert.equal(step2.ok, true, JSON.stringify(step2));
+    return step2.session.context;
+  };
+  const efforts = { "openai/gpt-4.1-mini": ["low", "medium", "high"], "ollama/qwen3:8b": ["low"] };
+
+  test("the context carries efforts only when the cap was offered, and the cap-less context is unchanged", () => {
+    const fx = createAdmissionFixture({ botPatch: { modelReasoningEfforts: efforts } });
+    try {
+      const allowed = ["openai/gpt-4.1-mini", "ollama/qwen3:8b"];
+      fx.ledger.setUserModel(fx.botId, fx.accountId, allowed[0], allowed, fx.baseNow, "high");
+
+      const legacy = handshake(fx, [BOT_CAP_CORE, BOT_CAP_SEARCH]);
+      assert.deepEqual(Object.keys(legacy).sort(), [
+        "accountId", "activeTurn", "authEpoch", "bindingId", "botId", "capabilityPacks", "deviceId", "leaseExpiresAt", "leaseId",
+        "limits", "modelCatalog", "negotiatedCaps", "nodeId", "pendingConfirmations", "policyExpiresAt", "policyRevision",
+        "protocolVersion", "registrationId", "schemaVersion", "selectedModel", "threadId",
+      ]);
+      assert.equal(legacy.selectedModel, allowed[0]);
+
+      const withCap = handshake(fx, [BOT_CAP_CORE, BOT_CAP_REASONING]);
+      assert.deepEqual(withCap.negotiatedCaps, [BOT_CAP_CORE, BOT_CAP_REASONING]);
+      assert.deepEqual(withCap.modelEfforts, efforts);
+      assert.equal(withCap.selectedReasoningEffort, "high");
+      const { modelEfforts: _a, selectedReasoningEffort: _b, ...rest } = withCap;
+      assert.deepEqual(Object.keys(rest).sort(), Object.keys(legacy).sort());
+
+      // An effort the model no longer offers reads as the model default.
+      fx.ledger.setUserModel(fx.botId, fx.accountId, allowed[1], allowed, fx.baseNow + 1, "high");
+      assert.equal(handshake(fx, [BOT_CAP_CORE, BOT_CAP_REASONING]).selectedReasoningEffort, null);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  test("with the cap but no configured efforts the context has an empty map and a null selection", () => {
+    const fx = createAdmissionFixture();
+    try {
+      const context = handshake(fx, [BOT_CAP_CORE, BOT_CAP_REASONING]);
+      assert.deepEqual(context.modelEfforts, {});
+      assert.equal(context.selectedReasoningEffort, null);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  test("only models inside the live policy allowlist are listed", () => {
+    const fx = createAdmissionFixture({ botPatch: { modelReasoningEfforts: efforts } });
+    try {
+      fx.controller.applySignedPolicy(fx.makeSignedPolicy({ bots: [{
+        botId: fx.botId, status: "enabled", definitionRevision: 3, allowedModels: ["ollama/qwen3:8b"], capabilityPacks: ["core", "search"],
+      }] }));
+      const context = handshake(fx, [BOT_CAP_CORE, BOT_CAP_REASONING]);
+      assert.deepEqual(context.modelCatalog, ["ollama/qwen3:8b"]);
+      assert.deepEqual(context.modelEfforts, { "ollama/qwen3:8b": ["low"] });
+    } finally {
+      fx.cleanup();
     }
   });
 });

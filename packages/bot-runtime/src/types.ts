@@ -4,6 +4,7 @@ import {
   botMainThreadId,
   botResourceId,
   type BotCapabilityPack,
+  type BotReasoningEffort,
 } from "@dsh-mobile/protocol";
 
 export const BOT_RUNTIME_VERSION = "0.0.0" as const;
@@ -29,6 +30,8 @@ export interface BotActorScope {
   readonly botGrantEpoch: number;
   readonly personalDefinitionRevision?: number;
   readonly allowedModels: readonly string[];
+  /** Per-model reasoning efforts from the definition; absent when none are configured. */
+  readonly modelReasoningEfforts?: Readonly<Record<string, readonly BotReasoningEffort[]>>;
   readonly capabilityPacks: readonly BotCapabilityPack[];
   readonly quotas: BotActorQuotas;
 }

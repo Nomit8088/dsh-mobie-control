@@ -89,6 +89,11 @@ export declare class MastraEngine implements BotEngine {
     stop(): Promise<void>;
     private makeScheduleOps;
     private assembleTurnTools;
+    /**
+     * The stored reasoning effort applies only to a turn on the stored model selection. It is re-checked against
+     * the current definition, so a changed config or allowlist falls back to the model default (`null`).
+     */
+    private resolveTurnReasoningEffort;
     private resolveTurnModel;
     sendTurnStream(input: BotSendTurnInput): AsyncIterable<BotStreamEvent>;
     private waitForConfirmation;

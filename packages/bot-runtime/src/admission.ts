@@ -11,6 +11,7 @@ import {
 import {
   BOT_CAP_BROWSER,
   BOT_CAP_PERSONAL_SETTINGS,
+  BOT_CAP_REASONING,
   BOT_CAP_SCHEDULES,
   BOT_CAP_SEARCH,
   BOT_DEFAULT_LIMITS,
@@ -701,6 +702,10 @@ export class BotAdmissionController {
       ? localBot.capabilityPacks.filter(p => botPolicy.capabilityPacks!.includes(p))
       : [...localBot.capabilityPacks];
 
+    const modelReasoningEfforts = Object.fromEntries(
+      Object.entries(localBot.modelReasoningEfforts ?? {}).filter(([model]) => effectiveModels.includes(model)),
+    );
+
     return {
       nodeId: this.#config.nodeId,
       botId: lease.botId,
@@ -709,6 +714,7 @@ export class BotAdmissionController {
       botGrantEpoch: lease.authEpoch.botGrant,
       ...(localBot.personalOwnerAccountId ? { personalDefinitionRevision: localBot.definitionRevision } : {}),
       allowedModels: effectiveModels,
+      ...(Object.keys(modelReasoningEfforts).length > 0 ? { modelReasoningEfforts } : {}),
       capabilityPacks: capabilityPacks.includes("core") ? capabilityPacks : ["core", ...capabilityPacks],
       quotas: resolveBotQuotas(this.#config, localBot),
     };
@@ -991,11 +997,12 @@ export class BotNodeHandshakeSession {
 
     this.#stage = "done";
     const scope = this.#controller.buildActorScope(lease, admission.localBot, admission.botPolicy);
-    const selectedModel = this.#controller.ledger.getUserModel(
+    const selection = this.#controller.ledger.getUserModelSelection(
       lease.botId,
       lease.accountId,
       scope.allowedModels,
     );
+    const selectedModel = selection?.model ?? null;
     const pendingConfirmations = this.#controller.ledger.listPendingConfirmations(
       lease.botId,
       lease.accountId,
@@ -1038,6 +1045,19 @@ export class BotNodeHandshakeSession {
       capabilityPacks: [...scope.capabilityPacks],
       activeTurn,
       pendingConfirmations,
+      // Older Apps validate the context as an exact record, so the reasoning keys exist only when offered.
+      ...(negotiatedCaps.includes(BOT_CAP_REASONING)
+        ? {
+            modelEfforts: Object.fromEntries(
+              Object.entries(scope.modelReasoningEfforts ?? {}).map(([model, efforts]) => [model, [...efforts]]),
+            ),
+            selectedReasoningEffort:
+              selection?.reasoningEffort != null &&
+              scope.modelReasoningEfforts?.[selection.model]?.includes(selection.reasoningEffort)
+                ? selection.reasoningEffort
+                : null,
+          }
+        : {}),
     };
 
     const session: BotAuthenticatedSession = {

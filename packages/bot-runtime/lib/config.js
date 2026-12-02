@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { BOT_ALLOWED_ATTACHMENT_MIME_TYPES, BOT_CAPABILITY_PACKS, BOT_DEFAULT_LIMITS, BotError, isBotId, isBotNodeId, isPlatformBase64url, isPublicPlatformOrigin, parseBotSocketUrl, } from "@dsh-mobile/protocol";
+import { BOT_ALLOWED_ATTACHMENT_MIME_TYPES, BOT_CAPABILITY_PACKS, BOT_DEFAULT_LIMITS, BOT_REASONING_EFFORTS, BotError, isBotId, isBotNodeId, isPlatformBase64url, isPublicPlatformOrigin, parseBotSocketUrl, } from "@dsh-mobile/protocol";
 import { DEFAULT_MAX_ACTIVE_SCHEDULES, DEFAULT_MIN_SCHEDULE_INTERVAL_SEC, } from "./ledger.js";
 export const DEFAULT_MAX_DAILY_SEARCHES = 50;
 export const DEFAULT_MAX_DAILY_BROWSER_PAGES = 100;
@@ -53,6 +53,7 @@ export function resolvePersonalBotDefinition(config, definition) {
         systemPrompt: template.systemPrompt,
         defaultModel: template.defaultModel,
         allowedModels: template.allowedModels,
+        ...(template.modelReasoningEfforts !== undefined ? { modelReasoningEfforts: template.modelReasoningEfforts } : {}),
         capabilityPacks: template.capabilityPacks,
         quotas: template.quotas,
         personalOwnerAccountId: definition.ownerAccountId,
@@ -220,6 +221,22 @@ export function validateBotRuntimeConfig(config) {
         }
         if (!bot.allowedModels.includes(bot.defaultModel)) {
             throw new BotError("turn/model-not-allowed", `bot ${bot.botId} defaultModel "${bot.defaultModel}" must be included in allowedModels`);
+        }
+        if (bot.modelReasoningEfforts !== undefined) {
+            const map = bot.modelReasoningEfforts;
+            if (!map || typeof map !== "object" || Array.isArray(map)) {
+                throw new BotError("protocol/args-invalid", `bot ${bot.botId} modelReasoningEfforts must be an object`);
+            }
+            for (const [model, efforts] of Object.entries(map)) {
+                if (!bot.allowedModels.includes(model)) {
+                    throw new BotError("turn/model-not-allowed", `bot ${bot.botId} modelReasoningEfforts model "${model}" must be included in allowedModels`);
+                }
+                if (!Array.isArray(efforts) || efforts.length === 0 ||
+                    !efforts.every(effort => BOT_REASONING_EFFORTS.includes(effort)) ||
+                    new Set(efforts).size !== efforts.length) {
+                    throw new BotError("protocol/args-invalid", `bot ${bot.botId} modelReasoningEfforts["${model}"] must be a non-empty list of unique valid efforts`);
+                }
+            }
         }
         if (!Array.isArray(bot.capabilityPacks) || !bot.capabilityPacks.includes("core")) {
             throw new BotError("protocol/args-invalid", `bot ${bot.botId} capabilityPacks must include "core"`);

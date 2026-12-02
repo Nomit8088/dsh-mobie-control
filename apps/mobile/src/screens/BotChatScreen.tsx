@@ -70,7 +70,8 @@ import { PulseView } from "../ui/codex/Motion.tsx";
 import { personalBotError, personalBotStateLabel } from "../ui/codex/personal-bot-view.ts";
 import { ActionButton, Card, Hint, text } from "../ui/codex/Primitives.tsx";
 import { formatByteSize } from "../ui/codex/session-progress.ts";
-import { SessionModelPicker } from "../ui/codex/SessionModelPicker.tsx";
+import { botModelName, botModelOption, botModelSelection } from "../ui/codex/bot-model-name.ts";
+import { SessionModelPicker, modelEffortLabel } from "../ui/codex/SessionModelPicker.tsx";
 import { CodexSheet, SheetRow } from "../ui/codex/Sheet.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
 import { ToastHost } from "../ui/components/ToastHost.tsx";
@@ -345,16 +346,14 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
   const canSend = !composerDisabled && (draft.trim().length > 0 || attachments.length > 0);
   const activeScheduleCount = (active?.schedules ?? []).filter(item => item.status === "active").length;
 
+  const modelEfforts = active?.modelEfforts;
   const modelOptions: ControlModelOption[] = useMemo(
-    () =>
-      (active?.modelCatalog ?? []).map(modelId => ({
-        id: modelId,
-        provider: "Bot 白名单",
-        model: modelId,
-        label: modelId,
-      })),
-    [active?.modelCatalog],
+    () => (active?.modelCatalog ?? []).map(modelId => botModelOption(modelId, modelEfforts?.[modelId])),
+    [active?.modelCatalog, modelEfforts],
   );
+  const selectedModelId = active?.selectedModel || undefined;
+  const selectedModelHasEfforts = selectedModelId !== undefined && (modelEfforts?.[selectedModelId]?.length ?? 0) > 0;
+  const anyModelHasEfforts = modelOptions.some(option => (option.reasoningEfforts?.length ?? 0) > 0);
 
   const handleSend = useCallback(async () => {
     if (!botStore || !canSend) return;
@@ -524,7 +523,7 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
   const cachedEntry = snapshot?.cachedBots.find(item => item.nodeId === nodeId && item.botId === botId);
   const title = personalItem?.displayName ?? liveEntry?.bot.displayName ?? cachedEntry?.displayName ?? active?.displayName ?? "Bot";
   const avatar = personalItem?.avatar ?? liveEntry?.bot.avatar ?? cachedEntry?.avatar ?? null;
-  const currentModelLabel = active?.selectedModel || modelOptions[0]?.label || undefined;
+  const currentModelLabel = (selectedModelId ? botModelName(selectedModelId).name : undefined) || modelOptions[0]?.label || undefined;
   const identity = { name: title, avatar: <BotAvatar avatar={avatar} name={title} size={22} /> };
   const ownerScope = personal?.scope ?? null;
   const canManagePersonal =
@@ -1005,9 +1004,10 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
               : undefined
           }
           modelControl={
-            modelOptions.length > 1 && !offlineReadOnly && !revoked
+            (modelOptions.length > 1 || selectedModelHasEfforts) && !offlineReadOnly && !revoked
               ? {
-                  label: active?.selectedModel || modelOptions[0]?.label || "默认模型",
+                  label: currentModelLabel || "默认模型",
+                  ...(selectedModelHasEfforts ? { effort: modelEffortLabel(active?.selectedReasoningEffort ?? undefined) } : {}),
                   onPress: () => {
                     Keyboard.dismiss();
                     setModelPickerOpen(true);
@@ -1094,18 +1094,18 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
         visible={modelPickerOpen}
         onClose={() => setModelPickerOpen(false)}
         bottomInset={insets.bottom}
-        title="切换助手模型"
+        title={anyModelHasEfforts ? "模型与思考强度" : "切换助手模型"}
         emptyText="当前 Bot 没有可选模型"
-        hideProvider
         models={modelOptions}
-        current={active?.selectedModel ? { provider: "Bot 白名单", model: active.selectedModel } : undefined}
+        current={selectedModelId ? botModelSelection(selectedModelId, selectedModelHasEfforts ? active?.selectedReasoningEffort : null) : undefined}
         saving={active?.savingModel === true}
         applyLabel="切换 Bot 模型"
         onApply={selection => {
-          void botStore.setModel(selection.model).then(ok => {
+          void botStore.setModel(selection.model, selection.reasoningEffort).then(ok => {
             if (ok) {
               setModelPickerOpen(false);
-              showToast(`已切换模型：${selection.model}`, "success");
+              const effort = selection.reasoningEffort ? `，思考强度 ${modelEffortLabel(selection.reasoningEffort)}` : "";
+              showToast(`已切换模型：${botModelName(selection.model).name}${effort}`, "success");
             } else {
               showToast("切换模型失败", "error");
             }

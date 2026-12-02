@@ -18,6 +18,8 @@ import {
   BOT_ALLOWED_ATTACHMENT_MIME_TYPES,
   BOT_DEFAULT_LIMITS,
   BOT_CAP_PERSONAL_SETTINGS,
+  BOT_CAP_REASONING,
+  BOT_REASONING_EFFORTS,
   BotError,
   parseBotPersonalMutation,
   parseBotPersonalSettings,
@@ -27,6 +29,7 @@ import {
   type BotAccessRevokedReason,
   type BotAttachmentRef,
   type BotConfirmDecision,
+  type BotReasoningEffort,
   type BotContextV1,
   type BotDeliverableChunk,
   type BotDeliverableSummary,
@@ -149,6 +152,10 @@ export interface ActiveBotSessionSnapshot {
   readonly pendingConfirmations: readonly BotConfirmationEntry[];
   readonly selectedModel: string | null;
   readonly modelCatalog: readonly string[];
+  /** Adjustable efforts per model id. Empty unless the connection negotiated the reasoning cap and sent the map. */
+  readonly modelEfforts: Readonly<Record<string, readonly BotReasoningEffort[]>>;
+  /** Stored effort for {@link selectedModel}. `null` means the model default. */
+  readonly selectedReasoningEffort: BotReasoningEffort | null;
   readonly savingModel: boolean;
   readonly schedules: readonly BotSchedule[];
   readonly schedulesLoading: boolean;
@@ -156,6 +163,18 @@ export interface ActiveBotSessionSnapshot {
   readonly deliverables: readonly BotDeliverableSummary[];
   readonly revokedReason: BotAccessRevokedReason | null;
   readonly lastError: string | null;
+}
+
+function isBotReasoningEffort(value: unknown): value is BotReasoningEffort {
+  return typeof value === "string" && (BOT_REASONING_EFFORTS as readonly string[]).includes(value);
+}
+
+/** An older runtime may echo the cap without the fields; then no effort UI is offered. */
+function contextReasoning(ctx: BotContextV1): Pick<ActiveBotSessionSnapshot, "modelEfforts" | "selectedReasoningEffort"> {
+  if (!ctx.negotiatedCaps.includes(BOT_CAP_REASONING) || ctx.modelEfforts === undefined) {
+    return { modelEfforts: {}, selectedReasoningEffort: null };
+  }
+  return { modelEfforts: ctx.modelEfforts, selectedReasoningEffort: ctx.selectedReasoningEffort ?? null };
 }
 
 type PersonalCreateIntent = Extract<BotPersonalMutation, { type: "create" }>;
@@ -790,6 +809,8 @@ export class BotStore {
       inFlightRequest: null,
       pendingConfirmations: [],
       selectedModel: null,
+      modelEfforts: {},
+      selectedReasoningEffort: null,
       modelCatalog: dirEntry?.bot.allowedModels ? [...dirEntry.bot.allowedModels] : cachedEntry?.allowedModels ? [...cachedEntry.allowedModels] : [],
       savingModel: false,
       schedules: [],
@@ -938,6 +959,7 @@ export class BotStore {
         context: ctx,
         selectedModel: ctx.selectedModel,
         modelCatalog: [...ctx.modelCatalog],
+        ...contextReasoning(ctx),
         pendingConfirmations: ctx.pendingConfirmations.map(c => ({ confirmation: c, submitting: false })),
         lastError: null,
         revokedReason: null,
@@ -1519,7 +1541,7 @@ export class BotStore {
     }
   }
 
-  async setModel(model: string): Promise<boolean> {
+  async setModel(model: string, reasoningEffort?: string): Promise<boolean> {
     const active = this.snapshot.active;
     const conn = this.connection;
     if (!active || !conn || !conn.isOpen()) return false;
@@ -1527,13 +1549,28 @@ export class BotStore {
       this.updateActive(a => ({ ...a, lastError: "所选模型不在该 Bot 的允许白名单内" }));
       return false;
     }
+    const negotiated = conn.context.negotiatedCaps.includes(BOT_CAP_REASONING);
+    let effort: BotReasoningEffort | undefined;
+    if (reasoningEffort !== undefined) {
+      if (!negotiated || !isBotReasoningEffort(reasoningEffort) || !active.modelEfforts[model]?.includes(reasoningEffort)) {
+        this.updateActive(a => ({ ...a, lastError: "所选模型不支持该思考强度" }));
+        return false;
+      }
+      effort = reasoningEffort;
+    }
     this.updateActive(a => ({ ...a, savingModel: true, lastError: null }));
     try {
-      const res = (await conn.rpc("bot/model/set", { model })) as { model?: string };
+      const res = (await conn.rpc("bot/model/set", {
+        model,
+        ...(effort === undefined ? {} : { reasoningEffort: effort }),
+      })) as { model?: string; reasoningEffort?: unknown };
       if (this.connection !== conn) return false;
+      const applied = typeof res?.model === "string" && res.model !== "" ? res.model : model;
       this.updateActive(a => ({
         ...a,
-        selectedModel: res?.model ?? model,
+        selectedModel: applied,
+        selectedReasoningEffort: negotiated && isBotReasoningEffort(res?.reasoningEffort)
+          && a.modelEfforts[applied]?.includes(res.reasoningEffort) ? res.reasoningEffort : null,
         savingModel: false,
       }));
       return true;

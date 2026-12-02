@@ -5,6 +5,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { WebSocket, WebSocketServer, type RawData } from "ws";
 import {
   BOT_CAP_PERSONAL_SETTINGS,
+  BOT_CAP_REASONING,
   BOT_DEFAULT_LIMITS,
   BOT_PROTOCOL_PATH,
   BOT_PROTOCOL_VERSION,
@@ -725,14 +726,26 @@ export class BotWssServer {
           value = { accepted: true, confirmId: frame.args.confirmId };
           break;
         case "bot/model/set": {
+          const { reasoningEffort } = frame.args;
+          if (reasoningEffort !== undefined) {
+            if (!session.context.negotiatedCaps.includes(BOT_CAP_REASONING)) {
+              throw new BotError("capability/unavailable", "reasoning effort was not negotiated");
+            }
+            // A model outside the allowlist is reported by the ledger as turn/model-not-allowed.
+            if (session.scope.allowedModels.includes(frame.args.model) &&
+                !session.scope.modelReasoningEfforts?.[frame.args.model]?.includes(reasoningEffort)) {
+              throw new BotError("protocol/args-invalid", "reasoningEffort is not offered for this model");
+            }
+          }
           const model = this.#ledger.setUserModel(
             session.botId,
             session.accountId,
             frame.args.model,
             session.scope.allowedModels,
             this.#now(),
+            reasoningEffort,
           );
-          value = { model };
+          value = reasoningEffort === undefined ? { model } : { model, reasoningEffort };
           break;
         }
         case "bot/schedule/list":

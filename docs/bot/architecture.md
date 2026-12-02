@@ -167,6 +167,7 @@ Gateway 继续作为唯一的公网账号与设备审核控制面，往下派生
 
 1. **模型白名单与用量预算**：
    - 每个 Bot 定义 `allowedModels`（`{ provider, model, reasoningEffort? }[]`），用户个人偏好保存在 `ledger.sqlite` 的 `(botId, accountId)` 记录中，互不串扰；
+   - 推理强度为可选配置：Bot 定义的 `modelReasoningEfforts: { "<modelId>": ["low", "high"] }` 声明各模型可选的强度（取值 `none | minimal | low | medium | high | xhigh | max`，键必须在 `allowedModels` 内，列表非空且不重复）。选择随模型偏好存入 `user_model_prefs.reasoning_effort`（可空，空即模型默认），切换模型但不带强度会清空旧强度。仅当 App 的 offer 含 `bot/v1/reasoning` 时，`BotContextV1` 才携带 `modelEfforts` 与 `selectedReasoningEffort`，`bot/model/set` 才接受 `reasoningEffort`；未协商时上下文与此前逐字节一致，带强度的 `bot/model/set` 返回 `capability/unavailable`。回合在存储的模型选择上运行时，引擎按当前定义重新校验强度（不再有效则按模型默认），并通过 `providerOptions` 的 `openai`、`openai-compatible` 与模型 ID 的提供方前缀三个键传给模型调用，OpenAI 兼容端点收到 `reasoning_effort`；`modelOverride` 回合不带强度。个人 Bot 继承模板的该映射。
    - 节点级配置每用户单 Bot 的**每日回合数上限、每日 token 预算（或成本上限）、并发回合数（默认单用户单 Bot 串行 = 1）**与搜索日配额，超限返回明确配额错误码，防止节点运营者 API 账单失控。
 2. **定时任务配额与确认**：
    - 用户可通过面板或对话管理定时任务，但 `bot-runtime` 强制校验：① 仅绑定当前 `(botId, accountId)` 主会话；② 单用户单 Bot 活跃任务数上限（默认 5 条）；③ 最短触发周期下限（默认 ≥ 30 分钟）与单次运行超时；

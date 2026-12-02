@@ -47,6 +47,15 @@ export const BOT_CAP_SCHEDULES = "bot/v1/schedules" as const;
 export const BOT_CAP_ATTACHMENTS = "bot/v1/attachments" as const;
 export const BOT_CAP_CONFIRMATIONS = "bot/v1/confirmations" as const;
 export const BOT_CAP_PERSONAL_SETTINGS = "bot/v1/personal-settings" as const;
+/**
+ * Optional. When negotiated, the context may carry per-model reasoning efforts and the stored selection,
+ * and `bot/model/set` accepts `reasoningEffort`. Without it neither field appears (older Apps validate the
+ * context as an exact record).
+ */
+export const BOT_CAP_REASONING = "bot/v1/reasoning" as const;
+
+export const BOT_REASONING_EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+export type BotReasoningEffort = (typeof BOT_REASONING_EFFORTS)[number];
 
 export const BOT_PERSONAL_MAX_NAME = 80;
 export const BOT_PERSONAL_MAX_INSTRUCTIONS = 4_000;
@@ -573,6 +582,10 @@ export interface BotContextV1 {
   readonly policyExpiresAt: number;
   readonly selectedModel: string | null;
   readonly modelCatalog: readonly string[];
+  /** Present only with {@link BOT_CAP_REASONING}. Models absent from the map have no adjustable effort. */
+  readonly modelEfforts?: Readonly<Record<string, readonly BotReasoningEffort[]>>;
+  /** Present only with {@link BOT_CAP_REASONING}. `null` means the model default. */
+  readonly selectedReasoningEffort?: BotReasoningEffort | null;
   readonly capabilityPacks: readonly BotCapabilityPack[];
   readonly activeTurn: BotActiveTurnSnapshot | null;
   readonly pendingConfirmations: readonly BotPendingConfirmation[];
@@ -676,6 +689,8 @@ export interface BotConfirmRespondArgs {
 
 export interface BotModelSetArgs {
   readonly model: string;
+  /** Requires {@link BOT_CAP_REASONING}. Omitted selects the model default. */
+  readonly reasoningEffort?: BotReasoningEffort;
 }
 
 export interface BotScheduleListArgs {
@@ -1852,7 +1867,35 @@ const checkBotPendingConfirmation: Check = v =>
     expiresAt: platformInteger,
   });
 
-const checkBotContextV1: Check = v =>
+const isBotReasoningEffort: Check = v =>
+  typeof v === "string" && (BOT_REASONING_EFFORTS as readonly string[]).includes(v);
+
+const checkBotModelEfforts: Check = v => {
+  if (!isPlainRecord(v)) return false;
+  const keys = Object.keys(v);
+  return keys.length <= BOT_MAX_MODELS_PER_BOT && keys.every(key => {
+    const efforts = (v as Record<string, unknown>)[key];
+    return isModelId(key) && checkArray<string>(isBotReasoningEffort, e => e, BOT_REASONING_EFFORTS.length)(efforts)
+      && (efforts as unknown[]).length > 0;
+  });
+};
+
+/** The reasoning fields are optional keys; everything else stays an exact record. */
+const checkBotContextV1: Check = v => {
+  if (!isPlainRecord(v)) return false;
+  const { modelEfforts, selectedReasoningEffort, ...rest } = v as Record<string, unknown>;
+  if (modelEfforts !== undefined && !checkBotModelEfforts(modelEfforts)) return false;
+  if (selectedReasoningEffort !== undefined && !nullable(isBotReasoningEffort)(selectedReasoningEffort)) return false;
+  // A selection only makes sense next to the per-model map that defines it.
+  if (selectedReasoningEffort !== undefined && selectedReasoningEffort !== null) {
+    const model = (rest as { selectedModel?: unknown }).selectedModel;
+    const allowed = typeof model === "string" ? (modelEfforts as Record<string, readonly string[]> | undefined)?.[model] : undefined;
+    if (allowed === undefined || !allowed.includes(selectedReasoningEffort as string)) return false;
+  }
+  return checkBotContextBase(rest);
+};
+
+const checkBotContextBase: Check = v =>
   platformExact(v, {
     schemaVersion: literal(1),
     protocolVersion: literal(BOT_PROTOCOL_VERSION),
@@ -2122,8 +2165,11 @@ export function parseBotRpcArgs<M extends BotRpcMethod>(method: M, rawArgs: unkn
     }
 
     case "bot/model/set": {
-      if (!checkOptionalKeys(args, ["model"]) || !isModelId(args.model)) {
+      if (!checkOptionalKeys(args, ["model", "reasoningEffort"]) || !isModelId(args.model)) {
         throw new BotError("protocol/args-invalid", "invalid model");
+      }
+      if (args.reasoningEffort !== undefined && !isBotReasoningEffort(args.reasoningEffort)) {
+        throw new BotError("protocol/args-invalid", "invalid reasoningEffort");
       }
       return args as unknown as BotRpcArgsMap[M];
     }

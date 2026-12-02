@@ -26,6 +26,13 @@ export const BOT_CAP_SCHEDULES = "bot/v1/schedules";
 export const BOT_CAP_ATTACHMENTS = "bot/v1/attachments";
 export const BOT_CAP_CONFIRMATIONS = "bot/v1/confirmations";
 export const BOT_CAP_PERSONAL_SETTINGS = "bot/v1/personal-settings";
+/**
+ * Optional. When negotiated, the context may carry per-model reasoning efforts and the stored selection,
+ * and `bot/model/set` accepts `reasoningEffort`. Without it neither field appears (older Apps validate the
+ * context as an exact record).
+ */
+export const BOT_CAP_REASONING = "bot/v1/reasoning";
+export const BOT_REASONING_EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 export const BOT_PERSONAL_MAX_NAME = 80;
 export const BOT_PERSONAL_MAX_INSTRUCTIONS = 4_000;
 export const BOT_PERSONAL_MAX_PER_ACCOUNT = 32;
@@ -976,7 +983,36 @@ const checkBotPendingConfirmation = v => platformExact(v, {
     createdAt: platformInteger,
     expiresAt: platformInteger,
 });
-const checkBotContextV1 = v => platformExact(v, {
+const isBotReasoningEffort = v => typeof v === "string" && BOT_REASONING_EFFORTS.includes(v);
+const checkBotModelEfforts = v => {
+    if (!isPlainRecord(v))
+        return false;
+    const keys = Object.keys(v);
+    return keys.length <= BOT_MAX_MODELS_PER_BOT && keys.every(key => {
+        const efforts = v[key];
+        return isModelId(key) && checkArray(isBotReasoningEffort, e => e, BOT_REASONING_EFFORTS.length)(efforts)
+            && efforts.length > 0;
+    });
+};
+/** The reasoning fields are optional keys; everything else stays an exact record. */
+const checkBotContextV1 = v => {
+    if (!isPlainRecord(v))
+        return false;
+    const { modelEfforts, selectedReasoningEffort, ...rest } = v;
+    if (modelEfforts !== undefined && !checkBotModelEfforts(modelEfforts))
+        return false;
+    if (selectedReasoningEffort !== undefined && !nullable(isBotReasoningEffort)(selectedReasoningEffort))
+        return false;
+    // A selection only makes sense next to the per-model map that defines it.
+    if (selectedReasoningEffort !== undefined && selectedReasoningEffort !== null) {
+        const model = rest.selectedModel;
+        const allowed = typeof model === "string" ? modelEfforts?.[model] : undefined;
+        if (allowed === undefined || !allowed.includes(selectedReasoningEffort))
+            return false;
+    }
+    return checkBotContextBase(rest);
+};
+const checkBotContextBase = v => platformExact(v, {
     schemaVersion: literal(1),
     protocolVersion: literal(BOT_PROTOCOL_VERSION),
     nodeId: isBotNodeId,
@@ -1216,8 +1252,11 @@ export function parseBotRpcArgs(method, rawArgs) {
             return args;
         }
         case "bot/model/set": {
-            if (!checkOptionalKeys(args, ["model"]) || !isModelId(args.model)) {
+            if (!checkOptionalKeys(args, ["model", "reasoningEffort"]) || !isModelId(args.model)) {
                 throw new BotError("protocol/args-invalid", "invalid model");
+            }
+            if (args.reasoningEffort !== undefined && !isBotReasoningEffort(args.reasoningEffort)) {
+                throw new BotError("protocol/args-invalid", "invalid reasoningEffort");
             }
             return args;
         }

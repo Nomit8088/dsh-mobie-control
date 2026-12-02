@@ -10,6 +10,14 @@ export declare const BOT_CAP_SCHEDULES: "bot/v1/schedules";
 export declare const BOT_CAP_ATTACHMENTS: "bot/v1/attachments";
 export declare const BOT_CAP_CONFIRMATIONS: "bot/v1/confirmations";
 export declare const BOT_CAP_PERSONAL_SETTINGS: "bot/v1/personal-settings";
+/**
+ * Optional. When negotiated, the context may carry per-model reasoning efforts and the stored selection,
+ * and `bot/model/set` accepts `reasoningEffort`. Without it neither field appears (older Apps validate the
+ * context as an exact record).
+ */
+export declare const BOT_CAP_REASONING: "bot/v1/reasoning";
+export declare const BOT_REASONING_EFFORTS: readonly ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+export type BotReasoningEffort = (typeof BOT_REASONING_EFFORTS)[number];
 export declare const BOT_PERSONAL_MAX_NAME = 80;
 export declare const BOT_PERSONAL_MAX_INSTRUCTIONS = 4000;
 export declare const BOT_PERSONAL_MAX_PER_ACCOUNT = 32;
@@ -573,6 +581,10 @@ export interface BotContextV1 {
     readonly policyExpiresAt: number;
     readonly selectedModel: string | null;
     readonly modelCatalog: readonly string[];
+    /** Present only with {@link BOT_CAP_REASONING}. Models absent from the map have no adjustable effort. */
+    readonly modelEfforts?: Readonly<Record<string, readonly BotReasoningEffort[]>>;
+    /** Present only with {@link BOT_CAP_REASONING}. `null` means the model default. */
+    readonly selectedReasoningEffort?: BotReasoningEffort | null;
     readonly capabilityPacks: readonly BotCapabilityPack[];
     readonly activeTurn: BotActiveTurnSnapshot | null;
     readonly pendingConfirmations: readonly BotPendingConfirmation[];
@@ -651,6 +663,8 @@ export interface BotConfirmRespondArgs {
 }
 export interface BotModelSetArgs {
     readonly model: string;
+    /** Requires {@link BOT_CAP_REASONING}. Omitted selects the model default. */
+    readonly reasoningEffort?: BotReasoningEffort;
 }
 export interface BotScheduleListArgs {
     readonly threadId?: string;

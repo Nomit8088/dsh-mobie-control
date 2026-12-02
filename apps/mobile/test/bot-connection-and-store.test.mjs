@@ -22,6 +22,7 @@ import {
   BOT_CAP_ATTACHMENTS,
   BOT_CAP_CONFIRMATIONS,
   BOT_CAP_CORE,
+  BOT_CAP_REASONING,
   BOT_CAP_SCHEDULES,
   BOT_CAP_SEARCH,
   BOT_DEFAULT_LIMITS,
@@ -102,6 +103,10 @@ async function createBotTestHarness(t, options = {}) {
   let spoofNodeProof = false;
   let connectOffline = false;
   let selectedModel = "deepseek-chat";
+  // `reasoning: { cap, fields }` makes the runtime echo the cap and/or send the effort fields in the context.
+  const reasoning = options.reasoning ?? { cap: false, fields: false };
+  const modelEfforts = { "deepseek-reasoner": ["low", "medium", "high"] };
+  let selectedEffort = null;
   const modelCatalog = ["deepseek-chat", "deepseek-reasoner"];
   const history = [
     { messageId: "h_1", role: "user", text: "之前聊过什么？", createdAt: 1_700_000_000_000 },
@@ -230,7 +235,8 @@ async function createBotTestHarness(t, options = {}) {
             leaseId: expectedOffer.binding.leaseId,
             bindingId: expectedOffer.binding.bindingId,
             threadId: "thr_main",
-            negotiatedCaps: [BOT_CAP_CORE, BOT_CAP_SEARCH, BOT_CAP_SCHEDULES, BOT_CAP_ATTACHMENTS, BOT_CAP_CONFIRMATIONS],
+            negotiatedCaps: [BOT_CAP_CORE, BOT_CAP_SEARCH, BOT_CAP_SCHEDULES, BOT_CAP_ATTACHMENTS, BOT_CAP_CONFIRMATIONS,
+              ...(reasoning.cap ? [BOT_CAP_REASONING] : [])],
             limits: {
               maxFrameBytes: BOT_DEFAULT_LIMITS.maxFrameBytes,
               maxAttachmentBytes: BOT_DEFAULT_LIMITS.maxAttachmentBytes,
@@ -244,6 +250,7 @@ async function createBotTestHarness(t, options = {}) {
             policyExpiresAt: now + 300_000,
             selectedModel,
             modelCatalog,
+            ...(reasoning.fields ? { modelEfforts, selectedReasoningEffort: selectedEffort } : {}),
             capabilityPacks: ["core", "search"],
             activeTurn: activeTurnSnapshot,
             pendingConfirmations,
@@ -305,7 +312,8 @@ async function createBotTestHarness(t, options = {}) {
             return replyErr("model/not-allowed", "模型不在白名单中");
           }
           selectedModel = clientFrame.args.model;
-          return replyOk({ model: selectedModel });
+          selectedEffort = clientFrame.args.reasoningEffort ?? null;
+          return replyOk({ model: selectedModel, ...(selectedEffort ? { reasoningEffort: selectedEffort } : {}) });
         case "bot/turn/send":
           if (turnHandler) return turnHandler(ws, clientFrame, replyOk, replyErr);
           return replyOk({ turnId: "turn_default", status: "started" });
@@ -758,4 +766,63 @@ test("BotStore enforces NO auto-replay on unknown turns, supports reconnect subs
   assert.equal(h.revokedEvents.length, 1);
   assert.equal(h.revokedEvents[0].reason, "grant_revoked");
   assert.equal(h.cache.getActiveHistory(h.nodeId, h.botId), null, "revocation must immediately retire cached history");
+});
+
+test("BotStore keeps reasoning efforts only when the cap is negotiated and the fields are present", async t => {
+  const none = await createBotTestHarness(t);
+  await none.store.openBot(none.nodeId, none.botId);
+  assert.equal(none.store.getSnapshot().active?.connectionState, "connected");
+  assert.deepEqual(none.store.getSnapshot().active?.modelEfforts, {});
+  assert.equal(none.store.getSnapshot().active?.selectedReasoningEffort, null);
+
+  // An older runtime may echo the cap without the fields: no effort UI, and an effort is never sent.
+  const capOnly = await createBotTestHarness(t, { reasoning: { cap: true, fields: false } });
+  await capOnly.store.openBot(capOnly.nodeId, capOnly.botId);
+  assert.equal(capOnly.store.getSnapshot().active?.connectionState, "connected");
+  assert.deepEqual(capOnly.store.getSnapshot().active?.modelEfforts, {});
+  assert.equal(await capOnly.store.setModel("deepseek-reasoner", "high"), false);
+  assert.equal(capOnly.rpcCalls.filter(call => call.method === "bot/model/set").length, 0);
+  assert.equal(await capOnly.store.setModel("deepseek-reasoner"), true);
+  assert.deepEqual(capOnly.rpcCalls.find(call => call.method === "bot/model/set")?.args, { model: "deepseek-reasoner" });
+  assert.equal(capOnly.store.getSnapshot().active?.selectedReasoningEffort, null);
+
+  // Fields without the negotiated cap are ignored as well.
+  const fieldsOnly = await createBotTestHarness(t, { reasoning: { cap: false, fields: true } });
+  await fieldsOnly.store.openBot(fieldsOnly.nodeId, fieldsOnly.botId);
+  assert.equal(fieldsOnly.store.getSnapshot().active?.connectionState, "connected");
+  assert.deepEqual(fieldsOnly.store.getSnapshot().active?.modelEfforts, {});
+  assert.equal(await fieldsOnly.store.setModel("deepseek-reasoner", "high"), false);
+});
+
+test("BotStore sends reasoningEffort when negotiated, tracks the response, and rejects invalid efforts locally", async t => {
+  const h = await createBotTestHarness(t, { reasoning: { cap: true, fields: true } });
+  await h.store.openBot(h.nodeId, h.botId);
+  const connected = h.store.getSnapshot().active;
+  assert.equal(connected?.connectionState, "connected", `lastError: ${connected?.lastError}`);
+  assert.deepEqual(connected?.modelEfforts, { "deepseek-reasoner": ["low", "medium", "high"] });
+  assert.equal(connected?.selectedReasoningEffort, null);
+
+  assert.equal(await h.store.setModel("deepseek-reasoner", "high"), true);
+  assert.deepEqual(h.rpcCalls.filter(call => call.method === "bot/model/set").at(-1)?.args, { model: "deepseek-reasoner", reasoningEffort: "high" });
+  assert.equal(h.store.getSnapshot().active?.selectedModel, "deepseek-reasoner");
+  assert.equal(h.store.getSnapshot().active?.selectedReasoningEffort, "high");
+
+  // Omitting the effort selects the model default; the runtime answers without it.
+  assert.equal(await h.store.setModel("deepseek-reasoner"), true);
+  assert.deepEqual(h.rpcCalls.filter(call => call.method === "bot/model/set").at(-1)?.args, { model: "deepseek-reasoner" });
+  assert.equal(h.store.getSnapshot().active?.selectedReasoningEffort, null);
+
+  // Unknown strings, efforts the model does not offer, and models without efforts never reach the wire.
+  const sent = h.rpcCalls.filter(call => call.method === "bot/model/set").length;
+  assert.equal(await h.store.setModel("deepseek-reasoner", "ludicrous"), false);
+  assert.equal(await h.store.setModel("deepseek-reasoner", "max"), false);
+  assert.equal(await h.store.setModel("deepseek-chat", "low"), false);
+  assert.equal(h.rpcCalls.filter(call => call.method === "bot/model/set").length, sent);
+  assert.equal(h.store.getSnapshot().active?.selectedModel, "deepseek-reasoner");
+  assert.equal(h.store.getSnapshot().active?.savingModel, false);
+
+  // Switching to a model without efforts clears the stored effort.
+  assert.equal(await h.store.setModel("deepseek-reasoner", "low"), true);
+  assert.equal(await h.store.setModel("deepseek-chat"), true);
+  assert.equal(h.store.getSnapshot().active?.selectedReasoningEffort, null);
 });

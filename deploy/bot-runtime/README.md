@@ -20,6 +20,15 @@
    ```
    将 `bots.json`（含 `nodeId`、`platformId`、`platformOrigin`、`publicEndpoint`、`bots[]`）放入 `/etc/cetus-bot/bots.json`。如启用「用户自建个人 Bot」，再增加 `personalBotTemplateId: "<模板 botId>"`；模板必须是已配置且仅含 `core`/`search` 的 Bot。，并复制 `.env.example` 为 `/etc/cetus-bot/bot.env`（`chmod 600`）填入模型 API Key。
 
+   **可选：模型推理强度。** 在 Bot 定义里用 `modelReasoningEfforts` 声明各模型可选的强度，键必须出现在该 Bot 的 `allowedModels` 中：
+   ```json
+   {
+     "allowedModels": ["deepseek/deepseek-chat", "openai/gpt-5"],
+     "modelReasoningEfforts": { "openai/gpt-5": ["low", "medium", "high"] }
+   }
+   ```
+   取值为 `none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`，每个模型的列表非空且不重复；配置有误时节点拒绝启动。不写该字段的现有 `bots.json` 无需改动。个人 Bot 继承模板的配置。强度由 App 通过可选能力 `bot/v1/reasoning` 选择：旧版 App 不协商该能力，握手上下文与 `bot/model/set` 行为保持不变。强度以 `reasoning_effort` 发给 OpenAI 兼容端点，不支持该参数的上游可能忽略或拒绝，只为确认支持的模型配置。升级后首次启动会自动给 `ledger.sqlite` 的 `user_model_prefs` 增加可空列 `reasoning_effort`，无需手工迁移。
+
 2. **确认 Gateway 已启用 Bot 信任链**：
    - 全新初始化的 Gateway（`platform-init`）已自动创建独立 Bot keyset（`GET /api/v1/trust/bot-keys`）。
    - 从 Schema v11/v12 升级至 v13 的存量 Gateway 需执行一次零中断激活命令：

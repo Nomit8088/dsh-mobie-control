@@ -1,4 +1,4 @@
-import { type BotCapabilityPack, type BotDefinitionStatus, type BotDescriptor, type BotTransportKind } from "@dsh-mobile/protocol";
+import { type BotCapabilityPack, type BotDefinitionStatus, type BotDescriptor, type BotReasoningEffort, type BotTransportKind } from "@dsh-mobile/protocol";
 import { type BotLedger, type PersonalBotDefinition } from "./ledger.ts";
 import type { BotActorQuotas } from "./types.ts";
 export declare const DEFAULT_MAX_DAILY_SEARCHES = 50;
@@ -67,6 +67,8 @@ export interface BotDefinitionConfig {
     readonly systemPrompt: string;
     readonly defaultModel: string;
     readonly allowedModels: readonly string[];
+    /** Optional per-model reasoning efforts the user may pick (keys must be in `allowedModels`). */
+    readonly modelReasoningEfforts?: Readonly<Record<string, readonly BotReasoningEffort[]>>;
     readonly capabilityPacks: readonly BotCapabilityPack[];
     readonly quotas?: Partial<BotActorQuotas>;
     readonly publicMcpServers?: readonly PublicMcpServerConfig[];

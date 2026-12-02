@@ -3,6 +3,7 @@ import {
   BOT_ALLOWED_ATTACHMENT_MIME_TYPES,
   BOT_CAPABILITY_PACKS,
   BOT_DEFAULT_LIMITS,
+  BOT_REASONING_EFFORTS,
   BotError,
   isBotId,
   isBotNodeId,
@@ -12,6 +13,7 @@ import {
   type BotCapabilityPack,
   type BotDefinitionStatus,
   type BotDescriptor,
+  type BotReasoningEffort,
   type BotTransportKind,
 } from "@dsh-mobile/protocol";
 import {
@@ -116,6 +118,8 @@ export interface BotDefinitionConfig {
   readonly systemPrompt: string;
   readonly defaultModel: string;
   readonly allowedModels: readonly string[];
+  /** Optional per-model reasoning efforts the user may pick (keys must be in `allowedModels`). */
+  readonly modelReasoningEfforts?: Readonly<Record<string, readonly BotReasoningEffort[]>>;
   readonly capabilityPacks: readonly BotCapabilityPack[];
   readonly quotas?: Partial<BotActorQuotas>;
   readonly publicMcpServers?: readonly PublicMcpServerConfig[];
@@ -171,6 +175,7 @@ export function resolvePersonalBotDefinition(
     systemPrompt: template.systemPrompt,
     defaultModel: template.defaultModel,
     allowedModels: template.allowedModels,
+    ...(template.modelReasoningEfforts !== undefined ? { modelReasoningEfforts: template.modelReasoningEfforts } : {}),
     capabilityPacks: template.capabilityPacks,
     quotas: template.quotas,
     personalOwnerAccountId: definition.ownerAccountId,
@@ -377,6 +382,30 @@ export function validateBotRuntimeConfig(config: BotRuntimeConfig): BotRuntimeCo
         "turn/model-not-allowed",
         `bot ${bot.botId} defaultModel "${bot.defaultModel}" must be included in allowedModels`,
       );
+    }
+    if (bot.modelReasoningEfforts !== undefined) {
+      const map = bot.modelReasoningEfforts as unknown;
+      if (!map || typeof map !== "object" || Array.isArray(map)) {
+        throw new BotError("protocol/args-invalid", `bot ${bot.botId} modelReasoningEfforts must be an object`);
+      }
+      for (const [model, efforts] of Object.entries(map as Record<string, unknown>)) {
+        if (!bot.allowedModels.includes(model)) {
+          throw new BotError(
+            "turn/model-not-allowed",
+            `bot ${bot.botId} modelReasoningEfforts model "${model}" must be included in allowedModels`,
+          );
+        }
+        if (
+          !Array.isArray(efforts) || efforts.length === 0 ||
+          !efforts.every(effort => (BOT_REASONING_EFFORTS as readonly unknown[]).includes(effort)) ||
+          new Set(efforts).size !== efforts.length
+        ) {
+          throw new BotError(
+            "protocol/args-invalid",
+            `bot ${bot.botId} modelReasoningEfforts["${model}"] must be a non-empty list of unique valid efforts`,
+          );
+        }
+      }
     }
     if (!Array.isArray(bot.capabilityPacks) || !bot.capabilityPacks.includes("core")) {
       throw new BotError("protocol/args-invalid", `bot ${bot.botId} capabilityPacks must include "core"`);

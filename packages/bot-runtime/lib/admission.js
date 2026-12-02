@@ -1,5 +1,5 @@
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, sign as cryptoSign, verify as cryptoVerify, } from "node:crypto";
-import { BOT_CAP_BROWSER, BOT_CAP_PERSONAL_SETTINGS, BOT_CAP_SCHEDULES, BOT_CAP_SEARCH, BOT_DEFAULT_LIMITS, BOT_PROTOCOL_PATH, BOT_PROTOCOL_VERSION, BotError, PLATFORM_CHALLENGE_LIFETIME_MS, b64urlDecode, b64urlEncode, botAuthEpochsEqual, botMainThreadId, botSigningBytes, checkPlatformTime, computeBotBindingId, computeBotOfferDigest, parseBotHandshakeFrame, verifyBotAppProof, verifyBotNodeProof, verifyBotSigned, } from "@dsh-mobile/protocol";
+import { BOT_CAP_BROWSER, BOT_CAP_PERSONAL_SETTINGS, BOT_CAP_REASONING, BOT_CAP_SCHEDULES, BOT_CAP_SEARCH, BOT_DEFAULT_LIMITS, BOT_PROTOCOL_PATH, BOT_PROTOCOL_VERSION, BotError, PLATFORM_CHALLENGE_LIFETIME_MS, b64urlDecode, b64urlEncode, botAuthEpochsEqual, botMainThreadId, botSigningBytes, checkPlatformTime, computeBotBindingId, computeBotOfferDigest, parseBotHandshakeFrame, verifyBotAppProof, verifyBotNodeProof, verifyBotSigned, } from "@dsh-mobile/protocol";
 import { getEffectiveBotDefinition, resolveBotQuotas, } from "./config.js";
 // ---------------------------------------------------------------------------
 // Node.js Ed25519 / SHA-256 adapters for @dsh-mobile/protocol callbacks
@@ -441,6 +441,7 @@ export class BotAdmissionController {
         const capabilityPacks = botPolicy.capabilityPacks
             ? localBot.capabilityPacks.filter(p => botPolicy.capabilityPacks.includes(p))
             : [...localBot.capabilityPacks];
+        const modelReasoningEfforts = Object.fromEntries(Object.entries(localBot.modelReasoningEfforts ?? {}).filter(([model]) => effectiveModels.includes(model)));
         return {
             nodeId: this.#config.nodeId,
             botId: lease.botId,
@@ -449,6 +450,7 @@ export class BotAdmissionController {
             botGrantEpoch: lease.authEpoch.botGrant,
             ...(localBot.personalOwnerAccountId ? { personalDefinitionRevision: localBot.definitionRevision } : {}),
             allowedModels: effectiveModels,
+            ...(Object.keys(modelReasoningEfforts).length > 0 ? { modelReasoningEfforts } : {}),
             capabilityPacks: capabilityPacks.includes("core") ? capabilityPacks : ["core", ...capabilityPacks],
             quotas: resolveBotQuotas(this.#config, localBot),
         };
@@ -690,7 +692,8 @@ export class BotNodeHandshakeSession {
         }
         this.#stage = "done";
         const scope = this.#controller.buildActorScope(lease, admission.localBot, admission.botPolicy);
-        const selectedModel = this.#controller.ledger.getUserModel(lease.botId, lease.accountId, scope.allowedModels);
+        const selection = this.#controller.ledger.getUserModelSelection(lease.botId, lease.accountId, scope.allowedModels);
+        const selectedModel = selection?.model ?? null;
         const pendingConfirmations = this.#controller.ledger.listPendingConfirmations(lease.botId, lease.accountId, time.now);
         const activeTurn = this.#controller.getActiveTurnSnapshot(lease.botId, lease.accountId);
         const personal = scope.personalDefinitionRevision !== undefined;
@@ -731,6 +734,16 @@ export class BotNodeHandshakeSession {
             capabilityPacks: [...scope.capabilityPacks],
             activeTurn,
             pendingConfirmations,
+            // Older Apps validate the context as an exact record, so the reasoning keys exist only when offered.
+            ...(negotiatedCaps.includes(BOT_CAP_REASONING)
+                ? {
+                    modelEfforts: Object.fromEntries(Object.entries(scope.modelReasoningEfforts ?? {}).map(([model, efforts]) => [model, [...efforts]])),
+                    selectedReasoningEffort: selection?.reasoningEffort != null &&
+                        scope.modelReasoningEfforts?.[selection.model]?.includes(selection.reasoningEffort)
+                        ? selection.reasoningEffort
+                        : null,
+                }
+                : {}),
         };
         const session = {
             nodeId: this.#controller.nodeId,

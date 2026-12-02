@@ -1,4 +1,4 @@
-import { type BotGrantStatus, type BotKeyset, type BotLoginRevocation, type BotPendingConfirmation, type BotPersonalCommand, type BotPersonalNodeAck, type BotPersonalSettings, type BotSigned, type BotTrustState, type BotTurnTerminalStatus, type BotTurnUsage, type PlatformKeyset } from "@dsh-mobile/protocol";
+import { type BotGrantStatus, type BotKeyset, type BotLoginRevocation, type BotPendingConfirmation, type BotPersonalCommand, type BotPersonalNodeAck, type BotPersonalSettings, type BotReasoningEffort, type BotSigned, type BotTrustState, type BotTurnTerminalStatus, type BotTurnUsage, type PlatformKeyset } from "@dsh-mobile/protocol";
 export type BotTurnIntentStatus = "intent" | "dispatched" | BotTurnTerminalStatus;
 export type BotScheduleLedgerStatus = "pending" | "active" | "paused" | "revoked" | "deleted" | "completed";
 export type BotConfirmationLedgerStatus = "pending" | "approved" | "declined" | "expired" | "cancelled" | "revoked";
@@ -199,7 +199,12 @@ export declare class BotLedger {
     getTurnById(turnId: string): BotTurnIntentRecord | null;
     getTurnByRequestId(botId: string, accountId: string, requestId: string): BotTurnIntentRecord | null;
     getActiveTurn(botId: string, accountId: string): BotTurnIntentRecord | null;
-    setUserModel(botId: string, accountId: string, model: string, allowedModels: readonly string[], now?: number): string;
+    setUserModel(botId: string, accountId: string, model: string, allowedModels: readonly string[], now?: number, reasoningEffort?: BotReasoningEffort): string;
+    /** Stored model and reasoning effort; `null` when nothing is stored or the model is no longer allowed. */
+    getUserModelSelection(botId: string, accountId: string, allowedModels?: readonly string[]): {
+        model: string;
+        reasoningEffort: BotReasoningEffort | null;
+    } | null;
     getUserModel(botId: string, accountId: string, allowedModels?: readonly string[]): string | null;
     getPersonalDailyUsage(accountId: string, now?: number): PersonalDailyUsage;
     private requirePersonalOwner;

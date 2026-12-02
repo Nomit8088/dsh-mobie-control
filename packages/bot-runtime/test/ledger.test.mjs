@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, test } from "node:test";
@@ -424,5 +425,68 @@ test("personal definitions, settings, operation results and account budgets surv
     assert.throws(() => db.getPersonalSettings(first.botId, accountId), { code: "permission/denied" });
     assert.deepEqual({ ...db.getPersonalDailyUsage(accountId, now) }, { turnsCount: 2, tokensUsed: 100, searchCalls: 1 });
     assert.equal(intent(db, second.botId, "req_next_day", tomorrow).personalTokenReservation, 100);
+  });
+});
+
+describe("user model reasoning effort", () => {
+  const allowed = ["openai/gpt-4.1-mini", "ollama/qwen3:8b"];
+  const now = 1_780_000_000_000;
+
+  test("stores the effort with the model, clears it when omitted, and rejects unknown values", () => {
+    withLedger(({ ledger: first, reopen }) => {
+      let ledger = first;
+      assert.equal(ledger.getUserModelSelection("bot_a", "acc_alice", allowed), null);
+      ledger.setUserModel("bot_a", "acc_alice", allowed[0], allowed, now, "high");
+      assert.deepEqual(ledger.getUserModelSelection("bot_a", "acc_alice", allowed), { model: allowed[0], reasoningEffort: "high" });
+      assert.equal(ledger.getUserModel("bot_a", "acc_alice", allowed), allowed[0]);
+      assert.equal(ledger.getUserModelSelection("bot_a", "acc_bob", allowed), null);
+      // The effort survives a reopen.
+      ledger = reopen();
+      assert.deepEqual(ledger.getUserModelSelection("bot_a", "acc_alice", allowed), { model: allowed[0], reasoningEffort: "high" });
+      // Switching the model without an effort stores NULL, so the old effort never carries over.
+      ledger.setUserModel("bot_a", "acc_alice", allowed[1], allowed, now + 1);
+      assert.deepEqual(ledger.getUserModelSelection("bot_a", "acc_alice", allowed), { model: allowed[1], reasoningEffort: null });
+      // A model that left the allowlist hides the whole selection.
+      assert.equal(ledger.getUserModelSelection("bot_a", "acc_alice", [allowed[0]]), null);
+      assert.throws(
+        () => ledger.setUserModel("bot_a", "acc_alice", allowed[0], allowed, now, "bogus"),
+        err => err instanceof BotError && err.code === "protocol/args-invalid",
+      );
+      assert.deepEqual(ledger.getUserModelSelection("bot_a", "acc_alice", allowed), { model: allowed[1], reasoningEffort: null });
+    });
+  });
+
+  test("migrates a user_model_prefs table that predates reasoning_effort", () => {
+    const dir = mkdtempSync(join(tmpdir(), "cetus-ledger-migrate-"));
+    const dbPath = join(dir, "ledger.sqlite");
+    try {
+      const old = new DatabaseSync(dbPath);
+      old.exec(`
+        CREATE TABLE user_model_prefs (
+          bot_id TEXT NOT NULL,
+          account_id TEXT NOT NULL,
+          model TEXT NOT NULL,
+          updated_at INTEGER NOT NULL,
+          PRIMARY KEY (bot_id, account_id)
+        );
+        INSERT INTO user_model_prefs (bot_id, account_id, model, updated_at) VALUES ('bot_a', 'acc_alice', 'ollama/qwen3:8b', 1);
+      `);
+      old.close();
+
+      let ledger = new BotLedger(dbPath);
+      try {
+        assert.deepEqual(ledger.getUserModelSelection("bot_a", "acc_alice", allowed), { model: "ollama/qwen3:8b", reasoningEffort: null });
+        assert.equal(ledger.getUserModel("bot_a", "acc_alice", allowed), "ollama/qwen3:8b");
+        ledger.setUserModel("bot_a", "acc_alice", allowed[0], allowed, now, "low");
+        ledger.close();
+        // Reopening an already migrated database must not try to add the column again.
+        ledger = new BotLedger(dbPath);
+        assert.deepEqual(ledger.getUserModelSelection("bot_a", "acc_alice", allowed), { model: allowed[0], reasoningEffort: "low" });
+      } finally {
+        ledger.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

@@ -11,6 +11,7 @@ import {
   BOT_CAP_BROWSER,
   BOT_CAP_CORE,
   BOT_CAP_PERSONAL_SETTINGS,
+  BOT_CAP_REASONING,
   BOT_CAP_SCHEDULES,
   BOT_CAP_SEARCH,
   b64urlEncode,
@@ -168,7 +169,7 @@ function createSlowOrScriptedModel(handler) {
   };
 }
 
-function createE2eHarness(modelHandler, { personal = false, ownerAccountId, defaultQuotas } = {}) {
+function createE2eHarness(modelHandler, { personal = false, ownerAccountId, defaultQuotas, botPatch, providers, realModels = false } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "cetus-m1-e2e-"));
   const baseNow = Date.now();
   let currentNow = baseNow;
@@ -345,6 +346,7 @@ function createE2eHarness(modelHandler, { personal = false, ownerAccountId, defa
       listenPort: 0,
       defaultQuotas,
       ...(personal ? { personalBotTemplateId: templateId } : {}),
+      ...(providers === undefined ? {} : { providers }),
       bots: [
         {
           botId: templateId,
@@ -355,12 +357,13 @@ function createE2eHarness(modelHandler, { personal = false, ownerAccountId, defa
           defaultModel: "mock/model-a",
           allowedModels: ["mock/model-a", "mock/model-b"],
           capabilityPacks: ["core", "search"],
+          ...botPatch,
         },
       ],
     },
     nodeKeyPair: nodeKey,
     getTime,
-    modelResolver: () => model,
+    ...(realModels ? {} : { modelResolver: () => model }),
     accessCheckIntervalMs: 100,
     schedulerTickIntervalMs: 500,
   });
@@ -1732,4 +1735,169 @@ describe("M2 /bot/v1 WebSocket E2E: isolated browser deliverables, approval tria
       }
     },
   );
+});
+
+async function runTurn(client, requestId) {
+  const sent = await client.rpc("bot/turn/send", { requestId, text: "hello" });
+  assert.equal(sent.ok, true, JSON.stringify(sent));
+  const terminal = await client.waitForFrame(f => f.t === "bot/turn/terminal" && f.turnId === sent.value.turnId, 15_000);
+  assert.equal(terminal.status, "completed");
+}
+
+describe("Bot reasoning effort (bot/v1/reasoning)", () => {
+  test("model/set gates the effort on the negotiated cap, validates it per model, and the turn forwards it", async t => {
+    const calls = [];
+    const fx = createE2eHarness(async (controller, options) => {
+      calls.push(options.providerOptions);
+      controller.enqueue({ type: "stream-start", warnings: [] });
+      controller.enqueue({ type: "text-start", id: "t1" });
+      controller.enqueue({ type: "text-delta", id: "t1", delta: "ok" });
+      controller.enqueue({ type: "text-end", id: "t1" });
+      controller.enqueue({ type: "finish", finishReason: "stop", usage: { inputTokens: 3, outputTokens: 1, totalTokens: 4 } });
+    }, { botPatch: { modelReasoningEfforts: { "mock/model-a": ["low", "high"] } } });
+    t.after(() => fx.cleanup());
+    const { url } = await fx.runtime.start();
+    const open = async (caps) => {
+      const client = createWsTestClient(url);
+      t.after(() => client.close());
+      await client.waitOpen();
+      const accepted = await client.handshake(fx.makeAppClient(), caps);
+      assert.equal(accepted.t, "bot/accepted");
+      return { client, context: accepted.context };
+    };
+
+    // Without the cap the context carries no reasoning keys and an effort is refused.
+    const legacy = await open([BOT_CAP_CORE, BOT_CAP_SEARCH]);
+    assert.equal("modelEfforts" in legacy.context, false);
+    assert.equal("selectedReasoningEffort" in legacy.context, false);
+    const refused = await legacy.client.rpc("bot/model/set", { model: "mock/model-a", reasoningEffort: "low" });
+    assert.equal(refused.ok, false);
+    assert.equal(refused.error.code, "capability/unavailable");
+    const plain = await legacy.client.rpc("bot/model/set", { model: "mock/model-a" });
+    assert.deepEqual(plain.value, { model: "mock/model-a" });
+
+    const { client, context } = await open([BOT_CAP_CORE, BOT_CAP_SEARCH, BOT_CAP_REASONING]);
+    assert.ok(context.negotiatedCaps.includes(BOT_CAP_REASONING));
+    assert.deepEqual(context.modelEfforts, { "mock/model-a": ["low", "high"] });
+    assert.equal(context.selectedReasoningEffort, null);
+
+    assert.equal((await client.rpc("bot/model/set", { model: "mock/model-a", reasoningEffort: "medium" })).error.code, "protocol/args-invalid");
+    assert.equal((await client.rpc("bot/model/set", { model: "mock/model-b", reasoningEffort: "low" })).error.code, "protocol/args-invalid");
+    assert.equal((await client.rpc("bot/model/set", { model: "evil/unlisted", reasoningEffort: "low" })).error.code, "turn/model-not-allowed");
+
+    const high = await client.rpc("bot/model/set", { model: "mock/model-a", reasoningEffort: "high" });
+    assert.deepEqual(high.value, { model: "mock/model-a", reasoningEffort: "high" });
+    await runTurn(client, "req_effort_high");
+    const expected = { reasoningEffort: "high" };
+    assert.deepEqual(calls[0], { openai: expected, "openai-compatible": expected, mock: expected });
+
+    // A reconnect reports the stored selection (a newer connection supersedes the older one).
+    const again = await open([BOT_CAP_CORE, BOT_CAP_REASONING]);
+    assert.equal(again.context.selectedModel, "mock/model-a");
+    assert.equal(again.context.selectedReasoningEffort, "high");
+
+    // Switching the model without an effort clears it, and the turn sends no provider options.
+    assert.deepEqual((await again.client.rpc("bot/model/set", { model: "mock/model-b" })).value, { model: "mock/model-b" });
+    await runTurn(again.client, "req_effort_cleared");
+    assert.equal(calls[1], undefined);
+    const cleared = await open([BOT_CAP_CORE, BOT_CAP_REASONING]);
+    assert.equal(cleared.context.selectedReasoningEffort, null);
+
+    // A value outside the protocol enum is a malformed frame: the connection gets an error frame and is closed.
+    cleared.client.send({ t: "req", id: "bad_effort", method: "bot/model/set", args: { model: "mock/model-a", reasoningEffort: "bogus" } });
+    const malformed = await cleared.client.waitForFrame(f => f.t === "error");
+    assert.equal(malformed.error.code, "protocol/args-invalid");
+  });
+
+  test("the stored effort is re-validated against the current definition at turn time", async t => {
+    const calls = [];
+    const fx = createE2eHarness(async (controller, options) => {
+      calls.push(options.providerOptions);
+      controller.enqueue({ type: "stream-start", warnings: [] });
+      controller.enqueue({ type: "finish", finishReason: "stop", usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 } });
+    }, { botPatch: { modelReasoningEfforts: { "mock/model-a": ["low", "high"] } } });
+    t.after(() => fx.cleanup());
+    const { url } = await fx.runtime.start();
+    const client = createWsTestClient(url);
+    t.after(() => client.close());
+    await client.waitOpen();
+    await client.handshake(fx.makeAppClient(), [BOT_CAP_CORE, BOT_CAP_REASONING]);
+    assert.equal((await client.rpc("bot/model/set", { model: "mock/model-a", reasoningEffort: "high" })).ok, true);
+    // An effort the definition no longer offers (config edited while the preference stays stored).
+    fx.runtime.ledger.setUserModel(fx.botId, fx.accountId, "mock/model-a", ["mock/model-a"], Date.now(), "xhigh");
+    await runTurn(client, "req_effort_stale");
+    assert.equal(calls[0], undefined);
+  });
+
+  test("a personal Bot inherits the efforts and keeps its metered output cap alongside them", async t => {
+    let call;
+    const fx = createE2eHarness(async (controller, options) => {
+      call = options;
+      controller.enqueue({ type: "stream-start", warnings: [] });
+      controller.enqueue({ type: "text-start", id: "t1" });
+      controller.enqueue({ type: "text-delta", id: "t1", delta: "ok" });
+      controller.enqueue({ type: "text-end", id: "t1" });
+      controller.enqueue({ type: "finish", finishReason: "stop", usage: { inputTokens: 10, outputTokens: 2, totalTokens: 12 } });
+    }, { personal: true, defaultQuotas: { maxDailyTokens: 2_000 }, botPatch: { modelReasoningEfforts: { "mock/model-a": ["low", "high"] } } });
+    t.after(() => fx.cleanup());
+    const { url } = await fx.runtime.start();
+    const client = createWsTestClient(url);
+    t.after(() => client.close());
+    await client.waitOpen();
+    const accepted = await client.handshake(fx.makeAppClient(), [BOT_CAP_CORE, BOT_CAP_PERSONAL_SETTINGS, BOT_CAP_REASONING]);
+    assert.deepEqual(accepted.context.negotiatedCaps, [BOT_CAP_CORE, BOT_CAP_PERSONAL_SETTINGS, BOT_CAP_REASONING]);
+    assert.deepEqual(accepted.context.modelEfforts, { "mock/model-a": ["low", "high"] });
+    assert.deepEqual((await client.rpc("bot/model/set", { model: "mock/model-a", reasoningEffort: "low" })).value,
+      { model: "mock/model-a", reasoningEffort: "low" });
+    await runTurn(client, "req_personal_effort");
+    assert.equal(call.providerOptions.openai.reasoningEffort, "low");
+    assert.equal(call.providerOptions["openai-compatible"].reasoningEffort, "low");
+    assert.ok(Number.isInteger(call.maxOutputTokens) && call.maxOutputTokens > 0, "personal output cap must still apply");
+  });
+
+  test("an OpenAI-compatible provider receives reasoning_effort in the request body", async t => {
+    const bodies = [];
+    const provider = createHttpServer((req, res) => {
+      const chunks = [];
+      req.on("data", chunk => chunks.push(chunk));
+      req.on("end", () => {
+        bodies.push({ url: req.url, body: JSON.parse(Buffer.concat(chunks).toString("utf8")) });
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        const chunk = (delta, finish, extra = {}) => `data: ${JSON.stringify({
+          id: "chatcmpl-1", object: "chat.completion.chunk", created: 1, model: "reason-1",
+          choices: [{ index: 0, delta, finish_reason: finish }], ...extra,
+        })}\n\n`;
+        res.write(chunk({ role: "assistant", content: "ok" }, null));
+        res.write(chunk({}, "stop", { usage: { prompt_tokens: 3, completion_tokens: 1, total_tokens: 4 } }));
+        res.end("data: [DONE]\n\n");
+      });
+    });
+    await new Promise(resolve => provider.listen(0, "127.0.0.1", resolve));
+    t.after(() => provider.close());
+    const model = "mockprov/reason-1";
+    const fx = createE2eHarness(async () => {}, {
+      realModels: true,
+      providers: { mockprov: { providerId: "mockprov", apiKey: "k", baseUrl: `http://127.0.0.1:${provider.address().port}/v1` } },
+      botPatch: { defaultModel: model, allowedModels: [model], modelReasoningEfforts: { [model]: ["low", "high"] } },
+    });
+    t.after(() => fx.cleanup());
+    fx.runtime.admission.applySignedPolicy(fx.makePolicy({ bots: [{
+      botId: fx.botId, status: "enabled", definitionRevision: 1, allowedModels: [model], capabilityPacks: ["core", "search"],
+    }] }));
+    const { url } = await fx.runtime.start();
+    const client = createWsTestClient(url);
+    t.after(() => client.close());
+    await client.waitOpen();
+    await client.handshake(fx.makeAppClient(), [BOT_CAP_CORE, BOT_CAP_REASONING]);
+    assert.equal((await client.rpc("bot/model/set", { model, reasoningEffort: "high" })).ok, true);
+    await runTurn(client, "req_http_high");
+    assert.equal(bodies.length, 1);
+    assert.match(bodies[0].url, /\/chat\/completions$/);
+    assert.equal(bodies[0].body.reasoning_effort, "high");
+
+    assert.equal((await client.rpc("bot/model/set", { model })).ok, true);
+    await runTurn(client, "req_http_default");
+    assert.equal(bodies.length, 2);
+    assert.equal("reasoning_effort" in bodies[1].body, false);
+  });
 });

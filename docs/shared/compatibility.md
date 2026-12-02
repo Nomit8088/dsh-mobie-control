@@ -31,6 +31,7 @@ Bridge 声明 DSH `>=0.2.1-rc.2 <0.3.0`。升级宿主时按[宿主实现事实]
 | 手机控制 | `device-control/v2` 独立协商，远端执行还需 App 接线及手机自身授权。目前托管 App 的控制入口面向本地助手。 |
 | Android 原生扩展 | 原生模块按实际存在性开放语音、诊断、预览及剪贴板能力。新增原生接线须重建 APK 并按目标设备验证。 |
 | 个人 Bot 自建 | 需要 Gateway Schema v13 的 `/api/v1/app/bots/personal` 与 `/api/v1/bot-nodes/personal/sync`、配置了 `personalBotTemplateId` 的 `bot-runtime`，以及支持 `bot/v1/personal-settings` 的新 App。旧 Gateway 返回 404/405/501 时 App 隐藏创建入口并保留原有 Bot 列表；未配置个人模板的节点不进入可选节点；旧 App 继续使用原有 `/api/v1/app/bots` 与聊天协议。 |
+| Bot 思考强度 | 可选能力 `bot/v1/reasoning`。App 提供该能力、`bot-runtime` 在上下文里带上 `modelEfforts` 与 `selectedReasoningEffort` 时，Bot 会话框的模型选择器才显示思考强度，`bot/model/set` 才接受 `reasoningEffort`。App 未提供该能力时，运行时不会添加新字段，因为旧 App 把上下文作为精确记录校验。运行时没有返回这两个字段时，新 App 隐藏思考强度。模型是否可调由 `bots.json` 的 `modelReasoningEfforts` 决定。 |
 
 同一业务版本中的可选能力以客户端和服务端的协商交集开放。新增字段缺失时按约定降级或显示未知；必需字段、签名上下文和旧语义变化按破坏性变更处理。字段和响应见[业务协议](protocol.md)。
 

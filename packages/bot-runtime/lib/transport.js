@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { createServer as createHttpServer } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
 import { WebSocket, WebSocketServer } from "ws";
-import { BOT_CAP_PERSONAL_SETTINGS, BOT_DEFAULT_LIMITS, BOT_PROTOCOL_PATH, BOT_PROTOCOL_VERSION, BotError, botMainThreadId, botValueCanonicalJson, encodeBotFrame, parseBotClientFrame, toBotWireError, } from "@dsh-mobile/protocol";
+import { BOT_CAP_PERSONAL_SETTINGS, BOT_CAP_REASONING, BOT_DEFAULT_LIMITS, BOT_PROTOCOL_PATH, BOT_PROTOCOL_VERSION, BotError, botMainThreadId, botValueCanonicalJson, encodeBotFrame, parseBotClientFrame, toBotWireError, } from "@dsh-mobile/protocol";
 import { nodeSha256Hex, } from "./admission.js";
 function rawDataToUtf8(data, maxBytes) {
     if (typeof data === "string") {
@@ -572,8 +572,19 @@ export class BotWssServer {
                     value = { accepted: true, confirmId: frame.args.confirmId };
                     break;
                 case "bot/model/set": {
-                    const model = this.#ledger.setUserModel(session.botId, session.accountId, frame.args.model, session.scope.allowedModels, this.#now());
-                    value = { model };
+                    const { reasoningEffort } = frame.args;
+                    if (reasoningEffort !== undefined) {
+                        if (!session.context.negotiatedCaps.includes(BOT_CAP_REASONING)) {
+                            throw new BotError("capability/unavailable", "reasoning effort was not negotiated");
+                        }
+                        // A model outside the allowlist is reported by the ledger as turn/model-not-allowed.
+                        if (session.scope.allowedModels.includes(frame.args.model) &&
+                            !session.scope.modelReasoningEfforts?.[frame.args.model]?.includes(reasoningEffort)) {
+                            throw new BotError("protocol/args-invalid", "reasoningEffort is not offered for this model");
+                        }
+                    }
+                    const model = this.#ledger.setUserModel(session.botId, session.accountId, frame.args.model, session.scope.allowedModels, this.#now(), reasoningEffort);
+                    value = reasoningEffort === undefined ? { model } : { model, reasoningEffort };
                     break;
                 }
                 case "bot/schedule/list":

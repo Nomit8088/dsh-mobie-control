@@ -107,7 +107,7 @@ function ModelSheet({ visible, onClose, bottomInset, models, current, loading = 
               const isCurrent = sameModel(current, model);
               const isSelected = selectedModel?.id === model.id;
               return <Pressable key={model.id} accessibilityRole="radio"
-                accessibilityLabel={`${model.label}，${model.provider}${isCurrent ? "，当前模型" : ""}`}
+                accessibilityLabel={`${model.label}${model.provider ? `，${model.provider}` : ""}${isCurrent ? "，当前模型" : ""}`}
                 accessibilityState={{ checked: isSelected, disabled: !canEdit }} disabled={!canEdit}
                 onPress={() => {
                   Keyboard.dismiss();
@@ -120,7 +120,7 @@ function ModelSheet({ visible, onClose, bottomInset, models, current, loading = 
                   backgroundColor: isSelected || pressed ? colors.bgRow : "transparent" })}>
                 <View style={{ flex: 1, minWidth: 0, gap: metrics.space.xs }}>
                   <Text style={text(fonts.body, { color: colors.text, weight: isSelected ? "600" : "500" })}>{model.label}</Text>
-                  {!hideProvider ? <Text style={muted}>{model.provider}</Text> : null}
+                  {!hideProvider && model.provider ? <Text style={muted}>{model.provider}</Text> : null}
                 </View>
                 {isSelected ? <Text accessible={false} style={text(fonts.body, { color: colors.accent, weight: "600" })}>✓</Text> :
                   isCurrent && <Text style={muted}>当前</Text>}
