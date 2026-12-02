@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from "react";
-import { Image, Pressable, Text, TextInput, View } from "react-native";
+import { Image, Pressable, ScrollView, Text, TextInput, View } from "react-native";
 import { BOT_PERSONAL_MAX_NAME, type BotPersonalAvatar } from "@dsh-mobile/protocol";
 import { AVATAR_PRESETS, botAvatarPreset } from "../../theme/appearance-identity.ts";
 import { BOT_AVATAR_ACCESSORIES, type BotAppearance, type BotAvatarAccessory } from "../../theme/bot-appearance.ts";
@@ -20,6 +20,10 @@ interface BotAppearancePickerProps {
   caption?: string | undefined;
   /** Optional field rendered between the hero and the two tracks. */
   children?: ReactNode;
+  /** Landscape create-bot: portrait on the left, fields and the pinned action on the right. */
+  arrangement?: "stack" | "aside";
+  leading?: ReactNode;
+  footer?: ReactNode;
 }
 
 /**
@@ -28,7 +32,7 @@ interface BotAppearancePickerProps {
  * frames, so the portrait blends into the page background.
  */
 export function BotAppearancePicker({
-  name, appearance, onChange, disabled, subtitle, caption, children,
+  name, appearance, onChange, disabled, subtitle, caption, children, arrangement = "stack", leading, footer,
 }: BotAppearancePickerProps) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
@@ -55,31 +59,31 @@ export function BotAppearancePicker({
     onChange(next);
   }
 
-  return (
-    <View style={{ gap: metrics.space.md }}>
-      <View style={{ alignItems: "center", gap: metrics.space.xs, paddingTop: metrics.space.xs }}>
-        <AvatarPortrait
-          preset={selectedPreset.id}
-          size={140}
-          accessory={selectedAccessory.id}
-          motion={heroMotion}
-        />
-        {caption || subtitle ? (
-          <View style={{ alignItems: "center", gap: 2, paddingHorizontal: metrics.space.lg }}>
-            {caption ? (
-              <Text style={text(fonts.small, { color: colors.textSecondary, textAlign: "center" })}>
-                {caption}
-              </Text>
-            ) : null}
-            {subtitle ? (
-              <Text style={text(fonts.tiny, { color: colors.textTertiary, textAlign: "center" })}>
-                {subtitle}
-              </Text>
-            ) : null}
-          </View>
-        ) : null}
-      </View>
-
+  const hero = (
+    <View style={{ alignItems: "center", gap: metrics.space.xs, paddingTop: metrics.space.xs }}>
+      <AvatarPortrait
+        preset={selectedPreset.id}
+        size={arrangement === "aside" ? 148 : 140}
+        accessory={selectedAccessory.id}
+        motion={heroMotion}
+      />
+      {caption || subtitle ? (
+        <View style={{ alignItems: "center", gap: 2, paddingHorizontal: metrics.space.lg }}>
+          {caption ? (
+            <Text style={text(fonts.small, { color: colors.textSecondary, textAlign: "center" })}>
+              {caption}
+            </Text>
+          ) : null}
+          {subtitle ? (
+            <Text style={text(fonts.tiny, { color: colors.textTertiary, textAlign: "center" })}>
+              {subtitle}
+            </Text>
+          ) : null}
+        </View>
+      ) : null}
+    </View>
+  );
+  const tracks = <>
       {children}
 
       <AppearanceTrack label="角色">
@@ -112,6 +116,28 @@ export function BotAppearancePicker({
           </AppearanceTile>
         ))}
       </AppearanceTrack>
+  </>;
+  if (arrangement === "aside") {
+    return (
+      <View style={{ flex: 1, minHeight: 0, flexDirection: "row" }}>
+        <View style={{ width: "38%", minWidth: 180, alignItems: "center", justifyContent: "center", padding: metrics.space.md }}>
+          {hero}
+        </View>
+        <View style={{ flex: 1, minWidth: 0, borderLeftWidth: 1, borderLeftColor: colors.hairline }}>
+          <ScrollView style={{ flex: 1 }} keyboardShouldPersistTaps="handled"
+            contentContainerStyle={{ padding: metrics.space.lg, gap: metrics.space.md }}>
+            {leading}
+            {tracks}
+          </ScrollView>
+          {footer ? <View style={{ paddingHorizontal: metrics.space.lg, paddingBottom: metrics.space.md }}>{footer}</View> : null}
+        </View>
+      </View>
+    );
+  }
+  return (
+    <View style={{ gap: metrics.space.md }}>
+      {hero}
+      {tracks}
     </View>
   );
 }
@@ -167,14 +193,15 @@ interface BotIdentityFieldsProps extends Omit<BotAppearancePickerProps, "onChang
   onSubmit?: (() => void) | undefined;
 }
 
-export function BotIdentityFields({ name, appearance, onName, onAppearance, disabled, onSubmit, subtitle }: BotIdentityFieldsProps) {
+export function BotIdentityFields({ name, appearance, onName, onAppearance, disabled, onSubmit, subtitle, arrangement, leading, footer }: BotIdentityFieldsProps) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
   const charCount = [...name.trim()].length;
   const overLimit = charCount > BOT_PERSONAL_MAX_NAME;
 
   return (
-    <BotAppearancePicker name={name} appearance={appearance} onChange={onAppearance} disabled={disabled} subtitle={subtitle}>
+    <BotAppearancePicker name={name} appearance={appearance} onChange={onAppearance} disabled={disabled} subtitle={subtitle}
+      arrangement={arrangement} leading={leading} footer={footer}>
       <View style={{ gap: metrics.space.xs }}>
         <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "baseline", justifyContent: "space-between", columnGap: metrics.space.sm }}>
           <Text style={text(fonts.small, { color: colors.textSecondary, weight: "600" })}>名称</Text>

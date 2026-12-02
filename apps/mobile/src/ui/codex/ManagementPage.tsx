@@ -1,7 +1,8 @@
 import { Children, isValidElement, type ComponentRef, type ReactNode, type Ref } from "react";
 import { Pressable, ScrollView, StyleSheet, Text, View, useWindowDimensions, type ScrollViewProps } from "react-native";
 
-import { useScreenInsets } from "../hooks/useScreenInsets.ts";
+import { screenEdges, useScreenInsets } from "../hooks/useScreenInsets.ts";
+import { useLayoutFrame } from "../hooks/useLayoutFrame.ts";
 import { ToastHost } from "../components/ToastHost.tsx";
 import { ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon } from "./icons.tsx";
 import { Card, text } from "./Primitives.tsx";
@@ -10,32 +11,54 @@ import { metrics, useCodexColors, useCodexFonts, useCodexFontScale } from "./tok
 const PAGE_INSET = metrics.space.lg;
 const ROW_INSET = metrics.space.md;
 
-export function ManagementPage({ title, onBack, trailing, children, scrollRef, scrollProps }: {
+export function ManagementPage({ title, onBack, trailing, children, scrollRef, scrollProps, columns = true, scroll = true }: {
   title: string;
   onBack: () => void;
   trailing?: ReactNode;
   children: ReactNode;
   scrollRef?: Ref<ComponentRef<typeof ScrollView>>;
   scrollProps?: Omit<ScrollViewProps, "children" | "style" | "contentContainerStyle">;
+  /** Landscape splits sibling groups into two columns. Create-bot passes false and lays itself out. */
+  columns?: boolean;
+  /** False lets the caller fill the page, used by the landscape create-bot split. */
+  scroll?: boolean;
 }) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
   const insets = useScreenInsets();
+  const frame = useLayoutFrame();
+  const body = columns && scroll && frame.twoColumns ? columnize(children) : children;
   return (
-    <View style={{ flex: 1, backgroundColor: colors.bg, paddingTop: insets.top }}>
+    <View style={{ flex: 1, backgroundColor: colors.bg, ...screenEdges(insets) }}>
       <View style={{ minHeight: 55, flexDirection: "row", alignItems: "center", gap: 5, paddingHorizontal: metrics.space.sm,
         paddingVertical: 3, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: colors.hairline }}>
         <ManagementIconButton label="返回" onPress={onBack}><ChevronLeftIcon size={18} color={colors.text} /></ManagementIconButton>
         <Text accessibilityRole="header" style={text(fonts.header, { color: colors.text, weight: "600", flex: 1 })}>{title}</Text>
         {trailing}
       </View>
-      <ScrollView ref={scrollRef} keyboardShouldPersistTaps="handled" {...scrollProps} style={{ flex: 1 }}
+      {scroll ? <ScrollView ref={scrollRef} keyboardShouldPersistTaps="handled" {...scrollProps} style={{ flex: 1 }}
         contentContainerStyle={{ padding: PAGE_INSET, paddingBottom: metrics.space.xxl + insets.bottom, gap: metrics.space.lg }}>
-        {children}
-      </ScrollView>
+        {body}
+      </ScrollView> : <View style={{ flex: 1, minHeight: 0 }}>{children}</View>}
       <ToastHost bottomOffset={insets.bottom + 72} />
     </View>
   );
+}
+
+function columnize(children: ReactNode): ReactNode {
+  const items = Children.toArray(children);
+  const heroes = items.filter((child) => isValidElement(child) && child.type === ManagementHero);
+  const rest = items.filter((child) => !(isValidElement(child) && child.type === ManagementHero));
+  if (rest.length < 2) return children;
+  const mid = Math.ceil(rest.length / 2);
+  const column = (columnChildren: ReactNode[]) => <View style={{ flex: 1, minWidth: 0, gap: metrics.space.lg }}>{columnChildren}</View>;
+  return <>
+    {heroes}
+    <View style={{ flexDirection: "row", alignItems: "flex-start", gap: metrics.space.lg }}>
+      {column(rest.slice(0, mid))}
+      {column(rest.slice(mid))}
+    </View>
+  </>;
 }
 
 export function ManagementGroup({ title, hint, children }: { title?: string; hint?: string; children: ReactNode }) {
@@ -73,7 +96,9 @@ export function ManagementRow({ label, subtitle, leading, value, onPress, disabl
   const fonts = useCodexFonts();
   const fontScale = useCodexFontScale();
   const window = useWindowDimensions();
-  const stackValue = (window.width - 2 * (PAGE_INSET + ROW_INSET)) / (window.fontScale * fontScale) < 250;
+  const frame = useLayoutFrame();
+  const columns = frame.twoColumns ? 2 : 1;
+  const stackValue = (window.width / columns - 2 * (PAGE_INSET + ROW_INSET)) / (window.fontScale * fontScale) < 250;
   const Chevron = expanded ? ChevronDownIcon : ChevronRightIcon;
   const renderedValue = typeof value === "string" || typeof value === "number" ? (
     <Text style={text(fonts.small, { color: colors.textSecondary, textAlign: stackValue ? "left" : "right" })}>{value}</Text>

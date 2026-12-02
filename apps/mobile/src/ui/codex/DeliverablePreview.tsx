@@ -7,7 +7,7 @@ import { encodeBase64, shouldStartPreviewNavigation } from "../../preview/model.
 import { buildViewerDocument, parseViewerMessage, viewerNeedsResourceDiscovery, type ViewerResource } from "../../preview/viewer/document.ts";
 import type { ViewerMode } from "../../preview/viewer/model.ts";
 import { useTheme } from "../../theme/ThemeProvider.tsx";
-import { useScreenInsets } from "../hooks/useScreenInsets.ts";
+import { screenEdges, useScreenInsets } from "../hooks/useScreenInsets.ts";
 import { useModalOrientation } from "../hooks/useScreenOrientation.ts";
 import { ActionButton, Card, text } from "./Primitives.tsx";
 import { ChevronLeftIcon, CloseIcon, FileIcon } from "./icons.tsx";
@@ -144,7 +144,7 @@ export function DeliverablePreviewModal({
 
   return (
     <Modal visible={visible} animationType="slide" statusBarTranslucent onRequestClose={onBack ?? onClose}>
-      <View style={{ flex: 1, backgroundColor: colors.bg, paddingTop: insets.top }}>
+      <View style={{ flex: 1, backgroundColor: colors.bg, ...screenEdges(insets) }}>
         <View
           style={{
             minHeight: 56,

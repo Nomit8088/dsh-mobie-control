@@ -105,10 +105,13 @@ test("copyOrShareText copies valid payloads, respects NUL/size bounds, and falls
 });
 
 test("resolveScreenInsets merges StatusBar height, native insets, and safe floors", () => {
-  assert.deepEqual(resolveScreenInsets(undefined), { top: 24, bottom: 12 });
-  assert.deepEqual(resolveScreenInsets(null), { top: 24, bottom: 12 });
-  assert.deepEqual(resolveScreenInsets(36), { top: 36, bottom: 12 });
-  assert.deepEqual(resolveScreenInsets(24, { top: 44, bottom: 28 }), { top: 44, bottom: 28 });
-  assert.deepEqual(resolveScreenInsets(36, { top: 20, bottom: 4 }), { top: 36, bottom: 12 });
-  assert.deepEqual(resolveScreenInsets(-10, { top: Number.NaN, bottom: -5 }), { top: 24, bottom: 12 });
+  const edges = { left: 0, right: 0 };
+  assert.deepEqual(resolveScreenInsets(undefined), { top: 24, bottom: 12, ...edges });
+  assert.deepEqual(resolveScreenInsets(null), { top: 24, bottom: 12, ...edges });
+  assert.deepEqual(resolveScreenInsets(36), { top: 36, bottom: 12, ...edges });
+  assert.deepEqual(resolveScreenInsets(24, { top: 44, bottom: 28 }), { top: 44, bottom: 28, ...edges });
+  assert.deepEqual(resolveScreenInsets(36, { top: 20, bottom: 4 }), { top: 36, bottom: 12, ...edges });
+  assert.deepEqual(resolveScreenInsets(-10, { top: Number.NaN, bottom: -5 }), { top: 24, bottom: 12, ...edges });
+  assert.deepEqual(resolveScreenInsets(24, { top: 30, bottom: 20, left: 48, right: 18 }), { top: 30, bottom: 20, left: 48, right: 18 });
+  assert.deepEqual(resolveScreenInsets(24, { left: -1, right: Number.NaN }), { top: 24, bottom: 12, ...edges });
 });

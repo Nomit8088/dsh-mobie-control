@@ -4,7 +4,7 @@ import type { TurnDiffFile, TurnDiffPatch, TurnDiffSummary } from "@dsh-mobile/p
 import type { DiffLineSelection, DiffQuotedLine } from "../../chat/diff-quote.ts";
 import type { PlatformBusinessStore } from "../../store/platform-business.ts";
 import { useTheme } from "../../theme/ThemeProvider.tsx";
-import { useScreenInsets } from "../hooks/useScreenInsets.ts";
+import { screenEdges, useScreenInsets } from "../hooks/useScreenInsets.ts";
 import { useModalOrientation } from "../hooks/useScreenOrientation.ts";
 import { diffLanguageForPath, SYNTAX_COLORS, tokenizeCodeLine } from "./diff-highlight.ts";
 import { FileTypeBadge } from "./FileTypeBadge.tsx";
@@ -241,7 +241,7 @@ export function TurnDiffModal({
 
   return (
     <Modal visible={visible} animationType="slide" statusBarTranslucent onRequestClose={onClose}>
-      <View style={{ flex: 1, backgroundColor: colors.bg, paddingTop: insets.top }}>
+      <View style={{ flex: 1, backgroundColor: colors.bg, ...screenEdges(insets) }}>
         <View
           style={{
             minHeight: 56,

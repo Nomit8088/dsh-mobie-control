@@ -27,7 +27,8 @@ import { CameraIcon, ChevronLeftIcon, ChevronRightIcon, CloseIcon, FileIcon, Gal
 import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
 import { ToastHost } from "../ui/components/ToastHost.tsx";
 import { KeyboardViewport } from "../ui/hooks/KeyboardViewport.tsx";
-import { useScreenInsets } from "../ui/hooks/useScreenInsets.ts";
+import { MessageColumn } from "../ui/hooks/MessageColumn.tsx";
+import { screenEdges, useScreenInsets } from "../ui/hooks/useScreenInsets.ts";
 
 const EMPTY_DRAFT: NewSessionDraft = { text: "", attachments: [] };
 type Catalog<T> = { items?: T; loading?: boolean; error?: string };
@@ -369,7 +370,7 @@ export function NewSessionScreen({ business, state, target, computerTitle, onCha
     });
   };
 
-  return <View style={{ flex: 1, backgroundColor: colors.bg, paddingTop: insets.top }}>
+  return <View style={{ flex: 1, backgroundColor: colors.bg, ...screenEdges(insets) }}>
     <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm, paddingHorizontal: metrics.space.sm, paddingBottom: metrics.space.sm }}>
       <ComposerIconButton label="返回会话列表" onPress={close} disabled={busy}><ChevronLeftIcon color={colors.text} /></ComposerIconButton>
       <View style={{ flex: 1, minWidth: 0 }}>
@@ -420,6 +421,7 @@ export function NewSessionScreen({ business, state, target, computerTitle, onCha
       </View>
     )}
     {!allowed ? <View style={{ padding: metrics.space.xl }}><Hint>当前账号或电脑绑定已变化。重新连接原电脑后可查看草稿。</Hint></View> : <KeyboardViewport>
+      <MessageColumn>
       <CodexComposer expanded value={draft.text} {...composerTrigger.input} suggestions={suggestions}
         maxLength={!connected || online.includes(CAP_ATTACHMENT) ? null : 4000}
         onChange={value => {
@@ -483,6 +485,7 @@ export function NewSessionScreen({ business, state, target, computerTitle, onCha
           {notice && <Text accessibilityLiveRegion="polite" style={muted}>{notice}</Text>}
           {sent && <ActionButton label="返回会话列表" onPress={close} />}
         </>} />
+      </MessageColumn>
     </KeyboardViewport>}
     {allowed && sheet === "attachments" && <CodexSheet visible title="添加附件" bottomInset={insets.bottom} onClose={closeSheet}>
       {connected && !online.includes(CAP_ATTACHMENT) ? <View style={{ paddingHorizontal: metrics.space.xl }}><Hint>这台电脑当前未开放附件。</Hint></View> : <>

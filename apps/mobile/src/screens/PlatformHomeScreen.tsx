@@ -35,7 +35,8 @@ import { failureLabel, instanceAvailability } from "../ui/codex/platform-account
 import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
 import { ToastHost } from "../ui/components/ToastHost.tsx";
 import { useBotHomePrefs } from "../ui/hooks/useBotHomePrefs.ts";
-import { useScreenInsets } from "../ui/hooks/useScreenInsets.ts";
+import { screenEdges, useScreenInsets } from "../ui/hooks/useScreenInsets.ts";
+import { useLayoutFrame } from "../ui/hooks/useLayoutFrame.ts";
 
 interface HomeStateProps {
   visible: boolean;
@@ -99,6 +100,12 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
   const colors = useCodexColors();
   const fonts = useCodexFonts();
   const insets = useScreenInsets();
+  const frame = useLayoutFrame();
+  const searchBridge = useRef<(() => void) | undefined>(undefined);
+  const [searchAvailable, setSearchAvailable] = useState(false);
+  const onSearchAvailable = useCallback((available: boolean) => {
+    setSearchAvailable((current) => current === available ? current : available);
+  }, []);
   const navigate = useAppStore(state => state.navigate);
   const showToast = useAppStore(state => state.showToast);
   const phase = useOverlayState(overlay);
@@ -482,7 +489,14 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
 
   const showInboxAction = Boolean(business && available?.length);
 
-  function header(onSearch?: () => void) {
+  const computerChips = [...computers.values()].map(computer => {
+    const selected = selectedId === computer.hostId;
+    const pressable = active?.hostId !== computer.hostId && connectingId !== computer.hostId && canChoose(computer);
+    return <ComputerChip key={computer.hostId} title={computer.title} iconKey={computer.iconKey} status={computerStatus(computer)}
+      block={frame.landscape} dotColor={connectingId === computer.hostId ? colors.warn : active?.hostId === computer.hostId ? colors.online : colors.textTertiary}
+      selected={selected} disabled={!pressable} onPress={pressable ? () => chooseComputer(computer.hostId) : undefined} />;
+  });
+  function workbenchChrome(onSearch?: () => void) {
     return <>
       <View style={styles.header}>
         <View style={styles.headerLeftGroup}>
@@ -515,15 +529,34 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
           </Text>
         </View>
       )}
+    </>;
+  }
+  function computerColumn() {
+    return <View style={[styles.computerColumn, { width: frame.railWidth, borderRightColor: colors.hairline }]}>
+      <Text style={text(fonts.tiny, { color: colors.textTertiary, weight: "600", marginHorizontal: metrics.space.sm, marginTop: metrics.space.xs })}>电脑</Text>
+      <ComputerRail offset={computerOffset} vertical>
+        {computerChips}
+      </ComputerRail>
+      <Pressable accessibilityRole="button" accessibilityLabel="电脑管理与任务概览" onPress={() => { Keyboard.dismiss(); setComputerPicker(true); }}
+        style={({ pressed }) => [styles.computerMore, { backgroundColor: pressed ? colors.bgRow : "transparent" }]}>
+        <View style={styles.moreIcon}>
+          <DotIcon size={3} color={colors.textSecondary} /><DotIcon size={3} color={colors.textSecondary} /><DotIcon size={3} color={colors.textSecondary} />
+        </View>
+        <Text style={text(fonts.small, { color: colors.text, weight: "600" })}>电脑与任务</Text>
+      </Pressable>
+    </View>;
+  }
+  const connectionNote = !live && selectedComputer ? <View style={styles.connectionStatus}>
+    {showConnecting && <ActivityIndicator size="small" color={colors.warn} />}
+    <Hint accessibilityLiveRegion="polite" style={{ flex: 1 }}>{connectionLabel}</Hint>
+  </View> : null;
+  function header(onSearch?: () => void) {
+    if (frame.landscape) return null;
+    return <>
+      {workbenchChrome(onSearch)}
       <View style={[styles.computerRail, { borderBottomColor: colors.hairline }]}>
         <ComputerRail offset={computerOffset}>
-          {[...computers.values()].map(computer => {
-            const selected = selectedId === computer.hostId;
-            const pressable = active?.hostId !== computer.hostId && connectingId !== computer.hostId && canChoose(computer);
-            return <ComputerChip key={computer.hostId} title={computer.title} iconKey={computer.iconKey} status={computerStatus(computer)}
-              dotColor={connectingId === computer.hostId ? colors.warn : active?.hostId === computer.hostId ? colors.online : colors.textTertiary}
-              selected={selected} disabled={!pressable} onPress={pressable ? () => chooseComputer(computer.hostId) : undefined} />;
-          })}
+          {computerChips}
         </ComputerRail>
         <View style={[styles.railDivider, { backgroundColor: colors.border }]} />
         <MenuButton label="电脑管理与任务概览" onPress={() => { Keyboard.dismiss(); setComputerPicker(true); }}>
@@ -532,13 +565,32 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
           </View>
         </MenuButton>
       </View>
-      {!live && selectedComputer && <View style={styles.connectionStatus}>
-        {showConnecting && <ActivityIndicator size="small" color={colors.warn} />}
-        <Hint accessibilityLiveRegion="polite" style={{ flex: 1 }}>{connectionLabel}</Hint>
-      </View>}
+      {connectionNote}
     </>;
   }
-  return <View style={{ flex: 1, backgroundColor: colors.bg, paddingTop: insets.top }}>
+  const openLandscapeSearch = searchAvailable ? () => searchBridge.current?.() : undefined;
+  const businessPanel = live ? <PlatformBusinessPanel key={JSON.stringify(active)} business={business} visible={visible} computerTitle={selectedComputer?.title}
+    renderHeader={frame.landscape ? () => null : header}
+    searchBridge={frame.landscape ? searchBridge : undefined}
+    onSearchAvailable={frame.landscape ? onSearchAvailable : undefined}
+    renderTopSection={workbenchBotsTopSection}
+    renderCachedSessions={renderCachedSessions}
+    readPreferredWorkspace={() => recent?.getSnapshot().hosts.find(host => host.hostId === active.hostId)?.preferredWorkspaceId ?? null}
+    onWorkspaceChange={id => recent?.setPreferredWorkspace(active, id)} onNewSession={onNewSession} onToast={showToast} /> : null;
+  const offlineWorkbench = <>
+    {workbenchBotsTopSection()}
+    {renderCachedSessions?.() ?? <View style={{ flex: 1, justifyContent: "center", padding: metrics.space.xxl, gap: metrics.space.md }}>
+      <LaptopIcon size={28} color={colors.textSecondary} />
+      <Text accessibilityRole="header" style={text(fonts.header, { color: colors.text, weight: "600" })}>
+        {selectedComputer ? selectedComputer.title : instances.rows === null && !instances.failure ? "正在查询电脑…"
+          : computers.size ? "选择一台电脑" : instances.failure ? "暂时无法查询电脑" : "暂无可用电脑"}
+      </Text>
+      <Hint>{notice || (!business ? "电脑连接服务不可用" : !selectedComputer && !ready ? phase ? overlayLabels[phase] : "托管网络服务不可用"
+        : instances.rows?.length === 0 ? "请联系平台管理员分配电脑。" : listNotice || null)}</Hint>
+      {instances.failure && <ActionButton label="重新查询" style={{ alignSelf: "flex-start" }} onPress={refreshComputers} disabled={listing} />}
+    </View>}
+  </>;
+  return <View style={{ flex: 1, backgroundColor: colors.bg, ...screenEdges(insets) }}>
     {showBotHome && botStore ? <>
       <View style={styles.header}>
         <View style={styles.headerLeftGroup}>
@@ -575,7 +627,19 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
           )}
         </View>
       </View>
-      <ScrollView
+      {frame.landscape ? <BotHomeSection
+        snapshot={botState}
+        botStore={botStore}
+        prefs={botPrefs}
+        prefsStore={botPrefsStore}
+        hasWorkbench={hasWorkbench}
+        onOpenBot={openBot}
+        onCreateBot={openCreateBot}
+        onOpenDrawer={() => { Keyboard.dismiss(); setDrawer(true); }}
+        onRefresh={refreshBotsAndDirectory}
+        onToast={showToast}
+        rail={{ width: frame.railWidth, refreshing: botState?.refreshingDirectory === true || personal?.refreshing === true, onRefresh: refreshBotsAndDirectory, bottomInset: insets.bottom }}
+      /> : <ScrollView
         style={{ flex: 1 }}
         contentContainerStyle={{ paddingBottom: Math.max(insets.bottom, metrics.space.xl) }}
         keyboardShouldPersistTaps="handled"
@@ -600,26 +664,22 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
           onRefresh={refreshBotsAndDirectory}
           onToast={showToast}
         />
-      </ScrollView>
-    </> : live ? <PlatformBusinessPanel key={JSON.stringify(active)} business={business} visible={visible} computerTitle={selectedComputer?.title} renderHeader={header}
-      renderTopSection={workbenchBotsTopSection}
-      renderCachedSessions={renderCachedSessions}
-      readPreferredWorkspace={() => recent?.getSnapshot().hosts.find(host => host.hostId === active.hostId)?.preferredWorkspaceId ?? null}
-      onWorkspaceChange={id => recent?.setPreferredWorkspace(active, id)} onNewSession={onNewSession} onToast={showToast} /> : <>
+      </ScrollView>}
+    </> : frame.landscape ? <>
+      {workbenchChrome(openLandscapeSearch)}
+      <View style={{ flex: 1, flexDirection: "row", minHeight: 0 }}>
+        {computerColumn()}
+        <View style={{ flex: 1, minWidth: 0 }}>
+          {connectionNote}
+          {businessPanel ?? offlineWorkbench}
+        </View>
+      </View>
+    </> : businessPanel ?? <>
       {header()}
-      {workbenchBotsTopSection()}
-      {renderCachedSessions?.() ?? <View style={{ flex: 1, justifyContent: "center", padding: metrics.space.xxl, gap: metrics.space.md }}>
-        <LaptopIcon size={28} color={colors.textSecondary} />
-        <Text accessibilityRole="header" style={text(fonts.header, { color: colors.text, weight: "600" })}>
-          {selectedComputer ? selectedComputer.title : instances.rows === null && !instances.failure ? "正在查询电脑…"
-            : computers.size ? "选择一台电脑" : instances.failure ? "暂时无法查询电脑" : "暂无可用电脑"}
-        </Text>
-        <Hint>{notice || (!business ? "电脑连接服务不可用" : !selectedComputer && !ready ? phase ? overlayLabels[phase] : "托管网络服务不可用"
-          : instances.rows?.length === 0 ? "请联系平台管理员分配电脑。" : listNotice || null)}</Hint>
-        {instances.failure && <ActionButton label="重新查询" style={{ alignSelf: "flex-start" }} onPress={refreshComputers} disabled={listing} />}
-      </View>}
+      {offlineWorkbench}
     </>}
-    <CodexSheet visible={visible && computerPicker} title="选择电脑" bottomInset={insets.bottom} onClose={closeComputerPicker}>
+    <CodexSheet visible={visible && computerPicker} title="选择电脑" bottomInset={insets.bottom}
+      placement={frame.landscape ? "end" : "bottom"} onClose={closeComputerPicker}>
       {business && ready && !instances.failure && Boolean(available?.length) && (
         <View style={{ flexDirection: "row", flexWrap: "wrap", gap: metrics.space.sm, marginHorizontal: metrics.space.xl }}>
           <ActionButton label="全局收件箱" variant="primary" size="sm" disabled={connectingId !== null}
@@ -737,10 +797,15 @@ function MenuButton({ label, children, onPress, disabled = false }: {
   </Pressable>;
 }
 
-function ComputerRail({ offset, children }: { offset: RefObject<number>; children: ReactNode }) {
+function ComputerRail({ offset, vertical = false, children }: { offset: RefObject<number>; vertical?: boolean; children: ReactNode }) {
   const scroll = useRef<ComponentRef<typeof ScrollView>>(null);
   const initialOffset = useRef({ x: offset.current, y: 0 }).current;
   const restored = useRef(false);
+  if (vertical) {
+    return <ScrollView keyboardShouldPersistTaps="handled" style={{ flex: 1 }} contentContainerStyle={styles.computerColumnChips}>
+      {children}
+    </ScrollView>;
+  }
   return <ScrollView ref={scroll} horizontal fadingEdgeLength={28} showsHorizontalScrollIndicator={false} keyboardShouldPersistTaps="handled"
     style={styles.computerScroll} contentContainerStyle={styles.computerChips} contentOffset={initialOffset} scrollEventThrottle={32}
     onScroll={({ nativeEvent }) => { offset.current = nativeEvent.contentOffset.x; }}
@@ -753,20 +818,21 @@ function ComputerRail({ offset, children }: { offset: RefObject<number>; childre
   </ScrollView>;
 }
 
-function ComputerChip({ title, iconKey, status, dotColor, selected, disabled, onPress }: {
+function ComputerChip({ title, iconKey, status, dotColor, selected, disabled, block = false, onPress }: {
   title: string;
   iconKey: ComputerIconKey;
   status: string;
   dotColor: string;
   selected: boolean;
   disabled: boolean;
+  block?: boolean;
   onPress?: (() => void) | undefined;
 }) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
   return <Pressable accessible accessibilityRole={onPress ? "button" : "text"} accessibilityLabel={`${title}，${status}`}
     accessibilityState={{ selected, disabled }} disabled={disabled} onPress={onPress}
-    style={({ pressed }) => [styles.computerChip, {
+    style={({ pressed }) => [styles.computerChip, block && styles.computerChipBlock, {
       backgroundColor: selected ? colors.bgPill : colors.bgPillIdle,
       borderColor: selected ? colors.borderStrong : colors.border,
       opacity: pressed ? 0.7 : 1,
@@ -828,6 +894,10 @@ const styles = StyleSheet.create({
   computerChips: { paddingLeft: metrics.space.lg, paddingRight: metrics.space.md, gap: metrics.space.sm, alignItems: "center" },
   computerChip: { maxWidth: 195, minHeight: 44, paddingHorizontal: 14, paddingVertical: metrics.space.sm,
     flexDirection: "row", alignItems: "center", gap: metrics.space.sm, borderRadius: 22, borderWidth: 1 },
+  computerChipBlock: { maxWidth: undefined, alignSelf: "stretch", borderRadius: 12 },
+  computerColumn: { borderRightWidth: StyleSheet.hairlineWidth },
+  computerColumnChips: { paddingHorizontal: metrics.space.sm, paddingBottom: metrics.space.sm, gap: metrics.space.xs },
+  computerMore: { minHeight: 44, flexDirection: "row", alignItems: "center", gap: metrics.space.sm, paddingHorizontal: metrics.space.md, margin: metrics.space.xs, borderRadius: 12 },
   moreIcon: { flexDirection: "row", alignItems: "center", gap: 3 },
   connectionStatus: { flexDirection: "row", alignItems: "center", gap: metrics.space.sm,
     paddingHorizontal: metrics.space.xl, paddingVertical: metrics.space.sm },

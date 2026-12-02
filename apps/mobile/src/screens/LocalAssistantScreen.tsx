@@ -29,7 +29,8 @@ import { CodexSheet } from "../ui/codex/Sheet.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
 import { ToastHost } from "../ui/components/ToastHost.tsx";
 import { KeyboardViewport } from "../ui/hooks/KeyboardViewport.tsx";
-import { useScreenInsets } from "../ui/hooks/useScreenInsets.ts";
+import { MessageColumn } from "../ui/hooks/MessageColumn.tsx";
+import { screenEdges, useScreenInsets } from "../ui/hooks/useScreenInsets.ts";
 import { changeModelRoute, needsLegacyConfirmation, stopLocalAssistant } from "./local-assistant-control.ts";
 
 type Settings = ModelSettings & { signedIn: boolean };
@@ -544,7 +545,7 @@ export function LocalAssistantScreen() {
   );
 
   return (
-    <View style={{ flex: 1, backgroundColor: colors.bg, paddingTop: insets.top }}>
+    <View style={{ flex: 1, backgroundColor: colors.bg, ...screenEdges(insets) }}>
       {/* Unified Header with SessionAvatar Status Ring + Device Control Shield + Settings */}
       <View
         style={{
@@ -680,6 +681,7 @@ export function LocalAssistantScreen() {
       ) : null}
 
       <KeyboardViewport>
+        <MessageColumn>
         <ScrollView
           ref={scrollRef}
           keyboardShouldPersistTaps="handled"
@@ -843,6 +845,7 @@ export function LocalAssistantScreen() {
             ) : undefined
           }
         />
+        </MessageColumn>
       </KeyboardViewport>
 
       {/* Model & Conversation Settings Sheet */}

@@ -14,7 +14,8 @@ import { ActionButton, Hint, text } from "../ui/codex/Primitives.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
 import { ToastHost } from "../ui/components/ToastHost.tsx";
 import { KeyboardViewport } from "../ui/hooks/KeyboardViewport.tsx";
-import { useScreenInsets } from "../ui/hooks/useScreenInsets.ts";
+import { MessageColumn } from "../ui/hooks/MessageColumn.tsx";
+import { screenEdges, useScreenInsets } from "../ui/hooks/useScreenInsets.ts";
 
 export type SessionRecoveryStatus = "connecting" | "offline" | "failed";
 
@@ -122,7 +123,7 @@ export function PlatformCachedChatScreen({
     [history],
   );
   return (
-    <View style={{ flex: 1, paddingTop: insets.top, backgroundColor: colors.bg }}>
+    <View style={{ flex: 1, backgroundColor: colors.bg, ...screenEdges(insets) }}>
       <View
         style={{
           flexDirection: "row",
@@ -149,6 +150,7 @@ export function PlatformCachedChatScreen({
         </View>
       </View>
       <KeyboardViewport>
+        <MessageColumn>
         <View style={{ flex: 1 }}>
           {history ? (
             <>
@@ -252,6 +254,7 @@ export function PlatformCachedChatScreen({
             </View>
           </>
         )}
+        </MessageColumn>
       </KeyboardViewport>
       <ToastHost bottomOffset={insets.bottom + 84} />
     </View>

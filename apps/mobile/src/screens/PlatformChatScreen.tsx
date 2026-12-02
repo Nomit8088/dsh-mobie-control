@@ -60,12 +60,16 @@ import { isLiveJob, SessionActivityList, type ActivitySelection } from "../ui/co
 import { SessionProgressStrip } from "../ui/codex/SessionProgressStrip.tsx";
 import { SessionQueueDock } from "../ui/codex/SessionQueueDock.tsx";
 import { SessionStatistics } from "../ui/codex/SessionStatistics.tsx";
+import { ChatDetailPanel } from "../ui/codex/ChatDetailPanel.tsx";
 import { CodexSheet, SheetRow } from "../ui/codex/Sheet.tsx";
+import { WideSessionColumn } from "../ui/codex/WideSessionColumn.tsx";
 import { ToolCallDetail } from "../ui/codex/ToolCallViews.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
 import { ToastHost } from "../ui/components/ToastHost.tsx";
+import { isLandscapeDetailSheet } from "../ui/hooks/layout-frame.ts";
 import { KeyboardViewport } from "../ui/hooks/KeyboardViewport.tsx";
-import { useScreenInsets } from "../ui/hooks/useScreenInsets.ts";
+import { screenEdges, useScreenInsets } from "../ui/hooks/useScreenInsets.ts";
+import { useKeyboardOpen, useLayoutFrame } from "../ui/hooks/useLayoutFrame.ts";
 import { useComposerTrigger } from "../ui/hooks/useComposerTrigger.ts";
 import { useComposerReferences } from "../ui/hooks/useComposerReferences.ts";
 import { attachmentFailure, failureLabel, fileFailure, isTurnRunning } from "./platform-chat/helpers.ts";
@@ -101,6 +105,8 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
   const fonts = useCodexFonts();
   const { settings, reduceMotion } = useTheme();
   const insets = useScreenInsets();
+  const frame = useLayoutFrame();
+  const keyboardOpen = useKeyboardOpen();
   const showToast = useAppStore((storeState) => storeState.showToast);
   const pluginClipboard = useAppStore((storeState) => storeState.deps.pluginClipboard);
   const platformOutbox = useAppStore((storeState) => storeState.deps.platformOutbox);
@@ -1377,6 +1383,17 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
     <ComposerIconButton label="删除计划" disabled={busy} onPress={() => confirmPlanDeletion(planRef)}><SessionActionIcon kind="delete" /></ComposerIconButton>
   </>;
   const showPlan = settings.showSessionGoal && hasPlan;
+  const landscapeStripLabel = [
+    showPlan ? [planTitle, planSummary].filter(Boolean).join(" ") : "",
+    showActivities ? `子代理 ${runningActivities ?? 0}` : "",
+  ].filter(Boolean).join(" · ");
+  const landscapeStrip = frame.landscape && !keyboardOpen && (showPlan || showActivities) ? <Pressable accessibilityRole="button"
+    accessibilityLabel={`${landscapeStripLabel}，详情`} onPress={() => openSheet("session")}
+    style={({ pressed }) => ({ minHeight: 36, marginTop: metrics.space.sm, borderRadius: 12, backgroundColor: pressed ? colors.bgPill : colors.bgSection,
+      flexDirection: "row", alignItems: "center", paddingHorizontal: metrics.space.md, gap: metrics.space.sm })}>
+    <Text numberOfLines={1} style={text(fonts.small, { color: colors.text, weight: "600", flex: 1 })}>{landscapeStripLabel}</Text>
+    <Text style={text(fonts.tiny, { color: colors.textSecondary })}>详情</Text>
+  </Pressable> : null;
   const sessionPanels = (showPlan || showActivities) && <Card style={{ ...cardGroup, marginHorizontal: metrics.space.lg, marginTop: metrics.space.xs }}>
     {showPlan && <Pressable accessibilityRole="button" accessibilityLabel={[`查看${planTitle}`, planSummary].filter(Boolean).join("，")}
       onPress={() => openSheet("plan")} style={({ pressed }) => ({ minHeight: 44, flexDirection: "row", alignItems: "center",
@@ -1458,9 +1475,9 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
               pushSheet("files");
               if (business.getSnapshot().files === null) refreshFiles();
             }} />}
-            {planInDetails && menu(planTitle, "plan", planSummary || undefined)}
+            {(planInDetails || (frame.landscape && showPlan)) && menu(planTitle, "plan", planSummary || undefined)}
             {queueInDetails && menu("发送队列", "queue", queue && queueStripSummary(queue, 0, { online: true, supported: true }))}
-            {activitiesInDetails && <SheetRow title="子代理与后台任务" onPress={() => openActivitySheet(true)}
+            {(activitiesInDetails || (frame.landscape && showActivities)) && <SheetRow title="子代理与后台任务" onPress={() => openActivitySheet(true)}
               trailing={<ChevronRightIcon color={colors.textSecondary} />} />}
             {canReadModel && <SheetRow
               title="权限预设"
@@ -1838,7 +1855,8 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
     </View>
   </>;
 
-  return <View style={{ flex: 1, paddingTop: insets.top, backgroundColor: colors.bg }}>
+  const detailOpen = frame.landscape && sheet !== null && isLandscapeDetailSheet(sheet);
+  return <View style={{ flex: 1, backgroundColor: colors.bg, ...screenEdges(insets) }}>
     <View style={{ paddingHorizontal: metrics.space.sm, paddingVertical: metrics.space.xs, flexDirection: "row", alignItems: "center",
       gap: metrics.space.sm, backgroundColor: colors.bgHeader, borderBottomWidth: 1, borderBottomColor: colors.border }}>
       <ComposerIconButton label="返回会话列表" onPress={() => { speechRef.current?.cancel(); Keyboard.dismiss(); onBack(); }}>
@@ -1861,8 +1879,18 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
         <Text style={text(fonts.large, { color: colors.textSecondary, weight: "600" })}>⋯</Text>
       </ComposerIconButton>
     </View>
-    {sessionPanels}
+    {!frame.landscape && sessionPanels}
+    <View style={{ flex: 1, flexDirection: "row", minHeight: 0 }}>
+    {frame.wide ? <WideSessionColumn state={state} busy={busy} onOpen={(id) => {
+      if (id === sessionId || busy) return;
+      Keyboard.dismiss();
+      closeSheet();
+      void business.openHistory(id).catch(() => { if (current()) showToast("暂时无法打开会话", "warn"); });
+    }} /> : null}
+    <View style={{ flex: 1, minWidth: 0 }}>
     <KeyboardViewport>
+      <View style={frame.landscape ? { flex: 1, width: "100%", maxWidth: frame.messageMaxWidth, alignSelf: "center" } : { flex: 1 }}>
+      {landscapeStrip}
       <View style={{ flex: 1, position: "relative" }}>
       <FlatList<TranscriptRow> ref={transcriptRef} inverted data={rows} extraData={expandedTools} keyExtractor={(row) => row.key} style={{ flex: 1 }} keyboardShouldPersistTaps="handled"
         onScroll={({ nativeEvent }) => setAwayFromLatest(nativeEvent.contentOffset.y > 112)} scrollEventThrottle={64}
@@ -1972,7 +2000,18 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
           {queueDock}
            {sheet === null && showNotice(busy ? "操作提交中…" : notice)}
         </View>}
+      </View>
     </KeyboardViewport>
+    </View>
+    {detailOpen && sheet !== null && isLandscapeDetailSheet(sheet) ? <ChatDetailPanel title={sheet === "plan" ? planTitle : sheetTitles[sheet]} onClose={closeSheet}
+      onBack={sheetStack.length > 1 ? popSheet : undefined}
+      headerAction={sheet === "activity" && canReadActivities ? <ComposerIconButton label="刷新活动" disabled={busy} onPress={refreshActivity}>
+        <RefreshIcon color={colors.textSecondary} />
+      </ComposerIconButton> : undefined}>
+      {sheetBody}
+      {showNotice(busy ? "操作提交中…" : notice)}
+    </ChatDetailPanel> : null}
+    </View>
     {sheet === "model" && <SessionModelPicker visible onClose={closeSheet} bottomInset={insets.bottom}
       models={modelView?.catalog?.models ?? []} {...(currentModel && { current: currentModel })}
       loading={modelRead.loading ?? false} saving={modelSaving} {...(modelRead.error && { error: modelRead.error })}
@@ -2007,7 +2046,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
       executing={commandRunning} {...(commandError && { executionError: commandError })}
       onRetryCommands={() => reloadCatalog("commands")} onRetrySkills={() => reloadCatalog("skills")}
       onExecute={executeCommand} onInsertSkill={insertSkill} />}
-    {sheet !== null && sheet !== "model" && sheet !== "permission" && sheet !== "preset" && sheet !== "commands" && sheet !== "preview" && (
+    {!detailOpen && sheet !== null && sheet !== "model" && sheet !== "permission" && sheet !== "preset" && sheet !== "commands" && sheet !== "preview" && (
       <CodexSheet visible onClose={closeSheet} onBack={sheetStack.length > 1 ? popSheet : undefined}
         title={sheet === "plan" ? planTitle : sheetTitles[sheet]} bottomInset={insets.bottom}
         headerAction={sheet === "activity" && canReadActivities ? <ComposerIconButton label="刷新活动" disabled={busy} onPress={refreshActivity}>

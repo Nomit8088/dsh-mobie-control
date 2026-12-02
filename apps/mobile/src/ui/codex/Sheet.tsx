@@ -22,12 +22,14 @@ export interface SheetProps {
   bottomInset: number;
   scroll?: boolean;
   avoidKeyboard?: boolean;
+  /** Landscape computer picker uses the trailing edge. Everything else stays a bottom sheet. */
+  placement?: "bottom" | "end";
 }
 
 const SHEET_SLIDE_OFFSET = 260;
 const DRAWER_SLIDE_OFFSET = -320;
 
-export function CodexSheet({ visible, onClose, onBack, headerAction, title, subtitle, children, bottomInset, scroll = true, avoidKeyboard = false }: SheetProps) {
+export function CodexSheet({ visible, onClose, onBack, headerAction, title, subtitle, children, bottomInset, scroll = true, avoidKeyboard = false, placement = "bottom" }: SheetProps) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
   const { reduceMotion } = useTheme();
@@ -80,11 +82,16 @@ export function CodexSheet({ visible, onClose, onBack, headerAction, title, subt
     inputRange: [0, 1],
     outputRange: [SHEET_SLIDE_OFFSET, 0],
   });
+  const translateX = progress.interpolate({
+    inputRange: [0, 1],
+    outputRange: [320, 0],
+  });
+  const end = placement === "end";
 
   return (
     <Modal visible={rendered} transparent animationType="none" statusBarTranslucent onRequestClose={onBack ?? onClose}>
       <Viewport>
-      <View style={{ flex: 1, justifyContent: "flex-end" }}>
+      <View style={end ? { flex: 1, flexDirection: "row", justifyContent: "flex-end" } : { flex: 1, justifyContent: "flex-end" }}>
         <Animated.View style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0, opacity: progress }}>
           <Pressable
             accessibilityRole="button"
@@ -94,7 +101,20 @@ export function CodexSheet({ visible, onClose, onBack, headerAction, title, subt
           />
         </Animated.View>
         <Animated.View
-          style={{
+          style={end ? {
+            width: "84%",
+            maxWidth: 320,
+            alignSelf: "stretch",
+            backgroundColor: colors.bgSheet,
+            borderTopLeftRadius: metrics.radius.sheet,
+            borderBottomLeftRadius: metrics.radius.sheet,
+            borderLeftWidth: 1,
+            borderColor: colors.border,
+            paddingTop: insets.top + metrics.space.sm,
+            paddingBottom: resolvedBottom,
+            paddingRight: insets.right,
+            transform: [{ translateX }],
+          } : {
             backgroundColor: colors.bgSheet,
             borderTopLeftRadius: metrics.radius.sheet,
             borderTopRightRadius: metrics.radius.sheet,
@@ -106,9 +126,9 @@ export function CodexSheet({ visible, onClose, onBack, headerAction, title, subt
             transform: [{ translateY }],
           }}
         >
-          <View style={{ alignItems: "center", paddingBottom: metrics.space.sm }}>
+          {end ? null : <View style={{ alignItems: "center", paddingBottom: metrics.space.sm }}>
             <View style={{ width: 36, height: 4, borderRadius: 2, backgroundColor: colors.borderStrong }} />
-          </View>
+          </View>}
           {title === undefined ? null : (
             <View
               style={{
@@ -161,6 +181,7 @@ export function CodexSheet({ visible, onClose, onBack, headerAction, title, subt
             <ScrollView
               keyboardShouldPersistTaps="handled"
               showsVerticalScrollIndicator={false}
+              style={end ? { flex: 1 } : undefined}
               contentContainerStyle={{ paddingBottom: metrics.space.sm }}
             >
               {children}
@@ -314,6 +335,7 @@ export function Drawer({
             borderRightColor: colors.border,
             paddingTop: metrics.space.lg + insets.top,
             paddingBottom: insets.bottom + metrics.space.sm,
+            paddingLeft: insets.left,
             transform: [{ translateX }],
           }}
         >

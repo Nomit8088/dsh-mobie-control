@@ -15,6 +15,8 @@ package dev.dshmobile.nativemod
 
 import android.app.Activity
 import android.content.Intent
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import expo.modules.kotlin.Promise
 import expo.modules.kotlin.functions.Queues
 import expo.modules.kotlin.modules.Module
@@ -27,6 +29,13 @@ import com.facebook.react.jstasks.HeadlessJsTaskContext
 import org.json.JSONObject
 
 class DshMobileNativeModule : Module() {
+  private fun insetMap(top: Double, bottom: Double, left: Double, right: Double) = mapOf(
+    "top" to top,
+    "bottom" to bottom,
+    "left" to left,
+    "right" to right,
+  )
+
   private val accountLoginLock = Any()
   private var accountLogin: DeepSeekLoginCallback? = null
   @Volatile private var pluginEffectsForeground = true
@@ -339,6 +348,17 @@ class DshMobileNativeModule : Module() {
       }
       activity.requestedOrientation = orientation
       true
+    }.runOnQueue(Queues.MAIN)
+
+    AsyncFunction("getSystemBarInsets") {
+      val activity = appContext.currentActivity ?: return@AsyncFunction insetMap(0, 0, 0, 0)
+      val decor = activity.window?.decorView ?: return@AsyncFunction insetMap(0, 0, 0, 0)
+      val bars = ViewCompat.getRootWindowInsets(decor)?.getInsets(
+        WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout(),
+      )
+      val density = activity.resources.displayMetrics.density.coerceAtLeast(1f)
+      fun dp(px: Int) = (px / density).toDouble()
+      insetMap(dp(bars?.top ?: 0), dp(bars?.bottom ?: 0), dp(bars?.left ?: 0), dp(bars?.right ?: 0))
     }.runOnQueue(Queues.MAIN)
 
     AsyncFunction("devPreviewStart") {

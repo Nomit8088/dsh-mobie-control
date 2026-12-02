@@ -10,7 +10,7 @@ import {
 } from "../../dev-preview/native.ts";
 import { extractPreviewDisplayPath, isAllowedDevPreviewNavigation } from "../../dev-preview/policy.ts";
 import type { PlatformBusinessStore } from "../../store/platform-business.ts";
-import { useScreenInsets } from "../hooks/useScreenInsets.ts";
+import { screenEdges, useScreenInsets } from "../hooks/useScreenInsets.ts";
 import { useModalOrientation } from "../hooks/useScreenOrientation.ts";
 import { ChevronLeftIcon, ChevronRightIcon, CloseIcon, RefreshIcon } from "./icons.tsx";
 import { ActionButton, text } from "./Primitives.tsx";
@@ -181,7 +181,7 @@ export function DevPreviewModal({
           zIndex: 100,
           elevation: 100,
           backgroundColor: colors.bg,
-          paddingTop: insets.top,
+          ...screenEdges(insets),
         },
       ]}
     >

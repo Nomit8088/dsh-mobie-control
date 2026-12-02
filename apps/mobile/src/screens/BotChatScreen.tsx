@@ -78,8 +78,10 @@ import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
 import { ToastHost } from "../ui/components/ToastHost.tsx";
 import { KeyboardViewport } from "../ui/hooks/KeyboardViewport.tsx";
 import { useBotHomePrefs } from "../ui/hooks/useBotHomePrefs.ts";
-import { useScreenInsets } from "../ui/hooks/useScreenInsets.ts";
+import { MessageColumn } from "../ui/hooks/MessageColumn.tsx";
+import { screenEdges, useScreenInsets } from "../ui/hooks/useScreenInsets.ts";
 import { ManagedBotAppearanceSheet } from "./ManagedBotAppearanceSheet.tsx";
+import { AppConnectionsModal } from "./AppConnectionsScreen.tsx";
 import { PersonalBotSettings } from "./PersonalBotSettings.tsx";
 
 export interface BotChatScreenProps {
@@ -233,7 +235,7 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
   const canConnect = lifecycle === undefined || lifecycle === "ready";
 
   const [detailsOpen, setDetailsOpen] = useState(false);
-  const [managedAppearanceOpen, setManagedAppearanceOpen] = useState(false);
+  const [managedDetailsPage, setManagedDetailsPage] = useState<"menu" | "connections" | "appearance">("menu");
   const [deliverablesSheetOpen, setDeliverablesSheetOpen] = useState(false);
   const [draft, setDraft] = useState("");
   const draftRef = useRef("");
@@ -337,6 +339,9 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
   const isConnected = active?.connectionState === "connected";
   const offlineReadOnly = active?.offlineReadOnly === true;
   const revoked = active?.connectionState === "revoked";
+  useEffect(() => {
+    if (revoked) setManagedDetailsPage("menu");
+  }, [revoked]);
   const isReconnecting = active?.connectionState === "reconnecting";
   const hasUnknownTurn = active?.inFlightRequest?.outcome === "unknown";
   const isSending = active?.inFlightRequest?.outcome === "sending";
@@ -515,7 +520,7 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
 
   if (!botStore) {
     return (
-      <View style={[styles.screen, { backgroundColor: colors.bg, paddingTop: insets.top, justifyContent: "center", padding: metrics.space.xl }]}>
+      <View style={[styles.screen, { backgroundColor: colors.bg, justifyContent: "center", padding: metrics.space.xl, ...screenEdges(insets) }]}>
         <Hint>Bot 服务不可用</Hint>
         <ActionButton label="返回" onPress={back} style={{ alignSelf: "flex-start", marginTop: metrics.space.md }} />
       </View>
@@ -579,7 +584,7 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
     const retry = waitForStatus || lifecycle === "failed";
 
     return (
-      <View style={[styles.screen, { backgroundColor: colors.bg, paddingTop: insets.top }]}>
+      <View style={[styles.screen, { backgroundColor: colors.bg, ...screenEdges(insets) }]}>
         <View style={[styles.header, { backgroundColor: colors.bgHeader, borderBottomColor: colors.border }]}>
           <Pressable
             accessibilityRole="button"
@@ -713,7 +718,7 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
   );
 
   return (
-    <View style={[styles.screen, { backgroundColor: colors.bg, paddingTop: insets.top }]}>
+    <View style={[styles.screen, { backgroundColor: colors.bg, ...screenEdges(insets) }]}>
       <View style={[styles.header, { backgroundColor: colors.bgHeader, borderBottomColor: colors.border }]}>
         <Pressable
           accessibilityRole="button"
@@ -790,6 +795,7 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
       {edgeBanner}
 
       <KeyboardViewport>
+        <MessageColumn>
         <ScrollView
           ref={scrollRef}
           style={styles.transcript}
@@ -1079,6 +1085,7 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
             ) : undefined
           }
         />
+        </MessageColumn>
       </KeyboardViewport>
 
       {/* Attachment source sheet */}
@@ -1178,16 +1185,18 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
           }}
           onClose={() => setDetailsOpen(false)}
         />
-      ) : detailsOpen && managedAppearanceOpen && canEditManagedAppearance && prefsStore ? (
+      ) : detailsOpen && managedDetailsPage === "connections" && platformAccount && !revoked ? (
+        <AppConnectionsModal client={platformAccount} botName={title} onClose={() => setManagedDetailsPage("menu")} />
+      ) : detailsOpen && managedDetailsPage === "appearance" && canEditManagedAppearance && prefsStore ? (
         <ManagedBotAppearanceSheet
           key={currentBotKey}
           botKey={currentBotKey}
           name={title}
           appearance={appearance}
           prefsStore={prefsStore}
-          onBack={() => setManagedAppearanceOpen(false)}
+          onBack={() => setManagedDetailsPage("menu")}
           onClose={() => {
-            setManagedAppearanceOpen(false);
+            setManagedDetailsPage("menu");
             setDetailsOpen(false);
           }}
         />
@@ -1197,7 +1206,7 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
           title="Bot 详情"
           bottomInset={insets.bottom}
           onClose={() => {
-            setManagedAppearanceOpen(false);
+            setManagedDetailsPage("menu");
             setDetailsOpen(false);
           }}
         >
@@ -1226,7 +1235,10 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
             </Card>
 
             {canEditManagedAppearance ? (
-              <SheetRow title="更换形象" onPress={() => setManagedAppearanceOpen(true)} />
+              <SheetRow title="更换形象" onPress={() => setManagedDetailsPage("appearance")} />
+            ) : null}
+            {session && !revoked && (liveEntry || cachedEntry || active?.context) ? (
+              <SheetRow title="连接应用" onPress={() => setManagedDetailsPage("connections")} />
             ) : null}
 
             {workbenchToggle ? (

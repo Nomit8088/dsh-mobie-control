@@ -25,7 +25,8 @@ export function PlatformEntryPage({ title, children }: { title: string; children
           flexGrow: 1,
           alignItems: "center",
           justifyContent: "center",
-          paddingHorizontal: metrics.space.xxl,
+          paddingLeft: Math.max(metrics.space.xxl, insets.left + metrics.space.lg),
+          paddingRight: Math.max(metrics.space.xxl, insets.right + metrics.space.lg),
           paddingTop: insets.top + metrics.space.xl,
           paddingBottom: insets.bottom + metrics.space.xxl + metrics.space.lg,
         }}

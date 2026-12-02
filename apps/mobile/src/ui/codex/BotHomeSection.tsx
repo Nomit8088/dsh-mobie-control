@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { ActivityIndicator, Pressable, StyleSheet, Text, View } from "react-native";
+import { ActivityIndicator, Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } from "react-native";
 import { BOT_PERSONAL_DEFAULT_AVATAR, type AppBotDirectoryItem, type BotCapabilityPack, type BotPersonalItem } from "@dsh-mobile/protocol";
 import { botAppearancePreference, botPrefKey, DEFAULT_BOT_HOME_PREFS, type BotHomePrefsState, type BotHomePrefsStore } from "../../store/bot-home-prefs.ts";
 import { resolveBotAppearance, type BotAppearance } from "../../theme/bot-appearance.ts";
@@ -157,6 +157,8 @@ export interface BotHomeSectionProps {
   onOpenDrawer?: () => void;
   onRefresh?: () => void;
   onToast?: (message: string, tone?: "info" | "success" | "warn" | "error") => void;
+  /** Landscape moves pinned Bots into a leading column and scrolls the groups beside it. */
+  rail?: { width: number; refreshing: boolean; onRefresh: () => void; bottomInset: number };
 }
 
 /**
@@ -177,6 +179,7 @@ export function BotHomeSection({
   onOpenDrawer,
   onRefresh,
   onToast,
+  rail,
 }: BotHomeSectionProps) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
@@ -332,7 +335,7 @@ export function BotHomeSection({
     );
   };
 
-  return (
+  const list = (
     <View style={styles.wrap}>
       {/* Pending idempotent createIntent recovery bar */}
       {createIntent ? (
@@ -347,8 +350,8 @@ export function BotHomeSection({
         </View>
       ) : null}
 
-      {/* Top Pinned Big-Avatar Stage (Grok-style) */}
-      {pinnedRows.length > 0 ? (
+      {/* Top Pinned Big-Avatar Stage (Grok-style). Landscape uses the leading rail instead. */}
+      {!rail && pinnedRows.length > 0 ? (
         <View style={styles.pinnedStage}>
           {pinnedRows.map(row => (
             <Pressable
@@ -600,6 +603,42 @@ export function BotHomeSection({
           onClose={() => setSettingsState(null)}
         />
       ) : null}
+    </View>
+  );
+  if (!rail) return list;
+  return (
+    <View style={{ flex: 1, flexDirection: "row" }}>
+      <ScrollView style={{ width: rail.width, borderRightWidth: StyleSheet.hairlineWidth, borderRightColor: colors.hairline }}
+        contentContainerStyle={{ paddingTop: metrics.space.sm, paddingBottom: metrics.space.md, alignItems: "center", gap: metrics.space.md }}>
+        <Text style={text(fonts.tiny, { color: colors.textTertiary, weight: "600" })}>置顶</Text>
+        {pinnedRows.length === 0 ? <Hint style={{ textAlign: "center", paddingHorizontal: metrics.space.sm }}>长按 Bot 可置顶</Hint> : pinnedRows.map(row => (
+          <Pressable
+            key={row.key}
+            accessibilityRole="button"
+            accessibilityLabel={`置顶 Bot ${row.displayName}`}
+            accessibilityHint="点按打开对话，长按打开 Bot 操作菜单"
+            accessibilityActions={[{ name: "longpress", label: "打开 Bot 操作菜单" }]}
+            onAccessibilityAction={event => {
+              if (event.nativeEvent.actionName === "longpress") openMenuFor(row);
+            }}
+            onPress={() => onOpenBot(row.nodeId, row.botId)}
+            onLongPress={() => openMenuFor(row)}
+            delayLongPress={320}
+            style={({ pressed }) => [styles.pinnedTile, { backgroundColor: pressed ? colors.bgRow : "transparent", opacity: row.status === "offline" ? 0.8 : 1 }]}
+          >
+            <BotAvatar avatar={row.avatar} accessory={row.accessory} name={row.displayName} size={64} pinBadge
+              motion={row.key === livelyRowKey ? { idle: true } : undefined} />
+            <Text numberOfLines={1} style={text(fonts.small, { color: colors.text, weight: "600", textAlign: "center", maxWidth: 92 })}>
+              {row.displayName}
+            </Text>
+          </Pressable>
+        ))}
+      </ScrollView>
+      <ScrollView style={{ flex: 1 }} keyboardShouldPersistTaps="handled"
+        refreshControl={<RefreshControl refreshing={rail.refreshing} onRefresh={rail.onRefresh} colors={[colors.text]} tintColor={colors.text} />}
+        contentContainerStyle={{ paddingBottom: Math.max(rail.bottomInset, metrics.space.xl) }}>
+        {list}
+      </ScrollView>
     </View>
   );
 }

@@ -1,5 +1,5 @@
 import { CAP_WORKSPACE_LIST, type PendingItem, type QuestionItem } from "@dsh-mobile/protocol";
-import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { ActivityIndicator, AppState, FlatList, Keyboard, Pressable, RefreshControl, StyleSheet, Text, TextInput, View } from "react-native";
 import { visiblePlatformSessions, type PlatformBusinessSession, type PlatformBusinessStore } from "../../store/platform-business.ts";
 import { useAppStore } from "../../store/AppStoreProvider.tsx";
@@ -28,7 +28,7 @@ import {
 import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
 
 export function PlatformBusinessPanel({ business, visible, computerTitle, renderHeader, renderTopSection, renderCachedSessions, readPreferredWorkspace,
-  onWorkspaceChange, onNewSession, onToast }: {
+  onWorkspaceChange, onNewSession, onToast, searchBridge, onSearchAvailable }: {
   business: PlatformBusinessStore;
   visible: boolean;
   computerTitle?: string | undefined;
@@ -39,6 +39,9 @@ export function PlatformBusinessPanel({ business, visible, computerTitle, render
   onWorkspaceChange: (id: string | null) => void;
   onNewSession: (target: NewSessionDraftTarget) => void;
   onToast?: ((text: string, tone?: "info" | "success" | "warn" | "error") => void) | undefined;
+  /** Landscape home draws the search button outside this panel and calls the latest opener. */
+  searchBridge?: { current: (() => void) | undefined };
+  onSearchAvailable?: ((available: boolean) => void) | undefined;
 }) {
   const state = useSyncExternalStore(business.subscribe, business.getSnapshot);
   const clipboard = useAppStore(app => app.deps.pluginClipboard);
@@ -148,6 +151,19 @@ export function PlatformBusinessPanel({ business, visible, computerTitle, render
   }, [business, owner, visible]);
 
   const { caps } = state;
+  const searchAvailable = caps.includes("session/search");
+  const openSearch = useCallback(() => {
+    if (search) searchField.current?.focus();
+    else setSearch(true);
+  }, [search]);
+  useEffect(() => {
+    if (!searchBridge) return;
+    searchBridge.current = searchAvailable ? openSearch : undefined;
+    return () => {
+      if (searchBridge.current === openSearch) searchBridge.current = undefined;
+    };
+  }, [openSearch, searchAvailable, searchBridge]);
+  useEffect(() => { onSearchAvailable?.(searchAvailable); }, [onSearchAvailable, searchAvailable]);
   const canOpen = caps.includes("session/history") || caps.includes("session/subscribe");
   const canDraft = canOpen && caps.includes("session/list") && caps.includes("session/send");
   const canCreate = state.canCreate && (!caps.includes(CAP_WORKSPACE_LIST) || state.workspaces !== null);

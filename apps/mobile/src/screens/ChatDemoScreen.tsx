@@ -18,7 +18,7 @@ import { CodexSheet } from "../ui/codex/Sheet.tsx";
 import { ToolCallDetail } from "../ui/codex/ToolCallViews.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
 import { KeyboardViewport } from "../ui/hooks/KeyboardViewport.tsx";
-import { useScreenInsets } from "../ui/hooks/useScreenInsets.ts";
+import { screenEdges, useScreenInsets } from "../ui/hooks/useScreenInsets.ts";
 
 const REPLAY_DELAYS = { thinking: 1000, requesting: 1000, reporting: 550 };
 
@@ -91,7 +91,7 @@ function ChatDemoVisit({ onBack, onRestart }: { onBack: () => void; onRestart: (
   }
 
   const waiting = phase !== "idle";
-  return <View style={{ flex: 1, paddingTop: insets.top, backgroundColor: colors.bg }}>
+  return <View style={{ flex: 1, backgroundColor: colors.bg, ...screenEdges(insets) }}>
     <StatusBar style={resolvedScheme === "dark" ? "light" : "dark"} />
     <View style={{ paddingHorizontal: metrics.space.sm, paddingVertical: metrics.space.xs, flexDirection: "row", alignItems: "center",
       gap: metrics.space.sm, backgroundColor: colors.bgHeader, borderBottomWidth: 1, borderBottomColor: colors.border }}>

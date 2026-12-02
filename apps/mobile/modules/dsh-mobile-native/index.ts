@@ -327,6 +327,8 @@ export interface DshMobileNativeApi {
    */
   syncSplashTheme(mode: "light" | "dark" | "system"): Promise<void>;
   setScreenOrientation?(mode: "portrait" | "landscape" | "unspecified"): Promise<boolean>;
+  /** Density-independent pixels. Includes system bars and the display cutout. */
+  getSystemBarInsets?(): Promise<{ top?: number; bottom?: number; left?: number; right?: number }>;
 
   // ---- Tailnet dev-server WebView loopback proxy + screenshot capture -----------------
   devPreviewStart?(

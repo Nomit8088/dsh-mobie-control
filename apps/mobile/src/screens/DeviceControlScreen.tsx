@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { Children, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { AppState, BackHandler, Pressable, ScrollView, Text, View } from "react-native";
 import type { DeviceControlRequest, DeviceControlResource, DeviceControlSnapshot, DeviceGrantAction } from "../contracts/device-control.ts";
 import { useAppStore } from "../store/AppStoreProvider.tsx";
@@ -7,7 +7,8 @@ import { ChevronLeftIcon, ChevronRightIcon } from "../ui/codex/icons.tsx";
 import { ActionButton, text } from "../ui/codex/Primitives.tsx";
 import { useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
 import { ToastHost } from "../ui/components/ToastHost.tsx";
-import { useScreenInsets } from "../ui/hooks/useScreenInsets.ts";
+import { useLayoutFrame } from "../ui/hooks/useLayoutFrame.ts";
+import { screenEdges, useScreenInsets } from "../ui/hooks/useScreenInsets.ts";
 import { ControlBody, ControlList, ControlNote, ControlRow, ControlSearch, ControlSection, ControlToggle } from "./device-control-components.tsx";
 import { ACTION_LABELS, CAPABILITY_LABELS, CATEGORY_CAPABILITIES, CATEGORY_LABELS, actionSummary, activeRequest, approveRequest, categoryAuthorizationCount, categoryResources, changeGrantAction, grantDraft, pendingRequests, requestApprovalProblem, resourceAuthorization, selectionConfirmationKey, systemPermissionView, taskStateLabel, type ResourceCategory } from "./device-control-model.ts";
 
@@ -333,7 +334,7 @@ export function DeviceControlScreen() {
       <ActionButton label="选择控制来源" onPress={() => push({ kind: "sources" })} />
     </PageScroll>;
   }
-  return <View style={{ flex: 1, backgroundColor: colors.bg, paddingTop: insets.top }}>
+  return <View style={{ flex: 1, backgroundColor: colors.bg, ...screenEdges(insets) }}>
     <View style={{ flexDirection: "row", alignItems: "center", paddingHorizontal: 12, paddingVertical: 8, borderBottomWidth: 1, borderBottomColor: colors.hairline, gap: 8 }}>
       <Pressable accessibilityRole="button" accessibilityLabel={pages.length > 1 ? "返回上一级" : "返回设置"} onPress={back} style={{ minWidth: 44, minHeight: 44, alignItems: "center", justifyContent: "center" }}><ChevronLeftIcon size={20} color={colors.text} /></Pressable>
       <Text accessibilityRole="header" numberOfLines={2} style={text(fonts.header, { color: colors.text, weight: "600", flex: 1, lineHeight: Math.round(fonts.header * 1.4) })}>{title}</Text>
@@ -370,7 +371,14 @@ function PendingRequestsCard({ requests, sourceName, onOpen, onAll }: {
   </View>;
 }
 function PageScroll({ children }: { children: ReactNode }) {
-  return <ScrollView style={{ flex: 1 }} keyboardShouldPersistTaps="handled" contentContainerStyle={{ padding: 16, gap: 20, paddingBottom: 32 }}>{children}</ScrollView>;
+  const frame = useLayoutFrame();
+  const items = Children.toArray(children);
+  const body = frame.twoColumns && items.length > 1 ? (() => {
+    const mid = Math.ceil(items.length / 2);
+    const column = (columnChildren: ReactNode[]) => <View style={{ flex: 1, minWidth: 0, gap: 20 }}>{columnChildren}</View>;
+    return <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 16 }}>{column(items.slice(0, mid))}{column(items.slice(mid))}</View>;
+  })() : children;
+  return <ScrollView style={{ flex: 1 }} keyboardShouldPersistTaps="handled" contentContainerStyle={{ padding: 16, gap: 20, paddingBottom: 32 }}>{body}</ScrollView>;
 }
 function Footer({ children }: { children: ReactNode }) {
   const colors = useCodexColors();

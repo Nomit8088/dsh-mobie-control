@@ -1,0 +1,513 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#eef2f0">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'none'; form-action 'none'; base-uri 'none'">
+<title>Cetus · 横屏布局预览</title>
+<style>
+/* APP_PALETTE */
+* { box-sizing: border-box; }
+:root { color-scheme: light; font: 15px/1.5 "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; color: #1a2522; background: #eef2f0; }
+body { margin: 0; }
+button, input { font: inherit; color: inherit; }
+button { cursor: pointer; }
+:focus-visible { outline: 2px solid #4d83ae; outline-offset: 2px; }
+h1, h2, p, ul { margin: 0; }
+img { display: block; object-fit: contain; }
+[hidden] { display: none !important; }
+.shell { min-height: 100vh; background: radial-gradient(ellipse at 78% 30%, #dce7e4, transparent 52%), #eef2f0; }
+.mast { max-width: 1280px; margin: auto; min-height: 64px; padding: 0 28px; display: flex; align-items: center; justify-content: space-between; gap: 12px; border-bottom: 1px solid #d5dfd9; }
+.wordmark { display: flex; align-items: center; gap: 10px; font-size: 20px; font-weight: 700; letter-spacing: -.04em; }
+.wordmark img { width: 36px; height: 36px; padding: 3px; background: #fff; border: 1px solid #dce4e0; border-radius: 11px; }
+.mast-meta { color: #4e625a; font-size: .8rem; font-weight: 650; }
+.layout { max-width: 1280px; margin: auto; display: grid; grid-template-columns: minmax(280px, 380px) minmax(0, 1fr); gap: 28px; align-items: start; padding: 22px 28px 36px; }
+.controls h1 { font-size: clamp(1.7rem, 1.2rem + 1.4vw, 2.4rem); letter-spacing: -.04em; line-height: 1.15; }
+.intro { margin-top: 8px; color: #4e625a; max-width: 38ch; }
+.steps { list-style: none; padding: 0; margin-top: 16px; display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.stage-btn, .choice, .text-btn { border: 1px solid #d6dfda; background: #f8faf8; border-radius: 12px; }
+.stage-btn { min-height: 48px; padding: 7px 10px; text-align: start; color: #1e302a; }
+.stage-btn strong, .stage-btn small { display: block; }
+.stage-btn strong { font-size: .86rem; }
+.stage-btn small { color: #53675d; font-size: .7rem; }
+.stage-btn[aria-current="true"], .choice[aria-pressed="true"] { border-color: #527667; background: #dcebe3; }
+.deck { margin-top: 12px; border: 1px solid #d6dfda; background: #f8faf8; border-radius: 16px; padding: 12px 14px; }
+.deck h2 { font-size: .9rem; }
+.deck p, .points { color: #53675d; font-size: .8rem; }
+.deck p { margin-top: 4px; }
+.choices, .extra { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.choice, .text-btn { min-height: 36px; padding: 4px 10px; font-size: .8rem; font-weight: 650; color: #20332b; }
+.points { margin: 8px 0 0; padding-left: 1.1em; }
+.points li + li { margin-top: 4px; }
+.hold { margin-top: 8px; color: #3d6657; font-size: .78rem; }
+.stage-wrap { min-width: 0; }
+.stage { position: relative; width: 100%; overflow: hidden; }
+.caption { margin-top: 10px; text-align: center; color: #4e625a; font-size: .78rem; }
+.fine { margin-top: 6px; text-align: center; color: #6b7c74; font-size: .72rem; }
+
+.phone { position: absolute; top: 0; left: 0; width: var(--dw); height: var(--dh); display: grid; grid-template-rows: 22px minmax(0, 1fr) 8px; overflow: hidden; color: var(--text); background: var(--bg); border: 3px solid #25312e; border-radius: 22px; box-shadow: 0 22px 50px #253b3330; font-size: 13px; line-height: 1.4; transform-origin: top left; }
+.phone[data-scheme="dark"] { color-scheme: dark; }
+.status, .gesture { display: flex; align-items: center; }
+.status { justify-content: space-between; padding: 0 16px 0 28px; font-size: 11px; font-weight: 650; }
+.status i { font-style: normal; letter-spacing: .08em; }
+.camera { position: absolute; top: 7px; left: 10px; width: 8px; height: 8px; border-radius: 50%; background: #111; box-shadow: inset 0 0 0 1px #333; }
+.gesture { justify-content: center; }
+.gesture::before { content: ""; width: 96px; height: 3px; border-radius: 3px; background: var(--text); opacity: .45; }
+.screen { min-width: 0; min-height: 0; display: flex; flex-direction: column; position: relative; }
+.header { min-height: 48px; display: flex; align-items: center; gap: 2px; padding: 0 8px 0 6px; flex: none; }
+.header .side { flex: 1; display: flex; align-items: center; min-width: 0; }
+.header .side.end { justify-content: flex-end; }
+.lockup { display: flex; align-items: center; gap: 6px; min-height: 44px; padding: 0 8px; border-radius: 12px; border: 0; background: transparent; }
+.lockup img { width: 28px; height: 28px; }
+.mode-badge { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; font-weight: 800; letter-spacing: .08em; }
+.mode-badge b { width: 16px; height: 16px; border-radius: 5px; display: grid; place-items: center; font-size: 9px; }
+.mode-badge.dsh b { background: color-mix(in srgb, var(--online) 18%, transparent); color: var(--online); }
+.mode-badge.bots b { background: color-mix(in srgb, #4749c1 16%, transparent); color: #4749c1; }
+.phone[data-scheme="dark"] .mode-badge.bots b { color: #8c8eff; background: rgba(140, 142, 255, .16); }
+.swap { color: var(--textTertiary); font-size: 12px; }
+.icon { width: 44px; height: 44px; border: 0; border-radius: 22px; background: transparent; display: inline-flex; align-items: center; justify-content: center; color: var(--text); flex: none; }
+.icon.sm { width: 36px; height: 36px; }
+.icon:hover, .lockup:hover, .chip:hover, .card:hover, .row:hover, .picker:hover { background: var(--bgRow); }
+.split { flex: 1; min-height: 0; display: grid; grid-template-columns: var(--rail) minmax(0, 1fr); }
+.rail, .pane, .messages, .manage { min-width: 0; min-height: 0; overflow: auto; }
+.rail { border-right: 1px solid var(--hairline); padding: 4px 8px 8px; }
+.rail h3, .group-label { margin: 6px 8px 4px; color: var(--textTertiary); font-size: 11px; font-weight: 650; }
+.chip, .row, .picker, .card, .pending, .bot-row, .choice-app { border: 0; background: transparent; color: inherit; text-align: start; }
+.chip { width: 100%; min-height: 44px; border-radius: 12px; display: flex; align-items: center; gap: 8px; padding: 0 8px; }
+.chip[aria-pressed="true"] { background: var(--bgPill); box-shadow: inset 0 0 0 1px var(--borderStrong); font-weight: 650; }
+.dot { width: 6px; height: 6px; border-radius: 50%; background: var(--textTertiary); flex: none; }
+.dot.on { background: var(--online); }
+.dot.warn { background: var(--warn); }
+.sub { color: var(--textSecondary); font-size: 11px; font-weight: 450; }
+.pane { display: flex; flex-direction: column; }
+.picker { margin: 8px 12px 2px; min-height: 48px; border-radius: 14px; background: var(--bgSection); display: flex; align-items: center; gap: 8px; padding: 6px 10px; }
+.picker strong { display: block; font-weight: 600; }
+.picker .grow, .card-title strong, .bot-copy, .hero-copy { flex: 1; min-width: 0; }
+.heading { min-height: 40px; display: flex; align-items: center; gap: 4px; padding: 0 8px 0 16px; }
+.heading strong { font-size: 14px; }
+.spacer { flex: 1; }
+.new { min-height: 36px; padding: 0 8px; border: 0; background: transparent; font-weight: 650; }
+.list { padding: 0 12px 12px; display: grid; gap: 8px; align-content: start; }
+.pending { min-height: 44px; border-radius: 14px; background: var(--bgElevated); box-shadow: inset 0 0 0 1px var(--borderStrong); display: flex; align-items: center; justify-content: space-between; padding: 0 12px; color: var(--warn); font-weight: 650; }
+.card { width: 100%; min-height: 64px; border-radius: 16px; background: var(--bgElevated); box-shadow: inset 0 0 0 1px var(--border); display: flex; align-items: center; gap: 10px; padding: 8px 4px 8px 10px; }
+.lead { width: 28px; height: 28px; border-radius: 8px; background: var(--bgPill); flex: none; box-shadow: inset 0 0 0 1.5px var(--borderStrong); }
+.lead.run { box-shadow: inset 0 0 0 1.5px var(--textSecondary); background: transparent; }
+.card-title, .meta, .bot-top, .title-block { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.card-title strong, .bot-top strong, .title-block strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.card-body, .bot-copy { display: grid; gap: 4px; }
+.meta { justify-content: space-between; color: var(--textTertiary); font-size: 11px; }
+.meta em { font-style: normal; }
+.pill { border-radius: 8px; background: var(--bgPill); padding: 1px 6px; font-style: normal; font-weight: 650; }
+.pill.run { color: var(--textSecondary); }
+.time { display: inline-flex; align-items: center; gap: 3px; flex: none; }
+
+.chat-head { background: var(--bgHeader); border-bottom: 1px solid var(--hairline); }
+.title-block { flex-direction: column; align-items: flex-start; gap: 0; }
+.chat-head .title-block { flex: 1; min-width: 0; }
+.chat-head .spacer { display: none; }
+.title-block strong { font-size: 14px; max-width: 100%; }
+.title-block span, .chat-status { color: var(--textSecondary); font-size: 11px; display: flex; gap: 6px; align-items: center; }
+.avatar { width: 28px; height: 28px; border-radius: 50%; flex: none; display: grid; place-items: center; font-size: 11px; font-weight: 700; background: var(--bgPill); box-shadow: 0 0 0 2px var(--online); }
+.avatar img { width: 22px; height: 22px; }
+.chat-body { flex: 1; min-height: 0; display: grid; }
+.chat-body.with-list { grid-template-columns: var(--list) minmax(0, 1fr); }
+.chat-body.with-info { grid-template-columns: minmax(0, 1fr) 300px; }
+.chat-body.with-list.with-info { grid-template-columns: var(--list) minmax(0, 1fr) 300px; }
+.chat-body > * { min-width: 0; min-height: 0; }
+.session-col { border-right: 1px solid var(--hairline); overflow: auto; padding: 8px; display: grid; gap: 6px; align-content: start; }
+.session-col button { min-height: 44px; border: 0; border-radius: 12px; background: transparent; text-align: start; padding: 6px 8px; }
+.session-col button[aria-current="true"] { background: var(--bgRow); }
+.session-col small { display: block; color: var(--textTertiary); }
+.thread-wrap { min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+.thread { width: min(640px, 100%); margin: 0 auto; flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.messages { flex: 1; padding: 10px 16px 8px; display: grid; align-content: end; gap: 10px; }
+.day { display: flex; align-items: center; gap: 8px; color: var(--textTertiary); font-size: 11px; }
+.day::before, .day::after { content: ""; flex: 1; height: 1px; background: var(--hairline); }
+.bubble { justify-self: end; max-width: 86%; background: var(--bgRow); border-radius: 16px; padding: 8px 12px; }
+.bubble time, .assist time { display: block; margin-top: 3px; color: var(--textTertiary); font-size: 10px; text-align: end; }
+.assist { display: grid; grid-template-columns: 22px minmax(0, 1fr); gap: 8px; }
+.assist img { width: 22px; height: 22px; }
+.tool { justify-self: start; border: 1px solid var(--border); background: var(--bgPillIdle); border-radius: 12px; min-height: 36px; display: flex; align-items: center; gap: 6px; padding: 0 10px; color: var(--textSecondary); font-size: 12px; }
+.strip { margin: 8px 0 0; min-height: 36px; border-radius: 12px; background: var(--bgSection); display: flex; align-items: center; justify-content: space-between; padding: 0 10px; font-size: 12px; border: 0; color: inherit; width: 100%; }
+.composer { padding: 4px 0 6px; }
+.capsule { min-height: 52px; border-radius: 22px; border: 1px solid var(--capsuleBorder); background: var(--capsule); display: flex; align-items: center; padding: 4px; }
+.capsule .draft { flex: 1; min-width: 0; padding: 0 6px; color: var(--textSecondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.model { flex: 1; min-width: 0; text-align: start; border: 0; background: transparent; font-weight: 650; font-size: 12px; padding: 0 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.send { width: 36px; height: 36px; border-radius: 18px; border: 0; background: var(--accent); color: var(--accentInk); font-weight: 750; }
+.inspector { border-left: 1px solid var(--hairline); background: var(--bgSheet); overflow: auto; }
+.inspector header, .panel header, .drawer header { min-height: 48px; display: flex; align-items: center; gap: 6px; padding: 0 8px 0 14px; border-bottom: 1px solid var(--hairline); position: sticky; top: 0; background: inherit; }
+.inspector header strong, .panel header strong, .drawer header strong { flex: 1; }
+.inspector .block { margin: 10px 12px; padding: 10px; border-radius: 14px; background: var(--bgSection); display: grid; gap: 6px; }
+.inspector .block div { display: flex; justify-content: space-between; gap: 8px; font-size: 12px; }
+.inspector dt { color: var(--textSecondary); }
+meter { width: 72px; height: 8px; }
+.ops { display: flex; flex-wrap: wrap; gap: 6px; }
+.ops button, .primary, .ghost { min-height: 36px; border-radius: 10px; padding: 0 10px; font-size: 12px; font-weight: 650; }
+.ops button, .ghost { border: 1px solid var(--border); background: var(--bgElevated); color: inherit; }
+.primary { border: 0; background: var(--accent); color: var(--accentInk); }
+
+.overlay { position: absolute; inset: 22px 0 8px; background: var(--overlay); display: flex; z-index: 2; }
+.overlay.right { justify-content: flex-end; }
+.drawer, .panel { height: 100%; background: var(--bgSheet); overflow: auto; }
+.drawer { width: min(280px, 78%); border-radius: 0 20px 20px 0; }
+.panel { width: min(320px, 84%); border-radius: 20px 0 0 20px; }
+.account { margin: 10px 12px; border-radius: 14px; background: var(--bgRow); box-shadow: inset 0 0 0 1px var(--border); }
+.account .row { border-radius: 14px; }
+.row { width: 100%; min-height: 48px; display: flex; align-items: center; gap: 8px; padding: 0 12px; }
+.row small { display: block; }
+.danger { color: var(--danger); }
+
+.pinned { display: grid; justify-items: center; gap: 8px; padding: 8px 4px; }
+.face { width: 64px; height: 64px; border-radius: 50%; display: grid; place-items: center; background: transparent; }
+.face img { width: 58px; height: 58px; }
+.face span { width: 52px; height: 52px; border-radius: 50%; display: grid; place-items: center; font-weight: 750; color: #1a1a1a; }
+.pin-name { font-size: 12px; font-weight: 650; max-width: 88px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bot-row { width: 100%; min-height: 60px; display: flex; align-items: center; gap: 10px; padding: 6px 16px; }
+.bot-top { width: 100%; }
+.quota { margin-left: auto; color: var(--textTertiary); font-size: 11px; }
+.group-h { min-height: 40px; display: flex; align-items: center; gap: 6px; padding: 0 16px; color: var(--textSecondary); font-size: 13px; }
+
+.cols { flex: 1; min-height: 0; overflow: auto; display: grid; grid-template-columns: 1fr 1fr; gap: 12px; padding: 12px 16px 16px; align-content: start; }
+.group { display: grid; gap: 6px; align-content: start; }
+.group .card-list { background: var(--bgElevated); border-radius: 16px; box-shadow: inset 0 0 0 1px var(--border); overflow: hidden; }
+.group .row + .row { box-shadow: inset 0 1px 0 var(--hairline); }
+.seg { display: grid; grid-auto-flow: column; gap: 0; background: var(--bgRow); border-radius: 10px; padding: 2px; }
+.seg b { min-height: 28px; display: grid; place-items: center; border-radius: 8px; background: transparent; font-weight: 650; font-size: 11px; padding: 0 6px; }
+.seg b.on { background: var(--bg); }
+
+.create { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(180px, 38%) minmax(0, 1fr); }
+.hero { display: grid; place-items: center; align-content: center; gap: 8px; padding: 12px; }
+.hero .face { width: 148px; height: 148px; }
+.hero .face img { width: 132px; height: 132px; }
+.hero .face span { width: 120px; height: 120px; font-size: 28px; }
+.form { min-width: 0; min-height: 0; display: flex; flex-direction: column; border-left: 1px solid var(--hairline); }
+.form .scroll { flex: 1; overflow: auto; padding: 12px 16px; display: grid; gap: 12px; align-content: start; }
+.field { display: grid; gap: 6px; font-size: 12px; font-weight: 650; }
+.capsule-input { min-height: 44px; border-radius: 22px; border: 1px solid var(--capsuleBorder); background: var(--capsule); display: flex; align-items: center; padding: 0 14px; font-weight: 500; }
+.tracks { display: flex; gap: 8px; overflow: auto; padding-bottom: 2px; }
+.tracks button { width: auto; min-width: 44px; flex: none; border: 0; background: transparent; display: grid; justify-items: center; gap: 3px; color: var(--textSecondary); font-size: 10px; padding: 0 2px; }
+.tracks button[aria-pressed="true"] { color: var(--text); font-weight: 750; }
+.tracks .swatch { width: 40px; height: 40px; border-radius: 20px; display: grid; place-items: center; font-size: 13px; font-weight: 750; color: #1b1b1b; }
+.tracks button[aria-pressed="true"] .swatch { box-shadow: 0 0 0 2px var(--text); }
+.tracks small { white-space: nowrap; }
+.form-bar { flex: none; padding: 8px 16px 12px; }
+.form-bar .primary { width: 100%; min-height: 44px; border-radius: 14px; }
+
+.login { flex: 1; display: grid; place-items: center; padding: 16px 28px; }
+.login-card { width: min(420px, 100%); display: grid; gap: 14px; }
+.brand-row { display: flex; align-items: center; gap: 10px; font-weight: 650; }
+.brand-row img { width: 36px; height: 36px; padding: 4px; border-radius: 12px; border: 1px solid var(--border); background: var(--bgElevated); }
+.login-card h2 { font-size: 26px; letter-spacing: -.03em; }
+.login-card label { display: grid; gap: 6px; font-size: 13px; font-weight: 650; }
+.fake-input { min-height: 48px; border-radius: 14px; border: 1px solid var(--border); background: var(--bgElevated); display: flex; align-items: center; padding: 0 14px; font-weight: 450; color: var(--textSecondary); }
+.login-links { display: flex; justify-content: space-between; color: var(--textSecondary); font-size: 12px; }
+
+.stretch .hrail { display: flex; gap: 8px; overflow: hidden; padding: 6px 12px; border-bottom: 1px solid var(--hairline); }
+.stretch .hrail .chip { width: auto; border-radius: 22px; box-shadow: inset 0 0 0 1px var(--border); background: var(--bgPillIdle); }
+.stretch .list { padding-top: 8px; }
+.stretch-note, .kbd-note { margin: 0 12px 8px; color: var(--warn); font-size: 11px; font-weight: 650; }
+.long { max-width: none; justify-self: stretch; }
+.long .bubble { max-width: 85%; }
+.kbd { flex: none; background: var(--bgElevated); border-top: 1px solid var(--border); padding: 4px 8px 6px; display: grid; gap: 3px; }
+.kbd div { display: flex; gap: 4px; }
+.kbd b { flex: 1; min-height: 22px; border-radius: 6px; background: var(--bgPill); display: grid; place-items: center; font-size: 11px; font-weight: 550; color: var(--textSecondary); }
+.kbd .cand { min-height: 24px; }
+.kbd .cand b { background: transparent; color: var(--text); font-weight: 650; }
+
+.phone[data-annotate="1"] [data-label] { position: relative; outline: 1px dashed color-mix(in srgb, var(--warn) 80%, var(--borderStrong)); outline-offset: -2px; }
+.phone[data-annotate="1"] [data-label]::before { content: attr(data-label); position: absolute; z-index: 3; top: 4px; left: 6px; font-size: 10px; line-height: 1.3; color: var(--warn); background: color-mix(in srgb, var(--bg) 88%, transparent); border-radius: 4px; padding: 0 4px; pointer-events: none; }
+.rail, .pane, .thread-wrap, .inspector, .session-col, .create, .cols, .login, .stretch { position: relative; }
+
+@media (max-width: 980px) {
+  .layout { grid-template-columns: 1fr; padding: 16px; }
+  .stage { justify-content: start; }
+}
+</style>
+</head>
+<body>
+<img id="brand" src="APP_BRAND" alt="" hidden>
+<div class="shell">
+  <header class="mast">
+    <div class="wordmark"><img src="APP_BRAND" width="36" height="36" alt="">Cetus</div>
+    <div class="mast-meta">横屏布局预览 · 待审核 · 未改 App</div>
+  </header>
+  <main class="layout">
+    <section class="controls">
+      <h1>横屏怎么排</h1>
+      <p class="intro">沿用现在的顶栏、卡片、输入框和面板。横屏只把「原来占高度的横条」挪到旁边，避免单栏被拉宽。</p>
+      <ul class="steps" id="steps"></ul>
+      <section class="deck">
+        <h2>查看</h2>
+        <div class="choices">
+          <button class="choice" type="button" data-size="phone">手机 900×412</button>
+          <button class="choice" type="button" data-size="wide">宽屏 1280×640</button>
+          <button class="choice" type="button" id="theme">深色</button>
+          <button class="choice" type="button" id="annotate">显示标注</button>
+        </div>
+        <div class="extra" id="extra"></div>
+      </section>
+      <section class="deck">
+        <h2 id="point-title">这一屏在确认什么</h2>
+        <ul class="points" id="points"></ul>
+        <p class="hold" id="hold"></p>
+      </section>
+    </section>
+    <div class="stage-wrap">
+      <div class="stage" id="stage"><div class="phone" id="phone" data-scheme="light"></div></div>
+      <p class="caption" id="caption"></p>
+      <p class="fine">预览里的立绘色块只代替角色图，用来看位置。点会话、菜单、电脑和顶栏切换，可以直接走一遍。</p>
+    </div>
+  </main>
+</div>
+<script>
+const brand = document.querySelector("#brand").src;
+const ico = (paths, size = 18) => `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths}</svg>`;
+const icons = {
+  menu: ico('<path d="M4 7h16M4 12h16M4 17h16"/>'),
+  search: ico('<circle cx="11" cy="11" r="6"/><path d="M16 16l4 4"/>'),
+  inbox: ico('<path d="M4 13l2-7h12l2 7"/><path d="M4 13h4l1 2h6l1-2h4v6H4z"/>'),
+  back: ico('<path d="M15 5l-7 7 7 7"/>'),
+  close: ico('<path d="M6 6l12 12M18 6L6 18"/>'),
+  more: ico('<circle cx="6" cy="12" r="1" fill="currentColor"/><circle cx="12" cy="12" r="1" fill="currentColor"/><circle cx="18" cy="12" r="1" fill="currentColor"/>', 16),
+  plus: ico('<path d="M12 5v14M5 12h14"/>'),
+  refresh: ico('<path d="M20 12a8 8 0 1 1-2.2-5.5"/><path d="M20 4v5h-5"/>', 16),
+  clock: ico('<circle cx="12" cy="12" r="8"/><path d="M12 8v5l3 2"/>', 16),
+  archive: ico('<path d="M4 8h16v11H4z"/><path d="M3 5h18v3H3zM10 12h4"/>', 16),
+  chev: ico('<path d="M9 6l6 6-6 6"/>', 14),
+  mic: ico('<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M6 11a6 6 0 0 0 12 0M12 17v4"/>', 16),
+  folder: ico('<path d="M3 7h6l2 2h10v9H3z"/>', 16),
+};
+const presets = [
+  { id: "whale", label: "鲸鱼娘", mark: "鲸", color: "#d7eef5" },
+  { id: "gpt", label: "白龙", mark: "龙", color: "#b7f3e8" },
+  { id: "claude", label: "铜橙", mark: "橙", color: "#ffd0a8" },
+  { id: "qwen", label: "蓝扇", mark: "扇", color: "#c5dcff" },
+  { id: "glm", label: "狐娘", mark: "狐", color: "#d5dde8" },
+  { id: "kimi", label: "月白", mark: "月", color: "#e4dcff" },
+];
+const accessories = ["无配件", "短围巾", "黑框眼镜", "黑白领结", "迷你礼帽", "星星发夹", "小斗篷"];
+const sessions = [
+  { title: "应用后台重连与审批提问推送", ws: "dsh-mobie-control", time: "56 分钟前", kind: "run", badge: "运行中" },
+  { title: "构建 APK 并推送到网关", ws: "dsh-mobie-control", time: "12:58", kind: "pin", badge: "置顶" },
+  { title: "排查手机连接 bridge 慢的问题", ws: "dsh-mobie-control", time: "昨天 20:59", kind: "idle", badge: "" },
+  { title: "讨论应用桥接后台连接优化", ws: "dsh-mobie-control", time: "昨天 19:33", kind: "idle", badge: "" },
+];
+const computers = [
+  { id: "mac", title: "mac mini", note: "独享 · 在线", dot: "on" },
+  { id: "daisy", title: "DAISY", note: "共享 · 空闲", dot: "" },
+  { id: "studio", title: "studio", note: "离线", dot: "warn" },
+];
+const scenes = [
+  { id: "workbench", label: "工作台", hint: "电脑改到左栏", points: ["横向电脑栏改成左栏列表，把高度还给会话。", "工作区选择器、会话卡片、新建，都留在右栏，样式不变。", "会话卡片保持单列，不拆成两列。", "抽屉仍从左边盖上来，不把本机助手和设置做成常驻栏。", "「选择电脑」仍由 ⋯ 打开，只是从底部面板改成右侧面板。"] },
+  { id: "bots", label: "Bots", hint: "置顶改到左栏", points: ["置顶大图标竖排到左栏，对话行占满右侧。", "分组、配额和创建按钮的位置不变，创建仍在顶栏右侧。", "宽屏只是把左栏加宽，不另起一套布局。"] },
+  { id: "chat", label: "会话", hint: "消息列限宽", points: ["顶栏仍然通栏，返回和详情贴着两边。", "计划和活动收成一条，点开进右侧详情，不再堆在消息上面。", "消息和输入框同宽，最宽 640，在剩余区域居中。", "详情宽 300，替代原来的底部详情。", "只有宽屏才在左侧留下会话列表；手机横屏仍整页进入会话。"] },
+  { id: "keys", label: "键盘", hint: "给输入留高度", points: ["键盘弹出时收起计划条。", "系统键盘全宽，输入框仍和消息列对齐。", "宽屏保留左侧会话列表，手机没有这列可留。"] },
+  { id: "settings", label: "设置", hint: "管理页双列", points: ["通用和应用并排，行本身不改。", "账号、电脑、设备控制用同一套双列，不再各做一版。", "窄到放不下两列时退回现在的单列。这版预览的两个宽度都放得下。"] },
+  { id: "create", label: "创建 Bot", hint: "形象在左", points: ["大形象在左，名称和两组纯图标选择在右。", "选项仍然不铺底色。", "主按钮钉在右栏底部，避免被横屏高度截掉。"] },
+  { id: "login", label: "登录", hint: "维持居中", points: ["登录已经限制 420 宽并居中，横屏不改成左右分栏。", "只补左右安全区。键盘弹出时改为顶对齐，这里用留白表示这块空间还在。"] },
+  { id: "compare", label: "拉宽对照", hint: "不重排会怎样", points: ["这是系统允许旋转、但界面仍按竖屏单栏拉宽的样子。", "电脑芯片和会话卡片跟着屏宽走，消息行会变得很长。", "用来对照，不是提案。"] },
+];
+const state = { theme: "light", size: "phone", scene: "workbench", annotate: false, computer: "mac", inspector: false, drawer: false, sheet: false, preset: "whale", accessory: "无配件", compare: "home" };
+
+const iconBtn = (name, label, act = "", extra = "") => `<button class="icon" type="button" aria-label="${label}" ${act ? `data-act="${act}"` : ""} ${extra}>${icons[name]}</button>`;
+const face = (preset, big = false) => {
+  if (preset.id === "whale") return `<span class="face"><img src="${brand}" alt=""></span>`;
+  return `<span class="face"><span style="background:${preset.color}">${preset.mark}</span></span>`;
+};
+const sessionCard = (item, go = true) => `<button class="card" type="button" ${go ? 'data-go="chat"' : ""}>
+  <i class="lead ${item.kind}"></i>
+  <span class="card-body"><span class="card-title">${item.kind === "run" ? '<i class="dot on"></i>' : ""}<strong>${item.title}</strong></span>
+  <span class="meta"><span>${item.badge ? `<em class="pill ${item.kind}">${item.badge}</em>` : ""}<em>${item.ws}</em></span><span class="time">${icons.clock} ${item.time}</span></span></span>
+  <span class="icon sm" aria-hidden="true">${icons.more}</span></button>`;
+const header = (mode) => `<header class="header">
+  <div class="side">${iconBtn("menu", "打开菜单", "drawer")}</div>
+  <button class="lockup" type="button" data-act="mode" aria-label="${mode === "bots" ? "当前为 Bots，切换到工作台" : "当前为工作台，切换到 Bots"}">
+    <img src="${brand}" alt=""><span class="mode-badge ${mode}"><b>${mode === "bots" ? "✦" : "❯"}</b>${mode === "bots" ? "BOTS" : "DSH"}</span><span class="swap">↕</span>
+  </button>
+  <div class="side end">${mode === "bots"
+    ? `<button class="icon" type="button" aria-label="创建个人 Bot" data-go="create" style="border:1px solid var(--border);background:var(--bgElevated)">${icons.plus}</button>`
+    : `${iconBtn("inbox", "全局待处理收件箱")}${iconBtn("search", "搜索会话")}`}</div>
+</header>`;
+const computersRail = () => `<aside class="rail" data-label="左栏 ${state.size === "wide" ? "240" : "200"}">
+  <h3>电脑</h3>
+  ${computers.map(item => `<button class="chip" type="button" data-act="computer" data-id="${item.id}" aria-pressed="${state.computer === item.id}">
+    <i class="dot ${item.dot}"></i><span class="grow"><strong>${item.title}</strong><br><span class="sub">${item.note}</span></span></button>`).join("")}
+  <button class="chip" type="button" data-act="sheet">${icons.more}<span>电脑与任务</span></button>
+</aside>`;
+const workbench = () => {
+  const current = computers.find(item => item.id === state.computer) ?? computers[0];
+  const offline = state.computer === "studio";
+  const body = offline
+    ? `<div class="list"><p class="sub">studio 离线，没有可显示的会话。</p></div>`
+    : `<div class="heading"><strong>会话 · ${state.computer === "mac" ? "7" : "4"}</strong><span class="spacer"></span>
+      ${iconBtn("archive", "筛选会话")}${iconBtn("clock", "定时计划")}${iconBtn("refresh", "刷新会话")}<button class="new" type="button">新建</button></div>
+    <div class="list">${state.computer === "mac" ? '<button class="pending" type="button">待审批 · 发布前检查<span class="sub">查看</span></button>' : `<p class="stretch-note">${current.title} 未在前台连接，下面是本机缓存。</p>`}${sessions.map(item => sessionCard(item)).join("")}</div>`;
+  return `<div class="screen">${header("dsh")}<div class="split">${computersRail()}
+  <section class="pane" data-label="会话单列">
+    <button class="picker" type="button">${icons.folder}<span class="grow"><strong>dsh-mobie-control</strong><span class="sub">2 个工作区</span></span>${icons.chev}</button>
+    ${body}
+  </section></div></div>`;
+};
+const bots = () => `<div class="screen">${header("bots")}<div class="split">
+  <aside class="rail" data-label="置顶竖排"><h3>置顶</h3><div class="pinned">${face(presets[0])}<span class="pin-name">Cetus</span></div><div class="pinned">${face(presets[5])}<span class="pin-name">月白</span></div></aside>
+  <section class="pane" data-label="对话行">
+    <div class="group-h"><span>我的个人 Bot</span><span>1</span><span class="quota">1/3</span></div>
+    <button class="bot-row" type="button"><span class="face" style="width:40px;height:40px"><span style="width:36px;height:36px;background:${presets[2].color}">${presets[2].mark}</span></span><span class="bot-copy"><span class="bot-top"><strong>铜橙少女</strong><em class="pill">准备中</em></span><span class="sub">个人 Bot · 等待就绪</span></span></button>
+    <div class="group-h"><span>已授权 Bot</span><span>2</span></div>
+    <button class="bot-row" type="button"><span class="face" style="width:40px;height:40px">${presets[0].id === "whale" ? `<img src="${brand}" alt="" style="width:36px;height:36px">` : ""}</span><span class="bot-copy"><span class="bot-top"><strong>Cetus</strong><i class="dot on"></i></span><span class="sub">mac mini · 在线</span></span></button>
+    <button class="bot-row" type="button"><span class="face" style="width:40px;height:40px"><span style="width:36px;height:36px;background:${presets[3].color}">${presets[3].mark}</span></span><span class="bot-copy"><span class="bot-top"><strong>蓝扇</strong></span><span class="sub">studio · 最近昨天</span></span></button>
+  </section></div></div>`;
+const thread = (keys) => `<div class="thread-wrap" data-label="消息与输入 ≤ 640">
+  <div class="thread">${keys ? "" : `<button class="strip" type="button" data-act="inspector">计划 3/5 · 子代理 1<span class="sub">详情</span></button>`}
+    <div class="messages"><div class="day">今天</div>
+      <div class="bubble">把首页和会话转成横屏时，不要只是拉宽。<time>21:18</time></div>
+      <div class="assist"><img src="${brand}" alt=""><div><div>电脑栏改到左侧，会话卡片仍是单列。消息正文限制在 640 以内。</div><time>21:18</time></div></div>
+      <div class="tool">${icons.chev} 查看了会话列表布局</div></div>
+    <div class="composer"><div class="capsule">${iconBtn("plus", "添加附件")}<button class="model" type="button">deepseek-v4 · 高</button>${iconBtn("mic", "语音")}<button class="send" type="button" aria-label="发送">↑</button></div></div>
+  </div></div>`;
+const sessionCol = () => `<aside class="session-col" data-label="宽屏才有">${sessions.map((item, index) => `<button type="button" aria-current="${index === 0}"><strong>${item.title}</strong><small>${item.time}</small></button>`).join("")}</aside>`;
+const inspector = () => `<aside class="inspector" data-label="详情 300"><header><strong>会话详情</strong>${iconBtn("close", "关闭详情", "inspector")}</header>
+  <div class="block"><div><span>工作区</span><b>dsh-mobie-control</b></div><div><span>连接</span><b>在线</b></div><div><span>交付</span><b>2 个文件</b></div>
+    <div class="ops"><button type="button">归档</button><button type="button">分叉</button><button type="button">复制 ID</button></div></div>
+  <div class="block"><strong>计划</strong><div><span>待办</span><b>3/5</b></div><div><span>子代理</span><b>1 个运行中</b></div></div>
+  <div class="block"><strong>上下文</strong><div><span>占用</span><meter min="0" max="100" value="42"></meter></div><div><span class="sub">42%</span><span class="sub">128k</span></div></div>
+</aside>`;
+const chatHead = () => `<header class="header chat-head">${iconBtn("back", "返回", "", 'data-go="workbench"')}<span class="avatar"><img src="${brand}" alt=""></span>
+  <span class="title-block"><strong>应用后台重连与审批提问推送</strong><span class="chat-status"><i class="dot on"></i>mac mini · dsh-mobie-control</span></span>
+  <span class="spacer"></span>${iconBtn("more", "会话详情", "inspector")}</header>`;
+const chat = (keys = false) => {
+  const wide = state.size === "wide";
+  const info = state.inspector && !keys;
+  const cls = `${wide ? "with-list" : ""} ${info ? "with-info" : ""}`;
+  return `<div class="screen">${chatHead()}<div class="chat-body ${cls}">${wide ? sessionCol() : ""}${thread(keys)}${info ? inspector() : ""}</div>${keys ? keyboard() : ""}</div>`;
+};
+const keyboard = () => `<div class="kbd" aria-hidden="true"><div class="cand"><b>横屏</b><b>模式</b><b>布局</b><b>会话</b></div>
+  <div><b>q</b><b>w</b><b>e</b><b>r</b><b>t</b><b>y</b><b>u</b><b>i</b><b>o</b><b>p</b></div>
+  <div><b>a</b><b>s</b><b>d</b><b>f</b><b>g</b><b>h</b><b>j</b><b>k</b><b>l</b></div>
+  <div><b>符</b><b>z</b><b>x</b><b>c</b><b>空格</b><b>。</b><b>发送</b></div></div>`;
+const settings = () => `<div class="screen"><header class="header chat-head">${iconBtn("back", "返回", "", 'data-go="workbench"')}<strong class="title-block">设置</strong></header>
+  <div class="cols" data-label="双列，行不变">
+    <section class="group"><h3 class="group-label">通用</h3><div class="card-list">
+      <div class="row"><span class="grow">通知与后台<small class="sub">权限、通道、推送</small></span>${icons.chev}</div>
+      <div class="row"><span class="grow">手机能力与授权<small class="sub">按资源查看</small></span>${icons.chev}</div>
+      <div class="row"><span class="grow">外观与显示<small class="sub">跟随系统</small></span><span class="seg"><b>浅色</b><b>深色</b><b class="on">系统</b></span></div>
+    </div></section>
+    <section class="group"><h3 class="group-label">应用</h3><div class="card-list">
+      <div class="row"><span class="grow">关于与更新<small class="sub">当前安装包</small></span>${icons.chev}</div>
+      <div class="row"><span class="grow">会话页面<small class="sub">计划、队列、记录转轮</small></span>${icons.chev}</div>
+      <div class="row"><span class="grow">会话助手标识<small class="sub">Cetus 鲸鱼娘</small></span>${icons.chev}</div>
+    </div></section>
+  </div></div>`;
+const create = () => {
+  const current = presets.find(item => item.id === state.preset) ?? presets[0];
+  return `<div class="screen"><header class="header chat-head">${iconBtn("back", "返回", "", 'data-go="bots"')}<strong class="title-block">创建 Bot</strong><span class="spacer"></span><em class="pill">剩余 2</em></header>
+    <div class="create"><div class="hero" data-label="大形象">${face(current)}<strong>${current.label}</strong><span class="sub">${state.accessory}</span></div>
+      <div class="form"><div class="scroll"><label class="field">名称<span class="capsule-input">Cetus</span></label>
+        <div class="field">角色<div class="tracks">${presets.map(item => `<button type="button" data-act="preset" data-id="${item.id}" aria-pressed="${item.id === state.preset}" aria-label="${item.label}"><span class="swatch" style="background:${item.color}">${item.id === "whale" ? `<img src="${brand}" alt="" style="width:28px;height:28px">` : item.mark}</span><small>${item.label}</small></button>`).join("")}</div></div>
+        <div class="field">配件<div class="tracks">${accessories.map(item => `<button type="button" data-act="accessory" data-id="${item}" aria-pressed="${item === state.accessory}" aria-label="${item}"><span class="swatch" style="background:var(--bgPill)">${item.slice(0, 1)}</span><small>${item}</small></button>`).join("")}</div></div>
+      </div><div class="form-bar"><button class="primary" type="button">创建 Bot</button></div></div>
+    </div></div>`;
+};
+const login = () => `<div class="screen"><div class="login" data-label="仍居中，最宽 420"><div class="login-card">
+  <div class="brand-row"><img src="${brand}" alt=""><span>Cetus</span></div>
+  <h2>登录平台账号</h2>
+  <label>账号<span class="fake-input">name@example</span></label>
+  <label>密码<span class="fake-input">••••••••<span style="margin-left:auto">显示</span></span></label>
+  <button class="primary" type="button">登录</button>
+  <button class="ghost" type="button" style="width:100%">体验离线演示</button>
+</div></div></div>`;
+const compare = () => state.compare === "chat" ? `<div class="screen stretch" data-label="未重排">${chatHead()}
+  <p class="stretch-note">消息列没有上限，用户气泡按屏宽的 85% 拉开。</p>
+  <div class="messages long"><div class="day">今天</div><div class="bubble">把首页和会话转成横屏时，不要只是拉宽。这一行会一直延伸到接近屏幕另一侧，阅读时要大幅转头。</div>
+  <div class="assist"><img src="${brand}" alt=""><div>电脑栏如果还留在标题下面，横屏高度会被芯片、工作区和计划卡片吃掉，真正的消息只剩一条。</div></div></div>
+  <div class="composer" style="padding-inline:12px"><div class="capsule">${iconBtn("plus", "添加附件")}<button class="model" type="button">deepseek-v4 · 高</button>${iconBtn("mic", "语音")}<button class="send" type="button" aria-label="发送">↑</button></div></div></div>`
+  : `<div class="screen stretch" data-label="未重排">${header("dsh")}
+  <div class="hrail">${computers.map(item => `<span class="chip"><i class="dot ${item.dot}"></i>${item.title}</span>`).join("")}${icons.more}</div>
+  <button class="picker" type="button">${icons.folder}<span class="grow"><strong>dsh-mobie-control</strong><span class="sub">2 个工作区</span></span>${icons.chev}</button>
+  <p class="stretch-note">芯片、工作区和标题占掉短边。卡片标题和时间被拉到两端。</p>
+  <div class="list">${sessionCard(sessions[0], false)}${sessionCard(sessions[1], false)}</div></div>`;
+const bodies = { workbench, bots, chat: () => chat(false), keys: () => chat(true), settings, create, login, compare };
+const drawer = () => `<div class="overlay"><aside class="drawer" data-act="stop"><header><img src="${brand}" alt="" style="width:28px;height:28px"><strong>Cetus</strong>${iconBtn("close", "关闭菜单", "close")}</header>
+  <div class="account"><button class="row" type="button"><b>北</b><span class="grow">北岛<small class="sub">账号管理</small></span></button></div>
+  <button class="row" type="button"><span class="grow">本机助手</span></button>
+  <button class="row" type="button"><span class="grow">电脑管理</span></button>
+  <button class="row" type="button" data-go="settings"><span class="grow">设置</span></button></aside></div>`;
+const sheet = () => `<div class="overlay right"><aside class="panel" data-act="stop"><header><strong>选择电脑</strong>${iconBtn("close", "关闭", "close")}</header>
+  <div class="ops" style="padding:10px 12px"><button class="primary" type="button">全局收件箱</button><button class="ghost" type="button">查看各电脑任务</button></div>
+  ${computers.map(item => `<button class="row" type="button" data-act="computer" data-id="${item.id}"><i class="dot ${item.dot}"></i><span class="grow">${item.title}<small class="sub">${item.note}</small></span></button>`).join("")}
+  <button class="row" type="button">电脑管理</button>
+  <button class="row danger" type="button">断开当前前台连接</button></aside></div>`;
+
+function renderSteps() {
+  document.querySelector("#steps").innerHTML = scenes.map(item => `<li><button class="stage-btn" type="button" data-scene="${item.id}" aria-current="${item.id === state.scene}"><strong>${item.label}</strong><small>${item.hint}</small></button></li>`).join("");
+}
+function renderExtra() {
+  const extra = document.querySelector("#extra");
+  extra.innerHTML = state.scene === "compare"
+    ? `<button class="choice" type="button" data-compare="home" aria-pressed="${state.compare === "home"}">首页被拉宽</button><button class="choice" type="button" data-compare="chat" aria-pressed="${state.compare === "chat"}">会话被拉宽</button>`
+    : "";
+}
+function renderPhone() {
+  const phone = document.querySelector("#phone");
+  const wide = state.size === "wide";
+  phone.dataset.scheme = state.theme;
+  phone.dataset.annotate = state.annotate ? "1" : "0";
+  phone.style.setProperty("--dw", wide ? "1280px" : "900px");
+  phone.style.setProperty("--dh", wide ? "640px" : "412px");
+  phone.style.setProperty("--rail", wide ? "240px" : "200px");
+  phone.style.setProperty("--list", "260px");
+  phone.innerHTML = `<i class="camera" aria-hidden="true"></i><div class="status"><span>21:33</span><i>5G  ▍▍</i></div>${bodies[state.scene]()}${state.drawer ? drawer() : ""}${state.sheet ? sheet() : ""}<div class="gesture"></div>`;
+  const scene = scenes.find(item => item.id === state.scene);
+  document.querySelector("#point-title").textContent = scene.label;
+  document.querySelector("#points").innerHTML = scene.points.map(item => `<li>${item}</li>`).join("");
+  document.querySelector("#hold").textContent = "先不改这些：配色、字号、圆角、44 触控、Diff 和交付物里已有的转屏开关。系统已经是横屏时，那两个全屏页铺满即可。";
+  const rail = wide ? "左栏 240" : "左栏 200";
+  document.querySelector("#caption").textContent = `${wide ? "宽屏 1280×640" : "手机 900×412"} · ${rail} · 消息列 ≤ 640 · 详情 300 · 左右安全区留给刘海`;
+  document.querySelectorAll("[data-size]").forEach(button => button.setAttribute("aria-pressed", String(button.dataset.size === state.size)));
+  document.querySelector("#theme").textContent = state.theme === "light" ? "深色" : "浅色";
+  document.querySelector("#annotate").textContent = state.annotate ? "隐藏标注" : "显示标注";
+  document.querySelector("#annotate").setAttribute("aria-pressed", String(state.annotate));
+  renderSteps();
+  renderExtra();
+  fit();
+}
+function fit() {
+  const phone = document.querySelector("#phone");
+  const stage = document.querySelector("#stage");
+  const dw = Number.parseFloat(phone.style.getPropertyValue("--dw"));
+  const dh = Number.parseFloat(phone.style.getPropertyValue("--dh"));
+  const avail = stage.clientWidth || dw;
+  const scale = Math.min(1, avail / dw);
+  phone.style.transform = `scale(${scale})`;
+  phone.style.left = `${Math.max(0, (avail - dw * scale) / 2)}px`;
+  stage.style.height = `${Math.ceil(dh * scale)}px`;
+}
+document.addEventListener("click", event => {
+  const scene = event.target.closest("[data-scene]");
+  if (scene) { state.scene = scene.dataset.scene; state.drawer = false; state.sheet = false; renderPhone(); return; }
+  const size = event.target.closest("[data-size]");
+  if (size) { state.size = size.dataset.size; renderPhone(); return; }
+  const compare = event.target.closest("[data-compare]");
+  if (compare) { state.compare = compare.dataset.compare; renderPhone(); return; }
+  if (event.target.closest("#theme")) { state.theme = state.theme === "light" ? "dark" : "light"; renderPhone(); return; }
+  if (event.target.closest("#annotate")) { state.annotate = !state.annotate; renderPhone(); return; }
+  const act = event.target.closest("[data-act], [data-go]");
+  if (!act || !document.querySelector("#phone").contains(act)) return;
+  if (act.dataset.go) { state.scene = act.dataset.go; state.drawer = false; state.sheet = false; }
+  if (act.dataset.act === "mode") state.scene = state.scene === "bots" ? "workbench" : "bots";
+  if (act.dataset.act === "computer") { state.computer = act.dataset.id; state.sheet = false; }
+  if (act.dataset.act === "drawer") { state.drawer = !state.drawer; state.sheet = false; }
+  if (act.dataset.act === "sheet") { state.sheet = !state.sheet; state.drawer = false; }
+  if (act.dataset.act === "inspector") state.inspector = !state.inspector;
+  if (act.dataset.act === "close") { state.drawer = false; state.sheet = false; }
+  if (act.dataset.act === "preset") state.preset = act.dataset.id;
+  if (act.dataset.act === "accessory") state.accessory = act.dataset.id;
+  if (act.dataset.act === "stop") return;
+  renderPhone();
+});
+addEventListener("resize", fit);
+renderPhone();
+</script>
+</body>
+</html>

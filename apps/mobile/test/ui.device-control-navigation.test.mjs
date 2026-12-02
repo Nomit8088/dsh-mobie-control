@@ -25,6 +25,7 @@ const hooks = registerHooks({
       if (specifier.endsWith('Controls.tsx')) return { url: stub + 'controls', shortCircuit: true };
       if (specifier.endsWith('ToastHost.tsx')) return { url: stub + 'toast', shortCircuit: true };
       if (specifier.endsWith('useScreenInsets.ts')) return { url: stub + 'insets', shortCircuit: true };
+      if (specifier.endsWith('useLayoutFrame.ts')) return { url: stub + 'layout', shortCircuit: true };
     }
     return next(specifier, context);
   },
@@ -33,7 +34,7 @@ const hooks = registerHooks({
     if (url.startsWith(stub)) {
       const kind = url.slice(stub.length);
       const sources = {
-        react: `export const useState = value => globalThis.__dc.useState(value); export const useRef = value => globalThis.__dc.useRef(value); export const useEffect = (fn,deps) => globalThis.__dc.useEffect(fn,deps); export const useCallback = (fn,deps) => globalThis.__dc.useCallback(fn,deps);`,
+        react: `export const useState = value => globalThis.__dc.useState(value); export const useRef = value => globalThis.__dc.useRef(value); export const useEffect = (fn,deps) => globalThis.__dc.useEffect(fn,deps); export const useCallback = (fn,deps) => globalThis.__dc.useCallback(fn,deps); export const Children = { toArray: value => Array.isArray(value) ? value.flat() : value == null || value === false ? [] : [value] };`,
         'react/jsx-runtime': `export const Fragment=Symbol.for('dc.fragment');export const jsx=(type,props,key)=>({type,props:props??{},key});export const jsxs=jsx;`,
         'react-native': `export const View='View',Text='Text',Pressable='Pressable',ScrollView='ScrollView',TextInput='TextInput',FlatList='FlatList';export const StyleSheet={flatten:s=>Array.isArray(s)?Object.assign({},...s.filter(Boolean)):s};export const StatusBar={currentHeight:24};export const AppState={addEventListener:(_,fn)=>globalThis.__dc.listen('app',fn)};export const BackHandler={addEventListener:(_,fn)=>globalThis.__dc.listen('back',fn)};`,
         store: `export const useAppStore=selector=>selector(globalThis.__dc.store);`,
@@ -43,7 +44,8 @@ const hooks = registerHooks({
         motion: `export const ScalePressable='Pressable';`,
         controls: `export const CodexSwitch=({accessibilityLabel,...props})=>({type:'Switch',props:{...props,accessibilityLabel}});`,
         toast: `export const ToastHost=()=>null;`,
-        insets: `export const useScreenInsets=()=>({top:24,bottom:12});`,
+        insets: `export const useScreenInsets=()=>({top:24,bottom:12,left:0,right:0}); export const screenEdges=insets=>({paddingTop:insets.top,paddingLeft:insets.left,paddingRight:insets.right});`,
+        layout: `export const useLayoutFrame=()=>({landscape:false,wide:false,twoColumns:false,railWidth:200,messageMaxWidth:640,detailWidth:300,sessionListWidth:260}); export const useKeyboardOpen=()=>false;`,
       };
       return { format: 'module', shortCircuit: true, source: sources[kind] };
     }
