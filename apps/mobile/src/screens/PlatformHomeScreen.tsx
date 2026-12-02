@@ -480,7 +480,9 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
   function header(onSearch?: () => void) {
     return <>
       <View style={styles.header}>
-        <MenuButton label="打开菜单" onPress={() => { Keyboard.dismiss(); setDrawer(true); }}><MenuIcon color={colors.text} /></MenuButton>
+        <View style={styles.headerLeftGroup}>
+          <MenuButton label="打开菜单" onPress={() => { Keyboard.dismiss(); setDrawer(true); }}><MenuIcon color={colors.text} /></MenuButton>
+        </View>
         <WhaleModeSwitcher
           mode="workbench"
           canSwitch={canSwitchMode}
@@ -533,34 +535,38 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
   return <View style={{ flex: 1, backgroundColor: colors.bg, paddingTop: insets.top }}>
     {showBotHome && botStore ? <>
       <View style={styles.header}>
-        <MenuButton label="打开菜单" onPress={() => { Keyboard.dismiss(); setDrawer(true); }}><MenuIcon color={colors.text} /></MenuButton>
+        <View style={styles.headerLeftGroup}>
+          <MenuButton label="打开菜单" onPress={() => { Keyboard.dismiss(); setDrawer(true); }}><MenuIcon color={colors.text} /></MenuButton>
+        </View>
         <WhaleModeSwitcher
           mode="bots"
           canSwitch={canSwitchMode}
           showBadge
           onToggle={toggleHomeMode}
         />
-        {canCreateBot ? (
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={personal?.createIntent ? "继续创建个人 Bot" : "创建个人 Bot"}
-            onPress={openCreateBot}
-            style={({ pressed }) => [
-              styles.botCreateCircle,
-              {
-                borderColor: colors.border,
-                backgroundColor: pressed ? colors.bgRow : colors.bgElevated,
-              },
-            ]}
-          >
-            <PlusIcon size={18} color={colors.text} />
-            {personal?.createIntent ? <View style={[styles.createResumeDot, { backgroundColor: colors.warn }]} /> : null}
-          </Pressable>
-        ) : (
-          <MenuButton label="刷新 Bot 列表" disabled={botState?.refreshingDirectory === true} onPress={refreshBotsAndDirectory}>
-            <RefreshIcon color={colors.text} />
-          </MenuButton>
-        )}
+        <View style={styles.headerRightGroup}>
+          {canCreateBot ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={personal?.createIntent ? "继续创建个人 Bot" : "创建个人 Bot"}
+              onPress={openCreateBot}
+              style={({ pressed }) => [
+                styles.botCreateCircle,
+                {
+                  borderColor: colors.border,
+                  backgroundColor: pressed ? colors.bgRow : colors.bgElevated,
+                },
+              ]}
+            >
+              <PlusIcon size={18} color={colors.text} />
+              {personal?.createIntent ? <View style={[styles.createResumeDot, { backgroundColor: colors.warn }]} /> : null}
+            </Pressable>
+          ) : (
+            <MenuButton label="刷新 Bot 列表" disabled={botState?.refreshingDirectory === true} onPress={refreshBotsAndDirectory}>
+              <RefreshIcon color={colors.text} />
+            </MenuButton>
+          )}
+        </View>
       </View>
       <ScrollView
         style={{ flex: 1 }}
@@ -799,8 +805,10 @@ function ComputerPickerRow({ title, iconKey, mode, status, summary, selected, co
 }
 
 const styles = StyleSheet.create({
-  header: { minHeight: 56, flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingHorizontal: metrics.space.md },
-  headerRightGroup: { flexDirection: "row", alignItems: "center", gap: 2 },
+  // Both sides share the free width equally, so the centre lockup stays centred however many buttons each side holds.
+  header: { minHeight: 56, flexDirection: "row", alignItems: "center", paddingHorizontal: metrics.space.md },
+  headerLeftGroup: { flex: 1, flexDirection: "row", alignItems: "center", justifyContent: "flex-start" },
+  headerRightGroup: { flex: 1, flexDirection: "row", alignItems: "center", justifyContent: "flex-end", gap: 2 },
   overlayNoteRow: { paddingHorizontal: metrics.space.lg, paddingBottom: 2 },
   botCreateCircle: { width: 44, height: 44, borderRadius: 22, borderWidth: 1, alignItems: "center", justifyContent: "center", position: "relative" },
   createResumeDot: { position: "absolute", top: 7, right: 7, width: 8, height: 8, borderRadius: 4 },
