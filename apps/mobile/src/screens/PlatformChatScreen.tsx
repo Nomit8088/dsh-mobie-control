@@ -1637,7 +1637,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
               <FileTypeBadge name={name} size={36} />
               <Text selectable style={text(fonts.small, { color: colors.text, weight: "600", flex: 1 })}>{name}</Text>
             </View>
-            {inWorkspace === true && absent !== true ? <View style={{ flexDirection: "row", flexWrap: "wrap", gap: metrics.space.sm }}>
+            {(inWorkspace === true || state.mode === "exclusive") && absent !== true ? <View style={{ flexDirection: "row", flexWrap: "wrap", gap: metrics.space.sm }}>
               {action && <ActionButton label={office ? "PDF 预览" : "预览"} size="sm" variant="primary" disabled={busy}
                 onPress={() => openFile({ seq, index, mode: "preview", fromList: true })} />}
               <ActionButton label="下载" size="sm" disabled={busy}
