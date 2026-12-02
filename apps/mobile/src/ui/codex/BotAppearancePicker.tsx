@@ -36,8 +36,11 @@ export function BotAppearancePicker({
   const selectedPreset = AVATAR_PRESETS.find(preset => preset.id === presetId) ?? AVATAR_PRESETS[0];
   const selectedAccessory = BOT_AVATAR_ACCESSORIES.find(option => option.id === appearance.accessory) ?? BOT_AVATAR_ACCESSORIES[0];
   const [picked, setPicked] = useState<{ appearance: BotAppearance; request: AvatarMotionRequest }>();
+  const [intro] = useState<AvatarMotionRequest>(() => requestAvatarMotion("greet"));
+  const introMotion = { request: intro };
   const selectionMotion = !disabled && picked?.appearance.avatar === appearance.avatar &&
     picked.appearance.accessory === appearance.accessory ? { request: picked.request } : undefined;
+  const heroMotion = selectionMotion ?? introMotion;
 
   function selectPortrait(avatar: BotPersonalAvatar) {
     const next = { ...appearance, avatar };
@@ -59,7 +62,7 @@ export function BotAppearancePicker({
           preset={selectedPreset.id}
           size={140}
           accessory={selectedAccessory.id}
-          motion={selectionMotion}
+          motion={heroMotion}
         />
         {caption || subtitle ? (
           <View style={{ alignItems: "center", gap: 2, paddingHorizontal: metrics.space.lg }}>
@@ -89,7 +92,7 @@ export function BotAppearancePicker({
                 preset={preset.id}
                 size={38}
                 accessory={selected ? selectedAccessory.id : undefined}
-                motion={selected ? selectionMotion : undefined}
+                motion={selected ? selectionMotion ?? introMotion : undefined}
               />
             </AppearanceTile>
           );

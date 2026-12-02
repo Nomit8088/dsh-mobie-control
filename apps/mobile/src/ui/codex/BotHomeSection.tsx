@@ -207,6 +207,14 @@ export function BotHomeSection({
     .filter((row): row is DisplayBotRow => row !== undefined);
   const unpinnedPersonal = allRows.filter(row => row.isPersonal && !pinnedSet.has(row.key));
   const unpinnedManaged = allRows.filter(row => !row.isPersonal && !pinnedSet.has(row.key));
+  // Exactly one visible avatar carries the idle motion. Prefer the pinned
+  // stage, fall back to the first visible row, and keep every other avatar
+  // still so a long list never turns into a chorus of synchronised blinks.
+  const livelyRowKey = [
+    ...pinnedRows,
+    ...(personalCollapsed ? [] : unpinnedPersonal),
+    ...(managedCollapsed ? [] : unpinnedManaged),
+  ].find(row => row.status === "online" && (row.personalState === undefined || row.personalState === "ready"))?.key;
 
   const createIntent = personal?.createIntent ?? null;
   const canCreate = Boolean(personal && canCreatePersonalBot(personal) && !keysetUpgrade);
@@ -306,7 +314,8 @@ export function BotHomeSection({
           },
         ]}
       >
-        <BotAvatar avatar={row.avatar} accessory={row.accessory} name={row.displayName} size={46} presence={presence} />
+        <BotAvatar avatar={row.avatar} accessory={row.accessory} name={row.displayName} size={46} presence={presence}
+          motion={row.key === livelyRowKey ? { idle: true } : undefined} />
         <View style={styles.rowBody}>
           <View style={styles.rowTop}>
             <Text numberOfLines={1} style={text(fonts.title, { color: colors.text, weight: "600", flex: 1 })}>
@@ -362,7 +371,8 @@ export function BotHomeSection({
                 },
               ]}
             >
-              <BotAvatar avatar={row.avatar} accessory={row.accessory} name={row.displayName} size={74} pinBadge />
+              <BotAvatar avatar={row.avatar} accessory={row.accessory} name={row.displayName} size={74} pinBadge
+                motion={row.key === livelyRowKey ? { idle: true } : undefined} />
               <Text numberOfLines={1} style={text(fonts.small, { color: colors.text, weight: "600", textAlign: "center", maxWidth: 92 })}>
                 {row.displayName}
               </Text>
@@ -462,7 +472,7 @@ export function BotHomeSection({
       {/* Gentle Empty State */}
       {showEmpty ? (
         <View style={styles.emptyStage}>
-          <BotAvatar avatar={BOT_PERSONAL_DEFAULT_AVATAR} name="Bot" size={76} />
+          <BotAvatar avatar={BOT_PERSONAL_DEFAULT_AVATAR} name="Bot" size={76} motion={{ idle: true }} />
           <Text accessibilityRole="header" style={text(fonts.large, { color: colors.text, weight: "700", textAlign: "center" })}>
             {canCreate ? "创建你的第一个个人 Bot" : "暂无可用远端 Bot"}
           </Text>
