@@ -66,7 +66,7 @@ function allNodes(node) { return [node, ...children(node).flatMap(allNodes)]; }
 const noop = () => {};
 test('model and send stay in one toolbar with or without the turn-only action', () => {
   const compose = (width, options) => fixture(width)(CodexComposer, {
-    value: '', onChange: noop, onSend: noop, onSendOptions: options, onAttachments: noop, onVoice: noop, reserveSendOptions: true,
+    value: '', onChange: noop, onSend: noop, onSendOptions: options, onAttachments: noop, onVoice: noop,
     modelControl: { label: 'DeepSeek V4.1 Flash 1017 · routing group', effort: '高', onPress: noop },
     permissionControl: { label: '权限预设', onPress: noop }, sendLabel: '发送消息', bottomInset: 0,
   });
@@ -74,11 +74,13 @@ test('model and send stay in one toolbar with or without the turn-only action', 
     const tree = allNodes(compose(390, options));
     const row = tree.find((node) => children(node).some((child) => child.props?.accessibilityLabel?.startsWith('模型设置')));
     const controls = children(row);
-    assert.equal(controls.length, 6);
-    assert.equal(controls[4].type, ComposerIconButton);
-    assert.equal(controls[4].props.label, '发送消息');
+    // The send button is always the last control, so it stays in the bottom-right corner.
+    assert.equal(controls.length, options ? 6 : 5);
+    const send = controls.at(-1);
+    assert.equal(send.type, ComposerIconButton);
+    assert.equal(send.props.label, '发送消息');
     assert.equal(controls[1].props.children.props.children[0].props.children, 'Flash 1017');
-    assert.equal(controls[5].type, options ? ComposerIconButton : 'View');
+    if (options) assert.equal(controls[4].props.label, '发送选项');
   }
   const narrow = allNodes(compose(320, noop)).find((node) => node.props?.accessibilityLabel?.startsWith('模型设置'));
   assert.equal(narrow.props.style({}).minWidth, 44);

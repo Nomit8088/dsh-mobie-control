@@ -1929,7 +1929,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
           if (!compactDraft) { send(); return; }
           const value = latestDraft.current.text;
           executeCompact({ at: { mark: "/", query: "compact", leading: true, quoted: false, start: 0, end: value.length }, value });
-        }} reserveSendOptions onSendOptions={!compactDraft && activeTurn && state.following ? () => openSheet("send-options") : undefined}
+        }} onSendOptions={!compactDraft && activeTurn && state.following ? () => openSheet("send-options") : undefined}
         onAttachments={() => openSheet("attachments")} onVoice={startVoice}
         modelControl={{ label: currentModelOption?.label ?? currentModel?.model ?? "模型设置",
           effort: currentModel && (currentModel.reasoningEffort !== undefined || currentModelOption?.reasoningEfforts?.length) ?

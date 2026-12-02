@@ -34,7 +34,7 @@ export function ComposerIconButton({ label, hint, children, onPress, onLongPress
 
 /** The capsule is a fixed sibling of the transcript inside the keyboard viewport. */
 export function CodexComposer({ value, onChange, selection, onSelectionChange, onFocusChange, onSend, onStop, stopLabel = "停止生成", stopDisabled = false, onSendOptions, onAttachments, modelControl,
-  permissionControl, onVoice, reserveSendOptions = false, inputLabel = "平台会话消息", sendLabel, voiceLabel = "语音输入", voiceBusy = false, voiceDisabled = false,
+  permissionControl, onVoice, inputLabel = "平台会话消息", sendLabel, voiceLabel = "语音输入", voiceBusy = false, voiceDisabled = false,
   placeholder, disabled, canSend, sending, bottomInset, accessory, suggestions, dock, expanded = false, maxLength = 4000 }: {
   value: string;
   onChange: (next: string) => void;
@@ -47,7 +47,6 @@ export function CodexComposer({ value, onChange, selection, onSelectionChange, o
   stopLabel?: string;
   stopDisabled?: boolean;
   onSendOptions?: (() => void) | undefined;
-  reserveSendOptions?: boolean;
   onAttachments?: (() => void) | undefined;
   modelControl?: { label: string; effort?: string | undefined; onPress: () => void };
   permissionControl?: { id?: string | undefined; label: string; highRisk?: boolean | undefined; onPress: () => void } | undefined;
@@ -78,8 +77,7 @@ export function CodexComposer({ value, onChange, selection, onSelectionChange, o
   const lineFloor = value.split("\n").length * lineHeight + verticalPadding * 2;
   const inputHeight = value ? Math.min(contentLimit, Math.max(INPUT_MIN_HEIGHT, lineFloor, measurement.height)) : INPUT_MIN_HEIGHT;
   const stacked = expanded || modelControl !== undefined || permissionControl !== undefined;
-  const hasSendOptionsSlot = onSendOptions !== undefined || reserveSendOptions;
-  const toolCount = 1 + [onAttachments, hasSendOptionsSlot, permissionControl, onVoice].filter(Boolean).length;
+  const toolCount = 1 + [onAttachments, onSendOptions, permissionControl, onVoice].filter(Boolean).length;
   const minimumToolbarWidth = (toolCount + Number(modelControl !== undefined)) * 44;
   const gutter = Math.min(metrics.space.lg, Math.max(0, Math.floor((width - minimumToolbarWidth) / 2) - metrics.space.sm - 1));
   const modelWidth = width - 2 * (gutter + metrics.space.sm + 1) - toolCount * 44;
@@ -165,10 +163,10 @@ export function CodexComposer({ value, onChange, selection, onSelectionChange, o
             {model ?? <View style={{ flex: 1 }} />}
             {permission}
             {voice}
-            {send}
             {onSendOptions ? <ComposerIconButton label="发送选项" disabled={disabled || !canSend} onPress={onSendOptions}>
               <ChevronDownIcon color={colors.textSecondary} />
-            </ComposerIconButton> : hasSendOptionsSlot ? <View style={{ width: 44 }} /> : null}
+            </ComposerIconButton> : null}
+            {send}
           </View>
         </> : <>{attachment}{input}{voice}{send}</>}
       </View>
