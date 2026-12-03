@@ -191,3 +191,32 @@ test('takes over when a coexisting stock persistence backend is unmounted at run
     await providerFiber.dispose();
     assert.equal(rebound.identity(), undefined);
   });
+
+test('service implementation records expose the owning fiber in both Cordis 4.0 and 4.1 shapes', () => {
+  const parent = { uid: 1 };
+  const owner = { uid: 2, parent: { fiber: parent } };
+  assert.equal(row.implementationOwner({ ctx: { fiber: owner } }), owner);
+  assert.equal(row.implementationOwner({ fiber: owner }), owner);
+  assert.equal(row.implementationOwner({}), undefined);
+  assert.equal(row.implementationOwner(undefined), undefined);
+});
+
+test('listed sessions without a location derive one from the backend locate path', () => {
+  const rows = Object.freeze([
+    { header: { id: 'a', cwd: 'C:\\work' }, location: { kind: 'jsonl', path: 'C:\\logs\\a.jsonl' } },
+    { header: { id: 'b', cwd: 'C:\\work' } },
+    Object.freeze({ header: Object.freeze({ id: 'c' }) }),
+  ]);
+  const calls = [];
+  const located = row.withSessionLocations(rows, function (header) {
+    calls.push(header.id);
+    return { path: `C:\\logs\\${header.id}.jsonl` };
+  });
+  assert.equal(calls.join(','), 'b,c');
+  assert.deepEqual(located.map(entry => entry.location?.path), ['C:\\logs\\a.jsonl', 'C:\\logs\\b.jsonl', 'C:\\logs\\c.jsonl']);
+  assert.equal(rows[1].location, undefined, 'input rows are not mutated');
+  assert.equal(row.withSessionLocations(rows, undefined), rows);
+
+  const failing = row.withSessionLocations([{ header: { id: 'd' } }], () => { throw new Error('unresolvable'); });
+  assert.equal(failing[0].location, undefined, 'failures stay unmatched for the catalog to block');
+});

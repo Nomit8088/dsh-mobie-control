@@ -25,9 +25,16 @@ const providerSha256 = hash(readFileSync(new URL(import.meta.url)));
 const bridgeVersion: string = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
 
 type Lookup = (name: string) => unknown;
+interface ListedSession {
+  header: { id: string; cwd?: string };
+  location?: { kind?: string; path?: string };
+}
 interface Backend {
   identity: symbol;
-  list(): Promise<readonly { header: { id: string } }[]>;
+  list(): Promise<readonly ListedSession[]>;
+  // Older supported DSH backends list sessions without `location`; `locate`
+  // computes the same absolute artifact path the newer list already reports.
+  locate?(header: ListedSession["header"]): { path?: string } | undefined;
   name?: string;
   root?: string;
 }
@@ -38,6 +45,13 @@ interface Fiber {
   parent?: { fiber?: Fiber };
   dispose(): Promise<void>;
 }
+interface ServiceImpl {
+  value: Backend;
+  // Cordis 4.0.x records the owning fiber directly; 4.1.x records the providing
+  // context. Accept both so the supported DSH family binds on either artifact.
+  fiber?: Fiber;
+  ctx?: { fiber: Fiber };
+}
 interface PluginContext {
   get: Lookup;
   provide(name: string, value: object): unknown;
@@ -45,13 +59,33 @@ interface PluginContext {
   logger?: { warn(message: string): void };
   // Version-specific Cordis implementation record: distinguish the actual owner
   // from a service reporting the same name or SessionPersistence.identity.
-  reflect: { _getImpl(name: string, strict: boolean): { value: Backend; ctx: { fiber: Fiber } } | undefined };
+  reflect: { _getImpl(name: string, strict: boolean): ServiceImpl | undefined };
   // Cordis emits this when a service binding is refreshed; `value` is undefined
   // once the implementation is removed. Used to take over if a coexisting stock
   // persistence backend is unmounted at runtime.
   on?(event: "internal/service", listener: (name: string, value: unknown) => void): (() => void) | undefined;
 }
 export type ProviderReader = { get: Lookup; reflect?: PluginContext["reflect"] };
+export function implementationOwner(impl: ServiceImpl | undefined): Fiber | undefined {
+  return impl?.ctx?.fiber ?? impl?.fiber;
+}
+/** Normalize listed sessions to the location-bearing shape catalogs verify. */
+export function withSessionLocations(
+  rows: readonly ListedSession[],
+  locate: Backend["locate"],
+): readonly ListedSession[] {
+  if (typeof locate !== "function") return rows;
+  return rows.map(row => {
+    if (row.location?.path) return row;
+    try {
+      const path = locate(row.header)?.path;
+      return path ? { ...row, location: { kind: "jsonl", path } } : row;
+    } catch {
+      // A header without a resolvable artifact path stays unmatched (fail closed).
+      return row;
+    }
+  });
+}
 function physical(root: string) {
   if (!isAbsolute(root)) throw new Error("provider: absolute history root required");
   const path = realpathSync.native(root);
@@ -155,7 +189,7 @@ export async function apply(ctx: PluginContext, config: { runtimeRoot: string; r
       return { identity: false, cleanup: async () => {} };
     }
     const impl = ctx.reflect?._getImpl?.("sessionPersistence", true);
-    if (!impl || child.uid === null || impl.ctx.fiber.parent?.fiber?.uid !== child.uid) {
+    if (!impl || child.uid === null || implementationOwner(impl)?.parent?.fiber?.uid !== child.uid) {
       warn("mobile-platform-provider: keeping sessionPersistence active without platform provider identity (provider: JSONL registration owner mismatch)");
       return { identity: false, cleanup: async () => {} };
     }
@@ -198,8 +232,9 @@ export async function apply(ctx: PluginContext, config: { runtimeRoot: string; r
       if (existingRoot.path !== root.path || existingRoot.key !== root.key) {
         throw new Error("provider: existing persistence root mismatch");
       }
-      if (existing.ctx?.fiber?.runtime?.name !== "session-persistence-jsonl-service"
-        || existing.ctx?.fiber?.parent?.fiber?.runtime?.name !== "session-persistence-jsonl") {
+      const existingOwner = implementationOwner(existing);
+      if (existingOwner?.runtime?.name !== "session-persistence-jsonl-service"
+        || existingOwner.parent?.fiber?.runtime?.name !== "session-persistence-jsonl") {
         throw new Error("provider: existing persistence fiber owner mismatch");
       }
       const token = Object.freeze({});
@@ -296,6 +331,6 @@ export async function bindPlatformProvider(options: {
     if (!identity()) throw new Error("provider: stale identity");
     const rows = await mount.backend.list();
     if (!identity()) throw new Error("provider: changed during list");
-    return rows;
+    return withSessionLocations(rows, mount.backend.locate?.bind(mount.backend));
   } });
 }
