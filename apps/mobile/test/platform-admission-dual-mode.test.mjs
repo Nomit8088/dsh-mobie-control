@@ -407,7 +407,7 @@ function createInMemoryGateway() {
       if (req.method === "GET" && req.path === PLATFORM_APP_BOTS_PATH) {
         verifyAppProof(headers, req.path, bodyText);
         if (botsBehavior === "404") return jsonResp(404, { code: "not/found", message: "Not found" });
-        if (botsBehavior === "503-keyset") return jsonResp(503, { code: "bot/keyset-upgrade-required", message: "Upgrade keyset" });
+        if (botsBehavior === "503") return jsonResp(503, { code: "authority/unavailable", message: "Unavailable" });
         return jsonResp(200, {
           schemaVersion: 1,
           bots: [
@@ -553,12 +553,10 @@ test("PlatformAccountClient.listBots handles success, 404 login-scoped cache, ch
   assert.equal(listed.value.bots[0].bot.botId, "research");
   assert.equal(client.isBotsUnsupported(), false);
 
-  // 2) 503 bot/keyset-upgrade-required degrades gracefully without setting botsUnsupported
-  gw.setBotsBehavior("503-keyset");
-  const upgrade = await client.listBots();
-  assert.equal(upgrade.ok, true);
-  assert.equal(upgrade.value.supported, false);
-  assert.equal(upgrade.value.reason, "keyset-upgrade-required");
+  // 2) A transient 503 is a retryable failure, not a "Gateway has no Bots" result
+  gw.setBotsBehavior("503");
+  const unavailable = await client.listBots();
+  assert.equal(unavailable.ok, false);
   assert.equal(client.isBotsUnsupported(), false);
 
   // 3) 404 caches botsUnsupported for current login session (second call makes 0 network requests)

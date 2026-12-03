@@ -69,7 +69,6 @@ export type BotDirectoryStatus =
   | "loading"
   | "ready"
   | "unsupported"
-  | "keyset-upgrade-required"
   | "error";
 
 export type BotConnectionState =
@@ -529,7 +528,7 @@ export class BotStore {
     if (!payload.supported) {
       this.publish({
         ...this.snapshot,
-        directoryStatus: payload.reason === "keyset-upgrade-required" ? "keyset-upgrade-required" : "unsupported",
+        directoryStatus: "unsupported",
         bots: [],
         directoryError: null,
         refreshingDirectory: false,
@@ -966,12 +965,7 @@ export class BotStore {
           lastError: connectRes.code === "device/not-approved" ? "手机登记已失效" : "该 Bot 授权已被撤销",
         }));
       } else {
-        this.fallbackToOffline(
-          connectRes.code === "bot/keyset-upgrade-required"
-            ? "平台 Bot 密钥尚未升级，请联系管理员"
-            : connectRes.code ?? connectRes.error,
-          false,
-        );
+        this.fallbackToOffline(connectRes.code ?? connectRes.error, false);
       }
       return;
     }

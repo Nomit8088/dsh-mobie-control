@@ -149,7 +149,7 @@ export type AppBotsDirectoryResult =
   | {
       readonly supported: false;
       readonly bots: readonly AppBotDirectoryItem[];
-      readonly reason: "gateway-unsupported" | "keyset-upgrade-required";
+      readonly reason: "gateway-unsupported";
     };
 
 /** Why the current account/connection was invalidated (drives a synchronous business teardown). */

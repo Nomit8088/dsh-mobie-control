@@ -51,7 +51,8 @@ node packages/gateway/lib/cli.js platform-trust-status --data-dir $authority --w
 - **状态与告警**：管理台“签名与信任”页（`/console/trust`，仅管理员）显示状态、离影响业务的时间、root 指纹、文档版本、两域 leaf 钥窗口和规划器结果；不显示私钥材料。`GET /healthz/trust` 无需登录，只返回 `{status, timeToImpactMs, reason}`，红色时为 503，供外部监控轮询。规划器失败立即黄色，离影响业务不足 48 小时黄色、不足 24 小时红色；每次状态变化写审计 `trust.health`，并向启用的**管理员**账号 Webhook 推送 `system/trust` 脱敏提醒。
 - **管理台操作**：立即重签、立即运行规划器、提前轮换（仍预发布 24 小时）与紧急撤销。紧急撤销要求重新输入管理员密码和 kid 前 12 位；该 kid 签发的租约立即失效、手机需重新绑定，同域替代钥立即启用。参数与有效期不能在页面修改，也不提供暂停自动轮换。
 - **CLI**（写命令都需要 `--origin`、`--witness` 与 `--signing-key-file`）：`platform-trust-status` 运行一次规划器并输出状态；`platform-trust-rotate --domain dsh|bot`；`platform-trust-revoke --kid <kid> --reason <text>`；`platform-trust-root-rotate --new-signing-key-file <PEM>`。root 轮换前先停止服务，由旧 root 签署指向新 root 的声明并以新 root 重新加密 leaf 私钥，之后用新 PEM 启动；消费者沿轮换链自动更新，`platformId` 不变。
-- **从 schema 14 升级**：首次以新版本打开数据库会迁移到 schema 15，删除旧 `platform_trust`、`platform_keysets`、`platform_bot_trust`、`platform_bot_keysets` 并清空签名对象缓存；账号、实例、手机登记和策略保留，`platformId` 不变，原签名 PEM 成为 root。升级后的 Bridge、App 与 bot-runtime 会丢弃旧格式信任并从同 origin 重新固定 root，无需重新配对；旧版本消费者无法解析新文档，必须同时升级。
+- **从 schema 14 升级**：首次以新版本打开数据库会迁移到 schema 15，删除旧 `platform_trust`、`platform_keysets`、`platform_bot_trust`、`platform_bot_keysets` 并清空签名对象缓存；账号、实例、手机登记和策略保留，`platformId` 不变，原签名 PEM 成为 root。升级后的 Bridge、App 与 bot-runtime 会丢弃旧格式信任并从同 origin 重新固定 root，无需重新配对；旧版本消费者无法解析新文档，必须同时升级。消费者手里由旧密钥签名的实例策略和 Bot 节点策略会在下一次控制轮询时被重签替换（见[策略重签](../shared/platform.md#签名信任与密钥轮换)）。生产于 2026-12-03 由 schema 13 迁移：先用在线备份的库副本运行 `platform-trust-status` 验证迁移结果，再停服、打包备份 authority 与见证目录，切换镜像后核对 `/healthz/trust` 为绿。
+- **root 离线副本**：生产 root 的离线副本在本机外置盘 `android-toolchain/keys/platform-root/`，核对方法见[本机工具链](../shared/local-toolchain.md#平台-root-密钥离线副本)。
 
 ## 手机 overlay 登记与撤销
 

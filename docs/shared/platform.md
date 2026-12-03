@@ -26,6 +26,7 @@
 - **文档更新**（`applyTrustBundle`）：只校验 root 签名、版本与 `issuedAt` 单调，不要求旧文档仍新鲜；离线任意时长的 Bridge、App 或 Bot 节点联网后自动追上。旧版本或同版本同内容为无操作；外部 root 签名或损坏响应拒绝后重试；只有 root 签名改写既有 kid 或 root 链分叉才是 `trust/key-conflict`（Bridge 停止授权，需运维介入）。
 - **撤销**：文档中移除 kid 仅表示退役；撤销必须写入 `revokedKeys`，消费者永久记住已撤销 kid。紧急撤销后同域替代钥立即生效，Bridge 遇到未知 kid 时限流重拉文档。
 - **租约到期**为上限约束：`issuedAt < expiresAt ≤ min(issuedAt + 24h, loginAbsoluteExpiresAt)`。
+- **策略重签**：实例策略（`host-policy`）和 Bot 节点策略（`bot-policy`）按 `<hostId|nodeId>:<policyRevision>` 记入签名缓存。outbox 排空时，控制轮询除了续期即将到期的策略，还会在当前策略不在签名缓存时立即排入一版新修订。schema 15 迁移清空缓存后，消费者手里由旧密钥签名的策略无法验证，这条规则让它们在下一次轮询就换到新 leaf 钥签名的策略。
 - **错误码**：`authority/signing-unavailable`（503，`reason` 为 `no-active-key`、`keystore` 或 `root-unavailable`，带 `Retry-After`）、`trust/stale`、`trust/signature`、`auth/key-revoked`。
 - 实现见[leaf 钥与授权规则](../../packages/mobile-protocol/src/trust-keys.ts)、[root 签名文档与消费者状态机](../../packages/mobile-protocol/src/trust.ts)与 [Gateway 信任权威](../../packages/gateway/src/trust-authority.ts)。
 

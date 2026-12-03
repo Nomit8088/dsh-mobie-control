@@ -541,7 +541,6 @@ export class PlatformPlane {
       filePath: `${options.dataDir}/platform-trust.json`,
       origin: options.origin,
       platformId: options.platformId,
-      now: this.now,
     });
     this.authority = new AuthorityStore({
       filePath: `${options.dataDir}/platform-authority.json`,

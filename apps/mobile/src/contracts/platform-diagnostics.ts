@@ -1,7 +1,6 @@
 import {
   BOT_ERROR_CODES,
   BOT_HANDSHAKE_REJECT_CODES,
-  BOT_KEYSET_UPGRADE_REQUIRED_CODE,
   PLATFORM_ERROR_CODES,
 } from "@dsh-mobile/protocol";
 
@@ -44,7 +43,6 @@ const knownCodes: ReadonlySet<string> = new Set([
   ...PLATFORM_ERROR_CODES,
   ...BOT_ERROR_CODES,
   ...BOT_HANDSHAKE_REJECT_CODES,
-  BOT_KEYSET_UPGRADE_REQUIRED_CODE,
   "protocol/incompatible",
   "binding-invalid", "connection-unavailable", "stale-generation", "time-untrusted",
   "ERR_INVALID_ARGUMENT", "ERR_URL_NOT_SECURE", "ERR_UNEXPECTED_BINARY_FRAME", "ERR_TLS_PIN_MISMATCH",

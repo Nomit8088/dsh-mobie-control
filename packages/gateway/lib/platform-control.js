@@ -978,7 +978,12 @@ export class PlatformControl {
     )`, hostId, hostId, now);
     }
     /** One unconsumed head and one durable result for the supplied IDs, regardless of the requested limit. */
-    poll(hostId, afterCursor = 0, limit = 1, reconcileOperationIds = []) {
+    /**
+     * `policySigned` reports whether a policy revision has a signature under the current trust.
+     * A current policy without one (its signature was dropped when trust was rebuilt) cannot be
+     * verified by the host, so it is reissued like an expired policy.
+     */
+    poll(hostId, afterCursor = 0, limit = 1, reconcileOperationIds = [], policySigned = () => true) {
         return this.store.transaction(now => {
             const row = this.hostRow(hostId);
             requirePlatform(row, 'resource/not-found');
@@ -990,7 +995,7 @@ export class PlatformControl {
             const host = this.host(hostId);
             this.cleanupRevocations(hostId, now);
             const current = this.snapshot(hostId);
-            if (current && current.expiresAt <= now && row.next_cursor === row.consumed_cursor
+            if (current && (current.expiresAt <= now || !policySigned(current.policyRevision)) && row.next_cursor === row.consumed_cursor
                 && host.pendingModeOperationId === null && (this.fixedConfirmed(host) || isVerifiedControlFixture(this.fixture, hostId, host.publicKey))) {
                 this.queuePolicy(now, host, true);
             }

@@ -10,7 +10,6 @@ import {
   BOT_REASONING_EFFORTS,
   parseBotContextV1,
   BOT_DEFAULT_LIMITS,
-  BOT_KEYSET_UPGRADE_REQUIRED_CODE,
   BOT_NODE_PROOF_PURPOSES,
   BOT_PROTOCOL_PATH,
   BOT_PROTOCOL_VERSION,
@@ -771,7 +770,6 @@ describe("bot/v1 cross-platform wire protocol", () => {
     assert.equal(PLATFORM_APP_BOT_PUSH_PREFERENCES_PATH, "/api/v1/app/bot-push/preferences");
     assert.equal(PLATFORM_APP_BOT_PUSH_STATUS_PATH, "/api/v1/app/bot-push/status");
     assert.equal(PLATFORM_APP_BOT_PUSH_RESOLVE_PATH, "/api/v1/app/bot-push/resolve");
-    assert.equal(BOT_KEYSET_UPGRADE_REQUIRED_CODE, "bot/keyset-upgrade-required");
     assert.deepEqual(BOT_NODE_PROOF_PURPOSES, [
       "bot-node-register",
       "bot-node-control",

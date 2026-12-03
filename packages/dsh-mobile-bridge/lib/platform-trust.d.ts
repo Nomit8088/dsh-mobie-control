@@ -22,7 +22,6 @@ export interface TrustStoreOptions {
     filePath: string;
     origin: string;
     platformId: string;
-    now?: () => number;
 }
 export declare class TrustSchemaError extends Error {
     constructor(message: string);
@@ -36,7 +35,6 @@ export declare class PlatformTrustStore {
     readonly origin: string;
     readonly platformId: string;
     durability: AuthorityDurability;
-    private readonly now;
     private data;
     private loaded;
     constructor(options: TrustStoreOptions);

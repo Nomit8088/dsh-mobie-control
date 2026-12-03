@@ -267,7 +267,8 @@ export class PlatformApi {
       while (!res.destroyed && !req.socket.destroyed) {
         const response = this.store.transaction(now => {
           requirePlatform(this.control.hostKey(hostId), 'auth/invalid');
-          const response = this.control.poll(hostId, cursor, 1, ids);
+          const response = this.control.poll(hostId, cursor, 1, ids,
+            revision => this.signing.cachedDelivery('host-policy', `${hostId}:${revision}`) !== null);
           return {
             ...response, deliveries: response.deliveries.map(d => this.delivery(hostId, d, now)),
             reconciliation: response.reconciliation.map(result => this.controlResult(hostId, result, now)),

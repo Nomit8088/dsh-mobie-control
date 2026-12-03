@@ -149,7 +149,12 @@ export declare class PlatformControl {
     private materializeDelivery;
     private cleanupRevocations;
     /** One unconsumed head and one durable result for the supplied IDs, regardless of the requested limit. */
-    poll(hostId: string, afterCursor?: number, limit?: number, reconcileOperationIds?: readonly string[]): ControlPoll;
+    /**
+     * `policySigned` reports whether a policy revision has a signature under the current trust.
+     * A current policy without one (its signature was dropped when trust was rebuilt) cannot be
+     * verified by the host, so it is reissued like an expired policy.
+     */
+    poll(hostId: string, afterCursor?: number, limit?: number, reconcileOperationIds?: readonly string[], policySigned?: (revision: number) => boolean): ControlPoll;
     private sharedPhoneBindings;
     private writeOperation;
     ack(hostId: string, ack: ControlAck): ControlDeliveryResult;

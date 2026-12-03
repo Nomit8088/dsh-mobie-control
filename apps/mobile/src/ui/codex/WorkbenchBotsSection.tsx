@@ -61,7 +61,6 @@ export function WorkbenchBotsSection({
   const personal = snapshot?.personal;
   const showCreate = Boolean(
     onCreateBot &&
-      snapshot?.directoryStatus !== "keyset-upgrade-required" &&
       (personal?.createIntent || (personal && canCreatePersonalBot(personal))),
   );
 

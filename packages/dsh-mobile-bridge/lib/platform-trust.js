@@ -41,7 +41,6 @@ export class PlatformTrustStore {
     origin;
     platformId;
     durability;
-    now;
     data;
     loaded = false;
     constructor(options) {
@@ -51,7 +50,6 @@ export class PlatformTrustStore {
         this.filePath = options.filePath;
         this.origin = options.origin;
         this.platformId = options.platformId;
-        this.now = options.now ?? Date.now;
         this.durability = { fileFsync: true, atomicRename: true, dirFsync: false };
         this.data = this.empty();
     }

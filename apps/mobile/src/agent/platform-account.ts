@@ -116,7 +116,6 @@ import {
   type WebhookSaveRequest,
   type WebhookSaveResponse,
   type WebhookTestResponse,
-  BOT_KEYSET_UPGRADE_REQUIRED_CODE,
   PLATFORM_APP_BOTS_PATH,
   PLATFORM_APP_PERSONAL_BOTS_PATH,
   PLATFORM_APP_PERSONAL_BOT_OPERATIONS_PATH,
@@ -153,7 +152,6 @@ import {
   type PlatformInstancePresence,
   type PlatformProfile,
   type PlatformProfilePasswordRequest,
-  type PlatformSigned,
   type PlatformTime,
   type PlatformTimeAnchor,
   type PlatformTimeRequest,
@@ -726,17 +724,6 @@ export class PlatformAccountClient {
 
   private clockSample(): PlatformClockSample {
     return { bootId: this.generation.bootId, monotonicMs: this.monotonic(), wallClockMs: this.clock() };
-  }
-
-  /**
-   * The ONLY time source handed to the protocol verifiers: a served wall-clock derived from a
-   * previously Ed25519-verified `POST /trust/time` anchor advanced within this boot. Returns null
-   * when no trusted anchor exists — callers MUST then fail closed rather than invent a time from a
-   * signed object's own issuance window (lease/keyset lifetime is a validity bound, not "now").
-   */
-  private verifiedTime(): PlatformTime | null {
-    const sample = this.sampleTrustedTime();
-    return sample.trusted ? sample : null;
   }
 
   private restoreTimeState(value: unknown): void {
@@ -1632,8 +1619,7 @@ export class PlatformAccountClient {
   /**
    * Lists authorized remote Bots for the current account via `GET /api/v1/app/bots`
    * using standard `app-register` device PoP. Gracefully degrades on older Gateways
-   * (`404 / 405 / 501` or challenge `400 request/invalid`, cached for this login) and
-   * on `503 bot/keyset-upgrade-required`.
+   * (`404 / 405 / 501` or challenge `400 request/invalid`, cached for this login).
    */
   async listBots(
     input: { signal?: AbortSignal; timeoutMs?: number } = {},
@@ -1676,22 +1662,15 @@ export class PlatformAccountClient {
         this.botsUnsupported = true;
         return ok({ supported: false, bots: [], reason: "gateway-unsupported" });
       }
-      if (res.status === 503 && res.code === BOT_KEYSET_UPGRADE_REQUIRED_CODE) {
-        return ok({ supported: false, bots: [], reason: "keyset-upgrade-required" });
-      }
       return res;
     }
     if (res.value.origin !== this.origin) {
       return fail("invalid-response", false);
     }
     if (res.value.status !== 200) {
-      const code = errorCodeFrom(res.value.body);
       if (res.value.status === 404 || res.value.status === 405 || res.value.status === 501) {
         this.botsUnsupported = true;
         return ok({ supported: false, bots: [], reason: "gateway-unsupported" });
-      }
-      if (res.value.status === 503 && code === BOT_KEYSET_UPGRADE_REQUIRED_CODE) {
-        return ok({ supported: false, bots: [], reason: "keyset-upgrade-required" });
       }
       return statusFailure(res.value.status, res.value.body);
     }

@@ -458,10 +458,8 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
     client.getScope() !== null,
   );
   const personal = botState?.personal;
-  const botKeysetUpgrade = botState?.directoryStatus === "keyset-upgrade-required";
   const canCreateBot = Boolean(
     botStore &&
-    !botKeysetUpgrade &&
     (personal?.createIntent || (personal && canCreatePersonalBot(personal))),
   );
   const hasBotSurface = Boolean(

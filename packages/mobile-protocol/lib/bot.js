@@ -111,7 +111,6 @@ export const BOT_ERROR_DEFINITIONS = {
     "permission/denied": { retryable: false, message: "bot authorization denied or revoked" },
     "personal/settings-conflict": { retryable: false, message: "personal bot instructions changed since they were loaded" },
     "authority/unavailable": { retryable: true, message: "fresh signed node policy unavailable" },
-    "bot/keyset-upgrade-required": { retryable: true, message: "gateway bot keyset has not been initialized yet" },
     "bot/personal-limit": { retryable: false, message: "personal bot count limit reached" },
     "bot/personal-unavailable": { retryable: true, message: "personal bot template or node is currently unavailable" },
     "turn/busy": { retryable: true, message: "another turn is already active for this bot and user" },
@@ -1706,7 +1705,6 @@ export const PLATFORM_BOT_CONNECT_PATH = "/api/v1/bot-connect";
 export const PLATFORM_APP_BOT_PUSH_PREFERENCES_PATH = "/api/v1/app/bot-push/preferences";
 export const PLATFORM_APP_BOT_PUSH_STATUS_PATH = "/api/v1/app/bot-push/status";
 export const PLATFORM_APP_BOT_PUSH_RESOLVE_PATH = "/api/v1/app/bot-push/resolve";
-export const BOT_KEYSET_UPGRADE_REQUIRED_CODE = "bot/keyset-upgrade-required";
 export const BOT_MIN_APP_VERSION = "0.7.0";
 export const BOT_NODE_PRESENCE_MS = 60_000;
 export const BOT_CONTROL_MAX_WAIT_MS = 25_000;

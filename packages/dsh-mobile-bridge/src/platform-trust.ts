@@ -56,7 +56,6 @@ export interface TrustStoreOptions {
   filePath: string;
   origin: string;
   platformId: string;
-  now?: () => number;
 }
 
 export class TrustSchemaError extends Error {
@@ -82,7 +81,6 @@ export class PlatformTrustStore {
   readonly origin: string;
   readonly platformId: string;
   durability: AuthorityDurability;
-  private readonly now: () => number;
   private data: TrustSnapshot;
   private loaded = false;
 
@@ -93,7 +91,6 @@ export class PlatformTrustStore {
     this.filePath = options.filePath;
     this.origin = options.origin;
     this.platformId = options.platformId;
-    this.now = options.now ?? Date.now;
     this.durability = { fileFsync: true, atomicRename: true, dirFsync: false };
     this.data = this.empty();
   }

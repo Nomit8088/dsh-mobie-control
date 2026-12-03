@@ -1,6 +1,6 @@
 # 本机 macOS 工具链
 
-状态：本机开发环境记录（2026-11-28 核对）。适用于当前仓库在本机的构建、测试与本地联调，不改变产品运行契约。外置盘完整清单见 `/Volumes/EXT-1TB/README.md`。
+状态：本机开发环境记录（2026-11-28 核对，2026-12-03 补充平台 root 密钥离线副本与 Bot 回源）。适用于当前仓库在本机的构建、测试与本地联调，不改变产品运行契约。外置盘完整清单见 `/Volumes/EXT-1TB/README.md`。
 
 ## 机器与目录
 
@@ -57,7 +57,7 @@ Docker Hub 直连在当前网络下会超时，Colima 已配置 `docker.m.daoclo
 | Android SDK | cmdline-tools 16111833、platform-tools 37.0.3、platforms android-36/android-37.0、build-tools 36.0.0/37.0.0、NDK 27.1.12297006、CMake 3.22.1 |
 | Go | 1.27.4 |
 | Gradle | 9.4.1（`gradle-home/`） |
-| 敏感文件 | `keys/official/`、`platform.env`；不要复制或提交 |
+| 敏感文件 | `keys/official/`（APK 签名与更新清单密钥）、`keys/platform-root/`（生产平台 root 密钥离线副本）、`platform.env`；不要复制或提交 |
 
 构建前设置：
 
@@ -68,6 +68,10 @@ export ANDROID_SDK_ROOT="$ANDROID_HOME"
 export GRADLE_USER_HOME=/Volumes/EXT-1TB/android-toolchain/gradle-home
 export PATH="$JAVA_HOME/bin:$ANDROID_HOME/platform-tools:$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
 ```
+
+### 平台 root 密钥离线副本
+
+`/Volumes/EXT-1TB/android-toolchain/keys/platform-root/platform-ed25519.pem` 是生产 Gateway `CETUS_PLATFORM_SIGNING_KEY_FILE`（`tx_server:/etc/cetus/keys/platform-ed25519.pem`）的副本，2026-12-03 复制并逐字节核对。它是平台签名信任的 root（kid `dc25f2f0d74db0e85cea5f97c9a7d074606171f264cfc4b266a818e4837fec32`），只签 keyset 文档与 root 轮换声明，并派生加密 leaf 私钥的密钥。目录内 README 记录 kid、文件摘要和不打印私钥的核对命令。root 轮换（`platform-trust-root-rotate`）后同步替换本副本并更新 README。职责与恢复规则见[签名信任运维](../gateway/operations.md#签名信任运维)。
 
 Release APK 继续使用 [build-android.sh](../../tools/android-env/build-android.sh)；该脚本默认读取 `CETUS_TOOLCHAIN=/Volumes/EXT-1TB/android-toolchain`，不要和通用工具链的 `TOOLCHAIN_ROOT` 混用。`sdkmanager` 单独运行前必须先设置 `JAVA_HOME`。
 
@@ -82,13 +86,23 @@ Release APK 继续使用 [build-android.sh](../../tools/android-env/build-androi
 | 位置 / 对象 | 用途与说明 |
 | --- | --- |
 | 镜像 `cetus-bot-runtime:local` | 基于 [deploy/bot-runtime/Dockerfile](../../deploy/bot-runtime/Dockerfile) 构建的 `arm64` 镜像（非 root `10001:10001`、Playwright Chromium Headless Shell rev 1255） |
-| `/Volumes/EXT-1TB/docker/bot-runtime/docker-compose.yml` | 单写者容器编排（`read_only: true`、`cap_drop: [ALL]`、`no-new-privileges:true`），宿主机仅回环绑定 `127.0.0.1:8788` |
+| `/Volumes/EXT-1TB/docker/bot-runtime/docker-compose.yml` | 单写者容器编排（`read_only: true`、`cap_drop: [ALL]`、`no-new-privileges:true`），宿主机仅回环绑定 `127.0.0.1:8788`；本机 `tailscale serve` 把它暴露到 tailnet |
 | `/Volumes/EXT-1TB/docker/bot-runtime/config/` | `bots.json`（对接 `https://www.timonstack.cloud`，含静态 `assistant` 与个人 Bot 模板 `personal-template`，`publicEndpoint` 预置 `wss://bot.timonstack.cloud/bot/v1`）与测试节点密钥 `node-ed25519.pem`（`noowners` VirtioFS 下 `0644` 供容器只读读取） |
 | `/Volumes/EXT-1TB/docker/bot-runtime/bot.env` | 模型供应商密钥占位符（当前留空；填入本地测试 Key 或启用本机 Ollama 后重启即可生效） |
 | Docker 命名卷 `cetus_bot_runtime_data` | Colima Linux VM 内部 `ext4` 卷（物理存储仍在 `/Volumes/EXT-1TB`），保障 `ledger.sqlite` / `mastra.sqlite` 的 WAL 与 `10001:10001` 权限 |
 | `/Volumes/EXT-1TB/docker/bot-runtime/backup.sh` | 调用容器内 `deploy/bot-runtime/backup-sqlite.mjs` 生成一致性双库快照并导出至 `backups/` |
 
-该部署仅用于本机开发联调与验收，不作为 7×24 生产环境（遵循下方安全边界）。真机通过公网 `/bot/v1` 接入前，需为独立子域名配置公网 DNS、公网 TLS 反代与回源隧道（如指向 `tx_server` Caddy 的反向转发）。
+该部署仅用于本机开发联调与验收，不作为 7×24 生产环境（遵循下方安全边界）。
+
+真机经公网 `wss://bot.timonstack.cloud/bot/v1` 接入，回源走 Tailscale，不再使用 SSH 反向隧道：
+
+| 环节 | 配置 |
+| --- | --- |
+| 公网入口 | `tx_server` 宿主机 Caddy 的 `bot.timonstack.cloud` 站点，只转发 `GET /bot/v1`，`reverse_proxy 100.102.47.126:8788`（本机 tailnet 地址） |
+| `tx_server` 入网 | Tailscale 节点 `tx-gateway`（100.73.54.92），`tailscale up --hostname=tx-gateway --accept-dns=false --accept-routes=false --shields-up`，不接受任何入站 tailnet 连接；需在 Tailscale 管理台关闭该节点的 key expiry |
+| 本机暴露 | `tailscale serve --bg --tcp 8788 tcp://127.0.0.1:8788`，仅 tailnet 可达；`tailscale serve status` 查看，`tailscale serve --tcp=8788 off` 关闭 |
+
+本机 Tailscale 登出或 `tailscale serve` 配置丢失时，公网 Bot 入口返回 502。排查顺序：`tailscale serve status`、`curl http://127.0.0.1:8788/healthz`、在 `tx_server` 上 `curl http://100.102.47.126:8788/healthz`。
 
 ## 仓库外参考源码（只读）
 
@@ -121,7 +135,7 @@ Android 工具链的 JDK/SDK/Go/Gradle 版本按现有工具链记录核对；�
 
 ## 安全边界
 
-- 外置盘未加密且挂载为 `noowners`：不要存放生产密钥、模型 API Key、Bot 节点私钥、用户聊天/记忆数据或长期运行数据库。
+- 外置盘未加密且挂载为 `noowners`（`0600` 权限不生效）：不要存放模型 API Key、Bot 节点私钥、用户聊天/记忆数据或长期运行数据库。生产密钥仅保留经确认的离线副本（`keys/official/`、`keys/platform-root/`），并另存一份异地离线介质。
 - `android-toolchain/keys/official/` 与 `platform.env` 是现有敏感文件，应放在加密卷或离线备份中；不要复制到共享工具链。
 - USB 外置盘可能断连或休眠，不适合 7×24 生产运行；生产 Bot 节点/数据库应使用内盘或服务器。
 - Colima 的 Unix socket 路径有 104 字符上限；`runtime/` 目录需保持在短路径下。

@@ -10,7 +10,6 @@ import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import {
-  BOT_KEYSET_UPGRADE_REQUIRED_CODE,
   BOT_MIN_APP_VERSION,
   BOT_NODE_IDENTITY_HEADER,
   BOT_NODE_POLL_HEADER,
@@ -473,6 +472,28 @@ test('Bot control plane, Console Relationships UI, orthogonal DSH/Bot isolation,
       assert.equal(ackRes.status, 200, JSON.stringify(ackRes.json));
       dshCursor = d.cursor;
     }
+
+    // Regression: after trust is rebuilt (the schema 15 migration clears the signature cache), the
+    // host's current policy is unverifiable. A drained poll must reissue it under a current dsh leaf.
+    const trustBundle = await sendHttp(server.port, 'GET', '/api/v1/trust/keys');
+    const dshKids = trustBundle.json.keyset.payload.keys.filter(key => key.domain === 'dsh').map(key => key.kid);
+    const idleBefore = await dshHostCall('GET', '/api/v1/bridge/control', { afterCursor: dshCursor, reconcileOperationIds: [], waitMs: 0 });
+    assert.equal(idleBefore.json.deliveries.length, 0, 'a host with a cached current policy stays idle');
+    const db = new DatabaseSync(dbPath);
+    db.exec("DELETE FROM platform_signed_delivery WHERE purpose='host-policy'");
+    db.close();
+    const reissue = await dshHostCall('GET', '/api/v1/bridge/control', { afterCursor: dshCursor, reconcileOperationIds: [], waitMs: 0 });
+    assert.equal(reissue.status, 200, JSON.stringify(reissue.json));
+    const fresh = reissue.json.deliveries[0];
+    assert.ok(fresh?.snapshot, 'a drained host with an uncached current policy gets a fresh policy');
+    assert.ok(dshKids.includes(fresh.snapshot.kid));
+    const freshResult = { operationId: fresh.operationId, status: 'applied', resultRevision: fresh.desiredRevision, controlCursor: fresh.cursor, error: null };
+    assert.equal((await dshHostCall('POST', '/api/v1/bridge/control-acks', {
+      ...freshResult, resultDigest: controlAckResultDigest(dshHostId, fresh, freshResult),
+    })).status, 200);
+    dshCursor = fresh.cursor;
+    const idleAfter = await dshHostCall('GET', '/api/v1/bridge/control', { afterCursor: dshCursor, reconcileOperationIds: [], waitMs: 0 });
+    assert.equal(idleAfter.json.deliveries.length, 0, 'once the reissued policy is cached the host stays idle');
   }
 
   // 1. Bot node registers itself (pending)
@@ -1074,6 +1095,30 @@ test('GitHub connection callback, shared Bot grants, encrypted credentials and r
     assert.equal((await nodeCall('POST', PLATFORM_BOT_NODE_CONTROL_ACKS_PATH, { body: { ...ack,
       resultDigest: sha256Hex(botNodeControlAckDigestBytes(nodeId, delivery.desiredRevision, ack)) } })).status, 200);
     cursor = delivery.cursor;
+  }
+
+  // Regression: after trust is rebuilt (the signature cache is cleared, as the schema 15
+  // migration does), the node's applied policy is unverifiable. A drained poll must issue a
+  // fresh revision signed by a current bot leaf instead of waiting for the old one to expire.
+  {
+    const trustBundle = await sendHttp(port, 'GET', '/api/v1/trust/keys');
+    const botKids = trustBundle.json.keyset.payload.keys.filter(key => key.domain === 'bot').map(key => key.kid);
+    const db = new DatabaseSync(dbPath);
+    const appliedBefore = db.prepare('SELECT applied_revision FROM platform_bot_nodes WHERE node_id=?').get(nodeId).applied_revision;
+    db.exec('DELETE FROM platform_bot_signed_delivery');
+    db.close();
+    const response = await nodeCall('GET', PLATFORM_BOT_NODE_CONTROL_PATH, { poll: { afterCursor: cursor, reconcileOperationIds: [], waitMs: 0 } });
+    assert.equal(response.status, 200, response.text);
+    const delivery = response.json.deliveries[0];
+    assert.ok(delivery?.snapshot, 'a drained node with an uncached applied policy gets a fresh policy');
+    assert.ok(delivery.desiredRevision > appliedBefore);
+    assert.ok(botKids.includes(delivery.snapshot.kid));
+    const ack = { operationId: delivery.operationId, status: 'applied', resultRevision: delivery.desiredRevision, controlCursor: delivery.cursor, error: null };
+    assert.equal((await nodeCall('POST', PLATFORM_BOT_NODE_CONTROL_ACKS_PATH, { body: { ...ack,
+      resultDigest: sha256Hex(botNodeControlAckDigestBytes(nodeId, delivery.desiredRevision, ack)) } })).status, 200);
+    cursor = delivery.cursor;
+    const idle = await nodeCall('GET', PLATFORM_BOT_NODE_CONTROL_PATH, { poll: { afterCursor: cursor, reconcileOperationIds: [], waitMs: 0 } });
+    assert.equal(idle.json.deliveries.length, 0, 'once the reissued policy is cached the node stays idle');
   }
 
   const appCall = (user, path, body) => appRequest(port, 'POST', path, { ...user, body });

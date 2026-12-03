@@ -128,10 +128,6 @@ export declare const BOT_ERROR_DEFINITIONS: {
         readonly retryable: true;
         readonly message: "fresh signed node policy unavailable";
     };
-    readonly "bot/keyset-upgrade-required": {
-        readonly retryable: true;
-        readonly message: "gateway bot keyset has not been initialized yet";
-    };
     readonly "bot/personal-limit": {
         readonly retryable: false;
         readonly message: "personal bot count limit reached";
@@ -927,7 +923,6 @@ export declare const PLATFORM_BOT_CONNECT_PATH: "/api/v1/bot-connect";
 export declare const PLATFORM_APP_BOT_PUSH_PREFERENCES_PATH: "/api/v1/app/bot-push/preferences";
 export declare const PLATFORM_APP_BOT_PUSH_STATUS_PATH: "/api/v1/app/bot-push/status";
 export declare const PLATFORM_APP_BOT_PUSH_RESOLVE_PATH: "/api/v1/app/bot-push/resolve";
-export declare const BOT_KEYSET_UPGRADE_REQUIRED_CODE: "bot/keyset-upgrade-required";
 export declare const BOT_MIN_APP_VERSION: "0.7.0";
 export declare const BOT_NODE_PRESENCE_MS: 60000;
 export declare const BOT_CONTROL_MAX_WAIT_MS: 25000;

@@ -4,6 +4,10 @@
 
 ## Unreleased
 
+- 移除 Bot 目录与连接对 `503 bot/keyset-upgrade-required` 的专门处理和「远端 Bot 需要新版安装包」提示。Gateway schema 15 起统一信任文档已不再返回该错误码，Bot 目录遇到 503 按普通可重试失败处理。
+
+## 0.7.3 · 2026-12-03 · versionCode 29
+
 - 手机横屏隐藏顶部状态栏，App 绘制至屏幕边缘，控件避开刘海和系统导航。DSH 首页可用顶栏按钮收起或展开电脑列表。工作台聊天默认使用紧凑顶栏，计划及活动可从顶栏唤出，详情从右侧浮出，消息使用更多空间，输入和操作在宽度足够时并排。Bots 首页把置顶项放到上方可横滑的快捷区。设置首页在宽度足够时提供两行两列的入口。[手机横屏](../../docs/app/usage.md#手机横屏)
 
 - 平台信任改用 root 签名的统一 keyset：首次接触固定 root，之后无需可信时钟即可应用新文档，离线超过文档有效期后自动恢复；文档超过 6 小时自动刷新，租约遇到未知 kid 时刷新后重试，验证时计入永久撤销的 kid。旧格式信任自动丢弃并重新引导。新增 `authority/signing-unavailable`、`trust/stale`、`auth/key-revoked` 的界面说明。需要配套 Gateway schema 15 并重新构建 APK。[平台协议](../../docs/shared/platform.md#签名信任与密钥轮换)

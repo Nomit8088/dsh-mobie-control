@@ -199,7 +199,6 @@ export class BotLedger {
         this.#db.exec(`
       CREATE TABLE IF NOT EXISTS node_trust_state (
         id INTEGER PRIMARY KEY CHECK (id = 1),
-        keyset_json TEXT,
         signed_policy_json TEXT,
         policy_revision INTEGER,
         policy_expires_at INTEGER,
@@ -410,8 +409,10 @@ export class BotLedger {
         if (!trustColNames.has("bot_trust_state_json")) {
             this.#db.exec("ALTER TABLE node_trust_state ADD COLUMN bot_trust_state_json TEXT;");
         }
-        if (!trustColNames.has("platform_keyset_json")) {
-            this.#db.exec("ALTER TABLE node_trust_state ADD COLUMN platform_keyset_json TEXT;");
+        // Pre-v15 single-key keyset columns; trust now lives in bot_trust_state_json only.
+        for (const legacy of ["keyset_json", "platform_keyset_json"]) {
+            if (trustColNames.has(legacy))
+                this.#db.exec(`ALTER TABLE node_trust_state DROP COLUMN ${legacy};`);
         }
         if (!trustColNames.has("control_cursor")) {
             this.#db.exec("ALTER TABLE node_trust_state ADD COLUMN control_cursor INTEGER NOT NULL DEFAULT 0;");
@@ -593,7 +594,7 @@ export class BotLedger {
         if (!parsed)
             throw new BotError("auth/invalid", "invalid TrustState");
         this.#db
-            .prepare("UPDATE node_trust_state SET bot_trust_state_json = ?, keyset_json = NULL, platform_keyset_json = NULL, updated_at = ? WHERE id = 1")
+            .prepare("UPDATE node_trust_state SET bot_trust_state_json = ?, updated_at = ? WHERE id = 1")
             .run(JSON.stringify(parsed), now);
     }
     getTrustState() {

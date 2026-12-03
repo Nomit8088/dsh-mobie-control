@@ -766,12 +766,17 @@ export class PlatformBots {
         const node = this.requireNode(nodeId);
         requirePlatform(afterCursor <= node.consumed_cursor, 'revision/conflict');
         this.cleanupRevocations(nodeId, now);
-        // Renew expiring or expired applied policy automatically when outbox is drained
+        // Renew expiring or expired applied policy automatically when outbox is drained.
+        // An applied policy with no signature in the current delivery cache was signed under
+        // trust this Gateway no longer holds (the cache is cleared when trust is rebuilt), so
+        // the node cannot verify it: issue a fresh revision instead of waiting for expiry.
         const currentSnapshot = this.appliedSnapshot(nodeId);
+        const unsignedUnderCurrentTrust = currentSnapshot !== null && !this.get(`SELECT 1 FROM platform_bot_signed_delivery WHERE purpose='bot-policy' AND object_id=?`, `${nodeId}:${currentSnapshot.policyRevision}`);
         if (node.next_cursor === node.consumed_cursor &&
             node.approval === 'approved' &&
             node.status === 'enabled' &&
-            ((currentSnapshot && currentSnapshot.expiresAt <= now + 60_000) || (node.applied_revision === 0 && node.desired_revision === 0))) {
+            ((currentSnapshot && (currentSnapshot.expiresAt <= now + 60_000 || unsignedUnderCurrentTrust))
+                || (node.applied_revision === 0 && node.desired_revision === 0))) {
             this.enqueuePolicy(now, nodeId, 'policy', platformId('op_'), false);
         }
         const refreshed = this.requireNode(nodeId);

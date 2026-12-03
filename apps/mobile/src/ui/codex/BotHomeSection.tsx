@@ -188,7 +188,6 @@ export function BotHomeSection({
   const personal = snapshot?.personal;
   const refreshing = snapshot?.refreshingDirectory === true || personal?.refreshing === true;
   const unsupported = status === "unsupported";
-  const keysetUpgrade = status === "keyset-upgrade-required";
 
   const [personalCollapsed, setPersonalCollapsed] = useState(false);
   const [managedCollapsed, setManagedCollapsed] = useState(false);
@@ -225,7 +224,7 @@ export function BotHomeSection({
   const livelyRowKey = visibleRows.find(row => row.status === "online" && (row.personalState === undefined || row.personalState === "ready"))?.key;
 
   const createIntent = personal?.createIntent ?? null;
-  const canCreate = Boolean(personal && canCreatePersonalBot(personal) && !keysetUpgrade);
+  const canCreate = Boolean(personal && canCreatePersonalBot(personal));
   const creation = personal?.directory?.creation;
   const remainingQuota = creation ? Math.max(0, creation.limit - creation.used) : 0;
   const quotaLabel =
@@ -249,7 +248,6 @@ export function BotHomeSection({
     allRows.length === 0 &&
     !createIntent &&
     !personal?.error &&
-    !keysetUpgrade &&
     (status === "ready" || unsupported) &&
     !personal?.refreshing;
 
@@ -410,23 +408,14 @@ export function BotHomeSection({
         </View>
       ) : null}
 
-      {keysetUpgrade ? (
-        <View style={styles.noticePad}>
-          <Card style={{ gap: metrics.space.xs }}>
-            <Text style={text(fonts.small, { color: colors.text, weight: "600" })}>远端 Bot 需要新版安装包</Text>
-            <Hint>请更新 Cetus 安装包后再访问远端 Bot。</Hint>
-          </Card>
-        </View>
-      ) : null}
-
-      {!unsupported && !keysetUpgrade && status === "loading" && allRows.length === 0 ? (
+      {!unsupported && status === "loading" && allRows.length === 0 ? (
         <View style={styles.loadingWrap}>
           <ActivityIndicator size="small" color={colors.textSecondary} />
           <Hint>正在加载 Bots…</Hint>
         </View>
       ) : null}
 
-      {!unsupported && !keysetUpgrade && errorText ? (
+      {!unsupported && errorText ? (
         <View style={styles.noticePad}>
           <Card style={{ gap: metrics.space.sm }}>
             <Text style={text(fonts.small, { color: colors.warn, weight: "600" })}>{errorText}</Text>
