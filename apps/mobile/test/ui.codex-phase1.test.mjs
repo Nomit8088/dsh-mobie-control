@@ -23,7 +23,7 @@ const hooks = registerHooks({
     const kind = url.slice(stubPrefix.length);
     const sources = {
       react: "export const useEffect = () => {}; export const useState = (v) => [typeof v === 'function' ? v() : v, () => {}];",
-      rn: "export const Dimensions = { addEventListener: () => ({ remove() {} }) }; export const StatusBar = { currentHeight: 24 };",
+      rn: "export const DeviceEventEmitter = { addListener: () => ({ remove() {} }) }; export const Dimensions = { addEventListener: () => ({ remove() {} }) }; export const StatusBar = { currentHeight: 24 };",
       native: "export const getNativeModule = () => ({});",
     };
     return { format: "module", shortCircuit: true, source: sources[kind] };
@@ -114,4 +114,16 @@ test("resolveScreenInsets merges StatusBar height, native insets, and safe floor
   assert.deepEqual(resolveScreenInsets(-10, { top: Number.NaN, bottom: -5 }), { top: 24, bottom: 12, ...edges });
   assert.deepEqual(resolveScreenInsets(24, { top: 30, bottom: 20, left: 48, right: 18 }), { top: 30, bottom: 20, left: 48, right: 18 });
   assert.deepEqual(resolveScreenInsets(24, { left: -1, right: Number.NaN }), { top: 24, bottom: 12, ...edges });
+});
+
+test("phone landscape drops the cached status height and keeps real cutout and navigation insets", () => {
+  assert.deepEqual(resolveScreenInsets(40, { landscapeFullscreen: true, left: 38, bottom: 20 }), {
+    top: 0, left: 38, right: 0, bottom: 20,
+  });
+  assert.deepEqual(resolveScreenInsets(40, { landscapeFullscreen: true, top: 8, right: 38 }), {
+    top: 8, left: 0, right: 38, bottom: 12,
+  });
+  assert.deepEqual(resolveScreenInsets(40, { landscapeFullscreen: false, top: 24 }), {
+    top: 40, left: 0, right: 0, bottom: 12,
+  });
 });

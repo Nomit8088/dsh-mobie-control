@@ -8,6 +8,8 @@
 
 从 Bots 首页左下角、Bot 设置或账号管理打开「连接应用」，可搜索应用、查看当前账号的连接。Gateway 配置 GitHub App 后，可连接自己的 GitHub 并为指定 Bot 选择仓库。[连接应用使用说明](../../docs/app/usage.md#连接应用)
 
+手机横屏隐藏顶部状态栏。DSH 首页的电脑侧栏可收起，聊天使用更大的阅读区，Bots 首页在列表上方显示置顶快捷项，设置首页按可用宽度排列入口。[手机横屏](../../docs/app/usage.md#手机横屏)
+
 - [使用说明](../../docs/app/usage.md)
 - [开发、构建与交付](../../docs/app/development.md)
 - [手机控制与本地助手](../../docs/app/device-control.md)

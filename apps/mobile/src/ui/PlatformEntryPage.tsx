@@ -1,5 +1,4 @@
 import type { ReactNode } from "react";
-import { StatusBar } from "expo-status-bar";
 import { Image, KeyboardAvoidingView, Platform, ScrollView, Text, View } from "react-native";
 import whaleMaid from "../../assets/brand/whale-maid.png";
 import { useTheme } from "../theme/ThemeProvider.tsx";
@@ -16,7 +15,6 @@ export function PlatformEntryPage({ title, children }: { title: string; children
 
   return (
     <KeyboardAvoidingView behavior={Platform.OS === "ios" ? "padding" : undefined} style={{ flex: 1, backgroundColor: colors.bg }}>
-      <StatusBar style={resolvedScheme === "dark" ? "light" : "dark"} />
       <ScrollView
         style={{ flex: 1 }}
         contentInsetAdjustmentBehavior="automatic"

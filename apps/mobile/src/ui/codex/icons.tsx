@@ -52,6 +52,14 @@ export function MenuIcon({ size = 18, color, style }: IconProps) {
   );
 }
 
+/** Window with a leading sidebar. */
+export function SidebarIcon({ size = 18, color, style }: IconProps) {
+  const ink = useIconColor(color, "text");
+  return <View style={[{ width: size, height: size * 0.8, borderWidth: 1.6, borderColor: ink, borderRadius: 3 }, style]}>
+    <View style={{ position: "absolute", left: size * 0.27, top: 0, bottom: 0, width: 1.6, backgroundColor: ink }} />
+  </View>;
+}
+
 /** Magnifier: ring + rotated handle. */
 export function SearchIcon({ size = 18, color, style }: IconProps) {
   const ink = useIconColor(color, "text");

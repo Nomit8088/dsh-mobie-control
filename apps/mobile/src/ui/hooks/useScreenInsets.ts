@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
-import { Dimensions, StatusBar } from "react-native";
-import { getNativeModule } from "../../../modules/dsh-mobile-native/index.ts";
+import { DeviceEventEmitter, Dimensions, StatusBar } from "react-native";
+import { getNativeModule, type NativeSystemBarInsets } from "../../../modules/dsh-mobile-native/index.ts";
 
 export interface ScreenInsets {
   readonly top: number;
@@ -18,14 +18,15 @@ function positiveInset(value: number | null | undefined): number {
 
 export function resolveScreenInsets(
   statusBarHeight?: number | null,
-  nativeInsets?: { top?: number | null; bottom?: number | null; left?: number | null; right?: number | null } | null,
+  nativeInsets?: NativeSystemBarInsets | null,
 ): ScreenInsets {
   const fallbackTop =
     typeof statusBarHeight === "number" && Number.isFinite(statusBarHeight) && statusBarHeight >= 0
       ? statusBarHeight
       : DEFAULT_TOP_INSET;
+  const top = positiveInset(nativeInsets?.top);
   return {
-    top: Math.max(fallbackTop, positiveInset(nativeInsets?.top)),
+    top: nativeInsets?.landscapeFullscreen === true ? top : Math.max(fallbackTop, top),
     bottom: Math.max(DEFAULT_BOTTOM_INSET, positiveInset(nativeInsets?.bottom)),
     left: positiveInset(nativeInsets?.left),
     right: positiveInset(nativeInsets?.right),
@@ -36,40 +37,42 @@ function sameInsets(left: ScreenInsets, right: ScreenInsets): boolean {
   return left.top === right.top && left.bottom === right.bottom && left.left === right.left && left.right === right.right;
 }
 
-/** Root padding. Left and right stay 0 until a cutout or gesture inset is reported. */
+/** Keeps controls inside system-bar and physical display-cutout boundaries. */
 export function screenEdges(insets: ScreenInsets): { paddingTop: number; paddingLeft: number; paddingRight: number } {
   return { paddingTop: insets.top, paddingLeft: insets.left, paddingRight: insets.right };
 }
-
-type OptionalInsetsModule = {
-  getSystemBarInsets?: () => Promise<{ top?: number; bottom?: number; left?: number; right?: number }>;
-};
 
 export function useScreenInsets(): ScreenInsets {
   const [insets, setInsets] = useState<ScreenInsets>(() => resolveScreenInsets(StatusBar.currentHeight));
 
   useEffect(() => {
     let active = true;
+    let revision = 0;
+    const apply = (nativeInsets: NativeSystemBarInsets) => {
+      const resolved = resolveScreenInsets(StatusBar.currentHeight, nativeInsets);
+      setInsets(previous => sameInsets(previous, resolved) ? previous : resolved);
+    };
     const sync = () => {
-      const base = resolveScreenInsets(StatusBar.currentHeight);
-      if (active) setInsets((previous) => (sameInsets(previous, base) ? previous : base));
+      const request = ++revision;
       try {
-        const native = getNativeModule() as OptionalInsetsModule;
-        if (typeof native.getSystemBarInsets !== "function") return;
-        void native.getSystemBarInsets().then((nativeInsets) => {
-          if (!active) return;
-          const resolved = resolveScreenInsets(StatusBar.currentHeight, nativeInsets);
-          setInsets((previous) => (sameInsets(previous, resolved) ? previous : resolved));
+        const native = getNativeModule();
+        void native.getSystemBarInsets?.().then(nativeInsets => {
+          if (active && request === revision) apply(nativeInsets);
         }).catch(() => undefined);
       } catch {
         // Native module unavailable in preview/non-Android hosts.
       }
     };
+    const nativeSubscription = DeviceEventEmitter.addListener("cetusSystemBarInsetsChanged", (nativeInsets: NativeSystemBarInsets) => {
+      ++revision;
+      apply(nativeInsets);
+    });
+    const dimensionsSubscription = Dimensions.addEventListener("change", sync);
     sync();
-    const subscription = Dimensions.addEventListener("change", sync);
     return () => {
       active = false;
-      subscription.remove();
+      nativeSubscription.remove();
+      dimensionsSubscription.remove();
     };
   }, []);
 

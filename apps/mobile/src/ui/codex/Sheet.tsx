@@ -22,7 +22,7 @@ export interface SheetProps {
   bottomInset: number;
   scroll?: boolean;
   avoidKeyboard?: boolean;
-  /** Landscape computer picker uses the trailing edge. Everything else stays a bottom sheet. */
+  /** Place a sheet at the trailing edge when vertical space is limited. */
   placement?: "bottom" | "end";
 }
 

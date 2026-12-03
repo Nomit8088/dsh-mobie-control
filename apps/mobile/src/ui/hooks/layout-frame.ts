@@ -1,11 +1,10 @@
 /**
- * Landscape layout sizes agreed in the review preview.
- * Trigger is the window itself: width greater than height. A manual toggle is not part of this.
- * Wide is only large enough to keep a session list beside the open chat.
+ * Landscape layout follows the window dimensions. Wide layouts have room to keep
+ * the session list beside the open chat.
  */
 
 export const LAYOUT = {
-  messageMaxWidth: 640,
+  messageMaxWidth: 900,
   detailWidth: 300,
   sessionListWidth: 260,
   railPhone: 200,

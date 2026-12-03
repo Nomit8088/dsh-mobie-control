@@ -72,15 +72,23 @@ export function CodexComposer({ value, onChange, selection, onSelectionChange, o
   const lineHeight = Math.round(fonts.body * 1.4);
   const verticalPadding = Math.max(4, Math.floor((INPUT_MIN_HEIGHT - lineHeight) / 2));
   const { width, height, fontScale } = useWindowDimensions();
+  const [composerWidth, setComposerWidth] = useState(0);
   const [measurement, setMeasurement] = useState({ text: "", height: INPUT_MIN_HEIGHT });
-  const contentLimit = Math.max(INPUT_MIN_HEIGHT, Math.min(lineHeight * 6 + verticalPadding * 2, Math.floor(height * 0.28)));
-  const lineFloor = value.split("\n").length * lineHeight + verticalPadding * 2;
-  const inputHeight = value ? Math.min(contentLimit, Math.max(INPUT_MIN_HEIGHT, lineFloor, measurement.height)) : INPUT_MIN_HEIGHT;
-  const stacked = expanded || modelControl !== undefined || permissionControl !== undefined;
+  const landscape = width > height;
+  const hasToolbar = expanded || modelControl !== undefined || permissionControl !== undefined;
   const toolCount = 1 + [onAttachments, onSendOptions, permissionControl, onVoice].filter(Boolean).length;
   const minimumToolbarWidth = (toolCount + Number(modelControl !== undefined)) * 44;
-  const gutter = Math.min(metrics.space.lg, Math.max(0, Math.floor((width - minimumToolbarWidth) / 2) - metrics.space.sm - 1));
-  const modelWidth = width - 2 * (gutter + metrics.space.sm + 1) - toolCount * 44;
+  // The session list, details, and safe insets can make this column narrower than the window.
+  const availableWidth = Math.min(composerWidth || width, width);
+  const gutter = Math.min(metrics.space.lg, Math.max(0, Math.floor((availableWidth - minimumToolbarWidth) / 2) - metrics.space.sm - 1));
+  const innerWidth = availableWidth - 2 * (gutter + metrics.space.sm + 1);
+  const minInputWidth = Math.max(144, Math.ceil(lineHeight * fontScale * 5));
+  const inlineToolbar = landscape && hasToolbar && !expanded && innerWidth >= minimumToolbarWidth + minInputWidth;
+  const stacked = hasToolbar && !inlineToolbar;
+  const contentLimit = Math.max(INPUT_MIN_HEIGHT, Math.min(lineHeight * (landscape ? 2 : 6) + verticalPadding * 2, Math.floor(height * 0.28)));
+  const lineFloor = value.split("\n").length * lineHeight + verticalPadding * 2;
+  const inputHeight = value ? Math.min(contentLimit, Math.max(INPUT_MIN_HEIGHT, lineFloor, measurement.height)) : INPUT_MIN_HEIGHT;
+  const modelWidth = inlineToolbar ? Math.min(160, innerWidth - toolCount * 44 - minInputWidth) : innerWidth - toolCount * 44;
   const modelIconOnly = modelWidth < 70 * (fonts.small / metrics.font.small) * fontScale;
   const model = modelControl && <Pressable accessibilityRole="button"
     accessibilityLabel={`模型设置，${modelControl.label}${modelControl.effort ? `，思考强度 ${modelControl.effort}` : ""}`}
@@ -101,7 +109,7 @@ export function CodexComposer({ value, onChange, selection, onSelectionChange, o
   </ComposerIconButton>;
   const input = <TextInput accessibilityLabel={inputLabel} accessibilityHint="回车换行，使用发送按钮提交"
     placeholder={placeholder} placeholderTextColor={colors.textTertiary} value={value} onChangeText={onChange}
-    editable={!disabled} multiline submitBehavior="newline" textAlignVertical="top"
+    editable={!disabled} multiline disableFullscreenUI={landscape} submitBehavior="newline" textAlignVertical="top"
     {...(typeof maxLength === "number" ? { maxLength } : {})}
     selection={selection} onSelectionChange={onSelectionChange && ((event) => onSelectionChange(event.nativeEvent.selection))}
     onFocus={onFocusChange && (() => onFocusChange(true))} onBlur={onFocusChange && (() => onFocusChange(false))}
@@ -147,7 +155,8 @@ export function CodexComposer({ value, onChange, selection, onSelectionChange, o
       {sending ? <ActivityIndicator size="small" color={colors.invert} /> : <ArrowUpIcon size={18} color={colors.invert} />}
     </ComposerIconButton>
   );
-  return <View style={{ backgroundColor: colors.bg, paddingHorizontal: gutter, paddingTop: metrics.space.xs,
+  return <View onLayout={({ nativeEvent }) => setComposerWidth(nativeEvent.layout.width)}
+    style={{ backgroundColor: colors.bg, paddingHorizontal: gutter, paddingTop: metrics.space.xs,
     paddingBottom: bottomInset, gap: metrics.space.xs, ...(expanded && { flex: 1 }) }}>
     {accessory}
     {suggestions}
@@ -155,12 +164,15 @@ export function CodexComposer({ value, onChange, selection, onSelectionChange, o
       {dock}
       <View style={{ minHeight: 56, borderRadius: stacked ? metrics.radius.sheet : metrics.radius.capsule,
         borderWidth: 1, borderColor: colors.capsuleBorder, backgroundColor: colors.capsule, paddingHorizontal: metrics.space.sm,
-        paddingVertical: metrics.space.xs, ...(expanded && { flex: 1 }), ...(stacked ? {} : { flexDirection: "row", alignItems: "center" }) }}>
-        {stacked ? <>
-          {input}
+        paddingVertical: metrics.space.xs, ...(expanded && { flex: 1 }),
+        ...(stacked ? {} : { flexDirection: "row", alignItems: inlineToolbar ? "flex-end" : "center" }) }}>
+        {!hasToolbar && attachment}
+        {input}
+        {hasToolbar ? (
           <View style={{ flexDirection: "row", alignItems: "center" }}>
             {attachment}
-            {model ?? <View style={{ flex: 1 }} />}
+            {inlineToolbar && model ? <View style={{ width: modelIconOnly ? 44 : modelWidth, flexDirection: "row" }}>{model}</View> : model}
+            {!inlineToolbar && !model && <View style={{ flex: 1 }} />}
             {permission}
             {voice}
             {onSendOptions ? <ComposerIconButton label="发送选项" disabled={disabled || !canSend} onPress={onSendOptions}>
@@ -168,7 +180,7 @@ export function CodexComposer({ value, onChange, selection, onSelectionChange, o
             </ComposerIconButton> : null}
             {send}
           </View>
-        </> : <>{attachment}{input}{voice}{send}</>}
+        ) : <>{voice}{send}</>}
       </View>
     </View>
   </View>;

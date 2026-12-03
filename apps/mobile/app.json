@@ -69,6 +69,7 @@
         }
       ],
       "./plugins/withSplashAppearance.js",
+      "./plugins/withLandscapeFullscreen.js",
       "./plugins/withSpeechPermission.js",
       "./plugins/withTailnet.js",
       "./plugins/withLoopbackCleartext.js"

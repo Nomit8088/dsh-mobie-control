@@ -1,5 +1,5 @@
 import { Component, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ErrorInfo, type ReactNode } from "react";
-import { AccessibilityInfo, Animated, AppState, Easing, StyleSheet, Text, View } from "react-native";
+import { AccessibilityInfo, Animated, AppState, Easing, Platform, StyleSheet, Text, View } from "react-native";
 import { StatusBar } from "expo-status-bar";
 import * as SplashScreen from "expo-splash-screen";
 
@@ -118,7 +118,6 @@ function BootSplash({ failed, initializing, connection }: { failed: boolean; ini
       pointerEvents={dismissed ? "none" : "auto"}
       style={[StyleSheet.absoluteFill, { backgroundColor: colors.bg, opacity: fade }]}
     >
-      <StatusBar style={resolvedScheme === "dark" ? "light" : "dark"} />
       {visible && reduceMotion !== null && <SplashAnimation scheme={resolvedScheme} still={reduceMotion} />}
       {visible && status !== null && !dismissed && (
         <Text accessibilityLiveRegion="polite" style={{ position: "absolute", top: "50%", marginTop: 60,
@@ -144,10 +143,22 @@ export default function App() {
   return (
     <ErrorBoundary>
       <ThemeProvider settingsStore={appearanceStore}>
+        <AppStatusBar />
         <BootApp />
       </ThemeProvider>
     </ErrorBoundary>
   );
+}
+
+function AppStatusBar() {
+  const { resolvedScheme } = useTheme();
+  const style = resolvedScheme === "dark" ? "light" : "dark";
+  useEffect(() => {
+    // React Native's declarative StatusBar defaults to showing the bar on mount.
+    // Android's activity handles visibility separately for landscape and modal windows.
+    if (Platform.OS === "android") StatusBar.setStyle(style);
+  }, [style]);
+  return Platform.OS === "android" ? null : <StatusBar style={style} />;
 }
 
 const noSubscription = () => () => {};
@@ -272,7 +283,6 @@ function ManagedSession({ deps, client, onBootError }: { deps: AppDependencies; 
 
 function AuthorizedShell({ deps, onBootError }: { deps: AppDependencies; onBootError: (failed: boolean) => void }) {
   const store = useMemo(() => createAppStore(deps), [deps]);
-  const { resolvedScheme } = useTheme();
   useEffect(() => {
     const sync = () => onBootError(store.getState().bootError !== undefined);
     sync();
@@ -296,7 +306,6 @@ function AuthorizedShell({ deps, onBootError }: { deps: AppDependencies; onBootE
     };
   }, [store, deps, onBootError]);
   return <AppStoreProvider store={store}>
-    <StatusBar style={resolvedScheme === "dark" ? "light" : "dark"} />
     <AppNavigator />
   </AppStoreProvider>;
 }

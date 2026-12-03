@@ -2,7 +2,7 @@ import { platformPushStatusLabel, unsupportedPlatformPush } from "../store/platf
 import { summarizeAccountWebhooks } from "../store/platform-webhooks.ts";
 import type { WebhookView } from "@dsh-mobile/protocol";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
-import { Image, Pressable, Text, TextInput, View, useWindowDimensions } from "react-native";
+import { Image, Pressable, StyleSheet, Text, TextInput, View, useWindowDimensions } from "react-native";
 
 import whaleMark from "../../assets/brand/whale-maid.png";
 import { useNotificationSettings } from "../native/notification-settings.ts";
@@ -26,8 +26,10 @@ import { CodexSwitch } from "../ui/codex/Controls.tsx";
 import { DiagnosticsCard } from "../ui/codex/DiagnosticsCard.tsx";
 import { InfoIcon, LaptopIcon, RefreshIcon } from "../ui/codex/icons.tsx";
 import { ManagementGroup, ManagementHero, ManagementPage, ManagementRow } from "../ui/codex/ManagementPage.tsx";
-import { ActionButton, text } from "../ui/codex/Primitives.tsx";
+import { ActionButton, Card, text } from "../ui/codex/Primitives.tsx";
 import { metrics, useCodexColors, useCodexFonts, useCodexFontScale } from "../ui/codex/tokens.ts";
+import { resolveLayoutFrame } from "../ui/hooks/layout-frame.ts";
+import { useScreenInsets } from "../ui/hooks/useScreenInsets.ts";
 import { AppUpdateCard } from "../update/AppUpdateCard.tsx";
 import { APP_BUILD_LABEL, APP_VERSION_FALLBACK } from "../version.ts";
 
@@ -63,27 +65,90 @@ const SERVICE_REASONS: Record<NonNullable<PlatformBackgroundServiceState["reason
   startFailed: "后台服务启动失败",
 };
 
+const SETTINGS_MENU_MAX_WIDTH = 800;
+const SETTINGS_MENU_COLUMN_MIN_WIDTH = 230;
+
 export function SettingsScreen() {
   const back = useAppStore((state) => state.back);
   const navigate = useAppStore((state) => state.navigate);
   const version = useAppStore((state) => state.appVersion) ?? APP_VERSION_FALLBACK;
+  const { width, height, fontScale: systemFontScale } = useWindowDimensions();
+  const { landscape } = resolveLayoutFrame(width, height);
+  const { left, right } = useScreenInsets();
+  const appFontScale = useCodexFontScale();
+  const menuWidth = Math.min(SETTINGS_MENU_MAX_WIDTH, width - left - right - 2 * metrics.space.lg);
+  const twoColumns = menuWidth >= 2 * SETTINGS_MENU_COLUMN_MIN_WIDTH * appFontScale * systemFontScale + metrics.space.sm;
+
+  const notifications = (
+    <ManagementRow label="通知与后台" subtitle="系统通知权限、Webhook 与后台连接" leading={<SettingsGlyph kind="bell" />}
+      onPress={() => navigate({ name: "settings_notifications" })} />
+  );
+  const phone = (
+    <ManagementRow label="手机能力与授权" leading={<SettingsGlyph kind="phone" />}
+      onPress={() => navigate({ name: "device_control" })} />
+  );
+  const appearance = (
+    <ManagementRow label="外观与显示" leading={<SettingsGlyph kind="sun" />}
+      onPress={() => navigate({ name: "settings_appearance" })} />
+  );
+  const about = (
+    <ManagementRow label="关于与更新" leading={<InfoIcon size={18} />} value={`v${version}`}
+      onPress={() => navigate({ name: "settings_about" })} />
+  );
+
   return (
-    <ManagementPage title="设置" onBack={back}>
-      <ManagementGroup title="通用">
-        <ManagementRow label="通知与后台" subtitle="系统通知权限、Webhook 与后台连接" leading={<SettingsGlyph kind="bell" />}
-          onPress={() => navigate({ name: "settings_notifications" })} />
-        <ManagementRow label="手机能力与授权" leading={<SettingsGlyph kind="phone" />}
-          onPress={() => navigate({ name: "device_control" })} />
-        <ManagementRow label="外观与显示" leading={<SettingsGlyph kind="sun" />}
-          onPress={() => navigate({ name: "settings_appearance" })} />
-      </ManagementGroup>
-      <ManagementGroup title="应用">
-        <ManagementRow label="关于与更新" leading={<InfoIcon size={18} />} value={`v${version}`}
-          onPress={() => navigate({ name: "settings_about" })} />
-      </ManagementGroup>
+    <ManagementPage title="设置" onBack={back} columns={false}>
+      {landscape ? (
+        <View style={settingsStyles.landscapeMenu}>
+          {twoColumns ? <>
+            <View style={settingsStyles.shortcutRow}>
+              <Card style={settingsStyles.shortcut}>{notifications}</Card>
+              <Card style={settingsStyles.shortcut}>{phone}</Card>
+            </View>
+            <View style={settingsStyles.shortcutRow}>
+              <Card style={settingsStyles.shortcut}>{appearance}</Card>
+              <Card style={settingsStyles.shortcut}>{about}</Card>
+            </View>
+          </> : (
+            <ManagementGroup>
+              {notifications}
+              {phone}
+              {appearance}
+              {about}
+            </ManagementGroup>
+          )}
+        </View>
+      ) : <>
+        <ManagementGroup title="通用">
+          {notifications}
+          {phone}
+          {appearance}
+        </ManagementGroup>
+        <ManagementGroup title="应用">{about}</ManagementGroup>
+      </>}
     </ManagementPage>
   );
 }
+
+const settingsStyles = StyleSheet.create({
+  landscapeMenu: {
+    width: "100%",
+    maxWidth: SETTINGS_MENU_MAX_WIDTH,
+    alignSelf: "center",
+    gap: metrics.space.sm,
+  },
+  shortcutRow: {
+    flexDirection: "row",
+    gap: metrics.space.sm,
+  },
+  shortcut: {
+    flex: 1,
+    minWidth: 0,
+    justifyContent: "center",
+    padding: 0,
+    overflow: "hidden",
+  },
+});
 
 export function SettingsNotificationsScreen() {
   const back = useAppStore((state) => state.back);

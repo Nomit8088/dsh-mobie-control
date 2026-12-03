@@ -1,4 +1,3 @@
-import { StatusBar } from "expo-status-bar";
 import { useEffect, useMemo, useState } from "react";
 import { BackHandler, FlatList, Keyboard, Text, View } from "react-native";
 
@@ -6,7 +5,6 @@ import { buildChatRows } from "../chat/index.ts";
 import { createChatDemo, DEMO_APPROVAL_TOOL, DEMO_FILE_MARKDOWN, DEMO_FILE_NAME, DEMO_PROMPT } from "../chat/demo.ts";
 import { transcriptRows, type TranscriptRow } from "../chat/transcript.ts";
 import type { ChatToolItem } from "../contracts/chat.ts";
-import { useTheme } from "../theme/ThemeProvider.tsx";
 import { ApprovalRequestCard } from "../ui/codex/ApprovalRequestCard.tsx";
 import { ChatRow } from "../ui/codex/ChatRows.tsx";
 import { CodexComposer, ComposerIconButton } from "../ui/codex/Composer.tsx";
@@ -36,7 +34,6 @@ function ChatDemoVisit({ onBack, onRestart }: { onBack: () => void; onRestart: (
   const colors = useCodexColors();
   const fonts = useCodexFonts();
   const insets = useScreenInsets();
-  const { resolvedScheme } = useTheme();
   const [demo] = useState(createChatDemo);
   const [{ chat, phase }, setSnapshot] = useState(demo.getSnapshot);
   const [draft, setDraft] = useState(DEMO_PROMPT);
@@ -92,7 +89,6 @@ function ChatDemoVisit({ onBack, onRestart }: { onBack: () => void; onRestart: (
 
   const waiting = phase !== "idle";
   return <View style={{ flex: 1, backgroundColor: colors.bg, ...screenEdges(insets) }}>
-    <StatusBar style={resolvedScheme === "dark" ? "light" : "dark"} />
     <View style={{ paddingHorizontal: metrics.space.sm, paddingVertical: metrics.space.xs, flexDirection: "row", alignItems: "center",
       gap: metrics.space.sm, backgroundColor: colors.bgHeader, borderBottomWidth: 1, borderBottomColor: colors.border }}>
       <ComposerIconButton label="返回登录" onPress={() => { Keyboard.dismiss(); onBack(); }}>

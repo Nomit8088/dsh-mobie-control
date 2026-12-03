@@ -31,7 +31,7 @@ import { overlayLabels, useOverlayState } from "../ui/codex/PlatformAccountContr
 import { ActionButton, Hint, ListRow, text } from "../ui/codex/Primitives.tsx";
 import { CodexSheet, Drawer, SheetRow } from "../ui/codex/Sheet.tsx";
 import { WorkbenchBotsSection } from "../ui/codex/WorkbenchBotsSection.tsx";
-import { DotIcon, FileIcon, GearIcon, InboxIcon, LaptopIcon, MenuIcon, PlusIcon, PowerIcon, RefreshIcon, SearchIcon, SparkIcon } from "../ui/codex/icons.tsx";
+import { DotIcon, FileIcon, GearIcon, InboxIcon, LaptopIcon, MenuIcon, PlusIcon, PowerIcon, RefreshIcon, SearchIcon, SidebarIcon, SparkIcon } from "../ui/codex/icons.tsx";
 import { failureLabel, foregroundConnectRetryMs, homeConnectionLabel, instanceAvailability } from "../ui/codex/platform-account-view.ts";
 import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
 import { ToastHost } from "../ui/components/ToastHost.tsx";
@@ -138,12 +138,14 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
   const [botQuery, setBotQuery] = useState("");
   const [connectionsOpen, setConnectionsOpen] = useState(false);
   const [computerPicker, setComputerPicker] = useState(false);
+  const [computerRailOpen, setComputerRailOpen] = useState(true);
   const [inboxOpen, setInboxOpen] = useState(false);
   const [inboxOpening, setInboxOpening] = useState<string | null>(null);
   const [overviewRequest, setOverviewRequest] = useState(0);
   const [overview, setOverview] = useState<ReadonlyMap<string, PlatformHostOverview | "loading" | "unavailable">>(new Map());
   const [overviewBusy, setOverviewBusy] = useState(false);
   const computerOffset = useRef(0);
+  const computerColumnOffset = useRef(0);
 
   const cancelDial = useCallback(() => {
     dial.current?.controller.abort();
@@ -506,9 +508,13 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
   });
   function workbenchChrome(onSearch?: () => void) {
     return <>
-      <View style={styles.header}>
+      <View style={[styles.header, frame.landscape && styles.compactHeader]}>
         <View style={styles.headerLeftGroup}>
           <MenuButton label="打开菜单" onPress={() => { Keyboard.dismiss(); setDrawer(true); }}><MenuIcon color={colors.text} /></MenuButton>
+          {frame.landscape ? <MenuButton label={computerRailOpen ? "收起电脑列表" : "展开电脑列表"}
+            expanded={computerRailOpen} onPress={() => setComputerRailOpen(open => !open)}>
+            <SidebarIcon color={computerRailOpen ? colors.text : colors.textSecondary} />
+          </MenuButton> : null}
         </View>
         <WhaleModeSwitcher
           mode="workbench"
@@ -540,9 +546,9 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
     </>;
   }
   function computerColumn() {
-    return <View style={[styles.computerColumn, { width: frame.railWidth, borderRightColor: colors.hairline }]}>
+    return <View style={[styles.computerColumn, { width: frame.railWidth, borderRightColor: colors.hairline, paddingBottom: insets.bottom }]}>
       <Text style={text(fonts.tiny, { color: colors.textTertiary, weight: "600", marginHorizontal: metrics.space.sm, marginTop: metrics.space.xs })}>电脑</Text>
-      <ComputerRail offset={computerOffset} vertical>
+      <ComputerRail offset={computerColumnOffset} vertical>
         {computerChips}
       </ComputerRail>
       <Pressable accessibilityRole="button" accessibilityLabel="电脑管理与任务概览" onPress={() => { Keyboard.dismiss(); setComputerPicker(true); }}
@@ -599,24 +605,9 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
     </View>}
   </>;
   const refreshingBots = botState?.refreshingDirectory === true || personal?.refreshing === true;
-  const botHomeSection = showBotHome && botStore ? <BotHomeSection
-    snapshot={botState}
-    botStore={botStore}
-    prefs={botPrefs}
-    prefsStore={botPrefsStore}
-    hasWorkbench={hasWorkbench}
-    onOpenBot={openBot}
-    onCreateBot={openCreateBot}
-    onOpenDrawer={() => { Keyboard.dismiss(); setDrawer(true); }}
-    onRefresh={refreshBotsAndDirectory}
-    onToast={showToast}
-    searchQuery={botQuery}
-    rail={frame.landscape ? { width: frame.railWidth, refreshing: refreshingBots, onRefresh: refreshBotsAndDirectory } : undefined}
-  /> : null;
-
   return <View style={{ flex: 1, backgroundColor: colors.bg, ...screenEdges(insets) }}>
     {showBotHome && botStore ? <>
-      <View style={styles.header}>
+      <View style={[styles.header, frame.landscape && styles.compactHeader]}>
         <View style={styles.headerLeftGroup}>
           <MenuButton label="打开菜单" onPress={() => { Keyboard.dismiss(); setDrawer(true); }}><MenuIcon color={colors.text} /></MenuButton>
         </View>
@@ -652,11 +643,24 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
         </View>
       </View>
       <KeyboardViewport>
-        {frame.landscape ? botHomeSection : <ScrollView style={{ flex: 1 }} keyboardShouldPersistTaps="handled"
+        <ScrollView style={{ flex: 1 }} keyboardShouldPersistTaps="handled"
           refreshControl={<RefreshControl refreshing={refreshingBots} onRefresh={refreshBotsAndDirectory}
             colors={[colors.text]} tintColor={colors.text} />}>
-          {botHomeSection}
-        </ScrollView>}
+          <BotHomeSection
+            snapshot={botState}
+            botStore={botStore}
+            prefs={botPrefs}
+            prefsStore={botPrefsStore}
+            hasWorkbench={hasWorkbench}
+            onOpenBot={openBot}
+            onCreateBot={openCreateBot}
+            onOpenDrawer={() => { Keyboard.dismiss(); setDrawer(true); }}
+            onRefresh={refreshBotsAndDirectory}
+            onToast={showToast}
+            searchQuery={botQuery}
+            compact={frame.landscape}
+          />
+        </ScrollView>
         <BotHomeToolbar query={botQuery} onQueryChange={setBotQuery} onOpenConnections={() => {
           Keyboard.dismiss();
           setConnectionsOpen(true);
@@ -666,7 +670,7 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
     </> : frame.landscape ? <>
       {workbenchChrome(openLandscapeSearch)}
       <View style={{ flex: 1, flexDirection: "row", minHeight: 0 }}>
-        {computerColumn()}
+        {computerRailOpen ? computerColumn() : null}
         <View style={{ flex: 1, minWidth: 0 }}>
           {connectionNote}
           {businessPanel ?? offlineWorkbench}
@@ -782,35 +786,33 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
   </View>;
 }
 
-function MenuButton({ label, children, onPress, disabled = false }: {
+function MenuButton({ label, children, onPress, disabled = false, expanded }: {
   label: string;
   children: ReactNode;
   onPress: () => void;
   disabled?: boolean;
+  expanded?: boolean;
 }) {
   const colors = useCodexColors();
-  return <Pressable accessibilityRole="button" accessibilityLabel={label} accessibilityState={{ disabled }} disabled={disabled} onPress={onPress}
-    style={({ pressed }) => [styles.icon, { backgroundColor: pressed ? colors.bgRow : "transparent", opacity: disabled ? 0.45 : 1 }]}>
+  return <Pressable accessibilityRole="button" accessibilityLabel={label} accessibilityState={{ disabled, ...(expanded !== undefined && { expanded }) }}
+    disabled={disabled} onPress={onPress}
+    style={({ pressed }) => [styles.icon, { backgroundColor: pressed || expanded ? colors.bgRow : "transparent", opacity: disabled ? 0.45 : 1 }]}>
     {children}
   </Pressable>;
 }
 
 function ComputerRail({ offset, vertical = false, children }: { offset: RefObject<number>; vertical?: boolean; children: ReactNode }) {
   const scroll = useRef<ComponentRef<typeof ScrollView>>(null);
-  const initialOffset = useRef({ x: offset.current, y: 0 }).current;
+  const initialOffset = useRef(vertical ? { x: 0, y: offset.current } : { x: offset.current, y: 0 }).current;
   const restored = useRef(false);
-  if (vertical) {
-    return <ScrollView keyboardShouldPersistTaps="handled" style={{ flex: 1 }} contentContainerStyle={styles.computerColumnChips}>
-      {children}
-    </ScrollView>;
-  }
-  return <ScrollView ref={scroll} horizontal fadingEdgeLength={28} showsHorizontalScrollIndicator={false} keyboardShouldPersistTaps="handled"
-    style={styles.computerScroll} contentContainerStyle={styles.computerChips} contentOffset={initialOffset} scrollEventThrottle={32}
-    onScroll={({ nativeEvent }) => { offset.current = nativeEvent.contentOffset.x; }}
+  return <ScrollView ref={scroll} horizontal={!vertical} fadingEdgeLength={vertical ? 0 : 28} showsHorizontalScrollIndicator={false}
+    keyboardShouldPersistTaps="handled" style={styles.computerScroll}
+    contentContainerStyle={vertical ? styles.computerColumnChips : styles.computerChips} contentOffset={initialOffset} scrollEventThrottle={32}
+    onScroll={({ nativeEvent }) => { offset.current = vertical ? nativeEvent.contentOffset.y : nativeEvent.contentOffset.x; }}
     onContentSizeChange={() => {
       if (restored.current) return;
       restored.current = true;
-      if (initialOffset.x > 0) scroll.current?.scrollTo({ x: initialOffset.x, animated: false });
+      if (initialOffset.x > 0 || initialOffset.y > 0) scroll.current?.scrollTo({ ...initialOffset, animated: false });
     }}>
     {children}
   </ScrollView>;
@@ -878,6 +880,7 @@ function ComputerPickerRow({ title, iconKey, mode, status, summary, selected, co
 const styles = StyleSheet.create({
   // Both sides share the free width equally, so the centre lockup stays centred however many buttons each side holds.
   header: { minHeight: 56, flexDirection: "row", alignItems: "center", paddingHorizontal: metrics.space.md },
+  compactHeader: { minHeight: 48 },
   headerLeftGroup: { flex: 1, flexDirection: "row", alignItems: "center", justifyContent: "flex-start" },
   headerRightGroup: { flex: 1, flexDirection: "row", alignItems: "center", justifyContent: "flex-end", gap: 2 },
   overlayNoteRow: { paddingHorizontal: metrics.space.lg, paddingBottom: 2 },

@@ -104,10 +104,10 @@ function bootFixture({ loaded = true, scheme = "dark", initializing = false, con
     },
   };
   const BootSplash = new Function(
-    ...Object.keys(react), "Animated", "AccessibilityInfo", "element", "StyleSheet", "Easing", "SplashAnimation", "useTheme", "CODEX_COLORS", "StatusBar", "hideNativeSplash", "setTimeout", "clearTimeout", "Text", "SPLASH_MIN_VISIBLE_MS", "SPLASH_CONNECTION_WAIT_MS", "SPLASH_EXIT_MS",
+    ...Object.keys(react), "Animated", "AccessibilityInfo", "element", "StyleSheet", "Easing", "SplashAnimation", "useTheme", "CODEX_COLORS", "hideNativeSplash", "setTimeout", "clearTimeout", "Text", "SPLASH_MIN_VISIBLE_MS", "SPLASH_CONNECTION_WAIT_MS", "SPLASH_EXIT_MS",
     `${compiled}\nreturn BootSplash;`,
   )(
-    ...Object.values(react), Animated, AccessibilityInfo, element, { absoluteFill: {} }, { out: (value) => value, quad: {} }, "SplashAnimation", () => theme, { dark: { bg: "#000000" }, light: { bg: "#FFFFFF" } }, "StatusBar", () => { hidden++; },
+    ...Object.values(react), Animated, AccessibilityInfo, element, { absoluteFill: {} }, { out: (value) => value, quad: {} }, "SplashAnimation", () => theme, { dark: { bg: "#000000" }, light: { bg: "#FFFFFF" } }, () => { hidden++; },
     (callback, delay) => { const id = ++nextTimer; timers.set(id, { callback, at: clock + delay }); return id; },
     (id) => timers.delete(id), "Text", SPLASH_MIN_VISIBLE_MS, SPLASH_CONNECTION_WAIT_MS, SPLASH_EXIT_MS,
   );
@@ -127,6 +127,8 @@ function bootFixture({ loaded = true, scheme = "dark", initializing = false, con
   flush();
   return {
     get output() { return output; }, get hidden() { return hidden; }, get removedListener() { return removedListener; }, timers, exits,
+    get mascot() { return output?.children.find(child => child?.type === "SplashAnimation"); },
+    get status() { return output?.children.find(child => child?.type === "Text")?.children[0]; },
     themeLoaded(scheme) { theme = { settingsLoaded: true, resolvedScheme: scheme }; dirty = true; flush(); },
     layout() { output.props.onLayout(); flush(); },
     async motion(enabled) { resolveMotion(enabled); await Promise.resolve(); flush(); },
@@ -153,7 +155,7 @@ test("native splash hands off on layout and the quick path has a 650 ms minimum"
   assert.equal(boot.timers.size, 0, "time behind the native window must not consume playback");
   boot.layout();
   assert.equal(boot.hidden, 1);
-  assert.equal(boot.output.children[1].props.still, false);
+  assert.equal(boot.mascot.props.still, false);
   boot.advance(SPLASH_MIN_VISIBLE_MS - 1);
   assert.equal(boot.exits.length, 0);
   boot.layout();
@@ -176,13 +178,12 @@ test("saved appearance is ready before native handoff or visible playback starts
   assert.equal(boot.hidden, 0);
   assert.equal(boot.timers.size, 0);
   assert.equal(boot.exits.length, 0);
-  assert.equal(boot.output.children[1], false);
+  assert.equal(boot.mascot, undefined);
   boot.themeLoaded("light");
   assert.equal(boot.hidden, 1);
   assert.equal(boot.output.props.style[1].backgroundColor, "#FFFFFF");
-  assert.equal(boot.output.children[0].props.style, "dark");
-  assert.equal(boot.output.children[1].props.scheme, "light");
-  assert.equal(boot.output.children[1].props.still, false);
+  assert.equal(boot.mascot.props.scheme, "light");
+  assert.equal(boot.mascot.props.still, false);
   boot.advance(SPLASH_MIN_VISIBLE_MS - 1);
   assert.equal(boot.exits.length, 0);
   boot.advance(1);
@@ -193,14 +194,14 @@ test("saved appearance is ready before native handoff or visible playback starts
 test("platform phases update the same splash and release it as soon as admission settles", async () => {
   const boot = bootFixture({ initializing: true });
   boot.layout();
-  assert.equal(boot.output.children[1], false, "an unresolved motion setting must not draw a preliminary mascot");
+  assert.equal(boot.mascot, undefined, "an unresolved motion setting must not draw a preliminary mascot");
   await boot.motion(false);
   boot.advance(SPLASH_MIN_VISIBLE_MS);
-  assert.equal(boot.output.children[2].children[0], "正在启动 Cetus…");
+  assert.equal(boot.status, "正在启动 Cetus…");
   boot.progress("正在查询手机登记");
-  assert.equal(boot.output.children[2].children[0], "正在查询手机登记");
+  assert.equal(boot.status, "正在查询手机登记");
   boot.progress("正在连接托管网络");
-  assert.equal(boot.output.children[2].children[0], "正在连接托管网络");
+  assert.equal(boot.status, "正在连接托管网络");
   assert.equal(boot.hidden, 1);
   assert.equal(boot.exits.length, 0);
   boot.progress(null);
@@ -258,7 +259,7 @@ test("system reduced motion shows still art while waiting and skips the minimum 
   const boot = bootFixture({ connection: "正在连接托管网络" });
   await boot.motion(true);
   boot.layout();
-  assert.equal(boot.output.children[1].props.still, true);
+  assert.equal(boot.mascot.props.still, true);
   boot.progress(null);
   assert.equal(boot.output, null);
   assert.equal(boot.exits.length, 0);
@@ -267,7 +268,7 @@ test("system reduced motion shows still art while waiting and skips the minimum 
   changed.motionChanged(true);
   await changed.motion(false);
   changed.layout();
-  assert.equal(changed.output.children[1].props.still, true, "a stale initial query cannot override a live preference event");
+  assert.equal(changed.mascot.props.still, true, "a stale initial query cannot override a live preference event");
   changed.unmount();
 });
 

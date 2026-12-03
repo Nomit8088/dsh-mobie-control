@@ -40,11 +40,11 @@ const { CodexComposer, ComposerIconButton } = await import(composerUrl);
 const { JobStopButton } = await import(jobUrl);
 hooks.deregister();
 
-function fixture(width = 390) {
+function fixture(width = 390, height = 800) {
   let cursor = 0;
   const slots = [];
   const runtime = {
-    dimensions: { width, height: 800, fontScale: 1 },
+    dimensions: { width, height, fontScale: 1 },
     useState(value) {
       const index = cursor++;
       if (!(index in slots)) slots[index] = value;
@@ -85,6 +85,28 @@ test('model and send stay in one toolbar with or without the turn-only action', 
   const narrow = allNodes(compose(320, noop)).find((node) => node.props?.accessibilityLabel?.startsWith('模型设置'));
   assert.equal(narrow.props.style({}).minWidth, 44);
   assert.equal(children(children(narrow)[0])[0].type, 'SlidersIcon');
+});
+
+test('landscape puts the chat input alongside controls when the measured column has room', () => {
+  const render = fixture(844, 390);
+  const props = {
+    value: '', onChange: noop, onSend: noop, onSendOptions: noop, onAttachments: noop, onVoice: noop,
+    modelControl: { label: 'DeepSeek V4.1 Flash', onPress: noop },
+    permissionControl: { label: '权限预设', onPress: noop }, sendLabel: '发送消息', bottomInset: 0,
+  };
+  const compose = () => render(CodexComposer, props);
+  const capsule = (root) => allNodes(root).find((node) => children(node).some((child) => child.type === 'TextInput'));
+  const initial = compose();
+  const input = children(capsule(initial)).find((child) => child.type === 'TextInput');
+  assert.equal(input.props.disableFullscreenUI, true);
+  assert.equal(capsule(initial).props.style.flexDirection, 'row');
+  assert.equal(allNodes(initial).some((node) => node.props?.label === '发送选项'), true);
+  assert.equal(allNodes(initial).some((node) => node.props?.label === '发送消息'), true);
+
+  initial.props.onLayout({ nativeEvent: { layout: { width: 360 } } });
+  const narrower = compose();
+  assert.equal(capsule(narrower).props.style.flexDirection, undefined);
+  assert.equal(allNodes(narrower).some((node) => node.props?.label === '发送消息'), true);
 });
 
 test('stop sends only on a second press within three seconds', (context) => {

@@ -68,6 +68,7 @@ import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
 import { ToastHost } from "../ui/components/ToastHost.tsx";
 import { isLandscapeDetailSheet } from "../ui/hooks/layout-frame.ts";
 import { KeyboardViewport } from "../ui/hooks/KeyboardViewport.tsx";
+import { MessageColumn } from "../ui/hooks/MessageColumn.tsx";
 import { screenEdges, useScreenInsets } from "../ui/hooks/useScreenInsets.ts";
 import { useKeyboardOpen, useLayoutFrame } from "../ui/hooks/useLayoutFrame.ts";
 import { useComposerTrigger } from "../ui/hooks/useComposerTrigger.ts";
@@ -107,8 +108,8 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
   const insets = useScreenInsets();
   const frame = useLayoutFrame();
   const keyboardOpen = useKeyboardOpen();
-  const [landscapeHeaderCollapsed, setLandscapeHeaderCollapsed] = useState(false);
-  const [landscapeProgressCollapsed, setLandscapeProgressCollapsed] = useState(false);
+  const [landscapeHeaderCollapsed, setLandscapeHeaderCollapsed] = useState(true);
+  const [landscapeProgressCollapsed, setLandscapeProgressCollapsed] = useState(true);
   const showToast = useAppStore((storeState) => storeState.showToast);
   const pluginClipboard = useAppStore((storeState) => storeState.deps.pluginClipboard);
   const platformOutbox = useAppStore((storeState) => storeState.deps.platformOutbox);
@@ -1859,15 +1860,26 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
     </View>
   </>;
 
-  const detailOpen = frame.landscape && sheet !== null && isLandscapeDetailSheet(sheet);
-  const compactHeader = frame.landscape && landscapeHeaderCollapsed;
+  const landscapeDetail = frame.landscape && sheet !== null && isLandscapeDetailSheet(sheet);
+  const detailOpen = frame.wide && landscapeDetail;
+  const compactHeader = frame.landscape && (landscapeHeaderCollapsed || keyboardOpen);
   const showProgressRecall = frame.landscape && landscapeProgress && landscapeProgressCollapsed && !keyboardOpen;
   const titleBlock = compactHeader
-    ? <Text accessibilityRole="header" numberOfLines={1} style={text(fonts.header, { color: colors.text, weight: "600" })}>{title}</Text>
+    ? <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm }}>
+      <Text accessibilityRole="header" numberOfLines={1} style={text(fonts.header, { color: colors.text, weight: "600", flexShrink: 1 })}>{title}</Text>
+      <Text accessibilityLiveRegion="polite" numberOfLines={1} style={text(fonts.tiny, {
+        color: avatarStatus === "approval" ? colors.warn : colors.textSecondary, maxWidth: "45%", flexShrink: 1,
+      })}>{taskLabel}</Text>
+    </View>
     : headerText;
-  return <View style={{ flex: 1, backgroundColor: colors.bg, ...screenEdges(insets) }}>
-    <View style={{ paddingHorizontal: metrics.space.sm, paddingVertical: metrics.space.xs, flexDirection: "row", alignItems: "center",
-      gap: metrics.space.xs, backgroundColor: colors.bgHeader, borderBottomWidth: 1, borderBottomColor: colors.border }}>
+  const edges = screenEdges(insets);
+  const headerPadding = compactHeader ? 2 : metrics.space.xs;
+  return <View style={{ flex: 1, backgroundColor: colors.bg, ...(!frame.landscape && edges) }}>
+    <View style={{ paddingLeft: metrics.space.sm + (frame.landscape ? edges.paddingLeft : 0),
+      paddingRight: metrics.space.sm + (frame.landscape ? edges.paddingRight : 0),
+      paddingTop: headerPadding + (frame.landscape ? edges.paddingTop : 0), paddingBottom: headerPadding,
+      flexDirection: "row", alignItems: "center", gap: metrics.space.xs,
+      backgroundColor: colors.bgHeader, borderBottomWidth: 1, borderBottomColor: colors.border }}>
       <ComposerIconButton label="返回会话列表" onPress={() => { speechRef.current?.cancel(); Keyboard.dismiss(); onBack(); }}>
         <ChevronLeftIcon size={18} color={colors.text} />
       </ComposerIconButton>
@@ -1878,7 +1890,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
       }} />}
       {pendingCount > 0 && state.following ? <Pressable accessibilityRole="button"
         accessibilityLabel={`${title}，${sessionContext}，查看待处理事项，${taskLabel}`} onPress={jumpToLatest}
-        style={({ pressed }) => ({ flex: 1, minWidth: 0, minHeight: 44, paddingVertical: metrics.space.xs, justifyContent: "center", opacity: pressed ? 0.72 : 1 })}>
+        style={({ pressed }) => ({ flex: 1, minWidth: 0, minHeight: 44, paddingVertical: compactHeader ? 0 : metrics.space.xs, justifyContent: "center", opacity: pressed ? 0.72 : 1 })}>
         {titleBlock}
       </Pressable> : <View style={{ flex: 1, minWidth: 0, paddingVertical: metrics.space.xs, justifyContent: "center" }}>{titleBlock}</View>}
       {showStop && <ComposerIconButton label="停止当前会话运行" disabled={busy} onPress={stop}>
@@ -1889,7 +1901,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
           backgroundColor: pressed ? colors.bgPill : "transparent" })}>
         <Text numberOfLines={1} style={text(fonts.tiny, { color: colors.textSecondary, weight: "600" })}>{progressRecall}</Text>
       </Pressable> : null}
-      {frame.landscape ? <ComposerIconButton label={compactHeader ? "唤出顶栏" : "收起顶栏"} onPress={() => setLandscapeHeaderCollapsed((collapsed) => !collapsed)}>
+      {frame.landscape && !keyboardOpen ? <ComposerIconButton label={compactHeader ? "展开会话信息" : "收起会话信息"} onPress={() => setLandscapeHeaderCollapsed((collapsed) => !collapsed)}>
         <View style={compactHeader ? undefined : { transform: [{ rotate: "180deg" }] }}><ChevronDownIcon size={14} color={colors.textSecondary} /></View>
       </ComposerIconButton> : null}
       <ComposerIconButton label="会话详情" onPress={openSessionDetails}>
@@ -1897,7 +1909,9 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
       </ComposerIconButton>
     </View>
     {!frame.landscape && sessionPanels}
-    <View style={{ flex: 1, flexDirection: "row", minHeight: 0 }}>
+    <View style={{ flex: 1, flexDirection: "row", minHeight: 0, ...(frame.landscape && {
+      paddingLeft: edges.paddingLeft, paddingRight: edges.paddingRight,
+    }) }}>
     {frame.wide ? <WideSessionColumn state={state} busy={busy} onOpen={(id) => {
       if (id === sessionId || busy) return;
       Keyboard.dismiss();
@@ -1906,7 +1920,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
     }} /> : null}
     <View style={{ flex: 1, minWidth: 0 }}>
     <KeyboardViewport>
-      <View style={frame.landscape ? { flex: 1, width: "100%", maxWidth: frame.messageMaxWidth, alignSelf: "center" } : { flex: 1 }}>
+      <MessageColumn>
       {landscapePanels}
       <View style={{ flex: 1, position: "relative" }}>
       <FlatList<TranscriptRow> ref={transcriptRef} inverted data={rows} extraData={expandedTools} keyExtractor={(row) => row.key} style={{ flex: 1 }} keyboardShouldPersistTaps="handled"
@@ -2017,7 +2031,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
           {queueDock}
            {sheet === null && showNotice(busy ? "操作提交中…" : notice)}
         </View>}
-      </View>
+      </MessageColumn>
     </KeyboardViewport>
     </View>
     {detailOpen && sheet !== null && isLandscapeDetailSheet(sheet) ? <ChatDetailPanel title={sheet === "plan" ? planTitle : sheetTitles[sheet]} onClose={closeSheet}
@@ -2066,6 +2080,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
     {!detailOpen && sheet !== null && sheet !== "model" && sheet !== "permission" && sheet !== "preset" && sheet !== "commands" && sheet !== "preview" && (
       <CodexSheet visible onClose={closeSheet} onBack={sheetStack.length > 1 ? popSheet : undefined}
         title={sheet === "plan" ? planTitle : sheetTitles[sheet]} bottomInset={insets.bottom}
+        placement={landscapeDetail ? "end" : "bottom"}
         headerAction={sheet === "activity" && canReadActivities ? <ComposerIconButton label="刷新活动" disabled={busy} onPress={refreshActivity}>
           <RefreshIcon color={colors.textSecondary} />
         </ComposerIconButton> : undefined}

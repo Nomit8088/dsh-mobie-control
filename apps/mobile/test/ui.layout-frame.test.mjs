@@ -19,7 +19,6 @@ test("resolveLayoutFrame uses the phone rail below the wide breakpoint and a ses
   assert.equal(phone.wide, false);
   assert.equal(phone.twoColumns, true);
   assert.equal(phone.railWidth, 200);
-  assert.equal(phone.messageMaxWidth, 640);
   assert.equal(phone.detailWidth, 300);
 
   const narrow = resolveLayoutFrame(680, 360);
@@ -30,6 +29,7 @@ test("resolveLayoutFrame uses the phone rail below the wide breakpoint and a ses
   assert.equal(wide.wide, true);
   assert.equal(wide.railWidth, 240);
   assert.equal(wide.sessionListWidth, 260);
+  assert.equal(wide.messageMaxWidth, 900);
 });
 
 test("landscape detail sheets are the session panel, not pickers or full-screen previews", () => {

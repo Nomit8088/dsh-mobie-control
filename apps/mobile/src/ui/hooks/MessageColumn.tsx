@@ -7,7 +7,7 @@ import { useLayoutFrame } from "./useLayoutFrame.ts";
 export function MessageColumn({ children }: { children: ReactNode }) {
   const frame = useLayoutFrame();
   return (
-    <View style={frame.landscape
+    <View style={frame.wide
       ? { flex: 1, width: "100%", maxWidth: frame.messageMaxWidth, alignSelf: "center" }
       : { flex: 1 }}>
       {children}
