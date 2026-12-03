@@ -81,7 +81,7 @@ import { useBotHomePrefs } from "../ui/hooks/useBotHomePrefs.ts";
 import { MessageColumn } from "../ui/hooks/MessageColumn.tsx";
 import { screenEdges, useScreenInsets } from "../ui/hooks/useScreenInsets.ts";
 import { ManagedBotAppearanceSheet } from "./ManagedBotAppearanceSheet.tsx";
-import { AppConnectionsModal } from "./AppConnectionsScreen.tsx";
+import { AppConnectionsModal, BotConnectorSettingsRows, type BotConnectorRoute } from "./AppConnectionsScreen.tsx";
 import { PersonalBotSettings } from "./PersonalBotSettings.tsx";
 
 export interface BotChatScreenProps {
@@ -235,7 +235,7 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
   const canConnect = lifecycle === undefined || lifecycle === "ready";
 
   const [detailsOpen, setDetailsOpen] = useState(false);
-  const [managedDetailsPage, setManagedDetailsPage] = useState<"menu" | "connections" | "appearance">("menu");
+  const [managedDetailsPage, setManagedDetailsPage] = useState<"menu" | "appearance" | BotConnectorRoute>("menu");
   const [deliverablesSheetOpen, setDeliverablesSheetOpen] = useState(false);
   const [draft, setDraft] = useState("");
   const draftRef = useRef("");
@@ -1185,8 +1185,9 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
           }}
           onClose={() => setDetailsOpen(false)}
         />
-      ) : detailsOpen && managedDetailsPage === "connections" && platformAccount && !revoked ? (
-        <AppConnectionsModal client={platformAccount} target={{ nodeId, botId, displayName: title }} onClose={() => setManagedDetailsPage("menu")} />
+      ) : detailsOpen && typeof managedDetailsPage !== "string" && platformAccount && !revoked ? (
+        <AppConnectionsModal {...managedDetailsPage} client={platformAccount} target={{ nodeId, botId, displayName: title }}
+          onClose={() => setManagedDetailsPage("menu")} />
       ) : detailsOpen && managedDetailsPage === "appearance" && canEditManagedAppearance && prefsStore ? (
         <ManagedBotAppearanceSheet
           key={currentBotKey}
@@ -1203,7 +1204,7 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
       ) : (
         <CodexSheet
           visible={detailsOpen}
-          title="Bot 详情"
+          title="Bot 设置与详情"
           bottomInset={insets.bottom}
           onClose={() => {
             setManagedDetailsPage("menu");
@@ -1238,7 +1239,7 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
               <SheetRow title="更换形象" onPress={() => setManagedDetailsPage("appearance")} />
             ) : null}
             {session && !revoked && (liveEntry || cachedEntry || active?.context) ? (
-              <SheetRow title="连接应用" onPress={() => setManagedDetailsPage("connections")} />
+              <BotConnectorSettingsRows onOpen={setManagedDetailsPage} />
             ) : null}
 
             {workbenchToggle ? (

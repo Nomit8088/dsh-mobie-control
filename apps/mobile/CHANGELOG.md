@@ -4,6 +4,7 @@
 
 ## Unreleased
 
+- 个人与托管 Bot 的「Bot 设置与详情」增加 GitHub 直达入口，可连接账号、保存仓库和撤销当前 Bot 的访问。「更多连接器」显示当前 Bot 的授权状态及待接入应用。「连接应用」集中管理账号级连接，仍可断开整个 GitHub 账号。[连接应用](../../docs/app/usage.md#连接应用)
 - 移除 Bot 目录与连接对 `503 bot/keyset-upgrade-required` 的专门处理和「远端 Bot 需要新版安装包」提示。Gateway schema 15 起统一信任文档已不再返回该错误码，Bot 目录遇到 503 按普通可重试失败处理。
 
 ## 0.7.3 · 2026-12-03 · versionCode 29

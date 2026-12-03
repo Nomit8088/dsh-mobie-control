@@ -23,6 +23,7 @@ const mocks = {
   "AppStoreProvider.tsx": "export const useAppStore = selector => selector(globalThis.connectionTest.store);",
   "KeyboardViewport.tsx": "export const KeyboardViewport = 'KeyboardViewport';",
   "SearchField.tsx": "export const SearchField = 'SearchField';",
+  "Sheet.tsx": "export const SheetRow = 'SheetRow';",
   "icons.tsx": ["ChatBubbleIcon", "ClockIcon", "CodeBracketsIcon", "FileIcon", "GlobeIcon", "MailIcon", "SearchIcon"]
     .map(name => `export const ${name} = '${name}';`).join("\n"),
   "ManagementPage.tsx": ["ManagementGroup", "ManagementHero", "ManagementPage", "ManagementRow", "ManagementTile"]
@@ -50,7 +51,7 @@ const hooks = registerHooks({
     return next(url, context);
   },
 });
-const { AppConnectionsModal } = await import(root);
+const { AppConnectionsModal, BotConnectorSettingsRows } = await import(root);
 hooks.deregister();
 
 const tick = () => new Promise(resolve => setImmediate(resolve));
@@ -65,7 +66,7 @@ function fixture() {
   let registration = { registrationId: "registration", epoch: 1 };
   let session = { platformOrigin: "https://cetus.example", platformId: "platform", accountId: "alice", loginSessionId: "alice-login",
     deviceId: "device", deviceKeyFingerprint: "key" };
-  let current, cursor, tree, closed = false, alert;
+  let current, cursor, tree, closed = false, alert, settingsTarget, settingsOpen = false;
   const listeners = new Set(), fibers = new Map(), effects = [], requests = [], urls = [];
   const noSubscription = () => () => {};
   let handle = () => ok(initial), open = () => Promise.resolve();
@@ -101,7 +102,15 @@ function fixture() {
       effects.push(() => { previous?.cleanup?.(); entry.cleanup = fn(); });
     },
   };
-  const props = { client, onClose: () => { closed = true; } };
+  const props = { client, onClose: () => {
+    if (settingsTarget) settingsOpen = true;
+    else closed = true;
+  } };
+  const openConnector = route => {
+    props.target = settingsTarget;
+    props.initialConnectorId = route.initialConnectorId;
+    settingsOpen = false;
+  };
   function render(node, path, seen) {
     if (Array.isArray(node)) return node.map((child, index) => render(child, `${path}.${index}`, seen));
     if (!node || typeof node !== "object") return node;
@@ -124,7 +133,10 @@ function fixture() {
   function repaint() {
     globalThis.connectionTest = runtime;
     const seen = new Set();
-    tree = closed ? null : render({ type: AppConnectionsModal, props }, "root", seen);
+    const rootNode = settingsOpen
+      ? { type: BotConnectorSettingsRows, props: { onOpen: openConnector } }
+      : { type: AppConnectionsModal, props };
+    tree = closed ? null : render(rootNode, "root", seen);
     for (const [name, slots] of fibers) if (!seen.has(name)) {
       for (const slot of slots) slot?.cleanup?.();
       fibers.delete(name);
@@ -140,16 +152,20 @@ function fixture() {
     if (Array.isArray(node)) return node.map(item => text(item ?? null)).join(" ");
     return typeof node === "string" ? node : node?.children ? text(node.children) : "";
   }
+  function lookup(label) {
+    return nodes().find(node => node.props.label === label || node.props.accessibilityLabel === label || node.props.title === label)?.props;
+  }
   function get(label) {
-    const result = nodes().find(node => node.props.label === label || node.props.accessibilityLabel === label);
+    const result = lookup(label);
     assert.ok(result, `Missing ${label} in ${text()}`);
-    return result.props;
+    return result;
   }
   async function press(label) { const node = get(label); assert.ok(!node.disabled); node.onPress(); await flush(); }
   async function confirm() { alert.at(-1).onPress(); alert = null; await flush(); }
   async function back() { nodes().find(node => node.type === "ManagementPage").props.onBack(); await flush(); }
   function appState(value) { runtime.appState = value; for (const callback of listeners) callback(value); }
-  return { requests, urls, props, get, text, press, confirm, back, appState, flush,
+  return { requests, urls, get, lookup, text, press, confirm, back, appState, flush,
+    openSettings: target => { settingsTarget = target; settingsOpen = true; },
     setHandler: value => { handle = value; }, setOpen: value => { open = value; },
     setRegistration: value => { registration = value; }, setSession: value => { session = value; },
     dispose: () => { closed = true; repaint(); delete globalThis.connectionTest; },
@@ -191,6 +207,7 @@ test("returning before the browser result keeps the attempt and the same login c
     f.setHandler(({ action, attemptId }) => {
       if (action === "start") return ok({ action, attemptId: "attempt", authorizationUrl: "https://github.com/login/oauth/authorize?state=demo" });
       if (action === "status") { assert.equal(attemptId, "attempt"); return ok({ action, state, connectionId: state === "connected" ? connector.connectionId : null }); }
+      if (action === "disconnect") return ok({ action, connectionId: connector.connectionId });
       return ok(directory);
     });
     await f.flush();
@@ -210,15 +227,22 @@ test("returning before the browser result keeps the attempt and the same login c
     await f.press("检查授权结果");
     assert.deepEqual(f.actions(), ["list", "start", "status", "status", "list"]);
     assert.match(f.text(), /GitHub 授权已完成/);
+    assert.match(f.text(), /在 Bot 设置中打开 GitHub/);
+    assert.equal(f.lookup("保存仓库授权"), undefined);
+    await f.press("断开 GitHub 账号");
+    await f.confirm();
+    assert.equal(f.actions().at(-1), "disconnect");
     await f.back();
-    assert.ok(f.get("已连接 1 个"));
+    assert.ok(f.get("已连接 0 个"));
   } finally { opening.resolve(); f.dispose(); }
 });
 
-test("empty repos guide installation, refresh on return and use exact Bot IDs for grant and revoke", async () => {
+test("Bot settings opens GitHub directly and keeps grants scoped to that Bot", async () => {
   const f = fixture();
   try {
-    let connection = { ...connector }, resources = [];
+    f.openSettings(support);
+    const otherGrant = { nodeId: research.nodeId, botId: research.botId, resourceIds: ["2:20"] };
+    let connection = { ...connector, grants: [otherGrant] }, resources = [];
     let installation = null;
     f.setHandler(input => {
       const { action } = input;
@@ -232,15 +256,16 @@ test("empty repos guide installation, refresh on return and use exact Bot IDs fo
           assert.equal(input.revision, connection.revision);
           assert.equal(input.nodeId, support.nodeId);
           assert.equal(input.botId, support.botId);
-          connection = { ...connection, revision: connection.revision + 1,
-            grants: input.resourceIds.length ? [{ nodeId: input.nodeId, botId: input.botId, resourceIds: input.resourceIds }] : [] };
+          connection = { ...connection, revision: connection.revision + 1, grants: input.resourceIds.length
+            ? [otherGrant, { nodeId: input.nodeId, botId: input.botId, resourceIds: input.resourceIds }] : [otherGrant] };
           return ok({ action, connection });
-        case "disconnect": return ok({ action, connectionId: connection.connectionId });
+        default: assert.fail(`Unexpected ${action} request`);
       }
     });
     await f.flush();
     await f.press("GitHub");
-    await f.press("支持 Bot");
+    assert.match(f.text(), /支持 Bot/);
+    assert.equal(f.lookup("断开 GitHub 账号"), undefined);
     assert.match(f.text(), /在目标账号或组织安装/);
     await f.press("打开 GitHub 安装页面");
     assert.deepEqual(f.urls, ["https://github.com/settings/installations"]);
@@ -258,24 +283,31 @@ test("empty repos guide installation, refresh on return and use exact Bot IDs fo
     f.get("授权 team/private").onValueChange(true);
     await f.flush();
     await f.press("保存仓库授权");
-    assert.deepEqual(connection.grants[0].resourceIds, ["1:10"]);
+    assert.deepEqual(connection.grants[1].resourceIds, ["1:10"]);
+    await f.back();
+    await f.press("更多连接器");
+    assert.equal(f.get("GitHub").value, "已授权 1 个仓库");
+    assert.equal(f.get("Gmail").value, "待接入");
+    await f.press("Gmail");
+    assert.match(f.text(), /此连接器尚未接入/);
+    await f.back();
+    await f.press("GitHub");
     await f.press("撤销此 Bot 的访问");
     await f.confirm();
-    assert.deepEqual(connection.grants, []);
-    await f.press("断开连接");
-    await f.confirm();
+    assert.deepEqual(connection.grants, [otherGrant]);
     await f.back();
-    assert.ok(f.get("已连接 0 个"));
+    assert.equal(f.get("GitHub").value, "未授权此 Bot");
   } finally { f.dispose(); }
 });
 
 test("a Bot context only edits the matching node and a cross-origin authorization never opens", async () => {
   const f = fixture();
   try {
-    f.props.target = support;
-    let connection = { ...connector };
+    f.openSettings(support);
+    let connection = { ...connector }, enabled = true;
     f.setHandler(input => {
-      if (input.action === "list") return ok({ ...initial, bots: [research, support], connections: connection ? [connection] : [] });
+      if (input.action === "list") return ok({ ...initial, enabledConnectors: enabled ? ["github"] : [],
+        bots: [research, support], connections: connection ? [connection] : [] });
       if (input.action === "resources") return ok({ action: "resources", connectionId: connector.connectionId, revision: 1,
         resources: [{ id: "1:10", label: "team/private" }] });
       assert.equal(input.action, "start");
@@ -288,6 +320,11 @@ test("a Bot context only edits the matching node and a cross-origin authorizatio
     assert.ok(!f.text().includes("研究 Bot"));
     assert.ok(f.get("授权 team/private"));
     connection = null;
+    enabled = false;
+    await f.press("刷新");
+    assert.equal(f.get("连接 GitHub").disabled, true);
+    assert.match(f.text(), /此平台尚未启用 GitHub/);
+    enabled = true;
     await f.press("刷新");
     await f.press("连接 GitHub");
     assert.deepEqual(f.urls, []);

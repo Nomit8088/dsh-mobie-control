@@ -8,25 +8,21 @@ import { SearchField } from "../ui/codex/SearchField.tsx";
 import {
   connectionBotResources,
   connectionFailure,
-  sameConnectionBot,
   type ConnectionBot,
   type ConnectionBotTarget,
   type ConnectionResources,
 } from "./app-connections-model.ts";
 import type { AppConnectionsView } from "./useAppConnections.ts";
 
-export function AppConnectionManagement({ connection, bots, target, enabled, view }: {
+export function AppConnectionManagement({ connection, bot, target, enabled, view }: {
   connection: AppConnection;
-  bots: readonly ConnectionBot[];
+  bot?: ConnectionBot;
   target?: ConnectionBotTarget;
   enabled: boolean;
   view: AppConnectionsView;
 }) {
-  const [selection, setSelection] = useState<ConnectionBot | null>(null);
-  const chosen = target ?? selection;
-  const bot = chosen ? bots.find(candidate => sameConnectionBot(candidate, chosen)) : undefined;
   const canEdit = enabled && connection.state === "connected";
-  const confirmDisconnect = () => Alert.alert("断开 GitHub 连接？", "断开后，所有 Bot 对此连接的仓库访问权限都会撤销。", [
+  const confirmDisconnect = () => Alert.alert("断开 GitHub 账号？", "断开后，所有 Bot 对此连接的仓库访问权限都会撤销。", [
     { text: "取消", style: "cancel" },
     { text: "断开", style: "destructive", onPress: () => view.run(async signal => {
       const result = await view.request({ action: "disconnect", connectionId: connection.connectionId, revision: connection.revision }, signal);
@@ -39,23 +35,18 @@ export function AppConnectionManagement({ connection, bots, target, enabled, vie
   ]);
 
   return <>
-    <ManagementGroup title="连接">
+    <ManagementGroup title="GitHub 账号">
       <ManagementRow label={connection.label} value={connection.state === "connected" ? "已连接" : "需重新授权"} />
     </ManagementGroup>
     {connection.state === "reauthorize" && enabled ? (
       <ActionButton label="重新授权" onPress={view.start} disabled={view.busy || view.attemptId !== null} />
     ) : null}
-    {target ? null : bots.length ? <ManagementGroup title="选择 Bot">
-      {bots.map(candidate => {
-        const count = connectionBotResources(connection, candidate).length;
-        const status = bot && sameConnectionBot(candidate, bot) ? "已选择" : count ? `${count} 个仓库` : "未授权";
-        return <ManagementRow key={`${candidate.nodeId}:${candidate.botId}`} label={candidate.displayName} value={status}
-          disabled={view.busy} onPress={() => setSelection(candidate)} />;
-      })}
-    </ManagementGroup> : <Hint>当前账号暂无可授权的 Bot。</Hint>}
-    {target && !bot ? <Hint>此 Bot 当前不可授权，请刷新后检查可用状态。</Hint> : null}
     {bot ? <GrantEditor key={`${bot.nodeId}:${bot.botId}:${connection.revision}`} connection={connection} bot={bot} canEdit={canEdit} view={view} /> : null}
-    <ActionButton label="断开连接" variant="danger" disabled={view.busy} onPress={confirmDisconnect} />
+    {target && !bot ? <Hint>此 Bot 当前不可授权，请刷新后检查可用状态。</Hint> : null}
+    {!target ? <>
+      <Hint>在 Bot 设置中打开 GitHub，为该 Bot 选择仓库或撤销访问。</Hint>
+      <ActionButton label="断开 GitHub 账号" variant="danger" disabled={view.busy} onPress={confirmDisconnect} />
+    </> : null}
   </>;
 }
 

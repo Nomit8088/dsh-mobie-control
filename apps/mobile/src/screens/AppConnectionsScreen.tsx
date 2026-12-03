@@ -10,9 +10,10 @@ import { SearchField } from "../ui/codex/SearchField.tsx";
 import { ChatBubbleIcon, ClockIcon, CodeBracketsIcon, FileIcon, GlobeIcon, MailIcon, SearchIcon } from "../ui/codex/icons.tsx";
 import { ManagementGroup, ManagementHero, ManagementPage, ManagementRow, ManagementTile } from "../ui/codex/ManagementPage.tsx";
 import { ActionButton, Card, Hint, Pill, text } from "../ui/codex/Primitives.tsx";
+import { SheetRow } from "../ui/codex/Sheet.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
 import { AppConnectionManagement } from "./AppConnectionManagement.tsx";
-import type { ConnectionBotTarget } from "./app-connections-model.ts";
+import { connectionBotResources, sameConnectionBot, type ConnectionBotTarget } from "./app-connections-model.ts";
 import { useAppConnections } from "./useAppConnections.ts";
 
 interface CatalogApp {
@@ -30,7 +31,7 @@ const catalog: ReadonlyArray<{ title: string; apps: readonly CatalogApp[] }> = [
     { title: "Google Calendar", subtitle: "查询选定日历中的日程", icon: ClockIcon, authorization: "Google 账号授权并选择日历" },
   ] },
   { title: "开发", apps: [
-    { title: "GitHub", subtitle: "检索选定仓库的 Issue 和 PR", icon: CodeBracketsIcon, connectorId: "github", authorization: "安装 GitHub App 并选择仓库" },
+    { title: "GitHub", subtitle: "检索选定仓库的 Issue 和 PR", icon: CodeBracketsIcon, connectorId: "github", authorization: "GitHub 账号授权" },
     { title: "Hacker News", subtitle: "检索公开帖子和评论", icon: GlobeIcon },
   ] },
   { title: "通信", apps: [
@@ -44,7 +45,7 @@ const catalog: ReadonlyArray<{ title: string; apps: readonly CatalogApp[] }> = [
 ];
 
 const categories = ["全部", ...catalog.map(group => group.title)];
-const github = catalog.flatMap(group => group.apps).find(app => app.connectorId === "github")!;
+const implementedConnectors = catalog.flatMap(group => group.apps.filter(app => app.connectorId !== undefined));
 const noSubscription = () => () => {};
 const noRegistration = () => null;
 
@@ -53,7 +54,21 @@ function sessionScope(session: PlatformSessionRecord | null) {
     session.deviceId, session.deviceKeyFingerprint]) : null;
 }
 
-export function AppConnectionsModal({ client, target, onClose }: {
+export interface BotConnectorRoute {
+  readonly initialConnectorId?: ConnectorId;
+}
+
+export function BotConnectorSettingsRows({ onOpen }: { onOpen: (route: BotConnectorRoute) => void }) {
+  return <>
+    {implementedConnectors.map(app => (
+      <SheetRow key={app.connectorId} title={app.title} note={app.subtitle}
+        onPress={() => onOpen({ initialConnectorId: app.connectorId })} />
+    ))}
+    <SheetRow title="更多连接器" onPress={() => onOpen({})} />
+  </>;
+}
+
+export function AppConnectionsModal({ client, target, initialConnectorId, onClose }: BotConnectorRoute & {
   client: PlatformAccountClient;
   target?: ConnectionBotTarget;
   onClose: () => void;
@@ -71,12 +86,13 @@ export function AppConnectionsModal({ client, target, onClose }: {
     if (!scope || scope !== openedScope) onClose();
   }, [onClose, openedScope, scope]);
   if (!session || scope !== openedScope) return null;
-  return <AppConnectionsScreen key={registration ? `${registration.registrationId}:${registration.epoch}` : "pending-registration"}
+  return <AppConnectionsScreen key={JSON.stringify([registration?.registrationId, registration?.epoch, target?.nodeId, target?.botId, initialConnectorId])}
     client={client} loginSessionId={session.loginSessionId} registrationId={registration?.registrationId ?? null} isCurrent={isCurrent}
-    accountName={profile?.accountId === session.accountId ? profile.displayName : "当前账号"} target={target} onClose={onClose} />;
+    accountName={profile?.accountId === session.accountId ? profile.displayName : "当前账号"}
+    target={target} initialConnectorId={initialConnectorId} onClose={onClose} />;
 }
 
-function AppConnectionsScreen({ client, loginSessionId, registrationId, isCurrent, accountName, target, onClose }: {
+function AppConnectionsScreen({ client, loginSessionId, registrationId, isCurrent, accountName, target, initialConnectorId, onClose }: BotConnectorRoute & {
   client: PlatformAccountClient;
   loginSessionId: string;
   registrationId: string | null;
@@ -90,7 +106,8 @@ function AppConnectionsScreen({ client, loginSessionId, registrationId, isCurren
   const colors = useCodexColors();
   const fonts = useCodexFonts();
   const [connectedOpen, setConnectedOpen] = useState(false);
-  const [selected, setSelected] = useState<CatalogApp | null>(null);
+  const [selected, setSelected] = useState<CatalogApp | null>(() =>
+    implementedConnectors.find(app => app.connectorId === initialConnectorId) ?? null);
   const [category, setCategory] = useState("全部");
   const [query, setQuery] = useState("");
   const needle = query.trim().toLowerCase();
@@ -101,7 +118,7 @@ function AppConnectionsScreen({ client, loginSessionId, registrationId, isCurren
 
   const goBack = () => {
     Keyboard.dismiss();
-    if (selected) setSelected(null);
+    if (selected && !initialConnectorId) setSelected(null);
     else if (connectedOpen) setConnectedOpen(false);
     else onClose();
   };
@@ -109,11 +126,12 @@ function AppConnectionsScreen({ client, loginSessionId, registrationId, isCurren
   const icon = (app: CatalogApp) => <ManagementTile><app.icon size={18} color={colors.textSecondary} /></ManagementTile>;
 
   const catalogOpen = !selected && !connectedOpen;
-  const title = selected?.title ?? (connectedOpen ? "已连接" : "连接应用");
+  const title = selected?.title ?? (connectedOpen ? "已连接" : target ? "连接器" : "连接应用");
   const connectionCount = data?.connections.length;
   const connectedLabel = connectionCount === undefined ? "已连接" : `已连接 ${connectionCount} 个`;
-  const githubEnabled = data?.enabledConnectors.includes("github") === true;
+  const enabled = selected?.connectorId !== undefined && data?.enabledConnectors.includes(selected.connectorId) === true;
   const connection = data?.connections.find(item => item.connectorId === selected?.connectorId);
+  const bot = target && data?.bots.find(item => sameConnectionBot(item, target));
   const attemptStatus = view.attemptId ? <ManagementGroup>
     <ManagementRow label="正在等待 GitHub 授权" subtitle="在浏览器完成后返回 Cetus 检查结果。" />
     <ManagementRow label="检查授权结果" disabled={view.busy} onPress={view.checkStatus} />
@@ -131,8 +149,8 @@ function AppConnectionsScreen({ client, loginSessionId, registrationId, isCurren
 
   return <Modal visible animationType="none" statusBarTranslucent navigationBarTranslucent onRequestClose={goBack}>
     <KeyboardViewport>
-      <ManagementPage key={title} title={title} onBack={goBack} close={catalogOpen} columns={false}
-        trailing={catalogOpen ? <Pill accessibilityLabel={connectedLabel} onPress={openConnected}>
+      <ManagementPage key={title} title={title} onBack={goBack} close={!target && catalogOpen} columns={false}
+        trailing={!target && catalogOpen ? <Pill accessibilityLabel={connectedLabel} onPress={openConnected}>
           <Text style={text(fonts.small, { color: colors.text, weight: "600" })}>{connectedLabel}</Text>
         </Pill> : registrationId ? <ActionButton label="刷新" size="sm" disabled={view.busy} onPress={view.refresh} /> : null}
         footer={catalogOpen ? <SearchField label="搜索应用" value={query} onChangeText={setQuery} /> : null}>
@@ -141,30 +159,34 @@ function AppConnectionsScreen({ client, loginSessionId, registrationId, isCurren
           <ManagementHero title={selected.title} subtitle={selected.subtitle} leading={icon(selected)} />
           <ManagementGroup title="访问方式">
             {selected.authorization ? <ManagementRow label="授权方式" value={selected.authorization} /> : null}
-            <ManagementRow label="使用范围" value={selected.authorization ? "当前账号授权的资源" : "公开内容"} />
+            <ManagementRow label="使用范围" value={selected.authorization ? (target ? "为此 Bot 授权的资源" : "当前账号授权的资源") : "公开内容"} />
             <ManagementRow label="当前账号" value={accountName} />
             {target ? <ManagementRow label="当前 Bot" value={target.displayName} /> : null}
           </ManagementGroup>
-          {selected.connectorId ? <>
+          {selected.connectorId === "github" ? <>
             {statusHint}
             {attemptStatus}
-            {connection && data ? <AppConnectionManagement key={connection.connectionId} connection={connection}
-              bots={data.bots} target={target} enabled={githubEnabled} view={view} />
+            {connection ? <AppConnectionManagement key={connection.connectionId} connection={connection}
+              target={target} bot={bot} enabled={enabled} view={view} />
               : <ActionButton label="连接 GitHub" variant="primary" onPress={view.start}
-                disabled={!githubEnabled || view.busy || view.attemptId !== null} />}
-            {data && !githubEnabled ? <Hint>当前平台尚未开放 GitHub 授权。</Hint> : null}
-          </> : <Hint>{selected.authorization ? "应用授权服务尚未开放。" : "此来源可使用公开查询接口，查询能力待接入。"}</Hint>}
+                disabled={!enabled || view.busy || view.attemptId !== null} />}
+            {data && !enabled ? <Hint>此平台尚未启用 GitHub 连接器。请联系平台管理员开通后刷新。</Hint> : null}
+          </> : <Hint>此连接器尚未接入。</Hint>}
         </> : connectedOpen ? <>
           <ManagementGroup>
             <ManagementRow label="当前账号" value={accountName} />
-            {target ? <ManagementRow label="当前 Bot" value={target.displayName} /> : null}
           </ManagementGroup>
           {attemptStatus}
           {statusHint || (data?.connections.length ? <ManagementGroup title="应用">
-            {data.connections.map(item => <ManagementRow key={item.connectionId} label="GitHub" subtitle={item.label}
-              value={item.state === "connected" ? "已连接" : "需重新授权"} leading={icon(github)} onPress={() => setSelected(github)} />)}
+            {data.connections.map(item => {
+              const app = implementedConnectors.find(entry => entry.connectorId === item.connectorId);
+              return app ? <ManagementRow key={item.connectionId} label={app.title} subtitle={item.label}
+                value={item.state === "connected" ? "已连接" : "需重新授权"} leading={icon(app)} onPress={() => setSelected(app)} /> : null;
+            })}
           </ManagementGroup> : <Card><Hint>当前账号还没有连接应用。</Hint></Card>)}
         </> : <>
+          {target ? <ManagementGroup><ManagementRow label="当前 Bot" value={target.displayName} /></ManagementGroup> : null}
+          {target ? statusHint : null}
           {attemptStatus}
           <ScrollView horizontal showsHorizontalScrollIndicator={false} keyboardShouldPersistTaps="handled"
             contentContainerStyle={{ gap: metrics.space.sm }}>
@@ -178,9 +200,15 @@ function AppConnectionsScreen({ client, loginSessionId, registrationId, isCurren
           {groups.length ? groups.map(group => <ManagementGroup title={group.title} key={group.title}>
             {group.apps.map(app => {
               const linked = data?.connections.find(item => item.connectorId === app.connectorId);
-              const state = linked ? (linked.state === "connected" ? "已连接" : "需重新授权")
-                : app.connectorId && data?.enabledConnectors.includes(app.connectorId) ? "可连接"
-                : app.authorization ? "待接入" : "公开来源";
+              let state: string | undefined;
+              if (!app.connectorId) state = "待接入";
+              else if (data && !data.enabledConnectors.includes(app.connectorId)) state = "平台未启用";
+              else if (linked?.state === "reauthorize") state = "需重新授权";
+              else if (linked && !target) state = "已连接";
+              else if (linked && target) {
+                const count = connectionBotResources(linked, target).length;
+                state = count > 0 ? `已授权 ${count} 个仓库` : "未授权此 Bot";
+              } else if (data) state = "可连接";
               return <ManagementRow key={app.title} label={app.title} subtitle={app.subtitle} leading={icon(app)}
                 value={state} onPress={() => {
                   Keyboard.dismiss();

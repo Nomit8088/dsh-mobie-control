@@ -19,10 +19,10 @@ import { CodexSheet, SheetRow } from "../ui/codex/Sheet.tsx";
 import { personalBotError } from "../ui/codex/personal-bot-view.ts";
 import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
 import { useScreenInsets } from "../ui/hooks/useScreenInsets.ts";
-import { AppConnectionsModal } from "./AppConnectionsScreen.tsx";
+import { AppConnectionsModal, BotConnectorSettingsRows, type BotConnectorRoute } from "./AppConnectionsScreen.tsx";
 
 export type PersonalBotSettingsPage = "menu" | "identity" | "instructions" | "delete";
-type SettingsPage = PersonalBotSettingsPage | "connections";
+type SettingsPage = PersonalBotSettingsPage | BotConnectorRoute;
 type ProfileMutation = Exclude<BotPersonalMutation, { type: "create" }>;
 
 export interface BotWorkbenchToggleOption {
@@ -109,7 +109,7 @@ export function PersonalBotSettings({
   }, [initialPage, item.avatar, item.displayName, item.revision, pending, visible]);
 
   useEffect(() => {
-    if (page === "connections" && item.state !== "ready") setPage("menu");
+    if (typeof page !== "string" && item.state !== "ready") setPage("menu");
   }, [item.state, page]);
 
   useEffect(() => {
@@ -229,10 +229,9 @@ export function PersonalBotSettings({
     }
   }
 
-  if (page === "connections") {
+  if (typeof page !== "string") {
     return visible && platformAccount && item.state === "ready"
-      ? <AppConnectionsModal client={platformAccount} target={{ nodeId: item.nodeId, botId: item.botId, displayName: item.displayName }}
-        onClose={() => choose("menu")} />
+      ? <AppConnectionsModal {...page} client={platformAccount} target={item} onClose={() => choose("menu")} />
       : null;
   }
 
@@ -340,7 +339,7 @@ export function PersonalBotSettings({
             )
           ) : null}
           {item.state === "ready" && platformAccount?.getAuthorizedSession() ? (
-            <SheetRow title="连接应用" onPress={() => choose("connections")} />
+            <BotConnectorSettingsRows onOpen={choose} />
           ) : null}
           {deliverablesOption && deliverablesOption.count > 0 ? (
             <SheetRow

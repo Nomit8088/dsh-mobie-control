@@ -568,7 +568,7 @@ M4 全部 6 项核心交付（Android 原生 `PublicWssTransport` 与 `bpe_`/`bp
 
 ### 11.1 当期实现 · GitHub 账号连接
 
-用户从 Bots 首页、Bot 设置或账号管理打开「连接应用」。已批准的手机通过 Gateway 发起 GitHub App 用户授权，系统浏览器完成后，App 用原 `attemptId` 核对结果。每个 Cetus 账号连接一个 GitHub 用户，连接建立时尚未授予任何 Bot 仓库访问权。账号管理可选择 Bot，从 Bot 入口进入时直接管理当前 Bot。换号或登出结束旧页面及请求。[App 使用](../app/usage.md#连接应用) · [部署配置](../gateway/operations.md#github-连接器)
+用户从个人或托管 Bot 的设置直达 GitHub，连接账号后可为当前 Bot 选择仓库。「更多连接器」显示当前 Bot 的授权状态。Bots 首页和账号管理提供账号级「连接应用」入口。已批准的手机通过 Gateway 发起 GitHub App 用户授权，系统浏览器完成后，App 用原 `attemptId` 核对结果。每个 Cetus 账号连接一个 GitHub 用户，连接建立时尚未授予任何 Bot 仓库访问权。换号或登出结束旧页面及请求。[App 使用](../app/usage.md#连接应用) · [部署配置](../gateway/operations.md#github-连接器)
 
 | Gateway 记录 | 所有权与生命周期 |
 | --- | --- |
