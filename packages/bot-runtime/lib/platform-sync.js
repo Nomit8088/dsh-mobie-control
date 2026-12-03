@@ -607,7 +607,9 @@ export class BotPlatformSync {
         }
         catch (error) {
             if (error instanceof PlatformSyncHttpError && ([401, 403, 404, 405, 501].includes(error.status) ||
-                (error.status === 400 && error.code === "request/invalid"))) {
+                (error.status === 400 && error.code === "request/invalid") ||
+                (error.status === 409 && error.code === "revision/conflict") ||
+                (error.status === 503 && error.code === "authority/unavailable"))) {
                 throw new BotError("capability/unavailable", "GitHub connection search is unavailable for this Bot");
             }
             // Error bodies from the authority are never shared with the model or tool logs.

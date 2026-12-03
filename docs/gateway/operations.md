@@ -88,6 +88,23 @@ Gateway 从 v12 升级到 v13 时会在原事务中创建个人 Bot 表并保留
 - 个人 Bot 不出现在「账号关系」的「可关联」Bot 目录中，避免被当作运营 Bot 再次分发。节点容量显示在 Bot 节点详情的「个人 Bot 名额已占用」，与静态 Bot 合计受每节点 256 只上限约束。
 - 排查创建卡在「正在准备」时，先核对节点在线状态、个人模板是否仍启用，再查看 `platform_bot_personal_operations` 的 `status`、`ack_hash` 与审计事件 `bot.personal.*`。旧操作与新修订冲突时，节点 ACK 会记录 `revision-conflict`，不要手工改库。
 
+## GitHub 连接器
+
+1. 在 GitHub 创建 GitHub App，启用短期用户访问令牌及刷新令牌。仓库权限选 `Issues: Read-only`、`Pull requests: Read-only`，保留 GitHub 的 `Metadata: Read-only`。用户或组织管理员将 GitHub App 安装到选定仓库。OAuth 回调地址使用 `CETUS_PLATFORM_ORIGIN` 加 `/api/v1/connectors/github/callback`，在 GitHub App 中登记此完整 HTTPS 地址。关闭 `Request user authorization (OAuth) during installation`，用户从 Cetus 发起 OAuth，以便 Gateway 将 `state` 和 PKCE 验证器绑定到当前登录与手机登记。[GitHub App 用户授权流程](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-a-user-access-token-for-a-github-app)
+2. 在 Gateway 的平台环境文件设置 OAuth Client ID、Secret 文件和连接器加密密钥文件。三项与可选 slug 均省略时关闭 GitHub 授权。配置 GitHub 连接器时前三项必填。[环境变量模板](../../deploy/.env.example)
+
+   | 环境变量 | 配置 |
+   | --- | --- |
+   | `CETUS_GITHUB_APP_CLIENT_ID` | GitHub App 的 OAuth Client ID。 |
+   | `CETUS_GITHUB_APP_CLIENT_SECRET_FILE` | 只含 OAuth Client Secret 的文件绝对路径。 |
+   | `CETUS_CONNECTOR_ENCRYPTION_KEY_FILE` | 只含 32 随机字节的无填充 base64url 编码的文件绝对路径。单独保管并备份，在重启或恢复数据库时沿用原密钥。 |
+   | `CETUS_GITHUB_APP_SLUG` | 可选。从 GitHub App 安装地址 `https://github.com/apps/<slug>/installations/new` 取 `<slug>`。配置后，新 App 可从空仓库页面打开这个安装入口。其他账号或组织能否安装取决于 GitHub App 的可见性及目标组织的规则。[GitHub 安装链接](https://docs.github.com/en/apps/sharing-github-apps/sharing-your-github-app#sharing-your-github-app-via-an-install-link) |
+
+3. 密钥文件仅授权 Gateway 运行账号读取，权限 `0600` 或等效 ACL，放在数据目录及数据库备份之外。使用 Compose 时将文件放进 `CETUS_SECRETS_DIR` 的现有只读挂载。重启或重新创建服务使环境配置生效。Node.js 的 HTTPS 出站需能访问 `github.com` 和 `api.github.com`。
+4. 同一公网 HTTPS 反代将单独的 GitHub 回调路径和原查询参数转发给 Gateway。访问日志、跟踪和错误记录应省略该回调的查询串，避免记录 OAuth `code` 和 `state`。配置生产实例后，用测试 GitHub 账号和已获批准的手机核对授权、仓库选择与撤销。[平台接口](../shared/platform.md#应用连接与-github-回调)
+
+连接表由 Gateway 在 schema 14 迁移创建，当前平台库为 schema 15。恢复时数据库与连接器加密密钥分别保管，配套使用。用户在 App 断开连接会清除本地凭据与逐 Bot 授权。GitHub 用户授权或安装关系由用户或组织管理员在 GitHub 上撤销。[App 使用](../app/usage.md#连接应用)
+
 ## 管理实例与扩展接入
 
 从「DSH 实例」打开目标实例，同名时按 `hostId` 和公钥指纹核对。批准并启用实例及目标手机，确认账号已启用。首次接入先在实例详情确认固定所有者，等待 Bridge 确认策略生效。然后在「成员与手机」为所有者账号点「启用成员」，再选该账号下已批准、已启用的手机，勾选「已启用」并点「保存手机授权」。在 App 用该账号登录，等手机 overlay 就绪后点「刷新实例」，再点「连接实例」。

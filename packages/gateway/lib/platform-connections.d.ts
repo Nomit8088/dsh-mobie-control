@@ -13,6 +13,7 @@ export type ConnectionAppIdentity = {
 export type GitHubConnectionOptions = {
     readonly provider: Pick<GitHubConnector, 'authorizeUrl' | 'exchangeCode' | 'refreshToken' | 'getUser' | 'listRepositories' | 'listRepositoryItems'>;
     readonly encryptionKey: Uint8Array;
+    readonly appSlug?: string;
 };
 export declare class PlatformConnections {
     #private;
@@ -41,6 +42,7 @@ export declare class PlatformConnections {
     private accessToken;
     private repositories;
     private withinAttempt;
+    private recheckExchange;
     complete(state: string, code: string | null): Promise<boolean>;
     private failAttempt;
     search(lease: BotLease, query: string, authorize: (now: number) => void): Promise<BotConnectionSearchResponse>;

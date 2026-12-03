@@ -17,6 +17,7 @@ import {
   BOT_NODE_PROOF_HEADER,
   PLATFORM_BOT_NODE_CHALLENGES_PATH,
   PLATFORM_BOT_NODE_CONNECTIONS_PATH,
+  PLATFORM_BOT_NODE_PUSH_EVENTS_PATH,
   b64urlEncode,
   base64Decode,
   base64Encode,
@@ -33,6 +34,7 @@ import {
   nodeSha256Hex,
   nodeVerifyEd25519,
   projectBotDescriptor,
+  resolveBotQuotas,
   signBotEnvelope,
 } from "../lib/index.js";
 import { botKid, botTrustState } from "./trust-helper.mjs";
@@ -401,6 +403,161 @@ function createE2eHarness(modelHandler, { personal = false, ownerAccountId, defa
     },
   };
 }
+
+test("GitHub connection search uses the interactive lease, signed node request and current search scope", async t => {
+  const toolId = "bot_github_connection_search";
+  const result = { title: "Assigned repo issue", url: "https://github.com/owner/repo/issues/1", excerpt: "Matched text" };
+  let fx;
+  let mode = "ok";
+  let challenge;
+  let upstreamCalls = 0;
+  const toolResults = [];
+  const gatewayErrors = [];
+  const gateway = createHttpServer(async (req, res) => {
+    const send = (status, body) => {
+      res.writeHead(status, { "content-type": "application/json" });
+      res.end(JSON.stringify(body));
+    };
+    try {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const raw = Buffer.concat(chunks);
+      const body = JSON.parse(raw.toString("utf8"));
+      assert.equal(req.method, "POST");
+      const { nodeId, platformId, platformOrigin } = fx.runtime.config;
+      const now = Date.now();
+      if (req.url === PLATFORM_BOT_NODE_CHALLENGES_PATH) {
+        if (body.path === PLATFORM_BOT_NODE_PUSH_EVENTS_PATH) {
+          send(404, { error: "notification-route-not-available-in-fixture" });
+          return;
+        }
+        assert.equal(body.path, PLATFORM_BOT_NODE_CONNECTIONS_PATH);
+        assert.equal(body.nodeId, nodeId);
+        assert.equal(body.publicKey, null);
+        if (mode === "legacy") {
+          send(400, { error: "request/invalid" });
+          return;
+        }
+        challenge = {
+          schemaVersion: 1, challengeId: `ch_${b64urlEncode(randomBytes(16))}`, nonce: b64urlEncode(randomBytes(32)),
+          purpose: "bot-node-control", issuer: nodeId, audience: { kind: "platform", platformId },
+          origin: platformOrigin, method: "POST", path: body.path, bodyDigest: body.bodyDigest,
+          issuedAt: now, expiresAt: now + 20_000,
+        };
+        send(200, challenge);
+        return;
+      }
+      assert.equal(req.url, PLATFORM_BOT_NODE_CONNECTIONS_PATH);
+      assert.ok(challenge);
+      assert.equal(challenge.bodyDigest, nodeSha256Hex(raw));
+      const proof = JSON.parse(Buffer.from(req.headers[BOT_NODE_PROOF_HEADER], "base64url"));
+      const key = fx.runtime.admission.nodeKeyPair;
+      assert.equal(verifyBotNodeHttpProof(proof, {
+        nodeId, publicKey: key.publicKeyB64Url, keyFingerprint: key.fingerprint, expectedChallenge: challenge,
+        time: { now, lastTrustedNow: now, trusted: true }, verify: nodeVerifyEd25519,
+      }).ok, true);
+      assert.deepEqual(body, { lease: fx.signedLease, query: "repo:literal text" });
+      upstreamCalls++;
+      if (mode === "denied") {
+        send(403, { error: "github-private-upstream-details" });
+        return;
+      }
+      if (mode === "missing") {
+        send(404, { error: "route/not-found" });
+        return;
+      }
+      if (mode === "disabled") {
+        send(503, { error: "authority/unavailable" });
+        return;
+      }
+      if (mode === "changed") {
+        send(409, { error: "revision/conflict" });
+        return;
+      }
+      if (mode === "narrow") {
+        fx.runtime.admission.applySignedPolicy(fx.makePolicy({ bots: [{
+          botId: fx.botId, status: "enabled", definitionRevision: 1, allowedModels: ["mock/model-a"], capabilityPacks: ["core"],
+        }] }));
+      }
+      send(200, { items: [result] });
+    } catch (error) {
+      gatewayErrors.push(error);
+      if (!res.headersSent) send(500, { error: "fixture-failed" });
+    }
+  });
+  await new Promise(resolve => gateway.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise(resolve => gateway.close(resolve)));
+
+  fx = createE2eHarness((controller, options) => {
+    const last = options.prompt.at(-1);
+    const tools = options.tools?.map(tool => tool.name) ?? [];
+    assert.equal(tools.includes(toolId), mode !== "noninteractive" && mode !== "core-only");
+    assert.ok(!JSON.stringify(options.prompt).includes(fx.signedLease.signature));
+    assert.ok(!JSON.stringify(options.prompt).includes("github-private-upstream-details"));
+    controller.enqueue({ type: "stream-start", warnings: [] });
+    if (mode !== "noninteractive" && mode !== "core-only" && last.role !== "tool") {
+      controller.enqueue({
+        type: "tool-call", toolCallId: `github_${mode}`, toolName: toolId, providerExecuted: false,
+        input: JSON.stringify({ query: " repo:literal text " }),
+      });
+      controller.enqueue({ type: "finish", finishReason: "tool-calls", usage: { inputTokens: 2, outputTokens: 2, totalTokens: 4 } });
+      return;
+    }
+    if (last.role === "tool") toolResults.push(JSON.stringify(last));
+    controller.enqueue({ type: "text-start", id: "ok" });
+    controller.enqueue({ type: "text-delta", id: "ok", delta: "done" });
+    controller.enqueue({ type: "text-end", id: "ok" });
+    controller.enqueue({ type: "finish", finishReason: "stop", usage: { inputTokens: 2, outputTokens: 2, totalTokens: 4 } });
+  }, { platformSync: { enabled: true, autoStart: false, gatewayLoopbackUrl: `http://127.0.0.1:${gateway.address().port}` } });
+  t.after(() => fx.cleanup());
+  const listening = await fx.runtime.start();
+  const ws = createWsTestClient(listening.url);
+  t.after(() => ws.close());
+  await ws.waitOpen();
+  const accepted = await ws.handshake(fx.makeAppClient());
+  assert.equal(accepted.t, "bot/accepted");
+  const scenarios = ["ok", "legacy", "denied", "missing", "disabled", "changed", "narrow"];
+  for (const next of scenarios) {
+    mode = next;
+    const sent = await ws.rpc("bot/turn/send", { requestId: `req_${mode}`, text: `Search ${mode}` });
+    assert.equal(sent.ok, true, JSON.stringify(sent));
+    const terminal = await ws.waitForFrame(frame => frame.t === "bot/turn/terminal" && frame.turnId === sent.value.turnId);
+    assert.equal(terminal.status, "completed", JSON.stringify({ terminal, gatewayErrors }));
+  }
+  assert.equal(upstreamCalls, scenarios.length - 1);
+  assert.deepEqual(gatewayErrors, []);
+  assert.equal(toolResults.length, scenarios.length);
+  assert.match(toolResults[0], /Assigned repo issue/);
+  for (const unavailable of toolResults.slice(1)) {
+    assert.match(unavailable, /unavailable/);
+    assert.doesNotMatch(unavailable, /Assigned repo issue|github-private-upstream-details/);
+  }
+
+  mode = "core-only";
+  const coreOnly = createWsTestClient(listening.url);
+  t.after(() => coreOnly.close());
+  await coreOnly.waitOpen();
+  assert.equal((await coreOnly.handshake(fx.makeAppClient())).t, "bot/accepted");
+  const sent = await coreOnly.rpc("bot/turn/send", { requestId: "req_core_only", text: "Core-only turn" });
+  assert.equal(sent.ok, true);
+  assert.equal((await coreOnly.waitForFrame(frame => frame.t === "bot/turn/terminal")).status, "completed");
+
+  mode = "noninteractive";
+  const scope = {
+    nodeId: fx.runtime.config.nodeId, botId: fx.botId, accountId: fx.accountId,
+    threadId: accepted.context.threadId, botGrantEpoch: 1, allowedModels: ["mock/model-a"],
+    capabilityPacks: ["core", "search"], quotas: resolveBotQuotas(fx.runtime.config, fx.runtime.config.bots[0]),
+  };
+  let terminalStatus;
+  for await (const event of fx.runtime.engine.sendTurnStream({
+    scope, requestId: "req_noninteractive", turnId: "turn_noninteractive", text: "No interactive lease", signal: new AbortController().signal,
+  })) {
+    if (event.type === "terminal") terminalStatus = event.status;
+  }
+  assert.equal(terminalStatus, "completed");
+  assert.equal(upstreamCalls, scenarios.length - 1);
+  assert.equal(fx.runtime.ledger.getDailyUsage(fx.botId, fx.accountId).searchCalls, scenarios.length);
+});
 
 test("personal Bot negotiates owner settings, disables schedule/browser, and applies metered instructions", async t => {
   let providerCall;

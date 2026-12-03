@@ -1937,6 +1937,14 @@ export class PlatformBots {
     return this.evaluateBotAccess(input, now, false).eligibility;
   }
 
+  authorizeConnectionSearch(lease: BotLease, now: number): void {
+    const { bot, eligibility, snapshot } = this.evaluateBotAccess(lease, now, false);
+    const policy = snapshot.bots.find(item => item.botId === lease.botId);
+    const packs = JSON.parse(bot.capabilities_json) as BotCapabilityPack[];
+    requirePlatform(botAuthEpochsEqual(eligibility.authEpoch, lease.authEpoch)
+      && packs.includes('search') && (!policy?.capabilityPacks || policy.capabilityPacks.includes('search')), 'permission/denied');
+  }
+
   botWebhookAccountEligibility(nodeId: string, botId: string, accountId: string, now: number): BotWebhookAccountEligibility | null {
     const account = this.account(accountId);
     if (account?.status !== 'active') return null;

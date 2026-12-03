@@ -144,3 +144,21 @@ App 与 Bridge 从同一 HTTPS origin 的 `GET /api/v1/trust/push` 协商 `push/
 - **接入域与 4 步握手**：公网 Bot 节点部署在独立公网域名 `wss://<public-dns>/bot/v1`（保持 Gateway Caddy 拒绝 WebSocket upgrade，并预留 `tailnet-wss`）。App 通过原生 `PublicWssTransport`（系统 CA + SNI + 禁 3xx + 代次围栏）发起 4 步双向 Ed25519 握手：`bot/offer`（携带 `BotBinding`、`connectionNonce` 与 Gateway 签名 `BotLease`）→ 节点回 `bot/challenge`（`node-proof`，App 按 `BotBinding.nodePublicKey` 严格验签并绑定 `offerDigest` 与 `connectionNonce`）→ App 回 `bot/hello`（`app-proof`，受众 `bot-node`）→ 节点返回 `bot/accepted`（含 `BotContextV1`、`limits`、`activeTurn`、`pendingConfirmations`、`modelCatalog`）。
 - **有界退权与 Bot 推送**：撤销 `BotGrant`、停用账号或手机后，节点在有界轮询窗口内（`poll ≤ 30s`）持久化策略并立即推送 `bot/access/revoked`、中止在途流/浏览器上下文并拦停定时任务；Gateway 失联超过策略有效期自动 fail-closed。Bot 离线推送复用 `platform_push_channels` 与脱敏 Webhook，标识前缀固定为 `bpe_`/`bpd_`/`bps_`，App 点击后直接调用 `POST /api/v1/app/bot-push/resolve` 并直达 `BotChatScreen`，全程不依赖 Tailscale。详见[Bot 协议源码](../../packages/mobile-protocol/src/bot.ts)与[独立 Bot 架构设计](../bot/architecture.md)。
 - **个人 Bot 自建（Schema v13）**：Gateway 为获节点模板授权的账号保存默认节点、模板与名额。App 创建只提交名称和预设头像，返回固定 `botId` 与 `preparing`；节点通过 `bot-nodes/personal/sync` 收到带签名的定义命令并在本地持久化，ACK 的脱敏目录随后进入平台目录。Gateway 建立仅限所有者的 `BotGrant`，节点应用策略后才变为 `ready` 并可签发租约。个人 Bot 始终只对所有者可见；其他账号即使存在授权记录也在租约与节点两处拒绝。首版模板固定 `core + search`，不开放定时任务、浏览器或任意脚本；账号级名额与共享日用量池由 Gateway 与节点分别执行。管理员在账号详情查看、停用或关闭自建资格，关系画布不把个人 Bot 列为可分发对象。
+
+## 应用连接与 GitHub 回调
+
+App 使用 `POST /api/v1/app/connections`，提交当前登录 Bearer 与 `app-register` 持钥证明。签名挑战绑定已批准且启用的 `registrationId`，账号取自登录会话。请求按 `action` 区分以下操作。[协议类型与解析器](../../packages/mobile-protocol/src/bot-connections.ts)
+
+| `action` | 输入与结果 |
+| --- | --- |
+| `list` | 返回启用的连接器、当前账号的连接和可授权 Bot。 |
+| `start` | `connectorId` 当前为 `github`，返回固定 GitHub 授权 URL、`attemptId` 与到期时间。 |
+| `installation` | 以 `connectorId: github` 获取已配置 GitHub App 的安装页面 `installationUrl`。未配置安装入口时返回 `null`。调用只读取配置。 |
+| `status` | 以原 `attemptId` 查询 `pending`、`connected`、`failed` 或 `expired`。仅连接成功携带 `connectionId`。 |
+| `resources` | 以 `connectionId` 查询当前安装和 GitHub 用户权限同时允许的仓库，并返回连接 `revision`。 |
+| `grant` | 使用 `connectionId`、`revision`、`nodeId`、`botId`、`resourceIds` 更新单 Bot 授权。空资源列表撤销此 Bot 的访问。 |
+| `disconnect` | 使用 `connectionId` 和 `revision` 清除账号连接及其关联授权。 |
+
+浏览器回调只用 `GET /api/v1/connectors/github/callback`，收到一个 `state`，并携带一个 `code` 或一个 `error`。Gateway 使用短期一次性 `state` 与 PKCE S256 验证授权尝试，回调页只提示返回 Cetus。连接状态以 App 查询的原尝试结果为准。[回调部署](../gateway/operations.md#github-连接器)
+
+节点使用 `POST /api/v1/bot-nodes/connections/search`，提交 `bot-node-control` 持钥证明、签名 `BotLease` 与 `query`。Gateway 检查节点、租约、手机登记、登录和当前 Bot 权限，按连接修订与 `BotGrant` 代次复核资源范围后返回最多 10 条 `items`。每条包含 `title`、`url`、`excerpt`，上游令牌仅在 Gateway 使用。[执行边界](../bot/architecture.md#11-连接应用)

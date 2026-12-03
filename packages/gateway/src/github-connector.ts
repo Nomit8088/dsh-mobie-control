@@ -97,7 +97,7 @@ function parseRepository(value: unknown, installationId: string): GitHubReposito
 
 function plainText(value: string, max: number): string {
   return value.slice(0, 32_768).replace(/<!--[\s\S]*?-->|<[^<>\n]*>/g, " ")
-    .replace(/\s+/gu, " ").replace(/[\p{Cc}\p{Cf}]/gu, "").trim().slice(0, max);
+    .replace(/\s+/gu, " ").replace(/[\p{Cc}\p{Cf}]/gu, "").trim().slice(0, max).replace(/\p{Cs}/gu, "");
 }
 
 function parseIssue(value: unknown, repository: GitHubRepository, query: string): GitHubRepositoryItem | null {
@@ -113,10 +113,10 @@ function parseIssue(value: unknown, repository: GitHubRepository, query: string)
     || value.html_url.toLowerCase() !== url.toLowerCase()) {
     throw new GitHubConnectorError("invalid-response");
   }
-  const title = plainText(value.title, 300);
+  const title = plainText(value.title, 256);
   const body = typeof value.body_text === "string" ? plainText(value.body_text, 32_768) : "";
   if (!title || (!title.toLowerCase().includes(query) && !body.toLowerCase().includes(query))) return null;
-  return { title, url, excerpt: body.slice(0, 400) };
+  return { title, url, excerpt: body.slice(0, 400).replace(/\p{Cs}/gu, "") };
 }
 
 function httpError(response: Response): GitHubConnectorError {

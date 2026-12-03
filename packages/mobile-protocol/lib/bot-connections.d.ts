@@ -36,6 +36,9 @@ export type AppConnectionRequest = {
     readonly action: 'start';
     readonly connectorId: ConnectorId;
 } | {
+    readonly action: 'installation';
+    readonly connectorId: ConnectorId;
+} | {
     readonly action: 'status';
     readonly attemptId: string;
 } | {
@@ -60,6 +63,9 @@ export type AppConnectionResponse = {
     readonly attemptId: string;
     readonly authorizationUrl: string;
     readonly expiresAt: number;
+} | {
+    readonly action: 'installation';
+    readonly installationUrl: string | null;
 } | {
     readonly action: 'status';
     readonly state: 'pending' | 'connected' | 'failed' | 'expired';
@@ -88,6 +94,7 @@ export interface BotConnectionSearchItem {
 export interface BotConnectionSearchResponse {
     readonly items: readonly BotConnectionSearchItem[];
 }
+export declare function isGitHubAppInstallationUrl(value: unknown): value is string;
 export declare function parseAppConnectionRequest(v: unknown): AppConnectionRequest | null;
 export declare function parseAppConnectionResponse(v: unknown): AppConnectionResponse | null;
 export declare const isConnectionSearchQuery: (v: unknown) => v is string;

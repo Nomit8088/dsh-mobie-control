@@ -1,7 +1,7 @@
 import { timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
-import { PLATFORM_BUSINESS_CONNECT_PATH } from '@dsh-mobile/protocol';
+import { PLATFORM_BUSINESS_CONNECT_PATH, PLATFORM_GITHUB_CONNECT_CALLBACK_PATH } from '@dsh-mobile/protocol';
 import { PlatformReleaseCatalog, PlatformReleaseError } from "./platform-release.js";
 import { requireRelease } from "./platform-release-contract.js";
 import { MAX_ARTIFACT_BYTES } from "./updates.js";
@@ -14,6 +14,7 @@ import { PlatformWebhook } from "./platform-webhook.js";
 import { PlatformAuth } from "./platform-auth.js";
 import { LeasePermissionError, PlatformHttpError, requirePlatform } from "./platform-common.js";
 import { PlatformControl } from "./platform-control.js";
+import { PlatformConnections } from "./platform-connections.js";
 import { code, page } from "./platform-console.js";
 import { handleConsoleBrandAsset } from "./platform-console-brand.js";
 import { header, htmlResponse, jsonResponse, originCheck, safeHeaders, tokenCheck } from "./platform-http-wire.js";
@@ -142,7 +143,8 @@ export async function startPlatform(options) {
         const webhooks = new PlatformWebhook(store, control, options.webhookPush);
         const push = new PlatformPush(store, control, options.pushProvider, webhooks);
         const botPush = new PlatformBotPush(store, control, bots, options.pushProvider, webhooks);
-        const api = new PlatformApi(store, auth, control, signing, releases, overlay, push, bots, botPush);
+        const connections = new PlatformConnections(store, control, bots, options.githubConnection);
+        const api = new PlatformApi(store, auth, control, signing, releases, overlay, push, bots, botPush, connections);
         const expectedHost = new URL(options.origin).host;
         const serverOptions = { maxHeaderSize: 16 * 1024, headersTimeout: timeouts.headersMs,
             requestTimeout: Math.max(timeouts.requestMs, timeouts.uploadMs) };
@@ -162,6 +164,10 @@ export async function startPlatform(options) {
                 // The reverse proxy must preserve the configured Host. Forwarded headers are never authority.
                 if (req.socket.remoteAddress !== '127.0.0.1' || header(req, 'host') !== expectedHost)
                     throw new PlatformHttpError('permission/denied');
+                if (path.startsWith(`${PLATFORM_GITHUB_CONNECT_CALLBACK_PATH}?`)) {
+                    await api.handle(req, res, PLATFORM_GITHUB_CONNECT_CALLBACK_PATH);
+                    return;
+                }
                 if (await handleConsoleBrandAsset(req, res, path))
                     return;
                 if (releases && validDistributionPath(path) && await releases.handlePublic(req, res, path))

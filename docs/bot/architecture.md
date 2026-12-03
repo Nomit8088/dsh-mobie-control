@@ -568,39 +568,30 @@ M4 全部 6 项核心交付（Android 原生 `PublicWssTransport` 与 `bpe_`/`bp
 
 ## 11. 连接应用
 
-Android App 已接入原生「连接应用」目录。Bots 首页左下角的连接器按钮直接打开目录。也可从账号管理、就绪的个人 Bot 设置或已授权的托管 Bot 详情进入。页面复用 Cetus 的管理页、列表和深浅色主题，顶部提供关闭与「已连接」，分类和列表居中滚动，搜索固定在底部。当前目录展示计划支持的应用，连接操作和查询能力待接线，「已连接」显示服务不可用。页面从当前登录会话读取账号身份，换号或登出时关闭。[页面源码](../../apps/mobile/src/screens/AppConnectionsScreen.tsx) · [App 使用](../app/usage.md#连接应用)
+### 11.1 当期实现 · GitHub 账号连接
 
-### 11.1 授权后的页面行为
+用户从 Bots 首页、Bot 设置或账号管理打开「连接应用」。已批准的手机通过 Gateway 发起 GitHub App 用户授权，系统浏览器完成后，App 用原 `attemptId` 核对结果。每个 Cetus 账号连接一个 GitHub 用户，连接建立时尚未授予任何 Bot 仓库访问权。账号管理可选择 Bot，从 Bot 入口进入时直接管理当前 Bot。换号或登出结束旧页面及请求。[App 使用](../app/usage.md#连接应用) · [部署配置](../gateway/operations.md#github-连接器)
 
-授权服务接入后，目录展示当前账号的连接状态与数量。账号管理入口展示通用目录。Bot 设置入口携带当前 Bot 上下文，在管理已有连接时定位到它的授权。已连接视图只显示当前账号的连接，待完成、需重新授权或暂不可用时显示对应状态。公开来源如 Hacker News 无需账号授权，不计入连接数。
-
-1. 点「连接」后展示应用及请求的只读能力。用户在系统浏览器完成 OAuth 或安装，也可按连接器要求扫码或在专用表单录入凭据。回到 App 后以 Gateway 确认的状态为准。
-2. 连接成功后进入管理页。用户可从自己的 Bot 中选择一只，再勾选它可访问的仓库、会话或频道。连接本身只归当前账号。连接后默认没有任何 Bot 授权，授权选择初始为空。
-3. 「移除此 Bot 的访问」只撤销它的授权。「断开应用」清除当前账号下该连接的所有 Bot 授权。账号切换立即清空搜索、表单和连接详情，刷新目标账号的列表。
-4. 用户也可在聊天里说「帮我连接 GitHub」。模型只能提议连接。App 验证会话和来源后显示结构化连接卡片，用户点击后走同一页面。完成授权后可继续原查询。管理员和模型都不能替用户授权。
-
-### 11.2 Gateway 所有权与执行边界
-
-| 记录 | 归属与用途 |
+| Gateway 记录 | 所有权与生命周期 |
 | --- | --- |
-| `ConnectorDefinition` | 平台维护的目录和可用动作，只包含介绍、配置方式和供应商适配器标识。所有账号可以看到启用的应用目录。 |
-| `Connection` | 按 `platformId + accountId + connectionId` 隔离，记录 `connectorId`、外部身份、状态、授权范围、修订和执行端的加密凭据引用。同一供应商或同一外部身份在不同 Cetus 账号下独立授权。 |
-| `BotConnectionGrant` | 绑定同一平台账号下的连接与 `(nodeId, botId)`，保存允许的动作、资源范围和授权代次。共享 Bot 的每个使用者只获得自己的连接授权。 |
-| `ConnectionAttempt` | 绑定发起账号、登录、设备、连接器和可选的目标 Bot，使用短期一次性 `state`，供应商支持时启用 PKCE。回调校验并消费 `state` 后兑换授权码，App 用原请求 ID 查询结果。 |
+| `ConnectionAttempt` | 绑定账号与代次、登录、设备、登记及连接预期修订，采用 10 分钟一次性 `state` 与 PKCE S256。Gateway 收到回调后核对原身份并认领尝试，再用授权码兑换令牌，写入前再次复核身份。 |
+| `Connection` | 记录 GitHub 用户 ID、显示名、修订和加密的短期访问令牌及刷新令牌。只允许用同一 GitHub 用户重新授权，保留原连接和逐 Bot 授权。更换 GitHub 用户须先断开。 |
+| `BotConnectionGrant` | 按 Cetus 账号、连接、`(nodeId, botId)` 和当前 `BotGrant` 代次保存仓库范围。仓库用安装 ID 与仓库 ID 识别。保存或撤销推进连接修订，断开清除凭据和所有关联授权。同一托管 Bot 的不同用户分别使用各自授权。 |
 
-App 通过带设备证明的 Gateway 管理接口读取目录、发起连接、修改授权或断开。Gateway 从会话确定账号，所有连接和授权读写都按 `platformId + accountId` 过滤。连接列表、计数、资源缓存、请求轮询和浏览器回跳按同一账号边界校验。外部授权回调先确认原尝试尚有效，再写入原账号。新账号打开旧账号的连接或请求 ID 时返回无此记录。账号切换或登出后丢弃上一代请求的迟到结果。 [现有 App 鉴权入口](../../packages/gateway/src/platform-api.ts)
+### 11.2 当前回合的只读查询
 
-Bot Runtime 从已认证回合获取 `BotActorScope`。Gateway 校验节点签名和当前 `BotLease`，再求取供应商权限、用户连接授权和当前 Bot 资源授权的交集。连接器执行端在派发前和释放结果前核对权限代次。凭据只由执行端读取。模型只能传检索条件，账号、节点、Bot、连接、资源和权限从服务端上下文解析。撤销时立即关闭新派发，丢弃旧代次的在途结果。聊天内容按需取最少摘录，连接器输出是外部数据。后续实现用可选协议能力协商连接卡片和工具状态。 [现有工具装配](../../packages/bot-runtime/src/engine/mastra-engine.ts) · [现有会话协议](../../packages/mobile-protocol/src/bot.ts)
+```text
+Cetus App ── 账号会话 + 手机持钥证明 ──→ Gateway 连接服务 ──→ SQLite 连接、尝试和授权
+GitHub 浏览器回调 ── 一次性 state ────→ Gateway 连接服务 ──→ GitHub OAuth 和用户身份
+Bot Runtime ── 节点持钥证明 + BotLease ─→ Gateway 连接服务 ──→ GitHub 适配器 ──→ GitHub REST API
+```
 
-### 11.3 首批目录与验收
+Gateway 连接服务负责账号隔离、授权生命周期和执行时的权限判断。GitHub 适配器封装 OAuth、令牌刷新、安装与仓库列举和只读查询。GitHub App 是当前实现的唯一供应商，连接接口保留 `connectorId` 区分应用。[连接服务](../../packages/gateway/src/platform-connections.ts) · [GitHub 适配器](../../packages/gateway/src/github-connector.ts)
 
-| 应用 | 计划连接方式和范围 |
-| --- | --- |
-| Gmail、Google Drive、Google Calendar | 分别申请用途对应的 Google OAuth 权限。Drive 优先以用户选定文件为访问资源。 |
-| GitHub | GitHub App 安装到选定仓库，运行前复核用户、安装和仓库权限。 |
-| Telegram | 可评估用户自己的 Automata 连接，逐会话授权。接入真实内容前确认同步、保留和平台同意约束。 |
-| Discord | 安装到用户选择的服务器，再按频道授权；执行端校验消息历史权限。 |
-| X | 支持时由用户连接自己的账号或数据服务凭据。TwitterAPI.io 与 SocialData 是待选适配器，实际开通由用户主动触发。 |
-| Reddit、Hacker News | 公开索引或公开 API 可作为直接查询来源。将来需要用户授权的数据再单独开放连接入口。 |
+Runtime 在具有有效 `search` 策略且带节点签名调用链的交互回合装配 `bot_github_connection_search`。托管和个人 Bot 均可使用，个人模板也须包含 `search`。工具只接收关键词输入，扣现有本地搜索额度，凭当前签名 `BotLease` 和节点持钥证明请求 Gateway。定时回合不装配，工具也不发起授权。沿用普通 `/bot/v1` 会话帧。[平台接口](../shared/platform.md#应用连接与-github-回调) · [工具装配](../../packages/bot-runtime/src/engine/mastra-engine.ts)
 
-实现顺序为目录及空状态、账号级连接和逐 Bot 授权闭环、单一供应商的真实联调，再逐个平台增加。验收至少覆盖两个账号共享同一托管 Bot、同一账号的两只 Bot 选择不同资源、切换账号期间回调返回、单 Bot 撤权、断开连接后的所有授权撤销，以及旧 App 的兼容降级。
+Gateway 内的受限执行层在派发和释放结果前复核租约、连接修订及权限，按 GitHub 用户、安装仓库及该 Bot 授权三者交集查询。凭据留在执行层，模型只接收有界的标题、摘要和 GitHub 原文链接。每个仓库最多按字面关键词匹配最近更新的 150 条 Issues 和 Pull Requests 的标题或正文，总共最多返回 10 条。仓库外内容、评论及源代码不在查询范围内。GitHub 内容按外部数据处理。[GitHub 适配器](../../packages/gateway/src/github-connector.ts) · [连接存储及执行](../../packages/gateway/src/platform-connections.ts)
+
+### 11.3 后续连接器与交互
+
+聊天内可规划结构化连接请求卡片，由 App 验证来源并经用户显式操作打开浏览器或专用表单。授权仍由用户完成，按原请求核对状态。后续可按 Gmail、Google Drive 和 Calendar 的各自范围申请 OAuth 权限，按频道授权 Discord，按会话评估 Telegram Automata。X 的账号连接或公开数据供应商仍待接入，当前目录没有可用的 X 查询。Reddit 和 Hacker News 等公开来源可直接接公开接口，无需计入账号连接。私有凭据和出站访问由受限执行层处理，DSH Bridge 与公共 MCP 无需介入。

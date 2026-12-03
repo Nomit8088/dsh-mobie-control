@@ -5,7 +5,7 @@
 ## Unreleased
 
 - 平台信任改用 root 签名的统一 keyset：首次接触固定 root，之后无需可信时钟即可应用新文档，离线超过文档有效期后自动恢复；文档超过 6 小时自动刷新，租约遇到未知 kid 时刷新后重试，验证时计入永久撤销的 kid。旧格式信任自动丢弃并重新引导。新增 `authority/signing-unavailable`、`trust/stale`、`auth/key-revoked` 的界面说明。需要配套 Gateway schema 15 并重新构建 APK。[平台协议](../../docs/shared/platform.md#签名信任与密钥轮换)
-- Bots 首页左下角增加「连接应用」按钮，旁边可以按名称搜索 Bot。连接页面顶部提供关闭和「已连接」，应用目录按分类浏览，搜索框固定在底部。
+- Bots 首页左下角增加「连接应用」按钮，旁边可以按名称搜索 Bot。连接页面顶部提供关闭和「已连接」，应用目录按分类浏览，搜索框固定在底部。Gateway 配置 GitHub App 后，可在系统浏览器连接 GitHub、在 App 为每只 Bot 选择仓库、单独撤权或断开整个连接。平台配置 GitHub App slug 后，空仓库页面可直达该 GitHub App 的安装入口。页面只显示当前账号的数据。[连接应用](../../docs/app/usage.md#连接应用)
 
 ## 0.7.2 · 2026-12-02 · versionCode 28
 

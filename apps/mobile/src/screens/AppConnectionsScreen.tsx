@@ -46,6 +46,7 @@ const catalog: ReadonlyArray<{ title: string; apps: readonly CatalogApp[] }> = [
 const categories = ["全部", ...catalog.map(group => group.title)];
 const github = catalog.flatMap(group => group.apps).find(app => app.connectorId === "github")!;
 const noSubscription = () => () => {};
+const noRegistration = () => null;
 
 function sessionScope(session: PlatformSessionRecord | null) {
   return session ? JSON.stringify([session.platformOrigin, session.platformId, session.accountId, session.loginSessionId,
@@ -58,23 +59,20 @@ export function AppConnectionsModal({ client, target, onClose }: {
   onClose: () => void;
 }) {
   const overlay = useAppStore(state => state.deps.platformOverlay);
-  const getRegistrationScope = useCallback(() => {
-    const registration = overlay?.getApprovedRegistration();
-    return registration ? `${registration.registrationId}:${registration.epoch}` : null;
-  }, [overlay]);
+  const getRegistration = overlay?.getApprovedRegistration ?? noRegistration;
   const session = useSyncExternalStore(client.subscribeSession, client.getAuthorizedSession);
   const profile = useSyncExternalStore(client.subscribeAccountProfile, client.getAccountProfile);
-  const registrationScope = useSyncExternalStore(overlay?.subscribe ?? noSubscription, getRegistrationScope);
+  const registration = useSyncExternalStore(overlay?.subscribeApprovedRegistration ?? noSubscription, getRegistration);
   const scope = sessionScope(session);
   const [openedScope] = useState(scope);
   const isCurrent = useCallback(() => openedScope !== null && sessionScope(client.getAuthorizedSession()) === openedScope
-    && registrationScope === getRegistrationScope(), [client, getRegistrationScope, openedScope, registrationScope]);
+    && registration === getRegistration(), [client, getRegistration, openedScope, registration]);
   useEffect(() => {
     if (!scope || scope !== openedScope) onClose();
   }, [onClose, openedScope, scope]);
   if (!session || scope !== openedScope) return null;
-  return <AppConnectionsScreen key={registrationScope ?? "pending-registration"} client={client} loginSessionId={session.loginSessionId}
-    registrationId={overlay?.getApprovedRegistration()?.registrationId ?? null} isCurrent={isCurrent}
+  return <AppConnectionsScreen key={registration ? `${registration.registrationId}:${registration.epoch}` : "pending-registration"}
+    client={client} loginSessionId={session.loginSessionId} registrationId={registration?.registrationId ?? null} isCurrent={isCurrent}
     accountName={profile?.accountId === session.accountId ? profile.displayName : "当前账号"} target={target} onClose={onClose} />;
 }
 

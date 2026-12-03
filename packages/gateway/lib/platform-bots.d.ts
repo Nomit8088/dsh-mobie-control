@@ -1,4 +1,4 @@
-import { type AppBotsResponse, type BotApprovalStatus, type BotAuthEpoch, type BotCapabilityPack, type BotConnectResponse, type BotDefinitionStatus, type BotGrantRole, type BotGrantStatus, type BotLoginRevocation, type BotNodeControlAckRequest, type BotNodeControlDelivery, type BotNodeControlPollResponse, type BotNodeHttpChallenge, type BotNodePolicySnapshot, type BotNodePresence, type BotNodeProofPurpose, type BotNodeRegisterResponse, type BotNodeReportResponse, type BotNodeStatus, type BotPersonalAppDirectory, type BotPersonalItem, type BotPersonalMutation, type BotPersonalNodeSyncRequest, type BotPersonalNodeSyncResponse, type BotPersonalState, type BotTransportKind } from '@dsh-mobile/protocol';
+import { type AppBotsResponse, type BotApprovalStatus, type BotAuthEpoch, type BotCapabilityPack, type BotConnectResponse, type BotDefinitionStatus, type BotGrantRole, type BotGrantStatus, type BotLease, type BotLoginRevocation, type BotNodeControlAckRequest, type BotNodeControlDelivery, type BotNodeControlPollResponse, type BotNodeHttpChallenge, type BotNodePolicySnapshot, type BotNodePresence, type BotNodeProofPurpose, type BotNodeRegisterResponse, type BotNodeReportResponse, type BotNodeStatus, type BotPersonalAppDirectory, type BotPersonalItem, type BotPersonalMutation, type BotPersonalNodeSyncRequest, type BotPersonalNodeSyncResponse, type BotPersonalState, type BotTransportKind } from '@dsh-mobile/protocol';
 import type { PlatformControl } from './platform-control.ts';
 import { type PlatformSigning } from './platform-signing.ts';
 import type { PlatformStore } from './platform-store.ts';
@@ -235,6 +235,7 @@ export declare class PlatformBots {
     botConnect(input: BotConnectInput, now: number): BotConnectResponse;
     botPushPolicy(nodeId: string, now: number): BotNodePolicySnapshot;
     botPushSubjectEligibility(input: BotConnectInput, now: number): BotPushSubjectEligibility;
+    authorizeConnectionSearch(lease: BotLease, now: number): void;
     botWebhookAccountEligibility(nodeId: string, botId: string, accountId: string, now: number): BotWebhookAccountEligibility | null;
     botDisplayName(nodeId: string, botId: string): string;
     consoleBotNodes(actorId: string, now: number): ConsoleBotNodeView[];

@@ -1703,7 +1703,7 @@ export class PlatformAccountClient {
   async appConnectionRequest<Request extends AppConnectionRequest>(
     registrationId: string,
     request: Request,
-    options: ProfileRequestOptions = {},
+    options: ProfileRequestOptions & { registrationIsCurrent?: () => boolean } = {},
   ): Promise<PlatformAccountResult<Extract<AppConnectionResponse, { action: Request["action"] }> | null>> {
     const session = this.getAuthorizedSession();
     if (!session) return fail("not-logged-in", false);
@@ -1712,6 +1712,7 @@ export class PlatformAccountClient {
     const generation = this.generation;
     const loginEpoch = this.loginEpoch;
     const current = () => !options.signal?.aborted && loginEpoch === this.loginEpoch
+      && (options.registrationIsCurrent?.() ?? true)
       && this.getAuthorizedSession()?.loginSessionId === session.loginSessionId
       && platformGenerationMatches(generation, this.generation);
     if (!current() || (options.expectedLoginSessionId !== undefined && options.expectedLoginSessionId !== session.loginSessionId)) {
@@ -1733,8 +1734,8 @@ export class PlatformAccountClient {
     });
     if (!current()) return fail("stale-generation", true);
     if (!result.ok) {
-      if (body.action === "list" && (result.status === 404 || result.status === 405 || result.status === 501
-        || (result.status === 400 && result.code === "request/invalid"))) return ok(null);
+      if ((body.action === "list" || body.action === "installation") && (result.status === 404 || result.status === 405
+        || result.status === 501 || (result.status === 400 && result.code === "request/invalid"))) return ok(null);
       return result;
     }
     const value = result.value.status === 200 && result.value.origin === this.origin

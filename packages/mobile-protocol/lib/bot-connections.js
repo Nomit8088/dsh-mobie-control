@@ -42,11 +42,16 @@ function githubUrl(v, path) {
         return false;
     }
 }
+export function isGitHubAppInstallationUrl(value) {
+    return typeof value === 'string' && value.trim() === value
+        && /^https:\/\/github\.com\/apps\/[a-z0-9][a-z0-9-]{0,99}\/installations\/new$/u.test(value);
+}
 function action(v) { return typeof v === 'object' && v !== null && 'action' in v ? v.action : undefined; }
 export function parseAppConnectionRequest(v) {
     switch (action(v)) {
         case 'list': return exact(v, { action: literal('list') }) ? v : null;
         case 'start': return exact(v, { action: literal('start'), connectorId }) ? v : null;
+        case 'installation': return exact(v, { action: literal('installation'), connectorId }) ? v : null;
         case 'status': return exact(v, { action: literal('status'), attemptId }) ? v : null;
         case 'resources': return exact(v, { action: literal('resources'), connectionId }) ? v : null;
         case 'grant': return exact(v, { action: literal('grant'), connectionId, revision, ...grantFields }) ? v : null;
@@ -60,6 +65,8 @@ export function parseAppConnectionResponse(v) {
             connections: list(isConnection, 1), bots: list(isBot, CONNECTION_BOT_LIMIT) }) ? v : null;
         case 'start': return exact(v, { action: literal('start'), attemptId, expiresAt: revision,
             authorizationUrl: (value) => githubUrl(value, path => path === '/login/oauth/authorize') }) ? v : null;
+        case 'installation': return exact(v, { action: literal('installation'),
+            installationUrl: (value) => value === null || isGitHubAppInstallationUrl(value) }) ? v : null;
         case 'status': return exact(v, { action: literal('status'), state: isAttemptState,
             connectionId: (value) => value === null || connectionId(value) })
             && (v.state === 'connected') === (v.connectionId !== null) ? v : null;
@@ -70,7 +77,7 @@ export function parseAppConnectionResponse(v) {
         default: return null;
     }
 }
-export const isConnectionSearchQuery = (v) => typeof v === 'string' && v.trim().length > 0 && v.length <= 200 && !/[\p{Cc}\p{Cs}]/u.test(v);
+export const isConnectionSearchQuery = (v) => typeof v === 'string' && v.trim().length > 0 && v.length <= 200 && !/[\p{Cc}\p{Cf}\p{Cs}]/u.test(v);
 export function parseBotConnectionSearchRequest(v) {
     return exact(v, {
         query: isConnectionSearchQuery,

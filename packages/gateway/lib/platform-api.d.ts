@@ -7,6 +7,7 @@ import { PlatformBots } from './platform-bots.ts';
 import { PlatformBotPush } from './platform-bot-push.ts';
 import { PlatformControl } from './platform-control.ts';
 import { PlatformSigning } from './platform-signing.ts';
+import { PlatformConnections } from './platform-connections.ts';
 import type { PlatformStore } from './platform-store.ts';
 import type { PlatformReleaseCatalog } from './platform-release.ts';
 import { PlatformPush } from './platform-push.ts';
@@ -28,7 +29,8 @@ export declare class PlatformApi {
     private readonly push;
     private readonly bots;
     private readonly botPush;
-    constructor(store: PlatformStore, auth: PlatformAuth, control: PlatformControl, signing: PlatformSigning, releases?: PlatformReleaseCatalog, overlay?: PlatformOverlay, push?: PlatformPush, bots?: PlatformBots, botPush?: PlatformBotPush);
+    private readonly connections;
+    constructor(store: PlatformStore, auth: PlatformAuth, control: PlatformControl, signing: PlatformSigning, releases?: PlatformReleaseCatalog, overlay?: PlatformOverlay, push?: PlatformPush, bots?: PlatformBots, botPush?: PlatformBotPush, connections?: PlatformConnections);
     private identity;
     private signPolicy;
     private controlResult;

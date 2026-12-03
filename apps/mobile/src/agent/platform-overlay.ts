@@ -38,6 +38,7 @@ export class PlatformOverlay {
   private stopping?: Promise<void>;
   private stopped = false;
   private approvedRegistration: { registrationId: string; epoch: number } | null = null;
+  private readonly registrationListeners = new Set<() => void>();
   private confirmed?: { registrationId: string; epoch: number; device: string; generation: number };
   private joining?: { hostname: string; registrationId: string; expiresAt: number };
   private offlineSince?: number;
@@ -72,6 +73,10 @@ export class PlatformOverlay {
   readonly getSnapshot = () => this.state;
   readonly getReadyRegistrationId = () => this.state === "ready" ? this.confirmed?.registrationId ?? null : null;
   readonly getApprovedRegistration = () => this.approvedRegistration;
+  readonly subscribeApprovedRegistration = (listener: () => void) => {
+    this.registrationListeners.add(listener);
+    return () => { this.registrationListeners.delete(listener); };
+  };
   readonly isOverlayRequired = () => this.overlayRequired;
   readonly subscribe = (listener: () => void) => {
     this.listeners.add(listener);
@@ -81,6 +86,13 @@ export class PlatformOverlay {
     if (this.state === state) return;
     this.state = state;
     for (const listener of this.listeners) { try { listener(); } catch { /* UI observer */ } }
+  }
+
+  private setApprovedRegistration(registration: typeof this.approvedRegistration): void {
+    if (this.approvedRegistration?.registrationId === registration?.registrationId
+      && this.approvedRegistration?.epoch === registration?.epoch) return;
+    this.approvedRegistration = registration;
+    for (const listener of this.registrationListeners) { try { listener(); } catch { /* UI observer */ } }
   }
 
   /** Layer-2 toggle: enable Tailscale overlay only when the account actually needs a DSH workbench. */
@@ -136,7 +148,7 @@ export class PlatformOverlay {
   invalidate() {
     this.accountGeneration++;
     this.retiredLogin = this.account.getSession()?.loginSessionId;
-    this.approvedRegistration = null;
+    this.setApprovedRegistration(null);
     this.active?.abort();
     this.publish("idle");
     if (this.overlayRequired || this.tailnetTouched) {
@@ -210,7 +222,7 @@ export class PlatformOverlay {
 
   private async handleFailure(result: PlatformAccountFailure) {
     if (result.status === 403 || result.error === "unauthorized" || result.code === "overlay/mismatch") {
-      this.approvedRegistration = null;
+      this.setApprovedRegistration(null);
       this.onRegistrationChecked?.(null);
       this.publish("blocked");
       if (this.overlayRequired || this.tailnetTouched) await this.stopNode();
@@ -220,7 +232,7 @@ export class PlatformOverlay {
   private async reconcile(signal: AbortSignal) {
     const session = this.account.getSession();
     if (!session || session.loginSessionId === this.retiredLogin) {
-      this.approvedRegistration = null;
+      this.setApprovedRegistration(null);
       if (this.overlayRequired || this.tailnetTouched) await this.stopNode();
       if (!signal.aborted) this.publish("idle");
       return;
@@ -231,7 +243,7 @@ export class PlatformOverlay {
     const phone = result.value.find(row => row.deviceId === session.deviceId && row.accountId === session.accountId
       && row.deviceKeyFingerprint === session.deviceKeyFingerprint);
     if (!phone || phone.status !== "enabled" || phone.approval !== "approved") {
-      this.approvedRegistration = null;
+      this.setApprovedRegistration(null);
       this.onRegistrationChecked?.(null);
       this.publish(!phone ? "unregistered" : phone.status === "enabled" && phone.approval === "pending" ? "pending" : "blocked");
       if (this.overlayRequired || this.tailnetTouched) await this.stopNode();
@@ -239,7 +251,7 @@ export class PlatformOverlay {
     }
     const registration = { registrationId: phone.registrationId, epoch: phone.registrationEpoch };
     if (!this.overlayRequired) {
-      this.approvedRegistration = registration;
+      this.setApprovedRegistration(registration);
       this.confirmed = undefined;
       if (this.tailnetTouched) await this.stopNode();
       if (signal.aborted) return;
@@ -248,13 +260,13 @@ export class PlatformOverlay {
       return;
     }
     if (phone.overlayStatus === "revoke_pending") {
-      this.approvedRegistration = null;
+      this.setApprovedRegistration(null);
       this.onRegistrationChecked?.(null);
       this.publish("blocked");
       await this.stopNode();
       return;
     }
-    this.approvedRegistration = registration;
+    this.setApprovedRegistration(registration);
     this.tailnetTouched = true;
     if (this.confirmed && (phone.overlayStatus === "revoked" || this.confirmed.registrationId !== phone.registrationId || this.confirmed.epoch !== phone.registrationEpoch)) {
       this.confirmed = undefined;

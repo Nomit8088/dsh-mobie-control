@@ -1,7 +1,7 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
 import {
   CONNECTION_BOT_LIMIT, CONNECTION_GRANT_LIMIT, CONNECTION_RESOURCE_LIMIT, CONNECTION_SEARCH_LIMIT,
-  isPlatformBase64url,
+  isGitHubAppInstallationUrl, isPlatformBase64url,
   type AppConnection, type AppConnectionRequest, type AppConnectionResponse, type BotConnectionSearchResponse,
   type BotLease, type ConnectionBot,
 } from '@dsh-mobile/protocol';
@@ -40,6 +40,7 @@ type AttemptRow = {
 export type GitHubConnectionOptions = {
   readonly provider: Pick<GitHubConnector, 'authorizeUrl' | 'exchangeCode' | 'refreshToken' | 'getUser' | 'listRepositories' | 'listRepositoryItems'>;
   readonly encryptionKey: Uint8Array;
+  readonly appSlug?: string;
 };
 
 const repositoryId = (repository: GitHubRepository): string => `${repository.installationId}:${repository.id}`;
@@ -56,11 +57,21 @@ function providerFailure(error: unknown): PlatformHttpError {
 export class PlatformConnections {
   readonly #key: Buffer | null;
   readonly #provider: GitHubConnectionOptions['provider'] | null;
+  readonly #installationUrl: string | null;
+  private readonly store: PlatformStore;
+  private readonly control: Pick<PlatformControl, 'overlayPhone'>;
+  private readonly bots: Pick<PlatformBots, 'appBots'>;
   #inFlight = 0;
 
-  constructor(private readonly store: PlatformStore, private readonly control: Pick<PlatformControl, 'overlayPhone'>,
-    private readonly bots: Pick<PlatformBots, 'appBots'>, options?: GitHubConnectionOptions) {
+  constructor(store: PlatformStore, control: Pick<PlatformControl, 'overlayPhone'>,
+    bots: Pick<PlatformBots, 'appBots'>, options?: GitHubConnectionOptions) {
     if (options && options.encryptionKey.byteLength !== 32) throw new Error('connector encryption key must be 32 bytes');
+    const installationUrl = options?.appSlug === undefined ? null : `https://github.com/apps/${options.appSlug}/installations/new`;
+    if (installationUrl !== null && !isGitHubAppInstallationUrl(installationUrl)) throw new Error('invalid GitHub App slug');
+    this.#installationUrl = installationUrl;
+    this.store = store;
+    this.control = control;
+    this.bots = bots;
     this.#key = options ? Buffer.from(options.encryptionKey) : null;
     this.#provider = options?.provider ?? null;
   }
@@ -109,7 +120,7 @@ export class PlatformConnections {
   }
 
   private visibleBots(accountId: string, now: number) {
-    return this.bots.appBots(accountId, now).bots;
+    return this.bots.appBots(accountId, now).bots.filter(item => item.bot.capabilityPacks.includes('search'));
   }
 
   private view(row: ConnectionRow, now: number, bots = this.visibleBots(row.account_id, now)): AppConnection {
@@ -195,6 +206,7 @@ export class PlatformConnections {
             bots: bots.slice(0, CONNECTION_BOT_LIMIT).map(item => ({ nodeId: item.nodeId, botId: item.bot.botId, displayName: item.bot.displayName })) };
         }
         case 'start': return this.start(current, now);
+        case 'installation': return { action: 'installation', installationUrl: this.#installationUrl };
         case 'status': return this.status(current, request.attemptId, now);
         case 'grant': return this.saveGrant(current, request, now);
         case 'disconnect': {
@@ -332,6 +344,12 @@ export class PlatformConnections {
     requirePlatform((current?.connection_id ?? null) === row.expected_connection_id && (current?.revision ?? null) === row.expected_revision, 'revision/conflict');
   }
 
+  private recheckExchange(row: AttemptRow, now: number): void {
+    this.withinAttempt(row, now);
+    const active = this.store.db.prepare('SELECT status FROM platform_connection_attempts WHERE attempt_id=?').get(row.attempt_id);
+    requirePlatform(active?.status === 'exchanging', 'revision/conflict');
+  }
+
   async complete(state: string, code: string | null): Promise<boolean> {
     if (!isPlatformBase64url(state, 32) || (code !== null && !/^[A-Za-z0-9_-]{1,512}$/.test(code))) return false;
     return this.withProvider(async () => {
@@ -353,11 +371,10 @@ export class PlatformConnections {
       try {
         const provider = this.provider();
         const tokens = await provider.exchangeCode({ code: claimed.code, codeVerifier: claimed.codeVerifier });
+        this.store.transaction(now => this.recheckExchange(row, now));
         const user = await provider.getUser(tokens.accessToken);
         return this.store.transaction(now => {
-          this.withinAttempt(row, now);
-          const activeAttempt = this.store.db.prepare('SELECT status FROM platform_connection_attempts WHERE attempt_id=?').get(row.attempt_id);
-          requirePlatform(activeAttempt?.status === 'exchanging', 'revision/conflict');
+          this.recheckExchange(row, now);
           const previous = this.connection(row.account_id);
           requirePlatform(!previous || previous.external_id === user.id, 'revision/conflict');
           const connectionId = previous?.connection_id ?? platformId('conn_');
@@ -407,9 +424,12 @@ export class PlatformConnections {
       try {
         for (let offset = 0; offset < allowed.length && items.length < CONNECTION_SEARCH_LIMIT; offset += 4) {
           this.store.transaction(now => { authorize(now); this.assertRevision(row); });
-          const results = await Promise.all(allowed.slice(offset, offset + 4)
+          const results = await Promise.allSettled(allowed.slice(offset, offset + 4)
             .map(repository => this.provider().listRepositoryItems(token, repository, query, CONNECTION_SEARCH_LIMIT)));
-          for (const result of results) items.push(...result);
+          for (const result of results) {
+            if (result.status === 'rejected') throw result.reason;
+            items.push(...result.value);
+          }
         }
         this.store.transaction(now => { authorize(now); this.assertRevision(row); });
         return { items: items.slice(0, CONNECTION_SEARCH_LIMIT) };

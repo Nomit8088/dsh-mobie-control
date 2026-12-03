@@ -79,6 +79,34 @@ test("foreground polls until approval, reports once, then stops on loss and enro
   assert.deepEqual(states, ["pending", "enrolling", "reporting", "ready", "blocked", "enrolling", "reporting", "ready"]);
 });
 
+test("approved registration subscribers receive epochs even while the public phase stays approved", async t => {
+  const { overlay, phone, calls } = fixture(t);
+  overlay.setOverlayRequired(false);
+  phone.approval = "approved";
+  const seen = [];
+  const unsubscribe = overlay.subscribeApprovedRegistration(() => seen.push(overlay.getApprovedRegistration()));
+  overlay.setForeground(true);
+  await settle();
+  assert.equal(overlay.getSnapshot(), "approved");
+  assert.deepEqual(seen, [{ registrationId: phone.registrationId, epoch: 1 }]);
+
+  overlay.refresh();
+  await settle();
+  assert.equal(seen.length, 1, "unchanged approval retains the same snapshot");
+  phone.registrationEpoch++;
+  overlay.refresh();
+  await settle();
+  assert.equal(overlay.getSnapshot(), "approved");
+  assert.deepEqual(seen.at(-1), { registrationId: phone.registrationId, epoch: 2 });
+  phone.status = "disabled";
+  overlay.refresh();
+  await settle();
+  assert.equal(seen.at(-1), null);
+  assert.equal(overlay.getSnapshot(), "blocked");
+  assert.ok(calls.every(call => call === "list"));
+  unsubscribe();
+});
+
 test("only a ready overlay supplies a registration for business connection", async t => {
   const checked = [];
   const { overlay, phone, account } = fixture(t, { onRegistrationChecked: value => checked.push(value) });

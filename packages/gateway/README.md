@@ -10,6 +10,8 @@ Gateway 使用 Node.js 24 内置的 `node:sqlite`，依赖 `@dsh-mobile/protocol
 
 ## 运行入口
 
+可选的 GitHub App 连接器支持账号级授权和逐 Bot 仓库访问。Gateway 持有加密凭据并校验设备证明、Bot 租约和访问范围。[连接器配置](../../docs/gateway/operations.md#github-连接器)
+
 - `platform-*` 使用独立 `platform.sqlite` 和显式数据目录。写命令要求 HTTPS origin 和授权库恢复域之外的见证。管理员通过 `/console/releases` 校验、发布或撤回。本地和 CI 可用独立 Bearer 密钥自动新建或复用 App 草稿并上传 APK。APK 下载端点为只读。[密钥上传](../../docs/gateway/operations.md#用密钥上传-apk) · [平台运维](../../docs/gateway/operations.md#公网平台控制面) · [部署手册](../../deploy/README.md)
 - `start`、`status`、`audit` 继续服务已有分发库。公开 HTTPS 默认 `0.0.0.0:8443`，管理 HTTP 默认 `127.0.0.1:8444`。旧 APK 写请求通过 Bearer 鉴权后返回 410。启动前备份一致 SQLite、TLS 与快照。[APK 分发](../../docs/gateway/operations.md#apk-分发与旧快照) · [数据迁移](../../docs/gateway/operations.md#数据与不兼容迁移)
 

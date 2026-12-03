@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { AppState, Linking } from "react-native";
-import type { AppConnection, AppConnectionRequest } from "@dsh-mobile/protocol";
+import { isGitHubAppInstallationUrl, type AppConnection, type AppConnectionRequest } from "@dsh-mobile/protocol";
 import type { PlatformAccountClient } from "../agent/platform-account.ts";
 import { usePlatformAction } from "../ui/codex/usePlatformAction.ts";
 import { connectionFailure, githubAuthorizationUrl, type ConnectionList, type ConnectResult } from "./app-connections-model.ts";
@@ -16,6 +16,13 @@ interface ConnectionOwner {
 export function useAppConnections({ client, loginSessionId, registrationId, isCurrent }: ConnectionOwner) {
   const [directory, setDirectory] = useState<Directory>({ state: registrationId ? "loading" : "unavailable" });
   const [attemptId, setAttemptId] = useState<string | null>(null);
+  const [directoryVersion, setDirectoryVersion] = useState(0);
+  const mounted = useRef(false);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+  const current = useCallback(() => mounted.current && isCurrent(), [isCurrent]);
   const [foregroundPass, setForegroundPass] = useState(0);
   const handledForegroundPass = useRef(0);
   const { busy, notice, run } = usePlatformAction(client);
@@ -23,24 +30,45 @@ export function useAppConnections({ client, loginSessionId, registrationId, isCu
   const request = useCallback(async <Request extends AppConnectionRequest>(
     input: Request, signal: AbortSignal,
   ): Promise<ConnectResult<Request> | undefined> => {
-    if (!registrationId || signal.aborted || !isCurrent()) return undefined;
-    const result = await client.appConnectionRequest(registrationId, input, { expectedLoginSessionId: loginSessionId, signal });
-    return !signal.aborted && isCurrent() ? result : undefined;
-  }, [client, isCurrent, loginSessionId, registrationId]);
+    if (!registrationId || signal.aborted || !current()) return undefined;
+    const result = await client.appConnectionRequest(registrationId, input, {
+      expectedLoginSessionId: loginSessionId, registrationIsCurrent: current, signal,
+    });
+    return !signal.aborted && current() ? result : undefined;
+  }, [client, current, loginSessionId, registrationId]);
 
   const readDirectory = useCallback(async (signal: AbortSignal) => {
     const result = await request({ action: "list" }, signal);
     if (!result) return;
     if (!result.ok) setDirectory({ state: "error", message: connectionFailure(result, "读取应用连接") });
     else if (!result.value) setDirectory({ state: "unavailable" });
-    else setDirectory({ state: "ready", data: result.value });
+    else {
+      setDirectory({ state: "ready", data: result.value });
+      setDirectoryVersion(version => version + 1);
+    }
   }, [request]);
 
   const refresh = useCallback(() => {
     if (registrationId) run(readDirectory);
   }, [readDirectory, registrationId, run]);
 
-  async function start() {
+  function openGitHubInstallations() {
+    run(async signal => {
+      const result = await request({ action: "installation", connectorId: "github" }, signal);
+      if (!result) return;
+      if (!result.ok) return connectionFailure(result, "读取 GitHub 安装入口");
+      const url = result.value?.installationUrl;
+      if (url != null && !isGitHubAppInstallationUrl(url)) return "平台返回的 GitHub 安装链接无效。";
+      if (!current() || signal.aborted) return;
+      try {
+        await Linking.openURL(url ?? "https://github.com/settings/installations");
+      } catch {
+        if (current() && !signal.aborted) return "无法打开 GitHub 安装页面，请重试。";
+      }
+    });
+  }
+
+  function start() {
     if (attemptId || directory.state !== "ready" || !directory.data.enabledConnectors.includes("github")) return;
     run(async signal => {
       const result = await request({ action: "start", connectorId: "github" }, signal);
@@ -49,12 +77,12 @@ export function useAppConnections({ client, loginSessionId, registrationId, isCu
       const value = result.value;
       const url = value && githubAuthorizationUrl(value.authorizationUrl);
       if (!url || !value) return "平台返回的 GitHub 授权链接无效。";
-      if (!isCurrent() || signal.aborted) return;
+      if (!current() || signal.aborted) return;
       setAttemptId(value.attemptId);
       try {
         await Linking.openURL(url);
       } catch {
-        if (!isCurrent() || signal.aborted) return;
+        if (!current() || signal.aborted) return;
         setAttemptId(null);
         return "无法打开浏览器，请重试。";
       }
@@ -105,8 +133,8 @@ export function useAppConnections({ client, loginSessionId, registrationId, isCu
   const removeConnection = (connectionId: string) => setDirectory(prior => prior.state === "ready"
     ? { state: "ready", data: { ...prior.data, connections: prior.data.connections.filter(item => item.connectionId !== connectionId) } }
     : prior);
-  return { directory, busy, notice, run, request, refresh, attemptId, start, checkStatus,
-    abandonCheck: () => setAttemptId(null), replaceConnection, removeConnection, readDirectory };
+  return { directory, directoryVersion, busy, notice, run, request, refresh, attemptId, start, checkStatus, openGitHubInstallations,
+    abandonCheck: () => setAttemptId(null), replaceConnection, removeConnection };
 }
 
 export type AppConnectionsView = ReturnType<typeof useAppConnections>;

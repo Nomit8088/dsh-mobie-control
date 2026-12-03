@@ -59,7 +59,9 @@ export function AppConnectionManagement({ connection, bots, target, enabled, vie
   </>;
 }
 
-type ResourceState = { state: "loading" } | { state: "ready"; result: ConnectionResources } | { state: "error"; message: string };
+type ResourceState = { state: "loading" }
+  | { state: "ready"; version: number; result: ConnectionResources }
+  | { state: "error"; message: string };
 
 function GrantEditor({ connection, bot, canEdit, view }: {
   connection: AppConnection;
@@ -73,7 +75,7 @@ function GrantEditor({ connection, bot, canEdit, view }: {
   const [retry, setRetry] = useState(0);
   const [query, setQuery] = useState("");
   const needle = query.trim().toLowerCase();
-  const { request } = view;
+  const { request, directoryVersion } = view;
   const { connectionId, revision } = connection;
   useEffect(() => {
     if (!canEdit) return;
@@ -84,14 +86,15 @@ function GrantEditor({ connection, bot, canEdit, view }: {
       if (!response.ok) setResources({ state: "error", message: connectionFailure(response, "读取 GitHub 仓库") });
       else if (!response.value || response.value.revision !== revision) {
         setResources({ state: "error", message: "连接或授权已更新，请刷新后重试。" });
-      } else setResources({ state: "ready", result: response.value });
+      } else setResources({ state: "ready", version: directoryVersion, result: response.value });
     }).catch(() => {
       if (!controller.signal.aborted) setResources({ state: "error", message: "无法读取 GitHub 仓库，请重试。" });
     });
     return () => controller.abort();
-  }, [canEdit, connectionId, request, retry, revision]);
+  }, [canEdit, connectionId, directoryVersion, request, retry, revision]);
 
-  const available = resources.state === "ready" ? resources.result.resources : [];
+  const ready = resources.state === "ready" && resources.version === directoryVersion;
+  const available = resources.state === "ready" && ready ? resources.result.resources : [];
   const displayed = available.filter(repo => repo.label.toLowerCase().includes(needle));
   const selectedResourceIds = available.filter(repo => draft.includes(repo.id)).map(repo => repo.id);
   const changed = saved.length !== selectedResourceIds.length || saved.some(id => !selectedResourceIds.includes(id));
@@ -109,12 +112,12 @@ function GrantEditor({ connection, bot, canEdit, view }: {
   ]);
 
   return <>
-    {canEdit && resources.state === "loading" ? <Hint accessibilityLiveRegion="polite">正在读取 GitHub 仓库…</Hint> : null}
+    {canEdit && !ready && resources.state !== "error" ? <Hint accessibilityLiveRegion="polite">正在读取 GitHub 仓库…</Hint> : null}
     {canEdit && resources.state === "error" ? <>
       <Hint accessibilityLiveRegion="polite">{resources.message}</Hint>
       <ActionButton label="重试读取仓库" onPress={() => setRetry(value => value + 1)} disabled={view.busy} />
     </> : null}
-    {canEdit && resources.state === "ready" ? <>
+    {canEdit && ready ? <>
       {available.length > 8 ? <SearchField label="搜索仓库" value={query} onChangeText={setQuery} /> : null}
       {displayed.length ? <ManagementGroup title={`${bot.displayName}可访问的仓库`}
         hint={`仅授权读取和检索选中的仓库。已选 ${selectedResourceIds.length}/${CONNECTION_GRANT_RESOURCE_LIMIT} 个。`}>
@@ -126,9 +129,12 @@ function GrantEditor({ connection, bot, canEdit, view }: {
               onValueChange={value => setDraft(previous => value ? [...new Set([...previous, repo.id])] : previous.filter(id => id !== repo.id))} />
           } />;
         })}
-      </ManagementGroup> : <Hint>{available.length ? "没有匹配的仓库。" : "GitHub 安装当前没有可授权的仓库。"}</Hint>}
-      <ActionButton label="保存仓库授权" variant="primary" onPress={() => save(selectedResourceIds)}
-        disabled={view.busy || !changed || !selectedResourceIds.length} />
+      </ManagementGroup> : available.length ? <Hint>没有匹配的仓库。</Hint> : <>
+        <Hint>GitHub 当前没有可授权的仓库。请在目标账号或组织安装 Cetus 对应的 GitHub App 并选中仓库，或者请组织管理员完成安装，然后返回 Cetus 刷新。</Hint>
+        <ActionButton label="打开 GitHub 安装页面" onPress={view.openGitHubInstallations} disabled={view.busy} />
+      </>}
+      {available.length ? <ActionButton label="保存仓库授权" variant="primary" onPress={() => save(selectedResourceIds)}
+        disabled={view.busy || !changed || !selectedResourceIds.length} /> : null}
     </> : null}
     {saved.length ? <ActionButton label="撤销此 Bot 的访问" variant="danger" onPress={confirmRevoke} disabled={view.busy} /> : null}
   </>;

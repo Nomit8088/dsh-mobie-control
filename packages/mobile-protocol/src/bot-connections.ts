@@ -28,6 +28,7 @@ export interface AppConnection {
 export type AppConnectionRequest =
   | { readonly action: 'list' }
   | { readonly action: 'start'; readonly connectorId: ConnectorId }
+  | { readonly action: 'installation'; readonly connectorId: ConnectorId }
   | { readonly action: 'status'; readonly attemptId: string }
   | { readonly action: 'resources'; readonly connectionId: string }
   | ({ readonly action: 'grant'; readonly connectionId: string; readonly revision: number } & AppConnectionGrant)
@@ -36,6 +37,7 @@ export type AppConnectionRequest =
 export type AppConnectionResponse =
   | { readonly action: 'list'; readonly enabledConnectors: readonly ConnectorId[]; readonly connections: readonly AppConnection[]; readonly bots: readonly AppConnectionBot[] }
   | { readonly action: 'start'; readonly attemptId: string; readonly authorizationUrl: string; readonly expiresAt: number }
+  | { readonly action: 'installation'; readonly installationUrl: string | null }
   | { readonly action: 'status'; readonly state: 'pending' | 'connected' | 'failed' | 'expired'; readonly connectionId: string | null }
   | { readonly action: 'resources'; readonly connectionId: string; readonly revision: number; readonly resources: readonly AppConnectionResource[] }
   | { readonly action: 'grant'; readonly connection: AppConnection }
@@ -89,12 +91,18 @@ function githubUrl(v: unknown, path: (value: string) => boolean): v is string {
   } catch { return false; }
 }
 
+export function isGitHubAppInstallationUrl(value: unknown): value is string {
+  return typeof value === 'string' && value.trim() === value
+    && /^https:\/\/github\.com\/apps\/[a-z0-9][a-z0-9-]{0,99}\/installations\/new$/u.test(value);
+}
+
 function action(v: unknown): unknown { return typeof v === 'object' && v !== null && 'action' in v ? v.action : undefined; }
 
 export function parseAppConnectionRequest(v: unknown): AppConnectionRequest | null {
   switch (action(v)) {
     case 'list': return exact(v, { action: literal('list') }) ? v : null;
     case 'start': return exact(v, { action: literal('start'), connectorId }) ? v : null;
+    case 'installation': return exact(v, { action: literal('installation'), connectorId }) ? v : null;
     case 'status': return exact(v, { action: literal('status'), attemptId }) ? v : null;
     case 'resources': return exact(v, { action: literal('resources'), connectionId }) ? v : null;
     case 'grant': return exact(v, { action: literal('grant'), connectionId, revision, ...grantFields }) ? v : null;
@@ -109,6 +117,8 @@ export function parseAppConnectionResponse(v: unknown): AppConnectionResponse | 
       connections: list(isConnection, 1), bots: list(isBot, CONNECTION_BOT_LIMIT) }) ? v : null;
     case 'start': return exact(v, { action: literal('start'), attemptId, expiresAt: revision,
       authorizationUrl: (value: unknown): value is string => githubUrl(value, path => path === '/login/oauth/authorize') }) ? v : null;
+    case 'installation': return exact(v, { action: literal('installation'),
+      installationUrl: (value: unknown): value is string | null => value === null || isGitHubAppInstallationUrl(value) }) ? v : null;
     case 'status': return exact(v, { action: literal('status'), state: isAttemptState,
       connectionId: (value: unknown): value is string | null => value === null || connectionId(value) })
       && (v.state === 'connected') === (v.connectionId !== null) ? v : null;
@@ -121,7 +131,7 @@ export function parseAppConnectionResponse(v: unknown): AppConnectionResponse | 
 }
 
 export const isConnectionSearchQuery = (v: unknown): v is string =>
-  typeof v === 'string' && v.trim().length > 0 && v.length <= 200 && !/[\p{Cc}\p{Cs}]/u.test(v);
+  typeof v === 'string' && v.trim().length > 0 && v.length <= 200 && !/[\p{Cc}\p{Cf}\p{Cs}]/u.test(v);
 
 export function parseBotConnectionSearchRequest(v: unknown): BotConnectionSearchRequest | null {
   return exact(v, {
