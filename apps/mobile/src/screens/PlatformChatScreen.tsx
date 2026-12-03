@@ -69,7 +69,7 @@ import { ToastHost } from "../ui/components/ToastHost.tsx";
 import { isLandscapeDetailSheet } from "../ui/hooks/layout-frame.ts";
 import { KeyboardViewport } from "../ui/hooks/KeyboardViewport.tsx";
 import { MessageColumn } from "../ui/hooks/MessageColumn.tsx";
-import { screenEdges, useScreenInsets } from "../ui/hooks/useScreenInsets.ts";
+import { landscapeSymmetricPadding, screenEdges, useScreenInsets } from "../ui/hooks/useScreenInsets.ts";
 import { useKeyboardOpen, useLayoutFrame } from "../ui/hooks/useLayoutFrame.ts";
 import { useComposerTrigger } from "../ui/hooks/useComposerTrigger.ts";
 import { useComposerReferences } from "../ui/hooks/useComposerReferences.ts";
@@ -1874,12 +1874,15 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
     : headerText;
   const edges = screenEdges(insets);
   const headerPadding = compactHeader ? 2 : metrics.space.xs;
+  const quietLandscapeHeader = frame.landscape && compactHeader;
+  const landscapeSide = frame.landscape ? landscapeSymmetricPadding(insets) : { paddingLeft: 0, paddingRight: 0 };
   return <View style={{ flex: 1, backgroundColor: colors.bg, ...(!frame.landscape && edges) }}>
-    <View style={{ paddingLeft: metrics.space.sm + (frame.landscape ? edges.paddingLeft : 0),
-      paddingRight: metrics.space.sm + (frame.landscape ? edges.paddingRight : 0),
+    <View style={{ paddingLeft: metrics.space.sm + landscapeSide.paddingLeft,
+      paddingRight: metrics.space.sm + landscapeSide.paddingRight,
       paddingTop: headerPadding + (frame.landscape ? edges.paddingTop : 0), paddingBottom: headerPadding,
       flexDirection: "row", alignItems: "center", gap: metrics.space.xs,
-      backgroundColor: colors.bgHeader, borderBottomWidth: 1, borderBottomColor: colors.border }}>
+      backgroundColor: quietLandscapeHeader ? colors.bg : colors.bgHeader,
+      borderBottomWidth: quietLandscapeHeader ? 0 : 1, borderBottomColor: colors.border }}>
       <ComposerIconButton label="返回会话列表" onPress={() => { speechRef.current?.cancel(); Keyboard.dismiss(); onBack(); }}>
         <ChevronLeftIcon size={18} color={colors.text} />
       </ComposerIconButton>
@@ -1909,9 +1912,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
       </ComposerIconButton>
     </View>
     {!frame.landscape && sessionPanels}
-    <View style={{ flex: 1, flexDirection: "row", minHeight: 0, ...(frame.landscape && {
-      paddingLeft: edges.paddingLeft, paddingRight: edges.paddingRight,
-    }) }}>
+    <View style={{ flex: 1, flexDirection: "row", minHeight: 0, ...(frame.landscape && landscapeSide) }}>
     {frame.wide ? <WideSessionColumn state={state} busy={busy} onOpen={(id) => {
       if (id === sessionId || busy) return;
       Keyboard.dismiss();

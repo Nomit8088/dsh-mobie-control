@@ -29,7 +29,7 @@ pwsh -File tools/android-env/build-android.ps1
 pwsh -File tools/android-env/build-android.ps1 -Release
 ```
 
-[横屏 Expo 插件](../../apps/mobile/plugins/withLandscapeFullscreen.js)在 prebuild 时接入 [Android 系统栏控制](../../apps/mobile/modules/dsh-mobile-native/android/src/main/java/dev/dshmobile/nativemod/CetusSystemBars.kt)。普通手机全窗口横屏时，控制器隐藏 Activity 和 React Native 弹窗的顶部状态栏，并允许画布延伸至显示切口边缘。系统通过[安全区钩子](../../apps/mobile/src/ui/hooks/useScreenInsets.ts)提供导航栏与切口边距，供内容和触控控件定位。横屏状态栏变化需要重建包含该插件的 APK。
+[横屏 Expo 插件](../../apps/mobile/plugins/withLandscapeFullscreen.js)在 prebuild 时接入 [Android 系统栏控制](../../apps/mobile/modules/dsh-mobile-native/android/src/main/java/dev/dshmobile/nativemod/CetusSystemBars.kt)。普通手机全窗口横屏时，控制器隐藏 Activity 和 React Native 弹窗的顶部状态栏，并允许画布延伸至显示切口边缘。系统通过[安全区钩子](../../apps/mobile/src/ui/hooks/useScreenInsets.ts)提供导航栏与切口边距，并单独给出切口所在的垂直范围。工作台会话横屏只保留导航栏边距，不把显示切口加到顶栏或消息列上。横屏状态栏和切口范围变化需要重建包含该插件的 APK。
 
 直接调用原生构建脚本或启动 Metro 前，先重建修改过的查看器资源。调试 APK 使用 `-Install` 显式安装。产物通常位于 `apps/mobile/android/app/build/outputs/apk/{debug,release}/`。构建脚本将 Git 短提交号和 UTC 构建时间注入 `EXPO_PUBLIC_CETUS_BUILD`，在“关于”和本地诊断预览中可核对。Android 更新仍按 `versionCode` 判定。
 

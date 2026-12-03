@@ -30,7 +30,7 @@ const hooks = registerHooks({
   },
 });
 
-const { resolveScreenInsets } = await import(insetsUrl);
+const { landscapeSymmetricPadding, resolveScreenInsets } = await import(insetsUrl);
 hooks.deregister();
 
 test("scaledCodexFonts scales every font step smoothly and guards invalid factors", () => {
@@ -126,4 +126,55 @@ test("phone landscape drops the cached status height and keeps real cutout and n
   assert.deepEqual(resolveScreenInsets(40, { landscapeFullscreen: false, top: 24 }), {
     top: 40, left: 0, right: 0, bottom: 12,
   });
+});
+
+test("resolveScreenInsets keeps a side camera's span separate from the navigation bar", () => {
+  assert.deepEqual(resolveScreenInsets(40, {
+    landscapeFullscreen: true,
+    left: 36,
+    right: 48,
+    bottom: 20,
+    barLeft: 0,
+    barRight: 48,
+    cutoutLeft: 36,
+    cutoutRight: 0,
+    cutoutLeftSpanTop: 140,
+    cutoutLeftSpanBottom: 180,
+  }), {
+    top: 0, left: 36, right: 48, bottom: 20,
+    barLeft: 0, barRight: 48, cutoutLeft: 36, cutoutRight: 0,
+    cutoutLeftSpanTop: 140, cutoutLeftSpanBottom: 180,
+  });
+  assert.deepEqual(resolveScreenInsets(0, {
+    landscapeFullscreen: true,
+    cutoutLeft: 20,
+    cutoutLeftSpanTop: 10,
+    cutoutLeftSpanBottom: 10,
+  }).cutoutLeftSpanTop, undefined);
+});
+
+test("landscape chat ignores the camera and keeps a side navigation bar", () => {
+  const center = resolveScreenInsets(0, {
+    landscapeFullscreen: true,
+    left: 36,
+    right: 48,
+    barLeft: 0,
+    barRight: 48,
+    cutoutLeft: 36,
+    cutoutRight: 0,
+    cutoutLeftSpanTop: 140,
+    cutoutLeftSpanBottom: 180,
+  });
+  assert.deepEqual(landscapeSymmetricPadding(center), { paddingLeft: 0, paddingRight: 48 });
+  const cameraOnly = resolveScreenInsets(0, {
+    landscapeFullscreen: true,
+    left: 36,
+    cutoutLeft: 36,
+    cutoutRight: 0,
+    barLeft: 0,
+    barRight: 0,
+  });
+  assert.deepEqual(landscapeSymmetricPadding(cameraOnly), { paddingLeft: 0, paddingRight: 0 });
+  const legacy = resolveScreenInsets(40, { landscapeFullscreen: true, left: 38, bottom: 20 });
+  assert.deepEqual(landscapeSymmetricPadding(legacy), { paddingLeft: 0, paddingRight: 0 });
 });

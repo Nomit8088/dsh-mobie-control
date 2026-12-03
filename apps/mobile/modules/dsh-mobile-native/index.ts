@@ -20,6 +20,17 @@ export interface NativeSystemBarInsets {
   left?: number;
   right?: number;
   landscapeFullscreen?: boolean;
+  /** System bars without the display cutout. */
+  barLeft?: number;
+  barRight?: number;
+  /** Display-cutout safe inset on that edge. */
+  cutoutLeft?: number;
+  cutoutRight?: number;
+  /** Vertical span of the cutout on that edge, dp from the top of the window. */
+  cutoutLeftSpanTop?: number;
+  cutoutLeftSpanBottom?: number;
+  cutoutRightSpanTop?: number;
+  cutoutRightSpanBottom?: number;
 }
 
 /** TLS handshake facts of the pinned request (docs/shared/protocol.md §2.1/§3.3.1). */
@@ -335,7 +346,7 @@ export interface DshMobileNativeApi {
    */
   syncSplashTheme(mode: "light" | "dark" | "system"): Promise<void>;
   setScreenOrientation?(mode: "portrait" | "landscape" | "unspecified"): Promise<boolean>;
-  /** Visible system bars and display cutout in density-independent pixels. */
+  /** System bars, display cutout, and the cutout's vertical span, in density-independent pixels. */
   getSystemBarInsets?(): Promise<NativeSystemBarInsets>;
 
   // ---- Tailnet dev-server WebView loopback proxy + screenshot capture -----------------

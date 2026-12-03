@@ -2,6 +2,7 @@ package dev.dshmobile.nativemod
 
 import android.app.Activity
 import android.content.res.Configuration
+import android.graphics.Rect
 import android.os.Build
 import android.view.Window
 import android.view.WindowManager.LayoutParams
@@ -136,10 +137,45 @@ class CetusSystemBars(private val activity: Activity) : ReactInstanceEventListen
     ): ScreenInsets {
       val fullscreen = isPhoneLandscape(activity)
       val barTypes = if (fullscreen) WindowInsetsCompat.Type.navigationBars() else WindowInsetsCompat.Type.systemBars()
+      val barsOnly = windowInsets?.getInsets(barTypes)
+      val cutoutOnly = windowInsets?.getInsets(WindowInsetsCompat.Type.displayCutout())
       val bars = windowInsets?.getInsets(barTypes or WindowInsetsCompat.Type.displayCutout())
       val density = activity.resources.displayMetrics.density.coerceAtLeast(1f)
       fun dp(px: Int) = (px / density).toDouble()
-      return ScreenInsets(dp(bars?.top ?: 0), dp(bars?.bottom ?: 0), dp(bars?.left ?: 0), dp(bars?.right ?: 0), fullscreen)
+      val widthPx = activity.window.decorView.width.takeIf { it > 0 }
+        ?: activity.resources.displayMetrics.widthPixels
+      val rects = windowInsets?.displayCutout?.boundingRects.orEmpty()
+      val leftSpan = edgeSpan(rects, leftEdge = true, widthPx = widthPx, safeInsetPx = cutoutOnly?.left ?: 0)
+      val rightSpan = edgeSpan(rects, leftEdge = false, widthPx = widthPx, safeInsetPx = cutoutOnly?.right ?: 0)
+      return ScreenInsets(
+        top = dp(bars?.top ?: 0),
+        bottom = dp(bars?.bottom ?: 0),
+        left = dp(bars?.left ?: 0),
+        right = dp(bars?.right ?: 0),
+        landscapeFullscreen = fullscreen,
+        barLeft = dp(barsOnly?.left ?: 0),
+        barRight = dp(barsOnly?.right ?: 0),
+        cutoutLeft = dp(cutoutOnly?.left ?: 0),
+        cutoutRight = dp(cutoutOnly?.right ?: 0),
+        cutoutLeftSpanTop = leftSpan?.let { dp(it.first) },
+        cutoutLeftSpanBottom = leftSpan?.let { dp(it.second) },
+        cutoutRightSpanTop = rightSpan?.let { dp(it.first) },
+        cutoutRightSpanBottom = rightSpan?.let { dp(it.second) },
+      )
+    }
+
+    /**
+     * Vertical pixel span of cutout rects that touch one side. Null when the rects are missing,
+     * so callers keep avoiding that whole edge.
+     */
+    private fun edgeSpan(rects: List<Rect>, leftEdge: Boolean, widthPx: Int, safeInsetPx: Int): Pair<Int, Int>? {
+      if (safeInsetPx <= 0 || rects.isEmpty() || widthPx <= 0) return null
+      val touching = rects.filter { rect ->
+        if (leftEdge) rect.left < safeInsetPx && rect.right > 0 && rect.left < widthPx / 2
+        else rect.right > widthPx - safeInsetPx && rect.left < widthPx && rect.right > widthPx / 2
+      }
+      if (touching.isEmpty()) return null
+      return touching.minOf { it.top } to touching.maxOf { it.bottom }
     }
   }
 }
@@ -150,12 +186,28 @@ internal data class ScreenInsets(
   val left: Double = 0.0,
   val right: Double = 0.0,
   val landscapeFullscreen: Boolean = false,
+  val barLeft: Double = 0.0,
+  val barRight: Double = 0.0,
+  val cutoutLeft: Double = 0.0,
+  val cutoutRight: Double = 0.0,
+  val cutoutLeftSpanTop: Double? = null,
+  val cutoutLeftSpanBottom: Double? = null,
+  val cutoutRightSpanTop: Double? = null,
+  val cutoutRightSpanBottom: Double? = null,
 ) {
-  fun toMap(): Map<String, Any> = mapOf(
-    "top" to top,
-    "bottom" to bottom,
-    "left" to left,
-    "right" to right,
-    "landscapeFullscreen" to landscapeFullscreen,
-  )
+  fun toMap(): Map<String, Any> = buildMap {
+    put("top", top)
+    put("bottom", bottom)
+    put("left", left)
+    put("right", right)
+    put("landscapeFullscreen", landscapeFullscreen)
+    put("barLeft", barLeft)
+    put("barRight", barRight)
+    put("cutoutLeft", cutoutLeft)
+    put("cutoutRight", cutoutRight)
+    cutoutLeftSpanTop?.let { put("cutoutLeftSpanTop", it) }
+    cutoutLeftSpanBottom?.let { put("cutoutLeftSpanBottom", it) }
+    cutoutRightSpanTop?.let { put("cutoutRightSpanTop", it) }
+    cutoutRightSpanBottom?.let { put("cutoutRightSpanBottom", it) }
+  }
 }
