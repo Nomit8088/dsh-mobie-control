@@ -8,6 +8,14 @@ import {
   DEFAULT_BOT_HOME_PREFS,
   parseBotHomePrefs,
 } from "../src/store/bot-home-prefs.ts";
+import {
+  addBotFolder,
+  createBotFolderId,
+  folderNameIssue,
+  moveBotToFolder,
+  parseBotFolderState,
+  projectBotFolders,
+} from "../src/store/bot-folders.ts";
 import { BOT_AVATAR_ACCESSORIES, resolveBotAppearance } from "../src/theme/bot-appearance.ts";
 import {
   buildPresetCron,
@@ -89,6 +97,108 @@ test("parseBotHomePrefs falls back safely on malformed input", () => {
   assert.deepEqual(sanitized.workbenchKeys, ["bn:2"]);
   assert.equal(sanitized.homeMode, "workbench");
   assert.equal(sanitized.workbenchBotsCollapsed, false);
+  assert.deepEqual(sanitized.folders, []);
+  assert.equal(sanitized.ungroupedCollapsed, false);
+});
+
+test("bot folders stay local, drop corrupt entries, and do not wipe pins", async () => {
+  const legacy = parseBotHomePrefs(JSON.stringify({ version: 1, pinnedKeys: ["bn:keep"], homeMode: "bots" }));
+  assert.deepEqual(legacy.pinnedKeys, ["bn:keep"]);
+  assert.deepEqual(legacy.folders, []);
+
+  const parsed = parseBotHomePrefs(JSON.stringify({
+    version: 1,
+    pinnedKeys: ["bn:1"],
+    ungroupedCollapsed: true,
+    folders: [
+      { id: "nope", name: "Bad", botKeys: ["bn:1"] },
+      { id: "fld_0123456789abcdef", name: "  TG_INFO  ", botKeys: ["bn:1", "bn:1", "bad\u0000"], collapsed: true },
+      { id: "fld_0123456789abcdef", name: "duplicate id", botKeys: ["bn:9"] },
+      { id: "fld_fedcba9876543210", name: "未分组", botKeys: ["bn:2"] },
+      { id: "fld_aaaaaaaaaaaaaaaa", name: "redbook", botKeys: ["bn:1", "bn:3"], collapsed: false },
+    ],
+  }));
+  assert.deepEqual(parsed.pinnedKeys, ["bn:1"]);
+  assert.equal(parsed.ungroupedCollapsed, true);
+  assert.deepEqual(parsed.folders.map(folder => ({ id: folder.id, name: folder.name, botKeys: folder.botKeys, collapsed: folder.collapsed })), [
+    { id: "fld_0123456789abcdef", name: "TG_INFO", botKeys: ["bn:1"], collapsed: true },
+    { id: "fld_aaaaaaaaaaaaaaaa", name: "redbook", botKeys: ["bn:3"], collapsed: false },
+  ]);
+
+  assert.equal(folderNameIssue("  ", []), "empty");
+  assert.equal(folderNameIssue("未分组", []), "reserved");
+  assert.equal(folderNameIssue("a".repeat(25), []), "too-long");
+  assert.equal(folderNameIssue("一".repeat(24), []), null);
+  assert.equal(folderNameIssue("TG_INFO", parsed.folders), "duplicate");
+  assert.equal(folderNameIssue("bad\u0000name", []), "invalid");
+
+  const storage = createMemoryStore();
+  const scope = { platformOrigin: "https://platform.example.com", accountId: "acc_folders" };
+  const store = createBotHomePrefsStore(storage, scope);
+  const research = botPrefKey("bn_1", "bot_research");
+  const digest = botPrefKey("bn_1", "bot_digest");
+  await store.togglePinned(research);
+  const created = await store.createFolder("  redbook  ", research);
+  assert.equal(created.ok, true);
+  assert.equal(store.getSnapshot().pinnedKeys[0], research);
+  assert.equal(store.getSnapshot().folders.length, 1);
+  assert.equal(store.getSnapshot().folders[0].name, "redbook");
+  assert.deepEqual(store.getSnapshot().folders[0].botKeys, [research]);
+  assert.equal(store.getSnapshot().folders[0].collapsed, true);
+
+  assert.equal((await store.createFolder("redbook")).ok, false);
+  assert.equal((await store.createFolder("未分组")).error, "reserved");
+  assert.equal(await store.moveBot(digest, created.id), true);
+  assert.equal(await store.moveBot(digest, created.id), false);
+  assert.deepEqual(store.getSnapshot().folders[0].botKeys, [research, digest]);
+
+  const other = createBotFolderId();
+  const second = await store.createFolder("TG_INFO", digest);
+  assert.equal(second.ok, true);
+  assert.deepEqual(store.getSnapshot().folders[0].botKeys, [research]);
+  assert.deepEqual(store.getSnapshot().folders[1].botKeys, [digest]);
+  await store.moveFolder(second.id, -1);
+  assert.deepEqual(store.getSnapshot().folders.map(folder => folder.name), ["TG_INFO", "redbook"]);
+  await store.setFolderCollapsed(second.id, false);
+  assert.equal(store.getSnapshot().folders[0].collapsed, false);
+  const renamed = await store.renameFolder(second.id, "TG_INFO 2");
+  assert.equal(renamed.ok, true);
+  await store.deleteFolder(created.id);
+  assert.deepEqual(store.getSnapshot().folders.map(folder => folder.id), [second.id]);
+
+  const rows = [{ key: research }, { key: digest }, { key: botPrefKey("bn_1", "loose") }];
+  const projected = projectBotFolders(rows, [research], store.getSnapshot().folders);
+  assert.equal(projected.mode, "folders");
+  assert.deepEqual(projected.pinned.map(row => row.key), [research]);
+  assert.equal(projected.folders[0].pinnedHidden, 0);
+  assert.deepEqual(projected.folders[0].rows.map(row => row.key), [digest]);
+  assert.deepEqual(projected.ungrouped.map(row => row.key), [botPrefKey("bn_1", "loose")]);
+  const typed = projectBotFolders(rows, [research], []);
+  assert.equal(typed.mode, "typed");
+  assert.equal(typed.ungrouped.length, 2);
+
+  await store.removeKey(digest);
+  assert.deepEqual(store.getSnapshot().folders[0].botKeys, []);
+  assert.deepEqual(store.getSnapshot().pinnedKeys, [research]);
+
+  const reloaded = createBotHomePrefsStore(storage, scope);
+  const loaded = await reloaded.load();
+  assert.equal(loaded.folders[0].name, "TG_INFO 2");
+  assert.deepEqual(loaded.pinnedKeys, [research]);
+  const otherAccount = createBotHomePrefsStore(storage, { ...scope, accountId: "acc_other" });
+  assert.deepEqual((await otherAccount.load()).folders, []);
+
+  const joined = moveBotToFolder(parseBotFolderState({ folders: loaded.folders }), research, loaded.folders[0].id);
+  assert.deepEqual(joined.folders[0].botKeys, [research]);
+  const moved = moveBotToFolder(joined, research, null);
+  assert.deepEqual(moved.folders[0].botKeys, []);
+  const limit = { folders: Array.from({ length: 32 }, (_, index) => ({
+    id: `fld_${index.toString(16).padStart(16, "0")}`,
+    name: `g${index}`,
+    botKeys: [],
+    collapsed: true,
+  })), ungroupedCollapsed: false };
+  assert.equal(addBotFolder(limit, "overflow", undefined, other).error, "limit");
 });
 
 test("Bot appearances retain per-account and per-Bot choices with a Cetus fallback", async () => {

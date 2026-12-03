@@ -4,11 +4,11 @@
  * Isolation & security invariants:
  *  - Strictly keyed by SHA-256(`[platformOrigin, accountId]`) so switching accounts
  *    or platforms never leaks pinned/workbench Bot preferences.
- *  - Stores opaque `"${nodeId}:${botId}"` keys and local UI choices, including appearance.
- *    Never stores messages, prompts, credentials, or tokens.
- *  - Consumers MUST intersect `pinnedKeys` / `workbenchKeys` with the live authorized
- *    Bot directory; revoked or deleted Bots vanish automatically without trusting
- *    stale local keys.
+ *  - Stores opaque `"${nodeId}:${botId}"` keys and local UI choices, including appearance
+ *    and Bot folder names. Never stores messages, prompts, credentials, or tokens.
+ *  - Consumers MUST intersect `pinnedKeys` / `workbenchKeys` / folder membership with
+ *    the live authorized Bot directory; revoked or deleted Bots vanish automatically
+ *    without trusting stale local keys. Folder names stay until the user deletes them.
  *  - Zero React Native imports so `node --test` exercises every path directly.
  */
 import { isBotPersonalAvatar, utf8 } from "@dsh-mobile/protocol";
@@ -16,6 +16,23 @@ import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
 import type { KeyValueStore } from "../contracts/storage.ts";
 import { isBotAvatarAccessory, type BotAppearancePreference } from "../theme/bot-appearance.ts";
+import {
+  addBotFolder,
+  createBotFolderId,
+  deleteBotFolder,
+  EMPTY_BOT_FOLDERS,
+  moveBotFolder,
+  moveBotToFolder,
+  parseBotFolderState,
+  removeBotKeyFromFolders,
+  renameBotFolder,
+  setBotFolderCollapsed,
+  setUngroupedCollapsed,
+  type BotFolder,
+  type BotFolderState,
+  type FolderMutation,
+  type FolderNameError,
+} from "./bot-folders.ts";
 
 type BotAppearanceEntry = BotAppearancePreference & { readonly key: string };
 
@@ -31,6 +48,9 @@ export interface BotHomePrefsState {
   readonly workbenchKeys: readonly string[];
   readonly homeMode: DualHomeMode;
   readonly workbenchBotsCollapsed: boolean;
+  readonly folders: readonly BotFolder[];
+  /** Collapse state for the residual bucket. Ignored until the account has a folder. */
+  readonly ungroupedCollapsed: boolean;
   readonly appearances: readonly BotAppearanceEntry[];
 }
 
@@ -38,13 +58,16 @@ const MAX_APPEARANCES = 256;
 const VERSION = 1;
 const MAX_KEYS = 64;
 const MAX_KEY_CHARS = 256;
-const MAX_RECORD_CHARS = 16_384;
+/** Room for pin lists plus local folders. Oversize still falls back to defaults, so this stays generous. */
+const MAX_RECORD_CHARS = 32_768;
 
 export const DEFAULT_BOT_HOME_PREFS: BotHomePrefsState = Object.freeze({
   pinnedKeys: Object.freeze([]),
   workbenchKeys: Object.freeze([]),
   homeMode: "workbench",
   workbenchBotsCollapsed: false,
+  folders: EMPTY_BOT_FOLDERS.folders,
+  ungroupedCollapsed: false,
   appearances: Object.freeze([]),
 });
 
@@ -93,16 +116,28 @@ export function parseBotHomePrefs(raw: string | null): BotHomePrefsState {
     const rec = parsed as Record<string, unknown>;
     if (rec.version !== VERSION) return DEFAULT_BOT_HOME_PREFS;
     const homeMode: DualHomeMode = rec.homeMode === "bots" ? "bots" : "workbench";
+    const folders = parseBotFolderState(rec);
     return {
       pinnedKeys: sanitizeKeyList(rec.pinnedKeys),
       workbenchKeys: sanitizeKeyList(rec.workbenchKeys),
       homeMode,
       workbenchBotsCollapsed: rec.workbenchBotsCollapsed === true,
+      folders: folders.folders,
+      ungroupedCollapsed: folders.ungroupedCollapsed,
       appearances: DEFAULT_BOT_HOME_PREFS.appearances,
     };
   } catch {
     return DEFAULT_BOT_HOME_PREFS;
   }
+}
+
+function folderSlice(state: BotHomePrefsState): BotFolderState {
+  return { folders: state.folders, ungroupedCollapsed: state.ungroupedCollapsed };
+}
+
+function applyFolderSlice(state: BotHomePrefsState, next: BotFolderState): BotHomePrefsState {
+  if (next.folders === state.folders && next.ungroupedCollapsed === state.ungroupedCollapsed) return state;
+  return { ...state, folders: next.folders, ungroupedCollapsed: next.ungroupedCollapsed };
 }
 
 function serializeBotHomePrefs(state: BotHomePrefsState): string {
@@ -112,6 +147,8 @@ function serializeBotHomePrefs(state: BotHomePrefsState): string {
     workbenchKeys: state.workbenchKeys,
     homeMode: state.homeMode,
     workbenchBotsCollapsed: state.workbenchBotsCollapsed,
+    folders: state.folders,
+    ungroupedCollapsed: state.ungroupedCollapsed,
   });
 }
 
@@ -143,6 +180,13 @@ export interface BotHomePrefsStore {
   toggleWorkbench(key: string): Promise<boolean>;
   setHomeMode(mode: DualHomeMode): Promise<void>;
   setWorkbenchBotsCollapsed(collapsed: boolean): Promise<void>;
+  createFolder(name: string, initialKey?: string): Promise<{ ok: true; id: string } | { ok: false; error: FolderNameError }>;
+  moveBot(key: string, folderId: string | null): Promise<boolean>;
+  renameFolder(id: string, name: string): Promise<{ ok: true } | { ok: false; error: FolderNameError }>;
+  deleteFolder(id: string): Promise<void>;
+  moveFolder(id: string, direction: -1 | 1): Promise<void>;
+  setFolderCollapsed(id: string, collapsed: boolean): Promise<void>;
+  setUngroupedCollapsed(collapsed: boolean): Promise<void>;
   setAppearance(key: string, preference: BotAppearancePreference): Promise<void>;
   removeKey(key: string): Promise<void>;
 }
@@ -278,15 +322,72 @@ export function createBotHomePrefsStore(
       if (snapshot.workbenchBotsCollapsed === collapsed && loaded) return;
       await commit(current => ({ ...current, workbenchBotsCollapsed: collapsed }));
     },
+    async createFolder(name, initialKey) {
+      const id = createBotFolderId();
+      let outcome: FolderMutation = addBotFolder(folderSlice(snapshot), name, initialKey, id);
+      if (!outcome.ok && outcome.error === "invalid") {
+        const retry = createBotFolderId();
+        outcome = addBotFolder(folderSlice(snapshot), name, initialKey, retry);
+      }
+      if (!outcome.ok) return outcome;
+      const folderId = outcome.folderId;
+      const settled = { current: outcome as FolderMutation };
+      await commit(current => {
+        const next = addBotFolder(folderSlice(current), name, initialKey, folderId);
+        settled.current = next;
+        return next.ok ? applyFolderSlice(current, next.state) : current;
+      });
+      return settled.current.ok
+        ? { ok: true as const, id: settled.current.folderId }
+        : { ok: false as const, error: settled.current.error };
+    },
+    async moveBot(key, folderId) {
+      const slice = folderSlice(snapshot);
+      if (moveBotToFolder(slice, key, folderId) === slice) return false;
+      await commit(current => applyFolderSlice(current, moveBotToFolder(folderSlice(current), key, folderId)));
+      return true;
+    },
+    async renameFolder(id, name) {
+      const preview = renameBotFolder(folderSlice(snapshot), id, name);
+      if (!preview.ok) return { ok: false, error: preview.error };
+      const settled = { current: preview as FolderMutation };
+      await commit(current => {
+        const next = renameBotFolder(folderSlice(current), id, name);
+        settled.current = next;
+        return next.ok ? applyFolderSlice(current, next.state) : current;
+      });
+      return settled.current.ok ? { ok: true as const } : { ok: false as const, error: settled.current.error };
+    },
+    async deleteFolder(id) {
+      const slice = folderSlice(snapshot);
+      if (deleteBotFolder(slice, id) === slice) return;
+      await commit(current => applyFolderSlice(current, deleteBotFolder(folderSlice(current), id)));
+    },
+    async moveFolder(id, direction) {
+      const slice = folderSlice(snapshot);
+      if (moveBotFolder(slice, id, direction) === slice) return;
+      await commit(current => applyFolderSlice(current, moveBotFolder(folderSlice(current), id, direction)));
+    },
+    async setFolderCollapsed(id, collapsed) {
+      const slice = folderSlice(snapshot);
+      if (setBotFolderCollapsed(slice, id, collapsed) === slice) return;
+      await commit(current => applyFolderSlice(current, setBotFolderCollapsed(folderSlice(current), id, collapsed)));
+    },
+    async setUngroupedCollapsed(collapsed) {
+      const slice = folderSlice(snapshot);
+      if (setUngroupedCollapsed(slice, collapsed) === slice) return;
+      await commit(current => applyFolderSlice(current, setUngroupedCollapsed(folderSlice(current), collapsed)));
+    },
     setAppearance,
     async removeKey(key) {
       const clearAppearance = setAppearance(key, { avatar: null, accessory: null }).catch(() => {});
-      if (snapshot.pinnedKeys.includes(key) || snapshot.workbenchKeys.includes(key)) {
-        await commit(current => ({
+      const inFolder = snapshot.folders.some(folder => folder.botKeys.includes(key));
+      if (snapshot.pinnedKeys.includes(key) || snapshot.workbenchKeys.includes(key) || inFolder) {
+        await commit(current => applyFolderSlice({
           ...current,
           pinnedKeys: current.pinnedKeys.filter(item => item !== key),
           workbenchKeys: current.workbenchKeys.filter(item => item !== key),
-        }));
+        }, removeBotKeyFromFolders(folderSlice(current), key)));
       }
       await clearAppearance;
     },

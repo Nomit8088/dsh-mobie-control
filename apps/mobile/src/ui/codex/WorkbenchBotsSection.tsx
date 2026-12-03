@@ -3,6 +3,7 @@ import { Pressable, StyleSheet, Text, View } from "react-native";
 import type { BotHomePrefsState, BotHomePrefsStore } from "../../store/bot-home-prefs.ts";
 import { canCreatePersonalBot, type BotStoreSnapshot } from "../../store/bot-store.ts";
 import { ManagedBotAppearanceSheet } from "../../screens/ManagedBotAppearanceSheet.tsx";
+import { botFolderMoveAction } from "./bot-folder-actions.ts";
 import { BotAvatar } from "./BotAvatar.tsx";
 import { BotContextMenu, type BotContextMenuTarget } from "./BotContextMenu.tsx";
 import { botPresenceKind, resolveDisplayBots, type DisplayBotRow } from "./BotHomeSection.tsx";
@@ -118,7 +119,7 @@ export function WorkbenchBotsSection({
                 key={row.key}
                 accessibilityRole="button"
                 accessibilityLabel={`${row.displayName}，打开 Bot 对话`}
-                accessibilityHint="点按打开对话，长按从工作台移除或置顶"
+                accessibilityHint="点按打开对话，长按打开 Bot 操作菜单"
                 onPress={() => onOpenBot(row.nodeId, row.botId)}
                 onLongPress={() => openMenu(row)}
                 delayLongPress={320}
@@ -166,6 +167,7 @@ export function WorkbenchBotsSection({
         target={menuTarget}
         allowWorkbenchToggle
         onClose={() => setMenuTarget(null)}
+        folderMove={botFolderMoveAction(prefs, prefsStore, menuTarget, () => setMenuTarget(null), onToast)}
         onTogglePin={() => {
           if (!menuTarget || !prefsStore) return;
           const target = menuTarget;

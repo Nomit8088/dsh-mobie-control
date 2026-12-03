@@ -2,13 +2,16 @@ import { useState } from "react";
 import { ActivityIndicator, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { BOT_PERSONAL_DEFAULT_AVATAR, type AppBotDirectoryItem, type BotCapabilityPack, type BotPersonalItem } from "@dsh-mobile/protocol";
 import { botAppearancePreference, botPrefKey, DEFAULT_BOT_HOME_PREFS, type BotHomePrefsState, type BotHomePrefsStore } from "../../store/bot-home-prefs.ts";
+import { folderNameErrorLabel, projectBotFolders } from "../../store/bot-folders.ts";
 import { resolveBotAppearance, type BotAppearance } from "../../theme/bot-appearance.ts";
 import { ManagedBotAppearanceSheet } from "../../screens/ManagedBotAppearanceSheet.tsx";
 import { canCreatePersonalBot, type BotStore, type BotStoreSnapshot } from "../../store/bot-store.ts";
 import type { CachedBotSummary } from "../../store/bot-cache.ts";
 import { PersonalBotSettings, type PersonalBotSettingsPage } from "../../screens/PersonalBotSettings.tsx";
+import { botFolderMoveAction } from "./bot-folder-actions.ts";
 import { BotAvatar } from "./BotAvatar.tsx";
 import { BotContextMenu, type BotContextMenuTarget } from "./BotContextMenu.tsx";
+import { BotFolderMenu, type BotFolderMenuTarget } from "./BotFolderMenu.tsx";
 import { RotatingChevron } from "./Motion.tsx";
 import { ActionButton, Badge, Card, Hint, text } from "./Primitives.tsx";
 import { personalBotError, personalBotStateLabel } from "./personal-bot-view.ts";
@@ -145,6 +148,48 @@ function formatCompactTime(epochMs?: number): string | null {
   return `${date.getMonth() + 1}/${date.getDate()}`;
 }
 
+function BotListSectionHeader({
+  title,
+  count,
+  expanded,
+  accessibilityLabel,
+  trailing,
+  onToggle,
+  onLongPress,
+}: {
+  title: string;
+  count: number;
+  expanded: boolean;
+  accessibilityLabel: string;
+  trailing?: string | undefined;
+  onToggle: () => void;
+  onLongPress?: () => void;
+}) {
+  const colors = useCodexColors();
+  const fonts = useCodexFonts();
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={accessibilityLabel}
+      accessibilityState={{ expanded }}
+      accessibilityHint={onLongPress ? "长按管理分组" : undefined}
+      accessibilityActions={onLongPress ? [{ name: "longpress", label: "管理分组" }] : undefined}
+      onAccessibilityAction={event => {
+        if (event.nativeEvent.actionName === "longpress") onLongPress?.();
+      }}
+      onPress={onToggle}
+      onLongPress={onLongPress}
+      delayLongPress={320}
+      style={({ pressed }) => [styles.groupHeader, { opacity: pressed ? 0.72 : 1 }]}
+    >
+      <Text style={text(fonts.small, { color: colors.textSecondary, weight: "500" })}>{title}</Text>
+      <Text style={text(fonts.tiny, { color: colors.textTertiary })}>{count}</Text>
+      <RotatingChevron expanded={expanded} size={11} color={colors.textTertiary} />
+      {trailing ? <Text style={text(fonts.micro, { color: colors.textTertiary, marginLeft: "auto" })}>{trailing}</Text> : null}
+    </Pressable>
+  );
+}
+
 export interface BotHomeSectionProps {
   snapshot: BotStoreSnapshot | null;
   botStore: BotStore;
@@ -164,9 +209,10 @@ export interface BotHomeSectionProps {
 /**
  * Grok-inspired airy pure-Bot list:
  *  - Top pinned big-avatar stage (local per-account pin)
- *  - Collapsible minimal section headers ("我的个人 Bot" / "已授权 Bot")
+ *  - Collapsible sections. With no custom folder: "我的个人 Bot" / "已授权 Bot".
+ *    After the first folder: user folders, then the residual "未分组" bucket.
  *  - Borderless full-bleed chat rows (NO Local Assistant card — Drawer-only)
- *  - Long-press context popover menu for Pin / Workbench toggle / Personal settings / Delete
+ *  - Long-press context popover menu for Pin / Move / Workbench toggle / Personal settings / Delete
  */
 export function BotHomeSection({
   snapshot,
@@ -192,6 +238,7 @@ export function BotHomeSection({
   const [personalCollapsed, setPersonalCollapsed] = useState(false);
   const [managedCollapsed, setManagedCollapsed] = useState(false);
   const [menuTarget, setMenuTarget] = useState<BotContextMenuTarget | null>(null);
+  const [folderMenu, setFolderMenu] = useState<BotFolderMenuTarget | null>(null);
   const [settingsState, setSettingsState] = useState<{
     item: BotPersonalItem;
     initialPage: PersonalBotSettingsPage;
@@ -201,22 +248,26 @@ export function BotHomeSection({
   const allRows = resolveDisplayBots(snapshot, prefs);
   const pinnedSet = new Set(prefs.pinnedKeys);
   const workbenchSet = new Set(prefs.workbenchKeys);
+  const projected = projectBotFolders(allRows, prefs.pinnedKeys, prefs.folders);
+  const folderMode = projected.mode === "folders";
 
   // Preserve user pin order for top big-avatar stage.
   const rowByKey = new Map(allRows.map(row => [row.key, row]));
   const managedAppearanceRow = managedAppearanceKey ? rowByKey.get(managedAppearanceKey) : undefined;
-  const pinnedRows = prefs.pinnedKeys
-    .map(key => rowByKey.get(key))
-    .filter((row): row is DisplayBotRow => row !== undefined);
+  const pinnedRows = projected.pinned;
   const needle = searchQuery.trim().toLowerCase();
   const searching = needle.length > 0;
   const searchResults = searching ? allRows.filter(row => row.displayName.toLowerCase().includes(needle)) : [];
-  const unpinnedPersonal = allRows.filter(row => row.isPersonal && !pinnedSet.has(row.key));
-  const unpinnedManaged = allRows.filter(row => !row.isPersonal && !pinnedSet.has(row.key));
+  const unpinnedPersonal = folderMode ? [] : projected.ungrouped.filter(row => row.isPersonal);
+  const unpinnedManaged = folderMode ? [] : projected.ungrouped.filter(row => !row.isPersonal);
   // Exactly one visible avatar carries the idle motion. Prefer the pinned
   // stage, fall back to the first visible row, and keep every other avatar
   // still so a long list never turns into a chorus of synchronised blinks.
-  const visibleRows = searching ? searchResults : [
+  const visibleRows = searching ? searchResults : folderMode ? [
+    ...pinnedRows,
+    ...projected.folders.flatMap(group => group.folder.collapsed ? [] : group.rows),
+    ...(prefs.ungroupedCollapsed ? [] : projected.ungrouped),
+  ] : [
     ...pinnedRows,
     ...(personalCollapsed ? [] : unpinnedPersonal),
     ...(managedCollapsed ? [] : unpinnedManaged),
@@ -437,8 +488,51 @@ export function BotHomeSection({
         searchResults.length > 0 ? searchResults.map(renderRow) : <Hint style={styles.noticePad}>没有匹配的 Bot。</Hint>
       ) : null}
 
+      {!searching && folderMode && allRows.length > 0 ? projected.folders.map((group, index) => {
+        const expanded = !group.folder.collapsed;
+        return (
+          <View key={group.folder.id} style={styles.groupBlock}>
+            <BotListSectionHeader
+              title={group.folder.name}
+              count={group.rows.length}
+              expanded={expanded}
+              accessibilityLabel={`分组 ${group.folder.name}，${group.rows.length} 个 Bot`}
+              trailing={index === 0 ? quotaLabel : undefined}
+              onToggle={() => void prefsStore?.setFolderCollapsed(group.folder.id, expanded)}
+              onLongPress={() => setFolderMenu({
+                id: group.folder.id,
+                name: group.folder.name,
+                index,
+                total: projected.folders.length,
+                memberCount: group.rows.length + group.pinnedHidden,
+              })}
+            />
+            {expanded ? (
+              group.rows.length > 0
+                ? group.rows.map(renderRow)
+                : <Text style={[styles.folderHint, text(fonts.small, { color: colors.textTertiary })]}>
+                    {group.pinnedHidden > 0 ? "都已置顶，显示在上方" : "此分组还没有 Bot"}
+                  </Text>
+            ) : null}
+          </View>
+        );
+      }) : null}
+
+      {!searching && folderMode && allRows.length > 0 && projected.ungrouped.length > 0 ? (
+        <View style={styles.groupBlock}>
+          <BotListSectionHeader
+            title="未分组"
+            count={projected.ungrouped.length}
+            expanded={!prefs.ungroupedCollapsed}
+            accessibilityLabel={`未分组，${projected.ungrouped.length} 个 Bot`}
+            onToggle={() => void prefsStore?.setUngroupedCollapsed(!prefs.ungroupedCollapsed)}
+          />
+          {!prefs.ungroupedCollapsed ? projected.ungrouped.map(renderRow) : null}
+        </View>
+      ) : null}
+
       {/* Personal Bots Collapsible Group */}
-      {!searching && unpinnedPersonal.length > 0 ? (
+      {!searching && !folderMode && unpinnedPersonal.length > 0 ? (
         <View style={styles.groupBlock}>
           <Pressable
             accessibilityRole="button"
@@ -458,7 +552,7 @@ export function BotHomeSection({
       ) : null}
 
       {/* Authorized Managed Bots Collapsible Group */}
-      {!searching && unpinnedManaged.length > 0 ? (
+      {!searching && !folderMode && unpinnedManaged.length > 0 ? (
         <View style={styles.groupBlock}>
           <Pressable
             accessibilityRole="button"
@@ -504,6 +598,7 @@ export function BotHomeSection({
         target={menuTarget}
         allowWorkbenchToggle={hasWorkbench}
         onClose={() => setMenuTarget(null)}
+        folderMove={botFolderMoveAction(prefs, prefsStore, menuTarget, () => setMenuTarget(null), onToast)}
         onTogglePin={() => {
           if (!menuTarget || !prefsStore) return;
           const target = menuTarget;
@@ -565,6 +660,35 @@ export function BotHomeSection({
               }
             : undefined
         }
+      />
+      <BotFolderMenu
+        visible={folderMenu !== null}
+        target={folderMenu}
+        folders={prefs.folders}
+        onClose={() => setFolderMenu(null)}
+        onRename={name => {
+          const target = folderMenu;
+          if (!target || !prefsStore) return;
+          setFolderMenu(null);
+          void prefsStore.renameFolder(target.id, name).then(result => {
+            if (!result.ok) onToast?.(folderNameErrorLabel(result.error), "warn");
+            else onToast?.(`已重命名为「${name}」`, "info");
+          });
+        }}
+        onMove={direction => {
+          const target = folderMenu;
+          if (!target || !prefsStore) return;
+          setFolderMenu(null);
+          void prefsStore.moveFolder(target.id, direction);
+        }}
+        onDelete={() => {
+          const target = folderMenu;
+          if (!target || !prefsStore) return;
+          setFolderMenu(null);
+          void prefsStore.deleteFolder(target.id).then(() => {
+            onToast?.(`已删除分组「${target.name}」`, "info");
+          });
+        }}
       />
 
       {managedAppearanceRow && !managedAppearanceRow.isPersonal && prefsStore ? (
@@ -675,6 +799,10 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     gap: metrics.space.xs + 2,
+  },
+  folderHint: {
+    paddingHorizontal: metrics.space.xl,
+    paddingBottom: metrics.space.sm,
   },
   botRow: {
     minHeight: 68,

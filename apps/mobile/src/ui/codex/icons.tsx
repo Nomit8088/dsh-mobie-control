@@ -661,6 +661,56 @@ export function ArchiveIcon({ size = 18, color, style }: IconProps) {
   );
 }
 
+/** Folder: a tab over a rounded body. Used by Bot folder rows. */
+export function FolderIcon({ size = 16, color, style }: IconProps) {
+  const ink = useIconColor(color, "secondary");
+  const stroke = Math.max(1.4, size * 0.09);
+  return (
+    <View style={[{ width: size, height: size, alignItems: "center", justifyContent: "center" }, style]}>
+      <View style={{
+        position: "absolute", top: size * 0.14, left: size * 0.08, width: size * 0.42, height: size * 0.16,
+        borderWidth: stroke, borderBottomWidth: 0, borderColor: ink,
+        borderTopLeftRadius: size * 0.08, borderTopRightRadius: size * 0.06,
+      }} />
+      <View style={{
+        position: "absolute", top: size * 0.28, width: size * 0.8, height: size * 0.5,
+        borderWidth: stroke, borderColor: ink, borderRadius: size * 0.1,
+      }} />
+    </View>
+  );
+}
+
+/** Folder with a plus, for creating a Bot folder. */
+export function FolderPlusIcon({ size = 16, color, style }: IconProps) {
+  const ink = useIconColor(color, "secondary");
+  const stroke = Math.max(1.4, size * 0.09);
+  return (
+    <View style={[{ width: size, height: size, alignItems: "center", justifyContent: "center" }, style]}>
+      <FolderIcon size={size * 0.86} color={ink} style={{ position: "absolute", left: 0, top: size * 0.04 }} />
+      <View style={{ position: "absolute", right: 0, bottom: size * 0.02, width: size * 0.34, height: stroke, borderRadius: stroke, backgroundColor: ink }} />
+      <View style={{ position: "absolute", right: size * 0.12, bottom: 0, width: stroke, height: size * 0.34, borderRadius: stroke, backgroundColor: ink }} />
+    </View>
+  );
+}
+
+/** Check mark for the Bot's current folder. */
+export function CheckIcon({ size = 16, color, style }: IconProps) {
+  const ink = useIconColor(color, "text");
+  const stroke = Math.max(1.6, size * 0.12);
+  return (
+    <View style={[{ width: size, height: size, alignItems: "center", justifyContent: "center" }, style]}>
+      <View style={{
+        position: "absolute", width: size * 0.28, height: stroke, borderRadius: stroke, backgroundColor: ink,
+        transform: [{ translateX: -size * 0.12 }, { translateY: size * 0.06 }, { rotate: "45deg" }],
+      }} />
+      <View style={{
+        position: "absolute", width: size * 0.52, height: stroke, borderRadius: stroke, backgroundColor: ink,
+        transform: [{ translateX: size * 0.08 }, { translateY: -size * 0.02 }, { rotate: "-45deg" }],
+      }} />
+    </View>
+  );
+}
+
 /** Pin: a slanted needle over a rounded head. */
 export function PinIcon({ size = 16, color, style }: IconProps) {
   const ink = useIconColor(color, "secondary");
