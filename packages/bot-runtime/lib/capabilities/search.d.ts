@@ -3,6 +3,7 @@ import type { BotSendTurnInput, BotTurnGitHubSearch } from "../engine/types.ts";
 import { type PublicMcpServerConfig } from "../config.ts";
 import type { BotLedger } from "../ledger.ts";
 import type { BotActorScope } from "../types.ts";
+import { type PublicUrlReader } from "./public-url.ts";
 export interface SearchResultItem {
     readonly title: string;
     readonly url: string;
@@ -15,6 +16,7 @@ export type SearchBackend = (input: {
 }) => Promise<readonly SearchResultItem[]>;
 export interface BotSearchCapabilityOptions {
     readonly backend?: SearchBackend;
+    readonly fetchReader?: PublicUrlReader;
     readonly maxResultBytes?: number;
     readonly timeoutMs?: number;
     readonly defaultMaxResults?: number;
@@ -22,6 +24,7 @@ export interface BotSearchCapabilityOptions {
     readonly publicMcpServers?: readonly PublicMcpServerConfig[];
     readonly now?: () => number;
 }
+export declare function resolveBotSearchOptions(botId: string | undefined, searchByBot: Readonly<Record<string, BotSearchCapabilityOptions>> | undefined, defaultSearch: BotSearchCapabilityOptions | undefined): BotSearchCapabilityOptions | undefined;
 export declare const DEFAULT_SEARCH_MAX_RESULT_BYTES: number;
 export declare const DEFAULT_SEARCH_TIMEOUT_MS = 10000;
 export declare const DEFAULT_SEARCH_MAX_RESULTS = 5;
@@ -30,20 +33,27 @@ export declare const DEFAULT_SEARCH_MAX_RESULTS = 5;
  * with NO injected private credentials, cookies, OAuth providers, or stdio shell commands.
  */
 export declare function validatePublicReadOnlyMcpServer(server: PublicMcpServerConfig): URL;
-export declare function createWebSearchTool(params: {
+interface PublicSearchToolOptions {
+    readonly structuredErrors?: boolean;
     readonly scope: BotActorScope;
     readonly ledger: BotLedger;
-    readonly backend: SearchBackend;
     readonly maxResultBytes?: number;
     readonly timeoutMs?: number;
-    readonly defaultMaxResults?: number;
     readonly maxDailySearches?: number;
     readonly signal?: AbortSignal;
     readonly now?: () => number;
+}
+export declare function createWebSearchTool(params: PublicSearchToolOptions & {
+    readonly backend: SearchBackend;
+    readonly defaultMaxResults?: number;
 }): Tool<{
     query: string;
     maxResults?: number | undefined;
 }, {
+    error: true;
+    code: "protocol/args-invalid" | "capability/forbidden" | "search/quota-exceeded" | "search/timeout" | "search/failed";
+    message: string;
+} | {
     results: {
         title: string;
         url: string;
@@ -52,6 +62,20 @@ export declare function createWebSearchTool(params: {
     truncated: boolean;
     bytes: number;
 }, unknown, unknown, import("@mastra/core/tools").ToolExecutionContext<unknown, unknown, unknown>, "bot_web_search", unknown>;
+export declare function createReadPublicUrlTool(params: PublicSearchToolOptions & {
+    readonly fetchReader: PublicUrlReader;
+}): Tool<{
+    url: string;
+}, {
+    error: true;
+    code: "protocol/args-invalid" | "capability/forbidden" | "search/quota-exceeded" | "search/timeout" | "search/failed";
+    message: string;
+} | {
+    title: string;
+    url: string;
+    text: string;
+    truncated: boolean;
+}, unknown, unknown, import("@mastra/core/tools").ToolExecutionContext<unknown, unknown, unknown>, "bot_read_public_url", unknown>;
 export declare function createGitHubConnectionSearchTool(params: {
     readonly scope: BotActorScope;
     readonly ledger: BotLedger;
@@ -110,3 +134,4 @@ export declare function loadPublicReadOnlyMcpTools(servers: readonly PublicMcpSe
     readonly signal?: AbortSignal;
     readonly now?: () => number;
 }): Promise<LoadedPublicMcpTools>;
+export {};

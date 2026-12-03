@@ -22,20 +22,27 @@ import {
   StyleSheet,
   Text,
   View,
+  type NativeScrollEvent,
+  type NativeSyntheticEvent,
 } from "react-native";
 import {
   BOT_ALLOWED_ATTACHMENT_MIME_TYPES,
   BOT_CAP_ATTACHMENTS,
+  BOT_CAP_CHAT_FEATURES,
   BOT_CAP_PERSONAL_SETTINGS,
+  BOT_CAP_RECENT_HISTORY,
   BOT_CAP_SCHEDULES,
   BOT_DEFAULT_LIMITS,
+  isBotChatImageMimeType,
   type BotAttachmentRef,
+  type BotConnectorHint,
+  type BotWebFeatureState,
   type BotDeliverableSummary,
   type ControlModelOption,
 } from "@dsh-mobile/protocol";
 import { getNativeModule } from "../../modules/dsh-mobile-native/index.ts";
 import { pickFromFiles, pickFromLibrary, readAttachmentBytes } from "../attachments/picker.ts";
-import type { AttachmentLimits } from "../attachments/types.ts";
+import type { AttachmentLimits, AttachmentUploadState, DraftAttachment } from "../attachments/types.ts";
 import { saveBytesToPhone } from "../preview/save-to-phone.ts";
 import type { ViewerMode } from "../preview/viewer/model.ts";
 import { createNativeSpeechInput } from "../speech/native.ts";
@@ -44,10 +51,12 @@ import { botAppearancePreference, botPrefKey } from "../store/bot-home-prefs.ts"
 import type { BotLoadedDeliverable, BotStoreSnapshot } from "../store/bot-store.ts";
 import { resolveBotAppearance } from "../theme/bot-appearance.ts";
 import { ChatAvatar } from "../ui/brand/ChatAvatar.tsx";
+import { AttachmentDock } from "../ui/codex/AttachmentDock.tsx";
 import { BotAvatar } from "../ui/codex/BotAvatar.tsx";
 import { BotConfirmationCard } from "../ui/codex/BotConfirmationCard.tsx";
+import { BotReplySources } from "../ui/codex/BotReplySources.tsx";
 import { BotSchedulesSheet } from "../ui/codex/BotSchedulesSheet.tsx";
-import { humanizeBotTool, type BotToolPresentationKind } from "../ui/codex/bot-ui-helpers.ts";
+import { botFirstMessageExamples, humanizeBotTool, type BotToolPresentationKind } from "../ui/codex/bot-ui-helpers.ts";
 import { ChatMessageRow } from "../ui/codex/ChatRows.tsx";
 import { CodexComposer } from "../ui/codex/Composer.tsx";
 import { CodexSwitch } from "../ui/codex/Controls.tsx";
@@ -55,10 +64,10 @@ import { DeliverablePreviewModal, type PreviewFile } from "../ui/codex/Deliverab
 import { CardIconTile, FileTypeBadge } from "../ui/codex/FileTypeBadge.tsx";
 import {
   AlertCircleIcon,
+  ChevronDownIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
   ClockIcon,
-  CloseIcon,
   FileIcon,
   GalleryIcon,
   GearIcon,
@@ -90,8 +99,46 @@ export interface BotChatScreenProps {
   personalScope?: number;
 }
 
+const LATEST_THRESHOLD_DP = 72;
 const noSubscription = () => () => {};
 const noSnapshot = (): BotStoreSnapshot | null => null;
+
+const webStateLabel: Record<BotWebFeatureState, string> = {
+  available: "可用",
+  unconfigured: "节点尚未配置",
+  disabled: "未获启用",
+};
+
+const recoveryLabels = {
+  checking: "正在核对原消息…",
+  pending: "发送状态待确认",
+  running: "Bot 已接收，正在处理",
+  completed: "已确认完成",
+  cancelled: "已确认取消",
+  failed: "已确认执行失败",
+  incomplete: "已确认未完成",
+  unknown: "仍无法确认这条消息的结果",
+  not_dispatched: "已确认这条消息未开始执行",
+  legacy: "已刷新历史，当前节点无法确认这条消息的结果",
+  unavailable: "暂时无法读取原消息的状态",
+} as const;
+
+interface BotAttachmentDraft {
+  readonly draft: DraftAttachment;
+  readonly ref?: BotAttachmentRef;
+  readonly upload?: AttachmentUploadState;
+}
+
+const attachmentLabels: Readonly<Record<string, string>> = {
+  "image/png": "PNG",
+  "image/jpeg": "JPEG",
+  "image/webp": "WebP",
+  "text/plain": "文本",
+  "text/markdown": "Markdown",
+  "text/csv": "CSV",
+  "application/json": "JSON",
+  "application/pdf": "含文字的 PDF",
+};
 
 function inferAttachmentMimeType(name: string, explicitMime?: string): string | null {
   if (explicitMime && (BOT_ALLOWED_ATTACHMENT_MIME_TYPES as readonly string[]).includes(explicitMime)) {
@@ -235,15 +282,21 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
   const canConnect = lifecycle === undefined || lifecycle === "ready";
 
   const [detailsOpen, setDetailsOpen] = useState(false);
+  const [chatConnector, setChatConnector] = useState<BotConnectorHint | null>(null);
   const [managedDetailsPage, setManagedDetailsPage] = useState<"menu" | "appearance" | BotConnectorRoute>("menu");
   const [deliverablesSheetOpen, setDeliverablesSheetOpen] = useState(false);
   const [draft, setDraft] = useState("");
   const draftRef = useRef("");
   const draftRevision = useRef(0);
+  const sendingDraft = useRef(false);
   draftRef.current = draft;
 
-  const [attachments, setAttachments] = useState<BotAttachmentRef[]>([]);
+  const [attachmentDrafts, setAttachmentDrafts] = useState<readonly BotAttachmentDraft[]>([]);
   const [uploadingAttachment, setUploadingAttachment] = useState(false);
+  const attachmentUpload = useRef<AbortController | null>(null);
+  const attachmentPickerOpen = useRef(false);
+  const attachments = useMemo(() => attachmentDrafts.flatMap(item => item.ref ? [item.ref] : []), [attachmentDrafts]);
+  const hasFailedAttachment = attachmentDrafts.some(item => item.upload?.status === "failed");
   const [attachmentSheetOpen, setAttachmentSheetOpen] = useState(false);
   const [modelPickerOpen, setModelPickerOpen] = useState(false);
   const [schedulesOpen, setSchedulesOpen] = useState(false);
@@ -261,12 +314,26 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
   }>({ visible: false, summary: null, loading: false, loaded: null, file: null, textPreview: null, error: null });
 
   const scrollRef = useRef<ComponentRef<typeof ScrollView>>(null);
+  const followsLatest = useRef(true);
+  const [awayFromLatest, setAwayFromLatest] = useState(false);
+  const scrollToLatest = useCallback((animated: boolean) => {
+    followsLatest.current = true;
+    setAwayFromLatest(false);
+    scrollRef.current?.scrollToEnd({ animated });
+  }, []);
+  const handleTranscriptScroll = useCallback(({ nativeEvent }: NativeSyntheticEvent<NativeScrollEvent>) => {
+    const { contentOffset, contentSize, layoutMeasurement } = nativeEvent;
+    const away = contentSize.height - layoutMeasurement.height - contentOffset.y > LATEST_THRESHOLD_DP;
+    followsLatest.current = !away;
+    setAwayFromLatest(away);
+  }, []);
   const mounted = useRef(true);
 
   useEffect(() => {
     mounted.current = true;
     return () => {
       mounted.current = false;
+      attachmentUpload.current?.abort();
     };
   }, []);
 
@@ -340,18 +407,38 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
   const offlineReadOnly = active?.offlineReadOnly === true;
   const revoked = active?.connectionState === "revoked";
   useEffect(() => {
-    if (revoked) setManagedDetailsPage("menu");
+    if (revoked) {
+      setManagedDetailsPage("menu");
+      setChatConnector(null);
+      setDraft("");
+      attachmentUpload.current?.abort();
+      setAttachmentDrafts([]);
+      setUploadingAttachment(false);
+    }
   }, [revoked]);
   const isReconnecting = active?.connectionState === "reconnecting";
   const hasUnknownTurn = active?.inFlightRequest?.outcome === "unknown";
+  const recovery = active?.turnRecovery;
+  const recoveryRequest = recovery?.request ?? (hasUnknownTurn ? active?.inFlightRequest : null);
   const isSending = active?.inFlightRequest?.outcome === "sending";
+  const isAwaitingReply = active?.inFlightRequest?.outcome === "dispatched";
   const isStreaming = active?.streaming !== null && active?.streaming !== undefined;
   const caps = active?.context?.negotiatedCaps ?? [];
+  const recentHistory = caps.includes(BOT_CAP_RECENT_HISTORY) && active?.context?.recentHistory === true;
+  const historyControl = active?.hasMoreHistory && active.historyCursor && isConnected ? (
+    <ActionButton label={active.loadingHistory ? "正在加载历史…" : recentHistory ? "加载更早消息" : "加载更多历史"}
+      size="sm" disabled={active.loadingHistory} onPress={() => void botStore?.loadMoreHistory()}
+      style={{ alignSelf: "center" }} />
+  ) : null;
   const supportsSchedules = caps.includes(BOT_CAP_SCHEDULES) || (active?.schedules.length ?? 0) > 0;
-  const supportsAttachments = caps.includes(BOT_CAP_ATTACHMENTS) && isConnected && !offlineReadOnly;
+  const chatFeatures = caps.includes(BOT_CAP_CHAT_FEATURES) ? active?.context?.chatFeatures : undefined;
+  const attachmentMimeTypes = chatFeatures?.attachmentMimeTypes;
+  const supportsAttachments = Boolean(attachmentMimeTypes?.length) && caps.includes(BOT_CAP_ATTACHMENTS) && isConnected && !offlineReadOnly;
+  const imageFormats = attachmentMimeTypes?.filter(isBotChatImageMimeType) ?? [];
+  const fileFormats = attachmentMimeTypes?.filter(mime => !isBotChatImageMimeType(mime)) ?? [];
   const composerDisabled =
-    !isConnected || offlineReadOnly || revoked || hasUnknownTurn || isStreaming || isSending || uploadingAttachment;
-  const canSend = !composerDisabled && (draft.trim().length > 0 || attachments.length > 0);
+    !isConnected || offlineReadOnly || revoked || hasUnknownTurn || isStreaming || isSending || isAwaitingReply || uploadingAttachment;
+  const canSend = !composerDisabled && !hasFailedAttachment && (draft.trim().length > 0 || attachments.length > 0);
   const activeScheduleCount = (active?.schedules ?? []).filter(item => item.status === "active").length;
 
   const modelEfforts = active?.modelEfforts;
@@ -359,82 +446,111 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
     () => (active?.modelCatalog ?? []).map(modelId => botModelOption(modelId, modelEfforts?.[modelId])),
     [active?.modelCatalog, modelEfforts],
   );
-  const selectedModelId = active?.selectedModel || undefined;
+  const selectedModelId = active?.selectedModel ?? chatFeatures?.defaultModel ?? undefined;
   const selectedModelHasEfforts = selectedModelId !== undefined && (modelEfforts?.[selectedModelId]?.length ?? 0) > 0;
   const anyModelHasEfforts = modelOptions.some(option => (option.reasoningEfforts?.length ?? 0) > 0);
 
-  const handleSend = useCallback(async () => {
-    if (!botStore || !canSend) return;
+  const needsImageModel = attachments.some(attachment => isBotChatImageMimeType(attachment.mimeType)) &&
+    !chatFeatures?.imageModels.some(model => model === selectedModelId);
+  const imageModel = chatFeatures?.imageModels.find(model => model === chatFeatures.defaultModel) ?? chatFeatures?.imageModels[0];
+
+  const handleSend = useCallback(async (modelOverride?: string) => {
+    if (!botStore || !canSend || sendingDraft.current || (needsImageModel && !modelOverride)) return;
+    sendingDraft.current = true;
     speechSession.cancel();
     Keyboard.dismiss();
     const textToSend = draft;
     const refs = attachments;
     updateDraft("");
-    setAttachments([]);
-    const result = await botStore.sendMessage(textToSend, refs.length > 0 ? { attachments: refs } : {});
-    if (!result.ok) {
-      if (result.code !== "turn/result-unknown") {
-        // Restore draft only when failure is deterministic (never for unknown outcome).
-        updateDraft(textToSend);
-        setAttachments(refs);
+    setAttachmentDrafts([]);
+    scrollToLatest(false);
+    try {
+      const result = await botStore.sendMessage(textToSend, { attachments: refs, ...(modelOverride ? { modelOverride } : {}) });
+      if (mounted.current && !result.ok) {
+        if (result.code !== "turn/result-unknown") {
+          updateDraft(textToSend);
+          setAttachmentDrafts(attachmentDrafts);
+        }
+        showToast(result.message, result.code === "turn/result-unknown" ? "warn" : "error");
       }
-      showToast(result.message, result.code === "turn/result-unknown" ? "warn" : "error");
+    } finally {
+      sendingDraft.current = false;
     }
-  }, [attachments, botStore, canSend, draft, showToast, speechSession, updateDraft]);
+  }, [attachmentDrafts, attachments, botStore, canSend, draft, needsImageModel, scrollToLatest, showToast, speechSession, updateDraft]);
 
-  const handlePickAttachment = useCallback(
-    async (source: "library" | "files") => {
-      setAttachmentSheetOpen(false);
-      if (!botStore || !active?.context) return;
-      const maxBytes = active.context.limits.maxAttachmentBytes || BOT_DEFAULT_LIMITS.maxAttachmentBytes;
-      const chunkBytes = active.context.limits.maxAttachmentChunkBytes || BOT_DEFAULT_LIMITS.maxAttachmentChunkBytes;
-      const limits: AttachmentLimits = {
-        maxBytes,
-        chunkBytes,
-        maxCount: 4,
-        ttlMs: 300_000,
-      };
-      const remaining = Math.max(0, 4 - attachments.length);
-      if (remaining <= 0) {
-        showToast("单次最多添加 4 个附件", "warn");
-        return;
+  const uploadDrafts = useCallback(async (drafts: readonly DraftAttachment[]) => {
+    if (!botStore || !attachmentMimeTypes || !mounted.current || attachmentUpload.current) return;
+    const initial = botStore.getSnapshot().active;
+    if (initial?.connectionState !== "connected" || initial.nodeId !== nodeId || initial.botId !== botId) return;
+    const operation = new AbortController();
+    attachmentUpload.current = operation;
+    setUploadingAttachment(true);
+    const live = () => mounted.current && !operation.signal.aborted;
+    const setFile = (localId: string, update: Partial<BotAttachmentDraft>) => {
+      if (live()) setAttachmentDrafts(items => items.map(item => item.draft.localId === localId ? { ...item, ...update } : item));
+    };
+    try {
+      for (const item of drafts) {
+        if (!live()) break;
+        const { localId } = item;
+        const mimeType = inferAttachmentMimeType(item.name, item.mediaType);
+        setFile(localId, { upload: { localId, status: "uploading", progress: 0 } });
+        try {
+          if (!mimeType || !attachmentMimeTypes.some(mime => mime === mimeType)) throw new Error("当前 Bot 无法读取此格式");
+          const bytes = await readAttachmentBytes(item);
+          const current = botStore.getSnapshot().active;
+          if (!live()) break;
+          if (current?.context !== initial.context || current.connectionState !== "connected") throw new Error("连接已变更，请重试");
+          const ref = await botStore.uploadAttachment({
+            fileName: item.name, mimeType, bytes, signal: operation.signal,
+            onProgress: (sent, total) => setFile(localId, { upload: { localId, status: "uploading", progress: sent / total } }),
+          });
+          setFile(localId, { ref, draft: { ...item, attachmentId: ref.attachmentId }, upload: { localId, status: "uploaded", progress: 1 } });
+        } catch (error) {
+          const reason = error instanceof Error ? error.message : "附件上传失败";
+          setFile(localId, { upload: { localId, status: "failed", progress: 0, error: reason } });
+        }
       }
-      const picked =
-        source === "library"
-          ? await pickFromLibrary({ limits, maxCount: remaining })
-          : await pickFromFiles({ limits, maxCount: remaining });
+    } finally {
+      attachmentUpload.current = null;
+      if (mounted.current) setUploadingAttachment(false);
+    }
+  }, [attachmentMimeTypes, botId, botStore, nodeId]);
+
+  const handlePickAttachment = useCallback(async (source: "library" | "files") => {
+    setAttachmentSheetOpen(false);
+    if (!botStore || !active?.context || !attachmentMimeTypes || attachmentUpload.current || attachmentPickerOpen.current) return;
+    const limits: AttachmentLimits = {
+      maxBytes: active.context.limits.maxAttachmentBytes || BOT_DEFAULT_LIMITS.maxAttachmentBytes,
+      chunkBytes: active.context.limits.maxAttachmentChunkBytes || BOT_DEFAULT_LIMITS.maxAttachmentChunkBytes,
+      maxCount: 4,
+      ttlMs: 300_000,
+    };
+    const remaining = limits.maxCount - attachmentDrafts.length;
+    if (remaining <= 0) {
+      showToast("单次最多添加 4 个附件", "warn");
+      return;
+    }
+    attachmentPickerOpen.current = true;
+    try {
+      const picked = await (source === "library" ? pickFromLibrary : pickFromFiles)({ limits, maxCount: remaining });
+      const current = botStore.getSnapshot().active;
+      if (!mounted.current || current?.nodeId !== nodeId || current.botId !== botId || current.connectionState === "revoked") return;
       if (picked.error) showToast(picked.error, "warn");
       if (picked.attachments.length === 0) return;
-
-      setUploadingAttachment(true);
-      try {
-        const uploaded: BotAttachmentRef[] = [];
-        for (const item of picked.attachments) {
-          const mimeType = inferAttachmentMimeType(item.name, item.mediaType);
-          if (!mimeType) {
-            showToast(`不支持的附件格式：${item.name}`, "warn");
-            continue;
-          }
-          const bytes = await readAttachmentBytes(item);
-          const ref = await botStore.uploadAttachment({
-            fileName: item.name,
-            mimeType,
-            bytes,
-          });
-          uploaded.push(ref);
-        }
-        if (uploaded.length > 0) {
-          setAttachments(prev => [...prev, ...uploaded]);
-          showToast(`已上传 ${uploaded.length} 个附件`, "success");
-        }
-      } catch (error) {
-        showToast(error instanceof Error ? error.message : "附件上传失败", "error");
-      } finally {
-        setUploadingAttachment(false);
+      setAttachmentDrafts(prev => [...prev, ...picked.attachments.map(draft => ({ draft }))]);
+      if (current.connectionState !== "connected") {
+        const pickedIds = new Set(picked.attachments.map(draft => draft.localId));
+        setAttachmentDrafts(prev => prev.map(item => pickedIds.has(item.draft.localId) ? {
+          ...item, upload: { localId: item.draft.localId, status: "failed", progress: 0, error: "连接中断，重连后可以重试" },
+        } : item));
+        return;
       }
-    },
-    [active?.context, attachments.length, botStore, showToast],
-  );
+      await uploadDrafts(picked.attachments);
+    } finally {
+      attachmentPickerOpen.current = false;
+    }
+  }, [active?.context, attachmentDrafts.length, attachmentMimeTypes, botId, botStore, nodeId, showToast, uploadDrafts]);
 
   const handleOpenDeliverable = useCallback(
     async (summary: BotDeliverableSummary) => {
@@ -564,6 +680,9 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
       : undefined;
 
   const summaryParts = [personalItem ? "个人 Bot" : "已授权 Bot", currentModelLabel].filter(Boolean).join(" · ");
+  const webCapabilitySummary = chatFeatures
+    ? `联网搜索 ${webStateLabel[chatFeatures.webSearch]} · 网页读取 ${webStateLabel[chatFeatures.webRead]}`
+    : isConnected ? "此节点尚未报告联网和附件读取能力" : undefined;
 
   // Non-ready personal Bot lifecycle stage (preparing / failed / deleting / deleted / disabled / unverified)
   if (!canConnect) {
@@ -680,7 +799,45 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
           ? colors.online
           : colors.textSecondary;
 
-  // Single-slot prioritized edge banner (strictly at most 1 banner visible at a time)
+  const recoveryMessageId = recoveryRequest ? `local:${recoveryRequest.requestId}` : null;
+  const recoveryInline = active?.messages.some(message => message.messageId === recoveryMessageId);
+  const recoveryStatus = recovery?.status ?? "pending";
+  const recoveryNotice = recoveryRequest && !revoked ? (
+    <View style={{ gap: metrics.space.xs, alignSelf: "stretch", paddingVertical: metrics.space.xs }}>
+      <Hint accessibilityLiveRegion="polite">
+        {recoveryLabels[recoveryStatus]}
+        {!recoveryInline ? ` · ${new Date(recoveryRequest.createdAt).toLocaleString()}` : ""}
+      </Hint>
+      {!recoveryInline && recoveryRequest.text && (hasUnknownTurn || recoveryStatus === "not_dispatched") ? (
+        <Text numberOfLines={2} style={text(fonts.small, { color: colors.textSecondary })}>{recoveryRequest.text}</Text>
+      ) : null}
+      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: metrics.space.xs }}>
+        {hasUnknownTurn && !isStreaming ? (
+          <ActionButton label={isConnected ? "检查发送状态" : "重连并检查"} size="sm"
+            disabled={isReconnecting || recoveryStatus === "checking"}
+            onPress={() => void botStore.reconcileUnknownTurn()} />
+        ) : null}
+        {hasUnknownTurn && (recoveryStatus === "legacy" || recoveryStatus === "unknown" || recoveryStatus === "unavailable") ? (
+          <ActionButton label="保留状态，继续聊天" size="sm" onPress={() => botStore.acknowledgeUnconfirmedTurn()} />
+        ) : null}
+        {recoveryStatus === "not_dispatched" && recoveryRequest.text !== undefined ? (
+          <ActionButton label="恢复到输入框" size="sm"
+            disabled={Boolean(draft.trim()) || attachmentDrafts.length > 0 || uploadingAttachment}
+            onPress={() => {
+              const unsent = botStore.takeUnsentDraft();
+              if (unsent?.text === undefined) return;
+              updateDraft(unsent.text);
+              setAttachmentDrafts((unsent.attachments ?? []).map(ref => ({ ref, draft: {
+                localId: ref.attachmentId, attachmentId: ref.attachmentId, name: ref.fileName,
+                kind: isBotChatImageMimeType(ref.mimeType) ? "image" : "file", byteLength: ref.bytes,
+              } })));
+            }} />
+        ) : null}
+      </View>
+    </View>
+  ) : null;
+
+  // Single-slot prioritized edge banner.
   const edgeBanner = revoked ? (
     <View style={[styles.banner, { backgroundColor: colors.dangerSoft, borderBottomColor: colors.border }]}>
       <Text style={text(fonts.small, { color: colors.danger, flex: 1 })}>
@@ -691,9 +848,11 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
   ) : hasUnknownTurn ? (
     <View style={[styles.banner, { backgroundColor: colors.bgElevated, borderBottomColor: colors.border }]}>
       <Text style={text(fonts.tiny, { color: colors.warn, flex: 1 })}>
-        {active?.inFlightRequest?.message || "上一轮发送结果未知，为防重复执行不会自动重发，请先核对历史。"}
+        {recoveryLabels[recoveryStatus]}
       </Text>
-      <ActionButton label="核对历史" size="sm" onPress={() => void botStore.reconcileUnknownTurn()} />
+      <ActionButton label={isConnected ? "检查状态" : "重连并检查"} size="sm"
+        disabled={isReconnecting || recoveryStatus === "checking" || isStreaming}
+        onPress={() => void botStore.reconcileUnknownTurn()} />
     </View>
   ) : offlineReadOnly ? (
     <View style={[styles.banner, { backgroundColor: colors.bgRow, borderBottomColor: colors.border }]}>
@@ -796,25 +955,21 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
 
       <KeyboardViewport>
         <MessageColumn>
+        <View style={styles.transcriptArea}>
         <ScrollView
           ref={scrollRef}
           style={styles.transcript}
           contentContainerStyle={styles.transcriptContent}
           keyboardShouldPersistTaps="handled"
-          onContentSizeChange={() => {
-            if (isStreaming) scrollRef.current?.scrollToEnd({ animated: false });
-          }}
+          onScroll={handleTranscriptScroll}
+          onScrollBeginDrag={() => { followsLatest.current = false; }}
+          onScrollEndDrag={handleTranscriptScroll}
+          scrollEventThrottle={32}
+          maintainVisibleContentPosition={{ minIndexForVisible: 1 }}
+          onLayout={() => { if (followsLatest.current) scrollToLatest(false); }}
+          onContentSizeChange={() => { if (followsLatest.current) scrollToLatest(false); }}
         >
-          {active?.hasMoreHistory ? (
-            <ActionButton
-              label={active.loadingHistory ? "正在加载历史…" : "加载更早消息"}
-              size="sm"
-              disabled={active.loadingHistory}
-              onPress={() => void botStore.loadMoreHistory()}
-              style={{ alignSelf: "center" }}
-            />
-          ) : null}
-
+          <View>{recentHistory ? historyControl : null}</View>
           {active && active.messages.length === 0 && !active.streaming ? (
             <View style={styles.emptyState}>
               {active.connectionState === "connecting" ? (
@@ -833,9 +988,16 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
                       {active.description}
                     </Text>
                   ) : null}
-                  <Hint style={{ textAlign: "center" }}>
-                    {offlineReadOnly ? "当前暂无本机缓存对话，连上节点后即可开始对话。" : "发送一条消息开始对话。"}
-                  </Hint>
+                  {isConnected && active.historyLoaded && !hasUnknownTurn && !draft.trim() && attachmentDrafts.length === 0 ? (
+                    <View style={{ flexDirection: "row", justifyContent: "center", flexWrap: "wrap", gap: metrics.space.sm }}>
+                      {botFirstMessageExamples(chatFeatures).map(example => (
+                        <ActionButton key={example.label} label={example.label} size="sm"
+                          onPress={() => updateDraft(example.text)} />
+                      ))}
+                    </View>
+                  ) : !isConnected ? (
+                    <Hint style={{ textAlign: "center" }}>当前暂无本机缓存对话，连上节点后即可开始对话。</Hint>
+                  ) : null}
                 </>
               )}
             </View>
@@ -856,6 +1018,16 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
                 linksEnabled={!offlineReadOnly}
                 onCopyText={pluginClipboard ? handleCopyText : undefined}
               />
+              {msg.messageId === recoveryMessageId ? recoveryNotice : null}
+              {msg.sources?.length || msg.connectorHints?.length ? (
+                <BotReplySources sources={msg.sources} connectorHints={msg.connectorHints}
+                  linksEnabled={isConnected && !offlineReadOnly}
+                  onManageConnector={isConnected && platformAccount ? connector => {
+                    Keyboard.dismiss();
+                    setChatConnector(connector);
+                  } : undefined}
+                  onLinkError={() => showToast("无法打开来源链接", "warn")} />
+              ) : null}
               {msg.deliverables && msg.deliverables.length > 0 ? (
                 <View style={styles.deliverableList}>
                   {msg.deliverables.map(deliv => (
@@ -890,6 +1062,9 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
               ) : null}
             </View>
           ))}
+
+          {!recentHistory ? historyControl : null}
+          {!recoveryInline ? recoveryNotice : null}
 
           {/* Unified Streaming Bubble (exact same BotAvatar + name header as ChatMessageRow!) */}
           {active?.streaming ? (
@@ -1006,6 +1181,20 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
             />
           ))}
         </ScrollView>
+        {awayFromLatest ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="回到最新"
+            onPress={() => scrollToLatest(true)}
+            style={({ pressed }) => [styles.backToLatest, {
+              backgroundColor: pressed ? colors.bgRow : colors.bgElevated,
+              borderColor: colors.borderStrong,
+            }]}
+          >
+            <ChevronDownIcon size={17} color={colors.text} />
+          </Pressable>
+        ) : null}
+        </View>
 
         {/* Composer: in-place 44dp red Stop button during streaming; single-row capsule when <=1 model; ZERO DSH shield */}
         <CodexComposer
@@ -1050,43 +1239,46 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
               : offlineReadOnly
                 ? "离线只读模式，暂不可发送消息"
                 : hasUnknownTurn
-                  ? "请先核对上一轮结果"
+                  ? "上一条消息的发送状态待确认"
                   : isStreaming
                     ? "正在回复，点右侧红色按钮可停止…"
                     : `给 ${title} 发消息…`
           }
           disabled={composerDisabled}
-          canSend={canSend}
+          canSend={canSend && !needsImageModel}
           sending={isSending || uploadingAttachment}
           bottomInset={Math.max(insets.bottom, metrics.space.sm)}
           accessory={
-            attachments.length > 0 ? (
-              <View style={styles.attachmentAccessory}>
-                {attachments.map(att => (
-                  <View
-                    key={att.attachmentId}
-                    style={[styles.attachmentPill, { backgroundColor: colors.bgRow, borderColor: colors.border }]}
-                  >
-                    <FileIcon size={13} color={colors.textSecondary} />
-                    <Text numberOfLines={1} style={text(fonts.tiny, { color: colors.text, maxWidth: 150 })}>
-                      {att.fileName}
-                    </Text>
-                    <Pressable
-                      accessibilityRole="button"
-                      accessibilityLabel={`移除附件 ${att.fileName}`}
-                      onPress={() => setAttachments(prev => prev.filter(item => item.attachmentId !== att.attachmentId))}
-                      hitSlop={10}
-                    >
-                      <CloseIcon size={12} color={colors.textSecondary} />
-                    </Pressable>
+            attachmentDrafts.length > 0 ? (
+              <View style={{ gap: metrics.space.xs }}>
+                {needsImageModel ? (
+                  <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: metrics.space.xs }}>
+                    <Hint>当前模型只支持文字。</Hint>
+                    {imageModel ? (
+                      <ActionButton size="sm" label={`用 ${botModelName(imageModel).name} 发送这条`}
+                        disabled={!canSend} onPress={() => void handleSend(imageModel)} />
+                    ) : <Hint>请移除图片后发送。</Hint>}
                   </View>
-                ))}
+                ) : null}
+                <AttachmentDock
+                  drafts={attachmentDrafts.map(item => item.draft)}
+                  uploads={Object.fromEntries(attachmentDrafts.map(item => [item.draft.localId, item.upload]))}
+                  disabled={uploadingAttachment}
+                  onRemove={localId => setAttachmentDrafts(items => items.filter(item => item.draft.localId !== localId))}
+                  onRetry={supportsAttachments ? item => void uploadDrafts([item]) : undefined}
+                />
+                {hasFailedAttachment ? <Hint>请重试或移除上传失败的附件。</Hint> : null}
               </View>
             ) : undefined
           }
         />
         </MessageColumn>
       </KeyboardViewport>
+
+      {chatConnector && platformAccount && !revoked ? (
+        <AppConnectionsModal initialConnectorId={chatConnector} client={platformAccount}
+          target={{ nodeId, botId, displayName: title }} onClose={() => setChatConnector(null)} />
+      ) : null}
 
       {/* Attachment source sheet */}
       <CodexSheet
@@ -1095,18 +1287,14 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
         bottomInset={insets.bottom}
         onClose={() => setAttachmentSheetOpen(false)}
       >
-        <SheetRow
-          icon={<GalleryIcon />}
-          title="从相册选择图片"
-          note="支持 PNG / JPEG / WebP / GIF"
-          onPress={() => void handlePickAttachment("library")}
-        />
-        <SheetRow
-          icon={<FileIcon />}
-          title="选择文件"
-          note="支持 PDF / Markdown / 文本 / CSV / JSON"
-          onPress={() => void handlePickAttachment("files")}
-        />
+        {imageFormats.length > 0 ? (
+          <SheetRow icon={<GalleryIcon />} title="从相册选择图片"
+            note={imageFormats.map(mime => attachmentLabels[mime]).join(" / ")}
+            onPress={() => void handlePickAttachment("library")} />
+        ) : <Hint style={{ marginHorizontal: metrics.space.xl }}>此 Bot 暂无可用的读图模型。</Hint>}
+        <SheetRow icon={<FileIcon />} title="选择文件"
+          note={[...fileFormats, ...imageFormats].map(mime => attachmentLabels[mime]).join(" / ")}
+          onPress={() => void handlePickAttachment("files")} />
       </CodexSheet>
 
       {/* Whitelist Model Picker */}
@@ -1165,6 +1353,7 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
           savedAccessory={accessory}
           instructionsAvailable={isConnected && caps.includes(BOT_CAP_PERSONAL_SETTINGS)}
           summarySubtitle={summaryParts}
+          webCapabilitySummary={webCapabilitySummary}
           onReconnect={
             !revoked && active?.connectionState !== "connecting" && active?.connectionState !== "reconnecting"
               ? () => void botStore.reconnectActive()
@@ -1235,6 +1424,7 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
               ) : null}
             </Card>
 
+            {webCapabilitySummary ? <Hint>{webCapabilitySummary}</Hint> : null}
             {canEditManagedAppearance ? (
               <SheetRow title="更换形象" onPress={() => setManagedDetailsPage("appearance")} />
             ) : null}
@@ -1429,6 +1619,18 @@ const styles = StyleSheet.create({
     paddingVertical: metrics.space.sm,
     borderBottomWidth: StyleSheet.hairlineWidth,
   },
+  transcriptArea: { flex: 1, minHeight: 0 },
+  backToLatest: {
+    position: "absolute",
+    end: metrics.space.lg,
+    bottom: metrics.space.sm,
+    width: 44,
+    height: 44,
+    borderRadius: 22,
+    borderWidth: StyleSheet.hairlineWidth,
+    alignItems: "center",
+    justifyContent: "center",
+  },
   transcript: {
     flex: 1,
   },
@@ -1494,20 +1696,6 @@ const styles = StyleSheet.create({
     paddingHorizontal: metrics.space.md,
     paddingVertical: metrics.space.sm + 2,
     borderRadius: metrics.radius.card,
-    borderWidth: 1,
-  },
-  attachmentAccessory: {
-    flexDirection: "row",
-    flexWrap: "wrap",
-    gap: metrics.space.xs,
-  },
-  attachmentPill: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: metrics.space.xs,
-    paddingHorizontal: metrics.space.sm,
-    paddingVertical: 6,
-    borderRadius: metrics.radius.chip,
     borderWidth: 1,
   },
 });

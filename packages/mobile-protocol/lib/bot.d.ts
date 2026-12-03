@@ -1,5 +1,6 @@
 import { PLATFORM_CHALLENGE_LIFETIME_MS, PLATFORM_CLOCK_TOLERANCE_MS, PLATFORM_MAX_LIFETIME_MS } from "./platform.ts";
 import { type BotGoogleConnectionRequest } from "./bot-google.ts";
+import { type BotConnectorHint, type BotTurnSource } from "./bot-turn-sources.ts";
 import { type TrustKeyset } from "./trust-keys.ts";
 import { type PlatformTime, type PlatformVerify } from "./platform-sign.ts";
 export declare const BOT_PROTOCOL_VERSION: "bot/v1";
@@ -10,8 +11,11 @@ export declare const BOT_CAP_SEARCH: "bot/v1/search";
 export declare const BOT_CAP_BROWSER: "bot/v1/browser";
 export declare const BOT_CAP_SCHEDULES: "bot/v1/schedules";
 export declare const BOT_CAP_ATTACHMENTS: "bot/v1/attachments";
+export declare const BOT_CAP_CHAT_FEATURES: "bot/v1/chat-features";
 export declare const BOT_CAP_CONFIRMATIONS: "bot/v1/confirmations";
 export declare const BOT_CAP_PERSONAL_SETTINGS: "bot/v1/personal-settings";
+export declare const BOT_CAP_TURN_STATUS: "bot/v1/turn-status";
+export declare const BOT_CAP_RECENT_HISTORY: "bot/v1/recent-history";
 /**
  * Optional. When negotiated, the context may carry per-model reasoning efforts and the stored selection,
  * and `bot/model/set` accepts `reasoningEffort`. Without it neither field appears (older Apps validate the
@@ -41,6 +45,13 @@ export type BotApprovalStatus = "pending" | "approved" | "rejected";
 export type BotAccountStatus = "active" | "disabled";
 export type BotTurnTerminalStatus = "completed" | "cancelled" | "failed" | "incomplete" | "unknown";
 export declare const BOT_ALLOWED_ATTACHMENT_MIME_TYPES: readonly ["image/png", "image/jpeg", "image/webp", "image/gif", "text/plain", "text/markdown", "text/csv", "application/json", "application/pdf", "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "application/vnd.openxmlformats-officedocument.presentationml.presentation"];
+export declare const BOT_CHAT_IMAGE_MIME_TYPES: readonly ["image/png", "image/jpeg", "image/webp"];
+export declare const BOT_CHAT_DOCUMENT_MIME_TYPES: readonly ["text/plain", "text/markdown", "text/csv", "application/json", "application/pdf"];
+export declare const BOT_CHAT_ATTACHMENT_MIME_TYPES: readonly ["image/png", "image/jpeg", "image/webp", "text/plain", "text/markdown", "text/csv", "application/json", "application/pdf"];
+export type BotChatAttachmentMimeType = typeof BOT_CHAT_ATTACHMENT_MIME_TYPES[number];
+export declare const BOT_MODEL_INPUT_MODALITIES: readonly ["text", "image"];
+export type BotModelInputModality = typeof BOT_MODEL_INPUT_MODALITIES[number];
+export declare function isBotChatImageMimeType(value: string): value is typeof BOT_CHAT_IMAGE_MIME_TYPES[number];
 export declare const BOT_DEFAULT_LIMITS: {
     readonly maxFrameBytes: number;
     readonly maxAttachmentBytes: number;
@@ -523,6 +534,8 @@ export interface BotHistoryItem {
     readonly role: "user" | "assistant" | "system" | "tool";
     readonly text: string;
     readonly createdAt: number;
+    readonly sources?: readonly BotTurnSource[];
+    readonly connectorHints?: readonly BotConnectorHint[];
 }
 export interface BotHistoryPage {
     readonly threadId: string;
@@ -546,6 +559,14 @@ export interface BotSchedule {
     readonly lastFireAt?: number;
     readonly createdAt: number;
     readonly updatedAt: number;
+}
+export type BotWebFeatureState = "available" | "unconfigured" | "disabled";
+export interface BotChatFeatures {
+    readonly webSearch: BotWebFeatureState;
+    readonly webRead: BotWebFeatureState;
+    readonly defaultModel: string | null;
+    readonly imageModels: readonly string[];
+    readonly attachmentMimeTypes: readonly BotChatAttachmentMimeType[];
 }
 export interface BotContextV1 {
     readonly schemaVersion: 1;
@@ -572,6 +593,14 @@ export interface BotContextV1 {
     readonly selectedReasoningEffort?: BotReasoningEffort | null;
     /** Explicit node support. Older runtimes can echo the requested capability without supporting it. */
     readonly googleConnection?: true;
+    /** Explicit node support. Requires {@link BOT_CAP_TURN_STATUS}. */
+    readonly turnStatus?: true;
+    /** Explicit node support. Requires {@link BOT_CAP_RECENT_HISTORY}. */
+    readonly recentHistory?: true;
+    /** Explicit node support. Requires {@link BOT_CAP_TURN_SOURCES}. */
+    readonly turnSources?: true;
+    /** Present only with {@link BOT_CAP_CHAT_FEATURES}. Verify the field as well as the capability. */
+    readonly chatFeatures?: BotChatFeatures;
     readonly capabilityPacks: readonly BotCapabilityPack[];
     readonly activeTurn: BotActiveTurnSnapshot | null;
     readonly pendingConfirmations: readonly BotPendingConfirmation[];
@@ -636,10 +665,22 @@ export interface BotTurnSubscribeArgs {
     readonly turnId?: string;
     readonly afterSeq?: number;
 }
+export interface BotTurnStatusArgs {
+    readonly requestId: string;
+    readonly threadId: string;
+}
+export interface BotTurnStatusResponse {
+    readonly requestId: string;
+    readonly status: BotTurnTerminalStatus | "running" | "not_dispatched";
+    /** May be absent for a request undergoing preflight or with no ledger record. */
+    readonly turnId?: string;
+}
 export interface BotHistoryArgs {
     readonly threadId?: string;
     readonly cursor?: string;
     readonly limit?: number;
+    /** Requires {@link BOT_CAP_RECENT_HISTORY}. Starts at the newest page and returns a cursor for older pages. */
+    readonly order?: "recent";
 }
 export interface BotConfirmRespondArgs {
     readonly confirmId: string;
@@ -709,6 +750,7 @@ export interface BotRpcArgsMap {
     "bot/turn/send": BotTurnSendArgs;
     "bot/turn/cancel": BotTurnCancelArgs;
     "bot/turn/subscribe": BotTurnSubscribeArgs;
+    "bot/turn/status": BotTurnStatusArgs;
     "bot/history": BotHistoryArgs;
     "bot/confirm/respond": BotConfirmRespondArgs;
     "bot/model/set": BotModelSetArgs;
@@ -803,6 +845,9 @@ export interface BotTurnTerminalFrame {
     readonly seq: number;
     readonly status: BotTurnTerminalStatus;
     readonly text?: string;
+    readonly assistantMessageId?: string;
+    readonly sources?: readonly BotTurnSource[];
+    readonly connectorHints?: readonly BotConnectorHint[];
     readonly usage?: BotTurnUsage;
     readonly deliverables?: readonly BotDeliverableSummary[];
     readonly error?: BotWireError;
@@ -905,6 +950,7 @@ export declare function parseBotContextV1(value: unknown): BotContextV1 | null;
 export declare function parseBotHandshakeFrame(value: unknown): BotHandshakeFrame | null;
 export declare function isBotRpcMethod(method: unknown): method is BotRpcMethod;
 export declare function parseBotRpcArgs<M extends BotRpcMethod>(method: M, rawArgs: unknown): BotRpcArgsMap[M];
+export declare function parseBotTurnStatusResponse(value: unknown): BotTurnStatusResponse | null;
 export declare function encodeBotFrame(frame: BotClientFrame | BotServerFrame): string;
 /**
  * Parses and validates one inbound client frame on `/bot/v1`.

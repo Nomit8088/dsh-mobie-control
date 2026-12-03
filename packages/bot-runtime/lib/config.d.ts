@@ -1,4 +1,4 @@
-import { type BotCapabilityPack, type BotDefinitionStatus, type BotDescriptor, type BotReasoningEffort, type BotTransportKind } from "@dsh-mobile/protocol";
+import { type BotCapabilityPack, type BotDefinitionStatus, type BotDescriptor, type BotModelInputModality, type BotReasoningEffort, type BotTransportKind } from "@dsh-mobile/protocol";
 import { type BotLedger, type PersonalBotDefinition } from "./ledger.ts";
 import type { BotActorQuotas } from "./types.ts";
 export declare const DEFAULT_MAX_DAILY_SEARCHES = 50;
@@ -69,6 +69,8 @@ export interface BotDefinitionConfig {
     readonly allowedModels: readonly string[];
     /** Optional per-model reasoning efforts the user may pick (keys must be in `allowedModels`). */
     readonly modelReasoningEfforts?: Readonly<Record<string, readonly BotReasoningEffort[]>>;
+    /** Input modes verified against each exact model route. Unlisted models accept text only. */
+    readonly modelInputModalities?: Readonly<Record<string, readonly BotModelInputModality[]>>;
     readonly capabilityPacks: readonly BotCapabilityPack[];
     readonly quotas?: Partial<BotActorQuotas>;
     readonly publicMcpServers?: readonly PublicMcpServerConfig[];
@@ -93,6 +95,8 @@ export interface BotRuntimeConfig {
 export interface EffectiveBotDefinition extends BotDefinitionConfig {
     readonly personalOwnerAccountId?: string;
 }
+export declare function botModelSupportsImages(bot: BotDefinitionConfig, model: string): boolean;
+export declare function resolveBotDefaultModel(bot: EffectiveBotDefinition, allowedModels: readonly string[]): string | null;
 export declare function getPersonalBotTemplate(config: BotRuntimeConfig): BotDefinitionConfig | undefined;
 export declare function resolvePersonalBotDefinition(config: BotRuntimeConfig, definition: PersonalBotDefinition): EffectiveBotDefinition | undefined;
 export declare function getEffectiveBotDefinition(config: BotRuntimeConfig, staticBots: ReadonlyMap<string, BotDefinitionConfig>, ledger: BotLedger, botId: string): EffectiveBotDefinition | undefined;

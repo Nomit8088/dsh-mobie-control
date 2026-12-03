@@ -101,6 +101,9 @@ describe("M1 ledger.sqlite: idempotency, crash reconciliation, quotas, confirmat
       const rec = reopened.reconcileCrashedTurns(t0 + 10_000);
       assert.deepEqual(rec.unknownTurnIds, ["turn_1"]);
       assert.deepEqual(rec.incompleteTurnIds, ["turn_bob_1"]);
+      const neverDispatched = reopened.getTurnByRequestId("bot_a", "acc_bob", "req_bob_1");
+      assert.equal(neverDispatched.status, "incomplete");
+      assert.equal(neverDispatched.errorCode, "turn/not-dispatched");
 
       // Retrying Alice's crashed requestId MUST return `unknown` and NEVER silently replay
       const retryAfterCrash = reopened.beginTurnIntent({

@@ -1,6 +1,7 @@
 import { DatabaseSync } from "node:sqlite";
-import { BOT_DEFAULT_LIMITS, BOT_REASONING_EFFORTS, BotError, parseBotLoginRevocation, parseBotPersonalSettings, parseBotSigned, parseTrustState, trustEffectiveKeyset, } from "@dsh-mobile/protocol";
+import { BOT_DEFAULT_LIMITS, BOT_REASONING_EFFORTS, BotError, isBotTurnSources, isBotConnectorHints, parseBotLoginRevocation, parseBotPersonalSettings, parseBotSigned, parseTrustState, trustEffectiveKeyset, } from "@dsh-mobile/protocol";
 import { BotGoogleStore } from "./google-store.js";
+export const TURN_NOT_DISPATCHED_ERROR_CODE = "turn/not-dispatched";
 export const DEFAULT_MAX_ACTIVE_SCHEDULES = 5;
 export const DEFAULT_MIN_SCHEDULE_INTERVAL_SEC = 1800; // 30 minutes
 // ---------------------------------------------------------------------------
@@ -245,6 +246,14 @@ export class BotLedger {
 
       CREATE INDEX IF NOT EXISTS idx_turn_intents_active
         ON turn_intents (bot_id, account_id, status);
+
+      CREATE TABLE IF NOT EXISTS turn_evidence (
+        turn_id TEXT PRIMARY KEY REFERENCES turn_intents(turn_id) ON DELETE CASCADE,
+        message_id TEXT NOT NULL,
+        evidence_json TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_turn_evidence_message ON turn_evidence (message_id);
 
       CREATE TABLE IF NOT EXISTS user_model_prefs (
         bot_id TEXT NOT NULL,
@@ -936,7 +945,7 @@ export class BotLedger {
     /**
      * Startup crash reconciliation:
      * - Any previously `dispatched` turn becomes `unknown` (NEVER silently replayed).
-     * - Any never-dispatched `intent` turn becomes `incomplete`.
+     * - Any never-dispatched `intent` turn becomes `incomplete` with proof it never dispatched.
      */
     reconcileCrashedTurns(now = Date.now()) {
         return this.runTransaction(() => {
@@ -963,12 +972,12 @@ export class BotLedger {
                     .prepare(`
             UPDATE turn_intents
             SET status = 'incomplete',
-                error_code = 'turn/failed',
+                error_code = ?,
                 error_message = 'process restarted before turn dispatch',
                 updated_at = ?
             WHERE status = 'intent'
           `)
-                    .run(now);
+                    .run(TURN_NOT_DISPATCHED_ERROR_CODE, now);
             }
             // Charges were committed before dispatch. A restart retires their settlement handles.
             this.#db.prepare("DELETE FROM personal_token_reservations").run();
@@ -977,6 +986,31 @@ export class BotLedger {
                 incompleteTurnIds: intents.map(r => r.turn_id),
             };
         });
+    }
+    recordTurnEvidence(turnId, messageId, evidence) {
+        this.#db.prepare(`
+      INSERT INTO turn_evidence (turn_id, message_id, evidence_json) VALUES (?, ?, ?)
+      ON CONFLICT(turn_id) DO UPDATE SET message_id = excluded.message_id, evidence_json = excluded.evidence_json
+    `).run(turnId, messageId, JSON.stringify(evidence));
+    }
+    readTurnEvidence(botId, accountId, threadId, messageIds) {
+        const evidence = new Map();
+        if (messageIds.length === 0)
+            return evidence;
+        const placeholders = messageIds.map(() => "?").join(", ");
+        const rows = this.#db.prepare(`
+      SELECT e.message_id, e.evidence_json
+      FROM turn_evidence e JOIN turn_intents t ON t.turn_id = e.turn_id
+      WHERE t.bot_id = ? AND t.account_id = ? AND t.thread_id = ? AND e.message_id IN (${placeholders})
+    `).all(botId, accountId, threadId, ...messageIds);
+        for (const row of rows) {
+            const item = JSON.parse(row.evidence_json);
+            evidence.set(row.message_id, {
+                ...(isBotTurnSources(item.sources) ? { sources: item.sources } : {}),
+                ...(isBotConnectorHints(item.connectorHints) ? { connectorHints: item.connectorHints } : {}),
+            });
+        }
+        return evidence;
     }
     getTurnById(turnId) {
         const row = this.#db

@@ -9,7 +9,7 @@ import {
 } from "@dsh-mobile/protocol";
 import type { BotLedger } from "../ledger.ts";
 import type { BotActorScope } from "../types.ts";
-import { createWebSearchTool, type BotSearchCapabilityOptions } from "./search.ts";
+import { createReadPublicUrlTool, createWebSearchTool, type BotSearchCapabilityOptions } from "./search.ts";
 
 export interface BotScheduleToolOperations {
   listSchedules(scope: BotActorScope): Promise<readonly BotSchedule[]>;
@@ -232,18 +232,14 @@ export function assembleBotTools(options: AssembleBotToolsOptions): BotToolMap {
       Object.assign(tools, createCoreScheduleTools(options.scope, options.scheduleOps));
     }
 
-    if (pack === "search" && options.search?.backend) {
-      tools.bot_web_search = createWebSearchTool({
-        scope: options.scope,
-        ledger: options.ledger,
-        backend: options.search.backend,
-        maxResultBytes: options.search.maxResultBytes,
-        timeoutMs: options.search.timeoutMs,
-        defaultMaxResults: options.search.defaultMaxResults,
-        maxDailySearches: options.search.maxDailySearches,
-        signal: options.signal,
-        now: options.search.now,
-      });
+    if (pack === "search" && options.search) {
+      const { backend, fetchReader, defaultMaxResults, maxResultBytes, timeoutMs, maxDailySearches, now } = options.search;
+      const toolOptions = {
+        scope: options.scope, ledger: options.ledger, signal: options.signal, maxResultBytes, timeoutMs, maxDailySearches, now,
+        structuredErrors: true,
+      };
+      if (backend) tools.bot_web_search = createWebSearchTool({ ...toolOptions, backend, defaultMaxResults });
+      if (fetchReader) tools.bot_read_public_url = createReadPublicUrlTool({ ...toolOptions, fetchReader });
     }
 
     if (pack === "browser" && options.browserToolsProvider && !personal) {

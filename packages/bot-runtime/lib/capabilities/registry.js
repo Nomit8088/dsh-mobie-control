@@ -1,7 +1,7 @@
 import { createTool } from "@mastra/core/tools";
 import { z } from "zod";
 import { BotError, } from "@dsh-mobile/protocol";
-import { createWebSearchTool } from "./search.js";
+import { createReadPublicUrlTool, createWebSearchTool } from "./search.js";
 const FORBIDDEN_CAPABILITY_PACKS = new Set([
     "host-script",
     "shell",
@@ -165,18 +165,16 @@ export function assembleBotTools(options) {
         if (pack === "core" && options.scheduleOps && !personal) {
             Object.assign(tools, createCoreScheduleTools(options.scope, options.scheduleOps));
         }
-        if (pack === "search" && options.search?.backend) {
-            tools.bot_web_search = createWebSearchTool({
-                scope: options.scope,
-                ledger: options.ledger,
-                backend: options.search.backend,
-                maxResultBytes: options.search.maxResultBytes,
-                timeoutMs: options.search.timeoutMs,
-                defaultMaxResults: options.search.defaultMaxResults,
-                maxDailySearches: options.search.maxDailySearches,
-                signal: options.signal,
-                now: options.search.now,
-            });
+        if (pack === "search" && options.search) {
+            const { backend, fetchReader, defaultMaxResults, maxResultBytes, timeoutMs, maxDailySearches, now } = options.search;
+            const toolOptions = {
+                scope: options.scope, ledger: options.ledger, signal: options.signal, maxResultBytes, timeoutMs, maxDailySearches, now,
+                structuredErrors: true,
+            };
+            if (backend)
+                tools.bot_web_search = createWebSearchTool({ ...toolOptions, backend, defaultMaxResults });
+            if (fetchReader)
+                tools.bot_read_public_url = createReadPublicUrlTool({ ...toolOptions, fetchReader });
         }
         if (pack === "browser" && options.browserToolsProvider && !personal) {
             Object.assign(tools, options.browserToolsProvider(options.scope, { signal: options.signal }));

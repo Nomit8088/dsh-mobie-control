@@ -20,12 +20,15 @@ import { setImmediate as yieldImmediate } from "node:timers/promises";
 import { WebSocketServer } from "ws";
 import {
   BOT_CAP_ATTACHMENTS,
+  BOT_CAP_CHAT_FEATURES,
   BOT_CAP_CONFIRMATIONS,
   BOT_CAP_CORE,
   BOT_CAP_GOOGLE_CONNECTION,
   BOT_CAP_REASONING,
+  BOT_CAP_RECENT_HISTORY,
   BOT_CAP_SCHEDULES,
   BOT_CAP_SEARCH,
+  BOT_CAP_TURN_STATUS,
   BOT_DEFAULT_LIMITS,
   BOT_PROTOCOL_PATH,
   BOT_PROTOCOL_VERSION,
@@ -136,6 +139,7 @@ async function createBotTestHarness(t, options = {}) {
   let activeTurnSnapshot = null;
   let pendingConfirmations = [];
   let turnHandler = null;
+  let turnStatus = "unknown";
   let subscribeReplay = { active: false, events: [], liveEvents: [] };
 
   const wss = new WebSocketServer({ port: 0, host: "127.0.0.1", path: BOT_PROTOCOL_PATH });
@@ -240,8 +244,14 @@ async function createBotTestHarness(t, options = {}) {
             bindingId: expectedOffer.binding.bindingId,
             threadId: "thr_main",
             negotiatedCaps: [BOT_CAP_CORE, BOT_CAP_SEARCH, BOT_CAP_SCHEDULES, BOT_CAP_ATTACHMENTS, BOT_CAP_CONFIRMATIONS,
-              ...(reasoning.cap ? [BOT_CAP_REASONING] : []), ...(google.cap ? [BOT_CAP_GOOGLE_CONNECTION] : [])],
+              ...(reasoning.cap ? [BOT_CAP_REASONING] : []), ...(google.cap ? [BOT_CAP_GOOGLE_CONNECTION] : []),
+              ...(options.chatFeatures ? [BOT_CAP_CHAT_FEATURES] : []),
+               ...(options.turnStatus ? [BOT_CAP_TURN_STATUS] : []),
+               ...(options.historyPages ? [BOT_CAP_RECENT_HISTORY] : [])],
+             ...(options.historyPages ? { recentHistory: true } : {}),
+             ...(options.turnStatus === "supported" ? { turnStatus: true } : {}),
             ...(google.marker ? { googleConnection: true } : {}),
+            ...(options.chatFeatures ? { chatFeatures: options.chatFeatures } : {}),
             limits: {
               maxFrameBytes: BOT_DEFAULT_LIMITS.maxFrameBytes,
               maxAttachmentBytes: BOT_DEFAULT_LIMITS.maxAttachmentBytes,
@@ -277,7 +287,7 @@ async function createBotTestHarness(t, options = {}) {
 
       switch (clientFrame.method) {
         case "bot/history":
-          return replyOk({ threadId: "thr_main", items: history, nextCursor: null });
+          return replyOk(options.historyPages?.(clientFrame.args) ?? { threadId: "thr_main", items: history, nextCursor: null, hasMore: false });
         case "bot/google/connection":
           return handleGoogle(clientFrame.args, replyOk);
         case "bot/schedule/list":
@@ -324,6 +334,9 @@ async function createBotTestHarness(t, options = {}) {
         case "bot/turn/send":
           if (turnHandler) return turnHandler(ws, clientFrame, replyOk, replyErr);
           return replyOk({ turnId: "turn_default", status: "started" });
+        case "bot/turn/status":
+          return replyOk({ requestId: clientFrame.args.requestId, status: turnStatus,
+            ...(turnStatus === "unknown" || turnStatus === "running" ? {} : { turnId: "turn_recovery" }) });
         case "bot/turn/cancel":
           activeTurnSnapshot = null;
           return replyOk({ cancelled: true });
@@ -543,6 +556,7 @@ async function createBotTestHarness(t, options = {}) {
     setSpoofNodeProof: v => { spoofNodeProof = v; },
     setConnectOffline: v => { connectOffline = v; },
     setTurnHandler: fn => { turnHandler = fn; },
+    setTurnStatus: status => { turnStatus = status; },
     setActiveTurnSnapshot: snap => { activeTurnSnapshot = snap; },
     setSubscribeReplayEvents: (events, { active = false, liveEvents = [] } = {}) => {
       subscribeReplay = { active, events, liveEvents };
@@ -690,6 +704,26 @@ test("BotStore completes 4-step Ed25519 handshake, streams turns, persists BotCa
   assert.equal(offlineActive?.completedTurnId, null);
 });
 
+test("BotStore sends a visual attachment only on an advertised image route", async t => {
+  const h = await createBotTestHarness(t, { chatFeatures: {
+    webSearch: "unconfigured", webRead: "available", defaultModel: "deepseek-chat",
+    imageModels: ["deepseek-reasoner"], attachmentMimeTypes: ["image/png"],
+  } });
+  await h.store.openBot(h.nodeId, h.botId);
+  assert.ok(h.store.getSnapshot().active?.context?.chatFeatures);
+  const bytes = new Uint8Array([1, 2, 3]);
+  await assert.rejects(() => h.store.uploadAttachment({ fileName: "legacy.gif", mimeType: "image/gif", bytes }),
+    error => error.code === "attachment/mime-not-allowed");
+  const attachment = await h.store.uploadAttachment({ fileName: "image.png", mimeType: "image/png", bytes });
+  assert.equal((await h.store.sendMessage("What is in the image?", { attachments: [attachment] })).code, "capability/unavailable");
+  assert.equal(h.rpcCalls.some(call => call.method === "bot/turn/send"), false);
+  h.setTurnHandler((_ws, _frame, replyOk) => replyOk({ turnId: "image_turn", status: "completed" }));
+  const result = await h.store.sendMessage("What is in the image?", { attachments: [attachment], modelOverride: "deepseek-reasoner" });
+  assert.equal(result.ok, true);
+  assert.equal(h.rpcCalls.find(call => call.method === "bot/turn/send")?.args.modelOverride, "deepseek-reasoner");
+  assert.equal(h.store.getSnapshot().active?.selectedModel, "deepseek-chat");
+});
+
 test("BotStore signals each successful live turn once and preserves it through history updates", async t => {
   const h = await createBotTestHarness(t);
   await h.store.openBot(h.nodeId, h.botId);
@@ -726,6 +760,63 @@ test("BotStore signals each successful live turn once and preserves it through h
   await pushTerminal("turn_live_2", "completed", "duplicate of latest turn");
   await pushTerminal("turn_live_1", "completed", "duplicate of older turn");
   assert.equal(completedTurnId(), "turn_live_2");
+});
+
+test("BotStore queries the original request after reopening and never resends automatically", async t => {
+  const h = await createBotTestHarness(t, { turnStatus: "supported" });
+  await h.store.openBot(h.nodeId, h.botId);
+  h.setTurnHandler((_ws, _frame, replyOk) => replyOk({ status: "unknown" }));
+  const result = await h.store.sendMessage("durable request ID only");
+  assert.equal(result.code, "turn/result-unknown");
+  const requestId = h.store.getSnapshot().active.inFlightRequest.requestId;
+  h.store.closeBot();
+  h.setTurnStatus("running");
+  await h.store.openBot(h.nodeId, h.botId);
+  await waitFor(() => h.store.getSnapshot().active?.turnRecovery?.status === "running");
+  const recovery = h.store.getSnapshot().active.turnRecovery;
+  assert.equal(recovery.request.requestId, requestId);
+  assert.equal(recovery.request.text, undefined, "the cache stores only the request ID and time");
+  h.setTurnStatus("completed");
+  await h.store.reconcileUnknownTurn();
+  assert.equal(h.store.getSnapshot().active.turnRecovery.status, "completed");
+  assert.equal(h.store.getSnapshot().active.inFlightRequest, null);
+  assert.deepEqual(h.rpcCalls.filter(call => call.method === "bot/turn/status").map(call => call.args.requestId), [requestId, requestId]);
+  assert.equal(h.rpcCalls.filter(call => call.method === "bot/turn/send").length, 1);
+});
+
+test("BotStore prepends recent history and preserves the loaded prefix on reconnect", async t => {
+  const row = n => ({ messageId: `msg${n}`, text: `message ${n}`, role: "user", createdAt: n });
+  let latest = [row(3), row(4)];
+  const h = await createBotTestHarness(t, { historyPages: args => {
+    assert.equal(args.order, "recent");
+    if (args.cursor) assert.equal(args.cursor, "before:msg3");
+    return { threadId: "thr_main", items: args.cursor ? [row(1), row(2)] : latest,
+      hasMore: !args.cursor, nextCursor: args.cursor ? null : "before:msg3" };
+  } });
+  const ids = () => h.store.getSnapshot().active.messages.map(message => message.messageId);
+  await h.store.openBot(h.nodeId, h.botId);
+  assert.deepEqual(ids(), ["msg3", "msg4"]);
+  await h.store.loadMoreHistory();
+  assert.deepEqual(ids(), ["msg1", "msg2", "msg3", "msg4"]);
+  latest = [row(4), row(5)];
+  await h.store.reconnectActive();
+  assert.deepEqual(ids(), ["msg1", "msg2", "msg3", "msg4", "msg5"]);
+  assert.equal(h.store.getSnapshot().active.hasMoreHistory, false);
+});
+
+test("BotStore restores a draft only when the node confirms it never dispatched", async t => {
+  const h = await createBotTestHarness(t, { turnStatus: "supported" });
+  await h.store.openBot(h.nodeId, h.botId);
+  h.setTurnHandler((_ws, _frame, replyOk) => replyOk({ status: "unknown" }));
+  await h.store.sendMessage("recover this draft");
+  await h.store.reconcileUnknownTurn();
+  assert.equal(h.store.getSnapshot().active.turnRecovery.status, "unknown");
+  assert.equal(h.store.takeUnsentDraft(), null);
+  h.setTurnStatus("not_dispatched");
+  await h.store.reconcileUnknownTurn();
+  assert.equal(h.store.takeUnsentDraft()?.text, "recover this draft");
+  assert.equal(h.store.takeUnsentDraft(), null);
+  assert.equal(h.rpcCalls.filter(call => call.method === "bot/turn/send").length, 1);
 });
 
 test("BotStore distinguishes buffered completion from a live completion after reconnect", async t => {
@@ -804,6 +895,9 @@ test("BotStore enforces NO auto-replay on unknown turns, supports reconnect subs
   assert.equal(blocked.code, "turn/result-unknown");
   assert.equal(sendCount, 1, "unknown turn must NEVER auto-replay or allow un-reconciled re-send");
   await h.store.reconcileUnknownTurn();
+  assert.equal(h.store.getSnapshot().active?.turnRecovery?.status, "legacy");
+  assert.equal(h.store.getSnapshot().active?.inFlightRequest?.outcome, "unknown");
+  h.store.acknowledgeUnconfirmedTurn();
   assert.equal(h.store.getSnapshot().active?.inFlightRequest, null);
   assert.equal(sendCount, 1);
 

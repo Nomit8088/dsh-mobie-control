@@ -3,7 +3,7 @@ import { type BotAdmissionController } from "./admission.ts";
 import type { BotSandboxFs } from "./capabilities/sandbox-fs.ts";
 import type { BotEngine } from "./engine/types.ts";
 import type { BotGoogleConnections } from "./google-connections.ts";
-import type { BotLedger } from "./ledger.ts";
+import { type BotLedger } from "./ledger.ts";
 export interface BotWssServerOptions {
     readonly admission: BotAdmissionController;
     readonly engine: BotEngine;
@@ -90,6 +90,7 @@ export declare class BotWssServer {
     private registerTurnBuffer;
     private emitTurnEvent;
     private pumpTurnStream;
+    private rpcTurnStatus;
     private rpcTurnCancel;
     private rpcTurnSubscribe;
 }

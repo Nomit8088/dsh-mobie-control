@@ -2,7 +2,7 @@
  * Pure-TS presentation helpers for Bot chat tools, 6-tuple confirmations,
  * and personal routine schedules. Zero React Native imports for direct `node --test`.
  */
-import type { BotPendingConfirmation, BotSchedule } from "@dsh-mobile/protocol";
+import { isBotChatImageMimeType, type BotChatFeatures, type BotPendingConfirmation, type BotSchedule } from "@dsh-mobile/protocol";
 import type { BotToolActivity } from "../../store/bot-store.ts";
 
 export type BotToolPresentationKind = "web" | "search" | "schedule" | "download" | "tool";
@@ -12,6 +12,25 @@ export interface HumanizedBotTool {
   readonly label: string;
   readonly detail?: string;
   readonly blocked: boolean;
+}
+
+export function botFirstMessageExamples(features?: BotChatFeatures) {
+  const examples = [];
+  if (features?.webRead === "available") {
+    examples.push({ label: "总结网页", text: "请总结这个网页的要点，并附上来源链接：" });
+  } else if (features?.webSearch === "available") {
+    examples.push({ label: "联网查资料", text: "请查找关于这个主题的最新资料，并列出来源：" });
+  }
+  if (features?.attachmentMimeTypes.includes("application/pdf")) {
+    examples.push({ label: "提取 PDF 待办", text: "请从我附上的 PDF 里提取待办，按事项、负责人和截止时间列出。" });
+  } else if (features?.attachmentMimeTypes.some(mime => !isBotChatImageMimeType(mime))) {
+    examples.push({ label: "整理文档", text: "请把我附上的文档整理成要点，并指出需要进一步确认的事项。" });
+  } else if (features?.imageModels.length && features.attachmentMimeTypes.some(isBotChatImageMimeType)) {
+    examples.push({ label: "解读图片", text: "请描述我附上的图片，列出用得上的关键信息。" });
+  }
+  if (examples.length < 2) examples.push({ label: "整理想法", text: "请帮我把下面的想法整理成清晰的行动计划：" });
+  if (examples.length < 2) examples.push({ label: "起草消息", text: "请帮我按下面的背景起草一条简明、自然的消息：" });
+  return examples;
 }
 
 const BLOCKED_PATTERN = /blocked|ssrf|private|loopback|disallowed|forbidden|拦截|禁止访问|非公网/i;
@@ -48,7 +67,7 @@ export function humanizeBotTool(tool: Pick<BotToolActivity, "toolName" | "phase"
       blocked,
     };
   }
-  if (name.includes("browser") || name.includes("navigate") || name.includes("extract") || name.includes("fetch")) {
+  if (name === "bot_read_public_url" || name.includes("browser") || name.includes("navigate") || name.includes("extract") || name.includes("fetch")) {
     return {
       kind: "web",
       label:

@@ -5,9 +5,13 @@ import { describe, test } from "node:test";
 import { trustKey, trustKeyset } from "./trust-fixtures.mjs";
 import {
   PLATFORM_TRUST_KEYS_PATH,
+  BOT_CAP_CHAT_FEATURES,
   BOT_CAP_CORE,
   BOT_CAP_GOOGLE_CONNECTION,
   BOT_CAP_REASONING,
+  BOT_CAP_RECENT_HISTORY,
+  BOT_CAP_TURN_SOURCES,
+  BOT_CAP_TURN_STATUS,
   BOT_REASONING_EFFORTS,
   parseBotContextV1,
   parseBotGoogleConnectionRequest,
@@ -90,6 +94,7 @@ import {
   parseBotRpcArgs,
   parseBotServerFrame,
   parseBotSocketUrl,
+  parseBotTurnStatusResponse,
   verifyBotAppProof,
   verifyBotNodeHttpProof,
   verifyBotNodeProof,
@@ -553,6 +558,7 @@ describe("bot/v1 cross-platform wire protocol", () => {
   test("parses all RPC methods, server push frames, and rejects malformed/oversized frames", () => {
     const digest = "a".repeat(64);
     const validReqs = [
+      { t: "req", id: "rstatus", method: "bot/turn/status", args: { requestId: "req_1", threadId: "main:bot_research:acc_1" } },
       {
         t: "req",
         id: "r1",
@@ -1140,7 +1146,7 @@ describe("personal Bot protocol", () => {
 });
 
 
-describe("bot context reasoning fields", () => {
+describe("optional bot context fields", () => {
   const sha = "a".repeat(64);
   const base = () => ({
     schemaVersion: 1, protocolVersion: BOT_PROTOCOL_VERSION,
@@ -1167,6 +1173,22 @@ describe("bot context reasoning fields", () => {
     assert.equal(ok({ modelEfforts: { "a/b": ["turbo"] } }), false);
     assert.equal(ok({ unknown: 1 }), false);
   });
+  test("chat features require negotiation and can only advertise supported formats and catalog models", () => {
+    const chatFeatures = {
+      webSearch: "unconfigured", webRead: "available", defaultModel: "a/b",
+      imageModels: ["a/c"], attachmentMimeTypes: ["image/png", "text/plain"],
+    };
+    const context = { ...base(), negotiatedCaps: [BOT_CAP_CORE, BOT_CAP_CHAT_FEATURES] };
+    assert.equal(parseBotContextV1(context).chatFeatures, undefined);
+    assert.deepEqual(parseBotContextV1({ ...context, chatFeatures }).chatFeatures, chatFeatures);
+    assert.equal(parseBotContextV1({ ...base(), chatFeatures }), null);
+    for (const patch of [
+      { webSearch: true }, { imageModels: ["a/unknown"] }, { defaultModel: "a/unknown" },
+      { attachmentMimeTypes: ["image/gif"] }, { attachmentMimeTypes: ["image/png", "image/png"] },
+    ]) {
+      assert.equal(parseBotContextV1({ ...context, chatFeatures: { ...chatFeatures, ...patch } }), null);
+    }
+  });
   test("Google's explicit support marker requires a negotiated capability and accepts legacy context", () => {
     const legacy = { ...base(), negotiatedCaps: [BOT_CAP_CORE, BOT_CAP_GOOGLE_CONNECTION] };
     assert.equal(parseBotContextV1(legacy).googleConnection, undefined);
@@ -1174,6 +1196,98 @@ describe("bot context reasoning fields", () => {
     assert.equal(parseBotContextV1({ ...legacy, googleConnection: false }), null);
     assert.equal(parseBotContextV1({ ...base(), googleConnection: true }), null);
   });
+  test("turn sources require explicit node support and capability negotiation", () => {
+    assert.equal(BOT_CAP_TURN_SOURCES, "bot/v1/turn-sources");
+    const echoed = { ...base(), negotiatedCaps: [BOT_CAP_CORE, BOT_CAP_TURN_SOURCES] };
+    assert.equal(Object.hasOwn(parseBotContextV1(echoed), "turnSources"), false);
+    assert.equal(parseBotContextV1({ ...echoed, turnSources: true }).turnSources, true);
+    assert.equal(parseBotContextV1({ ...echoed, turnSources: false }), null);
+    assert.equal(parseBotContextV1({ ...base(), turnSources: true }), null);
+  });
+  test("recent history requires explicit node support and capability negotiation", () => {
+    assert.equal(BOT_CAP_RECENT_HISTORY, "bot/v1/recent-history");
+    const echoed = { ...base(), negotiatedCaps: [BOT_CAP_CORE, BOT_CAP_RECENT_HISTORY] };
+    assert.equal(Object.hasOwn(parseBotContextV1(echoed), "recentHistory"), false);
+    assert.equal(parseBotContextV1({ ...echoed, recentHistory: true }).recentHistory, true);
+    assert.equal(parseBotContextV1({ ...echoed, recentHistory: false }), null);
+    assert.equal(parseBotContextV1({ ...base(), recentHistory: true }), null);
+  });
+  test("turn status requires both the negotiated capability and explicit node support", () => {
+    assert.equal(BOT_CAP_TURN_STATUS, "bot/v1/turn-status");
+    const echoed = { ...base(), negotiatedCaps: [BOT_CAP_CORE, BOT_CAP_TURN_STATUS] };
+    assert.equal(Object.hasOwn(parseBotContextV1(base()), "turnStatus"), false);
+    assert.equal(Object.hasOwn(parseBotContextV1(echoed), "turnStatus"), false);
+    assert.equal(parseBotContextV1({ ...echoed, turnStatus: true }).turnStatus, true);
+    assert.equal(parseBotContextV1({ ...echoed, turnStatus: false }), null);
+    assert.equal(parseBotContextV1({ ...base(), turnStatus: true }), null);
+  });
+});
+
+test("terminal Bot turn metadata validates attachment, connector, and public source records", () => {
+  const terminal = {
+    t: "bot/turn/terminal", turnId: "turn_1", requestId: "req_1", threadId: "main:bot_research:acc_1",
+    seq: 2, status: "completed", finishedAt: 42,
+  };
+  const evidence = {
+    assistantMessageId: "msg_1",
+    connectorHints: ["github", "google"],
+    sources: [
+      { kind: "web", label: "Public document", url: "https://example.com/document" },
+      { kind: "attachment", label: "notes.pdf" },
+      { kind: "github", label: "Issue", url: "https://github.com/org/repo/issues/42" },
+    ],
+  };
+  assert.deepEqual(parseBotServerFrame(encodeBotFrame(terminal)), terminal);
+  assert.deepEqual(parseBotServerFrame(encodeBotFrame({ ...terminal, ...evidence })), { ...terminal, ...evidence });
+  for (const patch of [
+    { assistantMessageId: "" }, { assistantMessageId: " ".repeat(129) },
+    { connectorHints: ["github", "github"] }, { connectorHints: ["mail"] },
+    { sources: [{ kind: "web", label: "Public document", url: "https://example.com/document?token=secret" }] },
+    { sources: [{ kind: "attachment", label: "notes.pdf", url: "https://example.com/document" }] },
+    { sources: [{ kind: "github", label: "Issue", url: "https://github.com/apps/example/installations/new" }] },
+  ]) {
+    assert.throws(() => parseBotServerFrame(encodeBotFrame({ ...terminal, ...evidence, ...patch })), { code: "protocol/bad-frame" });
+  }
+});
+
+test("Bot history parses the optional recent order and leaves legacy requests valid", () => {
+  const legacy = { limit: 10, cursor: "10" };
+  assert.deepEqual(parseBotRpcArgs("bot/history", legacy), legacy);
+  const recent = { limit: 10, cursor: "before:bXNnXzE", order: "recent" };
+  assert.deepEqual(parseBotRpcArgs("bot/history", recent), recent);
+  for (const order of ["oldest", "", null, true]) {
+    assert.throws(() => parseBotRpcArgs("bot/history", { order }), { code: "protocol/args-invalid" });
+  }
+});
+
+test("turn status validates exact query arguments and response records", () => {
+  const requestId = "req_1";
+  const threadId = "main:bot_research:acc_1";
+  const turnId = "turn_1";
+  for (const args of [
+    { requestId }, { threadId }, { requestId: "bad id", threadId }, { requestId, threadId: "" },
+    { requestId, threadId: "x".repeat(257) }, { requestId, threadId, turnId },
+  ]) {
+    assert.throws(() => parseBotRpcArgs("bot/turn/status", args), { code: "protocol/args-invalid" });
+  }
+  for (const status of ["running", "completed", "cancelled", "failed", "incomplete", "unknown", "not_dispatched"]) {
+    const response = { requestId, status, turnId };
+    const parsed = parseBotTurnStatusResponse(response);
+    assert.deepEqual(parsed, response);
+    assert.notEqual(parsed, response);
+  }
+  assert.deepEqual(parseBotTurnStatusResponse({ requestId, status: "unknown" }), { requestId, status: "unknown" });
+  assert.deepEqual(parseBotTurnStatusResponse({ requestId, status: "running" }), { requestId, status: "running" });
+  let accessed = false;
+  for (const response of [
+    null, [], { status: "unknown" }, { requestId }, { requestId: "bad id", status: "unknown" },
+    { requestId, status: "dispatched" }, { requestId, status: "running", turnId: null },
+    { requestId, status: "running", turnId: "" }, { requestId, status: "running", threadId },
+    { requestId, status: "running", get turnId() { accessed = true; return turnId; } },
+  ]) {
+    assert.equal(parseBotTurnStatusResponse(response), null);
+  }
+  assert.equal(accessed, false);
 });
 
 test("Google authorization validates scopes, exact response records and browser destination", () => {

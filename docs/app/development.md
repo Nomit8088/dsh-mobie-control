@@ -58,6 +58,8 @@ CETUS_GRADLE_MIRROR=https://mirrors.cloud.tencent.com/gradle \
 
 - **Bot 分组**只写在本机 [bot-home-prefs.ts](../../apps/mobile/src/store/bot-home-prefs.ts)，由 [bot-folders.ts](../../apps/mobile/src/store/bot-folders.ts) 做校验和投影。一个 Bot 最多属于一个分组；没有分组时列表仍按个人 / 已授权两段显示。不进入协议或 Gateway。撤销或删除走原来的 `removeKey`，分组名会留下。
 
+- **Bot 聊天能力**由节点在握手报告。会话页按可读 MIME 控制附件入口，按有效模型清单判断图片可用性。切换到图片模型发送只传单次 `modelOverride`。公开搜索和网页读取状态位于 Bot 设置，搜索失败详情通过现有工具进度帧显示。聊天状态层按原 `requestId` 查询回合结果。待核对 ID 和时间沿用加密缓存的完整隔离键。最新历史游标、状态查询和回复来源分别检查握手标记。附件上传沿用分片协议，聊天输入区逐个保留成功或失败状态。[协议](../bot/architecture.md#64-botv1-聊天能力协商)
+
 - **个人 Bot 创建与设置（M4.5）**：[创建页](../../apps/mobile/src/screens/CreatePersonalBotScreen.tsx) 只收集名称与预设头像，通过 [PlatformAccountClient](../../apps/mobile/src/agent/platform-account.ts) 的 `listPersonalBots` / `mutatePersonalBot` 走 `app-register` 设备证明（challenge 绑定 `registrationId`）。[BotStore](../../apps/mobile/src/store/bot-store.ts) 的 `personal` 分片按登录、设备与登记代次生成 scope，创建操作 ID 与未决结果写入平台安全存储；提交结果未知时保留原 ID，重启后恢复，禁止重复创建。创建受理后路由到 [BotChatScreen](../../apps/mobile/src/screens/BotChatScreen.tsx)，`preparing` 状态轮询个人目录，`ready` 后才调用既有 `openBot` 连接；空会话欢迎语为本地固定文案，不产生模型调用。个人 Bot 的身份（名称/头像）同时用于首页卡片、会话顶栏与回复署名，避免回落到全局助手标识。[Bot 设置](../../apps/mobile/src/screens/PersonalBotSettings.tsx) 通过 `bot/personal/settings/{get,set}` 编辑说明（需协商 `bot/v1/personal-settings`），名称/头像与删除走 Gateway 操作并带 `expectedRevision`。`personal` 分片在换号、登出、登记代次变化或生成代次失效时清空，旧 scope 的迟到结果不得回写。
 
 [业务 store](../../apps/mobile/src/store/platform-business.ts)校验独立 binding，完成 `/mobile/v3` 握手与持久 scope 接线后才发布连接。同一 boot 内可复用有效的已验证时间锚，失效时重新同步签名时间。回到前台时检查已有连接是否仍获授权，距离上次有效响应达到 5 秒时探活，沿用两次心跳未响应才关闭的策略。电脑列表刷新与已知电脑的重连并行，重拨仍需当前手机登记和握手授权。账号页诊断区提供可信时间、绑定、租约、WSS、业务握手和前台探活的耗时。接口及错误见[共享协议](../shared/protocol.md)。

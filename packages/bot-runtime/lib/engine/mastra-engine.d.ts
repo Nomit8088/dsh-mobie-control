@@ -1,6 +1,6 @@
 import { Mastra } from "@mastra/core";
 import { Memory } from "@mastra/memory";
-import { type BotActiveTurnSnapshot, type BotHistoryPage, type BotSchedule } from "@dsh-mobile/protocol";
+import { type BotActiveTurnSnapshot, type BotHistoryArgs, type BotHistoryPage, type BotSchedule } from "@dsh-mobile/protocol";
 import { type BotAdmissionController } from "../admission.ts";
 import type { BotBrowserManager } from "../capabilities/browser.ts";
 import { type BotBrowserToolsProvider, type BotToolMap } from "../capabilities/registry.ts";
@@ -99,7 +99,9 @@ export declare class MastraEngine implements BotEngine {
     private waitForConfirmation;
     cancelTurn(scope: BotActorScope, turnId: string, reason?: string): Promise<void>;
     respondConfirmation(input: BotRespondConfirmationInput): Promise<void>;
-    listHistory(scope: BotActorScope, cursor?: string, limit?: number): Promise<BotHistoryPage>;
+    listHistory(scope: BotActorScope, cursor?: string, limit?: number, order?: BotHistoryArgs["order"]): Promise<BotHistoryPage>;
+    private annotateHistory;
+    private listRecentHistory;
     private toBotSchedule;
     private assertSchedulesEnabled;
     listSchedules(scope: BotActorScope): Promise<readonly BotSchedule[]>;

@@ -6,7 +6,7 @@
  *    `platformId × platformOrigin × accountId × loginSessionId × deviceId × deviceKeyFingerprint
  *     × registrationId × registrationEpoch × nodeId × botId × botGrantEpoch`.
  *  - Stores ONLY bounded Bot directory summaries and persisted plain-text conversation messages
- *    (`role: "user" | "assistant"`). NEVER caches attachment raw bytes, tool large payloads,
+ *    (`role: "user" | "assistant"`), plus an unresolved request ID and timestamp. NEVER caches attachment raw bytes, tool large payloads,
  *    deliverable bytes, unpersisted streaming deltas, or credentials/leases/tokens.
  *  - Never exported to local diagnostics or logs.
  *  - Immediately retired on logout, account switch, registrationEpoch change, directory removal,
@@ -79,6 +79,11 @@ export interface CachedBotHistory {
   readonly messages: readonly CachedBotMessage[];
 }
 
+export interface CachedBotPendingTurn {
+  readonly requestId: string;
+  readonly createdAt: number;
+}
+
 export interface CachedBotSummary {
   readonly nodeId: string;
   readonly nodeDisplayName: string;
@@ -98,6 +103,7 @@ interface StoredBotEntry extends CachedBotSummary {
   readonly registrationId: string;
   readonly registrationEpoch: number;
   readonly history: CachedBotHistory | null;
+  readonly pendingTurn?: CachedBotPendingTurn;
 }
 
 export interface BotCacheSnapshot {
@@ -286,6 +292,12 @@ function parseStoredEntry(value: unknown, owner: BotCacheSessionOwner): StoredBo
     );
   }
 
+  const pending = record(row.pendingTurn);
+  const pendingTurn = pending && typeof pending.requestId === "string" &&
+    /^req_[A-Za-z0-9_-]{16}$/.test(pending.requestId) && isTimestamp(pending.createdAt)
+    ? { requestId: pending.requestId, createdAt: pending.createdAt }
+    : null;
+
   return {
     scopeKey: expectedScopeKey,
     registrationId: row.registrationId,
@@ -302,6 +314,7 @@ function parseStoredEntry(value: unknown, owner: BotCacheSessionOwner): StoredBo
     allowedModels,
     updatedAt: row.updatedAt,
     history,
+    ...(pendingTurn ? { pendingTurn } : {}),
   };
 }
 
@@ -508,6 +521,7 @@ export class BotCache {
         allowedModels: [...item.bot.allowedModels],
         updatedAt: now,
         history,
+        ...(prev?.scopeKey === scopeKey && prev.pendingTurn ? { pendingTurn: prev.pendingTurn } : {}),
       });
     }
     this.commit(next);
@@ -624,6 +638,24 @@ export class BotCache {
     };
   }
 
+  getPendingTurn(scope: BotCacheScopeTuple): CachedBotPendingTurn | null {
+    return this.entries.find(e => e.scopeKey === botCacheScopeKey(scope))?.pendingTurn ?? null;
+  }
+
+  recordPendingTurn(scope: BotCacheScopeTuple, turn: CachedBotPendingTurn): void {
+    const key = botCacheScopeKey(scope);
+    if (!this.entries.some(e => e.scopeKey === key)) return;
+    this.commit(this.entries.map(e => e.scopeKey === key ? { ...e, pendingTurn: turn } : e));
+  }
+
+  clearPendingTurn(scope: BotCacheScopeTuple, requestId: string): void {
+    const key = botCacheScopeKey(scope);
+    const entry = this.entries.find(e => e.scopeKey === key);
+    if (entry?.pendingTurn?.requestId !== requestId) return;
+    const { pendingTurn: _pending, ...rest } = entry;
+    this.commit(this.entries.map(e => e === entry ? rest : e));
+  }
+
   /** Immediately retire one Bot's cached summary & history (e.g. on `bot/access/revoked` or `permission/denied`). */
   retireBot(nodeId: string, botId: string): void {
     const filtered = this.entries.filter(e => !(e.nodeId === nodeId && e.botId === botId));
@@ -635,7 +667,7 @@ export class BotCache {
   private publish(entries: readonly StoredBotEntry[]): void {
     this.entries = entries;
     this.snapshot = {
-      bots: entries.map(({ scopeKey: _k, registrationId: _r, registrationEpoch: _e, history: _h, ...summary }) => summary),
+      bots: entries.map(({ scopeKey: _k, registrationId: _r, registrationEpoch: _e, history: _h, pendingTurn: _p, ...summary }) => summary),
     };
     for (const listener of this.listeners) {
       try { listener(); } catch { /* UI observer */ }

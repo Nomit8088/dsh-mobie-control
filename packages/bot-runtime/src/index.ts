@@ -11,8 +11,9 @@ import {
 } from "./capabilities/browser.ts";
 import { BotSandboxFs, type BotSandboxLimits } from "./capabilities/sandbox-fs.ts";
 import type { BotBrowserToolsProvider, BotToolMap } from "./capabilities/registry.ts";
-import type { BotSearchCapabilityOptions } from "./capabilities/search.ts";
+import { resolveBotSearchOptions, type BotSearchCapabilityOptions } from "./capabilities/search.ts";
 import {
+  getPersonalBotTemplate,
   projectBotDescriptor,
   resolveBotBrowserConfig,
   validateBotRuntimeConfig,
@@ -37,6 +38,8 @@ export * from "./platform-sync.ts";
 export * from "./notifications.ts";
 export * from "./capabilities/sandbox-fs.ts";
 export * from "./capabilities/search.ts";
+export { createDeepSeekSearchBackend } from "./capabilities/deepseek-search.ts";
+export { createPublicUrlReader, type PublicUrlReader, type PublicUrlResult } from "./capabilities/public-url.ts";
 export * from "./capabilities/browser.ts";
 export * from "./capabilities/registry.ts";
 export * from "./engine/types.ts";
@@ -173,6 +176,12 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
     getTime,
     getKeyset: options.getKeyset,
     getSignedPolicy: options.getSignedPolicy,
+    allowedAttachmentMimeTypes: options.sandboxLimits?.allowedMimeTypes,
+    getPublicWebReadiness: bot => {
+      const searchId = bot.personalOwnerAccountId ? getPersonalBotTemplate(config)?.botId : bot.botId;
+      const web = resolveBotSearchOptions(searchId, options.searchByBot, options.defaultSearch);
+      return { search: Boolean(web?.backend), read: Boolean(web?.fetchReader) };
+    },
     getActiveTurnSnapshot: (botId, accountId) =>
       serverRef ? serverRef.getActiveTurnSnapshot(botId, accountId) : null,
   });

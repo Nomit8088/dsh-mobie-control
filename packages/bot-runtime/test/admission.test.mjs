@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, test } from "node:test";
 import {
+  BOT_CAP_CHAT_FEATURES,
   BOT_CAP_CORE,
   BOT_CAP_REASONING,
   BOT_CAP_SEARCH,
@@ -251,6 +252,8 @@ function createAdmissionFixture(overrides = {}) {
     nodeKeyPair: nodeKey,
     ledger,
     getTime,
+    getPublicWebReadiness: overrides.getPublicWebReadiness,
+    allowedAttachmentMimeTypes: overrides.allowedAttachmentMimeTypes,
   });
 
   if (overrides.skipInitialPolicy !== true) {
@@ -664,6 +667,25 @@ describe("reasoning effort config and handshake context", () => {
     assert.equal(step2.ok, true, JSON.stringify(step2));
     return step2.session.context;
   };
+  test("chat features describe actual public web wiring and supported attachments only for an offering client", () => {
+    const vision = "openai/gpt-4.1-mini";
+    const fx = createAdmissionFixture({
+      botPatch: { modelInputModalities: { [vision]: ["text", "image"] } },
+      getPublicWebReadiness: () => ({ search: false, read: true }),
+      allowedAttachmentMimeTypes: ["image/png", "application/pdf", "image/gif"],
+    });
+    try {
+      assert.equal(handshake(fx, [BOT_CAP_CORE]).chatFeatures, undefined);
+      const { chatFeatures } = handshake(fx, [BOT_CAP_CORE, BOT_CAP_CHAT_FEATURES]);
+      assert.deepEqual(chatFeatures, {
+        webSearch: "unconfigured", webRead: "available", defaultModel: vision,
+        imageModels: [vision], attachmentMimeTypes: ["image/png", "application/pdf"],
+      });
+    } finally {
+      fx.cleanup();
+    }
+  });
+
   const efforts = { "openai/gpt-4.1-mini": ["low", "medium", "high"], "ollama/qwen3:8b": ["low"] };
 
   test("the context carries efforts only when the cap was offered, and the cap-less context is unchanged", () => {

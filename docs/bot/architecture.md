@@ -357,20 +357,31 @@ export interface BotEngine {
 ### 6.3 会话帧、断线恢复、确认卡片与附件契约（P0-6）
 
 1. **核心 RPC 与服务端推帧**：
-   - RPC 方法：`bot/turn/send`（含客户端 `requestId`、文本与已提交附件引用、可选白名单 `modelOverride`）、`bot/turn/cancel`、`bot/turn/subscribe`（支持 `afterSeq` 断点续订或快照恢复）、`bot/history`（游标分页，预留可选 `threadId`）、`bot/confirm/respond`、`bot/model/set`、`bot/schedule/{list,create,update,pause,delete}`、`bot/attachment/{begin,chunk,commit,abort}`、`bot/deliverable/read`；
+   - RPC 方法：`bot/turn/send`（含客户端 `requestId`、文本与已提交附件引用、可选白名单 `modelOverride`）、`bot/turn/cancel`、`bot/turn/status`、`bot/turn/subscribe`（支持 `afterSeq` 断点续订或快照恢复）、`bot/history`（游标分页，预留可选 `threadId`）、`bot/confirm/respond`、`bot/model/set`、`bot/schedule/{list,create,update,pause,delete}`、`bot/attachment/{begin,chunk,commit,abort}`、`bot/deliverable/read`；
    - 推帧：`bot/turn/started`、`bot/turn/delta`（严格单调 `(turnId, seq)`）、`bot/tool/progress`、`bot/confirm/request`、`bot/confirm/closed`、`bot/turn/terminal`（终态枚举：`completed | cancelled | failed | incomplete | unknown`）、`bot/access/revoked`。
 2. **断线恢复与幂等**：
    - 重连握手成功后 App 调用 `bot/turn/subscribe({ threadId, afterSeq? })`：若仍在途且缓存连续则补发缺失 `seq` 事件；若缺口或已落盘则下发快照窗口与 `activeTurn` 状态；
    - `bot/turn/send` 同 `requestId` 在途合并、已落盘返回原结果、参数不一致返回冲突；断线导致结果 `unknown` 时禁止客户端静默另起新 `requestId` 重发。
+   - `bot/v1/turn-status` 与上下文 `turnStatus: true` 支持 `bot/turn/status({ requestId, threadId })`。节点查询原 Bot 与账号在当前主会话的账本及在途状态，响应包含原请求 ID、状态与已知的回合 ID。进程重启时确认尚未派发的意图标记 `not_dispatched`，缺少记录或派发结果不明标记 `unknown`，普通未完成回合保留 `incomplete`。App 重连可查询并续订，旧端只提供历史参考。
 3. **确认卡片强绑定（防重放与越权）**：
    - 服务端为每次敏感工具调用（如对话建定时任务、高成本外部操作）签发 `confirmId`，在 `ledger.sqlite` 绑定 `(nodeId, botId, accountId, turnId, toolCallId, argsDigest, expiresAt)`；
    - 审批响应必须携带匹配主体与参数摘要，**单次消费**、默认 TTL 5 分钟；超时、回合取消或用户退权立即退役并下发 `bot/confirm/closed`。
 4. **附件与交付物安全边界**：
-   - 沿用现有分片上传与坐标读取思路：限定 MIME 白名单（图片、纯文本、PDF、常见文档）、单文件 ≤ 20 MiB、单用户沙箱总量配额（默认 256 MiB）、暂存 TTL 30 分钟；
+   - 附件走分片上传，单文件传输上限 20 MiB，默认单用户沙箱总量为 256 MiB，上传暂存 TTL 为 30 分钟。聊天实际可读 MIME 范围和解析限额见[节点输入配置](../../deploy/bot-runtime/README.md#图片和文档输入)。节点复核附件归属和字节摘要。原图与提取文字只在相关模型请求中注入，会话存储保留文字及附件标签。
    - 浏览器截图与输出文件通过已认证连接按 `deliverableId` 分片读取（校验当前连接归属与 `authEpoch`），绝不暴露无鉴权公网 URL。
 5. **版本兼容与降级**：
    - 新 App 探测旧 Gateway（`GET /api/v1/app/bots` 返回 `404 / 405 / 501` 或 challenge 路由不支持）时在当前登录期缓存降级标记，隐藏远端 Bots 区（保留本机助手与原有工作台）；
    - 旧 App 对纯 Bot 账号无法展示 Bots；Gateway 管理台在为账号授予首个 `BotGrant` 时提示所需的最低 App 版本号。
+
+### 6.4 `/bot/v1` 聊天能力协商
+
+App 在 `bot/offer.caps` 提出 `bot/v1/chat-features` 时，新节点在 `bot/accepted.context.chatFeatures` 中返回实际接线状态。`webSearch` 和 `webRead` 分别取 `available`、`unconfigured` 或 `disabled`，表示已接入、缺少服务配置或当前策略未授权。`available` 表示节点已接线，调用时仍可能超时或用完账号额度。`defaultModel` 与 `imageModels` 受当次模型清单约束，`attachmentMimeTypes` 同时反映节点的格式支持、上传限制及是否存在图片模型。旧节点可能回显能力名，App 同时检查 `chatFeatures` 字段。[共享类型与校验](../../packages/mobile-protocol/src/bot.ts) · [部署配置](../../deploy/bot-runtime/README.md#公网搜索与网页读取)
+
+`bot/v1/recent-history` 与上下文 `recentHistory: true` 允许 `bot/history` 请求带 `order: "recent"`。新页从最新窗口开始，页内按时间与消息 ID 正向显示，后续页使用当前 Bot 与账号主会话内的锚点游标向前翻页。旧请求继续使用原偏移方向。
+
+`bot/v1/turn-sources` 与上下文 `turnSources: true` 可在 `bot/turn/terminal` 和 `bot/history` 附带有界 `sources` 及 `connectorHints`。运行时从实际工具结果及已校验的附件中收集名称和允许显示的链接，按历史消息 ID 持久关联。连接器不可用时返回固定连接器标识，App 仅进入已有权限管理页。Google 的会话内首次授权引导需同时协商 Google 和来源能力，未授权服务在节点本地拒绝且不扣搜索额度。
+
+文本输入沿用 `bot/turn/send`，图片与文档沿用附件引用。单次图片模型选用通过该请求的 `modelOverride` 提交，后续文字回合沿用原模型偏好。连接器授权与 Web 工具分别由各自的现行策略检查。
 
 ---
 

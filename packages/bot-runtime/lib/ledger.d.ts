@@ -1,5 +1,6 @@
-import { type BotGrantStatus, type BotLoginRevocation, type BotPendingConfirmation, type BotPersonalCommand, type BotPersonalNodeAck, type BotPersonalSettings, type BotReasoningEffort, type BotSigned, type BotTurnTerminalStatus, type BotTurnUsage, type TrustKeyset, type TrustState } from "@dsh-mobile/protocol";
+import { type BotHistoryItem, type BotGrantStatus, type BotLoginRevocation, type BotPendingConfirmation, type BotPersonalCommand, type BotPersonalNodeAck, type BotPersonalSettings, type BotReasoningEffort, type BotSigned, type BotTurnTerminalStatus, type BotTurnUsage, type TrustKeyset, type TrustState } from "@dsh-mobile/protocol";
 import { BotGoogleStore } from "./google-store.ts";
+export declare const TURN_NOT_DISPATCHED_ERROR_CODE = "turn/not-dispatched";
 export type BotTurnIntentStatus = "intent" | "dispatched" | BotTurnTerminalStatus;
 export type BotScheduleLedgerStatus = "pending" | "active" | "paused" | "revoked" | "deleted" | "completed";
 export type BotConfirmationLedgerStatus = "pending" | "approved" | "declined" | "expired" | "cancelled" | "revoked";
@@ -194,12 +195,14 @@ export declare class BotLedger {
     /**
      * Startup crash reconciliation:
      * - Any previously `dispatched` turn becomes `unknown` (NEVER silently replayed).
-     * - Any never-dispatched `intent` turn becomes `incomplete`.
+     * - Any never-dispatched `intent` turn becomes `incomplete` with proof it never dispatched.
      */
     reconcileCrashedTurns(now?: number): {
         unknownTurnIds: string[];
         incompleteTurnIds: string[];
     };
+    recordTurnEvidence(turnId: string, messageId: string, evidence: Pick<BotHistoryItem, "sources" | "connectorHints">): void;
+    readTurnEvidence(botId: string, accountId: string, threadId: string, messageIds: readonly string[]): Map<string, Pick<BotHistoryItem, "sources" | "connectorHints">>;
     getTurnById(turnId: string): BotTurnIntentRecord | null;
     getTurnByRequestId(botId: string, accountId: string, requestId: string): BotTurnIntentRecord | null;
     getActiveTurn(botId: string, accountId: string): BotTurnIntentRecord | null;

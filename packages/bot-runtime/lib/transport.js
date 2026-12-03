@@ -2,8 +2,9 @@ import { randomBytes } from "node:crypto";
 import { createServer as createHttpServer } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
 import { WebSocket, WebSocketServer } from "ws";
-import { BOT_CAP_PERSONAL_SETTINGS, BOT_CAP_REASONING, BOT_DEFAULT_LIMITS, BOT_GOOGLE_CALLBACK_PATH, BOT_PROTOCOL_PATH, BOT_PROTOCOL_VERSION, BotError, botMainThreadId, botValueCanonicalJson, encodeBotFrame, parseBotClientFrame, toBotWireError, } from "@dsh-mobile/protocol";
+import { BOT_CAP_PERSONAL_SETTINGS, BOT_CAP_REASONING, BOT_DEFAULT_LIMITS, BOT_GOOGLE_CALLBACK_PATH, BOT_GOOGLE_SERVICES, BOT_PROTOCOL_PATH, BOT_PROTOCOL_VERSION, BotError, botMainThreadId, botValueCanonicalJson, encodeBotFrame, parseBotClientFrame, toBotWireError, } from "@dsh-mobile/protocol";
 import { nodeSha256Hex, } from "./admission.js";
+import { TURN_NOT_DISPATCHED_ERROR_CODE } from "./ledger.js";
 function rawDataToUtf8(data, maxBytes) {
     if (typeof data === "string") {
         if (Buffer.byteLength(data, "utf8") > maxBytes) {
@@ -56,6 +57,7 @@ export class BotWssServer {
     #turnsById = new Map();
     #turnsByUser = new Map();
     #turnsByReqKey = new Map();
+    #pendingTurnSends = new Map();
     #personalRpcs = new Map();
     #sweepTimer = null;
     #listening = false;
@@ -230,11 +232,22 @@ export class BotWssServer {
             this.attachConnection(ws);
         });
     }
-    sendFrame(conn, frame) {
+    sendFrame(conn, frame, withoutSources) {
         if (conn.closed || conn.ws.readyState !== WebSocket.OPEN)
             return false;
         try {
-            conn.ws.send(encodeBotFrame(frame));
+            if (frame.t === "bot/turn/terminal" &&
+                (frame.sources !== undefined || frame.connectorHints !== undefined || frame.assistantMessageId !== undefined)) {
+                const { sources, connectorHints, assistantMessageId, ...plainTerminal } = frame;
+                withoutSources = () => plainTerminal;
+            }
+            const supportsSources = conn.session?.context.turnSources === true;
+            let payload = encodeBotFrame(withoutSources && !supportsSources ? withoutSources() : frame);
+            if (withoutSources && supportsSources &&
+                Buffer.byteLength(payload, "utf8") > Math.min(this.#maxFrameBytes, BOT_DEFAULT_LIMITS.maxFrameBytes)) {
+                payload = encodeBotFrame(withoutSources());
+            }
+            conn.ws.send(payload);
             return true;
         }
         catch {
@@ -575,12 +588,25 @@ export class BotWssServer {
                 case "bot/turn/subscribe":
                     value = this.rpcTurnSubscribe(conn, session, frame.args);
                     break;
-                case "bot/history":
+                case "bot/turn/status":
+                    value = this.rpcTurnStatus(session, frame.args);
+                    break;
+                case "bot/history": {
                     if (frame.args.threadId && frame.args.threadId !== session.scope.threadId) {
                         throw new BotError("permission/denied", "cannot access another thread");
                     }
-                    value = await this.#engine.listHistory(session.scope, frame.args.cursor, frame.args.limit);
-                    break;
+                    if (frame.args.order === "recent" && !session.context.recentHistory) {
+                        throw new BotError("capability/unavailable", "recent history was not negotiated");
+                    }
+                    const page = await this.#engine.listHistory(session.scope, frame.args.cursor, frame.args.limit, frame.args.order);
+                    const response = { t: "res", id: frame.id, ok: true, value: page };
+                    const hasSources = page.items.some(item => item.sources !== undefined || item.connectorHints !== undefined);
+                    this.sendFrame(conn, response, hasSources ? () => ({
+                        ...response,
+                        value: { ...page, items: page.items.map(({ sources, connectorHints, ...item }) => item) },
+                    }) : undefined);
+                    return;
+                }
                 case "bot/confirm/respond":
                     await this.#engine.respondConfirmation({
                         scope: session.scope,
@@ -627,9 +653,17 @@ export class BotWssServer {
                     await this.#engine.deleteSchedule(session.scope, frame.args.scheduleId);
                     value = { scheduleId: frame.args.scheduleId, deleted: true };
                     break;
-                case "bot/attachment/begin":
+                case "bot/attachment/begin": {
+                    const bot = this.#admission.getBotConfig(session.botId);
+                    if (!bot)
+                        throw new BotError("capability/unavailable", "此 Bot 的附件处理暂不可用");
+                    const supported = this.#admission.describeChatFeatures(bot, session.scope).attachmentMimeTypes;
+                    if (!supported.some(mime => mime === frame.args.mimeType)) {
+                        throw new BotError("attachment/mime-not-allowed", "此 Bot 无法处理该附件类型");
+                    }
                     value = await this.#sandbox.beginAttachmentUpload({ botId: session.botId, accountId: session.accountId }, frame.args, this.#now());
                     break;
+                }
                 case "bot/attachment/chunk":
                     value = await this.#sandbox.appendAttachmentChunk({ botId: session.botId, accountId: session.accountId }, frame.args, this.#now());
                     break;
@@ -737,13 +771,16 @@ export class BotWssServer {
                 throw new BotError(check.code, `runtime access revoked: ${check.revokeReason}`);
             }
             if (requireSearch && check.policy.bots.find(bot => bot.botId === session.botId)?.capabilityPacks?.includes("search") === false) {
-                throw new BotError("capability/unavailable", "GitHub connection search is unavailable for this Bot");
+                throw new BotError("capability/unavailable", "Search is unavailable for this Bot");
             }
         };
         assertAccess();
         const searchGitHubConnections = this.#options.searchGitHubConnections;
         const google = this.#options.google;
-        const googleServices = session.scope.capabilityPacks.includes("search") ? google?.availableServices(session) : undefined;
+        const showGoogleHints = session.context.googleConnection === true && session.context.turnSources === true;
+        const googleServices = session.scope.capabilityPacks.includes("search")
+            ? (showGoogleHints ? BOT_GOOGLE_SERVICES : google?.availableServices(session))
+            : undefined;
         const iterable = this.#engine.sendTurnStream({
             scope: session.scope,
             turnId,
@@ -755,7 +792,21 @@ export class BotWssServer {
             assertAccess,
             ...(google && googleServices?.length ? { google: {
                     services: googleServices,
-                    execute: (request, signal) => google.execute(session, request, signal),
+                    ...(showGoogleHints ? { isAvailable: (service) => {
+                            assertAccess(true);
+                            return google.availableServices(session).includes(service);
+                        } } : {}),
+                    execute: async (request, signal) => {
+                        assertAccess(true);
+                        signal.throwIfAborted();
+                        if (!google.availableServices(session).includes(request.service)) {
+                            throw new BotError("capability/unavailable", "Google access is unavailable for this Bot");
+                        }
+                        const result = await google.execute(session, request, signal);
+                        signal.throwIfAborted();
+                        assertAccess(true);
+                        return result;
+                    },
                 } } : {}),
             ...(searchGitHubConnections && session.scope.capabilityPacks.includes("search") ? {
                 searchGitHubConnections: async (query, signal) => {
@@ -768,9 +819,20 @@ export class BotWssServer {
             } : {}),
         });
         const iterator = iterable[Symbol.asyncIterator]();
-        // Advance to the first event synchronously before replying so pre-flight errors
-        // (quota, model whitelist, requestId conflict, unknown, busy) surface directly on RPC res.
-        const firstStep = await iterator.next();
+        // Wait for the first event before replying so preflight errors surface directly on the RPC response.
+        // Status queries can see the pending send before preflight writes an intent or registers a live buffer.
+        this.#pendingTurnSends.set(rk, (this.#pendingTurnSends.get(rk) ?? 0) + 1);
+        let firstStep;
+        try {
+            firstStep = await iterator.next();
+        }
+        finally {
+            const remaining = this.#pendingTurnSends.get(rk) - 1;
+            if (remaining > 0)
+                this.#pendingTurnSends.set(rk, remaining);
+            else
+                this.#pendingTurnSends.delete(rk);
+        }
         if (firstStep.done) {
             throw new BotError("turn/failed", "turn stream ended without events");
         }
@@ -895,6 +957,9 @@ export class BotWssServer {
                     seq,
                     status: event.status,
                     ...(event.text !== undefined ? { text: event.text } : {}),
+                    ...(event.assistantMessageId !== undefined ? { assistantMessageId: event.assistantMessageId } : {}),
+                    ...(event.sources !== undefined ? { sources: event.sources } : {}),
+                    ...(event.connectorHints !== undefined ? { connectorHints: event.connectorHints } : {}),
                     ...(event.usage !== undefined ? { usage: event.usage } : {}),
                     ...(event.deliverables !== undefined ? { deliverables: event.deliverables } : {}),
                     ...(event.error !== undefined ? { error: event.error } : {}),
@@ -987,6 +1052,34 @@ export class BotWssServer {
             buf.done = true;
             buf.status = "done";
         }
+    }
+    rpcTurnStatus(session, args) {
+        if (!session.context.turnStatus) {
+            throw new BotError("capability/unavailable", "turn status was not negotiated");
+        }
+        const { requestId, threadId } = args;
+        if (threadId !== session.scope.threadId) {
+            throw new BotError("permission/denied", "cannot access another thread");
+        }
+        const record = this.#ledger.getTurnByRequestId(session.botId, session.accountId, requestId);
+        if (record) {
+            if (record.threadId !== threadId)
+                return { requestId, status: "unknown" };
+            const { turnId, status, errorCode } = record;
+            if (status === "intent" || status === "dispatched")
+                return { requestId, turnId, status: "running" };
+            if (status === "incomplete" && errorCode === TURN_NOT_DISPATCHED_ERROR_CODE) {
+                return { requestId, turnId, status: "not_dispatched" };
+            }
+            return { requestId, turnId, status };
+        }
+        const key = this.reqKey(session.botId, session.accountId, requestId);
+        const liveTurnId = this.#turnsByReqKey.get(key);
+        const liveTurn = liveTurnId ? this.#turnsById.get(liveTurnId) : undefined;
+        if (liveTurn?.threadId === threadId && !liveTurn.done) {
+            return { requestId, turnId: liveTurn.turnId, status: "running" };
+        }
+        return { requestId, status: this.#pendingTurnSends.has(key) ? "running" : "unknown" };
     }
     async rpcTurnCancel(session, args) {
         const buf = this.#turnsById.get(args.turnId);

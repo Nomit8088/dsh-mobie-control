@@ -1,5 +1,5 @@
 import { createPrivateKey, type KeyObject } from "node:crypto";
-import { type BotAcceptedFrame, type BotAccessRevokedReason, type BotActiveTurnSnapshot, type BotAuthEpoch, type BotBinding, type BotChallengeFrame, type BotContextV1, type BotDefinitionPolicyEntry, type BotErrorCode, type BotHandshakeRejectCode, type BotHelloFrame, type TrustKeyset, type BotLease, type BotNodePolicySnapshot, type BotOfferFrame, type BotPurpose, type BotRejectedFrame, type BotSha256Hex, type BotSigned, type BotSubjectEpochEntry, type BotUnsigned, type BotVerify, type PlatformTime } from "@dsh-mobile/protocol";
+import { type BotAcceptedFrame, type BotAccessRevokedReason, type BotActiveTurnSnapshot, type BotAuthEpoch, type BotBinding, type BotChallengeFrame, type BotChatFeatures, type BotContextV1, type BotDefinitionPolicyEntry, type BotErrorCode, type BotHandshakeRejectCode, type BotHelloFrame, type TrustKeyset, type BotLease, type BotNodePolicySnapshot, type BotOfferFrame, type BotPurpose, type BotRejectedFrame, type BotSha256Hex, type BotSigned, type BotSubjectEpochEntry, type BotUnsigned, type BotVerify, type PlatformTime } from "@dsh-mobile/protocol";
 import { type BotRuntimeConfig, type EffectiveBotDefinition } from "./config.ts";
 import type { BotLedger } from "./ledger.ts";
 import type { BotActorScope } from "./types.ts";
@@ -72,6 +72,11 @@ export interface BotAdmissionControllerOptions {
     readonly getKeyset?: () => TrustKeyset | null;
     readonly getSignedPolicy?: () => BotSigned<"bot-policy"> | null;
     readonly getActiveTurnSnapshot?: (botId: string, accountId: string) => BotActiveTurnSnapshot | null;
+    readonly getPublicWebReadiness?: (bot: EffectiveBotDefinition) => {
+        search: boolean;
+        read: boolean;
+    };
+    readonly allowedAttachmentMimeTypes?: readonly string[];
 }
 /**
  * Authoritative `/bot/v1` admission & runtime fence controller.
@@ -176,6 +181,7 @@ export declare class BotAdmissionController {
         readonly currentEpoch?: BotAuthEpoch;
     };
     buildActorScope(lease: BotLease, localBot: EffectiveBotDefinition, botPolicy: BotDefinitionPolicyEntry): BotActorScope;
+    describeChatFeatures(bot: EffectiveBotDefinition, scope: BotActorScope): BotChatFeatures;
     getActiveTurnSnapshot(botId: string, accountId: string): BotActiveTurnSnapshot | null;
     createHandshakeSession(googleConnectionEnabled?: boolean): BotNodeHandshakeSession;
 }

@@ -3,7 +3,9 @@ import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync } fr
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { b64urlEncode, isPlatformBase64url } from "../../packages/mobile-protocol/lib/index.js";
-import { createBotRuntimeServer, loadBotRuntimeConfig } from "../../packages/bot-runtime/lib/index.js";
+import {
+  createBotRuntimeServer, createDeepSeekSearchBackend, createPublicUrlReader, loadBotRuntimeConfig,
+} from "../../packages/bot-runtime/lib/index.js";
 
 function loadOrCreateNodeKeyPair(keyPath, autoInit) {
   let privateKey;
@@ -64,10 +66,24 @@ async function main() {
     ...(process.env.BOT_LISTEN_PORT ? { listenPort: Number(process.env.BOT_LISTEN_PORT) } : {}),
   };
 
+  const searchKeyFile = process.env.BOT_DEEPSEEK_SEARCH_API_KEY_FILE;
+  const searchKey = searchKeyFile ? readFileSync(searchKeyFile, "utf8") : process.env.DEEPSEEK_API_KEY;
+  const defaultSearch = {
+    ...(searchKey ? { backend: createDeepSeekSearchBackend({
+      apiKey: searchKey,
+      ...(process.env.BOT_DEEPSEEK_SEARCH_BASE_URL ? { baseUrl: process.env.BOT_DEEPSEEK_SEARCH_BASE_URL } : {}),
+    }) } : {}),
+    fetchReader: createPublicUrlReader({
+      allowedDomains: config.browser?.allowedDomains,
+      blockedDomains: config.browser?.blockedDomains,
+      excludedOrigins: [config.platformOrigin, config.publicEndpoint].filter(Boolean),
+    }),
+  };
   const nodeKeyPair = loadOrCreateNodeKeyPair(keyPath, autoInit);
   const runtime = createBotRuntimeServer({
     config,
     nodeKeyPair,
+    defaultSearch,
     google: readGoogleOptions(),
     platformSync: {
       enabled: true,

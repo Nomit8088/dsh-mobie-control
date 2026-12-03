@@ -1,15 +1,18 @@
 import type {
   BotAttachmentRef,
   BotConnectionSearchResponse,
+  BotConnectorHint,
   BotConfirmClosedReason,
   BotConfirmDecision,
   BotDeliverableSummary,
   BotGoogleService,
+  BotHistoryArgs,
   BotHistoryPage,
   BotPendingConfirmation,
   BotSchedule,
   BotScheduleCreateArgs,
   BotScheduleUpdateArgs,
+  BotTurnSource,
   BotTurnTerminalStatus,
   BotTurnUsage,
   BotWireError,
@@ -69,6 +72,9 @@ export type BotStreamEvent =
       readonly threadId: string;
       readonly status: BotTurnTerminalStatus;
       readonly text?: string;
+      readonly assistantMessageId?: string;
+      readonly sources?: readonly BotTurnSource[];
+      readonly connectorHints?: readonly BotConnectorHint[];
       readonly usage?: BotTurnUsage;
       readonly deliverables?: readonly BotDeliverableSummary[];
       readonly error?: BotWireError;
@@ -85,13 +91,14 @@ export interface BotSendTurnInput {
   readonly attachments?: readonly BotAttachmentRef[];
   readonly modelOverride?: string;
   readonly signal: AbortSignal;
-  /** Optional synchronous runtime fence checked before start, per chunk, and before tool resume. */
-  readonly assertAccess?: () => void;
+  /** Optional synchronous runtime fence. Search tools also check current search authorization. */
+  readonly assertAccess?: (requireSearch?: boolean) => void;
   /** Bound by the authenticated interactive transport for the originating user. */
   readonly searchGitHubConnections?: BotTurnGitHubSearch;
   /** Google grants come from the originating account's authenticated Bot session. */
   readonly google?: {
     readonly services: readonly BotGoogleService[];
+    readonly isAvailable?: (service: BotGoogleService) => boolean;
     readonly execute: (request: BotGoogleToolRequest, signal: AbortSignal) => Promise<readonly {
       readonly id?: string;
       readonly title: string;
@@ -118,7 +125,7 @@ export interface BotEngine {
   cancelTurn(scope: BotActorScope, turnId: string, reason?: string): Promise<void>;
   respondConfirmation(input: BotRespondConfirmationInput): Promise<void>;
 
-  listHistory(scope: BotActorScope, cursor?: string, limit?: number): Promise<BotHistoryPage>;
+  listHistory(scope: BotActorScope, cursor?: string, limit?: number, order?: BotHistoryArgs["order"]): Promise<BotHistoryPage>;
 
   listSchedules(scope: BotActorScope): Promise<readonly BotSchedule[]>;
   createSchedule(scope: BotActorScope, spec: BotScheduleInput): Promise<BotSchedule>;

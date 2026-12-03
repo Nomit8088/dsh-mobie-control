@@ -1,6 +1,6 @@
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, sign as cryptoSign, verify as cryptoVerify, } from "node:crypto";
-import { BOT_CAP_BROWSER, BOT_CAP_PERSONAL_SETTINGS, BOT_CAP_GOOGLE_CONNECTION, BOT_CAP_REASONING, BOT_CAP_SCHEDULES, BOT_CAP_SEARCH, BOT_DEFAULT_LIMITS, BOT_PROTOCOL_PATH, BOT_PROTOCOL_VERSION, BotError, PLATFORM_CHALLENGE_LIFETIME_MS, b64urlDecode, b64urlEncode, botAuthEpochsEqual, botMainThreadId, botSigningBytes, checkPlatformTime, computeBotBindingId, computeBotOfferDigest, parseBotHandshakeFrame, verifyBotAppProof, verifyBotNodeProof, verifyBotSigned, } from "@dsh-mobile/protocol";
-import { getEffectiveBotDefinition, resolveBotQuotas, } from "./config.js";
+import { BOT_CAP_BROWSER, BOT_CAP_CHAT_FEATURES, BOT_CAP_PERSONAL_SETTINGS, BOT_CAP_GOOGLE_CONNECTION, BOT_CAP_REASONING, BOT_CAP_RECENT_HISTORY, BOT_CAP_SCHEDULES, BOT_CAP_SEARCH, BOT_CAP_TURN_SOURCES, BOT_CAP_TURN_STATUS, BOT_CHAT_ATTACHMENT_MIME_TYPES, BOT_DEFAULT_LIMITS, BOT_PROTOCOL_PATH, BOT_PROTOCOL_VERSION, BotError, PLATFORM_CHALLENGE_LIFETIME_MS, b64urlDecode, b64urlEncode, botAuthEpochsEqual, botMainThreadId, botSigningBytes, checkPlatformTime, computeBotBindingId, computeBotOfferDigest, isBotChatImageMimeType, parseBotHandshakeFrame, verifyBotAppProof, verifyBotNodeProof, verifyBotSigned, } from "@dsh-mobile/protocol";
+import { botModelSupportsImages, getEffectiveBotDefinition, resolveBotDefaultModel, resolveBotQuotas, } from "./config.js";
 // ---------------------------------------------------------------------------
 // Node.js Ed25519 / SHA-256 adapters for @dsh-mobile/protocol callbacks
 // ---------------------------------------------------------------------------
@@ -61,6 +61,8 @@ export class BotAdmissionController {
     #getKeysetOverride;
     #getSignedPolicyOverride;
     #getActiveTurnSnapshot;
+    #getPublicWebReadiness;
+    #allowedAttachmentMimeTypes;
     // Signature verification memoization for hot-path runtime chunk checks.
     // Expiry, clock trust, and every policy field are ALWAYS checked live.
     #verifiedPolicyCache = null;
@@ -73,6 +75,8 @@ export class BotAdmissionController {
         this.#getKeysetOverride = options.getKeyset;
         this.#getSignedPolicyOverride = options.getSignedPolicy;
         this.#getActiveTurnSnapshot = options.getActiveTurnSnapshot;
+        this.#getPublicWebReadiness = options.getPublicWebReadiness;
+        this.#allowedAttachmentMimeTypes = options.allowedAttachmentMimeTypes;
     }
     get nodeId() {
         return this.#config.nodeId;
@@ -456,6 +460,19 @@ export class BotAdmissionController {
             quotas: resolveBotQuotas(this.#config, localBot),
         };
     }
+    describeChatFeatures(bot, scope) {
+        const allowsSearch = scope.capabilityPacks.includes("search");
+        const web = allowsSearch ? this.#getPublicWebReadiness?.(bot) : undefined;
+        const imageModels = scope.allowedModels.filter(model => botModelSupportsImages(bot, model));
+        return {
+            webSearch: allowsSearch ? (web?.search ? "available" : "unconfigured") : "disabled",
+            webRead: allowsSearch ? (web?.read ? "available" : "unconfigured") : "disabled",
+            defaultModel: resolveBotDefaultModel(bot, scope.allowedModels),
+            imageModels,
+            attachmentMimeTypes: BOT_CHAT_ATTACHMENT_MIME_TYPES.filter(mime => (imageModels.length > 0 || !isBotChatImageMimeType(mime)) &&
+                (this.#allowedAttachmentMimeTypes?.includes(mime) ?? true)),
+        };
+    }
     getActiveTurnSnapshot(botId, accountId) {
         return this.#getActiveTurnSnapshot ? this.#getActiveTurnSnapshot(botId, accountId) : null;
     }
@@ -725,6 +742,12 @@ export class BotNodeHandshakeSession {
             threadId: scope.threadId,
             negotiatedCaps,
             ...(negotiatedCaps.includes(BOT_CAP_GOOGLE_CONNECTION) ? { googleConnection: true } : {}),
+            ...(negotiatedCaps.includes(BOT_CAP_TURN_STATUS) ? { turnStatus: true } : {}),
+            ...(negotiatedCaps.includes(BOT_CAP_RECENT_HISTORY) ? { recentHistory: true } : {}),
+            ...(negotiatedCaps.includes(BOT_CAP_TURN_SOURCES) ? { turnSources: true } : {}),
+            ...(negotiatedCaps.includes(BOT_CAP_CHAT_FEATURES)
+                ? { chatFeatures: this.#controller.describeChatFeatures(admission.localBot, scope) }
+                : {}),
             limits: {
                 maxFrameBytes: BOT_DEFAULT_LIMITS.maxFrameBytes,
                 maxAttachmentBytes: BOT_DEFAULT_LIMITS.maxAttachmentBytes,

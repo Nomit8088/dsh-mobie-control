@@ -17,20 +17,28 @@ import { bytesToHex } from "@noble/hashes/utils.js";
 import {
   BOT_ALLOWED_ATTACHMENT_MIME_TYPES,
   BOT_DEFAULT_LIMITS,
+  BOT_CAP_CHAT_FEATURES,
   BOT_CAP_GOOGLE_CONNECTION,
   BOT_CAP_PERSONAL_SETTINGS,
   BOT_CAP_REASONING,
+  BOT_CAP_RECENT_HISTORY,
+  BOT_CAP_TURN_STATUS,
   BOT_REASONING_EFFORTS,
   BotError,
   parseBotGoogleConnectionResponse,
   parseBotPersonalMutation,
   parseBotPersonalSettings,
+  parseBotTurnStatusResponse,
   base64Decode,
   b64urlEncode,
+  isBotChatImageMimeType,
+  isBotTurnSources,
+  isBotConnectorHints,
   type AppBotDirectoryItem,
   type BotAccessRevokedReason,
   type BotAttachmentRef,
   type BotConfirmDecision,
+  type BotConnectorHint,
   type BotReasoningEffort,
   type BotContextV1,
   type BotDeliverableChunk,
@@ -49,6 +57,8 @@ import {
   type BotScheduleCreateArgs,
   type BotScheduleUpdateArgs,
   type BotSha256Hex,
+  type BotTurnStatusResponse,
+  type BotTurnSource,
   type BotVerify,
 } from "@dsh-mobile/protocol";
 import type {
@@ -100,6 +110,8 @@ export interface BotChatMessage {
   readonly createdAt: number;
   readonly truncated?: true;
   readonly deliverables?: readonly BotDeliverableSummary[];
+  readonly sources?: readonly BotTurnSource[];
+  readonly connectorHints?: readonly BotConnectorHint[];
 }
 
 export interface BotStreamingTurn {
@@ -116,10 +128,16 @@ export interface BotStreamingTurn {
 
 export interface BotInFlightTurnRequest {
   readonly requestId: string;
-  readonly text: string;
+  readonly createdAt: number;
+  readonly text?: string;
+  readonly attachments?: readonly BotAttachmentRef[];
   readonly outcome: "sending" | "dispatched" | "unknown";
   readonly turnId?: string;
-  readonly message?: string;
+}
+
+export interface BotTurnRecovery {
+  readonly request: BotInFlightTurnRequest;
+  readonly status: BotTurnStatusResponse["status"] | "checking" | "legacy" | "unavailable";
 }
 
 export interface BotConfirmationEntry {
@@ -156,6 +174,7 @@ export interface ActiveBotSessionSnapshot {
   /** Most recent successful live terminal observed in this active session. */
   readonly completedTurnId: string | null;
   readonly inFlightRequest: BotInFlightTurnRequest | null;
+  readonly turnRecovery: BotTurnRecovery | null;
   readonly pendingConfirmations: readonly BotConfirmationEntry[];
   readonly selectedModel: string | null;
   readonly modelCatalog: readonly string[];
@@ -266,6 +285,18 @@ export interface BotStoreOptions {
   readonly onConfirmClosed?: (event: { nodeId: string; botId: string; confirmId: string }) => void;
 }
 
+function historyOrder(ctx: BotContextV1): { order: "recent" } | undefined {
+  return ctx.recentHistory === true && ctx.negotiatedCaps.includes(BOT_CAP_RECENT_HISTORY) ? { order: "recent" } : undefined;
+}
+
+function hasTurnStatus(ctx: BotContextV1): boolean {
+  return ctx.turnStatus === true && ctx.negotiatedCaps.includes(BOT_CAP_TURN_STATUS);
+}
+
+function unknownSendResult() {
+  return { ok: false, code: "turn/result-unknown", message: "发送状态待确认，请检查原消息状态" } as const;
+}
+
 function defaultSha256Hex(bytes: Uint8Array): string {
   return bytesToHex(sha256(bytes));
 }
@@ -287,7 +318,7 @@ function sameSession(a: PlatformSessionRecord | null, b: PlatformSessionRecord |
 function mergeHistoryItems(
   existing: readonly BotChatMessage[],
   incoming: readonly BotHistoryItem[],
-  mode: "replace" | "prepend",
+  mode: "replace" | "prepend" | "append",
 ): BotChatMessage[] {
   const mapped: BotChatMessage[] = [];
   for (const item of incoming) {
@@ -297,19 +328,42 @@ function mergeHistoryItems(
       role: item.role,
       text: item.text,
       createdAt: item.createdAt,
+      ...(isBotTurnSources(item.sources) ? { sources: item.sources } : {}),
+      ...(isBotConnectorHints(item.connectorHints) ? { connectorHints: item.connectorHints } : {}),
     });
   }
   if (mode === "replace") {
-    // Preserve deliverables attached to known messageIds in memory.
-    const deliverablesById = new Map(existing.filter(m => m.deliverables?.length).map(m => [m.messageId, m.deliverables!] as const));
-    return mapped.map(m => {
-      const deliv = deliverablesById.get(m.messageId);
-      return deliv ? { ...m, deliverables: deliv } : m;
+    const previous = new Map(existing.map(message => [message.messageId, message] as const));
+    return mapped.map(message => {
+      const old = previous.get(message.messageId);
+      return old ? { ...old, ...message } : message;
     });
   }
   const seen = new Set(existing.map(m => m.messageId));
-  const older = mapped.filter(m => !seen.has(m.messageId));
-  return [...older, ...existing];
+  const additions = mapped.filter(m => !seen.has(m.messageId));
+  if (mode === "prepend") return [...additions, ...existing];
+  return [...existing, ...additions].sort((left, right) => left.createdAt - right.createdAt);
+}
+
+function applyLatestHistory(
+  active: ActiveBotSessionSnapshot,
+  page: BotHistoryPage,
+  recent: boolean,
+): Pick<ActiveBotSessionSnapshot, "messages" | "historyCursor" | "hasMoreHistory" | "historyLoaded"> {
+  const messages = mergeHistoryItems(active.messages, page.items, "replace");
+  if (recent && messages.length && active.historyLoaded) {
+    const newIds = new Set(messages.map(message => message.messageId));
+    const firstOverlap = active.messages.findIndex(message => newIds.has(message.messageId));
+    if (firstOverlap > 0) {
+      return {
+        messages: [...active.messages.slice(0, firstOverlap), ...messages],
+        historyCursor: active.historyCursor,
+        hasMoreHistory: active.hasMoreHistory,
+        historyLoaded: true,
+      };
+    }
+  }
+  return { messages, historyCursor: page.nextCursor, hasMoreHistory: page.hasMore, historyLoaded: true };
 }
 
 function toHistoryItemsForCache(messages: readonly BotChatMessage[]): BotHistoryItem[] {
@@ -448,6 +502,8 @@ export class BotStore {
             ...a,
             connectionState: registration ? "offline" : "revoked",
             offlineReadOnly: registration !== null,
+            inFlightRequest: null,
+            turnRecovery: null,
             lastError: registration ? "手机登记已更新，请重新连接" : "手机登记已失效",
           }));
         }
@@ -564,7 +620,10 @@ export class BotStore {
           ...active,
           connectionState: "revoked",
           offlineReadOnly: false,
+          messages: [],
           streaming: null,
+          inFlightRequest: null,
+          turnRecovery: null,
           pendingConfirmations: [],
           revokedReason: "grant_revoked",
           lastError: "该 Bot 的授权已撤销或变更，本地缓存已清理",
@@ -868,6 +927,7 @@ export class BotStore {
       streaming: null,
       completedTurnId: null,
       inFlightRequest: null,
+      turnRecovery: null,
       pendingConfirmations: [],
       selectedModel: null,
       modelEfforts: {},
@@ -925,6 +985,9 @@ export class BotStore {
     this.updateActive(a => ({
       ...a,
       connectionState: isReconnect ? "reconnecting" : "connecting",
+      inFlightRequest: a.inFlightRequest ? { ...a.inFlightRequest, outcome: "unknown" } : null,
+      turnRecovery: a.turnRecovery?.status === "checking" ? null : a.turnRecovery,
+      loadingHistory: false,
       lastError: null,
       revokedReason: null,
     }));
@@ -964,6 +1027,9 @@ export class BotStore {
           connectionState: "revoked",
           offlineReadOnly: false,
           messages: [],
+          streaming: null,
+          inFlightRequest: null,
+          turnRecovery: null,
           pendingConfirmations: [],
           revokedReason: "grant_revoked",
           lastError: connectRes.code === "device/not-approved" ? "手机登记已失效" : "该 Bot 授权已被撤销",
@@ -1022,6 +1088,15 @@ export class BotStore {
         revokedReason: null,
       }));
 
+      const scope = this.activeCacheScope();
+      const pending = scope ? this.options.cache.getPendingTurn(scope) : null;
+      if (pending) {
+        this.updateActive(a => a.inFlightRequest ? a : {
+          ...a,
+          inFlightRequest: { ...pending, outcome: "unknown" },
+        });
+      }
+
       // 4. Hydrate history & subscribe to active turn (with `afterSeq` on reconnect!).
       await this.hydrateAfterConnect(conn, dirEntry, isStillTarget);
     } catch (error) {
@@ -1034,6 +1109,9 @@ export class BotStore {
           connectionState: "revoked",
           offlineReadOnly: false,
           messages: [],
+          streaming: null,
+          inFlightRequest: null,
+          turnRecovery: null,
           pendingConfirmations: [],
           revokedReason: "grant_revoked",
           lastError: "该 Bot 授权已被撤销",
@@ -1060,17 +1138,11 @@ export class BotStore {
 
     // Fetch latest persisted history
     try {
-      const historyRaw = (await conn.rpc("bot/history", { threadId: ctx.threadId, limit: 40 })) as BotHistoryPage;
+      const historyRaw = (await conn.rpc("bot/history", { threadId: ctx.threadId, limit: 40, ...historyOrder(ctx) })) as BotHistoryPage;
       if (!isStillTarget() || this.connection !== conn) return;
-      const merged = mergeHistoryItems(this.snapshot.active?.messages ?? [], historyRaw.items, "replace");
-      this.updateActive(a => ({
-        ...a,
-        messages: merged,
-        historyLoaded: true,
-        historyCursor: historyRaw.nextCursor,
-        hasMoreHistory: historyRaw.hasMore,
-      }));
-      this.persistActiveHistory(merged, historyRaw.hasMore, dirEntry);
+      this.updateActive(a => ({ ...a, ...applyLatestHistory(a, historyRaw, Boolean(historyOrder(ctx))) }));
+      const active = this.snapshot.active;
+      if (active) this.persistActiveHistory(active.messages, active.hasMoreHistory, dirEntry);
     } catch {
       /* History failure will still allow subscribe/retry. */
     }
@@ -1078,62 +1150,72 @@ export class BotStore {
     if (!isStillTarget() || this.connection !== conn) return;
 
     // Resume in-progress turn or catch up missed events after reconnect (`afterSeq`).
-    const turnIdToSub = ctx.activeTurn?.turnId ?? prevTracked?.turnId;
-    if (turnIdToSub) {
-      const afterSeq = prevTracked && prevTracked.turnId === turnIdToSub ? prevTracked.lastSeq : 0;
-      const replay: BotTurnReplay = { turnId: turnIdToSub, throughSeq: null, pendingCompletion: null };
-      this.turnReplay = replay;
-      try {
-        const sub = (await conn.rpc("bot/turn/subscribe", {
-          threadId: ctx.threadId,
-          turnId: turnIdToSub,
-          afterSeq,
-        })) as {
-          active?: boolean;
-          gap?: boolean;
-          lastSeq?: number;
-          activeTurn?: BotContextV1["activeTurn"];
-          pendingConfirmations?: readonly BotPendingConfirmation[];
-        };
-        if (!isStillTarget() || this.turnReplay !== replay) return;
-        // The response's lastSeq covers the buffered frames sent through the push channel.
-        replay.throughSeq = sub.lastSeq ?? Number.POSITIVE_INFINITY;
-        const pending = replay.pendingCompletion;
-        replay.pendingCompletion = null;
-        if (pending && pending.seq > replay.throughSeq) {
-          this.updateActive(a => a.completedTurnId === pending.previousCompletedTurnId
-            ? { ...a, completedTurnId: replay.turnId }
-            : a);
-        }
-        if (!isStillTarget() || this.connection !== conn) return;
-        if (sub.pendingConfirmations) {
-          this.updateActive(a => ({
-            ...a,
-            pendingConfirmations: sub.pendingConfirmations!.map(c => ({ confirmation: c, submitting: false })),
-          }));
-        }
-        if (sub.gap || !sub.active) {
-          // Reload history snapshot to ensure zero missing turns if buffer wrapped or turn completed while offline.
-          const refreshed = (await conn.rpc("bot/history", { threadId: ctx.threadId, limit: 40 })) as BotHistoryPage;
-          if (!isStillTarget() || this.connection !== conn) return;
-          const merged = mergeHistoryItems(this.snapshot.active?.messages ?? [], refreshed.items, "replace");
-          this.updateActive(a => ({
-            ...a,
-            messages: merged,
-            historyCursor: refreshed.nextCursor,
-            hasMoreHistory: refreshed.hasMore,
-            ...(sub.active ? {} : { streaming: null }),
-          }));
-          this.persistActiveHistory(merged, refreshed.hasMore, dirEntry);
-        }
-      } catch {
-        /* Subscribe failure is non-fatal; history is already synced. */
-      }
-    }
-
+    const turnIdToSub = ctx.activeTurn?.turnId ?? prevTracked?.turnId ?? this.snapshot.active?.inFlightRequest?.turnId;
+    if (turnIdToSub) await this.resumeTurn(conn, turnIdToSub, dirEntry, isStillTarget);
     if (!isStillTarget() || this.connection !== conn) return;
+    const pending = this.snapshot.active?.inFlightRequest;
+    if (pending?.outcome === "unknown" && hasTurnStatus(conn.context)) {
+      void this.checkTurnStatus(conn, pending);
+    }
     // Load schedules best-effort
     void this.refreshSchedules();
+  }
+
+  private async resumeTurn(
+    conn: BotConnectionHandle,
+    turnIdToSub: string,
+    dirEntry: AppBotDirectoryItem | undefined,
+    isStillTarget: () => boolean,
+  ): Promise<void> {
+    const ctx = conn.context;
+    const prevTracked = this.lastTrackedTurn;
+    const afterSeq = prevTracked && prevTracked.turnId === turnIdToSub ? prevTracked.lastSeq : 0;
+    const replay: BotTurnReplay = { turnId: turnIdToSub, throughSeq: null, pendingCompletion: null };
+    this.turnReplay = replay;
+    try {
+      const sub = (await conn.rpc("bot/turn/subscribe", {
+        threadId: ctx.threadId,
+        turnId: turnIdToSub,
+        afterSeq,
+      })) as {
+        active?: boolean;
+        gap?: boolean;
+        lastSeq?: number;
+        activeTurn?: BotContextV1["activeTurn"];
+        pendingConfirmations?: readonly BotPendingConfirmation[];
+      };
+      if (!isStillTarget() || this.turnReplay !== replay) return;
+      // The response's lastSeq covers the buffered frames sent through the push channel.
+      replay.throughSeq = sub.lastSeq ?? Number.POSITIVE_INFINITY;
+      const pending = replay.pendingCompletion;
+      replay.pendingCompletion = null;
+      if (pending && pending.seq > replay.throughSeq) {
+        this.updateActive(a => a.completedTurnId === pending.previousCompletedTurnId
+          ? { ...a, completedTurnId: replay.turnId }
+          : a);
+      }
+      if (!isStillTarget() || this.connection !== conn) return;
+      if (sub.pendingConfirmations) {
+        this.updateActive(a => ({
+          ...a,
+          pendingConfirmations: sub.pendingConfirmations!.map(c => ({ confirmation: c, submitting: false })),
+        }));
+      }
+      if (sub.gap || !sub.active) {
+        // Reload history snapshot to ensure zero missing turns if buffer wrapped or turn completed while offline.
+        const refreshed = (await conn.rpc("bot/history", { threadId: ctx.threadId, limit: 40, ...historyOrder(ctx) })) as BotHistoryPage;
+        if (!isStillTarget() || this.connection !== conn) return;
+        this.updateActive(a => ({
+          ...a,
+          ...applyLatestHistory(a, refreshed, Boolean(historyOrder(ctx))),
+          ...(sub.active ? {} : { streaming: null }),
+        }));
+        const active = this.snapshot.active;
+        if (active) this.persistActiveHistory(active.messages, active.hasMoreHistory, dirEntry);
+      }
+    } catch {
+      /* Subscribe failure is non-fatal; history is already synced. */
+    }
   }
 
   private fallbackToOffline(message: string, securityReject: boolean): void {
@@ -1169,7 +1251,6 @@ export class BotStore {
         ? {
             ...active.inFlightRequest,
             outcome: "unknown",
-            message: "连接中断，上一轮发送结果未知；重连后请先核对历史，不会自动重发",
           }
         : active.inFlightRequest;
 
@@ -1178,6 +1259,7 @@ export class BotStore {
       connectionState: "offline",
       offlineReadOnly: a.messages.length > 0,
       inFlightRequest: nextInFlight,
+      turnRecovery: nextInFlight && a.turnRecovery?.status === "checking" ? null : a.turnRecovery,
       lastError: info.error?.message ?? "与 Bot 节点的连接已断开",
     }));
   }
@@ -1198,6 +1280,7 @@ export class BotStore {
             messages: [],
             streaming: null,
             inFlightRequest: null,
+            turnRecovery: null,
             pendingConfirmations: [],
             deliverables: [],
             revokedReason: reason,
@@ -1238,10 +1321,12 @@ export class BotStore {
               reasoning: sameTurn ? a.streaming!.reasoning : "",
               tools: sameTurn ? a.streaming!.tools : [],
             },
-            inFlightRequest:
-              a.inFlightRequest && a.inFlightRequest.requestId === frame.requestId
-                ? { ...a.inFlightRequest, outcome: "dispatched", turnId: frame.turnId }
-                : a.inFlightRequest,
+            turnRecovery: a.inFlightRequest?.requestId === frame.requestId && a.inFlightRequest.outcome === "unknown"
+              ? { request: { ...a.inFlightRequest, turnId: frame.turnId }, status: "running" }
+              : a.turnRecovery,
+            inFlightRequest: a.inFlightRequest?.requestId === frame.requestId
+              ? { ...a.inFlightRequest, outcome: "dispatched", turnId: frame.turnId }
+              : a.inFlightRequest,
           };
         });
         return;
@@ -1364,18 +1449,22 @@ export class BotStore {
             }
           }
         }
+        const pending = active.inFlightRequest?.requestId === frame.requestId ? active.inFlightRequest : null;
+        if (pending && frame.status !== "unknown") this.clearPendingTurn(frame.requestId);
         let nextMessagesForCache: BotChatMessage[] | null = null;
         this.updateActive(a => {
           const finalText = frame.text ?? (a.streaming?.turnId === frame.turnId ? a.streaming.text : "");
           const messages = [...a.messages];
-          if (finalText.trim().length > 0 || (frame.deliverables && frame.deliverables.length > 0)) {
-            const assistantMsgId = `turn:${frame.turnId}`;
+          if (finalText.trim() || frame.deliverables?.length || frame.sources?.length || frame.connectorHints?.length) {
+            const assistantMsgId = frame.assistantMessageId ?? `turn:${frame.turnId}`;
             const assistantMsg: BotChatMessage = {
               messageId: assistantMsgId,
               role: "assistant",
               text: finalText,
               createdAt: frame.finishedAt,
               ...(frame.deliverables && frame.deliverables.length > 0 ? { deliverables: frame.deliverables } : {}),
+              ...(frame.sources?.length ? { sources: frame.sources } : {}),
+              ...(frame.connectorHints?.length ? { connectorHints: frame.connectorHints } : {}),
             };
             const existingIdx = messages.findIndex(m => m.messageId === assistantMsgId);
             if (existingIdx >= 0) messages[existingIdx] = assistantMsg;
@@ -1388,18 +1477,13 @@ export class BotStore {
           ];
           nextMessagesForCache = messages;
 
-          const nextInFlight: BotInFlightTurnRequest | null =
-            frame.status === "unknown"
-              ? {
-                  requestId: frame.requestId,
-                  text: a.inFlightRequest?.text ?? "",
-                  outcome: "unknown",
-                  turnId: frame.turnId,
-                  message: "回合结果未知，请先刷新核对历史记录，不会自动重发",
-                }
-              : a.inFlightRequest?.requestId === frame.requestId
-                ? null
-                : a.inFlightRequest;
+          const nextInFlight: BotInFlightTurnRequest | null = pending
+            ? frame.status === "unknown" ? { ...pending, outcome: "unknown", turnId: frame.turnId } : null
+            : a.inFlightRequest;
+          const recovered = pending && (pending.outcome === "unknown" || a.turnRecovery?.request.requestId === frame.requestId);
+          const turnRecovery: BotTurnRecovery | null = recovered
+            ? { request: { ...pending, turnId: frame.turnId }, status: frame.status }
+            : a.turnRecovery;
 
           return {
             ...a,
@@ -1407,14 +1491,15 @@ export class BotStore {
             streaming: a.streaming?.turnId === frame.turnId ? null : a.streaming,
             completedTurnId,
             inFlightRequest: nextInFlight,
+            turnRecovery,
             pendingConfirmations: a.pendingConfirmations.filter(c => c.confirmation.turnId !== frame.turnId),
             deliverables: mergedDeliverables,
             lastError:
               frame.status === "failed"
                 ? frame.error?.message ?? "回合执行失败"
                 : frame.status === "unknown"
-                  ? "回合执行结果未知，请先核对历史"
-                  : a.lastError,
+                  ? "回合执行结果未知，请检查发送状态"
+                  : recovered ? null : a.lastError,
           };
         });
         if (nextMessagesForCache) {
@@ -1443,10 +1528,10 @@ export class BotStore {
       return {
         ok: false,
         code: "turn/result-unknown",
-        message: "上一轮发送结果未知，请先核对历史后再发起新消息",
+        message: "请先检查上一条消息的发送状态",
       };
     }
-    if (active.streaming !== null) {
+    if (active.streaming !== null || active.inFlightRequest) {
       return { ok: false, code: "turn/busy", message: "当前已有回合正在执行" };
     }
     const trimmed = text.trim();
@@ -1454,8 +1539,25 @@ export class BotStore {
     if (!trimmed && attachments.length === 0) {
       return { ok: false, code: "protocol/args-invalid", message: "请输入内容或添加附件" };
     }
+    const features = conn.context.negotiatedCaps.includes(BOT_CAP_CHAT_FEATURES) ? conn.context.chatFeatures : undefined;
+    if (features && attachments.length > 0) {
+      if (attachments.some(attachment => !features.attachmentMimeTypes.some(mime => mime === attachment.mimeType))) {
+        return { ok: false, code: "attachment/mime-not-allowed", message: "此 Bot 无法读取其中的附件，请移除后重试。" };
+      }
+      const turnModel = options.modelOverride ?? active.selectedModel ?? features.defaultModel;
+      if (attachments.some(attachment => isBotChatImageMimeType(attachment.mimeType)) &&
+          !features.imageModels.some(model => model === turnModel)) {
+        return { ok: false, code: "capability/unavailable", message: "当前模型只支持文字，请选择支持图片的模型。" };
+      }
+    }
 
     const requestId = `req_${b64urlEncode(await this.options.crypto.randomBytes(12))}`;
+    if (this.connection !== conn || !conn.isOpen()) {
+      return { ok: false, code: "transport/internal", message: "连接已变更" };
+    }
+    if (this.snapshot.active?.inFlightRequest || this.snapshot.active?.streaming) {
+      return { ok: false, code: "turn/busy", message: "当前已有回合正在执行" };
+    }
     const userMessage: BotChatMessage = {
       messageId: `local:${requestId}`,
       role: "user",
@@ -1463,12 +1565,29 @@ export class BotStore {
       createdAt: this.now(),
     };
 
+    const pending: BotInFlightTurnRequest = { requestId, createdAt: userMessage.createdAt, text, attachments, outcome: "sending" };
     this.updateActive(a => ({
       ...a,
       messages: [...a.messages, userMessage],
-      inFlightRequest: { requestId, text: trimmed, outcome: "sending" },
+      inFlightRequest: pending,
+      turnRecovery: null,
       lastError: null,
     }));
+    const scope = this.activeCacheScope();
+    if (scope) {
+      this.options.cache.recordPendingTurn(scope, { requestId, createdAt: pending.createdAt });
+      await this.options.cache.flush();
+    }
+    if (this.connection !== conn || !conn.isOpen()) {
+      if (scope) this.options.cache.clearPendingTurn(scope, requestId);
+      this.updateActive(a => a.inFlightRequest?.requestId !== requestId ? a : {
+        ...a,
+        inFlightRequest: null,
+        turnRecovery: null,
+        messages: a.messages.filter(message => message.messageId !== userMessage.messageId),
+      });
+      return { ok: false, code: "transport/internal", message: "发送前网络已断开，请重新发送" };
+    }
 
     try {
       const res = (await conn.rpc("bot/turn/send", {
@@ -1479,78 +1598,135 @@ export class BotStore {
         ...(options.modelOverride ? { modelOverride: options.modelOverride } : {}),
       })) as { turnId?: string; status?: string };
 
-      if (this.connection !== conn) {
-        return { ok: false, code: "transport/internal", message: "连接已变更" };
-      }
-
+      if (this.connection !== conn) return unknownSendResult();
       const status = res?.status ?? "started";
       if (status === "unknown") {
-        this.updateActive(a => ({
+        this.updateActive(a => a.inFlightRequest?.requestId !== requestId ? a : {
           ...a,
-          inFlightRequest: {
-            requestId,
-            text: trimmed,
-            outcome: "unknown",
-            ...(res?.turnId ? { turnId: res.turnId } : {}),
-            message: "服务端报告该回合结果未知，请先刷新核对历史",
-          },
-          lastError: "回合结果未知，请先核对历史",
-        }));
-        return { ok: false, code: "turn/result-unknown", message: "回合结果未知，请先核对历史" };
+          inFlightRequest: { ...pending, outcome: "unknown", ...(res?.turnId ? { turnId: res.turnId } : {}) },
+        });
+        return unknownSendResult();
       }
 
-      this.updateActive(a => ({
+      const running = status === "started" || status === "in_flight";
+      if (!running) this.clearPendingTurn(requestId);
+      this.updateActive(a => a.inFlightRequest?.requestId !== requestId ? a : {
         ...a,
-        inFlightRequest:
-          status === "started" || status === "in_flight"
-            ? { requestId, text: trimmed, outcome: "dispatched", ...(res?.turnId ? { turnId: res.turnId } : {}) }
-            : null,
-      }));
+        inFlightRequest: running
+          ? { ...a.inFlightRequest, outcome: "dispatched", ...(res?.turnId ? { turnId: res.turnId } : {}) }
+          : null,
+      });
       return { ok: true, ...(res?.turnId ? { turnId: res.turnId } : {}), status };
     } catch (error) {
+      if (this.connection !== conn) return unknownSendResult();
       const botErr = error instanceof BotError ? error : new BotError("turn/failed", error instanceof Error ? error.message : String(error));
-      const isUnknown =
-        botErr.code === "turn/result-unknown" ||
-        botErr.code === "transport/idle-timeout" ||
-        botErr.code === "transport/internal";
-      this.updateActive(a => ({
+      const isUnknown = botErr.code === "turn/result-unknown" || botErr.code === "transport/idle-timeout" || botErr.code === "transport/internal";
+      if (!isUnknown) this.clearPendingTurn(requestId);
+      this.updateActive(a => a.inFlightRequest?.requestId !== requestId ? a : {
         ...a,
-        inFlightRequest: isUnknown
-          ? {
-              requestId,
-              text: trimmed,
-              outcome: "unknown",
-              message: "发送状态未知，请先刷新核对历史，不会自动重发",
-            }
-          : null,
-        lastError: botErr.message,
-      }));
-      return { ok: false, code: botErr.code, message: botErr.message };
+        messages: isUnknown ? a.messages : a.messages.filter(message => message.messageId !== userMessage.messageId),
+        inFlightRequest: isUnknown ? { ...a.inFlightRequest, outcome: "unknown" } : null,
+      });
+      return isUnknown ? unknownSendResult() : { ok: false, code: botErr.code, message: botErr.message };
     }
   }
 
-  /** Reconcile an `unknown` turn by refreshing history + checking active turn (never replays). */
+  /** Reconnect or look up the original request without dispatching anything. */
   async reconcileUnknownTurn(): Promise<void> {
     const active = this.snapshot.active;
+    const pending = active?.inFlightRequest;
+    if (active?.connectionState === "reconnecting" || pending?.outcome !== "unknown") return;
     const conn = this.connection;
-    if (!active) return;
-    if (!conn || !conn.isOpen()) {
+    if (!conn?.isOpen()) {
       await this.reconnectActive();
+      // New nodes are checked automatically after reconnect. Older nodes can refresh history.
+      const restored = this.connection as BotConnectionHandle | null;
+      if (restored && !hasTurnStatus(restored.context)) await this.checkTurnStatus(restored, pending);
       return;
     }
-    const dirEntry = this.snapshot.bots.find(b => b.nodeId === active.nodeId && b.bot.botId === active.botId);
-    const history = (await conn.rpc("bot/history", { threadId: conn.context.threadId, limit: 40 })) as BotHistoryPage;
-    if (this.connection !== conn) return;
-    const merged = mergeHistoryItems(this.snapshot.active?.messages ?? [], history.items, "replace");
+    await this.checkTurnStatus(conn, pending);
+  }
+
+  private async checkTurnStatus(conn: BotConnectionHandle, pending: BotInFlightTurnRequest): Promise<void> {
+    const { requestId } = pending;
+    const threadId = conn.context.threadId;
+    const isCurrent = () => this.connection === conn && this.snapshot.active?.inFlightRequest?.requestId === requestId;
+    if (!isCurrent() || this.snapshot.active?.turnRecovery?.status === "checking") return;
+    const checking: BotTurnRecovery = { request: pending, status: "checking" };
+    const stillChecking = () => isCurrent() && this.snapshot.active?.turnRecovery === checking;
+    this.updateActive(a => ({ ...a, turnRecovery: checking }));
+    if (!hasTurnStatus(conn.context)) {
+      const refreshed = await this.refreshRecoveryHistory(conn);
+      if (stillChecking()) this.updateActive(a => ({
+        ...a,
+        turnRecovery: { request: pending, status: refreshed ? "legacy" : "unavailable" },
+        ...(refreshed ? { lastError: null } : {}),
+      }));
+      return;
+    }
+
+    try {
+      const result = parseBotTurnStatusResponse(await conn.rpc("bot/turn/status", { requestId, threadId }));
+      if (!stillChecking()) return;
+      if (!result || result.requestId !== requestId) throw new BotError("protocol/args-invalid", "回合状态响应无效");
+      const request = { ...pending, ...(result.turnId ? { turnId: result.turnId } : {}) };
+      const settled = result.status !== "unknown" && result.status !== "running";
+      if (settled) this.clearPendingTurn(requestId);
+      this.updateActive(a => ({
+        ...a,
+        inFlightRequest: settled ? null : request,
+        streaming: settled && result.turnId && a.streaming?.turnId === result.turnId ? null : a.streaming,
+        turnRecovery: { request, status: result.status },
+        lastError: null,
+      }));
+      if (settled && result.status !== "not_dispatched") {
+        await this.refreshRecoveryHistory(conn);
+      } else if (result.status === "running" && result.turnId && this.snapshot.active?.streaming?.turnId !== result.turnId) {
+        const active = this.snapshot.active;
+        const dirEntry = this.snapshot.bots.find(b => b.nodeId === active?.nodeId && b.bot.botId === active?.botId);
+        await this.resumeTurn(conn, result.turnId, dirEntry, isCurrent);
+      }
+    } catch {
+      if (stillChecking()) this.updateActive(a => ({ ...a, turnRecovery: { request: pending, status: "unavailable" } }));
+    }
+  }
+
+  private async refreshRecoveryHistory(conn: BotConnectionHandle): Promise<boolean> {
+    const latestMessages = this.snapshot.active?.messages;
+    try {
+      const history = (await conn.rpc("bot/history", { threadId: conn.context.threadId, limit: 40, ...historyOrder(conn.context) })) as BotHistoryPage;
+      if (this.connection !== conn) return false;
+      const active = this.snapshot.active;
+      if (active && active.messages === latestMessages) {
+        const next = applyLatestHistory(active, history, Boolean(historyOrder(conn.context)));
+        this.updateActive(a => ({ ...a, ...next }));
+        const dirEntry = this.snapshot.bots.find(b => b.nodeId === active.nodeId && b.bot.botId === active.botId);
+        this.persistActiveHistory(next.messages, next.hasMoreHistory, dirEntry);
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  acknowledgeUnconfirmedTurn(): void {
+    const active = this.snapshot.active;
+    const recovery = active?.turnRecovery;
+    if (!recovery || (recovery.status !== "unknown" && recovery.status !== "legacy" && recovery.status !== "unavailable") ||
+        active?.inFlightRequest?.requestId !== recovery.request.requestId) return;
+    this.clearPendingTurn(recovery.request.requestId);
+    this.updateActive(a => ({ ...a, inFlightRequest: null }));
+  }
+
+  takeUnsentDraft(): BotInFlightTurnRequest | null {
+    const recovery = this.snapshot.active?.turnRecovery;
+    if (recovery?.status !== "not_dispatched" || recovery.request.text === undefined) return null;
     this.updateActive(a => ({
       ...a,
-      messages: merged,
-      historyCursor: history.nextCursor,
-      hasMoreHistory: history.hasMore,
-      inFlightRequest: null,
-      lastError: null,
+      messages: a.messages.filter(m => m.messageId !== `local:${recovery.request.requestId}`),
+      turnRecovery: null,
     }));
-    this.persistActiveHistory(merged, history.hasMore, dirEntry);
+    return recovery.request;
   }
 
   async cancelActiveTurn(reason?: string): Promise<boolean> {
@@ -1679,16 +1855,18 @@ export class BotStore {
         threadId: conn.context.threadId,
         cursor: active.historyCursor,
         limit: 40,
+        ...historyOrder(conn.context),
       })) as BotHistoryPage;
       if (this.connection !== conn) return;
       this.updateActive(a => ({
         ...a,
-        messages: mergeHistoryItems(a.messages, page.items, "prepend"),
+        messages: mergeHistoryItems(a.messages, page.items, historyOrder(conn.context) ? "prepend" : "append"),
         historyCursor: page.nextCursor,
         hasMoreHistory: page.hasMore,
         loadingHistory: false,
       }));
     } catch (error) {
+      if (this.connection !== conn) return;
       this.updateActive(a => ({
         ...a,
         loadingHistory: false,
@@ -1825,7 +2003,8 @@ export class BotStore {
     if (!conn || !conn.isOpen()) {
       throw new BotError("transport/internal", "未连接到 Bot 节点");
     }
-    if (!(BOT_ALLOWED_ATTACHMENT_MIME_TYPES as readonly string[]).includes(input.mimeType)) {
+    const allowedMimeTypes = conn.context.chatFeatures?.attachmentMimeTypes ?? BOT_ALLOWED_ATTACHMENT_MIME_TYPES;
+    if (!allowedMimeTypes.some(mime => mime === input.mimeType)) {
       throw new BotError("attachment/mime-not-allowed", `不支持的附件类型：${input.mimeType}`);
     }
     const maxBytes = conn.context.limits.maxAttachmentBytes;
@@ -1960,16 +2139,13 @@ export class BotStore {
     return loaded;
   }
 
-  private persistActiveHistory(
-    messages: readonly BotChatMessage[],
-    partial: boolean,
-    dirEntry: AppBotDirectoryItem | undefined,
-  ): void {
+  private activeCacheScope(): BotCacheScopeTuple | null {
     const active = this.snapshot.active;
     const owner = this.owner;
     const reg = this.registration;
-    if (!active || !active.context || !owner || owner.platformId === null || !reg) return;
-    const scope: BotCacheScopeTuple = {
+    if (!active?.context || !owner || owner.platformId === null || !reg ||
+        active.context.registrationId !== reg.registrationId || active.context.authEpoch.registration !== reg.epoch) return null;
+    return {
       platformId: owner.platformId,
       platformOrigin: owner.platformOrigin,
       accountId: owner.accountId,
@@ -1982,7 +2158,23 @@ export class BotStore {
       botId: active.botId,
       botGrantEpoch: active.context.authEpoch.botGrant,
     };
-    this.options.cache.recordHistory(scope, toHistoryItemsForCache(messages), partial, {
+  }
+
+  private clearPendingTurn(requestId: string): void {
+    const scope = this.activeCacheScope();
+    if (scope) this.options.cache.clearPendingTurn(scope, requestId);
+  }
+
+  private persistActiveHistory(
+    messages: readonly BotChatMessage[],
+    partial: boolean,
+    dirEntry: AppBotDirectoryItem | undefined,
+  ): void {
+    const active = this.snapshot.active;
+    const scope = this.activeCacheScope();
+    if (!active?.context || !scope) return;
+    const pendingId = active.inFlightRequest ? `local:${active.inFlightRequest.requestId}` : null;
+    this.options.cache.recordHistory(scope, toHistoryItemsForCache(messages.filter(m => m.messageId !== pendingId)), partial, {
       nodeDisplayName: dirEntry?.nodeDisplayName ?? active.nodeDisplayName,
       displayName: dirEntry?.bot.displayName ?? active.displayName,
       description: dirEntry?.bot.description ?? active.description,

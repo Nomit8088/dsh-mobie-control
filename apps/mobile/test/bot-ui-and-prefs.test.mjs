@@ -18,6 +18,7 @@ import {
 } from "../src/store/bot-folders.ts";
 import { BOT_AVATAR_ACCESSORIES, resolveBotAppearance } from "../src/theme/bot-appearance.ts";
 import {
+  botFirstMessageExamples,
   buildPresetCron,
   describeBotSchedule,
   describeCronExpression,
@@ -332,4 +333,14 @@ test("schedule helpers translate common Cron expressions and build valid presets
   assert.equal(view.cadence, "每天 09:00");
   assert.ok(view.nextLabel?.startsWith("下次 "));
   assert.ok(view.lastLabel?.startsWith("上次 "));
+});
+
+
+test("Bot first-message examples use only features advertised by the node", () => {
+  const labels = features => botFirstMessageExamples(features).map(example => example.label);
+  assert.deepEqual(labels(undefined), ["整理想法", "起草消息"]);
+  assert.deepEqual(labels({ webSearch: "available", webRead: "disabled", imageModels: [], attachmentMimeTypes: ["application/pdf"] }),
+    ["联网查资料", "提取 PDF 待办"]);
+  assert.deepEqual(labels({ webSearch: "available", webRead: "available", imageModels: ["vision"], attachmentMimeTypes: ["image/jpeg"] }),
+    ["总结网页", "解读图片"]);
 });

@@ -127,6 +127,9 @@ importers:
       '@mastra/memory':
         specifier: 1.41.3
         version: 1.41.3(@mastra/core@1.86.0(zod@4.6.7))
+      pdfjs-dist:
+        specifier: 6.4.299
+        version: 6.4.299
       playwright-core:
         specifier: 1.65.1
         version: 1.65.1

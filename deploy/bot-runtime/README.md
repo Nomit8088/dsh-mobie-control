@@ -46,6 +46,28 @@
    - 在「Bot 访问」视图中为目标账号勾选授权（首次授予某账号 Bot 权限时界面会提示最低所需 App 版本）。
    - 如需开放个人 Bot 自建，进入目标账号详情 →「个人 Bot」→「自建资格设置」，选择已声明个人模板的在线节点与模板、设置名额并保存。节点启动时会在 `personal/sync` 中声明 `personalBotTemplateId`；未声明或模板失效的节点不会出现在可选列表。
 
+## 公网搜索与网页读取
+
+具有生效的 `search` 能力包的 Bot 可以读取已知的公开网页链接，并在节点有 DeepSeek API Key 时调用 DeepSeek Search API 搜索公网。个人 Bot 须继承包含 `search` 的模板。网页读取单独可用，无需搜索密钥或 Chromium。
+
+搜索默认使用节点已有的 `DEEPSEEK_API_KEY`，向 `https://api.deepseek.com/v1/tools/search` 发送 `POST`。请求只包含搜索词、结果数量和 `need_content: false`，不转发对话正文。密钥留在 Bot 节点，不进入 Gateway。若搜索要使用另一把 Key，把纯密钥写入只允许容器 UID `10001` 读取的文件，并设置 `BOT_DEEPSEEK_SEARCH_API_KEY_FILE`。自建兼容端点用 `BOT_DEEPSEEK_SEARCH_BASE_URL`，值为包含 `/v1/tools` 的 HTTPS 基址。两项都省略且没有 `DEEPSEEK_API_KEY` 时，只提供公开 URL 读取。接口与 DSH 的 DeepSeek Search API 一致。[DSH Search API](https://github.com/deepseek-ai/deepseek-harness/blob/main/packages/web/web-deepseek-api/README.md)
+
+读取仅使用标准端口的公网 HTTP/HTTPS GET，支持静态 HTML、纯文本和 Markdown。每次重定向都会重新验证域名和 DNS 地址。运行时拒绝私有地址、凭据参数、HTTPS 降级、节点和平台自身域名，并应用 `bots.json` 的 `browser.allowedDomains` 与 `browser.blockedDomains`，即使未启用浏览器。每次调用最多 10 秒，读取响应限定为 256 KiB，模型收到的读取结果限定为 16 KiB，含标题、最终链接、正文及截断标记。搜索和网页读取共享既有每日搜索额度。能力审计记录工具和结果状态，不写入搜索词、URL 或正文。
+
+## 图片和文档输入
+
+个人 Bot 继承模板的 `modelInputModalities`。对每条实际验证过的图片模型路由，使用完整模型 ID 声明 `["text", "image"]`，并将适合日常使用的已验证模型设为模板的 `defaultModel`。部署时以节点实际 API 路由的图片回合验证为准。未声明的路由按纯文字处理。示例使用 OpenAI 的模型 ID，部署时替换成节点已验证且列入 `allowedModels` 的 ID。
+
+```json
+{
+  "defaultModel": "openai/gpt-4.1-mini",
+  "allowedModels": ["openai/gpt-4.1-mini"],
+  "modelInputModalities": { "openai/gpt-4.1-mini": ["text", "image"] }
+}
+```
+
+默认读取 PNG、JPEG、静态 WebP、UTF-8 文本、Markdown、CSV、JSON，以及带文字层的 PDF。聊天回合最多接收 20 MiB 附件原始数据。单图最多 10 MiB、任一边最多 8,192 像素、总像素最多 16,777,216。单份文本或提取后的 PDF 正文最多 32 KiB，回合累计最多 64 KiB。PDF 还受 5 MiB、20 页和 4 秒提取限制。扫描 PDF、加密文件、动图与 Office 文件返回明确错误。附件内容在相关回合发给所选模型，聊天历史保留文字与附件标签。[App 使用说明](../../docs/app/usage.md#联网和附件)
+
 ## Google 连接器
 
 每个 Bot 节点使用自备的 Google Cloud OAuth 客户端。用户在 Cetus 内为当前 Bot 开启所需服务。凭据和 Google API 调用由这个节点负责。[Orca 的自托管方案](https://orca.dev/docs/bots/connectors#google)

@@ -4,7 +4,8 @@ import { BotError } from "@dsh-mobile/protocol";
 import { BotAdmissionController, } from "./admission.js";
 import { BotBrowserManager, } from "./capabilities/browser.js";
 import { BotSandboxFs } from "./capabilities/sandbox-fs.js";
-import { projectBotDescriptor, resolveBotBrowserConfig, validateBotRuntimeConfig, } from "./config.js";
+import { resolveBotSearchOptions } from "./capabilities/search.js";
+import { getPersonalBotTemplate, projectBotDescriptor, resolveBotBrowserConfig, validateBotRuntimeConfig, } from "./config.js";
 import { MastraEngine } from "./engine/mastra-engine.js";
 import { BotGoogleConnections } from "./google-connections.js";
 import { BotLedger } from "./ledger.js";
@@ -21,6 +22,8 @@ export * from "./platform-sync.js";
 export * from "./notifications.js";
 export * from "./capabilities/sandbox-fs.js";
 export * from "./capabilities/search.js";
+export { createDeepSeekSearchBackend } from "./capabilities/deepseek-search.js";
+export { createPublicUrlReader } from "./capabilities/public-url.js";
 export * from "./capabilities/browser.js";
 export * from "./capabilities/registry.js";
 export * from "./engine/types.js";
@@ -75,6 +78,12 @@ export function createBotRuntimeServer(options) {
         getTime,
         getKeyset: options.getKeyset,
         getSignedPolicy: options.getSignedPolicy,
+        allowedAttachmentMimeTypes: options.sandboxLimits?.allowedMimeTypes,
+        getPublicWebReadiness: bot => {
+            const searchId = bot.personalOwnerAccountId ? getPersonalBotTemplate(config)?.botId : bot.botId;
+            const web = resolveBotSearchOptions(searchId, options.searchByBot, options.defaultSearch);
+            return { search: Boolean(web?.backend), read: Boolean(web?.fetchReader) };
+        },
         getActiveTurnSnapshot: (botId, accountId) => serverRef ? serverRef.getActiveTurnSnapshot(botId, accountId) : null,
     });
     const engine = new MastraEngine({

@@ -46,6 +46,7 @@ export function PersonalBotSettings({
   instructionsAvailable,
   initialPage = "menu",
   summarySubtitle,
+  webCapabilitySummary,
   onReconnect,
   workbenchToggle,
   deliverablesOption,
@@ -61,6 +62,7 @@ export function PersonalBotSettings({
   instructionsAvailable: boolean;
   initialPage?: PersonalBotSettingsPage;
   summarySubtitle?: string;
+  webCapabilitySummary?: string | undefined;
   onReconnect?: (() => void) | undefined;
   workbenchToggle?: BotWorkbenchToggleOption | undefined;
   deliverablesOption?: BotDeliverablesMenuOption | undefined;
@@ -293,6 +295,8 @@ export function PersonalBotSettings({
               />
             ) : null}
           </View>
+
+          {webCapabilitySummary ? <Hint style={{ marginHorizontal: metrics.space.xl }}>{webCapabilitySummary}</Hint> : null}
 
           {/* Dual-mode Orca Workbench visibility toggle (ONLY when account has Workbench access) */}
           {workbenchToggle ? (

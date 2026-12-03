@@ -22,6 +22,7 @@ import {
   platformInteger,
 } from "./platform.ts";
 import { BOT_CAP_GOOGLE_CONNECTION, parseBotGoogleConnectionRequest, type BotGoogleConnectionRequest } from "./bot-google.ts";
+import { BOT_CAP_TURN_SOURCES, isBotConnectorHints, isBotTurnSources, type BotConnectorHint, type BotTurnSource } from "./bot-turn-sources.ts";
 import { platformDataSnapshot, platformParseData } from "./platform-data.ts";
 import { authorizeTrustKey, parseTrustKeyset, type TrustKeyset } from "./trust-keys.ts";
 import {
@@ -45,8 +46,11 @@ export const BOT_CAP_SEARCH = "bot/v1/search" as const;
 export const BOT_CAP_BROWSER = "bot/v1/browser" as const;
 export const BOT_CAP_SCHEDULES = "bot/v1/schedules" as const;
 export const BOT_CAP_ATTACHMENTS = "bot/v1/attachments" as const;
+export const BOT_CAP_CHAT_FEATURES = "bot/v1/chat-features" as const;
 export const BOT_CAP_CONFIRMATIONS = "bot/v1/confirmations" as const;
 export const BOT_CAP_PERSONAL_SETTINGS = "bot/v1/personal-settings" as const;
+export const BOT_CAP_TURN_STATUS = "bot/v1/turn-status" as const;
+export const BOT_CAP_RECENT_HISTORY = "bot/v1/recent-history" as const;
 /**
  * Optional. When negotiated, the context may carry per-model reasoning efforts and the stored selection,
  * and `bot/model/set` accepts `reasoningEffort`. Without it neither field appears (older Apps validate the
@@ -99,6 +103,20 @@ export const BOT_ALLOWED_ATTACHMENT_MIME_TYPES = [
   "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
   "application/vnd.openxmlformats-officedocument.presentationml.presentation",
 ] as const;
+
+// The broader upload list remains valid for existing attachment references and older nodes.
+export const BOT_CHAT_IMAGE_MIME_TYPES = ["image/png", "image/jpeg", "image/webp"] as const;
+export const BOT_CHAT_DOCUMENT_MIME_TYPES = [
+  "text/plain", "text/markdown", "text/csv", "application/json", "application/pdf",
+] as const;
+export const BOT_CHAT_ATTACHMENT_MIME_TYPES = [...BOT_CHAT_IMAGE_MIME_TYPES, ...BOT_CHAT_DOCUMENT_MIME_TYPES] as const;
+export type BotChatAttachmentMimeType = typeof BOT_CHAT_ATTACHMENT_MIME_TYPES[number];
+export const BOT_MODEL_INPUT_MODALITIES = ["text", "image"] as const;
+export type BotModelInputModality = typeof BOT_MODEL_INPUT_MODALITIES[number];
+
+export function isBotChatImageMimeType(value: string): value is typeof BOT_CHAT_IMAGE_MIME_TYPES[number] {
+  return (BOT_CHAT_IMAGE_MIME_TYPES as readonly string[]).includes(value);
+}
 
 export const BOT_DEFAULT_LIMITS = {
   maxFrameBytes: 256 * 1024,
@@ -515,6 +533,8 @@ export interface BotHistoryItem {
   readonly role: "user" | "assistant" | "system" | "tool";
   readonly text: string;
   readonly createdAt: number;
+  readonly sources?: readonly BotTurnSource[];
+  readonly connectorHints?: readonly BotConnectorHint[];
 }
 
 export interface BotHistoryPage {
@@ -543,6 +563,16 @@ export interface BotSchedule {
   readonly updatedAt: number;
 }
 
+export type BotWebFeatureState = "available" | "unconfigured" | "disabled";
+
+export interface BotChatFeatures {
+  readonly webSearch: BotWebFeatureState;
+  readonly webRead: BotWebFeatureState;
+  readonly defaultModel: string | null;
+  readonly imageModels: readonly string[];
+  readonly attachmentMimeTypes: readonly BotChatAttachmentMimeType[];
+}
+
 export interface BotContextV1 {
   readonly schemaVersion: 1;
   readonly protocolVersion: typeof BOT_PROTOCOL_VERSION;
@@ -568,6 +598,14 @@ export interface BotContextV1 {
   readonly selectedReasoningEffort?: BotReasoningEffort | null;
   /** Explicit node support. Older runtimes can echo the requested capability without supporting it. */
   readonly googleConnection?: true;
+  /** Explicit node support. Requires {@link BOT_CAP_TURN_STATUS}. */
+  readonly turnStatus?: true;
+  /** Explicit node support. Requires {@link BOT_CAP_RECENT_HISTORY}. */
+  readonly recentHistory?: true;
+  /** Explicit node support. Requires {@link BOT_CAP_TURN_SOURCES}. */
+  readonly turnSources?: true;
+  /** Present only with {@link BOT_CAP_CHAT_FEATURES}. Verify the field as well as the capability. */
+  readonly chatFeatures?: BotChatFeatures;
   readonly capabilityPacks: readonly BotCapabilityPack[];
   readonly activeTurn: BotActiveTurnSnapshot | null;
   readonly pendingConfirmations: readonly BotPendingConfirmation[];
@@ -655,10 +693,24 @@ export interface BotTurnSubscribeArgs {
   readonly afterSeq?: number;
 }
 
+export interface BotTurnStatusArgs {
+  readonly requestId: string;
+  readonly threadId: string;
+}
+
+export interface BotTurnStatusResponse {
+  readonly requestId: string;
+  readonly status: BotTurnTerminalStatus | "running" | "not_dispatched";
+  /** May be absent for a request undergoing preflight or with no ledger record. */
+  readonly turnId?: string;
+}
+
 export interface BotHistoryArgs {
   readonly threadId?: string;
   readonly cursor?: string;
   readonly limit?: number;
+  /** Requires {@link BOT_CAP_RECENT_HISTORY}. Starts at the newest page and returns a cursor for older pages. */
+  readonly order?: "recent";
 }
 
 export interface BotConfirmRespondArgs {
@@ -741,6 +793,7 @@ export interface BotRpcArgsMap {
   "bot/turn/send": BotTurnSendArgs;
   "bot/turn/cancel": BotTurnCancelArgs;
   "bot/turn/subscribe": BotTurnSubscribeArgs;
+  "bot/turn/status": BotTurnStatusArgs;
   "bot/history": BotHistoryArgs;
   "bot/confirm/respond": BotConfirmRespondArgs;
   "bot/model/set": BotModelSetArgs;
@@ -765,6 +818,7 @@ export const BOT_RPC_METHODS: readonly BotRpcMethod[] = [
   "bot/turn/send",
   "bot/turn/cancel",
   "bot/turn/subscribe",
+  "bot/turn/status",
   "bot/history",
   "bot/confirm/respond",
   "bot/model/set",
@@ -863,6 +917,9 @@ export interface BotTurnTerminalFrame {
   readonly seq: number;
   readonly status: BotTurnTerminalStatus;
   readonly text?: string;
+  readonly assistantMessageId?: string;
+  readonly sources?: readonly BotTurnSource[];
+  readonly connectorHints?: readonly BotConnectorHint[];
   readonly usage?: BotTurnUsage;
   readonly deliverables?: readonly BotDeliverableSummary[];
   readonly error?: BotWireError;
@@ -1802,12 +1859,30 @@ const checkBotModelEfforts: Check = v => {
   });
 };
 
-/** The reasoning fields are optional keys; everything else stays an exact record. */
+const checkBotWebFeatureState = oneOf(["available", "unconfigured", "disabled"]);
+const checkBotChatFeatures: Check = v => platformExact(v, {
+  webSearch: checkBotWebFeatureState,
+  webRead: checkBotWebFeatureState,
+  defaultModel: nullable(isModelId),
+  imageModels: checkArray<string>(isModelId, model => model, BOT_MAX_MODELS_PER_BOT),
+  attachmentMimeTypes: checkArray<string>(oneOf(BOT_CHAT_ATTACHMENT_MIME_TYPES), mime => mime, BOT_CHAT_ATTACHMENT_MIME_TYPES.length),
+});
+
 const checkBotContextV1: Check = v => {
   if (!isPlainRecord(v)) return false;
-  const { modelEfforts, selectedReasoningEffort, googleConnection, ...rest } = v as Record<string, unknown>;
-  if (Object.hasOwn(v, "googleConnection") && (googleConnection !== true || !Array.isArray(rest.negotiatedCaps) ||
-      !rest.negotiatedCaps.includes(BOT_CAP_GOOGLE_CONNECTION))) return false;
+  const { modelEfforts, selectedReasoningEffort, googleConnection, chatFeatures, turnStatus, recentHistory, turnSources, ...rest } = v as Record<string, unknown>;
+  if (!checkBotContextBase(rest)) return false;
+  const context = rest as unknown as BotContextV1;
+  if (Object.hasOwn(v, "googleConnection") && (googleConnection !== true || !context.negotiatedCaps.includes(BOT_CAP_GOOGLE_CONNECTION))) return false;
+  if (Object.hasOwn(v, "turnStatus") && (turnStatus !== true || !context.negotiatedCaps.includes(BOT_CAP_TURN_STATUS))) return false;
+  if (Object.hasOwn(v, "recentHistory") && (recentHistory !== true || !context.negotiatedCaps.includes(BOT_CAP_RECENT_HISTORY))) return false;
+  if (Object.hasOwn(v, "turnSources") && (turnSources !== true || !context.negotiatedCaps.includes(BOT_CAP_TURN_SOURCES))) return false;
+  if (Object.hasOwn(v, "chatFeatures")) {
+    if (!context.negotiatedCaps.includes(BOT_CAP_CHAT_FEATURES) || !checkBotChatFeatures(chatFeatures)) return false;
+    const features = chatFeatures as BotChatFeatures;
+    if ((features.defaultModel !== null && !context.modelCatalog.includes(features.defaultModel)) ||
+        !features.imageModels.every(model => context.modelCatalog.includes(model))) return false;
+  }
   if (modelEfforts !== undefined && !checkBotModelEfforts(modelEfforts)) return false;
   if (selectedReasoningEffort !== undefined && !nullable(isBotReasoningEffort)(selectedReasoningEffort)) return false;
   // A selection only makes sense next to the per-model map that defines it.
@@ -1816,7 +1891,7 @@ const checkBotContextV1: Check = v => {
     const allowed = typeof model === "string" ? (modelEfforts as Record<string, readonly string[]> | undefined)?.[model] : undefined;
     if (allowed === undefined || !allowed.includes(selectedReasoningEffort as string)) return false;
   }
-  return checkBotContextBase(rest);
+  return true;
 };
 
 const checkBotContextBase: Check = v =>
@@ -2038,9 +2113,22 @@ export function parseBotRpcArgs<M extends BotRpcMethod>(method: M, rawArgs: unkn
       return args as unknown as BotRpcArgsMap[M];
     }
 
+    case "bot/turn/status": {
+      if (!platformExact(args, {
+        requestId: value => typeof value === "string" && ID_TOKEN_RE.test(value),
+        threadId: value => isNonEmptyString(value, 256),
+      })) {
+        throw new BotError("protocol/args-invalid", "invalid turn status query");
+      }
+      return args as unknown as BotRpcArgsMap[M];
+    }
+
     case "bot/history": {
-      if (!checkOptionalKeys(args, ["threadId", "cursor", "limit"])) {
+      if (!checkOptionalKeys(args, ["threadId", "cursor", "limit", "order"])) {
         throw new BotError("protocol/args-invalid", "unexpected field in bot/history");
+      }
+      if (args.order !== undefined && args.order !== "recent") {
+        throw new BotError("protocol/args-invalid", "invalid history order");
       }
       if (args.threadId !== undefined && !isNonEmptyString(args.threadId, 256)) {
         throw new BotError("protocol/args-invalid", "invalid threadId");
@@ -2297,6 +2385,16 @@ export function parseBotRpcArgs<M extends BotRpcMethod>(method: M, rawArgs: unkn
       return args as unknown as BotRpcArgsMap[M];
     }
   }
+}
+
+export function parseBotTurnStatusResponse(value: unknown): BotTurnStatusResponse | null {
+  return platformParseData<BotTurnStatusResponse>(value, response =>
+    isPlainRecord(response) && platformExact(response, {
+      requestId: id => typeof id === "string" && ID_TOKEN_RE.test(id),
+      status: oneOf(["running", "completed", "cancelled", "failed", "incomplete", "unknown", "not_dispatched"]),
+      ...(Object.hasOwn(response, "turnId") ? { turnId: (id: unknown) => typeof id === "string" && ID_TOKEN_RE.test(id) } : {}),
+    }),
+  );
 }
 
 export function encodeBotFrame(frame: BotClientFrame | BotServerFrame): string {
@@ -2576,6 +2674,9 @@ export function parseBotServerFrame(
           "seq",
           "status",
           "text",
+          "assistantMessageId",
+          "sources",
+          "connectorHints",
           "usage",
           "deliverables",
           "error",
@@ -2589,6 +2690,10 @@ export function parseBotServerFrame(
         !positiveInt(snap.seq) ||
         !oneOf(["completed", "cancelled", "failed", "incomplete", "unknown"])(snap.status) ||
         (snap.text !== undefined && typeof snap.text !== "string") ||
+        (snap.assistantMessageId !== undefined &&
+          (typeof snap.assistantMessageId !== "string" || !ID_TOKEN_RE.test(snap.assistantMessageId))) ||
+        (snap.sources !== undefined && !isBotTurnSources(snap.sources)) ||
+        (snap.connectorHints !== undefined && !isBotConnectorHints(snap.connectorHints)) ||
         (snap.usage !== undefined && !checkBotTurnUsage(snap.usage)) ||
         (snap.deliverables !== undefined &&
           !checkArray<BotDeliverableSummary>(checkBotDeliverableSummary, d => d.deliverableId, 64)(

@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { BOT_ALLOWED_ATTACHMENT_MIME_TYPES, BOT_CAPABILITY_PACKS, BOT_DEFAULT_LIMITS, BOT_REASONING_EFFORTS, BotError, isBotId, isBotNodeId, isPlatformBase64url, isPublicPlatformOrigin, parseBotSocketUrl, } from "@dsh-mobile/protocol";
+import { BOT_ALLOWED_ATTACHMENT_MIME_TYPES, BOT_CAPABILITY_PACKS, BOT_DEFAULT_LIMITS, BOT_MODEL_INPUT_MODALITIES, BOT_REASONING_EFFORTS, BotError, isBotId, isBotNodeId, isPlatformBase64url, isPublicPlatformOrigin, parseBotSocketUrl, } from "@dsh-mobile/protocol";
 import { DEFAULT_MAX_ACTIVE_SCHEDULES, DEFAULT_MIN_SCHEDULE_INTERVAL_SEC, } from "./ledger.js";
 export const DEFAULT_MAX_DAILY_SEARCHES = 50;
 export const DEFAULT_MAX_DAILY_BROWSER_PAGES = 100;
@@ -27,6 +27,14 @@ export const DEFAULT_BOT_BROWSER_CONFIG = {
     allowedDownloadMimeTypes: BOT_ALLOWED_ATTACHMENT_MIME_TYPES,
     allowNoSandbox: false,
 };
+export function botModelSupportsImages(bot, model) {
+    return bot.modelInputModalities?.[model]?.includes("image") === true;
+}
+export function resolveBotDefaultModel(bot, allowedModels) {
+    if (allowedModels.includes(bot.defaultModel))
+        return bot.defaultModel;
+    return bot.personalOwnerAccountId ? allowedModels[0] ?? null : null;
+}
 export function getPersonalBotTemplate(config) {
     if (!config.personalBotTemplateId)
         return undefined;
@@ -54,6 +62,7 @@ export function resolvePersonalBotDefinition(config, definition) {
         defaultModel: template.defaultModel,
         allowedModels: template.allowedModels,
         ...(template.modelReasoningEfforts !== undefined ? { modelReasoningEfforts: template.modelReasoningEfforts } : {}),
+        ...(template.modelInputModalities !== undefined ? { modelInputModalities: template.modelInputModalities } : {}),
         capabilityPacks: template.capabilityPacks,
         quotas: template.quotas,
         personalOwnerAccountId: definition.ownerAccountId,
@@ -235,6 +244,22 @@ export function validateBotRuntimeConfig(config) {
                     !efforts.every(effort => BOT_REASONING_EFFORTS.includes(effort)) ||
                     new Set(efforts).size !== efforts.length) {
                     throw new BotError("protocol/args-invalid", `bot ${bot.botId} modelReasoningEfforts["${model}"] must be a non-empty list of unique valid efforts`);
+                }
+            }
+        }
+        if (bot.modelInputModalities !== undefined) {
+            const map = bot.modelInputModalities;
+            if (!map || typeof map !== "object" || Array.isArray(map)) {
+                throw new BotError("protocol/args-invalid", `bot ${bot.botId} modelInputModalities must be an object`);
+            }
+            for (const [model, modalities] of Object.entries(map)) {
+                if (!bot.allowedModels.includes(model)) {
+                    throw new BotError("turn/model-not-allowed", `bot ${bot.botId} modelInputModalities model "${model}" must be in allowedModels`);
+                }
+                if (!Array.isArray(modalities) || !modalities.includes("text") ||
+                    !modalities.every(modality => BOT_MODEL_INPUT_MODALITIES.includes(modality)) ||
+                    new Set(modalities).size !== modalities.length) {
+                    throw new BotError("protocol/args-invalid", `bot ${bot.botId} modelInputModalities["${model}"] must include text and may include image`);
                 }
             }
         }

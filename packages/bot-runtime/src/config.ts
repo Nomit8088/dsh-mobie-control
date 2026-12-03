@@ -3,6 +3,7 @@ import {
   BOT_ALLOWED_ATTACHMENT_MIME_TYPES,
   BOT_CAPABILITY_PACKS,
   BOT_DEFAULT_LIMITS,
+  BOT_MODEL_INPUT_MODALITIES,
   BOT_REASONING_EFFORTS,
   BotError,
   isBotId,
@@ -13,6 +14,7 @@ import {
   type BotCapabilityPack,
   type BotDefinitionStatus,
   type BotDescriptor,
+  type BotModelInputModality,
   type BotReasoningEffort,
   type BotTransportKind,
 } from "@dsh-mobile/protocol";
@@ -120,6 +122,8 @@ export interface BotDefinitionConfig {
   readonly allowedModels: readonly string[];
   /** Optional per-model reasoning efforts the user may pick (keys must be in `allowedModels`). */
   readonly modelReasoningEfforts?: Readonly<Record<string, readonly BotReasoningEffort[]>>;
+  /** Input modes verified against each exact model route. Unlisted models accept text only. */
+  readonly modelInputModalities?: Readonly<Record<string, readonly BotModelInputModality[]>>;
   readonly capabilityPacks: readonly BotCapabilityPack[];
   readonly quotas?: Partial<BotActorQuotas>;
   readonly publicMcpServers?: readonly PublicMcpServerConfig[];
@@ -145,6 +149,15 @@ export interface BotRuntimeConfig {
 
 export interface EffectiveBotDefinition extends BotDefinitionConfig {
   readonly personalOwnerAccountId?: string;
+}
+
+export function botModelSupportsImages(bot: BotDefinitionConfig, model: string): boolean {
+  return bot.modelInputModalities?.[model]?.includes("image") === true;
+}
+
+export function resolveBotDefaultModel(bot: EffectiveBotDefinition, allowedModels: readonly string[]): string | null {
+  if (allowedModels.includes(bot.defaultModel)) return bot.defaultModel;
+  return bot.personalOwnerAccountId ? allowedModels[0] ?? null : null;
 }
 
 export function getPersonalBotTemplate(config: BotRuntimeConfig): BotDefinitionConfig | undefined {
@@ -176,6 +189,7 @@ export function resolvePersonalBotDefinition(
     defaultModel: template.defaultModel,
     allowedModels: template.allowedModels,
     ...(template.modelReasoningEfforts !== undefined ? { modelReasoningEfforts: template.modelReasoningEfforts } : {}),
+    ...(template.modelInputModalities !== undefined ? { modelInputModalities: template.modelInputModalities } : {}),
     capabilityPacks: template.capabilityPacks,
     quotas: template.quotas,
     personalOwnerAccountId: definition.ownerAccountId,
@@ -404,6 +418,22 @@ export function validateBotRuntimeConfig(config: BotRuntimeConfig): BotRuntimeCo
             "protocol/args-invalid",
             `bot ${bot.botId} modelReasoningEfforts["${model}"] must be a non-empty list of unique valid efforts`,
           );
+        }
+      }
+    }
+    if (bot.modelInputModalities !== undefined) {
+      const map = bot.modelInputModalities;
+      if (!map || typeof map !== "object" || Array.isArray(map)) {
+        throw new BotError("protocol/args-invalid", `bot ${bot.botId} modelInputModalities must be an object`);
+      }
+      for (const [model, modalities] of Object.entries(map)) {
+        if (!bot.allowedModels.includes(model)) {
+          throw new BotError("turn/model-not-allowed", `bot ${bot.botId} modelInputModalities model "${model}" must be in allowedModels`);
+        }
+        if (!Array.isArray(modalities) || !modalities.includes("text") ||
+            !modalities.every(modality => (BOT_MODEL_INPUT_MODALITIES as readonly unknown[]).includes(modality)) ||
+            new Set(modalities).size !== modalities.length) {
+          throw new BotError("protocol/args-invalid", `bot ${bot.botId} modelInputModalities["${model}"] must include text and may include image`);
         }
       }
     }

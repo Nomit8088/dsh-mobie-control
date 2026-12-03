@@ -1,20 +1,26 @@
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, unlinkSync } from "node:fs";
 import { createServer as createHttpServer } from "node:http";
 import { connect as netConnect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, test } from "node:test";
+import { LibSQLStore } from "@mastra/libsql";
 import { WebSocket } from "ws";
 import {
   BOT_CAP_BROWSER,
+  BOT_CAP_CHAT_FEATURES,
   BOT_CAP_CORE,
   BOT_CAP_GOOGLE_CONNECTION,
   BOT_CAP_PERSONAL_SETTINGS,
   BOT_CAP_REASONING,
+  BOT_CAP_RECENT_HISTORY,
   BOT_CAP_SCHEDULES,
   BOT_CAP_SEARCH,
+  BOT_CAP_TURN_SOURCES,
+  BOT_CAP_TURN_STATUS,
+  BOT_DEFAULT_LIMITS,
   BOT_NODE_PROOF_HEADER,
   PLATFORM_BOT_NODE_CHALLENGES_PATH,
   PLATFORM_BOT_NODE_CONNECTIONS_PATH,
@@ -22,6 +28,7 @@ import {
   b64urlEncode,
   base64Decode,
   base64Encode,
+  botMainThreadId,
   computeBotBindingId,
   encodeBotFrame,
   parseBotServerFrame,
@@ -178,7 +185,9 @@ function createSlowOrScriptedModel(handler) {
   };
 }
 
-function createE2eHarness(modelHandler, { personal = false, ownerAccountId, defaultQuotas, botPatch, providers, realModels = false, platformSync, google } = {}) {
+function createE2eHarness(modelHandler, {
+  personal = false, ownerAccountId, defaultQuotas, botPatch, providers, realModels = false, platformSync, google, defaultSearch, searchByBot,
+} = {}) {
   const dir = mkdtempSync(join(tmpdir(), "cetus-m1-e2e-"));
   const baseNow = Date.now();
   let currentNow = baseNow;
@@ -358,6 +367,8 @@ function createE2eHarness(modelHandler, { personal = false, ownerAccountId, defa
     getTime,
     platformSync,
     google,
+    defaultSearch,
+    searchByBot,
     ...(realModels ? {} : { modelResolver: () => model }),
     accessCheckIntervalMs: 100,
     schedulerTickIntervalMs: 500,
@@ -405,6 +416,378 @@ function createE2eHarness(modelHandler, { personal = false, ownerAccountId, defa
     },
   };
 }
+
+describe("bot/turn/status", () => {
+  test("reports durable status after startup reconciliation within the authenticated scope", async t => {
+    let modelCalls = 0;
+    const fx = createE2eHarness(async () => { modelCalls++; });
+    t.after(() => fx.cleanup());
+    const { ledger } = fx.runtime;
+    const threadId = botMainThreadId(fx.botId, fx.accountId);
+    const seed = (requestId, scope = {}) => {
+      const turnId = `turn_${requestId}`;
+      const result = ledger.beginTurnIntent({
+        botId: fx.botId, accountId: fx.accountId, threadId, requestId, turnId,
+        argsDigest: "a".repeat(64), ...scope,
+      });
+      assert.equal(result.kind, "created");
+      return turnId;
+    };
+    const incomplete = seed("ordinary_incomplete");
+    ledger.markTurnDispatched(incomplete);
+    ledger.settleTurn(incomplete, "incomplete", {
+      errorCode: "turn/failed", errorMessage: "process restarted before turn dispatch",
+    });
+    const otherAccount = seed("foreign_account", {
+      accountId: "acc_foreign", threadId: botMainThreadId(fx.botId, "acc_foreign"),
+    });
+    ledger.settleTurn(otherAccount, "completed");
+    const otherBot = seed("foreign_bot", {
+      botId: "bot_foreign", threadId: botMainThreadId("bot_foreign", fx.accountId),
+    });
+    ledger.settleTurn(otherBot, "completed");
+    const otherThread = seed("foreign_thread", { threadId: "another_thread" });
+    ledger.settleTurn(otherThread, "completed");
+    const crashedAfterDispatch = seed("crashed_after_dispatch");
+    ledger.markTurnDispatched(crashedAfterDispatch);
+    ledger.reconcileCrashedTurns();
+    const crashedBeforeDispatch = seed("crashed_before_dispatch");
+
+    const { url } = await fx.runtime.start();
+    const client = createWsTestClient(url);
+    const legacy = createWsTestClient(url);
+    t.after(() => { client.close(); legacy.close(); });
+    await Promise.all([client.waitOpen(), legacy.waitOpen()]);
+    const legacyAccepted = await legacy.handshake(fx.makeAppClient());
+    assert.equal(Object.hasOwn(legacyAccepted.context, "turnStatus"), false);
+    assert.equal((await legacy.rpc("bot/turn/status", { requestId: "missing", threadId })).error.code,
+      "capability/unavailable");
+    const accepted = await client.handshake(fx.makeAppClient(), [BOT_CAP_CORE, BOT_CAP_TURN_STATUS]);
+    assert.equal(accepted.context.turnStatus, true);
+    assert.equal(accepted.context.threadId, threadId);
+
+    const lookup = async (requestId, status, turnId) => {
+      const reply = await client.rpc("bot/turn/status", { requestId, threadId });
+      assert.equal(reply.ok, true, JSON.stringify(reply));
+      assert.deepEqual(reply.value, { requestId, status, ...(turnId ? { turnId } : {}) });
+    };
+    await lookup("ordinary_incomplete", "incomplete", incomplete);
+    await lookup("crashed_after_dispatch", "unknown", crashedAfterDispatch);
+    await lookup("crashed_before_dispatch", "not_dispatched", crashedBeforeDispatch);
+    for (const requestId of ["missing", "foreign_account", "foreign_bot", "foreign_thread"]) {
+      await lookup(requestId, "unknown");
+    }
+    const forged = await client.rpc("bot/turn/status", {
+      requestId: "foreign_account", threadId: botMainThreadId(fx.botId, "acc_foreign"),
+    });
+    assert.equal(forged.error.code, "permission/denied");
+    assert.equal(ledger.getTurnByRequestId(fx.botId, fx.accountId, "missing"), null);
+    assert.equal(modelCalls, 0);
+  });
+
+  test("reports a pending attachment send through preflight, execution, and completion", async t => {
+    const preflightEntered = Promise.withResolvers();
+    const finishPreflight = Promise.withResolvers();
+    const finishModel = Promise.withResolvers();
+    let modelCalls = 0;
+    const fx = createE2eHarness(async controller => {
+      modelCalls++;
+      await finishModel.promise;
+      controller.enqueue({ type: "stream-start", warnings: [] });
+      controller.enqueue({ type: "text-start", id: "reply" });
+      controller.enqueue({ type: "text-delta", id: "reply", delta: "done" });
+      controller.enqueue({ type: "text-end", id: "reply" });
+      controller.enqueue({ type: "finish", finishReason: "stop", usage: { inputTokens: 2, outputTokens: 1, totalTokens: 3 } });
+    });
+    t.after(() => fx.cleanup());
+    const data = Buffer.from("Attachment content");
+    const ref = {
+      attachmentId: "attachment_status", fileName: "note.txt", mimeType: "text/plain",
+      bytes: data.length, sha256: createHash("sha256").update(data).digest("hex"),
+    };
+    const read = t.mock.method(fx.runtime.sandbox, "readAttachment", async () => {
+      preflightEntered.resolve();
+      await finishPreflight.promise;
+      return { ref, data };
+    });
+
+    const { url } = await fx.runtime.start();
+    const sender = createWsTestClient(url);
+    const observer = createWsTestClient(url);
+    t.after(() => { sender.close(); observer.close(); });
+    await Promise.all([sender.waitOpen(), observer.waitOpen()]);
+    await sender.handshake(fx.makeAppClient(), [BOT_CAP_CORE, BOT_CAP_TURN_STATUS]);
+    const accepted = await observer.handshake(fx.makeAppClient(), [BOT_CAP_CORE, BOT_CAP_TURN_STATUS]);
+    const requestId = "attachment_preflight";
+    const args = { requestId, threadId: accepted.context.threadId };
+    const send = sender.rpc("bot/turn/send", { ...args, text: "Read this note", attachments: [ref] });
+    try {
+      await Promise.race([preflightEntered.promise, send.then(reply => assert.fail(`send finished before preflight: ${JSON.stringify(reply)}`))]);
+      assert.equal(fx.runtime.ledger.getTurnByRequestId(fx.botId, fx.accountId, requestId), null);
+      assert.deepEqual((await observer.rpc("bot/turn/status", args)).value, { requestId, status: "running" });
+      assert.equal(read.mock.callCount(), 1);
+      assert.equal(modelCalls, 0);
+
+      finishPreflight.resolve();
+      const reply = await send;
+      assert.equal(reply.ok, true, JSON.stringify(reply));
+      const { turnId } = reply.value;
+      assert.deepEqual((await observer.rpc("bot/turn/status", args)).value, { requestId, turnId, status: "running" });
+      const terminal = sender.waitForFrame(frame => frame.t === "bot/turn/terminal" && frame.turnId === turnId);
+      finishModel.resolve();
+      assert.equal((await terminal).status, "completed");
+      assert.deepEqual((await observer.rpc("bot/turn/status", args)).value, { requestId, turnId, status: "completed" });
+      assert.equal(observer.drainQueued().some(frame => frame.turnId === turnId), false);
+      assert.equal(modelCalls, 1);
+    } finally {
+      finishPreflight.resolve();
+      finishModel.resolve();
+    }
+  });
+});
+
+test("Bot turn sources are scoped to negotiated clients in live pushes, replay, and history", async t => {
+  const fx = createE2eHarness(async () => {});
+  const finish = Promise.withResolvers();
+  t.after(() => { finish.resolve(); return fx.cleanup(); });
+  const sources = [{ kind: "web", label: "Public document", url: `https://example.com/${"x".repeat(975)}` }];
+  const connectorHints = ["google"];
+  const assistantMessageId = "msg_assistant";
+  const createdAt = Date.now();
+  let historyText = "Answer with sources";
+  t.mock.method(fx.runtime.engine, "sendTurnStream", async function* ({ turnId, requestId, scope }) {
+    const { threadId } = scope;
+    yield { type: "started", turnId, requestId, threadId, model: "mock/model-a", startedAt: createdAt };
+    await finish.promise;
+    yield {
+      type: "terminal", turnId, requestId, threadId, status: "completed", text: "Answer with sources",
+      finishedAt: createdAt, assistantMessageId, sources, connectorHints,
+    };
+  });
+  t.mock.method(fx.runtime.engine, "listHistory", async scope => ({
+    threadId: scope.threadId, hasMore: true, nextCursor: "next-page",
+    items: [{ messageId: assistantMessageId, role: "assistant", text: historyText, createdAt, sources, connectorHints }],
+  }));
+  const { url } = await fx.runtime.start();
+  const modern = createWsTestClient(url);
+  const legacy = createWsTestClient(url);
+  t.after(() => { modern.close(); legacy.close(); });
+  await Promise.all([modern.waitOpen(), legacy.waitOpen()]);
+  const accepted = await modern.handshake(fx.makeAppClient(), [BOT_CAP_CORE, BOT_CAP_TURN_SOURCES]);
+  assert.equal(accepted.context.turnSources, true);
+  assert.equal(Object.hasOwn((await legacy.handshake(fx.makeAppClient())).context, "turnSources"), false);
+
+  const started = await modern.rpc("bot/turn/send", { requestId: "with_sources", text: "Show sources" });
+  assert.equal(started.ok, true, JSON.stringify(started));
+  const { turnId } = started.value;
+  assert.equal((await legacy.rpc("bot/turn/subscribe", { turnId })).value.active, true);
+  const isTerminal = frame => frame.t === "bot/turn/terminal" && frame.turnId === turnId;
+  const plain = frame => {
+    assert.equal(Object.hasOwn(frame, "assistantMessageId"), false);
+    assert.equal(Object.hasOwn(frame, "sources"), false);
+    assert.equal(Object.hasOwn(frame, "connectorHints"), false);
+  };
+  finish.resolve();
+  const [modernTerminal, legacyTerminal] = await Promise.all([modern.waitForFrame(isTerminal), legacy.waitForFrame(isTerminal)]);
+  assert.equal(modernTerminal.assistantMessageId, assistantMessageId);
+  assert.deepEqual(modernTerminal.sources, sources);
+  assert.deepEqual(modernTerminal.connectorHints, connectorHints);
+  plain(legacyTerminal);
+  assert.equal((await legacy.rpc("bot/turn/subscribe", { turnId, afterSeq: 0 })).value.replayed, 2);
+  plain(await legacy.waitForFrame(isTerminal));
+
+  const modernPage = (await modern.rpc("bot/history")).value;
+  assert.deepEqual(modernPage.items[0].sources, sources);
+  assert.deepEqual(modernPage.items[0].connectorHints, connectorHints);
+  plain((await legacy.rpc("bot/history")).value.items[0]);
+  historyText = "证".repeat(Math.floor((BOT_DEFAULT_LIMITS.maxFrameBytes - 512) / 3));
+  const boundedPage = (await modern.rpc("bot/history")).value;
+  assert.equal(boundedPage.items[0].text, historyText);
+  assert.equal(boundedPage.nextCursor, modernPage.nextCursor);
+  plain(boundedPage.items[0]);
+});
+
+test("negotiated first-use Google hints leave upstream and quota untouched without a grant", async t => {
+  const toolName = "bot_google_workspace";
+  const usage = { inputTokens: 2, outputTokens: 2, totalTokens: 4 };
+  let upstreamCalls = 0;
+  let toolReply;
+  const fx = createE2eHarness((controller, options) => {
+    controller.enqueue({ type: "stream-start", warnings: [] });
+    const last = options.prompt.at(-1);
+    if (last.role !== "tool") {
+      assert.ok(options.tools?.some(tool => tool.name === toolName));
+      controller.enqueue({ type: "tool-call", toolCallId: "google_first_use", toolName, providerExecuted: false,
+        input: JSON.stringify({ action: "search", service: "drive", query: "report" }) });
+      controller.enqueue({ type: "finish", finishReason: "tool-calls", usage });
+      return;
+    }
+    toolReply = JSON.stringify(last);
+    controller.enqueue({ type: "text-start", id: "reply" });
+    controller.enqueue({ type: "text-delta", id: "reply", delta: "Google Drive is unavailable." });
+    controller.enqueue({ type: "text-end", id: "reply" });
+    controller.enqueue({ type: "finish", finishReason: "stop", usage });
+  }, { google: {
+    clientId: "fixture.apps.googleusercontent.com", clientSecret: "fixture-secret", publicOrigin: "https://bot.example.com",
+    encryptionKey: Buffer.alloc(32, 6), fetch: async () => { upstreamCalls++; throw new Error("unexpected Google call"); },
+  } });
+  t.after(() => fx.cleanup());
+  const { url } = await fx.runtime.start();
+  const client = createWsTestClient(url);
+  t.after(() => client.close());
+  await client.waitOpen();
+  await client.handshake(fx.makeAppClient(), [BOT_CAP_CORE, BOT_CAP_SEARCH, BOT_CAP_GOOGLE_CONNECTION, BOT_CAP_TURN_SOURCES]);
+  const started = await client.rpc("bot/turn/send", { requestId: "google_first_use", text: "Find the report in my Google Drive" });
+  assert.equal(started.ok, true, JSON.stringify(started));
+  const terminal = await client.waitForFrame(frame => frame.t === "bot/turn/terminal" && frame.turnId === started.value.turnId);
+  assert.equal(terminal.status, "completed", JSON.stringify(terminal));
+  assert.match(toolReply, /"status":"unavailable"/);
+  assert.deepEqual(terminal.connectorHints, ["google"]);
+  assert.equal(upstreamCalls, 0);
+  assert.equal(fx.runtime.ledger.getDailyUsage(fx.botId, fx.accountId).searchCalls, 0);
+});
+
+test("recent Bot history paginates stable chronological windows within one thread and resource", async t => {
+  const fx = createE2eHarness(async () => {});
+  t.after(() => fx.cleanup());
+  const { url } = await fx.runtime.start();
+  const client = createWsTestClient(url);
+  const legacy = createWsTestClient(url);
+  t.after(() => { client.close(); legacy.close(); });
+  await Promise.all([client.waitOpen(), legacy.waitOpen()]);
+  const accepted = await client.handshake(fx.makeAppClient(), [BOT_CAP_CORE, BOT_CAP_RECENT_HISTORY]);
+  assert.equal(accepted.context.recentHistory, true);
+  const legacyAccepted = await legacy.handshake(fx.makeAppClient());
+  assert.equal(Object.hasOwn(legacyAccepted.context, "recentHistory"), false);
+  assert.equal((await legacy.rpc("bot/history", { order: "recent" })).error.code, "capability/unavailable");
+  const threadId = accepted.context.threadId;
+  const args = { threadId, order: "recent", limit: 2 };
+  const page = async (extra = {}) => {
+    const reply = await client.rpc("bot/history", { ...args, ...extra });
+    assert.equal(reply.ok, true, JSON.stringify(reply));
+    return reply.value;
+  };
+  assert.deepEqual(await page(), { threadId, items: [], nextCursor: null, hasMore: false });
+
+  const local = await fx.runtime.engine.ensureMainThread(fx.botId, fx.accountId);
+  const foreign = await fx.runtime.engine.ensureMainThread(fx.botId, "acc_foreign");
+  const store = new LibSQLStore({ id: "recent-history-fixture", url: `file:${join(fx.dir, "mastra.sqlite")}`, disableInit: true });
+  try {
+    const memory = await store.getStore("memory");
+    const timestamp = Date.UTC(2026, 0, 1);
+    const message = (id, offset, coordinates = local) => ({
+      id, role: "user", content: { format: 2, parts: [{ type: "text", text: `Message ${id}` }] },
+      createdAt: new Date(timestamp + offset), ...coordinates,
+    });
+    await memory.saveMessages({ messages: [
+      message("old_1", 1), message("old_2", 2), message("tie_c", 3), message("tie_a", 3),
+      message("tie_b", 3), message("latest", 4), message("foreign_thread", 5, foreign),
+      message("foreign_resource", 6, { threadId, resourceId: foreign.resourceId }),
+    ] });
+    const ids = result => result.items.map(item => item.messageId);
+    const first = await page();
+    assert.deepEqual(ids(first), ["tie_c", "latest"]);
+    assert.equal(first.items[0].text, "Message tie_c");
+    assert.equal(first.hasMore, true);
+    assert.ok(first.nextCursor);
+
+    await memory.saveMessages({ messages: [message("new_write", 7), message("tie_z", 3)] });
+    const second = await page({ cursor: first.nextCursor });
+    assert.deepEqual(ids(second), ["tie_a", "tie_b"]);
+    assert.equal(second.hasMore, true);
+    const third = await page({ cursor: second.nextCursor });
+    assert.deepEqual(ids(third), ["old_1", "old_2"]);
+    assert.equal(third.hasMore, false);
+    assert.equal(third.nextCursor, null);
+    assert.deepEqual(ids(await page()), ["latest", "new_write"]);
+
+    for (const cursor of ["2", "before:***", `before:${Buffer.from("foreign_thread").toString("base64url")}`,
+      `before:${Buffer.from("foreign_resource").toString("base64url")}`]) {
+      assert.equal((await client.rpc("bot/history", { ...args, cursor })).error.code, "protocol/args-invalid");
+    }
+    assert.equal((await client.rpc("bot/history", { ...args, threadId: foreign.threadId })).error.code, "permission/denied");
+    const legacyFirst = (await legacy.rpc("bot/history", { limit: 1 })).value;
+    assert.deepEqual(ids(legacyFirst), ["old_1"]);
+    assert.equal(legacyFirst.nextCursor, "1");
+    assert.deepEqual(ids((await legacy.rpc("bot/history", { limit: 1, cursor: legacyFirst.nextCursor })).value), ["old_2"]);
+  } finally {
+    await store.close();
+  }
+});
+
+test("a personal Bot searches, reads the linked source and reports its shared web quota over chat", async t => {
+  const source = "https://news.example.com/announcement";
+  const excerpt = "The public notice confirms Project Quartz for Friday.";
+  const webCalls = [];
+  let modelCalls = 0;
+  const usage = { inputTokens: 5, outputTokens: 4, totalTokens: 9 };
+  const fx = createE2eHarness(async (controller, options) => {
+    const prompt = JSON.stringify(options.prompt);
+    const step = ++modelCalls;
+    assert.match(prompt, /verify current or time-sensitive facts/);
+    controller.enqueue({ type: "stream-start", warnings: [] });
+    if (step === 3 || step === 5) {
+      if (step === 3) assert.ok(prompt.includes(excerpt));
+      else assert.match(prompt, /search\/quota-exceeded/);
+      controller.enqueue({ type: "text-start", id: "reply" });
+      controller.enqueue({ type: "text-delta", id: "reply", delta: step === 5
+        ? "Web quota reached" : `Project Quartz is on Friday. [Source](${source})` });
+      controller.enqueue({ type: "text-end", id: "reply" });
+      controller.enqueue({ type: "finish", finishReason: "stop", usage });
+      return;
+    }
+    const read = step === 2;
+    if (read) assert.match(prompt, /Quartz official notice/);
+    controller.enqueue({ type: "tool-call", toolCallId: `web_call_${step}`,
+      toolName: read ? "bot_read_public_url" : "bot_web_search",
+      input: JSON.stringify(read ? { url: source } : { query: "Quartz Friday" }), providerExecuted: false });
+    controller.enqueue({ type: "finish", finishReason: "tool-calls", usage });
+  }, {
+    personal: true,
+    defaultQuotas: { maxDailySearches: 2 },
+    searchByBot: { bot_assistant: {
+      backend: async ({ query }) => {
+        webCalls.push(query);
+        return [{ title: "Quartz official notice", url: source, snippet: "Notice for Project Quartz" }];
+      },
+      fetchReader: async ({ url }) => {
+        webCalls.push(url);
+        return { title: "Quartz official notice", url, text: excerpt, truncated: false };
+      },
+    } },
+  });
+  t.after(() => fx.cleanup());
+  const { url } = await fx.runtime.start();
+  const client = createWsTestClient(url);
+  t.after(() => client.close());
+  await client.waitOpen();
+  const accepted = await client.handshake(fx.makeAppClient(), [BOT_CAP_CORE, BOT_CAP_SEARCH, BOT_CAP_CHAT_FEATURES, BOT_CAP_TURN_SOURCES, BOT_CAP_RECENT_HISTORY]);
+  assert.equal(accepted.context.chatFeatures.webSearch, "available");
+  assert.equal(accepted.context.chatFeatures.webRead, "available");
+  const first = await client.rpc("bot/turn/send", { requestId: "find_notice", text: "Check the latest official news about Quartz" });
+  assert.equal(first.ok, true, JSON.stringify(first));
+  const terminal = await client.waitForFrame(frame => frame.t === "bot/turn/terminal" && frame.turnId === first.value.turnId);
+  assert.equal(terminal.status, "completed", JSON.stringify(terminal));
+  assert.equal(terminal.text, `Project Quartz is on Friday. [Source](${source})`);
+  const sources = [{ kind: "web", label: "Quartz official notice", url: source }];
+  assert.deepEqual(terminal.sources, sources);
+  assert.ok(terminal.assistantMessageId);
+  const history = await client.rpc("bot/history", { order: "recent", limit: 10 });
+  assert.equal(history.ok, true);
+  const answer = history.value.items.find(item => item.messageId === terminal.assistantMessageId);
+  assert.equal(answer?.role, "assistant");
+  assert.deepEqual(answer?.sources, sources);
+  assert.equal(JSON.stringify(answer?.sources).includes(excerpt), false);
+  assert.deepEqual(webCalls, ["Quartz Friday", source]);
+
+  const next = await client.rpc("bot/turn/send", { requestId: "next_notice", text: "Check again for new Quartz news" });
+  assert.equal(next.ok, true, JSON.stringify(next));
+  const quotaTerminal = await client.waitForFrame(frame => frame.t === "bot/turn/terminal" && frame.turnId === next.value.turnId);
+  assert.equal(quotaTerminal.text, "Web quota reached");
+  const progress = client.drainQueued().filter(frame => frame.t === "bot/tool/progress" && frame.turnId === next.value.turnId);
+  assert.ok(progress.some(frame => frame.phase === "failed" && frame.summary === "今日联网查询额度已用完。"), JSON.stringify(progress));
+  assert.deepEqual(webCalls, ["Quartz Friday", source]);
+});
 
 test("GitHub connection search uses the interactive lease, signed node request and current search scope", async t => {
   const toolId = "bot_github_connection_search";
@@ -1988,6 +2371,144 @@ async function runTurn(client, requestId) {
   const terminal = await client.waitForFrame(f => f.t === "bot/turn/terminal" && f.turnId === sent.value.turnId, 15_000);
   assert.equal(terminal.status, "completed");
 }
+
+test("attachment turns send image bytes and file-only facts through the actual HTTP model adapter", async t => {
+  const image = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==", "base64");
+  const imageUrl = `data:image/png;base64,${image.toString("base64")}`;
+  const fact = "The project safe word is JASMINE-2749.";
+  const bodies = [];
+  const provider = createHttpServer((req, res) => {
+    const chunks = [];
+    req.on("data", chunk => chunks.push(chunk));
+    req.on("end", () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      bodies.push(body);
+      const wire = JSON.stringify(body.messages);
+      const answer = wire.includes(fact) ? "JASMINE-2749" : wire.includes(imageUrl) ? "image received" : "plain turn";
+      const chunk = (delta, finish, extra = {}) => `data: ${JSON.stringify({
+        id: "chatcmpl-attachment", object: "chat.completion.chunk", created: 1, model: body.model,
+        choices: [{ index: 0, delta, finish_reason: finish }], ...extra,
+      })}\n\n`;
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      const needsApproval = wire.includes("CASE_ATTACHMENT_APPROVAL") && body.messages.at(-1)?.role !== "tool";
+      if (needsApproval) {
+        res.write(chunk({ role: "assistant", tool_calls: [{
+          index: 0, id: "attachment-approval", type: "function", function: {
+            name: "bot_schedule_create",
+            arguments: JSON.stringify({ name: "attachment-schedule", cron: "0 8 * * *", prompt: "Daily digest" }),
+          },
+        }] }, null));
+      } else {
+        res.write(chunk({ role: "assistant", content: answer }, null));
+      }
+      res.write(chunk({}, needsApproval ? "tool_calls" : "stop", { usage: { prompt_tokens: 13, completion_tokens: 2, total_tokens: 15 } }));
+      res.end("data: [DONE]\n\n");
+    });
+  });
+  await new Promise(resolve => provider.listen(0, "127.0.0.1", resolve));
+  t.after(() => provider.close());
+  const textModel = "mockprov/text";
+  const visionModel = "mockprov/vision";
+  const models = [textModel, visionModel];
+  const fx = createE2eHarness(async () => {}, {
+    realModels: true,
+    providers: { mockprov: { providerId: "mockprov", apiKey: "k", baseUrl: `http://127.0.0.1:${provider.address().port}/v1` } },
+    botPatch: { defaultModel: textModel, allowedModels: models, modelInputModalities: { [visionModel]: ["text", "image"] } },
+  });
+  t.after(() => fx.cleanup());
+  fx.runtime.admission.applySignedPolicy(fx.makePolicy({ bots: [{
+    botId: fx.botId, status: "enabled", definitionRevision: 1, allowedModels: models, capabilityPacks: ["core", "search"],
+  }] }));
+  const { url } = await fx.runtime.start();
+  const client = createWsTestClient(url);
+  t.after(() => client.close());
+  await client.waitOpen();
+  await client.handshake(fx.makeAppClient(), [BOT_CAP_CORE, BOT_CAP_SCHEDULES, BOT_CAP_TURN_SOURCES]);
+
+  const upload = async (uploadId, fileName, mimeType, data) => {
+    const sha256 = createHash("sha256").update(data).digest("hex");
+    assert.equal((await client.rpc("bot/attachment/begin", { uploadId, fileName, mimeType, totalBytes: data.length, sha256 })).ok, true);
+    assert.equal((await client.rpc("bot/attachment/chunk", { uploadId, seq: 0, data: base64Encode(data) })).ok, true);
+    const committed = await client.rpc("bot/attachment/commit", { uploadId, sha256 });
+    assert.equal(committed.ok, true);
+    return committed.value.attachment;
+  };
+  const send = async args => {
+    const sent = await client.rpc("bot/turn/send", args);
+    assert.equal(sent.ok, true, JSON.stringify(sent));
+    const terminal = await client.waitForFrame(f => f.t === "bot/turn/terminal" && f.turnId === sent.value.turnId);
+    assert.equal(terminal.status, "completed", JSON.stringify(terminal));
+    assert.equal(terminal.usage.totalTokens, 15);
+    return terminal;
+  };
+
+  const picture = await upload("att_picture", "picture.png", "image/png", image);
+  const unsupportedArgs = { requestId: "image_text_model", text: "Describe the picture", attachments: [picture] };
+  const rejected = await client.rpc("bot/turn/send", unsupportedArgs);
+  assert.equal(rejected.error.code, "capability/unavailable");
+  assert.equal(fx.runtime.ledger.getTurnByRequestId(fx.botId, fx.accountId, unsupportedArgs.requestId), null);
+  assert.equal(bodies.length, 0);
+
+  const pictureArgs = { ...unsupportedArgs, modelOverride: visionModel };
+  const pictureTurn = await send(pictureArgs);
+  assert.equal(pictureTurn.text, "image received");
+  assert.deepEqual(pictureTurn.sources, [{ kind: "attachment", label: "picture.png" }]);
+  const picturePayload = bodies[0].messages.filter(message => message.role === "user").flatMap(message => message.content);
+  assert.equal(picturePayload.find(part => part.type === "image_url")?.image_url.url, imageUrl);
+  // A settled request is replayable even when the committed file is unavailable later.
+  unlinkSync(join(fx.dir, "bots", fx.botId, "users", fx.accountId, "attachments", `${picture.attachmentId}.bin`));
+  const replay = await client.rpc("bot/turn/send", pictureArgs);
+  assert.equal(replay.value.replayed, true);
+  assert.equal(replay.value.turnId, pictureTurn.turnId);
+  assert.equal(bodies.length, 1);
+
+  const document = await upload("att_fact", "fact.txt", "text/plain", Buffer.from(fact));
+  const fileTurn = await send({ requestId: "file_only_fact", text: "", attachments: [document] });
+  assert.equal(fileTurn.text, "JASMINE-2749");
+  const documentWire = JSON.stringify(bodies[1].messages);
+  assert.ok(documentWire.includes(fact));
+  assert.equal(documentWire.includes(imageUrl), false);
+
+  await runTurn(client, "without_attachments");
+  const laterWire = JSON.stringify(bodies[2].messages);
+  assert.equal(laterWire.includes(imageUrl), false);
+  assert.equal(laterWire.includes(fact), false);
+  assert.ok(laterWire.includes("fact.txt"));
+  const history = await client.rpc("bot/history", { limit: 20 });
+  assert.equal(history.ok, true);
+  assert.deepEqual(history.value.items.find(item => item.messageId === fileTurn.assistantMessageId)?.sources,
+    [{ kind: "attachment", label: "fact.txt" }]);
+  const savedUserContent = JSON.stringify(history.value.items.filter(item => item.role === "user"));
+  assert.ok(savedUserContent.includes("picture.png") && savedUserContent.includes("fact.txt"));
+  assert.equal(savedUserContent.includes(image.toString("base64")), false);
+  assert.equal(savedUserContent.includes(fact), false);
+  const assertCleanStorage = () => {
+    for (const name of readdirSync(fx.dir).filter(name => name.startsWith("mastra.sqlite"))) {
+      const db = readFileSync(join(fx.dir, name));
+      assert.equal(db.includes(image.toString("base64")), false, `${name} retained image bytes`);
+      assert.equal(db.includes(fact), false, `${name} retained document content`);
+    }
+  };
+  assertCleanStorage();
+
+  const approvalPicture = await upload("att_approval_picture", "schedule.png", "image/png", image);
+  const approvalTurn = await client.rpc("bot/turn/send", {
+    requestId: "attachment_approval", text: "CASE_ATTACHMENT_APPROVAL", modelOverride: visionModel, attachments: [approvalPicture],
+  });
+  assert.equal(approvalTurn.ok, true);
+  const { confirmation } = await client.waitForFrame(frame => frame.t === "bot/confirm/request");
+  assertCleanStorage();
+  assert.equal((await client.rpc("bot/confirm/respond", {
+    confirmId: confirmation.confirmId, turnId: confirmation.turnId, toolCallId: confirmation.toolCallId,
+    argsDigest: confirmation.argsDigest, decision: { approved: false },
+  })).ok, true);
+  const resumed = await client.waitForFrame(frame => frame.t === "bot/turn/terminal" && frame.turnId === approvalTurn.value.turnId);
+  assert.equal(resumed.status, "completed", JSON.stringify(resumed));
+  assert.equal(resumed.text, "image received");
+  assert.ok(JSON.stringify(bodies[3].messages).includes(imageUrl));
+  assert.ok(JSON.stringify(bodies[4].messages).includes(imageUrl));
+  assertCleanStorage();
+});
 
 describe("Bot reasoning effort (bot/v1/reasoning)", () => {
   test("model/set gates the effort on the negotiated cap, validates it per model, and the turn forwards it", async t => {
