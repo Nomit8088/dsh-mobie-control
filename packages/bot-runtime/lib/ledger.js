@@ -1,5 +1,6 @@
 import { DatabaseSync } from "node:sqlite";
 import { BOT_DEFAULT_LIMITS, BOT_REASONING_EFFORTS, BotError, parseBotLoginRevocation, parseBotPersonalSettings, parseBotSigned, parseTrustState, trustEffectiveKeyset, } from "@dsh-mobile/protocol";
+import { BotGoogleStore } from "./google-store.js";
 export const DEFAULT_MAX_ACTIVE_SCHEDULES = 5;
 export const DEFAULT_MIN_SCHEDULE_INTERVAL_SEC = 1800; // 30 minutes
 // ---------------------------------------------------------------------------
@@ -190,12 +191,14 @@ function sanitizeAuditField(value, maxLen) {
  */
 export class BotLedger {
     #db;
+    google;
     #closed = false;
     constructor(dbPath) {
         this.#db = new DatabaseSync(dbPath);
         this.#db.exec("PRAGMA journal_mode = WAL;");
         this.#db.exec("PRAGMA foreign_keys = ON;");
         this.#db.exec("PRAGMA busy_timeout = 5000;");
+        this.google = new BotGoogleStore(this.#db);
         this.#db.exec(`
       CREATE TABLE IF NOT EXISTS node_trust_state (
         id INTEGER PRIMARY KEY CHECK (id = 1),

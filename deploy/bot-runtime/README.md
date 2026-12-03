@@ -4,7 +4,7 @@
 
 ## 安全与架构边界
 
-1. **与 Gateway 公网 origin 严格分离**：Gateway 主反代（`deploy/Caddyfile`）拒绝一切 WebSocket 升级；Bot 节点的 `/bot/v1` WSS 必须通过独立子域名暴露（见 [Caddyfile.bot.example](./Caddyfile.bot.example)），且公网仅放行 `/bot/v1`，屏蔽 `/healthz` 与其他内部路径。
+1. **与 Gateway 公网 origin 严格分离**：Gateway 主反代（`deploy/Caddyfile`）拒绝一切 WebSocket 升级；Bot 节点的 `/bot/v1` WSS 必须通过独立子域名暴露（见 [Caddyfile.bot.example](./Caddyfile.bot.example)），公网放行 `/bot/v1`，启用 Google 时另放行专用 OAuth 回调。`/healthz` 和其他内部路径仍只供节点侧使用。
 2. **非 root 最小权限**：容器固定以 `10001:10001` 运行，应用层只读挂载（`read_only: true`、`cap_drop: [ALL]`、`no-new-privileges:true`），严禁挂载宿主机家目录、SSH 密钥或 `/var/run/docker.sock`。
 3. **单写者约束**：`ledger.sqlite` 与 `mastra.sqlite` 均使用本地 SQLite WAL，同一数据卷严禁多副本并发写入（`replicas: 1`）。
 4. **零敏感信息外泄**：Bot 系统提示词（`systemPrompt`）与模型供应商 API Key 仅存放于 Bot 节点本地 `/etc/cetus-bot/` 与本地环境变量中，绝不上传至 Gateway。
@@ -45,6 +45,15 @@
    - 审核通过后，Bot 节点自动上报脱敏 Bot 目录并开始长轮询策略快照。
    - 在「Bot 访问」视图中为目标账号勾选授权（首次授予某账号 Bot 权限时界面会提示最低所需 App 版本）。
    - 如需开放个人 Bot 自建，进入目标账号详情 →「个人 Bot」→「自建资格设置」，选择已声明个人模板的在线节点与模板、设置名额并保存。节点启动时会在 `personal/sync` 中声明 `personalBotTemplateId`；未声明或模板失效的节点不会出现在可选列表。
+
+## Google 连接器
+
+每个 Bot 节点使用自备的 Google Cloud OAuth 客户端。用户在 Cetus 内为当前 Bot 开启所需服务。凭据和 Google API 调用由这个节点负责。[Orca 的自托管方案](https://orca.dev/docs/bots/connectors#google)
+
+1. 在 Google Cloud 项目启用所需的 Gmail API、Google Calendar API 和 Google Drive API，配置 OAuth 同意屏幕，并创建类型为 **Web application** 的 OAuth 客户端。把 `https://<Bot 公网域名>/oauth/google/callback` 加入获授权的重定向 URI。外部应用处于测试模式时须列入测试用户，该模式下包含 Workspace 范围的授权通常七天后需要重连。面向更广泛用户发布时，按 Google 当前规定完成所需的验证。[Google OAuth](https://developers.google.com/identity/protocols/oauth2/web-server) · [令牌有效期](https://developers.google.com/identity/protocols/oauth2#expiration)
+2. 按[环境模板](.env.example)填写 `BOT_GOOGLE_PUBLIC_ORIGIN`、`BOT_GOOGLE_CLIENT_ID`、`BOT_GOOGLE_CLIENT_SECRET_FILE` 和 `BOT_GOOGLE_ENCRYPTION_KEY_FILE`。Origin 使用节点的公网 HTTPS 域名。Secret 文件只含 Google 客户端密钥，加密密钥文件只含 32 字节随机数的 base64url 编码（无填充）。两个文件都应由容器 UID `10001` 读取，并限制访问。恢复节点备份时须有原加密密钥。
+3. 在 Bot 域名的反代配置中加入 [Google 回调路由](./Caddyfile.bot.example)，关闭该路由的访问日志以免写入 OAuth 授权码和 `state`。重建并启动 Bot 节点。Google 可在协商了 `search` 的 Bot 上使用。四项全部省略时节点关闭 Google。
+4. 在 Cetus 打开「Bot 设置与详情 → Google」，选择要连接的服务，完成 Google 同意页并返回 Cetus，然后为该 Bot 保存访问权限。可在聊天里试问「查找标题包含预算的 Drive 文件」或「我接下来有哪些日程」。[App 使用](../../docs/app/usage.md#连接应用)
 
 ## 一致性在线备份与恢复
 

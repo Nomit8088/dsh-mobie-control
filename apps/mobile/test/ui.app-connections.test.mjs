@@ -3,11 +3,13 @@ import test from "node:test";
 import { readFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import ts from "typescript";
+import { BOT_CAP_GOOGLE_CONNECTION } from "@dsh-mobile/protocol";
 
 const source = new URL("../src/", import.meta.url);
 const root = new URL("screens/AppConnectionsScreen.tsx", source).href;
 const modules = new Set([
   root, new URL("screens/AppConnectionManagement.tsx", source).href,
+  new URL("screens/BotGoogleConnectionScreen.tsx", source).href,
   new URL("screens/useAppConnections.ts", source).href, new URL("ui/codex/usePlatformAction.ts", source).href,
 ]);
 const mocks = {
@@ -59,6 +61,11 @@ const initial = { action: "list", enabledConnectors: ["github"], connections: []
 const connector = { connectionId: "connection", connectorId: "github", label: "alice", revision: 1, state: "connected", grants: [] };
 const research = { nodeId: "node1", botId: "research", displayName: "研究 Bot" };
 const support = { nodeId: "node2", botId: "research", displayName: "支持 Bot" };
+const googleUrl = "https://accounts.google.com/o/oauth2/v2/auth?state=demo";
+const googleAuth = (overrides = {}) => ({
+  leaseId: "lease1", registrationId: "registration", authEpoch: { account: 1, node: 1, registration: 1, botGrant: 1 },
+  negotiatedCaps: [BOT_CAP_GOOGLE_CONNECTION], googleConnection: true, ...overrides,
+});
 const ok = value => ({ ok: true, value });
 const unchanged = (left, right) => left && right && left.length === right.length && left.every((value, i) => Object.is(value, right[i]));
 
@@ -66,10 +73,11 @@ function fixture() {
   let registration = { registrationId: "registration", epoch: 1 };
   let session = { platformOrigin: "https://cetus.example", platformId: "platform", accountId: "alice", loginSessionId: "alice-login",
     deviceId: "device", deviceKeyFingerprint: "key" };
-  let current, cursor, tree, closed = false, alert, settingsTarget, settingsOpen = false;
-  const listeners = new Set(), fibers = new Map(), effects = [], requests = [], urls = [];
+  let current, cursor, tree, closed = false, alert, settingsTarget, settingsOpen = false, active = null;
+  const listeners = new Set(), fibers = new Map(), effects = [], requests = [], googleRequests = [], urls = [];
   const noSubscription = () => () => {};
   let handle = () => ok(initial), open = () => Promise.resolve();
+  let handleGoogle = () => Promise.resolve({ action: "view", connection: null });
   const client = { getAuthorizedSession: () => session, subscribeSession: noSubscription, subscribeAccountProfile: noSubscription,
     getAccountProfile: () => session && { accountId: session.accountId, displayName: session.accountId },
     appConnectionRequest: async (registrationId, input, options) => {
@@ -77,12 +85,20 @@ function fixture() {
       return handle(input);
     },
   };
+  const botStore = {
+    getSnapshot: () => ({ active }), subscribe: noSubscription,
+    isCurrentGoogleConnection: context => context === active?.context && active.connectionState === "connected",
+    googleConnection: async (context, input, signal) => {
+      googleRequests.push({ context, input, signal });
+      return handleGoogle(input);
+    },
+  };
   const runtime = {
-    store: { deps: { platformOverlay: { getApprovedRegistration: () => registration, subscribeApprovedRegistration: noSubscription } } },
+    store: { deps: { botStore, platformOverlay: { getApprovedRegistration: () => registration, subscribeApprovedRegistration: noSubscription } } },
     appState: "active",
     listen(fn) { listeners.add(fn); return { remove: () => listeners.delete(fn) }; },
     openUrl(url) { urls.push(url); return open(); },
-    alert(_, __, choices) { alert = choices; },
+    alert(title, message, choices) { alert = { title, message, choices }; },
     useState(initialValue) {
       const fiber = current, index = cursor++;
       if (!(index in fiber)) fiber[index] = typeof initialValue === "function" ? initialValue() : initialValue;
@@ -161,13 +177,16 @@ function fixture() {
     return result;
   }
   async function press(label) { const node = get(label); assert.ok(!node.disabled); node.onPress(); await flush(); }
-  async function confirm() { alert.at(-1).onPress(); alert = null; await flush(); }
+  async function confirm() { alert.choices.at(-1).onPress(); alert = null; await flush(); }
   async function back() { nodes().find(node => node.type === "ManagementPage").props.onBack(); await flush(); }
   function appState(value) { runtime.appState = value; for (const callback of listeners) callback(value); }
-  return { requests, urls, get, lookup, text, press, confirm, back, appState, flush,
+  return { requests, googleRequests, urls, get, lookup, text, press, confirm, back, appState, flush,
+    getAlert: () => alert,
     openSettings: target => { settingsTarget = target; settingsOpen = true; },
     setHandler: value => { handle = value; }, setOpen: value => { open = value; },
     setRegistration: value => { registration = value; }, setSession: value => { session = value; },
+    setGoogleHandler: value => { handleGoogle = value; },
+    setGoogleBot: (target, context = googleAuth()) => { active = target ? { ...target, context, connectionState: "connected" } : null; },
     dispose: () => { closed = true; repaint(); delete globalThis.connectionTest; },
     actions: () => requests.map(record => record.input.action),
   };
@@ -180,7 +199,9 @@ test("connector catalog retains legacy rows and a failed refresh clears the prev
     await f.flush();
     assert.ok(f.get("已连接"));
     assert.ok(f.get("GitHub"));
-    assert.ok(f.get("Gmail"));
+    assert.ok(f.get("Hacker News"));
+    assert.equal(f.lookup("Google"), undefined);
+    assert.equal(f.lookup("Gmail"), undefined);
     await f.press("已连接");
     assert.match(f.text(), /当前平台版本暂不支持/);
     f.setHandler(() => ok({ ...initial, connections: [connector] }));
@@ -287,9 +308,10 @@ test("Bot settings opens GitHub directly and keeps grants scoped to that Bot", a
     await f.back();
     await f.press("更多连接器");
     assert.equal(f.get("GitHub").value, "已授权 1 个仓库");
-    assert.equal(f.get("Gmail").value, "待接入");
-    await f.press("Gmail");
-    assert.match(f.text(), /此连接器尚未接入/);
+    assert.equal(f.lookup("Gmail"), undefined);
+    await f.press("Google");
+    assert.match(f.text(), /请连接此 Bot 后管理 Google/);
+    assert.equal(f.googleRequests.length, 0);
     await f.back();
     await f.press("GitHub");
     await f.press("撤销此 Bot 的访问");
@@ -355,4 +377,166 @@ test("registration refresh and account switch discard previous page data and lat
     assert.equal(f.text(), "");
     assert.equal(f.requests[2].options.registrationIsCurrent(), false);
   } finally { pending.resolve(); f.dispose(); }
+});
+
+test("Google OAuth accepts partial consent and keeps per-Bot grants separate from node-account disconnect", async () => {
+  const f = fixture();
+  try {
+    f.openSettings(support);
+    f.setGoogleBot(support);
+    const attemptId = "attempt_1";
+    let connection = null, state = "pending";
+    f.setGoogleHandler(input => {
+      const { action } = input;
+      switch (action) {
+        case "view": return { action, connection };
+        case "start": return { action, attemptId, authorizationUrl: googleUrl, expiresAt: Date.now() + 60_000 };
+        case "status": assert.equal(input.attemptId, attemptId); return { action, state };
+        case "grant":
+          assert.equal(input.revision, connection.revision);
+          connection = { ...connection, revision: input.revision + 1, grantedServices: input.services };
+          return { action, connection };
+        case "disconnect":
+          assert.equal(input.revision, connection.revision);
+          connection = null;
+          return { action, connection };
+        default: assert.fail(`Unexpected Google action ${action}`);
+      }
+    });
+    await f.flush();
+    await f.press("Google");
+    assert.equal(f.get("当前 Bot").value, "支持 Bot");
+    assert.equal(f.get("连接 Google").disabled, true);
+    assert.match(f.get("Gmail").subtitle, /整个邮箱/);
+    assert.match(f.get("Google Calendar").subtitle, /主日历/);
+    assert.match(f.get("Google Drive").subtitle, /账号可访问.*文档和纯文本/);
+    f.get("请求 Google 授权 Gmail").onValueChange(true);
+    f.get("请求 Google 授权 Google Drive").onValueChange(true);
+    await f.flush();
+    await f.press("连接 Google");
+    assert.deepEqual(f.urls, [googleUrl]);
+    assert.deepEqual(f.googleRequests.at(-1).input, { action: "start", services: ["gmail", "drive"] });
+    f.appState("background");
+    f.appState("active");
+    await f.flush();
+    assert.match(f.text(), /尚未完成授权/);
+    state = "connected";
+    connection = { email: "alice@example.com", revision: 1, state: "connected", services: ["gmail"], grantedServices: [] };
+    await f.press("检查授权结果");
+    assert.match(f.text(), /只批准了部分服务/);
+    assert.equal(f.get("alice@example.com").value, "已连接");
+    assert.equal(f.lookup("允许此 Bot 访问 Google Drive"), undefined);
+    assert.equal(f.get("允许此 Bot 访问 Gmail").value, false);
+    assert.equal(f.get("保存此 Bot 的访问权限").disabled, true);
+    f.get("允许此 Bot 访问 Gmail").onValueChange(true);
+    await f.flush();
+    await f.press("保存此 Bot 的访问权限");
+    assert.deepEqual(f.googleRequests.at(-1).input, { action: "grant", revision: 1, services: ["gmail"] });
+    await f.press("撤销此 Bot 的访问");
+    assert.match(f.getAlert().message, /其他 Bot 的授权继续有效/);
+    await f.confirm();
+    assert.deepEqual(f.googleRequests.at(-1).input, { action: "grant", revision: 2, services: [] });
+    assert.equal(f.get("alice@example.com").value, "已连接");
+    await f.press("断开 Google 账号");
+    assert.match(f.getAlert().message, /当前 Cetus 账号在此节点上的所有 Bot/);
+    assert.equal(f.googleRequests.at(-1).input.action, "grant");
+    await f.confirm();
+    assert.deepEqual(f.googleRequests.at(-1).input, { action: "disconnect", revision: 3 });
+    assert.ok(f.get("未连接"));
+    assert.deepEqual(f.requests, [], "The Google page never calls Gateway's connector API");
+  } finally { f.dispose(); }
+});
+
+test("Google requests existing scopes alongside additions and checks or cancels attempts across same-scope socket replacement", async () => {
+  const f = fixture();
+  try {
+    f.openSettings(support);
+    f.setGoogleBot(support);
+    const connection = { email: "alice@example.com", revision: 1, state: "connected", services: ["gmail"], grantedServices: [] };
+    f.setGoogleHandler(({ action }) => action === "view" ? { action, connection }
+      : action === "start" ? { action, attemptId: "attempt_2", authorizationUrl: googleUrl, expiresAt: Date.now() + 60_000 }
+      : { action, state: action === "status" ? "pending" : "cancelled" });
+    await f.flush();
+    await f.press("Google");
+    f.get("请求 Google 授权 Google Calendar").onValueChange(true);
+    await f.flush();
+    await f.press("添加 Google 服务");
+    assert.deepEqual(f.googleRequests.at(-1).input, { action: "start", services: ["gmail", "calendar"] });
+    f.setGoogleBot(null);
+    await f.flush();
+    assert.match(f.text(), /请连接此 Bot/);
+    f.setGoogleBot(support, googleAuth({ leaseId: "lease2" }));
+    await f.flush();
+    assert.deepEqual(f.googleRequests.at(-1).input, { action: "status", attemptId: "attempt_2" });
+    assert.equal(f.googleRequests.at(-1).context.leaseId, "lease2");
+    await f.press("取消本次授权");
+    assert.deepEqual(f.googleRequests.at(-2).input, { action: "cancel", attemptId: "attempt_2" });
+    assert.match(f.text(), /已取消本次 Google 授权/);
+    assert.equal(f.get("alice@example.com").value, "已连接");
+  } finally { f.dispose(); }
+});
+
+test("Google only uses the selected Bot and discards claims from old grants, registrations, and browser responses", async () => {
+  const f = fixture();
+  const pending = Promise.withResolvers();
+  try {
+    f.openSettings(support);
+    f.setGoogleBot(research);
+    await f.flush();
+    await f.press("Google");
+    assert.match(f.text(), /请连接此 Bot/);
+    f.setGoogleBot(support, googleAuth({ googleConnection: undefined }));
+    await f.flush();
+    assert.match(f.text(), /尚未配置 Google 或需要升级/);
+    assert.deepEqual(f.googleRequests, []);
+    f.setGoogleBot(support);
+    f.setGoogleHandler(({ action }) => action === "view" ? { action, connection: null } :
+      { action, attemptId: "attempt_3", authorizationUrl: "https://accounts.google.com.evil.test/o/oauth2/v2/auth?state=demo" });
+    await f.flush();
+    f.get("请求 Google 授权 Gmail").onValueChange(true);
+    await f.flush();
+    await f.press("连接 Google");
+    assert.match(f.text(), /授权链接无效/);
+    assert.deepEqual(f.urls, []);
+    f.setGoogleHandler(({ action }) => action === "view" ? { action, connection: null } :
+      { action, attemptId: "attempt_3", authorizationUrl: googleUrl });
+    await f.press("连接 Google");
+    assert.deepEqual(f.urls, [googleUrl]);
+    f.setGoogleBot(support, googleAuth({ leaseId: "lease2", authEpoch: { account: 1, node: 1, registration: 1, botGrant: 2 } }));
+    await f.flush();
+    assert.equal(f.googleRequests.at(-1).input.action, "view");
+    assert.equal(f.lookup("取消本次授权"), undefined);
+    f.setGoogleHandler(({ action }) => action === "view" ? { action, connection: null } : pending.promise);
+    f.get("请求 Google 授权 Gmail").onValueChange(true);
+    await f.flush();
+    await f.press("连接 Google");
+    const inFlight = f.googleRequests.at(-1);
+    f.setRegistration({ registrationId: "registration", epoch: 2 });
+    f.setGoogleBot(support, googleAuth({ leaseId: "lease3", authEpoch: { account: 1, node: 1, registration: 2, botGrant: 2 } }));
+    await f.flush();
+    assert.equal(inFlight.signal.aborted, true);
+    pending.resolve({ action: "start", attemptId: "attempt_4", authorizationUrl: googleUrl });
+    await f.flush();
+    assert.deepEqual(f.urls, [googleUrl]);
+    assert.equal(f.lookup("取消本次授权"), undefined);
+  } finally { pending.resolve(); f.dispose(); }
+});
+
+test("a stale Google disconnect confirmation cannot dispatch after closing the page", async () => {
+  const f = fixture();
+  try {
+    f.openSettings(support);
+    f.setGoogleBot(support);
+    f.setGoogleHandler(({ action }) => ({ action, connection: {
+      email: "alice@example.com", revision: 1, state: "reauthorize", services: ["gmail"], grantedServices: ["gmail"],
+    } }));
+    await f.flush();
+    await f.press("Google");
+    assert.equal(f.get("alice@example.com").value, "需重新授权");
+    assert.equal(f.get("允许此 Bot 访问 Gmail").disabled, true);
+    await f.press("断开 Google 账号");
+    await f.back();
+    await f.confirm();
+    assert.deepEqual(f.googleRequests.map(record => record.input.action), ["view"]);
+  } finally { f.dispose(); }
 });

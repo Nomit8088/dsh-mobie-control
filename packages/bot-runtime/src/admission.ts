@@ -11,6 +11,7 @@ import {
 import {
   BOT_CAP_BROWSER,
   BOT_CAP_PERSONAL_SETTINGS,
+  BOT_CAP_GOOGLE_CONNECTION,
   BOT_CAP_REASONING,
   BOT_CAP_SCHEDULES,
   BOT_CAP_SEARCH,
@@ -727,8 +728,8 @@ export class BotAdmissionController {
     return this.#getActiveTurnSnapshot ? this.#getActiveTurnSnapshot(botId, accountId) : null;
   }
 
-  createHandshakeSession(): BotNodeHandshakeSession {
-    return new BotNodeHandshakeSession(this);
+  createHandshakeSession(googleConnectionEnabled = false): BotNodeHandshakeSession {
+    return new BotNodeHandshakeSession(this, googleConnectionEnabled);
   }
 }
 
@@ -744,7 +745,7 @@ export class BotNodeHandshakeSession {
   #offerBinding: BotBinding | null = null;
   #offeredCaps: readonly string[] = [];
 
-  constructor(controller: BotAdmissionController) {
+  constructor(controller: BotAdmissionController, private readonly googleConnectionEnabled = false) {
     this.#controller = controller;
   }
 
@@ -1016,6 +1017,7 @@ export class BotNodeHandshakeSession {
     const personal = scope.personalDefinitionRevision !== undefined;
     const negotiatedCaps = this.#offeredCaps.filter(cap => {
       if (cap === BOT_CAP_PERSONAL_SETTINGS) return personal;
+      if (cap === BOT_CAP_GOOGLE_CONNECTION) return this.googleConnectionEnabled && scope.capabilityPacks.includes("search");
       if (!personal) return true;
       if (cap === BOT_CAP_SCHEDULES || cap === BOT_CAP_BROWSER) return false;
       return cap !== BOT_CAP_SEARCH || scope.capabilityPacks.includes("search");
@@ -1033,6 +1035,7 @@ export class BotNodeHandshakeSession {
       bindingId: binding.bindingId,
       threadId: scope.threadId,
       negotiatedCaps,
+      ...(negotiatedCaps.includes(BOT_CAP_GOOGLE_CONNECTION) ? { googleConnection: true as const } : {}),
       limits: {
         maxFrameBytes: BOT_DEFAULT_LIMITS.maxFrameBytes,
         maxAttachmentBytes: BOT_DEFAULT_LIMITS.maxAttachmentBytes,

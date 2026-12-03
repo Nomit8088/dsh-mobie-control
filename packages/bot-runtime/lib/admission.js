@@ -1,5 +1,5 @@
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, sign as cryptoSign, verify as cryptoVerify, } from "node:crypto";
-import { BOT_CAP_BROWSER, BOT_CAP_PERSONAL_SETTINGS, BOT_CAP_REASONING, BOT_CAP_SCHEDULES, BOT_CAP_SEARCH, BOT_DEFAULT_LIMITS, BOT_PROTOCOL_PATH, BOT_PROTOCOL_VERSION, BotError, PLATFORM_CHALLENGE_LIFETIME_MS, b64urlDecode, b64urlEncode, botAuthEpochsEqual, botMainThreadId, botSigningBytes, checkPlatformTime, computeBotBindingId, computeBotOfferDigest, parseBotHandshakeFrame, verifyBotAppProof, verifyBotNodeProof, verifyBotSigned, } from "@dsh-mobile/protocol";
+import { BOT_CAP_BROWSER, BOT_CAP_PERSONAL_SETTINGS, BOT_CAP_GOOGLE_CONNECTION, BOT_CAP_REASONING, BOT_CAP_SCHEDULES, BOT_CAP_SEARCH, BOT_DEFAULT_LIMITS, BOT_PROTOCOL_PATH, BOT_PROTOCOL_VERSION, BotError, PLATFORM_CHALLENGE_LIFETIME_MS, b64urlDecode, b64urlEncode, botAuthEpochsEqual, botMainThreadId, botSigningBytes, checkPlatformTime, computeBotBindingId, computeBotOfferDigest, parseBotHandshakeFrame, verifyBotAppProof, verifyBotNodeProof, verifyBotSigned, } from "@dsh-mobile/protocol";
 import { getEffectiveBotDefinition, resolveBotQuotas, } from "./config.js";
 // ---------------------------------------------------------------------------
 // Node.js Ed25519 / SHA-256 adapters for @dsh-mobile/protocol callbacks
@@ -459,21 +459,23 @@ export class BotAdmissionController {
     getActiveTurnSnapshot(botId, accountId) {
         return this.#getActiveTurnSnapshot ? this.#getActiveTurnSnapshot(botId, accountId) : null;
     }
-    createHandshakeSession() {
-        return new BotNodeHandshakeSession(this);
+    createHandshakeSession(googleConnectionEnabled = false) {
+        return new BotNodeHandshakeSession(this, googleConnectionEnabled);
     }
 }
 // ---------------------------------------------------------------------------
 // Node-side 4-step `/bot/v1` handshake session
 // ---------------------------------------------------------------------------
 export class BotNodeHandshakeSession {
+    googleConnectionEnabled;
     #controller;
     #stage = "offer";
     #expectedAppChallenge = null;
     #verifiedLease = null;
     #offerBinding = null;
     #offeredCaps = [];
-    constructor(controller) {
+    constructor(controller, googleConnectionEnabled = false) {
+        this.googleConnectionEnabled = googleConnectionEnabled;
         this.#controller = controller;
     }
     handleOffer(rawFrame) {
@@ -702,6 +704,8 @@ export class BotNodeHandshakeSession {
         const negotiatedCaps = this.#offeredCaps.filter(cap => {
             if (cap === BOT_CAP_PERSONAL_SETTINGS)
                 return personal;
+            if (cap === BOT_CAP_GOOGLE_CONNECTION)
+                return this.googleConnectionEnabled && scope.capabilityPacks.includes("search");
             if (!personal)
                 return true;
             if (cap === BOT_CAP_SCHEDULES || cap === BOT_CAP_BROWSER)
@@ -720,6 +724,7 @@ export class BotNodeHandshakeSession {
             bindingId: binding.bindingId,
             threadId: scope.threadId,
             negotiatedCaps,
+            ...(negotiatedCaps.includes(BOT_CAP_GOOGLE_CONNECTION) ? { googleConnection: true } : {}),
             limits: {
                 maxFrameBytes: BOT_DEFAULT_LIMITS.maxFrameBytes,
                 maxAttachmentBytes: BOT_DEFAULT_LIMITS.maxAttachmentBytes,

@@ -45,7 +45,9 @@
 
 ### 连接应用
 
-在要授权的个人或托管 Bot 会话中，点右上角「⋯」打开「Bot 设置与详情」，再点「GitHub」。同一菜单的「更多连接器」可按类别浏览或搜索。GitHub 状态按当前 Bot 显示，其余目录项标为「待接入」。
+在要授权的个人或托管 Bot 会话中，点右上角「⋯」打开「Bot 设置与详情」，可直达 GitHub 和 Google。同一菜单的「更多连接器」可按类别浏览或搜索。
+
+#### GitHub
 
 1. 平台启用 GitHub 后，点「连接 GitHub」，在系统浏览器登录并授权，再返回 Cetus。App 会读取授权结果，也可点「检查授权结果」。每个 Cetus 账号可连接一个 GitHub 用户，重新授权时使用同一 GitHub 用户。
 2. 勾选仓库并点「保存仓库授权」。打开设置的那只 Bot 才会获得这些仓库的读取权限。仓库须在 GitHub App 的安装范围内，且当前 GitHub 用户有权访问。列表为空时点「打开 GitHub 安装页面」，为目标账号或组织安装 GitHub App 并选中仓库，返回 Cetus 后刷新。未配置专用安装入口的平台会打开 GitHub 安装设置。组织安装可能需要管理员完成。连接成功后，仓库授权默认为空。
@@ -53,6 +55,12 @@
 4. 在同一 Bot 的 GitHub 页面点「撤销此 Bot 的访问」收回它的仓库访问权，其他 Bot 授权继续有效。
 
 从 Bots 首页左下角或侧栏「账号管理」打开「连接应用」，可查看和管理整个 Cetus 账号的连接。在「已连接 → GitHub」点「断开 GitHub 账号」会清除 Cetus 保存的连接及其全部 Bot 授权。在 GitHub 的设置中可单独撤销用户授权或卸载 GitHub App。[Bot 架构](../bot/architecture.md#11-连接应用)
+
+#### Google
+
+1. 打开该 Bot 的 Google 页面，选 Gmail、Google Calendar 或 Google Drive，点「连接 Google」，在系统浏览器确认对应服务，再回到 Cetus。每个 Cetus 账号在每个 Bot 节点上可连接一个 Google 账号。Google 页面显示本次实际获准的服务。节点需完成一次 [Google Cloud 配置](../../deploy/bot-runtime/README.md#google-连接器)。
+2. 为当前 Bot 保存服务权限。Gmail 可搜索邮件和阅读纯文本，Calendar 可查询主日历及即将开始的日程，Drive 可搜索文件及读取支持的文本、Google 文档和表格首个工作表的有界内容。授权按服务生效，勾选 Gmail 或 Drive 后，该 Bot 可读取 Google 账号在该服务中可访问的对应内容。Bot 在交互聊天中查到的内容可能发送给当前模型供应商。
+3. 可在当前 Bot 单独撤销访问，也可断开节点上的 Google 账号，撤销同一 Cetus 账号在该节点的所有 Google Bot 授权。节点会清除本地凭据。Google 账号侧的授权可在 [Google 账号连接](https://myaccount.google.com/connections) 中另行撤销。
 
 ## 手机横屏
 

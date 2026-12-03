@@ -33,6 +33,7 @@ Bridge 声明 DSH `>=0.2.1-rc.2 <0.3.0`。升级宿主时按[宿主实现事实]
 | Android 原生扩展 | 原生模块按实际存在性开放语音、诊断、预览及剪贴板能力。新增原生接线须重建 APK 并按目标设备验证。 |
 | 个人 Bot 自建 | 需要 Gateway Schema v13 的 `/api/v1/app/bots/personal` 与 `/api/v1/bot-nodes/personal/sync`、配置了 `personalBotTemplateId` 的 `bot-runtime`，以及支持 `bot/v1/personal-settings` 的新 App。旧 Gateway 返回 404/405/501 时 App 隐藏创建入口并保留原有 Bot 列表；未配置个人模板的节点不进入可选节点；旧 App 继续使用原有 `/api/v1/app/bots` 与聊天协议。 |
 | GitHub 连接器 | App 管理需要 Gateway 支持 `/api/v1/app/connections`，授权还需部署配置。旧 Gateway 不支持该接口时保留连接应用目录，显示服务不可用。支持连接、尚无 `installation` 操作或未配置安装入口的平台，App 会打开 GitHub 通用安装设置。既有 `list` 响应格式不变。聊天检索需要已接线相应工具的 Bot Runtime 和生效的 `search` 策略。沿用普通 `/bot/v1` 帧，无需额外聊天能力协商。升级到当前 Gateway schema 15 仍需同步升级依赖新版签名信任的消费者。[平台接口](platform.md#应用连接与-github-回调) |
+| Google Workspace 连接器 | 需要新版 App 与配置了 Google 的 Bot Runtime。新 App 同时检查 `bot/v1/google-connection` 和握手上下文中的 `googleConnection: true`，兼容曾回显未知能力的旧节点。仅在 App 请求且节点具备该能力时返回新字段。Google 回调部署在 Bot 域名，由节点直接调用 Google。节点和 App 升级沿用现有平台签名与准入。[节点配置](../../deploy/bot-runtime/README.md#google-连接器) |
 | Bot 思考强度 | 可选能力 `bot/v1/reasoning`。App 提供该能力、`bot-runtime` 在上下文里带上 `modelEfforts` 与 `selectedReasoningEffort` 时，Bot 会话框的模型选择器才显示思考强度，`bot/model/set` 才接受 `reasoningEffort`。App 未提供该能力时，运行时不会添加新字段，因为旧 App 把上下文作为精确记录校验。运行时没有返回这两个字段时，新 App 隐藏思考强度。模型是否可调由 `bots.json` 的 `modelReasoningEfforts` 决定。 |
 
 同一业务版本中的可选能力以客户端和服务端的协商交集开放。新增字段缺失时按约定降级或显示未知；必需字段、签名上下文和旧语义变化按破坏性变更处理。字段和响应见[业务协议](protocol.md)。

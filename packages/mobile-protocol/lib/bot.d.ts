@@ -1,4 +1,5 @@
 import { PLATFORM_CHALLENGE_LIFETIME_MS, PLATFORM_CLOCK_TOLERANCE_MS, PLATFORM_MAX_LIFETIME_MS } from "./platform.ts";
+import { type BotGoogleConnectionRequest } from "./bot-google.ts";
 import { type TrustKeyset } from "./trust-keys.ts";
 import { type PlatformTime, type PlatformVerify } from "./platform-sign.ts";
 export declare const BOT_PROTOCOL_VERSION: "bot/v1";
@@ -123,6 +124,10 @@ export declare const BOT_ERROR_DEFINITIONS: {
     readonly "personal/settings-conflict": {
         readonly retryable: false;
         readonly message: "personal bot instructions changed since they were loaded";
+    };
+    readonly "google/connection-conflict": {
+        readonly retryable: false;
+        readonly message: "Google connection changed since it was loaded";
     };
     readonly "authority/unavailable": {
         readonly retryable: true;
@@ -565,6 +570,8 @@ export interface BotContextV1 {
     readonly modelEfforts?: Readonly<Record<string, readonly BotReasoningEffort[]>>;
     /** Present only with {@link BOT_CAP_REASONING}. `null` means the model default. */
     readonly selectedReasoningEffort?: BotReasoningEffort | null;
+    /** Explicit node support. Older runtimes can echo the requested capability without supporting it. */
+    readonly googleConnection?: true;
     readonly capabilityPacks: readonly BotCapabilityPack[];
     readonly activeTurn: BotActiveTurnSnapshot | null;
     readonly pendingConfirmations: readonly BotPendingConfirmation[];
@@ -710,6 +717,7 @@ export interface BotRpcArgsMap {
         readonly expectedRevision: number;
         readonly instructions: string;
     };
+    "bot/google/connection": BotGoogleConnectionRequest;
     "bot/schedule/list": BotScheduleListArgs;
     "bot/schedule/create": BotScheduleCreateArgs;
     "bot/schedule/update": BotScheduleUpdateArgs;

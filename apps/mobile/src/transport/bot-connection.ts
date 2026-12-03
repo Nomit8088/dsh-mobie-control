@@ -18,6 +18,7 @@ import {
   BOT_CAP_BROWSER,
   BOT_CAP_CONFIRMATIONS,
   BOT_CAP_CORE,
+  BOT_CAP_GOOGLE_CONNECTION,
   BOT_CAP_PERSONAL_SETTINGS,
   BOT_CAP_REASONING,
   BOT_CAP_SCHEDULES,
@@ -67,6 +68,7 @@ export const BOT_CLIENT_CAPS = [
   BOT_CAP_CONFIRMATIONS,
   BOT_CAP_PERSONAL_SETTINGS,
   BOT_CAP_REASONING,
+  BOT_CAP_GOOGLE_CONNECTION,
 ] as const;
 
 const DEFAULT_HANDSHAKE_TIMEOUT_MS = 20_000;
@@ -86,6 +88,7 @@ export interface BotConnectionCloseInfo {
 export interface BotConnectionHandle {
   readonly context: BotContextV1;
   readonly binding: BotBinding;
+  readonly generation: PlatformTransportGeneration;
   readonly isOpen: () => boolean;
   rpc<M extends BotRpcMethod>(
     method: M,
@@ -403,6 +406,7 @@ export async function connectBotSession(options: BotConnectSessionOptions): Prom
         const handle: BotConnectionHandle = {
           context: ctx,
           binding,
+          generation: options.generation,
           isOpen: () => state === "ready",
           rpc<M extends BotRpcMethod>(
             method: M,

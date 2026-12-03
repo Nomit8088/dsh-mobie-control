@@ -1,4 +1,5 @@
-import type { BotAttachmentRef, BotConnectionSearchResponse, BotConfirmClosedReason, BotConfirmDecision, BotDeliverableSummary, BotHistoryPage, BotPendingConfirmation, BotSchedule, BotScheduleCreateArgs, BotScheduleUpdateArgs, BotTurnTerminalStatus, BotTurnUsage, BotWireError } from "@dsh-mobile/protocol";
+import type { BotAttachmentRef, BotConnectionSearchResponse, BotConfirmClosedReason, BotConfirmDecision, BotDeliverableSummary, BotGoogleService, BotHistoryPage, BotPendingConfirmation, BotSchedule, BotScheduleCreateArgs, BotScheduleUpdateArgs, BotTurnTerminalStatus, BotTurnUsage, BotWireError } from "@dsh-mobile/protocol";
+import type { BotGoogleToolRequest } from "../google-connections.ts";
 import type { BotActorScope } from "../types.ts";
 export type BotScheduleInput = BotScheduleCreateArgs;
 export type BotSchedulePatch = Omit<BotScheduleUpdateArgs, "scheduleId">;
@@ -63,6 +64,16 @@ export interface BotSendTurnInput {
     readonly assertAccess?: () => void;
     /** Bound by the authenticated interactive transport for the originating user. */
     readonly searchGitHubConnections?: BotTurnGitHubSearch;
+    /** Google grants come from the originating account's authenticated Bot session. */
+    readonly google?: {
+        readonly services: readonly BotGoogleService[];
+        readonly execute: (request: BotGoogleToolRequest, signal: AbortSignal) => Promise<readonly {
+            readonly id?: string;
+            readonly title: string;
+            readonly url?: string;
+            readonly excerpt: string;
+        }[]>;
+    };
 }
 export interface BotRespondConfirmationInput {
     readonly scope: BotActorScope;

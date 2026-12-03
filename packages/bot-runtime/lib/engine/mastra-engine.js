@@ -10,7 +10,7 @@ import { Memory, asUserTurn } from "@mastra/memory";
 import { BOT_DEFAULT_LIMITS, BotError, botAgentId, botMainThreadId, botResourceId, botValueCanonicalJson, toBotWireError, } from "@dsh-mobile/protocol";
 import { nodeSha256Hex } from "../admission.js";
 import { assembleBotTools, } from "../capabilities/registry.js";
-import { createGitHubConnectionSearchTool, loadPublicReadOnlyMcpTools, } from "../capabilities/search.js";
+import { createGitHubConnectionSearchTool, createGoogleConnectionTool, loadPublicReadOnlyMcpTools, } from "../capabilities/search.js";
 import { getEffectiveBotDefinition, getPersonalBotTemplate, resolveBotQuotas, resolvePersonalBotDefinition, resolveProviderCredentials, } from "../config.js";
 import { createLedgerSchedulePrepareHook, } from "../ledger.js";
 const RC_MODEL = "botModel";
@@ -489,7 +489,7 @@ export class MastraEngine {
             deleteSchedule: (scope, scheduleId) => this.deleteSchedule(scope, scheduleId),
         };
     }
-    async assembleTurnTools(bot, scope, signal, assertAccess, searchGitHubConnections) {
+    async assembleTurnTools(bot, scope, signal, assertAccess, searchGitHubConnections, google) {
         const personal = Boolean(bot.personalOwnerAccountId);
         const searchId = personal ? getPersonalBotTemplate(this.#config)?.botId : bot.botId;
         const searchCfg = (searchId ? this.#options.searchByBot?.[searchId] : undefined) ?? this.#options.defaultSearch;
@@ -528,6 +528,11 @@ export class MastraEngine {
         if (searchGitHubConnections && assertAccess && scope.capabilityPacks.includes("search")) {
             assembled.bot_github_connection_search = createGitHubConnectionSearchTool({
                 scope, ledger: this.#ledger, search: searchGitHubConnections, options: searchCfg, signal, now: this.#now,
+            });
+        }
+        if (google && assertAccess && scope.capabilityPacks.includes("search")) {
+            assembled.bot_google_workspace = createGoogleConnectionTool({
+                scope, ledger: this.#ledger, google, options: searchCfg, signal, now: this.#now,
             });
         }
         // Wrap tool execution with synchronous access re-check before invoking tool body
@@ -714,7 +719,7 @@ export class MastraEngine {
         try {
             await this.ensureMainThread(scope.botId, scope.accountId);
             assertAccess?.();
-            const assembled = await this.assembleTurnTools(bot, scope, turnController.signal, assertAccess, input.searchGitHubConnections);
+            const assembled = await this.assembleTurnTools(bot, scope, turnController.signal, assertAccess, input.searchGitHubConnections, input.google);
             toolsCleanup = assembled.cleanup;
             assertAccess?.();
             turnController.signal.throwIfAborted();

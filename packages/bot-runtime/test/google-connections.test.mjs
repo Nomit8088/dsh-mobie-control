@@ -1,0 +1,145 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { BotError } from "@dsh-mobile/protocol";
+import { BotGoogleConnections } from "../lib/google-connections.js";
+import { BotLedger } from "../lib/ledger.js";
+
+const account = {
+  nodeId: "node", botId: "first", accountId: "alice", loginSessionId: "login",
+  registrationId: "registration", deviceId: "device", deviceKeyFingerprint: "fingerprint",
+  authEpoch: { account: 1, node: 1, registration: 1, botGrant: 1 },
+  leaseExpiresAt: 2_000_000, loginAbsoluteExpiresAt: 2_000_000,
+};
+const otherBot = { ...account, botId: "second" };
+const otherAccount = { ...account, accountId: "bob" };
+
+function fixture(t) {
+  const ledger = new BotLedger(":memory:");
+  let now = 1000;
+  let subject = "google-user";
+  let revoked = false;
+  let checkIdentity = () => {};
+  let onRefresh = () => Response.json({ access_token: "fresh-access", expires_in: 3600 });
+  const requests = [];
+  const service = new BotGoogleConnections({ clientId: "fixture-client", clientSecret: "fixture-secret",
+    publicOrigin: "https://bot.cetus.example", encryptionKey: Buffer.alloc(32, 1),
+    fetch: async (input, init) => {
+      const url = new URL(input);
+      requests.push({ url, init });
+      if (url.hostname === "openidconnect.googleapis.com") {
+        checkIdentity();
+        return Response.json({ sub: subject, email: "user@example.com", email_verified: true });
+      }
+      if (url.hostname === "oauth2.googleapis.com") {
+        if (init.body.get("grant_type") === "refresh_token") return onRefresh();
+        return Response.json({ access_token: "initial-access", refresh_token: "refresh-secret", expires_in: 120,
+          scope: "openid email https://www.googleapis.com/auth/drive.readonly" });
+      }
+      return Response.json({ files: [{ id: "resource", name: "Private document" }] });
+    },
+  }, ledger.google, "platform", "https://cetus.example", () => {
+    if (revoked) throw new BotError("permission/denied");
+  }, () => now);
+  t.after(() => { service.close(); ledger.close(); });
+  const start = (session = account) => service.request(session, { action: "start", services: ["drive"] });
+  const callback = attempt => new URLSearchParams({ code: "fixture-code", state: new URL(attempt.authorizationUrl).searchParams.get("state") });
+  return { service, requests, start, callback,
+    elapsed: milliseconds => { now += milliseconds; },
+    changeSubject: value => { subject = value; },
+    afterIdentity: handler => { checkIdentity = handler; },
+    revoke: () => { revoked = true; },
+    onRefresh: handler => { onRefresh = handler; },
+  };
+}
+
+const search = { action: "search", service: "drive", query: "document" };
+const view = (fx, session = account) => fx.service.request(session, { action: "view" }).connection;
+const grant = (fx, session, services) => fx.service.request(session, { action: "grant", revision: view(fx, session).revision, services }).connection;
+
+test("account and Bot grant generations isolate provider credentials and read access", async t => {
+  const fx = fixture(t);
+  const attempt = fx.start();
+  for (const foreignOwner of [otherBot, otherAccount, { ...account, loginSessionId: "other-login" }]) {
+    assert.equal(fx.service.request(foreignOwner, { action: "cancel", attemptId: attempt.attemptId }).state, "expired");
+  }
+  assert.equal(await fx.service.callback(fx.callback(attempt)), true);
+  assert.equal(fx.service.request({ ...account, leaseId: "refreshed-lease" }, { action: "status", attemptId: attempt.attemptId }).state, "connected");
+  assert.equal(view(fx, otherAccount), null);
+  assert.deepEqual(grant(fx, account, ["drive"]).grantedServices, ["drive"]);
+  assert.deepEqual(view(fx, otherBot).grantedServices, []);
+  const newGrant = { ...account, authEpoch: { ...account.authEpoch, botGrant: 2 } };
+  assert.deepEqual(view(fx, newGrant).grantedServices, []);
+  const newAccount = { ...account, authEpoch: { ...account.authEpoch, account: 2 } };
+  assert.equal(view(fx, newAccount).state, "reauthorize");
+  for (const scope of [otherBot, otherAccount, newGrant, newAccount]) {
+    await assert.rejects(fx.service.execute(scope, search, new AbortController().signal), { code: "capability/unavailable" });
+  }
+  assert.equal(fx.requests.length, 2);
+  assert.deepEqual(grant(fx, otherBot, ["drive"]).grantedServices, ["drive"]);
+  assert.deepEqual(grant(fx, account, []).grantedServices, []);
+  assert.deepEqual(view(fx, otherBot).grantedServices, ["drive"]);
+});
+
+test("the callback fails closed after identity revocation and rejects replay", async t => {
+  const fx = fixture(t);
+  const attempt = fx.start();
+  fx.afterIdentity(fx.revoke);
+  assert.equal(await fx.service.callback(fx.callback(attempt)), false);
+  assert.equal(await fx.service.callback(fx.callback(attempt)), false);
+  assert.equal(fx.requests.length, 2);
+  assert.throws(() => view(fx), { code: "permission/denied" });
+});
+
+test("cancel, expiry and denied consent do not exchange an authorization code", async t => {
+  const fx = fixture(t);
+  const cancelled = fx.start();
+  assert.equal(fx.service.request(account, { action: "cancel", attemptId: cancelled.attemptId }).state, "cancelled");
+  assert.equal(await fx.service.callback(fx.callback(cancelled)), false);
+  const denied = fx.start();
+  const denial = fx.callback(denied);
+  denial.delete("code");
+  denial.set("error", "access_denied");
+  assert.equal(await fx.service.callback(denial), false);
+  assert.equal(fx.service.request(account, { action: "status", attemptId: denied.attemptId }).state, "cancelled");
+  const expired = fx.start();
+  fx.elapsed(expired.expiresAt);
+  assert.equal(await fx.service.callback(fx.callback(expired)), false);
+  assert.equal(fx.service.request(account, { action: "status", attemptId: expired.attemptId }).state, "expired");
+  assert.equal(fx.requests.length, 0);
+  assert.equal(view(fx), null);
+});
+
+test("disconnect fences the old attempt and forbids stale account replacement mutations", async t => {
+  const fx = fixture(t);
+  assert.equal(await fx.service.callback(fx.callback(fx.start())), true);
+  const original = grant(fx, account, ["drive"]);
+  fx.changeSubject("other-google-user");
+  assert.equal(await fx.service.callback(fx.callback(fx.start())), false);
+  assert.equal(view(fx).revision, original.revision);
+  const pending = fx.start();
+  fx.service.request(account, { action: "disconnect", revision: original.revision });
+  assert.equal(await fx.service.callback(fx.callback(pending)), false);
+  assert.equal(await fx.service.callback(fx.callback(fx.start())), true);
+  assert.throws(() => fx.service.request(account, { action: "disconnect", revision: original.revision }), { code: "google/connection-conflict" });
+  assert.deepEqual(view(fx).grantedServices, []);
+});
+
+test("parallel searches share one refresh and a refused refresh preserves revocation controls", async t => {
+  const fx = fixture(t);
+  assert.equal(await fx.service.callback(fx.callback(fx.start())), true);
+  grant(fx, account, ["drive"]);
+  grant(fx, otherBot, ["drive"]);
+  fx.elapsed(100_000);
+  const queries = [account, otherBot].map(session => fx.service.execute(session, search, new AbortController().signal));
+  const results = await Promise.all(queries);
+  assert.equal(results[0][0].title, "Private document");
+  const refreshes = () => fx.requests.filter(request => request.init.body?.get("grant_type") === "refresh_token");
+  assert.equal(refreshes().length, 1);
+  assert.equal(fx.requests.filter(request => request.init.headers?.authorization === "Bearer fresh-access").length, 2);
+  fx.elapsed(3_600_000);
+  fx.onRefresh(() => Response.json({ error: "invalid_grant" }, { status: 400 }));
+  await assert.rejects(fx.service.execute(otherBot, search, new AbortController().signal), { code: "capability/unavailable" });
+  assert.equal(view(fx).state, "reauthorize");
+  assert.deepEqual(grant(fx, account, []).grantedServices, []);
+  assert.equal(refreshes().length, 2);
+});

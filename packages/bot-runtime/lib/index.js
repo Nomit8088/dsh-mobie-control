@@ -1,10 +1,12 @@
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
+import { BotError } from "@dsh-mobile/protocol";
 import { BotAdmissionController, } from "./admission.js";
 import { BotBrowserManager, } from "./capabilities/browser.js";
 import { BotSandboxFs } from "./capabilities/sandbox-fs.js";
 import { projectBotDescriptor, resolveBotBrowserConfig, validateBotRuntimeConfig, } from "./config.js";
 import { MastraEngine } from "./engine/mastra-engine.js";
+import { BotGoogleConnections } from "./google-connections.js";
 import { BotLedger } from "./ledger.js";
 import { BotNotificationPublisher } from "./notifications.js";
 import { BotPlatformSync } from "./platform-sync.js";
@@ -106,8 +108,18 @@ export function createBotRuntimeServer(options) {
         },
         onScheduleError: options.onScheduleError,
     });
+    const google = options.google && new BotGoogleConnections(options.google, ledger.google, config.platformId, config.platformOrigin, session => {
+        const access = admission.checkRuntimeAccess(session);
+        if (!access.allowed)
+            throw new BotError(access.code);
+        if (!session.scope.capabilityPacks.includes("search") ||
+            access.policy.bots.find(bot => bot.botId === session.botId)?.capabilityPacks?.includes("search") === false) {
+            throw new BotError("capability/unavailable", "Google is unavailable for this Bot");
+        }
+    }, () => getTime().now);
     const server = new BotWssServer({
         admission,
+        google,
         engine,
         ledger,
         sandbox,
@@ -222,6 +234,7 @@ export function createBotRuntimeServer(options) {
             if (notificationsRef) {
                 await notificationsRef.stop();
             }
+            google?.close();
             await server.close();
             await engine.stop();
             if (browser) {

@@ -10,6 +10,7 @@ import { WebSocket } from "ws";
 import {
   BOT_CAP_BROWSER,
   BOT_CAP_CORE,
+  BOT_CAP_GOOGLE_CONNECTION,
   BOT_CAP_PERSONAL_SETTINGS,
   BOT_CAP_REASONING,
   BOT_CAP_SCHEDULES,
@@ -177,7 +178,7 @@ function createSlowOrScriptedModel(handler) {
   };
 }
 
-function createE2eHarness(modelHandler, { personal = false, ownerAccountId, defaultQuotas, botPatch, providers, realModels = false, platformSync } = {}) {
+function createE2eHarness(modelHandler, { personal = false, ownerAccountId, defaultQuotas, botPatch, providers, realModels = false, platformSync, google } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "cetus-m1-e2e-"));
   const baseNow = Date.now();
   let currentNow = baseNow;
@@ -356,6 +357,7 @@ function createE2eHarness(modelHandler, { personal = false, ownerAccountId, defa
     nodeKeyPair: nodeKey,
     getTime,
     platformSync,
+    google,
     ...(realModels ? {} : { modelResolver: () => model }),
     accessCheckIntervalMs: 100,
     schedulerTickIntervalMs: 500,
@@ -557,6 +559,116 @@ test("GitHub connection search uses the interactive lease, signed node request a
   assert.equal(terminalStatus, "completed");
   assert.equal(upstreamCalls, scenarios.length - 1);
   assert.equal(fx.runtime.ledger.getDailyUsage(fx.botId, fx.accountId).searchCalls, scenarios.length);
+});
+
+test("Google OAuth on the Bot node grants read tools explicitly and revocation fences an in-flight tool", async t => {
+  const toolId = "bot_google_workspace";
+  const replies = [];
+  let mode = "ungranted";
+  let allowSearch;
+  let markSearchStarted;
+  const searchStarted = new Promise(resolve => { markSearchStarted = resolve; });
+  const searchGate = new Promise(resolve => { allowSearch = resolve; });
+  const fetcher = async (url, init) => {
+    const request = new URL(url);
+    if (request.hostname === "oauth2.googleapis.com") {
+      assert.equal(request.pathname, "/token");
+      assert.equal(init.body.get("code"), "code-example");
+      assert.equal(init.body.get("redirect_uri"), "https://bot.example.com/oauth/google/callback");
+      assert.equal(init.body.get("client_secret"), "fixture-secret");
+      assert.equal(createHash("sha256").update(init.body.get("code_verifier")).digest("base64url"), authorize.searchParams.get("code_challenge"));
+      return Response.json({ access_token: "private-access-token", refresh_token: "private-refresh-token", expires_in: 3600,
+        scope: "openid email https://www.googleapis.com/auth/drive.readonly" });
+    }
+    assert.equal(init.headers.authorization, "Bearer private-access-token");
+    if (request.hostname === "openidconnect.googleapis.com") {
+      return Response.json({ sub: "google-fixture", email: "person@example.com", email_verified: true });
+    }
+    assert.equal(request.href.startsWith("https://www.googleapis.com/drive/v3/files?"), true);
+    assert.match(request.searchParams.get("q"), /report/);
+    if (mode === "revoke") {
+      markSearchStarted();
+      await searchGate;
+    }
+    return Response.json({ files: [{ id: "file-id", name: "Quarterly report", mimeType: "text/plain" }] });
+  };
+  let authorize;
+  const fx = createE2eHarness((controller, options) => {
+    const last = options.prompt.at(-1);
+    const hasTool = options.tools?.some(tool => tool.name === toolId) ?? false;
+    assert.equal(hasTool, mode === "granted" || mode === "revoke");
+    assert.doesNotMatch(JSON.stringify(options.prompt), /private-access-token|private-refresh-token/);
+    controller.enqueue({ type: "stream-start", warnings: [] });
+    if (hasTool && last.role !== "tool") {
+      controller.enqueue({ type: "tool-call", toolCallId: `google_${mode}`, toolName: toolId, providerExecuted: false,
+        input: JSON.stringify({ action: "search", service: "drive", query: "report" }) });
+      controller.enqueue({ type: "finish", finishReason: "tool-calls", usage: { inputTokens: 2, outputTokens: 2, totalTokens: 4 } });
+      return;
+    }
+    if (last.role === "tool") replies.push(JSON.stringify(last));
+    controller.enqueue({ type: "text-start", id: "ok" });
+    controller.enqueue({ type: "text-delta", id: "ok", delta: "done" });
+    controller.enqueue({ type: "text-end", id: "ok" });
+    controller.enqueue({ type: "finish", finishReason: "stop", usage: { inputTokens: 2, outputTokens: 2, totalTokens: 4 } });
+  }, { google: { clientId: "fixture.apps.googleusercontent.com", clientSecret: "fixture-secret",
+    publicOrigin: "https://bot.example.com", encryptionKey: Buffer.alloc(32, 6), fetch: fetcher } });
+  t.after(() => { allowSearch(); return fx.cleanup(); });
+  const listening = await fx.runtime.start();
+  const ws = createWsTestClient(listening.url);
+  t.after(() => ws.close());
+  await ws.waitOpen();
+  const accepted = await ws.handshake(fx.makeAppClient(), [BOT_CAP_CORE, BOT_CAP_SEARCH, BOT_CAP_GOOGLE_CONNECTION]);
+  assert.equal(accepted.context.googleConnection, true);
+  const rpc = async args => {
+    const reply = await ws.rpc("bot/google/connection", args);
+    assert.equal(reply.ok, true, JSON.stringify(reply));
+    return reply.value;
+  };
+  assert.deepEqual(await rpc({ action: "view" }), { action: "view", connection: null });
+  const { attemptId, authorizationUrl } = await rpc({ action: "start", services: ["drive", "gmail"] });
+  authorize = new URL(authorizationUrl);
+  assert.equal(authorize.origin, "https://accounts.google.com");
+  const callback = new URL("/oauth/google/callback", listening.url.replace(/^ws:/, "http:"));
+  assert.equal((await fetch(callback)).status, 400);
+  callback.searchParams.set("code", "code-example");
+  callback.searchParams.set("state", authorize.searchParams.get("state"));
+  const result = await fetch(callback);
+  assert.equal(result.status, 200);
+  assert.equal(result.headers.get("cache-control"), "no-store");
+  assert.equal((await fetch(callback)).status, 400);
+  assert.deepEqual(await rpc({ action: "status", attemptId }), { action: "status", state: "connected" });
+  let { connection } = await rpc({ action: "view" });
+  assert.deepEqual(connection, { email: "person@example.com", revision: 1, services: ["drive"], grantedServices: [], state: "connected" });
+  const sendTurn = async () => {
+    const sent = await ws.rpc("bot/turn/send", { requestId: `req_${mode}`, text: `Google ${mode}` });
+    assert.equal(sent.ok, true, JSON.stringify(sent));
+    return ws.waitForFrame(frame => frame.t === "bot/turn/terminal" && frame.turnId === sent.value.turnId);
+  };
+  assert.equal((await sendTurn()).status, "completed");
+  const excessive = await ws.rpc("bot/google/connection", { action: "grant", revision: connection.revision, services: ["gmail"] });
+  assert.equal(excessive.error.code, "permission/denied");
+  ({ connection } = await rpc({ action: "grant", revision: connection.revision, services: ["drive"] }));
+  mode = "granted";
+  assert.equal((await sendTurn()).status, "completed");
+  assert.match(replies[0], /Quarterly report/);
+  mode = "revoke";
+  const turn = sendTurn();
+  await Promise.race([searchStarted, turn.then(() => assert.fail("Google tool never reached provider"))]);
+  ({ connection } = await rpc({ action: "grant", revision: connection.revision, services: [] }));
+  allowSearch();
+  assert.equal((await turn).status, "completed");
+  assert.match(replies[1], /unavailable/);
+  assert.doesNotMatch(replies[1], /Quarterly report/);
+  assert.equal(fx.runtime.ledger.getDailyUsage(fx.botId, fx.accountId).searchCalls, 2);
+  const encrypted = fx.runtime.ledger.google.get(JSON.stringify([fx.runtime.config.platformId,
+    fx.runtime.config.platformOrigin, fx.runtime.config.nodeId, fx.accountId]));
+  assert.doesNotMatch(encrypted.sealed, /person@example.com|private-access-token|private-refresh-token/);
+  assert.equal((await rpc({ action: "disconnect", revision: connection.revision })).connection, null);
+  const legacy = createWsTestClient(listening.url);
+  t.after(() => legacy.close());
+  await legacy.waitOpen();
+  assert.equal((await legacy.handshake(fx.makeAppClient())).context.googleConnection, undefined);
+  assert.equal((await legacy.rpc("bot/google/connection", { action: "view" })).error.code, "capability/unavailable");
 });
 
 test("personal Bot negotiates owner settings, disables schedule/browser, and applies metered instructions", async t => {

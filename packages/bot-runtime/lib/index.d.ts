@@ -1,4 +1,4 @@
-import type { BotSigned, PlatformTime, TrustKeyset } from "@dsh-mobile/protocol";
+import { type BotSigned, type PlatformTime, type TrustKeyset } from "@dsh-mobile/protocol";
 import { BotAdmissionController, type Ed25519KeyPair } from "./admission.ts";
 import { BotBrowserManager, type BotBrowserManagerOptions } from "./capabilities/browser.ts";
 import { BotSandboxFs, type BotSandboxLimits } from "./capabilities/sandbox-fs.ts";
@@ -6,6 +6,7 @@ import type { BotBrowserToolsProvider, BotToolMap } from "./capabilities/registr
 import type { BotSearchCapabilityOptions } from "./capabilities/search.ts";
 import { type BotBrowserConfig, type BotRuntimeConfig } from "./config.ts";
 import { MastraEngine, type BotModelResolver } from "./engine/mastra-engine.ts";
+import { type BotGoogleOptions } from "./google-connections.ts";
 import { BotLedger, type SchedulePrepareDecisionEvent } from "./ledger.ts";
 import { BotNotificationPublisher } from "./notifications.ts";
 import { BotPlatformSync } from "./platform-sync.ts";
@@ -56,6 +57,7 @@ export interface BotRuntimeServerOptions {
     readonly modelResolver?: BotModelResolver;
     readonly searchByBot?: Readonly<Record<string, BotSearchCapabilityOptions>>;
     readonly defaultSearch?: BotSearchCapabilityOptions;
+    readonly google?: BotGoogleOptions;
     readonly browserManager?: BotBrowserManager;
     readonly browser?: BotRuntimeBrowserOptions;
     readonly browserToolsProvider?: BotBrowserToolsProvider;

@@ -177,11 +177,12 @@ export declare class BotAdmissionController {
     };
     buildActorScope(lease: BotLease, localBot: EffectiveBotDefinition, botPolicy: BotDefinitionPolicyEntry): BotActorScope;
     getActiveTurnSnapshot(botId: string, accountId: string): BotActiveTurnSnapshot | null;
-    createHandshakeSession(): BotNodeHandshakeSession;
+    createHandshakeSession(googleConnectionEnabled?: boolean): BotNodeHandshakeSession;
 }
 export declare class BotNodeHandshakeSession {
     #private;
-    constructor(controller: BotAdmissionController);
+    private readonly googleConnectionEnabled;
+    constructor(controller: BotAdmissionController, googleConnectionEnabled?: boolean);
     handleOffer(rawFrame: unknown): BotNodeHandshakeStep;
     handleHello(rawFrame: unknown): BotNodeHandshakeStep;
 }

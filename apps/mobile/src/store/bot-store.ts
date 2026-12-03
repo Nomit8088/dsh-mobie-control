@@ -17,10 +17,12 @@ import { bytesToHex } from "@noble/hashes/utils.js";
 import {
   BOT_ALLOWED_ATTACHMENT_MIME_TYPES,
   BOT_DEFAULT_LIMITS,
+  BOT_CAP_GOOGLE_CONNECTION,
   BOT_CAP_PERSONAL_SETTINGS,
   BOT_CAP_REASONING,
   BOT_REASONING_EFFORTS,
   BotError,
+  parseBotGoogleConnectionResponse,
   parseBotPersonalMutation,
   parseBotPersonalSettings,
   base64Decode,
@@ -33,6 +35,8 @@ import {
   type BotContextV1,
   type BotDeliverableChunk,
   type BotDeliverableSummary,
+  type BotGoogleConnectionRequest,
+  type BotGoogleConnectionResponse,
   type BotHistoryItem,
   type BotHistoryPage,
   type BotPendingConfirmation,
@@ -1693,7 +1697,39 @@ export class BotStore {
     }
   }
 
-  // ----- Personal Schedules CRUD (`bot/schedule/*`) -----------------------
+  isCurrentGoogleConnection(context: BotContextV1): boolean {
+    const conn = this.connection;
+    // Older nodes may echo unknown capabilities, so also require the explicit support marker.
+    return conn?.context === context
+      && conn.isOpen()
+      && this.snapshot.active?.connectionState === "connected"
+      && this.snapshot.active.context === context
+      && context.googleConnection === true
+      && context.negotiatedCaps.includes(BOT_CAP_GOOGLE_CONNECTION)
+      && this.registration?.registrationId === context.registrationId
+      && this.registration.epoch === context.authEpoch.registration
+      && this.owner !== null
+      && sameSession(this.owner, this.options.account.getAuthorizedSession())
+      && platformGenerationMatches(conn.generation, this.options.account.currentGeneration());
+  }
+
+  async googleConnection(
+    context: BotContextV1,
+    request: BotGoogleConnectionRequest,
+    signal?: AbortSignal,
+  ): Promise<BotGoogleConnectionResponse> {
+    const conn = this.connection;
+    if (!conn || signal?.aborted || !this.isCurrentGoogleConnection(context)) {
+      throw new BotError("capability/unavailable", "Google settings require the current Bot connection");
+    }
+    const raw = await conn.rpc("bot/google/connection", request, { signal });
+    if (signal?.aborted || !this.isCurrentGoogleConnection(context)) {
+      throw new BotError("turn/cancelled", "Google settings connection changed");
+    }
+    const result = parseBotGoogleConnectionResponse(raw);
+    if (!result || result.action !== request.action) throw new Error("Invalid Google connection response");
+    return result;
+  }
 
   async personalSettings(nodeId: string, botId: string, update?: { expectedRevision: number; instructions: string }, signal?: AbortSignal) {
     const conn = this.connection;
@@ -1716,6 +1752,8 @@ export class BotStore {
     if (!settings) throw new Error("无法读取使用说明");
     return settings;
   }
+
+  // ----- Personal Schedules CRUD (`bot/schedule/*`) -----------------------
 
   async refreshSchedules(): Promise<readonly BotSchedule[]> {
     const active = this.snapshot.active;

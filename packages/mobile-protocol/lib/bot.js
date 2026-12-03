@@ -11,6 +11,7 @@
 import { b64urlDecode, base64Decode, utf8 } from "./util.js";
 import { isTailnetHost } from "./tailnet.js";
 import { PLATFORM_CHALLENGE_LIFETIME_MS, PLATFORM_CLOCK_TOLERANCE_MS, PLATFORM_MAX_LIFETIME_MS, PLATFORM_MAX_REVOCATIONS, PLATFORM_REPLAY_RETENTION_MS, isPlatformBase64url, isPublicPlatformOrigin, platformExact, platformInteger, } from "./platform.js";
+import { BOT_CAP_GOOGLE_CONNECTION, parseBotGoogleConnectionRequest } from "./bot-google.js";
 import { platformDataSnapshot, platformParseData } from "./platform-data.js";
 import { authorizeTrustKey, parseTrustKeyset } from "./trust-keys.js";
 import { checkPlatformTime, checkPlatformWindow, platformCanonicalJson, } from "./platform-sign.js";
@@ -110,6 +111,7 @@ export const BOT_ERROR_DEFINITIONS = {
     "auth/time-untrusted": { retryable: true, message: "trusted authority clock unavailable" },
     "permission/denied": { retryable: false, message: "bot authorization denied or revoked" },
     "personal/settings-conflict": { retryable: false, message: "personal bot instructions changed since they were loaded" },
+    "google/connection-conflict": { retryable: false, message: "Google connection changed since it was loaded" },
     "authority/unavailable": { retryable: true, message: "fresh signed node policy unavailable" },
     "bot/personal-limit": { retryable: false, message: "personal bot count limit reached" },
     "bot/personal-unavailable": { retryable: true, message: "personal bot template or node is currently unavailable" },
@@ -205,6 +207,7 @@ export const BOT_RPC_METHODS = [
     "bot/model/set",
     "bot/personal/settings/get",
     "bot/personal/settings/set",
+    "bot/google/connection",
     "bot/schedule/list",
     "bot/schedule/create",
     "bot/schedule/update",
@@ -948,7 +951,10 @@ const checkBotModelEfforts = v => {
 const checkBotContextV1 = v => {
     if (!isPlainRecord(v))
         return false;
-    const { modelEfforts, selectedReasoningEffort, ...rest } = v;
+    const { modelEfforts, selectedReasoningEffort, googleConnection, ...rest } = v;
+    if (Object.hasOwn(v, "googleConnection") && (googleConnection !== true || !Array.isArray(rest.negotiatedCaps) ||
+        !rest.negotiatedCaps.includes(BOT_CAP_GOOGLE_CONNECTION)))
+        return false;
     if (modelEfforts !== undefined && !checkBotModelEfforts(modelEfforts))
         return false;
     if (selectedReasoningEffort !== undefined && !nullable(isBotReasoningEffort)(selectedReasoningEffort))
@@ -1221,6 +1227,12 @@ export function parseBotRpcArgs(method, rawArgs) {
                 throw new BotError("protocol/args-invalid", "invalid personal Bot settings");
             }
             return args;
+        }
+        case "bot/google/connection": {
+            const request = parseBotGoogleConnectionRequest(args);
+            if (!request)
+                throw new BotError("protocol/args-invalid", "invalid Google connection request");
+            return request;
         }
         case "bot/schedule/list": {
             if (!checkOptionalKeys(args, ["threadId"])) {

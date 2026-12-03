@@ -1,5 +1,5 @@
 import { type Tool } from "@mastra/core/tools";
-import type { BotTurnGitHubSearch } from "../engine/types.ts";
+import type { BotSendTurnInput, BotTurnGitHubSearch } from "../engine/types.ts";
 import { type PublicMcpServerConfig } from "../config.ts";
 import type { BotLedger } from "../ledger.ts";
 import type { BotActorScope } from "../types.ts";
@@ -70,6 +70,28 @@ export declare function createGitHubConnectionSearchTool(params: {
     }[];
     truncated: boolean;
 }, unknown, unknown, import("@mastra/core/tools").ToolExecutionContext<unknown, unknown, unknown>, "bot_github_connection_search", unknown>;
+export declare function createGoogleConnectionTool(params: {
+    readonly scope: BotActorScope;
+    readonly ledger: BotLedger;
+    readonly google: NonNullable<BotSendTurnInput["google"]>;
+    readonly options?: BotSearchCapabilityOptions;
+    readonly signal: AbortSignal;
+    readonly now: () => number;
+}): Tool<{
+    action: "search" | "read";
+    service: "gmail" | "calendar" | "drive";
+    query?: string | undefined;
+    id?: string | undefined;
+}, {
+    status: "ok" | "unavailable";
+    items: {
+        title: string;
+        excerpt: string;
+        id?: string | undefined;
+        url?: string | undefined;
+    }[];
+    truncated: boolean;
+}, unknown, unknown, import("@mastra/core/tools").ToolExecutionContext<unknown, unknown, unknown>, "bot_google_workspace", unknown>;
 export interface LoadedPublicMcpTools {
     readonly tools: Record<string, Tool<any, any, any, any, any, any>>;
     disconnect(): Promise<void>;

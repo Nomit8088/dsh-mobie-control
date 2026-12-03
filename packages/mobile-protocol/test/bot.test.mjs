@@ -6,9 +6,12 @@ import { trustKey, trustKeyset } from "./trust-fixtures.mjs";
 import {
   PLATFORM_TRUST_KEYS_PATH,
   BOT_CAP_CORE,
+  BOT_CAP_GOOGLE_CONNECTION,
   BOT_CAP_REASONING,
   BOT_REASONING_EFFORTS,
   parseBotContextV1,
+  parseBotGoogleConnectionRequest,
+  parseBotGoogleConnectionResponse,
   BOT_DEFAULT_LIMITS,
   BOT_NODE_PROOF_PURPOSES,
   BOT_PROTOCOL_PATH,
@@ -1164,4 +1167,32 @@ describe("bot context reasoning fields", () => {
     assert.equal(ok({ modelEfforts: { "a/b": ["turbo"] } }), false);
     assert.equal(ok({ unknown: 1 }), false);
   });
+  test("Google's explicit support marker requires a negotiated capability and accepts legacy context", () => {
+    const legacy = { ...base(), negotiatedCaps: [BOT_CAP_CORE, BOT_CAP_GOOGLE_CONNECTION] };
+    assert.equal(parseBotContextV1(legacy).googleConnection, undefined);
+    assert.equal(parseBotContextV1({ ...legacy, googleConnection: true }).googleConnection, true);
+    assert.equal(parseBotContextV1({ ...legacy, googleConnection: false }), null);
+    assert.equal(parseBotContextV1({ ...base(), googleConnection: true }), null);
+  });
+});
+
+test("Google authorization validates scopes, exact response records and browser destination", () => {
+  const start = { action: "start", services: ["gmail", "calendar"] };
+  assert.deepEqual(parseBotRpcArgs("bot/google/connection", start), start);
+  assert.equal(parseBotGoogleConnectionRequest({ ...start, services: ["drive", "drive"] }), null);
+  assert.equal(parseBotGoogleConnectionRequest({ ...start, services: [] }), null);
+  assert.equal(parseBotGoogleConnectionRequest({ ...start, services: ["contacts"] }), null);
+  assert.equal(parseBotGoogleConnectionRequest({ ...start, accountId: "different-account" }), null);
+  const reply = { action: "start", attemptId: "A".repeat(22), expiresAt: 2000,
+    authorizationUrl: "https://accounts.google.com/o/oauth2/v2/auth?state=fixture" };
+  assert.deepEqual(parseBotGoogleConnectionResponse(reply), reply);
+  for (const address of [reply.authorizationUrl.replace(".com/", ".com.example/"), reply.authorizationUrl + "#bad",
+    reply.authorizationUrl.replace(".com/", ".com@elsewhere.example/"), reply.authorizationUrl.replace("v2/auth", "v2/token")]) {
+    assert.equal(parseBotGoogleConnectionResponse({ ...reply, authorizationUrl: address }), null);
+  }
+  const connected = { action: "view", connection: { email: "person@example.com", revision: 1, state: "connected",
+    services: ["drive"], grantedServices: ["drive"] } };
+  assert.deepEqual(parseBotGoogleConnectionResponse(connected), connected);
+  assert.equal(parseBotGoogleConnectionResponse({ ...connected, connection: { ...connected.connection, grantedServices: ["gmail"] } }), null);
+  assert.equal(parseBotGoogleConnectionResponse({ ...connected, connection: { ...connected.connection, refreshToken: "secret" } }), null);
 });

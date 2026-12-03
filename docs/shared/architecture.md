@@ -20,6 +20,7 @@
 平台  浏览器 / App 系统网络 / Bridge / Bot Runtime → 公网 HTTPS 反代 → loopback Gateway
 工作台 App 内嵌 Tailscale → pinned WSS (/mobile/v3) → Bridge → ctx.sessionController
 Bot   App 系统网络 PublicWssTransport → 独立公网域名 WSS (/bot/v1) → Bot Runtime → MastraEngine
+Google 浏览器 → Bot 域名 HTTPS 回调 → Bot Runtime → Google OAuth / API
 更新  App → 同一 Gateway 公网 HTTPS → 当前发布的 APK
 ```
 

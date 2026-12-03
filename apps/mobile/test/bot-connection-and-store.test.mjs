@@ -22,6 +22,7 @@ import {
   BOT_CAP_ATTACHMENTS,
   BOT_CAP_CONFIRMATIONS,
   BOT_CAP_CORE,
+  BOT_CAP_GOOGLE_CONNECTION,
   BOT_CAP_REASONING,
   BOT_CAP_SCHEDULES,
   BOT_CAP_SEARCH,
@@ -105,6 +106,8 @@ async function createBotTestHarness(t, options = {}) {
   let selectedModel = "deepseek-chat";
   // `reasoning: { cap, fields }` makes the runtime echo the cap and/or send the effort fields in the context.
   const reasoning = options.reasoning ?? { cap: false, fields: false };
+  const google = options.google ?? { cap: false, marker: false };
+  let handleGoogle = ({ action }, reply) => reply({ action, connection: null });
   const modelEfforts = { "deepseek-reasoner": ["low", "medium", "high"] };
   let selectedEffort = null;
   const modelCatalog = ["deepseek-chat", "deepseek-reasoner"];
@@ -158,6 +161,7 @@ async function createBotTestHarness(t, options = {}) {
         const frame = parseBotHandshakeFrame(JSON.parse(text));
         assert.ok(frame && frame.t === "bot/offer", "first frame must be valid bot/offer");
         expectedOffer = frame;
+        if (google.cap) assert.ok(frame.caps.includes(BOT_CAP_GOOGLE_CONNECTION));
         const offerDigest = computeBotOfferDigest(frame, sha256Hex);
         const now = Date.now();
         issuedChallenge = {
@@ -236,7 +240,8 @@ async function createBotTestHarness(t, options = {}) {
             bindingId: expectedOffer.binding.bindingId,
             threadId: "thr_main",
             negotiatedCaps: [BOT_CAP_CORE, BOT_CAP_SEARCH, BOT_CAP_SCHEDULES, BOT_CAP_ATTACHMENTS, BOT_CAP_CONFIRMATIONS,
-              ...(reasoning.cap ? [BOT_CAP_REASONING] : [])],
+              ...(reasoning.cap ? [BOT_CAP_REASONING] : []), ...(google.cap ? [BOT_CAP_GOOGLE_CONNECTION] : [])],
+            ...(google.marker ? { googleConnection: true } : {}),
             limits: {
               maxFrameBytes: BOT_DEFAULT_LIMITS.maxFrameBytes,
               maxAttachmentBytes: BOT_DEFAULT_LIMITS.maxAttachmentBytes,
@@ -273,6 +278,8 @@ async function createBotTestHarness(t, options = {}) {
       switch (clientFrame.method) {
         case "bot/history":
           return replyOk({ threadId: "thr_main", items: history, nextCursor: null });
+        case "bot/google/connection":
+          return handleGoogle(clientFrame.args, replyOk);
         case "bot/schedule/list":
           return replyOk({ schedules });
         case "bot/schedule/create": {
@@ -425,9 +432,11 @@ async function createBotTestHarness(t, options = {}) {
     presenceValidForMs: 30_000,
   };
 
+  let authorizedSession = session;
+  let connectionGeneration = 1;
   const account = {
-    getAuthorizedSession: () => session,
-    currentGeneration: () => ({ bootId: "boot_e2e", connectionGeneration: 1, taskGeneration: 1 }),
+    getAuthorizedSession: () => authorizedSession,
+    currentGeneration: () => ({ bootId: "boot_e2e", connectionGeneration, taskGeneration: 1 }),
     sampleTrustedTime: () => ({ now: Date.now(), lastTrustedNow: Date.now(), trusted: true }),
     ensureBusinessTime: async () => ({ ok: true, value: { now: Date.now(), lastTrustedNow: Date.now(), trusted: true } }),
     listBots: async () => ({ ok: true, value: { supported: true, bots: [botDirItem] } }),
@@ -539,8 +548,59 @@ async function createBotTestHarness(t, options = {}) {
       subscribeReplay = { active, events, liveEvents };
     },
     setPendingConfirmations: list => { pendingConfirmations = list; },
+    setGoogleHandler: handler => { handleGoogle = handler; },
+    bumpGeneration: () => { connectionGeneration++; },
+    replaceLogin: () => { authorizedSession = { ...session, loginSessionId: `ls_${b64urlEncode(randomBytes(16))}` }; },
   };
 }
+
+test("Google RPC requires the configured node marker even when an old node echoes the capability", async t => {
+  const h = await createBotTestHarness(t, { google: { cap: true, marker: false } });
+  await h.store.openBot(h.nodeId, h.botId);
+  const context = h.store.getSnapshot().active.context;
+  assert.ok(context.negotiatedCaps.includes(BOT_CAP_GOOGLE_CONNECTION));
+  await assert.rejects(h.store.googleConnection(context, { action: "view" }), { code: "capability/unavailable" });
+  assert.equal(h.rpcCalls.some(call => call.method === "bot/google/connection"), false);
+  assert.equal(h.store.getSnapshot().active.connectionState, "connected");
+});
+
+test("Google RPC verifies response shape and action on the authenticated Bot socket", async t => {
+  const h = await createBotTestHarness(t, { google: { cap: true, marker: true } });
+  await h.store.openBot(h.nodeId, h.botId);
+  const context = h.store.getSnapshot().active.context;
+  const view = { action: "view" };
+  assert.equal(h.store.isCurrentGoogleConnection(context), true);
+  assert.deepEqual(await h.store.googleConnection(context, view), { action: "view", connection: null });
+  assert.deepEqual(h.rpcCalls.at(-1), { method: "bot/google/connection", args: view });
+  h.setGoogleHandler((_, reply) => reply({ action: "disconnect", connection: null }));
+  await assert.rejects(h.store.googleConnection(context, view), /Invalid Google connection response/);
+  h.setGoogleHandler(({ action }, reply) => reply({ action, attemptId: b64urlEncode(randomBytes(16)),
+    authorizationUrl: "https://accounts.google.com.evil.test/o/oauth2/v2/auth?state=demo", expiresAt: Date.now() + 60_000 }));
+  await assert.rejects(h.store.googleConnection(context, { action: "start", services: ["gmail"] }), /Invalid Google connection response/);
+  await h.store.reconnectActive();
+  await assert.rejects(h.store.googleConnection(context, view), { code: "capability/unavailable" });
+});
+
+test("Google discards late results after platform generation or login changes", async t => {
+  const h = await createBotTestHarness(t, { google: { cap: true, marker: true } });
+  const view = { action: "view" };
+  for (const [invalidate, code] of [[h.bumpGeneration, "turn/cancelled"], [h.replaceLogin, "authority/unavailable"]]) {
+    await h.store.openBot(h.nodeId, h.botId);
+    const context = h.store.getSnapshot().active.context;
+    const dispatched = Promise.withResolvers();
+    h.setGoogleHandler((_, reply) => dispatched.resolve(reply));
+    const pending = h.store.googleConnection(context, view);
+    const reply = await dispatched.promise;
+    invalidate();
+    reply({ action: "view", connection: null });
+    await assert.rejects(pending, { code });
+    assert.equal(h.store.isCurrentGoogleConnection(context), false);
+    const rpcCount = h.rpcCalls.length;
+    await assert.rejects(h.store.googleConnection(context, view), { code: "capability/unavailable" });
+    assert.equal(h.rpcCalls.length, rpcCount);
+    h.store.closeBot();
+  }
+});
 
 test("BotStore completes 4-step Ed25519 handshake, streams turns, persists BotCache, and falls back to offline read-only", async t => {
   const h = await createBotTestHarness(t);

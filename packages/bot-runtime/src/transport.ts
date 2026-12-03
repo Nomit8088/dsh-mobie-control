@@ -7,6 +7,7 @@ import {
   BOT_CAP_PERSONAL_SETTINGS,
   BOT_CAP_REASONING,
   BOT_DEFAULT_LIMITS,
+  BOT_GOOGLE_CALLBACK_PATH,
   BOT_PROTOCOL_PATH,
   BOT_PROTOCOL_VERSION,
   BotError,
@@ -34,6 +35,7 @@ import {
 } from "./admission.ts";
 import type { BotSandboxFs } from "./capabilities/sandbox-fs.ts";
 import type { BotEngine, BotStreamEvent } from "./engine/types.ts";
+import type { BotGoogleConnections } from "./google-connections.ts";
 import type { BotLedger } from "./ledger.ts";
 
 export interface BotWssServerOptions {
@@ -51,6 +53,7 @@ export interface BotWssServerOptions {
   readonly maxRetainedTurnsPerUser?: number;
   readonly now?: () => number;
   readonly searchGitHubConnections?: (request: BotConnectionSearchRequest, signal: AbortSignal) => Promise<BotConnectionSearchResponse>;
+  readonly google?: BotGoogleConnections;
   readonly onTurnTerminal?: (event: {
     readonly botId: string;
     readonly accountId: string;
@@ -322,6 +325,11 @@ export class BotWssServer {
 
   private handleHttpRequest(req: IncomingMessage, res: ServerResponse): void {
     const pathname = (req.url ?? "").split("?")[0];
+    if (req.method === "GET" && pathname === BOT_GOOGLE_CALLBACK_PATH && this.#options.google) {
+      const query = req.url?.slice(BOT_GOOGLE_CALLBACK_PATH.length + 1) ?? "";
+      void this.handleGoogleCallback(query, res);
+      return;
+    }
     if (req.method === "GET" && pathname === "/healthz") {
       const body = JSON.stringify({
         ok: true,
@@ -334,6 +342,18 @@ export class BotWssServer {
     }
     res.writeHead(404, { "Content-Type": "application/json; charset=utf-8" });
     res.end(JSON.stringify({ error: "not_found" }));
+  }
+
+  private async handleGoogleCallback(query: string, res: ServerResponse): Promise<void> {
+    const connected = query.length <= 8192 && await this.#options.google!.callback(new URLSearchParams(query)).catch(() => false);
+    res.writeHead(connected ? 200 : 400, {
+      "Content-Type": "text/plain; charset=utf-8",
+      "Cache-Control": "no-store",
+      "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'",
+      "Referrer-Policy": "no-referrer",
+      "X-Content-Type-Options": "nosniff",
+    });
+    res.end(connected ? "Google 已连接。请返回 Cetus，为 Bot 保存访问权限。" : "Google 授权未完成。请返回 Cetus 检查状态或重试。");
   }
 
   private handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): void {
@@ -382,7 +402,7 @@ export class BotWssServer {
     const conn: ConnectionContext = {
       id: `conn_${randomBytes(8).toString("hex")}`,
       ws,
-      handshake: this.#admission.createHandshakeSession(),
+      handshake: this.#admission.createHandshakeSession(Boolean(this.#options.google)),
       connectedAt: now,
       lastActivityAt: now,
       authenticated: false,
@@ -701,6 +721,10 @@ export class BotWssServer {
         case "bot/personal/settings/set":
           value = this.#ledger.setPersonalSettings(session.botId, session.accountId, frame.args.expectedRevision, frame.args.instructions);
           break;
+        case "bot/google/connection":
+          if (!this.#options.google || !session.context.googleConnection) throw new BotError("capability/unavailable");
+          value = this.#options.google.request(session, frame.args);
+          break;
         case "bot/turn/send":
           value = await this.rpcTurnSend(conn, session, frame.args);
           break;
@@ -920,6 +944,8 @@ export class BotWssServer {
 
     assertAccess();
     const searchGitHubConnections = this.#options.searchGitHubConnections;
+    const google = this.#options.google;
+    const googleServices = session.scope.capabilityPacks.includes("search") ? google?.availableServices(session) : undefined;
     const iterable = this.#engine.sendTurnStream({
       scope: session.scope,
       turnId,
@@ -929,6 +955,10 @@ export class BotWssServer {
       modelOverride: args.modelOverride,
       signal: controller.signal,
       assertAccess,
+      ...(google && googleServices?.length ? { google: {
+        services: googleServices,
+        execute: (request, signal) => google.execute(session, request, signal),
+      } } : {}),
       ...(searchGitHubConnections && session.scope.capabilityPacks.includes("search") ? {
         searchGitHubConnections: async (query, signal) => {
           assertAccess(true);

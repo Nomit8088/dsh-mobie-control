@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { createServer as createHttpServer } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
 import { WebSocket, WebSocketServer } from "ws";
-import { BOT_CAP_PERSONAL_SETTINGS, BOT_CAP_REASONING, BOT_DEFAULT_LIMITS, BOT_PROTOCOL_PATH, BOT_PROTOCOL_VERSION, BotError, botMainThreadId, botValueCanonicalJson, encodeBotFrame, parseBotClientFrame, toBotWireError, } from "@dsh-mobile/protocol";
+import { BOT_CAP_PERSONAL_SETTINGS, BOT_CAP_REASONING, BOT_DEFAULT_LIMITS, BOT_GOOGLE_CALLBACK_PATH, BOT_PROTOCOL_PATH, BOT_PROTOCOL_VERSION, BotError, botMainThreadId, botValueCanonicalJson, encodeBotFrame, parseBotClientFrame, toBotWireError, } from "@dsh-mobile/protocol";
 import { nodeSha256Hex, } from "./admission.js";
 function rawDataToUtf8(data, maxBytes) {
     if (typeof data === "string") {
@@ -190,6 +190,11 @@ export class BotWssServer {
     }
     handleHttpRequest(req, res) {
         const pathname = (req.url ?? "").split("?")[0];
+        if (req.method === "GET" && pathname === BOT_GOOGLE_CALLBACK_PATH && this.#options.google) {
+            const query = req.url?.slice(BOT_GOOGLE_CALLBACK_PATH.length + 1) ?? "";
+            void this.handleGoogleCallback(query, res);
+            return;
+        }
         if (req.method === "GET" && pathname === "/healthz") {
             const body = JSON.stringify({
                 ok: true,
@@ -202,6 +207,17 @@ export class BotWssServer {
         }
         res.writeHead(404, { "Content-Type": "application/json; charset=utf-8" });
         res.end(JSON.stringify({ error: "not_found" }));
+    }
+    async handleGoogleCallback(query, res) {
+        const connected = query.length <= 8192 && await this.#options.google.callback(new URLSearchParams(query)).catch(() => false);
+        res.writeHead(connected ? 200 : 400, {
+            "Content-Type": "text/plain; charset=utf-8",
+            "Cache-Control": "no-store",
+            "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'",
+            "Referrer-Policy": "no-referrer",
+            "X-Content-Type-Options": "nosniff",
+        });
+        res.end(connected ? "Google 已连接。请返回 Cetus，为 Bot 保存访问权限。" : "Google 授权未完成。请返回 Cetus 检查状态或重试。");
     }
     handleUpgrade(req, socket, head) {
         const rawUrl = req.url ?? "";
@@ -251,7 +267,7 @@ export class BotWssServer {
         const conn = {
             id: `conn_${randomBytes(8).toString("hex")}`,
             ws,
-            handshake: this.#admission.createHandshakeSession(),
+            handshake: this.#admission.createHandshakeSession(Boolean(this.#options.google)),
             connectedAt: now,
             lastActivityAt: now,
             authenticated: false,
@@ -544,6 +560,11 @@ export class BotWssServer {
                 case "bot/personal/settings/set":
                     value = this.#ledger.setPersonalSettings(session.botId, session.accountId, frame.args.expectedRevision, frame.args.instructions);
                     break;
+                case "bot/google/connection":
+                    if (!this.#options.google || !session.context.googleConnection)
+                        throw new BotError("capability/unavailable");
+                    value = this.#options.google.request(session, frame.args);
+                    break;
                 case "bot/turn/send":
                     value = await this.rpcTurnSend(conn, session, frame.args);
                     break;
@@ -721,6 +742,8 @@ export class BotWssServer {
         };
         assertAccess();
         const searchGitHubConnections = this.#options.searchGitHubConnections;
+        const google = this.#options.google;
+        const googleServices = session.scope.capabilityPacks.includes("search") ? google?.availableServices(session) : undefined;
         const iterable = this.#engine.sendTurnStream({
             scope: session.scope,
             turnId,
@@ -730,6 +753,10 @@ export class BotWssServer {
             modelOverride: args.modelOverride,
             signal: controller.signal,
             assertAccess,
+            ...(google && googleServices?.length ? { google: {
+                    services: googleServices,
+                    execute: (request, signal) => google.execute(session, request, signal),
+                } } : {}),
             ...(searchGitHubConnections && session.scope.capabilityPacks.includes("search") ? {
                 searchGitHubConnections: async (query, signal) => {
                     assertAccess(true);

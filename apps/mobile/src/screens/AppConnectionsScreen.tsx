@@ -7,12 +7,13 @@ import type { PlatformSessionRecord } from "../contracts/platform-session.ts";
 import { useAppStore } from "../store/AppStoreProvider.tsx";
 import { KeyboardViewport } from "../ui/hooks/KeyboardViewport.tsx";
 import { SearchField } from "../ui/codex/SearchField.tsx";
-import { ChatBubbleIcon, ClockIcon, CodeBracketsIcon, FileIcon, GlobeIcon, MailIcon, SearchIcon } from "../ui/codex/icons.tsx";
+import { ChatBubbleIcon, CodeBracketsIcon, GlobeIcon, SearchIcon } from "../ui/codex/icons.tsx";
 import { ManagementGroup, ManagementHero, ManagementPage, ManagementRow, ManagementTile } from "../ui/codex/ManagementPage.tsx";
 import { ActionButton, Card, Hint, Pill, text } from "../ui/codex/Primitives.tsx";
 import { SheetRow } from "../ui/codex/Sheet.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
 import { AppConnectionManagement } from "./AppConnectionManagement.tsx";
+import { BotGoogleConnectionScreen } from "./BotGoogleConnectionScreen.tsx";
 import { connectionBotResources, sameConnectionBot, type ConnectionBotTarget } from "./app-connections-model.ts";
 import { useAppConnections } from "./useAppConnections.ts";
 
@@ -24,12 +25,8 @@ interface CatalogApp {
   readonly connectorId?: ConnectorId;
 }
 
+const google = { title: "Google", subtitle: "只读访问 Gmail、Calendar 和 Drive", icon: GlobeIcon };
 const catalog: ReadonlyArray<{ title: string; apps: readonly CatalogApp[] }> = [
-  { title: "效率", apps: [
-    { title: "Gmail", subtitle: "搜索和读取邮件", icon: MailIcon, authorization: "Google 账号授权" },
-    { title: "Google Drive", subtitle: "读取你选定的文件", icon: FileIcon, authorization: "Google 账号授权并选取文件" },
-    { title: "Google Calendar", subtitle: "查询选定日历中的日程", icon: ClockIcon, authorization: "Google 账号授权并选择日历" },
-  ] },
   { title: "开发", apps: [
     { title: "GitHub", subtitle: "检索选定仓库的 Issue 和 PR", icon: CodeBracketsIcon, connectorId: "github", authorization: "GitHub 账号授权" },
     { title: "Hacker News", subtitle: "检索公开帖子和评论", icon: GlobeIcon },
@@ -44,7 +41,7 @@ const catalog: ReadonlyArray<{ title: string; apps: readonly CatalogApp[] }> = [
   ] },
 ];
 
-const categories = ["全部", ...catalog.map(group => group.title)];
+const botCatalog: typeof catalog = [{ title: "效率", apps: [google] }, ...catalog];
 const implementedConnectors = catalog.flatMap(group => group.apps.filter(app => app.connectorId !== undefined));
 const noSubscription = () => () => {};
 const noRegistration = () => null;
@@ -55,11 +52,12 @@ function sessionScope(session: PlatformSessionRecord | null) {
 }
 
 export interface BotConnectorRoute {
-  readonly initialConnectorId?: ConnectorId;
+  readonly initialConnectorId?: ConnectorId | "google";
 }
 
 export function BotConnectorSettingsRows({ onOpen }: { onOpen: (route: BotConnectorRoute) => void }) {
   return <>
+    <SheetRow title={google.title} note={google.subtitle} onPress={() => onOpen({ initialConnectorId: "google" })} />
     {implementedConnectors.map(app => (
       <SheetRow key={app.connectorId} title={app.title} note={app.subtitle}
         onPress={() => onOpen({ initialConnectorId: app.connectorId })} />
@@ -74,25 +72,32 @@ export function AppConnectionsModal({ client, target, initialConnectorId, onClos
   onClose: () => void;
 }) {
   const overlay = useAppStore(state => state.deps.platformOverlay);
+  const botStore = useAppStore(state => state.deps.botStore);
   const getRegistration = overlay?.getApprovedRegistration ?? noRegistration;
   const session = useSyncExternalStore(client.subscribeSession, client.getAuthorizedSession);
   const profile = useSyncExternalStore(client.subscribeAccountProfile, client.getAccountProfile);
   const registration = useSyncExternalStore(overlay?.subscribeApprovedRegistration ?? noSubscription, getRegistration);
   const scope = sessionScope(session);
   const [openedScope] = useState(scope);
+  const [catalogGoogleOpen, setCatalogGoogleOpen] = useState(false);
   const isCurrent = useCallback(() => openedScope !== null && sessionScope(client.getAuthorizedSession()) === openedScope
     && registration === getRegistration(), [client, getRegistration, openedScope, registration]);
   useEffect(() => {
     if (!scope || scope !== openedScope) onClose();
   }, [onClose, openedScope, scope]);
   if (!session || scope !== openedScope) return null;
-  return <AppConnectionsScreen key={JSON.stringify([registration?.registrationId, registration?.epoch, target?.nodeId, target?.botId, initialConnectorId])}
+  const pageKey = JSON.stringify([registration?.registrationId, registration?.epoch, target?.nodeId, target?.botId, initialConnectorId]);
+  if (target && (initialConnectorId === "google" || catalogGoogleOpen)) {
+    return <BotGoogleConnectionScreen key={pageKey} store={botStore ?? null} target={target} isCurrent={isCurrent}
+      onClose={initialConnectorId === "google" ? onClose : () => setCatalogGoogleOpen(false)} />;
+  }
+  return <AppConnectionsScreen key={pageKey}
     client={client} loginSessionId={session.loginSessionId} registrationId={registration?.registrationId ?? null} isCurrent={isCurrent}
     accountName={profile?.accountId === session.accountId ? profile.displayName : "当前账号"}
-    target={target} initialConnectorId={initialConnectorId} onClose={onClose} />;
+    target={target} initialConnectorId={initialConnectorId} onClose={onClose} onOpenGoogle={() => setCatalogGoogleOpen(true)} />;
 }
 
-function AppConnectionsScreen({ client, loginSessionId, registrationId, isCurrent, accountName, target, initialConnectorId, onClose }: BotConnectorRoute & {
+function AppConnectionsScreen({ client, loginSessionId, registrationId, isCurrent, accountName, target, initialConnectorId, onClose, onOpenGoogle }: BotConnectorRoute & {
   client: PlatformAccountClient;
   loginSessionId: string;
   registrationId: string | null;
@@ -100,6 +105,7 @@ function AppConnectionsScreen({ client, loginSessionId, registrationId, isCurren
   accountName: string;
   target?: ConnectionBotTarget;
   onClose: () => void;
+  onOpenGoogle: () => void;
 }) {
   const view = useAppConnections({ client, loginSessionId, registrationId, isCurrent });
   const data = view.directory.state === "ready" ? view.directory.data : null;
@@ -111,7 +117,9 @@ function AppConnectionsScreen({ client, loginSessionId, registrationId, isCurren
   const [category, setCategory] = useState("全部");
   const [query, setQuery] = useState("");
   const needle = query.trim().toLowerCase();
-  const groups = catalog.filter(group => category === "全部" || group.title === category)
+  const entries = target ? botCatalog : catalog;
+  const categories = ["全部", ...entries.map(group => group.title)];
+  const groups = entries.filter(group => category === "全部" || group.title === category)
     .map(group => ({ ...group, apps: group.apps.filter(app =>
       `${app.title} ${app.subtitle} ${group.title}`.toLowerCase().includes(needle)) }))
     .filter(group => group.apps.length > 0);
@@ -199,6 +207,8 @@ function AppConnectionsScreen({ client, loginSessionId, registrationId, isCurren
           </ScrollView>
           {groups.length ? groups.map(group => <ManagementGroup title={group.title} key={group.title}>
             {group.apps.map(app => {
+              if (app === google) return <ManagementRow key={app.title} label={app.title} subtitle={app.subtitle} leading={icon(app)}
+                onPress={() => { Keyboard.dismiss(); onOpenGoogle(); }} />;
               const linked = data?.connections.find(item => item.connectorId === app.connectorId);
               let state: string | undefined;
               if (!app.connectorId) state = "待接入";

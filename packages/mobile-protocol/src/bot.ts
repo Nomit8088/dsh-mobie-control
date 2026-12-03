@@ -21,6 +21,7 @@ import {
   platformExact,
   platformInteger,
 } from "./platform.ts";
+import { BOT_CAP_GOOGLE_CONNECTION, parseBotGoogleConnectionRequest, type BotGoogleConnectionRequest } from "./bot-google.ts";
 import { platformDataSnapshot, platformParseData } from "./platform-data.ts";
 import { authorizeTrustKey, parseTrustKeyset, type TrustKeyset } from "./trust-keys.ts";
 import {
@@ -154,6 +155,7 @@ export const BOT_ERROR_DEFINITIONS = {
   "auth/time-untrusted": { retryable: true, message: "trusted authority clock unavailable" },
   "permission/denied": { retryable: false, message: "bot authorization denied or revoked" },
   "personal/settings-conflict": { retryable: false, message: "personal bot instructions changed since they were loaded" },
+  "google/connection-conflict": { retryable: false, message: "Google connection changed since it was loaded" },
   "authority/unavailable": { retryable: true, message: "fresh signed node policy unavailable" },
   "bot/personal-limit": { retryable: false, message: "personal bot count limit reached" },
   "bot/personal-unavailable": { retryable: true, message: "personal bot template or node is currently unavailable" },
@@ -564,6 +566,8 @@ export interface BotContextV1 {
   readonly modelEfforts?: Readonly<Record<string, readonly BotReasoningEffort[]>>;
   /** Present only with {@link BOT_CAP_REASONING}. `null` means the model default. */
   readonly selectedReasoningEffort?: BotReasoningEffort | null;
+  /** Explicit node support. Older runtimes can echo the requested capability without supporting it. */
+  readonly googleConnection?: true;
   readonly capabilityPacks: readonly BotCapabilityPack[];
   readonly activeTurn: BotActiveTurnSnapshot | null;
   readonly pendingConfirmations: readonly BotPendingConfirmation[];
@@ -742,6 +746,7 @@ export interface BotRpcArgsMap {
   "bot/model/set": BotModelSetArgs;
   "bot/personal/settings/get": Record<string, never>;
   "bot/personal/settings/set": { readonly expectedRevision: number; readonly instructions: string };
+  "bot/google/connection": BotGoogleConnectionRequest;
   "bot/schedule/list": BotScheduleListArgs;
   "bot/schedule/create": BotScheduleCreateArgs;
   "bot/schedule/update": BotScheduleUpdateArgs;
@@ -765,6 +770,7 @@ export const BOT_RPC_METHODS: readonly BotRpcMethod[] = [
   "bot/model/set",
   "bot/personal/settings/get",
   "bot/personal/settings/set",
+  "bot/google/connection",
   "bot/schedule/list",
   "bot/schedule/create",
   "bot/schedule/update",
@@ -1799,7 +1805,9 @@ const checkBotModelEfforts: Check = v => {
 /** The reasoning fields are optional keys; everything else stays an exact record. */
 const checkBotContextV1: Check = v => {
   if (!isPlainRecord(v)) return false;
-  const { modelEfforts, selectedReasoningEffort, ...rest } = v as Record<string, unknown>;
+  const { modelEfforts, selectedReasoningEffort, googleConnection, ...rest } = v as Record<string, unknown>;
+  if (Object.hasOwn(v, "googleConnection") && (googleConnection !== true || !Array.isArray(rest.negotiatedCaps) ||
+      !rest.negotiatedCaps.includes(BOT_CAP_GOOGLE_CONNECTION))) return false;
   if (modelEfforts !== undefined && !checkBotModelEfforts(modelEfforts)) return false;
   if (selectedReasoningEffort !== undefined && !nullable(isBotReasoningEffort)(selectedReasoningEffort)) return false;
   // A selection only makes sense next to the per-model map that defines it.
@@ -2102,6 +2110,12 @@ export function parseBotRpcArgs<M extends BotRpcMethod>(method: M, rawArgs: unkn
         throw new BotError("protocol/args-invalid", "invalid personal Bot settings");
       }
       return args as unknown as BotRpcArgsMap[M];
+    }
+
+    case "bot/google/connection": {
+      const request = parseBotGoogleConnectionRequest(args);
+      if (!request) throw new BotError("protocol/args-invalid", "invalid Google connection request");
+      return request as BotRpcArgsMap[M];
     }
 
     case "bot/schedule/list": {

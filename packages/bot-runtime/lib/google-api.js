@@ -1,0 +1,490 @@
+import { BOT_GOOGLE_SERVICES, isBotGoogleAuthorizationUrl, isBotGoogleService } from "@dsh-mobile/protocol";
+const GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth";
+const GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token";
+const GOOGLE_USERINFO_URL = "https://openidconnect.googleapis.com/v1/userinfo";
+const GMAIL_MESSAGES = "https://gmail.googleapis.com/gmail/v1/users/me/messages";
+const CALENDAR_EVENTS = "https://www.googleapis.com/calendar/v3/calendars/primary/events";
+const DRIVE_FILES = "https://www.googleapis.com/drive/v3/files";
+const SCOPE_BY_SERVICE = {
+    gmail: "https://www.googleapis.com/auth/gmail.readonly",
+    calendar: "https://www.googleapis.com/auth/calendar.events.readonly",
+    drive: "https://www.googleapis.com/auth/drive.readonly",
+};
+const REQUEST_TIMEOUT_MS = 10_000;
+const MAX_RESULTS = 10;
+const MAX_JSON_BYTES = 128 * 1024;
+const MAX_GMAIL_MESSAGE_BYTES = 256 * 1024;
+const MAX_OAUTH_BYTES = 16 * 1024;
+const MAX_TEXT_BYTES = 16 * 1024;
+const MAX_TITLE_LENGTH = 240;
+const MAX_EXCERPT_LENGTH = 1_000;
+const EVENT_FIELDS = "id,summary,description,start,htmlLink,status";
+const FILE_FIELDS = "id,name,description,mimeType";
+const ERROR_MESSAGES = {
+    unauthorized: "Google authorization is invalid or expired.",
+    forbidden: "Google denied access to the requested resource.",
+    "rate-limited": "Google is rate limiting requests.",
+    timeout: "Google request timed out.",
+    cancelled: "Google request was cancelled.",
+    "invalid-input": "Invalid Google connector input.",
+    "invalid-response": "Google returned an invalid response.",
+    "response-too-large": "Google response exceeded the size limit.",
+    upstream: "Google request failed.",
+};
+export class GoogleApiError extends Error {
+    code;
+    constructor(code) {
+        super(ERROR_MESSAGES[code]);
+        this.code = code;
+        this.name = "GoogleApiError";
+    }
+}
+function object(value) {
+    if (typeof value === "object" && value !== null && !Array.isArray(value))
+        return value;
+}
+function entries(value) {
+    if (value === undefined)
+        return [];
+    if (!Array.isArray(value))
+        throw new GoogleApiError("invalid-response");
+    return value.slice(0, MAX_RESULTS).flatMap(item => {
+        const entry = object(item);
+        return entry ? [entry] : [];
+    });
+}
+function atom(value, max) {
+    return typeof value === "string" && value.length > 0 && value.length <= max && !/[\s\p{Cc}\p{Cf}\p{Cs}]/u.test(value);
+}
+function emailAddress(value) {
+    return atom(value, 254) && /^[^@]+@[^@]+$/.test(value);
+}
+function bearerToken(value) {
+    return atom(value, 8192) && /^[A-Za-z0-9._~+/-]+=*$/.test(value);
+}
+function itemId(value) {
+    return typeof value === "string" && /^[A-Za-z0-9_-]{1,512}$/.test(value);
+}
+function displayText(value, max) {
+    if (typeof value !== "string")
+        return "";
+    return value.replace(/[\s\p{Cc}\p{Cs}]+/gu, " ").trim().slice(0, max).replace(/\p{Cs}$/u, "").trimEnd();
+}
+function withParams(path, params) {
+    const url = new URL(path);
+    url.search = new URLSearchParams(params).toString();
+    return url.toString();
+}
+function cancelBody(body) {
+    void body?.cancel().catch(() => { });
+}
+async function boundedText(response, maxBytes, prefix = false) {
+    if (!prefix && Number(response.headers.get("content-length")) > maxBytes) {
+        cancelBody(response.body);
+        throw new GoogleApiError("response-too-large");
+    }
+    const reader = response.body?.getReader();
+    if (!reader)
+        return "";
+    const decoder = new TextDecoder();
+    let remaining = maxBytes;
+    let text = "";
+    let complete = false;
+    try {
+        while (true) {
+            const { value, done } = await reader.read();
+            if (done) {
+                complete = true;
+                return text + decoder.decode();
+            }
+            if (!prefix && value.byteLength > remaining)
+                throw new GoogleApiError("response-too-large");
+            text += decoder.decode(value.subarray(0, remaining), { stream: true });
+            remaining -= value.byteLength;
+            if (prefix && remaining <= 0)
+                return text;
+        }
+    }
+    finally {
+        if (!complete)
+            void reader.cancel().catch(() => { });
+        reader.releaseLock();
+    }
+}
+async function jsonBody(response, maxBytes) {
+    const text = await boundedText(response, maxBytes);
+    try {
+        const value = object(JSON.parse(text));
+        if (value)
+            return value;
+    }
+    catch {
+        // Parser errors can contain the provider response.
+    }
+    throw new GoogleApiError("invalid-response");
+}
+async function withDeadline(parent, operation) {
+    if (parent?.aborted)
+        throw new GoogleApiError("cancelled");
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(new GoogleApiError("timeout")), REQUEST_TIMEOUT_MS);
+    const abort = () => controller.abort(new GoogleApiError("cancelled"));
+    parent?.addEventListener("abort", abort, { once: true });
+    let rejectOnAbort = () => { };
+    try {
+        const cancelled = new Promise((_resolve, reject) => {
+            rejectOnAbort = () => reject(controller.signal.reason);
+            controller.signal.addEventListener("abort", rejectOnAbort, { once: true });
+        });
+        return await Promise.race([cancelled, operation(controller.signal)]);
+    }
+    catch (error) {
+        if (controller.signal.aborted)
+            throw controller.signal.reason;
+        controller.abort(new GoogleApiError("cancelled"));
+        throw error instanceof GoogleApiError ? error : new GoogleApiError("upstream");
+    }
+    finally {
+        clearTimeout(timeout);
+        parent?.removeEventListener("abort", abort);
+        controller.signal.removeEventListener("abort", rejectOnAbort);
+    }
+}
+function tokenResult(payload) {
+    const { access_token, refresh_token, expires_in, token_type, scope } = payload;
+    if (!bearerToken(access_token) || (refresh_token !== undefined && !atom(refresh_token, 8192)) ||
+        typeof expires_in !== "number" || !Number.isSafeInteger(expires_in) || expires_in <= 0 ||
+        expires_in > Number.MAX_SAFE_INTEGER / 1000 ||
+        (token_type !== undefined && (typeof token_type !== "string" || token_type.toLowerCase() !== "bearer")) ||
+        (scope !== undefined && (typeof scope !== "string" || scope.length > 8192))) {
+        throw new GoogleApiError("invalid-response");
+    }
+    const tokens = { accessToken: access_token, expiresIn: expires_in };
+    if (refresh_token !== undefined)
+        tokens.refreshToken = refresh_token;
+    if (scope !== undefined) {
+        const granted = new Set(scope.split(/\s+/u));
+        tokens.services = BOT_GOOGLE_SERVICES.filter(service => granted.has(SCOPE_BY_SERVICE[service]));
+    }
+    return tokens;
+}
+function mimeHeader(part, name) {
+    if (!Array.isArray(part.headers))
+        return "";
+    const header = part.headers.find((value) => {
+        const entry = object(value);
+        return typeof entry?.name === "string" && entry.name.toLowerCase() === name;
+    });
+    const value = object(header)?.value;
+    return typeof value === "string" ? value : "";
+}
+function gmailPlainText(value, depth = 0) {
+    const part = object(value);
+    if (!part || depth > 6 || part.filename || /^\s*attachment\b/i.test(mimeHeader(part, "content-disposition")))
+        return "";
+    if (part.mimeType === "text/plain") {
+        const data = object(part.body)?.data;
+        if (typeof data !== "string" || !/^[A-Za-z0-9_-]+={0,2}$/.test(data))
+            return "";
+        return Buffer.from(data.slice(0, Math.ceil(MAX_TEXT_BYTES / 3) * 4), "base64url").toString("utf8", 0, MAX_TEXT_BYTES);
+    }
+    if (typeof part.mimeType === "string" && part.mimeType.startsWith("multipart/") && Array.isArray(part.parts)) {
+        for (const child of part.parts.slice(0, 24)) {
+            const text = gmailPlainText(child, depth + 1);
+            if (text.trim())
+                return text;
+        }
+    }
+    return "";
+}
+function gmailItem(id, message, plain = "") {
+    const payload = object(message.payload);
+    return {
+        title: displayText(payload && mimeHeader(payload, "subject"), MAX_TITLE_LENGTH) || "Gmail message",
+        url: `https://mail.google.com/mail/u/0/#all/${id}`,
+        excerpt: displayText(plain || message.snippet, MAX_EXCERPT_LENGTH) || displayText(payload && mimeHeader(payload, "from"), MAX_EXCERPT_LENGTH),
+    };
+}
+function calendarLink(value) {
+    if (typeof value !== "string" || value.length > 1024)
+        return;
+    try {
+        const url = new URL(value);
+        if (url.origin !== "https://www.google.com" && url.origin !== "https://calendar.google.com")
+            return;
+        if (url.pathname !== "/calendar/event" || url.username || url.password)
+            return;
+        const id = url.searchParams.get("eid");
+        if (id && /^[A-Za-z0-9_=-]+$/.test(id))
+            return withParams(`${url.origin}/calendar/event`, { eid: id });
+    }
+    catch {
+        return;
+    }
+}
+function calendarItem(event) {
+    const start = object(event.start);
+    const date = displayText(start?.dateTime ?? start?.date, 64);
+    const description = displayText(event.description, MAX_EXCERPT_LENGTH);
+    const url = calendarLink(event.htmlLink);
+    return {
+        title: displayText(event.summary, MAX_TITLE_LENGTH) || "Calendar event",
+        ...(url ? { url } : {}),
+        excerpt: [date, description].filter(Boolean).join(" — ").slice(0, MAX_EXCERPT_LENGTH),
+    };
+}
+function driveItem(id, file, content) {
+    return {
+        title: displayText(file.name, MAX_TITLE_LENGTH) || "Drive file",
+        url: `https://drive.google.com/open?id=${id}`,
+        excerpt: displayText(content, MAX_EXCERPT_LENGTH) || displayText(file.description, MAX_EXCERPT_LENGTH),
+    };
+}
+export class GoogleApi {
+    #config;
+    #fetch;
+    constructor(config, fetcher = fetch) {
+        const { clientId, clientSecret, redirectUri } = config;
+        if (!atom(clientId, 512) || !atom(clientSecret, 8192) || !atom(redirectUri, 1024)) {
+            throw new GoogleApiError("invalid-input");
+        }
+        this.#config = { clientId, clientSecret, redirectUri };
+        this.#fetch = fetcher;
+    }
+    authorizationUrl(state, challenge, services, loginHint) {
+        if (!atom(state, 512) || !atom(challenge, 128) || !Array.isArray(services) || !services.length ||
+            services.length > BOT_GOOGLE_SERVICES.length || !services.every(isBotGoogleService) ||
+            (loginHint !== undefined && !atom(loginHint, 254)))
+            throw new GoogleApiError("invalid-input");
+        const url = withParams(GOOGLE_AUTH_URL, {
+            client_id: this.#config.clientId,
+            redirect_uri: this.#config.redirectUri,
+            response_type: "code",
+            scope: ["openid", "email", ...new Set(services.map(service => SCOPE_BY_SERVICE[service]))].join(" "),
+            state,
+            code_challenge: challenge,
+            code_challenge_method: "S256",
+            access_type: "offline",
+            prompt: "consent",
+            ...(loginHint ? { login_hint: loginHint } : {}),
+        });
+        if (!isBotGoogleAuthorizationUrl(url))
+            throw new GoogleApiError("invalid-input");
+        return url;
+    }
+    exchange(code, verifier, signal) {
+        return withDeadline(signal, async (deadline) => {
+            if (!atom(code, 4096) || !atom(verifier, 128))
+                throw new GoogleApiError("invalid-input");
+            return this.#tokenRequest({ grant_type: "authorization_code", code, code_verifier: verifier, redirect_uri: this.#config.redirectUri }, deadline);
+        });
+    }
+    refresh(refreshToken, signal) {
+        return withDeadline(signal, async (deadline) => {
+            if (!atom(refreshToken, 8192))
+                throw new GoogleApiError("invalid-input");
+            return this.#tokenRequest({ grant_type: "refresh_token", refresh_token: refreshToken }, deadline);
+        });
+    }
+    identity(accessToken, signal) {
+        return withDeadline(signal, async (deadline) => {
+            const response = await this.#get(GOOGLE_USERINFO_URL, accessToken, deadline);
+            const { sub, email, email_verified } = await jsonBody(response, MAX_OAUTH_BYTES);
+            if (!atom(sub, 255) || !emailAddress(email) || typeof email_verified !== "boolean")
+                throw new GoogleApiError("invalid-response");
+            if (!email_verified)
+                throw new GoogleApiError("forbidden");
+            return { subject: sub, email };
+        });
+    }
+    search(accessToken, service, query, signal) {
+        return withDeadline(signal, async (deadline) => {
+            if (typeof query !== "string" || query.length > 400 || /[\p{Cc}\p{Cf}\p{Cs}]/u.test(query))
+                throw new GoogleApiError("invalid-input");
+            const phrase = query.trim();
+            switch (service) {
+                case "gmail": return this.#searchGmail(accessToken, phrase, deadline);
+                case "calendar": return this.#searchCalendar(accessToken, phrase, deadline);
+                case "drive": return this.#searchDrive(accessToken, phrase, deadline);
+                default: throw new GoogleApiError("invalid-input");
+            }
+        });
+    }
+    read(accessToken, service, id, signal) {
+        return withDeadline(signal, async (deadline) => {
+            if (!itemId(id))
+                throw new GoogleApiError("invalid-input");
+            switch (service) {
+                case "gmail": {
+                    let message;
+                    try {
+                        message = await this.#gmailMessage(accessToken, id, deadline, true);
+                    }
+                    catch (error) {
+                        if (!(error instanceof GoogleApiError) || error.code !== "response-too-large")
+                            throw error;
+                        message = await this.#gmailMessage(accessToken, id, deadline);
+                    }
+                    return message ? gmailItem(id, message, gmailPlainText(message.payload)) : null;
+                }
+                case "calendar": {
+                    const url = withParams(`${CALENDAR_EVENTS}/${id}`, { fields: EVENT_FIELDS });
+                    const response = await this.#get(url, accessToken, deadline, { missing: true });
+                    if (!response)
+                        return null;
+                    const event = await jsonBody(response, MAX_JSON_BYTES);
+                    if (event.id !== id)
+                        throw new GoogleApiError("invalid-response");
+                    return event.status === "cancelled" ? null : calendarItem(event);
+                }
+                case "drive": return this.#readDrive(accessToken, id, deadline);
+                default: throw new GoogleApiError("invalid-input");
+            }
+        });
+    }
+    async #tokenRequest(params, signal) {
+        const response = await this.#request(GOOGLE_TOKEN_URL, {
+            method: "POST",
+            headers: { accept: "application/json", "content-type": "application/x-www-form-urlencoded" },
+            body: new URLSearchParams({ client_id: this.#config.clientId, client_secret: this.#config.clientSecret, ...params }),
+        }, signal);
+        if (!response.redirected && response.status === 400) {
+            // OAuth's structured error code is useful. Its description may contain secrets.
+            const error = await jsonBody(response, MAX_OAUTH_BYTES).catch(() => undefined);
+            if (error?.error === "invalid_grant")
+                throw new GoogleApiError("unauthorized");
+        }
+        this.#checkResponse(response);
+        return tokenResult(await jsonBody(response, MAX_OAUTH_BYTES));
+    }
+    #checkResponse(response) {
+        if (!response.redirected && response.ok)
+            return;
+        if (!response.bodyUsed)
+            cancelBody(response.body);
+        if (!response.redirected) {
+            if (response.status === 401)
+                throw new GoogleApiError("unauthorized");
+            if (response.status === 403)
+                throw new GoogleApiError("forbidden");
+            if (response.status === 429)
+                throw new GoogleApiError("rate-limited");
+        }
+        throw new GoogleApiError("upstream");
+    }
+    async #request(url, init, signal) {
+        signal.throwIfAborted();
+        const response = await this.#fetch(url, { ...init, signal, redirect: "error" });
+        if (signal.aborted) {
+            cancelBody(response.body);
+            signal.throwIfAborted();
+        }
+        return response;
+    }
+    async #get(url, token, signal, options) {
+        if (!bearerToken(token))
+            throw new GoogleApiError("invalid-input");
+        const headers = { authorization: `Bearer ${token}`, accept: options?.accept ?? "application/json" };
+        if (options?.range)
+            headers.range = options.range;
+        const response = await this.#request(url, { method: "GET", headers }, signal);
+        if (!response.redirected && options?.missing && (response.status === 404 || response.status === 410)) {
+            cancelBody(response.body);
+            return null;
+        }
+        this.#checkResponse(response);
+        return response;
+    }
+    async #gmailMessage(token, id, signal, full = false) {
+        const url = new URL(`${GMAIL_MESSAGES}/${id}`);
+        url.searchParams.set("format", full ? "full" : "metadata");
+        url.searchParams.set("fields", full ? "id,snippet,payload" : "id,snippet,payload(headers)");
+        if (!full) {
+            url.searchParams.append("metadataHeaders", "Subject");
+            url.searchParams.append("metadataHeaders", "From");
+        }
+        const response = await this.#get(url.toString(), token, signal, { missing: true });
+        if (!response)
+            return null;
+        const message = await jsonBody(response, full ? MAX_GMAIL_MESSAGE_BYTES : MAX_JSON_BYTES);
+        if (message.id !== id)
+            throw new GoogleApiError("invalid-response");
+        return message;
+    }
+    async #searchGmail(token, query, signal) {
+        const url = withParams(GMAIL_MESSAGES, { q: query, maxResults: String(MAX_RESULTS), fields: "messages(id)" });
+        const payload = await jsonBody(await this.#get(url, token, signal), MAX_JSON_BYTES);
+        const ids = new Set(entries(payload.messages).map(item => item.id).filter(itemId));
+        const results = await Promise.all([...ids].map(async (id) => {
+            const message = await this.#gmailMessage(token, id, signal);
+            return message ? { id, ...gmailItem(id, message) } : null;
+        }));
+        return results.filter(result => result !== null);
+    }
+    async #searchCalendar(token, query, signal) {
+        const url = withParams(CALENDAR_EVENTS, {
+            singleEvents: "true",
+            showDeleted: "false",
+            maxResults: String(MAX_RESULTS),
+            fields: `items(${EVENT_FIELDS})`,
+            ...(query ? { q: query } : { timeMin: new Date().toISOString(), orderBy: "startTime" }),
+        });
+        const payload = await jsonBody(await this.#get(url, token, signal), MAX_JSON_BYTES);
+        return entries(payload.items).flatMap(event => itemId(event.id) && event.status !== "cancelled"
+            ? [{ id: event.id, ...calendarItem(event) }]
+            : []);
+    }
+    async #searchDrive(token, query, signal) {
+        const term = query.replaceAll("\\", "\\\\").replaceAll("'", "\\'");
+        const url = withParams(DRIVE_FILES, {
+            q: query ? `trashed = false and (name contains '${term}' or fullText contains '${term}')` : "trashed = false",
+            pageSize: String(MAX_RESULTS),
+            fields: `files(${FILE_FIELDS})`,
+            orderBy: "modifiedTime desc",
+            supportsAllDrives: "true",
+            includeItemsFromAllDrives: "true",
+        });
+        const payload = await jsonBody(await this.#get(url, token, signal), MAX_JSON_BYTES);
+        return entries(payload.files).flatMap(file => itemId(file.id) ? [{ id: file.id, ...driveItem(file.id, file) }] : []);
+    }
+    async #readDrive(token, id, signal) {
+        const path = `${DRIVE_FILES}/${id}`;
+        const url = withParams(path, { fields: `${FILE_FIELDS},trashed,size,capabilities(canDownload)`, supportsAllDrives: "true" });
+        const response = await this.#get(url, token, signal, { missing: true });
+        if (!response)
+            return null;
+        const file = await jsonBody(response, MAX_JSON_BYTES);
+        if (file.id !== id)
+            throw new GoogleApiError("invalid-response");
+        if (file.trashed === true)
+            return null;
+        if (object(file.capabilities)?.canDownload === false || file.size === "0")
+            return driveItem(id, file);
+        const mime = file.mimeType;
+        let media;
+        let accepted;
+        if (mime === "application/vnd.google-apps.document" || mime === "application/vnd.google-apps.spreadsheet") {
+            accepted = mime === "application/vnd.google-apps.document" ? "text/plain" : "text/csv";
+            media = await this.#get(withParams(`${path}/export`, { mimeType: accepted }), token, signal, { missing: true, accept: accepted });
+        }
+        else if (mime === "text/plain" || mime === "text/markdown" || mime === "text/csv") {
+            accepted = mime;
+            media = await this.#get(withParams(path, { alt: "media", supportsAllDrives: "true" }), token, signal, {
+                missing: true,
+                accept: accepted,
+                range: `bytes=0-${MAX_TEXT_BYTES - 1}`,
+            });
+        }
+        else {
+            return driveItem(id, file);
+        }
+        if (!media)
+            return null;
+        const contentType = media.headers.get("content-type")?.split(";")[0].trim().toLowerCase();
+        if (contentType !== accepted && contentType !== "text/plain" && contentType !== "application/octet-stream") {
+            cancelBody(media.body);
+            throw new GoogleApiError("invalid-response");
+        }
+        return driveItem(id, file, await boundedText(media, MAX_TEXT_BYTES, true));
+    }
+}

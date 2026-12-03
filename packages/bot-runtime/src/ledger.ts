@@ -21,6 +21,7 @@ import {
   type TrustKeyset,
   type TrustState,
 } from "@dsh-mobile/protocol";
+import { BotGoogleStore } from "./google-store.ts";
 
 export type BotTurnIntentStatus =
   | "intent"
@@ -343,6 +344,7 @@ function sanitizeAuditField(value: string | null | undefined, maxLen: number): s
  */
 export class BotLedger {
   readonly #db: DatabaseSync;
+  readonly google: BotGoogleStore;
   #closed = false;
 
   constructor(dbPath: string) {
@@ -350,6 +352,7 @@ export class BotLedger {
     this.#db.exec("PRAGMA journal_mode = WAL;");
     this.#db.exec("PRAGMA foreign_keys = ON;");
     this.#db.exec("PRAGMA busy_timeout = 5000;");
+    this.google = new BotGoogleStore(this.#db);
     this.#db.exec(`
       CREATE TABLE IF NOT EXISTS node_trust_state (
         id INTEGER PRIMARY KEY CHECK (id = 1),

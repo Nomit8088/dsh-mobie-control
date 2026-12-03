@@ -1,7 +1,7 @@
 # Example Caddy configuration for a standalone Bot node on its own public subdomain.
 # IMPORTANT: Keep this separate from the Gateway origin's deploy/Caddyfile.
 # Gateway's public origin rejects ALL WebSocket upgrades; Bot traffic uses its own
-# dedicated subdomain exposing ONLY /bot/v1 WSS.
+# dedicated subdomain for /bot/v1 WSS and the optional Google OAuth callback.
 
 {$BOT_PUBLIC_HOST} {
 	encode zstd gzip
@@ -29,7 +29,17 @@
 		}
 	}
 
-	# Block /healthz and all other non-/bot/v1 paths on the public internet.
+	# Include this route on nodes offering Google. Callback queries contain one-time codes.
+	@google_callback {
+		path /oauth/google/callback
+		method GET
+	}
+	log_skip @google_callback
+	handle @google_callback {
+		reverse_proxy 127.0.0.1:{$BOT_LISTEN_PORT:8788}
+	}
+
+	# Block /healthz and other node paths on the public internet.
 	handle {
 		respond "not found" 404
 	}

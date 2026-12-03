@@ -1,4 +1,5 @@
 import { type BotGrantStatus, type BotLoginRevocation, type BotPendingConfirmation, type BotPersonalCommand, type BotPersonalNodeAck, type BotPersonalSettings, type BotReasoningEffort, type BotSigned, type BotTurnTerminalStatus, type BotTurnUsage, type TrustKeyset, type TrustState } from "@dsh-mobile/protocol";
+import { BotGoogleStore } from "./google-store.ts";
 export type BotTurnIntentStatus = "intent" | "dispatched" | BotTurnTerminalStatus;
 export type BotScheduleLedgerStatus = "pending" | "active" | "paused" | "revoked" | "deleted" | "completed";
 export type BotConfirmationLedgerStatus = "pending" | "approved" | "declined" | "expired" | "cancelled" | "revoked";
@@ -129,6 +130,7 @@ export declare function computeCronMinIntervalSec(cron: string): number | null;
  */
 export declare class BotLedger {
     #private;
+    readonly google: BotGoogleStore;
     constructor(dbPath: string);
     private runTransaction;
     getPersonalBotDefinition(botId: string): PersonalBotDefinition | null;

@@ -8,6 +8,8 @@
 
 个人和托管 Bot 都可从「Bot 设置与详情 → GitHub」连接自己的 GitHub 账号并为当前 Bot 选择仓库，平台需已启用 GitHub 连接器。「更多连接器」可浏览其他应用。通过 Bots 首页或账号管理的「连接应用」可查看和断开账号级连接。[连接应用使用说明](../../docs/app/usage.md#连接应用)
 
+在已配置 Google 的节点上，打开在线 Bot 的「Bot 设置与详情 → Google」，选择服务并在系统浏览器完成 Google 授权。回到 Cetus 后，单独为当前 Bot 保存已获批准的只读权限。Gmail 覆盖整个邮箱，Calendar 仅限主日历，Drive 可搜索账号可访问的文件并读取支持的文档和纯文本。每个 Cetus 账号在每个 Bot 节点可连接一个 Google 账号。撤销此 Bot 的访问只影响该 Bot，断开 Google 账号会撤销当前 Cetus 账号在该节点上的全部 Bot 的 Google 访问。更换 Google 账号前请先断开。
+
 手机横屏隐藏顶部状态栏。DSH 首页的电脑侧栏可收起，聊天使用更大的阅读区，Bots 首页在列表上方显示置顶快捷项，设置首页按可用宽度排列入口。[手机横屏](../../docs/app/usage.md#手机横屏)
 
 - [使用说明](../../docs/app/usage.md)

@@ -36,6 +36,7 @@ import {
 import type { BotSandboxFs } from "../capabilities/sandbox-fs.ts";
 import {
   createGitHubConnectionSearchTool,
+  createGoogleConnectionTool,
   loadPublicReadOnlyMcpTools,
   type BotSearchCapabilityOptions,
   type LoadedPublicMcpTools,
@@ -634,6 +635,7 @@ export class MastraEngine implements BotEngine {
     signal: AbortSignal,
     assertAccess?: () => void,
     searchGitHubConnections?: BotSendTurnInput["searchGitHubConnections"],
+    google?: BotSendTurnInput["google"],
   ): Promise<{ tools: BotToolMap; cleanup: () => Promise<void> }> {
     const personal = Boolean(bot.personalOwnerAccountId);
     const searchId = personal ? getPersonalBotTemplate(this.#config)?.botId : bot.botId;
@@ -678,6 +680,12 @@ export class MastraEngine implements BotEngine {
     if (searchGitHubConnections && assertAccess && scope.capabilityPacks.includes("search")) {
       assembled.bot_github_connection_search = createGitHubConnectionSearchTool({
         scope, ledger: this.#ledger, search: searchGitHubConnections, options: searchCfg, signal, now: this.#now,
+      });
+    }
+
+    if (google && assertAccess && scope.capabilityPacks.includes("search")) {
+      assembled.bot_google_workspace = createGoogleConnectionTool({
+        scope, ledger: this.#ledger, google, options: searchCfg, signal, now: this.#now,
       });
     }
 
@@ -898,7 +906,7 @@ export class MastraEngine implements BotEngine {
       await this.ensureMainThread(scope.botId, scope.accountId);
       assertAccess?.();
 
-      const assembled = await this.assembleTurnTools(bot, scope, turnController.signal, assertAccess, input.searchGitHubConnections);
+      const assembled = await this.assembleTurnTools(bot, scope, turnController.signal, assertAccess, input.searchGitHubConnections, input.google);
       toolsCleanup = assembled.cleanup;
       assertAccess?.();
       turnController.signal.throwIfAborted();

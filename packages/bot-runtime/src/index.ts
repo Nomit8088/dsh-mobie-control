@@ -1,6 +1,6 @@
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
-import type { BotSigned, PlatformTime, TrustKeyset } from "@dsh-mobile/protocol";
+import { BotError, type BotSigned, type PlatformTime, type TrustKeyset } from "@dsh-mobile/protocol";
 import {
   BotAdmissionController,
   type Ed25519KeyPair,
@@ -20,6 +20,7 @@ import {
   type BotRuntimeConfig,
 } from "./config.ts";
 import { MastraEngine, type BotModelResolver } from "./engine/mastra-engine.ts";
+import { BotGoogleConnections, type BotGoogleOptions } from "./google-connections.ts";
 import { BotLedger, type SchedulePrepareDecisionEvent } from "./ledger.ts";
 import { BotNotificationPublisher } from "./notifications.ts";
 import { BotPlatformSync } from "./platform-sync.ts";
@@ -77,6 +78,7 @@ export interface BotRuntimeServerOptions {
   readonly modelResolver?: BotModelResolver;
   readonly searchByBot?: Readonly<Record<string, BotSearchCapabilityOptions>>;
   readonly defaultSearch?: BotSearchCapabilityOptions;
+  readonly google?: BotGoogleOptions;
   readonly browserManager?: BotBrowserManager;
   readonly browser?: BotRuntimeBrowserOptions;
   readonly browserToolsProvider?: BotBrowserToolsProvider;
@@ -207,8 +209,19 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
     onScheduleError: options.onScheduleError,
   });
 
+  const google = options.google && new BotGoogleConnections(options.google, ledger.google, config.platformId,
+    config.platformOrigin, session => {
+      const access = admission.checkRuntimeAccess(session);
+      if (!access.allowed) throw new BotError(access.code);
+      if (!session.scope.capabilityPacks.includes("search") ||
+          access.policy.bots.find(bot => bot.botId === session.botId)?.capabilityPacks?.includes("search") === false) {
+        throw new BotError("capability/unavailable", "Google is unavailable for this Bot");
+      }
+    }, () => getTime().now);
+
   const server = new BotWssServer({
     admission,
+    google,
     engine,
     ledger,
     sandbox,
@@ -325,6 +338,7 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
       if (notificationsRef) {
         await notificationsRef.stop();
       }
+      google?.close();
       await server.close();
       await engine.stop();
       if (browser) {

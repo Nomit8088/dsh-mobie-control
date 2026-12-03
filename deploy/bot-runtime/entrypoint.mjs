@@ -2,7 +2,7 @@
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
-import { b64urlEncode } from "../../packages/mobile-protocol/lib/index.js";
+import { b64urlEncode, isPlatformBase64url } from "../../packages/mobile-protocol/lib/index.js";
 import { createBotRuntimeServer, loadBotRuntimeConfig } from "../../packages/bot-runtime/lib/index.js";
 
 function loadOrCreateNodeKeyPair(keyPath, autoInit) {
@@ -34,6 +34,23 @@ function loadOrCreateNodeKeyPair(keyPath, autoInit) {
   return { publicKeyB64Url, fingerprint, privateKey, publicKey };
 }
 
+function readGoogleOptions() {
+  const {
+    BOT_GOOGLE_CLIENT_ID: clientId,
+    BOT_GOOGLE_CLIENT_SECRET_FILE: secretFile,
+    BOT_GOOGLE_PUBLIC_ORIGIN: publicOrigin,
+    BOT_GOOGLE_ENCRYPTION_KEY_FILE: encryptionKeyFile,
+  } = process.env;
+  if (!clientId && !secretFile && !publicOrigin && !encryptionKeyFile) return undefined;
+  if (!clientId || !secretFile || !publicOrigin || !encryptionKeyFile) {
+    throw new Error("Set all four BOT_GOOGLE_* settings to enable the Google connector");
+  }
+  const encodedKey = readFileSync(encryptionKeyFile, "utf8").trim();
+  if (!isPlatformBase64url(encodedKey, 32)) throw new Error("BOT_GOOGLE_ENCRYPTION_KEY_FILE must hold a base64url-encoded 32-byte key");
+  return { clientId, clientSecret: readFileSync(secretFile, "utf8").trim(), publicOrigin,
+    encryptionKey: Buffer.from(encodedKey, "base64url") };
+}
+
 async function main() {
   const configPath = process.env.BOT_CONFIG_PATH || "/etc/cetus-bot/bots.json";
   const keyPath = process.env.BOT_NODE_KEY_PATH || "/etc/cetus-bot/node-ed25519.pem";
@@ -51,6 +68,7 @@ async function main() {
   const runtime = createBotRuntimeServer({
     config,
     nodeKeyPair,
+    google: readGoogleOptions(),
     platformSync: {
       enabled: true,
       autoStart: true,

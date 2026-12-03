@@ -584,12 +584,18 @@ GitHub 浏览器回调 ── 一次性 state ────→ Gateway 连接服�
 Bot Runtime ── 节点持钥证明 + BotLease ─→ Gateway 连接服务 ──→ GitHub 适配器 ──→ GitHub REST API
 ```
 
-Gateway 连接服务负责账号隔离、授权生命周期和执行时的权限判断。GitHub 适配器封装 OAuth、令牌刷新、安装与仓库列举和只读查询。GitHub App 是当前实现的唯一供应商，连接接口保留 `connectorId` 区分应用。[连接服务](../../packages/gateway/src/platform-connections.ts) · [GitHub 适配器](../../packages/gateway/src/github-connector.ts)
+Gateway 连接服务负责账号隔离、授权生命周期和执行时的权限判断。GitHub 适配器封装 OAuth、令牌刷新、安装与仓库列举和只读查询。Gateway 的连接接口服务于 GitHub App。Google 的账号与权限由 Bot 节点管理。[连接服务](../../packages/gateway/src/platform-connections.ts) · [GitHub 适配器](../../packages/gateway/src/github-connector.ts)
 
 Runtime 在具有有效 `search` 策略且带节点签名调用链的交互回合装配 `bot_github_connection_search`。托管和个人 Bot 均可使用，个人模板也须包含 `search`。工具只接收关键词输入，扣现有本地搜索额度，凭当前签名 `BotLease` 和节点持钥证明请求 Gateway。定时回合不装配，工具也不发起授权。沿用普通 `/bot/v1` 会话帧。[平台接口](../shared/platform.md#应用连接与-github-回调) · [工具装配](../../packages/bot-runtime/src/engine/mastra-engine.ts)
 
 Gateway 内的受限执行层在派发和释放结果前复核租约、连接修订及权限，按 GitHub 用户、安装仓库及该 Bot 授权三者交集查询。凭据留在执行层，模型只接收有界的标题、摘要和 GitHub 原文链接。每个仓库最多按字面关键词匹配最近更新的 150 条 Issues 和 Pull Requests 的标题或正文，总共最多返回 10 条。仓库外内容、评论及源代码不在查询范围内。GitHub 内容按外部数据处理。[GitHub 适配器](../../packages/gateway/src/github-connector.ts) · [连接存储及执行](../../packages/gateway/src/platform-connections.ts)
 
-### 11.3 后续连接器与交互
+### 11.3 Google Workspace
 
-聊天内可规划结构化连接请求卡片，由 App 验证来源并经用户显式操作打开浏览器或专用表单。授权仍由用户完成，按原请求核对状态。后续可按 Gmail、Google Drive 和 Calendar 的各自范围申请 OAuth 权限，按频道授权 Discord，按会话评估 Telegram Automata。X 的账号连接或公开数据供应商仍待接入，当前目录没有可用的 X 查询。Reddit 和 Hacker News 等公开来源可直接接公开接口，无需计入账号连接。私有凭据和出站访问由受限执行层处理，DSH Bridge 与公共 MCP 无需介入。
+Bot 节点使用自备的 Google Cloud Web OAuth 应用，分别申请 Gmail、Calendar 和 Drive 的只读范围。App 在已完成持钥认证的 `/bot/v1` 连接上调用 `bot/google/connection`。`view` 读取节点账号与当前 Bot 授权。`start` 选择服务并返回短期授权地址，`status` 和 `cancel` 限原账号、登录、手机登记与 Bot 授权代次。浏览器回调 `GET /oauth/google/callback` 在同一 Bot 节点校验一次性 `state` 与 PKCE。完成 OAuth 仅连接账号，`grant` 另行写入当前 Bot 的服务清单，空清单撤权。`grant` 和 `disconnect` 使用连接修订拒绝过期提交。[共享契约](../../packages/mobile-protocol/src/bot-google.ts) · [节点配置](../../deploy/bot-runtime/README.md#google-连接器)
+
+Google 访问令牌、刷新令牌和逐 Bot 授权加密保存在节点的 `ledger.sqlite`。每个 Cetus 账号在该节点使用一个 Google 账号。新增服务再次走 Google 同意页，可保留同一 Google 账号已获授的服务。节点在查询前后重验当前登录、Bot 权限、服务范围与连接修订。仅为具有 `search` 策略和有效个人授权的交互回合装配 `bot_google_workspace`，使用已有搜索额度。工具通过固定的 Google API 读取 Gmail 邮件、主日历事件，以及 Drive 文件名和支持的有限文本。[节点连接服务](../../packages/bot-runtime/src/google-connections.ts) · [Google API 适配器](../../packages/bot-runtime/src/google-api.ts)
+
+### 11.4 后续连接器与交互
+
+聊天内可规划结构化连接请求卡片，由 App 验证来源并经用户显式操作打开浏览器或专用表单。授权由用户完成，按原请求核对状态。Discord 可按频道授权，Telegram Automata 可按会话评估。X 的账号连接或公开数据供应商仍待接入。Reddit 和 Hacker News 等公开来源可接公开接口。
