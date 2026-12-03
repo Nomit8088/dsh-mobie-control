@@ -1100,9 +1100,14 @@ export class PlatformBusinessStore {
         const state = this.notificationState(connection);
         // The service anchor requires a native fence regardless of the host's notification capabilities.
         state.nativeReady = await this.options.notifications?.bindScope(connection.identity, connection.identity, connection.isCurrent).catch(() => false) ?? false;
+        if (signal.aborted || !connection.isCurrent()) {
+          if (state.nativeReady) await this.options.notifications?.unbindScope(connection.identity, connection.identity).catch(() => {});
+          return { ok: false, denied: false } as const;
+        }
+        if (!state.nativeReady) return { ok: false, denied: false } as const;
         await this.subscribeConnectionNotifications(connection).catch(() => {});
         if (signal.aborted || !connection.isCurrent()) {
-          if (state.nativeReady && !connection.isCurrent()) await this.options.notifications?.unbindScope(connection.identity, connection.identity).catch(() => {});
+          await this.options.notifications?.unbindScope(connection.identity, connection.identity).catch(() => {});
           return { ok: false, denied: false } as const;
         }
         this.options.onHostAccessChecked?.({ hostId, registrationId, session, failure: null });

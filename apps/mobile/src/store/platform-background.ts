@@ -20,7 +20,7 @@ export interface PlatformBackgroundServiceState {
 export interface PlatformBackgroundService {
   read(): Promise<PlatformBackgroundServiceState>;
   subscribe?(listener: (state: PlatformBackgroundServiceState) => void): () => void;
-  sync(input: { configuredCount: number; connectedCount: number; anchor: Fence | null; enabled: boolean; userInitiated: boolean }): Promise<PlatformBackgroundServiceState>;
+  sync(input: { configuredCount: number; connectedCount: number; anchor: Fence | null; enabled: boolean; userInitiated: boolean; appForeground: boolean }): Promise<PlatformBackgroundServiceState>;
 }
 
 interface BackgroundCandidate {
@@ -51,6 +51,8 @@ export interface PlatformBackgroundSnapshot {
   readonly enabledCount: number;
   readonly connectedCount: number;
   readonly service: PlatformBackgroundServiceState | null;
+  /** True after an explicit resume until the native service reports back. */
+  readonly resuming: boolean;
 }
 
 interface BackgroundHold {
@@ -88,7 +90,7 @@ const maxRetryMs = 60_000;
 const retryBaseMs = 2_000;
 const noHosts = new Map<string, PlatformBackgroundHost>();
 export const emptyPlatformBackground = (): PlatformBackgroundSnapshot => empty;
-const empty: PlatformBackgroundSnapshot = { identity: null, hosts: noHosts, enabledCount: 0, connectedCount: 0, service: null };
+const empty: PlatformBackgroundSnapshot = { identity: null, hosts: noHosts, enabledCount: 0, connectedCount: 0, service: null, resuming: false };
 
 function sameIdentity(a: PreferenceIdentity, b: PreferenceIdentity): boolean {
   return a.platformId === b.platformId && a.platformOrigin === b.platformOrigin && a.accountId === b.accountId
@@ -115,6 +117,7 @@ export class PlatformBackground {
   private serviceRequest = Promise.resolve();
   private lastServiceIntent = "";
   private queued = false;
+  private resuming = false;
 
   constructor(options: Options) {
     this.options = options;
@@ -190,7 +193,9 @@ export class PlatformBackground {
   async resume(): Promise<boolean> {
     if (!this.foreground || !this.admission || this.snapshot.enabledCount === 0 || !this.options.service) return false;
     this.resumePending = true;
+    this.resuming = true;
     this.lastServiceIntent = "";
+    this.publish();
     this.schedule();
     return true;
   }
@@ -211,6 +216,7 @@ export class PlatformBackground {
   private observeService(state: PlatformBackgroundServiceState): void {
     const previous = this.service;
     this.service = state;
+    this.resuming = false;
     if (state.running || !state.userStopped) this.resumePending = false;
     if (previous?.running && !state.running) this.lastServiceIntent = "";
     this.schedule();
@@ -326,11 +332,12 @@ export class PlatformBackground {
   private syncService(configuredCount: number, connectedCount: number, anchor: Fence | null): void {
     const service = this.options.service;
     if (!service) return;
-    // Once running, the service can maintain retries with zero sockets. Only a checked live binding starts it.
-    const enabled = configuredCount > 0 && ((this.foreground && anchor !== null) || this.service?.running === true);
-    if (!enabled && configuredCount !== 0) return;
-    if (!enabled && this.service?.enabled !== true && !this.service?.running && !this.lastServiceIntent.startsWith("true")) return;
+    // Once running, the service can maintain retries with zero sockets. An explicit resume still
+    // reaches native before a background socket exists, so the user-stop latch can drop immediately.
     const userInitiated = this.resumePending && this.foreground;
+    const enabled = configuredCount > 0 && (this.service?.running === true || (this.foreground && (anchor !== null || userInitiated)));
+    if (!enabled && !userInitiated && configuredCount !== 0) return;
+    if (!enabled && !userInitiated && this.service?.enabled !== true && !this.service?.running && !this.lastServiceIntent.startsWith("true")) return;
     const intent = JSON.stringify([configuredCount, connectedCount, anchor?.bindingId, anchor?.connectionGeneration, userInitiated]);
     const key = `${enabled}:${intent}`;
     if (this.lastServiceIntent === key) return;
@@ -338,9 +345,9 @@ export class PlatformBackground {
     this.serviceRequest = this.serviceRequest.then(async () => {
       if (this.lastServiceIntent !== key) return;
       const revision = ++this.serviceRevision;
-      const state = await service.sync({ configuredCount, connectedCount, anchor, enabled, userInitiated });
+      const state = await service.sync({ configuredCount, connectedCount, anchor, enabled, userInitiated, appForeground: this.foreground });
       if (revision === this.serviceRevision) this.observeService(state);
-    }).catch(() => {});
+    }).catch(() => { this.resuming = false; this.schedule(); });
   }
 
   private publish(): void {
@@ -359,7 +366,7 @@ export class PlatformBackground {
       hosts.set(hostId, { status, preferences: host.preferences, legacyTurnResults: this.options.legacyTurnResults(host.admission.identity),
         ...(host.capabilities && { reminderCapabilities: host.capabilities }) });
     }
-    this.snapshot = { identity: this.admission?.identity ?? null, hosts, enabledCount, connectedCount, service: this.service };
+    this.snapshot = { identity: this.admission?.identity ?? null, hosts, enabledCount, connectedCount, service: this.service, resuming: this.resuming };
     for (const listener of this.listeners) listener();
   }
 }

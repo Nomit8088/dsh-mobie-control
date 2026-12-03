@@ -275,7 +275,7 @@ export interface NativeBackgroundState {
 export interface DshMobileNativeApi {
   /** Only the current, explicitly enabled runtime; does not restart after process reclamation. */
   syncBackgroundState(state: { enabled: boolean; hostNames?: string[]; configuredCount?: number; connectedCount?: number;
-    userInitiated?: boolean; loginKey?: string; platformScopeJson?: string; platformFenceJson?: string }): Promise<NativeBackgroundState>;
+    userInitiated?: boolean; appForeground?: boolean; loginKey?: string; platformScopeJson?: string; platformFenceJson?: string }): Promise<NativeBackgroundState>;
   getBackgroundState?(): Promise<NativeBackgroundState>;
   showTestNotification?(): Promise<"posted" | "blocked" | "notForeground" | "failed">;
   notificationPermission(): Promise<NativeNotificationPermission>;

@@ -223,7 +223,7 @@ export function SettingsNotificationsScreen() {
     : service?.backgroundRestricted ?? snapshot?.backgroundRestricted;
   const countUnknown = background ? "等待手机登记与电脑授权" : "不可用";
   const needsRestart = service?.userStopped || service?.reason === "startFailed" || service?.reason === "startDenied";
-  const canResume = identity && needsRestart && [...hosts.values()].some(host => host.preferences.backgroundEnabled && host.status !== "notAuthorized");
+  const canResume = identity && !runtime.resuming && needsRestart && [...hosts.values()].some(host => host.preferences.backgroundEnabled && host.status !== "notAuthorized");
 
   const testNotification = () => {
     if (!showTestNotification || testBlocked) return;
@@ -277,7 +277,7 @@ export function SettingsNotificationsScreen() {
       </ManagementGroup>
       <ManagementGroup title="后台连接">
         <ManagementRow label="本机前台服务" value={service ? SERVICE_LABELS[service.status] : showState(snapshot?.backgroundRunning, "运行中", "未运行")}
-          subtitle={service?.reason ? SERVICE_REASONS[service.reason] : undefined} />
+          subtitle={runtime.resuming ? "正在启动后台服务" : service?.reason ? SERVICE_REASONS[service.reason] : undefined} />
         <ManagementRow label="Android 后台限制" value={showState(backgroundRestricted, "受限", "未限制")} />
         <ManagementRow label="后台已开启的电脑" value={identity ? enabledCount : countUnknown} />
         <ManagementRow label="后台已连接的电脑" value={identity ? connectedCount : countUnknown}

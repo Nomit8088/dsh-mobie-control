@@ -26,6 +26,11 @@ object CetusBackgroundPolicyTest {
     check(CetusBackgroundPolicy.startBlock(true, true, true, true) == "backgroundRestricted")
     check(CetusBackgroundPolicy.startBlock(true, false, true, true) == null)
     check(CetusBackgroundPolicy.startBlock(true, false, false, false) == null)
+    check(CetusBackgroundPolicy.clearUserStop(true, true, true, false))
+    check(!CetusBackgroundPolicy.clearUserStop(true, true, true, true))
+    check(!CetusBackgroundPolicy.clearUserStop(false, true, true, false))
+    check(!CetusBackgroundPolicy.clearUserStop(true, false, true, false))
+    check(!CetusBackgroundPolicy.clearUserStop(true, true, false, false))
     println("PASS foreground requirement, Android restrictions, and explicit resume")
 
     val zeroReady = CetusBackgroundPolicy.Summary(configured = 2, connected = 0)

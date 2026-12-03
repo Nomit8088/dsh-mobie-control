@@ -266,7 +266,7 @@ class DshMobileNativeModule : Module() {
           state["platformScopeJson"] as? String,
           state["platformFenceJson"] as? String,
           state["loginKey"] as? String,
-          backgroundActionIsForeground(),
+          backgroundActionIsForeground() || state["appForeground"] == true,
           state["userInitiated"] == true,
         ) { promise.resolve(it) }
       } catch (error: Exception) { promise.reject("ERR_BACKGROUND_START", error.message, error) }

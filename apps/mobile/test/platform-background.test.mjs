@@ -89,12 +89,16 @@ test("resume requires current foreground intent and changed registration fences 
   background.setForeground(true);
   await setImmediate();
   assert.equal(opens.length, 0);
-  assert.equal(await background.resume(), true);
+  const pending = background.resume();
+  assert.equal(background.getSnapshot().resuming, true);
+  assert.equal(await pending, true);
   await setImmediate();
+  assert.equal(requests.some(request => request.enabled && request.userInitiated && request.appForeground === true && request.anchor == null), true);
   opens[0].ready();
   await setImmediate();
   assert.equal(requests.some(request => request.enabled && request.userInitiated), true);
   assert.equal(background.getSnapshot().connectedCount, 1);
+  assert.equal(background.getSnapshot().resuming, false);
   const old = [...opens];
   update({ identity: { ...identity, registrationId: "changed" }, registrationEpoch: 2 });
   await setImmediate();

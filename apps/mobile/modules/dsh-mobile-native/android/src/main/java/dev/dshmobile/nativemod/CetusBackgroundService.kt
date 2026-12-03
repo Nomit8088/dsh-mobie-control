@@ -55,6 +55,10 @@ internal object CetusBackgroundPolicy {
     else -> null
   }
 
+  /** An explicit foreground resume drops the stop latch before a live anchor exists. */
+  fun clearUserStop(foreground: Boolean, userInitiated: Boolean, userStopped: Boolean, running: Boolean): Boolean =
+    userStopped && foreground && userInitiated && !running
+
   fun canRefreshSummary(bindingCurrent: Boolean, sameVerifiedLogin: Boolean, anchorSupplied: Boolean, summary: Summary): Boolean =
     bindingCurrent || (sameVerifiedLogin && !anchorSupplied && summary.connected == 0)
 
@@ -226,7 +230,7 @@ class CetusBackgroundService : Service() {
       recoverMarkers(context)
       val restricted = backgroundRestricted(context)
       val currentReason = when {
-        userStopped -> "userStopped"
+        userStopped && (reason == null || reason == "userStopped") -> "userStopped"
         enabled && !running && pending == null && restricted == true -> "backgroundRestricted"
         reason == "backgroundRestricted" && restricted == false -> null
         else -> reason
@@ -264,8 +268,19 @@ class CetusBackgroundService : Service() {
       recoverMarkers(context)
       stopRetiredLogin(context)
       val requestEpoch = loginEpoch.get()
+      if (CetusBackgroundPolicy.clearUserStop(foreground, userInitiated, userStopped, running)) {
+        userStopped = false
+        if (reason == "userStopped") reason = null
+        if (!writeMarkers(context)) {
+          userStopped = true
+          reason = "startFailed"
+          publish(context, client, complete)
+          return
+        }
+      }
       if (loginKey != null && !inbox(context).isBackgroundLoginKey(loginKey)) {
-        complete(snapshot(context))
+        if (userInitiated && pending == null) reason = "platformFence"
+        publish(context, client, complete)
         return
       }
       if (userInitiated && !foreground) {

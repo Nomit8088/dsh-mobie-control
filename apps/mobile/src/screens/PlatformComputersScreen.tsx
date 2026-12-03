@@ -29,16 +29,17 @@ const REMINDERS = [
 ] as const;
 
 function backgroundConnectionLabel(host: PlatformBackgroundHost, service: PlatformBackgroundServiceState | null,
-  phase: PlatformOverlayState | null): string {
+  phase: PlatformOverlayState | null, resuming = false): string {
+  if (resuming && service?.userStopped) return "正在启动后台服务";
   if (host.status === "off") return "已关闭";
   if (host.status === "notAuthorized") return "此手机未获电脑授权";
   if (host.status === "unsupported" || !service) return "本机后台服务不可用";
   if (service.backgroundRestricted || service.reason === "backgroundRestricted") return "Android 限制了后台运行";
-  if (service.userStopped) return "后台服务已停止";
   if (service.reason === "startDenied") return "Android 阻止了后台服务启动";
   if (service.reason === "startFailed") return "后台服务启动失败";
   if (service.reason === "platformFence") return "后台服务正在等待有效授权";
   if (service.reason === "notForeground") return "请打开 App 以启动后台服务";
+  if (service.userStopped) return "后台服务已停止";
   if (host.status === "connected") return service.running ? "后台已连接" : "电脑已连接，等待后台服务";
   if (host.status === "reconnecting") return phase === "ready" ? "后台连接已中断，正在重连" : "后台连接已中断，等待网络恢复";
   if (service.status === "stopped") return "后台服务已中断，正在恢复";
@@ -94,7 +95,7 @@ export function PlatformComputersScreen() {
         const foregroundStatus = connectionLabel(row, instances, active, phase, session.accountId);
         const host = sameRegistration ? runtime.hosts.get(row.hostId) : undefined;
         const backgroundStatus = host?.preferences.backgroundEnabled && host.status !== "notAuthorized" && !instances.denied.has(row.hostId)
-          ? backgroundConnectionLabel(host, runtime.service, phase) : undefined;
+          ? backgroundConnectionLabel(host, runtime.service, phase, runtime.resuming) : undefined;
         const status = backgroundStatus ? `${foregroundStatus}\n${backgroundStatus}` : foregroundStatus;
         return <ManagementRow key={row.hostId} label={title} subtitle={`${row.osVersion} · ${status}`}
           leading={<ManagementTile><ComputerIcon iconKey={iconKey} /></ManagementTile>}
@@ -209,8 +210,8 @@ export function PlatformComputerDetailScreen({ hostId }: { hostId: string }) {
     || notifications?.backgroundRestricted === true;
   const backgroundBlock = preferenceBlock ?? (!backgroundEnabled && !service ? "本机后台服务暂不可用" : undefined);
   const backgroundStatus = backgroundEnabled && backgroundRestricted ? "Android 限制了后台运行"
-    : backgroundHost ? backgroundConnectionLabel(backgroundHost, service, phase) : undefined;
-  const canResume = backgroundEnabled && !preferenceBlock && !backgroundRestricted
+    : backgroundHost ? backgroundConnectionLabel(backgroundHost, service, phase, backgroundSnapshot.resuming) : undefined;
+  const canResume = backgroundEnabled && !preferenceBlock && !backgroundRestricted && !backgroundSnapshot.resuming
     && (service?.userStopped || service?.reason === "startDenied" || service?.reason === "startFailed");
 
   const reminders = backgroundHost && resolvePlatformHostReminders(backgroundHost.preferences, backgroundHost.legacyTurnResults);
