@@ -69,7 +69,7 @@ internal object DiagnosticExportPolicyTest {
     }
     test("schema 2 connection and event transport facts accept only fixed enums") {
       check(DiagnosticExportPolicy.SCHEMA_VERSION == 2)
-      for (transport in listOf("lan", "relay")) {
+      for (transport in listOf("lan", "relay", "tailnet")) {
         for (reason in listOf("lan_timeout", "lan_failed", "relay_timeout", "relay_failed")) {
           val fields = mapOf("transport" to transport, "fallbackReason" to reason)
           check(DiagnosticExportPolicy.validate(withFact("connection", fields)))

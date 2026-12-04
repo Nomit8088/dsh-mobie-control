@@ -38,7 +38,7 @@ internal object DiagnosticExportPolicy {
     )) },
     "connection" to { fields(it, mapOf(
       "phase" to { phase -> phase in phases }, "generation" to { generation -> number(generation) }, "pairedCount" to counts, "readyCount" to counts, "pendingCount" to counts,
-      "transport" to enum("lan", "relay"), "fallbackReason" to enum("lan_timeout", "lan_failed", "relay_timeout", "relay_failed"),
+      "transport" to enum("lan", "relay", "tailnet"), "fallbackReason" to enum("lan_timeout", "lan_failed", "relay_timeout", "relay_failed"),
       "connectDurationMs" to { number(it, 86_400_000) }, "roundTripMs" to { number(it, 86_400_000) },
     )) },
     "system" to { fields(it, mapOf(
@@ -67,7 +67,7 @@ internal object DiagnosticExportPolicy {
     "dispatchState" to enum("not_started", "unknown"), "effect" to enum("executed", "not_started", "unknown"),
     "verification" to enum("passed", "failed", "not_checked"), "outcome" to enum("success", "failure"),
     "durationMs" to { number(it, 86_400_000) }, "queueCount" to counts, "inFlight" to counts, "count" to counts, "generation" to { number(it) },
-    "transport" to enum("lan", "relay"), "fallbackReason" to enum("lan_timeout", "lan_failed", "relay_timeout", "relay_failed"),
+    "transport" to enum("lan", "relay", "tailnet"), "fallbackReason" to enum("lan_timeout", "lan_failed", "relay_timeout", "relay_failed"),
     "connectDurationMs" to { number(it, 86_400_000) }, "roundTripMs" to { number(it, 86_400_000) },
   ), setOf("sequence", "elapsedMs", "category", "code"))
   /** Only the result of our own system picker is accepted by the caller of this policy. */

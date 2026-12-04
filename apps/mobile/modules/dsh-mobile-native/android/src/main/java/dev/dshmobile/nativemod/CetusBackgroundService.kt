@@ -16,12 +16,16 @@ import android.os.Looper
 import android.os.PowerManager
 import android.os.Process
 import android.util.AtomicFile
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import org.json.JSONObject
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
+
+/** Local logcat tag for background authorization diagnostics. */
+private const val CETUS_BG_TAG = "CetusBg"
 
 internal object CetusBackgroundPolicy {
   data class Summary(val configured: Int, val connected: Int?) {
@@ -74,6 +78,7 @@ class CetusBackgroundService : Service() {
     override fun run() {
       val current = session ?: return
       if (!canKeepRunning(this@CetusBackgroundService, current)) {
+        Log.i(CETUS_BG_TAG, "renew: canKeepRunning=false -> stop platformFence")
         stop(this@CetusBackgroundService, "platformFence")
         return
       }
@@ -95,6 +100,7 @@ class CetusBackgroundService : Service() {
     takePending()
     val next = request.session
     if (!canStart(this, next)) {
+      Log.i(CETUS_BG_TAG, "onStartCommand: canStart=false -> platformFence")
       reason = "platformFence"
       stopSelfResult(startId)
     } else {
@@ -268,6 +274,7 @@ class CetusBackgroundService : Service() {
       recoverMarkers(context)
       stopRetiredLogin(context)
       val requestEpoch = loginEpoch.get()
+      Log.i(CETUS_BG_TAG, "sync: requested=$requested configured=${summary.configured} userInitiated=$userInitiated foreground=$foreground loginKeySet=${loginKey != null} proof=${if (scopeJson != null && fenceJson != null) "present" else "absent"} epoch=$requestEpoch")
       if (CetusBackgroundPolicy.clearUserStop(foreground, userInitiated, userStopped, running)) {
         userStopped = false
         if (reason == "userStopped") reason = null
@@ -279,6 +286,7 @@ class CetusBackgroundService : Service() {
         }
       }
       if (loginKey != null && !inbox(context).isBackgroundLoginKey(loginKey)) {
+        Log.i(CETUS_BG_TAG, "sync: background login key mismatch -> platformFence")
         if (userInitiated && pending == null) reason = "platformFence"
         publish(context, client, complete)
         return
@@ -321,6 +329,7 @@ class CetusBackgroundService : Service() {
         return
       }
       if (currentProof == null || (loginKey != null && !verifiedLogin) || requestEpoch != loginEpoch.get()) {
+        Log.i(CETUS_BG_TAG, "sync: platformFence proofNull=${currentProof == null} verifiedLogin=$verifiedLogin epochOk=${requestEpoch == loginEpoch.get()} loginKeySet=${loginKey != null}")
         if (pending == null) reason = "platformFence"
         publish(context, client, complete)
         return
@@ -333,6 +342,7 @@ class CetusBackgroundService : Service() {
       }
       reason = CetusBackgroundPolicy.startBlock(foreground, backgroundRestricted(context) == true, userStopped, userInitiated)
       if (reason != null) {
+        Log.i(CETUS_BG_TAG, "sync: startBlock=$reason")
         publish(context, client, complete)
         return
       }
@@ -345,6 +355,7 @@ class CetusBackgroundService : Service() {
         }
       }
       interrupted = false
+      Log.i(CETUS_BG_TAG, "sync: scheduling foreground service start")
       val start = StartRequest(next, complete)
       start.timeout = Runnable { if (pending === start) stop(context, "startFailed") }
       pending = start
@@ -431,9 +442,12 @@ class CetusBackgroundService : Service() {
       (session.loginKey?.let { isCurrentBackgroundLogin(context, it) } ?: passesPlatformFence(context, session.proof))
 
     private fun passesPlatformFence(context: Context, proof: Proof): Boolean = runCatching {
-      val scope = PlatformNotificationInbox.scopeFromJson(JSONObject(proof.scopeJson)) ?: return false
-      val fence = PlatformNotificationInbox.fenceFromJson(JSONObject(proof.fenceJson)) ?: return false
-      inbox(context).activeBinding(scope)?.fence == fence
+      val scope = PlatformNotificationInbox.scopeFromJson(JSONObject(proof.scopeJson))
+      val fence = PlatformNotificationInbox.fenceFromJson(JSONObject(proof.fenceJson))
+      val active = if (scope == null) null else inbox(context).activeBinding(scope)?.fence
+      val ok = scope != null && fence != null && active == fence
+      Log.i(CETUS_BG_TAG, "passesPlatformFence: ok=$ok scopeParsed=${scope != null} fenceParsed=${fence != null} activeBinding=${active != null} fenceMatch=${active == fence}")
+      ok
     }.getOrDefault(false)
 
     private fun recoverMarkers(context: Context) {

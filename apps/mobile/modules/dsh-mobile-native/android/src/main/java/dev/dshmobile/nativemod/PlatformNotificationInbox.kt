@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.SystemClock
 import android.provider.Settings
 import android.util.AtomicFile
+import android.util.Log
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -12,6 +13,8 @@ import java.security.MessageDigest
 import java.util.UUID
 
 private typealias Scope = PlatformNotificationActionPolicy.Scope
+/** Local logcat tag for platform notification binding diagnostics. */
+private const val INBOX_TAG = "CetusInbox"
 private typealias Fence = PlatformNotificationActionPolicy.Fence
 
 /** Runtime bindings are installed by the current login. Disk state can only revoke them. */
@@ -24,29 +27,57 @@ internal class PlatformNotificationBindings {
     private var loginManaged = false
 
     fun setLogin(key: String?): Boolean {
-        if (loginManaged && loginKey == key) return false
+        if (loginManaged && loginKey == key) {
+            Log.i(INBOX_TAG, "bindings.setLogin: rejected same login key (keySet=${key != null})")
+            return false
+        }
         clear()
         // Keep the fence high-water marks across login changes in this process.
+        Log.i(INBOX_TAG, "bindings.setLogin: accepted (keySet=${key != null} previousSet=${loginKey != null})")
         loginKey = key
         loginManaged = true
         return true
     }
 
     fun bind(scope: Scope, fence: Fence, key: String?, authorize: () -> Boolean = { true }): Boolean {
-        if (loginManaged && !matchesLogin(key) || !loginManaged && key != null) return false
-        if (!PlatformNotificationActionPolicy.isValidScope(scope) || !PlatformNotificationActionPolicy.isValidFence(fence)) return false
-        if (active[scope]?.fence == fence) return true
+        if (loginManaged && !matchesLogin(key) || !loginManaged && key != null) {
+            Log.i(INBOX_TAG, "bindings.bind: reject login mismatch (loginManaged=$loginManaged keyMatch=${matchesLogin(key)})")
+            return false
+        }
+        if (!PlatformNotificationActionPolicy.isValidScope(scope) || !PlatformNotificationActionPolicy.isValidFence(fence)) {
+            Log.i(INBOX_TAG, "bindings.bind: reject invalid scope/fence")
+            return false
+        }
+        if (active[scope]?.fence == fence) {
+            Log.i(INBOX_TAG, "bindings.bind: already bound with same fence")
+            return true
+        }
         val fenceKey = scope to fence.bootId
         val previous = latest[fenceKey]
-        if (previous != null && !isAfter(fence, previous)) return false
-        if (latest.size >= MAX_SEEN && fenceKey !in latest) return false
+        if (previous != null && !isAfter(fence, previous)) {
+            Log.i(INBOX_TAG, "bindings.bind: reject fence not after previous (prevGen=${previous.connectionGeneration} newGen=${fence.connectionGeneration} prevTask=${previous.taskGeneration} newTask=${fence.taskGeneration})")
+            return false
+        }
+        if (latest.size >= MAX_SEEN && fenceKey !in latest) {
+            Log.i(INBOX_TAG, "bindings.bind: reject MAX_SEEN")
+            return false
+        }
         if (loginManaged) {
             val current = owner
             if (current != null && (current.scope.accountId != scope.accountId ||
-                        current.scope.registrationId != scope.registrationId || current.fence.bootId != fence.bootId)) return false
-            if (active.size >= MAX_ACTIVE && scope !in active) return false
+                        current.scope.registrationId != scope.registrationId || current.fence.bootId != fence.bootId)) {
+                Log.i(INBOX_TAG, "bindings.bind: reject owner mismatch (accountSame=${current.scope.accountId == scope.accountId} regSame=${current.scope.registrationId == scope.registrationId} bootSame=${current.fence.bootId == fence.bootId})")
+                return false
+            }
+            if (active.size >= MAX_ACTIVE && scope !in active) {
+                Log.i(INBOX_TAG, "bindings.bind: reject MAX_ACTIVE")
+                return false
+            }
         }
-        if (!authorize()) return false
+        if (!authorize()) {
+            Log.i(INBOX_TAG, "bindings.bind: reject authorize()=false")
+            return false
+        }
         // Legacy JS can only install one binding at a time.
         if (!loginManaged) active.clear()
         val binding = Binding(scope, fence)
@@ -54,6 +85,7 @@ internal class PlatformNotificationBindings {
         active[scope] = binding
         latest.remove(fenceKey)
         latest[fenceKey] = fence
+        Log.i(INBOX_TAG, "bindings.bind: success")
         return true
     }
 
@@ -254,7 +286,9 @@ internal class PlatformNotificationInbox private constructor(private val context
     }
 
     fun setLogin(key: String?): Boolean = synchronized(lock) {
-        if (!bindings.setLogin(key)) return false
+        val accepted = bindings.setLogin(key)
+        Log.i(INBOX_TAG, "inbox.setLogin: keySet=${key != null} accepted=$accepted halted=$halted")
+        if (!accepted) return false
         retiredSessions.clear()
         bindingBoot = null
         state.remove("records")
@@ -270,25 +304,43 @@ internal class PlatformNotificationInbox private constructor(private val context
 
     fun bind(scope: Scope, fence: Fence, loginKey: String?, freshProof: Boolean = false): Boolean = synchronized(lock) {
         val key = scopeKey(scope)
-        if (!writable() || halted) return false
+        if (!writable() || halted) {
+            Log.i(INBOX_TAG, "inbox.bind: reject unwritable/halted (halted=$halted)")
+            return false
+        }
         val retirement = retired().opt(key)
         if (retirement != null) {
-            if (!freshProof || loginKey == null || pending().has(key) || retirement !is JSONObject) return false
-            if (scopeFromJson(retirement.optJSONObject("scope")) != scope) return false
+            if (!freshProof || loginKey == null || pending().has(key) || retirement !is JSONObject) {
+                Log.i(INBOX_TAG, "inbox.bind: reject retirement gate (freshProof=$freshProof loginKeySet=${loginKey != null})")
+                return false
+            }
+            if (scopeFromJson(retirement.optJSONObject("scope")) != scope) {
+                Log.i(INBOX_TAG, "inbox.bind: reject retired scope mismatch")
+                return false
+            }
             if (retirement.has("fence")) {
                 val retiredFence = fenceFromJson(retirement.optJSONObject("fence")) ?: return false
-                if (!PlatformNotificationBindings.isAfter(fence, retiredFence)) return false
+                if (!PlatformNotificationBindings.isAfter(fence, retiredFence)) {
+                    Log.i(INBOX_TAG, "inbox.bind: reject fence not after retired fence")
+                    return false
+                }
             }
         }
         val previousSingle = bindings.single()
         val previous = bindings.get(scope)
-        if (marker != ProfileMarker.CONFIGURED && !markConfigured()) return false
+        if (marker != ProfileMarker.CONFIGURED && !markConfigured()) {
+            Log.i(INBOX_TAG, "inbox.bind: reject profile marker (marker=$marker)")
+            return false
+        }
         if (!bindings.bind(scope, fence, loginKey) {
                 if (retirement == null) true else {
                     retired().remove(key)
                     persistCritical().also { if (!it) retired().put(key, retirement) }
                 }
-            }) return false
+            }) {
+            Log.i(INBOX_TAG, "inbox.bind: bindings.bind returned false")
+            return false
+        }
         bindingBoot = currentBootSignature()
         if (previous?.fence != fence) {
             retiredSessions.remove(scope)
@@ -298,6 +350,7 @@ internal class PlatformNotificationInbox private constructor(private val context
             retiredSessions.remove(previousSingle.scope)
             records().remove(scopeKey(previousSingle.scope))
         }
+        Log.i(INBOX_TAG, "inbox.bind: success")
         true
     }
 
