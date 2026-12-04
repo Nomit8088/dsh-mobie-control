@@ -20,7 +20,7 @@ export interface ExtensionRpcContext {
     listScope: SessionListScope | undefined;
     objectGuard: (() => void) | undefined;
     handleNasRequest(connection: MobileConnection, frame: ReqFrame): Promise<ResFrame>;
-    interactionGuard(connection: MobileConnection, capability: string, mutation: boolean): () => void;
+    interactionGuard(connection: MobileConnection, capability: string): () => void;
     pluginSessionGuard(connection: MobileConnection, sessionId: string, guard: () => void, allowArchived: boolean): () => Promise<void>;
     attachmentScope(): AttachmentScope;
     fileScope(): {

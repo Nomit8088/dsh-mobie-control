@@ -118,8 +118,8 @@ export class PlatformReleaseCatalog {
             this.files.pinUpdateKey(fingerprint, () => this.verifyLegacyUpdateTrust());
             const retained = this.store.db.prepare("SELECT DISTINCT sha256 FROM platform_release_artifacts WHERE kind IN ('apk','manifest')").all();
             this.files.pruneStaging(new Set(retained.map(row => String(row.sha256))));
-            this.downloads = new ReleaseDownloads(segment => this.resolvePublicFile(segment), peer => {
-                this.store.transaction(now => this.store.audit(now, 'release/public-rate-limited', AUDIT_ACTOR, 'app', JSON.stringify({ peer })));
+            this.downloads = new ReleaseDownloads(segment => this.resolvePublicFile(segment), event => {
+                this.store.transaction(now => this.store.audit(now, 'release/public-rate-limited', AUDIT_ACTOR, 'app', JSON.stringify(event)));
             });
         }
         catch (error) {
@@ -429,7 +429,9 @@ export class PlatformReleaseCatalog {
             throw new PlatformReleaseError('release/unknown', 503);
         }
     }
-    handlePublic(req, res, pathname) { return this.downloads.handle(req, res, pathname); }
+    handlePublic(req, res, pathname, listener = 'distribution') {
+        return this.downloads.handle(req, res, pathname, listener);
+    }
     write(actor, authorize, mutate) {
         this.ensureOpen();
         return this.store.transaction(now => {

@@ -138,7 +138,7 @@ Gateway 从 v12 升级到 v13 时会在原事务中创建个人 Bot 表并保留
 
 非 FCM 离线提醒通道（Webhook 通知桥）默认启用，可在无 GMS / 未配置 FCM 环境下独立工作，运维可通过 `CETUS_WEBHOOK_PUSH_DISABLED=1` 全局关闭。支持飞书、企业微信、钉钉、Bark、Gotify 和通用 Webhook 通道；普通用户与管理员可在个人中心 `/me/webhooks` 或 App「设置 → 通知与后台 → Webhook 离线提醒」按账号自助配置（单账号最多 8 个）、按电脑和事件类型筛选、开关「仅离线发送」及试发测试提醒。Webhook 强制公网 HTTPS、禁用 3xx 重定向并校验 DNS 解析后的公网 IP；响应、页面和审计仅显示脱敏 URL 与受控错误码。连续失败 5 次自动触发熔断（5–60 分钟退避），试发测试或保存修改后恢复。[Webhook 实现](../../packages/gateway/src/platform-webhook.ts) · [SSRF 传输层](../../packages/gateway/src/platform-webhook-net.ts)
 
-宿主事件短期记录在 SQLite 投递账本。发送前复核登录、手机、电脑授权、账号成员资格和当前订阅，授权证据到期后等宿主刷新。瞬时失败可有界重试，永久无效 token 结束相应通道，待 App 轮换。保留同一 authority 数据目录以便重启对账。记录的 provider 受理表示远端接口接收请求，实际展示须单独验证。运维时用投递状态和受控测试账号排查，避免收集 token、Webhook 密钥或会话内容。[平台协议](../shared/platform.md#独立推送)
+DSH 和 Bot 的账号级 Webhook 投递共用每通道每分钟 20 次的发送预算，以及重试和熔断状态。额度不足时投递留在队列中，保留剩余发送次数。两类事件在派发前分别复核当前授权，并在各自的 SQLite 账本中记录结果。宿主授权证据到期后等宿主刷新。FCM 遇到永久无效 token 时结束相应通道，待 App 轮换。保留同一 authority 数据目录以便重启对账。记录的 provider 受理表示远端接口接收请求，实际展示须单独验证。运维时用投递状态和受控测试账号排查，避免收集 token、Webhook 密钥或会话内容。[平台协议](../shared/platform.md#独立推送)
 
 ## APK 分发与旧快照
 
@@ -147,6 +147,8 @@ Gateway 从 v12 升级到 v13 时会在原事务中创建个人 Bot 表并保留
 | `platform-start` | 托管 App 从平台公网 HTTPS origin 读取 `GET/HEAD /v1/updates/apk/manifest` 与 `GET/HEAD /v1/updates/apk/<artifact>`，无需配置独立地址或提交登录凭据。APK GET 支持单段 Range。既有分发客户端可继续使用可选的独立 HTTPS 监听。 |
 | `start` 公开监听 | `0.0.0.0:8443`，保留旧快照。提供 `GET /health` 和 `GET/HEAD /v1/updates/apk/*`，其他 HTTP 和 WebSocket upgrade 返回 404。`/health` 报告分发状态。 |
 | `start` 管理监听 | `127.0.0.1:8444`，`/admin/*` 使用 `Authorization: Bearer <admin.token>`。保留 `GET /admin/status`、`GET /admin/audit`、`GET /admin/updates` 和 `GET /admin/updates/artifact?name=<name>`。旧 `stage`、`activate`、`deactivate`、`remove` 写请求经认证后返回 410。 |
+
+当前发布目录对清单和 APK 的 `GET/HEAD` 合计限流。每个客户端每分钟最多 30 次，每个监听入口另有每分钟 600 次的聚合预算。平台 HTTPS 反代入口从同机代理获取下载限流用的客户端 IP。专用头缺失或格式无效时，同一反代连接共享其传输对端配额。可选独立 HTTPS 监听按传输对端计数，使用独立预算。触发限流会返回 `429` 和 `Retry-After: 60`，审计记录入口、限流级别及传输对端。[反代配置](../../deploy/README.md#公网-https-与平台配置)
 
 从仓库根目录运行旧分发 CLI。`--port` 仅设置公开端口，管理监听保持在 loopback。用绝对路径选定现有发布数据根。`start` 会在启动输出中显示管理 token，限制日志的读取范围。
 
@@ -185,7 +187,7 @@ CI 从密钥库注入 `CETUS_APK_UPLOAD_KEY`。Windows 本机也可复用当前�
 
 1. 备份原库、TLS 和经批准的只读快照，从实际下载入口记录 origin、SPKI、清单原文摘要、APK SHA-256 和 HEAD/Range 结果。停掉旧写进程、定时任务与直接文件投递，核对容器卷、脚本、SSH/scp 和恢复工具权限。在新发布根只保留一个写者，用旧 token 请求旧写入口核对拒绝及字节摘要。
 2. 在独立根 `<data-dir>/release-catalog` 通过管理台上传和校验经批准的制品。延续旧通道时核对旧库最高 `versionCode`。仍有效且可重新验证的原 APK 和精确清单可作为首个 live，也可选递增版本。旧库与发布根独立保留。旧草稿按当前 APK 证书配置重验。发布或在途记录缺 APK 签名准入证据时保持新 App feed 隔离，留存原操作与文件现场。
-3. 独立 HTTPS 下载使用 `platform-start --distribution-port <PORT> --distribution-host <ADDRESS> --distribution-cert-file <PEM> --distribution-key-file <PEM>`，地址默认 `127.0.0.1`。如接管已安装 App 的源，维持原 HTTPS 地址和 SPKI，或先完成 App 信任交接。Gateway 使用现有 App 更新公钥，测试可用 `--update-public-key`。发布根绑定公钥指纹，重启保持相同信任。批量分发时核对限流，当前为每个套接字来源每分钟 30 请求，经同一反代的下载共享该额度。[平台 CLI](../../packages/gateway/src/platform-cli.ts) · [当前下载实现](../../packages/gateway/src/platform-release-public.ts)
+3. 独立 HTTPS 下载使用 `platform-start --distribution-port <PORT> --distribution-host <ADDRESS> --distribution-cert-file <PEM> --distribution-key-file <PEM>`，地址默认 `127.0.0.1`。如接管已安装 App 的源，维持原 HTTPS 地址和 SPKI，或先完成 App 信任交接。Gateway 使用现有 App 更新公钥，测试可用 `--update-public-key`。发布根绑定公钥指纹，重启保持相同信任。批量分发时核对本节的客户端配额和监听入口聚合预算。[平台 CLI](../../packages/gateway/src/platform-cli.ts) · [当前下载实现](../../packages/gateway/src/platform-release-public.ts)
 4. APK 包签名准入需同时设置 `--apk-java-path <绝对路径>`、`--apk-apksigner-jar <绝对路径>`、`--apk-certificate-sha256 <64 位十六进制摘要>`。从批准的同包名安装基线核对证书。使用已验证的 SDK Build Tools 36.0.0 验签器，容器配置及输出兼容性见[容器 APK 签名准入](../../deploy/README.md#容器-apk-签名准入)。当前要求唯一的预期签名证书，使用 v3.1 签名或带 v3 证书轮换谱系的 APK 会被拒绝。更新公钥或 APK 证书发生变更时核对客户端验签与 Android 覆盖安装信任。[APK 签名验证](../../packages/gateway/src/platform-apk-signature.ts)
 5. 用实际 App 配置从接管后的地址复查 TLS/SPKI、清单签名、APK SHA-256 和 Range。摘除旧监听后用同一地址核对撤回的两个新请求均为 404，并用原操作 ID 核对已生效的结果。地址、字节、见证或唯一写者无法核实时保留现场并暂停切换。
 

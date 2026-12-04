@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, test } from "node:test";
 import { LibSQLStore } from "@mastra/libsql";
+import { MCPClient } from "@mastra/mcp";
 import { WebSocket } from "ws";
 import {
   BOT_CAP_BROWSER,
@@ -416,6 +417,65 @@ function createE2eHarness(modelHandler, {
     },
   };
 }
+
+test("MCP clients are disconnected once on completion, failed discovery, and shutdown during discovery", async t => {
+  const clients = [];
+  const discoveryStarted = Promise.withResolvers();
+  const finishDiscovery = Promise.withResolvers();
+  let discovery = "ready";
+  t.mock.method(MCPClient.prototype, "listTools", async function () {
+    clients.push(this);
+    if (discovery === "failed") throw new Error("fixture discovery failure");
+    if (discovery === "waiting") {
+      discoveryStarted.resolve();
+      await finishDiscovery.promise;
+    }
+    return {};
+  });
+  const disconnected = [];
+  t.mock.method(MCPClient.prototype, "disconnect", async function () { disconnected.push(this); });
+
+  const fx = createE2eHarness(async controller => {
+    controller.enqueue({ type: "stream-start", warnings: [] });
+    controller.enqueue({ type: "text-start", id: "reply" });
+    controller.enqueue({ type: "text-delta", id: "reply", delta: "Done" });
+    controller.enqueue({ type: "text-end", id: "reply" });
+    controller.enqueue({ type: "finish", finishReason: "stop", usage: { inputTokens: 2, outputTokens: 1, totalTokens: 3 } });
+  }, { defaultSearch: { publicMcpServers: [{ name: "docs", url: "https://mcp.example.com/mcp" }] } });
+  t.after(() => fx.cleanup());
+  await fx.runtime.start();
+  const scope = {
+    nodeId: fx.runtime.config.nodeId, botId: fx.botId, accountId: fx.accountId,
+    threadId: botMainThreadId(fx.botId, fx.accountId), botGrantEpoch: 1, allowedModels: ["mock/model-a"],
+    capabilityPacks: ["core", "search"], quotas: resolveBotQuotas(fx.runtime.config, fx.runtime.config.bots[0]),
+  };
+  async function turn(id) {
+    let terminal;
+    for await (const event of fx.runtime.engine.sendTurnStream({
+      scope, requestId: `req_mcp_${id}`, turnId: `turn_mcp_${id}`, text: "Test", signal: new AbortController().signal,
+    })) {
+      if (event.type === "terminal") terminal = event.status;
+    }
+    return terminal;
+  }
+
+  assert.equal(await turn(1), "completed");
+  assert.equal(await turn(2), "completed");
+  assert.deepEqual(disconnected, clients);
+  discovery = "failed";
+  assert.equal(await turn(3), "failed");
+  assert.deepEqual(disconnected, clients);
+
+  discovery = "waiting";
+  const unfinished = turn(4);
+  await discoveryStarted.promise;
+  const stopping = fx.runtime.engine.stop();
+  finishDiscovery.resolve();
+  assert.equal(await unfinished, "cancelled");
+  await stopping;
+  assert.equal(clients.length, 4);
+  assert.deepEqual(disconnected, clients);
+});
 
 describe("bot/turn/status", () => {
   test("reports durable status after startup reconciliation within the authenticated scope", async t => {

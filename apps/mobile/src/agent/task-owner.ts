@@ -5,7 +5,10 @@ import type { ControlContinuation, ControlEvent, ControlOperationName, ControlOw
 import { runAgentTurn, withAbortSignal, type AgentMessage, type AgentOptions, type AgentResult } from "./loop.ts";
 import { validateSkillArgs, type DeviceSkill, type SkillContext } from "./skills.ts";
 import { ImageContentError, type ArtifactResolver } from "./content.ts";
-export interface LocalResumeContext { taskId: string; generation: number; originInputId: string; reason: "permission_decision" | "operation_settled" | "user_resume" }
+import { isControlOperationInFlight } from "./tool-outcome.ts";
+
+type LocalResumeReason = { reason: "permission_decision" | "user_resume" } | { reason: "operation_settled"; operationId: string };
+export type LocalResumeContext = { taskId: string; generation: number; originInputId: string } & LocalResumeReason;
 export interface LocalTaskOwnerOptions {
   service: Pick<ControlService, "connectSource" | "open" | "execute" | "requestAccess" | "status" | "operationGet" | "continueTask" | "close" | "readArtifact" | "artifactBegin" | "artifactChunk" | "artifactSeal" | "subscribe">;
   deviceId: string;
@@ -18,7 +21,7 @@ export interface LocalTaskOwnerOptions {
 interface Goal {
   input: string; owner: ControlOwnerInput; task: ControlTask; abort: AbortController;
   history: AgentMessage[]; resumed: boolean; resumeReason?: string; waiting: boolean; paused?: boolean; turnAbort?: AbortController; turnSeed?: AgentMessage[];
-  pendingOperations: Set<string>; receipts: Set<string>; lastSeq: number;
+  pendingOperations: Set<string>; checkingOperations: Set<string>; receipts: Set<string>; lastSeq: number;
 }
 const terminal = (state: unknown) => ["succeeded", "failed", "cancelled", "expired"].includes(String(state));
 function safeProjection(value: unknown): unknown {
@@ -77,13 +80,15 @@ export class LocalTaskOwnerController {
     const owner = { ownerId: "local-owner:" + this.options.createId(), ownerEpoch: epoch, originInputId: input.originInputId };
     const task = await this.options.service.open(caller, { deviceId: this.options.deviceId, owner, description: input.input.slice(0, 256) });
     if (epoch !== this.epoch || this.disposed) { await this.options.service.close(caller, task.taskId, "new_goal"); throw new Error("device/cancelled"); }
-    this.goal = { input: input.input, owner, task, abort: new AbortController(), history: [], resumed: false, waiting: false, pendingOperations: new Set(), receipts: new Set(), lastSeq: 0 };
+    this.goal = { input: input.input, owner, task, abort: new AbortController(), history: [], resumed: false, waiting: false, pendingOperations: new Set(), checkingOperations: new Set(), receipts: new Set(), lastSeq: 0 };
     return { taskId: task.taskId, generation: task.generation };
   }
   /** Exact-route capability is set only by trusted bootstrap/provider discovery. */
   setImageSupport(supported: boolean): void { this.imageSupported = supported === true; }
   get taskId(): string | undefined { return this.goal?.abort.signal.aborted ? undefined : this.goal?.task.taskId; }
-  isCurrent(taskId: string): boolean { return this.taskId === taskId; }
+  isCurrent(taskId: string, generation?: number): boolean {
+    return this.taskId === taskId && (generation === undefined || (!this.goal?.paused && this.goal?.task.generation === generation));
+  }
   get hasPending(): boolean { return Boolean(this.goal && !this.goal.abort.signal.aborted && (this.goal.waiting || this.goal.pendingOperations.size || this.queuedEvents.length)); }
   context(base: SkillContext): SkillContext {
     return { ...base, control: {
@@ -228,21 +233,27 @@ export class LocalTaskOwnerController {
     let result = await this.options.service.execute(caller, { taskId: goal.task.taskId, taskGeneration: goal.task.generation, operationId, operation, input });
     signal?.throwIfAborted(); this.assertCurrent(goal);
     if (goal.paused || goal.task.generation !== generation) throw new Error("device/stale-observation");
-    if (["accepted", "ready", "dispatched"].includes(String(result.phase))) {
+    if (isControlOperationInFlight(result)) {
       goal.pendingOperations.add(operationId);
+      goal.checkingOperations.add(operationId);
       const waitSignal = signal ?? goal.abort.signal;
-      await withAbortSignal(() => new Promise<void>((resolve) => {
-        let timer: ReturnType<typeof setTimeout>;
-        const done = () => { clearTimeout(timer); off(); waitSignal.removeEventListener("abort", done); resolve(); };
-        const off = this.options.service.subscribe((event) => { if (event.taskId === goal.task.taskId && event.operationId === operationId && event.state === "settled") done(); });
-        waitSignal.addEventListener("abort", done, { once: true }); timer = setTimeout(done, this.options.operationWaitMs ?? 1500);
-      }), waitSignal);
-      signal?.throwIfAborted(); this.assertCurrent(goal);
-      if (goal.paused || goal.task.generation !== generation) throw new Error("device/stale-observation");
-      result = await this.options.service.operationGet(caller, goal.task.taskId, operationId);
-      signal?.throwIfAborted(); this.assertCurrent(goal);
-      if (goal.paused || goal.task.generation !== generation) throw new Error("device/stale-observation");
-      if (result.phase === "settled") { goal.pendingOperations.delete(operationId); this.removeOperationEvent(operationId); }
+      try {
+        await withAbortSignal(() => new Promise<void>((resolve) => {
+          let timer: ReturnType<typeof setTimeout>;
+          const done = () => { clearTimeout(timer); off(); waitSignal.removeEventListener("abort", done); resolve(); };
+          const off = this.options.service.subscribe((event) => { if (event.taskId === goal.task.taskId && event.operationId === operationId && event.state === "settled") done(); });
+          waitSignal.addEventListener("abort", done, { once: true }); timer = setTimeout(done, this.options.operationWaitMs ?? 1500);
+        }), waitSignal);
+        signal?.throwIfAborted(); this.assertCurrent(goal);
+        if (goal.paused || goal.task.generation !== generation) throw new Error("device/stale-observation");
+        result = await this.options.service.operationGet(caller, goal.task.taskId, operationId);
+        signal?.throwIfAborted(); this.assertCurrent(goal);
+        if (goal.paused || goal.task.generation !== generation) throw new Error("device/stale-observation");
+        if (result.phase === "settled") { goal.pendingOperations.delete(operationId); this.removeOperationEvent(operationId); }
+      } finally {
+        goal.checkingOperations.delete(operationId);
+        this.drainEvents();
+      }
     }
     goal.waiting = result.phase === "waiting";
     return safeProjection(result);
@@ -252,14 +263,14 @@ export class LocalTaskOwnerController {
   private current(): Goal { const goal = this.goal; if (this.disposed || !goal || goal.abort.signal.aborted) throw new Error("device/identity-invalid: no active trusted local goal"); return goal; }
   private assertCurrent(goal: Goal): void { if (this.goal !== goal || this.disposed || goal.abort.signal.aborted || goal.owner.ownerEpoch !== this.epoch) throw new Error("device/cancelled"); }
   private drainEvents(): void {
-    if (this.inTurn || !this.queuedEvents.length) return;
+    if (this.inTurn || this.goal?.checkingOperations.size || !this.queuedEvents.length) return;
     this.eventQueue = this.eventQueue.then(async () => {
-      if (this.inTurn) return;
+      if (this.inTurn || this.goal?.checkingOperations.size) return;
       const event = this.queuedEvents.shift(); if (!event) return;
       const goal = this.goal;
       if (!goal || goal.abort.signal.aborted || event.taskId !== goal.task.taskId || event.connectionId !== goal.task.connectionId) return;
       const caller = await this.getCaller(); this.assertCurrent(goal);
-      let reason: LocalResumeContext["reason"] = "operation_settled";
+      let outcome: LocalResumeReason;
       if (event.continuation) {
         const receipt: ControlContinuation = event.continuation;
         if (goal.receipts.has(receipt.continuationId) || receipt.ownerId !== goal.owner.ownerId || receipt.ownerEpoch !== goal.owner.ownerEpoch || receipt.expectedGeneration !== goal.task.generation || receipt.sourceId !== goal.task.sourceId) return;
@@ -268,17 +279,18 @@ export class LocalTaskOwnerController {
         if (result.alreadyConsumed === true) return;
         if (!Number.isSafeInteger(result.generation) || Number(result.generation) !== goal.task.generation + 1) throw new Error("device/continuation-invalid");
         goal.task.generation = Number(result.generation); goal.task.state = "ready";
-        reason = receipt.reason === "user_resume" ? "user_resume" : "permission_decision";
+        outcome = { reason: receipt.reason === "user_resume" ? "user_resume" : "permission_decision" };
         goal.paused = false;
         // Old observations and artifacts cannot enter the resumed request.
         goal.history = expireHistoryImages(goal.history);
       } else if (event.operationId) {
         if (!goal.pendingOperations.delete(event.operationId)) return;
+        outcome = { reason: "operation_settled", operationId: event.operationId };
       } else return;
-      this.assertCurrent(goal); goal.waiting = false; goal.resumed = true; goal.resumeReason = reason === "user_resume"
+      this.assertCurrent(goal); goal.waiting = false; goal.resumed = true; goal.resumeReason = outcome.reason === "user_resume"
         ? "用户恢复了同一手机任务。暂停前的观察、图片和未完成动作均已失效；先检查当前资源并重新观察界面，不得重放旧操作。"
-        : reason;
-      await this.options.onResume?.({ taskId: goal.task.taskId, generation: goal.task.generation, originInputId: goal.owner.originInputId, reason });
+        : outcome.reason;
+      await this.options.onResume?.({ taskId: goal.task.taskId, generation: goal.task.generation, originInputId: goal.owner.originInputId, ...outcome });
     }).catch((error) => this.options.onError?.(error)).finally(() => { if (this.queuedEvents.length && !this.inTurn) this.drainEvents(); });
   }
 }

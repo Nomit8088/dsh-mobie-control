@@ -48,9 +48,9 @@ async function platform(t) {
   assert.equal(listener.origin, origin);
   return { env, dir, port: listener.port, track, token };
 }
-function request(port, path, { ca, headers, body } = {}) {
+function request(port, path, { ca, headers, body, hostname = '127.0.0.1' } = {}) {
   return new Promise((resolve, reject) => {
-    const req = (ca ? https : http).request({ hostname: '127.0.0.1', port, path, ca, servername: host, agent: false,
+    const req = (ca ? https : http).request({ hostname, port, path, ca, servername: host, agent: false,
       method: body ? 'POST' : 'GET', headers: { Host: host, ...(body && { 'Content-Type': 'application/json' }), ...headers } }, res => {
       let text = '';
       res.setEncoding('utf8').on('data', chunk => { text += chunk; });
@@ -82,7 +82,7 @@ test('Caddy site serves admin activation, login and console over verified fixtur
   const tlsPort = probe.address().port;
   await new Promise(resolve => probe.close(resolve));
   const production = await readFile(new URL('./Caddyfile', import.meta.url), 'utf8');
-  const config = production.replace('{$CETUS_PLATFORM_ORIGIN} {', '{$CETUS_PLATFORM_ORIGIN} {\n\tbind 127.0.0.1\n\ttls cert.pem key.pem');
+  const config = production.replace('{$CETUS_PLATFORM_ORIGIN} {', '{$CETUS_PLATFORM_ORIGIN} {\n\tbind 127.0.0.1 ::1\n\ttls cert.pem key.pem');
   await writeFile(join(dir, 'Caddyfile'), `{\n admin off\n auto_https disable_redirects\n https_port ${tlsPort}\n persist_config off\n}\n${config}`);
   const proxy = spawn(process.env.CADDY_BIN, ['run', '--config', 'Caddyfile'], { cwd: dir,
     env: { ...env, APPDATA: dir, XDG_DATA_HOME: dir, XDG_CONFIG_HOME: dir, CETUS_PLATFORM_PORT: String(port) }, stdio: ['ignore', 'ignore', 'inherit'] });
@@ -111,4 +111,12 @@ test('Caddy site serves admin activation, login and console over verified fixtur
   for (const flag of ['Secure', 'HttpOnly', 'SameSite=Strict']) assert.ok(session.includes(flag));
   assert.equal((await call('/console', { headers: { Cookie: session.split(';')[0] } })).status, 200);
   assert.equal((await call('/mobile/v3', { headers: { Upgrade: 'websocket', Connection: 'Upgrade' } })).status, 404);
+
+  const manifest = '/v1/updates/apk/manifest';
+  for (let i = 0; i < 30; i++) assert.equal((await request(port, manifest)).status, 404);
+  assert.equal((await request(port, manifest)).status, 429);
+  for (let i = 0; i < 31; i++) {
+    const response = await call(manifest, { hostname: '::1', headers: { 'X-Cetus-Apk-Rate-Client': `192.0.2.${i + 1}` } });
+    assert.equal(response.status, i < 30 ? 404 : 429);
+  }
 });

@@ -98,10 +98,7 @@ async function connect(t, onRequest, maxFrameBytes = MIB) {
   };
   const ready = Promise.withResolvers();
   const transport = new MobileTransport({
-    store: { current: { devices: {}, bindings: {} } },
-    hostIdentity: { publicKey: host.raw, privateKey: Buffer.from(host.pair.privateKey.export({ format: "der", type: "pkcs8" })) },
-    hostId: HOST_ID, hostName: "test", platform: "win32",
-    dshVersion: "test", bridgeVersion: "test", tls: {}, caps: [], hostBootId: "boot",
+    tls: {},
     bindHost: "100.101.102.103", port: 0, maxFrameBytes,
     platformRequired: true, isPlatformAvailable: () => true,
     platformTransport: { origin: ORIGIN, createSession, admission },

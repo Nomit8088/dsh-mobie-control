@@ -103,7 +103,7 @@ function rpcFixture({ updateQueue = true } = {}) {
     },
   };
   const connection = {
-    platformMode: true, platformPrincipal: { accountId: "acc_1" }, platformAuthorization: { mode: "exclusive" },
+    platformPrincipal: { accountId: "acc_1" }, platformAuthorization: { mode: "exclusive" },
     bindingId: "b1", deviceId: "d1", authEpoch: 1, capturePublicationGuard: () => () => {}, close: () => undefined,
   };
   const rpc = (method, args) => bridge.handleRequest(connection, { t: "req", id: "r1", method, args });

@@ -1,4 +1,3 @@
-import type { IncomingMessage, ServerResponse } from "node:http";
 import { type MobileInteractionsService } from "./plugin-interactions.ts";
 import { type SessionControllerLike } from "./sessions.ts";
 import { type BridgeConfig, type HostDescriptor } from "./types.ts";
@@ -10,27 +9,12 @@ export interface BridgeContext {
     userQuestions: {
         answer(agent: unknown, callId: string, answer: unknown): boolean;
     };
-    /**
-     * The Host's HTTP carrier. `register`/`protocol` are read structurally and
-     * stay optional: a headless profile composes a web server with neither, and
-     * the in-GUI pages are then simply not registered — the loopback admin
-     * listener still works, so nothing becomes unreachable.
-     */
+    /** Host service used by the internal owner event client. */
     webServer: {
         getOrigin(): string;
-        protocol?: "http:" | "https:";
-        register?(route: {
-            kind: "exact" | "prefix";
-            path: string;
-            handler: (request: IncomingMessage, response: ServerResponse) => void | Promise<void>;
-        }): () => void;
     };
     connection: {
         authenticatedUrl(baseUrl: string): string;
-        /** Verifies an existing browser session cookie; absent on non-browser hosts. */
-        isAuthenticated?(request: IncomingMessage, secure?: boolean): boolean;
-        /** Mints/verifies the browser session cookie; absent on non-browser hosts. */
-        authorizeIndex?(request: IncomingMessage, response: ServerResponse, secure?: boolean): boolean;
     };
     logger: {
         info(message: string): void;

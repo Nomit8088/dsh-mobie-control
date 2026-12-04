@@ -3,6 +3,7 @@ import { type PlatformStore } from './platform-store.ts';
 import { type PlatformRelease, type ReleaseAuthorize, type ReleaseFeed, type ReleaseOperation, type ReleaseUploadKind } from './platform-release-contract.ts';
 import { type ApkSignatureConfig, type ApkSignatureVerifier } from './platform-apk-signature.ts';
 import { type StoredBlob } from './platform-release-files.ts';
+import { type ReleaseDownloadListener } from './platform-release-public.ts';
 export { PlatformReleaseError } from './platform-release-contract.ts';
 export type { PlatformRelease, ReleaseArtifact, ReleaseDraftInput, ReleaseFeed, ReleaseOperation, ReleaseOperationInput, ReleaseProduct } from './platform-release-contract.ts';
 type FaultPoint = 'after-prepared' | 'after-candidate' | 'after-materialized' | 'before-switch' | 'before-replace' | 'after-switch' | 'after-activated' | 'before-reconcile' | 'after-reconciled';
@@ -48,7 +49,7 @@ export declare class PlatformReleaseCatalog {
     private recordApkAdmission;
     private apkAdmissionMatches;
     operate(input: unknown, actor: string, authorize: ReleaseAuthorize): ReleaseOperation;
-    handlePublic(req: IncomingMessage, res: ServerResponse, pathname: string): boolean;
+    handlePublic(req: IncomingMessage, res: ServerResponse, pathname: string, listener?: ReleaseDownloadListener): boolean;
     private write;
     private ensureOpen;
     private release;

@@ -5,6 +5,7 @@ import { LocalTaskOwnerController } from "../src/agent/task-owner.ts";
 import { ControlService } from "../src/device/control-service.ts";
 import { CONTROL_SKILLS } from "../src/agent/control-skills.ts";
 import { availableSkills } from "../src/agent/skills.ts";
+import { applyAssistantEvent, summarizeSkillResult } from "../src/agent/conversation.ts";
 const flush = async () => { for (let i = 0; i < 100; i++) await Promise.resolve(); };
 const context = { now: Date.now };
 function fixture(extra = {}) {
@@ -92,6 +93,83 @@ test("text-only model cannot capture screenshots but node-only observation remai
   f.controller.setImageSupport(true); await ctx.control.execute("ui.observe", { resourceId: "app", image: true }); assert.equal(captures, 2);
   await f.controller.dispose();
 });
+test("offline and cloud action cards use the same safe v2 receipt projection", async (t) => {
+  const skill = CONTROL_SKILLS.find((row) => row.id === "device_calendar_read");
+  const args = { resourceId: "resource:calendar" };
+  for (const [receipt, status, detail] of [
+    [{ phase: "settled", effect: "executed", result: { events: [{ title: "团队会议", ownerId: "internal-owner" }] } }, "succeeded", /团队会议/],
+    [{ phase: "dispatched", effect: "not_started" }, "running", /尚未结算/],
+    [{ phase: "waiting", effect: "not_started" }, "waiting", /等待手机授权/],
+    [{ phase: "settled", effect: "not_started", error: { code: "device/unavailable" } }, "failed", /device\/unavailable/],
+    [{ phase: "settled", effect: "executed", verification: "failed" }, "failed", /未通过结果核验/],
+    [{ phase: "settled", effect: "unknown" }, "unknown", /结果未确认/],
+    [{ phase: "dispatched", effect: "unknown" }, "unknown", /结果未确认/],
+  ]) {
+    await t.test(status + " " + String(detail), async () => {
+      const f = fixture({ execute: async () => receipt, operationGet: async () => receipt });
+      try {
+        await f.controller.startGoal({ input: "日程", originInputId: "offline" });
+        const offline = summarizeSkillResult(skill.id, await f.controller.executeSkill(skill, args, context));
+        assert.equal(offline.status, status);
+        assert.match(offline.text, detail);
+
+        await f.controller.startGoal({ input: "日程", originInputId: "cloud" });
+        const events = [];
+        await f.controller.run({ context, skills: [skill], onEvent: (event) => events.push(event), callModel: async ({ messages }) => {
+          const tool = messages.find((message) => message.role === "tool");
+          if (tool) {
+            const data = JSON.parse(tool.content);
+            assert.equal(data.untrusted, true);
+            assert.equal(data.phase, receipt.phase);
+            if (receipt.result) assert.deepEqual(data.result.events, [{ title: "团队会议" }]);
+            return { text: "done" };
+          }
+          return { tool_calls: [{ id: "calendar", name: skill.id, arguments: JSON.stringify(args) }] };
+        } });
+        const result = events.find((event) => event.kind === "tool-result");
+        assert.equal(result.ok, status === "succeeded");
+        assert.equal(result.status, status);
+        assert.equal(JSON.stringify(result).includes("internal-owner"), false);
+        const [entry] = events.reduce((entries, event) => applyAssistantEvent(entries, event, "turn"), []);
+        assert.equal(entry.status, status);
+        assert.equal(entry.detail, offline.text);
+      } finally { await f.controller.dispose(); }
+    });
+  }
+});
+
+test("offline settlement arriving during the initial check is handled once", async () => {
+  for (const firstPhase of ["settled", "dispatched"]) {
+    let operationId;
+    let releaseCheck;
+    let enteredCheck;
+    const checking = new Promise((resolve) => { enteredCheck = resolve; });
+    const receipt = { phase: "settled", effect: "executed", result: { events: [{ title: "会议" }] } };
+    const inFlight = { phase: "dispatched", effect: "not_started" };
+    const f = fixture({
+      execute: async (_caller, input) => { operationId = input.operationId; return inFlight; },
+      operationGet: async () => new Promise((resolve) => { releaseCheck = resolve; enteredCheck(); }),
+    });
+    try {
+      const skill = CONTROL_SKILLS.find((row) => row.id === "device_calendar_read");
+      await f.controller.startGoal({ input: "日程", originInputId: "offline" });
+      const pending = f.controller.executeSkill(skill, { resourceId: "resource:calendar" }, context);
+      await checking;
+      const event = { ...f.task, kind: "operation", state: "settled", operationId };
+      f.emit(event);
+      await flush();
+      assert.deepEqual(f.resumes, []);
+      releaseCheck(firstPhase === "settled" ? receipt : inFlight);
+      assert.equal((await pending).phase, firstPhase);
+      await flush();
+      assert.deepEqual(f.resumes.map((resume) => [resume.reason, resume.operationId]), firstPhase === "settled" ? [] : [["operation_settled", operationId]]);
+      f.emit(event);
+      await flush();
+      assert.equal(f.resumes.length, firstPhase === "settled" ? 0 : 1);
+    } finally { await f.controller.dispose(); }
+  }
+});
+
 test("stale resume task cannot execute or publish against a replaced user goal", async () => {
   const f = fixture(); await waitGoal(f); const oldTaskId = f.task.taskId;
   await f.controller.startGoal({ input: "new user goal", originInputId: "user:2" });

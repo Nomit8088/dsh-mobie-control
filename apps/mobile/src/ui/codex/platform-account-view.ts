@@ -1,4 +1,4 @@
-import type { PhoneRegistration, PlatformInstance } from "@dsh-mobile/protocol";
+import type { PhoneRegistration } from "@dsh-mobile/protocol";
 import type { PlatformAccountFailure, PlatformAccountResult } from "../../agent/platform-account.ts";
 import { safePlatformCode, type PlatformFailureDiagnostics, type PlatformRequestDiagnostic } from "../../contracts/platform-diagnostics.ts";
 import type { PlatformBusinessConnectResult } from "../../store/platform-business.ts";
@@ -137,18 +137,4 @@ export function registrationLabel(registration: PhoneRegistration | undefined): 
   return "手机登记已批准";
 }
 
-// Gateway liveLeaseSubject verifies the applied snapshot for this specific subject.
-// A login revocation may advance desiredRevision without changing that snapshot.
-export function instanceAvailability(instance: PlatformInstance, accountId: string) {
-  if (instance.status !== "enabled") return { connect: false, reason: "实例已停用或撤销，请联系管理员" };
-  if (instance.approval !== "approved") return { connect: false, reason: "实例尚未获批，请联系管理员" };
-  if (instance.pendingModeOperationId !== null) return { connect: false, reason: "模式变更正在同步，请稍后刷新" };
-  if (instance.mode === null) return { connect: false, reason: "实例模式尚未启用，请联系管理员" };
-  if (instance.mode === "exclusive" && instance.exclusiveOwnerAccountId !== accountId) {
-    return { connect: false, reason: "独享实例属于其他账号，请联系管理员" };
-  }
-  if (instance.desiredRevision > instance.appliedRevision) {
-    return { connect: true, reason: "策略版本尚未同步，可尝试连接以核对此手机授权" };
-  }
-  return { connect: true, reason: "连接时由平台核验手机授权" };
-}
+export { instanceAvailability } from "../../store/platform-computers.ts";

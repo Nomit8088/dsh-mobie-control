@@ -6,8 +6,7 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { mkdir } from "node:fs/promises";
-import type { IncomingMessage, ServerResponse } from "node:http";
-import { parsePublicPlatformOrigin, BRIDGE_CAPABILITIES, CAP_ATTACHMENT, CAP_DEVICE, CAP_FILE, CAP_FILE_PREVIEW, CAP_FILE_RESOURCE, CAP_SESSION_QUEUE, DEFAULT_LIMITS, DEFAULT_SNAPSHOT_MAX_BYTES, type FilePreviewArgs, type FileResourceArgs } from "@dsh-mobile/protocol";
+import { parsePublicPlatformOrigin, BRIDGE_CAPABILITIES, CAP_ATTACHMENT, CAP_DEVICE, CAP_FILE, CAP_FILE_PREVIEW, CAP_FILE_RESOURCE, CAP_SESSION_QUEUE, DEFAULT_LIMITS, DEFAULT_SNAPSHOT_MAX_BYTES } from "@dsh-mobile/protocol";
 import { BridgeError, toWireError } from "@dsh-mobile/protocol";
 import { makeResError, makeResOk, type ResFrame, type ReqFrame } from "@dsh-mobile/protocol";
 import { CAP_NAS, NAS_LIMITS, parseNasTarget, parseNasReadRequest } from "@dsh-mobile/protocol";
@@ -32,12 +31,12 @@ import { CAP_DEV_PREVIEW } from "@dsh-mobile/protocol";
 import { DevPreviewService, HARD_DENIED_INFRA_PORTS, extractPortFromOrigin } from "./dev-preview.ts";
 import { NotificationService } from "./notifications.ts";
 import { CAP_NOTIFICATION_PENDING, CAP_NOTIFICATION_SUBSCRIBE, PUSH_CAPABILITY, PUSH_EVENT_LIFETIME_MS,
-  parseNotificationSubscribeArgs, type PendingNotificationEvent } from "@dsh-mobile/protocol";
+  type PendingNotificationEvent } from "@dsh-mobile/protocol";
 import { hostPushEventId, type BridgePushReporter, type LivePushEvent } from "./push.ts";
 import { GoalService } from "./goals.ts";
 import { ScheduleService } from "./schedules.ts";
 import { PluginActionRegistry, type MobileInteractionsService } from "./plugin-interactions.ts";
-import { CAP_PLUGIN_INTERACTIONS, SCHEDULE_CAPABILITIES, parsePluginInteractionsListArgs, parsePluginInteractionsInvokeArgs, parsePluginInteractionsCancelArgs } from "@dsh-mobile/protocol";
+import { CAP_PLUGIN_INTERACTIONS, SCHEDULE_CAPABILITIES } from "@dsh-mobile/protocol";
 import { ActivityService } from "./activity.ts";
 import { AdminServer } from "./admin.ts";
 import { loadOrCreateAdminToken } from "./admin-token.ts";
@@ -45,7 +44,6 @@ import { AttachmentService, type AttachmentScope, type FileUploadsLike } from ".
 import { DeviceToolChannel, type DeviceConnectionInfo, type ToolRuntimeLike } from "./device-tools.ts";
 import { DeviceControlChannel } from "./device-control.ts";
 import { CAP_DEVICE_CONTROL_V2 } from "@dsh-mobile/protocol";
-import type { DeviceCapabilityReport } from "@dsh-mobile/protocol";
 import { FileService, type FileSystemLike } from "./files.ts";
 import { FilePreviewService, type OfficeConverterLike } from "./file-preview.ts";
 import { PendingManager, type PendingRecord } from "./pending.ts";
@@ -67,7 +65,7 @@ import { PlatformNasFiles } from "./platform-nas.ts";
 import { PlatformSessionError, platformSessionHostRequestId, type PlatformBusinessOperationResult, type PlatformSessionActor } from "./platform-session-service.ts";
 import { CAP_PLATFORM_SESSION_ACCESS, SESSION_ACCESS_REVOKED_EVENT, isPlatformBusinessOperationId, parseSessionAccessSetArgs } from "@dsh-mobile/protocol";
 import { bindPlatformProvider, serviceName, type PlatformVerifiedProvider } from "./platform-provider.ts";
-import type { ArchivedFilter, AttachmentKind, CommandExecuteValue, ImageMediaType, QueueItemAction, SendContentPart, SessionControlSettings, SessionSettingsPatch } from "@dsh-mobile/protocol";
+import type { CommandExecuteValue, SessionControlSettings, SessionSettingsPatch } from "@dsh-mobile/protocol";
 
 import { dispatchExtensionRpc } from "./bridge-rpc-extensions.ts";
 import {
@@ -94,27 +92,12 @@ export { preExecuteAdapter, platformBusinessEndpointReport };
 export interface BridgeContext {
   sessionController: SessionControllerLike;
   userQuestions: { answer(agent: unknown, callId: string, answer: unknown): boolean };
-  /**
-   * The Host's HTTP carrier. `register`/`protocol` are read structurally and
-   * stay optional: a headless profile composes a web server with neither, and
-   * the in-GUI pages are then simply not registered — the loopback admin
-   * listener still works, so nothing becomes unreachable.
-   */
+  /** Host service used by the internal owner event client. */
   webServer: {
     getOrigin(): string;
-    protocol?: "http:" | "https:";
-    register?(route: {
-      kind: "exact" | "prefix";
-      path: string;
-      handler: (request: IncomingMessage, response: ServerResponse) => void | Promise<void>;
-    }): () => void;
   };
   connection: {
     authenticatedUrl(baseUrl: string): string;
-    /** Verifies an existing browser session cookie; absent on non-browser hosts. */
-    isAuthenticated?(request: IncomingMessage, secure?: boolean): boolean;
-    /** Mints/verifies the browser session cookie; absent on non-browser hosts. */
-    authorizeIndex?(request: IncomingMessage, response: ServerResponse, secure?: boolean): boolean;
   };
   logger: { info(message: string): void; warn(message: string): void; error(message: string): void };
   /** Cordis event listener: `dispose` for lifecycle, `tools/pre-execute` for the DSH approval hook. */
@@ -278,7 +261,7 @@ export class Bridge {
             occurredAt: event.at, expiresAt: event.at + PUSH_EVENT_LIFETIME_MS });
         },
         authorize: (sink) => this.notificationConnectionCurrent(sink as MobileConnection),
-        isScoped: (sink) => (sink as MobileConnection).platformMode && (sink as MobileConnection).platformAuthorization?.mode === "shared",
+        isScoped: (sink) => (sink as MobileConnection).platformAuthorization?.mode === "shared",
         scopedRecipient: (sink) => {
           const connection = sink as MobileConnection;
           const principal = connection.platformPrincipal;
@@ -553,7 +536,7 @@ export class Bridge {
       sessions,
       broadcast: (frame, sessionId) => {
         for (const connection of this.transport?.readyConnections() ?? []) {
-          if (connection.platformMode && connection.platformAuthorization?.mode === "shared") {
+          if (connection.platformAuthorization?.mode === "shared") {
             if (sessionId !== undefined) pending?.sendScoped(connection, frame, sessionId, (id) => this.platformCanRead(connection, id));
           } else {
             connection.send(frame);
@@ -591,16 +574,7 @@ export class Bridge {
 
     const transport = new MobileTransport(
       {
-        store,
-        hostIdentity: this.hostIdentity,
-        hostId: this.hostId,
-        hostName: this.hostName,
-        platform: process.platform,
-        dshVersion: this.hostDescriptor.dshVersion,
-        bridgeVersion: BRIDGE_VERSION,
         tls,
-        caps: this.capabilities(),
-        hostBootId: this.hostBootId,
         bindHost,
         port,
         ...(this.config.outboundMaxBytes === undefined ? {} : { maxFrameBytes: this.config.outboundMaxBytes }),
@@ -880,9 +854,9 @@ export class Bridge {
 
   private async handleRequest(connection: MobileConnection, frame: ReqFrame): Promise<ResFrame> {
     const id = frame.id;
-    const store = this.store;
-    if (store === undefined) return makeResError(id, new BridgeError("internal/bridge-error", "store not ready").toWire());
-    if (!connection.platformMode || connection.platformPrincipal === undefined) {
+    if (this.store === undefined) return makeResError(id, new BridgeError("internal/bridge-error", "store not ready").toWire());
+    const principal = connection.platformPrincipal;
+    if (principal === undefined) {
       return makeResError(id, new BridgeError("protocol/not-authenticated", "platform principal required").toWire());
     }
     if (this.platformPlane === undefined) {
@@ -896,22 +870,19 @@ export class Bridge {
     if (!decision.admit) {
       return makeResError(id, new BridgeError("auth/role-forbidden", "platform admission denied: " + decision.code).toWire());
     }
-    const effectiveRole = "operator" as const;
-    const effectiveDeviceId = connection.deviceId;
-    const effectiveCertExpiry = Number.POSITIVE_INFINITY;
     try {
       const args = frame.args;
-      const shared = connection.platformMode && connection.platformAuthorization?.mode === "shared";
+      const shared = authorization.mode === "shared";
       if (shared && !PLATFORM_SHARED_METHODS.has(frame.method)) throw new BridgeError("protocol/unknown-method");
-      if (connection.platformMode && ["control/catalog", "session/settings/get", "session/settings/update", "command/list", "command/execute", "skill/list"].includes(frame.method)
+      if (["control/catalog", "session/settings/get", "session/settings/update", "command/list", "command/execute", "skill/list"].includes(frame.method)
           && !connection.negotiatedCapabilities.includes(frame.method)) throw new BridgeError("protocol/unsupported-capability");
-      const guard = connection.platformMode ? connection.capturePublicationGuard() : undefined;
+      const guard = connection.capturePublicationGuard();
       let objectGuard = guard;
       const captureSession = (sessionId: string) => {
         if (!shared) return guard;
         const fence = this.platformSessionFence(connection, sessionId);
         const previous = objectGuard;
-        objectGuard = () => { previous?.(); fence(); };
+        objectGuard = () => { previous(); fence(); };
         this.responseFences.set(frame, objectGuard);
         return fence;
       };
@@ -924,38 +895,39 @@ export class Bridge {
       if (shared) {
         const handled = await this.handleSharedBusiness(connection, frame, captureSession);
         if (handled) return handled;
-        objectGuard?.();
+        objectGuard();
       }
       const scopedAggregate = shared && ["session/archive", "session/unarchive", "session/pin", "session/unpin", "session/reorder", "session/activity"].includes(frame.method)
         ? this.platformListScope(connection) : undefined;
       const organization = scopedAggregate && {
         canRead: scopedAggregate.canRead,
-        authorize: () => { objectGuard?.(); scopedAggregate.authorize(); },
+        authorize: () => { objectGuard(); scopedAggregate.authorize(); },
       };
       if (organization) this.responseFences.set(frame, organization.authorize);
       const attachmentFences = new Map<string, () => void>();
       const attachmentScope = (): AttachmentScope => {
-        if (connection.platformMode && (!connection.negotiatedCapabilities.includes(CAP_ATTACHMENT) || this.attachments?.available !== true)) {
+        if (!connection.negotiatedCapabilities.includes(CAP_ATTACHMENT) || this.attachments?.available !== true) {
           throw new BridgeError("attachment/unavailable");
         }
         return { ...this.connectionScope(connection),
-          ...(shared ? { accountId: connection.platformPrincipal!.accountId,
+          ...(shared ? { accountId: principal.accountId,
             authorize: (sessionId: string) => {
-              guard?.();
+              guard();
               let fence = attachmentFences.get(sessionId);
-              if (!fence) { fence = captureSession(sessionId); if (fence) attachmentFences.set(sessionId, fence); }
-              fence?.();
-            } } : guard ? { authorize: guard } : {}),
+              if (!fence) {
+                fence = captureSession(sessionId);
+                attachmentFences.set(sessionId, fence);
+              }
+              fence();
+            } } : { authorize: guard }),
         };
       };
-      const fileScope = () => ({ ...this.connectionScope(connection),
-        ...(objectGuard ? { authorize: objectGuard } : {}),
-      });
+      const fileScope = () => ({ ...this.connectionScope(connection), authorize: objectGuard });
       switch (frame.method) {
         case "host/info":
           return makeResOk(id, {
             host: this.hostDescriptor,
-            caps: connection.platformMode ? this.platformCapabilities(shared, connection.platformContext) : this.capabilities(),
+            caps: this.platformCapabilities(shared, connection.platformContext),
             limits: { ...DEFAULT_LIMITS },
             authEpoch: connection.authEpoch ?? 0,
           });
@@ -976,10 +948,9 @@ export class Bridge {
         case "skill/list":
           return makeResOk(id, await this.requireCommandCatalog().listSkills(await this.skillListRequest(args)));
         case CAP_SESSION_REFERENCES: {
-          if (!connection.platformMode) throw new BridgeError("protocol/unknown-method");
           if (!connection.negotiatedCapabilities.includes(CAP_SESSION_REFERENCES)) throw new BridgeError("protocol/unsupported-capability");
           const authorize = () => {
-            guard?.();
+            guard();
             if (connection.platformAuthorization?.mode !== "exclusive" || !this.canListSessionReferences(connection.platformContext)) {
               throw new BridgeError("protocol/unsupported-capability");
             }
@@ -991,21 +962,19 @@ export class Bridge {
         }
         case "command/execute":
         case "session/settings/update": {
-          if (effectiveRole !== "operator") throw new BridgeError("auth/role-forbidden");
           const { operationId, ...parameters } = args;
-          if (connection.platformMode && operationId !== undefined && !isPlatformBusinessOperationId(operationId)) throw new BridgeError("request/invalid");
+          if (operationId !== undefined && !isPlatformBusinessOperationId(operationId)) throw new BridgeError("request/invalid");
           let settingsDispatched = false;
           try {
             if (frame.method === "command/execute") {
               return makeResOk(id, await this.requireCommandCatalog().execute(parameters, {
-                authorize: guard, unknownOnError: connection.platformMode,
-                ...(connection.platformPrincipal ? { requestScope: connection.platformPrincipal.accountId } : {}),
+                authorize: guard, unknownOnError: true, requestScope: principal.accountId,
               }));
             }
-            const patch = parseSettingsPatch(connection.platformMode ? parameters : args);
+            const patch = parseSettingsPatch(parameters);
             return makeResOk(id, await this.requireControls().update(patch, guard, () => { settingsDispatched = true; }));
           } catch (error) {
-            if (connection.platformMode && (settingsDispatched || error instanceof BridgeError && error.code === "operation/unknown")) {
+            if (settingsDispatched || error instanceof BridgeError && error.code === "operation/unknown") {
               throw new BridgeError("operation/unknown", undefined, operationId === undefined ? undefined : { operationId });
             }
             throw error;
@@ -1088,7 +1057,7 @@ export class Bridge {
           // which archive view the drag happened in, and a member the caller
           // cannot see would otherwise be dropped from the container.
           const containerSessions = await this.requireSessions().list({ archived: "show" });
-          objectGuard?.();
+          objectGuard();
           return makeResOk(
             id,
             await this.withListInvalidation(this.requireWorkspaces().reorderSession(
@@ -1201,7 +1170,6 @@ export class Bridge {
         case "session/goal/get":
           return makeResOk(id, await this.goals.get({ sessionId: requireString(args, "sessionId") }));
         case "session/goal/update":
-          if (effectiveRole !== "operator") throw new BridgeError("auth/role-forbidden");
           return makeResOk(id, await this.goals.update(parseSessionGoalUpdateArgs(args), shared ? objectGuard : undefined));
         case "session/queue/update": {
           const action = parseQueueAction(args);
@@ -1232,9 +1200,9 @@ export class Bridge {
         case "session/activity/history": {
           const childSessionId = requireString(args, "childSessionId");
           if (shared) captureSession(childSessionId);
-          const authorize = shared ? () => objectGuard?.() : undefined;
+          const authorize = shared ? () => objectGuard() : undefined;
           const canRead = shared ? (relatedId: string) => {
-            try { captureSession(relatedId)?.(); return true; } catch { return false; }
+            try { captureSession(relatedId)(); return true; } catch { return false; }
           } : undefined;
           return makeResOk(id, await this.activity.history({ sessionId: requireString(args, "sessionId"), childSessionId,
             throughSeq: optionalNumber(args, "throughSeq"), beforeSeq: optionalNumber(args, "beforeSeq"), maxMessages: optionalNumber(args, "maxMessages"),
@@ -1252,7 +1220,7 @@ export class Bridge {
             listScope,
             objectGuard,
             handleNasRequest: (conn, reqFrame) => this.handleNasRequest(conn, reqFrame),
-            interactionGuard: (conn, cap, mutation) => this.interactionGuard(conn, cap, mutation),
+            interactionGuard: (conn, cap) => this.interactionGuard(conn, cap),
             pluginSessionGuard: (conn, sessionId, g, allowArchived) => this.pluginSessionGuard(conn, sessionId, g, allowArchived),
             attachmentScope,
             fileScope,
@@ -1282,7 +1250,6 @@ export class Bridge {
   }
 
   private async handleNasRequest(connection: MobileConnection, { id, method, args }: ReqFrame): Promise<ResFrame> {
-    if (!connection.platformMode) throw new BridgeError("protocol/unknown-method");
     if (!connection.negotiatedCapabilities.includes(CAP_NAS) || !this.nas.configured || this.config.platformControlEnabled === false) {
       throw new BridgeError("protocol/unsupported-capability");
     }
@@ -1375,7 +1342,7 @@ export class Bridge {
       at: state === "opened" ? record.createdAt : Date.now(), expiresAt };
     for (const connection of this.transport?.readyConnections() ?? []) {
       if (!connection.negotiatedCapabilities.includes(CAP_NOTIFICATION_PENDING) || !this.notificationConnectionCurrent(connection)) continue;
-      if (connection.platformMode && !this.platformCanRead(connection, record.sessionId)) continue;
+      if (!this.platformCanRead(connection, record.sessionId)) continue;
       connection.send({ t: "notification/pending", event });
     }
   }
@@ -1766,7 +1733,7 @@ export class Bridge {
     }
   }
 
-  private interactionGuard(connection: MobileConnection, capability: string, _operator: boolean): () => void {
+  private interactionGuard(connection: MobileConnection, capability: string): () => void {
     const scope = this.connectionScope(connection);
     const { id, generation, authEpoch } = connection;
     const connectionGuard = connection.capturePublicationGuard();

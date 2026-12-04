@@ -307,6 +307,11 @@ export class PlatformRecentSessions {
     return () => { this.listeners.delete(listener); };
   };
 
+  hasCachedHost(session: SessionOwner, allowed: (hostId: string) => boolean): boolean {
+    return this.owner !== null && ownerKey(this.owner) === ownerKey(session)
+      && this.state.hosts.some(host => allowed(host.hostId));
+  }
+
   getCachedScope(hostId: string): PlatformScope | null {
     const host = this.state.hosts.find(row => row.hostId === hostId);
     return host ? { ...host.scope } : null;

@@ -381,7 +381,7 @@ test('Bot control plane, Console Relationships UI, orthogonal DSH/Bot isolation,
   const mockWebhookTransport = {
     async send(req) {
       sentWebhooks.push(req);
-      return { status: 200, body: JSON.stringify({ code: 0 }), errorCode: null };
+      return { ok: true, status: 200, body: JSON.stringify({ code: 0 }) };
     },
   };
 
@@ -823,6 +823,13 @@ test('Bot control plane, Console Relationships UI, orthogonal DSH/Bot isolation,
     },
   });
   assert.equal(whSaveRes.status, 200);
+  const webhookId = whSaveRes.json.webhook.webhookId;
+  // Model a channel whose shared budget is already used by DSH deliveries.
+  const rateStore = new PlatformStore({ dbPath, witnessPath, origin, clock });
+  try {
+    rateStore.transaction(time => rateStore.db.prepare('INSERT INTO platform_rate VALUES(?,?,?)')
+      .run(`webhook:send:${webhookId}`, time - 59_999, 20));
+  } finally { rateStore.close(); }
 
   // Node publishes a sanitized bot/confirm-request push event
   const confirmId = 'cfm_test001';
@@ -850,12 +857,23 @@ test('Bot control plane, Console Relationships UI, orthogonal DSH/Bot isolation,
   assert.equal(pubEvtRes.json.state, 'recorded');
   assert.equal(pubEvtRes.json.queued, 2);
 
-  // Wait for async FCM + Webhook drain
-  for (let i = 0; i < 40 && (sentFcm.length < 1 || sentWebhooks.length < 1); i++) {
-    await delay(25);
-  }
+  const readDelivery = () => {
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      return db.prepare(`SELECT state, attempts, next_at AS nextAt, dispatched_at AS dispatchedAt
+        FROM platform_bot_webhook_deliveries WHERE webhook_id=? AND event_id=?`).get(webhookId, eventId);
+    } finally { db.close(); }
+  };
+  for (let i = 0; i < 80 && (readDelivery()?.nextAt ?? 0) <= now; i++) await delay(25);
+  const deferred = readDelivery();
+  assert.deepEqual({ ...deferred }, { state: 'queued', attempts: 0, nextAt: now + 5_000, dispatchedAt: null });
+  assert.equal(sentWebhooks.length, 0);
+  now = deferred.nextAt;
+  for (let i = 0; i < 80 && readDelivery()?.state !== 'accepted'; i++) await delay(25);
   assert.equal(sentFcm.length, 1);
   assert.equal(sentWebhooks.length, 1);
+  assert.equal(readDelivery()?.attempts, 1);
+  assert.equal(readDelivery()?.state, 'accepted');
 
   // Verify FCM payload is strictly opaque bpd_/bps_/bpe_ data-only
   const fcmMsg = sentFcm[0];

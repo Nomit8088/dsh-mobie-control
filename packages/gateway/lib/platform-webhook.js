@@ -6,9 +6,13 @@ import { createSecureWebhookTransport, maskWebhookUrl, parseWebhookUrl } from ".
 const MAX_WEBHOOKS_GLOBAL = 4_096;
 const MAX_DELIVERIES = 8_192;
 const CLAIM_MS = 15_000;
-const MAX_ATTEMPTS = 4;
+export const MAX_WEBHOOK_ATTEMPTS = 4;
 const CIRCUIT_BREAKER_THRESHOLD = 5;
 const CIRCUIT_BACKOFF_MS = [5 * 60_000, 15 * 60_000, 60 * 60_000];
+const DELIVERY_LEDGERS = {
+    dsh: { deliveries: 'platform_webhook_deliveries', events: 'platform_push_events', eventKey: 'host_id,event_id' },
+    bot: { deliveries: 'platform_bot_webhook_deliveries', events: 'platform_bot_push_events', eventKey: 'node_id,event_id' },
+};
 const opaqueId = (prefix) => prefix + randomBytes(24).toString('base64url');
 function parseJsonStringArray(raw) {
     try {
@@ -198,8 +202,7 @@ export class PlatformWebhook {
             const current = this.get('SELECT * FROM platform_push_webhooks WHERE webhook_id=? AND account_id=?', webhookId, accountId);
             requirePlatform(current, 'resource/not-found');
             if (ok) {
-                this.run(`UPDATE platform_push_webhooks SET consecutive_failures=0,circuit_open_until=NULL,last_error_code=NULL,last_delivered_at=?
-          WHERE webhook_id=?`, now, webhookId);
+                this.recordAccepted(webhookId, now);
             }
             else {
                 this.run(`UPDATE platform_push_webhooks SET last_failed_at=?,last_error_code=? WHERE webhook_id=?`, now, evaluation.errorCode, webhookId);
@@ -398,7 +401,7 @@ export class PlatformWebhook {
             const row = this.get(due, time, time, time, time);
             if (!row)
                 return null;
-            if (row.attempts >= MAX_ATTEMPTS || !this.authorizeDelivery(row, time)) {
+            if (row.attempts >= MAX_WEBHOOK_ATTEMPTS || !this.authorizeDelivery(row, time)) {
                 this.invalidateDelivery(row.delivery_id);
                 return null;
             }
@@ -407,6 +410,22 @@ export class PlatformWebhook {
         WHERE delivery_id=?`, time + CLAIM_MS, attemptId, row.delivery_id);
             return { deliveryId: row.delivery_id, attemptId, attempts: row.attempts + 1 };
         });
+    }
+    /** Call after rechecking the delivery and while still inside the dispatch transaction. */
+    reserveDelivery(source, claim, webhookId, now) {
+        try {
+            this.store.rate(`webhook:send:${webhookId}`, 20, 60_000);
+            return true;
+        }
+        catch (error) {
+            if (!(error instanceof PlatformHttpError && error.code === 'rate/limited'))
+                throw error;
+            // No provider call was made. Keep the retry allowance for actual dispatches.
+            this.run(`UPDATE ${DELIVERY_LEDGERS[source].deliveries}
+        SET state='queued',claim_until=NULL,attempt_id=NULL,attempts=attempts-1,next_at=?
+        WHERE delivery_id=? AND state='sending' AND attempt_id=?`, now + 5_000, claim.deliveryId, claim.attemptId);
+            return false;
+        }
     }
     prepareDispatch(claim) {
         return this.store.transaction(now => {
@@ -423,16 +442,8 @@ export class PlatformWebhook {
                 this.invalidateDelivery(row.delivery_id);
                 return null;
             }
-            try {
-                this.store.rate(`webhook:send:${live.hook.webhook_id}`, 20, 60_000);
-            }
-            catch (err) {
-                if (err instanceof PlatformHttpError && err.code === 'rate/limited') {
-                    this.run(`UPDATE platform_webhook_deliveries SET state='queued',claim_until=NULL,attempt_id=NULL,next_at=? WHERE delivery_id=?`, now + 5_000, row.delivery_id);
-                    return null;
-                }
-                throw err;
-            }
+            if (!this.reserveDelivery('dsh', claim, live.hook.webhook_id, now))
+                return null;
             this.run('UPDATE platform_webhook_deliveries SET dispatched_at=coalesce(dispatched_at,?) WHERE delivery_id=?', now, row.delivery_id);
             const hostDisplayName = this.control.hostDisplayName(row.host_id);
             const request = buildWebhookRequest(live.hook.channel, live.hook.url, live.hook.secret, {
@@ -446,48 +457,45 @@ export class PlatformWebhook {
             return { channel: live.hook.channel, request };
         });
     }
-    finish(claim, evaluation) {
+    recordAccepted(webhookId, now) {
+        this.run(`UPDATE platform_push_webhooks SET consecutive_failures=0,circuit_open_until=NULL,last_error_code=NULL,last_delivered_at=?
+      WHERE webhook_id=?`, now, webhookId);
+    }
+    finishDelivery(source, claim, evaluation) {
+        const { deliveries, events, eventKey } = DELIVERY_LEDGERS[source];
         this.store.transaction(now => {
-            const row = this.get('SELECT * FROM platform_webhook_deliveries WHERE delivery_id=?', claim.deliveryId);
-            if (row?.state !== 'sending' || row.attempt_id !== claim.attemptId)
+            const row = this.get(`SELECT d.webhook_id, e.expires_at
+        FROM ${deliveries} d JOIN ${events} e USING(${eventKey})
+        WHERE d.delivery_id=? AND d.state='sending' AND d.attempt_id=?`, claim.deliveryId, claim.attemptId);
+            if (!row)
                 return;
             if (evaluation.outcome === 'accepted') {
-                this.run(`UPDATE platform_webhook_deliveries SET state='accepted',accepted_at=?,error_code=NULL,claim_until=NULL,attempt_id=NULL
-          WHERE delivery_id=?`, now, row.delivery_id);
-                this.run(`UPDATE platform_push_webhooks SET consecutive_failures=0,circuit_open_until=NULL,last_error_code=NULL,last_delivered_at=?
-          WHERE webhook_id=?`, now, row.webhook_id);
+                this.run(`UPDATE ${deliveries} SET state='accepted',accepted_at=?,error_code=NULL,claim_until=NULL,attempt_id=NULL
+          WHERE delivery_id=?`, now, claim.deliveryId);
+                this.recordAccepted(row.webhook_id, now);
                 return;
             }
-            if (evaluation.outcome === 'retry' && claim.attempts < MAX_ATTEMPTS) {
+            if (evaluation.outcome === 'retry' && claim.attempts < MAX_WEBHOOK_ATTEMPTS) {
                 const providerDelay = Number.isSafeInteger(evaluation.retryAfterMs) ? Math.max(0, evaluation.retryAfterMs) : 0;
                 const delay = Math.max(providerDelay, 2_000 * 2 ** (claim.attempts - 1));
-                const expiresAt = this.get('SELECT expires_at FROM platform_push_events WHERE host_id=? AND event_id=?', row.host_id, row.event_id)?.expires_at ?? 0;
-                if (delay < expiresAt - now) {
-                    this.run(`UPDATE platform_webhook_deliveries SET state='queued',error_code=?,claim_until=NULL,attempt_id=NULL,next_at=?
-            WHERE delivery_id=?`, evaluation.errorCode, now + delay, row.delivery_id);
+                if (delay < row.expires_at - now) {
+                    this.run(`UPDATE ${deliveries} SET state='queued',error_code=?,claim_until=NULL,attempt_id=NULL,next_at=?
+            WHERE delivery_id=?`, evaluation.errorCode, now + delay, claim.deliveryId);
                     return;
                 }
             }
-            this.run(`UPDATE platform_webhook_deliveries SET state='failed',error_code=?,claim_until=NULL,attempt_id=NULL
-        WHERE delivery_id=?`, evaluation.errorCode, row.delivery_id);
+            this.run(`UPDATE ${deliveries} SET state='failed',error_code=?,claim_until=NULL,attempt_id=NULL
+        WHERE delivery_id=?`, evaluation.errorCode, claim.deliveryId);
             const hook = this.get('SELECT consecutive_failures FROM platform_push_webhooks WHERE webhook_id=?', row.webhook_id);
-            if (hook) {
-                const failures = hook.consecutive_failures + 1;
-                const circuitUntil = failures >= CIRCUIT_BREAKER_THRESHOLD ? now + circuitBackoffMs(failures) : null;
-                this.run(`UPDATE platform_push_webhooks SET consecutive_failures=?,circuit_open_until=?,last_failed_at=?,last_error_code=?
-          WHERE webhook_id=?`, failures, circuitUntil, now, circuitUntil ? 'circuit_open' : evaluation.errorCode, row.webhook_id);
-            }
+            if (!hook)
+                return;
+            const failures = hook.consecutive_failures + 1;
+            const circuitUntil = failures >= CIRCUIT_BREAKER_THRESHOLD ? now + circuitBackoffMs(failures) : null;
+            this.run(`UPDATE platform_push_webhooks SET consecutive_failures=?,circuit_open_until=?,last_failed_at=?,last_error_code=?
+        WHERE webhook_id=?`, failures, circuitUntil, now, circuitUntil ? 'circuit_open' : evaluation.errorCode, row.webhook_id);
         });
     }
-    async drainOne(stoppingSignal) {
-        if (!this.enabled || stoppingSignal.aborted)
-            return false;
-        const claim = this.claim();
-        if (!claim)
-            return false;
-        const prepared = this.prepareDispatch(claim);
-        if (!prepared)
-            return true;
+    async deliverClaim(source, claim, prepared, stoppingSignal) {
         const signal = AbortSignal.any([stoppingSignal, AbortSignal.timeout(10_000)]);
         let evaluation;
         try {
@@ -498,7 +506,17 @@ export class PlatformWebhook {
             evaluation = { outcome: 'retry', errorCode: 'network_error', httpStatus: null };
         }
         if (!stoppingSignal.aborted)
-            this.finish(claim, evaluation);
+            this.finishDelivery(source, claim, evaluation);
+    }
+    async drainOne(stoppingSignal) {
+        if (!this.enabled || stoppingSignal.aborted)
+            return false;
+        const claim = this.claim();
+        if (!claim)
+            return false;
+        const prepared = this.prepareDispatch(claim);
+        if (prepared)
+            await this.deliverClaim('dsh', claim, prepared, stoppingSignal);
         return true;
     }
 }

@@ -102,9 +102,9 @@ async function stagedApp(f, catalog, input = appInput(), artifact = 'fixture-12.
   return { release: staged, signed, artifact };
 }
 
-async function publicServer(t, getCatalog) {
+async function publicServer(t, getCatalog, mode) {
   const listener = createServer((req, res) => {
-    if (!getCatalog().handlePublic(req, res, req.url)) res.writeHead(404).end();
+    if (!getCatalog().handlePublic(req, res, req.url, mode)) res.writeHead(404).end();
   });
   await new Promise(resolve => listener.listen(0, '127.0.0.1', resolve));
   t.after(() => new Promise(resolve => { listener.close(resolve); listener.closeAllConnections(); }));
@@ -375,12 +375,13 @@ test('published App objects are independent of staging and reject same-size corr
   assert.deepEqual(await unavailable.json(), { error: 'updates-unavailable' });
 });
 
-test('public rate limiting uses the transport peer and audits at most once per window', async t => {
+test('direct distribution limits by transport peer, ignores proxy headers, and bounds audit frequency', async t => {
   const f = fixture(t);
   const catalog = f.start();
   const get = await publicServer(t, () => catalog);
   for (let index = 0; index < 33; index++) {
-    const response = await get(manifestPath, { headers: { 'X-Forwarded-For': `192.0.2.${index + 1}` } });
+    const ip = `192.0.2.${index + 1}`;
+    const response = await get(manifestPath, { headers: { 'X-Forwarded-For': ip, 'X-Cetus-Apk-Rate-Client': ip } });
     if (index < 30) {
       assert.equal(response.status, 404);
       await response.arrayBuffer();
@@ -394,7 +395,42 @@ test('public rate limiting uses the transport peer and audits at most once per w
   const [entry, duplicate] = audit(f.store(), 'release/public-rate-limited', 'app');
   assert.equal(duplicate, undefined);
   assert.equal(entry.actor, 'system:release');
-  assert.deepEqual(JSON.parse(entry.detail), { peer: '127.0.0.1' });
+  assert.deepEqual(JSON.parse(entry.detail), { listener: 'distribution', scope: 'client', peer: '127.0.0.1' });
+});
+
+test('loopback APK proxy keeps separate client budgets and an independent aggregate cap', async t => {
+  const f = fixture(t);
+  const catalog = f.start();
+  const proxy = await publicServer(t, () => catalog, 'platform');
+  const direct = await publicServer(t, () => catalog, 'distribution');
+  const use = ip => proxy(manifestPath, { method: 'HEAD', headers: { 'X-Cetus-Apk-Rate-Client': ip } });
+  for (let client = 1; client <= 20; client++) {
+    const ip = `2001:db8::${client}`;
+    for (let request = 0; request < 30; request++) assert.equal((await use(ip)).status, 404);
+    if (client === 1) assert.equal((await use('2001:0db8:0:0:0:0:0:1')).status, 429);
+  }
+  assert.equal((await use('192.0.2.1')).status, 429);
+  assert.equal((await use('192.0.2.2')).status, 429);
+  assert.equal((await direct(manifestPath, { method: 'HEAD' })).status, 404);
+  const audits = audit(f.store(), 'release/public-rate-limited', 'app');
+  assert.deepEqual(audits.map(entry => JSON.parse(entry.detail)), [
+    { listener: 'platform', scope: 'client', peer: '127.0.0.1' },
+    { listener: 'platform', scope: 'aggregate', peer: '127.0.0.1' },
+  ]);
+});
+
+test('loopback APK proxy falls back to the transport peer for absent or invalid client metadata', async t => {
+  const f = fixture(t);
+  const catalog = f.start();
+  const get = await publicServer(t, () => catalog, 'platform');
+  const invalid = [undefined, '192.0.2.1, 192.0.2.2', '192.0.2.1:443', 'fe80::1%en0'];
+  const request = (value, index) => get(manifestPath, { method: 'HEAD', headers: {
+    ...(value === undefined ? {} : { 'X-Cetus-Apk-Rate-Client': value }),
+    'X-Forwarded-For': `198.51.100.${index + 1}`,
+  } });
+  for (let index = 0; index < 30; index++) assert.equal((await request(invalid[index % invalid.length], index)).status, 404);
+  assert.equal((await request(['192.0.2.1', '192.0.2.2'], 30)).status, 429);
+  assert.equal((await request('192.0.2.1', 31)).status, 404);
 });
 
 test('draft registration controls references, target identity, product independence and CAS', async t => {

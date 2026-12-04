@@ -1,8 +1,9 @@
 import type { KeyValueStore } from "../contracts/storage.ts";
 import { prepareHistory, type AgentEvent, type ModelTurnRequest } from "./loop.ts";
 import { cloneContent, validContent } from "./content.ts";
+import { projectToolOutcome, type ActionStatus } from "./tool-outcome.ts";
 
-export type ActionStatus = "waiting" | "running" | "opened" | "succeeded" | "failed" | "cancelled" | "unknown";
+export type { ActionStatus } from "./tool-outcome.ts";
 export interface AssistantEntry {
   id: string;
   role: "user" | "assistant" | "info" | "error" | "action";
@@ -101,24 +102,8 @@ export function skillTitle(name: string): string { return TITLES[name] ?? name; 
 
 /** Result summaries describe observed effects instead of claiming external saves. */
 export function summarizeSkillResult(name: string, value: unknown): { status: ActionStatus; text: string } {
-  const data = (typeof value === "object" && value !== null ? value : {}) as Record<string, unknown>;
-  if (data.phase === "waiting" || typeof data.state === "string" && data.state.startsWith("waiting_")) return { status: "waiting", text: "等待手机授权或用户操作；当前任务仍有效" };
-  if (data.effect === "unknown") return { status: "unknown", text: "操作结果未确认，请先核验目标状态，不要直接重试" };
-  if (data.ok === false) return { status: data.error === "device/result-unknown" ? "unknown" : "failed", text: data.error === "device/result-unknown" ? "写入结果未确认，请检查目标文件，勿直接重试" : typeof data.error === "string" ? data.error : "操作未完成，请检查权限或目标应用" };
-  if (data.opened === true) return { status: "opened", text: name === "calendar.insert" ? "已打开日历编辑页，请在日历中确认保存" : name === "sms.draft" ? "已打开短信草稿，请在短信应用中确认发送" : "已打开目标页面" };
-  if (data.opened === false) return { status: "failed", text: "无法打开目标应用，请检查是否已安装" };
-  const items = Array.isArray(value) ? value : Array.isArray(data.items) ? data.items : Array.isArray(data.entries) ? data.entries : Array.isArray(data.events) ? data.events : Array.isArray(data.roots) ? data.roots : undefined;
-  if (items) {
-    const lines = items.slice(0, 10).map((item) => {
-      if (typeof item !== "object" || item === null) return String(item);
-      const row = item as Record<string, unknown>;
-      return String(row.displayName ?? row.name ?? row.title ?? row.path ?? "项目");
-    });
-    return { status: "succeeded", text: `找到 ${items.length} 项` + (lines.length ? "\n" + lines.join("\n") : "") };
-  }
-  if (typeof data.written === "number") return { status: "succeeded", text: `已写入 ${data.written} 字节` };
-  if (typeof data.data === "string") return { status: "succeeded", text: "已读取文件片段" + (data.eof ? "，已到文件末尾" : "，可继续读取") };
-  return { status: "succeeded", text: "操作完成" };
+  const { status, text } = projectToolOutcome(name, value);
+  return { status, text };
 }
 
 export function applyAssistantEvent(entries: AssistantEntry[], event: AgentEvent, turnId: string): AssistantEntry[] {
@@ -130,8 +115,10 @@ export function applyAssistantEvent(entries: AssistantEntry[], event: AgentEvent
   const base: AssistantEntry = previous ?? { id: id ?? turnId + ":" + String(entries.length), role: "action", name: event.name, text: skillTitle(event.name) };
   let next: AssistantEntry;
   if (event.kind === "tool-result") {
-    const summary = record.value === undefined ? { status: event.ok ? "succeeded" as const : "failed" as const, text: event.detail } : summarizeSkillResult(event.name, record.value);
-    next = { ...base, status: event.ok ? summary.status : /结果未确认|result-unknown/.test(summary.text) ? "unknown" : "failed", detail: summary.text };
+    const summary = event.status !== undefined ? { status: event.status, text: event.detail }
+      : record.value !== undefined ? summarizeSkillResult(event.name, record.value)
+      : { status: event.ok ? "succeeded" as const : /结果未确认|result-unknown/.test(event.detail) ? "unknown" as const : "failed" as const, text: event.detail };
+    next = { ...base, status: summary.status, detail: summary.text };
   } else if (event.kind === "tool-rejected") {
     const reason = event.reason === "user-rejected" ? "已拒绝本次操作" : event.reason === "tool-budget-exceeded" || event.reason === "budget-exhausted" ? "已达到本次操作上限" : event.reason === "unknown-tool" ? "当前版本不支持该操作" : event.reason === "invalid-json" ? "操作参数无效，未执行" : event.reason;
     next = { ...base, status: event.reason === "user-rejected" || event.reason.includes("budget") ? "cancelled" : "failed", detail: reason };

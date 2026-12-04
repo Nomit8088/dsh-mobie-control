@@ -500,7 +500,7 @@ function bridgeFixture({ attachments, platformCaps = ["attachment"], authorize =
   bridge.platformPlane = { admission: { recheckConnection: () => admitted } };
   const connection = {
     bindingId: "b1", deviceId: "d1", authEpoch: 1, close: () => undefined,
-    platformMode: true, platformPrincipal: { accountId: "account1" },
+    platformPrincipal: { accountId: "account1" },
     platformAuthorization: { mode: "exclusive" }, negotiatedCapabilities: platformCaps,
     capturePublicationGuard: () => authorize,
   };

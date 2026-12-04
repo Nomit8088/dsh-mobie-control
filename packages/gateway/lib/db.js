@@ -136,19 +136,6 @@ export class GatewayDb {
         const res = this.db.prepare("DELETE FROM audit WHERE at < ?").run(Date.now() - olderThanMs);
         return Number(res.changes ?? 0);
     }
-    /** Append an activation, closing the previously live release first. */
-    recordUpdateRelease(input) {
-        const now = Date.now();
-        this.markLatestUpdateReleaseDeactivated(now);
-        const res = this.db.prepare(`
-      INSERT INTO update_releases (
-        version_code, version_name, artifact, sha256, size_bytes,
-        manifest_sha256, manifest_text, file_url, expires_at, activated_at, deactivated_at, actor
-      )
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
-    `).run(input.versionCode, input.versionName, input.artifact, input.sha256, input.sizeBytes, input.manifestSha256, input.manifestText, input.fileUrl, input.expiresAt, now, input.actor ?? "admin");
-        return Number(res.lastInsertRowid ?? 0);
-    }
     listUpdateReleases(limit = 20) {
         if (this.readOnly && !hasTable(this.db, 'update_releases'))
             return [];
@@ -160,13 +147,6 @@ export class GatewayDb {
         activated_at AS activatedAt, deactivated_at AS deactivatedAt, actor
       FROM update_releases ORDER BY activated_at DESC, id DESC LIMIT ?
     `).all(capped);
-    }
-    markLatestUpdateReleaseDeactivated(at = Date.now()) {
-        const row = this.db.prepare("SELECT id FROM update_releases WHERE deactivated_at IS NULL ORDER BY activated_at DESC, id DESC LIMIT 1").get();
-        if (!row)
-            return false;
-        this.db.prepare("UPDATE update_releases SET deactivated_at = ? WHERE id = ?").run(at, row.id);
-        return true;
     }
     close() {
         this.db.close();

@@ -186,7 +186,7 @@ function fixture(t, options = {}) {
     const frames = [];
     const socket = { readyState: 1, on() { return this; }, close() {},
       send(data, done) { frames.push(JSON.parse(data)); done?.(); } };
-    const connection = new MobileConnection(transport, socket, '127.0.0.1', () => now, 'tailnet', true);
+    const connection = new MobileConnection(transport, socket, '127.0.0.1', () => now);
     transport.connections.add(connection);
     const principal = { schemaVersion: 1, hostId, accountId: account(name), deviceId: `d_${String(n).repeat(32)}`,
       registrationId: id('reg_', n), leaseId: id('lease_', n), loginSessionId: id('ls_', n), bindingId: `b_${String(n).repeat(32)}`,

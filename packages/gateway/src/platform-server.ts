@@ -199,7 +199,7 @@ export async function startPlatform(options: PlatformStoreOptions & { signingKey
           return;
         }
         if (await handleConsoleBrandAsset(req, res, path)) return;
-        if (releases && validDistributionPath(path) && await releases.handlePublic(req, res, path)) return;
+        if (releases && validDistributionPath(path) && releases.handlePublic(req, res, path, 'platform')) return;
         if (path.includes('//') || !/^\/(?:[A-Za-z0-9_/-]*[A-Za-z0-9_-])?$/.test(path)) throw new PlatformHttpError('request/invalid');
         if (apkUpload || stageAppApk) {
           requirePlatform(releases && expectedUploadKey && req.method === 'POST', 'resource/not-found');
@@ -257,7 +257,7 @@ export async function startPlatform(options: PlatformStoreOptions & { signingKey
         limitResponseStream(res, timeouts.downloadMs);
         const path = req.url ?? '';
         void (async () => {
-          if (validDistributionPath(path) && await catalog.handlePublic(req, res, path)) return;
+          if (validDistributionPath(path) && catalog.handlePublic(req, res, path, 'distribution')) return;
           jsonResponse(res, 404, { error: 'not-published' });
         })().catch(error => {
           if (res.destroyed) return;

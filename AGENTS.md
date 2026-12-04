@@ -51,8 +51,8 @@ pnpm install --frozen-lockfile
 
 按影响选择验证，不机械执行全部环境操作：
 
-- protocol 改动：先 `pnpm --filter @dsh-mobile/protocol build`，再构建受影响消费者；运行 `pnpm test:protocol` 和三个产品测试/类型检查，按需补旧新版本兼容验证。
-- 根 `pnpm typecheck` 不覆盖 App，App 必须单独检查。模块 build 会先构建 protocol。
+- protocol 或其他跨模块改动优先运行 `pnpm verify`，依序编译共享协议、Bridge、Gateway、Bot Runtime，检查工作区和 App 类型，并执行各模块、工具、文档及发布元数据检查。它使用已配置的 Node 和 Chromium 环境，Android APK 与真机验证走 App 的独立入口。
+- 单独运行根 `pnpm typecheck` 时另用 `pnpm typecheck:app` 覆盖 App。模块 build 会先构建 protocol。
 - `build:app` 调用 Windows Android 脚本，生成 Release APK，需要 JDK/SDK 与签名配置。仅验证 TS/JS 时使用 App 类型/测试与 `pnpm --filter @dsh-mobile/mobile export:android`；JS 导出不等于 APK 或设备验证。原生改动另做相应 JVM/Gradle 与设备检查。
 - 当前仓库跟踪 protocol / bridge / Gateway 的 `lib`。更改这些源码后重建并审阅相应产物；不手改 lib 代替源码。App 的 Android 工程由 prebuild 生成，版本或原生配置修改走生成流程。
 - 发布工具改动运行 `pnpm test:release`；文档检查器改动运行 `pnpm test:docs`。行为修复优先选择能复现问题的回归测试，纯文档修改执行链接和格式检查。

@@ -288,6 +288,7 @@ export function LocalAssistantScreen() {
       const completeTurn = () => {
         if (mounted.current && !controller.signal.aborted) setCompletedTurnId(turnId);
       };
+      const bootstrapOwnsHistory = assistant.subscribeResume !== undefined;
       const offline = /刚才|上面|上一条|改成|改为/.test(message) ? null : assistant.matchOffline(message);
       if (offline !== null) {
         const id = turnId + ":offline";
@@ -315,9 +316,12 @@ export function LocalAssistantScreen() {
           ...current,
           entries: current.entries.map(entry => (entry.id === id ? { ...entry, status: "running" } : entry)),
         }));
-        const result = await assistant.runSkill(offline.skillId, offline.args, controller.signal);
+        if (bootstrapOwnsHistory) await conversationSave.current;
+        const result = await assistant.runSkill(offline.skillId, offline.args, controller.signal,
+          bootstrapOwnsHistory ? { entryId: id, input: message, summary: offline.summary, history: priorHistory } : undefined);
         const summary = summarizeSkillResult(offline.skillId, result);
-        updateConversation(current => ({
+        if (bootstrapOwnsHistory) await refreshConversation();
+        else updateConversation(current => ({
           entries: current.entries.map(entry =>
             entry.id === id ? { ...entry, status: summary.status, detail: summary.text } : entry,
           ),
@@ -339,7 +343,6 @@ export function LocalAssistantScreen() {
         return;
       }
       await conversationSave.current;
-      const bootstrapOwnsHistory = assistant.subscribeResume !== undefined;
       let toolFailed = false;
       const result = await assistant.runCloud(
         message,

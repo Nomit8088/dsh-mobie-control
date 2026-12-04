@@ -7,7 +7,7 @@ export declare class RateLimiter {
     private readonly max;
     private readonly windowMs;
     constructor(max: number, windowMs: number);
-    allow(key: string, now?: number): boolean;
+    allow(key: string, now?: number, admit?: () => boolean): boolean;
     sweep(now?: number): void;
 }
 export declare function clientIp(req: {

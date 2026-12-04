@@ -1,5 +1,6 @@
 import { closeSync, createReadStream, fstatSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { isIP, SocketAddress } from 'node:net';
 import { clientIp, RateLimiter } from './rate-limit.ts';
 import { isArtifactName, MANIFEST_SEGMENT } from './updates.ts';
 import { APK_PREFIX } from './platform-release-contract.ts';
@@ -24,6 +25,31 @@ function parseRange(value: string, size: number): ByteRange | null | undefined {
 }
 
 const RATE_WINDOW_MS = 60_000;
+const APK_RATE_CLIENT_HEADER = 'x-cetus-apk-rate-client';
+
+export type ReleaseDownloadListener = 'platform' | 'distribution';
+type RateLimitScope = 'client' | 'aggregate';
+type RateLimitAudit = { listener: ReleaseDownloadListener; scope: RateLimitScope; peer: string };
+
+function downloadBudgets() {
+  return {
+    client: new RateLimiter(30, RATE_WINDOW_MS),
+    aggregate: new RateLimiter(600, RATE_WINDOW_MS),
+    lastAudit: { client: -Infinity, aggregate: -Infinity },
+  };
+}
+
+function downloadClient(req: IncomingMessage, listener: ReleaseDownloadListener, peer: string): string {
+  if (listener !== 'platform' || peer !== '127.0.0.1') return peer;
+  // The local reverse proxy overwrites this header for APK downloads. Use it only as a quota key.
+  const values = req.headersDistinct[APK_RATE_CLIENT_HEADER];
+  const value = values?.length === 1 ? values[0] : undefined;
+  if (!value || value.includes('%')) return peer;
+  const version = isIP(value);
+  if (version === 4) return value;
+  if (version === 6) return new SocketAddress({ address: value, family: 'ipv6' }).address;
+  return peer;
+}
 
 function sendJson(req: IncomingMessage, res: ServerResponse, status: number, error: string, headers: Record<string, string> = {}): true {
   const bytes = Buffer.from(JSON.stringify({ error }));
@@ -35,30 +61,36 @@ function sendJson(req: IncomingMessage, res: ServerResponse, status: number, err
 type PublicFile = StoredBlob & { fd: number };
 
 export class ReleaseDownloads {
-  private readonly limiter = new RateLimiter(30, RATE_WINDOW_MS);
+  private readonly budgets = { platform: downloadBudgets(), distribution: downloadBudgets() };
   private readonly resolveFile: (segment: string) => PublicFile | undefined;
-  private readonly auditLimited: (peer: string) => void;
+  private readonly auditLimited: (event: RateLimitAudit) => void;
   private lastSweep = 0;
-  private lastRateAudit = -Infinity;
 
-  constructor(resolveFile: (segment: string) => PublicFile | undefined, auditLimited: (peer: string) => void) {
+  constructor(resolveFile: (segment: string) => PublicFile | undefined, auditLimited: (event: RateLimitAudit) => void) {
     this.resolveFile = resolveFile;
     this.auditLimited = auditLimited;
   }
 
-  handle(req: IncomingMessage, res: ServerResponse, pathname: string): boolean {
+  handle(req: IncomingMessage, res: ServerResponse, pathname: string, listener: ReleaseDownloadListener): boolean {
     if (!pathname.startsWith('/v1/updates/') || (req.method !== 'GET' && req.method !== 'HEAD')) return false;
     if (!pathname.startsWith(APK_PREFIX)) return sendJson(req, res, 404, 'not-published');
     const now = Date.now();
     if (now - this.lastSweep >= RATE_WINDOW_MS) {
-      this.limiter.sweep(now);
+      for (const budget of Object.values(this.budgets)) budget.client.sweep(now);
       this.lastSweep = now;
     }
     const peer = clientIp(req);
-    if (!this.limiter.allow(peer, now)) {
-      if (now - this.lastRateAudit >= RATE_WINDOW_MS) {
-        this.lastRateAudit = now;
-        try { this.auditLimited(peer); }
+    const budget = this.budgets[listener];
+    let aggregateLimited = false;
+    const allowed = budget.client.allow(downloadClient(req, listener, peer), now, () => {
+      aggregateLimited = !budget.aggregate.allow('all', now);
+      return !aggregateLimited;
+    });
+    if (!allowed) {
+      const scope = aggregateLimited ? 'aggregate' : 'client';
+      if (now - budget.lastAudit[scope] >= RATE_WINDOW_MS) {
+        budget.lastAudit[scope] = now;
+        try { this.auditLimited({ listener, scope, peer }); }
         catch { /* The limiter must remain active if the audit store is unavailable. */ }
       }
       return sendJson(req, res, 429, 'rate-limited', { 'Retry-After': String(RATE_WINDOW_MS / 1000) });

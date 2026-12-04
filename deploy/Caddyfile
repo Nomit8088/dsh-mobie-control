@@ -1,10 +1,23 @@
+(platform_proxy_headers) {
+	header_up -Forwarded
+	header_up -X-Forwarded-For
+	header_up -X-Forwarded-Host
+	header_up -X-Forwarded-Proto
+}
+
 {$CETUS_PLATFORM_ORIGIN} {
 	@upgrade header Upgrade *
 	respond @upgrade 404
+	@apk_download {
+		method GET HEAD
+		path /v1/updates/apk/*
+	}
+	reverse_proxy @apk_download 127.0.0.1:{$CETUS_PLATFORM_PORT:8444} {
+		import platform_proxy_headers
+		header_up X-Cetus-Apk-Rate-Client {http.request.remote.host}
+	}
 	reverse_proxy 127.0.0.1:{$CETUS_PLATFORM_PORT:8444} {
-		header_up -Forwarded
-		header_up -X-Forwarded-For
-		header_up -X-Forwarded-Host
-		header_up -X-Forwarded-Proto
+		import platform_proxy_headers
+		header_up -X-Cetus-Apk-Rate-Client
 	}
 }

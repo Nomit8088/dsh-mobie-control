@@ -170,7 +170,7 @@ export async function startPlatform(options) {
                 }
                 if (await handleConsoleBrandAsset(req, res, path))
                     return;
-                if (releases && validDistributionPath(path) && await releases.handlePublic(req, res, path))
+                if (releases && validDistributionPath(path) && releases.handlePublic(req, res, path, 'platform'))
                     return;
                 if (path.includes('//') || !/^\/(?:[A-Za-z0-9_/-]*[A-Za-z0-9_-])?$/.test(path))
                     throw new PlatformHttpError('request/invalid');
@@ -239,7 +239,7 @@ export async function startPlatform(options) {
                 limitResponseStream(res, timeouts.downloadMs);
                 const path = req.url ?? '';
                 void (async () => {
-                    if (validDistributionPath(path) && await catalog.handlePublic(req, res, path))
+                    if (validDistributionPath(path) && catalog.handlePublic(req, res, path, 'distribution'))
                         return;
                     jsonResponse(res, 404, { error: 'not-published' });
                 })().catch(error => {

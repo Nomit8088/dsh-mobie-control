@@ -43,7 +43,6 @@ import {
   loadPublicReadOnlyMcpTools,
   resolveBotSearchOptions,
   type BotSearchCapabilityOptions,
-  type LoadedPublicMcpTools,
 } from "../capabilities/search.ts";
 import {
   botModelSupportsImages,
@@ -367,7 +366,7 @@ export class MastraEngine implements BotEngine {
     readonly assertAccess: () => void;
   }>();
   readonly #approvalWaiters = new Map<string, PendingApprovalWaiter>();
-  readonly #mcpClients: LoadedPublicMcpTools[] = [];
+  readonly #mcpCleanups = new Set<() => Promise<void>>();
   #started = false;
   #stopped = false;
 
@@ -679,9 +678,7 @@ export class MastraEngine implements BotEngine {
       await this.#browserManager.closeAll().catch(() => {});
     }
 
-    for (const mcp of this.#mcpClients.splice(0)) {
-      await mcp.disconnect().catch(() => {});
-    }
+    await Promise.all([...this.#mcpCleanups].map(cleanup => cleanup()));
 
     await this.#mastra.shutdown({ drainTimeout: 3_000 }).catch(() => {});
     this.#historyDb?.close();
@@ -710,12 +707,10 @@ export class MastraEngine implements BotEngine {
     const personal = Boolean(bot.personalOwnerAccountId);
     const searchId = personal ? getPersonalBotTemplate(this.#config)?.botId : bot.botId;
     const searchCfg = resolveBotSearchOptions(searchId, this.#options.searchByBot, this.#options.defaultSearch);
-    const mcpCleanups: Array<() => Promise<void>> = [];
     const extraTools: BotToolMap = personal ? {} : { ...this.#options.extraToolsProvider?.(scope) };
-
     const mcpServers = personal ? undefined : searchCfg?.publicMcpServers ?? bot.publicMcpServers;
-    if (scope.capabilityPacks.includes("search") && mcpServers && mcpServers.length > 0) {
-      const loaded = await loadPublicReadOnlyMcpTools(mcpServers, {
+    const loadingMcp = scope.capabilityPacks.includes("search") && mcpServers?.length
+      ? loadPublicReadOnlyMcpTools(mcpServers, {
         scope,
         ledger: this.#ledger,
         maxResultBytes: searchCfg?.maxResultBytes,
@@ -723,72 +718,79 @@ export class MastraEngine implements BotEngine {
         maxDailySearches: searchCfg?.maxDailySearches,
         signal,
         now: this.#now,
-      });
-      Object.assign(extraTools, loaded.tools);
-      this.#mcpClients.push(loaded);
-      mcpCleanups.push(async () => {
-        await loaded.disconnect().catch(() => {});
-      });
-    }
+      })
+      : undefined;
 
-    const effectiveBrowserProvider: BotBrowserToolsProvider | undefined =
-      this.#options.browserToolsProvider ??
-      (this.#browserManager && this.#browserManager.config.enabled
-        ? (actorScope, ctx) => this.#browserManager!.createToolsForTurn(actorScope, ctx)
-        : undefined);
+    let disconnecting: Promise<void> | undefined;
+    const cleanup = (): Promise<void> => disconnecting ??= Promise.resolve(loadingMcp)
+      .then(loaded => loaded?.disconnect())
+      .catch(() => {})
+      .finally(() => { this.#mcpCleanups.delete(cleanup); });
+    // Track discovery too, so shutdown can wait for a client that is still connecting.
+    if (loadingMcp) this.#mcpCleanups.add(cleanup);
 
-    const assembled = assembleBotTools({
-      scope,
-      ledger: this.#ledger,
-      scheduleOps: personal ? undefined : this.makeScheduleOps(),
-      search: personal && searchCfg ? { ...searchCfg, now: this.#now } : searchCfg,
-      browserToolsProvider: personal ? undefined : effectiveBrowserProvider,
-      extraTools,
-      signal,
-    });
-
-    if (searchGitHubConnections && assertAccess && scope.capabilityPacks.includes("search")) {
-      assembled.bot_github_connection_search = createGitHubConnectionSearchTool({
-        scope, ledger: this.#ledger, search: searchGitHubConnections, options: searchCfg, signal, now: this.#now,
-      });
-    }
-
-    if (google && assertAccess && scope.capabilityPacks.includes("search")) {
-      assembled.bot_google_workspace = createGoogleConnectionTool({
-        scope, ledger: this.#ledger, google, options: searchCfg, signal, now: this.#now,
-      });
-    }
-
-    // Wrap tool execution with synchronous access re-check before invoking tool body
-    const fencedTools: BotToolMap = {};
-    for (const [key, tool] of Object.entries(assembled)) {
-      if (!assertAccess || !tool.execute) {
-        fencedTools[key] = tool;
-        continue;
+    try {
+      if (loadingMcp) {
+        Object.assign(extraTools, (await loadingMcp).tools);
+        signal.throwIfAborted();
       }
-      const origExecute = tool.execute.bind(tool);
-      const publicWeb = key === "bot_web_search" || key === "bot_read_public_url";
-      const wrapped = Object.create(Object.getPrototypeOf(tool)) as typeof tool;
-      Object.assign(wrapped, tool, {
-        execute: async (inputData: unknown, ctx: unknown) => {
-          assertAccess(publicWeb);
-          const result = await origExecute(inputData as any, ctx as any);
-          if (publicWeb) {
-            signal.throwIfAborted();
-            assertAccess(true);
-          }
-          return result;
-        },
-      });
-      fencedTools[key] = wrapped;
-    }
+      const effectiveBrowserProvider: BotBrowserToolsProvider | undefined =
+        this.#options.browserToolsProvider ??
+        (this.#browserManager && this.#browserManager.config.enabled
+          ? (actorScope, ctx) => this.#browserManager!.createToolsForTurn(actorScope, ctx)
+          : undefined);
 
-    return {
-      tools: fencedTools,
-      cleanup: async () => {
-        for (const fn of mcpCleanups) await fn();
-      },
-    };
+      const assembled = assembleBotTools({
+        scope,
+        ledger: this.#ledger,
+        scheduleOps: personal ? undefined : this.makeScheduleOps(),
+        search: personal && searchCfg ? { ...searchCfg, now: this.#now } : searchCfg,
+        browserToolsProvider: personal ? undefined : effectiveBrowserProvider,
+        extraTools,
+        signal,
+      });
+
+      if (searchGitHubConnections && assertAccess && scope.capabilityPacks.includes("search")) {
+        assembled.bot_github_connection_search = createGitHubConnectionSearchTool({
+          scope, ledger: this.#ledger, search: searchGitHubConnections, options: searchCfg, signal, now: this.#now,
+        });
+      }
+
+      if (google && assertAccess && scope.capabilityPacks.includes("search")) {
+        assembled.bot_google_workspace = createGoogleConnectionTool({
+          scope, ledger: this.#ledger, google, options: searchCfg, signal, now: this.#now,
+        });
+      }
+
+      // Wrap tool execution with synchronous access re-check before invoking tool body.
+      const fencedTools: BotToolMap = {};
+      for (const [key, tool] of Object.entries(assembled)) {
+        if (!assertAccess || !tool.execute) {
+          fencedTools[key] = tool;
+          continue;
+        }
+        const origExecute = tool.execute.bind(tool);
+        const publicWeb = key === "bot_web_search" || key === "bot_read_public_url";
+        const wrapped = Object.create(Object.getPrototypeOf(tool)) as typeof tool;
+        Object.assign(wrapped, tool, {
+          execute: async (inputData: unknown, ctx: unknown) => {
+            assertAccess(publicWeb);
+            const result = await origExecute(inputData as any, ctx as any);
+            if (publicWeb) {
+              signal.throwIfAborted();
+              assertAccess(true);
+            }
+            return result;
+          },
+        });
+        fencedTools[key] = wrapped;
+      }
+
+      return { tools: fencedTools, cleanup };
+    } catch (error) {
+      await cleanup();
+      throw error;
+    }
   }
 
   /**

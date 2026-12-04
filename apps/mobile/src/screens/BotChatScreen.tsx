@@ -251,9 +251,7 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
     botStore,
     pluginClipboard,
     platformAccount,
-    platformComputers,
-    platformRecent,
-    platformBusiness,
+    workbenchAvailability,
     settingsStore,
   } = useAppStore(state => state.deps);
   const snapshot = useSyncExternalStore(botStore?.subscribe ?? noSubscription, botStore?.getSnapshot ?? noSnapshot);
@@ -267,12 +265,7 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
     settingsStore,
     session ? { platformOrigin: session.platformOrigin, accountId: session.accountId } : null,
   );
-  const hasWorkbench = Boolean(
-    (platformComputers?.getSnapshot().rows?.length ?? 0) > 0 ||
-      (platformRecent?.getSnapshot().hosts.length ?? 0) > 0 ||
-      platformBusiness?.getSnapshot().active !== null ||
-      platformAccount?.getScope() !== null,
-  );
+  const hasWorkbench = useSyncExternalStore(workbenchAvailability?.subscribe ?? noSubscription, workbenchAvailability?.getSnapshot ?? (() => false));
   const currentBotKey = botPrefKey(nodeId, botId);
   const shownInWorkbench = prefs.workbenchKeys.includes(currentBotKey);
 

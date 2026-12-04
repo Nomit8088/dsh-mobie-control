@@ -12,7 +12,7 @@ import {
 } from './platform-release-contract.ts';
 import { configureApkSignature, type ApkSignatureConfig, type ApkSignatureVerifier } from './platform-apk-signature.ts';
 import { ReleaseFiles, sha256, type StoredBlob } from './platform-release-files.ts';
-import { ReleaseDownloads } from './platform-release-public.ts';
+import { ReleaseDownloads, type ReleaseDownloadListener } from './platform-release-public.ts';
 
 export { PlatformReleaseError } from './platform-release-contract.ts';
 export type { PlatformRelease, ReleaseArtifact, ReleaseDraftInput, ReleaseFeed, ReleaseOperation, ReleaseOperationInput, ReleaseProduct } from './platform-release-contract.ts';
@@ -144,8 +144,8 @@ export class PlatformReleaseCatalog {
       this.files.pinUpdateKey(fingerprint, () => this.verifyLegacyUpdateTrust());
       const retained = this.store.db.prepare("SELECT DISTINCT sha256 FROM platform_release_artifacts WHERE kind IN ('apk','manifest')").all();
       this.files.pruneStaging(new Set(retained.map(row => String(row.sha256))));
-      this.downloads = new ReleaseDownloads(segment => this.resolvePublicFile(segment), peer => {
-        this.store.transaction(now => this.store.audit(now, 'release/public-rate-limited', AUDIT_ACTOR, 'app', JSON.stringify({ peer })));
+      this.downloads = new ReleaseDownloads(segment => this.resolvePublicFile(segment), event => {
+        this.store.transaction(now => this.store.audit(now, 'release/public-rate-limited', AUDIT_ACTOR, 'app', JSON.stringify(event)));
       });
     } catch (error) { this.files.close(); throw error; }
   }
@@ -452,7 +452,9 @@ export class PlatformReleaseCatalog {
     } catch { throw new PlatformReleaseError('release/unknown', 503); }
   }
 
-  handlePublic(req: IncomingMessage, res: ServerResponse, pathname: string): boolean { return this.downloads.handle(req, res, pathname); }
+  handlePublic(req: IncomingMessage, res: ServerResponse, pathname: string, listener: ReleaseDownloadListener = 'distribution'): boolean {
+    return this.downloads.handle(req, res, pathname, listener);
+  }
 
   private write<T>(actor: string, authorize: ReleaseAuthorize, mutate: (now: number) => T): T {
     this.ensureOpen();

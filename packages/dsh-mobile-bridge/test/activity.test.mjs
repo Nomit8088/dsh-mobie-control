@@ -151,7 +151,7 @@ test('bridge dispatch advertises only available operations and rechecks revoked 
   let admitted = { admit: true };
   bridge.platformPlane = { admission: { recheckConnection: () => admitted } };
   const connection = {
-    platformMode: true, platformPrincipal: { accountId: 'acc_1' }, platformAuthorization: { mode: 'exclusive' },
+    platformPrincipal: { accountId: 'acc_1' }, platformAuthorization: { mode: 'exclusive' },
     bindingId: 'b1', deviceId: 'd1', authEpoch: 1, capturePublicationGuard: () => () => {}, close() {},
   };
   const rpc = (method, args) => bridge.handleRequest(connection, { t: 'req', id: 'r1', method, args });

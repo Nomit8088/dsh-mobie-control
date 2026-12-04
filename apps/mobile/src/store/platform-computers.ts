@@ -54,6 +54,21 @@ export function allowsCachedHost(instance: PlatformInstance, accountId: string):
     && (instance.mode !== "exclusive" || instance.exclusiveOwnerAccountId === accountId);
 }
 
+// A discoverable computer may still need the platform to verify this phone at dial time.
+export function instanceAvailability(instance: PlatformInstance, accountId: string) {
+  if (instance.status !== "enabled") return { connect: false, reason: "实例已停用或撤销，请联系管理员" };
+  if (instance.approval !== "approved") return { connect: false, reason: "实例尚未获批，请联系管理员" };
+  if (instance.pendingModeOperationId !== null) return { connect: false, reason: "模式变更正在同步，请稍后刷新" };
+  if (instance.mode === null) return { connect: false, reason: "实例模式尚未启用，请联系管理员" };
+  if (instance.mode === "exclusive" && instance.exclusiveOwnerAccountId !== accountId) {
+    return { connect: false, reason: "独享实例属于其他账号，请联系管理员" };
+  }
+  if (instance.desiredRevision > instance.appliedRevision) {
+    return { connect: true, reason: "策略版本尚未同步，可尝试连接以核对此手机授权" };
+  }
+  return { connect: true, reason: "连接时由平台核验手机授权" };
+}
+
 export function hostAccessDenied(failure: PlatformFailureDiagnostics): boolean {
   return failure.stage !== "syncTime" && (failure.code === "permission/denied" || failure.code === "auth/binding-revoked"
     || failure.code === "device/not-approved");

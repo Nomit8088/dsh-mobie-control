@@ -23,7 +23,7 @@ function fixture({ revoked = false, exclusive = false, resolveAgent } = {}) {
   let authorizeCurrent = !revoked;
   bridge.platformPlane = { admission: { recheckConnection: () => ({ admit: authorizeCurrent, code: 'auth/binding-revoked' }) } };
   const connection = {
-    platformMode: true, platformPrincipal: { accountId: 'owner' }, platformAuthorization: { mode: 'exclusive' },
+    platformPrincipal: { accountId: 'owner' }, platformAuthorization: { mode: 'exclusive' },
     bindingId: 'b1', deviceId: 'd1', authEpoch: 1, close: () => undefined,
     negotiatedCapabilities: ['control/catalog', 'session/settings/get', 'session/settings/update', 'workspace/list', 'workspace/create', 'workspace/rename', 'workspace/remove', 'command/list', 'command/execute', 'skill/list'],
     capturePublicationGuard: () => () => { if (!authorizeCurrent) throw new BridgeError('auth/binding-revoked'); },
@@ -78,6 +78,15 @@ test('managed commands recheck authorization after awaiting the host agent and b
   const { rpc, calls } = fixture({ exclusive: true, resolveAgent: (revoke) => revoke() });
   const response = await rpc('command/execute', { sessionId: 's1', name: 'compact', requestId: 'request1' });
   assert.equal(response.error.code, 'auth/binding-revoked');
+  assert.deepEqual(calls, []);
+});
+
+test('a managed request cannot reach the host when the platform authority is unavailable', async () => {
+  const { bridge, calls, rpc } = fixture();
+  bridge.platformPlane = undefined;
+  const response = await rpc('workspace/create', { path: '/projects/mobile' });
+  assert.equal(response.ok, false);
+  assert.equal(response.error.code, 'auth/role-forbidden');
   assert.deepEqual(calls, []);
 });
 

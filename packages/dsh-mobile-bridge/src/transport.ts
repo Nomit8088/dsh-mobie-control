@@ -37,7 +37,6 @@ import {
   type OutboundFrame,
   type ReqFrame,
   type ResFrame,
-  type Ed25519Identity,
   isTailnetHost,
   type AccountContextV2,
   type Principal,
@@ -47,7 +46,6 @@ import {
   parsePlatformCanonicalWire,
   platformCanonicalJson,
 } from "@dsh-mobile/protocol";
-import type { BridgeStore } from "./store.ts";
 import type { TlsMaterial } from "./types.ts";
 import type { PlatformHandshakeSession } from "./platform-handshake.ts";
 import type { PlatformAdmissionGate, PlatformConnectionAuthorization } from "./platform-admission.ts";
@@ -65,16 +63,7 @@ export interface PlatformTransportOptions {
 }
 
 export interface TransportDeps {
-  store: BridgeStore;
-  hostIdentity: Ed25519Identity;
-  hostId: string;
-  hostName: string;
-  platform: string;
-  dshVersion: string;
-  bridgeVersion: string;
   tls: TlsMaterial;
-  caps: readonly string[];
-  hostBootId: string;
   bindHost: string;
   port: number;
   /** Bridge→mobile frame ceiling (`limits.maxFrameBytes`). Defaults to {@link DEFAULT_LIMITS}. */
@@ -194,8 +183,6 @@ export class MobileConnection {
   bindingId: string | undefined;
   deviceId: string | undefined;
   authEpoch: number | undefined;
-  /** Always true for mobile/v3 platform business connections. */
-  readonly platformMode = true as const;
   /** The verified platform principal once the business handshake is accepted. */
   platformPrincipal: Principal | undefined;
   platformContext: AccountContextV2 | undefined;
@@ -213,7 +200,6 @@ export class MobileConnection {
 
   readonly transport: MobileTransport;
   private readonly socket: TransportSocketLike;
-  private readonly now: () => number;
 
   constructor(
     transport: MobileTransport,
@@ -224,7 +210,6 @@ export class MobileConnection {
   ) {
     this.transport = transport;
     this.socket = socket;
-    this.now = now;
     this.transportKind = transportKind;
     this.id = "conn_" + Math.random().toString(36).slice(2, 10);
     this.remoteIp = remoteIp;
@@ -529,22 +514,6 @@ export class MobileTransport {
     this.log = log;
     this.now = now;
   }
-
-  get storeData() { return this.deps.store.current; }
-  get hostIdentity(): Ed25519Identity { return this.deps.hostIdentity; }
-  get hostId(): string { return this.deps.hostId; }
-  get hostName(): string { return this.deps.hostName; }
-  get hostBootId(): string { return this.deps.hostBootId; }
-  get hostDescriptor() {
-    return {
-      hostId: this.deps.hostId,
-      name: this.deps.hostName,
-      platform: this.deps.platform,
-      dshVersion: this.deps.dshVersion,
-      bridgeVersion: this.deps.bridgeVersion,
-    };
-  }
-  get caps(): readonly string[] { return this.deps.caps; }
 
   /** Effective bridge→mobile frame ceiling (config override or protocol default). */
   get maxFrameBytes(): number {

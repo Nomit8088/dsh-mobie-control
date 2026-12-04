@@ -1,6 +1,7 @@
 /** Bounded, cancellable tool loop shared by the on-device assistant's models. */
 import { type DeviceSkill, validateSkillArgs, type SkillContext, type SkillRisk } from "./skills.ts";
 import { cloneContent, contentParts, isImagePart, validContent, type AgentContent, type ImagePart } from "./content.ts";
+import { isControlOperationInFlight, projectToolOutcome, type ActionStatus } from "./tool-outcome.ts";
 
 export interface ToolCallRequest {
   id: string;
@@ -43,7 +44,7 @@ type EventIdentity = { callId?: string };
 export type AgentEvent = EventIdentity & (
   | { kind: "tool-confirmation"; name: string; argsSummary: string }
   | { kind: "tool-call"; name: string; argsSummary: string }
-  | { kind: "tool-result"; name: string; ok: boolean; detail: string; value?: unknown }
+  | { kind: "tool-result"; name: string; ok: boolean; detail: string; status?: ActionStatus; value?: unknown }
   | { kind: "tool-rejected"; name: string; reason: string }
   | { kind: "done"; text: string; toolCalls: number }
 );
@@ -212,11 +213,12 @@ async function executeOneCall(call: ToolCallRequest, options: AgentOptions, sign
     // A fresh node-only observation also supersedes earlier screenshots.
     // Accepted/dispatched actions can change the window before the next model
     // request even when their final result has not yet arrived.
-    if (invalidatesObservation && (record.effect === "executed" || record.effect === "unknown" || ["accepted", "ready", "dispatched"].includes(String(record.phase)) || record.ok === true)) invalidateObservation();
-    const ok = record.ok !== false;
+    if (invalidatesObservation && (record.effect === "executed" || record.effect === "unknown" || isControlOperationInFlight(record) || record.ok === true)) invalidateObservation();
+    const outcome = projectToolOutcome(skill.id, value);
+    const ok = outcome.status === "succeeded" || outcome.status === "opened";
     options.onEvent?.({ kind: "tool-result", callId: call.id, name: skill.id, ok,
-      detail: ok ? record.opened === true ? "已打开系统编辑页，保存或发送需由用户完成" : "done" : String(record.error ?? "操作未完成"), value });
-    return toolContent(value);
+      status: outcome.status, detail: outcome.text, value });
+    return toolContent(value, "payload" in outcome ? outcome.payload : undefined);
   } catch (error) {
     if (invalidatesObservation && invoked) invalidateObservation();
     // An outer cancellation may win after the executor has begun a write. Its
@@ -233,10 +235,8 @@ async function executeOneCall(call: ToolCallRequest, options: AgentOptions, sign
   }
 }
 
-function toolContent(value: unknown): AgentContent {
-  const record = typeof value === "object" && value !== null ? value as Record<string, unknown> : {};
-  const payload = typeof record.result === "object" && record.result !== null ? record.result as Record<string, unknown> : record;
-  const raw = payload.image;
+function toolContent(value: unknown, payload: unknown): AgentContent {
+  const raw = typeof payload === "object" && payload !== null ? (payload as Record<string, unknown>).image : undefined;
   if (typeof raw !== "object" || raw === null) return toolText(value);
   const image = raw as ImagePart;
   const reference = { type: "image" as const, artifactId: image.artifactId, mediaType: image.mediaType, width: image.width, height: image.height };

@@ -25,8 +25,8 @@ import type { PlatformControl } from './platform-control.ts';
 import type { PushAppIdentity } from './platform-push.ts';
 import type { PushProvider, PushProviderMessage, PushProviderResult } from './platform-push-provider.ts';
 import type { PlatformStore } from './platform-store.ts';
-import type { PlatformWebhook } from './platform-webhook.ts';
-import { buildBotWebhookRequest, evaluateWebhookResponse } from './platform-webhook-format.ts';
+import { MAX_WEBHOOK_ATTEMPTS, type PlatformWebhook } from './platform-webhook.ts';
+import { buildBotWebhookRequest } from './platform-webhook-format.ts';
 
 const MAX_PREFERENCES = 16_384;
 const MAX_EVENTS = 8_192;
@@ -38,10 +38,7 @@ const MAINTENANCE_MS = 15_000;
 const PROVIDER_TIMEOUT_MS = 10_000;
 const CLAIM_MS = 15_000;
 const MAX_FCM_ATTEMPTS = 5;
-const MAX_WEBHOOK_ATTEMPTS = 4;
 const MAX_BATCH = 24;
-const CIRCUIT_BREAKER_THRESHOLD = 5;
-const CIRCUIT_BACKOFF_MS = [5 * 60_000, 15 * 60_000, 60 * 60_000] as const;
 
 type ChannelRow = {
   registration_id: string;
@@ -116,7 +113,6 @@ type WebhookRow = {
   when_offline_only: number;
   cooldown_seconds: number;
   enabled_at: number;
-  consecutive_failures: number;
   circuit_open_until: number | null;
   last_delivered_at: number | null;
 };
@@ -166,11 +162,6 @@ function webhookMatchesBotEvent(hook: WebhookRow, kind: BotPushKind): boolean {
   if (hostIds.length > 0) return false;
   const kinds = parseJsonStringArray<PushKind>(hook.kinds);
   return kinds.includes(botKindToWebhookPushKind(kind));
-}
-
-function circuitBackoffMs(consecutiveFailures: number): number {
-  const idx = Math.min(Math.max(0, consecutiveFailures - CIRCUIT_BREAKER_THRESHOLD), CIRCUIT_BACKOFF_MS.length - 1);
-  return CIRCUIT_BACKOFF_MS[idx]!;
 }
 
 function tryAuthorized<T>(read: () => T): T | null {
@@ -828,6 +819,7 @@ export class PlatformBotPush {
         this.invalidateWebhookDelivery(row.delivery_id);
         return null;
       }
+      if (!this.webhooks.reserveDelivery('bot', claim, live.hook.webhook_id, now)) return null;
       this.run('UPDATE platform_bot_webhook_deliveries SET dispatched_at=coalesce(dispatched_at,?) WHERE delivery_id=?', now, row.delivery_id);
       const botDisplayName = this.bots.botDisplayName(row.node_id, row.bot_id);
       const request = buildBotWebhookRequest(live.hook.channel, live.hook.url, live.hook.secret, {
@@ -840,53 +832,6 @@ export class PlatformBotPush {
         deliveryId: row.delivery_id,
       }, now);
       return { channel: live.hook.channel, request };
-    });
-  }
-
-  private finishWebhook(claim: Claim, evaluation: ReturnType<typeof evaluateWebhookResponse>): void {
-    this.store.transaction(now => {
-      const row = this.get<BotWebhookDeliveryRow>('SELECT * FROM platform_bot_webhook_deliveries WHERE delivery_id=?', claim.deliveryId);
-      if (row?.state !== 'sending' || row.attempt_id !== claim.attemptId) return;
-      if (evaluation.outcome === 'accepted') {
-        this.run(
-          `UPDATE platform_bot_webhook_deliveries SET state='accepted',accepted_at=?,error_code=NULL,claim_until=NULL,attempt_id=NULL WHERE delivery_id=?`,
-          now, row.delivery_id,
-        );
-        this.run(
-          `UPDATE platform_push_webhooks SET consecutive_failures=0,circuit_open_until=NULL,last_error_code=NULL,last_delivered_at=? WHERE webhook_id=?`,
-          now, row.webhook_id,
-        );
-        return;
-      }
-      if (evaluation.outcome === 'retry' && claim.attempts < MAX_WEBHOOK_ATTEMPTS) {
-        const providerDelay = Number.isSafeInteger(evaluation.retryAfterMs) ? Math.max(0, evaluation.retryAfterMs!) : 0;
-        const wait = Math.max(providerDelay, 2_000 * 2 ** (claim.attempts - 1));
-        const expiresAt = this.get<{ expires_at: number }>(
-          'SELECT expires_at FROM platform_bot_push_events WHERE node_id=? AND event_id=?', row.node_id, row.event_id,
-        )?.expires_at ?? 0;
-        if (wait < expiresAt - now) {
-          this.run(
-            `UPDATE platform_bot_webhook_deliveries SET state='queued',error_code=?,claim_until=NULL,attempt_id=NULL,next_at=? WHERE delivery_id=?`,
-            evaluation.errorCode, now + wait, row.delivery_id,
-          );
-          return;
-        }
-      }
-      this.run(
-        `UPDATE platform_bot_webhook_deliveries SET state='failed',error_code=?,claim_until=NULL,attempt_id=NULL WHERE delivery_id=?`,
-        evaluation.errorCode, row.delivery_id,
-      );
-      const hook = this.get<{ consecutive_failures: number }>(
-        'SELECT consecutive_failures FROM platform_push_webhooks WHERE webhook_id=?', row.webhook_id,
-      );
-      if (hook) {
-        const failures = hook.consecutive_failures + 1;
-        const circuitUntil = failures >= CIRCUIT_BREAKER_THRESHOLD ? now + circuitBackoffMs(failures) : null;
-        this.run(
-          `UPDATE platform_push_webhooks SET consecutive_failures=?,circuit_open_until=?,last_failed_at=?,last_error_code=? WHERE webhook_id=?`,
-          failures, circuitUntil, now, circuitUntil ? 'circuit_open' : evaluation.errorCode, row.webhook_id,
-        );
-      }
     });
   }
 
@@ -908,16 +853,7 @@ export class PlatformBotPush {
     const claim = this.claimWebhook();
     if (!claim) return false;
     const prepared = this.prepareWebhookDispatch(claim);
-    if (!prepared) return true;
-    const signal = AbortSignal.any([this.stopping.signal, AbortSignal.timeout(PROVIDER_TIMEOUT_MS)]);
-    let evaluation: ReturnType<typeof evaluateWebhookResponse>;
-    try {
-      const httpResult = await this.webhooks.transport.send(prepared.request, signal);
-      evaluation = evaluateWebhookResponse(prepared.channel, httpResult);
-    } catch {
-      evaluation = { outcome: 'retry', errorCode: 'network_error', httpStatus: null };
-    }
-    if (!this.stopping.signal.aborted) this.finishWebhook(claim, evaluation);
+    if (prepared) await this.webhooks.deliverClaim('bot', claim, prepared, this.stopping.signal);
     return true;
   }
 

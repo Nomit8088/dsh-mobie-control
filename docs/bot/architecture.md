@@ -328,7 +328,7 @@ export interface BotEngine {
 
 ## 6. 传输信任链与 `/bot/v1` 线协议规范（ADR-1 + P0-6）
 
-所有共享契约定义于 `packages/mobile-protocol/src/bot.ts`（并从 `src/index.ts` 导出），严格沿用现有 canonical JSON 签名与“未知 / 未完成 / 取消 / 失败 / 成功分别表达”的协议纪律。
+[Bot 协议入口](../../packages/mobile-protocol/src/bot.ts)汇总[身份与签名](../../packages/mobile-protocol/src/bot-contracts.ts)、[WebSocket 帧](../../packages/mobile-protocol/src/bot-frames.ts)、[节点控制](../../packages/mobile-protocol/src/bot-node.ts)、[App 目录](../../packages/mobile-protocol/src/bot-directory.ts)、[个人 Bot](../../packages/mobile-protocol/src/bot-personal.ts)和[推送](../../packages/mobile-protocol/src/bot-push.ts)。包根继续提供这些公开契约，签名沿用 canonical JSON，各状态继续分别表达。
 
 ### 6.1 接入域与传输信任链（ADR-1）
 
@@ -459,7 +459,7 @@ M0 5 项门禁原型已在 `packages/bot-runtime`（Node `v24.22.3` + pnpm `11.7
 M1 6 项核心交付已在 `packages/mobile-protocol` 与 `packages/bot-runtime` 落地并通过全仓门禁（Node `v24.22.3` + pnpm `11.7.0`：`mobile-protocol` 144 pass、`bot-runtime` 25 pass 含保留的 M0 回归与 `*/ee` 守卫、`bridge` 601 pass / 5 skipped、`gateway` 168 pass / 2 skipped、`app` 1082 pass / 1 skipped，全仓 typecheck 与 `pnpm docs:check` 零错误；额外完成本机 Ollama `ollama/qwen3:8b` OpenAI-compatible 实时流式冒烟通过）。同时沉淀以下实测实现事实，供 M2–M4 沿用：
 
 1. **Mastra `1.86.0` 工具审批恢复必须重传 `requestContext`**：实测与源码确认，`agent.approveToolCall` / `agent.declineToolCall` 执行恢复时使用的是**本次调用传入的新 `requestContext`**，不会自动沿用挂起前的上下文；`MastraEngine` 在每次审批恢复时显式重建并注入当前用户的 `scope`、`tools` 与 `model`。
-2. **`@mastra/mcp@2.11.0` 必须设置 `registerProcessHooks: false`**：`MCPClient` 默认向进程注册全局退出/信号监听（且调用 `disconnect()` 后不自动移除），多租户常驻服务与单测场景必须显式关闭，由 `MastraEngine.stop()` 统一断开连接。
+2. **`@mastra/mcp@2.11.0` 必须设置 `registerProcessHooks: false`**：`MCPClient` 默认向进程注册全局退出/信号监听（且调用 `disconnect()` 后不自动移除），多租户常驻服务与单测场景必须显式关闭。工具发现失败或回合结束时释放客户端，`MastraEngine.stop()` 等待尚在发现或断开的客户端完成清理。
 3. **流式审批 waiter 须先于 `yield confirm_request` 注册**：`sendTurnStream` 为异步生成器，在 `yield` 处暂停；若调用方在消费 `confirm_request` 当步同步调用 `respondConfirmation`，晚于 `yield` 注册的 waiter 会错过唤醒。`MastraEngine` 已在 `yield` 之前创建并登记审批 promise。
 4. **SQLite 事务内过期校验先提交再抛错**：`ledger.ts` 的 `consumeConfirmation` 在检测到 `now >= expiresAt` 时须在事务内更新 `status = 'expired'` 并提交，退出事务后再抛 `BotError("confirm/expired")`，避免抛错触发 `ROLLBACK` 导致过期记录仍残留为 `pending`。
 5. **本地 Ollama OpenAI-compatible 流式端点默认不回传 `usage`**：本机 `ollama/qwen3:8b` 实时冒烟（26.8s，200 条 delta，终态 `completed`）验证了自定义 OpenAI-compatible 端点接线，但流式 `finish` 块未包含 token 用量；若生产使用同类本地/自建端点并对 token 预算强计量，应显式启用 `stream_options.include_usage` 或配置本地字符估算兜底。

@@ -75,10 +75,7 @@ async function negotiate(t, capabilities) {
   };
   const ready = Promise.withResolvers();
   const transport = new MobileTransport({
-    store: { current: { devices: {}, bindings: {} } },
-    hostIdentity: { publicKey: host.raw, privateKey: Buffer.from(host.pair.privateKey.export({ format: 'der', type: 'pkcs8' })) },
-    hostId: HOST_ID, hostName: 'test', platform: 'win32', dshVersion: 'test', bridgeVersion: 'test', tls: {},
-    caps: [], hostBootId: 'boot', bindHost: '127.0.0.1', port: 0,
+    tls: {}, bindHost: '127.0.0.1', port: 0,
     platformRequired: true, isPlatformAvailable: () => true,
     platformTransport: { origin: ORIGIN, createSession, admission, capabilities },
   }, { onPlatformReady: ready.resolve, onRequest() {}, onClose() {} }, () => {});

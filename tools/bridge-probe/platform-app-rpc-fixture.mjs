@@ -24,8 +24,7 @@ export function attachPlatformApp(t, { plane, binding, lease, signText, sessionI
   bridge.store = { current: { devices: {}, bindings: {} } };
   bridge.platformPlane = plane;
   bridge.sessions = new SessionService(controller);
-  const transport = new MobileTransport({ maxFrameBytes: 1048576, hostId: binding.hostId,
-    hostName: bridge.hostName, hostBootId: bridge.hostBootId, store: bridge.store, caps: [],
+  const transport = new MobileTransport({ maxFrameBytes: 1048576,
     platformTransport: { admission: plane.admission, origin: binding.platformOrigin,
       createSession: () => plane.createHandshakeSession(), capabilities: context => bridge.platformCapabilities(context.mode === 'shared') },
   }, {

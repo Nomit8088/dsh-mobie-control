@@ -143,35 +143,6 @@ export class GatewayDb {
     return Number(res.changes ?? 0);
   }
 
-  /** Append an activation, closing the previously live release first. */
-  recordUpdateRelease(input: {
-    versionCode: number;
-    versionName: string;
-    artifact: string;
-    sha256: string;
-    sizeBytes: number;
-    manifestSha256: string;
-    manifestText: string;
-    fileUrl: string;
-    expiresAt: number;
-    actor?: string | null;
-  }): number {
-    const now = Date.now();
-    this.markLatestUpdateReleaseDeactivated(now);
-    const res = this.db.prepare(`
-      INSERT INTO update_releases (
-        version_code, version_name, artifact, sha256, size_bytes,
-        manifest_sha256, manifest_text, file_url, expires_at, activated_at, deactivated_at, actor
-      )
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
-    `).run(
-      input.versionCode, input.versionName, input.artifact, input.sha256, input.sizeBytes,
-      input.manifestSha256, input.manifestText, input.fileUrl, input.expiresAt, now,
-      input.actor ?? "admin",
-    );
-    return Number(res.lastInsertRowid ?? 0);
-  }
-
   listUpdateReleases(limit = 20): UpdateReleaseRecord[] {
     if (this.readOnly && !hasTable(this.db, 'update_releases')) return [];
     const capped = Math.min(Math.max(Math.trunc(limit), 1), 200);
@@ -182,15 +153,6 @@ export class GatewayDb {
         activated_at AS activatedAt, deactivated_at AS deactivatedAt, actor
       FROM update_releases ORDER BY activated_at DESC, id DESC LIMIT ?
     `).all(capped) as unknown as UpdateReleaseRecord[];
-  }
-
-  markLatestUpdateReleaseDeactivated(at = Date.now()): boolean {
-    const row = this.db.prepare(
-      "SELECT id FROM update_releases WHERE deactivated_at IS NULL ORDER BY activated_at DESC, id DESC LIMIT 1"
-    ).get() as { id: number } | undefined;
-    if (!row) return false;
-    this.db.prepare("UPDATE update_releases SET deactivated_at = ? WHERE id = ?").run(at, row.id);
-    return true;
   }
 
   close(): void {

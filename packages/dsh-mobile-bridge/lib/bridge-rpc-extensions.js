@@ -20,9 +20,8 @@ export async function dispatchExtensionRpc(ctx, connection, frame) {
         case "schedule/pause":
         case "schedule/resume":
         case "schedule/run": {
-            const read = method === "schedule/catalog" || method === "schedule/get" || method === "schedule/history";
             const cap = method === "schedule/catalog" || method === "schedule/get" ? "schedule/read" : method;
-            const guard = ctx.interactionGuard(connection, cap, !read);
+            const guard = ctx.interactionGuard(connection, cap);
             const operations = {
                 "schedule/catalog": () => ctx.schedules.catalog(args),
                 "schedule/get": () => ctx.schedules.get(args),
@@ -45,7 +44,7 @@ export async function dispatchExtensionRpc(ctx, connection, frame) {
                 : method === "plugin/interactions/invoke"
                     ? parsePluginInteractionsInvokeArgs(args)
                     : parsePluginInteractionsCancelArgs(args);
-            const guard = ctx.interactionGuard(connection, CAP_PLUGIN_INTERACTIONS, true);
+            const guard = ctx.interactionGuard(connection, CAP_PLUGIN_INTERACTIONS);
             const session = ctx.pluginSessionGuard(connection, parsed.sessionId, guard, method === "plugin/interactions/list");
             await session();
             guard();

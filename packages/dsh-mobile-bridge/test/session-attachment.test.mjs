@@ -120,7 +120,7 @@ function rpcFixture() {
   bridge.platformPlane = { admission: { recheckConnection: () => admitted } };
   const connection = {
     id: "c1", generation: 1, state: "ready", bindingId: "b1", deviceId: "d1", authEpoch: 1,
-    platformMode: true, platformPrincipal: { accountId: "acc_1" }, platformAuthorization: { mode: "exclusive" },
+    platformPrincipal: { accountId: "acc_1" }, platformAuthorization: { mode: "exclusive" },
     capturePublicationGuard: () => () => { if (!admitted.admit) throw new BridgeError(admitted.code); },
     negotiatedCapabilities: [CAP_SESSION_ATTACHMENT], close() {}, send() { return true; },
   };

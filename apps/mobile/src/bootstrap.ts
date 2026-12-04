@@ -20,7 +20,7 @@ import { utf8 } from "@dsh-mobile/protocol";
 
 import type { KeyValueStore } from "./contracts/storage.ts";
 import type { ApkUpdateBridge, AppBuildInfo } from "./contracts/update.ts";
-import type { AppDependencies } from "./store/deps.ts";
+import type { AppDependencies, OfflineAssistantTurn } from "./store/deps.ts";
 import { mobileConnectSnapshot } from "./diagnostics/mobile-connect.ts";
 import { createAppDiagnostics } from "./native/diagnostics-integration.ts";
 import { DeviceExecutor, type WriteGate } from "./device/executor.ts";
@@ -35,6 +35,8 @@ import { FilePolicyEngine, createFilePolicyStore } from "./device/file-policy.ts
 import { availableSkills, matchSkillOffline, validateSkillArgs } from "./agent/skills.ts";
 import { type AgentEvent, type AgentResult, type ModelTurnRequest } from "./agent/loop.ts";
 import { createConversationStore, applyAssistantEvent, boundHistory, summarizeSkillResult } from "./agent/conversation.ts";
+import { isControlOperationInFlight } from "./agent/tool-outcome.ts";
+import { describeError } from "./store/logic.ts";
 import { createCompatibleModel, createModelSettings, modelCapabilities, supportsModelImages } from "./agent/models.ts";
 import { createDeepSeekAccount } from "./agent/account.ts";
 import { createNativeSkillContext } from "./agent/context.ts";
@@ -56,7 +58,6 @@ import {
 import { getNativeModule } from "../modules/dsh-mobile-native/index.ts";
 import { getNativePlatformPush } from "../modules/dsh-mobile-native/push.ts";
 import { createPlatformAccountClient, type PlatformAccountClient } from "./agent/platform-account.ts";
-import { shouldActivateWorkbenchOverlay } from "./agent/platform-admission-policy.ts";
 import { PlatformOverlay } from "./agent/platform-overlay.ts";
 import { platformSha256 } from "./agent/platform-verify.ts";
 import { createPlatformNotificationRuntime } from "./native/platform-notification-runtime.ts";
@@ -72,6 +73,7 @@ import { BotCache } from "./store/bot-cache.ts";
 import { BotStore } from "./store/bot-store.ts";
 import type { PlatformHostPreferences } from "./store/platform-host-preferences.ts";
 import { createPlatformHostPreferences } from "./store/platform-host-preferences.ts";
+import { createWorkbenchAvailability, type WorkbenchAvailability } from "./store/workbench-availability.ts";
 import { createPlatformNotificationTaps } from "./native/platform-notification-taps.ts";
 import { createPlatformBackgroundService } from "./native/platform-background-service.ts";
 import { createNotificationSettings } from "./native/notification-settings.ts";
@@ -130,6 +132,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
   let platformRecent: PlatformRecentSessions | undefined;
   let platformOutbox: PlatformOfflineOutbox | undefined;
   let platformComputers: PlatformComputers | undefined;
+  let workbenchAvailability: WorkbenchAvailability | undefined;
   let platformBackground: PlatformBackground | undefined;
   let platformPush: PlatformPush | undefined;
   let botCache: BotCache | undefined;
@@ -235,26 +238,11 @@ export async function createAppDependencies(): Promise<AppDependencies> {
         nativeLoginKey = notifications.setLogin(next) ? next : null;
         platformPush?.schedule();
       };
-      const computeOverlayRequired = (): boolean => {
-        const session = platformClient.getAuthorizedSession();
-        if (!session) return false;
-        const dir = computers.getSnapshot();
-        const authorizedHostCount = (dir.rows ?? []).filter(row => allowsCachedHost(row, session.accountId)).length;
-        return shouldActivateWorkbenchOverlay({
-          authorizedHostCount,
-          cachedHostCount: recent.getSnapshot().hosts.length,
-          hasActiveScope: platformClient.getScope() !== null,
-        });
-      };
-      const syncOverlayRequirement = () => {
-        platformOverlay?.setOverlayRequired(computeOverlayRequired());
-      };
       platformClient.subscribeSession(() => {
         computers.syncSession();
         localBotStore.syncSession();
         recent.setSession(platformClient.getAuthorizedSession());
         outbox.setSession(platformClient.getAuthorizedSession());
-        syncOverlayRequirement();
         syncNativeLogin();
         platformBackground?.schedule();
       });
@@ -278,8 +266,9 @@ export async function createAppDependencies(): Promise<AppDependencies> {
         stopDevPreviews: () => { void stopAllNativeDevPreviews(); },
       });
       const business = platformBusiness;
+      const workbench = createWorkbenchAvailability({ account: platformClient, computers, recent, business });
       platformOverlay = new PlatformOverlay(platformClient, tailnet, {
-        overlayRequired: computeOverlayRequired(),
+        overlayRequired: workbench.getSnapshot(),
         onRegistrationChecked: registration => {
           if (!registration) platformPush?.invalidate();
           const previous = computers.getRegistration();
@@ -296,8 +285,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
         },
       });
       const overlay = platformOverlay;
-      recent.subscribe(syncOverlayRequirement);
-      computers.subscribe(syncOverlayRequirement);
+      workbench.subscribe(() => overlay.setOverlayRequired(workbench.getSnapshot()));
       platformBackground = new PlatformBackground({
         admission: () => {
           const session = platformClient.getAuthorizedSession();
@@ -363,6 +351,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
       syncNativeLogin();
       platformRecent = recent;
       platformComputers = computers;
+      workbenchAvailability = workbench;
       platformAccount = platformClient;
     } catch {
       // Invalid origin config: leave the platform account unwired rather than silently falling
@@ -447,6 +436,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
     ...(platformRecent ? { platformRecent } : {}),
     ...(platformOutbox ? { platformOutbox } : {}),
     ...(platformComputers ? { platformComputers } : {}),
+    ...(workbenchAvailability ? { workbenchAvailability } : {}),
     ...(platformBackground ? { platformBackground } : {}),
     ...(platformPush ? { platformPush } : {}),
     ...(botCache ? { botCache } : {}),
@@ -489,7 +479,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
       const conversation = createConversationStore(settingsStore);
       const resumeListeners = new Set<(context: LocalResumeContext) => void>();
       let lastCloud: { input: string; confirm: (skillId: string, summary: string, signal?: AbortSignal) => Promise<boolean>; options: { signal?: AbortSignal; history?: ModelTurnRequest["messages"]; onEvent?: (event: AgentEvent) => void } } | undefined;
-      let lastOffline: { skillId: string; args: Record<string, unknown> } | undefined;
+      let lastOffline: { skillId: string; args: Record<string, unknown>; initial: Promise<void>; turn?: OfflineAssistantTurn } | undefined;
       let persistence: Promise<void> = Promise.resolve();
       let ownerEpoch = 0;
       const persist = (change: (value: Awaited<ReturnType<typeof conversation.load>>) => Awaited<ReturnType<typeof conversation.load>>) => {
@@ -498,22 +488,36 @@ export async function createAppDependencies(): Promise<AppDependencies> {
         return next;
       };
       const notifyResume = (context: LocalResumeContext) => { for (const listener of resumeListeners) { try { listener(context); } catch { /* UI cannot alter ownership. */ } } };
+      const persistOfflineOutcome = (turn: OfflineAssistantTurn, outcome: ReturnType<typeof summarizeSkillResult>, current: () => boolean) => persist((value) => {
+        if (!current() || !value.entries.some((entry) => entry.id === turn.entryId)) return value;
+        return {
+          entries: value.entries.map((entry) => entry.id === turn.entryId ? { ...entry, status: outcome.status, detail: outcome.text } : entry),
+          history: [...turn.history, { role: "user", content: turn.input }, { role: "assistant", content: turn.summary + "\n" + outcome.text }],
+        };
+      });
       const controller = new LocalTaskOwnerController({
         service: controlService, deviceId: deviceIdentity.deviceId, createId: () => ExpoCrypto.randomUUID(),
         onError: (error) => { logger("local continuation failed"); void persist((value) => ({ ...value, entries: [...value.entries, { id: ExpoCrypto.randomUUID(), role: "error", text: error instanceof Error ? error.message : "手机任务续接失败" }] })); },
         onResume: async (context) => {
           const resumeEpoch = ownerEpoch;
-          if (!controller.isCurrent(context.taskId)) return;
-          if (lastOffline && context.reason === "user_resume") {
+          const current = () => ownerEpoch === resumeEpoch && controller.isCurrent(context.taskId, context.generation);
+          if (!current()) return;
+          const offline = lastOffline;
+          await offline?.initial;
+          if (!current()) return;
+          if (offline && context.reason === "user_resume") {
             // A resumed task must not replay an old offline action automatically.
             await persist((value) => ownerEpoch !== resumeEpoch ? value : ({ ...value, entries: [...value.entries, { id: ExpoCrypto.randomUUID(), role: "assistant", text: "任务已恢复。暂停前的操作未重放，请核对当前状态后明确发起下一步。" }] }));
-          } else if (lastOffline) {
-            const skill = skillsById.get(lastOffline.skillId);
+          } else if (offline) {
+            const skill = skillsById.get(offline.skillId);
             if (skill) {
-              const result = await controller.executeSkill(skill, lastOffline.args, skillContext);
+              const result = context.reason === "operation_settled"
+                ? await controller.context(skillContext).control!.operationGet(context.operationId)
+                : await controller.executeSkill(skill, offline.args, skillContext);
+              if (!current()) return;
               const summary = summarizeSkillResult(skill.id, result);
-              await persist((value) => ownerEpoch !== resumeEpoch ? value : ({ ...value, entries: [...value.entries, { id: ExpoCrypto.randomUUID(), role: "action", name: skill.id, text: skill.title, status: summary.status, detail: summary.text }] }));
-              await controller.finishIfIdle();
+              if (offline.turn) await persistOfflineOutcome(offline.turn, summary, current);
+              if (current() && !isControlOperationInFlight(result)) await controller.finishIfIdle();
             }
           } else if (lastCloud) await runCloudOwned(lastCloud.input, lastCloud.confirm, { ...lastCloud.options, signal: undefined }, context.taskId);
           if (resumeEpoch === ownerEpoch) notifyResume(context);
@@ -570,18 +574,32 @@ export async function createAppDependencies(): Promise<AppDependencies> {
           const skill = skillsById.get(mapped.skillId)!;
           return { skillId: skill.id, title: skill.title, summary: skill.summarize(mapped.args), risk: skill.risk, args: mapped.args, policyManaged: true };
         },
-        async runSkill(skillId: string, args: Record<string, unknown>, signal?: AbortSignal) {
+        async runSkill(skillId: string, args: Record<string, unknown>, signal?: AbortSignal, turn?: OfflineAssistantTurn) {
           const skill = skillsById.get(skillId);
           if (skill === undefined) throw new Error("未知技能 " + skillId);
           const validation = validateSkillArgs(skill, args);
           if (!validation.ok) throw new Error(validation.error);
           signal?.throwIfAborted();
-          ownerEpoch++;
-          lastCloud = undefined; lastOffline = { skillId, args };
-          await controller.startGoal({ originInputId: ExpoCrypto.randomUUID(), input: skill.summarize(args) });
-          const result = await controller.executeSkill(skill, args, skillContext, signal);
-          await controller.finishIfIdle();
-          return result;
+          const epoch = ++ownerEpoch;
+          lastCloud = undefined;
+          const run = (async () => {
+            const goal = await controller.startGoal({ originInputId: ExpoCrypto.randomUUID(), input: skill.summarize(args) });
+            const current = () => ownerEpoch === epoch && controller.isCurrent(goal.taskId, goal.generation);
+            try {
+              const result = await controller.executeSkill(skill, args, skillContext, signal);
+              if (turn) await persistOfflineOutcome(turn, summarizeSkillResult(skill.id, result), current);
+              if (current() && !isControlOperationInFlight(result)) await controller.finishIfIdle();
+              return result;
+            } catch (error) {
+              if (turn && current()) {
+                const message = signal?.aborted ? "device/cancelled" : describeError(error);
+                await persistOfflineOutcome(turn, summarizeSkillResult(skill.id, { ok: false, error: message }), current);
+              }
+              throw error;
+            }
+          })();
+          lastOffline = { skillId, args, initial: run.then(() => {}, () => {}), ...(turn ? { turn } : {}) };
+          return run;
         },
         async getModelSettings() {
           return { ...(await models.get()), signedIn: await account.hasSession() };

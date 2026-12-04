@@ -87,7 +87,7 @@ function rpcFixture(override) {
   let admitted = { admit: true };
   bridge.platformPlane = { admission: { recheckConnection: () => admitted } };
   const connection = {
-    platformMode: true, platformPrincipal: { accountId: "acc_1" }, platformAuthorization: { mode: "exclusive" },
+    platformPrincipal: { accountId: "acc_1" }, platformAuthorization: { mode: "exclusive" },
     bindingId: "b1", deviceId: "d1", authEpoch: 1, capturePublicationGuard: () => () => {}, close() {},
   };
   return { bridge, calls, host, deny: (code = "auth/role-forbidden") => { admitted = { admit: false, code }; }, rpc: (method, args) => bridge.handleRequest(connection, { t: "req", id: "r1", method, args }) };

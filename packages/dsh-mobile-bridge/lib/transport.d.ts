@@ -1,8 +1,7 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Duplex } from "node:stream";
 import type { WebSocket } from "ws";
-import { BridgeError, type ClientResFrame, type DeviceToolProgressFrame, type DeviceToolResultFrame, type DeviceControlEventFrame, type OutboundFrame, type ReqFrame, type ResFrame, type Ed25519Identity, type AccountContextV2, type Principal } from "@dsh-mobile/protocol";
-import type { BridgeStore } from "./store.ts";
+import { BridgeError, type ClientResFrame, type DeviceToolProgressFrame, type DeviceToolResultFrame, type DeviceControlEventFrame, type OutboundFrame, type ReqFrame, type ResFrame, type AccountContextV2, type Principal } from "@dsh-mobile/protocol";
 import type { TlsMaterial } from "./types.ts";
 import type { PlatformHandshakeSession } from "./platform-handshake.ts";
 import type { PlatformAdmissionGate, PlatformConnectionAuthorization } from "./platform-admission.ts";
@@ -18,16 +17,7 @@ export interface PlatformTransportOptions {
     capabilities?: (context: AccountContextV2) => readonly string[];
 }
 export interface TransportDeps {
-    store: BridgeStore;
-    hostIdentity: Ed25519Identity;
-    hostId: string;
-    hostName: string;
-    platform: string;
-    dshVersion: string;
-    bridgeVersion: string;
     tls: TlsMaterial;
-    caps: readonly string[];
-    hostBootId: string;
     bindHost: string;
     port: number;
     /** Bridge→mobile frame ceiling (`limits.maxFrameBytes`). Defaults to {@link DEFAULT_LIMITS}. */
@@ -97,8 +87,6 @@ export declare class MobileConnection {
     bindingId: string | undefined;
     deviceId: string | undefined;
     authEpoch: number | undefined;
-    /** Always true for mobile/v3 platform business connections. */
-    readonly platformMode: true;
     /** The verified platform principal once the business handshake is accepted. */
     platformPrincipal: Principal | undefined;
     platformContext: AccountContextV2 | undefined;
@@ -115,7 +103,6 @@ export declare class MobileConnection {
     get signal(): AbortSignal;
     readonly transport: MobileTransport;
     private readonly socket;
-    private readonly now;
     constructor(transport: MobileTransport, socket: TransportSocketLike, remoteIp: string, now: () => number, transportKind?: "tailnet");
     private handleMessage;
     private sendPlatformFrame;
@@ -146,19 +133,6 @@ export declare class MobileTransport {
     private readonly now;
     readonly log: (level: string, message: string) => void;
     constructor(deps: TransportDeps, callbacks: TransportCallbacks, log: (level: string, message: string) => void, now?: () => number);
-    get storeData(): import("./store.ts").StoreData;
-    get hostIdentity(): Ed25519Identity;
-    get hostId(): string;
-    get hostName(): string;
-    get hostBootId(): string;
-    get hostDescriptor(): {
-        hostId: string;
-        name: string;
-        platform: string;
-        dshVersion: string;
-        bridgeVersion: string;
-    };
-    get caps(): readonly string[];
     /** Effective bridge→mobile frame ceiling (config override or protocol default). */
     get maxFrameBytes(): number;
     nextGeneration(): number;

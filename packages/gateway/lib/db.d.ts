@@ -14,20 +14,6 @@ export declare class GatewayDb {
         limit?: number;
     }): AuditRecord[];
     pruneAudit(olderThanMs: number): number;
-    /** Append an activation, closing the previously live release first. */
-    recordUpdateRelease(input: {
-        versionCode: number;
-        versionName: string;
-        artifact: string;
-        sha256: string;
-        sizeBytes: number;
-        manifestSha256: string;
-        manifestText: string;
-        fileUrl: string;
-        expiresAt: number;
-        actor?: string | null;
-    }): number;
     listUpdateReleases(limit?: number): UpdateReleaseRecord[];
-    markLatestUpdateReleaseDeactivated(at?: number): boolean;
     close(): void;
 }

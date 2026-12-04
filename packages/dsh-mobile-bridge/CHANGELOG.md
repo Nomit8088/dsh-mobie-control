@@ -4,6 +4,7 @@
 
 ## Unreleased
 
+- 清理 `/mobile/v3` 请求派发中遗留的独立模式分支和固定角色判断。平台主体、连接授权、能力和发布前复核继续由当前托管路径执行。同步配置页和本机 JSON 诊断说明。
 - 修复在 DSH `0.2.1-rc.2`（Cordis 4.0.5）上 `dsh web` 启动失败的问题：Cordis 4.0.x 的服务实现记录直接暴露 `fiber`，4.1.x 暴露 `ctx.fiber`，`mobile-platform-provider` 现同时接受两种形态，仍要求归属为本插件挂载的 JSONL 子 fiber，失配继续 fail-closed。旧宿主 `list()` 不返回 `location` 时按后端 `locate()` 补齐绝对产物路径，使历史目录 catalog 可在同一根上核对；无法解析的行保持未匹配并阻断。
 - 平台信任改用 root 签名的统一 keyset（`trust-state` schema 2）：首次接触为配置的 `platformId` 固定 root，之后按 root 签名应用新文档，不再要求本地旧文档未过期，离线超过文档有效期后联网自动恢复；只有 root 签名改写既有 kid 或 root 链分叉才停止授权，外部签名、旧版本与损坏响应只拒绝并重试。租约验证遵循 leaf 钥窗口与显式撤销，遇到未知 kid 时限流重拉文档。旧 schema 1 信任文件自动丢弃并重新引导，保留可信时间高水位，无需重新配对。需要配套 Gateway schema 15。[平台协议](../../docs/shared/platform.md#签名信任与密钥轮换)
 - 新增可选宿主机本地开发服务预览能力 `dev-preview/v1`（`dev-preview/ports`、`dev-preview/open`、`dev-preview/renew`、`dev-preview/close`），仅限独占模式连接公布：在现有 Tailnet SPKI-pinned HTTPS/WSS 端点下通过 `/mobile/v3/dev-preview/<previewId>/*` 与 `X-Cetus-Preview-Token` 常量时间鉴权受控代理宿主机 loopback（`127.0.0.1`/`::1`）HTTP 与 WebSocket HMR 流量；实施不可绕过的硬端口禁止列表（`< 1024`、Bridge TLS/admin、DSH `webServer`、Gateway 及数据库/基础设施端口）、显式允许端口范围、请求/响应体积与并发/超时预算、跨端口/外域重定向拦截，以及连接代次复核与断连/撤销即时销毁。[开发预览协议](../../docs/shared/protocol.md#520-宿主机本地开发服务预览可选-dev-previewv1)

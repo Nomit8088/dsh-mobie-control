@@ -127,35 +127,25 @@ function fixture() {
 
   const admission = new PlatformAdmissionGate({ authority, hostId: HOST_ID, time: trustedTime, halted: () => false, verified: () => true, resolveBinding });
 
-  const hostIdentity = {
-    publicKey: host.raw,
-    privateKey: Buffer.from(host.pair.privateKey.export({ format: "der", type: "pkcs8" })),
-  };
-
   const createSession = () => new PlatformHandshakeSession({
     hostId: HOST_ID, hostSigner, trust, authority, resolveBinding,
     time: trustedTime, verify: verifyEd25519, origin: ORIGIN, now: () => now,
   });
 
-  const ready = [];
   const platformReady = [];
   const transport = new MobileTransport({
-    store: { current: { devices: {}, bindings: {} } },
-    hostIdentity, hostId: HOST_ID, hostName: "test", platform: "win32",
-    dshVersion: "test", bridgeVersion: "test", tls: {}, caps: ["account/context/v2", "platform/lease/v1", "session/access/v1"],
-    hostBootId: "boot", bindHost: "127.0.0.1", port: 0,
+    tls: {}, bindHost: "127.0.0.1", port: 0,
     platformRequired: true,
     isPlatformAvailable: () => true,
     platformTransport: { origin: ORIGIN, createSession, admission },
   }, {
-    onReady(connection) { ready.push(connection); },
     onRequest() {},
     onClose() {},
     onPlatformReady(connection, principal, context) { platformReady.push({ connection, principal, context }); },
   }, () => now);
 
   return { dir, platform, host, device, accountId, leaseEnvelope, policy, trust, authority, binding,
-    leasePayload, resolveBinding, transport, ready, platformReady };
+    leasePayload, resolveBinding, transport, platformReady };
 }
 
 /** Build the App business-handshake consumer bound to the fixture. */
@@ -199,9 +189,10 @@ test("real /mobile/v3 WS business handshake via the App consumer yields a ready 
   const f = fixture();
   t.after(() => f.transport.stop());
   const socket = new Socket();
-  const connection = f.transport.registerConnection(socket, "test", true);
+  const connection = f.transport.registerConnection(socket, "test");
   assert.ok(connection);
-  assert.equal(connection.platformMode, true);
+  assert.equal(connection.platformPrincipal, undefined);
+  assert.equal(connection.platformAuthorization, undefined);
   assert.equal(connection.state, "awaiting-hello");
 
   const client = appClient(f);
@@ -223,7 +214,6 @@ test("real /mobile/v3 WS business handshake via the App consumer yields a ready 
   // handler's microtask continue before observing the callback.
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(f.platformReady.length, 1);
-  assert.equal(f.ready.length, 0, "platform connections use onPlatformReady, not the legacy onReady");
 });
 
 test("a failed handshake on a second socket does NOT evict a legal ready connection", { timeout: 5000 }, async (t) => {
@@ -231,14 +221,14 @@ test("a failed handshake on a second socket does NOT evict a legal ready connect
   t.after(() => f.transport.stop());
   // Establish the legal connection A.
   const socketA = new Socket();
-  const connA = f.transport.registerConnection(socketA, "test", true);
+  const connA = f.transport.registerConnection(socketA, "test");
   const respA = await fullHandshake(f, socketA, connA, appClient(f));
   assert.equal(respA.kind, "accepted");
   assert.equal(connA.state, "ready");
 
   // Socket B: offer OK, then a forged app-proof (wrong device key).
   const socketB = new Socket();
-  const connB = f.transport.registerConnection(socketB, "test", true);
+  const connB = f.transport.registerConnection(socketB, "test");
   const badClient = appClient(f, { signKey: keypair() });
   const offer = badClient.offer();
   receive(connB, offer);
@@ -270,17 +260,13 @@ test("production default (no verified provider) leaves the v3 handshake unavaila
   });
   const admission = new PlatformAdmissionGate({ authority: f.authority, hostId: HOST_ID, time: () => ({ now: Date.now(), lastTrustedNow: 0, trusted: true }), halted: () => false, verified: () => true });
   const transport = new MobileTransport({
-    store: { current: { devices: {}, bindings: {} } },
-    hostIdentity: { publicKey: f.host.raw, privateKey: Buffer.from(f.host.pair.privateKey.export({ format: "der", type: "pkcs8" })) },
-    hostId: HOST_ID, hostName: "test", platform: "win32", dshVersion: "test", bridgeVersion: "test", tls: {},
-    caps: ["account/context/v2", "platform/lease/v1", "session/access/v1"], hostBootId: "boot",
-    bindHost: "127.0.0.1", port: 0,
+    tls: {}, bindHost: "127.0.0.1", port: 0,
     platformRequired: true, isPlatformAvailable: () => false,
     platformTransport: { origin: ORIGIN, createSession, admission },
-  }, { onReady() {}, onRequest() {}, onClose() {} }, () => Date.now());
+  }, { onRequest() {}, onClose() {} });
   t.after(() => transport.stop());
   const socket = new Socket();
-  const connection = transport.registerConnection(socket, "test", true);
+  const connection = transport.registerConnection(socket, "test");
   receive(connection, appClient(f).offer());
   const rejected = await socket.next("platform/rejected");
   assert.equal(rejected.code, "auth/invalid");

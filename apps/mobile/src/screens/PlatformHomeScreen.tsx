@@ -52,8 +52,9 @@ interface HomeStateProps {
 }
 
 export function PlatformHomeScreen(props: HomeStateProps) {
-  const { platformAccount, platformBusiness, platformOverlay, platformRecent, platformComputers, botStore, settingsStore } = useAppStore(state => state.deps);
+  const { platformAccount, platformBusiness, platformOverlay, platformRecent, platformComputers, workbenchAvailability, botStore, settingsStore } = useAppStore(state => state.deps);
   const session = platformAccount?.getAuthorizedSession();
+  const hasWorkbench = useSyncExternalStore(workbenchAvailability?.subscribe ?? noSubscription, workbenchAvailability?.getSnapshot ?? (() => false));
   const colors = useCodexColors();
   if (!platformAccount || !session) return <View style={{ flex: 1, backgroundColor: colors.bg, justifyContent: "center", padding: metrics.space.xl }}>
     <Hint>平台账号不可用</Hint>
@@ -61,7 +62,7 @@ export function PlatformHomeScreen(props: HomeStateProps) {
   return <Home key={session.loginSessionId} {...props} client={platformAccount} accountId={session.accountId}
     platformOrigin={session.platformOrigin} settingsStore={settingsStore}
     loginSessionId={session.loginSessionId} business={platformBusiness} overlay={platformOverlay} recent={platformRecent}
-    directory={platformComputers} botStore={botStore} />;
+    directory={platformComputers} botStore={botStore} hasWorkbench={hasWorkbench} />;
 }
 
 type RecentSnapshot = ReturnType<PlatformRecentSessions["getSnapshot"]>;
@@ -88,7 +89,7 @@ function retryable(failure: ConnectFailure) {
 }
 
 function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onConnectionStatus, onOpenCachedSession,
-  client, accountId, platformOrigin, settingsStore, loginSessionId, business, overlay, recent, directory, botStore, onNewSession }: HomeStateProps & {
+  client, accountId, platformOrigin, settingsStore, loginSessionId, business, overlay, recent, directory, botStore, hasWorkbench, onNewSession }: HomeStateProps & {
   client: PlatformAccountClient;
   accountId: string;
   platformOrigin: string;
@@ -99,6 +100,7 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
   recent: PlatformRecentSessions | undefined;
   directory: PlatformComputers | undefined;
   botStore: BotStore | undefined;
+  hasWorkbench: boolean;
 }) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
@@ -451,12 +453,6 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
     void directory?.refresh();
   }, [botStore, directory]);
 
-  const hasWorkbench = Boolean(
-    (instances.rows && instances.rows.length > 0) ||
-    hosts.length > 0 ||
-    active !== null ||
-    client.getScope() !== null,
-  );
   const personal = botState?.personal;
   const canCreateBot = Boolean(
     botStore &&
@@ -777,7 +773,7 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
         }} /> : <Hint style={{ paddingHorizontal: metrics.space.xl, paddingVertical: metrics.space.sm }}>
         当前连接未提供 NAS 读取能力
       </Hint>)}
-      {hasWorkbench && <SheetRow title="电脑管理" icon={<ComputerIcon />} onPress={() => { setDrawer(false); navigate({ name: "computers" }); }} />}
+      {(hasWorkbench || (instances.rows?.length ?? 0) > 0) && <SheetRow title="电脑管理" icon={<ComputerIcon />} onPress={() => { setDrawer(false); navigate({ name: "computers" }); }} />}
       <SheetRow title="设置" icon={<GearIcon />} onPress={() => { setDrawer(false); navigate({ name: "settings" }); }} />
     </Drawer>
     <ToastHost bottomOffset={insets.bottom + 24} />

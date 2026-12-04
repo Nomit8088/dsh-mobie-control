@@ -10,7 +10,7 @@
 | Bot Runtime | 独立个人代理运行时（V1 代码基线，规划为第四产品 `bot/vX.Y.Z`）：`/bot/v1` 双向 Ed25519 准入、`ledger.sqlite` 真源、Mastra 引擎、只读隔离浏览器与沙箱 FS；M4.5 支持由节点模板派生的账号私有个人 Bot 与账号共享用量池 | [Bot Runtime](../../packages/bot-runtime/src/index.ts) · [Bot 架构](../bot/architecture.md) |
 | App | 平台登录、两层手机接入、双形态首页（顶部 Bots + 按权显隐工作台）、`/mobile/v3` 与 `/bot/v1` 会话、隔离缓存、交付物、本地助手和 Android 权限 | [App](../../apps/mobile/App.tsx) · [依赖组装](../../apps/mobile/src/bootstrap.ts) |
 | Gateway | 公网账户、审核、DSH + Bot 双轨策略、overlay、零正文推送与管理台，另有 APK 签名校验、发布及分发 | [平台](../../packages/gateway/src/platform-server.ts) · [分发](../../packages/gateway/src/server.ts) |
-| 内部共享协议 | 握手、JSON 帧、类型、签名、能力及更新清单（含 `bot.ts`） | [导出](../../packages/mobile-protocol/src/index.ts) |
+| 内部共享协议 | 握手、JSON 帧、类型、签名、能力及更新清单。Bot 契约按 WebSocket 帧、节点控制、App 目录、个人 Bot 和推送组织 | [导出](../../packages/mobile-protocol/src/index.ts) · [Bot 协议入口](../../packages/mobile-protocol/src/bot.ts) |
 
 当前正式发布的三个产品通过 pnpm workspace 复用 protocol，分别管理版本与发布；`packages/bot-runtime` 已完成 M0–M4 V1 代码基线、M4.5 个人 Bot 自建与自动化验证，真机与部署验收后接入独立发布工具。线协议与 capability 用于运行时协商。[兼容规则](compatibility.md) · [发布规范](../releases.md)
 

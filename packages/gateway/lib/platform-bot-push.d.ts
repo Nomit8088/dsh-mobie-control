@@ -4,7 +4,7 @@ import type { PlatformControl } from './platform-control.ts';
 import type { PushAppIdentity } from './platform-push.ts';
 import type { PushProvider } from './platform-push-provider.ts';
 import type { PlatformStore } from './platform-store.ts';
-import type { PlatformWebhook } from './platform-webhook.ts';
+import { type PlatformWebhook } from './platform-webhook.ts';
 export declare class PlatformBotPush {
     private readonly stopping;
     private timer?;
@@ -43,7 +43,6 @@ export declare class PlatformBotPush {
     private authorizeWebhookDelivery;
     private claimWebhook;
     private prepareWebhookDispatch;
-    private finishWebhook;
     private deliverFcm;
     private drainOneWebhook;
     drain(): Promise<void>;

@@ -21,14 +21,23 @@ import type { ApkUpdateBridge, UpdateVerifier } from "../contracts/update.ts";
 import type { ModelConfig, ModelSettings } from "../agent/models.ts";
 import type { AgentEvent, AgentResult, ModelTurnRequest } from "../agent/loop.ts";
 import type { AssistantConversation } from "../agent/conversation.ts";
+import type { LocalResumeContext } from "../agent/task-owner.ts";
 import type { PlatformOverlay } from "../agent/platform-overlay.ts";
 import type { PlatformAccountClient } from "../agent/platform-account.ts";
 import type { PlatformBusinessStore } from "./platform-business.ts";
 import type { PlatformRecentSessions } from "./platform-recent.ts";
 import type { PlatformOfflineOutbox } from "./platform-outbox.ts";
 import type { PlatformComputers } from "./platform-computers.ts";
+import type { WorkbenchAvailability } from "./workbench-availability.ts";
 import type { PlatformBackground } from "./platform-background.ts";
 import type { NotificationSettings } from "../native/notification-settings.ts";
+
+export interface OfflineAssistantTurn {
+  entryId: string;
+  input: string;
+  summary: string;
+  history: ModelTurnRequest["messages"];
+}
 
 export interface AppDependencies {
   /** Phone-local key material for business leases and platform HTTP proofs. */
@@ -45,6 +54,7 @@ export interface AppDependencies {
   platformRecent?: PlatformRecentSessions;
   platformOutbox?: PlatformOfflineOutbox;
   platformComputers?: PlatformComputers;
+  workbenchAvailability?: WorkbenchAvailability;
   platformBackground?: PlatformBackground;
   platformPush?: PlatformPush;
   /** Keystore-encrypted isolated offline text cache for remote Bots (`/bot/v1`). */
@@ -68,7 +78,7 @@ export interface AppDependencies {
     /** T0 offline routing (no model, no host). */
     matchOffline(input: string): { skillId: string; title: string; summary: string; risk: string; policyManaged?: boolean; args: Record<string, unknown> } | null;
     /** Execute one T0 skill directly (confirmation handled by the UI). */
-    runSkill(skillId: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<unknown>;
+    runSkill(skillId: string, args: Record<string, unknown>, signal?: AbortSignal, turn?: OfflineAssistantTurn): Promise<unknown>;
     conversation?: {
       load(): Promise<AssistantConversation>;
       save(value: AssistantConversation): Promise<void>;
@@ -79,7 +89,7 @@ export interface AppDependencies {
     hasPending?(): boolean | Promise<boolean>;
     /** Notification only: bootstrap resumes the original owner and persists history.
      * UI reloads conversation; it never creates a user input or resumes by session. */
-    subscribeResume?(listener: (context: { taskId: string; generation: number; originInputId: string; reason: string }) => void): () => void;
+    subscribeResume?(listener: (context: LocalResumeContext) => void): () => void;
     /** Secret-free projection of the selected model and account session. */
     getModelSettings(): Promise<ModelSettings & { signedIn: boolean }>;
     saveModelSettings(config: ModelConfig, apiKey?: string): Promise<void>;

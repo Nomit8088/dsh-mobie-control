@@ -162,7 +162,7 @@ async function connect(t, root) {
     capabilities: () => bridge.platformCapabilities(true) } }, {
     onRequest: (connection, frame) => bridge.handleRequest(connection, frame), onClose() {},
   }, () => {});
-  const connection = new MobileConnection(transport, socket, "100.64.0.1", Date.now, "tailnet", true);
+  const connection = new MobileConnection(transport, socket, "100.64.0.1", Date.now);
   transport.connections.add(connection);
   assert.equal(connection.acceptPlatform(principal, context, { principal, signedLease: lease, mode: "shared" }), true);
   t.after(() => connection.close(1000, "fixture complete", false));
@@ -175,14 +175,20 @@ async function connect(t, root) {
   } };
 }
 
-test("mobile/v3 dispatch validates paths, intersects grants, and excludes legacy transport", local, async (t) => {
+test("mobile/v3 dispatch validates paths, intersects grants, and requires platform admission", local, async (t) => {
   const { root } = await filesystem(t);
   await writeFile(join(root, "document"), "hello world");
   const { bridge, connection, rpc, calls, fixture } = await connect(t, root);
   assert.equal(bridge.capabilities().includes(CAP_NAS), false);
-  const legacy = await bridge.handleRequest({ platformMode: false, bindingId: connection.bindingId, authEpoch: 1 },
-    { t: "req", id: "legacy", method: "nas/list", args: {} });
-  assert.equal(legacy.error.code, "protocol/not-authenticated");
+  const request = { t: "req", id: "unadmitted", method: "nas/list", args: {} };
+  const bindingOnly = { bindingId: connection.bindingId, authEpoch: connection.authEpoch };
+  for (const unadmitted of [
+    bindingOnly,
+    { ...bindingOnly, platformAuthorization: connection.platformAuthorization },
+    { ...bindingOnly, platformPrincipal: connection.platformPrincipal },
+  ]) {
+    assert.equal((await bridge.handleRequest(unadmitted, request)).error.code, "protocol/not-authenticated");
+  }
   assert.ok(connection.negotiatedCapabilities.includes(CAP_NAS));
   const caps = connection.negotiatedCapabilities;
   connection.negotiatedCapabilities = [];

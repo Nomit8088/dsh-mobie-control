@@ -68,6 +68,8 @@
 
 默认读取 PNG、JPEG、静态 WebP、UTF-8 文本、Markdown、CSV、JSON，以及带文字层的 PDF。聊天回合最多接收 20 MiB 附件原始数据。单图最多 10 MiB、任一边最多 8,192 像素、总像素最多 16,777,216。单份文本或提取后的 PDF 正文最多 32 KiB，回合累计最多 64 KiB。PDF 还受 5 MiB、20 页和 4 秒提取限制。扫描 PDF、加密文件、动图与 Office 文件返回明确错误。附件内容在相关回合发给所选模型，聊天历史保留文字与附件标签。[App 使用说明](../../docs/app/usage.md#联网和附件)
 
+托管 Bot 若配置了 `publicMcpServers`，会随回合发现只读工具。发现失败或回合结束时释放对应客户端，节点停机时等待在途发现和断开操作。
+
 ## Google 连接器
 
 每个 Bot 节点使用自备的 Google Cloud OAuth 客户端。用户在 Cetus 内为当前 Bot 开启所需服务。凭据和 Google API 调用由这个节点负责。[Orca 的自托管方案](https://orca.dev/docs/bots/connectors#google)

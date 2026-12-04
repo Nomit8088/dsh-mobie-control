@@ -9,7 +9,7 @@ const cas = { sessionId: 's1', id: record.id, expected: record, expectedStatus: 
 const deferred = () => { let resolve; const promise = new Promise(r => { resolve = r; }); return { promise, resolve }; };
 const turn = () => new Promise(setImmediate);
 
-// Drive the real Bridge request/capability/close seams with a v3 platformMode
+// Drive the real Bridge request/capability/close seams with a mobile/v3
 // connection selected by an authenticated transport. Only network IO is replaced.
 class FakeTransport {
   connections = [];
@@ -30,7 +30,6 @@ class FakeTransport {
       authEpoch: 1,
       generation,
       state: 'ready',
-      platformMode: true,
       platformPrincipal: { accountId: 'acc_1', hostId: 'host', deviceId: 'd1', bindingId: 'b1', registrationId: 'r1', loginSessionId: 'ls_1' },
       platformAuthorization: { mode: 'exclusive', principal: { accountId: 'acc_1', registrationId: 'r1' } },
       negotiatedCapabilities: caps,

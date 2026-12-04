@@ -4,6 +4,9 @@
 
 ## Unreleased
 
+- 平台 APK 下载采用逐客户端与逐监听入口两级限流。同机 Caddy 从连接对端生成匿名下载配额键，独立 HTTPS 分发监听按自己的传输对端计数。定制反代需同步更新 APK 路由配置。[部署说明](../../deploy/README.md#公网-https-与平台配置)
+- DSH 和 Bot 的账号级 Webhook 共享通道发送预算、重试与熔断状态。因额度不足延迟的投递保留剩余发送次数。两类事件各自复核授权并记录投递结果。[推送运维](../../docs/gateway/operations.md#独立推送)
+- 移除旧 APK 发布账本的激活与停用写方法，保留旧库迁移、历史查询和旧写路由的 `410` 回执。[旧快照](../../docs/gateway/operations.md#apk-分发与旧快照)
 - 移除不再签发的 `bot/keyset-upgrade-required` 错误码（协议常量 `BOT_KEYSET_UPGRADE_REQUIRED_CODE` 一并删除）。它只用于 schema 15 之前独立 Bot keyset 尚未激活的情况。
 - 修复 schema 15 迁移后 Bot 节点和 DSH 实例在旧策略到期前无法使用：迁移清空签名缓存后，节点和实例手里的策略仍由旧密钥签名，新信任下无法验证，Bot 报 `authority/unavailable`（fresh signed node policy unavailable）。现在控制轮询发现当前策略在签名缓存中缺失时，立即按新 leaf 钥重签一版，不再等到旧策略到期。
 - 应用连接新增 GitHub App 用户授权。Gateway 按 Cetus 账号保存加密凭据和逐 Bot 仓库授权，绑定手机持钥证明、登录及登记代次。兑换令牌后复核登录和登记，才读取 GitHub 用户身份。Bot 查询使用当前回合签名租约，读取前后复核权限和连接修订。GitHub 连接可选配置，支持通过 App slug 向已登录设备提供专用安装链接。[连接器运维](../../docs/gateway/operations.md#github-连接器)

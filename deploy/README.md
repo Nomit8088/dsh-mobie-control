@@ -6,6 +6,8 @@
 
 为控制面保留稳定的公网 DNS 名。A/AAAA 指向可达的反代，放通 TCP 443，并按 ACME/HTTP 重定向需要放通 80。[Caddyfile](Caddyfile)在域名终止公网 CA TLS，保留请求 `Host`，移除转发来源头并拒绝 WebSocket upgrade。Node 只监听同机 loopback。App 内嵌的 Tailscale 与电脑的 Tailscale 直接承载业务，Gateway 可在 tailnet 外运行。
 
+公网 APK 下载限流使用标准 Caddy 的 `{http.request.remote.host}`。反代在 `GET/HEAD /v1/updates/apk/*` 上用连接对端 IP 覆盖 `X-Cetus-Apk-Rate-Client`，在其他路由移除该头。Gateway 只在平台回环入口读取该头，且只接受一个合法 IP。此头仅用于匿名下载限流，全部客户端仍受该入口的聚合预算约束。使用其他反代时按同一契约配置，以保留逐客户端配额。[APK 分发预算](../docs/gateway/operations.md#apk-分发与旧快照)
+
 用[环境模板](.env.example)生成 `/etc/cetus/platform.env`，权限 0600。`CETUS_PLATFORM_ORIGIN`、App 构建变量 `EXPO_PUBLIC_PLATFORM_ORIGIN` 和 Bridge `platformOrigin` 使用同一个小写公网 HTTPS DNS origin，例如 `https://platform.example.com`，省略端口、路径与末尾斜杠。平台仅支持标准 HTTPS 端口以及公网 DNS 名，排除 IP、`.ts.net`、Serve 和 Funnel。更换 origin 使用新平台身份、authority 和见证，重新登记手机和电脑。
 
 | 环境变量 | 配置 |

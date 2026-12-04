@@ -84,7 +84,7 @@ test("Bridge only exposes an exclusive peer's negotiated diff read and fences a 
   let admitted = { admit: true };
   bridge.platformPlane = { admission: { recheckConnection: () => admitted } };
   const connection = { id: "c1", generation: 1, state: "ready", bindingId: "b1", deviceId: "d1", authEpoch: 1,
-    platformMode: true, platformPrincipal: { accountId: "acc_1" }, platformAuthorization: { mode: "exclusive" },
+    platformPrincipal: { accountId: "acc_1" }, platformAuthorization: { mode: "exclusive" },
     capturePublicationGuard: () => () => { if (!admitted.admit) throw new BridgeError(admitted.code); },
     negotiatedCapabilities: [CAP_SESSION_TURN_DIFF], signal, close() {}, send() { return true; } };
   const request = (kind, args = coordinates) => bridge.handleRequest(connection, { t: "req", id: "r1", method: `session/turn-diff/${kind}`, args });

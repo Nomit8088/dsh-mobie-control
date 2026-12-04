@@ -10,12 +10,14 @@ export class RateLimiter {
         this.max = max;
         this.windowMs = windowMs;
     }
-    allow(key, now = Date.now()) {
+    allow(key, now = Date.now(), admit) {
         const fresh = (this.hits.get(key) ?? []).filter((at) => now - at < this.windowMs);
         if (fresh.length >= this.max) {
             this.hits.set(key, fresh);
             return false;
         }
+        if (admit && !admit())
+            return false;
         fresh.push(now);
         this.hits.set(key, fresh);
         return true;

@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { createTool, type Tool } from "@mastra/core/tools";
 import { MCPClient } from "@mastra/mcp";
 import { z } from "zod";
@@ -505,70 +506,77 @@ export async function loadPublicReadOnlyMcpTools(
     allowedByServer.set(server.name, server.allowedTools ? new Set(server.allowedTools) : null);
   }
 
+  params.signal?.throwIfAborted();
   const client = new MCPClient({
-    id: `bot-readonly-mcp-${params.scope.botId}-${Date.now()}`,
+    id: `bot-readonly-mcp-${params.scope.botId}-${randomUUID()}`,
     servers: serverMap,
     timeout: timeoutMs,
     registerProcessHooks: false,
   });
 
-  const rawTools = await client.listTools();
-  const safeTools: Record<string, Tool<any, any, any, any, any, any>> = {};
+  try {
+    const rawTools = await client.listTools();
+    params.signal?.throwIfAborted();
+    const safeTools: Record<string, Tool<any, any, any, any, any, any>> = {};
 
-  for (const [toolKey, rawTool] of Object.entries(rawTools)) {
-    const sepIdx = toolKey.indexOf("_");
-    const serverName = sepIdx > 0 ? toolKey.slice(0, sepIdx) : "";
-    const shortName = sepIdx > 0 ? toolKey.slice(sepIdx + 1) : toolKey;
-    const allowSet = allowedByServer.get(serverName);
+    for (const [toolKey, rawTool] of Object.entries(rawTools)) {
+      const sepIdx = toolKey.indexOf("_");
+      const serverName = sepIdx > 0 ? toolKey.slice(0, sepIdx) : "";
+      const shortName = sepIdx > 0 ? toolKey.slice(sepIdx + 1) : toolKey;
+      const allowSet = allowedByServer.get(serverName);
 
-    if (allowSet && !allowSet.has(shortName) && !allowSet.has(toolKey)) {
-      continue;
+      if (allowSet && !allowSet.has(shortName) && !allowSet.has(toolKey)) {
+        continue;
+      }
+
+      const annotations = (rawTool as { mcp?: { annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean } } })
+        .mcp?.annotations;
+      if (annotations?.readOnlyHint === false || annotations?.destructiveHint === true) {
+        continue;
+      }
+      if (!allowSet && MUTATING_TOOL_NAME_RE.test(shortName)) {
+        continue;
+      }
+
+      const origExecute = rawTool.execute;
+      if (!origExecute) continue;
+
+      safeTools[toolKey] = createTool({
+        id: rawTool.id || toolKey,
+        description: rawTool.description || `Read-only public MCP tool ${toolKey}`,
+        inputSchema: (rawTool.inputSchema as any) ?? z.object({}).passthrough(),
+        requireApproval: false,
+        execute: async (inputData, ctx) => {
+          params.ledger.checkAndConsumeSearchQuota(
+            params.scope.botId,
+            params.scope.accountId,
+            maxDailySearches,
+            nowFn(),
+          );
+          const res = await withTimeoutSignal(timeoutMs, params.signal, async () =>
+            origExecute(inputData, ctx as any),
+          );
+          const bounded = truncateAnyOutputToByteBudget(res, maxResultBytes);
+          params.ledger.appendAudit({
+            at: nowFn(),
+            event: "capability.mcp_readonly",
+            nodeId: params.scope.nodeId,
+            botId: params.scope.botId,
+            accountId: params.scope.accountId,
+            subject: toolKey,
+            outcome: "allowed",
+          });
+          return bounded.data;
+        },
+      });
     }
 
-    const annotations = (rawTool as { mcp?: { annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean } } })
-      .mcp?.annotations;
-    if (annotations?.readOnlyHint === false || annotations?.destructiveHint === true) {
-      continue;
-    }
-    if (!allowSet && MUTATING_TOOL_NAME_RE.test(shortName)) {
-      continue;
-    }
-
-    const origExecute = rawTool.execute;
-    if (!origExecute) continue;
-
-    safeTools[toolKey] = createTool({
-      id: rawTool.id || toolKey,
-      description: rawTool.description || `Read-only public MCP tool ${toolKey}`,
-      inputSchema: (rawTool.inputSchema as any) ?? z.object({}).passthrough(),
-      requireApproval: false,
-      execute: async (inputData, ctx) => {
-        params.ledger.checkAndConsumeSearchQuota(
-          params.scope.botId,
-          params.scope.accountId,
-          maxDailySearches,
-          nowFn(),
-        );
-        const res = await withTimeoutSignal(timeoutMs, params.signal, async () =>
-          origExecute(inputData, ctx as any),
-        );
-        const bounded = truncateAnyOutputToByteBudget(res, maxResultBytes);
-        params.ledger.appendAudit({
-          at: nowFn(),
-          event: "capability.mcp_readonly",
-          nodeId: params.scope.nodeId,
-          botId: params.scope.botId,
-          accountId: params.scope.accountId,
-          subject: toolKey,
-          outcome: "allowed",
-        });
-        return bounded.data;
-      },
-    });
+    return {
+      tools: safeTools,
+      disconnect: () => client.disconnect(),
+    };
+  } catch (error) {
+    await client.disconnect().catch(() => {});
+    throw error;
   }
-
-  return {
-    tools: safeTools,
-    disconnect: () => client.disconnect(),
-  };
 }

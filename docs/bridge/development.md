@@ -1,6 +1,6 @@
 # Bridge 开发与配置
 
-状态：当前维护。适用 `@dsh-mobile/bridge` 的构建、DSH 安装、托管和独立连接。命令从仓库根目录执行，推荐 Node.js 24，使用根锁文件与 pnpm 工作区。本机 macOS 的工具链入口见[本机 macOS 工具链](../shared/local-toolchain.md)。
+状态：当前维护。适用 `@dsh-mobile/bridge` 的构建、DSH 安装与托管连接。命令从仓库根目录执行，推荐 Node.js 24，使用根锁文件与 pnpm 工作区。本机 macOS 的工具链入口见[本机 macOS 工具链](../shared/local-toolchain.md)。
 
 ## 构建与检查
 
@@ -24,7 +24,9 @@ pnpm test:protocol
 dsh plugin --profile web add ./packages/dsh-mobile-bridge
 ```
 
-重启对应 profile 后，从“插件 → @dsh-mobile/bridge”进入配置。已登录 DSH Web 的浏览器可通过同源 `/mobile-bridge` 进入 `/mobile-bridge/bindings` 查看、吊销本机授权。备用管理面默认监听 `127.0.0.1:3781`。浏览器携带数据目录中的 `admin.token` 访问 `/` 或 `/admin` 时显示绑定列表，也可直接访问 `/admin/bindings`。新设备登记、托管账号和实例准入由 [Gateway 平台管理面](../gateway/operations.md)处理。
+重启对应 profile 后，在 DSH Web 的「插件 → @dsh-mobile/bridge」打开 Bridge 配置。手机登记、授权与撤销由 [Gateway 平台管理面](../gateway/operations.md)处理。
+
+本机诊断默认监听 `127.0.0.1:3781`，提供 `GET /admin/health`、`GET /admin/info` 和 `GET /admin/debug` 三个 JSON 接口。请求通过 `Authorization: Bearer` 传递数据目录中的 `admin.token`，也可使用 `token` 查询参数。[诊断服务实现](../../packages/dsh-mobile-bridge/src/admin.ts)
 
 ## 配置
 
@@ -40,7 +42,7 @@ Web 配置页展示 `.volatile()` 字段。基础设施和平台身份用 DSH pr
 | `outboundMaxBytes` / `snapshotMaxBytes` | 单帧 1 MiB / 首屏 192 KiB，按最终 JSON 字节计算。 |
 | `defaultWorkspacePath` / `ensureDefaultWorkspace` | 新会话默认工作区。缺失目录默认报错，开启后才创建。 |
 | `deviceWriteEnabled` | 默认 `false`，控制 `device_fs_write` 的注册。 |
-| `platformOrigin` / `platformId` | 平台公网 HTTPS 域名 origin 与平台身份。两项都配置时业务入口切为 `/mobile/v3`。 |
+| `platformOrigin` / `platformId` | 平台公网 HTTPS 域名 origin 与平台身份。两项均须配置。`/mobile/v3` 在实例具备当前平台准入后接受连接。 |
 | `platformControlEnabled` | 默认 `true`，启动平台控制轮询和信任刷新。 |
 | `platformPushEnabled` | 默认 `false`。启用后依赖当前平台控制、可信时间、已生效的宿主策略及同 origin Gateway 的 `push/v1`。 |
 | `platformProviderEnabled` / `platformHistoryRoot` | provider 默认关闭，启用时必须指定既有会话历史目录的绝对路径。 |
@@ -114,10 +116,10 @@ pnpm deploy:v3:apply    # pnpm build:bridge -> 冷启动 -> 轮询 /admin/debug�
 
 ## 宿主业务适配与排障
 
-- [插件入口](../../packages/dsh-mobile-bridge/src/index.ts)以命名导出 `Config` / `apply`，`apply` 返回异步 disposer。改源码后检查加载路径、重建 `lib` 并重启 profile。绑定管理页不可用时检查插件加载、宿主 Web 服务和引擎约束，并单独排查 loopback 管理端口占用。
+- [插件入口](../../packages/dsh-mobile-bridge/src/index.ts)以命名导出 `Config` / `apply`，`apply` 返回异步 disposer。改源码后检查加载路径、重建 `lib` 并重启 profile。插件配置页不可用时，检查对应 profile 的 bundle 加载、宿主 Web 服务和引擎约束。JSON 诊断不可用时，检查 `adminHost`、`adminPort`、端口占用和诊断 token。
 - 会话发送走 `sessionController.prompt`，按请求身份合并在途发送。审批和提问经内部 owner 事件流持久结算。涉及可选功能时检查实际 capability、宿主可选服务和双方版本。[共享协议](../shared/protocol.md)
 - 会话列表、分页、搜索与工作区计数共用可见性入口，隐藏明确 `blank: true` 的会话，保留 `false` 和未知状态。标题恢复只检查目标页。历史按最终 JSON 字节预算保留紧邻 `beforeSeq` 的连续后缀。[会话适配](../../packages/dsh-mobile-bridge/src/sessions.ts)
-- [会话配置](../../packages/dsh-mobile-bridge/src/control-settings.ts)中，单独改 permission 可在运行中经宿主 `/permission` 命令修改并读回。模型、Agent 设定和包含它们的混合补丁要求空闲，仍需通过角色、归属、能力和选项校验。
+- [会话配置](../../packages/dsh-mobile-bridge/src/control-settings.ts)中，单独改 permission 可在运行中经宿主 `/permission` 命令修改并读回。模型、Agent 设定和包含它们的混合补丁要求空闲，仍需通过平台授权、会话归属、能力和选项校验。
 - [会话目标](../../packages/dsh-mobile-bridge/src/goals.ts)通过可选 `ctx.get("goals")` 服务适配，按实际方法分别公布读取和更新能力。宿主可能 attach 已有持久化会话。写入须匹配目标 ID 和修订，冲突后由调用者重读，清除目标不取消回合。
 - [交付物](../../packages/dsh-mobile-bridge/src/file-preview.ts)通过 present 根坐标解析相对路径并检查包含关系。可选 `officeToPdf.convert` 与有效代次支持 Office 预览。文件按窗口读取，取消或断连清理在途任务和转换缓存。[历史图片](../../packages/dsh-mobile-bridge/src/session-attachment.ts)仅使用宿主持久引用，对完整性核验后提供受限字节窗口。
 - [手机控制通道](../../packages/dsh-mobile-bridge/src/device-control.ts)按实际连接能力接线，任务暂停与续接绑定原 owner 及递增代次。当前托管 App 仅提供[本机助手控制](../app/device-control.md)，电脑执行能力需要支持相应通道的客户端。

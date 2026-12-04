@@ -1,0 +1,47 @@
+/** App Bot directory and connection contract. */
+import { BOT_MAX_GRANTS, checkArray, checkBotBinding, checkBotDescriptor, checkBotSigned, isBotId, isBotNodeId, isRegistrationId, literal, nullable, oneOf, positiveInt, safeDisplayName, } from "./bot-contracts.js";
+import { platformParseData } from "./platform-data.js";
+import { platformExact, platformInteger } from "./platform.js";
+export const PLATFORM_APP_BOTS_PATH = "/api/v1/app/bots";
+export const PLATFORM_BOT_CONNECT_PATH = "/api/v1/bot-connect";
+export const BOT_MIN_APP_VERSION = "0.7.0";
+export const BOT_NODE_PRESENCE_MS = 60_000;
+// ---------------------------------------------------------------------------
+// App-side Bot directory & /api/v1/bot-connect contracts
+// ---------------------------------------------------------------------------
+export const BOT_NODE_PRESENCE_STATES = ["online", "offline", "unknown"];
+const checkBotNodePresence = v => platformExact(v, {
+    nodeId: isBotNodeId,
+    state: oneOf(BOT_NODE_PRESENCE_STATES),
+    validForMs: nullable(platformInteger),
+});
+const checkAppBotDirectoryItem = v => platformExact(v, {
+    nodeId: isBotNodeId,
+    nodeDisplayName: safeDisplayName,
+    bot: checkBotDescriptor,
+    role: oneOf(["manager", "user"]),
+    grantEpoch: positiveInt,
+    presence: oneOf(BOT_NODE_PRESENCE_STATES),
+    presenceValidForMs: nullable(platformInteger),
+});
+export function parseAppBotsResponse(value) {
+    return platformParseData(value, v => platformExact(v, {
+        schemaVersion: literal(1),
+        bots: checkArray(checkAppBotDirectoryItem, item => `${item.nodeId}:${item.bot.botId}`, BOT_MAX_GRANTS),
+    }));
+}
+export function parseBotConnectRequest(value) {
+    return platformParseData(value, v => platformExact(v, {
+        nodeId: isBotNodeId,
+        botId: isBotId,
+        registrationId: isRegistrationId,
+    }));
+}
+export function parseBotConnectResponse(value) {
+    return platformParseData(value, v => platformExact(v, {
+        schemaVersion: literal(1),
+        binding: checkBotBinding,
+        lease: l => checkBotSigned(l) && l.purpose === "bot-lease",
+        presence: checkBotNodePresence,
+    }));
+}

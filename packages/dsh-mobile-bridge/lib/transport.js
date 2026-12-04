@@ -63,8 +63,6 @@ export class MobileConnection {
     bindingId;
     deviceId;
     authEpoch;
-    /** Always true for mobile/v3 platform business connections. */
-    platformMode = true;
     /** The verified platform principal once the business handshake is accepted. */
     platformPrincipal;
     platformContext;
@@ -81,11 +79,9 @@ export class MobileConnection {
     get signal() { return this.lifetime.signal; }
     transport;
     socket;
-    now;
     constructor(transport, socket, remoteIp, now, transportKind = "tailnet") {
         this.transport = transport;
         this.socket = socket;
-        this.now = now;
         this.transportKind = transportKind;
         this.id = "conn_" + Math.random().toString(36).slice(2, 10);
         this.remoteIp = remoteIp;
@@ -408,21 +404,6 @@ export class MobileTransport {
         this.log = log;
         this.now = now;
     }
-    get storeData() { return this.deps.store.current; }
-    get hostIdentity() { return this.deps.hostIdentity; }
-    get hostId() { return this.deps.hostId; }
-    get hostName() { return this.deps.hostName; }
-    get hostBootId() { return this.deps.hostBootId; }
-    get hostDescriptor() {
-        return {
-            hostId: this.deps.hostId,
-            name: this.deps.hostName,
-            platform: this.deps.platform,
-            dshVersion: this.deps.dshVersion,
-            bridgeVersion: this.deps.bridgeVersion,
-        };
-    }
-    get caps() { return this.deps.caps; }
     /** Effective bridge→mobile frame ceiling (config override or protocol default). */
     get maxFrameBytes() {
         return this.deps.maxFrameBytes ?? DEFAULT_LIMITS.maxFrameBytes;

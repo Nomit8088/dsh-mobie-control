@@ -1,8 +1,31 @@
-import { type PushAccountRecipient, type PushKind, type PushPublishRequest, type WebhookDeleteResponse, type WebhookListResponse, type WebhookSaveRequest, type WebhookSaveResponse, type WebhookTestResponse } from '@dsh-mobile/protocol';
+import { type PushAccountRecipient, type PushKind, type PushPublishRequest, type WebhookChannel, type WebhookDeleteResponse, type WebhookListResponse, type WebhookSaveRequest, type WebhookSaveResponse, type WebhookTestResponse } from '@dsh-mobile/protocol';
 import type { PlatformControl } from './platform-control.ts';
 import type { PlatformStore } from './platform-store.ts';
 import type { TrustStatus } from './trust-authority.ts';
-import { type WebhookTransport } from './platform-webhook-net.ts';
+import { type WebhookHttpRequest, type WebhookTransport } from './platform-webhook-net.ts';
+export declare const MAX_WEBHOOK_ATTEMPTS = 4;
+declare const DELIVERY_LEDGERS: {
+    readonly dsh: {
+        readonly deliveries: "platform_webhook_deliveries";
+        readonly events: "platform_push_events";
+        readonly eventKey: "host_id,event_id";
+    };
+    readonly bot: {
+        readonly deliveries: "platform_bot_webhook_deliveries";
+        readonly events: "platform_bot_push_events";
+        readonly eventKey: "node_id,event_id";
+    };
+};
+type Claim = {
+    deliveryId: string;
+    attemptId: string;
+    attempts: number;
+};
+type DeliveryLedger = keyof typeof DELIVERY_LEDGERS;
+type PreparedDelivery = {
+    channel: WebhookChannel;
+    request: WebhookHttpRequest;
+};
 export interface PlatformWebhookOptions {
     enabled?: boolean;
     transport?: WebhookTransport;
@@ -10,7 +33,7 @@ export interface PlatformWebhookOptions {
 export declare function webhookPushEnabledFromEnv(env?: NodeJS.ProcessEnv): boolean;
 export declare class PlatformWebhook {
     readonly enabled: boolean;
-    readonly transport: WebhookTransport;
+    private readonly transport;
     private readonly store;
     private readonly control;
     constructor(store: PlatformStore, control: PlatformControl, options?: PlatformWebhookOptions);
@@ -43,7 +66,12 @@ export declare class PlatformWebhook {
     private invalidateDelivery;
     private authorizeDelivery;
     private claim;
+    /** Call after rechecking the delivery and while still inside the dispatch transaction. */
+    reserveDelivery(source: DeliveryLedger, claim: Claim, webhookId: string, now: number): boolean;
     private prepareDispatch;
-    private finish;
+    private recordAccepted;
+    private finishDelivery;
+    deliverClaim(source: DeliveryLedger, claim: Claim, prepared: PreparedDelivery, stoppingSignal: AbortSignal): Promise<void>;
     drainOne(stoppingSignal: AbortSignal): Promise<boolean>;
 }
+export {};

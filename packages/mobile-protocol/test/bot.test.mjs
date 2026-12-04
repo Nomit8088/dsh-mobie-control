@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash, createPublicKey, generateKeyPairSync, randomBytes, sign as cryptoSign, verify as cryptoVerify } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { describe, test } from "node:test";
 import { trustKey, trustKeyset } from "./trust-fixtures.mjs";
 import {
@@ -300,10 +300,13 @@ function makeFixture() {
 }
 
 describe("bot/v1 cross-platform wire protocol", () => {
-  test("bot.ts has zero node:* imports (React Native / Hermes safe)", () => {
-    const source = readFileSync(new URL("../src/bot.ts", import.meta.url), "utf8");
-    assert.equal(/\bfrom\s+["']node:/.test(source), false, "bot.ts must never import node:*");
-    assert.equal(/\bBuffer\b/.test(source), false, "bot.ts must never reference Node Buffer");
+  test("Bot protocol modules remain portable to React Native and Hermes", () => {
+    const dir = new URL("../src/", import.meta.url);
+    for (const file of readdirSync(dir).filter(name => /^bot(?:-.+)?\.ts$/.test(name))) {
+      const source = readFileSync(new URL(file, dir), "utf8");
+      assert.doesNotMatch(source, /(?:\bfrom\s+|\bimport\s*(?:\(\s*)?)["']node:/, file);
+      assert.doesNotMatch(source, /\bBuffer\b/, file);
+    }
     assert.equal(BOT_PROTOCOL_VERSION, "bot/v1");
     assert.equal(BOT_PROTOCOL_PATH, "/bot/v1");
     assert.equal(botResourceId("bot_a", "acc_1"), "bot_a:acc_1");

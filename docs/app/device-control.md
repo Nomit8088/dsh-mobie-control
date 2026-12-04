@@ -30,6 +30,8 @@
 | 相册与日历 | 按系统权限与来源策略读取授权相册元数据和日历。 |
 | 执行策略 | “提交前确认”启用时，界面操作遇到提交检查由用户接管。 |
 
+本机助手从统一权限服务的回执显示等待授权、正在执行、失败、结果未知或已完成。离线相册及日历查询展示获准返回的条目。延迟结算按原操作 ID 读取并更新动作卡片。结果未知时，先检查原操作的实际效果再决定下一步。
+
 界面动作使用当前观察和授权窗口。应用启动和输入会核验目标进入前台或输入回读。动作结果分别表示派发和核验状态，静稳或可见变化只代表界面证据。若动作后附带安全采集的节点观察，可供同一任务继续使用，否则先重新观察。操作不能用旧引用跨任务或代次重放。[Android 原生能力与限额](../../apps/mobile/modules/dsh-mobile-native/CONTROL-V2.md)
 
 使用云端模型时，当前对话、必要的屏幕观察、图片或文件内容可送往在本机助手选择的模型服务。原生出口在返回节点和截图前遮盖可识别的密码、验证码及经校验的敏感号码。WebView、画布、自绘及跨节点文本的遮盖覆盖有限。撤销只影响后续访问，已经送达模型服务的数据由该服务管理。
@@ -37,7 +39,7 @@
 ## 开发与验证
 
 - [权限服务](../../apps/mobile/src/device/control-service.ts)管理来源、任务、授权及续接，[App 接线](../../apps/mobile/src/native/control-integration.ts)注册本机助手并投影到权限管理页。
-- [模型工具](../../apps/mobile/src/agent/control-skills.ts)通过受信上下文申请授权和执行，[任务 owner](../../apps/mobile/src/agent/task-owner.ts)处理等待及续接。
+- [模型工具](../../apps/mobile/src/agent/control-skills.ts)通过受信上下文申请授权和执行，[任务 owner](../../apps/mobile/src/agent/task-owner.ts)处理等待及续接。[回执投影](../../apps/mobile/src/agent/tool-outcome.ts)为离线技能与云端工具事件提供相同的状态和摘要。
 - [原生适配](../../apps/mobile/src/device/control-native.ts)与 [Android Runtime](../../apps/mobile/modules/dsh-mobile-native/android/src/main/java/dev/dshmobile/nativemod/DeviceControlRuntime.kt)复核执行条件并维护本机操作日志。Bridge 的其他客户端接线见[宿主业务适配](../bridge/development.md#宿主业务适配与排障)。
 
 真机验证覆盖已授权的观察与动作、一次任务授权并续接、撤销竞争，以及已派发操作的查账。按目标设备补充系统选择器、锁屏、后台、输入法及 ROM 验收。[App 开发与验证命令](development.md#验证范围)

@@ -38,19 +38,14 @@ function fixture({ mode = "exclusive", fixedOwner = true, accountId = "owner", s
     sessionController: { async resolveAgent(id) { calls.push("resolve"); assert.equal(id, "s1"); return { agent }; } },
     get: name => sources ? services[name] : undefined,
   }, {});
-  bridge.store = { current: {
-    devices: { d1: { deviceId: "d1" } },
-    bindings: { b1: { bindingId: "b1", deviceId: "d1", role: "viewer", authEpoch: 1,
-      certificateExpiresAt: Date.now() + 60_000 } },
-  } };
+  bridge.store = { current: { version: 3 } };
   const policy = { mode, exclusiveOwnerAccountId: "owner", ...(fixedOwner ? { fixedOwnerDomainId: "domain" } : {}) };
   bridge.platformPlane = { admission: { recheckConnection: () => ({ admit: true }) }, authority: { effectivePolicy: () => policy } };
   const principal = { accountId };
   const context = { mode, principal, actions: ["session.read"] };
-  const platformMode = mode !== "legacy";
-  const caps = platformMode ? bridge.platformCapabilities(mode === "shared", context) : bridge.capabilities();
+  const caps = bridge.platformCapabilities(mode === "shared", context);
   const connection = {
-    platformMode, ...(platformMode && { platformPrincipal: principal, platformContext: context, platformAuthorization: { mode } }),
+    platformPrincipal: principal, platformContext: context, platformAuthorization: { mode },
     bindingId: "b1", deviceId: "d1", authEpoch: 1, close() {},
     capturePublicationGuard: () => () => {}, signal: new AbortController().signal,
     negotiatedCapabilities: caps,
