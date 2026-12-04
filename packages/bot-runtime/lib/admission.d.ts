@@ -212,12 +212,13 @@ export declare class BotAdmissionController {
     buildActorScope(lease: BotLease, localBot: EffectiveBotDefinition, _botPolicy: BotDefinitionPolicyEntry, accountPolicy: BotAccountPolicyEntry): BotActorScope;
     describeChatFeatures(bot: EffectiveBotDefinition, scope: BotActorScope): BotChatFeatures;
     getActiveTurnSnapshot(botId: string, accountId: string): BotActiveTurnSnapshot | null;
-    createHandshakeSession(googleConnectionEnabled?: boolean): BotNodeHandshakeSession;
+    createHandshakeSession(googleConnectionEnabled?: boolean, officeCli?: import("@dsh-mobile/protocol").BotOfficeCliContext): BotNodeHandshakeSession;
 }
 export declare class BotNodeHandshakeSession {
     #private;
     private readonly googleConnectionEnabled;
-    constructor(controller: BotAdmissionController, googleConnectionEnabled?: boolean);
+    private readonly officeCli?;
+    constructor(controller: BotAdmissionController, googleConnectionEnabled?: boolean, officeCli?: import("@dsh-mobile/protocol").BotOfficeCliContext | undefined);
     handleOffer(rawFrame: unknown): BotNodeHandshakeStep;
     handleHello(rawFrame: unknown): BotNodeHandshakeStep;
 }

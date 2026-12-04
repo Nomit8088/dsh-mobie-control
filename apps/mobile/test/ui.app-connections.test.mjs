@@ -10,13 +10,14 @@ const root = new URL("screens/AppConnectionsScreen.tsx", source).href;
 const modules = new Set([
   root, new URL("screens/AppConnectionManagement.tsx", source).href,
   new URL("screens/BotGoogleConnectionScreen.tsx", source).href,
+  new URL("screens/BotOfficeCliConnectionScreen.tsx", source).href,
   new URL("screens/useAppConnections.ts", source).href, new URL("ui/codex/usePlatformAction.ts", source).href,
 ]);
 const mocks = {
   react: ["useState", "useEffect", "useRef", "useCallback", "useSyncExternalStore"].map(name =>
     `export const ${name} = (...args) => globalThis.connectionTest.${name}(...args);`).join("\n"),
   "react/jsx-runtime": `export const Fragment = Symbol(); export const jsx = (type, props, key) => ({ type, props, key }); export const jsxs = jsx;`,
-  "react-native": `export const Modal = 'Modal', Text = 'Text', ScrollView = 'ScrollView';
+  "react-native": `export const Modal = 'Modal', Text = 'Text', ScrollView = 'ScrollView', Image = 'Image';
     export const Linking = { openURL: url => globalThis.connectionTest.openUrl(url) };
     export const Alert = { alert: (...args) => globalThis.connectionTest.alert(...args) };
     export const AppState = { get currentState() { return globalThis.connectionTest.appState; },

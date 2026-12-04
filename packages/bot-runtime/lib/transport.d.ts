@@ -3,6 +3,7 @@ import { type BotAdmissionController } from "./admission.ts";
 import type { BotSandboxFs } from "./capabilities/sandbox-fs.ts";
 import type { BotEngine } from "./engine/types.ts";
 import type { BotGoogleConnections } from "./google-connections.ts";
+import type { BotOfficeCliConnections } from "./office-cli-connections.ts";
 import { type BotLedger } from "./ledger.ts";
 export interface BotWssServerOptions {
     readonly admission: BotAdmissionController;
@@ -20,6 +21,7 @@ export interface BotWssServerOptions {
     readonly now?: () => number;
     readonly searchGitHubConnections?: (request: BotConnectionSearchRequest, signal: AbortSignal) => Promise<BotConnectionSearchResponse>;
     readonly google?: BotGoogleConnections;
+    readonly officeCli?: BotOfficeCliConnections;
     readonly onTurnTerminal?: (event: {
         readonly botId: string;
         readonly accountId: string;

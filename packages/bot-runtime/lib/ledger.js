@@ -1,6 +1,7 @@
 import { DatabaseSync } from "node:sqlite";
 import { BOT_DEFAULT_LIMITS, BOT_REASONING_EFFORTS, BotError, DEFAULT_BOT_ACCOUNT_QUOTAS, isBotTurnSources, isBotConnectorHints, parseBotLoginRevocation, parseBotPersonalSettings, parseBotSigned, parseTrustState, trustEffectiveKeyset, } from "@dsh-mobile/protocol";
 import { BotGoogleStore } from "./google-store.js";
+import { BotOfficeCliStore } from "./office-cli-store.js";
 export const TURN_NOT_DISPATCHED_ERROR_CODE = "turn/not-dispatched";
 export const DEFAULT_MAX_ACTIVE_SCHEDULES = DEFAULT_BOT_ACCOUNT_QUOTAS.maxActiveSchedules;
 export const DEFAULT_MIN_SCHEDULE_INTERVAL_SEC = DEFAULT_BOT_ACCOUNT_QUOTAS.minScheduleIntervalSec;
@@ -194,6 +195,7 @@ function sanitizeAuditField(value, maxLen) {
 export class BotLedger {
     #db;
     google;
+    officeCli;
     #closed = false;
     #onUsageChanged;
     setOnUsageChanged(handler) {
@@ -208,6 +210,7 @@ export class BotLedger {
         this.#db.exec("PRAGMA foreign_keys = ON;");
         this.#db.exec("PRAGMA busy_timeout = 5000;");
         this.google = new BotGoogleStore(this.#db);
+        this.officeCli = new BotOfficeCliStore(this.#db);
         this.#db.exec(`
       CREATE TABLE IF NOT EXISTS node_trust_state (
         id INTEGER PRIMARY KEY CHECK (id = 1),

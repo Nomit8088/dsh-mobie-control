@@ -40,6 +40,7 @@ import {
 import type { BotSandboxFs } from "./capabilities/sandbox-fs.ts";
 import type { BotAccessRequirement, BotEngine, BotStreamEvent } from "./engine/types.ts";
 import type { BotGoogleConnections } from "./google-connections.ts";
+import type { BotOfficeCliConnections } from "./office-cli-connections.ts";
 import { TURN_NOT_DISPATCHED_ERROR_CODE, type BotLedger } from "./ledger.ts";
 
 export interface BotWssServerOptions {
@@ -58,6 +59,7 @@ export interface BotWssServerOptions {
   readonly now?: () => number;
   readonly searchGitHubConnections?: (request: BotConnectionSearchRequest, signal: AbortSignal) => Promise<BotConnectionSearchResponse>;
   readonly google?: BotGoogleConnections;
+  readonly officeCli?: BotOfficeCliConnections;
   readonly onTurnTerminal?: (event: {
     readonly botId: string;
     readonly accountId: string;
@@ -418,7 +420,7 @@ export class BotWssServer {
     const conn: ConnectionContext = {
       id: `conn_${randomBytes(8).toString("hex")}`,
       ws,
-      handshake: this.#admission.createHandshakeSession(Boolean(this.#options.google)),
+      handshake: this.#admission.createHandshakeSession(Boolean(this.#options.google), this.#options.officeCli?.advertised()),
       connectedAt: now,
       lastActivityAt: now,
       authenticated: false,
@@ -744,6 +746,12 @@ export class BotWssServer {
           }
           value = this.#options.google.request(session, frame.args);
           break;
+        case "bot/office-cli/connection":
+          if (!this.#options.officeCli || !session.context.officeCli || !session.scope.permissions.connectors || !livePerms?.connectors) {
+            throw new BotError("capability/unavailable");
+          }
+          value = await this.#options.officeCli.request(session, frame.args);
+          break;
         case "bot/turn/send":
           value = await this.rpcTurnSend(conn, session, frame.args);
           break;
@@ -988,6 +996,10 @@ export class BotWssServer {
     assertAccess();
     const searchGitHubConnections = this.#options.searchGitHubConnections;
     const google = this.#options.google;
+    const officeCli = this.#options.officeCli;
+    const officeGrants = officeCli && session.context.officeCli && session.scope.permissions.connectors
+      ? (["feishu", "wecom"] as const).flatMap(connector => officeCli.granted(session, connector).map(service => ({ connector, service })))
+      : [];
     const showGoogleHints = session.context.googleConnection === true && session.context.turnSources === true;
     const googleServices = session.scope.permissions.connectors
       ? (showGoogleHints ? BOT_GOOGLE_SERVICES : google?.availableServices(session))
@@ -1019,6 +1031,23 @@ export class BotWssServer {
           return result;
         },
       } } : {}),
+      ...(officeCli && officeGrants.length ? {
+        officeCli: {
+          grants: officeGrants,
+          isAvailable: (connector: "feishu" | "wecom", service: "calendar" | "docs" | "doc") => {
+            assertAccess("connectors");
+            return officeCli.granted(session, connector).includes(service);
+          },
+          execute: async (request: { connector: "feishu" | "wecom"; service: "calendar" | "docs" | "doc"; query?: string }, signal: AbortSignal) => {
+            assertAccess("connectors");
+            signal.throwIfAborted();
+            const result = await officeCli.execute(session, request, signal);
+            signal.throwIfAborted();
+            assertAccess("connectors");
+            return result;
+          },
+        },
+      } : {}),
       ...(searchGitHubConnections && session.scope.permissions.connectors ? {
         searchGitHubConnections: async (query, signal) => {
           assertAccess("connectors");

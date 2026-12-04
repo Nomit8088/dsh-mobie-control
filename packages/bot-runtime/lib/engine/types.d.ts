@@ -1,4 +1,4 @@
-import type { BotAttachmentRef, BotConnectionSearchResponse, BotConnectorHint, BotConfirmClosedReason, BotConfirmDecision, BotDeliverableSummary, BotGoogleService, BotHistoryArgs, BotHistoryPage, BotPendingConfirmation, BotSchedule, BotScheduleCreateArgs, BotScheduleUpdateArgs, BotTurnSource, BotTurnTerminalStatus, BotTurnUsage, BotWireError } from "@dsh-mobile/protocol";
+import type { BotAttachmentRef, BotConnectionSearchResponse, BotConnectorHint, BotConfirmClosedReason, BotConfirmDecision, BotDeliverableSummary, BotGoogleService, OfficeCliConnector, OfficeCliService, BotHistoryArgs, BotHistoryPage, BotPendingConfirmation, BotSchedule, BotScheduleCreateArgs, BotScheduleUpdateArgs, BotTurnSource, BotTurnTerminalStatus, BotTurnUsage, BotWireError } from "@dsh-mobile/protocol";
 import type { BotGoogleToolRequest } from "../google-connections.ts";
 import type { BotActorScope } from "../types.ts";
 export type BotScheduleInput = BotScheduleCreateArgs;
@@ -74,6 +74,23 @@ export interface BotSendTurnInput {
         readonly isAvailable?: (service: BotGoogleService) => boolean;
         readonly execute: (request: BotGoogleToolRequest, signal: AbortSignal) => Promise<readonly {
             readonly id?: string;
+            readonly title: string;
+            readonly url?: string;
+            readonly excerpt: string;
+        }[]>;
+    };
+    /** Feishu and WeCom reads for services granted to this Bot. */
+    readonly officeCli?: {
+        readonly grants: readonly {
+            readonly connector: OfficeCliConnector;
+            readonly service: OfficeCliService;
+        }[];
+        readonly isAvailable?: (connector: OfficeCliConnector, service: OfficeCliService) => boolean;
+        readonly execute: (request: {
+            readonly connector: OfficeCliConnector;
+            readonly service: OfficeCliService;
+            readonly query?: string;
+        }, signal: AbortSignal) => Promise<readonly {
             readonly title: string;
             readonly url?: string;
             readonly excerpt: string;

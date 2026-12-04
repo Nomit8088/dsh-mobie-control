@@ -37,6 +37,7 @@ import {
   type BotToolMap,
 } from "../capabilities/registry.ts";
 import type { BotSandboxFs } from "../capabilities/sandbox-fs.ts";
+import { createOfficeCliTool } from "../capabilities/office-cli.ts";
 import {
   createGitHubConnectionSearchTool,
   createGoogleConnectionTool,
@@ -766,7 +767,7 @@ export class MastraEngine implements BotEngine {
         throw error;
       }
 
-      assembled = await this.assembleTurnTools(bot, scope, controller.signal, assertAccess, undefined, undefined, true);
+      assembled = await this.assembleTurnTools(bot, scope, controller.signal, assertAccess, undefined, undefined, undefined, true);
       const personalInstructions = this.#ledger.getPersonalSettings(owner.botId, owner.accountId).instructions;
       const requestContext: Record<string, unknown> = {
         [RC_MODEL]: model,
@@ -880,6 +881,7 @@ export class MastraEngine implements BotEngine {
     assertAccess?: BotSendTurnInput["assertAccess"],
     searchGitHubConnections?: BotSendTurnInput["searchGitHubConnections"],
     google?: BotSendTurnInput["google"],
+    officeCli?: BotSendTurnInput["officeCli"],
     unattended = false,
   ): Promise<{ tools: BotToolMap; cleanup: () => Promise<void> }> {
     const searchCfg = resolveBotSearchOptions(bot.botId, this.#options.searchByBot, this.#options.defaultSearch);
@@ -943,6 +945,12 @@ export class MastraEngine implements BotEngine {
         });
       }
 
+      if (officeCli && assertAccess && scope.permissions.connectors && !unattended) {
+        assembled.bot_office_cli_read = createOfficeCliTool({
+          scope, ledger: this.#ledger, officeCli, timeoutMs: searchCfg?.timeoutMs, signal, now: this.#now,
+        });
+      }
+
       // Wrap tool execution with synchronous access re-check before invoking tool body.
       const fencedTools: BotToolMap = {};
       for (const [key, tool] of Object.entries(assembled)) {
@@ -958,7 +966,7 @@ export class MastraEngine implements BotEngine {
               ? "browser"
               : key.startsWith("bot_schedule_")
                 ? "schedules"
-                : key === "bot_github_connection_search" || key === "bot_google_workspace"
+                : key === "bot_github_connection_search" || key === "bot_google_workspace" || key === "bot_office_cli_read"
                   ? "connectors"
                   : undefined;
         const wrapped = Object.create(Object.getPrototypeOf(tool)) as typeof tool;
@@ -1159,7 +1167,7 @@ export class MastraEngine implements BotEngine {
       await this.ensureMainThread(scope.botId, scope.accountId);
       assertAccess?.();
 
-      const assembled = await this.assembleTurnTools(bot, scope, turnController.signal, assertAccess, input.searchGitHubConnections, input.google);
+      const assembled = await this.assembleTurnTools(bot, scope, turnController.signal, assertAccess, input.searchGitHubConnections, input.google, input.officeCli);
       toolsCleanup = assembled.cleanup;
       assertAccess?.();
       turnController.signal.throwIfAborted();

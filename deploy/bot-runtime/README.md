@@ -87,6 +87,12 @@
 3. 在 Bot 域名的反代配置中加入 [Google 回调路由](./Caddyfile.bot.example)，关闭该路由的访问日志以免写入 OAuth 授权码和 `state`。重建并启动 Bot 节点。Google 需账号在 Gateway 获授 `connectors` 权限。四项全部省略时节点关闭 Google。
 4. 在 Cetus 打开「Bot 设置与详情 → Google」，选择要连接的服务，完成 Google 同意页并返回 Cetus，然后为该 Bot 保存访问权限。可在聊天里试问「查找标题包含预算的 Drive 文件」或「我接下来有哪些日程」。[App 使用](../../docs/app/usage.md#连接应用)
 
+## 飞书与企业微信
+
+节点可以挂官方 `lark-cli` 和 `wecom-cli`，只给当前 Bot 做只读查询。登录态放在 `bots/<botId>/users/<accountId>/cli-auth/<feishu|wecom>`，不进附件、交付物或下载目录，也不进聊天记录。模型不能拼命令，也不能看到令牌。
+
+飞书需要同时设置 `BOT_FEISHU_CLI`、`BOT_FEISHU_APP_ID` 和 `BOT_FEISHU_APP_SECRET_FILE`。应用只申请 `calendar:calendar:readonly` 和 `search:docs:read`。企业微信只需要 `BOT_WECOM_CLI`，扫码绑定后只能搜索文档。账号还要在 Gateway 打开 `connectors`。保存访问范围之后，交互回合才能读取；定时任务不带这两个工具。Linux 上 CLI 会把凭据写进上述目录。不要把二进制指到会改 PATH 或接受任意参数的包装脚本。[App 使用](../../docs/app/usage.md#飞书与企业微信)
+
 ## 一致性在线备份与恢复
 
 使用 Node 24 内置 `node:sqlite` 对运行中的 `ledger.sqlite` 与 `mastra.sqlite` 生成一致性快照并执行 `PRAGMA integrity_check`：

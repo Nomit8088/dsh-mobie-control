@@ -8,6 +8,7 @@ import { resolveBotSearchOptions } from "./capabilities/search.js";
 import { projectUserBotDescriptor, resolveBotBrowserConfig, validateBotRuntimeConfig, } from "./config.js";
 import { MastraEngine } from "./engine/mastra-engine.js";
 import { BotGoogleConnections } from "./google-connections.js";
+import { BotOfficeCliConnections } from "./office-cli-connections.js";
 import { BotLedger } from "./ledger.js";
 import { BotModelCatalogManager } from "./model-catalog.js";
 import { BotNotificationPublisher } from "./notifications.js";
@@ -151,9 +152,19 @@ export function createBotRuntimeServer(options) {
             throw new BotError("capability/unavailable", "Google is unavailable for this account");
         }
     }, () => getTime().now);
+    const officeCli = options.officeCli && new BotOfficeCliConnections(options.officeCli, ledger.officeCli, sandbox, session => {
+        const access = admission.checkRuntimeAccess(session);
+        if (!access.allowed)
+            throw new BotError(access.code);
+        const accountPolicy = admission.getAccountPolicy(access.policy, session.accountId);
+        if (!session.scope.permissions.connectors || !accountPolicy?.permissions.connectors) {
+            throw new BotError("capability/unavailable", "Office CLI is unavailable for this account");
+        }
+    }, () => getTime().now);
     const server = new BotWssServer({
         admission,
         google,
+        officeCli,
         engine,
         ledger,
         sandbox,
@@ -295,6 +306,7 @@ export function createBotRuntimeServer(options) {
                 await notificationsRef.stop();
             }
             google?.close();
+            officeCli?.close();
             await server.close();
             await engine.stop();
             if (browser) {

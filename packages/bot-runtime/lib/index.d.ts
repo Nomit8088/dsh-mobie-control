@@ -7,6 +7,7 @@ import { type BotSearchCapabilityOptions } from "./capabilities/search.ts";
 import { type BotBrowserConfig, type BotRuntimeConfig } from "./config.ts";
 import { MastraEngine, type BotModelResolver } from "./engine/mastra-engine.ts";
 import { type BotGoogleOptions } from "./google-connections.ts";
+import { type BotOfficeCliOptions } from "./office-cli-connections.ts";
 import { BotLedger, type SchedulePrepareDecisionEvent } from "./ledger.ts";
 import { BotModelCatalogManager } from "./model-catalog.ts";
 import { BotNotificationPublisher } from "./notifications.ts";
@@ -64,6 +65,7 @@ export interface BotRuntimeServerOptions {
     readonly searchByBot?: Readonly<Record<string, BotSearchCapabilityOptions>>;
     readonly defaultSearch?: BotSearchCapabilityOptions;
     readonly google?: BotGoogleOptions;
+    readonly officeCli?: BotOfficeCliOptions;
     readonly browserManager?: BotBrowserManager;
     readonly browser?: BotRuntimeBrowserOptions;
     readonly browserToolsProvider?: BotBrowserToolsProvider;

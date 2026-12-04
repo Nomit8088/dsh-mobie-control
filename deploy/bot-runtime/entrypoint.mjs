@@ -53,6 +53,26 @@ function readGoogleOptions() {
     encryptionKey: Buffer.from(encodedKey, "base64url") };
 }
 
+function readOfficeCliOptions() {
+  const feishuBin = process.env.BOT_FEISHU_CLI;
+  const feishuAppId = process.env.BOT_FEISHU_APP_ID;
+  const feishuSecretFile = process.env.BOT_FEISHU_APP_SECRET_FILE;
+  const wecomBin = process.env.BOT_WECOM_CLI;
+  const feishuRequested = Boolean(feishuBin || feishuAppId || feishuSecretFile);
+  if (feishuRequested && (!feishuBin || !feishuAppId || !feishuSecretFile)) {
+    throw new Error("Set BOT_FEISHU_CLI, BOT_FEISHU_APP_ID and BOT_FEISHU_APP_SECRET_FILE together");
+  }
+  if (!feishuRequested && !wecomBin) return undefined;
+  return {
+    ...(feishuRequested ? { feishu: {
+      bin: feishuBin,
+      appId: feishuAppId,
+      appSecret: readFileSync(feishuSecretFile, "utf8").trim(),
+    } } : {}),
+    ...(wecomBin ? { wecom: { bin: wecomBin } } : {}),
+  };
+}
+
 async function main() {
   const configPath = process.env.BOT_CONFIG_PATH || "/etc/cetus-bot/bots.json";
   const keyPath = process.env.BOT_NODE_KEY_PATH || "/etc/cetus-bot/node-ed25519.pem";
@@ -85,6 +105,7 @@ async function main() {
     nodeKeyPair,
     defaultSearch,
     google: readGoogleOptions(),
+    officeCli: readOfficeCliOptions(),
     platformSync: {
       enabled: true,
       autoStart: true,

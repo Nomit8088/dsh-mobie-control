@@ -1,6 +1,7 @@
 /** Bot WebSocket handshake, RPC frames, and event encoding. */
 import { BOT_ALLOWED_ATTACHMENT_MIME_TYPES, BOT_CAPABILITY_PACKS, BOT_CAP_CHAT_FEATURES, BOT_CAP_RECENT_HISTORY, BOT_CAP_TURN_STATUS, BOT_CHAT_ATTACHMENT_MIME_TYPES, BOT_DEFAULT_LIMITS, BOT_ERROR_DEFINITIONS, BOT_HANDSHAKE_REJECT_CODES, BOT_MAX_MODELS_PER_NODE, BOT_PROTOCOL_PATH, BOT_PROTOCOL_VERSION, BOT_REASONING_EFFORTS, BotError, botCanonicalJson, botSigningBytes, checkArray, checkBotAuthEpoch, checkBotBinding, checkBotCapabilityPack, checkBotPersonalInstructions, checkBotSigned, isAccountId, isBotBindingId, isBotId, isBotNodeId, isCapName, isDeviceId, isLeaseId, isModelId, isPlainRecord, isRegistrationId, isSha256Hex, literal, nullable, oneOf, parseBotBinding, parseBotHandshakeChallenge, parseBotSigned, positiveInt, sameBotAudience, } from "./bot-contracts.js";
 import { BOT_CAP_GOOGLE_CONNECTION, parseBotGoogleConnectionRequest, } from "./bot-google.js";
+import { BOT_CAP_OFFICE_CLI, isBotOfficeCliContext, parseBotOfficeCliConnectionRequest, } from "./bot-office-cli.js";
 import { BOT_CAP_TURN_SOURCES, isBotConnectorHints, isBotTurnSources, } from "./bot-turn-sources.js";
 import { platformParseData } from "./platform-data.js";
 import { checkPlatformWindow } from "./platform-sign.js";
@@ -17,6 +18,7 @@ export const BOT_RPC_METHODS = [
     "bot/personal/settings/get",
     "bot/personal/settings/set",
     "bot/google/connection",
+    "bot/office-cli/connection",
     "bot/schedule/list",
     "bot/schedule/create",
     "bot/schedule/update",
@@ -257,11 +259,13 @@ const checkBotChatFeatures = v => platformExact(v, {
 const checkBotContextV1 = v => {
     if (!isPlainRecord(v))
         return false;
-    const { modelEfforts, selectedReasoningEffort, googleConnection, chatFeatures, turnStatus, recentHistory, turnSources, ...rest } = v;
+    const { modelEfforts, selectedReasoningEffort, googleConnection, officeCli, chatFeatures, turnStatus, recentHistory, turnSources, ...rest } = v;
     if (!checkBotContextBase(rest))
         return false;
     const context = rest;
     if (Object.hasOwn(v, "googleConnection") && (googleConnection !== true || !context.negotiatedCaps.includes(BOT_CAP_GOOGLE_CONNECTION)))
+        return false;
+    if (Object.hasOwn(v, "officeCli") && (!context.negotiatedCaps.includes(BOT_CAP_OFFICE_CLI) || !isBotOfficeCliContext(officeCli)))
         return false;
     if (Object.hasOwn(v, "turnStatus") && (turnStatus !== true || !context.negotiatedCaps.includes(BOT_CAP_TURN_STATUS)))
         return false;
@@ -566,6 +570,12 @@ export function parseBotRpcArgs(method, rawArgs) {
             const request = parseBotGoogleConnectionRequest(args);
             if (!request)
                 throw new BotError("protocol/args-invalid", "invalid Google connection request");
+            return request;
+        }
+        case "bot/office-cli/connection": {
+            const request = parseBotOfficeCliConnectionRequest(args);
+            if (!request)
+                throw new BotError("protocol/args-invalid", "invalid office CLI connection request");
             return request;
         }
         case "bot/schedule/list": {

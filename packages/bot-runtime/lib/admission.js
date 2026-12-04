@@ -1,5 +1,5 @@
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, sign as cryptoSign, verify as cryptoVerify, } from "node:crypto";
-import { BOT_CAP_BROWSER, BOT_CAP_CHAT_FEATURES, BOT_CAP_PERSONAL_SETTINGS, BOT_CAP_GOOGLE_CONNECTION, BOT_CAP_REASONING, BOT_CAP_RECENT_HISTORY, BOT_CAP_SCHEDULES, BOT_CAP_SEARCH, BOT_CAP_TURN_SOURCES, BOT_CAP_TURN_STATUS, BOT_CHAT_ATTACHMENT_MIME_TYPES, BOT_DEFAULT_LIMITS, BOT_PROTOCOL_PATH, BOT_PROTOCOL_VERSION, BotError, PLATFORM_CHALLENGE_LIFETIME_MS, b64urlDecode, b64urlEncode, botAuthEpochsEqual, botMainThreadId, botSigningBytes, checkPlatformTime, computeBotBindingId, computeBotOfferDigest, isBotChatImageMimeType, parseBotHandshakeFrame, verifyBotAppProof, verifyBotNodeProof, verifyBotSigned, } from "@dsh-mobile/protocol";
+import { BOT_CAP_BROWSER, BOT_CAP_CHAT_FEATURES, BOT_CAP_PERSONAL_SETTINGS, BOT_CAP_GOOGLE_CONNECTION, BOT_CAP_OFFICE_CLI, BOT_CAP_REASONING, BOT_CAP_RECENT_HISTORY, BOT_CAP_SCHEDULES, BOT_CAP_SEARCH, BOT_CAP_TURN_SOURCES, BOT_CAP_TURN_STATUS, BOT_CHAT_ATTACHMENT_MIME_TYPES, BOT_DEFAULT_LIMITS, BOT_PROTOCOL_PATH, BOT_PROTOCOL_VERSION, BotError, PLATFORM_CHALLENGE_LIFETIME_MS, b64urlDecode, b64urlEncode, botAuthEpochsEqual, botMainThreadId, botSigningBytes, checkPlatformTime, computeBotBindingId, computeBotOfferDigest, isBotChatImageMimeType, parseBotHandshakeFrame, verifyBotAppProof, verifyBotNodeProof, verifyBotSigned, } from "@dsh-mobile/protocol";
 import { getEffectiveBotDefinition, resolveEffectiveQuotas, } from "./config.js";
 import { BotModelCatalogManager } from "./model-catalog.js";
 // ---------------------------------------------------------------------------
@@ -578,8 +578,8 @@ export class BotAdmissionController {
     getActiveTurnSnapshot(botId, accountId) {
         return this.#getActiveTurnSnapshot ? this.#getActiveTurnSnapshot(botId, accountId) : null;
     }
-    createHandshakeSession(googleConnectionEnabled = false) {
-        return new BotNodeHandshakeSession(this, googleConnectionEnabled);
+    createHandshakeSession(googleConnectionEnabled = false, officeCli) {
+        return new BotNodeHandshakeSession(this, googleConnectionEnabled, officeCli);
     }
 }
 // ---------------------------------------------------------------------------
@@ -587,14 +587,16 @@ export class BotAdmissionController {
 // ---------------------------------------------------------------------------
 export class BotNodeHandshakeSession {
     googleConnectionEnabled;
+    officeCli;
     #controller;
     #stage = "offer";
     #expectedAppChallenge = null;
     #verifiedLease = null;
     #offerBinding = null;
     #offeredCaps = [];
-    constructor(controller, googleConnectionEnabled = false) {
+    constructor(controller, googleConnectionEnabled = false, officeCli) {
         this.googleConnectionEnabled = googleConnectionEnabled;
+        this.officeCli = officeCli;
         this.#controller = controller;
     }
     handleOffer(rawFrame) {
@@ -830,6 +832,8 @@ export class BotNodeHandshakeSession {
                 return scope.permissions.schedules;
             if (cap === BOT_CAP_GOOGLE_CONNECTION)
                 return this.googleConnectionEnabled && scope.permissions.connectors;
+            if (cap === BOT_CAP_OFFICE_CLI)
+                return this.officeCli !== undefined && scope.permissions.connectors;
             return true;
         });
         const context = {
@@ -845,6 +849,7 @@ export class BotNodeHandshakeSession {
             threadId: scope.threadId,
             negotiatedCaps,
             ...(negotiatedCaps.includes(BOT_CAP_GOOGLE_CONNECTION) ? { googleConnection: true } : {}),
+            ...(negotiatedCaps.includes(BOT_CAP_OFFICE_CLI) && this.officeCli ? { officeCli: this.officeCli } : {}),
             ...(negotiatedCaps.includes(BOT_CAP_TURN_STATUS) ? { turnStatus: true } : {}),
             ...(negotiatedCaps.includes(BOT_CAP_RECENT_HISTORY) ? { recentHistory: true } : {}),
             ...(negotiatedCaps.includes(BOT_CAP_TURN_SOURCES) ? { turnSources: true } : {}),

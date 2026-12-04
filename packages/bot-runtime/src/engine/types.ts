@@ -6,6 +6,8 @@ import type {
   BotConfirmDecision,
   BotDeliverableSummary,
   BotGoogleService,
+  OfficeCliConnector,
+  OfficeCliService,
   BotHistoryArgs,
   BotHistoryPage,
   BotPendingConfirmation,
@@ -107,6 +109,15 @@ export interface BotSendTurnInput {
       readonly url?: string;
       readonly excerpt: string;
     }[]>;
+  };
+  /** Feishu and WeCom reads for services granted to this Bot. */
+  readonly officeCli?: {
+    readonly grants: readonly { readonly connector: OfficeCliConnector; readonly service: OfficeCliService }[];
+    readonly isAvailable?: (connector: OfficeCliConnector, service: OfficeCliService) => boolean;
+    readonly execute: (
+      request: { readonly connector: OfficeCliConnector; readonly service: OfficeCliService; readonly query?: string },
+      signal: AbortSignal,
+    ) => Promise<readonly { readonly title: string; readonly url?: string; readonly excerpt: string }[]>;
   };
 }
 

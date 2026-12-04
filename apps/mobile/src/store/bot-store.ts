@@ -19,6 +19,7 @@ import {
   BOT_DEFAULT_LIMITS,
   BOT_CAP_CHAT_FEATURES,
   BOT_CAP_GOOGLE_CONNECTION,
+  BOT_CAP_OFFICE_CLI,
   BOT_CAP_PERSONAL_SETTINGS,
   BOT_CAP_REASONING,
   BOT_CAP_RECENT_HISTORY,
@@ -26,6 +27,7 @@ import {
   BOT_REASONING_EFFORTS,
   BotError,
   parseBotGoogleConnectionResponse,
+  parseBotOfficeCliConnectionResponse,
   parseBotPersonalMutation,
   parseBotPersonalSettings,
   parseBotTurnStatusResponse,
@@ -45,6 +47,8 @@ import {
   type BotDeliverableSummary,
   type BotGoogleConnectionRequest,
   type BotGoogleConnectionResponse,
+  type BotOfficeCliConnectionRequest,
+  type BotOfficeCliConnectionResponse,
   type BotHistoryItem,
   type BotHistoryPage,
   type BotPendingConfirmation,
@@ -1932,6 +1936,39 @@ export class BotStore {
     }
     const result = parseBotGoogleConnectionResponse(raw);
     if (!result || result.action !== request.action) throw new Error("Invalid Google connection response");
+    return result;
+  }
+
+  isCurrentOfficeCliConnection(context: BotContextV1): boolean {
+    const conn = this.connection;
+    return conn?.context === context
+      && conn.isOpen()
+      && this.snapshot.active?.connectionState === "connected"
+      && this.snapshot.active.context === context
+      && context.officeCli !== undefined
+      && context.negotiatedCaps.includes(BOT_CAP_OFFICE_CLI)
+      && this.registration?.registrationId === context.registrationId
+      && this.registration.epoch === context.authEpoch.registration
+      && this.owner !== null
+      && sameSession(this.owner, this.options.account.getAuthorizedSession())
+      && platformGenerationMatches(conn.generation, this.options.account.currentGeneration());
+  }
+
+  async officeCliConnection(
+    context: BotContextV1,
+    request: BotOfficeCliConnectionRequest,
+    signal?: AbortSignal,
+  ): Promise<BotOfficeCliConnectionResponse> {
+    const conn = this.connection;
+    if (!conn || signal?.aborted || !this.isCurrentOfficeCliConnection(context)) {
+      throw new BotError("capability/unavailable", "Office CLI settings require the current Bot connection");
+    }
+    const raw = await conn.rpc("bot/office-cli/connection", request, { signal });
+    if (signal?.aborted || !this.isCurrentOfficeCliConnection(context)) {
+      throw new BotError("turn/cancelled", "Office CLI settings connection changed");
+    }
+    const result = parseBotOfficeCliConnectionResponse(raw);
+    if (!result || result.action !== request.action) throw new Error("Invalid office CLI connection response");
     return result;
   }
 

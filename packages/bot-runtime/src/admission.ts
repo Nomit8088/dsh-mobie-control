@@ -13,6 +13,7 @@ import {
   BOT_CAP_CHAT_FEATURES,
   BOT_CAP_PERSONAL_SETTINGS,
   BOT_CAP_GOOGLE_CONNECTION,
+  BOT_CAP_OFFICE_CLI,
   BOT_CAP_REASONING,
   BOT_CAP_RECENT_HISTORY,
   BOT_CAP_SCHEDULES,
@@ -880,8 +881,8 @@ export class BotAdmissionController {
     return this.#getActiveTurnSnapshot ? this.#getActiveTurnSnapshot(botId, accountId) : null;
   }
 
-  createHandshakeSession(googleConnectionEnabled = false): BotNodeHandshakeSession {
-    return new BotNodeHandshakeSession(this, googleConnectionEnabled);
+  createHandshakeSession(googleConnectionEnabled = false, officeCli?: import("@dsh-mobile/protocol").BotOfficeCliContext): BotNodeHandshakeSession {
+    return new BotNodeHandshakeSession(this, googleConnectionEnabled, officeCli);
   }
 }
 
@@ -897,7 +898,11 @@ export class BotNodeHandshakeSession {
   #offerBinding: BotBinding | null = null;
   #offeredCaps: readonly string[] = [];
 
-  constructor(controller: BotAdmissionController, private readonly googleConnectionEnabled = false) {
+  constructor(
+    controller: BotAdmissionController,
+    private readonly googleConnectionEnabled = false,
+    private readonly officeCli?: import("@dsh-mobile/protocol").BotOfficeCliContext,
+  ) {
     this.#controller = controller;
   }
 
@@ -1172,6 +1177,7 @@ export class BotNodeHandshakeSession {
       if (cap === BOT_CAP_BROWSER) return scope.permissions.browser;
       if (cap === BOT_CAP_SCHEDULES) return scope.permissions.schedules;
       if (cap === BOT_CAP_GOOGLE_CONNECTION) return this.googleConnectionEnabled && scope.permissions.connectors;
+      if (cap === BOT_CAP_OFFICE_CLI) return this.officeCli !== undefined && scope.permissions.connectors;
       return true;
     });
 
@@ -1188,6 +1194,7 @@ export class BotNodeHandshakeSession {
       threadId: scope.threadId,
       negotiatedCaps,
       ...(negotiatedCaps.includes(BOT_CAP_GOOGLE_CONNECTION) ? { googleConnection: true as const } : {}),
+      ...(negotiatedCaps.includes(BOT_CAP_OFFICE_CLI) && this.officeCli ? { officeCli: this.officeCli } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_TURN_STATUS) ? { turnStatus: true as const } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_RECENT_HISTORY) ? { recentHistory: true as const } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_TURN_SOURCES) ? { turnSources: true as const } : {}),

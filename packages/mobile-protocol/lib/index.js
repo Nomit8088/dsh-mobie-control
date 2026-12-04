@@ -38,4 +38,5 @@ export * from "./push-webhook.js";
 export * from "./bot.js";
 export * from "./bot-connections.js";
 export * from "./bot-google.js";
+export * from "./bot-office-cli.js";
 export * from "./bot-turn-sources.js";

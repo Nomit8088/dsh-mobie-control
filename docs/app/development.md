@@ -84,6 +84,7 @@ CETUS_GRADLE_MIRROR=https://mirrors.cloud.tencent.com/gradle \
 - [平台账号客户端](../../apps/mobile/src/agent/platform-account.ts)从登录、刷新和自助资料接口读取账号，经[会话契约](../../apps/mobile/src/contracts/platform-session.ts)验证后单独缓存，并与当前登录及设备身份核对。原生账号页可改名和改密。写入需要 `app-register` 设备证明，改密先写安全存储退役标记，返回后关闭原登录和业务作用域。接口见[自助资料和密码](../shared/platform.md#自助资料和密码)。
 - 个人与托管 Bot 设置共用[连接器入口和目录](../../apps/mobile/src/screens/AppConnectionsScreen.tsx)。已接入的连接器在 Bot 设置中提供直达入口，「更多连接器」展示目录。账号入口管理连接，Bot 入口按当前 `nodeId` 和 `botId` 读写仓库授权。浏览器返回与设备证明沿用[连接状态钩子](../../apps/mobile/src/screens/useAppConnections.ts)。[平台接口](../shared/platform.md#应用连接与-github-回调)
 - Google 页通过当前 Bot 的 [`bot/google/connection`](../../packages/mobile-protocol/src/bot-google.ts) 管理节点账号与逐 Bot 授权。只有协商能力且接到显式支持标记时 App 才发送 RPC。处理期按账号、设备登记和 Bot 授权代次隔离，系统浏览器完成后在原作用域核对结果。[节点与 OAuth 配置](../../deploy/bot-runtime/README.md#google-连接器)
+- 飞书和企业微信页通过 [`bot/office-cli/connection`](../../packages/mobile-protocol/src/bot-office-cli.ts) 管理当前 Bot 的登录和只读范围。App 同时要求能力位和 `officeCli` 里的对应标记。授权地址和二维码只留在设置页。[节点配置](../../deploy/bot-runtime/README.md#飞书与企业微信)
 - [NAS 文件页](../../apps/mobile/src/screens/PlatformNasScreen.tsx)只在选定实例的 `host/info` 公布 `nas/read/v1` 时进入读取流程。目录及文件请求随原连接、账号和页面代次失效。文件按版本分片读取，复用离线查看器及 Android 保存入口。
 - [通知设置适配器](../../apps/mobile/src/native/notification-settings.ts)复用已安装原生模块读取 Android 应用通知总开关、通道、后台服务和系统限制，页面进入及 App 回到前台时刷新。旧包缺少读数时保留未知，打开通知设置失败时由 React Native 尝试打开应用详情。支持本机试发，以及逐台持久化的后台连接和提醒偏好。[现状表](../shared/feature-matrix.md#当前实现)
 

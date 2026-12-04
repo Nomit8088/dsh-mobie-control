@@ -27,6 +27,7 @@ import {
   type TrustState,
 } from "@dsh-mobile/protocol";
 import { BotGoogleStore } from "./google-store.ts";
+import { BotOfficeCliStore } from "./office-cli-store.ts";
 
 export const TURN_NOT_DISPATCHED_ERROR_CODE = "turn/not-dispatched";
 
@@ -356,6 +357,7 @@ function sanitizeAuditField(value: string | null | undefined, maxLen: number): s
 export class BotLedger {
   readonly #db: DatabaseSync;
   readonly google: BotGoogleStore;
+  readonly officeCli: BotOfficeCliStore;
   #closed = false;
   #onUsageChanged?: () => void;
 
@@ -373,6 +375,7 @@ export class BotLedger {
     this.#db.exec("PRAGMA foreign_keys = ON;");
     this.#db.exec("PRAGMA busy_timeout = 5000;");
     this.google = new BotGoogleStore(this.#db);
+    this.officeCli = new BotOfficeCliStore(this.#db);
     this.#db.exec(`
       CREATE TABLE IF NOT EXISTS node_trust_state (
         id INTEGER PRIMARY KEY CHECK (id = 1),

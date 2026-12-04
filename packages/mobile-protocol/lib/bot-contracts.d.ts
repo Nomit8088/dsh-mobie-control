@@ -1,4 +1,5 @@
 /** Shared Bot identities, signed envelopes, and business data types. */
+import { type BotOfficeCliContext } from "./bot-office-cli.ts";
 import { type BotConnectorHint, type BotTurnSource } from "./bot-turn-sources.ts";
 import { type PlatformTime, type PlatformVerify } from "./platform-sign.ts";
 import { type TrustKeyset } from "./trust-keys.ts";
@@ -215,6 +216,10 @@ export declare const BOT_ERROR_DEFINITIONS: {
     readonly "google/connection-conflict": {
         readonly retryable: false;
         readonly message: "Google connection changed since it was loaded";
+    };
+    readonly "office-cli/connection-conflict": {
+        readonly retryable: false;
+        readonly message: "Office CLI connection changed since it was loaded";
     };
     readonly "authority/unavailable": {
         readonly retryable: true;
@@ -670,6 +675,8 @@ export interface BotContextV1 {
     readonly selectedReasoningEffort?: BotReasoningEffort | null;
     /** Explicit node support. Older runtimes can echo the requested capability without supporting it. */
     readonly googleConnection?: true;
+    /** Explicit node support. Requires {@link BOT_CAP_OFFICE_CLI}. Only configured connectors are present. */
+    readonly officeCli?: BotOfficeCliContext;
     /** Explicit node support. Requires {@link BOT_CAP_TURN_STATUS}. */
     readonly turnStatus?: true;
     /** Explicit node support. Requires {@link BOT_CAP_RECENT_HISTORY}. */

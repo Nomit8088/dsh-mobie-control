@@ -16,6 +16,8 @@ import {
   parseBotContextV1,
   parseBotGoogleConnectionRequest,
   parseBotGoogleConnectionResponse,
+  parseBotOfficeCliConnectionRequest,
+  parseBotOfficeCliConnectionResponse,
   BOT_DEFAULT_LIMITS,
   BOT_NODE_PROOF_PURPOSES,
   BOT_PROTOCOL_PATH,
@@ -1393,4 +1395,21 @@ test("Google authorization validates scopes, exact response records and browser 
   assert.deepEqual(parseBotGoogleConnectionResponse(connected), connected);
   assert.equal(parseBotGoogleConnectionResponse({ ...connected, connection: { ...connected.connection, grantedServices: ["gmail"] } }), null);
   assert.equal(parseBotGoogleConnectionResponse({ ...connected, connection: { ...connected.connection, refreshToken: "secret" } }), null);
+});
+
+test("office CLI authorization keeps QR bytes and Feishu URLs on the connection response only", () => {
+  const feishu = { action: "start", connector: "feishu", services: ["calendar", "docs"] };
+  assert.deepEqual(parseBotRpcArgs("bot/office-cli/connection", feishu), feishu);
+  assert.equal(parseBotOfficeCliConnectionRequest({ action: "start", connector: "feishu", services: ["doc"] }), null);
+  assert.equal(parseBotOfficeCliConnectionRequest({ action: "start", connector: "wecom", services: ["calendar"] }), null);
+  const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+  const reply = { action: "start", connector: "feishu", attemptId: "A".repeat(22), expiresAt: 2_000,
+    challenge: { kind: "url", url: "https://accounts.feishu.cn/oauth/v2/authorize?user_code=ABCD", qrPngBase64: png } };
+  assert.deepEqual(parseBotOfficeCliConnectionResponse(reply), reply);
+  assert.equal(parseBotOfficeCliConnectionResponse({ ...reply, challenge: { ...reply.challenge, url: "https://evil.example/login" } }), null);
+  assert.equal(parseBotOfficeCliConnectionResponse({ ...reply, challenge: { kind: "qr", qrPngBase64: png }, connector: "feishu" }), null);
+  const wecom = { action: "start", connector: "wecom", attemptId: reply.attemptId, expiresAt: 2_000,
+    challenge: { kind: "qr", qrPngBase64: png } };
+  assert.deepEqual(parseBotOfficeCliConnectionResponse(wecom), wecom);
+  assert.equal(parseBotOfficeCliConnectionResponse({ ...wecom, deviceCode: "secret" }), null);
 });

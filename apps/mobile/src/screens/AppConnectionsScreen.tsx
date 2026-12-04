@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 import { Keyboard, Modal, ScrollView, Text } from "react-native";
-import type { ConnectorId } from "@dsh-mobile/protocol";
+import type { ConnectorId, OfficeCliConnector } from "@dsh-mobile/protocol";
 
 import type { PlatformAccountClient } from "../agent/platform-account.ts";
 import type { PlatformSessionRecord } from "../contracts/platform-session.ts";
@@ -14,6 +14,7 @@ import { SheetRow } from "../ui/codex/Sheet.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
 import { AppConnectionManagement } from "./AppConnectionManagement.tsx";
 import { BotGoogleConnectionScreen } from "./BotGoogleConnectionScreen.tsx";
+import { BotOfficeCliConnectionScreen } from "./BotOfficeCliConnectionScreen.tsx";
 import { connectionBotResources, sameConnectionBot, type ConnectionBotTarget } from "./app-connections-model.ts";
 import { useAppConnections } from "./useAppConnections.ts";
 
@@ -23,9 +24,12 @@ interface CatalogApp {
   readonly icon: typeof GlobeIcon;
   readonly authorization?: string;
   readonly connectorId?: ConnectorId;
+  readonly office?: OfficeCliConnector;
 }
 
 const google = { title: "Google", subtitle: "只读访问 Gmail、Calendar 和 Drive", icon: GlobeIcon };
+const feishu = { title: "飞书", subtitle: "只读日历和云文档", icon: GlobeIcon, office: "feishu" as const };
+const wecom = { title: "企业微信", subtitle: "只读搜索文档", icon: ChatBubbleIcon, office: "wecom" as const };
 const catalog: ReadonlyArray<{ title: string; apps: readonly CatalogApp[] }> = [
   { title: "开发", apps: [
     { title: "GitHub", subtitle: "检索选定仓库的 Issue 和 PR", icon: CodeBracketsIcon, connectorId: "github", authorization: "GitHub 账号授权" },
@@ -41,7 +45,7 @@ const catalog: ReadonlyArray<{ title: string; apps: readonly CatalogApp[] }> = [
   ] },
 ];
 
-const botCatalog: typeof catalog = [{ title: "效率", apps: [google] }, ...catalog];
+const botCatalog: typeof catalog = [{ title: "效率", apps: [google, feishu, wecom] }, ...catalog];
 const implementedConnectors = catalog.flatMap(group => group.apps.filter(app => app.connectorId !== undefined));
 const noSubscription = () => () => {};
 const noRegistration = () => null;
@@ -52,12 +56,14 @@ function sessionScope(session: PlatformSessionRecord | null) {
 }
 
 export interface BotConnectorRoute {
-  readonly initialConnectorId?: ConnectorId | "google";
+  readonly initialConnectorId?: ConnectorId | "google" | OfficeCliConnector;
 }
 
 export function BotConnectorSettingsRows({ onOpen }: { onOpen: (route: BotConnectorRoute) => void }) {
   return <>
     <SheetRow title={google.title} note={google.subtitle} onPress={() => onOpen({ initialConnectorId: "google" })} />
+    <SheetRow title={feishu.title} note={feishu.subtitle} onPress={() => onOpen({ initialConnectorId: "feishu" })} />
+    <SheetRow title={wecom.title} note={wecom.subtitle} onPress={() => onOpen({ initialConnectorId: "wecom" })} />
     {implementedConnectors.map(app => (
       <SheetRow key={app.connectorId} title={app.title} note={app.subtitle}
         onPress={() => onOpen({ initialConnectorId: app.connectorId })} />
@@ -80,6 +86,8 @@ export function AppConnectionsModal({ client, target, initialConnectorId, onClos
   const scope = sessionScope(session);
   const [openedScope] = useState(scope);
   const [catalogGoogleOpen, setCatalogGoogleOpen] = useState(false);
+  const [catalogOffice, setCatalogOffice] = useState<OfficeCliConnector | null>(null);
+  const officeConnector = initialConnectorId === "feishu" || initialConnectorId === "wecom" ? initialConnectorId : catalogOffice;
   const isCurrent = useCallback(() => openedScope !== null && sessionScope(client.getAuthorizedSession()) === openedScope
     && registration === getRegistration(), [client, getRegistration, openedScope, registration]);
   useEffect(() => {
@@ -87,6 +95,10 @@ export function AppConnectionsModal({ client, target, initialConnectorId, onClos
   }, [onClose, openedScope, scope]);
   if (!session || scope !== openedScope) return null;
   const pageKey = JSON.stringify([registration?.registrationId, registration?.epoch, target?.nodeId, target?.botId, initialConnectorId]);
+  if (target && officeConnector) {
+    return <BotOfficeCliConnectionScreen key={pageKey} store={botStore ?? null} target={target} connector={officeConnector}
+      isCurrent={isCurrent} onClose={initialConnectorId === officeConnector ? onClose : () => setCatalogOffice(null)} />;
+  }
   if (target && (initialConnectorId === "google" || catalogGoogleOpen)) {
     return <BotGoogleConnectionScreen key={pageKey} store={botStore ?? null} target={target} isCurrent={isCurrent}
       onClose={initialConnectorId === "google" ? onClose : () => setCatalogGoogleOpen(false)} />;
@@ -94,10 +106,11 @@ export function AppConnectionsModal({ client, target, initialConnectorId, onClos
   return <AppConnectionsScreen key={pageKey}
     client={client} loginSessionId={session.loginSessionId} registrationId={registration?.registrationId ?? null} isCurrent={isCurrent}
     accountName={profile?.accountId === session.accountId ? profile.displayName : "当前账号"}
-    target={target} initialConnectorId={initialConnectorId} onClose={onClose} onOpenGoogle={() => setCatalogGoogleOpen(true)} />;
+    target={target} initialConnectorId={initialConnectorId} onClose={onClose} onOpenGoogle={() => setCatalogGoogleOpen(true)}
+    onOpenOffice={setCatalogOffice} />;
 }
 
-function AppConnectionsScreen({ client, loginSessionId, registrationId, isCurrent, accountName, target, initialConnectorId, onClose, onOpenGoogle }: BotConnectorRoute & {
+function AppConnectionsScreen({ client, loginSessionId, registrationId, isCurrent, accountName, target, initialConnectorId, onClose, onOpenGoogle, onOpenOffice }: BotConnectorRoute & {
   client: PlatformAccountClient;
   loginSessionId: string;
   registrationId: string | null;
@@ -106,6 +119,7 @@ function AppConnectionsScreen({ client, loginSessionId, registrationId, isCurren
   target?: ConnectionBotTarget;
   onClose: () => void;
   onOpenGoogle: () => void;
+  onOpenOffice: (connector: OfficeCliConnector) => void;
 }) {
   const view = useAppConnections({ client, loginSessionId, registrationId, isCurrent });
   const data = view.directory.state === "ready" ? view.directory.data : null;
@@ -209,6 +223,8 @@ function AppConnectionsScreen({ client, loginSessionId, registrationId, isCurren
             {group.apps.map(app => {
               if (app === google) return <ManagementRow key={app.title} label={app.title} subtitle={app.subtitle} leading={icon(app)}
                 onPress={() => { Keyboard.dismiss(); onOpenGoogle(); }} />;
+              if (app.office) return <ManagementRow key={app.title} label={app.title} subtitle={app.subtitle} leading={icon(app)}
+                onPress={() => { Keyboard.dismiss(); onOpenOffice(app.office!); }} />;
               const linked = data?.connections.find(item => item.connectorId === app.connectorId);
               let state: string | undefined;
               if (!app.connectorId) state = "待接入";
