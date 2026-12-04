@@ -88,6 +88,16 @@ export declare class MastraEngine implements BotEngine {
     start(): Promise<void>;
     stop(): Promise<void>;
     private makeScheduleOps;
+    /**
+     * Builds the request context Mastra applies to a schedule wake.
+     * The worker only forwards `ifIdle.streamOptions.requestContext`, so tools,
+     * the selected model, and the actor scope have to travel in that plain object.
+     * Approval-gated tools are omitted: nobody is present to answer a confirmation card.
+     */
+    private bindScheduleRun;
+    private scheduleActorScope;
+    private releaseScheduleRun;
+    private releaseAllScheduleRuns;
     private assembleTurnTools;
     /**
      * The stored reasoning effort applies only to a turn on the stored model selection. It is re-checked against

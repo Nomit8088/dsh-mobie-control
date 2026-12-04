@@ -223,7 +223,7 @@ Gateway 继续作为唯一的公网账号与设备审核控制面，往下派生
    - **`mastra.sqlite`（`@mastra/libsql`，引擎执行存储）**：存储 Mastra 消息历史、Working/Observational Memory、Durable run 状态与 Mastra 调度表。
 3. **无跨库原子事务时的崩溃对账规则**：
    - **发送回合（`requestId` 幂等）**：先在 `ledger.sqlite` 持久写入 `intent(requestId, argsDigest, status='intent')` → 派发 Mastra 执行并标记 `dispatched` → 终态写入 `completed | cancelled | failed | incomplete`；若进程崩溃在 `dispatched`，重启对账标为 `unknown`，客户端须先拉取历史/状态对账，**绝不静默重放**；同 `requestId` 不同内容返回冲突错误；
-   - **定时任务 CRUD**：先在 `ledger.sqlite` 校验配额并落 `pending` 归属记录 → 调用 `mastra.schedules.create/pause/delete` → 更新 `ledger.sqlite` 状态；进程启动时执行一次性对账清理孤儿记录；每次触发前 `schedules.prepare` 必查 `ledger.sqlite` 与当前有效策略——**凡 `ledger` 无活跃记录或已退权，直接返回 `null` 跳过并异步补偿暂停**；
+   - **定时任务 CRUD**：先在 `ledger.sqlite` 校验配额并落 `pending` 归属记录 → 调用 `mastra.schedules.create/pause/delete` → 更新 `ledger.sqlite` 状态；进程启动时执行一次性对账清理孤儿记录；每次触发前 `schedules.prepare` 必查 `ledger.sqlite` 与当前有效策略——**凡 `ledger` 无活跃记录或已退权，直接返回 `null` 跳过并异步补偿暂停**。授权通过后，同一次 `prepare` 把该用户当前选择的模型（否则 `defaultModel`）和本回合只读工具放进唤醒 run 的 `requestContext`。需要确认卡片的工具（改定时任务、浏览器下载）不进入无人值守 run，避免挂起后无人批准；
    - **关于 `BotEngine` 可替换性的诚实边界**：`BotEngine` 隔离了协议、Gateway 与 App 对 Mastra API 的直接耦合；未来若更换内核，接口与上层代码可直接替换，但 `mastra.sqlite` 中已积累的聊天历史、记忆与调度表需要通过迁移脚本导出转换，并非“零迁移即插即换”。
 
 ### 5.3 `packages/bot-runtime` 目录与核心接口规划

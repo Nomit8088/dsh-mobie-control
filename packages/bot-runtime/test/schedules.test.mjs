@@ -3,7 +3,9 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, test } from "node:test";
+import { createTool } from "@mastra/core/tools";
 import { BotError, botMainThreadId, botResourceId } from "@dsh-mobile/protocol";
+import { z } from "zod";
 import {
   BotLedger,
   BotSandboxFs,
@@ -401,6 +403,118 @@ describe("M1 MastraEngine schedules, multi-user isolation, asUserTurn, and confi
         assert.equal(schedules[0].name, "morning-brief");
         assert.equal(schedules[0].cron, "0 9 * * *");
         assert.equal(schedules[0].threadId, botMainThreadId(botId, alice));
+      } finally {
+        await engine.stop();
+        ledger.close();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  test(
+    "schedule wake uses the selected model and executes read-only tools instead of emitting them as text",
+    { timeout: 30_000 },
+    async () => {
+      const dir = mkdtempSync(join(tmpdir(), "cetus-m1-sched-tools-"));
+      const nodeId = "bn_0123456789abcdef0123456789abcdef";
+      const botId = "bot_alpha";
+      const alice = "acc_alice";
+      const config = validateBotRuntimeConfig({
+        nodeId,
+        platformId: "plat_test",
+        platformOrigin: "https://platform.example.com",
+        dataDir: dir,
+        bots: [{
+          botId,
+          displayName: "Bot Alpha",
+          description: "Schedule tool test bot",
+          definitionRevision: 1,
+          systemPrompt: "Use tools.",
+          defaultModel: "mock/m1-fast",
+          allowedModels: ["mock/m1-fast", "mock/m1-user"],
+          capabilityPacks: ["core", "browser"],
+          quotas: { minScheduleIntervalSec: 1 },
+        }],
+      });
+      const ledger = new BotLedger(join(dir, "ledger.sqlite"));
+      const sandbox = new BotSandboxFs(dir);
+      const opened = [];
+      const seenToolNames = [];
+      const resolvedModels = [];
+      let step = 0;
+      const model = createScriptedLanguageModel((_mode, options) => {
+        const tools = options?.tools;
+        seenToolNames.push(Array.isArray(tools) ? tools.map(tool => tool?.name) : Object.keys(tools ?? {}));
+        const messages = Array.isArray(options?.prompt) ? options.prompt : [];
+        const last = messages[messages.length - 1];
+        step += 1;
+        if (last?.role !== "tool") {
+          return [
+            { type: "stream-start", warnings: [] },
+            {
+              type: "tool-call",
+              toolCallId: `call_open_${step}`,
+              toolName: "bot_browser_open",
+              input: JSON.stringify({ url: "https://hnrss.org/frontpage" }),
+              providerExecuted: false,
+            },
+            { type: "finish", finishReason: "tool-calls", usage: { inputTokens: 3, outputTokens: 2, totalTokens: 5 } },
+          ];
+        }
+        return [
+          { type: "stream-start", warnings: [] },
+          { type: "text-start", id: "t1" },
+          { type: "text-delta", id: "t1", delta: "HTTP 200" },
+          { type: "text-end", id: "t1" },
+          { type: "finish", finishReason: "stop", usage: { inputTokens: 4, outputTokens: 2, totalTokens: 6 } },
+        ];
+      });
+      const engine = new MastraEngine({
+        config,
+        ledger,
+        sandbox,
+        schedulerTickIntervalMs: 50,
+        modelResolver: modelId => {
+          resolvedModels.push(modelId);
+          return model;
+        },
+        browserToolsProvider: () => ({
+          bot_browser_open: createTool({
+            id: "bot_browser_open",
+            description: "Open a public page.",
+            inputSchema: z.object({ url: z.string() }),
+            requireApproval: false,
+            execute: async input => {
+              opened.push(input.url);
+              return { url: input.url, status: 200, title: "HN" };
+            },
+          }),
+          bot_browser_download: createTool({
+            id: "bot_browser_download",
+            description: "Download a file. Requires approval.",
+            inputSchema: z.object({ url: z.string() }),
+            requireApproval: true,
+            execute: async () => ({ ok: true }),
+          }),
+        }),
+      });
+      const scope = makeScope(nodeId, botId, alice, {
+        allowedModels: ["mock/m1-fast", "mock/m1-user"],
+        capabilityPacks: ["core", "browser"],
+      });
+      try {
+        await engine.start();
+        ledger.setGrantStatus(botId, alice, "enabled", 1);
+        ledger.setUserModel(botId, alice, "mock/m1-user", ["mock/m1-fast", "mock/m1-user"]);
+        await engine.createSchedule(scope, {
+          name: "hn-check",
+          cron: "* * * * * *",
+          prompt: "Open https://hnrss.org/frontpage with bot_browser_open and report the HTTP status.",
+        });
+        await waitUntil(() => opened.includes("https://hnrss.org/frontpage"), 15_000);
+        assert.ok(resolvedModels.includes("mock/m1-user"), `schedule used ${resolvedModels.join(",") || "no model"}`);
+        assert.ok(seenToolNames.some(names => names.includes("bot_browser_open")));
+        assert.equal(seenToolNames.some(names => names.includes("bot_browser_download") || names.includes("bot_schedule_create")), false);
       } finally {
         await engine.stop();
         ledger.close();

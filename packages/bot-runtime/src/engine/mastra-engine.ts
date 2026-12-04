@@ -61,6 +61,7 @@ import {
   type BotLedger,
   type PersonalBotDefinition,
   type SchedulePrepareDecisionEvent,
+  type SchedulePrepareHookContext,
 } from "../ledger.ts";
 import type { BotActorScope } from "../types.ts";
 import { injectTurnAttachmentContent, prepareTurnAttachmentContent, type TurnAttachmentContent } from "./attachment-content.ts";
@@ -367,6 +368,11 @@ export class MastraEngine implements BotEngine {
   }>();
   readonly #approvalWaiters = new Map<string, PendingApprovalWaiter>();
   readonly #mcpCleanups = new Set<() => Promise<void>>();
+  /** Per-schedule FIFO of tool cleanups for in-flight unattended wakes. */
+  readonly #scheduleRunCleanups = new Map<string, Array<() => Promise<void>>>();
+  /** Aborted only when the engine stops. Mastra's onFinish runs before the wake stream finishes. */
+  readonly #scheduleAborts = new Set<AbortController>();
+  readonly #scheduleCleanupTimers = new Set<NodeJS.Timeout>();
   #started = false;
   #stopped = false;
 
@@ -424,7 +430,21 @@ export class MastraEngine implements BotEngine {
       notifications: { dispatch: { enabled: false } },
       scheduler: { tickIntervalMs: options.schedulerTickIntervalMs ?? 500 },
       schedules: {
-        prepare: prepareHook as any,
+        prepare: (async (ctx: SchedulePrepareHookContext) => {
+          const decision = await prepareHook(ctx);
+          if (!decision) return null;
+          // Mastra wakes a threaded schedule with sendSignal and no turn request context.
+          // Without tools and the selected model, the run writes a tool call as plain text.
+          const requestContext = await this.bindScheduleRun(ctx.schedule.id);
+          if (!requestContext) return decision;
+          return {
+            ...decision,
+            ifIdle: {
+              behavior: "wake",
+              streamOptions: { requestContext },
+            },
+          };
+        }) as any,
         onFinish: evt => {
           const owner = this.#ledger.getScheduleOwner(evt.schedule.id);
           this.#options.onScheduleFinish?.({
@@ -436,6 +456,7 @@ export class MastraEngine implements BotEngine {
           });
         },
         onError: evt => {
+          void this.releaseScheduleRun(evt.schedule.id);
           this.#options.onScheduleError?.({
             scheduleId: evt.schedule.id,
             phase: evt.phase,
@@ -506,6 +527,7 @@ export class MastraEngine implements BotEngine {
         },
       }],
       ...(personal ? { maxRetries: 0 } : {}),
+      defaultOptions: { maxSteps: this.#options.maxSteps ?? 10 },
       model: ({ requestContext }: { requestContext: RequestContext }) => {
         const override = requestContext?.get(RC_MODEL as never) as string | undefined;
         const scope = requestContext?.get(RC_SCOPE as never) as BotActorScope | undefined;
@@ -662,6 +684,8 @@ export class MastraEngine implements BotEngine {
     this.#stopped = true;
     this.#started = false;
 
+    await this.releaseAllScheduleRuns();
+
     // Abort all in-flight turns & settle waiting approval promises
     for (const handle of this.#activeTurns.values()) {
       handle.abortReason = "shutdown";
@@ -696,6 +720,117 @@ export class MastraEngine implements BotEngine {
     };
   }
 
+  /**
+   * Builds the request context Mastra applies to a schedule wake.
+   * The worker only forwards `ifIdle.streamOptions.requestContext`, so tools,
+   * the selected model, and the actor scope have to travel in that plain object.
+   * Approval-gated tools are omitted: nobody is present to answer a confirmation card.
+   */
+  private async bindScheduleRun(scheduleId: string): Promise<Record<string, unknown> | null> {
+    const owner = this.#ledger.getScheduleOwner(scheduleId);
+    if (!owner || owner.status !== "active") return null;
+    const bot = this.getBotConfigOrThrow(owner.botId);
+    const scope = this.scheduleActorScope(bot, owner.accountId);
+    const controller = new AbortController();
+    const assertAccess = (requireSearch = false) => {
+      if (controller.signal.aborted) throw new BotError("turn/cancelled", "schedule run aborted");
+      if (!this.#admission) return;
+      if (!this.#admission.isPolicyFresh()) throw new BotError("authority/unavailable", "policy expired");
+      const access = this.#admission.checkScheduleAccess(owner.botId, owner.accountId);
+      if (!access.allowed) throw new BotError("permission/denied", `schedule access revoked: ${access.reason}`);
+      if (requireSearch && !scope.capabilityPacks.includes("search")) {
+        throw new BotError("capability/unavailable", "Search is unavailable for this Bot");
+      }
+    };
+    let assembled: { tools: BotToolMap; cleanup: () => Promise<void> } | undefined;
+    try {
+      assertAccess();
+      assembled = await this.assembleTurnTools(bot, scope, controller.signal, assertAccess, undefined, undefined, true);
+      const model = this.resolveTurnModel(bot, scope);
+      const requestContext: Record<string, unknown> = {
+        [RC_MODEL]: model,
+        [RC_TOOLS]: assembled.tools,
+        [RC_SCOPE]: scope,
+      };
+      if (assembled.tools.bot_web_search || assembled.tools.bot_read_public_url) {
+        requestContext[RC_WEB_GUIDANCE] = true;
+      }
+      const queue = this.#scheduleRunCleanups.get(scheduleId) ?? [];
+      const cleanup = assembled.cleanup;
+      this.#scheduleAborts.add(controller);
+      // onFinish fires when stream() returns its handle, before tools finish.
+      // Hold MCP clients until the browser budget ends, and never abort this signal there.
+      const timer = setTimeout(() => {
+        this.#scheduleCleanupTimers.delete(timer);
+        void this.releaseScheduleRun(scheduleId);
+      }, Math.max(1, scope.quotas.maxBrowserMinutesPerTurn) * 60_000);
+      timer.unref?.();
+      this.#scheduleCleanupTimers.add(timer);
+      queue.push(async () => {
+        clearTimeout(timer);
+        this.#scheduleCleanupTimers.delete(timer);
+        this.#scheduleAborts.delete(controller);
+        await cleanup();
+      });
+      this.#scheduleRunCleanups.set(scheduleId, queue);
+      return requestContext;
+    } catch (error) {
+      controller.abort();
+      await assembled?.cleanup();
+      throw error;
+    }
+  }
+
+  private scheduleActorScope(bot: EffectiveBotDefinition, accountId: string): BotActorScope {
+    let allowedModels = [...bot.allowedModels];
+    let capabilityPacks = [...bot.capabilityPacks];
+    if (this.#admission) {
+      const fresh = this.#admission.loadFreshPolicy();
+      if (fresh.ok) {
+        const policyBot = fresh.policy.bots.find(entry => entry.botId === bot.botId);
+        if (policyBot) {
+          const filteredModels = allowedModels.filter(model => policyBot.allowedModels.includes(model));
+          if (filteredModels.length > 0) allowedModels = filteredModels;
+          if (policyBot.capabilityPacks) {
+            capabilityPacks = capabilityPacks.filter(pack => policyBot.capabilityPacks!.includes(pack));
+            if (!capabilityPacks.includes("core")) capabilityPacks = ["core", ...capabilityPacks];
+          }
+        }
+      }
+    }
+    const modelReasoningEfforts = Object.fromEntries(
+      Object.entries(bot.modelReasoningEfforts ?? {}).filter(([model]) => allowedModels.includes(model)),
+    );
+    return {
+      nodeId: this.#config.nodeId,
+      botId: bot.botId,
+      accountId,
+      threadId: botMainThreadId(bot.botId, accountId),
+      botGrantEpoch: 0,
+      allowedModels,
+      ...(Object.keys(modelReasoningEfforts).length > 0 ? { modelReasoningEfforts } : {}),
+      capabilityPacks,
+      quotas: resolveBotQuotas(this.#config, bot),
+    };
+  }
+
+  private async releaseScheduleRun(scheduleId: string): Promise<void> {
+    const queue = this.#scheduleRunCleanups.get(scheduleId);
+    const cleanup = queue?.shift();
+    if (queue && queue.length === 0) this.#scheduleRunCleanups.delete(scheduleId);
+    await cleanup?.().catch(() => {});
+  }
+
+  private async releaseAllScheduleRuns(): Promise<void> {
+    for (const timer of this.#scheduleCleanupTimers) clearTimeout(timer);
+    this.#scheduleCleanupTimers.clear();
+    for (const controller of this.#scheduleAborts) controller.abort();
+    this.#scheduleAborts.clear();
+    const pending = [...this.#scheduleRunCleanups.values()].flat();
+    this.#scheduleRunCleanups.clear();
+    await Promise.all(pending.map(cleanup => cleanup().catch(() => {})));
+  }
+
   private async assembleTurnTools(
     bot: EffectiveBotDefinition,
     scope: BotActorScope,
@@ -703,6 +838,7 @@ export class MastraEngine implements BotEngine {
     assertAccess?: BotSendTurnInput["assertAccess"],
     searchGitHubConnections?: BotSendTurnInput["searchGitHubConnections"],
     google?: BotSendTurnInput["google"],
+    unattended = false,
   ): Promise<{ tools: BotToolMap; cleanup: () => Promise<void> }> {
     const personal = Boolean(bot.personalOwnerAccountId);
     const searchId = personal ? getPersonalBotTemplate(this.#config)?.botId : bot.botId;
@@ -743,12 +879,17 @@ export class MastraEngine implements BotEngine {
       const assembled = assembleBotTools({
         scope,
         ledger: this.#ledger,
-        scheduleOps: personal ? undefined : this.makeScheduleOps(),
+        scheduleOps: personal || unattended ? undefined : this.makeScheduleOps(),
         search: personal && searchCfg ? { ...searchCfg, now: this.#now } : searchCfg,
         browserToolsProvider: personal ? undefined : effectiveBrowserProvider,
         extraTools,
         signal,
       });
+      if (unattended) {
+        for (const name of Object.keys(assembled)) {
+          if (assembled[name]?.requireApproval) delete assembled[name];
+        }
+      }
 
       if (searchGitHubConnections && assertAccess && scope.capabilityPacks.includes("search")) {
         assembled.bot_github_connection_search = createGitHubConnectionSearchTool({
