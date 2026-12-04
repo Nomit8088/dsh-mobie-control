@@ -4,6 +4,7 @@ import { request as httpsRequest } from "node:https";
 import { BOT_CONTROL_MAX_WAIT_MS, BOT_NODE_IDENTITY_HEADER, BOT_NODE_POLL_HEADER, BOT_NODE_PROOF_HEADER, BOT_PERSONAL_SYNC_BATCH, BotError, PLATFORM_BOT_NODE_CHALLENGES_PATH, PLATFORM_BOT_NODE_CONNECTIONS_PATH, PLATFORM_BOT_NODE_CONTROL_ACKS_PATH, PLATFORM_BOT_NODE_CONTROL_PATH, PLATFORM_BOT_NODE_PERSONAL_SYNC_PATH, PLATFORM_BOT_NODE_PUSH_EVENTS_PATH, PLATFORM_BOT_NODE_REGISTER_PATH, PLATFORM_BOT_NODE_REPORT_PATH, PLATFORM_TIME_PATH, advancePlatformTime, b64urlDecode, b64urlEncode, botCanonicalJson, botNodeControlAckDigestBytes, botNodeHttpProofSigningBytes, botPersonalCommandSigningBytes, checkPlatformWindow, parseBotConnectionSearchResponse, parseBotNodeControlAckRequest, parseBotNodeControlPollResponse, parseBotNodeHttpChallenge, parseBotNodeRegisterResponse, parseBotNodeReportResponse, parseBotPersonalNodeSyncResponse, parseBotPushEventResponse, parseBotSigned, parsePlatformSigned, platformCanonicalJson, verifyBotSigned, verifyPlatformTimeResponse, PLATFORM_TRUST_KEYS_PATH, applyTrustBundle, bootstrapTrust, trustEffectiveKeyset, verifyBotPersonalCommand, } from "@dsh-mobile/protocol";
 import { nodeSha256Hex, nodeVerifyEd25519, } from "./admission.js";
 import { getPersonalBotTemplate, projectBotCatalog } from "./config.js";
+import { BOT_RUNTIME_VERSION } from "./types.js";
 const MAX_RESPONSE_BYTES = 1024 * 1024;
 const REQUEST_TIMEOUT_MS = 32_000;
 const DEFAULT_POLL_WAIT_MS = 20_000;
@@ -74,7 +75,7 @@ export class BotPlatformSync {
         this.#nodeKeyPair = options.nodeKeyPair;
         this.#ledger = options.ledger;
         this.#admission = options.admission;
-        this.#runtimeVersion = options.runtimeVersion ?? "0.1.0-m3";
+        this.#runtimeVersion = options.runtimeVersion ?? BOT_RUNTIME_VERSION;
         this.#pollWaitMs = Math.max(0, Math.min(options.pollWaitMs ?? DEFAULT_POLL_WAIT_MS, BOT_CONTROL_MAX_WAIT_MS));
         this.#initialRetryMs = options.initialRetryMs ?? DEFAULT_INITIAL_RETRY_MS;
         this.#maxRetryMs = options.maxRetryMs ?? DEFAULT_MAX_RETRY_MS;

@@ -123,6 +123,8 @@ export class FixedOwnerDomain {
   private transaction(action: (db: DatabaseSync) => void) {
     const db = new DatabaseSync(this.marker);
     try {
+      // A concurrent read can briefly block COMMIT on either rollback journal.
+      db.exec('PRAGMA busy_timeout=500');
       db.prepare('ATTACH DATABASE ? AS witness').run(this.anchor);
       for (const schema of ['main', 'witness']) {
         if (db.prepare(`PRAGMA ${schema}.journal_mode`).get()?.journal_mode !== 'delete') throw failure('unsupported-journal-mode');

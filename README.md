@@ -46,7 +46,7 @@ pnpm release:check
 | Gateway | `pnpm build:gateway` | `pnpm typecheck:gateway` | `pnpm test:gateway` |
 | Bot Runtime | `pnpm --filter @dsh-mobile/bot-runtime build` | `pnpm --filter @dsh-mobile/bot-runtime typecheck` | `pnpm test:bot` |
 
-跨模块改动运行 `pnpm verify`。它先编译共享协议和 Node 侧产物，再执行工作区与 App 类型检查、各模块和工具回归、文档链接及发布元数据检查。仅运行测试可用 `pnpm test`，测试使用当前编译产物。Bot 浏览器测试使用锁定版本的 Chromium。Android APK 构建与真机验证见[App 开发指南](docs/app/development.md)和[本机工具链](docs/shared/local-toolchain.md)。
+跨模块改动运行 `pnpm verify`。它先编译共享协议和 Node 侧产物，再执行工作区与 App 类型检查、各模块和工具回归、文档链接及发布元数据检查。仅运行测试可用 `pnpm test`，测试使用当前编译产物。固定所有者回归可单独运行 `pnpm test:bridge:probe`。Bot 浏览器测试使用锁定版本的 Chromium，部署 TLS 回归使用可执行的 Caddy 2。Android 原生测试、APK 构建和真机验证见[App 开发指南](docs/app/development.md)和[本机工具链](docs/shared/local-toolchain.md)。
 
 ## 版本与发布
 

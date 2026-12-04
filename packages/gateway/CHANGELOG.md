@@ -4,6 +4,7 @@
 
 ## Unreleased
 
+- 修复 `platform-start` 拒绝四项 HTTP 超时参数的问题。CLI 和部署入口共用选项定义和校验，部署新增 `CETUS_PLATFORM_HEADERS_TIMEOUT_MS`，四项超时默认值保持原值。[配置说明](../../docs/gateway/operations.md#平台-http-超时)
 - 平台 APK 下载采用逐客户端与逐监听入口两级限流。同机 Caddy 从连接对端生成匿名下载配额键，独立 HTTPS 分发监听按自己的传输对端计数。定制反代需同步更新 APK 路由配置。[部署说明](../../deploy/README.md#公网-https-与平台配置)
 - DSH 和 Bot 的账号级 Webhook 共享通道发送预算、重试与熔断状态。因额度不足延迟的投递保留剩余发送次数。两类事件各自复核授权并记录投递结果。[推送运维](../../docs/gateway/operations.md#独立推送)
 - 移除旧 APK 发布账本的激活与停用写方法，保留旧库迁移、历史查询和旧写路由的 `410` 回执。[旧快照](../../docs/gateway/operations.md#apk-分发与旧快照)

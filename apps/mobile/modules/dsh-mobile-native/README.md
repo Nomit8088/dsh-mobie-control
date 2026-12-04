@@ -44,6 +44,6 @@
 
 ## 验证入口
 
-- [平台 HTTPS、存储及入网回归](scripts/test-platform.ps1)、[平台通知作用域](scripts/test-platform-notification.ps1)和 [Tailnet TLS](scripts/test-tailnet-tls.ps1)验证独立 JVM 路径。
-- [手机控制与通知](scripts/test-control.ps1)、[语音权限与会话](scripts/test-speech.ps1)和 [APK 更新](scripts/test-updater.ps1)分别运行 Kotlin 回归。
+- 在生成的 Android 工程执行 `:dsh-mobile-native:testDebugUnitTest` 运行 Tailnet TLS 回归。测试使用 JDK `keytool` 生成临时证书，在本机回环验证 OkHttp HTTPS/WSS 的固定 SPKI、SOCKS 认证及取消行为。Windows 离线入口 [test-tailnet-tls.ps1](scripts/test-tailnet-tls.ps1) 使用缓存的依赖运行同一套用例。
+- [平台 HTTPS、存储及入网回归](scripts/test-platform.ps1)、[平台通知作用域](scripts/test-platform-notification.ps1)、[手机控制与通知](scripts/test-control.ps1)、[语音权限与会话](scripts/test-speech.ps1)和 [APK 更新](scripts/test-updater.ps1)分别运行独立 JVM 回归。
 - 在生成的 Android 工程执行 `:dsh-mobile-native:compileDebugKotlin :app:processDebugMainManifest`。设备验收覆盖公网 CA/SNI、内嵌节点、锁屏/切网、错误 pin、录音、无障碍及系统安装器。

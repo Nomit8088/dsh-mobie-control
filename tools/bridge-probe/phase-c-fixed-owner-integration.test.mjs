@@ -19,7 +19,7 @@
 // business lease, a full mobile/v3 handshake, admission, restart recovery, and
 // invalidation when the provider disappears.
 import assert from 'node:assert/strict';
-import { createHash, generateKeyPairSync, randomBytes, sign, verify } from 'node:crypto';
+import { createHash, generateKeyPairSync, randomBytes, sign } from 'node:crypto';
 import { existsSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -28,8 +28,8 @@ import test from 'node:test';
 // `tools/` is not a workspace consumer of @dsh-mobile/protocol, so the probe
 // imports the protocol sources directly (Node strips the types).
 import {
-  PLATFORM_BUSINESS_BINDINGS_PATH, parsePlatformBusinessBinding, platformBindingIdFromDigest,
-  platformBindingIdInput, platformCanonicalJson, platformSigningBytes,
+  PLATFORM_BUSINESS_BINDINGS_PATH, bootstrapTrust, parsePlatformBusinessBinding, platformBindingIdFromDigest,
+  platformBindingIdInput, platformCanonicalJson, platformSigningBytes, verifyPlatformSigned,
 } from '../../packages/mobile-protocol/src/index.ts';
 import { wholeDomainConsent } from '../../packages/gateway/src/platform-fixed-domain.ts';
 import { platformServices, startPlatform } from '../../packages/gateway/src/platform-server.ts';
@@ -156,10 +156,11 @@ async function gateway(t, dir) {
   };
 }
 
-function verifyEnvelope(envelope, purpose, signing) {
-  assert.equal(envelope.purpose, purpose);
-  assert.ok(verify(null, platformSigningBytes(envelope), signing.publicKey, Buffer.from(envelope.signature, 'base64url')));
-  return envelope.payload;
+function verifyEnvelope(envelope, purpose, { issuer, keyset, time }) {
+  const result = verifyPlatformSigned(envelope, { purpose, issuer, audience: { kind: 'host', hostId },
+    keyset, time, verify: verifyEd25519 });
+  assert.ok(result.ok, `invalid ${purpose} envelope: ${result.error}`);
+  return result.value.payload;
 }
 
 /** Test-only provider fixture: a mounted host plugin reporting one physical domain. */
@@ -195,7 +196,7 @@ function reportedDomain(options, hostId) {
   } finally { store.close(); }
 }
 
-function makePlane({ env, historyRoot, provider, dataDir, bridge, endpoint, transport }) {
+function makePlane({ env, provider, dataDir, bridge }) {
   return new PlatformPlane({
     hostId, hostName: 'Fixture Host',
     hostIdentity: {
@@ -203,8 +204,8 @@ function makePlane({ env, historyRoot, provider, dataDir, bridge, endpoint, tran
       privateKey: new Uint8Array(bridge.privateKey.export({ format: 'der', type: 'pkcs8' })),
     },
     origin, platformId: env.issuer, dataDir, dshVersion: 'fixture', bridgeVersion: 'fixture',
-    provider: provider.provider, endpoint,
-    transport: transport ?? createNodePlatformTransport({ baseUrl: `http://127.0.0.1:${env.port}`, origin }),
+    provider: provider.provider,
+    transport: createNodePlatformTransport({ baseUrl: `http://127.0.0.1:${env.port}`, origin }),
   });
 }
 
@@ -233,8 +234,11 @@ async function runHandshake(plane, client) {
   return client.handleResponse(helloStep.frame);
 }
 
-test('fixed owner: whole-domain consent claim, checkpoint, phone binding, business lease and admission survive a restart and die with the provider', async t => {
-  const gatewayDir = mkdtempSync(join(tmpdir(), 'phase-c-fixed-owner-gateway-'));
+test('fixed owner: whole-domain consent claim, checkpoint, phone binding, business lease and admission survive a restart and die with the provider', { timeout: 30_000 }, async t => {
+  // A symlinked temp root (for example, /var on macOS) is unsuitable for the
+  // catalog, which requires canonical paths for both history and state.
+  const canonicalTemp = realpathSync(tmpdir());
+  const gatewayDir = mkdtempSync(join(canonicalTemp, 'phase-c-fixed-owner-gateway-'));
   const env = await gateway(t, gatewayDir);
   // Registered after the gateway server hook so Windows closes every SQLite
   // handle before the temporary directory is removed.
@@ -253,17 +257,35 @@ test('fixed owner: whole-domain consent claim, checkpoint, phone binding, busine
 
   // --- bridge identity, fixed-domain provider fixture, real plane ------------
   const bridge = identityKey();
-  const historyRoot = realpathSync(mkdtempSync(join(tmpdir(), 'phase-c-fixed-owner-history-')));
-  const planeDir = mkdtempSync(join(tmpdir(), 'phase-c-fixed-owner-plane-'));
+  const historyRoot = mkdtempSync(join(canonicalTemp, 'phase-c-fixed-owner-history-'));
+  const planeDir = mkdtempSync(join(canonicalTemp, 'phase-c-fixed-owner-plane-'));
   const anchor = anchorPath(historyRoot);
-  t.after(() => { rmSync(historyRoot, { recursive: true, force: true }); rmSync(anchor, { force: true }); rmSync(planeDir, { recursive: true, force: true }); });
+  let activePlane;
+  t.after(async () => {
+    try {
+      await activePlane?.stop();
+    } finally {
+      rmSync(historyRoot, { recursive: true, force: true });
+      rmSync(anchor, { force: true });
+      rmSync(planeDir, { recursive: true, force: true });
+    }
+  });
   const pin = randomBytes(32).toString('base64');
-  const endpoint = { socketUrl: `wss://${host}/mobile/v3`, tlsSpkiSha256B64: pin };
+  const endpoint = { socketUrl: 'wss://100.64.1.2:8443/mobile/v3', tlsSpkiSha256B64: pin };
   const provider1 = providerFixture(historyRoot, 'boot-1', hostId);
-  const plane = makePlane({ env, historyRoot, provider: provider1, dataDir: planeDir, bridge, endpoint });
-  t.after(async () => { try { await plane.stop(); } catch {} });
+  const plane = makePlane({ env, provider: provider1, dataDir: planeDir, bridge });
+  activePlane = plane;
   await plane.start({ registerHost: false });
   assert.equal(plane.durabilityReport().authority.fileFsync, true);
+  assert.equal(plane.observedCatalogRevision, 1, JSON.stringify(plane.businessAvailabilityDiagnostics()));
+
+  // Trust the independently fetched keyset only after checking the fixture root.
+  const trust = bootstrapTrust(expectJson(await env.call('/api/v1/trust/keys'), 200),
+    { issuer: env.issuer, verify: verifyEd25519 });
+  assert.ok(trust.ok, `trust bootstrap failed: ${trust.error}`);
+  assert.equal(trust.value.genesisRoot.publicKey, env.signing.raw);
+  const platformKeyset = trust.value.keyset;
+  const verification = () => ({ issuer: env.issuer, keyset: platformKeyset, time: plane.time() });
 
   // The endpoint is reported first (transport is up in production before the
   // control loop), then the host registers with BOTH the pinned endpoint and the
@@ -314,7 +336,7 @@ test('fixed owner: whole-domain consent claim, checkpoint, phone binding, busine
   assert.equal(modeDelivery.operation.type, 'instance.mode.set');
   // The delivery snapshot is the center-signed *target* policy: the host can
   // only ACK bytes it has durably claimed as its own fixed-owner domain.
-  const target = verifyEnvelope(modeDelivery.snapshot, 'host-policy', env.signing);
+  const target = verifyEnvelope(modeDelivery.snapshot, 'host-policy', verification());
   assert.equal(target.fixedOwnerDomainId, domainId);
   assert.equal(target.mode, 'exclusive');
   assert.equal(target.exclusiveOwnerAccountId, accountId);
@@ -327,10 +349,10 @@ test('fixed owner: whole-domain consent claim, checkpoint, phone binding, busine
   assert.equal(plane.authority.current.policy.exclusiveOwnerAccountId, accountId);
   assert.equal(plane.authority.current.policyRevision, modeDelivery.desiredRevision);
   // A second claim cannot replace the recorded owner/domain.
-  const duplicate = await post(env.call, '/api/v1/admin/control-operations', {
+  const duplicate = expectJson(await post(env.call, '/api/v1/admin/control-operations', {
     type: 'fixed-owner.claim', operationId: operationId(), expectedRevision: plane.authority.current.policyRevision,
-    hostId, domainId, ownerAccountId: accountId, consent: wholeDomainConsent }, web.headers);
-  assert.notEqual(duplicate.status, 202);
+    hostId, domainId, ownerAccountId: accountId, consent: wholeDomainConsent }, web.headers), 409);
+  assert.equal(duplicate.error, 'instance/mode-blocked');
 
   // --- round 2: the center checkpoint catches up with the applied revision ---
   await plane.pollOnce(0);
@@ -388,15 +410,11 @@ test('fixed owner: whole-domain consent claim, checkpoint, phone binding, busine
   const leaseProof = await prepareProof(env.call, { path: '/api/v1/business-leases', key: phone, token: login.accessToken,
     identity: { deviceId, hostId, registrationId }, body: { hostId, registrationId } });
   const leaseEnvelope = expectJson(await leaseProof(), 200);
-  const lease = verifyEnvelope(leaseEnvelope, 'business-lease', env.signing);
+  const lease = verifyEnvelope(leaseEnvelope, 'business-lease', verification());
   assert.equal(lease.accountId, accountId);
   assert.equal(lease.deviceId, deviceId);
   assert.equal(lease.deviceKeyFingerprint, phone.fingerprint);
   assert.equal(lease.policyRevision, plane.authority.current.policyRevision);
-
-  const { keyset: keysetEnvelope } = expectJson(await env.call('/api/v1/trust/keys'), 200);
-  const platformKeyset = keysetEnvelope.payload;
-  assert.equal(platformKeyset.issuer, env.issuer);
 
   // --- REAL App consumer completes the REAL bridge mobile/v3 handshake ------
   const client = appClient({ lease: leaseEnvelope, binding, keyset: platformKeyset, phone, bridge, hostId });
@@ -423,15 +441,17 @@ test('fixed owner: whole-domain consent claim, checkpoint, phone binding, busine
   await app.rejectNoncanonicalRequest();
 
   // --- restart: a new plane over the SAME history + data dirs recovers ------
+  await plane.stop();
   const provider2 = providerFixture(historyRoot, 'boot-2', hostId);
-  const plane2 = makePlane({ env, historyRoot, provider: provider2, dataDir: planeDir, bridge, endpoint });
-  t.after(async () => { try { await plane2.stop(); } catch {} });
+  const plane2 = makePlane({ env, provider: provider2, dataDir: planeDir, bridge });
+  activePlane = plane2;
   await plane2.start({ registerHost: false });
   // The claim is read back from the durable fixed-owner marker/anchor and the
   // authority generation must still match its floor.
   assert.equal(existsSync(join(historyRoot, '.cetus-fixed-owner.v1')), true);
+  assert.equal(plane2.businessAvailable, false, 'a restarted plane must obtain a fresh checkpoint');
   await plane2.pollOnce(0);
-  assert.equal(plane2.businessAvailable, true);
+  assert.equal(plane2.businessAvailable, true, JSON.stringify(plane2.businessAvailabilityDiagnostics()));
   const recovered = await runHandshake(plane2, appClient({
     lease: leaseEnvelope, binding, keyset: platformKeyset, phone, bridge, hostId }));
   assert.equal(recovered.kind, 'accepted', JSON.stringify(recovered));

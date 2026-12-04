@@ -38,7 +38,7 @@
    ```
    [Caddyfile.bot.example](./Caddyfile.bot.example) 假定 Caddy 与节点同机，回源到 `127.0.0.1:8788`。节点在另一台机器时，让反代主机和节点加入同一 tailnet：节点用 `tailscale serve --bg --tcp 8788 tcp://127.0.0.1:8788` 把回环端口暴露到 tailnet，Caddy 改为 `reverse_proxy <节点 tailnet IP>:8788`，反代主机以 `--shields-up` 入网，不接受入站连接。不要再维护 SSH 反向隧道。当前生产拓扑见[本机工具链](../../docs/shared/local-toolchain.md#本机外置盘-bot-运行时容器联调验收用)。
 
-   节点启动后会自动拉取 `/api/v1/trust/keys`（root 签名的统一信任文档）、校准签名时间并向 Gateway 发起 `pending` 节点注册；旧版节点保存的 Bot keyset 信任会被丢弃并重新引导。
+   节点启动后会拉取 `/api/v1/trust/keys`（root 签名的统一信任文档）、校准签名时间并向 Gateway 发起 `pending` 节点注册。旧版节点保存的 Bot keyset 信任会被丢弃并重新引导。管理台的运行时版本默认取自 [Bot Runtime 包版本](../../packages/bot-runtime/package.json)，已有部署如设置了 `BOT_RUNTIME_VERSION`，仍优先上报该值。
 
 4. **在 Gateway 管理台审核并授权**：
    - 登录 Gateway 管理台 → 「账号关系」→ 切换至「Bot 访问」或打开「设备审核」批准新注册的 Bot 节点。

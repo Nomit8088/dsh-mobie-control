@@ -80,7 +80,7 @@ async function fixture({ manifest, update, verify } = {}) {
   const updateBridge = makeUpdateBridge({ manifest, ...(update ?? {}) });
   const deps = makeDeps(updateBridge, { verify: verify ?? makeVerifier() });
   const store = createAppStore(deps);
-  await store.getState().init();
+  await store.getState().initializeUpdates();
   await tick();
   return { store, updateBridge, state: () => store.getState() };
 }
@@ -147,7 +147,7 @@ test("404 from the Gateway means no update is available", async () => {
 
 test("a build without the update bridge reports unsupported instead of failing oddly", async () => {
   const store = createAppStore({});
-  await store.getState().init();
+  await store.getState().initializeUpdates();
   await tick();
   assert.equal(store.getState().updateSupported, false);
   const status = await store.getState().checkForUpdate();
@@ -167,7 +167,7 @@ test("install is only reached after a verified download whose digest matches", a
   });
   // Approve everything: this test is about ordering + digest cross-check.
   const store = createAppStore(makeDeps(updateBridge, { verify: async () => true }));
-  await store.getState().init();
+  await store.getState().initializeUpdates();
   await tick();
   const ready = await store.getState().downloadAndInstallUpdate();
   assert.equal(ready.kind, "ready-to-install");
@@ -188,7 +188,7 @@ test("a native download whose digest disagrees is never installed", async () => 
     download: { path: "/cache/updates/x.apk", sizeBytes: manifest.sizeBytes, sha256: "f".repeat(64) },
   });
   const store = createAppStore(makeDeps(updateBridge, { verify: async () => true }));
-  await store.getState().init();
+  await store.getState().initializeUpdates();
   await tick();
   const status = await store.getState().downloadAndInstallUpdate();
   assert.equal(status.kind, "failed");
@@ -201,7 +201,7 @@ async function updateFlow(overrides = {}, verifyUpdateSignature = async () => tr
   const deps = makeDeps(bridge, { verify: verifyUpdateSignature });
   const makeStore = () => createAppStore(deps);
   const store = makeStore();
-  await store.getState().init();
+  await store.getState().initializeUpdates();
   return { store, bridge, manifest, makeStore, deps };
 }
 
@@ -225,6 +225,94 @@ function nativeEvents() {
     listeners,
   };
 }
+
+test("optional native startup errors leave updates manually usable and retry observation on foreground", async () => {
+  let buildReads = 0;
+  let snapshotReads = 0;
+  let subscriptions = 0;
+  const events = nativeEvents();
+  const bridge = Object.assign(makeUpdateBridge({ status: 404 }), {
+    async getBuildInfo() {
+      if (++buildReads === 1) throw new Error("build information temporarily unavailable");
+      return BUILD;
+    },
+    getDownloadState() {
+      if (++snapshotReads === 1) throw new Error("download snapshot temporarily unavailable");
+      return events.getDownloadState();
+    },
+    subscribeDownloadState(listener) {
+      if (++subscriptions === 1) throw new Error("update listener temporarily unavailable");
+      return events.subscribeDownloadState(listener);
+    },
+  });
+  const store = createAppStore({ ...makeDeps(bridge, { verify: makeVerifier() }), appVersion: "0.7.3" });
+  assert.equal(store.getState().appVersion, "0.7.3");
+  assert.equal(store.getState().updateSupported, true);
+  await store.getState().initializeUpdates();
+  assert.deepEqual([buildReads, snapshotReads, subscriptions], [1, 1, 1]);
+  assert.equal(store.getState().appBuild, undefined);
+  assert.equal(store.getState().updateStatus.kind, "idle");
+  assert.deepEqual(bridge.calls, { manifest: [], download: [], install: [], clear: [] });
+  assert.equal((await store.getState().checkForUpdate()).kind, "up-to-date");
+  assert.equal(store.getState().appBuild, BUILD);
+  store.getState().setForeground(false);
+  store.getState().setForeground(true);
+  await tick();
+  assert.deepEqual([buildReads, snapshotReads, subscriptions], [2, 2, 2]);
+  assert.equal(events.listeners.size, 1);
+  store.getState().dispose();
+  assert.equal(events.listeners.size, 0);
+});
+
+test("optional update initialization is shared and disposal discards pending native reads", async () => {
+  const build = deferred();
+  const snapshot = deferred();
+  let buildReads = 0;
+  let snapshotReads = 0;
+  let subscriptions = 0;
+  let unsubscriptions = 0;
+  const bridge = Object.assign(makeUpdateBridge(), {
+    getBuildInfo() { buildReads++; return build.promise; },
+    getDownloadState() { snapshotReads++; return snapshot.promise; },
+    subscribeDownloadState() {
+      subscriptions++;
+      return () => { unsubscriptions++; throw new Error("listener already removed by native module"); };
+    },
+  });
+  const store = createAppStore(makeDeps(bridge, { verify: makeVerifier() }));
+  const first = store.getState().initializeUpdates();
+  assert.equal(store.getState().initializeUpdates(), first);
+  await tick();
+  assert.deepEqual([buildReads, snapshotReads, subscriptions], [1, 1, 1]);
+  const beforeDisposal = store.getState();
+  store.getState().dispose();
+  store.getState().dispose();
+  assert.equal(unsubscriptions, 1);
+  build.resolve(BUILD);
+  snapshot.resolve(snapshotFor({ fileUrl: "/v1/updates/apk/fixture.apk", expectedSha256: "a".repeat(64), expectedSizeBytes: 1024 }));
+  await first;
+  assert.equal(store.getState(), beforeDisposal);
+  assert.deepEqual(bridge.calls, { manifest: [], download: [], install: [], clear: [] });
+});
+
+test("a foreground refresh supersedes an older startup download snapshot", async () => {
+  const startup = deferred();
+  let reads = 0;
+  const bridge = Object.assign(makeUpdateBridge(), {
+    getDownloadState: () => ++reads === 1 ? startup.promise : Promise.resolve(null),
+  });
+  const store = createAppStore(makeDeps(bridge, { verify: makeVerifier() }));
+  const initialization = store.getState().initializeUpdates();
+  await tick();
+  store.getState().setForeground(false);
+  store.getState().setForeground(true);
+  await tick();
+  assert.equal(reads, 2);
+  startup.resolve(snapshotFor({ fileUrl: "/v1/updates/apk/fixture.apk", expectedSha256: "a".repeat(64), expectedSizeBytes: 1024 }));
+  await initialization;
+  assert.equal(store.getState().updateStatus.kind, "idle");
+  store.getState().dispose();
+});
 
 test("dismissing installer keeps an offline-capable install action and never downloads twice", async () => {
   const { store, bridge } = await updateFlow();
@@ -322,7 +410,7 @@ test("a recreated store restores the native task and ready APK without a new man
   store.getState().dispose();
   events.emit(snapshotFor(input));
   const restored = makeStore();
-  await restored.getState().init();
+  await restored.getState().initializeUpdates();
   assert.equal(restored.getState().updateStatus.receivedBytes, 512);
   events.emit(snapshotFor(input, { status: "ready", path: "/cache/update.apk", sha256: manifest.sha256, sizeBytes: manifest.sizeBytes, versionName: "0.1.7" }));
   assert.equal(restored.getState().updateStatus.kind, "ready-to-install");

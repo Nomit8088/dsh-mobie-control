@@ -6,7 +6,7 @@ import type { GitHubConnectionOptions } from './platform-connections.ts';
 import { overlayCloudFromEnv } from './platform-overlay-cloud.ts';
 import { pushProviderFromEnv } from './platform-push-provider.ts';
 import { webhookPushEnabledFromEnv } from './platform-webhook.ts';
-import { platformServices, startPlatform } from './platform-server.ts';
+import { DEFAULT_PLATFORM_TIMEOUTS, platformServices, startPlatform, type PlatformTimeoutOptions } from './platform-server.ts';
 import { PlatformSigning } from './platform-signing.ts';
 import { PlatformStore, witnessOutsideDirectory } from './platform-store.ts';
 
@@ -16,13 +16,47 @@ export const platformCommands = ['platform-init', 'platform-start', 'platform-bo
 const signingCommands = new Set(['platform-start', 'platform-init', 'platform-trust-status', 'platform-trust-rotate',
   'platform-trust-revoke', 'platform-trust-root-rotate']);
 
-export interface PlatformCliOptions {
+const timeoutOptions = [
+  { flag: 'headers-timeout-ms', env: 'CETUS_PLATFORM_HEADERS_TIMEOUT_MS', key: 'headersMs' },
+  { flag: 'request-timeout-ms', env: 'CETUS_PLATFORM_REQUEST_TIMEOUT_MS', key: 'requestMs' },
+  { flag: 'upload-timeout-ms', env: 'CETUS_PLATFORM_UPLOAD_TIMEOUT_MS', key: 'uploadMs' },
+  { flag: 'download-timeout-ms', env: 'CETUS_PLATFORM_DOWNLOAD_TIMEOUT_MS', key: 'downloadMs' },
+] as const satisfies readonly { flag: string; env: string; key: keyof PlatformTimeoutOptions }[];
+
+type TimeoutFlag = (typeof timeoutOptions)[number]['flag'];
+type TimeoutValues = Partial<Record<TimeoutFlag, string>>;
+
+export const platformTimeoutCliOptions = Object.fromEntries(timeoutOptions.map(({ flag }) => [flag, { type: 'string' as const }]));
+
+export const platformTimeoutHelp = timeoutOptions.map(({ flag, env, key }) =>
+  `    --${flag} <ms>  ${env} (default ${DEFAULT_PLATFORM_TIMEOUTS[key]} ms)`).join('\n');
+
+export function platformTimeoutValuesFromEnv(env: NodeJS.ProcessEnv): TimeoutValues {
+  const values: TimeoutValues = {};
+  for (const option of timeoutOptions) values[option.flag] = env[option.env];
+  return values;
+}
+
+function parseTimeouts(values: TimeoutValues): PlatformTimeoutOptions {
+  const timeouts: PlatformTimeoutOptions = {};
+  for (const { flag, env, key } of timeoutOptions) {
+    const value = values[flag];
+    if (value === undefined) continue;
+    const ms = Number(value);
+    if (!Number.isSafeInteger(ms) || ms <= 0) {
+      throw new Error(`invalid --${flag} (expected positive integer milliseconds), deployment environment variable ${env}`);
+    }
+    timeouts[key] = ms;
+  }
+  return timeouts;
+}
+
+export interface PlatformCliOptions extends TimeoutValues {
   'data-dir'?: string; witness?: string; origin?: string; 'signing-key-file'?: string;
   'new-signing-key-file'?: string; domain?: string; kid?: string; reason?: string; username?: string; 'display-name'?: string; port?: string; limit?: string;
   'update-public-key'?: string; 'distribution-port'?: string; 'distribution-host'?: string;
   'distribution-cert-file'?: string; 'distribution-key-file'?: string;
   'apk-java-path'?: string; 'apk-apksigner-jar'?: string; 'apk-certificate-sha256'?: string;
-  'headers-timeout-ms'?: string; 'request-timeout-ms'?: string; 'upload-timeout-ms'?: string; 'download-timeout-ms'?: string;
 }
 
 function githubConnectionFromEnv(origin: string): GitHubConnectionOptions | undefined {
@@ -78,18 +112,7 @@ export async function runPlatformCommand(cmd: string, values: PlatformCliOptions
       throw new Error('App APK admission requires --apk-java-path, --apk-apksigner-jar and --apk-certificate-sha256 together');
     }
     const apkSignature = javaPath && apksignerJarPath && certificateSha256 ? { javaPath, apksignerJarPath, certificateSha256 } : undefined;
-    const timeoutMs = (label: string, value: string | undefined): number | undefined => {
-      if (value === undefined) return undefined;
-      const ms = Number(value);
-      if (!Number.isSafeInteger(ms) || ms <= 0) throw new Error(`invalid --${label} (expected positive integer milliseconds)`);
-      return ms;
-    };
-    const timeouts = {
-      headersMs: timeoutMs('headers-timeout-ms', values['headers-timeout-ms']),
-      requestMs: timeoutMs('request-timeout-ms', values['request-timeout-ms']),
-      uploadMs: timeoutMs('upload-timeout-ms', values['upload-timeout-ms']),
-      downloadMs: timeoutMs('download-timeout-ms', values['download-timeout-ms']),
-    };
+    const timeouts = parseTimeouts(values);
     const uploadKeyFile = process.env.CETUS_APK_UPLOAD_KEY_FILE;
     const apkUploadKey = uploadKeyFile === undefined ? undefined : readFileSync(uploadKeyFile, 'utf8').trim();
     const live = await startPlatform({ ...options, overlayCloud: overlayCloudFromEnv(), pushProvider: pushProviderFromEnv(),

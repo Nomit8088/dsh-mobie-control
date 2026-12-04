@@ -1,6 +1,6 @@
 /** Core version and V1 scope types for @dsh-mobile/bot-runtime. */
 import { botAgentId, botMainThreadId, botResourceId, type BotCapabilityPack, type BotReasoningEffort } from "@dsh-mobile/protocol";
-export declare const BOT_RUNTIME_VERSION: "0.0.0";
+export declare const BOT_RUNTIME_VERSION: string;
 export { botAgentId, botMainThreadId, botResourceId, type BotCapabilityPack };
 export interface BotActorQuotas {
     readonly maxActiveSchedules: number;

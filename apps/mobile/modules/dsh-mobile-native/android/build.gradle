@@ -28,6 +28,8 @@ android {
     consumerProguardFiles 'tailnet-consumer-rules.pro'
   }
   sourceSets.main.jniLibs.srcDir(layout.buildDirectory.dir('tailnet-sdk/jni').get().asFile)
+  // Share the loopback fixtures and JVM-only Android Base64 shim with the offline script.
+  sourceSets.test.java.srcDir('src/test/tailnet-tls')
 }
 
 // Keep the SDK reproducible from Go sources rather than committing a binary AAR.
@@ -64,4 +66,5 @@ dependencies {
   // Software Ed25519 fallback (RFC 8032) used because Android's public KeyStore API exposes
   // no Ed25519 signing key type. See README "Fallback strategy" and docs/security.md §5.1.
   implementation 'org.bouncycastle:bcprov-jdk15to18:1.78.1'
+  testImplementation 'junit:junit:4.13.2'
 }

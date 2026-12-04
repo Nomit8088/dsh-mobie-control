@@ -1,5 +1,31 @@
 export declare const platformCommands: readonly ["platform-init", "platform-start", "platform-bootstrap", "platform-recover", "platform-status", "platform-audit", "platform-trust-status", "platform-trust-rotate", "platform-trust-revoke", "platform-trust-root-rotate"];
-export interface PlatformCliOptions {
+declare const timeoutOptions: readonly [{
+    readonly flag: "headers-timeout-ms";
+    readonly env: "CETUS_PLATFORM_HEADERS_TIMEOUT_MS";
+    readonly key: "headersMs";
+}, {
+    readonly flag: "request-timeout-ms";
+    readonly env: "CETUS_PLATFORM_REQUEST_TIMEOUT_MS";
+    readonly key: "requestMs";
+}, {
+    readonly flag: "upload-timeout-ms";
+    readonly env: "CETUS_PLATFORM_UPLOAD_TIMEOUT_MS";
+    readonly key: "uploadMs";
+}, {
+    readonly flag: "download-timeout-ms";
+    readonly env: "CETUS_PLATFORM_DOWNLOAD_TIMEOUT_MS";
+    readonly key: "downloadMs";
+}];
+type TimeoutFlag = (typeof timeoutOptions)[number]['flag'];
+type TimeoutValues = Partial<Record<TimeoutFlag, string>>;
+export declare const platformTimeoutCliOptions: {
+    [k: string]: {
+        type: "string";
+    };
+};
+export declare const platformTimeoutHelp: string;
+export declare function platformTimeoutValuesFromEnv(env: NodeJS.ProcessEnv): TimeoutValues;
+export interface PlatformCliOptions extends TimeoutValues {
     'data-dir'?: string;
     witness?: string;
     origin?: string;
@@ -20,9 +46,6 @@ export interface PlatformCliOptions {
     'apk-java-path'?: string;
     'apk-apksigner-jar'?: string;
     'apk-certificate-sha256'?: string;
-    'headers-timeout-ms'?: string;
-    'request-timeout-ms'?: string;
-    'upload-timeout-ms'?: string;
-    'download-timeout-ms'?: string;
 }
 export declare function runPlatformCommand(cmd: string, values: PlatformCliOptions): Promise<void>;
+export {};

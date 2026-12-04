@@ -16,8 +16,9 @@ import {
 const PACKAGE_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 
 describe("M0-1: bot-runtime scaffold, pinned dependencies, and static */ee license guard", () => {
-  test("exports version 0.0.0 and deterministic multi-tenant scope key builders", () => {
-    assert.equal(BOT_RUNTIME_VERSION, "0.0.0");
+  test("exports the package version and deterministic multi-tenant scope key builders", () => {
+    const pkg = JSON.parse(readFileSync(join(PACKAGE_ROOT, "package.json"), "utf8"));
+    assert.equal(BOT_RUNTIME_VERSION, pkg.version);
     assert.equal(botResourceId("bot_search", "acc_alice"), "bot_search:acc_alice");
     assert.equal(botMainThreadId("bot_search", "acc_alice"), "main:bot_search:acc_alice");
   });
@@ -25,7 +26,6 @@ describe("M0-1: bot-runtime scaffold, pinned dependencies, and static */ee licen
   test("package.json pins exact Mastra & Playwright versions with zero */ee dependencies", () => {
     const pkg = JSON.parse(readFileSync(join(PACKAGE_ROOT, "package.json"), "utf8"));
     assert.equal(pkg.name, "@dsh-mobile/bot-runtime");
-    assert.equal(pkg.version, "0.0.0");
     assert.equal(pkg.dependencies["@mastra/core"], "1.86.0");
     assert.equal(pkg.dependencies["@mastra/memory"], "1.41.3");
     assert.equal(pkg.dependencies["@mastra/mcp"], "2.11.0");

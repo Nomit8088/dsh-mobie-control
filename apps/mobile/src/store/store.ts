@@ -4,7 +4,7 @@
  * The App is a gateway-managed client: platform login and phone enrollment are
  * enforced by `App.tsx`, and business state (instances, sessions, approvals,
  * files) lives in the platform business store. This store therefore only owns
- * the shell: navigation, the desktop-update slice, toasts and the foreground
+ * the shell: navigation, APK updates, toasts and the foreground
  * lifecycle. There is no host-local pairing/socket world any more.
  *
  * Deliberately imports no React Native modules so the shell logic can run in
@@ -57,9 +57,6 @@ export interface ToastState {
 }
 
 export interface AppState {
-  /** True once the shell finished its asynchronous boot (success or failure). */
-  ready: boolean;
-  bootError?: string;
   routes: ScreenRoute[];
   updateStatus: UpdateStatus;
   appBuild?: AppBuildInfo;
@@ -72,7 +69,7 @@ export interface AppState {
 }
 
 export interface AppActions {
-  init(): Promise<void>;
+  initializeUpdates(): Promise<void>;
   dispose(): void;
   navigate(route: ScreenRoute): void;
   back(): void;
@@ -89,11 +86,9 @@ export type AppStore = AppState & AppActions;
 /** Store handle exposed to the provider (zustand vanilla API). */
 export type AppStoreApi = StoreApi<AppStore>;
 
-const INITIAL_STATE: Omit<AppState, "deps"> = {
-  ready: false,
+const INITIAL_STATE: Pick<AppState, "routes" | "updateStatus" | "appForeground"> = {
   routes: [{ name: "home" }],
   updateStatus: { kind: "idle" },
-  updateSupported: false,
   appForeground: true,
 };
 
@@ -103,7 +98,8 @@ export function createAppStore(deps: AppDependencies): StoreApi<AppStore> {
   let disposed = false;
   let updateOperation = false;
   let updateRevision = 0;
-  let updateUnsubscribe: (() => void) | null = null;
+  let updateInitialization: Promise<void> | undefined;
+  let updateUnsubscribe: (() => void) | undefined;
   let expectedDownload: ApkDownloadInput | null = null;
   let downloadedUpdate: { apk: DownloadedApk; versionName: string } | null = null;
   let downloadingVersionName = "";
@@ -144,14 +140,36 @@ export function createAppStore(deps: AppDependencies): StoreApi<AppStore> {
       }
     }
 
-    async function restoreUpdateDownload(): Promise<void> {
-      if (deps.update?.getDownloadState === undefined) return;
-      const revision = updateRevision;
+    function subscribeToUpdateDownload(): void {
+      if (disposed || updateUnsubscribe !== undefined) return;
       try {
-        const snapshot = await deps.update.getDownloadState();
-        if (!disposed && revision === updateRevision && snapshot !== null) applyUpdateDownload(snapshot);
+        const unsubscribe = deps.update?.subscribeDownloadState?.(applyUpdateDownload);
+        // A native bridge can emit its current state as it registers the listener.
+        if (disposed) unsubscribe?.();
+        else updateUnsubscribe = unsubscribe;
+      } catch (error) {
+        console.log("[update] could not observe downloads: " + describeError(error));
+      }
+    }
+
+    async function restoreUpdateDownload(): Promise<void> {
+      if (disposed) return;
+      const revision = ++updateRevision;
+      try {
+        const snapshot = await deps.update?.getDownloadState?.();
+        if (!disposed && revision === updateRevision && snapshot != null) applyUpdateDownload(snapshot);
       } catch (error) {
         console.log("[update] could not restore download: " + describeError(error));
+      }
+    }
+
+    async function readUpdateBuildInfo(): Promise<void> {
+      if (disposed) return;
+      try {
+        const build = await deps.update?.getBuildInfo();
+        if (!disposed && build !== undefined) set({ appBuild: build });
+      } catch (error) {
+        console.log("[update] could not read build info: " + describeError(error));
       }
     }
 
@@ -190,36 +208,26 @@ export function createAppStore(deps: AppDependencies): StoreApi<AppStore> {
     return {
       ...INITIAL_STATE,
       deps,
+      ...(deps.appVersion === undefined ? {} : { appVersion: deps.appVersion }),
+      ...(deps.platform === undefined ? {} : { platform: deps.platform }),
+      updateSupported: deps.update !== undefined && deps.verifyUpdateSignature !== undefined,
 
-      async init() {
-        if (updateUnsubscribe === null && deps.update?.subscribeDownloadState !== undefined) {
-          updateUnsubscribe = deps.update.subscribeDownloadState(applyUpdateDownload);
-        }
-        set({
-          bootError: undefined,
-          ...(deps.appVersion === undefined ? {} : { appVersion: deps.appVersion }),
-          ...(deps.platform === undefined ? {} : { platform: deps.platform }),
-          // Nullable-module probe: calling it here also proves the update bridge is
-          // wired in this build, so the settings row can hide rather than fail.
-          updateSupported: deps.update !== undefined && deps.verifyUpdateSignature !== undefined,
+      initializeUpdates() {
+        return updateInitialization ??= Promise.resolve().then(async () => {
+          subscribeToUpdateDownload();
+          await Promise.all([readUpdateBuildInfo(), restoreUpdateDownload()]);
         });
-        // Read the installed build identity once; it cannot change while running.
-        if (deps.update !== undefined) {
-          try {
-            const build = await deps.update.getBuildInfo();
-            if (!disposed) set({ appBuild: build });
-          } catch (error) {
-            console.log("[update] could not read build info: " + describeError(error));
-          }
-        }
-        await restoreUpdateDownload();
-        if (!disposed) set({ ready: true, bootError: undefined });
       },
 
       dispose() {
         disposed = true;
-        updateUnsubscribe?.();
-        updateUnsubscribe = null;
+        const unsubscribe = updateUnsubscribe;
+        updateUnsubscribe = undefined;
+        try {
+          unsubscribe?.();
+        } catch (error) {
+          console.log("[update] could not remove download listener: " + describeError(error));
+        }
       },
 
       navigate(route) {
@@ -408,9 +416,13 @@ export function createAppStore(deps: AppDependencies): StoreApi<AppStore> {
 
       setForeground(foreground) {
         if (disposed) return;
+        const resumed = foreground && !get().appForeground;
         set({ appForeground: foreground });
         deps.diagnostics?.record({ category: "lifecycle", code: foreground ? "start" : "stop" });
-        if (foreground) void restoreUpdateDownload();
+        if (resumed) {
+          subscribeToUpdateDownload();
+          void restoreUpdateDownload();
+        }
       },
     };
   });

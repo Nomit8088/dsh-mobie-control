@@ -26,6 +26,25 @@ internal fun CountDownLatch.awaitChecked() { check(await(WAIT_SECONDS, TimeUnit.
 internal fun <T> CompletableFuture<T>.bounded(): T = get(WAIT_SECONDS, TimeUnit.SECONDS)
 internal fun daemon(name: String, work: () -> Unit): Thread = Thread(work, name).apply { isDaemon = true; start() }
 
+internal fun generateLocalTlsCertificate(p12: Path) {
+  val bin = Path.of(System.getProperty("java.home"), "bin")
+  val keytool = bin.resolve("keytool").takeIf(Files::isExecutable) ?: bin.resolve("keytool.exe")
+  val log = Files.createTempFile(p12.parent, "keytool-", ".log")
+  try {
+    val process = ProcessBuilder(
+      keytool.toString(), "-genkeypair", "-alias", "peer", "-keyalg", "EC", "-groupname", "secp256r1",
+      "-validity", "2", "-dname", "CN=localhost-test-only", "-storetype", "PKCS12", "-keystore", p12.toString(),
+      "-storepass", "test-only-password", "-keypass", "test-only-password", "-noprompt",
+    ).redirectErrorStream(true).redirectOutput(log.toFile()).start()
+    try {
+      check(process.waitFor(30, TimeUnit.SECONDS)) { "Timed out generating test certificate ${p12.fileName}" }
+      check(process.exitValue() == 0) { "Could not generate test certificate ${p12.fileName}: ${Files.readString(log)}" }
+    } finally {
+      if (process.isAlive) process.destroyForcibly().waitFor(5, TimeUnit.SECONDS)
+    }
+  } finally { Files.deleteIfExists(log) }
+}
+
 internal data class HttpMessage(val firstLine: String, val headers: Map<String, String>, val body: String)
 internal fun readHttp(input: InputStream): HttpMessage {
   val bytes = ArrayList<Byte>()

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn, execFileSync } from 'node:child_process';
+import { spawn, spawnSync, execFileSync } from 'node:child_process';
 import { generateKeyPairSync, randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
@@ -19,7 +19,7 @@ async function platform(t) {
   const dir = await mkdtemp(join(tmpdir(), 'cetus-deploy-'));
   const children = [];
   function track(child) {
-    const done = once(child, 'exit');
+    const done = new Promise(resolve => child.once('close', resolve));
     children.unshift(async () => { child.kill(); await done; });
     return done;
   }
@@ -40,6 +40,7 @@ async function platform(t) {
   const { token } = cli('bootstrap', '--username', 'admin');
   const proc = spawn(process.execPath, ['deploy/platform.mjs', 'start'], { env, stdio: ['ignore', 'pipe', 'inherit'] });
   const done = track(proc);
+  await once(proc, 'spawn');
   const lines = createInterface({ input: proc.stdout });
   const [line] = await Promise.race([once(lines, 'line'), done.then(() => { throw Error('Gateway exited before listen'); })]);
   lines.close();
@@ -48,10 +49,10 @@ async function platform(t) {
   assert.equal(listener.origin, origin);
   return { env, dir, port: listener.port, track, token };
 }
-function request(port, path, { ca, headers, body, hostname = '127.0.0.1' } = {}) {
+function request(port, path, { ca, headers, body, hostname = '127.0.0.1', method = body ? 'POST' : 'GET' } = {}) {
   return new Promise((resolve, reject) => {
     const req = (ca ? https : http).request({ hostname, port, path, ca, servername: host, agent: false,
-      method: body ? 'POST' : 'GET', headers: { Host: host, ...(body && { 'Content-Type': 'application/json' }), ...headers } }, res => {
+      method, headers: { Host: host, ...(body && { 'Content-Type': 'application/json' }), ...headers } }, res => {
       let text = '';
       res.setEncoding('utf8').on('data', chunk => { text += chunk; });
       res.once('end', () => resolve({ status: res.statusCode, text, cookies: res.headers['set-cookie'] }));
@@ -69,7 +70,16 @@ test('service entry initializes, bootstraps and serves only the configured Host'
   assert.equal((await request(port, '/api/v1/auth/web-csrf', { headers: { Host: 'wrong.example.com', 'X-Forwarded-Host': host } })).status, 403);
 });
 
-test('Caddy site serves admin activation, login and console over verified fixture TLS', { skip: !process.env.CADDY_BIN }, async t => {
+test('Caddy serves the console and enforces APK quotas over verified TLS', async t => {
+  const caddyBin = process.env.CADDY_BIN || 'caddy';
+  const version = spawnSync(caddyBin, ['version'], { encoding: 'utf8', timeout: 5_000 });
+  if (!process.env.CADDY_BIN && version.error?.code === 'ENOENT') {
+    t.skip('Caddy 2 is unavailable on PATH and CADDY_BIN is unset');
+    return;
+  }
+  if (version.error) throw version.error;
+  assert.equal(version.status, 0, version.stderr);
+  assert.match(version.stdout, /^v2\./);
   const { env, dir, port, token, track } = await platform(t);
   await mkdir(join(dir, 'caddy', 'locks'), { recursive: true });
   const cert = await selfsigned.generate([{ name: 'commonName', value: host }], { extensions: [
@@ -84,9 +94,10 @@ test('Caddy site serves admin activation, login and console over verified fixtur
   const production = await readFile(new URL('./Caddyfile', import.meta.url), 'utf8');
   const config = production.replace('{$CETUS_PLATFORM_ORIGIN} {', '{$CETUS_PLATFORM_ORIGIN} {\n\tbind 127.0.0.1 ::1\n\ttls cert.pem key.pem');
   await writeFile(join(dir, 'Caddyfile'), `{\n admin off\n auto_https disable_redirects\n https_port ${tlsPort}\n persist_config off\n}\n${config}`);
-  const proxy = spawn(process.env.CADDY_BIN, ['run', '--config', 'Caddyfile'], { cwd: dir,
+  const proxy = spawn(caddyBin, ['run', '--config', 'Caddyfile'], { cwd: dir,
     env: { ...env, APPDATA: dir, XDG_DATA_HOME: dir, XDG_CONFIG_HOME: dir, CETUS_PLATFORM_PORT: String(port) }, stdio: ['ignore', 'ignore', 'inherit'] });
   track(proxy);
+  await once(proxy, 'spawn');
   const call = (path, options = {}) => request(tlsPort, path, { ca: cert.cert, ...options });
   async function csrf() {
     const response = await call('/api/v1/auth/web-csrf');
@@ -114,9 +125,12 @@ test('Caddy site serves admin activation, login and console over verified fixtur
 
   const manifest = '/v1/updates/apk/manifest';
   for (let i = 0; i < 30; i++) assert.equal((await request(port, manifest)).status, 404);
-  assert.equal((await request(port, manifest)).status, 429);
+  assert.equal((await call(manifest, { method: 'HEAD' })).status, 429);
   for (let i = 0; i < 31; i++) {
-    const response = await call(manifest, { hostname: '::1', headers: { 'X-Cetus-Apk-Rate-Client': `192.0.2.${i + 1}` } });
+    const response = await call(manifest, {
+      hostname: '::1', method: i % 2 === 0 ? 'HEAD' : 'GET',
+      headers: { 'X-Cetus-Apk-Rate-Client': `192.0.2.${i + 1}` },
+    });
     assert.equal(response.status, i < 30 ? 404 : 429);
   }
 });

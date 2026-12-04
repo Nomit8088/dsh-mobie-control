@@ -165,14 +165,18 @@ const noSubscription = () => () => {};
 const noSession = () => null;
 const idleOverlay = () => "idle" as const;
 
+type AppBootState =
+  | { kind: "loading" }
+  | { kind: "ready"; deps: AppDependencies; account: PlatformAccountClient }
+  | { kind: "failed"; message: string };
+
 function BootApp() {
   const { resolvedScheme, settingsLoaded } = useTheme();
   const colors = CODEX_COLORS[resolvedScheme];
-  const [deps, setDeps] = useState<AppDependencies | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [boot, setBoot] = useState<AppBootState>({ kind: "loading" });
   const [attempt, setAttempt] = useState(0);
-  const [storeBootFailed, setStoreBootFailed] = useState(false);
-  const account = deps?.platformAccount;
+  const deps = boot.kind === "ready" ? boot.deps : null;
+  const account = boot.kind === "ready" ? boot.account : undefined;
   const overlay = deps?.platformOverlay;
   const recent = deps?.platformRecent;
   const botCache = deps?.botCache;
@@ -187,15 +191,15 @@ function BootApp() {
 
   useEffect(() => {
     let cancelled = false;
-    setError(null);
-    setDeps(null);
-    setStoreBootFailed(false);
     createAppDependencies()
       .then((created) => {
-        if (!cancelled) setDeps(created);
+        if (cancelled) return;
+        const client = created.platformAccount;
+        setBoot(client ? { kind: "ready", deps: created, account: client }
+          : { kind: "failed", message: "平台配置或安全存储不可用，请核对安装包配置后重试" });
       })
       .catch((cause: unknown) => {
-        if (!cancelled) setError(describeError(cause));
+        if (!cancelled) setBoot({ kind: "failed", message: describeError(cause) });
       });
     return () => {
       cancelled = true;
@@ -204,17 +208,12 @@ function BootApp() {
 
   return (
     <View style={{ flex: 1, backgroundColor: colors.bg }}>
-      {deps === null ? (
-        error !== null && <BootShell error={error} onRetry={() => {
-          setError(null);
-          setAttempt((value) => value + 1);
-        }} />
-      ) : settingsLoaded ? (
-        deps.platformAccount ? <AccountGate deps={deps} client={deps.platformAccount} onBootError={setStoreBootFailed} />
-          : <BootShell error="平台配置或安全存储不可用，请核对安装包配置后重试" onRetry={() => setAttempt(value => value + 1)} />
-      ) : null}
-      <BootSplash key={attempt} failed={error !== null || storeBootFailed || (deps !== null && !account)}
-        initializing={deps === null} connection={connection} />
+      {boot.kind === "failed" && <BootShell error={boot.message} onRetry={() => {
+        setBoot({ kind: "loading" });
+        setAttempt(value => value + 1);
+      }} />}
+      {boot.kind === "ready" && settingsLoaded && <AccountGate deps={boot.deps} client={boot.account} />}
+      <BootSplash key={attempt} failed={boot.kind === "failed"} initializing={boot.kind === "loading"} connection={connection} />
     </View>
   );
 }
@@ -246,7 +245,7 @@ function BootShell({ error, onRetry }: { error: string; onRetry: () => void }) {
   );
 }
 
-function AccountGate({ deps, client, onBootError }: { deps: AppDependencies; client: PlatformAccountClient; onBootError: (failed: boolean) => void }) {
+function AccountGate({ deps, client }: { deps: AppDependencies; client: PlatformAccountClient }) {
   const session = useSyncExternalStore(client.subscribeSession, client.getAuthorizedSession);
   const [, recheck] = useState(0);
   const expiresAt = session?.absoluteExpiresAt;
@@ -265,10 +264,10 @@ function AccountGate({ deps, client, onBootError }: { deps: AppDependencies; cli
     return () => { subscription.remove(); clearTimeout(timer); };
   }, [expiresAt]);
   if (!session) return <PlatformLoginScreen client={client} />;
-  return <ManagedSession key={session.loginSessionId} deps={deps} client={client} onBootError={onBootError} />;
+  return <ManagedSession key={session.loginSessionId} deps={deps} client={client} />;
 }
 
-function ManagedSession({ deps, client, onBootError }: { deps: AppDependencies; client: PlatformAccountClient; onBootError: (failed: boolean) => void }) {
+function ManagedSession({ deps, client }: { deps: AppDependencies; client: PlatformAccountClient }) {
   const overlay = deps.platformOverlay;
   useEffect(() => {
     overlay?.setForeground(AppState.currentState === "active");
@@ -277,16 +276,13 @@ function ManagedSession({ deps, client, onBootError }: { deps: AppDependencies; 
   }, [overlay]);
   if (!overlay) return <BootStage><Text>托管网络组件不可用，请更新安装包</Text></BootStage>;
   return <PlatformAdmission client={client} overlay={overlay} recent={deps.platformRecent} botCache={deps.botCache}>
-    <AuthorizedShell deps={deps} onBootError={onBootError} />
+    <AuthorizedShell deps={deps} />
   </PlatformAdmission>;
 }
 
-function AuthorizedShell({ deps, onBootError }: { deps: AppDependencies; onBootError: (failed: boolean) => void }) {
+function AuthorizedShell({ deps }: { deps: AppDependencies }) {
   const store = useMemo(() => createAppStore(deps), [deps]);
   useEffect(() => {
-    const sync = () => onBootError(store.getState().bootError !== undefined);
-    sync();
-    const unsubscribe = store.subscribe(sync);
     const foreground = (active: boolean) => {
       store.getState().setForeground(active);
       deps.platformComputers?.setForeground(active);
@@ -298,13 +294,12 @@ function AuthorizedShell({ deps, onBootError }: { deps: AppDependencies; onBootE
     foreground(AppState.currentState === "active");
     const subscription = AppState.addEventListener("change", next => foreground(next === "active"));
     return () => {
-      unsubscribe();
       subscription.remove();
       foreground(false);
       deps.platformBusiness?.disconnect();
       deps.botStore?.closeBot();
     };
-  }, [store, deps, onBootError]);
+  }, [store, deps]);
   return <AppStoreProvider store={store}>
     <AppNavigator />
   </AppStoreProvider>;

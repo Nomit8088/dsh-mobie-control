@@ -43,6 +43,17 @@ node packages/gateway/lib/cli.js platform-trust-status --data-dir $authority --w
 
 `platform-status` 和 `platform-audit` 只读检查主库，拒绝未知 schema 和未 checkpoint 的 WAL。`platform-audit` 默认查询 50 条，可设为 1–500 条。写命令要求见证文件位于 authority 目录之外，实际备份也必须把见证排除在授权库的恢复域之外。检查高水位、issuer 或 origin 失败时，保持授权写入和签发关闭。[平台 CLI](../../packages/gateway/src/platform-cli.ts) · [数据库与见证](../../packages/gateway/src/platform-store.ts)
 
+### 平台 HTTP 超时
+
+直接运行 `platform-start` 时，通过下表中的 CLI 参数配置。使用 systemd 或 Compose 时，在服务环境文件中设置对应的变量，由部署入口读取。配置值为正整数毫秒，省略时使用表中默认值。启动日志中的 `timeouts` 显示解析后的实际配置。[CLI 选项定义](../../packages/gateway/src/platform-cli.ts) · [部署配置](../../deploy/README.md#公网-https-与平台配置)
+
+| 预算 | `platform-start` 参数 | 部署环境变量 | 默认值（ms） |
+| --- | --- | --- | ---: |
+| 请求头接收 | `--headers-timeout-ms` | `CETUS_PLATFORM_HEADERS_TIMEOUT_MS` | 10000 |
+| 普通请求接收 | `--request-timeout-ms` | `CETUS_PLATFORM_REQUEST_TIMEOUT_MS` | 35000 |
+| APK 上传 | `--upload-timeout-ms` | `CETUS_PLATFORM_UPLOAD_TIMEOUT_MS` | 600000 |
+| APK 下载 | `--download-timeout-ms` | `CETUS_PLATFORM_DOWNLOAD_TIMEOUT_MS` | 600000 |
+
 ## 签名信任运维
 
 运维提供的 Ed25519 PEM（`--signing-key-file`）是 **root**：只签 keyset 文档和 root 轮换声明，不签任何业务对象。Gateway 为 `dsh` 与 `bot` 两域自动生成 leaf 钥，私钥以 root 派生的 AES-256-GCM 密钥加密后存入 `trust_keys`，数据库备份单独泄露不会暴露私钥。规划器每 10 分钟运行一次（启动时也运行），提前 24 小时预发布后继钥、与旧钥重叠 3 天切换、过期后退役，并每小时重签 keyset 文档（72 小时新鲜期）。日常不需要人工续期、轮换或发布。规则与常量见[平台协议](../shared/platform.md#签名信任与密钥轮换)。[信任权威](../../packages/gateway/src/trust-authority.ts)

@@ -1,12 +1,16 @@
 import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash, generateKeyPairSync, randomBytes, randomUUID, sign, verify } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { once } from 'node:events';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createInterface } from 'node:readline';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
 import { FcmPushProvider } from '../src/platform-push-provider.ts';
 import {
   PLATFORM_APP_VERSION_REPORT_PATH, PLATFORM_BRIDGE_SESSION_REPORTS_PATH, PLATFORM_MAX_HTTP_BODY_BYTES, PLATFORM_REPLAY_RETENTION_MS,
@@ -158,6 +162,90 @@ async function setup(t, fixture, clock, overlayCloud, pushProvider) {
     },
   };
 }
+
+test('platform CLI and deployment entry apply and validate all four HTTP timeout options', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'gateway-platform-timeouts-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const cli = fileURLToPath(new URL('../lib/cli.js', import.meta.url));
+  const deploy = fileURLToPath(new URL('../../../deploy/platform.mjs', import.meta.url));
+  const authority = join(dir, 'authority');
+  const witness = join(dir, 'witness', 'witness.sqlite');
+  const signingKey = join(dir, 'root.pem');
+  writeFileSync(signingKey, identityKey().privateKey.export({ format: 'pem', type: 'pkcs8' }));
+  const cleanEnv = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('CETUS_')));
+  const deployEnv = {
+    ...cleanEnv,
+    CETUS_PLATFORM_DATA_DIR: authority,
+    CETUS_PLATFORM_WITNESS: witness,
+    CETUS_PLATFORM_SIGNING_KEY_FILE: signingKey,
+    CETUS_PLATFORM_ORIGIN: origin,
+    CETUS_PLATFORM_PORT: '0',
+  };
+  const common = ['--witness', witness, '--origin', origin, '--signing-key-file', signingKey];
+  const defaults = { headersMs: 10_000, requestMs: 35_000, uploadMs: 600_000, downloadMs: 600_000 };
+  const flags = [['headers', '0'], ['request', 'nope'], ['upload', '1.5'], ['download', '9007199254740992']];
+
+  const invoke = (script, args, env = cleanEnv) => {
+    const result = spawnSync(process.execPath, [script, ...args], {
+      env, encoding: 'utf8', timeout: 10_000, killSignal: 'SIGKILL',
+    });
+    if (result.error) throw result.error;
+    return result;
+  };
+  const help = invoke(cli, ['--help']);
+  assert.equal(help.status, 0, help.stderr);
+  const unusedDir = join(dir, 'must-not-open');
+  for (const [name, invalid] of flags) {
+    const flag = `--${name}-timeout-ms`;
+    const variable = `CETUS_PLATFORM_${name.toUpperCase()}_TIMEOUT_MS`;
+    assert.ok(help.stdout.split('\n').some(line => line.includes(flag) && line.includes(variable)), flag);
+    const result = invoke(cli, ['platform-start', '--data-dir', unusedDir, ...common, '--port', '0', `${flag}=${invalid}`]);
+    assert.equal(result.status, 1, result.stderr);
+    assert.ok(result.stderr.includes(`invalid ${flag} (expected positive integer milliseconds)`), result.stderr);
+  }
+  const invalidEnv = invoke(deploy, ['start'], {
+    ...deployEnv, CETUS_PLATFORM_DATA_DIR: unusedDir, CETUS_PLATFORM_HEADERS_TIMEOUT_MS: '-1',
+  });
+  assert.equal(invalidEnv.status, 1, invalidEnv.stderr);
+  assert.match(invalidEnv.stderr, /invalid --headers-timeout-ms.*CETUS_PLATFORM_HEADERS_TIMEOUT_MS/);
+  assert.equal(existsSync(unusedDir), false);
+
+  const init = invoke(cli, ['platform-init', '--data-dir', authority, ...common]);
+  assert.equal(init.status, 0, init.stderr);
+  async function checkLaunch(script, args, env, timeouts) {
+    const child = spawn(process.execPath, [script, ...args], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+    let stderr = '';
+    child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
+    const closed = once(child, 'close');
+    const lines = createInterface({ input: child.stdout });
+    try {
+      const [line] = await Promise.race([
+        once(lines, 'line', { signal: AbortSignal.timeout(10_000) }),
+        closed.then(([code]) => { throw new Error(`${script} exited before listening (${code})\n${stderr}`); }),
+      ]);
+      const listener = JSON.parse(line);
+      assert.equal(listener.host, '127.0.0.1');
+      assert.deepEqual(listener.timeouts, timeouts);
+      assert.equal((await request(listener.port, '/api/v1/auth/web-csrf')).status, 200);
+    } finally {
+      lines.close();
+      child.kill();
+      await closed;
+    }
+  }
+  const start = ['platform-start', '--data-dir', authority, ...common, '--port', '0'];
+  await checkLaunch(cli, start, cleanEnv, defaults);
+  await checkLaunch(cli, [...start, '--headers-timeout-ms', '12000', '--request-timeout-ms', '36000',
+    '--upload-timeout-ms', '610000', '--download-timeout-ms', '620000'], cleanEnv,
+  { headersMs: 12_000, requestMs: 36_000, uploadMs: 610_000, downloadMs: 620_000 });
+  await checkLaunch(deploy, ['start'], {
+    ...deployEnv,
+    CETUS_PLATFORM_HEADERS_TIMEOUT_MS: '13000',
+    CETUS_PLATFORM_REQUEST_TIMEOUT_MS: '37000',
+    CETUS_PLATFORM_UPLOAD_TIMEOUT_MS: '630000',
+    CETUS_PLATFORM_DOWNLOAD_TIMEOUT_MS: '640000',
+  }, { headersMs: 13_000, requestMs: 37_000, uploadMs: 630_000, downloadMs: 640_000 });
+});
 
 test('signed overlay lifecycle fences concurrent issue and reconciles a failed delete after restart', async t => {
   const nodes = new Map();

@@ -15,8 +15,7 @@
 | `CETUS_PLATFORM_DATA_DIR`、`CETUS_PLATFORM_WITNESS` | authority 的绝对目录与独立恢复域的见证文件，服务账号可写。 |
 | `CETUS_PLATFORM_SIGNING_KEY_FILE` | 服务账号可读的 Ed25519 平台签名私钥 PEM，独立于 APK 发布私钥。 |
 | `CETUS_PLATFORM_PORT` | loopback HTTP 上游，默认 8444，反代使用相同值。与旧快照管理监听并存时选用不同端口。 |
-| `CETUS_PLATFORM_REQUEST_TIMEOUT_MS` | 普通请求接收预算，默认 35000 ms。 |
-| `CETUS_PLATFORM_UPLOAD_TIMEOUT_MS`、`CETUS_PLATFORM_DOWNLOAD_TIMEOUT_MS` | 上传与下载的独立预算，分别默认 600000 ms。 |
+| `CETUS_PLATFORM_HEADERS_TIMEOUT_MS`、`CETUS_PLATFORM_REQUEST_TIMEOUT_MS`、`CETUS_PLATFORM_UPLOAD_TIMEOUT_MS`、`CETUS_PLATFORM_DOWNLOAD_TIMEOUT_MS` | 可选。以正整数毫秒配置请求头、普通请求、APK 上传和下载预算。[默认值和 CLI 参数](../docs/gateway/operations.md#平台-http-超时) |
 | `CETUS_TAILSCALE_CLIENT_ID`、`CETUS_TAILSCALE_CLIENT_SECRET_FILE` | OAuth client ID 与只含 secret 的文件。也可用 `CETUS_TAILSCALE_CLIENT_SECRET` 替代 secret 文件。 |
 | `CETUS_TAILSCALE_TAILNET` | Cloud API 目标网络，默认 `-`，表示 OAuth client 所属 tailnet。 |
 | `CETUS_SECRETS_DIR`、`CETUS_WITNESS_DIR` | Compose 使用相同绝对路径挂载，只读密钥目录和可写见证目录。 |
@@ -97,7 +96,7 @@ sudo docker compose -f /opt/dsh-platform/docker-compose.yml up -d --no-deps --no
 
 ## 部署后检查
 
-本地回归从仓库根目录先执行 `pnpm build:gateway`，再执行 `node --test deploy/platform.test.mjs`。设置 `CADDY_BIN` 为 Caddy 2 可执行文件的绝对路径会执行真实 TLS 反代的本地回归，包括账号激活与管理台登录。测试使用临时密钥、独立库和动态 loopback 端口。[部署测试](platform.test.mjs)
+本地回归从仓库根目录先执行 `pnpm build:gateway`，再执行 `pnpm test:deploy`。测试从 `PATH` 查找 Caddy 2，也可用 `CADDY_BIN` 指定可执行文件的绝对路径。找到 Caddy 后会用临时 TLS 证书、独立数据库和动态 loopback 端口验证账号激活、管理台登录和 APK 下载配额。未安装 Caddy 时仅跳过 TLS 用例。[部署测试](platform.test.mjs)
 
 - 从未入 tailnet 的外网访问 `/console`，核对系统 CA、账号激活和登录。外部直连 Node 上游端口应失败，公网 `/mobile/v3` upgrade 应被拒绝。
 - 用目标 App 登录、登记，确认审核前只能查看登记状态。审核后核对 Cloud 节点标签与 hostname，按当前固定所有者准入条件连接获授的实例。停用后核对新租约拒绝、Cloud 节点删除或清理重试，记录版本、域名、时间和脱敏结果。[实例启用条件](../docs/gateway/operations.md#实例业务启用条件)

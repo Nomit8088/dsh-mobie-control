@@ -1,4 +1,5 @@
 /** Core version and V1 scope types for @dsh-mobile/bot-runtime. */
 import { botAgentId, botMainThreadId, botResourceId, } from "@dsh-mobile/protocol";
-export const BOT_RUNTIME_VERSION = "0.0.0";
+import packageMetadata from "../package.json" with { type: "json" };
+export const BOT_RUNTIME_VERSION = packageMetadata.version;
 export { botAgentId, botMainThreadId, botResourceId };

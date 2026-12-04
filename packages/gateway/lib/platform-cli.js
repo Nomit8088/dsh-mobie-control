@@ -5,7 +5,7 @@ import { GitHubConnector } from "./github-connector.js";
 import { overlayCloudFromEnv } from "./platform-overlay-cloud.js";
 import { pushProviderFromEnv } from "./platform-push-provider.js";
 import { webhookPushEnabledFromEnv } from "./platform-webhook.js";
-import { platformServices, startPlatform } from "./platform-server.js";
+import { DEFAULT_PLATFORM_TIMEOUTS, platformServices, startPlatform } from "./platform-server.js";
 import { PlatformSigning } from "./platform-signing.js";
 import { PlatformStore, witnessOutsideDirectory } from "./platform-store.js";
 export const platformCommands = ['platform-init', 'platform-start', 'platform-bootstrap', 'platform-recover',
@@ -13,6 +13,34 @@ export const platformCommands = ['platform-init', 'platform-start', 'platform-bo
     'platform-trust-root-rotate'];
 const signingCommands = new Set(['platform-start', 'platform-init', 'platform-trust-status', 'platform-trust-rotate',
     'platform-trust-revoke', 'platform-trust-root-rotate']);
+const timeoutOptions = [
+    { flag: 'headers-timeout-ms', env: 'CETUS_PLATFORM_HEADERS_TIMEOUT_MS', key: 'headersMs' },
+    { flag: 'request-timeout-ms', env: 'CETUS_PLATFORM_REQUEST_TIMEOUT_MS', key: 'requestMs' },
+    { flag: 'upload-timeout-ms', env: 'CETUS_PLATFORM_UPLOAD_TIMEOUT_MS', key: 'uploadMs' },
+    { flag: 'download-timeout-ms', env: 'CETUS_PLATFORM_DOWNLOAD_TIMEOUT_MS', key: 'downloadMs' },
+];
+export const platformTimeoutCliOptions = Object.fromEntries(timeoutOptions.map(({ flag }) => [flag, { type: 'string' }]));
+export const platformTimeoutHelp = timeoutOptions.map(({ flag, env, key }) => `    --${flag} <ms>  ${env} (default ${DEFAULT_PLATFORM_TIMEOUTS[key]} ms)`).join('\n');
+export function platformTimeoutValuesFromEnv(env) {
+    const values = {};
+    for (const option of timeoutOptions)
+        values[option.flag] = env[option.env];
+    return values;
+}
+function parseTimeouts(values) {
+    const timeouts = {};
+    for (const { flag, env, key } of timeoutOptions) {
+        const value = values[flag];
+        if (value === undefined)
+            continue;
+        const ms = Number(value);
+        if (!Number.isSafeInteger(ms) || ms <= 0) {
+            throw new Error(`invalid --${flag} (expected positive integer milliseconds), deployment environment variable ${env}`);
+        }
+        timeouts[key] = ms;
+    }
+    return timeouts;
+}
 function githubConnectionFromEnv(origin) {
     const { CETUS_GITHUB_APP_CLIENT_ID: clientId, CETUS_GITHUB_APP_CLIENT_SECRET_FILE: secretFile, CETUS_CONNECTOR_ENCRYPTION_KEY_FILE: encryptionFile, CETUS_GITHUB_APP_SLUG: appSlug } = process.env;
     if (clientId === undefined && secretFile === undefined && encryptionFile === undefined && appSlug === undefined)
@@ -71,20 +99,7 @@ export async function runPlatformCommand(cmd, values) {
             throw new Error('App APK admission requires --apk-java-path, --apk-apksigner-jar and --apk-certificate-sha256 together');
         }
         const apkSignature = javaPath && apksignerJarPath && certificateSha256 ? { javaPath, apksignerJarPath, certificateSha256 } : undefined;
-        const timeoutMs = (label, value) => {
-            if (value === undefined)
-                return undefined;
-            const ms = Number(value);
-            if (!Number.isSafeInteger(ms) || ms <= 0)
-                throw new Error(`invalid --${label} (expected positive integer milliseconds)`);
-            return ms;
-        };
-        const timeouts = {
-            headersMs: timeoutMs('headers-timeout-ms', values['headers-timeout-ms']),
-            requestMs: timeoutMs('request-timeout-ms', values['request-timeout-ms']),
-            uploadMs: timeoutMs('upload-timeout-ms', values['upload-timeout-ms']),
-            downloadMs: timeoutMs('download-timeout-ms', values['download-timeout-ms']),
-        };
+        const timeouts = parseTimeouts(values);
         const uploadKeyFile = process.env.CETUS_APK_UPLOAD_KEY_FILE;
         const apkUploadKey = uploadKeyFile === undefined ? undefined : readFileSync(uploadKeyFile, 'utf8').trim();
         const live = await startPlatform({ ...options, overlayCloud: overlayCloudFromEnv(), pushProvider: pushProviderFromEnv(),

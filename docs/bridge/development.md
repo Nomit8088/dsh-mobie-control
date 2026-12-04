@@ -9,6 +9,7 @@ pnpm install --frozen-lockfile
 pnpm build:bridge
 pnpm typecheck:bridge
 pnpm test:bridge
+pnpm test:bridge:probe
 pnpm test:protocol
 ```
 
@@ -16,7 +17,7 @@ pnpm test:protocol
 
 `/compact` 单独使用 120 秒宿主执行时限。引用候选按需调用宿主的 `fileReferences` 和 `sessionReferenceResolver`。回合 diff 使用 `workspaceChanges` 按持久会话事件的序号查询宿主暂存的比较结果。宿主重启或释放会话后，原事件可能仍可读取，但快照不再可用。协商和权限范围见[业务协议](../shared/protocol.md)及[安全模型](../shared/security.md)。
 
-托管链路的隔离宿主和 provider 验证见 [Bridge 探针说明](../../tools/bridge-probe/README.md#隔离宿主与托管链路)。
+托管链路的隔离宿主和 provider 验证见 [Bridge 探针说明](../../tools/bridge-probe/README.md#隔离宿主与托管链路)。固定所有者水位写事务遇到本机 SQLite 读取锁时，单次等待上限为 500 毫秒。两份记录仍在同一事务提交，超时或水位不符时拒绝推进。[固定所有者持久化](../../packages/dsh-mobile-bridge/src/platform-fixed-owner.ts)
 
 ## 安装与页面
 

@@ -39,7 +39,20 @@ function fixture(t) {
   return { parent, root, domain: new FixedOwnerDomain(root), expected: claim(parent, '1') };
 }
 
-if (process.argv[2] === '--contend') {
+if (process.argv[2] === '--read-witness') {
+  const witness = new DatabaseSync(process.argv[3], { readOnly: true });
+  try {
+    witness.exec('BEGIN');
+    witness.prepare('SELECT floor FROM owner').get();
+    const release = once(process, 'message');
+    process.send('ready');
+    await release;
+    await delay(100);
+  } finally {
+    witness.close();
+    process.disconnect();
+  }
+} else if (process.argv[2] === '--contend') {
   const [, , , parent, id, action] = process.argv;
   const domain = new FixedOwnerDomain(join(parent, 'sessions'));
   writeFileSync(join(parent, 'ready-' + id), '');
@@ -53,6 +66,7 @@ if (process.argv[2] === '--contend') {
     else domain.advance(claim(parent, '1'), 0, Number(id));
   } catch (error) {
     if (!/fixed-owner\/|EEXIST|database is locked/.test(error.message)) throw error;
+    console.error(error.message);
     process.exitCode = 3;
   }
 } else {
@@ -60,9 +74,14 @@ if (process.argv[2] === '--contend') {
     test(`independent processes racing to ${action} have exactly one winner`, async t => {
       const { parent, root, domain, expected } = fixture(t);
       if (action === 'advance') domain.claim(expected);
-      const children = ['1', '2'].map(id => spawn(process.execPath,
-        [fileURLToPath(import.meta.url), '--contend', parent, id, action], { stdio: 'inherit', timeout: 10000 }));
-      const exits = Promise.all(children.map(child => once(child, 'exit').then(([code]) => code)));
+      const failures = ['', ''];
+      const children = ['1', '2'].map((id, index) => {
+        const child = spawn(process.execPath, [fileURLToPath(import.meta.url), '--contend', parent, id, action],
+          { stdio: ['ignore', 'inherit', 'pipe'], timeout: 10000 });
+        child.stderr.setEncoding('utf8').on('data', chunk => { failures[index] += chunk; });
+        return child;
+      });
+      const exits = Promise.all(children.map(child => once(child, 'close').then(([code]) => code)));
       try {
         const until = Date.now() + 6000;
         while (!['1', '2'].every(id => existsSync(join(parent, 'ready-' + id)))) {
@@ -71,7 +90,7 @@ if (process.argv[2] === '--contend') {
         }
         writeFileSync(join(parent, 'go'), '');
         const codes = await exits;
-        assert.deepEqual([...codes].sort(), [0, 3]);
+        assert.deepEqual([...codes].sort(), [0, 3], failures.join('\n'));
         const winner = String(codes.indexOf(0) + 1);
         const reboot = new FixedOwnerDomain(root);
         if (action === 'claim') {
@@ -84,6 +103,27 @@ if (process.argv[2] === '--contend') {
       }
     });
   }
+
+  test('advancing the floor waits for a short concurrent witness read', async t => {
+    const { parent, root, domain, expected } = fixture(t);
+    domain.claim(expected);
+    const [, witness] = domainFiles(parent, root);
+    const reader = spawn(process.execPath, [fileURLToPath(import.meta.url), '--read-witness', witness],
+      { stdio: ['ignore', 'inherit', 'inherit', 'ipc'], timeout: 10000 });
+    const exited = once(reader, 'close');
+    try {
+      const [message] = await Promise.race([once(reader, 'message'),
+        exited.then(() => { throw new Error('witness reader exited before acquiring its transaction'); })]);
+      assert.equal(message, 'ready');
+      reader.send('release');
+      domain.advance(expected, 0, 1);
+      assert.deepEqual(await exited, [0, null]);
+      assert.equal(new FixedOwnerDomain(root).floor(expected), 1);
+    } finally {
+      if (reader.exitCode === null) reader.kill();
+      await exited;
+    }
+  });
 
   test('read before enrollment leaves history and its parent unchanged', t => {
     const { parent, root, domain } = fixture(t);

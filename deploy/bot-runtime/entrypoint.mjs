@@ -88,7 +88,7 @@ async function main() {
     platformSync: {
       enabled: true,
       autoStart: true,
-      runtimeVersion: process.env.BOT_RUNTIME_VERSION || "0.1.0-m3",
+      runtimeVersion: process.env.BOT_RUNTIME_VERSION || undefined,
       ...(process.env.BOT_GATEWAY_LOOPBACK_URL
         ? { gatewayLoopbackUrl: process.env.BOT_GATEWAY_LOOPBACK_URL }
         : {}),

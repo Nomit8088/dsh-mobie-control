@@ -12,7 +12,7 @@ const AppStoreContext = createContext<AppStoreApi | null>(null);
 
 export interface AppStoreProviderProps {
   store: AppStoreApi;
-  /** Runs store.init() on mount and dispose() on unmount. Defaults to true. */
+  /** Starts optional update recovery on mount and disposes the store on unmount. Defaults to true. */
   autoInit?: boolean;
   children: ReactNode;
 }
@@ -20,7 +20,7 @@ export interface AppStoreProviderProps {
 export function AppStoreProvider({ store, autoInit = true, children }: AppStoreProviderProps) {
   useEffect(() => {
     if (!autoInit) return undefined;
-    void store.getState().init();
+    void store.getState().initializeUpdates();
     return () => {
       store.getState().dispose();
     };

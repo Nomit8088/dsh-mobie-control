@@ -10,11 +10,14 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /** Offline integration of the actual TLS, SOCKS, cache and transport production sources. */
-object TailnetPinnedTlsTest {
-  private lateinit var certificates: Path
-  private val names = listOf("https-valid", "https-wrong-pin", "socks-rejected", "cancel-before-dispatch", "cancel-after-dispatch", "retire-after-dispatch", "wss-valid", "wss-wrong-pin", "wss-http-404", "wss-http-503", "wss-close-before-open", "wss-close-during-upgrade", "wss-retire-during-upgrade", "queued-work-retired", "route-wait-work-retired")
-  @JvmStatic fun main(args: Array<String>) {
-    certificates = Path.of(args.single())
+class TailnetPinnedTlsTest private constructor(private val certificates: Path) {
+  companion object {
+    @JvmStatic fun main(args: Array<String>) = TailnetPinnedTlsTest(Path.of(args.single())).run()
+  }
+
+  private fun run() {
+    val names = listOf("https-valid", "https-wrong-pin", "socks-rejected", "cancel-before-dispatch", "cancel-after-dispatch", "retire-after-dispatch", "wss-valid", "wss-wrong-pin", "wss-http-404", "wss-http-503", "wss-close-before-open", "wss-close-during-upgrade", "wss-retire-during-upgrade", "queued-work-retired", "route-wait-work-retired")
+    for (name in names) generateLocalTlsCertificate(certificates.resolve("$name.p12"))
     val tests: List<() -> Unit> = listOf(::httpsValid, ::httpsWrongPin, ::socksRejected, ::cancelBeforeDispatch, { cancelledAfterDispatch(false) }, { cancelledAfterDispatch(true) }, ::wssValid, ::wssWrongPin, { wssHttpRejected(404, "ERR_BRIDGE_ENDPOINT_NOT_FOUND") }, { wssHttpRejected(503, "ERR_BRIDGE_UNAVAILABLE") }, ::wssCloseBeforeOpen, { wssCloseDuringUpgrade(false) }, { wssCloseDuringUpgrade(true) }, { queuedWorkRetired(false) }, { queuedWorkRetired(true) })
     val failures = ArrayList<Throwable>()
     tests.forEachIndexed { index, test ->
@@ -25,7 +28,7 @@ object TailnetPinnedTlsTest {
     println("Tailnet pinned TLS JVM integration: ${tests.size} passed (offline localhost only)")
   }
 
-  private class Harness(val name: String, beforeRoute: () -> Unit = {}, handler: (javax.net.ssl.SSLSocket, HttpMessage) -> Unit) : AutoCloseable {
+  private inner class Harness(val name: String, beforeRoute: () -> Unit = {}, handler: (javax.net.ssl.SSLSocket, HttpMessage) -> Unit) : AutoCloseable {
     val host = "unresolvable-${UUID.randomUUID()}.test-only.ts.net"
     val current = AtomicBoolean(true)
     val tls = LocalTlsPeer(certificates.resolve("$name.p12"), handler)

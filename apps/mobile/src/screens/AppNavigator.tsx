@@ -1,11 +1,10 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
-import { ActivityIndicator, Alert, AppState, BackHandler, Text, View } from "react-native";
+import { Alert, AppState, BackHandler, View } from "react-native";
 
 import { useAppStore, useAppStoreApi } from "../store/AppStoreProvider.tsx";
 import { newSessionDraftKey, type NewSessionDraftTarget } from "../chat/new-session-draft.ts";
 import { NewSessionScreen } from "./NewSessionScreen.tsx";
-import { ActionButton, Card, Hint, text } from "../ui/codex/Primitives.tsx";
-import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
+import { useCodexColors } from "../ui/codex/tokens.ts";
 import { PlatformChatScreen } from "./PlatformChatScreen.tsx";
 import { PlatformCachedChatScreen, type SessionRecoveryStatus } from "./PlatformCachedChatScreen.tsx";
 import { PlatformHomeScreen } from "./PlatformHomeScreen.tsx";
@@ -31,10 +30,7 @@ type SessionRecoveryTarget = { hostId: string; sessionId: string; bindingId: str
 
 export function AppNavigator() {
   const colors = useCodexColors();
-  const fonts = useCodexFonts();
   const store = useAppStoreApi();
-  const ready = useAppStore((state) => state.ready);
-  const bootError = useAppStore((state) => state.bootError);
   const routes = useAppStore((state) => state.routes);
   const route = routes[routes.length - 1] ?? { name: "home" as const };
   const { platformBusiness: business, platformAccount, platformOverlay, platformComputers, platformRecent: recent,
@@ -162,7 +158,7 @@ export function AppNavigator() {
   }, [business, closeChat, newSession, store]);
 
   useEffect(() => {
-    if (!ready || !business) return;
+    if (!business) return;
     let revision = 0;
     const open = (run: (current: () => boolean) => Promise<ReturnType<NonNullable<typeof business>["getSnapshot"]>["active"] | undefined>, authorized = () => true) => {
       if (draftBusy.current) return;
@@ -184,14 +180,14 @@ export function AppNavigator() {
       if (registration) open(current => business.openResolvedPush(target, registration.registrationId, current), authorized);
     }, () => Alert.alert("无法打开提醒", "提醒已过期，或当前无法访问该会话。"));
     return () => { revision++; stopOnline?.(); stopPush?.(); };
-  }, [business, observePlatformNotificationTaps, platformComputers, platformPush, ready, store]);
+  }, [business, observePlatformNotificationTaps, platformComputers, platformPush, store]);
 
   useLayoutEffect(() => {
     if (routeScope !== undefined && routeScope !== botScope && store.getState().routes.at(-1) === route) back();
   }, [back, botScope, route, routeScope, store]);
 
   useEffect(() => {
-    if (!ready || !platformPush) return;
+    if (!platformPush) return;
     return platformPush.observeBotOpens((target, authorized) => {
       if (draftBusy.current || AppState.currentState !== "active" || !authorized()) return;
       setNewSession(null);
@@ -199,31 +195,7 @@ export function AppNavigator() {
         routes: [{ name: "home" }, { name: "bot_chat", nodeId: target.nodeId, botId: target.botId }],
       });
     }, () => Alert.alert("无法打开提醒", "该 Bot 提醒已过期，或当前无法访问该 Bot。"));
-  }, [platformPush, ready, store]);
-
-  if (!ready) {
-    return (
-      <View style={{ flex: 1, alignItems: "center", justifyContent: "center", backgroundColor: colors.bg, gap: metrics.space.md }}>
-        <ActivityIndicator color={colors.accent} />
-        <Text style={text(fonts.small, { color: colors.textSecondary })}>正在读取应用设置…</Text>
-      </View>
-    );
-  }
-
-  if (bootError !== undefined) {
-    return (
-      <View style={{ flex: 1, backgroundColor: colors.bg, padding: metrics.space.xl, justifyContent: "center" }}>
-        <Card style={{ gap: metrics.space.md }}>
-          <Text style={text(fonts.large, { color: colors.text, weight: "600" })}>初始化失败</Text>
-          <Text style={text(fonts.small, { color: colors.textSecondary })}>{bootError}</Text>
-          <Hint>
-            请重试以重新读取本机数据。
-          </Hint>
-          <ActionButton label="重试" variant="primary" accessibilityLabel="重试初始化" onPress={() => void store.getState().init()} />
-        </Card>
-      </View>
-    );
-  }
+  }, [platformPush, store]);
 
   return <View style={{ flex: 1, backgroundColor: colors.bg }}>
     <View style={{ flex: 1, display: homeVisible ? "flex" : "none" }}

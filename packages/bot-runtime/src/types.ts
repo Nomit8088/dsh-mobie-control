@@ -6,8 +6,9 @@ import {
   type BotCapabilityPack,
   type BotReasoningEffort,
 } from "@dsh-mobile/protocol";
+import packageMetadata from "../package.json" with { type: "json" };
 
-export const BOT_RUNTIME_VERSION = "0.0.0" as const;
+export const BOT_RUNTIME_VERSION = packageMetadata.version;
 
 export { botAgentId, botMainThreadId, botResourceId, type BotCapabilityPack };
 

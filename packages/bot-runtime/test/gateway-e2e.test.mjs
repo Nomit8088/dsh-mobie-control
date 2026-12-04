@@ -29,6 +29,7 @@ import {
   platformSigningBytes,
 } from "@dsh-mobile/protocol";
 import {
+  BOT_RUNTIME_VERSION,
   BotAppHandshakeClient,
   createBotRuntimeServer,
   generateBotEd25519KeyPair,
@@ -628,10 +629,13 @@ test("Real loopback Gateway <-> bot-runtime E2E: full lifecycle, revocation clos
   // -------------------------------------------------------------------------
   // Scenario 1: Auto-register -> Admin approve -> Auto-report -> Grant Alice -> Connect & Chat
   // -------------------------------------------------------------------------
-  await waitUntil(async () => {
-    const res = await httpJson(gatewayPort, "GET", "/api/v1/admin/bot-nodes", undefined, { Cookie: adminWeb.cookie });
-    return res.status === 200 && res.json.some(n => n.nodeId === nodeId && n.approval === "pending");
-  }, 6_000, "node registration");
+  const readRegisteredNode = async (cookie = adminWeb.cookie) => {
+    const res = await httpJson(gatewayPort, "GET", "/api/v1/admin/bot-nodes", undefined, { Cookie: cookie });
+    assert.equal(res.status, 200);
+    return res.json.find(node => node.nodeId === nodeId);
+  };
+  await waitUntil(async () => (await readRegisteredNode())?.approval === "pending", 6_000, "node registration");
+  assert.equal((await readRegisteredNode()).runtimeVersion, BOT_RUNTIME_VERSION);
 
   const approveNodeRes = await httpJson(
     gatewayPort,
@@ -1197,8 +1201,10 @@ test("Real loopback Gateway <-> bot-runtime E2E: full lifecycle, revocation clos
   personalConnection.ws.close();
 
   await runtime.stop();
-  runtime = createBotRuntimeServer(runtimeOptions);
+  const runtimeVersion = "1.2.3-fixture";
+  runtime = createBotRuntimeServer({ ...runtimeOptions, platformSync: { ...runtimeOptions.platformSync, runtimeVersion } });
   listening = await runtime.start();
+  await waitUntil(async () => (await readRegisteredNode(freshAdmin.cookie))?.runtimeVersion === runtimeVersion, 8_000, "overridden node version");
   await waitUntil(() => runtime.admission.isPolicyFresh(), 8_000, "restarted node's trusted policy");
   const restarted = await connectPhone(phone2Fresh, personalBotId, personalCaps);
   assert.deepEqual((await restarted.ws.rpc("bot/personal/settings/get")).value, settings);

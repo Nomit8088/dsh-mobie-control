@@ -4,9 +4,10 @@ import { existsSync } from 'node:fs';
 import { resolve } from "node:path";
 import { GatewayServer } from "./server.ts";
 import { GatewayDb } from "./db.ts";
-import { platformCommands, runPlatformCommand } from './platform-cli.ts';
+import { platformCommands, platformTimeoutCliOptions, platformTimeoutHelp, runPlatformCommand } from './platform-cli.ts';
 
 const options = {
+  ...platformTimeoutCliOptions,
   port: { type: "string" as const },
   host: { type: "string" as const, default: "0.0.0.0" },
   "data-dir": { type: "string" as const },
@@ -55,6 +56,8 @@ Usage:
   platform-start accepts --update-public-key and optional read-only HTTPS distribution:
     --distribution-port <port> [--distribution-host 127.0.0.1]
     --distribution-cert-file <PEM> --distribution-key-file <PEM>
+  platform-start HTTP timeouts take positive integer milliseconds. The deploy service uses the paired environment variables.
+${platformTimeoutHelp}
   App APK admission requires all three platform-start options:
     --apk-java-path <absolute executable> --apk-apksigner-jar <absolute JAR>
     --apk-certificate-sha256 <expected Android signing certificate SHA-256>

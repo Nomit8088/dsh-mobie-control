@@ -147,6 +147,86 @@ function bootFixture({ loaded = true, scheme = "dark", initializing = false, con
   };
 }
 
+function appBootFixture(createAppDependencies) {
+  const boot = appSource.slice(appSource.indexOf("const noSubscription ="), appSource.indexOf("function AccountGate("));
+  const compiled = ts.transpileModule(boot, {
+    compilerOptions: { jsx: ts.JsxEmit.React, jsxFactory: "element", target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  const hooks = [];
+  const effects = [];
+  let cursor = 0;
+  const stubs = {
+    useState(initial) {
+      const index = cursor++;
+      hooks[index] ??= initial;
+      return [hooks[index], next => { hooks[index] = typeof next === "function" ? next(hooks[index]) : next; }];
+    },
+    useEffect(effect, deps) {
+      const index = cursor++;
+      const previous = hooks[index];
+      if (previous && deps.every((value, i) => Object.is(value, previous.deps[i]))) return;
+      effects.push(() => {
+        previous?.cleanup?.();
+        hooks[index] = { deps, cleanup: effect() };
+      });
+    },
+    useSyncExternalStore: (_subscribe, getSnapshot) => getSnapshot(),
+    useTheme: () => ({ resolvedScheme: "dark", settingsLoaded: true }),
+    CODEX_COLORS: { dark: {} },
+    element: (type, props, ...children) => ({ type, props, children }),
+    createAppDependencies,
+    describeError: error => error.message,
+    View: "View", Text: "Text", BootStage: "BootStage", BootSplash: "BootSplash", AccountGate: "AccountGate", APP_NAME: "Cetus",
+  };
+  const BootApp = new Function(...Object.keys(stubs), `${compiled}\nreturn BootApp;`)(...Object.values(stubs));
+  return {
+    render() {
+      cursor = 0;
+      const { children: [failure, account, splash] } = BootApp();
+      effects.splice(0).forEach(effect => effect());
+      return { failure: failure ? failure.type(failure.props) : null, account, splash };
+    },
+    dispose() { hooks.forEach(hook => hook?.cleanup?.()); },
+  };
+}
+
+test("essential startup failures expose retry, and successful retry enters the account gate", async () => {
+  const accountClient = { getAuthorizedSession: () => null };
+  const attempts = [async () => { throw new Error("secure storage unavailable"); }, async () => ({}),
+    async () => ({ platformAccount: accountClient })];
+  const app = appBootFixture(() => attempts.shift()());
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  const retry = failure => {
+    const button = failure.children.find(child => child.props.accessibilityLabel === "重试初始化");
+    assert.equal(button.props.accessibilityRole, "button");
+    button.props.onPress();
+  };
+  let current = app.render();
+  assert.deepEqual(current.splash.props, { key: 0, initializing: true, failed: false, connection: null });
+  await settle();
+  current = app.render();
+  assert.equal(current.splash.props.failed, true);
+  assert.equal(current.account, false);
+  assert.match(current.failure.children[1].children.join(""), /secure storage unavailable/);
+  retry(current.failure);
+  current = app.render();
+  assert.deepEqual(current.splash.props, { key: 1, initializing: true, failed: false, connection: null });
+  assert.equal(current.failure, null);
+  await settle();
+  current = app.render();
+  assert.equal(current.splash.props.failed, true);
+  assert.match(current.failure.children[1].children.join(""), /平台配置或安全存储不可用/);
+  retry(current.failure);
+  app.render();
+  await settle();
+  current = app.render();
+  assert.deepEqual(current.splash.props, { key: 2, initializing: false, failed: false, connection: null });
+  assert.equal(current.account.type, "AccountGate");
+  assert.equal(current.account.props.client, accountClient);
+  assert.equal(current.failure, null);
+  app.dispose();
+});
+
 test("native splash hands off on layout and the quick path has a 650 ms minimum", async () => {
   assert.equal(SPLASH_MIN_VISIBLE_MS, 650);
   const boot = bootFixture();

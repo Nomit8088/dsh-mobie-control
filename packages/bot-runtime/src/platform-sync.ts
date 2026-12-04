@@ -75,6 +75,7 @@ import {
 } from "./admission.ts";
 import { getPersonalBotTemplate, projectBotCatalog, type BotRuntimeConfig } from "./config.ts";
 import type { BotLedger, PersonalBotDefinition } from "./ledger.ts";
+import { BOT_RUNTIME_VERSION } from "./types.ts";
 
 const MAX_RESPONSE_BYTES = 1024 * 1024;
 const REQUEST_TIMEOUT_MS = 32_000;
@@ -181,7 +182,7 @@ export class BotPlatformSync {
     this.#nodeKeyPair = options.nodeKeyPair;
     this.#ledger = options.ledger;
     this.#admission = options.admission;
-    this.#runtimeVersion = options.runtimeVersion ?? "0.1.0-m3";
+    this.#runtimeVersion = options.runtimeVersion ?? BOT_RUNTIME_VERSION;
     this.#pollWaitMs = Math.max(0, Math.min(options.pollWaitMs ?? DEFAULT_POLL_WAIT_MS, BOT_CONTROL_MAX_WAIT_MS));
     this.#initialRetryMs = options.initialRetryMs ?? DEFAULT_INITIAL_RETRY_MS;
     this.#maxRetryMs = options.maxRetryMs ?? DEFAULT_MAX_RETRY_MS;
