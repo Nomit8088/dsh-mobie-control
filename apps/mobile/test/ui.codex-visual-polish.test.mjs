@@ -3,6 +3,7 @@ import test from "node:test";
 import { BOT_PERSONAL_AVATAR_COLORS, BOT_PERSONAL_AVATAR_SHAPES } from "@dsh-mobile/protocol";
 
 import { classifyFileIcon, classifyToolKind } from "../src/ui/codex/file-icon-kind.ts";
+import { botScrubTranscript, buildBotTranscriptRows } from "../src/ui/codex/bot-transcript.ts";
 import {
   activeTurnIndexFromVisibleRows,
   extractTurnAnchors,
@@ -99,6 +100,40 @@ test("extractTurnAnchors builds chronological anchors from inverted TranscriptRo
     ],
   );
   assert.deepEqual(extractTurnAnchors([]), []);
+});
+
+test("bot transcript opens on the newest row and scrubber anchors stay chronological", () => {
+  const messages = [
+    { messageId: "u1", role: "user", text: "第一轮提问", createdAt: 1000 },
+    { messageId: "a1", role: "assistant", text: "第一轮的**答复**", createdAt: 1100 },
+    { messageId: "u2", role: "user", text: "第二轮提问", createdAt: 2000 },
+    { messageId: "a2", role: "assistant", text: "第二轮答复", createdAt: 2100 },
+    { messageId: "u3", role: "user", text: "", createdAt: 3000 },
+  ];
+  const rows = buildBotTranscriptRows({
+    messageIds: messages.map(message => message.messageId),
+    confirmationIds: ["confirm-b", "confirm-a"],
+    streaming: true,
+    reconnecting: false,
+    showRecovery: false,
+    showTailHistory: false,
+  });
+  assert.equal(rows[0]?.key, "confirm:confirm-a");
+  assert.equal(rows.at(-1)?.key, "u1");
+  assert.ok(rows.findIndex(row => row.key === "u3") < rows.findIndex(row => row.key === "u1"));
+
+  const anchors = extractTurnAnchors(botScrubTranscript(rows, messages, "正在**补充**"));
+  assert.deepEqual(anchors.map(anchor => ({
+    turnNumber: anchor.turnNumber,
+    rowKey: anchor.rowKey,
+    userText: anchor.userText,
+    assistantPreview: anchor.assistantPreview,
+  })), [
+    { turnNumber: 1, rowKey: "u1", userText: "第一轮提问", assistantPreview: "第一轮的答复" },
+    { turnNumber: 2, rowKey: "u2", userText: "第二轮提问", assistantPreview: "第二轮答复" },
+    { turnNumber: 3, rowKey: "u3", userText: "[附件]", assistantPreview: "正在补充" },
+  ]);
+  assert.equal(anchors[2]?.rowIndex, rows.findIndex(row => row.key === "u3"));
 });
 
 test("activeTurnIndexFromVisibleRows resolves visible and long-reply owning turns", () => {

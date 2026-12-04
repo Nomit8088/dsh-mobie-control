@@ -1,0 +1,68 @@
+import type { TranscriptRow } from "../../chat/transcript.ts";
+
+/**
+ * Rows for the inverted bot transcript. Index 0 is the visual bottom, so the
+ * list opens on the latest message the same way the workbench session does.
+ */
+export interface BotTranscriptRow {
+  readonly key: string;
+  readonly kind: "message" | "streaming" | "reconnecting" | "recovery" | "history" | "confirmation";
+  readonly messageId?: string;
+  readonly confirmId?: string;
+}
+
+export function buildBotTranscriptRows(input: {
+  messageIds: readonly string[];
+  confirmationIds: readonly string[];
+  streaming: boolean;
+  reconnecting: boolean;
+  showRecovery: boolean;
+  /** History control that sits after the newest message (legacy append order). */
+  showTailHistory: boolean;
+}): BotTranscriptRow[] {
+  const rows: BotTranscriptRow[] = [];
+  for (let index = input.confirmationIds.length - 1; index >= 0; index -= 1) {
+    const confirmId = input.confirmationIds[index];
+    if (!confirmId) continue;
+    rows.push({ key: `confirm:${confirmId}`, kind: "confirmation", confirmId });
+  }
+  if (input.reconnecting) rows.push({ key: "reconnecting", kind: "reconnecting" });
+  if (input.streaming) rows.push({ key: "streaming", kind: "streaming" });
+  if (input.showRecovery) rows.push({ key: "recovery", kind: "recovery" });
+  if (input.showTailHistory) rows.push({ key: "history", kind: "history" });
+  for (let index = input.messageIds.length - 1; index >= 0; index -= 1) {
+    const messageId = input.messageIds[index];
+    if (!messageId) continue;
+    rows.push({ key: messageId, kind: "message", messageId });
+  }
+  return rows;
+}
+
+/** Same inverted order as the bot list, so {@link extractTurnAnchors} indexes match `scrollToIndex`. */
+export function botScrubTranscript(
+  rows: readonly BotTranscriptRow[],
+  messages: readonly { messageId: string; role: "user" | "assistant"; text: string; createdAt: number }[],
+  streamingText: string,
+): TranscriptRow[] {
+  const byId = new Map(messages.map(message => [message.messageId, message]));
+  return rows.map((row, index): TranscriptRow => {
+    if (row.kind === "message" && row.messageId) {
+      const message = byId.get(row.messageId);
+      if (message) {
+        return {
+          key: row.key,
+          kind: "item",
+          item: {
+            kind: message.role,
+            id: message.messageId,
+            seq: index + 1,
+            time: message.createdAt,
+            text: message.text,
+          },
+        };
+      }
+    }
+    if (row.kind === "streaming") return { key: row.key, kind: "streaming", text: streamingText };
+    return { kind: "date", key: row.key, label: "" };
+  });
+}

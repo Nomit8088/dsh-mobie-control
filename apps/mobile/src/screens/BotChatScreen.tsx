@@ -11,10 +11,11 @@
  *  - Turns with `outcome === "unknown"` are never silently auto-replayed; user reconciles history first.
  *  - Remote Bot never invokes phone `ControlService`.
  */
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentRef } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
   ActivityIndicator,
   AppState,
+  FlatList,
   Keyboard,
   Pressable,
   ScrollView,
@@ -22,8 +23,6 @@ import {
   StyleSheet,
   Text,
   View,
-  type NativeScrollEvent,
-  type NativeSyntheticEvent,
 } from "react-native";
 import {
   BOT_ALLOWED_ATTACHMENT_MIME_TYPES,
@@ -50,13 +49,16 @@ import { useAppStore } from "../store/AppStoreProvider.tsx";
 import { botAppearancePreference, botPrefKey } from "../store/bot-home-prefs.ts";
 import type { BotLoadedDeliverable, BotStoreSnapshot } from "../store/bot-store.ts";
 import { resolveBotAppearance } from "../theme/bot-appearance.ts";
+import { useTheme } from "../theme/ThemeProvider.tsx";
 import { ChatAvatar } from "../ui/brand/ChatAvatar.tsx";
 import { AttachmentDock } from "../ui/codex/AttachmentDock.tsx";
 import { BotAvatar } from "../ui/codex/BotAvatar.tsx";
 import { BotConfirmationCard } from "../ui/codex/BotConfirmationCard.tsx";
 import { BotReplySources } from "../ui/codex/BotReplySources.tsx";
 import { BotSchedulesSheet } from "../ui/codex/BotSchedulesSheet.tsx";
+import { botScrubTranscript, buildBotTranscriptRows, type BotTranscriptRow } from "../ui/codex/bot-transcript.ts";
 import { botFirstMessageExamples, humanizeBotTool, type BotToolPresentationKind } from "../ui/codex/bot-ui-helpers.ts";
+import { ChatTurnScrubber } from "../ui/codex/ChatTurnScrubber.tsx";
 import { ChatMessageRow } from "../ui/codex/ChatRows.tsx";
 import { CodexComposer } from "../ui/codex/Composer.tsx";
 import { CodexSwitch } from "../ui/codex/Controls.tsx";
@@ -83,6 +85,7 @@ import { formatByteSize } from "../ui/codex/session-progress.ts";
 import { botModelName, botModelOption, botModelSelection } from "../ui/codex/bot-model-name.ts";
 import { SessionModelPicker, modelEffortLabel } from "../ui/codex/SessionModelPicker.tsx";
 import { CodexSheet, SheetRow } from "../ui/codex/Sheet.tsx";
+import { activeTurnIndexFromVisibleRows, extractTurnAnchors, type TurnAnchor } from "../ui/codex/turn-scrubber-model.ts";
 import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
 import { ToastHost } from "../ui/components/ToastHost.tsx";
 import { KeyboardViewport } from "../ui/hooks/KeyboardViewport.tsx";
@@ -99,7 +102,6 @@ export interface BotChatScreenProps {
   personalScope?: number;
 }
 
-const LATEST_THRESHOLD_DP = 72;
 const noSubscription = () => () => {};
 const noSnapshot = (): BotStoreSnapshot | null => null;
 
@@ -244,6 +246,7 @@ function BotToolGlyph({ kind, color }: { kind: BotToolPresentationKind; color: s
 export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenProps) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
+  const { settings, reduceMotion } = useTheme();
   const insets = useScreenInsets();
   const back = useAppStore(state => state.back);
   const showToast = useAppStore(state => state.showToast);
@@ -306,20 +309,13 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
     error: string | null;
   }>({ visible: false, summary: null, loading: false, loaded: null, file: null, textPreview: null, error: null });
 
-  const scrollRef = useRef<ComponentRef<typeof ScrollView>>(null);
-  const followsLatest = useRef(true);
+  const transcriptRef = useRef<FlatList<BotTranscriptRow>>(null);
   const [awayFromLatest, setAwayFromLatest] = useState(false);
+  const [activeTurnIndex, setActiveTurnIndex] = useState(-1);
   const scrollToLatest = useCallback((animated: boolean) => {
-    followsLatest.current = true;
     setAwayFromLatest(false);
-    scrollRef.current?.scrollToEnd({ animated });
-  }, []);
-  const handleTranscriptScroll = useCallback(({ nativeEvent }: NativeSyntheticEvent<NativeScrollEvent>) => {
-    const { contentOffset, contentSize, layoutMeasurement } = nativeEvent;
-    const away = contentSize.height - layoutMeasurement.height - contentOffset.y > LATEST_THRESHOLD_DP;
-    followsLatest.current = !away;
-    setAwayFromLatest(away);
-  }, []);
+    transcriptRef.current?.scrollToOffset({ offset: 0, animated: animated && !reduceMotion });
+  }, [reduceMotion]);
   const mounted = useRef(true);
 
   useEffect(() => {
@@ -413,6 +409,8 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
   const hasUnknownTurn = active?.inFlightRequest?.outcome === "unknown";
   const recovery = active?.turnRecovery;
   const recoveryRequest = recovery?.request ?? (hasUnknownTurn ? active?.inFlightRequest : null);
+  const recoveryMessageId = recoveryRequest ? `local:${recoveryRequest.requestId}` : null;
+  const recoveryInline = Boolean(recoveryMessageId && active?.messages.some(message => message.messageId === recoveryMessageId));
   const isSending = active?.inFlightRequest?.outcome === "sending";
   const isAwaitingReply = active?.inFlightRequest?.outcome === "dispatched";
   const isStreaming = active?.streaming !== null && active?.streaming !== undefined;
@@ -446,6 +444,42 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
   const needsImageModel = attachments.some(attachment => isBotChatImageMimeType(attachment.mimeType)) &&
     !chatFeatures?.imageModels.some(model => model === selectedModelId);
   const imageModel = chatFeatures?.imageModels.find(model => model === chatFeatures.defaultModel) ?? chatFeatures?.imageModels[0];
+
+  const hasHistoryPage = Boolean(active?.hasMoreHistory && active.historyCursor && isConnected);
+  const transcriptRows = useMemo(() => buildBotTranscriptRows({
+    messageIds: (active?.messages ?? []).map(message => message.messageId),
+    confirmationIds: (active?.pendingConfirmations ?? []).map(entry => entry.confirmation.confirmId),
+    streaming: active?.streaming != null,
+    reconnecting: isReconnecting,
+    showRecovery: Boolean(recoveryRequest && !revoked && !recoveryInline),
+    showTailHistory: !recentHistory && hasHistoryPage,
+  }), [active?.messages, active?.pendingConfirmations, active?.streaming, hasHistoryPage, isReconnecting, recentHistory, recoveryInline, recoveryRequest, revoked]);
+  const turnAnchors = useMemo(
+    () => extractTurnAnchors(botScrubTranscript(transcriptRows, active?.messages ?? [], active?.streaming?.text ?? "")),
+    [active?.messages, active?.streaming?.text, transcriptRows],
+  );
+  const turnAnchorsRef = useRef(turnAnchors);
+  turnAnchorsRef.current = turnAnchors;
+  const transcriptRowsRef = useRef(transcriptRows);
+  transcriptRowsRef.current = transcriptRows;
+  const viewabilityConfig = useRef({ itemVisiblePercentThreshold: 20 });
+  const onViewableItemsChanged = useRef(({ viewableItems }: { viewableItems: Array<{ index?: number | null }> }) => {
+    const indices = viewableItems.map(entry => entry.index).filter((value): value is number => typeof value === "number");
+    const next = activeTurnIndexFromVisibleRows(turnAnchorsRef.current, indices);
+    setActiveTurnIndex(prev => (prev === next ? prev : next));
+  });
+  useEffect(() => {
+    if (turnAnchors.length === 0) setActiveTurnIndex(-1);
+    else if (activeTurnIndex < 0 || activeTurnIndex >= turnAnchors.length) setActiveTurnIndex(turnAnchors.length - 1);
+  }, [activeTurnIndex, turnAnchors.length]);
+  const scrollToTurn = useCallback((anchor: TurnAnchor) => {
+    Keyboard.dismiss();
+    const list = transcriptRowsRef.current;
+    const index = list.findIndex(row => row.key === anchor.rowKey);
+    const targetIndex = index >= 0 ? index : anchor.rowIndex;
+    if (targetIndex < 0 || targetIndex >= list.length) return;
+    transcriptRef.current?.scrollToIndex({ index: targetIndex, animated: !reduceMotion, viewPosition: 0.75 });
+  }, [reduceMotion]);
 
   const handleSend = useCallback(async (modelOverride?: string) => {
     if (!botStore || !canSend || sendingDraft.current || (needsImageModel && !modelOverride)) return;
@@ -792,8 +826,6 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
           ? colors.online
           : colors.textSecondary;
 
-  const recoveryMessageId = recoveryRequest ? `local:${recoveryRequest.requestId}` : null;
-  const recoveryInline = active?.messages.some(message => message.messageId === recoveryMessageId);
   const recoveryStatus = recovery?.status ?? "pending";
   const recoveryNotice = recoveryRequest && !revoked ? (
     <View style={{ gap: metrics.space.xs, alignSelf: "stretch", paddingVertical: metrics.space.xs }}>
@@ -829,6 +861,225 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
       </View>
     </View>
   ) : null;
+
+  const locatedMessages = new Map((active?.messages ?? []).map((message, index) => [message.messageId, { message, index }] as const));
+  const showEmptyTranscript = (active?.messages.length ?? 0) === 0 && active?.streaming == null;
+  const transcriptFooter = (recentHistory && hasHistoryPage) || showEmptyTranscript ? (
+    <View style={{ gap: metrics.space.md }}>
+      {recentHistory && hasHistoryPage ? <View>{historyControl}</View> : null}
+      {showEmptyTranscript ? (
+        <View style={styles.emptyState}>
+          {active?.connectionState === "connecting" ? (
+            <>
+              <ActivityIndicator color={colors.textSecondary} />
+              <Hint>{`正在连接 ${title}…`}</Hint>
+            </>
+          ) : (
+            <>
+              <BotAvatar avatar={avatar} accessory={accessory} name={title} size={64} />
+              <Text style={text(fonts.title, { color: colors.text, weight: "600", textAlign: "center" })}>
+                {title}
+              </Text>
+              {active?.description ? (
+                <Text style={text(fonts.small, { color: colors.textSecondary, textAlign: "center" })}>
+                  {active.description}
+                </Text>
+              ) : null}
+              {isConnected && active?.historyLoaded && !hasUnknownTurn && !draft.trim() && attachmentDrafts.length === 0 ? (
+                <View style={{ flexDirection: "row", justifyContent: "center", flexWrap: "wrap", gap: metrics.space.sm }}>
+                  {botFirstMessageExamples(chatFeatures).map(example => (
+                    <ActionButton key={example.label} label={example.label} size="sm"
+                      onPress={() => updateDraft(example.text)} />
+                  ))}
+                </View>
+              ) : !isConnected ? (
+                <Hint style={{ textAlign: "center" }}>当前暂无本机缓存对话，连上节点后即可开始对话。</Hint>
+              ) : null}
+            </>
+          )}
+        </View>
+      ) : null}
+    </View>
+  ) : undefined;
+  const renderTranscriptItem = ({ item }: { item: BotTranscriptRow }) => {
+    if (item.kind === "history") return <View>{historyControl}</View>;
+    if (item.kind === "recovery") return recoveryNotice ?? <View />;
+    if (item.kind === "reconnecting") {
+      return (
+        <View style={[styles.resumeNotice, { backgroundColor: colors.bgElevated, borderColor: colors.borderStrong }]}>
+          <ActivityIndicator size="small" color={colors.textSecondary} />
+          <Text style={text(fonts.tiny, { color: colors.textSecondary, flex: 1 })}>
+            网络波动，正在按序号续接回复…
+          </Text>
+        </View>
+      );
+    }
+    if (item.kind === "confirmation") {
+      const entry = active?.pendingConfirmations.find(candidate => candidate.confirmation.confirmId === item.confirmId);
+      if (!entry) return <View />;
+      return (
+        <BotConfirmationCard
+          confirmation={entry.confirmation}
+          answerable={isConnected && !offlineReadOnly && !revoked}
+          busy={entry.submitting}
+          error={entry.error}
+          onRespond={decision => {
+            void botStore.respondConfirmation(entry.confirmation.confirmId, decision);
+          }}
+        />
+      );
+    }
+    if (item.kind === "streaming" && active?.streaming) {
+      return (
+        <View style={{ alignSelf: "flex-start", width: "94%", gap: metrics.space.xs }}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm }}>
+            {identity.avatar}
+            <Text style={text(fonts.small, { color: colors.textSecondary, weight: "600", flexShrink: 1 })}>
+              {identity.name}
+            </Text>
+          </View>
+          <View style={[styles.streamingBox, { borderColor: colors.borderStrong, backgroundColor: colors.bg }]}>
+            {active.streaming.tools.length > 0 ? (
+              <View style={styles.toolList}>
+                {active.streaming.tools.map(tool => {
+                  const view = humanizeBotTool(tool);
+                  const isDone = tool.phase === "completed";
+                  const isErr = tool.phase === "failed";
+                  const tileTone = view.blocked ? "amber" : isErr ? "red" : isDone ? "green" : "blue";
+                  const iconColor = view.blocked
+                    ? colors.warn
+                    : isErr
+                      ? colors.danger
+                      : isDone
+                        ? colors.online
+                        : colors.text;
+                  return (
+                    <View
+                      key={tool.toolCallId}
+                      style={[
+                        styles.toolRow,
+                        {
+                          backgroundColor: colors.bgRow,
+                          borderColor: view.blocked ? colors.warn : colors.hairline,
+                        },
+                      ]}
+                    >
+                      <CardIconTile size={26} tone={tileTone}>
+                        {view.blocked ? (
+                          <AlertCircleIcon size={13} color={colors.warn} />
+                        ) : (
+                          <BotToolGlyph kind={view.kind} color={iconColor} />
+                        )}
+                      </CardIconTile>
+                      <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
+                        <Text numberOfLines={1} style={text(fonts.tiny, { color: colors.text, weight: "600" })}>
+                          {view.label}
+                        </Text>
+                        {view.detail ? (
+                          <Text numberOfLines={1} style={text(fonts.micro, { color: colors.textSecondary })}>
+                            {view.detail}
+                          </Text>
+                        ) : null}
+                      </View>
+                    </View>
+                  );
+                })}
+              </View>
+            ) : null}
+            {active.streaming.reasoning.trim().length > 0 ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="查看思考过程"
+                onPress={() => setReasoningSheet(active.streaming?.reasoning ?? null)}
+                style={({ pressed }) => [
+                  styles.reasoningBtn,
+                  { backgroundColor: colors.bgElevated, borderColor: colors.border, opacity: pressed ? 0.75 : 1 },
+                ]}
+              >
+                <ThinkIcon size={15} color={colors.textSecondary} />
+                <Text style={text(fonts.small, { color: colors.textSecondary, weight: "500", flex: 1 })}>
+                  深度思考 · 点击查看
+                </Text>
+                <ChevronRightIcon size={11} color={colors.textTertiary} />
+              </Pressable>
+            ) : null}
+            {active.streaming.text.trim().length > 0 ? (
+              <MarkdownBlock source={active.streaming.text} linksEnabled={!offlineReadOnly} onCopyCode={handleCopyText} />
+            ) : (
+              <Text style={text(fonts.body, { color: colors.textSecondary })}>正在组织回答…</Text>
+            )}
+            <PulseView active minOpacity={0.2} duration={650} style={{ alignSelf: "flex-start" }}>
+              <Text importantForAccessibility="no" style={text(fonts.small, { color: colors.warn })}>
+                ▍
+              </Text>
+            </PulseView>
+          </View>
+        </View>
+      );
+    }
+    const located = item.messageId ? locatedMessages.get(item.messageId) : undefined;
+    if (!located) return <View />;
+    const msg = located.message;
+    return (
+      <View style={{ gap: metrics.space.xs }}>
+        <ChatMessageRow
+          item={{
+            id: msg.messageId,
+            seq: located.index + 1,
+            kind: msg.role,
+            text: msg.text,
+            time: msg.createdAt,
+            ...(msg.truncated ? { truncated: true } : {}),
+          }}
+          assistantIdentity={identity}
+          linksEnabled={!offlineReadOnly}
+          onCopyText={pluginClipboard ? handleCopyText : undefined}
+        />
+        {msg.messageId === recoveryMessageId ? recoveryNotice : null}
+        {msg.sources?.length || msg.connectorHints?.length ? (
+          <BotReplySources sources={msg.sources} connectorHints={msg.connectorHints}
+            linksEnabled={isConnected && !offlineReadOnly}
+            onManageConnector={isConnected && platformAccount ? connector => {
+              Keyboard.dismiss();
+              setChatConnector(connector);
+            } : undefined}
+            onLinkError={() => showToast("无法打开来源链接", "warn")} />
+        ) : null}
+        {msg.deliverables && msg.deliverables.length > 0 ? (
+          <View style={styles.deliverableList}>
+            {msg.deliverables.map(deliv => (
+              <Pressable
+                key={deliv.deliverableId}
+                accessibilityRole="button"
+                accessibilityLabel={`预览交付物 ${deliv.fileName}`}
+                disabled={offlineReadOnly || !isConnected}
+                onPress={() => void handleOpenDeliverable(deliv)}
+                style={({ pressed }) => [
+                  styles.deliverableCard,
+                  {
+                    borderColor: colors.border,
+                    backgroundColor: pressed ? colors.bgRow : colors.bgElevated,
+                    opacity: offlineReadOnly || !isConnected ? 0.55 : 1,
+                  },
+                ]}
+              >
+                <FileTypeBadge name={deliv.fileName} size={38} />
+                <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                  <Text numberOfLines={1} style={text(fonts.small, { color: colors.text, weight: "600" })}>
+                    {deliv.fileName}
+                  </Text>
+                  <Text numberOfLines={1} style={text(fonts.micro, { color: colors.textTertiary })}>
+                    {`${formatByteSize(deliv.bytes)} · ${offlineReadOnly ? "离线暂不可预览" : "点击预览或保存"}`}
+                  </Text>
+                </View>
+                <ChevronRightIcon size={13} color={colors.textTertiary} />
+              </Pressable>
+            ))}
+          </View>
+        ) : null}
+      </View>
+    );
+  };
 
   // Single-slot prioritized edge banner.
   const edgeBanner = revoked ? (
@@ -949,231 +1200,46 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
       <KeyboardViewport>
         <MessageColumn>
         <View style={styles.transcriptArea}>
-        <ScrollView
-          ref={scrollRef}
+        {transcriptRows.length === 0 ? (
+          <ScrollView style={styles.transcript} contentContainerStyle={styles.transcriptContent} keyboardShouldPersistTaps="handled">
+            {transcriptFooter}
+          </ScrollView>
+        ) : (
+        <FlatList
+          ref={transcriptRef}
+          inverted
+          data={transcriptRows}
+          keyExtractor={item => item.key}
+          renderItem={renderTranscriptItem}
+          extraData={`${active?.streaming?.lastSeq ?? ""}:${active?.streaming?.text.length ?? 0}:${active?.streaming?.reasoning.length ?? 0}:${active?.streaming?.tools.length ?? 0}:${recoveryStatus}:${offlineReadOnly}:${active?.loadingHistory === true}`}
           style={styles.transcript}
           contentContainerStyle={styles.transcriptContent}
           keyboardShouldPersistTaps="handled"
-          onScroll={handleTranscriptScroll}
-          onScrollBeginDrag={() => { followsLatest.current = false; }}
-          onScrollEndDrag={handleTranscriptScroll}
-          scrollEventThrottle={32}
-          maintainVisibleContentPosition={{ minIndexForVisible: 1 }}
-          onLayout={() => { if (followsLatest.current) scrollToLatest(false); }}
-          onContentSizeChange={() => { if (followsLatest.current) scrollToLatest(false); }}
-        >
-          <View>{recentHistory ? historyControl : null}</View>
-          {active && active.messages.length === 0 && !active.streaming ? (
-            <View style={styles.emptyState}>
-              {active.connectionState === "connecting" ? (
-                <>
-                  <ActivityIndicator color={colors.textSecondary} />
-                  <Hint>{`正在连接 ${title}…`}</Hint>
-                </>
-              ) : (
-                <>
-                  <BotAvatar avatar={avatar} accessory={accessory} name={title} size={64} />
-                  <Text style={text(fonts.title, { color: colors.text, weight: "600", textAlign: "center" })}>
-                    {title}
-                  </Text>
-                  {active.description ? (
-                    <Text style={text(fonts.small, { color: colors.textSecondary, textAlign: "center" })}>
-                      {active.description}
-                    </Text>
-                  ) : null}
-                  {isConnected && active.historyLoaded && !hasUnknownTurn && !draft.trim() && attachmentDrafts.length === 0 ? (
-                    <View style={{ flexDirection: "row", justifyContent: "center", flexWrap: "wrap", gap: metrics.space.sm }}>
-                      {botFirstMessageExamples(chatFeatures).map(example => (
-                        <ActionButton key={example.label} label={example.label} size="sm"
-                          onPress={() => updateDraft(example.text)} />
-                      ))}
-                    </View>
-                  ) : !isConnected ? (
-                    <Hint style={{ textAlign: "center" }}>当前暂无本机缓存对话，连上节点后即可开始对话。</Hint>
-                  ) : null}
-                </>
-              )}
-            </View>
-          ) : null}
-
-          {active?.messages.map((msg, index) => (
-            <View key={msg.messageId} style={{ gap: metrics.space.xs }}>
-              <ChatMessageRow
-                item={{
-                  id: msg.messageId,
-                  seq: index + 1,
-                  kind: msg.role,
-                  text: msg.text,
-                  time: msg.createdAt,
-                  ...(msg.truncated ? { truncated: true } : {}),
-                }}
-                assistantIdentity={identity}
-                linksEnabled={!offlineReadOnly}
-                onCopyText={pluginClipboard ? handleCopyText : undefined}
-              />
-              {msg.messageId === recoveryMessageId ? recoveryNotice : null}
-              {msg.sources?.length || msg.connectorHints?.length ? (
-                <BotReplySources sources={msg.sources} connectorHints={msg.connectorHints}
-                  linksEnabled={isConnected && !offlineReadOnly}
-                  onManageConnector={isConnected && platformAccount ? connector => {
-                    Keyboard.dismiss();
-                    setChatConnector(connector);
-                  } : undefined}
-                  onLinkError={() => showToast("无法打开来源链接", "warn")} />
-              ) : null}
-              {msg.deliverables && msg.deliverables.length > 0 ? (
-                <View style={styles.deliverableList}>
-                  {msg.deliverables.map(deliv => (
-                    <Pressable
-                      key={deliv.deliverableId}
-                      accessibilityRole="button"
-                      accessibilityLabel={`预览交付物 ${deliv.fileName}`}
-                      disabled={offlineReadOnly || !isConnected}
-                      onPress={() => void handleOpenDeliverable(deliv)}
-                      style={({ pressed }) => [
-                        styles.deliverableCard,
-                        {
-                          borderColor: colors.border,
-                          backgroundColor: pressed ? colors.bgRow : colors.bgElevated,
-                          opacity: offlineReadOnly || !isConnected ? 0.55 : 1,
-                        },
-                      ]}
-                    >
-                      <FileTypeBadge name={deliv.fileName} size={38} />
-                      <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                        <Text numberOfLines={1} style={text(fonts.small, { color: colors.text, weight: "600" })}>
-                          {deliv.fileName}
-                        </Text>
-                        <Text numberOfLines={1} style={text(fonts.micro, { color: colors.textTertiary })}>
-                          {`${formatByteSize(deliv.bytes)} · ${offlineReadOnly ? "离线暂不可预览" : "点击预览或保存"}`}
-                        </Text>
-                      </View>
-                      <ChevronRightIcon size={13} color={colors.textTertiary} />
-                    </Pressable>
-                  ))}
-                </View>
-              ) : null}
-            </View>
-          ))}
-
-          {!recentHistory ? historyControl : null}
-          {!recoveryInline ? recoveryNotice : null}
-
-          {/* Unified Streaming Bubble (exact same BotAvatar + name header as ChatMessageRow!) */}
-          {active?.streaming ? (
-            <View style={{ alignSelf: "flex-start", width: "94%", gap: metrics.space.xs }}>
-              <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm }}>
-                {identity.avatar}
-                <Text style={text(fonts.small, { color: colors.textSecondary, weight: "600", flexShrink: 1 })}>
-                  {identity.name}
-                </Text>
-              </View>
-              <View style={[styles.streamingBox, { borderColor: colors.borderStrong, backgroundColor: colors.bg }]}>
-                {active.streaming.tools.length > 0 ? (
-                  <View style={styles.toolList}>
-                    {active.streaming.tools.map(tool => {
-                      const view = humanizeBotTool(tool);
-                      const isDone = tool.phase === "completed";
-                      const isErr = tool.phase === "failed";
-                      const tileTone = view.blocked ? "amber" : isErr ? "red" : isDone ? "green" : "blue";
-                      const iconColor = view.blocked
-                        ? colors.warn
-                        : isErr
-                          ? colors.danger
-                          : isDone
-                            ? colors.online
-                            : colors.text;
-                      return (
-                        <View
-                          key={tool.toolCallId}
-                          style={[
-                            styles.toolRow,
-                            {
-                              backgroundColor: colors.bgRow,
-                              borderColor: view.blocked ? colors.warn : colors.hairline,
-                            },
-                          ]}
-                        >
-                          <CardIconTile size={26} tone={tileTone}>
-                            {view.blocked ? (
-                              <AlertCircleIcon size={13} color={colors.warn} />
-                            ) : (
-                              <BotToolGlyph kind={view.kind} color={iconColor} />
-                            )}
-                          </CardIconTile>
-                          <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
-                            <Text numberOfLines={1} style={text(fonts.tiny, { color: colors.text, weight: "600" })}>
-                              {view.label}
-                            </Text>
-                            {view.detail ? (
-                              <Text numberOfLines={1} style={text(fonts.micro, { color: colors.textSecondary })}>
-                                {view.detail}
-                              </Text>
-                            ) : null}
-                          </View>
-                        </View>
-                      );
-                    })}
-                  </View>
-                ) : null}
-
-                {active.streaming.reasoning.trim().length > 0 ? (
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel="查看思考过程"
-                    onPress={() => setReasoningSheet(active.streaming?.reasoning ?? null)}
-                    style={({ pressed }) => [
-                      styles.reasoningBtn,
-                      { backgroundColor: colors.bgElevated, borderColor: colors.border, opacity: pressed ? 0.75 : 1 },
-                    ]}
-                  >
-                    <ThinkIcon size={15} color={colors.textSecondary} />
-                    <Text style={text(fonts.small, { color: colors.textSecondary, weight: "500", flex: 1 })}>
-                      深度思考 · 点击查看
-                    </Text>
-                    <ChevronRightIcon size={11} color={colors.textTertiary} />
-                  </Pressable>
-                ) : null}
-
-                {active.streaming.text.trim().length > 0 ? (
-                  <MarkdownBlock source={active.streaming.text} linksEnabled={!offlineReadOnly} onCopyCode={handleCopyText} />
-                ) : (
-                  <Text style={text(fonts.body, { color: colors.textSecondary })}>正在组织回答…</Text>
-                )}
-
-                <PulseView active minOpacity={0.2} duration={650} style={{ alignSelf: "flex-start" }}>
-                  <Text importantForAccessibility="no" style={text(fonts.small, { color: colors.warn })}>
-                    ▍
-                  </Text>
-                </PulseView>
-              </View>
-            </View>
-          ) : null}
-
-          {/* Reconnecting afterSeq resume feedback */}
-          {isReconnecting ? (
-            <View style={[styles.resumeNotice, { backgroundColor: colors.bgElevated, borderColor: colors.borderStrong }]}>
-              <ActivityIndicator size="small" color={colors.textSecondary} />
-              <Text style={text(fonts.tiny, { color: colors.textSecondary, flex: 1 })}>
-                网络波动，正在按序号续接回复…
-              </Text>
-            </View>
-          ) : null}
-
-          {/* Dedicated 6-tuple BotConfirmationCards (D4) */}
-          {active?.pendingConfirmations.map(entry => (
-            <BotConfirmationCard
-              key={entry.confirmation.confirmId}
-              confirmation={entry.confirmation}
-              answerable={isConnected && !offlineReadOnly && !revoked}
-              busy={entry.submitting}
-              error={entry.error}
-              onRespond={decision => {
-                void botStore.respondConfirmation(entry.confirmation.confirmId, decision);
-              }}
-            />
-          ))}
-        </ScrollView>
+          onScroll={({ nativeEvent }) => setAwayFromLatest(nativeEvent.contentOffset.y > 112)}
+          scrollEventThrottle={64}
+          onViewableItemsChanged={onViewableItemsChanged.current}
+          viewabilityConfig={viewabilityConfig.current}
+          maintainVisibleContentPosition={{ minIndexForVisible: 0, autoscrollToTopThreshold: 36 }}
+          onScrollToIndexFailed={(info) => {
+            transcriptRef.current?.scrollToOffset({ offset: Math.max(0, info.averageItemLength * info.index), animated: false });
+            setTimeout(() => {
+              if (!mounted.current) return;
+              if (info.index < transcriptRowsRef.current.length) {
+                transcriptRef.current?.scrollToIndex({ index: info.index, animated: !reduceMotion, viewPosition: 0.75 });
+              }
+            }, 80);
+          }}
+          ListFooterComponent={transcriptFooter}
+        />
+        )}
+        {settings.showSessionTurnScrubber ? (
+          <ChatTurnScrubber
+            anchors={turnAnchors}
+            activeIndex={activeTurnIndex}
+            hasMore={active?.hasMoreHistory === true}
+            onSelectTurn={scrollToTurn}
+          />
+        ) : null}
         {awayFromLatest ? (
           <Pressable
             accessibilityRole="button"
