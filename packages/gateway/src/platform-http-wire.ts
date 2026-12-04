@@ -168,7 +168,7 @@ export function htmlResponse(res: ServerResponse, status: number, body: string):
   if (!res.hasHeader('Content-Security-Policy') || res.getHeader('Content-Security-Policy') === defaultPolicy) {
     const scripts = consoleScripts.filter(({ markup }) => body.includes(markup)).map(({ source }) => source);
     const scriptPolicy = scripts.length ? `; script-src ${scripts.join(' ')}` : '';
-    res.setHeader('Content-Security-Policy', `${defaultPolicy}; img-src 'self'; style-src ${CONSOLE_STYLE_SOURCE}${scriptPolicy}`);
+    res.setHeader('Content-Security-Policy', `${defaultPolicy}; img-src 'self'; connect-src 'self'; style-src ${CONSOLE_STYLE_SOURCE}${scriptPolicy}`);
   }
   res.writeHead(status, {
     'Content-Type': 'text/html; charset=utf-8',

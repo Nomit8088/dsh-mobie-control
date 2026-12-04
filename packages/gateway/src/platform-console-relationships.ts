@@ -98,6 +98,6 @@ export function consoleRelationships(context: ConsoleContext, accounts: Platform
     </div>
     <noscript><p>关系画布需要 JavaScript。仍可通过 <a href="${CONSOLE_ROUTES.users}">账号</a>、<a href="${CONSOLE_ROUTES.instances}">DSH 实例</a>和<a href="${CONSOLE_ROUTES.devices}">设备</a>办理日常管理。</p></noscript>
     <script type="application/json" id="relationship-data">${json}</script>`;
-  return page('账号关系', body, context, relationshipsPath, `<script>${RELATIONSHIP_SCRIPT}</script>`,
-    `<a class="button button-quiet" href="${CONSOLE_ROUTES.bots}">Bot 与节点</a><a class="button button-quiet" href="${CONSOLE_ROUTES.overview}">运行概览</a>`);
+  return page('拓扑关系', `<p class="muted">可视化查看单个账号的手机、DSH 电脑、Bot 与资源关联关系。日常批量授权也可直接在<a href="${CONSOLE_ROUTES.users}">账号详情</a>、<a href="${CONSOLE_ROUTES.instances}">DSH 电脑</a>、<a href="${CONSOLE_ROUTES.bots}">Bot 与节点</a>或<a href="${CONSOLE_ROUTES.nas}">NAS 共享目录</a>完成。</p>${body}`, context, relationshipsPath, `<script>${RELATIONSHIP_SCRIPT}</script>`,
+    `<a class="button button-quiet" href="${CONSOLE_ROUTES.nas}">NAS 共享目录</a><a class="button button-quiet" href="${CONSOLE_ROUTES.bots}">Bot 与节点</a>`);
 }

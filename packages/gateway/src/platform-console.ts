@@ -7,9 +7,10 @@ import type { CredentialIssue, PlatformAccount, PlatformPrincipal } from './plat
 
 export const CONSOLE_ROUTES = {
   home: '/', login: '/login', activate: '/activate', reset: '/reset', logout: '/logout',
-  overview: '/console', users: '/console/users', devices: '/console/devices', instances: '/console/instances',
-  bots: '/console/bots', operations: '/console/operations', audit: '/console/audit', me: '/me', releases: '/console/releases',
-  versions: '/console/versions', myVersions: '/me/versions', myWebhooks: '/me/webhooks', control: '/admin/control',
+  overview: '/console', relationships: '/console/relationships', users: '/console/users', devices: '/console/devices',
+  instances: '/console/instances', bots: '/console/bots', nas: '/console/nas', operations: '/console/operations',
+  audit: '/console/audit', me: '/me', releases: '/console/releases', versions: '/console/versions',
+  myVersions: '/me/versions', myWebhooks: '/me/webhooks', control: '/admin/control',
   changeProfile: '/me/profile', changePassword: '/me/password', createAccount: '/admin/users/create',
   trust: '/console/trust', trustAction: '/admin/trust',
   account: (accountId: string, action: 'reinvite' | 'reset') => `/admin/users/${encodeURIComponent(accountId)}/${action}`,
@@ -40,6 +41,7 @@ const icons = {
   phone: '<rect x="7" y="2.5" width="10" height="19" rx="2"/><path d="M11 18h2"/>',
   instances: '<rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 17.5h.01m4-10h6m-6 10h6"/>',
   bot: '<rect x="4" y="7" width="16" height="12" rx="3"/><path d="M12 3v4M9 12h.01M15 12h.01M9 16h6"/>',
+  nas: '<ellipse cx="12" cy="5.5" rx="8" ry="2.8"/><path d="M4 5.5v13c0 1.55 3.58 2.8 8 2.8s8-1.25 8-2.8v-13M4 12c0 1.55 3.58 2.8 8 2.8s8-1.25 8-2.8"/>',
   releases: '<path d="m3 7 9-4 9 4v10l-9 4-9-4Zm0 0 9 4 9-4m-9 4v10M7.5 5l9 4"/>',
   operations: '<rect x="5" y="4" width="14" height="17" rx="2"/><path d="M9 4V2m6 2V2m-6 8h6m-6 4h6m-6 4h4"/>',
   edit: '<path d="m14.5 5.5 4 4M4 20l4.5-1 12-12a2.8 2.8 0 0 0-4-4l-12 12L4 20Z"/>',
@@ -49,6 +51,7 @@ const icons = {
   menu: '<path d="M4 7h16M4 12h16M4 17h16"/>',
   key: '<circle cx="8" cy="15" r="4"/><path d="m10.8 12.2 8.7-8.7M16 7l2.5 2.5M14 9l2 2"/>',
   copy: '<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>',
+  check: '<path d="M5 12.5 9.5 17 19 7.5"/>',
 } as const;
 
 export function icon(name: keyof typeof icons): string {
@@ -59,24 +62,34 @@ export function mascot(className: string, size: number): string {
   return `<img class="${className}" src="${CONSOLE_WHALE_MAID_PATH}" alt="" width="${size}" height="${size}">`;
 }
 
+export function copyButton(value: string, label = '已复制', text = '复制'): string {
+  return `<button type="button" class="button button-quiet copy-btn" data-copy="${escape(value)}" data-copy-label="${escape(label)}" hidden>${icon('copy')}<span>${escape(text)}</span></button>`;
+}
+
 type NavEntry = readonly [path: string, label: string, glyph: keyof typeof icons];
 type NavGroup = readonly [title: string, items: readonly NavEntry[]];
 
 const adminNavGroups: readonly NavGroup[] = [
-  ['控制中心', [
-    ['/console/relationships', '账号关系', 'relationships'],
+  ['工作台', [
     [routes.overview, '运行概览', 'overview'],
-    [routes.trust, '签名与信任', 'key'],
+    [routes.relationships, '拓扑关系', 'relationships'],
   ]],
-  ['资产目录', [
+  ['用户与终端', [
     [routes.users, '账号', 'users'],
-    [routes.devices, '设备', 'computer'],
-    [routes.instances, 'DSH 实例', 'instances'],
-    [routes.bots, 'Bot 与节点', 'bot'],
+    [routes.devices, '手机登记', 'phone'],
   ]],
-  ['分发与追溯', [
+  ['电脑与 AI 资产', [
+    [routes.instances, 'DSH 电脑', 'computer'],
+    [routes.bots, 'Bot 与节点', 'bot'],
+    [routes.nas, 'NAS 共享目录', 'nas'],
+  ]],
+  ['系统运维', [
     [routes.releases, '版本管理', 'releases'],
     [routes.operations, '操作与审计', 'operations'],
+    [routes.trust, '签名与信任', 'key'],
+  ]],
+  ['个人空间', [
+    [routes.myWebhooks, '通知通道', 'bell'],
   ]],
 ];
 const personalNavGroups: readonly NavGroup[] = [
@@ -107,7 +120,7 @@ export function page(title: string, content: string, context?: ConsoleContext, c
     : group === routes.me || group === routes.myVersions || group === routes.myWebhooks
       ? [[routes.me, '个人中心'], [routes.myWebhooks, '通知通道'], [routes.myVersions, '我的版本']] : [];
   const navHtml = account ? renderNavGroups(navGroups, current, group) : '';
-  const personCard = account ? `<div class="person"><a class="person-link" href="${routes.me}"><span class="avatar" aria-hidden="true">${escape(Array.from(account.displayName)[0] ?? '我')}</span><span class="person-name">${escape(account.displayName)}<small>${accountRoles[account.role]}</small></span></a></div>` : '';
+  const personCard = account ? `<div class="person"><a class="person-link" href="${routes.me}"><span class="avatar" aria-hidden="true">${escape(Array.from(account.displayName)[0] ?? '我')}</span><span class="person-name">${escape(account.displayName)}<small>${accountRoles[account.role]} · 个人中心</small></span></a></div>` : '';
   const sidebar = account ? `<aside class="sidebar">${brand}<nav class="side" aria-label="主导航">${navHtml}</nav>${personCard}</aside>
     <dialog class="nav-drawer" id="console-nav-drawer" aria-label="主导航"><div class="nav-drawer-head">${brand}<button type="button" class="button-quiet" id="console-nav-close">关闭</button></div><nav class="side" aria-label="主导航">${navHtml}</nav>${personCard}</dialog>` : '';
   const heading = `<div class="page-heading"><h1>${escapedTitle}</h1>${headingActions ? `<div class="actions">${headingActions}</div>` : ''}</div>`;
@@ -123,7 +136,7 @@ export function page(title: string, content: string, context?: ConsoleContext, c
       <header class="top"><div class="top-left"><button type="button" class="mobile-nav-btn" id="console-nav-open" aria-label="打开导航菜单">${icon('menu')}</button><nav aria-label="面包屑"><a href="${routes.home}">${account.role === 'admin' ? '控制台' : '个人空间'}</a><span aria-hidden="true">/</span>
       ${group && section !== title ? `<a href="${group}">${section}</a><span aria-hidden="true">/</span>` : ''}<span aria-current="page">${escapedTitle}</span></nav></div>
       <div class="top-right"><button type="button" class="button-quiet" id="console-theme-toggle" hidden>深色</button></div></header>${main}</div>`
-      : `<div class="auth"><div class="auth-layout"><div><div class="auth-brand">${brand}</div>${main}</div><div class="auth-art" aria-hidden="true">${mascot('auth-mascot', 220)}<strong>Cetus 统一控制面</strong><p class="muted">管理设备登记、DSH 实例、独立 Bot 授权与离线通知通道。</p></div></div></div>`}
+      : `<div class="auth"><div class="auth-layout"><div><div class="auth-brand">${brand}</div>${main}</div><div class="auth-art" aria-hidden="true">${mascot('auth-mascot', 220)}<strong>Cetus 统一控制面</strong><p class="muted">管理设备登记、DSH 电脑、独立 Bot 授权与离线通知通道。</p></div></div></div>`}
     ${uiScript}${script}</body></html>`;
 }
 
@@ -144,12 +157,13 @@ export function renameAction(path: string, name: string): string {
   return `<a class="button button-quiet" href="${escape(path)}#name-editor" aria-label="重命名 ${escape(name)}">${icon('edit')}<span>重命名</span></a>`;
 }
 
-export function form(action: string, csrf: string, fields: string, submit: string, options?: { idempotent?: boolean }): string {
+export function form(action: string, csrf: string, fields: string, submit: string, options?: { idempotent?: boolean; buttonClass?: string }): string {
+  const cls = options?.buttonClass ? ` class="${escape(options.buttonClass)}"` : '';
   return `<form method="post" action="${escape(action)}">
     <input type="hidden" name="csrf" value="${escape(csrf)}">
     ${options?.idempotent ? `<input type="hidden" name="requestId" value="${platformId('op_')}">` : ''}
     ${fields}
-    <button type="submit">${escape(submit)}</button>
+    <button type="submit"${cls}>${escape(submit)}</button>
   </form>`;
 }
 
@@ -192,9 +206,18 @@ export function hidden(name: string, value: string | number): string {
   return `<input type="hidden" name="${escape(name)}" value="${escape(value)}">`;
 }
 
-export function operationForm(csrf: string, type: string, target: string, revision: number, fields: string, submit: string): string {
+export function operationForm(
+  csrf: string,
+  type: string,
+  target: string,
+  revision: number,
+  fields: string,
+  submit: string,
+  options?: { returnTo?: string; buttonClass?: string },
+): string {
+  const ret = options?.returnTo ? hidden('returnTo', options.returnTo) : '';
   return form(CONSOLE_ROUTES.control, csrf, hidden('operationId', platformId('op_')) + hidden('type', type)
-    + hidden('target', target) + hidden('expectedRevision', revision) + fields, submit);
+    + hidden('target', target) + hidden('expectedRevision', revision) + ret + fields, submit, { buttonClass: options?.buttonClass });
 }
 
 export function time(value: number | null, missing = '尚未上报', compact = false): string {
@@ -214,67 +237,204 @@ export function rows(fields: [string, string][]): string {
 export const code = (value: string | number) => `<code>${escape(value)}</code>`;
 export const accountLabel = (account: PlatformAccount) => `${account.displayName} (@${account.username}) · ${account.accountId}`;
 
-export function consoleAccount(context: ConsoleContext, account: PlatformAccount, related: string): string {
-  const { csrf } = context;
-  const id = escape(account.accountId);
-  // Leaving status absent keeps pending accounts invited until the recipient sets a password.
-  const status = account.status === 'invited' ? '' : `<p><label for="status-${id}">账号访问状态</label>
-    <select id="status-${id}" name="status">${statusOption('active', account.status)}${statusOption('disabled', account.status)}</select></p>`;
-  const update = (type: string, fields: string, label: string) => operationForm(csrf, type, account.accountId, account.accountRevision, fields, label);
-  const rename = update('user.profile.set', `<p><label for="name-${id}">显示名称</label><input id="name-${id}" name="displayName" value="${escape(account.displayName)}" maxlength="160" aria-describedby="account-name-hint" required></p>
-    <p class="muted" id="account-name-hint">用于控制台和账号资料，最多 80 个字符。登录时使用用户名。</p>`, '保存显示名称');
-  const updates = [
-    update('user.role.set', `<p><label for="role-${id}">角色</label><select id="role-${id}" name="role">${roleOption('user', account.role)}${roleOption('admin', account.role)}</select></p>`, '保存角色'),
-    update('user.status.set', status || '<input type="hidden" name="status" value="disabled">', account.status === 'invited' ? '停用待激活账号' : '保存账号状态'),
-  ].join('');
-  const issue = account.status === 'invited' ? form(CONSOLE_ROUTES.account(account.accountId, 'reinvite'), csrf, '', '重新签发激活码', { idempotent: true })
-    : account.status === 'active' ? form(CONSOLE_ROUTES.account(account.accountId, 'reset'), csrf, '', '签发密码重置码', { idempotent: true }) : '';
-  const accountPath = `${routes.users}/${encodeURIComponent(account.accountId)}`;
-  return page(account.displayName, `<div class="detail-grid">
-    <section><h2>账号资料</h2>${rows([['用户名', escape(account.username)], ['账号 ID', code(account.accountId)],
-    ['角色', accountRoles[account.role]], ['账号状态', accountStates[account.status]], ['修订号', code(account.accountRevision)]])}</section>
-    <section class="name-editor" id="name-editor" tabindex="-1"><h2>重命名账号</h2>
-      <p id="name-saved" class="notice fragment-notice" tabindex="-1" role="status">账号显示名称已保存。</p>${rename}</section></div>
-    <section><h2>权限与凭据</h2><div class="edit-grid">${updates}${issue}</div></section>${related}`, context, routes.users, '', renameAction(accountPath, account.displayName));
-}
-
-function issuedCredential(issue: CredentialIssue): string {
+export function issuedCredential(issue: CredentialIssue, showAccountLink = false): string {
   if (!issue.token) return '<p role="status">该请求已处理。如需新的凭据，请重新提交。</p>';
   const activation = issue.purpose === 'activate';
   const action = activation ? CONSOLE_ROUTES.activate : CONSOLE_ROUTES.reset;
   const label = activation ? '激活码' : '密码重置码';
+  const accountLink = showAccountLink
+    ? ` · <a href="${routes.users}/${encodeURIComponent(issue.account.accountId)}">打开该账号配置权限 →</a>`
+    : '';
   return `<section class="secret-box" aria-labelledby="issued-credential">
-    <h2 id="issued-credential">${label}</h2>
-    <p>请通过私密渠道将此一次性凭据交给 <strong>${escape(issue.account.username)}</strong>。凭据仅在此处显示一次。</p>
+    <h2 id="issued-credential">${label}已签发（仅展示一次）</h2>
+    <p>请通过私密渠道将此一次性凭据交给 <strong>${escape(issue.account.displayName)} (@${escape(issue.account.username)})</strong>。刷新页面后将不再显示。</p>
     <div class="secret-code-row"><code>${escape(issue.token)}</code>
       <button type="button" class="button-primary copy-btn" data-copy="${escape(issue.token)}" data-copy-label="${label}已复制" hidden>${icon('copy')}<span>复制${label}</span></button>
     </div>
-    <p>有效期至 ${new Date(issue.expiresAt).toISOString()}。请在<a href="${action}">${activation ? '激活页面' : '密码重置页面'}</a>输入凭据。</p>
+    <p>有效期至 ${time(issue.expiresAt)}。请在<a href="${action}">${activation ? '激活页面' : '密码重置页面'}</a>输入凭据${accountLink}。</p>
   </section>`;
 }
 
-export function consoleUsers(context: ConsoleContext, accounts: readonly PlatformAccount[], issue?: CredentialIssue): string {
+export interface AccountTabContent {
+  readonly phonesHtml: string;
+  readonly phoneCount: number;
+  readonly pendingPhoneCount: number;
+  readonly hostsHtml: string;
+  readonly hostCount: number;
+  readonly botsHtml: string;
+  readonly botCount: number;
+  readonly resourcesHtml: string;
+  readonly receiptBanner?: string;
+  readonly issue?: CredentialIssue;
+}
+
+export function consoleAccount(context: ConsoleContext, account: PlatformAccount, tabs: AccountTabContent): string {
   const { csrf } = context;
+  const id = escape(account.accountId);
+  const accountPath = `${routes.users}/${encodeURIComponent(account.accountId)}`;
+  const statusPillClass = account.status === 'active' ? 'active' : account.status === 'invited' ? 'pending' : 'off';
+  const rolePillClass = account.role === 'admin' ? 'owner' : '';
+
+  const renameForm = operationForm(
+    csrf,
+    'user.profile.set',
+    account.accountId,
+    account.accountRevision,
+    `<p><label for="name-${id}">新显示名称</label><input id="name-${id}" name="displayName" value="${escape(account.displayName)}" maxlength="160" aria-describedby="account-name-hint" required></p>
+     <p class="muted" id="account-name-hint">用于控制台和账号资料，最多 80 个字符。登录仍使用原用户名。</p>`,
+    '保存显示名称',
+    { buttonClass: 'button-primary' },
+  );
+
+  const roleForm = operationForm(
+    csrf,
+    'user.role.set',
+    account.accountId,
+    account.accountRevision,
+    `<p><label for="role-${id}">控制面角色</label><select id="role-${id}" name="role">${roleOption('user', account.role)}${roleOption('admin', account.role)}</select></p>`,
+    '保存角色',
+    { returnTo: accountPath },
+  );
+
+  const statusForm = account.status === 'invited'
+    ? `<details class="danger-fold"><summary>停用待激活账号</summary><div class="confirm"><p>停用后该账号将无法使用激活码完成激活。</p>${operationForm(csrf, 'user.status.set', account.accountId, account.accountRevision, '<input type="hidden" name="status" value="disabled">', '确认停用', { returnTo: accountPath, buttonClass: 'button-danger-solid' })}</div></details>`
+    : operationForm(
+      csrf,
+      'user.status.set',
+      account.accountId,
+      account.accountRevision,
+      `<p><label for="status-${id}">账号访问状态</label><select id="status-${id}" name="status">${statusOption('active', account.status)}${statusOption('disabled', account.status)}</select></p>`,
+      '保存账号状态',
+      { returnTo: accountPath },
+    );
+
+  const credentialCard = account.status === 'invited'
+    ? `<div class="perm-row">
+        <div class="perm-info"><strong>账号激活码</strong><small>重新签发将使之前未使用的激活码立即失效，并直接在本页顶部展示新凭据。</small></div>
+        <div class="perm-actions"><details class="danger-fold"><summary>重新签发激活码</summary><div class="confirm"><p>确认重新为 ${escape(account.displayName)} 签发一次性激活码？</p>${form(CONSOLE_ROUTES.account(account.accountId, 'reinvite'), csrf, '', '确认签发', { idempotent: true, buttonClass: 'button-primary' })}</div></details></div>
+      </div>`
+    : account.status === 'active'
+      ? `<div class="perm-row">
+          <div class="perm-info"><strong>密码重置码</strong><small>用户凭重置码修改密码后，所有浏览器与 App 登录都会立即失效。新码将直接展示在本页顶部。</small></div>
+          <div class="perm-actions"><details class="danger-fold"><summary>签发密码重置码</summary><div class="confirm"><p>确认向 ${escape(account.displayName)} (@${escape(account.username)}) 签发一次性密码重置码？此前未使用的重置码将作废。</p>${form(CONSOLE_ROUTES.account(account.accountId, 'reset'), csrf, '', '确认签发重置码', { idempotent: true, buttonClass: 'button-primary' })}</div></details></div>
+        </div>`
+      : '<p class="muted">已停用账号不可签发一次性凭据，请先恢复启用状态。</p>';
+
+  const hero = `<div class="entity-hero">
+    <div class="entity-hero-row">
+      <div class="entity-hero-id">
+        <span class="entity-avatar" aria-hidden="true">${escape(Array.from(account.displayName)[0] ?? '用')}</span>
+        <div>
+          <div class="status-group">
+            <h2>${escape(account.displayName)}</h2>
+            <span class="pill ${rolePillClass}">${accountRoles[account.role]}</span>
+            <span class="pill ${statusPillClass}">${accountStates[account.status]}</span>
+          </div>
+          <div class="entity-meta">
+            <span>@${escape(account.username)}</span>
+            <span>·</span>
+            ${code(account.accountId)}
+            ${copyButton(account.accountId, '账号 ID 已复制', '复制 ID')}
+          </div>
+        </div>
+      </div>
+      <div class="actions">
+        <a class="button button-quiet" href="${routes.relationships}/${encodeURIComponent(account.accountId)}">拓扑视图</a>
+        <a class="button button-quiet" href="${routes.audit}/${encodeURIComponent(account.accountId)}">查看审计</a>
+      </div>
+    </div>
+    <p id="name-saved" class="notice fragment-notice" tabindex="-1" role="status">账号显示名称已保存。</p>
+    <details class="compact-rename" id="name-editor" tabindex="-1">
+      <summary>${icon('edit')}<span>修改显示名称</span></summary>
+      ${renameForm}
+    </details>
+  </div>`;
+
+  const profilePanel = `<div data-tab-panel="profile">
+    <div class="detail-grid">
+      <section>
+        <h2>角色与账号状态</h2>
+        <p class="muted">管理员角色仅授予控制台管理权限，使用 DSH 电脑与 Bot 业务仍需在对应标签页配置授权。</p>
+        <div class="edit-grid">${roleForm}${statusForm}</div>
+      </section>
+      <section>
+        <h2>安全与一次性凭据</h2>
+        ${credentialCard}
+        <details class="fold">
+          <summary>技术元数据（账号 ID / 修订号 / 创建时间）</summary>
+          ${rows([['用户名', escape(account.username)], ['账号 ID', code(account.accountId)],
+            ['创建时间', time(account.createdAt)], ['修订号', code(account.accountRevision)]])}
+        </details>
+      </section>
+    </div>
+  </div>`;
+
+  const pendingBadge = tabs.pendingPhoneCount > 0 ? ` <span class="pill pending">${tabs.pendingPhoneCount} 待审</span>` : '';
+  const body = `${tabs.issue ? issuedCredential(tabs.issue) : ''}${tabs.receiptBanner ?? ''}${hero}
+    <div data-tab-group>
+      <nav class="tabs" role="tablist" aria-label="账号管理分区">
+        <button type="button" role="tab" aria-selected="true" data-tab-target="profile">资料与安全</button>
+        <button type="button" role="tab" aria-selected="false" data-tab-target="phones">手机登记 <span class="tab-count">${tabs.phoneCount}</span>${pendingBadge}</button>
+        <button type="button" role="tab" aria-selected="false" data-tab-target="hosts">DSH 电脑 <span class="tab-count">${tabs.hostCount}</span></button>
+        <button type="button" role="tab" aria-selected="false" data-tab-target="bots">Bot 权限 <span class="tab-count">${tabs.botCount}</span></button>
+        <button type="button" role="tab" aria-selected="false" data-tab-target="resources">NAS 与资源</button>
+      </nav>
+      <div class="tab-panels">
+        ${profilePanel}
+        <div data-tab-panel="phones">${tabs.phonesHtml}</div>
+        <div data-tab-panel="hosts">${tabs.hostsHtml}</div>
+        <div data-tab-panel="bots">${tabs.botsHtml}</div>
+        <div data-tab-panel="resources">${tabs.resourcesHtml}</div>
+      </div>
+    </div>`;
+
+  return page(account.displayName, body, context, routes.users);
+}
+
+export interface AccountDirectoryStats {
+  readonly phones: number;
+  readonly hosts: number;
+  readonly bots: number;
+}
+
+export function consoleUsers(
+  context: ConsoleContext,
+  accounts: readonly PlatformAccount[],
+  issue?: CredentialIssue,
+  statsByAccount?: ReadonlyMap<string, AccountDirectoryStats>,
+): string {
+  const { csrf } = context;
+  const headings = statsByAccount ? ['账号', '用户名', '角色', '状态', '已关联资产', '操作'] : ['账号', '用户名', '角色', '状态', '操作'];
   return page('账号', `
-    ${issue ? issuedCredential(issue) : ''}
-    ${consoleTable('账号目录', ['账号', '用户名', '角色', '状态', '操作'], accounts.map(account => {
+    ${issue ? issuedCredential(issue, true) : ''}
+    ${consoleTable('账号目录', headings, accounts.map(account => {
       const path = `${routes.users}/${encodeURIComponent(account.accountId)}`;
-      return [`<a class="entity" href="${path}">${escape(account.displayName)}</a><small class="identifier">${code(account.accountId)}</small>`,
-        `@${escape(account.username)}`, accountRoles[account.role], `<span class="pill ${account.status === 'active' ? 'active' : account.status === 'invited' ? 'pending' : 'off'}">${accountStates[account.status]}</span>`,
-        renameAction(path, account.displayName)];
+      const stats = statsByAccount?.get(account.accountId);
+      const summaryCell = stats
+        ? `<small>手机 ${stats.phones} · 电脑 ${stats.hosts} · Bot ${stats.bots}</small>`
+        : null;
+      const cells = [
+        `<a class="entity" href="${path}">${escape(account.displayName)}</a><small class="identifier">${code(account.accountId)}</small>`,
+        `@${escape(account.username)}`,
+        `<span class="pill ${account.role === 'admin' ? 'owner' : ''}">${accountRoles[account.role]}</span>`,
+        `<span class="pill ${account.status === 'active' ? 'active' : account.status === 'invited' ? 'pending' : 'off'}">${accountStates[account.status]}</span>`,
+        ...(summaryCell !== null ? [summaryCell] : []),
+        `<div class="actions"><a class="button" href="${path}">管理权限</a>${renameAction(path, account.displayName)}</div>`,
+      ];
+      return cells;
     }), '暂无账号。', '查找账号')}
-    <section class="panel" id="create-account" tabindex="-1">
-      <h2>创建账号</h2>
+    <details class="fold panel" id="create-account" tabindex="-1"${accounts.length <= 1 ? ' open' : ''}>
+      <summary>创建新账号并签发激活码</summary>
       ${form(CONSOLE_ROUTES.createAccount, csrf, `
-        <p><label for="new-account-username">用户名</label>
+        <p><label for="new-account-username">用户名（用于登录）</label>
           <input id="new-account-username" name="username" autocomplete="off" autocapitalize="none" spellcheck="false"
             required pattern="[a-z0-9][a-z0-9._\\-]{2,63}" minlength="3" maxlength="64" aria-describedby="username-format">
           <small id="username-format">用户名限 3 至 64 个字符，以小写字母或数字开头，其余字符可用小写字母、数字、点、下划线或短横线。</small></p>
         <p><label for="new-account-name">显示名称</label>
           <input id="new-account-name" name="displayName" maxlength="160" required></p>
         <p><label for="new-account-role">角色</label><select id="new-account-role" name="role">
-          ${roleOption('user', 'user')}${roleOption('admin', 'user')}</select></p>`, '创建账号并签发激活码', { idempotent: true })}
-    </section>`, context, CONSOLE_ROUTES.users, '', '<a class="button button-primary" href="#create-account">创建账号</a>');
+          ${roleOption('user', 'user')}${roleOption('admin', 'user')}</select></p>`, '创建账号并签发激活码', { idempotent: true, buttonClass: 'button-primary' })}
+    </details>`, context, CONSOLE_ROUTES.users, '', '<a class="button button-primary" href="#create-account">创建账号</a>');
 }
 
 export function consolePersonal(context: ConsoleContext, details: string, profileError?: string): string {
@@ -289,7 +449,7 @@ export function consolePersonal(context: ConsoleContext, details: string, profil
       <p id="name-saved" class="notice fragment-notice" tabindex="-1" role="status">显示名称已保存。</p>
       ${profileError ? `<p role="alert" tabindex="-1" autofocus>${escape(profileError)}</p>` : ''}
       ${form(routes.changeProfile, csrf, `<p><label for="profile-display-name">显示名称</label>
-        <input id="profile-display-name" name="displayName" value="${escape(account.displayName)}" maxlength="${2 * PLATFORM_DISPLAY_NAME_MAX_LENGTH}" autocomplete="nickname" required></p>`, '保存显示名称')}
+        <input id="profile-display-name" name="displayName" value="${escape(account.displayName)}" maxlength="${2 * PLATFORM_DISPLAY_NAME_MAX_LENGTH}" autocomplete="nickname" required></p>`, '保存显示名称', { buttonClass: 'button-primary' })}
     </section>
     <section aria-labelledby="change-password">
       <h2 id="change-password">修改密码</h2>

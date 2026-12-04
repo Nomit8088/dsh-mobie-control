@@ -642,6 +642,16 @@ test('Bot control plane, Console Relationships UI, orthogonal DSH/Bot isolation,
   assert.match(botsCatalogPage.text, /Research Bot/);
   assert.match(botsCatalogPage.text, /个人 Bot 自建配额总览/);
   assert.match(botsCatalogPage.headers['content-security-policy'], /script-src 'sha256-/);
+  assert.ok(botsCatalogPage.text.includes(`href="/console/bots/${nodeId}/researcher"`));
+
+  // Verify Bot multi-account authorization drawer opens directly on /console/bots/<nodeId>/<botId>
+  const botDrawerPage = await sendHttp(server.port, 'GET', `/console/bots/${nodeId}/researcher`, undefined, {
+    Cookie: adminWeb.cookie,
+  });
+  assert.equal(botDrawerPage.status, 200);
+  assert.match(botDrawerPage.text, /<dialog class="drawer"/);
+  assert.match(botDrawerPage.text, /管理官方 Bot 授权/);
+  assert.match(botDrawerPage.text, /@alice/);
 
   // 5. Node long-polls & ACKs all queued control deliveries until caught up
   const botKeysetRes = await sendHttp(server.port, 'GET', PLATFORM_TRUST_KEYS_PATH);

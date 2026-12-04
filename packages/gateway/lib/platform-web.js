@@ -3,6 +3,7 @@ import { BOT_MIN_APP_VERSION, isBotId, isBotNodeId, isNasDisplayName, isNasResou
 import { consoleRelationships, relationshipControlPath, relationshipsPath } from "./platform-console-relationships.js";
 import { consolePersonalBots } from "./platform-console-personal-bots.js";
 import { consoleBots } from "./platform-console-bots.js";
+import { consoleNasDirectory } from "./platform-console-nas.js";
 import { PlatformBots } from "./platform-bots.js";
 import { PlatformNas } from "./platform-nas.js";
 import { code, CONSOLE_ROUTES, consoleAccount, consoleCredential, consoleLogin, consolePersonal, consoleUsers, page, rows, time } from "./platform-console.js";
@@ -10,7 +11,7 @@ import { consoleWebhooks, WEBHOOK_CONSOLE_ROUTES } from "./platform-console-webh
 import { PlatformResources, resourceIdCheck } from "./platform-resources.js";
 import { accountResources, resourceChanges, resourcePanel, resourceResult } from "./platform-console-resources.js";
 import { auditIdCheck, consoleAudit } from "./platform-console-audit.js";
-import { consoleDevices, consoleInstance, consoleInstances, consoleOperation, consoleOperations, consoleOverview, consolePhone, hostPath, link, list, operationPath as consoleOperationPath, personalAccess, phoneAuthorizations, phonePath, relatedAccountAccess, section, userPath } from "./platform-console-control.js";
+import { accountBotsTab, accountHostsTab, accountNasSection, accountPhonesTab, consoleDevices, consoleInstance, consoleInstances, consoleOperation, consoleOperations, consoleOverview, consolePhone, hostPath, link, list, operationPath as consoleOperationPath, personalAccess, phoneAuthorizations, phonePath, reviewReceipt, section, userPath } from "./platform-console-control.js";
 import { ControlSyncPendingError, phoneAliasMaxLength } from "./platform-control.js";
 import { PlatformHttpError, requirePlatform, sha256 } from "./platform-common.js";
 import { wholeDomainConsent } from "./platform-fixed-domain.js";
@@ -30,14 +31,43 @@ const review = (v) => v === 'yes' || v === 'no';
 const revision = (v) => typeof v === 'string' && Number.isSafeInteger(Number(v)) && Number(v) >= 0 && v === String(Number(v));
 const positiveRevision = (v) => revision(v) && v !== '0';
 const consolePages = new Set([CONSOLE_ROUTES.overview, CONSOLE_ROUTES.trust, CONSOLE_ROUTES.users, CONSOLE_ROUTES.devices,
-    CONSOLE_ROUTES.instances, CONSOLE_ROUTES.bots, CONSOLE_ROUTES.operations, CONSOLE_ROUTES.audit]);
+    CONSOLE_ROUTES.instances, CONSOLE_ROUTES.bots, CONSOLE_ROUTES.nas, CONSOLE_ROUTES.operations, CONSOLE_ROUTES.audit]);
 const instanceDetail = /^\/console\/instances\/(h_[0-9a-f]{32})\/(?:(members|operations)|(resources)(?:\/(res_[A-Za-z0-9_-]{22}))?)$/;
+const instanceMembersReceipt = /^\/console\/instances\/(h_[0-9a-f]{32})\/members\/receipt\/(op_[A-Za-z0-9_-]{22})$/;
 const consoleDetail = /^\/console\/(users|devices|instances|operations|audit)\/([A-Za-z0-9_-]+)$/;
 const reviewDetail = /^\/console\/(devices|instances)\/([A-Za-z0-9_-]+)\/review\/(op_[A-Za-z0-9_-]{22})$/;
+const entityReceiptDetail = /^\/console\/(users|devices|instances)\/([A-Za-z0-9_-]+)\/receipt\/(op_[A-Za-z0-9_-]{22})$/;
+const sectionReceiptDetail = /^\/console(?:\/(devices))?\/receipt\/(op_[A-Za-z0-9_-]{22})$/;
+const nasSavedPage = /^\/console\/nas\/saved$/;
+const botsRouteDetail = /^\/console\/bots(?:\/(saved|saved-first)|\/(bn_[A-Za-z0-9_-]+)\/([a-z0-9][a-z0-9_-]{0,63})(?:\/(saved|saved-first))?)$/;
 const relationshipDetail = /^\/console\/relationships(?:\/(acc_[A-Za-z0-9_-]{22})(?:\/(saved|bot-saved|bot-saved-first|review-unchanged|op_[A-Za-z0-9_-]{22}))?)?$/;
 const webhookEditPage = /^\/me\/webhooks\/(wh_[A-Za-z0-9_-]{22})$/;
 const webhookApiItem = /^\/api\/v1\/me\/webhooks\/(wh_[A-Za-z0-9_-]{22})(?:\/(delete|test))?$/;
 const workspaceOperations = new Set(['instance.approval.set', 'registration.approval.set', 'instance.member.set', 'instance.phone-grant.set', 'resource.grant.set']);
+function parseConsoleReturnTo(value) {
+    if (typeof value !== 'string' || value.length > 256)
+        return null;
+    const hashIdx = value.indexOf('#');
+    const base = hashIdx >= 0 ? value.slice(0, hashIdx) : value;
+    const hash = hashIdx >= 0 ? value.slice(hashIdx) : '';
+    if (hash && !/^#[A-Za-z0-9_-]{1,64}$/.test(hash))
+        return null;
+    if (base === CONSOLE_ROUTES.overview
+        || base === CONSOLE_ROUTES.devices
+        || base === CONSOLE_ROUTES.nas
+        || base === CONSOLE_ROUTES.bots
+        || /^\/console\/users\/acc_[A-Za-z0-9_-]{22}$/.test(base)
+        || /^\/console\/devices\/reg_[A-Za-z0-9_-]{22}$/.test(base)
+        || /^\/console\/instances\/h_[0-9a-f]{32}(?:\/members)?$/.test(base)
+        || /^\/console\/bots\/bn_[A-Za-z0-9_-]+\/[a-z0-9][a-z0-9_-]{0,63}$/.test(base)) {
+        return { base, hash };
+    }
+    return null;
+}
+function receiptRedirectLocation(parsed, operationId) {
+    const hash = parsed.hash || '#review-receipt';
+    return `${parsed.base}/receipt/${operationId}${hash}`;
+}
 export function platformWebSession(req) {
     const token = cookie(req, sessionCookie);
     return token ? { token, csrf: webCsrf(token) } : null;
@@ -150,6 +180,38 @@ export class PlatformWeb {
         return token;
     }
     redirect(res, to) { res.writeHead(303, { Location: to }); res.end(); }
+    renderAccountPage(context, targetAccountId, now, options = {}) {
+        const { principal } = context;
+        const actorId = principal.account.accountId;
+        const directory = this.auth.listAccounts(principal);
+        const account = directory.find(item => item.accountId === targetAccountId);
+        requirePlatform(account, 'resource/not-found');
+        const hosts = this.control.consoleHosts(actorId, now, true);
+        const phones = this.control.consolePhones(actorId, true);
+        const instanceAccess = hosts.map(view => ({ view, access: this.control.consoleHostAccess(actorId, view, true) }));
+        const accountPhones = phones.filter(phone => phone.accountId === account.accountId);
+        const botNodes = this.bots.consoleBotNodes(actorId, now);
+        const nasList = this.nas.console(actorId, now);
+        const personalBotView = this.bots.personalAccountView(account.accountId, now);
+        const relevantHosts = instanceAccess.filter(({ view, access }) => view.host.exclusiveOwnerAccountId === account.accountId
+            || access.members.some(m => m.accountId === account.accountId)
+            || access.grants.some(g => g.accountId === account.accountId));
+        const grantedOfficialBots = botNodes.flatMap(n => n.bots).filter(b => b.grants.some(g => g.accountId === account.accountId && g.status === 'enabled')).length;
+        const resourcesHtml = accountNasSection(context, account, nasList, instanceAccess, phones)
+            + accountResources(account.accountId, this.resources.list(actorId, { accountId: account.accountId }), new Map(hosts.map(v => [v.host.hostId, v.displayName])), true);
+        return consoleAccount(context, account, {
+            phonesHtml: accountPhonesTab(context, account, accountPhones),
+            phoneCount: accountPhones.length,
+            pendingPhoneCount: accountPhones.filter(p => p.approval === 'pending' && p.status !== 'revoked').length,
+            hostsHtml: accountHostsTab(context, account, instanceAccess, accountPhones),
+            hostCount: relevantHosts.length,
+            botsHtml: accountBotsTab(context, account, botNodes, consolePersonalBots(context, account.accountId, personalBotView)),
+            botCount: grantedOfficialBots + personalBotView.used,
+            resourcesHtml,
+            receiptBanner: reviewReceipt(options.receipt ?? undefined, userPath(account.accountId)),
+            issue: options.issue,
+        });
+    }
     browserPage(context, path, profileError, relationshipError) {
         const { principal } = context;
         const accountId = principal.account.accountId;
@@ -170,22 +232,39 @@ export class PlatformWeb {
             }
             requirePlatform(principal.account.role === 'admin', 'permission/denied');
             const instance = instanceDetail.exec(path);
+            const membersReceipt = instanceMembersReceipt.exec(path);
             const review = reviewDetail.exec(path);
-            const receipt = review ? this.control.consoleOperation(accountId, review[3], now) : undefined;
+            const entityReceipt = entityReceiptDetail.exec(path);
+            const sectionReceipt = sectionReceiptDetail.exec(path);
+            const botsMatch = botsRouteDetail.exec(path);
+            const receiptOpId = review?.[3] ?? entityReceipt?.[3] ?? membersReceipt?.[2] ?? sectionReceipt?.[2];
+            const receipt = receiptOpId ? this.control.consoleOperation(accountId, receiptOpId, now) : undefined;
             if (review) {
                 const op = receipt?.operation;
                 requirePlatform(op && (op.type === 'instance.approval.set' && review[1] === 'instances' && op.payload.hostId === review[2]
                     || op.type === 'registration.approval.set' && review[1] === 'devices' && op.payload.registrationId === review[2]), 'resource/not-found');
             }
-            const [, group, id] = review ?? (instance ? ['', 'instances', instance[1]] : consoleDetail.exec(path) ?? []);
+            else if (receiptOpId) {
+                requirePlatform(receipt, 'resource/not-found');
+            }
+            const [, group, id] = review
+                ?? entityReceipt
+                ?? (membersReceipt ? ['', 'instances', membersReceipt[1]] : null)
+                ?? (instance ? ['', 'instances', instance[1]] : null)
+                ?? consoleDetail.exec(path)
+                ?? [];
             const operationViews = (attentionOnly = false) => this.control.consoleOperations(accountId, attentionOnly)
                 .map(operation => this.control.consoleOperation(accountId, operation.operationId, now));
+            const accounts = () => this.auth.listAccounts(principal);
             if (path === CONSOLE_ROUTES.audit || group === 'audit') {
                 requirePlatform(id === undefined || auditIdCheck(id), 'resource/not-found');
-                return consoleAudit(context, this.store, id);
+                const hosts = this.control.consoleHosts(accountId, now, true);
+                const phones = this.control.consolePhones(accountId, true);
+                const nas = this.nas.console(accountId, now);
+                return consoleAudit(context, this.store, id, { accounts: accounts(), hosts, phones, nas });
             }
             if (path === CONSOLE_ROUTES.operations)
-                return consoleOperations(context, operationViews(), resourceChanges(this.resources.operations(accountId), this.resources.list(accountId), this.auth.listAccounts(principal)));
+                return consoleOperations(context, operationViews(), resourceChanges(this.resources.operations(accountId), this.resources.list(accountId), accounts()));
             if (group === 'operations') {
                 requirePlatform(operationIdCheck(id), 'resource/not-found');
                 const resourceOp = this.resources.operation(accountId, id);
@@ -195,53 +274,89 @@ export class PlatformWeb {
                 requirePlatform(operation, 'resource/not-found');
                 return consoleOperation(context, operation);
             }
-            const accounts = () => this.auth.listAccounts(principal);
-            if (path === CONSOLE_ROUTES.users)
-                return consoleUsers(context, accounts());
-            if (path === CONSOLE_ROUTES.bots) {
+            const hosts = this.control.consoleHosts(accountId, now, true);
+            const phones = this.control.consolePhones(accountId, true);
+            if (path === CONSOLE_ROUTES.users) {
                 const directory = accounts();
+                const botNodes = this.bots.consoleBotNodes(accountId, now);
+                const allBots = botNodes.flatMap(n => n.bots);
+                const stats = new Map(directory.map(acc => [acc.accountId, {
+                        phones: phones.filter(p => p.accountId === acc.accountId && p.status !== 'revoked').length,
+                        hosts: hosts.filter(({ host }) => host.exclusiveOwnerAccountId === acc.accountId).length,
+                        bots: allBots.filter(b => b.grants.some(g => g.accountId === acc.accountId && g.status === 'enabled')).length,
+                    }]));
+                return consoleUsers(context, directory, undefined, stats);
+            }
+            if (path === CONSOLE_ROUTES.bots || botsMatch) {
+                const directory = accounts();
+                const botNodes = this.bots.consoleBotNodes(accountId, now);
                 const personalSummaries = directory.map(account => ({
                     account,
                     view: this.bots.personalAccountView(account.accountId, now),
                 }));
-                return consoleBots(context, this.bots.consoleBotNodes(accountId, now), directory, personalSummaries);
+                let selectedBot;
+                if (botsMatch?.[2] && botsMatch[3]) {
+                    const node = botNodes.find(n => n.nodeId === botsMatch[2]);
+                    const bot = node?.bots.find(b => b.botId === botsMatch[3]);
+                    requirePlatform(node && bot, 'resource/not-found');
+                    selectedBot = { node, bot };
+                }
+                const savedTag = botsMatch?.[1] ?? botsMatch?.[4];
+                const savedNotice = savedTag === 'saved-first' ? 'saved-first' : savedTag === 'saved' ? 'saved' : undefined;
+                return consoleBots(context, botNodes, directory, personalSummaries, {
+                    selectedBot,
+                    savedNotice,
+                    errorMessage: relationshipError?.message,
+                });
             }
-            const hosts = this.control.consoleHosts(accountId, now, true);
-            if (path === CONSOLE_ROUTES.instances)
-                return consoleInstances(context, hosts);
-            const phones = this.control.consolePhones(accountId, true);
+            if (path === CONSOLE_ROUTES.nas || nasSavedPage.test(path)) {
+                const hostViews = hosts.map(view => ({ view, access: this.control.consoleHostAccess(accountId, view, true) }));
+                const banner = relationshipError
+                    ? { kind: 'error', message: relationshipError.message }
+                    : nasSavedPage.test(path) ? { kind: 'notice', message: 'NAS 共享目录设置已保存。' } : undefined;
+                return consoleNasDirectory(context, this.nas.console(accountId, now), hostViews, accounts(), phones, banner);
+            }
+            if (path === CONSOLE_ROUTES.instances) {
+                const accessByHost = new Map(hosts.map(view => [view.host.hostId, this.control.consoleHostAccess(accountId, view, true)]));
+                return consoleInstances(context, hosts, accounts(), accessByHost);
+            }
             const focus = relationshipDetail.exec(path);
-            if (path === '/' || focus) {
+            if (focus) {
                 const directory = accounts();
-                requirePlatform(!focus?.[1] || directory.some(account => account.accountId === focus[1]), 'resource/not-found');
-                const id = focus?.[2];
-                const operation = operationIdCheck(id) ? this.control.consoleOperation(accountId, id, now) ?? undefined : undefined;
-                const resourceOp = operationIdCheck(id) && !operation ? this.resources.operation(accountId, id) : undefined;
-                requirePlatform(!operationIdCheck(id) || operation || resourceOp, 'resource/not-found');
+                requirePlatform(!focus[1] || directory.some(account => account.accountId === focus[1]), 'resource/not-found');
+                const tagOrId = focus[2];
+                const operation = operationIdCheck(tagOrId) ? this.control.consoleOperation(accountId, tagOrId, now) ?? undefined : undefined;
+                const resourceOp = operationIdCheck(tagOrId) && !operation ? this.resources.operation(accountId, tagOrId) : undefined;
+                requirePlatform(!operationIdCheck(tagOrId) || operation || resourceOp, 'resource/not-found');
                 const personalBotMap = new Map(directory.map(account => {
                     const view = this.bots.personalAccountView(account.accountId, now);
                     const s = view.settings;
                     return [account.accountId, s ? { enabled: s.enabled, used: view.used, limit: s.limit, nodeId: s.nodeId, templateId: s.templateId } : null];
                 }));
                 return consoleRelationships(context, directory, hosts.map(view => ({ view, access: this.control.consoleHostAccess(accountId, view, true),
-                    settled: this.control.consoleHostSettled(view.host) })), phones, this.resources.list(accountId), this.nas.console(accountId, now), { accountId: focus?.[1], review: operation, saved: id === 'saved', botSaved: id === 'bot-saved' || id === 'bot-saved-first',
-                    firstBotGrant: id === 'bot-saved-first', unchangedReview: id === 'review-unchanged',
+                    settled: this.control.consoleHostSettled(view.host) })), phones, this.resources.list(accountId), this.nas.console(accountId, now), { accountId: focus[1], review: operation, saved: tagOrId === 'saved', botSaved: tagOrId === 'bot-saved' || tagOrId === 'bot-saved-first',
+                    firstBotGrant: tagOrId === 'bot-saved-first', unchangedReview: tagOrId === 'review-unchanged',
                     resourceOperation: resourceOp ?? undefined, error: relationshipError }, this.bots.consoleBotNodes(accountId, now), personalBotMap);
             }
-            if (path === CONSOLE_ROUTES.overview) {
+            // Admin root `/` now lands directly on the Actionable Overview Workbench.
+            if (path === '/' || path === CONSOLE_ROUTES.overview || (sectionReceipt && !sectionReceipt[1])) {
+                const directory = accounts();
                 const resources = this.resources.list(accountId);
                 const offline = resources.filter(r => r.status === 'offline').map(r => `${link(`${hostPath(r.hostId)}/resources/${r.resourceId}`, r.displayName)} · 离线 · 最近上报 ${time(r.lastReportedAt)}`);
-                const attention = section('需要关注', list(offline, '暂无离线资源。'))
-                    + section('最近资源访问变更', resourceChanges(this.resources.operations(accountId).slice(0, 3), resources, accounts()));
-                return consoleOverview(context, hosts, phones, operationViews(true), this.versionItems(), attention, this.bots.consoleBotNodes(accountId, now), this.trust ? trustOverviewBanner(this.trust.status()) : '');
+                const attention = offline.length || this.resources.operations(accountId).length
+                    ? section('需要关注', list(offline, '暂无离线资源。'))
+                        + section('最近资源访问变更', resourceChanges(this.resources.operations(accountId).slice(0, 3), resources, directory))
+                    : '';
+                return consoleOverview(context, hosts, phones, operationViews(true), this.versionItems(), attention, this.bots.consoleBotNodes(accountId, now), this.trust ? trustOverviewBanner(this.trust.status()) : '', directory, receipt ?? undefined);
             }
-            if (path === CONSOLE_ROUTES.devices)
-                return consoleDevices(context, accounts(), hosts, phones, this.appVersions());
+            if (path === CONSOLE_ROUTES.devices || sectionReceipt?.[1] === 'devices') {
+                return consoleDevices(context, accounts(), hosts, phones, this.appVersions(), receipt ?? undefined);
+            }
             if (group === 'instances') {
                 const view = hosts.find(view => view.host.hostId === id);
                 requirePlatform(view, 'resource/not-found');
                 const report = this.versions.list({ product: 'bridge', hostId: view.host.hostId, limit: 1 }).items[0];
-                const tab = instance?.[2] === 'members' ? 'members' : instance?.[2] === 'operations' ? 'operations' : instance?.[3] ? 'resources' : 'overview';
+                const tab = membersReceipt || instance?.[2] === 'members' ? 'members' : instance?.[2] === 'operations' ? 'operations' : instance?.[3] ? 'resources' : 'overview';
                 const access = this.control.consoleHostAccess(accountId, view, true);
                 let content = '';
                 if (tab === 'resources' || tab === 'operations') {
@@ -263,20 +378,27 @@ export class PlatformWeb {
                 const report = this.versions.list({ product: 'app', registrationId: phone.registrationId, limit: 1 }).items[0];
                 return consolePhone(context, phone, phones, accounts(), phoneAuthorizations(phone.registrationId, instanceAccess()), report, receipt ?? undefined);
             }
-            const account = accounts().find(account => account.accountId === id);
-            requirePlatform(account, 'resource/not-found');
-            const memberships = instanceAccess().flatMap(({ view, access }) => {
-                const members = access.members.filter(member => member.accountId === account.accountId);
-                return members.length ? [{ view, access: { members, grants: [] } }] : [];
-            });
-            return consoleAccount(context, account, relatedAccountAccess(phones.filter(phone => phone.accountId === account.accountId), memberships)
-                + accountResources(account.accountId, this.resources.list(accountId, { accountId: account.accountId }), new Map(hosts.map(v => [v.host.hostId, v.displayName])), true)
-                + consolePersonalBots(context, account.accountId, this.bots.personalAccountView(account.accountId, now)));
+            return this.renderAccountPage(context, id, now, { receipt });
         });
     }
     saveNas(form, session) {
+        const returnTo = form.returnTo !== undefined ? parseConsoleReturnTo(form.returnTo) : null;
+        if (form.returnTo !== undefined) {
+            requirePlatform(returnTo, 'request/invalid');
+            delete form.returnTo;
+        }
         const fields = { csrf: textCheck, workspaceAccount: accountCheck, resourceId: isNasResourceId };
         const botRoleCheck = (v) => v === 'user' || v === 'manager';
+        const resolveReturn = (fallback, tag) => {
+            if (!returnTo)
+                return fallback;
+            if (returnTo.base === CONSOLE_ROUTES.nas)
+                return `${CONSOLE_ROUTES.nas}/saved${returnTo.hash}`;
+            if (returnTo.base === CONSOLE_ROUTES.bots || returnTo.base.startsWith(`${CONSOLE_ROUTES.bots}/`)) {
+                return `${returnTo.base}/${tag ?? 'saved'}${returnTo.hash}`;
+            }
+            return `${returnTo.base}${returnTo.hash}`;
+        };
         return this.store.transaction(() => {
             const current = this.auth.webPrincipal(session, false);
             requirePlatform(current?.account.role === 'admin', 'permission/denied');
@@ -286,17 +408,17 @@ export class PlatformWeb {
                 case 'nas.create': {
                     const input = exact(form, { ...fields, type: literal('nas.create'), displayName: isNasDisplayName });
                     this.nas.create(accountId, input.resourceId, input.displayName);
-                    break;
+                    return resolveReturn(`${relationshipsPath}/${input.workspaceAccount}/saved#${input.resourceId}`);
                 }
                 case 'nas.path.set': {
                     const input = exact(form, { ...fields, type: literal('nas.path.set'), hostId: hostIdCheck, enabled: review });
                     this.nas.setPath(accountId, input.resourceId, input.hostId, input.enabled === 'yes');
-                    break;
+                    return resolveReturn(`${relationshipsPath}/${input.workspaceAccount}/saved#${input.resourceId}`);
                 }
                 case 'nas.grant.set': {
                     const input = exact(form, { ...fields, type: literal('nas.grant.set'), accountId: accountCheck, granted: review });
                     this.nas.setGrant(accountId, input.resourceId, input.accountId, input.granted === 'yes');
-                    break;
+                    return resolveReturn(`${relationshipsPath}/${input.workspaceAccount}/saved#${input.resourceId}`);
                 }
                 case 'bot.node.approval.set': {
                     const input = exact(form, {
@@ -307,7 +429,7 @@ export class PlatformWeb {
                         operationId: input.operationId, nodeId: input.nodeId,
                         approved: input.approval === 'yes', expectedRevision: Number(input.expectedRevision),
                     });
-                    return `${relationshipsPath}/${input.workspaceAccount}/bot-saved#${input.nodeId}`;
+                    return resolveReturn(`${relationshipsPath}/${input.workspaceAccount}/bot-saved#${input.nodeId}`, 'saved');
                 }
                 case 'bot.node.status.set': {
                     const input = exact(form, {
@@ -318,7 +440,7 @@ export class PlatformWeb {
                         operationId: input.operationId, nodeId: input.nodeId,
                         status: input.status, expectedRevision: Number(input.expectedRevision),
                     });
-                    return `${relationshipsPath}/${input.workspaceAccount}/bot-saved#${input.nodeId}`;
+                    return resolveReturn(`${relationshipsPath}/${input.workspaceAccount}/bot-saved#${input.nodeId}`, 'saved');
                 }
                 case 'bot.grant.set': {
                     const input = exactWithOptional(form, {
@@ -330,11 +452,10 @@ export class PlatformWeb {
                         accountId: input.accountId, status: input.status, role: input.role,
                     });
                     const tag = result.isFirstGrantForAccount ? 'bot-saved-first' : 'bot-saved';
-                    return `${relationshipsPath}/${input.workspaceAccount}/${tag}#${input.nodeId}_${input.botId}`;
+                    return resolveReturn(`${relationshipsPath}/${input.workspaceAccount}/${tag}#${input.nodeId}_${input.botId}`, result.isFirstGrantForAccount ? 'saved-first' : 'saved');
                 }
                 default: throw new PlatformHttpError('request/invalid');
             }
-            return `${relationshipsPath}/${form.workspaceAccount}/saved#${form.resourceId}`;
         });
     }
     submitBotAdminOperation(actorId, body) {
@@ -545,7 +666,10 @@ export class PlatformWeb {
         const webhookApi = webhookApiItem.exec(path);
         const webhookPage = path === WEBHOOK_CONSOLE_ROUTES.list || webhookEdit !== null;
         const webhookFormAction = path === WEBHOOK_CONSOLE_ROUTES.save || path === WEBHOOK_CONSOLE_ROUTES.delete || path === WEBHOOK_CONSOLE_ROUTES.test;
-        const adminPage = consolePages.has(path) || consoleDetail.test(path) || instanceDetail.test(path) || reviewDetail.test(path) || relationshipDetail.test(path);
+        const adminPage = consolePages.has(path) || consoleDetail.test(path) || instanceDetail.test(path)
+            || instanceMembersReceipt.test(path) || reviewDetail.test(path) || entityReceiptDetail.test(path)
+            || sectionReceiptDetail.test(path) || nasSavedPage.test(path) || botsRouteDetail.test(path)
+            || relationshipDetail.test(path);
         const known = adminPage || webhookPage || webhookFormAction || path === PLATFORM_WEB_WEBHOOKS_PATH || webhookApi !== null
             || path === CONSOLE_ROUTES.me || path === '/' || path === '/api/v1/me' || path === '/api/v1/me/instances' || path === '/api/v1/me/registrations'
             || path === CONSOLE_ROUTES.logout || path === '/api/v1/auth/logout' || path === CONSOLE_ROUTES.changePassword || path === '/api/v1/me/password'
@@ -724,13 +848,16 @@ export class PlatformWeb {
             return true;
         }
         if (form && path === relationshipControlPath) {
+            const parsedReturn = form.returnTo !== undefined ? parseConsoleReturnTo(form.returnTo) : null;
             try {
                 this.redirect(res, this.saveNas(form, session));
             }
             catch (error) {
                 if (!(error instanceof PlatformHttpError) || error.status >= 500)
                     throw error;
-                const home = accountCheck(form.workspaceAccount) ? `${relationshipsPath}/${form.workspaceAccount}` : relationshipsPath;
+                const home = parsedReturn?.base === CONSOLE_ROUTES.nas || parsedReturn?.base === CONSOLE_ROUTES.bots || parsedReturn?.base.startsWith(`${CONSOLE_ROUTES.bots}/`)
+                    ? parsedReturn.base
+                    : accountCheck(form.workspaceAccount) ? `${relationshipsPath}/${form.workspaceAccount}` : relationshipsPath;
                 const node = isNasResourceId(form.resourceId)
                     ? form.resourceId
                     : isBotNodeId(form.nodeId)
@@ -822,6 +949,7 @@ export class PlatformWeb {
             return true;
         }
         let issue;
+        let issueTargetAccountId;
         if (path === CONSOLE_ROUTES.createAccount || path === '/api/v1/admin/users') {
             const fields = { username: textCheck, displayName: textCheck, role: roleCheck };
             if (form) {
@@ -838,12 +966,18 @@ export class PlatformWeb {
             requirePlatform(accountCheck(target));
             const requestId = form ? exact(form, { csrf: textCheck, requestId: operationIdCheck }).requestId : exact(input, { operationId: operationIdCheck }).operationId;
             issue = action === 'reinvite' || action === 'invitations' ? this.auth.reinvite(actor, target, requestId) : this.auth.resetPassword(actor, target, requestId);
+            issueTargetAccountId = target;
         }
         else if (path === CONSOLE_ROUTES.control || path === '/api/v1/admin/control-operations') {
             const workspace = form?.workspaceAccount;
             if (form && workspace !== undefined) {
                 requirePlatform(accountCheck(workspace) && workspaceOperations.has(form.type ?? ''));
                 delete form.workspaceAccount;
+            }
+            const returnTo = form?.returnTo !== undefined ? parseConsoleReturnTo(form.returnTo) : null;
+            if (form && form.returnTo !== undefined) {
+                requirePlatform(returnTo, 'request/invalid');
+                delete form.returnTo;
             }
             try {
                 const operation = this.store.transaction(() => {
@@ -880,7 +1014,8 @@ export class PlatformWeb {
                 if (!operation && form) {
                     const target = form.target;
                     const location = workspace ? `${relationshipsPath}/${workspace}/review-unchanged#${target}`
-                        : `${hostIdCheck(target) ? hostPath(target) : phonePath(target)}#review-unchanged`;
+                        : returnTo ? `${returnTo.base}#review-unchanged`
+                            : `${hostIdCheck(target) ? hostPath(target) : phonePath(target)}#review-unchanged`;
                     this.redirect(res, location);
                     return true;
                 }
@@ -899,14 +1034,17 @@ export class PlatformWeb {
                         : `${operation.hostId}_${operation.resourceId}`;
                     this.redirect(res, `${relationshipsPath}/${workspace}/${operation.operationId}#${node}`);
                 }
-                else if ('type' in operation && operation.type === 'instance.approval.set') {
-                    this.redirect(res, `${hostPath(operation.payload.hostId)}/review/${operation.operationId}#review-receipt`);
-                }
-                else if ('type' in operation && operation.type === 'registration.approval.set') {
-                    this.redirect(res, `${phonePath(operation.payload.registrationId)}/review/${operation.operationId}#review-receipt`);
-                }
                 else if ('type' in operation && operation.type === 'user.profile.set' && operation.status === 'applied') {
                     this.redirect(res, `${userPath(operation.payload.accountId)}#name-saved`);
+                }
+                else if ('type' in operation && operation.type === 'instance.approval.set' && (!returnTo || returnTo.base === hostPath(operation.payload.hostId))) {
+                    this.redirect(res, `${hostPath(operation.payload.hostId)}/review/${operation.operationId}#review-receipt`);
+                }
+                else if ('type' in operation && operation.type === 'registration.approval.set' && (!returnTo || returnTo.base === phonePath(operation.payload.registrationId))) {
+                    this.redirect(res, `${phonePath(operation.payload.registrationId)}/review/${operation.operationId}#review-receipt`);
+                }
+                else if (returnTo) {
+                    this.redirect(res, receiptRedirectLocation(returnTo, operation.operationId));
                 }
                 else
                     this.redirect(res, consoleOperationPath(operation.operationId));
@@ -917,8 +1055,10 @@ export class PlatformWeb {
                 const { operationId, target } = form;
                 const host = hostIdCheck(target);
                 const firstAssignment = form.type === 'session.owner.assign';
-                const reload = host ? `${hostPath(target)}${firstAssignment ? '#first-assignment' : form.type === 'resource.grant.set' && resourceIdCheck(form.resourceId) ? `/resources/${form.resourceId}` : ''}`
-                    : registrationCheck(target) ? phonePath(target) : accountCheck(target) ? userPath(target) : CONSOLE_ROUTES.overview;
+                const reload = returnTo
+                    ? `${returnTo.base}${returnTo.hash}`
+                    : host ? `${hostPath(target)}${firstAssignment ? '#first-assignment' : form.type === 'resource.grant.set' && resourceIdCheck(form.resourceId) ? `/resources/${form.resourceId}` : ''}`
+                        : registrationCheck(target) ? phonePath(target) : accountCheck(target) ? userPath(target) : CONSOLE_ROUTES.overview;
                 this.store.transaction(now => {
                     const current = this.auth.webPrincipal(session, false);
                     requirePlatform(current?.account.role === 'admin', 'permission/denied');
@@ -948,8 +1088,14 @@ export class PlatformWeb {
         }
         else
             return false;
-        if (html)
-            htmlResponse(res, 200, consoleUsers(context, this.auth.listAccounts(actor), issue));
+        if (html) {
+            if (issueTargetAccountId && issue) {
+                htmlResponse(res, 200, this.store.transaction(now => this.renderAccountPage(context, issueTargetAccountId, now, { issue })));
+            }
+            else {
+                htmlResponse(res, 200, consoleUsers(context, this.auth.listAccounts(actor), issue));
+            }
+        }
         else
             jsonResponse(res, issue?.replayed ? 200 : 201, issue);
         return true;

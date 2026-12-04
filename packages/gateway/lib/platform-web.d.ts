@@ -30,6 +30,7 @@ export declare class PlatformWeb {
     private origin;
     private anonymousCsrf;
     private redirect;
+    private renderAccountPage;
     private browserPage;
     private saveNas;
     private submitBotAdminOperation;

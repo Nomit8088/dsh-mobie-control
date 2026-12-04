@@ -1059,7 +1059,7 @@ test('shared fixtures sign exact online share metadata, freeze ACL assignments a
     const response = await postForm(call, instancePage, web.headers, { alias });
     assert.equal(response.status, 303);
     assert.equal(response.headers.location, `${instancePage}#name-saved`);
-    for (const page of ['/console', '/console/instances', '/console/devices', instancePage, `${instancePage}/members`, `${instancePage}/resources`]) {
+    for (const page of ['/console', '/console/instances', instancePage, `${instancePage}/members`, `${instancePage}/resources`]) {
       assert.match(expectHtml(await call(page, { headers: web.headers })), /Lab &lt;east&gt;/);
     }
     assert.match(expectHtml(await call(instancePage, { headers: web.headers })), /Bridge 上报名称<\/dt><dd>Shared Fixture/);
@@ -1398,7 +1398,8 @@ test('shared fixtures sign exact online share metadata, freeze ACL assignments a
   const disableRequest = await postForm(call, '/admin/control', web.headers, { ...disable, status: 'disabled' });
   const disableResult = `/console/operations/${disable.operationId}`;
   assert.equal(disableRequest.status, 303);
-  assert.equal(disableRequest.headers.location, disableResult);
+  assert.equal(disableRequest.headers.location, `/console/users/${targetId}/receipt/${disable.operationId}#review-receipt`);
+  assert.ok(expectHtml(await call(disableRequest.headers.location.split('#')[0], { headers: web.headers })).includes(`href="${disableResult}"`));
   expectError(await call('/api/v1/me', { headers: recipient.headers }), 401, 'auth/invalid');
   const disablePending = expectHtml(await call(disableResult, { headers: web.headers }));
   assert.match(disablePending, /Gateway 已记录/);
@@ -1615,7 +1616,8 @@ test('E-01 and E-02: signed dual-host logout evidence and cross-account phone au
     const response = await postForm(call, '/admin/control', admin.headers, { ...form, ...fields });
     assert.equal(response.status, 303, response.text);
     assert.equal(response.headers.location, type === 'registration.approval.set'
-      ? `/console/devices/${registrationId}/review/${form.operationId}#review-receipt` : `/console/operations/${form.operationId}`);
+      ? `/console/devices/${registrationId}/review/${form.operationId}#review-receipt`
+      : `/console/devices/${registrationId}/receipt/${form.operationId}#review-receipt`);
     const results = [];
     for (const host of hosts) {
       elapsed += 100;
@@ -2084,4 +2086,103 @@ test('admin console trust page shows schedule only; actions are CSRF-bound, revo
   assert.equal(health.status, 200);
   assert.deepEqual(Object.keys(health.json()).sort(), ['reason', 'status', 'timeToImpactMs']);
   assert.equal(health.text.includes(kid), false);
+});
+
+test('redesigned console defaults to overview inbox, keeps account resets/edits in place, enforces returnTo whitelist, and exposes NAS & wizard flows', async t => {
+  const env = await setup(t);
+  const { call } = env;
+  const bootstrap = env.bootstrap();
+  await activate(call, bootstrap.token);
+  const admin = await webLogin(call);
+  const invited = expectJson(await post(call, '/api/v1/admin/users', {
+    username: 'ux.member', displayName: '林栖', role: 'user', operationId: operationId(),
+  }, admin.headers), 201);
+  await activate(call, invited.token);
+  const memberId = invited.account.accountId;
+
+  // Register a pending phone and a pending fixed-domain host (production mode, no shared fixture).
+  const phoneKey = identityKey();
+  const appLogin = expectJson(await (await prepareAppLogin(call, phoneKey, 'ux.member')).send(), 200);
+  const reg = expectJson(await (await prepareProof(call, {
+    path: '/api/v1/registrations/phones', key: phoneKey, token: appLogin.accessToken,
+    identity: { deviceId }, body: { deviceId, publicKey: phoneKey.raw },
+  })).send(), 202);
+  const bridge = identityKey();
+  const domainId = digest('ux-fixed-domain');
+  const endpoint = { socketUrl: 'wss://ux-host.ts.net/mobile/v3', tlsSpkiSha256B64: Buffer.alloc(32, 9).toString('base64') };
+  expectJson(await (await prepareProof(call, {
+    path: '/api/v1/bridge/registrations', key: bridge, identity: { hostId, publicKey: bridge.raw },
+    body: { hostId, publicKey: bridge.raw, displayName: 'Workstation-UX', description: 'UX test',
+      osVersion: 'macOS 15', dshVersion: '1.14.3', bridgeVersion: '0.2.0', fixedOwnerDomainId: domainId, endpoint },
+  })).send(), 202);
+
+  // 1. Admin root `/` renders Overview with Actionable Inbox & new navigation links.
+  const home = expectHtml(await call('/', { headers: admin.headers }));
+  assert.match(home, /运行概览/);
+  assert.match(home, /待办中心/);
+  assert.match(home, /Workstation-UX/);
+  assert.ok(home.includes('href="/console/nas"'));
+  assert.ok(home.includes('href="/me/webhooks"'));
+
+  // 2. Reject invalid/open-redirect returnTo values on /admin/control and /admin/relationships.
+  const pendingPhoneApprove = controlForm(home, 'registration.approval.set');
+  for (const badReturn of ['https://evil.example/console', '//evil.example', '/console/users?x=1', '/api/v1/me']) {
+    expectHtml(await postForm(call, '/admin/control', admin.headers, { ...pendingPhoneApprove, returnTo: badReturn }), 400);
+  }
+  const approveFromInbox = await postForm(call, '/admin/control', admin.headers, pendingPhoneApprove);
+  assert.equal(approveFromInbox.status, 303);
+  assert.equal(approveFromInbox.headers.location, `/console/receipt/${pendingPhoneApprove.operationId}#review-receipt`);
+  assert.match(expectHtml(await call(approveFromInbox.headers.location.split('#')[0], { headers: admin.headers })), /审核操作已提交/);
+
+  // 3. Instance page shows 4-step wizard, hides unsupported shared blocks in production, and guides fixed-owner claim.
+  const hostUrl = `/console/instances/${hostId}`;
+  const initialHost = expectHtml(await call(hostUrl, { headers: admin.headers }));
+  assert.match(initialHost, /DSH 电脑接入向导/);
+  assert.doesNotMatch(initialHost, /会话首次分配/);
+  const approveHost = controlForm(initialHost, 'instance.approval.set');
+  assert.equal((await postForm(call, '/admin/control', admin.headers, approveHost)).status, 303);
+  const step2Host = expectHtml(await call(hostUrl, { headers: admin.headers }));
+  assert.match(step2Host, /确认绑定固定所有者/);
+  const claimForm = controlForm(step2Host, 'fixed-owner.claim');
+  const claimed = await postForm(call, '/admin/control', admin.headers, {
+    ...claimForm, accountId: memberId, consent: 'all-existing-history-and-future-desktop-business',
+  });
+  assert.equal(claimed.status, 303);
+  assert.equal(claimed.headers.location, `${hostUrl}/receipt/${claimForm.operationId}#auto-member`);
+  const step3Host = expectHtml(await call(claimed.headers.location.split('#')[0], { headers: admin.headers }));
+  assert.match(step3Host, /data-poll-op=/);
+
+  // 4. Account detail renders 5-tab view and keeps password reset credential in place on the account page.
+  const memberPage = expectHtml(await call(`/console/users/${memberId}`, { headers: admin.headers }));
+  assert.match(memberPage, /data-tab-group/);
+  assert.match(memberPage, /data-tab-panel="phones"/);
+  assert.match(memberPage, /data-tab-panel="hosts"/);
+  assert.match(memberPage, /data-tab-panel="bots"/);
+  assert.match(memberPage, /data-tab-panel="resources"/);
+  const resetRes = await postForm(call, `/admin/users/${memberId}/reset`, admin.headers, { requestId: operationId() });
+  const resetHtml = expectHtml(resetRes, 200);
+  assert.match(resetHtml, /密码重置码已签发/);
+  assert.match(resetHtml, /林栖/);
+  assert.match(resetHtml, /data-tab-group/);
+
+  // 5. Dedicated NAS page creates directory and stays on /console/nas/saved.
+  const nasPage = expectHtml(await call('/console/nas', { headers: admin.headers }));
+  assert.match(nasPage, /NAS 共享目录/);
+  const nasId = `nas_${randomBytes(16).toString('base64url')}`;
+  const nasCreate = await postForm(call, '/admin/relationships', admin.headers, {
+    type: 'nas.create', workspaceAccount: bootstrap.account.accountId, returnTo: '/console/nas',
+    resourceId: nasId, displayName: '团队资产库',
+  });
+  assert.equal(nasCreate.status, 303);
+  assert.equal(nasCreate.headers.location, '/console/nas/saved');
+  const nasSaved = expectHtml(await call('/console/nas/saved', { headers: admin.headers }));
+  assert.match(nasSaved, /团队资产库/);
+  assert.match(nasSaved, /NAS 共享目录设置已保存/);
+
+  // 6. Audit page resolves friendly account/host names and provides quick picker + list filter.
+  const auditHtml = expectHtml(await call('/console/audit', { headers: admin.headers }));
+  assert.match(auditHtml, /data-audit-picker/);
+  assert.match(auditHtml, /data-list-filter/);
+  assert.match(auditHtml, /林栖/);
+  assert.match(auditHtml, /Workstation-UX/);
 });

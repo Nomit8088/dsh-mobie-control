@@ -61,18 +61,38 @@ function redirect(res: ServerResponse, location: string) {
 }
 function label(text: string, input: string) { return `<label>${text}${input}</label>`; }
 function input(name: string, attributes = '', value = '') { return `<input name="${name}" ${attributes} value="${html(value)}">`; }
+const releaseErrorLabels: Record<string, string> = {
+  'release/artifact-list-invalid': '受控制品列表格式无效。请核对目标名称、制品引用以及 Bridge 的 SHA-256 和字节大小。',
+  'release/version-conflict': '该产品的版本号已存在，请使用新的版本号或前往已有草稿继续操作。',
+  'release/version-code-regression': 'App 的 Android versionCode 必须高于当前分发源已发布的最高构建号。',
+  'release/invalid-version-code': 'Android versionCode 必须为正整数。',
+  'release/not-validated': '请先完成制品上传并点击「校验制品」，校验通过后再发布。',
+  'release/feed-frozen': '该产品分发源已冻结，请核对当前 live 摘要后再操作。',
+  'release/manifest-expired': '离线签名清单已过期，请重新签署并上传新的清单文件。',
+};
 function draftForm(csrf: string) {
   const example = '[{"target":"linux-amd64","kind":"image","reference":"ghcr.io/nomit8088/dsh-gateway@sha256:…"}]';
-  return `<details class="fold" id="create-draft"><summary id="draft-heading">创建草稿</summary><form action="${ROOT}/draft" method="post" aria-labelledby="draft-heading">${hidden('csrf', csrf)}
+  return `<details class="fold" id="create-draft"><summary id="draft-heading">创建草稿</summary><form action="${ROOT}/draft" method="post" aria-labelledby="draft-heading" data-release-draft-form>${hidden('csrf', csrf)}
     ${label('产品', `<select name="product">${RELEASE_PRODUCTS.map(product => `<option value="${product}">${productName(product)}</option>`).join('')}</select>`)}
-    ${label('版本号（主版本.次版本.修订号）', input('version', 'required maxlength="64"'))}
-    ${label('Android versionCode（仅 App）', input('versionCode', 'type="number" min="1" max="2100000000"'))}
-    ${label('声明支持的协议', input('protocol', 'required maxlength="128"'))}
-    ${label('声明的能力（使用逗号分隔）', input('capabilities', 'maxlength="3200"'))}
-    ${label('声明支持的 DSH 范围（Bridge 必填）', input('dsh', 'maxlength="256"'))}
-    ${label('已测试的组合与手动升级步骤（Bridge 和 Gateway 必填）', '<textarea name="instructions" maxlength="4000"></textarea>')}
-    ${label('非 App 的受控制品（JSON 数组，每个目标一个对象）', '<textarea name="artifacts" maxlength="16000" aria-describedby="artifact-example"></textarea>')}
-    <p id="artifact-example">示例：<code>${html(example)}</code>。Bridge 软件包条目须提供 <code>sha256</code> 和 <code>sizeBytes</code>。</p>
+    ${label('版本号（主版本.次版本.修订号）', input('version', 'required maxlength="64" placeholder="例如 0.7.2"'))}
+    <div data-for-product="app">${label('Android versionCode（仅 App）', input('versionCode', 'type="number" min="1" max="2100000000"'))}</div>
+    ${label('声明支持的协议', input('protocol', 'required maxlength="128" placeholder="例如 mobile/v3"'))}
+    ${label('声明的能力（使用逗号分隔，可选）', input('capabilities', 'maxlength="3200"'))}
+    <div data-for-product="bridge">${label('声明支持的 DSH 范围（Bridge 必填）', input('dsh', 'maxlength="256" placeholder="例如 >=1.14.0 <2.0.0"'))}</div>
+    <div data-for-product="bridge,gateway">${label('已测试的组合与手动升级步骤（Bridge 和 Gateway 必填）', '<textarea name="instructions" maxlength="4000"></textarea>')}</div>
+    <div data-for-product="bridge,gateway" class="artifact-builder">
+      <strong>快捷登记首个受控制品（自动生成下方 JSON）</strong>
+      <label>目标平台（target）<input type="text" data-art-target maxlength="64" placeholder="例如 linux-amd64"></label>
+      <label>镜像或软件包引用（reference）<input type="text" data-art-ref maxlength="300" placeholder="ghcr.io/nomit8088/dsh-gateway@sha256:..."></label>
+      <div data-for-product="bridge">
+        <label>SHA-256（Bridge 必填）<input type="text" data-art-sha maxlength="64"></label>
+        <label>文件字节大小（Bridge 必填）<input type="number" data-art-size min="1"></label>
+      </div>
+      <details><summary>或直接编辑原始制品 JSON 数组</summary>
+        ${label('非 App 的受控制品（JSON 数组，每个目标一个对象）', '<textarea name="artifacts" maxlength="16000" aria-describedby="artifact-example"></textarea>')}
+        <p id="artifact-example">示例：<code>${html(example)}</code>。Bridge 软件包条目须提供 <code>sha256</code> 和 <code>sizeBytes</code>。</p>
+      </details>
+    </div>
     <button type="submit" class="button-primary">创建草稿</button></form></details>`;
 }
 function catalogView(csrf: string, snapshot: ReturnType<PlatformReleaseCatalog['list']>) {
@@ -341,7 +361,9 @@ export class PlatformReleaseWeb {
       else {
         const back = operationId ? `<p><a href="${operationLink(operationId)}">查看原操作 <code>${html(operationId)}</code></a></p>` : '';
         const refresh = error.status === 409 ? '<p>请核对当前修订号与状态后再提交。</p>' : '';
-        render('请求未完成', `<p class="error" role="alert" tabindex="-1" autofocus>${html(error.code)}</p>${refresh}${back}
+        const friendly = releaseErrorLabels[error.code];
+        const summary = friendly ? `${html(friendly)}（<code>${html(error.code)}</code>）` : `<code>${html(error.code)}</code>`;
+        render('请求未完成', `<p class="error" role="alert" tabindex="-1" autofocus>${summary}</p>${refresh}${back}
           <p><a href="${inventory ? path : detail ? releaseLink(detail[1]!) : ROOT}">返回详情</a></p>`, { status: error.status });
       }
       return true;

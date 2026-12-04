@@ -352,12 +352,34 @@ export const RELATIONSHIP_SCRIPT = String.raw `(() => {
     }));
     receiver.value = model.receiver.id;
     if (active) receiver.focus({ preventScroll: true });
+    const explainUnavailable = (source, target) => {
+      if (model.account.status !== 'active') return '账号未启用';
+      if (source.kind === 'host') {
+        if (source.approval !== 'approved') return '电脑待审核';
+        if (source.status !== 'enabled') return '电脑已停用';
+        if (!source.mode) return '需先在电脑详情绑定固定所有者';
+        if (!source.settled) return '等待 Bridge 策略同步';
+        if (source.mode === 'exclusive' && source.owner !== model.account.id) return '归属其他账号独享';
+        if (target.kind === 'phone' && (target.approval !== 'approved' || target.status !== 'enabled')) return '手机需先批准启用';
+        if (target.kind === 'phone' && !activeAccess(member(source, model.account))) return '需先启用账号实例成员资格';
+      } else if (source.kind === 'bot') {
+        const botNode = nodes.get(source.nodeId);
+        if (!botNode || botNode.approval !== 'approved') return '所属 Bot 节点待审核';
+        if (botNode.status !== 'enabled') return '所属 Bot 节点已停用';
+      }
+      return '';
+    };
     const tray = (id, choices, target, empty) => {
       const container = get(id);
       container.replaceChildren();
+      const blocked = [];
       for (const source of choices) {
         const next = plan(source, target);
-        if (!next) continue;
+        if (!next) {
+          const reason = explainUnavailable(source, target);
+          if (reason) blocked.push([source, reason]);
+          continue;
+        }
         const element = button(source.name, () => confirm(next), 'relationship-source');
         element.dataset.source = source.id;
         element.setAttribute('aria-label', source.name + ' · ' + next.title);
@@ -388,7 +410,14 @@ export const RELATIONSHIP_SCRIPT = String.raw `(() => {
         select.addEventListener('change', () => focus(nodes.get(select.value)));
         if (data.botNodes.length) container.append(select);
       }
-      if (!container.childElementCount) container.append(make('small', '', empty));
+      if (!container.childElementCount) {
+        if (blocked.length) {
+          const hint = blocked.slice(0, 3).map(([src, reason]) => src.name + '（' + reason + '）').join('；');
+          container.append(make('small', '', '暂不可直接连线：' + hint));
+        } else {
+          container.append(make('small', '', empty));
+        }
+      }
     };
     if (instances) tray('host-tray', data.hosts, model.receiver, '暂无可关联实例。点击画布中的实例可查看和变更现有权限。');
     else if (botsView) tray('bot-tray', data.bots, model.account, '暂无待授权 Bot。审核并启用 Bot 节点后可在此为账号连线授权。');
