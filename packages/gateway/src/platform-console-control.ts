@@ -287,7 +287,7 @@ export function consoleOverview(
   const step1Done = accounts.some(a => a.status === 'active');
   const step2Done = phones.some(p => p.approval === 'approved' && p.status === 'enabled')
     || hosts.some(({ host }) => host.approval === 'approved' && host.status === 'enabled');
-  const step3Done = hosts.some(({ host }) => host.mode !== null) || botNodes.some(n => n.bots.some(b => b.grants.some(g => g.status === 'enabled')));
+  const step3Done = hosts.some(({ host }) => host.mode !== null) || botNodes.some(n => n.assignedAccountCount > 0 || n.personalBotCount > 0);
   const onboarding = `<details class="fold"${!step3Done ? ' open' : ''}>
     <summary>新手快速上手指南（3 步打通手机与电脑 / Bot）</summary>
     <div class="onboarding-grid">
@@ -934,55 +934,12 @@ export function accountHostsTab(
 }
 
 export function accountBotsTab(
-  context: ConsoleContext,
-  account: PlatformAccount,
-  botNodes: readonly ConsoleBotNodeView[],
-  personalBotHtml: string,
+  _context: ConsoleContext,
+  _account: PlatformAccount,
+  _botNodes: readonly ConsoleBotNodeView[],
+  accountBotsHtml: string,
 ): string {
-  const target = `${userPath(account.accountId)}#tab-bots`;
-  const allBots = botNodes.flatMap(node => node.bots.map(bot => ({ node, bot })));
-  const rowsHtml = allBots.map(({ node, bot }) => {
-    const nodeReady = node.approval === 'approved' && node.status === 'enabled';
-    const grant = bot.grants.find(g => g.accountId === account.accountId);
-    const enabled = grant?.status === 'enabled';
-    let actionHtml = '';
-    if (!nodeReady) {
-      actionHtml = node.approval === 'pending'
-        ? form(relationshipControlPath, context.csrf, hidden('workspaceAccount', account.accountId) + hidden('returnTo', target)
-          + hidden('type', 'bot.node.approval.set') + hidden('nodeId', node.nodeId) + hidden('approval', 'yes')
-          + hidden('expectedRevision', node.desiredRevision) + hidden('operationId', platformId('op_')), '先批准节点', { buttonClass: 'button-primary' })
-        : '<span class="muted">所属节点未启用</span>';
-    } else if (account.status !== 'active') {
-      actionHtml = '<span class="muted">账号未启用</span>';
-    } else if (enabled) {
-      actionHtml = `<details class="danger-fold"><summary>撤销授权</summary><div class="confirm"><p>撤销后该账号将立即失去「${escape(bot.displayName)}」访问权。</p>${form(relationshipControlPath, context.csrf,
-        hidden('workspaceAccount', account.accountId) + hidden('returnTo', target) + hidden('type', 'bot.grant.set')
-        + hidden('nodeId', node.nodeId) + hidden('botId', bot.botId) + hidden('accountId', account.accountId)
-        + hidden('status', 'revoked') + hidden('role', grant?.role ?? 'user') + hidden('operationId', platformId('op_')), '确认撤销', { buttonClass: 'button-danger-solid' })}</div></details>`;
-    } else {
-      actionHtml = form(relationshipControlPath, context.csrf,
-        hidden('workspaceAccount', account.accountId) + hidden('returnTo', target) + hidden('type', 'bot.grant.set')
-        + hidden('nodeId', node.nodeId) + hidden('botId', bot.botId) + hidden('accountId', account.accountId)
-        + hidden('status', 'enabled') + hidden('role', 'user') + hidden('operationId', platformId('op_')), '授予访问', { buttonClass: 'button-primary' });
-    }
-    const statusBadge = enabled
-      ? `<span class="pill ${grant?.applied ? 'active' : 'syncing'}">${grant?.applied ? '已生效' : '等待节点同步'}</span>`
-      : '<span class="pill">未授权</span>';
-    return `<div class="perm-row">
-      <div class="perm-info">
-        <div class="status-group"><strong>${escape(bot.displayName)}</strong>${code(bot.botId)}${statusBadge}</div>
-        <small>节点：${escape(node.displayName)}${bot.description ? ` · ${escape(bot.description)}` : ''}</small>
-      </div>
-      <div class="perm-actions">${actionHtml}</div>
-    </div>`;
-  }).join('');
-
-  const officialSection = section(
-    `官方 Bot 授权（共 ${allBots.length} 只）`,
-    `<p class="muted">按<strong>账号级</strong>生效：授权后该账号下所有已批准手机均可直连公网 Bot 节点，<strong>无需 Tailscale</strong>。</p>`
-      + (allBots.length ? `<div class="perm-list">${rowsHtml}</div>` : '<p class="muted">暂无已上报的官方 Bot。</p>'),
-  );
-  return officialSection + personalBotHtml;
+  return accountBotsHtml;
 }
 
 export function accountNasSection(

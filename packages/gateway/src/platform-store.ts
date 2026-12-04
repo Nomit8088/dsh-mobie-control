@@ -12,11 +12,19 @@ import { inspectSqlite } from './sqlite-inspect.ts';
 import { OVERLAY_SCHEMA } from './platform-overlay.ts';
 import { PUSH_SCHEMA, WEBHOOK_SCHEMA } from './platform-push-schema.ts';
 import { NAS_SCHEMA } from './platform-nas.ts';
-import { BOT_SCHEMA, BOT_TABLES, PERSONAL_BOT_SCHEMA, PERSONAL_BOT_TABLES } from './platform-bot-schema.ts';
+import {
+  BOT_MANAGEMENT_TABLES,
+  BOT_SCHEMA,
+  BOT_TABLES,
+  BOT_V16_MIGRATION,
+  CHALLENGE_REGISTRATION_COLUMN_MIGRATION,
+  PERSONAL_BOT_SCHEMA,
+  PERSONAL_BOT_TABLES,
+} from './platform-bot-schema.ts';
 import { CONNECTION_SCHEMA, CONNECTION_TABLES } from './platform-connection-schema.ts';
 import { TRUST_SCHEMA, TRUST_TABLES } from './trust-authority.ts';
 
-const VERSION = 15;
+const VERSION = 16;
 const WITNESS_VERSION = 2;
 const APPLICATION_ID = 0x43455450; // CETP
 const WITNESS_ID = 0x43455457; // CETW
@@ -100,8 +108,9 @@ function checkSchema(db: DatabaseSync, id: number): 'empty' | 'ready' {
         && (version < 12 || hasTables(db, BOT_TABLES))
         && (version < 13 || (hasTables(db, PERSONAL_BOT_TABLES)
           && db.prepare('PRAGMA table_info(platform_challenges)').all().some(row => row.name === 'registration_id')))
-         && (version < 14 || hasTables(db, CONNECTION_TABLES))
-          && (version < 15 || hasTables(db, TRUST_TABLES))) return 'ready';
+        && (version < 14 || hasTables(db, CONNECTION_TABLES))
+        && (version < 15 || hasTables(db, TRUST_TABLES))
+        && (version < 16 || hasTables(db, BOT_MANAGEMENT_TABLES))) return 'ready';
     }
   }
   if (version === 0 && app === 0 && !db.prepare('SELECT 1 FROM sqlite_schema LIMIT 1').get()) return 'empty';
@@ -223,10 +232,12 @@ export class PlatformStore {
       if (version < 10) db.exec(NAS_SCHEMA);
       if (version < 11) db.exec(WEBHOOK_SCHEMA);
       if (version < 12) db.exec(BOT_SCHEMA);
-      if (version < 13) db.exec(PERSONAL_BOT_SCHEMA);
+      if (version < 13) db.exec(CHALLENGE_REGISTRATION_COLUMN_MIGRATION);
       if (version < 14 && !hasTables(db, CONNECTION_TABLES)) db.exec(CONNECTION_SCHEMA);
       // v15: leaf-key trust. Objects signed under the old single-key keysets are not carried over.
       if (version < 15) db.exec((hasTables(db, TRUST_TABLES) ? '' : TRUST_SCHEMA) + LEGACY_TRUST_DROP);
+      // v16: Gateway account-level Bot policies, node model/capability catalog, UTC daily usage, and 100% user-created Bots.
+      if (version < 16) db.exec(BOT_V16_MIGRATION);
       if (version < VERSION) db.exec(`PRAGMA user_version=${VERSION};`);
       this.issuer = meta.issuer;
       this.sample(meta.trusted_now);

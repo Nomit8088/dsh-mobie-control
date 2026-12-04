@@ -200,11 +200,7 @@ async function withTimeoutSignal<T>(
 }
 
 function consumeSearchQuota(ledger: BotLedger, scope: BotActorScope, maxDailySearches: number, now: number): void {
-  if (scope.personalDefinitionRevision !== undefined) {
-    ledger.checkAndConsumePersonalSearchQuota(scope.botId, scope.accountId, maxDailySearches, now);
-  } else {
-    ledger.checkAndConsumeSearchQuota(scope.botId, scope.accountId, maxDailySearches, now);
-  }
+  ledger.checkAndConsumeSearchQuota(scope.botId, scope.accountId, maxDailySearches, now);
 }
 
 const PublicWebToolFailure = z.object({

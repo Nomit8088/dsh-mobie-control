@@ -3,14 +3,16 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import {
   BOT_MIN_APP_VERSION, isBotId, isBotNodeId,
   isNasDisplayName, isNasResourceId, isPlatformSessionId, isWebhookChannel, isWebhookId,
+  parseBotAccountPermissions, parseBotAccountQuotas,
   parseWebhookSaveRequest, platformCanonicalJson, PLATFORM_DISPLAY_NAME_MAX_LENGTH,
-  PLATFORM_WEB_PROFILE_PATH, PLATFORM_WEB_WEBHOOKS_PATH, type PushKind, type WebhookSaveRequest,
+  PLATFORM_WEB_PROFILE_PATH, PLATFORM_WEB_WEBHOOKS_PATH,
+  type BotAccountPermissions, type BotAccountPolicyStatus, type BotAccountQuotas, type PushKind, type WebhookSaveRequest,
 } from '@dsh-mobile/protocol';
 import { consoleRelationships, relationshipControlPath, relationshipsPath } from './platform-console-relationships.ts';
-import { consolePersonalBots } from './platform-console-personal-bots.ts';
+import { consoleAccountBots } from './platform-console-personal-bots.ts';
 import { consoleBots } from './platform-console-bots.ts';
 import { consoleNasDirectory } from './platform-console-nas.ts';
-import { PlatformBots } from './platform-bots.ts';
+import { PlatformBots, type SetAccountBotPolicyInput } from './platform-bots.ts';
 import { PlatformNas } from './platform-nas.ts';
 import { code, CONSOLE_ROUTES, consoleAccount, consoleCredential, consoleLogin, consolePersonal, consoleUsers, page, rows, time, type AccountDirectoryStats, type ConsoleContext } from './platform-console.ts';
 import { consoleWebhooks, WEBHOOK_CONSOLE_ROUTES } from './platform-console-webhooks.ts';
@@ -49,7 +51,8 @@ const reviewDetail = /^\/console\/(devices|instances)\/([A-Za-z0-9_-]+)\/review\
 const entityReceiptDetail = /^\/console\/(users|devices|instances)\/([A-Za-z0-9_-]+)\/receipt\/(op_[A-Za-z0-9_-]{22})$/;
 const sectionReceiptDetail = /^\/console(?:\/(devices))?\/receipt\/(op_[A-Za-z0-9_-]{22})$/;
 const nasSavedPage = /^\/console\/nas\/saved$/;
-const botsRouteDetail = /^\/console\/bots(?:\/(saved|saved-first)|\/(bn_[A-Za-z0-9_-]+)\/([a-z0-9][a-z0-9_-]{0,63})(?:\/(saved|saved-first))?)$/;
+const botsRouteDetail = /^\/console\/bots(?:\/(saved|saved-first))?$/;
+const botAccountApiPath = /^\/api\/v1\/admin\/bot-accounts\/(acc_[A-Za-z0-9_-]{22})$/;
 const relationshipDetail = /^\/console\/relationships(?:\/(acc_[A-Za-z0-9_-]{22})(?:\/(saved|bot-saved|bot-saved-first|review-unchanged|op_[A-Za-z0-9_-]{22}))?)?$/;
 const webhookEditPage = /^\/me\/webhooks\/(wh_[A-Za-z0-9_-]{22})$/;
 const webhookApiItem = /^\/api\/v1\/me\/webhooks\/(wh_[A-Za-z0-9_-]{22})(?:\/(delete|test))?$/;
@@ -69,7 +72,6 @@ function parseConsoleReturnTo(value: unknown): { base: string; hash: string } | 
     || /^\/console\/users\/acc_[A-Za-z0-9_-]{22}$/.test(base)
     || /^\/console\/devices\/reg_[A-Za-z0-9_-]{22}$/.test(base)
     || /^\/console\/instances\/h_[0-9a-f]{32}(?:\/members)?$/.test(base)
-    || /^\/console\/bots\/bn_[A-Za-z0-9_-]+\/[a-z0-9][a-z0-9_-]{0,63}$/.test(base)
   ) {
     return { base, hash };
   }
@@ -221,13 +223,12 @@ export class PlatformWeb {
     const accountPhones = phones.filter(phone => phone.accountId === account.accountId);
     const botNodes = this.bots.consoleBotNodes(actorId, now);
     const nasList = this.nas.console(actorId, now);
-    const personalBotView = this.bots.personalAccountView(account.accountId, now);
+    const accountBotView = this.bots.accountBotView(account.accountId, now);
     const relevantHosts = instanceAccess.filter(({ view, access }) =>
       view.host.exclusiveOwnerAccountId === account.accountId
       || access.members.some(m => m.accountId === account.accountId)
       || access.grants.some(g => g.accountId === account.accountId),
     );
-    const grantedOfficialBots = botNodes.flatMap(n => n.bots).filter(b => b.grants.some(g => g.accountId === account.accountId && g.status === 'enabled')).length;
     const resourcesHtml = accountNasSection(context, account, nasList, instanceAccess, phones)
       + accountResources(account.accountId, this.resources.list(actorId, { accountId: account.accountId }), new Map(hosts.map(v => [v.host.hostId, v.displayName])), true);
 
@@ -237,8 +238,8 @@ export class PlatformWeb {
       pendingPhoneCount: accountPhones.filter(p => p.approval === 'pending' && p.status !== 'revoked').length,
       hostsHtml: accountHostsTab(context, account, instanceAccess, accountPhones),
       hostCount: relevantHosts.length,
-      botsHtml: accountBotsTab(context, account, botNodes, consolePersonalBots(context, account.accountId, personalBotView)),
-      botCount: grantedOfficialBots + personalBotView.used,
+      botsHtml: accountBotsTab(context, account, botNodes, consoleAccountBots(context, account.accountId, accountBotView)),
+      botCount: accountBotView.used,
       resourcesHtml,
       receiptBanner: reviewReceipt(options.receipt ?? undefined, userPath(account.accountId)),
       issue: options.issue,
@@ -316,12 +317,10 @@ export class PlatformWeb {
 
       if (path === CONSOLE_ROUTES.users) {
         const directory = accounts();
-        const botNodes = this.bots.consoleBotNodes(accountId, now);
-        const allBots = botNodes.flatMap(n => n.bots);
         const stats = new Map<string, AccountDirectoryStats>(directory.map(acc => [acc.accountId, {
           phones: phones.filter(p => p.accountId === acc.accountId && p.status !== 'revoked').length,
           hosts: hosts.filter(({ host }) => host.exclusiveOwnerAccountId === acc.accountId).length,
-          bots: allBots.filter(b => b.grants.some(g => g.accountId === acc.accountId && g.status === 'enabled')).length,
+          bots: this.bots.accountBotView(acc.accountId, now).used,
         }]));
         return consoleUsers(context, directory, undefined, stats);
       }
@@ -329,21 +328,14 @@ export class PlatformWeb {
       if (path === CONSOLE_ROUTES.bots || botsMatch) {
         const directory = accounts();
         const botNodes = this.bots.consoleBotNodes(accountId, now);
-        const personalSummaries = directory.map(account => ({
+        const accountSummaries = directory.map(account => ({
           account,
-          view: this.bots.personalAccountView(account.accountId, now),
+          view: this.bots.accountBotView(account.accountId, now),
         }));
-        let selectedBot: { node: (typeof botNodes)[number]; bot: (typeof botNodes)[number]['bots'][number] } | undefined;
-        if (botsMatch?.[2] && botsMatch[3]) {
-          const node = botNodes.find(n => n.nodeId === botsMatch[2]);
-          const bot = node?.bots.find(b => b.botId === botsMatch[3]);
-          requirePlatform(node && bot, 'resource/not-found');
-          selectedBot = { node, bot };
-        }
-        const savedTag = botsMatch?.[1] ?? botsMatch?.[4];
+        const userBots = this.bots.allUserBots(accountId);
+        const savedTag = botsMatch?.[1];
         const savedNotice = savedTag === 'saved-first' ? 'saved-first' : savedTag === 'saved' ? 'saved' : undefined;
-        return consoleBots(context, botNodes, directory, personalSummaries, {
-          selectedBot,
+        return consoleBots(context, botNodes, accountSummaries, userBots, {
           savedNotice,
           errorMessage: relationshipError?.message,
         });
@@ -371,9 +363,16 @@ export class PlatformWeb {
         const resourceOp = operationIdCheck(tagOrId) && !operation ? this.resources.operation(accountId, tagOrId) : undefined;
         requirePlatform(!operationIdCheck(tagOrId) || operation || resourceOp, 'resource/not-found');
         const personalBotMap = new Map(directory.map(account => {
-          const view = this.bots.personalAccountView(account.accountId, now);
-          const s = view.settings;
-          return [account.accountId, s ? { enabled: s.enabled, used: view.used, limit: s.limit, nodeId: s.nodeId, templateId: s.templateId } : null] as const;
+          const view = this.bots.accountBotView(account.accountId, now);
+          const p = view.policy;
+          return [account.accountId, p ? {
+            enabled: p.status === 'enabled',
+            canCreate: p.canCreate,
+            used: view.used,
+            limit: p.limit,
+            nodeId: p.nodeId,
+            modelCount: p.allowedModels.length,
+          } : null] as const;
         }));
         return consoleRelationships(context, directory, hosts.map(view => ({ view, access: this.control.consoleHostAccess(accountId, view, true),
           settled: this.control.consoleHostSettled(view.host) })), phones, this.resources.list(accountId), this.nas.console(accountId, now),
@@ -440,7 +439,6 @@ export class PlatformWeb {
       delete form.returnTo;
     }
     const fields = { csrf: textCheck, workspaceAccount: accountCheck, resourceId: isNasResourceId };
-    const botRoleCheck = (v: unknown): v is 'user' | 'manager' => v === 'user' || v === 'manager';
     const resolveReturn = (fallback: string, tag?: 'saved' | 'saved-first') => {
       if (!returnTo) return fallback;
       if (returnTo.base === CONSOLE_ROUTES.nas) return `${CONSOLE_ROUTES.nas}/saved${returnTo.hash}`;
@@ -492,21 +490,103 @@ export class PlatformWeb {
           });
           return resolveReturn(`${relationshipsPath}/${input.workspaceAccount}/bot-saved#${input.nodeId}`, 'saved');
         }
-        case 'bot.grant.set': {
-          const input = exactWithOptional(form, {
-            csrf: textCheck, workspaceAccount: accountCheck, type: literal('bot.grant.set'),
-            nodeId: isBotNodeId, botId: isBotId, accountId: accountCheck, status: access, operationId: operationIdCheck,
-          }, { role: botRoleCheck });
-          const result = this.bots.setBotGrant(accountId, {
-            operationId: input.operationId, nodeId: input.nodeId, botId: input.botId,
-            accountId: input.accountId, status: input.status, role: input.role,
-          });
-          const tag = result.isFirstGrantForAccount ? 'bot-saved-first' : 'bot-saved';
-          return resolveReturn(`${relationshipsPath}/${input.workspaceAccount}/${tag}#${input.nodeId}_${input.botId}`,
-            result.isFirstGrantForAccount ? 'saved-first' : 'saved');
-        }
         default: throw new PlatformHttpError('request/invalid');
       }
+    });
+  }
+
+  private parseAccountBotPolicyForm(form: Record<string, string>): { input: SetAccountBotPolicyInput; returnTo: { base: string; hash: string } | null } {
+    const fixed: Record<string, string> = Object.create(null) as Record<string, string>;
+    const allowedModels: string[] = [];
+    const seenModels = new Set<string>();
+    for (const [key, value] of Object.entries(form)) {
+      if (/^model\d+(?:x\d+)?$/.test(key)) {
+        const trimmed = value.trim();
+        requirePlatform(trimmed.length > 0 && trimmed.length <= 128);
+        if (!seenModels.has(trimmed)) {
+          seenModels.add(trimmed);
+          allowedModels.push(trimmed);
+        }
+      } else {
+        fixed[key] = value;
+      }
+    }
+    const policyStatus = (v: unknown): v is BotAccountPolicyStatus => v === 'enabled' || v === 'disabled';
+    const fields = exactWithOptional(fixed, {
+      csrf: textCheck,
+      type: literal('policy'),
+      nodeId: isBotNodeId,
+      status: policyStatus,
+      canCreate: review,
+      limit: positiveRevision,
+      expectedRevision: revision,
+      defaultModel: textCheck,
+      maxDailyTokens: positiveRevision,
+      maxDailyTurns: positiveRevision,
+      maxDailySearches: revision,
+      maxDailyBrowserPages: revision,
+      maxBrowserMinutesPerTurn: positiveRevision,
+      maxActiveSchedules: revision,
+      minScheduleIntervalSec: positiveRevision,
+    }, {
+      permSearch: literal('yes'),
+      permBrowser: literal('yes'),
+      permSchedules: literal('yes'),
+      permConnectors: literal('yes'),
+      returnTo: textCheck,
+    });
+    const returnTo = fields.returnTo !== undefined ? parseConsoleReturnTo(fields.returnTo) : null;
+    if (fields.returnTo !== undefined) requirePlatform(returnTo, 'request/invalid');
+    const rawDefault = fields.defaultModel.trim();
+    const defaultModel = rawDefault === '' ? null : rawDefault;
+    return {
+      returnTo,
+      input: {
+        nodeId: fields.nodeId,
+        status: fields.status,
+        canCreate: fields.canCreate === 'yes',
+        limit: Number(fields.limit),
+        permissions: {
+          search: fields.permSearch === 'yes',
+          browser: fields.permBrowser === 'yes',
+          schedules: fields.permSchedules === 'yes',
+          connectors: fields.permConnectors === 'yes',
+        },
+        allowedModels,
+        defaultModel,
+        quotas: {
+          maxDailyTokens: Number(fields.maxDailyTokens),
+          maxDailyTurns: Number(fields.maxDailyTurns),
+          maxDailySearches: Number(fields.maxDailySearches),
+          maxDailyBrowserPages: Number(fields.maxDailyBrowserPages),
+          maxBrowserMinutesPerTurn: Number(fields.maxBrowserMinutesPerTurn),
+          maxActiveSchedules: Number(fields.maxActiveSchedules),
+          minScheduleIntervalSec: Number(fields.minScheduleIntervalSec),
+        },
+        expectedRevision: Number(fields.expectedRevision),
+      },
+    };
+  }
+
+  private parseAccountBotPolicyJson(body: unknown): SetAccountBotPolicyInput {
+    const policyStatus = (v: unknown): v is BotAccountPolicyStatus => v === 'enabled' || v === 'disabled';
+    const boolCheck = (v: unknown): v is boolean => typeof v === 'boolean';
+    const modelsCheck = (v: unknown): v is string[] =>
+      Array.isArray(v) && v.every(item => typeof item === 'string' && item.length > 0 && item.length <= 128);
+    const defaultModelCheck = (v: unknown): v is string | null =>
+      v === null || (typeof v === 'string' && v.length > 0 && v.length <= 128);
+    const permsCheck = (v: unknown): v is BotAccountPermissions => parseBotAccountPermissions(v) !== null;
+    const quotasCheck = (v: unknown): v is BotAccountQuotas => parseBotAccountQuotas(v) !== null;
+    return exact(body, {
+      nodeId: isBotNodeId,
+      status: policyStatus,
+      canCreate: boolCheck,
+      limit: positiveCheck,
+      permissions: permsCheck,
+      allowedModels: modelsCheck,
+      defaultModel: defaultModelCheck,
+      quotas: quotasCheck,
+      expectedRevision: integerCheck,
     });
   }
 
@@ -514,7 +594,6 @@ export class PlatformWeb {
     requirePlatform(body !== null && typeof body === 'object' && !Array.isArray(body));
     const type = (body as { type?: unknown }).type;
     const boolCheck = (v: unknown): v is boolean => typeof v === 'boolean';
-    const botRoleCheck = (v: unknown): v is 'user' | 'manager' => v === 'user' || v === 'manager';
     switch (type) {
       case 'bot.node.approval.set': {
         const input = exact(body, {
@@ -543,21 +622,6 @@ export class PlatformWeb {
         });
         this.bots.setNodeAlias(actorId, input.nodeId, input.alias);
         return { status: 200, body: { updated: true } };
-      }
-      case 'bot.grant.set': {
-        const input = exactWithOptional(body, {
-          type: literal('bot.grant.set'), operationId: operationIdCheck, nodeId: isBotNodeId,
-          botId: isBotId, accountId: accountCheck, status: access,
-        }, { role: botRoleCheck });
-        const result = this.bots.setBotGrant(actorId, input);
-        return {
-          status: 202,
-          body: {
-            operation: result.operation,
-            isFirstGrantForAccount: result.isFirstGrantForAccount,
-            minAppVersion: BOT_MIN_APP_VERSION,
-          },
-        };
       }
       default:
         throw new PlatformHttpError('request/invalid');
@@ -702,6 +766,7 @@ export class PlatformWeb {
     }
     const accountAction = /^\/(?:api\/v1\/)?admin\/users\/(acc_[A-Za-z0-9_-]{22})\/(reinvite|reset|invitations|password-resets)$/.exec(path);
     const personalBotAction = method === 'POST' ? /^\/admin\/users\/(acc_[A-Za-z0-9_-]{22})\/personal-bots$/.exec(path) : null;
+    const botAccountApi = botAccountApiPath.exec(path);
     const operationPath = /^\/(?:api\/v1\/)?(?:admin\/)?operations\/(op_[A-Za-z0-9_-]{22})$/.exec(path);
     const sessionInventoryPath = /^\/api\/v1\/admin\/instances\/(h_[0-9a-f]{32})\/unassigned-sessions$/.exec(path);
     const webhookEdit = webhookEditPage.exec(path);
@@ -716,7 +781,7 @@ export class PlatformWeb {
       || path === CONSOLE_ROUTES.me || path === '/' || path === '/api/v1/me' || path === '/api/v1/me/instances' || path === '/api/v1/me/registrations'
       || path === CONSOLE_ROUTES.logout || path === '/api/v1/auth/logout' || path === CONSOLE_ROUTES.changePassword || path === '/api/v1/me/password'
       || path === CONSOLE_ROUTES.changeProfile || path === PLATFORM_WEB_PROFILE_PATH
-      || path === CONSOLE_ROUTES.createAccount || path === '/api/v1/admin/users' || accountAction || personalBotAction || operationPath || sessionInventoryPath
+      || path === CONSOLE_ROUTES.createAccount || path === '/api/v1/admin/users' || accountAction || personalBotAction || botAccountApi || operationPath || sessionInventoryPath
       || path === CONSOLE_ROUTES.trustAction
       || ['/api/v1/admin/instances', '/api/v1/admin/registrations', '/api/v1/admin/bot-nodes', '/api/v1/admin/bot-operations', '/api/v1/admin/audit', '/admin/control', '/api/v1/admin/control-operations', relationshipControlPath].includes(path);
     if (!known) return false;
@@ -751,6 +816,11 @@ export class PlatformWeb {
       else if (path.endsWith('/instances')) jsonResponse(res, 200, this.control.instances(accountId, adminPath));
       else if (path.endsWith('/registrations')) jsonResponse(res, 200, this.control.registrations(accountId, adminPath));
       else if (path === '/api/v1/admin/bot-nodes') jsonResponse(res, 200, this.store.transaction(now => this.bots.consoleBotNodes(accountId, now)));
+      else if (botAccountApi) {
+        const targetId = botAccountApi[1]!;
+        requirePlatform(this.auth.listAccounts(actor).some(acc => acc.accountId === targetId), 'resource/not-found');
+        jsonResponse(res, 200, this.store.transaction(now => this.bots.accountBotView(targetId, now)));
+      }
       else if (path === '/api/v1/admin/audit') jsonResponse(res, 200, this.store.db.prepare('SELECT id,at,event,actor,subject,detail FROM platform_audit ORDER BY id DESC LIMIT 100').all());
       else if (operationPath) {
         const id = operationPath[1]!;
@@ -772,28 +842,66 @@ export class PlatformWeb {
       return true;
     }
     const input = form ?? await jsonBody(req);
+    if (!html && botAccountApi) {
+      const targetId = botAccountApi[1]!;
+      requirePlatform(accountCheck(targetId));
+      const parsed = this.parseAccountBotPolicyJson(input);
+      const outcome = this.bots.setAccountBotPolicy(accountId, targetId, parsed);
+      jsonResponse(res, 200, {
+        policy: outcome.policy,
+        isFirstEnableForAccount: outcome.isFirstEnableForAccount,
+        minAppVersion: BOT_MIN_APP_VERSION,
+      });
+      return true;
+    }
     if (personalBotAction && form) {
       const targetId = personalBotAction[1];
       requirePlatform(accountCheck(targetId));
       try {
-        if (form.type === 'settings') {
-          const fields = exact(form, { csrf: textCheck, type: literal('settings'), target: textCheck,
-            expectedRevision: revision, limit: positiveRevision, enabled: review });
-          const [nodeId, templateId, invalid] = fields.target.split('/');
-          requirePlatform(isBotNodeId(nodeId) && isBotId(templateId) && invalid === undefined);
-          this.bots.setPersonalBotAccount(accountId, targetId, { nodeId, templateId,
-            limit: Number(fields.limit), enabled: fields.enabled === 'yes', expectedRevision: Number(fields.expectedRevision) });
+        if (form.type === 'policy') {
+          const { input: policyInput, returnTo } = this.parseAccountBotPolicyForm(form);
+          const result = this.bots.setAccountBotPolicy(accountId, targetId, policyInput);
+          const dest = returnTo
+            ? (returnTo.base === CONSOLE_ROUTES.bots
+                ? `${CONSOLE_ROUTES.bots}/${result.isFirstEnableForAccount ? 'saved-first' : 'saved'}${returnTo.hash}`
+                : `${returnTo.base}${returnTo.hash}`)
+            : `${userPath(targetId)}#tab-bots`;
+          this.redirect(res, dest);
+        } else if (form.type === 'disable' || form.type === 'enable') {
+          const fields = exactWithOptional(form, {
+            csrf: textCheck,
+            type: (v: unknown): v is 'disable' | 'enable' => v === 'disable' || v === 'enable',
+            nodeId: isBotNodeId,
+            botId: isBotId,
+            expectedRevision: positiveRevision,
+            operationId: operationIdCheck,
+          }, {
+            returnTo: textCheck,
+          });
+          const returnTo = fields.returnTo !== undefined ? parseConsoleReturnTo(fields.returnTo) : null;
+          if (fields.returnTo !== undefined) requirePlatform(returnTo, 'request/invalid');
+          if (fields.type === 'disable') {
+            this.bots.disablePersonalBot(accountId, targetId, fields.nodeId, fields.botId,
+              Number(fields.expectedRevision), fields.operationId);
+          } else {
+            this.bots.enablePersonalBot(accountId, targetId, fields.nodeId, fields.botId,
+              Number(fields.expectedRevision), fields.operationId);
+          }
+          const dest = returnTo
+            ? (returnTo.base === CONSOLE_ROUTES.bots ? `${CONSOLE_ROUTES.bots}/saved${returnTo.hash}` : `${returnTo.base}${returnTo.hash}`)
+            : `${userPath(targetId)}#tab-bots`;
+          this.redirect(res, dest);
         } else {
-          const fields = exact(form, { csrf: textCheck, type: literal('disable'), nodeId: isBotNodeId,
-            botId: isBotId, expectedRevision: positiveRevision, operationId: operationIdCheck });
-          this.bots.disablePersonalBot(accountId, targetId, fields.nodeId, fields.botId,
-            Number(fields.expectedRevision), fields.operationId);
+          throw new PlatformHttpError('request/invalid');
         }
-        this.redirect(res, `${userPath(targetId)}#personal-bots`);
       } catch (error) {
         if (!(error instanceof PlatformHttpError) || (error.status >= 500 && error.code !== 'bot/personal-unavailable')) throw error;
-        const detail = error.code === 'bot/personal-unavailable' ? '节点或模板暂不可用。' : '请核对账号、节点、模板和当前状态后重试。';
-        htmlResponse(res, error.status, page('个人 Bot 设置未保存', `<p role="alert">${detail}</p><p>${link(`${userPath(targetId)}#personal-bots`, '返回个人 Bot')}</p>`, context, CONSOLE_ROUTES.users));
+        const detail = error.code === 'bot/personal-unavailable'
+          ? '所选 Bot 节点尚未启用、尚未上报模型目录或暂不可用。'
+          : error.code === 'revision/conflict'
+            ? '策略或 Bot 状态已更新，请刷新页面后重试（已有 Bot 的账号不可直接切换节点）。'
+            : '请核对节点、权限、所选模型、默认模型与配额范围后重试。';
+        htmlResponse(res, error.status, page('账号 Bot 设置未保存', `<p role="alert">${detail}</p><p>${link(`${userPath(targetId)}#tab-bots`, '返回账号 Bot 权限')}</p>`, context, CONSOLE_ROUTES.users));
       }
       return true;
     }

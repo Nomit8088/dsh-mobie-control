@@ -23,6 +23,7 @@ import {
   BOT_CAP_TURN_STATUS,
   BOT_DEFAULT_LIMITS,
   BOT_NODE_PROOF_HEADER,
+  DEFAULT_BOT_ACCOUNT_QUOTAS,
   PLATFORM_BOT_NODE_CHALLENGES_PATH,
   PLATFORM_BOT_NODE_CONNECTIONS_PATH,
   PLATFORM_BOT_NODE_PUSH_EVENTS_PATH,
@@ -42,8 +43,8 @@ import {
   isPublicUnicastIp,
   nodeSha256Hex,
   nodeVerifyEd25519,
-  projectBotDescriptor,
-  resolveBotQuotas,
+  projectUserBotDescriptor,
+  resolveEffectiveQuotas,
   signBotEnvelope,
 } from "../lib/index.js";
 import { botKid, botTrustState } from "./trust-helper.mjs";
@@ -187,7 +188,7 @@ function createSlowOrScriptedModel(handler) {
 }
 
 function createE2eHarness(modelHandler, {
-  personal = false, ownerAccountId, defaultQuotas, botPatch, providers, realModels = false, platformSync, google, defaultSearch, searchByBot,
+  personal = false, ownerAccountId, defaultQuotas, accountPermissions, botPatch, providers, realModels = false, platformSync, google, defaultSearch, searchByBot,
 } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "cetus-m1-e2e-"));
   const baseNow = Date.now();
@@ -200,8 +201,7 @@ function createE2eHarness(modelHandler, {
   const platformId = "plat_cetus_e2e";
   const platformOrigin = "https://platform.example.com";
   const nodeId = "bn_0123456789abcdef0123456789abcdef";
-  const templateId = "bot_assistant";
-  const botId = personal ? "bot_personal_fixture" : templateId;
+  const botId = personal ? "bot_personal_fixture" : "bot_assistant";
   const accountId = `acc_${b64urlEncode(randomBytes(16))}`;
   const registrationId = `reg_${b64urlEncode(randomBytes(16))}`;
   const deviceId = "d_0123456789abcdef0123456789abcdef";
@@ -209,6 +209,22 @@ function createE2eHarness(modelHandler, {
   const leaseId = `lease_${b64urlEncode(randomBytes(16))}`;
 
   const keyset = botTrustState(platformId, gatewayKey.publicKeyB64Url, baseNow);
+
+  const allowedModelIds = botPatch?.allowedModels ?? ["mock/model-a", "mock/model-b"];
+  const defaultModelId = botPatch?.defaultModel ?? allowedModelIds[0] ?? null;
+  const configModels = allowedModelIds.map(id => ({
+    id,
+    inputModalities: botPatch?.modelInputModalities?.[id] ?? ["text"],
+    ...(botPatch?.modelReasoningEfforts?.[id] ? { reasoningEfforts: botPatch.modelReasoningEfforts[id] } : {}),
+  }));
+  const defaultPerms = {
+    search: true,
+    browser: false,
+    schedules: true,
+    connectors: true,
+    ...(accountPermissions ?? {}),
+  };
+  const effectiveQuotas = { ...DEFAULT_BOT_ACCOUNT_QUOTAS, ...(defaultQuotas ?? {}) };
 
   const authEpoch = { account: 1, node: 1, registration: 1, botGrant: 1 };
   const bindingId = computeBotBindingId(
@@ -275,8 +291,9 @@ function createE2eHarness(modelHandler, {
   );
 
   let policyRev = 1;
-  const makePolicy = (patch = {}) =>
-    signBotEnvelope(
+  const makePolicy = (patch = {}) => {
+    const rev = policyRev++;
+    return signBotEnvelope(
       {
         schemaVersion: 1,
         purpose: "bot-policy",
@@ -286,7 +303,7 @@ function createE2eHarness(modelHandler, {
         payload: {
           schemaVersion: 1,
           nodeId,
-          policyRevision: policyRev++,
+          policyRevision: rev,
           nodeEpoch: 1,
           nodeStatus: "enabled",
           nodeApproval: "approved",
@@ -297,8 +314,19 @@ function createE2eHarness(modelHandler, {
               botId,
               status: "enabled",
               definitionRevision: 1,
-              allowedModels: ["mock/model-a", "mock/model-b"],
-              capabilityPacks: ["core", "search"],
+              allowedModels: allowedModelIds,
+              capabilityPacks: ["core", ...(defaultPerms.search ? ["search"] : []), ...(defaultPerms.browser ? ["browser"] : [])],
+            },
+          ],
+          accountPolicies: [
+            {
+              accountId,
+              status: "enabled",
+              permissions: defaultPerms,
+              allowedModels: allowedModelIds,
+              defaultModel: defaultModelId,
+              quotas: effectiveQuotas,
+              policyRevision: rev,
             },
           ],
           grants: [
@@ -331,6 +359,7 @@ function createE2eHarness(modelHandler, {
       },
       gatewayKey.privateKey,
     );
+  };
 
   const model = createSlowOrScriptedModel(modelHandler);
   const getTime = () => ({
@@ -347,22 +376,9 @@ function createE2eHarness(modelHandler, {
       dataDir: dir,
       listenHost: "127.0.0.1",
       listenPort: 0,
-      defaultQuotas,
-      ...(personal ? { personalBotTemplateId: templateId } : {}),
+      systemPrompt: "Helpful assistant",
       ...(providers === undefined ? {} : { providers }),
-      bots: [
-        {
-          botId: templateId,
-          displayName: "E2E Assistant",
-          description: "End-to-end test bot",
-          definitionRevision: 1,
-          systemPrompt: "Helpful assistant",
-          defaultModel: "mock/model-a",
-          allowedModels: ["mock/model-a", "mock/model-b"],
-          capabilityPacks: ["core", "search"],
-          ...botPatch,
-        },
-      ],
+      models: configModels,
     },
     nodeKeyPair: nodeKey,
     getTime,
@@ -375,15 +391,16 @@ function createE2eHarness(modelHandler, {
     schedulerTickIntervalMs: 500,
   });
 
-  if (personal) {
+  {
     const command = {
-      schemaVersion: 1, platformId, nodeId, templateId, botId, ownerAccountId: ownerAccountId ?? accountId,
+      schemaVersion: 1, platformId, nodeId, botId, ownerAccountId: ownerAccountId ?? accountId,
       operationId: `op_${b64urlEncode(randomBytes(16))}`, revision: 1,
       issuedAt: baseNow, expiresAt: baseNow + 60_000,
-      change: { type: "upsert", displayName: "Private fixture", avatar: "whale:blue" },
+      change: { type: "upsert", displayName: personal ? "Private fixture" : "E2E Assistant", avatar: personal ? "whale:blue" : null },
     };
-    const definition = runtime.ledger.beginPersonalOperation(command, "fixture", templateId, true);
-    const descriptor = projectBotDescriptor(runtime.engine.loadPersonalBot(definition));
+    const definition = runtime.ledger.beginPersonalOperation(command, "fixture");
+    runtime.engine.loadPersonalBot(definition);
+    const descriptor = projectUserBotDescriptor(definition, allowedModelIds, ["core", "search"]);
     runtime.ledger.finishPersonalOperation({
       operationId: command.operationId, botId, revision: 1, status: "applied", descriptor, error: null,
     });
@@ -446,8 +463,10 @@ test("MCP clients are disconnected once on completion, failed discovery, and shu
   await fx.runtime.start();
   const scope = {
     nodeId: fx.runtime.config.nodeId, botId: fx.botId, accountId: fx.accountId,
-    threadId: botMainThreadId(fx.botId, fx.accountId), botGrantEpoch: 1, allowedModels: ["mock/model-a"],
-    capabilityPacks: ["core", "search"], quotas: resolveBotQuotas(fx.runtime.config, fx.runtime.config.bots[0]),
+    threadId: botMainThreadId(fx.botId, fx.accountId), botGrantEpoch: 1, personalDefinitionRevision: 1,
+    allowedModels: ["mock/model-a"], defaultModel: "mock/model-a",
+    permissions: { search: true, browser: false, schedules: true, connectors: false },
+    capabilityPacks: ["core", "search"], quotas: resolveEffectiveQuotas(fx.runtime.config),
   };
   async function turn(id) {
     let terminal;
@@ -805,7 +824,7 @@ test("a personal Bot searches, reads the linked source and reports its shared we
   }, {
     personal: true,
     defaultQuotas: { maxDailySearches: 2 },
-    searchByBot: { bot_assistant: {
+    defaultSearch: {
       backend: async ({ query }) => {
         webCalls.push(query);
         return [{ title: "Quartz official notice", url: source, snippet: "Notice for Project Quartz" }];
@@ -814,7 +833,7 @@ test("a personal Bot searches, reads the linked source and reports its shared we
         webCalls.push(url);
         return { title: "Quartz official notice", url, text: excerpt, truncated: false };
       },
-    } },
+    },
   });
   t.after(() => fx.cleanup());
   const { url } = await fx.runtime.start();
@@ -920,9 +939,17 @@ test("GitHub connection search uses the interactive lease, signed node request a
         return;
       }
       if (mode === "narrow") {
-        fx.runtime.admission.applySignedPolicy(fx.makePolicy({ bots: [{
-          botId: fx.botId, status: "enabled", definitionRevision: 1, allowedModels: ["mock/model-a"], capabilityPacks: ["core"],
-        }] }));
+        fx.runtime.admission.applySignedPolicy(fx.makePolicy({
+          accountPolicies: [{
+            accountId: fx.accountId,
+            status: "enabled",
+            permissions: { search: true, browser: false, schedules: true, connectors: false },
+            allowedModels: ["mock/model-a", "mock/model-b"],
+            defaultModel: "mock/model-a",
+            quotas: { ...DEFAULT_BOT_ACCOUNT_QUOTAS },
+            policyRevision: 99,
+          }],
+        }));
       }
       send(200, { items: [result] });
     } catch (error) {
@@ -990,8 +1017,10 @@ test("GitHub connection search uses the interactive lease, signed node request a
   mode = "noninteractive";
   const scope = {
     nodeId: fx.runtime.config.nodeId, botId: fx.botId, accountId: fx.accountId,
-    threadId: accepted.context.threadId, botGrantEpoch: 1, allowedModels: ["mock/model-a"],
-    capabilityPacks: ["core", "search"], quotas: resolveBotQuotas(fx.runtime.config, fx.runtime.config.bots[0]),
+    threadId: accepted.context.threadId, botGrantEpoch: 1, personalDefinitionRevision: 1,
+    allowedModels: ["mock/model-a"], defaultModel: "mock/model-a",
+    permissions: { search: true, browser: false, schedules: true, connectors: true },
+    capabilityPacks: ["core", "search"], quotas: resolveEffectiveQuotas(fx.runtime.config),
   };
   let terminalStatus;
   for await (const event of fx.runtime.engine.sendTurnStream({
@@ -1114,7 +1143,7 @@ test("Google OAuth on the Bot node grants read tools explicitly and revocation f
   assert.equal((await legacy.rpc("bot/google/connection", { action: "view" })).error.code, "capability/unavailable");
 });
 
-test("personal Bot negotiates owner settings, disables schedule/browser, and applies metered instructions", async t => {
+test("personal Bot negotiates owner settings, enforces account permissions, and applies metered instructions", async t => {
   let providerCall;
   const fx = createE2eHarness(async (controller, options) => {
     providerCall = options;
@@ -1123,7 +1152,11 @@ test("personal Bot negotiates owner settings, disables schedule/browser, and app
     controller.enqueue({ type: "text-delta", id: "t1", delta: "ok" });
     controller.enqueue({ type: "text-end", id: "t1" });
     controller.enqueue({ type: "finish", finishReason: "stop", usage: { inputTokens: 10, outputTokens: 2, totalTokens: 12 } });
-  }, { personal: true, defaultQuotas: { maxDailyTokens: 2_000 } });
+  }, {
+    personal: true,
+    defaultQuotas: { maxDailyTokens: 2_000 },
+    accountPermissions: { search: true, browser: false, schedules: false, connectors: false },
+  });
   t.after(() => fx.cleanup());
   const listening = await fx.runtime.start();
   const caps = [BOT_CAP_CORE, BOT_CAP_PERSONAL_SETTINGS, BOT_CAP_SCHEDULES, BOT_CAP_BROWSER];
@@ -1148,10 +1181,18 @@ test("personal Bot negotiates owner settings, disables schedule/browser, and app
   assert.deepEqual(noSettings.context.negotiatedCaps, [BOT_CAP_CORE]);
   assert.equal((await withoutOffer.rpc("bot/personal/settings/get")).error.code, "permission/denied");
 
-  // The template's default is absent from the live policy, but an allowed alternative exists.
-  fx.runtime.admission.applySignedPolicy(fx.makePolicy({ bots: [{
-    botId: fx.botId, status: "enabled", definitionRevision: 1, allowedModels: ["mock/model-b"], capabilityPacks: ["core"],
-  }] }));
+  // Account policy narrows allowedModels to mock/model-b.
+  fx.runtime.admission.applySignedPolicy(fx.makePolicy({
+    accountPolicies: [{
+      accountId: fx.accountId,
+      status: "enabled",
+      permissions: { search: false, browser: false, schedules: false, connectors: false },
+      allowedModels: ["mock/model-b"],
+      defaultModel: "mock/model-b",
+      quotas: { ...DEFAULT_BOT_ACCOUNT_QUOTAS, maxDailyTokens: 2_000 },
+      policyRevision: 10,
+    }],
+  }));
   const narrowed = createWsTestClient(listening.url);
   t.after(() => narrowed.close());
   await narrowed.waitOpen();
@@ -1164,14 +1205,43 @@ test("personal Bot negotiates owner settings, disables schedule/browser, and app
   assert.ok(providerCall.maxOutputTokens > 0 && providerCall.maxOutputTokens < 2_000, JSON.stringify(providerCall));
   assert.equal(fx.runtime.ledger.getPersonalDailyUsage(fx.accountId).tokensUsed, 12);
 
-  // A policy with no allowed intersection also fences already accepted sockets.
-  fx.runtime.admission.applySignedPolicy(fx.makePolicy({ bots: [{
-    botId: fx.botId, status: "enabled", definitionRevision: 1, allowedModels: ["mock/unavailable"], capabilityPacks: ["core"],
-  }] }));
+  // Account policy with no available model intersection rejects turns with turn/model-not-allowed,
+  // while disabling the account rejects the handshake with permission/denied.
+  fx.runtime.admission.applySignedPolicy(fx.makePolicy({
+    accountPolicies: [{
+      accountId: fx.accountId,
+      status: "enabled",
+      permissions: { search: false, browser: false, schedules: false, connectors: false },
+      allowedModels: ["mock/unavailable"],
+      defaultModel: null,
+      quotas: { ...DEFAULT_BOT_ACCOUNT_QUOTAS, maxDailyTokens: 2_000 },
+      policyRevision: 11,
+    }],
+  }));
   const noIntersection = createWsTestClient(listening.url);
   t.after(() => noIntersection.close());
   await noIntersection.waitOpen();
-  assert.equal((await noIntersection.handshake(fx.makeAppClient(), caps)).code, "permission/denied");
+  const emptyModelAcc = await noIntersection.handshake(fx.makeAppClient(), caps);
+  assert.equal(emptyModelAcc.t, "bot/accepted");
+  assert.deepEqual(emptyModelAcc.context.modelCatalog, []);
+  const noModelTurn = await noIntersection.rpc("bot/turn/send", { requestId: "req_no_model", text: "Hello?" });
+  assert.equal(noModelTurn.error.code, "turn/model-not-allowed");
+
+  fx.runtime.admission.applySignedPolicy(fx.makePolicy({
+    accountPolicies: [{
+      accountId: fx.accountId,
+      status: "disabled",
+      permissions: { search: false, browser: false, schedules: false, connectors: false },
+      allowedModels: [],
+      defaultModel: null,
+      quotas: { ...DEFAULT_BOT_ACCOUNT_QUOTAS, maxDailyTokens: 2_000 },
+      policyRevision: 12,
+    }],
+  }));
+  const disabledWs = createWsTestClient(listening.url);
+  t.after(() => disabledWs.close());
+  await disabledWs.waitOpen();
+  assert.equal((await disabledWs.handshake(fx.makeAppClient(), caps)).code, "permission/denied");
 });
 
 test("personal Bot rejects a nonowner even with a valid enabled policy grant", async t => {
@@ -1756,9 +1826,8 @@ describe("M2 /bot/v1 WebSocket E2E: isolated browser deliverables, approval tria
       const platformId = "plat_cetus_m2_e2e";
       const platformOrigin = "https://platform.example.com";
       const nodeId = "bn_11112222333344445555666677778888";
-      const botId = "bot_browser";
 
-      const makeUserIdentity = () => {
+      const makeUserIdentity = botId => {
         const deviceKey = generateBotEd25519KeyPair();
         const accountId = `acc_${b64urlEncode(randomBytes(16))}`;
         const registrationId = `reg_${b64urlEncode(randomBytes(16))}`;
@@ -1826,17 +1895,18 @@ describe("M2 /bot/v1 WebSocket E2E: isolated browser deliverables, approval tria
           },
           gatewayKey.privateKey,
         );
-        return { deviceKey, accountId, registrationId, deviceId, loginSessionId, leaseId, authEpoch, binding, signedLease };
+        return { botId, deviceKey, accountId, registrationId, deviceId, loginSessionId, leaseId, authEpoch, binding, signedLease };
       };
 
-      const alice = makeUserIdentity();
-      const bob = makeUserIdentity();
+      const alice = makeUserIdentity("bot_browser_alice");
+      const bob = makeUserIdentity("bot_browser_bob");
 
       const keyset = botTrustState(platformId, gatewayKey.publicKeyB64Url, baseNow);
 
       let policyRev = 1;
-      const makePolicy = (aliceGrant = { status: "enabled", grantEpoch: 1 }) =>
-        signBotEnvelope(
+      const makePolicy = (aliceGrant = { status: "enabled", grantEpoch: 1 }) => {
+        const rev = policyRev++;
+        return signBotEnvelope(
           {
             schemaVersion: 1,
             purpose: "bot-policy",
@@ -1846,7 +1916,7 @@ describe("M2 /bot/v1 WebSocket E2E: isolated browser deliverables, approval tria
             payload: {
               schemaVersion: 1,
               nodeId,
-              policyRevision: policyRev++,
+              policyRevision: rev,
               nodeEpoch: 1,
               nodeStatus: "enabled",
               nodeApproval: "approved",
@@ -1854,23 +1924,50 @@ describe("M2 /bot/v1 WebSocket E2E: isolated browser deliverables, approval tria
               expiresAt: baseNow + 3_600_000,
               bots: [
                 {
-                  botId,
+                  botId: alice.botId,
+                  status: "enabled",
+                  definitionRevision: 1,
+                  allowedModels: ["mock/m2-browser"],
+                  capabilityPacks: ["core", "browser"],
+                },
+                {
+                  botId: bob.botId,
                   status: "enabled",
                   definitionRevision: 1,
                   allowedModels: ["mock/m2-browser"],
                   capabilityPacks: ["core", "browser"],
                 },
               ],
+              accountPolicies: [
+                {
+                  accountId: alice.accountId,
+                  status: "enabled",
+                  permissions: { search: false, browser: true, schedules: true, connectors: false },
+                  allowedModels: ["mock/m2-browser"],
+                  defaultModel: "mock/m2-browser",
+                  quotas: { ...DEFAULT_BOT_ACCOUNT_QUOTAS },
+                  policyRevision: rev,
+                },
+                {
+                  accountId: bob.accountId,
+                  status: "enabled",
+                  permissions: { search: false, browser: true, schedules: true, connectors: false },
+                  allowedModels: ["mock/m2-browser"],
+                  defaultModel: "mock/m2-browser",
+                  quotas: { ...DEFAULT_BOT_ACCOUNT_QUOTAS },
+                  policyRevision: rev,
+                },
+              ],
               grants: [
                 {
-                  botId,
+                  botId: alice.botId,
                   accountId: alice.accountId,
                   role: "user",
                   status: aliceGrant.status,
                   grantEpoch: aliceGrant.grantEpoch,
                 },
                 {
-                  botId,
+                  botId: bob.botId,
                   accountId: bob.accountId,
                   role: "user",
                   status: "enabled",
@@ -1880,7 +1977,7 @@ describe("M2 /bot/v1 WebSocket E2E: isolated browser deliverables, approval tria
               subjectEpochs: [
                 {
                   nodeId,
-                  botId,
+                  botId: alice.botId,
                   accountId: alice.accountId,
                   registrationId: alice.registrationId,
                   deviceId: alice.deviceId,
@@ -1893,7 +1990,7 @@ describe("M2 /bot/v1 WebSocket E2E: isolated browser deliverables, approval tria
                 },
                 {
                   nodeId,
-                  botId,
+                  botId: bob.botId,
                   accountId: bob.accountId,
                   registrationId: bob.registrationId,
                   deviceId: bob.deviceId,
@@ -1910,6 +2007,7 @@ describe("M2 /bot/v1 WebSocket E2E: isolated browser deliverables, approval tria
           },
           gatewayKey.privateKey,
         );
+      };
 
       let releaseAliceRevokeTurn = null;
       let toolCallSeq = 0;
@@ -2096,24 +2194,14 @@ describe("M2 /bot/v1 WebSocket E2E: isolated browser deliverables, approval tria
           dataDir: dir,
           listenHost: "127.0.0.1",
           listenPort: 0,
+          systemPrompt: "Browse public pages safely.",
           browser: {
             enabled: true,
             maxConcurrentContexts: 2,
             idleTimeoutMs: 60_000,
             navigationTimeoutMs: 15_000,
           },
-          bots: [
-            {
-              botId,
-              displayName: "M2 Browser Bot",
-              description: "Isolated read-only browser bot",
-              definitionRevision: 1,
-              systemPrompt: "Browse public pages safely.",
-              defaultModel: "mock/m2-browser",
-              allowedModels: ["mock/m2-browser"],
-              capabilityPacks: ["core", "browser"],
-            },
-          ],
+          models: [{ id: "mock/m2-browser" }],
         },
         nodeKeyPair: nodeKey,
         getTime,
@@ -2134,6 +2222,20 @@ describe("M2 /bot/v1 WebSocket E2E: isolated browser deliverables, approval tria
         schedulerTickIntervalMs: 500,
       });
 
+      for (const user of [alice, bob]) {
+        const cmd = {
+          schemaVersion: 1, platformId, nodeId, botId: user.botId, ownerAccountId: user.accountId,
+          operationId: `op_${user.botId}`, revision: 1,
+          issuedAt: baseNow, expiresAt: baseNow + 60_000,
+          change: { type: "upsert", displayName: `Browser ${user.botId}`, avatar: null },
+        };
+        const def = runtime.ledger.beginPersonalOperation(cmd, cmd.operationId);
+        runtime.engine.loadPersonalBot(def);
+        runtime.ledger.finishPersonalOperation({
+          operationId: cmd.operationId, botId: user.botId, revision: 1, status: "applied",
+          descriptor: projectUserBotDescriptor(def, ["mock/m2-browser"], ["core", "browser"]), error: null,
+        });
+      }
       runtime.ledger.advanceTrustedClock(baseNow, baseNow);
       runtime.ledger.saveTrustState(keyset, baseNow);
       runtime.admission.applySignedPolicy(makePolicy());
@@ -2248,7 +2350,7 @@ describe("M2 /bot/v1 WebSocket E2E: isolated browser deliverables, approval tria
         );
         assert.equal(dlTerm1.status, "completed");
         assert.equal(dlTerm1.deliverables, undefined);
-        const aliceDownloadsDir = join(dir, "bots", botId, "users", alice.accountId, "downloads");
+        const aliceDownloadsDir = join(dir, "bots", alice.botId, "users", alice.accountId, "downloads");
         assert.equal(readdirSync(aliceDownloadsDir).length, 0, "declined download must not write to downloads/");
 
         // 2b. Approve download (with tampered argsDigest & replay rejection)
@@ -2333,7 +2435,7 @@ describe("M2 /bot/v1 WebSocket E2E: isolated browser deliverables, approval tria
             if (ev.t === "bot/turn/terminal") break;
           }
           assert.equal(
-            runtime.ledger.listPendingConfirmations(botId, alice.accountId, currentNow).length,
+            runtime.ledger.listPendingConfirmations(alice.botId, alice.accountId, currentNow).length,
             0,
           );
         }
@@ -2360,9 +2462,9 @@ describe("M2 /bot/v1 WebSocket E2E: isolated browser deliverables, approval tria
         );
         assert.equal(bobTerm1.status, "completed");
 
-        assert.equal(runtime.browser.hasActiveContext(botId, alice.accountId), true);
-        assert.equal(runtime.browser.hasActiveContext(botId, bob.accountId), true);
-        assert.equal(runtime.browser.proxy.hasContextCredentials(`${botId}:${alice.accountId}`), true);
+        assert.equal(runtime.browser.hasActiveContext(alice.botId, alice.accountId), true);
+        assert.equal(runtime.browser.hasActiveContext(bob.botId, bob.accountId), true);
+        assert.equal(runtime.browser.proxy.hasContextCredentials(`${alice.botId}:${alice.accountId}`), true);
 
         // Start in-flight turn for Alice
         const aliceRevTurn = await aliceWs.rpc("bot/turn/send", {
@@ -2384,13 +2486,13 @@ describe("M2 /bot/v1 WebSocket E2E: isolated browser deliverables, approval tria
         await aliceWs.waitClose();
 
         // Alice's browser context closed, proxy credentials revoked, and schedules paused!
-        assert.equal(runtime.browser.hasActiveContext(botId, alice.accountId), false);
-        assert.equal(runtime.browser.proxy.hasContextCredentials(`${botId}:${alice.accountId}`), false);
+        assert.equal(runtime.browser.hasActiveContext(alice.botId, alice.accountId), false);
+        assert.equal(runtime.browser.proxy.hasContextCredentials(`${alice.botId}:${alice.accountId}`), false);
         assert.equal(runtime.ledger.getScheduleOwner(aliceSchedId)?.status, "paused");
 
         // Bob's browser context, proxy credentials, and live WS session remain 100% UNAFFECTED!
-        assert.equal(runtime.browser.hasActiveContext(botId, bob.accountId), true);
-        assert.equal(runtime.browser.proxy.hasContextCredentials(`${botId}:${bob.accountId}`), true);
+        assert.equal(runtime.browser.hasActiveContext(bob.botId, bob.accountId), true);
+        assert.equal(runtime.browser.proxy.hasContextCredentials(`${bob.botId}:${bob.accountId}`), true);
         const bobOpen2 = await bobWs.rpc("bot/turn/send", {
           requestId: "m2_req_bob_2",
           text: "CASE_BOB_OPEN_ARTICLE",
@@ -2403,12 +2505,12 @@ describe("M2 /bot/v1 WebSocket E2E: isolated browser deliverables, approval tria
         assert.equal(bobTerm2.status, "completed");
 
         // Purge Alice's data -> browser-profile/, downloads/, and user sandbox completely deleted; Bob untouched!
-        const aliceUserDir = join(dir, "bots", botId, "users", alice.accountId);
-        const bobUserDir = join(dir, "bots", botId, "users", bob.accountId);
+        const aliceUserDir = join(dir, "bots", alice.botId, "users", alice.accountId);
+        const bobUserDir = join(dir, "bots", bob.botId, "users", bob.accountId);
         assert.equal(existsSync(join(aliceUserDir, "browser-profile")), true);
         assert.equal(existsSync(aliceDownloadsDir), true);
 
-        await runtime.engine.purgeUserData(botId, alice.accountId);
+        await runtime.engine.purgeUserData(alice.botId, alice.accountId);
         assert.equal(existsSync(aliceUserDir), false, "Alice sandbox + browser-profile + downloads must be purged");
         assert.equal(existsSync(join(bobUserDir, "browser-profile")), true, "Bob profile must stay intact");
         assert.ok(

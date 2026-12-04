@@ -78,7 +78,9 @@ export class PlatformConnections {
         return row;
     }
     visibleBots(accountId, now) {
-        return this.bots.appBots(accountId, now).bots.filter(item => item.bot.capabilityPacks.includes('search'));
+        if (!this.bots.accountHasConnectorPermission(accountId))
+            return [];
+        return this.bots.appBots(accountId, now).bots;
     }
     view(row, now, bots = this.visibleBots(row.account_id, now)) {
         const epochs = new Map(bots.map(item => [botKey({ nodeId: item.nodeId, botId: item.bot.botId }), item.grantEpoch]));

@@ -1,5 +1,7 @@
-// Schema v13: standalone Bot control plane plus personal Bot ownership (Bot keyset trust moved to trust_* in v15),
-// and Bot push/webhook tables. Zero foreign keys reference platform_control_hosts.
+// Schema v16: standalone Bot control plane with account-level Bot policies,
+// node model/capability catalog reports, UTC daily usage display, and
+// 100% user-created Bots (zero official/template Bots).
+// Zero foreign keys reference platform_control_hosts.
 export const BOT_TABLES = [
     'platform_bot_signed_delivery',
     'platform_bot_challenges',
@@ -17,36 +19,63 @@ export const BOT_TABLES = [
     'platform_bot_push_deliveries',
     'platform_bot_webhook_deliveries',
 ];
-export const PERSONAL_BOT_TABLES = [
-    'platform_bot_personal_accounts',
-    'platform_bot_personal_nodes',
+export const BOT_MANAGEMENT_TABLES = [
+    'platform_bot_node_catalogs',
+    'platform_bot_account_policies',
+    'platform_bot_account_usage',
     'platform_bot_personal_items',
     'platform_bot_personal_operations',
 ];
-export const PERSONAL_BOT_SCHEMA = `
+/** Kept as alias for historical v13 migration check compatibility. */
+export const PERSONAL_BOT_TABLES = [
+    'platform_bot_personal_items',
+    'platform_bot_personal_operations',
+];
+export const CHALLENGE_REGISTRATION_COLUMN_MIGRATION = `
   ALTER TABLE platform_challenges ADD COLUMN registration_id TEXT;
+`;
+export const BOT_MANAGEMENT_SCHEMA = `
+  CREATE TABLE platform_bot_node_catalogs (
+    node_id TEXT PRIMARY KEY REFERENCES platform_bot_nodes(node_id),
+    capabilities_json TEXT NOT NULL,
+    models_json TEXT NOT NULL,
+    report_revision INTEGER NOT NULL CHECK (report_revision > 0),
+    reported_at INTEGER NOT NULL
+  ) STRICT;
 
-  CREATE TABLE platform_bot_personal_accounts (
+  CREATE TABLE platform_bot_account_policies (
     account_id TEXT PRIMARY KEY REFERENCES platform_users(account_id),
     node_id TEXT NOT NULL REFERENCES platform_bot_nodes(node_id),
-    template_id TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('enabled', 'disabled')),
+    can_create INTEGER NOT NULL CHECK (can_create IN (0, 1)),
     bot_limit INTEGER NOT NULL CHECK (bot_limit > 0),
-    enabled INTEGER NOT NULL CHECK (enabled IN (0,1)),
-    revision INTEGER NOT NULL CHECK (revision > 0)
+    permissions_json TEXT NOT NULL,
+    allowed_models_json TEXT NOT NULL,
+    default_model TEXT,
+    quotas_json TEXT NOT NULL,
+    revision INTEGER NOT NULL CHECK (revision > 0),
+    updated_at INTEGER NOT NULL
   ) STRICT;
+  CREATE INDEX platform_bot_account_policies_node ON platform_bot_account_policies(node_id);
 
-  CREATE TABLE platform_bot_personal_nodes (
-    node_id TEXT PRIMARY KEY REFERENCES platform_bot_nodes(node_id),
-    template_id TEXT NOT NULL,
-    node_epoch INTEGER NOT NULL CHECK (node_epoch > 0),
-    seen_at INTEGER NOT NULL
+  CREATE TABLE platform_bot_account_usage (
+    node_id TEXT NOT NULL REFERENCES platform_bot_nodes(node_id),
+    day_key TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    turns_count INTEGER NOT NULL CHECK (turns_count >= 0),
+    tokens_used INTEGER NOT NULL CHECK (tokens_used >= 0),
+    search_calls INTEGER NOT NULL CHECK (search_calls >= 0),
+    browser_pages INTEGER NOT NULL CHECK (browser_pages >= 0),
+    active_schedules INTEGER NOT NULL CHECK (active_schedules >= 0),
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (node_id, day_key, account_id)
   ) STRICT;
+  CREATE INDEX platform_bot_account_usage_day ON platform_bot_account_usage(day_key, account_id);
 
   CREATE TABLE platform_bot_personal_items (
     node_id TEXT NOT NULL REFERENCES platform_bot_nodes(node_id),
     bot_id TEXT NOT NULL,
     owner_account_id TEXT NOT NULL REFERENCES platform_users(account_id),
-    template_id TEXT NOT NULL,
     display_name TEXT NOT NULL,
     avatar TEXT NOT NULL,
     current_operation_id TEXT NOT NULL,
@@ -65,7 +94,7 @@ export const PERSONAL_BOT_SCHEMA = `
     bot_id TEXT NOT NULL,
     actor_id TEXT NOT NULL REFERENCES platform_users(account_id),
     revision INTEGER NOT NULL CHECK (revision > 0),
-    type TEXT NOT NULL CHECK (type IN ('create','update','delete','disable')),
+    type TEXT NOT NULL CHECK (type IN ('create','update','delete','disable','enable')),
     status TEXT NOT NULL CHECK (status IN ('queued','awaiting_policy','applied','failed')),
     payload_hash TEXT NOT NULL,
     ack_hash TEXT,
@@ -74,6 +103,24 @@ export const PERSONAL_BOT_SCHEMA = `
   ) STRICT;
   CREATE INDEX platform_bot_personal_operations_pending ON platform_bot_personal_operations(node_id, status, created_at);
 `;
+export const BOT_V16_MIGRATION = `
+  DROP TABLE IF EXISTS platform_bot_personal_operations;
+  DROP TABLE IF EXISTS platform_bot_personal_items;
+  DROP TABLE IF EXISTS platform_bot_personal_accounts;
+  DROP TABLE IF EXISTS platform_bot_personal_nodes;
+  DROP TABLE IF EXISTS platform_bot_node_catalogs;
+  DROP TABLE IF EXISTS platform_bot_account_policies;
+  DROP TABLE IF EXISTS platform_bot_account_usage;
+  DELETE FROM platform_bot_push_subscriptions;
+  DELETE FROM platform_bot_push_preferences;
+  DELETE FROM platform_bot_grants;
+  DELETE FROM platform_bot_registrations;
+  DELETE FROM platform_bot_node_policies;
+  DELETE FROM platform_bot_node_outbox;
+  DELETE FROM platform_bot_signed_delivery;
+  UPDATE platform_bot_nodes SET desired_revision=0, applied_revision=0, policy_issued_at=NULL, policy_expires_at=NULL, delivered_cursor=0, consumed_cursor=0, next_cursor=0;
+` + BOT_MANAGEMENT_SCHEMA;
+export const PERSONAL_BOT_SCHEMA = CHALLENGE_REGISTRATION_COLUMN_MIGRATION + BOT_MANAGEMENT_SCHEMA;
 export const BOT_SCHEMA = `
   CREATE TABLE platform_bot_signed_delivery (
     purpose TEXT NOT NULL,
@@ -294,5 +341,4 @@ export const BOT_SCHEMA = `
   ) STRICT;
   CREATE INDEX platform_bot_webhook_due ON platform_bot_webhook_deliveries(state, next_at);
   CREATE INDEX platform_bot_webhook_claims ON platform_bot_webhook_deliveries(state, claim_until);
-  CREATE INDEX platform_bot_webhook_by_hook ON platform_bot_webhook_deliveries(webhook_id);
 `;

@@ -118,7 +118,6 @@ export interface BotPersonalCommand {
   readonly operationId: string;
   readonly botId: string;
   readonly ownerAccountId: string;
-  readonly templateId: string;
   readonly revision: number;
   readonly issuedAt: number;
   readonly expiresAt: number;
@@ -168,12 +167,11 @@ export interface BotPersonalNodeAck {
   readonly revision: number;
   readonly status: "applied" | "failed";
   readonly descriptor: BotDescriptor | null;
-  readonly error: "template-unavailable" | "revision-conflict" | "apply-failed" | null;
+  readonly error: "revision-conflict" | "apply-failed" | null;
 }
 
 export interface BotPersonalNodeSyncRequest {
   readonly schemaVersion: 1;
-  readonly templateId: string;
   readonly acknowledgements: readonly BotPersonalNodeAck[];
 }
 
@@ -185,20 +183,20 @@ export interface BotPersonalNodeSyncResponse {
 const checkBotPersonalNodeAck: Check = value => platformExact(value, {
   operationId: isOperationId, botId: isBotId, revision: positiveInt,
   status: oneOf(["applied", "failed"]), descriptor: nullable(checkBotDescriptor),
-  error: nullable(oneOf(["template-unavailable", "revision-conflict", "apply-failed"])),
+  error: nullable(oneOf(["revision-conflict", "apply-failed"])),
 }) && ((value as BotPersonalNodeAck).status === "applied"
   ? (value as BotPersonalNodeAck).error === null
   : (value as BotPersonalNodeAck).descriptor === null && (value as BotPersonalNodeAck).error !== null);
 
 export const parseBotPersonalNodeSyncRequest = (value: unknown): BotPersonalNodeSyncRequest | null =>
   platformParseData<BotPersonalNodeSyncRequest>(value, item => platformExact(item, {
-    schemaVersion: literal(1), templateId: isBotId,
+    schemaVersion: literal(1),
     acknowledgements: checkArray<BotPersonalNodeAck>(checkBotPersonalNodeAck, ({ operationId }) => operationId, BOT_PERSONAL_SYNC_BATCH),
   }));
 
 const checkBotPersonalCommand: Check = value => platformExact(value, {
   schemaVersion: literal(1), platformId: shortText, nodeId: isBotNodeId, operationId: isOperationId,
-  botId: isBotId, ownerAccountId: isAccountId, templateId: isBotId, revision: positiveInt,
+  botId: isBotId, ownerAccountId: isAccountId, revision: positiveInt,
   issuedAt: positiveInt, expiresAt: positiveInt,
   change: change => platformExact(change, { type: literal("upsert"), ...personalAppearanceFields }) ||
     platformExact(change, { type: literal("delete") }),

@@ -4,7 +4,6 @@ import { BOT_PERSONAL_DEFAULT_AVATAR, type AppBotDirectoryItem, type BotCapabili
 import { botAppearancePreference, botPrefKey, DEFAULT_BOT_HOME_PREFS, type BotHomePrefsState, type BotHomePrefsStore } from "../../store/bot-home-prefs.ts";
 import { folderNameErrorLabel, projectBotFolders } from "../../store/bot-folders.ts";
 import { resolveBotAppearance, type BotAppearance } from "../../theme/bot-appearance.ts";
-import { ManagedBotAppearanceSheet } from "../../screens/ManagedBotAppearanceSheet.tsx";
 import { canCreatePersonalBot, type BotStore, type BotStoreSnapshot } from "../../store/bot-store.ts";
 import type { CachedBotSummary } from "../../store/bot-cache.ts";
 import { PersonalBotSettings, type PersonalBotSettingsPage } from "../../screens/PersonalBotSettings.tsx";
@@ -26,7 +25,6 @@ export interface DisplayBotRow extends BotAppearance {
   readonly nodeDisplayName: string;
   readonly description: string;
   readonly packs: readonly BotCapabilityPack[];
-  readonly isPersonal: boolean;
   readonly personalItem?: BotPersonalItem;
   readonly personalState?: BotPersonalItem["state"];
   readonly status: "online" | "offline" | "unknown" | "cached";
@@ -34,7 +32,7 @@ export interface DisplayBotRow extends BotAppearance {
   readonly updatedAt?: number;
 }
 
-function mergeManagedBots(
+function mergeRuntimeBots(
   live: readonly AppBotDirectoryItem[],
   cached: readonly CachedBotSummary[],
   prefs: BotHomePrefsState,
@@ -53,7 +51,6 @@ function mergeManagedBots(
         nodeDisplayName: item.nodeDisplayName,
         description: item.bot.description ?? "",
         packs: item.bot.capabilityPacks,
-        isPersonal: false,
         status: item.presence,
         hasCache: cachedRow !== undefined,
         ...(cachedRow ? { updatedAt: cachedRow.updatedAt } : {}),
@@ -69,25 +66,24 @@ function mergeManagedBots(
     nodeDisplayName: bot.nodeDisplayName,
     description: bot.description,
     packs: bot.capabilityPacks,
-    isPersonal: false,
     status: "cached",
     hasCache: true,
     updatedAt: bot.updatedAt,
   }));
 }
 
-/** Merge personal Bots and managed authorized Bots into one de-duplicated ordered list. */
+/** Merge user-created Bots with live presence and encrypted offline cache into one ordered list. */
 export function resolveDisplayBots(snapshot: BotStoreSnapshot | null, prefs = DEFAULT_BOT_HOME_PREFS): DisplayBotRow[] {
   if (!snapshot) return [];
   const unsupported = snapshot.directoryStatus === "unsupported";
-  const managed = unsupported ? [] : mergeManagedBots(snapshot.bots ?? [], snapshot.cachedBots ?? [], prefs);
+  const runtimeRows = unsupported ? [] : mergeRuntimeBots(snapshot.bots ?? [], snapshot.cachedBots ?? [], prefs);
   const personalBots = snapshot.personal?.directory?.bots ?? [];
-  const managedByKey = new Map(managed.map(row => [row.key, row]));
+  const runtimeByKey = new Map(runtimeRows.map(row => [row.key, row]));
 
-  const personalRows = personalBots.flatMap((item): DisplayBotRow[] => {
+  const ownedRows = personalBots.flatMap((item): DisplayBotRow[] => {
     const key = botPrefKey(item.nodeId, item.botId);
-    const match = managedByKey.get(key);
-    managedByKey.delete(key);
+    const match = runtimeByKey.get(key);
+    runtimeByKey.delete(key);
     if (item.state === "deleted") return [];
     return [
       {
@@ -97,10 +93,9 @@ export function resolveDisplayBots(snapshot: BotStoreSnapshot | null, prefs = DE
         displayName: item.displayName,
         avatar: item.avatar,
         accessory: botAppearancePreference(prefs, key)?.accessory ?? null,
-        nodeDisplayName: "个人 Bot",
+        nodeDisplayName: match?.nodeDisplayName ?? "我的 Bot",
         description: match?.description ?? "",
         packs: match?.packs ?? [],
-        isPersonal: true,
         personalItem: item,
         personalState: item.state,
         status: match?.status ?? "unknown",
@@ -110,7 +105,7 @@ export function resolveDisplayBots(snapshot: BotStoreSnapshot | null, prefs = DE
     ];
   });
 
-  return personalRows.concat([...managedByKey.values()]);
+  return ownedRows.concat([...runtimeByKey.values()]);
 }
 
 export function botPresenceKind(row: DisplayBotRow): "online" | "warn" | "preparing" | "muted" {
@@ -121,14 +116,14 @@ export function botPresenceKind(row: DisplayBotRow): "online" | "warn" | "prepar
 }
 
 function previewSubtitle(row: DisplayBotRow): string {
-  if (row.personalState === "preparing") return "正在准备个人 Bot 服务，就绪后自动可聊…";
-  if (row.personalState === "deleting") return "正在清理个人 Bot 数据…";
+  if (row.personalState === "preparing") return "正在准备 Bot 服务，就绪后自动可聊…";
+  if (row.personalState === "deleting") return "正在清理 Bot 数据…";
   if (row.personalState === "failed") return "上次准备未能完成，可点击刷新或长按删除";
-  if (row.personalState === "disabled") return "此个人 Bot 已停用";
+  if (row.personalState === "disabled") return "此 Bot 已停用";
   if (row.status === "offline") return row.hasCache ? "节点暂不可达 · 点击查看离线缓存" : "节点暂不可达";
   if (row.status === "cached") return "离线只读 · 本机加密缓存";
   if (row.description.trim()) return row.description.trim();
-  return row.isPersonal ? "个人专属 Bot · 长按可管理设置" : "已授权 Bot · 点击开始对话";
+  return "点击开始对话 · 长按可管理设置";
 }
 
 function formatCompactTime(epochMs?: number): string | null {
@@ -235,8 +230,7 @@ export function BotHomeSection({
   const refreshing = snapshot?.refreshingDirectory === true || personal?.refreshing === true;
   const unsupported = status === "unsupported";
 
-  const [personalCollapsed, setPersonalCollapsed] = useState(false);
-  const [managedCollapsed, setManagedCollapsed] = useState(false);
+  const [botsCollapsed, setBotsCollapsed] = useState(false);
   const [menuTarget, setMenuTarget] = useState<BotContextMenuTarget | null>(null);
   const [folderMenu, setFolderMenu] = useState<BotFolderMenuTarget | null>(null);
   const [settingsState, setSettingsState] = useState<{
@@ -244,22 +238,17 @@ export function BotHomeSection({
     initialPage: PersonalBotSettingsPage;
   } | null>(null);
 
-  const [managedAppearanceKey, setManagedAppearanceKey] = useState<string | null>(null);
   const allRows = resolveDisplayBots(snapshot, prefs);
   const pinnedSet = new Set(prefs.pinnedKeys);
   const workbenchSet = new Set(prefs.workbenchKeys);
   const projected = projectBotFolders(allRows, prefs.pinnedKeys, prefs.folders);
   const folderMode = projected.mode === "folders";
 
-  // Preserve user pin order for top big-avatar stage.
-  const rowByKey = new Map(allRows.map(row => [row.key, row]));
-  const managedAppearanceRow = managedAppearanceKey ? rowByKey.get(managedAppearanceKey) : undefined;
   const pinnedRows = projected.pinned;
   const needle = searchQuery.trim().toLowerCase();
   const searching = needle.length > 0;
   const searchResults = searching ? allRows.filter(row => row.displayName.toLowerCase().includes(needle)) : [];
-  const unpinnedPersonal = folderMode ? [] : projected.ungrouped.filter(row => row.isPersonal);
-  const unpinnedManaged = folderMode ? [] : projected.ungrouped.filter(row => !row.isPersonal);
+  const unpinnedBots = folderMode ? [] : projected.ungrouped;
   // Exactly one visible avatar carries the idle motion. Prefer the pinned
   // stage, fall back to the first visible row, and keep every other avatar
   // still so a long list never turns into a chorus of synchronised blinks.
@@ -269,8 +258,7 @@ export function BotHomeSection({
     ...(prefs.ungroupedCollapsed ? [] : projected.ungrouped),
   ] : [
     ...pinnedRows,
-    ...(personalCollapsed ? [] : unpinnedPersonal),
-    ...(managedCollapsed ? [] : unpinnedManaged),
+    ...(botsCollapsed ? [] : unpinnedBots),
   ];
   const livelyRowKey = visibleRows.find(row => row.status === "online" && (row.personalState === undefined || row.personalState === "ready"))?.key;
 
@@ -316,7 +304,6 @@ export function BotHomeSection({
       displayName: row.displayName,
       avatar: row.avatar,
       accessory: row.accessory,
-      isPersonal: row.isPersonal,
       canEditPersonal: canEdit,
       canDeletePersonal: canDelete,
       pinned: pinnedSet.has(row.key),
@@ -531,40 +518,23 @@ export function BotHomeSection({
         </View>
       ) : null}
 
-      {/* Personal Bots Collapsible Group */}
-      {!searching && !folderMode && unpinnedPersonal.length > 0 ? (
+      {/* Unified User Bots Collapsible Group */}
+      {!searching && !folderMode && unpinnedBots.length > 0 ? (
         <View style={styles.groupBlock}>
           <Pressable
             accessibilityRole="button"
-            accessibilityState={{ expanded: !personalCollapsed }}
-            onPress={() => setPersonalCollapsed(value => !value)}
+            accessibilityState={{ expanded: !botsCollapsed }}
+            onPress={() => setBotsCollapsed(value => !value)}
             style={({ pressed }) => [styles.groupHeader, { opacity: pressed ? 0.72 : 1 }]}
           >
-            <Text style={text(fonts.small, { color: colors.textSecondary, weight: "500" })}>我的个人 Bot</Text>
-            <Text style={text(fonts.tiny, { color: colors.textTertiary })}>{unpinnedPersonal.length}</Text>
-            <RotatingChevron expanded={!personalCollapsed} collapsedDeg={0} expandedDeg={90} size={11} color={colors.textTertiary} />
+            <Text style={text(fonts.small, { color: colors.textSecondary, weight: "500" })}>我的 Bot</Text>
+            <Text style={text(fonts.tiny, { color: colors.textTertiary })}>{unpinnedBots.length}</Text>
+            <RotatingChevron expanded={!botsCollapsed} collapsedDeg={0} expandedDeg={90} size={11} color={colors.textTertiary} />
             {quotaLabel ? (
               <Text style={text(fonts.micro, { color: colors.textTertiary, marginLeft: "auto" })}>{quotaLabel}</Text>
             ) : null}
           </Pressable>
-          {!personalCollapsed ? unpinnedPersonal.map(renderRow) : null}
-        </View>
-      ) : null}
-
-      {/* Authorized Managed Bots Collapsible Group */}
-      {!searching && !folderMode && unpinnedManaged.length > 0 ? (
-        <View style={styles.groupBlock}>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityState={{ expanded: !managedCollapsed }}
-            onPress={() => setManagedCollapsed(value => !value)}
-            style={({ pressed }) => [styles.groupHeader, { opacity: pressed ? 0.72 : 1 }]}
-          >
-            <Text style={text(fonts.small, { color: colors.textSecondary, weight: "500" })}>已授权 Bot</Text>
-            <Text style={text(fonts.tiny, { color: colors.textTertiary })}>{unpinnedManaged.length}</Text>
-            <RotatingChevron expanded={!managedCollapsed} collapsedDeg={0} expandedDeg={90} size={11} color={colors.textTertiary} />
-          </Pressable>
-          {!managedCollapsed ? unpinnedManaged.map(renderRow) : null}
+          {!botsCollapsed ? unpinnedBots.map(renderRow) : null}
         </View>
       ) : null}
 
@@ -573,18 +543,18 @@ export function BotHomeSection({
         <View style={styles.emptyStage}>
           <BotAvatar avatar={BOT_PERSONAL_DEFAULT_AVATAR} name="Bot" size={76} motion={{ idle: true }} />
           <Text accessibilityRole="header" style={text(fonts.large, { color: colors.text, weight: "700", textAlign: "center" })}>
-            {canCreate ? "创建你的第一个个人 Bot" : "暂无可用远端 Bot"}
+            {canCreate ? "创建你的第一个 Bot" : "暂无可用远端 Bot"}
           </Text>
           <Hint style={{ textAlign: "center" }}>
             {canCreate
-              ? "仅你的账号专属，拥有独立记忆与定时例程；取个名字选个形象即可开始。"
+              ? "由你自由定制名称、形象与使用说明，拥有独立记忆、定时例程与账号专属配额。"
               : creation && !creation.available
-                ? "当前没有可用的个人 Bot 名额，获得授权后会自动出现在这里。"
-                : "获得远端 Bot 授权后会自动出现在这里，也可从左上角菜单使用本机助手。"}
+                ? "当前 Bot 数量已达上限或托管节点暂不可用，请稍后刷新。"
+                : "联系管理员在 Gateway 为当前账号启用 Bot 权限并分配模型后即可创建，也可从左上角菜单使用本机助手。"}
           </Hint>
           <View style={styles.emptyActions}>
             {canCreate ? (
-              <ActionButton label="创建个人 Bot" variant="primary" onPress={onCreateBot} />
+              <ActionButton label="创建 Bot" variant="primary" onPress={onCreateBot} />
             ) : onOpenDrawer ? (
               <ActionButton label="打开侧边栏菜单" onPress={onOpenDrawer} />
             ) : null}
@@ -623,10 +593,6 @@ export function BotHomeSection({
             : undefined
         }
         onEditIdentity={menuTarget?.canEditPersonal ? () => openPersonalSettings(menuTarget, "identity") : undefined}
-        onEditAppearance={menuTarget && !menuTarget.isPersonal && prefsStore ? () => {
-          setManagedAppearanceKey(menuTarget.key);
-          setMenuTarget(null);
-        } : undefined}
         onEditInstructions={
           menuTarget?.canEditPersonal
             ? () => {
@@ -649,15 +615,7 @@ export function BotHomeSection({
         onDelete={menuTarget?.canDeletePersonal ? () => openPersonalSettings(menuTarget, "delete") : undefined}
         onOpenMore={
           menuTarget
-            ? () => {
-                if (menuTarget.isPersonal) {
-                  openPersonalSettings(menuTarget, "menu");
-                } else {
-                  const target = menuTarget;
-                  setMenuTarget(null);
-                  onOpenBot(target.nodeId, target.botId);
-                }
-              }
+            ? () => openPersonalSettings(menuTarget, "menu")
             : undefined
         }
       />
@@ -691,16 +649,6 @@ export function BotHomeSection({
         }}
       />
 
-      {managedAppearanceRow && !managedAppearanceRow.isPersonal && prefsStore ? (
-        <ManagedBotAppearanceSheet
-          key={managedAppearanceRow.key}
-          botKey={managedAppearanceRow.key}
-          name={managedAppearanceRow.displayName}
-          appearance={managedAppearanceRow}
-          prefsStore={prefsStore}
-          onClose={() => setManagedAppearanceKey(null)}
-        />
-      ) : null}
       {settingsState && personal?.scope != null ? (
         <PersonalBotSettings
           visible

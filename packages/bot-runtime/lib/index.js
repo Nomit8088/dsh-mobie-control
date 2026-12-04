@@ -1,14 +1,15 @@
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { BotError } from "@dsh-mobile/protocol";
+import { BotError, } from "@dsh-mobile/protocol";
 import { BotAdmissionController, } from "./admission.js";
 import { BotBrowserManager, } from "./capabilities/browser.js";
 import { BotSandboxFs } from "./capabilities/sandbox-fs.js";
 import { resolveBotSearchOptions } from "./capabilities/search.js";
-import { getPersonalBotTemplate, projectBotDescriptor, resolveBotBrowserConfig, validateBotRuntimeConfig, } from "./config.js";
+import { projectUserBotDescriptor, resolveBotBrowserConfig, validateBotRuntimeConfig, } from "./config.js";
 import { MastraEngine } from "./engine/mastra-engine.js";
 import { BotGoogleConnections } from "./google-connections.js";
 import { BotLedger } from "./ledger.js";
+import { BotModelCatalogManager } from "./model-catalog.js";
 import { BotNotificationPublisher } from "./notifications.js";
 import { BotPlatformSync } from "./platform-sync.js";
 import { BotWssServer } from "./transport.js";
@@ -17,6 +18,7 @@ export * from "./ee-guard.js";
 export * from "./egress-proxy.js";
 export * from "./ledger.js";
 export * from "./config.js";
+export * from "./model-catalog.js";
 export * from "./admission.js";
 export * from "./platform-sync.js";
 export * from "./notifications.js";
@@ -31,8 +33,8 @@ export * from "./engine/mastra-engine.js";
 export * from "./transport.js";
 /**
  * Reusable assembly entry wiring `BotLedger` (`ledger.sqlite`), `BotSandboxFs`,
- * `BotBrowserManager` (when enabled), `BotAdmissionController`, `MastraEngine`
- * (`mastra.sqlite`), `BotWssServer` (`/bot/v1`), optional `BotPlatformSync`, and
+ * `BotModelCatalogManager`, `BotBrowserManager` (when enabled), `BotAdmissionController`,
+ * `MastraEngine` (`mastra.sqlite`), `BotWssServer` (`/bot/v1`), optional `BotPlatformSync`, and
  * `BotNotificationPublisher` with coordinated startup and graceful shutdown.
  */
 export function createBotRuntimeServer(options) {
@@ -69,19 +71,41 @@ export function createBotRuntimeServer(options) {
                 rateLimitWindowMs: options.browser?.rateLimitWindowMs,
             })
             : null);
+    const modelCatalog = options.modelCatalog ??
+        new BotModelCatalogManager({
+            config,
+            fetch: options.modelCatalogFetch,
+            onChanged: () => {
+                platformSyncRef?.triggerCatalogReport();
+            },
+            onError: (providerId, error) => {
+                options.platformSync?.onSyncError?.(error, `model-discovery:${providerId}`);
+            },
+        });
+    const getNodeCapabilities = () => {
+        const web = resolveBotSearchOptions(undefined, options.searchByBot, options.defaultSearch);
+        return {
+            webSearch: Boolean(web?.backend),
+            webRead: Boolean(web?.fetchReader),
+            browser: Boolean(browser && browser.config.enabled),
+            schedules: true,
+            googleConnector: Boolean(options.google),
+        };
+    };
     let serverRef = null;
     let notificationsRef = null;
     const admission = new BotAdmissionController({
         config,
         nodeKeyPair: options.nodeKeyPair,
         ledger,
+        modelCatalog,
+        getNodeCapabilities,
         getTime,
         getKeyset: options.getKeyset,
         getSignedPolicy: options.getSignedPolicy,
         allowedAttachmentMimeTypes: options.sandboxLimits?.allowedMimeTypes,
         getPublicWebReadiness: bot => {
-            const searchId = bot.personalOwnerAccountId ? getPersonalBotTemplate(config)?.botId : bot.botId;
-            const web = resolveBotSearchOptions(searchId, options.searchByBot, options.defaultSearch);
+            const web = resolveBotSearchOptions(bot.botId, options.searchByBot, options.defaultSearch);
             return { search: Boolean(web?.backend), read: Boolean(web?.fetchReader) };
         },
         getActiveTurnSnapshot: (botId, accountId) => serverRef ? serverRef.getActiveTurnSnapshot(botId, accountId) : null,
@@ -91,6 +115,7 @@ export function createBotRuntimeServer(options) {
         ledger,
         sandbox,
         admission,
+        modelCatalog,
         browserManager: browser ?? undefined,
         mastraDbPath: options.mastraDbPath,
         modelResolver: options.modelResolver,
@@ -121,9 +146,9 @@ export function createBotRuntimeServer(options) {
         const access = admission.checkRuntimeAccess(session);
         if (!access.allowed)
             throw new BotError(access.code);
-        if (!session.scope.capabilityPacks.includes("search") ||
-            access.policy.bots.find(bot => bot.botId === session.botId)?.capabilityPacks?.includes("search") === false) {
-            throw new BotError("capability/unavailable", "Google is unavailable for this Bot");
+        const accountPolicy = admission.getAccountPolicy(access.policy, session.accountId);
+        if (!session.scope.permissions.connectors || !accountPolicy?.permissions.connectors) {
+            throw new BotError("capability/unavailable", "Google is unavailable for this account");
         }
     }, () => getTime().now);
     const server = new BotWssServer({
@@ -179,6 +204,8 @@ export function createBotRuntimeServer(options) {
             nodeKeyPair: options.nodeKeyPair,
             ledger,
             admission,
+            modelCatalog,
+            getNodeCapabilities,
             runtimeVersion: syncOpts.runtimeVersion,
             pollWaitMs: syncOpts.pollWaitMs,
             initialRetryMs: syncOpts.initialRetryMs,
@@ -194,11 +221,27 @@ export function createBotRuntimeServer(options) {
                     await engine.deletePersonalBot(definition);
                     return null;
                 }
-                return projectBotDescriptor(engine.loadPersonalBot(definition));
+                engine.loadPersonalBot(definition);
+                const fresh = admission.loadFreshPolicy();
+                const accountPolicy = fresh.ok ? admission.getAccountPolicy(fresh.policy, definition.ownerAccountId) : undefined;
+                const nodeCaps = getNodeCapabilities();
+                const caps = ["core"];
+                if (accountPolicy?.permissions.search)
+                    caps.push("search");
+                if (accountPolicy?.permissions.browser && nodeCaps.browser)
+                    caps.push("browser");
+                const allowed = (accountPolicy?.allowedModels ?? []).filter(m => modelCatalog.hasModel(m));
+                return projectUserBotDescriptor(definition, allowed, caps);
             },
             onPolicyApplied: async (diff) => {
                 for (const revoked of diff.revokedUserBots) {
                     await engine.suspendAllForUser(revoked.botId, revoked.accountId);
+                }
+                for (const accountId of diff.revokedAccounts) {
+                    await engine.suspendAllForAccount(accountId);
+                }
+                for (const accountId of diff.schedulesDisabledAccounts) {
+                    await engine.suspendSchedulesForAccount(accountId);
                 }
                 await server.enforcePolicyNow();
             },
@@ -209,6 +252,9 @@ export function createBotRuntimeServer(options) {
             },
         });
         platformSyncRef = platformSync;
+        ledger.setOnUsageChanged(() => {
+            platformSync.scheduleUsageReport();
+        });
         notificationsRef = new BotNotificationPublisher({
             nodeId: config.nodeId,
             admission,
@@ -222,6 +268,7 @@ export function createBotRuntimeServer(options) {
         config,
         ledger,
         sandbox,
+        modelCatalog,
         browser,
         admission,
         engine,
@@ -229,6 +276,9 @@ export function createBotRuntimeServer(options) {
         platformSync: platformSyncRef,
         notifications: notificationsRef,
         async start() {
+            await modelCatalog.start().catch(err => {
+                options.platformSync?.onSyncError?.(err, "model-discovery");
+            });
             await engine.start();
             const listening = await server.listen();
             if (platformSyncRef && options.platformSync?.autoStart !== false) {
@@ -237,6 +287,7 @@ export function createBotRuntimeServer(options) {
             return listening;
         },
         async stop() {
+            modelCatalog.stop();
             if (platformSyncRef) {
                 await platformSyncRef.stop();
             }

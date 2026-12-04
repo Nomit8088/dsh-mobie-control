@@ -491,6 +491,27 @@ main:has(.relationship) .page-heading { margin-bottom: 14px; }
 .artifact-builder { display: grid; gap: 10px; padding: 12px; border: 1px solid var(--line); border-radius: var(--radius-md); background: var(--subtle); margin-block: 8px; }
 .audit-entry-title { font-weight: 600; color: var(--ink); }
 
+/* Account Bot Policy & UTC Usage */
+.bot-fieldset { border: 1px solid var(--line); border-radius: var(--radius-md); padding: 12px 14px; margin: 14px 0; background: var(--surface); }
+.bot-fieldset legend { padding: 0 6px; font-weight: 650; font-size: 13.5px; color: var(--ink); }
+.check-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 230px), 1fr)); gap: 8px; margin-top: 8px; }
+.check-card { display: flex; align-items: flex-start; gap: 9px; padding: 9px 11px; border: 1px solid var(--line); border-radius: var(--radius-md); background: var(--subtle); cursor: pointer; font-weight: 500; }
+.check-card:hover { border-color: var(--line-strong); }
+.check-card:has(input:checked) { border-color: var(--accent); background: var(--tint); }
+.check-card input[type=checkbox] { margin-top: 3px; flex: none; accent-color: var(--accent); }
+.check-card-body { min-width: 0; display: grid; gap: 2px; }
+.check-card-body strong { font-size: 13px; font-weight: 600; color: var(--ink); overflow-wrap: anywhere; }
+.check-card-body small { font-size: 11.5px; color: var(--muted); font-weight: 400; }
+.usage-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 165px), 1fr)); gap: 10px; margin-block: 12px; }
+.usage-card { padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--radius-md); background: var(--subtle); display: grid; gap: 5px; }
+.usage-card strong { font-size: 15px; font-variant-numeric: tabular-nums; color: var(--ink); }
+.usage-card span { font-size: 12px; color: var(--muted); }
+.quota-progress { width: 100%; height: 6px; border: 0; border-radius: 999px; background: var(--line); accent-color: var(--accent); overflow: hidden; }
+.quota-progress.is-warn { accent-color: var(--warn); }
+.quota-progress.is-full { accent-color: var(--danger); }
+.model-chips { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+.bot-model-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
+
 /* Responsive (D1: ≤768px 固定顶栏 + 原生抽屉 + 44px 热区) */
 @media (max-width: 1060px) {
   .relationship-work { grid-template-columns: minmax(0, 1fr); }

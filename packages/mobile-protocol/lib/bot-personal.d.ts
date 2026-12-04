@@ -58,7 +58,6 @@ export interface BotPersonalCommand {
     readonly operationId: string;
     readonly botId: string;
     readonly ownerAccountId: string;
-    readonly templateId: string;
     readonly revision: number;
     readonly issuedAt: number;
     readonly expiresAt: number;
@@ -91,11 +90,10 @@ export interface BotPersonalNodeAck {
     readonly revision: number;
     readonly status: "applied" | "failed";
     readonly descriptor: BotDescriptor | null;
-    readonly error: "template-unavailable" | "revision-conflict" | "apply-failed" | null;
+    readonly error: "revision-conflict" | "apply-failed" | null;
 }
 export interface BotPersonalNodeSyncRequest {
     readonly schemaVersion: 1;
-    readonly templateId: string;
     readonly acknowledgements: readonly BotPersonalNodeAck[];
 }
 export interface BotPersonalNodeSyncResponse {

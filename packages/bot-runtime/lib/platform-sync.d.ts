@@ -1,12 +1,15 @@
-import { type BotConnectionSearchRequest, type BotConnectionSearchResponse, type BotDescriptor, type BotNodeControlPollResponse, type BotNodeRegisterResponse, type BotNodeReportResponse, type BotPushEventRequest, type BotPushEventResponse, type PlatformTime, type TrustKeyset } from "@dsh-mobile/protocol";
+import { type BotConnectionSearchRequest, type BotConnectionSearchResponse, type BotDescriptor, type BotNodeCapabilitiesReport, type BotNodeControlPollResponse, type BotNodeRegisterResponse, type BotNodeReportResponse, type BotNodeUsageReportResponse, type BotPushEventRequest, type BotPushEventResponse, type PlatformTime, type TrustKeyset } from "@dsh-mobile/protocol";
 import { type BotAdmissionController, type Ed25519KeyPair, type PolicyApplyDiff } from "./admission.ts";
-import { type BotRuntimeConfig } from "./config.ts";
-import type { BotLedger, PersonalBotDefinition } from "./ledger.ts";
+import type { BotRuntimeConfig } from "./config.ts";
+import { type BotLedger, type PersonalBotDefinition } from "./ledger.ts";
+import type { BotModelCatalogManager } from "./model-catalog.ts";
 export interface BotPlatformSyncOptions {
     readonly config: BotRuntimeConfig;
     readonly nodeKeyPair: Ed25519KeyPair;
     readonly ledger: BotLedger;
     readonly admission: BotAdmissionController;
+    readonly modelCatalog?: BotModelCatalogManager;
+    readonly getNodeCapabilities?: () => BotNodeCapabilitiesReport;
     readonly runtimeVersion?: string;
     readonly pollWaitMs?: number;
     readonly initialRetryMs?: number;
@@ -76,6 +79,17 @@ export declare class BotPlatformSync {
     private authenticatedNodeRequest;
     registerNode(signal?: AbortSignal): Promise<BotNodeRegisterResponse>;
     reportCatalog(signal?: AbortSignal, force?: boolean): Promise<BotNodeReportResponse | null>;
+    /**
+     * Notifies the synchronizer that the local model pool or node capabilities changed
+     * (for example after a periodic Magpie `/v1/models` refresh) and schedules an immediate re-report.
+     */
+    triggerCatalogReport(): void;
+    /**
+     * Reports today's UTC sanitized account usage counters to Gateway for display in the console.
+     * Contains strictly numeric counts — zero conversation text, prompts, URLs, or model outputs.
+     */
+    reportUsage(signal?: AbortSignal, force?: boolean): Promise<BotNodeUsageReportResponse | null>;
+    scheduleUsageReport(): void;
     private processDelivery;
     pollOnce(waitMs?: number, signal?: AbortSignal): Promise<BotNodeControlPollResponse>;
     private processPersonalCommand;

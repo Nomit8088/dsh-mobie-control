@@ -1,0 +1,30 @@
+import { type BotModelMetadata, type BotReasoningEffort } from "@dsh-mobile/protocol";
+import { type BotModelProviderConfig, type BotRuntimeConfig } from "./config.ts";
+export interface BotModelCatalogOptions {
+    readonly config: BotRuntimeConfig;
+    readonly env?: NodeJS.ProcessEnv;
+    readonly fetch?: typeof fetch;
+    readonly onChanged?: (models: readonly BotModelMetadata[]) => void;
+    readonly onError?: (providerId: string, error: unknown) => void;
+}
+/**
+ * Maintains this node's live model pool by merging manually configured `config.models`
+ * with models dynamically discovered from OpenAI-compatible providers (such as Magpie's
+ * `/v1/models`). Provider secrets stay strictly local and are never exposed in metadata.
+ */
+export declare class BotModelCatalogManager {
+    #private;
+    constructor(options: BotModelCatalogOptions);
+    listModels(): readonly BotModelMetadata[];
+    getModel(modelId: string): BotModelMetadata | undefined;
+    hasModel(modelId: string): boolean;
+    supportsImages(modelId: string): boolean;
+    getReasoningEfforts(modelId: string): readonly BotReasoningEffort[] | undefined;
+    getDigest(): string;
+    private discoveryProviders;
+    private rebuild;
+    discoverProvider(key: string, provider: BotModelProviderConfig, signal?: AbortSignal): Promise<boolean>;
+    refreshNow(signal?: AbortSignal): Promise<readonly BotModelMetadata[]>;
+    start(): Promise<void>;
+    stop(): void;
+}

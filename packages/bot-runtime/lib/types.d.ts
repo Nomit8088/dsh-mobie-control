@@ -1,16 +1,8 @@
-/** Core version and V1 scope types for @dsh-mobile/bot-runtime. */
-import { botAgentId, botMainThreadId, botResourceId, type BotCapabilityPack, type BotReasoningEffort } from "@dsh-mobile/protocol";
+/** Core version and runtime scope types for @dsh-mobile/bot-runtime. */
+import { botAgentId, botMainThreadId, botResourceId, type BotAccountPermissions, type BotAccountQuotas, type BotCapabilityPack, type BotReasoningEffort } from "@dsh-mobile/protocol";
 export declare const BOT_RUNTIME_VERSION: string;
-export { botAgentId, botMainThreadId, botResourceId, type BotCapabilityPack };
-export interface BotActorQuotas {
-    readonly maxActiveSchedules: number;
-    readonly minScheduleIntervalSec: number;
-    readonly maxBrowserMinutesPerTurn: number;
-    readonly maxDailyTurns: number;
-    readonly maxDailyTokens: number;
-    readonly maxDailySearches?: number;
-    readonly maxDailyBrowserPages?: number;
-}
+export { botAgentId, botMainThreadId, botResourceId, type BotAccountPermissions, type BotAccountQuotas, type BotCapabilityPack };
+export type BotActorQuotas = BotAccountQuotas;
 export interface BotActorScope {
     readonly nodeId: string;
     readonly botId: string;
@@ -19,9 +11,12 @@ export interface BotActorScope {
     readonly threadId: string;
     readonly botGrantEpoch: number;
     readonly personalDefinitionRevision?: number;
+    readonly accountPolicyRevision?: number;
+    readonly permissions: BotAccountPermissions;
+    readonly defaultModel?: string | null;
     readonly allowedModels: readonly string[];
-    /** Per-model reasoning efforts from the definition; absent when none are configured. */
+    /** Per-model reasoning efforts from the node model catalog; absent when none are configured. */
     readonly modelReasoningEfforts?: Readonly<Record<string, readonly BotReasoningEffort[]>>;
     readonly capabilityPacks: readonly BotCapabilityPack[];
-    readonly quotas: BotActorQuotas;
+    readonly quotas: BotAccountQuotas;
 }

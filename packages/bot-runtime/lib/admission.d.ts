@@ -1,7 +1,8 @@
 import { createPrivateKey, type KeyObject } from "node:crypto";
-import { type BotAcceptedFrame, type BotAccessRevokedReason, type BotActiveTurnSnapshot, type BotAuthEpoch, type BotBinding, type BotChallengeFrame, type BotChatFeatures, type BotContextV1, type BotDefinitionPolicyEntry, type BotErrorCode, type BotHandshakeRejectCode, type BotHelloFrame, type TrustKeyset, type BotLease, type BotNodePolicySnapshot, type BotOfferFrame, type BotPurpose, type BotRejectedFrame, type BotSha256Hex, type BotSigned, type BotSubjectEpochEntry, type BotUnsigned, type BotVerify, type PlatformTime } from "@dsh-mobile/protocol";
+import { type BotAcceptedFrame, type BotAccessRevokedReason, type BotAccountPermissions, type BotAccountPolicyEntry, type BotAccountQuotas, type BotActiveTurnSnapshot, type BotAuthEpoch, type BotBinding, type BotChallengeFrame, type BotChatFeatures, type BotContextV1, type BotDefinitionPolicyEntry, type BotErrorCode, type BotHandshakeRejectCode, type BotHelloFrame, type TrustKeyset, type BotLease, type BotNodeCapabilitiesReport, type BotNodePolicySnapshot, type BotOfferFrame, type BotPurpose, type BotRejectedFrame, type BotSha256Hex, type BotSigned, type BotSubjectEpochEntry, type BotUnsigned, type BotVerify, type PlatformTime } from "@dsh-mobile/protocol";
 import { type BotRuntimeConfig, type EffectiveBotDefinition } from "./config.ts";
 import type { BotLedger } from "./ledger.ts";
+import { BotModelCatalogManager } from "./model-catalog.ts";
 import type { BotActorScope } from "./types.ts";
 export interface Ed25519KeyPair {
     readonly publicKeyB64Url: string;
@@ -62,12 +63,16 @@ export interface PolicyApplyDiff {
         readonly botId: string;
         readonly accountId: string;
     }>;
+    readonly revokedAccounts: readonly string[];
+    readonly schedulesDisabledAccounts: readonly string[];
     readonly revokedLoginSessions: readonly string[];
 }
 export interface BotAdmissionControllerOptions {
     readonly config: BotRuntimeConfig;
     readonly nodeKeyPair: Ed25519KeyPair;
     readonly ledger: BotLedger;
+    readonly modelCatalog?: BotModelCatalogManager;
+    readonly getNodeCapabilities?: () => BotNodeCapabilitiesReport;
     readonly getTime: () => PlatformTime;
     readonly getKeyset?: () => TrustKeyset | null;
     readonly getSignedPolicy?: () => BotSigned<"bot-policy"> | null;
@@ -84,7 +89,7 @@ export interface BotAdmissionControllerOptions {
  * Responsibilities:
  * - Verifies Gateway-signed `BotNodePolicySnapshot` and caches verified policy
  *   signature while synchronously re-checking clock monotonicity, snapshot TTL,
- *   4-dimension `authEpoch`, `loginRevocations`, and grant/registration states
+ *   4-dimension `authEpoch`, `loginRevocations`, account policies, and grant/registration states
  *   on every handshake step, streaming chunk, tool step, heartbeat, and schedule fire.
  * - Fails closed (`authority/unavailable`) whenever the local signed policy is
  *   missing, invalid, expired, or the node clock is untrusted / rolled back.
@@ -97,7 +102,16 @@ export declare class BotAdmissionController {
     get platformOrigin(): string;
     get nodeKeyPair(): Ed25519KeyPair;
     get ledger(): BotLedger;
+    get modelCatalog(): BotModelCatalogManager;
+    getNodeCapabilities(): BotNodeCapabilitiesReport;
     getBotConfig(botId: string): EffectiveBotDefinition | undefined;
+    getAccountPolicy(policy: BotNodePolicySnapshot, accountId: string): BotAccountPolicyEntry | undefined;
+    /**
+     * Reads the latest account-level quotas from the verified signed policy snapshot
+     * (clamped by optional node `maxQuotas`), taking effect immediately on the next
+     * turn, search, browser page, or schedule operation without disconnecting active WS clients.
+     */
+    getLiveAccountQuotas(accountId: string): BotAccountQuotas;
     /**
      * Computes effective trusted time incorporating the monotonic high-water mark
      * persisted in `ledger.sqlite`. Any clock rollback below `lastTrustedNow` fails closed.
@@ -139,14 +153,28 @@ export declare class BotAdmissionController {
     };
     isPolicyFresh(): boolean;
     /**
-     * Account-level schedule access check (ADR-2):
+     * Account-level Bot access check (without tying to a specific phone registration):
      * - Fails closed when policy is expired or clock is untrusted.
-     * - Denies when node/bot is disabled/revoked, BotGrant is revoked/disabled, or account is disabled.
+     * - Denies when node/bot/accountPolicy/grant is disabled or revoked, or account is inactive.
+     * - Optionally enforces a specific account permission (`search` / `browser` / `schedules` / `connectors`).
      * - Crucially: disabling/revoking a SINGLE phone registration does NOT block account-level schedules!
+     */
+    checkAccountBotAccess(botId: string, accountId: string, requirePermission?: keyof BotAccountPermissions): {
+        readonly allowed: true;
+        readonly policy: BotNodePolicySnapshot;
+        readonly accountPolicy: BotAccountPolicyEntry;
+    } | {
+        readonly allowed: false;
+        readonly reason: string;
+    };
+    /**
+     * Account-level schedule access check (ADR-2):
+     * Requires both active account/bot access and `accountPolicy.permissions.schedules === true`.
      */
     checkScheduleAccess(botId: string, accountId: string): {
         readonly allowed: true;
         readonly policy: BotNodePolicySnapshot;
+        readonly accountPolicy: BotAccountPolicyEntry;
     } | {
         readonly allowed: false;
         readonly reason: string;
@@ -174,13 +202,14 @@ export declare class BotAdmissionController {
         readonly subjectEpoch: BotSubjectEpochEntry;
         readonly botPolicy: BotDefinitionPolicyEntry;
         readonly localBot: EffectiveBotDefinition;
+        readonly accountPolicy: BotAccountPolicyEntry;
     } | {
         readonly ok: false;
         readonly code: BotHandshakeRejectCode;
         readonly revokeReason: BotAccessRevokedReason;
         readonly currentEpoch?: BotAuthEpoch;
     };
-    buildActorScope(lease: BotLease, localBot: EffectiveBotDefinition, botPolicy: BotDefinitionPolicyEntry): BotActorScope;
+    buildActorScope(lease: BotLease, localBot: EffectiveBotDefinition, _botPolicy: BotDefinitionPolicyEntry, accountPolicy: BotAccountPolicyEntry): BotActorScope;
     describeChatFeatures(bot: EffectiveBotDefinition, scope: BotActorScope): BotChatFeatures;
     getActiveTurnSnapshot(botId: string, accountId: string): BotActiveTurnSnapshot | null;
     createHandshakeSession(googleConnectionEnabled?: boolean): BotNodeHandshakeSession;

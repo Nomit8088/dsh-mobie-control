@@ -8,6 +8,7 @@ import type { BotSandboxFs } from "../capabilities/sandbox-fs.ts";
 import { type BotSearchCapabilityOptions } from "../capabilities/search.ts";
 import { type BotRuntimeConfig, type EffectiveBotDefinition } from "../config.ts";
 import { type BotLedger, type PersonalBotDefinition, type SchedulePrepareDecisionEvent } from "../ledger.ts";
+import { BotModelCatalogManager } from "../model-catalog.ts";
 import type { BotActorScope } from "../types.ts";
 import type { BotEngine, BotRespondConfirmationInput, BotScheduleInput, BotSchedulePatch, BotSendTurnInput, BotStreamEvent } from "./types.ts";
 export type BotModelResolver = (modelId: string, context: {
@@ -19,6 +20,7 @@ export interface MastraEngineOptions {
     readonly ledger: BotLedger;
     readonly sandbox: BotSandboxFs;
     readonly admission?: BotAdmissionController;
+    readonly modelCatalog?: BotModelCatalogManager;
     readonly mastraDbPath?: string;
     readonly modelResolver?: BotModelResolver;
     readonly searchByBot?: Readonly<Record<string, BotSearchCapabilityOptions>>;
@@ -101,7 +103,7 @@ export declare class MastraEngine implements BotEngine {
     private assembleTurnTools;
     /**
      * The stored reasoning effort applies only to a turn on the stored model selection. It is re-checked against
-     * the current definition, so a changed config or allowlist falls back to the model default (`null`).
+     * the current model catalog, so a changed config or allowlist falls back to the model default (`null`).
      */
     private resolveTurnReasoningEffort;
     private resolveTurnModel;
@@ -119,6 +121,8 @@ export declare class MastraEngine implements BotEngine {
     updateSchedule(scope: BotActorScope, scheduleId: string, patch: BotSchedulePatch): Promise<BotSchedule>;
     pauseSchedule(scope: BotActorScope, scheduleId: string): Promise<void>;
     deleteSchedule(scope: BotActorScope, scheduleId: string): Promise<void>;
+    suspendSchedulesForAccount(accountId: string): Promise<void>;
+    suspendAllForAccount(accountId: string): Promise<void>;
     suspendAllForUser(botId: string, accountId: string): Promise<void>;
     deletePersonalBot(definition: PersonalBotDefinition): Promise<void>;
     purgeUserData(botId: string, accountId: string, strict?: boolean): Promise<void>;

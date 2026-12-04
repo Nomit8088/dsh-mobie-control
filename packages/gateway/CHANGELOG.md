@@ -4,6 +4,11 @@
 
 ## Unreleased
 
+- 重构 Gateway Bot 治理为账号级权限、模型池分配与 UTC 配额管理（SQLite schema 升级至 16）：
+  - 移除静态官方 Bot 目录、模板表（`platform_bot_personal_nodes` / `platform_bot_personal_accounts`）与 `bot.grant.set`，全部远程 Bot 均由用户自建。
+  - 新增 `platform_bot_node_catalogs`、`platform_bot_account_policies`、`platform_bot_account_usage` 表及 `POST /api/v1/bot-nodes/usage`、`GET/POST /api/v1/admin/bot-accounts/<accountId>`；节点经 `POST /api/v1/bot-nodes/report` 上报物理能力与可用模型池（支持 Magpie `/v1/models` 自动发现与静态元数据合并），经 `/usage` 上报按 UTC 00:00 重置的脱敏账号日用量。
+  - 重构 `/console/bots` 与账号详情「Bot 权限」表单：支持按账号分配托管节点、启停开关、自建开关与名额（1–32）、功能权限（`search`/`browser`/`schedules`/`connectors`）、节点模型池勾选与默认模型、每日 Token/回合/搜索/浏览器/定时任务配额，展示今日 UTC 用量进度，并支持停用与重新启用单只用户 Bot；GitHub 连接器改为按 `permissions.connectors` 判定。[管理台说明](../../docs/gateway/operations.md#个人-bot-管理) · [平台接口](../../docs/shared/platform.md#独立-bot-控制面与-botv1)
+
 - 重构 Gateway Web 控制台交互与授权工作流（保持既有安全边界、SQLite Schema 与线协议零破坏）：
   - **工作台首页与清晰导航**：管理员根入口 `/` 默认进入「运行概览」工作台，新增 3 步快速上手指南与可操作待办中心（支持一键批准/拒绝待审手机、电脑和 Bot 节点，或直达未绑定电脑向导）；侧栏收敛为「工作台 / 用户与终端 / 电脑与 AI 资产 / 系统运维 / 个人空间」，原「设备」页专注「手机登记」（去重电脑列表），新增独立「NAS 共享目录」（`/console/nas`），并将「拓扑关系」（`/console/relationships`）明确定位为辅助可视化视图且补齐不可连线原因说明。
   - **统一设备状态机与防误触**：将「审核 × 访问状态」双下拉框收敛为单轨状态与一键按钮（批准接入 / 拒绝 / 暂停访问 / 恢复使用），把不可逆的「永久吊销」及「签发密码重置码 / 重新签发激活码」统一收进二次确认折叠区。

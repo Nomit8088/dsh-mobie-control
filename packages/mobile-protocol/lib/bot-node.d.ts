@@ -1,9 +1,10 @@
 /** Bot node registration, HTTP proof, and control polling. */
-import { type BotApprovalStatus, type BotDescriptor, type BotHandshakeRejectCode, type BotNodeStatus, type BotResult, type BotSigned, type BotTransportKind, type BotVerify } from "./bot-contracts.ts";
+import { type BotApprovalStatus, type BotHandshakeRejectCode, type BotModelMetadata, type BotNodeCapabilitiesReport, type BotNodeStatus, type BotResult, type BotSigned, type BotTransportKind, type BotVerify } from "./bot-contracts.ts";
 import { type PlatformTime } from "./platform-sign.ts";
 export declare const PLATFORM_BOT_NODE_CHALLENGES_PATH: "/api/v1/bot-nodes/challenges";
 export declare const PLATFORM_BOT_NODE_REGISTER_PATH: "/api/v1/bot-nodes/register";
 export declare const PLATFORM_BOT_NODE_REPORT_PATH: "/api/v1/bot-nodes/report";
+export declare const PLATFORM_BOT_NODE_USAGE_PATH: "/api/v1/bot-nodes/usage";
 export declare const PLATFORM_BOT_NODE_CONTROL_PATH: "/api/v1/bot-nodes/control";
 export declare const PLATFORM_BOT_NODE_CONTROL_ACKS_PATH: "/api/v1/bot-nodes/control-acks";
 export declare const BOT_CONTROL_MAX_WAIT_MS: 25000;
@@ -98,7 +99,8 @@ export declare function parseBotNodeRegisterResponse(value: unknown): BotNodeReg
 export interface BotNodeReportRequest {
     readonly schemaVersion: 1;
     readonly reportRevision: number;
-    readonly bots: readonly BotDescriptor[];
+    readonly capabilities: BotNodeCapabilitiesReport;
+    readonly models: readonly BotModelMetadata[];
 }
 export interface BotNodeReportResponse {
     readonly schemaVersion: 1;
@@ -109,6 +111,30 @@ export interface BotNodeReportResponse {
 }
 export declare function parseBotNodeReportRequest(value: unknown): BotNodeReportRequest | null;
 export declare function parseBotNodeReportResponse(value: unknown): BotNodeReportResponse | null;
+export declare function isUtcDayKey(value: unknown): value is string;
+export interface BotAccountUsageItem {
+    readonly accountId: string;
+    readonly turnsCount: number;
+    readonly tokensUsed: number;
+    readonly searchCalls: number;
+    readonly browserPages: number;
+    readonly activeSchedules: number;
+    readonly updatedAt: number;
+}
+export interface BotNodeUsageReportRequest {
+    readonly schemaVersion: 1;
+    readonly dayKey: string;
+    readonly accounts: readonly BotAccountUsageItem[];
+}
+export interface BotNodeUsageReportResponse {
+    readonly schemaVersion: 1;
+    readonly nodeId: string;
+    readonly dayKey: string;
+    readonly acceptedCount: number;
+    readonly reportedAt: number;
+}
+export declare function parseBotNodeUsageReportRequest(value: unknown): BotNodeUsageReportRequest | null;
+export declare function parseBotNodeUsageReportResponse(value: unknown): BotNodeUsageReportResponse | null;
 export interface BotNodeControlPollRequest {
     readonly afterCursor: number;
     readonly reconcileOperationIds: readonly string[];

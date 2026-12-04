@@ -1,5 +1,5 @@
 /** Bot WebSocket handshake, RPC frames, and event encoding. */
-import { BOT_ALLOWED_ATTACHMENT_MIME_TYPES, BOT_CAPABILITY_PACKS, BOT_CAP_CHAT_FEATURES, BOT_CAP_RECENT_HISTORY, BOT_CAP_TURN_STATUS, BOT_CHAT_ATTACHMENT_MIME_TYPES, BOT_DEFAULT_LIMITS, BOT_ERROR_DEFINITIONS, BOT_HANDSHAKE_REJECT_CODES, BOT_MAX_MODELS_PER_BOT, BOT_PROTOCOL_PATH, BOT_PROTOCOL_VERSION, BOT_REASONING_EFFORTS, BotError, botCanonicalJson, botSigningBytes, checkArray, checkBotAuthEpoch, checkBotBinding, checkBotCapabilityPack, checkBotPersonalInstructions, checkBotSigned, isAccountId, isBotBindingId, isBotId, isBotNodeId, isCapName, isDeviceId, isLeaseId, isModelId, isPlainRecord, isRegistrationId, isSha256Hex, literal, nullable, oneOf, parseBotBinding, parseBotHandshakeChallenge, parseBotSigned, positiveInt, sameBotAudience, } from "./bot-contracts.js";
+import { BOT_ALLOWED_ATTACHMENT_MIME_TYPES, BOT_CAPABILITY_PACKS, BOT_CAP_CHAT_FEATURES, BOT_CAP_RECENT_HISTORY, BOT_CAP_TURN_STATUS, BOT_CHAT_ATTACHMENT_MIME_TYPES, BOT_DEFAULT_LIMITS, BOT_ERROR_DEFINITIONS, BOT_HANDSHAKE_REJECT_CODES, BOT_MAX_MODELS_PER_NODE, BOT_PROTOCOL_PATH, BOT_PROTOCOL_VERSION, BOT_REASONING_EFFORTS, BotError, botCanonicalJson, botSigningBytes, checkArray, checkBotAuthEpoch, checkBotBinding, checkBotCapabilityPack, checkBotPersonalInstructions, checkBotSigned, isAccountId, isBotBindingId, isBotId, isBotNodeId, isCapName, isDeviceId, isLeaseId, isModelId, isPlainRecord, isRegistrationId, isSha256Hex, literal, nullable, oneOf, parseBotBinding, parseBotHandshakeChallenge, parseBotSigned, positiveInt, sameBotAudience, } from "./bot-contracts.js";
 import { BOT_CAP_GOOGLE_CONNECTION, parseBotGoogleConnectionRequest, } from "./bot-google.js";
 import { BOT_CAP_TURN_SOURCES, isBotConnectorHints, isBotTurnSources, } from "./bot-turn-sources.js";
 import { platformParseData } from "./platform-data.js";
@@ -240,7 +240,7 @@ const checkBotModelEfforts = v => {
     if (!isPlainRecord(v))
         return false;
     const keys = Object.keys(v);
-    return keys.length <= BOT_MAX_MODELS_PER_BOT && keys.every(key => {
+    return keys.length <= BOT_MAX_MODELS_PER_NODE && keys.every(key => {
         const efforts = v[key];
         return isModelId(key) && checkArray(isBotReasoningEffort, e => e, BOT_REASONING_EFFORTS.length)(efforts)
             && efforts.length > 0;
@@ -251,7 +251,7 @@ const checkBotChatFeatures = v => platformExact(v, {
     webSearch: checkBotWebFeatureState,
     webRead: checkBotWebFeatureState,
     defaultModel: nullable(isModelId),
-    imageModels: checkArray(isModelId, model => model, BOT_MAX_MODELS_PER_BOT),
+    imageModels: checkArray(isModelId, model => model, BOT_MAX_MODELS_PER_NODE),
     attachmentMimeTypes: checkArray(oneOf(BOT_CHAT_ATTACHMENT_MIME_TYPES), mime => mime, BOT_CHAT_ATTACHMENT_MIME_TYPES.length),
 });
 const checkBotContextV1 = v => {
@@ -308,7 +308,7 @@ const checkBotContextBase = v => platformExact(v, {
     leaseExpiresAt: positiveInt,
     policyExpiresAt: positiveInt,
     selectedModel: nullable(isModelId),
-    modelCatalog: checkArray(isModelId, m => m, BOT_MAX_MODELS_PER_BOT),
+    modelCatalog: checkArray(isModelId, m => m, BOT_MAX_MODELS_PER_NODE),
     capabilityPacks: checkArray(checkBotCapabilityPack, p => p, BOT_CAPABILITY_PACKS.length),
     activeTurn: nullable(checkBotActiveTurnSnapshot),
     pendingConfirmations: checkArray(checkBotPendingConfirmation, c => c.confirmId, 64),

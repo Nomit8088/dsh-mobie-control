@@ -26,7 +26,6 @@ export interface BotContextMenuTarget extends BotAppearance {
   readonly nodeId: string;
   readonly botId: string;
   readonly displayName: string;
-  readonly isPersonal: boolean;
   readonly canEditPersonal: boolean;
   readonly canDeletePersonal: boolean;
   readonly pinned: boolean;
@@ -42,7 +41,6 @@ export interface BotContextMenuProps {
   onTogglePin: () => void;
   onToggleWorkbench?: (() => void) | undefined;
   onEditIdentity?: (() => void) | undefined;
-  onEditAppearance?: (() => void) | undefined;
   onEditInstructions?: (() => void) | undefined;
   onRefresh?: (() => void) | undefined;
   onDelete?: (() => void) | undefined;
@@ -63,7 +61,6 @@ export function BotContextMenu({
   onTogglePin,
   onToggleWorkbench,
   onEditIdentity,
-  onEditAppearance,
   onEditInstructions,
   onRefresh,
   onDelete,
@@ -114,7 +111,7 @@ export function BotContextMenu({
     folderMove.onCreate(normalizeFolderName(draft));
   }
 
-  const subtitleParts = [target.isPersonal ? "个人 Bot" : "已授权 Bot"];
+  const subtitleParts = ["我的 Bot"];
   if (allowWorkbenchToggle && target.shownInWorkbench) subtitleParts.push("已在工作台显示");
 
   return (
@@ -179,15 +176,6 @@ export function BotContextMenu({
                 label="名称与头像"
                 chevron
                 onPress={onEditIdentity}
-              />
-            )}
-
-            {onEditAppearance && (
-              <MenuRow
-                icon={<GearIcon size={16} color={colors.textSecondary} />}
-                label="更换形象"
-                chevron
-                onPress={onEditAppearance}
               />
             )}
 

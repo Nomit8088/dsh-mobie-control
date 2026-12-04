@@ -1,4 +1,4 @@
-import { type BotHistoryItem, type BotGrantStatus, type BotLoginRevocation, type BotPendingConfirmation, type BotPersonalCommand, type BotPersonalNodeAck, type BotPersonalSettings, type BotReasoningEffort, type BotSigned, type BotTurnTerminalStatus, type BotTurnUsage, type TrustKeyset, type TrustState } from "@dsh-mobile/protocol";
+import { type BotAccountUsageItem, type BotHistoryItem, type BotGrantStatus, type BotLoginRevocation, type BotPendingConfirmation, type BotPersonalCommand, type BotPersonalNodeAck, type BotPersonalSettings, type BotReasoningEffort, type BotSigned, type BotTurnTerminalStatus, type BotTurnUsage, type TrustKeyset, type TrustState } from "@dsh-mobile/protocol";
 import { BotGoogleStore } from "./google-store.ts";
 export declare const TURN_NOT_DISPATCHED_ERROR_CODE = "turn/not-dispatched";
 export type BotTurnIntentStatus = "intent" | "dispatched" | BotTurnTerminalStatus;
@@ -22,7 +22,8 @@ export interface BotTurnIntentRecord {
 export type BeginTurnIntentResult = {
     readonly kind: "created";
     readonly record: BotTurnIntentRecord;
-    readonly personalTokenReservation?: number;
+    readonly tokenReservation?: number;
+    readonly remainingDailyTokens?: number;
 } | {
     readonly kind: "in_flight";
     readonly record: BotTurnIntentRecord;
@@ -61,9 +62,8 @@ export type ScheduleTriggerGateResult = {
     readonly reason: string;
     readonly owner?: BotScheduleOwnerRow;
 };
-export interface BotDailyUsageRow {
+export interface AccountDailyUsageRow {
     readonly dayKey: string;
-    readonly botId: string;
     readonly accountId: string;
     readonly turnsCount: number;
     readonly tokensUsed: number;
@@ -71,12 +71,14 @@ export interface BotDailyUsageRow {
     readonly browserPages: number;
     readonly updatedAt: number;
 }
+export interface BotDailyUsageRow extends AccountDailyUsageRow {
+    readonly botId: string;
+}
 export interface PersonalBotDefinition {
     readonly botId: string;
     readonly platformId: string;
     readonly nodeId: string;
     readonly ownerAccountId: string;
-    readonly templateId: string;
     readonly operationId: string;
     readonly revision: number;
     readonly displayName: string;
@@ -88,6 +90,7 @@ export interface PersonalDailyUsage {
     readonly turnsCount: number;
     readonly tokensUsed: number;
     readonly searchCalls: number;
+    readonly browserPages: number;
 }
 export interface BotBrowserEgressAuditEntry {
     readonly id?: number;
@@ -117,13 +120,14 @@ export interface BotAuditEntry {
     readonly subject: string | null;
     readonly outcome: string;
 }
-export declare const DEFAULT_MAX_ACTIVE_SCHEDULES = 5;
-export declare const DEFAULT_MIN_SCHEDULE_INTERVAL_SEC = 1800;
+export declare const DEFAULT_MAX_ACTIVE_SCHEDULES: number;
+export declare const DEFAULT_MIN_SCHEDULE_INTERVAL_SEC: number;
 /**
  * Computes the minimum recurrence interval in seconds for a 5-field (standard cron)
  * or 6-field (croner with seconds) cron expression. Returns `null` if invalid.
  */
 export declare function computeCronMinIntervalSec(cron: string): number | null;
+export declare function utcDayKey(timestampMs?: number): string;
 /**
  * Authoritative security & control ledger (`ledger.sqlite`) backed by Node
  * built-in `node:sqlite`. Physically separated from Mastra's `mastra.sqlite`
@@ -132,14 +136,16 @@ export declare function computeCronMinIntervalSec(cron: string): number | null;
 export declare class BotLedger {
     #private;
     readonly google: BotGoogleStore;
+    setOnUsageChanged(handler: (() => void) | undefined): void;
+    private notifyUsageChanged;
     constructor(dbPath: string);
     private runTransaction;
     getPersonalBotDefinition(botId: string): PersonalBotDefinition | null;
     listPersonalBotDefinitions(): PersonalBotDefinition[];
-    beginPersonalOperation(command: BotPersonalCommand, commandDigest: string, configuredTemplateId: string, templateAvailable: boolean): PersonalBotDefinition | null;
+    beginPersonalOperation(command: BotPersonalCommand, commandDigest: string): PersonalBotDefinition | null;
     private savePersonalOperationResult;
     finishPersonalOperation(ack: BotPersonalNodeAck): void;
-    listPersonalAcknowledgements(platformId: string, nodeId: string, templateId: string, limit: number): BotPersonalNodeAck[];
+    listPersonalAcknowledgements(platformId: string, nodeId: string, limit: number): BotPersonalNodeAck[];
     acknowledgePersonalOperations(acks: readonly BotPersonalNodeAck[]): void;
     getPersonalSettings(botId: string, accountId: string): BotPersonalSettings;
     setPersonalSettings(botId: string, accountId: string, expectedRevision: number, instructions: string): BotPersonalSettings;
@@ -178,7 +184,7 @@ export declare class BotLedger {
         threadId: string;
         argsDigest: string;
         model?: string | null;
-        personalQuotas?: {
+        accountQuotas?: {
             maxDailyTurns: number;
             maxDailyTokens: number;
         };
@@ -187,9 +193,9 @@ export declare class BotLedger {
     markTurnDispatched(turnId: string, now?: number): void;
     settleTurn(turnId: string, status: BotTurnTerminalStatus, details?: {
         usage?: BotTurnUsage;
+        estimatedTokens?: number;
         errorCode?: string;
         errorMessage?: string;
-        personalUsageComplete?: boolean;
     }, now?: number): void;
     private writeTurnSettlement;
     /**
@@ -213,15 +219,22 @@ export declare class BotLedger {
         reasoningEffort: BotReasoningEffort | null;
     } | null;
     getUserModel(botId: string, accountId: string, allowedModels?: readonly string[]): string | null;
+    getAccountDailyUsage(accountId: string, now?: number): AccountDailyUsageRow;
     getPersonalDailyUsage(accountId: string, now?: number): PersonalDailyUsage;
-    private requirePersonalOwner;
-    private reservePersonalTurn;
-    checkAndConsumePersonalSearchQuota(botId: string, accountId: string, limit: number, now?: number): void;
+    listAccountDailyUsageForDay(dayKey?: string, now?: number): BotAccountUsageItem[];
+    private reserveAccountTurn;
+    /** Account-level quota check & turn reservation for unattended schedule runs. */
+    reserveUnattendedTurnQuota(accountId: string, quotas: {
+        maxDailyTurns: number;
+        maxDailyTokens: number;
+    }, now?: number): AccountDailyUsageRow;
+    private emitUsageAfter;
     getDailyUsage(botId: string, accountId: string, now?: number): BotDailyUsageRow;
     checkAndReserveTurnQuota(botId: string, accountId: string, quotas: {
         maxDailyTurns: number;
         maxDailyTokens: number;
     }, now?: number): BotDailyUsageRow;
+    recordAccountTokenUsage(accountId: string, totalTokens: number, now?: number): AccountDailyUsageRow;
     recordTokenUsage(botId: string, accountId: string, totalTokens: number, now?: number): BotDailyUsageRow;
     checkAndConsumeSearchQuota(botId: string, accountId: string, maxDailySearches: number, now?: number): BotDailyUsageRow;
     checkAndConsumeBrowserPageQuota(botId: string, accountId: string, maxDailyBrowserPages: number, now?: number): BotDailyUsageRow;
@@ -280,6 +293,7 @@ export declare class BotLedger {
     listPendingSchedules(): BotScheduleOwnerRow[];
     markScheduleStatus(scheduleId: string, status: BotScheduleLedgerStatus, now?: number): void;
     suspendUserSchedules(botId: string, accountId: string, status?: "paused" | "revoked", now?: number): string[];
+    suspendAccountSchedules(accountId: string, status?: "paused" | "revoked", now?: number): string[];
     revokeUserGrant(botId: string, accountId: string, nextGrantEpoch: number, now?: number): void;
     checkScheduleTriggerAllowed(scheduleId: string, agentId?: string): ScheduleTriggerGateResult;
     private mapConfirmationRow;

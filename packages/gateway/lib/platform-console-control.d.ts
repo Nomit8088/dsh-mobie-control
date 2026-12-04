@@ -36,7 +36,7 @@ export declare function accountHostsTab(context: ConsoleContext, account: Platfo
     view: ConsoleHost;
     access: ConsoleHostAccess;
 }[], accountPhones: readonly ConsolePhone[]): string;
-export declare function accountBotsTab(context: ConsoleContext, account: PlatformAccount, botNodes: readonly ConsoleBotNodeView[], personalBotHtml: string): string;
+export declare function accountBotsTab(_context: ConsoleContext, _account: PlatformAccount, _botNodes: readonly ConsoleBotNodeView[], accountBotsHtml: string): string;
 export declare function accountNasSection(context: ConsoleContext, account: PlatformAccount, nasList: readonly ConsoleNas[], hosts: readonly {
     view: ConsoleHost;
     access: ConsoleHostAccess;

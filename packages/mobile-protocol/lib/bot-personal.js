@@ -72,17 +72,17 @@ export function verifyBotPersonalCommand(signed, context) {
 const checkBotPersonalNodeAck = value => platformExact(value, {
     operationId: isOperationId, botId: isBotId, revision: positiveInt,
     status: oneOf(["applied", "failed"]), descriptor: nullable(checkBotDescriptor),
-    error: nullable(oneOf(["template-unavailable", "revision-conflict", "apply-failed"])),
+    error: nullable(oneOf(["revision-conflict", "apply-failed"])),
 }) && (value.status === "applied"
     ? value.error === null
     : value.descriptor === null && value.error !== null);
 export const parseBotPersonalNodeSyncRequest = (value) => platformParseData(value, item => platformExact(item, {
-    schemaVersion: literal(1), templateId: isBotId,
+    schemaVersion: literal(1),
     acknowledgements: checkArray(checkBotPersonalNodeAck, ({ operationId }) => operationId, BOT_PERSONAL_SYNC_BATCH),
 }));
 const checkBotPersonalCommand = value => platformExact(value, {
     schemaVersion: literal(1), platformId: shortText, nodeId: isBotNodeId, operationId: isOperationId,
-    botId: isBotId, ownerAccountId: isAccountId, templateId: isBotId, revision: positiveInt,
+    botId: isBotId, ownerAccountId: isAccountId, revision: positiveInt,
     issuedAt: positiveInt, expiresAt: positiveInt,
     change: change => platformExact(change, { type: literal("upsert"), ...personalAppearanceFields }) ||
         platformExact(change, { type: literal("delete") }),

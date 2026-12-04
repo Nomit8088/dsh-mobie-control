@@ -1,16 +1,11 @@
 import type { PlatformAccount } from './platform-auth.ts';
-import type { ConsoleBotNodeView, ConsoleBotView, PersonalBotAccountView } from './platform-bots.ts';
+import type { AccountBotItemView, AccountBotManagementView, ConsoleBotNodeView } from './platform-bots.ts';
 import { type ConsoleContext } from './platform-console.ts';
-export interface AccountPersonalBotSummary {
+export interface AccountBotSummary {
     readonly account: PlatformAccount;
-    readonly view: PersonalBotAccountView;
+    readonly view: AccountBotManagementView;
 }
-export declare function botGrantDrawerPath(nodeId: string, botId: string): string;
-export declare function consoleBots(context: ConsoleContext, botNodes: readonly ConsoleBotNodeView[], accounts: readonly PlatformAccount[], personalSummaries: readonly AccountPersonalBotSummary[], options?: {
-    selectedBot?: {
-        node: ConsoleBotNodeView;
-        bot: ConsoleBotView;
-    };
+export declare function consoleBots(context: ConsoleContext, botNodes: readonly ConsoleBotNodeView[], accountSummaries: readonly AccountBotSummary[], userBots: readonly AccountBotItemView[], options?: {
     savedNotice?: 'saved' | 'saved-first';
     errorMessage?: string;
 }): string;

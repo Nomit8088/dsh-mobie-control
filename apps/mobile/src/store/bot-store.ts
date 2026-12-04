@@ -297,6 +297,29 @@ function unknownSendResult() {
   return { ok: false, code: "turn/result-unknown", message: "发送状态待确认，请检查原消息状态" } as const;
 }
 
+export function humanizeBotRpcError(code: string, fallback: string): string {
+  switch (code) {
+    case "turn/quota-exceeded":
+      return "今日账号 Bot 交互额度已用完（UTC 00:00 重置），如需调整请联系管理员。";
+    case "turn/model-not-allowed":
+      return "当前模型未分配给此账号，请在底部切换已分配的模型。";
+    case "search/quota-exceeded":
+      return "今日账号联网搜索次数已达上限（UTC 00:00 重置）。";
+    case "schedule/quota-exceeded":
+      return "账号活跃定时任务数量已达上限。";
+    case "schedule/interval-too-short":
+      return "定时任务触发间隔短于管理员配置的最小间隔。";
+    case "capability/unavailable":
+      return "管理员未对当前账号开放该能力，或节点尚未启用此能力。";
+    case "permission/denied":
+      return "当前账号没有执行该操作的权限。";
+    case "turn/busy":
+      return "当前已有回合正在执行，请等待完成后重试。";
+    default:
+      return fallback;
+  }
+}
+
 function defaultSha256Hex(bytes: Uint8Array): string {
   return bytesToHex(sha256(bytes));
 }
@@ -1627,7 +1650,9 @@ export class BotStore {
         messages: isUnknown ? a.messages : a.messages.filter(message => message.messageId !== userMessage.messageId),
         inFlightRequest: isUnknown ? { ...a.inFlightRequest, outcome: "unknown" } : null,
       });
-      return isUnknown ? unknownSendResult() : { ok: false, code: botErr.code, message: botErr.message };
+      return isUnknown
+        ? unknownSendResult()
+        : { ok: false, code: botErr.code, message: humanizeBotRpcError(botErr.code, botErr.message) };
     }
   }
 
@@ -1834,10 +1859,11 @@ export class BotStore {
       }));
       return true;
     } catch (error) {
+      const botErr = error instanceof BotError ? error : null;
       this.updateActive(a => ({
         ...a,
         savingModel: false,
-        lastError: error instanceof Error ? error.message : "切换模型失败",
+        lastError: botErr ? humanizeBotRpcError(botErr.code, botErr.message) : (error instanceof Error ? error.message : "切换模型失败"),
       }));
       return false;
     }
@@ -1947,10 +1973,11 @@ export class BotStore {
       this.updateActive(a => ({ ...a, schedules, schedulesLoading: false, schedulesError: null }));
       return schedules;
     } catch (error) {
+      const botErr = error instanceof BotError ? error : null;
       this.updateActive(a => ({
         ...a,
         schedulesLoading: false,
-        schedulesError: error instanceof Error ? error.message : "读取定时任务失败",
+        schedulesError: botErr ? humanizeBotRpcError(botErr.code, botErr.message) : (error instanceof Error ? error.message : "读取定时任务失败"),
       }));
       return [];
     }
@@ -1959,17 +1986,27 @@ export class BotStore {
   async createSchedule(args: BotScheduleCreateArgs): Promise<BotSchedule> {
     const conn = this.connection;
     if (!conn || !conn.isOpen()) throw new BotError("transport/internal", "未连接到 Bot 节点");
-    const res = (await conn.rpc("bot/schedule/create", args)) as { schedule: BotSchedule };
-    await this.refreshSchedules();
-    return res.schedule;
+    try {
+      const res = (await conn.rpc("bot/schedule/create", args)) as { schedule: BotSchedule };
+      await this.refreshSchedules();
+      return res.schedule;
+    } catch (error) {
+      if (error instanceof BotError) throw new BotError(error.code, humanizeBotRpcError(error.code, error.message));
+      throw error;
+    }
   }
 
   async updateSchedule(args: BotScheduleUpdateArgs): Promise<BotSchedule> {
     const conn = this.connection;
     if (!conn || !conn.isOpen()) throw new BotError("transport/internal", "未连接到 Bot 节点");
-    const res = (await conn.rpc("bot/schedule/update", args)) as { schedule: BotSchedule };
-    await this.refreshSchedules();
-    return res.schedule;
+    try {
+      const res = (await conn.rpc("bot/schedule/update", args)) as { schedule: BotSchedule };
+      await this.refreshSchedules();
+      return res.schedule;
+    } catch (error) {
+      if (error instanceof BotError) throw new BotError(error.code, humanizeBotRpcError(error.code, error.message));
+      throw error;
+    }
   }
 
   async pauseSchedule(scheduleId: string): Promise<void> {

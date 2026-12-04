@@ -5,7 +5,7 @@ import {
   BOT_CONTROL_MAX_WAIT_MS, BOT_NODE_IDENTITY_HEADER, BOT_NODE_POLL_HEADER, BOT_NODE_PROOF_HEADER,
   PLATFORM_APP_BOTS_PATH, PLATFORM_APP_BOT_PUSH_PREFERENCES_PATH, PLATFORM_APP_BOT_PUSH_RESOLVE_PATH, PLATFORM_APP_BOT_PUSH_STATUS_PATH,
   PLATFORM_BOT_CONNECT_PATH, PLATFORM_BOT_NODE_CHALLENGES_PATH, PLATFORM_BOT_NODE_CONTROL_ACKS_PATH, PLATFORM_BOT_NODE_CONTROL_PATH,
-  PLATFORM_BOT_NODE_PUSH_EVENTS_PATH, PLATFORM_BOT_NODE_REGISTER_PATH, PLATFORM_BOT_NODE_REPORT_PATH, PLATFORM_TRUST_KEYS_PATH,
+  PLATFORM_BOT_NODE_PUSH_EVENTS_PATH, PLATFORM_BOT_NODE_REGISTER_PATH, PLATFORM_BOT_NODE_REPORT_PATH, PLATFORM_BOT_NODE_USAGE_PATH, PLATFORM_TRUST_KEYS_PATH,
   PLATFORM_APP_PERSONAL_BOTS_PATH, PLATFORM_APP_PERSONAL_BOT_OPERATIONS_PATH, PLATFORM_BOT_NODE_PERSONAL_SYNC_PATH,
   parseBotPersonalMutation, parseBotPersonalNodeSyncRequest,
   botCanonicalJson, isBotNodeId, isPlatformBase64url,
@@ -102,6 +102,7 @@ const proofRoutes = {
 const botNodeRoutes: Record<string, readonly [BotNodeProofPurpose, 'POST' | 'GET']> = {
   [PLATFORM_BOT_NODE_REGISTER_PATH]: ['bot-node-register', 'POST'],
   [PLATFORM_BOT_NODE_REPORT_PATH]: ['bot-node-control', 'POST'],
+  [PLATFORM_BOT_NODE_USAGE_PATH]: ['bot-node-control', 'POST'],
   [PLATFORM_BOT_NODE_PERSONAL_SYNC_PATH]: ['bot-node-control', 'POST'],
   [PLATFORM_BOT_NODE_CONNECTIONS_PATH]: ['bot-node-control', 'POST'],
   [PLATFORM_BOT_NODE_CONTROL_PATH]: ['bot-node-control', 'GET'],
@@ -798,7 +799,8 @@ export class PlatformApi {
 
   private botNodeIdentity(path: string, nodeId: string, publicKey: string | null): BotNodeProofIdentity {
     requirePlatform(isBotNodeId(nodeId));
-    const pinned = (path === PLATFORM_BOT_NODE_REPORT_PATH || path === PLATFORM_BOT_NODE_PUSH_EVENTS_PATH
+    const pinned = (path === PLATFORM_BOT_NODE_REPORT_PATH || path === PLATFORM_BOT_NODE_USAGE_PATH
+      || path === PLATFORM_BOT_NODE_PUSH_EVENTS_PATH
       || path === PLATFORM_BOT_NODE_PERSONAL_SYNC_PATH || path === PLATFORM_BOT_NODE_CONNECTIONS_PATH)
       ? this.bots.approvedNodeKey(nodeId)
       : this.bots.nodeKey(nodeId);
@@ -886,6 +888,14 @@ export class PlatformApi {
         const { nodeId, now, result } = consume(now => {
           const nodeId = identity().nodeId;
           return { nodeId, now, result: this.bots.reportCatalog(nodeId, body, now) };
+        });
+        this.bots.noteNodeContact(nodeId, now);
+        jsonResponse(res, 200, result); return;
+      }
+      case PLATFORM_BOT_NODE_USAGE_PATH: {
+        const { nodeId, now, result } = consume(now => {
+          const nodeId = identity().nodeId;
+          return { nodeId, now, result: this.bots.reportUsage(nodeId, body, now) };
         });
         this.bots.noteNodeContact(nodeId, now);
         jsonResponse(res, 200, result); return;

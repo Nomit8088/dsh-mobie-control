@@ -1,9 +1,11 @@
 /** Bot node registration, HTTP proof, and control polling. */
 import {
-  BOT_MAX_BOTS_PER_NODE,
+  BOT_MAX_MODELS_PER_NODE,
+  BOT_MAX_USAGE_ACCOUNTS,
   type BotApprovalStatus,
-  type BotDescriptor,
   type BotHandshakeRejectCode,
+  type BotModelMetadata,
+  type BotNodeCapabilitiesReport,
   type BotNodeStatus,
   type BotResult,
   type BotSigned,
@@ -12,9 +14,11 @@ import {
   type Check,
   botCanonicalJson,
   checkArray,
-  checkBotDescriptor,
+  checkBotModelMetadata,
+  checkBotNodeCapabilitiesReport,
   checkBotSigned,
   checkLifetime,
+  isAccountId,
   isBotNodeId,
   isChallengeId,
   isOperationId,
@@ -43,6 +47,7 @@ import { b64urlDecode, utf8 } from "./util.ts";
 export const PLATFORM_BOT_NODE_CHALLENGES_PATH = "/api/v1/bot-nodes/challenges" as const;
 export const PLATFORM_BOT_NODE_REGISTER_PATH = "/api/v1/bot-nodes/register" as const;
 export const PLATFORM_BOT_NODE_REPORT_PATH = "/api/v1/bot-nodes/report" as const;
+export const PLATFORM_BOT_NODE_USAGE_PATH = "/api/v1/bot-nodes/usage" as const;
 export const PLATFORM_BOT_NODE_CONTROL_PATH = "/api/v1/bot-nodes/control" as const;
 export const PLATFORM_BOT_NODE_CONTROL_ACKS_PATH = "/api/v1/bot-nodes/control-acks" as const;
 
@@ -332,7 +337,8 @@ export function parseBotNodeRegisterResponse(value: unknown): BotNodeRegisterRes
 export interface BotNodeReportRequest {
   readonly schemaVersion: 1;
   readonly reportRevision: number;
-  readonly bots: readonly BotDescriptor[];
+  readonly capabilities: BotNodeCapabilitiesReport;
+  readonly models: readonly BotModelMetadata[];
 }
 
 export interface BotNodeReportResponse {
@@ -348,7 +354,8 @@ export function parseBotNodeReportRequest(value: unknown): BotNodeReportRequest 
     platformExact(v, {
       schemaVersion: literal(1),
       reportRevision: positiveInt,
-      bots: checkArray<BotDescriptor>(checkBotDescriptor, b => b.botId, BOT_MAX_BOTS_PER_NODE),
+      capabilities: checkBotNodeCapabilitiesReport,
+      models: checkArray<BotModelMetadata>(checkBotModelMetadata, m => m.id, BOT_MAX_MODELS_PER_NODE),
     }),
   );
 }
@@ -359,6 +366,72 @@ export function parseBotNodeReportResponse(value: unknown): BotNodeReportRespons
       schemaVersion: literal(1),
       nodeId: isBotNodeId,
       reportRevision: positiveInt,
+      acceptedCount: platformInteger,
+      reportedAt: platformInteger,
+    }),
+  );
+}
+
+export function isUtcDayKey(value: unknown): value is string {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const year = Number(value.slice(0, 4));
+  const month = Number(value.slice(5, 7));
+  const day = Number(value.slice(8, 10));
+  const d = new Date(Date.UTC(year, month - 1, day));
+  return d.getUTCFullYear() === year && d.getUTCMonth() + 1 === month && d.getUTCDate() === day;
+}
+
+export interface BotAccountUsageItem {
+  readonly accountId: string;
+  readonly turnsCount: number;
+  readonly tokensUsed: number;
+  readonly searchCalls: number;
+  readonly browserPages: number;
+  readonly activeSchedules: number;
+  readonly updatedAt: number;
+}
+
+export interface BotNodeUsageReportRequest {
+  readonly schemaVersion: 1;
+  readonly dayKey: string;
+  readonly accounts: readonly BotAccountUsageItem[];
+}
+
+export interface BotNodeUsageReportResponse {
+  readonly schemaVersion: 1;
+  readonly nodeId: string;
+  readonly dayKey: string;
+  readonly acceptedCount: number;
+  readonly reportedAt: number;
+}
+
+const checkBotAccountUsageItem: Check = v =>
+  platformExact(v, {
+    accountId: isAccountId,
+    turnsCount: platformInteger,
+    tokensUsed: platformInteger,
+    searchCalls: platformInteger,
+    browserPages: platformInteger,
+    activeSchedules: platformInteger,
+    updatedAt: platformInteger,
+  });
+
+export function parseBotNodeUsageReportRequest(value: unknown): BotNodeUsageReportRequest | null {
+  return platformParseData<BotNodeUsageReportRequest>(value, v =>
+    platformExact(v, {
+      schemaVersion: literal(1),
+      dayKey: isUtcDayKey,
+      accounts: checkArray<BotAccountUsageItem>(checkBotAccountUsageItem, a => a.accountId, BOT_MAX_USAGE_ACCOUNTS),
+    }),
+  );
+}
+
+export function parseBotNodeUsageReportResponse(value: unknown): BotNodeUsageReportResponse | null {
+  return platformParseData<BotNodeUsageReportResponse>(value, v =>
+    platformExact(v, {
+      schemaVersion: literal(1),
+      nodeId: isBotNodeId,
+      dayKey: isUtcDayKey,
       acceptedCount: platformInteger,
       reportedAt: platformInteger,
     }),

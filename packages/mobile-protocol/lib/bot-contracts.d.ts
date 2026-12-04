@@ -67,6 +67,83 @@ export declare const BOT_MAX_GRANTS = 10000;
 export declare const BOT_MAX_SUBJECT_EPOCHS = 10000;
 export declare const BOT_MAX_REVOCATIONS = 10000;
 export declare const BOT_MAX_MODELS_PER_BOT = 64;
+export declare const BOT_MAX_MODELS_PER_NODE = 256;
+export declare const BOT_MAX_ACCOUNT_POLICIES = 10000;
+export declare const BOT_MAX_USAGE_ACCOUNTS = 10000;
+export declare const BOT_MODEL_SOURCES: readonly ["config", "discovered"];
+export type BotModelSource = (typeof BOT_MODEL_SOURCES)[number];
+export type BotAccountPolicyStatus = "enabled" | "disabled";
+export interface BotModelMetadata {
+    readonly id: string;
+    readonly displayName?: string;
+    readonly providerId?: string;
+    readonly inputModalities: readonly BotModelInputModality[];
+    readonly reasoningEfforts?: readonly BotReasoningEffort[];
+    readonly source: BotModelSource;
+}
+export interface BotNodeCapabilitiesReport {
+    readonly webSearch: boolean;
+    readonly webRead: boolean;
+    readonly browser: boolean;
+    readonly schedules: boolean;
+    readonly googleConnector: boolean;
+}
+export interface BotAccountPermissions {
+    readonly search: boolean;
+    readonly browser: boolean;
+    readonly schedules: boolean;
+    readonly connectors: boolean;
+}
+export interface BotAccountQuotas {
+    readonly maxDailyTokens: number;
+    readonly maxDailyTurns: number;
+    readonly maxDailySearches: number;
+    readonly maxDailyBrowserPages: number;
+    readonly maxBrowserMinutesPerTurn: number;
+    readonly maxActiveSchedules: number;
+    readonly minScheduleIntervalSec: number;
+}
+export declare const BOT_QUOTA_BOUNDS: {
+    readonly maxDailyTokens: {
+        readonly min: 1;
+        readonly max: 1000000000;
+    };
+    readonly maxDailyTurns: {
+        readonly min: 1;
+        readonly max: 100000;
+    };
+    readonly maxDailySearches: {
+        readonly min: 1;
+        readonly max: 100000;
+    };
+    readonly maxDailyBrowserPages: {
+        readonly min: 1;
+        readonly max: 100000;
+    };
+    readonly maxBrowserMinutesPerTurn: {
+        readonly min: 1;
+        readonly max: 60;
+    };
+    readonly maxActiveSchedules: {
+        readonly min: 1;
+        readonly max: 100;
+    };
+    readonly minScheduleIntervalSec: {
+        readonly min: 60;
+        readonly max: 86400;
+    };
+};
+export declare const DEFAULT_BOT_ACCOUNT_PERMISSIONS: BotAccountPermissions;
+export declare const DEFAULT_BOT_ACCOUNT_QUOTAS: BotAccountQuotas;
+export interface BotAccountPolicyEntry {
+    readonly accountId: string;
+    readonly status: BotAccountPolicyStatus;
+    readonly permissions: BotAccountPermissions;
+    readonly allowedModels: readonly string[];
+    readonly defaultModel: string | null;
+    readonly quotas: BotAccountQuotas;
+    readonly policyRevision: number;
+}
 export declare function botAgentId(botId: string): string;
 export declare function botResourceId(botId: string, accountId: string): string;
 export declare function botMainThreadId(botId: string, accountId: string): string;
@@ -420,6 +497,7 @@ export interface BotNodePolicySnapshot {
     readonly expiresAt: number;
     readonly bots: readonly BotDefinitionPolicyEntry[];
     readonly grants: readonly BotGrantEntry[];
+    readonly accountPolicies: readonly BotAccountPolicyEntry[];
     readonly subjectEpochs: readonly BotSubjectEpochEntry[];
     readonly revokedLoginSessions: readonly BotLoginRevocation[];
 }
@@ -658,6 +736,16 @@ export declare const checkLifetime: (v: {
 export declare const checkBotAuthEpoch: Check;
 export declare const checkBotCapabilityPack: Check;
 export declare const checkBotBinding: Check;
+export declare const checkBotModelMetadata: Check;
+export declare const checkBotNodeCapabilitiesReport: Check;
+export declare const checkBotAccountPermissions: Check;
+export declare const checkBotAccountQuotas: Check;
+export declare const checkBotAccountPolicyEntry: Check;
+export declare const parseBotModelMetadata: (v: unknown) => BotModelMetadata | null;
+export declare const parseBotNodeCapabilitiesReport: (v: unknown) => BotNodeCapabilitiesReport | null;
+export declare const parseBotAccountPermissions: (v: unknown) => BotAccountPermissions | null;
+export declare const parseBotAccountQuotas: (v: unknown) => BotAccountQuotas | null;
+export declare const parseBotAccountPolicyEntry: (v: unknown) => BotAccountPolicyEntry | null;
 export declare const checkBotSigned: Check;
 export declare const parseBotBinding: (v: unknown) => BotBinding | null;
 export declare const parseBotLease: (v: unknown) => BotLease | null;

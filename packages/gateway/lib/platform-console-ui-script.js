@@ -288,4 +288,75 @@ export const CONSOLE_UI_SCRIPT = String.raw `(() => {
       autoForm.submit();
     }
   }
+
+  // Account Bot policy form: switch node model pool and keep defaultModel options synced
+  for (const policyForm of document.querySelectorAll('[data-bot-policy-form]')) {
+    const nodeSelect = policyForm.querySelector('select[name=nodeId]');
+    const defaultSelect = policyForm.querySelector('select[name=defaultModel]');
+    const modelGroups = Array.from(policyForm.querySelectorAll('[data-node-models]'));
+    const capHints = Array.from(policyForm.querySelectorAll('[data-node-cap-hint]'));
+    const syncDefaultModels = () => {
+      if (!defaultSelect) return;
+      const activeNode = nodeSelect ? nodeSelect.value : '';
+      const activeGroup = modelGroups.find(g => g.getAttribute('data-node-models') === activeNode) || modelGroups[0];
+      const currentValue = defaultSelect.value;
+      const checked = activeGroup
+        ? Array.from(activeGroup.querySelectorAll('input[type=checkbox]:checked')).map(cb => ({
+            id: cb.value,
+            label: cb.getAttribute('data-model-label') || cb.value,
+          }))
+        : [];
+      defaultSelect.replaceChildren();
+      const autoOpt = document.createElement('option');
+      autoOpt.value = '';
+      autoOpt.textContent = '自动（使用第一个已分配模型）';
+      defaultSelect.append(autoOpt);
+      let matched = false;
+      for (const item of checked) {
+        const opt = document.createElement('option');
+        opt.value = item.id;
+        opt.textContent = item.label;
+        if (item.id === currentValue) { opt.selected = true; matched = true; }
+        defaultSelect.append(opt);
+      }
+      if (!matched) defaultSelect.value = '';
+    };
+    const syncNode = () => {
+      const activeNode = nodeSelect ? nodeSelect.value : '';
+      for (const group of modelGroups) {
+        const active = group.getAttribute('data-node-models') === activeNode;
+        group.hidden = !active;
+        for (const cb of group.querySelectorAll('input[type=checkbox]')) {
+          cb.disabled = !active;
+        }
+      }
+      for (const hint of capHints) {
+        hint.hidden = hint.getAttribute('data-node-cap-hint') !== activeNode;
+      }
+      syncDefaultModels();
+    };
+    if (nodeSelect) nodeSelect.addEventListener('change', syncNode);
+    for (const group of modelGroups) {
+      group.addEventListener('change', event => {
+        if (event.target && event.target.type === 'checkbox') syncDefaultModels();
+      });
+      const allBtn = group.querySelector('[data-select-all-models]');
+      const clearBtn = group.querySelector('[data-clear-all-models]');
+      if (allBtn) {
+        allBtn.hidden = false;
+        allBtn.addEventListener('click', () => {
+          for (const cb of group.querySelectorAll('input[type=checkbox]:not(:disabled)')) cb.checked = true;
+          syncDefaultModels();
+        });
+      }
+      if (clearBtn) {
+        clearBtn.hidden = false;
+        clearBtn.addEventListener('click', () => {
+          for (const cb of group.querySelectorAll('input[type=checkbox]:not(:disabled)')) cb.checked = false;
+          syncDefaultModels();
+        });
+      }
+    }
+    syncNode();
+  }
 })();`;

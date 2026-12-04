@@ -36,7 +36,7 @@ export class BotNotificationPublisher {
         this.#publishEvent = options.publishEvent;
         this.#now = options.now ?? (() => Date.now());
         this.#maxQueueSize = options.maxQueueSize ?? 256;
-        this.#maxRetries = options.maxRetries ?? 3;
+        this.#maxRetries = options.maxRetries ?? 5;
         this.#retryDelayMs = options.retryDelayMs ?? 500;
         this.#onError = options.onError;
     }
@@ -203,6 +203,15 @@ export class BotNotificationPublisher {
                     const access = this.#admission.checkScheduleAccess(item.botId, item.accountId);
                     if (!access.allowed)
                         continue;
+                    // Refresh policyRevision if a newer snapshot was applied while queued or retrying
+                    // so retries after a concurrent policy update do not loop on stale revision/conflict.
+                    if (item.request.policyRevision !== access.policy.policyRevision) {
+                        item.request = {
+                            ...item.request,
+                            requestId: makeRequestId(),
+                            policyRevision: access.policy.policyRevision,
+                        };
+                    }
                 }
                 try {
                     await this.#publishEvent(item.request, this.#abortController.signal);

@@ -1,5 +1,5 @@
 /** Bot node registration, HTTP proof, and control polling. */
-import { BOT_MAX_BOTS_PER_NODE, botCanonicalJson, checkArray, checkBotDescriptor, checkBotSigned, checkLifetime, isBotNodeId, isChallengeId, isOperationId, isSha256Hex, isSpkiB64, isValidBotSocketUrl, literal, nullable, oneOf, positiveInt, safeDisplayName, sameBotAudience, shortText, } from "./bot-contracts.js";
+import { BOT_MAX_MODELS_PER_NODE, BOT_MAX_USAGE_ACCOUNTS, botCanonicalJson, checkArray, checkBotModelMetadata, checkBotNodeCapabilitiesReport, checkBotSigned, checkLifetime, isAccountId, isBotNodeId, isChallengeId, isOperationId, isSha256Hex, isSpkiB64, isValidBotSocketUrl, literal, nullable, oneOf, positiveInt, safeDisplayName, sameBotAudience, shortText, } from "./bot-contracts.js";
 import { platformDataSnapshot, platformParseData } from "./platform-data.js";
 import { checkPlatformWindow } from "./platform-sign.js";
 import { PLATFORM_CHALLENGE_LIFETIME_MS, isPlatformBase64url, isPublicPlatformOrigin, platformExact, platformInteger, } from "./platform.js";
@@ -7,6 +7,7 @@ import { b64urlDecode, utf8 } from "./util.js";
 export const PLATFORM_BOT_NODE_CHALLENGES_PATH = "/api/v1/bot-nodes/challenges";
 export const PLATFORM_BOT_NODE_REGISTER_PATH = "/api/v1/bot-nodes/register";
 export const PLATFORM_BOT_NODE_REPORT_PATH = "/api/v1/bot-nodes/report";
+export const PLATFORM_BOT_NODE_USAGE_PATH = "/api/v1/bot-nodes/usage";
 export const PLATFORM_BOT_NODE_CONTROL_PATH = "/api/v1/bot-nodes/control";
 export const PLATFORM_BOT_NODE_CONTROL_ACKS_PATH = "/api/v1/bot-nodes/control-acks";
 export const BOT_CONTROL_MAX_WAIT_MS = 25_000;
@@ -177,7 +178,8 @@ export function parseBotNodeReportRequest(value) {
     return platformParseData(value, v => platformExact(v, {
         schemaVersion: literal(1),
         reportRevision: positiveInt,
-        bots: checkArray(checkBotDescriptor, b => b.botId, BOT_MAX_BOTS_PER_NODE),
+        capabilities: checkBotNodeCapabilitiesReport,
+        models: checkArray(checkBotModelMetadata, m => m.id, BOT_MAX_MODELS_PER_NODE),
     }));
 }
 export function parseBotNodeReportResponse(value) {
@@ -185,6 +187,40 @@ export function parseBotNodeReportResponse(value) {
         schemaVersion: literal(1),
         nodeId: isBotNodeId,
         reportRevision: positiveInt,
+        acceptedCount: platformInteger,
+        reportedAt: platformInteger,
+    }));
+}
+export function isUtcDayKey(value) {
+    if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value))
+        return false;
+    const year = Number(value.slice(0, 4));
+    const month = Number(value.slice(5, 7));
+    const day = Number(value.slice(8, 10));
+    const d = new Date(Date.UTC(year, month - 1, day));
+    return d.getUTCFullYear() === year && d.getUTCMonth() + 1 === month && d.getUTCDate() === day;
+}
+const checkBotAccountUsageItem = v => platformExact(v, {
+    accountId: isAccountId,
+    turnsCount: platformInteger,
+    tokensUsed: platformInteger,
+    searchCalls: platformInteger,
+    browserPages: platformInteger,
+    activeSchedules: platformInteger,
+    updatedAt: platformInteger,
+});
+export function parseBotNodeUsageReportRequest(value) {
+    return platformParseData(value, v => platformExact(v, {
+        schemaVersion: literal(1),
+        dayKey: isUtcDayKey,
+        accounts: checkArray(checkBotAccountUsageItem, a => a.accountId, BOT_MAX_USAGE_ACCOUNTS),
+    }));
+}
+export function parseBotNodeUsageReportResponse(value) {
+    return platformParseData(value, v => platformExact(v, {
+        schemaVersion: literal(1),
+        nodeId: isBotNodeId,
+        dayKey: isUtcDayKey,
         acceptedCount: platformInteger,
         reportedAt: platformInteger,
     }));

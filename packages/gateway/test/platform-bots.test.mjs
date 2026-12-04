@@ -33,8 +33,11 @@ import {
   PLATFORM_BOT_NODE_CONTROL_ACKS_PATH,
   PLATFORM_BOT_NODE_CONTROL_PATH,
   PLATFORM_BOT_NODE_PUSH_EVENTS_PATH,
+  DEFAULT_BOT_ACCOUNT_PERMISSIONS,
+  DEFAULT_BOT_ACCOUNT_QUOTAS,
   PLATFORM_BOT_NODE_REGISTER_PATH,
   PLATFORM_BOT_NODE_REPORT_PATH,
+  PLATFORM_BOT_NODE_USAGE_PATH,
   PLATFORM_BUSINESS_CONNECT_PATH,
   PLATFORM_KEY_PREPUBLISH_MS,
   b64urlDecode,
@@ -273,7 +276,7 @@ async function createAndActivateAppUser(port, adminWeb, username, password) {
   };
 }
 
-test('Schema v11->v15 migration preserves accounts, drops single-key keysets and serves one root-signed bundle with dsh and bot leaves', async t => {
+test('Schema v11->v16 migration preserves accounts, drops single-key keysets and serves one root-signed bundle with dsh and bot leaves', async t => {
   const root = mkdtempSync(join(tmpdir(), 'cetus-bot-v15-migrate-'));
   t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
 
@@ -332,9 +335,10 @@ test('Schema v11->v15 migration preserves accounts, drops single-key keysets and
 
   const checkDb = new DatabaseSync(dbPath, { readOnly: true });
   try {
-    assert.equal(checkDb.prepare('PRAGMA user_version').get().user_version, 15);
+    assert.equal(checkDb.prepare('PRAGMA user_version').get().user_version, 16);
     assert.equal(checkDb.prepare('SELECT count(*) AS n FROM platform_users').get().n, 1);
-    assert.equal(checkDb.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE name IN ('platform_trust','platform_keysets','platform_bot_trust','platform_bot_keysets')").get().n, 0);
+    assert.equal(checkDb.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE name IN ('platform_trust','platform_keysets','platform_bot_trust','platform_bot_keysets','platform_bot_personal_nodes','platform_bot_personal_accounts')").get().n, 0);
+    assert.equal(checkDb.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE type='table' AND name IN ('platform_bot_node_catalogs','platform_bot_account_policies','platform_bot_account_usage')").get().n, 3);
     assert.equal(checkDb.prepare("SELECT count(*) AS n FROM platform_signed_delivery WHERE object_id='legacy'").get().n, 0);
   } finally {
     checkDb.close();
@@ -518,22 +522,38 @@ test('Bot control plane, Console Relationships UI, orthogonal DSH/Bot isolation,
   assert.equal(regNodeRes.json.approval, 'pending');
 
   // Pending node cannot report catalog yet
+  const sampleCapabilities = {
+    webSearch: true,
+    webRead: true,
+    browser: true,
+    schedules: true,
+    googleConnector: false,
+  };
+  const sampleModels = [
+    {
+      id: 'magpie/gpt-4o-mini',
+      displayName: 'GPT-4o Mini',
+      providerId: 'magpie',
+      inputModalities: ['text', 'image'],
+      source: 'discovered',
+    },
+    {
+      id: 'magpie/deepseek-r1',
+      displayName: 'DeepSeek R1',
+      providerId: 'magpie',
+      inputModalities: ['text'],
+      reasoningEfforts: ['low', 'medium', 'high'],
+      source: 'config',
+    },
+  ];
   const unapprovedReport = await botNodeRequest(server.port, 'POST', PLATFORM_BOT_NODE_REPORT_PATH, {
     nodeId,
     nodeKey,
     body: {
       schemaVersion: 1,
       reportRevision: 1,
-      bots: [{
-        botId: 'researcher',
-        displayName: 'Research Bot',
-        description: 'Helps search public web docs',
-        avatar: null,
-        status: 'enabled',
-        definitionRevision: 1,
-        allowedModels: ['openai/gpt-4o-mini'],
-        capabilityPacks: ['core', 'search'],
-      }],
+      capabilities: sampleCapabilities,
+      models: sampleModels,
     },
   });
   assert.equal(unapprovedReport.status, 401);
@@ -563,24 +583,15 @@ test('Bot control plane, Console Relationships UI, orthogonal DSH/Bot isolation,
   assert.equal(approveNodeRes.status, 303);
   assert.equal(approveNodeRes.headers.location, `/console/relationships/${alice.accountId}/bot-saved#${nodeId}`);
 
-  // 3. Node catalog report strictly rejects sensitive fields (systemPrompt / apiKey)
+  // 3. Node catalog report strictly rejects sensitive fields (apiKey / systemPrompt)
   const leakyReport = await botNodeRequest(server.port, 'POST', PLATFORM_BOT_NODE_REPORT_PATH, {
     nodeId,
     nodeKey,
     body: {
       schemaVersion: 1,
       reportRevision: 1,
-      bots: [{
-        botId: 'researcher',
-        displayName: 'Research Bot',
-        description: 'Helps search',
-        avatar: null,
-        status: 'enabled',
-        definitionRevision: 1,
-        allowedModels: ['openai/gpt-4o-mini'],
-        capabilityPacks: ['core', 'search'],
-        systemPrompt: 'TOP_SECRET_PROMPT_NEVER_UPLOAD',
-      }],
+      capabilities: sampleCapabilities,
+      models: [{ ...sampleModels[0], apiKey: 'TOP_SECRET_PROMPT_NEVER_UPLOAD' }],
     },
   });
   assert.equal(leakyReport.status, 400);
@@ -592,75 +603,142 @@ test('Bot control plane, Console Relationships UI, orthogonal DSH/Bot isolation,
     body: {
       schemaVersion: 1,
       reportRevision: 1,
-      bots: [{
-        botId: 'researcher',
-        displayName: 'Research Bot',
-        description: 'Helps search public web docs',
-        avatar: null,
-        status: 'enabled',
-        definitionRevision: 1,
-        allowedModels: ['openai/gpt-4o-mini'],
-        capabilityPacks: ['core', 'search'],
-      }],
+      capabilities: sampleCapabilities,
+      models: sampleModels,
     },
   });
   assert.equal(cleanReport.status, 200);
-  assert.equal(cleanReport.json.acceptedCount, 1);
+  assert.equal(cleanReport.json.acceptedCount, 2);
 
-  // 4. Admin grants Alice her FIRST BotGrant via Console form -> redirects to bot-saved-first with min App version notice
-  const grantForm = new URLSearchParams({
+  // 4. Admin assigns Alice her FIRST account-level Bot policy via Console HTML form (multi-model checkboxes + permissions + quotas)
+  const policyForm = new URLSearchParams({
     csrf: adminWeb.csrf,
-    workspaceAccount: alice.accountId,
-    type: 'bot.grant.set',
+    type: 'policy',
     nodeId,
-    botId: 'researcher',
-    accountId: alice.accountId,
     status: 'enabled',
-    role: 'user',
-    operationId: platformId('op_'),
+    canCreate: 'yes',
+    limit: '3',
+    expectedRevision: '0',
+    permSearch: 'yes',
+    permBrowser: 'yes',
+    permSchedules: 'yes',
+    model0x0: 'magpie/gpt-4o-mini',
+    model0x1: 'magpie/deepseek-r1',
+    defaultModel: 'magpie/gpt-4o-mini',
+    maxDailyTokens: '500000',
+    maxDailyTurns: '150',
+    maxDailySearches: '80',
+    maxDailyBrowserPages: '60',
+    maxBrowserMinutesPerTurn: '6',
+    maxActiveSchedules: '4',
+    minScheduleIntervalSec: '900',
+    returnTo: '/console/bots',
   }).toString();
-  const grantRes = await sendHttp(server.port, 'POST', '/admin/relationships', grantForm, {
+  const policyRes = await sendHttp(server.port, 'POST', `/admin/users/${alice.accountId}/personal-bots`, policyForm, {
     Origin: origin,
     Cookie: adminWeb.cookie,
     'Content-Type': 'application/x-www-form-urlencoded',
   });
-  assert.equal(grantRes.status, 303);
-  assert.equal(grantRes.headers.location, `/console/relationships/${alice.accountId}/bot-saved-first#${nodeId}_researcher`);
+  assert.equal(policyRes.status, 303, policyRes.text);
+  assert.equal(policyRes.headers.location, '/console/bots/saved-first');
 
-  const firstGrantPage = await sendHttp(server.port, 'GET', `/console/relationships/${alice.accountId}/bot-saved-first`, undefined, {
-    Cookie: adminWeb.cookie,
+  // Node reports sanitized UTC usage counters for Alice -> displayed on /console/bots and /console/users/:id
+  const todayUtc = new Date(now).toISOString().slice(0, 10);
+  const usageRes = await botNodeRequest(server.port, 'POST', PLATFORM_BOT_NODE_USAGE_PATH, {
+    nodeId,
+    nodeKey,
+    body: {
+      schemaVersion: 1,
+      dayKey: todayUtc,
+      accounts: [{
+        accountId: alice.accountId,
+        turnsCount: 12,
+        tokensUsed: 12345,
+        searchCalls: 7,
+        browserPages: 4,
+        activeSchedules: 2,
+        updatedAt: now,
+      }],
+    },
   });
-  assert.equal(firstGrantPage.status, 200);
-  assert.ok(firstGrantPage.text.includes(BOT_MIN_APP_VERSION), 'First BotGrant notice must display minimum App version');
+  assert.equal(usageRes.status, 200, usageRes.text);
+  assert.equal(usageRes.json.acceptedCount, 1);
 
-  const botsCatalogPage = await sendHttp(server.port, 'GET', '/console/bots', undefined, {
+  const botsCatalogPage = await sendHttp(server.port, 'GET', '/console/bots/saved-first', undefined, {
     Cookie: adminWeb.cookie,
   });
   assert.equal(botsCatalogPage.status, 200);
+  assert.ok(botsCatalogPage.text.includes(BOT_MIN_APP_VERSION), 'First account policy notice must display minimum App version');
   assert.match(botsCatalogPage.text, /Bot 与节点/);
   assert.match(botsCatalogPage.text, /Home Bot Node/);
-  assert.match(botsCatalogPage.text, /Research Bot/);
-  assert.match(botsCatalogPage.text, /个人 Bot 自建配额总览/);
+  assert.match(botsCatalogPage.text, /magpie\/gpt-4o-mini/);
+  assert.match(botsCatalogPage.text, /账号 Bot 策略与今日用量/);
+  assert.match(botsCatalogPage.text, /12\.3k/);
+  assert.match(botsCatalogPage.text, /搜索 7\/80/);
   assert.match(botsCatalogPage.headers['content-security-policy'], /script-src 'sha256-/);
-  assert.ok(botsCatalogPage.text.includes(`href="/console/bots/${nodeId}/researcher"`));
 
-  // Verify Bot multi-account authorization drawer opens directly on /console/bots/<nodeId>/<botId>
-  const botDrawerPage = await sendHttp(server.port, 'GET', `/console/bots/${nodeId}/researcher`, undefined, {
+  const aliceUserPage = await sendHttp(server.port, 'GET', `/console/users/${alice.accountId}`, undefined, {
     Cookie: adminWeb.cookie,
   });
-  assert.equal(botDrawerPage.status, 200);
-  assert.match(botDrawerPage.text, /<dialog class="drawer"/);
-  assert.match(botDrawerPage.text, /管理官方 Bot 授权/);
-  assert.match(botDrawerPage.text, /@alice/);
+  assert.equal(aliceUserPage.status, 200);
+  assert.match(aliceUserPage.text, /账号 Bot 权限、模型与配额/);
+  assert.match(aliceUserPage.text, /12,345 \/ 500,000/);
+  assert.match(aliceUserPage.text, /magpie\/deepseek-r1/);
 
-  // 5. Node long-polls & ACKs all queued control deliveries until caught up
+  // 5. Alice creates her own Bot, node syncs & ACKs it, and node polls & ACKs all signed policies
+  const createOpId = platformId('op_');
+  const createBotRes = await appRequest(server.port, 'POST', PLATFORM_APP_PERSONAL_BOT_OPERATIONS_PATH, {
+    accessToken: alice.accessToken,
+    deviceId: alice.deviceId,
+    deviceKey: alice.deviceKey,
+    registrationId: alice.registrationId,
+    body: { operationId: createOpId, type: 'create', displayName: 'Research Bot', avatar: 'star:teal' },
+  });
+  assert.equal(createBotRes.status, 200, createBotRes.text);
+  const botId = createBotRes.json.botId;
+
+  const syncRes = await botNodeRequest(server.port, 'POST', PLATFORM_BOT_NODE_PERSONAL_SYNC_PATH, {
+    nodeId,
+    nodeKey,
+    body: { schemaVersion: 1, acknowledgements: [] },
+  });
+  assert.equal(syncRes.status, 200, syncRes.text);
+  assert.equal(syncRes.json.commands.length, 1);
+  assert.equal(syncRes.json.commands[0].payload.botId, botId);
+
+  const ackPersonalRes = await botNodeRequest(server.port, 'POST', PLATFORM_BOT_NODE_PERSONAL_SYNC_PATH, {
+    nodeId,
+    nodeKey,
+    body: {
+      schemaVersion: 1,
+      acknowledgements: [{
+        operationId: createOpId,
+        botId,
+        revision: 1,
+        status: 'applied',
+        descriptor: {
+          botId,
+          displayName: 'Research Bot',
+          description: '',
+          avatar: 'star:teal',
+          status: 'enabled',
+          definitionRevision: 1,
+          allowedModels: ['magpie/gpt-4o-mini', 'magpie/deepseek-r1'],
+          capabilityPacks: ['core', 'search', 'browser'],
+        },
+        error: null,
+      }],
+    },
+  });
+  assert.equal(ackPersonalRes.status, 200, ackPersonalRes.text);
+
   const botKeysetRes = await sendHttp(server.port, 'GET', PLATFORM_TRUST_KEYS_PATH);
   assert.equal(botKeysetRes.status, 200);
   const botKeyset = trustEffectiveKeyset(bootstrapTrust(botKeysetRes.json, { issuer: botKeysetRes.json.keyset.issuer, verify: verifyEd25519 }).value);
 
   let cursor = 0;
   let appliedSnapshot = null;
-  for (let i = 0; i < 6; i++) {
+  for (let i = 0; i < 8; i++) {
     const pollRes = await botNodeRequest(server.port, 'GET', PLATFORM_BOT_NODE_CONTROL_PATH, {
       nodeId, nodeKey, poll: { afterCursor: cursor, reconcileOperationIds: [], waitMs: 0 },
     });
@@ -698,7 +776,10 @@ test('Bot control plane, Console Relationships UI, orthogonal DSH/Bot isolation,
     assert.equal(ackRes.status, 200);
     cursor = delivery.cursor;
   }
-  assert.ok(appliedSnapshot && appliedSnapshot.grants.some(g => g.accountId === alice.accountId && g.status === 'enabled'));
+  assert.ok(appliedSnapshot);
+  assert.ok(appliedSnapshot.accountPolicies.some(p =>
+    p.accountId === alice.accountId && p.status === 'enabled' && p.quotas.maxDailyTokens === 500_000 && p.defaultModel === 'magpie/gpt-4o-mini'));
+  assert.ok(appliedSnapshot.grants.some(g => g.botId === botId && g.accountId === alice.accountId && g.status === 'enabled'));
 
   // 6. Orthogonal DSH / Bot isolation
   // Alice (pure Bot user) sees her Bot and connects cleanly via /api/v1/bot-connect
@@ -709,7 +790,7 @@ test('Bot control plane, Console Relationships UI, orthogonal DSH/Bot isolation,
   const parsedAliceBots = parseAppBotsResponse(aliceBotsRes.json);
   assert.ok(parsedAliceBots);
   assert.equal(parsedAliceBots.bots.length, 1);
-  assert.equal(parsedAliceBots.bots[0].bot.botId, 'researcher');
+  assert.equal(parsedAliceBots.bots[0].bot.botId, botId);
   assert.equal(parsedAliceBots.bots[0].presence, 'online');
 
   const aliceConnectRes = await appRequest(server.port, 'POST', PLATFORM_BOT_CONNECT_PATH, {
@@ -717,12 +798,12 @@ test('Bot control plane, Console Relationships UI, orthogonal DSH/Bot isolation,
     deviceId: alice.deviceId,
     deviceKey: alice.deviceKey,
     registrationId: alice.registrationId,
-    body: { nodeId, botId: 'researcher', registrationId: alice.registrationId },
+    body: { nodeId, botId, registrationId: alice.registrationId },
   });
   assert.equal(aliceConnectRes.status, 200);
   const parsedConnect = parseBotConnectResponse(aliceConnectRes.json);
   assert.ok(parsedConnect);
-  assert.equal(parsedConnect.binding.botId, 'researcher');
+  assert.equal(parsedConnect.binding.botId, botId);
   assert.equal(parsedConnect.binding.socketUrl, 'wss://bots.example.com/bot/v1');
   const verifiedLease = verifyBotSigned(parsedConnect.lease, {
     purpose: 'bot-lease',
@@ -746,7 +827,7 @@ test('Bot control plane, Console Relationships UI, orthogonal DSH/Bot isolation,
   assert.equal(aliceDshConnect.status, 403);
   assert.equal(aliceDshConnect.json.error, 'permission/denied');
 
-  // Bob (no BotGrant) gets empty /api/v1/app/bots and 403 on /api/v1/bot-connect
+  // Bob (no Bot policy) gets empty /api/v1/app/bots and 403 on /api/v1/bot-connect
   const bobBotsRes = await appRequest(server.port, 'GET', PLATFORM_APP_BOTS_PATH, {
     accessToken: bob.accessToken, deviceId: bob.deviceId, deviceKey: bob.deviceKey,
   });
@@ -757,7 +838,7 @@ test('Bot control plane, Console Relationships UI, orthogonal DSH/Bot isolation,
     deviceId: bob.deviceId,
     deviceKey: bob.deviceKey,
     registrationId: bob.registrationId,
-    body: { nodeId, botId: 'researcher', registrationId: bob.registrationId },
+    body: { nodeId, botId, registrationId: bob.registrationId },
   });
   assert.equal(bobConnectRes.status, 403);
   assert.equal(bobConnectRes.json.error, 'permission/denied');
@@ -791,7 +872,7 @@ test('Bot control plane, Console Relationships UI, orthogonal DSH/Bot isolation,
       registrationId: alice.registrationId,
       channelGeneration: 1,
       nodeId,
-      botId: 'researcher',
+      botId,
       revision: 1,
       kinds: ['bot/turn-ended', 'bot/confirm-request', 'bot/schedule-fired'],
     },
@@ -804,7 +885,7 @@ test('Bot control plane, Console Relationships UI, orthogonal DSH/Bot isolation,
     deviceId: alice.deviceId,
     deviceKey: alice.deviceKey,
     registrationId: alice.registrationId,
-    body: { schemaVersion: 1, registrationId: alice.registrationId, nodeId, botId: 'researcher' },
+    body: { schemaVersion: 1, registrationId: alice.registrationId, nodeId, botId },
   });
   assert.equal(statusRes.status, 200);
   const parsedStatus = parseBotPushStatusResponse(statusRes.json);
@@ -843,8 +924,8 @@ test('Bot control plane, Console Relationships UI, orthogonal DSH/Bot isolation,
 
   // Node publishes a sanitized bot/confirm-request push event
   const confirmId = 'cfm_test001';
-  const threadId = `main:researcher:${alice.accountId}`;
-  const eventId = makeBotPushEventId(nodeId, 'researcher', 'bot/confirm-request', threadId, confirmId, sha256Hex);
+  const threadId = `main:${botId}:${alice.accountId}`;
+  const eventId = makeBotPushEventId(nodeId, botId, 'bot/confirm-request', threadId, confirmId, sha256Hex);
   const pubEvtRes = await botNodeRequest(server.port, 'POST', PLATFORM_BOT_NODE_PUSH_EVENTS_PATH, {
     nodeId,
     nodeKey,
@@ -853,7 +934,7 @@ test('Bot control plane, Console Relationships UI, orthogonal DSH/Bot isolation,
       action: 'publish',
       requestId: `req_${b64urlEncode(randomBytes(16))}`,
       eventId,
-      botId: 'researcher',
+      botId,
       accountId: alice.accountId,
       threadId,
       kind: 'bot/confirm-request',
@@ -898,7 +979,7 @@ test('Bot control plane, Console Relationships UI, orthogonal DSH/Bot isolation,
   assert.equal(whBody.event, 'bot/confirm-request');
   assert.equal(whBody.bot.displayName, 'Research Bot');
   assert.equal(whBody.bot.nodeId, nodeId);
-  assert.equal(whBody.bot.botId, 'researcher');
+  assert.equal(whBody.bot.botId, botId);
   assert.equal(sentWebhooks[0].body.includes('TOP_SECRET_PROMPT'), false);
 
   // Alice resolves bpd_ via /api/v1/app/bot-push/resolve
@@ -914,7 +995,7 @@ test('Bot control plane, Console Relationships UI, orthogonal DSH/Bot isolation,
   assert.ok(resolved);
   assert.equal(resolved.targetKind, 'bot');
   assert.equal(resolved.nodeId, nodeId);
-  assert.equal(resolved.botId, 'researcher');
+  assert.equal(resolved.botId, botId);
   assert.equal(resolved.threadId, threadId);
   assert.equal(resolved.confirmId, confirmId);
 
@@ -938,16 +1019,19 @@ test('Bot control plane, Console Relationships UI, orthogonal DSH/Bot isolation,
   });
   assert.equal(bobResolve.status, 404);
 
-  // 8. Revoking Alice's BotGrant activates revocation fence (subsequent push delivers 0 notifications)
-  const revokeRes = await sendHttp(server.port, 'POST', '/api/v1/admin/bot-operations', {
-    type: 'bot.grant.set',
-    operationId: platformId('op_'),
+  // 8. Disabling Alice's account-level Bot policy via JSON API activates revocation fence (subsequent push delivers 0 notifications)
+  const revokeRes = await sendHttp(server.port, 'POST', `/api/v1/admin/bot-accounts/${alice.accountId}`, {
     nodeId,
-    botId: 'researcher',
-    accountId: alice.accountId,
-    status: 'revoked',
+    status: 'disabled',
+    canCreate: false,
+    limit: 3,
+    permissions: DEFAULT_BOT_ACCOUNT_PERMISSIONS,
+    allowedModels: ['magpie/gpt-4o-mini'],
+    defaultModel: 'magpie/gpt-4o-mini',
+    quotas: DEFAULT_BOT_ACCOUNT_QUOTAS,
+    expectedRevision: 1,
   }, adminWeb.headers);
-  assert.equal(revokeRes.status, 202);
+  assert.equal(revokeRes.status, 200, revokeRes.text);
 
   // Node applies revocation snapshot
   const revPoll = await botNodeRequest(server.port, 'GET', PLATFORM_BOT_NODE_CONTROL_PATH, {
@@ -969,7 +1053,7 @@ test('Bot control plane, Console Relationships UI, orthogonal DSH/Bot isolation,
   });
   cursor = revDel.cursor;
 
-  const postRevokeEvt = makeBotPushEventId(nodeId, 'researcher', 'bot/turn-ended', threadId, 'turn_after_revoke', sha256Hex);
+  const postRevokeEvt = makeBotPushEventId(nodeId, botId, 'bot/turn-ended', threadId, 'turn_after_revoke', sha256Hex);
   const postRevokePub = await botNodeRequest(server.port, 'POST', PLATFORM_BOT_NODE_PUSH_EVENTS_PATH, {
     nodeId,
     nodeKey,
@@ -978,7 +1062,7 @@ test('Bot control plane, Console Relationships UI, orthogonal DSH/Bot isolation,
       action: 'publish',
       requestId: `req_${b64urlEncode(randomBytes(16))}`,
       eventId: postRevokeEvt,
-      botId: 'researcher',
+      botId,
       accountId: alice.accountId,
       threadId,
       kind: 'bot/turn-ended',
@@ -1105,14 +1189,64 @@ test('GitHub connection callback, shared Bot grants, encrypted credentials and r
     csrf: admin.csrf, workspaceAccount: alice.accountId, nodeId, operationId: platformId('op_'), ...data,
   }).toString(), { Origin: origin, Cookie: admin.cookie, 'Content-Type': 'application/x-www-form-urlencoded' });
   assert.equal((await relationship({ type: 'bot.node.approval.set', approval: 'yes', expectedRevision: '0' })).status, 303);
-  const botIds = ['researcher', 'reviewer'];
   assert.equal((await nodeCall('POST', PLATFORM_BOT_NODE_REPORT_PATH, {
-    body: { schemaVersion: 1, reportRevision: 1, bots: botIds.map(botId => ({ botId, displayName: botId, description: '',
-      avatar: null, status: 'enabled', definitionRevision: 1, allowedModels: ['mock/model'], capabilityPacks: ['core', 'search'] })) },
+    body: {
+      schemaVersion: 1,
+      reportRevision: 1,
+      capabilities: { webSearch: true, webRead: true, browser: false, schedules: true, googleConnector: false },
+      models: [{ id: 'mock/model', displayName: 'Mock', providerId: 'mock', inputModalities: ['text'], source: 'config' }],
+    },
   })).status, 200);
-  for (const [accountId, botId] of [[alice.accountId, 'researcher'], [alice.accountId, 'reviewer'], [bob.accountId, 'researcher']]) {
-    assert.equal((await relationship({ type: 'bot.grant.set', workspaceAccount: accountId, accountId, botId, status: 'enabled', role: 'user' })).status, 303);
+  // Configure account-level Bot policies with connectors=true for Alice & Bob
+  for (const user of [alice, bob]) {
+    assert.equal((await sendHttp(port, 'POST', `/api/v1/admin/bot-accounts/${user.accountId}`, {
+      nodeId,
+      status: 'enabled',
+      canCreate: true,
+      limit: 3,
+      permissions: { ...DEFAULT_BOT_ACCOUNT_PERMISSIONS, connectors: true },
+      allowedModels: ['mock/model'],
+      defaultModel: 'mock/model',
+      quotas: DEFAULT_BOT_ACCOUNT_QUOTAS,
+      expectedRevision: 0,
+    }, admin.headers)).status, 200);
   }
+  const appCall = (user, path, body) => appRequest(port, 'POST', path, { ...user, body });
+  // Create user Bots for Alice (researcher + reviewer) and Bob (bobResearcher)
+  const createUserBot = async (user, displayName) => {
+    const opId = platformId('op_');
+    const res = await appCall(user, PLATFORM_APP_PERSONAL_BOT_OPERATIONS_PATH, {
+      operationId: opId, type: 'create', displayName, avatar: 'star:teal',
+    });
+    assert.equal(res.status, 200, res.text);
+    return { opId, botId: res.json.botId, displayName };
+  };
+  const aliceResearcher = await createUserBot(alice, 'researcher');
+  const aliceReviewer = await createUserBot(alice, 'reviewer');
+  const bobResearcher = await createUserBot(bob, 'researcher');
+  const syncPending = await nodeCall('POST', PLATFORM_BOT_NODE_PERSONAL_SYNC_PATH, {
+    body: { schemaVersion: 1, acknowledgements: [] },
+  });
+  assert.equal(syncPending.status, 200, syncPending.text);
+  assert.equal(syncPending.json.commands.length, 3);
+  const ackAll = await nodeCall('POST', PLATFORM_BOT_NODE_PERSONAL_SYNC_PATH, {
+    body: {
+      schemaVersion: 1,
+      acknowledgements: [aliceResearcher, aliceReviewer, bobResearcher].map(item => ({
+        operationId: item.opId,
+        botId: item.botId,
+        revision: 1,
+        status: 'applied',
+        descriptor: {
+          botId: item.botId, displayName: item.displayName, description: '', avatar: 'star:teal',
+          status: 'enabled', definitionRevision: 1, allowedModels: ['mock/model'], capabilityPacks: ['core', 'search'],
+        },
+        error: null,
+      })),
+    },
+  });
+  assert.equal(ackAll.status, 200, ackAll.text);
+
   let cursor = 0;
   for (let index = 0; index < 12; index++) {
     const response = await nodeCall('GET', PLATFORM_BOT_NODE_CONTROL_PATH, { poll: { afterCursor: cursor, reconcileOperationIds: [], waitMs: 0 } });
@@ -1149,7 +1283,6 @@ test('GitHub connection callback, shared Bot grants, encrypted credentials and r
     assert.equal(idle.json.deliveries.length, 0, 'once the reissued policy is cached the node stays idle');
   }
 
-  const appCall = (user, path, body) => appRequest(port, 'POST', path, { ...user, body });
   const call = (user, body) => appCall(user, PLATFORM_APP_CONNECTIONS_PATH, body);
   const ok = async promise => {
     const result = await promise;
@@ -1172,7 +1305,7 @@ test('GitHub connection callback, shared Bot grants, encrypted credentials and r
   });
   assert.equal((await call({ ...bob, registrationId: alice.registrationId }, installation)).status, 403);
   assert.equal((await call(alice, { ...installation, installationUrl: 'https://other.example' })).status, 400);
-  assert.deepEqual((await ok(call(bob, { action: 'list' }))).bots.map(bot => bot.botId), ['researcher']);
+  assert.deepEqual((await ok(call(bob, { action: 'list' }))).bots.map(bot => bot.botId), [bobResearcher.botId]);
   assert.equal((await call(bob, { action: 'list', accountId: alice.accountId })).status, 400);
   assert.equal((await call({ ...bob, registrationId: alice.registrationId }, { action: 'list' })).status, 403);
   const aliceAttempt = await start(alice);
@@ -1196,19 +1329,23 @@ test('GitHub connection callback, shared Bot grants, encrypted credentials and r
   const resources = (user, connectionId) => ok(call(user, { action: 'resources', connectionId }));
   const aliceRepos = await resources(alice, aliceId);
   assert.deepEqual(aliceRepos.resources.map(item => item.id), ['1:11', '1:12']);
-  assert.equal((await grant(alice, aliceId, 1, 'researcher', ['2:21'])).status, 403);
-  assert.equal((await grant(bob, bobId, 1, 'reviewer', ['2:21'])).status, 403);
-  assert.deepEqual((await ok(grant(alice, aliceId, 1, 'researcher', ['1:11']))).connection.grants[0].resourceIds, ['1:11']);
-  assert.equal((await grant(alice, aliceId, 1, 'researcher', ['1:12'])).status, 409);
-  assert.equal((await ok(grant(alice, aliceId, 2, 'reviewer', ['1:12']))).connection.revision, 3);
-  assert.equal((await ok(grant(bob, bobId, 1, 'researcher', ['2:21']))).connection.revision, 2);
+  assert.equal((await grant(alice, aliceId, 1, aliceResearcher.botId, ['2:21'])).status, 403);
+  assert.equal((await grant(bob, bobId, 1, aliceReviewer.botId, ['2:21'])).status, 403);
+  assert.deepEqual((await ok(grant(alice, aliceId, 1, aliceResearcher.botId, ['1:11']))).connection.grants[0].resourceIds, ['1:11']);
+  assert.equal((await grant(alice, aliceId, 1, aliceResearcher.botId, ['1:12'])).status, 409);
+  assert.equal((await ok(grant(alice, aliceId, 2, aliceReviewer.botId, ['1:12']))).connection.revision, 3);
+  assert.equal((await ok(grant(bob, bobId, 1, bobResearcher.botId, ['2:21']))).connection.revision, 2);
 
   const lease = async (user, botId) => {
     const result = await appCall(user, PLATFORM_BOT_CONNECT_PATH, { nodeId, botId, registrationId: user.registrationId });
     assert.equal(result.status, 200, result.text);
     return result.json.lease;
   };
-  const [aliceLease, reviewerLease, bobLease] = await Promise.all([lease(alice, 'researcher'), lease(alice, 'reviewer'), lease(bob, 'researcher')]);
+  const [aliceLease, reviewerLease, bobLease] = await Promise.all([
+    lease(alice, aliceResearcher.botId),
+    lease(alice, aliceReviewer.botId),
+    lease(bob, bobResearcher.botId),
+  ]);
   const search = lease => nodeCall('POST', PLATFORM_BOT_NODE_CONNECTIONS_PATH, { body: { lease, query: 'test' } });
   assert.equal((await search({ ...aliceLease, signature: bobLease.signature })).status, 401);
   for (const [lease, fullName] of [[aliceLease, 'alice/project'], [reviewerLease, 'alice/notes'], [bobLease, 'bob/project']]) {
@@ -1222,7 +1359,7 @@ test('GitHub connection callback, shared Bot grants, encrypted credentials and r
   const inFlight = search(aliceLease);
   await signalReadEntered;
   try {
-    assert.equal((await ok(grant(alice, aliceId, 3, 'researcher', []))).connection.grants.length, 1);
+    assert.equal((await ok(grant(alice, aliceId, 3, aliceResearcher.botId, []))).connection.grants.length, 1);
   } finally { releaseRead(); blockRead = undefined; }
   const dropped = await inFlight;
   assert.equal(dropped.status, 409);
@@ -1270,7 +1407,7 @@ test('GitHub connection callback, shared Bot grants, encrypted credentials and r
   assert.equal(restored.state, 'connected');
   assert.equal(restored.revision, reauthorizationRequired.revision + 1);
   assert.deepEqual(restored.grants, beforeReauthorization.grants);
-  const newBobLease = await lease(bob, 'researcher');
+  const newBobLease = await lease(bob, bobResearcher.botId);
   assert.equal((await search(newBobLease)).json.items[0].title, 'bob/project');
   githubRepositories.bob = [{ installationId: '2', id: '22', fullName: 'bob/other', private: true }];
   assert.deepEqual((await resources(bob, bobId)).resources.map(item => item.id), ['2:22']);
@@ -1335,21 +1472,40 @@ test('personal Bot creation: eligibility, signed node apply, owner-only access, 
   })).status, 303);
   assert.equal((await botNodeRequest(server.port, 'POST', PLATFORM_BOT_NODE_REPORT_PATH, {
     nodeId, nodeKey,
-    body: { schemaVersion: 1, reportRevision: 1, bots: [{
-      botId: 'researcher', displayName: 'Research Template', description: 'Template', avatar: null,
-      status: 'enabled', definitionRevision: 1, allowedModels: ['mock/model'], capabilityPacks: ['core', 'search'],
-    }] },
+    body: {
+      schemaVersion: 1,
+      reportRevision: 1,
+      capabilities: { webSearch: true, webRead: true, browser: false, schedules: true, googleConnector: false },
+      models: [{ id: 'mock/model', displayName: 'Mock', providerId: 'mock', inputModalities: ['text'], source: 'config' }],
+    },
   })).status, 200);
 
-  // The node attests that it supports personal templates before an account can be enabled.
+  // Template-free personal sync works immediately once the node is approved and enabled.
   const attest = await botNodeRequest(server.port, 'POST', PLATFORM_BOT_NODE_PERSONAL_SYNC_PATH, {
-    nodeId, nodeKey, body: { schemaVersion: 1, templateId: 'researcher', acknowledgements: [] },
+    nodeId, nodeKey, body: { schemaVersion: 1, acknowledgements: [] },
   });
   assert.equal(attest.status, 200, attest.text);
   assert.deepEqual(attest.json.commands, []);
 
   const personalSettings = new URLSearchParams({
-    csrf: adminWeb.csrf, type: 'settings', target: `${nodeId}/researcher`, expectedRevision: '0', limit: '1', enabled: 'yes',
+    csrf: adminWeb.csrf,
+    type: 'policy',
+    nodeId,
+    status: 'enabled',
+    canCreate: 'yes',
+    limit: '1',
+    expectedRevision: '0',
+    permSearch: 'yes',
+    permSchedules: 'yes',
+    model0x0: 'mock/model',
+    defaultModel: 'mock/model',
+    maxDailyTokens: '200000',
+    maxDailyTurns: '100',
+    maxDailySearches: '50',
+    maxDailyBrowserPages: '100',
+    maxBrowserMinutesPerTurn: '5',
+    maxActiveSchedules: '5',
+    minScheduleIntervalSec: '1800',
   }).toString();
   const settingsRes = await sendHttp(server.port, 'POST', `/admin/users/${alice.accountId}/personal-bots`, personalSettings, {
     ...adminWeb.headers, 'Content-Type': 'application/x-www-form-urlencoded',
@@ -1357,8 +1513,8 @@ test('personal Bot creation: eligibility, signed node apply, owner-only access, 
   assert.equal(settingsRes.status, 303, settingsRes.text);
   const accountPage = await sendHttp(server.port, 'GET', `/console/users/${alice.accountId}`, undefined, { Cookie: adminWeb.cookie });
   assert.equal(accountPage.status, 200);
-  assert.match(accountPage.text, /个人 Bot/);
-  assert.match(accountPage.text, /已占用 0 \/ 1/);
+  assert.match(accountPage.text, /账号 Bot 权限、模型与配额/);
+  assert.match(accountPage.text, /Bot 0 \/ 1/);
 
   const personalCall = (user, method, path, body) => appRequest(server.port, method, path, {
     accessToken: user.accessToken, deviceId: user.deviceId, deviceKey: user.deviceKey,
@@ -1408,7 +1564,7 @@ test('personal Bot creation: eligibility, signed node apply, owner-only access, 
 
   // Node fetches the signed upsert, applies it to Mastra, and ACKs with a sanitized descriptor.
   const sync = await botNodeRequest(server.port, 'POST', PLATFORM_BOT_NODE_PERSONAL_SYNC_PATH, {
-    nodeId, nodeKey, body: { schemaVersion: 1, templateId: 'researcher', acknowledgements: [] },
+    nodeId, nodeKey, body: { schemaVersion: 1, acknowledgements: [] },
   });
   assert.equal(sync.status, 200, sync.text);
   const syncBody = parseBotPersonalNodeSyncResponse(sync.json);
@@ -1430,7 +1586,7 @@ test('personal Bot creation: eligibility, signed node apply, owner-only access, 
   };
   const ack = await botNodeRequest(server.port, 'POST', PLATFORM_BOT_NODE_PERSONAL_SYNC_PATH, {
     nodeId, nodeKey,
-    body: { schemaVersion: 1, templateId: 'researcher', acknowledgements: [{
+    body: { schemaVersion: 1, acknowledgements: [{
       operationId, botId: personalBotId, revision: 1, status: 'applied', descriptor, error: null,
     }] },
   });
@@ -1440,35 +1596,42 @@ test('personal Bot creation: eligibility, signed node apply, owner-only access, 
   assert.equal(preparing.json.bots[0].state, 'preparing');
 
   // The owner grant reaches the node through the normal signed policy; only then does it become usable.
+  const drainPolicy = async () => {
+    let lastSnap = null;
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const policyPoll = await botNodeRequest(server.port, 'GET', PLATFORM_BOT_NODE_CONTROL_PATH, {
+        nodeId, nodeKey, poll: { afterCursor: cursor, reconcileOperationIds: [], waitMs: 0 },
+      });
+      assert.equal(policyPoll.status, 200, policyPoll.text);
+      const policyDelivery = policyPoll.json.deliveries[0];
+      if (!policyDelivery) break;
+      const policySnapshot = verifyBotSigned(policyDelivery.snapshot, {
+        purpose: 'bot-policy', issuer: keyset.issuer, audience: { kind: 'bot-node', nodeId }, keyset,
+        time: { now, lastTrustedNow: now, trusted: true }, verify: verifyEd25519,
+      });
+      assert.equal(policySnapshot.ok, true);
+      lastSnap = policySnapshot.value.payload;
+      const ackFields = {
+        operationId: policyDelivery.operationId, status: 'applied', resultRevision: policyDelivery.desiredRevision,
+        controlCursor: policyDelivery.cursor, error: null,
+      };
+      assert.equal((await botNodeRequest(server.port, 'POST', PLATFORM_BOT_NODE_CONTROL_ACKS_PATH, {
+        nodeId, nodeKey, body: { ...ackFields, resultDigest: sha256Hex(botNodeControlAckDigestBytes(nodeId, policyDelivery.desiredRevision, ackFields)) },
+      })).status, 200);
+      cursor = policyDelivery.cursor;
+    }
+    return lastSnap;
+  };
   let cursor = 0;
-  let granted = false;
-  for (let attempt = 0; attempt < 8 && !granted; attempt++) {
-    const policyPoll = await botNodeRequest(server.port, 'GET', PLATFORM_BOT_NODE_CONTROL_PATH, {
-      nodeId, nodeKey, poll: { afterCursor: cursor, reconcileOperationIds: [], waitMs: 0 },
-    });
-    assert.equal(policyPoll.status, 200, policyPoll.text);
-    const policyDelivery = policyPoll.json.deliveries[0];
-    if (!policyDelivery) break;
-    const policySnapshot = verifyBotSigned(policyDelivery.snapshot, {
-      purpose: 'bot-policy', issuer: keyset.issuer, audience: { kind: 'bot-node', nodeId }, keyset,
-      time: { now, lastTrustedNow: now, trusted: true }, verify: verifyEd25519,
-    });
-    assert.equal(policySnapshot.ok, true);
-    const bots = policySnapshot.value.payload.bots;
-    const grants = policySnapshot.value.payload.grants;
-    granted = bots.some(bot => bot.botId === personalBotId && bot.status === 'enabled')
-      && grants.some(grant => grant.botId === personalBotId && grant.accountId === alice.accountId
-        && grant.role === 'user' && grant.status === 'enabled');
-    const ackFields = {
-      operationId: policyDelivery.operationId, status: 'applied', resultRevision: policyDelivery.desiredRevision,
-      controlCursor: policyDelivery.cursor, error: null,
-    };
-    assert.equal((await botNodeRequest(server.port, 'POST', PLATFORM_BOT_NODE_CONTROL_ACKS_PATH, {
-      nodeId, nodeKey, body: { ...ackFields, resultDigest: sha256Hex(botNodeControlAckDigestBytes(nodeId, policyDelivery.desiredRevision, ackFields)) },
-    })).status, 200);
-    cursor = policyDelivery.cursor;
-  }
-  assert.equal(granted, true, 'personal Bot definition and owner grant must reach the node policy');
+  const lastSnap = await drainPolicy();
+  assert.ok(lastSnap);
+  assert.equal(
+    lastSnap.bots.some(bot => bot.botId === personalBotId && bot.status === 'enabled')
+      && lastSnap.grants.some(grant => grant.botId === personalBotId && grant.accountId === alice.accountId
+        && grant.role === 'user' && grant.status === 'enabled'),
+    true,
+    'personal Bot definition and owner grant must reach the node policy',
+  );
 
   const ready = await personalCall(alice, 'GET', PLATFORM_APP_PERSONAL_BOTS_PATH);
   assert.equal(ready.json.bots[0].state, 'ready');
@@ -1487,7 +1650,7 @@ test('personal Bot creation: eligibility, signed node apply, owner-only access, 
     nodeId, botId: personalBotId, registrationId: bob.registrationId,
   })).status, 403);
 
-  // Admin can stop a single personal Bot; access and the directory entry disappear while the quota is retained.
+  // Admin can stop a single user Bot; access and the directory entry disappear while the quota is retained.
   const disableRes = await sendHttp(server.port, 'POST', `/admin/users/${alice.accountId}/personal-bots`, new URLSearchParams({
     csrf: adminWeb.csrf, type: 'disable', nodeId, botId: personalBotId, expectedRevision: '1', operationId: platformId('op_'),
   }).toString(), { ...adminWeb.headers, 'Content-Type': 'application/x-www-form-urlencoded' });
@@ -1508,9 +1671,38 @@ test('personal Bot creation: eligibility, signed node apply, owner-only access, 
   assert.equal(deniedCreate.status, 409);
   assert.equal(deniedCreate.json.error, 'bot/personal-limit');
 
+  // Admin can re-enable the disabled user Bot and once policy is ACKed, access returns.
+  await drainPolicy();
+  const enableRes = await sendHttp(server.port, 'POST', `/admin/users/${alice.accountId}/personal-bots`, new URLSearchParams({
+    csrf: adminWeb.csrf, type: 'enable', nodeId, botId: personalBotId, expectedRevision: '2', operationId: platformId('op_'),
+  }).toString(), { ...adminWeb.headers, 'Content-Type': 'application/x-www-form-urlencoded' });
+  assert.equal(enableRes.status, 303, enableRes.text);
+  await drainPolicy();
+  const reenabled = await personalCall(alice, 'GET', PLATFORM_APP_PERSONAL_BOTS_PATH);
+  assert.equal(reenabled.json.bots[0].state, 'ready');
+  assert.equal((await personalCall(alice, 'POST', PLATFORM_BOT_CONNECT_PATH, {
+    nodeId, botId: personalBotId, registrationId: alice.registrationId,
+  })).status, 200);
+
   // Disabling self-creation leaves existing Bots usable, but blocks new ones once the quota is raised.
   assert.equal((await sendHttp(server.port, 'POST', `/admin/users/${alice.accountId}/personal-bots`, new URLSearchParams({
-    csrf: adminWeb.csrf, type: 'settings', target: `${nodeId}/researcher`, expectedRevision: '1', limit: '2', enabled: 'no',
+    csrf: adminWeb.csrf,
+    type: 'policy',
+    nodeId,
+    status: 'enabled',
+    canCreate: 'no',
+    limit: '2',
+    expectedRevision: '1',
+    permSearch: 'yes',
+    model0x0: 'mock/model',
+    defaultModel: 'mock/model',
+    maxDailyTokens: '200000',
+    maxDailyTurns: '100',
+    maxDailySearches: '50',
+    maxDailyBrowserPages: '100',
+    maxBrowserMinutesPerTurn: '5',
+    maxActiveSchedules: '5',
+    minScheduleIntervalSec: '1800',
   }).toString(), { ...adminWeb.headers, 'Content-Type': 'application/x-www-form-urlencoded' })).status, 303);
   const closed = await personalCall(alice, 'GET', PLATFORM_APP_PERSONAL_BOTS_PATH);
   assert.equal(closed.json.creation, null);

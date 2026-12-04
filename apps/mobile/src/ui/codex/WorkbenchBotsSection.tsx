@@ -2,7 +2,6 @@ import { useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import type { BotHomePrefsState, BotHomePrefsStore } from "../../store/bot-home-prefs.ts";
 import { canCreatePersonalBot, type BotStoreSnapshot } from "../../store/bot-store.ts";
-import { ManagedBotAppearanceSheet } from "../../screens/ManagedBotAppearanceSheet.tsx";
 import { botFolderMoveAction } from "./bot-folder-actions.ts";
 import { BotAvatar } from "./BotAvatar.tsx";
 import { BotContextMenu, type BotContextMenuTarget } from "./BotContextMenu.tsx";
@@ -42,7 +41,6 @@ export function WorkbenchBotsSection({
   const colors = useCodexColors();
   const fonts = useCodexFonts();
   const [menuTarget, setMenuTarget] = useState<BotContextMenuTarget | null>(null);
-  const [managedAppearanceKey, setManagedAppearanceKey] = useState<string | null>(null);
 
   if (prefs.workbenchKeys.length === 0) return null;
 
@@ -54,7 +52,6 @@ export function WorkbenchBotsSection({
 
   if (optedRows.length === 0) return null;
 
-  const managedAppearanceRow = optedRows.find(row => row.key === managedAppearanceKey && !row.isPersonal);
   const collapsed = prefs.workbenchBotsCollapsed;
   const onlineRows = optedRows.filter(row => row.status !== "offline");
   const offlineRows = optedRows.filter(row => row.status === "offline");
@@ -73,7 +70,6 @@ export function WorkbenchBotsSection({
       displayName: row.displayName,
       avatar: row.avatar,
       accessory: row.accessory,
-      isPersonal: row.isPersonal,
       canEditPersonal: false,
       canDeletePersonal: false,
       pinned: pinnedSet.has(row.key),
@@ -137,7 +133,7 @@ export function WorkbenchBotsSection({
                     {stateBadge ? <Badge label={stateBadge} tone="muted" /> : null}
                   </View>
                   <Text numberOfLines={1} style={text(fonts.tiny, { color: colors.textSecondary })}>
-                    {row.description.trim() || (row.isPersonal ? "个人 Bot · 主聊天" : "已授权 Bot · 主聊天")}
+                    {row.description.trim() || "我的 Bot · 主聊天"}
                   </Text>
                 </View>
               </Pressable>
@@ -184,10 +180,6 @@ export function WorkbenchBotsSection({
             onToast?.(`已从工作台移除「${target.displayName}」`, "info");
           });
         }}
-        onEditAppearance={menuTarget && !menuTarget.isPersonal && prefsStore ? () => {
-          setManagedAppearanceKey(menuTarget.key);
-          setMenuTarget(null);
-        } : undefined}
         onOpenMore={() => {
           if (!menuTarget) return;
           const target = menuTarget;
@@ -195,16 +187,6 @@ export function WorkbenchBotsSection({
           onOpenBot(target.nodeId, target.botId);
         }}
       />
-      {managedAppearanceRow && prefsStore ? (
-        <ManagedBotAppearanceSheet
-          key={managedAppearanceRow.key}
-          botKey={managedAppearanceRow.key}
-          name={managedAppearanceRow.displayName}
-          appearance={managedAppearanceRow}
-          prefsStore={prefsStore}
-          onClose={() => setManagedAppearanceKey(null)}
-        />
-      ) : null}
     </View>
   );
 }

@@ -118,6 +118,84 @@ export const BOT_MAX_GRANTS = 10_000;
 export const BOT_MAX_SUBJECT_EPOCHS = 10_000;
 export const BOT_MAX_REVOCATIONS = PLATFORM_MAX_REVOCATIONS;
 export const BOT_MAX_MODELS_PER_BOT = 64;
+export const BOT_MAX_MODELS_PER_NODE = 256;
+export const BOT_MAX_ACCOUNT_POLICIES = 10_000;
+export const BOT_MAX_USAGE_ACCOUNTS = 10_000;
+
+export const BOT_MODEL_SOURCES = ["config", "discovered"] as const;
+export type BotModelSource = (typeof BOT_MODEL_SOURCES)[number];
+export type BotAccountPolicyStatus = "enabled" | "disabled";
+
+export interface BotModelMetadata {
+  readonly id: string;
+  readonly displayName?: string;
+  readonly providerId?: string;
+  readonly inputModalities: readonly BotModelInputModality[];
+  readonly reasoningEfforts?: readonly BotReasoningEffort[];
+  readonly source: BotModelSource;
+}
+
+export interface BotNodeCapabilitiesReport {
+  readonly webSearch: boolean;
+  readonly webRead: boolean;
+  readonly browser: boolean;
+  readonly schedules: boolean;
+  readonly googleConnector: boolean;
+}
+
+export interface BotAccountPermissions {
+  readonly search: boolean;
+  readonly browser: boolean;
+  readonly schedules: boolean;
+  readonly connectors: boolean;
+}
+
+export interface BotAccountQuotas {
+  readonly maxDailyTokens: number;
+  readonly maxDailyTurns: number;
+  readonly maxDailySearches: number;
+  readonly maxDailyBrowserPages: number;
+  readonly maxBrowserMinutesPerTurn: number;
+  readonly maxActiveSchedules: number;
+  readonly minScheduleIntervalSec: number;
+}
+
+export const BOT_QUOTA_BOUNDS = {
+  maxDailyTokens: { min: 1, max: 1_000_000_000 },
+  maxDailyTurns: { min: 1, max: 100_000 },
+  maxDailySearches: { min: 1, max: 100_000 },
+  maxDailyBrowserPages: { min: 1, max: 100_000 },
+  maxBrowserMinutesPerTurn: { min: 1, max: 60 },
+  maxActiveSchedules: { min: 1, max: 100 },
+  minScheduleIntervalSec: { min: 60, max: 86_400 },
+} as const;
+
+export const DEFAULT_BOT_ACCOUNT_PERMISSIONS: BotAccountPermissions = {
+  search: true,
+  browser: false,
+  schedules: true,
+  connectors: false,
+};
+
+export const DEFAULT_BOT_ACCOUNT_QUOTAS: BotAccountQuotas = {
+  maxDailyTokens: 200_000,
+  maxDailyTurns: 100,
+  maxDailySearches: 50,
+  maxDailyBrowserPages: 100,
+  maxBrowserMinutesPerTurn: 5,
+  maxActiveSchedules: 5,
+  minScheduleIntervalSec: 1_800,
+};
+
+export interface BotAccountPolicyEntry {
+  readonly accountId: string;
+  readonly status: BotAccountPolicyStatus;
+  readonly permissions: BotAccountPermissions;
+  readonly allowedModels: readonly string[];
+  readonly defaultModel: string | null;
+  readonly quotas: BotAccountQuotas;
+  readonly policyRevision: number;
+}
 
 // ---------------------------------------------------------------------------
 // Deterministic scope key helpers
@@ -384,6 +462,7 @@ export interface BotNodePolicySnapshot {
   readonly expiresAt: number;
   readonly bots: readonly BotDefinitionPolicyEntry[];
   readonly grants: readonly BotGrantEntry[];
+  readonly accountPolicies: readonly BotAccountPolicyEntry[];
   readonly subjectEpochs: readonly BotSubjectEpochEntry[];
   readonly revokedLoginSessions: readonly BotLoginRevocation[];
 }
@@ -946,7 +1025,7 @@ const checkBotDefinitionPolicyEntry: Check = v =>
     botId: isBotId,
     status: oneOf(["enabled", "disabled"]),
     definitionRevision: positiveInt,
-    allowedModels: checkArray<string>(isModelId, m => m, BOT_MAX_MODELS_PER_BOT),
+    allowedModels: checkArray<string>(isModelId, m => m, BOT_MAX_MODELS_PER_NODE),
     ...(isPlainRecord(v) && Object.hasOwn(v, "capabilityPacks")
       ? { capabilityPacks: checkArray<string>(checkBotCapabilityPack, p => p, BOT_CAPABILITY_PACKS.length) }
       : {}),
@@ -985,6 +1064,90 @@ const checkBotLoginRevocation: Check = v => {
 const botSubjectKey = (s: BotSubject): string =>
   [s.nodeId, s.botId, s.accountId, s.registrationId, s.deviceId].join(":");
 
+const isBool: Check = v => typeof v === "boolean";
+const boundedInt = (min: number, max: number): Check => v =>
+  platformInteger(v) && (v as number) >= min && (v as number) <= max;
+const isProviderId: Check = v =>
+  typeof v === "string" && /^[a-z0-9][a-z0-9._-]{0,63}$/i.test(v);
+
+export const checkBotModelMetadata: Check = v => {
+  if (!isPlainRecord(v)) return false;
+  const fields: Record<string, Check> = {
+    id: isModelId,
+    inputModalities: list =>
+      checkArray<string>(oneOf(BOT_MODEL_INPUT_MODALITIES), m => m, BOT_MODEL_INPUT_MODALITIES.length)(list) &&
+      (list as readonly string[]).includes("text"),
+    source: oneOf(BOT_MODEL_SOURCES),
+    ...(Object.hasOwn(v, "displayName") ? { displayName: safeDisplayName } : {}),
+    ...(Object.hasOwn(v, "providerId") ? { providerId: isProviderId } : {}),
+    ...(Object.hasOwn(v, "reasoningEfforts")
+      ? {
+          reasoningEfforts: list =>
+            checkArray<string>(oneOf(BOT_REASONING_EFFORTS), e => e, BOT_REASONING_EFFORTS.length)(list) &&
+            (list as readonly string[]).length > 0,
+        }
+      : {}),
+  };
+  return platformExact(v, fields);
+};
+
+export const checkBotNodeCapabilitiesReport: Check = v =>
+  platformExact(v, {
+    webSearch: isBool,
+    webRead: isBool,
+    browser: isBool,
+    schedules: isBool,
+    googleConnector: isBool,
+  });
+
+export const checkBotAccountPermissions: Check = v =>
+  platformExact(v, {
+    search: isBool,
+    browser: isBool,
+    schedules: isBool,
+    connectors: isBool,
+  });
+
+export const checkBotAccountQuotas: Check = v =>
+  platformExact(v, {
+    maxDailyTokens: boundedInt(BOT_QUOTA_BOUNDS.maxDailyTokens.min, BOT_QUOTA_BOUNDS.maxDailyTokens.max),
+    maxDailyTurns: boundedInt(BOT_QUOTA_BOUNDS.maxDailyTurns.min, BOT_QUOTA_BOUNDS.maxDailyTurns.max),
+    maxDailySearches: boundedInt(BOT_QUOTA_BOUNDS.maxDailySearches.min, BOT_QUOTA_BOUNDS.maxDailySearches.max),
+    maxDailyBrowserPages: boundedInt(BOT_QUOTA_BOUNDS.maxDailyBrowserPages.min, BOT_QUOTA_BOUNDS.maxDailyBrowserPages.max),
+    maxBrowserMinutesPerTurn: boundedInt(BOT_QUOTA_BOUNDS.maxBrowserMinutesPerTurn.min, BOT_QUOTA_BOUNDS.maxBrowserMinutesPerTurn.max),
+    maxActiveSchedules: boundedInt(BOT_QUOTA_BOUNDS.maxActiveSchedules.min, BOT_QUOTA_BOUNDS.maxActiveSchedules.max),
+    minScheduleIntervalSec: boundedInt(BOT_QUOTA_BOUNDS.minScheduleIntervalSec.min, BOT_QUOTA_BOUNDS.minScheduleIntervalSec.max),
+  });
+
+export const checkBotAccountPolicyEntry: Check = v => {
+  if (
+    !platformExact(v, {
+      accountId: isAccountId,
+      status: oneOf(["enabled", "disabled"]),
+      permissions: checkBotAccountPermissions,
+      allowedModels: checkArray<string>(isModelId, m => m, BOT_MAX_MODELS_PER_NODE),
+      defaultModel: nullable(isModelId),
+      quotas: checkBotAccountQuotas,
+      policyRevision: positiveInt,
+    })
+  ) {
+    return false;
+  }
+  const entry = v as BotAccountPolicyEntry;
+  return entry.defaultModel === null || entry.allowedModels.includes(entry.defaultModel);
+};
+
+export const parseBotModelMetadata = (v: unknown): BotModelMetadata | null =>
+  platformParseData<BotModelMetadata>(v, checkBotModelMetadata);
+export const parseBotNodeCapabilitiesReport = (v: unknown): BotNodeCapabilitiesReport | null =>
+  platformParseData<BotNodeCapabilitiesReport>(v, checkBotNodeCapabilitiesReport);
+export const parseBotAccountPermissions = (v: unknown): BotAccountPermissions | null =>
+  platformParseData<BotAccountPermissions>(v, checkBotAccountPermissions);
+export const parseBotAccountQuotas = (v: unknown): BotAccountQuotas | null =>
+  platformParseData<BotAccountQuotas>(v, checkBotAccountQuotas);
+export const parseBotAccountPolicyEntry = (v: unknown): BotAccountPolicyEntry | null =>
+  platformParseData<BotAccountPolicyEntry>(v, checkBotAccountPolicyEntry);
+
 const checkBotNodePolicySnapshot: Check = v => {
   if (
     !platformExact(v, {
@@ -1005,6 +1168,11 @@ const checkBotNodePolicySnapshot: Check = v => {
         checkBotGrantEntry,
         g => `${g.botId}:${g.accountId}`,
         BOT_MAX_GRANTS,
+      ),
+      accountPolicies: checkArray<BotAccountPolicyEntry>(
+        checkBotAccountPolicyEntry,
+        a => a.accountId,
+        BOT_MAX_ACCOUNT_POLICIES,
       ),
       subjectEpochs: checkArray<BotSubjectEpochEntry>(
         checkBotSubjectEpochEntry,
@@ -1228,10 +1396,9 @@ export const checkBotDescriptor: Check = v =>
     avatar: nullable(safeAvatar),
     status: oneOf(["enabled", "disabled"]),
     definitionRevision: positiveInt,
-    allowedModels: checkArray<string>(isModelId, m => m, BOT_MAX_MODELS_PER_BOT),
+    allowedModels: checkArray<string>(isModelId, m => m, BOT_MAX_MODELS_PER_NODE),
     capabilityPacks: checkArray<string>(checkBotCapabilityPack, p => p, BOT_CAPABILITY_PACKS.length),
   }) &&
-  (v as BotDescriptor).allowedModels.length > 0 &&
   (v as BotDescriptor).capabilityPacks.includes("core");
 
 export const parseBotDescriptor = (v: unknown): BotDescriptor | null =>

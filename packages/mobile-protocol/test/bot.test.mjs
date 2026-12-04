@@ -32,9 +32,12 @@ import {
   PLATFORM_BOT_NODE_CHALLENGES_PATH,
   PLATFORM_BOT_NODE_CONTROL_ACKS_PATH,
   PLATFORM_BOT_NODE_CONTROL_PATH,
+  DEFAULT_BOT_ACCOUNT_PERMISSIONS,
+  DEFAULT_BOT_ACCOUNT_QUOTAS,
   PLATFORM_BOT_NODE_PUSH_EVENTS_PATH,
   PLATFORM_BOT_NODE_REGISTER_PATH,
   PLATFORM_BOT_NODE_REPORT_PATH,
+  PLATFORM_BOT_NODE_USAGE_PATH,
   PLATFORM_BOT_NODE_PERSONAL_SYNC_PATH,
   b64urlEncode,
   base64Encode,
@@ -80,8 +83,15 @@ import {
   parseBotNodePolicySnapshot,
   parseBotNodeRegisterRequest,
   parseBotNodeRegisterResponse,
+  parseBotAccountPermissions,
+  parseBotAccountPolicyEntry,
+  parseBotAccountQuotas,
+  parseBotModelMetadata,
+  parseBotNodeCapabilitiesReport,
   parseBotNodeReportRequest,
   parseBotNodeReportResponse,
+  parseBotNodeUsageReportRequest,
+  parseBotNodeUsageReportResponse,
   parseBotPushEventRequest,
   parseBotPushEventResponse,
   parseBotPushPreferencesRequest,
@@ -232,6 +242,17 @@ function makeFixture() {
         role: "user",
         status: "enabled",
         grantEpoch: 1,
+      },
+    ],
+    accountPolicies: [
+      {
+        accountId,
+        status: "enabled",
+        permissions: { ...DEFAULT_BOT_ACCOUNT_PERMISSIONS, browser: true, connectors: true },
+        allowedModels: ["openai/gpt-4.1-mini", "ollama/qwen3:8b"],
+        defaultModel: "openai/gpt-4.1-mini",
+        quotas: { ...DEFAULT_BOT_ACCOUNT_QUOTAS },
+        policyRevision: 1,
       },
     ],
     subjectEpochs: [
@@ -912,12 +933,72 @@ describe("bot/v1 cross-platform wire protocol", () => {
     assert.equal(parseBotDescriptor({ ...descriptor, systemPrompt: "secret" }), null);
     assert.equal(parseBotDescriptor({ ...descriptor, apiKey: "sk-123" }), null);
 
-    const reportReq = { schemaVersion: 1, reportRevision: 1, bots: [descriptor] };
+    const reportReq = {
+      schemaVersion: 1,
+      reportRevision: 1,
+      capabilities: { webSearch: true, webRead: true, browser: false, schedules: true, googleConnector: false },
+      models: [
+        {
+          id: "magpie/gpt-5",
+          displayName: "GPT-5",
+          providerId: "magpie",
+          inputModalities: ["text", "image"],
+          reasoningEfforts: ["low", "medium", "high"],
+          source: "discovered",
+        },
+      ],
+    };
     assert.deepEqual(parseBotNodeReportRequest(reportReq), reportReq);
-    assert.equal(parseBotNodeReportRequest({ ...reportReq, bots: [{ ...descriptor, systemPrompt: "leak" }] }), null);
+    // Sensitive fields like apiKey MUST be rejected
+    assert.equal(parseBotNodeReportRequest({ ...reportReq, models: [{ ...reportReq.models[0], apiKey: "leak" }] }), null);
+    assert.equal(parseBotNodeReportRequest({ ...reportReq, models: [{ ...reportReq.models[0], inputModalities: ["image"] }] }), null);
     assert.deepEqual(
       parseBotNodeReportResponse({ schemaVersion: 1, nodeId: fx.nodeId, reportRevision: 1, acceptedCount: 1, reportedAt: fx.now }),
       { schemaVersion: 1, nodeId: fx.nodeId, reportRevision: 1, acceptedCount: 1, reportedAt: fx.now },
+    );
+
+    // Node daily usage report (UTC dayKey)
+    assert.equal(PLATFORM_BOT_NODE_USAGE_PATH, "/api/v1/bot-nodes/usage");
+    const usageReq = {
+      schemaVersion: 1,
+      dayKey: "2026-12-04",
+      accounts: [
+        {
+          accountId: fx.accountId,
+          turnsCount: 12,
+          tokensUsed: 42_100,
+          searchCalls: 5,
+          browserPages: 3,
+          activeSchedules: 2,
+          updatedAt: fx.now,
+        },
+      ],
+    };
+    assert.deepEqual(parseBotNodeUsageReportRequest(usageReq), usageReq);
+    assert.equal(parseBotNodeUsageReportRequest({ ...usageReq, dayKey: "2026-02-30" }), null);
+    assert.equal(parseBotNodeUsageReportRequest({ ...usageReq, accounts: [{ ...usageReq.accounts[0], tokensUsed: -1 }] }), null);
+    assert.deepEqual(
+      parseBotNodeUsageReportResponse({ schemaVersion: 1, nodeId: fx.nodeId, dayKey: "2026-12-04", acceptedCount: 1, reportedAt: fx.now }),
+      { schemaVersion: 1, nodeId: fx.nodeId, dayKey: "2026-12-04", acceptedCount: 1, reportedAt: fx.now },
+    );
+
+    // Account policy parsers
+    assert.deepEqual(parseBotAccountPermissions(DEFAULT_BOT_ACCOUNT_PERMISSIONS), DEFAULT_BOT_ACCOUNT_PERMISSIONS);
+    assert.deepEqual(parseBotAccountQuotas(DEFAULT_BOT_ACCOUNT_QUOTAS), DEFAULT_BOT_ACCOUNT_QUOTAS);
+    assert.equal(parseBotAccountQuotas({ ...DEFAULT_BOT_ACCOUNT_QUOTAS, maxDailyTokens: 0 }), null);
+    assert.deepEqual(parseBotModelMetadata(reportReq.models[0]), reportReq.models[0]);
+    assert.deepEqual(parseBotNodeCapabilitiesReport(reportReq.capabilities), reportReq.capabilities);
+    assert.equal(
+      parseBotAccountPolicyEntry({
+        accountId: fx.accountId,
+        status: "enabled",
+        permissions: DEFAULT_BOT_ACCOUNT_PERMISSIONS,
+        allowedModels: ["magpie/gpt-5"],
+        defaultModel: "magpie/other",
+        quotas: DEFAULT_BOT_ACCOUNT_QUOTAS,
+        policyRevision: 1,
+      }),
+      null,
     );
 
     const pollReq = { afterCursor: 0, reconcileOperationIds: [], waitMs: 25_000 };
@@ -1122,7 +1203,7 @@ describe("personal Bot protocol", () => {
     const payload = {
       schemaVersion: 1, platformId: "platform_fixture", nodeId: `bn_${"d".repeat(32)}`,
       operationId: `op_${b64urlEncode(randomBytes(16))}`, botId: "personal_x", ownerAccountId: `acc_${b64urlEncode(randomBytes(16))}`,
-      templateId: "researcher", revision: 1, issuedAt: 1_800_000_000_000, expiresAt: 1_800_000_000_000 + 120_000,
+      revision: 1, issuedAt: 1_800_000_000_000, expiresAt: 1_800_000_000_000 + 120_000,
       change: { type: "upsert", displayName: "X", avatar: "wave:teal" },
     };
     const first = Buffer.from(botPersonalCommandSigningBytes(payload));
@@ -1136,11 +1217,11 @@ describe("personal Bot protocol", () => {
     assert.deepEqual(parseBotPersonalNodeSyncResponse(response), response);
     assert.equal(parseBotPersonalNodeSyncResponse({ ...response, commands: [{ ...response.commands[0], signature: "short" }] }), null);
     const request = {
-      schemaVersion: 1, templateId: "researcher",
+      schemaVersion: 1,
       acknowledgements: [{ operationId: payload.operationId, botId: payload.botId, revision: 1,
         status: "applied", descriptor: {
           botId: payload.botId, displayName: "X", description: "", avatar: "wave:teal", status: "enabled",
-          definitionRevision: 1, allowedModels: ["mock/model"], capabilityPacks: ["core", "search"],
+          definitionRevision: 1, allowedModels: [], capabilityPacks: ["core"],
         }, error: null }],
     };
     assert.deepEqual(parseBotPersonalNodeSyncRequest(request), request);

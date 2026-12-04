@@ -11,6 +11,7 @@ import { BotError, base64Decode, botMainThreadId } from "@dsh-mobile/protocol";
 import {
   BotBrowserManager,
   BotLedger,
+  BotModelCatalogManager,
   BotSandboxFs,
   assembleBotTools,
   assertNoForbiddenTools,
@@ -18,7 +19,6 @@ import {
   checkDomainPolicy,
   cleanupStaleChromiumLocks,
   isPublicUnicastIp,
-  projectBotCatalog,
   startEgressFilterProxy,
   validateBotRuntimeConfig,
 } from "../lib/index.js";
@@ -56,6 +56,12 @@ function makeScope(nodeId, botId, accountId, overrides = {}) {
     threadId: botMainThreadId(botId, accountId),
     botGrantEpoch: 1,
     allowedModels: ["mock/m2"],
+    permissions: {
+      search: false,
+      browser: true,
+      schedules: false,
+      connectors: false,
+    },
     capabilityPacks: ["core", "browser"],
     quotas: {
       maxActiveSchedules: 5,
@@ -63,6 +69,7 @@ function makeScope(nodeId, botId, accountId, overrides = {}) {
       maxBrowserMinutesPerTurn: 5,
       maxDailyTurns: 100,
       maxDailyTokens: 200_000,
+      maxDailySearches: 50,
       maxDailyBrowserPages: 50,
     },
     ...overrides,
@@ -832,27 +839,17 @@ describe("M2 isolated read-only browser policy, egress controls, isolation, quot
           platformId: "plat_test",
           platformOrigin: "https://platform.example.com",
           dataDir: dir,
+          systemPrompt: "LOCAL_PROMPT",
           browser: {
             enabled: true,
             maxConcurrentContexts: 3,
             executablePath: "/secret/local/chrome-path",
             blockedDomains: ["secret-internal.example.com"],
           },
-          bots: [
-            {
-              botId: "bot_dl",
-              displayName: "Browser Bot",
-              description: "Read-only browser bot",
-              definitionRevision: 1,
-              systemPrompt: "LOCAL_PROMPT",
-              defaultModel: "mock/m2",
-              allowedModels: ["mock/m2"],
-              capabilityPacks: ["core", "browser"],
-            },
-          ],
+          models: [{ id: "mock/m2" }],
         });
-        const catalog = projectBotCatalog(cfg);
-        assert.deepEqual(catalog[0].capabilityPacks, ["core", "browser"]);
+        const catalog = new BotModelCatalogManager({ config: cfg }).listModels();
+        assert.deepEqual(catalog.map(m => m.id), ["mock/m2"]);
         const catalogJson = JSON.stringify(catalog);
         assert.equal(catalogJson.includes("/secret/local/chrome-path"), false);
         assert.equal(catalogJson.includes("secret-internal.example.com"), false);

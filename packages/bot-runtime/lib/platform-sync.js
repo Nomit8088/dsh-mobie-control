@@ -1,9 +1,9 @@
 import { randomBytes, sign as cryptoSign } from "node:crypto";
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
-import { BOT_CONTROL_MAX_WAIT_MS, BOT_NODE_IDENTITY_HEADER, BOT_NODE_POLL_HEADER, BOT_NODE_PROOF_HEADER, BOT_PERSONAL_SYNC_BATCH, BotError, PLATFORM_BOT_NODE_CHALLENGES_PATH, PLATFORM_BOT_NODE_CONNECTIONS_PATH, PLATFORM_BOT_NODE_CONTROL_ACKS_PATH, PLATFORM_BOT_NODE_CONTROL_PATH, PLATFORM_BOT_NODE_PERSONAL_SYNC_PATH, PLATFORM_BOT_NODE_PUSH_EVENTS_PATH, PLATFORM_BOT_NODE_REGISTER_PATH, PLATFORM_BOT_NODE_REPORT_PATH, PLATFORM_TIME_PATH, advancePlatformTime, b64urlDecode, b64urlEncode, botCanonicalJson, botNodeControlAckDigestBytes, botNodeHttpProofSigningBytes, botPersonalCommandSigningBytes, checkPlatformWindow, parseBotConnectionSearchResponse, parseBotNodeControlAckRequest, parseBotNodeControlPollResponse, parseBotNodeHttpChallenge, parseBotNodeRegisterResponse, parseBotNodeReportResponse, parseBotPersonalNodeSyncResponse, parseBotPushEventResponse, parseBotSigned, parsePlatformSigned, platformCanonicalJson, verifyBotSigned, verifyPlatformTimeResponse, PLATFORM_TRUST_KEYS_PATH, applyTrustBundle, bootstrapTrust, trustEffectiveKeyset, verifyBotPersonalCommand, } from "@dsh-mobile/protocol";
+import { BOT_CONTROL_MAX_WAIT_MS, BOT_NODE_IDENTITY_HEADER, BOT_NODE_POLL_HEADER, BOT_NODE_PROOF_HEADER, BOT_PERSONAL_SYNC_BATCH, BotError, PLATFORM_BOT_NODE_CHALLENGES_PATH, PLATFORM_BOT_NODE_CONNECTIONS_PATH, PLATFORM_BOT_NODE_CONTROL_ACKS_PATH, PLATFORM_BOT_NODE_CONTROL_PATH, PLATFORM_BOT_NODE_PERSONAL_SYNC_PATH, PLATFORM_BOT_NODE_PUSH_EVENTS_PATH, PLATFORM_BOT_NODE_REGISTER_PATH, PLATFORM_BOT_NODE_REPORT_PATH, PLATFORM_BOT_NODE_USAGE_PATH, PLATFORM_TIME_PATH, advancePlatformTime, b64urlDecode, b64urlEncode, botCanonicalJson, botNodeControlAckDigestBytes, botNodeHttpProofSigningBytes, botPersonalCommandSigningBytes, checkPlatformWindow, parseBotConnectionSearchResponse, parseBotNodeControlAckRequest, parseBotNodeControlPollResponse, parseBotNodeHttpChallenge, parseBotNodeRegisterResponse, parseBotNodeReportResponse, parseBotNodeUsageReportResponse, parseBotPersonalNodeSyncResponse, parseBotPushEventResponse, parseBotSigned, parsePlatformSigned, platformCanonicalJson, verifyBotSigned, verifyPlatformTimeResponse, PLATFORM_TRUST_KEYS_PATH, applyTrustBundle, bootstrapTrust, trustEffectiveKeyset, verifyBotPersonalCommand, } from "@dsh-mobile/protocol";
 import { nodeSha256Hex, nodeVerifyEd25519, } from "./admission.js";
-import { getPersonalBotTemplate, projectBotCatalog } from "./config.js";
+import { utcDayKey } from "./ledger.js";
 import { BOT_RUNTIME_VERSION } from "./types.js";
 const MAX_RESPONSE_BYTES = 1024 * 1024;
 const REQUEST_TIMEOUT_MS = 32_000;
@@ -14,6 +14,7 @@ const DEFAULT_TRUST_REFRESH_MS = 60_000;
 const MAX_CONSUMED_TIME_CHALLENGES = 128;
 const PERSONAL_POLICY_POLL_WAIT_MS = 4_000;
 const PERSONAL_REQUEST_TIMEOUT_MS = 5_000;
+const USAGE_REPORT_DEBOUNCE_MS = 2_000;
 export class PlatformSyncHttpError extends Error {
     status;
     code;
@@ -47,6 +48,8 @@ export class BotPlatformSync {
     #nodeKeyPair;
     #ledger;
     #admission;
+    #modelCatalog;
+    #getNodeCapabilities;
     #runtimeVersion;
     #pollWaitMs;
     #initialRetryMs;
@@ -64,6 +67,9 @@ export class BotPlatformSync {
     #timeAnchor = null;
     #lastTrustSyncMonotonic = -Infinity;
     #lastReportedCatalogDigest = null;
+    #lastReportedUsageDigest = null;
+    #usageDirty = false;
+    #usageTimer = null;
     #nodeApproved = false;
     #personalSyncUnsupported = false;
     #personalSyncInFlight = null;
@@ -75,6 +81,8 @@ export class BotPlatformSync {
         this.#nodeKeyPair = options.nodeKeyPair;
         this.#ledger = options.ledger;
         this.#admission = options.admission;
+        this.#modelCatalog = options.modelCatalog ?? options.admission.modelCatalog;
+        this.#getNodeCapabilities = options.getNodeCapabilities ?? (() => options.admission.getNodeCapabilities());
         this.#runtimeVersion = options.runtimeVersion ?? BOT_RUNTIME_VERSION;
         this.#pollWaitMs = Math.max(0, Math.min(options.pollWaitMs ?? DEFAULT_POLL_WAIT_MS, BOT_CONTROL_MAX_WAIT_MS));
         this.#initialRetryMs = options.initialRetryMs ?? DEFAULT_INITIAL_RETRY_MS;
@@ -385,8 +393,9 @@ export class BotPlatformSync {
         return parsed;
     }
     async reportCatalog(signal, force = false) {
-        const bots = projectBotCatalog(this.#config);
-        const catalogDigest = nodeSha256Hex(Buffer.from(botCanonicalJson(bots), "utf8"));
+        const capabilities = this.#getNodeCapabilities();
+        const models = this.#modelCatalog.listModels();
+        const catalogDigest = nodeSha256Hex(Buffer.from(botCanonicalJson({ capabilities, models }), "utf8"));
         if (!force && this.#lastReportedCatalogDigest === catalogDigest) {
             return null;
         }
@@ -395,7 +404,8 @@ export class BotPlatformSync {
         const body = {
             schemaVersion: 1,
             reportRevision: nextRev,
-            bots,
+            capabilities,
+            models,
         };
         const res = await this.authenticatedNodeRequest({
             path: PLATFORM_BOT_NODE_REPORT_PATH,
@@ -410,6 +420,80 @@ export class BotPlatformSync {
         this.#ledger.setLastReportRevision(parsed.reportRevision, Math.floor(this.#getWallClockMs()));
         this.#lastReportedCatalogDigest = catalogDigest;
         return parsed;
+    }
+    /**
+     * Notifies the synchronizer that the local model pool or node capabilities changed
+     * (for example after a periodic Magpie `/v1/models` refresh) and schedules an immediate re-report.
+     */
+    triggerCatalogReport() {
+        this.#lastReportedCatalogDigest = null;
+        if (this.#running && this.#nodeApproved) {
+            void this.reportCatalog(this.#abortController?.signal).catch(err => {
+                if (!this.#abortController?.signal.aborted) {
+                    this.#onSyncError?.(err, "catalog-report");
+                }
+            });
+        }
+    }
+    /**
+     * Reports today's UTC sanitized account usage counters to Gateway for display in the console.
+     * Contains strictly numeric counts — zero conversation text, prompts, URLs, or model outputs.
+     */
+    async reportUsage(signal, force = false) {
+        const trusted = this.getTrustedTime();
+        const now = trusted.trusted ? trusted.now : Math.floor(this.#getWallClockMs());
+        const dayKey = utcDayKey(now);
+        const accounts = this.#ledger.listAccountDailyUsageForDay(dayKey, now);
+        const digestPayload = {
+            dayKey,
+            accounts: accounts.map(a => ({
+                accountId: a.accountId,
+                turnsCount: a.turnsCount,
+                tokensUsed: a.tokensUsed,
+                searchCalls: a.searchCalls,
+                browserPages: a.browserPages,
+                activeSchedules: a.activeSchedules,
+            })),
+        };
+        const usageDigest = nodeSha256Hex(Buffer.from(botCanonicalJson(digestPayload), "utf8"));
+        if (!force && this.#lastReportedUsageDigest === usageDigest) {
+            this.#usageDirty = false;
+            return null;
+        }
+        const body = {
+            schemaVersion: 1,
+            dayKey,
+            accounts,
+        };
+        const res = await this.authenticatedNodeRequest({
+            path: PLATFORM_BOT_NODE_USAGE_PATH,
+            method: "POST",
+            purpose: "bot-node-control",
+            body,
+            signal,
+        });
+        const parsed = parseBotNodeUsageReportResponse(res.body);
+        if (!parsed)
+            throw new BotError("authority/unavailable", "invalid bot-node usage report response");
+        this.#lastReportedUsageDigest = usageDigest;
+        this.#usageDirty = false;
+        return parsed;
+    }
+    scheduleUsageReport() {
+        this.#usageDirty = true;
+        if (!this.#running || !this.#nodeApproved || this.#usageTimer)
+            return;
+        this.#usageTimer = setTimeout(() => {
+            this.#usageTimer = null;
+            if (!this.#running || !this.#nodeApproved)
+                return;
+            void this.reportUsage(this.#abortController?.signal).catch(err => {
+                if (!this.#abortController?.signal.aborted) {
+                    this.#onSyncError?.(err, "usage-report");
+                }
+            });
+        }, USAGE_REPORT_DEBOUNCE_MS);
+        this.#usageTimer.unref?.();
     }
     async processDelivery(delivery, signal) {
         let ackStatus = "applied";
@@ -502,7 +586,7 @@ export class BotPlatformSync {
         }
         return parsed;
     }
-    async processPersonalCommand(signed, templateId) {
+    async processPersonalCommand(signed) {
         const command = signed.payload;
         if (command.nodeId !== this.#config.nodeId || command.platformId !== this.#config.platformId) {
             throw new BotError("auth/invalid", "personal Bot command scope mismatch");
@@ -515,13 +599,11 @@ export class BotPlatformSync {
         if (!verified.ok) {
             throw new BotError(verified.error === "auth/invalid" ? "auth/invalid" : "auth/expired", "invalid personal Bot command signature, signing key or freshness");
         }
-        const { schemaVersion, platformId, nodeId, operationId, botId, templateId: commandTemplateId, ownerAccountId, revision, change } = command;
+        const { schemaVersion, platformId, nodeId, operationId, botId, ownerAccountId, revision, change } = command;
         const digest = nodeSha256Hex(Buffer.from(botCanonicalJson({
-            schemaVersion, platformId, nodeId, operationId, botId, templateId: commandTemplateId, ownerAccountId, revision, change,
+            schemaVersion, platformId, nodeId, operationId, botId, ownerAccountId, revision, change,
         }), "utf8"));
-        const templateAvailable = commandTemplateId === templateId &&
-            getPersonalBotTemplate(this.#config)?.botId === templateId && !this.#config.bots.some(bot => bot.botId === botId);
-        const definition = this.#ledger.beginPersonalOperation(command, digest, templateId, templateAvailable);
+        const definition = this.#ledger.beginPersonalOperation(command, digest);
         if (!definition)
             return;
         let descriptor;
@@ -542,11 +624,11 @@ export class BotPlatformSync {
         this.#ledger.finishPersonalOperation({ operationId, botId, revision, status: "applied", descriptor, error: null });
     }
     async syncPersonalOnce(signal) {
-        if (!this.#config.personalBotTemplateId || this.#personalSyncUnsupported)
+        if (this.#personalSyncUnsupported)
             return;
         if (this.#personalSyncInFlight)
             return this.#personalSyncInFlight;
-        this.#personalSyncInFlight = this.exchangePersonal(this.#config.personalBotTemplateId, signal);
+        this.#personalSyncInFlight = this.exchangePersonal(signal);
         try {
             await this.#personalSyncInFlight;
         }
@@ -554,9 +636,9 @@ export class BotPlatformSync {
             this.#personalSyncInFlight = null;
         }
     }
-    async exchangePersonal(templateId, signal) {
-        const acknowledgements = this.#ledger.listPersonalAcknowledgements(this.#config.platformId, this.#config.nodeId, templateId, BOT_PERSONAL_SYNC_BATCH);
-        const body = { schemaVersion: 1, templateId, acknowledgements };
+    async exchangePersonal(signal) {
+        const acknowledgements = this.#ledger.listPersonalAcknowledgements(this.#config.platformId, this.#config.nodeId, BOT_PERSONAL_SYNC_BATCH);
+        const body = { schemaVersion: 1, acknowledgements };
         const timeout = AbortSignal.timeout(PERSONAL_REQUEST_TIMEOUT_MS);
         let response;
         try {
@@ -583,7 +665,7 @@ export class BotPlatformSync {
             if (signal?.aborted)
                 break;
             try {
-                await this.processPersonalCommand(command, templateId);
+                await this.processPersonalCommand(command);
             }
             catch (error) {
                 this.#onSyncError?.(error, "personal-command");
@@ -659,6 +741,10 @@ export class BotPlatformSync {
     }
     async stop() {
         this.#running = false;
+        if (this.#usageTimer) {
+            clearTimeout(this.#usageTimer);
+            this.#usageTimer = null;
+        }
         this.#abortController?.abort();
         if (this.#loopPromise) {
             await this.#loopPromise.catch(() => { });
@@ -681,7 +767,7 @@ export class BotPlatformSync {
                     await this.registerNode(signal);
                     registered = true;
                 }
-                if (this.#nodeApproved && this.#lastReportedCatalogDigest === null) {
+                if (this.#nodeApproved) {
                     try {
                         await this.reportCatalog(signal);
                     }
@@ -692,7 +778,16 @@ export class BotPlatformSync {
                         this.#nodeApproved = false;
                     }
                 }
-                const personalEnabled = this.#config.personalBotTemplateId && !this.#personalSyncUnsupported;
+                if (this.#nodeApproved && (this.#usageDirty || this.#lastReportedUsageDigest === null)) {
+                    try {
+                        await this.reportUsage(signal);
+                    }
+                    catch (err) {
+                        if (!signal.aborted)
+                            this.#onSyncError?.(err, "usage-report");
+                    }
+                }
+                const personalEnabled = !this.#personalSyncUnsupported;
                 const waitMs = personalEnabled ? Math.min(this.#pollWaitMs, PERSONAL_POLICY_POLL_WAIT_MS) : this.#pollWaitMs;
                 const polled = await this.pollOnce(waitMs, signal);
                 // If approval just transitioned via policy snapshot, report catalog immediately

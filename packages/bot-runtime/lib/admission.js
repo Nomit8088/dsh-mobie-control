@@ -1,6 +1,7 @@
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, sign as cryptoSign, verify as cryptoVerify, } from "node:crypto";
 import { BOT_CAP_BROWSER, BOT_CAP_CHAT_FEATURES, BOT_CAP_PERSONAL_SETTINGS, BOT_CAP_GOOGLE_CONNECTION, BOT_CAP_REASONING, BOT_CAP_RECENT_HISTORY, BOT_CAP_SCHEDULES, BOT_CAP_SEARCH, BOT_CAP_TURN_SOURCES, BOT_CAP_TURN_STATUS, BOT_CHAT_ATTACHMENT_MIME_TYPES, BOT_DEFAULT_LIMITS, BOT_PROTOCOL_PATH, BOT_PROTOCOL_VERSION, BotError, PLATFORM_CHALLENGE_LIFETIME_MS, b64urlDecode, b64urlEncode, botAuthEpochsEqual, botMainThreadId, botSigningBytes, checkPlatformTime, computeBotBindingId, computeBotOfferDigest, isBotChatImageMimeType, parseBotHandshakeFrame, verifyBotAppProof, verifyBotNodeProof, verifyBotSigned, } from "@dsh-mobile/protocol";
-import { botModelSupportsImages, getEffectiveBotDefinition, resolveBotDefaultModel, resolveBotQuotas, } from "./config.js";
+import { getEffectiveBotDefinition, resolveEffectiveQuotas, } from "./config.js";
+import { BotModelCatalogManager } from "./model-catalog.js";
 // ---------------------------------------------------------------------------
 // Node.js Ed25519 / SHA-256 adapters for @dsh-mobile/protocol callbacks
 // ---------------------------------------------------------------------------
@@ -34,6 +35,13 @@ export function signBotEnvelope(unsigned, privateKey) {
         signature: b64urlEncode(sig),
     };
 }
+const DEFAULT_NODE_CAPABILITIES = {
+    webSearch: false,
+    webRead: false,
+    browser: false,
+    schedules: true,
+    googleConnector: false,
+};
 function rejectStep(code, message) {
     return {
         ok: false,
@@ -47,16 +55,17 @@ function rejectStep(code, message) {
  * Responsibilities:
  * - Verifies Gateway-signed `BotNodePolicySnapshot` and caches verified policy
  *   signature while synchronously re-checking clock monotonicity, snapshot TTL,
- *   4-dimension `authEpoch`, `loginRevocations`, and grant/registration states
+ *   4-dimension `authEpoch`, `loginRevocations`, account policies, and grant/registration states
  *   on every handshake step, streaming chunk, tool step, heartbeat, and schedule fire.
  * - Fails closed (`authority/unavailable`) whenever the local signed policy is
  *   missing, invalid, expired, or the node clock is untrusted / rolled back.
  */
 export class BotAdmissionController {
     #config;
-    #botsById;
     #nodeKeyPair;
     #ledger;
+    #modelCatalog;
+    #getNodeCapabilities;
     #getTime;
     #getKeysetOverride;
     #getSignedPolicyOverride;
@@ -68,9 +77,10 @@ export class BotAdmissionController {
     #verifiedPolicyCache = null;
     constructor(options) {
         this.#config = options.config;
-        this.#botsById = new Map(options.config.bots.map(b => [b.botId, b]));
         this.#nodeKeyPair = options.nodeKeyPair;
         this.#ledger = options.ledger;
+        this.#modelCatalog = options.modelCatalog ?? new BotModelCatalogManager({ config: options.config });
+        this.#getNodeCapabilities = options.getNodeCapabilities ?? (() => DEFAULT_NODE_CAPABILITIES);
         this.#getTime = options.getTime;
         this.#getKeysetOverride = options.getKeyset;
         this.#getSignedPolicyOverride = options.getSignedPolicy;
@@ -93,8 +103,27 @@ export class BotAdmissionController {
     get ledger() {
         return this.#ledger;
     }
+    get modelCatalog() {
+        return this.#modelCatalog;
+    }
+    getNodeCapabilities() {
+        return this.#getNodeCapabilities();
+    }
     getBotConfig(botId) {
-        return getEffectiveBotDefinition(this.#config, this.#botsById, this.#ledger, botId);
+        return getEffectiveBotDefinition(this.#config, this.#ledger, botId);
+    }
+    getAccountPolicy(policy, accountId) {
+        return policy.accountPolicies.find(entry => entry.accountId === accountId);
+    }
+    /**
+     * Reads the latest account-level quotas from the verified signed policy snapshot
+     * (clamped by optional node `maxQuotas`), taking effect immediately on the next
+     * turn, search, browser page, or schedule operation without disconnecting active WS clients.
+     */
+    getLiveAccountQuotas(accountId) {
+        const fresh = this.loadFreshPolicy();
+        const accountPolicy = fresh.ok ? this.getAccountPolicy(fresh.policy, accountId) : undefined;
+        return resolveEffectiveQuotas(this.#config, accountPolicy?.quotas);
     }
     /**
      * Computes effective trusted time incorporating the monotonic high-water mark
@@ -176,9 +205,39 @@ export class BotAdmissionController {
             }
         }
         // Account-level disable affects all grants for that account
+        const revokedAccounts = new Set();
+        const schedulesDisabledAccounts = new Set();
         for (const se of nextPolicy.subjectEpochs) {
             if (se.accountStatus !== "active") {
                 addRevoked(se.botId, se.accountId);
+                revokedAccounts.add(se.accountId);
+                schedulesDisabledAccounts.add(se.accountId);
+            }
+        }
+        for (const ap of nextPolicy.accountPolicies) {
+            if (ap.status !== "enabled") {
+                revokedAccounts.add(ap.accountId);
+                schedulesDisabledAccounts.add(ap.accountId);
+            }
+            else if (!ap.permissions.schedules) {
+                schedulesDisabledAccounts.add(ap.accountId);
+            }
+        }
+        if (prevPolicy) {
+            for (const prevAp of prevPolicy.accountPolicies) {
+                const nextAp = nextPolicy.accountPolicies.find(a => a.accountId === prevAp.accountId);
+                if (!nextAp || nextAp.status !== "enabled") {
+                    revokedAccounts.add(prevAp.accountId);
+                    schedulesDisabledAccounts.add(prevAp.accountId);
+                }
+                else if (prevAp.permissions.schedules && !nextAp.permissions.schedules) {
+                    schedulesDisabledAccounts.add(prevAp.accountId);
+                }
+            }
+        }
+        for (const def of this.#ledger.listPersonalBotDefinitions()) {
+            if (revokedAccounts.has(def.ownerAccountId)) {
+                addRevoked(def.botId, def.ownerAccountId);
             }
         }
         this.#ledger.appendAudit({
@@ -191,6 +250,8 @@ export class BotAdmissionController {
         return {
             policyRevision: nextPolicy.policyRevision,
             revokedUserBots,
+            revokedAccounts: [...revokedAccounts],
+            schedulesDisabledAccounts: [...schedulesDisabledAccounts],
             revokedLoginSessions: nextPolicy.revokedLoginSessions.map(r => r.loginSessionId),
         };
     }
@@ -290,12 +351,13 @@ export class BotAdmissionController {
         return this.loadFreshPolicy().ok;
     }
     /**
-     * Account-level schedule access check (ADR-2):
+     * Account-level Bot access check (without tying to a specific phone registration):
      * - Fails closed when policy is expired or clock is untrusted.
-     * - Denies when node/bot is disabled/revoked, BotGrant is revoked/disabled, or account is disabled.
+     * - Denies when node/bot/accountPolicy/grant is disabled or revoked, or account is inactive.
+     * - Optionally enforces a specific account permission (`search` / `browser` / `schedules` / `connectors`).
      * - Crucially: disabling/revoking a SINGLE phone registration does NOT block account-level schedules!
      */
-    checkScheduleAccess(botId, accountId) {
+    checkAccountBotAccess(botId, accountId, requirePermission) {
         const fresh = this.loadFreshPolicy();
         if (!fresh.ok) {
             return { allowed: false, reason: fresh.reason };
@@ -304,9 +366,19 @@ export class BotAdmissionController {
         if (policy.nodeStatus !== "enabled" || policy.nodeApproval !== "approved") {
             return { allowed: false, reason: "node_disabled" };
         }
+        const accountPolicy = this.getAccountPolicy(policy, accountId);
+        if (!accountPolicy || accountPolicy.status !== "enabled") {
+            return { allowed: false, reason: "account_policy_disabled" };
+        }
+        if (requirePermission && !accountPolicy.permissions[requirePermission]) {
+            return { allowed: false, reason: `permission_${requirePermission}_disabled` };
+        }
+        if (requirePermission === "browser" && !this.#getNodeCapabilities().browser) {
+            return { allowed: false, reason: "node_browser_disabled" };
+        }
         const localBot = this.getBotConfig(botId);
         const policyBot = policy.bots.find(b => b.botId === botId);
-        if (!localBot || (localBot.status ?? "enabled") !== "enabled" || !policyBot || policyBot.status !== "enabled" ||
+        if (!localBot || !policyBot || policyBot.status !== "enabled" ||
             !this.personalPolicyAllows(localBot, policyBot, accountId)) {
             return { allowed: false, reason: "bot_disabled" };
         }
@@ -318,7 +390,14 @@ export class BotAdmissionController {
         if (accountDisabled) {
             return { allowed: false, reason: "account_disabled" };
         }
-        return { allowed: true, policy };
+        return { allowed: true, policy, accountPolicy };
+    }
+    /**
+     * Account-level schedule access check (ADR-2):
+     * Requires both active account/bot access and `accountPolicy.permissions.schedules === true`.
+     */
+    checkScheduleAccess(botId, accountId) {
+        return this.checkAccountBotAccess(botId, accountId, "schedules");
     }
     /**
      * Synchronous runtime access fence invoked on every streaming chunk, tool step,
@@ -353,19 +432,20 @@ export class BotAdmissionController {
                 ...(evalRes.currentEpoch ? { currentEpoch: evalRes.currentEpoch } : {}),
             };
         }
-        const { localBot, botPolicy } = evalRes;
+        const { localBot, accountPolicy } = evalRes;
         const scope = session.scope;
-        if (localBot.personalOwnerAccountId && scope && (scope.personalDefinitionRevision !== localBot.definitionRevision ||
-            scope.allowedModels.some(model => !botPolicy.allowedModels.includes(model)) ||
-            scope.capabilityPacks.some(pack => pack !== "core" && botPolicy.capabilityPacks && !botPolicy.capabilityPacks.includes(pack)))) {
-            return { allowed: false, code: "permission/denied", revokeReason: "grant_disabled" };
+        if (scope) {
+            const modelRevoked = scope.allowedModels.some(model => !accountPolicy.allowedModels.includes(model) || !this.#modelCatalog.hasModel(model));
+            if (scope.personalDefinitionRevision !== localBot.definitionRevision ||
+                modelRevoked) {
+                return { allowed: false, code: "permission/denied", revokeReason: "grant_disabled" };
+            }
         }
         return { allowed: true, policy: fresh.policy };
     }
     personalPolicyAllows(bot, policy, accountId) {
-        return !bot.personalOwnerAccountId || (bot.personalOwnerAccountId === accountId &&
-            bot.definitionRevision === policy.definitionRevision &&
-            bot.allowedModels.some(model => policy.allowedModels.includes(model)));
+        return (bot.ownerAccountId === accountId &&
+            bot.definitionRevision === policy.definitionRevision);
     }
     evaluatePolicyForLease(policy, lease, time) {
         if (time.now >= lease.expiresAt || time.now >= lease.loginAbsoluteExpiresAt) {
@@ -381,9 +461,13 @@ export class BotAdmissionController {
             this.#ledger.isLoginSessionRevoked(lease.loginSessionId, time.now)) {
             return { ok: false, code: "permission/denied", revokeReason: "login_revoked" };
         }
+        const accountPolicy = this.getAccountPolicy(policy, lease.accountId);
+        if (!accountPolicy || accountPolicy.status !== "enabled") {
+            return { ok: false, code: "permission/denied", revokeReason: "account_disabled" };
+        }
         const localBot = this.getBotConfig(lease.botId);
         const botPolicy = policy.bots.find(b => b.botId === lease.botId);
-        if (!localBot || (localBot.status ?? "enabled") !== "enabled" || !botPolicy || botPolicy.status !== "enabled" ||
+        if (!localBot || !botPolicy || botPolicy.status !== "enabled" ||
             !this.personalPolicyAllows(localBot, botPolicy, lease.accountId)) {
             return { ok: false, code: "permission/denied", revokeReason: "grant_disabled" };
         }
@@ -436,38 +520,56 @@ export class BotAdmissionController {
         if (nodeSha256Hex(b64urlDecode(subjectEpoch.devicePublicKey)) !== subjectEpoch.deviceKeyFingerprint) {
             return { ok: false, code: "auth/invalid", revokeReason: "registration_revoked" };
         }
-        return { ok: true, subjectEpoch, botPolicy, localBot };
+        return { ok: true, subjectEpoch, botPolicy, localBot, accountPolicy };
     }
-    buildActorScope(lease, localBot, botPolicy) {
-        const allowedModels = localBot.allowedModels.filter(m => botPolicy.allowedModels.includes(m));
-        const effectiveModels = allowedModels.length > 0 || localBot.personalOwnerAccountId
-            ? allowedModels
-            : [...localBot.allowedModels];
-        const capabilityPacks = botPolicy.capabilityPacks
-            ? localBot.capabilityPacks.filter(p => botPolicy.capabilityPacks.includes(p))
-            : [...localBot.capabilityPacks];
-        const modelReasoningEfforts = Object.fromEntries(Object.entries(localBot.modelReasoningEfforts ?? {}).filter(([model]) => effectiveModels.includes(model)));
+    buildActorScope(lease, localBot, _botPolicy, accountPolicy) {
+        const nodeCaps = this.#getNodeCapabilities();
+        const effectiveModels = accountPolicy.allowedModels.filter(m => this.#modelCatalog.hasModel(m));
+        const defaultModel = accountPolicy.defaultModel && effectiveModels.includes(accountPolicy.defaultModel)
+            ? accountPolicy.defaultModel
+            : effectiveModels[0] ?? null;
+        const permissions = {
+            search: accountPolicy.permissions.search,
+            browser: accountPolicy.permissions.browser && nodeCaps.browser,
+            schedules: accountPolicy.permissions.schedules,
+            connectors: accountPolicy.permissions.connectors,
+        };
+        const capabilityPacks = ["core"];
+        if (permissions.search)
+            capabilityPacks.push("search");
+        if (permissions.browser)
+            capabilityPacks.push("browser");
+        const modelReasoningEfforts = {};
+        for (const model of effectiveModels) {
+            const efforts = this.#modelCatalog.getReasoningEfforts(model);
+            if (efforts && efforts.length > 0) {
+                modelReasoningEfforts[model] = efforts;
+            }
+        }
         return {
             nodeId: this.#config.nodeId,
             botId: lease.botId,
             accountId: lease.accountId,
             threadId: botMainThreadId(lease.botId, lease.accountId),
             botGrantEpoch: lease.authEpoch.botGrant,
-            ...(localBot.personalOwnerAccountId ? { personalDefinitionRevision: localBot.definitionRevision } : {}),
+            personalDefinitionRevision: localBot.definitionRevision,
+            accountPolicyRevision: accountPolicy.policyRevision,
             allowedModels: effectiveModels,
+            defaultModel,
             ...(Object.keys(modelReasoningEfforts).length > 0 ? { modelReasoningEfforts } : {}),
-            capabilityPacks: capabilityPacks.includes("core") ? capabilityPacks : ["core", ...capabilityPacks],
-            quotas: resolveBotQuotas(this.#config, localBot),
+            permissions,
+            capabilityPacks,
+            quotas: resolveEffectiveQuotas(this.#config, accountPolicy.quotas),
         };
     }
     describeChatFeatures(bot, scope) {
-        const allowsSearch = scope.capabilityPacks.includes("search");
+        const allowsSearch = scope.permissions.search;
         const web = allowsSearch ? this.#getPublicWebReadiness?.(bot) : undefined;
-        const imageModels = scope.allowedModels.filter(model => botModelSupportsImages(bot, model));
+        const imageModels = scope.allowedModels.filter(model => this.#modelCatalog.supportsImages(model));
         return {
             webSearch: allowsSearch ? (web?.search ? "available" : "unconfigured") : "disabled",
             webRead: allowsSearch ? (web?.read ? "available" : "unconfigured") : "disabled",
-            defaultModel: resolveBotDefaultModel(bot, scope.allowedModels),
+            defaultModel: scope.defaultModel ?? scope.allowedModels[0] ?? null,
             imageModels,
             attachmentMimeTypes: BOT_CHAT_ATTACHMENT_MIME_TYPES.filter(mime => (imageModels.length > 0 || !isBotChatImageMimeType(mime)) &&
                 (this.#allowedAttachmentMimeTypes?.includes(mime) ?? true)),
@@ -712,22 +814,23 @@ export class BotNodeHandshakeSession {
             return rejectStep("auth/replay");
         }
         this.#stage = "done";
-        const scope = this.#controller.buildActorScope(lease, admission.localBot, admission.botPolicy);
+        const scope = this.#controller.buildActorScope(lease, admission.localBot, admission.botPolicy, admission.accountPolicy);
         const selection = this.#controller.ledger.getUserModelSelection(lease.botId, lease.accountId, scope.allowedModels);
         const selectedModel = selection?.model ?? null;
         const pendingConfirmations = this.#controller.ledger.listPendingConfirmations(lease.botId, lease.accountId, time.now);
         const activeTurn = this.#controller.getActiveTurnSnapshot(lease.botId, lease.accountId);
-        const personal = scope.personalDefinitionRevision !== undefined;
         const negotiatedCaps = this.#offeredCaps.filter(cap => {
             if (cap === BOT_CAP_PERSONAL_SETTINGS)
-                return personal;
-            if (cap === BOT_CAP_GOOGLE_CONNECTION)
-                return this.googleConnectionEnabled && scope.capabilityPacks.includes("search");
-            if (!personal)
                 return true;
-            if (cap === BOT_CAP_SCHEDULES || cap === BOT_CAP_BROWSER)
-                return false;
-            return cap !== BOT_CAP_SEARCH || scope.capabilityPacks.includes("search");
+            if (cap === BOT_CAP_SEARCH)
+                return scope.permissions.search;
+            if (cap === BOT_CAP_BROWSER)
+                return scope.permissions.browser;
+            if (cap === BOT_CAP_SCHEDULES)
+                return scope.permissions.schedules;
+            if (cap === BOT_CAP_GOOGLE_CONNECTION)
+                return this.googleConnectionEnabled && scope.permissions.connectors;
+            return true;
         });
         const context = {
             schemaVersion: 1,

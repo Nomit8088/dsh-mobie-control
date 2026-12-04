@@ -8,6 +8,7 @@ import { type BotBrowserConfig, type BotRuntimeConfig } from "./config.ts";
 import { MastraEngine, type BotModelResolver } from "./engine/mastra-engine.ts";
 import { type BotGoogleOptions } from "./google-connections.ts";
 import { BotLedger, type SchedulePrepareDecisionEvent } from "./ledger.ts";
+import { BotModelCatalogManager } from "./model-catalog.ts";
 import { BotNotificationPublisher } from "./notifications.ts";
 import { BotPlatformSync } from "./platform-sync.ts";
 import { BotWssServer } from "./transport.ts";
@@ -17,6 +18,7 @@ export * from "./ee-guard.ts";
 export * from "./egress-proxy.ts";
 export * from "./ledger.ts";
 export * from "./config.ts";
+export * from "./model-catalog.ts";
 export * from "./admission.ts";
 export * from "./platform-sync.ts";
 export * from "./notifications.ts";
@@ -57,6 +59,8 @@ export interface BotRuntimeServerOptions {
     readonly mastraDbPath?: string;
     readonly sandboxLimits?: Partial<BotSandboxLimits>;
     readonly modelResolver?: BotModelResolver;
+    readonly modelCatalog?: BotModelCatalogManager;
+    readonly modelCatalogFetch?: typeof fetch;
     readonly searchByBot?: Readonly<Record<string, BotSearchCapabilityOptions>>;
     readonly defaultSearch?: BotSearchCapabilityOptions;
     readonly google?: BotGoogleOptions;
@@ -90,6 +94,7 @@ export interface RunningBotRuntime {
     readonly config: BotRuntimeConfig;
     readonly ledger: BotLedger;
     readonly sandbox: BotSandboxFs;
+    readonly modelCatalog: BotModelCatalogManager;
     readonly browser: BotBrowserManager | null;
     readonly admission: BotAdmissionController;
     readonly engine: MastraEngine;
@@ -105,8 +110,8 @@ export interface RunningBotRuntime {
 }
 /**
  * Reusable assembly entry wiring `BotLedger` (`ledger.sqlite`), `BotSandboxFs`,
- * `BotBrowserManager` (when enabled), `BotAdmissionController`, `MastraEngine`
- * (`mastra.sqlite`), `BotWssServer` (`/bot/v1`), optional `BotPlatformSync`, and
+ * `BotModelCatalogManager`, `BotBrowserManager` (when enabled), `BotAdmissionController`,
+ * `MastraEngine` (`mastra.sqlite`), `BotWssServer` (`/bot/v1`), optional `BotPlatformSync`, and
  * `BotNotificationPublisher` with coordinated startup and graceful shutdown.
  */
 export declare function createBotRuntimeServer(options: BotRuntimeServerOptions): RunningBotRuntime;

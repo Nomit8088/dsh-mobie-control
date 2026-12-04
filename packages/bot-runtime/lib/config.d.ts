@@ -1,9 +1,10 @@
-import { type BotCapabilityPack, type BotDefinitionStatus, type BotDescriptor, type BotModelInputModality, type BotReasoningEffort, type BotTransportKind } from "@dsh-mobile/protocol";
-import { type BotLedger, type PersonalBotDefinition } from "./ledger.ts";
-import type { BotActorQuotas } from "./types.ts";
-export declare const DEFAULT_MAX_DAILY_SEARCHES = 50;
-export declare const DEFAULT_MAX_DAILY_BROWSER_PAGES = 100;
+import { type BotAccountQuotas, type BotDescriptor, type BotModelInputModality, type BotModelMetadata, type BotReasoningEffort, type BotTransportKind } from "@dsh-mobile/protocol";
+import type { BotLedger, PersonalBotDefinition } from "./ledger.ts";
+import type { BotActorQuotas, BotCapabilityPack } from "./types.ts";
+export declare const DEFAULT_MAX_DAILY_SEARCHES: number;
+export declare const DEFAULT_MAX_DAILY_BROWSER_PAGES: number;
 export declare const DEFAULT_BOT_ACTOR_QUOTAS: BotActorQuotas;
+export declare const DEFAULT_BOT_SYSTEM_PROMPT: string;
 export interface BotBrowserConfig {
     readonly enabled: boolean;
     /** Maximum concurrent isolated Chromium contexts across the node (1–4, default 2). */
@@ -14,7 +15,7 @@ export interface BotBrowserConfig {
     readonly navigationTimeoutMs: number;
     /** Per-(botId, accountId, targetHost) sliding-window egress rate limit per minute. */
     readonly maxDomainRequestsPerMinute: number;
-    /** Per-(botId, accountId) daily page open quota persisted in ledger.sqlite. */
+    /** Default daily browser page limit fallback when no account quota overrides it. */
     readonly maxDailyBrowserPages: number;
     /** Maximum single downloaded file size in bytes (bounded by sandbox attachment limit). */
     readonly maxDownloadBytes: number;
@@ -49,31 +50,29 @@ export interface BotModelProviderConfig {
     readonly baseUrl?: string;
     readonly headers?: Readonly<Record<string, string>>;
     readonly api?: "chat" | "responses";
+    /** Automatically discover models via OpenAI-compatible GET `<baseUrl>/models` (e.g. Magpie). */
+    readonly discoverModels?: boolean;
+    /** Optional explicit models endpoint URL (defaults to `<baseUrl>/models`). */
+    readonly modelsUrl?: string;
+    /** Periodic discovery refresh interval in ms (default 300_000 = 5 min). */
+    readonly discoveryIntervalMs?: number;
+    /** Optional allowlist filter on discovered model IDs (exact or `*` wildcard). */
+    readonly includeModels?: readonly string[];
+    /** Optional blocklist filter on discovered model IDs (exact or `*` wildcard). */
+    readonly excludeModels?: readonly string[];
+}
+export interface BotModelConfigEntry {
+    readonly id: string;
+    readonly displayName?: string;
+    readonly providerId?: string;
+    readonly inputModalities?: readonly BotModelInputModality[];
+    readonly reasoningEfforts?: readonly BotReasoningEffort[];
 }
 export interface PublicMcpServerConfig {
     readonly name: string;
     readonly url: string;
     readonly allowedTools?: readonly string[];
     readonly timeoutMs?: number;
-}
-export interface BotDefinitionConfig {
-    readonly botId: string;
-    readonly displayName: string;
-    readonly description: string;
-    readonly avatar?: string | null;
-    readonly status?: BotDefinitionStatus;
-    readonly definitionRevision: number;
-    /** Local-only system prompt; NEVER uploaded to Gateway or sent in BotDescriptor. */
-    readonly systemPrompt: string;
-    readonly defaultModel: string;
-    readonly allowedModels: readonly string[];
-    /** Optional per-model reasoning efforts the user may pick (keys must be in `allowedModels`). */
-    readonly modelReasoningEfforts?: Readonly<Record<string, readonly BotReasoningEffort[]>>;
-    /** Input modes verified against each exact model route. Unlisted models accept text only. */
-    readonly modelInputModalities?: Readonly<Record<string, readonly BotModelInputModality[]>>;
-    readonly capabilityPacks: readonly BotCapabilityPack[];
-    readonly quotas?: Partial<BotActorQuotas>;
-    readonly publicMcpServers?: readonly PublicMcpServerConfig[];
 }
 export interface BotRuntimeConfig {
     readonly nodeId: string;
@@ -86,20 +85,34 @@ export interface BotRuntimeConfig {
     readonly transport?: BotTransportKind;
     readonly publicEndpoint?: string;
     readonly tlsSpkiSha256B64?: string | null;
-    readonly defaultQuotas?: Partial<BotActorQuotas>;
+    /** Local-only base safety system prompt applied to all user-created Bots on this node. */
+    readonly systemPrompt?: string;
+    /** Optional node-level safety ceilings capping Gateway-assigned account quotas. */
+    readonly maxQuotas?: Partial<BotAccountQuotas>;
     readonly browser?: Partial<BotBrowserConfig>;
     readonly providers?: Readonly<Record<string, BotModelProviderConfig>>;
-    readonly personalBotTemplateId?: string;
-    readonly bots: readonly BotDefinitionConfig[];
+    /** Manually declared model pool entries (also enrich discovered provider models with modalities/efforts). */
+    readonly models?: readonly BotModelConfigEntry[];
+    readonly publicMcpServers?: readonly PublicMcpServerConfig[];
 }
-export interface EffectiveBotDefinition extends BotDefinitionConfig {
-    readonly personalOwnerAccountId?: string;
+/**
+ * Runtime definition materialized for a user-created Bot persisted in `ledger.sqlite`.
+ * Capabilities, allowed models, and quotas come dynamically from the owner's Gateway
+ * account policy intersected with this node's live model catalog and infrastructure.
+ */
+export interface EffectiveBotDefinition {
+    readonly botId: string;
+    readonly displayName: string;
+    readonly avatar: string | null;
+    readonly definitionRevision: number;
+    readonly systemPrompt: string;
+    readonly ownerAccountId: string;
+    readonly publicMcpServers?: readonly PublicMcpServerConfig[];
 }
-export declare function botModelSupportsImages(bot: BotDefinitionConfig, model: string): boolean;
-export declare function resolveBotDefaultModel(bot: EffectiveBotDefinition, allowedModels: readonly string[]): string | null;
-export declare function getPersonalBotTemplate(config: BotRuntimeConfig): BotDefinitionConfig | undefined;
-export declare function resolvePersonalBotDefinition(config: BotRuntimeConfig, definition: PersonalBotDefinition): EffectiveBotDefinition | undefined;
-export declare function getEffectiveBotDefinition(config: BotRuntimeConfig, staticBots: ReadonlyMap<string, BotDefinitionConfig>, ledger: BotLedger, botId: string): EffectiveBotDefinition | undefined;
+export declare function resolveBotBaseSystemPrompt(config: BotRuntimeConfig): string;
+export declare function resolveUserBotDefinition(config: BotRuntimeConfig, definition: PersonalBotDefinition): EffectiveBotDefinition | undefined;
+export declare function getEffectiveBotDefinition(config: BotRuntimeConfig, ledger: BotLedger, botId: string): EffectiveBotDefinition | undefined;
+export declare function projectUserBotDescriptor(definition: PersonalBotDefinition, allowedModels?: readonly string[], capabilityPacks?: readonly BotCapabilityPack[]): BotDescriptor;
 export interface ResolvedProviderCredentials {
     readonly providerId: string;
     readonly apiKey?: string;
@@ -107,15 +120,13 @@ export interface ResolvedProviderCredentials {
     readonly headers?: Readonly<Record<string, string>>;
     readonly api?: "chat" | "responses";
 }
-/**
- * Resolves the effective node-level browser configuration.
- * - If `config.browser.enabled` is omitted, defaults to `true` when any bot declares
- *   the `"browser"` capability pack, otherwise `false`.
- * - Sensitive local-only fields (`executablePath`, `allowedDomains`, `blockedDomains`)
- *   stay strictly inside the runtime and are never projected by `projectBotCatalog`.
- */
 export declare function resolveBotBrowserConfig(config: BotRuntimeConfig): BotBrowserConfig;
-export declare function resolveBotQuotas(config: BotRuntimeConfig, bot: BotDefinitionConfig): BotActorQuotas;
+/**
+ * Resolves effective account quotas from the Gateway-assigned account policy,
+ * optionally capped by node-local safety ceilings (`config.maxQuotas`).
+ */
+export declare function resolveEffectiveQuotas(config: BotRuntimeConfig, accountQuotas?: Partial<BotAccountQuotas>): BotAccountQuotas;
+export declare function normalizeStaticModelEntries(models: readonly BotModelConfigEntry[] | undefined): BotModelMetadata[];
 export declare function validateBotRuntimeConfig(config: BotRuntimeConfig): BotRuntimeConfig;
 export declare function loadBotRuntimeConfig(filePath: string): BotRuntimeConfig;
 /**
@@ -123,9 +134,3 @@ export declare function loadBotRuntimeConfig(filePath: string): BotRuntimeConfig
  * Secrets never leave the local runtime process.
  */
 export declare function resolveProviderCredentials(config: BotRuntimeConfig, providerId: string, env?: NodeJS.ProcessEnv): ResolvedProviderCredentials;
-/**
- * Projects sanitized Bot descriptors safe to report to Gateway or return to clients.
- * Strips local-only fields (`systemPrompt`, provider secrets, `dataDir`, internal paths).
- */
-export declare function projectBotDescriptor(bot: BotDefinitionConfig): BotDescriptor;
-export declare function projectBotCatalog(config: BotRuntimeConfig): BotDescriptor[];

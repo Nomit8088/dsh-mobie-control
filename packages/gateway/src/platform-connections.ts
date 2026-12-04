@@ -60,11 +60,11 @@ export class PlatformConnections {
   readonly #installationUrl: string | null;
   private readonly store: PlatformStore;
   private readonly control: Pick<PlatformControl, 'overlayPhone'>;
-  private readonly bots: Pick<PlatformBots, 'appBots'>;
+  private readonly bots: Pick<PlatformBots, 'appBots' | 'accountHasConnectorPermission'>;
   #inFlight = 0;
 
   constructor(store: PlatformStore, control: Pick<PlatformControl, 'overlayPhone'>,
-    bots: Pick<PlatformBots, 'appBots'>, options?: GitHubConnectionOptions) {
+    bots: Pick<PlatformBots, 'appBots' | 'accountHasConnectorPermission'>, options?: GitHubConnectionOptions) {
     if (options && options.encryptionKey.byteLength !== 32) throw new Error('connector encryption key must be 32 bytes');
     const installationUrl = options?.appSlug === undefined ? null : `https://github.com/apps/${options.appSlug}/installations/new`;
     if (installationUrl !== null && !isGitHubAppInstallationUrl(installationUrl)) throw new Error('invalid GitHub App slug');
@@ -120,7 +120,8 @@ export class PlatformConnections {
   }
 
   private visibleBots(accountId: string, now: number) {
-    return this.bots.appBots(accountId, now).bots.filter(item => item.bot.capabilityPacks.includes('search'));
+    if (!this.bots.accountHasConnectorPermission(accountId)) return [];
+    return this.bots.appBots(accountId, now).bots;
   }
 
   private view(row: ConnectionRow, now: number, bots = this.visibleBots(row.account_id, now)): AppConnection {

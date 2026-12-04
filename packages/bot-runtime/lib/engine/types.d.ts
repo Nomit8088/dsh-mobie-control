@@ -55,6 +55,7 @@ export type BotStreamEvent = {
     readonly finishedAt: number;
 };
 export type BotTurnGitHubSearch = (query: string, signal: AbortSignal) => Promise<BotConnectionSearchResponse>;
+export type BotAccessRequirement = boolean | "search" | "browser" | "schedules" | "connectors";
 export interface BotSendTurnInput {
     readonly scope: BotActorScope;
     readonly turnId: string;
@@ -63,8 +64,8 @@ export interface BotSendTurnInput {
     readonly attachments?: readonly BotAttachmentRef[];
     readonly modelOverride?: string;
     readonly signal: AbortSignal;
-    /** Optional synchronous runtime fence. Search tools also check current search authorization. */
-    readonly assertAccess?: (requireSearch?: boolean) => void;
+    /** Optional synchronous runtime fence. Tools may require a specific account permission. */
+    readonly assertAccess?: (require?: BotAccessRequirement) => void;
     /** Bound by the authenticated interactive transport for the originating user. */
     readonly searchGitHubConnections?: BotTurnGitHubSearch;
     /** Google grants come from the originating account's authenticated Bot session. */

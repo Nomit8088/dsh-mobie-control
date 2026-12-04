@@ -29,11 +29,18 @@ function makeScope(botId, accountId, packs = ["core", "search"]) {
     threadId: botMainThreadId(botId, accountId),
     botGrantEpoch: 1,
     allowedModels: ["mock/m1"],
+    permissions: {
+      search: packs.includes("search"),
+      browser: packs.includes("browser"),
+      schedules: true,
+      connectors: false,
+    },
     capabilityPacks: packs,
     quotas: {
       maxActiveSchedules: 5,
       minScheduleIntervalSec: 1800,
       maxBrowserMinutesPerTurn: 5,
+      maxDailyBrowserPages: 100,
       maxDailyTurns: 50,
       maxDailyTokens: 100_000,
       maxDailySearches: 2,

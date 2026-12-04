@@ -9,7 +9,7 @@ import {
   BOT_DEFAULT_LIMITS,
   BOT_ERROR_DEFINITIONS,
   BOT_HANDSHAKE_REJECT_CODES,
-  BOT_MAX_MODELS_PER_BOT,
+  BOT_MAX_MODELS_PER_NODE,
   BOT_PROTOCOL_PATH,
   BOT_PROTOCOL_VERSION,
   BOT_REASONING_EFFORTS,
@@ -706,7 +706,7 @@ const isBotReasoningEffort: Check = v =>
 const checkBotModelEfforts: Check = v => {
   if (!isPlainRecord(v)) return false;
   const keys = Object.keys(v);
-  return keys.length <= BOT_MAX_MODELS_PER_BOT && keys.every(key => {
+  return keys.length <= BOT_MAX_MODELS_PER_NODE && keys.every(key => {
     const efforts = (v as Record<string, unknown>)[key];
     return isModelId(key) && checkArray<string>(isBotReasoningEffort, e => e, BOT_REASONING_EFFORTS.length)(efforts)
       && (efforts as unknown[]).length > 0;
@@ -718,7 +718,7 @@ const checkBotChatFeatures: Check = v => platformExact(v, {
   webSearch: checkBotWebFeatureState,
   webRead: checkBotWebFeatureState,
   defaultModel: nullable(isModelId),
-  imageModels: checkArray<string>(isModelId, model => model, BOT_MAX_MODELS_PER_BOT),
+  imageModels: checkArray<string>(isModelId, model => model, BOT_MAX_MODELS_PER_NODE),
   attachmentMimeTypes: checkArray<string>(oneOf(BOT_CHAT_ATTACHMENT_MIME_TYPES), mime => mime, BOT_CHAT_ATTACHMENT_MIME_TYPES.length),
 });
 
@@ -767,7 +767,7 @@ const checkBotContextBase: Check = v =>
     leaseExpiresAt: positiveInt,
     policyExpiresAt: positiveInt,
     selectedModel: nullable(isModelId),
-    modelCatalog: checkArray<string>(isModelId, m => m, BOT_MAX_MODELS_PER_BOT),
+    modelCatalog: checkArray<string>(isModelId, m => m, BOT_MAX_MODELS_PER_NODE),
     capabilityPacks: checkArray<string>(checkBotCapabilityPack, p => p, BOT_CAPABILITY_PACKS.length),
     activeTurn: nullable(checkBotActiveTurnSnapshot),
     pendingConfirmations: checkArray<BotPendingConfirmation>(

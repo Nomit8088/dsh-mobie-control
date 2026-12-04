@@ -147,7 +147,7 @@ export function createCoreScheduleTools(scope, scheduleOps) {
  */
 export function assembleBotTools(options) {
     const packs = options.scope.capabilityPacks;
-    const personal = options.scope.personalDefinitionRevision !== undefined;
+    const permissions = options.scope.permissions;
     const tools = {};
     for (const pack of packs) {
         const status = checkCapabilityPackSupport(pack, {
@@ -162,10 +162,10 @@ export function assembleBotTools(options) {
             }
             continue;
         }
-        if (pack === "core" && options.scheduleOps && !personal) {
+        if (pack === "core" && options.scheduleOps && permissions.schedules) {
             Object.assign(tools, createCoreScheduleTools(options.scope, options.scheduleOps));
         }
-        if (pack === "search" && options.search) {
+        if (pack === "search" && options.search && permissions.search) {
             const { backend, fetchReader, defaultMaxResults, maxResultBytes, timeoutMs, maxDailySearches, now } = options.search;
             const toolOptions = {
                 scope: options.scope, ledger: options.ledger, signal: options.signal, maxResultBytes, timeoutMs, maxDailySearches, now,
@@ -176,11 +176,11 @@ export function assembleBotTools(options) {
             if (fetchReader)
                 tools.bot_read_public_url = createReadPublicUrlTool({ ...toolOptions, fetchReader });
         }
-        if (pack === "browser" && options.browserToolsProvider && !personal) {
+        if (pack === "browser" && options.browserToolsProvider && permissions.browser) {
             Object.assign(tools, options.browserToolsProvider(options.scope, { signal: options.signal }));
         }
     }
-    if (options.extraTools && !personal) {
+    if (options.extraTools) {
         Object.assign(tools, options.extraTools);
     }
     assertNoForbiddenTools(tools);

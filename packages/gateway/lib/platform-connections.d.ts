@@ -20,7 +20,7 @@ export declare class PlatformConnections {
     private readonly store;
     private readonly control;
     private readonly bots;
-    constructor(store: PlatformStore, control: Pick<PlatformControl, 'overlayPhone'>, bots: Pick<PlatformBots, 'appBots'>, options?: GitHubConnectionOptions);
+    constructor(store: PlatformStore, control: Pick<PlatformControl, 'overlayPhone'>, bots: Pick<PlatformBots, 'appBots' | 'accountHasConnectorPermission'>, options?: GitHubConnectionOptions);
     get enabled(): boolean;
     private provider;
     private associatedData;

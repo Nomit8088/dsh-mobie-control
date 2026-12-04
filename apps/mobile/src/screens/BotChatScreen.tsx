@@ -92,7 +92,6 @@ import { KeyboardViewport } from "../ui/hooks/KeyboardViewport.tsx";
 import { useBotHomePrefs } from "../ui/hooks/useBotHomePrefs.ts";
 import { MessageColumn } from "../ui/hooks/MessageColumn.tsx";
 import { screenEdges, useScreenInsets } from "../ui/hooks/useScreenInsets.ts";
-import { ManagedBotAppearanceSheet } from "./ManagedBotAppearanceSheet.tsx";
 import { AppConnectionsModal, BotConnectorSettingsRows, type BotConnectorRoute } from "./AppConnectionsScreen.tsx";
 import { PersonalBotSettings } from "./PersonalBotSettings.tsx";
 
@@ -279,7 +278,7 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
 
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [chatConnector, setChatConnector] = useState<BotConnectorHint | null>(null);
-  const [managedDetailsPage, setManagedDetailsPage] = useState<"menu" | "appearance" | BotConnectorRoute>("menu");
+  const [fallbackDetailsPage, setFallbackDetailsPage] = useState<"menu" | BotConnectorRoute>("menu");
   const [deliverablesSheetOpen, setDeliverablesSheetOpen] = useState(false);
   const [draft, setDraft] = useState("");
   const draftRef = useRef("");
@@ -397,7 +396,7 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
   const revoked = active?.connectionState === "revoked";
   useEffect(() => {
     if (revoked) {
-      setManagedDetailsPage("menu");
+      setFallbackDetailsPage("menu");
       setChatConnector(null);
       setDraft("");
       attachmentUpload.current?.abort();
@@ -427,16 +426,16 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
   const supportsAttachments = Boolean(attachmentMimeTypes?.length) && caps.includes(BOT_CAP_ATTACHMENTS) && isConnected && !offlineReadOnly;
   const imageFormats = attachmentMimeTypes?.filter(isBotChatImageMimeType) ?? [];
   const fileFormats = attachmentMimeTypes?.filter(mime => !isBotChatImageMimeType(mime)) ?? [];
-  const composerDisabled =
-    !isConnected || offlineReadOnly || revoked || hasUnknownTurn || isStreaming || isSending || isAwaitingReply || uploadingAttachment;
-  const canSend = !composerDisabled && !hasFailedAttachment && (draft.trim().length > 0 || attachments.length > 0);
-  const activeScheduleCount = (active?.schedules ?? []).filter(item => item.status === "active").length;
-
   const modelEfforts = active?.modelEfforts;
   const modelOptions: ControlModelOption[] = useMemo(
     () => (active?.modelCatalog ?? []).map(modelId => botModelOption(modelId, modelEfforts?.[modelId])),
     [active?.modelCatalog, modelEfforts],
   );
+  const noAssignedModels = isConnected && !offlineReadOnly && modelOptions.length === 0;
+  const composerDisabled =
+    !isConnected || offlineReadOnly || revoked || noAssignedModels || hasUnknownTurn || isStreaming || isSending || isAwaitingReply || uploadingAttachment;
+  const canSend = !composerDisabled && !hasFailedAttachment && (draft.trim().length > 0 || attachments.length > 0);
+  const activeScheduleCount = (active?.schedules ?? []).filter(item => item.status === "active").length;
   const selectedModelId = active?.selectedModel ?? chatFeatures?.defaultModel ?? undefined;
   const selectedModelHasEfforts = selectedModelId !== undefined && (modelEfforts?.[selectedModelId]?.length ?? 0) > 0;
   const anyModelHasEfforts = modelOptions.some(option => (option.reasoningEfforts?.length ?? 0) > 0);
@@ -677,7 +676,6 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
   const appearance = resolveBotAppearance(personalItem?.avatar ?? liveEntry?.bot.avatar ?? cachedEntry?.avatar,
     personalItem ? { avatar: null, accessory: savedAppearance?.accessory ?? null } : savedAppearance);
   const { avatar, accessory } = appearance;
-  const canEditManagedAppearance = Boolean(!personalItem && !revoked && (liveEntry || cachedEntry) && prefsStore);
   const currentModelLabel = (selectedModelId ? botModelName(selectedModelId).name : undefined) || modelOptions[0]?.label || undefined;
   const identity = { name: title, avatar: <BotAvatar avatar={avatar} accessory={accessory} name={title} size={22} /> };
   const ownerScope = personal?.scope ?? null;
@@ -706,7 +704,7 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
         }
       : undefined;
 
-  const summaryParts = [personalItem ? "个人 Bot" : "已授权 Bot", currentModelLabel].filter(Boolean).join(" · ");
+  const summaryParts = ["我的 Bot", currentModelLabel].filter(Boolean).join(" · ");
   const webCapabilitySummary = chatFeatures
     ? `联网搜索 ${webStateLabel[chatFeatures.webSearch]} · 网页读取 ${webStateLabel[chatFeatures.webRead]}`
     : isConnected ? "此节点尚未报告联网和附件读取能力" : undefined;
@@ -1106,6 +1104,13 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
       </Text>
       <ActionButton label="重连" size="sm" onPress={() => void botStore.reconnectActive()} />
     </View>
+  ) : noAssignedModels ? (
+    <View style={[styles.banner, { backgroundColor: colors.bgElevated, borderBottomColor: colors.border }]}>
+      <Text style={text(fonts.tiny, { color: colors.warn, flex: 1 })}>
+        管理员尚未为当前账号分配可用模型，请联系管理员在 Gateway 中配置。
+      </Text>
+      <ActionButton label="刷新" size="sm" onPress={() => void botStore.reconnectActive()} />
+    </View>
   ) : active?.lastError ? (
     <View style={[styles.banner, { backgroundColor: colors.dangerSoft, borderBottomColor: colors.border }]}>
       <Text style={text(fonts.tiny, { color: colors.danger, flex: 1 })}>{active.lastError}</Text>
@@ -1297,11 +1302,13 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
               ? "访问权限已收回"
               : offlineReadOnly
                 ? "离线只读模式，暂不可发送消息"
-                : hasUnknownTurn
-                  ? "上一条消息的发送状态待确认"
-                  : isStreaming
-                    ? "正在回复，点右侧红色按钮可停止…"
-                    : `给 ${title} 发消息…`
+                : noAssignedModels
+                  ? "管理员尚未分配可用模型"
+                  : hasUnknownTurn
+                    ? "上一条消息的发送状态待确认"
+                    : isStreaming
+                      ? "正在回复，点右侧红色按钮可停止…"
+                      : `给 ${title} 发消息…`
           }
           disabled={composerDisabled}
           canSend={canSend && !needsImageModel}
@@ -1401,7 +1408,7 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
         onToast={showToast}
       />
 
-      {/* Unified Settings & Details Sheet (Personal Bot vs Managed Bot) */}
+      {/* Unified Bot Settings & Details Sheet */}
       {canManagePersonal && personalItem && ownerScope !== null ? (
         <PersonalBotSettings
           visible={detailsOpen}
@@ -1433,29 +1440,16 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
           }}
           onClose={() => setDetailsOpen(false)}
         />
-      ) : detailsOpen && typeof managedDetailsPage !== "string" && platformAccount && !revoked ? (
-        <AppConnectionsModal {...managedDetailsPage} client={platformAccount} target={{ nodeId, botId, displayName: title }}
-          onClose={() => setManagedDetailsPage("menu")} />
-      ) : detailsOpen && managedDetailsPage === "appearance" && canEditManagedAppearance && prefsStore ? (
-        <ManagedBotAppearanceSheet
-          key={currentBotKey}
-          botKey={currentBotKey}
-          name={title}
-          appearance={appearance}
-          prefsStore={prefsStore}
-          onBack={() => setManagedDetailsPage("menu")}
-          onClose={() => {
-            setManagedDetailsPage("menu");
-            setDetailsOpen(false);
-          }}
-        />
+      ) : detailsOpen && typeof fallbackDetailsPage !== "string" && platformAccount && !revoked ? (
+        <AppConnectionsModal {...fallbackDetailsPage} client={platformAccount} target={{ nodeId, botId, displayName: title }}
+          onClose={() => setFallbackDetailsPage("menu")} />
       ) : (
         <CodexSheet
           visible={detailsOpen}
           title="Bot 设置与详情"
           bottomInset={insets.bottom}
           onClose={() => {
-            setManagedDetailsPage("menu");
+            setFallbackDetailsPage("menu");
             setDetailsOpen(false);
           }}
         >
@@ -1484,11 +1478,8 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
             </Card>
 
             {webCapabilitySummary ? <Hint>{webCapabilitySummary}</Hint> : null}
-            {canEditManagedAppearance ? (
-              <SheetRow title="更换形象" onPress={() => setManagedDetailsPage("appearance")} />
-            ) : null}
             {session && !revoked && (liveEntry || cachedEntry || active?.context) ? (
-              <BotConnectorSettingsRows onOpen={setManagedDetailsPage} />
+              <BotConnectorSettingsRows onOpen={setFallbackDetailsPage} />
             ) : null}
 
             {workbenchToggle ? (

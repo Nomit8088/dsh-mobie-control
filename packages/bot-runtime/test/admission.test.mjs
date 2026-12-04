@@ -5,11 +5,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, test } from "node:test";
 import {
+  BOT_CAP_BROWSER,
   BOT_CAP_CHAT_FEATURES,
   BOT_CAP_CORE,
+  BOT_CAP_PERSONAL_SETTINGS,
   BOT_CAP_REASONING,
+  BOT_CAP_SCHEDULES,
   BOT_CAP_SEARCH,
   BotError,
+  DEFAULT_BOT_ACCOUNT_QUOTAS,
   b64urlEncode,
   computeBotBindingId,
 } from "@dsh-mobile/protocol";
@@ -17,14 +21,46 @@ import {
   BotAdmissionController,
   BotAppHandshakeClient,
   BotLedger,
+  BotModelCatalogManager,
   generateBotEd25519KeyPair,
   nodeSha256Hex,
-  projectBotCatalog,
-  resolvePersonalBotDefinition,
   signBotEnvelope,
   validateBotRuntimeConfig,
 } from "../lib/index.js";
 import { botKid, botTrustState } from "./trust-helper.mjs";
+
+function registerUserBot(ledger, { nodeId, platformId, botId, ownerAccountId, displayName, revision = 3, now }) {
+  const cmd = {
+    schemaVersion: 1,
+    platformId,
+    nodeId,
+    ownerAccountId,
+    botId,
+    operationId: `op_${botId}_${revision}`,
+    revision,
+    issuedAt: now,
+    expiresAt: now + 60_000,
+    change: { type: "upsert", displayName, avatar: null },
+  };
+  ledger.beginPersonalOperation(cmd, cmd.operationId);
+  ledger.finishPersonalOperation({
+    operationId: cmd.operationId,
+    botId,
+    revision,
+    status: "applied",
+    descriptor: {
+      botId,
+      displayName,
+      description: "",
+      avatar: null,
+      status: "enabled",
+      definitionRevision: revision,
+      allowedModels: [],
+      capabilityPacks: ["core"],
+    },
+    error: null,
+  });
+}
 
 function createAdmissionFixture(overrides = {}) {
   const dir = mkdtempSync(join(tmpdir(), "cetus-m1-admission-"));
@@ -55,20 +91,24 @@ function createAdmissionFixture(overrides = {}) {
     platformId,
     platformOrigin,
     dataDir: dir,
+    systemPrompt: "LOCAL_SECRET_SYSTEM_PROMPT_DO_NOT_LEAK",
     providers: {
       openai: { providerId: "openai", apiKey: "sk-secret-must-never-leak" },
     },
-    bots: [
+    models: overrides.models ?? [
       {
-        botId,
-        displayName: "Research Bot",
-        description: "Personal research assistant",
-        definitionRevision: 3,
-        systemPrompt: "LOCAL_SECRET_SYSTEM_PROMPT_DO_NOT_LEAK",
-        defaultModel: "openai/gpt-4.1-mini",
-        allowedModels: ["openai/gpt-4.1-mini", "ollama/qwen3:8b"],
-        capabilityPacks: ["core", "search"],
-        ...(overrides.botPatch ?? {}),
+        id: "openai/gpt-4.1-mini",
+        inputModalities: overrides.modelInputModalities?.["openai/gpt-4.1-mini"] ?? ["text"],
+        ...(overrides.modelReasoningEfforts?.["openai/gpt-4.1-mini"]
+          ? { reasoningEfforts: overrides.modelReasoningEfforts["openai/gpt-4.1-mini"] }
+          : {}),
+      },
+      {
+        id: "ollama/qwen3:8b",
+        inputModalities: overrides.modelInputModalities?.["ollama/qwen3:8b"] ?? ["text"],
+        ...(overrides.modelReasoningEfforts?.["ollama/qwen3:8b"]
+          ? { reasoningEfforts: overrides.modelReasoningEfforts["ollama/qwen3:8b"] }
+          : {}),
       },
     ],
   });
@@ -77,6 +117,15 @@ function createAdmissionFixture(overrides = {}) {
 
   ledger.advanceTrustedClock(baseNow, baseNow);
   ledger.saveTrustState(keyset, baseNow);
+  registerUserBot(ledger, {
+    nodeId,
+    platformId,
+    botId,
+    ownerAccountId: accountId,
+    displayName: "Research Bot",
+    revision: 3,
+    now: baseNow,
+  });
 
   const defaultEpoch = overrides.leaseEpoch ?? {
     account: 1,
@@ -169,6 +218,23 @@ function createAdmissionFixture(overrides = {}) {
   let policyRevision = 10;
   const makeSignedPolicy = (patch = {}) => {
     const rev = patch.policyRevision ?? policyRevision++;
+    const defaultAccountPolicies = [
+      {
+        accountId,
+        status: "enabled",
+        permissions: {
+          search: true,
+          browser: false,
+          schedules: true,
+          connectors: false,
+          ...(overrides.accountPermissions ?? {}),
+        },
+        allowedModels: ["openai/gpt-4.1-mini", "ollama/qwen3:8b"],
+        defaultModel: "openai/gpt-4.1-mini",
+        quotas: { ...DEFAULT_BOT_ACCOUNT_QUOTAS, ...(overrides.accountQuotas ?? {}) },
+        policyRevision: rev,
+      },
+    ];
     const policyPayload = {
       schemaVersion: 1,
       nodeId,
@@ -187,6 +253,7 @@ function createAdmissionFixture(overrides = {}) {
           capabilityPacks: ["core", "search"],
         },
       ],
+      accountPolicies: defaultAccountPolicies,
       grants: [
         {
           botId,
@@ -247,10 +314,13 @@ function createAdmissionFixture(overrides = {}) {
     trusted: trustedTime,
   });
 
+  const modelCatalog = new BotModelCatalogManager({ config });
   const controller = new BotAdmissionController({
     config,
     nodeKeyPair: nodeKey,
     ledger,
+    modelCatalog,
+    getNodeCapabilities: overrides.getNodeCapabilities,
     getTime,
     getPublicWebReadiness: overrides.getPublicWebReadiness,
     allowedAttachmentMimeTypes: overrides.allowedAttachmentMimeTypes,
@@ -310,14 +380,12 @@ function createAdmissionFixture(overrides = {}) {
 }
 
 describe("M1 admission & config: mutual Ed25519 handshake, runtime fence, and isolation", () => {
-  test("config validation rejects host-script and projectBotCatalog strips local secrets/prompts", () => {
+  test("model catalog strips local secrets/prompts and config validation rejects malformed models/quotas", () => {
     const fx = createAdmissionFixture();
     try {
-      const catalog = projectBotCatalog(fx.config);
-      assert.equal(catalog.length, 1);
-      assert.equal(catalog[0].botId, fx.botId);
-      assert.equal("systemPrompt" in catalog[0], false);
-      const json = JSON.stringify(catalog);
+      const models = fx.controller.modelCatalog.listModels();
+      assert.equal(models.length, 2);
+      const json = JSON.stringify(models);
       assert.equal(json.includes("LOCAL_SECRET_SYSTEM_PROMPT"), false);
       assert.equal(json.includes("sk-secret-must-never-leak"), false);
 
@@ -325,9 +393,17 @@ describe("M1 admission & config: mutual Ed25519 handshake, runtime fence, and is
         () =>
           validateBotRuntimeConfig({
             ...fx.config,
-            bots: [{ ...fx.config.bots[0], capabilityPacks: ["core", "host-script"] }],
+            models: [{ id: "openai/gpt-4.1-mini", reasoningEfforts: ["turbo"] }],
           }),
-        err => err instanceof BotError && err.code === "capability/forbidden",
+        err => err instanceof BotError && err.code === "protocol/args-invalid",
+      );
+      assert.throws(
+        () =>
+          validateBotRuntimeConfig({
+            ...fx.config,
+            maxQuotas: { maxDailyTokens: 0 },
+          }),
+        err => err instanceof BotError && err.code === "protocol/args-invalid",
       );
     } finally {
       fx.cleanup();
@@ -599,63 +675,32 @@ describe("M1 admission & config: mutual Ed25519 handshake, runtime fence, and is
 });
 
 describe("reasoning effort config and handshake context", () => {
-  const baseBot = {
-    botId: "bot_research",
-    displayName: "Research Bot",
-    description: "",
-    definitionRevision: 1,
-    systemPrompt: "prompt",
-    defaultModel: "openai/gpt-4.1-mini",
-    allowedModels: ["openai/gpt-4.1-mini", "ollama/qwen3:8b"],
-    capabilityPacks: ["core"],
-  };
-  const configWith = patch => ({
+  const configWith = models => ({
     nodeId: "bn_0123456789abcdef0123456789abcdef",
     platformId: "plat_cetus_m1",
     platformOrigin: "https://platform.example.com",
     dataDir: "/tmp/unused",
-    bots: [{ ...baseBot, ...patch }],
+    models,
   });
 
-  test("validates modelReasoningEfforts and keeps configs without the field valid", () => {
-    assert.doesNotThrow(() => validateBotRuntimeConfig(configWith({})));
-    assert.doesNotThrow(() => validateBotRuntimeConfig(configWith({
-      modelReasoningEfforts: { "openai/gpt-4.1-mini": ["low", "medium", "high"], "ollama/qwen3:8b": ["none", "max"] },
-    })));
-    const code = patch => {
+  test("validates model reasoningEfforts in node model pool and keeps configs without efforts valid", () => {
+    assert.doesNotThrow(() => validateBotRuntimeConfig(configWith([{ id: "openai/gpt-4.1-mini" }])));
+    assert.doesNotThrow(() => validateBotRuntimeConfig(configWith([
+      { id: "openai/gpt-4.1-mini", reasoningEfforts: ["low", "medium", "high"] },
+      { id: "ollama/qwen3:8b", reasoningEfforts: ["none", "max"] },
+    ])));
+    const code = models => {
       try {
-        validateBotRuntimeConfig(configWith(patch));
+        validateBotRuntimeConfig(configWith(models));
       } catch (error) {
         return error instanceof BotError ? error.code : String(error);
       }
       return "accepted";
     };
-    assert.equal(code({ modelReasoningEfforts: { "openai/other": ["low"] } }), "turn/model-not-allowed");
-    assert.equal(code({ modelReasoningEfforts: { "openai/gpt-4.1-mini": [] } }), "protocol/args-invalid");
-    assert.equal(code({ modelReasoningEfforts: { "openai/gpt-4.1-mini": ["low", "low"] } }), "protocol/args-invalid");
-    assert.equal(code({ modelReasoningEfforts: { "openai/gpt-4.1-mini": ["turbo"] } }), "protocol/args-invalid");
-    assert.equal(code({ modelReasoningEfforts: { "openai/gpt-4.1-mini": "low" } }), "protocol/args-invalid");
-    assert.equal(code({ modelReasoningEfforts: ["low"] }), "protocol/args-invalid");
-    assert.equal(code({ modelReasoningEfforts: null }), "protocol/args-invalid");
-  });
-
-  test("a personal Bot inherits the template's modelReasoningEfforts", () => {
-    const modelReasoningEfforts = { "openai/gpt-4.1-mini": ["low", "high"] };
-    const config = validateBotRuntimeConfig({
-      ...configWith({ modelReasoningEfforts }),
-      personalBotTemplateId: "bot_research",
-    });
-    const personal = resolvePersonalBotDefinition(config, {
-      botId: "bot_personal_one", displayName: "Mine", avatar: null, ownerAccountId: "acc_owner", templateId: "bot_research",
-      nodeId: config.nodeId, platformId: config.platformId, revision: 1, deleted: false,
-    });
-    assert.deepEqual(personal?.modelReasoningEfforts, modelReasoningEfforts);
-    const plain = validateBotRuntimeConfig({ ...configWith({}), personalBotTemplateId: "bot_research" });
-    const without = resolvePersonalBotDefinition(plain, {
-      botId: "bot_personal_one", displayName: "Mine", avatar: null, ownerAccountId: "acc_owner", templateId: "bot_research",
-      nodeId: plain.nodeId, platformId: plain.platformId, revision: 1, deleted: false,
-    });
-    assert.equal(without !== undefined && "modelReasoningEfforts" in without, false);
+    assert.equal(code([{ id: "openai/gpt-4.1-mini", reasoningEfforts: [] }]), "protocol/args-invalid");
+    assert.equal(code([{ id: "openai/gpt-4.1-mini", reasoningEfforts: ["low", "low"] }]), "protocol/args-invalid");
+    assert.equal(code([{ id: "openai/gpt-4.1-mini", reasoningEfforts: ["turbo"] }]), "protocol/args-invalid");
+    assert.equal(code([{ id: "openai/gpt-4.1-mini", reasoningEfforts: "low" }]), "protocol/args-invalid");
   });
 
   const handshake = (fx, caps) => {
@@ -670,7 +715,7 @@ describe("reasoning effort config and handshake context", () => {
   test("chat features describe actual public web wiring and supported attachments only for an offering client", () => {
     const vision = "openai/gpt-4.1-mini";
     const fx = createAdmissionFixture({
-      botPatch: { modelInputModalities: { [vision]: ["text", "image"] } },
+      modelInputModalities: { [vision]: ["text", "image"] },
       getPublicWebReadiness: () => ({ search: false, read: true }),
       allowedAttachmentMimeTypes: ["image/png", "application/pdf", "image/gif"],
     });
@@ -689,7 +734,7 @@ describe("reasoning effort config and handshake context", () => {
   const efforts = { "openai/gpt-4.1-mini": ["low", "medium", "high"], "ollama/qwen3:8b": ["low"] };
 
   test("the context carries efforts only when the cap was offered, and the cap-less context is unchanged", () => {
-    const fx = createAdmissionFixture({ botPatch: { modelReasoningEfforts: efforts } });
+    const fx = createAdmissionFixture({ modelReasoningEfforts: efforts });
     try {
       const allowed = ["openai/gpt-4.1-mini", "ollama/qwen3:8b"];
       fx.ledger.setUserModel(fx.botId, fx.accountId, allowed[0], allowed, fx.baseNow, "high");
@@ -728,15 +773,35 @@ describe("reasoning effort config and handshake context", () => {
     }
   });
 
-  test("only models inside the live policy allowlist are listed", () => {
-    const fx = createAdmissionFixture({ botPatch: { modelReasoningEfforts: efforts } });
+  test("account policy controls allowed models, permissions, and live quota updates", () => {
+    const fx = createAdmissionFixture({
+      modelReasoningEfforts: efforts,
+      accountPermissions: { search: true, browser: true, schedules: true, connectors: false },
+      getNodeCapabilities: () => ({ webSearch: true, webRead: true, browser: true, schedules: true, googleConnector: false }),
+    });
     try {
-      fx.controller.applySignedPolicy(fx.makeSignedPolicy({ bots: [{
-        botId: fx.botId, status: "enabled", definitionRevision: 3, allowedModels: ["ollama/qwen3:8b"], capabilityPacks: ["core", "search"],
-      }] }));
-      const context = handshake(fx, [BOT_CAP_CORE, BOT_CAP_REASONING]);
+      const fullCtx = handshake(fx, [BOT_CAP_CORE, BOT_CAP_PERSONAL_SETTINGS, BOT_CAP_SEARCH, BOT_CAP_BROWSER, BOT_CAP_SCHEDULES, BOT_CAP_REASONING]);
+      assert.deepEqual(fullCtx.negotiatedCaps, [BOT_CAP_CORE, BOT_CAP_PERSONAL_SETTINGS, BOT_CAP_SEARCH, BOT_CAP_BROWSER, BOT_CAP_SCHEDULES, BOT_CAP_REASONING]);
+
+      // Shrink account allowedModels & raise daily token quota
+      fx.controller.applySignedPolicy(fx.makeSignedPolicy({
+        accountPolicies: [{
+          accountId: fx.accountId,
+          status: "enabled",
+          permissions: { search: false, browser: false, schedules: false, connectors: false },
+          allowedModels: ["ollama/qwen3:8b"],
+          defaultModel: "ollama/qwen3:8b",
+          quotas: { ...DEFAULT_BOT_ACCOUNT_QUOTAS, maxDailyTokens: 2_000_000, maxDailySearches: 120 },
+          policyRevision: 20,
+        }],
+      }));
+      const context = handshake(fx, [BOT_CAP_CORE, BOT_CAP_SEARCH, BOT_CAP_BROWSER, BOT_CAP_SCHEDULES, BOT_CAP_REASONING]);
       assert.deepEqual(context.modelCatalog, ["ollama/qwen3:8b"]);
       assert.deepEqual(context.modelEfforts, { "ollama/qwen3:8b": ["low"] });
+      assert.deepEqual(context.negotiatedCaps, [BOT_CAP_CORE, BOT_CAP_REASONING]);
+      assert.equal(fx.controller.getLiveAccountQuotas(fx.accountId).maxDailyTokens, 2_000_000);
+      assert.equal(fx.controller.getLiveAccountQuotas(fx.accountId).maxDailySearches, 120);
+      assert.equal(fx.controller.checkScheduleAccess(fx.botId, fx.accountId).allowed, false);
     } finally {
       fx.cleanup();
     }

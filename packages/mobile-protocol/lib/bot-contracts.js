@@ -83,6 +83,34 @@ export const BOT_MAX_GRANTS = 10_000;
 export const BOT_MAX_SUBJECT_EPOCHS = 10_000;
 export const BOT_MAX_REVOCATIONS = PLATFORM_MAX_REVOCATIONS;
 export const BOT_MAX_MODELS_PER_BOT = 64;
+export const BOT_MAX_MODELS_PER_NODE = 256;
+export const BOT_MAX_ACCOUNT_POLICIES = 10_000;
+export const BOT_MAX_USAGE_ACCOUNTS = 10_000;
+export const BOT_MODEL_SOURCES = ["config", "discovered"];
+export const BOT_QUOTA_BOUNDS = {
+    maxDailyTokens: { min: 1, max: 1_000_000_000 },
+    maxDailyTurns: { min: 1, max: 100_000 },
+    maxDailySearches: { min: 1, max: 100_000 },
+    maxDailyBrowserPages: { min: 1, max: 100_000 },
+    maxBrowserMinutesPerTurn: { min: 1, max: 60 },
+    maxActiveSchedules: { min: 1, max: 100 },
+    minScheduleIntervalSec: { min: 60, max: 86_400 },
+};
+export const DEFAULT_BOT_ACCOUNT_PERMISSIONS = {
+    search: true,
+    browser: false,
+    schedules: true,
+    connectors: false,
+};
+export const DEFAULT_BOT_ACCOUNT_QUOTAS = {
+    maxDailyTokens: 200_000,
+    maxDailyTurns: 100,
+    maxDailySearches: 50,
+    maxDailyBrowserPages: 100,
+    maxBrowserMinutesPerTurn: 5,
+    maxActiveSchedules: 5,
+    minScheduleIntervalSec: 1_800,
+};
 // ---------------------------------------------------------------------------
 // Deterministic scope key helpers
 // ---------------------------------------------------------------------------
@@ -521,7 +549,7 @@ const checkBotDefinitionPolicyEntry = v => platformExact(v, {
     botId: isBotId,
     status: oneOf(["enabled", "disabled"]),
     definitionRevision: positiveInt,
-    allowedModels: checkArray(isModelId, m => m, BOT_MAX_MODELS_PER_BOT),
+    allowedModels: checkArray(isModelId, m => m, BOT_MAX_MODELS_PER_NODE),
     ...(isPlainRecord(v) && Object.hasOwn(v, "capabilityPacks")
         ? { capabilityPacks: checkArray(checkBotCapabilityPack, p => p, BOT_CAPABILITY_PACKS.length) }
         : {}),
@@ -552,6 +580,70 @@ const checkBotLoginRevocation = v => {
     return r.retainUntil >= Math.max(r.maxIssuedLeaseExpiresAt, r.revokedAt) + PLATFORM_REPLAY_RETENTION_MS;
 };
 const botSubjectKey = (s) => [s.nodeId, s.botId, s.accountId, s.registrationId, s.deviceId].join(":");
+const isBool = v => typeof v === "boolean";
+const boundedInt = (min, max) => v => platformInteger(v) && v >= min && v <= max;
+const isProviderId = v => typeof v === "string" && /^[a-z0-9][a-z0-9._-]{0,63}$/i.test(v);
+export const checkBotModelMetadata = v => {
+    if (!isPlainRecord(v))
+        return false;
+    const fields = {
+        id: isModelId,
+        inputModalities: list => checkArray(oneOf(BOT_MODEL_INPUT_MODALITIES), m => m, BOT_MODEL_INPUT_MODALITIES.length)(list) &&
+            list.includes("text"),
+        source: oneOf(BOT_MODEL_SOURCES),
+        ...(Object.hasOwn(v, "displayName") ? { displayName: safeDisplayName } : {}),
+        ...(Object.hasOwn(v, "providerId") ? { providerId: isProviderId } : {}),
+        ...(Object.hasOwn(v, "reasoningEfforts")
+            ? {
+                reasoningEfforts: list => checkArray(oneOf(BOT_REASONING_EFFORTS), e => e, BOT_REASONING_EFFORTS.length)(list) &&
+                    list.length > 0,
+            }
+            : {}),
+    };
+    return platformExact(v, fields);
+};
+export const checkBotNodeCapabilitiesReport = v => platformExact(v, {
+    webSearch: isBool,
+    webRead: isBool,
+    browser: isBool,
+    schedules: isBool,
+    googleConnector: isBool,
+});
+export const checkBotAccountPermissions = v => platformExact(v, {
+    search: isBool,
+    browser: isBool,
+    schedules: isBool,
+    connectors: isBool,
+});
+export const checkBotAccountQuotas = v => platformExact(v, {
+    maxDailyTokens: boundedInt(BOT_QUOTA_BOUNDS.maxDailyTokens.min, BOT_QUOTA_BOUNDS.maxDailyTokens.max),
+    maxDailyTurns: boundedInt(BOT_QUOTA_BOUNDS.maxDailyTurns.min, BOT_QUOTA_BOUNDS.maxDailyTurns.max),
+    maxDailySearches: boundedInt(BOT_QUOTA_BOUNDS.maxDailySearches.min, BOT_QUOTA_BOUNDS.maxDailySearches.max),
+    maxDailyBrowserPages: boundedInt(BOT_QUOTA_BOUNDS.maxDailyBrowserPages.min, BOT_QUOTA_BOUNDS.maxDailyBrowserPages.max),
+    maxBrowserMinutesPerTurn: boundedInt(BOT_QUOTA_BOUNDS.maxBrowserMinutesPerTurn.min, BOT_QUOTA_BOUNDS.maxBrowserMinutesPerTurn.max),
+    maxActiveSchedules: boundedInt(BOT_QUOTA_BOUNDS.maxActiveSchedules.min, BOT_QUOTA_BOUNDS.maxActiveSchedules.max),
+    minScheduleIntervalSec: boundedInt(BOT_QUOTA_BOUNDS.minScheduleIntervalSec.min, BOT_QUOTA_BOUNDS.minScheduleIntervalSec.max),
+});
+export const checkBotAccountPolicyEntry = v => {
+    if (!platformExact(v, {
+        accountId: isAccountId,
+        status: oneOf(["enabled", "disabled"]),
+        permissions: checkBotAccountPermissions,
+        allowedModels: checkArray(isModelId, m => m, BOT_MAX_MODELS_PER_NODE),
+        defaultModel: nullable(isModelId),
+        quotas: checkBotAccountQuotas,
+        policyRevision: positiveInt,
+    })) {
+        return false;
+    }
+    const entry = v;
+    return entry.defaultModel === null || entry.allowedModels.includes(entry.defaultModel);
+};
+export const parseBotModelMetadata = (v) => platformParseData(v, checkBotModelMetadata);
+export const parseBotNodeCapabilitiesReport = (v) => platformParseData(v, checkBotNodeCapabilitiesReport);
+export const parseBotAccountPermissions = (v) => platformParseData(v, checkBotAccountPermissions);
+export const parseBotAccountQuotas = (v) => platformParseData(v, checkBotAccountQuotas);
+export const parseBotAccountPolicyEntry = (v) => platformParseData(v, checkBotAccountPolicyEntry);
 const checkBotNodePolicySnapshot = v => {
     if (!platformExact(v, {
         schemaVersion: literal(1),
@@ -564,6 +656,7 @@ const checkBotNodePolicySnapshot = v => {
         expiresAt: platformInteger,
         bots: checkArray(checkBotDefinitionPolicyEntry, b => b.botId, BOT_MAX_BOTS_PER_NODE),
         grants: checkArray(checkBotGrantEntry, g => `${g.botId}:${g.accountId}`, BOT_MAX_GRANTS),
+        accountPolicies: checkArray(checkBotAccountPolicyEntry, a => a.accountId, BOT_MAX_ACCOUNT_POLICIES),
         subjectEpochs: checkArray(checkBotSubjectEpochEntry, botSubjectKey, BOT_MAX_SUBJECT_EPOCHS),
         revokedLoginSessions: checkArray(checkBotLoginRevocation, r => r.loginSessionId, BOT_MAX_REVOCATIONS),
     })) {
@@ -725,10 +818,9 @@ export const checkBotDescriptor = v => platformExact(v, {
     avatar: nullable(safeAvatar),
     status: oneOf(["enabled", "disabled"]),
     definitionRevision: positiveInt,
-    allowedModels: checkArray(isModelId, m => m, BOT_MAX_MODELS_PER_BOT),
+    allowedModels: checkArray(isModelId, m => m, BOT_MAX_MODELS_PER_NODE),
     capabilityPacks: checkArray(checkBotCapabilityPack, p => p, BOT_CAPABILITY_PACKS.length),
 }) &&
-    v.allowedModels.length > 0 &&
     v.capabilityPacks.includes("core");
 export const parseBotDescriptor = (v) => platformParseData(v, checkBotDescriptor);
 export const checkBotPersonalInstructions = value => typeof value === "string" && value.length <= BOT_PERSONAL_MAX_INSTRUCTIONS &&

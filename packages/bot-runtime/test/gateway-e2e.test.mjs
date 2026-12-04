@@ -11,7 +11,9 @@ import { WebSocket } from "ws";
 import {
   BOT_CAP_CORE,
   BOT_CAP_PERSONAL_SETTINGS,
+  BOT_CAP_SCHEDULES,
   BOT_CAP_SEARCH,
+  DEFAULT_BOT_ACCOUNT_QUOTAS,
   PLATFORM_APP_BOTS_PATH,
   PLATFORM_APP_CONNECTIONS_PATH,
   PLATFORM_GITHUB_CONNECT_CALLBACK_PATH,
@@ -259,7 +261,7 @@ function createWsClient(url) {
       this.send({ t: "req", id, method, args });
       return this.waitForFrame(f => f.t === "res" && f.id === id);
     },
-    async handshake(appClient, caps = [BOT_CAP_CORE, BOT_CAP_SEARCH]) {
+    async handshake(appClient, caps = [BOT_CAP_CORE, BOT_CAP_SEARCH, BOT_CAP_SCHEDULES, BOT_CAP_PERSONAL_SETTINGS]) {
       const offer = appClient.createOffer(caps);
       this.send(offer);
       const step1 = await this.waitForFrame(f => f.t === "bot/challenge" || f.t === "bot/rejected");
@@ -582,25 +584,35 @@ test("Real loopback Gateway <-> bot-runtime E2E: full lifecycle, revocation clos
       transport: "public-wss",
       publicEndpoint: "wss://m3-bots.example.com/bot/v1",
       tlsSpkiSha256B64: null,
-      personalBotTemplateId: "researcher",
+      systemPrompt: "LOCAL_ONLY_SYSTEM_PROMPT_SECRET",
       providers: {
-        openai: { providerId: "openai", apiKey: "sk-local-only-secret-never-upload" },
+        magpie: {
+          providerId: "magpie",
+          baseUrl: "https://magpie.fixture.local/v1",
+          apiKey: "sk-local-only-secret-never-upload",
+          discoverModels: true,
+        },
       },
-      bots: [
+      models: [
         {
-          botId: "researcher",
-          displayName: "Research Bot",
-          description: "M3 E2E Research Assistant",
-          definitionRevision: 1,
-          systemPrompt: "LOCAL_ONLY_SYSTEM_PROMPT_SECRET",
-          defaultModel: "openai/gpt-4o-mini",
-          allowedModels: ["openai/gpt-4o-mini"],
-          capabilityPacks: ["core", "search"],
+          id: "magpie/deepseek-r1",
+          displayName: "DeepSeek R1",
+          reasoningEfforts: ["low", "medium", "high"],
         },
       ],
     },
     nodeKeyPair,
     modelResolver: () => mockModel,
+    modelCatalogFetch: async url => {
+      assert.equal(String(url), "https://magpie.fixture.local/v1/models");
+      return Response.json({
+        object: "list",
+        data: [
+          { id: "gpt-4o-mini", name: "GPT-4o Mini" },
+          { id: "deepseek-r1" },
+        ],
+      });
+    },
     browserManager: browserManagerStub,
     schedulerTickIntervalMs: 120,
     accessCheckIntervalMs: 150,
@@ -612,6 +624,7 @@ test("Real loopback Gateway <-> bot-runtime E2E: full lifecycle, revocation clos
       initialRetryMs: 100,
       maxRetryMs: 400,
       trustRefreshIntervalMs: 60_000,
+      usageReportDebounceMs: 50,
       gatewayLoopbackUrl: `http://127.0.0.1:${gatewayPort}`,
       getWallClockMs: () => virtualNow,
       getMonotonicMs: () => virtualMono,
@@ -627,7 +640,7 @@ test("Real loopback Gateway <-> bot-runtime E2E: full lifecycle, revocation clos
   });
 
   // -------------------------------------------------------------------------
-  // Scenario 1: Auto-register -> Admin approve -> Auto-report -> Grant Alice -> Connect & Chat
+  // Scenario 1: Auto-register -> Admin approve -> Magpie /v1/models discovery & report -> Account policy -> User creates Bot -> Connect, Chat, Usage Report & Push
   // -------------------------------------------------------------------------
   const readRegisteredNode = async (cookie = adminWeb.cookie) => {
     const res = await httpJson(gatewayPort, "GET", "/api/v1/admin/bot-nodes", undefined, { Cookie: cookie });
@@ -652,41 +665,66 @@ test("Real loopback Gateway <-> bot-runtime E2E: full lifecycle, revocation clos
   );
   assert.equal(approveNodeRes.status, 202);
 
-  // Wait until bot-runtime automatically receives approval and reports its sanitized catalog
+  // Wait until bot-runtime automatically receives approval and reports its discovered Magpie model pool + capabilities
   await waitUntil(async () => {
-    const res = await httpJson(gatewayPort, "GET", "/api/v1/admin/bot-nodes", undefined, { Cookie: adminWeb.cookie });
-    const node = res.json.find(n => n.nodeId === nodeId);
-    return node && node.approval === "approved" && node.bots.some(b => b.botId === "researcher");
-  }, 6_000, "sanitized catalog report");
+    const node = await readRegisteredNode();
+    return node && node.approval === "approved"
+      && node.models.some(m => m.id === "magpie/gpt-4o-mini" && m.source === "discovered")
+      && node.models.some(m => m.id === "magpie/deepseek-r1");
+  }, 6_000, "sanitized model catalog & capabilities report");
 
-  // Grant Alice access to researcher
-  const grantAliceRes = await httpJson(
+  // Assign Alice an account-level Bot policy with full permissions & discovered models
+  const policyRes = await httpJson(
     gatewayPort,
     "POST",
-    "/api/v1/admin/bot-operations",
+    `/api/v1/admin/bot-accounts/${aliceAccountId}`,
     {
-      type: "bot.grant.set",
-      operationId: platformId("op_"),
       nodeId,
-      botId: "researcher",
-      accountId: aliceAccountId,
       status: "enabled",
-      role: "user",
+      canCreate: true,
+      limit: 2,
+      permissions: { search: true, browser: true, schedules: true, connectors: true },
+      allowedModels: ["magpie/gpt-4o-mini", "magpie/deepseek-r1"],
+      defaultModel: "magpie/gpt-4o-mini",
+      quotas: DEFAULT_BOT_ACCOUNT_QUOTAS,
+      expectedRevision: 0,
     },
     adminWeb.headers,
   );
-  assert.equal(grantAliceRes.status, 202);
-  assert.equal(grantAliceRes.json.isFirstGrantForAccount, true);
+  assert.equal(policyRes.status, 200, JSON.stringify(policyRes.json));
+  assert.equal(policyRes.json.isFirstEnableForAccount, true);
 
-  // Wait until bot-runtime long-polls, persists, and ACKs the policy containing Alice's grant
+  // Wait until bot-runtime receives and ACKs Alice's account policy
+  const appliedAlicePolicy = () =>
+    runtime.admission.getSignedPolicyEnvelope()?.payload.accountPolicies.find(a => a.accountId === aliceAccountId);
+  await waitUntil(
+    () => appliedAlicePolicy()?.status === "enabled",
+    6_000,
+    "account policy sync & ACK",
+  );
+
+  // Alice creates her first Bot via App personal Bot API -> auto-provisioned on bot-runtime
+  const createBotOp = await appCall(gatewayPort, "POST", PLATFORM_APP_PERSONAL_BOT_OPERATIONS_PATH, {
+    accessToken: phone1.accessToken,
+    deviceId: phone1.deviceId,
+    deviceKey: phone1.deviceKey,
+    registrationId: phone1.registrationId,
+    body: { operationId: platformId("op_"), type: "create", displayName: "Research Bot", avatar: "star:teal" },
+  });
+  assert.equal(createBotOp.status, 200, JSON.stringify(createBotOp.json));
+  const primaryBotId = createBotOp.json.botId;
+
   await waitUntil(async () => {
-    const res = await httpJson(gatewayPort, "GET", "/api/v1/admin/bot-nodes", undefined, { Cookie: adminWeb.cookie });
-    const node = res.json.find(n => n.nodeId === nodeId);
-    const bot = node?.bots.find(b => b.botId === "researcher");
-    return bot?.grants.some(g => g.accountId === aliceAccountId && g.applied === true);
-  }, 6_000, "policy grant sync & ACK");
+    const dir = await appCall(gatewayPort, "GET", PLATFORM_APP_PERSONAL_BOTS_PATH, {
+      accessToken: phone1.accessToken,
+      deviceId: phone1.deviceId,
+      deviceKey: phone1.deviceKey,
+      registrationId: phone1.registrationId,
+    });
+    return dir.status === 200 && dir.json.bots.some(b => b.botId === primaryBotId && b.state === "ready");
+  }, 8_000, "primary user Bot ready");
 
-  // Alice's App discovers researcher online & connects via /api/v1/bot-connect
+  // Alice's App discovers her Bot online & connects via /api/v1/bot-connect
   const appBots = await appCall(gatewayPort, "GET", PLATFORM_APP_BOTS_PATH, {
     accessToken: phone1.accessToken,
     deviceId: phone1.deviceId,
@@ -694,9 +732,10 @@ test("Real loopback Gateway <-> bot-runtime E2E: full lifecycle, revocation clos
   });
   assert.equal(appBots.status, 200);
   assert.equal(appBots.json.bots.length, 1);
+  assert.equal(appBots.json.bots[0].bot.botId, primaryBotId);
   assert.equal(appBots.json.bots[0].presence, "online");
 
-  const connectPhone = async (phone, botId = "researcher", caps) => {
+  const connectPhone = async (phone, botId = primaryBotId, caps) => {
     const connRes = await appCall(gatewayPort, "POST", PLATFORM_BOT_CONNECT_PATH, {
       accessToken: phone.accessToken,
       deviceId: phone.deviceId,
@@ -752,7 +791,7 @@ test("Real loopback Gateway <-> bot-runtime E2E: full lifecycle, revocation clos
           registrationId: phone1.registrationId,
           channelGeneration: 1,
           nodeId,
-          botId: "researcher",
+          botId: primaryBotId,
           revision: 1,
           kinds: ["bot/turn-ended", "bot/confirm-request", "bot/schedule-fired"],
         },
@@ -795,6 +834,12 @@ test("Real loopback Gateway <-> bot-runtime E2E: full lifecycle, revocation clos
   const term1 = await conn1.ws.waitForFrame(f => f.t === "bot/turn/terminal");
   assert.equal(term1.status, "completed");
 
+  // Verify bot-runtime automatically reports sanitized UTC usage counters to Gateway!
+  await waitUntil(async () => {
+    const res = await httpJson(gatewayPort, "GET", `/api/v1/admin/bot-accounts/${aliceAccountId}`, undefined, { Cookie: adminWeb.cookie });
+    return res.status === 200 && res.json.usageToday && res.json.usageToday.tokensUsed >= 12 && res.json.usageToday.turnsCount >= 1;
+  }, 6_000, "UTC daily usage reported to Gateway");
+
   // Trigger a confirmation card turn (`bot/confirm-request`) and decline it
   streamMode = "confirm-tool";
   const turnConfirmRes = await conn1.ws.rpc("bot/turn/send", {
@@ -819,7 +864,7 @@ test("Real loopback Gateway <-> bot-runtime E2E: full lifecycle, revocation clos
     });
     assert.equal(res.status, 200, JSON.stringify(res.json));
     assert.equal(res.json.targetKind, "bot");
-    assert.equal(res.json.botId, "researcher");
+    assert.equal(res.json.botId, primaryBotId);
     resolvedList.push({ deliveryId: fcm.data.deliveryId, ...res.json });
   }
   const confirmDelivery = resolvedList.find(r => r.kind === "bot/confirm-request");
@@ -883,7 +928,7 @@ test("Real loopback Gateway <-> bot-runtime E2E: full lifecycle, revocation clos
   const resources = await connectionCall({ action: "resources", connectionId });
   assert.deepEqual(resources.resources.map(item => item.id), ["17:101", "17:102"]);
   const grant = (revision, resourceIds) => connectionCall({ action: "grant", connectionId, revision, nodeId,
-    botId: "researcher", resourceIds });
+    botId: primaryBotId, resourceIds });
   const granted = await grant(resources.revision, ["17:101"]);
 
   streamMode = "github-search";
@@ -920,7 +965,7 @@ test("Real loopback Gateway <-> bot-runtime E2E: full lifecycle, revocation clos
   const aliceScheduleId = schedCreateRes.value.schedule.scheduleId;
 
   // Mark an active browser context for Alice
-  activeBrowserContexts.add(`researcher\0${aliceAccountId}`);
+  activeBrowserContexts.add(`${primaryBotId}\0${aliceAccountId}`);
 
   // Start slow streaming turn
   streamMode = "slow";
@@ -935,31 +980,35 @@ test("Real loopback Gateway <-> bot-runtime E2E: full lifecycle, revocation clos
   assert.equal(slowTurnRes.ok, true);
   await slowStarted;
 
-  // Revoke Alice's BotGrant on Gateway!
+  // Disable Alice's account-level Bot policy on Gateway!
   const revokeStart = Date.now();
   const revokeOp = await httpJson(
     gatewayPort,
     "POST",
-    "/api/v1/admin/bot-operations",
+    `/api/v1/admin/bot-accounts/${aliceAccountId}`,
     {
-      type: "bot.grant.set",
-      operationId: platformId("op_"),
       nodeId,
-      botId: "researcher",
-      accountId: aliceAccountId,
-      status: "revoked",
+      status: "disabled",
+      canCreate: false,
+      limit: 2,
+      permissions: { search: true, browser: true, schedules: true, connectors: true },
+      allowedModels: ["magpie/gpt-4o-mini", "magpie/deepseek-r1"],
+      defaultModel: "magpie/gpt-4o-mini",
+      quotas: DEFAULT_BOT_ACCOUNT_QUOTAS,
+      expectedRevision: 1,
     },
     adminWeb.headers,
   );
-  assert.equal(revokeOp.status, 202);
+  assert.equal(revokeOp.status, 200, JSON.stringify(revokeOp.json));
 
   // Assert full revocation closure: WS receives bot/access/revoked, stream aborts, browser closes, schedule pauses!
   const revokedFrame = await conn1.ws.waitForFrame(f => f.t === "bot/access/revoked", 5_000);
-  assert.equal(revokedFrame.reason, "grant_revoked");
+  assert.ok(revokedFrame.reason === "grant_revoked" || revokedFrame.reason === "bot_disabled" || revokedFrame.reason === "account_disabled",
+    `unexpected revoke reason: ${revokedFrame.reason}`);
   await conn1.ws.waitClose(5_000);
   await waitUntil(() => slowStreamAborted, 5_000, "in-flight stream abort");
-  assert.equal(activeBrowserContexts.size, 0, "Alice's browser context must be closed on grant revoke");
-  assert.ok(closedBrowserContexts.some(c => c.botId === "researcher" && c.accountId === aliceAccountId));
+  assert.equal(activeBrowserContexts.size, 0, "Alice's browser context must be closed on account policy disable");
+  assert.ok(closedBrowserContexts.some(c => c.botId === primaryBotId && c.accountId === aliceAccountId));
   const schedOwnerAfterRevoke = runtime.ledger.getScheduleOwner(aliceScheduleId);
   assert.ok(
     schedOwnerAfterRevoke.status === "paused" || schedOwnerAfterRevoke.status === "revoked",
@@ -971,32 +1020,35 @@ test("Real loopback Gateway <-> bot-runtime E2E: full lifecycle, revocation clos
   // -------------------------------------------------------------------------
   // Scenario 3: 2-Phone Granular Isolation (ADR-2)
   // -------------------------------------------------------------------------
-  // Re-enable Alice's BotGrant
+  // Re-enable Alice's account-level Bot policy
   assert.equal(
     (
       await httpJson(
         gatewayPort,
         "POST",
-        "/api/v1/admin/bot-operations",
+        `/api/v1/admin/bot-accounts/${aliceAccountId}`,
         {
-          type: "bot.grant.set",
-          operationId: platformId("op_"),
           nodeId,
-          botId: "researcher",
-          accountId: aliceAccountId,
           status: "enabled",
-          role: "user",
+          canCreate: true,
+          limit: 2,
+          permissions: { search: true, browser: true, schedules: true, connectors: true },
+          allowedModels: ["magpie/gpt-4o-mini", "magpie/deepseek-r1"],
+          defaultModel: "magpie/gpt-4o-mini",
+          quotas: DEFAULT_BOT_ACCOUNT_QUOTAS,
+          expectedRevision: 2,
         },
         adminWeb.headers,
       )
     ).status,
-    202,
+    200,
   );
-  await waitUntil(async () => {
-    const res = await httpJson(gatewayPort, "GET", "/api/v1/admin/bot-nodes", undefined, { Cookie: adminWeb.cookie });
-    const bot = res.json.find(n => n.nodeId === nodeId)?.bots.find(b => b.botId === "researcher");
-    return bot?.grants.some(g => g.accountId === aliceAccountId && g.applied === true);
-  }, 6_000, "re-enabled grant sync");
+  await waitUntil(
+    () => appliedAlicePolicy()?.status === "enabled"
+      && appliedAlicePolicy()?.policyRevision === 3,
+    6_000,
+    "re-enabled account policy sync",
+  );
 
   // Connect BOTH phone1 and phone2 simultaneously
   const p1Conn = await connectPhone(phone1);
@@ -1121,7 +1173,7 @@ test("Real loopback Gateway <-> bot-runtime E2E: full lifecycle, revocation clos
   }
 
   // Schedule access must fail closed during outage
-  assert.equal(runtime.admission.checkScheduleAccess("researcher", aliceAccountId).allowed, false);
+  assert.equal(runtime.admission.checkScheduleAccess(primaryBotId, aliceAccountId).allowed, false);
 
   // Restart Gateway on the SAME loopback port -> bot-runtime auto-recovers time & renewed policy!
   gateway = await startPlatform({
@@ -1160,15 +1212,8 @@ test("Real loopback Gateway <-> bot-runtime E2E: full lifecycle, revocation clos
   assert.equal(p2RecoveredTerm.status, "completed");
   p2Recovered.ws.close();
 
-  // Personal enablement, signed definition delivery, policy grant, first turn, and reload.
+  // Second user Bot provisioning, custom instructions, reload persistence, account-wide usage accounting, and delete.
   const freshAdmin = await loginAdminWeb(gatewayPort, "admin", "AdminPassword123!");
-  const personalForm = new URLSearchParams({
-    csrf: freshAdmin.csrf, type: "settings", target: `${nodeId}/researcher`, expectedRevision: "0", limit: "2", enabled: "yes",
-  }).toString();
-  const setup = await httpJson(gatewayPort, "POST", `/admin/users/${aliceAccountId}/personal-bots`, personalForm, {
-    ...freshAdmin.headers, "Content-Type": "application/x-www-form-urlencoded",
-  });
-  assert.equal(setup.status, 303, setup.text);
   const personalCall = (method, path, body) => appCall(gatewayPort, method, path, {
     accessToken: phone2Fresh.accessToken, deviceId: phone2Fresh.deviceId, deviceKey: phone2Fresh.deviceKey,
     registrationId: phone2Fresh.registrationId, body,
@@ -1193,11 +1238,13 @@ test("Real loopback Gateway <-> bot-runtime E2E: full lifecycle, revocation clos
     expectedRevision: 1, instructions: settings.instructions,
   });
   assert.deepEqual(setSettings.value, settings);
+  const usageBeforeSecondBotTurn = runtime.ledger.getAccountDailyUsage(aliceAccountId, virtualNow).tokensUsed;
   const first = await personalConnection.ws.rpc("bot/turn/send", { requestId: "req_personal_first", text: "First private message" });
   assert.equal(first.ok, true, JSON.stringify(first));
   const firstTerminal = await personalConnection.ws.waitForFrame(frame => frame.t === "bot/turn/terminal");
   assert.equal(firstTerminal.status, "completed", JSON.stringify(firstTerminal));
-  assert.equal(runtime.ledger.getPersonalDailyUsage(aliceAccountId, virtualNow).tokensUsed, 12);
+  const usageAfterSecondBotTurn = runtime.ledger.getAccountDailyUsage(aliceAccountId, virtualNow).tokensUsed;
+  assert.equal(usageAfterSecondBotTurn, usageBeforeSecondBotTurn + 12);
   personalConnection.ws.close();
 
   await runtime.stop();
@@ -1210,7 +1257,7 @@ test("Real loopback Gateway <-> bot-runtime E2E: full lifecycle, revocation clos
   assert.deepEqual((await restarted.ws.rpc("bot/personal/settings/get")).value, settings);
   const retained = await restarted.ws.rpc("bot/history");
   assert.ok(JSON.stringify(retained.value).includes("First private message"));
-  assert.equal(runtime.ledger.getPersonalDailyUsage(aliceAccountId, virtualNow).tokensUsed, 12);
+  assert.equal(runtime.ledger.getAccountDailyUsage(aliceAccountId, virtualNow).tokensUsed, usageAfterSecondBotTurn);
   restarted.ws.close();
 
   const removed = await personalCall("POST", PLATFORM_APP_PERSONAL_BOT_OPERATIONS_PATH, {
@@ -1221,5 +1268,5 @@ test("Real loopback Gateway <-> bot-runtime E2E: full lifecycle, revocation clos
   await waitForPersonalState("deleted");
   assert.equal(runtime.admission.getBotConfig(personalBotId), undefined);
   assert.equal(await runtime.engine.memory.getThreadById({ threadId: personalConnection.accepted.context.threadId }), null);
-  assert.equal(runtime.ledger.getPersonalDailyUsage(aliceAccountId, virtualNow).tokensUsed, 12);
+  assert.equal(runtime.ledger.getAccountDailyUsage(aliceAccountId, virtualNow).tokensUsed, usageAfterSecondBotTurn);
 });

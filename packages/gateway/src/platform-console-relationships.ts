@@ -18,10 +18,11 @@ type RelationshipSelection = { accountId?: string; review?: ConsoleOperation; re
 
 export type RelationshipPersonalBotSummary = {
   enabled: boolean;
+  canCreate: boolean;
   used: number;
   limit: number;
   nodeId: string;
-  templateId: string;
+  modelCount: number;
 };
 
 export function consoleRelationships(context: ConsoleContext, accounts: PlatformAccount[], instances: Instance[], phones: ConsolePhone[],
@@ -48,10 +49,8 @@ export function consoleRelationships(context: ConsoleContext, accounts: Platform
     nas: nas.map(r => ({ id: r.resourceId, kind: 'nas', name: r.displayName, accounts: r.accounts, paths: r.paths })),
     botNodes: botNodes.map(n => ({ id: n.nodeId, kind: 'botNode', name: n.displayName, transport: n.transport,
       approval: n.approval, status: n.status, contact: n.contact, policy: n.policy, revision: n.desiredRevision,
-      appliedRevision: n.appliedRevision, runtimeVersion: n.runtimeVersion, personalBotCount: n.personalBotCount })),
-    bots: botNodes.flatMap(n => n.bots.map(b => ({ id: `${n.nodeId}_${b.botId}`, kind: 'bot', nodeId: n.nodeId, botId: b.botId,
-      name: b.displayName, description: b.description, status: b.status, definitionRevision: b.definitionRevision,
-      capabilityPacks: b.capabilityPacks, allowedModels: b.allowedModels, grants: b.grants }))),
+      appliedRevision: n.appliedRevision, runtimeVersion: n.runtimeVersion, personalBotCount: n.personalBotCount,
+      assignedAccountCount: n.assignedAccountCount, modelCount: n.models.length })),
   };
   const json = JSON.stringify(data).replaceAll('<', '\\u003c');
   const options = data.accounts.map(a => `<option value="${escape(a.id)}"${a.id === data.selectedAccount ? ' selected' : ''}>${escape(a.name)} · @${escape(a.username)}</option>`).join('');
@@ -84,7 +83,7 @@ export function consoleRelationships(context: ConsoleContext, accounts: Platform
             <div class="relationship-tray" id="relationship-host-shelf"><div id="relationship-host-tray"></div></div>
             <div class="relationship-tray" id="relationship-nas-shelf"><h2>NAS 共享目录</h2><div id="relationship-nas-tray"></div></div>
             <div class="relationship-tray" id="relationship-resource-shelf"><h2>实例上报资源</h2><div id="relationship-resource-tray"></div></div>
-            <div class="relationship-tray" id="relationship-bot-shelf"><h2>独立 Bot 目录</h2><div id="relationship-bot-tray"></div></div>
+            <div class="relationship-tray" id="relationship-bot-shelf"><h2>Bot 节点</h2><div id="relationship-bot-tray"></div></div>
           </div>
           <div class="relationship-canvas" id="relationship-canvas" role="region" tabindex="0" aria-label="账号关系画布"><div class="relationship-grid" id="relationship-grid"></div><canvas id="relationship-wires" aria-hidden="true"></canvas></div>
           <div class="relationship-footer">

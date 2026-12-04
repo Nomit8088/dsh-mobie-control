@@ -93,15 +93,16 @@ node packages/gateway/lib/cli.js platform-trust-status --data-dir $authority --w
 
 ### 个人 Bot 管理
 
-Gateway 从 v12 升级到 v13 时会在原事务中创建个人 Bot 表并保留既有账号、Bot 节点、目录和授权；无需手工改库。升级前按常规备份 SQLite 与见证文件。
+Gateway 从旧版本升级到 schema 16 时会在事务中创建账号级 Bot 策略、节点能力/模型池与 UTC 日用量表（`platform_bot_node_catalogs`、`platform_bot_account_policies`、`platform_bot_account_usage`），移除静态官方 Bot 与模板表并保留既有账号、电脑、手机与信任键。升级前按常规备份 SQLite 与见证文件。
 
-账号详情的「Bot 权限」标签页展示官方 Bot 账号级授权开关与「个人 Bot」配额区；「Bot 与节点」（`/console/bots`）官方 Bot 目录点击「管理授权」直接在当前页打开多账号授权抽屉（`/console/bots/<nodeId>/<botId>`），支持搜索并逐账号授予或撤销访问权。首次启用个人 Bot 需选择在线且已声明个人模板的节点与模板、设置名额（1–32）并打开「允许创建」。默认节点/模板在该账号已有个人 Bot 后不可切换，避免节点侧的用量与定义账本失配。
+「Bot 与节点」（`/console/bots`）统一展示已登记 Bot 节点与物理能力/已上报模型池（含 Magpie 自动发现与静态配置计数）、全站账号 Bot 策略与今日 UTC 用量总览，以及全部用户 Bot 清单。进入账号详情的「Bot 权限」标签页（`/console/users/<accountId>#tab-bots`）或调用 JSON 管理 API（`GET/POST /api/v1/admin/bot-accounts/<accountId>`）可配置单账号的完整策略：
 
-- 表格按 Bot ID 列出节点、模板、创建时间、状态、最近操作 ID 与处置入口。状态包括「正在准备」「可使用」「创建失败」「已停用」「正在删除」「已删除」；节点尚未确认的停用显示「等待节点确认」。
-- 「关闭自建资格」只阻止新建，已有 Bot 继续可用；恢复时可调整名额但保留原节点/模板。
-- 「停用此 Bot」先收回该 Bot 的使用权并排队限制性策略，节点确认后停止在途任务。用户侧的删除先进入 `deleting`，节点确认后清除目录与授权，操作记录保留用于对账。
-- 个人 Bot 不出现在「账号关系」的「可关联」Bot 目录中，避免被当作运营 Bot 再次分发。节点容量显示在 Bot 节点详情的「个人 Bot 名额已占用」，与静态 Bot 合计受每节点 256 只上限约束。
-- 排查创建卡在「正在准备」时，先核对节点在线状态、个人模板是否仍启用，再查看 `platform_bot_personal_operations` 的 `status`、`ack_hash` 与审计事件 `bot.personal.*`。旧操作与新修订冲突时，节点 ACK 会记录 `revision-conflict`，不要手工改库。
+- **托管节点与自建名额**：选择已批准且启用的 Bot 节点、开启/停用该账号的 Bot 总开关、设置是否允许新建及 Bot 数量上限（1–32）。该账号名下已有 Bot 后，须先删除全部 Bot 方可更换托管节点，避免节点侧用量与定义账本失配。
+- **功能权限（账号级）**：基础对话与附件（`core`）随账号启用自动开放；宿主 Shell 与脚本执行永久禁止。管理员按账号分别勾选 `search`（联网搜索与网页读取）、`browser`（受控只读浏览器）、`schedules`（定时任务与审批）、`connectors`（GitHub 与 Google Workspace 只读连接器），生效时与节点物理能力取交集。
+- **可用模型分配**：从所选节点已上报的模型池中勾选分配给该账号的 `allowedModels` 并指定 `defaultModel`（或留空自动取首个已分配模型）。模型密钥与默认提示词始终留在 `bot-runtime` 本地，不上传 Gateway。
+- **每日配额与今日 UTC 用量**：按账号配置每日最大 Token 量、最大回合数、最大搜索次数、最大浏览器页数、单回合浏览器分钟上限、活跃定时任务数上限与定时任务最小间隔；配额每日 UTC 00:00 自动重置并由账号下全部 Bot 共享。页面与总览实时展示节点上报的脱敏今日 UTC 计数。
+- **单只 Bot 生命周期处置**：表格按 Bot 列出所属节点、创建时间、状态（「正在准备」「可使用」「创建失败」「已停用」「正在删除」「已删除」）、最近操作 ID 与处置入口。管理员可「停用此 Bot」立即收回访问权并挂起在途任务，也可对已停用 Bot 点「重新启用」恢复访问；「禁止新建」只阻止创建新 Bot，现有 Bot 继续可用。
+- 排查创建卡在「正在准备」时，先核对节点在线状态与账号策略是否启用，再查看 `platform_bot_personal_operations` 的 `status`、`ack_hash` 与审计事件 `bot.personal.*`、`bot.account.policy.set`。旧操作与新修订冲突时，节点 ACK 会记录 `revision-conflict`，不要手工改库。
 
 ## GitHub 连接器
 

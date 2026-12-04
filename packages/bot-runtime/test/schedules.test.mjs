@@ -64,17 +64,61 @@ function makeScope(nodeId, botId, accountId, overrides = {}) {
     accountId,
     threadId: botMainThreadId(botId, accountId),
     botGrantEpoch: 1,
+    personalDefinitionRevision: 1,
     allowedModels: ["mock/m1-fast"],
+    defaultModel: "mock/m1-fast",
+    permissions: {
+      search: false,
+      browser: false,
+      schedules: true,
+      connectors: false,
+    },
     capabilityPacks: ["core"],
     quotas: {
       maxActiveSchedules: 5,
       minScheduleIntervalSec: 1, // test-configurable cadence
       maxBrowserMinutesPerTurn: 5,
+      maxDailyBrowserPages: 100,
       maxDailyTurns: 50,
       maxDailyTokens: 100_000,
+      maxDailySearches: 50,
     },
     ...overrides,
   };
+}
+
+function registerUserBot(ledger, { nodeId, platformId = "plat_test", botId, ownerAccountId, displayName, revision = 1 }) {
+  const now = Date.now();
+  const cmd = {
+    schemaVersion: 1,
+    platformId,
+    nodeId,
+    ownerAccountId,
+    botId,
+    operationId: `op_${botId}_${revision}`,
+    revision,
+    issuedAt: now,
+    expiresAt: now + 60_000,
+    change: { type: "upsert", displayName, avatar: null },
+  };
+  ledger.beginPersonalOperation(cmd, cmd.operationId);
+  ledger.finishPersonalOperation({
+    operationId: cmd.operationId,
+    botId,
+    revision,
+    status: "applied",
+    descriptor: {
+      botId,
+      displayName,
+      description: "",
+      avatar: null,
+      status: "enabled",
+      definitionRevision: revision,
+      allowedModels: [],
+      capabilityPacks: ["core"],
+    },
+    error: null,
+  });
 }
 
 describe("M1 MastraEngine schedules, multi-user isolation, asUserTurn, and confirmation-gated schedule tool", () => {
@@ -84,7 +128,8 @@ describe("M1 MastraEngine schedules, multi-user isolation, asUserTurn, and confi
     async () => {
       const dir = mkdtempSync(join(tmpdir(), "cetus-m1-schedules-"));
       const nodeId = "bn_0123456789abcdef0123456789abcdef";
-      const botId = "bot_alpha";
+      const aliceBotId = "bot_alpha_alice";
+      const bobBotId = "bot_alpha_bob";
       const alice = "acc_alice";
       const bob = "acc_bob";
 
@@ -93,22 +138,13 @@ describe("M1 MastraEngine schedules, multi-user isolation, asUserTurn, and confi
         platformId: "plat_test",
         platformOrigin: "https://platform.example.com",
         dataDir: dir,
-        bots: [
-          {
-            botId,
-            displayName: "Bot Alpha",
-            description: "Schedule test bot",
-            definitionRevision: 1,
-            systemPrompt: "Respond concisely.",
-            defaultModel: "mock/m1-fast",
-            allowedModels: ["mock/m1-fast"],
-            capabilityPacks: ["core"],
-            quotas: { minScheduleIntervalSec: 1 },
-          },
-        ],
+        systemPrompt: "Respond concisely.",
+        models: [{ id: "mock/m1-fast" }],
       });
 
       const ledger = new BotLedger(join(dir, "ledger.sqlite"));
+      registerUserBot(ledger, { nodeId, botId: aliceBotId, ownerAccountId: alice, displayName: "Alice Bot" });
+      registerUserBot(ledger, { nodeId, botId: bobBotId, ownerAccountId: bob, displayName: "Bob Bot" });
       const sandbox = new BotSandboxFs(dir);
       const modelExecutions = [];
       const prepareDecisions = [];
@@ -138,17 +174,17 @@ describe("M1 MastraEngine schedules, multi-user isolation, asUserTurn, and confi
         onScheduleError: evt => errorEvents.push(evt),
       });
 
-      const aliceScope = makeScope(nodeId, botId, alice);
-      const bobScope = makeScope(nodeId, botId, bob);
+      const aliceScope = makeScope(nodeId, aliceBotId, alice);
+      const bobScope = makeScope(nodeId, bobBotId, bob);
 
       try {
         await engine.start();
-        ledger.setGrantStatus(botId, alice, "enabled", 1);
-        ledger.setGrantStatus(botId, bob, "enabled", 1);
+        ledger.setGrantStatus(aliceBotId, alice, "enabled", 1);
+        ledger.setGrantStatus(bobBotId, bob, "enabled", 1);
 
         // Neither Alice nor Bob has a pre-existing thread! createSchedule MUST auto-create main thread
         // so Mastra 1.86.0 AgentScheduleWorker will NOT selfClean on `thread-missing`.
-        assert.equal(await engine.memory.getThreadById({ threadId: botMainThreadId(botId, alice) }), null);
+        assert.equal(await engine.memory.getThreadById({ threadId: botMainThreadId(aliceBotId, alice) }), null);
 
         const aliceSched = await engine.createSchedule(aliceScope, {
           name: "alice-ping",
@@ -162,9 +198,9 @@ describe("M1 MastraEngine schedules, multi-user isolation, asUserTurn, and confi
         });
 
         // Main threads exist immediately
-        const aliceThread = await engine.memory.getThreadById({ threadId: botMainThreadId(botId, alice) });
+        const aliceThread = await engine.memory.getThreadById({ threadId: botMainThreadId(aliceBotId, alice) });
         assert.ok(aliceThread);
-        assert.equal(aliceThread.resourceId, botResourceId(botId, alice));
+        assert.equal(aliceThread.resourceId, botResourceId(aliceBotId, alice));
 
         // Strict user isolation on list & mutations
         assert.deepEqual(
@@ -196,7 +232,7 @@ describe("M1 MastraEngine schedules, multi-user isolation, asUserTurn, and confi
         assert.deepEqual(errorEvents, []);
 
         // Revoke Alice ONLY in ledger (leaving Mastra row active to verify prepare hook fail-closed + compensation pause)
-        ledger.revokeUserGrant(botId, alice, 2);
+        ledger.revokeUserGrant(aliceBotId, alice, 2);
         const decisionOffset = prepareDecisions.length;
         const finishOffset = finishEvents.length;
 
@@ -228,9 +264,9 @@ describe("M1 MastraEngine schedules, multi-user isolation, asUserTurn, and confi
         );
 
         // Verify purgeUserData removes Bob's schedules and thread cleanly
-        await engine.purgeUserData(botId, bob);
+        await engine.purgeUserData(bobBotId, bob);
         assert.equal((await engine.listSchedules(bobScope)).length, 0);
-        assert.equal(await engine.memory.getThreadById({ threadId: botMainThreadId(botId, bob) }), null);
+        assert.equal(await engine.memory.getThreadById({ threadId: botMainThreadId(bobBotId, bob) }), null);
       } finally {
         await engine.stop();
         ledger.close();
@@ -254,21 +290,12 @@ describe("M1 MastraEngine schedules, multi-user isolation, asUserTurn, and confi
         platformId: "plat_test",
         platformOrigin: "https://platform.example.com",
         dataDir: dir,
-        bots: [
-          {
-            botId,
-            displayName: "Helper Bot",
-            description: "Tool approval test bot",
-            definitionRevision: 1,
-            systemPrompt: "Use bot_schedule_create when asked.",
-            defaultModel: "mock/m1-tool",
-            allowedModels: ["mock/m1-tool"],
-            capabilityPacks: ["core"],
-          },
-        ],
+        systemPrompt: "Use bot_schedule_create when asked.",
+        models: [{ id: "mock/m1-tool" }],
       });
 
       const ledger = new BotLedger(join(dir, "ledger.sqlite"));
+      registerUserBot(ledger, { nodeId, botId, ownerAccountId: alice, displayName: "Helper Bot" });
       const sandbox = new BotSandboxFs(dir);
       const seenPrompts = [];
 
@@ -424,19 +451,12 @@ describe("M1 MastraEngine schedules, multi-user isolation, asUserTurn, and confi
         platformId: "plat_test",
         platformOrigin: "https://platform.example.com",
         dataDir: dir,
-        bots: [{
-          botId,
-          displayName: "Bot Alpha",
-          description: "Schedule tool test bot",
-          definitionRevision: 1,
-          systemPrompt: "Use tools.",
-          defaultModel: "mock/m1-fast",
-          allowedModels: ["mock/m1-fast", "mock/m1-user"],
-          capabilityPacks: ["core", "browser"],
-          quotas: { minScheduleIntervalSec: 1 },
-        }],
+        systemPrompt: "Use tools.",
+        browser: { enabled: true },
+        models: [{ id: "mock/m1-fast" }, { id: "mock/m1-user" }],
       });
       const ledger = new BotLedger(join(dir, "ledger.sqlite"));
+      registerUserBot(ledger, { nodeId, botId, ownerAccountId: alice, displayName: "Bot Alpha" });
       const sandbox = new BotSandboxFs(dir);
       const opened = [];
       const seenToolNames = [];
@@ -500,6 +520,8 @@ describe("M1 MastraEngine schedules, multi-user isolation, asUserTurn, and confi
       });
       const scope = makeScope(nodeId, botId, alice, {
         allowedModels: ["mock/m1-fast", "mock/m1-user"],
+        defaultModel: "mock/m1-fast",
+        permissions: { search: false, browser: true, schedules: true, connectors: false },
         capabilityPacks: ["core", "browser"],
       });
       try {

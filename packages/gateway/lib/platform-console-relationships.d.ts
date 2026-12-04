@@ -26,10 +26,11 @@ type RelationshipSelection = {
 };
 export type RelationshipPersonalBotSummary = {
     enabled: boolean;
+    canCreate: boolean;
     used: number;
     limit: number;
     nodeId: string;
-    templateId: string;
+    modelCount: number;
 };
 export declare function consoleRelationships(context: ConsoleContext, accounts: PlatformAccount[], instances: Instance[], phones: ConsolePhone[], resources: ResourceView[], nas: ConsoleNas[], selection?: RelationshipSelection, botNodes?: ConsoleBotNodeView[], personalBots?: ReadonlyMap<string, RelationshipPersonalBotSummary | null>): string;
 export {};

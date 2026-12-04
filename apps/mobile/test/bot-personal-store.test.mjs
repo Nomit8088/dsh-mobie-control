@@ -8,7 +8,7 @@ import { createHash } from "node:crypto";
 import { BOT_CAP_CORE, BOT_CAP_PERSONAL_SETTINGS, b64urlEncode, randomBytes } from "@dsh-mobile/protocol";
 import { BotCache } from "../src/store/bot-cache.ts";
 import { botAppearancePreference, botPrefKey, getBotHomePrefsStore } from "../src/store/bot-home-prefs.ts";
-import { BotStore, canCreatePersonalBot } from "../src/store/bot-store.ts";
+import { BotStore, canCreatePersonalBot, humanizeBotRpcError } from "../src/store/bot-store.ts";
 import { createNodeDeviceCrypto } from "./support/node.ts";
 
 const sha256Hex = bytes => createHash("sha256").update(Buffer.from(bytes)).digest("hex");
@@ -212,4 +212,14 @@ test("personal settings require the negotiated owner capability", async t => {
   // to issue settings RPCs without an authenticated connection even when a personal item exists.
   assert.equal(BOT_CAP_PERSONAL_SETTINGS, "bot/v1/personal-settings");
   assert.equal(BOT_CAP_CORE, "bot/v1/core");
+});
+
+test("humanizeBotRpcError translates account quota, model, and permission errors clearly", () => {
+  assert.match(humanizeBotRpcError("turn/quota-exceeded", "raw"), /UTC 00:00/);
+  assert.match(humanizeBotRpcError("turn/model-not-allowed", "raw"), /未分配/);
+  assert.match(humanizeBotRpcError("search/quota-exceeded", "raw"), /搜索/);
+  assert.match(humanizeBotRpcError("schedule/quota-exceeded", "raw"), /定时任务/);
+  assert.match(humanizeBotRpcError("schedule/interval-too-short", "raw"), /最小间隔/);
+  assert.match(humanizeBotRpcError("capability/unavailable", "raw"), /未对当前账号开放/);
+  assert.equal(humanizeBotRpcError("unknown/code", "fallback text"), "fallback text");
 });

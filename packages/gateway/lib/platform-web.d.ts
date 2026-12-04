@@ -33,6 +33,8 @@ export declare class PlatformWeb {
     private renderAccountPage;
     private browserPage;
     private saveNas;
+    private parseAccountBotPolicyForm;
+    private parseAccountBotPolicyJson;
     private submitBotAdminOperation;
     private controlIntent;
     /**

@@ -542,24 +542,20 @@ M4 全部 6 项核心交付（Android 原生 `PublicWssTransport` 与 `bpe_`/`bp
 - **账号级额度**：Gateway 按账号配置 `limit` 与默认节点/模板；节点按 `(accountId, UTC 日)` 维护共享回合、Token 与搜索计数。删除重建不重置当日用量；未知用量保守占用。删除或停用不会清除当日预算。
 - **名称与头像**：名称为 1–80 个 Unicode 字符；头像为协议枚举 `shape:color`，只使用 Cetus 预设图案与主题色，不接受远端图片 URL，避免把个人头像变成本地文件或 SSRF 入口。
 
-### 10.2 Gateway（Schema v13）
+### 10.2 Gateway（Schema v16 账号级治理升级）
 
-- 新增 `platform_bot_personal_accounts`（账号 → 节点、模板、名额、是否允许创建、修订号）、`platform_bot_personal_nodes`（节点对个人模板能力的最近声明与节点代次）、`platform_bot_personal_items`（归属、名称、头像、生命周期、当前操作 ID、策略修订）与 `platform_bot_personal_operations`（创建/更新/删除操作、幂等摘要、节点 ACK 摘要、状态）。
-- App 接口：`GET /api/v1/app/bots/personal` 返回创建资格与当前账号个人 Bot 列表；`POST /api/v1/app/bots/personal/operations` 接受 `create | update | delete`，创建返回 `preparing`，更新/删除带 `expectedRevision`。两类请求均使用 `app-register` 设备证明并把 `registrationId` 绑定进 challenge，只有已批准手机可操作。
-- 节点接口：`POST /api/v1/bot-nodes/personal/sync` 由节点用既有 `bot-node-control` 证明上报模板 ID 与 ACK，Gateway 返回带类型的签名命令。命令使用统一 keyset 中 `bot` 域 leaf 钥的 `bot-personal-command` 用途做分离签名（签名域 `dshmobile-bot-personal-command/v1`），有效期不超过 120 秒；重试可重新签发同一语义操作，不以签名时间判断幂等。
-- 状态机：`preparing`（定义已创建）→ 节点 ACK `applied` 且写入脱敏目录 → 建立所有者 `BotGrant` 并排队策略 → 节点应用策略并 ACK → `ready`。节点定义写入失败、模板不可用或修订冲突进入 `failed`；管理员停用进入 `disabled`；用户删除先 `deleting`，节点确认删除后进入 `deleted` 并保留操作记录供对账。
-- 幂等：同一 `operationId` 与相同参数重放返回原 Bot；参数不同返回 `operation/conflict`；创建中的 Bot 占用名额。节点 ACK 使用规范化摘要，重复 ACK 幂等，旧操作不能覆盖新修订。
-- 管理台：账号详情新增「个人 Bot」区，显示已占用/名额与状态，可配置默认节点、模板、名额与自建开关，可停用单只 Bot；关系画布的「可关联」目录过滤个人 Bot，避免把私有 Bot 当作运营分发对象。
-- 目录一致性：节点全量上报继续只包含静态运营 Bot；个人 Bot 由 ACK 中的脱敏目录写入 Gateway，容量按静态声明与个人项共同受每节点 256 只上限约束，避免全量上报漏报导致误停用。
+- Schema v16 移除静态官方 Bot、固定模板表（`platform_bot_personal_nodes`、`platform_bot_personal_accounts`）与 `bot.grant.set`，新增 `platform_bot_node_catalogs`（节点上报物理能力与脱敏模型池）、`platform_bot_account_policies`（账号 → 托管节点、启停状态、自建开关与名额、功能权限 `search`/`browser`/`schedules`/`connectors`、已分配模型与默认模型、每日 UTC 配额、修订号）及 `platform_bot_account_usage`（按 UTC 日期保留最近 7 天脱敏用量计数）。`platform_bot_personal_items` 与 `platform_bot_personal_operations` 移除 `template_id` 并支持 `enable` 操作。
+- App 接口：`GET /api/v1/app/bots/personal` 返回账号级创建资格与当前账号全部用户 Bot；`POST /api/v1/app/bots/personal/operations` 接受 `create | update | delete`，创建返回 `preparing`，更新/删除带 `expectedRevision`。两类请求均使用绑定 `registrationId` 的 `app-register` 设备证明。
+- 节点接口：`POST /api/v1/bot-nodes/report` 上报 `{ capabilities, models }`；`POST /api/v1/bot-nodes/usage` 上报 `{ dayKey, accounts[] }`（仅脱敏计数，不含正文）；`POST /api/v1/bot-nodes/personal/sync` 不再声明 `templateId`，仅交换 `acknowledgements` 与带分离签名（`bot-personal-command`）的 `upsert | delete` 命令。签名策略 `BotNodePolicySnapshot` 新增 `accountPolicies[]` 并将每个用户 Bot 的模型与能力投影与所属账号策略保持一致。
+- 状态机：`preparing`（定义已创建）→ 节点 ACK `applied` 且写入脱敏目录 → 建立所有者 `BotGrant` 并排队策略 → 节点应用策略并 ACK → `ready`。管理员停用进入 `disabled`，重新启用后经策略同步恢复 `ready`；用户删除先 `deleting`，节点确认后进入 `deleted` 并保留操作记录供对账。
+- 管理台：`/console/bots` 展示 Bot 节点能力/模型池、账号 Bot 策略与今日 UTC 用量总览及全站用户 Bot；账号详情「Bot 权限」页及 `GET/POST /api/v1/admin/bot-accounts/<accountId>` 提供完整的账号级权限、模型池勾选与配额管理。
 
 ### 10.3 `bot-runtime`
 
-- `BotRuntimeConfig` 新增可选 `personalBotTemplateId`，必须引用已配置、启用且仅含 `core`/`search` 的静态 Bot；未配置的节点完全不启用个人同步。
-- `ledger.sqlite` 新增个人定义、设置修订、操作结果与账号日用量表。定义持久化后重启仍可恢复同一 `botId`、`(botId, accountId)` 主会话、记忆、沙箱与个人设置。
-- `MastraEngine` 在动态定义通过校验后注册 `bot:<botId>` Agent；启动时加载全部未删除定义。个人定义的模型与能力取「模板 ∩ Gateway 策略」交集，交集为空时 fail-closed 拒绝推理，不回退到节点本地清单。
-- 个人 Bot 的 `bot/personal/settings/get|set` 只允许所有者在已协商 `bot/v1/personal-settings` 的连接上调用；修订号 CAS 冲突返回 `personal/settings-conflict`。使用说明保存在节点，不进入 Gateway 目录或推送正文。
-- 个人同步与静态目录分离：静态 `reportCatalog` 仍只上报模板与运营 Bot；个人命令通过独立同步端点处理。节点对个人模板的轮询采用较短的策略等待，使创建在正常网络下可在一两个轮询周期内就绪。
-- 账号共享计量：回合开始时事务性预留剩余 Token 预算并占用一次回合，结束后按实际用量结算；`unknown`、失败或缺少 usage 时保守占用，不因重试或删除重置。搜索与未来的浏览器页面配额共享同一账号日账。首版个人 Bot 不协商定时任务，避免未纳入该计量路径的后台触发绕开账户预算。
+- `BotRuntimeConfig` 移除静态 `bots[]` 与 `personalBotTemplateId`，新增顶层可选 `models[]`（声明静态模型或为自动发现模型补充 `displayName`/`inputModalities`/`reasoningEfforts`）、`systemPrompt` 与节点硬上限 `maxQuotas`；`providers.<id>` 支持 `discoverModels: true`（如 Magpie `/v1/models`）与 `includeModels`/`excludeModels` glob 过滤。
+- 新增 `BotModelCatalogManager` 维护静态与自动发现合并后的模型池，发现变化时触发 `reportCatalog` 重新上报 Gateway。
+- `ledger.sqlite` 统一使用 `account_daily_usage` 与 `account_token_reservations` 按 `(account_id, day_key)` 计量（UTC 00:00 重置），交互回合与后台定时任务共享同一账号日预算与活跃定时任务上限，删除重建不清零；用量变化通过防抖上报至 Gateway `POST /api/v1/bot-nodes/usage`。
+- `MastraEngine` 与 `BotWssServer` 对所有用户自建 Bot 按 `accountPolicy.permissions ∩ 节点物理能力` 动态开放 `search`、`browser`、`schedules` 与 `connectors`（撤销单项权限实时拦截工具与 RPC 并关闭浏览器上下文/暂停定时任务，不断开普通聊天 WS；停用账号策略或移出当前模型则即时断连退权）。用户「使用说明」仅保存在节点 `ledger.sqlite`，不进入 Gateway 或推送正文。
 
 ### 10.4 协议与兼容
 
@@ -597,7 +593,7 @@ Bot Runtime ── 节点持钥证明 + BotLease ─→ Gateway 连接服务 ─
 
 Gateway 连接服务负责账号隔离、授权生命周期和执行时的权限判断。GitHub 适配器封装 OAuth、令牌刷新、安装与仓库列举和只读查询。Gateway 的连接接口服务于 GitHub App。Google 的账号与权限由 Bot 节点管理。[连接服务](../../packages/gateway/src/platform-connections.ts) · [GitHub 适配器](../../packages/gateway/src/github-connector.ts)
 
-Runtime 在具有有效 `search` 策略且带节点签名调用链的交互回合装配 `bot_github_connection_search`。托管和个人 Bot 均可使用，个人模板也须包含 `search`。工具只接收关键词输入，扣现有本地搜索额度，凭当前签名 `BotLease` 和节点持钥证明请求 Gateway。定时回合不装配，工具也不发起授权。沿用普通 `/bot/v1` 会话帧。[平台接口](../shared/platform.md#应用连接与-github-回调) · [工具装配](../../packages/bot-runtime/src/engine/mastra-engine.ts)
+Runtime 在账号具有有效 `connectors` 权限且带节点签名调用链的交互回合装配 `bot_github_connection_search`。工具只接收关键词输入，扣账号搜索额度，凭当前签名 `BotLease` 和节点持钥证明请求 Gateway。定时回合不装配，工具也不发起授权。沿用普通 `/bot/v1` 会话帧。[平台接口](../shared/platform.md#应用连接与-github-回调) · [工具装配](../../packages/bot-runtime/src/engine/mastra-engine.ts)
 
 Gateway 内的受限执行层在派发和释放结果前复核租约、连接修订及权限，按 GitHub 用户、安装仓库及该 Bot 授权三者交集查询。凭据留在执行层，模型只接收有界的标题、摘要和 GitHub 原文链接。每个仓库最多按字面关键词匹配最近更新的 150 条 Issues 和 Pull Requests 的标题或正文，总共最多返回 10 条。仓库外内容、评论及源代码不在查询范围内。GitHub 内容按外部数据处理。[GitHub 适配器](../../packages/gateway/src/github-connector.ts) · [连接存储及执行](../../packages/gateway/src/platform-connections.ts)
 

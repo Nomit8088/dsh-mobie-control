@@ -147,12 +147,7 @@ async function withTimeoutSignal(timeoutMs, parentSignal, fn) {
     }
 }
 function consumeSearchQuota(ledger, scope, maxDailySearches, now) {
-    if (scope.personalDefinitionRevision !== undefined) {
-        ledger.checkAndConsumePersonalSearchQuota(scope.botId, scope.accountId, maxDailySearches, now);
-    }
-    else {
-        ledger.checkAndConsumeSearchQuota(scope.botId, scope.accountId, maxDailySearches, now);
-    }
+    ledger.checkAndConsumeSearchQuota(scope.botId, scope.accountId, maxDailySearches, now);
 }
 const PublicWebToolFailure = z.object({
     error: z.literal(true),

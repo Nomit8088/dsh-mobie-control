@@ -211,10 +211,26 @@ test("public reader caps streams and redirects and refuses non-text responses", 
 test("registry exposes both public tools independently and shares a redacted audit and search budget", async t => {
   const ledger = new BotLedger(":memory:");
   t.after(() => ledger.close());
-  const scope = { nodeId: "node_a", botId: "bot_a", accountId: "acc_a", capabilityPacks: ["search"], quotas: { maxDailySearches: 3 } };
+  const scope = {
+    nodeId: "node_a",
+    botId: "bot_a",
+    accountId: "acc_a",
+    permissions: { search: true, browser: false, schedules: false, connectors: false },
+    capabilityPacks: ["search"],
+    quotas: { maxDailySearches: 3 },
+  };
   const backend = async () => [{ title: "Page", url: "https://www.example.com/", snippet: "字\"\\📚".repeat(100) }];
   const fetchReader = async ({ url }) => ({ title: "Page", url, text: "字\"\\📚".repeat(100), truncated: false });
-  const assemble = (search, capabilityPacks = scope.capabilityPacks) => assembleBotTools({ scope: { ...scope, capabilityPacks }, ledger, search });
+  const assemble = (search, capabilityPacks = scope.capabilityPacks) =>
+    assembleBotTools({
+      scope: {
+        ...scope,
+        capabilityPacks,
+        permissions: { ...scope.permissions, search: capabilityPacks.includes("search") },
+      },
+      ledger,
+      search,
+    });
   assert.deepEqual(Object.keys(assemble({ fetchReader })), ["bot_read_public_url"]);
   assert.deepEqual(Object.keys(assemble({ backend })), ["bot_web_search"]);
   assert.deepEqual(Object.keys(assemble({ backend, fetchReader }, ["core"])), []);

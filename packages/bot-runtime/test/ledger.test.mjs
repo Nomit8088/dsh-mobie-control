@@ -365,17 +365,16 @@ test("personal definitions, settings, operation results and account budgets surv
   withLedger(({ ledger, reopen }) => {
     const now = Date.UTC(2026, 11, 1, 23, 59, 59);
     const tomorrow = now + 1_000;
-    const templateId = "researcher";
     const accountId = "acc_owner";
     const nodeId = "bn_0123456789abcdef0123456789abcdef";
     const platformId = "platform_fixture";
     const command = (botId, revision, type = "upsert") => ({
-      schemaVersion: 1, platformId, nodeId, templateId, ownerAccountId: accountId, botId,
+      schemaVersion: 1, platformId, nodeId, ownerAccountId: accountId, botId,
       operationId: `op_${botId}_${revision}`, revision, issuedAt: now, expiresAt: now + 10_000,
       change: type === "upsert" ? { type, avatar: "star:teal", displayName: botId } : { type },
     });
     const finish = (db, input) => {
-      const definition = db.beginPersonalOperation(input, input.operationId, templateId, true);
+      const definition = db.beginPersonalOperation(input, input.operationId);
       assert.equal(definition.ready, false);
       const descriptor = input.change.type === "delete" ? null : {
         botId: input.botId, displayName: input.change.displayName, description: "", avatar: input.change.avatar,
@@ -397,23 +396,24 @@ test("personal definitions, settings, operation results and account budgets surv
 
     const intent = (db, botId, requestId, at = now) => db.beginTurnIntent({
       botId, accountId, requestId, turnId: `${botId}:${requestId}`, threadId: `main:${botId}:${accountId}`,
-      argsDigest: "request", now: at, personalQuotas: { maxDailyTurns: 2, maxDailyTokens: 100 },
+      argsDigest: "request", now: at, accountQuotas: { maxDailyTurns: 2, maxDailyTokens: 100 },
     });
     const turnA = intent(ledger, first.botId, "req_a");
-    assert.equal(turnA.personalTokenReservation, 100);
+    assert.equal(turnA.tokenReservation, 100);
+    assert.equal(turnA.remainingDailyTokens, 100);
     assert.equal(intent(ledger, first.botId, "req_a").kind, "in_flight");
     assert.throws(() => intent(ledger, second.botId, "req_b"), { code: "turn/quota-exceeded" });
     ledger.markTurnDispatched(turnA.record.turnId, now);
     ledger.settleTurn(turnA.record.turnId, "completed", {
-      usage: { inputTokens: 8, outputTokens: 2, totalTokens: 10 }, personalUsageComplete: true,
+      usage: { inputTokens: 8, outputTokens: 2, totalTokens: 10 },
     }, tomorrow);
     assert.equal(ledger.getPersonalDailyUsage(accountId, now).tokensUsed, 10);
     assert.equal(ledger.getPersonalDailyUsage(accountId, tomorrow).tokensUsed, 0);
     const turnB = intent(ledger, second.botId, "req_b");
-    assert.equal(turnB.personalTokenReservation, 90);
+    assert.equal(turnB.tokenReservation, 90);
     ledger.markTurnDispatched(turnB.record.turnId, now);
-    ledger.checkAndConsumePersonalSearchQuota(first.botId, accountId, 1, now);
-    assert.throws(() => ledger.checkAndConsumePersonalSearchQuota(second.botId, accountId, 1, now), { code: "search/quota-exceeded" });
+    ledger.checkAndConsumeSearchQuota(first.botId, accountId, 1, now);
+    assert.throws(() => ledger.checkAndConsumeSearchQuota(second.botId, accountId, 1, now), { code: "search/quota-exceeded" });
 
     const db = reopen();
     assert.deepEqual(db.reconcileCrashedTurns(tomorrow).unknownTurnIds, [turnB.record.turnId]);
@@ -422,12 +422,12 @@ test("personal definitions, settings, operation results and account budgets surv
     finish(db, command(first.botId, 2, "delete"));
     db.purgeUserRecords(first.botId, accountId, tomorrow);
     assert.equal(db.beginPersonalOperation({ ...first, issuedAt: tomorrow, expiresAt: tomorrow + 10_000 },
-      first.operationId, templateId, true), null);
-    assert.deepEqual(db.listPersonalAcknowledgements(platformId, nodeId, templateId, 16)[0], firstAck);
+      first.operationId), null);
+    assert.deepEqual(db.listPersonalAcknowledgements(platformId, nodeId, 16)[0], firstAck);
     assert.equal(db.getPersonalBotDefinition(first.botId).deleted, true);
     assert.throws(() => db.getPersonalSettings(first.botId, accountId), { code: "permission/denied" });
-    assert.deepEqual({ ...db.getPersonalDailyUsage(accountId, now) }, { turnsCount: 2, tokensUsed: 100, searchCalls: 1 });
-    assert.equal(intent(db, second.botId, "req_next_day", tomorrow).personalTokenReservation, 100);
+    assert.deepEqual({ ...db.getPersonalDailyUsage(accountId, now) }, { turnsCount: 2, tokensUsed: 100, searchCalls: 1, browserPages: 0 });
+    assert.equal(intent(db, second.botId, "req_next_day", tomorrow).tokenReservation, 100);
   });
 });
 

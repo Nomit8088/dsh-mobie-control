@@ -6,6 +6,7 @@ import { WebSocket, WebSocketServer, type RawData } from "ws";
 import {
   BOT_CAP_PERSONAL_SETTINGS,
   BOT_CAP_REASONING,
+  BOT_CAP_SCHEDULES,
   BOT_DEFAULT_LIMITS,
   BOT_GOOGLE_CALLBACK_PATH,
   BOT_GOOGLE_SERVICES,
@@ -37,7 +38,7 @@ import {
   type BotNodeHandshakeSession,
 } from "./admission.ts";
 import type { BotSandboxFs } from "./capabilities/sandbox-fs.ts";
-import type { BotEngine, BotStreamEvent } from "./engine/types.ts";
+import type { BotAccessRequirement, BotEngine, BotStreamEvent } from "./engine/types.ts";
 import type { BotGoogleConnections } from "./google-connections.ts";
 import { TURN_NOT_DISPATCHED_ERROR_CODE, type BotLedger } from "./ledger.ts";
 
@@ -473,8 +474,8 @@ export class BotWssServer {
     // Also abort any active turn whose user/grant is no longer authorized even if WS disconnected
     for (const buf of this.#turnsById.values()) {
       if (buf.done) continue;
-      const schedCheck = this.#admission.checkScheduleAccess(buf.botId, buf.accountId);
-      if (!schedCheck.allowed) {
+      const accessCheck = this.#admission.checkAccountBotAccess(buf.botId, buf.accountId);
+      if (!accessCheck.allowed) {
         buf.controller.abort(new BotError("permission/denied", "access revoked during turn"));
         const uk = this.userKey(buf.botId, buf.accountId);
         if (!suspendedUsers.has(uk)) {
@@ -484,12 +485,12 @@ export class BotWssServer {
       }
     }
 
-    // Also close idle browser contexts belonging to revoked users even if their WS already closed
+    // Also close idle browser contexts belonging to revoked users or accounts losing browser permission
     for (const activeUser of this.#engine.listActiveBrowserUsers?.() ?? []) {
       const uk = this.userKey(activeUser.botId, activeUser.accountId);
       if (suspendedUsers.has(uk)) continue;
-      const schedCheck = this.#admission.checkScheduleAccess(activeUser.botId, activeUser.accountId);
-      if (!schedCheck.allowed) {
+      const browserCheck = this.#admission.checkAccountBotAccess(activeUser.botId, activeUser.accountId, "browser");
+      if (!browserCheck.allowed) {
         suspendedUsers.add(uk);
         await this.#engine.suspendAllForUser(activeUser.botId, activeUser.accountId);
       }
@@ -696,7 +697,7 @@ export class BotWssServer {
     }
 
     const session = conn.session;
-    const request = this.handleRpc(conn, session, frame);
+    const request = this.handleRpc(conn, session, frame, fence.policy);
     if (session.scope.personalDefinitionRevision === undefined) {
       await request;
       return;
@@ -717,16 +718,17 @@ export class BotWssServer {
     conn: ConnectionContext,
     session: BotAuthenticatedSession,
     frame: BotReqFrame,
+    livePolicy: import("@dsh-mobile/protocol").BotNodePolicySnapshot,
   ): Promise<void> {
     try {
-      const personal = session.scope.personalDefinitionRevision !== undefined;
-      if (personal && frame.method.startsWith("bot/schedule/")) {
-        throw new BotError("capability/unavailable", "personal Bot schedules are disabled");
+      const livePerms = this.#admission.getAccountPolicy(livePolicy, session.accountId)?.permissions;
+      if (frame.method.startsWith("bot/schedule/") && (!session.scope.permissions.schedules || !livePerms?.schedules)) {
+        throw new BotError("capability/unavailable", "定时任务未对该账号开放");
       }
       if (frame.method.startsWith("bot/personal/settings/") &&
-          (!personal || !session.context.negotiatedCaps.includes(BOT_CAP_PERSONAL_SETTINGS) ||
-           this.#admission.getBotConfig(session.botId)?.personalOwnerAccountId !== session.accountId)) {
-        throw new BotError("permission/denied", "personal Bot settings require the owner and negotiated capability");
+          (!session.context.negotiatedCaps.includes(BOT_CAP_PERSONAL_SETTINGS) ||
+           this.#admission.getBotConfig(session.botId)?.ownerAccountId !== session.accountId)) {
+        throw new BotError("permission/denied", "Bot settings require the owner and negotiated capability");
       }
       let value: unknown;
       switch (frame.method) {
@@ -737,7 +739,9 @@ export class BotWssServer {
           value = this.#ledger.setPersonalSettings(session.botId, session.accountId, frame.args.expectedRevision, frame.args.instructions);
           break;
         case "bot/google/connection":
-          if (!this.#options.google || !session.context.googleConnection) throw new BotError("capability/unavailable");
+          if (!this.#options.google || !session.context.googleConnection || !session.scope.permissions.connectors || !livePerms?.connectors) {
+            throw new BotError("capability/unavailable");
+          }
           value = this.#options.google.request(session, frame.args);
           break;
         case "bot/turn/send":
@@ -952,7 +956,7 @@ export class BotWssServer {
       done: false,
     };
 
-    const assertAccess = (requireSearch = false) => {
+    const assertAccess = (require?: BotAccessRequirement) => {
       const check = this.#admission.checkRuntimeAccess(session);
       if (!check.allowed) {
         // Trigger immediate revocation push on all affected connections for this session/user
@@ -972,8 +976,12 @@ export class BotWssServer {
         }
         throw new BotError(check.code, `runtime access revoked: ${check.revokeReason}`);
       }
-      if (requireSearch && check.policy.bots.find(bot => bot.botId === session.botId)?.capabilityPacks?.includes("search") === false) {
-        throw new BotError("capability/unavailable", "Search is unavailable for this Bot");
+      const perm = require === true ? "search" : typeof require === "string" ? require : undefined;
+      if (perm) {
+        const accountPolicy = this.#admission.getAccountPolicy(check.policy, session.accountId);
+        if (!accountPolicy || accountPolicy.status !== "enabled" || !accountPolicy.permissions[perm]) {
+          throw new BotError("capability/unavailable", `Capability "${perm}" is unavailable for this account`);
+        }
       }
     };
 
@@ -981,7 +989,7 @@ export class BotWssServer {
     const searchGitHubConnections = this.#options.searchGitHubConnections;
     const google = this.#options.google;
     const showGoogleHints = session.context.googleConnection === true && session.context.turnSources === true;
-    const googleServices = session.scope.capabilityPacks.includes("search")
+    const googleServices = session.scope.permissions.connectors
       ? (showGoogleHints ? BOT_GOOGLE_SERVICES : google?.availableServices(session))
       : undefined;
     const iterable = this.#engine.sendTurnStream({
@@ -996,27 +1004,27 @@ export class BotWssServer {
       ...(google && googleServices?.length ? { google: {
         services: googleServices,
         ...(showGoogleHints ? { isAvailable: (service: (typeof BOT_GOOGLE_SERVICES)[number]) => {
-          assertAccess(true);
+          assertAccess("connectors");
           return google.availableServices(session).includes(service);
         } } : {}),
         execute: async (request, signal) => {
-          assertAccess(true);
+          assertAccess("connectors");
           signal.throwIfAborted();
           if (!google.availableServices(session).includes(request.service)) {
             throw new BotError("capability/unavailable", "Google access is unavailable for this Bot");
           }
           const result = await google.execute(session, request, signal);
           signal.throwIfAborted();
-          assertAccess(true);
+          assertAccess("connectors");
           return result;
         },
       } } : {}),
-      ...(searchGitHubConnections && session.scope.capabilityPacks.includes("search") ? {
+      ...(searchGitHubConnections && session.scope.permissions.connectors ? {
         searchGitHubConnections: async (query, signal) => {
-          assertAccess(true);
+          assertAccess("connectors");
           const result = await searchGitHubConnections({ lease: session.getSignedLease(), query }, signal);
           signal.throwIfAborted();
-          assertAccess(true);
+          assertAccess("connectors");
           return result;
         },
       } : {}),
