@@ -98,11 +98,13 @@ Release APK 继续使用 [build-android.sh](../../tools/android-env/build-androi
 
 | 环节 | 配置 |
 | --- | --- |
-| 公网入口 | `tx_server` 宿主机 Caddy 的 `bot.timonstack.cloud` 站点，只转发 `GET /bot/v1`，`reverse_proxy 100.102.47.126:8788`（本机 tailnet 地址） |
+| 公网入口 | `tx_server` 宿主机 Caddy 的 `bot.timonstack.cloud` 站点将 `GET /bot/v1` 转发到 `100.102.47.126:8788`，该路由的 `transport http` 设置 `dial_timeout 12s` |
 | `tx_server` 入网 | Tailscale 节点 `tx-gateway`（100.73.54.92），`tailscale up --hostname=tx-gateway --accept-dns=false --accept-routes=false --shields-up`，不接受任何入站 tailnet 连接；需在 Tailscale 管理台关闭该节点的 key expiry |
 | 本机暴露 | `tailscale serve --bg --tcp 8788 tcp://127.0.0.1:8788`，仅 tailnet 可达；`tailscale serve status` 查看，`tailscale serve --tcp=8788 off` 关闭 |
 
-本机 Tailscale 登出或 `tailscale serve` 配置丢失时，公网 Bot 入口返回 502。排查顺序：`tailscale serve status`、`curl http://127.0.0.1:8788/healthz`、在 `tx_server` 上 `curl http://100.102.47.126:8788/healthz`。
+`tx_server` 的 `cetus-bot-tailnet-probe.timer` 在上次探测结束约 30 秒后再次请求私网 `http://100.102.47.126:8788/healthz`，减少长时间空闲后的中继建连等待。探测超时或失败写入 `journalctl -u cetus-bot-tailnet-probe.service`，公网健康路径仍返回 404。
+
+Caddy 无法在拨号时限内连上 Mac mini 时返回 502。先检查本机 `tailscale serve status` 和 `curl http://127.0.0.1:8788/healthz`，再从 `tx_server` 检查私网探测结果。探测失败时，对照 Caddy 与 `tailscaled` 同时段日志定位中继和拨号耗时。
 
 ## 仓库外参考源码（只读）
 

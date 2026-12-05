@@ -529,25 +529,35 @@ async function createBotTestHarness(t, options = {}) {
     resolveTestUrl: () => `ws://127.0.0.1:${wsPort}${BOT_PROTOCOL_PATH}`,
   });
   const revokedEvents = [];
-  const store = new BotStore({
-    account,
-    crypto,
-    publicTransport,
-    cache,
-    heartbeatIntervalMs: 60_000,
-    onBotRevoked: evt => revokedEvents.push(evt),
-  });
-  store.syncSession();
+  const startStore = cache => {
+    const store = new BotStore({
+      account,
+      crypto,
+      publicTransport,
+      cache,
+      heartbeatIntervalMs: 60_000,
+      onBotRevoked: evt => revokedEvents.push(evt),
+    });
+    store.syncSession();
+    t.after(() => store.closeBot());
+    return store;
+  };
+  const store = startStore(cache);
   store.confirmRegistration({ registrationId, epoch: 1 });
   store.setForeground(true);
-  t.after(() => store.closeBot());
 
   return {
     nodeId,
     botId,
     accountId,
+    registrationId,
     store,
     cache,
+    async coldStart() {
+      const reloaded = new BotCache(storage);
+      await reloaded.init(authorizedSession);
+      return startStore(reloaded);
+    },
     history,
     deliverables,
     rpcCalls,
@@ -555,6 +565,7 @@ async function createBotTestHarness(t, options = {}) {
     revokedEvents,
     setSpoofNodeProof: v => { spoofNodeProof = v; },
     setConnectOffline: v => { connectOffline = v; },
+    setDirectoryGrantEpoch: epoch => { botDirItem.grantEpoch = epoch; },
     setTurnHandler: fn => { turnHandler = fn; },
     setTurnStatus: status => { turnStatus = status; },
     setActiveTurnSnapshot: snap => { activeTurnSnapshot = snap; },
@@ -802,6 +813,72 @@ test("BotStore prepends recent history and preserves the loaded prefix on reconn
   await h.store.reconnectActive();
   assert.deepEqual(ids(), ["msg1", "msg2", "msg3", "msg4", "msg5"]);
   assert.equal(h.store.getSnapshot().active.hasMoreHistory, false);
+});
+
+test("BotStore cold start shows scoped history before dialing and refreshes it in place", async t => {
+  const text = "x".repeat(8_300);
+  const saved = { messageId: "cached", text, role: "assistant", createdAt: 1 };
+  const newer = { messageId: "newer", text: "new reply", role: "assistant", createdAt: 2 };
+  let items = [saved];
+  const h = await createBotTestHarness(t, { historyPages: () => ({ threadId: "thr_main", items, nextCursor: null, hasMore: false }) });
+  await h.store.openBot(h.nodeId, h.botId);
+  await h.cache.flush();
+  h.store.closeBot();
+  h.store.setForeground(false);
+  const historyCalls = h.rpcCalls.filter(call => call.method === "bot/history").length;
+
+  const cold = await h.coldStart();
+  assert.equal(cold.getSnapshot().cachedBots.length, 1);
+  const open = cold.openBot(h.nodeId, h.botId);
+  assert.equal(cold.getSnapshot().active.messages[0]?.messageId, saved.messageId);
+  assert.equal(cold.getSnapshot().active.messages[0]?.truncated, true);
+  assert.equal(cold.getSnapshot().active.offlineReadOnly, true);
+  await open;
+  assert.equal(cold.getSnapshot().active.connectionState, "offline");
+  assert.equal(h.rpcCalls.filter(call => call.method === "bot/history").length, historyCalls);
+
+  items = [saved, newer];
+  cold.confirmRegistration({ registrationId: h.registrationId, epoch: 1 });
+  await cold.reconnectActive();
+  assert.deepEqual(cold.getSnapshot().active.messages, items);
+  assert.equal(cold.getSnapshot().active.offlineReadOnly, false);
+  assert.equal(h.rpcCalls.filter(call => call.method === "bot/history").length, historyCalls + 1);
+
+  cold.confirmRegistration(null);
+  assert.deepEqual(cold.getSnapshot().active.messages, []);
+  assert.equal(cold.getSnapshot().cachedBots.length, 0);
+});
+
+test("BotStore drops a cold-start preview when the first verified registration has a new epoch", async t => {
+  const h = await createBotTestHarness(t);
+  await h.store.openBot(h.nodeId, h.botId);
+  await h.cache.flush();
+  h.store.closeBot();
+  h.store.setForeground(false);
+  const cold = await h.coldStart();
+  await cold.openBot(h.nodeId, h.botId);
+  assert.ok(cold.getSnapshot().active.messages.length > 0);
+
+  cold.confirmRegistration({ registrationId: h.registrationId, epoch: 2 });
+  assert.deepEqual(cold.getSnapshot().active.messages, []);
+  assert.equal(cold.getSnapshot().cachedBots.length, 0);
+});
+
+test("BotStore drops cold-start history when a verified directory reports a different grant", async t => {
+  const h = await createBotTestHarness(t);
+  await h.store.openBot(h.nodeId, h.botId);
+  await h.cache.flush();
+  h.store.closeBot();
+  h.store.setForeground(false);
+  const cold = await h.coldStart();
+  await cold.openBot(h.nodeId, h.botId);
+  cold.confirmRegistration({ registrationId: h.registrationId, epoch: 1 });
+  assert.ok(cold.getSnapshot().active.messages.length > 0);
+
+  h.setDirectoryGrantEpoch(4);
+  await cold.refreshDirectory();
+  assert.equal(cold.getSnapshot().active.connectionState, "revoked");
+  assert.deepEqual(cold.getSnapshot().active.messages, []);
 });
 
 test("BotStore restores a draft only when the node confirms it never dispatched", async t => {

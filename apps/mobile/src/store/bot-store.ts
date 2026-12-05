@@ -367,7 +367,9 @@ function mergeHistoryItems(
     const previous = new Map(existing.map(message => [message.messageId, message] as const));
     return mapped.map(message => {
       const old = previous.get(message.messageId);
-      return old ? { ...old, ...message } : message;
+      if (!old) return message;
+      const { truncated: _cachedPreview, ...metadata } = old;
+      return { ...metadata, ...message };
     });
   }
   const seen = new Set(existing.map(m => m.messageId));
@@ -413,7 +415,7 @@ export class BotStore {
   private readonly listeners = new Set<() => void>();
 
   private owner: PlatformSessionRecord | null = null;
-  private registration: BotCacheRegistration | null = null;
+  private registration: BotCacheRegistration | null | undefined;
   private foreground = false;
   private sessionGeneration = 0;
 
@@ -482,9 +484,7 @@ export class BotStore {
   syncSession(): void {
     const session = this.options.account.getAuthorizedSession();
     if (sameSession(this.owner, session)) return;
-    this.invalidate();
-    this.owner = session;
-    this.options.cache.setSession(session);
+    this.resetSession(session);
     if (this.foreground && session) {
       void this.refreshDirectory();
     }
@@ -514,6 +514,7 @@ export class BotStore {
 
   confirmRegistration(registration: BotCacheRegistration | null): void {
     const changed =
+      this.registration === undefined ||
       this.registration?.registrationId !== registration?.registrationId ||
       this.registration?.epoch !== registration?.epoch;
     this.registration = registration;
@@ -525,20 +526,39 @@ export class BotStore {
         this.restorePersonalCreateIntent(this.owner, registration);
         if (this.foreground) void this.refreshPersonalDirectory();
       }
-      // Registration revoked or epoch bumped: tear down any active connection immediately.
-      if (this.connection || this.connectAbort) {
-        this.teardownConnection("registration-changed");
-        if (this.snapshot.active) {
-          this.updateActive(a => ({
-            ...a,
-            connectionState: registration ? "offline" : "revoked",
-            offlineReadOnly: registration !== null,
-            inFlightRequest: null,
-            turnRecovery: null,
-            lastError: registration ? "手机登记已更新，请重新连接" : "手机登记已失效",
-          }));
-        }
-      }
+      this.teardownConnection("registration-changed");
+      this.lastTrackedTurn = null;
+      this.seenTerminalTurnIds.clear();
+      this.updateActive(a => {
+        const cached = registration ? this.options.cache.getActiveHistory(a.nodeId, a.botId) : null;
+        return {
+          ...a,
+          connectionState: registration ? "offline" : "revoked",
+          offlineReadOnly: Boolean(cached?.messages.length),
+          offlineSavedAt: cached?.savedAt ?? null,
+          context: null,
+          messages: cached?.messages ?? [],
+          historyCursor: null,
+          hasMoreHistory: cached?.partial ?? false,
+          historyLoaded: false,
+          loadingHistory: false,
+          streaming: null,
+          completedTurnId: null,
+          inFlightRequest: null,
+          turnRecovery: null,
+          pendingConfirmations: [],
+          deliverables: [],
+          schedules: [],
+          schedulesLoading: false,
+          schedulesError: null,
+          selectedModel: null,
+          modelEfforts: {},
+          selectedReasoningEffort: null,
+          savingModel: false,
+          revokedReason: null,
+          lastError: registration ? "手机登记已更新，请重新连接" : "手机登记已失效",
+        };
+      });
       if (registration && this.snapshot.bots.length > 0) {
         this.options.cache.reconcileDirectory(this.snapshot.bots);
       }
@@ -550,20 +570,25 @@ export class BotStore {
 
   /** Synchronous fence on logout, account switch, or session expiration. */
   invalidate(): void {
+    this.resetSession(null);
+  }
+
+  private resetSession(session: PlatformSessionRecord | null): void {
     this.sessionGeneration++;
-    this.owner = null;
-    this.registration = null;
+    this.owner = session;
+    this.registration = undefined;
     this.directoryAbort?.abort();
     this.directoryAbort = null;
     this.resetPersonalAuthorization();
     this.teardownConnection("session-invalidated");
     this.seenTerminalTurnIds.clear();
     this.options.publicTransport.closeAll?.();
-    this.options.cache.setSession(null);
+    // Bootstrap has already loaded the cache for this login. Set the target owner directly.
+    this.options.cache.setSession(session);
     this.publish({
       directoryStatus: "idle",
       bots: [],
-      cachedBots: [],
+      cachedBots: this.options.cache.getSnapshot().bots,
       directoryError: null,
       refreshingDirectory: false,
       checkedAt: null,
@@ -634,14 +659,18 @@ export class BotStore {
       if (personal.state !== "ready") return [];
       return [{ ...item, bot: { ...item.bot, displayName: personal.displayName, avatar: personal.avatar } }];
     });
+    const previousCache = this.snapshot.cachedBots;
     if (this.registration) this.options.cache.reconcileDirectory(bots);
 
-    // Check if the currently open Bot was removed from the directory or had its grantEpoch changed.
+    // Fence open history even if the socket has not yet authenticated for this launch.
     const active = this.snapshot.active;
     let nextActive = active;
     if (active) {
       const match = bots.find(b => b.nodeId === active.nodeId && b.bot.botId === active.botId);
-      const currentGrantEpoch = active.context?.authEpoch.botGrant;
+      const cachedGrantEpoch = active.offlineSavedAt !== null
+        ? previousCache.find(bot => bot.nodeId === active.nodeId && bot.botId === active.botId)?.grantEpoch
+        : undefined;
+      const currentGrantEpoch = active.context?.authEpoch.botGrant ?? cachedGrantEpoch;
       const personal = this.findPersonalBot(active.nodeId, active.botId);
       const awaitingFirstGrant = personal?.state === "ready" && currentGrantEpoch === undefined;
       if ((!match && !awaitingFirstGrant) || (match && currentGrantEpoch !== undefined && match.grantEpoch !== currentGrantEpoch)) {
@@ -1104,20 +1133,24 @@ export class BotStore {
       const ctx = conn.context;
       const dirEntry = this.snapshot.bots.find(b => b.nodeId === nodeId && b.bot.botId === botId);
 
-      // Update active state to connected with negotiated context.
-      this.updateActive(a => ({
-        ...a,
-        connectionState: "connected",
-        offlineReadOnly: false,
-        offlineSavedAt: null,
-        context: ctx,
-        selectedModel: ctx.selectedModel,
-        modelCatalog: [...ctx.modelCatalog],
-        ...contextReasoning(ctx),
-        pendingConfirmations: ctx.pendingConfirmations.map(c => ({ confirmation: c, submitting: false })),
-        lastError: null,
-        revokedReason: null,
-      }));
+      this.updateActive(a => {
+        const dropPreview = a.offlineSavedAt !== null
+          && !this.options.cache.getActiveHistory(nodeId, botId, ctx.authEpoch.botGrant);
+        return {
+          ...a,
+          connectionState: "connected",
+          offlineReadOnly: false,
+          offlineSavedAt: null,
+          context: ctx,
+          ...(dropPreview && { messages: [], hasMoreHistory: false }),
+          selectedModel: ctx.selectedModel,
+          modelCatalog: [...ctx.modelCatalog],
+          ...contextReasoning(ctx),
+          pendingConfirmations: ctx.pendingConfirmations.map(c => ({ confirmation: c, submitting: false })),
+          lastError: null,
+          revokedReason: null,
+        };
+      });
 
       const scope = this.activeCacheScope();
       const pending = scope ? this.options.cache.getPendingTurn(scope) : null;

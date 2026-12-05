@@ -231,9 +231,9 @@ internal class NativePlatformHandlers(
     }
   }
 
-  fun notificationsSetLogin(loginKey: String?) {
+  fun notificationsSetLogin(loginKey: String?): Boolean {
     val context = applicationContext
-    notificationsProvider().setPlatformLogin(loginKey) { CetusBackgroundService.platformLoginChanged(context) }
+    return notificationsProvider().setPlatformLogin(loginKey) { CetusBackgroundService.platformLoginChanged(context) }
   }
 
   fun notificationsBindScopeForLogin(scopeJson: Map<String, Any?>, fenceJson: Map<String, Any?>, loginKey: String, promise: Promise) {

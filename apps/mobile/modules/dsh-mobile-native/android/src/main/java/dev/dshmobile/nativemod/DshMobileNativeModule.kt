@@ -693,7 +693,7 @@ class DshMobileNativeModule : Module() {
     // Platform notification scope lifecycle and inbox.
     // ------------------------------------------------------------------------------------
 
-    Function("platformNotificationsSetLogin") { loginKey: String? ->
+    Function<Boolean, String?>("platformNotificationsSetLogin") { loginKey ->
       platformHandlers.notificationsSetLogin(loginKey)
     }
 
