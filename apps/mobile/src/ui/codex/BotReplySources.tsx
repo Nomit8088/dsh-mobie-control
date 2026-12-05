@@ -10,6 +10,9 @@ const sourceLabels: Record<BotTurnSource["kind"], string> = {
   attachment: "附件",
   github: "GitHub",
   google: "Google",
+  feishu: "飞书",
+  wecom: "企业微信",
+  mcp: "自定义 MCP",
 };
 
 export function BotReplySources({ sources, connectorHints, linksEnabled, onManageConnector, onLinkError }: {
@@ -57,9 +60,9 @@ export function BotReplySources({ sources, connectorHints, linksEnabled, onManag
       ) : null}
       {connectorHints?.map(connector => (
         <View key={connector} style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: metrics.space.sm }}>
-          <Hint>{`本轮无法读取 ${sourceLabels[connector]}。`}</Hint>
+          <Hint>{`本轮无法访问 ${sourceLabels[connector]}。`}</Hint>
           {onManageConnector ? (
-            <ActionButton label={`检查此 Bot 的 ${sourceLabels[connector]} 授权`} size="sm"
+            <ActionButton label={`检查 ${sourceLabels[connector]} 连接`} size="sm"
               onPress={() => onManageConnector(connector)} />
           ) : null}
         </View>

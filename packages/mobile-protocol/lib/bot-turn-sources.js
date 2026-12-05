@@ -5,15 +5,17 @@ export const BOT_TURN_SOURCE_LABEL_LIMIT = 160;
 export const BOT_TURN_SOURCE_URL_LIMIT = 1024;
 const SOURCE_LABEL = (value) => typeof value === 'string' && value.length > 0
     && value.length <= BOT_TURN_SOURCE_LABEL_LIMIT && value.trim() === value && !/[\p{Cc}\p{Cf}\p{Cs}]/u.test(value);
-const SOURCE_KIND = (value) => value === 'web' || value === 'attachment' || isConnectorHint(value);
-const GITHUB_RESULT = /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/(issues|pull)\/[1-9][0-9]*$/u;
+const SOURCE_KIND = (value) => value === 'web' || value === 'attachment' || value === 'mcp' || isConnectorHint(value);
+const GITHUB_RESULT = /^https:\/\/github\.com\/(?!apps\/|login(?:\/|$)|settings(?:\/|$)|sessions(?:\/|$)|oauth(?:\/|$))[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(?:\/(?:issues|pull|commit|commits|releases|actions|blob|tree|discussions)(?:\/[A-Za-z0-9_.-]+)*)?$/u;
 const GOOGLE_GMAIL_RESULT = /^https:\/\/mail\.google\.com\/mail\/u\/0\/#all\/[A-Za-z0-9_-]{1,512}$/u;
 const GOOGLE_CALENDAR_RESULT = /^https:\/\/(www|calendar)\.google\.com\/calendar\/event\?eid=(?:[A-Za-z0-9_-]|%3D)+$/u;
 const GOOGLE_DRIVE_RESULT = /^https:\/\/drive\.google\.com\/open\?id=[A-Za-z0-9_-]{1,512}$/u;
+const FEISHU_RESULT = /^https:\/\/([a-z0-9.-]+\.)?(feishu\.cn|larksuite\.com)(\/[A-Za-z0-9._~!$&'()*+,;=:@/%-]*)?$/u;
+const WECOM_RESULT = /^https:\/\/([a-z0-9.-]+\.)?(weixin\.qq\.com|qq\.com)(\/[A-Za-z0-9._~!$&'()*+,;=:@/%-]*)?$/u;
 const WEB_LINK = /^https?:\/\/([a-z0-9.-]+)(\/[A-Za-z0-9._~!$&'()*+,;=:@/%-]*)$/u;
 const AUTHORIZATION_PATH = /(?:^|\/)(?:oauth[0-9]*|authorize|authorization|sign[\-_]?in|login|saml|sso)(?:[/.;]|$)/iu;
 function isConnectorHint(value) {
-    return value === 'github' || value === 'google';
+    return value === 'github' || value === 'google' || value === 'feishu' || value === 'wecom';
 }
 function isWebLink(value) {
     // Check the serialized form as well. React Native's URL implementation does not canonicalize paths.
@@ -41,10 +43,19 @@ function isSourceUrl(kind, value) {
     if (typeof value !== 'string' || value.length > BOT_TURN_SOURCE_URL_LIMIT || /\s/u.test(value))
         return false;
     switch (kind) {
-        case 'web': return isWebLink(value);
-        case 'github': return GITHUB_RESULT.test(value) && !/\/(?:\.|\.\.)\//u.test(value);
-        case 'google': return GOOGLE_GMAIL_RESULT.test(value) || GOOGLE_CALENDAR_RESULT.test(value) || GOOGLE_DRIVE_RESULT.test(value);
-        default: return false;
+        case 'web':
+        case 'mcp':
+            return isWebLink(value);
+        case 'github':
+            return GITHUB_RESULT.test(value) && !/\/(?:\.|\.\.)(?:\/|$)/u.test(value);
+        case 'google':
+            return GOOGLE_GMAIL_RESULT.test(value) || GOOGLE_CALENDAR_RESULT.test(value) || GOOGLE_DRIVE_RESULT.test(value);
+        case 'feishu':
+            return FEISHU_RESULT.test(value);
+        case 'wecom':
+            return WECOM_RESULT.test(value);
+        default:
+            return false;
     }
 }
 function isSource(value) {
@@ -64,7 +75,7 @@ export function isBotTurnSources(value) {
     return true;
 }
 export function isBotConnectorHints(value) {
-    if (!Array.isArray(value) || value.length > 2)
+    if (!Array.isArray(value) || value.length > 4)
         return false;
     const seen = new Set();
     for (let index = 0; index < value.length; index++) {

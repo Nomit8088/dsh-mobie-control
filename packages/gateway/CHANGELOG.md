@@ -4,6 +4,7 @@
 
 ## Unreleased
 
+- 彻底剥离 Gateway 侧 GitHub App 连接器逻辑（SQLite schema 升级至 17，迁移自动删除 `platform_connections`、`platform_connection_attempts` 与 `platform_connection_grants` 表）：移除 `/api/v1/app/connections`、`/api/v1/connectors/github/callback`、`/api/v1/bot-nodes/connections/search` 及 `CETUS_GITHUB_APP_*` / `CETUS_CONNECTOR_ENCRYPTION_KEY_FILE` 配置；保留账号级 `accountPolicy.permissions.connectors` 总开关，所有应用连接器（GitHub `gh` CLI、Google、飞书、企业微信）与自定义远程 MCP 统一迁至 Bot 节点侧运行。[连接器边界](../../docs/gateway/operations.md#应用连接器架构说明) · [Bot 连接器架构](../../docs/bot/architecture.md#11-连接应用)
 - 重构 Gateway Bot 治理为账号级权限、模型池分配与 UTC 配额管理（SQLite schema 升级至 16）：
   - 移除静态官方 Bot 目录、模板表（`platform_bot_personal_nodes` / `platform_bot_personal_accounts`）与 `bot.grant.set`，全部远程 Bot 均由用户自建。
   - 新增 `platform_bot_node_catalogs`、`platform_bot_account_policies`、`platform_bot_account_usage` 表及 `POST /api/v1/bot-nodes/usage`、`GET/POST /api/v1/admin/bot-accounts/<accountId>`；节点经 `POST /api/v1/bot-nodes/report` 上报物理能力与可用模型池（支持 Magpie `/v1/models` 自动发现与静态元数据合并），经 `/usage` 上报按 UTC 00:00 重置的脱敏账号日用量。
@@ -21,7 +22,7 @@
 - 移除旧 APK 发布账本的激活与停用写方法，保留旧库迁移、历史查询和旧写路由的 `410` 回执。[旧快照](../../docs/gateway/operations.md#apk-分发与旧快照)
 - 移除不再签发的 `bot/keyset-upgrade-required` 错误码（协议常量 `BOT_KEYSET_UPGRADE_REQUIRED_CODE` 一并删除）。它只用于 schema 15 之前独立 Bot keyset 尚未激活的情况。
 - 修复 schema 15 迁移后 Bot 节点和 DSH 实例在旧策略到期前无法使用：迁移清空签名缓存后，节点和实例手里的策略仍由旧密钥签名，新信任下无法验证，Bot 报 `authority/unavailable`（fresh signed node policy unavailable）。现在控制轮询发现当前策略在签名缓存中缺失时，立即按新 leaf 钥重签一版，不再等到旧策略到期。
-- 应用连接新增 GitHub App 用户授权。Gateway 按 Cetus 账号保存加密凭据和逐 Bot 仓库授权，绑定手机持钥证明、登录及登记代次。兑换令牌后复核登录和登记，才读取 GitHub 用户身份。Bot 查询使用当前回合签名租约，读取前后复核权限和连接修订。GitHub 连接可选配置，支持通过 App slug 向已登录设备提供专用安装链接。[连接器运维](../../docs/gateway/operations.md#github-连接器)
+- （历史变更，已由上方 schema 17 迁出 Gateway）应用连接曾短暂在 Gateway 接入 GitHub App 用户授权；现已彻底剥离至 Bot 节点 `gh` CLI。[连接器架构](../../docs/gateway/operations.md#应用连接器架构说明)
 
 - 平台签名信任重做（SQLite schema 15，原库就地迁移）：`--signing-key-file` 改为 root，只签 keyset 文档与 root 轮换声明；`dsh`、`bot` 两域 leaf 钥由规划器自动生成、提前 24 小时预发布、14 天签名期、3 天重叠切换并自动退役，私钥以 root 派生密钥加密落库；keyset 文档每小时重签、72 小时新鲜期，签发不再要求文档覆盖对象全寿命，消除每份 7 天 keyset 最后 24 小时停发电脑租约（`503 authority/unavailable`）的问题。`GET /api/v1/trust/keys` 改为返回 root 签名的 `{keyset, rootChain}`，移除 `/api/v1/trust/bot-keys`、`platform-publish-keyset`、`platform-bot-init-keyset`、`platform-bot-publish-keyset` 与 `bot/keyset-upgrade-required`；新增 `platform-trust-status`、`platform-trust-rotate`、`platform-trust-revoke`、`platform-trust-root-rotate`。签名不可用返回 `503 authority/signing-unavailable`（带 `reason` 与 `Retry-After`）。新增管理员页面“签名与信任”（`/console/trust`，含重签、运行规划器、提前轮换和需重新输入密码的紧急撤销）、运行概览横幅、无需登录的 `GET /healthz/trust` 与仅发给管理员 Webhook 的 `system/trust` 提醒。迁移保留账号、实例、登记和 `platformId`，删除旧 keyset 表并清空签名对象缓存。[签名信任运维](../../docs/gateway/operations.md#签名信任运维) · [平台协议](../../docs/shared/platform.md#签名信任与密钥轮换)
 - Gateway Web 控制台 UI/UX 全面升级并新增 `/console/bots`（「Bot 与节点」）资产目录页：视觉体系收敛为与 Cetus App 同源的中性灰阶骨架 + Cetus 青主强调色，原生支持 `prefers-color-scheme: dark` 深浅色自动适配与顶栏手动切换；侧栏按「控制中心 / 资产目录 / 分发与追溯」3 组收敛，移动端（`≤ 768px`）切换为固定顶栏 + 原生 `<dialog>` 侧边抽屉与 `44px` 触控热区；新增 `/console/bots` 统一查看 Bot 容器节点状态、官方 Bot 目录及个人 Bot 自建配额总览，支持节点一键批准接入与二次确认停用；账号关系页新增账号快捷筛选、Bot 视图个人 Bot 配额状态条；运行概览去大 Hero 并补齐待审核 Bot 节点统计；一次性激活码/重置码支持一键复制反馈，Webhook 通道卡片补齐网格样式与删除二次确认，版本发布草稿表单与个人中心登录会话默认折叠，全程保持纯 SSR + 严格 CSP 哈希约束。

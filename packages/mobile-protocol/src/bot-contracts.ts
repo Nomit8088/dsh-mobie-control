@@ -1,5 +1,6 @@
 /** Shared Bot identities, signed envelopes, and business data types. */
-import { type BotOfficeCliContext } from "./bot-office-cli.ts";
+import { type BotCliConnectorsContext } from "./bot-cli-connectors.ts";
+import { type BotMcpConnectionsContext } from "./bot-mcp.ts";
 import { type BotConnectorHint, type BotTurnSource } from "./bot-turn-sources.ts";
 import { platformDataSnapshot, platformParseData } from "./platform-data.ts";
 import { type PlatformTime, type PlatformVerify, checkPlatformWindow, platformCanonicalJson } from "./platform-sign.ts";
@@ -236,7 +237,10 @@ export const BOT_ERROR_DEFINITIONS = {
   "permission/denied": { retryable: false, message: "bot authorization denied or revoked" },
   "personal/settings-conflict": { retryable: false, message: "personal bot instructions changed since they were loaded" },
   "google/connection-conflict": { retryable: false, message: "Google connection changed since it was loaded" },
-  "office-cli/connection-conflict": { retryable: false, message: "Office CLI connection changed since it was loaded" },
+  "cli/connection-conflict": { retryable: false, message: "CLI connection changed since it was loaded" },
+  "mcp/connection-conflict": { retryable: false, message: "MCP server configuration changed since it was loaded" },
+  "mcp/oauth-unsupported": { retryable: false, message: "MCP server does not support automatic OAuth discovery" },
+  "mcp/limit-exceeded": { retryable: false, message: "maximum custom MCP servers reached for this account" },
   "authority/unavailable": { retryable: true, message: "fresh signed node policy unavailable" },
   "bot/personal-limit": { retryable: false, message: "personal bot count limit reached" },
   "bot/personal-unavailable": { retryable: true, message: "personal bot template or node is currently unavailable" },
@@ -662,8 +666,10 @@ export interface BotContextV1 {
   readonly selectedReasoningEffort?: BotReasoningEffort | null;
   /** Explicit node support. Older runtimes can echo the requested capability without supporting it. */
   readonly googleConnection?: true;
-  /** Explicit node support. Requires {@link BOT_CAP_OFFICE_CLI}. Only configured connectors are present. */
-  readonly officeCli?: BotOfficeCliContext;
+  /** Explicit node support. Requires {@link BOT_CAP_CLI_CONNECTORS}. Only configured connectors are present. */
+  readonly cliConnectors?: BotCliConnectorsContext;
+  /** Explicit node support. Requires {@link BOT_CAP_MCP_CONNECTIONS}. */
+  readonly mcpConnections?: BotMcpConnectionsContext;
   /** Explicit node support. Requires {@link BOT_CAP_TURN_STATUS}. */
   readonly turnStatus?: true;
   /** Explicit node support. Requires {@link BOT_CAP_RECENT_HISTORY}. */

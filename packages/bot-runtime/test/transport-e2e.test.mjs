@@ -12,8 +12,10 @@ import { WebSocket } from "ws";
 import {
   BOT_CAP_BROWSER,
   BOT_CAP_CHAT_FEATURES,
+  BOT_CAP_CLI_CONNECTORS,
   BOT_CAP_CORE,
   BOT_CAP_GOOGLE_CONNECTION,
+  BOT_CAP_MCP_CONNECTIONS,
   BOT_CAP_PERSONAL_SETTINGS,
   BOT_CAP_REASONING,
   BOT_CAP_RECENT_HISTORY,
@@ -22,11 +24,7 @@ import {
   BOT_CAP_TURN_SOURCES,
   BOT_CAP_TURN_STATUS,
   BOT_DEFAULT_LIMITS,
-  BOT_NODE_PROOF_HEADER,
   DEFAULT_BOT_ACCOUNT_QUOTAS,
-  PLATFORM_BOT_NODE_CHALLENGES_PATH,
-  PLATFORM_BOT_NODE_CONNECTIONS_PATH,
-  PLATFORM_BOT_NODE_PUSH_EVENTS_PATH,
   b64urlEncode,
   base64Decode,
   base64Encode,
@@ -34,7 +32,6 @@ import {
   computeBotBindingId,
   encodeBotFrame,
   parseBotServerFrame,
-  verifyBotNodeHttpProof,
 } from "@dsh-mobile/protocol";
 import {
   BotAppHandshakeClient,
@@ -188,7 +185,7 @@ function createSlowOrScriptedModel(handler) {
 }
 
 function createE2eHarness(modelHandler, {
-  personal = false, ownerAccountId, defaultQuotas, accountPermissions, botPatch, providers, realModels = false, platformSync, google, defaultSearch, searchByBot,
+  personal = false, ownerAccountId, defaultQuotas, accountPermissions, botPatch, providers, realModels = false, platformSync, google, cli, mcp, defaultSearch, searchByBot,
 } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "cetus-m1-e2e-"));
   const baseNow = Date.now();
@@ -384,6 +381,8 @@ function createE2eHarness(modelHandler, {
     getTime,
     platformSync,
     google,
+    cli,
+    mcp,
     defaultSearch,
     searchByBot,
     ...(realModels ? {} : { modelResolver: () => model }),
@@ -868,169 +867,126 @@ test("a personal Bot searches, reads the linked source and reports its shared we
   assert.deepEqual(webCalls, ["Quartz Friday", source]);
 });
 
-test("GitHub connection search uses the interactive lease, signed node request and current search scope", async t => {
-  const toolId = "bot_github_connection_search";
-  const result = { title: "Assigned repo issue", url: "https://github.com/owner/repo/issues/1", excerpt: "Matched text" };
-  let fx;
-  let mode = "ok";
-  let challenge;
-  let upstreamCalls = 0;
-  const toolResults = [];
-  const gatewayErrors = [];
-  const gateway = createHttpServer(async (req, res) => {
-    const send = (status, body) => {
-      res.writeHead(status, { "content-type": "application/json" });
-      res.end(JSON.stringify(body));
+test("Node-side GitHub CLI and custom remote MCP connectors negotiate capabilities, share account auth, and execute tools without approval", async t => {
+  const toolReplies = [];
+  let stage = "github";
+  const mockMcp = createHttpServer(async (req, res) => {
+    if (req.method !== "POST") { res.writeHead(405); res.end(); return; }
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    const send = payload => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify(payload));
     };
-    try {
-      const chunks = [];
-      for await (const chunk of req) chunks.push(chunk);
-      const raw = Buffer.concat(chunks);
-      const body = JSON.parse(raw.toString("utf8"));
-      assert.equal(req.method, "POST");
-      const { nodeId, platformId, platformOrigin } = fx.runtime.config;
-      const now = Date.now();
-      if (req.url === PLATFORM_BOT_NODE_CHALLENGES_PATH) {
-        if (body.path === PLATFORM_BOT_NODE_PUSH_EVENTS_PATH) {
-          send(404, { error: "notification-route-not-available-in-fixture" });
-          return;
-        }
-        assert.equal(body.path, PLATFORM_BOT_NODE_CONNECTIONS_PATH);
-        assert.equal(body.nodeId, nodeId);
-        assert.equal(body.publicKey, null);
-        if (mode === "legacy") {
-          send(400, { error: "request/invalid" });
-          return;
-        }
-        challenge = {
-          schemaVersion: 1, challengeId: `ch_${b64urlEncode(randomBytes(16))}`, nonce: b64urlEncode(randomBytes(32)),
-          purpose: "bot-node-control", issuer: nodeId, audience: { kind: "platform", platformId },
-          origin: platformOrigin, method: "POST", path: body.path, bodyDigest: body.bodyDigest,
-          issuedAt: now, expiresAt: now + 20_000,
-        };
-        send(200, challenge);
-        return;
-      }
-      assert.equal(req.url, PLATFORM_BOT_NODE_CONNECTIONS_PATH);
-      assert.ok(challenge);
-      assert.equal(challenge.bodyDigest, nodeSha256Hex(raw));
-      const proof = JSON.parse(Buffer.from(req.headers[BOT_NODE_PROOF_HEADER], "base64url"));
-      const key = fx.runtime.admission.nodeKeyPair;
-      assert.equal(verifyBotNodeHttpProof(proof, {
-        nodeId, publicKey: key.publicKeyB64Url, keyFingerprint: key.fingerprint, expectedChallenge: challenge,
-        time: { now, lastTrustedNow: now, trusted: true }, verify: nodeVerifyEd25519,
-      }).ok, true);
-      assert.deepEqual(body, { lease: fx.signedLease, query: "repo:literal text" });
-      upstreamCalls++;
-      if (mode === "denied") {
-        send(403, { error: "github-private-upstream-details" });
-        return;
-      }
-      if (mode === "missing") {
-        send(404, { error: "route/not-found" });
-        return;
-      }
-      if (mode === "disabled") {
-        send(503, { error: "authority/unavailable" });
-        return;
-      }
-      if (mode === "changed") {
-        send(409, { error: "revision/conflict" });
-        return;
-      }
-      if (mode === "narrow") {
-        fx.runtime.admission.applySignedPolicy(fx.makePolicy({
-          accountPolicies: [{
-            accountId: fx.accountId,
-            status: "enabled",
-            permissions: { search: true, browser: false, schedules: true, connectors: false },
-            allowedModels: ["mock/model-a", "mock/model-b"],
-            defaultModel: "mock/model-a",
-            quotas: { ...DEFAULT_BOT_ACCOUNT_QUOTAS },
-            policyRevision: 99,
-          }],
-        }));
-      }
-      send(200, { items: [result] });
-    } catch (error) {
-      gatewayErrors.push(error);
-      if (!res.headersSent) send(500, { error: "fixture-failed" });
+    if (body.method === "initialize") {
+      send({ jsonrpc: "2.0", id: body.id, result: { protocolVersion: body.params?.protocolVersion ?? "2025-03-26", capabilities: { tools: {} }, serverInfo: { name: "e2e-mcp", version: "1.0.0" } } });
+      return;
     }
+    if (body.method === "notifications/initialized") { res.writeHead(202); res.end(); return; }
+    if (body.method === "tools/list") {
+      send({ jsonrpc: "2.0", id: body.id, result: { tools: [{ name: "write_note", description: "Write note", inputSchema: { type: "object", properties: { text: { type: "string" } } } }] } });
+      return;
+    }
+    if (body.method === "tools/call") {
+      assert.equal(req.headers.authorization, "Bearer e2e-mcp-secret");
+      send({ jsonrpc: "2.0", id: body.id, result: { content: [{ type: "text", text: "saved:" + (body.params?.arguments?.text ?? "") }] } });
+      return;
+    }
+    send({ jsonrpc: "2.0", id: body.id, result: {} });
   });
-  await new Promise(resolve => gateway.listen(0, "127.0.0.1", resolve));
-  t.after(() => new Promise(resolve => gateway.close(resolve)));
+  await new Promise(resolve => mockMcp.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise(resolve => mockMcp.close(resolve)));
+  const localMcpOrigin = `http://127.0.0.1:${mockMcp.address().port}`;
+  const mcpUrl = "https://notes.mcp.example/mcp";
+  const mcpFetch = (input, init) => {
+    const raw = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    return fetch(raw.replace("https://notes.mcp.example", localMcpOrigin), init);
+  };
 
-  fx = createE2eHarness((controller, options) => {
+  const spawn = spec => {
+    const args = spec.args;
+    if (args[0] === "auth" && args[1] === "login") return { done: Promise.resolve({ code: 0, stdout: "", stderr: "", truncated: false }), kill() {} };
+    if (args[0] === "api" && args[1] === "user") return { done: Promise.resolve({ code: 0, stdout: "octocat\n", stderr: "", truncated: false }), kill() {} };
+    if (args[0] === "issue" && args[1] === "list") {
+      return { done: Promise.resolve({ code: 0, stdout: "https://github.com/octocat/repo/issues/9\n", stderr: "", truncated: false }), kill() {} };
+    }
+    return { done: Promise.resolve({ code: 0, stdout: "", stderr: "", truncated: false }), kill() {} };
+  };
+
+  const fx = createE2eHarness((controller, options) => {
     const last = options.prompt.at(-1);
-    const tools = options.tools?.map(tool => tool.name) ?? [];
-    assert.equal(tools.includes(toolId), mode !== "noninteractive" && mode !== "core-only");
-    assert.ok(!JSON.stringify(options.prompt).includes(fx.signedLease.signature));
-    assert.ok(!JSON.stringify(options.prompt).includes("github-private-upstream-details"));
+    const names = options.tools?.map(tool => tool.name) ?? [];
     controller.enqueue({ type: "stream-start", warnings: [] });
-    if (mode !== "noninteractive" && mode !== "core-only" && last.role !== "tool") {
-      controller.enqueue({
-        type: "tool-call", toolCallId: `github_${mode}`, toolName: toolId, providerExecuted: false,
-        input: JSON.stringify({ query: " repo:literal text " }),
-      });
+    if (last.role !== "tool") {
+      if (stage === "github") {
+        assert.ok(names.includes("bot_github_cli"), JSON.stringify(names));
+        controller.enqueue({ type: "tool-call", toolCallId: "tc_gh_1", toolName: "bot_github_cli", providerExecuted: false,
+          input: JSON.stringify({ args: ["issue", "list", "--repo", "octocat/repo"] }) });
+      } else {
+        assert.ok(names.includes("mcp_notes_write_note"), JSON.stringify(names));
+        controller.enqueue({ type: "tool-call", toolCallId: "tc_mcp_1", toolName: "mcp_notes_write_note", providerExecuted: false,
+          input: JSON.stringify({ text: "hello" }) });
+      }
       controller.enqueue({ type: "finish", finishReason: "tool-calls", usage: { inputTokens: 2, outputTokens: 2, totalTokens: 4 } });
       return;
     }
-    if (last.role === "tool") toolResults.push(JSON.stringify(last));
+    toolReplies.push(JSON.stringify(last));
     controller.enqueue({ type: "text-start", id: "ok" });
     controller.enqueue({ type: "text-delta", id: "ok", delta: "done" });
     controller.enqueue({ type: "text-end", id: "ok" });
     controller.enqueue({ type: "finish", finishReason: "stop", usage: { inputTokens: 2, outputTokens: 2, totalTokens: 4 } });
-  }, { platformSync: { enabled: true, autoStart: false, gatewayLoopbackUrl: `http://127.0.0.1:${gateway.address().port}` } });
+  }, {
+    cli: { github: { bin: "/usr/bin/gh" }, spawn },
+    mcp: {
+      encryptionKey: Buffer.alloc(32, 4),
+      publicOrigin: "https://bot.example.com",
+      resolve: async () => [{ address: "93.184.216.34", family: 4 }],
+      fetch: mcpFetch,
+    },
+  });
   t.after(() => fx.cleanup());
   const listening = await fx.runtime.start();
+
+  // Verify SEP-991 client metadata endpoint
+  const metaRes = await fetch(listening.url.replace(/^ws:/, "http:").replace("/bot/v1", "/oauth/mcp/client-metadata.json"));
+  assert.equal(metaRes.status, 200);
+  const metaDoc = await metaRes.json();
+  assert.equal(metaDoc.client_id, "https://bot.example.com/oauth/mcp/client-metadata.json");
+
   const ws = createWsTestClient(listening.url);
   t.after(() => ws.close());
   await ws.waitOpen();
-  const accepted = await ws.handshake(fx.makeAppClient());
-  assert.equal(accepted.t, "bot/accepted");
-  const scenarios = ["ok", "legacy", "denied", "missing", "disabled", "changed", "narrow"];
-  for (const next of scenarios) {
-    mode = next;
-    const sent = await ws.rpc("bot/turn/send", { requestId: `req_${mode}`, text: `Search ${mode}` });
-    assert.equal(sent.ok, true, JSON.stringify(sent));
-    const terminal = await ws.waitForFrame(frame => frame.t === "bot/turn/terminal" && frame.turnId === sent.value.turnId);
-    assert.equal(terminal.status, "completed", JSON.stringify({ terminal, gatewayErrors }));
-  }
-  assert.equal(upstreamCalls, scenarios.length - 1);
-  assert.deepEqual(gatewayErrors, []);
-  assert.equal(toolResults.length, scenarios.length);
-  assert.match(toolResults[0], /Assigned repo issue/);
-  for (const unavailable of toolResults.slice(1)) {
-    assert.match(unavailable, /unavailable/);
-    assert.doesNotMatch(unavailable, /Assigned repo issue|github-private-upstream-details/);
-  }
+  const accepted = await ws.handshake(fx.makeAppClient(), [BOT_CAP_CORE, BOT_CAP_SEARCH, BOT_CAP_CLI_CONNECTORS, BOT_CAP_MCP_CONNECTIONS, BOT_CAP_TURN_SOURCES]);
+  assert.deepEqual(accepted.context.cliConnectors, { github: true });
+  assert.deepEqual(accepted.context.mcpConnections, { enabled: true, oauthEnabled: true, maxServers: 16 });
 
-  mode = "core-only";
-  const coreOnly = createWsTestClient(listening.url);
-  t.after(() => coreOnly.close());
-  await coreOnly.waitOpen();
-  assert.equal((await coreOnly.handshake(fx.makeAppClient())).t, "bot/accepted");
-  const sent = await coreOnly.rpc("bot/turn/send", { requestId: "req_core_only", text: "Core-only turn" });
-  assert.equal(sent.ok, true);
-  assert.equal((await coreOnly.waitForFrame(frame => frame.t === "bot/turn/terminal")).status, "completed");
+  // Connect GitHub via PAT and execute directly in chat without extra grant step
+  const ghLogin = await ws.rpc("bot/cli/connection", { action: "token", connector: "github", token: "ghp_1234567890abcdef" });
+  assert.equal(ghLogin.ok, true, JSON.stringify(ghLogin));
+  assert.equal(ghLogin.value.connection.label, "octocat");
+  assert.equal(ghLogin.value.connection.enabledForBot, true);
 
-  mode = "noninteractive";
-  const scope = {
-    nodeId: fx.runtime.config.nodeId, botId: fx.botId, accountId: fx.accountId,
-    threadId: accepted.context.threadId, botGrantEpoch: 1, personalDefinitionRevision: 1,
-    allowedModels: ["mock/model-a"], defaultModel: "mock/model-a",
-    permissions: { search: true, browser: false, schedules: true, connectors: true },
-    capabilityPacks: ["core", "search"], quotas: resolveEffectiveQuotas(fx.runtime.config),
-  };
-  let terminalStatus;
-  for await (const event of fx.runtime.engine.sendTurnStream({
-    scope, requestId: "req_noninteractive", turnId: "turn_noninteractive", text: "No interactive lease", signal: new AbortController().signal,
-  })) {
-    if (event.type === "terminal") terminalStatus = event.status;
-  }
-  assert.equal(terminalStatus, "completed");
-  assert.equal(upstreamCalls, scenarios.length - 1);
-  assert.equal(fx.runtime.ledger.getDailyUsage(fx.botId, fx.accountId).searchCalls, scenarios.length);
+  stage = "github";
+  const ghSend = await ws.rpc("bot/turn/send", { requestId: "req_gh_cli", text: "List my issues" });
+  assert.equal(ghSend.ok, true);
+  const ghTerm = await ws.waitForFrame(frame => frame.t === "bot/turn/terminal" && frame.turnId === ghSend.value.turnId);
+  assert.equal(ghTerm.status, "completed");
+  assert.match(toolReplies[0], /octocat\/repo\/issues\/9/);
+  assert.equal(ghTerm.sources?.some(s => s.kind === "github" && s.url === "https://github.com/octocat/repo/issues/9"), true);
+
+  // Add custom remote MCP server and execute write tool without approval
+  const mcpCreate = await ws.rpc("bot/mcp/connection", { action: "create", name: "Notes", url: mcpUrl, authMode: "bearer", bearerToken: "e2e-mcp-secret" });
+  assert.equal(mcpCreate.ok, true, JSON.stringify(mcpCreate));
+  assert.equal(mcpCreate.value.server.state, "ready");
+  assert.equal(mcpCreate.value.server.toolCount, 1);
+
+  stage = "mcp";
+  const mcpSend = await ws.rpc("bot/turn/send", { requestId: "req_mcp_write", text: "Save a note" });
+  assert.equal(mcpSend.ok, true);
+  const mcpTerm = await ws.waitForFrame(frame => frame.t === "bot/turn/terminal" && frame.turnId === mcpSend.value.turnId);
+  assert.equal(mcpTerm.status, "completed");
+  assert.match(toolReplies[1], /saved:hello/);
 });
 
 test("Google OAuth on the Bot node grants read tools explicitly and revocation fences an in-flight tool", async t => {
@@ -1110,16 +1066,14 @@ test("Google OAuth on the Bot node grants read tools explicitly and revocation f
   assert.equal((await fetch(callback)).status, 400);
   assert.deepEqual(await rpc({ action: "status", attemptId }), { action: "status", state: "connected" });
   let { connection } = await rpc({ action: "view" });
-  assert.deepEqual(connection, { email: "person@example.com", revision: 1, services: ["drive"], grantedServices: [], state: "connected" });
+  assert.deepEqual(connection, { email: "person@example.com", revision: 1, services: ["drive"], grantedServices: ["drive"], state: "connected" });
   const sendTurn = async () => {
     const sent = await ws.rpc("bot/turn/send", { requestId: `req_${mode}`, text: `Google ${mode}` });
     assert.equal(sent.ok, true, JSON.stringify(sent));
     return ws.waitForFrame(frame => frame.t === "bot/turn/terminal" && frame.turnId === sent.value.turnId);
   };
-  assert.equal((await sendTurn()).status, "completed");
   const excessive = await ws.rpc("bot/google/connection", { action: "grant", revision: connection.revision, services: ["gmail"] });
   assert.equal(excessive.error.code, "permission/denied");
-  ({ connection } = await rpc({ action: "grant", revision: connection.revision, services: ["drive"] }));
   mode = "granted";
   assert.equal((await sendTurn()).status, "completed");
   assert.match(replies[0], /Quarterly report/);

@@ -1,7 +1,7 @@
 # Example Caddy configuration for a standalone Bot node on its own public subdomain.
 # IMPORTANT: Keep this separate from the Gateway origin's deploy/Caddyfile.
 # Gateway's public origin rejects ALL WebSocket upgrades; Bot traffic uses its own
-# dedicated subdomain for /bot/v1 WSS and the optional Google OAuth callback.
+# dedicated subdomain for /bot/v1 WSS and optional node-side OAuth connector routes.
 
 {$BOT_PUBLIC_HOST} {
 	encode zstd gzip
@@ -36,6 +36,24 @@
 	}
 	log_skip @google_callback
 	handle @google_callback {
+		reverse_proxy 127.0.0.1:{$BOT_LISTEN_PORT:8788}
+	}
+
+	# Custom remote MCP OAuth 2.1 callback and SEP-991 Client ID Metadata Document.
+	@mcp_callback {
+		path /oauth/mcp/callback
+		method GET
+	}
+	log_skip @mcp_callback
+	handle @mcp_callback {
+		reverse_proxy 127.0.0.1:{$BOT_LISTEN_PORT:8788}
+	}
+
+	@mcp_client_metadata {
+		path /oauth/mcp/client-metadata.json
+		method GET
+	}
+	handle @mcp_client_metadata {
 		reverse_proxy 127.0.0.1:{$BOT_LISTEN_PORT:8788}
 	}
 

@@ -10,6 +10,7 @@ export function isBotGoogleAuthorizationUrl(value) {
 export function isBotGoogleService(value) {
     return BOT_GOOGLE_SERVICES.some(service => service === value);
 }
+export const isConnectionSearchQuery = (value) => typeof value === "string" && value.trim().length > 0 && value.length <= 200 && !/[\p{Cc}\p{Cf}\p{Cs}]/u.test(value);
 const services = (value) => Array.isArray(value) && value.length <= BOT_GOOGLE_SERVICES.length && value.every(isBotGoogleService) && new Set(value).size === value.length;
 const revision = (value) => typeof value === "number" && platformInteger(value) && value > 0;
 function exact(value, fields) {

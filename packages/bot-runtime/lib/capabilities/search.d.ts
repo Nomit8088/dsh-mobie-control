@@ -1,5 +1,5 @@
 import { type Tool } from "@mastra/core/tools";
-import type { BotSendTurnInput, BotTurnGitHubSearch } from "../engine/types.ts";
+import type { BotSendTurnInput } from "../engine/types.ts";
 import { type PublicMcpServerConfig } from "../config.ts";
 import type { BotLedger } from "../ledger.ts";
 import type { BotActorScope } from "../types.ts";
@@ -76,24 +76,6 @@ export declare function createReadPublicUrlTool(params: PublicSearchToolOptions 
     text: string;
     truncated: boolean;
 }, unknown, unknown, import("@mastra/core/tools").ToolExecutionContext<unknown, unknown, unknown>, "bot_read_public_url", unknown>;
-export declare function createGitHubConnectionSearchTool(params: {
-    readonly scope: BotActorScope;
-    readonly ledger: BotLedger;
-    readonly search: BotTurnGitHubSearch;
-    readonly options?: BotSearchCapabilityOptions;
-    readonly signal: AbortSignal;
-    readonly now: () => number;
-}): Tool<{
-    query: string;
-}, {
-    status: "ok" | "unavailable";
-    items: {
-        title: string;
-        url: string;
-        excerpt: string;
-    }[];
-    truncated: boolean;
-}, unknown, unknown, import("@mastra/core/tools").ToolExecutionContext<unknown, unknown, unknown>, "bot_github_connection_search", unknown>;
 export declare function createGoogleConnectionTool(params: {
     readonly scope: BotActorScope;
     readonly ledger: BotLedger;
@@ -102,10 +84,27 @@ export declare function createGoogleConnectionTool(params: {
     readonly signal: AbortSignal;
     readonly now: () => number;
 }): Tool<{
-    action: "search" | "read";
+    action: "search" | "read" | "send" | "create_draft" | "create_event" | "update_event" | "delete_event" | "create_file" | "update_file";
     service: "gmail" | "calendar" | "drive";
     query?: string | undefined;
     id?: string | undefined;
+    to?: string | undefined;
+    cc?: string | undefined;
+    bcc?: string | undefined;
+    subject?: string | undefined;
+    body?: string | undefined;
+    threadId?: string | undefined;
+    inReplyTo?: string | undefined;
+    summary?: string | undefined;
+    start?: string | undefined;
+    end?: string | undefined;
+    description?: string | undefined;
+    location?: string | undefined;
+    attendees?: string[] | undefined;
+    name?: string | undefined;
+    content?: string | undefined;
+    mimeType?: string | undefined;
+    parentId?: string | undefined;
 }, {
     status: "ok" | "unavailable";
     items: {

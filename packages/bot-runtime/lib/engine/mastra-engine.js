@@ -12,8 +12,8 @@ import { Memory, asUserTurn } from "@mastra/memory";
 import { BOT_DEFAULT_LIMITS, BotError, botAgentId, botMainThreadId, botResourceId, botValueCanonicalJson, toBotWireError, } from "@dsh-mobile/protocol";
 import { nodeSha256Hex } from "../admission.js";
 import { assembleBotTools, } from "../capabilities/registry.js";
-import { createOfficeCliTool } from "../capabilities/office-cli.js";
-import { createGitHubConnectionSearchTool, createGoogleConnectionTool, loadPublicReadOnlyMcpTools, resolveBotSearchOptions, } from "../capabilities/search.js";
+import { createCliConnectorTools } from "../capabilities/cli.js";
+import { createGoogleConnectionTool, loadPublicReadOnlyMcpTools, resolveBotSearchOptions, } from "../capabilities/search.js";
 import { getEffectiveBotDefinition, resolveEffectiveQuotas, resolveProviderCredentials, resolveUserBotDefinition, } from "../config.js";
 import { createLedgerSchedulePrepareHook, } from "../ledger.js";
 import { BotModelCatalogManager } from "../model-catalog.js";
@@ -725,10 +725,10 @@ export class MastraEngine {
         this.#scheduleRunCleanups.clear();
         await Promise.all(pending.map(cleanup => cleanup().catch(() => { })));
     }
-    async assembleTurnTools(bot, scope, signal, assertAccess, searchGitHubConnections, google, officeCli, unattended = false) {
+    async assembleTurnTools(bot, scope, signal, assertAccess, google, cli, loadUserMcpTools, unattended = false) {
         const searchCfg = resolveBotSearchOptions(bot.botId, this.#options.searchByBot, this.#options.defaultSearch);
         const extraTools = { ...this.#options.extraToolsProvider?.(scope) };
-        const mcpServers = searchCfg?.publicMcpServers;
+        const mcpServers = searchCfg?.publicMcpServers ?? bot.publicMcpServers;
         const loadingMcp = scope.permissions.search && mcpServers?.length
             ? loadPublicReadOnlyMcpTools(mcpServers, {
                 scope,
@@ -740,13 +740,16 @@ export class MastraEngine {
                 now: this.#now,
             })
             : undefined;
+        const loadingUserMcp = loadUserMcpTools && assertAccess && scope.permissions.connectors && !unattended
+            ? loadUserMcpTools(signal)
+            : undefined;
         let disconnecting;
-        const cleanup = () => disconnecting ??= Promise.resolve(loadingMcp)
-            .then(loaded => loaded?.disconnect())
-            .catch(() => { })
-            .finally(() => { this.#mcpCleanups.delete(cleanup); });
+        const cleanup = () => disconnecting ??= Promise.allSettled([
+            Promise.resolve(loadingMcp).then(loaded => loaded?.disconnect()),
+            Promise.resolve(loadingUserMcp).then(loaded => loaded?.disconnect()),
+        ]).then(() => { }).finally(() => { this.#mcpCleanups.delete(cleanup); });
         // Track discovery too, so shutdown can wait for a client that is still connecting.
-        if (loadingMcp)
+        if (loadingMcp || loadingUserMcp)
             this.#mcpCleanups.add(cleanup);
         try {
             if (loadingMcp) {
@@ -772,20 +775,19 @@ export class MastraEngine {
                         delete assembled[name];
                 }
             }
-            if (searchGitHubConnections && assertAccess && scope.permissions.connectors) {
-                assembled.bot_github_connection_search = createGitHubConnectionSearchTool({
-                    scope, ledger: this.#ledger, search: searchGitHubConnections, options: searchCfg, signal, now: this.#now,
-                });
-            }
             if (google && assertAccess && scope.permissions.connectors) {
                 assembled.bot_google_workspace = createGoogleConnectionTool({
                     scope, ledger: this.#ledger, google, options: searchCfg, signal, now: this.#now,
                 });
             }
-            if (officeCli && assertAccess && scope.permissions.connectors && !unattended) {
-                assembled.bot_office_cli_read = createOfficeCliTool({
-                    scope, ledger: this.#ledger, officeCli, timeoutMs: searchCfg?.timeoutMs, signal, now: this.#now,
-                });
+            if (cli && assertAccess && scope.permissions.connectors && !unattended) {
+                Object.assign(assembled, createCliConnectorTools({
+                    scope, ledger: this.#ledger, cli, signal, now: this.#now,
+                }));
+            }
+            if (loadingUserMcp) {
+                Object.assign(assembled, (await loadingUserMcp).tools);
+                signal.throwIfAborted();
             }
             // Wrap tool execution with synchronous access re-check before invoking tool body.
             const fencedTools = {};
@@ -801,7 +803,8 @@ export class MastraEngine {
                         ? "browser"
                         : key.startsWith("bot_schedule_")
                             ? "schedules"
-                            : key === "bot_github_connection_search" || key === "bot_google_workspace" || key === "bot_office_cli_read"
+                            : key === "bot_google_workspace" || key === "bot_github_cli" || key === "bot_feishu_cli"
+                                || key === "bot_wecom_cli" || key.startsWith("mcp_")
                                 ? "connectors"
                                 : undefined;
                 const wrapped = Object.create(Object.getPrototypeOf(tool));
@@ -981,7 +984,7 @@ export class MastraEngine {
         try {
             await this.ensureMainThread(scope.botId, scope.accountId);
             assertAccess?.();
-            const assembled = await this.assembleTurnTools(bot, scope, turnController.signal, assertAccess, input.searchGitHubConnections, input.google, input.officeCli);
+            const assembled = await this.assembleTurnTools(bot, scope, turnController.signal, assertAccess, input.google, input.cli, input.loadUserMcpTools);
             toolsCleanup = assembled.cleanup;
             assertAccess?.();
             turnController.signal.throwIfAborted();

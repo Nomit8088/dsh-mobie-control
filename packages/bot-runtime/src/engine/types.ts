@@ -1,13 +1,11 @@
 import type {
   BotAttachmentRef,
-  BotConnectionSearchResponse,
+  BotCliConnector,
   BotConnectorHint,
   BotConfirmClosedReason,
   BotConfirmDecision,
   BotDeliverableSummary,
   BotGoogleService,
-  OfficeCliConnector,
-  OfficeCliService,
   BotHistoryArgs,
   BotHistoryPage,
   BotPendingConfirmation,
@@ -19,7 +17,9 @@ import type {
   BotTurnUsage,
   BotWireError,
 } from "@dsh-mobile/protocol";
+import type { CliExecResult } from "../cli-connections.ts";
 import type { BotGoogleToolRequest } from "../google-connections.ts";
+import type { LoadedUserMcpTools } from "../mcp-connections.ts";
 import type { BotActorScope } from "../types.ts";
 
 export type BotScheduleInput = BotScheduleCreateArgs;
@@ -83,8 +83,6 @@ export type BotStreamEvent =
       readonly finishedAt: number;
     };
 
-export type BotTurnGitHubSearch = (query: string, signal: AbortSignal) => Promise<BotConnectionSearchResponse>;
-
 export type BotAccessRequirement = boolean | "search" | "browser" | "schedules" | "connectors";
 
 export interface BotSendTurnInput {
@@ -97,9 +95,7 @@ export interface BotSendTurnInput {
   readonly signal: AbortSignal;
   /** Optional synchronous runtime fence. Tools may require a specific account permission. */
   readonly assertAccess?: (require?: BotAccessRequirement) => void;
-  /** Bound by the authenticated interactive transport for the originating user. */
-  readonly searchGitHubConnections?: BotTurnGitHubSearch;
-  /** Google grants come from the originating account's authenticated Bot session. */
+  /** Google Workspace access bound to the originating account's authenticated Bot session. */
   readonly google?: {
     readonly services: readonly BotGoogleService[];
     readonly isAvailable?: (service: BotGoogleService) => boolean;
@@ -110,15 +106,14 @@ export interface BotSendTurnInput {
       readonly excerpt: string;
     }[]>;
   };
-  /** Feishu and WeCom reads for services granted to this Bot. */
-  readonly officeCli?: {
-    readonly grants: readonly { readonly connector: OfficeCliConnector; readonly service: OfficeCliService }[];
-    readonly isAvailable?: (connector: OfficeCliConnector, service: OfficeCliService) => boolean;
-    readonly execute: (
-      request: { readonly connector: OfficeCliConnector; readonly service: OfficeCliService; readonly query?: string },
-      signal: AbortSignal,
-    ) => Promise<readonly { readonly title: string; readonly url?: string; readonly excerpt: string }[]>;
+  /** Unified CLI connectors (GitHub `gh`, Feishu `lark-cli`, WeCom `wecom-cli`) bound to the account. */
+  readonly cli?: {
+    readonly connectors: readonly BotCliConnector[];
+    readonly isAvailable?: (connector: BotCliConnector) => boolean;
+    readonly execute: (connector: BotCliConnector, args: readonly string[], signal: AbortSignal) => Promise<CliExecResult>;
   };
+  /** Custom remote MCP servers configured by the account on this Bot node. */
+  readonly loadUserMcpTools?: (signal: AbortSignal) => Promise<LoadedUserMcpTools>;
 }
 
 export interface BotRespondConfirmationInput {

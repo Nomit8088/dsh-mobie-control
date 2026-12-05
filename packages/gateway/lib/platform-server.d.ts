@@ -6,7 +6,6 @@ import { type PlatformWebhookOptions } from './platform-webhook.ts';
 import type { ApkSignatureConfig } from './platform-apk-signature.ts';
 import { PlatformAuth } from './platform-auth.ts';
 import { PlatformControl } from './platform-control.ts';
-import { type GitHubConnectionOptions } from './platform-connections.ts';
 import type { PlatformControlTestCapability } from './platform-control-test-capability.ts';
 import { PlatformSigning } from './platform-signing.ts';
 import { PlatformStore, type PlatformStoreOptions } from './platform-store.ts';
@@ -55,7 +54,6 @@ export declare function startPlatform(options: PlatformStoreOptions & {
     timeouts?: PlatformTimeoutOptions;
     pushProvider?: PushProvider | readonly PushProvider[] | null;
     webhookPush?: PlatformWebhookOptions;
-    githubConnection?: GitHubConnectionOptions;
     /** Tests only: override the planner cadence (0 disables the timer). */
     trustPlannerIntervalMs?: number;
 }): Promise<{

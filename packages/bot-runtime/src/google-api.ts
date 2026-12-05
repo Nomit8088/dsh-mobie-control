@@ -4,12 +4,36 @@ const GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth";
 const GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token";
 const GOOGLE_USERINFO_URL = "https://openidconnect.googleapis.com/v1/userinfo";
 const GMAIL_MESSAGES = "https://gmail.googleapis.com/gmail/v1/users/me/messages";
+const GMAIL_DRAFTS = "https://gmail.googleapis.com/gmail/v1/users/me/drafts";
 const CALENDAR_EVENTS = "https://www.googleapis.com/calendar/v3/calendars/primary/events";
 const DRIVE_FILES = "https://www.googleapis.com/drive/v3/files";
-const SCOPE_BY_SERVICE: Record<BotGoogleService, string> = {
-  gmail: "https://www.googleapis.com/auth/gmail.readonly",
-  calendar: "https://www.googleapis.com/auth/calendar.events.readonly",
-  drive: "https://www.googleapis.com/auth/drive.readonly",
+const DRIVE_UPLOAD_FILES = "https://www.googleapis.com/upload/drive/v3/files";
+const REQUEST_SCOPES_BY_SERVICE: Record<BotGoogleService, readonly string[]> = {
+  gmail: [
+    "https://www.googleapis.com/auth/gmail.modify",
+    "https://www.googleapis.com/auth/gmail.send",
+  ],
+  calendar: ["https://www.googleapis.com/auth/calendar.events"],
+  drive: ["https://www.googleapis.com/auth/drive"],
+};
+const ACCEPTED_SCOPES_BY_SERVICE: Record<BotGoogleService, readonly string[]> = {
+  gmail: [
+    "https://www.googleapis.com/auth/gmail.modify",
+    "https://www.googleapis.com/auth/gmail.send",
+    "https://www.googleapis.com/auth/gmail.readonly",
+    "https://mail.google.com/",
+  ],
+  calendar: [
+    "https://www.googleapis.com/auth/calendar.events",
+    "https://www.googleapis.com/auth/calendar",
+    "https://www.googleapis.com/auth/calendar.events.readonly",
+    "https://www.googleapis.com/auth/calendar.readonly",
+  ],
+  drive: [
+    "https://www.googleapis.com/auth/drive",
+    "https://www.googleapis.com/auth/drive.file",
+    "https://www.googleapis.com/auth/drive.readonly",
+  ],
 };
 
 const REQUEST_TIMEOUT_MS = 10_000;
@@ -183,7 +207,8 @@ function tokenResult(payload: JsonObject): GoogleOAuthTokens {
   if (refresh_token !== undefined) tokens.refreshToken = refresh_token;
   if (scope !== undefined) {
     const granted = new Set(scope.split(/\s+/u));
-    tokens.services = BOT_GOOGLE_SERVICES.filter(service => granted.has(SCOPE_BY_SERVICE[service]));
+    tokens.services = BOT_GOOGLE_SERVICES.filter(service =>
+      ACCEPTED_SCOPES_BY_SERVICE[service].some(candidate => granted.has(candidate)));
   }
   return tokens;
 }
@@ -257,6 +282,46 @@ function driveItem(id: string, file: JsonObject, content?: string): GoogleItem {
   };
 }
 
+function encodeMimeSubject(subject: string): string {
+  const clean = subject.replace(/[\r\n\0]+/gu, " ").trim().slice(0, 240);
+  return /^[\x20-\x7e]*$/u.test(clean) ? clean : `=?UTF-8?B?${Buffer.from(clean, "utf8").toString("base64")}?=`;
+}
+
+function buildRawEmail(input: {
+  readonly to: string;
+  readonly subject: string;
+  readonly body: string;
+  readonly cc?: string;
+  readonly bcc?: string;
+  readonly inReplyTo?: string;
+}): string {
+  const cleanLine = (value: string, max: number) => value.replace(/[\r\n\0]+/gu, " ").trim().slice(0, max);
+  const to = cleanLine(input.to, 500);
+  if (!to) throw new GoogleApiError("invalid-input");
+  const headers = [
+    `To: ${to}`,
+    ...(input.cc ? [`Cc: ${cleanLine(input.cc, 500)}`] : []),
+    ...(input.bcc ? [`Bcc: ${cleanLine(input.bcc, 500)}`] : []),
+    ...(input.inReplyTo ? [`In-Reply-To: ${cleanLine(input.inReplyTo, 256)}`] : []),
+    `Subject: ${encodeMimeSubject(input.subject)}`,
+    "MIME-Version: 1.0",
+    "Content-Type: text/plain; charset=UTF-8",
+    "Content-Transfer-Encoding: base64",
+  ];
+  const bodyB64 = Buffer.from(input.body.slice(0, MAX_TEXT_BYTES * 2), "utf8").toString("base64");
+  const message = `${headers.join("\r\n")}\r\n\r\n${bodyB64}`;
+  return Buffer.from(message, "utf8").toString("base64url");
+}
+
+function calendarTime(value: string): { date: string } | { dateTime: string } {
+  const trimmed = value.trim();
+  if (/^\d{4}-\d{2}-\d{2}$/u.test(trimmed)) return { date: trimmed };
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/u.test(trimmed)) {
+    return { dateTime: trimmed };
+  }
+  throw new GoogleApiError("invalid-input");
+}
+
 export class GoogleApi {
   readonly #config: GoogleConfig;
   readonly #fetch: typeof fetch;
@@ -278,7 +343,7 @@ export class GoogleApi {
       client_id: this.#config.clientId,
       redirect_uri: this.#config.redirectUri,
       response_type: "code",
-      scope: ["openid", "email", ...new Set(services.map(service => SCOPE_BY_SERVICE[service]))].join(" "),
+      scope: ["openid", "email", ...new Set(services.flatMap(service => REQUEST_SCOPES_BY_SERVICE[service]))].join(" "),
       state,
       code_challenge: challenge,
       code_challenge_method: "S256",
@@ -353,6 +418,218 @@ export class GoogleApi {
         default: throw new GoogleApiError("invalid-input");
       }
     });
+  }
+
+  sendMail(accessToken: string, input: {
+    readonly to: string;
+    readonly subject: string;
+    readonly body: string;
+    readonly cc?: string;
+    readonly bcc?: string;
+    readonly threadId?: string;
+    readonly inReplyTo?: string;
+  }, signal?: AbortSignal): Promise<GoogleSearchResult> {
+    return withDeadline(signal, async deadline => {
+      const raw = buildRawEmail(input);
+      const body: JsonObject = { raw };
+      if (input.threadId) {
+        if (!itemId(input.threadId)) throw new GoogleApiError("invalid-input");
+        body.threadId = input.threadId;
+      }
+      const response = await this.#sendJson("POST", `${GMAIL_MESSAGES}/send`, accessToken, body, deadline);
+      const created = await jsonBody(response, MAX_JSON_BYTES);
+      const id = itemId(created.id) ? created.id : "sent";
+      return {
+        id,
+        title: displayText(input.subject, MAX_TITLE_LENGTH) || "Sent Gmail message",
+        url: itemId(created.id) ? `https://mail.google.com/mail/u/0/#all/${created.id}` : undefined,
+        excerpt: `Sent to ${displayText(input.to, 200)}`,
+      };
+    });
+  }
+
+  createDraft(accessToken: string, input: {
+    readonly to: string;
+    readonly subject: string;
+    readonly body: string;
+    readonly cc?: string;
+    readonly bcc?: string;
+    readonly threadId?: string;
+  }, signal?: AbortSignal): Promise<GoogleSearchResult> {
+    return withDeadline(signal, async deadline => {
+      const raw = buildRawEmail(input);
+      const message: JsonObject = { raw };
+      if (input.threadId) {
+        if (!itemId(input.threadId)) throw new GoogleApiError("invalid-input");
+        message.threadId = input.threadId;
+      }
+      const response = await this.#sendJson("POST", GMAIL_DRAFTS, accessToken, { message }, deadline);
+      const created = await jsonBody(response, MAX_JSON_BYTES);
+      const msg = object(created.message);
+      const id = itemId(created.id) ? created.id : "draft";
+      const msgId = msg && itemId(msg.id) ? msg.id : undefined;
+      return {
+        id,
+        title: displayText(input.subject, MAX_TITLE_LENGTH) || "Gmail draft",
+        url: msgId ? `https://mail.google.com/mail/u/0/#all/${msgId}` : undefined,
+        excerpt: `Draft created for ${displayText(input.to, 200)}`,
+      };
+    });
+  }
+
+  createCalendarEvent(accessToken: string, input: {
+    readonly summary: string;
+    readonly start: string;
+    readonly end: string;
+    readonly description?: string;
+    readonly location?: string;
+    readonly attendees?: readonly string[];
+  }, signal?: AbortSignal): Promise<GoogleSearchResult> {
+    return withDeadline(signal, async deadline => {
+      const summary = displayText(input.summary, MAX_TITLE_LENGTH);
+      if (!summary) throw new GoogleApiError("invalid-input");
+      const payload: JsonObject = {
+        summary,
+        start: calendarTime(input.start),
+        end: calendarTime(input.end),
+        ...(input.description !== undefined ? { description: input.description.slice(0, 4000) } : {}),
+        ...(input.location !== undefined ? { location: input.location.slice(0, 400) } : {}),
+        ...(input.attendees?.length ? { attendees: input.attendees.slice(0, 20).map(email => ({ email })) } : {}),
+      };
+      const url = withParams(CALENDAR_EVENTS, { fields: EVENT_FIELDS });
+      const response = await this.#sendJson("POST", url, accessToken, payload, deadline);
+      const event = await jsonBody(response, MAX_JSON_BYTES);
+      const id = itemId(event.id) ? event.id : "event";
+      return { id, ...calendarItem(event) };
+    });
+  }
+
+  updateCalendarEvent(accessToken: string, input: {
+    readonly id: string;
+    readonly summary?: string;
+    readonly start?: string;
+    readonly end?: string;
+    readonly description?: string;
+    readonly location?: string;
+  }, signal?: AbortSignal): Promise<GoogleSearchResult> {
+    return withDeadline(signal, async deadline => {
+      if (!itemId(input.id)) throw new GoogleApiError("invalid-input");
+      const payload: JsonObject = {
+        ...(input.summary !== undefined ? { summary: displayText(input.summary, MAX_TITLE_LENGTH) } : {}),
+        ...(input.start !== undefined ? { start: calendarTime(input.start) } : {}),
+        ...(input.end !== undefined ? { end: calendarTime(input.end) } : {}),
+        ...(input.description !== undefined ? { description: input.description.slice(0, 4000) } : {}),
+        ...(input.location !== undefined ? { location: input.location.slice(0, 400) } : {}),
+      };
+      const url = withParams(`${CALENDAR_EVENTS}/${input.id}`, { fields: EVENT_FIELDS });
+      const response = await this.#sendJson("PATCH", url, accessToken, payload, deadline);
+      const event = await jsonBody(response, MAX_JSON_BYTES);
+      return { id: input.id, ...calendarItem(event) };
+    });
+  }
+
+  deleteCalendarEvent(accessToken: string, id: string, signal?: AbortSignal): Promise<GoogleItem> {
+    return withDeadline(signal, async deadline => {
+      if (!itemId(id)) throw new GoogleApiError("invalid-input");
+      if (!bearerToken(accessToken)) throw new GoogleApiError("invalid-input");
+      const response = await this.#request(`${CALENDAR_EVENTS}/${id}`, {
+        method: "DELETE",
+        headers: { authorization: `Bearer ${accessToken}` },
+      }, deadline);
+      if (response.status !== 204 && response.status !== 200) this.#checkResponse(response);
+      cancelBody(response.body);
+      return { title: "Deleted calendar event", excerpt: `Deleted event ${id}` };
+    });
+  }
+
+  createDriveFile(accessToken: string, input: {
+    readonly name: string;
+    readonly content: string;
+    readonly mimeType?: string;
+    readonly parentId?: string;
+  }, signal?: AbortSignal): Promise<GoogleSearchResult> {
+    return withDeadline(signal, async deadline => {
+      if (!bearerToken(accessToken)) throw new GoogleApiError("invalid-input");
+      const name = displayText(input.name, 200);
+      if (!name) throw new GoogleApiError("invalid-input");
+      if (input.parentId !== undefined && !itemId(input.parentId)) throw new GoogleApiError("invalid-input");
+      const targetMime = input.mimeType === "application/vnd.google-apps.document"
+        ? "application/vnd.google-apps.document"
+        : input.mimeType === "text/markdown" || input.mimeType === "text/csv"
+          ? input.mimeType
+          : "text/plain";
+      const mediaMime = targetMime === "application/vnd.google-apps.document" ? "text/plain" : targetMime;
+      const boundary = `cetus_drive_${Date.now().toString(36)}`;
+      const metadata = JSON.stringify({
+        name,
+        mimeType: targetMime,
+        ...(input.parentId ? { parents: [input.parentId] } : {}),
+      });
+      const body = [
+        `--${boundary}`,
+        "Content-Type: application/json; charset=UTF-8",
+        "",
+        metadata,
+        `--${boundary}`,
+        `Content-Type: ${mediaMime}; charset=UTF-8`,
+        "",
+        input.content.slice(0, MAX_TEXT_BYTES * 2),
+        `--${boundary}--`,
+      ].join("\r\n");
+      const url = withParams(DRIVE_UPLOAD_FILES, { uploadType: "multipart", fields: FILE_FIELDS, supportsAllDrives: "true" });
+      const response = await this.#request(url, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${accessToken}`,
+          accept: "application/json",
+          "content-type": `multipart/related; boundary=${boundary}`,
+        },
+        body,
+      }, deadline);
+      this.#checkResponse(response);
+      const file = await jsonBody(response, MAX_JSON_BYTES);
+      const id = itemId(file.id) ? file.id : "file";
+      return { id, ...driveItem(id, file, input.content.slice(0, MAX_EXCERPT_LENGTH)) };
+    });
+  }
+
+  updateDriveFile(accessToken: string, input: {
+    readonly id: string;
+    readonly content: string;
+    readonly mimeType?: string;
+  }, signal?: AbortSignal): Promise<GoogleSearchResult> {
+    return withDeadline(signal, async deadline => {
+      if (!itemId(input.id) || !bearerToken(accessToken)) throw new GoogleApiError("invalid-input");
+      const mediaMime = input.mimeType === "text/markdown" || input.mimeType === "text/csv" ? input.mimeType : "text/plain";
+      const url = withParams(`${DRIVE_UPLOAD_FILES}/${input.id}`, { uploadType: "media", fields: FILE_FIELDS, supportsAllDrives: "true" });
+      const response = await this.#request(url, {
+        method: "PATCH",
+        headers: {
+          authorization: `Bearer ${accessToken}`,
+          accept: "application/json",
+          "content-type": `${mediaMime}; charset=UTF-8`,
+        },
+        body: input.content.slice(0, MAX_TEXT_BYTES * 2),
+      }, deadline);
+      this.#checkResponse(response);
+      const file = await jsonBody(response, MAX_JSON_BYTES);
+      return { id: input.id, ...driveItem(input.id, file, input.content.slice(0, MAX_EXCERPT_LENGTH)) };
+    });
+  }
+
+  async #sendJson(method: "POST" | "PATCH", url: string, token: string, payload: JsonObject, signal: AbortSignal): Promise<Response> {
+    if (!bearerToken(token)) throw new GoogleApiError("invalid-input");
+    const response = await this.#request(url, {
+      method,
+      headers: {
+        authorization: `Bearer ${token}`,
+        accept: "application/json",
+        "content-type": "application/json; charset=UTF-8",
+      },
+      body: JSON.stringify(payload),
+    }, signal);
+    this.#checkResponse(response);
+    return response;
   }
 
   async #tokenRequest(params: Record<string, string>, signal: AbortSignal): Promise<GoogleOAuthTokens> {

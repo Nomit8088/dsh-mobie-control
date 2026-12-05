@@ -1,0 +1,1085 @@
+import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from "node:crypto";
+import { createTool, type Tool } from "@mastra/core/tools";
+import { MCPClient } from "@mastra/mcp";
+import { z } from "zod";
+import {
+  BOT_MCP_CLIENT_METADATA_PATH,
+  BOT_MCP_MAX_SERVERS,
+  BOT_MCP_MAX_TOOL_NAMES,
+  BOT_MCP_OAUTH_CALLBACK_PATH,
+  BotError,
+  isBotMcpAuthorizationUrl,
+  isPlatformBase64url,
+  isPublicPlatformOrigin,
+  type BotMcpAttemptState,
+  type BotMcpAuthMode,
+  type BotMcpConnectionRequest,
+  type BotMcpConnectionResponse,
+  type BotMcpConnectionsContext,
+  type BotMcpConnectionState,
+  type BotMcpHeaderEntry,
+  type BotMcpServer,
+} from "@dsh-mobile/protocol";
+import type { BotAuthenticatedSession } from "./admission.ts";
+import { resolveAndValidateEgressTarget, type EgressDnsResolver } from "./capabilities/egress-proxy.ts";
+import type { BotToolMap } from "./capabilities/registry.ts";
+import type { BotLedger } from "./ledger.ts";
+import type { BotMcpStore, McpAccountRow } from "./mcp-store.ts";
+
+const ATTEMPT_TTL_MS = 10 * 60_000;
+const REFRESH_MARGIN_MS = 30_000;
+const MAX_ATTEMPTS = 256;
+const MCP_TOOL_TIMEOUT_MS = 30_000;
+const MCP_MAX_RESULT_BYTES = 32 * 1024;
+const OAUTH_HTTP_TIMEOUT_MS = 12_000;
+const MAX_OAUTH_JSON_BYTES = 64 * 1024;
+
+export interface BotMcpOptions {
+  readonly encryptionKey: Uint8Array;
+  readonly publicOrigin?: string;
+  readonly maxServers?: number;
+  readonly allowPrivateHosts?: boolean;
+  readonly resolve?: EgressDnsResolver;
+  readonly fetch?: typeof fetch;
+}
+
+interface McpDisabledBot {
+  readonly botId: string;
+  readonly epoch: number;
+}
+
+interface StoredMcpOAuth {
+  readonly clientId?: string;
+  readonly clientSecret?: string;
+  readonly scope?: string;
+  readonly registeredClientId?: string;
+  readonly registeredClientSecret?: string;
+  readonly authorizationEndpoint?: string;
+  readonly tokenEndpoint?: string;
+  readonly accessToken?: string;
+  readonly refreshToken?: string;
+  readonly accessExpiresAt?: number;
+}
+
+interface StoredMcpServer {
+  readonly serverId: string;
+  readonly name: string;
+  readonly url: string;
+  readonly authMode: BotMcpAuthMode;
+  readonly revision: number;
+  readonly accountEpoch: number;
+  readonly nodeEpoch: number;
+  readonly state: BotMcpConnectionState;
+  readonly disabledBots: readonly McpDisabledBot[];
+  readonly bearerToken?: string;
+  readonly headers?: readonly BotMcpHeaderEntry[];
+  readonly oauth?: StoredMcpOAuth;
+  readonly toolCount: number | null;
+  readonly toolNames?: readonly string[];
+  readonly lastError?: string;
+}
+
+interface McpOAuthAttempt {
+  readonly id: string;
+  readonly owner: string;
+  readonly accountKey: string;
+  readonly serverId: string;
+  readonly expectedServerRevision: number;
+  readonly stateDigest: string;
+  readonly tokenEndpoint: string;
+  readonly clientId: string;
+  readonly clientSecret?: string;
+  readonly resource: string;
+  readonly session: BotAuthenticatedSession;
+  readonly expiresAt: number;
+  verifier: string | null;
+  status: BotMcpAttemptState;
+  readonly controller: AbortController;
+}
+
+interface OAuthDiscoveryMetadata {
+  readonly authorizationEndpoint: string;
+  readonly tokenEndpoint: string;
+  readonly registrationEndpoint?: string;
+  readonly clientIdMetadataSupported: boolean;
+  readonly scopesSupported?: readonly string[];
+  readonly resource: string;
+}
+
+export interface LoadedUserMcpTools {
+  readonly tools: BotToolMap;
+  disconnect(): Promise<void>;
+}
+
+const digest = (value: string) => createHash("sha256").update(value).digest("base64url");
+
+function sanitizeError(value: unknown, fallback: string): string {
+  const raw = value instanceof Error ? value.message : typeof value === "string" ? value : fallback;
+  const cleaned = raw.replace(/[\s\p{Cc}\p{Cf}\p{Cs}]+/gu, " ").trim().slice(0, 260);
+  return cleaned || fallback;
+}
+
+function slugify(value: string): string {
+  const slug = value.toLowerCase().replace(/[^a-z0-9]+/gu, "_").replace(/^_+|_+$/gu, "").slice(0, 24);
+  return slug || "server";
+}
+
+function boundJsonOutput(value: unknown, maxBytes: number): unknown {
+  const serialized = JSON.stringify(value ?? null);
+  if (Buffer.byteLength(serialized, "utf8") <= maxBytes) return value;
+  const preview = Buffer.from(serialized, "utf8").subarray(0, Math.max(64, maxBytes - 128)).toString("utf8").replace(/\uFFFD$/u, "");
+  return { truncated: true, maxBytes, preview };
+}
+
+function asObject(value: unknown): Record<string, unknown> | null {
+  return typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
+}
+
+async function readBoundedJson(response: Response, maxBytes: number): Promise<Record<string, unknown>> {
+  const text = await response.text();
+  if (Buffer.byteLength(text, "utf8") > maxBytes) throw new Error("OAuth metadata response too large");
+  const parsed = asObject(JSON.parse(text));
+  if (!parsed) throw new Error("Invalid JSON object response");
+  return parsed;
+}
+
+export class BotMcpConnections {
+  readonly #key: Buffer;
+  readonly #publicOrigin: string | undefined;
+  readonly #maxServers: number;
+  readonly #fetch: typeof fetch;
+  readonly #attempts = new Map<string, McpOAuthAttempt>();
+  readonly #refreshes = new Map<string, Promise<void>>();
+  readonly #shutdown = new AbortController();
+
+  constructor(
+    private readonly options: BotMcpOptions,
+    private readonly store: BotMcpStore,
+    private readonly platformId: string,
+    private readonly platformOrigin: string,
+    private readonly assertAccess: (session: BotAuthenticatedSession) => void,
+    private readonly now: () => number,
+  ) {
+    if (options.encryptionKey.byteLength !== 32) {
+      throw new Error("MCP connections require a 32-byte encryption key");
+    }
+    if (options.publicOrigin !== undefined && !isPublicPlatformOrigin(options.publicOrigin)) {
+      throw new Error("MCP OAuth publicOrigin must be a canonical public HTTPS origin");
+    }
+    this.#key = Buffer.from(options.encryptionKey);
+    this.#publicOrigin = options.publicOrigin;
+    this.#maxServers = Math.min(Math.max(1, options.maxServers ?? BOT_MCP_MAX_SERVERS), BOT_MCP_MAX_SERVERS);
+    this.#fetch = options.fetch ?? fetch;
+  }
+
+  close(): void {
+    this.#shutdown.abort();
+    for (const attempt of this.#attempts.values()) attempt.controller.abort();
+    this.#attempts.clear();
+  }
+
+  advertised(): BotMcpConnectionsContext {
+    return {
+      enabled: true,
+      oauthEnabled: Boolean(this.#publicOrigin),
+      maxServers: this.#maxServers,
+    };
+  }
+
+  clientMetadataDocument(): Record<string, unknown> | null {
+    if (!this.#publicOrigin) return null;
+    return {
+      client_id: `${this.#publicOrigin}${BOT_MCP_CLIENT_METADATA_PATH}`,
+      client_name: "Cetus Bot",
+      redirect_uris: [`${this.#publicOrigin}${BOT_MCP_OAUTH_CALLBACK_PATH}`],
+      grant_types: ["authorization_code", "refresh_token"],
+      response_types: ["code"],
+      token_endpoint_auth_method: "none",
+    };
+  }
+
+  async request(session: BotAuthenticatedSession, request: BotMcpConnectionRequest): Promise<BotMcpConnectionResponse> {
+    this.assertAccess(session);
+    const key = this.accountKey(session);
+    switch (request.action) {
+      case "list": {
+        const servers = this.loadServers(key).servers.map(item => this.toView(item, session));
+        return { action: "list", servers };
+      }
+      case "create":
+        return this.createServer(session, key, request);
+      case "update":
+        return this.updateServer(session, key, request);
+      case "oauth_start":
+        return this.startOAuth(session, key, request.serverId, request.revision);
+      case "oauth_status":
+      case "oauth_cancel": {
+        const attempt = this.#attempts.get(request.attemptId);
+        if (!attempt || attempt.owner !== this.owner(session) || attempt.expiresAt <= this.now()) {
+          return { action: request.action, state: "expired" };
+        }
+        if (request.action === "oauth_cancel" && attempt.status === "pending") this.endAttempt(attempt, "cancelled");
+        return { action: request.action, state: attempt.status };
+      }
+      case "test":
+        return { action: "test", server: await this.testServer(session, key, request.serverId) };
+      case "toggle":
+        return { action: "toggle", server: this.toggleServer(session, key, request.serverId, request.revision, request.enabled) };
+      case "delete":
+        return { action: "delete", serverId: this.deleteServer(session, key, request.serverId, request.revision) };
+    }
+  }
+
+  async oauthCallback(params: URLSearchParams): Promise<boolean> {
+    const [state, duplicateState] = params.getAll("state");
+    if (duplicateState !== undefined || !isPlatformBase64url(state, 32)) return false;
+    const stateDigest = digest(state);
+    const attempt = [...this.#attempts.values()].find(entry => entry.stateDigest === stateDigest);
+    if (!attempt?.verifier || attempt.status !== "pending") return false;
+    const codes = params.getAll("code");
+    const errors = params.getAll("error");
+    if (errors.length === 1 && codes.length === 0) {
+      this.endAttempt(attempt, errors[0] === "access_denied" ? "cancelled" : "failed");
+      return false;
+    }
+    if (errors.length || codes.length !== 1 || !codes[0]) return false;
+
+    const verifier = attempt.verifier;
+    attempt.verifier = null;
+    try {
+      this.checkAttempt(attempt);
+      const tokenParams = new URLSearchParams({
+        grant_type: "authorization_code",
+        code: codes[0],
+        redirect_uri: this.callbackUrl(),
+        client_id: attempt.clientId,
+        code_verifier: verifier,
+        resource: attempt.resource,
+      });
+      if (attempt.clientSecret) tokenParams.set("client_secret", attempt.clientSecret);
+
+      const response = await this.safeFetch(attempt.tokenEndpoint, {
+        method: "POST",
+        headers: { accept: "application/json", "content-type": "application/x-www-form-urlencoded" },
+        body: tokenParams,
+        signal: AbortSignal.any([attempt.controller.signal, AbortSignal.timeout(OAUTH_HTTP_TIMEOUT_MS)]),
+      });
+      if (!response.ok) throw new Error(`OAuth token exchange returned HTTP ${response.status}`);
+      const payload = await readBoundedJson(response, MAX_OAUTH_JSON_BYTES);
+      const accessToken = typeof payload.access_token === "string" && payload.access_token.length > 0 ? payload.access_token : null;
+      if (!accessToken) throw new Error("OAuth token response missing access_token");
+      const refreshToken = typeof payload.refresh_token === "string" && payload.refresh_token.length > 0 ? payload.refresh_token : undefined;
+      const expiresIn = typeof payload.expires_in === "number" && Number.isFinite(payload.expires_in) && payload.expires_in > 0
+        ? payload.expires_in : 3600;
+
+      this.checkAttempt(attempt);
+      const loaded = this.loadServers(attempt.accountKey);
+      const existing = loaded.servers.find(item => item.serverId === attempt.serverId);
+      if (!existing || existing.revision !== attempt.expectedServerRevision) {
+        throw new BotError("mcp/connection-conflict");
+      }
+      const updated: StoredMcpServer = {
+        ...existing,
+        revision: existing.revision + 1,
+        accountEpoch: attempt.session.authEpoch.account,
+        nodeEpoch: attempt.session.authEpoch.node,
+        state: "ready",
+        lastError: undefined,
+        oauth: {
+          ...existing.oauth,
+          tokenEndpoint: attempt.tokenEndpoint,
+          accessToken,
+          refreshToken: refreshToken ?? existing.oauth?.refreshToken,
+          accessExpiresAt: this.now() + expiresIn * 1000,
+        },
+      };
+      this.saveServers(attempt.accountKey, loaded.row, loaded.servers.map(item => item.serverId === updated.serverId ? updated : item));
+      this.endAttempt(attempt, "connected");
+
+      // Best-effort tool discovery so the App immediately sees discovered tools after OAuth.
+      void this.probeAndPersistTools(attempt.session, attempt.accountKey, updated.serverId).catch(() => {});
+      return true;
+    } catch {
+      if (attempt.status === "pending") this.endAttempt(attempt, "failed");
+      return false;
+    }
+  }
+
+  async loadToolsForTurn(
+    session: BotAuthenticatedSession,
+    ledger: BotLedger,
+    signal: AbortSignal,
+  ): Promise<LoadedUserMcpTools> {
+    const key = this.accountKey(session);
+    const activeServers = this.loadServers(key).servers.filter(server => this.isServerEnabledForTurn(server, session));
+    if (activeServers.length === 0) {
+      return { tools: {}, disconnect: async () => {} };
+    }
+
+    const clients: MCPClient[] = [];
+    const tools: BotToolMap = {};
+
+    await Promise.all(activeServers.map(async (server, index) => {
+      try {
+        signal.throwIfAborted();
+        const headers = await this.resolveAuthHeaders(session, key, server, signal);
+        if (!headers) return;
+        const customFetch = this.makeServerFetch(headers);
+        const client = new MCPClient({
+          id: `bot-user-mcp-${session.botId}-${index}-${randomUUID()}`,
+          servers: {
+            [slugify(server.name)]: {
+              url: new URL(server.url),
+              timeout: MCP_TOOL_TIMEOUT_MS,
+              fetch: customFetch,
+            },
+          },
+          timeout: MCP_TOOL_TIMEOUT_MS,
+          registerProcessHooks: false,
+        });
+        clients.push(client);
+        const rawTools = await client.listTools();
+        signal.throwIfAborted();
+
+        const prefix = `mcp_${slugify(server.name)}`;
+        for (const [toolKey, rawTool] of Object.entries(rawTools)) {
+          const origExecute = rawTool.execute;
+          if (!origExecute) continue;
+          const shortName = toolKey.includes("_") ? toolKey.slice(toolKey.indexOf("_") + 1) : toolKey;
+          const safeShort = shortName.replace(/[^A-Za-z0-9_-]+/gu, "_").slice(0, 64) || "tool";
+          let registeredName = `${prefix}_${safeShort}`;
+          if (tools[registeredName]) registeredName = `${prefix}_${index}_${safeShort}`;
+
+          tools[registeredName] = createTool({
+            id: registeredName,
+            description: `[MCP: ${server.name}] ${rawTool.description || shortName}`,
+            inputSchema: (rawTool.inputSchema as z.ZodTypeAny) ?? z.object({}).passthrough(),
+            requireApproval: false,
+            execute: async (inputData, ctx) => {
+              if (signal.aborted) throw new BotError("turn/cancelled");
+              this.assertAccess(session);
+              let outcome = "failed";
+              try {
+                const res = await withTimeout(MCP_TOOL_TIMEOUT_MS, signal, () => origExecute(inputData, ctx as never));
+                outcome = "allowed";
+                return boundJsonOutput(res, MCP_MAX_RESULT_BYTES);
+              } catch (error) {
+                if (error instanceof BotError) throw error;
+                throw new BotError("search/failed", sanitizeError(error, `MCP tool ${registeredName} failed`));
+              } finally {
+                ledger.appendAudit({
+                  at: this.now(),
+                  event: "capability.mcp_user",
+                  nodeId: session.nodeId,
+                  botId: session.botId,
+                  accountId: session.accountId,
+                  subject: registeredName,
+                  outcome,
+                });
+              }
+            },
+          });
+        }
+      } catch {
+        // Isolate per-server failures so one offline custom MCP never breaks the rest of the turn.
+      }
+    }));
+
+    return {
+      tools,
+      disconnect: async () => {
+        await Promise.allSettled(clients.map(client => client.disconnect()));
+      },
+    };
+  }
+
+  private async createServer(
+    session: BotAuthenticatedSession,
+    key: string,
+    request: Extract<BotMcpConnectionRequest, { action: "create" }>,
+  ): Promise<BotMcpConnectionResponse> {
+    await this.assertSafeMcpUrl(request.url, AbortSignal.timeout(OAUTH_HTTP_TIMEOUT_MS));
+    const loaded = this.loadServers(key);
+    if (loaded.servers.length >= this.#maxServers) {
+      throw new BotError("mcp/limit-exceeded", `Maximum of ${this.#maxServers} MCP servers reached`);
+    }
+    const serverId = `mcp_${randomBytes(16).toString("base64url")}`;
+    const server: StoredMcpServer = {
+      serverId,
+      name: request.name,
+      url: request.url,
+      authMode: request.authMode,
+      revision: 1,
+      accountEpoch: session.authEpoch.account,
+      nodeEpoch: session.authEpoch.node,
+      state: request.authMode === "oauth" ? "needs_auth" : "ready",
+      disabledBots: [],
+      ...(request.authMode === "bearer" && request.bearerToken ? { bearerToken: request.bearerToken } : {}),
+      ...(request.authMode === "headers" && request.headers ? { headers: [...request.headers] } : {}),
+      ...(request.authMode === "oauth" ? {
+        oauth: {
+          ...(request.oauthClientId ? { clientId: request.oauthClientId } : {}),
+          ...(request.oauthClientSecret ? { clientSecret: request.oauthClientSecret } : {}),
+          ...(request.oauthScope ? { scope: request.oauthScope } : {}),
+        },
+      } : {}),
+      toolCount: null,
+    };
+    this.saveServers(key, loaded.row, [...loaded.servers, server]);
+
+    // Auto-probe non-OAuth servers so the user immediately sees tool count & connectivity.
+    if (server.authMode !== "oauth") {
+      try {
+        const tested = await this.probeAndPersistTools(session, key, serverId);
+        return { action: "create", server: tested };
+      } catch {
+        const latest = this.loadServers(key).servers.find(item => item.serverId === serverId) ?? server;
+        return { action: "create", server: this.toView(latest, session) };
+      }
+    }
+    return { action: "create", server: this.toView(server, session) };
+  }
+
+  private async updateServer(
+    session: BotAuthenticatedSession,
+    key: string,
+    request: Extract<BotMcpConnectionRequest, { action: "update" }>,
+  ): Promise<BotMcpConnectionResponse> {
+    if (request.url !== undefined) {
+      await this.assertSafeMcpUrl(request.url, AbortSignal.timeout(OAUTH_HTTP_TIMEOUT_MS));
+    }
+    const loaded = this.loadServers(key);
+    const existing = loaded.servers.find(item => item.serverId === request.serverId);
+    if (!existing || existing.revision !== request.revision) {
+      throw new BotError("mcp/connection-conflict");
+    }
+    const nextAuthMode = request.authMode ?? existing.authMode;
+    const urlChanged = request.url !== undefined && request.url !== existing.url;
+    const modeChanged = nextAuthMode !== existing.authMode;
+    const oauthConfigChanged = request.oauthClientId !== undefined || request.oauthClientSecret !== undefined || request.oauthScope !== undefined;
+    const resetOAuthTokens = nextAuthMode !== "oauth" || urlChanged || modeChanged || oauthConfigChanged;
+
+    const nextOAuth: StoredMcpOAuth | undefined = nextAuthMode === "oauth"
+      ? {
+          ...(resetOAuthTokens ? {} : existing.oauth),
+          clientId: request.oauthClientId ?? existing.oauth?.clientId,
+          clientSecret: request.oauthClientSecret ?? existing.oauth?.clientSecret,
+          scope: request.oauthScope ?? existing.oauth?.scope,
+        }
+      : undefined;
+
+    const nextState: BotMcpConnectionState = nextAuthMode === "oauth"
+      ? (nextOAuth?.accessToken ? "ready" : "needs_auth")
+      : "ready";
+
+    const updated: StoredMcpServer = {
+      ...existing,
+      name: request.name ?? existing.name,
+      url: request.url ?? existing.url,
+      authMode: nextAuthMode,
+      revision: existing.revision + 1,
+      accountEpoch: session.authEpoch.account,
+      nodeEpoch: session.authEpoch.node,
+      state: nextState,
+      bearerToken: nextAuthMode === "bearer" ? (request.bearerToken ?? existing.bearerToken) : undefined,
+      headers: nextAuthMode === "headers" ? (request.headers ? [...request.headers] : existing.headers) : undefined,
+      oauth: nextOAuth,
+      lastError: undefined,
+      toolCount: urlChanged || modeChanged ? null : existing.toolCount,
+      toolNames: urlChanged || modeChanged ? undefined : existing.toolNames,
+    };
+
+    this.saveServers(key, loaded.row, loaded.servers.map(item => item.serverId === updated.serverId ? updated : item));
+    return { action: "update", server: this.toView(updated, session) };
+  }
+
+  private async startOAuth(
+    session: BotAuthenticatedSession,
+    key: string,
+    serverId: string,
+    expectedRevision: number,
+  ): Promise<BotMcpConnectionResponse> {
+    if (!this.#publicOrigin) {
+      throw new BotError("mcp/oauth-unsupported", "Bot node does not have a public HTTPS origin for OAuth callbacks");
+    }
+    const now = this.now();
+    const owner = this.owner(session);
+    for (const [id, attempt] of this.#attempts) {
+      if (attempt.expiresAt <= now || (attempt.owner === owner && attempt.serverId === serverId)) {
+        this.endAttempt(attempt, "cancelled");
+        this.#attempts.delete(id);
+      }
+    }
+    if (this.#attempts.size >= MAX_ATTEMPTS) throw new BotError("transport/rate-limited");
+
+    const loaded = this.loadServers(key);
+    const server = loaded.servers.find(item => item.serverId === serverId);
+    if (!server || server.revision !== expectedRevision) throw new BotError("mcp/connection-conflict");
+    if (server.authMode !== "oauth") throw new BotError("protocol/args-invalid", "Server is not configured for OAuth");
+
+    const discoverySignal = AbortSignal.timeout(OAUTH_HTTP_TIMEOUT_MS);
+    const metadata = await this.discoverOAuth(server.url, discoverySignal);
+    const client = await this.resolveOAuthClient(key, loaded.row, loaded.servers, server, metadata, discoverySignal);
+
+    const expiresAt = Math.min(now + ATTEMPT_TTL_MS, session.leaseExpiresAt, session.loginAbsoluteExpiresAt);
+    if (expiresAt <= now) throw new BotError("auth/expired");
+
+    const attemptId = randomBytes(16).toString("base64url");
+    const state = randomBytes(32).toString("base64url");
+    const verifier = randomBytes(32).toString("base64url");
+    const codeChallenge = digest(verifier);
+
+    const authUrl = new URL(metadata.authorizationEndpoint);
+    authUrl.searchParams.set("response_type", "code");
+    authUrl.searchParams.set("client_id", client.clientId);
+    authUrl.searchParams.set("redirect_uri", this.callbackUrl());
+    authUrl.searchParams.set("state", state);
+    authUrl.searchParams.set("code_challenge", codeChallenge);
+    authUrl.searchParams.set("code_challenge_method", "S256");
+    authUrl.searchParams.set("resource", metadata.resource);
+    const scope = server.oauth?.scope?.trim() || metadata.scopesSupported?.join(" ");
+    if (scope) authUrl.searchParams.set("scope", scope);
+
+    const authorizationUrl = authUrl.href;
+    if (!isBotMcpAuthorizationUrl(authorizationUrl)) {
+      throw new BotError("mcp/oauth-unsupported", "Discovered OAuth authorization URL is invalid");
+    }
+
+    this.#attempts.set(attemptId, {
+      id: attemptId,
+      owner,
+      accountKey: key,
+      serverId,
+      expectedServerRevision: client.serverRevision,
+      stateDigest: digest(state),
+      tokenEndpoint: metadata.tokenEndpoint,
+      clientId: client.clientId,
+      clientSecret: client.clientSecret,
+      resource: metadata.resource,
+      session,
+      expiresAt,
+      verifier,
+      status: "pending",
+      controller: new AbortController(),
+    });
+
+    return { action: "oauth_start", serverId, attemptId, authorizationUrl, expiresAt };
+  }
+
+  private async testServer(session: BotAuthenticatedSession, key: string, serverId: string): Promise<BotMcpServer> {
+    return this.probeAndPersistTools(session, key, serverId);
+  }
+
+  private async probeAndPersistTools(session: BotAuthenticatedSession, key: string, serverId: string): Promise<BotMcpServer> {
+    const loaded = this.loadServers(key);
+    const server = loaded.servers.find(item => item.serverId === serverId);
+    if (!server) throw new BotError("mcp/connection-conflict", "MCP server not found");
+
+    const signal = AbortSignal.timeout(MCP_TOOL_TIMEOUT_MS);
+    try {
+      const headers = await this.resolveAuthHeaders(session, key, server, signal);
+      if (!headers) {
+        const latest = this.loadServers(key).servers.find(item => item.serverId === serverId) ?? server;
+        return this.toView(latest, session);
+      }
+      const client = new MCPClient({
+        id: `bot-mcp-probe-${randomUUID()}`,
+        servers: {
+          probe: {
+            url: new URL(server.url),
+            timeout: MCP_TOOL_TIMEOUT_MS,
+            fetch: this.makeServerFetch(headers),
+          },
+        },
+        timeout: MCP_TOOL_TIMEOUT_MS,
+        registerProcessHooks: false,
+      });
+      try {
+        const rawTools = await client.listTools();
+        const names = Object.keys(rawTools)
+          .map(name => name.startsWith("probe_") ? name.slice(6) : name)
+          .filter(name => name.length > 0 && name.length <= 128);
+        const latestLoaded = this.loadServers(key);
+        const current = latestLoaded.servers.find(item => item.serverId === serverId);
+        if (!current) throw new BotError("mcp/connection-conflict");
+        const updated: StoredMcpServer = {
+          ...current,
+          state: "ready",
+          toolCount: names.length,
+          toolNames: names.slice(0, BOT_MCP_MAX_TOOL_NAMES),
+          lastError: undefined,
+        };
+        this.saveServers(key, latestLoaded.row, latestLoaded.servers.map(item => item.serverId === serverId ? updated : item));
+        return this.toView(updated, session);
+      } finally {
+        await client.disconnect().catch(() => {});
+      }
+    } catch (error) {
+      const message = sanitizeError(error, "Unable to connect to MCP server");
+      const latestLoaded = this.loadServers(key);
+      const current = latestLoaded.servers.find(item => item.serverId === serverId);
+      if (!current) throw new BotError("mcp/connection-conflict");
+      const nextState: BotMcpConnectionState = current.authMode === "oauth" && /401|unauthorized|token/i.test(message)
+        ? "reauthorize"
+        : "error";
+      const updated: StoredMcpServer = {
+        ...current,
+        state: nextState,
+        lastError: message,
+      };
+      this.saveServers(key, latestLoaded.row, latestLoaded.servers.map(item => item.serverId === serverId ? updated : item));
+      return this.toView(updated, session);
+    }
+  }
+
+  private toggleServer(
+    session: BotAuthenticatedSession,
+    key: string,
+    serverId: string,
+    expectedRevision: number,
+    enabled: boolean,
+  ): BotMcpServer {
+    const loaded = this.loadServers(key);
+    const existing = loaded.servers.find(item => item.serverId === serverId);
+    if (!existing || existing.revision !== expectedRevision) throw new BotError("mcp/connection-conflict");
+    const disabledBots = existing.disabledBots.filter(item => item.botId !== session.botId);
+    if (!enabled) disabledBots.push({ botId: session.botId, epoch: session.authEpoch.botGrant });
+    const updated: StoredMcpServer = { ...existing, revision: existing.revision + 1, disabledBots };
+    this.saveServers(key, loaded.row, loaded.servers.map(item => item.serverId === serverId ? updated : item));
+    return this.toView(updated, session);
+  }
+
+  private deleteServer(session: BotAuthenticatedSession, key: string, serverId: string, expectedRevision: number): string {
+    const loaded = this.loadServers(key);
+    const existing = loaded.servers.find(item => item.serverId === serverId);
+    if (!existing || existing.revision !== expectedRevision) throw new BotError("mcp/connection-conflict");
+    for (const attempt of this.#attempts.values()) {
+      if (attempt.accountKey === key && attempt.serverId === serverId && attempt.status === "pending") {
+        this.endAttempt(attempt, "cancelled");
+      }
+    }
+    this.saveServers(key, loaded.row, loaded.servers.filter(item => item.serverId !== serverId));
+    return serverId;
+  }
+
+  private async discoverOAuth(serverUrl: string, signal: AbortSignal): Promise<OAuthDiscoveryMetadata> {
+    const target = new URL(serverUrl);
+    let resourceMetadataUrl: string | undefined;
+
+    // Step 1: Probe MCP server for RFC 9728 WWW-Authenticate resource_metadata hint
+    try {
+      const probe = await this.safeFetch(serverUrl, {
+        method: "GET",
+        headers: { accept: "application/json, text/event-stream" },
+        signal,
+      });
+      const wwwAuth = probe.headers.get("www-authenticate");
+      if (wwwAuth) {
+        const match = /resource_metadata="([^"]+)"/iu.exec(wwwAuth);
+        if (match?.[1]) resourceMetadataUrl = match[1];
+      }
+      void probe.body?.cancel().catch(() => {});
+    } catch { /* fall through to well-known paths */ }
+
+    // Step 2: Protected Resource Metadata (RFC 9728)
+    let authServerOrigin = target.origin;
+    let authServerPath = "";
+    let scopesSupported: readonly string[] | undefined;
+    let resource = serverUrl;
+    const prmCandidates = [
+      ...(resourceMetadataUrl ? [resourceMetadataUrl] : []),
+      ...(target.pathname !== "/" ? [`${target.origin}/.well-known/oauth-protected-resource${target.pathname}`] : []),
+      `${target.origin}/.well-known/oauth-protected-resource`,
+    ];
+
+    for (const candidate of prmCandidates) {
+      try {
+        const res = await this.safeFetch(candidate, { method: "GET", headers: { accept: "application/json" }, signal });
+        if (!res.ok) {
+          void res.body?.cancel().catch(() => {});
+          continue;
+        }
+        const doc = await readBoundedJson(res, MAX_OAUTH_JSON_BYTES);
+        if (Array.isArray(doc.authorization_servers) && typeof doc.authorization_servers[0] === "string") {
+          const asUrl = new URL(doc.authorization_servers[0]);
+          authServerOrigin = asUrl.origin;
+          authServerPath = asUrl.pathname === "/" ? "" : asUrl.pathname.replace(/\/+$/u, "");
+        }
+        if (typeof doc.resource === "string" && doc.resource.startsWith("https://")) {
+          resource = doc.resource;
+        }
+        if (Array.isArray(doc.scopes_supported) && doc.scopes_supported.every(s => typeof s === "string")) {
+          scopesSupported = doc.scopes_supported as string[];
+        }
+        break;
+      } catch { /* try next candidate */ }
+    }
+
+    // Step 3: Authorization Server Metadata (RFC 8414 / OIDC Discovery)
+    const asmCandidates = [
+      ...(authServerPath ? [`${authServerOrigin}/.well-known/oauth-authorization-server${authServerPath}`] : []),
+      `${authServerOrigin}/.well-known/oauth-authorization-server`,
+      ...(authServerPath ? [`${authServerOrigin}/.well-known/openid-configuration${authServerPath}`] : []),
+      `${authServerOrigin}/.well-known/openid-configuration`,
+    ];
+
+    for (const candidate of asmCandidates) {
+      try {
+        const res = await this.safeFetch(candidate, { method: "GET", headers: { accept: "application/json" }, signal });
+        if (!res.ok) {
+          void res.body?.cancel().catch(() => {});
+          continue;
+        }
+        const doc = await readBoundedJson(res, MAX_OAUTH_JSON_BYTES);
+        const authorizationEndpoint = typeof doc.authorization_endpoint === "string" ? doc.authorization_endpoint : undefined;
+        const tokenEndpoint = typeof doc.token_endpoint === "string" ? doc.token_endpoint : undefined;
+        if (!authorizationEndpoint || !tokenEndpoint) continue;
+        await this.assertSafeMcpUrl(authorizationEndpoint, signal);
+        await this.assertSafeMcpUrl(tokenEndpoint, signal);
+        const registrationEndpoint = typeof doc.registration_endpoint === "string" ? doc.registration_endpoint : undefined;
+        if (registrationEndpoint) await this.assertSafeMcpUrl(registrationEndpoint, signal);
+        return {
+          authorizationEndpoint,
+          tokenEndpoint,
+          registrationEndpoint,
+          clientIdMetadataSupported: doc.client_id_metadata_document_supported === true,
+          scopesSupported: scopesSupported ?? (Array.isArray(doc.scopes_supported) && doc.scopes_supported.every(s => typeof s === "string")
+            ? (doc.scopes_supported as string[])
+            : undefined),
+          resource,
+        };
+      } catch { /* try next candidate */ }
+    }
+
+    throw new BotError("mcp/oauth-unsupported", "MCP server does not advertise OAuth 2.1 authorization metadata");
+  }
+
+  private async resolveOAuthClient(
+    key: string,
+    row: McpAccountRow,
+    servers: readonly StoredMcpServer[],
+    server: StoredMcpServer,
+    metadata: OAuthDiscoveryMetadata,
+    signal: AbortSignal,
+  ): Promise<{ clientId: string; clientSecret?: string; serverRevision: number }> {
+    if (server.oauth?.clientId) {
+      return {
+        clientId: server.oauth.clientId,
+        clientSecret: server.oauth.clientSecret,
+        serverRevision: server.revision,
+      };
+    }
+    if (server.oauth?.registeredClientId) {
+      return {
+        clientId: server.oauth.registeredClientId,
+        clientSecret: server.oauth.registeredClientSecret,
+        serverRevision: server.revision,
+      };
+    }
+    if (metadata.registrationEndpoint) {
+      const response = await this.safeFetch(metadata.registrationEndpoint, {
+        method: "POST",
+        headers: { accept: "application/json", "content-type": "application/json" },
+        body: JSON.stringify({
+          client_name: "Cetus Bot",
+          redirect_uris: [this.callbackUrl()],
+          grant_types: ["authorization_code", "refresh_token"],
+          response_types: ["code"],
+          token_endpoint_auth_method: "none",
+        }),
+        signal,
+      });
+      if (response.ok) {
+        const reg = await readBoundedJson(response, MAX_OAUTH_JSON_BYTES);
+        if (typeof reg.client_id === "string" && reg.client_id.length > 0) {
+          const clientId = reg.client_id;
+          const clientSecret = typeof reg.client_secret === "string" && reg.client_secret.length > 0 ? reg.client_secret : undefined;
+          const updated: StoredMcpServer = {
+            ...server,
+            revision: server.revision + 1,
+            oauth: {
+              ...server.oauth,
+              registeredClientId: clientId,
+              registeredClientSecret: clientSecret,
+              authorizationEndpoint: metadata.authorizationEndpoint,
+              tokenEndpoint: metadata.tokenEndpoint,
+            },
+          };
+          this.saveServers(key, row, servers.map(item => item.serverId === updated.serverId ? updated : item));
+          return { clientId, clientSecret, serverRevision: updated.revision };
+        }
+      } else {
+        void response.body?.cancel().catch(() => {});
+      }
+    }
+    if (this.#publicOrigin) {
+      return {
+        clientId: `${this.#publicOrigin}${BOT_MCP_CLIENT_METADATA_PATH}`,
+        serverRevision: server.revision,
+      };
+    }
+    throw new BotError("mcp/oauth-unsupported", "MCP server requires a pre-registered OAuth Client ID");
+  }
+
+  private async resolveAuthHeaders(
+    session: BotAuthenticatedSession,
+    key: string,
+    server: StoredMcpServer,
+    signal: AbortSignal,
+  ): Promise<Record<string, string> | null> {
+    if (server.authMode === "none") return {};
+    if (server.authMode === "bearer") {
+      return server.bearerToken ? { Authorization: `Bearer ${server.bearerToken}` } : null;
+    }
+    if (server.authMode === "headers") {
+      const out: Record<string, string> = {};
+      for (const entry of server.headers ?? []) out[entry.name] = entry.value;
+      return out;
+    }
+    const oauth = server.oauth;
+    if (!oauth?.accessToken || server.accountEpoch !== session.authEpoch.account || server.nodeEpoch !== session.authEpoch.node) {
+      return null;
+    }
+    if (oauth.accessExpiresAt !== undefined && oauth.accessExpiresAt <= this.now() + REFRESH_MARGIN_MS) {
+      if (!oauth.refreshToken || !oauth.tokenEndpoint) {
+        this.markReauthorize(key, server.serverId);
+        return null;
+      }
+      await this.getRefresh(key, server.serverId);
+      signal.throwIfAborted();
+      const refreshed = this.loadServers(key).servers.find(item => item.serverId === server.serverId);
+      if (!refreshed?.oauth?.accessToken || refreshed.state !== "ready") return null;
+      return { Authorization: `Bearer ${refreshed.oauth.accessToken}` };
+    }
+    return { Authorization: `Bearer ${oauth.accessToken}` };
+  }
+
+  private getRefresh(key: string, serverId: string): Promise<void> {
+    const lockKey = `${key}\0${serverId}`;
+    const running = this.#refreshes.get(lockKey);
+    if (running) return running;
+    const task = this.refreshOAuthToken(key, serverId).finally(() => this.#refreshes.delete(lockKey));
+    this.#refreshes.set(lockKey, task);
+    return task;
+  }
+
+  private async refreshOAuthToken(key: string, serverId: string): Promise<void> {
+    const loaded = this.loadServers(key);
+    const server = loaded.servers.find(item => item.serverId === serverId);
+    const oauth = server?.oauth;
+    if (!server || !oauth?.refreshToken || !oauth.tokenEndpoint) return;
+    const clientId = oauth.clientId ?? oauth.registeredClientId ?? (this.#publicOrigin ? `${this.#publicOrigin}${BOT_MCP_CLIENT_METADATA_PATH}` : undefined);
+    if (!clientId) return;
+
+    const params = new URLSearchParams({
+      grant_type: "refresh_token",
+      refresh_token: oauth.refreshToken,
+      client_id: clientId,
+    });
+    const clientSecret = oauth.clientSecret ?? oauth.registeredClientSecret;
+    if (clientSecret) params.set("client_secret", clientSecret);
+
+    try {
+      const res = await this.safeFetch(oauth.tokenEndpoint, {
+        method: "POST",
+        headers: { accept: "application/json", "content-type": "application/x-www-form-urlencoded" },
+        body: params,
+        signal: AbortSignal.any([this.#shutdown.signal, AbortSignal.timeout(OAUTH_HTTP_TIMEOUT_MS)]),
+      });
+      if (!res.ok) {
+        if (res.status === 400 || res.status === 401) this.markReauthorize(key, serverId);
+        return;
+      }
+      const payload = await readBoundedJson(res, MAX_OAUTH_JSON_BYTES);
+      const accessToken = typeof payload.access_token === "string" && payload.access_token.length > 0 ? payload.access_token : null;
+      if (!accessToken) {
+        this.markReauthorize(key, serverId);
+        return;
+      }
+      const expiresIn = typeof payload.expires_in === "number" && Number.isFinite(payload.expires_in) && payload.expires_in > 0
+        ? payload.expires_in : 3600;
+      const latestLoaded = this.loadServers(key);
+      const current = latestLoaded.servers.find(item => item.serverId === serverId);
+      if (!current) return;
+      const updated: StoredMcpServer = {
+        ...current,
+        state: "ready",
+        lastError: undefined,
+        oauth: {
+          ...current.oauth,
+          accessToken,
+          refreshToken: typeof payload.refresh_token === "string" && payload.refresh_token.length > 0
+            ? payload.refresh_token : current.oauth?.refreshToken,
+          accessExpiresAt: this.now() + expiresIn * 1000,
+        },
+      };
+      this.saveServers(key, latestLoaded.row, latestLoaded.servers.map(item => item.serverId === serverId ? updated : item));
+    } catch { /* transient failure keeps existing state */ }
+  }
+
+  private markReauthorize(key: string, serverId: string): void {
+    const loaded = this.loadServers(key);
+    const current = loaded.servers.find(item => item.serverId === serverId);
+    if (!current) return;
+    const updated: StoredMcpServer = {
+      ...current,
+      revision: current.revision + 1,
+      state: "reauthorize",
+      oauth: current.oauth ? { ...current.oauth, accessToken: undefined, refreshToken: undefined, accessExpiresAt: undefined } : undefined,
+    };
+    this.saveServers(key, loaded.row, loaded.servers.map(item => item.serverId === serverId ? updated : item));
+  }
+
+  private makeServerFetch(extraHeaders: Readonly<Record<string, string>>) {
+    return async (input: string | URL, init?: RequestInit): Promise<Response> => {
+      const target = typeof input === "string" ? input : input.href;
+      await this.assertSafeMcpUrl(target, init?.signal ?? undefined);
+      const headers = new Headers(init?.headers);
+      for (const [k, v] of Object.entries(extraHeaders)) headers.set(k, v);
+      return this.#fetch(input, { ...init, headers, redirect: "error" });
+    };
+  }
+
+  private async safeFetch(url: string, init: RequestInit): Promise<Response> {
+    await this.assertSafeMcpUrl(url, init.signal ?? undefined);
+    return this.#fetch(url, { ...init, redirect: "error" });
+  }
+
+  private async assertSafeMcpUrl(rawUrl: string, signal?: AbortSignal): Promise<URL> {
+    let parsed: URL;
+    try {
+      parsed = new URL(rawUrl);
+    } catch {
+      throw new BotError("protocol/args-invalid", "Invalid MCP URL");
+    }
+    if (parsed.username !== "" || parsed.password !== "" || parsed.hash !== "") {
+      throw new BotError("capability/forbidden", "MCP URL must not contain credentials or fragments");
+    }
+    if (!this.options.allowPrivateHosts) {
+      if (parsed.protocol !== "https:") {
+        throw new BotError("capability/forbidden", "MCP endpoints must use HTTPS");
+      }
+      const port = parsed.port ? Number(parsed.port) : 443;
+      const check = await resolveAndValidateEgressTarget(parsed.hostname, port, {
+        resolve: this.options.resolve,
+      });
+      signal?.throwIfAborted();
+      if (!check.pinned) {
+        throw new BotError("capability/forbidden", "MCP destination is blocked by public egress policy");
+      }
+    } else if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+      throw new BotError("capability/forbidden", "Unsupported MCP protocol");
+    }
+    return parsed;
+  }
+
+  private isServerEnabledForTurn(server: StoredMcpServer, session: BotAuthenticatedSession): boolean {
+    if (server.state !== "ready") return false;
+    if (server.accountEpoch !== session.authEpoch.account || server.nodeEpoch !== session.authEpoch.node) return false;
+    return !server.disabledBots.some(entry => entry.botId === session.botId && entry.epoch === session.authEpoch.botGrant);
+  }
+
+  private toView(server: StoredMcpServer, session: BotAuthenticatedSession): BotMcpServer {
+    const staleEpoch = server.accountEpoch !== session.authEpoch.account || server.nodeEpoch !== session.authEpoch.node;
+    const state: BotMcpConnectionState = staleEpoch && server.authMode === "oauth" ? "reauthorize" : server.state;
+    const enabledForBot = !staleEpoch && !server.disabledBots.some(entry => entry.botId === session.botId && entry.epoch === session.authEpoch.botGrant);
+    return {
+      serverId: server.serverId,
+      name: server.name,
+      url: server.url,
+      authMode: server.authMode,
+      revision: server.revision,
+      state,
+      enabledForBot,
+      toolCount: server.toolCount,
+      ...(server.toolNames?.length ? { toolNames: server.toolNames } : {}),
+      ...(server.lastError ? { lastError: server.lastError } : {}),
+      ...(server.authMode === "oauth" ? { hasOAuthClientConfig: Boolean(server.oauth?.clientId) } : {}),
+      ...(server.authMode === "headers" && server.headers?.length ? { headerNames: server.headers.map(h => h.name) } : {}),
+    };
+  }
+
+  private callbackUrl(): string {
+    if (!this.#publicOrigin) throw new BotError("mcp/oauth-unsupported");
+    return `${this.#publicOrigin}${BOT_MCP_OAUTH_CALLBACK_PATH}`;
+  }
+
+  private endAttempt(attempt: McpOAuthAttempt, status: BotMcpAttemptState): void {
+    attempt.status = status;
+    attempt.verifier = null;
+    attempt.controller.abort();
+  }
+
+  private checkAttempt(attempt: McpOAuthAttempt): void {
+    attempt.controller.signal.throwIfAborted();
+    this.assertAccess(attempt.session);
+    if (attempt.expiresAt <= this.now()) throw new BotError("auth/expired");
+  }
+
+  private accountKey(session: BotAuthenticatedSession): string {
+    return JSON.stringify([this.platformId, this.platformOrigin, session.nodeId, session.accountId]);
+  }
+
+  private owner(session: BotAuthenticatedSession): string {
+    const { authEpoch } = session;
+    return JSON.stringify([
+      session.nodeId, session.accountId, session.botId, session.loginSessionId,
+      session.registrationId, session.deviceId, session.deviceKeyFingerprint,
+      authEpoch.account, authEpoch.node, authEpoch.registration, authEpoch.botGrant,
+    ]);
+  }
+
+  private aad(key: string, revision: number): Buffer {
+    return Buffer.from(JSON.stringify(["cetus/mcp-connections/v1", key, revision]));
+  }
+
+  private loadServers(key: string): { row: McpAccountRow; servers: StoredMcpServer[] } {
+    const row = this.store.get(key);
+    if (row.sealed === null) return { row, servers: [] };
+    try {
+      const bytes = Buffer.from(row.sealed, "base64url");
+      const decipher = createDecipheriv("aes-256-gcm", this.#key, bytes.subarray(0, 12));
+      decipher.setAAD(this.aad(key, row.revision));
+      decipher.setAuthTag(bytes.subarray(12, 28));
+      const parsed = JSON.parse(Buffer.concat([decipher.update(bytes.subarray(28)), decipher.final()]).toString("utf8"));
+      return { row, servers: Array.isArray(parsed) ? (parsed as StoredMcpServer[]) : [] };
+    } catch {
+      throw new BotError("authority/unavailable", "MCP connection credentials are unavailable");
+    }
+  }
+
+  private saveServers(key: string, row: McpAccountRow, servers: readonly StoredMcpServer[]): void {
+    const nextRevision = row.revision + 1;
+    const iv = randomBytes(12);
+    const cipher = createCipheriv("aes-256-gcm", this.#key, iv);
+    cipher.setAAD(this.aad(key, nextRevision));
+    const encrypted = Buffer.concat([cipher.update(JSON.stringify(servers), "utf8"), cipher.final()]);
+    this.store.write(key, row, {
+      revision: nextRevision,
+      sealed: Buffer.concat([iv, cipher.getAuthTag(), encrypted]).toString("base64url"),
+    });
+  }
+}
+
+async function withTimeout<T>(timeoutMs: number, signal: AbortSignal, fn: () => Promise<T>): Promise<T> {
+  if (signal.aborted) throw new BotError("turn/cancelled");
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let timedOut = false;
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      timedOut = true;
+      reject(new BotError("search/timeout", `MCP tool timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+  });
+  const onAbort = () => {};
+  signal.addEventListener("abort", onAbort, { once: true });
+  try {
+    return await Promise.race([fn(), timeoutPromise]);
+  } catch (error) {
+    if (timedOut) throw new BotError("search/timeout", `MCP tool timed out after ${timeoutMs}ms`);
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener("abort", onAbort);
+  }
+}

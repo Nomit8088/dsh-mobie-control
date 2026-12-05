@@ -1125,13 +1125,6 @@ export class PlatformBots {
     ) !== undefined;
   }
 
-  accountHasConnectorPermission(accountId: string): boolean {
-    const row = this.accountPolicyRow(accountId);
-    if (!row || row.status !== 'enabled') return false;
-    const parsed = this.parseAccountPolicyRow(row);
-    return parsed.permissions.connectors === true;
-  }
-
   // ---------------------------------------------------------------------------
   // Cross-entity revocation linkage (account, phone registration, single login)
   // ---------------------------------------------------------------------------
@@ -2248,16 +2241,6 @@ export class PlatformBots {
 
   botPushSubjectEligibility(input: BotConnectInput, now: number): BotPushSubjectEligibility {
     return this.evaluateBotAccess(input, now, false).eligibility;
-  }
-
-  authorizeConnectionSearch(lease: BotLease, now: number): void {
-    const { eligibility, accountPolicy } = this.evaluateBotAccess(lease, now, false);
-    requirePlatform(
-      botAuthEpochsEqual(eligibility.authEpoch, lease.authEpoch) &&
-      accountPolicy.status === 'enabled' &&
-      accountPolicy.permissions.connectors === true,
-      'permission/denied',
-    );
   }
 
   botWebhookAccountEligibility(nodeId: string, botId: string, accountId: string, now: number): BotWebhookAccountEligibility | null {

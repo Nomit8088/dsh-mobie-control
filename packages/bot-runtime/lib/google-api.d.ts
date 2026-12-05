@@ -45,5 +45,50 @@ export declare class GoogleApi {
     }>;
     search(accessToken: string, service: BotGoogleService, query: string, signal?: AbortSignal): Promise<GoogleSearchResult[]>;
     read(accessToken: string, service: BotGoogleService, id: string, signal?: AbortSignal): Promise<GoogleItem | null>;
+    sendMail(accessToken: string, input: {
+        readonly to: string;
+        readonly subject: string;
+        readonly body: string;
+        readonly cc?: string;
+        readonly bcc?: string;
+        readonly threadId?: string;
+        readonly inReplyTo?: string;
+    }, signal?: AbortSignal): Promise<GoogleSearchResult>;
+    createDraft(accessToken: string, input: {
+        readonly to: string;
+        readonly subject: string;
+        readonly body: string;
+        readonly cc?: string;
+        readonly bcc?: string;
+        readonly threadId?: string;
+    }, signal?: AbortSignal): Promise<GoogleSearchResult>;
+    createCalendarEvent(accessToken: string, input: {
+        readonly summary: string;
+        readonly start: string;
+        readonly end: string;
+        readonly description?: string;
+        readonly location?: string;
+        readonly attendees?: readonly string[];
+    }, signal?: AbortSignal): Promise<GoogleSearchResult>;
+    updateCalendarEvent(accessToken: string, input: {
+        readonly id: string;
+        readonly summary?: string;
+        readonly start?: string;
+        readonly end?: string;
+        readonly description?: string;
+        readonly location?: string;
+    }, signal?: AbortSignal): Promise<GoogleSearchResult>;
+    deleteCalendarEvent(accessToken: string, id: string, signal?: AbortSignal): Promise<GoogleItem>;
+    createDriveFile(accessToken: string, input: {
+        readonly name: string;
+        readonly content: string;
+        readonly mimeType?: string;
+        readonly parentId?: string;
+    }, signal?: AbortSignal): Promise<GoogleSearchResult>;
+    updateDriveFile(accessToken: string, input: {
+        readonly id: string;
+        readonly content: string;
+        readonly mimeType?: string;
+    }, signal?: AbortSignal): Promise<GoogleSearchResult>;
 }
 export {};

@@ -1,0 +1,73 @@
+import { type BotCliConnectionRequest, type BotCliConnectionResponse, type BotCliConnector, type BotCliConnectorsContext } from "@dsh-mobile/protocol";
+import type { BotAuthenticatedSession } from "./admission.ts";
+import type { BotSandboxFs } from "./capabilities/sandbox-fs.ts";
+import { type CliChild, type CliSpawnSpec } from "./cli-process.ts";
+import { BotCliStore } from "./cli-store.ts";
+export interface BotCliFeishuOptions {
+    readonly bin: string;
+    readonly appId: string;
+    readonly appSecret: string;
+    readonly scopes?: string;
+}
+export interface BotCliOptions {
+    readonly github?: {
+        readonly bin: string;
+    };
+    readonly feishu?: BotCliFeishuOptions;
+    readonly wecom?: {
+        readonly bin: string;
+    };
+    readonly spawn?: (spec: CliSpawnSpec) => CliChild;
+}
+export interface CliExecResult {
+    readonly exitCode: number;
+    readonly stdout: string;
+    readonly stderr: string;
+    readonly truncated: boolean;
+    readonly urls: readonly string[];
+}
+export declare function validateCliArgs(connector: BotCliConnector, args: readonly string[]): void;
+export declare class BotCliConnections {
+    #private;
+    private readonly options;
+    private readonly store;
+    private readonly sandbox;
+    private readonly platformId;
+    private readonly platformOrigin;
+    private readonly assertAccess;
+    private readonly now;
+    constructor(options: BotCliOptions, store: BotCliStore, sandbox: BotSandboxFs, platformId: string, platformOrigin: string, assertAccess: (session: BotAuthenticatedSession) => void, now: () => number);
+    close(): void;
+    advertised(): BotCliConnectorsContext | undefined;
+    isConfigured(connector: BotCliConnector): boolean;
+    isEnabledForBot(session: BotAuthenticatedSession, connector: BotCliConnector): boolean;
+    request(session: BotAuthenticatedSession, request: BotCliConnectionRequest): Promise<BotCliConnectionResponse>;
+    execute(session: BotAuthenticatedSession, connector: BotCliConnector, args: readonly string[], signal: AbortSignal): Promise<CliExecResult>;
+    private isDisabledForBot;
+    private view;
+    private start;
+    private startGitHub;
+    private loginWithToken;
+    private startFeishu;
+    private startWecom;
+    private settle;
+    private toggle;
+    private disconnect;
+    private persistAfterAttempt;
+    private persistConnected;
+    private githubLabel;
+    private feishuLabel;
+    private track;
+    private finish;
+    private authDir;
+    private background;
+    private run;
+    private qr;
+    private readQr;
+    private bin;
+    private env;
+    private redact;
+    private limit;
+    private accountKey;
+    private owner;
+}

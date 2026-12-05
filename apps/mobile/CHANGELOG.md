@@ -4,8 +4,11 @@
 
 ## Unreleased
 
+- 重构 Bot 应用连接器为统一节点侧即连即用体验，彻底移除对 Gateway 连接器接口的依赖：
+  - 新增统一 CLI 连接页（`bot/v1/cli-connectors`）：GitHub 改用节点 `gh` CLI，支持 8 位设备码 OAuth（一键复制并跳转 `github.com/login/device`）与 Personal Access Token 登录；飞书与企业微信同步并入账号级共享登录，开放读写能力且不触发写审批，登录后自动启用并支持单 Bot 开关。
+  - 升级 Google 连接页为 Gmail / Calendar / Drive 全量读写授权，默认勾选三项服务一键连接，连接后自动启用并支持实时按服务切换。
+  - 开放「自定义 MCP」管理页（`bot/v1/mcp-connections`）：支持添加任意远程 HTTPS MCP 服务（OAuth 2.1 自动发现登录、Bearer Token、自定义请求头、无需鉴权）、测试连接并展示已发现工具列表、逐 Bot 开关与删除；同步扩展回复「参考来源」对飞书、企业微信与自定义 MCP 的展示。[连接应用](../../docs/app/usage.md#连接应用)
 - 修复「本地诊断包」保存失败：连接路径 `tailnet` 现纳入原生导出 schema 校验，不再报「保存未完成，请重试」。同时为后台长连接授权补充本机日志（logcat 标签 `CetusBg` / `CetusInbox`），便于定位「等待有效授权」的具体失败环节。[App 开发](../../docs/app/development.md)
-- 已配置飞书或企业微信 CLI 的 Bot 节点可在「Bot 设置与详情」扫码或打开授权页，并为当前 Bot 保存只读范围。飞书可读日历和云文档，企业微信可搜索文档。授权材料只在设置页显示。[飞书与企业微信](../../docs/app/usage.md#飞书与企业微信)
 
 ## 0.7.4 · 2026-12-04 · versionCode 30
 

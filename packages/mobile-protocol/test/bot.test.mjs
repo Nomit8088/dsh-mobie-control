@@ -16,8 +16,10 @@ import {
   parseBotContextV1,
   parseBotGoogleConnectionRequest,
   parseBotGoogleConnectionResponse,
-  parseBotOfficeCliConnectionRequest,
-  parseBotOfficeCliConnectionResponse,
+  parseBotCliConnectionRequest,
+  parseBotCliConnectionResponse,
+  parseBotMcpConnectionRequest,
+  parseBotMcpConnectionResponse,
   BOT_DEFAULT_LIMITS,
   BOT_NODE_PROOF_PURPOSES,
   BOT_PROTOCOL_PATH,
@@ -1397,19 +1399,61 @@ test("Google authorization validates scopes, exact response records and browser 
   assert.equal(parseBotGoogleConnectionResponse({ ...connected, connection: { ...connected.connection, refreshToken: "secret" } }), null);
 });
 
-test("office CLI authorization keeps QR bytes and Feishu URLs on the connection response only", () => {
-  const feishu = { action: "start", connector: "feishu", services: ["calendar", "docs"] };
-  assert.deepEqual(parseBotRpcArgs("bot/office-cli/connection", feishu), feishu);
-  assert.equal(parseBotOfficeCliConnectionRequest({ action: "start", connector: "feishu", services: ["doc"] }), null);
-  assert.equal(parseBotOfficeCliConnectionRequest({ action: "start", connector: "wecom", services: ["calendar"] }), null);
+test("CLI connector authorization validates GitHub device codes, Feishu URLs and WeCom QR payloads", () => {
+  const githubStart = { action: "start", connector: "github" };
+  assert.deepEqual(parseBotRpcArgs("bot/cli/connection", githubStart), githubStart);
+  assert.deepEqual(parseBotCliConnectionRequest({ action: "list" }), { action: "list" });
+  assert.deepEqual(parseBotCliConnectionRequest({ action: "token", connector: "github", token: "ghp_1234567890abcdef" }),
+    { action: "token", connector: "github", token: "ghp_1234567890abcdef" });
+  assert.equal(parseBotCliConnectionRequest({ action: "token", connector: "feishu", token: "ghp_1234567890abcdef" }), null);
+  assert.deepEqual(parseBotCliConnectionRequest({ action: "toggle", connector: "github", revision: 1, enabled: false }),
+    { action: "toggle", connector: "github", revision: 1, enabled: false });
+  const attemptId = "A".repeat(22);
+  const githubReply = {
+    action: "start", connector: "github", attemptId, expiresAt: 2_000,
+    challenge: { kind: "device_code", userCode: "ABCD-1234", verificationUrl: "https://github.com/login/device" },
+  };
+  assert.deepEqual(parseBotCliConnectionResponse(githubReply), githubReply);
+  assert.equal(parseBotCliConnectionResponse({
+    ...githubReply, challenge: { kind: "device_code", userCode: "ABCD-1234", verificationUrl: "https://evil.example/device" },
+  }), null);
   const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
-  const reply = { action: "start", connector: "feishu", attemptId: "A".repeat(22), expiresAt: 2_000,
-    challenge: { kind: "url", url: "https://accounts.feishu.cn/oauth/v2/authorize?user_code=ABCD", qrPngBase64: png } };
-  assert.deepEqual(parseBotOfficeCliConnectionResponse(reply), reply);
-  assert.equal(parseBotOfficeCliConnectionResponse({ ...reply, challenge: { ...reply.challenge, url: "https://evil.example/login" } }), null);
-  assert.equal(parseBotOfficeCliConnectionResponse({ ...reply, challenge: { kind: "qr", qrPngBase64: png }, connector: "feishu" }), null);
-  const wecom = { action: "start", connector: "wecom", attemptId: reply.attemptId, expiresAt: 2_000,
-    challenge: { kind: "qr", qrPngBase64: png } };
-  assert.deepEqual(parseBotOfficeCliConnectionResponse(wecom), wecom);
-  assert.equal(parseBotOfficeCliConnectionResponse({ ...wecom, deviceCode: "secret" }), null);
+  const feishuReply = {
+    action: "start", connector: "feishu", attemptId, expiresAt: 2_000,
+    challenge: { kind: "url", url: "https://accounts.feishu.cn/oauth/v2/authorize?user_code=ABCD", qrPngBase64: png },
+  };
+  assert.deepEqual(parseBotCliConnectionResponse(feishuReply), feishuReply);
+  assert.equal(parseBotCliConnectionResponse({ ...feishuReply, challenge: { ...feishuReply.challenge, url: "https://evil.example/login" } }), null);
+  assert.equal(parseBotCliConnectionResponse({ ...feishuReply, challenge: { kind: "qr", qrPngBase64: png }, connector: "feishu" }), null);
+  const wecomReply = {
+    action: "start", connector: "wecom", attemptId, expiresAt: 2_000,
+    challenge: { kind: "qr", qrPngBase64: png },
+  };
+  assert.deepEqual(parseBotCliConnectionResponse(wecomReply), wecomReply);
+  assert.equal(parseBotCliConnectionResponse({ ...wecomReply, deviceCode: "secret" }), null);
+});
+
+test("custom remote MCP connector contracts validate HTTPS URLs, auth modes, and responses", () => {
+  const createOAuth = { action: "create", name: "Notion", url: "https://mcp.notion.com/mcp", authMode: "oauth" };
+  assert.deepEqual(parseBotRpcArgs("bot/mcp/connection", createOAuth), createOAuth);
+  assert.equal(parseBotMcpConnectionRequest({ ...createOAuth, url: "http://mcp.notion.com/mcp" }), null);
+  assert.equal(parseBotMcpConnectionRequest({ ...createOAuth, url: "https://localhost/mcp" }), null);
+  assert.equal(parseBotMcpConnectionRequest({ action: "create", name: "API", url: "https://mcp.example.com/mcp", authMode: "bearer" }), null);
+  const createBearer = {
+    action: "create", name: "GitHub MCP", url: "https://api.githubcopilot.com/mcp/", authMode: "bearer", bearerToken: "ghp_secret_token",
+  };
+  assert.deepEqual(parseBotMcpConnectionRequest(createBearer), createBearer);
+  const createHeaders = {
+    action: "create", name: "Custom", url: "https://mcp.example.com/v1", authMode: "headers",
+    headers: [{ name: "X-API-Key", value: "key-123" }],
+  };
+  assert.deepEqual(parseBotMcpConnectionRequest(createHeaders), createHeaders);
+  assert.equal(parseBotMcpConnectionRequest({ ...createHeaders, headers: [{ name: "Host", value: "evil" }] }), null);
+  const serverId = `mcp_${"A".repeat(22)}`;
+  const server = {
+    serverId, name: "Notion", url: "https://mcp.notion.com/mcp", authMode: "oauth",
+    revision: 1, state: "needs_auth", enabledForBot: true, toolCount: null,
+  };
+  assert.deepEqual(parseBotMcpConnectionResponse({ action: "create", server }), { action: "create", server });
+  assert.equal(parseBotMcpConnectionResponse({ action: "create", server: { ...server, bearerToken: "leaked" } }), null);
 });

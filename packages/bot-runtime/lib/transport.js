@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { createServer as createHttpServer } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
 import { WebSocket, WebSocketServer } from "ws";
-import { BOT_CAP_PERSONAL_SETTINGS, BOT_CAP_REASONING, BOT_CAP_SCHEDULES, BOT_DEFAULT_LIMITS, BOT_GOOGLE_CALLBACK_PATH, BOT_GOOGLE_SERVICES, BOT_PROTOCOL_PATH, BOT_PROTOCOL_VERSION, BotError, botMainThreadId, botValueCanonicalJson, encodeBotFrame, parseBotClientFrame, toBotWireError, } from "@dsh-mobile/protocol";
+import { BOT_CAP_PERSONAL_SETTINGS, BOT_CAP_REASONING, BOT_CAP_SCHEDULES, BOT_CLI_CONNECTORS, BOT_DEFAULT_LIMITS, BOT_GOOGLE_CALLBACK_PATH, BOT_GOOGLE_SERVICES, BOT_MCP_CLIENT_METADATA_PATH, BOT_MCP_OAUTH_CALLBACK_PATH, BOT_PROTOCOL_PATH, BOT_PROTOCOL_VERSION, BotError, botMainThreadId, botValueCanonicalJson, encodeBotFrame, parseBotClientFrame, toBotWireError, } from "@dsh-mobile/protocol";
 import { nodeSha256Hex, } from "./admission.js";
 import { TURN_NOT_DISPATCHED_ERROR_CODE } from "./ledger.js";
 function rawDataToUtf8(data, maxBytes) {
@@ -197,6 +197,22 @@ export class BotWssServer {
             void this.handleGoogleCallback(query, res);
             return;
         }
+        if (req.method === "GET" && pathname === BOT_MCP_OAUTH_CALLBACK_PATH && this.#options.mcp) {
+            const query = req.url?.slice(BOT_MCP_OAUTH_CALLBACK_PATH.length + 1) ?? "";
+            void this.handleMcpCallback(query, res);
+            return;
+        }
+        if (req.method === "GET" && pathname === BOT_MCP_CLIENT_METADATA_PATH && this.#options.mcp) {
+            const doc = this.#options.mcp.clientMetadataDocument();
+            if (doc) {
+                res.writeHead(200, {
+                    "Content-Type": "application/json; charset=utf-8",
+                    "Cache-Control": "public, max-age=3600",
+                });
+                res.end(JSON.stringify(doc));
+                return;
+            }
+        }
         if (req.method === "GET" && pathname === "/healthz") {
             const body = JSON.stringify({
                 ok: true,
@@ -219,7 +235,18 @@ export class BotWssServer {
             "Referrer-Policy": "no-referrer",
             "X-Content-Type-Options": "nosniff",
         });
-        res.end(connected ? "Google 已连接。请返回 Cetus，为 Bot 保存访问权限。" : "Google 授权未完成。请返回 Cetus 检查状态或重试。");
+        res.end(connected ? "Google 已连接，所有 Bot 均可直接使用。请返回 Cetus。" : "Google 授权未完成。请返回 Cetus 检查状态或重试。");
+    }
+    async handleMcpCallback(query, res) {
+        const connected = query.length <= 8192 && await this.#options.mcp.oauthCallback(new URLSearchParams(query)).catch(() => false);
+        res.writeHead(connected ? 200 : 400, {
+            "Content-Type": "text/plain; charset=utf-8",
+            "Cache-Control": "no-store",
+            "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'",
+            "Referrer-Policy": "no-referrer",
+            "X-Content-Type-Options": "nosniff",
+        });
+        res.end(connected ? "MCP 授权已完成，所有 Bot 均可直接使用。请返回 Cetus。" : "MCP 授权未完成。请返回 Cetus 检查状态或重试。");
     }
     handleUpgrade(req, socket, head) {
         const rawUrl = req.url ?? "";
@@ -280,7 +307,7 @@ export class BotWssServer {
         const conn = {
             id: `conn_${randomBytes(8).toString("hex")}`,
             ws,
-            handshake: this.#admission.createHandshakeSession(Boolean(this.#options.google), this.#options.officeCli?.advertised()),
+            handshake: this.#admission.createHandshakeSession(Boolean(this.#options.google), this.#options.cli?.advertised(), this.#options.mcp?.advertised()),
             connectedAt: now,
             lastActivityAt: now,
             authenticated: false,
@@ -579,11 +606,17 @@ export class BotWssServer {
                     }
                     value = this.#options.google.request(session, frame.args);
                     break;
-                case "bot/office-cli/connection":
-                    if (!this.#options.officeCli || !session.context.officeCli || !session.scope.permissions.connectors || !livePerms?.connectors) {
+                case "bot/cli/connection":
+                    if (!this.#options.cli || !session.context.cliConnectors || !session.scope.permissions.connectors || !livePerms?.connectors) {
                         throw new BotError("capability/unavailable");
                     }
-                    value = await this.#options.officeCli.request(session, frame.args);
+                    value = await this.#options.cli.request(session, frame.args);
+                    break;
+                case "bot/mcp/connection":
+                    if (!this.#options.mcp || !session.context.mcpConnections || !session.scope.permissions.connectors || !livePerms?.connectors) {
+                        throw new BotError("capability/unavailable");
+                    }
+                    value = await this.#options.mcp.request(session, frame.args);
                     break;
                 case "bot/turn/send":
                     value = await this.rpcTurnSend(conn, session, frame.args);
@@ -786,13 +819,14 @@ export class BotWssServer {
             }
         };
         assertAccess();
-        const searchGitHubConnections = this.#options.searchGitHubConnections;
         const google = this.#options.google;
-        const officeCli = this.#options.officeCli;
-        const officeGrants = officeCli && session.context.officeCli && session.scope.permissions.connectors
-            ? ["feishu", "wecom"].flatMap(connector => officeCli.granted(session, connector).map(service => ({ connector, service })))
+        const cli = this.#options.cli;
+        const mcp = this.#options.mcp;
+        const showHints = session.context.turnSources === true;
+        const cliConnectors = cli && session.scope.permissions.connectors
+            ? BOT_CLI_CONNECTORS.filter(connector => cli.isConfigured(connector) && (showHints || cli.isEnabledForBot(session, connector)))
             : [];
-        const showGoogleHints = session.context.googleConnection === true && session.context.turnSources === true;
+        const showGoogleHints = session.context.googleConnection === true && showHints;
         const googleServices = session.scope.permissions.connectors
             ? (showGoogleHints ? BOT_GOOGLE_SERVICES : google?.availableServices(session))
             : undefined;
@@ -823,30 +857,27 @@ export class BotWssServer {
                         return result;
                     },
                 } } : {}),
-            ...(officeCli && officeGrants.length ? {
-                officeCli: {
-                    grants: officeGrants,
-                    isAvailable: (connector, service) => {
+            ...(cli && cliConnectors.length ? {
+                cli: {
+                    connectors: cliConnectors,
+                    isAvailable: (connector) => {
                         assertAccess("connectors");
-                        return officeCli.granted(session, connector).includes(service);
+                        return cli.isEnabledForBot(session, connector);
                     },
-                    execute: async (request, signal) => {
+                    execute: async (connector, cliArgs, signal) => {
                         assertAccess("connectors");
                         signal.throwIfAborted();
-                        const result = await officeCli.execute(session, request, signal);
+                        const result = await cli.execute(session, connector, cliArgs, signal);
                         signal.throwIfAborted();
                         assertAccess("connectors");
                         return result;
                     },
                 },
             } : {}),
-            ...(searchGitHubConnections && session.scope.permissions.connectors ? {
-                searchGitHubConnections: async (query, signal) => {
+            ...(mcp && session.scope.permissions.connectors ? {
+                loadUserMcpTools: async (signal) => {
                     assertAccess("connectors");
-                    const result = await searchGitHubConnections({ lease: session.getSignedLease(), query }, signal);
-                    signal.throwIfAborted();
-                    assertAccess("connectors");
-                    return result;
+                    return mcp.loadToolsForTurn(session, this.#ledger, signal);
                 },
             } : {}),
         });

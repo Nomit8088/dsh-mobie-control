@@ -35,6 +35,9 @@ export function isBotGoogleService(value: unknown): value is BotGoogleService {
   return BOT_GOOGLE_SERVICES.some(service => service === value);
 }
 
+export const isConnectionSearchQuery = (value: unknown): value is string =>
+  typeof value === "string" && value.trim().length > 0 && value.length <= 200 && !/[\p{Cc}\p{Cf}\p{Cs}]/u.test(value);
+
 const services = (value: unknown): value is readonly BotGoogleService[] =>
   Array.isArray(value) && value.length <= BOT_GOOGLE_SERVICES.length && value.every(isBotGoogleService) && new Set(value).size === value.length;
 const revision = (value: unknown): value is number => typeof value === "number" && platformInteger(value) && value > 0;

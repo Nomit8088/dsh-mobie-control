@@ -12,9 +12,13 @@ import { OVERLAY_SCHEMA } from "./platform-overlay.js";
 import { PUSH_SCHEMA, WEBHOOK_SCHEMA } from "./platform-push-schema.js";
 import { NAS_SCHEMA } from "./platform-nas.js";
 import { BOT_MANAGEMENT_TABLES, BOT_SCHEMA, BOT_TABLES, BOT_V16_MIGRATION, CHALLENGE_REGISTRATION_COLUMN_MIGRATION, PERSONAL_BOT_SCHEMA, PERSONAL_BOT_TABLES, } from "./platform-bot-schema.js";
-import { CONNECTION_SCHEMA, CONNECTION_TABLES } from "./platform-connection-schema.js";
 import { TRUST_SCHEMA, TRUST_TABLES } from "./trust-authority.js";
-const VERSION = 16;
+const VERSION = 17;
+const LEGACY_CONNECTION_DROP = `
+  DROP TABLE IF EXISTS platform_connection_grants;
+  DROP TABLE IF EXISTS platform_connection_attempts;
+  DROP TABLE IF EXISTS platform_connections;
+`;
 const WITNESS_VERSION = 2;
 const APPLICATION_ID = 0x43455450; // CETP
 const WITNESS_ID = 0x43455457; // CETW
@@ -86,7 +90,6 @@ function checkSchema(db, id) {
                 && (version < 12 || hasTables(db, BOT_TABLES))
                 && (version < 13 || (hasTables(db, PERSONAL_BOT_TABLES)
                     && db.prepare('PRAGMA table_info(platform_challenges)').all().some(row => row.name === 'registration_id')))
-                && (version < 14 || hasTables(db, CONNECTION_TABLES))
                 && (version < 15 || hasTables(db, TRUST_TABLES))
                 && (version < 16 || hasTables(db, BOT_MANAGEMENT_TABLES)))
                 return 'ready';
@@ -196,7 +199,7 @@ export class PlatformStore {
                 requirePlatform(platformInteger(now), 'auth/time-untrusted');
                 db.exec(CORE_SCHEMA + AUTH_SCHEMA + CONTROL_SCHEMA + FIXED_DOMAIN_SCHEMA + PLATFORM_VERSION_SCHEMA
                     + CONTROL_DELIVERY_SCHEMA + RESOURCE_SCHEMA + HOST_ALIAS_SCHEMA + OVERLAY_SCHEMA + PHONE_ALIAS_SCHEMA
-                    + PUSH_SCHEMA + NAS_SCHEMA + WEBHOOK_SCHEMA + BOT_SCHEMA + PERSONAL_BOT_SCHEMA + CONNECTION_SCHEMA + TRUST_SCHEMA);
+                    + PUSH_SCHEMA + NAS_SCHEMA + WEBHOOK_SCHEMA + BOT_SCHEMA + PERSONAL_BOT_SCHEMA + TRUST_SCHEMA);
                 db.prepare('INSERT INTO platform_meta VALUES (1, ?, 1, ?, ?)').run(witness.issuer, now, this.origin);
                 db.exec(`PRAGMA user_version=${VERSION}; PRAGMA application_id=${APPLICATION_ID};`);
             }
@@ -227,14 +230,15 @@ export class PlatformStore {
                 db.exec(BOT_SCHEMA);
             if (version < 13)
                 db.exec(CHALLENGE_REGISTRATION_COLUMN_MIGRATION);
-            if (version < 14 && !hasTables(db, CONNECTION_TABLES))
-                db.exec(CONNECTION_SCHEMA);
             // v15: leaf-key trust. Objects signed under the old single-key keysets are not carried over.
             if (version < 15)
                 db.exec((hasTables(db, TRUST_TABLES) ? '' : TRUST_SCHEMA) + LEGACY_TRUST_DROP);
             // v16: Gateway account-level Bot policies, node model/capability catalog, UTC daily usage, and 100% user-created Bots.
             if (version < 16)
                 db.exec(BOT_V16_MIGRATION);
+            // v17: connectors belong exclusively to bot-runtime; drop legacy Gateway GitHub connection tables.
+            if (version < 17)
+                db.exec(LEGACY_CONNECTION_DROP);
             if (version < VERSION)
                 db.exec(`PRAGMA user_version=${VERSION};`);
             this.issuer = meta.issuer;

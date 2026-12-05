@@ -80,6 +80,22 @@ export function createBotTurnSourceCollector(attachmentNames = []) {
             addItems(kind, field(result, "items"));
         }
     }
+    function addCliResult(kind, result) {
+        const status = field(result, "status");
+        if (status === "unavailable") {
+            connectorHints.add(kind);
+            return;
+        }
+        if (status !== "ok")
+            return;
+        const urls = field(result, "urls");
+        if (!Array.isArray(urls))
+            return;
+        for (const rawUrl of urls.slice(0, MAX_TOOL_ITEMS)) {
+            if (typeof rawUrl === "string")
+                addSource(kind, rawUrl, rawUrl);
+        }
+    }
     for (let index = 0; index < Math.min(attachmentNames.length, BOT_TURN_SOURCE_LIMIT); index++) {
         addSource("attachment", attachmentNames[index]);
     }
@@ -109,8 +125,14 @@ export function createBotTurnSourceCollector(attachmentNames = []) {
                     }
                     break;
                 }
-                case "bot_github_connection_search":
-                    addConnectorResult("github", result);
+                case "bot_github_cli":
+                    addCliResult("github", result);
+                    break;
+                case "bot_feishu_cli":
+                    addCliResult("feishu", result);
+                    break;
+                case "bot_wecom_cli":
+                    addCliResult("wecom", result);
                     break;
                 case "bot_google_workspace":
                     addConnectorResult("google", result);

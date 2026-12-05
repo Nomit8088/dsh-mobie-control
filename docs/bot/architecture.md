@@ -573,40 +573,31 @@ M4 全部 6 项核心交付（Android 原生 `PublicWssTransport` 与 `bpe_`/`bp
 
 ## 11. 连接应用
 
-### 11.1 当期实现 · GitHub 账号连接
+### 11.1 节点侧 CLI 连接器（GitHub / 飞书 / 企业微信）
 
-用户从个人或托管 Bot 的设置直达 GitHub，连接账号后可为当前 Bot 选择仓库。「更多连接器」显示当前 Bot 的授权状态。Bots 首页和账号管理提供账号级「连接应用」入口。已批准的手机通过 Gateway 发起 GitHub App 用户授权，系统浏览器完成后，App 用原 `attemptId` 核对结果。每个 Cetus 账号连接一个 GitHub 用户，连接建立时尚未授予任何 Bot 仓库访问权。换号或登出结束旧页面及请求。[App 使用](../app/usage.md#连接应用) · [部署配置](../gateway/operations.md#github-连接器)
-
-| Gateway 记录 | 所有权与生命周期 |
-| --- | --- |
-| `ConnectionAttempt` | 绑定账号与代次、登录、设备、登记及连接预期修订，采用 10 分钟一次性 `state` 与 PKCE S256。Gateway 收到回调后核对原身份并认领尝试，再用授权码兑换令牌，写入前再次复核身份。 |
-| `Connection` | 记录 GitHub 用户 ID、显示名、修订和加密的短期访问令牌及刷新令牌。只允许用同一 GitHub 用户重新授权，保留原连接和逐 Bot 授权。更换 GitHub 用户须先断开。 |
-| `BotConnectionGrant` | 按 Cetus 账号、连接、`(nodeId, botId)` 和当前 `BotGrant` 代次保存仓库范围。仓库用安装 ID 与仓库 ID 识别。保存或撤销推进连接修订，断开清除凭据和所有关联授权。同一托管 Bot 的不同用户分别使用各自授权。 |
-
-### 11.2 当前回合的只读查询
+所有应用连接器均运行并保存在 Bot 节点本地，与 Gateway 完全解耦（Gateway 仅维护账号级 `accountPolicy.permissions.connectors` 总开关）。
 
 ```text
-Cetus App ── 账号会话 + 手机持钥证明 ──→ Gateway 连接服务 ──→ SQLite 连接、尝试和授权
-GitHub 浏览器回调 ── 一次性 state ────→ Gateway 连接服务 ──→ GitHub OAuth 和用户身份
-Bot Runtime ── 节点持钥证明 + BotLease ─→ Gateway 连接服务 ──→ GitHub 适配器 ──→ GitHub REST API
+Cetus App ── /bot/v1 (bot/cli/connection) ──→ Bot Runtime CLI 连接服务 ──→ gh / lark-cli / wecom-cli
+                                              ├── 账号级登录目录 <dataDir>/accounts/<accountId>/cli-auth/<connector>
+                                              └── 账本 cli_connections（账号连接 + 逐 Bot 停用列表）
 ```
 
-Gateway 连接服务负责账号隔离、授权生命周期和执行时的权限判断。GitHub 适配器封装 OAuth、令牌刷新、安装与仓库列举和只读查询。Gateway 的连接接口服务于 GitHub App。Google 的账号与权限由 Bot 节点管理。[连接服务](../../packages/gateway/src/platform-connections.ts) · [GitHub 适配器](../../packages/gateway/src/github-connector.ts)
+- **统一协议与即连即用**：App 与节点协商 `bot/v1/cli-connectors` 与握手上下文中的 `cliConnectors: { github?, feishu?, wecom? }`，通过 `bot/cli/connection` 执行 `list`/`view`/`start`/`token`/`status`/`cancel`/`toggle`/`disconnect`。登录凭据按账号保存在节点本地隔离目录（不进入附件、交付物或聊天记录），授权完成后自动对该账号在当前节点上的全部 Bot 生效，支持为单只 Bot 单独关闭（opt-out）。[共享契约](../../packages/mobile-protocol/src/bot-cli-connectors.ts) · [连接服务](../../packages/bot-runtime/src/cli-connections.ts)
+- **GitHub（`gh` CLI）**：支持 GitHub OAuth Device Flow（`gh auth login -h github.com -p https --web --insecure-storage`，向 App 返回 8 位设备码与 `https://github.com/login/device`）及可选 Personal Access Token（`--with-token` via stdin）。交互回合装配 `bot_github_cli`，支持常规读写业务子命令（`issue`、`pr`、`repo`、`api`、`run`、`workflow`、`release`、`search`、`gist` 等），不触发写审批。
+- **飞书与企业微信（`lark-cli` / `wecom-cli`）**：飞书支持设备码/授权链接与二维码登录，企业微信支持扫码登录。交互回合装配 `bot_feishu_cli` / `bot_wecom_cli`，开放常规读写业务子命令，不触发写审批。
+- **安全护栏**：所有 CLI 均经无 shell `execFile` 直接调用配置绝对路径二进制；参数校验层拦截 `auth`/`config`/`extension`/`alias`/`secret`/`ssh-key`/`gpg-key` 子命令及本地文件读取/外传参数（如 `--body-file`、`-F`、`--input`、`--output`、含路径片段的参数），输出统一做令牌脱敏与 256 KiB 截断。
 
-Runtime 在账号具有有效 `connectors` 权限且带节点签名调用链的交互回合装配 `bot_github_connection_search`。工具只接收关键词输入，扣账号搜索额度，凭当前签名 `BotLease` 和节点持钥证明请求 Gateway。定时回合不装配，工具也不发起授权。沿用普通 `/bot/v1` 会话帧。[平台接口](../shared/platform.md#应用连接与-github-回调) · [工具装配](../../packages/bot-runtime/src/engine/mastra-engine.ts)
+### 11.2 Google Workspace（读写 OAuth）
 
-Gateway 内的受限执行层在派发和释放结果前复核租约、连接修订及权限，按 GitHub 用户、安装仓库及该 Bot 授权三者交集查询。凭据留在执行层，模型只接收有界的标题、摘要和 GitHub 原文链接。每个仓库最多按字面关键词匹配最近更新的 150 条 Issues 和 Pull Requests 的标题或正文，总共最多返回 10 条。仓库外内容、评论及源代码不在查询范围内。GitHub 内容按外部数据处理。[GitHub 适配器](../../packages/gateway/src/github-connector.ts) · [连接存储及执行](../../packages/gateway/src/platform-connections.ts)
+Bot 节点使用自备的 Google Cloud Web OAuth 应用，为 Gmail（`gmail.modify`、`gmail.send`）、Calendar（`calendar.events`）和 Drive（`drive`）申请读写范围（并向后兼容旧只读令牌）。App 在已认证的 `/bot/v1` 连接上调用 `bot/google/connection`，浏览器回调 `GET /oauth/google/callback` 在同一节点校验一次性 `state` 与 PKCE S256。[共享契约](../../packages/mobile-protocol/src/bot-google.ts) · [节点配置](../../deploy/bot-runtime/README.md#节点侧应用连接器与自定义远程-mcp)
 
-### 11.3 Google Workspace
+Google 访问令牌、刷新令牌和逐 Bot 覆盖项以 AES-256-GCM 加密保存在节点 `ledger.sqlite`。账号完成 Google 登录即对该账号在当前节点上的所有 Bot 自动开放已批准服务，用户可在 App 中随时开关整项或单项服务。交互回合在具备 `connectors` 权限时装配 `bot_google_workspace`，支持 Gmail 检索/阅读/发送/草稿、Calendar 检索/阅读/创建/修改/删除及 Drive 检索/阅读/创建/更新，均直接执行且不触发写审批。[节点连接服务](../../packages/bot-runtime/src/google-connections.ts) · [Google API 适配器](../../packages/bot-runtime/src/google-api.ts)
 
-Bot 节点使用自备的 Google Cloud Web OAuth 应用，分别申请 Gmail、Calendar 和 Drive 的只读范围。App 在已完成持钥认证的 `/bot/v1` 连接上调用 `bot/google/connection`。`view` 读取节点账号与当前 Bot 授权。`start` 选择服务并返回短期授权地址，`status` 和 `cancel` 限原账号、登录、手机登记与 Bot 授权代次。浏览器回调 `GET /oauth/google/callback` 在同一 Bot 节点校验一次性 `state` 与 PKCE。完成 OAuth 仅连接账号，`grant` 另行写入当前 Bot 的服务清单，空清单撤权。`grant` 和 `disconnect` 使用连接修订拒绝过期提交。[共享契约](../../packages/mobile-protocol/src/bot-google.ts) · [节点配置](../../deploy/bot-runtime/README.md#google-连接器)
+### 11.3 自定义远程 MCP（OAuth 2.1 / Bearer / Headers）
 
-Google 访问令牌、刷新令牌和逐 Bot 授权加密保存在节点的 `ledger.sqlite`。每个 Cetus 账号在该节点使用一个 Google 账号。新增服务再次走 Google 同意页，可保留同一 Google 账号已获授的服务。节点在查询前后重验当前登录、Bot 权限、服务范围与连接修订。仅为具有 `search` 策略和有效个人授权的交互回合装配 `bot_google_workspace`，使用已有搜索额度。工具通过固定的 Google API 读取 Gmail 邮件、主日历事件，以及 Drive 文件名和支持的有限文本。[节点连接服务](../../packages/bot-runtime/src/google-connections.ts) · [Google API 适配器](../../packages/bot-runtime/src/google-api.ts)
+App 与节点协商 `bot/v1/mcp-connections` 与握手上下文中的 `mcpConnections: { enabled, oauthEnabled, maxServers }`，通过 `bot/mcp/connection` 管理当前账号在节点上的自定义远程 HTTPS MCP 服务（默认单账号最多 16 个）。[共享契约](../../packages/mobile-protocol/src/bot-mcp.ts) · [MCP 连接服务](../../packages/bot-runtime/src/mcp-connections.ts)
 
-### 11.4 后续连接器与交互
-
-聊天内可规划结构化连接请求卡片，由 App 验证来源并经用户显式操作打开浏览器或专用表单。授权由用户完成，按原请求核对状态。Discord 可按频道授权，Telegram Automata 可按会话评估。X 的账号连接或公开数据供应商仍待接入。Reddit 和 Hacker News 等公开来源可接公开接口。
-
-### 11.5 飞书与企业微信
-
-飞书用官方 `lark-cli` 的设备码登录，企业微信用 `wecom-cli` 扫码。两者都由已认证的 `/bot/v1` 调用 `bot/office-cli/connection`。`start` 把授权地址或二维码只返回给当前 App 会话；`status` 由 App 核对原尝试。登录目录按 `(botId, accountId)` 放在用户沙箱根下的 `cli-auth/`，不进入四个业务子目录。扫码成功只表示这只 Bot 的账号已连接，还要单独保存只读范围。当前只读命令是飞书日历议程、飞书云文档搜索，以及企业微信文档搜索。交互回合在策略允许时装配工具，定时回合不装配。模型拿不到令牌，也不能传入命令或环境变量。[节点配置](../../deploy/bot-runtime/README.md#飞书与企业微信)
+- **鉴权模式**：支持 `none`、`bearer`、`headers`（最多 8 个静态请求头，禁覆盖 `Host`/`Connection` 等传输头）与 **OAuth 2.1**（PKCE S256 + RFC 9728 受保护资源发现 + RFC 8414 授权服务器元数据发现 + RFC 7591 动态客户端注册 DCR + SEP-991 Client ID Metadata Document `GET /oauth/mcp/client-metadata.json` + 回调 `GET /oauth/mcp/callback` 与单飞令牌刷新）。
+- **工具挂载与安全边界**：配置、令牌与请求头以 AES-256-GCM 加密保存在 `ledger.sqlite`，账号下所有 Bot 共享并自动启用，支持单 Bot 开关。所有出站 HTTP/MCP 请求均强制公网 HTTPS 并经过反 SSRF/DNS 校验（拦截回环、私网、元数据地址及私网重绑定）。回合执行时通过 `@mastra/mcp` 动态连接已启用服务并挂载全部读写工具（`mcp_<slug>_<tool>`），不触发写审批；单台远程 MCP 故障隔离降级，不影响其他工具与主对话。
+- **回复来源投影**：GitHub、Google、飞书、企业微信与自定义 MCP 工具调用结果统一经 `turn-sources` 投影为有界来源记录与缺失连接器提示。[节点配置](../../deploy/bot-runtime/README.md#节点侧应用连接器与自定义远程-mcp)

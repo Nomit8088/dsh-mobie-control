@@ -1,6 +1,7 @@
 import { type BotAccountUsageItem, type BotHistoryItem, type BotGrantStatus, type BotLoginRevocation, type BotPendingConfirmation, type BotPersonalCommand, type BotPersonalNodeAck, type BotPersonalSettings, type BotReasoningEffort, type BotSigned, type BotTurnTerminalStatus, type BotTurnUsage, type TrustKeyset, type TrustState } from "@dsh-mobile/protocol";
 import { BotGoogleStore } from "./google-store.ts";
-import { BotOfficeCliStore } from "./office-cli-store.ts";
+import { BotCliStore } from "./cli-store.ts";
+import { BotMcpStore } from "./mcp-store.ts";
 export declare const TURN_NOT_DISPATCHED_ERROR_CODE = "turn/not-dispatched";
 export type BotTurnIntentStatus = "intent" | "dispatched" | BotTurnTerminalStatus;
 export type BotScheduleLedgerStatus = "pending" | "active" | "paused" | "revoked" | "deleted" | "completed";
@@ -137,7 +138,8 @@ export declare function utcDayKey(timestampMs?: number): string;
 export declare class BotLedger {
     #private;
     readonly google: BotGoogleStore;
-    readonly officeCli: BotOfficeCliStore;
+    readonly cli: BotCliStore;
+    readonly mcp: BotMcpStore;
     setOnUsageChanged(handler: (() => void) | undefined): void;
     private notifyUsageChanged;
     constructor(dbPath: string);

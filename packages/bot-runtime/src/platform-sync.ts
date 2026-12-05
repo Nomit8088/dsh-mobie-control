@@ -9,7 +9,6 @@ import {
   BOT_PERSONAL_SYNC_BATCH,
   BotError,
   PLATFORM_BOT_NODE_CHALLENGES_PATH,
-  PLATFORM_BOT_NODE_CONNECTIONS_PATH,
   PLATFORM_BOT_NODE_CONTROL_ACKS_PATH,
   PLATFORM_BOT_NODE_CONTROL_PATH,
   PLATFORM_BOT_NODE_PERSONAL_SYNC_PATH,
@@ -26,7 +25,6 @@ import {
   botNodeHttpProofSigningBytes,
   botPersonalCommandSigningBytes,
   checkPlatformWindow,
-  parseBotConnectionSearchResponse,
   parseBotNodeControlAckRequest,
   parseBotNodeControlPollResponse,
   parseBotNodeHttpChallenge,
@@ -40,8 +38,6 @@ import {
   platformCanonicalJson,
   verifyBotSigned,
   verifyPlatformTimeResponse,
-  type BotConnectionSearchRequest,
-  type BotConnectionSearchResponse,
   type BotDescriptor,
   type BotNodeCapabilitiesReport,
   type BotNodeControlAckRequest,
@@ -834,34 +830,6 @@ export class BotPlatformSync {
         if (command.payload.change.type === "delete") break;
       }
     }
-  }
-
-  async searchGitHubConnections(
-    request: BotConnectionSearchRequest,
-    signal: AbortSignal,
-  ): Promise<BotConnectionSearchResponse> {
-    try {
-      const response = await this.authenticatedNodeRequest({
-        path: PLATFORM_BOT_NODE_CONNECTIONS_PATH,
-        method: "POST",
-        purpose: "bot-node-control",
-        body: request,
-        signal,
-      });
-      const parsed = parseBotConnectionSearchResponse(response.body);
-      if (parsed) return parsed;
-    } catch (error) {
-      if (error instanceof PlatformSyncHttpError && (
-        [401, 403, 404, 405, 501].includes(error.status) ||
-        (error.status === 400 && error.code === "request/invalid") ||
-        (error.status === 409 && error.code === "revision/conflict") ||
-        (error.status === 503 && error.code === "authority/unavailable")
-      )) {
-        throw new BotError("capability/unavailable", "GitHub connection search is unavailable for this Bot");
-      }
-      // Error bodies from the authority are never shared with the model or tool logs.
-    }
-    throw new BotError("search/failed", "GitHub connection search failed");
   }
 
   async publishPushEvent(

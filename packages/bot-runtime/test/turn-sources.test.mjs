@@ -23,9 +23,10 @@ test("projects only labels and permitted locations from built-in tool results", 
   });
   collector.addToolResult("bot_read_public_url", read("Same article", "https://example.com/article?utm_campaign=tracking"));
   collector.addToolResult("bot_read_public_url", read("Another article", "http://example.com/page"));
-  collector.addToolResult("bot_github_connection_search", connector({
-    title: "GitHub issue", url: "https://github.com/org/repo/issues/42", excerpt: "private excerpt",
-  }));
+  collector.addToolResult("bot_github_cli", {
+    status: "ok", exitCode: 0, stdout: "", stderr: "", truncated: false,
+    urls: ["https://github.com/org/repo/issues/42"],
+  });
   collector.addToolResult("bot_google_workspace", connector(
     { id: "privateId", title: "Drive file", url: "https://drive.google.com/open?id=File_123", excerpt: "private content" },
     { title: "Gmail message", url: "https://mail.google.com/mail/u/0/#all/123abcd", excerpt: "private excerpt" },
@@ -38,7 +39,7 @@ test("projects only labels and permitted locations from built-in tool results", 
       source("attachment", "notes.pdf"),
       source("web", "Public source", "https://example.com/article"),
       source("web", "Another article", "http://example.com/page"),
-      source("github", "GitHub issue", "https://github.com/org/repo/issues/42"),
+      source("github", "https://github.com/org/repo/issues/42", "https://github.com/org/repo/issues/42"),
       source("google", "Drive file", "https://drive.google.com/open?id=File_123"),
       source("google", "Gmail message", "https://mail.google.com/mail/u/0/#all/123abcd"),
       source("google", "Calendar event", "https://www.google.com/calendar/event?eid=ABC%3D%3D"),
@@ -85,11 +86,10 @@ test("ignores foreign and malformed results and recognizes exact connector unava
   collector.addToolResult("bot_google_workspace", { ...unavailable, authorizationUrl: "https://accounts.google.com/" });
   collector.addToolResult("bot_google_workspace", { ...unavailable, truncated: true });
   collector.addToolResult("bot_google_workspace", { status: "unavailable", items: [article], truncated: false });
-  collector.addToolResult("bot_github_connection_search", { status: "unavailable" });
-  collector.addToolResult("bot_github_connection_search", { status: "failed", items: [], truncated: false });
+  collector.addToolResult("bot_github_cli", { status: "error", stdout: "", stderr: "fail", truncated: false });
   assert.deepEqual(collector.snapshot(), { sources: [], connectorHints: [] });
-  collector.addToolResult("bot_github_connection_search", unavailable);
-  collector.addToolResult("bot_github_connection_search", unavailable);
+  collector.addToolResult("bot_github_cli", { status: "unavailable", stdout: "", stderr: "", truncated: false });
+  collector.addToolResult("bot_github_cli", { status: "unavailable", stdout: "", stderr: "", truncated: false });
   collector.addToolResult("bot_google_workspace", unavailable);
   assert.deepEqual(collector.snapshot(), { sources: [], connectorHints: ["github", "google"] });
 });

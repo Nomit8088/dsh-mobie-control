@@ -1,7 +1,8 @@
 /** Bot WebSocket handshake, RPC frames, and event encoding. */
 import { type BotAttachmentRef, type BotAuthEpoch, type BotBinding, type BotConfirmDecision, type BotContextV1, type BotDeliverableSummary, type BotHandshakeChallenge, type BotHandshakeRejectCode, type BotPendingConfirmation, type BotReasoningEffort, type BotResult, type BotSha256Hex, type BotSigned, type BotTurnTerminalStatus, type BotTurnUsage, type BotVerify, type BotWireError } from "./bot-contracts.ts";
 import { type BotGoogleConnectionRequest } from "./bot-google.ts";
-import { type BotOfficeCliConnectionRequest } from "./bot-office-cli.ts";
+import { type BotCliConnectionRequest } from "./bot-cli-connectors.ts";
+import { type BotMcpConnectionRequest } from "./bot-mcp.ts";
 import { type BotConnectorHint, type BotTurnSource } from "./bot-turn-sources.ts";
 import { type PlatformTime } from "./platform-sign.ts";
 export interface BotOfferFrame {
@@ -159,7 +160,8 @@ export interface BotRpcArgsMap {
         readonly instructions: string;
     };
     "bot/google/connection": BotGoogleConnectionRequest;
-    "bot/office-cli/connection": BotOfficeCliConnectionRequest;
+    "bot/cli/connection": BotCliConnectionRequest;
+    "bot/mcp/connection": BotMcpConnectionRequest;
     "bot/schedule/list": BotScheduleListArgs;
     "bot/schedule/create": BotScheduleCreateArgs;
     "bot/schedule/update": BotScheduleUpdateArgs;

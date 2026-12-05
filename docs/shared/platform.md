@@ -146,20 +146,8 @@ App 与 Bridge 从同一 HTTPS origin 的 `GET /api/v1/trust/push` 协商 `push/
 - **有界退权与 Bot 推送**：撤销 `BotGrant`、停用账号或手机后，节点在有界轮询窗口内（`poll ≤ 30s`）持久化策略并立即推送 `bot/access/revoked`、中止在途流/浏览器上下文并拦停定时任务；Gateway 失联超过策略有效期自动 fail-closed。Bot 离线推送复用 `platform_push_channels` 与脱敏 Webhook，标识前缀固定为 `bpe_`/`bpd_`/`bps_`，App 点击后直接调用 `POST /api/v1/app/bot-push/resolve` 并直达 `BotChatScreen`，全程不依赖 Tailscale。详见[Bot 协议源码](../../packages/mobile-protocol/src/bot.ts)与[独立 Bot 架构设计](../bot/architecture.md)。
 - **账号级 Bot 治理与全员自建（Schema v16）**：移除静态官方 Bot 与固定模板，所有远程 Bot 均由用户在 App 中自行创建、定制名称/头像/使用说明与删除。`bot-runtime` 本地保留供应商密钥并支持自动发现 Magpie `/v1/models`（与静态元数据合并），经 `POST /api/v1/bot-nodes/report` 向 Gateway 上报节点物理能力与脱敏模型池；经 `POST /api/v1/bot-nodes/usage` 上报按 UTC 00:00 重置的脱敏账号日用量计数。Gateway 在 `platform_bot_account_policies` 按账号集中配置托管节点、启停开关、自建开关与名额上限（1–32）、功能权限（`search`、`browser`、`schedules`、`connectors`）、从节点模型池勾选的 `allowedModels` 与 `defaultModel` 以及每日配额（Token/回合/搜索/浏览器页/单回合浏览器分钟/活跃定时任务数/最小间隔），通过签名 `BotNodePolicySnapshot.accountPolicies` 推送至节点生效（节点可附加 `maxQuotas` 硬上限）。管理台提供 `/console/bots` 总览、账号详情「Bot 权限」表单及 `GET/POST /api/v1/admin/bot-accounts/<accountId>` JSON 管理 API。用户 Bot 始终只对所有者可见，其他账号在租约签发与节点准入两处拒绝；管理员可查看全站用户 Bot 与今日 UTC 用量、调整账号策略、停用或重新启用单只 Bot。
 
-## 应用连接与 GitHub 回调
+## 应用连接器与节点边界
 
-App 使用 `POST /api/v1/app/connections`，提交当前登录 Bearer 与 `app-register` 持钥证明。签名挑战绑定已批准且启用的 `registrationId`，账号取自登录会话。请求按 `action` 区分以下操作。[协议类型与解析器](../../packages/mobile-protocol/src/bot-connections.ts)
+Gateway schema 17 已移除原有的平台侧 GitHub App 连接接口（`/api/v1/app/connections`、`/api/v1/connectors/github/callback` 与 `/api/v1/bot-nodes/connections/search`），不再经由 Gateway 中转外部应用令牌或查询。Gateway 仅通过账号策略中的 `accountPolicy.permissions.connectors` 布尔权限控制该账号是否允许在 Bot 节点上使用外部连接器与自定义远程 MCP。
 
-| `action` | 输入与结果 |
-| --- | --- |
-| `list` | 返回启用的连接器、当前账号的连接和可授权 Bot。 |
-| `start` | `connectorId` 当前为 `github`，返回固定 GitHub 授权 URL、`attemptId` 与到期时间。 |
-| `installation` | 以 `connectorId: github` 获取已配置 GitHub App 的安装页面 `installationUrl`。未配置安装入口时返回 `null`。调用只读取配置。 |
-| `status` | 以原 `attemptId` 查询 `pending`、`connected`、`failed` 或 `expired`。仅连接成功携带 `connectionId`。 |
-| `resources` | 以 `connectionId` 查询当前安装和 GitHub 用户权限同时允许的仓库，并返回连接 `revision`。 |
-| `grant` | 使用 `connectionId`、`revision`、`nodeId`、`botId`、`resourceIds` 更新单 Bot 授权。空资源列表撤销此 Bot 的访问。 |
-| `disconnect` | 使用 `connectionId` 和 `revision` 清除账号连接及其关联授权。 |
-
-浏览器回调只用 `GET /api/v1/connectors/github/callback`，收到一个 `state`，并携带一个 `code` 或一个 `error`。Gateway 使用短期一次性 `state` 与 PKCE S256 验证授权尝试，回调页只提示返回 Cetus。连接状态以 App 查询的原尝试结果为准。[回调部署](../gateway/operations.md#github-连接器)
-
-节点使用 `POST /api/v1/bot-nodes/connections/search`，提交 `bot-node-control` 持钥证明、签名 `BotLease` 与 `query`。Gateway 检查节点、租约、手机登记、登录和当前 Bot 权限，按连接修订与 `BotGrant` 代次复核资源范围后返回最多 10 条 `items`。每条包含 `title`、`url`、`excerpt`，上游令牌仅在 Gateway 使用。[执行边界](../bot/architecture.md#11-连接应用)
+所有应用连接器（GitHub `gh` CLI、Google Workspace、飞书 `lark-cli`、企业微信 `wecom-cli`）与自定义远程 MCP（OAuth 2.1 / Bearer / Headers）均由 App 经已认证的 `/bot/v1` 通道（`bot/cli/connection`、`bot/google/connection`、`bot/mcp/connection`）直接与 Bot 节点交互；OAuth 回调（`/oauth/google/callback`、`/oauth/mcp/callback`）与 SEP-991 元数据文档（`/oauth/mcp/client-metadata.json`）均部署在 Bot 节点域名上。详见 [Bot 连接器架构](../bot/architecture.md#11-连接应用) 与 [CLI 契约](../../packages/mobile-protocol/src/bot-cli-connectors.ts) · [MCP 契约](../../packages/mobile-protocol/src/bot-mcp.ts)。

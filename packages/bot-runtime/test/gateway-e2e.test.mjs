@@ -15,8 +15,6 @@ import {
   BOT_CAP_SEARCH,
   DEFAULT_BOT_ACCOUNT_QUOTAS,
   PLATFORM_APP_BOTS_PATH,
-  PLATFORM_APP_CONNECTIONS_PATH,
-  PLATFORM_GITHUB_CONNECT_CALLBACK_PATH,
   PLATFORM_APP_PERSONAL_BOTS_PATH,
   PLATFORM_APP_PERSONAL_BOT_OPERATIONS_PATH,
   PLATFORM_APP_BOT_PUSH_PREFERENCES_PATH,
@@ -38,7 +36,6 @@ import {
 } from "../lib/index.js";
 import { platformId, sha256 } from "../../gateway/lib/platform-common.js";
 import { startPlatform } from "../../gateway/lib/platform-server.js";
-import { GitHubConnector } from "../../gateway/lib/github-connector.js";
 import { PlatformSigning, ed25519Fingerprint } from "../../gateway/lib/platform-signing.js";
 import { PlatformStore } from "../../gateway/lib/platform-store.js";
 import { PlatformAuth } from "../../gateway/lib/platform-auth.js";
@@ -350,51 +347,7 @@ test("Real loopback Gateway <-> bot-runtime E2E: full lifecycle, revocation clos
     },
   };
 
-  const githubToken = "ghu_gateway_e2e_fixture";
-  const githubRefreshToken = "ghr_gateway_e2e_fixture";
-  const githubQuery = "repo:other-team/private connector regression";
-  const githubReads = [];
-  let browserChallenge;
-  const githubConfig = {
-    clientId: "Iv1.gateway-e2e",
-    clientSecret: "fixture-only-client-secret",
-    redirectUri: ORIGIN + PLATFORM_GITHUB_CONNECT_CALLBACK_PATH,
-  };
-  const githubConnection = {
-    encryptionKey: randomBytes(32),
-    provider: new GitHubConnector(githubConfig, { now: () => virtualNow, fetch: async (url, init) => {
-      if (url.href === "https://github.com/login/oauth/access_token") {
-        assert.equal(init.method, "POST");
-        const { code_verifier, ...fields } = Object.fromEntries(init.body);
-        assert.deepEqual(fields, { client_id: githubConfig.clientId, client_secret: githubConfig.clientSecret,
-          code: "fixture-oauth-code", redirect_uri: githubConfig.redirectUri });
-        assert.equal(createHash("sha256").update(code_verifier).digest("base64url"), browserChallenge);
-        return Response.json({ access_token: githubToken, refresh_token: githubRefreshToken,
-          token_type: "bearer", expires_in: 28_800, refresh_token_expires_in: 15_897_600 });
-      }
-      assert.equal(url.origin, "https://api.github.com");
-      assert.equal(init.method, "GET");
-      assert.equal(new Headers(init.headers).get("authorization"), `Bearer ${githubToken}`);
-      githubReads.push(url.pathname);
-      switch (url.pathname) {
-        case "/user": return Response.json({ id: 42, login: "alice" });
-        case "/user/installations": return Response.json({ total_count: 1, installations: [{ id: 17 }] });
-        case "/user/installations/17/repositories": return Response.json({ total_count: 2, repositories: [
-          { id: 101, full_name: "alice/allowed", private: true }, { id: 102, full_name: "alice/ungranted", private: true },
-        ] });
-        case "/repositories/101/issues":
-          assert.equal(url.searchParams.get("sort"), "updated");
-          assert.equal(url.searchParams.get("q"), null);
-          return Response.json([{ number: 1, title: "Private connector regression",
-            body_text: `The literal query is ${githubQuery}.`, repository_url: "https://api.github.com/repos/alice/allowed",
-            html_url: "https://github.com/alice/allowed/issues/1" }]);
-        default: assert.fail(`Unexpected GitHub route ${url.pathname}`);
-      }
-    } }),
-  };
-
   let gateway = await startPlatform({
-    githubConnection,
     dbPath,
     witnessPath,
     origin: ORIGIN,
@@ -486,7 +439,6 @@ test("Real loopback Gateway <-> bot-runtime E2E: full lifecycle, revocation clos
   let slowStreamAborted = false;
   let slowStreamStartedResolve = null;
   let confirmToolTriggered = false;
-  const githubToolResults = [];
   const scheduleFinishes = [];
   const schedulePrepareDecisions = [];
 
@@ -515,19 +467,6 @@ test("Real loopback Gateway <-> bot-runtime E2E: full lifecycle, revocation clos
             }).catch(() => {});
             controller.close();
             return;
-          }
-          if (streamMode === "github-search") {
-            const toolName = "bot_github_connection_search";
-            assert.ok(options.tools?.some(tool => tool.name === toolName));
-            const last = options.prompt.at(-1);
-            if (last.role !== "tool") {
-              controller.enqueue({ type: "tool-call", toolCallId: `tc_github_${githubToolResults.length}`,
-                toolName, providerExecuted: false, input: JSON.stringify({ query: githubQuery }) });
-              controller.enqueue({ type: "finish", finishReason: "tool-calls", usage: { inputTokens: 4, outputTokens: 4, totalTokens: 8 } });
-              controller.close();
-              return;
-            }
-            githubToolResults.push(JSON.stringify(last));
           }
           if (streamMode === "confirm-tool" && !confirmToolTriggered) {
             confirmToolTriggered = true;
@@ -907,51 +846,6 @@ test("Real loopback Gateway <-> bot-runtime E2E: full lifecycle, revocation clos
     assert.equal(allWebhookStr.includes(secret), false, `Webhook leaked secret: ${secret}`);
     assert.equal(gwDbBytes.includes(secret), false, `Gateway SQLite leaked secret: ${secret}`);
   }
-
-  // Exercise the real Gateway, Runtime and GitHub adapter together, with only GitHub HTTP and the model stubbed.
-  const connectionCall = async body => {
-    const response = await appCall(gatewayPort, "POST", PLATFORM_APP_CONNECTIONS_PATH, { ...phone1, body });
-    assert.equal(response.status, 200, response.text);
-    assert.doesNotMatch(response.text, /gh[ur]_gateway_e2e_fixture/);
-    return response.json;
-  };
-  const oauth = await connectionCall({ action: "start", connectorId: "github" });
-  const authorizeUrl = new URL(oauth.authorizationUrl);
-  assert.equal(authorizeUrl.searchParams.get("redirect_uri"), githubConfig.redirectUri);
-  browserChallenge = authorizeUrl.searchParams.get("code_challenge");
-  const callback = await httpJson(gatewayPort, "GET", `${PLATFORM_GITHUB_CONNECT_CALLBACK_PATH}?${new URLSearchParams({
-    state: authorizeUrl.searchParams.get("state"), code: "fixture-oauth-code",
-  })}`);
-  assert.equal(callback.status, 200, callback.text);
-  const { connectionId, state } = await connectionCall({ action: "status", attemptId: oauth.attemptId });
-  assert.equal(state, "connected");
-  const resources = await connectionCall({ action: "resources", connectionId });
-  assert.deepEqual(resources.resources.map(item => item.id), ["17:101", "17:102"]);
-  const grant = (revision, resourceIds) => connectionCall({ action: "grant", connectionId, revision, nodeId,
-    botId: primaryBotId, resourceIds });
-  const granted = await grant(resources.revision, ["17:101"]);
-
-  streamMode = "github-search";
-  const searchTurn = async requestId => {
-    const sent = await conn1.ws.rpc("bot/turn/send", { requestId, text: "Search my connected GitHub repositories" });
-    assert.equal(sent.ok, true, JSON.stringify(sent));
-    const terminal = await conn1.ws.waitForFrame(frame => frame.t === "bot/turn/terminal" && frame.turnId === sent.value.turnId);
-    assert.equal(terminal.status, "completed", JSON.stringify(terminal));
-    return githubToolResults.at(-1);
-  };
-  const result = await searchTurn("req_github_allowed");
-  assert.match(result, /https:\/\/github\.com\/alice\/allowed\/issues\/1/);
-  assert.doesNotMatch(result, /gh[ur]_gateway_e2e_fixture|alice\/ungranted/);
-  assert.deepEqual(githubReads.filter(path => path.endsWith("/issues")), ["/repositories/101/issues"]);
-
-  await grant(granted.connection.revision, []);
-  const readsAfterRevoke = githubReads.length;
-  const revoked = await searchTurn("req_github_revoked");
-  assert.equal(githubToolResults.length, 2);
-  assert.match(revoked, /"items":\[\]/);
-  assert.doesNotMatch(revoked, /Private connector regression/);
-  assert.equal(githubReads.length, readsAfterRevoke);
-  streamMode = "fast";
 
   // -------------------------------------------------------------------------
   // Scenario 2: Revocation SLA closure (in-flight stream + browser context + active schedule)

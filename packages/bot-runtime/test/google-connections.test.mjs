@@ -56,7 +56,7 @@ const search = { action: "search", service: "drive", query: "document" };
 const view = (fx, session = account) => fx.service.request(session, { action: "view" }).connection;
 const grant = (fx, session, services) => fx.service.request(session, { action: "grant", revision: view(fx, session).revision, services }).connection;
 
-test("account and Bot grant generations isolate provider credentials and read access", async t => {
+test("account-level Google login auto-enables across Bots, supports per-Bot opt-out, and isolates accounts and epochs", async t => {
   const fx = fixture(t);
   const attempt = fx.start();
   for (const foreignOwner of [otherBot, otherAccount, { ...account, loginSessionId: "other-login" }]) {
@@ -65,19 +65,22 @@ test("account and Bot grant generations isolate provider credentials and read ac
   assert.equal(await fx.service.callback(fx.callback(attempt)), true);
   assert.equal(fx.service.request({ ...account, leaseId: "refreshed-lease" }, { action: "status", attemptId: attempt.attemptId }).state, "connected");
   assert.equal(view(fx, otherAccount), null);
-  assert.deepEqual(grant(fx, account, ["drive"]).grantedServices, ["drive"]);
-  assert.deepEqual(view(fx, otherBot).grantedServices, []);
-  const newGrant = { ...account, authEpoch: { ...account.authEpoch, botGrant: 2 } };
-  assert.deepEqual(view(fx, newGrant).grantedServices, []);
+  // Immediately enabled for ALL Bots of this account on connect
+  assert.deepEqual(view(fx, account).grantedServices, ["drive"]);
+  assert.deepEqual(view(fx, otherBot).grantedServices, ["drive"]);
+  // Account epoch bump requires reauthorization
   const newAccount = { ...account, authEpoch: { ...account.authEpoch, account: 2 } };
   assert.equal(view(fx, newAccount).state, "reauthorize");
-  for (const scope of [otherBot, otherAccount, newGrant, newAccount]) {
+  for (const scope of [otherAccount, newAccount]) {
     await assert.rejects(fx.service.execute(scope, search, new AbortController().signal), { code: "capability/unavailable" });
   }
   assert.equal(fx.requests.length, 2);
-  assert.deepEqual(grant(fx, otherBot, ["drive"]).grantedServices, ["drive"]);
+  // Per-Bot opt-out disables only `account`, leaving `otherBot` active
   assert.deepEqual(grant(fx, account, []).grantedServices, []);
   assert.deepEqual(view(fx, otherBot).grantedServices, ["drive"]);
+  await assert.rejects(fx.service.execute(account, search, new AbortController().signal), { code: "capability/unavailable" });
+  const res = await fx.service.execute(otherBot, search, new AbortController().signal);
+  assert.equal(res[0].title, "Private document");
 });
 
 test("the callback fails closed after identity revocation and rejects replay", async t => {
@@ -112,7 +115,7 @@ test("cancel, expiry and denied consent do not exchange an authorization code", 
 test("disconnect fences the old attempt and forbids stale account replacement mutations", async t => {
   const fx = fixture(t);
   assert.equal(await fx.service.callback(fx.callback(fx.start())), true);
-  const original = grant(fx, account, ["drive"]);
+  const original = grant(fx, account, []);
   fx.changeSubject("other-google-user");
   assert.equal(await fx.service.callback(fx.callback(fx.start())), false);
   assert.equal(view(fx).revision, original.revision);
@@ -121,7 +124,7 @@ test("disconnect fences the old attempt and forbids stale account replacement mu
   assert.equal(await fx.service.callback(fx.callback(pending)), false);
   assert.equal(await fx.service.callback(fx.callback(fx.start())), true);
   assert.throws(() => fx.service.request(account, { action: "disconnect", revision: original.revision }), { code: "google/connection-conflict" });
-  assert.deepEqual(view(fx).grantedServices, []);
+  assert.deepEqual(view(fx).grantedServices, ["drive"]);
 });
 
 test("parallel searches share one refresh and a refused refresh preserves revocation controls", async t => {

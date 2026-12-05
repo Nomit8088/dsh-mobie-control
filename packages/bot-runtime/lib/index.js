@@ -8,7 +8,8 @@ import { resolveBotSearchOptions } from "./capabilities/search.js";
 import { projectUserBotDescriptor, resolveBotBrowserConfig, validateBotRuntimeConfig, } from "./config.js";
 import { MastraEngine } from "./engine/mastra-engine.js";
 import { BotGoogleConnections } from "./google-connections.js";
-import { BotOfficeCliConnections } from "./office-cli-connections.js";
+import { BotCliConnections } from "./cli-connections.js";
+import { BotMcpConnections } from "./mcp-connections.js";
 import { BotLedger } from "./ledger.js";
 import { BotModelCatalogManager } from "./model-catalog.js";
 import { BotNotificationPublisher } from "./notifications.js";
@@ -23,8 +24,17 @@ export * from "./model-catalog.js";
 export * from "./admission.js";
 export * from "./platform-sync.js";
 export * from "./notifications.js";
+export * from "./cli-connections.js";
+export * from "./cli-process.js";
+export * from "./cli-store.js";
+export * from "./google-connections.js";
+export * from "./google-api.js";
+export * from "./google-store.js";
+export * from "./mcp-connections.js";
+export * from "./mcp-store.js";
 export * from "./capabilities/sandbox-fs.js";
 export * from "./capabilities/search.js";
+export * from "./capabilities/cli.js";
 export { createDeepSeekSearchBackend } from "./capabilities/deepseek-search.js";
 export { createPublicUrlReader } from "./capabilities/public-url.js";
 export * from "./capabilities/browser.js";
@@ -143,28 +153,23 @@ export function createBotRuntimeServer(options) {
         },
         onScheduleError: options.onScheduleError,
     });
-    const google = options.google && new BotGoogleConnections(options.google, ledger.google, config.platformId, config.platformOrigin, session => {
+    const assertConnectorsAccess = (session) => {
         const access = admission.checkRuntimeAccess(session);
         if (!access.allowed)
             throw new BotError(access.code);
         const accountPolicy = admission.getAccountPolicy(access.policy, session.accountId);
         if (!session.scope.permissions.connectors || !accountPolicy?.permissions.connectors) {
-            throw new BotError("capability/unavailable", "Google is unavailable for this account");
+            throw new BotError("capability/unavailable", "Connectors are unavailable for this account");
         }
-    }, () => getTime().now);
-    const officeCli = options.officeCli && new BotOfficeCliConnections(options.officeCli, ledger.officeCli, sandbox, session => {
-        const access = admission.checkRuntimeAccess(session);
-        if (!access.allowed)
-            throw new BotError(access.code);
-        const accountPolicy = admission.getAccountPolicy(access.policy, session.accountId);
-        if (!session.scope.permissions.connectors || !accountPolicy?.permissions.connectors) {
-            throw new BotError("capability/unavailable", "Office CLI is unavailable for this account");
-        }
-    }, () => getTime().now);
+    };
+    const google = options.google && new BotGoogleConnections(options.google, ledger.google, config.platformId, config.platformOrigin, assertConnectorsAccess, () => getTime().now);
+    const cli = options.cli && new BotCliConnections(options.cli, ledger.cli, sandbox, config.platformId, config.platformOrigin, assertConnectorsAccess, () => getTime().now);
+    const mcp = options.mcp && new BotMcpConnections(options.mcp, ledger.mcp, config.platformId, config.platformOrigin, assertConnectorsAccess, () => getTime().now);
     const server = new BotWssServer({
         admission,
         google,
-        officeCli,
+        cli,
+        mcp,
         engine,
         ledger,
         sandbox,
@@ -174,7 +179,6 @@ export function createBotRuntimeServer(options) {
         idleTimeoutMs: options.idleTimeoutMs,
         accessCheckIntervalMs: options.accessCheckIntervalMs,
         now: () => getTime().now,
-        searchGitHubConnections: syncEnabled ? (request, signal) => platformSyncRef.searchGitHubConnections(request, signal) : undefined,
         onTurnTerminal: evt => {
             if (evt.status === "completed" || evt.status === "failed" || evt.status === "incomplete") {
                 notificationsRef?.notifyTurnEnded({
@@ -306,7 +310,8 @@ export function createBotRuntimeServer(options) {
                 await notificationsRef.stop();
             }
             google?.close();
-            officeCli?.close();
+            cli?.close();
+            mcp?.close();
             await server.close();
             await engine.stop();
             if (browser) {

@@ -37,9 +37,8 @@ import {
   type BotToolMap,
 } from "../capabilities/registry.ts";
 import type { BotSandboxFs } from "../capabilities/sandbox-fs.ts";
-import { createOfficeCliTool } from "../capabilities/office-cli.ts";
+import { createCliConnectorTools } from "../capabilities/cli.ts";
 import {
-  createGitHubConnectionSearchTool,
   createGoogleConnectionTool,
   loadPublicReadOnlyMcpTools,
   resolveBotSearchOptions,
@@ -879,14 +878,14 @@ export class MastraEngine implements BotEngine {
     scope: BotActorScope,
     signal: AbortSignal,
     assertAccess?: BotSendTurnInput["assertAccess"],
-    searchGitHubConnections?: BotSendTurnInput["searchGitHubConnections"],
     google?: BotSendTurnInput["google"],
-    officeCli?: BotSendTurnInput["officeCli"],
+    cli?: BotSendTurnInput["cli"],
+    loadUserMcpTools?: BotSendTurnInput["loadUserMcpTools"],
     unattended = false,
   ): Promise<{ tools: BotToolMap; cleanup: () => Promise<void> }> {
     const searchCfg = resolveBotSearchOptions(bot.botId, this.#options.searchByBot, this.#options.defaultSearch);
     const extraTools: BotToolMap = { ...this.#options.extraToolsProvider?.(scope) };
-    const mcpServers = searchCfg?.publicMcpServers;
+    const mcpServers = searchCfg?.publicMcpServers ?? bot.publicMcpServers;
     const loadingMcp = scope.permissions.search && mcpServers?.length
       ? loadPublicReadOnlyMcpTools(mcpServers, {
         scope,
@@ -898,14 +897,17 @@ export class MastraEngine implements BotEngine {
         now: this.#now,
       })
       : undefined;
+    const loadingUserMcp = loadUserMcpTools && assertAccess && scope.permissions.connectors && !unattended
+      ? loadUserMcpTools(signal)
+      : undefined;
 
     let disconnecting: Promise<void> | undefined;
-    const cleanup = (): Promise<void> => disconnecting ??= Promise.resolve(loadingMcp)
-      .then(loaded => loaded?.disconnect())
-      .catch(() => {})
-      .finally(() => { this.#mcpCleanups.delete(cleanup); });
+    const cleanup = (): Promise<void> => disconnecting ??= Promise.allSettled([
+      Promise.resolve(loadingMcp).then(loaded => loaded?.disconnect()),
+      Promise.resolve(loadingUserMcp).then(loaded => loaded?.disconnect()),
+    ]).then(() => {}).finally(() => { this.#mcpCleanups.delete(cleanup); });
     // Track discovery too, so shutdown can wait for a client that is still connecting.
-    if (loadingMcp) this.#mcpCleanups.add(cleanup);
+    if (loadingMcp || loadingUserMcp) this.#mcpCleanups.add(cleanup);
 
     try {
       if (loadingMcp) {
@@ -933,22 +935,21 @@ export class MastraEngine implements BotEngine {
         }
       }
 
-      if (searchGitHubConnections && assertAccess && scope.permissions.connectors) {
-        assembled.bot_github_connection_search = createGitHubConnectionSearchTool({
-          scope, ledger: this.#ledger, search: searchGitHubConnections, options: searchCfg, signal, now: this.#now,
-        });
-      }
-
       if (google && assertAccess && scope.permissions.connectors) {
         assembled.bot_google_workspace = createGoogleConnectionTool({
           scope, ledger: this.#ledger, google, options: searchCfg, signal, now: this.#now,
         });
       }
 
-      if (officeCli && assertAccess && scope.permissions.connectors && !unattended) {
-        assembled.bot_office_cli_read = createOfficeCliTool({
-          scope, ledger: this.#ledger, officeCli, timeoutMs: searchCfg?.timeoutMs, signal, now: this.#now,
-        });
+      if (cli && assertAccess && scope.permissions.connectors && !unattended) {
+        Object.assign(assembled, createCliConnectorTools({
+          scope, ledger: this.#ledger, cli, signal, now: this.#now,
+        }));
+      }
+
+      if (loadingUserMcp) {
+        Object.assign(assembled, (await loadingUserMcp).tools);
+        signal.throwIfAborted();
       }
 
       // Wrap tool execution with synchronous access re-check before invoking tool body.
@@ -966,7 +967,8 @@ export class MastraEngine implements BotEngine {
               ? "browser"
               : key.startsWith("bot_schedule_")
                 ? "schedules"
-                : key === "bot_github_connection_search" || key === "bot_google_workspace" || key === "bot_office_cli_read"
+                : key === "bot_google_workspace" || key === "bot_github_cli" || key === "bot_feishu_cli"
+                    || key === "bot_wecom_cli" || key.startsWith("mcp_")
                   ? "connectors"
                   : undefined;
         const wrapped = Object.create(Object.getPrototypeOf(tool)) as typeof tool;
@@ -1167,7 +1169,7 @@ export class MastraEngine implements BotEngine {
       await this.ensureMainThread(scope.botId, scope.accountId);
       assertAccess?.();
 
-      const assembled = await this.assembleTurnTools(bot, scope, turnController.signal, assertAccess, input.searchGitHubConnections, input.google, input.officeCli);
+      const assembled = await this.assembleTurnTools(bot, scope, turnController.signal, assertAccess, input.google, input.cli, input.loadUserMcpTools);
       toolsCleanup = assembled.cleanup;
       assertAccess?.();
       turnController.signal.throwIfAborted();

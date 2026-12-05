@@ -402,6 +402,55 @@ export class BotSandboxFs {
   }
 
   /**
+   * Confines and creates an account-level subdirectory under `<dataDir>/accounts/<accountId>/<relDir>`,
+   * kept outside every Bot's artifact directories (`bots/<botId>/users/<accountId>/`).
+   */
+  async ensureAccountConfinedSubdir(accountId: string, relDir: string): Promise<string> {
+    assertSafeScopeId(accountId, "accountId");
+    await mkdir(this.#dataDir, { recursive: true });
+    const dataRootReal = await realpath(this.#dataDir);
+
+    let current = dataRootReal;
+    for (const seg of ["accounts", accountId]) {
+      const next = join(current, seg);
+      const st = await lstat(next).catch(() => null);
+      if (st) {
+        if (st.isSymbolicLink() || !st.isDirectory()) {
+          throw new BotError("deliverable/forbidden", "account directory hierarchy compromised by symlink");
+        }
+      } else {
+        await mkdir(next, { mode: 0o700 });
+      }
+      current = next;
+    }
+
+    const accountRootReal = await realpath(current);
+    if (!isContained(dataRootReal, accountRootReal)) {
+      throw new BotError("deliverable/forbidden", "account sandbox root escaped dataDir");
+    }
+
+    const segments = relDir.split("/").filter(Boolean);
+    let relCurrent = "";
+    for (const segment of segments) {
+      relCurrent = relCurrent ? `${relCurrent}/${segment}` : segment;
+      const resolved = await resolveConfinedSandboxPath(accountRootReal, relCurrent, { allowMissingLeaf: true });
+      if (resolved.stats) {
+        if (resolved.stats.isSymbolicLink() || !resolved.stats.isDirectory()) {
+          throw new BotError("deliverable/forbidden", `account subdirectory "${relCurrent}" is not a real directory`);
+        }
+      } else {
+        await mkdir(resolved.absPath, { mode: 0o700 });
+      }
+    }
+
+    const confirmed = await resolveConfinedSandboxPath(accountRootReal, relDir);
+    if (!confirmed.stats || confirmed.stats.isSymbolicLink() || !confirmed.stats.isDirectory()) {
+      throw new BotError("deliverable/forbidden", `failed to verify account subdirectory "${relDir}"`);
+    }
+    return confirmed.absPath;
+  }
+
+  /**
    * Reads a file relative to the user's sandbox root using segment-by-segment `lstat` +
    * `realpath` containment + `O_NOFOLLOW` + `fstat`. Rejects traversal & symlink escapes.
    */

@@ -13,7 +13,8 @@ import {
   BOT_CAP_CHAT_FEATURES,
   BOT_CAP_PERSONAL_SETTINGS,
   BOT_CAP_GOOGLE_CONNECTION,
-  BOT_CAP_OFFICE_CLI,
+  BOT_CAP_CLI_CONNECTORS,
+  BOT_CAP_MCP_CONNECTIONS,
   BOT_CAP_REASONING,
   BOT_CAP_RECENT_HISTORY,
   BOT_CAP_SCHEDULES,
@@ -881,8 +882,12 @@ export class BotAdmissionController {
     return this.#getActiveTurnSnapshot ? this.#getActiveTurnSnapshot(botId, accountId) : null;
   }
 
-  createHandshakeSession(googleConnectionEnabled = false, officeCli?: import("@dsh-mobile/protocol").BotOfficeCliContext): BotNodeHandshakeSession {
-    return new BotNodeHandshakeSession(this, googleConnectionEnabled, officeCli);
+  createHandshakeSession(
+    googleConnectionEnabled = false,
+    cliConnectors?: import("@dsh-mobile/protocol").BotCliConnectorsContext,
+    mcpConnections?: import("@dsh-mobile/protocol").BotMcpConnectionsContext,
+  ): BotNodeHandshakeSession {
+    return new BotNodeHandshakeSession(this, googleConnectionEnabled, cliConnectors, mcpConnections);
   }
 }
 
@@ -901,7 +906,8 @@ export class BotNodeHandshakeSession {
   constructor(
     controller: BotAdmissionController,
     private readonly googleConnectionEnabled = false,
-    private readonly officeCli?: import("@dsh-mobile/protocol").BotOfficeCliContext,
+    private readonly cliConnectors?: import("@dsh-mobile/protocol").BotCliConnectorsContext,
+    private readonly mcpConnections?: import("@dsh-mobile/protocol").BotMcpConnectionsContext,
   ) {
     this.#controller = controller;
   }
@@ -1177,7 +1183,8 @@ export class BotNodeHandshakeSession {
       if (cap === BOT_CAP_BROWSER) return scope.permissions.browser;
       if (cap === BOT_CAP_SCHEDULES) return scope.permissions.schedules;
       if (cap === BOT_CAP_GOOGLE_CONNECTION) return this.googleConnectionEnabled && scope.permissions.connectors;
-      if (cap === BOT_CAP_OFFICE_CLI) return this.officeCli !== undefined && scope.permissions.connectors;
+      if (cap === BOT_CAP_CLI_CONNECTORS) return this.cliConnectors !== undefined && scope.permissions.connectors;
+      if (cap === BOT_CAP_MCP_CONNECTIONS) return this.mcpConnections !== undefined && scope.permissions.connectors;
       return true;
     });
 
@@ -1194,7 +1201,8 @@ export class BotNodeHandshakeSession {
       threadId: scope.threadId,
       negotiatedCaps,
       ...(negotiatedCaps.includes(BOT_CAP_GOOGLE_CONNECTION) ? { googleConnection: true as const } : {}),
-      ...(negotiatedCaps.includes(BOT_CAP_OFFICE_CLI) && this.officeCli ? { officeCli: this.officeCli } : {}),
+      ...(negotiatedCaps.includes(BOT_CAP_CLI_CONNECTORS) && this.cliConnectors ? { cliConnectors: this.cliConnectors } : {}),
+      ...(negotiatedCaps.includes(BOT_CAP_MCP_CONNECTIONS) && this.mcpConnections ? { mcpConnections: this.mcpConnections } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_TURN_STATUS) ? { turnStatus: true as const } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_RECENT_HISTORY) ? { recentHistory: true as const } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_TURN_SOURCES) ? { turnSources: true as const } : {}),

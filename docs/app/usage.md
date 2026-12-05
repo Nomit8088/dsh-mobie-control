@@ -64,28 +64,31 @@
 
 ### 连接应用
 
-当管理员在 Gateway 为当前账号开启「外部只读连接器 (`connectors`)」权限后，在任意 Bot 会话中点右上角「⋯」打开「Bot 设置与详情」，可直达 GitHub 和 Google。同一菜单的「更多连接器」可按类别浏览或搜索。
+当管理员在 Gateway 为当前账号开启「连接器与自定义 MCP (`connectors`)」权限后，可通过任意 Bot 会话右上角「⋯ → Bot 设置与详情」、Bots 首页左下角连接器按钮或侧栏「账号管理 → 连接应用」打开统一连接器中心。所有连接器与自定义远程 MCP 均直接运行在你的 Bot 节点上，同一账号在该节点上的全部 Bot 共享登录且**连接后即用**（支持在单只 Bot 中单独关闭），读写操作均直接执行且不触发写审批卡片。[Bot 架构](../bot/architecture.md#11-连接应用)
 
 #### GitHub
 
-1. 平台启用 GitHub 后，点「连接 GitHub」，在系统浏览器登录并授权，再返回 Cetus。App 会读取授权结果，也可点「检查授权结果」。每个 Cetus 账号可连接一个 GitHub 用户，重新授权时使用同一 GitHub 用户。
-2. 勾选仓库并点「保存仓库授权」。打开设置的那只 Bot 才会获得这些仓库的读取权限。仓库须在 GitHub App 的安装范围内，且当前 GitHub 用户有权访问。列表为空时点「打开 GitHub 安装页面」，为目标账号或组织安装 GitHub App 并选中仓库，返回 Cetus 后刷新。未配置专用安装入口的平台会打开 GitHub 安装设置。组织安装可能需要管理员完成。连接成功后，仓库授权默认为空。
-3. 在该 Bot 的聊天中请它按关键词检索 GitHub Issues 或 Pull Requests。Bot 须启用搜索能力。每个已授权仓库最多检查最近更新的 150 条，最多返回 10 条带链接的结果。查询只读，可用来找近期事项。
-4. 在同一 Bot 的 GitHub 页面点「撤销此 Bot 的访问」收回它的仓库访问权，其他 Bot 授权继续有效。
-
-从 Bots 首页左下角或侧栏「账号管理」打开「连接应用」，可查看和管理整个 Cetus 账号的连接。在「已连接 → GitHub」点「断开 GitHub 账号」会清除 Cetus 保存的连接及其全部 Bot 授权。在 GitHub 的设置中可单独撤销用户授权或卸载 GitHub App。[Bot 架构](../bot/architecture.md#11-连接应用)
+1. 打开「GitHub」，点击「连接 GitHub」获取 8 位设备验证码，点「复制验证码并打开 GitHub」前往 `github.com/login/device` 粘贴确认，返回 Cetus 后自动核对完成登录；也可展开底部选项直接填写 Personal Access Token（`ghp_...` / `github_pat_...`）登录。
+2. 登录后 Bot 通过节点侧 `gh` CLI 直接读写仓库、Issue、Pull Request、Actions、Release 与搜索，无需再去 Gateway 配置或手动逐仓库勾选。
+3. 可通过「在此 Bot 中启用」开关单独控制某只 Bot 是否使用 GitHub，或点「断开 GitHub 连接」清除当前账号在该节点上的登录态。
 
 #### Google
 
-1. 打开该 Bot 的 Google 页面，选 Gmail、Google Calendar 或 Google Drive，点「连接 Google」，在系统浏览器确认对应服务，再回到 Cetus。每个 Cetus 账号在每个 Bot 节点上可连接一个 Google 账号。Google 页面显示本次实际获准的服务。节点需完成一次 [Google Cloud 配置](../../deploy/bot-runtime/README.md#google-连接器)。
-2. 为当前 Bot 保存服务权限。Gmail 可搜索邮件和阅读纯文本，Calendar 可查询主日历及即将开始的日程，Drive 可搜索文件及读取支持的文本、Google 文档和表格首个工作表的有界内容。授权按服务生效，勾选 Gmail 或 Drive 后，该 Bot 可读取 Google 账号在该服务中可访问的对应内容。Bot 在交互聊天中查到的内容可能发送给当前模型供应商。
-3. 可在当前 Bot 单独撤销访问，也可断开节点上的 Google 账号，撤销同一 Cetus 账号在该节点的所有 Google Bot 授权。节点会清除本地凭据。Google 账号侧的授权可在 [Google 账号连接](https://myaccount.google.com/connections) 中另行撤销。
+1. 打开「Google」，默认已勾选 Gmail、Google Calendar 和 Google Drive 三项读写服务，点「连接 Google」在浏览器确认后返回 Cetus 即可自动生效。节点需完成一次 [Google Cloud OAuth 配置](../../deploy/bot-runtime/README.md#节点侧应用连接器与自定义远程-mcp)。
+2. 授权后支持 Gmail 读取/搜索/发送/创建草稿、Calendar 读取/创建/修改/删除主日历日程，以及 Drive 搜索/读取/创建/更新文档。
+3. 可在当前 Bot 随时开关总开关或单项服务（即刻生效），或点「断开 Google 账号」清除节点凭据。Google 账号侧授权可在 [Google 账号连接](https://myaccount.google.com/connections) 单独撤销。
 
 #### 飞书与企业微信
 
-节点装好对应 CLI 后，「Bot 设置与详情」会多出飞书和企业微信。飞书用授权页面或二维码登录，可读取日历和云文档。企业微信用扫码登录，可按关键词搜索文档。二维码和授权地址只出现在这个设置页，不会进聊天记录。
+1. 节点配置 `lark-cli` / `wecom-cli` 后，可在连接器中心打开「飞书」或「企业微信」，通过授权链接或页面二维码扫码完成登录（二维码与授权链接只留在设置页，不写入聊天记录）。
+2. 登录态按账号在节点内共享并自动启用，支持读写日历、云文档与协同业务命令；可随时通过「在此 Bot 中启用」为单只 Bot 关闭，或断开清除节点登录目录。[节点配置](../../deploy/bot-runtime/README.md#节点侧应用连接器与自定义远程-mcp)
 
-登录按 Bot 分开。保存访问范围后，只有这只 Bot 的交互对话能读。断开会删掉这只 Bot 在节点上的登录目录，其他 Bot 不受影响。飞书侧授权还要在飞书的授权管理里取消；企业微信侧解除绑定也在企业微信里完成。[节点配置](../../deploy/bot-runtime/README.md#飞书与企业微信)
+#### 自定义远程 MCP
+
+1. 打开「自定义 MCP」，点「添加自定义 MCP」，填写服务名称、公网 HTTPS MCP 地址并选择鉴权方式：
+   - **OAuth 登录**：支持 OAuth 2.1（PKCE + RFC 9728/8414 自动发现 + 动态注册 / CIMD），保存后点「前往授权登录」在浏览器完成登录并返回即可自动同步工具列表。
+   - **Bearer Token / 自定义请求头 / 无需鉴权**：保存后自动连通并发现可用工具。
+2. 服务就绪后自动挂载该 MCP 暴露的全部读写工具，可在详情页查看已发现工具清单、刷新测试、切换「在此 Bot 中启用」、编辑或删除配置。
 
 ## 手机横屏
 

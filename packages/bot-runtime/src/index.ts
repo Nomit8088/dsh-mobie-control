@@ -27,7 +27,8 @@ import {
 } from "./config.ts";
 import { MastraEngine, type BotModelResolver } from "./engine/mastra-engine.ts";
 import { BotGoogleConnections, type BotGoogleOptions } from "./google-connections.ts";
-import { BotOfficeCliConnections, type BotOfficeCliOptions } from "./office-cli-connections.ts";
+import { BotCliConnections, type BotCliOptions } from "./cli-connections.ts";
+import { BotMcpConnections, type BotMcpOptions } from "./mcp-connections.ts";
 import { BotLedger, type SchedulePrepareDecisionEvent } from "./ledger.ts";
 import { BotModelCatalogManager } from "./model-catalog.ts";
 import { BotNotificationPublisher } from "./notifications.ts";
@@ -44,8 +45,17 @@ export * from "./model-catalog.ts";
 export * from "./admission.ts";
 export * from "./platform-sync.ts";
 export * from "./notifications.ts";
+export * from "./cli-connections.ts";
+export * from "./cli-process.ts";
+export * from "./cli-store.ts";
+export * from "./google-connections.ts";
+export * from "./google-api.ts";
+export * from "./google-store.ts";
+export * from "./mcp-connections.ts";
+export * from "./mcp-store.ts";
 export * from "./capabilities/sandbox-fs.ts";
 export * from "./capabilities/search.ts";
+export * from "./capabilities/cli.ts";
 export { createDeepSeekSearchBackend } from "./capabilities/deepseek-search.ts";
 export { createPublicUrlReader, type PublicUrlReader, type PublicUrlResult } from "./capabilities/public-url.ts";
 export * from "./capabilities/browser.ts";
@@ -92,7 +102,8 @@ export interface BotRuntimeServerOptions {
   readonly searchByBot?: Readonly<Record<string, BotSearchCapabilityOptions>>;
   readonly defaultSearch?: BotSearchCapabilityOptions;
   readonly google?: BotGoogleOptions;
-  readonly officeCli?: BotOfficeCliOptions;
+  readonly cli?: BotCliOptions;
+  readonly mcp?: BotMcpOptions;
   readonly browserManager?: BotBrowserManager;
   readonly browser?: BotRuntimeBrowserOptions;
   readonly browserToolsProvider?: BotBrowserToolsProvider;
@@ -256,29 +267,32 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
     onScheduleError: options.onScheduleError,
   });
 
-  const google = options.google && new BotGoogleConnections(options.google, ledger.google, config.platformId,
-    config.platformOrigin, session => {
-      const access = admission.checkRuntimeAccess(session);
-      if (!access.allowed) throw new BotError(access.code);
-      const accountPolicy = admission.getAccountPolicy(access.policy, session.accountId);
-      if (!session.scope.permissions.connectors || !accountPolicy?.permissions.connectors) {
-        throw new BotError("capability/unavailable", "Google is unavailable for this account");
-      }
-    }, () => getTime().now);
-
-  const officeCli = options.officeCli && new BotOfficeCliConnections(options.officeCli, ledger.officeCli, sandbox, session => {
+  const assertConnectorsAccess = (session: import("./admission.ts").BotAuthenticatedSession) => {
     const access = admission.checkRuntimeAccess(session);
     if (!access.allowed) throw new BotError(access.code);
     const accountPolicy = admission.getAccountPolicy(access.policy, session.accountId);
     if (!session.scope.permissions.connectors || !accountPolicy?.permissions.connectors) {
-      throw new BotError("capability/unavailable", "Office CLI is unavailable for this account");
+      throw new BotError("capability/unavailable", "Connectors are unavailable for this account");
     }
-  }, () => getTime().now);
+  };
+
+  const google = options.google && new BotGoogleConnections(
+    options.google, ledger.google, config.platformId, config.platformOrigin, assertConnectorsAccess, () => getTime().now,
+  );
+
+  const cli = options.cli && new BotCliConnections(
+    options.cli, ledger.cli, sandbox, config.platformId, config.platformOrigin, assertConnectorsAccess, () => getTime().now,
+  );
+
+  const mcp = options.mcp && new BotMcpConnections(
+    options.mcp, ledger.mcp, config.platformId, config.platformOrigin, assertConnectorsAccess, () => getTime().now,
+  );
 
   const server = new BotWssServer({
     admission,
     google,
-    officeCli,
+    cli,
+    mcp,
     engine,
     ledger,
     sandbox,
@@ -288,7 +302,6 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
     idleTimeoutMs: options.idleTimeoutMs,
     accessCheckIntervalMs: options.accessCheckIntervalMs,
     now: () => getTime().now,
-    searchGitHubConnections: syncEnabled ? (request, signal) => platformSyncRef!.searchGitHubConnections(request, signal) : undefined,
     onTurnTerminal: evt => {
       if (evt.status === "completed" || evt.status === "failed" || evt.status === "incomplete") {
         notificationsRef?.notifyTurnEnded({
@@ -420,7 +433,8 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
         await notificationsRef.stop();
       }
       google?.close();
-      officeCli?.close();
+      cli?.close();
+      mcp?.close();
       await server.close();
       await engine.stop();
       if (browser) {

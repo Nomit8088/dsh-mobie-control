@@ -1,7 +1,7 @@
 import { timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type RequestListener, type ServerResponse } from 'node:http';
 import { createServer as createHttpsServer, type ServerOptions as HttpsOptions } from 'node:https';
-import { PLATFORM_BUSINESS_CONNECT_PATH, PLATFORM_GITHUB_CONNECT_CALLBACK_PATH } from '@dsh-mobile/protocol';
+import { PLATFORM_BUSINESS_CONNECT_PATH } from '@dsh-mobile/protocol';
 import { PlatformReleaseCatalog, PlatformReleaseError } from './platform-release.ts';
 import { requireRelease } from './platform-release-contract.ts';
 import { MAX_ARTIFACT_BYTES } from './updates.ts';
@@ -17,7 +17,6 @@ import type { ApkSignatureConfig } from './platform-apk-signature.ts';
 import { PlatformAuth } from './platform-auth.ts';
 import { LeasePermissionError, PlatformHttpError, requirePlatform } from './platform-common.ts';
 import { PlatformControl } from './platform-control.ts';
-import { PlatformConnections, type GitHubConnectionOptions } from './platform-connections.ts';
 import { code, page } from './platform-console.ts';
 import { handleConsoleBrandAsset } from './platform-console-brand.ts';
 import type { PlatformControlTestCapability } from './platform-control-test-capability.ts';
@@ -144,7 +143,6 @@ export async function startPlatform(options: PlatformStoreOptions & { signingKey
   timeouts?: PlatformTimeoutOptions;
   pushProvider?: PushProvider | readonly PushProvider[] | null;
   webhookPush?: PlatformWebhookOptions;
-  githubConnection?: GitHubConnectionOptions;
   /** Tests only: override the planner cadence (0 disables the timer). */
   trustPlannerIntervalMs?: number;
 }): Promise<{ port: number; distributionPort?: number; timeouts: ResolvedPlatformTimeouts; close(): Promise<void> }> {
@@ -177,8 +175,7 @@ export async function startPlatform(options: PlatformStoreOptions & { signingKey
     const webhooks = new PlatformWebhook(store, control, options.webhookPush);
     const push = new PlatformPush(store, control, options.pushProvider, webhooks);
     const botPush = new PlatformBotPush(store, control, bots, options.pushProvider, webhooks);
-    const connections = new PlatformConnections(store, control, bots, options.githubConnection);
-    const api = new PlatformApi(store, auth, control, signing, releases, overlay, push, bots, botPush, connections);
+    const api = new PlatformApi(store, auth, control, signing, releases, overlay, push, bots, botPush);
     const expectedHost = new URL(options.origin).host;
     const serverOptions = { maxHeaderSize: 16 * 1024, headersTimeout: timeouts.headersMs,
       requestTimeout: Math.max(timeouts.requestMs, timeouts.uploadMs) };
@@ -194,10 +191,6 @@ export async function startPlatform(options: PlatformStoreOptions & { signingKey
       void (async () => {
         // The reverse proxy must preserve the configured Host. Forwarded headers are never authority.
         if (req.socket.remoteAddress !== '127.0.0.1' || header(req, 'host') !== expectedHost) throw new PlatformHttpError('permission/denied');
-        if (path.startsWith(`${PLATFORM_GITHUB_CONNECT_CALLBACK_PATH}?`)) {
-          await api.handle(req, res, PLATFORM_GITHUB_CONNECT_CALLBACK_PATH);
-          return;
-        }
         if (await handleConsoleBrandAsset(req, res, path)) return;
         if (releases && validDistributionPath(path) && releases.handlePublic(req, res, path, 'platform')) return;
         if (path.includes('//') || !/^\/(?:[A-Za-z0-9_/-]*[A-Za-z0-9_-])?$/.test(path)) throw new PlatformHttpError('request/invalid');

@@ -1,9 +1,10 @@
-import { type BotActiveTurnSnapshot, type BotConnectionSearchRequest, type BotConnectionSearchResponse, type BotTurnTerminalStatus } from "@dsh-mobile/protocol";
+import { type BotActiveTurnSnapshot, type BotTurnTerminalStatus } from "@dsh-mobile/protocol";
 import { type BotAdmissionController } from "./admission.ts";
 import type { BotSandboxFs } from "./capabilities/sandbox-fs.ts";
+import type { BotCliConnections } from "./cli-connections.ts";
 import type { BotEngine } from "./engine/types.ts";
 import type { BotGoogleConnections } from "./google-connections.ts";
-import type { BotOfficeCliConnections } from "./office-cli-connections.ts";
+import type { BotMcpConnections } from "./mcp-connections.ts";
 import { type BotLedger } from "./ledger.ts";
 export interface BotWssServerOptions {
     readonly admission: BotAdmissionController;
@@ -19,9 +20,9 @@ export interface BotWssServerOptions {
     readonly maxBufferedEventsPerTurn?: number;
     readonly maxRetainedTurnsPerUser?: number;
     readonly now?: () => number;
-    readonly searchGitHubConnections?: (request: BotConnectionSearchRequest, signal: AbortSignal) => Promise<BotConnectionSearchResponse>;
     readonly google?: BotGoogleConnections;
-    readonly officeCli?: BotOfficeCliConnections;
+    readonly cli?: BotCliConnections;
+    readonly mcp?: BotMcpConnections;
     readonly onTurnTerminal?: (event: {
         readonly botId: string;
         readonly accountId: string;
@@ -73,6 +74,7 @@ export declare class BotWssServer {
     private reqKey;
     private handleHttpRequest;
     private handleGoogleCallback;
+    private handleMcpCallback;
     private handleUpgrade;
     private sendFrame;
     private closeConnection;

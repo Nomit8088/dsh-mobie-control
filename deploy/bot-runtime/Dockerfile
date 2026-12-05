@@ -17,8 +17,17 @@ COPY packages/bot-runtime/package.json packages/bot-runtime/
 
 RUN corepack enable && pnpm install --frozen-lockfile --filter @dsh-mobile/bot-runtime...
 
-# Install Playwright Chromium & required Linux system libraries into shared read-only layer
-RUN ./packages/bot-runtime/node_modules/.bin/playwright-core install-deps chromium \
+# Install Playwright Chromium, required Linux system libraries, and official GitHub CLI (`gh`)
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends curl ca-certificates \
+    && mkdir -p -m 755 /etc/apt/keyrings \
+    && curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg -o /etc/apt/keyrings/githubcli-archive-keyring.gpg \
+    && chmod go+r /etc/apt/keyrings/githubcli-archive-keyring.gpg \
+    && echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" \
+      > /etc/apt/sources.list.d/github-cli.list \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends gh \
+    && ./packages/bot-runtime/node_modules/.bin/playwright-core install-deps chromium \
     && ./packages/bot-runtime/node_modules/.bin/playwright-core install chromium \
     && rm -rf /var/lib/apt/lists/* \
     && chmod -R a+rX /opt/playwright-browsers

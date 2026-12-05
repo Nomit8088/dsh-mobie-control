@@ -67,11 +67,17 @@ import {
   parseBotGoogleConnectionRequest,
 } from "./bot-google.ts";
 import {
-  BOT_CAP_OFFICE_CLI,
-  type BotOfficeCliConnectionRequest,
-  isBotOfficeCliContext,
-  parseBotOfficeCliConnectionRequest,
-} from "./bot-office-cli.ts";
+  BOT_CAP_CLI_CONNECTORS,
+  type BotCliConnectionRequest,
+  isBotCliConnectorsContext,
+  parseBotCliConnectionRequest,
+} from "./bot-cli-connectors.ts";
+import {
+  BOT_CAP_MCP_CONNECTIONS,
+  type BotMcpConnectionRequest,
+  isBotMcpConnectionsContext,
+  parseBotMcpConnectionRequest,
+} from "./bot-mcp.ts";
 import {
   BOT_CAP_TURN_SOURCES,
   type BotConnectorHint,
@@ -273,7 +279,8 @@ export interface BotRpcArgsMap {
   "bot/personal/settings/get": Record<string, never>;
   "bot/personal/settings/set": { readonly expectedRevision: number; readonly instructions: string };
   "bot/google/connection": BotGoogleConnectionRequest;
-  "bot/office-cli/connection": BotOfficeCliConnectionRequest;
+  "bot/cli/connection": BotCliConnectionRequest;
+  "bot/mcp/connection": BotMcpConnectionRequest;
   "bot/schedule/list": BotScheduleListArgs;
   "bot/schedule/create": BotScheduleCreateArgs;
   "bot/schedule/update": BotScheduleUpdateArgs;
@@ -299,7 +306,8 @@ export const BOT_RPC_METHODS: readonly BotRpcMethod[] = [
   "bot/personal/settings/get",
   "bot/personal/settings/set",
   "bot/google/connection",
-  "bot/office-cli/connection",
+  "bot/cli/connection",
+  "bot/mcp/connection",
   "bot/schedule/list",
   "bot/schedule/create",
   "bot/schedule/update",
@@ -732,11 +740,12 @@ const checkBotChatFeatures: Check = v => platformExact(v, {
 
 const checkBotContextV1: Check = v => {
   if (!isPlainRecord(v)) return false;
-  const { modelEfforts, selectedReasoningEffort, googleConnection, officeCli, chatFeatures, turnStatus, recentHistory, turnSources, ...rest } = v as Record<string, unknown>;
+  const { modelEfforts, selectedReasoningEffort, googleConnection, cliConnectors, mcpConnections, chatFeatures, turnStatus, recentHistory, turnSources, ...rest } = v as Record<string, unknown>;
   if (!checkBotContextBase(rest)) return false;
   const context = rest as unknown as BotContextV1;
   if (Object.hasOwn(v, "googleConnection") && (googleConnection !== true || !context.negotiatedCaps.includes(BOT_CAP_GOOGLE_CONNECTION))) return false;
-  if (Object.hasOwn(v, "officeCli") && (!context.negotiatedCaps.includes(BOT_CAP_OFFICE_CLI) || !isBotOfficeCliContext(officeCli))) return false;
+  if (Object.hasOwn(v, "cliConnectors") && (!context.negotiatedCaps.includes(BOT_CAP_CLI_CONNECTORS) || !isBotCliConnectorsContext(cliConnectors))) return false;
+  if (Object.hasOwn(v, "mcpConnections") && (!context.negotiatedCaps.includes(BOT_CAP_MCP_CONNECTIONS) || !isBotMcpConnectionsContext(mcpConnections))) return false;
   if (Object.hasOwn(v, "turnStatus") && (turnStatus !== true || !context.negotiatedCaps.includes(BOT_CAP_TURN_STATUS))) return false;
   if (Object.hasOwn(v, "recentHistory") && (recentHistory !== true || !context.negotiatedCaps.includes(BOT_CAP_RECENT_HISTORY))) return false;
   if (Object.hasOwn(v, "turnSources") && (turnSources !== true || !context.negotiatedCaps.includes(BOT_CAP_TURN_SOURCES))) return false;
@@ -1069,9 +1078,15 @@ export function parseBotRpcArgs<M extends BotRpcMethod>(method: M, rawArgs: unkn
       return request as BotRpcArgsMap[M];
     }
 
-    case "bot/office-cli/connection": {
-      const request = parseBotOfficeCliConnectionRequest(args);
-      if (!request) throw new BotError("protocol/args-invalid", "invalid office CLI connection request");
+    case "bot/cli/connection": {
+      const request = parseBotCliConnectionRequest(args);
+      if (!request) throw new BotError("protocol/args-invalid", "invalid CLI connection request");
+      return request as BotRpcArgsMap[M];
+    }
+
+    case "bot/mcp/connection": {
+      const request = parseBotMcpConnectionRequest(args);
+      if (!request) throw new BotError("protocol/args-invalid", "invalid MCP connection request");
       return request as BotRpcArgsMap[M];
     }
 

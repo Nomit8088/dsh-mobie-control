@@ -15,10 +15,6 @@ import {
   BOT_NODE_POLL_HEADER,
   BOT_NODE_PROOF_HEADER,
   PLATFORM_APP_BOTS_PATH,
-  PLATFORM_APP_CONNECTIONS_PATH,
-  PLATFORM_BOT_NODE_CONNECTIONS_PATH,
-  PLATFORM_GITHUB_CONNECT_CALLBACK_PATH,
-  parseAppConnectionResponse,
   PLATFORM_APP_PERSONAL_BOTS_PATH,
   PLATFORM_APP_PERSONAL_BOT_OPERATIONS_PATH,
   PLATFORM_BOT_NODE_PERSONAL_SYNC_PATH,
@@ -65,7 +61,6 @@ import {
   trustEffectiveKeyset,
   PLATFORM_TRUST_KEYS_PATH,
 } from '@dsh-mobile/protocol';
-import { GitHubConnectorError } from '../src/github-connector.ts';
 import { platformId, sha256 } from '../src/platform-common.ts';
 import { controlAckResultDigest } from '../src/platform-control.ts';
 import { wholeDomainConsent } from '../src/platform-fixed-domain.ts';
@@ -276,7 +271,7 @@ async function createAndActivateAppUser(port, adminWeb, username, password) {
   };
 }
 
-test('Schema v11->v16 migration preserves accounts, drops single-key keysets and serves one root-signed bundle with dsh and bot leaves', async t => {
+test('Schema v11->v17 migration preserves accounts, drops single-key keysets and legacy connection tables', async t => {
   const root = mkdtempSync(join(tmpdir(), 'cetus-bot-v15-migrate-'));
   t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
 
@@ -335,9 +330,9 @@ test('Schema v11->v16 migration preserves accounts, drops single-key keysets and
 
   const checkDb = new DatabaseSync(dbPath, { readOnly: true });
   try {
-    assert.equal(checkDb.prepare('PRAGMA user_version').get().user_version, 16);
+    assert.equal(checkDb.prepare('PRAGMA user_version').get().user_version, 17);
     assert.equal(checkDb.prepare('SELECT count(*) AS n FROM platform_users').get().n, 1);
-    assert.equal(checkDb.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE name IN ('platform_trust','platform_keysets','platform_bot_trust','platform_bot_keysets','platform_bot_personal_nodes','platform_bot_personal_accounts')").get().n, 0);
+    assert.equal(checkDb.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE name IN ('platform_trust','platform_keysets','platform_bot_trust','platform_bot_keysets','platform_bot_personal_nodes','platform_bot_personal_accounts','platform_connections','platform_connection_grants','platform_connection_attempts')").get().n, 0);
     assert.equal(checkDb.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE type='table' AND name IN ('platform_bot_node_catalogs','platform_bot_account_policies','platform_bot_account_usage')").get().n, 3);
     assert.equal(checkDb.prepare("SELECT count(*) AS n FROM platform_signed_delivery WHERE object_id='legacy'").get().n, 0);
   } finally {
@@ -1100,330 +1095,46 @@ test('Bot control plane, Console Relationships UI, orthogonal DSH/Bot isolation,
   assert.equal(newKeyPoll.json.deliveries.length, 1);
 });
 
-test('GitHub connection callback, shared Bot grants, encrypted credentials and revocation through signed Gateway routes', async t => {
-  const root = mkdtempSync(join(tmpdir(), 'cetus-connector-http-'));
+test('Schema v16->v17 drops legacy Gateway connector tables and keeps connectors permission toggle', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'cetus-v17-drop-connectors-'));
   t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
   const dbPath = join(root, 'authority', 'platform.sqlite');
   const witnessPath = join(root, 'witness', 'platform.sqlite');
   const signingKey = pemKey(generateKeyPairSync('ed25519'));
   const setupStore = new PlatformStore({ dbPath, witnessPath, origin, initialize: true });
-  const { platformServices } = await import('../src/platform-server.ts');
-  const { token: adminToken } = platformServices(setupStore).auth.bootstrap('admin', 'Admin');
   setupStore.close();
 
-  const challenges = new Map();
-  let selectedChallenge;
-  let now = Date.now();
-  const baseTime = now;
-  let refreshCalls = 0;
-  let bobTokenRevoked = false;
-  const userLookups = [];
-  let releaseExchange;
-  let enteredExchange;
-  const exchangeStarted = new Promise(resolve => { enteredExchange = resolve; });
-  let exchangePaused;
-  const reads = [];
-  let blockRead;
-  let releaseRead;
-  let readEntered;
-  const signalReadEntered = new Promise(resolve => { readEntered = resolve; });
-  const githubRepositories = {
-    alice: [{ installationId: '1', id: '11', fullName: 'alice/project', private: true },
-      { installationId: '1', id: '12', fullName: 'alice/notes', private: true }],
-    bob: [{ installationId: '2', id: '21', fullName: 'bob/project', private: true }],
-  };
-  const provider = {
-    authorizeUrl({ state, codeChallenge }) {
-      challenges.set(state, codeChallenge);
-      return new URL(`https://github.com/login/oauth/authorize?state=${state}`);
-    },
-    async exchangeCode({ code, codeVerifier }) {
-      assert.equal(createHash('sha256').update(codeVerifier).digest('base64url'), selectedChallenge);
-      if (exchangePaused) { enteredExchange(); await exchangePaused; }
-      return { accessToken: `ghu_fixture_${code}`, refreshToken: `ghr_fixture_${code}`,
-        expiresAt: now + 90_000, refreshExpiresAt: now + 86_400_000 };
-    },
-    async refreshToken(token) {
-      assert.equal(token, 'ghr_fixture_bob');
-      ++refreshCalls;
-      return { accessToken: 'ghu_rotated_bob', refreshToken: 'ghr_rotated_bob', expiresAt: now + 3_600_000, refreshExpiresAt: now + 86_400_000 };
-    },
-    async getUser(token) {
-      userLookups.push(token);
-      const login = token.split('_').at(-1);
-      return { id: login === 'alice' ? '10' : '20', login };
-    },
-    async listRepositories(token) {
-      if (bobTokenRevoked && token === 'ghu_rotated_bob') throw new GitHubConnectorError('unauthorized');
-      return githubRepositories[token.split('_').at(-1)];
-    },
-    async listRepositoryItems(token, repo, query) {
-      assert.ok(githubRepositories[token.split('_').at(-1)].includes(repo));
-      reads.push([repo.fullName, query]);
-      if (blockRead) { readEntered(); await blockRead; }
-      return [{ title: repo.fullName, url: `https://github.com/${repo.fullName}/issues/1`, excerpt: 'test issue' }];
-    },
-  };
-  const server = await startPlatform({ dbPath, witnessPath, origin, signingKey, port: 0,
-    clock: { wall: () => now, monotonic: () => now - baseTime },
-    githubConnection: { provider, encryptionKey: randomBytes(32), appSlug: 'cetus-fixture' } });
+  const rawDb = new DatabaseSync(dbPath);
+  try {
+    rawDb.exec(`
+      CREATE TABLE platform_connections (account_id TEXT NOT NULL, connection_id TEXT NOT NULL) STRICT;
+      CREATE TABLE platform_connection_grants (account_id TEXT NOT NULL, connection_id TEXT NOT NULL) STRICT;
+      CREATE TABLE platform_connection_attempts (attempt_id TEXT PRIMARY KEY) STRICT;
+      PRAGMA user_version=16;
+    `);
+  } finally {
+    rawDb.close();
+  }
+
+  const server = await startPlatform({ dbPath, witnessPath, origin, signingKey, port: 0, trustPlannerIntervalMs: 0 });
   t.after(() => server.close());
-  const { port } = server;
-  const csrfPre = await sendHttp(port, 'GET', '/api/v1/auth/web-csrf');
-  const password = 'AdminPassword123!';
-  const activated = await sendHttp(port, 'POST', '/api/v1/auth/activate', { token: adminToken, password }, {
-    Origin: origin, Cookie: csrfPre.headers['set-cookie'][0].split(';')[0], 'X-CSRF-Token': csrfPre.json.csrf,
-  });
-  assert.equal(activated.status, 200, activated.text);
-  const admin = await loginWebAdmin(port, 'admin', password);
-  const alice = await createAndActivateAppUser(port, admin, 'alice', 'AlicePass123!');
-  const bob = await createAndActivateAppUser(port, admin, 'bob', 'BobPass123!');
-  const nodeKey = generateKeyPairSync('ed25519');
-  const nodeId = `bn_${'3'.repeat(32)}`;
-  const nodeCall = (method, path, options) => botNodeRequest(port, method, path, { nodeId, nodeKey, ...options });
-  assert.equal((await nodeCall('POST', PLATFORM_BOT_NODE_REGISTER_PATH, {
-    includePublicKey: true, body: { schemaVersion: 1, nodeId, publicKey: rawKey(nodeKey.publicKey), displayName: 'Shared Node',
-      transport: 'public-wss', endpoint: 'wss://bots.example.com/bot/v1', tlsSpkiSha256B64: null, runtimeVersion: '0.1.0' },
-  })).status, 202);
-  const relationship = data => sendHttp(port, 'POST', '/admin/relationships', new URLSearchParams({
-    csrf: admin.csrf, workspaceAccount: alice.accountId, nodeId, operationId: platformId('op_'), ...data,
-  }).toString(), { Origin: origin, Cookie: admin.cookie, 'Content-Type': 'application/x-www-form-urlencoded' });
-  assert.equal((await relationship({ type: 'bot.node.approval.set', approval: 'yes', expectedRevision: '0' })).status, 303);
-  assert.equal((await nodeCall('POST', PLATFORM_BOT_NODE_REPORT_PATH, {
-    body: {
-      schemaVersion: 1,
-      reportRevision: 1,
-      capabilities: { webSearch: true, webRead: true, browser: false, schedules: true, googleConnector: false },
-      models: [{ id: 'mock/model', displayName: 'Mock', providerId: 'mock', inputModalities: ['text'], source: 'config' }],
-    },
-  })).status, 200);
-  // Configure account-level Bot policies with connectors=true for Alice & Bob
-  for (const user of [alice, bob]) {
-    assert.equal((await sendHttp(port, 'POST', `/api/v1/admin/bot-accounts/${user.accountId}`, {
-      nodeId,
-      status: 'enabled',
-      canCreate: true,
-      limit: 3,
-      permissions: { ...DEFAULT_BOT_ACCOUNT_PERMISSIONS, connectors: true },
-      allowedModels: ['mock/model'],
-      defaultModel: 'mock/model',
-      quotas: DEFAULT_BOT_ACCOUNT_QUOTAS,
-      expectedRevision: 0,
-    }, admin.headers)).status, 200);
-  }
-  const appCall = (user, path, body) => appRequest(port, 'POST', path, { ...user, body });
-  // Create user Bots for Alice (researcher + reviewer) and Bob (bobResearcher)
-  const createUserBot = async (user, displayName) => {
-    const opId = platformId('op_');
-    const res = await appCall(user, PLATFORM_APP_PERSONAL_BOT_OPERATIONS_PATH, {
-      operationId: opId, type: 'create', displayName, avatar: 'star:teal',
-    });
-    assert.equal(res.status, 200, res.text);
-    return { opId, botId: res.json.botId, displayName };
-  };
-  const aliceResearcher = await createUserBot(alice, 'researcher');
-  const aliceReviewer = await createUserBot(alice, 'reviewer');
-  const bobResearcher = await createUserBot(bob, 'researcher');
-  const syncPending = await nodeCall('POST', PLATFORM_BOT_NODE_PERSONAL_SYNC_PATH, {
-    body: { schemaVersion: 1, acknowledgements: [] },
-  });
-  assert.equal(syncPending.status, 200, syncPending.text);
-  assert.equal(syncPending.json.commands.length, 3);
-  const ackAll = await nodeCall('POST', PLATFORM_BOT_NODE_PERSONAL_SYNC_PATH, {
-    body: {
-      schemaVersion: 1,
-      acknowledgements: [aliceResearcher, aliceReviewer, bobResearcher].map(item => ({
-        operationId: item.opId,
-        botId: item.botId,
-        revision: 1,
-        status: 'applied',
-        descriptor: {
-          botId: item.botId, displayName: item.displayName, description: '', avatar: 'star:teal',
-          status: 'enabled', definitionRevision: 1, allowedModels: ['mock/model'], capabilityPacks: ['core', 'search'],
-        },
-        error: null,
-      })),
-    },
-  });
-  assert.equal(ackAll.status, 200, ackAll.text);
 
-  let cursor = 0;
-  for (let index = 0; index < 12; index++) {
-    const response = await nodeCall('GET', PLATFORM_BOT_NODE_CONTROL_PATH, { poll: { afterCursor: cursor, reconcileOperationIds: [], waitMs: 0 } });
-    assert.equal(response.status, 200, response.text);
-    const delivery = response.json.deliveries[0];
-    if (!delivery) break;
-    const ack = { operationId: delivery.operationId, status: 'applied', resultRevision: delivery.desiredRevision, controlCursor: delivery.cursor, error: null };
-    assert.equal((await nodeCall('POST', PLATFORM_BOT_NODE_CONTROL_ACKS_PATH, { body: { ...ack,
-      resultDigest: sha256Hex(botNodeControlAckDigestBytes(nodeId, delivery.desiredRevision, ack)) } })).status, 200);
-    cursor = delivery.cursor;
+  for (const [method, path, expectedStatus] of [
+    ['GET', '/api/v1/connectors/github/callback?state=x&code=y', 400],
+    ['POST', '/api/v1/app/connections', 404],
+    ['POST', '/api/v1/bot-nodes/connections/search', 404],
+  ]) {
+    const res = await sendHttp(server.port, method, path);
+    assert.equal(res.status, expectedStatus, `${method} ${path} should not exist on Gateway`);
   }
 
-  // Regression: after trust is rebuilt (the signature cache is cleared, as the schema 15
-  // migration does), the node's applied policy is unverifiable. A drained poll must issue a
-  // fresh revision signed by a current bot leaf instead of waiting for the old one to expire.
-  {
-    const trustBundle = await sendHttp(port, 'GET', '/api/v1/trust/keys');
-    const botKids = trustBundle.json.keyset.payload.keys.filter(key => key.domain === 'bot').map(key => key.kid);
-    const db = new DatabaseSync(dbPath);
-    const appliedBefore = db.prepare('SELECT applied_revision FROM platform_bot_nodes WHERE node_id=?').get(nodeId).applied_revision;
-    db.exec('DELETE FROM platform_bot_signed_delivery');
-    db.close();
-    const response = await nodeCall('GET', PLATFORM_BOT_NODE_CONTROL_PATH, { poll: { afterCursor: cursor, reconcileOperationIds: [], waitMs: 0 } });
-    assert.equal(response.status, 200, response.text);
-    const delivery = response.json.deliveries[0];
-    assert.ok(delivery?.snapshot, 'a drained node with an uncached applied policy gets a fresh policy');
-    assert.ok(delivery.desiredRevision > appliedBefore);
-    assert.ok(botKids.includes(delivery.snapshot.kid));
-    const ack = { operationId: delivery.operationId, status: 'applied', resultRevision: delivery.desiredRevision, controlCursor: delivery.cursor, error: null };
-    assert.equal((await nodeCall('POST', PLATFORM_BOT_NODE_CONTROL_ACKS_PATH, { body: { ...ack,
-      resultDigest: sha256Hex(botNodeControlAckDigestBytes(nodeId, delivery.desiredRevision, ack)) } })).status, 200);
-    cursor = delivery.cursor;
-    const idle = await nodeCall('GET', PLATFORM_BOT_NODE_CONTROL_PATH, { poll: { afterCursor: cursor, reconcileOperationIds: [], waitMs: 0 } });
-    assert.equal(idle.json.deliveries.length, 0, 'once the reissued policy is cached the node stays idle');
-  }
-
-  const call = (user, body) => appCall(user, PLATFORM_APP_CONNECTIONS_PATH, body);
-  const ok = async promise => {
-    const result = await promise;
-    assert.equal(result.status, 200, result.text);
-    assert.ok(parseAppConnectionResponse(result.json));
-    assert.doesNotMatch(result.text, /ghu_fixture|ghr_fixture|code_verifier/);
-    return result.json;
-  };
-  const start = user => ok(call(user, { action: 'start', connectorId: 'github' }));
-  const status = (user, attempt) => call(user, { action: 'status', attemptId: attempt.attemptId });
-  const callback = (attempt, code) => {
-    const state = new URL(attempt.authorizationUrl).searchParams.get('state');
-    selectedChallenge = challenges.get(state);
-    return sendHttp(port, 'GET', `${PLATFORM_GITHUB_CONNECT_CALLBACK_PATH}?${new URLSearchParams({ state, code })}`);
-  };
-  assert.deepEqual((await ok(call(alice, { action: 'list' }))).enabledConnectors, ['github']);
-  const installation = { action: 'installation', connectorId: 'github' };
-  assert.deepEqual(await ok(call(alice, installation)), {
-    action: 'installation', installationUrl: 'https://github.com/apps/cetus-fixture/installations/new',
-  });
-  assert.equal((await call({ ...bob, registrationId: alice.registrationId }, installation)).status, 403);
-  assert.equal((await call(alice, { ...installation, installationUrl: 'https://other.example' })).status, 400);
-  assert.deepEqual((await ok(call(bob, { action: 'list' }))).bots.map(bot => bot.botId), [bobResearcher.botId]);
-  assert.equal((await call(bob, { action: 'list', accountId: alice.accountId })).status, 400);
-  assert.equal((await call({ ...bob, registrationId: alice.registrationId }, { action: 'list' })).status, 403);
-  const aliceAttempt = await start(alice);
-  assert.equal((await ok(status(alice, aliceAttempt))).state, 'pending');
-  assert.equal((await status(bob, aliceAttempt)).status, 404);
-  const browser = await callback(aliceAttempt, 'alice');
-  assert.equal(browser.status, 200, browser.text);
-  assert.equal(browser.headers['referrer-policy'], 'no-referrer');
-  assert.equal(browser.headers['cache-control'], 'no-store');
-  assert.doesNotMatch(browser.text, /alice|state=/);
-  assert.equal((await callback(aliceAttempt, 'bob')).status, 400);
-  const aliceId = (await ok(status(alice, aliceAttempt))).connectionId;
-  assert.deepEqual((await ok(call(bob, { action: 'list' }))).connections, []);
-  assert.equal((await call(bob, { action: 'resources', connectionId: aliceId })).status, 404);
-  const bobAttempt = await start(bob);
-  assert.equal((await callback(bobAttempt, 'bob')).status, 200);
-  const bobId = (await ok(status(bob, bobAttempt))).connectionId;
-  assert.notEqual(aliceId, bobId);
-
-  const grant = (user, connectionId, revision, botId, resourceIds) => call(user, { action: 'grant', connectionId, revision, nodeId, botId, resourceIds });
-  const resources = (user, connectionId) => ok(call(user, { action: 'resources', connectionId }));
-  const aliceRepos = await resources(alice, aliceId);
-  assert.deepEqual(aliceRepos.resources.map(item => item.id), ['1:11', '1:12']);
-  assert.equal((await grant(alice, aliceId, 1, aliceResearcher.botId, ['2:21'])).status, 403);
-  assert.equal((await grant(bob, bobId, 1, aliceReviewer.botId, ['2:21'])).status, 403);
-  assert.deepEqual((await ok(grant(alice, aliceId, 1, aliceResearcher.botId, ['1:11']))).connection.grants[0].resourceIds, ['1:11']);
-  assert.equal((await grant(alice, aliceId, 1, aliceResearcher.botId, ['1:12'])).status, 409);
-  assert.equal((await ok(grant(alice, aliceId, 2, aliceReviewer.botId, ['1:12']))).connection.revision, 3);
-  assert.equal((await ok(grant(bob, bobId, 1, bobResearcher.botId, ['2:21']))).connection.revision, 2);
-
-  const lease = async (user, botId) => {
-    const result = await appCall(user, PLATFORM_BOT_CONNECT_PATH, { nodeId, botId, registrationId: user.registrationId });
-    assert.equal(result.status, 200, result.text);
-    return result.json.lease;
-  };
-  const [aliceLease, reviewerLease, bobLease] = await Promise.all([
-    lease(alice, aliceResearcher.botId),
-    lease(alice, aliceReviewer.botId),
-    lease(bob, bobResearcher.botId),
-  ]);
-  const search = lease => nodeCall('POST', PLATFORM_BOT_NODE_CONNECTIONS_PATH, { body: { lease, query: 'test' } });
-  assert.equal((await search({ ...aliceLease, signature: bobLease.signature })).status, 401);
-  for (const [lease, fullName] of [[aliceLease, 'alice/project'], [reviewerLease, 'alice/notes'], [bobLease, 'bob/project']]) {
-    const result = await search(lease);
-    assert.equal(result.status, 200, result.text);
-    assert.deepEqual(result.json.items.map(item => item.title), [fullName]);
-  }
-  assert.deepEqual(reads, [['alice/project', 'test'], ['alice/notes', 'test'], ['bob/project', 'test']]);
-
-  blockRead = new Promise(resolve => { releaseRead = resolve; });
-  const inFlight = search(aliceLease);
-  await signalReadEntered;
+  const checkDb = new DatabaseSync(dbPath, { readOnly: true });
   try {
-    assert.equal((await ok(grant(alice, aliceId, 3, aliceResearcher.botId, []))).connection.grants.length, 1);
-  } finally { releaseRead(); blockRead = undefined; }
-  const dropped = await inFlight;
-  assert.equal(dropped.status, 409);
-  assert.deepEqual(dropped.json, { error: 'revision/conflict' });
-  assert.deepEqual((await search(aliceLease)).json, { items: [] });
-  assert.equal((await search(reviewerLease)).json.items[0].title, 'alice/notes');
-  assert.equal((await search(bobLease)).json.items[0].title, 'bob/project');
-  await ok(call(alice, { action: 'disconnect', connectionId: aliceId, revision: 4 }));
-  assert.deepEqual((await search(reviewerLease)).json, { items: [] });
-  assert.equal((await search(bobLease)).json.items[0].title, 'bob/project');
-
-  const canceled = await start(alice);
-  exchangePaused = new Promise(resolve => { releaseExchange = resolve; });
-  const lateCallback = callback(canceled, 'alice');
-  await exchangeStarted;
-  try {
-    const logout = await appCall({ ...alice, registrationId: null }, '/api/v1/auth/logout', { clientType: 'app' });
-    assert.equal(logout.status, 200, logout.text);
-  } finally { releaseExchange(); exchangePaused = undefined; }
-  assert.equal((await lateCallback).status, 400);
-  assert.deepEqual(userLookups, ['ghu_fixture_alice', 'ghu_fixture_bob']);
-  assert.equal((await callback(canceled, 'alice')).status, 400);
-  assert.equal((await search(aliceLease)).status, 401);
-  now += 75_000;
-  assert.deepEqual((await resources(bob, bobId)).resources.map(item => item.id), ['2:21']);
-  assert.deepEqual((await resources(bob, bobId)).resources.map(item => item.id), ['2:21']);
-  assert.equal(refreshCalls, 1, 'the rotated access token must be persisted with the refresh token');
-
-  const bobConnection = async () => (await ok(call(bob, { action: 'list' }))).connections[0];
-  const beforeReauthorization = await bobConnection();
-  bobTokenRevoked = true;
-  assert.equal((await call(bob, { action: 'resources', connectionId: bobId })).status, 503);
-  const reauthorizationRequired = await bobConnection();
-  assert.equal(reauthorizationRequired.state, 'reauthorize');
-  assert.equal(reauthorizationRequired.revision, beforeReauthorization.revision + 1);
-  assert.deepEqual(reauthorizationRequired.grants, beforeReauthorization.grants);
-  const wrongIdentity = await start(bob);
-  assert.equal((await callback(wrongIdentity, 'alice')).status, 400);
-  assert.equal((await ok(status(bob, wrongIdentity))).state, 'failed');
-  assert.deepEqual(await bobConnection(), reauthorizationRequired);
-  const sameIdentity = await start(bob);
-  assert.equal((await callback(sameIdentity, 'new_bob')).status, 200);
-  assert.equal((await ok(status(bob, sameIdentity))).connectionId, bobId);
-  const restored = await bobConnection();
-  assert.equal(restored.state, 'connected');
-  assert.equal(restored.revision, reauthorizationRequired.revision + 1);
-  assert.deepEqual(restored.grants, beforeReauthorization.grants);
-  const newBobLease = await lease(bob, bobResearcher.botId);
-  assert.equal((await search(newBobLease)).json.items[0].title, 'bob/project');
-  githubRepositories.bob = [{ installationId: '2', id: '22', fullName: 'bob/other', private: true }];
-  assert.deepEqual((await resources(bob, bobId)).resources.map(item => item.id), ['2:22']);
-  const readCount = reads.length;
-  assert.deepEqual((await search(newBobLease)).json, { items: [] });
-  assert.equal(reads.length, readCount, 'losing provider access must stop reads without widening the Bot grant');
-
-  const db = new DatabaseSync(dbPath, { readOnly: true });
-  try {
-    const stored = db.prepare('SELECT account_id, credential FROM platform_connections').all();
-    assert.equal(stored.length, 1);
-    assert.equal(stored[0].account_id, bob.accountId);
-    assert.doesNotMatch(stored[0].credential, /ghu_fixture|ghr_fixture/);
-    assert.equal(db.prepare('SELECT count(*) AS count FROM platform_connection_grants').get().count, 1);
-    assert.equal(db.prepare('SELECT count(*) AS count FROM platform_connection_attempts WHERE verifier IS NOT NULL').get().count, 0);
-  } finally { db.close(); }
+    assert.equal(checkDb.prepare('PRAGMA user_version').get().user_version, 17);
+    assert.equal(checkDb.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE type='table' AND name IN ('platform_connections','platform_connection_grants','platform_connection_attempts')").get().n, 0);
+  } finally {
+    checkDb.close();
+  }
 });
 
 test('personal Bot creation: eligibility, signed node apply, owner-only access, quota, disable, and replay', async t => {

@@ -18,16 +18,18 @@ import {
   BOT_ALLOWED_ATTACHMENT_MIME_TYPES,
   BOT_DEFAULT_LIMITS,
   BOT_CAP_CHAT_FEATURES,
+  BOT_CAP_CLI_CONNECTORS,
   BOT_CAP_GOOGLE_CONNECTION,
-  BOT_CAP_OFFICE_CLI,
+  BOT_CAP_MCP_CONNECTIONS,
   BOT_CAP_PERSONAL_SETTINGS,
   BOT_CAP_REASONING,
   BOT_CAP_RECENT_HISTORY,
   BOT_CAP_TURN_STATUS,
   BOT_REASONING_EFFORTS,
   BotError,
+  parseBotCliConnectionResponse,
   parseBotGoogleConnectionResponse,
-  parseBotOfficeCliConnectionResponse,
+  parseBotMcpConnectionResponse,
   parseBotPersonalMutation,
   parseBotPersonalSettings,
   parseBotTurnStatusResponse,
@@ -39,6 +41,8 @@ import {
   type AppBotDirectoryItem,
   type BotAccessRevokedReason,
   type BotAttachmentRef,
+  type BotCliConnectionRequest,
+  type BotCliConnectionResponse,
   type BotConfirmDecision,
   type BotConnectorHint,
   type BotReasoningEffort,
@@ -47,8 +51,8 @@ import {
   type BotDeliverableSummary,
   type BotGoogleConnectionRequest,
   type BotGoogleConnectionResponse,
-  type BotOfficeCliConnectionRequest,
-  type BotOfficeCliConnectionResponse,
+  type BotMcpConnectionRequest,
+  type BotMcpConnectionResponse,
   type BotHistoryItem,
   type BotHistoryPage,
   type BotPendingConfirmation,
@@ -1939,14 +1943,14 @@ export class BotStore {
     return result;
   }
 
-  isCurrentOfficeCliConnection(context: BotContextV1): boolean {
+  isCurrentCliConnection(context: BotContextV1): boolean {
     const conn = this.connection;
     return conn?.context === context
       && conn.isOpen()
       && this.snapshot.active?.connectionState === "connected"
       && this.snapshot.active.context === context
-      && context.officeCli !== undefined
-      && context.negotiatedCaps.includes(BOT_CAP_OFFICE_CLI)
+      && context.cliConnectors !== undefined
+      && context.negotiatedCaps.includes(BOT_CAP_CLI_CONNECTORS)
       && this.registration?.registrationId === context.registrationId
       && this.registration.epoch === context.authEpoch.registration
       && this.owner !== null
@@ -1954,21 +1958,54 @@ export class BotStore {
       && platformGenerationMatches(conn.generation, this.options.account.currentGeneration());
   }
 
-  async officeCliConnection(
+  async cliConnection(
     context: BotContextV1,
-    request: BotOfficeCliConnectionRequest,
+    request: BotCliConnectionRequest,
     signal?: AbortSignal,
-  ): Promise<BotOfficeCliConnectionResponse> {
+  ): Promise<BotCliConnectionResponse> {
     const conn = this.connection;
-    if (!conn || signal?.aborted || !this.isCurrentOfficeCliConnection(context)) {
-      throw new BotError("capability/unavailable", "Office CLI settings require the current Bot connection");
+    if (!conn || signal?.aborted || !this.isCurrentCliConnection(context)) {
+      throw new BotError("capability/unavailable", "CLI connector settings require the current Bot connection");
     }
-    const raw = await conn.rpc("bot/office-cli/connection", request, { signal });
-    if (signal?.aborted || !this.isCurrentOfficeCliConnection(context)) {
-      throw new BotError("turn/cancelled", "Office CLI settings connection changed");
+    const raw = await conn.rpc("bot/cli/connection", request, { signal });
+    if (signal?.aborted || !this.isCurrentCliConnection(context)) {
+      throw new BotError("turn/cancelled", "CLI connector settings connection changed");
     }
-    const result = parseBotOfficeCliConnectionResponse(raw);
-    if (!result || result.action !== request.action) throw new Error("Invalid office CLI connection response");
+    const result = parseBotCliConnectionResponse(raw);
+    if (!result || result.action !== request.action) throw new Error("Invalid CLI connector response");
+    return result;
+  }
+
+  isCurrentMcpConnection(context: BotContextV1): boolean {
+    const conn = this.connection;
+    return conn?.context === context
+      && conn.isOpen()
+      && this.snapshot.active?.connectionState === "connected"
+      && this.snapshot.active.context === context
+      && context.mcpConnections?.enabled === true
+      && context.negotiatedCaps.includes(BOT_CAP_MCP_CONNECTIONS)
+      && this.registration?.registrationId === context.registrationId
+      && this.registration.epoch === context.authEpoch.registration
+      && this.owner !== null
+      && sameSession(this.owner, this.options.account.getAuthorizedSession())
+      && platformGenerationMatches(conn.generation, this.options.account.currentGeneration());
+  }
+
+  async mcpConnection(
+    context: BotContextV1,
+    request: BotMcpConnectionRequest,
+    signal?: AbortSignal,
+  ): Promise<BotMcpConnectionResponse> {
+    const conn = this.connection;
+    if (!conn || signal?.aborted || !this.isCurrentMcpConnection(context)) {
+      throw new BotError("capability/unavailable", "MCP connector settings require the current Bot connection");
+    }
+    const raw = await conn.rpc("bot/mcp/connection", request, { signal });
+    if (signal?.aborted || !this.isCurrentMcpConnection(context)) {
+      throw new BotError("turn/cancelled", "MCP connector settings connection changed");
+    }
+    const result = parseBotMcpConnectionResponse(raw);
+    if (!result || result.action !== request.action) throw new Error("Invalid MCP connector response");
     return result;
   }
 

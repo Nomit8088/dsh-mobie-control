@@ -60,10 +60,56 @@ interface GoogleAttempt {
   readonly controller: AbortController;
 }
 
-export type BotGoogleToolRequest = { readonly service: BotGoogleService } & (
-  | { readonly action: "search"; readonly query: string }
-  | { readonly action: "read"; readonly id: string }
-);
+export type BotGoogleToolRequest =
+  | { readonly action: "search"; readonly service: BotGoogleService; readonly query: string }
+  | { readonly action: "read"; readonly service: BotGoogleService; readonly id: string }
+  | {
+      readonly action: "send" | "create_draft";
+      readonly service: "gmail";
+      readonly to: string;
+      readonly subject: string;
+      readonly body: string;
+      readonly cc?: string;
+      readonly bcc?: string;
+      readonly threadId?: string;
+      readonly inReplyTo?: string;
+    }
+  | {
+      readonly action: "create_event";
+      readonly service: "calendar";
+      readonly summary: string;
+      readonly start: string;
+      readonly end: string;
+      readonly description?: string;
+      readonly location?: string;
+      readonly attendees?: readonly string[];
+    }
+  | {
+      readonly action: "update_event";
+      readonly service: "calendar";
+      readonly id: string;
+      readonly summary?: string;
+      readonly start?: string;
+      readonly end?: string;
+      readonly description?: string;
+      readonly location?: string;
+    }
+  | { readonly action: "delete_event"; readonly service: "calendar"; readonly id: string }
+  | {
+      readonly action: "create_file";
+      readonly service: "drive";
+      readonly name: string;
+      readonly content: string;
+      readonly mimeType?: string;
+      readonly parentId?: string;
+    }
+  | {
+      readonly action: "update_file";
+      readonly service: "drive";
+      readonly id: string;
+      readonly content: string;
+      readonly mimeType?: string;
+    };
 
 const digest = (value: string) => createHash("sha256").update(value).digest("base64url");
 const orderedServices = (values: readonly BotGoogleService[]) => BOT_GOOGLE_SERVICES.filter(service => values.includes(service));
@@ -144,8 +190,9 @@ export class BotGoogleConnections {
 
   private grantServices(record: StoredConnection, session: BotAuthenticatedSession): readonly BotGoogleService[] {
     if (!this.currentEpoch(record, session)) return [];
-    const grant = record.grants.find(item => item.botId === session.botId && item.epoch === session.authEpoch.botGrant);
-    return record.services.filter(service => grant?.services.includes(service));
+    const override = record.grants.find(item => item.botId === session.botId && item.epoch === session.authEpoch.botGrant);
+    if (!override) return record.services;
+    return record.services.filter(service => override.services.includes(service));
   }
 
   private view(session: BotAuthenticatedSession, key: string): BotGoogleConnection | null {
@@ -179,7 +226,12 @@ export class BotGoogleConnections {
           throw new BotError("permission/denied", "Google authorization is required for those services");
         }
         const grants = record.grants.filter(grant => grant.botId !== session.botId);
-        if (request.services.length > 0) grants.push({ botId: session.botId, epoch: session.authEpoch.botGrant, services: orderedServices(request.services) });
+        const nextServices = orderedServices(request.services);
+        const matchesAll = nextServices.length === record.services.length
+          && record.services.every(service => nextServices.includes(service));
+        if (!matchesAll) {
+          grants.push({ botId: session.botId, epoch: session.authEpoch.botGrant, services: nextServices });
+        }
         this.save(key, row, { ...record, grants }, true);
         return { action: request.action, connection: this.view(session, key) };
       }
@@ -277,8 +329,7 @@ export class BotGoogleConnections {
   }
 
   private restrictGrants(grants: readonly GoogleBotGrant[], permitted: readonly BotGoogleService[]): GoogleBotGrant[] {
-    return grants.map(grant => ({ ...grant, services: grant.services.filter(service => permitted.includes(service)) }))
-      .filter(grant => grant.services.length > 0);
+    return grants.map(grant => ({ ...grant, services: grant.services.filter(service => permitted.includes(service)) }));
   }
 
   private tokenFields(tokens: GoogleOAuthTokens, refreshToken: string) {
@@ -344,9 +395,19 @@ export class BotGoogleConnections {
       signal.throwIfAborted();
       ({ record } = this.granted(session, key, service, revision));
     }
-    const invoke = () => request.action === "search"
-      ? this.#api.search(record.accessToken, service, request.query, signal)
-      : this.#api.read(record.accessToken, service, request.id, signal);
+    const invoke = () => {
+      switch (request.action) {
+        case "search": return this.#api.search(record.accessToken, request.service, request.query, signal);
+        case "read": return this.#api.read(record.accessToken, request.service, request.id, signal);
+        case "send": return this.#api.sendMail(record.accessToken, request, signal);
+        case "create_draft": return this.#api.createDraft(record.accessToken, request, signal);
+        case "create_event": return this.#api.createCalendarEvent(record.accessToken, request, signal);
+        case "update_event": return this.#api.updateCalendarEvent(record.accessToken, request, signal);
+        case "delete_event": return this.#api.deleteCalendarEvent(record.accessToken, request.id, signal);
+        case "create_file": return this.#api.createDriveFile(record.accessToken, request, signal);
+        case "update_file": return this.#api.updateDriveFile(record.accessToken, request, signal);
+      }
+    };
     let result;
     try {
       result = await invoke();

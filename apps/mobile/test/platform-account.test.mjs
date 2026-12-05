@@ -41,7 +41,6 @@ import {
   PLATFORM_INSTANCE_PRESENCE_HEADER,
   PLATFORM_INSTANCE_PRESENCE_VERSION,
   PLATFORM_APP_PROFILE_PATH,
-  PLATFORM_APP_CONNECTIONS_PATH,
   PLATFORM_APP_PROFILE_NAME_PATH,
   PLATFORM_APP_PROFILE_PASSWORD_PATH,
   parsePlatformProfileNameRequest,
@@ -145,7 +144,6 @@ const ROUTES = new Map([
   ["/api/v1/app/instances", ["app-register", "GET"]],
   ["/api/v1/app/registrations", ["app-register", "GET"]],
   [PLATFORM_APP_PROFILE_PATH, ["app-register", "GET"]],
-  [PLATFORM_APP_CONNECTIONS_PATH, ["app-register", "POST"]],
   [PLATFORM_APP_PROFILE_NAME_PATH, ["app-register", "POST"]],
   [PLATFORM_APP_PROFILE_PASSWORD_PATH, ["app-register", "POST"]],
   ["/api/v1/business-leases", ["lease-request", "POST"]],
@@ -259,7 +257,7 @@ class FakeGateway {
 
   createChallenge(req, body) {
     const route = ROUTES.get(body.path);
-    if (!route || (body.path === PLATFORM_APP_CONNECTIONS_PATH && !this.connectionResponse)) throw new HttpError(400, "request/invalid");
+    if (!route) throw new HttpError(400, "request/invalid");
     const [purpose, method] = route;
     let session = null;
     if (purpose !== "app-login") {
@@ -608,13 +606,6 @@ class FakeGateway {
         }
         const { accountEpoch, ...profile } = this.accountView(session.accountId);
         return { status: 200, body: profile };
-      }
-      case PLATFORM_APP_CONNECTIONS_PATH: {
-        const registration = this.registrations.get(verified.identity.registrationId);
-        if (!registration || registration.accountId !== session.accountId || registration.deviceId !== session.deviceId
-          || registration.deviceKeyFingerprint !== session.fingerprint || registration.approval !== "approved"
-          || registration.status !== "enabled") throw new HttpError(403, "device/not-approved");
-        return { status: 200, body: this.connectionResponse(body, session) };
       }
       case "/api/v1/registrations/phones":
         return this.handleRegister(session, body ?? {});
@@ -1028,74 +1019,6 @@ test("native profile: validates inputs, updates the profile and fences a delayed
     const { client: restart } = await makeClient({ ...options, bootId: "renamed-cache" });
     assert.ok((await restart.init()).ok);
     assert.equal(restart.getAccountDisplayName(), "海鲸🐋");
-  });
-});
-
-test("app connections: legacy fallback, device proof, response correlation and login/registration fences", async () => {
-  await withGateway({}, async gateway => {
-    gateway.addAccount("alice", "password", "Alice");
-    gateway.addAccount("bob", "password", "Bob");
-    const { client, transport } = await makeClient({ gateway, clock: gateway.clock, store: makeStore(),
-      seed: await makeSeedIdentity(), platformId: gateway.issuer });
-    assert.ok((await client.init()).ok);
-    const login = await client.login({ username: "alice", password: "password" });
-    assert.ok(login.ok);
-    const registration = await client.registerPhone({});
-    assert.ok(registration.ok);
-    const registrationId = registration.value.registrationId;
-    assert.deepEqual(await client.appConnectionRequest(registrationId, { action: "list" }), { ok: true, value: null });
-    const installation = { action: "installation", connectorId: "github" };
-    assert.deepEqual(await client.appConnectionRequest(registrationId, installation), { ok: true, value: null });
-
-    const connectionId = `conn_${b64urlEncode(randomBytes(16))}`;
-    const attemptId = `cat_${b64urlEncode(randomBytes(16))}`;
-    const otherConnectionId = `conn_${b64urlEncode(randomBytes(16))}`;
-    const list = { action: "list", enabledConnectors: ["github"], connections: [], bots: [] };
-    const installResponse = { action: "installation", installationUrl: "https://github.com/apps/cetus-demo/installations/new" };
-    gateway.connectionResponse = ({ action }, session) => {
-      assert.equal(session.accountId, login.value.accountId);
-      if (action === "list") return list;
-      if (action === "installation") return installResponse;
-      if (action === "start") return { action, attemptId, expiresAt: gateway.now() + 30_000,
-        authorizationUrl: "https://github.com/login/oauth/authorize?state=demo" };
-      return { action: "resources", connectionId: otherConnectionId, revision: 1, resources: [] };
-    };
-    assert.deepEqual(await client.appConnectionRequest(registrationId, { action: "list" }), { ok: true, value: list });
-    assert.deepEqual(await client.appConnectionRequest(registrationId, installation), { ok: true, value: installResponse });
-    const listWire = gateway.requestLog.find(record => record.path === PLATFORM_APP_CONNECTIONS_PATH);
-    assert.deepEqual(JSON.parse(listWire.body), { action: "list" });
-    assert.equal(JSON.parse(fromUtf8(b64urlDecode(listWire.headers["x-platform-identity"]))).registrationId, registrationId);
-    assert.equal((await client.appConnectionRequest(`reg_${b64urlEncode(randomBytes(16))}`, { action: "list" })).status, 403);
-    assert.equal((await client.appConnectionRequest(registrationId, { action: "start", connectorId: "github" })).value.attemptId, attemptId);
-    assert.equal((await client.appConnectionRequest(registrationId, { action: "resources", connectionId })).error, "invalid-response");
-    assert.equal((await client.appConnectionRequest(registrationId, { action: "status", attemptId })).error, "invalid-response");
-    const before = gateway.requestLog.filter(record => record.path === PLATFORM_APP_CONNECTIONS_PATH).length;
-    let checks = 0;
-    const changedRegistration = await client.appConnectionRequest(registrationId, { action: "list" }, {
-      registrationIsCurrent: () => ++checks < 3,
-    });
-    assert.equal(changedRegistration.error, "stale-generation");
-    assert.equal(gateway.requestLog.filter(record => record.path === PLATFORM_APP_CONNECTIONS_PATH).length, before);
-
-    const responded = Promise.withResolvers();
-    const release = Promise.withResolvers();
-    const request = transport.request.bind(transport);
-    transport.request = async input => {
-      const response = await request(input);
-      if (input.path === PLATFORM_APP_CONNECTIONS_PATH) {
-        responded.resolve();
-        await release.promise;
-      }
-      return response;
-    };
-    const oldRead = client.appConnectionRequest(registrationId, { action: "list" });
-    await responded.promise;
-    try {
-      const bob = await client.login({ username: "bob", password: "password" });
-      assert.ok(bob.ok);
-      assert.notEqual(bob.value.accountId, login.value.accountId);
-    } finally { release.resolve(); }
-    assert.equal((await oldRead).error, "stale-generation");
   });
 });
 

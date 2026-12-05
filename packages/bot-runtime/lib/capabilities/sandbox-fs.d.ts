@@ -49,6 +49,11 @@ export declare class BotSandboxFs {
      */
     ensureConfinedSubdir(scope: BotSandboxScope, relDir: string): Promise<string>;
     /**
+     * Confines and creates an account-level subdirectory under `<dataDir>/accounts/<accountId>/<relDir>`,
+     * kept outside every Bot's artifact directories (`bots/<botId>/users/<accountId>/`).
+     */
+    ensureAccountConfinedSubdir(accountId: string, relDir: string): Promise<string>;
+    /**
      * Reads a file relative to the user's sandbox root using segment-by-segment `lstat` +
      * `realpath` containment + `O_NOFOLLOW` + `fstat`. Rejects traversal & symlink escapes.
      */

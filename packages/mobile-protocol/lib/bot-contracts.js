@@ -1,5 +1,6 @@
 /** Shared Bot identities, signed envelopes, and business data types. */
-import {} from "./bot-office-cli.js";
+import {} from "./bot-cli-connectors.js";
+import {} from "./bot-mcp.js";
 import {} from "./bot-turn-sources.js";
 import { platformDataSnapshot, platformParseData } from "./platform-data.js";
 import { checkPlatformWindow, platformCanonicalJson } from "./platform-sign.js";
@@ -145,7 +146,10 @@ export const BOT_ERROR_DEFINITIONS = {
     "permission/denied": { retryable: false, message: "bot authorization denied or revoked" },
     "personal/settings-conflict": { retryable: false, message: "personal bot instructions changed since they were loaded" },
     "google/connection-conflict": { retryable: false, message: "Google connection changed since it was loaded" },
-    "office-cli/connection-conflict": { retryable: false, message: "Office CLI connection changed since it was loaded" },
+    "cli/connection-conflict": { retryable: false, message: "CLI connection changed since it was loaded" },
+    "mcp/connection-conflict": { retryable: false, message: "MCP server configuration changed since it was loaded" },
+    "mcp/oauth-unsupported": { retryable: false, message: "MCP server does not support automatic OAuth discovery" },
+    "mcp/limit-exceeded": { retryable: false, message: "maximum custom MCP servers reached for this account" },
     "authority/unavailable": { retryable: true, message: "fresh signed node policy unavailable" },
     "bot/personal-limit": { retryable: false, message: "personal bot count limit reached" },
     "bot/personal-unavailable": { retryable: true, message: "personal bot template or node is currently unavailable" },

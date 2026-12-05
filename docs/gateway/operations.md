@@ -98,28 +98,15 @@ Gateway 从旧版本升级到 schema 16 时会在事务中创建账号级 Bot �
 「Bot 与节点」（`/console/bots`）统一展示已登记 Bot 节点与物理能力/已上报模型池（含 Magpie 自动发现与静态配置计数）、全站账号 Bot 策略与今日 UTC 用量总览，以及全部用户 Bot 清单。进入账号详情的「Bot 权限」标签页（`/console/users/<accountId>#tab-bots`）或调用 JSON 管理 API（`GET/POST /api/v1/admin/bot-accounts/<accountId>`）可配置单账号的完整策略：
 
 - **托管节点与自建名额**：选择已批准且启用的 Bot 节点、开启/停用该账号的 Bot 总开关、设置是否允许新建及 Bot 数量上限（1–32）。该账号名下已有 Bot 后，须先删除全部 Bot 方可更换托管节点，避免节点侧用量与定义账本失配。
-- **功能权限（账号级）**：基础对话与附件（`core`）随账号启用自动开放；宿主 Shell 与脚本执行永久禁止。管理员按账号分别勾选 `search`（联网搜索与网页读取）、`browser`（受控只读浏览器）、`schedules`（定时任务与审批）、`connectors`（GitHub 与 Google Workspace 只读连接器），生效时与节点物理能力取交集。
+- **功能权限（账号级）**：基础对话与附件（`core`）随账号启用自动开放；宿主 Shell 与脚本执行永久禁止。管理员按账号分别勾选 `search`（联网搜索与网页读取）、`browser`（受控只读浏览器）、`schedules`（定时任务与审批）、`connectors`（Bot 节点侧应用连接器与自定义远程 MCP 总开关），生效时与节点物理能力取交集。
 - **可用模型分配**：从所选节点已上报的模型池中勾选分配给该账号的 `allowedModels` 并指定 `defaultModel`（或留空自动取首个已分配模型）。模型密钥与默认提示词始终留在 `bot-runtime` 本地，不上传 Gateway。
 - **每日配额与今日 UTC 用量**：按账号配置每日最大 Token 量、最大回合数、最大搜索次数、最大浏览器页数、单回合浏览器分钟上限、活跃定时任务数上限与定时任务最小间隔；配额每日 UTC 00:00 自动重置并由账号下全部 Bot 共享。页面与总览实时展示节点上报的脱敏今日 UTC 计数。
 - **单只 Bot 生命周期处置**：表格按 Bot 列出所属节点、创建时间、状态（「正在准备」「可使用」「创建失败」「已停用」「正在删除」「已删除」）、最近操作 ID 与处置入口。管理员可「停用此 Bot」立即收回访问权并挂起在途任务，也可对已停用 Bot 点「重新启用」恢复访问；「禁止新建」只阻止创建新 Bot，现有 Bot 继续可用。
 - 排查创建卡在「正在准备」时，先核对节点在线状态与账号策略是否启用，再查看 `platform_bot_personal_operations` 的 `status`、`ack_hash` 与审计事件 `bot.personal.*`、`bot.account.policy.set`。旧操作与新修订冲突时，节点 ACK 会记录 `revision-conflict`，不要手工改库。
 
-## GitHub 连接器
+## 应用连接器架构说明
 
-1. 在 GitHub 创建 GitHub App，启用短期用户访问令牌及刷新令牌。仓库权限选 `Issues: Read-only`、`Pull requests: Read-only`，保留 GitHub 的 `Metadata: Read-only`。用户或组织管理员将 GitHub App 安装到选定仓库。OAuth 回调地址使用 `CETUS_PLATFORM_ORIGIN` 加 `/api/v1/connectors/github/callback`，在 GitHub App 中登记此完整 HTTPS 地址。关闭 `Request user authorization (OAuth) during installation`，用户从 Cetus 发起 OAuth，以便 Gateway 将 `state` 和 PKCE 验证器绑定到当前登录与手机登记。[GitHub App 用户授权流程](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-a-user-access-token-for-a-github-app)
-2. 在 Gateway 的平台环境文件设置 OAuth Client ID、Secret 文件和连接器加密密钥文件。三项与可选 slug 均省略时关闭 GitHub 授权。配置 GitHub 连接器时前三项必填。[环境变量模板](../../deploy/.env.example)
-
-   | 环境变量 | 配置 |
-   | --- | --- |
-   | `CETUS_GITHUB_APP_CLIENT_ID` | GitHub App 的 OAuth Client ID。 |
-   | `CETUS_GITHUB_APP_CLIENT_SECRET_FILE` | 只含 OAuth Client Secret 的文件绝对路径。 |
-   | `CETUS_CONNECTOR_ENCRYPTION_KEY_FILE` | 只含 32 随机字节的无填充 base64url 编码的文件绝对路径。单独保管并备份，在重启或恢复数据库时沿用原密钥。 |
-   | `CETUS_GITHUB_APP_SLUG` | 可选。从 GitHub App 安装地址 `https://github.com/apps/<slug>/installations/new` 取 `<slug>`。配置后，新 App 可从空仓库页面打开这个安装入口。其他账号或组织能否安装取决于 GitHub App 的可见性及目标组织的规则。[GitHub 安装链接](https://docs.github.com/en/apps/sharing-github-apps/sharing-your-github-app#sharing-your-github-app-via-an-install-link) |
-
-3. 密钥文件仅授权 Gateway 运行账号读取，权限 `0600` 或等效 ACL，放在数据目录及数据库备份之外。使用 Compose 时将文件放进 `CETUS_SECRETS_DIR` 的现有只读挂载。重启或重新创建服务使环境配置生效。Node.js 的 HTTPS 出站需能访问 `github.com` 和 `api.github.com`。
-4. 同一公网 HTTPS 反代将单独的 GitHub 回调路径和原查询参数转发给 Gateway。访问日志、跟踪和错误记录应省略该回调的查询串，避免记录 OAuth `code` 和 `state`。配置生产实例后，用测试 GitHub 账号和已获批准的手机核对授权、仓库选择与撤销。[平台接口](../shared/platform.md#应用连接与-github-回调)
-
-连接表由 Gateway 在 schema 14 迁移创建，当前平台库为 schema 15。恢复时数据库与连接器加密密钥分别保管，配套使用。用户在 App 断开连接会清除本地凭据与逐 Bot 授权。GitHub 用户授权或安装关系由用户或组织管理员在 GitHub 上撤销。[App 使用](../app/usage.md#连接应用)
+Gateway schema 17 已彻底移除平台侧 GitHub App 连接器与相关路由/表（`platform_connections`、`platform_connection_attempts`、`platform_connection_grants`，升级时自动清理旧表），不再需要 `CETUS_GITHUB_APP_*` 或 `CETUS_CONNECTOR_ENCRYPTION_KEY_FILE` 环境变量。Gateway 仅通过账号级 `permissions.connectors` 决定该账号是否允许在 Bot 节点上使用外部连接器与自定义远程 MCP；GitHub（`gh` CLI）、Google Workspace、飞书、企业微信与自定义远程 MCP 的凭据与执行均由 Bot 节点独立负责。[Bot 节点连接器配置](../../deploy/bot-runtime/README.md#节点侧应用连接器与自定义远程-mcp)
 
 ## 管理实例与扩展接入
 

@@ -1,4 +1,4 @@
-import { type BotConnectionSearchRequest, type BotConnectionSearchResponse, type BotDescriptor, type BotNodeCapabilitiesReport, type BotNodeControlPollResponse, type BotNodeRegisterResponse, type BotNodeReportResponse, type BotNodeUsageReportResponse, type BotPushEventRequest, type BotPushEventResponse, type PlatformTime, type TrustKeyset } from "@dsh-mobile/protocol";
+import { type BotDescriptor, type BotNodeCapabilitiesReport, type BotNodeControlPollResponse, type BotNodeRegisterResponse, type BotNodeReportResponse, type BotNodeUsageReportResponse, type BotPushEventRequest, type BotPushEventResponse, type PlatformTime, type TrustKeyset } from "@dsh-mobile/protocol";
 import { type BotAdmissionController, type Ed25519KeyPair, type PolicyApplyDiff } from "./admission.ts";
 import type { BotRuntimeConfig } from "./config.ts";
 import { type BotLedger, type PersonalBotDefinition } from "./ledger.ts";
@@ -95,7 +95,6 @@ export declare class BotPlatformSync {
     private processPersonalCommand;
     syncPersonalOnce(signal?: AbortSignal): Promise<void>;
     private exchangePersonal;
-    searchGitHubConnections(request: BotConnectionSearchRequest, signal: AbortSignal): Promise<BotConnectionSearchResponse>;
     publishPushEvent(request: BotPushEventRequest, signal?: AbortSignal): Promise<BotPushEventResponse>;
     private sleep;
     start(): void;

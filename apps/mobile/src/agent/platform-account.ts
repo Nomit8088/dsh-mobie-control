@@ -33,11 +33,6 @@
  */
 import {
   advancePlatformTime,
-  PLATFORM_APP_CONNECTIONS_PATH,
-  parseAppConnectionRequest,
-  parseAppConnectionResponse,
-  type AppConnectionRequest,
-  type AppConnectionResponse,
   b64urlDecode,
   b64urlEncode,
   checkPlatformTime,
@@ -1677,55 +1672,6 @@ export class PlatformAccountClient {
     const parsed = parseAppBotsResponse(safeJson(res.value.body));
     if (parsed === null) return fail("invalid-response", false);
     return ok({ supported: true, bots: parsed.bots });
-  }
-
-  async appConnectionRequest<Request extends AppConnectionRequest>(
-    registrationId: string,
-    request: Request,
-    options: ProfileRequestOptions & { registrationIsCurrent?: () => boolean } = {},
-  ): Promise<PlatformAccountResult<Extract<AppConnectionResponse, { action: Request["action"] }> | null>> {
-    const session = this.getAuthorizedSession();
-    if (!session) return fail("not-logged-in", false);
-    const body = parseAppConnectionRequest(request);
-    if (!body) return fail("invalid-input", false);
-    const generation = this.generation;
-    const loginEpoch = this.loginEpoch;
-    const current = () => !options.signal?.aborted && loginEpoch === this.loginEpoch
-      && (options.registrationIsCurrent?.() ?? true)
-      && this.getAuthorizedSession()?.loginSessionId === session.loginSessionId
-      && platformGenerationMatches(generation, this.generation);
-    if (!current() || (options.expectedLoginSessionId !== undefined && options.expectedLoginSessionId !== session.loginSessionId)) {
-      return fail("stale-generation", false);
-    }
-    const access = await this.access();
-    if (!current()) return fail("stale-generation", true);
-    if (!access.ok) return access;
-    const result = await this.proven({
-      path: PLATFORM_APP_CONNECTIONS_PATH,
-      method: "POST",
-      body,
-      signal: options.signal,
-      timeoutMs: options.timeoutMs,
-      expectedProfileLogin: session.loginSessionId,
-      identity: { deviceId: session.deviceId, publicKey: null, hostId: null, registrationId },
-      credential: { scheme: "bearer", token: access.value.accessToken },
-      beforeDispatch: async () => current() ? ok(undefined) : fail("stale-generation", true),
-    });
-    if (!current()) return fail("stale-generation", true);
-    if (!result.ok) {
-      if ((body.action === "list" || body.action === "installation") && (result.status === 404 || result.status === 405
-        || result.status === 501 || (result.status === 400 && result.code === "request/invalid"))) return ok(null);
-      return result;
-    }
-    const value = result.value.status === 200 && result.value.origin === this.origin
-      ? parseAppConnectionResponse(safeJson(result.value.body)) : null;
-    if (value?.action !== body.action) return fail("invalid-response", false);
-    if ((body.action === "resources" || body.action === "disconnect")
-      && (value.action !== body.action || value.connectionId !== body.connectionId)) return fail("invalid-response", false);
-    if (body.action === "grant" && (value.action !== "grant" || value.connection.connectionId !== body.connectionId)) {
-      return fail("invalid-response", false);
-    }
-    return ok(value as Extract<AppConnectionResponse, { action: Request["action"] }>);
   }
 
   async listPersonalBots(registrationId: string, signal?: AbortSignal): Promise<PlatformAccountResult<BotPersonalAppDirectory | null>> {

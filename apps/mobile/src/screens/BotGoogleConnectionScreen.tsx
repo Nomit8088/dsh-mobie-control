@@ -13,21 +13,23 @@ import {
 } from "@dsh-mobile/protocol";
 import type { BotStore } from "../store/bot-store.ts";
 import { CodexSwitch } from "../ui/codex/Controls.tsx";
-import { ManagementGroup, ManagementPage, ManagementRow } from "../ui/codex/ManagementPage.tsx";
+import { GlobeIcon } from "../ui/codex/icons.tsx";
+import { ManagementGroup, ManagementHero, ManagementPage, ManagementRow, ManagementTile } from "../ui/codex/ManagementPage.tsx";
 import { ActionButton, Hint } from "../ui/codex/Primitives.tsx";
+import { useCodexColors } from "../ui/codex/tokens.ts";
 import { usePlatformAction } from "../ui/codex/usePlatformAction.ts";
-import type { ConnectionBotTarget } from "./app-connections-model.ts";
+import type { ConnectionBotTarget } from "./bot-connector-types.ts";
 
 const services = {
-  gmail: { name: "Gmail", description: "搜索和读取整个邮箱中的邮件" },
-  calendar: { name: "Google Calendar", description: "读取主日历中的日程" },
-  drive: { name: "Google Drive", description: "搜索账号可访问的云端硬盘文件，读取支持的文档和纯文本" },
+  gmail: { name: "Gmail", description: "读取、搜索、发送邮件与创建草稿" },
+  calendar: { name: "Google Calendar", description: "读取、创建、修改与删除主日历日程" },
+  drive: { name: "Google Drive", description: "搜索、读取、创建与更新云端硬盘文档" },
 } satisfies Record<BotGoogleService, { name: string; description: string }>;
 
-const unavailable = "此 Bot 节点尚未配置 Google 或需要升级。";
+const unavailable = "此 Bot 节点尚未配置 Google OAuth 或需要升级。";
 const attemptNotices: Record<BotGoogleAttemptState, string> = {
-  pending: "Google 尚未完成授权。请在浏览器完成后再次检查。",
-  connected: "Google 授权已完成。",
+  pending: "Google 尚未完成授权。请在浏览器完成后返回检查。",
+  connected: "Google 授权已完成，已自动对此账号的 Bot 启用。",
   failed: "Google 授权未完成，请重新连接。",
   expired: "授权请求已过期，请重新连接。",
   cancelled: "已取消本次 Google 授权。",
@@ -43,7 +45,7 @@ type ConnectionView = { state: "loading" } | { state: "ready"; connection: BotGo
 function googleError(error: unknown, fallback: string) {
   if (error instanceof BotError) {
     if (error.code === "protocol/unknown-method" || error.code === "capability/unavailable") return unavailable;
-    if (error.code === "google/connection-conflict") return "Google 连接已更新，请刷新后重新选择。";
+    if (error.code === "google/connection-conflict") return "Google 连接已更新，请刷新后重试。";
     if (error.code === "transport/rate-limited") return "此节点目前无法发起新的 Google 授权，请稍后重试。";
   }
   return fallback;
@@ -62,7 +64,6 @@ export function BotGoogleConnectionScreen({ store, target, isCurrent, onClose }:
   }, [store, target.botId, target.nodeId]);
   const context = useSyncExternalStore(store?.subscribe ?? noSubscription, getContext);
   const [attempt, setAttempt] = useState<Attempt | null>(null);
-  // A browser round trip may replace the socket. Keep the attempt only for its original authorization scope.
   const scope = context ? JSON.stringify([context.registrationId, context.authEpoch.account, context.authEpoch.node,
     context.authEpoch.registration, context.authEpoch.botGrant]) : null;
   useEffect(() => {
@@ -75,7 +76,7 @@ export function BotGoogleConnectionScreen({ store, target, isCurrent, onClose }:
       setAttempt={value => setAttempt(value && { ...value, scope })} onClose={onClose} />;
   }
   return <GoogleLayout target={target} onClose={onClose}>
-    <Hint accessibilityLiveRegion="polite">{context ? unavailable : "请连接此 Bot 后管理 Google。"}</Hint>
+    <Hint accessibilityLiveRegion="polite">{context ? unavailable : `请先连接「${target.displayName}」后再管理 Google。`}</Hint>
   </GoogleLayout>;
 }
 
@@ -104,6 +105,7 @@ function GoogleConnectionPage({ store, context, target, isCurrent, attempt, setA
   setAttempt: (value: Omit<Attempt, "scope"> | null) => void;
   onClose: () => void;
 }) {
+  const colors = useCodexColors();
   const { busy, notice, run } = usePlatformAction(context);
   const [view, setView] = useState<ConnectionView>({ state: "loading" });
   const [foregroundPass, setForegroundPass] = useState(0);
@@ -144,7 +146,7 @@ function GoogleConnectionPage({ store, context, target, isCurrent, attempt, setA
         const connection = await readView(signal);
         if (!current(signal)) return;
         if (result.state === "connected" && connection && attempt.services.some(service => !connection.services.includes(service))) {
-          return "Google 只批准了部分服务。你可以为此 Bot 保存已批准的权限。";
+          return "Google 只批准了部分服务，已批准的服务已自动启用。";
         }
         return attemptNotices[result.state];
       } catch (error) {
@@ -201,7 +203,7 @@ function GoogleConnectionPage({ store, context, target, isCurrent, attempt, setA
         setView({ state: "ready", connection: result.connection });
         if (input.action === "disconnect") return result.connection ? "Google 账号仍已连接，请刷新。" : "已断开 Google 账号。";
         if (!result.connection) return "Google 账号已断开。";
-        return input.services.length ? "已保存此 Bot 的 Google 访问权限。" : "已撤销此 Bot 的 Google 访问权限。";
+        return input.services.length ? `已更新「${target.displayName}」的 Google 访问服务。` : `已为「${target.displayName}」停用 Google 访问。`;
       } catch (error) {
         if (!current(signal)) return;
         setView({ state: "error", message: googleError(error, "无法确认 Google 权限变更，请刷新核对。") });
@@ -211,6 +213,8 @@ function GoogleConnectionPage({ store, context, target, isCurrent, attempt, setA
 
   return <GoogleLayout target={target} onClose={onClose}
     trailing={<ActionButton label="刷新" size="sm" disabled={busy} onPress={refresh} />}>
+    <ManagementHero title="Google" subtitle="读写 Gmail、Calendar 和 Drive"
+      leading={<ManagementTile><GlobeIcon size={18} color={colors.textSecondary} /></ManagementTile>} />
     {notice ? <Hint accessibilityLiveRegion="polite">{notice}</Hint> : null}
     {attempt ? <ManagementGroup title="浏览器授权">
       <ManagementRow label="正在等待 Google 授权" subtitle="在浏览器完成后返回 Cetus 检查结果。" />
@@ -233,52 +237,98 @@ function GooglePermissions({ connection, target, disabled, start, update }: {
 }) {
   const granted = connection?.grantedServices ?? [];
   const approved = connection?.services ?? [];
-  const [chosen, setChosen] = useState<readonly BotGoogleService[]>(approved);
-  const [draft, setDraft] = useState<readonly BotGoogleService[]>(granted);
+  const [chosen, setChosen] = useState<readonly BotGoogleService[]>(
+    connection ? (approved.length ? approved : BOT_GOOGLE_SERVICES) : BOT_GOOGLE_SERVICES,
+  );
   const edit = (items: readonly BotGoogleService[], service: BotGoogleService, checked: boolean) =>
     BOT_GOOGLE_SERVICES.filter(item => item === service ? checked : items.includes(item));
-  const canGrant = connection?.state === "connected";
-  const canStart = !canGrant || approved.length < BOT_GOOGLE_SERVICES.length;
-  const grantChanged = draft.length !== granted.length || draft.some(service => !granted.includes(service));
-
-  function revoke() {
-    if (!connection) return;
-    Alert.alert("撤销这只 Bot 的 Google 访问？", `将移除「${target.displayName}」的全部 Google 权限。此节点上其他 Bot 的授权继续有效。`, [
-      { text: "取消", style: "cancel" },
-      { text: "撤销授权", style: "destructive", onPress: () => update({ action: "grant", revision: connection.revision, services: [] }) },
-    ]);
-  }
+  const canUse = connection?.state === "connected";
+  const botEnabled = granted.length > 0;
+  const missingServices = BOT_GOOGLE_SERVICES.filter(service => !approved.includes(service));
+  const canStart = !canUse || missingServices.length > 0;
 
   function disconnect() {
     if (!connection) return;
-    Alert.alert("断开 Google 账号？", `将断开 ${connection.email}，并撤销当前 Cetus 账号在此节点上的所有 Bot 对此 Google 账号的访问。`, [
+    Alert.alert("断开 Google 账号？", `将断开 ${connection.email}，并撤销当前账号在此节点上的所有 Bot 对此 Google 账号的访问。`, [
       { text: "取消", style: "cancel" },
       { text: "断开", style: "destructive", onPress: () => update({ action: "disconnect", revision: connection.revision }) },
     ]);
   }
 
   return <>
-    <ManagementGroup title="Google 账号" hint="每个 Cetus 账号在此节点可连接一个 Google 账号。更换账号前请先断开。">
-      <ManagementRow label={connection?.email ?? "未连接"} value={connection ? (canGrant ? "已连接" : "需重新授权") : undefined} />
+    <ManagementGroup title="Google 账号"
+      hint="当前账号在此节点可连接一个 Google 账号，连接后自动对所有 Bot 生效。更换账号前请先断开。">
+      <ManagementRow label={connection?.email ?? "未连接"} value={connection ? (canUse ? "已连接" : "需重新授权") : undefined} />
+      {connection && approved.length > 0 ? (
+        <ManagementRow
+          label="在此 Bot 中启用"
+          subtitle={canUse ? `开启后「${target.displayName}」可直接读写已授权的 Google 服务` : "重新授权 Google 后恢复可用"}
+          value={
+            <CodexSwitch
+              accessibilityLabel="在此 Bot 中启用 Google"
+              value={botEnabled}
+              disabled={disabled || !canUse}
+              onValueChange={checked => update({ action: "grant", revision: connection.revision, services: checked ? approved : [] })}
+            />
+          }
+        />
+      ) : null}
     </ManagementGroup>
-    <ManagementGroup title="Google 账号权限（只读）"
-      hint="选择要向 Google 请求的服务。Google 可能只批准部分服务，完成后可单独为此 Bot 保存访问权限。">
-      {BOT_GOOGLE_SERVICES.map(service => <ManagementRow key={service} label={services[service].name} subtitle={services[service].description}
-        value={approved.includes(service) ? "已授权" : <CodexSwitch accessibilityLabel={`请求 Google 授权 ${services[service].name}`}
-          value={chosen.includes(service)} disabled={disabled} onValueChange={checked => setChosen(items => edit(items, service, checked))} />} />)}
-    </ManagementGroup>
-    {canStart ? <ActionButton label={connection ? (canGrant ? "添加 Google 服务" : "重新授权 Google") : "连接 Google"}
-      variant="primary" disabled={disabled || !chosen.length || (canGrant && chosen.length === approved.length)} onPress={() => start(chosen)} /> : null}
+
+    {!connection || canStart ? (
+      <>
+        <ManagementGroup title={connection ? "补充或重新授权服务" : "选择授权服务（读写）"}
+          hint="默认勾选全部服务，授权完成后立即可用。">
+          {BOT_GOOGLE_SERVICES.map(service => (
+            <ManagementRow
+              key={service}
+              label={services[service].name}
+              subtitle={services[service].description}
+              value={
+                canUse && approved.includes(service) ? "已授权" : (
+                  <CodexSwitch
+                    accessibilityLabel={`请求 Google 授权 ${services[service].name}`}
+                    value={chosen.includes(service)}
+                    disabled={disabled}
+                    onValueChange={checked => setChosen(items => edit(items, service, checked))}
+                  />
+                )
+              }
+            />
+          ))}
+        </ManagementGroup>
+        <ActionButton
+          label={connection ? (canUse ? "添加 Google 服务" : "重新授权 Google") : "连接 Google"}
+          variant="primary"
+          disabled={disabled || !chosen.length || (canUse && chosen.every(service => approved.includes(service)))}
+          onPress={() => start(chosen)}
+        />
+      </>
+    ) : null}
+
     {connection ? <>
-      <ManagementGroup title="此 Bot 的访问权限" hint={canGrant ? "保存后，此 Bot 可只读访问选中的服务。" : "重新授权 Google 后可修改此 Bot 的访问范围。"}>
-        {approved.length ? approved.map(service => <ManagementRow key={service} label={services[service].name}
-          value={<CodexSwitch accessibilityLabel={`允许此 Bot 访问 ${services[service].name}`} value={draft.includes(service)}
-            disabled={disabled || !canGrant} onValueChange={checked => setDraft(items => edit(items, service, checked))} />} />)
-          : <ManagementRow label="Google 尚未批准可用服务" />}
+      <ManagementGroup title={`「${target.displayName}」启用的服务`}
+        hint={canUse ? "可单独关闭某项服务，开关变更立即生效。" : "重新授权 Google 后可修改此 Bot 的服务开关。"}>
+        {approved.length ? approved.map(service => (
+          <ManagementRow
+            key={service}
+            label={services[service].name}
+            subtitle={services[service].description}
+            value={
+              <CodexSwitch
+                accessibilityLabel={`允许此 Bot 访问 ${services[service].name}`}
+                value={granted.includes(service)}
+                disabled={disabled || !canUse}
+                onValueChange={checked => update({
+                  action: "grant",
+                  revision: connection.revision,
+                  services: edit(granted, service, checked),
+                })}
+              />
+            }
+          />
+        )) : <ManagementRow label="Google 尚未批准可用服务" />}
       </ManagementGroup>
-      {canGrant && approved.length ? <ActionButton label="保存此 Bot 的访问权限" variant="primary"
-        disabled={disabled || !grantChanged || !draft.length} onPress={() => update({ action: "grant", revision: connection.revision, services: draft })} /> : null}
-      {granted.length ? <ActionButton label="撤销此 Bot 的访问" variant="danger" disabled={disabled} onPress={revoke} /> : null}
       <ActionButton label="断开 Google 账号" variant="danger" disabled={disabled} onPress={disconnect} />
     </> : null}
   </>;

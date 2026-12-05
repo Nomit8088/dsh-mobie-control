@@ -227,7 +227,7 @@ export function consoleAccountBots(
               ${permCheck('permSearch', '联网搜索与网页读取 (search)', 'DeepSeek 联网搜索与公开网页读取', perms.search)}
               ${permCheck('permBrowser', '受控只读浏览器 (browser)', '隔离 Chromium、截图与受控下载', perms.browser)}
               ${permCheck('permSchedules', '定时任务与审批 (schedules)', '创建/管理定时对话与后台唤醒', perms.schedules)}
-              ${permCheck('permConnectors', '外部只读连接器 (connectors)', 'GitHub 与 Google Workspace 只读检索', perms.connectors)}
+              ${permCheck('permConnectors', '外部连接器 (connectors)', '允许账号在 Bot 节点使用 GitHub、Google、飞书、企业微信与自定义远程 MCP', perms.connectors)}
             </div>
           </fieldset>
           <fieldset class="bot-fieldset"><legend>3. 可用模型分配</legend>

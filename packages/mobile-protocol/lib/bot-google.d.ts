@@ -40,5 +40,6 @@ export type BotGoogleConnectionResponse = {
 };
 export declare function isBotGoogleAuthorizationUrl(value: unknown): value is string;
 export declare function isBotGoogleService(value: unknown): value is BotGoogleService;
+export declare const isConnectionSearchQuery: (value: unknown) => value is string;
 export declare function parseBotGoogleConnectionRequest(value: unknown): BotGoogleConnectionRequest | null;
 export declare function parseBotGoogleConnectionResponse(value: unknown): BotGoogleConnectionResponse | null;

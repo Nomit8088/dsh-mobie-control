@@ -4,7 +4,7 @@
 
 ## 安全与架构边界
 
-1. **与 Gateway 公网 origin 严格分离**：Gateway 主反代（`deploy/Caddyfile`）拒绝一切 WebSocket 升级；Bot 节点的 `/bot/v1` WSS 必须通过独立子域名暴露（见 [Caddyfile.bot.example](./Caddyfile.bot.example)），公网放行 `/bot/v1`，启用 Google 时另放行专用 OAuth 回调。`/healthz` 和其他内部路径仍只供节点侧使用。
+1. **与 Gateway 公网 origin 严格分离**：Gateway 主反代（`deploy/Caddyfile`）拒绝一切 WebSocket 升级；Bot 节点的 `/bot/v1` WSS 必须通过独立子域名暴露（见 [Caddyfile.bot.example](./Caddyfile.bot.example)），公网放行 `/bot/v1`、可选 Google OAuth 回调（`/oauth/google/callback`）以及自定义远程 MCP OAuth 路由（`/oauth/mcp/callback`、`/oauth/mcp/client-metadata.json`）。`/healthz` 和其他内部路径仍只供节点侧使用。
 2. **非 root 最小权限**：容器固定以 `10001:10001` 运行，应用层只读挂载（`read_only: true`、`cap_drop: [ALL]`、`no-new-privileges:true`），严禁挂载宿主机家目录、SSH 密钥或 `/var/run/docker.sock`。
 3. **单写者约束**：`ledger.sqlite` 与 `mastra.sqlite` 均使用本地 SQLite WAL，同一数据卷严禁多副本并发写入（`replicas: 1`）。
 4. **零敏感信息外泄**：Bot 系统提示词（`systemPrompt`）与模型供应商 API Key 仅存放于 Bot 节点本地 `/etc/cetus-bot/` 与本地环境变量中，绝不上传至 Gateway。
@@ -78,20 +78,32 @@
 
 默认读取 PNG、JPEG、静态 WebP、UTF-8 文本、Markdown、CSV、JSON，以及带文字层的 PDF。聊天回合最多接收 20 MiB 附件原始数据。单图最多 10 MiB、任一边最多 8,192 像素、总像素最多 16,777,216。单份文本或提取后的 PDF 正文最多 32 KiB，回合累计最多 64 KiB。PDF 还受 5 MiB、20 页和 4 秒提取限制。扫描 PDF、加密文件、动图与 Office 文件返回明确错误。附件内容在相关回合发给所选模型，聊天历史保留文字与附件标签。[App 使用说明](../../docs/app/usage.md#联网和附件)
 
-## Google 连接器
+## 节点侧应用连接器与自定义远程 MCP
 
-每个 Bot 节点使用自备的 Google Cloud OAuth 客户端。账号需在 Gateway 获授 `connectors` 权限，随后用户在 Cetus 内为当前 Bot 开启所需服务。凭据和 Google API 调用由这个节点负责。[Orca 的自托管方案](https://orca.dev/docs/bots/connectors#google)
+所有外部应用连接器与自定义远程 MCP 均在 Bot 节点本地运行和加密保存，与 Gateway 零耦合（Gateway 仅维护账号级 `connectors` 功能总开关）。用户在 App 中完成授权登录后，登录态在当前账号的本节点全部 Bot 间共享并自动启用，支持为单只 Bot 单独关闭。连接器与自定义 MCP 均支持读写操作且不触发写审批卡片。
 
-1. 在 Google Cloud 项目启用所需的 Gmail API、Google Calendar API 和 Google Drive API，配置 OAuth 同意屏幕，并创建类型为 **Web application** 的 OAuth 客户端。把 `https://<Bot 公网域名>/oauth/google/callback` 加入获授权的重定向 URI。外部应用处于测试模式时须列入测试用户，该模式下包含 Workspace 范围的授权通常七天后需要重连。面向更广泛用户发布时，按 Google 当前规定完成所需的验证。[Google OAuth](https://developers.google.com/identity/protocols/oauth2/web-server) · [令牌有效期](https://developers.google.com/identity/protocols/oauth2#expiration)
-2. 按[环境模板](.env.example)填写 `BOT_GOOGLE_PUBLIC_ORIGIN`、`BOT_GOOGLE_CLIENT_ID`、`BOT_GOOGLE_CLIENT_SECRET_FILE` 和 `BOT_GOOGLE_ENCRYPTION_KEY_FILE`。Origin 使用节点的公网 HTTPS 域名。Secret 文件只含 Google 客户端密钥，加密密钥文件只含 32 字节随机数的 base64url 编码（无填充）。两个文件都应由容器 UID `10001` 读取，并限制访问。恢复节点备份时须有原加密密钥。
-3. 在 Bot 域名的反代配置中加入 [Google 回调路由](./Caddyfile.bot.example)，关闭该路由的访问日志以免写入 OAuth 授权码和 `state`。重建并启动 Bot 节点。Google 需账号在 Gateway 获授 `connectors` 权限。四项全部省略时节点关闭 Google。
-4. 在 Cetus 打开「Bot 设置与详情 → Google」，选择要连接的服务，完成 Google 同意页并返回 Cetus，然后为该 Bot 保存访问权限。可在聊天里试问「查找标题包含预算的 Drive 文件」或「我接下来有哪些日程」。[App 使用](../../docs/app/usage.md#连接应用)
+### GitHub（`gh` CLI）
 
-## 飞书与企业微信
+1. 官方 `bot-runtime` 镜像已预装 GitHub CLI（`/usr/bin/gh`），启动时自动探测并启用；如需指定路径或禁用，设置 `BOT_GITHUB_CLI=/path/to/gh` 或 `BOT_GITHUB_CLI=0`。
+2. 用户在 App 中点击「连接 GitHub」即可使用 GitHub OAuth Device Flow（8 位设备码）或 Personal Access Token 登录，凭据保存在 `<dataDir>/accounts/<accountId>/cli-auth/github`，无需在 Gateway 或节点配置任何 GitHub App 密钥。
+3. 工具 `bot_github_cli` 通过无 shell `execFile` 直接调用 `gh` 执行读写业务命令（`issue`、`pr`、`repo`、`api`、`run`、`workflow`、`release`、`search`、`gist` 等），拦截 `auth`/`config`/`extension`/本地文件外传参数。
 
-节点可以挂官方 `lark-cli` 和 `wecom-cli`，只给当前 Bot 做只读查询。登录态放在 `bots/<botId>/users/<accountId>/cli-auth/<feishu|wecom>`，不进附件、交付物或下载目录，也不进聊天记录。模型不能拼命令，也不能看到令牌。
+### Google Workspace（OAuth 读写）
 
-飞书需要同时设置 `BOT_FEISHU_CLI`、`BOT_FEISHU_APP_ID` 和 `BOT_FEISHU_APP_SECRET_FILE`。应用只申请 `calendar:calendar:readonly` 和 `search:docs:read`。企业微信只需要 `BOT_WECOM_CLI`，扫码绑定后只能搜索文档。账号还要在 Gateway 打开 `connectors`。保存访问范围之后，交互回合才能读取；定时任务不带这两个工具。Linux 上 CLI 会把凭据写进上述目录。不要把二进制指到会改 PATH 或接受任意参数的包装脚本。[App 使用](../../docs/app/usage.md#飞书与企业微信)
+1. 在 Google Cloud 项目启用 Gmail API、Google Calendar API 和 Google Drive API，配置 OAuth 同意屏幕，并创建 **Web application** 类型 OAuth 客户端，将 `https://<Bot 公网域名>/oauth/google/callback` 加入获授权的重定向 URI。[Google OAuth](https://developers.google.com/identity/protocols/oauth2/web-server) · [令牌有效期](https://developers.google.com/identity/protocols/oauth2#expiration)
+2. 按[环境模板](.env.example)设置 `BOT_GOOGLE_CLIENT_ID`、`BOT_GOOGLE_CLIENT_SECRET_FILE`，并复用统一的 `BOT_PUBLIC_ORIGIN`（默认取 `publicEndpoint` 的 `https://` 源站）与 `BOT_CONNECTOR_ENCRYPTION_KEY_FILE`（未设置时自动在 `<dataDir>/connector-master.key` 生成 32 字节密钥；也兼容旧 `BOT_GOOGLE_PUBLIC_ORIGIN` / `BOT_GOOGLE_ENCRYPTION_KEY_FILE`）。
+3. 在反代配置中加入 [Google 回调路由](./Caddyfile.bot.example)（关闭访问日志）。支持 Gmail 检索/阅读/发送/草稿、Calendar 检索/创建/更新/删除、Drive 检索/阅读/创建/更新。
+
+### 飞书与企业微信（`lark-cli` / `wecom-cli`）
+
+- 飞书需同时设置 `BOT_FEISHU_CLI`、`BOT_FEISHU_APP_ID` 和 `BOT_FEISHU_APP_SECRET_FILE`（可选 `BOT_FEISHU_SCOPES`）；企业微信只需设置 `BOT_WECOM_CLI`。
+- 登录态按账号保存在 `<dataDir>/accounts/<accountId>/cli-auth/<feishu|wecom>`，支持常规读写业务子命令，拦截 `auth`/`config` 及本地路径外传参数。不要将二进制指到会改 PATH 或接受任意参数的包装脚本。
+
+### 自定义远程 MCP（HTTPS + OAuth 2.1 / Bearer / Headers）
+
+- 节点默认开启用户自定义远程 HTTPS MCP（单账号默认最多 16 个，可用 `BOT_MCP_MAX_SERVERS` 调整或 `BOT_MCP_DISABLED=1` 关闭），凭据以 AES-256-GCM 加密保存在 `ledger.sqlite`。
+- 支持 `none`、`bearer`、`headers` 与 **OAuth 2.1**（PKCE S256 + RFC 9728 / RFC 8414 自动发现 + RFC 7591 动态注册 + SEP-991 CIMD，自动刷新令牌）。需启用远程 MCP OAuth 时，在反代暴露 `/oauth/mcp/callback`（关闭访问日志）与 `/oauth/mcp/client-metadata.json`（见 [Caddyfile.bot.example](./Caddyfile.bot.example)）。
+- 所有远程 MCP 均强制 HTTPS 并经过 DNS 与反 SSRF 校验（禁止 loopback / 私网 / 元数据地址）。连接就绪后自动发现并挂载该 MCP 的全部读写工具（`mcp_<slug>_<tool>`）。[App 使用](../../docs/app/usage.md#连接应用)
 
 ## 一致性在线备份与恢复
 

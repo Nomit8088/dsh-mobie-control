@@ -1,7 +1,7 @@
 #!/usr/bin/env node
-import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync } from "node:crypto";
+import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
 import { b64urlEncode, isPlatformBase64url } from "../../packages/mobile-protocol/lib/index.js";
 import {
   createBotRuntimeServer, createDeepSeekSearchBackend, createPublicUrlReader, loadBotRuntimeConfig,
@@ -36,40 +36,115 @@ function loadOrCreateNodeKeyPair(keyPath, autoInit) {
   return { publicKeyB64Url, fingerprint, privateKey, publicKey };
 }
 
-function readGoogleOptions() {
+function resolvePublicOrigin(config) {
+  const explicit = (process.env.BOT_PUBLIC_ORIGIN || process.env.BOT_GOOGLE_PUBLIC_ORIGIN || "").trim();
+  if (explicit) return explicit;
+  if (config.publicEndpoint) {
+    try {
+      const parsed = new URL(config.publicEndpoint);
+      if (parsed.protocol === "wss:" || parsed.protocol === "https:") {
+        return `https://${parsed.host}`;
+      }
+    } catch { /* fall through */ }
+  }
+  return undefined;
+}
+
+function loadOrCreateConnectorEncryptionKey(dataDir) {
+  const explicitPath = process.env.BOT_CONNECTOR_ENCRYPTION_KEY_FILE || process.env.BOT_GOOGLE_ENCRYPTION_KEY_FILE;
+  if (explicitPath) {
+    const encodedKey = readFileSync(explicitPath, "utf8").trim();
+    if (!isPlatformBase64url(encodedKey, 32)) {
+      throw new Error(`${explicitPath} must hold an unpadded base64url-encoded 32-byte key`);
+    }
+    return Buffer.from(encodedKey, "base64url");
+  }
+  const autoPath = join(dataDir, "connector-master.key");
+  if (existsSync(autoPath)) {
+    const encodedKey = readFileSync(autoPath, "utf8").trim();
+    if (!isPlatformBase64url(encodedKey, 32)) {
+      throw new Error(`Invalid auto-generated connector master key at ${autoPath}`);
+    }
+    return Buffer.from(encodedKey, "base64url");
+  }
+  mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  const key = randomBytes(32);
+  writeFileSync(autoPath, `${b64urlEncode(key)}\n`, { mode: 0o600, flag: "wx" });
+  process.stderr.write(`[bot-runtime] generated connector encryption key at ${autoPath}\n`);
+  return key;
+}
+
+function readGoogleOptions(publicOrigin, connectorKey) {
   const {
     BOT_GOOGLE_CLIENT_ID: clientId,
     BOT_GOOGLE_CLIENT_SECRET_FILE: secretFile,
-    BOT_GOOGLE_PUBLIC_ORIGIN: publicOrigin,
-    BOT_GOOGLE_ENCRYPTION_KEY_FILE: encryptionKeyFile,
+    BOT_GOOGLE_PUBLIC_ORIGIN: googleOrigin,
+    BOT_GOOGLE_ENCRYPTION_KEY_FILE: googleKeyFile,
   } = process.env;
-  if (!clientId && !secretFile && !publicOrigin && !encryptionKeyFile) return undefined;
-  if (!clientId || !secretFile || !publicOrigin || !encryptionKeyFile) {
-    throw new Error("Set all four BOT_GOOGLE_* settings to enable the Google connector");
+  const anyExplicit = Boolean(clientId || secretFile || googleOrigin || googleKeyFile);
+  if (!anyExplicit) return undefined;
+  const resolvedOrigin = (googleOrigin || publicOrigin || "").trim();
+  if (!clientId || !secretFile || !resolvedOrigin) {
+    throw new Error("Set BOT_GOOGLE_CLIENT_ID, BOT_GOOGLE_CLIENT_SECRET_FILE, and BOT_PUBLIC_ORIGIN (or BOT_GOOGLE_PUBLIC_ORIGIN) to enable Google");
   }
-  const encodedKey = readFileSync(encryptionKeyFile, "utf8").trim();
-  if (!isPlatformBase64url(encodedKey, 32)) throw new Error("BOT_GOOGLE_ENCRYPTION_KEY_FILE must hold a base64url-encoded 32-byte key");
-  return { clientId, clientSecret: readFileSync(secretFile, "utf8").trim(), publicOrigin,
-    encryptionKey: Buffer.from(encodedKey, "base64url") };
+  const key = googleKeyFile
+    ? (() => {
+        const encoded = readFileSync(googleKeyFile, "utf8").trim();
+        if (!isPlatformBase64url(encoded, 32)) {
+          throw new Error("BOT_GOOGLE_ENCRYPTION_KEY_FILE must hold a base64url-encoded 32-byte key");
+        }
+        return Buffer.from(encoded, "base64url");
+      })()
+    : connectorKey;
+  return {
+    clientId,
+    clientSecret: readFileSync(secretFile, "utf8").trim(),
+    publicOrigin: resolvedOrigin,
+    encryptionKey: key,
+  };
 }
 
-function readOfficeCliOptions() {
+function detectGitHubCli() {
+  if (process.env.BOT_GITHUB_CLI === "0" || process.env.BOT_GITHUB_CLI === "false") return undefined;
+  if (process.env.BOT_GITHUB_CLI) return process.env.BOT_GITHUB_CLI;
+  for (const candidate of ["/usr/bin/gh", "/usr/local/bin/gh", "/opt/homebrew/bin/gh"]) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return undefined;
+}
+
+function readCliOptions() {
+  const githubBin = detectGitHubCli();
   const feishuBin = process.env.BOT_FEISHU_CLI;
   const feishuAppId = process.env.BOT_FEISHU_APP_ID;
   const feishuSecretFile = process.env.BOT_FEISHU_APP_SECRET_FILE;
+  const feishuScopes = process.env.BOT_FEISHU_SCOPES?.trim() || undefined;
   const wecomBin = process.env.BOT_WECOM_CLI;
   const feishuRequested = Boolean(feishuBin || feishuAppId || feishuSecretFile);
   if (feishuRequested && (!feishuBin || !feishuAppId || !feishuSecretFile)) {
     throw new Error("Set BOT_FEISHU_CLI, BOT_FEISHU_APP_ID and BOT_FEISHU_APP_SECRET_FILE together");
   }
-  if (!feishuRequested && !wecomBin) return undefined;
+  if (!githubBin && !feishuRequested && !wecomBin) return undefined;
   return {
+    ...(githubBin ? { github: { bin: githubBin } } : {}),
     ...(feishuRequested ? { feishu: {
       bin: feishuBin,
       appId: feishuAppId,
       appSecret: readFileSync(feishuSecretFile, "utf8").trim(),
+      ...(feishuScopes ? { scopes: feishuScopes } : {}),
     } } : {}),
     ...(wecomBin ? { wecom: { bin: wecomBin } } : {}),
+  };
+}
+
+function readMcpOptions(publicOrigin, connectorKey) {
+  if (process.env.BOT_MCP_DISABLED === "1" || process.env.BOT_MCP_DISABLED === "true") return undefined;
+  const maxServersRaw = process.env.BOT_MCP_MAX_SERVERS;
+  const maxServers = maxServersRaw ? Number(maxServersRaw) : undefined;
+  return {
+    encryptionKey: connectorKey,
+    ...(publicOrigin ? { publicOrigin } : {}),
+    ...(Number.isInteger(maxServers) && maxServers > 0 ? { maxServers } : {}),
   };
 }
 
@@ -99,13 +174,17 @@ async function main() {
       excludedOrigins: [config.platformOrigin, config.publicEndpoint].filter(Boolean),
     }),
   };
+
+  const publicOrigin = resolvePublicOrigin(config);
+  const connectorKey = loadOrCreateConnectorEncryptionKey(config.dataDir);
   const nodeKeyPair = loadOrCreateNodeKeyPair(keyPath, autoInit);
   const runtime = createBotRuntimeServer({
     config,
     nodeKeyPair,
     defaultSearch,
-    google: readGoogleOptions(),
-    officeCli: readOfficeCliOptions(),
+    google: readGoogleOptions(publicOrigin, connectorKey),
+    cli: readCliOptions(),
+    mcp: readMcpOptions(publicOrigin, connectorKey),
     platformSync: {
       enabled: true,
       autoStart: true,

@@ -81,8 +81,10 @@ export class BotGoogleConnections {
     grantServices(record, session) {
         if (!this.currentEpoch(record, session))
             return [];
-        const grant = record.grants.find(item => item.botId === session.botId && item.epoch === session.authEpoch.botGrant);
-        return record.services.filter(service => grant?.services.includes(service));
+        const override = record.grants.find(item => item.botId === session.botId && item.epoch === session.authEpoch.botGrant);
+        if (!override)
+            return record.services;
+        return record.services.filter(service => override.services.includes(service));
     }
     view(session, key) {
         const row = this.store.get(key);
@@ -117,8 +119,12 @@ export class BotGoogleConnections {
                     throw new BotError("permission/denied", "Google authorization is required for those services");
                 }
                 const grants = record.grants.filter(grant => grant.botId !== session.botId);
-                if (request.services.length > 0)
-                    grants.push({ botId: session.botId, epoch: session.authEpoch.botGrant, services: orderedServices(request.services) });
+                const nextServices = orderedServices(request.services);
+                const matchesAll = nextServices.length === record.services.length
+                    && record.services.every(service => nextServices.includes(service));
+                if (!matchesAll) {
+                    grants.push({ botId: session.botId, epoch: session.authEpoch.botGrant, services: nextServices });
+                }
                 this.save(key, row, { ...record, grants }, true);
                 return { action: request.action, connection: this.view(session, key) };
             }
@@ -226,8 +232,7 @@ export class BotGoogleConnections {
         }
     }
     restrictGrants(grants, permitted) {
-        return grants.map(grant => ({ ...grant, services: grant.services.filter(service => permitted.includes(service)) }))
-            .filter(grant => grant.services.length > 0);
+        return grants.map(grant => ({ ...grant, services: grant.services.filter(service => permitted.includes(service)) }));
     }
     tokenFields(tokens, refreshToken) {
         return { accessToken: tokens.accessToken, refreshToken, accessExpiresAt: this.now() + tokens.expiresIn * 1000 };
@@ -292,9 +297,19 @@ export class BotGoogleConnections {
             signal.throwIfAborted();
             ({ record } = this.granted(session, key, service, revision));
         }
-        const invoke = () => request.action === "search"
-            ? this.#api.search(record.accessToken, service, request.query, signal)
-            : this.#api.read(record.accessToken, service, request.id, signal);
+        const invoke = () => {
+            switch (request.action) {
+                case "search": return this.#api.search(record.accessToken, request.service, request.query, signal);
+                case "read": return this.#api.read(record.accessToken, request.service, request.id, signal);
+                case "send": return this.#api.sendMail(record.accessToken, request, signal);
+                case "create_draft": return this.#api.createDraft(record.accessToken, request, signal);
+                case "create_event": return this.#api.createCalendarEvent(record.accessToken, request, signal);
+                case "update_event": return this.#api.updateCalendarEvent(record.accessToken, request, signal);
+                case "delete_event": return this.#api.deleteCalendarEvent(record.accessToken, request.id, signal);
+                case "create_file": return this.#api.createDriveFile(record.accessToken, request, signal);
+                case "update_file": return this.#api.updateDriveFile(record.accessToken, request, signal);
+            }
+        };
         let result;
         try {
             result = await invoke();

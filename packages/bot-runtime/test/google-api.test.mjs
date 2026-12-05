@@ -10,9 +10,12 @@ const config = {
 const gmail = "https://gmail.googleapis.com/gmail/v1/users/me/messages";
 const calendar = "https://www.googleapis.com/calendar/v3/calendars/primary/events";
 const drive = "https://www.googleapis.com/drive/v3/files";
-const gmailScope = "https://www.googleapis.com/auth/gmail.readonly";
-const calendarScope = "https://www.googleapis.com/auth/calendar.events.readonly";
-const driveScope = "https://www.googleapis.com/auth/drive.readonly";
+const gmailModifyScope = "https://www.googleapis.com/auth/gmail.modify";
+const gmailSendScope = "https://www.googleapis.com/auth/gmail.send";
+const calendarScope = "https://www.googleapis.com/auth/calendar.events";
+const driveScope = "https://www.googleapis.com/auth/drive";
+const gmailReadonlyScope = "https://www.googleapis.com/auth/gmail.readonly";
+const calendarReadonlyScope = "https://www.googleapis.com/auth/calendar.events.readonly";
 
 function fakeApi(handler) {
   const calls = [];
@@ -51,7 +54,7 @@ test("authorization requests offline PKCE consent for just the selected services
     client_id: config.clientId,
     redirect_uri: config.redirectUri,
     response_type: "code",
-    scope: `openid email ${driveScope} ${gmailScope}`,
+    scope: `openid email ${driveScope} ${gmailModifyScope} ${gmailSendScope}`,
     state: "opaque-state",
     code_challenge: "pkce-challenge",
     code_challenge_method: "S256",
@@ -80,7 +83,7 @@ test("exchange and refresh use form posts and report only explicitly returned re
       assert.equal(form.redirect_uri, config.redirectUri);
       return Response.json({
         access_token: "ya29.access", refresh_token: "1//refresh", expires_in: 3600, token_type: "Bearer",
-        scope: `${calendarScope} openid ${gmailScope} https://www.googleapis.com/auth/drive`,
+        scope: `${calendarReadonlyScope} openid ${gmailReadonlyScope}`,
       });
     }
     assert.equal(form.grant_type, "refresh_token");
@@ -308,4 +311,69 @@ test("caller cancellation and the operation deadline abort the upstream request 
   t.mock.timers.tick(10_000);
   await assert.rejects(timed, errorCode("timeout"));
   assert.equal(calls[1].options.signal.aborted, true);
+});
+
+test("Google write APIs support Gmail send/draft, Calendar create/update/delete, and Drive create/update", async () => {
+  const requests = [];
+  const { api } = fakeApi(({ url, options }) => {
+    const parsed = url;
+    requests.push({ method: options.method ?? "GET", url: url.href, body: options.body });
+    if (parsed.pathname === "/gmail/v1/users/me/messages/send") {
+      return Response.json({ id: "msg_sent_1" });
+    }
+    if (parsed.pathname === "/gmail/v1/users/me/drafts") {
+      return Response.json({ id: "draft_1", message: { id: "msg_draft_1" } });
+    }
+    if (parsed.pathname === "/calendar/v3/calendars/primary/events" && options.method === "POST") {
+      return Response.json({ id: "evt_1", summary: "Kickoff", start: { dateTime: "2026-06-01T10:00:00Z" }, htmlLink: "https://calendar.google.com/calendar/event?eid=ZWlkMQ" });
+    }
+    if (parsed.pathname === "/calendar/v3/calendars/primary/events/evt_1" && options.method === "PATCH") {
+      return Response.json({ id: "evt_1", summary: "Kickoff Updated", start: { dateTime: "2026-06-01T11:00:00Z" } });
+    }
+    if (parsed.pathname === "/calendar/v3/calendars/primary/events/evt_1" && options.method === "DELETE") {
+      return new Response(null, { status: 204 });
+    }
+    if (parsed.pathname === "/upload/drive/v3/files" && options.method === "POST") {
+      return Response.json({ id: "drv_1", name: "notes.md", mimeType: "text/markdown" });
+    }
+    if (parsed.pathname === "/upload/drive/v3/files/drv_1" && options.method === "PATCH") {
+      return Response.json({ id: "drv_1", name: "notes.md", mimeType: "text/markdown" });
+    }
+    throw new Error(`unexpected ${options.method} ${url}`);
+  });
+
+  const sent = await api.sendMail("ya29.tok", { to: "alice@example.com", subject: "周报", body: "一切正常" });
+  assert.equal(sent.id, "msg_sent_1");
+  assert.equal(sent.url, "https://mail.google.com/mail/u/0/#all/msg_sent_1");
+
+  const draft = await api.createDraft("ya29.tok", { to: "bob@example.com", subject: "Draft", body: "Hello" });
+  assert.equal(draft.id, "draft_1");
+  assert.equal(draft.url, "https://mail.google.com/mail/u/0/#all/msg_draft_1");
+
+  const createdEvt = await api.createCalendarEvent("ya29.tok", {
+    summary: "Kickoff",
+    start: "2026-06-01T10:00:00Z",
+    end: "2026-06-01T11:00:00Z",
+    attendees: ["alice@example.com"],
+  });
+  assert.equal(createdEvt.id, "evt_1");
+  assert.equal(createdEvt.title, "Kickoff");
+
+  const updatedEvt = await api.updateCalendarEvent("ya29.tok", {
+    id: "evt_1",
+    summary: "Kickoff Updated",
+    start: "2026-06-01T11:00:00Z",
+  });
+  assert.equal(updatedEvt.title, "Kickoff Updated");
+
+  const deletedEvt = await api.deleteCalendarEvent("ya29.tok", "evt_1");
+  assert.match(deletedEvt.excerpt, /evt_1/);
+
+  const createdFile = await api.createDriveFile("ya29.tok", { name: "notes.md", content: "# Hello", mimeType: "text/markdown" });
+  assert.equal(createdFile.id, "drv_1");
+  assert.equal(createdFile.url, "https://drive.google.com/open?id=drv_1");
+
+  const updatedFile = await api.updateDriveFile("ya29.tok", { id: "drv_1", content: "# Updated", mimeType: "text/markdown" });
+  assert.equal(updatedFile.id, "drv_1");
+  assert.equal(requests.length, 7);
 });

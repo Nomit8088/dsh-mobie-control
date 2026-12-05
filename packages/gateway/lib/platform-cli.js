@@ -1,7 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { isPlatformBase64url, parsePublicPlatformOrigin, PLATFORM_GITHUB_CONNECT_CALLBACK_PATH } from '@dsh-mobile/protocol';
-import { GitHubConnector } from "./github-connector.js";
+import { parsePublicPlatformOrigin } from '@dsh-mobile/protocol';
 import { overlayCloudFromEnv } from "./platform-overlay-cloud.js";
 import { pushProviderFromEnv } from "./platform-push-provider.js";
 import { webhookPushEnabledFromEnv } from "./platform-webhook.js";
@@ -40,18 +39,6 @@ function parseTimeouts(values) {
         timeouts[key] = ms;
     }
     return timeouts;
-}
-function githubConnectionFromEnv(origin) {
-    const { CETUS_GITHUB_APP_CLIENT_ID: clientId, CETUS_GITHUB_APP_CLIENT_SECRET_FILE: secretFile, CETUS_CONNECTOR_ENCRYPTION_KEY_FILE: encryptionFile, CETUS_GITHUB_APP_SLUG: appSlug } = process.env;
-    if (clientId === undefined && secretFile === undefined && encryptionFile === undefined && appSlug === undefined)
-        return undefined;
-    if (!clientId || !secretFile || !encryptionFile)
-        throw new Error('GitHub connector requires a client ID, client secret file and encryption key file');
-    const key = readFileSync(resolve(encryptionFile), 'utf8').trim();
-    if (!isPlatformBase64url(key, 32))
-        throw new Error('connector encryption key file must contain 32 base64url bytes');
-    return { encryptionKey: Buffer.from(key, 'base64url'), appSlug, provider: new GitHubConnector({ clientId,
-            clientSecret: readFileSync(resolve(secretFile), 'utf8').trim(), redirectUri: origin + PLATFORM_GITHUB_CONNECT_CALLBACK_PATH }) };
 }
 export async function runPlatformCommand(cmd, values) {
     if (!values['data-dir'])
@@ -103,7 +90,7 @@ export async function runPlatformCommand(cmd, values) {
         const uploadKeyFile = process.env.CETUS_APK_UPLOAD_KEY_FILE;
         const apkUploadKey = uploadKeyFile === undefined ? undefined : readFileSync(uploadKeyFile, 'utf8').trim();
         const live = await startPlatform({ ...options, overlayCloud: overlayCloudFromEnv(), pushProvider: pushProviderFromEnv(),
-            webhookPush: { enabled: webhookPushEnabledFromEnv() }, githubConnection: githubConnectionFromEnv(origin),
+            webhookPush: { enabled: webhookPushEnabledFromEnv() },
             signingKey: readFileSync(resolve(keyFile)), port, timeouts,
             distribution: { root: resolve(dataDir, 'release-catalog'), updatePublicKey: values['update-public-key'], https, apkSignature, apkUploadKey } });
         console.log(JSON.stringify({ host: '127.0.0.1', port: live.port, origin: options.origin, distributionPort: live.distributionPort, timeouts: live.timeouts }));

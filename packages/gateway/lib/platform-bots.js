@@ -622,13 +622,6 @@ export class PlatformBots {
     accountHasEnabledBotGrant(accountId) {
         return this.get(`SELECT 1 FROM platform_bot_account_policies WHERE account_id=? AND status='enabled' LIMIT 1`, accountId) !== undefined;
     }
-    accountHasConnectorPermission(accountId) {
-        const row = this.accountPolicyRow(accountId);
-        if (!row || row.status !== 'enabled')
-            return false;
-        const parsed = this.parseAccountPolicyRow(row);
-        return parsed.permissions.connectors === true;
-    }
     // ---------------------------------------------------------------------------
     // Cross-entity revocation linkage (account, phone registration, single login)
     // ---------------------------------------------------------------------------
@@ -1512,12 +1505,6 @@ export class PlatformBots {
     }
     botPushSubjectEligibility(input, now) {
         return this.evaluateBotAccess(input, now, false).eligibility;
-    }
-    authorizeConnectionSearch(lease, now) {
-        const { eligibility, accountPolicy } = this.evaluateBotAccess(lease, now, false);
-        requirePlatform(botAuthEpochsEqual(eligibility.authEpoch, lease.authEpoch) &&
-            accountPolicy.status === 'enabled' &&
-            accountPolicy.permissions.connectors === true, 'permission/denied');
     }
     botWebhookAccountEligibility(nodeId, botId, accountId, now) {
         const account = this.account(accountId);

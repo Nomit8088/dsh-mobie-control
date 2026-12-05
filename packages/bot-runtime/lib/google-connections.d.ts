@@ -9,14 +9,59 @@ export interface BotGoogleOptions {
     readonly fetch?: typeof fetch;
 }
 export type BotGoogleToolRequest = {
-    readonly service: BotGoogleService;
-} & ({
     readonly action: "search";
+    readonly service: BotGoogleService;
     readonly query: string;
 } | {
     readonly action: "read";
+    readonly service: BotGoogleService;
     readonly id: string;
-});
+} | {
+    readonly action: "send" | "create_draft";
+    readonly service: "gmail";
+    readonly to: string;
+    readonly subject: string;
+    readonly body: string;
+    readonly cc?: string;
+    readonly bcc?: string;
+    readonly threadId?: string;
+    readonly inReplyTo?: string;
+} | {
+    readonly action: "create_event";
+    readonly service: "calendar";
+    readonly summary: string;
+    readonly start: string;
+    readonly end: string;
+    readonly description?: string;
+    readonly location?: string;
+    readonly attendees?: readonly string[];
+} | {
+    readonly action: "update_event";
+    readonly service: "calendar";
+    readonly id: string;
+    readonly summary?: string;
+    readonly start?: string;
+    readonly end?: string;
+    readonly description?: string;
+    readonly location?: string;
+} | {
+    readonly action: "delete_event";
+    readonly service: "calendar";
+    readonly id: string;
+} | {
+    readonly action: "create_file";
+    readonly service: "drive";
+    readonly name: string;
+    readonly content: string;
+    readonly mimeType?: string;
+    readonly parentId?: string;
+} | {
+    readonly action: "update_file";
+    readonly service: "drive";
+    readonly id: string;
+    readonly content: string;
+    readonly mimeType?: string;
+};
 export declare class BotGoogleConnections {
     #private;
     private readonly options;
