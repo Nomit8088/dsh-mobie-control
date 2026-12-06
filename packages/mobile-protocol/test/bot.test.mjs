@@ -8,6 +8,7 @@ import {
   BOT_CAP_CHAT_FEATURES,
   BOT_CAP_CORE,
   BOT_CAP_GOOGLE_CONNECTION,
+  BOT_CAP_MAIL_CONNECTION,
   BOT_CAP_REASONING,
   BOT_CAP_RECENT_HISTORY,
   BOT_CAP_TURN_SOURCES,
@@ -20,6 +21,8 @@ import {
   parseBotCliConnectionResponse,
   parseBotMcpConnectionRequest,
   parseBotMcpConnectionResponse,
+  parseBotMailConnectionRequest,
+  parseBotMailConnectionResponse,
   BOT_DEFAULT_LIMITS,
   BOT_NODE_PROOF_PURPOSES,
   BOT_PROTOCOL_PATH,
@@ -1329,7 +1332,7 @@ test("terminal Bot turn metadata validates attachment, connector, and public sou
   assert.deepEqual(parseBotServerFrame(encodeBotFrame({ ...terminal, ...evidence })), { ...terminal, ...evidence });
   for (const patch of [
     { assistantMessageId: "" }, { assistantMessageId: " ".repeat(129) },
-    { connectorHints: ["github", "github"] }, { connectorHints: ["mail"] },
+    { connectorHints: ["github", "github"] }, { connectorHints: ["unknown_connector"] },
     { sources: [{ kind: "web", label: "Public document", url: "https://example.com/document?token=secret" }] },
     { sources: [{ kind: "attachment", label: "notes.pdf", url: "https://example.com/document" }] },
     { sources: [{ kind: "github", label: "Issue", url: "https://github.com/apps/example/installations/new" }] },
@@ -1456,4 +1459,21 @@ test("custom remote MCP connector contracts validate HTTPS URLs, auth modes, and
   };
   assert.deepEqual(parseBotMcpConnectionResponse({ action: "create", server }), { action: "create", server });
   assert.equal(parseBotMcpConnectionResponse({ action: "create", server: { ...server, bearerToken: "leaked" } }), null);
+});
+
+test("mail connector contracts validate QQ Mail connect/view/test/disconnect and context negotiation", () => {
+  const connect = { action: "connect", provider: "qq", email: "123456@qq.com", authCode: "abcd1234efgh5678" };
+  assert.deepEqual(parseBotRpcArgs("bot/mail/connection", connect), connect);
+  assert.equal(parseBotMailConnectionRequest({ ...connect, email: "not-an-email" }), null);
+  assert.equal(parseBotMailConnectionRequest({ ...connect, authCode: "bad code with spaces" }), null);
+  assert.equal(parseBotMailConnectionRequest({ ...connect, provider: "other" }), null);
+  assert.deepEqual(parseBotRpcArgs("bot/mail/connection", { action: "list" }), { action: "list" });
+  assert.deepEqual(parseBotRpcArgs("bot/mail/connection", { action: "test", provider: "qq" }), { action: "test", provider: "qq" });
+  assert.deepEqual(parseBotRpcArgs("bot/mail/connection", { action: "disconnect", provider: "qq", revision: 2 }),
+    { action: "disconnect", provider: "qq", revision: 2 });
+  const conn = { provider: "qq", email: "123456@qq.com", revision: 1, state: "connected" };
+  assert.deepEqual(parseBotMailConnectionResponse({ action: "connect", connection: conn }), { action: "connect", connection: conn });
+  assert.deepEqual(parseBotMailConnectionResponse({ action: "list", connections: [conn] }), { action: "list", connections: [conn] });
+  assert.equal(parseBotMailConnectionResponse({ action: "connect", connection: { ...conn, authCode: "secret" } }), null);
+  assert.equal(BOT_CAP_MAIL_CONNECTION, "bot/v1/mail-connection");
 });

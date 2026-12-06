@@ -61,8 +61,22 @@ if (mode === "github") {
 }
 
 if (mode === "feishu") {
+  if (args[0] === "config" && args[1] === "init" && args.includes("--new")) {
+    process.stdout.write("打开以下链接配置应用:\\n\\n  https://open.feishu.cn/page/cli?user_code=INIT-1234\\n\\n等待配置应用...\\n");
+    const deadline = Date.now() + 8000;
+    while (Date.now() < deadline) {
+      if (fs.existsSync(dir + "/init-done")) {
+        fs.writeFileSync(dir + "/config.json", JSON.stringify({ currentApp: "default" }));
+        process.exit(0);
+      }
+      sleep(20);
+    }
+    process.exit(1);
+  }
   if (args[0] === "auth" && args[1] === "login" && args.includes("--no-wait")) {
-    if (!process.env.LARKSUITE_CLI_APP_ID || !process.env.LARKSUITE_CLI_APP_SECRET) process.exit(2);
+    const hasEnvApp = Boolean(process.env.LARKSUITE_CLI_APP_ID && process.env.LARKSUITE_CLI_APP_SECRET);
+    const hasFileApp = fs.existsSync(dir + "/config.json");
+    if (!hasEnvApp && !hasFileApp) process.exit(2);
     process.stdout.write(JSON.stringify({
       verification_url: "https://accounts.feishu.cn/oauth/v2/authorize?user_code=ABCD",
       device_code: "device-code-fixture",
@@ -83,7 +97,11 @@ if (mode === "feishu") {
     process.exit(1);
   }
   if (args[0] === "auth" && args[1] === "status") {
-    process.stdout.write(JSON.stringify({ identities: { user: { userName: "Ada" } } }));
+    if (fs.existsSync(dir + "/approved")) {
+      process.stdout.write(JSON.stringify({ identities: { user: { userName: "Ada" } } }));
+    } else {
+      process.stdout.write(JSON.stringify({ identities: { user: { status: "not_logged_in" } } }));
+    }
     process.exit(0);
   }
   if (args[0] === "auth" && args[1] === "logout") process.exit(0);
@@ -96,7 +114,10 @@ if (mode === "feishu") {
 
 if (mode === "wecom") {
   if (args[0] === "auth" && args[1] === "init") {
-    fs.writeFileSync(args[args.indexOf("--output-qrcode") + 1], png);
+    const outPath = args[args.indexOf("--output-qrcode") + 1];
+    // Real wecom-cli refuses writing QR codes inside WECOM_CLI_CONFIG_DIR (PermissionError 893006)
+    if (outPath.startsWith(dir + "/")) process.exit(3);
+    fs.writeFileSync(outPath, png);
     const deadline = Date.now() + 8000;
     while (Date.now() < deadline) {
       if (fs.existsSync(dir + "/scanned")) process.exit(0);
@@ -113,7 +134,7 @@ if (mode === "wecom") {
 process.exit(2);
 `;
 
-async function fixture(t) {
+async function fixture(t, overrides = () => ({})) {
   const root = await mkdtemp(join(tmpdir(), "cetus-cli-conn-"));
   const dataDir = join(root, "data");
   await mkdir(dataDir);
@@ -129,6 +150,7 @@ async function fixture(t) {
     github: { bin },
     feishu: { bin, appId: "cli_fixture", appSecret: "fixture-secret" },
     wecom: { bin },
+    ...overrides(bin),
   }, ledger.cli, sandbox, "platform", "https://cetus.example", () => {}, () => now);
   t.after(() => { service.close(); ledger.close(); });
   return { service, dataDir, elapsed: ms => { now += ms; } };
@@ -236,4 +258,38 @@ test("Feishu and WeCom share account login across Bots, auto-enable on connect, 
   const wRes = await fx.service.execute(otherBot, "wecom", ["doc", "search", "--json", "{\"keywords\":[\"周报\"]}"], new AbortController().signal);
   assert.equal(wRes.exitCode, 0);
   assert.deepEqual(wRes.urls, ["https://doc.weixin.qq.com/doc/abc"]);
+});
+
+test("Feishu supports zero-config per-user app init followed by user OAuth login", async t => {
+  const fx = await fixture(t, bin => ({ feishu: { bin } }));
+  assert.equal(fx.service.advertised()?.feishu, true);
+
+  // Step 1: no node appId/secret and no config.json -> runs `config init --new`
+  const initAttempt = await fx.service.request(account, { action: "start", connector: "feishu" });
+  assert.equal(initAttempt.challenge.kind, "url");
+  assert.equal(initAttempt.challenge.url, "https://open.feishu.cn/page/cli?user_code=INIT-1234");
+  assert.equal(initAttempt.challenge.qrPngBase64, PNG);
+  await writeFile(join(accountDir(fx.dataDir, "feishu"), "init-done"), "1");
+  assert.equal((await until(fx.service, initAttempt.attemptId)).state, "connected");
+
+  // App is initialized but user login still required -> reauthorize state, execution blocked
+  const afterInit = (await fx.service.request(account, { action: "view", connector: "feishu" })).connection;
+  assert.equal(afterInit.state, "reauthorize");
+  assert.equal(afterInit.enabledForBot, false);
+  await assert.rejects(
+    fx.service.execute(account, "feishu", ["calendar", "+agenda"], new AbortController().signal),
+    { code: "capability/unavailable" },
+  );
+
+  // Step 2: config.json now exists -> runs `auth login --no-wait --json`
+  const loginAttempt = await fx.service.request(account, { action: "start", connector: "feishu" });
+  assert.equal(loginAttempt.challenge.kind, "url");
+  assert.equal(loginAttempt.challenge.url, "https://accounts.feishu.cn/oauth/v2/authorize?user_code=ABCD");
+  await writeFile(join(accountDir(fx.dataDir, "feishu"), "approved"), "1");
+  assert.equal((await until(fx.service, loginAttempt.attemptId)).state, "connected");
+
+  const finalView = (await fx.service.request(otherBot, { action: "view", connector: "feishu" })).connection;
+  assert.equal(finalView.state, "connected");
+  assert.equal(finalView.label, "Ada");
+  assert.equal(finalView.enabledForBot, true);
 });

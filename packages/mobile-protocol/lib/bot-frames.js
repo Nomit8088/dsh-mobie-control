@@ -3,6 +3,7 @@ import { BOT_ALLOWED_ATTACHMENT_MIME_TYPES, BOT_CAPABILITY_PACKS, BOT_CAP_CHAT_F
 import { BOT_CAP_GOOGLE_CONNECTION, parseBotGoogleConnectionRequest, } from "./bot-google.js";
 import { BOT_CAP_CLI_CONNECTORS, isBotCliConnectorsContext, parseBotCliConnectionRequest, } from "./bot-cli-connectors.js";
 import { BOT_CAP_MCP_CONNECTIONS, isBotMcpConnectionsContext, parseBotMcpConnectionRequest, } from "./bot-mcp.js";
+import { BOT_CAP_MAIL_CONNECTION, isBotMailConnectionContext, parseBotMailConnectionRequest, } from "./bot-mail.js";
 import { BOT_CAP_TURN_SOURCES, isBotConnectorHints, isBotTurnSources, } from "./bot-turn-sources.js";
 import { platformParseData } from "./platform-data.js";
 import { checkPlatformWindow } from "./platform-sign.js";
@@ -21,6 +22,7 @@ export const BOT_RPC_METHODS = [
     "bot/google/connection",
     "bot/cli/connection",
     "bot/mcp/connection",
+    "bot/mail/connection",
     "bot/schedule/list",
     "bot/schedule/create",
     "bot/schedule/update",
@@ -261,7 +263,7 @@ const checkBotChatFeatures = v => platformExact(v, {
 const checkBotContextV1 = v => {
     if (!isPlainRecord(v))
         return false;
-    const { modelEfforts, selectedReasoningEffort, googleConnection, cliConnectors, mcpConnections, chatFeatures, turnStatus, recentHistory, turnSources, ...rest } = v;
+    const { modelEfforts, selectedReasoningEffort, googleConnection, cliConnectors, mcpConnections, mailConnection, chatFeatures, turnStatus, recentHistory, turnSources, ...rest } = v;
     if (!checkBotContextBase(rest))
         return false;
     const context = rest;
@@ -270,6 +272,8 @@ const checkBotContextV1 = v => {
     if (Object.hasOwn(v, "cliConnectors") && (!context.negotiatedCaps.includes(BOT_CAP_CLI_CONNECTORS) || !isBotCliConnectorsContext(cliConnectors)))
         return false;
     if (Object.hasOwn(v, "mcpConnections") && (!context.negotiatedCaps.includes(BOT_CAP_MCP_CONNECTIONS) || !isBotMcpConnectionsContext(mcpConnections)))
+        return false;
+    if (Object.hasOwn(v, "mailConnection") && (!context.negotiatedCaps.includes(BOT_CAP_MAIL_CONNECTION) || !isBotMailConnectionContext(mailConnection)))
         return false;
     if (Object.hasOwn(v, "turnStatus") && (turnStatus !== true || !context.negotiatedCaps.includes(BOT_CAP_TURN_STATUS)))
         return false;
@@ -586,6 +590,12 @@ export function parseBotRpcArgs(method, rawArgs) {
             const request = parseBotMcpConnectionRequest(args);
             if (!request)
                 throw new BotError("protocol/args-invalid", "invalid MCP connection request");
+            return request;
+        }
+        case "bot/mail/connection": {
+            const request = parseBotMailConnectionRequest(args);
+            if (!request)
+                throw new BotError("protocol/args-invalid", "invalid mail connection request");
             return request;
         }
         case "bot/schedule/list": {

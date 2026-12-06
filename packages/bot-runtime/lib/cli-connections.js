@@ -1,5 +1,7 @@
 import { randomBytes } from "node:crypto";
+import { existsSync } from "node:fs";
 import { readFile, rm } from "node:fs/promises";
+import { join } from "node:path";
 import { BOT_CLI_CONNECTORS, BotError, isCliQrPng, isFeishuVerificationUrl, isGitHubDeviceUserCode, isGitHubDeviceVerificationUrl, } from "@dsh-mobile/protocol";
 import { spawnCli } from "./cli-process.js";
 import { BotCliStore } from "./cli-store.js";
@@ -319,6 +321,10 @@ export class BotCliConnections {
         const feishu = this.options.feishu;
         if (!feishu)
             throw new BotError("capability/unavailable");
+        const hasConfiguredApp = Boolean((feishu.appId && feishu.appSecret) || existsSync(join(dir, "config.json")));
+        if (!hasConfiguredApp) {
+            return this.startFeishuInit(session, dir);
+        }
         const loginArgs = feishu.scopes?.trim()
             ? ["auth", "login", "--scope", feishu.scopes.trim(), "--no-wait", "--json"]
             : ["auth", "login", "--no-wait", "--json"];
@@ -326,17 +332,67 @@ export class BotCliConnections {
         const pending = begun.code === 0 ? parseFeishuBegin(begun.stdout) : null;
         if (!pending)
             throw new BotError("auth/invalid", "Feishu login did not start");
-        const qr = await this.qr("feishu", dir, ["auth", "qrcode", pending.url, "--output", `${dir}/login.png`], `${dir}/login.png`);
+        const qrDir = await this.qrDir(session, "feishu");
+        const qrPath = join(qrDir, "login.png");
+        const qr = await this.qr("feishu", dir, qrDir, ["auth", "qrcode", pending.url, "--output", qrPath], qrPath);
         const expiresAt = this.now() + pending.expiresIn * 1000;
         const child = this.background("feishu", dir, ["auth", "login", "--device-code", pending.deviceCode, "--json"]);
-        const attempt = this.track(session, "feishu", expiresAt, child);
+        const attempt = this.track(session, "feishu", expiresAt, child, "login");
         const challenge = qr ? { kind: "url", url: pending.url, qrPngBase64: qr } : { kind: "url", url: pending.url };
         return { action: "start", connector: "feishu", attemptId: attempt.id, expiresAt, challenge };
     }
+    async startFeishuInit(session, dir) {
+        let buffer = "";
+        let resolveUrl;
+        let resolved = false;
+        const urlPromise = new Promise(resolve => {
+            resolveUrl = value => {
+                if (!resolved) {
+                    resolved = true;
+                    resolve(value);
+                }
+            };
+        });
+        const child = this.#spawn({
+            bin: this.bin("feishu"),
+            args: ["config", "init", "--new", "--lang", "zh"],
+            cwd: dir,
+            env: this.env("feishu", dir),
+            onOutput: chunk => {
+                if (resolved)
+                    return;
+                buffer += chunk;
+                const parsed = parseFeishuInitUrl(buffer);
+                if (parsed)
+                    resolveUrl(parsed);
+            },
+        });
+        void child.done.then(() => resolveUrl(null));
+        const timer = setTimeout(() => resolveUrl(null), 20_000);
+        const url = await urlPromise;
+        clearTimeout(timer);
+        if (!url) {
+            child.kill();
+            throw new BotError("auth/invalid", "Feishu CLI did not return an app setup URL");
+        }
+        const qrDir = await this.qrDir(session, "feishu");
+        const qrPath = join(qrDir, "login.png");
+        const qr = await this.qr("feishu", dir, qrDir, ["auth", "qrcode", url, "--output", qrPath], qrPath);
+        const expiresAt = this.now() + 10 * 60_000;
+        const attempt = this.track(session, "feishu", expiresAt, child, "init");
+        const challenge = qr ? { kind: "url", url, qrPngBase64: qr } : { kind: "url", url };
+        return { action: "start", connector: "feishu", attemptId: attempt.id, expiresAt, challenge };
+    }
     async startWecom(session, dir) {
-        const png = `${dir}/login.png`;
-        const child = this.background("wecom", dir, ["auth", "init", "--noninteractive", "--no-browser", "--output-qrcode", png]);
-        const qr = await this.readQr(png, 8_000);
+        const qrDir = await this.qrDir(session, "wecom");
+        const png = join(qrDir, "login.png");
+        const child = this.#spawn({
+            bin: this.bin("wecom"),
+            args: ["auth", "init", "--noninteractive", "--no-browser", "--output-qrcode", png],
+            cwd: qrDir,
+            env: this.env("wecom", dir),
+        });
+        const qr = await this.readQr(png, 12_000);
         if (!qr) {
             child.kill();
             throw new BotError("auth/invalid", "WeCom login did not produce a QR code");
@@ -395,10 +451,28 @@ export class BotCliConnections {
     }
     async persistAfterAttempt(session, attempt) {
         const dir = await this.authDir(session, attempt.connector);
+        if (attempt.connector === "feishu" && attempt.phase === "init") {
+            const status = await this.feishuAuthStatus(dir);
+            if (status.loggedIn) {
+                this.persistConnected(session, "feishu", status.label);
+            }
+            else {
+                const key = this.accountKey(session, "feishu");
+                const row = this.store.get(key);
+                this.store.write(key, row, {
+                    revision: row.revision + 1,
+                    label: "应用已初始化，请继续授权",
+                    accountEpoch: 0,
+                    connected: true,
+                    disabledBots: [],
+                });
+            }
+            return;
+        }
         const label = attempt.connector === "github"
             ? (await this.githubLabel(dir)) ?? "GitHub"
             : attempt.connector === "feishu"
-                ? await this.feishuLabel(dir)
+                ? (await this.feishuAuthStatus(dir)).label
                 : "企业微信";
         this.persistConnected(session, attempt.connector, label);
     }
@@ -427,25 +501,28 @@ export class BotCliConnections {
             return match[1];
         return status.code === 0 ? "GitHub" : null;
     }
-    async feishuLabel(dir) {
+    async feishuAuthStatus(dir) {
         const status = await this.run("feishu", dir, ["auth", "status", "--json"], AbortSignal.timeout(10_000), 10_000);
         if (status.code !== 0)
-            return "飞书";
+            return { loggedIn: false, label: "飞书" };
         try {
             const parsed = JSON.parse(status.stdout);
-            const name = parsed.identities?.user?.userName;
-            if (typeof name === "string" && name.trim() === name && name.length > 0 && name.length <= 80 && !/[\p{Cc}]/u.test(name))
-                return name;
+            const user = parsed.identities?.user;
+            const name = user?.userName;
+            const validName = typeof name === "string" && name.trim() === name && name.length > 0 && name.length <= 80 && !/[\p{Cc}]/u.test(name);
+            const loggedIn = validName || user?.loggedIn === true || user?.status === "active" || user?.status === "ready";
+            return { loggedIn, label: validName ? name : "飞书" };
         }
         catch { /* keep generic label */ }
-        return "飞书";
+        return { loggedIn: false, label: "飞书" };
     }
-    track(session, connector, expiresAt, child) {
+    track(session, connector, expiresAt, child, phase) {
         const attempt = {
             id: randomBytes(16).toString("base64url"),
             owner: this.owner(session),
             accountKey: this.accountKey(session, connector),
             connector,
+            ...(phase ? { phase } : {}),
             expiresAt,
             state: "pending",
             settled: false,
@@ -465,10 +542,13 @@ export class BotCliConnections {
     async authDir(session, connector) {
         return this.sandbox.ensureAccountConfinedSubdir(session.accountId, `cli-auth/${connector}`);
     }
+    async qrDir(session, connector) {
+        return this.sandbox.ensureAccountConfinedSubdir(session.accountId, `cli-qr/${connector}`);
+    }
     background(connector, dir, args) {
         return this.#spawn({ bin: this.bin(connector), args, cwd: dir, env: this.env(connector, dir) });
     }
-    async run(connector, dir, args, signal, timeoutMs, stdinText) {
+    async run(connector, dir, args, signal, timeoutMs, stdinText, cwd = dir) {
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), timeoutMs);
         const abort = () => controller.abort();
@@ -477,7 +557,7 @@ export class BotCliConnections {
             return await this.#spawn({
                 bin: this.bin(connector),
                 args,
-                cwd: dir,
+                cwd,
                 env: this.env(connector, dir),
                 stdinText,
                 signal: controller.signal,
@@ -488,8 +568,8 @@ export class BotCliConnections {
             signal.removeEventListener("abort", abort);
         }
     }
-    async qr(connector, dir, args, png) {
-        const result = await this.run(connector, dir, args, AbortSignal.timeout(10_000), 10_000).catch(() => null);
+    async qr(connector, dir, cwd, args, png) {
+        const result = await this.run(connector, dir, args, AbortSignal.timeout(10_000), 10_000, undefined, cwd).catch(() => null);
         if (!result || result.code !== 0)
             return undefined;
         return this.readQr(png, 1_000);
@@ -546,8 +626,10 @@ export class BotCliConnections {
         return {
             ...base,
             LARKSUITE_CLI_CONFIG_DIR: dir,
-            LARKSUITE_CLI_APP_ID: feishu.appId,
-            LARKSUITE_CLI_APP_SECRET: feishu.appSecret,
+            ...(feishu.appId && feishu.appSecret ? {
+                LARKSUITE_CLI_APP_ID: feishu.appId,
+                LARKSUITE_CLI_APP_SECRET: feishu.appSecret,
+            } : {}),
             LARKSUITE_CLI_NO_UPDATE_NOTIFIER: "1",
             LARKSUITE_CLI_NO_SKILLS_NOTIFIER: "1",
         };
@@ -587,6 +669,13 @@ function parseGitHubDeviceOutput(output) {
     if (!isGitHubDeviceUserCode(codeMatch[1]) || !isGitHubDeviceVerificationUrl(urlMatch[1]))
         return null;
     return { userCode: codeMatch[1], verificationUrl: urlMatch[1] };
+}
+function parseFeishuInitUrl(output) {
+    const match = /https:\/\/(?:open|accounts|passport)\.(?:feishu\.cn|larksuite\.com)\/[^\s"'<>]+/u.exec(output);
+    if (!match?.[0])
+        return null;
+    const candidate = match[0].replace(/[.,;:!?)]+$/u, "");
+    return isFeishuVerificationUrl(candidate) ? candidate : null;
 }
 function parseFeishuBegin(stdout) {
     let parsed;

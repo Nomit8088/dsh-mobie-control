@@ -3,6 +3,7 @@ import { type BotAttachmentRef, type BotAuthEpoch, type BotBinding, type BotConf
 import { type BotGoogleConnectionRequest } from "./bot-google.ts";
 import { type BotCliConnectionRequest } from "./bot-cli-connectors.ts";
 import { type BotMcpConnectionRequest } from "./bot-mcp.ts";
+import { type BotMailConnectionRequest } from "./bot-mail.ts";
 import { type BotConnectorHint, type BotTurnSource } from "./bot-turn-sources.ts";
 import { type PlatformTime } from "./platform-sign.ts";
 export interface BotOfferFrame {
@@ -162,6 +163,7 @@ export interface BotRpcArgsMap {
     "bot/google/connection": BotGoogleConnectionRequest;
     "bot/cli/connection": BotCliConnectionRequest;
     "bot/mcp/connection": BotMcpConnectionRequest;
+    "bot/mail/connection": BotMailConnectionRequest;
     "bot/schedule/list": BotScheduleListArgs;
     "bot/schedule/create": BotScheduleCreateArgs;
     "bot/schedule/update": BotScheduleUpdateArgs;

@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
-import { Alert, AppState, Linking, Modal, ScrollView, Text, TextInput, View } from "react-native";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { Alert, AppState, Linking, ScrollView, Text, TextInput, View } from "react-native";
 import {
   BOT_CAP_MCP_CONNECTIONS,
   BOT_MCP_MAX_HEADERS,
@@ -14,14 +14,21 @@ import {
   type BotMcpServer,
 } from "@dsh-mobile/protocol";
 import type { BotStore } from "../store/bot-store.ts";
-import { CodexSwitch } from "../ui/codex/Controls.tsx";
-import { ConnectorsIcon } from "../ui/codex/icons.tsx";
-import { ManagementGroup, ManagementHero, ManagementPage, ManagementRow, ManagementTile } from "../ui/codex/ManagementPage.tsx";
+import { ConnectorIcon } from "../ui/codex/ConnectorIcon.tsx";
 import { ActionButton, Card, Hint, Pill, text } from "../ui/codex/Primitives.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
 import { usePlatformAction } from "../ui/codex/usePlatformAction.ts";
-import { KeyboardViewport } from "../ui/hooks/KeyboardViewport.tsx";
 import type { ConnectionBotTarget } from "./bot-connector-types.ts";
+import { findMcpPresetByUrl } from "./mcp-presets.ts";
+import {
+  ConnectorCardRow,
+  ConnectorDetailHero,
+  ConnectorHeaderPill,
+  ConnectorInfoCard,
+  ConnectorPage,
+  ConnectorStatusBadge,
+  type ConnectorBadgeTone,
+} from "./connector-ui.tsx";
 
 const AUTH_MODES: ReadonlyArray<{ id: BotMcpAuthMode; label: string; hint: string }> = [
   { id: "oauth", label: "OAuth 登录", hint: "自动发现远程 MCP 的 OAuth 2.1 配置并跳转到浏览器授权登录" },
@@ -37,9 +44,16 @@ const stateLabels: Record<BotMcpServer["state"], string> = {
   error: "连接异常",
 };
 
+const stateTones: Record<BotMcpServer["state"], ConnectorBadgeTone> = {
+  ready: "connected",
+  needs_auth: "idle",
+  reauthorize: "warn",
+  error: "warn",
+};
+
 const attemptNotices: Record<BotMcpAttemptState, string> = {
   pending: "尚未完成授权。请在浏览器确认后返回检查。",
-  connected: "MCP OAuth 授权已完成，已自动同步工具列表。",
+  connected: "MCP OAuth 授权已完成，已自动同步工具列表并启用。",
   failed: "MCP 授权未完成，请重试。",
   expired: "授权请求已过期，请重新发起授权。",
   cancelled: "已取消本次授权。",
@@ -61,11 +75,11 @@ type Mode =
 function mcpError(error: unknown, fallback: string) {
   if (error instanceof BotError) {
     if (error.code === "protocol/unknown-method" || error.code === "capability/unavailable") {
-      return "此 Bot 节点尚未开启自定义 MCP，或当前账号未开启连接器权限。";
+      return "当前服务节点尚未开启自定义 MCP，或当前账号未开启连接器权限。";
     }
     if (error.code === "mcp/connection-conflict") return "MCP 配置已变更，请刷新后重试。";
     if (error.code === "mcp/oauth-unsupported") return "该远程 MCP 不支持自动 OAuth 发现，或需填写 Client ID。";
-    if (error.code === "mcp/limit-exceeded") return "已达到此节点允许添加的自定义 MCP 数量上限。";
+    if (error.code === "mcp/limit-exceeded") return "已达到允许添加的自定义 MCP 数量上限。";
     if (error.code === "transport/rate-limited") return "请求过于频繁，请稍后再试。";
     if (error.message && error.message.length <= 160) return error.message;
   }
@@ -104,41 +118,45 @@ export function BotMcpConnectionScreen({ store, target, isCurrent, onClose }: {
   const enabled = mcpCaps?.enabled === true && context?.negotiatedCaps.includes(BOT_CAP_MCP_CONNECTIONS) === true;
 
   if (store && context && scope && enabled) {
-    return <McpConnectionPage key={context.leaseId} store={store} context={context} target={target}
-      oauthEnabled={mcpCaps.oauthEnabled} maxServers={mcpCaps.maxServers}
-      isCurrent={isCurrent} attempt={attempt?.scope === scope ? attempt : null}
-      setAttempt={value => setAttempt(value && { ...value, scope })} onClose={onClose} />;
+    return (
+      <McpConnectionPage
+        key={context.leaseId}
+        store={store}
+        context={context}
+        oauthEnabled={mcpCaps.oauthEnabled}
+        maxServers={mcpCaps.maxServers}
+        isCurrent={isCurrent}
+        attempt={attempt?.scope === scope ? attempt : null}
+        setAttempt={value => setAttempt(value && { ...value, scope })}
+        onClose={onClose}
+      />
+    );
   }
-  return <McpLayout title="自定义 MCP" target={target} onClose={onClose}>
-    <Hint accessibilityLiveRegion="polite">
-      {context ? "此 Bot 节点尚未开启自定义远程 MCP 或需要升级。" : `请先连接「${target.displayName}」后再管理自定义 MCP。`}
-    </Hint>
-  </McpLayout>;
+
+  return (
+    <ConnectorPage title="自定义 MCP" onBack={onClose}>
+      <ConnectorDetailHero
+        icon="mcp"
+        title="自定义远程 MCP"
+        subtitle="连接任意远程 HTTPS MCP 服务，全部 Bot 自动共享"
+        statusLabel={context ? "节点未开启" : "服务未连接"}
+        statusTone="muted"
+        muted={!!context}
+      />
+      <ConnectorInfoCard>
+        <View style={{ padding: metrics.space.lg }}>
+          <Hint accessibilityLiveRegion="polite">
+            {context ? "当前服务节点尚未开启自定义远程 MCP 或需要升级。" : "正在连接账号服务，请稍候或返回重试管理自定义 MCP。"}
+          </Hint>
+        </View>
+      </ConnectorInfoCard>
+    </ConnectorPage>
+  );
 }
 
-function McpLayout({ title, target, trailing, children, onClose }: {
-  title: string;
-  target: ConnectionBotTarget;
-  trailing?: ReactNode;
-  children: ReactNode;
-  onClose: () => void;
-}) {
-  return <Modal visible animationType="none" statusBarTranslucent navigationBarTranslucent onRequestClose={onClose}>
-    <KeyboardViewport>
-      <ManagementPage title={title} onBack={onClose} trailing={trailing} columns={false}>
-        <ManagementGroup>
-          <ManagementRow label="当前 Bot" value={target.displayName} />
-        </ManagementGroup>
-        {children}
-      </ManagementPage>
-    </KeyboardViewport>
-  </Modal>;
-}
-
-function McpConnectionPage({ store, context, target, oauthEnabled, maxServers, isCurrent, attempt, setAttempt, onClose }: {
+function McpConnectionPage({ store, context, oauthEnabled, maxServers, isCurrent, attempt, setAttempt, onClose }: {
   store: BotStore;
   context: BotContextV1;
-  target: ConnectionBotTarget;
   oauthEnabled: boolean;
   maxServers: number;
   isCurrent: () => boolean;
@@ -146,7 +164,6 @@ function McpConnectionPage({ store, context, target, oauthEnabled, maxServers, i
   setAttempt: (value: Omit<OAuthAttempt, "scope"> | null) => void;
   onClose: () => void;
 }) {
-  const colors = useCodexColors();
   const { busy, notice, run } = usePlatformAction(context);
   const [view, setView] = useState<ListView>({ state: "loading" });
   const [mode, setMode] = useState<Mode>({ kind: "list" });
@@ -276,21 +293,8 @@ function McpConnectionPage({ store, context, target, oauthEnabled, maxServers, i
     });
   }
 
-  function toggleServer(server: BotMcpServer, enabled: boolean) {
-    run(async signal => {
-      try {
-        const result = await request({ action: "toggle", serverId: server.serverId, revision: server.revision, enabled }, signal);
-        if (result?.action !== "toggle" || !current(signal)) return;
-        upsertLocal(result.server);
-        return enabled ? `已为「${target.displayName}」启用 ${server.name}。` : `已为「${target.displayName}」停用 ${server.name}。`;
-      } catch (error) {
-        if (current(signal)) return mcpError(error, "无法更新启用状态，请刷新后重试。");
-      }
-    });
-  }
-
   function confirmDelete(server: BotMcpServer) {
-    Alert.alert(`删除「${server.name}」？`, "删除后该 MCP 服务及其凭据将从当前节点移除，所有 Bot 将不再调用其工具。", [
+    Alert.alert(`删除「${server.name}」？`, "删除后该 MCP 服务及其凭据将从当前账号移除，所有 Bot 将不再调用其工具。", [
       { text: "取消", style: "cancel" },
       {
         text: "删除",
@@ -358,10 +362,10 @@ function McpConnectionPage({ store, context, target, oauthEnabled, maxServers, i
         upsertLocal(saved);
         setMode({ kind: "detail", serverId: saved.serverId });
         if (saved.authMode === "oauth" && saved.state === "needs_auth" && oauthEnabled) {
-          return "已保存服务配置，请点击下方「授权登录」完成 OAuth 登录。";
+          return "已保存服务配置，请点击下方「前往授权登录」完成 OAuth 登录。";
         }
         if (saved.state === "ready") {
-          return `已连接「${saved.name}」，发现 ${saved.toolCount ?? 0} 个工具并已自动启用。`;
+          return `已连接「${saved.name}」，发现 ${saved.toolCount ?? 0} 个工具并已对全部 Bot 启用。`;
         }
         return saved.lastError ? `已保存，但连接测试未通过：${saved.lastError}` : "已保存服务配置。";
       } catch (error) {
@@ -376,128 +380,155 @@ function McpConnectionPage({ store, context, target, oauthEnabled, maxServers, i
       ? activeServer.name
       : "自定义 MCP";
 
-  return <McpLayout title={pageTitle} target={target} onClose={goBack}
-    trailing={mode.kind !== "form" ? <ActionButton label="刷新" size="sm" disabled={busy} onPress={refresh} /> : null}>
-    {notice ? <Hint accessibilityLiveRegion="polite">{notice}</Hint> : null}
+  return (
+    <ConnectorPage
+      title={pageTitle}
+      onBack={goBack}
+      refreshing={busy}
+      onRefresh={mode.kind !== "form" ? refresh : undefined}
+      trailing={mode.kind !== "form" ? <ConnectorHeaderPill label="刷新" disabled={busy} onPress={refresh} /> : null}
+    >
+      {notice ? <Hint accessibilityLiveRegion="polite">{notice}</Hint> : null}
 
-    {attempt ? (
-      <ManagementGroup title="等待 MCP OAuth 授权">
-        <ManagementRow label="正在等待远程服务授权" subtitle="请在浏览器完成登录后返回检查结果。" />
-        <ManagementRow label="检查授权结果" disabled={busy} onPress={() => settleOAuth("oauth_status")} />
-        <ManagementRow label="取消本次授权" disabled={busy} onPress={() => settleOAuth("oauth_cancel")} />
-      </ManagementGroup>
-    ) : null}
+      {attempt ? (
+        <ConnectorInfoCard title="等待 MCP OAuth 授权">
+          <ConnectorCardRow label="正在等待远程服务授权" subtitle="请在浏览器完成登录后返回检查结果。" />
+          <ConnectorCardRow label="检查授权结果" divider disabled={busy} onPress={() => settleOAuth("oauth_status")} />
+          <ConnectorCardRow label="取消本次授权" divider disabled={busy} onPress={() => settleOAuth("oauth_cancel")} />
+        </ConnectorInfoCard>
+      ) : null}
 
-    {mode.kind === "form" ? (
-      <McpServerForm
-        editing={mode.editing}
-        oauthEnabled={oauthEnabled}
-        busy={busy || !!attempt}
-        onSubmit={submitForm}
-      />
-    ) : mode.kind === "detail" ? (
-      activeServer ? (
-        <McpServerDetail
-          server={activeServer}
-          target={target}
+      {mode.kind === "form" ? (
+        <McpServerForm
+          editing={mode.editing}
           oauthEnabled={oauthEnabled}
           busy={busy || !!attempt}
-          onToggle={enabled => toggleServer(activeServer, enabled)}
-          onOAuthStart={() => startOAuth(activeServer)}
-          onTest={() => testServer(activeServer)}
-          onEdit={() => setMode({ kind: "form", editing: activeServer })}
-          onDelete={() => confirmDelete(activeServer)}
+          onSubmit={submitForm}
         />
-      ) : (
-        <Hint>该 MCP 服务已不存在，请返回列表刷新。</Hint>
-      )
-    ) : (
-      <>
-        <ManagementHero title="自定义远程 MCP" subtitle="连接任意 HTTPS MCP 服务（支持 OAuth 2.1、Bearer Token 与自定义请求头）"
-          leading={<ManagementTile><ConnectorsIcon size={18} color={colors.textSecondary} /></ManagementTile>} />
-        {view.state === "loading" ? <Hint accessibilityLiveRegion="polite">正在读取自定义 MCP 列表…</Hint> : null}
-        {view.state === "error" ? <Hint accessibilityLiveRegion="polite">{view.message}</Hint> : null}
-        {view.state === "ready" ? <>
-          <ManagementGroup title={`已配置服务（${servers.length}/${maxServers}）`}
-            hint="同一账号在此节点上的所有 Bot 共享已添加的 MCP 服务，连接后即用，可单独控制每个 Bot 的开关。">
-            {servers.length ? servers.map(server => (
-              <ManagementRow
-                key={server.serverId}
-                label={server.name}
-                subtitle={`${hostSummary(server.url)}${server.toolCount !== null ? ` · ${server.toolCount} 个工具` : ""}`}
-                value={server.state === "ready" ? (server.enabledForBot ? "已启用" : "已停用") : stateLabels[server.state]}
-                onPress={() => setMode({ kind: "detail", serverId: server.serverId })}
-              />
-            )) : <ManagementRow label="还没有添加自定义 MCP" subtitle="点击下方按钮添加任意远程 HTTPS MCP 服务" />}
-          </ManagementGroup>
-          <ActionButton
-            label="添加自定义 MCP"
-            variant="primary"
-            disabled={busy || !!attempt || servers.length >= maxServers}
-            onPress={() => setMode({ kind: "form", editing: null })}
+      ) : mode.kind === "detail" ? (
+        activeServer ? (
+          <McpServerDetail
+            server={activeServer}
+            oauthEnabled={oauthEnabled}
+            busy={busy || !!attempt}
+            onOAuthStart={() => startOAuth(activeServer)}
+            onTest={() => testServer(activeServer)}
+            onEdit={() => setMode({ kind: "form", editing: activeServer })}
+            onDelete={() => confirmDelete(activeServer)}
           />
-        </> : null}
-      </>
-    )}
-  </McpLayout>;
+        ) : (
+          <Hint>该 MCP 服务已不存在，请返回列表刷新。</Hint>
+        )
+      ) : (
+        <>
+          <ConnectorDetailHero
+            icon="mcp"
+            title="自定义远程 MCP"
+            subtitle="支持任意远程 HTTPS MCP 服务（OAuth 2.1 / Bearer Token / 自定义请求头）"
+            statusLabel={`已配置 ${servers.length}/${maxServers}`}
+            statusTone={servers.some(item => item.state === "ready") ? "connected" : "idle"}
+          />
+
+          {view.state === "loading" ? <Hint accessibilityLiveRegion="polite">正在读取自定义 MCP 列表…</Hint> : null}
+          {view.state === "error" ? <Hint accessibilityLiveRegion="polite">{view.message}</Hint> : null}
+
+          {view.state === "ready" ? (
+            <>
+              <ConnectorInfoCard
+                title={`已配置服务（${servers.length}/${maxServers}）`}
+                hint="账号级共享：添加并授权完成后，当前账号下的所有 Bot 自动可用。"
+              >
+                {servers.length ? servers.map((server, index) => (
+                  <ConnectorCardRow
+                    key={server.serverId}
+                    divider={index > 0}
+                    leading={<ConnectorIcon kind={findMcpPresetByUrl(server.url)?.icon ?? "mcp"} size={36} />}
+                    label={server.name}
+                    subtitle={`${hostSummary(server.url)}${server.toolCount !== null ? ` · ${server.toolCount} 个工具` : ""}`}
+                    value={<ConnectorStatusBadge label={stateLabels[server.state]} tone={stateTones[server.state]} />}
+                    onPress={() => setMode({ kind: "detail", serverId: server.serverId })}
+                  />
+                )) : (
+                  <ConnectorCardRow
+                    label="还没有添加自定义 MCP"
+                    subtitle="点击下方按钮添加任意远程 HTTPS MCP 服务"
+                  />
+                )}
+              </ConnectorInfoCard>
+
+              <ActionButton
+                label="添加自定义 MCP"
+                variant="primary"
+                disabled={busy || !!attempt || servers.length >= maxServers}
+                onPress={() => setMode({ kind: "form", editing: null })}
+              />
+            </>
+          ) : null}
+        </>
+      )}
+    </ConnectorPage>
+  );
 }
 
-function McpServerDetail({ server, target, oauthEnabled, busy, onToggle, onOAuthStart, onTest, onEdit, onDelete }: {
+function McpServerDetail({ server, oauthEnabled, busy, onOAuthStart, onTest, onEdit, onDelete }: {
   server: BotMcpServer;
-  target: ConnectionBotTarget;
   oauthEnabled: boolean;
   busy: boolean;
-  onToggle: (enabled: boolean) => void;
   onOAuthStart: () => void;
   onTest: () => void;
   onEdit: () => void;
   onDelete: () => void;
 }) {
   const authLabel = AUTH_MODES.find(mode => mode.id === server.authMode)?.label ?? server.authMode;
-  return <>
-    <ManagementGroup title="服务状态">
-      <ManagementRow label="名称" value={server.name} />
-      <ManagementRow label="服务地址" subtitle={server.url} />
-      <ManagementRow label="鉴权方式" value={authLabel} />
-      <ManagementRow label="连接状态" value={stateLabels[server.state]} subtitle={server.lastError ?? undefined} />
-      <ManagementRow
-        label="在此 Bot 中启用"
-        subtitle={server.state === "ready" ? `开启后「${target.displayName}」可直接调用此 MCP 工具` : "完成连接或授权后即可使用"}
-        value={
-          <CodexSwitch
-            accessibilityLabel={`在此 Bot 中启用 ${server.name}`}
-            value={server.enabledForBot}
-            disabled={busy}
-            onValueChange={onToggle}
-          />
-        }
+  const iconKind = findMcpPresetByUrl(server.url)?.icon ?? "mcp";
+  return (
+    <>
+      <ConnectorDetailHero
+        icon={iconKind}
+        title={server.name}
+        subtitle={server.url}
+        statusLabel={server.state === "ready" ? "已就绪 · 全部 Bot 可用" : stateLabels[server.state]}
+        statusTone={stateTones[server.state]}
       />
-    </ManagementGroup>
 
-    {server.authMode === "oauth" ? (
+      <ConnectorInfoCard title="服务状态" hint="账号级共享：就绪后当前账号下的所有 Bot 自动调用此 MCP 工具。">
+        <ConnectorCardRow label="名称" value={server.name} />
+        <ConnectorCardRow label="鉴权方式" divider value={authLabel} />
+        <ConnectorCardRow label="连接状态" divider value={stateLabels[server.state]} subtitle={server.lastError ?? undefined} />
+      </ConnectorInfoCard>
+
+      {server.authMode === "oauth" ? (
+        <ActionButton
+          label={server.state === "ready" ? "重新授权登录" : "前往授权登录"}
+          variant="primary"
+          disabled={busy || !oauthEnabled}
+          onPress={onOAuthStart}
+        />
+      ) : null}
+
+      {server.authMode === "oauth" && !oauthEnabled ? (
+        <Hint>当前服务节点尚未配置公网回调域名（BOT_PUBLIC_ORIGIN），暂不支持 OAuth 2.1 回调，可改用 Bearer Token 或自定义请求头。</Hint>
+      ) : null}
+
       <ActionButton
-        label={server.state === "ready" ? "重新授权登录" : "前往授权登录"}
-        variant="primary"
-        disabled={busy || !oauthEnabled}
-        onPress={onOAuthStart}
+        label="测试连接并刷新工具"
+        variant={server.authMode === "oauth" ? "secondary" : "primary"}
+        disabled={busy}
+        onPress={onTest}
       />
-    ) : null}
 
-    {server.authMode === "oauth" && !oauthEnabled ? (
-      <Hint>此 Bot 节点尚未配置公网回调域名（BOT_PUBLIC_ORIGIN），暂不支持 OAuth 2.1 回调，可改用 Bearer Token 或自定义请求头。</Hint>
-    ) : null}
+      <ConnectorInfoCard title={`已发现工具${server.toolCount !== null ? `（${server.toolCount}）` : ""}`}>
+        {server.toolNames && server.toolNames.length > 0 ? server.toolNames.map((toolName, index) => (
+          <ConnectorCardRow key={toolName} divider={index > 0} label={toolName} />
+        )) : (
+          <ConnectorCardRow label="尚未同步工具列表" subtitle="连接就绪或点击上方「测试连接并刷新工具」后展示" />
+        )}
+      </ConnectorInfoCard>
 
-    <ActionButton label="测试连接并刷新工具" variant={server.authMode === "oauth" ? "secondary" : "primary"} disabled={busy} onPress={onTest} />
-
-    <ManagementGroup title={`已发现工具${server.toolCount !== null ? `（${server.toolCount}）` : ""}`}>
-      {server.toolNames && server.toolNames.length > 0 ? server.toolNames.map(toolName => (
-        <ManagementRow key={toolName} label={toolName} />
-      )) : <ManagementRow label="尚未同步工具列表" subtitle="连接就绪或点击上方「测试连接并刷新工具」后展示" />}
-    </ManagementGroup>
-
-    <ActionButton label="编辑配置" variant="secondary" disabled={busy} onPress={onEdit} />
-    <ActionButton label="删除 MCP 服务" variant="danger" disabled={busy} onPress={onDelete} />
-  </>;
+      <ActionButton label="编辑配置" variant="secondary" disabled={busy} onPress={onEdit} />
+      <ActionButton label="删除 MCP 服务" variant="danger" disabled={busy} onPress={onDelete} />
+    </>
+  );
 }
 
 function McpServerForm({ editing, oauthEnabled, busy, onSubmit }: {
@@ -535,7 +566,7 @@ function McpServerForm({ editing, oauthEnabled, busy, onSubmit }: {
     borderWidth: 1,
     borderColor: colors.border,
     color: colors.text,
-    backgroundColor: colors.bgElevated,
+    backgroundColor: colors.bg,
     fontSize: fonts.body,
   } as const;
 
@@ -585,169 +616,187 @@ function McpServerForm({ editing, oauthEnabled, busy, onSubmit }: {
     });
   }
 
-  return <>
-    <ManagementGroup title="基本信息">
-      <View style={{ padding: metrics.space.md, gap: metrics.space.sm }}>
-        <Text style={text(fonts.tiny, { color: colors.textSecondary, weight: "600" })}>服务名称</Text>
-        <TextInput
-          accessibilityLabel="MCP 服务名称"
-          placeholder="例如：Notion / Linear / 公司知识库"
-          placeholderTextColor={colors.textTertiary}
-          value={name}
-          onChangeText={setName}
-          editable={!busy}
-          style={inputStyle}
-        />
-        <Text style={text(fonts.tiny, { color: colors.textSecondary, weight: "600", marginTop: metrics.space.xs })}>远程服务地址（HTTPS）</Text>
-        <TextInput
-          accessibilityLabel="MCP 服务地址"
-          placeholder="https://mcp.example.com/mcp"
-          placeholderTextColor={colors.textTertiary}
-          value={url}
-          onChangeText={setUrl}
-          autoCapitalize="none"
-          autoCorrect={false}
-          keyboardType="url"
-          editable={!busy}
-          style={inputStyle}
-        />
-      </View>
-    </ManagementGroup>
+  return (
+    <>
+      <ConnectorInfoCard title="基本信息">
+        <View style={{ padding: metrics.space.lg, gap: metrics.space.sm }}>
+          <Text style={text(fonts.tiny, { color: colors.textSecondary, weight: "600" })}>服务名称</Text>
+          <TextInput
+            accessibilityLabel="MCP 服务名称"
+            placeholder="例如：Notion / Linear / 公司知识库"
+            placeholderTextColor={colors.textTertiary}
+            value={name}
+            onChangeText={setName}
+            editable={!busy}
+            style={inputStyle}
+          />
+          <Text style={text(fonts.tiny, { color: colors.textSecondary, weight: "600", marginTop: metrics.space.xs })}>
+            远程服务地址（HTTPS）
+          </Text>
+          <TextInput
+            accessibilityLabel="MCP 服务地址"
+            placeholder="https://mcp.example.com/mcp"
+            placeholderTextColor={colors.textTertiary}
+            value={url}
+            onChangeText={setUrl}
+            autoCapitalize="none"
+            autoCorrect={false}
+            keyboardType="url"
+            editable={!busy}
+            style={inputStyle}
+          />
+        </View>
+      </ConnectorInfoCard>
 
-    <ManagementGroup title="鉴权方式" hint={modeMeta.hint}>
-      <View style={{ padding: metrics.space.md, gap: metrics.space.md }}>
-        <ScrollView horizontal showsHorizontalScrollIndicator={false} keyboardShouldPersistTaps="handled"
-          contentContainerStyle={{ gap: metrics.space.sm }}>
-          {AUTH_MODES.map(item => (
-            <Pill
-              key={item.id}
-              tone={authMode === item.id ? "active" : "idle"}
-              accessibilityLabel={`鉴权方式 ${item.label}`}
-              onPress={() => setAuthMode(item.id)}
-            >
-              <Text style={text(fonts.small, { color: authMode === item.id ? colors.text : colors.textSecondary })}>
-                {item.label}
-              </Text>
-            </Pill>
-          ))}
-        </ScrollView>
-
-        {authMode === "bearer" ? (
-          <View style={{ gap: metrics.space.xs }}>
-            <Text style={text(fonts.tiny, { color: colors.textSecondary, weight: "600" })}>
-              {editing ? "新 Bearer Token（留空保持原凭据）" : "Bearer Token"}
-            </Text>
-            <TextInput
-              accessibilityLabel="MCP Bearer Token"
-              placeholder="输入访问令牌"
-              placeholderTextColor={colors.textTertiary}
-              value={bearerToken}
-              onChangeText={setBearerToken}
-              autoCapitalize="none"
-              autoCorrect={false}
-              secureTextEntry
-              editable={!busy}
-              style={inputStyle}
-            />
-          </View>
-        ) : null}
-
-        {authMode === "headers" ? (
-          <View style={{ gap: metrics.space.sm }}>
-            <Text style={text(fonts.tiny, { color: colors.textSecondary, weight: "600" })}>
-              {editing ? "自定义请求头（留空保持原配置）" : "自定义请求头"}
-            </Text>
-            {headers.map((row, index) => (
-              <Card key={index} style={{ gap: metrics.space.xs, padding: metrics.space.sm }}>
-                <TextInput
-                  accessibilityLabel={`请求头名称 ${index + 1}`}
-                  placeholder="Header Name（如 X-API-Key）"
-                  placeholderTextColor={colors.textTertiary}
-                  value={row.name}
-                  onChangeText={val => setHeaders(prev => prev.map((item, i) => i === index ? { ...item, name: val } : item))}
-                  autoCapitalize="none"
-                  autoCorrect={false}
-                  editable={!busy}
-                  style={inputStyle}
-                />
-                <TextInput
-                  accessibilityLabel={`请求头值 ${index + 1}`}
-                  placeholder="Header Value"
-                  placeholderTextColor={colors.textTertiary}
-                  value={row.value}
-                  onChangeText={val => setHeaders(prev => prev.map((item, i) => i === index ? { ...item, value: val } : item))}
-                  autoCapitalize="none"
-                  autoCorrect={false}
-                  secureTextEntry
-                  editable={!busy}
-                  style={inputStyle}
-                />
-                {headers.length > 1 ? (
-                  <ActionButton label="移除此请求头" size="sm" variant="danger" disabled={busy}
-                    onPress={() => setHeaders(prev => prev.filter((_, i) => i !== index))} />
-                ) : null}
-              </Card>
+      <ConnectorInfoCard title="鉴权方式" hint={modeMeta.hint}>
+        <View style={{ padding: metrics.space.lg, gap: metrics.space.md }}>
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            keyboardShouldPersistTaps="handled"
+            contentContainerStyle={{ gap: metrics.space.sm }}
+          >
+            {AUTH_MODES.map(item => (
+              <Pill
+                key={item.id}
+                tone={authMode === item.id ? "active" : "idle"}
+                accessibilityLabel={`鉴权方式 ${item.label}`}
+                onPress={() => setAuthMode(item.id)}
+              >
+                <Text style={text(fonts.small, { color: authMode === item.id ? colors.text : colors.textSecondary })}>
+                  {item.label}
+                </Text>
+              </Pill>
             ))}
-            {headers.length < BOT_MCP_MAX_HEADERS ? (
-              <ActionButton label="添加请求头" size="sm" variant="secondary" disabled={busy}
-                onPress={() => setHeaders(prev => [...prev, { name: "", value: "" }])} />
-            ) : null}
-          </View>
-        ) : null}
+          </ScrollView>
 
-        {authMode === "oauth" ? (
-          <View style={{ gap: metrics.space.xs }}>
-            <Hint>
-              {oauthEnabled
-                ? "大多数支持 OAuth 2.1 / 动态注册的远程 MCP 留空即可自动发现；仅在服务端要求预注册应用时填写以下可选项。"
-                : "提示：当前节点尚未配置公网 OAuth 回调域名，可先保存或改用 Bearer Token / 自定义请求头。"}
-            </Hint>
-            <TextInput
-              accessibilityLabel="OAuth Client ID（可选）"
-              placeholder="Client ID（可选）"
-              placeholderTextColor={colors.textTertiary}
-              value={oauthClientId}
-              onChangeText={setOauthClientId}
-              autoCapitalize="none"
-              autoCorrect={false}
-              editable={!busy}
-              style={inputStyle}
-            />
-            <TextInput
-              accessibilityLabel="OAuth Client Secret（可选）"
-              placeholder="Client Secret（可选）"
-              placeholderTextColor={colors.textTertiary}
-              value={oauthClientSecret}
-              onChangeText={setOauthClientSecret}
-              autoCapitalize="none"
-              autoCorrect={false}
-              secureTextEntry
-              editable={!busy}
-              style={inputStyle}
-            />
-            <TextInput
-              accessibilityLabel="OAuth Scope（可选）"
-              placeholder="Scope（可选，空格分隔）"
-              placeholderTextColor={colors.textTertiary}
-              value={oauthScope}
-              onChangeText={setOauthScope}
-              autoCapitalize="none"
-              autoCorrect={false}
-              editable={!busy}
-              style={inputStyle}
-            />
-          </View>
-        ) : null}
-      </View>
-    </ManagementGroup>
+          {authMode === "bearer" ? (
+            <View style={{ gap: metrics.space.xs }}>
+              <Text style={text(fonts.tiny, { color: colors.textSecondary, weight: "600" })}>
+                {editing ? "新 Bearer Token（留空保持原凭据）" : "Bearer Token"}
+              </Text>
+              <TextInput
+                accessibilityLabel="MCP Bearer Token"
+                placeholder="输入访问令牌"
+                placeholderTextColor={colors.textTertiary}
+                value={bearerToken}
+                onChangeText={setBearerToken}
+                autoCapitalize="none"
+                autoCorrect={false}
+                secureTextEntry
+                editable={!busy}
+                style={inputStyle}
+              />
+            </View>
+          ) : null}
 
-    {validationError ? <Hint accessibilityLiveRegion="polite">{validationError}</Hint> : null}
+          {authMode === "headers" ? (
+            <View style={{ gap: metrics.space.sm }}>
+              <Text style={text(fonts.tiny, { color: colors.textSecondary, weight: "600" })}>
+                {editing ? "自定义请求头（留空保持原配置）" : "自定义请求头"}
+              </Text>
+              {headers.map((row, index) => (
+                <Card key={index} style={{ gap: metrics.space.xs, padding: metrics.space.sm }}>
+                  <TextInput
+                    accessibilityLabel={`请求头名称 ${index + 1}`}
+                    placeholder="Header Name（如 X-API-Key）"
+                    placeholderTextColor={colors.textTertiary}
+                    value={row.name}
+                    onChangeText={val => setHeaders(prev => prev.map((item, i) => i === index ? { ...item, name: val } : item))}
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    editable={!busy}
+                    style={inputStyle}
+                  />
+                  <TextInput
+                    accessibilityLabel={`请求头值 ${index + 1}`}
+                    placeholder="Header Value"
+                    placeholderTextColor={colors.textTertiary}
+                    value={row.value}
+                    onChangeText={val => setHeaders(prev => prev.map((item, i) => i === index ? { ...item, value: val } : item))}
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    secureTextEntry
+                    editable={!busy}
+                    style={inputStyle}
+                  />
+                  {headers.length > 1 ? (
+                    <ActionButton
+                      label="移除此请求头"
+                      size="sm"
+                      variant="danger"
+                      disabled={busy}
+                      onPress={() => setHeaders(prev => prev.filter((_, i) => i !== index))}
+                    />
+                  ) : null}
+                </Card>
+              ))}
+              {headers.length < BOT_MCP_MAX_HEADERS ? (
+                <ActionButton
+                  label="添加请求头"
+                  size="sm"
+                  variant="secondary"
+                  disabled={busy}
+                  onPress={() => setHeaders(prev => [...prev, { name: "", value: "" }])}
+                />
+              ) : null}
+            </View>
+          ) : null}
 
-    <ActionButton
-      label={editing ? "保存修改" : (authMode === "oauth" ? "保存 MCP 服务" : "保存并连接")}
-      variant="primary"
-      disabled={busy}
-      onPress={handleSubmit}
-    />
-  </>;
+          {authMode === "oauth" ? (
+            <View style={{ gap: metrics.space.xs }}>
+              <Hint>
+                {oauthEnabled
+                  ? "大多数支持 OAuth 2.1 / 动态注册的远程 MCP 留空即可自动发现；仅在服务端要求预注册应用时填写以下可选项。"
+                  : "提示：当前节点尚未配置公网 OAuth 回调域名，可先保存或改用 Bearer Token / 自定义请求头。"}
+              </Hint>
+              <TextInput
+                accessibilityLabel="OAuth Client ID（可选）"
+                placeholder="Client ID（可选）"
+                placeholderTextColor={colors.textTertiary}
+                value={oauthClientId}
+                onChangeText={setOauthClientId}
+                autoCapitalize="none"
+                autoCorrect={false}
+                editable={!busy}
+                style={inputStyle}
+              />
+              <TextInput
+                accessibilityLabel="OAuth Client Secret（可选）"
+                placeholder="Client Secret（可选）"
+                placeholderTextColor={colors.textTertiary}
+                value={oauthClientSecret}
+                onChangeText={setOauthClientSecret}
+                autoCapitalize="none"
+                autoCorrect={false}
+                secureTextEntry
+                editable={!busy}
+                style={inputStyle}
+              />
+              <TextInput
+                accessibilityLabel="OAuth Scope（可选）"
+                placeholder="Scope（可选，空格分隔）"
+                placeholderTextColor={colors.textTertiary}
+                value={oauthScope}
+                onChangeText={setOauthScope}
+                autoCapitalize="none"
+                autoCorrect={false}
+                editable={!busy}
+                style={inputStyle}
+              />
+            </View>
+          ) : null}
+        </View>
+      </ConnectorInfoCard>
+
+      {validationError ? <Hint accessibilityLiveRegion="polite">{validationError}</Hint> : null}
+
+      <ActionButton
+        label={editing ? "保存修改" : (authMode === "oauth" ? "保存 MCP 服务" : "保存并连接")}
+        variant="primary"
+        disabled={busy}
+        onPress={handleSubmit}
+      />
+    </>
+  );
 }

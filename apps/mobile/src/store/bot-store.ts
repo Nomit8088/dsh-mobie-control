@@ -20,6 +20,7 @@ import {
   BOT_CAP_CHAT_FEATURES,
   BOT_CAP_CLI_CONNECTORS,
   BOT_CAP_GOOGLE_CONNECTION,
+  BOT_CAP_MAIL_CONNECTION,
   BOT_CAP_MCP_CONNECTIONS,
   BOT_CAP_PERSONAL_SETTINGS,
   BOT_CAP_REASONING,
@@ -29,6 +30,7 @@ import {
   BotError,
   parseBotCliConnectionResponse,
   parseBotGoogleConnectionResponse,
+  parseBotMailConnectionResponse,
   parseBotMcpConnectionResponse,
   parseBotPersonalMutation,
   parseBotPersonalSettings,
@@ -51,6 +53,8 @@ import {
   type BotDeliverableSummary,
   type BotGoogleConnectionRequest,
   type BotGoogleConnectionResponse,
+  type BotMailConnectionRequest,
+  type BotMailConnectionResponse,
   type BotMcpConnectionRequest,
   type BotMcpConnectionResponse,
   type BotHistoryItem,
@@ -2039,6 +2043,39 @@ export class BotStore {
     }
     const result = parseBotMcpConnectionResponse(raw);
     if (!result || result.action !== request.action) throw new Error("Invalid MCP connector response");
+    return result;
+  }
+
+  isCurrentMailConnection(context: BotContextV1): boolean {
+    const conn = this.connection;
+    return conn?.context === context
+      && conn.isOpen()
+      && this.snapshot.active?.connectionState === "connected"
+      && this.snapshot.active.context === context
+      && context.mailConnection !== undefined
+      && context.negotiatedCaps.includes(BOT_CAP_MAIL_CONNECTION)
+      && this.registration?.registrationId === context.registrationId
+      && this.registration.epoch === context.authEpoch.registration
+      && this.owner !== null
+      && sameSession(this.owner, this.options.account.getAuthorizedSession())
+      && platformGenerationMatches(conn.generation, this.options.account.currentGeneration());
+  }
+
+  async mailConnection(
+    context: BotContextV1,
+    request: BotMailConnectionRequest,
+    signal?: AbortSignal,
+  ): Promise<BotMailConnectionResponse> {
+    const conn = this.connection;
+    if (!conn || signal?.aborted || !this.isCurrentMailConnection(context)) {
+      throw new BotError("capability/unavailable", "Mail connector settings require the current Bot connection");
+    }
+    const raw = await conn.rpc("bot/mail/connection", request, { signal });
+    if (signal?.aborted || !this.isCurrentMailConnection(context)) {
+      throw new BotError("turn/cancelled", "Mail connector settings connection changed");
+    }
+    const result = parseBotMailConnectionResponse(raw);
+    if (!result || result.action !== request.action) throw new Error("Invalid mail connector response");
     return result;
   }
 

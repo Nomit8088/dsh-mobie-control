@@ -1,5 +1,6 @@
 /** Shared Bot identities, signed envelopes, and business data types. */
 import {} from "./bot-cli-connectors.js";
+import {} from "./bot-mail.js";
 import {} from "./bot-mcp.js";
 import {} from "./bot-turn-sources.js";
 import { platformDataSnapshot, platformParseData } from "./platform-data.js";
@@ -150,6 +151,9 @@ export const BOT_ERROR_DEFINITIONS = {
     "mcp/connection-conflict": { retryable: false, message: "MCP server configuration changed since it was loaded" },
     "mcp/oauth-unsupported": { retryable: false, message: "MCP server does not support automatic OAuth discovery" },
     "mcp/limit-exceeded": { retryable: false, message: "maximum custom MCP servers reached for this account" },
+    "mail/connection-conflict": { retryable: false, message: "mail connection changed since it was loaded" },
+    "mail/auth-failed": { retryable: false, message: "mail server rejected email address or authorization code" },
+    "mail/connect-failed": { retryable: true, message: "failed to connect to mail server" },
     "authority/unavailable": { retryable: true, message: "fresh signed node policy unavailable" },
     "bot/personal-limit": { retryable: false, message: "personal bot count limit reached" },
     "bot/personal-unavailable": { retryable: true, message: "personal bot template or node is currently unavailable" },

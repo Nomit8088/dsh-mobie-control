@@ -2,6 +2,7 @@ import { type BotAccountUsageItem, type BotHistoryItem, type BotGrantStatus, typ
 import { BotGoogleStore } from "./google-store.ts";
 import { BotCliStore } from "./cli-store.ts";
 import { BotMcpStore } from "./mcp-store.ts";
+import { BotMailStore } from "./mail-store.ts";
 export declare const TURN_NOT_DISPATCHED_ERROR_CODE = "turn/not-dispatched";
 export type BotTurnIntentStatus = "intent" | "dispatched" | BotTurnTerminalStatus;
 export type BotScheduleLedgerStatus = "pending" | "active" | "paused" | "revoked" | "deleted" | "completed";
@@ -140,6 +141,7 @@ export declare class BotLedger {
     readonly google: BotGoogleStore;
     readonly cli: BotCliStore;
     readonly mcp: BotMcpStore;
+    readonly mail: BotMailStore;
     setOnUsageChanged(handler: (() => void) | undefined): void;
     private notifyUsageChanged;
     constructor(dbPath: string);

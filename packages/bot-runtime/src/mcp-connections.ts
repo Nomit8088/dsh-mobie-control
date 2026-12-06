@@ -102,6 +102,7 @@ interface OAuthDiscoveryMetadata {
   readonly tokenEndpoint: string;
   readonly registrationEndpoint?: string;
   readonly clientIdMetadataSupported: boolean;
+  readonly tokenEndpointAuthMethods?: readonly string[];
   readonly scopesSupported?: readonly string[];
   readonly resource: string;
 }
@@ -743,6 +744,10 @@ export class BotMcpConnections {
           tokenEndpoint,
           registrationEndpoint,
           clientIdMetadataSupported: doc.client_id_metadata_document_supported === true,
+          tokenEndpointAuthMethods: Array.isArray(doc.token_endpoint_auth_methods_supported)
+            && doc.token_endpoint_auth_methods_supported.every(m => typeof m === "string")
+            ? (doc.token_endpoint_auth_methods_supported as string[])
+            : undefined,
           scopesSupported: scopesSupported ?? (Array.isArray(doc.scopes_supported) && doc.scopes_supported.every(s => typeof s === "string")
             ? (doc.scopes_supported as string[])
             : undefined),
@@ -777,6 +782,14 @@ export class BotMcpConnections {
       };
     }
     if (metadata.registrationEndpoint) {
+      const supportedMethods = metadata.tokenEndpointAuthMethods;
+      const dcrAuthMethod = !supportedMethods || supportedMethods.includes("none")
+        ? "none"
+        : supportedMethods.includes("client_secret_post")
+          ? "client_secret_post"
+          : supportedMethods.includes("client_secret_basic")
+            ? "client_secret_basic"
+            : "none";
       const response = await this.safeFetch(metadata.registrationEndpoint, {
         method: "POST",
         headers: { accept: "application/json", "content-type": "application/json" },
@@ -785,7 +798,7 @@ export class BotMcpConnections {
           redirect_uris: [this.callbackUrl()],
           grant_types: ["authorization_code", "refresh_token"],
           response_types: ["code"],
-          token_endpoint_auth_method: "none",
+          token_endpoint_auth_method: dcrAuthMethod,
         }),
         signal,
       });

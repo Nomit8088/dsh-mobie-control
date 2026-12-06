@@ -212,14 +212,15 @@ export declare class BotAdmissionController {
     buildActorScope(lease: BotLease, localBot: EffectiveBotDefinition, _botPolicy: BotDefinitionPolicyEntry, accountPolicy: BotAccountPolicyEntry): BotActorScope;
     describeChatFeatures(bot: EffectiveBotDefinition, scope: BotActorScope): BotChatFeatures;
     getActiveTurnSnapshot(botId: string, accountId: string): BotActiveTurnSnapshot | null;
-    createHandshakeSession(googleConnectionEnabled?: boolean, cliConnectors?: import("@dsh-mobile/protocol").BotCliConnectorsContext, mcpConnections?: import("@dsh-mobile/protocol").BotMcpConnectionsContext): BotNodeHandshakeSession;
+    createHandshakeSession(googleConnectionEnabled?: boolean, cliConnectors?: import("@dsh-mobile/protocol").BotCliConnectorsContext, mcpConnections?: import("@dsh-mobile/protocol").BotMcpConnectionsContext, mailConnection?: import("@dsh-mobile/protocol").BotMailConnectionContext): BotNodeHandshakeSession;
 }
 export declare class BotNodeHandshakeSession {
     #private;
     private readonly googleConnectionEnabled;
     private readonly cliConnectors?;
     private readonly mcpConnections?;
-    constructor(controller: BotAdmissionController, googleConnectionEnabled?: boolean, cliConnectors?: import("@dsh-mobile/protocol").BotCliConnectorsContext | undefined, mcpConnections?: import("@dsh-mobile/protocol").BotMcpConnectionsContext | undefined);
+    private readonly mailConnection?;
+    constructor(controller: BotAdmissionController, googleConnectionEnabled?: boolean, cliConnectors?: import("@dsh-mobile/protocol").BotCliConnectorsContext | undefined, mcpConnections?: import("@dsh-mobile/protocol").BotMcpConnectionsContext | undefined, mailConnection?: import("@dsh-mobile/protocol").BotMailConnectionContext | undefined);
     handleOffer(rawFrame: unknown): BotNodeHandshakeStep;
     handleHello(rawFrame: unknown): BotNodeHandshakeStep;
 }

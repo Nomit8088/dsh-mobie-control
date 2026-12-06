@@ -38,6 +38,7 @@ import {
 } from "../capabilities/registry.ts";
 import type { BotSandboxFs } from "../capabilities/sandbox-fs.ts";
 import { createCliConnectorTools } from "../capabilities/cli.ts";
+import { createMailConnectorTools } from "../capabilities/mail.ts";
 import {
   createGoogleConnectionTool,
   loadPublicReadOnlyMcpTools,
@@ -766,7 +767,7 @@ export class MastraEngine implements BotEngine {
         throw error;
       }
 
-      assembled = await this.assembleTurnTools(bot, scope, controller.signal, assertAccess, undefined, undefined, undefined, true);
+      assembled = await this.assembleTurnTools(bot, scope, controller.signal, assertAccess, undefined, undefined, undefined, undefined, true);
       const personalInstructions = this.#ledger.getPersonalSettings(owner.botId, owner.accountId).instructions;
       const requestContext: Record<string, unknown> = {
         [RC_MODEL]: model,
@@ -881,6 +882,7 @@ export class MastraEngine implements BotEngine {
     google?: BotSendTurnInput["google"],
     cli?: BotSendTurnInput["cli"],
     loadUserMcpTools?: BotSendTurnInput["loadUserMcpTools"],
+    mail?: BotSendTurnInput["mail"],
     unattended = false,
   ): Promise<{ tools: BotToolMap; cleanup: () => Promise<void> }> {
     const searchCfg = resolveBotSearchOptions(bot.botId, this.#options.searchByBot, this.#options.defaultSearch);
@@ -947,6 +949,12 @@ export class MastraEngine implements BotEngine {
         }));
       }
 
+      if (mail && assertAccess && scope.permissions.connectors && !unattended) {
+        Object.assign(assembled, createMailConnectorTools({
+          scope, ledger: this.#ledger, mail, signal, now: this.#now,
+        }));
+      }
+
       if (loadingUserMcp) {
         Object.assign(assembled, (await loadingUserMcp).tools);
         signal.throwIfAborted();
@@ -968,7 +976,7 @@ export class MastraEngine implements BotEngine {
               : key.startsWith("bot_schedule_")
                 ? "schedules"
                 : key === "bot_google_workspace" || key === "bot_github_cli" || key === "bot_feishu_cli"
-                    || key === "bot_wecom_cli" || key.startsWith("mcp_")
+                    || key === "bot_wecom_cli" || key === "bot_mail" || key.startsWith("mcp_")
                   ? "connectors"
                   : undefined;
         const wrapped = Object.create(Object.getPrototypeOf(tool)) as typeof tool;
@@ -1169,7 +1177,7 @@ export class MastraEngine implements BotEngine {
       await this.ensureMainThread(scope.botId, scope.accountId);
       assertAccess?.();
 
-      const assembled = await this.assembleTurnTools(bot, scope, turnController.signal, assertAccess, input.google, input.cli, input.loadUserMcpTools);
+      const assembled = await this.assembleTurnTools(bot, scope, turnController.signal, assertAccess, input.google, input.cli, input.loadUserMcpTools, input.mail);
       toolsCleanup = assembled.cleanup;
       assertAccess?.();
       turnController.signal.throwIfAborted();

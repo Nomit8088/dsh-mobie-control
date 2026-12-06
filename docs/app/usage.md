@@ -64,31 +64,38 @@
 
 ### 连接应用
 
-当管理员在 Gateway 为当前账号开启「连接器与自定义 MCP (`connectors`)」权限后，可通过任意 Bot 会话右上角「⋯ → Bot 设置与详情」、Bots 首页左下角连接器按钮或侧栏「账号管理 → 连接应用」打开统一连接器中心。所有连接器与自定义远程 MCP 均直接运行在你的 Bot 节点上，同一账号在该节点上的全部 Bot 共享登录且**连接后即用**（支持在单只 Bot 中单独关闭），读写操作均直接执行且不触发写审批卡片。[Bot 架构](../bot/architecture.md#11-连接应用)
+当管理员在 Gateway 为当前账号开启「连接器与自定义 MCP (`connectors`)」权限后，可通过任意 Bot 设置里的「连接应用」、Bots 首页左下角连接器按钮或侧栏「账号管理 → 连接应用」打开统一的账号级连接中心。所有连接器与自定义远程 MCP 均按账号隔离加密保存在你的 Bot 节点上，**一次授权后即自动对当前账号下的全部 Bot 生效**，无需按每只 Bot 重复配置，读写操作均直接执行且不触发写审批卡片。[Bot 架构](../bot/architecture.md#11-连接应用)
 
 #### GitHub
 
 1. 打开「GitHub」，点击「连接 GitHub」获取 8 位设备验证码，点「复制验证码并打开 GitHub」前往 `github.com/login/device` 粘贴确认，返回 Cetus 后自动核对完成登录；也可展开底部选项直接填写 Personal Access Token（`ghp_...` / `github_pat_...`）登录。
-2. 登录后 Bot 通过节点侧 `gh` CLI 直接读写仓库、Issue、Pull Request、Actions、Release 与搜索，无需再去 Gateway 配置或手动逐仓库勾选。
-3. 可通过「在此 Bot 中启用」开关单独控制某只 Bot 是否使用 GitHub，或点「断开 GitHub 连接」清除当前账号在该节点上的登录态。
+2. 登录后 Bot 通过节点侧 `gh` CLI 直接读写仓库、Issue、Pull Request、Actions、Release 与搜索。点「断开 GitHub 连接」可清除当前账号的登录态。
 
-#### Google
+#### Google（Gmail / Google Drive / Google Calendar）
 
-1. 打开「Google」，默认已勾选 Gmail、Google Calendar 和 Google Drive 三项读写服务，点「连接 Google」在浏览器确认后返回 Cetus 即可自动生效。节点需完成一次 [Google Cloud OAuth 配置](../../deploy/bot-runtime/README.md#节点侧应用连接器与自定义远程-mcp)。
+1. 连接应用列表中将 **Gmail**、**Google Drive** 和 **Google Calendar** 平铺为三项独立应用。点击任意一项中的「连接 Google」，在浏览器完成一次授权即可同时启用三项读写服务，全部 Bot 自动生效。节点需完成一次 [Google Cloud OAuth 配置](../../deploy/bot-runtime/README.md#节点侧应用连接器与自定义远程-mcp)。
 2. 授权后支持 Gmail 读取/搜索/发送/创建草稿、Calendar 读取/创建/修改/删除主日历日程，以及 Drive 搜索/读取/创建/更新文档。
-3. 可在当前 Bot 随时开关总开关或单项服务（即刻生效），或点「断开 Google 账号」清除节点凭据。Google 账号侧授权可在 [Google 账号连接](https://myaccount.google.com/connections) 单独撤销。
+3. 可随时在详情页点「断开 Google 账号」清除节点凭据。Google 账号侧授权可在 [Google 账号连接](https://myaccount.google.com/connections) 单独撤销。
 
 #### 飞书与企业微信
 
-1. 节点配置 `lark-cli` / `wecom-cli` 后，可在连接器中心打开「飞书」或「企业微信」，通过授权链接或页面二维码扫码完成登录（二维码与授权链接只留在设置页，不写入聊天记录）。
-2. 登录态按账号在节点内共享并自动启用，支持读写日历、云文档与协同业务命令；可随时通过「在此 Bot 中启用」为单只 Bot 关闭，或断开清除节点登录目录。[节点配置](../../deploy/bot-runtime/README.md#节点侧应用连接器与自定义远程-mcp)
+1. 官方 `bot-runtime` 镜像已预装 `lark-cli` 与 `wecom-cli`。打开「飞书」或「企业微信」，通过授权链接或页面二维码扫码完成绑定（二维码与授权链接只留在设置页，不写入聊天记录）；节点未预配飞书共享应用时，首次连接会自动引导个人完成 `lark-cli` 应用初始化后再授权登录。
+2. 登录态按账号隔离保存并在全部 Bot 间自动共享，支持读写日历、云文档与协同业务命令；可随时断开清除账号登录目录。[节点配置](../../deploy/bot-runtime/README.md#节点侧应用连接器与自定义远程-mcp)
 
-#### 自定义远程 MCP
+#### QQ 邮箱
 
-1. 打开「自定义 MCP」，点「添加自定义 MCP」，填写服务名称、公网 HTTPS MCP 地址并选择鉴权方式：
+1. 打开「QQ 邮箱」，填写你的 QQ / Foxmail / VIP QQ 邮箱地址以及在 QQ 邮箱网页版（`mail.qq.com → 设置 → 常规 / 账号与安全 → POP3/IMAP/SMTP 服务`）生成的 16 位授权码（非 QQ 登录密码），点击「验证并连接 QQ 邮箱」即可完成绑定。
+2. 节点验证通过后以 AES-256-GCM 加密保存授权码，账号下全部 Bot 自动可用，支持文件夹浏览、最新/未读列表、中英文检索、邮件正文与附件名读取、发送邮件、保存草稿、标记已读/未读及删除邮件；可随时在详情页测试连接、更新授权码或断开清除。
+
+#### 精选官方远程 MCP 服务与自定义远程 MCP
+
+1. 「精选服务」内置 **Notion、Atlassian（Jira / Confluence）、Linear、Vercel、Cloudflare、Sentry、Supabase、Context7、DeepWiki** 9 项官方托管远程 MCP 预设：
+   - **OAuth 2.1 服务**（Notion / Atlassian / Linear / Vercel / Cloudflare / Sentry / Supabase）：点「连接」自动创建配置并拉起浏览器完成官方 OAuth 登录，返回即自动同步工具；
+   - **免登录公开服务**（Context7 / DeepWiki）：点「一键连接」无需账号即可实时检索开源库最新官方文档或公开 GitHub 仓库架构 Wiki。
+2. 在「自定义 MCP」分区点「添加」或「管理自定义 MCP」，也可手动添加任意公网 HTTPS MCP 服务并选择鉴权方式：
    - **OAuth 登录**：支持 OAuth 2.1（PKCE + RFC 9728/8414 自动发现 + 动态注册 / CIMD），保存后点「前往授权登录」在浏览器完成登录并返回即可自动同步工具列表。
    - **Bearer Token / 自定义请求头 / 无需鉴权**：保存后自动连通并发现可用工具。
-2. 服务就绪后自动挂载该 MCP 暴露的全部读写工具，可在详情页查看已发现工具清单、刷新测试、切换「在此 Bot 中启用」、编辑或删除配置。
+3. 服务就绪后自动向当前账号的全部 Bot 挂载该 MCP 暴露的读写工具，可在详情页查看已发现工具清单、刷新测试、编辑或断开配置。
 
 ## 手机横屏
 

@@ -3,6 +3,7 @@ import { BOT_DEFAULT_LIMITS, BOT_REASONING_EFFORTS, BotError, DEFAULT_BOT_ACCOUN
 import { BotGoogleStore } from "./google-store.js";
 import { BotCliStore } from "./cli-store.js";
 import { BotMcpStore } from "./mcp-store.js";
+import { BotMailStore } from "./mail-store.js";
 export const TURN_NOT_DISPATCHED_ERROR_CODE = "turn/not-dispatched";
 export const DEFAULT_MAX_ACTIVE_SCHEDULES = DEFAULT_BOT_ACCOUNT_QUOTAS.maxActiveSchedules;
 export const DEFAULT_MIN_SCHEDULE_INTERVAL_SEC = DEFAULT_BOT_ACCOUNT_QUOTAS.minScheduleIntervalSec;
@@ -198,6 +199,7 @@ export class BotLedger {
     google;
     cli;
     mcp;
+    mail;
     #closed = false;
     #onUsageChanged;
     setOnUsageChanged(handler) {
@@ -214,6 +216,7 @@ export class BotLedger {
         this.google = new BotGoogleStore(this.#db);
         this.cli = new BotCliStore(this.#db);
         this.mcp = new BotMcpStore(this.#db);
+        this.mail = new BotMailStore(this.#db);
         this.#db.exec(`
       CREATE TABLE IF NOT EXISTS node_trust_state (
         id INTEGER PRIMARY KEY CHECK (id = 1),

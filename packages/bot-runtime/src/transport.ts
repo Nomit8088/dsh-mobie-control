@@ -11,6 +11,7 @@ import {
   BOT_DEFAULT_LIMITS,
   BOT_GOOGLE_CALLBACK_PATH,
   BOT_GOOGLE_SERVICES,
+  BOT_MAIL_PROVIDERS,
   BOT_MCP_CLIENT_METADATA_PATH,
   BOT_MCP_OAUTH_CALLBACK_PATH,
   BOT_PROTOCOL_PATH,
@@ -26,6 +27,7 @@ import {
   type BotActiveTurnSnapshot,
   type BotAuthEpoch,
   type BotCliConnector,
+  type BotMailProvider,
   type BotPushFrame,
   type BotReqFrame,
   type BotServerFrame,
@@ -43,6 +45,7 @@ import type { BotSandboxFs } from "./capabilities/sandbox-fs.ts";
 import type { BotCliConnections } from "./cli-connections.ts";
 import type { BotAccessRequirement, BotEngine, BotStreamEvent } from "./engine/types.ts";
 import type { BotGoogleConnections } from "./google-connections.ts";
+import type { BotMailConnections } from "./mail-connections.ts";
 import type { BotMcpConnections } from "./mcp-connections.ts";
 import { TURN_NOT_DISPATCHED_ERROR_CODE, type BotLedger } from "./ledger.ts";
 
@@ -63,6 +66,7 @@ export interface BotWssServerOptions {
   readonly google?: BotGoogleConnections;
   readonly cli?: BotCliConnections;
   readonly mcp?: BotMcpConnections;
+  readonly mail?: BotMailConnections;
   readonly onTurnTerminal?: (event: {
     readonly botId: string;
     readonly accountId: string;
@@ -455,6 +459,7 @@ export class BotWssServer {
         Boolean(this.#options.google),
         this.#options.cli?.advertised(),
         this.#options.mcp?.advertised(),
+        this.#options.mail?.advertised(),
       ),
       connectedAt: now,
       lastActivityAt: now,
@@ -793,6 +798,12 @@ export class BotWssServer {
           }
           value = await this.#options.mcp.request(session, frame.args);
           break;
+        case "bot/mail/connection":
+          if (!this.#options.mail || !session.context.mailConnection || !session.scope.permissions.connectors || !livePerms?.connectors) {
+            throw new BotError("capability/unavailable");
+          }
+          value = await this.#options.mail.request(session, frame.args);
+          break;
         case "bot/turn/send":
           value = await this.rpcTurnSend(conn, session, frame.args);
           break;
@@ -1038,10 +1049,16 @@ export class BotWssServer {
     const google = this.#options.google;
     const cli = this.#options.cli;
     const mcp = this.#options.mcp;
+    const mail = this.#options.mail;
     const showHints = session.context.turnSources === true;
     const cliConnectors: BotCliConnector[] = cli && session.scope.permissions.connectors
       ? BOT_CLI_CONNECTORS.filter(connector =>
           cli.isConfigured(connector) && (showHints || cli.isEnabledForBot(session, connector)))
+      : [];
+    const showMailHints = Boolean(session.context.mailConnection) && showHints;
+    const mailProviders: BotMailProvider[] = mail && session.scope.permissions.connectors
+      ? BOT_MAIL_PROVIDERS.filter(provider =>
+          mail.isConfigured(provider) && (showMailHints || mail.isAvailable(session, provider)))
       : [];
     const showGoogleHints = session.context.googleConnection === true && showHints;
     const googleServices = session.scope.permissions.connectors
@@ -1095,6 +1112,23 @@ export class BotWssServer {
         loadUserMcpTools: async (signal: AbortSignal) => {
           assertAccess("connectors");
           return mcp.loadToolsForTurn(session, this.#ledger, signal);
+        },
+      } : {}),
+      ...(mail && mailProviders.length ? {
+        mail: {
+          providers: mailProviders,
+          isAvailable: (provider: BotMailProvider) => {
+            assertAccess("connectors");
+            return mail.isAvailable(session, provider);
+          },
+          execute: async (request, signal) => {
+            assertAccess("connectors");
+            signal.throwIfAborted();
+            const result = await mail.execute(session, request, signal);
+            signal.throwIfAborted();
+            assertAccess("connectors");
+            return result;
+          },
         },
       } : {}),
     });

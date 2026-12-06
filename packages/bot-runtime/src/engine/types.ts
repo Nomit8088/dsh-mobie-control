@@ -6,6 +6,7 @@ import type {
   BotConfirmDecision,
   BotDeliverableSummary,
   BotGoogleService,
+  BotMailProvider,
   BotHistoryArgs,
   BotHistoryPage,
   BotPendingConfirmation,
@@ -19,6 +20,7 @@ import type {
 } from "@dsh-mobile/protocol";
 import type { CliExecResult } from "../cli-connections.ts";
 import type { BotGoogleToolRequest } from "../google-connections.ts";
+import type { BotMailToolRequest, BotMailToolResult } from "../mail-connections.ts";
 import type { LoadedUserMcpTools } from "../mcp-connections.ts";
 import type { BotActorScope } from "../types.ts";
 
@@ -114,6 +116,12 @@ export interface BotSendTurnInput {
   };
   /** Custom remote MCP servers configured by the account on this Bot node. */
   readonly loadUserMcpTools?: (signal: AbortSignal) => Promise<LoadedUserMcpTools>;
+  /** IMAP/SMTP mail connectors (e.g. QQ Mail) bound to the account. */
+  readonly mail?: {
+    readonly providers: readonly BotMailProvider[];
+    readonly isAvailable?: (provider: BotMailProvider) => boolean;
+    readonly execute: (request: BotMailToolRequest, signal: AbortSignal) => Promise<BotMailToolResult>;
+  };
 }
 
 export interface BotRespondConfirmationInput {

@@ -104,33 +104,41 @@ function readGoogleOptions(publicOrigin, connectorKey) {
   };
 }
 
-function detectGitHubCli() {
-  if (process.env.BOT_GITHUB_CLI === "0" || process.env.BOT_GITHUB_CLI === "false") return undefined;
-  if (process.env.BOT_GITHUB_CLI) return process.env.BOT_GITHUB_CLI;
-  for (const candidate of ["/usr/bin/gh", "/usr/local/bin/gh", "/opt/homebrew/bin/gh"]) {
+function detectCliBinary(envName, candidates) {
+  const configured = process.env[envName];
+  if (configured === "0" || configured === "false") return undefined;
+  if (configured && configured.trim().length > 0) return configured.trim();
+  for (const candidate of candidates) {
     if (existsSync(candidate)) return candidate;
   }
   return undefined;
 }
 
 function readCliOptions() {
-  const githubBin = detectGitHubCli();
-  const feishuBin = process.env.BOT_FEISHU_CLI;
-  const feishuAppId = process.env.BOT_FEISHU_APP_ID;
-  const feishuSecretFile = process.env.BOT_FEISHU_APP_SECRET_FILE;
+  const githubBin = detectCliBinary("BOT_GITHUB_CLI", ["/usr/bin/gh", "/usr/local/bin/gh", "/opt/homebrew/bin/gh"]);
+  const feishuBin = detectCliBinary("BOT_FEISHU_CLI", ["/usr/local/bin/lark-cli", "/usr/bin/lark-cli", "/opt/homebrew/bin/lark-cli"]);
+  const feishuAppId = process.env.BOT_FEISHU_APP_ID?.trim() || undefined;
+  const feishuSecretFile = process.env.BOT_FEISHU_APP_SECRET_FILE?.trim() || undefined;
   const feishuScopes = process.env.BOT_FEISHU_SCOPES?.trim() || undefined;
-  const wecomBin = process.env.BOT_WECOM_CLI;
-  const feishuRequested = Boolean(feishuBin || feishuAppId || feishuSecretFile);
-  if (feishuRequested && (!feishuBin || !feishuAppId || !feishuSecretFile)) {
-    throw new Error("Set BOT_FEISHU_CLI, BOT_FEISHU_APP_ID and BOT_FEISHU_APP_SECRET_FILE together");
+  const wecomBin = detectCliBinary("BOT_WECOM_CLI", ["/usr/local/bin/wecom-cli", "/usr/bin/wecom-cli", "/opt/homebrew/bin/wecom-cli"]);
+
+  const feishuAppPartial = Boolean(feishuAppId) !== Boolean(feishuSecretFile);
+  if (feishuAppPartial) {
+    throw new Error("Set BOT_FEISHU_APP_ID and BOT_FEISHU_APP_SECRET_FILE together");
   }
-  if (!githubBin && !feishuRequested && !wecomBin) return undefined;
+  if ((feishuAppId || feishuSecretFile) && !feishuBin) {
+    throw new Error("BOT_FEISHU_APP_ID / BOT_FEISHU_APP_SECRET_FILE require lark-cli (set BOT_FEISHU_CLI or install /usr/local/bin/lark-cli)");
+  }
+
+  if (!githubBin && !feishuBin && !wecomBin) return undefined;
   return {
     ...(githubBin ? { github: { bin: githubBin } } : {}),
-    ...(feishuRequested ? { feishu: {
+    ...(feishuBin ? { feishu: {
       bin: feishuBin,
-      appId: feishuAppId,
-      appSecret: readFileSync(feishuSecretFile, "utf8").trim(),
+      ...(feishuAppId && feishuSecretFile ? {
+        appId: feishuAppId,
+        appSecret: readFileSync(feishuSecretFile, "utf8").trim(),
+      } : {}),
       ...(feishuScopes ? { scopes: feishuScopes } : {}),
     } } : {}),
     ...(wecomBin ? { wecom: { bin: wecomBin } } : {}),
@@ -145,6 +153,13 @@ function readMcpOptions(publicOrigin, connectorKey) {
     encryptionKey: connectorKey,
     ...(publicOrigin ? { publicOrigin } : {}),
     ...(Number.isInteger(maxServers) && maxServers > 0 ? { maxServers } : {}),
+  };
+}
+
+function readMailOptions(connectorKey) {
+  if (process.env.BOT_MAIL_DISABLED === "1" || process.env.BOT_MAIL_DISABLED === "true") return undefined;
+  return {
+    encryptionKey: connectorKey,
   };
 }
 
@@ -178,13 +193,18 @@ async function main() {
   const publicOrigin = resolvePublicOrigin(config);
   const connectorKey = loadOrCreateConnectorEncryptionKey(config.dataDir);
   const nodeKeyPair = loadOrCreateNodeKeyPair(keyPath, autoInit);
+  const googleOptions = readGoogleOptions(publicOrigin, connectorKey);
+  const cliOptions = readCliOptions();
+  const mcpOptions = readMcpOptions(publicOrigin, connectorKey);
+  const mailOptions = readMailOptions(connectorKey);
   const runtime = createBotRuntimeServer({
     config,
     nodeKeyPair,
     defaultSearch,
-    google: readGoogleOptions(publicOrigin, connectorKey),
-    cli: readCliOptions(),
-    mcp: readMcpOptions(publicOrigin, connectorKey),
+    google: googleOptions,
+    cli: cliOptions,
+    mcp: mcpOptions,
+    mail: mailOptions,
     platformSync: {
       enabled: true,
       autoStart: true,
@@ -221,8 +241,16 @@ async function main() {
   process.once("SIGTERM", () => void shutdown("SIGTERM"));
 
   const listening = await runtime.start();
+  const enabledConnectors = [
+    ...(cliOptions?.github ? ["github"] : []),
+    ...(googleOptions ? ["google"] : []),
+    ...(cliOptions?.feishu ? ["feishu"] : []),
+    ...(cliOptions?.wecom ? ["wecom"] : []),
+    ...(mailOptions ? ["qq-mail"] : []),
+    ...(mcpOptions ? ["mcp"] : []),
+  ];
   process.stderr.write(
-    `[bot-runtime] listening on ${listening.url} (nodeId=${config.nodeId}, keyFingerprint=${nodeKeyPair.fingerprint.slice(0, 16)}...)\n`,
+    `[bot-runtime] listening on ${listening.url} (nodeId=${config.nodeId}, keyFingerprint=${nodeKeyPair.fingerprint.slice(0, 16)}..., connectors=${enabledConnectors.join(",") || "none"})\n`,
   );
 }
 

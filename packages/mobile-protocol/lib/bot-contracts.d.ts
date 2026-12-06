@@ -1,5 +1,6 @@
 /** Shared Bot identities, signed envelopes, and business data types. */
 import { type BotCliConnectorsContext } from "./bot-cli-connectors.ts";
+import { type BotMailConnectionContext } from "./bot-mail.ts";
 import { type BotMcpConnectionsContext } from "./bot-mcp.ts";
 import { type BotConnectorHint, type BotTurnSource } from "./bot-turn-sources.ts";
 import { type PlatformTime, type PlatformVerify } from "./platform-sign.ts";
@@ -233,6 +234,18 @@ export declare const BOT_ERROR_DEFINITIONS: {
     readonly "mcp/limit-exceeded": {
         readonly retryable: false;
         readonly message: "maximum custom MCP servers reached for this account";
+    };
+    readonly "mail/connection-conflict": {
+        readonly retryable: false;
+        readonly message: "mail connection changed since it was loaded";
+    };
+    readonly "mail/auth-failed": {
+        readonly retryable: false;
+        readonly message: "mail server rejected email address or authorization code";
+    };
+    readonly "mail/connect-failed": {
+        readonly retryable: true;
+        readonly message: "failed to connect to mail server";
     };
     readonly "authority/unavailable": {
         readonly retryable: true;
@@ -692,6 +705,8 @@ export interface BotContextV1 {
     readonly cliConnectors?: BotCliConnectorsContext;
     /** Explicit node support. Requires {@link BOT_CAP_MCP_CONNECTIONS}. */
     readonly mcpConnections?: BotMcpConnectionsContext;
+    /** Explicit node support. Requires {@link BOT_CAP_MAIL_CONNECTION}. */
+    readonly mailConnection?: BotMailConnectionContext;
     /** Explicit node support. Requires {@link BOT_CAP_TURN_STATUS}. */
     readonly turnStatus?: true;
     /** Explicit node support. Requires {@link BOT_CAP_RECENT_HISTORY}. */

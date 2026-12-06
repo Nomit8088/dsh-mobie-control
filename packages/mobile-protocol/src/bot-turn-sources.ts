@@ -6,12 +6,12 @@ export const BOT_TURN_SOURCE_LABEL_LIMIT = 160;
 export const BOT_TURN_SOURCE_URL_LIMIT = 1024;
 
 export interface BotTurnSource {
-  readonly kind: 'web' | 'attachment' | 'github' | 'google' | 'feishu' | 'wecom' | 'mcp';
+  readonly kind: 'web' | 'attachment' | 'github' | 'google' | 'feishu' | 'wecom' | 'mail' | 'mcp';
   readonly label: string;
   readonly url?: string;
 }
 
-export type BotConnectorHint = 'github' | 'google' | 'feishu' | 'wecom';
+export type BotConnectorHint = 'github' | 'google' | 'feishu' | 'wecom' | 'mail';
 
 const SOURCE_LABEL = (value: unknown): boolean => typeof value === 'string' && value.length > 0
   && value.length <= BOT_TURN_SOURCE_LABEL_LIMIT && value.trim() === value && !/[\p{Cc}\p{Cf}\p{Cs}]/u.test(value);
@@ -27,7 +27,7 @@ const WEB_LINK = /^https?:\/\/([a-z0-9.-]+)(\/[A-Za-z0-9._~!$&'()*+,;=:@/%-]*)$/
 const AUTHORIZATION_PATH = /(?:^|\/)(?:oauth[0-9]*|authorize|authorization|sign[\-_]?in|login|saml|sso)(?:[/.;]|$)/iu;
 
 function isConnectorHint(value: unknown): value is BotConnectorHint {
-  return value === 'github' || value === 'google' || value === 'feishu' || value === 'wecom';
+  return value === 'github' || value === 'google' || value === 'feishu' || value === 'wecom' || value === 'mail';
 }
 
 function isWebLink(value: string): boolean {
@@ -64,6 +64,8 @@ function isSourceUrl(kind: unknown, value: unknown): boolean {
       return FEISHU_RESULT.test(value);
     case 'wecom':
       return WECOM_RESULT.test(value);
+    case 'mail':
+      return value === 'https://mail.qq.com/';
     default:
       return false;
   }
@@ -85,7 +87,7 @@ export function isBotTurnSources(value: unknown): value is readonly BotTurnSourc
 }
 
 export function isBotConnectorHints(value: unknown): value is readonly BotConnectorHint[] {
-  if (!Array.isArray(value) || value.length > 4) return false;
+  if (!Array.isArray(value) || value.length > 5) return false;
   const seen = new Set<BotConnectorHint>();
   for (let index = 0; index < value.length; index++) {
     const hint: unknown = Object.getOwnPropertyDescriptor(value, index)?.value;

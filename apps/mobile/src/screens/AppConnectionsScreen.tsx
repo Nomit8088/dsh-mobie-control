@@ -1,13 +1,17 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { Keyboard, Modal, ScrollView, Text } from "react-native";
+import { Keyboard, Pressable, ScrollView, Text, View } from "react-native";
 import {
   BOT_CAP_CLI_CONNECTORS,
   BOT_CAP_GOOGLE_CONNECTION,
+  BOT_CAP_MAIL_CONNECTION,
   BOT_CAP_MCP_CONNECTIONS,
   type BotCliConnection,
   type BotCliConnector,
   type BotContextV1,
   type BotGoogleConnection,
+  type BotGoogleService,
+  type BotMailConnection,
+  type BotMailProvider,
   type BotMcpServer,
 } from "@dsh-mobile/protocol";
 
@@ -15,34 +19,151 @@ import type { PlatformAccountClient } from "../agent/platform-account.ts";
 import type { PlatformSessionRecord } from "../contracts/platform-session.ts";
 import { useAppStore } from "../store/AppStoreProvider.tsx";
 import type { BotStore, BotStoreSnapshot } from "../store/bot-store.ts";
-import { ChatBubbleIcon, CodeBracketsIcon, ConnectorsIcon, GlobeIcon } from "../ui/codex/icons.tsx";
-import { ManagementGroup, ManagementPage, ManagementRow, ManagementTile } from "../ui/codex/ManagementPage.tsx";
-import { ActionButton, Card, Hint, Pill, text } from "../ui/codex/Primitives.tsx";
+import { ConnectorIcon, type ConnectorIconKind } from "../ui/codex/ConnectorIcon.tsx";
+import { ActionButton, Hint, text } from "../ui/codex/Primitives.tsx";
 import { SearchField } from "../ui/codex/SearchField.tsx";
 import { SheetRow } from "../ui/codex/Sheet.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
-import { KeyboardViewport } from "../ui/hooks/KeyboardViewport.tsx";
-import type { BotConnectorRoute, BotConnectorScreenId, ConnectionBotTarget } from "./bot-connector-types.ts";
+import {
+  googleFocusService,
+  type BotConnectorRoute,
+  type BotConnectorScreenId,
+  type ConnectionBotTarget,
+  type GoogleAppScreenId,
+} from "./bot-connector-types.ts";
 import { BotCliConnectionScreen } from "./BotCliConnectionScreen.tsx";
 import { BotGoogleConnectionScreen } from "./BotGoogleConnectionScreen.tsx";
+import { BotMailConnectionScreen } from "./BotMailConnectionScreen.tsx";
 import { BotMcpConnectionScreen } from "./BotMcpConnectionScreen.tsx";
+import { BotMcpPresetScreen } from "./BotMcpPresetScreen.tsx";
+import { ConnectorHeaderPill, ConnectorInfoCard, ConnectorPage } from "./connector-ui.tsx";
+import {
+  MCP_PRESETS,
+  findMcpPresetById,
+  findMcpPresetByUrl,
+  isMcpPresetScreenId,
+  normalizeMcpUrl,
+  type McpPresetEntry,
+} from "./mcp-presets.ts";
 
 export type { BotConnectorRoute, BotConnectorScreenId, ConnectionBotTarget } from "./bot-connector-types.ts";
 
-interface BuiltinEntry {
-  readonly id: BotCliConnector | "google";
-  readonly title: string;
-  readonly subtitle: string;
-  readonly group: "开发" | "效率";
-  readonly icon: typeof GlobeIcon;
-}
+type CategoryId = "all" | "connected" | "办公效率" | "开发" | "mcp";
 
-const BUILTIN_CONNECTORS: readonly BuiltinEntry[] = [
-  { id: "github", title: "GitHub", subtitle: "通过 gh CLI 读写仓库、Issue、PR 与 Actions", group: "开发", icon: CodeBracketsIcon },
-  { id: "google", title: "Google", subtitle: "读写 Gmail、Calendar 和 Drive", group: "效率", icon: GlobeIcon },
-  { id: "feishu", title: "飞书", subtitle: "读写日历、云文档与协同数据", group: "效率", icon: GlobeIcon },
-  { id: "wecom", title: "企业微信", subtitle: "读写文档与企业协同数据", group: "效率", icon: ChatBubbleIcon },
+const CATEGORIES: ReadonlyArray<{ readonly id: CategoryId; readonly label: string }> = [
+  { id: "all", label: "全部" },
+  { id: "connected", label: "已连接" },
+  { id: "办公效率", label: "办公效率" },
+  { id: "开发", label: "开发" },
+  { id: "mcp", label: "自定义 MCP" },
 ];
+
+type BuiltinAppEntry =
+  | {
+      readonly id: Exclude<GoogleAppScreenId, "google">;
+      readonly kind: "google";
+      readonly service: BotGoogleService;
+      readonly icon: ConnectorIconKind;
+      readonly title: string;
+      readonly subtitle: string;
+      readonly group: "办公效率";
+      readonly keywords: string;
+    }
+  | {
+      readonly id: BotCliConnector;
+      readonly kind: "cli";
+      readonly connector: BotCliConnector;
+      readonly icon: ConnectorIconKind;
+      readonly title: string;
+      readonly subtitle: string;
+      readonly group: "开发" | "办公效率";
+      readonly keywords: string;
+    }
+  | {
+      readonly id: "mail";
+      readonly kind: "mail";
+      readonly provider: BotMailProvider;
+      readonly icon: ConnectorIconKind;
+      readonly title: string;
+      readonly subtitle: string;
+      readonly group: "办公效率";
+      readonly keywords: string;
+    };
+
+const BUILTIN_APPS: readonly BuiltinAppEntry[] = [
+  {
+    id: "mail",
+    kind: "mail",
+    provider: "qq",
+    icon: "qq-mail",
+    title: "QQ 邮箱",
+    subtitle: "搜索、阅读、撰写草稿与收发邮件",
+    group: "办公效率",
+    keywords: "qq mail foxmail 邮箱 邮件 imap smtp",
+  },
+  {
+    id: "gmail",
+    kind: "google",
+    service: "gmail",
+    icon: "gmail",
+    title: "Gmail",
+    subtitle: "搜索、阅读、撰写与发送邮件",
+    group: "办公效率",
+    keywords: "gmail google mail 邮件 邮箱",
+  },
+  {
+    id: "google-drive",
+    kind: "google",
+    service: "drive",
+    icon: "google-drive",
+    title: "Google Drive",
+    subtitle: "搜索、读取、创建与更新云端文件",
+    group: "办公效率",
+    keywords: "google drive 云盘 云端硬盘 文档 文件",
+  },
+  {
+    id: "google-calendar",
+    kind: "google",
+    service: "calendar",
+    icon: "google-calendar",
+    title: "Google Calendar",
+    subtitle: "查看、创建与管理日程安排",
+    group: "办公效率",
+    keywords: "google calendar 日历 日程 会议",
+  },
+  {
+    id: "github",
+    kind: "cli",
+    connector: "github",
+    icon: "github",
+    title: "GitHub",
+    subtitle: "读写仓库、Issue、PR 与 Actions",
+    group: "开发",
+    keywords: "github gh git 仓库 代码 issue pr actions",
+  },
+  {
+    id: "feishu",
+    kind: "cli",
+    connector: "feishu",
+    icon: "feishu",
+    title: "飞书",
+    subtitle: "读写日历、云文档与协同数据",
+    group: "办公效率",
+    keywords: "feishu lark 飞书 日历 文档 协同",
+  },
+  {
+    id: "wecom",
+    kind: "cli",
+    connector: "wecom",
+    icon: "wecom",
+    title: "企业微信",
+    subtitle: "读写文档、日程与企业协同数据",
+    group: "办公效率",
+    keywords: "wecom 企业微信 企微 文档 日程 协同",
+  },
+];
+
+type ItemStatus = "connecting" | "loading" | "connected" | "disconnected" | "reauthorize" | "unavailable";
 
 const noSubscription = () => () => {};
 const noRegistration = () => null;
@@ -52,35 +173,39 @@ function sessionScope(session: PlatformSessionRecord | null) {
     session.deviceId, session.deviceKeyFingerprint]) : null;
 }
 
-function collectAvailableBots(snapshot: BotStoreSnapshot | null): ConnectionBotTarget[] {
-  if (!snapshot) return [];
-  const seen = new Set<string>();
-  const result: ConnectionBotTarget[] = [];
-  const add = (nodeId: string, botId: string, displayName: string) => {
-    const key = `${nodeId}:${botId}`;
-    if (seen.has(key)) return;
-    seen.add(key);
-    result.push({ nodeId, botId, displayName });
-  };
-  if (snapshot.active) add(snapshot.active.nodeId, snapshot.active.botId, snapshot.active.displayName);
-  for (const item of snapshot.personal.directory?.bots ?? []) {
-    if (item.state === "ready") add(item.nodeId, item.botId, item.displayName);
+/**
+ * Picks an internal transport channel for account-level connector RPCs without exposing Bot topology in the UI.
+ * Prefers an explicitly supplied chat Bot (to reuse its live socket), then the currently active Bot,
+ * then the first ready personal or authorized Bot.
+ */
+function pickTransportTarget(
+  snapshot: BotStoreSnapshot | null,
+  preferred?: ConnectionBotTarget,
+): ConnectionBotTarget | null {
+  if (!snapshot) return preferred ?? null;
+  if (snapshot.active && (!preferred || snapshot.active.nodeId === preferred.nodeId)) {
+    return { nodeId: snapshot.active.nodeId, botId: snapshot.active.botId, displayName: snapshot.active.displayName };
   }
-  for (const entry of snapshot.bots) {
-    add(entry.nodeId, entry.bot.botId, entry.bot.displayName);
+  if (preferred) return preferred;
+  const readyPersonal = (snapshot.personal.directory?.bots ?? []).find(item => item.state === "ready");
+  if (readyPersonal) {
+    return { nodeId: readyPersonal.nodeId, botId: readyPersonal.botId, displayName: readyPersonal.displayName };
   }
-  return result;
+  const firstDir = snapshot.bots[0];
+  if (firstDir) {
+    return { nodeId: firstDir.nodeId, botId: firstDir.bot.botId, displayName: firstDir.bot.displayName };
+  }
+  return null;
 }
 
 export function BotConnectorSettingsRows({ onOpen }: { onOpen: (route: BotConnectorRoute) => void }) {
-  return <>
-    <SheetRow title="GitHub" note="读写仓库、Issue、PR 与 Actions" onPress={() => onOpen({ initialConnectorId: "github" })} />
-    <SheetRow title="Google" note="读写 Gmail、Calendar 和 Drive" onPress={() => onOpen({ initialConnectorId: "google" })} />
-    <SheetRow title="飞书" note="读写日历、云文档与协同数据" onPress={() => onOpen({ initialConnectorId: "feishu" })} />
-    <SheetRow title="企业微信" note="读写文档与企业协同数据" onPress={() => onOpen({ initialConnectorId: "wecom" })} />
-    <SheetRow title="自定义 MCP" note="连接远程 HTTPS MCP 服务" onPress={() => onOpen({ initialConnectorId: "mcp" })} />
-    <SheetRow title="全部连接器" onPress={() => onOpen({})} />
-  </>;
+  return (
+    <SheetRow
+      title="连接应用"
+      note="账号级共享 · 邮箱、办公、开发与精选 MCP"
+      onPress={() => onOpen({})}
+    />
+  );
 }
 
 export function AppConnectionsModal({ client, target, initialConnectorId, onClose }: BotConnectorRoute & {
@@ -102,23 +227,9 @@ export function AppConnectionsModal({ client, target, initialConnectorId, onClos
     setSelectedPage(initialConnectorId ?? null);
   }, [initialConnectorId]);
 
-  const availableBots = useMemo(() => collectAvailableBots(botSnapshot), [botSnapshot]);
-  const [pickedKey, setPickedKey] = useState<string | null>(() => {
-    if (target) return `${target.nodeId}:${target.botId}`;
-    const first = availableBots[0];
-    return first ? `${first.nodeId}:${first.botId}` : null;
-  });
+  const resolvedTarget = useMemo(() => pickTransportTarget(botSnapshot, target), [botSnapshot, target]);
 
-  const resolvedTarget: ConnectionBotTarget | null = useMemo(() => {
-    if (target) return target;
-    if (pickedKey) {
-      const found = availableBots.find(item => `${item.nodeId}:${item.botId}` === pickedKey);
-      if (found) return found;
-    }
-    return availableBots[0] ?? null;
-  }, [availableBots, pickedKey, target]);
-
-  // When opened from Home / Account without an already-connected target, connect the selected Bot node automatically.
+  // Silently ensure the account's Bot node channel is open for account-level connector RPCs.
   const autoOpened = useRef<string | null>(null);
   useEffect(() => {
     if (!botStore || !resolvedTarget) return;
@@ -128,11 +239,11 @@ export function AppConnectionsModal({ client, target, initialConnectorId, onClos
     if (same && (active.connectionState === "connected" || active.connectionState === "connecting" || active.connectionState === "reconnecting")) {
       return;
     }
-    if (!target && autoOpened.current !== key) {
+    if (autoOpened.current !== key) {
       autoOpened.current = key;
       void botStore.openBot?.(resolvedTarget.nodeId, resolvedTarget.botId);
     }
-  }, [botStore, resolvedTarget, target]);
+  }, [botStore, resolvedTarget]);
 
   const isCurrent = useCallback(() => openedScope !== null && sessionScope(client.getAuthorizedSession()) === openedScope
     && registration === getRegistration(), [client, getRegistration, openedScope, registration]);
@@ -150,49 +261,100 @@ export function AppConnectionsModal({ client, target, initialConnectorId, onClos
   };
 
   if (resolvedTarget && (selectedPage === "github" || selectedPage === "feishu" || selectedPage === "wecom")) {
-    return <BotCliConnectionScreen key={pageKey} store={botStore ?? null} target={resolvedTarget} connector={selectedPage}
-      isCurrent={isCurrent} clipboard={clipboard} onClose={closeSubPage} />;
+    return (
+      <BotCliConnectionScreen
+        key={pageKey}
+        store={botStore ?? null}
+        target={resolvedTarget}
+        connector={selectedPage}
+        isCurrent={isCurrent}
+        clipboard={clipboard}
+        onClose={closeSubPage}
+      />
+    );
   }
-  if (resolvedTarget && selectedPage === "google") {
-    return <BotGoogleConnectionScreen key={pageKey} store={botStore ?? null} target={resolvedTarget}
-      isCurrent={isCurrent} onClose={closeSubPage} />;
+  if (resolvedTarget && (selectedPage === "google" || selectedPage === "gmail" || selectedPage === "google-calendar" || selectedPage === "google-drive")) {
+    return (
+      <BotGoogleConnectionScreen
+        key={pageKey}
+        store={botStore ?? null}
+        target={resolvedTarget}
+        focusService={googleFocusService(selectedPage)}
+        isCurrent={isCurrent}
+        onClose={closeSubPage}
+      />
+    );
+  }
+  if (resolvedTarget && selectedPage === "mail") {
+    return (
+      <BotMailConnectionScreen
+        key={pageKey}
+        store={botStore ?? null}
+        target={resolvedTarget}
+        isCurrent={isCurrent}
+        onClose={closeSubPage}
+      />
+    );
+  }
+  if (resolvedTarget && selectedPage && isMcpPresetScreenId(selectedPage)) {
+    const preset = findMcpPresetById(selectedPage);
+    if (preset) {
+      return (
+        <BotMcpPresetScreen
+          key={pageKey}
+          store={botStore ?? null}
+          target={resolvedTarget}
+          preset={preset}
+          isCurrent={isCurrent}
+          onClose={closeSubPage}
+        />
+      );
+    }
   }
   if (resolvedTarget && selectedPage === "mcp") {
-    return <BotMcpConnectionScreen key={pageKey} store={botStore ?? null} target={resolvedTarget}
-      isCurrent={isCurrent} onClose={closeSubPage} />;
+    return (
+      <BotMcpConnectionScreen
+        key={pageKey}
+        store={botStore ?? null}
+        target={resolvedTarget}
+        isCurrent={isCurrent}
+        onClose={closeSubPage}
+      />
+    );
   }
 
-  return <ConnectorHubScreen
-    key={pageKey}
-    store={botStore ?? null}
-    target={resolvedTarget}
-    fixedTarget={!!target}
-    availableBots={availableBots}
-    onSelectBot={bot => {
-      const key = `${bot.nodeId}:${bot.botId}`;
-      setPickedKey(key);
-      autoOpened.current = key;
-      void botStore?.openBot?.(bot.nodeId, bot.botId);
-    }}
-    onOpenConnector={setSelectedPage}
-    isCurrent={isCurrent}
-    onClose={onClose}
-  />;
+  return (
+    <ConnectorHubScreen
+      key={pageKey}
+      store={botStore ?? null}
+      target={resolvedTarget}
+      onOpenConnector={setSelectedPage}
+      isCurrent={isCurrent}
+      onClose={onClose}
+    />
+  );
 }
 
 interface HubSummary {
   readonly loading: boolean;
   readonly cli: readonly BotCliConnection[];
   readonly google: BotGoogleConnection | null;
+  readonly mail: readonly BotMailConnection[];
   readonly mcp: readonly BotMcpServer[];
 }
 
-function ConnectorHubScreen({ store, target, fixedTarget, availableBots, onSelectBot, onOpenConnector, isCurrent, onClose }: {
+function hostSummary(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    return `${parsed.host}${parsed.pathname === "/" ? "" : parsed.pathname}`;
+  } catch {
+    return rawUrl;
+  }
+}
+
+function ConnectorHubScreen({ store, target, onOpenConnector, isCurrent, onClose }: {
   store: BotStore | null;
   target: ConnectionBotTarget | null;
-  fixedTarget: boolean;
-  availableBots: readonly ConnectionBotTarget[];
-  onSelectBot: (bot: ConnectionBotTarget) => void;
   onOpenConnector: (id: BotConnectorScreenId) => void;
   isCurrent: () => boolean;
   onClose: () => void;
@@ -200,7 +362,8 @@ function ConnectorHubScreen({ store, target, fixedTarget, availableBots, onSelec
   const colors = useCodexColors();
   const fonts = useCodexFonts();
   const [query, setQuery] = useState("");
-  const [summary, setSummary] = useState<HubSummary>({ loading: false, cli: [], google: null, mcp: [] });
+  const [category, setCategory] = useState<CategoryId>("all");
+  const [summary, setSummary] = useState<HubSummary>({ loading: false, cli: [], google: null, mail: [], mcp: [] });
   const [refreshTick, setRefreshTick] = useState(0);
 
   const getActive = useCallback(() => {
@@ -210,10 +373,11 @@ function ConnectorHubScreen({ store, target, fixedTarget, availableBots, onSelec
   }, [store, target]);
   const active = useSyncExternalStore(store?.subscribe ?? noSubscription, getActive);
   const context: BotContextV1 | null = active?.connectionState === "connected" ? active.context : null;
+  const isConnecting = active?.connectionState === "connecting" || active?.connectionState === "reconnecting";
 
   useEffect(() => {
     if (!store || !context) {
-      setSummary({ loading: false, cli: [], google: null, mcp: [] });
+      setSummary({ loading: false, cli: [], google: null, mail: [], mcp: [] });
       return;
     }
     const controller = new AbortController();
@@ -223,6 +387,7 @@ function ConnectorHubScreen({ store, target, fixedTarget, availableBots, onSelec
       const tasks: Array<Promise<void>> = [];
       let cli: readonly BotCliConnection[] = [];
       let google: BotGoogleConnection | null = null;
+      let mail: readonly BotMailConnection[] = [];
       let mcp: readonly BotMcpServer[] = [];
 
       if (store.isCurrentCliConnection(context)) {
@@ -239,6 +404,13 @@ function ConnectorHubScreen({ store, target, fixedTarget, availableBots, onSelec
             .catch(() => {}),
         );
       }
+      if (store.isCurrentMailConnection?.(context)) {
+        tasks.push(
+          store.mailConnection(context, { action: "list" }, signal)
+            .then(res => { if (res.action === "list") mail = res.connections; })
+            .catch(() => {}),
+        );
+      }
       if (store.isCurrentMcpConnection(context)) {
         tasks.push(
           store.mcpConnection(context, { action: "list" }, signal)
@@ -248,152 +420,500 @@ function ConnectorHubScreen({ store, target, fixedTarget, availableBots, onSelec
       }
       await Promise.all(tasks);
       if (!signal.aborted && isCurrent()) {
-        setSummary({ loading: false, cli, google, mcp });
+        setSummary({ loading: false, cli, google, mail, mcp });
       }
     })();
     return () => controller.abort();
   }, [context, isCurrent, refreshTick, store]);
 
-  const needle = query.trim().toLowerCase();
-  const filteredBuiltins = BUILTIN_CONNECTORS.filter(item =>
-    `${item.title} ${item.subtitle} ${item.group}`.toLowerCase().includes(needle));
-  const showMcp = !needle || "自定义 mcp 远程 oauth bearer headers".includes(needle)
-    || summary.mcp.some(s => `${s.name} ${s.url}`.toLowerCase().includes(needle));
+  const mcpSupported = context?.mcpConnections?.enabled === true && context.negotiatedCaps.includes(BOT_CAP_MCP_CONNECTIONS);
+  const mcpOAuthEnabled = mcpSupported && context?.mcpConnections?.oauthEnabled === true;
 
-  function builtinStatus(id: BotCliConnector | "google"): string | undefined {
-    if (!context) return undefined;
-    if (id === "google") {
-      if (context.googleConnection !== true || !context.negotiatedCaps.includes(BOT_CAP_GOOGLE_CONNECTION)) return "节点未配置";
-      if (!summary.google) return summary.loading ? "加载中…" : "未连接";
-      if (summary.google.state !== "connected") return "需重新授权";
-      return summary.google.grantedServices.length > 0 ? "已连接" : "已停用";
+  function appStatus(app: BuiltinAppEntry): ItemStatus {
+    if (!context) return "connecting";
+    if (app.kind === "google") {
+      if (context.googleConnection !== true || !context.negotiatedCaps.includes(BOT_CAP_GOOGLE_CONNECTION)) {
+        return "unavailable";
+      }
+      if (summary.loading && !summary.google) return "loading";
+      if (!summary.google) return "disconnected";
+      if (summary.google.state !== "connected") return "reauthorize";
+      return summary.google.services.includes(app.service) ? "connected" : "disconnected";
     }
-    if (context.cliConnectors?.[id] !== true || !context.negotiatedCaps.includes(BOT_CAP_CLI_CONNECTORS)) return "节点未配置";
-    const found = summary.cli.find(item => item.connector === id);
-    if (!found) return summary.loading ? "加载中…" : "未连接";
-    if (found.state !== "connected") return "需重新授权";
-    return found.enabledForBot ? "已连接" : "已停用";
+    if (app.kind === "mail") {
+      if (
+        context.mailConnection?.providers.includes(app.provider) !== true
+        || !context.negotiatedCaps.includes(BOT_CAP_MAIL_CONNECTION)
+      ) {
+        return "unavailable";
+      }
+      const found = summary.mail.find(item => item.provider === app.provider);
+      if (!found) return summary.loading ? "loading" : "disconnected";
+      return found.state === "connected" ? "connected" : "reauthorize";
+    }
+    if (context.cliConnectors?.[app.connector] !== true || !context.negotiatedCaps.includes(BOT_CAP_CLI_CONNECTORS)) {
+      return "unavailable";
+    }
+    const found = summary.cli.find(item => item.connector === app.connector);
+    if (!found) return summary.loading ? "loading" : "disconnected";
+    if (found.state !== "connected") return "reauthorize";
+    return "connected";
   }
 
-  const mcpSupported = context?.mcpConnections?.enabled === true && context.negotiatedCaps.includes(BOT_CAP_MCP_CONNECTIONS);
-  const mcpStatus = !context ? undefined
-    : !mcpSupported ? "节点未开启"
-    : summary.loading ? "加载中…"
-    : summary.mcp.length > 0 ? `${summary.mcp.length} 个服务` : "可添加";
+  function presetStatus(preset: McpPresetEntry, matched: BotMcpServer | undefined): ItemStatus {
+    if (!context) return "connecting";
+    if (!mcpSupported) return "unavailable";
+    if (preset.authMode === "oauth" && !mcpOAuthEnabled && !matched) return "unavailable";
+    if (!matched) return summary.loading ? "loading" : "disconnected";
+    if (matched.state === "ready") return "connected";
+    if (matched.state === "needs_auth") return "disconnected";
+    return "reauthorize";
+  }
+
+  const mcpByNormalizedUrl = useMemo(() => {
+    const map = new Map<string, BotMcpServer>();
+    for (const server of summary.mcp) {
+      map.set(normalizeMcpUrl(server.url), server);
+    }
+    return map;
+  }, [summary.mcp]);
+
+  const resolvedBuiltins = BUILTIN_APPS.map(app => ({ app, status: appStatus(app) }));
+  const resolvedPresets = MCP_PRESETS.map(preset => {
+    const server = mcpByNormalizedUrl.get(normalizeMcpUrl(preset.url));
+    return { preset, server, status: presetStatus(preset, server) };
+  });
+  const customOnlyMcpServers = summary.mcp.filter(server => !findMcpPresetByUrl(server.url));
+
+  const connectedBuiltinsCount = resolvedBuiltins.filter(item => item.status === "connected").length;
+  const connectedMcpCount = summary.mcp.filter(server => server.state === "ready").length;
+  const totalConnected = connectedBuiltinsCount + connectedMcpCount;
+
+  const needle = query.trim().toLowerCase();
+  const matchesSearch = (haystack: string) => !needle || haystack.toLowerCase().includes(needle);
+
+  const visibleBuiltins = resolvedBuiltins.filter(({ app, status }) => {
+    if (!matchesSearch(`${app.title} ${app.subtitle} ${app.group} ${app.keywords}`)) return false;
+    if (category === "mcp") return false;
+    if (category === "connected") return status === "connected";
+    if (category === "办公效率" || category === "开发") return app.group === category;
+    return true;
+  });
+
+  const availableBuiltins = visibleBuiltins.filter(item => item.status !== "unavailable");
+  const unavailableBuiltins = visibleBuiltins.filter(item => item.status === "unavailable");
+
+  const visiblePresets = resolvedPresets.filter(({ preset, status }) => {
+    if (!matchesSearch(`${preset.name} ${preset.subtitle} ${preset.group} ${preset.keywords} mcp`)) return false;
+    if (category === "mcp") return false;
+    if (category === "connected") return status === "connected";
+    if (category === "办公效率" || category === "开发") return preset.group === category;
+    return true;
+  });
+
+  const visibleCustomMcpServers = customOnlyMcpServers.filter(server => {
+    if (category === "办公效率" || category === "开发") return false;
+    if (category === "connected" && server.state !== "ready") return false;
+    return matchesSearch(`${server.name} ${server.url} mcp 自定义 远程`);
+  });
+
+  const showMcpSection =
+    ((category === "all" || category === "mcp")
+      && (visibleCustomMcpServers.length > 0 || matchesSearch("自定义 mcp 远程 oauth bearer headers 添加")))
+    || (category === "connected" && visibleCustomMcpServers.length > 0);
 
   const goBack = () => {
     Keyboard.dismiss();
     onClose();
   };
 
-  return <Modal visible animationType="none" statusBarTranslucent navigationBarTranslucent onRequestClose={goBack}>
-    <KeyboardViewport>
-      <ManagementPage
-        title={fixedTarget ? "连接器" : "应用与 MCP 连接器"}
-        onBack={goBack}
-        close={!fixedTarget}
-        columns={false}
-        trailing={context ? <ActionButton label="刷新" size="sm" disabled={summary.loading}
-          onPress={() => setRefreshTick(t => t + 1)} /> : null}
-        footer={<SearchField label="搜索连接器" value={query} onChangeText={setQuery} />}
-      >
-        {!target ? (
-          <Card>
-            <Hint>当前账号还没有可用的远程 Bot。请先创建或等待平台分配 Bot 后，再在 Bot 节点上配置连接器。</Hint>
-          </Card>
-        ) : <>
-          <ManagementGroup title="连接节点" hint="连接器凭证由所选 Bot 节点加密保存，当前账号在该节点上的所有 Bot 共享登录，连接后即用。">
-            <ManagementRow
-              label={target.displayName}
-              value={context ? "已连接" : active?.connectionState === "connecting" || active?.connectionState === "reconnecting" ? "正在连接…" : "未连接"}
-            />
-          </ManagementGroup>
+  const openConnector = (id: BotConnectorScreenId) => {
+    Keyboard.dismiss();
+    onOpenConnector(id);
+  };
 
-          {!fixedTarget && availableBots.length > 1 ? (
-            <ScrollView horizontal showsHorizontalScrollIndicator={false} keyboardShouldPersistTaps="handled"
-              contentContainerStyle={{ gap: metrics.space.sm }}>
-              {availableBots.map(bot => {
-                const selected = bot.nodeId === target.nodeId && bot.botId === target.botId;
-                return (
-                  <Pill
-                    key={`${bot.nodeId}:${bot.botId}`}
-                    tone={selected ? "active" : "idle"}
-                    accessibilityLabel={`切换到 Bot ${bot.displayName}`}
-                    onPress={() => onSelectBot(bot)}
-                  >
-                    <Text style={text(fonts.small, { color: selected ? colors.text : colors.textSecondary })}>
-                      {bot.displayName}
-                    </Text>
-                  </Pill>
-                );
+  const handleRefresh = () => {
+    if (context) {
+      setRefreshTick(t => t + 1);
+    } else if (target) {
+      void store?.openBot?.(target.nodeId, target.botId);
+    }
+  };
+
+  const headerBadgeLabel = !target
+    ? undefined
+    : !context
+      ? (isConnecting ? "同步中…" : "离线")
+      : `已连接 ${totalConnected} 个`;
+
+  const categoryBar = target ? (
+    <ScrollView
+      horizontal
+      showsHorizontalScrollIndicator={false}
+      keyboardShouldPersistTaps="handled"
+      style={{ flexGrow: 0 }}
+      contentContainerStyle={{
+        paddingHorizontal: metrics.space.lg,
+        paddingTop: 2,
+        paddingBottom: metrics.space.md,
+        gap: metrics.space.sm,
+      }}
+    >
+      {CATEGORIES.map(item => {
+        const selected = category === item.id;
+        return (
+          <Pressable
+            key={item.id}
+            accessibilityRole="button"
+            accessibilityLabel={item.label}
+            accessibilityState={{ selected }}
+            onPress={() => setCategory(item.id)}
+            style={({ pressed }) => ({
+              minHeight: 36,
+              paddingHorizontal: 16,
+              borderRadius: 999,
+              alignItems: "center",
+              justifyContent: "center",
+              backgroundColor: selected
+                ? colors.accent
+                : pressed
+                  ? colors.bgPill
+                  : colors.bgRow,
+            })}
+          >
+            <Text
+              style={text(fonts.small, {
+                color: selected ? colors.accentInk : colors.textSecondary,
+                weight: selected ? "600" : "500",
               })}
-            </ScrollView>
-          ) : null}
+            >
+              {item.label}
+            </Text>
+          </Pressable>
+        );
+      })}
+    </ScrollView>
+  ) : null;
 
+  const isEmpty =
+    availableBuiltins.length === 0
+    && visiblePresets.length === 0
+    && unavailableBuiltins.length === 0
+    && !showMcpSection;
+
+  return (
+    <ConnectorPage
+      title="连接应用"
+      close
+      onBack={goBack}
+      refreshing={summary.loading}
+      onRefresh={target ? handleRefresh : undefined}
+      headerExtension={categoryBar}
+      trailing={
+        headerBadgeLabel ? (
+          <ConnectorHeaderPill
+            label={headerBadgeLabel}
+            active={category === "connected"}
+            accessibilityLabel={context ? `已连接 ${totalConnected} 个，点击筛选` : headerBadgeLabel}
+            onPress={
+              context
+                ? () => setCategory(prev => (prev === "connected" ? "all" : "connected"))
+                : handleRefresh
+            }
+          />
+        ) : null
+      }
+      footer={target ? <SearchField label="搜索应用和 MCP" value={query} onChangeText={setQuery} /> : null}
+    >
+      {!target ? (
+        <ConnectorInfoCard>
+          <View style={{ padding: metrics.space.lg, gap: metrics.space.sm }}>
+            <Text style={text(fonts.body, { color: colors.text, weight: "600" })}>暂未发现可用服务</Text>
+            <Hint>当前账号还没有可用的远程 Bot。创建或获批 Bot 后，即可在此统一管理账号级应用连接，全部 Bot 自动共享。</Hint>
+          </View>
+        </ConnectorInfoCard>
+      ) : (
+        <>
           {!context ? (
-            <ActionButton
-              label={active?.connectionState === "connecting" || active?.connectionState === "reconnecting" ? "正在连接 Bot 节点…" : "连接此 Bot 节点"}
-              variant="primary"
-              disabled={active?.connectionState === "connecting" || active?.connectionState === "reconnecting"}
-              onPress={() => { void store?.openBot?.(target.nodeId, target.botId); }}
-            />
+            <ConnectorInfoCard>
+              <View style={{ padding: metrics.space.md, flexDirection: "row", alignItems: "center", gap: metrics.space.md }}>
+                <View style={{ flex: 1, gap: 2 }}>
+                  <Text style={text(fonts.small, { color: colors.text, weight: "600" })}>
+                    {isConnecting ? "正在同步连接状态…" : "未能连上账号服务"}
+                  </Text>
+                  <Text style={text(fonts.tiny, { color: colors.textSecondary })}>
+                    {isConnecting ? "正在读取当前账号的已授权应用" : "点右侧按钮重试同步"}
+                  </Text>
+                </View>
+                {!isConnecting ? (
+                  <ActionButton
+                    label="重试"
+                    size="sm"
+                    variant="primary"
+                    onPress={() => { void store?.openBot?.(target.nodeId, target.botId); }}
+                  />
+                ) : null}
+              </View>
+            </ConnectorInfoCard>
           ) : null}
 
-          {filteredBuiltins.length > 0 ? (
-            <ManagementGroup title="内置连接器">
-              {filteredBuiltins.map(app => {
-                const Icon = app.icon;
+          {availableBuiltins.length > 0 ? (
+            <View style={{ gap: 4 }}>
+              <SectionHeading title={category === "connected" ? "已连接应用" : "常用应用"} />
+              {availableBuiltins.map(({ app, status }) => (
+                <ConnectorAppRow
+                  key={app.id}
+                  icon={app.icon}
+                  title={app.title}
+                  subtitle={app.subtitle}
+                  status={status}
+                  onPress={() => openConnector(app.id)}
+                />
+              ))}
+            </View>
+          ) : null}
+
+          {visiblePresets.length > 0 ? (
+            <View style={{ gap: 4 }}>
+              <SectionHeading title={category === "connected" ? "已连接精选服务" : "精选服务"} />
+              {visiblePresets.map(({ preset, server, status }) => (
+                <ConnectorAppRow
+                  key={preset.id}
+                  icon={preset.icon}
+                  title={preset.name}
+                  subtitle={
+                    server && server.state === "ready" && server.toolCount !== null
+                      ? `已同步 ${server.toolCount} 个工具 · ${preset.subtitle}`
+                      : preset.subtitle
+                  }
+                  status={status}
+                  onPress={() => openConnector(preset.id)}
+                />
+              ))}
+            </View>
+          ) : null}
+
+          {showMcpSection ? (
+            <View style={{ gap: 4 }}>
+              <SectionHeading
+                title="自定义 MCP"
+                actionLabel={mcpSupported && category !== "connected" ? "添加" : undefined}
+                onAction={mcpSupported && category !== "connected" ? () => openConnector("mcp") : undefined}
+              />
+              {visibleCustomMcpServers.map(server => {
+                const mcpRowStatus: ItemStatus = server.state === "ready"
+                  ? "connected"
+                  : server.state === "needs_auth"
+                    ? "disconnected"
+                    : "reauthorize";
                 return (
-                  <ManagementRow
-                    key={app.id}
-                    label={app.title}
-                    subtitle={app.subtitle}
-                    leading={<ManagementTile><Icon size={18} color={colors.textSecondary} /></ManagementTile>}
-                    value={builtinStatus(app.id)}
-                    onPress={() => {
-                      Keyboard.dismiss();
-                      onOpenConnector(app.id);
-                    }}
+                  <ConnectorAppRow
+                    key={server.serverId}
+                    icon="mcp"
+                    title={server.name}
+                    subtitle={
+                      server.toolCount !== null
+                        ? `${hostSummary(server.url)} · ${server.toolCount} 个工具`
+                        : hostSummary(server.url)
+                    }
+                    status={mcpRowStatus}
+                    onPress={() => openConnector("mcp")}
                   />
                 );
               })}
-            </ManagementGroup>
+              {category !== "connected" ? (
+                <ConnectorAppRow
+                  icon="mcp"
+                  title="管理自定义 MCP"
+                  subtitle={
+                    summary.mcp.length > 0
+                      ? `已配置 ${summary.mcp.length} 个远程 HTTPS MCP 服务`
+                      : "添加并授权任意远程 HTTPS MCP 服务"
+                  }
+                  status={!context ? "connecting" : !mcpSupported ? "unavailable" : "disconnected"}
+                  actionOverride={
+                    !context ? "…"
+                      : !mcpSupported ? "未开启"
+                        : summary.mcp.length > 0 ? "管理" : "添加"
+                  }
+                  onPress={() => openConnector("mcp")}
+                />
+              ) : null}
+            </View>
           ) : null}
 
-          {showMcp ? (
-            <ManagementGroup title="自定义远程 MCP" hint="支持任意远程 HTTPS MCP 服务（OAuth 2.1 / Bearer Token / 自定义请求头）。">
-              <ManagementRow
-                label="管理自定义 MCP"
-                subtitle="添加、授权与管理你的远程 MCP 服务"
-                leading={<ManagementTile><ConnectorsIcon size={18} color={colors.textSecondary} /></ManagementTile>}
-                value={mcpStatus}
-                onPress={() => {
-                  Keyboard.dismiss();
-                  onOpenConnector("mcp");
-                }}
-              />
-              {summary.mcp.map(server => (
-                <ManagementRow
-                  key={server.serverId}
-                  label={server.name}
-                  subtitle={server.toolCount !== null ? `${server.toolCount} 个工具` : server.url}
-                  value={server.state === "ready" ? (server.enabledForBot ? "已启用" : "已停用")
-                    : server.state === "needs_auth" ? "待授权"
-                    : server.state === "reauthorize" ? "需重新授权" : "异常"}
-                  onPress={() => {
-                    Keyboard.dismiss();
-                    onOpenConnector("mcp");
-                  }}
+          {unavailableBuiltins.length > 0 ? (
+            <View style={{ gap: 4 }}>
+              <SectionHeading title="节点暂未配置" />
+              {unavailableBuiltins.map(({ app, status }) => (
+                <ConnectorAppRow
+                  key={app.id}
+                  icon={app.icon}
+                  title={app.title}
+                  subtitle={app.subtitle}
+                  status={status}
+                  onPress={() => openConnector(app.id)}
                 />
               ))}
-            </ManagementGroup>
+            </View>
           ) : null}
 
-          {filteredBuiltins.length === 0 && !showMcp ? (
-            <Card><Hint>没有匹配的连接器。</Hint></Card>
+          {isEmpty ? (
+            <View style={{ paddingVertical: metrics.space.xxl, alignItems: "center", gap: metrics.space.sm }}>
+              <Text style={text(fonts.body, { color: colors.textSecondary, weight: "500" })}>
+                {category === "connected" ? "还没有已连接的应用" : "没有找到匹配的应用"}
+              </Text>
+              {category === "connected" ? (
+                <ConnectorHeaderPill label="浏览全部应用" onPress={() => setCategory("all")} />
+              ) : null}
+            </View>
           ) : null}
-        </>}
-      </ManagementPage>
-    </KeyboardViewport>
-  </Modal>;
+
+          <Text
+            style={text(fonts.tiny, {
+              color: colors.textTertiary,
+              textAlign: "center",
+              lineHeight: Math.round(fonts.tiny * 1.5),
+              paddingTop: metrics.space.xs,
+            })}
+          >
+            连接凭据按当前账号隔离加密保存，授权一次即可在你的全部 Bot 中共享使用。
+          </Text>
+        </>
+      )}
+    </ConnectorPage>
+  );
+}
+
+function SectionHeading({ title, actionLabel, onAction }: {
+  title: string;
+  actionLabel?: string;
+  onAction?: () => void;
+}) {
+  const colors = useCodexColors();
+  const fonts = useCodexFonts();
+  return (
+    <View
+      style={{
+        flexDirection: "row",
+        alignItems: "center",
+        justifyContent: "space-between",
+        paddingBottom: 6,
+      }}
+    >
+      <Text accessibilityRole="header" style={text(fonts.title, { color: colors.text, weight: "700" })}>
+        {title}
+      </Text>
+      {actionLabel && onAction ? (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={actionLabel}
+          onPress={onAction}
+          style={({ pressed }) => ({
+            paddingHorizontal: 12,
+            paddingVertical: 5,
+            borderRadius: 999,
+            backgroundColor: pressed ? colors.bgPill : colors.bgRow,
+          })}
+        >
+          <Text style={text(fonts.tiny, { color: colors.text, weight: "600" })}>{actionLabel}</Text>
+        </Pressable>
+      ) : null}
+    </View>
+  );
+}
+
+function ConnectorAppRow({
+  icon,
+  title,
+  subtitle,
+  status,
+  actionOverride,
+  onPress,
+}: {
+  icon: ConnectorIconKind;
+  title: string;
+  subtitle: string;
+  status: ItemStatus;
+  actionOverride?: string;
+  onPress: () => void;
+}) {
+  const colors = useCodexColors();
+  const fonts = useCodexFonts();
+  const unavailable = status === "unavailable";
+
+  const pillLabel = actionOverride ?? (
+    status === "connected" ? "已连接"
+      : status === "reauthorize" ? "重连"
+        : status === "unavailable" ? "未配置"
+          : status === "loading" || status === "connecting" ? "…"
+            : "连接"
+  );
+
+  const pillBg = status === "connected"
+    ? colors.onlineSoft
+    : status === "reauthorize"
+      ? colors.dangerSoft
+      : colors.bgRow;
+
+  const pillInk = status === "connected"
+    ? colors.online
+    : status === "reauthorize"
+      ? colors.warn
+      : unavailable || status === "loading" || status === "connecting"
+        ? colors.textTertiary
+        : colors.text;
+
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={title}
+      accessibilityValue={{ text: pillLabel }}
+      onPress={onPress}
+      style={({ pressed }) => ({
+        flexDirection: "row",
+        alignItems: "center",
+        paddingVertical: 11,
+        paddingHorizontal: 8,
+        marginHorizontal: -8,
+        borderRadius: 16,
+        gap: 14,
+        backgroundColor: pressed ? colors.bgRow : "transparent",
+      })}
+    >
+      <ConnectorIcon kind={icon} size={46} muted={unavailable} />
+      <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+        <Text
+          numberOfLines={1}
+          style={text(fonts.title, { color: unavailable ? colors.textSecondary : colors.text, weight: "600" })}
+        >
+          {title}
+        </Text>
+        <Text
+          numberOfLines={2}
+          style={text(fonts.small, { color: colors.textSecondary, lineHeight: Math.round(fonts.small * 1.35) })}
+        >
+          {subtitle}
+        </Text>
+      </View>
+      <View
+        style={{
+          minWidth: 64,
+          minHeight: 34,
+          paddingHorizontal: 14,
+          borderRadius: 999,
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "center",
+          gap: 5,
+          backgroundColor: pillBg,
+        }}
+      >
+        {status === "connected" && !actionOverride ? (
+          <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: colors.online }} />
+        ) : null}
+        <Text style={text(fonts.small, { color: pillInk, weight: "600" })}>{pillLabel}</Text>
+      </View>
+    </Pressable>
+  );
 }

@@ -63,7 +63,7 @@ export function createBotTurnSourceCollector(attachmentNames = []) {
                 if (typeof url === "string")
                     addWebSource(title, url);
             }
-            else if (typeof url === "string" || (kind === "google" && url === undefined)) {
+            else if (typeof url === "string" || ((kind === "google" || kind === "mail") && url === undefined)) {
                 addSource(kind, title, url);
             }
         }
@@ -136,6 +136,9 @@ export function createBotTurnSourceCollector(attachmentNames = []) {
                     break;
                 case "bot_google_workspace":
                     addConnectorResult("google", result);
+                    break;
+                case "bot_mail":
+                    addConnectorResult("mail", result);
                     break;
             }
         },

@@ -28,6 +28,7 @@ import {
 import { MastraEngine, type BotModelResolver } from "./engine/mastra-engine.ts";
 import { BotGoogleConnections, type BotGoogleOptions } from "./google-connections.ts";
 import { BotCliConnections, type BotCliOptions } from "./cli-connections.ts";
+import { BotMailConnections, type BotMailOptions } from "./mail-connections.ts";
 import { BotMcpConnections, type BotMcpOptions } from "./mcp-connections.ts";
 import { BotLedger, type SchedulePrepareDecisionEvent } from "./ledger.ts";
 import { BotModelCatalogManager } from "./model-catalog.ts";
@@ -53,9 +54,13 @@ export * from "./google-api.ts";
 export * from "./google-store.ts";
 export * from "./mcp-connections.ts";
 export * from "./mcp-store.ts";
+export * from "./mail-client.ts";
+export * from "./mail-connections.ts";
+export * from "./mail-store.ts";
 export * from "./capabilities/sandbox-fs.ts";
 export * from "./capabilities/search.ts";
 export * from "./capabilities/cli.ts";
+export * from "./capabilities/mail.ts";
 export { createDeepSeekSearchBackend } from "./capabilities/deepseek-search.ts";
 export { createPublicUrlReader, type PublicUrlReader, type PublicUrlResult } from "./capabilities/public-url.ts";
 export * from "./capabilities/browser.ts";
@@ -104,6 +109,7 @@ export interface BotRuntimeServerOptions {
   readonly google?: BotGoogleOptions;
   readonly cli?: BotCliOptions;
   readonly mcp?: BotMcpOptions;
+  readonly mail?: BotMailOptions;
   readonly browserManager?: BotBrowserManager;
   readonly browser?: BotRuntimeBrowserOptions;
   readonly browserToolsProvider?: BotBrowserToolsProvider;
@@ -288,11 +294,16 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
     options.mcp, ledger.mcp, config.platformId, config.platformOrigin, assertConnectorsAccess, () => getTime().now,
   );
 
+  const mail = options.mail && new BotMailConnections(
+    options.mail, ledger.mail, config.platformId, config.platformOrigin, assertConnectorsAccess, () => getTime().now,
+  );
+
   const server = new BotWssServer({
     admission,
     google,
     cli,
     mcp,
+    mail,
     engine,
     ledger,
     sandbox,

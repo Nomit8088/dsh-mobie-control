@@ -12,6 +12,7 @@ const sourceLabels: Record<BotTurnSource["kind"], string> = {
   google: "Google",
   feishu: "飞书",
   wecom: "企业微信",
+  mail: "QQ 邮箱",
   mcp: "自定义 MCP",
 };
 

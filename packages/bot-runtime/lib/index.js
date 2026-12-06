@@ -9,6 +9,7 @@ import { projectUserBotDescriptor, resolveBotBrowserConfig, validateBotRuntimeCo
 import { MastraEngine } from "./engine/mastra-engine.js";
 import { BotGoogleConnections } from "./google-connections.js";
 import { BotCliConnections } from "./cli-connections.js";
+import { BotMailConnections } from "./mail-connections.js";
 import { BotMcpConnections } from "./mcp-connections.js";
 import { BotLedger } from "./ledger.js";
 import { BotModelCatalogManager } from "./model-catalog.js";
@@ -32,9 +33,13 @@ export * from "./google-api.js";
 export * from "./google-store.js";
 export * from "./mcp-connections.js";
 export * from "./mcp-store.js";
+export * from "./mail-client.js";
+export * from "./mail-connections.js";
+export * from "./mail-store.js";
 export * from "./capabilities/sandbox-fs.js";
 export * from "./capabilities/search.js";
 export * from "./capabilities/cli.js";
+export * from "./capabilities/mail.js";
 export { createDeepSeekSearchBackend } from "./capabilities/deepseek-search.js";
 export { createPublicUrlReader } from "./capabilities/public-url.js";
 export * from "./capabilities/browser.js";
@@ -165,11 +170,13 @@ export function createBotRuntimeServer(options) {
     const google = options.google && new BotGoogleConnections(options.google, ledger.google, config.platformId, config.platformOrigin, assertConnectorsAccess, () => getTime().now);
     const cli = options.cli && new BotCliConnections(options.cli, ledger.cli, sandbox, config.platformId, config.platformOrigin, assertConnectorsAccess, () => getTime().now);
     const mcp = options.mcp && new BotMcpConnections(options.mcp, ledger.mcp, config.platformId, config.platformOrigin, assertConnectorsAccess, () => getTime().now);
+    const mail = options.mail && new BotMailConnections(options.mail, ledger.mail, config.platformId, config.platformOrigin, assertConnectorsAccess, () => getTime().now);
     const server = new BotWssServer({
         admission,
         google,
         cli,
         mcp,
+        mail,
         engine,
         ledger,
         sandbox,

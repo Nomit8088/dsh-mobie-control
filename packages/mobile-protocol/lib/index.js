@@ -39,4 +39,5 @@ export * from "./bot.js";
 export * from "./bot-google.js";
 export * from "./bot-cli-connectors.js";
 export * from "./bot-mcp.js";
+export * from "./bot-mail.js";
 export * from "./bot-turn-sources.js";

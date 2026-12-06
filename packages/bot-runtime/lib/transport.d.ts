@@ -4,6 +4,7 @@ import type { BotSandboxFs } from "./capabilities/sandbox-fs.ts";
 import type { BotCliConnections } from "./cli-connections.ts";
 import type { BotEngine } from "./engine/types.ts";
 import type { BotGoogleConnections } from "./google-connections.ts";
+import type { BotMailConnections } from "./mail-connections.ts";
 import type { BotMcpConnections } from "./mcp-connections.ts";
 import { type BotLedger } from "./ledger.ts";
 export interface BotWssServerOptions {
@@ -23,6 +24,7 @@ export interface BotWssServerOptions {
     readonly google?: BotGoogleConnections;
     readonly cli?: BotCliConnections;
     readonly mcp?: BotMcpConnections;
+    readonly mail?: BotMailConnections;
     readonly onTurnTerminal?: (event: {
         readonly botId: string;
         readonly accountId: string;

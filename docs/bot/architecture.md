@@ -598,6 +598,13 @@ Google 访问令牌、刷新令牌和逐 Bot 覆盖项以 AES-256-GCM 加密保�
 
 App 与节点协商 `bot/v1/mcp-connections` 与握手上下文中的 `mcpConnections: { enabled, oauthEnabled, maxServers }`，通过 `bot/mcp/connection` 管理当前账号在节点上的自定义远程 HTTPS MCP 服务（默认单账号最多 16 个）。[共享契约](../../packages/mobile-protocol/src/bot-mcp.ts) · [MCP 连接服务](../../packages/bot-runtime/src/mcp-connections.ts)
 
-- **鉴权模式**：支持 `none`、`bearer`、`headers`（最多 8 个静态请求头，禁覆盖 `Host`/`Connection` 等传输头）与 **OAuth 2.1**（PKCE S256 + RFC 9728 受保护资源发现 + RFC 8414 授权服务器元数据发现 + RFC 7591 动态客户端注册 DCR + SEP-991 Client ID Metadata Document `GET /oauth/mcp/client-metadata.json` + 回调 `GET /oauth/mcp/callback` 与单飞令牌刷新）。
+- **鉴权模式**：支持 `none`、`bearer`、`headers`（最多 8 个静态请求头，禁覆盖 `Host`/`Connection` 等传输头）与 **OAuth 2.1**（PKCE S256 + RFC 9728 受保护资源发现 + RFC 8414 授权服务器元数据发现 + RFC 7591 动态客户端注册 DCR，按服务端 `token_endpoint_auth_methods_supported` 自动协商 `none` / `client_secret_post` + SEP-991 Client ID Metadata Document `GET /oauth/mcp/client-metadata.json` + 回调 `GET /oauth/mcp/callback` 与单飞令牌刷新）。App 内置 Notion、Atlassian、Linear、Vercel、Cloudflare、Sentry、Supabase、Context7 与 DeepWiki 9 项官方远程 MCP 预设，直接复用本接口零改造接入。
 - **工具挂载与安全边界**：配置、令牌与请求头以 AES-256-GCM 加密保存在 `ledger.sqlite`，账号下所有 Bot 共享并自动启用，支持单 Bot 开关。所有出站 HTTP/MCP 请求均强制公网 HTTPS 并经过反 SSRF/DNS 校验（拦截回环、私网、元数据地址及私网重绑定）。回合执行时通过 `@mastra/mcp` 动态连接已启用服务并挂载全部读写工具（`mcp_<slug>_<tool>`），不触发写审批；单台远程 MCP 故障隔离降级，不影响其他工具与主对话。
-- **回复来源投影**：GitHub、Google、飞书、企业微信与自定义 MCP 工具调用结果统一经 `turn-sources` 投影为有界来源记录与缺失连接器提示。[节点配置](../../deploy/bot-runtime/README.md#节点侧应用连接器与自定义远程-mcp)
+
+### 11.4 邮箱连接器（QQ 邮箱 IMAP / SMTP）
+
+App 与节点协商 `bot/v1/mail-connection` 与握手上下文中的 `mailConnection: { providers: ["qq"] }`，通过 `bot/mail/connection` 执行 `list`/`view`/`connect`/`test`/`disconnect`。[共享契约](../../packages/mobile-protocol/src/bot-mail.ts) · [邮箱客户端](../../packages/bot-runtime/src/mail-client.ts) · [连接服务](../../packages/bot-runtime/src/mail-connections.ts)
+
+- **零外部依赖 TLS 直连与防 SSRF**：服务端地址由内置提供方表固定锁定为 `imap.qq.com:993` 与 `smtp.qq.com:465`（TLS ≥ 1.2），不接受用户输入主机/端口；支持 Modified UTF-7 文件夹名、RFC 2047、GB18030/UTF-8 MIME 解析、中文搜索本地标题回退、SMTP `AUTH LOGIN` 与单行 CRLF 注入拦截。
+- **账号级加密存储与工具**：用户提交邮箱与 16 位授权码后先实连 IMAP 验证，通过才以 AES-256-GCM 加密写入 `ledger.sqlite`（`mail_connections` 表）；账号下所有 Bot 共享 `bot_mail` 读写工具（`list_folders`、`list`、`search`、`read`、`send`、`create_draft`、`mark_read`、`mark_unread`、`delete`），不触发写审批。
+- **回复来源投影**：GitHub、Google、飞书、企业微信、QQ 邮箱与自定义 MCP 工具调用结果统一经 `turn-sources` 投影为有界来源记录与缺失连接器提示。[节点配置](../../deploy/bot-runtime/README.md#节点侧应用连接器与自定义远程-mcp)

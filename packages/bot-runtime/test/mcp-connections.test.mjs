@@ -256,3 +256,67 @@ test("custom remote MCP OAuth 2.1 performs RFC 9728 + RFC 8414 discovery, DCR re
   assert.equal(listed.servers[0].state, "ready");
   assert.equal(listed.servers[0].enabledForBot, true);
 });
+
+test("MCP OAuth DCR selects client_secret_post when authorization server does not support token_endpoint_auth_method none", async t => {
+  const ledger = new BotLedger(":memory:");
+  t.after(() => ledger.close());
+
+  let dcrMethod = null;
+  let tokenSecret = null;
+  const mockFetch = async (url, init) => {
+    if (url === "https://mcp.supa.example/mcp") {
+      return new Response("Unauthorized", {
+        status: 401,
+        headers: { "www-authenticate": 'Bearer resource_metadata="https://mcp.supa.example/.well-known/oauth-protected-resource/mcp"' },
+      });
+    }
+    if (url === "https://mcp.supa.example/.well-known/oauth-protected-resource/mcp") {
+      return Response.json({
+        resource: "https://mcp.supa.example/mcp",
+        authorization_servers: ["https://api.supa.example"],
+        scopes_supported: ["projects:read"],
+      });
+    }
+    if (url === "https://api.supa.example/.well-known/oauth-authorization-server") {
+      return Response.json({
+        authorization_endpoint: "https://api.supa.example/oauth/authorize",
+        token_endpoint: "https://api.supa.example/oauth/token",
+        registration_endpoint: "https://api.supa.example/oauth/register",
+        token_endpoint_auth_methods_supported: ["client_secret_basic", "client_secret_post"],
+      });
+    }
+    if (url === "https://api.supa.example/oauth/register") {
+      dcrMethod = JSON.parse(init.body).token_endpoint_auth_method;
+      return Response.json({ client_id: "supa-cid", client_secret: "supa-csec" }, { status: 201 });
+    }
+    if (url === "https://api.supa.example/oauth/token") {
+      const form = Object.fromEntries(init.body);
+      tokenSecret = form.client_secret;
+      return Response.json({ access_token: "supa-access", expires_in: 3600 });
+    }
+    return new Response("Not Found", { status: 404 });
+  };
+
+  const service = new BotMcpConnections({
+    encryptionKey: Buffer.alloc(32, 11),
+    publicOrigin: "https://bot.cetus.example",
+    resolve: async () => [{ address: "93.184.216.34", family: 4 }],
+    fetch: mockFetch,
+  }, ledger.mcp, "platform", "https://cetus.example", () => {}, () => 1_000_000);
+  t.after(() => service.close());
+
+  const created = await service.request(account, {
+    action: "create", name: "Supabase", url: "https://mcp.supa.example/mcp", authMode: "oauth",
+  });
+  const started = await service.request(account, {
+    action: "oauth_start", serverId: created.server.serverId, revision: created.server.revision,
+  });
+  assert.equal(dcrMethod, "client_secret_post");
+  const authUrl = new URL(started.authorizationUrl);
+  const ok = await service.oauthCallback(new URLSearchParams({
+    state: authUrl.searchParams.get("state"),
+    code: "supa-code",
+  }));
+  assert.equal(ok, true);
+  assert.equal(tokenSecret, "supa-csec");
+});

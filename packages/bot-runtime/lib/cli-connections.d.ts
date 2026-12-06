@@ -5,8 +5,8 @@ import { type CliChild, type CliSpawnSpec } from "./cli-process.ts";
 import { BotCliStore } from "./cli-store.ts";
 export interface BotCliFeishuOptions {
     readonly bin: string;
-    readonly appId: string;
-    readonly appSecret: string;
+    readonly appId?: string;
+    readonly appSecret?: string;
     readonly scopes?: string;
 }
 export interface BotCliOptions {
@@ -49,6 +49,7 @@ export declare class BotCliConnections {
     private startGitHub;
     private loginWithToken;
     private startFeishu;
+    private startFeishuInit;
     private startWecom;
     private settle;
     private toggle;
@@ -56,10 +57,11 @@ export declare class BotCliConnections {
     private persistAfterAttempt;
     private persistConnected;
     private githubLabel;
-    private feishuLabel;
+    private feishuAuthStatus;
     private track;
     private finish;
     private authDir;
+    private qrDir;
     private background;
     private run;
     private qr;

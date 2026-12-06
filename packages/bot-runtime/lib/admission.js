@@ -1,5 +1,5 @@
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, sign as cryptoSign, verify as cryptoVerify, } from "node:crypto";
-import { BOT_CAP_BROWSER, BOT_CAP_CHAT_FEATURES, BOT_CAP_PERSONAL_SETTINGS, BOT_CAP_GOOGLE_CONNECTION, BOT_CAP_CLI_CONNECTORS, BOT_CAP_MCP_CONNECTIONS, BOT_CAP_REASONING, BOT_CAP_RECENT_HISTORY, BOT_CAP_SCHEDULES, BOT_CAP_SEARCH, BOT_CAP_TURN_SOURCES, BOT_CAP_TURN_STATUS, BOT_CHAT_ATTACHMENT_MIME_TYPES, BOT_DEFAULT_LIMITS, BOT_PROTOCOL_PATH, BOT_PROTOCOL_VERSION, BotError, PLATFORM_CHALLENGE_LIFETIME_MS, b64urlDecode, b64urlEncode, botAuthEpochsEqual, botMainThreadId, botSigningBytes, checkPlatformTime, computeBotBindingId, computeBotOfferDigest, isBotChatImageMimeType, parseBotHandshakeFrame, verifyBotAppProof, verifyBotNodeProof, verifyBotSigned, } from "@dsh-mobile/protocol";
+import { BOT_CAP_BROWSER, BOT_CAP_CHAT_FEATURES, BOT_CAP_PERSONAL_SETTINGS, BOT_CAP_GOOGLE_CONNECTION, BOT_CAP_CLI_CONNECTORS, BOT_CAP_MCP_CONNECTIONS, BOT_CAP_MAIL_CONNECTION, BOT_CAP_REASONING, BOT_CAP_RECENT_HISTORY, BOT_CAP_SCHEDULES, BOT_CAP_SEARCH, BOT_CAP_TURN_SOURCES, BOT_CAP_TURN_STATUS, BOT_CHAT_ATTACHMENT_MIME_TYPES, BOT_DEFAULT_LIMITS, BOT_PROTOCOL_PATH, BOT_PROTOCOL_VERSION, BotError, PLATFORM_CHALLENGE_LIFETIME_MS, b64urlDecode, b64urlEncode, botAuthEpochsEqual, botMainThreadId, botSigningBytes, checkPlatformTime, computeBotBindingId, computeBotOfferDigest, isBotChatImageMimeType, parseBotHandshakeFrame, verifyBotAppProof, verifyBotNodeProof, verifyBotSigned, } from "@dsh-mobile/protocol";
 import { getEffectiveBotDefinition, resolveEffectiveQuotas, } from "./config.js";
 import { BotModelCatalogManager } from "./model-catalog.js";
 // ---------------------------------------------------------------------------
@@ -578,8 +578,8 @@ export class BotAdmissionController {
     getActiveTurnSnapshot(botId, accountId) {
         return this.#getActiveTurnSnapshot ? this.#getActiveTurnSnapshot(botId, accountId) : null;
     }
-    createHandshakeSession(googleConnectionEnabled = false, cliConnectors, mcpConnections) {
-        return new BotNodeHandshakeSession(this, googleConnectionEnabled, cliConnectors, mcpConnections);
+    createHandshakeSession(googleConnectionEnabled = false, cliConnectors, mcpConnections, mailConnection) {
+        return new BotNodeHandshakeSession(this, googleConnectionEnabled, cliConnectors, mcpConnections, mailConnection);
     }
 }
 // ---------------------------------------------------------------------------
@@ -589,16 +589,18 @@ export class BotNodeHandshakeSession {
     googleConnectionEnabled;
     cliConnectors;
     mcpConnections;
+    mailConnection;
     #controller;
     #stage = "offer";
     #expectedAppChallenge = null;
     #verifiedLease = null;
     #offerBinding = null;
     #offeredCaps = [];
-    constructor(controller, googleConnectionEnabled = false, cliConnectors, mcpConnections) {
+    constructor(controller, googleConnectionEnabled = false, cliConnectors, mcpConnections, mailConnection) {
         this.googleConnectionEnabled = googleConnectionEnabled;
         this.cliConnectors = cliConnectors;
         this.mcpConnections = mcpConnections;
+        this.mailConnection = mailConnection;
         this.#controller = controller;
     }
     handleOffer(rawFrame) {
@@ -838,6 +840,8 @@ export class BotNodeHandshakeSession {
                 return this.cliConnectors !== undefined && scope.permissions.connectors;
             if (cap === BOT_CAP_MCP_CONNECTIONS)
                 return this.mcpConnections !== undefined && scope.permissions.connectors;
+            if (cap === BOT_CAP_MAIL_CONNECTION)
+                return this.mailConnection !== undefined && scope.permissions.connectors;
             return true;
         });
         const context = {
@@ -855,6 +859,7 @@ export class BotNodeHandshakeSession {
             ...(negotiatedCaps.includes(BOT_CAP_GOOGLE_CONNECTION) ? { googleConnection: true } : {}),
             ...(negotiatedCaps.includes(BOT_CAP_CLI_CONNECTORS) && this.cliConnectors ? { cliConnectors: this.cliConnectors } : {}),
             ...(negotiatedCaps.includes(BOT_CAP_MCP_CONNECTIONS) && this.mcpConnections ? { mcpConnections: this.mcpConnections } : {}),
+            ...(negotiatedCaps.includes(BOT_CAP_MAIL_CONNECTION) && this.mailConnection ? { mailConnection: this.mailConnection } : {}),
             ...(negotiatedCaps.includes(BOT_CAP_TURN_STATUS) ? { turnStatus: true } : {}),
             ...(negotiatedCaps.includes(BOT_CAP_RECENT_HISTORY) ? { recentHistory: true } : {}),
             ...(negotiatedCaps.includes(BOT_CAP_TURN_SOURCES) ? { turnSources: true } : {}),

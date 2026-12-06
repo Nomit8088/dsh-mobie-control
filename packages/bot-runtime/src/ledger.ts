@@ -29,6 +29,7 @@ import {
 import { BotGoogleStore } from "./google-store.ts";
 import { BotCliStore } from "./cli-store.ts";
 import { BotMcpStore } from "./mcp-store.ts";
+import { BotMailStore } from "./mail-store.ts";
 
 export const TURN_NOT_DISPATCHED_ERROR_CODE = "turn/not-dispatched";
 
@@ -360,6 +361,7 @@ export class BotLedger {
   readonly google: BotGoogleStore;
   readonly cli: BotCliStore;
   readonly mcp: BotMcpStore;
+  readonly mail: BotMailStore;
   #closed = false;
   #onUsageChanged?: () => void;
 
@@ -379,6 +381,7 @@ export class BotLedger {
     this.google = new BotGoogleStore(this.#db);
     this.cli = new BotCliStore(this.#db);
     this.mcp = new BotMcpStore(this.#db);
+    this.mail = new BotMailStore(this.#db);
     this.#db.exec(`
       CREATE TABLE IF NOT EXISTS node_trust_state (
         id INTEGER PRIMARY KEY CHECK (id = 1),

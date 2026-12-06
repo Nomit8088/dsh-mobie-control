@@ -1,5 +1,7 @@
 import { randomBytes } from "node:crypto";
+import { existsSync } from "node:fs";
 import { readFile, rm } from "node:fs/promises";
+import { join } from "node:path";
 import {
   BOT_CLI_CONNECTORS,
   BotError,
@@ -22,8 +24,8 @@ import { BotCliStore, type CliConnectionRow } from "./cli-store.ts";
 
 export interface BotCliFeishuOptions {
   readonly bin: string;
-  readonly appId: string;
-  readonly appSecret: string;
+  readonly appId?: string;
+  readonly appSecret?: string;
   readonly scopes?: string;
 }
 
@@ -47,6 +49,7 @@ interface PendingAttempt {
   readonly owner: string;
   readonly accountKey: string;
   readonly connector: BotCliConnector;
+  readonly phase?: "init" | "login";
   readonly expiresAt: number;
   state: BotCliAttemptState;
   settled: boolean;
@@ -388,24 +391,81 @@ export class BotCliConnections {
   private async startFeishu(session: BotAuthenticatedSession, dir: string): Promise<BotCliConnectionResponse> {
     const feishu = this.options.feishu;
     if (!feishu) throw new BotError("capability/unavailable");
+    const hasConfiguredApp = Boolean((feishu.appId && feishu.appSecret) || existsSync(join(dir, "config.json")));
+    if (!hasConfiguredApp) {
+      return this.startFeishuInit(session, dir);
+    }
     const loginArgs = feishu.scopes?.trim()
       ? ["auth", "login", "--scope", feishu.scopes.trim(), "--no-wait", "--json"]
       : ["auth", "login", "--no-wait", "--json"];
     const begun = await this.run("feishu", dir, loginArgs, AbortSignal.timeout(20_000), 20_000);
     const pending = begun.code === 0 ? parseFeishuBegin(begun.stdout) : null;
     if (!pending) throw new BotError("auth/invalid", "Feishu login did not start");
-    const qr = await this.qr("feishu", dir, ["auth", "qrcode", pending.url, "--output", `${dir}/login.png`], `${dir}/login.png`);
+    const qrDir = await this.qrDir(session, "feishu");
+    const qrPath = join(qrDir, "login.png");
+    const qr = await this.qr("feishu", dir, qrDir, ["auth", "qrcode", pending.url, "--output", qrPath], qrPath);
     const expiresAt = this.now() + pending.expiresIn * 1000;
     const child = this.background("feishu", dir, ["auth", "login", "--device-code", pending.deviceCode, "--json"]);
-    const attempt = this.track(session, "feishu", expiresAt, child);
+    const attempt = this.track(session, "feishu", expiresAt, child, "login");
     const challenge: BotCliChallenge = qr ? { kind: "url", url: pending.url, qrPngBase64: qr } : { kind: "url", url: pending.url };
     return { action: "start", connector: "feishu", attemptId: attempt.id, expiresAt, challenge };
   }
 
+  private async startFeishuInit(session: BotAuthenticatedSession, dir: string): Promise<BotCliConnectionResponse> {
+    let buffer = "";
+    let resolveUrl!: (url: string | null) => void;
+    let resolved = false;
+    const urlPromise = new Promise<string | null>(resolve => {
+      resolveUrl = value => {
+        if (!resolved) {
+          resolved = true;
+          resolve(value);
+        }
+      };
+    });
+
+    const child = this.#spawn({
+      bin: this.bin("feishu"),
+      args: ["config", "init", "--new", "--lang", "zh"],
+      cwd: dir,
+      env: this.env("feishu", dir),
+      onOutput: chunk => {
+        if (resolved) return;
+        buffer += chunk;
+        const parsed = parseFeishuInitUrl(buffer);
+        if (parsed) resolveUrl(parsed);
+      },
+    });
+
+    void child.done.then(() => resolveUrl(null));
+    const timer = setTimeout(() => resolveUrl(null), 20_000);
+    const url = await urlPromise;
+    clearTimeout(timer);
+
+    if (!url) {
+      child.kill();
+      throw new BotError("auth/invalid", "Feishu CLI did not return an app setup URL");
+    }
+
+    const qrDir = await this.qrDir(session, "feishu");
+    const qrPath = join(qrDir, "login.png");
+    const qr = await this.qr("feishu", dir, qrDir, ["auth", "qrcode", url, "--output", qrPath], qrPath);
+    const expiresAt = this.now() + 10 * 60_000;
+    const attempt = this.track(session, "feishu", expiresAt, child, "init");
+    const challenge: BotCliChallenge = qr ? { kind: "url", url, qrPngBase64: qr } : { kind: "url", url };
+    return { action: "start", connector: "feishu", attemptId: attempt.id, expiresAt, challenge };
+  }
+
   private async startWecom(session: BotAuthenticatedSession, dir: string): Promise<BotCliConnectionResponse> {
-    const png = `${dir}/login.png`;
-    const child = this.background("wecom", dir, ["auth", "init", "--noninteractive", "--no-browser", "--output-qrcode", png]);
-    const qr = await this.readQr(png, 8_000);
+    const qrDir = await this.qrDir(session, "wecom");
+    const png = join(qrDir, "login.png");
+    const child = this.#spawn({
+      bin: this.bin("wecom"),
+      args: ["auth", "init", "--noninteractive", "--no-browser", "--output-qrcode", png],
+      cwd: qrDir,
+      env: this.env("wecom", dir),
+    });
+    const qr = await this.readQr(png, 12_000);
     if (!qr) {
       child.kill();
       throw new BotError("auth/invalid", "WeCom login did not produce a QR code");
@@ -458,10 +518,27 @@ export class BotCliConnections {
 
   private async persistAfterAttempt(session: BotAuthenticatedSession, attempt: PendingAttempt): Promise<void> {
     const dir = await this.authDir(session, attempt.connector);
+    if (attempt.connector === "feishu" && attempt.phase === "init") {
+      const status = await this.feishuAuthStatus(dir);
+      if (status.loggedIn) {
+        this.persistConnected(session, "feishu", status.label);
+      } else {
+        const key = this.accountKey(session, "feishu");
+        const row = this.store.get(key);
+        this.store.write(key, row, {
+          revision: row.revision + 1,
+          label: "应用已初始化，请继续授权",
+          accountEpoch: 0,
+          connected: true,
+          disabledBots: [],
+        });
+      }
+      return;
+    }
     const label = attempt.connector === "github"
       ? (await this.githubLabel(dir)) ?? "GitHub"
       : attempt.connector === "feishu"
-        ? await this.feishuLabel(dir)
+        ? (await this.feishuAuthStatus(dir)).label
         : "企业微信";
     this.persistConnected(session, attempt.connector, label);
   }
@@ -491,23 +568,35 @@ export class BotCliConnections {
     return status.code === 0 ? "GitHub" : null;
   }
 
-  private async feishuLabel(dir: string): Promise<string> {
+  private async feishuAuthStatus(dir: string): Promise<{ loggedIn: boolean; label: string }> {
     const status = await this.run("feishu", dir, ["auth", "status", "--json"], AbortSignal.timeout(10_000), 10_000);
-    if (status.code !== 0) return "飞书";
+    if (status.code !== 0) return { loggedIn: false, label: "飞书" };
     try {
-      const parsed = JSON.parse(status.stdout) as { identities?: { user?: { userName?: unknown } } };
-      const name = parsed.identities?.user?.userName;
-      if (typeof name === "string" && name.trim() === name && name.length > 0 && name.length <= 80 && !/[\p{Cc}]/u.test(name)) return name;
+      const parsed = JSON.parse(status.stdout) as {
+        identities?: { user?: { userName?: unknown; status?: unknown; loggedIn?: unknown } };
+      };
+      const user = parsed.identities?.user;
+      const name = user?.userName;
+      const validName = typeof name === "string" && name.trim() === name && name.length > 0 && name.length <= 80 && !/[\p{Cc}]/u.test(name);
+      const loggedIn = validName || user?.loggedIn === true || user?.status === "active" || user?.status === "ready";
+      return { loggedIn, label: validName ? name : "飞书" };
     } catch { /* keep generic label */ }
-    return "飞书";
+    return { loggedIn: false, label: "飞书" };
   }
 
-  private track(session: BotAuthenticatedSession, connector: BotCliConnector, expiresAt: number, child: CliChild): PendingAttempt {
+  private track(
+    session: BotAuthenticatedSession,
+    connector: BotCliConnector,
+    expiresAt: number,
+    child: CliChild,
+    phase?: "init" | "login",
+  ): PendingAttempt {
     const attempt: PendingAttempt = {
       id: randomBytes(16).toString("base64url"),
       owner: this.owner(session),
       accountKey: this.accountKey(session, connector),
       connector,
+      ...(phase ? { phase } : {}),
       expiresAt,
       state: "pending",
       settled: false,
@@ -530,6 +619,10 @@ export class BotCliConnections {
     return this.sandbox.ensureAccountConfinedSubdir(session.accountId, `cli-auth/${connector}`);
   }
 
+  private async qrDir(session: BotAuthenticatedSession, connector: BotCliConnector): Promise<string> {
+    return this.sandbox.ensureAccountConfinedSubdir(session.accountId, `cli-qr/${connector}`);
+  }
+
   private background(connector: BotCliConnector, dir: string, args: readonly string[]): CliChild {
     return this.#spawn({ bin: this.bin(connector), args, cwd: dir, env: this.env(connector, dir) });
   }
@@ -541,6 +634,7 @@ export class BotCliConnections {
     signal: AbortSignal,
     timeoutMs: number,
     stdinText?: string,
+    cwd: string = dir,
   ): Promise<CliChildResult> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -550,7 +644,7 @@ export class BotCliConnections {
       return await this.#spawn({
         bin: this.bin(connector),
         args,
-        cwd: dir,
+        cwd,
         env: this.env(connector, dir),
         stdinText,
         signal: controller.signal,
@@ -561,8 +655,14 @@ export class BotCliConnections {
     }
   }
 
-  private async qr(connector: BotCliConnector, dir: string, args: readonly string[], png: string): Promise<string | undefined> {
-    const result = await this.run(connector, dir, args, AbortSignal.timeout(10_000), 10_000).catch(() => null);
+  private async qr(
+    connector: BotCliConnector,
+    dir: string,
+    cwd: string,
+    args: readonly string[],
+    png: string,
+  ): Promise<string | undefined> {
+    const result = await this.run(connector, dir, args, AbortSignal.timeout(10_000), 10_000, undefined, cwd).catch(() => null);
     if (!result || result.code !== 0) return undefined;
     return this.readQr(png, 1_000);
   }
@@ -617,8 +717,10 @@ export class BotCliConnections {
     return {
       ...base,
       LARKSUITE_CLI_CONFIG_DIR: dir,
-      LARKSUITE_CLI_APP_ID: feishu.appId,
-      LARKSUITE_CLI_APP_SECRET: feishu.appSecret,
+      ...(feishu.appId && feishu.appSecret ? {
+        LARKSUITE_CLI_APP_ID: feishu.appId,
+        LARKSUITE_CLI_APP_SECRET: feishu.appSecret,
+      } : {}),
       LARKSUITE_CLI_NO_UPDATE_NOTIFIER: "1",
       LARKSUITE_CLI_NO_SKILLS_NOTIFIER: "1",
     };
@@ -660,6 +762,13 @@ function parseGitHubDeviceOutput(output: string): { userCode: string; verificati
   if (!codeMatch?.[1] || !urlMatch?.[1]) return null;
   if (!isGitHubDeviceUserCode(codeMatch[1]) || !isGitHubDeviceVerificationUrl(urlMatch[1])) return null;
   return { userCode: codeMatch[1], verificationUrl: urlMatch[1] };
+}
+
+function parseFeishuInitUrl(output: string): string | null {
+  const match = /https:\/\/(?:open|accounts|passport)\.(?:feishu\.cn|larksuite\.com)\/[^\s"'<>]+/u.exec(output);
+  if (!match?.[0]) return null;
+  const candidate = match[0].replace(/[.,;:!?)]+$/u, "");
+  return isFeishuVerificationUrl(candidate) ? candidate : null;
 }
 
 function parseFeishuBegin(stdout: string): { url: string; deviceCode: string; expiresIn: number } | null {

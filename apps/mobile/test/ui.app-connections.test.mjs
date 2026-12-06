@@ -6,6 +6,7 @@ import ts from "typescript";
 import {
   BOT_CAP_CLI_CONNECTORS,
   BOT_CAP_GOOGLE_CONNECTION,
+  BOT_CAP_MAIL_CONNECTION,
   BOT_CAP_MCP_CONNECTIONS,
 } from "@dsh-mobile/protocol";
 
@@ -14,9 +15,13 @@ const root = new URL("screens/AppConnectionsScreen.tsx", source).href;
 const modules = new Set([
   root,
   new URL("screens/bot-connector-types.ts", source).href,
+  new URL("screens/connector-ui.tsx", source).href,
+  new URL("screens/mcp-presets.ts", source).href,
   new URL("screens/BotCliConnectionScreen.tsx", source).href,
   new URL("screens/BotGoogleConnectionScreen.tsx", source).href,
+  new URL("screens/BotMailConnectionScreen.tsx", source).href,
   new URL("screens/BotMcpConnectionScreen.tsx", source).href,
+  new URL("screens/BotMcpPresetScreen.tsx", source).href,
   new URL("ui/codex/usePlatformAction.ts", source).href,
 ]);
 
@@ -24,7 +29,8 @@ const mocks = {
   react: ["useState", "useEffect", "useRef", "useCallback", "useMemo", "useSyncExternalStore"].map(name =>
     `export const ${name} = (...args) => globalThis.connectionTest.${name}(...args);`).join("\n"),
   "react/jsx-runtime": `export const Fragment = Symbol(); export const jsx = (type, props, key) => ({ type, props, key }); export const jsxs = jsx;`,
-  "react-native": `export const Modal = 'Modal', Text = 'Text', TextInput = 'TextInput', View = 'View', ScrollView = 'ScrollView', Image = 'Image';
+  "react-native": `export const Modal = 'Modal', Text = 'Text', TextInput = 'TextInput', View = 'View', ScrollView = 'ScrollView', Image = 'Image', Pressable = 'Pressable', RefreshControl = 'RefreshControl';
+    export const StyleSheet = { hairlineWidth: 1 };
     export const Linking = { openURL: url => globalThis.connectionTest.openUrl(url) };
     export const Alert = { alert: (...args) => globalThis.connectionTest.alert(...args) };
     export const AppState = { get currentState() { return globalThis.connectionTest.appState; },
@@ -32,15 +38,21 @@ const mocks = {
     export const Keyboard = { dismiss: () => {} };`,
   "AppStoreProvider.tsx": "export const useAppStore = selector => selector(globalThis.connectionTest.store);",
   "KeyboardViewport.tsx": "export const KeyboardViewport = 'KeyboardViewport';",
+  "useScreenInsets.ts": "export const useScreenInsets = () => ({ top: 0, bottom: 0, left: 0, right: 0 }); export const screenEdges = () => ({});",
+  "ToastHost.tsx": "export const ToastHost = 'ToastHost';",
+  "ConnectorIcon.tsx": "export const ConnectorIcon = 'ConnectorIcon';",
   "SearchField.tsx": "export const SearchField = 'SearchField';",
   "Sheet.tsx": "export const SheetRow = 'SheetRow';",
-  "icons.tsx": ["ChatBubbleIcon", "ClockIcon", "CodeBracketsIcon", "ConnectorsIcon", "FileIcon", "GlobeIcon", "MailIcon", "SearchIcon"]
-    .map(name => `export const ${name} = '${name}';`).join("\n"),
-  "ManagementPage.tsx": ["ManagementGroup", "ManagementHero", "ManagementPage", "ManagementRow", "ManagementTile"]
+  "icons.tsx": ["ChatBubbleIcon", "ChevronLeftIcon", "ClockIcon", "CloseIcon", "CodeBracketsIcon", "ConnectorsIcon", "FileIcon", "GlobeIcon", "MailIcon", "SearchIcon"]
     .map(name => `export const ${name} = '${name}';`).join("\n"),
   "Primitives.tsx": `export const ActionButton = 'ActionButton', Card = 'Card', Hint = 'Hint', Pill = 'Pill'; export const text = () => ({});`,
-  "tokens.ts": `export const metrics = { space:{ xs:4, sm:8, md:12 }, radius:{ card:12 } }; export const useCodexColors = () => ({}); export const useCodexFonts = () => ({ body:15, small:13, tiny:11, header:17 });`,
-  "Controls.tsx": "export const CodexSwitch = 'CodexSwitch';",
+  "tokens.ts": `export const metrics = { space:{ xs:4, sm:8, md:12, lg:16, xl:20, xxl:24 }, radius:{ card:12, capsule:28 } };
+    export const useCodexColors = () => ({
+      bg: '#FFFFFF', bgElevated: '#F7F7F8', bgRow: '#F4F4F5', bgPill: '#EDEDEE', border: '#E4E4E7', hairline: '#F0F0F1',
+      text: '#0D0D0D', textSecondary: '#52525B', textTertiary: '#6B6B74', accent: '#0D0D0D', accentInk: '#FFFFFF',
+      online: '#15803D', onlineSoft: '#DCFCE7', warn: '#92400E', danger: '#B91C1C', dangerSoft: '#FEE2E2',
+    });
+    export const useCodexFonts = () => ({ body:15, title:16, small:13, tiny:12, header:18, large:20 });`,
 };
 
 const hooks = registerHooks({
@@ -68,7 +80,7 @@ hooks.deregister();
 
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const research = { nodeId: "node1", botId: "research", displayName: "研究 Bot" };
-const support = { nodeId: "node2", botId: "support", displayName: "支持 Bot" };
+const support = { nodeId: "node1", botId: "support", displayName: "支持 Bot" };
 const googleUrl = "https://accounts.google.com/o/oauth2/v2/auth?state=demo";
 const mcpOauthUrl = "https://auth.notes.example/authorize?state=demo";
 const sampleQr = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(32, 1)]).toString("base64");
@@ -77,9 +89,10 @@ const fullContext = (overrides = {}) => ({
   leaseId: "lease1",
   registrationId: "registration",
   authEpoch: { account: 1, node: 1, registration: 1, botGrant: 1 },
-  negotiatedCaps: [BOT_CAP_CLI_CONNECTORS, BOT_CAP_GOOGLE_CONNECTION, BOT_CAP_MCP_CONNECTIONS],
+  negotiatedCaps: [BOT_CAP_CLI_CONNECTORS, BOT_CAP_GOOGLE_CONNECTION, BOT_CAP_MAIL_CONNECTION, BOT_CAP_MCP_CONNECTIONS],
   cliConnectors: { github: true, feishu: true, wecom: true },
   googleConnection: true,
+  mailConnection: { providers: ["qq"] },
   mcpConnections: { enabled: true, oauthEnabled: true, maxServers: 16 },
   ...overrides,
 });
@@ -100,11 +113,12 @@ function fixture() {
   let active = null;
   let directoryBots = [];
   const listeners = new Set(), fibers = new Map(), effects = [];
-  const cliRequests = [], googleRequests = [], mcpRequests = [], openedBots = [], urls = [], copied = [];
+  const cliRequests = [], googleRequests = [], mailRequests = [], mcpRequests = [], openedBots = [], urls = [], copied = [];
   const noSubscription = () => () => {};
   let open = () => Promise.resolve();
   let handleCli = ({ action }) => Promise.resolve(action === "list" ? { action, connections: [] } : { action: "view", connection: null });
   let handleGoogle = () => Promise.resolve({ action: "view", connection: null });
+  let handleMail = ({ action }) => Promise.resolve(action === "list" ? { action, connections: [] } : { action: "view", connection: null });
   let handleMcp = () => Promise.resolve({ action: "list", servers: [] });
 
   const client = {
@@ -132,6 +146,12 @@ function fixture() {
     googleConnection: async (context, input, signal) => {
       googleRequests.push({ context, input, signal });
       return handleGoogle(input);
+    },
+    isCurrentMailConnection: context => context === active?.context && active.connectionState === "connected"
+      && context.mailConnection !== undefined && context.negotiatedCaps.includes(BOT_CAP_MAIL_CONNECTION),
+    mailConnection: async (context, input, signal) => {
+      mailRequests.push({ context, input, signal });
+      return handleMail(input);
     },
     isCurrentMcpConnection: context => context === active?.context && active.connectionState === "connected"
       && context.mcpConnections?.enabled === true && context.negotiatedCaps.includes(BOT_CAP_MCP_CONNECTIONS),
@@ -215,7 +235,8 @@ function fixture() {
     return {
       type,
       props: values,
-      children: ["trailing", "footer", "value", "children"].map(field => render(values[field], `${path}.${field}`, seen)),
+      children: ["trailing", "headerExtension", "footer", "value", "leading", "children"]
+        .map(field => render(values[field], `${path}.${field}`, seen)),
     };
   }
 
@@ -240,10 +261,12 @@ function fixture() {
   }
   function text(node = tree) {
     if (Array.isArray(node)) return node.map(item => text(item ?? null)).join(" ");
-    return typeof node === "string" ? node : node?.children ? text(node.children) : "";
+    return typeof node === "string" || typeof node === "number" ? String(node) : node?.children ? text(node.children) : "";
   }
   function lookup(label) {
-    return nodes().find(node => node.props.label === label || node.props.accessibilityLabel === label || node.props.title === label)?.props;
+    return nodes().find(node =>
+      node.props?.label === label || node.props?.accessibilityLabel === label || node.props?.title === label,
+    )?.props;
   }
   function get(label) {
     const result = lookup(label);
@@ -253,11 +276,16 @@ function fixture() {
   async function press(label) { const node = get(label); assert.ok(!node.disabled, `"${label}" is disabled`); node.onPress(); await flush(); }
   async function typeText(label, value) { const node = get(label); node.onChangeText(value); await flush(); }
   async function confirm() { alert.choices.at(-1).onPress(); alert = null; await flush(); }
-  async function back() { nodes().find(node => node.type === "ManagementPage").props.onBack(); await flush(); }
+  async function back() {
+    const backBtn = lookup("返回") ?? lookup("关闭");
+    assert.ok(backBtn, `Missing back/close button in:\n${text()}`);
+    backBtn.onPress();
+    await flush();
+  }
   function appState(value) { runtime.appState = value; for (const callback of listeners) callback(value); }
 
   return {
-    cliRequests, googleRequests, mcpRequests, openedBots, urls, copied,
+    cliRequests, googleRequests, mailRequests, mcpRequests, openedBots, urls, copied,
     get, lookup, text, press, typeText, confirm, back, appState, flush,
     getAlert: () => alert,
     openSettings: target => { settingsTarget = target; settingsOpen = true; },
@@ -265,6 +293,7 @@ function fixture() {
     setActiveBot: (target, context = fullContext()) => { active = target ? { ...target, context, connectionState: "connected" } : null; },
     setCliHandler: fn => { handleCli = fn; },
     setGoogleHandler: fn => { handleGoogle = fn; },
+    setMailHandler: fn => { handleMail = fn; },
     setMcpHandler: fn => { handleMcp = fn; },
     setOpen: fn => { open = fn; },
     setRegistration: value => { registration = value; },
@@ -273,20 +302,16 @@ function fixture() {
   };
 }
 
-test("unified connector hub connects to a ready Bot node with zero Gateway connector dependency", async () => {
+test("account-level connector hub hides Bot topology, lists Gmail/Drive/Calendar flat, and supports category filtering", async () => {
   const f = fixture();
   try {
-    // No remote Bots yet -> clear prompt
     await f.flush();
     assert.match(f.text(), /还没有可用的远程 Bot/);
-    assert.doesNotMatch(f.text(), /此平台尚未启用 GitHub/);
 
-    // Ready Bots appear -> automatically connects to the first ready Bot
     f.setDirectoryBots([research, support]);
     await f.flush();
     assert.deepEqual(f.openedBots, [{ nodeId: research.nodeId, botId: research.botId }]);
 
-    // Once connected, hub displays live statuses for GitHub, Google, Feishu, WeCom, and Custom MCP
     f.setActiveBot(research);
     f.setCliHandler(({ action }) => {
       if (action === "list") {
@@ -299,7 +324,13 @@ test("unified connector hub connects to a ready Bot node with zero Gateway conne
     });
     f.setGoogleHandler(() => ({
       action: "view",
-      connection: { email: "alice@example.com", revision: 1, state: "connected", services: ["gmail"], grantedServices: ["gmail"] },
+      connection: {
+        email: "alice@example.com",
+        revision: 1,
+        state: "connected",
+        services: ["gmail", "calendar", "drive"],
+        grantedServices: ["gmail", "calendar", "drive"],
+      },
     }));
     f.setMcpHandler(() => ({
       action: "list",
@@ -317,16 +348,36 @@ test("unified connector hub connects to a ready Bot node with zero Gateway conne
     }));
     await f.flush();
 
-    assert.equal(f.get("GitHub").value, "已连接");
-    assert.equal(f.get("Google").value, "已连接");
-    assert.equal(f.get("飞书").value, "未连接");
-    assert.equal(f.get("企业微信").value, "未连接");
-    assert.equal(f.get("管理自定义 MCP").value, "1 个服务");
-    assert.equal(f.get("Notes").value, "已启用");
+    // Pure account-level: zero Bot names or node/Bot selectors rendered
+    const renderedText = f.text();
+    assert.doesNotMatch(renderedText, /研究 Bot|支持 Bot|当前 Bot|连接节点/);
+    assert.match(renderedText, /已连接 5 个/);
+
+    // Flat Google apps + CLI apps + Custom MCP
+    assert.equal(f.get("Gmail").accessibilityValue.text, "已连接");
+    assert.equal(f.get("Google Drive").accessibilityValue.text, "已连接");
+    assert.equal(f.get("Google Calendar").accessibilityValue.text, "已连接");
+    assert.equal(f.get("GitHub").accessibilityValue.text, "已连接");
+    assert.equal(f.get("飞书").accessibilityValue.text, "连接");
+    assert.equal(f.get("企业微信").accessibilityValue.text, "连接");
+    assert.equal(f.get("Notes").accessibilityValue.text, "已连接");
+
+    // Category filter: 开发 -> shows GitHub, hides Gmail/飞书
+    await f.press("开发");
+    assert.ok(f.lookup("GitHub"));
+    assert.equal(f.lookup("Gmail"), undefined);
+    assert.equal(f.lookup("飞书"), undefined);
+
+    // Category filter: 已连接 -> shows connected items, hides disconnected 飞书
+    await f.press("已连接");
+    assert.ok(f.lookup("Gmail"));
+    assert.ok(f.lookup("GitHub"));
+    assert.ok(f.lookup("Notes"));
+    assert.equal(f.lookup("飞书"), undefined);
   } finally { f.dispose(); }
 });
 
-test("GitHub gh CLI screen supports device-code login, clipboard copy, PAT login, per-Bot toggle, and disconnect", async () => {
+test("GitHub screen supports device-code login, PAT login, and account-level disconnect without per-Bot switches", async () => {
   const f = fixture();
   try {
     f.openSettings(support);
@@ -335,6 +386,7 @@ test("GitHub gh CLI screen supports device-code login, clipboard copy, PAT login
     let attemptState = "pending";
     f.setCliHandler(input => {
       switch (input.action) {
+        case "list": return { action: "list", connections: connection ? [connection] : [] };
         case "view": return { action: "view", connection };
         case "start":
           return {
@@ -349,10 +401,6 @@ test("GitHub gh CLI screen supports device-code login, clipboard copy, PAT login
           assert.equal(input.token, "ghp_1234567890abcdef");
           connection = { connector: "github", label: "octocat", revision: 1, state: "connected", enabledForBot: true };
           return { action: "token", connection };
-        case "toggle":
-          assert.equal(input.revision, connection.revision);
-          connection = { ...connection, revision: connection.revision + 1, enabledForBot: input.enabled };
-          return { action: "toggle", connection };
         case "disconnect":
           assert.equal(input.revision, connection.revision);
           connection = null;
@@ -361,59 +409,59 @@ test("GitHub gh CLI screen supports device-code login, clipboard copy, PAT login
       }
     });
     await f.flush();
-    await f.press("GitHub");
 
-    // Start device-code flow
+    // Bot settings row collapses to a single account-level entry
+    await f.press("连接应用");
+    await f.press("GitHub");
+    assert.doesNotMatch(f.text(), /当前 Bot|在此 Bot 中启用/);
+
     await f.press("连接 GitHub");
     assert.match(f.text(), /ABCD-1234/);
     await f.press("复制验证码并打开 GitHub");
     assert.deepEqual(f.copied, ["ABCD-1234"]);
     assert.deepEqual(f.urls, ["https://github.com/login/device"]);
 
-    // Return from browser -> auto-checks status
     attemptState = "connected";
     connection = { connector: "github", label: "octocat", revision: 1, state: "connected", enabledForBot: true };
     f.appState("background");
     f.appState("active");
     await f.flush();
 
-    assert.equal(f.get("octocat").value, "已连接");
-    assert.equal(f.get("在此 Bot 中启用 GitHub").value, true);
+    assert.match(f.text(), /octocat/);
+    assert.doesNotMatch(f.text(), /在此 Bot 中启用/);
 
-    // Opt-out for this Bot
-    f.get("在此 Bot 中启用 GitHub").onValueChange(false);
-    await f.flush();
-    assert.equal(f.get("在此 Bot 中启用 GitHub").value, false);
-
-    // Disconnect account-level GitHub login
     await f.press("断开 GitHub 连接");
     assert.match(f.getAlert().message, /所有 Bot/);
     await f.confirm();
-    assert.ok(f.get("未连接"));
+    assert.match(f.text(), /未连接/);
 
-    // PAT login flow
     await f.press("使用 Personal Access Token 连接");
     await f.typeText("GitHub Personal Access Token", "ghp_1234567890abcdef");
     await f.press("使用 Token 登录");
-    assert.equal(f.get("octocat").value, "已连接");
-    assert.equal(f.get("在此 Bot 中启用 GitHub").value, true);
+    assert.match(f.text(), /octocat/);
   } finally { f.dispose(); }
 });
 
-test("Feishu and WeCom CLI screens handle verification URL and QR challenges safely", async () => {
+test("Feishu (including post-init step) and WeCom CLI screens handle URL and QR challenges without Bot labels", async () => {
   const f = fixture();
   try {
-    f.openSettings(support);
+    f.setDirectoryBots([support]);
     f.setActiveBot(support);
+    let feishuView = null;
     f.setCliHandler(input => {
-      if (input.action === "view") return { action: "view", connection: null };
+      if (input.action === "list") return { action: "list", connections: feishuView ? [feishuView] : [] };
+      if (input.action === "view") return { action: "view", connection: input.connector === "feishu" ? feishuView : null };
       if (input.action === "start" && input.connector === "feishu") {
         return {
           action: "start",
           attemptId: "att_fs_1",
           expiresAt: Date.now() + 60_000,
-          challenge: { kind: "url", url: "https://accounts.feishu.cn/oauth/device?code=123" },
+          challenge: { kind: "url", url: "https://open.feishu.cn/page/cli?user_code=INIT-1234" },
         };
+      }
+      if (input.action === "status" && input.attemptId === "att_fs_1") {
+        feishuView = { connector: "feishu", label: "应用已初始化，请继续授权", revision: 1, state: "reauthorize", enabledForBot: false };
+        return { action: "status", state: "connected" };
       }
       if (input.action === "start" && input.connector === "wecom") {
         return {
@@ -428,9 +476,11 @@ test("Feishu and WeCom CLI screens handle verification URL and QR challenges saf
 
     await f.flush();
     await f.press("飞书");
+    assert.doesNotMatch(f.text(), /当前 Bot/);
     await f.press("连接飞书");
-    assert.deepEqual(f.urls, ["https://accounts.feishu.cn/oauth/device?code=123"]);
-    await f.press("取消本次授权");
+    assert.deepEqual(f.urls, ["https://open.feishu.cn/page/cli?user_code=INIT-1234"]);
+    await f.press("检查授权结果");
+    assert.match(f.text(), /飞书应用已创建/);
     await f.back();
 
     await f.press("企业微信");
@@ -439,10 +489,10 @@ test("Feishu and WeCom CLI screens handle verification URL and QR challenges saf
   } finally { f.dispose(); }
 });
 
-test("Google screen defaults all services on for connect-and-use and applies immediate per-Bot toggles", async () => {
+test("Flat Google entry authorizes Gmail, Drive, and Calendar in one OAuth flow with pure account-level disconnect", async () => {
   const f = fixture();
   try {
-    f.openSettings(support);
+    f.setDirectoryBots([support]);
     f.setActiveBot(support);
     let connection = null, state = "pending";
     f.setGoogleHandler(input => {
@@ -450,9 +500,6 @@ test("Google screen defaults all services on for connect-and-use and applies imm
         case "view": return { action: "view", connection };
         case "start": return { action: "start", attemptId: "g_1", authorizationUrl: googleUrl, expiresAt: Date.now() + 60_000 };
         case "status": return { action: "status", state };
-        case "grant":
-          connection = { ...connection, revision: input.revision + 1, grantedServices: input.services };
-          return { action: "grant", connection };
         case "disconnect":
           connection = null;
           return { action: "disconnect", connection: null };
@@ -461,18 +508,17 @@ test("Google screen defaults all services on for connect-and-use and applies imm
     });
 
     await f.flush();
-    await f.press("Google");
-    // All 3 services default ON so user taps "连接 Google" once
-    assert.equal(f.get("连接 Google").disabled, false);
-    assert.match(f.get("Gmail").subtitle, /发送邮件/);
-    assert.match(f.get("Google Calendar").subtitle, /创建、修改与删除/);
-    assert.match(f.get("Google Drive").subtitle, /创建与更新/);
+    await f.press("Gmail");
+    assert.doesNotMatch(f.text(), /当前 Bot|在此 Bot 中启用/);
+    assert.match(f.text(), /Gmail/);
+    assert.match(f.text(), /Google Drive/);
+    assert.match(f.text(), /Google Calendar/);
 
+    // One-click connect requests all 3 Google services together
     await f.press("连接 Google");
     assert.deepEqual(f.urls, [googleUrl]);
     assert.deepEqual(f.googleRequests.at(-1).input, { action: "start", services: ["gmail", "calendar", "drive"] });
 
-    // Complete consent -> auto-enabled across all approved services
     state = "connected";
     connection = {
       email: "alice@example.com",
@@ -484,14 +530,10 @@ test("Google screen defaults all services on for connect-and-use and applies imm
     f.appState("background");
     f.appState("active");
     await f.flush();
-    assert.equal(f.get("alice@example.com").value, "已连接");
-    assert.equal(f.get("在此 Bot 中启用 Google").value, true);
 
-    // Toggle off whole Bot immediately via master switch
-    f.get("在此 Bot 中启用 Google").onValueChange(false);
-    await f.flush();
-    assert.deepEqual(f.googleRequests.at(-1).input, { action: "grant", revision: 1, services: [] });
-    assert.equal(f.get("在此 Bot 中启用 Google").value, false);
+    assert.match(f.text(), /alice@example\.com/);
+    assert.match(f.text(), /已授权/);
+    assert.doesNotMatch(f.text(), /在此 Bot 中启用/);
 
     // Disconnect confirmation fenced on unmount
     await f.press("断开 Google 账号");
@@ -501,10 +543,10 @@ test("Google screen defaults all services on for connect-and-use and applies imm
   } finally { f.dispose(); }
 });
 
-test("Custom Remote MCP screen validates HTTPS URLs, supports Bearer & OAuth 2.1 login, tool listing, toggle, and delete", async () => {
+test("Custom Remote MCP screen validates HTTPS URLs, supports OAuth 2.1 login, tool listing, and account-level delete", async () => {
   const f = fixture();
   try {
-    f.openSettings(support);
+    f.setDirectoryBots([support]);
     f.setActiveBot(support);
     const servers = [];
     let oauthState = "pending";
@@ -535,11 +577,6 @@ test("Custom Remote MCP screen validates HTTPS URLs, supports Bearer & OAuth 2.1
           }
           return { action: "oauth_status", state: oauthState };
         }
-        case "toggle": {
-          const idx = servers.findIndex(s => s.serverId === input.serverId);
-          servers[idx] = { ...servers[idx], revision: input.revision + 1, enabledForBot: input.enabled };
-          return { action: "toggle", server: servers[idx] };
-        }
         case "delete": {
           const idx = servers.findIndex(s => s.serverId === input.serverId);
           if (idx >= 0) servers.splice(idx, 1);
@@ -550,39 +587,158 @@ test("Custom Remote MCP screen validates HTTPS URLs, supports Bearer & OAuth 2.1
     });
 
     await f.flush();
-    await f.press("自定义 MCP");
+    await f.press("管理自定义 MCP");
     await f.press("添加自定义 MCP");
 
-    // Reject non-HTTPS URL before sending RPC
     await f.typeText("MCP 服务名称", "Notion");
     await f.typeText("MCP 服务地址", "http://127.0.0.1:8080/mcp");
     await f.press("保存 MCP 服务");
     assert.match(f.text(), /有效的公网 HTTPS MCP 地址/);
     assert.equal(f.mcpRequests.filter(r => r.input.action === "create").length, 0);
 
-    // Valid OAuth MCP server
     await f.typeText("MCP 服务地址", "https://mcp.notion.example/mcp");
     await f.press("保存 MCP 服务");
     assert.equal(f.mcpRequests.at(-1).input.action, "create");
-    assert.equal(f.get("连接状态").value, "待授权登录");
+    assert.match(f.text(), /待授权登录/);
+    assert.doesNotMatch(f.text(), /当前 Bot|在此 Bot 中启用/);
 
-    // Start OAuth login -> opens browser -> foreground return completes
     await f.press("前往授权登录");
     assert.deepEqual(f.urls, [mcpOauthUrl]);
     oauthState = "connected";
     f.appState("background");
     f.appState("active");
     await f.flush();
-    assert.equal(f.get("连接状态").value, "已就绪");
-    assert.ok(f.get("create_issue"));
-
-    // Toggle off & delete
-    f.get("在此 Bot 中启用 Notion").onValueChange(false);
-    await f.flush();
-    assert.equal(f.get("在此 Bot 中启用 Notion").value, false);
+    assert.match(f.text(), /已就绪/);
+    assert.match(f.text(), /create_issue/);
 
     await f.press("删除 MCP 服务");
     await f.confirm();
-    assert.ok(f.get("还没有添加自定义 MCP"));
+    assert.match(f.text(), /还没有添加自定义 MCP/);
+  } finally { f.dispose(); }
+});
+
+test("QQ Mail screen validates credentials, connects with space-stripped auth code, tests, and disconnects", async () => {
+  const f = fixture();
+  try {
+    f.setDirectoryBots([support]);
+    f.setActiveBot(support);
+    let conn = null;
+    f.setMailHandler(input => {
+      switch (input.action) {
+        case "list": return { action: "list", connections: conn ? [conn] : [] };
+        case "view": return { action: "view", connection: conn };
+        case "connect":
+          assert.equal(input.email, "123456@qq.com");
+          assert.equal(input.authCode, "abcd1234efgh5678");
+          conn = { provider: "qq", email: input.email, revision: 1, state: "connected" };
+          return { action: "connect", connection: conn };
+        case "test":
+          return { action: "test", connection: conn };
+        case "disconnect":
+          assert.equal(input.revision, conn.revision);
+          conn = null;
+          return { action: "disconnect", connection: null };
+        default: assert.fail(`unexpected mail action ${input.action}`);
+      }
+    });
+
+    await f.flush();
+    assert.equal(f.get("QQ 邮箱").accessibilityValue.text, "连接");
+    await f.press("QQ 邮箱");
+    assert.match(f.text(), /如何获取 QQ 邮箱授权码/);
+
+    await f.typeText("QQ 邮箱地址", " 123456@QQ.com ");
+    await f.typeText("IMAP / SMTP 授权码", "abcd 1234 efgh 5678");
+    await f.press("验证并连接 QQ 邮箱");
+    assert.match(f.text(), /123456@qq\.com/);
+    assert.match(f.text(), /已连接/);
+
+    await f.press("测试连接");
+    assert.match(f.text(), /验证正常/);
+
+    await f.press("断开 QQ 邮箱");
+    await f.confirm();
+    assert.match(f.text(), /未连接/);
+  } finally { f.dispose(); }
+});
+
+test("Official Remote MCP preset catalog supports 1-tap no-auth connect (Context7) and OAuth 2.1 connect (Notion) without duplicating custom MCP", async () => {
+  const f = fixture();
+  try {
+    f.setDirectoryBots([support]);
+    f.setActiveBot(support);
+    const servers = [];
+    let oauthState = "pending";
+    f.setMcpHandler(input => {
+      switch (input.action) {
+        case "list": return { action: "list", servers: [...servers] };
+        case "create": {
+          const server = {
+            serverId: `mcp_0123456789abcdef0123${String(servers.length + 1).padStart(2, "0")}`,
+            name: input.name,
+            url: input.url,
+            authMode: input.authMode,
+            revision: 1,
+            state: input.authMode === "oauth" ? "needs_auth" : "ready",
+            enabledForBot: true,
+            toolCount: input.authMode === "oauth" ? null : 2,
+            toolNames: input.authMode === "oauth" ? undefined : ["resolve-library-id", "query-docs"],
+          };
+          servers.push(server);
+          return { action: "create", server };
+        }
+        case "oauth_start":
+          return {
+            action: "oauth_start",
+            serverId: input.serverId,
+            attemptId: "preset_oauth_1",
+            authorizationUrl: "https://mcp.notion.com/authorize?state=demo",
+            expiresAt: Date.now() + 60_000,
+          };
+        case "oauth_status":
+          if (oauthState === "connected") {
+            const idx = servers.findIndex(s => s.url === "https://mcp.notion.com/mcp");
+            if (idx >= 0) servers[idx] = { ...servers[idx], revision: 2, state: "ready", toolCount: 4, toolNames: ["search", "fetch"] };
+          }
+          return { action: "oauth_status", state: oauthState };
+        case "delete": {
+          const idx = servers.findIndex(s => s.serverId === input.serverId);
+          if (idx >= 0) servers.splice(idx, 1);
+          return { action: "delete", serverId: input.serverId };
+        }
+        default: assert.fail(`unexpected mcp action ${input.action}`);
+      }
+    });
+
+    await f.flush();
+    assert.equal(f.get("Context7").accessibilityValue.text, "连接");
+    assert.equal(f.get("Notion").accessibilityValue.text, "连接");
+    assert.equal(f.get("Vercel").accessibilityValue.text, "连接");
+    assert.equal(f.get("DeepWiki").accessibilityValue.text, "连接");
+
+    // 1-tap connect for no-auth preset Context7
+    await f.press("Context7");
+    await f.press("一键连接 Context7");
+    assert.match(f.text(), /resolve-library-id/);
+    assert.match(f.text(), /已同步 2 个可用工具/);
+    await f.back();
+
+    // Hub shows Context7 as connected once (not duplicated under custom MCP)
+    assert.equal(f.get("Context7").accessibilityValue.text, "已连接");
+    assert.match(f.text(), /已连接 1 个/);
+
+    // OAuth 2.1 connect for Notion preset
+    await f.press("Notion");
+    await f.press("连接 Notion");
+    assert.deepEqual(f.urls, ["https://mcp.notion.com/authorize?state=demo"]);
+    oauthState = "connected";
+    f.appState("background");
+    f.appState("active");
+    await f.flush();
+    assert.match(f.text(), /已同步 4 个可用工具/);
+
+    await f.press("断开 Notion");
+    await f.confirm();
+    assert.match(f.text(), /未连接/);
   } finally { f.dispose(); }
 });

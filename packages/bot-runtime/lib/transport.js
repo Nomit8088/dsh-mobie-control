@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { createServer as createHttpServer } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
 import { WebSocket, WebSocketServer } from "ws";
-import { BOT_CAP_PERSONAL_SETTINGS, BOT_CAP_REASONING, BOT_CAP_SCHEDULES, BOT_CLI_CONNECTORS, BOT_DEFAULT_LIMITS, BOT_GOOGLE_CALLBACK_PATH, BOT_GOOGLE_SERVICES, BOT_MCP_CLIENT_METADATA_PATH, BOT_MCP_OAUTH_CALLBACK_PATH, BOT_PROTOCOL_PATH, BOT_PROTOCOL_VERSION, BotError, botMainThreadId, botValueCanonicalJson, encodeBotFrame, parseBotClientFrame, toBotWireError, } from "@dsh-mobile/protocol";
+import { BOT_CAP_PERSONAL_SETTINGS, BOT_CAP_REASONING, BOT_CAP_SCHEDULES, BOT_CLI_CONNECTORS, BOT_DEFAULT_LIMITS, BOT_GOOGLE_CALLBACK_PATH, BOT_GOOGLE_SERVICES, BOT_MAIL_PROVIDERS, BOT_MCP_CLIENT_METADATA_PATH, BOT_MCP_OAUTH_CALLBACK_PATH, BOT_PROTOCOL_PATH, BOT_PROTOCOL_VERSION, BotError, botMainThreadId, botValueCanonicalJson, encodeBotFrame, parseBotClientFrame, toBotWireError, } from "@dsh-mobile/protocol";
 import { nodeSha256Hex, } from "./admission.js";
 import { TURN_NOT_DISPATCHED_ERROR_CODE } from "./ledger.js";
 function rawDataToUtf8(data, maxBytes) {
@@ -307,7 +307,7 @@ export class BotWssServer {
         const conn = {
             id: `conn_${randomBytes(8).toString("hex")}`,
             ws,
-            handshake: this.#admission.createHandshakeSession(Boolean(this.#options.google), this.#options.cli?.advertised(), this.#options.mcp?.advertised()),
+            handshake: this.#admission.createHandshakeSession(Boolean(this.#options.google), this.#options.cli?.advertised(), this.#options.mcp?.advertised(), this.#options.mail?.advertised()),
             connectedAt: now,
             lastActivityAt: now,
             authenticated: false,
@@ -618,6 +618,12 @@ export class BotWssServer {
                     }
                     value = await this.#options.mcp.request(session, frame.args);
                     break;
+                case "bot/mail/connection":
+                    if (!this.#options.mail || !session.context.mailConnection || !session.scope.permissions.connectors || !livePerms?.connectors) {
+                        throw new BotError("capability/unavailable");
+                    }
+                    value = await this.#options.mail.request(session, frame.args);
+                    break;
                 case "bot/turn/send":
                     value = await this.rpcTurnSend(conn, session, frame.args);
                     break;
@@ -822,9 +828,14 @@ export class BotWssServer {
         const google = this.#options.google;
         const cli = this.#options.cli;
         const mcp = this.#options.mcp;
+        const mail = this.#options.mail;
         const showHints = session.context.turnSources === true;
         const cliConnectors = cli && session.scope.permissions.connectors
             ? BOT_CLI_CONNECTORS.filter(connector => cli.isConfigured(connector) && (showHints || cli.isEnabledForBot(session, connector)))
+            : [];
+        const showMailHints = Boolean(session.context.mailConnection) && showHints;
+        const mailProviders = mail && session.scope.permissions.connectors
+            ? BOT_MAIL_PROVIDERS.filter(provider => mail.isConfigured(provider) && (showMailHints || mail.isAvailable(session, provider)))
             : [];
         const showGoogleHints = session.context.googleConnection === true && showHints;
         const googleServices = session.scope.permissions.connectors
@@ -878,6 +889,23 @@ export class BotWssServer {
                 loadUserMcpTools: async (signal) => {
                     assertAccess("connectors");
                     return mcp.loadToolsForTurn(session, this.#ledger, signal);
+                },
+            } : {}),
+            ...(mail && mailProviders.length ? {
+                mail: {
+                    providers: mailProviders,
+                    isAvailable: (provider) => {
+                        assertAccess("connectors");
+                        return mail.isAvailable(session, provider);
+                    },
+                    execute: async (request, signal) => {
+                        assertAccess("connectors");
+                        signal.throwIfAborted();
+                        const result = await mail.execute(session, request, signal);
+                        signal.throwIfAborted();
+                        assertAccess("connectors");
+                        return result;
+                    },
                 },
             } : {}),
         });

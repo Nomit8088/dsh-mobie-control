@@ -15,7 +15,7 @@ const WECOM_RESULT = /^https:\/\/([a-z0-9.-]+\.)?(weixin\.qq\.com|qq\.com)(\/[A-
 const WEB_LINK = /^https?:\/\/([a-z0-9.-]+)(\/[A-Za-z0-9._~!$&'()*+,;=:@/%-]*)$/u;
 const AUTHORIZATION_PATH = /(?:^|\/)(?:oauth[0-9]*|authorize|authorization|sign[\-_]?in|login|saml|sso)(?:[/.;]|$)/iu;
 function isConnectorHint(value) {
-    return value === 'github' || value === 'google' || value === 'feishu' || value === 'wecom';
+    return value === 'github' || value === 'google' || value === 'feishu' || value === 'wecom' || value === 'mail';
 }
 function isWebLink(value) {
     // Check the serialized form as well. React Native's URL implementation does not canonicalize paths.
@@ -54,6 +54,8 @@ function isSourceUrl(kind, value) {
             return FEISHU_RESULT.test(value);
         case 'wecom':
             return WECOM_RESULT.test(value);
+        case 'mail':
+            return value === 'https://mail.qq.com/';
         default:
             return false;
     }
@@ -75,7 +77,7 @@ export function isBotTurnSources(value) {
     return true;
 }
 export function isBotConnectorHints(value) {
-    if (!Array.isArray(value) || value.length > 4)
+    if (!Array.isArray(value) || value.length > 5)
         return false;
     const seen = new Set();
     for (let index = 0; index < value.length; index++) {

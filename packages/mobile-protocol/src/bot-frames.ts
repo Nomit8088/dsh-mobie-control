@@ -79,6 +79,12 @@ import {
   parseBotMcpConnectionRequest,
 } from "./bot-mcp.ts";
 import {
+  BOT_CAP_MAIL_CONNECTION,
+  type BotMailConnectionRequest,
+  isBotMailConnectionContext,
+  parseBotMailConnectionRequest,
+} from "./bot-mail.ts";
+import {
   BOT_CAP_TURN_SOURCES,
   type BotConnectorHint,
   type BotTurnSource,
@@ -281,6 +287,7 @@ export interface BotRpcArgsMap {
   "bot/google/connection": BotGoogleConnectionRequest;
   "bot/cli/connection": BotCliConnectionRequest;
   "bot/mcp/connection": BotMcpConnectionRequest;
+  "bot/mail/connection": BotMailConnectionRequest;
   "bot/schedule/list": BotScheduleListArgs;
   "bot/schedule/create": BotScheduleCreateArgs;
   "bot/schedule/update": BotScheduleUpdateArgs;
@@ -308,6 +315,7 @@ export const BOT_RPC_METHODS: readonly BotRpcMethod[] = [
   "bot/google/connection",
   "bot/cli/connection",
   "bot/mcp/connection",
+  "bot/mail/connection",
   "bot/schedule/list",
   "bot/schedule/create",
   "bot/schedule/update",
@@ -740,12 +748,13 @@ const checkBotChatFeatures: Check = v => platformExact(v, {
 
 const checkBotContextV1: Check = v => {
   if (!isPlainRecord(v)) return false;
-  const { modelEfforts, selectedReasoningEffort, googleConnection, cliConnectors, mcpConnections, chatFeatures, turnStatus, recentHistory, turnSources, ...rest } = v as Record<string, unknown>;
+  const { modelEfforts, selectedReasoningEffort, googleConnection, cliConnectors, mcpConnections, mailConnection, chatFeatures, turnStatus, recentHistory, turnSources, ...rest } = v as Record<string, unknown>;
   if (!checkBotContextBase(rest)) return false;
   const context = rest as unknown as BotContextV1;
   if (Object.hasOwn(v, "googleConnection") && (googleConnection !== true || !context.negotiatedCaps.includes(BOT_CAP_GOOGLE_CONNECTION))) return false;
   if (Object.hasOwn(v, "cliConnectors") && (!context.negotiatedCaps.includes(BOT_CAP_CLI_CONNECTORS) || !isBotCliConnectorsContext(cliConnectors))) return false;
   if (Object.hasOwn(v, "mcpConnections") && (!context.negotiatedCaps.includes(BOT_CAP_MCP_CONNECTIONS) || !isBotMcpConnectionsContext(mcpConnections))) return false;
+  if (Object.hasOwn(v, "mailConnection") && (!context.negotiatedCaps.includes(BOT_CAP_MAIL_CONNECTION) || !isBotMailConnectionContext(mailConnection))) return false;
   if (Object.hasOwn(v, "turnStatus") && (turnStatus !== true || !context.negotiatedCaps.includes(BOT_CAP_TURN_STATUS))) return false;
   if (Object.hasOwn(v, "recentHistory") && (recentHistory !== true || !context.negotiatedCaps.includes(BOT_CAP_RECENT_HISTORY))) return false;
   if (Object.hasOwn(v, "turnSources") && (turnSources !== true || !context.negotiatedCaps.includes(BOT_CAP_TURN_SOURCES))) return false;
@@ -1087,6 +1096,12 @@ export function parseBotRpcArgs<M extends BotRpcMethod>(method: M, rawArgs: unkn
     case "bot/mcp/connection": {
       const request = parseBotMcpConnectionRequest(args);
       if (!request) throw new BotError("protocol/args-invalid", "invalid MCP connection request");
+      return request as BotRpcArgsMap[M];
+    }
+
+    case "bot/mail/connection": {
+      const request = parseBotMailConnectionRequest(args);
+      if (!request) throw new BotError("protocol/args-invalid", "invalid mail connection request");
       return request as BotRpcArgsMap[M];
     }
 

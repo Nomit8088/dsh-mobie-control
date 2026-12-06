@@ -6,10 +6,12 @@
 
 - 修复 App 冷启动时 Bot 最近会话缓存被清空的问题。再次打开已有会话时先显示本机加密文字历史，连上节点后在当前页面刷新。
 - 修复电脑前台已连接时后台长连接仍显示「电脑未连接，等待重试」的问题。Android 原生模块将登录授权的布尔结果返回给 JS，使后台连接可以绑定当前登录并启动服务。
-- 重构 Bot 应用连接器为统一节点侧即连即用体验，彻底移除对 Gateway 连接器接口的依赖：
-  - 新增统一 CLI 连接页（`bot/v1/cli-connectors`）：GitHub 改用节点 `gh` CLI，支持 8 位设备码 OAuth（一键复制并跳转 `github.com/login/device`）与 Personal Access Token 登录；飞书与企业微信同步并入账号级共享登录，开放读写能力且不触发写审批，登录后自动启用并支持单 Bot 开关。
-  - 升级 Google 连接页为 Gmail / Calendar / Drive 全量读写授权，默认勾选三项服务一键连接，连接后自动启用并支持实时按服务切换。
-  - 开放「自定义 MCP」管理页（`bot/v1/mcp-connections`）：支持添加任意远程 HTTPS MCP 服务（OAuth 2.1 自动发现登录、Bearer Token、自定义请求头、无需鉴权）、测试连接并展示已发现工具列表、逐 Bot 开关与删除；同步扩展回复「参考来源」对飞书、企业微信与自定义 MCP 的展示。[连接应用](../../docs/app/usage.md#连接应用)
+- 重构 Bot 应用连接器为纯粹的账号级体验与现代应用列表界面，彻底移除对 Gateway 连接器接口的依赖：
+  - 连接器中心改为纯账号级隔离视图：移除「连接节点」、多 Bot 切换胶囊与详情页「当前 Bot / 在此 Bot 中启用」开关，一次授权自动对当前账号下的全部 Bot 生效；Bot 设置菜单内收敛为单一「连接应用」入口。
+  - 视觉重构（参考 Grok Bot 连接应用样式）：无边框留白列表搭配彩色品牌图标底托（QQ 邮箱、GitHub、Gmail、Google Drive、Google Calendar、飞书、企业微信、9 项精选远程 MCP 与自定义 MCP）、顶部「已连接 N 个」胶囊与横向分类筛选胶囊、行尾「连接 / 已连接 / 重连」胶囊按钮、下拉刷新与底部搜索框；节点暂未配置项自动沉底展示。
+  - 新增 **QQ 邮箱**账号级内置连接器（`bot/v1/mail-connection`）：通过邮箱地址 + 16 位 IMAP/SMTP 授权码直连验证并加密保存于 Bot 节点，支持读写/中英文搜索邮件、发送邮件、保存草稿、已读标记与删除。
+  - 新增 **「精选服务」官方远程 MCP 一键接入目录**：内置 Notion、Atlassian（Jira/Confluence）、Linear、Vercel、Cloudflare、Sentry、Supabase（OAuth 2.1 一键登录，修复无 `none` 认证方式服务端的 DCR 协商）以及 Context7、DeepWiki（免登录一键即用），与自定义远程 MCP 统一管理且不重复展示。
+  - Google 在列表中平铺展示 Gmail、Google Drive 与 Google Calendar 三项应用，点击任一项即可一键完成三项服务读写 OAuth 授权；CLI 连接器（GitHub `gh`、飞书 `lark-cli`、企业微信 `wecom-cli`）支持设备码/PAT、链接/二维码及飞书零配置初始化流程；自定义远程 MCP 支持 OAuth 2.1 / Bearer / Headers / 免鉴权与工具发现。[连接应用](../../docs/app/usage.md#连接应用)
 - 修复「本地诊断包」保存失败：连接路径 `tailnet` 现纳入原生导出 schema 校验，不再报「保存未完成，请重试」。同时为后台长连接授权补充本机日志（logcat 标签 `CetusBg` / `CetusInbox`），便于定位「等待有效授权」的具体失败环节。[App 开发](../../docs/app/development.md)
 
 ## 0.7.4 · 2026-12-04 · versionCode 30

@@ -1,4 +1,5 @@
-import type { BotCliConnector } from "@dsh-mobile/protocol";
+import type { BotCliConnector, BotGoogleService } from "@dsh-mobile/protocol";
+import type { McpPresetScreenId } from "./mcp-presets.ts";
 
 export interface ConnectionBotTarget {
   readonly nodeId: string;
@@ -6,8 +7,16 @@ export interface ConnectionBotTarget {
   readonly displayName: string;
 }
 
-export type BotConnectorScreenId = BotCliConnector | "google" | "mcp";
+export type GoogleAppScreenId = "google" | "gmail" | "google-calendar" | "google-drive";
+export type BotConnectorScreenId = BotCliConnector | GoogleAppScreenId | "mail" | "mcp" | McpPresetScreenId;
 
 export interface BotConnectorRoute {
   readonly initialConnectorId?: BotConnectorScreenId;
+}
+
+export function googleFocusService(id: GoogleAppScreenId): BotGoogleService | undefined {
+  if (id === "gmail") return "gmail";
+  if (id === "google-calendar") return "calendar";
+  if (id === "google-drive") return "drive";
+  return undefined;
 }

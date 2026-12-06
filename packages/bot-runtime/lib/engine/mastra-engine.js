@@ -13,6 +13,7 @@ import { BOT_DEFAULT_LIMITS, BotError, botAgentId, botMainThreadId, botResourceI
 import { nodeSha256Hex } from "../admission.js";
 import { assembleBotTools, } from "../capabilities/registry.js";
 import { createCliConnectorTools } from "../capabilities/cli.js";
+import { createMailConnectorTools } from "../capabilities/mail.js";
 import { createGoogleConnectionTool, loadPublicReadOnlyMcpTools, resolveBotSearchOptions, } from "../capabilities/search.js";
 import { getEffectiveBotDefinition, resolveEffectiveQuotas, resolveProviderCredentials, resolveUserBotDefinition, } from "../config.js";
 import { createLedgerSchedulePrepareHook, } from "../ledger.js";
@@ -618,7 +619,7 @@ export class MastraEngine {
                 }
                 throw error;
             }
-            assembled = await this.assembleTurnTools(bot, scope, controller.signal, assertAccess, undefined, undefined, undefined, true);
+            assembled = await this.assembleTurnTools(bot, scope, controller.signal, assertAccess, undefined, undefined, undefined, undefined, true);
             const personalInstructions = this.#ledger.getPersonalSettings(owner.botId, owner.accountId).instructions;
             const requestContext = {
                 [RC_MODEL]: model,
@@ -725,7 +726,7 @@ export class MastraEngine {
         this.#scheduleRunCleanups.clear();
         await Promise.all(pending.map(cleanup => cleanup().catch(() => { })));
     }
-    async assembleTurnTools(bot, scope, signal, assertAccess, google, cli, loadUserMcpTools, unattended = false) {
+    async assembleTurnTools(bot, scope, signal, assertAccess, google, cli, loadUserMcpTools, mail, unattended = false) {
         const searchCfg = resolveBotSearchOptions(bot.botId, this.#options.searchByBot, this.#options.defaultSearch);
         const extraTools = { ...this.#options.extraToolsProvider?.(scope) };
         const mcpServers = searchCfg?.publicMcpServers ?? bot.publicMcpServers;
@@ -785,6 +786,11 @@ export class MastraEngine {
                     scope, ledger: this.#ledger, cli, signal, now: this.#now,
                 }));
             }
+            if (mail && assertAccess && scope.permissions.connectors && !unattended) {
+                Object.assign(assembled, createMailConnectorTools({
+                    scope, ledger: this.#ledger, mail, signal, now: this.#now,
+                }));
+            }
             if (loadingUserMcp) {
                 Object.assign(assembled, (await loadingUserMcp).tools);
                 signal.throwIfAborted();
@@ -804,7 +810,7 @@ export class MastraEngine {
                         : key.startsWith("bot_schedule_")
                             ? "schedules"
                             : key === "bot_google_workspace" || key === "bot_github_cli" || key === "bot_feishu_cli"
-                                || key === "bot_wecom_cli" || key.startsWith("mcp_")
+                                || key === "bot_wecom_cli" || key === "bot_mail" || key.startsWith("mcp_")
                                 ? "connectors"
                                 : undefined;
                 const wrapped = Object.create(Object.getPrototypeOf(tool));
@@ -984,7 +990,7 @@ export class MastraEngine {
         try {
             await this.ensureMainThread(scope.botId, scope.accountId);
             assertAccess?.();
-            const assembled = await this.assembleTurnTools(bot, scope, turnController.signal, assertAccess, input.google, input.cli, input.loadUserMcpTools);
+            const assembled = await this.assembleTurnTools(bot, scope, turnController.signal, assertAccess, input.google, input.cli, input.loadUserMcpTools, input.mail);
             toolsCleanup = assembled.cleanup;
             assertAccess?.();
             turnController.signal.throwIfAborted();

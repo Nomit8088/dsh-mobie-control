@@ -96,13 +96,19 @@
 
 ### 飞书与企业微信（`lark-cli` / `wecom-cli`）
 
-- 飞书需同时设置 `BOT_FEISHU_CLI`、`BOT_FEISHU_APP_ID` 和 `BOT_FEISHU_APP_SECRET_FILE`（可选 `BOT_FEISHU_SCOPES`）；企业微信只需设置 `BOT_WECOM_CLI`。
+- 官方 `bot-runtime` 镜像已预装官方原生二进制 `/usr/local/bin/lark-cli` 与 `/usr/local/bin/wecom-cli`，启动时自动探测启用（设置 `BOT_FEISHU_CLI=0` 或 `BOT_WECOM_CLI=0` 可显式关闭）。
+- 飞书支持两种模式：① 零配置个人模式（无需在节点填写 App ID / Secret，用户首次连接时自动触发 `lark-cli config init --new` 创建个人应用后再完成账号授权）；② 节点共享应用模式（同时设置 `BOT_FEISHU_APP_ID` 和 `BOT_FEISHU_APP_SECRET_FILE`，可选 `BOT_FEISHU_SCOPES`）。企业微信无需额外密钥，扫码即可登录。
 - 登录态按账号保存在 `<dataDir>/accounts/<accountId>/cli-auth/<feishu|wecom>`，支持常规读写业务子命令，拦截 `auth`/`config` 及本地路径外传参数。不要将二进制指到会改 PATH 或接受任意参数的包装脚本。
+
+### QQ 邮箱（IMAP / SMTP TLS）
+
+- 节点默认开启 QQ 邮箱连接器（复用 `<dataDir>/connector-master.key` 加密存储，无需任何节点密钥；设 `BOT_MAIL_DISABLED=1` 可关闭）。
+- 用户在 App 中填写 QQ / Foxmail / VIP QQ 邮箱和网页端开启 IMAP/SMTP 后生成的 16 位授权码，节点即时直连 `imap.qq.com:993` 验通后以 AES-256-GCM 写入 `ledger.sqlite`，自动向该账号全部 Bot 开放 `bot_mail` 读写工具（浏览文件夹、列表/未读、中英文检索、读正文、SMTP `smtp.qq.com:465` 发信、保存草稿、已读/未读与删除）。
 
 ### 自定义远程 MCP（HTTPS + OAuth 2.1 / Bearer / Headers）
 
 - 节点默认开启用户自定义远程 HTTPS MCP（单账号默认最多 16 个，可用 `BOT_MCP_MAX_SERVERS` 调整或 `BOT_MCP_DISABLED=1` 关闭），凭据以 AES-256-GCM 加密保存在 `ledger.sqlite`。
-- 支持 `none`、`bearer`、`headers` 与 **OAuth 2.1**（PKCE S256 + RFC 9728 / RFC 8414 自动发现 + RFC 7591 动态注册 + SEP-991 CIMD，自动刷新令牌）。需启用远程 MCP OAuth 时，在反代暴露 `/oauth/mcp/callback`（关闭访问日志）与 `/oauth/mcp/client-metadata.json`（见 [Caddyfile.bot.example](./Caddyfile.bot.example)）。
+- 支持 `none`、`bearer`、`headers` 与 **OAuth 2.1**（PKCE S256 + RFC 9728 / RFC 8414 自动发现 + RFC 7591 动态注册（按服务端能力自动选用 `none` / `client_secret_post`）+ SEP-991 CIMD，自动刷新令牌）。需启用远程 MCP OAuth 时，在反代暴露 `/oauth/mcp/callback`（关闭访问日志）与 `/oauth/mcp/client-metadata.json`（见 [Caddyfile.bot.example](./Caddyfile.bot.example)）。App 内置 Notion、Atlassian、Linear、Vercel、Cloudflare、Sentry、Supabase、Context7 与 DeepWiki 一键预设。
 - 所有远程 MCP 均强制 HTTPS 并经过 DNS 与反 SSRF 校验（禁止 loopback / 私网 / 元数据地址）。连接就绪后自动发现并挂载该 MCP 的全部读写工具（`mcp_<slug>_<tool>`）。[App 使用](../../docs/app/usage.md#连接应用)
 
 ## 一致性在线备份与恢复

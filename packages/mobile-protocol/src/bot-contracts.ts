@@ -1,5 +1,6 @@
 /** Shared Bot identities, signed envelopes, and business data types. */
 import { type BotCliConnectorsContext } from "./bot-cli-connectors.ts";
+import { type BotMailConnectionContext } from "./bot-mail.ts";
 import { type BotMcpConnectionsContext } from "./bot-mcp.ts";
 import { type BotConnectorHint, type BotTurnSource } from "./bot-turn-sources.ts";
 import { platformDataSnapshot, platformParseData } from "./platform-data.ts";
@@ -241,6 +242,9 @@ export const BOT_ERROR_DEFINITIONS = {
   "mcp/connection-conflict": { retryable: false, message: "MCP server configuration changed since it was loaded" },
   "mcp/oauth-unsupported": { retryable: false, message: "MCP server does not support automatic OAuth discovery" },
   "mcp/limit-exceeded": { retryable: false, message: "maximum custom MCP servers reached for this account" },
+  "mail/connection-conflict": { retryable: false, message: "mail connection changed since it was loaded" },
+  "mail/auth-failed": { retryable: false, message: "mail server rejected email address or authorization code" },
+  "mail/connect-failed": { retryable: true, message: "failed to connect to mail server" },
   "authority/unavailable": { retryable: true, message: "fresh signed node policy unavailable" },
   "bot/personal-limit": { retryable: false, message: "personal bot count limit reached" },
   "bot/personal-unavailable": { retryable: true, message: "personal bot template or node is currently unavailable" },
@@ -670,6 +674,8 @@ export interface BotContextV1 {
   readonly cliConnectors?: BotCliConnectorsContext;
   /** Explicit node support. Requires {@link BOT_CAP_MCP_CONNECTIONS}. */
   readonly mcpConnections?: BotMcpConnectionsContext;
+  /** Explicit node support. Requires {@link BOT_CAP_MAIL_CONNECTION}. */
+  readonly mailConnection?: BotMailConnectionContext;
   /** Explicit node support. Requires {@link BOT_CAP_TURN_STATUS}. */
   readonly turnStatus?: true;
   /** Explicit node support. Requires {@link BOT_CAP_RECENT_HISTORY}. */

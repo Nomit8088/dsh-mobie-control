@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
-import { Alert, AppState, Image, Linking, Modal, Text, TextInput, View } from "react-native";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { Alert, AppState, Image, Linking, Text, TextInput, View } from "react-native";
 import {
   BOT_CAP_CLI_CONNECTORS,
   BotError,
@@ -16,45 +16,49 @@ import {
 } from "@dsh-mobile/protocol";
 import type { PluginClipboard } from "../contracts/plugin-interactions.ts";
 import type { BotStore } from "../store/bot-store.ts";
-import { CodexSwitch } from "../ui/codex/Controls.tsx";
-import { ChatBubbleIcon, CodeBracketsIcon, GlobeIcon } from "../ui/codex/icons.tsx";
-import { ManagementGroup, ManagementHero, ManagementPage, ManagementRow, ManagementTile } from "../ui/codex/ManagementPage.tsx";
 import { ActionButton, Card, Hint, text } from "../ui/codex/Primitives.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
 import { usePlatformAction } from "../ui/codex/usePlatformAction.ts";
-import { KeyboardViewport } from "../ui/hooks/KeyboardViewport.tsx";
 import type { ConnectionBotTarget } from "./bot-connector-types.ts";
+import {
+  ConnectorCardRow,
+  ConnectorDetailHero,
+  ConnectorHeaderPill,
+  ConnectorInfoCard,
+  ConnectorPage,
+  ConnectorStatusBadge,
+} from "./connector-ui.tsx";
 
 const CONNECTOR_META = {
   github: {
     title: "GitHub",
-    subtitle: "通过 gh CLI 读写仓库、Issue、PR 与 Actions",
+    subtitle: "读写仓库、Issue、PR 与 Actions 工作流",
     accountTitle: "GitHub 账号",
     connect: "连接 GitHub",
     reconnect: "重新授权 GitHub",
     disconnect: "断开 GitHub 连接",
-    accountHint: "使用 GitHub 设备码或 Personal Access Token 登录。同一账号在此节点上的所有 Bot 共享登录，连接后即用。",
-    icon: CodeBracketsIcon,
+    accountHint: "使用设备码或 Personal Access Token 登录。凭据按当前账号加密保存，全部 Bot 自动共享。",
+    unavailableHint: "当前服务节点未启用 GitHub CLI，请联系节点管理员或升级节点版本。",
   },
   feishu: {
     title: "飞书",
-    subtitle: "通过飞书 CLI 读写日历、云文档与协同数据",
+    subtitle: "读写日历、云文档、任务与团队协同数据",
     accountTitle: "飞书账号",
     connect: "连接飞书",
-    reconnect: "重新授权飞书",
+    reconnect: "继续 / 重新授权飞书",
     disconnect: "断开飞书连接",
-    accountHint: "授权链接与二维码只在此页面展示，不会写入对话记录。同一账号在此节点上的所有 Bot 共享登录，连接后即用。",
-    icon: GlobeIcon,
+    accountHint: "授权链接与二维码只在此页面展示，不会写入聊天记录。授权完成后账号下全部 Bot 自动可用。",
+    unavailableHint: "当前服务节点尚未安装飞书 CLI（lark-cli），请联系节点管理员启用。",
   },
   wecom: {
     title: "企业微信",
-    subtitle: "通过企业微信 CLI 读写文档与企业协同数据",
+    subtitle: "读写在线文档、日程、会议与企业协同数据",
     accountTitle: "企业微信账号",
     connect: "连接企业微信",
     reconnect: "重新扫码登录",
     disconnect: "断开企业微信连接",
-    accountHint: "使用企业微信扫描页面二维码完成登录。同一账号在此节点上的所有 Bot 共享登录，连接后即用。",
-    icon: ChatBubbleIcon,
+    accountHint: "使用企业微信扫描页面二维码即可完成绑定。凭据按账号隔离保存，全部 Bot 自动可用。",
+    unavailableHint: "当前服务节点尚未安装企业微信 CLI（wecom-cli），请联系节点管理员启用。",
   },
 } as const satisfies Record<BotCliConnector, {
   title: string;
@@ -64,12 +68,12 @@ const CONNECTOR_META = {
   reconnect: string;
   disconnect: string;
   accountHint: string;
-  icon: typeof GlobeIcon;
+  unavailableHint: string;
 }>;
 
 const attemptNotices: Record<BotCliAttemptState, string> = {
   pending: "尚未完成授权。请在浏览器或对应客户端确认后返回检查。",
-  connected: "授权已完成，已自动对此账号的 Bot 启用。",
+  connected: "授权已完成，当前账号下全部 Bot 已自动生效。",
   failed: "授权未完成，请重新连接。",
   expired: "授权请求已过期，请重新发起连接。",
   cancelled: "已取消本次授权。",
@@ -86,7 +90,7 @@ type ConnectionView =
 function cliError(error: unknown, fallback: string) {
   if (error instanceof BotError) {
     if (error.code === "protocol/unknown-method" || error.code === "capability/unavailable") {
-      return "此 Bot 节点尚未安装对应 CLI 工具，或当前账号未开启连接器权限。";
+      return "当前服务节点尚未启用此连接器，或当前账号未开启连接器权限。";
     }
     if (error.code === "cli/connection-conflict") return "连接状态已更新，请刷新后重试。";
     if (error.code === "transport/rate-limited") return "暂时无法发起新的授权，请稍后再试。";
@@ -136,41 +140,45 @@ export function BotCliConnectionScreen({ store, target, connector, isCurrent, cl
   const meta = CONNECTOR_META[connector];
 
   if (store && context && scope && enabled) {
-    return <CliConnectionPage key={`${context.leaseId}:${connector}`} store={store} context={context} target={target}
-      connector={connector} isCurrent={isCurrent} clipboard={clipboard}
-      attempt={attempt?.scope === scope && attempt.connector === connector ? attempt : null}
-      setAttempt={value => setAttempt(value && { ...value, scope })} onClose={onClose} />;
+    return (
+      <CliConnectionPage
+        key={`${context.leaseId}:${connector}`}
+        store={store}
+        context={context}
+        connector={connector}
+        isCurrent={isCurrent}
+        clipboard={clipboard}
+        attempt={attempt?.scope === scope && attempt.connector === connector ? attempt : null}
+        setAttempt={value => setAttempt(value && { ...value, scope })}
+        onClose={onClose}
+      />
+    );
   }
-  return <CliLayout title={meta.title} target={target} onClose={onClose}>
-    <Hint accessibilityLiveRegion="polite">
-      {context ? `此 Bot 节点尚未配置 ${meta.title} CLI，或需要升级节点版本。` : `请先连接「${target.displayName}」后再管理 ${meta.title}。`}
-    </Hint>
-  </CliLayout>;
+
+  return (
+    <ConnectorPage title={meta.title} onBack={onClose}>
+      <ConnectorDetailHero
+        icon={connector}
+        title={meta.title}
+        subtitle={meta.subtitle}
+        statusLabel={context ? "节点未配置" : "服务未连接"}
+        statusTone="muted"
+        muted={!!context}
+      />
+      <ConnectorInfoCard>
+        <View style={{ padding: metrics.space.lg, gap: metrics.space.sm }}>
+          <Hint accessibilityLiveRegion="polite">
+            {context ? meta.unavailableHint : `正在连接账号服务，请稍候或返回重试管理 ${meta.title}。`}
+          </Hint>
+        </View>
+      </ConnectorInfoCard>
+    </ConnectorPage>
+  );
 }
 
-function CliLayout({ title, target, trailing, children, onClose }: {
-  title: string;
-  target: ConnectionBotTarget;
-  trailing?: ReactNode;
-  children: ReactNode;
-  onClose: () => void;
-}) {
-  return <Modal visible animationType="none" statusBarTranslucent navigationBarTranslucent onRequestClose={onClose}>
-    <KeyboardViewport>
-      <ManagementPage title={title} onBack={onClose} trailing={trailing} columns={false}>
-        <ManagementGroup>
-          <ManagementRow label="当前 Bot" value={target.displayName} />
-        </ManagementGroup>
-        {children}
-      </ManagementPage>
-    </KeyboardViewport>
-  </Modal>;
-}
-
-function CliConnectionPage({ store, context, target, connector, isCurrent, clipboard, attempt, setAttempt, onClose }: {
+function CliConnectionPage({ store, context, connector, isCurrent, clipboard, attempt, setAttempt, onClose }: {
   store: BotStore;
   context: BotContextV1;
-  target: ConnectionBotTarget;
   connector: BotCliConnector;
   isCurrent: () => boolean;
   clipboard?: PluginClipboard;
@@ -222,7 +230,10 @@ function CliConnectionPage({ store, context, target, connector, isCurrent, clipb
         if (!result || !("state" in result)) return;
         if (result.state === "pending") return attemptNotices.pending;
         setAttempt(null);
-        await readView(signal);
+        const latest = await readView(signal);
+        if (result.state === "connected" && latest?.state === "reauthorize") {
+          return "飞书应用已创建，请点击下方按钮继续完成个人账号授权。";
+        }
         return attemptNotices[result.state];
       } catch (error) {
         if (current(signal)) return cliError(error, action === "cancel" ? "无法取消授权，请重试。" : "无法检查授权状态，请重试。");
@@ -305,28 +316,15 @@ function CliConnectionPage({ store, context, target, connector, isCurrent, clipb
         setPatOpen(false);
         setAttempt(null);
         setView({ state: "ready", connection: result.connection });
-        return "GitHub Token 登录成功，已自动启用。";
+        return "GitHub Token 登录成功，全部 Bot 已自动启用。";
       } catch (error) {
         if (current(signal)) return cliError(error, "Token 登录失败，请确认格式和权限后重试。");
       }
     });
   }
 
-  function toggleForBot(connection: BotCliConnection, enabled: boolean) {
-    run(async signal => {
-      try {
-        const result = await request({ action: "toggle", connector, revision: connection.revision, enabled }, signal);
-        if (result?.action !== "toggle" || !current(signal)) return;
-        setView({ state: "ready", connection: result.connection });
-        return enabled ? `已为「${target.displayName}」启用 ${meta.title}。` : `已为「${target.displayName}」停用 ${meta.title}。`;
-      } catch (error) {
-        if (current(signal)) return cliError(error, "无法更新启用状态，请刷新后重试。");
-      }
-    });
-  }
-
   function confirmDisconnect(connection: BotCliConnection) {
-    Alert.alert(`断开 ${meta.title}？`, `将删除当前账号在此节点上的 ${meta.title} 登录状态，该节点上你的所有 Bot 都将停止访问 ${meta.title}。`, [
+    Alert.alert(`断开 ${meta.title}？`, `将删除当前账号的 ${meta.title} 登录状态，你的所有 Bot 都将停止访问 ${meta.title}。`, [
       { text: "取消", style: "cancel" },
       {
         text: "断开",
@@ -349,134 +347,157 @@ function CliConnectionPage({ store, context, target, connector, isCurrent, clipb
 
   const connection = view.state === "ready" ? view.connection : null;
   const connected = connection?.state === "connected";
-  const Icon = meta.icon;
+  const heroStatus = view.state === "loading"
+    ? { label: "同步中…", tone: "muted" as const }
+    : !connection
+      ? { label: "未连接", tone: "idle" as const }
+      : connected
+        ? { label: "已连接 · 全部 Bot 可用", tone: "connected" as const }
+        : { label: "待完成授权", tone: "warn" as const };
 
-  return <CliLayout title={meta.title} target={target} onClose={onClose}
-    trailing={<ActionButton label="刷新" size="sm" disabled={busy} onPress={refresh} />}>
-    <ManagementHero title={meta.title} subtitle={meta.subtitle}
-      leading={<ManagementTile><Icon size={18} color={colors.textSecondary} /></ManagementTile>} />
-    {notice ? <Hint accessibilityLiveRegion="polite">{notice}</Hint> : null}
-
-    {attempt ? (
-      <ManagementGroup title="等待授权完成">
-        {attempt.challenge.kind === "device_code" ? (
-          <View style={{ padding: metrics.space.md, gap: metrics.space.sm }}>
-            <Text style={text(fonts.tiny, { color: colors.textSecondary, weight: "600" })}>GitHub 设备验证码</Text>
-            <Card style={{ alignItems: "center", paddingVertical: metrics.space.md }}>
-              <Text selectable style={text(fonts.header, { color: colors.text, weight: "700", mono: true, letterSpacing: 2 })}>
-                {attempt.challenge.userCode}
-              </Text>
-            </Card>
-            <ActionButton
-              label={clipboard ? "复制验证码并打开 GitHub" : "打开 GitHub 输入验证码"}
-              variant="primary"
-              disabled={busy}
-              onPress={() => openDeviceCode(attempt.challenge.kind === "device_code" ? attempt.challenge.userCode : "",
-                attempt.challenge.kind === "device_code" ? attempt.challenge.verificationUrl : "")}
-            />
-          </View>
-        ) : null}
-        {attempt.challenge.kind === "url" ? (
-          <ManagementRow label="打开授权页面" disabled={busy}
-            onPress={() => { void Linking.openURL(attempt.challenge.kind === "url" ? attempt.challenge.url : ""); }} />
-        ) : null}
-        {(attempt.challenge.kind === "qr" || (attempt.challenge.kind === "url" && attempt.challenge.qrPngBase64)) ? (
-          <View style={{ padding: metrics.space.md, alignItems: "center" }}>
-            <Image
-              accessibilityLabel={`${meta.title} 登录二维码`}
-              source={{ uri: `data:image/png;base64,${attempt.challenge.kind === "qr" ? attempt.challenge.qrPngBase64 : attempt.challenge.qrPngBase64!}` }}
-              style={{ width: 184, height: 184 }}
-            />
-          </View>
-        ) : null}
-        <ManagementRow label="检查授权结果" disabled={busy} onPress={() => settle("status")} />
-        <ManagementRow label="取消本次授权" disabled={busy} onPress={() => settle("cancel")} />
-      </ManagementGroup>
-    ) : null}
-
-    {view.state === "loading" && !attempt ? <Hint accessibilityLiveRegion="polite">正在读取连接状态…</Hint> : null}
-    {view.state === "error" ? <Hint accessibilityLiveRegion="polite">{view.message}</Hint> : null}
-
-    {view.state === "ready" ? <>
-      <ManagementGroup title={meta.accountTitle} hint={meta.accountHint}>
-        <ManagementRow
-          label={connection?.label ?? "未连接"}
-          value={connection ? (connected ? "已连接" : "需重新授权") : undefined}
-        />
-        {connection ? (
-          <ManagementRow
-            label="在此 Bot 中启用"
-            subtitle={connected ? "开启后此 Bot 可直接读写对应资源" : "重新授权后恢复可用"}
-            value={
-              <CodexSwitch
-                accessibilityLabel={`在此 Bot 中启用 ${meta.title}`}
-                value={connection.enabledForBot}
-                disabled={busy || !!attempt || !connected}
-                onValueChange={value => toggleForBot(connection, value)}
-              />
-            }
-          />
-        ) : null}
-      </ManagementGroup>
-
-      <ActionButton
-        label={connection ? meta.reconnect : meta.connect}
-        variant="primary"
-        disabled={busy || !!attempt}
-        onPress={startLogin}
+  return (
+    <ConnectorPage
+      title={meta.title}
+      onBack={onClose}
+      refreshing={busy}
+      onRefresh={refresh}
+      trailing={<ConnectorHeaderPill label="刷新" disabled={busy} onPress={refresh} />}
+    >
+      <ConnectorDetailHero
+        icon={connector}
+        title={meta.title}
+        subtitle={meta.subtitle}
+        statusLabel={heroStatus.label}
+        statusTone={heroStatus.tone}
       />
 
-      {connector === "github" ? (
-        <ManagementGroup title="使用 Personal Access Token（可选）"
-          hint="适合自动化账号或无浏览器环境，Token 会加密保存在节点目录中。">
-          <ManagementRow
-            label={patOpen ? "收起 Token 登录" : "使用 Personal Access Token 连接"}
-            expanded={patOpen}
-            disabled={busy || !!attempt}
-            onPress={() => setPatOpen(open => !open)}
-          />
-          {patOpen ? (
-            <View style={{ padding: metrics.space.md, gap: metrics.space.sm }}>
-              <TextInput
-                accessibilityLabel="GitHub Personal Access Token"
-                placeholder="ghp_... 或 github_pat_..."
-                placeholderTextColor={colors.textTertiary}
-                value={patInput}
-                onChangeText={setPatInput}
-                autoCapitalize="none"
-                autoCorrect={false}
-                secureTextEntry
-                editable={!busy && !attempt}
-                style={{
-                  minHeight: 44,
-                  paddingHorizontal: metrics.space.md,
-                  borderRadius: metrics.radius.card,
-                  borderWidth: 1,
-                  borderColor: colors.border,
-                  color: colors.text,
-                  backgroundColor: colors.bgElevated,
-                  fontSize: fonts.body,
-                }}
-              />
+      {notice ? <Hint accessibilityLiveRegion="polite">{notice}</Hint> : null}
+
+      {attempt ? (
+        <ConnectorInfoCard title="等待授权完成">
+          {attempt.challenge.kind === "device_code" ? (
+            <View style={{ padding: metrics.space.lg, gap: metrics.space.md }}>
+              <Text style={text(fonts.tiny, { color: colors.textSecondary, weight: "600", textAlign: "center" })}>
+                GitHub 设备验证码
+              </Text>
+              <Card style={{ alignItems: "center", paddingVertical: metrics.space.md }}>
+                <Text selectable style={text(fonts.large, { color: colors.text, weight: "700", mono: true, letterSpacing: 3 })}>
+                  {attempt.challenge.userCode}
+                </Text>
+              </Card>
               <ActionButton
-                label="使用 Token 登录"
-                variant="secondary"
-                disabled={busy || !!attempt || patInput.trim().length < 10}
-                onPress={submitPat}
+                label={clipboard ? "复制验证码并打开 GitHub" : "打开 GitHub 输入验证码"}
+                variant="primary"
+                disabled={busy}
+                onPress={() => openDeviceCode(
+                  attempt.challenge.kind === "device_code" ? attempt.challenge.userCode : "",
+                  attempt.challenge.kind === "device_code" ? attempt.challenge.verificationUrl : "",
+                )}
               />
             </View>
           ) : null}
-        </ManagementGroup>
+          {attempt.challenge.kind === "url" ? (
+            <ConnectorCardRow
+              label="打开授权页面"
+              subtitle="将在浏览器或对应客户端中打开"
+              disabled={busy}
+              onPress={() => { void Linking.openURL(attempt.challenge.kind === "url" ? attempt.challenge.url : ""); }}
+            />
+          ) : null}
+          {(attempt.challenge.kind === "qr" || (attempt.challenge.kind === "url" && attempt.challenge.qrPngBase64)) ? (
+            <View style={{ padding: metrics.space.lg, alignItems: "center" }}>
+              <View style={{ padding: 14, borderRadius: 16, backgroundColor: "#FFFFFF" }}>
+                <Image
+                  accessibilityLabel={`${meta.title} 登录二维码`}
+                  source={{ uri: `data:image/png;base64,${attempt.challenge.kind === "qr" ? attempt.challenge.qrPngBase64 : attempt.challenge.qrPngBase64!}` }}
+                  style={{ width: 184, height: 184 }}
+                />
+              </View>
+            </View>
+          ) : null}
+          <ConnectorCardRow label="检查授权结果" divider disabled={busy} onPress={() => settle("status")} />
+          <ConnectorCardRow label="取消本次授权" divider disabled={busy} onPress={() => settle("cancel")} />
+        </ConnectorInfoCard>
       ) : null}
 
-      {connection ? (
-        <ActionButton
-          label={meta.disconnect}
-          variant="danger"
-          disabled={busy || !!attempt}
-          onPress={() => confirmDisconnect(connection)}
-        />
+      {view.state === "loading" && !attempt ? <Hint accessibilityLiveRegion="polite">正在读取连接状态…</Hint> : null}
+      {view.state === "error" ? <Hint accessibilityLiveRegion="polite">{view.message}</Hint> : null}
+
+      {view.state === "ready" ? (
+        <>
+          <ConnectorInfoCard title={meta.accountTitle} hint={meta.accountHint}>
+            <ConnectorCardRow
+              label={connection?.label ?? "未连接"}
+              subtitle={connection ? (connected ? "当前账号下所有 Bot 均可直接使用" : "完成授权后将自动生效") : "连接后即可在全部 Bot 对话中使用"}
+              value={
+                connection ? (
+                  <ConnectorStatusBadge label={connected ? "已连接" : "需授权"} tone={connected ? "connected" : "warn"} />
+                ) : undefined
+              }
+            />
+          </ConnectorInfoCard>
+
+          <ActionButton
+            label={connection ? meta.reconnect : meta.connect}
+            variant={connected ? "secondary" : "primary"}
+            disabled={busy || !!attempt}
+            onPress={startLogin}
+          />
+
+          {connector === "github" ? (
+            <ConnectorInfoCard
+              title="使用 Personal Access Token（可选）"
+              hint="适合自动化账号或无浏览器环境，Token 会按账号加密保存。"
+            >
+              <ConnectorCardRow
+                label={patOpen ? "收起 Token 登录" : "使用 Personal Access Token 连接"}
+                disabled={busy || !!attempt}
+                onPress={() => setPatOpen(open => !open)}
+              />
+              {patOpen ? (
+                <View style={{ padding: metrics.space.lg, gap: metrics.space.sm }}>
+                  <TextInput
+                    accessibilityLabel="GitHub Personal Access Token"
+                    placeholder="ghp_... 或 github_pat_..."
+                    placeholderTextColor={colors.textTertiary}
+                    value={patInput}
+                    onChangeText={setPatInput}
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    secureTextEntry
+                    editable={!busy && !attempt}
+                    style={{
+                      minHeight: 44,
+                      paddingHorizontal: metrics.space.md,
+                      borderRadius: metrics.radius.card,
+                      borderWidth: 1,
+                      borderColor: colors.border,
+                      color: colors.text,
+                      backgroundColor: colors.bg,
+                      fontSize: fonts.body,
+                    }}
+                  />
+                  <ActionButton
+                    label="使用 Token 登录"
+                    variant="secondary"
+                    disabled={busy || !!attempt || patInput.trim().length < 10}
+                    onPress={submitPat}
+                  />
+                </View>
+              ) : null}
+            </ConnectorInfoCard>
+          ) : null}
+
+          {connection ? (
+            <ActionButton
+              label={meta.disconnect}
+              variant="danger"
+              disabled={busy || !!attempt}
+              onPress={() => confirmDisconnect(connection)}
+            />
+          ) : null}
+        </>
       ) : null}
-    </> : null}
-  </CliLayout>;
+    </ConnectorPage>
+  );
 }
