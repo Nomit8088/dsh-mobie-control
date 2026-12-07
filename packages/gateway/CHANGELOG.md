@@ -4,6 +4,7 @@
 
 ## Unreleased
 
+- 新增 Admin 专属 Mac mini 电脑控制权限门控（`permissions.computer?: boolean`，无破坏性 Schema 迁移，兼容 Schema 17）：`POST /api/v1/admin/bot-accounts/<accountId>` 与账号详情「Bot 权限」表单仅在目标账号为 `admin` 且节点上报 `capabilities.computer === true` 时显示并允许开启「电脑控制（仅 Admin）」，非管理员账号一律拒绝（`403 permission/denied`）；未开启时在 `BotNodePolicySnapshot` 序列化中省略该字段。[Mac 电脑控制设计](../../docs/bot/mac-computer.md)
 - 彻底剥离 Gateway 侧 GitHub App 连接器逻辑（SQLite schema 升级至 17，迁移自动删除 `platform_connections`、`platform_connection_attempts` 与 `platform_connection_grants` 表）：移除 `/api/v1/app/connections`、`/api/v1/connectors/github/callback`、`/api/v1/bot-nodes/connections/search` 及 `CETUS_GITHUB_APP_*` / `CETUS_CONNECTOR_ENCRYPTION_KEY_FILE` 配置；保留账号级 `accountPolicy.permissions.connectors` 总开关，所有应用连接器（GitHub `gh` CLI、Google、飞书、企业微信）与自定义远程 MCP 统一迁至 Bot 节点侧运行。[连接器边界](../../docs/gateway/operations.md#应用连接器架构说明) · [Bot 连接器架构](../../docs/bot/architecture.md#11-连接应用)
 - 重构 Gateway Bot 治理为账号级权限、模型池分配与 UTC 配额管理（SQLite schema 升级至 16）：
   - 移除静态官方 Bot 目录、模板表（`platform_bot_personal_nodes` / `platform_bot_personal_accounts`）与 `bot.grant.set`，全部远程 Bot 均由用户自建。

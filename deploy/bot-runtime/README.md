@@ -111,6 +111,36 @@
 - 支持 `none`、`bearer`、`headers` 与 **OAuth 2.1**（PKCE S256 + RFC 9728 / RFC 8414 自动发现 + RFC 7591 动态注册（按服务端能力自动选用 `none` / `client_secret_post`）+ SEP-991 CIMD，自动刷新令牌）。需启用远程 MCP OAuth 时，在反代暴露 `/oauth/mcp/callback`（关闭访问日志）与 `/oauth/mcp/client-metadata.json`（见 [Caddyfile.bot.example](./Caddyfile.bot.example)）。App 内置 Notion、Atlassian、Linear、Vercel、Cloudflare、Sentry、Supabase、Context7 与 DeepWiki 一键预设。
 - 所有远程 MCP 均强制 HTTPS 并经过 DNS 与反 SSRF 校验（禁止 loopback / 私网 / 元数据地址）。连接就绪后自动发现并挂载该 MCP 的全部读写工具（`mcp_<slug>_<tool>`）。[App 使用](../../docs/app/usage.md#连接应用)
 
+## Admin 专属 Mac mini 宿主机电脑控制桥接（可选）
+
+若在 macOS 宿主机搭配 [`@dsh-mobile/mac-computer-daemon`](../../packages/mac-computer-daemon/package.json) 启用 Admin 专属电脑控制（完整架构与三层硬锁见[Mac mini 电脑控制设计](../../docs/bot/mac-computer.md)），容器桥接与宿主机守护进程按以下边界配置：
+
+1. **宿主机仅回环映射 `8789`（严禁加入 `tailscale serve` 或 Caddy）**：
+   - 在容器编排 `ports` 中仅新增 `"127.0.0.1:8789:8789"`（参见 [docker-compose.yml](./docker-compose.yml)）；
+   - 核对 `tailscale serve status` 仍仅暴露 `8788`，绝不暴露 `8789`；
+   - 容器桥接服务同时拒绝任何携带 `X-Forwarded-For` 或 `Forwarded` 头的升级请求，并强制 `X-Cetus-Computer-Protocol: 1` 与 256-bit Bearer 常量时间鉴权。
+2. **`bots.json` 最小容器桥接配置**（仅在 Docker/Colima bridge 端口转发场景显式开启 `allowContainerBind: true` 以允许容器内绑定 `0.0.0.0`，任意非回环公网/LAN/Tailnet IP 仍被硬拒绝）：
+   ```json
+   {
+     "computer": {
+       "enabled": true,
+       "ownerAccountId": "acc_<唯一-admin-account-id>",
+       "internalListenHost": "0.0.0.0",
+       "internalListenPort": 8789,
+       "allowContainerBind": true,
+       "authTokenEnv": "BOT_COMPUTER_AUTH_TOKEN",
+       "maxSteps": 30,
+       "maxImageHistorySteps": 3,
+       "execEnabled": true
+     }
+   }
+   ```
+   - 若将 256-bit 共享密钥以最小权限只读文件挂载入容器，也可用 `"authTokenFile": "/etc/cetus-bot-computer/auth.token"` 替代 `"authTokenEnv"`；使用 `authTokenEnv` 时，建议将密钥仅写入 macOS 内盘 `0600` 文件（如 `~/.cetus-computer-daemon/bridge.env`）供宿主机 `docker compose` 读取，`entrypoint.mjs` 读取后会立即清除该环境变量防止被子进程继承，**严禁将共享密钥明文写入仓库或未加密外置盘**。
+   - 若需启用 Layer 2 视觉 GUI 控制，请同时在 `bots.json` 顶层 `models[]` 中为已验证的视觉模型声明 `"inputModalities": ["text", "image"]`。
+3. **宿主机 `mac-computer-daemon` 脱敏配置模板**：
+   - 参见 [mac-computer-daemon.config.example.json](./mac-computer-daemon.config.example.json)（省略 `streamBindHost` 时自动探测本机 Tailscale `utun` IPv4，默认监听 `18790`；禁止放进仓库或公开目录）。
+   - 使用 `node packages/mac-computer-daemon/lib/index.js --init-token` 在内盘 `~/.cetus-computer-daemon/auth.token`（`0600`）初始化共享密钥，用 `--print-spki` 核对自签 TLS SPKI 指纹。
+
 ## 一致性在线备份与恢复
 
 使用 Node 24 内置 `node:sqlite` 对运行中的 `ledger.sqlite` 与 `mastra.sqlite` 生成一致性快照并执行 `PRAGMA integrity_check`：

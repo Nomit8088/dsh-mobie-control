@@ -77,7 +77,14 @@ export interface BotComputerConfig {
     readonly ownerAccountId: string;
     readonly internalListenHost?: string;
     readonly internalListenPort?: number;
+    /**
+     * Explicit opt-in for Docker/Colima container bridge port forwarding (`127.0.0.1:8789:8789`).
+     * Default `false`. Only when `true` is `internalListenHost: "0.0.0.0"` permitted;
+     * arbitrary non-loopback public/LAN IPs are always rejected.
+     */
+    readonly allowContainerBind?: boolean;
     readonly authTokenFile?: string;
+    readonly authTokenEnv?: string;
     readonly authToken?: string;
     readonly maxSteps?: number;
     readonly maxImageHistorySteps?: number;
@@ -88,6 +95,7 @@ export interface ResolvedBotComputerConfig {
     readonly ownerAccountId: string;
     readonly internalListenHost: string;
     readonly internalListenPort: number;
+    readonly allowContainerBind?: boolean;
     readonly authTokenFile?: string;
     readonly authToken: string;
     readonly maxSteps: number;
@@ -149,12 +157,20 @@ export interface ResolvedProviderCredentials {
     readonly api?: "chat" | "responses";
 }
 export declare function isLoopbackListenHost(host: unknown): host is string;
+/**
+ * Validates the listen host for the internal computer reverse bridge.
+ * Defaults to strict loopback (`127.0.0.1` / `::1` / `localhost`).
+ * Only when `allowContainerBind === true` is `"0.0.0.0"` additionally permitted
+ * (for container bridge forwarding mapped strictly to host `127.0.0.1:<port>`).
+ * Arbitrary public/LAN/Tailnet IPs and IPv6 wildcards remain unconditionally rejected.
+ */
+export declare function isAllowedComputerListenHost(host: unknown, allowContainerBind?: boolean): host is string;
 export declare function validateComputerSharedSecret(raw: unknown, label?: string): string;
 /**
  * Resolves and strictly validates the optional admin computer control configuration.
  * Returns `null` when `config.computer` is absent or `enabled !== true`.
  */
-export declare function resolveBotComputerConfig(config: BotRuntimeConfig): ResolvedBotComputerConfig | null;
+export declare function resolveBotComputerConfig(config: BotRuntimeConfig, env?: NodeJS.ProcessEnv): ResolvedBotComputerConfig | null;
 export declare function resolveBotBrowserConfig(config: BotRuntimeConfig): BotBrowserConfig;
 /**
  * Resolves effective account quotas from the Gateway-assigned account policy,

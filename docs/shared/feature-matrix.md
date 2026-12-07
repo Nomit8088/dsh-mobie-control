@@ -1,6 +1,6 @@
 # 功能现状与环境依赖
 
-状态：当前维护。源码基线为 App 0.6.11 / Android versionCode 25、Bridge 0.2.0、Gateway 0.0.0。环境结论以目标部署、实际宿主和设备记录为准。[发布规范](../releases.md)
+状态：当前维护。源码基线为 App 0.7.6 / Android versionCode 32、Bridge 0.2.0、Gateway 0.0.0。环境结论以目标部署、实际宿主和设备记录为准。[发布规范](../releases.md)
 
 ## 当前实现
 
@@ -24,6 +24,7 @@
 | 节点侧统一 CLI 连接器（GitHub `gh` / 飞书 / 企业微信） | 彻底剥离 Gateway 侧 GitHub 连接器（schema 17 自动删表）。GitHub 改用节点预装 `gh` CLI，支持 8 位设备码 OAuth 与 Personal Access Token 登录；飞书 `lark-cli` 与企业微信 `wecom-cli` 统一纳入 `bot/cli/connection`。登录态按账号在节点内共享并自动启用，支持单 Bot 开关与全量读写业务命令（无写审批）。自动化测试使用受控假 CLI 覆盖设备码、PAT、扫码、跨 Bot 共享、参数安全护栏与断开清理；真实上游服务与 Android 真机浏览器/扫码往返待验。[CLI 测试](../../packages/bot-runtime/test/cli-connectors.test.mjs) · [App 使用](../app/usage.md#连接应用) · [节点配置](../../deploy/bot-runtime/README.md#节点侧应用连接器与自定义远程-mcp) |
 | 节点侧 Google Workspace 读写连接器 | 节点侧 Google OAuth 升级为 Gmail（读/搜/发/草稿）、Calendar（读/搜/建/改/删）与 Drive（读/搜/建/改）全量读写（无写审批），兼容旧只读令牌；连接后自动对账号下全部 Bot 启用，支持单 Bot 开关与按服务微调。自动化测试覆盖 PKCE 回调、读写 API、刷新与撤销围栏；真实 Google OAuth 与真机待验。[Google 测试](../../packages/bot-runtime/test/google-api.test.mjs) · [App 使用](../app/usage.md#google) · [节点配置](../../deploy/bot-runtime/README.md#节点侧应用连接器与自定义远程-mcp) |
 | 自定义远程 MCP（OAuth 2.1 / Bearer / Headers） | 开放用户自定义远程 HTTPS MCP 服务，支持 `none`/`bearer`/`headers` 与 OAuth 2.1（PKCE S256、RFC 9728/8414 自动发现、RFC 7591 DCR、SEP-991 CIMD、自动刷新），自动发现并挂载全部读写工具（无写审批），严格执行公网 HTTPS 与反 SSRF 校验。自动化测试覆盖完整 OAuth 发现/注册/回调/刷新与工具执行闭环；真实公网第三方 MCP 服务与真机待验。[MCP 测试](../../packages/bot-runtime/test/mcp-connections.test.mjs) · [App 使用](../app/usage.md#自定义远程-mcp) · [节点配置](../../deploy/bot-runtime/README.md#节点侧应用连接器与自定义远程-mcp) |
+| Admin 专属 Mac mini 电脑控制（`bot/v1/computer`） | Gateway 仅允许 `role === "admin"` 开启 `permissions.computer`；`bot-runtime` 本地硬锁唯一 `ownerAccountId` 并通过仅宿主机回环映射的 `127.0.0.1:8789` 反向桥接内盘常驻的 `mac-computer-daemon` + 稳定签名 `CetusComputerHelper.app`（双虚拟屏 `1920×1080` + `1280×800 @ (1920, 0)`）；App `0.7.6`（`versionCode 32`）经原生 `BotComputerLocalProxy`（`127.0.0.1` 回环明文 + Tailnet P2P SPKI + 30s 一次性票据）支持横屏实时观看、触控板/直点人工接管、快捷键与红色急停。2026-12-07 已完成 M1–M4 部署（内盘守护进程、本机 `cetus-bot-runtime`、生产 Gateway 升级及 `0.7.6` 发布）与真机验收，核实 `mastra.sqlite` 零 base64 落库。[Mac 电脑控制设计](../bot/mac-computer.md) · [App 使用](../app/usage.md#mac-mini-电脑控制与实时屏幕仅-admin) |
 | 本地助手、手机控制、诊断 | 本地助手接入模型、设备文件和视觉控制，按资源授权，屏幕敏感内容在出站前遮罩。托管 App 未接线远端 DSH 或远端 Bot 手机控制。白名单诊断包由系统选择器保存。[手机控制](../app/device-control.md) |
 | APK 更新与版本管理 | 托管 App 从平台 Gateway 获取当前发布，核对签名清单和 APK 字节，再交 Android 检查覆盖安装。Gateway 管理台提供版本库存、制品发布、撤回和原操作核验。可选 Bearer 密钥支持自动创建或复用 App 草稿并暂存 APK。[APK 协议](protocol.md#apk-更新分发) · [发布规范](../releases.md) |
 

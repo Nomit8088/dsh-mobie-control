@@ -4,6 +4,12 @@
 
 ## Unreleased
 
+## 0.7.6 · 2026-12-07 · versionCode 32
+
+- 新增 **Admin 专属 Mac mini 电脑控制与实时屏幕（`bot/v1/computer`）**：
+  - 原生新增 `BotComputerLocalProxy.kt`（仅绑 `127.0.0.1:<ephemeralPort>`、单次 256-bit Nonce 换 `HttpOnly` Cookie、`PlatformGenerationGate` 代次围栏与 Tailnet SOCKS5 + SPKI 钉死透传，票据不暴露给 WebView JS）；`BotChatScreen` 顶栏仅对获授 `computer` 权限的管理员账号展示「电脑屏幕」状态胶囊与对话内缩略预览卡片，按需拉起内嵌 Tailscale 且普通账号完全不可见。
+  - 全屏横屏 `BotComputerModal` 支持只读观看、双指缩放平移、「接管电脑 / 交还 Bot」（挂起 Bot 防抢鼠、交还自动补拍续跑）、触控板与直点双模式、常用快捷键条、整句中文输入及红色「急停」一键中止回合与释键；锁屏/缺权/退权（`4008`）状态提示清晰并自动清理本地代理。[Mac 电脑控制设计](../../docs/bot/mac-computer.md) · [App 使用](../../docs/app/usage.md#mac-mini-电脑控制与实时屏幕仅-admin)
+- 构建与分发：基于 macOS 外置盘工具链生成签名 Release APK `cetus-0.7.6-vc32-release.apk`（`versionName='0.7.6'`、`versionCode='32'`、`111,131,797` 字节、SHA-256 `c7fae54eeb2fbdd8d2bd2eadab24f898524503e6fdae14410cec87a9053de5c5`、V2 签名证书 SHA-256 `8b57bfdadcca3036b7d380b4f8acc4e01e0d50f65af0c2aba072eca80d68ac26`），核实 `cetus_network_security_config.xml` 全局禁明文仅放行 `127.0.0.1`；已发布至 Gateway（`release_4a504729-372a-41b8-9de2-2e9fb081ee81`，操作 ID `rop_8lkvvbk7FtUxuYbc`），匿名清单与 `HEAD` 校验通过，真机更新并完成端到端实测验收。
 - 修复 App 冷启动时 Bot 最近会话缓存被清空的问题。再次打开已有会话时先显示本机加密文字历史，连上节点后在当前页面刷新。
 - 修复电脑前台已连接时后台长连接仍显示「电脑未连接，等待重试」的问题。Android 原生模块将登录授权的布尔结果返回给 JS，使后台连接可以绑定当前登录并启动服务。
 - 重构 Bot 应用连接器为纯粹的账号级体验与现代应用列表界面，彻底移除对 Gateway 连接器接口的依赖：

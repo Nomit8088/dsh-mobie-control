@@ -9,7 +9,7 @@ Cetus 是原生 Android App，通过内嵌 Tailscale 直连 DSH 主机插件。�
 | 模块 | 源码与开发入口 | 当前源码版本 | Tag 规则 | 当前文档 |
 | --- | --- | --- | --- | --- |
 | DSH 插件 | [@dsh-mobile/bridge](packages/dsh-mobile-bridge/README.md) | 0.2.0 | `bridge/vX.Y.Z` | [插件文档](docs/bridge/README.md) |
-| Android App | [@dsh-mobile/mobile](apps/mobile/README.md) | 0.7.4 / Android versionCode 30 | `app/vX.Y.Z` | [App 文档](docs/app/README.md) |
+| Android App | [@dsh-mobile/mobile](apps/mobile/README.md) | 0.7.6 / Android versionCode 32 | `app/vX.Y.Z` | [App 文档](docs/app/README.md) |
 | Gateway | [@dsh-mobile/gateway](packages/gateway/README.md) | 0.0.0 | `gateway/vX.Y.Z` | [网关文档](docs/gateway/README.md) |
 
 源码版本、APK 构建号与发布记录分别维护。新设备通过 Gateway 平台登记，当前 App 登录后统一使用 `mobile/v3`。运行前按[平台准入](docs/shared/platform.md#生产准入与验收)核对宿主能力；签名、发布和安装见[发布规范](docs/releases.md)。

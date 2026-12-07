@@ -86,8 +86,9 @@ Release APK 继续使用 [build-android.sh](../../tools/android-env/build-androi
 | 位置 / 对象 | 用途与说明 |
 | --- | --- |
 | 镜像 `cetus-bot-runtime:local` | 基于 [deploy/bot-runtime/Dockerfile](../../deploy/bot-runtime/Dockerfile) 构建的 `arm64` 镜像（非 root `10001:10001`、Playwright Chromium Headless Shell rev 1255，预装 `gh`、`lark-cli`、`wecom-cli`） |
-| `/Volumes/EXT-1TB/docker/bot-runtime/docker-compose.yml` | 单写者容器编排（`read_only: true`、`cap_drop: [ALL]`、`no-new-privileges:true`），宿主机仅回环绑定 `127.0.0.1:8788`；本机 `tailscale serve` 把它暴露到 tailnet |
-| `/Volumes/EXT-1TB/docker/bot-runtime/config/` | `bots.json`（对接 `https://www.timonstack.cloud`，含静态 `assistant` 与个人 Bot 模板 `personal-template`，`publicEndpoint` 预置 `wss://bot.timonstack.cloud/bot/v1`）与测试节点密钥 `node-ed25519.pem`（`noowners` VirtioFS 下 `0644` 供容器只读读取） |
+| `/Volumes/EXT-1TB/docker/bot-runtime/docker-compose.yml` | 单写者容器编排（`read_only: true`、`cap_drop: [ALL]`、`no-new-privileges:true`），宿主机仅回环绑定 `127.0.0.1:8788`（`/bot/v1`，由本机 `tailscale serve` 暴露到 tailnet）与 `127.0.0.1:8789`（Admin 专属 `mac-computer-daemon` 反向桥接，**严禁加入 `tailscale serve`**）；通过宿主机 `env_file` 读取内盘 `~/.cetus-computer-daemon/bridge.env`（`0600`），外置盘零共享密钥落盘 |
+| `/Volumes/EXT-1TB/docker/bot-runtime/config/` | `bots.json`（对接 `https://www.timonstack.cloud`，`publicEndpoint` 为 `wss://bot.timonstack.cloud/bot/v1`，启用 `computer` 唯一 admin 硬锁与 `allowContainerBind: true`，并在顶层 `models[]` 为 `magpie/codex/gpt-6.2-sol` / `gpt-6.2-astra` 声明 `inputModalities: ["text", "image"]`）与节点密钥 `node-ed25519.pem`（`noowners` VirtioFS 下 `0644` 供容器只读读取） |
+| `~/.cetus-computer-daemon/`（内盘 APFS） | Mac mini 宿主机 `mac-computer-daemon` 独立运行目录（`0700`）：含 `auth.token`（`0600`）、`bridge.env`（`0600`）、`config.json`（`0600`）、`tls/` 自签 SPKI 证书、`audit.jsonl`、`logs/` 以及经 `pnpm deploy --prod` 部署的 `runtime/`（含稳定签名 `CetusComputerHelper.app`，避免 `launchd` 访问外置盘触发 Removable Volume TCC 阻断与 USB 休眠风险），由 `~/Library/LaunchAgents/dev.cetus.mac-computer-daemon.plist` 常驻托管并仅监听 Tailnet `100.102.47.126:18790` |
 | `/Volumes/EXT-1TB/docker/bot-runtime/bot.env` | 模型供应商密钥占位符（当前留空；填入本地测试 Key 或启用本机 Ollama 后重启即可生效） |
 | Docker 命名卷 `cetus_bot_runtime_data` | Colima Linux VM 内部 `ext4` 卷（物理存储仍在 `/Volumes/EXT-1TB`），保障 `ledger.sqlite` / `mastra.sqlite` 的 WAL 与 `10001:10001` 权限 |
 | `/Volumes/EXT-1TB/docker/bot-runtime/backup.sh` | 调用容器内 `deploy/bot-runtime/backup-sqlite.mjs` 生成一致性双库快照并导出至 `backups/` |

@@ -222,6 +222,10 @@ async function main() {
       },
     },
   });
+  // Scrub computer bridge shared secret env var after resolution so child CLIs/Chromium never inherit it.
+  if (config.computer?.enabled && config.computer.authTokenEnv) {
+    delete process.env[config.computer.authTokenEnv.trim()];
+  }
 
   let shuttingDown = false;
   const shutdown = async signal => {
@@ -249,8 +253,11 @@ async function main() {
     ...(mailOptions ? ["qq-mail"] : []),
     ...(mcpOptions ? ["mcp"] : []),
   ];
+  const computerBridgeInfo = runtime.computerBridge
+    ? `${runtime.computerBridge.host}:${runtime.computerBridge.port}`
+    : "off";
   process.stderr.write(
-    `[bot-runtime] listening on ${listening.url} (nodeId=${config.nodeId}, keyFingerprint=${nodeKeyPair.fingerprint.slice(0, 16)}..., connectors=${enabledConnectors.join(",") || "none"})\n`,
+    `[bot-runtime] listening on ${listening.url} (nodeId=${config.nodeId}, keyFingerprint=${nodeKeyPair.fingerprint.slice(0, 16)}..., connectors=${enabledConnectors.join(",") || "none"}, computerBridge=${computerBridgeInfo})\n`,
   );
 }
 

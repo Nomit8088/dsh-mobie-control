@@ -1,0 +1,32 @@
+{
+  "dataDir": "/Users/<your-mac-user>/.cetus-computer-daemon",
+  "authTokenFile": "/Users/<your-mac-user>/.cetus-computer-daemon/auth.token",
+  "reverseBridgeUrl": "ws://127.0.0.1:8789/internal/computer/v1",
+  "streamPort": 18790,
+  "preventSleep": true,
+  "execEnabled": true,
+  "display": {
+    "primaryWidth": 1920,
+    "primaryHeight": 1080,
+    "botWidth": 1280,
+    "botHeight": 800
+  },
+  "stream": {
+    "watchFps": 4,
+    "watchQuality": 0.58,
+    "takeoverFps": 10,
+    "takeoverQuality": 0.65
+  },
+  "control": {
+    "hidYieldSeconds": 3,
+    "hidWaitTimeoutMs": 15000,
+    "ticketTtlMs": 30000,
+    "bridgeDisconnectGraceMs": 15000
+  },
+  "exec": {
+    "defaultTimeoutMs": 30000,
+    "maxTimeoutMs": 120000,
+    "maxOutputBytes": 32768
+  },
+  "extraBlockedBundleIds": []
+}

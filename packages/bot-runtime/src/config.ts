@@ -122,7 +122,14 @@ export interface BotComputerConfig {
   readonly ownerAccountId: string;
   readonly internalListenHost?: string;
   readonly internalListenPort?: number;
+  /**
+   * Explicit opt-in for Docker/Colima container bridge port forwarding (`127.0.0.1:8789:8789`).
+   * Default `false`. Only when `true` is `internalListenHost: "0.0.0.0"` permitted;
+   * arbitrary non-loopback public/LAN IPs are always rejected.
+   */
+  readonly allowContainerBind?: boolean;
   readonly authTokenFile?: string;
+  readonly authTokenEnv?: string;
   readonly authToken?: string;
   readonly maxSteps?: number;
   readonly maxImageHistorySteps?: number;
@@ -134,6 +141,7 @@ export interface ResolvedBotComputerConfig {
   readonly ownerAccountId: string;
   readonly internalListenHost: string;
   readonly internalListenPort: number;
+  readonly allowContainerBind?: boolean;
   readonly authTokenFile?: string;
   readonly authToken: string;
   readonly maxSteps: number;
@@ -298,6 +306,21 @@ export function isLoopbackListenHost(host: unknown): host is string {
   return LOOPBACK_HOSTS.has(host.trim().toLowerCase());
 }
 
+/**
+ * Validates the listen host for the internal computer reverse bridge.
+ * Defaults to strict loopback (`127.0.0.1` / `::1` / `localhost`).
+ * Only when `allowContainerBind === true` is `"0.0.0.0"` additionally permitted
+ * (for container bridge forwarding mapped strictly to host `127.0.0.1:<port>`).
+ * Arbitrary public/LAN/Tailnet IPs and IPv6 wildcards remain unconditionally rejected.
+ */
+export function isAllowedComputerListenHost(host: unknown, allowContainerBind = false): host is string {
+  if (isLoopbackListenHost(host)) return true;
+  if (allowContainerBind === true && typeof host === "string" && host.trim() === "0.0.0.0") {
+    return true;
+  }
+  return false;
+}
+
 export function validateComputerSharedSecret(raw: unknown, label = "computer.authToken"): string {
   if (typeof raw !== "string") {
     throw new BotError("protocol/args-invalid", `${label} must be a string`);
@@ -319,7 +342,10 @@ export function validateComputerSharedSecret(raw: unknown, label = "computer.aut
  * Resolves and strictly validates the optional admin computer control configuration.
  * Returns `null` when `config.computer` is absent or `enabled !== true`.
  */
-export function resolveBotComputerConfig(config: BotRuntimeConfig): ResolvedBotComputerConfig | null {
+export function resolveBotComputerConfig(
+  config: BotRuntimeConfig,
+  env: NodeJS.ProcessEnv = process.env,
+): ResolvedBotComputerConfig | null {
   const raw = config.computer;
   if (raw === undefined) return null;
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
@@ -328,12 +354,18 @@ export function resolveBotComputerConfig(config: BotRuntimeConfig): ResolvedBotC
   if (typeof raw.enabled !== "boolean") {
     throw new BotError("protocol/args-invalid", "computer.enabled must be a boolean");
   }
+  if (raw.allowContainerBind !== undefined && typeof raw.allowContainerBind !== "boolean") {
+    throw new BotError("protocol/args-invalid", "computer.allowContainerBind must be a boolean");
+  }
+  const allowContainerBind = raw.allowContainerBind ?? false;
 
   const hostRaw = raw.internalListenHost ?? DEFAULT_COMPUTER_INTERNAL_LISTEN_HOST;
-  if (!isLoopbackListenHost(hostRaw)) {
+  if (!isAllowedComputerListenHost(hostRaw, allowContainerBind)) {
     throw new BotError(
       "protocol/args-invalid",
-      `computer.internalListenHost must be loopback (127.0.0.1 / ::1 / localhost), got "${String(hostRaw)}"`,
+      allowContainerBind
+        ? `computer.internalListenHost must be loopback (127.0.0.1 / ::1 / localhost) or 0.0.0.0 when allowContainerBind is true, got "${String(hostRaw)}"`
+        : `computer.internalListenHost must be loopback (127.0.0.1 / ::1 / localhost), got "${String(hostRaw)}"`,
     );
   }
   const internalListenHost = hostRaw.trim().toLowerCase();
@@ -373,6 +405,9 @@ export function resolveBotComputerConfig(config: BotRuntimeConfig): ResolvedBotC
   if (raw.authTokenFile !== undefined && (typeof raw.authTokenFile !== "string" || raw.authTokenFile.trim().length === 0)) {
     throw new BotError("protocol/args-invalid", "computer.authTokenFile must be a non-empty string when provided");
   }
+  if (raw.authTokenEnv !== undefined && (typeof raw.authTokenEnv !== "string" || !/^[A-Z0-9_]+$/i.test(raw.authTokenEnv.trim()))) {
+    throw new BotError("protocol/args-invalid", "computer.authTokenEnv must be a valid environment variable name when provided");
+  }
   if (raw.authToken !== undefined) {
     validateComputerSharedSecret(raw.authToken, "computer.authToken");
   }
@@ -402,8 +437,15 @@ export function resolveBotComputerConfig(config: BotRuntimeConfig): ResolvedBotC
       );
     }
     authToken = validateComputerSharedSecret(fileText, "computer.authTokenFile");
+  } else if (raw.authTokenEnv !== undefined) {
+    const envName = raw.authTokenEnv.trim();
+    const envValue = env[envName];
+    if (envValue === undefined || envValue.trim().length === 0) {
+      throw new BotError("protocol/args-invalid", `computer.authTokenEnv "${envName}" is not set or empty`);
+    }
+    authToken = validateComputerSharedSecret(envValue, `computer.authTokenEnv(${envName})`);
   } else {
-    throw new BotError("protocol/args-invalid", "computer.enabled requires authToken or authTokenFile");
+    throw new BotError("protocol/args-invalid", "computer.enabled requires authToken, authTokenFile, or authTokenEnv");
   }
 
   return {
@@ -411,6 +453,7 @@ export function resolveBotComputerConfig(config: BotRuntimeConfig): ResolvedBotC
     ownerAccountId: raw.ownerAccountId,
     internalListenHost,
     internalListenPort,
+    allowContainerBind,
     ...(raw.authTokenFile !== undefined ? { authTokenFile: raw.authTokenFile } : {}),
     authToken,
     maxSteps,

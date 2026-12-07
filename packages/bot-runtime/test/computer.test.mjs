@@ -30,6 +30,7 @@ import {
   mountAdminComputerTools,
   nodeSha256Hex,
   projectUserBotDescriptor,
+  resolveBotComputerConfig,
   signBotEnvelope,
   validateBotRuntimeConfig,
 } from "../lib/index.js";
@@ -616,15 +617,98 @@ describe("M2 Mac mini computer control (config, bridge, isolation, vision loop, 
       computer: { enabled: true, ownerAccountId: ADMIN_ACCOUNT_ID, authTokenFile: tokenFile },
     });
 
-    // Rejects non-loopback internalListenHost
-    for (const host of ["0.0.0.0", "100.102.47.126", "192.168.1.5", "example.com"]) {
+    // Rejects non-loopback internalListenHost when allowContainerBind is omitted or false
+    for (const host of ["0.0.0.0", "::", "100.102.47.126", "192.168.1.5", "example.com"]) {
       assert.throws(() =>
         validateBotRuntimeConfig({
           ...base,
           computer: { enabled: true, ownerAccountId: ADMIN_ACCOUNT_ID, internalListenHost: host, authToken: STRONG_SECRET },
         }),
       );
+      assert.throws(() =>
+        validateBotRuntimeConfig({
+          ...base,
+          computer: {
+            enabled: true,
+            ownerAccountId: ADMIN_ACCOUNT_ID,
+            internalListenHost: host,
+            allowContainerBind: false,
+            authToken: STRONG_SECRET,
+          },
+        }),
+      );
     }
+
+    // Rejects non-boolean allowContainerBind
+    assert.throws(() =>
+      validateBotRuntimeConfig({
+        ...base,
+        computer: {
+          enabled: true,
+          ownerAccountId: ADMIN_ACCOUNT_ID,
+          internalListenHost: "0.0.0.0",
+          allowContainerBind: "true",
+          authToken: STRONG_SECRET,
+        },
+      }),
+    );
+
+    // Explicit allowContainerBind: true permits ONLY "0.0.0.0" (plus loopback) and STILL rejects arbitrary IPs/wildcards
+    const resolvedContainerBind = resolveBotComputerConfig({
+      ...base,
+      computer: {
+        enabled: true,
+        ownerAccountId: ADMIN_ACCOUNT_ID,
+        internalListenHost: "0.0.0.0",
+        allowContainerBind: true,
+        authToken: STRONG_SECRET,
+      },
+    });
+    assert.equal(resolvedContainerBind?.internalListenHost, "0.0.0.0");
+    assert.equal(resolvedContainerBind?.allowContainerBind, true);
+
+    for (const host of ["::", "100.102.47.126", "192.168.1.5", "10.0.0.8", "example.com"]) {
+      assert.throws(() =>
+        validateBotRuntimeConfig({
+          ...base,
+          computer: {
+            enabled: true,
+            ownerAccountId: ADMIN_ACCOUNT_ID,
+            internalListenHost: host,
+            allowContainerBind: true,
+            authToken: STRONG_SECRET,
+          },
+        }),
+      );
+    }
+
+    // Supports authTokenEnv for container-injected inner-disk secrets
+    const resolvedFromEnv = resolveBotComputerConfig(
+      {
+        ...base,
+        computer: {
+          enabled: true,
+          ownerAccountId: ADMIN_ACCOUNT_ID,
+          authTokenEnv: "TEST_COMPUTER_BRIDGE_TOKEN",
+        },
+      },
+      { TEST_COMPUTER_BRIDGE_TOKEN: `${STRONG_SECRET}\n` },
+    );
+    assert.equal(resolvedFromEnv?.authToken, STRONG_SECRET);
+    assert.equal(resolvedFromEnv?.allowContainerBind, false);
+    assert.throws(() =>
+      resolveBotComputerConfig(
+        {
+          ...base,
+          computer: {
+            enabled: true,
+            ownerAccountId: ADMIN_ACCOUNT_ID,
+            authTokenEnv: "TEST_COMPUTER_BRIDGE_TOKEN",
+          },
+        },
+        {},
+      ),
+    );
 
     // Rejects privileged port and port conflicting with main /bot/v1 listenPort
     assert.throws(() =>
@@ -723,7 +807,88 @@ describe("M2 Mac mini computer control (config, bridge, isolation, vision loop, 
     assert.equal(await probeUpgrade(COMPUTER_INTERNAL_BRIDGE_PATH, {
       Authorization: `Bearer ${STRONG_SECRET}`,
       "X-Cetus-Computer-Protocol": "1",
+      "X-Forwarded-For": "127.0.0.1",
+    }), 403);
+    assert.equal(await probeUpgrade(COMPUTER_INTERNAL_BRIDGE_PATH, {
+      Authorization: `Bearer ${STRONG_SECRET}`,
+      "X-Cetus-Computer-Protocol": "1",
+      "X-Forwarded-For": "",
+    }), 403);
+    assert.equal(await probeUpgrade(COMPUTER_INTERNAL_BRIDGE_PATH, {
+      Authorization: `Bearer ${STRONG_SECRET}`,
+      "X-Cetus-Computer-Protocol": "1",
+      Forwarded: "for=192.0.2.43;proto=https",
+    }), 403);
+    assert.equal(await probeUpgrade(COMPUTER_INTERNAL_BRIDGE_PATH, {
+      Authorization: `Bearer ${STRONG_SECRET}`,
+      "X-Cetus-Computer-Protocol": "1",
     }), 101);
+  });
+
+  test("ComputerBridgeServer enforces allowContainerBind opt-in for 0.0.0.0 and still blocks forwarded headers", async t => {
+    const baseCfg = {
+      enabled: true,
+      ownerAccountId: ADMIN_ACCOUNT_ID,
+      internalListenPort: 0,
+      authToken: STRONG_SECRET,
+      maxSteps: 30,
+      maxImageHistorySteps: 3,
+      execEnabled: true,
+    };
+
+    // Refuses 0.0.0.0 without explicit allowContainerBind: true
+    assert.throws(() => new ComputerBridgeServer({
+      config: { ...baseCfg, internalListenHost: "0.0.0.0" },
+    }));
+    assert.throws(() => new ComputerBridgeServer({
+      config: { ...baseCfg, internalListenHost: "0.0.0.0", allowContainerBind: false },
+    }));
+    // Refuses arbitrary LAN/Tailnet/IPv6-wildcard hosts even with allowContainerBind: true
+    for (const host of ["100.102.47.126", "192.168.1.5", "::"]) {
+      assert.throws(() => new ComputerBridgeServer({
+        config: { ...baseCfg, internalListenHost: host, allowContainerBind: true },
+      }));
+    }
+
+    const bridge = new ComputerBridgeServer({
+      config: { ...baseCfg, internalListenHost: "0.0.0.0", allowContainerBind: true },
+    });
+    const bound = await bridge.listen();
+    t.after(() => bridge.close());
+    assert.equal(bound.host, "0.0.0.0");
+    assert.ok(bound.port > 0);
+
+    const probe = headers =>
+      new Promise((resolve, reject) => {
+        const req = httpRequest({
+          host: "127.0.0.1",
+          port: bound.port,
+          path: COMPUTER_INTERNAL_BRIDGE_PATH,
+          headers: {
+            Connection: "Upgrade",
+            Upgrade: "websocket",
+            "Sec-WebSocket-Key": randomBytes(16).toString("base64"),
+            "Sec-WebSocket-Version": "13",
+            Authorization: `Bearer ${STRONG_SECRET}`,
+            "X-Cetus-Computer-Protocol": "1",
+            ...headers,
+          },
+        });
+        req.on("response", res => {
+          res.resume();
+          resolve(res.statusCode);
+        });
+        req.on("upgrade", (_res, socket) => {
+          socket.destroy();
+          resolve(101);
+        });
+        req.on("error", reject);
+        req.end();
+      });
+
+    assert.equal(await probe({ "X-Forwarded-For": "203.0.113.5" }), 403);
+    assert.equal(await probe({ Forwarded: "for=203.0.113.5" }), 403);
+    assert.equal(await probe({}), 101);
   });
 
   test("enforces double-lock ownerAccountId isolation, old-App backward compatibility, unattended zero-mount, and model vision gating", async t => {

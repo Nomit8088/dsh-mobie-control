@@ -1,6 +1,6 @@
 # Mac mini Admin 专属 Bot 电脑控制（Computer Use + 远程观看与接管）架构设计
 
-状态：**设计定稿 + M0 原型实测门禁通过（2026-12-07），待 M1–M4 代码实施与真机验收**。本文定义在现有独立 Bot 架构（[Bot 架构设计](architecture.md)）之上，面向 **Admin 单人独占** 的 Mac mini 物理宿主机控制能力：包含本机软硬件配置感知、审批制本机命令执行、基于虚拟副屏的 macOS GUI 视觉操控（Computer Use），以及 Android App 经内嵌 Tailscale P2P 直连的实时观看与人工接管闭环。
+状态：**M1–M4 已实施部署并通过真机验收（2026-12-07）**。本文定义在现有独立 Bot 架构（[Bot 架构设计](architecture.md)）之上，面向 **Admin 单人独占** 的 Mac mini 物理宿主机控制能力：包含本机软硬件配置感知、审批制本机命令执行、基于虚拟副屏的 macOS GUI 视觉操控（Computer Use），以及 Android App 经内嵌 Tailscale P2P 直连的实时观看与人工接管闭环。
 
 - **日期**：2026-12-07
 - **适用范围**：新增宿主机原生包 `packages/mac-computer-daemon`（含极薄 Swift `CetusComputerHelper.app`），以及 `packages/mobile-protocol`、`packages/bot-runtime`、`packages/gateway`、`apps/mobile`（含 Android 原生 Tailnet 流桥接）的最小增量；`packages/dsh-mobile-bridge`、`deploy/Caddyfile` 与 `tx_server` 公网反代**保持零改动**。
@@ -348,6 +348,17 @@ export interface MacHostProfile {
 | **M2 · 协议、Gateway 与 `bot-runtime` 接线** | `packages/mobile-protocol` 新增 `bot-computer.ts`；`packages/gateway` 增加仅 admin 可开的 `computer` 权限与管理台 UI；`packages/bot-runtime` 增加回环 `127.0.0.1:8789` 反向桥、`ownerAccountId` 硬锁、`bot_computer_*` 工具、`MastraEngine` 帧滑动窗口与 `prepareStep` 估算修复、退权联动断流 | `pnpm verify` 全绿；新增集成测试覆盖：① 非 admin 账号 100% 拒绝授予与调用；② 审批制 `bot_computer_exec` 前置拦截提权与密钥路径；③ 连续 10 步截图不爆配额、不落库 base64；④ 退权/停用后活跃回合与流会话在有界 SLA 内同步断开 |
 | **M3 · Android App 观看与接管闭环** | 原生 `BotComputerLocalProxy.kt` + JVM 策略单测；内置 Canvas/Pointer WebView 查看器；`BotStore` 接入 `bot/computer/*`；`BotChatScreen` 状态胶囊与横屏 `BotComputerModal`（观看/接管/交还/急停、触控板与直点、缩放、虚拟快捷键与文本输入条） | `pnpm typecheck:app`、`pnpm test:app`、Android Kotlin JVM 单测、`pnpm --filter @dsh-mobile/mobile export:android` 及 Gradle Kotlin 编译全绿；覆盖非 admin 隐藏入口、锁屏/缺权提示与断线清理代理 |
 | **M4 · 真机端到端验收与文档合入** | 打包签名 Release APK 上真机；本机 `docker-compose` 放行回环 `127.0.0.1:8789` 并用 `launchd` 托管 `mac-computer-daemon`；完成真实端到端场景验收 | 真机实测 5 大场景：① 查询 Mac mini 软硬件与磁盘配置；② 审批执行本机命令；③ Bot 在副屏打开网页并视觉点击操作，主屏 UU 远程零遮挡、本机操作自动礼让；④ 手机横屏经 Tailnet P2P 观看并人工接管完成登录再交还续跑；⑤ 急停与退权秒断。验收后按[文档维护约定](../documentation.md)同步现状表与 CHANGELOG |
+
+### 8.1 M1–M4 实测部署与验收记录（2026-12-07）
+
+| 项目 | 实际配置与验证结果 |
+| --- | --- |
+| 容器桥接端口适配 | `packages/bot-runtime` 在 `BotComputerConfig` 新增默认 `false` 的 `allowContainerBind?: boolean`（仅 `true` 时允许 `internalListenHost: "0.0.0.0"`，任意非回环公网/LAN/Tailnet IP 及 `::` 仍拒绝）与 `authTokenEnv?: string`（`entrypoint.mjs` 解析后立即清除环境变量）；`ComputerBridgeServer` 升级校验拒绝携带 `X-Forwarded-For` / `Forwarded` 头的请求（返回 `403`） |
+| Mac mini 宿主机守护进程 | 因 macOS `launchd` 执行外置盘二进制会被 Removable Volume TCC 阻断，通过 `pnpm deploy --prod` 将守护进程与稳定签名 `CetusComputerHelper.app`（`Authority=Cetus Local Helper Signing`，`codesign --verify --deep --strict` 通过）独立部署于内盘 `~/.cetus-computer-daemon/runtime/`，由 `~/Library/LaunchAgents/dev.cetus.mac-computer-daemon.plist`（`/opt/homebrew/bin/node`）常驻托管，`preventSleep: true`；256-bit `auth.token` 与 `bridge.env` 均存内盘（`0600`），零密钥落外置盘；双虚拟屏 `1920×1080` + `1280×800 @ (1920, 0)` 与 Tailnet 流监听 `100.102.47.126:18790`（SPKI `qjP3y5pQNZWL5OV1bkl4GW8ziKNxtdGsMUw_KfNR15M`）就绪 |
+| 本机 `cetus-bot-runtime` 容器 | 部署前完成双库一致性备份（`ledger.sqlite` + `mastra.sqlite` `integrityCheck: ok`）；容器映射 `127.0.0.1:8788-8789->8788-8789/tcp`，`tailscale serve status` 核实仍**仅暴露 `8788`**；`bots.json` 硬锁唯一 admin `ownerAccountId` 并为 Magpie 视觉模型声明 `inputModalities: ["text", "image"]`；守护进程已反向连入 `ws://127.0.0.1:8789/internal/computer/v1` 并完成 `hello` 上报 |
+| 生产 Gateway（`tx_server`）M2 升级 | 备份 `platform.sqlite` 与 `cetus-witness` 并打回滚标签 `dsh-gateway-platform:before-m2-computer`，升级上线后 `GET /healthz/trust` 为 `green`；已为唯一 admin 账号开启「电脑控制（仅 Admin）」权限并同步至 `cetus-bot-runtime`（`policyRevision: 8`） |
+| Android Release APK `0.7.6`（`versionCode 32`） | `cetus_network_security_config.xml` 核实全局 `cleartextTrafficPermitted="false"`、仅放行 `127.0.0.1`；`cetus-0.7.6-vc32-release.apk`（`111,131,797` 字节，SHA-256 `c7fae54eeb2fbdd8d2bd2eadab24f898524503e6fdae14410cec87a9053de5c5`）已离线签发清单并发布至 Gateway（`release_4a504729-372a-41b8-9de2-2e9fb081ee81`，操作 ID `rop_8lkvvbk7FtUxuYbc`），匿名清单与 `HEAD` 校验通过 |
+| 真机端到端实测证据 | 真机更新至 `0.7.6` 后完成实机验收：`ledger.sqlite` 记录 `computer.bridge.connected`（1）、`computer.stream.opened`（29）、`computer.stream.closed`（27）、`computer.control.takeover`（1）；宿主机 `audit.jsonl` 记录真实设备 Tailnet P2P SPKI 鉴权建流、审批后本机命令执行（`exec.completed`, `exitCode: 0`）与人工接管（`control.takeover`）；全库扫描 `mastra.sqlite` 42 张表确认 `jpegBase64` / 原始 JPEG 落库数为 **0** |
 
 ---
 

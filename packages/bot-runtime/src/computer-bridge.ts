@@ -3,7 +3,11 @@
  * (`ws://127.0.0.1:8789/internal/computer/v1`).
  *
  * Security invariants:
- * - Binds strictly to loopback (`127.0.0.1` / `::1` / `localhost`); never mounted on the `/bot/v1` listener.
+ * - Binds strictly to loopback (`127.0.0.1` / `::1` / `localhost`) by default; only when
+ *   `allowContainerBind === true` is `"0.0.0.0"` permitted for container port forwarding mapped
+ *   strictly to host `127.0.0.1:<port>`. Arbitrary non-loopback IPs are always refused and the
+ *   bridge is never mounted on the `/bot/v1` listener.
+ * - Rejects proxied upgrade requests carrying `x-forwarded-for` / `forwarded` headers.
  * - Constant-time Bearer authentication against a 256-bit shared secret and exact protocol header `1`.
  * - Maps M1 daemon `spkiFingerprint` (43-char base64url) into protocol `tlsSpkiSha256B64` and strictly
  *   validates `tailnetUrl` and SPKI format before returning to clients.
@@ -38,7 +42,7 @@ import {
   type MacHostProfile,
 } from "@dsh-mobile/protocol";
 import {
-  isLoopbackListenHost,
+  isAllowedComputerListenHost,
   validateComputerSharedSecret,
   type ResolvedBotComputerConfig,
 } from "./config.ts";
@@ -268,10 +272,10 @@ export class ComputerBridgeServer {
   #context: BotComputerContext;
 
   constructor(options: ComputerBridgeServerOptions) {
-    if (!isLoopbackListenHost(options.config.internalListenHost)) {
+    if (!isAllowedComputerListenHost(options.config.internalListenHost, options.config.allowContainerBind === true)) {
       throw new BotError(
         "protocol/args-invalid",
-        `ComputerBridgeServer refuses non-loopback host "${options.config.internalListenHost}"`,
+        `ComputerBridgeServer refuses host "${options.config.internalListenHost}" (allowContainerBind=${options.config.allowContainerBind === true})`,
       );
     }
     this.#config = options.config;
@@ -389,8 +393,11 @@ export class ComputerBridgeServer {
     if (this.#listening) {
       return { host: this.#host, port: this.#port, url: this.url };
     }
-    if (!isLoopbackListenHost(this.#config.internalListenHost)) {
-      throw new BotError("protocol/args-invalid", "ComputerBridgeServer must bind loopback only");
+    if (!isAllowedComputerListenHost(this.#config.internalListenHost, this.#config.allowContainerBind === true)) {
+      throw new BotError(
+        "protocol/args-invalid",
+        `ComputerBridgeServer refuses host "${this.#config.internalListenHost}" (allowContainerBind=${this.#config.allowContainerBind === true})`,
+      );
     }
 
     await new Promise<void>((resolve, reject) => {
@@ -440,6 +447,13 @@ export class ComputerBridgeServer {
     const rawUrl = req.url ?? "";
     if (rawUrl !== COMPUTER_INTERNAL_BRIDGE_PATH) {
       socket.write("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
+      socket.destroy();
+      return;
+    }
+
+    if (req.headers["x-forwarded-for"] !== undefined || req.headers.forwarded !== undefined) {
+      this.audit("computer.bridge.rejected", "forwarded-header-forbidden");
+      socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
       socket.destroy();
       return;
     }

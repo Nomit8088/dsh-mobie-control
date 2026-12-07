@@ -4,6 +4,8 @@
 # - Runs strictly as UID/GID 10001:10001 with read-only config/key mounts.
 # - Exposes /bot/v1 only on loopback (127.0.0.1:8788) for termination by an
 #   independent Bot subdomain reverse proxy (see Caddyfile.bot.example).
+# - Optional Admin-only Mac mini computer reverse bridge (127.0.0.1:8789:8789) MUST stay
+#   strictly host-loopback only and MUST NEVER be exposed via `tailscale serve` or Caddy.
 # - SQLite (ledger.sqlite + mastra.sqlite) requires single-writer deployment:
 #   DO NOT scale replicas > 1 against the same data volume.
 
@@ -31,6 +33,10 @@ services:
       BOT_LISTEN_PORT: ${BOT_LISTEN_PORT:-8788}
     ports:
       - "127.0.0.1:${BOT_LISTEN_PORT:-8788}:${BOT_LISTEN_PORT:-8788}"
+      # Optional Admin-only Mac mini computer reverse bridge (enable only when `computer.enabled: true`
+      # with `internalListenHost: "0.0.0.0"` and `allowContainerBind: true` in bots.json).
+      # NEVER expose 8789 via `tailscale serve`, Caddy, or non-loopback port bindings!
+      # - "127.0.0.1:${BOT_COMPUTER_BRIDGE_PORT:-8789}:${BOT_COMPUTER_BRIDGE_PORT:-8789}"
     volumes:
       - ${BOT_CONFIG_DIR:?set BOT_CONFIG_DIR to read-only config and key directory}:/etc/cetus-bot:ro
       - bot-runtime-data:/var/lib/cetus-bot
