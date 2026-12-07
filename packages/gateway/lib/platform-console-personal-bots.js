@@ -25,7 +25,7 @@ function usageCard(label, used, max, unit = '') {
     <progress class="quota-progress${tone}" value="${Math.min(used, Math.max(max, 1))}" max="${Math.max(max, 1)}"></progress>
   </div>`;
 }
-function renderCapabilityHint(nodeId, capabilities, active) {
+function renderCapabilityHint(nodeId, capabilities, active, showComputer = false) {
     const hiddenAttr = active ? '' : ' hidden';
     if (!capabilities) {
         return `<p class="muted" data-node-cap-hint="${escape(nodeId)}"${hiddenAttr}>该节点尚未上报能力状态；权限将在节点连接后按实际能力取交集生效。</p>`;
@@ -36,6 +36,7 @@ function renderCapabilityHint(nodeId, capabilities, active) {
         ['受控浏览器', capabilities.browser],
         ['定时任务', capabilities.schedules],
         ['Google 连接器', capabilities.googleConnector],
+        ...(showComputer && capabilities.computer ? [['电脑控制（仅 Admin）', true]] : []),
     ];
     const pills = items.map(([label, ready]) => `<span class="pill ${ready ? 'active' : ''}">${escape(label)}：${ready ? '就绪' : '未启用'}</span>`).join(' ');
     return `<div class="status-group" data-node-cap-hint="${escape(nodeId)}"${hiddenAttr}><small class="muted">节点物理能力：</small>${pills}</div>`;
@@ -79,6 +80,7 @@ function renderModelCheckboxes(nodeId, nodeIndex, models, selectedSet, active) {
 }
 export function consoleAccountBots(context, accountId, view, options = {}) {
     const action = personalBotAdminPath(accountId);
+    const isAdmin = options.isAdmin === true;
     const policy = view.policy;
     const perms = policy?.permissions ?? DEFAULT_BOT_ACCOUNT_PERMISSIONS;
     const quotas = policy?.quotas ?? DEFAULT_BOT_ACCOUNT_QUOTAS;
@@ -111,6 +113,16 @@ export function consoleAccountBots(context, accountId, view, options = {}) {
     }
     const selectedNodeId = policy?.nodeId ?? selectableNodes[0]?.nodeId ?? '';
     const selectedNode = selectableNodes.find(n => n.nodeId === selectedNodeId) ?? null;
+    const computerCapableNodeIds = isAdmin
+        ? selectableNodes.filter(n => n.capabilities?.computer === true).map(n => n.nodeId)
+        : [];
+    const showComputerForSelected = isAdmin && selectedNode?.capabilities?.computer === true;
+    const computerPermHtml = isAdmin && computerCapableNodeIds.length > 0
+        ? `<label class="check-card" data-computer-perm-card data-computer-nodes="${escape(computerCapableNodeIds.join(','))}"${showComputerForSelected ? '' : ' hidden'}>
+        <input type="checkbox" name="permComputer" value="yes"${showComputerForSelected && perms.computer === true ? ' checked' : ''}${showComputerForSelected ? '' : ' disabled'}>
+        <span class="check-card-body"><strong>电脑控制（仅 Admin）</strong><small>允许该管理员账号操控宿主 Mac mini 虚拟副屏、审批执行本机命令与 Tailnet 远程接管</small></span>
+      </label>`
+        : '';
     const summary = policy
         ? `${policy.status === 'enabled' ? '已启用' : '已停用'} · Bot ${view.used} / ${policy.limit} · 模型 ${policy.allowedModels.length} 个`
         : '尚未配置 Bot 策略';
@@ -171,12 +183,13 @@ export function consoleAccountBots(context, accountId, view, options = {}) {
           </fieldset>
           <fieldset class="bot-fieldset"><legend>2. 功能权限（账号级）</legend>
             <p class="muted">基础对话与图片/文件附件（core）随账号启用自动开放；宿主 Shell 与脚本执行永久禁止。</p>
-            ${selectableNodes.map(node => renderCapabilityHint(node.nodeId, node.capabilities, node.nodeId === selectedNodeId)).join('')}
+            ${selectableNodes.map(node => renderCapabilityHint(node.nodeId, node.capabilities, node.nodeId === selectedNodeId, isAdmin)).join('')}
             <div class="check-grid">
               ${permCheck('permSearch', '联网搜索与网页读取 (search)', 'DeepSeek 联网搜索与公开网页读取', perms.search)}
               ${permCheck('permBrowser', '受控只读浏览器 (browser)', '隔离 Chromium、截图与受控下载', perms.browser)}
               ${permCheck('permSchedules', '定时任务与审批 (schedules)', '创建/管理定时对话与后台唤醒', perms.schedules)}
               ${permCheck('permConnectors', '外部连接器 (connectors)', '允许账号在 Bot 节点使用 GitHub、Google、飞书、企业微信与自定义远程 MCP', perms.connectors)}
+              ${computerPermHtml}
             </div>
           </fieldset>
           <fieldset class="bot-fieldset"><legend>3. 可用模型分配</legend>

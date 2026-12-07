@@ -1,0 +1,1614 @@
+import assert from "node:assert/strict";
+import { createHash, randomBytes } from "node:crypto";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { request as httpRequest } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { describe, test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { WebSocket } from "ws";
+import {
+  BOT_CAP_COMPUTER,
+  BOT_CAP_CORE,
+  BOT_CAP_SEARCH,
+  DEFAULT_BOT_ACCOUNT_QUOTAS,
+  b64urlEncode,
+  botMainThreadId,
+  computeBotBindingId,
+  encodeBotFrame,
+  isBotComputerSpkiPin,
+  parseBotServerFrame,
+} from "@dsh-mobile/protocol";
+import {
+  BotAppHandshakeClient,
+  COMPUTER_INTERNAL_BRIDGE_PATH,
+  ComputerBridgeServer,
+  createBotRuntimeServer,
+  evaluateComputerExecPrecheck,
+  generateBotEd25519KeyPair,
+  mountAdminComputerTools,
+  nodeSha256Hex,
+  projectUserBotDescriptor,
+  signBotEnvelope,
+  validateBotRuntimeConfig,
+} from "../lib/index.js";
+import {
+  ControlStateMachine,
+  ExecRunner,
+  ReverseBridgeClient,
+  SensitiveAppPolicy,
+  StreamServer,
+  decodeStreamVideoFrame,
+  loadOrGenerateTlsMaterial,
+} from "../../mac-computer-daemon/lib/index.js";
+import { botKid, botTrustState } from "./trust-helper.mjs";
+
+const ADMIN_ACCOUNT_ID = `acc_${b64urlEncode(Buffer.alloc(16, 1))}`;
+const OTHER_ACCOUNT_ID = `acc_${b64urlEncode(Buffer.alloc(16, 2))}`;
+const STRONG_SECRET = b64urlEncode(randomBytes(32)); // 43-char 256-bit secret
+
+/**
+ * Generates a realistic ~150 KiB fake JPEG buffer with valid SOI/EOI markers
+ * and unique marker bytes per frameSeq so we can verify zero SQLite persistence.
+ */
+function makeLargeFakeJpeg(frameSeq, targetBytes = 150_000) {
+  const buf = Buffer.alloc(targetBytes, 0x41 + (frameSeq % 26));
+  buf[0] = 0xff;
+  buf[1] = 0xd8;
+  buf[2] = 0xff;
+  buf[3] = 0xe0;
+  const tag = Buffer.from(`UNIQUE_FRAME_PAYLOAD_${frameSeq}_END`);
+  tag.copy(buf, 16);
+  buf[buf.length - 2] = 0xff;
+  buf[buf.length - 1] = 0xd9;
+  return buf;
+}
+
+function makeFakeObserve(frameSeq, overrides = {}) {
+  const jpeg = makeLargeFakeJpeg(frameSeq, overrides.targetBytes ?? 150_000);
+  const jpegBase64 = jpeg.toString("base64");
+  return {
+    ok: true,
+    frameSeq,
+    timestampMs: Date.now(),
+    width: overrides.width ?? 1280,
+    height: overrides.height ?? 800,
+    mimeType: "image/jpeg",
+    byteLength: jpeg.length,
+    jpegBase64,
+    frontmostApp: overrides.frontmostApp ?? "Safari",
+    botDisplayWindows: overrides.botDisplayWindows ?? [
+      { app: "Safari", title: `Page ${frameSeq}`, x: 0, y: 24, width: 1280, height: 776 },
+    ],
+  };
+}
+
+function createWsTestClient(url) {
+  const ws = new WebSocket(url);
+  const queue = [];
+  const waiters = [];
+  let closed = false;
+  let closeInfo = null;
+
+  const pushFrame = frame => {
+    const idx = waiters.findIndex(w => w.predicate(frame));
+    if (idx !== -1) {
+      const [w] = waiters.splice(idx, 1);
+      clearTimeout(w.timer);
+      w.resolve(frame);
+    } else {
+      queue.push(frame);
+    }
+  };
+
+  ws.on("message", raw => {
+    const frame = parseBotServerFrame(raw.toString("utf8"));
+    pushFrame(frame);
+  });
+
+  ws.on("close", (code, reason) => {
+    closed = true;
+    closeInfo = { code, reason: reason.toString("utf8") };
+    for (const w of waiters.splice(0)) {
+      clearTimeout(w.timer);
+      w.reject(new Error(`WebSocket closed (${code}) while waiting for frame`));
+    }
+  });
+
+  const openPromise = new Promise((resolve, reject) => {
+    ws.once("open", resolve);
+    ws.once("error", reject);
+  });
+
+  let rpcSeq = 0;
+
+  return {
+    ws,
+    waitOpen: () => openPromise,
+    send: frame => ws.send(encodeBotFrame(frame)),
+    waitForFrame(predicate, timeoutMs = 8_000) {
+      const idx = queue.findIndex(predicate);
+      if (idx !== -1) return Promise.resolve(queue.splice(idx, 1)[0]);
+      if (closed) return Promise.reject(new Error(`WebSocket already closed (${closeInfo?.code})`));
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          const pos = waiters.findIndex(w => w.resolve === resolve);
+          if (pos !== -1) waiters.splice(pos, 1);
+          reject(new Error(`Timed out waiting for frame after ${timeoutMs}ms; queued=${JSON.stringify(queue.map(f => f.t))}`));
+        }, timeoutMs);
+        waiters.push({ predicate, resolve, reject, timer });
+      });
+    },
+    async rpc(method, args = {}) {
+      const id = `rpc_${++rpcSeq}`;
+      this.send({ t: "req", id, method, args });
+      return this.waitForFrame(f => f.t === "res" && f.id === id);
+    },
+    async handshake(appClient, caps = [BOT_CAP_CORE, BOT_CAP_SEARCH, BOT_CAP_COMPUTER]) {
+      this.send(appClient.createOffer(caps));
+      const ch = await this.waitForFrame(f => f.t === "bot/challenge" || f.t === "bot/rejected");
+      if (ch.t === "bot/rejected") return ch;
+      const resp = appClient.respondToChallenge(ch);
+      assert.equal(resp.ok, true);
+      this.send(resp.hello);
+      return this.waitForFrame(f => f.t === "bot/accepted" || f.t === "bot/rejected");
+    },
+    drainQueued: () => queue.splice(0),
+    close() {
+      if (!closed && ws.readyState === WebSocket.OPEN) ws.close();
+      else if (!closed) ws.terminate();
+    },
+  };
+}
+
+function createScriptedModel(handler) {
+  return {
+    specificationVersion: "v2",
+    provider: "computer-test-mock",
+    modelId: "computer-test-model",
+    supportedUrls: {},
+    async doStream(options) {
+      const stream = new ReadableStream({
+        async start(controller) {
+          try {
+            await handler(controller, options);
+            controller.close();
+          } catch (err) {
+            controller.error(err);
+          }
+        },
+      });
+      return { stream };
+    },
+    async doGenerate() {
+      return {
+        finishReason: "stop",
+        usage: { inputTokens: 2, outputTokens: 2, totalTokens: 4 },
+        content: [{ type: "text", text: "ok" }],
+        warnings: [],
+      };
+    },
+  };
+}
+
+function emitTextTurn(controller, text, usage = { inputTokens: 100, outputTokens: 20, totalTokens: 120 }) {
+  controller.enqueue({ type: "text-start", id: "t1" });
+  controller.enqueue({ type: "text-delta", id: "t1", delta: text });
+  controller.enqueue({ type: "text-end", id: "t1" });
+  controller.enqueue({ type: "finish", finishReason: "stop", usage });
+}
+
+function emitToolCallTurn(controller, toolCallId, toolName, input, usage = { inputTokens: 100, outputTokens: 30, totalTokens: 130 }) {
+  controller.enqueue({
+    type: "tool-call",
+    toolCallId,
+    toolName,
+    input: JSON.stringify(input),
+  });
+  controller.enqueue({ type: "finish", finishReason: "tool-calls", usage });
+}
+
+function createComputerHarness(modelHandler, {
+  ownerAccountId = ADMIN_ACCOUNT_ID,
+  computerEnabled = true,
+  execEnabled = true,
+  maxSteps = 30,
+  maxImageHistorySteps = 3,
+  maxDailyTokens = DEFAULT_BOT_ACCOUNT_QUOTAS.maxDailyTokens,
+  adminComputerPerm = true,
+  otherComputerPerm = true, // deliberately test runtime ownerAccountId hard-refusal even if policy has computer:true
+  authToken = STRONG_SECRET,
+} = {}) {
+  const dir = mkdtempSync(join(tmpdir(), "cetus-m2-computer-"));
+  const baseNow = Date.now();
+  let currentNow = baseNow;
+
+  const gatewayKey = generateBotEd25519KeyPair();
+  const nodeKey = generateBotEd25519KeyPair();
+  const adminDeviceKey = generateBotEd25519KeyPair();
+  const otherDeviceKey = generateBotEd25519KeyPair();
+
+  const platformId = "plat_cetus_m2";
+  const platformOrigin = "https://platform.example.com";
+  const nodeId = "bn_0123456789abcdef0123456789abcdef";
+  const adminBotId = "bot_admin0123456789";
+  const otherBotId = "bot_other0123456789";
+  const adminRegId = `reg_${b64urlEncode(randomBytes(16))}`;
+  const otherRegId = `reg_${b64urlEncode(randomBytes(16))}`;
+  const adminDevId = "d_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+  const otherDevId = "d_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+  const models = [
+    {
+      id: "openai/gpt-4.1-vision",
+      displayName: "GPT-4.1 Vision",
+      providerId: "openai",
+      inputModalities: ["text", "image"],
+    },
+    {
+      id: "deepseek/deepseek-reasoner-text",
+      displayName: "Text Only",
+      providerId: "deepseek",
+      inputModalities: ["text"],
+    },
+  ];
+  const allowedModels = models.map(m => m.id);
+
+  const trust = botTrustState(platformId, gatewayKey.publicKeyB64Url, baseNow);
+  let policyRevision = 1;
+  const adminEpoch = { node: 1, account: 1, botGrant: 1, registration: 1 };
+  const otherEpoch = { node: 1, account: 1, botGrant: 1, registration: 1 };
+
+  const config = {
+    nodeId,
+    platformId,
+    platformOrigin,
+    dataDir: dir,
+    listenHost: "127.0.0.1",
+    listenPort: 0,
+    models,
+    ...(computerEnabled
+      ? {
+          computer: {
+            enabled: true,
+            ownerAccountId,
+            internalListenHost: "127.0.0.1",
+            internalListenPort: 0,
+            authToken,
+            maxSteps,
+            maxImageHistorySteps,
+            execEnabled,
+          },
+        }
+      : {}),
+  };
+
+  const runtime = createBotRuntimeServer({
+    config,
+    nodeKeyPair: nodeKey,
+    getTime: () => ({ now: currentNow, lastTrustedNow: currentNow, trusted: true }),
+    modelResolver: () => createScriptedModel(modelHandler),
+    accessCheckIntervalMs: 60_000,
+    confirmationTtlMs: 30_000,
+  });
+
+  runtime.ledger.advanceTrustedClock(baseNow, baseNow);
+  runtime.ledger.saveTrustState(trust, currentNow);
+
+  const registerPersonalBot = (botId, ownerId, displayName) => {
+    const command = {
+      schemaVersion: 1,
+      platformId,
+      nodeId,
+      botId,
+      ownerAccountId: ownerId,
+      operationId: `op_${b64urlEncode(randomBytes(16))}`,
+      revision: 1,
+      issuedAt: currentNow,
+      expiresAt: currentNow + 60_000,
+      change: { type: "upsert", displayName, avatar: null },
+    };
+    const def = runtime.ledger.beginPersonalOperation(command, "fixture");
+    runtime.engine.loadPersonalBot(def);
+    const descriptor = projectUserBotDescriptor(def, allowedModels, ["core", "search"]);
+    runtime.ledger.finishPersonalOperation({
+      operationId: command.operationId,
+      botId,
+      revision: 1,
+      status: "applied",
+      descriptor,
+      error: null,
+    });
+  };
+  registerPersonalBot(adminBotId, ADMIN_ACCOUNT_ID, "Admin Mac Bot");
+  registerPersonalBot(otherBotId, OTHER_ACCOUNT_ID, "Other User Bot");
+
+  const signAndApplyPolicy = ({
+    adminComputer = adminComputerPerm,
+    otherComputer = otherComputerPerm,
+    adminStatus = "enabled",
+    adminRegStatus = "enabled",
+    adminEpochOverride,
+    revokedLoginSessions = [],
+  } = {}) => {
+    const effAdminEpoch = adminEpochOverride ?? { ...adminEpoch };
+    const signedPolicy = signBotEnvelope(
+      {
+        schemaVersion: 1,
+        purpose: "bot-policy",
+        issuer: platformId,
+        audience: { kind: "bot-node", nodeId },
+        kid: botKid(gatewayKey.publicKeyB64Url),
+        payload: {
+          schemaVersion: 1,
+          nodeId,
+          policyRevision: policyRevision++,
+          nodeStatus: "enabled",
+          nodeApproval: "approved",
+          nodeEpoch: effAdminEpoch.node,
+          issuedAt: currentNow,
+          expiresAt: currentNow + 300_000,
+          bots: [
+            {
+              botId: adminBotId,
+              status: "enabled",
+              definitionRevision: 1,
+              allowedModels,
+              capabilityPacks: ["core", "search"],
+            },
+            {
+              botId: otherBotId,
+              status: "enabled",
+              definitionRevision: 1,
+              allowedModels,
+              capabilityPacks: ["core", "search"],
+            },
+          ],
+          accountPolicies: [
+            {
+              accountId: ADMIN_ACCOUNT_ID,
+              policyRevision: 1,
+              status: adminStatus,
+              allowedModels,
+              defaultModel: allowedModels[0],
+              permissions: {
+                search: true,
+                browser: false,
+                schedules: true,
+                connectors: false,
+                ...(adminComputer ? { computer: true } : {}),
+              },
+              quotas: { ...DEFAULT_BOT_ACCOUNT_QUOTAS, maxDailyTokens },
+            },
+            {
+              accountId: OTHER_ACCOUNT_ID,
+              policyRevision: 1,
+              status: "enabled",
+              allowedModels,
+              defaultModel: allowedModels[0],
+              permissions: {
+                search: true,
+                browser: false,
+                schedules: true,
+                connectors: false,
+                ...(otherComputer ? { computer: true } : {}),
+              },
+              quotas: { ...DEFAULT_BOT_ACCOUNT_QUOTAS, maxDailyTokens },
+            },
+          ],
+          grants: [
+            { botId: adminBotId, accountId: ADMIN_ACCOUNT_ID, role: "user", status: "enabled", grantEpoch: effAdminEpoch.botGrant },
+            { botId: otherBotId, accountId: OTHER_ACCOUNT_ID, role: "user", status: "enabled", grantEpoch: otherEpoch.botGrant },
+          ],
+          subjectEpochs: [
+            {
+              nodeId,
+              botId: adminBotId,
+              accountId: ADMIN_ACCOUNT_ID,
+              registrationId: adminRegId,
+              deviceId: adminDevId,
+              devicePublicKey: adminDeviceKey.publicKeyB64Url,
+              deviceKeyFingerprint: adminDeviceKey.fingerprint,
+              accountStatus: adminStatus === "enabled" ? "active" : "disabled",
+              registrationStatus: adminRegStatus,
+              registrationApproval: "approved",
+              authEpoch: effAdminEpoch,
+            },
+            {
+              nodeId,
+              botId: otherBotId,
+              accountId: OTHER_ACCOUNT_ID,
+              registrationId: otherRegId,
+              deviceId: otherDevId,
+              devicePublicKey: otherDeviceKey.publicKeyB64Url,
+              deviceKeyFingerprint: otherDeviceKey.fingerprint,
+              accountStatus: "active",
+              registrationStatus: "enabled",
+              registrationApproval: "approved",
+              authEpoch: { ...otherEpoch },
+            },
+          ],
+          revokedLoginSessions,
+        },
+      },
+      gatewayKey.privateKey,
+    );
+    return runtime.admission.applySignedPolicy(signedPolicy);
+  };
+
+  signAndApplyPolicy();
+
+  const createAppClient = (which = "admin", loginSessionId = `ls_${b64urlEncode(randomBytes(16))}`) => {
+    const isAdmin = which === "admin";
+    const botId = isAdmin ? adminBotId : otherBotId;
+    const accountId = isAdmin ? ADMIN_ACCOUNT_ID : OTHER_ACCOUNT_ID;
+    const registrationId = isAdmin ? adminRegId : otherRegId;
+    const deviceId = isAdmin ? adminDevId : otherDevId;
+    const devKey = isAdmin ? adminDeviceKey : otherDeviceKey;
+    const epoch = isAdmin ? adminEpoch : otherEpoch;
+    const leaseId = `lease_${b64urlEncode(randomBytes(16))}`;
+    const bindingId = computeBotBindingId(
+      {
+        platformId,
+        platformOrigin,
+        nodeId,
+        botId,
+        accountId,
+        registrationId,
+        deviceId,
+        deviceKeyFingerprint: devKey.fingerprint,
+      },
+      nodeSha256Hex,
+    );
+    const lease = signBotEnvelope(
+      {
+        schemaVersion: 1,
+        purpose: "bot-lease",
+        issuer: platformId,
+        audience: { kind: "bot-node", nodeId },
+        kid: botKid(gatewayKey.publicKeyB64Url),
+        payload: {
+          schemaVersion: 1,
+          leaseId,
+          nodeId,
+          botId,
+          accountId,
+          registrationId,
+          deviceId,
+          loginSessionId,
+          deviceKeyFingerprint: devKey.fingerprint,
+          authEpoch: { ...epoch },
+          policyRevision: 1,
+          issuedAt: currentNow - 1_000,
+          expiresAt: currentNow + 300_000,
+          loginAbsoluteExpiresAt: currentNow + 3_600_000,
+        },
+      },
+      gatewayKey.privateKey,
+    );
+    const binding = {
+      schemaVersion: 1,
+      bindingId,
+      platformId,
+      platformOrigin,
+      nodeId,
+      botId,
+      accountId,
+      registrationId,
+      deviceId,
+      deviceKeyFingerprint: devKey.fingerprint,
+      nodePublicKey: nodeKey.publicKeyB64Url,
+      nodeKeyFingerprint: nodeKey.fingerprint,
+      transport: "public-wss",
+      socketUrl: "wss://bots.example.com/bot/v1",
+      tlsSpkiSha256B64: null,
+      definitionRevision: 1,
+      grantEpoch: 1,
+      leaseId,
+      expiresAt: currentNow + 300_000,
+    };
+    const appClient = new BotAppHandshakeClient({
+      binding,
+      lease,
+      deviceKeyPair: devKey,
+      time: () => ({ now: currentNow, lastTrustedNow: currentNow, trusted: true }),
+    });
+    return { appClient, botId, accountId, loginSessionId };
+  };
+
+  return {
+    dir,
+    runtime,
+    adminBotId,
+    otherBotId,
+    adminEpoch,
+    signAndApplyPolicy,
+    createAppClient,
+    advanceTime: ms => { currentNow += ms; },
+    cleanup: async () => {
+      await runtime.stop();
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+    },
+  };
+}
+
+/** Lightweight mock daemon WS client speaking M1 wire protocol directly to ComputerBridgeServer. */
+async function connectMockDaemon(bridgeUrl, authToken, onRpc) {
+  const receivedFrames = [];
+  const ws = new WebSocket(bridgeUrl, {
+    headers: {
+      Authorization: `Bearer ${authToken}`,
+      "X-Cetus-Computer-Protocol": "1",
+    },
+  });
+  await new Promise((resolve, reject) => {
+    ws.once("open", resolve);
+    ws.once("error", reject);
+  });
+  ws.on("message", async raw => {
+    const msg = JSON.parse(raw.toString("utf8"));
+    receivedFrames.push(msg);
+    if (msg.t === "rpc") {
+      try {
+        const result = await onRpc(msg.method, msg.params ?? {});
+        ws.send(JSON.stringify({ t: "rpc_result", id: msg.id, ok: true, result }));
+      } catch (err) {
+        ws.send(JSON.stringify({
+          t: "rpc_result",
+          id: msg.id,
+          ok: false,
+          error: {
+            code: err?.code ?? "computer/unavailable",
+            message: err?.message ?? String(err),
+          },
+        }));
+      }
+    }
+  });
+  ws.send(JSON.stringify({
+    t: "hello",
+    protocolVersion: 1,
+    daemonId: "mcd_mock01",
+    hostName: "mac-mini-test",
+    controlMode: "idle",
+    state: {
+      enabled: true,
+      daemonOnline: true,
+      displayReady: true,
+      screenLocked: false,
+      tccReady: true,
+      execEnabled: true,
+      controlMode: "idle",
+      display: { width: 1280, height: 800 },
+    },
+  }));
+  await delay(30);
+  return {
+    ws,
+    receivedFrames,
+    close: () => new Promise(resolve => {
+      if (ws.readyState === WebSocket.CLOSED) return resolve();
+      ws.once("close", resolve);
+      ws.close();
+    }),
+  };
+}
+
+describe("M2 Mac mini computer control (config, bridge, isolation, vision loop, takeover, M1<->M2 e2e)", () => {
+  test("config validation enforces loopback-only host, unprivileged non-conflicting port, ownerAccountId, and 256-bit secret", t => {
+    const dir = mkdtempSync(join(tmpdir(), "cetus-m2-cfg-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const tokenFile = join(dir, "computer.token");
+    writeFileSync(tokenFile, `${STRONG_SECRET}\n`, { mode: 0o600 });
+
+    const base = {
+      nodeId: "bn_0123456789abcdef0123456789abcdef",
+      platformId: "plat_test",
+      platformOrigin: "https://platform.example.com",
+      dataDir: dir,
+      listenPort: 8788,
+    };
+
+    // Valid with authTokenFile
+    validateBotRuntimeConfig({
+      ...base,
+      computer: { enabled: true, ownerAccountId: ADMIN_ACCOUNT_ID, authTokenFile: tokenFile },
+    });
+
+    // Rejects non-loopback internalListenHost
+    for (const host of ["0.0.0.0", "100.102.47.126", "192.168.1.5", "example.com"]) {
+      assert.throws(() =>
+        validateBotRuntimeConfig({
+          ...base,
+          computer: { enabled: true, ownerAccountId: ADMIN_ACCOUNT_ID, internalListenHost: host, authToken: STRONG_SECRET },
+        }),
+      );
+    }
+
+    // Rejects privileged port and port conflicting with main /bot/v1 listenPort
+    assert.throws(() =>
+      validateBotRuntimeConfig({
+        ...base,
+        computer: { enabled: true, ownerAccountId: ADMIN_ACCOUNT_ID, internalListenPort: 80, authToken: STRONG_SECRET },
+      }),
+    );
+    assert.throws(() =>
+      validateBotRuntimeConfig({
+        ...base,
+        computer: { enabled: true, ownerAccountId: ADMIN_ACCOUNT_ID, internalListenPort: 8788, authToken: STRONG_SECRET },
+      }),
+    );
+
+    // Rejects weak (<43 chars) or whitespace secret
+    assert.throws(() =>
+      validateBotRuntimeConfig({
+        ...base,
+        computer: { enabled: true, ownerAccountId: ADMIN_ACCOUNT_ID, authToken: "short-secret" },
+      }),
+    );
+    assert.throws(() =>
+      validateBotRuntimeConfig({
+        ...base,
+        computer: { enabled: true, ownerAccountId: ADMIN_ACCOUNT_ID, authToken: `${"a".repeat(22)} ${"b".repeat(22)}` },
+      }),
+    );
+
+    // Rejects invalid ownerAccountId
+    assert.throws(() =>
+      validateBotRuntimeConfig({
+        ...base,
+        computer: { enabled: true, ownerAccountId: "not-an-account", authToken: STRONG_SECRET },
+      }),
+    );
+  });
+
+  test("ComputerBridgeServer enforces loopback, exact path, protocol header, and constant-time Bearer auth", async t => {
+    const bridge = new ComputerBridgeServer({
+      config: {
+        enabled: true,
+        ownerAccountId: ADMIN_ACCOUNT_ID,
+        internalListenHost: "127.0.0.1",
+        internalListenPort: 0,
+        authToken: STRONG_SECRET,
+        maxSteps: 30,
+        maxImageHistorySteps: 3,
+        execEnabled: true,
+      },
+    });
+    await bridge.listen();
+    t.after(() => bridge.close());
+
+    const probeUpgrade = (path, headers) =>
+      new Promise((resolve, reject) => {
+        const req = httpRequest({
+          host: "127.0.0.1",
+          port: bridge.port,
+          path,
+          headers: {
+            Connection: "Upgrade",
+            Upgrade: "websocket",
+            "Sec-WebSocket-Key": randomBytes(16).toString("base64"),
+            "Sec-WebSocket-Version": "13",
+            ...headers,
+          },
+        });
+        req.on("response", res => {
+          res.resume();
+          resolve(res.statusCode);
+        });
+        req.on("upgrade", (_res, socket) => {
+          socket.destroy();
+          resolve(101);
+        });
+        req.on("error", reject);
+        req.end();
+      });
+
+    assert.equal(await probeUpgrade("/wrong", {
+      Authorization: `Bearer ${STRONG_SECRET}`,
+      "X-Cetus-Computer-Protocol": "1",
+    }), 404);
+    assert.equal(await probeUpgrade(COMPUTER_INTERNAL_BRIDGE_PATH, {
+      Authorization: `Bearer ${STRONG_SECRET}`,
+      "X-Cetus-Computer-Protocol": "2",
+    }), 400);
+    assert.equal(await probeUpgrade(COMPUTER_INTERNAL_BRIDGE_PATH, {
+      "X-Cetus-Computer-Protocol": "1",
+    }), 401);
+    assert.equal(await probeUpgrade(COMPUTER_INTERNAL_BRIDGE_PATH, {
+      Authorization: `Bearer ${"x".repeat(43)}`,
+      "X-Cetus-Computer-Protocol": "1",
+    }), 401);
+    assert.equal(await probeUpgrade(COMPUTER_INTERNAL_BRIDGE_PATH, {
+      Authorization: `Bearer ${STRONG_SECRET}`,
+      "X-Cetus-Computer-Protocol": "1",
+    }), 101);
+  });
+
+  test("enforces double-lock ownerAccountId isolation, old-App backward compatibility, unattended zero-mount, and model vision gating", async t => {
+    const observedToolsByCall = [];
+    const observedSystemByCall = [];
+    const harness = createComputerHarness((controller, options) => {
+      const toolNames = (Array.isArray(options.tools)
+        ? options.tools.map(t => t.name)
+        : Object.keys(options.tools ?? {})).sort();
+      observedToolsByCall.push(toolNames);
+      const sysText = (options.prompt ?? [])
+        .filter(m => m.role === "system")
+        .map(m => (typeof m.content === "string" ? m.content : JSON.stringify(m.content)))
+        .join("\n");
+      observedSystemByCall.push(sysText);
+      emitTextTurn(controller, "done");
+    });
+    t.after(() => harness.cleanup());
+
+    const { url } = await harness.runtime.start();
+    const daemon = await connectMockDaemon(harness.runtime.computerBridge.url, STRONG_SECRET, async () => ({ ok: true }));
+    t.after(() => daemon.close());
+
+    // 1. Old App (no BOT_CAP_COMPUTER offered) gets legacy BotContextV1 without `computer` key
+    const oldClient = createWsTestClient(url);
+    await oldClient.waitOpen();
+    t.after(() => oldClient.close());
+    const oldAccepted = await oldClient.handshake(harness.createAppClient("admin").appClient, [BOT_CAP_CORE, BOT_CAP_SEARCH]);
+    assert.equal(oldAccepted.t, "bot/accepted");
+    assert.equal(oldAccepted.context.negotiatedCaps.includes(BOT_CAP_COMPUTER), false);
+    assert.equal(Object.hasOwn(oldAccepted.context, "computer"), false);
+
+    // 2. Non-owner account (EVEN WITH permissions.computer: true in policy!) is hard-denied everywhere
+    const otherClient = createWsTestClient(url);
+    await otherClient.waitOpen();
+    t.after(() => otherClient.close());
+    const otherAccepted = await otherClient.handshake(harness.createAppClient("other").appClient);
+    assert.equal(otherAccepted.t, "bot/accepted");
+    assert.equal(otherAccepted.context.negotiatedCaps.includes(BOT_CAP_COMPUTER), false);
+    assert.equal(Object.hasOwn(otherAccepted.context, "computer"), false);
+
+    const otherStatus = await otherClient.rpc("bot/computer/status", {});
+    assert.equal(otherStatus.ok, false);
+    assert.equal(otherStatus.error.code, "permission/denied");
+
+    const otherTurn = await otherClient.rpc("bot/turn/send", {
+      requestId: "req_other_1",
+      text: "hello",
+    });
+    assert.equal(otherTurn.ok, true);
+    await otherClient.waitForFrame(f => f.t === "bot/turn/terminal" && f.turnId === otherTurn.value.turnId);
+    const otherTools = observedToolsByCall.pop();
+    assert.equal(otherTools.some(name => name.startsWith("bot_computer_")), false, "non-owner MUST have zero bot_computer_* tools");
+
+    // 3. Direct unattended check: mountAdminComputerTools NEVER mounts when unattended === true
+    const unattendedRes = mountAdminComputerTools({
+      scope: {
+        nodeId: harness.runtime.config.nodeId,
+        botId: harness.adminBotId,
+        accountId: ADMIN_ACCOUNT_ID,
+        threadId: botMainThreadId(harness.adminBotId, ADMIN_ACCOUNT_ID),
+        botGrantEpoch: 1,
+        personalDefinitionRevision: 1,
+        allowedModels: ["openai/gpt-4.1-vision"],
+        defaultModel: "openai/gpt-4.1-vision",
+        permissions: { search: true, browser: false, schedules: true, connectors: false, computer: true },
+        capabilityPacks: ["core"],
+        quotas: DEFAULT_BOT_ACCOUNT_QUOTAS,
+      },
+      computerConfig: {
+        enabled: true,
+        ownerAccountId: ADMIN_ACCOUNT_ID,
+        internalListenHost: "127.0.0.1",
+        internalListenPort: 0,
+        authToken: STRONG_SECRET,
+        maxSteps: 30,
+        maxImageHistorySteps: 3,
+        execEnabled: true,
+      },
+      bridge: harness.runtime.computerBridge,
+      ledger: harness.runtime.ledger,
+      supportsImages: true,
+      unattended: true,
+      signal: new AbortController().signal,
+      now: () => Date.now(),
+      onFrame: () => {},
+      waitForTakeoverRelease: async () => ({ waited: false, observe: null }),
+    });
+    assert.equal(unattendedRes.mounted, false);
+    assert.deepEqual(Object.keys(unattendedRes.tools), []);
+
+    // 4. Admin with BOT_CAP_COMPUTER: text-only model gets Layer 1 only + no-vision guidance; vision model gets all 6 tools
+    const adminClient = createWsTestClient(url);
+    await adminClient.waitOpen();
+    t.after(() => adminClient.close());
+    const adminAccepted = await adminClient.handshake(harness.createAppClient("admin").appClient);
+    assert.equal(adminAccepted.t, "bot/accepted");
+    assert.equal(adminAccepted.context.negotiatedCaps.includes(BOT_CAP_COMPUTER), true);
+    assert.equal(adminAccepted.context.computer.daemonOnline, true);
+
+    const textTurn = await adminClient.rpc("bot/turn/send", {
+      requestId: "req_admin_text",
+      text: "check screen",
+      modelOverride: "deepseek/deepseek-reasoner-text",
+    });
+    assert.equal(textTurn.ok, true);
+    await adminClient.waitForFrame(f => f.t === "bot/turn/terminal" && f.turnId === textTurn.value.turnId);
+    const textModelTools = observedToolsByCall.pop().filter(n => n.startsWith("bot_computer_"));
+    const textModelSys = observedSystemByCall.pop();
+    assert.deepEqual(textModelTools, ["bot_computer_exec", "bot_computer_profile"]);
+    assert.match(textModelSys, /computer\/model-no-vision/);
+
+    const visionTurn = await adminClient.rpc("bot/turn/send", {
+      requestId: "req_admin_vision",
+      text: "check screen",
+      modelOverride: "openai/gpt-4.1-vision",
+    });
+    assert.equal(visionTurn.ok, true);
+    await adminClient.waitForFrame(f => f.t === "bot/turn/terminal" && f.turnId === visionTurn.value.turnId);
+    const visionModelTools = observedToolsByCall.pop().filter(n => n.startsWith("bot_computer_"));
+    assert.deepEqual(visionModelTools, [
+      "bot_computer_app",
+      "bot_computer_exec",
+      "bot_computer_keyboard",
+      "bot_computer_mouse",
+      "bot_computer_observe",
+      "bot_computer_profile",
+    ]);
+  });
+
+  test("bot_computer_exec beforeApproval blocks privilege/TCC/Keychain/secret paths fail-closed WITHOUT confirmation card; benign command requires approval", async t => {
+    // Unit-check all forbidden classes first
+    for (const req of [
+      { command: "sudo ls /" },
+      { bin: "sudo", args: ["ls"] },
+      { command: "osascript -e 'do shell script \"id\" with administrator privileges'" },
+      { command: "tccutil reset All" },
+      { command: "security find-generic-password -s cetus" },
+      { command: "cat ~/.ssh/id_ed25519" },
+      { command: "ls /Volumes/EXT-1TB/android-toolchain/keys" },
+      { command: "cat /opt/cetus/bot.env" },
+    ]) {
+      const check = evaluateComputerExecPrecheck(req);
+      assert.equal(check.allowed, false, `must deny ${JSON.stringify(req)}`);
+    }
+
+    let step = 0;
+    const toolResultsSeen = [];
+    const daemonExecCalls = [];
+    const harness = createComputerHarness((controller, options) => {
+      step++;
+      // Inspect tool-result messages from previous steps
+      for (const m of options.prompt ?? []) {
+        if (m.role === "tool" && Array.isArray(m.content)) {
+          for (const part of m.content) {
+            if (part.type === "tool-result") {
+              toolResultsSeen.push(part);
+            }
+          }
+        }
+      }
+      if (step === 1) {
+        // Forbidden command: MUST be blocked in beforeApproval -> ZERO confirmation card!
+        emitToolCallTurn(controller, "tc_forbidden_1", "bot_computer_exec", {
+          command: "sudo cat ~/.ssh/id_ed25519",
+        });
+      } else if (step === 2) {
+        // Second forbidden class: Android signing keys -> ZERO confirmation card!
+        emitToolCallTurn(controller, "tc_forbidden_2", "bot_computer_exec", {
+          command: "ls /Volumes/EXT-1TB/android-toolchain/keys",
+        });
+      } else if (step === 3) {
+        // Benign command: MUST emit confirmation card and only execute after approval!
+        emitToolCallTurn(controller, "tc_benign_1", "bot_computer_exec", {
+          bin: "echo",
+          args: ["hello-mac-mini"],
+        });
+      } else {
+        emitTextTurn(controller, "exec-done");
+      }
+    });
+    t.after(() => harness.cleanup());
+
+    const { url } = await harness.runtime.start();
+    const daemon = await connectMockDaemon(harness.runtime.computerBridge.url, STRONG_SECRET, async (method, params) => {
+      if (method === "computer/exec") {
+        daemonExecCalls.push(params);
+        return {
+          ok: true,
+          exitCode: 0,
+          signal: null,
+          timedOut: false,
+          aborted: false,
+          stdout: "hello-mac-mini\n",
+          stderr: "",
+          truncated: false,
+          durationMs: 12,
+          effectiveTimeoutMs: 30_000,
+        };
+      }
+      return { ok: true };
+    });
+    t.after(() => daemon.close());
+
+    const client = createWsTestClient(url);
+    await client.waitOpen();
+    t.after(() => client.close());
+    await client.handshake(harness.createAppClient("admin").appClient);
+
+    const confirmRequests = [];
+    const sendRes = await client.rpc("bot/turn/send", {
+      requestId: "req_exec_test",
+      text: "run commands",
+    });
+    assert.equal(sendRes.ok, true);
+
+    // Wait for the ONLY confirmation request (for tc_benign_1)
+    const confirmFrame = await client.waitForFrame(f => {
+      if (f.t === "bot/confirm/request") {
+        confirmRequests.push(f.confirmation);
+        return true;
+      }
+      return false;
+    });
+    assert.equal(confirmFrame.confirmation.toolCallId, "tc_benign_1", "forbidden commands MUST NEVER produce confirmation cards");
+    assert.equal(confirmRequests.length, 1);
+    assert.equal(daemonExecCalls.length, 0, "benign command must not execute before approval");
+
+    const approveRes = await client.rpc("bot/confirm/respond", {
+      confirmId: confirmFrame.confirmation.confirmId,
+      turnId: confirmFrame.turnId,
+      toolCallId: confirmFrame.confirmation.toolCallId,
+      argsDigest: confirmFrame.confirmation.argsDigest,
+      decision: { approved: true },
+    });
+    assert.equal(approveRes.ok, true);
+
+    const terminal = await client.waitForFrame(f => f.t === "bot/turn/terminal" && f.turnId === sendRes.value.turnId);
+    assert.equal(terminal.status, "completed");
+    assert.equal(confirmRequests.length, 1, "only 1 confirmation card total across 2 forbidden + 1 benign calls");
+    assert.equal(daemonExecCalls.length, 1);
+    assert.equal(daemonExecCalls[0].bin, "echo");
+  });
+
+  test("10 consecutive screenshot steps respect sliding window (<=3 frames), avoid prepareStep false quota errors, and write ZERO base64 to mastra.sqlite", async t => {
+    let step = 0;
+    const frameCountsPerStep = [];
+    const harness = createComputerHarness(
+      (controller, options) => {
+        step++;
+        let jpegPartsInPrompt = 0;
+        for (const msg of options.prompt ?? []) {
+          if (Array.isArray(msg.content)) {
+            for (const part of msg.content) {
+              if (part && part.type === "file" && part.mediaType === "image/jpeg") {
+                jpegPartsInPrompt++;
+              }
+            }
+          }
+        }
+        frameCountsPerStep.push(jpegPartsInPrompt);
+
+        if (step <= 10) {
+          if (step === 1) {
+            emitToolCallTurn(controller, `tc_obs_${step}`, "bot_computer_observe", {});
+          } else {
+            emitToolCallTurn(controller, `tc_click_${step}`, "bot_computer_mouse", {
+              action: "click",
+              x: 100 + step * 10,
+              y: 200,
+            });
+          }
+        } else {
+          emitTextTurn(controller, "completed-10-visual-steps");
+        }
+      },
+      {
+        maxDailyTokens: 45_000, // Tight quota: old JSON.stringify on 150KB Buffer would exceed 200K tokens on step 1!
+        maxImageHistorySteps: 3,
+        maxSteps: 30,
+      },
+    );
+    t.after(() => harness.cleanup());
+
+    const { url } = await harness.runtime.start();
+    let frameSeq = 0;
+    const daemon = await connectMockDaemon(harness.runtime.computerBridge.url, STRONG_SECRET, async method => {
+      frameSeq++;
+      const obs = makeFakeObserve(frameSeq, { targetBytes: 150_000 });
+      if (method === "computer/observe") return obs;
+      if (method === "computer/mouse") return { ok: true, cursorRestored: true, observe: obs };
+      return { ok: true };
+    });
+    t.after(() => daemon.close());
+
+    const client = createWsTestClient(url);
+    await client.waitOpen();
+    t.after(() => client.close());
+    await client.handshake(harness.createAppClient("admin").appClient);
+
+    const sendRes = await client.rpc("bot/turn/send", {
+      requestId: "req_10_steps",
+      text: "perform 10 visual GUI steps",
+    });
+    assert.equal(sendRes.ok, true);
+
+    const terminal = await client.waitForFrame(
+      f => f.t === "bot/turn/terminal" && f.turnId === sendRes.value.turnId,
+      15_000,
+    );
+    assert.equal(terminal.status, "completed", `expected completed, got ${JSON.stringify(terminal)}`);
+    assert.equal(step, 11);
+    assert.equal(frameSeq, 10);
+
+    // Verify sliding window strictly bounded at maxImageHistorySteps = 3
+    assert.equal(frameCountsPerStep[0], 0);
+    assert.equal(frameCountsPerStep[1], 1);
+    assert.equal(frameCountsPerStep[2], 2);
+    assert.equal(frameCountsPerStep[3], 3);
+    for (let i = 3; i < frameCountsPerStep.length; i++) {
+      assert.equal(frameCountsPerStep[i], 3, `step ${i + 1} must see at most 3 sliding-window screenshots`);
+    }
+
+    // Inspect mastra.sqlite directly: ZERO jpegBase64 or binary image payload persisted!
+    const db = new DatabaseSync(join(harness.dir, "mastra.sqlite"), { readOnly: true });
+    try {
+      const rows = db.prepare("SELECT id, role, content FROM mastra_messages").all();
+      assert.ok(rows.length > 0, "expected persisted conversation messages");
+      for (const row of rows) {
+        const text = String(row.content ?? "");
+        assert.equal(text.includes("jpegBase64"), false, "mastra.sqlite MUST NOT contain jpegBase64");
+        assert.equal(text.includes("UNIQUE_FRAME_PAYLOAD_"), false, "mastra.sqlite MUST NOT contain raw/decoded JPEG payload");
+        assert.equal(text.includes("/9j/"), false, "mastra.sqlite MUST NOT contain JPEG base64 header");
+        assert.ok(text.length < 16_000, `unexpectedly bloated message row (${text.length} bytes)`);
+      }
+    } finally {
+      db.close();
+    }
+  });
+
+  test("takeover suspends before next GUI tool, release injects post-takeover frame and resumes, and estop immediately aborts active turn", async t => {
+    let mouseRpcCount = 0;
+    let step = 0;
+    let releaseStep2Gate;
+    const step2Gate = new Promise(r => { releaseStep2Gate = r; });
+    let onStep2Dispatched;
+    const step2Dispatched = new Promise(r => { onStep2Dispatched = r; });
+    let sawPostReleaseFrame99 = false;
+
+    const harness = createComputerHarness(async (controller, options) => {
+      step++;
+      const serialized = JSON.stringify(options.prompt ?? []);
+      if (serialized.includes("#99")) {
+        sawPostReleaseFrame99 = true;
+      }
+      if (step === 1) {
+        emitToolCallTurn(controller, "tc_obs_1", "bot_computer_observe", {});
+      } else if (step === 2) {
+        // Simulates model thinking while user clicks "Takeover" on mobile
+        await step2Gate;
+        onStep2Dispatched();
+        emitToolCallTurn(controller, "tc_mouse_2", "bot_computer_mouse", { action: "click", x: 500, y: 400 });
+      } else {
+        emitTextTurn(controller, "resumed-after-human-release");
+      }
+    });
+    t.after(() => harness.cleanup());
+
+    const { url } = await harness.runtime.start();
+    const daemon = await connectMockDaemon(harness.runtime.computerBridge.url, STRONG_SECRET, async (method, params) => {
+      if (method === "computer/observe") {
+        return makeFakeObserve(1, { targetBytes: 4096 });
+      }
+      if (method === "computer/mouse") {
+        mouseRpcCount++;
+        return { ok: true, observe: makeFakeObserve(2, { targetBytes: 4096 }) };
+      }
+      if (method === "computer/control") {
+        if (params.action === "takeover") {
+          return { ok: true, controlMode: "human_takeover" };
+        }
+        if (params.action === "release") {
+          return { ok: true, controlMode: "idle", observe: makeFakeObserve(99, { targetBytes: 4096 }) };
+        }
+        if (params.action === "estop") {
+          return { ok: true, controlMode: "estop", abortedExecs: 0, releasedModifiers: 0 };
+        }
+      }
+      return { ok: true };
+    });
+    t.after(() => daemon.close());
+
+    const client = createWsTestClient(url);
+    await client.waitOpen();
+    t.after(() => client.close());
+    await client.handshake(harness.createAppClient("admin").appClient);
+
+    // Pre-engage takeover as soon as observe #1 finishes -> step 2 mouse must suspend without hitting daemon!
+    const sendRes = await client.rpc("bot/turn/send", {
+      requestId: "req_takeover_1",
+      text: "inspect and click",
+    });
+    assert.equal(sendRes.ok, true);
+
+    await client.waitForFrame(f => f.t === "bot/tool/progress" && f.toolName === "bot_computer_observe" && f.phase === "completed");
+    const takeoverRes = await client.rpc("bot/computer/control", { action: "takeover" });
+    assert.equal(takeoverRes.ok, true);
+    assert.equal(takeoverRes.value.controlMode, "human_takeover");
+
+    // Allow step 2 model output (bot_computer_mouse) to arrive while takeover is active
+    releaseStep2Gate();
+    await step2Dispatched;
+    await delay(120);
+    assert.equal(mouseRpcCount, 0, "mouse click MUST stay suspended during human takeover");
+
+    // Release control -> daemon returns fresh frame #99 -> turn resumes without executing stale click
+    const releaseRes = await client.rpc("bot/computer/control", { action: "release" });
+    assert.equal(releaseRes.ok, true);
+    assert.equal(releaseRes.value.controlMode, "idle");
+
+    const terminal1 = await client.waitForFrame(f => f.t === "bot/turn/terminal" && f.turnId === sendRes.value.turnId);
+    assert.equal(terminal1.status, "completed");
+    assert.equal(mouseRpcCount, 0, "stale pre-takeover mouse action must be skipped on resume");
+    assert.equal(sawPostReleaseFrame99, true, "post-release frame #99 must be injected into model prompt");
+
+    // Now test E-Stop aborting a suspended turn immediately!
+    step = 0;
+    const takeover2 = await client.rpc("bot/computer/control", { action: "takeover" });
+    assert.equal(takeover2.ok, true);
+
+    const sendRes2 = await client.rpc("bot/turn/send", {
+      requestId: "req_estop_1",
+      text: "try observe during takeover",
+    });
+    assert.equal(sendRes2.ok, true);
+    await delay(100);
+
+    const estopRes = await client.rpc("bot/computer/control", { action: "estop" });
+    assert.equal(estopRes.ok, true);
+    assert.equal(estopRes.value.controlMode, "estop");
+
+    const terminal2 = await client.waitForFrame(f => f.t === "bot/turn/terminal" && f.turnId === sendRes2.value.turnId);
+    assert.equal(terminal2.status, "cancelled");
+  });
+
+  test("M1<->M2 real end-to-end integration: ReverseBridgeClient + StreamServer + bot-runtime (/bot/v1 RPCs, 43-char SPKI pin, live stream, and revocation disconnect)", async t => {
+    const harness = createComputerHarness(controller => {
+      emitTextTurn(controller, "ok");
+    });
+    t.after(() => harness.cleanup());
+
+    const { url } = await harness.runtime.start();
+
+    // Real M1 daemon components with mock MacHelperClient
+    const tls = await loadOrGenerateTlsMaterial({
+      certPath: join(harness.dir, "daemon-tls", "stream.cert.pem"),
+      keyPath: join(harness.dir, "daemon-tls", "stream.key.pem"),
+      metaPath: join(harness.dir, "daemon-tls", "stream.tls.json"),
+      tailnetAddresses: ["100.102.47.126"],
+      hostName: "mac-mini-m1",
+    });
+    assert.equal(isBotComputerSpkiPin(tls.spkiFingerprint), true, "M1 spkiFingerprint must be 43-char base64url");
+
+    const controlState = new ControlStateMachine({
+      hidYieldSeconds: 5,
+      hidWaitTimeoutMs: 5_000,
+      ticketTtlMs: 30_000,
+      bridgeDisconnectGraceMs: 10_000,
+    });
+    const sensitiveAppPolicy = new SensitiveAppPolicy();
+    const execRunner = new ExecRunner({ defaultTimeoutMs: 10_000, maxTimeoutMs: 30_000 });
+
+    const frameListeners = new Set();
+    let helperFrameSeq = 0;
+    const mockHelper = {
+      isConnected: true,
+      async getStatus() {
+        return {
+          helperVersion: "0.1.0-test",
+          tcc: { screenCapture: true, accessibility: true, postEvent: true },
+          display: {
+            virtualReady: true,
+            physicalDisplayCount: 1,
+            primaryDisplayId: 1,
+            primaryOriginX: 0,
+            primaryOriginY: 0,
+            primaryWidth: 1920,
+            primaryHeight: 1080,
+            botDisplayId: 2,
+            originX: 1920,
+            originY: 0,
+            width: 1280,
+            height: 800,
+            scale: 2,
+            screenLocked: false,
+          },
+          screenLocked: false,
+          hidIdleSeconds: 30,
+          humanIdleSeconds: 30,
+          humanActive: false,
+          frontmostApp: { bundleId: "com.apple.Safari", name: "Safari", pid: 4242 },
+          botDisplayWindows: [
+            { windowId: 1, pid: 4242, bundleId: "com.apple.Safari", app: "Safari", title: "Cetus", x: 0, y: 24, width: 1280, height: 776 },
+          ],
+          streaming: false,
+        };
+      },
+      async captureFrame() {
+        helperFrameSeq++;
+        return makeFakeObserve(helperFrameSeq, { targetBytes: 8192 });
+      },
+      async mouse() { return { ok: true, cursorRestored: true }; },
+      async keyboard() { return { ok: true }; },
+      async app() { return { ok: true, movedToBotDisplay: true }; },
+      async releaseModifiers() { return { ok: true, releasedModifiers: 0 }; },
+      async startStream() {
+        setTimeout(() => {
+          const jpeg = makeLargeFakeJpeg(++helperFrameSeq, 4096);
+          for (const listener of frameListeners) {
+            listener({ seq: helperFrameSeq, timestampMs: Date.now(), width: 1280, height: 800, jpeg });
+          }
+        }, 25);
+        return { ok: true };
+      },
+      async updateStream() { return { ok: true }; },
+      async stopStream() { return { ok: true }; },
+      async requestKeyframe() { return { ok: true }; },
+      onFrame(listener) {
+        frameListeners.add(listener);
+        return () => frameListeners.delete(listener);
+      },
+      async close() {},
+    };
+
+    const realStreamServer = new StreamServer({
+      bindHost: "127.0.0.1",
+      port: 0,
+      tls,
+      controlState,
+      helper: mockHelper,
+      displayWidth: 1280,
+      displayHeight: 800,
+      allowTestLoopback: true,
+    });
+    const { port: streamPort } = await realStreamServer.start();
+    t.after(() => realStreamServer.stop());
+
+    // Expose a tailnet URL to ReverseBridgeClient so M2's strict isTailnetHost validation is exercised
+    // while the test viewer connects over loopback to the real TLS StreamServer.
+    const streamServerForBridge = new Proxy(realStreamServer, {
+      get(target, prop, receiver) {
+        if (prop === "tailnetUrl") {
+          return `wss://100.102.47.126:${streamPort}/computer/v1/stream`;
+        }
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+
+    const reverseBridge = new ReverseBridgeClient({
+      url: harness.runtime.computerBridge.url,
+      authToken: STRONG_SECRET,
+      daemonId: "mcd_real_m1_test",
+      hostName: "mac-mini-m1",
+      execEnabled: true,
+      displayWidth: 1280,
+      displayHeight: 800,
+      controlState,
+      helper: mockHelper,
+      sensitiveAppPolicy,
+      execRunner,
+      streamServer: streamServerForBridge,
+      tls,
+      postActionCaptureDelayMs: 10,
+    });
+    reverseBridge.start();
+    t.after(() => reverseBridge.stop());
+
+    // Wait for real M1 ReverseBridgeClient -> M2 ComputerBridgeServer hello
+    for (let i = 0; i < 50 && !harness.runtime.computerBridge.isDaemonOnline; i++) {
+      await delay(20);
+    }
+    assert.equal(harness.runtime.computerBridge.isDaemonOnline, true, "M1 ReverseBridgeClient must complete hello");
+
+    // 1. Admin /bot/v1 handshake receives context.computer
+    const client = createWsTestClient(url);
+    await client.waitOpen();
+    t.after(() => client.close());
+    const accepted = await client.handshake(harness.createAppClient("admin").appClient);
+    assert.equal(accepted.t, "bot/accepted");
+    assert.equal(accepted.context.computer.daemonOnline, true);
+    assert.equal(accepted.context.computer.displayReady, true);
+    assert.deepEqual(accepted.context.computer.display, { width: 1280, height: 800 });
+
+    // 2. bot/computer/status -> real M1 MacHostProfile
+    const statusRes = await client.rpc("bot/computer/status", {});
+    assert.equal(statusRes.ok, true, JSON.stringify(statusRes));
+    assert.equal(statusRes.value.context.daemonOnline, true);
+    assert.ok(statusRes.value.profile, "expected real MacHostProfile from M1 daemon");
+    assert.equal(statusRes.value.profile.display.width, 1280);
+    assert.equal(statusRes.value.profile.tcc.screenCapture, true);
+
+    // 3. bot/computer/stream/open -> verify 43-char base64url SPKI pin matches tls.spkiFingerprint!
+    const openRes = await client.rpc("bot/computer/stream/open", {});
+    assert.equal(openRes.ok, true, JSON.stringify(openRes));
+    const ticketInfo = openRes.value;
+    assert.equal(ticketInfo.tailnetUrl, `wss://100.102.47.126:${streamPort}/computer/v1/stream`);
+    assert.equal(ticketInfo.tlsSpkiSha256B64.length, 43);
+    assert.equal(isBotComputerSpkiPin(ticketInfo.tlsSpkiSha256B64), true);
+    assert.equal(ticketInfo.tlsSpkiSha256B64, tls.spkiFingerprint);
+
+    // 4. Connect REAL TLS viewer WebSocket to M1 StreamServer, verify cert SPKI matches, auth, and receive binary JPEG frame!
+    const viewerWs = new WebSocket(`wss://127.0.0.1:${streamPort}/computer/v1/stream`, {
+      rejectUnauthorized: false,
+    });
+    let viewerCloseCode = null;
+    const viewerClosed = new Promise(resolve => {
+      viewerWs.once("close", code => {
+        viewerCloseCode = code;
+        resolve(code);
+      });
+    });
+    await new Promise((resolve, reject) => {
+      viewerWs.once("open", resolve);
+      viewerWs.once("error", reject);
+    });
+    t.after(() => {
+      if (viewerWs.readyState === WebSocket.OPEN) viewerWs.close();
+    });
+
+    // Verify server X.509 SPKI SHA-256 base64url matches the ticket's tlsSpkiSha256B64
+    const peerCert = viewerWs._socket.getPeerCertificate(true);
+    const { X509Certificate } = await import("node:crypto");
+    const x509 = new X509Certificate(peerCert.raw);
+    const spkiDer = x509.publicKey.export({ format: "der", type: "spki" });
+    const actualSpkiB64Url = createHash("sha256").update(spkiDer).digest("base64url");
+    assert.equal(actualSpkiB64Url, ticketInfo.tlsSpkiSha256B64, "Live TLS cert SPKI must match 43-char base64url pin");
+
+    const readyAndFrame = new Promise((resolve, reject) => {
+      let gotReady = false;
+      const timer = setTimeout(() => reject(new Error("timed out waiting for stream ready + binary frame")), 5_000);
+      viewerWs.on("message", (data, isBinary) => {
+        if (!isBinary) {
+          const msg = JSON.parse(data.toString("utf8"));
+          if (msg.t === "ready" && msg.sessionId === ticketInfo.sessionId) {
+            gotReady = true;
+          }
+        } else if (gotReady) {
+          clearTimeout(timer);
+          resolve(decodeStreamVideoFrame(Buffer.from(data)));
+        }
+      });
+    });
+    viewerWs.send(JSON.stringify({ t: "auth", sessionId: ticketInfo.sessionId, ticket: ticketInfo.ticket }));
+    const videoFrame = await readyAndFrame;
+    assert.equal(videoFrame.width, 1280);
+    assert.equal(videoFrame.height, 800);
+    assert.ok(videoFrame.jpeg.length > 0);
+
+    // 5. bot/computer/control (takeover -> release -> estop) + bot/computer/state push over /bot/v1
+    const takeoverRes = await client.rpc("bot/computer/control", { action: "takeover" });
+    assert.equal(takeoverRes.ok, true);
+    assert.equal(takeoverRes.value.controlMode, "human_takeover");
+    const stateTakeover = await client.waitForFrame(f => f.t === "bot/computer/state" && f.controlMode === "human_takeover");
+    assert.equal(stateTakeover.controlMode, "human_takeover");
+
+    const releaseRes = await client.rpc("bot/computer/control", { action: "release" });
+    assert.equal(releaseRes.ok, true);
+    assert.equal(releaseRes.value.controlMode, "idle");
+
+    const estopRes = await client.rpc("bot/computer/control", { action: "estop" });
+    assert.equal(estopRes.ok, true);
+    assert.equal(estopRes.value.controlMode, "estop");
+
+    // 6. Revocation linkage part A: authEpoch bump pushes { t: "auth_epoch" } to M1 -> live viewer WS disconnects with 4008!
+    harness.signAndApplyPolicy({
+      adminEpochOverride: { ...harness.adminEpoch, registration: harness.adminEpoch.registration + 1 },
+    });
+    await harness.runtime.server.enforcePolicyNow();
+
+    const closedCode1 = await Promise.race([
+      viewerClosed,
+      delay(5_000).then(() => { throw new Error("viewer WS was not disconnected on authEpoch advance"); }),
+    ]);
+    assert.equal(closedCode1, 4008, `expected M1 StreamServer close code 4008 on authEpoch advance, got ${viewerCloseCode}`);
+
+    // 7. Revocation linkage part B: re-open stream on fresh session, then disable permissions.computer -> pushes { t: "revoke" } -> live viewer disconnects with 4008!
+    harness.adminEpoch.registration += 1;
+    const client2 = createWsTestClient(url);
+    await client2.waitOpen();
+    t.after(() => client2.close());
+    const accepted2 = await client2.handshake(harness.createAppClient("admin").appClient);
+    assert.equal(accepted2.t, "bot/accepted");
+    const openRes2 = await client2.rpc("bot/computer/stream/open", {});
+    assert.equal(openRes2.ok, true);
+
+    const viewerWs2 = new WebSocket(`wss://127.0.0.1:${streamPort}/computer/v1/stream`, {
+      rejectUnauthorized: false,
+    });
+    const viewer2Closed = new Promise(resolve => viewerWs2.once("close", code => resolve(code)));
+    await new Promise((resolve, reject) => {
+      viewerWs2.once("open", resolve);
+      viewerWs2.once("error", reject);
+    });
+    t.after(() => {
+      if (viewerWs2.readyState === WebSocket.OPEN) viewerWs2.close();
+    });
+    const viewer2Ready = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("viewer2 ready timeout")), 5_000);
+      viewerWs2.on("message", (data, isBinary) => {
+        if (!isBinary) {
+          const msg = JSON.parse(data.toString("utf8"));
+          if (msg.t === "ready") {
+            clearTimeout(timer);
+            resolve();
+          }
+        }
+      });
+    });
+    viewerWs2.send(JSON.stringify({ t: "auth", sessionId: openRes2.value.sessionId, ticket: openRes2.value.ticket }));
+    await viewer2Ready;
+
+    harness.signAndApplyPolicy({ adminComputer: false });
+    await harness.runtime.server.enforcePolicyNow();
+    const closedCode2 = await Promise.race([
+      viewer2Closed,
+      delay(5_000).then(() => { throw new Error("viewer2 WS was not disconnected on computer permission revoke"); }),
+    ]);
+    assert.equal(closedCode2, 4008, `expected M1 StreamServer close code 4008 on permission revoke, got ${closedCode2}`);
+  });
+
+  test("unattended Mastra scheduled wake NEVER mounts bot_computer_* tools even for ownerAccountId with permissions.computer=true", async t => {
+    let wakeTools = null;
+    let onWake;
+    const woke = new Promise(r => { onWake = r; });
+
+    const dir = mkdtempSync(join(tmpdir(), "cetus-m2-sched-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5 }));
+    const baseNow = Date.now();
+    const gatewayKey = generateBotEd25519KeyPair();
+    const nodeKey = generateBotEd25519KeyPair();
+    const adminDeviceKey = generateBotEd25519KeyPair();
+    const platformId = "plat_cetus_sched";
+    const platformOrigin = "https://platform.example.com";
+    const nodeId = "bn_0123456789abcdef0123456789abcdef";
+    const adminBotId = "bot_sched0123456789";
+    const adminRegId = `reg_${b64urlEncode(randomBytes(16))}`;
+    const adminDevId = "d_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const allowedModels = ["openai/gpt-4.1-vision"];
+
+    const runtime = createBotRuntimeServer({
+      config: {
+        nodeId,
+        platformId,
+        platformOrigin,
+        dataDir: dir,
+        listenHost: "127.0.0.1",
+        listenPort: 0,
+        models: [{ id: "openai/gpt-4.1-vision", providerId: "openai", inputModalities: ["text", "image"] }],
+        computer: {
+          enabled: true,
+          ownerAccountId: ADMIN_ACCOUNT_ID,
+          internalListenHost: "127.0.0.1",
+          internalListenPort: 0,
+          authToken: STRONG_SECRET,
+          maxSteps: 30,
+          maxImageHistorySteps: 3,
+          execEnabled: true,
+        },
+      },
+      nodeKeyPair: nodeKey,
+      getTime: () => ({ now: Date.now(), lastTrustedNow: baseNow, trusted: true }),
+      modelResolver: () => createScriptedModel((controller, options) => {
+        wakeTools = (Array.isArray(options.tools)
+          ? options.tools.map(tool => tool.name)
+          : Object.keys(options.tools ?? {})).sort();
+        onWake();
+        emitTextTurn(controller, "scheduled-ok");
+      }),
+      schedulerTickIntervalMs: 100,
+    });
+    t.after(() => runtime.stop());
+
+    const trust = botTrustState(platformId, gatewayKey.publicKeyB64Url, baseNow);
+    runtime.ledger.advanceTrustedClock(baseNow, baseNow);
+    runtime.ledger.saveTrustState(trust, baseNow);
+    const cmd = {
+      schemaVersion: 1,
+      platformId,
+      nodeId,
+      botId: adminBotId,
+      ownerAccountId: ADMIN_ACCOUNT_ID,
+      operationId: `op_${b64urlEncode(randomBytes(16))}`,
+      revision: 1,
+      issuedAt: baseNow,
+      expiresAt: baseNow + 60_000,
+      change: { type: "upsert", displayName: "Sched Bot", avatar: null },
+    };
+    const def = runtime.ledger.beginPersonalOperation(cmd, "fixture");
+    runtime.engine.loadPersonalBot(def);
+    runtime.ledger.finishPersonalOperation({
+      operationId: cmd.operationId,
+      botId: adminBotId,
+      revision: 1,
+      status: "applied",
+      descriptor: projectUserBotDescriptor(def, allowedModels, ["core", "search"]),
+      error: null,
+    });
+    runtime.admission.applySignedPolicy(signBotEnvelope({
+      schemaVersion: 1,
+      purpose: "bot-policy",
+      issuer: platformId,
+      audience: { kind: "bot-node", nodeId },
+      kid: botKid(gatewayKey.publicKeyB64Url),
+      payload: {
+        schemaVersion: 1,
+        nodeId,
+        policyRevision: 1,
+        nodeStatus: "enabled",
+        nodeApproval: "approved",
+        nodeEpoch: 1,
+        issuedAt: baseNow - 1_000,
+        expiresAt: baseNow + 300_000,
+        bots: [{ botId: adminBotId, status: "enabled", definitionRevision: 1, allowedModels, capabilityPacks: ["core"] }],
+        accountPolicies: [{
+          accountId: ADMIN_ACCOUNT_ID,
+          policyRevision: 1,
+          status: "enabled",
+          allowedModels,
+          defaultModel: allowedModels[0],
+          permissions: { search: false, browser: false, schedules: true, connectors: false, computer: true },
+          quotas: { ...DEFAULT_BOT_ACCOUNT_QUOTAS },
+        }],
+        grants: [{ botId: adminBotId, accountId: ADMIN_ACCOUNT_ID, role: "user", status: "enabled", grantEpoch: 1 }],
+        subjectEpochs: [{
+          nodeId,
+          botId: adminBotId,
+          accountId: ADMIN_ACCOUNT_ID,
+          registrationId: adminRegId,
+          deviceId: adminDevId,
+          devicePublicKey: adminDeviceKey.publicKeyB64Url,
+          deviceKeyFingerprint: adminDeviceKey.fingerprint,
+          accountStatus: "active",
+          registrationStatus: "enabled",
+          registrationApproval: "approved",
+          authEpoch: { node: 1, account: 1, botGrant: 1, registration: 1 },
+        }],
+        revokedLoginSessions: [],
+      },
+    }, gatewayKey.privateKey));
+
+    await runtime.start();
+    const daemon = await connectMockDaemon(runtime.computerBridge.url, STRONG_SECRET, async () => ({ ok: true }));
+    t.after(() => daemon.close());
+
+    await runtime.engine.createSchedule(
+      {
+        nodeId,
+        botId: adminBotId,
+        accountId: ADMIN_ACCOUNT_ID,
+        threadId: botMainThreadId(adminBotId, ADMIN_ACCOUNT_ID),
+        botGrantEpoch: 1,
+        personalDefinitionRevision: 1,
+        allowedModels,
+        defaultModel: allowedModels[0],
+        permissions: { search: false, browser: false, schedules: true, connectors: false, computer: true },
+        capabilityPacks: ["core"],
+        quotas: { ...DEFAULT_BOT_ACCOUNT_QUOTAS },
+      },
+      {
+        name: "unattended-check",
+        prompt: "run unattended check",
+        runAt: Date.now() + 250,
+      },
+    );
+
+    await Promise.race([
+      woke,
+      delay(6_000).then(() => { throw new Error("scheduled wake did not fire"); }),
+    ]);
+    assert.ok(Array.isArray(wakeTools));
+    assert.equal(
+      wakeTools.some(name => name.startsWith("bot_computer_")),
+      false,
+      `unattended schedule MUST NEVER mount bot_computer_* tools, got: ${JSON.stringify(wakeTools)}`,
+    );
+  });
+});

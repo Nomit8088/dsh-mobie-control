@@ -4,6 +4,7 @@ import { type BotGoogleConnectionRequest } from "./bot-google.ts";
 import { type BotCliConnectionRequest } from "./bot-cli-connectors.ts";
 import { type BotMcpConnectionRequest } from "./bot-mcp.ts";
 import { type BotMailConnectionRequest } from "./bot-mail.ts";
+import { type BotComputerControlArgs, type BotComputerStateFrame, type BotComputerStreamCloseArgs } from "./bot-computer.ts";
 import { type BotConnectorHint, type BotTurnSource } from "./bot-turn-sources.ts";
 import { type PlatformTime } from "./platform-sign.ts";
 export interface BotOfferFrame {
@@ -164,6 +165,10 @@ export interface BotRpcArgsMap {
     "bot/cli/connection": BotCliConnectionRequest;
     "bot/mcp/connection": BotMcpConnectionRequest;
     "bot/mail/connection": BotMailConnectionRequest;
+    "bot/computer/status": Record<string, never>;
+    "bot/computer/stream/open": Record<string, never>;
+    "bot/computer/stream/close": BotComputerStreamCloseArgs;
+    "bot/computer/control": BotComputerControlArgs;
     "bot/schedule/list": BotScheduleListArgs;
     "bot/schedule/create": BotScheduleCreateArgs;
     "bot/schedule/update": BotScheduleUpdateArgs;
@@ -267,7 +272,7 @@ export interface BotAccessRevokedFrame {
     readonly authEpoch?: BotAuthEpoch;
     readonly at: number;
 }
-export type BotPushFrame = BotTurnStartedFrame | BotTurnDeltaFrame | BotToolProgressFrame | BotConfirmRequestFrame | BotConfirmClosedFrame | BotTurnTerminalFrame | BotAccessRevokedFrame;
+export type BotPushFrame = BotTurnStartedFrame | BotTurnDeltaFrame | BotToolProgressFrame | BotConfirmRequestFrame | BotConfirmClosedFrame | BotTurnTerminalFrame | BotAccessRevokedFrame | BotComputerStateFrame;
 export type BotClientFrame = BotOfferFrame | BotHelloFrame | BotReqFrame | BotPingFrame | BotByeFrame;
 export type BotServerFrame = BotChallengeFrame | BotAcceptedFrame | BotRejectedFrame | BotResFrame | BotPushFrame | BotPongFrame | BotByeFrame | BotErrorFrame;
 export declare function computeBotOfferDigest(offer: BotOfferFrame, sha256Hex: BotSha256Hex): string;

@@ -4,6 +4,15 @@ import { PlatformHttpError, platformId, requirePlatform, sha256 } from "./platfo
 import { increment, normalizeDisplayAlias, prefixedId } from "./platform-control-helpers.js";
 import { ed25519Fingerprint, verifyEd25519 } from "./platform-signing.js";
 export const BOT_NODE_ALIAS_MAX_LENGTH = 128;
+function normalizeAccountPermissions(perms, allowComputer) {
+    return {
+        search: perms.search,
+        browser: perms.browser,
+        schedules: perms.schedules,
+        connectors: perms.connectors,
+        ...(allowComputer && perms.computer === true ? { computer: true } : {}),
+    };
+}
 export function botUtcDayKey(ms) {
     return new Date(ms).toISOString().slice(0, 10);
 }
@@ -308,11 +317,12 @@ export class PlatformBots {
             const parsed = this.parseAccountPolicyRow(row);
             const account = this.account(row.account_id);
             const effectiveStatus = account?.status === 'active' && parsed.status === 'enabled' ? 'enabled' : 'disabled';
-            accountPoliciesById.set(row.account_id, { ...parsed, status: effectiveStatus });
+            const projectedPermissions = normalizeAccountPermissions(parsed.permissions, account?.role === 'admin');
+            accountPoliciesById.set(row.account_id, { ...parsed, status: effectiveStatus, permissions: projectedPermissions });
             accountPolicies.push({
                 accountId: row.account_id,
                 status: effectiveStatus,
-                permissions: parsed.permissions,
+                permissions: projectedPermissions,
                 allowedModels: parsed.allowedModels,
                 defaultModel: parsed.defaultModel,
                 quotas: parsed.quotas,
@@ -919,8 +929,12 @@ export class PlatformBots {
         return { schemaVersion: 1, creation, bots: this.personalRows(accountId).map(row => this.personalItem(row)) };
     }
     accountBotView(accountId, now) {
+        const account = this.account(accountId);
         const policyRow = this.accountPolicyRow(accountId);
-        const policy = policyRow ? this.parseAccountPolicyRow(policyRow) : null;
+        const rawPolicy = policyRow ? this.parseAccountPolicyRow(policyRow) : null;
+        const policy = rawPolicy
+            ? { ...rawPolicy, permissions: normalizeAccountPermissions(rawPolicy.permissions, account?.role === 'admin') }
+            : null;
         const dayKey = botUtcDayKey(now);
         const usageRow = policy
             ? this.get('SELECT * FROM platform_bot_account_usage WHERE node_id=? AND day_key=? AND account_id=?', policy.nodeId, dayKey, accountId)
@@ -1009,6 +1023,10 @@ export class PlatformBots {
             this.admin(actorId);
             const account = this.account(accountId);
             requirePlatform(account, 'resource/not-found');
+            if (input.permissions.computer === true) {
+                requirePlatform(account.role === 'admin', 'permission/denied');
+            }
+            const normalizedPermissions = normalizeAccountPermissions(input.permissions, account.role === 'admin');
             const node = this.requireNode(input.nodeId);
             const existingRow = this.accountPolicyRow(accountId);
             const existing = existingRow ? this.parseAccountPolicyRow(existingRow) : null;
@@ -1027,7 +1045,7 @@ export class PlatformBots {
                 requirePlatform(dedupedModels.every(m => catalogIds.has(m)), 'request/invalid');
             }
             const revision = increment(input.expectedRevision);
-            const permissionsJson = botCanonicalJson(input.permissions);
+            const permissionsJson = botCanonicalJson(normalizedPermissions);
             const allowedModelsJson = botCanonicalJson(dedupedModels);
             const quotasJson = botCanonicalJson(input.quotas);
             this.run(`INSERT INTO platform_bot_account_policies(
@@ -1045,24 +1063,25 @@ export class PlatformBots {
            revision=excluded.revision,
            updated_at=excluded.updated_at`, accountId, input.nodeId, input.status, input.canCreate ? 1 : 0, input.limit, permissionsJson, allowedModelsJson, input.defaultModel, quotasJson, revision, now);
             // Keep existing user Bots' registrations projected in sync with the account policy.
-            const derivedPacks = this.deriveCapabilityPacks(input.permissions, catalog?.capabilities ?? null);
+            const derivedPacks = this.deriveCapabilityPacks(normalizedPermissions, catalog?.capabilities ?? null);
             this.run(`UPDATE platform_bot_registrations
          SET allowed_models_json=?,capabilities_json=?
          WHERE node_id=? AND bot_id IN (SELECT bot_id FROM platform_bot_personal_items WHERE node_id=? AND owner_account_id=?)`, allowedModelsJson, botCanonicalJson(derivedPacks), input.nodeId, input.nodeId, accountId);
             const restrictive = input.status !== 'enabled' ||
                 (existing !== null && (existing.allowedModels.some(m => !seenModels.has(m)) ||
-                    (existing.permissions.search && !input.permissions.search) ||
-                    (existing.permissions.browser && !input.permissions.browser) ||
-                    (existing.permissions.schedules && !input.permissions.schedules) ||
-                    (existing.permissions.connectors && !input.permissions.connectors)));
+                    (existing.permissions.search && !normalizedPermissions.search) ||
+                    (existing.permissions.browser && !normalizedPermissions.browser) ||
+                    (existing.permissions.schedules && !normalizedPermissions.schedules) ||
+                    (existing.permissions.connectors && !normalizedPermissions.connectors) ||
+                    (Boolean(existing.permissions.computer) && !normalizedPermissions.computer)));
             this.enqueuePolicy(now, input.nodeId, 'operation', platformId('op_'), restrictive);
-            this.store.audit(now, 'bot.account.policy.set', actorId, accountId, `${input.nodeId}:${input.status}:create=${input.canCreate ? 1 : 0}:limit=${input.limit}:models=${dedupedModels.length}`);
+            this.store.audit(now, 'bot.account.policy.set', actorId, accountId, `${input.nodeId}:${input.status}:create=${input.canCreate ? 1 : 0}:limit=${input.limit}:models=${dedupedModels.length}${normalizedPermissions.computer ? ':computer=1' : ''}`);
             const saved = {
                 nodeId: input.nodeId,
                 status: input.status,
                 canCreate: input.canCreate,
                 limit: input.limit,
-                permissions: input.permissions,
+                permissions: normalizedPermissions,
                 allowedModels: dedupedModels,
                 defaultModel: input.defaultModel,
                 quotas: input.quotas,

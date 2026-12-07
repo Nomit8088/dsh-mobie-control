@@ -68,6 +68,32 @@ export interface BotModelConfigEntry {
     readonly inputModalities?: readonly BotModelInputModality[];
     readonly reasoningEfforts?: readonly BotReasoningEffort[];
 }
+export declare const DEFAULT_COMPUTER_INTERNAL_LISTEN_HOST: "127.0.0.1";
+export declare const DEFAULT_COMPUTER_INTERNAL_LISTEN_PORT: 8789;
+export declare const DEFAULT_COMPUTER_MAX_STEPS: 30;
+export declare const DEFAULT_COMPUTER_MAX_IMAGE_HISTORY_STEPS: 3;
+export interface BotComputerConfig {
+    readonly enabled: boolean;
+    readonly ownerAccountId: string;
+    readonly internalListenHost?: string;
+    readonly internalListenPort?: number;
+    readonly authTokenFile?: string;
+    readonly authToken?: string;
+    readonly maxSteps?: number;
+    readonly maxImageHistorySteps?: number;
+    readonly execEnabled?: boolean;
+}
+export interface ResolvedBotComputerConfig {
+    readonly enabled: true;
+    readonly ownerAccountId: string;
+    readonly internalListenHost: string;
+    readonly internalListenPort: number;
+    readonly authTokenFile?: string;
+    readonly authToken: string;
+    readonly maxSteps: number;
+    readonly maxImageHistorySteps: number;
+    readonly execEnabled: boolean;
+}
 export interface PublicMcpServerConfig {
     readonly name: string;
     readonly url: string;
@@ -90,6 +116,8 @@ export interface BotRuntimeConfig {
     /** Optional node-level safety ceilings capping Gateway-assigned account quotas. */
     readonly maxQuotas?: Partial<BotAccountQuotas>;
     readonly browser?: Partial<BotBrowserConfig>;
+    /** Admin-only Mac mini host computer control reverse bridge configuration (loopback-only). */
+    readonly computer?: BotComputerConfig;
     readonly providers?: Readonly<Record<string, BotModelProviderConfig>>;
     /** Manually declared model pool entries (also enrich discovered provider models with modalities/efforts). */
     readonly models?: readonly BotModelConfigEntry[];
@@ -120,6 +148,13 @@ export interface ResolvedProviderCredentials {
     readonly headers?: Readonly<Record<string, string>>;
     readonly api?: "chat" | "responses";
 }
+export declare function isLoopbackListenHost(host: unknown): host is string;
+export declare function validateComputerSharedSecret(raw: unknown, label?: string): string;
+/**
+ * Resolves and strictly validates the optional admin computer control configuration.
+ * Returns `null` when `config.computer` is absent or `enabled !== true`.
+ */
+export declare function resolveBotComputerConfig(config: BotRuntimeConfig): ResolvedBotComputerConfig | null;
 export declare function resolveBotBrowserConfig(config: BotRuntimeConfig): BotBrowserConfig;
 /**
  * Resolves effective account quotas from the Gateway-assigned account policy,

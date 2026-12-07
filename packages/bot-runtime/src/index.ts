@@ -21,10 +21,12 @@ import { resolveBotSearchOptions, type BotSearchCapabilityOptions } from "./capa
 import {
   projectUserBotDescriptor,
   resolveBotBrowserConfig,
+  resolveBotComputerConfig,
   validateBotRuntimeConfig,
   type BotBrowserConfig,
   type BotRuntimeConfig,
 } from "./config.ts";
+import { ComputerBridgeServer } from "./computer-bridge.ts";
 import { MastraEngine, type BotModelResolver } from "./engine/mastra-engine.ts";
 import { BotGoogleConnections, type BotGoogleOptions } from "./google-connections.ts";
 import { BotCliConnections, type BotCliOptions } from "./cli-connections.ts";
@@ -57,10 +59,12 @@ export * from "./mcp-store.ts";
 export * from "./mail-client.ts";
 export * from "./mail-connections.ts";
 export * from "./mail-store.ts";
+export * from "./computer-bridge.ts";
 export * from "./capabilities/sandbox-fs.ts";
 export * from "./capabilities/search.ts";
 export * from "./capabilities/cli.ts";
 export * from "./capabilities/mail.ts";
+export * from "./capabilities/computer.ts";
 export { createDeepSeekSearchBackend } from "./capabilities/deepseek-search.ts";
 export { createPublicUrlReader, type PublicUrlReader, type PublicUrlResult } from "./capabilities/public-url.ts";
 export * from "./capabilities/browser.ts";
@@ -113,6 +117,7 @@ export interface BotRuntimeServerOptions {
   readonly browserManager?: BotBrowserManager;
   readonly browser?: BotRuntimeBrowserOptions;
   readonly browserToolsProvider?: BotBrowserToolsProvider;
+  readonly computerBridge?: ComputerBridgeServer;
   readonly extraToolsProvider?: (scope: BotActorScope) => BotToolMap;
   readonly schedulerTickIntervalMs?: number;
   readonly confirmationTtlMs?: number;
@@ -139,6 +144,7 @@ export interface RunningBotRuntime {
   readonly sandbox: BotSandboxFs;
   readonly modelCatalog: BotModelCatalogManager;
   readonly browser: BotBrowserManager | null;
+  readonly computerBridge: ComputerBridgeServer | null;
   readonly admission: BotAdmissionController;
   readonly engine: MastraEngine;
   readonly server: BotWssServer;
@@ -195,6 +201,18 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
         })
       : null);
 
+  const resolvedComputerConfig = resolveBotComputerConfig(config);
+  const computerBridge =
+    options.computerBridge ??
+    (resolvedComputerConfig
+      ? new ComputerBridgeServer({
+          config: resolvedComputerConfig,
+          ledger,
+          nodeId: config.nodeId,
+          now: () => getTime().now,
+        })
+      : null);
+
   const modelCatalog =
     options.modelCatalog ??
     new BotModelCatalogManager({
@@ -216,6 +234,7 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
       browser: Boolean(browser && browser.config.enabled),
       schedules: true,
       googleConnector: Boolean(options.google),
+      ...(computerBridge ? { computer: true } : {}),
     };
   };
 
@@ -247,6 +266,7 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
     admission,
     modelCatalog,
     browserManager: browser ?? undefined,
+    computerBridge: computerBridge ?? undefined,
     mastraDbPath: options.mastraDbPath,
     modelResolver: options.modelResolver,
     searchByBot: options.searchByBot,
@@ -304,6 +324,7 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
     cli,
     mcp,
     mail,
+    computer: computerBridge ?? undefined,
     engine,
     ledger,
     sandbox,
@@ -346,6 +367,20 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
     },
   });
   serverRef = server;
+
+  const unsubscribeComputerBridgeEngine = computerBridge
+    ? computerBridge.onStateChange(frame => {
+        const ownerId = computerBridge.ownerAccountId;
+        if (!frame.daemonOnline || frame.controlMode === "estop") {
+          engine.onComputerEstop(
+            ownerId,
+            frame.reason ?? (frame.daemonOnline ? "daemon emergency stop" : "daemon disconnected"),
+          );
+        } else if (frame.controlMode === "human_takeover") {
+          engine.onComputerTakeover(ownerId);
+        }
+      })
+    : null;
 
   if (syncEnabled) {
     const syncOpts = options.platformSync!;
@@ -391,11 +426,37 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
         for (const accountId of diff.schedulesDisabledAccounts) {
           await engine.suspendSchedulesForAccount(accountId);
         }
+        if (computerBridge) {
+          const ownerId = computerBridge.ownerAccountId;
+          if (diff.revokedAccounts.includes(ownerId) || diff.computerDisabledAccounts.includes(ownerId)) {
+            computerBridge.revokeAllForAccount(ownerId, "computer_permission_revoked");
+            engine.onComputerEstop(ownerId, "computer permission revoked");
+          } else {
+            for (const reg of diff.revokedRegistrations) {
+              if (reg.accountId !== ownerId) continue;
+              if (reg.authEpoch) {
+                computerBridge.pushAuthEpoch({
+                  authEpoch: reg.authEpoch,
+                  accountId: ownerId,
+                  reason: "epoch_mismatch",
+                });
+              } else {
+                computerBridge.revokeRegistration(ownerId, reg.registrationId, "registration_revoked");
+              }
+            }
+          }
+          for (const loginSessionId of diff.revokedLoginSessions) {
+            computerBridge.revokeLoginSession(loginSessionId, ownerId, "login_revoked");
+          }
+        }
         await server.enforcePolicyNow();
       },
-      onLoginRevoked: async () => {
+      onLoginRevoked: async revocation => {
         // Single login revocation affects ONLY connections using that loginSessionId;
         // account-level schedules MUST remain intact!
+        if (computerBridge && revocation.accountId === computerBridge.ownerAccountId) {
+          computerBridge.revokeLoginSession(revocation.loginSessionId, revocation.accountId, "login_revoked");
+        }
         await server.enforcePolicyNow();
       },
     });
@@ -419,6 +480,7 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
     sandbox,
     modelCatalog,
     browser,
+    computerBridge,
     admission,
     engine,
     server,
@@ -429,6 +491,9 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
         options.platformSync?.onSyncError?.(err, "model-discovery");
       });
       await engine.start();
+      if (computerBridge) {
+        await computerBridge.listen();
+      }
       const listening = await server.listen();
       if (platformSyncRef && options.platformSync?.autoStart !== false) {
         platformSyncRef.start();
@@ -436,6 +501,7 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
       return listening;
     },
     async stop() {
+      unsubscribeComputerBridgeEngine?.();
       modelCatalog.stop();
       if (platformSyncRef) {
         await platformSyncRef.stop();
@@ -447,6 +513,9 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
       cli?.close();
       mcp?.close();
       await server.close();
+      if (computerBridge) {
+        await computerBridge.close().catch(() => {});
+      }
       await engine.stop();
       if (browser) {
         await browser.closeAll().catch(() => {});

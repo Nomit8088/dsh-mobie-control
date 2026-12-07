@@ -11,6 +11,7 @@ import {
 import {
   BOT_CAP_BROWSER,
   BOT_CAP_CHAT_FEATURES,
+  BOT_CAP_COMPUTER,
   BOT_CAP_PERSONAL_SETTINGS,
   BOT_CAP_GOOGLE_CONNECTION,
   BOT_CAP_CLI_CONNECTORS,
@@ -51,6 +52,7 @@ import {
   type BotBinding,
   type BotChallengeFrame,
   type BotChatFeatures,
+  type BotComputerContext,
   type BotContextV1,
   type BotDefinitionPolicyEntry,
   type BotErrorCode,
@@ -181,6 +183,12 @@ export interface PolicyApplyDiff {
   readonly revokedUserBots: ReadonlyArray<{ readonly botId: string; readonly accountId: string }>;
   readonly revokedAccounts: readonly string[];
   readonly schedulesDisabledAccounts: readonly string[];
+  readonly computerDisabledAccounts: readonly string[];
+  readonly revokedRegistrations: ReadonlyArray<{
+    readonly accountId: string;
+    readonly registrationId: string;
+    readonly authEpoch?: BotAuthEpoch;
+  }>;
   readonly revokedLoginSessions: readonly string[];
 }
 
@@ -297,6 +305,15 @@ export class BotAdmissionController {
     return policy.accountPolicies.find(entry => entry.accountId === accountId);
   }
 
+  isComputerAuthorizedForAccount(accountId: string, accountPolicy?: BotAccountPolicyEntry): boolean {
+    return (
+      this.#config.computer?.enabled === true &&
+      this.#config.computer.ownerAccountId === accountId &&
+      accountPolicy?.status === "enabled" &&
+      accountPolicy.permissions.computer === true
+    );
+  }
+
   /**
    * Reads the latest account-level quotas from the verified signed policy snapshot
    * (clamped by optional node `maxQuotas`), taking effect immediately on the next
@@ -404,19 +421,65 @@ export class BotAdmissionController {
     // Account-level disable affects all grants for that account
     const revokedAccounts = new Set<string>();
     const schedulesDisabledAccounts = new Set<string>();
+    const computerDisabledAccounts = new Set<string>();
+    const revokedRegMap = new Map<string, { accountId: string; registrationId: string; authEpoch?: BotAuthEpoch }>();
+    const addRevokedReg = (accountId: string, registrationId: string, authEpoch?: BotAuthEpoch) => {
+      const k = `${accountId}\0${registrationId}`;
+      if (!revokedRegMap.has(k)) {
+        revokedRegMap.set(k, authEpoch ? { accountId, registrationId, authEpoch } : { accountId, registrationId });
+      }
+    };
+    if (
+      this.#config.computer?.enabled === true &&
+      (nextPolicy.nodeStatus !== "enabled" ||
+        nextPolicy.nodeApproval !== "approved" ||
+        (prevPolicy !== null && nextPolicy.nodeEpoch !== prevPolicy.nodeEpoch))
+    ) {
+      computerDisabledAccounts.add(this.#config.computer.ownerAccountId);
+    }
     for (const se of nextPolicy.subjectEpochs) {
       if (se.accountStatus !== "active") {
         addRevoked(se.botId, se.accountId);
         revokedAccounts.add(se.accountId);
         schedulesDisabledAccounts.add(se.accountId);
+        computerDisabledAccounts.add(se.accountId);
+      }
+      if (se.registrationStatus !== "enabled" || se.registrationApproval !== "approved") {
+        addRevokedReg(se.accountId, se.registrationId, se.authEpoch);
+      }
+    }
+    if (prevPolicy) {
+      for (const prevSe of prevPolicy.subjectEpochs) {
+        const nextSe = nextPolicy.subjectEpochs.find(
+          s =>
+            s.nodeId === prevSe.nodeId &&
+            s.botId === prevSe.botId &&
+            s.accountId === prevSe.accountId &&
+            s.registrationId === prevSe.registrationId &&
+            s.deviceId === prevSe.deviceId,
+        );
+        if (
+          !nextSe ||
+          nextSe.registrationStatus !== "enabled" ||
+          nextSe.registrationApproval !== "approved" ||
+          !botAuthEpochsEqual(prevSe.authEpoch, nextSe.authEpoch)
+        ) {
+          addRevokedReg(prevSe.accountId, prevSe.registrationId, nextSe?.authEpoch);
+        }
       }
     }
     for (const ap of nextPolicy.accountPolicies) {
       if (ap.status !== "enabled") {
         revokedAccounts.add(ap.accountId);
         schedulesDisabledAccounts.add(ap.accountId);
-      } else if (!ap.permissions.schedules) {
-        schedulesDisabledAccounts.add(ap.accountId);
+        computerDisabledAccounts.add(ap.accountId);
+      } else {
+        if (!ap.permissions.schedules) {
+          schedulesDisabledAccounts.add(ap.accountId);
+        }
+        if (ap.permissions.computer !== true) {
+          computerDisabledAccounts.add(ap.accountId);
+        }
       }
     }
     if (prevPolicy) {
@@ -425,8 +488,14 @@ export class BotAdmissionController {
         if (!nextAp || nextAp.status !== "enabled") {
           revokedAccounts.add(prevAp.accountId);
           schedulesDisabledAccounts.add(prevAp.accountId);
-        } else if (prevAp.permissions.schedules && !nextAp.permissions.schedules) {
-          schedulesDisabledAccounts.add(prevAp.accountId);
+          computerDisabledAccounts.add(prevAp.accountId);
+        } else {
+          if (prevAp.permissions.schedules && !nextAp.permissions.schedules) {
+            schedulesDisabledAccounts.add(prevAp.accountId);
+          }
+          if (prevAp.permissions.computer === true && nextAp.permissions.computer !== true) {
+            computerDisabledAccounts.add(prevAp.accountId);
+          }
         }
       }
     }
@@ -449,6 +518,8 @@ export class BotAdmissionController {
       revokedUserBots,
       revokedAccounts: [...revokedAccounts],
       schedulesDisabledAccounts: [...schedulesDisabledAccounts],
+      computerDisabledAccounts: [...computerDisabledAccounts],
+      revokedRegistrations: [...revokedRegMap.values()],
       revokedLoginSessions: nextPolicy.revokedLoginSessions.map(r => r.loginSessionId),
     };
   }
@@ -596,6 +667,9 @@ export class BotAdmissionController {
     }
     if (requirePermission === "browser" && !this.#getNodeCapabilities().browser) {
       return { allowed: false, reason: "node_browser_disabled" };
+    }
+    if (requirePermission === "computer" && !this.isComputerAuthorizedForAccount(accountId, accountPolicy)) {
+      return { allowed: false, reason: "computer_not_authorized" };
     }
     const localBot = this.getBotConfig(botId);
     const policyBot = policy.bots.find(b => b.botId === botId);
@@ -829,11 +903,13 @@ export class BotAdmissionController {
       accountPolicy.defaultModel && effectiveModels.includes(accountPolicy.defaultModel)
         ? accountPolicy.defaultModel
         : effectiveModels[0] ?? null;
+    const computerAllowed = this.isComputerAuthorizedForAccount(lease.accountId, accountPolicy);
     const permissions: BotAccountPermissions = {
       search: accountPolicy.permissions.search,
       browser: accountPolicy.permissions.browser && nodeCaps.browser,
       schedules: accountPolicy.permissions.schedules,
       connectors: accountPolicy.permissions.connectors,
+      ...(computerAllowed ? { computer: true } : {}),
     };
     const capabilityPacks: BotCapabilityPack[] = ["core"];
     if (permissions.search) capabilityPacks.push("search");
@@ -888,8 +964,16 @@ export class BotAdmissionController {
     cliConnectors?: import("@dsh-mobile/protocol").BotCliConnectorsContext,
     mcpConnections?: import("@dsh-mobile/protocol").BotMcpConnectionsContext,
     mailConnection?: import("@dsh-mobile/protocol").BotMailConnectionContext,
+    getComputerContext?: () => BotComputerContext | null,
   ): BotNodeHandshakeSession {
-    return new BotNodeHandshakeSession(this, googleConnectionEnabled, cliConnectors, mcpConnections, mailConnection);
+    return new BotNodeHandshakeSession(
+      this,
+      googleConnectionEnabled,
+      cliConnectors,
+      mcpConnections,
+      mailConnection,
+      getComputerContext,
+    );
   }
 }
 
@@ -911,6 +995,7 @@ export class BotNodeHandshakeSession {
     private readonly cliConnectors?: import("@dsh-mobile/protocol").BotCliConnectorsContext,
     private readonly mcpConnections?: import("@dsh-mobile/protocol").BotMcpConnectionsContext,
     private readonly mailConnection?: import("@dsh-mobile/protocol").BotMailConnectionContext,
+    private readonly getComputerContext?: () => BotComputerContext | null,
   ) {
     this.#controller = controller;
   }
@@ -1180,6 +1265,7 @@ export class BotNodeHandshakeSession {
       time.now,
     );
     const activeTurn = this.#controller.getActiveTurnSnapshot(lease.botId, lease.accountId);
+    const computerContext = scope.permissions.computer === true ? (this.getComputerContext?.() ?? null) : null;
     const negotiatedCaps = this.#offeredCaps.filter(cap => {
       if (cap === BOT_CAP_PERSONAL_SETTINGS) return true;
       if (cap === BOT_CAP_SEARCH) return scope.permissions.search;
@@ -1189,6 +1275,7 @@ export class BotNodeHandshakeSession {
       if (cap === BOT_CAP_CLI_CONNECTORS) return this.cliConnectors !== undefined && scope.permissions.connectors;
       if (cap === BOT_CAP_MCP_CONNECTIONS) return this.mcpConnections !== undefined && scope.permissions.connectors;
       if (cap === BOT_CAP_MAIL_CONNECTION) return this.mailConnection !== undefined && scope.permissions.connectors;
+      if (cap === BOT_CAP_COMPUTER) return scope.permissions.computer === true && computerContext !== null;
       return true;
     });
 
@@ -1208,6 +1295,7 @@ export class BotNodeHandshakeSession {
       ...(negotiatedCaps.includes(BOT_CAP_CLI_CONNECTORS) && this.cliConnectors ? { cliConnectors: this.cliConnectors } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_MCP_CONNECTIONS) && this.mcpConnections ? { mcpConnections: this.mcpConnections } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_MAIL_CONNECTION) && this.mailConnection ? { mailConnection: this.mailConnection } : {}),
+      ...(negotiatedCaps.includes(BOT_CAP_COMPUTER) && computerContext ? { computer: computerContext } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_TURN_STATUS) ? { turnStatus: true as const } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_RECENT_HISTORY) ? { recentHistory: true as const } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_TURN_SOURCES) ? { turnSources: true as const } : {}),

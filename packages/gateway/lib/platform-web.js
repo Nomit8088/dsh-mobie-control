@@ -204,7 +204,7 @@ export class PlatformWeb {
             pendingPhoneCount: accountPhones.filter(p => p.approval === 'pending' && p.status !== 'revoked').length,
             hostsHtml: accountHostsTab(context, account, instanceAccess, accountPhones),
             hostCount: relevantHosts.length,
-            botsHtml: accountBotsTab(context, account, botNodes, consoleAccountBots(context, account.accountId, accountBotView)),
+            botsHtml: accountBotsTab(context, account, botNodes, consoleAccountBots(context, account.accountId, accountBotView, { isAdmin: account.role === 'admin' })),
             botCount: accountBotView.used,
             resourcesHtml,
             receiptBanner: reviewReceipt(options.receipt ?? undefined, userPath(account.accountId)),
@@ -481,6 +481,7 @@ export class PlatformWeb {
             permBrowser: literal('yes'),
             permSchedules: literal('yes'),
             permConnectors: literal('yes'),
+            permComputer: literal('yes'),
             returnTo: textCheck,
         });
         const returnTo = fields.returnTo !== undefined ? parseConsoleReturnTo(fields.returnTo) : null;
@@ -500,6 +501,7 @@ export class PlatformWeb {
                     browser: fields.permBrowser === 'yes',
                     schedules: fields.permSchedules === 'yes',
                     connectors: fields.permConnectors === 'yes',
+                    ...(fields.permComputer === 'yes' ? { computer: true } : {}),
                 },
                 allowedModels,
                 defaultModel,
@@ -879,9 +881,11 @@ export class PlatformWeb {
                     throw error;
                 const detail = error.code === 'bot/personal-unavailable'
                     ? '所选 Bot 节点尚未启用、尚未上报模型目录或暂不可用。'
-                    : error.code === 'revision/conflict'
-                        ? '策略或 Bot 状态已更新，请刷新页面后重试（已有 Bot 的账号不可直接切换节点）。'
-                        : '请核对节点、权限、所选模型、默认模型与配额范围后重试。';
+                    : error.code === 'permission/denied'
+                        ? '仅管理员账号可开启电脑控制权限。'
+                        : error.code === 'revision/conflict'
+                            ? '策略或 Bot 状态已更新，请刷新页面后重试（已有 Bot 的账号不可直接切换节点）。'
+                            : '请核对节点、权限、所选模型、默认模型与配额范围后重试。';
                 htmlResponse(res, error.status, page('账号 Bot 设置未保存', `<p role="alert">${detail}</p><p>${link(`${userPath(targetId)}#tab-bots`, '返回账号 Bot 权限')}</p>`, context, CONSOLE_ROUTES.users));
             }
             return true;

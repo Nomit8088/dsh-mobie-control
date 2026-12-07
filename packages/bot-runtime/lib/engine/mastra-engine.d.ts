@@ -6,6 +6,7 @@ import type { BotBrowserManager } from "../capabilities/browser.ts";
 import { type BotBrowserToolsProvider, type BotToolMap } from "../capabilities/registry.ts";
 import type { BotSandboxFs } from "../capabilities/sandbox-fs.ts";
 import { type BotSearchCapabilityOptions } from "../capabilities/search.ts";
+import type { ComputerBridgeServer, ComputerObservePayload } from "../computer-bridge.ts";
 import { type BotRuntimeConfig, type EffectiveBotDefinition } from "../config.ts";
 import { type BotLedger, type PersonalBotDefinition, type SchedulePrepareDecisionEvent } from "../ledger.ts";
 import { BotModelCatalogManager } from "../model-catalog.ts";
@@ -27,6 +28,7 @@ export interface MastraEngineOptions {
     readonly defaultSearch?: BotSearchCapabilityOptions;
     readonly browserManager?: BotBrowserManager;
     readonly browserToolsProvider?: BotBrowserToolsProvider;
+    readonly computerBridge?: ComputerBridgeServer;
     readonly extraToolsProvider?: (scope: BotActorScope) => BotToolMap;
     readonly schedulerTickIntervalMs?: number;
     readonly confirmationTtlMs?: number;
@@ -100,6 +102,11 @@ export declare class MastraEngine implements BotEngine {
     private scheduleActorScope;
     private releaseScheduleRun;
     private releaseAllScheduleRuns;
+    private pushComputerFrame;
+    private waitForComputerTakeoverRelease;
+    onComputerTakeover(accountId?: string): void;
+    onComputerRelease(observe?: ComputerObservePayload | null, accountId?: string): void;
+    onComputerEstop(accountId?: string, reason?: string): void;
     private assembleTurnTools;
     /**
      * The stored reasoning effort applies only to a turn on the stored model selection. It is re-checked against

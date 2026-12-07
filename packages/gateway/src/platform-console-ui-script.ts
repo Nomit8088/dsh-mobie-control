@@ -295,6 +295,10 @@ export const CONSOLE_UI_SCRIPT = String.raw`(() => {
     const defaultSelect = policyForm.querySelector('select[name=defaultModel]');
     const modelGroups = Array.from(policyForm.querySelectorAll('[data-node-models]'));
     const capHints = Array.from(policyForm.querySelectorAll('[data-node-cap-hint]'));
+    const computerCard = policyForm.querySelector('[data-computer-perm-card]');
+    const computerNodes = computerCard
+      ? new Set((computerCard.getAttribute('data-computer-nodes') || '').split(',').filter(Boolean))
+      : null;
     const syncDefaultModels = () => {
       if (!defaultSelect) return;
       const activeNode = nodeSelect ? nodeSelect.value : '';
@@ -332,6 +336,15 @@ export const CONSOLE_UI_SCRIPT = String.raw`(() => {
       }
       for (const hint of capHints) {
         hint.hidden = hint.getAttribute('data-node-cap-hint') !== activeNode;
+      }
+      if (computerCard && computerNodes) {
+        const supported = computerNodes.has(activeNode);
+        computerCard.hidden = !supported;
+        const cb = computerCard.querySelector('input[type=checkbox]');
+        if (cb) {
+          cb.disabled = !supported;
+          if (!supported) cb.checked = false;
+        }
       }
       syncDefaultModels();
     };

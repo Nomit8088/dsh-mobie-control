@@ -85,6 +85,16 @@ import {
   parseBotMailConnectionRequest,
 } from "./bot-mail.ts";
 import {
+  BOT_CAP_COMPUTER,
+  type BotComputerControlArgs,
+  type BotComputerStateFrame,
+  type BotComputerStreamCloseArgs,
+  checkBotComputerStateFrame,
+  isBotComputerContext,
+  parseBotComputerControlArgs,
+  parseBotComputerStreamCloseArgs,
+} from "./bot-computer.ts";
+import {
   BOT_CAP_TURN_SOURCES,
   type BotConnectorHint,
   type BotTurnSource,
@@ -288,6 +298,10 @@ export interface BotRpcArgsMap {
   "bot/cli/connection": BotCliConnectionRequest;
   "bot/mcp/connection": BotMcpConnectionRequest;
   "bot/mail/connection": BotMailConnectionRequest;
+  "bot/computer/status": Record<string, never>;
+  "bot/computer/stream/open": Record<string, never>;
+  "bot/computer/stream/close": BotComputerStreamCloseArgs;
+  "bot/computer/control": BotComputerControlArgs;
   "bot/schedule/list": BotScheduleListArgs;
   "bot/schedule/create": BotScheduleCreateArgs;
   "bot/schedule/update": BotScheduleUpdateArgs;
@@ -316,6 +330,10 @@ export const BOT_RPC_METHODS: readonly BotRpcMethod[] = [
   "bot/cli/connection",
   "bot/mcp/connection",
   "bot/mail/connection",
+  "bot/computer/status",
+  "bot/computer/stream/open",
+  "bot/computer/stream/close",
+  "bot/computer/control",
   "bot/schedule/list",
   "bot/schedule/create",
   "bot/schedule/update",
@@ -446,7 +464,8 @@ export type BotPushFrame =
   | BotConfirmRequestFrame
   | BotConfirmClosedFrame
   | BotTurnTerminalFrame
-  | BotAccessRevokedFrame;
+  | BotAccessRevokedFrame
+  | BotComputerStateFrame;
 
 export type BotClientFrame =
   | BotOfferFrame
@@ -748,13 +767,14 @@ const checkBotChatFeatures: Check = v => platformExact(v, {
 
 const checkBotContextV1: Check = v => {
   if (!isPlainRecord(v)) return false;
-  const { modelEfforts, selectedReasoningEffort, googleConnection, cliConnectors, mcpConnections, mailConnection, chatFeatures, turnStatus, recentHistory, turnSources, ...rest } = v as Record<string, unknown>;
+  const { modelEfforts, selectedReasoningEffort, googleConnection, cliConnectors, mcpConnections, mailConnection, computer, chatFeatures, turnStatus, recentHistory, turnSources, ...rest } = v as Record<string, unknown>;
   if (!checkBotContextBase(rest)) return false;
   const context = rest as unknown as BotContextV1;
   if (Object.hasOwn(v, "googleConnection") && (googleConnection !== true || !context.negotiatedCaps.includes(BOT_CAP_GOOGLE_CONNECTION))) return false;
   if (Object.hasOwn(v, "cliConnectors") && (!context.negotiatedCaps.includes(BOT_CAP_CLI_CONNECTORS) || !isBotCliConnectorsContext(cliConnectors))) return false;
   if (Object.hasOwn(v, "mcpConnections") && (!context.negotiatedCaps.includes(BOT_CAP_MCP_CONNECTIONS) || !isBotMcpConnectionsContext(mcpConnections))) return false;
   if (Object.hasOwn(v, "mailConnection") && (!context.negotiatedCaps.includes(BOT_CAP_MAIL_CONNECTION) || !isBotMailConnectionContext(mailConnection))) return false;
+  if (Object.hasOwn(v, "computer") && (!context.negotiatedCaps.includes(BOT_CAP_COMPUTER) || !isBotComputerContext(computer))) return false;
   if (Object.hasOwn(v, "turnStatus") && (turnStatus !== true || !context.negotiatedCaps.includes(BOT_CAP_TURN_STATUS))) return false;
   if (Object.hasOwn(v, "recentHistory") && (recentHistory !== true || !context.negotiatedCaps.includes(BOT_CAP_RECENT_HISTORY))) return false;
   if (Object.hasOwn(v, "turnSources") && (turnSources !== true || !context.negotiatedCaps.includes(BOT_CAP_TURN_SOURCES))) return false;
@@ -1103,6 +1123,26 @@ export function parseBotRpcArgs<M extends BotRpcMethod>(method: M, rawArgs: unkn
       const request = parseBotMailConnectionRequest(args);
       if (!request) throw new BotError("protocol/args-invalid", "invalid mail connection request");
       return request as BotRpcArgsMap[M];
+    }
+
+    case "bot/computer/status":
+    case "bot/computer/stream/open": {
+      if (!platformExact(args, {})) {
+        throw new BotError("protocol/args-invalid", `unexpected field in ${method}`);
+      }
+      return args as unknown as BotRpcArgsMap[M];
+    }
+
+    case "bot/computer/stream/close": {
+      const parsed = parseBotComputerStreamCloseArgs(args);
+      if (!parsed) throw new BotError("protocol/args-invalid", "invalid bot/computer/stream/close args");
+      return parsed as BotRpcArgsMap[M];
+    }
+
+    case "bot/computer/control": {
+      const parsed = parseBotComputerControlArgs(args);
+      if (!parsed) throw new BotError("protocol/args-invalid", "invalid bot/computer/control args");
+      return parsed as BotRpcArgsMap[M];
     }
 
     case "bot/schedule/list": {
@@ -1629,6 +1669,12 @@ export function parseBotServerFrame(
         throw new BotError("protocol/bad-frame", "invalid bot/access/revoked frame");
       }
       return snap as unknown as BotAccessRevokedFrame;
+    }
+    case "bot/computer/state": {
+      if (!checkBotComputerStateFrame(snap)) {
+        throw new BotError("protocol/bad-frame", "invalid bot/computer/state frame");
+      }
+      return snap as unknown as BotComputerStateFrame;
     }
     default:
       throw new BotError("protocol/bad-frame", `unsupported server frame type: ${snap.t}`);

@@ -5,6 +5,7 @@ import { BotSandboxFs, type BotSandboxLimits } from "./capabilities/sandbox-fs.t
 import type { BotBrowserToolsProvider, BotToolMap } from "./capabilities/registry.ts";
 import { type BotSearchCapabilityOptions } from "./capabilities/search.ts";
 import { type BotBrowserConfig, type BotRuntimeConfig } from "./config.ts";
+import { ComputerBridgeServer } from "./computer-bridge.ts";
 import { MastraEngine, type BotModelResolver } from "./engine/mastra-engine.ts";
 import { type BotGoogleOptions } from "./google-connections.ts";
 import { type BotCliOptions } from "./cli-connections.ts";
@@ -36,10 +37,12 @@ export * from "./mcp-store.ts";
 export * from "./mail-client.ts";
 export * from "./mail-connections.ts";
 export * from "./mail-store.ts";
+export * from "./computer-bridge.ts";
 export * from "./capabilities/sandbox-fs.ts";
 export * from "./capabilities/search.ts";
 export * from "./capabilities/cli.ts";
 export * from "./capabilities/mail.ts";
+export * from "./capabilities/computer.ts";
 export { createDeepSeekSearchBackend } from "./capabilities/deepseek-search.ts";
 export { createPublicUrlReader, type PublicUrlReader, type PublicUrlResult } from "./capabilities/public-url.ts";
 export * from "./capabilities/browser.ts";
@@ -86,6 +89,7 @@ export interface BotRuntimeServerOptions {
     readonly browserManager?: BotBrowserManager;
     readonly browser?: BotRuntimeBrowserOptions;
     readonly browserToolsProvider?: BotBrowserToolsProvider;
+    readonly computerBridge?: ComputerBridgeServer;
     readonly extraToolsProvider?: (scope: BotActorScope) => BotToolMap;
     readonly schedulerTickIntervalMs?: number;
     readonly confirmationTtlMs?: number;
@@ -115,6 +119,7 @@ export interface RunningBotRuntime {
     readonly sandbox: BotSandboxFs;
     readonly modelCatalog: BotModelCatalogManager;
     readonly browser: BotBrowserManager | null;
+    readonly computerBridge: ComputerBridgeServer | null;
     readonly admission: BotAdmissionController;
     readonly engine: MastraEngine;
     readonly server: BotWssServer;

@@ -4,6 +4,7 @@ import type { Duplex } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import { WebSocket, WebSocketServer, type RawData } from "ws";
 import {
+  BOT_CAP_COMPUTER,
   BOT_CAP_PERSONAL_SETTINGS,
   BOT_CAP_REASONING,
   BOT_CAP_SCHEDULES,
@@ -27,6 +28,7 @@ import {
   type BotActiveTurnSnapshot,
   type BotAuthEpoch,
   type BotCliConnector,
+  type BotComputerStateFrame,
   type BotMailProvider,
   type BotPushFrame,
   type BotReqFrame,
@@ -43,6 +45,7 @@ import {
 } from "./admission.ts";
 import type { BotSandboxFs } from "./capabilities/sandbox-fs.ts";
 import type { BotCliConnections } from "./cli-connections.ts";
+import type { ComputerBridgeServer } from "./computer-bridge.ts";
 import type { BotAccessRequirement, BotEngine, BotStreamEvent } from "./engine/types.ts";
 import type { BotGoogleConnections } from "./google-connections.ts";
 import type { BotMailConnections } from "./mail-connections.ts";
@@ -67,6 +70,7 @@ export interface BotWssServerOptions {
   readonly cli?: BotCliConnections;
   readonly mcp?: BotMcpConnections;
   readonly mail?: BotMailConnections;
+  readonly computer?: ComputerBridgeServer;
   readonly onTurnTerminal?: (event: {
     readonly botId: string;
     readonly accountId: string;
@@ -183,6 +187,7 @@ export class BotWssServer {
   readonly #turnsByReqKey = new Map<string, string>();
   readonly #pendingTurnSends = new Map<string, number>();
   readonly #personalRpcs = new Map<string, Set<Promise<void>>>();
+  readonly #unsubscribeComputerState: (() => void) | null = null;
   #sweepTimer: NodeJS.Timeout | null = null;
   #listening = false;
   #port = 0;
@@ -211,6 +216,12 @@ export class BotWssServer {
     this.#httpServer.on("upgrade", (req, socket, head) => {
       this.handleUpgrade(req, socket, head);
     });
+
+    if (options.computer) {
+      this.#unsubscribeComputerState = options.computer.onStateChange(frame => {
+        this.broadcastComputerState(frame);
+      });
+    }
   }
 
   get host(): string {
@@ -298,6 +309,7 @@ export class BotWssServer {
   }
 
   async close(): Promise<void> {
+    this.#unsubscribeComputerState?.();
     if (this.#sweepTimer) {
       clearInterval(this.#sweepTimer);
       this.#sweepTimer = null;
@@ -460,6 +472,7 @@ export class BotWssServer {
         this.#options.cli?.advertised(),
         this.#options.mcp?.advertised(),
         this.#options.mail?.advertised(),
+        this.#options.computer ? () => this.#options.computer!.getContext() : undefined,
       ),
       connectedAt: now,
       lastActivityAt: now,
@@ -538,7 +551,131 @@ export class BotWssServer {
       }
     }
 
+    // Enforce live policy & authEpoch against active Mac computer stream sessions and turns
+    this.enforceComputerPolicyNow();
+
     return revokedCount;
+  }
+
+  private enforceComputerPolicyNow(): void {
+    const computer = this.#options.computer;
+    if (!computer) return;
+    const ownerId = computer.ownerAccountId;
+    const fresh = this.#admission.loadFreshPolicy();
+    if (!fresh.ok) {
+      if (computer.getTrackedSessions().length > 0) {
+        computer.revokeAllForAccount(ownerId, fresh.reason);
+      }
+      this.#engine.onComputerEstop?.(ownerId, `computer policy unavailable: ${fresh.reason}`);
+      return;
+    }
+    const policy = fresh.policy;
+    const ownerPolicy = this.#admission.getAccountPolicy(policy, ownerId);
+    const ownerAccountDisabled = policy.subjectEpochs.some(
+      se => se.accountId === ownerId && se.accountStatus !== "active",
+    );
+    const computerAllowed =
+      policy.nodeStatus === "enabled" &&
+      policy.nodeApproval === "approved" &&
+      !ownerAccountDisabled &&
+      this.#admission.isComputerAuthorizedForAccount(ownerId, ownerPolicy);
+    if (!computerAllowed) {
+      if (computer.getTrackedSessions().length > 0) {
+        computer.revokeAllForAccount(ownerId, "computer_permission_revoked");
+      }
+      this.#engine.onComputerEstop?.(ownerId, "computer permission revoked");
+      return;
+    }
+
+    const now = this.#now();
+    for (const tracked of computer.getTrackedSessions()) {
+      const loginRevoked =
+        policy.revokedLoginSessions.some(
+          r => r.nodeId === policy.nodeId && r.loginSessionId === tracked.loginSessionId,
+        ) || this.#ledger.isLoginSessionRevoked(tracked.loginSessionId, now);
+      if (loginRevoked) {
+        computer.revokeLoginSession(tracked.loginSessionId, tracked.accountId, "login_revoked");
+        continue;
+      }
+      const subjectEpoch = policy.subjectEpochs.find(
+        s =>
+          s.nodeId === policy.nodeId &&
+          s.botId === tracked.botId &&
+          s.accountId === tracked.accountId &&
+          s.registrationId === tracked.registrationId &&
+          s.deviceId === tracked.deviceId,
+      );
+      if (
+        !subjectEpoch ||
+        subjectEpoch.accountStatus !== "active" ||
+        subjectEpoch.registrationStatus !== "enabled" ||
+        subjectEpoch.registrationApproval !== "approved"
+      ) {
+        computer.revokeRegistration(tracked.accountId, tracked.registrationId, "registration_revoked");
+        continue;
+      }
+      if (
+        subjectEpoch.authEpoch.node !== tracked.authEpoch.node ||
+        subjectEpoch.authEpoch.account !== tracked.authEpoch.account ||
+        subjectEpoch.authEpoch.botGrant !== tracked.authEpoch.botGrant ||
+        subjectEpoch.authEpoch.registration !== tracked.authEpoch.registration
+      ) {
+        computer.pushAuthEpoch({
+          authEpoch: subjectEpoch.authEpoch,
+          accountId: tracked.accountId,
+          reason: "epoch_mismatch",
+        });
+      }
+    }
+  }
+
+  private broadcastComputerState(frame: BotComputerStateFrame): void {
+    const computer = this.#options.computer;
+    if (!computer) return;
+    for (const conn of [...this.#connections]) {
+      if (conn.closed || !conn.authenticated || !conn.session || conn.ws.readyState !== WebSocket.OPEN) {
+        continue;
+      }
+      const session = conn.session;
+      if (
+        session.accountId !== computer.ownerAccountId ||
+        session.scope.permissions.computer !== true ||
+        !session.context.negotiatedCaps.includes(BOT_CAP_COMPUTER)
+      ) {
+        continue;
+      }
+      const check = this.#admission.checkRuntimeAccess(session);
+      if (!check.allowed) {
+        this.revokeConnection(conn, check.revokeReason, check.currentEpoch);
+        continue;
+      }
+      const liveAccountPolicy = this.#admission.getAccountPolicy(check.policy, session.accountId);
+      if (!this.#admission.isComputerAuthorizedForAccount(session.accountId, liveAccountPolicy)) {
+        continue;
+      }
+      this.sendFrame(conn, frame);
+    }
+  }
+
+  private assertComputerRpcAccess(
+    session: BotAuthenticatedSession,
+    livePolicy: import("@dsh-mobile/protocol").BotNodePolicySnapshot,
+  ): ComputerBridgeServer {
+    const computer = this.#options.computer;
+    if (!computer) {
+      throw new BotError("capability/unavailable", "Mac computer control is not enabled on this node");
+    }
+    if (session.accountId !== computer.ownerAccountId) {
+      throw new BotError("permission/denied", "Mac computer control is restricted to the configured admin owner");
+    }
+    if (!session.context.negotiatedCaps.includes(BOT_CAP_COMPUTER) || session.scope.permissions.computer !== true) {
+      throw new BotError("permission/denied", "Mac computer control capability was not granted for this session");
+    }
+    const liveAccountPolicy = this.#admission.getAccountPolicy(livePolicy, session.accountId);
+    if (!this.#admission.isComputerAuthorizedForAccount(session.accountId, liveAccountPolicy)) {
+      throw new BotError("permission/denied", "Mac computer control permission has been revoked for this account");
+    }
+    return computer;
   }
 
   async drainPersonalUser(botId: string, accountId: string): Promise<void> {
@@ -605,6 +742,20 @@ export class BotWssServer {
           buf.subscribers.has(conn))
       ) {
         buf.controller.abort(new BotError("permission/denied", `access revoked: ${reason}`));
+      }
+    }
+
+    // Link active revocation to the Mac computer daemon so live Tailnet streams disconnect immediately
+    const computer = this.#options.computer;
+    if (computer && conn.session.accountId === computer.ownerAccountId) {
+      if (reason === "epoch_mismatch" && currentEpoch) {
+        computer.pushAuthEpoch({ authEpoch: currentEpoch, accountId: conn.session.accountId, reason });
+      } else if (reason === "login_revoked") {
+        computer.revokeLoginSession(conn.session.loginSessionId, conn.session.accountId, reason);
+      } else if (reason === "registration_revoked") {
+        computer.revokeRegistration(conn.session.accountId, conn.session.registrationId, reason);
+      } else {
+        computer.revokeAllForAccount(conn.session.accountId, reason);
       }
     }
 
@@ -938,6 +1089,58 @@ export class BotWssServer {
           );
           break;
         }
+        case "bot/computer/status": {
+          const computer = this.assertComputerRpcAccess(session, livePolicy);
+          value = await computer.getStatus();
+          break;
+        }
+        case "bot/computer/stream/open": {
+          const computer = this.assertComputerRpcAccess(session, livePolicy);
+          value = await computer.openStream({
+            accountId: session.accountId,
+            botId: session.botId,
+            deviceId: session.deviceId,
+            registrationId: session.registrationId,
+            loginSessionId: session.loginSessionId,
+            authEpoch: session.authEpoch,
+          });
+          break;
+        }
+        case "bot/computer/stream/close": {
+          const computer = this.assertComputerRpcAccess(session, livePolicy);
+          value = await computer.closeStream(frame.args.sessionId, session.accountId);
+          break;
+        }
+        case "bot/computer/control": {
+          const computer = this.assertComputerRpcAccess(session, livePolicy);
+          const action = frame.args.action;
+          if (action === "takeover") {
+            this.#engine.onComputerTakeover?.(session.accountId);
+            try {
+              const { result } = await computer.control(action, session.accountId);
+              value = result;
+            } catch (err) {
+              if (computer.controlMode !== "human_takeover") {
+                this.#engine.onComputerRelease?.(null, session.accountId);
+              }
+              throw err;
+            }
+          } else if (action === "release") {
+            const { result, observe } = await computer.control(action, session.accountId);
+            this.#engine.onComputerRelease?.(observe, session.accountId);
+            value = result;
+          } else {
+            this.#engine.onComputerEstop?.(session.accountId, "computer emergency stop");
+            for (const buf of this.#turnsById.values()) {
+              if (!buf.done && buf.accountId === session.accountId) {
+                buf.controller.abort(new BotError("turn/cancelled", "computer emergency stop"));
+              }
+            }
+            const { result } = await computer.control(action, session.accountId);
+            value = result;
+          }
+          break;
+        }
       }
 
       this.sendFrame(conn, { t: "res", id: frame.id, ok: true, value });
@@ -1040,7 +1243,13 @@ export class BotWssServer {
       if (perm) {
         const accountPolicy = this.#admission.getAccountPolicy(check.policy, session.accountId);
         if (!accountPolicy || accountPolicy.status !== "enabled" || !accountPolicy.permissions[perm]) {
-          throw new BotError("capability/unavailable", `Capability "${perm}" is unavailable for this account`);
+          throw new BotError(
+            perm === "computer" ? "permission/denied" : "capability/unavailable",
+            `Capability "${perm}" is unavailable for this account`,
+          );
+        }
+        if (perm === "computer" && !this.#admission.isComputerAuthorizedForAccount(session.accountId, accountPolicy)) {
+          throw new BotError("permission/denied", "Computer control is restricted to the configured admin owner");
         }
       }
     };

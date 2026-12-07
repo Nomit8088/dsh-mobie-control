@@ -3,6 +3,7 @@ import type { CliExecResult } from "../cli-connections.ts";
 import type { BotGoogleToolRequest } from "../google-connections.ts";
 import type { BotMailToolRequest, BotMailToolResult } from "../mail-connections.ts";
 import type { LoadedUserMcpTools } from "../mcp-connections.ts";
+import type { ComputerObservePayload } from "../computer-bridge.ts";
 import type { BotActorScope } from "../types.ts";
 export type BotScheduleInput = BotScheduleCreateArgs;
 export type BotSchedulePatch = Omit<BotScheduleUpdateArgs, "scheduleId">;
@@ -57,7 +58,7 @@ export type BotStreamEvent = {
     readonly error?: BotWireError;
     readonly finishedAt: number;
 };
-export type BotAccessRequirement = boolean | "search" | "browser" | "schedules" | "connectors";
+export type BotAccessRequirement = boolean | "search" | "browser" | "schedules" | "connectors" | "computer";
 export interface BotSendTurnInput {
     readonly scope: BotActorScope;
     readonly turnId: string;
@@ -120,4 +121,7 @@ export interface BotEngine {
         readonly botId: string;
         readonly accountId: string;
     }>;
+    onComputerTakeover?(accountId?: string): void;
+    onComputerRelease?(observe?: ComputerObservePayload | null, accountId?: string): void;
+    onComputerEstop?(accountId?: string, reason?: string): void;
 }

@@ -4,6 +4,7 @@ import { BOT_CAP_GOOGLE_CONNECTION, parseBotGoogleConnectionRequest, } from "./b
 import { BOT_CAP_CLI_CONNECTORS, isBotCliConnectorsContext, parseBotCliConnectionRequest, } from "./bot-cli-connectors.js";
 import { BOT_CAP_MCP_CONNECTIONS, isBotMcpConnectionsContext, parseBotMcpConnectionRequest, } from "./bot-mcp.js";
 import { BOT_CAP_MAIL_CONNECTION, isBotMailConnectionContext, parseBotMailConnectionRequest, } from "./bot-mail.js";
+import { BOT_CAP_COMPUTER, checkBotComputerStateFrame, isBotComputerContext, parseBotComputerControlArgs, parseBotComputerStreamCloseArgs, } from "./bot-computer.js";
 import { BOT_CAP_TURN_SOURCES, isBotConnectorHints, isBotTurnSources, } from "./bot-turn-sources.js";
 import { platformParseData } from "./platform-data.js";
 import { checkPlatformWindow } from "./platform-sign.js";
@@ -23,6 +24,10 @@ export const BOT_RPC_METHODS = [
     "bot/cli/connection",
     "bot/mcp/connection",
     "bot/mail/connection",
+    "bot/computer/status",
+    "bot/computer/stream/open",
+    "bot/computer/stream/close",
+    "bot/computer/control",
     "bot/schedule/list",
     "bot/schedule/create",
     "bot/schedule/update",
@@ -263,7 +268,7 @@ const checkBotChatFeatures = v => platformExact(v, {
 const checkBotContextV1 = v => {
     if (!isPlainRecord(v))
         return false;
-    const { modelEfforts, selectedReasoningEffort, googleConnection, cliConnectors, mcpConnections, mailConnection, chatFeatures, turnStatus, recentHistory, turnSources, ...rest } = v;
+    const { modelEfforts, selectedReasoningEffort, googleConnection, cliConnectors, mcpConnections, mailConnection, computer, chatFeatures, turnStatus, recentHistory, turnSources, ...rest } = v;
     if (!checkBotContextBase(rest))
         return false;
     const context = rest;
@@ -274,6 +279,8 @@ const checkBotContextV1 = v => {
     if (Object.hasOwn(v, "mcpConnections") && (!context.negotiatedCaps.includes(BOT_CAP_MCP_CONNECTIONS) || !isBotMcpConnectionsContext(mcpConnections)))
         return false;
     if (Object.hasOwn(v, "mailConnection") && (!context.negotiatedCaps.includes(BOT_CAP_MAIL_CONNECTION) || !isBotMailConnectionContext(mailConnection)))
+        return false;
+    if (Object.hasOwn(v, "computer") && (!context.negotiatedCaps.includes(BOT_CAP_COMPUTER) || !isBotComputerContext(computer)))
         return false;
     if (Object.hasOwn(v, "turnStatus") && (turnStatus !== true || !context.negotiatedCaps.includes(BOT_CAP_TURN_STATUS)))
         return false;
@@ -597,6 +604,25 @@ export function parseBotRpcArgs(method, rawArgs) {
             if (!request)
                 throw new BotError("protocol/args-invalid", "invalid mail connection request");
             return request;
+        }
+        case "bot/computer/status":
+        case "bot/computer/stream/open": {
+            if (!platformExact(args, {})) {
+                throw new BotError("protocol/args-invalid", `unexpected field in ${method}`);
+            }
+            return args;
+        }
+        case "bot/computer/stream/close": {
+            const parsed = parseBotComputerStreamCloseArgs(args);
+            if (!parsed)
+                throw new BotError("protocol/args-invalid", "invalid bot/computer/stream/close args");
+            return parsed;
+        }
+        case "bot/computer/control": {
+            const parsed = parseBotComputerControlArgs(args);
+            if (!parsed)
+                throw new BotError("protocol/args-invalid", "invalid bot/computer/control args");
+            return parsed;
         }
         case "bot/schedule/list": {
             if (!checkOptionalKeys(args, ["threadId"])) {
@@ -1070,6 +1096,12 @@ export function parseBotServerFrame(rawText, maxBytes = BOT_DEFAULT_LIMITS.maxFr
                 (snap.authEpoch !== undefined && !checkBotAuthEpoch(snap.authEpoch)) ||
                 !platformInteger(snap.at)) {
                 throw new BotError("protocol/bad-frame", "invalid bot/access/revoked frame");
+            }
+            return snap;
+        }
+        case "bot/computer/state": {
+            if (!checkBotComputerStateFrame(snap)) {
+                throw new BotError("protocol/bad-frame", "invalid bot/computer/state frame");
             }
             return snap;
         }

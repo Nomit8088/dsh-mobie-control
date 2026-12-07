@@ -1,5 +1,6 @@
 /** Shared Bot identities, signed envelopes, and business data types. */
 import { type BotCliConnectorsContext } from "./bot-cli-connectors.ts";
+import { type BotComputerContext } from "./bot-computer.ts";
 import { type BotMailConnectionContext } from "./bot-mail.ts";
 import { type BotMcpConnectionsContext } from "./bot-mcp.ts";
 import { type BotConnectorHint, type BotTurnSource } from "./bot-turn-sources.ts";
@@ -144,6 +145,7 @@ export interface BotNodeCapabilitiesReport {
   readonly browser: boolean;
   readonly schedules: boolean;
   readonly googleConnector: boolean;
+  readonly computer?: boolean;
 }
 
 export interface BotAccountPermissions {
@@ -151,6 +153,7 @@ export interface BotAccountPermissions {
   readonly browser: boolean;
   readonly schedules: boolean;
   readonly connectors: boolean;
+  readonly computer?: boolean;
 }
 
 export interface BotAccountQuotas {
@@ -281,6 +284,15 @@ export const BOT_ERROR_DEFINITIONS = {
   "search/quota-exceeded": { retryable: false, message: "daily search quota exceeded" },
   "search/timeout": { retryable: true, message: "search backend timed out" },
   "search/failed": { retryable: true, message: "search backend failed" },
+  "computer/unavailable": { retryable: true, message: "Mac computer daemon is unavailable or disabled" },
+  "computer/permission-missing": { retryable: false, message: "macOS Screen Recording or Accessibility TCC permission is missing" },
+  "computer/screen-locked": { retryable: false, message: "Mac screen is locked; GUI control is unavailable" },
+  "computer/host-busy": { retryable: true, message: "host user is actively using Mac; Bot yielded" },
+  "computer/blocked-app": { retryable: false, message: "target or foreground application is protected by sensitive-app policy" },
+  "computer/takeover-active": { retryable: false, message: "human takeover is active; Bot GUI input is suspended" },
+  "computer/model-no-vision": { retryable: false, message: "selected model does not support image input for computer GUI control" },
+  "computer/exec-denied": { retryable: false, message: "host command rejected by security policy" },
+  "computer/exec-timeout": { retryable: true, message: "host command timed out" },
   "internal/error": { retryable: false, message: "bot runtime internal error" },
 } as const;
 
@@ -676,6 +688,8 @@ export interface BotContextV1 {
   readonly mcpConnections?: BotMcpConnectionsContext;
   /** Explicit node support. Requires {@link BOT_CAP_MAIL_CONNECTION}. */
   readonly mailConnection?: BotMailConnectionContext;
+  /** Explicit admin computer control state. Requires {@link BOT_CAP_COMPUTER} plus node and account double-lock. */
+  readonly computer?: BotComputerContext;
   /** Explicit node support. Requires {@link BOT_CAP_TURN_STATUS}. */
   readonly turnStatus?: true;
   /** Explicit node support. Requires {@link BOT_CAP_RECENT_HISTORY}. */
@@ -1114,6 +1128,7 @@ export const checkBotNodeCapabilitiesReport: Check = v =>
     browser: isBool,
     schedules: isBool,
     googleConnector: isBool,
+    ...(isPlainRecord(v) && Object.hasOwn(v, "computer") ? { computer: isBool } : {}),
   });
 
 export const checkBotAccountPermissions: Check = v =>
@@ -1122,6 +1137,7 @@ export const checkBotAccountPermissions: Check = v =>
     browser: isBool,
     schedules: isBool,
     connectors: isBool,
+    ...(isPlainRecord(v) && Object.hasOwn(v, "computer") ? { computer: isBool } : {}),
   });
 
 export const checkBotAccountQuotas: Check = v =>

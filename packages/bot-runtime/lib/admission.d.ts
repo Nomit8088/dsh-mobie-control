@@ -1,5 +1,5 @@
 import { createPrivateKey, type KeyObject } from "node:crypto";
-import { type BotAcceptedFrame, type BotAccessRevokedReason, type BotAccountPermissions, type BotAccountPolicyEntry, type BotAccountQuotas, type BotActiveTurnSnapshot, type BotAuthEpoch, type BotBinding, type BotChallengeFrame, type BotChatFeatures, type BotContextV1, type BotDefinitionPolicyEntry, type BotErrorCode, type BotHandshakeRejectCode, type BotHelloFrame, type TrustKeyset, type BotLease, type BotNodeCapabilitiesReport, type BotNodePolicySnapshot, type BotOfferFrame, type BotPurpose, type BotRejectedFrame, type BotSha256Hex, type BotSigned, type BotSubjectEpochEntry, type BotUnsigned, type BotVerify, type PlatformTime } from "@dsh-mobile/protocol";
+import { type BotAcceptedFrame, type BotAccessRevokedReason, type BotAccountPermissions, type BotAccountPolicyEntry, type BotAccountQuotas, type BotActiveTurnSnapshot, type BotAuthEpoch, type BotBinding, type BotChallengeFrame, type BotChatFeatures, type BotComputerContext, type BotContextV1, type BotDefinitionPolicyEntry, type BotErrorCode, type BotHandshakeRejectCode, type BotHelloFrame, type TrustKeyset, type BotLease, type BotNodeCapabilitiesReport, type BotNodePolicySnapshot, type BotOfferFrame, type BotPurpose, type BotRejectedFrame, type BotSha256Hex, type BotSigned, type BotSubjectEpochEntry, type BotUnsigned, type BotVerify, type PlatformTime } from "@dsh-mobile/protocol";
 import { type BotRuntimeConfig, type EffectiveBotDefinition } from "./config.ts";
 import type { BotLedger } from "./ledger.ts";
 import { BotModelCatalogManager } from "./model-catalog.ts";
@@ -65,6 +65,12 @@ export interface PolicyApplyDiff {
     }>;
     readonly revokedAccounts: readonly string[];
     readonly schedulesDisabledAccounts: readonly string[];
+    readonly computerDisabledAccounts: readonly string[];
+    readonly revokedRegistrations: ReadonlyArray<{
+        readonly accountId: string;
+        readonly registrationId: string;
+        readonly authEpoch?: BotAuthEpoch;
+    }>;
     readonly revokedLoginSessions: readonly string[];
 }
 export interface BotAdmissionControllerOptions {
@@ -106,6 +112,7 @@ export declare class BotAdmissionController {
     getNodeCapabilities(): BotNodeCapabilitiesReport;
     getBotConfig(botId: string): EffectiveBotDefinition | undefined;
     getAccountPolicy(policy: BotNodePolicySnapshot, accountId: string): BotAccountPolicyEntry | undefined;
+    isComputerAuthorizedForAccount(accountId: string, accountPolicy?: BotAccountPolicyEntry): boolean;
     /**
      * Reads the latest account-level quotas from the verified signed policy snapshot
      * (clamped by optional node `maxQuotas`), taking effect immediately on the next
@@ -212,7 +219,7 @@ export declare class BotAdmissionController {
     buildActorScope(lease: BotLease, localBot: EffectiveBotDefinition, _botPolicy: BotDefinitionPolicyEntry, accountPolicy: BotAccountPolicyEntry): BotActorScope;
     describeChatFeatures(bot: EffectiveBotDefinition, scope: BotActorScope): BotChatFeatures;
     getActiveTurnSnapshot(botId: string, accountId: string): BotActiveTurnSnapshot | null;
-    createHandshakeSession(googleConnectionEnabled?: boolean, cliConnectors?: import("@dsh-mobile/protocol").BotCliConnectorsContext, mcpConnections?: import("@dsh-mobile/protocol").BotMcpConnectionsContext, mailConnection?: import("@dsh-mobile/protocol").BotMailConnectionContext): BotNodeHandshakeSession;
+    createHandshakeSession(googleConnectionEnabled?: boolean, cliConnectors?: import("@dsh-mobile/protocol").BotCliConnectorsContext, mcpConnections?: import("@dsh-mobile/protocol").BotMcpConnectionsContext, mailConnection?: import("@dsh-mobile/protocol").BotMailConnectionContext, getComputerContext?: () => BotComputerContext | null): BotNodeHandshakeSession;
 }
 export declare class BotNodeHandshakeSession {
     #private;
@@ -220,7 +227,8 @@ export declare class BotNodeHandshakeSession {
     private readonly cliConnectors?;
     private readonly mcpConnections?;
     private readonly mailConnection?;
-    constructor(controller: BotAdmissionController, googleConnectionEnabled?: boolean, cliConnectors?: import("@dsh-mobile/protocol").BotCliConnectorsContext | undefined, mcpConnections?: import("@dsh-mobile/protocol").BotMcpConnectionsContext | undefined, mailConnection?: import("@dsh-mobile/protocol").BotMailConnectionContext | undefined);
+    private readonly getComputerContext?;
+    constructor(controller: BotAdmissionController, googleConnectionEnabled?: boolean, cliConnectors?: import("@dsh-mobile/protocol").BotCliConnectorsContext | undefined, mcpConnections?: import("@dsh-mobile/protocol").BotMcpConnectionsContext | undefined, mailConnection?: import("@dsh-mobile/protocol").BotMailConnectionContext | undefined, getComputerContext?: (() => BotComputerContext | null) | undefined);
     handleOffer(rawFrame: unknown): BotNodeHandshakeStep;
     handleHello(rawFrame: unknown): BotNodeHandshakeStep;
 }

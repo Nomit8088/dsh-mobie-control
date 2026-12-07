@@ -1,5 +1,6 @@
 /** Shared Bot identities, signed envelopes, and business data types. */
 import { type BotCliConnectorsContext } from "./bot-cli-connectors.ts";
+import { type BotComputerContext } from "./bot-computer.ts";
 import { type BotMailConnectionContext } from "./bot-mail.ts";
 import { type BotMcpConnectionsContext } from "./bot-mcp.ts";
 import { type BotConnectorHint, type BotTurnSource } from "./bot-turn-sources.ts";
@@ -90,12 +91,14 @@ export interface BotNodeCapabilitiesReport {
     readonly browser: boolean;
     readonly schedules: boolean;
     readonly googleConnector: boolean;
+    readonly computer?: boolean;
 }
 export interface BotAccountPermissions {
     readonly search: boolean;
     readonly browser: boolean;
     readonly schedules: boolean;
     readonly connectors: boolean;
+    readonly computer?: boolean;
 }
 export interface BotAccountQuotas {
     readonly maxDailyTokens: number;
@@ -390,6 +393,42 @@ export declare const BOT_ERROR_DEFINITIONS: {
     readonly "search/failed": {
         readonly retryable: true;
         readonly message: "search backend failed";
+    };
+    readonly "computer/unavailable": {
+        readonly retryable: true;
+        readonly message: "Mac computer daemon is unavailable or disabled";
+    };
+    readonly "computer/permission-missing": {
+        readonly retryable: false;
+        readonly message: "macOS Screen Recording or Accessibility TCC permission is missing";
+    };
+    readonly "computer/screen-locked": {
+        readonly retryable: false;
+        readonly message: "Mac screen is locked; GUI control is unavailable";
+    };
+    readonly "computer/host-busy": {
+        readonly retryable: true;
+        readonly message: "host user is actively using Mac; Bot yielded";
+    };
+    readonly "computer/blocked-app": {
+        readonly retryable: false;
+        readonly message: "target or foreground application is protected by sensitive-app policy";
+    };
+    readonly "computer/takeover-active": {
+        readonly retryable: false;
+        readonly message: "human takeover is active; Bot GUI input is suspended";
+    };
+    readonly "computer/model-no-vision": {
+        readonly retryable: false;
+        readonly message: "selected model does not support image input for computer GUI control";
+    };
+    readonly "computer/exec-denied": {
+        readonly retryable: false;
+        readonly message: "host command rejected by security policy";
+    };
+    readonly "computer/exec-timeout": {
+        readonly retryable: true;
+        readonly message: "host command timed out";
     };
     readonly "internal/error": {
         readonly retryable: false;
@@ -707,6 +746,8 @@ export interface BotContextV1 {
     readonly mcpConnections?: BotMcpConnectionsContext;
     /** Explicit node support. Requires {@link BOT_CAP_MAIL_CONNECTION}. */
     readonly mailConnection?: BotMailConnectionContext;
+    /** Explicit admin computer control state. Requires {@link BOT_CAP_COMPUTER} plus node and account double-lock. */
+    readonly computer?: BotComputerContext;
     /** Explicit node support. Requires {@link BOT_CAP_TURN_STATUS}. */
     readonly turnStatus?: true;
     /** Explicit node support. Requires {@link BOT_CAP_RECENT_HISTORY}. */

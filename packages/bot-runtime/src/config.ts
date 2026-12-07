@@ -8,6 +8,7 @@ import {
   BotError,
   DEFAULT_BOT_ACCOUNT_QUOTAS,
   isBotNodeId,
+  isPlatformAccountId,
   isPlatformBase64url,
   isPublicPlatformOrigin,
   parseBotModelMetadata,
@@ -111,6 +112,35 @@ export interface BotModelConfigEntry {
   readonly reasoningEfforts?: readonly BotReasoningEffort[];
 }
 
+export const DEFAULT_COMPUTER_INTERNAL_LISTEN_HOST = "127.0.0.1" as const;
+export const DEFAULT_COMPUTER_INTERNAL_LISTEN_PORT = 8789 as const;
+export const DEFAULT_COMPUTER_MAX_STEPS = 30 as const;
+export const DEFAULT_COMPUTER_MAX_IMAGE_HISTORY_STEPS = 3 as const;
+
+export interface BotComputerConfig {
+  readonly enabled: boolean;
+  readonly ownerAccountId: string;
+  readonly internalListenHost?: string;
+  readonly internalListenPort?: number;
+  readonly authTokenFile?: string;
+  readonly authToken?: string;
+  readonly maxSteps?: number;
+  readonly maxImageHistorySteps?: number;
+  readonly execEnabled?: boolean;
+}
+
+export interface ResolvedBotComputerConfig {
+  readonly enabled: true;
+  readonly ownerAccountId: string;
+  readonly internalListenHost: string;
+  readonly internalListenPort: number;
+  readonly authTokenFile?: string;
+  readonly authToken: string;
+  readonly maxSteps: number;
+  readonly maxImageHistorySteps: number;
+  readonly execEnabled: boolean;
+}
+
 export interface PublicMcpServerConfig {
   readonly name: string;
   readonly url: string;
@@ -134,6 +164,8 @@ export interface BotRuntimeConfig {
   /** Optional node-level safety ceilings capping Gateway-assigned account quotas. */
   readonly maxQuotas?: Partial<BotAccountQuotas>;
   readonly browser?: Partial<BotBrowserConfig>;
+  /** Admin-only Mac mini host computer control reverse bridge configuration (loopback-only). */
+  readonly computer?: BotComputerConfig;
   readonly providers?: Readonly<Record<string, BotModelProviderConfig>>;
   /** Manually declared model pool entries (also enrich discovered provider models with modalities/efforts). */
   readonly models?: readonly BotModelConfigEntry[];
@@ -257,6 +289,134 @@ function validateDomainRuleList(list: unknown, label: string): readonly string[]
     out.push(normalized);
   }
   return out;
+}
+
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "::1", "localhost"]);
+
+export function isLoopbackListenHost(host: unknown): host is string {
+  if (typeof host !== "string") return false;
+  return LOOPBACK_HOSTS.has(host.trim().toLowerCase());
+}
+
+export function validateComputerSharedSecret(raw: unknown, label = "computer.authToken"): string {
+  if (typeof raw !== "string") {
+    throw new BotError("protocol/args-invalid", `${label} must be a string`);
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length < 43) {
+    throw new BotError(
+      "protocol/args-invalid",
+      `${label} must have at least 256-bit entropy (>= 43 non-whitespace chars)`,
+    );
+  }
+  if (/[\s\p{Cc}\p{Cs}]/u.test(trimmed)) {
+    throw new BotError("protocol/args-invalid", `${label} must not contain whitespace or control characters`);
+  }
+  return trimmed;
+}
+
+/**
+ * Resolves and strictly validates the optional admin computer control configuration.
+ * Returns `null` when `config.computer` is absent or `enabled !== true`.
+ */
+export function resolveBotComputerConfig(config: BotRuntimeConfig): ResolvedBotComputerConfig | null {
+  const raw = config.computer;
+  if (raw === undefined) return null;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new BotError("protocol/args-invalid", "computer config must be an object");
+  }
+  if (typeof raw.enabled !== "boolean") {
+    throw new BotError("protocol/args-invalid", "computer.enabled must be a boolean");
+  }
+
+  const hostRaw = raw.internalListenHost ?? DEFAULT_COMPUTER_INTERNAL_LISTEN_HOST;
+  if (!isLoopbackListenHost(hostRaw)) {
+    throw new BotError(
+      "protocol/args-invalid",
+      `computer.internalListenHost must be loopback (127.0.0.1 / ::1 / localhost), got "${String(hostRaw)}"`,
+    );
+  }
+  const internalListenHost = hostRaw.trim().toLowerCase();
+
+  const internalListenPort = raw.internalListenPort ?? DEFAULT_COMPUTER_INTERNAL_LISTEN_PORT;
+  if (
+    typeof internalListenPort !== "number" ||
+    !Number.isSafeInteger(internalListenPort) ||
+    internalListenPort < 0 ||
+    internalListenPort > 65535 ||
+    (internalListenPort > 0 && internalListenPort < 1024)
+  ) {
+    throw new BotError(
+      "protocol/args-invalid",
+      `computer.internalListenPort must be 0 or an unprivileged port in [1024, 65535], got ${String(internalListenPort)}`,
+    );
+  }
+  const mainListenPort = config.listenPort ?? 0;
+  if (internalListenPort > 0 && mainListenPort > 0 && internalListenPort === mainListenPort) {
+    throw new BotError(
+      "protocol/args-invalid",
+      `computer.internalListenPort (${internalListenPort}) must not conflict with main /bot/v1 listenPort`,
+    );
+  }
+
+  const maxSteps = raw.maxSteps ?? DEFAULT_COMPUTER_MAX_STEPS;
+  if (!isPositiveFiniteInt(maxSteps) || maxSteps > 100) {
+    throw new BotError("protocol/args-invalid", "computer.maxSteps must be an integer in [1, 100]");
+  }
+  const maxImageHistorySteps = raw.maxImageHistorySteps ?? DEFAULT_COMPUTER_MAX_IMAGE_HISTORY_STEPS;
+  if (!isPositiveFiniteInt(maxImageHistorySteps) || maxImageHistorySteps > 10) {
+    throw new BotError("protocol/args-invalid", "computer.maxImageHistorySteps must be an integer in [1, 10]");
+  }
+  if (raw.execEnabled !== undefined && typeof raw.execEnabled !== "boolean") {
+    throw new BotError("protocol/args-invalid", "computer.execEnabled must be a boolean");
+  }
+  if (raw.authTokenFile !== undefined && (typeof raw.authTokenFile !== "string" || raw.authTokenFile.trim().length === 0)) {
+    throw new BotError("protocol/args-invalid", "computer.authTokenFile must be a non-empty string when provided");
+  }
+  if (raw.authToken !== undefined) {
+    validateComputerSharedSecret(raw.authToken, "computer.authToken");
+  }
+
+  if (!raw.enabled) {
+    if (raw.ownerAccountId !== undefined && raw.ownerAccountId !== "" && !isPlatformAccountId(raw.ownerAccountId)) {
+      throw new BotError("protocol/args-invalid", `invalid computer.ownerAccountId: ${String(raw.ownerAccountId)}`);
+    }
+    return null;
+  }
+
+  if (!isPlatformAccountId(raw.ownerAccountId)) {
+    throw new BotError("protocol/args-invalid", `computer.ownerAccountId must be a valid platform accountId`);
+  }
+
+  let authToken: string;
+  if (raw.authToken !== undefined) {
+    authToken = validateComputerSharedSecret(raw.authToken, "computer.authToken");
+  } else if (raw.authTokenFile !== undefined) {
+    let fileText: string;
+    try {
+      fileText = readFileSync(raw.authTokenFile, "utf8");
+    } catch (error) {
+      throw new BotError(
+        "protocol/args-invalid",
+        `failed to read computer.authTokenFile: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+    authToken = validateComputerSharedSecret(fileText, "computer.authTokenFile");
+  } else {
+    throw new BotError("protocol/args-invalid", "computer.enabled requires authToken or authTokenFile");
+  }
+
+  return {
+    enabled: true,
+    ownerAccountId: raw.ownerAccountId,
+    internalListenHost,
+    internalListenPort,
+    ...(raw.authTokenFile !== undefined ? { authTokenFile: raw.authTokenFile } : {}),
+    authToken,
+    maxSteps,
+    maxImageHistorySteps,
+    execEnabled: raw.execEnabled ?? true,
+  };
 }
 
 export function resolveBotBrowserConfig(config: BotRuntimeConfig): BotBrowserConfig {
@@ -476,6 +636,10 @@ export function validateBotRuntimeConfig(config: BotRuntimeConfig): BotRuntimeCo
     if (config.browser.allowNoSandbox !== undefined && typeof config.browser.allowNoSandbox !== "boolean") {
       throw new BotError("protocol/args-invalid", "browser.allowNoSandbox must be a boolean");
     }
+  }
+
+  if (config.computer !== undefined) {
+    resolveBotComputerConfig(config);
   }
 
   // Keep BOT_MODEL_INPUT_MODALITIES and BOT_REASONING_EFFORTS referenced for compile-time consistency

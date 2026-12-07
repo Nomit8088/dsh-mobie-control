@@ -1,5 +1,6 @@
 /** Shared Bot identities, signed envelopes, and business data types. */
 import {} from "./bot-cli-connectors.js";
+import {} from "./bot-computer.js";
 import {} from "./bot-mail.js";
 import {} from "./bot-mcp.js";
 import {} from "./bot-turn-sources.js";
@@ -190,6 +191,15 @@ export const BOT_ERROR_DEFINITIONS = {
     "search/quota-exceeded": { retryable: false, message: "daily search quota exceeded" },
     "search/timeout": { retryable: true, message: "search backend timed out" },
     "search/failed": { retryable: true, message: "search backend failed" },
+    "computer/unavailable": { retryable: true, message: "Mac computer daemon is unavailable or disabled" },
+    "computer/permission-missing": { retryable: false, message: "macOS Screen Recording or Accessibility TCC permission is missing" },
+    "computer/screen-locked": { retryable: false, message: "Mac screen is locked; GUI control is unavailable" },
+    "computer/host-busy": { retryable: true, message: "host user is actively using Mac; Bot yielded" },
+    "computer/blocked-app": { retryable: false, message: "target or foreground application is protected by sensitive-app policy" },
+    "computer/takeover-active": { retryable: false, message: "human takeover is active; Bot GUI input is suspended" },
+    "computer/model-no-vision": { retryable: false, message: "selected model does not support image input for computer GUI control" },
+    "computer/exec-denied": { retryable: false, message: "host command rejected by security policy" },
+    "computer/exec-timeout": { retryable: true, message: "host command timed out" },
     "internal/error": { retryable: false, message: "bot runtime internal error" },
 };
 export const BOT_ERROR_CODES = Object.keys(BOT_ERROR_DEFINITIONS);
@@ -618,12 +628,14 @@ export const checkBotNodeCapabilitiesReport = v => platformExact(v, {
     browser: isBool,
     schedules: isBool,
     googleConnector: isBool,
+    ...(isPlainRecord(v) && Object.hasOwn(v, "computer") ? { computer: isBool } : {}),
 });
 export const checkBotAccountPermissions = v => platformExact(v, {
     search: isBool,
     browser: isBool,
     schedules: isBool,
     connectors: isBool,
+    ...(isPlainRecord(v) && Object.hasOwn(v, "computer") ? { computer: isBool } : {}),
 });
 export const checkBotAccountQuotas = v => platformExact(v, {
     maxDailyTokens: boundedInt(BOT_QUOTA_BOUNDS.maxDailyTokens.min, BOT_QUOTA_BOUNDS.maxDailyTokens.max),
