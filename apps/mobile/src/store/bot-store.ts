@@ -19,6 +19,7 @@ import {
   BOT_DEFAULT_LIMITS,
   BOT_CAP_CHAT_FEATURES,
   BOT_CAP_CLI_CONNECTORS,
+  BOT_CAP_COMPUTER,
   BOT_CAP_GOOGLE_CONNECTION,
   BOT_CAP_MAIL_CONNECTION,
   BOT_CAP_MCP_CONNECTIONS,
@@ -45,6 +46,13 @@ import {
   type BotAttachmentRef,
   type BotCliConnectionRequest,
   type BotCliConnectionResponse,
+  type BotComputerContext,
+  type BotComputerControlAction,
+  type BotComputerControlResult,
+  type BotComputerStateMode,
+  type BotComputerStatusResult,
+  type BotComputerStreamCloseResult,
+  type BotComputerStreamOpenResult,
   type BotConfirmDecision,
   type BotConnectorHint,
   type BotReasoningEffort,
@@ -72,6 +80,7 @@ import {
   type BotTurnStatusResponse,
   type BotTurnSource,
   type BotVerify,
+  type MacHostProfile,
 } from "@dsh-mobile/protocol";
 import type {
   AppBotsDirectoryResult,
@@ -167,6 +176,23 @@ export interface BotLoadedDeliverable {
   readonly sha256: string;
 }
 
+/**
+ * Memory-only record attaching an inline 16:10 Mac screen preview card to a completed
+ * turn's assistant message. NEVER persisted to `BotCache`.
+ *  - `live === true` ONLY while this is the most recent turn and no subsequent user turn
+ *    has been sent yet (clickable to enter fullscreen `BotComputerModal`).
+ *  - Once the user sends the next turn (or disconnects), `live` flips to `false` so the
+ *    scrolling card turns into a grayed-out locked non-clickable box.
+ */
+export interface BotComputerTurnRecord {
+  readonly messageId: string;
+  readonly turnId: string;
+  readonly live: boolean;
+  readonly summary: string;
+  readonly toolCount: number;
+  readonly finishedAt: number;
+}
+
 export interface ActiveBotSessionSnapshot {
   readonly nodeId: string;
   readonly botId: string;
@@ -199,9 +225,17 @@ export interface ActiveBotSessionSnapshot {
   readonly schedulesLoading: boolean;
   readonly schedulesError: string | null;
   readonly deliverables: readonly BotDeliverableSummary[];
+  /** Admin Mac computer live state (memory-only; NEVER persisted to BotCache). */
+  readonly computer: BotComputerContext | null;
+  readonly computerStateMode: BotComputerStateMode | null;
+  readonly computerStateReason: string | null;
+  readonly computerProfile: MacHostProfile | null;
+  readonly computerTurnRecords: readonly BotComputerTurnRecord[];
   readonly revokedReason: BotAccessRevokedReason | null;
   readonly lastError: string | null;
 }
+
+export type BotActiveState = ActiveBotSessionSnapshot;
 
 function isBotReasoningEffort(value: unknown): value is BotReasoningEffort {
   return typeof value === "string" && (BOT_REASONING_EFFORTS as readonly string[]).includes(value);
@@ -295,6 +329,8 @@ export interface BotStoreOptions {
   readonly heartbeatIntervalMs?: number;
   readonly onBotRevoked?: (event: { nodeId: string; botId: string; reason: BotAccessRevokedReason }) => void;
   readonly onConfirmClosed?: (event: { nodeId: string; botId: string; confirmId: string }) => void;
+  /** Stops all native Mac computer stream loopback proxies on teardown, switch, logout, or revocation. */
+  readonly stopComputerStreams?: () => void;
 }
 
 function historyOrder(ctx: BotContextV1): { order: "recent" } | undefined {
@@ -327,6 +363,24 @@ export function humanizeBotRpcError(code: string, fallback: string): string {
       return "当前账号没有执行该操作的权限。";
     case "turn/busy":
       return "当前已有回合正在执行，请等待完成后重试。";
+    case "computer/unavailable":
+      return "Mac 宿主机守护进程未连接或未启用，请检查 Mac mini 运行状态。";
+    case "computer/permission-missing":
+      return "Mac 缺少「录屏与系统录音」或「辅助功能」权限，请在 Mac mini 系统设置中授权后重试。";
+    case "computer/screen-locked":
+      return "Mac 当前处于锁屏状态，桌面画面与 GUI 操作暂不可用（配置查询与审批命令仍可用）。";
+    case "computer/host-busy":
+      return "检测到你正在 Mac 本机操作键鼠，Bot 已自动暂停礼让。";
+    case "computer/blocked-app":
+      return "副屏前台命中受保护的敏感应用，Bot 已自动拦截，请改由手机人工接管处理。";
+    case "computer/takeover-active":
+      return "当前处于人工接管模式，已暂停 Bot 键鼠操作；点击「交还 Bot」后继续。";
+    case "computer/model-no-vision":
+      return "当前所选模型不支持图片输入，无法执行视觉桌面操作，请切换支持图片的模型。";
+    case "computer/exec-denied":
+      return "该本机命令触及宿主机安全护栏，已被硬性拒绝。";
+    case "computer/exec-timeout":
+      return "Mac 本机命令执行超时并已中止，请缩小范围或延长超时后重试。";
     default:
       return fallback;
   }
@@ -433,6 +487,7 @@ export class BotStore {
   private connectAbort: AbortController | null = null;
   private connection: BotConnectionHandle | null = null;
   private lastTrackedTurn: { turnId: string; lastSeq: number } | null = null;
+  private computerActiveTurnId: string | null = null;
   private turnReplay: BotTurnReplay | null = null;
   private readonly seenTerminalTurnIds = new Set<string>();
   private readonly deliverableCache = new Map<string, BotLoadedDeliverable>();
@@ -552,6 +607,11 @@ export class BotStore {
           turnRecovery: null,
           pendingConfirmations: [],
           deliverables: [],
+          computer: null,
+          computerStateMode: null,
+          computerStateReason: null,
+          computerProfile: null,
+          computerTurnRecords: [],
           schedules: [],
           schedulesLoading: false,
           schedulesError: null,
@@ -689,6 +749,11 @@ export class BotStore {
           inFlightRequest: null,
           turnRecovery: null,
           pendingConfirmations: [],
+          computer: null,
+          computerStateMode: null,
+          computerStateReason: null,
+          computerProfile: null,
+          computerTurnRecords: [],
           revokedReason: "grant_revoked",
           lastError: "该 Bot 的授权已撤销或变更，本地缓存已清理",
         };
@@ -1002,6 +1067,11 @@ export class BotStore {
       schedulesLoading: false,
       schedulesError: null,
       deliverables: [],
+      computer: null,
+      computerStateMode: null,
+      computerStateReason: null,
+      computerProfile: null,
+      computerTurnRecords: [],
       revokedReason: null,
       lastError: null,
     };
@@ -1018,6 +1088,7 @@ export class BotStore {
   closeBot(): void {
     this.teardownConnection("user-closed");
     this.lastTrackedTurn = null;
+    this.computerActiveTurnId = null;
     this.seenTerminalTurnIds.clear();
     if (this.snapshot.active !== null) {
       this.publish({ ...this.snapshot, active: null });
@@ -1095,6 +1166,11 @@ export class BotStore {
           inFlightRequest: null,
           turnRecovery: null,
           pendingConfirmations: [],
+          computer: null,
+          computerStateMode: null,
+          computerStateReason: null,
+          computerProfile: null,
+          computerTurnRecords: [],
           revokedReason: "grant_revoked",
           lastError: connectRes.code === "device/not-approved" ? "手机登记已失效" : "该 Bot 授权已被撤销",
         }));
@@ -1140,6 +1216,10 @@ export class BotStore {
       this.updateActive(a => {
         const dropPreview = a.offlineSavedAt !== null
           && !this.options.cache.getActiveHistory(nodeId, botId, ctx.authEpoch.botGrant);
+        const computerCtx =
+          ctx.negotiatedCaps.includes(BOT_CAP_COMPUTER) && ctx.computer?.enabled === true
+            ? ctx.computer
+            : null;
         return {
           ...a,
           connectionState: "connected",
@@ -1151,6 +1231,10 @@ export class BotStore {
           modelCatalog: [...ctx.modelCatalog],
           ...contextReasoning(ctx),
           pendingConfirmations: ctx.pendingConfirmations.map(c => ({ confirmation: c, submitting: false })),
+          computer: computerCtx,
+          computerStateMode: computerCtx?.controlMode ?? null,
+          computerStateReason: null,
+          computerProfile: null,
           lastError: null,
           revokedReason: null,
         };
@@ -1181,6 +1265,11 @@ export class BotStore {
           inFlightRequest: null,
           turnRecovery: null,
           pendingConfirmations: [],
+          computer: null,
+          computerStateMode: null,
+          computerStateReason: null,
+          computerProfile: null,
+          computerTurnRecords: [],
           revokedReason: "grant_revoked",
           lastError: "该 Bot 授权已被撤销",
         }));
@@ -1322,10 +1411,16 @@ export class BotStore {
           }
         : active.inFlightRequest;
 
+    this.stopComputerStreamsBestEffort();
     this.updateActive(a => ({
       ...a,
       connectionState: "offline",
       offlineReadOnly: a.messages.length > 0,
+      computer: null,
+      computerStateMode: null,
+      computerStateReason: null,
+      computerProfile: null,
+      computerTurnRecords: a.computerTurnRecords.map(r => (r.live ? { ...r, live: false } : r)),
       inFlightRequest: nextInFlight,
       turnRecovery: nextInFlight && a.turnRecovery?.status === "checking" ? null : a.turnRecovery,
       lastError: info.error?.message ?? "与 Bot 节点的连接已断开",
@@ -1334,9 +1429,11 @@ export class BotStore {
 
   private handleRevoked(nodeId: string, botId: string, gen: number, reason: BotAccessRevokedReason): void {
     if (gen !== this.sessionGeneration) return;
+    this.stopComputerStreamsBestEffort();
     this.options.cache.retireBot(nodeId, botId);
     this.deliverableCache.clear();
     this.lastTrackedTurn = null;
+    this.computerActiveTurnId = null;
     const remainingBots = this.snapshot.bots.filter(b => !(b.nodeId === nodeId && b.bot.botId === botId));
     const active = this.snapshot.active;
     const nextActive =
@@ -1351,6 +1448,11 @@ export class BotStore {
             turnRecovery: null,
             pendingConfirmations: [],
             deliverables: [],
+            computer: null,
+            computerStateMode: null,
+            computerStateReason: null,
+            computerProfile: null,
+            computerTurnRecords: [],
             revokedReason: reason,
             lastError: `Bot 访问权限已撤销（${reason}），本地加密缓存已清理`,
           }
@@ -1523,8 +1625,19 @@ export class BotStore {
         this.updateActive(a => {
           const finalText = frame.text ?? (a.streaming?.turnId === frame.turnId ? a.streaming.text : "");
           const messages = [...a.messages];
+          const finishedStreaming = a.streaming?.turnId === frame.turnId ? a.streaming : null;
+          const computerTools = finishedStreaming
+            ? finishedStreaming.tools.filter(t => t.toolName.toLowerCase().startsWith("bot_computer_"))
+            : [];
+          const usedComputer =
+            a.computer?.enabled === true &&
+            (computerTools.length > 0 || this.computerActiveTurnId === frame.turnId);
+          if (this.computerActiveTurnId === frame.turnId) {
+            this.computerActiveTurnId = null;
+          }
+          let assistantMsgId: string | null = null;
           if (finalText.trim() || frame.deliverables?.length || frame.sources?.length || frame.connectorHints?.length) {
-            const assistantMsgId = frame.assistantMessageId ?? `turn:${frame.turnId}`;
+            assistantMsgId = frame.assistantMessageId ?? `turn:${frame.turnId}`;
             const assistantMsg: BotChatMessage = {
               messageId: assistantMsgId,
               role: "assistant",
@@ -1537,6 +1650,28 @@ export class BotStore {
             const existingIdx = messages.findIndex(m => m.messageId === assistantMsgId);
             if (existingIdx >= 0) messages[existingIdx] = assistantMsg;
             else messages.push(assistantMsg);
+          }
+          let nextComputerTurnRecords = a.computerTurnRecords;
+          if (usedComputer && assistantMsgId) {
+            const lastTool = computerTools.length > 0 ? computerTools[computerTools.length - 1] : null;
+            const summary = lastTool?.summary?.trim()
+              || (computerTools.length > 0
+                ? `本轮已完成 ${computerTools.length} 步 Mac 桌面操作`
+                : "本轮已完成 Mac 桌面操作");
+            const retired = a.computerTurnRecords
+              .filter(r => r.messageId !== assistantMsgId && r.turnId !== frame.turnId)
+              .map(r => (r.live ? { ...r, live: false } : r));
+            nextComputerTurnRecords = [
+              ...retired,
+              {
+                messageId: assistantMsgId,
+                turnId: frame.turnId,
+                live: true,
+                summary,
+                toolCount: Math.max(1, computerTools.length),
+                finishedAt: frame.finishedAt,
+              },
+            ].slice(-20);
           }
           const knownDeliverableIds = new Set(a.deliverables.map(d => d.deliverableId));
           const mergedDeliverables = [
@@ -1562,6 +1697,7 @@ export class BotStore {
             turnRecovery,
             pendingConfirmations: a.pendingConfirmations.filter(c => c.confirmation.turnId !== frame.turnId),
             deliverables: mergedDeliverables,
+            computerTurnRecords: nextComputerTurnRecords,
             lastError:
               frame.status === "failed"
                 ? frame.error?.message ?? "回合执行失败"
@@ -1574,6 +1710,34 @@ export class BotStore {
           const dirEntry = this.snapshot.bots.find(b => b.nodeId === nodeId && b.bot.botId === botId);
           this.persistActiveHistory(nextMessagesForCache, this.snapshot.active?.hasMoreHistory ?? false, dirEntry);
         }
+        return;
+      }
+
+      case "bot/computer/state": {
+        this.updateActive(a => {
+          if (!a.context?.negotiatedCaps.includes(BOT_CAP_COMPUTER) || a.context.computer?.enabled !== true) {
+            return a;
+          }
+          if (frame.controlMode === "bot_active" && a.streaming?.turnId) {
+            this.computerActiveTurnId = a.streaming.turnId;
+          }
+          const nextControlMode = frame.controlMode === "estop" ? "idle" : frame.controlMode;
+          return {
+            ...a,
+            computer: {
+              enabled: true,
+              daemonOnline: frame.daemonOnline,
+              displayReady: frame.displayReady,
+              screenLocked: frame.screenLocked,
+              tccReady: frame.tccReady,
+              execEnabled: frame.execEnabled,
+              controlMode: nextControlMode,
+              display: frame.display,
+            },
+            computerStateMode: frame.controlMode,
+            computerStateReason: frame.reason ?? null,
+          };
+        });
         return;
       }
 
@@ -1634,12 +1798,16 @@ export class BotStore {
     };
 
     const pending: BotInFlightTurnRequest = { requestId, createdAt: userMessage.createdAt, text, attachments, outcome: "sending" };
+    this.computerActiveTurnId = null;
     this.updateActive(a => ({
       ...a,
       messages: [...a.messages, userMessage],
       inFlightRequest: pending,
       turnRecovery: null,
       lastError: null,
+      // Starting the next turn immediately retires any previous inline computer preview box
+      // so it scrolls up as a locked, grayed-out, non-clickable 16:10 box.
+      computerTurnRecords: a.computerTurnRecords.map(r => (r.live ? { ...r, live: false } : r)),
     }));
     const scope = this.activeCacheScope();
     if (scope) {
@@ -2101,6 +2269,120 @@ export class BotStore {
     return settings;
   }
 
+  // ----- Admin Mac Computer Control (`bot/computer/*`) -------------------
+
+  private isCurrentComputerConnection(expected?: BotConnectionHandle): boolean {
+    const conn = expected ?? this.connection;
+    const active = this.snapshot.active;
+    return conn !== null
+      && this.connection === conn
+      && conn.isOpen()
+      && active?.connectionState === "connected"
+      && active.context === conn.context
+      && conn.context.negotiatedCaps.includes(BOT_CAP_COMPUTER)
+      && conn.context.computer?.enabled === true
+      && this.registration?.registrationId === conn.context.registrationId
+      && this.registration.epoch === conn.context.authEpoch.registration
+      && this.owner !== null
+      && sameSession(this.owner, this.options.account.getAuthorizedSession())
+      && platformGenerationMatches(conn.generation, this.options.account.currentGeneration());
+  }
+
+  async refreshComputerStatus(signal?: AbortSignal): Promise<BotComputerStatusResult> {
+    const conn = this.connection;
+    if (!conn || signal?.aborted || !this.isCurrentComputerConnection(conn)) {
+      throw new BotError("capability/unavailable", "电脑控制能力仅对当前已授权的管理员会话可用");
+    }
+    try {
+      const result = await conn.computerStatus({ signal });
+      if (signal?.aborted || !this.isCurrentComputerConnection(conn)) {
+        throw new BotError("turn/cancelled", "Bot 连接已变更");
+      }
+      this.updateActive(a => ({
+        ...a,
+        computer: result.context,
+        computerStateMode: result.context.controlMode,
+        computerProfile: result.profile,
+      }));
+      return result;
+    } catch (error) {
+      if (error instanceof BotError) throw new BotError(error.code, humanizeBotRpcError(error.code, error.message));
+      throw error;
+    }
+  }
+
+  async openComputerStream(signal?: AbortSignal): Promise<BotComputerStreamOpenResult> {
+    const conn = this.connection;
+    if (!conn || signal?.aborted || !this.isCurrentComputerConnection(conn)) {
+      throw new BotError("capability/unavailable", "电脑屏幕直连仅对当前已授权的管理员会话可用");
+    }
+    try {
+      const result = await conn.openComputerStream({ signal });
+      if (signal?.aborted || !this.isCurrentComputerConnection(conn)) {
+        throw new BotError("turn/cancelled", "Bot 连接已变更");
+      }
+      this.updateActive(a => ({
+        ...a,
+        computerStateMode: result.controlMode,
+        ...(a.computer
+          ? {
+              computer: {
+                ...a.computer,
+                display: result.display,
+                controlMode: result.controlMode === "estop" ? "idle" : result.controlMode,
+              },
+            }
+          : {}),
+      }));
+      return result;
+    } catch (error) {
+      if (error instanceof BotError) throw new BotError(error.code, humanizeBotRpcError(error.code, error.message));
+      throw error;
+    }
+  }
+
+  async closeComputerStream(sessionId: string, signal?: AbortSignal): Promise<BotComputerStreamCloseResult> {
+    const conn = this.connection;
+    if (!conn || signal?.aborted || !this.isCurrentComputerConnection(conn)) {
+      throw new BotError("capability/unavailable", "电脑屏幕连接已关闭");
+    }
+    try {
+      return await conn.closeComputerStream(sessionId, { signal });
+    } catch (error) {
+      if (error instanceof BotError) throw new BotError(error.code, humanizeBotRpcError(error.code, error.message));
+      throw error;
+    }
+  }
+
+  async controlComputer(action: BotComputerControlAction, signal?: AbortSignal): Promise<BotComputerControlResult> {
+    const conn = this.connection;
+    if (!conn || signal?.aborted || !this.isCurrentComputerConnection(conn)) {
+      throw new BotError("capability/unavailable", "电脑控制能力仅对当前已授权的管理员会话可用");
+    }
+    try {
+      const result = await conn.controlComputer(action, { signal });
+      if (signal?.aborted || !this.isCurrentComputerConnection(conn)) {
+        throw new BotError("turn/cancelled", "Bot 连接已变更");
+      }
+      this.updateActive(a => ({
+        ...a,
+        computerStateMode: result.controlMode,
+        ...(a.computer
+          ? {
+              computer: {
+                ...a.computer,
+                controlMode: result.controlMode === "estop" ? "idle" : result.controlMode,
+              },
+            }
+          : {}),
+      }));
+      return result;
+    } catch (error) {
+      if (error instanceof BotError) throw new BotError(error.code, humanizeBotRpcError(error.code, error.message));
+      throw error;
+    }
+  }
+
   // ----- Personal Schedules CRUD (`bot/schedule/*`) -----------------------
 
   async refreshSchedules(): Promise<readonly BotSchedule[]> {
@@ -2366,7 +2648,16 @@ export class BotStore {
     });
   }
 
+  private stopComputerStreamsBestEffort(): void {
+    try {
+      this.options.stopComputerStreams?.();
+    } catch {
+      /* best-effort native teardown */
+    }
+  }
+
   private teardownConnection(reason: string): void {
+    this.stopComputerStreamsBestEffort();
     this.connectAbort?.abort();
     this.connectAbort = null;
     const conn = this.connection;

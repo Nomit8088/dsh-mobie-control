@@ -1,0 +1,1259 @@
+/**
+ * Fullscreen landscape-capable Admin Mac Computer live watch & human takeover modal.
+ *
+ * Security & architecture boundaries:
+ *  - Hosts the zero-egress offline Canvas viewer via Android native `BotComputerLocalProxy`
+ *    (`127.0.0.1:<ephemeralPort>` + single-use 256-bit Bootstrap Nonce + HttpOnly Cookie).
+ *  - One-time `ticket` and `tlsSpkiSha256B64` are passed ONLY to native `startNativeBotComputerStream`
+ *    and NEVER embedded into WebView HTML, JS, or persisted into `BotCache`.
+ *  - On-demand Tailnet activation via `platformOverlay.acquireTemporaryOverlay()` keeps pure-Bot
+ *    accounts Tailnet-free until admin explicitly opens this screen, restoring the original
+ *    workbench policy on close.
+ *  - Watch-only mode (default) never emits pointer/key frames; only explicit `human_takeover`
+ *    unlocks trackpad/direct input, quick shortcuts, and whole-sentence text input.
+ *  - Every `<Text>` declares an explicit palette color via the codex text style helper.
+ */
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import {
+  ActivityIndicator,
+  AppState,
+  BackHandler,
+  Keyboard,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Text,
+  TextInput,
+  View,
+} from "react-native";
+import { WebView } from "react-native-webview";
+import type {
+  BotComputerContext,
+  BotComputerControlAction,
+  BotComputerStateMode,
+  BotConfirmDecision,
+} from "@dsh-mobile/protocol";
+import type { PlatformAccountClient } from "../../agent/platform-account.ts";
+import type { PlatformOverlay, PlatformOverlayState } from "../../agent/platform-overlay.ts";
+import {
+  getNativeBotComputerSupport,
+  startNativeBotComputerStream,
+  stopNativeBotComputerStream,
+  type NativeBotComputerStartResult,
+} from "../../computer/native.ts";
+import {
+  BOT_COMPUTER_QUICK_KEYS,
+  buildViewerCommandScript,
+  describeComputerStreamClose,
+  isAllowedBotComputerNavigation,
+  parseViewerInboundMessage,
+  type BotComputerInputMode,
+  type ComputerStreamCloseNotice,
+  type ViewerOutboundCommand,
+} from "../../computer/policy.ts";
+import { buildBotComputerViewerHtml } from "../../computer/viewer.ts";
+import type { BotConfirmationEntry, BotStore, BotStreamingTurn } from "../../store/bot-store.ts";
+import { screenEdges, useScreenInsets } from "../hooks/useScreenInsets.ts";
+import { useModalOrientation } from "../hooks/useScreenOrientation.ts";
+import { BotConfirmationCard } from "./BotConfirmationCard.tsx";
+import {
+  describeBotComputerModalStatus,
+  humanizeBotComputerError,
+  humanizeBotTool,
+} from "./bot-ui-helpers.ts";
+import {
+  AlertCircleIcon,
+  ChevronDownIcon,
+  CloseIcon,
+  KeyboardIcon,
+  LaptopIcon,
+  RefreshIcon,
+  StopIcon,
+} from "./icons.tsx";
+import { ActionButton, Badge, text } from "./Primitives.tsx";
+import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
+
+export interface BotComputerModalProps {
+  computer: BotComputerContext;
+  stateMode: BotComputerStateMode | null;
+  stateReason: string | null;
+  streaming: BotStreamingTurn | null;
+  pendingConfirmations: readonly BotConfirmationEntry[];
+  botStore: BotStore;
+  platformAccount?: PlatformAccountClient;
+  platformOverlay?: PlatformOverlay;
+  onClose: () => void;
+  onToast?: (message: string, tone?: "info" | "success" | "warn" | "error") => void;
+}
+
+const noSubscription = () => () => {};
+const defaultOverlaySnapshot = (): PlatformOverlayState => "ready";
+
+interface ActiveLocalStream {
+  readonly streamSessionId: string;
+  readonly proxy: NativeBotComputerStartResult;
+}
+
+const BACKGROUND_GRACE_MS = 15_000;
+
+export function BotComputerModal({
+  computer,
+  stateMode,
+  stateReason,
+  streaming,
+  pendingConfirmations,
+  botStore,
+  platformAccount,
+  platformOverlay,
+  onClose,
+  onToast,
+}: BotComputerModalProps) {
+  const colors = useCodexColors();
+  const fonts = useCodexFonts();
+  const insets = useScreenInsets();
+  const orientation = useModalOrientation(true);
+  const [support] = useState(() => getNativeBotComputerSupport());
+
+  const overlayState = useSyncExternalStore(
+    platformOverlay?.subscribe ?? noSubscription,
+    platformOverlay?.getSnapshot ?? defaultOverlaySnapshot,
+  );
+
+  const webViewRef = useRef<{ injectJavaScript(script: string): void } | null>(null);
+  const activeStreamRef = useRef<ActiveLocalStream | null>(null);
+  const closedRef = useRef(false);
+  const openingRef = useRef(false);
+  const bgTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const [localStream, setLocalStream] = useState<ActiveLocalStream | null>(null);
+  const [connectingStream, setConnectingStream] = useState(false);
+  const [viewerReady, setViewerReady] = useState(false);
+  const [viewerZoom, setViewerZoom] = useState(1);
+  const [viewerFps, setViewerFps] = useState<number | null>(null);
+  const [streamError, setStreamError] = useState<string | null>(null);
+  const [closeNotice, setCloseNotice] = useState<ComputerStreamCloseNotice | null>(null);
+  const [banner, setBanner] = useState<string | null>(null);
+
+  const [controlBusy, setControlBusy] = useState<BotComputerControlAction | null>(null);
+  const [inputMode, setInputMode] = useState<BotComputerInputMode>("trackpad");
+  const inputModeRef = useRef<BotComputerInputMode>("trackpad");
+  inputModeRef.current = inputMode;
+  const [auxExpanded, setAuxExpanded] = useState(true);
+  const [textInput, setTextInput] = useState("");
+  const [progressExpanded, setProgressExpanded] = useState(false);
+  const [confirmExpanded, setConfirmExpanded] = useState(true);
+  const [retryCounter, setRetryCounter] = useState(0);
+
+  const effectiveMode: BotComputerStateMode = stateMode ?? computer.controlMode;
+  const isTakeover = effectiveMode === "human_takeover";
+  const statusView = describeBotComputerModalStatus(computer, stateMode);
+  const latestTool = streaming?.tools.length ? streaming.tools[streaming.tools.length - 1] : null;
+  const latestToolView = latestTool ? humanizeBotTool(latestTool) : null;
+  const firstConfirmation = pendingConfirmations[0] ?? null;
+
+  const canDialStream =
+    support.streamProxySupported &&
+    computer.daemonOnline &&
+    !computer.screenLocked &&
+    computer.tccReady &&
+    (platformOverlay === undefined || overlayState === "ready");
+
+  const dispatchToViewer = useCallback((cmd: ViewerOutboundCommand) => {
+    const script = buildViewerCommandScript(cmd);
+    if (!script) return;
+    try {
+      webViewRef.current?.injectJavaScript(script);
+    } catch {
+      /* WebView may be detaching */
+    }
+  }, []);
+
+  const teardownLocalStream = useCallback((notifyServer: boolean) => {
+    const current = activeStreamRef.current;
+    activeStreamRef.current = null;
+    setLocalStream(null);
+    setViewerReady(false);
+    setViewerFps(null);
+    setViewerZoom(1);
+    if (current) {
+      void stopNativeBotComputerStream(current.proxy.localSessionId);
+      if (notifyServer) {
+        void botStore.closeComputerStream(current.streamSessionId).catch(() => undefined);
+      }
+    }
+  }, [botStore]);
+
+  const handleClose = useCallback(() => {
+    if (closedRef.current) return;
+    closedRef.current = true;
+    if (bgTimerRef.current) {
+      clearTimeout(bgTimerRef.current);
+      bgTimerRef.current = null;
+    }
+    teardownLocalStream(true);
+    onClose();
+  }, [onClose, teardownLocalStream]);
+
+  // Acquire temporary on-demand Tailnet overlay while this modal is open; release on unmount.
+  useEffect(() => {
+    if (!platformOverlay) return;
+    const release = platformOverlay.acquireTemporaryOverlay();
+    return () => {
+      release();
+    };
+  }, [platformOverlay]);
+
+  // Cleanup native stream & server session on unmount.
+  useEffect(() => () => {
+    closedRef.current = true;
+    if (bgTimerRef.current) {
+      clearTimeout(bgTimerRef.current);
+      bgTimerRef.current = null;
+    }
+    teardownLocalStream(true);
+  }, [teardownLocalStream]);
+
+  // Hardware back closes the modal cleanly.
+  useEffect(() => {
+    const sub = BackHandler.addEventListener("hardwareBackPress", () => {
+      handleClose();
+      return true;
+    });
+    return () => sub.remove();
+  }, [handleClose]);
+
+  // Tear down native proxy if app stays in background past grace window.
+  useEffect(() => {
+    const sub = AppState.addEventListener("change", nextState => {
+      if (nextState === "active") {
+        if (bgTimerRef.current) {
+          clearTimeout(bgTimerRef.current);
+          bgTimerRef.current = null;
+        }
+        return;
+      }
+      if (nextState === "background" && !bgTimerRef.current && activeStreamRef.current) {
+        bgTimerRef.current = setTimeout(() => {
+          bgTimerRef.current = null;
+          if (!closedRef.current && AppState.currentState !== "active") {
+            teardownLocalStream(true);
+            setCloseNotice({
+              revoked: false,
+              authFailed: false,
+              canRetry: true,
+              title: "切至后台已暂停画面流",
+              detail: "为节省电量与保障安全，切至后台后已断开直连流，返回后可点击重新连接。",
+            });
+          }
+        }, BACKGROUND_GRACE_MS);
+      }
+    });
+    return () => {
+      sub.remove();
+      if (bgTimerRef.current) {
+        clearTimeout(bgTimerRef.current);
+        bgTimerRef.current = null;
+      }
+    };
+  }, [teardownLocalStream]);
+
+  // Sync control mode changes to the WebView canvas viewer.
+  useEffect(() => {
+    if (!localStream) return;
+    dispatchToViewer({ t: "setControlMode", mode: effectiveMode });
+  }, [dispatchToViewer, effectiveMode, localStream]);
+
+  // Sync trackpad/direct input mode changes to the WebView canvas viewer.
+  useEffect(() => {
+    if (!localStream) return;
+    dispatchToViewer({ t: "setInputMode", inputMode });
+  }, [dispatchToViewer, inputMode, localStream]);
+
+  // Tear down local stream if Mac becomes offline, locked, or missing TCC while open.
+  useEffect(() => {
+    if (!computer.daemonOnline || computer.screenLocked || !computer.tccReady) {
+      if (activeStreamRef.current) {
+        teardownLocalStream(false);
+      }
+    }
+  }, [computer.daemonOnline, computer.screenLocked, computer.tccReady, teardownLocalStream]);
+
+  // Open stream ticket via /bot/v1 and start native loopback proxy when ready.
+  useEffect(() => {
+    if (!canDialStream || activeStreamRef.current || openingRef.current || closeNotice?.revoked) {
+      return;
+    }
+    let cancelled = false;
+    openingRef.current = true;
+    setConnectingStream(true);
+    setStreamError(null);
+    setCloseNotice(null);
+
+    void (async () => {
+      try {
+        const opened = await botStore.openComputerStream();
+        if (cancelled || closedRef.current) {
+          void botStore.closeComputerStream(opened.sessionId).catch(() => undefined);
+          return;
+        }
+        const viewerHtml = buildBotComputerViewerHtml({
+          width: opened.display.width,
+          height: opened.display.height,
+          initialControlMode: opened.controlMode,
+          initialInputMode: inputModeRef.current,
+        });
+        const generation = platformAccount?.currentGeneration() ?? null;
+        // CRITICAL: ticket and tlsSpkiSha256B64 are handed strictly to native Kotlin and never passed to WebView JS.
+        const proxy = await startNativeBotComputerStream({
+          tailnetUrl: opened.tailnetUrl,
+          expectedSpkiB64: opened.tlsSpkiSha256B64,
+          sessionId: opened.sessionId,
+          ticket: opened.ticket,
+          generation,
+          viewerHtml,
+        });
+        if (cancelled || closedRef.current) {
+          void stopNativeBotComputerStream(proxy.localSessionId);
+          void botStore.closeComputerStream(opened.sessionId).catch(() => undefined);
+          return;
+        }
+        const nextStream: ActiveLocalStream = { streamSessionId: opened.sessionId, proxy };
+        activeStreamRef.current = nextStream;
+        setLocalStream(nextStream);
+      } catch (error) {
+        if (!cancelled && !closedRef.current) {
+          const message = error instanceof Error ? error.message : "建立电脑画面直连失败";
+          setStreamError(message);
+        }
+      } finally {
+        openingRef.current = false;
+        if (!cancelled && !closedRef.current) setConnectingStream(false);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [botStore, canDialStream, closeNotice?.revoked, platformAccount, retryCounter]);
+
+  const handleControlAction = useCallback(async (action: BotComputerControlAction) => {
+    if (controlBusy) return;
+    setControlBusy(action);
+    setBanner(null);
+    try {
+      if (action === "estop" && streaming) {
+        void botStore.cancelActiveTurn("computer_estop");
+      }
+      const res = await botStore.controlComputer(action);
+      dispatchToViewer({ t: "setControlMode", mode: res.controlMode });
+      if (action === "takeover") {
+        setAuxExpanded(true);
+        onToast?.("已接管 Mac，Bot 已暂停键鼠操作", "info");
+      } else if (action === "release") {
+        Keyboard.dismiss();
+        onToast?.("已交还给 Bot，正在补拍当前屏幕续跑", "success");
+      } else {
+        Keyboard.dismiss();
+        onToast?.("已触发急停：中止回合、释放修饰键并恢复只读", "warn");
+      }
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : "控制状态切换失败";
+      setBanner(msg);
+      onToast?.(msg, "error");
+    } finally {
+      setControlBusy(null);
+    }
+  }, [botStore, controlBusy, dispatchToViewer, onToast, streaming]);
+
+  const handleReconnect = useCallback(() => {
+    teardownLocalStream(true);
+    setStreamError(null);
+    setCloseNotice(null);
+    setBanner(null);
+    if (platformOverlay && overlayState !== "ready") {
+      platformOverlay.refresh({ recover: true });
+    }
+    void botStore.refreshComputerStatus().catch(() => undefined);
+    setRetryCounter(c => c + 1);
+  }, [botStore, overlayState, platformOverlay, teardownLocalStream]);
+
+  const handleViewerMessage = useCallback((event: { nativeEvent: { data: string } }) => {
+    const parsed = parseViewerInboundMessage(event.nativeEvent.data);
+    if (!parsed) return;
+    switch (parsed.t) {
+      case "viewer/ready":
+        setViewerReady(true);
+        setViewerFps(parsed.fps);
+        setStreamError(null);
+        setCloseNotice(null);
+        return;
+      case "viewer/state":
+        if (parsed.fps !== undefined) setViewerFps(parsed.fps);
+        return;
+      case "viewer/stats":
+        setViewerFps(Math.round(parsed.fps));
+        setViewerZoom(parsed.zoom);
+        return;
+      case "viewer/revoked": {
+        const notice = describeComputerStreamClose(parsed.code ?? 4008, parsed.reason);
+        setCloseNotice(notice);
+        teardownLocalStream(false);
+        return;
+      }
+      case "viewer/closed": {
+        if (closedRef.current) return;
+        const notice = describeComputerStreamClose(parsed.code, parsed.reason);
+        setCloseNotice(notice);
+        teardownLocalStream(false);
+        return;
+      }
+      case "viewer/error": {
+        const msg = parsed.code ? humanizeBotComputerError(parsed.code, parsed.message) : parsed.message;
+        setBanner(msg);
+        return;
+      }
+      default:
+        return;
+    }
+  }, [teardownLocalStream]);
+
+  const handleSendText = useCallback(() => {
+    const trimmed = textInput;
+    if (!trimmed || !isTakeover) return;
+    dispatchToViewer({ t: "sendKey", action: "type", text: trimmed, mode: "auto" });
+    setTextInput("");
+  }, [dispatchToViewer, isTakeover, textInput]);
+
+  const onShouldStartLoad = useCallback(
+    (request: { url: string }) => {
+      const origin = localStream?.proxy.localOrigin ?? "";
+      const allowed = origin !== "" && isAllowedBotComputerNavigation(request.url, origin);
+      if (!allowed) {
+        setBanner("已拦截外部或非法导航请求");
+      }
+      return allowed;
+    },
+    [localStream?.proxy.localOrigin],
+  );
+
+  // Determine blocking overlay state (priority: old APK > revoked > Mac offline/locked/TCC > Tailnet > stream error/closed)
+  const blocker = useMemo(() => {
+    if (!support.streamProxySupported) {
+      return {
+        tone: "warn" as const,
+        title: "当前安装包不支持电脑屏幕直连",
+        detail: "当前 App 安装包版本过低，缺少原生 Tailnet 画面流桥接模块。请更新至最新 Release APK 后使用（对话内的配置查询与审批命令不受影响）。",
+        actionLabel: "关闭",
+        onAction: handleClose,
+      };
+    }
+    if (closeNotice?.revoked) {
+      return {
+        tone: "danger" as const,
+        title: closeNotice.title,
+        detail: closeNotice.detail,
+        actionLabel: "返回聊天页",
+        onAction: handleClose,
+      };
+    }
+    if (!computer.daemonOnline) {
+      return {
+        tone: "muted" as const,
+        title: "Mac mini 守护进程未连接",
+        detail: humanizeBotComputerError("computer/unavailable"),
+        actionLabel: "刷新状态",
+        onAction: handleReconnect,
+      };
+    }
+    if (computer.screenLocked) {
+      return {
+        tone: "danger" as const,
+        title: "Mac 当前已锁屏",
+        detail: humanizeBotComputerError("computer/screen-locked"),
+        actionLabel: "已解锁，重新检查",
+        onAction: handleReconnect,
+      };
+    }
+    if (!computer.tccReady) {
+      return {
+        tone: "danger" as const,
+        title: "Mac 缺少系统授权（TCC）",
+        detail: humanizeBotComputerError("computer/permission-missing"),
+        actionLabel: "已授权，重新检查",
+        onAction: handleReconnect,
+      };
+    }
+    if (platformOverlay && overlayState !== "ready") {
+      if (overlayState === "blocked" || overlayState === "unregistered" || overlayState === "pending") {
+        return {
+          tone: "danger" as const,
+          title: "手机暂未获得 Tailnet 入网授权",
+          detail: "电脑屏幕直连需经内嵌 Tailscale P2P 加密传输，请先在账号/电脑管理页确认手机接入已获批。",
+          actionLabel: "关闭",
+          onAction: handleClose,
+        };
+      }
+      const stepHint =
+        overlayState === "enrolling"
+          ? "正在按需启动内嵌 Tailscale 节点并完成入网登记…"
+          : overlayState === "reporting"
+            ? "正在确认 Tailnet 路由状态…"
+            : overlayState === "retrying"
+              ? "Tailnet 入网暂时波动，正在自动重试…"
+              : "正在按需激活 Tailnet 加密直连通道…";
+      return {
+        tone: "loading" as const,
+        title: "正在接入 Tailnet 直连网络",
+        detail: stepHint,
+        actionLabel: "重试入网",
+        onAction: () => platformOverlay.refresh({ recover: true }),
+      };
+    }
+    if (closeNotice) {
+      return {
+        tone: closeNotice.authFailed ? ("danger" as const) : ("warn" as const),
+        title: closeNotice.title,
+        detail: closeNotice.detail,
+        actionLabel: "重新连接",
+        onAction: handleReconnect,
+      };
+    }
+    if (streamError) {
+      return {
+        tone: "danger" as const,
+        title: "无法建立 Mac 屏幕直连",
+        detail: streamError,
+        actionLabel: "重试连接",
+        onAction: handleReconnect,
+      };
+    }
+    return null;
+  }, [
+    closeNotice,
+    computer.daemonOnline,
+    computer.screenLocked,
+    computer.tccReady,
+    handleClose,
+    handleReconnect,
+    overlayState,
+    platformOverlay,
+    streamError,
+    support.streamProxySupported,
+  ]);
+
+  const badgeTone =
+    statusView.tone === "danger"
+      ? "danger"
+      : statusView.tone === "warn"
+        ? "warn"
+        : statusView.tone === "online"
+          ? "online"
+          : "idle";
+
+  return (
+    <View
+      style={[
+        StyleSheet.absoluteFill,
+        {
+          zIndex: 110,
+          elevation: 110,
+          backgroundColor: colors.bg,
+          ...screenEdges(insets),
+        },
+      ]}
+    >
+      {/* Top control bar */}
+      <View
+        style={[
+          styles.topBar,
+          {
+            backgroundColor: colors.bgHeader,
+            borderBottomColor: colors.border,
+          },
+        ]}
+      >
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="关闭电脑屏幕"
+          onPress={handleClose}
+          style={({ pressed }) => [
+            styles.iconBtn,
+            { backgroundColor: pressed ? colors.bgRow : "transparent" },
+          ]}
+        >
+          <CloseIcon size={16} color={colors.text} />
+        </Pressable>
+
+        <View style={styles.statusCluster}>
+          <LaptopIcon size={15} color={colors.textSecondary} />
+          <Badge label={statusView.label} tone={badgeTone} />
+          {viewerReady && viewerFps !== null ? (
+            <Text style={text(fonts.micro, { color: colors.textTertiary, mono: true })}>
+              {`${viewerFps}fps`}
+            </Text>
+          ) : null}
+        </View>
+
+        <View style={styles.topActions}>
+          {viewerZoom > 1.05 ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="重置画面缩放"
+              onPress={() => {
+                dispatchToViewer({ t: "resetView" });
+                setViewerZoom(1);
+              }}
+              style={({ pressed }) => [
+                styles.compactChip,
+                {
+                  borderColor: colors.border,
+                  backgroundColor: pressed ? colors.bgRow : colors.bgPillIdle,
+                },
+              ]}
+            >
+              <Text style={text(fonts.micro, { color: colors.text, weight: "600" })}>1:1</Text>
+            </Pressable>
+          ) : null}
+
+          {orientation.supported ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={orientation.isLandscape ? "切换为竖屏" : "切换为横屏"}
+              onPress={orientation.toggleLandscape}
+              style={({ pressed }) => [
+                styles.compactChip,
+                {
+                  borderColor: colors.border,
+                  backgroundColor: pressed ? colors.bgRow : colors.bgPillIdle,
+                },
+              ]}
+            >
+              <Text style={text(fonts.micro, { color: colors.text, weight: "600" })}>
+                {orientation.isLandscape ? "竖屏" : "横屏"}
+              </Text>
+            </Pressable>
+          ) : null}
+
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={isTakeover ? "交还给 Bot" : "接管电脑"}
+            disabled={controlBusy !== null || !computer.daemonOnline || computer.screenLocked || !computer.tccReady}
+            onPress={() => void handleControlAction(isTakeover ? "release" : "takeover")}
+            style={({ pressed }) => [
+              styles.takeoverBtn,
+              {
+                backgroundColor: isTakeover ? colors.warn : colors.text,
+                opacity:
+                  controlBusy !== null || !computer.daemonOnline || computer.screenLocked || !computer.tccReady
+                    ? 0.4
+                    : pressed
+                      ? 0.82
+                      : 1,
+              },
+            ]}
+          >
+            <Text style={text(fonts.tiny, { color: colors.invert, weight: "700" })}>
+              {controlBusy === "takeover"
+                ? "接管中…"
+                : controlBusy === "release"
+                  ? "交还中…"
+                  : isTakeover
+                    ? "交还 Bot"
+                    : "接管电脑"}
+            </Text>
+          </Pressable>
+
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="紧急急停"
+            disabled={controlBusy !== null || !computer.daemonOnline}
+            onPress={() => void handleControlAction("estop")}
+            style={({ pressed }) => [
+              styles.estopBtn,
+              {
+                backgroundColor: colors.dangerSoft,
+                borderColor: colors.danger,
+                opacity: controlBusy !== null || !computer.daemonOnline ? 0.4 : pressed ? 0.8 : 1,
+              },
+            ]}
+          >
+            <StopIcon size={10} color={colors.danger} />
+            <Text style={text(fonts.tiny, { color: colors.danger, weight: "700" })}>
+              {controlBusy === "estop" ? "急停中" : "急停"}
+            </Text>
+          </Pressable>
+        </View>
+      </View>
+
+      {/* Secondary live notices (host busy yielding / error banner) */}
+      {banner || effectiveMode === "yielding" ? (
+        <View
+          style={[
+            styles.noticeStrip,
+            { backgroundColor: colors.bgRow, borderBottomColor: colors.hairline },
+          ]}
+        >
+          <Text
+            accessibilityLiveRegion="polite"
+            numberOfLines={2}
+            style={text(fonts.tiny, { color: colors.warn, flex: 1 })}
+          >
+            {banner ??
+              (stateReason?.trim()
+                ? `本机使用中，Bot 已礼让（${stateReason.trim()}）`
+                : "检测到你正在 Mac 本机操作键鼠，Bot 已自动礼让")}
+          </Text>
+          {banner ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="关闭提示"
+              onPress={() => setBanner(null)}
+              hitSlop={8}
+            >
+              <CloseIcon size={12} color={colors.textSecondary} />
+            </Pressable>
+          ) : null}
+        </View>
+      ) : null}
+
+      {/* Main desktop canvas viewport */}
+      <View style={styles.canvasWrap}>
+        {localStream && !blocker ? (
+          <WebView
+            key={localStream.proxy.localSessionId}
+            ref={node => {
+              webViewRef.current = node;
+            }}
+            source={{ uri: localStream.proxy.bootstrapUrl }}
+            style={styles.webView}
+            originWhitelist={[localStream.proxy.localOrigin]}
+            javaScriptEnabled
+            domStorageEnabled={false}
+            allowFileAccess={false}
+            allowFileAccessFromFileURLs={false}
+            allowUniversalAccessFromFileURLs={false}
+            thirdPartyCookiesEnabled={false}
+            mixedContentMode="never"
+            setSupportMultipleWindows={false}
+            onShouldStartLoadWithRequest={onShouldStartLoad}
+            onMessage={handleViewerMessage}
+            onError={(event: { nativeEvent: { description?: string } }) => {
+              setStreamError(event.nativeEvent.description || "查看器页面加载失败");
+            }}
+          />
+        ) : null}
+
+        {/* Connecting indicator while proxy starts or awaits first frame */}
+        {!blocker && (connectingStream || (localStream && !viewerReady)) ? (
+          <View
+            pointerEvents="none"
+            style={[
+              styles.loadingPill,
+              { backgroundColor: colors.bgHeader, borderColor: colors.border },
+            ]}
+          >
+            <ActivityIndicator size="small" color={colors.text} />
+            <Text style={text(fonts.tiny, { color: colors.textSecondary })}>
+              {connectingStream ? "正在建立 Tailnet 加密直连…" : "正在等待 Mac 副屏画面…"}
+            </Text>
+          </View>
+        ) : null}
+
+        {/* Blocker card for locked / missing TCC / old APK / Tailnet wait / revoked / disconnect */}
+        {blocker ? (
+          <View style={styles.blockerOverlay}>
+            <View
+              style={[
+                styles.blockerCard,
+                { backgroundColor: colors.bgElevated, borderColor: colors.borderStrong },
+              ]}
+            >
+              <View style={styles.blockerHeader}>
+                {blocker.tone === "loading" ? (
+                  <ActivityIndicator size="small" color={colors.text} />
+                ) : (
+                  <AlertCircleIcon
+                    size={18}
+                    color={blocker.tone === "danger" ? colors.danger : blocker.tone === "warn" ? colors.warn : colors.textSecondary}
+                  />
+                )}
+                <Text style={text(fonts.title, { color: colors.text, weight: "600", flex: 1 })}>
+                  {blocker.title}
+                </Text>
+              </View>
+              <Text style={text(fonts.small, { color: colors.textSecondary, lineHeight: Math.round(fonts.small * 1.5) })}>
+                {blocker.detail}
+              </Text>
+              <View style={styles.blockerActions}>
+                <ActionButton
+                  label={blocker.actionLabel}
+                  size="sm"
+                  variant={blocker.tone === "danger" && closeNotice?.revoked ? "danger" : "primary"}
+                  onPress={blocker.onAction}
+                />
+                {blocker.onAction !== handleClose ? (
+                  <ActionButton label="返回聊天页" size="sm" onPress={handleClose} />
+                ) : null}
+              </View>
+            </View>
+          </View>
+        ) : null}
+
+        {/* Floating pending confirmation card (e.g. bot_computer_exec approval directly inside screen) */}
+        {firstConfirmation ? (
+          <View style={styles.floatingConfirmWrap}>
+            {confirmExpanded ? (
+              <View style={{ gap: metrics.space.xs }}>
+                <View style={[styles.floatingConfirmBar, { backgroundColor: colors.bgHeader, borderColor: colors.warn }]}>
+                  <Text style={text(fonts.tiny, { color: colors.warn, weight: "600", flex: 1 })}>
+                    {`有 ${pendingConfirmations.length} 项待审批操作（可在此直接批准/拒绝）`}
+                  </Text>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="折叠审批卡片"
+                    onPress={() => setConfirmExpanded(false)}
+                    style={styles.collapseToggle}
+                  >
+                    <Text style={text(fonts.micro, { color: colors.textSecondary, weight: "600" })}>收起</Text>
+                  </Pressable>
+                </View>
+                <ScrollView style={{ maxHeight: orientation.isLandscape ? 220 : 320 }} nestedScrollEnabled>
+                  <BotConfirmationCard
+                    confirmation={firstConfirmation.confirmation}
+                    answerable
+                    busy={firstConfirmation.submitting}
+                    error={firstConfirmation.error}
+                    onRespond={(decision: BotConfirmDecision) => {
+                      void botStore.respondConfirmation(firstConfirmation.confirmation.confirmId, decision);
+                    }}
+                  />
+                </ScrollView>
+              </View>
+            ) : (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="展开待审批确认卡片"
+                onPress={() => setConfirmExpanded(true)}
+                style={[styles.floatingConfirmBar, { backgroundColor: colors.bgHeader, borderColor: colors.warn }]}
+              >
+                <AlertCircleIcon size={14} color={colors.warn} />
+                <Text numberOfLines={1} style={text(fonts.tiny, { color: colors.warn, weight: "600", flex: 1 })}>
+                  {`待审批：${firstConfirmation.confirmation.title || firstConfirmation.confirmation.toolName}（点击处理）`}
+                </Text>
+              </Pressable>
+            )}
+          </View>
+        ) : null}
+      </View>
+
+      {/* Watch-mode collapsible Bot progress strip */}
+      {!isTakeover && (latestToolView || streaming?.text.trim()) ? (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={progressExpanded ? "收起 Bot 执行进度" : "展开 Bot 执行进度"}
+          onPress={() => setProgressExpanded(prev => !prev)}
+          style={[
+            styles.progressStrip,
+            {
+              backgroundColor: colors.bgHeader,
+              borderTopColor: colors.border,
+              paddingBottom: Math.max(insets.bottom, metrics.space.xs) + 4,
+            },
+          ]}
+        >
+          <View style={styles.progressHeader}>
+            <Text numberOfLines={1} style={text(fonts.tiny, { color: colors.text, weight: "600", flex: 1 })}>
+              {latestToolView ? latestToolView.label : "Bot 正在回复…"}
+            </Text>
+            <ChevronDownIcon
+              size={11}
+              color={colors.textSecondary}
+              style={{ transform: [{ rotate: progressExpanded ? "0deg" : "180deg" }] }}
+            />
+          </View>
+          {progressExpanded ? (
+            <Text
+              numberOfLines={3}
+              style={text(fonts.micro, { color: colors.textSecondary, marginTop: 4 })}
+            >
+              {latestToolView?.detail || streaming?.text.trim() || "正在持续处理中…"}
+            </Text>
+          ) : null}
+        </Pressable>
+      ) : null}
+
+      {/* Takeover-mode collapsible touch & keyboard auxiliary bar */}
+      {isTakeover ? (
+        <View
+          style={[
+            styles.auxPanel,
+            {
+              backgroundColor: colors.bgHeader,
+              borderTopColor: colors.border,
+              paddingBottom: Math.max(insets.bottom, metrics.space.xs) + 4,
+            },
+          ]}
+        >
+          <View style={styles.auxHeader}>
+            <View style={styles.modeToggleGroup}>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="切换为触控板模式"
+                accessibilityState={{ selected: inputMode === "trackpad" }}
+                onPress={() => setInputMode("trackpad")}
+                style={[
+                  styles.modePill,
+                  {
+                    backgroundColor: inputMode === "trackpad" ? colors.text : colors.bgPill,
+                  },
+                ]}
+              >
+                <Text
+                  style={text(fonts.micro, {
+                    color: inputMode === "trackpad" ? colors.invert : colors.textSecondary,
+                    weight: "600",
+                  })}
+                >
+                  触控板
+                </Text>
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="切换为直点模式"
+                accessibilityState={{ selected: inputMode === "direct" }}
+                onPress={() => setInputMode("direct")}
+                style={[
+                  styles.modePill,
+                  {
+                    backgroundColor: inputMode === "direct" ? colors.text : colors.bgPill,
+                  },
+                ]}
+              >
+                <Text
+                  style={text(fonts.micro, {
+                    color: inputMode === "direct" ? colors.invert : colors.textSecondary,
+                    weight: "600",
+                  })}
+                >
+                  直点
+                </Text>
+              </Pressable>
+            </View>
+
+            <Text numberOfLines={1} style={text(fonts.micro, { color: colors.textTertiary, flex: 1 })}>
+              {inputMode === "trackpad"
+                ? "单指移动 · 轻点左键 · 双指右键/滚轮"
+                : "指哪点哪 · 双指缩放/右键"}
+            </Text>
+
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={auxExpanded ? "收起快捷键盘栏" : "展开快捷键盘栏"}
+              onPress={() => setAuxExpanded(prev => !prev)}
+              style={({ pressed }) => [
+                styles.compactChip,
+                {
+                  borderColor: colors.border,
+                  backgroundColor: pressed ? colors.bgRow : colors.bgPillIdle,
+                  flexDirection: "row",
+                  gap: 4,
+                },
+              ]}
+            >
+              <KeyboardIcon size={12} color={colors.textSecondary} />
+              <Text style={text(fonts.micro, { color: colors.textSecondary, weight: "600" })}>
+                {auxExpanded ? "收起" : "键盘"}
+              </Text>
+            </Pressable>
+          </View>
+
+          {auxExpanded ? (
+            <View style={{ gap: metrics.space.xs + 2 }}>
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                keyboardShouldPersistTaps="handled"
+                contentContainerStyle={styles.shortcutRow}
+              >
+                {BOT_COMPUTER_QUICK_KEYS.map(item => (
+                  <Pressable
+                    key={item.id}
+                    accessibilityRole="button"
+                    accessibilityLabel={item.accessibilityLabel}
+                    onPress={() => dispatchToViewer(item.command)}
+                    style={({ pressed }) => [
+                      styles.keyCap,
+                      {
+                        backgroundColor: pressed ? colors.bgRow : colors.bgPill,
+                        borderColor: colors.border,
+                      },
+                    ]}
+                  >
+                    <Text style={text(fonts.tiny, { color: colors.text, weight: "600", mono: true })}>
+                      {item.label}
+                    </Text>
+                  </Pressable>
+                ))}
+              </ScrollView>
+
+              <View style={styles.textInputRow}>
+                <TextInput
+                  accessibilityLabel="输入发送到 Mac 的文本"
+                  placeholder="输入中英文整句后直接发送到 Mac（不进入聊天记录）…"
+                  placeholderTextColor={colors.textTertiary}
+                  value={textInput}
+                  onChangeText={setTextInput}
+                  returnKeyType="send"
+                  onSubmitEditing={handleSendText}
+                  style={text(fonts.small, {
+                    color: colors.text,
+                    flex: 1,
+                    minHeight: 38,
+                    paddingHorizontal: metrics.space.md,
+                    paddingVertical: 6,
+                    borderRadius: 12,
+                    borderWidth: 1,
+                    borderColor: colors.border,
+                    backgroundColor: colors.bg,
+                  })}
+                />
+                <ActionButton
+                  label="发送"
+                  size="sm"
+                  variant="primary"
+                  disabled={!textInput.length}
+                  onPress={handleSendText}
+                />
+              </View>
+            </View>
+          ) : null}
+        </View>
+      ) : null}
+
+      {/* Minimal watch-only footer when no streaming progress is active */}
+      {!isTakeover && !latestToolView && !streaming?.text.trim() ? (
+        <View
+          style={[
+            styles.watchFooter,
+            {
+              backgroundColor: colors.bgHeader,
+              borderTopColor: colors.border,
+              paddingBottom: Math.max(insets.bottom, metrics.space.xs) + 4,
+            },
+          ]}
+        >
+          <Text numberOfLines={1} style={text(fonts.micro, { color: colors.textSecondary, flex: 1 })}>
+            只读观看 · 双指缩放平移 · 点击「接管电脑」可输入密码或手动操作
+          </Text>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="刷新画面连接"
+            onPress={handleReconnect}
+            style={({ pressed }) => [
+              styles.refreshMiniBtn,
+              { backgroundColor: pressed ? colors.bgRow : "transparent" },
+            ]}
+          >
+            <RefreshIcon size={14} color={colors.textSecondary} />
+          </Pressable>
+        </View>
+      ) : null}
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  topBar: {
+    minHeight: 50,
+    flexDirection: "row",
+    alignItems: "center",
+    paddingHorizontal: metrics.space.xs,
+    paddingVertical: metrics.space.xs,
+    gap: metrics.space.xs,
+    borderBottomWidth: 1,
+  },
+  iconBtn: {
+    width: 38,
+    height: 38,
+    borderRadius: 19,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  statusCluster: {
+    flex: 1,
+    minWidth: 0,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+  },
+  topActions: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+  },
+  compactChip: {
+    minHeight: 32,
+    paddingHorizontal: 8,
+    borderRadius: 12,
+    borderWidth: 1,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  takeoverBtn: {
+    minHeight: 34,
+    paddingHorizontal: 11,
+    borderRadius: 14,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  estopBtn: {
+    minHeight: 34,
+    paddingHorizontal: 10,
+    borderRadius: 14,
+    borderWidth: 1,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 5,
+  },
+  noticeStrip: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: metrics.space.sm,
+    paddingHorizontal: metrics.space.md,
+    paddingVertical: 6,
+    borderBottomWidth: 1,
+  },
+  canvasWrap: {
+    flex: 1,
+    backgroundColor: "#000000",
+    position: "relative",
+  },
+  webView: {
+    flex: 1,
+    backgroundColor: "#000000",
+  },
+  loadingPill: {
+    position: "absolute",
+    top: metrics.space.sm,
+    alignSelf: "center",
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: 16,
+    borderWidth: 1,
+  },
+  blockerOverlay: {
+    position: "absolute",
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+    alignItems: "center",
+    justifyContent: "center",
+    padding: metrics.space.lg,
+  },
+  blockerCard: {
+    width: "100%",
+    maxWidth: 440,
+    borderRadius: metrics.radius.card,
+    borderWidth: 1,
+    padding: metrics.space.lg,
+    gap: metrics.space.md,
+  },
+  blockerHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: metrics.space.sm,
+  },
+  blockerActions: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: metrics.space.sm,
+  },
+  floatingConfirmWrap: {
+    position: "absolute",
+    left: metrics.space.sm,
+    right: metrics.space.sm,
+    bottom: metrics.space.sm,
+  },
+  floatingConfirmBar: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    paddingHorizontal: metrics.space.md,
+    paddingVertical: 8,
+    borderRadius: 12,
+    borderWidth: 1,
+  },
+  collapseToggle: {
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+  },
+  progressStrip: {
+    paddingHorizontal: metrics.space.md,
+    paddingTop: metrics.space.xs + 2,
+    borderTopWidth: 1,
+  },
+  progressHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: metrics.space.sm,
+  },
+  auxPanel: {
+    paddingHorizontal: metrics.space.md,
+    paddingTop: metrics.space.xs + 2,
+    borderTopWidth: 1,
+    gap: metrics.space.xs + 2,
+  },
+  auxHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: metrics.space.sm,
+  },
+  modeToggleGroup: {
+    flexDirection: "row",
+    gap: 4,
+  },
+  modePill: {
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 10,
+  },
+  shortcutRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+  },
+  keyCap: {
+    minWidth: 42,
+    minHeight: 34,
+    paddingHorizontal: 10,
+    borderRadius: 10,
+    borderWidth: 1,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  textInputRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: metrics.space.xs,
+  },
+  watchFooter: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: metrics.space.sm,
+    paddingHorizontal: metrics.space.md,
+    paddingTop: 6,
+    borderTopWidth: 1,
+  },
+  refreshMiniBtn: {
+    width: 32,
+    height: 32,
+    borderRadius: 16,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+});

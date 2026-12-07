@@ -26,7 +26,8 @@ export class PlatformOverlay {
   private readonly listeners = new Set<() => void>();
   private foreground = false;
   private backgroundRetention = false;
-  private overlayRequired: boolean;
+  private baseOverlayRequired: boolean;
+  private readonly temporaryDemands = new Set<symbol>();
   private tailnetTouched = false;
   private timer?: ReturnType<typeof setTimeout>;
   private active?: AbortController;
@@ -66,8 +67,12 @@ export class PlatformOverlay {
     this.backgroundPollMs = options.backgroundPollMs ?? 30_000;
     this.steadyForegroundPollMs = options.steadyForegroundPollMs ?? 60_000;
     this.steadyBackgroundPollMs = options.steadyBackgroundPollMs ?? 180_000;
-    this.overlayRequired = options.overlayRequired ?? true;
+    this.baseOverlayRequired = options.overlayRequired ?? true;
     this.onRegistrationChecked = options.onRegistrationChecked;
+  }
+
+  private get overlayRequired(): boolean {
+    return this.baseOverlayRequired || this.temporaryDemands.size > 0;
   }
 
   readonly getSnapshot = () => this.state;
@@ -97,8 +102,34 @@ export class PlatformOverlay {
 
   /** Layer-2 toggle: enable Tailscale overlay only when the account actually needs a DSH workbench. */
   setOverlayRequired(required: boolean): void {
-    if (this.overlayRequired === required) return;
-    this.overlayRequired = required;
+    const previous = this.overlayRequired;
+    this.baseOverlayRequired = required;
+    this.reconcileOverlayDemand(previous);
+  }
+
+  /**
+   * Temporary on-demand Layer-2 Tailnet hold (e.g. Admin Bot Computer screen).
+   * Preserves pure-Bot zero-Tailnet startup until acquired, and restores the underlying
+   * workbench policy as soon as the returned release callback runs.
+   */
+  acquireTemporaryOverlay(): () => void {
+    const token = Symbol("temporary-overlay");
+    const previous = this.overlayRequired;
+    this.temporaryDemands.add(token);
+    this.reconcileOverlayDemand(previous);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const before = this.overlayRequired;
+      this.temporaryDemands.delete(token);
+      this.reconcileOverlayDemand(before);
+    };
+  }
+
+  private reconcileOverlayDemand(previousRequired: boolean): void {
+    const required = this.overlayRequired;
+    if (previousRequired === required) return;
     if (!required) {
       this.confirmed = undefined;
       this.joining = undefined;
@@ -146,12 +177,14 @@ export class PlatformOverlay {
 
   /** Synchronous fence at logout/switch, before the old session is removed from storage. */
   invalidate() {
+    const hadOverlay = this.overlayRequired || this.tailnetTouched;
+    this.temporaryDemands.clear();
     this.accountGeneration++;
     this.retiredLogin = this.account.getSession()?.loginSessionId;
     this.setApprovedRegistration(null);
     this.active?.abort();
     this.publish("idle");
-    if (this.overlayRequired || this.tailnetTouched) {
+    if (hadOverlay) {
       this.mustStop = true;
       void this.stopNode().catch(() => { /* retried by the next poll */ });
     }

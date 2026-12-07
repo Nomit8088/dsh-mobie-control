@@ -17,6 +17,7 @@ import {
   BOT_CAP_ATTACHMENTS,
   BOT_CAP_BROWSER,
   BOT_CAP_CHAT_FEATURES,
+  BOT_CAP_COMPUTER,
   BOT_CAP_CONFIRMATIONS,
   BOT_CAP_CORE,
   BOT_CAP_GOOGLE_CONNECTION,
@@ -38,12 +39,23 @@ import {
   checkPlatformTime,
   encodeBotFrame,
   fromUtf8,
+  isBotComputerControlAction,
+  isBotComputerSessionId,
   parseBotBinding,
+  parseBotComputerControlResult,
+  parseBotComputerStatusResult,
+  parseBotComputerStreamCloseResult,
+  parseBotComputerStreamOpenResult,
   parseBotServerFrame,
   parseBotSigned,
   verifyBotNodeProof,
   type BotAccessRevokedFrame,
   type BotBinding,
+  type BotComputerControlAction,
+  type BotComputerControlResult,
+  type BotComputerStatusResult,
+  type BotComputerStreamCloseResult,
+  type BotComputerStreamOpenResult,
   type BotContextV1,
   type BotHelloFrame,
   type BotOfferFrame,
@@ -83,6 +95,7 @@ export const BOT_CLIENT_CAPS = [
   BOT_CAP_CHAT_FEATURES,
   BOT_CAP_TURN_STATUS,
   BOT_CAP_TURN_SOURCES,
+  BOT_CAP_COMPUTER,
 ] as const;
 
 const DEFAULT_HANDSHAKE_TIMEOUT_MS = 20_000;
@@ -109,6 +122,16 @@ export interface BotConnectionHandle {
     args: BotRpcArgsMap[M],
     options?: { signal?: AbortSignal; timeoutMs?: number },
   ): Promise<unknown>;
+  computerStatus(options?: { signal?: AbortSignal; timeoutMs?: number }): Promise<BotComputerStatusResult>;
+  openComputerStream(options?: { signal?: AbortSignal; timeoutMs?: number }): Promise<BotComputerStreamOpenResult>;
+  closeComputerStream(
+    sessionId: string,
+    options?: { signal?: AbortSignal; timeoutMs?: number },
+  ): Promise<BotComputerStreamCloseResult>;
+  controlComputer(
+    action: BotComputerControlAction,
+    options?: { signal?: AbortSignal; timeoutMs?: number },
+  ): Promise<BotComputerControlResult>;
   ping(timeoutMs?: number): Promise<number>;
   close(code?: number, reason?: string): void;
 }
@@ -417,72 +440,104 @@ export async function connectBotSession(options: BotConnectSessionOptions): Prom
           }, heartbeatIntervalMs);
         }
 
+        const invokeRpc = <M extends BotRpcMethod>(
+          method: M,
+          args: BotRpcArgsMap[M],
+          rpcOptions?: { signal?: AbortSignal; timeoutMs?: number },
+        ): Promise<unknown> => {
+          if (state !== "ready" || !raw) {
+            return Promise.reject(new BotError("transport/internal", "bot connection is closed"));
+          }
+          const err = checkLiveAccess();
+          if (err) {
+            stop({ code: 1008, reason: err.code, error: err });
+            return Promise.reject(err);
+          }
+          if (rpcOptions?.signal?.aborted) {
+            return Promise.reject(new BotError("turn/cancelled", "rpc aborted"));
+          }
+          const id = `r_${++reqCounter}`;
+          const reqFrame: BotReqFrame<M> = { t: "req", id, method, args } as BotReqFrame<M>;
+          const encoded = encodeBotFrame(reqFrame);
+          return new Promise((resRpc, rejRpc) => {
+            const timeoutMs = rpcOptions?.timeoutMs ?? defaultRpcTimeoutMs;
+            const onRpcAbort = () => {
+              const pending = pendingRpcs.get(id);
+              if (!pending) return;
+              clearTimeout(pending.timer);
+              pendingRpcs.delete(id);
+              rejRpc(new BotError("turn/cancelled", "rpc aborted"));
+            };
+            const timer = setTimeout(() => {
+              const pending = pendingRpcs.get(id);
+              if (!pending) return;
+              pending.cleanupAbort?.();
+              pendingRpcs.delete(id);
+              rejRpc(new BotError("transport/idle-timeout", `bot rpc ${method} timed out`));
+            }, timeoutMs);
+            rpcOptions?.signal?.addEventListener("abort", onRpcAbort, { once: true });
+            pendingRpcs.set(id, {
+              resolve: resRpc,
+              reject: rejRpc,
+              timer,
+              cleanupAbort: rpcOptions?.signal
+                ? () => rpcOptions.signal?.removeEventListener("abort", onRpcAbort)
+                : undefined,
+            });
+            try {
+              raw!.send(encoded);
+            } catch (sendErr) {
+              const pending = pendingRpcs.get(id);
+              if (pending) {
+                clearTimeout(pending.timer);
+                pending.cleanupAbort?.();
+                pendingRpcs.delete(id);
+              }
+              const botErr = new BotError(
+                "transport/internal",
+                sendErr instanceof Error ? sendErr.message : "failed to send bot rpc",
+              );
+              rejRpc(botErr);
+              stop({ code: 1006, reason: "send-failed", error: botErr });
+            }
+          });
+        };
+
         const handle: BotConnectionHandle = {
           context: ctx,
           binding,
           generation: options.generation,
           isOpen: () => state === "ready",
-          rpc<M extends BotRpcMethod>(
-            method: M,
-            args: BotRpcArgsMap[M],
-            rpcOptions?: { signal?: AbortSignal; timeoutMs?: number },
-          ): Promise<unknown> {
-            if (state !== "ready" || !raw) {
-              return Promise.reject(new BotError("transport/internal", "bot connection is closed"));
+          rpc: invokeRpc,
+          async computerStatus(rpcOptions) {
+            const rawRes = await invokeRpc("bot/computer/status", {}, rpcOptions);
+            const parsed = parseBotComputerStatusResult(rawRes);
+            if (!parsed) throw new BotError("protocol/bad-frame", "invalid bot/computer/status response");
+            return parsed;
+          },
+          async openComputerStream(rpcOptions) {
+            const rawRes = await invokeRpc("bot/computer/stream/open", {}, rpcOptions);
+            const parsed = parseBotComputerStreamOpenResult(rawRes);
+            if (!parsed) throw new BotError("protocol/bad-frame", "invalid bot/computer/stream/open response");
+            return parsed;
+          },
+          async closeComputerStream(sessionId, rpcOptions) {
+            if (!isBotComputerSessionId(sessionId)) {
+              throw new BotError("protocol/args-invalid", "invalid computer stream sessionId");
             }
-            const err = checkLiveAccess();
-            if (err) {
-              stop({ code: 1008, reason: err.code, error: err });
-              return Promise.reject(err);
+            const rawRes = await invokeRpc("bot/computer/stream/close", { sessionId }, rpcOptions);
+            const parsed = parseBotComputerStreamCloseResult(rawRes);
+            if (!parsed) throw new BotError("protocol/bad-frame", "invalid bot/computer/stream/close response");
+            return parsed;
+          },
+          async controlComputer(action, rpcOptions) {
+            if (!isBotComputerControlAction(action)) {
+              throw new BotError("protocol/args-invalid", "invalid computer control action");
             }
-            if (rpcOptions?.signal?.aborted) {
-              return Promise.reject(new BotError("turn/cancelled", "rpc aborted"));
-            }
-            const id = `r_${++reqCounter}`;
-            const reqFrame: BotReqFrame<M> = { t: "req", id, method, args } as BotReqFrame<M>;
-            const encoded = encodeBotFrame(reqFrame);
-            return new Promise((resRpc, rejRpc) => {
-              const timeoutMs = rpcOptions?.timeoutMs ?? defaultRpcTimeoutMs;
-              const onRpcAbort = () => {
-                const pending = pendingRpcs.get(id);
-                if (!pending) return;
-                clearTimeout(pending.timer);
-                pendingRpcs.delete(id);
-                rejRpc(new BotError("turn/cancelled", "rpc aborted"));
-              };
-              const timer = setTimeout(() => {
-                const pending = pendingRpcs.get(id);
-                if (!pending) return;
-                pending.cleanupAbort?.();
-                pendingRpcs.delete(id);
-                rejRpc(new BotError("transport/idle-timeout", `bot rpc ${method} timed out`));
-              }, timeoutMs);
-              rpcOptions?.signal?.addEventListener("abort", onRpcAbort, { once: true });
-              pendingRpcs.set(id, {
-                resolve: resRpc,
-                reject: rejRpc,
-                timer,
-                cleanupAbort: rpcOptions?.signal
-                  ? () => rpcOptions.signal?.removeEventListener("abort", onRpcAbort)
-                  : undefined,
-              });
-              try {
-                raw!.send(encoded);
-              } catch (sendErr) {
-                const pending = pendingRpcs.get(id);
-                if (pending) {
-                  clearTimeout(pending.timer);
-                  pending.cleanupAbort?.();
-                  pendingRpcs.delete(id);
-                }
-                const botErr = new BotError(
-                  "transport/internal",
-                  sendErr instanceof Error ? sendErr.message : "failed to send bot rpc",
-                );
-                rejRpc(botErr);
-                stop({ code: 1006, reason: "send-failed", error: botErr });
-              }
-            });
+            const rawRes = await invokeRpc("bot/computer/control", { action }, rpcOptions);
+            const parsed = parseBotComputerControlResult(rawRes);
+            if (!parsed) throw new BotError("protocol/bad-frame", "invalid bot/computer/control response");
+            return parsed;
           },
           ping: sendPing,
           close(code = 1000, reason = "client-close") {
@@ -548,7 +603,8 @@ export async function connectBotSession(options: BotConnectSessionOptions): Prom
         case "bot/tool/progress":
         case "bot/confirm/request":
         case "bot/confirm/closed":
-        case "bot/turn/terminal": {
+        case "bot/turn/terminal":
+        case "bot/computer/state": {
           options.onPush(frame);
           return;
         }

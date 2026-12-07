@@ -65,6 +65,7 @@ import { resolvePlatformOrigin } from "./contracts/platform-transport.ts";
 import { PlatformBusinessStore } from "./store/platform-business.ts";
 import { PlatformRecentSessions } from "./store/platform-recent.ts";
 import { stopAllNativeDevPreviews } from "./dev-preview/native.ts";
+import { stopAllNativeBotComputerStreams } from "./computer/native.ts";
 import { PlatformOfflineOutbox } from "./store/platform-outbox.ts";
 import { allowsCachedHost, computerPresence, PlatformComputers } from "./store/platform-computers.ts";
 import { PlatformBackground } from "./store/platform-background.ts";
@@ -173,6 +174,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
             platformPush?.invalidate();
             platformBackground?.invalidate();
             platformBusiness?.invalidateConnections();
+            void stopAllNativeBotComputerStreams();
             botStore?.invalidate();
             recent.setSession(null);
             outbox.setSession(null);
@@ -211,6 +213,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
         cache: localBotCache,
         personalStorage: platformStorage,
         appearanceStorage: settingsStore,
+        stopComputerStreams: () => { void stopAllNativeBotComputerStreams(); },
       });
       localBotStore.syncSession();
       botStore = localBotStore;

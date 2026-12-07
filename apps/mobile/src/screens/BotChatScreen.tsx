@@ -22,6 +22,7 @@ import {
   Share,
   StyleSheet,
   Text,
+  useWindowDimensions,
   View,
 } from "react-native";
 import {
@@ -40,8 +41,15 @@ import {
   type ControlModelOption,
 } from "@dsh-mobile/protocol";
 import { getNativeModule } from "../../modules/dsh-mobile-native/index.ts";
+import type { PlatformOverlayState } from "../agent/platform-overlay.ts";
 import { pickFromFiles, pickFromLibrary, readAttachmentBytes } from "../attachments/picker.ts";
 import type { AttachmentLimits, AttachmentUploadState, DraftAttachment } from "../attachments/types.ts";
+import {
+  getNativeBotComputerSupport,
+  pollNativeBotComputerSnapshot,
+  startNativeBotComputerSnapshot,
+  stopNativeBotComputerStream,
+} from "../computer/native.ts";
 import { saveBytesToPhone } from "../preview/save-to-phone.ts";
 import type { ViewerMode } from "../preview/viewer/model.ts";
 import { createNativeSpeechInput } from "../speech/native.ts";
@@ -53,11 +61,21 @@ import { useTheme } from "../theme/ThemeProvider.tsx";
 import { ChatAvatar } from "../ui/brand/ChatAvatar.tsx";
 import { AttachmentDock } from "../ui/codex/AttachmentDock.tsx";
 import { BotAvatar } from "../ui/codex/BotAvatar.tsx";
+import { BotComputerModal } from "../ui/codex/BotComputerModal.tsx";
+import { BotComputerPreviewCard } from "../ui/codex/BotComputerPreviewCard.tsx";
 import { BotConfirmationCard } from "../ui/codex/BotConfirmationCard.tsx";
 import { BotReplySources } from "../ui/codex/BotReplySources.tsx";
 import { BotSchedulesSheet } from "../ui/codex/BotSchedulesSheet.tsx";
 import { botScrubTranscript, buildBotTranscriptRows, type BotTranscriptRow } from "../ui/codex/bot-transcript.ts";
-import { botFirstMessageExamples, humanizeBotTool, type BotToolPresentationKind } from "../ui/codex/bot-ui-helpers.ts";
+import {
+  botFirstMessageExamples,
+  describeBotComputerCapsule,
+  describeBotComputerStatusStrip,
+  humanizeBotTool,
+  isBotComputerToolName,
+  shouldShowBotComputerEntry,
+  type BotToolPresentationKind,
+} from "../ui/codex/bot-ui-helpers.ts";
 import { ChatTurnScrubber } from "../ui/codex/ChatTurnScrubber.tsx";
 import { ChatMessageRow } from "../ui/codex/ChatRows.tsx";
 import { CodexComposer } from "../ui/codex/Composer.tsx";
@@ -74,7 +92,9 @@ import {
   GalleryIcon,
   GearIcon,
   GlobeIcon,
+  LaptopIcon,
   SearchIcon,
+  TerminalPromptIcon,
   ThinkIcon,
 } from "../ui/codex/icons.tsx";
 import { MarkdownBlock } from "../ui/codex/MarkdownBlock.tsx";
@@ -103,6 +123,8 @@ export interface BotChatScreenProps {
 
 const noSubscription = () => () => {};
 const noSnapshot = (): BotStoreSnapshot | null => null;
+const defaultOverlaySnapshot = (): PlatformOverlayState => "ready";
+const INLINE_THUMBNAIL_POLL_MS = 2_500;
 
 const webStateLabel: Record<BotWebFeatureState, string> = {
   available: "可用",
@@ -237,6 +259,10 @@ function BotToolGlyph({ kind, color }: { kind: BotToolPresentationKind; color: s
       return <ClockIcon size={13} color={color} />;
     case "download":
       return <FileIcon size={13} color={color} />;
+    case "computer":
+      return <LaptopIcon size={13} color={color} />;
+    case "terminal":
+      return <TerminalPromptIcon size={13} color={color} />;
     default:
       return <GearIcon size={13} color={color} />;
   }
@@ -247,12 +273,15 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
   const fonts = useCodexFonts();
   const { settings, reduceMotion } = useTheme();
   const insets = useScreenInsets();
+  const { width: windowWidth } = useWindowDimensions();
+  const wideHeader = windowWidth >= 520;
   const back = useAppStore(state => state.back);
   const showToast = useAppStore(state => state.showToast);
   const {
     botStore,
     pluginClipboard,
     platformAccount,
+    platformOverlay,
     workbenchAvailability,
     settingsStore,
   } = useAppStore(state => state.deps);
@@ -295,6 +324,15 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
   const [attachmentSheetOpen, setAttachmentSheetOpen] = useState(false);
   const [modelPickerOpen, setModelPickerOpen] = useState(false);
   const [schedulesOpen, setSchedulesOpen] = useState(false);
+  const [computerModalOpen, setComputerModalOpen] = useState(false);
+  const [appForeground, setAppForeground] = useState(() => AppState.currentState === "active");
+  const [computerSupport] = useState(() => getNativeBotComputerSupport());
+  const overlayState = useSyncExternalStore(
+    platformOverlay?.subscribe ?? noSubscription,
+    platformOverlay?.getSnapshot ?? defaultOverlaySnapshot,
+  );
+  const [liveThumb, setLiveThumb] = useState<{ turnId: string; dataUri: string } | null>(null);
+  const [thumbSyncing, setThumbSyncing] = useState(false);
   const [reasoningSheet, setReasoningSheet] = useState<string | null>(null);
   const [savingDeliverable, setSavingDeliverable] = useState(false);
   const [previewNotice, setPreviewNotice] = useState<string | undefined>(undefined);
@@ -364,7 +402,9 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
   useEffect(() => {
     void speechSession.refresh();
     const sub = AppState.addEventListener("change", next => {
-      speechSession.setForeground(next === "active");
+      const fg = next === "active";
+      setAppForeground(fg);
+      speechSession.setForeground(fg);
     });
     return () => {
       sub.remove();
@@ -394,8 +434,154 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
   const isConnected = active?.connectionState === "connected";
   const offlineReadOnly = active?.offlineReadOnly === true;
   const revoked = active?.connectionState === "revoked";
+  const canShowComputerEntry = shouldShowBotComputerEntry(active?.context, active?.computer, revoked);
+  const computerCapsule = canShowComputerEntry
+    ? describeBotComputerCapsule(active?.computer, active?.computerStateMode)
+    : null;
+  const computerStatusStrip = canShowComputerEntry
+    ? describeBotComputerStatusStrip(active?.computer, active?.computerStateMode, active?.computerStateReason)
+    : null;
+  const streamingComputerTools = useMemo(
+    () => (active?.streaming?.tools ?? []).filter(t => isBotComputerToolName(t.toolName)),
+    [active?.streaming?.tools],
+  );
+  const streamingHasComputerActivity = Boolean(
+    canShowComputerEntry &&
+    active?.streaming &&
+    (streamingComputerTools.length > 0 ||
+      active.computerStateMode === "bot_active" ||
+      active.computerStateMode === "human_takeover"),
+  );
+  const latestLiveComputerRecord = useMemo(
+    () => (active?.computerTurnRecords ?? []).find(record => record.live) ?? null,
+    [active?.computerTurnRecords],
+  );
+  const computerRecordByMessageId = useMemo(
+    () => new Map((active?.computerTurnRecords ?? []).map(record => [record.messageId, record] as const)),
+    [active?.computerTurnRecords],
+  );
+  const activeThumbnailTurnId = streamingHasComputerActivity
+    ? (active?.streaming?.turnId ?? null)
+    : latestLiveComputerRecord?.turnId ?? null;
+  const canPollInlineThumbnail = Boolean(
+    botStore &&
+    canShowComputerEntry &&
+    isConnected &&
+    !revoked &&
+    !computerModalOpen &&
+    appForeground &&
+    computerSupport.snapshotSupported &&
+    (platformOverlay === undefined || overlayState === "ready") &&
+    active?.computer?.daemonOnline &&
+    !active.computer.screenLocked &&
+    active.computer.tccReady &&
+    streamingHasComputerActivity &&
+    active?.streaming?.turnId,
+  );
+  const openComputerModal = useCallback(() => {
+    Keyboard.dismiss();
+    if (isConnected && botStore) void botStore.refreshComputerStatus().catch(() => undefined);
+    setComputerModalOpen(true);
+  }, [botStore, isConnected]);
+
+  // Wipe volatile in-memory thumbnail immediately when the live turn expires or session changes.
+  useEffect(() => {
+    if (!canShowComputerEntry || revoked || !isConnected || !activeThumbnailTurnId) {
+      setLiveThumb(null);
+      return;
+    }
+    setLiveThumb(prev => (prev && prev.turnId !== activeThumbnailTurnId ? null : prev));
+  }, [activeThumbnailTurnId, canShowComputerEntry, isConnected, revoked]);
+
+  // Periodically sync downscaled 480px JPEG thumbnails strictly in volatile RAM while Bot operates Mac
+  // and Tailnet is ALREADY ready (never auto-activates Tailscale for pure-Bot accounts).
+  useEffect(() => {
+    const turnId = active?.streaming?.turnId ?? null;
+    if (!canPollInlineThumbnail || !turnId || !botStore) {
+      setThumbSyncing(false);
+      return;
+    }
+    let cancelled = false;
+    let localSessionId: string | null = null;
+    let streamSessionId: string | null = null;
+    let pollTimer: ReturnType<typeof setInterval> | null = null;
+    let lastSeq = 0;
+
+    const cleanup = () => {
+      if (pollTimer) {
+        clearInterval(pollTimer);
+        pollTimer = null;
+      }
+      if (localSessionId) {
+        const localId = localSessionId;
+        localSessionId = null;
+        void stopNativeBotComputerStream(localId);
+      }
+      if (streamSessionId) {
+        const remoteId = streamSessionId;
+        streamSessionId = null;
+        void botStore.closeComputerStream(remoteId).catch(() => undefined);
+      }
+      if (!cancelled) setThumbSyncing(false);
+    };
+
+    void (async () => {
+      try {
+        const opened = await botStore.openComputerStream();
+        if (cancelled) {
+          void botStore.closeComputerStream(opened.sessionId).catch(() => undefined);
+          return;
+        }
+        streamSessionId = opened.sessionId;
+        const started = await startNativeBotComputerSnapshot({
+          tailnetUrl: opened.tailnetUrl,
+          expectedSpkiB64: opened.tlsSpkiSha256B64,
+          sessionId: opened.sessionId,
+          ticket: opened.ticket,
+          generation: platformAccount?.currentGeneration() ?? null,
+        });
+        if (cancelled || !started) {
+          cleanup();
+          return;
+        }
+        localSessionId = started.localSessionId;
+        setThumbSyncing(true);
+
+        const pollOnce = async () => {
+          if (cancelled || !localSessionId) return;
+          const res = await pollNativeBotComputerSnapshot(localSessionId, lastSeq).catch(() => null);
+          if (cancelled || !res) return;
+          if (res.status === "closed") {
+            cleanup();
+            return;
+          }
+          if (res.status === "ready" && res.seq > lastSeq) {
+            lastSeq = res.seq;
+            if (res.jpegBase64 && !res.unchanged) {
+              setLiveThumb({ turnId, dataUri: `data:image/jpeg;base64,${res.jpegBase64}` });
+            }
+          }
+        };
+
+        void pollOnce();
+        pollTimer = setInterval(() => {
+          void pollOnce();
+        }, INLINE_THUMBNAIL_POLL_MS);
+      } catch {
+        cleanup();
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      cleanup();
+    };
+  }, [active?.streaming?.turnId, botStore, canPollInlineThumbnail, platformAccount]);
+
   useEffect(() => {
     if (revoked) {
+      setComputerModalOpen(false);
+      setLiveThumb(null);
       setFallbackDetailsPage("menu");
       setChatConnector(null);
       setDraft("");
@@ -404,6 +590,12 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
       setUploadingAttachment(false);
     }
   }, [revoked]);
+  useEffect(() => {
+    if (!canShowComputerEntry) {
+      setComputerModalOpen(false);
+      setLiveThumb(null);
+    }
+  }, [canShowComputerEntry]);
   const isReconnecting = active?.connectionState === "reconnecting";
   const hasUnknownTurn = active?.inFlightRequest?.outcome === "unknown";
   const recovery = active?.turnRecovery;
@@ -984,6 +1176,32 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
                 })}
               </View>
             ) : null}
+            {streamingHasComputerActivity && active.computer ? (() => {
+              const lastComputerTool = streamingComputerTools.length > 0
+                ? streamingComputerTools[streamingComputerTools.length - 1]
+                : null;
+              const lastToolView = lastComputerTool ? humanizeBotTool(lastComputerTool) : null;
+              const previewSummary = lastToolView
+                ? (lastToolView.detail ? `${lastToolView.label} · ${lastToolView.detail}` : lastToolView.label)
+                : active.computerStateMode === "human_takeover"
+                  ? "人工接管中，Bot 已暂停键鼠操作"
+                  : "Bot 正在操作 Mac 虚拟副屏…";
+              const tailnetHint = platformOverlay && overlayState !== "ready"
+                ? "点击按需接入 Tailnet 查看实时画面"
+                : null;
+              return (
+                <BotComputerPreviewCard
+                  mode="live_operating"
+                  stateMode={active.computerStateMode}
+                  display={active.computer.display}
+                  thumbnailUri={liveThumb?.turnId === active.streaming?.turnId ? liveThumb.dataUri : null}
+                  syncingLive={thumbSyncing}
+                  summary={previewSummary}
+                  tailnetHint={tailnetHint}
+                  onPress={openComputerModal}
+                />
+              );
+            })() : null}
             {active.streaming.reasoning.trim().length > 0 ? (
               <Pressable
                 accessibilityRole="button"
@@ -1034,6 +1252,28 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
           onCopyText={pluginClipboard ? handleCopyText : undefined}
         />
         {msg.messageId === recoveryMessageId ? recoveryNotice : null}
+        {(() => {
+          const computerRecord = computerRecordByMessageId.get(msg.messageId);
+          if (!computerRecord) return null;
+          const canOpenLive = computerRecord.live && canShowComputerEntry && isConnected && !offlineReadOnly;
+          return (
+            <View style={{ alignSelf: "flex-start", width: "94%" }}>
+              <BotComputerPreviewCard
+                mode={canOpenLive ? "live_completed" : "expired_locked"}
+                stateMode={canOpenLive ? active?.computerStateMode : null}
+                display={active?.computer?.display ?? null}
+                thumbnailUri={canOpenLive && liveThumb?.turnId === computerRecord.turnId ? liveThumb.dataUri : null}
+                summary={computerRecord.summary}
+                tailnetHint={
+                  canOpenLive && platformOverlay && overlayState !== "ready"
+                    ? "点击按需接入 Tailnet 查看实时屏幕"
+                    : null
+                }
+                onPress={canOpenLive ? openComputerModal : undefined}
+              />
+            </View>
+          );
+        })()}
         {msg.sources?.length || msg.connectorHints?.length ? (
           <BotReplySources sources={msg.sources} connectorHints={msg.connectorHints}
             linksEnabled={isConnected && !offlineReadOnly}
@@ -1154,20 +1394,108 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
             {title}
           </Text>
           <View style={styles.headerMeta}>
-            <Text numberOfLines={1} style={text(fonts.micro, { color: subColor, weight: "600" })}>
+            <Text numberOfLines={1} style={text(fonts.micro, { color: subColor, weight: "600", flexShrink: 0 })}>
               {botStatus.label}
             </Text>
             {currentModelLabel && modelOptions.length <= 1 ? (
-              <Text numberOfLines={1} style={text(fonts.micro, { color: colors.textTertiary, flexShrink: 1 })}>
+              <Text numberOfLines={1} style={text(fonts.micro, { color: colors.textTertiary, flexShrink: 1, minWidth: 0 })}>
                 · {currentModelLabel}
               </Text>
             ) : personalItem ? (
-              <Text numberOfLines={1} style={text(fonts.micro, { color: colors.textTertiary })}>
+              <Text numberOfLines={1} style={text(fonts.micro, { color: colors.textTertiary, flexShrink: 1, minWidth: 0 })}>
                 · 个人 Bot
               </Text>
             ) : null}
           </View>
         </View>
+
+        {computerCapsule ? (() => {
+          const iconInk =
+            computerCapsule.tone === "online"
+              ? colors.online
+              : computerCapsule.tone === "warn"
+                ? colors.warn
+                : computerCapsule.tone === "danger"
+                  ? colors.danger
+                  : computerCapsule.tone === "muted"
+                    ? colors.textTertiary
+                    : colors.text;
+          const dotColor =
+            computerCapsule.tone === "online"
+              ? colors.online
+              : computerCapsule.tone === "warn"
+                ? colors.warn
+                : computerCapsule.tone === "danger"
+                  ? colors.danger
+                  : computerCapsule.tone === "idle"
+                    ? colors.online
+                    : null;
+          if (!wideHeader) {
+            return (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={computerCapsule.accessibilityLabel}
+                onPress={openComputerModal}
+                style={({ pressed }) => [
+                  styles.headerBtn,
+                  {
+                    backgroundColor: pressed
+                      ? colors.bgRow
+                      : computerCapsule.tone === "online"
+                        ? colors.onlineSoft
+                        : computerCapsule.tone === "danger"
+                          ? colors.dangerSoft
+                          : "transparent",
+                  },
+                ]}
+              >
+                <PulseView active={computerCapsule.pulse} minOpacity={0.35} duration={750}>
+                  <LaptopIcon size={18} color={iconInk} />
+                </PulseView>
+                {dotColor ? (
+                  <PulseView active={computerCapsule.pulse} minOpacity={0.3} duration={750} style={styles.computerDotWrap}>
+                    <View style={[styles.computerDot, { backgroundColor: dotColor, borderColor: colors.bgHeader }]} />
+                  </PulseView>
+                ) : null}
+              </Pressable>
+            );
+          }
+          return (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={computerCapsule.accessibilityLabel}
+              onPress={openComputerModal}
+              style={({ pressed }) => [
+                styles.computerCapsule,
+                {
+                  backgroundColor:
+                    pressed
+                      ? colors.bgRow
+                      : computerCapsule.tone === "online"
+                        ? colors.onlineSoft
+                        : computerCapsule.tone === "danger"
+                          ? colors.dangerSoft
+                          : colors.bgPill,
+                  borderColor:
+                    computerCapsule.tone === "warn"
+                      ? colors.warn
+                      : computerCapsule.tone === "danger"
+                        ? colors.danger
+                        : computerCapsule.tone === "online"
+                          ? colors.online
+                          : colors.border,
+                },
+              ]}
+            >
+              <PulseView active={computerCapsule.pulse} minOpacity={0.35} duration={750}>
+                <LaptopIcon size={13} color={iconInk} />
+              </PulseView>
+              <Text numberOfLines={1} style={text(fonts.micro, { color: iconInk, weight: "600" })}>
+                {computerCapsule.label}
+              </Text>
+            </Pressable>
+          );
+        })() : null}
 
         {supportsSchedules && !revoked ? (
           <Pressable
@@ -1202,6 +1530,54 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
 
       {edgeBanner}
 
+      {computerStatusStrip ? (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={computerStatusStrip.accessibilityLabel}
+          onPress={openComputerModal}
+          style={({ pressed }) => [
+            styles.computerStrip,
+            {
+              backgroundColor: pressed
+                ? colors.bgPill
+                : computerStatusStrip.tone === "danger"
+                  ? colors.dangerSoft
+                  : colors.bgRow,
+              borderBottomColor: colors.border,
+            },
+          ]}
+        >
+          <LaptopIcon
+            size={14}
+            color={computerStatusStrip.tone === "danger" ? colors.danger : colors.warn}
+          />
+          <Text
+            numberOfLines={1}
+            style={text(fonts.tiny, {
+              color: computerStatusStrip.tone === "danger" ? colors.danger : colors.warn,
+              weight: "600",
+              flex: 1,
+            })}
+          >
+            {computerStatusStrip.label}
+          </Text>
+          <View style={styles.computerStripAction}>
+            <Text
+              style={text(fonts.tiny, {
+                color: computerStatusStrip.tone === "danger" ? colors.danger : colors.warn,
+                weight: "600",
+              })}
+            >
+              {computerStatusStrip.actionLabel}
+            </Text>
+            <ChevronRightIcon
+              size={11}
+              color={computerStatusStrip.tone === "danger" ? colors.danger : colors.warn}
+            />
+          </View>
+        </Pressable>
+      ) : null}
+
       <KeyboardViewport>
         <MessageColumn>
         <View style={styles.transcriptArea}>
@@ -1216,7 +1592,7 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
           data={transcriptRows}
           keyExtractor={item => item.key}
           renderItem={renderTranscriptItem}
-          extraData={`${active?.streaming?.lastSeq ?? ""}:${active?.streaming?.text.length ?? 0}:${active?.streaming?.reasoning.length ?? 0}:${active?.streaming?.tools.length ?? 0}:${recoveryStatus}:${offlineReadOnly}:${active?.loadingHistory === true}`}
+          extraData={`${active?.streaming?.lastSeq ?? ""}:${active?.streaming?.text.length ?? 0}:${active?.streaming?.reasoning.length ?? 0}:${active?.streaming?.tools.length ?? 0}:${recoveryStatus}:${offlineReadOnly}:${active?.loadingHistory === true}:${active?.computerStateMode ?? ""}:${active?.computerTurnRecords.length ?? 0}:${latestLiveComputerRecord?.messageId ?? ""}:${liveThumb?.dataUri.length ?? 0}:${thumbSyncing}`}
           style={styles.transcript}
           contentContainerStyle={styles.transcriptContent}
           keyboardShouldPersistTaps="handled"
@@ -1618,6 +1994,22 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
         }}
       />
 
+      {/* Admin Mac Computer Fullscreen Watch & Takeover Modal */}
+      {computerModalOpen && canShowComputerEntry && active?.computer ? (
+        <BotComputerModal
+          computer={active.computer}
+          stateMode={active.computerStateMode}
+          stateReason={active.computerStateReason}
+          streaming={active.streaming}
+          pendingConfirmations={active.pendingConfirmations}
+          botStore={botStore}
+          platformAccount={platformAccount}
+          platformOverlay={platformOverlay}
+          onClose={() => setComputerModalOpen(false)}
+          onToast={showToast}
+        />
+      ) : null}
+
       <ToastHost bottomOffset={insets.bottom + 80} />
     </View>
   );
@@ -1643,6 +2035,17 @@ const styles = StyleSheet.create({
     justifyContent: "center",
     position: "relative",
   },
+  computerCapsule: {
+    minHeight: 34,
+    maxWidth: 132,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: metrics.radius.chip,
+    borderWidth: 1,
+  },
   schedDot: {
     position: "absolute",
     top: 9,
@@ -1650,6 +2053,32 @@ const styles = StyleSheet.create({
     width: 8,
     height: 8,
     borderRadius: 4,
+  },
+  computerDotWrap: {
+    position: "absolute",
+    top: 8,
+    right: 8,
+  },
+  computerDot: {
+    width: 9,
+    height: 9,
+    borderRadius: 4.5,
+    borderWidth: 1.5,
+  },
+  computerStrip: {
+    minHeight: 38,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: metrics.space.sm,
+    paddingHorizontal: metrics.space.lg,
+    paddingVertical: 7,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  computerStripAction: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 2,
+    flexShrink: 0,
   },
   headerTitleBox: {
     flex: 1,

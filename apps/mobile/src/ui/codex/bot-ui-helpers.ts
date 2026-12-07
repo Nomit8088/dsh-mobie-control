@@ -2,10 +2,19 @@
  * Pure-TS presentation helpers for Bot chat tools, 6-tuple confirmations,
  * and personal routine schedules. Zero React Native imports for direct `node --test`.
  */
-import { isBotChatImageMimeType, type BotChatFeatures, type BotPendingConfirmation, type BotSchedule } from "@dsh-mobile/protocol";
+import {
+  BOT_CAP_COMPUTER,
+  isBotChatImageMimeType,
+  type BotChatFeatures,
+  type BotComputerContext,
+  type BotComputerStateMode,
+  type BotContextV1,
+  type BotPendingConfirmation,
+  type BotSchedule,
+} from "@dsh-mobile/protocol";
 import type { BotToolActivity } from "../../store/bot-store.ts";
 
-export type BotToolPresentationKind = "web" | "search" | "schedule" | "download" | "tool";
+export type BotToolPresentationKind = "web" | "search" | "schedule" | "download" | "computer" | "terminal" | "tool";
 
 export interface HumanizedBotTool {
   readonly kind: BotToolPresentationKind;
@@ -33,7 +42,205 @@ export function botFirstMessageExamples(features?: BotChatFeatures) {
   return examples;
 }
 
-const BLOCKED_PATTERN = /blocked|ssrf|private|loopback|disallowed|forbidden|拦截|禁止访问|非公网/i;
+const BLOCKED_PATTERN = /blocked|blocked-app|exec-denied|protected|ssrf|private|loopback|disallowed|forbidden|拦截|禁止访问|非公网|敏感应用|受保护/i;
+
+export function humanizeBotComputerError(code: string, fallback?: string): string {
+  switch (code) {
+    case "computer/unavailable":
+      return "Mac 宿主机守护进程未连接或未启用，请检查 Mac mini 运行状态。";
+    case "computer/permission-missing":
+      return "Mac 缺少「录屏与系统录音」或「辅助功能」系统授权，请在 Mac mini 系统设置中授权后重试。";
+    case "computer/screen-locked":
+      return "Mac 当前处于锁屏状态，桌面画面与 GUI 操作暂不可用（配置查询与审批命令仍可用）。";
+    case "computer/host-busy":
+      return "检测到你正在 Mac 本机操作键鼠，Bot 已自动暂停礼让。";
+    case "computer/blocked-app":
+      return "副屏前台命中受保护的敏感应用（如钥匙串/密码管理器），Bot 已自动拦截，请改由手机人工接管处理。";
+    case "computer/takeover-active":
+      return "当前处于人工接管模式，已暂停 Bot 键鼠操作；点击「交还 Bot」后继续。";
+    case "computer/model-no-vision":
+      return "当前所选模型不支持图片输入，无法执行视觉桌面操作，请切换支持图片的模型。";
+    case "computer/exec-denied":
+      return "该本机命令触及宿主机安全护栏（提权、系统安全配置或密钥路径），已被硬性拒绝。";
+    case "computer/exec-timeout":
+      return "Mac 本机命令执行超时并已中止，请缩小范围或延长超时后重试。";
+    default:
+      return fallback || "Mac 电脑控制操作失败，请稍后重试。";
+  }
+}
+
+export function shouldShowBotComputerEntry(
+  context: BotContextV1 | null | undefined,
+  computer: BotComputerContext | null | undefined,
+  revoked: boolean,
+): boolean {
+  return Boolean(
+    !revoked &&
+    context?.negotiatedCaps.includes(BOT_CAP_COMPUTER) &&
+    computer?.enabled === true,
+  );
+}
+
+export interface BotComputerCapsuleState {
+  readonly label: string;
+  readonly tone: "idle" | "online" | "warn" | "danger" | "muted";
+  readonly pulse: boolean;
+  readonly accessibilityLabel: string;
+}
+
+export function describeBotComputerCapsule(
+  computer: BotComputerContext | null | undefined,
+  stateMode: BotComputerStateMode | null | undefined,
+): BotComputerCapsuleState | null {
+  if (!computer || computer.enabled !== true) return null;
+  const effectiveMode = stateMode ?? computer.controlMode;
+  if (!computer.daemonOnline) {
+    return {
+      label: "Mac 未连接",
+      tone: "muted",
+      pulse: false,
+      accessibilityLabel: "电脑屏幕，Mac 未连接",
+    };
+  }
+  if (effectiveMode === "human_takeover") {
+    return {
+      label: "接管中",
+      tone: "warn",
+      pulse: false,
+      accessibilityLabel: "电脑屏幕，人工接管中",
+    };
+  }
+  if (computer.screenLocked) {
+    return {
+      label: "已锁屏",
+      tone: "danger",
+      pulse: false,
+      accessibilityLabel: "电脑屏幕，Mac 已锁屏，仅命令可用",
+    };
+  }
+  if (!computer.tccReady) {
+    return {
+      label: "权限缺失",
+      tone: "danger",
+      pulse: false,
+      accessibilityLabel: "电脑屏幕，Mac 缺少录屏或辅助功能权限",
+    };
+  }
+  if (effectiveMode === "yielding") {
+    return {
+      label: "本机使用中",
+      tone: "warn",
+      pulse: false,
+      accessibilityLabel: "电脑屏幕，本机使用中，Bot 已礼让",
+    };
+  }
+  if (effectiveMode === "bot_active") {
+    return {
+      label: "正在操作 Mac",
+      tone: "online",
+      pulse: true,
+      accessibilityLabel: "电脑屏幕，Bot 正在操作 Mac",
+    };
+  }
+  if (effectiveMode === "estop") {
+    return {
+      label: "已急停",
+      tone: "danger",
+      pulse: false,
+      accessibilityLabel: "电脑屏幕，已触发急停",
+    };
+  }
+  return {
+    label: "电脑屏幕",
+    tone: "idle",
+    pulse: false,
+    accessibilityLabel: "打开 Mac 电脑屏幕",
+  };
+}
+
+export function describeBotComputerModalStatus(
+  computer: BotComputerContext | null | undefined,
+  stateMode: BotComputerStateMode | null | undefined,
+): { readonly label: string; readonly tone: "idle" | "online" | "warn" | "danger" | "muted" } {
+  if (!computer || !computer.daemonOnline) return { label: "Mac 未连接", tone: "muted" };
+  const effectiveMode = stateMode ?? computer.controlMode;
+  if (computer.screenLocked) return { label: "已锁屏", tone: "danger" };
+  if (!computer.tccReady) return { label: "权限缺失", tone: "danger" };
+  if (effectiveMode === "human_takeover") return { label: "接管中", tone: "warn" };
+  if (effectiveMode === "bot_active") return { label: "Bot 操作中", tone: "online" };
+  if (effectiveMode === "yielding") return { label: "本机使用中", tone: "warn" };
+  if (effectiveMode === "estop") return { label: "已急停", tone: "danger" };
+  return { label: "只读观看", tone: "idle" };
+}
+
+export function isBotComputerToolName(toolName: string): boolean {
+  return toolName.trim().toLowerCase().startsWith("bot_computer_");
+}
+
+export interface BotComputerStatusStrip {
+  readonly label: string;
+  readonly actionLabel: string;
+  readonly tone: "warn" | "danger";
+  readonly accessibilityLabel: string;
+}
+
+/**
+ * Slim sub-header attention strip in `BotChatScreen`.
+ * Intentionally shown ONLY on high-attention / warning states (human takeover,
+ * host-busy yielding, screen locked, missing TCC, or E-Stop) so normal idle and
+ * `bot_active` (which already renders the inline 16:10 turn preview card) do not
+ * duplicate chrome below the top bar.
+ */
+export function describeBotComputerStatusStrip(
+  computer: BotComputerContext | null | undefined,
+  stateMode: BotComputerStateMode | null | undefined,
+  stateReason?: string | null,
+): BotComputerStatusStrip | null {
+  if (!computer || computer.enabled !== true || !computer.daemonOnline) return null;
+  const effectiveMode = stateMode ?? computer.controlMode;
+  if (effectiveMode === "human_takeover") {
+    return {
+      label: "正在人工接管 Mac，Bot 已暂停键鼠操作",
+      actionLabel: "回到屏幕",
+      tone: "warn",
+      accessibilityLabel: "正在人工接管 Mac，点击回到电脑屏幕",
+    };
+  }
+  if (computer.screenLocked) {
+    return {
+      label: "Mac 当前已锁屏，桌面画面与 GUI 暂不可用",
+      actionLabel: "查看",
+      tone: "danger",
+      accessibilityLabel: "Mac 当前已锁屏，点击查看详情",
+    };
+  }
+  if (!computer.tccReady) {
+    return {
+      label: "Mac 缺少录屏或辅助功能系统授权（TCC）",
+      actionLabel: "查看",
+      tone: "danger",
+      accessibilityLabel: "Mac 缺少系统授权，点击查看详情",
+    };
+  }
+  if (effectiveMode === "yielding") {
+    const suffix = stateReason?.trim() ? `（${stateReason.trim()}）` : "";
+    return {
+      label: `检测到本机正在使用 Mac，Bot 已自动礼让${suffix}`,
+      actionLabel: "查看屏幕",
+      tone: "warn",
+      accessibilityLabel: "本机正在使用 Mac，点击查看电脑屏幕",
+    };
+  }
+  if (effectiveMode === "estop") {
+    return {
+      label: "已触发 Mac 控制急停，已恢复只读状态",
+      actionLabel: "查看状态",
+      tone: "danger",
+      accessibilityLabel: "已触发急停，点击查看电脑屏幕状态",
+    };
+  }
+  return null;
+}
 
 export function humanizeBotTool(tool: Pick<BotToolActivity, "toolName" | "phase" | "summary">): HumanizedBotTool {
   const name = tool.toolName.toLowerCase();
@@ -43,6 +250,87 @@ export function humanizeBotTool(tool: Pick<BotToolActivity, "toolName" | "phase"
     summary &&
     BLOCKED_PATTERN.test(summary),
   );
+
+  if (name === "bot_computer_profile") {
+    return {
+      kind: "computer",
+      label:
+        tool.phase === "completed"
+          ? "已获取 Mac 主机配置"
+          : tool.phase === "failed"
+            ? "读取 Mac 主机配置未完成"
+            : "正在读取 Mac 主机配置",
+      ...(summary ? { detail: summary } : {}),
+      blocked,
+    };
+  }
+  if (name === "bot_computer_observe") {
+    return {
+      kind: "computer",
+      label:
+        tool.phase === "completed"
+          ? "已捕获 Mac 副屏画面"
+          : tool.phase === "failed"
+            ? blocked ? "已拦截受保护应用画面" : "查看 Mac 副屏未完成"
+            : "正在查看 Mac 副屏画面",
+      ...(summary ? { detail: summary } : {}),
+      blocked,
+    };
+  }
+  if (name === "bot_computer_mouse") {
+    return {
+      kind: "computer",
+      label:
+        tool.phase === "completed"
+          ? "已完成 Mac 鼠标操作"
+          : tool.phase === "failed"
+            ? blocked ? "已拦截受保护应用操作" : "Mac 鼠标操作未完成"
+            : "正在操控 Mac 鼠标",
+      ...(summary ? { detail: summary } : {}),
+      blocked,
+    };
+  }
+  if (name === "bot_computer_keyboard") {
+    return {
+      kind: "computer",
+      label:
+        tool.phase === "completed"
+          ? "已完成 Mac 键盘输入"
+          : tool.phase === "failed"
+            ? blocked ? "已拦截受保护应用输入" : "Mac 键盘输入未完成"
+            : "正在向 Mac 输入按键或文本",
+      ...(summary ? { detail: summary } : {}),
+      blocked,
+    };
+  }
+  if (name === "bot_computer_app") {
+    return {
+      kind: "computer",
+      label:
+        tool.phase === "completed"
+          ? "已切换 Mac 应用窗口"
+          : tool.phase === "failed"
+            ? blocked ? "已拦截受保护应用切换" : "Mac 应用操作未完成"
+            : "正在打开或切换 Mac 应用",
+      ...(summary ? { detail: summary } : {}),
+      blocked,
+    };
+  }
+  if (name === "bot_computer_exec") {
+    return {
+      kind: "terminal",
+      label:
+        tool.phase === "awaiting_confirmation"
+          ? "等待审批执行 Mac 本机命令"
+          : tool.phase === "completed"
+            ? "已完成 Mac 本机命令"
+            : tool.phase === "failed"
+              ? blocked ? "已拦截高风险本机命令" : "Mac 本机命令执行未完成"
+              : "正在执行 Mac 本机命令",
+      ...(summary ? { detail: summary } : {}),
+      blocked,
+    };
+  }
 
   if (name.includes("screenshot")) {
     return {
@@ -162,6 +450,32 @@ export function formatBotConfirmation(confirmation: BotPendingConfirmation): For
     if (Object.keys(args).length > 0) rawJson = JSON.stringify(args, null, 2);
   } catch {
     rawJson = undefined;
+  }
+
+  if (tool === "bot_computer_exec" || tool.includes("computer_exec")) {
+    const command = asString(args.command);
+    const bin = asString(args.bin);
+    const rawArgs = Array.isArray(args.args)
+      ? args.args.filter((item): item is string => typeof item === "string")
+      : [];
+    const cwd = asString(args.cwd);
+    const timeoutMs = typeof args.timeoutMs === "number" && Number.isFinite(args.timeoutMs) ? args.timeoutMs : undefined;
+    const commandLine = command ?? (bin ? [bin, ...rawArgs].join(" ") : undefined);
+
+    rows.push({ label: "操作动作", value: "在 Mac 宿主机执行本机命令（管理员审批）" });
+    if (commandLine) rows.push({ label: "执行命令", value: commandLine });
+    if (cwd) rows.push({ label: "工作目录", value: cwd });
+    if (timeoutMs !== undefined) rows.push({ label: "超时限制", value: `${Math.max(1, Math.round(timeoutMs / 1000))} 秒` });
+    rows.push({ label: "安全边界", value: "仅限当前管理员授权 Mac，硬禁止提权与密钥路径访问" });
+
+    return {
+      title: confirmation.title || "确认执行 Mac 本机命令",
+      ...(confirmation.summary ? { summary: confirmation.summary } : {}),
+      approveLabel: "批准执行",
+      confirmAgainLabel: "再次点击 · 确认执行命令",
+      rows,
+      ...(rawJson ? { rawJson } : {}),
+    };
   }
 
   if (tool.includes("schedule")) {

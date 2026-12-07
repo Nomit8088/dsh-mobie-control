@@ -9,10 +9,13 @@ internal class NativePlatformHandlers(
   private val applicationContext: Context,
   private val networkWorkers: ExecutorService,
   private val notificationsProvider: () -> CetusNotifications,
+  private val onGenerationFenceChanged: (closeAll: Boolean) -> Unit = {},
   private val emitPublicWssEvent: (Map<String, Any?>) -> Unit = {},
 ) {
   @Volatile private var platformTransport: PlatformApiTransport? = null
   @Volatile private var publicWssTransport: PublicWssTransport? = null
+
+  fun generationGateOrNull(): PlatformGenerationGate? = platformTransport?.generationGate
 
   fun requireTransport(): PlatformApiTransport =
     platformTransport ?: throw PlatformApiException(PlatformApiException.INVALID_REQUEST, "platform transport not configured")
@@ -21,6 +24,7 @@ internal class NativePlatformHandlers(
     publicWssTransport ?: throw PublicWssException(PublicWssException.INVALID_REQUEST, "public wss transport not configured")
 
   fun dispose() {
+    onGenerationFenceChanged(true)
     publicWssTransport?.dispose()
     publicWssTransport = null
     platformTransport?.dispose()
@@ -36,6 +40,7 @@ internal class NativePlatformHandlers(
       if (!notificationsProvider().markPlatformConfigured()) {
         throw IllegalStateException("platform configured marker could not be persisted")
       }
+      onGenerationFenceChanged(true)
       publicWssTransport?.dispose()
       platformTransport?.dispose()
       val created = PlatformApiTransport(origin, bootId)
@@ -60,6 +65,7 @@ internal class NativePlatformHandlers(
       val current = requireTransport()
       current.bumpConnection()
       publicWssTransport?.enforceGeneration()
+      onGenerationFenceChanged(false)
       promise.resolve(current.currentGeneration().toNativeMap())
     } catch (error: Throwable) {
       promise.rejectNative(error)
@@ -71,6 +77,7 @@ internal class NativePlatformHandlers(
       val current = requireTransport()
       current.bumpTask()
       publicWssTransport?.enforceGeneration()
+      onGenerationFenceChanged(false)
       promise.resolve(current.currentGeneration().toNativeMap())
     } catch (error: Throwable) {
       promise.rejectNative(error)
@@ -82,6 +89,7 @@ internal class NativePlatformHandlers(
       val current = requireTransport()
       current.bumpAll()
       publicWssTransport?.closeAll("generation-bumped")
+      onGenerationFenceChanged(true)
       promise.resolve(current.currentGeneration().toNativeMap())
     } catch (error: Throwable) {
       promise.rejectNative(error)
@@ -100,6 +108,7 @@ internal class NativePlatformHandlers(
         ?: throw IllegalArgumentException("taskGeneration required")
       current.adoptGeneration(connectionGeneration, taskGeneration)
       publicWssTransport?.enforceGeneration()
+      onGenerationFenceChanged(false)
       promise.resolve(current.currentGeneration().toNativeMap())
     } catch (error: Throwable) {
       promise.rejectNative(error)
@@ -110,6 +119,7 @@ internal class NativePlatformHandlers(
     try {
       platformTransport?.cancelAll()
       publicWssTransport?.closeAll("transport-cancelled")
+      onGenerationFenceChanged(true)
       promise.resolve(null)
     } catch (error: Throwable) {
       promise.rejectNative(error)

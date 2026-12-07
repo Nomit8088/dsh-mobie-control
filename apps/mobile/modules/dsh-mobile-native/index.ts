@@ -364,6 +364,39 @@ export interface DshMobileNativeApi {
     mediaType: "image/jpeg";
   }>;
 
+  // ---- Tailnet Mac computer stream loopback proxy (bot/v1/computer; optional on older APKs)
+  botComputerStreamStart?(
+    tailnetUrl: string,
+    expectedSpkiB64: string,
+    sessionId: string,
+    ticket: string,
+    generation: NativePlatformGeneration | null,
+    viewerHtml: string | null,
+  ): Promise<{ localSessionId: string; localOrigin: string; bootstrapUrl: string; port: number }>;
+  botComputerSnapshotStart?(
+    tailnetUrl: string,
+    expectedSpkiB64: string,
+    sessionId: string,
+    ticket: string,
+    generation: NativePlatformGeneration | null,
+  ): Promise<{ localSessionId: string }>;
+  botComputerSnapshotPoll?(
+    localSessionId: string,
+    afterSeq: number,
+  ): Promise<{
+    status: "connecting" | "ready" | "closed";
+    seq: number;
+    width?: number;
+    height?: number;
+    timestampMs?: number;
+    unchanged?: boolean;
+    jpegBase64?: string;
+    closeCode?: number;
+    closeReason?: string;
+  }>;
+  botComputerStreamStop?(localSessionId: string): Promise<boolean>;
+  botComputerStreamStopAll?(): Promise<boolean>;
+
   // ---- pinned transport (contracts/transport.ts) -------------------------------------
   /** HTTPS GET/POST over a TLS connection whose peer SPKI must equal `expectedSpkiB64`. */
   request(

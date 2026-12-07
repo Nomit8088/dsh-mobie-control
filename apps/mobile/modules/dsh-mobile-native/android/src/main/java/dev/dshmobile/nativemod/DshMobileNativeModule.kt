@@ -19,6 +19,7 @@ import expo.modules.kotlin.Promise
 import expo.modules.kotlin.functions.Queues
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
+import expo.modules.kotlin.modules.ModuleDefinitionBuilder
 import java.util.concurrent.CompletableFuture
 import com.facebook.react.bridge.Arguments
 import com.facebook.react.bridge.ReactContext
@@ -46,8 +47,10 @@ class DshMobileNativeModule : Module() {
   private val tailnet by lazy { CetusTailnet.get(appContext.applicationContext) }
   private val pinnedClients by lazy { PinnedClientCache(tailnet::route) }
   private val devPreviewProxy by lazy { DevPreviewLocalProxy(pinnedClients) }
+  private val botComputerProxy by lazy { BotComputerLocalProxy(pinnedClients) }
   private val tailnetRetirement: () -> Unit = {
     devPreviewProxy.stopAll()
+    botComputerProxy.stopAll()
     transport.retireTailnet()
   }
   private val transport: PinnedTransport by lazy {
@@ -62,7 +65,14 @@ class DshMobileNativeModule : Module() {
   // Platform (phase C, items 16-18): an independent, system-CA HTTPS client + public WSS client
   // plus the encrypted platform credential store. Configured once at bootstrap from JS.
   private val platformHandlers by lazy {
-    NativePlatformHandlers(appContext.applicationContext, networkWorkers, ::notifications) { event ->
+    NativePlatformHandlers(
+      applicationContext = appContext.applicationContext,
+      networkWorkers = networkWorkers,
+      notificationsProvider = ::notifications,
+      onGenerationFenceChanged = { closeAll ->
+        if (closeAll) botComputerProxy.stopAll() else botComputerProxy.enforceGeneration()
+      },
+    ) { event ->
       sendEvent("onPublicWssEvent", event)
     }
   }
@@ -341,52 +351,8 @@ class DshMobileNativeModule : Module() {
       (activity?.let { CetusSystemBars.readInsets(it) } ?: ScreenInsets()).toMap()
     }.runOnQueue(Queues.MAIN)
 
-    AsyncFunction("devPreviewStart") {
-      targetOrigin: String,
-      expectedSpkiB64: String,
-      previewId: String,
-      previewToken: String,
-      initialPath: String,
-      promise: Promise ->
-      val operationIsCurrent = tailnet.operationFence(targetOrigin)
-      networkWorkers.execute {
-        try {
-          promise.resolve(
-            devPreviewProxy.start(
-              targetOrigin = targetOrigin,
-              expectedSpkiB64 = expectedSpkiB64,
-              previewId = previewId,
-              previewToken = previewToken,
-              initialPath = initialPath,
-              operationIsCurrent = operationIsCurrent,
-            ),
-          )
-        } catch (error: Throwable) {
-          promise.rejectNative(error)
-        }
-      }
-    }
-
-    AsyncFunction("devPreviewStop") { localSessionId: String ->
-      devPreviewProxy.stop(localSessionId)
-    }
-
-    AsyncFunction("devPreviewStopAll") {
-      devPreviewProxy.stopAll()
-      true
-    }
-
-    AsyncFunction("captureDevPreviewScreenshot") { promise: Promise ->
-      try {
-        val activity = appContext.currentActivity
-          ?: throw IllegalStateException("请先返回前台再截屏")
-        DevPreviewScreenshot.capture(activity, appContext.applicationContext.cacheDir, networkWorkers) { result, error ->
-          if (error != null) promise.rejectNative(error) else promise.resolve(result)
-        }
-      } catch (error: Throwable) {
-        promise.rejectNative(error)
-      }
-    }.runOnQueue(Queues.MAIN)
+    registerDevPreviewFunctions()
+    registerBotComputerStreamFunctions()
 
     OnCreate {
       // A lazily created module may miss the Activity's earlier resume event.
@@ -413,6 +379,7 @@ class DshMobileNativeModule : Module() {
       // Download service and its own pinned client survive JS/module recreation.
       tailnet.removeRetirementListener(tailnetRetirement)
       devPreviewProxy.dispose()
+      botComputerProxy.dispose()
       transport.dispose()
       platformHandlers.dispose()
       networkWorkers.shutdownNow()
@@ -594,164 +561,7 @@ class DshMobileNativeModule : Module() {
       }
     }
 
-    // ------------------------------------------------------------------------------------
-    // Platform transport + secure store (phase C, items 16-18; contracts/platform-transport.ts)
-    // Independent system-network HTTPS client.
-    // ------------------------------------------------------------------------------------
-
-    AsyncFunction("platformTransportConfigure") { origin: String, bootId: String, promise: Promise ->
-      platformHandlers.transportConfigure(origin, bootId, promise)
-    }
-
-    AsyncFunction("platformTransportGeneration") { promise: Promise ->
-      platformHandlers.transportGeneration(promise)
-    }
-
-    AsyncFunction("platformTransportBumpConnection") { promise: Promise ->
-      platformHandlers.transportBumpConnection(promise)
-    }
-
-    AsyncFunction("platformTransportBumpTask") { promise: Promise ->
-      platformHandlers.transportBumpTask(promise)
-    }
-
-    AsyncFunction("platformTransportBumpAll") { promise: Promise ->
-      platformHandlers.transportBumpAll(promise)
-    }
-
-    AsyncFunction("platformTransportSetGeneration") { generation: Map<String, Any?>, promise: Promise ->
-      platformHandlers.transportSetGeneration(generation, promise)
-    }
-
-    AsyncFunction("platformTransportCancelAll") { promise: Promise ->
-      platformHandlers.transportCancelAll(promise)
-    }
-
-    AsyncFunction("platformTransportCancel") { requestId: Int, promise: Promise ->
-      platformHandlers.transportCancel(requestId, promise)
-    }
-
-    AsyncFunction("platformTransportDispose") { promise: Promise ->
-      platformHandlers.transportDispose(promise)
-    }
-
-    AsyncFunction("platformRequest") { path: String, method: String, body: String?, credentialToken: String?, headers: Map<String, String>?, options: Map<String, Any?>, promise: Promise ->
-      platformHandlers.request(path, method, body, credentialToken, headers, options, promise)
-    }
-
-    AsyncFunction("publicWssOpen") { url: String, socketId: Int, generation: Map<String, Any?>, headers: Map<String, String>?, promise: Promise ->
-      platformHandlers.publicWssOpen(url, socketId, generation, headers, promise)
-    }
-
-    AsyncFunction("publicWssSend") { socketId: Int, text: String, promise: Promise ->
-      platformHandlers.publicWssSend(socketId, text, promise)
-    }
-
-    AsyncFunction("publicWssClose") { socketId: Int, code: Int, reason: String, promise: Promise ->
-      platformHandlers.publicWssClose(socketId, code, reason, promise)
-    }
-
-    AsyncFunction("publicWssCloseAll") { promise: Promise ->
-      platformHandlers.publicWssCloseAll(promise)
-    }
-
-    AsyncFunction("platformSecureGet") { key: String, promise: Promise ->
-      try {
-        promise.resolve(platformSecureStore.get(key))
-      } catch (error: Throwable) {
-        promise.rejectNative(error)
-      }
-    }
-
-    AsyncFunction("platformSecureSet") { key: String, value: String, promise: Promise ->
-      try {
-        platformSecureStore.set(key, value)
-        promise.resolve(null)
-      } catch (error: Throwable) {
-        promise.rejectNative(error)
-      }
-    }
-
-    AsyncFunction("platformSecureDelete") { key: String, promise: Promise ->
-      try {
-        platformSecureStore.delete(key)
-        promise.resolve(null)
-      } catch (error: Throwable) {
-        promise.rejectNative(error)
-      }
-    }
-
-    AsyncFunction("platformSecureKeys") { prefix: String, promise: Promise ->
-      try {
-        promise.resolve(platformSecureStore.keys(prefix))
-      } catch (error: Throwable) {
-        promise.rejectNative(error)
-      }
-    }
-
-    // ------------------------------------------------------------------------------------
-    // Platform notification scope lifecycle and inbox.
-    // ------------------------------------------------------------------------------------
-
-    Function<Boolean, String?>("platformNotificationsSetLogin") { loginKey ->
-      platformHandlers.notificationsSetLogin(loginKey)
-    }
-
-    AsyncFunction("platformNotificationsBindScopeForLogin") { scopeJson: Map<String, Any?>, fenceJson: Map<String, Any?>, loginKey: String, promise: Promise ->
-      platformHandlers.notificationsBindScopeForLogin(scopeJson, fenceJson, loginKey, promise)
-    }
-
-    AsyncFunction("platformNotificationsRebindScopeForLogin") { scopeJson: Map<String, Any?>, fenceJson: Map<String, Any?>, loginKey: String, promise: Promise ->
-      platformHandlers.notificationsRebindScopeForLogin(scopeJson, fenceJson, loginKey, promise)
-    }
-
-    AsyncFunction("platformNotificationsCancel") { scopeJson: Map<String, Any?>, fenceJson: Map<String, Any?>, id: String, promise: Promise ->
-      platformHandlers.notificationsCancel(scopeJson, fenceJson, id, promise)
-    }
-
-    AsyncFunction("platformNotificationsBindScope") { scopeJson: Map<String, Any?>, fenceJson: Map<String, Any?>, promise: Promise ->
-      platformHandlers.notificationsBindScope(scopeJson, fenceJson, promise)
-    }
-
-    AsyncFunction("platformNotificationsUnbindScope") { scopeJson: Map<String, Any?>, fenceJson: Map<String, Any?>, promise: Promise ->
-      platformHandlers.notificationsUnbindScope(scopeJson, fenceJson, promise)
-    }
-
-    AsyncFunction("platformNotificationsRetireSession") { scopeJson: Map<String, Any?>, fenceJson: Map<String, Any?>, sessionId: String, promise: Promise ->
-      platformHandlers.notificationsRetireSession(scopeJson, fenceJson, sessionId, promise)
-    }
-
-    AsyncFunction("platformNotificationsClearScope") { promise: Promise ->
-      platformHandlers.notificationsClearScope(promise)
-    }
-
-    AsyncFunction("platformNotificationsActiveScope") { promise: Promise ->
-      platformHandlers.notificationsActiveScope(promise)
-    }
-
-    AsyncFunction("platformNotificationsRetireScope") { scopeJson: Map<String, Any?>, categories: List<String>, promise: Promise ->
-      platformHandlers.notificationsRetireScope(scopeJson, categories, promise)
-    }
-
-    AsyncFunction("platformNotificationsHeadlessDecision") { origin: String, scopeJson: Map<String, Any?>?, fenceJson: Map<String, Any?>?, bootId: String, credentialsAvailable: Boolean, deviceLocked: Boolean, actionRequiresUserPresence: Boolean, promise: Promise ->
-      platformHandlers.notificationsHeadlessDecision(origin, scopeJson, fenceJson, bootId, credentialsAvailable, deviceLocked, actionRequiresUserPresence, promise)
-    }
-
-    AsyncFunction("platformNotificationsInbox") { scopeJson: Map<String, Any?>, promise: Promise ->
-      platformHandlers.notificationsInbox(scopeJson, promise)
-    }
-
-    AsyncFunction("platformNotificationsRecord") { scopeJson: Map<String, Any?>, fenceJson: Map<String, Any?>, recordJson: Map<String, Any?>, promise: Promise ->
-      platformHandlers.notificationsRecord(scopeJson, fenceJson, recordJson, promise)
-    }
-
-    AsyncFunction("platformNotificationsMarkRetired") { scopeJson: Map<String, Any?>, categories: List<String>, promise: Promise ->
-      platformHandlers.notificationsMarkRetired(scopeJson, categories, promise)
-    }
-
-    AsyncFunction("platformNotificationsClearRecords") { scopeJson: Map<String, Any?>, promise: Promise ->
-      platformHandlers.notificationsClearRecords(scopeJson, promise)
-    }
+    registerPlatformTransportAndNotificationFunctions()
 
     // ------------------------------------------------------------------------------------
     // Device identity (contracts/crypto.ts)
@@ -1177,6 +987,342 @@ class DshMobileNativeModule : Module() {
   // local function, and members are not rebuilt on every `definition()` call.
   // ------------------------------------------------------------------------------------
 
+  private fun ModuleDefinitionBuilder.registerDevPreviewFunctions() {
+    AsyncFunction("devPreviewStart") {
+      targetOrigin: String,
+      expectedSpkiB64: String,
+      previewId: String,
+      previewToken: String,
+      initialPath: String,
+      promise: Promise ->
+      val operationIsCurrent = tailnet.operationFence(targetOrigin)
+      networkWorkers.execute {
+        try {
+          promise.resolve(
+            devPreviewProxy.start(
+              targetOrigin = targetOrigin,
+              expectedSpkiB64 = expectedSpkiB64,
+              previewId = previewId,
+              previewToken = previewToken,
+              initialPath = initialPath,
+              operationIsCurrent = operationIsCurrent,
+            ),
+          )
+        } catch (error: Throwable) {
+          promise.rejectNative(error)
+        }
+      }
+    }
+
+    AsyncFunction("devPreviewStop") { localSessionId: String ->
+      devPreviewProxy.stop(localSessionId)
+    }
+
+    AsyncFunction("devPreviewStopAll") {
+      devPreviewProxy.stopAll()
+      true
+    }
+
+    AsyncFunction("captureDevPreviewScreenshot") { promise: Promise ->
+      try {
+        val activity = appContext.currentActivity
+          ?: throw IllegalStateException("请先返回前台再截屏")
+        DevPreviewScreenshot.capture(activity, appContext.applicationContext.cacheDir, networkWorkers) { result, error ->
+          if (error != null) promise.rejectNative(error) else promise.resolve(result)
+        }
+      } catch (error: Throwable) {
+        promise.rejectNative(error)
+      }
+    }.runOnQueue(Queues.MAIN)
+  }
+
+  private fun ModuleDefinitionBuilder.registerBotComputerStreamFunctions() {
+    AsyncFunction("botComputerStreamStart") {
+      tailnetUrl: String,
+      expectedSpkiB64: String,
+      sessionId: String,
+      ticket: String,
+      generation: Map<String, Any?>?,
+      viewerHtml: String?,
+      promise: Promise ->
+      handleBotComputerStreamStart(tailnetUrl, expectedSpkiB64, sessionId, ticket, generation, viewerHtml, promise)
+    }
+
+    AsyncFunction("botComputerSnapshotStart") {
+      tailnetUrl: String,
+      expectedSpkiB64: String,
+      sessionId: String,
+      ticket: String,
+      generation: Map<String, Any?>?,
+      promise: Promise ->
+      handleBotComputerSnapshotStart(tailnetUrl, expectedSpkiB64, sessionId, ticket, generation, promise)
+    }
+
+    AsyncFunction("botComputerSnapshotPoll") { localSessionId: String, afterSeq: Double ->
+      botComputerProxy.pollSnapshot(localSessionId, afterSeq.toLong())
+    }
+
+    AsyncFunction("botComputerStreamStop") { localSessionId: String ->
+      botComputerProxy.stop(localSessionId)
+    }
+
+    AsyncFunction("botComputerStreamStopAll") {
+      botComputerProxy.stopAll()
+      true
+    }
+  }
+
+  private fun buildBotComputerOperationFence(
+    tailnetUrl: String,
+    generation: Map<String, Any?>?,
+  ): () -> Boolean {
+    val capturedGate = platformHandlers.generationGateOrNull()
+    val capturedGeneration = if (capturedGate != null) {
+      if (generation != null) {
+        val bootId = generation["bootId"] as? String
+          ?: throw BotComputerStreamException(BotComputerStreamException.INVALID_ARGUMENT, "bootId required")
+        val connGen = (generation["connectionGeneration"] as? Number)?.toLong()
+          ?: throw BotComputerStreamException(BotComputerStreamException.INVALID_ARGUMENT, "connectionGeneration required")
+        val taskGen = (generation["taskGeneration"] as? Number)?.toLong()
+          ?: throw BotComputerStreamException(BotComputerStreamException.INVALID_ARGUMENT, "taskGeneration required")
+        val parsedGen = PlatformGeneration.create(bootId, connGen, taskGen)
+        if (!capturedGate.accepts(parsedGen)) {
+          throw BotComputerStreamException(BotComputerStreamException.STALE_GENERATION, "会话代次已更新，请重新连接")
+        }
+        parsedGen
+      } else {
+        capturedGate.current()
+      }
+    } else {
+      null
+    }
+    val tailnetFence = tailnet.operationFence(tailnetUrl)
+    return {
+      tailnetFence() && (
+        capturedGate == null ||
+          (platformHandlers.generationGateOrNull() === capturedGate &&
+            capturedGeneration != null &&
+            capturedGate.accepts(capturedGeneration))
+        )
+    }
+  }
+
+  private fun handleBotComputerStreamStart(
+    tailnetUrl: String,
+    expectedSpkiB64: String,
+    sessionId: String,
+    ticket: String,
+    generation: Map<String, Any?>?,
+    viewerHtml: String?,
+    promise: Promise,
+  ) {
+    try {
+      val operationIsCurrent = buildBotComputerOperationFence(tailnetUrl, generation)
+      networkWorkers.execute {
+        try {
+          promise.resolve(
+            botComputerProxy.start(
+              tailnetUrl = tailnetUrl,
+              expectedSpkiB64 = expectedSpkiB64,
+              sessionId = sessionId,
+              ticket = ticket,
+              viewerHtml = viewerHtml,
+              operationIsCurrent = operationIsCurrent,
+            ),
+          )
+        } catch (error: Throwable) {
+          promise.rejectNative(error)
+        }
+      }
+    } catch (error: Throwable) {
+      promise.rejectNative(error)
+    }
+  }
+
+  private fun handleBotComputerSnapshotStart(
+    tailnetUrl: String,
+    expectedSpkiB64: String,
+    sessionId: String,
+    ticket: String,
+    generation: Map<String, Any?>?,
+    promise: Promise,
+  ) {
+    try {
+      val operationIsCurrent = buildBotComputerOperationFence(tailnetUrl, generation)
+      networkWorkers.execute {
+        try {
+          promise.resolve(
+            botComputerProxy.startSnapshot(
+              tailnetUrl = tailnetUrl,
+              expectedSpkiB64 = expectedSpkiB64,
+              sessionId = sessionId,
+              ticket = ticket,
+              operationIsCurrent = operationIsCurrent,
+            ),
+          )
+        } catch (error: Throwable) {
+          promise.rejectNative(error)
+        }
+      }
+    } catch (error: Throwable) {
+      promise.rejectNative(error)
+    }
+  }
+
+  private fun ModuleDefinitionBuilder.registerPlatformTransportAndNotificationFunctions() {
+    // Platform transport + secure store (phase C, items 16-18; contracts/platform-transport.ts)
+    AsyncFunction("platformTransportConfigure") { origin: String, bootId: String, promise: Promise ->
+      platformHandlers.transportConfigure(origin, bootId, promise)
+    }
+
+    AsyncFunction("platformTransportGeneration") { promise: Promise ->
+      platformHandlers.transportGeneration(promise)
+    }
+
+    AsyncFunction("platformTransportBumpConnection") { promise: Promise ->
+      platformHandlers.transportBumpConnection(promise)
+    }
+
+    AsyncFunction("platformTransportBumpTask") { promise: Promise ->
+      platformHandlers.transportBumpTask(promise)
+    }
+
+    AsyncFunction("platformTransportBumpAll") { promise: Promise ->
+      platformHandlers.transportBumpAll(promise)
+    }
+
+    AsyncFunction("platformTransportSetGeneration") { generation: Map<String, Any?>, promise: Promise ->
+      platformHandlers.transportSetGeneration(generation, promise)
+    }
+
+    AsyncFunction("platformTransportCancelAll") { promise: Promise ->
+      platformHandlers.transportCancelAll(promise)
+    }
+
+    AsyncFunction("platformTransportCancel") { requestId: Int, promise: Promise ->
+      platformHandlers.transportCancel(requestId, promise)
+    }
+
+    AsyncFunction("platformTransportDispose") { promise: Promise ->
+      platformHandlers.transportDispose(promise)
+    }
+
+    AsyncFunction("platformRequest") { path: String, method: String, body: String?, credentialToken: String?, headers: Map<String, String>?, options: Map<String, Any?>, promise: Promise ->
+      platformHandlers.request(path, method, body, credentialToken, headers, options, promise)
+    }
+
+    AsyncFunction("publicWssOpen") { url: String, socketId: Int, generation: Map<String, Any?>, headers: Map<String, String>?, promise: Promise ->
+      platformHandlers.publicWssOpen(url, socketId, generation, headers, promise)
+    }
+
+    AsyncFunction("publicWssSend") { socketId: Int, text: String, promise: Promise ->
+      platformHandlers.publicWssSend(socketId, text, promise)
+    }
+
+    AsyncFunction("publicWssClose") { socketId: Int, code: Int, reason: String, promise: Promise ->
+      platformHandlers.publicWssClose(socketId, code, reason, promise)
+    }
+
+    AsyncFunction("publicWssCloseAll") { promise: Promise ->
+      platformHandlers.publicWssCloseAll(promise)
+    }
+
+    AsyncFunction("platformSecureGet") { key: String, promise: Promise ->
+      try {
+        promise.resolve(platformSecureStore.get(key))
+      } catch (error: Throwable) {
+        promise.rejectNative(error)
+      }
+    }
+
+    AsyncFunction("platformSecureSet") { key: String, value: String, promise: Promise ->
+      try {
+        platformSecureStore.set(key, value)
+        promise.resolve(null)
+      } catch (error: Throwable) {
+        promise.rejectNative(error)
+      }
+    }
+
+    AsyncFunction("platformSecureDelete") { key: String, promise: Promise ->
+      try {
+        platformSecureStore.delete(key)
+        promise.resolve(null)
+      } catch (error: Throwable) {
+        promise.rejectNative(error)
+      }
+    }
+
+    AsyncFunction("platformSecureKeys") { prefix: String, promise: Promise ->
+      try {
+        promise.resolve(platformSecureStore.keys(prefix))
+      } catch (error: Throwable) {
+        promise.rejectNative(error)
+      }
+    }
+
+    // Platform notification scope lifecycle and inbox.
+    Function<Boolean, String?>("platformNotificationsSetLogin") { loginKey ->
+      platformHandlers.notificationsSetLogin(loginKey)
+    }
+
+    AsyncFunction("platformNotificationsBindScopeForLogin") { scopeJson: Map<String, Any?>, fenceJson: Map<String, Any?>, loginKey: String, promise: Promise ->
+      platformHandlers.notificationsBindScopeForLogin(scopeJson, fenceJson, loginKey, promise)
+    }
+
+    AsyncFunction("platformNotificationsRebindScopeForLogin") { scopeJson: Map<String, Any?>, fenceJson: Map<String, Any?>, loginKey: String, promise: Promise ->
+      platformHandlers.notificationsRebindScopeForLogin(scopeJson, fenceJson, loginKey, promise)
+    }
+
+    AsyncFunction("platformNotificationsCancel") { scopeJson: Map<String, Any?>, fenceJson: Map<String, Any?>, id: String, promise: Promise ->
+      platformHandlers.notificationsCancel(scopeJson, fenceJson, id, promise)
+    }
+
+    AsyncFunction("platformNotificationsBindScope") { scopeJson: Map<String, Any?>, fenceJson: Map<String, Any?>, promise: Promise ->
+      platformHandlers.notificationsBindScope(scopeJson, fenceJson, promise)
+    }
+
+    AsyncFunction("platformNotificationsUnbindScope") { scopeJson: Map<String, Any?>, fenceJson: Map<String, Any?>, promise: Promise ->
+      platformHandlers.notificationsUnbindScope(scopeJson, fenceJson, promise)
+    }
+
+    AsyncFunction("platformNotificationsRetireSession") { scopeJson: Map<String, Any?>, fenceJson: Map<String, Any?>, sessionId: String, promise: Promise ->
+      platformHandlers.notificationsRetireSession(scopeJson, fenceJson, sessionId, promise)
+    }
+
+    AsyncFunction("platformNotificationsClearScope") { promise: Promise ->
+      platformHandlers.notificationsClearScope(promise)
+    }
+
+    AsyncFunction("platformNotificationsActiveScope") { promise: Promise ->
+      platformHandlers.notificationsActiveScope(promise)
+    }
+
+    AsyncFunction("platformNotificationsRetireScope") { scopeJson: Map<String, Any?>, categories: List<String>, promise: Promise ->
+      platformHandlers.notificationsRetireScope(scopeJson, categories, promise)
+    }
+
+    AsyncFunction("platformNotificationsHeadlessDecision") { origin: String, scopeJson: Map<String, Any?>?, fenceJson: Map<String, Any?>?, bootId: String, credentialsAvailable: Boolean, deviceLocked: Boolean, actionRequiresUserPresence: Boolean, promise: Promise ->
+      platformHandlers.notificationsHeadlessDecision(origin, scopeJson, fenceJson, bootId, credentialsAvailable, deviceLocked, actionRequiresUserPresence, promise)
+    }
+
+    AsyncFunction("platformNotificationsInbox") { scopeJson: Map<String, Any?>, promise: Promise ->
+      platformHandlers.notificationsInbox(scopeJson, promise)
+    }
+
+    AsyncFunction("platformNotificationsRecord") { scopeJson: Map<String, Any?>, fenceJson: Map<String, Any?>, recordJson: Map<String, Any?>, promise: Promise ->
+      platformHandlers.notificationsRecord(scopeJson, fenceJson, recordJson, promise)
+    }
+
+    AsyncFunction("platformNotificationsMarkRetired") { scopeJson: Map<String, Any?>, categories: List<String>, promise: Promise ->
+      platformHandlers.notificationsMarkRetired(scopeJson, categories, promise)
+    }
+
+    AsyncFunction("platformNotificationsClearRecords") { scopeJson: Map<String, Any?>, promise: Promise ->
+      platformHandlers.notificationsClearRecords(scopeJson, promise)
+    }
+  }
+
   /** Canonical app-owned root every fs.* call must stay inside. */
   private fun deviceFsRoot(): String {
     val context = appContext.reactContext ?: appContext.applicationContext
@@ -1240,6 +1386,11 @@ internal fun Promise.rejectNative(error: Throwable) {
       error.cause
     )
     is PublicWssException -> reject(
+      error.code,
+      error.message,
+      error.cause
+    )
+    is BotComputerStreamException -> reject(
       error.code,
       error.message,
       error.cause

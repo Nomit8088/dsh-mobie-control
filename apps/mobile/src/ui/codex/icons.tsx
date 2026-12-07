@@ -1336,3 +1336,49 @@ export function PencilIcon({ size = 16, color, style }: IconProps) {
     </View>
   );
 }
+
+/** Padlock outline, used for expired/locked inline Mac screen preview cards. */
+export function LockIcon({ size = 16, color, style }: IconProps) {
+  const ink = useIconColor(color, "tertiary");
+  const stroke = Math.max(1.4, size * 0.1);
+  const shackleWidth = size * 0.44;
+  const shackleHeight = size * 0.34;
+  const bodyWidth = size * 0.72;
+  const bodyHeight = size * 0.48;
+  return (
+    <View style={[{ width: size, height: size, alignItems: "center", justifyContent: "center" }, style]}>
+      <View
+        style={{
+          width: shackleWidth,
+          height: shackleHeight,
+          borderWidth: stroke,
+          borderBottomWidth: 0,
+          borderTopLeftRadius: shackleWidth / 2,
+          borderTopRightRadius: shackleWidth / 2,
+          borderColor: ink,
+          marginBottom: -stroke * 0.5,
+        }}
+      />
+      <View
+        style={{
+          width: bodyWidth,
+          height: bodyHeight,
+          borderWidth: stroke,
+          borderColor: ink,
+          borderRadius: Math.max(2, size * 0.14),
+          alignItems: "center",
+          justifyContent: "center",
+        }}
+      >
+        <View
+          style={{
+            width: Math.max(2, stroke * 1.1),
+            height: Math.max(3, bodyHeight * 0.32),
+            borderRadius: stroke,
+            backgroundColor: ink,
+          }}
+        />
+      </View>
+    </View>
+  );
+}
