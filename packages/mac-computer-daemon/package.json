@@ -1,0 +1,43 @@
+{
+  "name": "@dsh-mobile/mac-computer-daemon",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "macOS host daemon and CetusComputerHelper.app for Admin-exclusive Bot Computer Use and Tailnet remote viewing/takeover",
+  "main": "./lib/index.js",
+  "types": "./lib/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./lib/index.d.ts",
+      "default": "./lib/index.js"
+    },
+    "./src/*": "./src/*",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib/**",
+    "swift/**"
+  ],
+  "os": [
+    "darwin"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "build:helper": "bash swift/build-helper.sh",
+    "typecheck": "tsc -p tsconfig.build.json --noEmit",
+    "test": "node --test test/*.test.mjs",
+    "start": "node lib/index.js"
+  },
+  "dependencies": {
+    "selfsigned": "^5.5.0",
+    "ws": "^8.22.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "@types/ws": "^8.18.0",
+    "typescript": "^5.9.0"
+  }
+}

@@ -1,0 +1,653 @@
+/**
+ * Outbound reverse WebSocket client from Mac mini host daemon to
+ * `bot-runtime` loopback endpoint (`ws://127.0.0.1:8789/internal/computer/v1`).
+ *
+ * Authenticates with a 256-bit shared secret, maintains exponential-backoff reconnect
+ * and ping/pong heartbeat, serves bot-runtime tool RPCs, issues/revokes stream tickets,
+ * and pushes real-time state transitions.
+ */
+import { randomBytes } from "node:crypto";
+import { hostname } from "node:os";
+import { WebSocket } from "ws";
+import { validateLoopbackWsUrl, validateSharedSecret } from "./config.js";
+import { toContextControlMode } from "./control-state.js";
+import { collectMacHostProfile } from "./host-profile.js";
+import { ComputerError, } from "./types.js";
+export class ReverseBridgeClient {
+    url;
+    authToken;
+    daemonId;
+    hostName;
+    execEnabled;
+    displayWidth;
+    displayHeight;
+    controlState;
+    helper;
+    sensitiveAppPolicy;
+    execRunner;
+    streamServer;
+    tls;
+    audit;
+    heartbeatIntervalMs;
+    heartbeatTimeoutMs;
+    initialReconnectMs;
+    maxReconnectMs;
+    postActionCaptureDelayMs;
+    ws = null;
+    running = false;
+    connected = false;
+    reconnectAttempt = 0;
+    reconnectTimer = null;
+    heartbeatTimer = null;
+    pongTimer = null;
+    unsubState = null;
+    lastHelperStatus = null;
+    constructor(options) {
+        this.url = validateLoopbackWsUrl(options.url);
+        this.authToken = validateSharedSecret(options.authToken);
+        this.daemonId = options.daemonId ?? "mcd_" + randomBytes(8).toString("hex");
+        this.hostName = options.hostName ?? hostname();
+        this.execEnabled = options.execEnabled;
+        this.displayWidth = options.displayWidth;
+        this.displayHeight = options.displayHeight;
+        this.controlState = options.controlState;
+        this.helper = options.helper;
+        this.sensitiveAppPolicy = options.sensitiveAppPolicy;
+        this.execRunner = options.execRunner;
+        this.streamServer = options.streamServer;
+        this.tls = options.tls;
+        this.audit = options.audit;
+        this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? 15_000;
+        this.heartbeatTimeoutMs = options.heartbeatTimeoutMs ?? 10_000;
+        this.initialReconnectMs = options.initialReconnectMs ?? 500;
+        this.maxReconnectMs = options.maxReconnectMs ?? 15_000;
+        this.postActionCaptureDelayMs = options.postActionCaptureDelayMs ?? 350;
+    }
+    get isConnected() {
+        return this.connected;
+    }
+    start() {
+        if (this.running)
+            return;
+        this.running = true;
+        this.unsubState = this.controlState.onStateChange((mode, _prev, reason) => {
+            void this.pushStateNotification(mode, reason);
+        });
+        this.connectNow();
+    }
+    async stop() {
+        this.running = false;
+        this.unsubState?.();
+        this.unsubState = null;
+        this.clearTimers();
+        if (this.ws) {
+            const sock = this.ws;
+            this.ws = null;
+            this.connected = false;
+            try {
+                sock.removeAllListeners();
+                sock.close(1000, "daemon-shutdown");
+            }
+            catch {
+                // Ignore.
+            }
+        }
+    }
+    clearTimers() {
+        if (this.reconnectTimer) {
+            clearTimeout(this.reconnectTimer);
+            this.reconnectTimer = null;
+        }
+        if (this.heartbeatTimer) {
+            clearInterval(this.heartbeatTimer);
+            this.heartbeatTimer = null;
+        }
+        if (this.pongTimer) {
+            clearTimeout(this.pongTimer);
+            this.pongTimer = null;
+        }
+    }
+    connectNow() {
+        if (!this.running)
+            return;
+        this.clearTimers();
+        const ws = new WebSocket(this.url, {
+            headers: {
+                Authorization: `Bearer ${this.authToken}`,
+                "X-Cetus-Computer-Protocol": "1",
+                "X-Cetus-Daemon-Id": this.daemonId,
+            },
+            handshakeTimeout: 5_000,
+        });
+        this.ws = ws;
+        ws.on("open", () => {
+            if (this.ws !== ws) {
+                ws.close();
+                return;
+            }
+            this.connected = true;
+            this.reconnectAttempt = 0;
+            this.controlState.onBridgeConnected();
+            this.startHeartbeat(ws);
+            void this.sendHello(ws);
+            this.audit?.log({
+                event: "bridge.connected",
+                outcome: "ok",
+                summary: `Connected reverse bridge to ${this.url}`,
+            });
+        });
+        ws.on("pong", () => {
+            if (this.pongTimer) {
+                clearTimeout(this.pongTimer);
+                this.pongTimer = null;
+            }
+        });
+        ws.on("message", (data, isBinary) => {
+            if (isBinary)
+                return;
+            void this.handleIncomingMessage(ws, rawToString(data));
+        });
+        ws.on("close", (code, reasonBuf) => {
+            if (this.ws !== ws)
+                return;
+            const wasConnected = this.connected;
+            this.ws = null;
+            this.connected = false;
+            this.clearTimers();
+            this.controlState.onBridgeDisconnected();
+            if (wasConnected) {
+                this.audit?.log({
+                    event: "bridge.disconnected",
+                    outcome: "info",
+                    summary: `Reverse bridge closed (code=${code}, reason=${reasonBuf.toString("utf8") || "none"})`,
+                });
+            }
+            if (this.running) {
+                this.scheduleReconnect();
+            }
+        });
+        ws.on("error", () => {
+            // Followed immediately by 'close'; avoid unhandled error event.
+        });
+    }
+    startHeartbeat(ws) {
+        this.heartbeatTimer = setInterval(() => {
+            if (ws.readyState !== WebSocket.OPEN)
+                return;
+            try {
+                ws.ping();
+            }
+            catch {
+                return;
+            }
+            if (this.pongTimer)
+                clearTimeout(this.pongTimer);
+            this.pongTimer = setTimeout(() => {
+                if (this.ws === ws) {
+                    ws.terminate();
+                }
+            }, this.heartbeatTimeoutMs);
+            this.pongTimer.unref?.();
+        }, this.heartbeatIntervalMs);
+        this.heartbeatTimer.unref?.();
+    }
+    scheduleReconnect() {
+        if (!this.running || this.reconnectTimer)
+            return;
+        const base = Math.min(this.maxReconnectMs, this.initialReconnectMs * Math.pow(2, this.reconnectAttempt));
+        const jitter = Math.floor(Math.random() * Math.min(250, base * 0.25));
+        const delayMs = base + jitter;
+        this.reconnectAttempt += 1;
+        this.reconnectTimer = setTimeout(() => {
+            this.reconnectTimer = null;
+            this.connectNow();
+        }, delayMs);
+        this.reconnectTimer.unref?.();
+    }
+    async buildContextSnapshot() {
+        let st = null;
+        if (this.helper.isConnected) {
+            try {
+                st = await this.helper.getStatus();
+                this.lastHelperStatus = st;
+            }
+            catch {
+                st = this.lastHelperStatus;
+            }
+        }
+        const tccReady = Boolean(st && st.tcc.screenCapture && st.tcc.accessibility && st.tcc.postEvent);
+        return {
+            enabled: true,
+            daemonOnline: true,
+            displayReady: Boolean(st?.display.virtualReady),
+            screenLocked: Boolean(st?.screenLocked),
+            tccReady,
+            execEnabled: this.execEnabled,
+            controlMode: toContextControlMode(this.controlState.mode),
+            display: {
+                width: st?.display.width ?? this.displayWidth,
+                height: st?.display.height ?? this.displayHeight,
+            },
+        };
+    }
+    async sendHello(ws) {
+        const state = await this.buildContextSnapshot();
+        this.sendJson(ws, {
+            t: "hello",
+            protocolVersion: 1,
+            daemonId: this.daemonId,
+            hostName: this.hostName,
+            stream: {
+                host: this.streamServer.host,
+                port: this.streamServer.port,
+                path: "/computer/v1/stream",
+                tailnetUrl: this.streamServer.tailnetUrl,
+                spkiFingerprint: this.tls.spkiFingerprint,
+                tlsSpkiSha256B64: this.tls.tlsSpkiSha256B64,
+            },
+            display: state.display,
+            state,
+            controlMode: this.controlState.mode,
+        });
+    }
+    async pushStateNotification(mode, reason) {
+        if (!this.ws || this.ws.readyState !== WebSocket.OPEN)
+            return;
+        const state = await this.buildContextSnapshot();
+        this.sendJson(this.ws, {
+            t: "state",
+            controlMode: mode,
+            reason,
+            state,
+        });
+    }
+    sendJson(ws, payload) {
+        if (ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify(payload));
+        }
+    }
+    async handleIncomingMessage(ws, raw) {
+        let msg;
+        try {
+            const parsed = JSON.parse(raw);
+            if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed))
+                return;
+            msg = parsed;
+        }
+        catch {
+            return;
+        }
+        if (msg.t === "ping") {
+            this.sendJson(ws, { t: "pong", ts: msg.ts ?? Date.now() });
+            return;
+        }
+        // Immediate async revocation push from bot-runtime.
+        if (msg.t === "revoke") {
+            this.handleRevokePayload(msg);
+            return;
+        }
+        if (msg.t === "auth_epoch") {
+            if (msg.authEpoch !== undefined) {
+                this.controlState.revokeStaleAuthEpoch(msg.authEpoch, {
+                    accountId: typeof msg.accountId === "string" ? msg.accountId : undefined,
+                    reason: typeof msg.reason === "string" ? msg.reason : "auth-epoch-updated",
+                });
+            }
+            return;
+        }
+        if (msg.t !== "rpc" || typeof msg.method !== "string") {
+            return;
+        }
+        const id = msg.id;
+        const params = (typeof msg.params === "object" && msg.params !== null ? msg.params : {});
+        try {
+            const result = await this.dispatchRpc(msg.method, params);
+            this.sendJson(ws, { t: "rpc_result", id, ok: true, result });
+        }
+        catch (err) {
+            const wireErr = err instanceof ComputerError
+                ? err.toWire()
+                : { code: "computer/unavailable", message: err instanceof Error ? err.message : String(err) };
+            this.sendJson(ws, { t: "rpc_result", id, ok: false, error: wireErr });
+        }
+    }
+    handleRevokePayload(payload) {
+        if (payload.currentAuthEpoch !== undefined) {
+            const revokedSessionIds = this.controlState.revokeStaleAuthEpoch(payload.currentAuthEpoch, {
+                accountId: typeof payload.accountId === "string" ? payload.accountId : undefined,
+                reason: typeof payload.reason === "string" ? payload.reason : "auth-epoch-changed",
+            });
+            return { revokedSessionIds };
+        }
+        const filter = {
+            sessionId: typeof payload.sessionId === "string" ? payload.sessionId : undefined,
+            accountId: typeof payload.accountId === "string" ? payload.accountId : undefined,
+            deviceId: typeof payload.deviceId === "string" ? payload.deviceId : undefined,
+            registrationId: typeof payload.registrationId === "string" ? payload.registrationId : undefined,
+            authEpoch: payload.authEpoch,
+            all: payload.all === true,
+            reason: typeof payload.reason === "string" ? payload.reason : "bridge-revoke",
+        };
+        const revokedSessionIds = this.controlState.revokeStreams(filter);
+        if (filter.all) {
+            this.execRunner.abortAll("bridge-revoke-all");
+            void this.safeReleaseModifiers();
+        }
+        return { revokedSessionIds };
+    }
+    /** Directly dispatch an RPC method (also exposed for unit/smoke testing). */
+    async dispatchRpc(method, params) {
+        switch (method) {
+            case "computer/status": {
+                const context = await this.buildContextSnapshot();
+                return {
+                    context,
+                    controlMode: this.controlState.mode,
+                    activeStreams: this.streamServer.activeClientCount,
+                    helperConnected: this.helper.isConnected,
+                    stream: {
+                        tailnetUrl: this.streamServer.tailnetUrl,
+                        spkiFingerprint: this.tls.spkiFingerprint,
+                        tlsSpkiSha256B64: this.tls.tlsSpkiSha256B64,
+                    },
+                };
+            }
+            case "computer/profile": {
+                let helperStatus = null;
+                if (this.helper.isConnected) {
+                    try {
+                        helperStatus = await this.helper.getStatus();
+                        this.lastHelperStatus = helperStatus;
+                    }
+                    catch {
+                        helperStatus = null;
+                    }
+                }
+                return collectMacHostProfile({
+                    helperStatus,
+                    sensitiveAppPolicy: this.sensitiveAppPolicy,
+                    fallbackDisplay: { width: this.displayWidth, height: this.displayHeight },
+                });
+            }
+            case "computer/observe": {
+                return this.performBotObserve(typeof params.quality === "number" ? params.quality : 0.65);
+            }
+            case "computer/mouse": {
+                return this.performBotMouse(params);
+            }
+            case "computer/keyboard": {
+                return this.performBotKeyboard(params);
+            }
+            case "computer/app": {
+                return this.performBotApp(params);
+            }
+            case "computer/exec": {
+                if (!this.execEnabled) {
+                    throw new ComputerError("computer/exec-denied", "Host command execution is disabled in daemon config");
+                }
+                const req = {
+                    bin: typeof params.bin === "string" ? params.bin : undefined,
+                    args: Array.isArray(params.args) ? params.args.map(String) : undefined,
+                    command: typeof params.command === "string" ? params.command : undefined,
+                    cwd: typeof params.cwd === "string" ? params.cwd : undefined,
+                    timeoutMs: typeof params.timeoutMs === "number" ? params.timeoutMs : undefined,
+                };
+                const actor = typeof params.actor === "string" ? params.actor : "admin";
+                return this.execRunner.run(req, actor);
+            }
+            case "computer/stream/open": {
+                const binding = {
+                    accountId: String(params.accountId ?? ""),
+                    deviceId: String(params.deviceId ?? ""),
+                    registrationId: String(params.registrationId ?? ""),
+                    authEpoch: (params.authEpoch ?? 0),
+                    sessionId: typeof params.sessionId === "string" ? params.sessionId : undefined,
+                };
+                const issued = this.controlState.issueStreamTicket(binding);
+                const result = {
+                    sessionId: issued.sessionId,
+                    ticket: issued.ticket,
+                    expiresAt: issued.expiresAt,
+                    tailnetUrl: this.streamServer.tailnetUrl,
+                    spkiFingerprint: this.tls.spkiFingerprint,
+                    tlsSpkiSha256B64: this.tls.tlsSpkiSha256B64,
+                    display: { width: this.displayWidth, height: this.displayHeight },
+                    controlMode: this.controlState.mode,
+                };
+                this.audit?.log({
+                    event: "stream.ticket_issued",
+                    outcome: "ok",
+                    actor: binding.accountId,
+                    details: { sessionId: issued.sessionId, deviceId: binding.deviceId, expiresAt: issued.expiresAt },
+                });
+                return result;
+            }
+            case "computer/stream/close": {
+                const sessionId = typeof params.sessionId === "string" ? params.sessionId : "";
+                if (!sessionId) {
+                    throw new ComputerError("computer/invalid-argument", "sessionId is required");
+                }
+                const revoked = this.controlState.revokeStreams({ sessionId, reason: "stream-close" });
+                return { ok: true, revokedSessionIds: revoked };
+            }
+            case "computer/control": {
+                const action = params.action;
+                const actor = typeof params.actor === "string" ? params.actor : "admin";
+                if (action === "takeover") {
+                    const mode = this.controlState.requestTakeover(actor);
+                    this.audit?.log({ event: "control.takeover", outcome: "ok", actor });
+                    return { ok: true, controlMode: mode };
+                }
+                if (action === "release") {
+                    const mode = this.controlState.releaseTakeover(actor);
+                    this.audit?.log({ event: "control.release", outcome: "ok", actor });
+                    let postReleaseFrame = null;
+                    if (params.captureAfter !== false && this.helper.isConnected) {
+                        try {
+                            postReleaseFrame = await this.performBotObserve(0.65);
+                        }
+                        catch {
+                            postReleaseFrame = null;
+                        }
+                    }
+                    return { ok: true, controlMode: mode, observe: postReleaseFrame };
+                }
+                if (action === "estop") {
+                    const mode = this.controlState.triggerEstop("rpc-estop");
+                    const abortedExecs = this.execRunner.abortAll("estop");
+                    const modRes = await this.safeReleaseModifiers();
+                    this.audit?.log({
+                        event: "control.estop",
+                        outcome: "ok",
+                        actor,
+                        details: { abortedExecs, releasedModifiers: modRes.releasedModifiers },
+                    });
+                    return {
+                        ok: true,
+                        controlMode: mode,
+                        abortedExecs,
+                        releasedModifiers: modRes.releasedModifiers,
+                    };
+                }
+                if (action === "clear_estop") {
+                    const mode = this.controlState.clearEstop("rpc-clear-estop");
+                    return { ok: true, controlMode: mode };
+                }
+                throw new ComputerError("computer/invalid-argument", `Unsupported control action: ${String(action)}`);
+            }
+            case "computer/revoke": {
+                return { ok: true, ...this.handleRevokePayload(params) };
+            }
+            default:
+                throw new ComputerError("computer/invalid-argument", `Unknown RPC method: ${method}`);
+        }
+    }
+    async safeReleaseModifiers() {
+        if (!this.helper.isConnected)
+            return { ok: false, releasedModifiers: 0 };
+        try {
+            return await this.helper.releaseModifiers();
+        }
+        catch {
+            return { ok: false, releasedModifiers: 0 };
+        }
+    }
+    async performBotObserve(quality) {
+        const status = await this.helper.getStatus();
+        this.lastHelperStatus = status;
+        if (status.screenLocked) {
+            throw new ComputerError("computer/screen-locked", "Mac screen is locked; cannot observe GUI");
+        }
+        if (!status.tcc.screenCapture) {
+            throw new ComputerError("computer/permission-missing", "Screen Recording TCC permission is missing");
+        }
+        this.sensitiveAppPolicy.assertStatusAllowed(status);
+        const frame = await this.helper.captureFrame(quality);
+        return {
+            ok: true,
+            ...frame,
+            frontmostApp: status.frontmostApp?.name || status.frontmostApp?.bundleId || null,
+            botDisplayWindows: status.botDisplayWindows.map((w) => ({
+                app: w.app,
+                title: w.title.slice(0, 120),
+                x: w.x,
+                y: w.y,
+                width: w.width,
+                height: w.height,
+            })),
+        };
+    }
+    async performBotMouse(params) {
+        const lease = await this.controlState.beginBotAction(async () => {
+            const st = await this.helper.getStatus();
+            this.lastHelperStatus = st;
+            return {
+                screenLocked: st.screenLocked,
+                tccReady: st.tcc.accessibility && st.tcc.postEvent,
+                hidIdleSeconds: st.hidIdleSeconds,
+                humanIdleSeconds: st.humanIdleSeconds,
+                humanActive: st.humanActive,
+            };
+        });
+        try {
+            const st = await this.helper.getStatus();
+            this.lastHelperStatus = st;
+            this.sensitiveAppPolicy.assertStatusAllowed(st);
+            const res = await this.helper.mouse({
+                ...params,
+                restoreCursor: params.restoreCursor ?? true,
+            });
+            if (params.captureAfter) {
+                await delay(this.postActionCaptureDelayMs);
+                try {
+                    const observe = await this.performBotObserve(0.62);
+                    return { ...res, observe };
+                }
+                catch {
+                    return res;
+                }
+            }
+            return res;
+        }
+        finally {
+            lease.release();
+        }
+    }
+    async performBotKeyboard(params) {
+        const lease = await this.controlState.beginBotAction(async () => {
+            const st = await this.helper.getStatus();
+            this.lastHelperStatus = st;
+            return {
+                screenLocked: st.screenLocked,
+                tccReady: st.tcc.accessibility && st.tcc.postEvent,
+                hidIdleSeconds: st.hidIdleSeconds,
+                humanIdleSeconds: st.humanIdleSeconds,
+                humanActive: st.humanActive,
+            };
+        });
+        try {
+            const st = await this.helper.getStatus();
+            this.lastHelperStatus = st;
+            this.sensitiveAppPolicy.assertStatusAllowed(st);
+            const res = await this.helper.keyboard(params);
+            if (params.captureAfter) {
+                await delay(this.postActionCaptureDelayMs);
+                try {
+                    const observe = await this.performBotObserve(0.62);
+                    return { ...res, observe };
+                }
+                catch {
+                    return res;
+                }
+            }
+            return res;
+        }
+        finally {
+            lease.release();
+        }
+    }
+    async performBotApp(params) {
+        if (params.action === "wait") {
+            const ms = Math.max(50, Math.min(10_000, Math.round(params.waitMs ?? 1_000)));
+            await delay(ms);
+            if (params.captureAfter) {
+                const observe = await this.performBotObserve(0.62);
+                return { ok: true, waitedMs: ms, observe };
+            }
+            return { ok: true, waitedMs: ms };
+        }
+        // Check target app against sensitive app blacklist BEFORE opening or focusing.
+        this.sensitiveAppPolicy.assertAllowedTarget({
+            bundleId: params.bundleId,
+            appName: params.appName,
+        });
+        const lease = await this.controlState.beginBotAction(async () => {
+            const st = await this.helper.getStatus();
+            this.lastHelperStatus = st;
+            return {
+                screenLocked: st.screenLocked,
+                tccReady: st.tcc.accessibility,
+                hidIdleSeconds: st.hidIdleSeconds,
+                humanIdleSeconds: st.humanIdleSeconds,
+                humanActive: st.humanActive,
+            };
+        });
+        try {
+            const res = await this.helper.openApp({
+                appName: params.appName,
+                bundleId: params.bundleId,
+                url: params.url,
+                moveToBotDisplay: params.moveToBotDisplay ?? true,
+            });
+            if (params.captureAfter) {
+                await delay(this.postActionCaptureDelayMs);
+                try {
+                    const observe = await this.performBotObserve(0.62);
+                    return { ...res, observe };
+                }
+                catch {
+                    return res;
+                }
+            }
+            return res;
+        }
+        finally {
+            lease.release();
+        }
+    }
+}
+function delay(ms) {
+    return new Promise((resolvePromise) => {
+        const t = setTimeout(resolvePromise, ms);
+        t.unref?.();
+    });
+}
+function rawToString(data) {
+    if (typeof data === "string")
+        return data;
+    if (Buffer.isBuffer(data))
+        return data.toString("utf8");
+    if (Array.isArray(data))
+        return Buffer.concat(data).toString("utf8");
+    return Buffer.from(data).toString("utf8");
+}

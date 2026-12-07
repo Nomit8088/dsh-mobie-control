@@ -27,6 +27,7 @@
 ## 设计规划
 
 - [独立 Bot 架构与权限设计](bot/architecture.md)记录独立 Bot 运行时（`packages/bot-runtime`）、三轨正交权限模型、P0 架构决策（ADR-1 至 ADR-8）、M0–M4 落地记录、M4.5 个人 Bot 自建和应用连接器设计。
+- [Mac mini Admin 专属 Bot 电脑控制设计](bot/mac-computer.md)记录 M0 实测结论，以及面向 Admin 独占的 Mac mini 本机配置感知、审批制本机命令、虚拟副屏 Computer Use 与 Tailnet P2P 实时观看/接管架构（ADR-C1 至 ADR-C7 与 M1–M4 实施计划）。
 
 ## 仓库维护
 
