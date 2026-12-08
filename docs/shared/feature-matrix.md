@@ -27,8 +27,21 @@
 | 自定义远程 MCP（OAuth 2.1 / Bearer / Headers） | 开放用户自定义远程 HTTPS MCP 服务，支持 `none`/`bearer`/`headers` 与 OAuth 2.1（PKCE S256、RFC 9728/8414 自动发现、RFC 7591 DCR、SEP-991 CIMD、自动刷新），自动发现并挂载全部读写工具（无写审批），严格执行公网 HTTPS 与反 SSRF 校验。自动化测试覆盖完整 OAuth 发现/注册/回调/刷新与工具执行闭环；真实公网第三方 MCP 服务与真机待验。[MCP 测试](../../packages/bot-runtime/test/mcp-connections.test.mjs) · [App 使用](../app/usage.md#自定义远程-mcp) · [节点配置](../../deploy/bot-runtime/README.md#节点侧应用连接器与自定义远程-mcp) |
 | Admin 专属 Mac mini 电脑控制（`bot/v1/computer`） | Gateway 仅允许 `role === "admin"` 开启 `permissions.computer`；`bot-runtime` 本地硬锁唯一 `ownerAccountId` 并通过仅宿主机回环映射的 `127.0.0.1:8789` 反向桥接内盘常驻的 `mac-computer-daemon` + 稳定签名 `CetusComputerHelper.app`（双虚拟屏 `1920×1080` + `1280×800 @ (1920, 0)`）；App `0.7.6`（`versionCode 32`）经原生 `BotComputerLocalProxy`（`127.0.0.1` 回环明文 + Tailnet P2P SPKI + 30s 一次性票据）支持横屏实时观看、触控板/直点人工接管、快捷键与红色急停。2026-12-07 已完成 M1–M4 部署（内盘守护进程、本机 `cetus-bot-runtime`、生产 Gateway 升级及 `0.7.6` 发布）与真机验收，核实 `mastra.sqlite` 零 base64 落库。[Mac 电脑控制设计](../bot/mac-computer.md) · [App 使用](../app/usage.md#mac-mini-电脑控制与实时屏幕仅-admin) |
 | Bot 通用 Personal Agent 底座（Phase 1：`memory`/`threads`/`agent-profile`/`skills`） | `packages/mobile-protocol`、`packages/bot-runtime` 与 `apps/mobile` 新增三层记忆（L1 账号级 + L2 Bot 级 + L3 按 Token 滚动压缩与 `bot_history_search`，Node 24 SQLite FTS5 `trigram` + 短词参数化 `LIKE` 回退、锁保护、防密钥与防注入、回复胶囊查看/一键撤销）、单 Bot 多话题（列表/新建/重命名/置顶/归档/清空上下文/删话题活跃定时任务保护）、7 层 Prompt 编排（6 套人格预设、8,000 字说明、自动记忆与 L1 继承开关、连接器实时状态摘要、`defaultMaxSteps=30`/上限 `50`）与两段式只读声明式 Markdown Skills（节点公共目录 + 账号私有表覆盖 + 单 Bot 开关，预留 `source='obsidian'` 供 Phase 2 同步）。Gateway 与 Bridge 零改动，全量本地自动化单测、类型检查与 Android JS 导出已通过；签名 Release APK 与真机 UI/生产联调待验收。[Bot 架构 §12](../bot/architecture.md#12-通用-personal-agent-底座phase-1记忆多话题人格编排与只读-skills) |
+| Bot 调度 DSH 开发主机（Phase 3） | Gateway schema 18 提供账号 `dshDispatch` 权限和固定 owner 逐机授权（管理员只能撤销），签名策略按需附带 `botHostGrants` / `dshHosts`，并签发 25 秒 `bot-dsh-lease`。Bridge 提供独立的 `/mobile/bot-v1` 准入与方法硬白名单。Bot 节点支持直连和宿主机反向中继两种 Tailnet 传输、读写分离的 DSH 工具、绑定目标的确认卡片和派发回执。App 提供授权页、单 Bot 开关、确认卡片和工作台跳转。已完成本地自动化验证，真实 Tailnet 与真机待验收，见下文。[Bot 架构](../bot/architecture.md#14-phase-3bot-调度-dsh-开发主机) |
 | 本地助手、手机控制、诊断 | 本地助手接入模型、设备文件和视觉控制，按资源授权，屏幕敏感内容在出站前遮罩。托管 App 未接线远端 DSH 或远端 Bot 手机控制。白名单诊断包由系统选择器保存。[手机控制](../app/device-control.md) |
 | APK 更新与版本管理 | 托管 App 从平台 Gateway 获取当前发布，核对签名清单和 APK 字节，再交 Android 检查覆盖安装。Gateway 管理台提供版本库存、制品发布、撤回和原操作核验。可选 Bearer 密钥支持自动创建或复用 App 草稿并暂存 APK。[APK 协议](protocol.md#apk-更新分发) · [发布规范](../releases.md) |
+
+## Phase 3 验收状态
+
+本轮基于 Phase 2 提交 `2c982d9`（工作区 HEAD 为其后的文档提交 `49d10d5`），Gateway SQLite schema 为 18。以下回环集成与自动化验证已完成：真实 Gateway、Bot Runtime 与两台使用夹具 DSH 控制器的 Bridge 之间的回环集成，覆盖未授权主机不可见、管理员越权授权被拒、办公主机离线时不生成卡片、经确认派发到备选主机、摘要篡改与重复批准被拒、撤销授权后中断在途调用；Schema 17→18 迁移与旧 `dsh` leaf 钥补签；Bridge 准入、白名单、空闲复核与旧 Gateway 登记降级；直连与中继传输的 pin、DNS、转发头、取消与超时；无人值守任务不挂载 DSH 工具；Android 授权页、门禁、确认卡片、回执跳转与 JS 导出。目标环境待验收项如下。[Bot 架构](../bot/architecture.md#14-phase-3bot-调度-dsh-开发主机)
+
+| 范围 | 待验证 |
+| --- | --- |
+| 真实 Tailnet 派发 | Windows 办公机与 Mac mini 备选机各自运行新版 Bridge 并登记 `botDshEndpoint`，在 Colima `vz` 容器中以 `relay` 模式（宿主机运行 `dsh-tailnet-relay.mjs`）连接真实 MagicDNS 与 SPKI；核对办公机离线时列出 Mac mini 并经确认派发，以及撤销后 30 秒内断流。 |
+| 直连模式 | 在具备 Tailnet 路由的运行环境核对 `direct` 模式的 pin 与 DNS 限制。 |
+| Gateway 迁移与管理台 | 在生产库副本上执行 17→18 迁移和 `platform-trust-status`，确认新 leaf 钥按计划发布；验证账号详情中的权限开关与逐机撤销。 |
+| Android 真机 | 签名 APK 中的授权页、单 Bot 开关、确认卡片、离线主机提示与「在工作台打开会话」跳转，包括尚未接入工作台时的引导。 |
+| 真实 DSH 宿主 | 在实际 DSH 版本上核对 `session/create` 带标题、`session/send` 排队、`session/stop` 与 `pending/snapshot` 的行为。 |
 
 ## Phase 2 验收状态
 

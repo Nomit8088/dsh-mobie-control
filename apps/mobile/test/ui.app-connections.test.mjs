@@ -6,6 +6,7 @@ import ts from "typescript";
 import {
   BOT_CAP_CLI_CONNECTORS,
   BOT_CAP_CTEAM_CONNECTION,
+  BOT_CAP_DSH_DISPATCH,
   BOT_CAP_GITLAB_CONNECTION,
   BOT_CAP_GOOGLE_CONNECTION,
   BOT_CAP_OBSIDIAN_CONNECTION,
@@ -22,6 +23,7 @@ const modules = new Set([
   new URL("screens/mcp-presets.ts", source).href,
   new URL("screens/BotAppConnectionScreen.tsx", source).href,
   new URL("screens/BotCliConnectionScreen.tsx", source).href,
+  new URL("screens/BotDshHostsScreen.tsx", source).href,
   new URL("screens/bot-app-connector-catalog.ts", source).href,
   new URL("screens/BotGoogleConnectionScreen.tsx", source).href,
   new URL("screens/BotMailConnectionScreen.tsx", source).href,
@@ -46,6 +48,8 @@ const mocks = {
   "useScreenInsets.ts": "export const useScreenInsets = () => ({ top: 0, bottom: 0, left: 0, right: 0 }); export const screenEdges = () => ({});",
   "ToastHost.tsx": "export const ToastHost = 'ToastHost';",
   "ConnectorIcon.tsx": "export const ConnectorIcon = 'ConnectorIcon';",
+  "ComputerIcon.tsx": "export const ComputerIcon = 'ComputerIcon';",
+  "Controls.tsx": "export const CodexSwitch = 'Switch';",
   "SearchField.tsx": "export const SearchField = 'SearchField';",
   "Sheet.tsx": "export const SheetRow = 'SheetRow';",
   "icons.tsx": ["ChatBubbleIcon", "ChevronLeftIcon", "ClockIcon", "CloseIcon", "CodeBracketsIcon", "ConnectorsIcon", "FileIcon", "GlobeIcon", "MailIcon", "SearchIcon"]
@@ -114,12 +118,15 @@ function fixture() {
     deviceId: "device",
     deviceKeyFingerprint: "key",
   };
-  let current, cursor, tree, closed = false, alert, settingsTarget, settingsOpen = false;
+  let current, cursor, tree, closed = false, alert, settingsTarget, settingsOpen = false, dshSettingsAuthorized = false;
   let active = null;
   let directoryBots = [];
   const listeners = new Set(), fibers = new Map(), effects = [];
   const cliRequests = [], googleRequests = [], mailRequests = [], mcpRequests = [], openedBots = [], urls = [], copied = [];
-  const appRequests = [];
+  const appRequests = [], dshDirectoryRequests = [], dshGrantRequests = [], dshRequests = [];
+  let handleDshDirectory = () => ({ ok: false, error: "server", recoverable: false, status: 403 });
+  let handleDshGrant = handleDshDirectory;
+  let handleDshConnection = () => ({ botEnabled: false, hosts: [] });
   const appCaps = { gitlab: BOT_CAP_GITLAB_CONNECTION, cteam: BOT_CAP_CTEAM_CONNECTION, obsidian: BOT_CAP_OBSIDIAN_CONNECTION };
   const noSubscription = () => () => {};
   let open = () => Promise.resolve();
@@ -135,6 +142,15 @@ function fixture() {
 
   const client = {
     getAuthorizedSession: () => session,
+    currentGeneration: () => ({ bootId: "boot", taskGeneration: 1, connectionGeneration: 1 }),
+    listBotDshHosts: async (registrationId, signal) => {
+      dshDirectoryRequests.push({ registrationId, signal });
+      return handleDshDirectory();
+    },
+    setBotDshHostGrant: async (input, signal) => {
+      dshGrantRequests.push({ input, signal });
+      return handleDshGrant(input);
+    },
     subscribeSession: noSubscription,
     subscribeAccountProfile: noSubscription,
     getAccountProfile: () => session && { accountId: session.accountId, displayName: session.accountId },
@@ -173,6 +189,12 @@ function fixture() {
     },
     isCurrentAppConnection: (kind, context) => context === active?.context && active.connectionState === "connected"
       && context[`${kind}Connection`] === true && context.negotiatedCaps.includes(appCaps[kind]),
+    isCurrentDshConnection: context => context === active?.context && active.connectionState === "connected"
+      && context.dshDispatch === true && context.negotiatedCaps.includes(BOT_CAP_DSH_DISPATCH),
+    dshConnection: async (context, input, signal) => {
+      dshRequests.push({ context, input, signal });
+      return handleDshConnection(input);
+    },
     gitlabConnection: appConnection("gitlab"),
     cteamConnection: appConnection("cteam"),
     obsidianConnection: appConnection("obsidian"),
@@ -261,7 +283,7 @@ function fixture() {
     globalThis.connectionTest = runtime;
     const seen = new Set();
     const rootNode = settingsOpen
-      ? { type: BotConnectorSettingsRows, props: { onOpen: openConnector } }
+      ? { type: BotConnectorSettingsRows, props: { onOpen: openConnector, dshAuthorized: dshSettingsAuthorized } }
       : { type: AppConnectionsModal, props };
     tree = closed ? null : render(rootNode, "root", seen);
     for (const [name, slots] of fibers) if (!seen.has(name)) {
@@ -304,6 +326,11 @@ function fixture() {
 
   return {
     cliRequests, googleRequests, mailRequests, mcpRequests, appRequests, openedBots, urls, copied,
+    dshDirectoryRequests, dshGrantRequests, dshRequests,
+    setDshDirectoryHandler: fn => { handleDshDirectory = fn; },
+    setDshGrantHandler: fn => { handleDshGrant = fn; },
+    setDshConnectionHandler: fn => { handleDshConnection = fn; },
+    setDshSettingsAuthorized: allowed => { dshSettingsAuthorized = allowed; },
     get, lookup, text, press, typeText, confirm, back, appState, flush,
     getAlert: () => alert,
     openSettings: target => { settingsTarget = target; settingsOpen = true; },
@@ -394,6 +421,97 @@ test("account-level connector hub hides Bot topology, lists Gmail/Drive/Calendar
     assert.ok(f.lookup("GitHub"));
     assert.ok(f.lookup("Notes"));
     assert.equal(f.lookup("飞书"), undefined);
+  } finally { f.dispose(); }
+});
+
+test("global Bot DSH management requires a non-empty device-proof directory and clears when denied", async () => {
+  const f = fixture();
+  try {
+    const title = "DSH 开发主机";
+    const nodeId = "bn_" + "3".repeat(32);
+    const host = { hostId: "h_" + "4".repeat(32), displayName: "Studio", displayAlias: "Work Bench",
+      status: "revoked", grantEpoch: 0, revision: 0 };
+    f.setDshDirectoryHandler(() => ({ ok: true, value: { nodeId, hosts: [] } }));
+    await f.flush();
+    assert.equal(f.lookup(title), undefined);
+    assert.equal(f.lookup("搜索应用和 MCP"), undefined);
+    assert.equal(f.dshDirectoryRequests[0].registrationId, "registration");
+    f.setDshDirectoryHandler(() => ({ ok: true, value: { nodeId, hosts: [host] } }));
+    f.appState("background");
+    await f.flush();
+    f.appState("active");
+    await f.flush();
+    assert.ok(f.lookup(title));
+    await f.typeText("搜索应用和 MCP", "unmatched");
+    assert.equal(f.lookup(title), undefined);
+    await f.typeText("搜索应用和 MCP", "work bench");
+    await f.press(title);
+    assert.equal(f.get("授权 Work Bench").value, false);
+    assert.equal(f.lookup("允许此 Bot 派发"), undefined);
+    assert.equal(f.dshRequests.length, 0);
+    f.appState("background");
+    f.setDshDirectoryHandler(() => ({ ok: false, status: 403, recoverable: false }));
+    await f.flush();
+    f.appState("active");
+    await f.flush();
+    assert.doesNotMatch(f.text(), /DSH 开发主机|Work Bench/);
+  } finally { f.dispose(); }
+});
+
+test("Bot Settings show the per-Bot switch and host settings only on the authorized node", async () => {
+  const f = fixture();
+  try {
+    const title = "DSH 开发主机";
+    const target = { ...research, nodeId: "bn_" + "1".repeat(32) };
+    const registrationId = "reg_AAAAAAAAAAAAAAAAAAAAAA";
+    const hostId = "h_" + "2".repeat(32);
+    let host = { hostId, displayName: "Studio", displayAlias: null, status: "revoked", grantEpoch: 0, revision: 0 };
+    let botEnabled = false;
+    let conflict = true;
+    f.setRegistration({ registrationId, epoch: 1 });
+    f.setActiveBot(target, fullContext({ nodeId: target.nodeId }));
+    f.openSettings(target);
+    await f.flush();
+    assert.equal(f.lookup(title), undefined);
+    f.setActiveBot(target, fullContext({ nodeId: target.nodeId, negotiatedCaps: [BOT_CAP_DSH_DISPATCH], dshDispatch: true }));
+    f.setDshSettingsAuthorized(true);
+    f.setDshDirectoryHandler(() => ({ ok: true, value: { nodeId: target.nodeId, hosts: [host] } }));
+    f.setDshConnectionHandler(input => {
+      if (input.action === "toggle") botEnabled = input.botEnabled;
+      return { botEnabled, hosts: host.status === "enabled" ? [{ hostId, displayName: "Studio", displayAlias: null, online: true }] : [] };
+    });
+    f.setDshGrantHandler(input => {
+      if (conflict) {
+        conflict = false;
+        host = { ...host, grantEpoch: 2, revision: 2 };
+        return { ok: false, status: 409, code: "revision/conflict" };
+      }
+      host = { ...host, status: input.enabled ? "enabled" : "revoked", grantEpoch: 3, revision: 3 };
+      return { ok: true, value: host };
+    });
+    await f.flush();
+    await f.press(title);
+    assert.equal(f.get("允许此 Bot 派发").value, false);
+    assert.equal(f.get("授权 Studio").value, false);
+    f.get("允许此 Bot 派发").onValueChange(true);
+    await f.flush();
+    assert.equal(f.get("允许此 Bot 派发").value, true);
+    assert.deepEqual(f.dshRequests.filter(req => req.input.action === "toggle").map(req => req.input), [{ action: "toggle", botEnabled: true }]);
+    f.get("授权 Studio").onValueChange(true);
+    await f.flush();
+    assert.match(f.text(), /授权已在别处更新/);
+    assert.equal(f.dshGrantRequests.length, 1, "a CAS conflict cannot automatically retry the write");
+    assert.equal(f.get("授权 Studio").value, false);
+    f.get("授权 Studio").onValueChange(true);
+    await f.flush();
+    assert.equal(f.get("授权 Studio").value, true);
+    assert.match(f.text(), /已授权 · 在线/);
+    assert.deepEqual(f.dshGrantRequests.map(req => req.input), [0, 2].map(expectedRevision => ({
+      nodeId: target.nodeId, hostId, enabled: true, expectedRevision, registrationId,
+    })));
+    f.setActiveBot(target, fullContext({ nodeId: target.nodeId, negotiatedCaps: [BOT_CAP_DSH_DISPATCH] }));
+    await f.flush();
+    assert.doesNotMatch(f.text(), /DSH 开发主机|Studio/);
   } finally { f.dispose(); }
 });
 

@@ -154,6 +154,7 @@ export {
 } from "./bot-contracts.ts";
 export * from "./bot-frames.ts";
 export * from "./bot-computer.ts";
+export * from "./bot-dsh.ts";
 export * from "./bot-node.ts";
 export * from "./bot-directory.ts";
 export * from "./bot-personal.ts";

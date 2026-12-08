@@ -45,6 +45,14 @@ export function assembleHostPolicySnapshot(input) {
     }
     const expiresAt = Math.min(now + PLATFORM_MAX_LIFETIME_MS, policySigningDeadline);
     requirePlatform(expiresAt > now, 'authority/unavailable');
+    const hostStatus = old && host.status === 'enabled' && !allowance.hostStatus ? old.hostStatus : host.status;
+    const hostApproval = old && host.approval === 'approved' && !allowance.hostApproval ? old.hostApproval : host.approval;
+    const botHostGrants = input.botHostGrants.filter(grant => {
+        const member = projectedMembers.get(grant.accountId);
+        return host.mode === 'exclusive' && hostStatus === 'enabled' && hostApproval === 'approved'
+            && grant.accountId === host.exclusiveOwnerAccountId && grant.authEpoch.host === host.hostEpoch
+            && member?.status === 'enabled' && member.membershipEpoch === grant.authEpoch.membership;
+    });
     const policy = parseHostPolicySnapshot({
         schemaVersion: 1,
         hostId: host.hostId,
@@ -53,14 +61,15 @@ export function assembleHostPolicySnapshot(input) {
         mode: host.mode,
         exclusiveOwnerAccountId: host.exclusiveOwnerAccountId,
         hostEpoch: host.hostEpoch,
-        hostStatus: old && host.status === 'enabled' && !allowance.hostStatus ? old.hostStatus : host.status,
-        hostApproval: old && host.approval === 'approved' && !allowance.hostApproval ? old.hostApproval : host.approval,
+        hostStatus,
+        hostApproval,
         issuedAt: now,
         expiresAt,
         members,
         phoneGrants,
         subjectEpochs,
         revokedLoginSessions,
+        ...(botHostGrants.length ? { botHostGrants } : {}),
     });
     if (!policy)
         return null;

@@ -92,7 +92,7 @@ export class PlatformSigning {
   }
 
   issue<T extends Exclude<PlatformPurpose, 'app-proof' | 'host-proof'>>(body: Pick<PlatformSigned<T>, 'schemaVersion' | 'purpose' | 'payload'>,
-    audience: PlatformAudience, stableId?: string): PlatformSigned {
+    audience: PlatformAudience, stableId?: string): PlatformSigned<T> {
     return this.store.transaction(now => {
       if (stableId !== undefined) {
         const cached = this.store.db.prepare('SELECT envelope FROM platform_signed_delivery WHERE purpose=? AND object_id=?')
@@ -101,13 +101,13 @@ export class PlatformSigning {
           const envelope = parsePlatformSigned(JSON.parse(String(cached.envelope)));
           requirePlatform(envelope?.purpose === body.purpose && platformCanonicalJson(envelope.payload) === platformCanonicalJson(body.payload)
             && platformCanonicalJson(envelope.audience) === platformCanonicalJson(audience), 'trust/key-conflict');
-          return envelope;
+          return envelope as PlatformSigned<T>;
         }
       }
       const probe = { ...body, issuer: this.store.issuer, kid: '-', audience, signature: '' } as PlatformSigned;
       const lifetime = platformSignedLifetime(probe);
       requirePlatform(lifetime.issuedAt <= now && now < lifetime.expiresAt, 'request/invalid');
-      const key = this.trust.signingKey(this.domainOf(body.purpose), now, lifetime, body.purpose === 'login-revocation');
+      const key = this.trust.signingKey(this.domainOf(body.purpose), now, lifetime, body.purpose, body.purpose === 'login-revocation');
       this.selfCheck(key.kid, body.purpose, lifetime, now);
       const unsigned = { ...body, issuer: this.store.issuer, kid: key.kid, audience } as PlatformUnsigned;
       const signature = sign(null, platformSigningBytes(unsigned), key.privateKey).toString('base64url');
@@ -115,7 +115,8 @@ export class PlatformSigning {
       requirePlatform(envelope, 'request/invalid');
       if (stableId !== undefined) this.store.db.prepare('INSERT INTO platform_signed_delivery VALUES (?,?,?)')
         .run(body.purpose, stableId, platformCanonicalJson(envelope));
-      return envelope;
+      requirePlatform(envelope.purpose === body.purpose, 'request/invalid');
+      return envelope as PlatformSigned<T>;
     });
   }
 
@@ -152,7 +153,7 @@ export class PlatformSigning {
       }
       const lifetime = botSignedLifetime({ schemaVersion: 1, purpose, issuer: this.store.issuer, audience, kid: '-', payload, signature: '' } as BotSigned);
       requirePlatform(lifetime.issuedAt <= now && now < lifetime.expiresAt, 'request/invalid');
-      const key = this.trust.signingKey('bot', now, lifetime, purpose === 'bot-login-revocation');
+      const key = this.trust.signingKey('bot', now, lifetime, purpose, purpose === 'bot-login-revocation');
       this.selfCheck(key.kid, purpose, lifetime, now);
       const unsigned = { schemaVersion: 1 as const, purpose, issuer: this.store.issuer, audience, kid: key.kid, payload } as BotUnsigned<T>;
       const signature = sign(null, botSigningBytes(unsigned), key.privateKey).toString('base64url');
@@ -169,7 +170,7 @@ export class PlatformSigning {
   signBotPersonalCommand(command: Omit<BotPersonalCommand, 'issuedAt' | 'expiresAt' | 'platformId'>, now: number): BotPersonalSignedCommand {
     return this.store.transaction(() => {
       const expiresAt = now + BOT_PERSONAL_COMMAND_LIFETIME_MS;
-      const key = this.trust.signingKey('bot', now, { issuedAt: now, expiresAt });
+      const key = this.trust.signingKey('bot', now, { issuedAt: now, expiresAt }, 'bot-personal-command');
       const payload = { ...command, platformId: this.store.issuer, issuedAt: now, expiresAt };
       this.selfCheck(key.kid, 'bot-personal-command', payload, now);
       const signature = sign(null, botPersonalCommandSigningBytes(payload), key.privateKey).toString('base64url');

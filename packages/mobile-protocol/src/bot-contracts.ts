@@ -1,6 +1,7 @@
 /** Shared Bot identities, signed envelopes, and business data types. */
 import { type BotCliConnectorsContext } from "./bot-cli-connectors.ts";
 import { type BotComputerContext } from "./bot-computer.ts";
+import { BOT_DSH_MAX_HOSTS, checkBotDshHostSummary, type BotDshDispatchReceipt, type BotDshHostSummary } from "./bot-dsh.ts";
 import { type BotMailConnectionContext } from "./bot-mail.ts";
 import { type BotMcpConnectionsContext } from "./bot-mcp.ts";
 import { type BotMemoryChangeEvent, type BotMemoryContext } from "./bot-memory.ts";
@@ -14,6 +15,7 @@ import {
   PLATFORM_MAX_LIFETIME_MS,
   PLATFORM_MAX_REVOCATIONS,
   PLATFORM_REPLAY_RETENTION_MS,
+  isBotNodeId,
   isPlatformBase64url,
   isPublicPlatformOrigin,
   platformExact,
@@ -166,6 +168,7 @@ export interface BotNodeCapabilitiesReport {
   readonly gitlabConnector?: boolean;
   readonly cteamConnector?: boolean;
   readonly obsidianConnector?: boolean;
+  readonly dshDispatch?: boolean;
 }
 
 export interface BotAccountPermissions {
@@ -176,6 +179,7 @@ export interface BotAccountPermissions {
   readonly computer?: boolean;
   readonly enterpriseConnectors?: boolean;
   readonly intranetConnectors?: boolean;
+  readonly dshDispatch?: boolean;
 }
 
 export interface BotAccountQuotas {
@@ -223,6 +227,7 @@ export interface BotAccountPolicyEntry {
   readonly defaultModel: string | null;
   readonly quotas: BotAccountQuotas;
   readonly policyRevision: number;
+  readonly dshHosts?: readonly BotDshHostSummary[];
 }
 
 // ---------------------------------------------------------------------------
@@ -261,6 +266,10 @@ export const BOT_ERROR_DEFINITIONS = {
   "auth/node-key-mismatch": { retryable: false, message: "node proof does not match attested nodePublicKey" },
   "auth/time-untrusted": { retryable: true, message: "trusted authority clock unavailable" },
   "permission/denied": { retryable: false, message: "bot authorization denied or revoked" },
+  "dsh/unavailable": { retryable: true, message: "DSH dispatch is unavailable" },
+  "dsh/host-offline": { retryable: true, message: "the authorized DSH host is offline or unreachable" },
+  "dsh/target-changed": { retryable: false, message: "the DSH grant or target changed; select it again and request a new confirmation" },
+  "dsh/result-unknown": { retryable: false, message: "DSH did not confirm the result; check the original host and session before retrying" },
   "personal/settings-conflict": { retryable: false, message: "personal bot instructions changed since they were loaded" },
   "google/connection-conflict": { retryable: false, message: "Google connection changed since it was loaded" },
   "cli/connection-conflict": { retryable: false, message: "CLI connection changed since it was loaded" },
@@ -668,6 +677,7 @@ export interface BotHistoryItem {
   readonly sources?: readonly BotTurnSource[];
   readonly connectorHints?: readonly BotConnectorHint[];
   readonly memoryEvents?: readonly BotMemoryChangeEvent[];
+  readonly dshDispatches?: readonly BotDshDispatchReceipt[];
 }
 
 export interface BotHistoryPage {
@@ -740,6 +750,7 @@ export interface BotContextV1 {
   readonly gitlabConnection?: true;
   readonly cteamConnection?: true;
   readonly obsidianConnection?: true;
+  readonly dshDispatch?: true;
   /** Explicit admin computer control state. Requires {@link BOT_CAP_COMPUTER} plus node and account double-lock. */
   readonly computer?: BotComputerContext;
   /** Explicit node support. Requires {@link BOT_CAP_TURN_STATUS}. */
@@ -981,8 +992,7 @@ export const shortText: Check = v =>
 const prefixedId = (prefix: string): Check => v =>
   typeof v === "string" && v.startsWith(prefix) && isPlatformBase64url(v.slice(prefix.length), 16);
 
-export const isBotNodeId = (v: unknown): v is string =>
-  typeof v === "string" && /^bn_[0-9a-f]{32}$/.test(v);
+export { isBotNodeId };
 export const isBotId = (v: unknown): v is string =>
   typeof v === "string" && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(v);
 export const isBotBindingId = (v: unknown): v is string =>
@@ -1192,6 +1202,7 @@ export const checkBotNodeCapabilitiesReport: Check = v =>
     ...(Object.hasOwn(v, "gitlabConnector") ? { gitlabConnector: isBool } : {}),
     ...(Object.hasOwn(v, "cteamConnector") ? { cteamConnector: isBool } : {}),
     ...(Object.hasOwn(v, "obsidianConnector") ? { obsidianConnector: isBool } : {}),
+    ...(Object.hasOwn(v, "dshDispatch") ? { dshDispatch: isBool } : {}),
   });
 
 export const checkBotAccountPermissions: Check = v =>
@@ -1203,6 +1214,7 @@ export const checkBotAccountPermissions: Check = v =>
     ...(Object.hasOwn(v, "computer") ? { computer: isBool } : {}),
     ...(Object.hasOwn(v, "enterpriseConnectors") ? { enterpriseConnectors: isBool } : {}),
     ...(Object.hasOwn(v, "intranetConnectors") ? { intranetConnectors: isBool } : {}),
+    ...(Object.hasOwn(v, "dshDispatch") ? { dshDispatch: isBool } : {}),
   });
 
 export const checkBotAccountQuotas: Check = v =>
@@ -1218,7 +1230,7 @@ export const checkBotAccountQuotas: Check = v =>
 
 export const checkBotAccountPolicyEntry: Check = v => {
   if (
-    !platformExact(v, {
+    !isPlainRecord(v) || !platformExact(v, {
       accountId: isAccountId,
       status: oneOf(["enabled", "disabled"]),
       permissions: checkBotAccountPermissions,
@@ -1226,12 +1238,16 @@ export const checkBotAccountPolicyEntry: Check = v => {
       defaultModel: nullable(isModelId),
       quotas: checkBotAccountQuotas,
       policyRevision: positiveInt,
+      ...(Object.hasOwn(v, "dshHosts") ? {
+        dshHosts: checkArray<BotDshHostSummary>(checkBotDshHostSummary, host => host.hostId, BOT_DSH_MAX_HOSTS),
+      } : {}),
     })
   ) {
     return false;
   }
-  const entry = v as BotAccountPolicyEntry;
-  return entry.defaultModel === null || entry.allowedModels.includes(entry.defaultModel);
+  const entry = v as unknown as BotAccountPolicyEntry;
+  return (entry.defaultModel === null || entry.allowedModels.includes(entry.defaultModel))
+    && (!entry.dshHosts?.length || (entry.status === "enabled" && entry.permissions.dshDispatch === true));
 };
 
 export const parseBotModelMetadata = (v: unknown): BotModelMetadata | null =>

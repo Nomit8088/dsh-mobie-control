@@ -288,6 +288,16 @@ export class WorkspaceService {
         const found = this.registry.list().find((workspace) => String(workspace.id) === workspaceId);
         return found === undefined || found.path.length === 0 ? undefined : found.path;
     }
+    /** Resolve an exact registered path without creating or opening a directory. */
+    idForRegisteredPath(path) {
+        if (!this.registry)
+            throw new BridgeError("workspace/unavailable");
+        const target = this.validateText(path, "path", 4096);
+        const matches = this.registry.list().filter(workspace => workspace.path === target);
+        if (matches.length !== 1 || !isAbsolute(target))
+            throw new BridgeError("workspace/not-found");
+        return String(matches[0].id);
+    }
     /**
      * Project every Workspace plus the archived set and the configured default.
      *

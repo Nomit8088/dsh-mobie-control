@@ -41,6 +41,7 @@ import {
   type BotAttachmentRef,
   type BotComputerExecPolicy,
   type BotConnectorHint,
+  type BotDshDispatchReceipt,
   type BotMemoryScope,
   type BotWebFeatureState,
   type BotDeliverableSummary,
@@ -62,6 +63,7 @@ import { createNativeSpeechInput } from "../speech/native.ts";
 import { useAppStore } from "../store/AppStoreProvider.tsx";
 import { botAppearancePreference, botPrefKey } from "../store/bot-home-prefs.ts";
 import type { BotLoadedDeliverable, BotStoreSnapshot } from "../store/bot-store.ts";
+import { isBotDshTool } from "../store/bot-dsh-view.ts";
 import { resolveBotAppearance } from "../theme/bot-appearance.ts";
 import { useTheme } from "../theme/ThemeProvider.tsx";
 import { ChatAvatar } from "../ui/brand/ChatAvatar.tsx";
@@ -128,6 +130,7 @@ export interface BotChatScreenProps {
   nodeId: string;
   botId: string;
   personalScope?: number;
+  onOpenDshReceipt: (receipt: BotDshDispatchReceipt) => void;
 }
 
 const noSubscription = () => () => {};
@@ -258,7 +261,7 @@ function deriveBotStatus(input: {
   return { label: "未连接", tone: "muted" };
 }
 
-export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenProps) {
+export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }: BotChatScreenProps) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
   const { settings, reduceMotion } = useTheme();
@@ -432,6 +435,9 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
   const isConnected = active?.connectionState === "connected";
   const offlineReadOnly = active?.offlineReadOnly === true;
   const revoked = active?.connectionState === "revoked";
+  const dshAuthorized = !!active?.context && botStore?.isCurrentDshConnection(active.context) === true;
+  const visibleConfirmations = useMemo(() => (active?.pendingConfirmations ?? []).filter(entry =>
+    dshAuthorized || !isBotDshTool(entry.confirmation.toolName)), [active?.pendingConfirmations, dshAuthorized]);
   const canManageComputerSettings = canManageBotComputerSettings(active?.context, active?.computer, revoked);
   const canShowComputerEntry = shouldShowBotComputerEntry(active?.context, active?.computer, revoked);
   const computerCapsule = canShowComputerEntry
@@ -655,12 +661,12 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
   const hasHistoryPage = Boolean(active?.hasMoreHistory && active.historyCursor && isConnected);
   const transcriptRows = useMemo(() => buildBotTranscriptRows({
     messageIds: (active?.messages ?? []).map(message => message.messageId),
-    confirmationIds: (active?.pendingConfirmations ?? []).map(entry => entry.confirmation.confirmId),
+    confirmationIds: visibleConfirmations.map(entry => entry.confirmation.confirmId),
     streaming: active?.streaming != null,
     reconnecting: isReconnecting,
     showRecovery: Boolean(recoveryRequest && !revoked && !recoveryInline),
     showTailHistory: !recentHistory && hasHistoryPage,
-  }), [active?.messages, active?.pendingConfirmations, active?.streaming, hasHistoryPage, isReconnecting, recentHistory, recoveryInline, recoveryRequest, revoked]);
+  }), [active?.messages, active?.streaming, hasHistoryPage, isReconnecting, recentHistory, recoveryInline, recoveryRequest, revoked, visibleConfirmations]);
   const turnAnchors = useMemo(
     () => extractTurnAnchors(botScrubTranscript(transcriptRows, active?.messages ?? [], active?.streaming?.text ?? "")),
     [active?.messages, active?.streaming?.text, transcriptRows],
@@ -895,7 +901,7 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
   const botStatus = deriveBotStatus({
     connectionState: active?.connectionState,
     offlineReadOnly,
-    hasPendingConfirm: (active?.pendingConfirmations.length ?? 0) > 0,
+    hasPendingConfirm: visibleConfirmations.length > 0,
     hasUnknownTurn,
     streaming: active?.streaming,
   });
@@ -1121,7 +1127,7 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
       );
     }
     if (item.kind === "confirmation") {
-      const entry = active?.pendingConfirmations.find(candidate => candidate.confirmation.confirmId === item.confirmId);
+      const entry = visibleConfirmations.find(candidate => candidate.confirmation.confirmId === item.confirmId);
       if (!entry) return <View />;
       return (
         <BotConfirmationCard
@@ -1145,9 +1151,8 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
             </Text>
           </View>
           <View style={[styles.streamingBox, { borderColor: colors.borderStrong, backgroundColor: colors.bg }]}>
-            {active.streaming.tools.length > 0 ? (
-              <BotToolCallGroup turnId={active.streaming.turnId} tools={active.streaming.tools} />
-            ) : null}
+            <BotToolCallGroup turnId={active.streaming.turnId}
+              tools={active.streaming.tools.filter(tool => dshAuthorized || !isBotDshTool(tool.toolName))} />
             {streamingHasComputerActivity && active.computer ? (() => {
               const lastComputerTool = streamingComputerTools.length > 0
                 ? streamingComputerTools[streamingComputerTools.length - 1]
@@ -1246,6 +1251,21 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
             </View>
           );
         })()}
+        {dshAuthorized ? msg.dshDispatches?.map((receipt, index) => (
+          <Pressable key={`${receipt.hostId}:${receipt.sessionId}:${index}`} accessibilityRole="button"
+            accessibilityLabel={`在工作台打开 ${receipt.hostName} 的会话`}
+            onPress={() => { Keyboard.dismiss(); onOpenDshReceipt(receipt); }}
+            style={({ pressed }) => [styles.reasoningBtn, { backgroundColor: colors.bgElevated,
+              borderColor: colors.border, opacity: pressed ? 0.75 : 1 }]}>
+            <LaptopIcon size={16} color={colors.textSecondary} />
+            <View style={{ flex: 1, gap: 2 }}>
+              <Text style={text(fonts.small, { color: colors.text, weight: "600" })}>在工作台打开会话</Text>
+              <Hint>{receipt.hostName} · {receipt.workspaceName}</Hint>
+              <Text style={text(fonts.tiny, { color: colors.textSecondary })}>{receipt.sessionId}</Text>
+            </View>
+            <ChevronRightIcon size={11} color={colors.textTertiary} />
+          </Pressable>
+        )) : null}
         {msg.sources?.length || msg.connectorHints?.length ? (
           <BotReplySources sources={msg.sources} connectorHints={msg.connectorHints}
             linksEnabled={isConnected && !offlineReadOnly}
@@ -1864,6 +1884,7 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
               : undefined
           }
           skillsSubtitle={skillsSummarySubtitle}
+          dshAuthorized={dshAuthorized}
           computerSettingsOption={
             canManageComputerSettings && isConnected && active?.computer
               ? {
@@ -2063,7 +2084,7 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
               />
             ) : null}
             {session && !revoked && (liveEntry || cachedEntry || active?.context) ? (
-              <BotConnectorSettingsRows onOpen={setFallbackDetailsPage} />
+              <BotConnectorSettingsRows onOpen={setFallbackDetailsPage} dshAuthorized={dshAuthorized} />
             ) : null}
             {isConnected && supportsMemory ? (
               <>
@@ -2300,7 +2321,7 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
           stateMode={active.computerStateMode}
           stateReason={active.computerStateReason}
           streaming={active.streaming}
-          pendingConfirmations={active.pendingConfirmations}
+          pendingConfirmations={visibleConfirmations}
           botStore={botStore}
           platformAccount={platformAccount}
           platformOverlay={platformOverlay}

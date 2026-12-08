@@ -1,4 +1,4 @@
-import type { HostPolicySnapshot, PlatformAuthEpoch, PlatformMode, PlatformSigned, PlatformTime, Principal } from "@dsh-mobile/protocol";
+import type { BotDshHostGrant, HostPolicySnapshot, PlatformAuthEpoch, PlatformErrorCode, PlatformMode, PlatformSigned, PlatformTime, Principal } from "@dsh-mobile/protocol";
 import type { AuthorityStore } from "./platform-authority.ts";
 import type { BindingResolver } from "./platform-handshake.ts";
 /** The full business-entry inventory that must sit behind object permission + fence. */
@@ -54,6 +54,14 @@ export type AdmissionDecision = {
     admit: false;
     code: AdmissionFailureCode;
 };
+export type BotDshAdmissionDecision = {
+    admit: true;
+    expiresInMs: number;
+    grant: BotDshHostGrant;
+} | {
+    admit: false;
+    code: PlatformErrorCode;
+};
 /**
  * Pure admission decision. "admin has no implicit business permission" is
  * encoded by requiring `principal.accountId === policy.exclusiveOwnerAccountId`
@@ -88,6 +96,7 @@ export declare class PlatformAdmissionGate {
     private readonly resolveBinding;
     private readonly sharedVerified;
     private readonly leaseCurrent;
+    private readonly botDsh;
     /** Set by `stopAdmission()`; once stopping, every fresh admit/recheck denies. */
     private stopped;
     constructor(deps: {
@@ -101,6 +110,7 @@ export declare class PlatformAdmissionGate {
         resolveBinding?: BindingResolver;
         sharedVerified?: () => boolean;
         leaseCurrent?: (lease: PlatformSigned<"business-lease">) => boolean;
+        botDsh?: PlatformAdmissionGate["botDsh"];
     });
     /**
      * Stop admitting new work. Called first in a host-wide lifecycle stop so the
@@ -121,6 +131,8 @@ export declare class PlatformAdmissionGate {
      * or re-bound connection cannot keep acting on its old authorization.
      */
     recheckConnection(authz: PlatformConnectionAuthorization): AdmissionDecision;
+    /** Re-authorize the node against the applied exclusive policy and current signing trust. */
+    recheckBotDsh(signed: PlatformSigned<"bot-dsh-lease">): BotDshAdmissionDecision;
     /** Capture a fence bound to a principal + entry for later re-checks. */
     fence(capture: PublicationCapture): () => void;
 }

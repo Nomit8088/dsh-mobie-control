@@ -37,6 +37,7 @@ export declare class BotConnectorStatusRegistry {
     #private;
     constructor(deps?: BuiltinConnectorStatusDeps);
     registerProvider(provider: BotConnectorStatusProvider): void;
+    registerDshProvider(provider: BotConnectorStatusProvider): void;
     collect(ctx: BotConnectorStatusContext): Promise<readonly BotConnectorStatusItem[]>;
     private collectBuiltin;
 }

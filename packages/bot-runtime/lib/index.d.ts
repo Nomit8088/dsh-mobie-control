@@ -6,6 +6,7 @@ import type { BotBrowserToolsProvider, BotToolMap } from "./capabilities/registr
 import { type BotSearchCapabilityOptions } from "./capabilities/search.ts";
 import { type BotBrowserConfig, type BotRuntimeConfig } from "./config.ts";
 import { ComputerBridgeServer } from "./computer-bridge.ts";
+import { DshTailnetRelayServer, type DshDialer } from "./dsh-transport.ts";
 import { BotConnectorStatusRegistry, type BotConnectorStatusProvider } from "./connector-status.ts";
 import { MastraEngine, type BotModelResolver } from "./engine/mastra-engine.ts";
 import { type BotGoogleOptions } from "./google-connections.ts";
@@ -105,6 +106,7 @@ export interface BotRuntimeServerOptions {
     readonly browser?: BotRuntimeBrowserOptions;
     readonly browserToolsProvider?: BotBrowserToolsProvider;
     readonly computerBridge?: ComputerBridgeServer;
+    readonly dshDialer?: DshDialer;
     /** Optional Phase 2 extension hook: additional live connector status providers for Prompt Layer 4. */
     readonly connectorStatusProviders?: readonly BotConnectorStatusProvider[];
     /** Optional Phase 2 extension hook: logical path placeholder resolver for read-only Skills (e.g. `{{VAULT_ROOT}}`). */
@@ -144,6 +146,7 @@ export interface RunningBotRuntime {
     readonly modelCatalog: BotModelCatalogManager;
     readonly browser: BotBrowserManager | null;
     readonly computerBridge: ComputerBridgeServer | null;
+    readonly dshRelay: DshTailnetRelayServer | null;
     readonly skills: BotSkillManager;
     readonly connectorStatusRegistry: BotConnectorStatusRegistry;
     readonly admission: BotAdmissionController;

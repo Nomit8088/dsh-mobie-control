@@ -40,6 +40,8 @@ import {
   PLATFORM_KEY_PREPUBLISH_MS,
   PLATFORM_INSTANCE_PRESENCE_HEADER,
   PLATFORM_INSTANCE_PRESENCE_VERSION,
+  PLATFORM_APP_BOT_DSH_GRANTS_PATH,
+  PLATFORM_APP_BOT_DSH_HOSTS_PATH,
   PLATFORM_APP_PROFILE_PATH,
   PLATFORM_APP_PROFILE_NAME_PATH,
   PLATFORM_APP_PROFILE_PASSWORD_PATH,
@@ -143,6 +145,8 @@ const ROUTES = new Map([
   ["/api/v1/overlay/nodes", ["app-register", "POST"]],
   ["/api/v1/app/instances", ["app-register", "GET"]],
   ["/api/v1/app/registrations", ["app-register", "GET"]],
+  [PLATFORM_APP_BOT_DSH_HOSTS_PATH, ["app-register", "GET"]],
+  [PLATFORM_APP_BOT_DSH_GRANTS_PATH, ["app-register", "POST"]],
   [PLATFORM_APP_PROFILE_PATH, ["app-register", "GET"]],
   [PLATFORM_APP_PROFILE_NAME_PATH, ["app-register", "POST"]],
   [PLATFORM_APP_PROFILE_PASSWORD_PATH, ["app-register", "POST"]],
@@ -620,6 +624,27 @@ class FakeGateway {
       }
       case "/api/v1/app/registrations":
         return { status: 200, body: [...this.registrations.values()].filter((r) => r.accountId === session.accountId) };
+      case PLATFORM_APP_BOT_DSH_HOSTS_PATH:
+      case PLATFORM_APP_BOT_DSH_GRANTS_PATH: {
+        const registration = this.registrations.get(verified.identity.registrationId);
+        if (!registration || registration.approval !== "approved" || registration.accountId !== session.accountId
+          || registration.deviceId !== session.deviceId) throw new HttpError(403, "device/not-approved");
+        const fixture = this.botDshDirectory;
+        if (!fixture) throw new HttpError(403, "permission/denied");
+        if (path === PLATFORM_APP_BOT_DSH_HOSTS_PATH) {
+          if (req.method !== "GET" || bodyBuf.length) throw new HttpError(400, "request/invalid");
+          return { status: 200, body: fixture };
+        }
+        const host = fixture.hosts.find(row => row.hostId === body.hostId);
+        if (req.method !== "POST" || !host || fixture.nodeId !== body.nodeId || body.registrationId !== registration.registrationId) {
+          throw new HttpError(403, "permission/denied");
+        }
+        if (body.expectedRevision !== host.revision) throw new HttpError(409, "revision/conflict");
+        host.status = body.enabled ? "enabled" : "revoked";
+        host.revision += 1;
+        host.grantEpoch += 1;
+        return { status: 200, body: host };
+      }
       case "/api/v1/business-leases":
         if (this.leaseDenial !== null) throw new HttpError(403, "permission/denied", this.leaseDenial);
         return { status: 200, body: this.handleLease(session, body ?? {}) };
@@ -1518,6 +1543,48 @@ test("computer directory negotiates presence on the existing proof route with le
     gateway.computerDirectory = rows => ({ schemaVersion: 1, rows, presence: Array(1_500).fill(sample) });
     assert.deepEqual(await client.listComputerDirectory(), { ok: true, value: { rows: list.value, presence: null } },
       "an opt-in response over the existing size limit retries the legacy rows");
+  });
+});
+
+test("Bot DSH host reads and CAS writes use approved registration proof and exact paths", async () => {
+  const clock = { value: 1_700_000_000_000 };
+  await withGateway({ clock }, async gateway => {
+    gateway.addAccount("alice", "pw");
+    const { client } = await makeClient({ gateway, clock, store: makeStore(), seed: await makeSeedIdentity() });
+    await client.init();
+    assert.equal((await client.login({ username: "alice", password: "pw" })).ok, true);
+    const reg = await client.registerPhone();
+    assert.equal(reg.ok, true);
+    const { registrationId } = reg.value;
+    assert.equal((await client.listBotDshHosts(registrationId)).code, "permission/denied");
+
+    const nodeId = "bn_" + "a".repeat(32);
+    const host = { hostId: gateway.hostId, displayName: "Host One", displayAlias: "Studio", status: "revoked", revision: 0, grantEpoch: 0 };
+    gateway.botDshDirectory = { nodeId, hosts: [host] };
+    const start = gateway.requestLog.length;
+    assert.deepEqual(await client.listBotDshHosts(registrationId), { ok: true, value: gateway.botDshDirectory });
+    const input = { nodeId, hostId: host.hostId, registrationId, enabled: true, expectedRevision: 0 };
+    assert.deepEqual(await client.setBotDshHostGrant(input), {
+      ok: true, value: { ...host, status: "enabled", revision: 1, grantEpoch: 1 },
+    });
+    const [getProof, get, postProof, post] = gateway.requestLog.slice(start);
+    assert.deepEqual([get.method, get.path, get.body], ["GET", PLATFORM_APP_BOT_DSH_HOSTS_PATH, null]);
+    assert.deepEqual([post.method, post.path, post.body], ["POST", PLATFORM_APP_BOT_DSH_GRANTS_PATH, platformCanonicalJson(input)]);
+    for (const [proof, target] of [[getProof, get], [postProof, post]]) {
+      const challenge = JSON.parse(proof.body);
+      assert.equal(challenge.path, target.path);
+      assert.equal(challenge.registrationId, registrationId);
+      assert.equal(challenge.hostId, null);
+      assert.equal(challenge.bodyDigest, sha256Hex(target.body ?? ""));
+      assert.equal(JSON.parse(fromUtf8(b64urlDecode(target.headers["x-platform-identity"]))).registrationId, registrationId);
+    }
+    assert.equal((await client.setBotDshHostGrant(input)).code, "revision/conflict");
+    assert.equal((await client.setBotDshHostGrant({ ...input, registrationId: "wrong" })).error, "invalid-input");
+    const revoked = await client.setBotDshHostGrant({ ...input, enabled: false, expectedRevision: 1 });
+    assert.equal(revoked.value.status, "revoked");
+    assert.equal(revoked.value.revision, 2);
+    const fakeRegistration = "reg_" + b64urlEncode(randomBytes(16));
+    assert.equal((await client.listBotDshHosts(fakeRegistration)).code, "device/not-approved");
   });
 });
 

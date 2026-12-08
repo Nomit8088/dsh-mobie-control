@@ -492,7 +492,7 @@ export class SessionService {
         }
         return page;
     }
-    async create(args, preserveCandidate = false) {
+    async create(args, preserveCandidate = false, authorize) {
         if (args.workspaceId !== undefined && args.cwd !== undefined) {
             // Official create rejects both (implementation-facts.md §L3); fail locally
             // so the phone gets protocol/args-invalid instead of a gateway/bad-request.
@@ -506,8 +506,10 @@ export class SessionService {
                 request.cwd = args.cwd;
             if (args.agentPreset !== undefined)
                 request.agentPreset = args.agentPreset;
+            authorize?.();
             const value = await this.controller.create(request);
             this.invalidateList(value.sessionId);
+            authorize?.();
             return {
                 sessionId: value.sessionId,
                 ...(value.agentPreset === undefined ? {} : { agentPreset: value.agentPreset }),
@@ -519,10 +521,12 @@ export class SessionService {
             throw preserveCandidate ? scopedCreationError(error, mapped) : mapped;
         }
     }
-    async rename(args) {
+    async rename(args, authorize) {
         try {
+            authorize?.();
             const value = await this.controller.rename({ sessionId: args.sessionId, title: args.title });
             this.invalidateList(args.sessionId);
+            authorize?.();
             return value;
         }
         catch (error) {

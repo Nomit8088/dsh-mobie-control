@@ -1,7 +1,8 @@
-import { type BusinessLease, type ControlOperation, type HostPolicySnapshot, type LoginRevocation, type PhoneRegistration, type PlatformBusinessBinding, type PlatformComputerDirectory, type PlatformInstance, type PlatformInstancePresence, type PlatformSessionInventoryReport } from '@dsh-mobile/protocol';
+import { type BotDshGrantRequest, type BusinessLease, type ControlOperation, type HostPolicySnapshot, type LoginRevocation, type PhoneRegistration, type PlatformBusinessBinding, type PlatformComputerDirectory, type PlatformInstance, type PlatformInstancePresence, type PlatformSessionInventoryReport } from '@dsh-mobile/protocol';
 import { type PlatformControlTestCapability } from './platform-control-test-capability.ts';
 import { type OverlayView } from './platform-overlay.ts';
 import { ControlSyncPendingError, controlAckResultDigest, hostAliasMaxLength, phoneAliasMaxLength, type ConsoleDelivery, type ConsoleHost, type ConsoleHostAccess, type ConsoleOperation, type ConsolePhone, type ControlAck, type ControlDelivery, type ControlDeliveryResult, type ControlIntent, type ControlPoll, type ControlStore, type HostRegistrationInput, type LeaseEligibilityInput, type PhoneRegistrationInput } from './platform-control-helpers.ts';
+import { PlatformBotDsh } from './platform-bot-dsh.ts';
 export { CONTROL_SCHEMA } from './platform-control-schema.ts';
 export { ControlSyncPendingError, controlAckResultDigest, phoneAliasMaxLength, hostAliasMaxLength, type ControlIntent, type HostRegistrationInput, type PhoneRegistrationInput, type LeaseEligibilityInput, type ControlAck, type ControlDelivery, type ControlDeliveryResult, type ControlPoll, type ConsoleDelivery, type ConsolePhone, type ConsoleHostAccess, type ConsoleHost, type ConsoleOperation, };
 export type ConsoleInventory = ReturnType<PlatformControl['unassignedSessions']> & {
@@ -9,6 +10,7 @@ export type ConsoleInventory = ReturnType<PlatformControl['unassignedSessions']>
 };
 /** Phase B control authority. Route handlers must verify current login and PoP within the outer transaction. */
 export declare class PlatformControl {
+    readonly botDsh: PlatformBotDsh;
     private readonly store;
     private readonly domains;
     private readonly fixture;
@@ -33,6 +35,7 @@ export declare class PlatformControl {
     private readPhone;
     registerHost(input: HostRegistrationInput): PlatformInstance;
     setHostAlias(accountId: string, hostId: string, value: string): void;
+    setBotDshGrant(accountId: string, input: BotDshGrantRequest): import("@dsh-mobile/protocol").BotDshHostGrantView;
     registerPhone(accountId: string, input: PhoneRegistrationInput): PhoneRegistration;
     setPhoneAlias(accountId: string, registrationId: string, value: string): void;
     hostKey(hostId: string): {

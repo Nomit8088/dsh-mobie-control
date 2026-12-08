@@ -792,6 +792,10 @@ export class PendingManager {
         this.scopedRevisions.set(connection.id, { signature, revision });
         return { revision, items };
     }
+    /** Pending counts for the Bot workbench, without prompts or action coordinates. */
+    botSnapshot() {
+        return { items: Array.from(this.live.values(), ({ sessionId, kind }) => ({ sessionId, kind })) };
+    }
     sendScoped(connection, frame, sessionId, canRead) {
         if (!canRead(sessionId))
             return;

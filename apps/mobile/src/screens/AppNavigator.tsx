@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { Alert, AppState, BackHandler, View } from "react-native";
+import type { BotDshDispatchReceipt } from "@dsh-mobile/protocol";
 
 import { useAppStore, useAppStoreApi } from "../store/AppStoreProvider.tsx";
 import { newSessionDraftKey, type NewSessionDraftTarget } from "../chat/new-session-draft.ts";
@@ -21,6 +22,7 @@ import { PlatformAccountScreen } from "./PlatformAccountScreen.tsx";
 import { PlatformComputersScreen, PlatformComputerDetailScreen } from "./PlatformComputersScreen.tsx";
 import { computerPresentation, emptyComputers, noComputersSubscription } from "../store/platform-computers.ts";
 import { restoreCachedSelection } from "../store/platform-session-recovery.ts";
+import { openBotDshReceipt } from "../store/bot-dsh-view.ts";
 
 const noBusinessSubscription = () => () => {};
 const noBusinessState = () => null;
@@ -197,6 +199,48 @@ export function AppNavigator() {
     }, () => Alert.alert("无法打开提醒", "该 Bot 提醒已过期，或当前无法访问该 Bot。"));
   }, [platformPush, store]);
 
+  const receiptOpen = useRef<{ routes: typeof routes } | null>(null);
+  const openDshReceipt = (receipt: BotDshDispatchReceipt) => {
+    if (route.name !== "bot_chat" || !platformAccount || !botStore || AppState.currentState !== "active") return;
+    const activeBot = botStore.getSnapshot().active;
+    if (!activeBot?.context || activeBot.nodeId !== route.nodeId || activeBot.botId !== route.botId
+      || !botStore.isCurrentDshConnection(activeBot.context)) return;
+    const context = activeBot.context;
+    const threadId = activeBot.activeThreadId;
+    const registered = platformOverlay?.getApprovedRegistration();
+    const registrationId = platformOverlay?.getReadyRegistrationId();
+    const routesBefore = store.getState().routes;
+    const generation = platformAccount.currentGeneration();
+    const currentBot = () => store.getState().routes === routesBefore && routesBefore.at(-1) === route
+      && AppState.currentState === "active" && platformGenerationMatches(generation, platformAccount.currentGeneration())
+      && botStore.isCurrentDshConnection(context) && botStore.getSnapshot().active?.activeThreadId === threadId;
+    if (!currentBot() || receiptOpen.current?.routes === routesBefore) return;
+    if (!business || !registrationId || registered?.registrationId !== registrationId) {
+      platformOverlay?.refresh({ recover: true });
+      Alert.alert("暂时无法连接工作台", "请在账号页确认手机已获准接入，再重试打开会话。", [
+        { text: "关闭", style: "cancel" },
+        { text: "查看账号", onPress: () => { if (currentBot()) store.getState().navigate({ name: "platform_account" }); } },
+      ]);
+      return;
+    }
+    const attempt = { routes: routesBefore };
+    receiptOpen.current = attempt;
+    const isCurrent = () => receiptOpen.current === attempt && currentBot()
+      && platformOverlay?.getApprovedRegistration() === registered && platformOverlay.getReadyRegistrationId() === registrationId;
+    void openBotDshReceipt(business, receipt, registrationId, isCurrent).then(result => {
+      if (result === "opened" && isCurrent()) {
+        setNewSession(null);
+        replaceRecovery(null);
+        store.setState({ routes: [{ name: "home" }] });
+      } else if (result === "unavailable" && isCurrent()) {
+        Alert.alert("无法打开工作台会话", "请在电脑管理中检查该电脑的连接和会话访问权限。", [
+          { text: "关闭", style: "cancel" },
+          { text: "电脑管理", onPress: () => { if (currentBot()) store.getState().navigate({ name: "computers" }); } },
+        ]);
+      }
+    }).finally(() => { if (receiptOpen.current === attempt) receiptOpen.current = null; });
+  };
+
   return <View style={{ flex: 1, backgroundColor: colors.bg }}>
     <View style={{ flex: 1, display: homeVisible ? "flex" : "none" }}
       accessibilityElementsHidden={!homeVisible} importantForAccessibility={homeVisible ? "auto" : "no-hide-descendants"}>
@@ -244,6 +288,7 @@ export function AppNavigator() {
         }} />;
     })()}
     {route.name === "bot_chat" && (routeScope === undefined || routeScope === botScope) &&
-      <BotChatScreen key={`${route.nodeId}:${route.botId}`} nodeId={route.nodeId} botId={route.botId} personalScope={route.personalScope} />}
+      <BotChatScreen key={`${route.nodeId}:${route.botId}`} nodeId={route.nodeId} botId={route.botId} personalScope={route.personalScope}
+        onOpenDshReceipt={openDshReceipt} />}
   </View>;
 }

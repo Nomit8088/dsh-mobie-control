@@ -111,7 +111,7 @@ export declare class TrustAuthority {
     signingKey(domain: TrustDomain, now: number, lifetime: {
         issuedAt: number;
         expiresAt: number;
-    }, backdated?: boolean): {
+    }, purpose: string, backdated?: boolean): {
         kid: string;
         privateKey: KeyObject;
         verifyUntil: number;

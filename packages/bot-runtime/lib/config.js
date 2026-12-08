@@ -44,6 +44,27 @@ export const DEFAULT_BOT_SKILLS_CONFIG = {
 export const DEFAULT_BOT_THREADS_CONFIG = {
     maxPerBot: BOT_THREAD_MAX_PER_BOT,
 };
+export function resolveDshRelayConfig(config) {
+    const raw = config.dshRelay;
+    if (config.dshDispatch?.enabled !== true || config.dshDispatch.mode !== "relay")
+        return null;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw))
+        throw new BotError("protocol/args-invalid", "relay mode requires dshRelay");
+    const host = raw.internalListenHost ?? "127.0.0.1";
+    const port = raw.internalListenPort;
+    if ((raw.allowContainerBind !== undefined && typeof raw.allowContainerBind !== "boolean") || !isAllowedComputerListenHost(host, raw.allowContainerBind)) {
+        throw new BotError("protocol/args-invalid", "dshRelay requires loopback, or explicit container binding");
+    }
+    if (!Number.isInteger(port) || port < 1024 || port > 65535 || port === config.listenPort || port === config.computer?.internalListenPort) {
+        throw new BotError("protocol/args-invalid", "dshRelay requires a separate unprivileged internal port");
+    }
+    if (typeof raw.authTokenFile !== "string" || !isAbsolute(raw.authTokenFile))
+        throw new BotError("protocol/args-invalid", "dshRelay requires an absolute token file path");
+    const authToken = readFileSync(raw.authTokenFile, "utf8").trim();
+    if (!isPlatformBase64url(authToken, 32))
+        throw new BotError("protocol/args-invalid", "dshRelay requires a 32-byte base64url token");
+    return { host, port, authToken, allowContainerBind: raw.allowContainerBind };
+}
 export const DEFAULT_OBSIDIAN_MAX_VAULT_BYTES = 100 * 1024 * 1024;
 export const DEFAULT_OBSIDIAN_MAX_FILE_BYTES = 2 * 1024 * 1024;
 export const DEFAULT_OBSIDIAN_SYNC_INTERVAL_SEC = 60;
@@ -585,6 +606,12 @@ export function validateBotRuntimeConfig(config) {
     if (config.computer !== undefined) {
         resolveBotComputerConfig(config);
     }
+    const dsh = config.dshDispatch;
+    if (dsh !== undefined && (!dsh || typeof dsh !== "object" || Array.isArray(dsh) || typeof dsh.enabled !== "boolean"
+        || (dsh.mode !== undefined && dsh.mode !== "direct" && dsh.mode !== "relay"))) {
+        throw new BotError("protocol/args-invalid", "dshDispatch requires an enabled flag and a direct or relay mode");
+    }
+    resolveDshRelayConfig(config);
     validateConnectorConfig(config);
     // Keep BOT_MODEL_INPUT_MODALITIES and BOT_REASONING_EFFORTS referenced for compile-time consistency
     void BOT_MODEL_INPUT_MODALITIES;

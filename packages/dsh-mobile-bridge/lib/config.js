@@ -127,6 +127,8 @@ export const Config = z.object({
     platformOrigin: z.string(),
     /** Platform id the trusted keyset is bound to (audience/issuer check). */
     platformId: z.string(),
+    /** Optional MagicDNS name to advertise for the Bot DSH endpoint. */
+    botDshTailnetHost: z.string(),
     /**
      * Enable the platform control loop (poll → durable commit → ACK) even before
      * the first mobile/v3 connection. Defaults on when an origin is configured.

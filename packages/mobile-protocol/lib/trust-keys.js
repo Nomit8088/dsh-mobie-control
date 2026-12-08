@@ -31,7 +31,7 @@ export const PLATFORM_KEY_VERIFY_GRACE_MS = PLATFORM_MAX_LIFETIME_MS + PLATFORM_
 export const TRUST_MAX_KEYS = 64;
 export const TRUST_MAX_REVOKED_KEYS = 1_024;
 export const TRUST_DOMAIN_PURPOSES = {
-    dsh: ['business-lease', 'host-policy', 'login-revocation', 'platform-time', 'session-share-receipt'],
+    dsh: ['business-lease', 'host-policy', 'login-revocation', 'platform-time', 'session-share-receipt', 'bot-dsh-lease'],
     bot: ['bot-lease', 'bot-policy', 'bot-login-revocation', 'bot-personal-command'],
 };
 export const TRUST_DOMAINS = Object.keys(TRUST_DOMAIN_PURPOSES);

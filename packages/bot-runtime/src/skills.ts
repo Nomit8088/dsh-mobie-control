@@ -327,6 +327,10 @@ export function isSkillAuthorizedForScope(
       if (ctx.permissions.computer !== true) return false;
       continue;
     }
+    if (req === "dsh") {
+      if (ctx.permissions.dshDispatch !== true || ctx.isConnectorAuthorized?.(req) !== true) return false;
+      continue;
+    }
     if (!ctx.permissions.connectors) return false;
     if (req === "cteam" && ctx.permissions.enterpriseConnectors !== true) return false;
     if (ctx.isConnectorAuthorized) {

@@ -14,6 +14,7 @@ const MAIL_LABELS = {
  */
 export class BotConnectorStatusRegistry {
     #providers = [];
+    #dshProvider;
     constructor(deps) {
         if (deps) {
             this.registerProvider(ctx => this.collectBuiltin(deps, ctx));
@@ -22,12 +23,17 @@ export class BotConnectorStatusRegistry {
     registerProvider(provider) {
         this.#providers.push(provider);
     }
+    registerDshProvider(provider) {
+        this.#dshProvider = provider;
+    }
     async collect(ctx) {
-        if (!ctx.session.scope.permissions.connectors || !ctx.livePermissions.connectors) {
-            return [];
-        }
         const items = [];
-        const seenIds = new Set();
+        if (this.#dshProvider && ctx.session.context.dshDispatch === true && ctx.livePermissions.dshDispatch === true) {
+            items.push(...await Promise.resolve().then(() => this.#dshProvider(ctx)).catch(() => []));
+        }
+        if (!ctx.session.scope.permissions.connectors || !ctx.livePermissions.connectors)
+            return items;
+        const seenIds = new Set(["dsh"]);
         for (const provider of this.#providers) {
             const batch = await Promise.resolve(provider(ctx)).catch(() => []);
             for (const item of batch) {

@@ -112,6 +112,14 @@ import {
   type WebhookSaveResponse,
   type WebhookTestResponse,
   PLATFORM_APP_BOTS_PATH,
+  PLATFORM_APP_BOT_DSH_GRANTS_PATH,
+  PLATFORM_APP_BOT_DSH_HOSTS_PATH,
+  parseBotDshGrantRequest,
+  parseBotDshHostGrantView,
+  parseBotDshHostsDirectory,
+  type BotDshGrantRequest,
+  type BotDshHostGrantView,
+  type BotDshHostsDirectory,
   PLATFORM_APP_PERSONAL_BOTS_PATH,
   PLATFORM_APP_PERSONAL_BOT_OPERATIONS_PATH,
   parseBotPersonalAppDirectory,
@@ -1675,7 +1683,7 @@ export class PlatformAccountClient {
   }
 
   async listPersonalBots(registrationId: string, signal?: AbortSignal): Promise<PlatformAccountResult<BotPersonalAppDirectory | null>> {
-    const result = await this.personalBotRequest(PLATFORM_APP_PERSONAL_BOTS_PATH, registrationId, parseBotPersonalAppDirectory, signal);
+    const result = await this.registeredAppRequest(PLATFORM_APP_PERSONAL_BOTS_PATH, registrationId, parseBotPersonalAppDirectory, signal);
     if (!result.ok && (result.status === 404 || result.status === 405 || result.status === 501 ||
       (result.status === 400 && result.code === "request/invalid"))) return ok(null);
     return result;
@@ -1684,11 +1692,25 @@ export class PlatformAccountClient {
   mutatePersonalBot(registrationId: string, input: BotPersonalMutation, signal?: AbortSignal): Promise<PlatformAccountResult<BotPersonalItem>> {
     const body = parseBotPersonalMutation(input);
     if (!body) return Promise.resolve(fail("invalid-input", false));
-    return this.personalBotRequest(PLATFORM_APP_PERSONAL_BOT_OPERATIONS_PATH, registrationId, parseBotPersonalItem, signal, body);
+    return this.registeredAppRequest(PLATFORM_APP_PERSONAL_BOT_OPERATIONS_PATH, registrationId, parseBotPersonalItem, signal, body);
   }
 
-  private async personalBotRequest<T>(path: string, registrationId: string, parseResponse: (input: unknown) => T | null,
-    signal?: AbortSignal, body?: BotPersonalMutation): Promise<PlatformAccountResult<T>> {
+  listBotDshHosts(registrationId: string, signal?: AbortSignal): Promise<PlatformAccountResult<BotDshHostsDirectory>> {
+    return this.registeredAppRequest(PLATFORM_APP_BOT_DSH_HOSTS_PATH, registrationId, parseBotDshHostsDirectory, signal);
+  }
+
+  setBotDshHostGrant(input: BotDshGrantRequest, signal?: AbortSignal): Promise<PlatformAccountResult<BotDshHostGrantView>> {
+    const body = parseBotDshGrantRequest(input);
+    if (!body) return Promise.resolve(fail("invalid-input", false));
+    return this.registeredAppRequest(PLATFORM_APP_BOT_DSH_GRANTS_PATH, body.registrationId, raw => {
+      const grant = parseBotDshHostGrantView(raw);
+      return grant?.hostId === body.hostId && (grant.status === "enabled") === body.enabled
+        && grant.revision >= body.expectedRevision ? grant : null;
+    }, signal, body);
+  }
+
+  private async registeredAppRequest<T>(path: string, registrationId: string, parseResponse: (input: unknown) => T | null,
+    signal?: AbortSignal, body?: BotPersonalMutation | BotDshGrantRequest): Promise<PlatformAccountResult<T>> {
     const generation = this.generation;
     const access = await this.ensureAccess();
     if (!access.ok) return access;

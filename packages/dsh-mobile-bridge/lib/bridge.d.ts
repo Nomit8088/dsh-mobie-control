@@ -102,6 +102,7 @@ export declare class Bridge {
      * from starting (upgrades then answer 503 until a provider is verified).
      */
     private startPlatformPlane;
+    private handleBotDshRequest;
     private handleRequest;
     private handleNasRequest;
     private notificationConnectionCurrent;

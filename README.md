@@ -160,6 +160,7 @@ pnpm release:check
 | --- | --- |
 | Personal Agent 基础能力（Phase 1） | 记忆、多话题、人格与 Skills 已通过本地自动化、类型检查和 Android JS 导出。该阶段的签名 APK、真机界面及生产联调待验收。 |
 | 连接器与无人值守简报（Phase 2） | 已通过本地连接器夹具、Git/Vault 同步、权限撤销、定时只读工具和 Android 状态验证。真实 GitLab 与 CTeam、目标 Obsidian Vault、Android 真机操作及真实定时投递仍待验收。 |
+| Bot 调度 DSH 开发主机（Phase 3） | 固定所有者的逐机授权、Bridge 独立准入与方法白名单、确认卡片派发和撤销断流已通过回环自动化验证。真实 Tailnet 派发（含容器中继）、真机授权页与工作台跳转待验收。[调度架构](docs/bot/architecture.md#14-phase-3bot-调度-dsh-开发主机) |
 | 管理员 Mac 电脑控制 | 仓库记录了与 Android `0.7.6` 配套的一轮部署及真机验收，覆盖 Tailnet 副屏流、审批执行和人工接管。 |
 
 [功能现状与验收明细](docs/shared/feature-matrix.md) · [全部文档](docs/README.md)

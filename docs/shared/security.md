@@ -54,6 +54,14 @@ Bridge 在接受连接、执行业务和发布异步内容时复核持钥身份�
 - Obsidian Git 在独立编译 worker 中通过 `execFile` 直接运行，固定参数与环境，HTTPS 保留证书和主机名校验并固定已审核 IP，关闭重定向、代理、hooks、子模块与凭据助手。Git 进程组受超时与取消约束。库同步仅允许快进，推送禁止强制覆盖，冲突返回明确状态。Vault 路径相对于 `vault:/`，只有获准的 Markdown 笔记可写，Skills 目录只通过 Git 同步读入。路径、软链接和文件、Vault 配额在节点复核。[Git 调用](../../packages/bot-runtime/src/obsidian-git.ts) · [Vault 实现](../../packages/bot-runtime/src/obsidian-vault.ts)
 - 无人值守模型只获得基础只读工具与显式放行的 Google Workspace、QQ 邮箱、GitLab、CTeam、Obsidian 读工具，要求实时授权、连接有效且当前 Bot 已开启。原有公网搜索和只读浏览器仍按权限开放。禁止挂载第三方 CLI、所有 MCP、电脑控制、应用写入、审批型下载和定时任务管理工具。任务使用账号允许模型，复核当前策略并计入共享 UTC 日配额。提醒推送只携带脱敏投递信息。[任务运行](../../packages/bot-runtime/src/engine/mastra-engine.ts) · [Bot 架构](../bot/architecture.md#133-无人值守定时任务)
 
+### Phase 3 Bot 调度 DSH 的边界
+
+- **固定 owner，无管理员旁路**：只有主机的 `exclusive` 固定 owner 才能为自己的主机开启 Bot 调度，而且必须在 App 中用设备证明亲自操作。管理员可以开关账号的 `dshDispatch` 权限，也可以随时撤销授权，但不能替他人开启。Gateway 签发租约、Bridge 准入、节点挂载工具和 App 展示四处各自复核授权，未授权的主机不会出现在 Prompt、工具结果、确认卡片、回执或 App 界面中。没有该权限的账号看不到任何 DSH 入口。
+- **职责与凭据**：节点只负责调度，代码修改、测试与提交由目标主机上的 DSH 执行。节点持 Ed25519 节点钥申请 25 秒的 `bot-dsh-lease`，不接触手机私钥、`business-lease` 或手机 `LocalBinding`。Bot 连接使用独立的 `/mobile/bot-v1` 路径和独立的连接预算，Bridge 按白名单只开放只读观测与 `session/create|send|stop`。审批、提问、权限模式、文件、Diff、开发预览和手机控制均不开放。宿主机审批只能由用户在工作台确认。
+- **传输**：`direct` 模式只拨号签名策略中的 Tailnet 端点，DNS 结果必须全部为 Tailnet 地址，在 TLS 握手阶段比对 SPKI pin，比对通过后才发送 HTTP 请求，拒绝重定向。`relay` 模式的节点只在回环地址监听（显式 `allowContainerBind` 时可绑定 `0.0.0.0` 并映射到宿主机 `127.0.0.1`），使用 256-bit 共享密钥常量时间校验并拒绝转发头。宿主机中继只接受规范 `*.ts.net` 目标与 SPKI pin，不解析业务帧。退权、超时或取消时，两端都立即关闭底层套接字。[传输实现](../../packages/bot-runtime/src/dsh-transport.ts)
+- **确认与防重放**：派发和停止工具必须经确认卡片，卡片摘要同时绑定参数和执行前核实的主机、授权代次、单 Bot 开关修订、工作区与会话，批准一次只能执行一次。确认后、执行前再次核实目标，状态变化时不执行。写操作结果未知时返回 `dsh/result-unknown`，不自动重放。主机离线时 Prompt 要求先告知用户其他在线主机，经用户确认后才能改用备选主机，禁止静默切换。
+- **退权时限**：撤销授权、关闭账号权限、主机模式变化或固定 owner 变化时，Gateway 立即拒绝签发租约，Bridge 在收到新策略时关闭 Bot 连接，空闲连接每秒复核一次，租约最长 25 秒，因此在途调用最晚 30 秒内中断。节点收到新策略后中止该账号在途的 DSH 操作，并收回相关确认卡片的可见性。无人值守定时任务不挂载任何 DSH 工具。
+
 ## APK 分发服务
 
 默认分发进程的 HTTPS 只允许 `GET /health` 和 `GET/HEAD /v1/updates/apk/*`；本机 Bearer 管理仅能读状态、审计与旧分发库存。旧分发写路由返回 410。平台进程经受信 HTTPS origin 提供 Cookie 会话，管理员写操作同时检查当前角色、Origin 和 CSRF。可选独立 HTTPS 分发监听器只公开健康和更新读取。业务入口在 Bridge，它重验当前平台授权和本机策略。

@@ -1,0 +1,76 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { botDshGrantChange, canShowBotDshHosts, openBotDshReceipt } from "../src/store/bot-dsh-view.ts";
+import { formatBotConfirmation, getBotConfirmationActions } from "../src/ui/codex/bot-ui-helpers.ts";
+
+const nodeId = "bn_" + "1".repeat(32);
+const hostId = "h_" + "2".repeat(32);
+const otherHostId = "h_" + "3".repeat(32);
+const registrationId = "reg_AAAAAAAAAAAAAAAAAAAAAA";
+const host = { hostId, displayName: "Studio", displayAlias: "Work", status: "revoked", grantEpoch: 2, revision: 4 };
+const directory = { nodeId, hosts: [host] };
+const receipt = { hostId, hostName: "Studio", workspaceName: "Project", sessionId: "session-42" };
+
+test("connector hub hides DSH until a current host directory and any explicit Bot both authorize it", () => {
+  const global = { current: true, hasBotTarget: false, botAuthorized: false };
+  const bot = { ...global, hasBotTarget: true, activeNodeId: nodeId };
+  assert.equal(canShowBotDshHosts(null, global), false);
+  assert.equal(canShowBotDshHosts({ nodeId, hosts: [] }, global), false);
+  assert.equal(canShowBotDshHosts(directory, { ...global, current: false }), false);
+  assert.equal(canShowBotDshHosts(directory, global), true);
+  assert.equal(canShowBotDshHosts(directory, bot), false);
+  assert.equal(canShowBotDshHosts(directory, { ...bot, botAuthorized: true }), true);
+  assert.equal(canShowBotDshHosts(directory, { ...bot, botAuthorized: true, activeNodeId: "bn_" + "4".repeat(32) }), false);
+  assert.deepEqual(botDshGrantChange(directory, hostId, true, registrationId), {
+    nodeId, hostId, enabled: true, expectedRevision: 4, registrationId,
+  });
+  assert.equal(botDshGrantChange(directory, hostId, false, registrationId), null);
+  assert.equal(botDshGrantChange(directory, otherHostId, true, registrationId), null);
+});
+
+test("DSH dispatch and stop confirmations show exact target fields and never offer turn-wide approval", () => {
+  const confirmation = {
+    toolName: "bot_dsh_dispatch", allowTurnGrant: true, argsPreview: {
+      ...receipt, action: "send_to_session", sessionName: "Release tests", instruction: "Run the test suite\nRecord the result",
+    },
+  };
+  const dispatch = formatBotConfirmation(confirmation);
+  assert.equal(dispatch.title, "续发至 DSH 会话");
+  assert.deepEqual(dispatch.rows.map(({ value }) => value), [receipt.hostName, hostId, receipt.workspaceName,
+    receipt.sessionId, "Release tests", "Run the test suite\nRecord the result"]);
+  assert.equal(getBotConfirmationActions(confirmation).allowTurnGrant, false);
+  const stop = { toolName: "bot_dsh_stop", allowTurnGrant: true, argsPreview: { ...receipt, action: "stop" } };
+  assert.equal(formatBotConfirmation(stop).title, "停止 DSH 回合");
+  assert.equal(getBotConfirmationActions(stop).turnGrantLabel, undefined);
+  assert.equal(formatBotConfirmation({ ...stop, argsPreview: { ...stop.argsPreview, sessionId: undefined } }).approvalDisabled, true);
+  assert.equal(formatBotConfirmation({ ...confirmation, argsPreview: { ...confirmation.argsPreview, action: "create_and_send", sessionId: undefined } }).title,
+    "新建 DSH 会话并派发");
+  assert.equal(getBotConfirmationActions({ ...confirmation, toolName: "bot_computer_exec" }).allowTurnGrant, true);
+});
+
+test("receipt navigation opens only the exact host, registration, and managed workbench session", async () => {
+  let active = { hostId, registrationId };
+  let sessionId = receipt.sessionId;
+  let current = true;
+  let pending;
+  let resolve;
+  const business = {
+    openHostSession: (target, isCurrent) => {
+      assert.equal(isCurrent(), true);
+      assert.deepEqual(target, { hostId, displayName: receipt.hostName, sessionId: receipt.sessionId, registrationId });
+      return pending ?? Promise.resolve({ ok: true });
+    },
+    getSnapshot: () => ({ active, sessionId }),
+  };
+  assert.equal(await openBotDshReceipt(business, receipt, registrationId, () => current), "opened");
+  active = { hostId: otherHostId, registrationId };
+  assert.equal(await openBotDshReceipt(business, receipt, registrationId, () => current), "unavailable");
+  active = { hostId, registrationId };
+  sessionId = "different-session";
+  assert.equal(await openBotDshReceipt(business, receipt, registrationId, () => current), "unavailable");
+  pending = new Promise(done => { resolve = done; });
+  const attempt = openBotDshReceipt(business, receipt, registrationId, () => current);
+  current = false;
+  resolve({ ok: true });
+  assert.equal(await attempt, "stale");
+});

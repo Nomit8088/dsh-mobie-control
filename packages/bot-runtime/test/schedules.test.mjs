@@ -627,6 +627,7 @@ describe("M1 MastraEngine schedules, multi-user isolation, asUserTurn, and confi
     const engine = new MastraEngine({
       config, ledger, admission, sandbox: new BotSandboxFs(dir), modelResolver: () => model,
       schedulerTickIntervalMs: 50,
+      dshDispatch: new Proxy({}, { get: () => () => { throw new Error("Unattended turns must never reach DSH dispatch"); } }),
       onSchedulePrepareDecision: event => scheduleEvents.push(event),
       onScheduleError: event => scheduleEvents.push(event),
       onScheduleFinish: event => scheduleEvents.push(event),
@@ -683,7 +684,8 @@ describe("M1 MastraEngine schedules, multi-user isolation, asUserTurn, and confi
         .catch(error => { throw new Error(`Observed ${observed.length} model calls and ${JSON.stringify(scheduleEvents)}`, { cause: error }); });
       const mounted = new Map(observed[0].tools.map(tool => [tool.name, tool.inputSchema]));
       for (const name of Object.keys(readRequests)) assert.ok(mounted.has(name), `Expected scheduled tool ${name}`);
-      for (const name of ["bot_gitlab_write", "bot_obsidian_write", "bot_schedule_create", "mcp_test", "bot_external_cli"]) {
+      for (const name of ["bot_gitlab_write", "bot_obsidian_write", "bot_schedule_create", "mcp_test", "bot_external_cli",
+        "bot_dsh_read", "bot_dsh_dispatch", "bot_dsh_stop"]) {
         assert.equal(mounted.has(name), false);
       }
       assert.deepEqual(mounted.get("bot_google_workspace").properties.action.enum, ["search", "read"]);

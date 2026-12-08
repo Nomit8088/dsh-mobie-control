@@ -69,6 +69,7 @@ export interface PolicyApplyDiff {
     readonly connectorsDisabledAccounts: readonly string[];
     readonly enterpriseConnectorsDisabledAccounts: readonly string[];
     readonly intranetConnectorsDisabledAccounts: readonly string[];
+    readonly dshDispatchDisabledAccounts: readonly string[];
     readonly revokedRegistrations: ReadonlyArray<{
         readonly accountId: string;
         readonly registrationId: string;

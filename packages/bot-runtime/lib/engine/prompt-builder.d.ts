@@ -32,6 +32,7 @@ export interface AgentPromptInput {
     readonly webGuidance?: string;
     readonly attachmentGuidance?: string;
     readonly computerGuidance?: string;
+    readonly dshGuidance?: string;
     readonly unattended?: boolean;
 }
 /**

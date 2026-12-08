@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- Phase 3 Bot 调度 DSH 主机（SQLite schema 18，自 17 无损新增 `platform_bot_dsh_endpoints` 与 `platform_bot_host_grants`）。账号权限新增 `dshDispatch`，只对上报 `capabilities.dshDispatch` 的节点签发。新增 App 设备证明接口 `GET /api/v1/app/bot-dsh/hosts`、`POST /api/v1/app/bot-dsh/grants`（CAS）和节点证明接口 `POST /api/v1/bot-nodes/dsh-leases`，签发最长 25 秒的 `bot-dsh-lease`。授权只能由主机的 `exclusive` 固定 owner 本人开启，管理员可在账号详情撤销，但不能代为开启。权限、所有权或节点变化时自动撤销并推进代次。签名策略只在存在授权时附带 `botHostGrants` / `dshHosts`。`dsh` 域旧 leaf 钥缺少新 purpose 时，规划器自动补签带该 purpose 的新 leaf 钥。[平台协议](../../docs/shared/platform.md#bot--dsh-逐机调度授权)
+
 - Phase 2 在 SQLite schema 17 上扩展 Bot 账号权限与节点报告。账号详情与管理 API 增加 `enterpriseConnectors`、`intranetConnectors`，节点报告与「Bot 与节点」支持 GitLab、CTeam 和 Obsidian 能力。签名策略仅向已上报 Phase 2 能力字段的节点下发已开启的新权限。连接凭据和操作由 Bot 节点处理。[平台接口](../../docs/shared/platform.md#应用连接器与节点边界)
 - 新增 Admin 专属 Mac mini 电脑控制权限门控（`permissions.computer?: boolean`，无破坏性 Schema 迁移，兼容 Schema 17）：`POST /api/v1/admin/bot-accounts/<accountId>` 与账号详情「Bot 权限」表单仅在目标账号为 `admin` 且节点上报 `capabilities.computer === true` 时显示并允许开启「电脑控制（仅 Admin）」，非管理员账号一律拒绝（`403 permission/denied`）；未开启时在 `BotNodePolicySnapshot` 序列化中省略该字段。[Mac 电脑控制设计](../../docs/bot/mac-computer.md)
 - 彻底剥离 Gateway 侧 GitHub App 连接器逻辑（SQLite schema 升级至 17，迁移自动删除 `platform_connections`、`platform_connection_attempts` 与 `platform_connection_grants` 表）：移除 `/api/v1/app/connections`、`/api/v1/connectors/github/callback`、`/api/v1/bot-nodes/connections/search` 及 `CETUS_GITHUB_APP_*` / `CETUS_CONNECTOR_ENCRYPTION_KEY_FILE` 配置；保留账号级 `accountPolicy.permissions.connectors` 总开关，所有应用连接器（GitHub `gh` CLI、Google、飞书、企业微信）与自定义远程 MCP 统一迁至 Bot 节点侧运行。[连接器边界](../../docs/gateway/operations.md#应用连接器架构说明) · [Bot 连接器架构](../../docs/bot/architecture.md#11-连接应用)

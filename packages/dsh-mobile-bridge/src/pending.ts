@@ -852,6 +852,11 @@ export class PendingManager {
     return { revision, items };
   }
 
+  /** Pending counts for the Bot workbench, without prompts or action coordinates. */
+  botSnapshot(): { items: { sessionId: string; kind: PendingRecord["kind"] }[] } {
+    return { items: Array.from(this.live.values(), ({ sessionId, kind }) => ({ sessionId, kind })) };
+  }
+
   sendScoped(connection: MobileSink, frame: OutboundFrame, sessionId: string, canRead: (sessionId: string) => boolean): void {
     if (!canRead(sessionId)) return;
     if (frame.t === "approval/request" || frame.t === "question/request") {

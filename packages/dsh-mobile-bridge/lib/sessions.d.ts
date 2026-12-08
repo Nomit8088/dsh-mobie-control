@@ -274,7 +274,7 @@ export declare class SessionService {
         workspaceId?: string;
         cwd?: string;
         agentPreset?: string;
-    }, preserveCandidate?: boolean): Promise<{
+    }, preserveCandidate?: boolean, authorize?: () => void): Promise<{
         sessionId: string;
         agentPreset?: string;
         workspaceId?: string;
@@ -282,7 +282,7 @@ export declare class SessionService {
     rename(args: {
         sessionId: string;
         title: string;
-    }): Promise<{
+    }, authorize?: () => void): Promise<{
         title: string;
         seq: number;
     }>;

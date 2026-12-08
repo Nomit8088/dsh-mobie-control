@@ -19,6 +19,31 @@ export const BOT_TABLES = [
     'platform_bot_push_deliveries',
     'platform_bot_webhook_deliveries',
 ];
+export const BOT_DSH_SCHEMA = `
+  CREATE TABLE platform_bot_dsh_endpoints (
+    host_id TEXT PRIMARY KEY REFERENCES platform_control_hosts(host_id),
+    endpoint TEXT NOT NULL,
+    tls_spki_sha256_b64 TEXT NOT NULL
+  ) STRICT;
+  CREATE TABLE platform_bot_host_grants (
+    account_id TEXT NOT NULL REFERENCES platform_users(account_id),
+    node_id TEXT NOT NULL REFERENCES platform_bot_nodes(node_id),
+    host_id TEXT NOT NULL REFERENCES platform_control_hosts(host_id),
+    status TEXT NOT NULL CHECK (status IN ('enabled', 'revoked')),
+    grant_epoch INTEGER NOT NULL CHECK (grant_epoch > 0),
+    revision INTEGER NOT NULL CHECK (revision > 0),
+    account_epoch INTEGER NOT NULL,
+    host_epoch INTEGER NOT NULL,
+    membership_epoch INTEGER NOT NULL,
+    node_epoch INTEGER NOT NULL,
+    actor_id TEXT NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (account_id, node_id, host_id)
+  ) STRICT;
+  CREATE INDEX platform_bot_host_grants_host ON platform_bot_host_grants(host_id, status);
+  CREATE INDEX platform_bot_host_grants_node ON platform_bot_host_grants(node_id, status);
+`;
+export const BOT_DSH_TABLES = ['platform_bot_dsh_endpoints', 'platform_bot_host_grants'];
 export const BOT_MANAGEMENT_TABLES = [
     'platform_bot_node_catalogs',
     'platform_bot_account_policies',

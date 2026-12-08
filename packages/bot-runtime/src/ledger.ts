@@ -10,6 +10,7 @@ import {
   isBotPersonaPreset,
   isBotTurnSources,
   parseBotComputerSettings,
+  parseBotDshDispatches,
   type BotAccountUsageItem,
   type BotComputerExecPolicy,
   type BotComputerSettings,
@@ -600,6 +601,14 @@ export class BotLedger {
         exec_policy TEXT NOT NULL DEFAULT 'smart' CHECK (exec_policy IN ('smart', 'auto_safe', 'always_ask')),
         revision INTEGER NOT NULL DEFAULT 1,
         updated_at INTEGER NOT NULL,
+        PRIMARY KEY (bot_id, account_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS bot_dsh_dispatch_settings (
+        bot_id TEXT NOT NULL,
+        account_id TEXT NOT NULL,
+        enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
+        revision INTEGER NOT NULL,
         PRIMARY KEY (bot_id, account_id)
       );
 
@@ -1417,7 +1426,7 @@ export class BotLedger {
   recordTurnEvidence(
     turnId: string,
     messageId: string,
-    evidence: Pick<BotHistoryItem, "sources" | "connectorHints" | "memoryEvents">,
+    evidence: Pick<BotHistoryItem, "sources" | "connectorHints" | "memoryEvents" | "dshDispatches">,
   ): void {
     this.#db.prepare(`
       INSERT INTO turn_evidence (turn_id, message_id, evidence_json) VALUES (?, ?, ?)
@@ -1426,7 +1435,7 @@ export class BotLedger {
   }
 
   readTurnEvidence(botId: string, accountId: string, threadId: string, messageIds: readonly string[]) {
-    const evidence = new Map<string, Pick<BotHistoryItem, "sources" | "connectorHints" | "memoryEvents">>();
+    const evidence = new Map<string, Pick<BotHistoryItem, "sources" | "connectorHints" | "memoryEvents" | "dshDispatches">>();
     if (messageIds.length === 0) return evidence;
     const placeholders = messageIds.map(() => "?").join(", ");
     const rows = this.#db.prepare(`
@@ -1435,8 +1444,10 @@ export class BotLedger {
       WHERE t.bot_id = ? AND t.account_id = ? AND t.thread_id = ? AND e.message_id IN (${placeholders})
     `).all(botId, accountId, threadId, ...messageIds) as Array<{ message_id: string; evidence_json: string }>;
     for (const row of rows) {
-      const item = JSON.parse(row.evidence_json) as { sources?: unknown; connectorHints?: unknown; memoryEvents?: unknown };
+      const item = JSON.parse(row.evidence_json) as Record<string, unknown>;
+      const dshDispatches = parseBotDshDispatches(item.dshDispatches);
       evidence.set(row.message_id, {
+        ...(dshDispatches?.length ? { dshDispatches } : {}),
         ...(isBotTurnSources(item.sources) ? { sources: item.sources } : {}),
         ...(isBotConnectorHints(item.connectorHints) ? { connectorHints: item.connectorHints } : {}),
         ...(isBotMemoryChangeEvents(item.memoryEvents) ? { memoryEvents: item.memoryEvents } : {}),
@@ -2246,6 +2257,18 @@ export class BotLedger {
     });
   }
 
+  getDshDispatchSettings(botId: string, accountId: string): { enabled: boolean; revision: number } {
+    const row = this.#db.prepare(`SELECT enabled, revision FROM bot_dsh_dispatch_settings WHERE bot_id = ? AND account_id = ?`)
+      .get(botId, accountId) as { enabled: number; revision: number } | undefined;
+    return { enabled: row?.enabled === 1, revision: row?.revision ?? 0 };
+  }
+
+  setDshDispatchEnabled(botId: string, accountId: string, enabled: boolean): void {
+    this.#db.prepare(`INSERT INTO bot_dsh_dispatch_settings (bot_id, account_id, enabled, revision) VALUES (?, ?, ?, 1)
+      ON CONFLICT(bot_id, account_id) DO UPDATE SET enabled = excluded.enabled, revision = revision + 1
+      WHERE enabled <> excluded.enabled`).run(botId, accountId, enabled ? 1 : 0);
+  }
+
   // -------------------------------------------------------------------------
   // Confirmation card leases (strongly bound, single-use, TTL)
   // -------------------------------------------------------------------------
@@ -2655,6 +2678,7 @@ export class BotLedger {
     this.runTransaction(() => {
       this.#db.prepare("DELETE FROM user_model_prefs WHERE bot_id = ? AND account_id = ?").run(botId, accountId);
       this.#db.prepare("DELETE FROM bot_computer_settings WHERE bot_id = ? AND account_id = ?").run(botId, accountId);
+      this.#db.prepare("DELETE FROM bot_dsh_dispatch_settings WHERE bot_id = ? AND account_id = ?").run(botId, accountId);
       // Account-level daily usage (account_daily_usage), L1 account_memories, and account_skills
       // are intentionally preserved across single-Bot deletions!
       this.#db.prepare("DELETE FROM turn_intents WHERE bot_id = ? AND account_id = ?").run(botId, accountId);
@@ -2679,6 +2703,7 @@ export class BotLedger {
     this.runTransaction(() => {
       this.#db.prepare("DELETE FROM user_model_prefs WHERE account_id = ?").run(accountId);
       this.#db.prepare("DELETE FROM bot_computer_settings WHERE account_id = ?").run(accountId);
+      this.#db.prepare("DELETE FROM bot_dsh_dispatch_settings WHERE account_id = ?").run(accountId);
       this.#db.prepare("DELETE FROM turn_intents WHERE account_id = ?").run(accountId);
       this.#db.prepare("DELETE FROM confirmations WHERE account_id = ?").run(accountId);
       this.#db

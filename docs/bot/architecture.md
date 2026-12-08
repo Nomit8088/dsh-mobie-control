@@ -1,6 +1,6 @@
 # 独立 Bot 运行时与双轨权限模型架构设计
 
-本文记录独立 Bot 运行时、工作台与 Bot 的权限模型，以及各阶段实现与验收。M0–M4 落地 `/bot/v1` 线协议、`ledger.sqlite`、只读隔离浏览器、Gateway 双轨控制面及零正文推送，并在 Android 提供双形态首页和免 Tailnet 的 Bot 会话。M4.5 增加个人 Bot 自建，账号级治理随后在 Gateway v16 引入。当前 Gateway schema 为 17。Phase 2 在 Phase 1 基线 `200f7ab` 上接入应用连接器和无人值守只读能力，真实环境验收见[功能现状](../shared/feature-matrix.md#phase-2-验收状态)。[系统架构](../shared/architecture.md) · [公网平台协议](../shared/platform.md) · [安全与权限](../shared/security.md)
+本文记录独立 Bot 运行时、工作台与 Bot 的权限模型，以及各阶段实现与验收。M0–M4 落地 `/bot/v1` 线协议、`ledger.sqlite`、只读隔离浏览器、Gateway 双轨控制面及零正文推送，并在 Android 提供双形态首页和免 Tailnet 的 Bot 会话。M4.5 增加个人 Bot 自建，账号级治理随后在 Gateway v16 引入。当前 Gateway schema 为 18。Phase 2 在 Phase 1 基线 `200f7ab` 上接入应用连接器和无人值守只读能力。Phase 3 在 `2c982d9` 上接入 Bot 调度 DSH 主机（见 [§14](#14-phase-3bot-调度-dsh-开发主机)）。真实环境验收见[功能现状](../shared/feature-matrix.md#phase-3-验收状态)。[系统架构](../shared/architecture.md) · [公网平台协议](../shared/platform.md) · [安全与权限](../shared/security.md)
 
 - **日期**：2026-12-01
 - **适用范围**：新增独立模块 `packages/bot-runtime`（规划为独立第四产品 `bot/vX.Y.Z`），以及 `packages/mobile-protocol`、`packages/gateway`、`apps/mobile`（含 Android 原生公网 WSS 通道增量）的对接；`packages/dsh-mobile-bridge` 保持零改动。
@@ -686,3 +686,36 @@ Vault 副本按账号隔离。节点在连接、按需读取或手动同步时�
 ### 13.3 无人值守定时任务
 
 任务唤醒前复核账号、节点和 Bot 授权、话题归属与日配额，从账号白名单选用当前模型。模型仅装配当前任务获准的基础只读工具和显式允许的连接器读工具。原有公开搜索、网页读取与受控只读浏览器按各自权限保留。对已授权、已连接且为当前 Bot 开启的应用，只开放 Google Workspace 搜索/读取、QQ 邮箱文件夹和邮件列表/搜索/读取、GitLab、CTeam 与 Obsidian 的只读工具。Obsidian 读取可拉取快进更新到节点副本。任务零挂载第三方 CLI、平台预配或用户自定义 MCP、Mac 电脑控制、连接器写操作与审批型下载等工具。交互与定时任务共用账号 UTC 日配额，推送继续只发送脱敏的零正文投递信息。[任务运行与工具装配](../../packages/bot-runtime/src/engine/mastra-engine.ts) · [安全边界](../shared/security.md#phase-2-连接器出站与无人值守边界)
+
+## 14. Phase 3：Bot 调度 DSH 开发主机
+
+Bot 只负责理解需求、整理上下文和调度。修改代码、运行测试、审查 Diff 和提交都由目标主机上的 DSH 执行，宿主机审批仍由用户在工作台确认。本节说明节点侧的组成，授权与线协议见[平台协议](../shared/platform.md#bot--dsh-逐机调度授权)与[业务协议](../shared/protocol.md#bot-dsh-调度协议)，安全边界见[安全模型](../shared/security.md#phase-3-bot-调度-dsh-的边界)。
+
+### 14.1 四层门禁
+
+| 层 | 条件 |
+| --- | --- |
+| Gateway | 账号 `permissions.dshDispatch`、节点 `capabilities.dshDispatch`、主机固定 owner 本人开启的 `platform_bot_host_grants` 记录，以及 Bridge ACK 过的签名策略 |
+| Bridge | 持久化策略为 `exclusive`，租约账号即 owner，`botHostGrant` 的代次与租约一致，双向持钥证明，方法白名单 |
+| 节点 | 握手时协商 `bot/v1/dsh-dispatch` 并在上下文中宣告 `dshDispatch`，单 Bot 开关（默认关闭），签名策略中的 `dshHosts`，在交互回合中才挂载工具 |
+| App | 同时检查能力位、上下文字段和设备证明目录，目录为空时隐藏全部入口 |
+
+满足条件时，Prompt 第 4 层的连接器摘要中会出现「DSH development hosts」状态，`requiredConnectors: ["dsh"]` 的 Skill 才可见。[连接器状态](../../packages/bot-runtime/src/connector-status.ts) · [Skill 授权](../../packages/bot-runtime/src/skills.ts)
+
+### 14.2 工具与确认
+
+| 工具 | 确认 | 动作 |
+| --- | --- | --- |
+| `bot_dsh_read` | 免确认 | `list_hosts`（并发探测，每台独立超时，单台离线不拖慢其他主机）、`list_workspaces`、`list_sessions`（运行中 / 空闲 / 待审批）、`get_session_summary`（最近 8 条文本，截断并脱敏常见密钥格式） |
+| `bot_dsh_dispatch` | 必须确认 | `create_and_send`（`hostId` + `workspaceId` 或已登记的 `cwd`，可选标题）、`send_to_session`（续发到已有会话） |
+| `bot_dsh_stop` | 必须确认 | 停止指定会话当前正在运行的回合 |
+
+`beforeApproval` 阶段会连接目标主机，核实工作区或会话存在，然后生成卡片。确认后、执行前，节点再次核实账号权限、授权代次、单 Bot 开关修订和目标，并按卡片摘要逐次消费批准。主机离线、目标变化或连接失败时不生成卡片或不执行。派发成功后，回执写入回合证据，通过 `dshDispatches` 发给 App，App 据此显示「前往工作台查看会话」卡片。无人值守定时任务不挂载任何 DSH 工具。[调度服务](../../packages/bot-runtime/src/dsh-dispatch.ts) · [工具定义](../../packages/bot-runtime/src/capabilities/dsh-dispatch.ts)
+
+### 14.3 离线备选主机
+
+用户想用的主机离线时，Prompt 要求 Bot 先汇报其他已授权在线主机及其工作区，等用户选定目标并批准该主机的确认卡片后才派发，禁止静默切换主机。回环集成测试覆盖了这一流程：办公主机离线时不生成卡片，改用备选主机后生成指向备选主机的卡片，摘要被篡改时拒绝，批准后只能执行一次。[集成测试](../../packages/bot-runtime/test/gateway-e2e.test.mjs)
+
+### 14.4 传输
+
+`direct` 与 `relay` 两种模式共用 `DshSocket` 文本帧接口，部署配置见[节点部署](../../deploy/bot-runtime/README.md#dsh-开发主机调度可选)。`relay` 沿用[电脑控制](mac-computer.md)已验证的回环反向连接方式：Colima `vz` 容器无法直连 Tailnet，因此由宿主机中继进程主动连入容器回环端口，再代为建立带 pin 校验的 TLS 连接。

@@ -216,12 +216,24 @@ export class TrustAuthority {
         const plan = planTrustRotation({ now, keys: this.plannerKeys(rows), keysetIssuedAt: current?.payload.issuedAt ?? null,
           keysetExpiresAt: current?.payload.expiresAt ?? null, documentStale: this.documentStale(rows, current) });
         for (const g of plan.generate) this.generate(now, g.domain, g, actor);
+        // Publish a fresh kid when a domain adds purposes. Previously published descriptors stay immutable.
+        let purposeUpgrade = false;
+        const generated = this.rows();
+        for (const domain of TRUST_DOMAINS) {
+          const hasCurrentPurposeSet = generated.some(row => row.domain === domain && row.state === 'published'
+            && row.revoked_at === null && row.not_before <= now && now <= row.sign_until
+            && TRUST_DOMAIN_PURPOSES[domain].every(purpose => (JSON.parse(row.purposes) as string[]).includes(purpose)));
+          if (!hasCurrentPurposeSet) {
+            this.generate(now, domain, trustKeyWindows(now), actor);
+            purposeUpgrade = true;
+          }
+        }
         for (const kid of plan.retire) {
           this.store.db.prepare("UPDATE trust_keys SET state='retired', private_key='' WHERE kid=?").run(kid);
           this.leafCache.delete(kid);
           this.store.audit(now, 'trust.key.retired', actor, kid);
         }
-        if (plan.resign) { rows = this.rows(); this.publishDocument(now, rows); }
+        if (plan.resign || purposeUpgrade) { rows = this.rows(); this.publishDocument(now, rows); }
         this.store.db.prepare(`INSERT INTO trust_planner(singleton, last_run_at, last_ok_at, last_error, alert_level, alert_changed_at) VALUES (1, ?, ?, NULL, 'green', NULL)
           ON CONFLICT(singleton) DO UPDATE SET last_run_at=excluded.last_run_at, last_ok_at=excluded.last_ok_at, last_error=NULL`).run(now, now);
         const status = this.statusAt(now);
@@ -306,7 +318,7 @@ export class TrustAuthority {
    * Active leaf for a domain, inside the caller's transaction. Records the
    * signed-object high-water for status display.
    */
-  signingKey(domain: TrustDomain, now: number, lifetime: { issuedAt: number; expiresAt: number }, backdated = false):
+  signingKey(domain: TrustDomain, now: number, lifetime: { issuedAt: number; expiresAt: number }, purpose: string, backdated = false):
     { kid: string; privateKey: KeyObject; verifyUntil: number } {
     this.requireRoot();
     const rows = this.rows();
@@ -314,7 +326,7 @@ export class TrustAuthority {
     if (!document) throw new SigningUnavailableError('no-active-key');
     // Newest key that is inside its signing period now AND whose window admits the object's issuedAt
     // (a policy queued just before a rotation is still signed by the key of its issuance era).
-    const candidates = this.plannerKeys(rows).filter(k => document.payload.keys.some(d => d.kid === k.kid)
+    const candidates = this.plannerKeys(rows).filter(k => document.payload.keys.some(d => d.kid === k.kid && d.purposes.includes(purpose))
       && !document.payload.revokedKeys.includes(k.kid) && (backdated || k.notBefore <= lifetime.issuedAt)
       && lifetime.issuedAt <= k.signUntil && lifetime.expiresAt <= k.verifyUntil);
     const active = selectTrustSigningKey(candidates, domain, now);

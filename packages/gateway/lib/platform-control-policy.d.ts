@@ -20,6 +20,7 @@ export declare function assembleHostPolicySnapshot(input: {
     revokedLoginSessions: LoginRevocation[];
     fixedOwnerDomainId: string | undefined;
     policySigningDeadline: number;
+    botHostGrants: NonNullable<HostPolicySnapshot['botHostGrants']>;
 }): HostPolicySnapshot | null;
 export declare function evaluateLeaseSubject(input: {
     account: AccountRow;

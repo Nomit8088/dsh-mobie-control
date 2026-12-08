@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { Keyboard, Pressable, ScrollView, Text, View } from "react-native";
+import { AppState, Keyboard, Pressable, ScrollView, Text, View } from "react-native";
 import {
   BOT_CAP_CLI_CONNECTORS,
   BOT_CAP_GOOGLE_CONNECTION,
@@ -9,6 +9,7 @@ import {
   type BotCliConnector,
   type BotContextV1,
   type BotCTeamConnection,
+  type BotDshHostsDirectory,
   type BotGitLabConnection,
   type BotGoogleConnection,
   type BotGoogleService,
@@ -20,6 +21,8 @@ import {
 
 import type { PlatformAccountClient } from "../agent/platform-account.ts";
 import type { PlatformSessionRecord } from "../contracts/platform-session.ts";
+import { platformGenerationMatches } from "../contracts/platform-transport.ts";
+import { canShowBotDshHosts } from "../store/bot-dsh-view.ts";
 import { useAppStore } from "../store/AppStoreProvider.tsx";
 import type { BotAppConnector, BotStore, BotStoreSnapshot } from "../store/bot-store.ts";
 import { ConnectorIcon, type ConnectorIconKind } from "../ui/codex/ConnectorIcon.tsx";
@@ -37,6 +40,8 @@ import {
 import { BotAppConnectionScreen } from "./BotAppConnectionScreen.tsx";
 import { BOT_APP_CONNECTOR_CATALOG, isBotAppConnector, visibleBotAppConnectors } from "./bot-app-connector-catalog.ts";
 import { BotCliConnectionScreen } from "./BotCliConnectionScreen.tsx";
+import { BOT_DSH_HOSTS_TITLE, BotDshHostsScreen } from "./BotDshHostsScreen.tsx";
+import { ComputerIcon } from "../ui/codex/ComputerIcon.tsx";
 import { BotGoogleConnectionScreen } from "./BotGoogleConnectionScreen.tsx";
 import { BotMailConnectionScreen } from "./BotMailConnectionScreen.tsx";
 import { BotMcpConnectionScreen } from "./BotMcpConnectionScreen.tsx";
@@ -212,13 +217,18 @@ function pickTransportTarget(
   return null;
 }
 
-export function BotConnectorSettingsRows({ onOpen }: { onOpen: (route: BotConnectorRoute) => void }) {
+export function BotConnectorSettingsRows({ onOpen, dshAuthorized = false }: {
+  onOpen: (route: BotConnectorRoute) => void;
+  dshAuthorized?: boolean;
+}) {
   return (
-    <SheetRow
-      title="连接应用"
-      note="管理账号连接和此 Bot 的应用权限"
-      onPress={() => onOpen({})}
-    />
+    <>
+      <SheetRow title="连接应用" note="管理账号连接和此 Bot 的应用权限" onPress={() => onOpen({})} />
+      {dshAuthorized ? (
+        <SheetRow icon={<ComputerIcon />} title={BOT_DSH_HOSTS_TITLE} note="管理此 Bot 的派发开关与电脑授权"
+          onPress={() => onOpen({ initialConnectorId: "dsh" })} />
+      ) : null}
+    </>
   );
 }
 
@@ -266,17 +276,72 @@ export function AppConnectionsModal({ client, target, initialConnectorId, onClos
     if (!scope || scope !== openedScope) onClose();
   }, [onClose, openedScope, scope]);
 
-  if (!session || scope !== openedScope) return null;
-
-  const pageKey = JSON.stringify([registration?.registrationId, registration?.epoch, resolvedTarget?.nodeId, resolvedTarget?.botId, selectedPage]);
   const active = botSnapshot?.active;
   const context = active && resolvedTarget && active.nodeId === resolvedTarget.nodeId && active.botId === resolvedTarget.botId
     && active.connectionState === "connected" ? active.context : null;
+  const dshBotAuthorized = !!context && botStore?.isCurrentDshConnection(context) === true;
+  const hasBotTarget = !!target;
+  const dshContext = hasBotTarget && dshBotAuthorized ? context : null;
+  const activeNodeId = context?.nodeId;
+  const [dshAuthorization, setDshAuthorization] = useState<{
+    directory: BotDshHostsDirectory; registration: typeof registration; context: BotContextV1 | null;
+  } | null>(null);
+  const [dshRefresh, setDshRefresh] = useState(0);
+  const [foreground, setForeground] = useState(() => AppState.currentState === "active");
+  const isCurrentDsh = useCallback(() => isCurrent() && AppState.currentState === "active"
+    && (!hasBotTarget || (!!dshContext && botStore?.isCurrentDshConnection(dshContext) === true)), [botStore, dshContext, hasBotTarget, isCurrent]);
+  const dshUnavailable = useCallback(() => {
+    setDshAuthorization(null);
+    setSelectedPage(page => page === "dsh" ? null : page);
+  }, []);
+  const refreshDsh = useCallback(() => {
+    setDshAuthorization(null);
+    setDshRefresh(tick => tick + 1);
+  }, []);
+  useEffect(() => {
+    const sub = AppState.addEventListener("change", state => {
+      if (state !== "active") setDshAuthorization(null);
+      setForeground(state === "active");
+    });
+    return () => sub.remove();
+  }, []);
+  useEffect(() => {
+    setDshAuthorization(null);
+    if (!registration || !foreground || !isCurrentDsh()) return;
+    const controller = new AbortController();
+    const generation = client.currentGeneration();
+    void client.listBotDshHosts(registration.registrationId, controller.signal).then(result => {
+      if (controller.signal.aborted || !isCurrentDsh()
+        || !platformGenerationMatches(generation, client.currentGeneration())) return;
+      if (result.ok && result.value.hosts.length > 0 && (!activeNodeId || result.value.nodeId === activeNodeId)) {
+        setDshAuthorization({ directory: result.value, registration, context: dshContext });
+      } else {
+        dshUnavailable();
+      }
+    }, () => { if (!controller.signal.aborted && isCurrentDsh()) dshUnavailable(); });
+    return () => controller.abort();
+  }, [activeNodeId, client, dshContext, dshRefresh, dshUnavailable, foreground, isCurrentDsh, registration]);
+
+  if (!session || scope !== openedScope) return null;
+
+  const dshDirectory = dshAuthorization?.registration === registration && dshAuthorization?.context === dshContext
+    ? dshAuthorization.directory : null;
+  const visibleDshDirectory = canShowBotDshHosts(dshDirectory, {
+    current: foreground && isCurrentDsh(), hasBotTarget, botAuthorized: dshBotAuthorized, activeNodeId,
+  }) ? dshDirectory : null;
+  const pageKey = JSON.stringify([registration?.registrationId, registration?.epoch, resolvedTarget?.nodeId, resolvedTarget?.botId, selectedPage]);
   const cteamAuthorized = !!context && isCurrent() && botStore?.isCurrentAppConnection("cteam", context) === true;
   const closeSubPage = () => {
     if (initialConnectorId) onClose();
     else setSelectedPage(null);
   };
+
+  if (selectedPage === "dsh" && visibleDshDirectory && registration) {
+    return <BotDshHostsScreen key={`${pageKey}:${dshContext?.leaseId ?? "account"}`} client={client}
+      initialDirectory={visibleDshDirectory} registrationId={registration.registrationId}
+      bot={dshContext && botStore && target ? { context: dshContext, store: botStore, name: target.displayName } : undefined}
+      isCurrent={isCurrentDsh} onUnavailable={dshUnavailable} onClose={() => { refreshDsh(); closeSubPage(); }} />;
+  }
 
   if (resolvedTarget && isBotAppConnector(selectedPage) && (selectedPage !== "cteam" || cteamAuthorized)) {
     return (
@@ -352,6 +417,8 @@ export function AppConnectionsModal({ client, target, initialConnectorId, onClos
       key={pageKey}
       store={botStore ?? null}
       target={resolvedTarget}
+      dshDirectory={visibleDshDirectory}
+      onRefreshDsh={refreshDsh}
       onOpenConnector={setSelectedPage}
       isCurrent={isCurrent}
       onClose={onClose}
@@ -384,9 +451,11 @@ function hostSummary(rawUrl: string): string {
   }
 }
 
-function ConnectorHubScreen({ store, target, onOpenConnector, isCurrent, onClose }: {
+function ConnectorHubScreen({ store, target, dshDirectory, onRefreshDsh, onOpenConnector, isCurrent, onClose }: {
   store: BotStore | null;
   target: ConnectionBotTarget | null;
+  dshDirectory: BotDshHostsDirectory | null;
+  onRefreshDsh: () => void;
   onOpenConnector: (id: BotConnectorScreenId) => void;
   isCurrent: () => boolean;
   onClose: () => void;
@@ -547,10 +616,14 @@ function ConnectorHubScreen({ store, target, onOpenConnector, isCurrent, onClose
 
   const connectedBuiltinsCount = resolvedBuiltins.filter(item => item.status === "connected").length;
   const connectedMcpCount = summary.mcp.filter(server => server.state === "ready").length;
-  const totalConnected = connectedBuiltinsCount + connectedMcpCount;
+  const totalConnected = connectedBuiltinsCount + connectedMcpCount + Number(dshDirectory?.hosts.some(host => host.status === "enabled") === true);
 
   const needle = query.trim().toLowerCase();
   const matchesSearch = (haystack: string) => !needle || haystack.toLowerCase().includes(needle);
+  const dshConnected = dshDirectory?.hosts.some(host => host.status === "enabled") === true;
+  const showDsh = dshDirectory !== null
+    && (category === "all" || category === "开发" || (category === "connected" && dshConnected))
+    && matchesSearch(`${BOT_DSH_HOSTS_TITLE} 工作台 ${dshDirectory.hosts.map(host => `${host.displayName} ${host.displayAlias ?? ""}`).join(" ")}`);
 
   const visibleBuiltins = resolvedBuiltins.filter(({ app, status }) => {
     const gitlabInstances = app.id === "gitlab" ? summary.gitlab.map(item => `${item.alias ?? ""} ${item.baseUrl}`).join(" ") : "";
@@ -590,11 +663,13 @@ function ConnectorHubScreen({ store, target, onOpenConnector, isCurrent, onClose
 
   const openConnector = (id: BotConnectorScreenId) => {
     if (id === "cteam" && (!context || !isCurrent() || !store?.isCurrentAppConnection("cteam", context))) return;
+    if (id === "dsh" && (!dshDirectory || !isCurrent())) return;
     Keyboard.dismiss();
     onOpenConnector(id);
   };
 
   const handleRefresh = () => {
+    onRefreshDsh();
     if (context) {
       setRefreshTick(t => t + 1);
     } else if (target) {
@@ -661,7 +736,7 @@ function ConnectorHubScreen({ store, target, onOpenConnector, isCurrent, onClose
     availableBuiltins.length === 0
     && visiblePresets.length === 0
     && unavailableBuiltins.length === 0
-    && !showMcpSection;
+    && !showMcpSection && !showDsh;
 
   return (
     <ConnectorPage
@@ -669,7 +744,7 @@ function ConnectorHubScreen({ store, target, onOpenConnector, isCurrent, onClose
       close
       onBack={goBack}
       refreshing={summary.loading}
-      onRefresh={target ? handleRefresh : undefined}
+      onRefresh={target || dshDirectory ? handleRefresh : undefined}
       headerExtension={categoryBar}
       trailing={
         headerBadgeLabel ? (
@@ -685,16 +760,20 @@ function ConnectorHubScreen({ store, target, onOpenConnector, isCurrent, onClose
           />
         ) : null
       }
-      footer={target ? <SearchField label="搜索应用和 MCP" value={query} onChangeText={setQuery} /> : null}
+      footer={target || dshDirectory ? <SearchField label="搜索应用和 MCP" value={query} onChangeText={setQuery} /> : null}
     >
-      {!target ? (
+      {showDsh ? (
+        <ConnectorAppRow icon="dsh" title={BOT_DSH_HOSTS_TITLE} subtitle="选择允许 Bot 派发任务的电脑"
+          status={dshConnected ? "connected" : "disconnected"} actionOverride="管理" onPress={() => openConnector("dsh")} />
+      ) : null}
+      {!target ? !dshDirectory ? (
         <ConnectorInfoCard>
           <View style={{ padding: metrics.space.lg, gap: metrics.space.sm }}>
             <Text style={text(fonts.body, { color: colors.text, weight: "600" })}>暂未发现可用服务</Text>
             <Hint>当前账号还没有可用的远程 Bot。创建或获批 Bot 后，即可在此统一管理账号级应用连接，全部 Bot 自动共享。</Hint>
           </View>
         </ConnectorInfoCard>
-      ) : (
+      ) : !showDsh ? <Hint>没有找到匹配的应用</Hint> : null : (
         <>
           {!context ? (
             <ConnectorInfoCard>
@@ -893,7 +972,7 @@ function ConnectorAppRow({
   actionOverride,
   onPress,
 }: {
-  icon: ConnectorIconKind;
+  icon: ConnectorIconKind | "dsh";
   title: string;
   subtitle: string;
   status: ItemStatus;
@@ -943,7 +1022,12 @@ function ConnectorAppRow({
         backgroundColor: pressed ? colors.bgRow : "transparent",
       })}
     >
-      <ConnectorIcon kind={icon} size={46} muted={unavailable} />
+      {icon === "dsh" ? (
+        <View style={{ width: 46, height: 46, borderRadius: 12, backgroundColor: colors.bgRow,
+          alignItems: "center", justifyContent: "center" }}>
+          <ComputerIcon size={25} color={colors.text} />
+        </View>
+      ) : <ConnectorIcon kind={icon} size={46} muted={unavailable} />}
       <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
         <Text
           numberOfLines={1}

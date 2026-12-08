@@ -145,6 +145,7 @@ export declare class PlatformControlClient {
             socketUrl: string;
             tlsSpkiSha256B64: string;
         };
+        botDshEndpoint?: string;
     }): Promise<{
         approval: string;
         hostId: string;

@@ -138,6 +138,9 @@ export declare class AuthorityStore {
     private generation;
     get commitGeneration(): number;
     private readonly reserveGeneration;
+    private readonly policyListeners;
+    onPolicyChange(listener: () => void): () => void;
+    private notifyPolicyChange;
     /** Set by `load()` when the snapshot + witness were both absent (first boot). */
     freshBoot: boolean;
     /**

@@ -7,7 +7,8 @@ import {
   PLATFORM_BOT_CONNECT_PATH, PLATFORM_BOT_NODE_CHALLENGES_PATH, PLATFORM_BOT_NODE_CONTROL_ACKS_PATH, PLATFORM_BOT_NODE_CONTROL_PATH,
   PLATFORM_BOT_NODE_PUSH_EVENTS_PATH, PLATFORM_BOT_NODE_REGISTER_PATH, PLATFORM_BOT_NODE_REPORT_PATH, PLATFORM_BOT_NODE_USAGE_PATH, PLATFORM_TRUST_KEYS_PATH,
   PLATFORM_APP_PERSONAL_BOTS_PATH, PLATFORM_APP_PERSONAL_BOT_OPERATIONS_PATH, PLATFORM_BOT_NODE_PERSONAL_SYNC_PATH,
-  parseBotPersonalMutation, parseBotPersonalNodeSyncRequest,
+  PLATFORM_APP_BOT_DSH_HOSTS_PATH, PLATFORM_APP_BOT_DSH_GRANTS_PATH, PLATFORM_BOT_NODE_DSH_LEASES_PATH,
+  parseBotDshEndpoint, parseBotDshGrantRequest, parseBotDshLeaseRequest, parseBotPersonalMutation, parseBotPersonalNodeSyncRequest,
   botCanonicalJson, isBotNodeId, isPlatformBase64url,
   parseBotConnectRequest, parseBotNodeChallengeRequest, parseBotNodeControlPollRequest, parseBotNodeHttpSignedProof,
   parseBotPushEventRequest, parseBotPushPreferencesRequest, parseBotPushResolveRequest, parseBotPushStatusRequest,
@@ -66,6 +67,8 @@ const proofRoutes = {
   '/api/v1/app/instances': ['app-register', 'GET', false],
   '/api/v1/app/registrations': ['app-register', 'GET', false],
   [PLATFORM_APP_BOTS_PATH]: ['app-register', 'GET', false],
+  [PLATFORM_APP_BOT_DSH_HOSTS_PATH]: ['app-register', 'GET', false],
+  [PLATFORM_APP_BOT_DSH_GRANTS_PATH]: ['app-register', 'POST', false],
   [PLATFORM_APP_PERSONAL_BOTS_PATH]: ['app-register', 'GET', false],
   [PLATFORM_APP_PERSONAL_BOT_OPERATIONS_PATH]: ['app-register', 'POST', false],
   [PLATFORM_APP_PROFILE_PATH]: ['app-register', 'GET', false],
@@ -98,6 +101,7 @@ const proofRoutes = {
 const botNodeRoutes: Record<string, readonly [BotNodeProofPurpose, 'POST' | 'GET']> = {
   [PLATFORM_BOT_NODE_REGISTER_PATH]: ['bot-node-register', 'POST'],
   [PLATFORM_BOT_NODE_REPORT_PATH]: ['bot-node-control', 'POST'],
+  [PLATFORM_BOT_NODE_DSH_LEASES_PATH]: ['bot-node-control', 'POST'],
   [PLATFORM_BOT_NODE_USAGE_PATH]: ['bot-node-control', 'POST'],
   [PLATFORM_BOT_NODE_PERSONAL_SYNC_PATH]: ['bot-node-control', 'POST'],
   [PLATFORM_BOT_NODE_CONTROL_PATH]: ['bot-node-control', 'GET'],
@@ -114,6 +118,7 @@ const isAppPushPath = (path: Target['path']) => path === PLATFORM_APP_PUSH_CHANN
 const isAppBotPushPath = (path: Target['path']) => path === PLATFORM_APP_BOT_PUSH_PREFERENCES_PATH
   || path === PLATFORM_APP_BOT_PUSH_RESOLVE_PATH || path === PLATFORM_APP_BOT_PUSH_STATUS_PATH;
 const isAppPersonalBotPath = (path: Target['path']) => path === PLATFORM_APP_PERSONAL_BOTS_PATH || path === PLATFORM_APP_PERSONAL_BOT_OPERATIONS_PATH;
+const isAppBotDshPath = (path: Target['path']) => path === PLATFORM_APP_BOT_DSH_HOSTS_PATH || path === PLATFORM_APP_BOT_DSH_GRANTS_PATH;
 const isAppWebhookPath = (path: Target['path']) => path === PLATFORM_APP_PUSH_WEBHOOKS_PATH
   || path === PLATFORM_APP_PUSH_WEBHOOK_SAVE_PATH || path === PLATFORM_APP_PUSH_WEBHOOK_DELETE_PATH
   || path === PLATFORM_APP_PUSH_WEBHOOK_TEST_PATH;
@@ -213,7 +218,7 @@ export class PlatformApi {
         requirePlatform(registration?.deviceId === deviceId && registration.keyFingerprint === row.key_fingerprint, 'device/not-approved');
         subject = { accountId: principal.account.accountId, deviceId, hostId, registrationId };
       }
-    } else if (isAppPushPath(path) || isAppBotPushPath(path) || isAppPersonalBotPath(path)) {
+    } else if (isAppPushPath(path) || isAppBotPushPath(path) || isAppPersonalBotPath(path) || isAppBotDshPath(path)) {
       requirePlatform(hostId === null && registrationId && header(req, 'cookie') === undefined, 'auth/invalid');
       const phone = this.control.overlayPhone(principal.account.accountId, registrationId);
       requirePlatform(phone?.deviceId === deviceId && phone.deviceKeyFingerprint === row.key_fingerprint
@@ -225,7 +230,7 @@ export class PlatformApi {
       requirePlatform(hostId === null);
     } else requirePlatform(hostId === null && registrationId === null);
     return { issuer: deviceId, publicKey: row.public_key, keyFingerprint: row.key_fingerprint, loginSessionId: principal.loginSessionId, subject,
-      ...(isAppPersonalBotPath(path) && registrationId ? { registrationId } : {}) };
+      ...((isAppPersonalBotPath(path) || isAppBotDshPath(path)) && registrationId ? { registrationId } : {}) };
   }
 
   private signPolicy(snapshot: HostPolicySnapshot | null) {
@@ -561,6 +566,18 @@ export class PlatformApi {
         }));
         return;
       }
+      case PLATFORM_APP_BOT_DSH_HOSTS_PATH:
+      case PLATFORM_APP_BOT_DSH_GRANTS_PATH: {
+        requirePlatform(context.registrationId, 'device/not-approved');
+        const registrationId = context.registrationId;
+        const input = path === PLATFORM_APP_BOT_DSH_GRANTS_PATH ? parseBotDshGrantRequest(body) : null;
+        requirePlatform(path === PLATFORM_APP_BOT_DSH_HOSTS_PATH || input);
+        const result = consume(now => {
+          const { accountId } = pushIdentity(input?.registrationId ?? registrationId);
+          return input ? this.control.setBotDshGrant(accountId, input) : this.control.botDsh.directory(accountId, now);
+        });
+        jsonResponse(res, 200, result); return;
+      }
       case PLATFORM_APP_PERSONAL_BOTS_PATH:
       case PLATFORM_APP_PERSONAL_BOT_OPERATIONS_PATH: {
         requirePlatform(context.registrationId, 'device/not-approved');
@@ -719,6 +736,7 @@ export class PlatformApi {
           osVersion: textCheck, dshVersion: textCheck, bridgeVersion: textCheck }, {
           fixedOwnerDomainId: fingerprintCheck,
           endpoint: (v): v is BusinessEndpoint => validEndpoint(v),
+          botDshEndpoint: (v): v is string => parseBotDshEndpoint(v) !== null,
         });
         // An endpoint only has meaning for the domain the host declares; a lonely endpoint is a
         // malformed registration rather than a report that silently drops the domain.
@@ -761,7 +779,7 @@ export class PlatformApi {
   private botNodeIdentity(path: string, nodeId: string, publicKey: string | null): BotNodeProofIdentity {
     requirePlatform(isBotNodeId(nodeId));
     const pinned = (path === PLATFORM_BOT_NODE_REPORT_PATH || path === PLATFORM_BOT_NODE_USAGE_PATH
-      || path === PLATFORM_BOT_NODE_PUSH_EVENTS_PATH
+      || path === PLATFORM_BOT_NODE_PUSH_EVENTS_PATH || path === PLATFORM_BOT_NODE_DSH_LEASES_PATH
       || path === PLATFORM_BOT_NODE_PERSONAL_SYNC_PATH)
       ? this.bots.approvedNodeKey(nodeId)
       : this.bots.nodeKey(nodeId);
@@ -852,6 +870,17 @@ export class PlatformApi {
         });
         this.bots.noteNodeContact(nodeId, now);
         jsonResponse(res, 200, result); return;
+      }
+      case PLATFORM_BOT_NODE_DSH_LEASES_PATH: {
+        const input = parseBotDshLeaseRequest(body);
+        requirePlatform(input);
+        const lease = consume(now => {
+          const node = identity();
+          const payload = this.control.botDsh.lease(node.nodeId, node.keyFingerprint, input, now);
+          return this.signing.issue<'bot-dsh-lease'>({ schemaVersion: 1, purpose: 'bot-dsh-lease', payload },
+            { kind: 'host', hostId: payload.hostId });
+        });
+        jsonResponse(res, 200, lease); return;
       }
       case PLATFORM_BOT_NODE_USAGE_PATH: {
         const { nodeId, now, result } = consume(now => {

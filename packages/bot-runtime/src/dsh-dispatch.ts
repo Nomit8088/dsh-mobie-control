@@ -1,0 +1,358 @@
+import { randomBytes, sign } from "node:crypto";
+import {
+  BotError, botDshProofSigningBytes, parseBotDshChallenge, platformCanonicalJson, b64urlDecode,
+  type BotDshConnectionRequest, type BotDshConnectionView, type BotDshDispatchReceipt, type BotDshHostSummary,
+  type BotDshLeaseRequest, type BotDshMethod, type BotDshOffer, type PlatformSigned,
+} from "@dsh-mobile/protocol";
+import { nodeSha256Hex, nodeVerifyEd25519, type BotAdmissionController, type BotAuthenticatedSession, type Ed25519KeyPair } from "./admission.ts";
+import type { DshDialer, DshSocket } from "./dsh-transport.ts";
+import type { BotLedger } from "./ledger.ts";
+
+const PROBE_MS = 2_500;
+const SETUP_MS = 6_000;
+const RPC_MS = 8_000;
+const PROBE_CONCURRENCY = 12;
+const PROBE_CACHE_MS = 4_000;
+const WRITE_METHODS = new Set<BotDshMethod>(["session/create", "session/send", "session/stop"]);
+
+type Row = Record<string, unknown>;
+const row = (value: unknown): Row => value && typeof value === "object" && !Array.isArray(value) ? value as Row : {};
+const rows = (value: unknown): Row[] => Array.isArray(value) ? value.map(row) : [];
+const id = (value: unknown): string | undefined => typeof value === "string" && /^[\w.:@+-]{1,256}$/u.test(value) ? value : undefined;
+
+/** Keep snippets textual and bounded. Remove common secret formats before truncating. */
+export function redactDshText(value: unknown, max: number): string {
+  if (typeof value !== "string") return "";
+  return value.slice(0, 16_384)
+    .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/gu, "[redacted]")
+    .replace(/\b(?:Bearer|Basic)\s+[\w+/=.-]+/giu, "[redacted]")
+    .replace(/\b([\w-]*(?:password|passwd|secret|token|api[_-]?key)[\w-]*)\s*[:=]\s*(?:"[^"\n]*"|'[^'\n]*'|[^\s,;}]+)/giu, "$1=[redacted]")
+    .replace(/\b(?:gh[pousr]_[\w]+|github_pat_[\w]+|glpat-[\w-]+|sk-[\w-]{12,}|AKIA[A-Z0-9]{16})\b/gu, "[redacted]")
+    .replace(/\b(https?:\/\/)[^/\s@]+:[^/\s@]+@/gu, "$1[redacted]@")
+    .replace(/[^\S\n]+/gu, " ").replace(/[\p{Cc}\p{Cf}\p{Cs}]/gu, " ").trim().slice(0, max);
+}
+
+export type DshReadRequest = { action: "list_hosts" }
+  | { action: "list_workspaces"; hostId: string }
+  | { action: "list_sessions"; hostId: string; workspaceId?: string }
+  | { action: "get_session_summary"; hostId: string; sessionId: string };
+export type DshWriteRequest = { action: "create_and_send"; hostId: string; workspaceId?: string; cwd?: string; instruction: string; title?: string }
+  | { action: "send_to_session"; hostId: string; sessionId: string; instruction: string }
+  | { action: "stop"; hostId: string; sessionId: string };
+
+export interface DshPreparedTarget {
+  readonly host: BotDshHostSummary;
+  readonly switchRevision: number;
+  readonly workspaceId: string | null;
+  readonly workspaceName: string;
+  readonly sessionId: string | null;
+  readonly sessionName: string | null;
+}
+
+interface DshClient {
+  request(method: BotDshMethod, args: Readonly<Record<string, unknown>>): Promise<unknown>;
+}
+interface ActiveOperation { readonly controller: AbortController; readonly authorize: () => void }
+
+type LeaseIssuer = (input: BotDshLeaseRequest, signal: AbortSignal) => Promise<PlatformSigned<"bot-dsh-lease">>;
+
+export class BotDshDispatch {
+  readonly #active = new Set<ActiveOperation>();
+  readonly #probes = new Map<string, { expires: number; online: boolean }>();
+
+  constructor(private readonly options: {
+    admission: BotAdmissionController; ledger: BotLedger; nodeKeyPair: Ed25519KeyPair;
+    issueLease: LeaseIssuer; dial: DshDialer;
+  }) {}
+
+  private hosts(session: BotAuthenticatedSession): readonly BotDshHostSummary[] {
+    if (session.context.dshDispatch !== true || session.scope.permissions.dshDispatch !== true) throw new BotError("permission/denied");
+    const access = this.options.admission.checkRuntimeAccess(session);
+    if (!access.allowed) throw new BotError(access.code);
+    const account = this.options.admission.getAccountPolicy(access.policy, session.accountId);
+    if (account?.status !== "enabled" || account.permissions.dshDispatch !== true) throw new BotError("permission/denied");
+    return account.dshHosts ?? [];
+  }
+
+  usable(session: BotAuthenticatedSession): boolean {
+    try { return this.hosts(session).length > 0 && this.settings(session).enabled; } catch { return false; }
+  }
+
+  canSee(session: BotAuthenticatedSession, hostId: unknown): boolean {
+    try { return this.hosts(session).some(host => host.hostId === hostId); } catch { return false; }
+  }
+
+  private settings(session: BotAuthenticatedSession) {
+    return this.options.ledger.getDshDispatchSettings(session.botId, session.accountId);
+  }
+
+  private target(session: BotAuthenticatedSession, hostId: string, revision?: number): BotDshHostSummary {
+    const host = this.hosts(session).find(item => item.hostId === hostId);
+    if (!host) throw new BotError("permission/denied");
+    if (revision !== undefined) {
+      const settings = this.settings(session);
+      if (!settings.enabled || settings.revision !== revision) throw new BotError("dsh/target-changed");
+    }
+    return host;
+  }
+
+  enforcePolicy(): void {
+    for (const { authorize, controller } of this.#active) {
+      try { authorize(); } catch (error) { controller.abort(error); }
+    }
+  }
+
+  close(): void {
+    for (const { controller } of this.#active) controller.abort();
+    this.#probes.clear();
+  }
+
+  status(session: BotAuthenticatedSession) {
+    const hosts = this.hosts(session);
+    return { enabled: this.settings(session).enabled, count: hosts.length };
+  }
+
+  async connection(session: BotAuthenticatedSession, request: BotDshConnectionRequest, signal: AbortSignal): Promise<BotDshConnectionView> {
+    this.hosts(session);
+    if (request.action === "toggle") {
+      this.options.ledger.setDshDispatchEnabled(session.botId, session.accountId, request.botEnabled);
+      this.enforcePolicy();
+    }
+    const hosts = await this.listHosts(session, signal);
+    return { botEnabled: this.settings(session).enabled, hosts };
+  }
+
+  private async listHosts(session: BotAuthenticatedSession, signal: AbortSignal, revision?: number) {
+    const hosts = this.hosts(session);
+    const deadline = AbortSignal.any([signal, AbortSignal.timeout(PROBE_MS)]);
+    const online = new Map<string, boolean>();
+    let next = 0;
+    const worker = async () => {
+      while (!deadline.aborted && next < hosts.length) {
+        const host = hosts[next++]!;
+        const key = JSON.stringify([session.accountId, host.hostId, host.grantEpoch, host.tailnetEndpoint, host.tlsSpkiSha256B64]);
+        const cached = this.#probes.get(key);
+        if (cached && cached.expires > Date.now()) {
+          online.set(host.hostId, cached.online);
+          continue;
+        }
+        const ready = await this.withHost(session, host, revision, deadline, async () => true).catch(() => false);
+        online.set(host.hostId, ready);
+        if (this.#probes.size > 512) this.#probes.clear();
+        this.#probes.set(key, { expires: Date.now() + PROBE_CACHE_MS, online: ready });
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(hosts.length, PROBE_CONCURRENCY) }, worker));
+    signal.throwIfAborted();
+    if (revision !== undefined) {
+      const current = this.settings(session);
+      if (!current.enabled || current.revision !== revision) throw new BotError("dsh/target-changed");
+    }
+    return this.hosts(session).map(({ hostId, displayName, displayAlias, grantEpoch }) => ({ hostId, displayName, displayAlias,
+      online: hosts.some(host => host.hostId === hostId && host.grantEpoch === grantEpoch) && online.get(hostId) === true }));
+  }
+
+  private async withHost<T>(session: BotAuthenticatedSession, host: BotDshHostSummary, revision: number | undefined,
+    parent: AbortSignal, run: (client: DshClient) => Promise<T>): Promise<T> {
+    const authorize = () => {
+      const current = this.target(session, host.hostId, revision);
+      if (current.grantEpoch !== host.grantEpoch || current.tailnetEndpoint !== host.tailnetEndpoint
+          || current.tlsSpkiSha256B64 !== host.tlsSpkiSha256B64) throw new BotError("dsh/target-changed");
+    };
+    authorize();
+    const controller = new AbortController();
+    const operation = { authorize, controller };
+    const signal = AbortSignal.any([parent, controller.signal]);
+    signal.throwIfAborted();
+    this.#active.add(operation);
+    const fence = setInterval(() => {
+      try { authorize(); } catch (error) { controller.abort(error); }
+    }, 1_000).unref();
+    let ws: DshSocket | undefined;
+    try {
+      const setup = AbortSignal.any([signal, AbortSignal.timeout(SETUP_MS)]);
+      const lease = await this.options.issueLease({ accountId: session.accountId, hostId: host.hostId, grantEpoch: host.grantEpoch }, setup);
+      authorize();
+      setup.throwIfAborted();
+      try {
+        const cancelDial = () => controller.abort(setup.reason);
+        setup.addEventListener("abort", cancelDial, { once: true });
+        try { ws = await this.options.dial(host, signal); }
+        finally { setup.removeEventListener("abort", cancelDial); }
+        setup.throwIfAborted();
+        authorize();
+        const offer: BotDshOffer = { t: "platform/bot-offer", schemaVersion: 1, lease, connectionNonce: randomBytes(32).toString("base64url") };
+        const text = platformCanonicalJson(offer);
+        ws.send(text);
+        const challenge = parseBotDshChallenge(JSON.parse(await ws.next(setup)));
+        if (!challenge) throw new BotError("dsh/unavailable");
+        const offerDigest = nodeSha256Hex(Buffer.from(text));
+        if (!nodeVerifyEd25519(b64urlDecode(lease.payload.hostPublicKey), botDshProofSigningBytes("host-proof", offerDigest, challenge.nonce), b64urlDecode(challenge.hostProof))) {
+          throw new BotError("auth/invalid");
+        }
+        authorize();
+        setup.throwIfAborted();
+        const proof = sign(null, botDshProofSigningBytes("bot-node-proof", offerDigest, challenge.nonce), this.options.nodeKeyPair.privateKey);
+        ws.send(platformCanonicalJson({ t: "platform/bot-hello", schemaVersion: 1, botNodeProof: proof.toString("base64url") }));
+        const accepted = row(JSON.parse(await ws.next(setup)));
+        if (accepted.t !== "platform/bot-accepted" || accepted.schemaVersion !== 1 || Object.keys(accepted).length !== 2) {
+          throw new BotError("dsh/unavailable");
+        }
+      } catch (error) {
+        signal.throwIfAborted();
+        authorize();
+        throw error instanceof BotError ? error : new BotError("dsh/host-offline");
+      }
+      const socket = ws;
+      return await run({ request: async (method, args) => {
+        authorize();
+        signal.throwIfAborted();
+        const requestId = randomBytes(16).toString("hex");
+        const frame = platformCanonicalJson({ t: "req", id: requestId, method, args });
+        let response: Row;
+        try {
+          socket.send(frame);
+          response = row(JSON.parse(await socket.next(AbortSignal.any([signal, AbortSignal.timeout(RPC_MS)]))));
+          if (response.t !== "res" || response.id !== requestId || typeof response.ok !== "boolean") throw new Error("Invalid DSH response");
+        } catch {
+          if (WRITE_METHODS.has(method)) throw new BotError("dsh/result-unknown");
+          signal.throwIfAborted();
+          throw new BotError("dsh/host-offline");
+        }
+        authorize();
+        signal.throwIfAborted();
+        if (response.ok === true) return response.value;
+        const code = row(response.error).code;
+        if (code === "operation/unknown" || code === "session/send-unknown") throw new BotError("dsh/result-unknown");
+        if (code === "permission/denied") throw new BotError("permission/denied");
+        if (code === "session/not-found" || code === "workspace/not-found") throw new BotError("dsh/target-changed");
+        throw new BotError("dsh/unavailable");
+      } });
+    } finally {
+      clearInterval(fence);
+      this.#active.delete(operation);
+      ws?.close();
+    }
+  }
+
+  async read(session: BotAuthenticatedSession, request: DshReadRequest, signal: AbortSignal): Promise<unknown> {
+    const settings = this.settings(session);
+    if (!settings.enabled) throw new BotError("permission/denied");
+    if (request.action === "list_hosts") return { hosts: await this.listHosts(session, signal, settings.revision) };
+    const host = this.target(session, request.hostId, settings.revision);
+    return this.withHost(session, host, settings.revision, signal, async client => {
+      if (request.action === "list_workspaces") {
+        const list = await this.workspaces(client);
+        return { hostId: host.hostId, workspaces: list.map(({ path: _path, ...workspace }) => workspace) };
+      }
+      if (request.action === "list_sessions") {
+        const result = row(await client.request("session/list/page", { limit: 50,
+          ...(request.workspaceId ? { workspaceId: request.workspaceId } : {}) }));
+        const pending = await this.pending(client);
+        return { hostId: host.hostId, sessions: rows(result.items).flatMap(item => {
+          const summary = this.sessionSummary(item, pending);
+          return summary ? [summary] : [];
+        }), hasMore: result.hasMore === true };
+      }
+      const item = await this.session(client, request.sessionId);
+      const pending = await this.pending(client);
+      const { records } = row(await client.request("session/history", { sessionId: request.sessionId, maxMessages: 8 }));
+      const excerpts = rows(records).slice(-16).flatMap(record => {
+        const event = row(record.event);
+        if (event.type !== "user/message" && event.type !== "assistant/message") return [];
+        const data = row(event.data);
+        const message = row(data.message);
+        const parts = data.content ?? message.content;
+        const rawText = typeof parts === "string" ? parts : rows(parts).filter(p => p.type === "text").map(p => p.text).join("\n");
+        const text = redactDshText(rawText, 600);
+        return text ? [{ role: event.type === "user/message" ? "user" : "assistant", text }] : [];
+      }).slice(-8);
+      return { hostId: host.hostId, session: this.sessionSummary(item, pending), excerpts };
+    });
+  }
+
+  private async workspaces(client: DshClient) {
+    const result = row(await client.request("workspace/list", {}));
+    return rows(result.items).flatMap(workspace => {
+      const workspaceId = id(workspace.workspaceId);
+      if (!workspaceId || typeof workspace.path !== "string") return [];
+      const title = redactDshText(workspace.title, 160) || workspaceId;
+      return [{ workspaceId, title, path: workspace.path }];
+    });
+  }
+
+  private async pending(client: DshClient) {
+    const result = row(await client.request("pending/snapshot", {}));
+    return new Set(rows(result.items).filter(item => item.kind === "approval").map(item => id(item.sessionId)));
+  }
+
+  private async session(client: DshClient, sessionId: string) {
+    const list = row(await client.request("session/list/page", { query: sessionId, archived: "show", limit: 100 }));
+    const item = rows(list.items).find(item => item.sessionId === sessionId);
+    if (!item) throw new BotError("dsh/target-changed");
+    return item;
+  }
+
+  private sessionSummary(item: Row, pending: Set<string | undefined>) {
+    const sessionId = id(item.sessionId);
+    if (!sessionId) return null;
+    return { sessionId, title: redactDshText(item.title, 160) || sessionId,
+      workspaceId: id(item.workspaceId) ?? null, status: pending.has(sessionId) ? "awaiting_approval" : item.running === true ? "running" : "idle" };
+  }
+
+  private async resolveTarget(client: DshClient, request: DshWriteRequest, host: BotDshHostSummary, switchRevision: number): Promise<DshPreparedTarget> {
+    const session = request.action === "create_and_send" ? null : await this.session(client, request.sessionId);
+    const workspaces = await this.workspaces(client);
+    const workspace = request.action === "create_and_send"
+      ? workspaces.find(item => request.workspaceId ? item.workspaceId === request.workspaceId : item.path === request.cwd)
+      : workspaces.find(item => item.workspaceId === session?.workspaceId);
+    if (request.action === "create_and_send" && !workspace) throw new BotError("dsh/target-changed");
+    if (request.action === "stop" && session?.running !== true) throw new BotError("dsh/target-changed", "The DSH session has no active turn");
+    return { host, switchRevision, workspaceId: workspace?.workspaceId ?? null, workspaceName: workspace?.title ?? "Ungrouped",
+      sessionId: session ? request.action === "create_and_send" ? null : request.sessionId : null,
+      sessionName: session ? redactDshText(session.title, 160) || String(session.sessionId) : null };
+  }
+
+  async prepare(session: BotAuthenticatedSession, request: DshWriteRequest, signal: AbortSignal): Promise<DshPreparedTarget> {
+    const { revision } = this.settings(session);
+    const host = this.target(session, request.hostId, revision);
+    return this.withHost(session, host, revision, signal, client => this.resolveTarget(client, request, host, revision));
+  }
+
+  async execute(session: BotAuthenticatedSession, request: DshWriteRequest, target: DshPreparedTarget, signal: AbortSignal,
+    consumeApproval: () => void): Promise<BotDshDispatchReceipt | { stopped: true; sessionId: string }> {
+    if (target.host.hostId !== request.hostId) throw new BotError("dsh/target-changed");
+    return this.withHost(session, target.host, target.switchRevision, signal, async client => {
+      const live = await this.resolveTarget(client, request, target.host, target.switchRevision);
+      if (live.workspaceId !== target.workspaceId || live.workspaceName !== target.workspaceName
+        || live.sessionId !== target.sessionId || live.sessionName !== target.sessionName) throw new BotError("dsh/target-changed");
+      consumeApproval();
+      if (request.action === "stop") {
+        await client.request("session/stop", { sessionId: request.sessionId });
+        return { stopped: true, sessionId: request.sessionId };
+      }
+      let sessionId: string;
+      if (request.action === "create_and_send") {
+        const created = row(await client.request("session/create", { workspaceId: target.workspaceId,
+          ...(request.title ? { title: request.title } : {}) }));
+        const createdId = id(created.sessionId);
+        if (!createdId) throw new BotError("dsh/result-unknown");
+        sessionId = createdId;
+      } else {
+        sessionId = request.sessionId;
+      }
+      try {
+        const result = row(await client.request("session/send", { sessionId, requestId: `bot_${randomBytes(16).toString("hex")}`,
+          mode: "queue", content: [{ type: "text", text: request.instruction }] }));
+        if (result.accepted !== true) throw new BotError("dsh/result-unknown");
+      } catch (error) {
+        if (request.action === "create_and_send") {
+          throw new BotError("dsh/result-unknown", `Check session ${sessionId} on the original DSH host before retrying.`);
+        }
+        throw error;
+      }
+      return { hostId: target.host.hostId, hostName: redactDshText(target.host.displayAlias ?? target.host.displayName, 160) || target.host.hostId,
+        sessionId, workspaceName: target.workspaceName };
+    });
+  }
+}

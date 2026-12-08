@@ -157,6 +157,13 @@ export declare class PendingManager {
         revision: number;
         items: PendingItem[];
     };
+    /** Pending counts for the Bot workbench, without prompts or action coordinates. */
+    botSnapshot(): {
+        items: {
+            sessionId: string;
+            kind: PendingRecord["kind"];
+        }[];
+    };
     sendScoped(connection: MobileSink, frame: OutboundFrame, sessionId: string, canRead: (sessionId: string) => boolean): void;
     sendSnapshotTo(connection: MobileSink, canRead?: (sessionId: string) => boolean): void;
     retireSession(connectionId: string, sessionId: string): void;

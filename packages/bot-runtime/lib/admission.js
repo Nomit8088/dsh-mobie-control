@@ -1,5 +1,5 @@
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, sign as cryptoSign, verify as cryptoVerify, } from "node:crypto";
-import { BOT_CAP_AGENT_PROFILE, BOT_CAP_BROWSER, BOT_CAP_CHAT_FEATURES, BOT_CAP_COMPUTER, BOT_CAP_MEMORY, BOT_CAP_PERSONAL_SETTINGS, BOT_CAP_GOOGLE_CONNECTION, BOT_CAP_CLI_CONNECTORS, BOT_CAP_MCP_CONNECTIONS, BOT_CAP_MAIL_CONNECTION, BOT_CAP_GITLAB_CONNECTION, BOT_CAP_CTEAM_CONNECTION, BOT_CAP_OBSIDIAN_CONNECTION, BOT_CAP_REASONING, BOT_CAP_RECENT_HISTORY, BOT_CAP_SCHEDULES, BOT_CAP_SEARCH, BOT_CAP_SKILLS, BOT_CAP_THREADS, BOT_CAP_TURN_SOURCES, BOT_CAP_TURN_STATUS, BOT_CHAT_ATTACHMENT_MIME_TYPES, BOT_DEFAULT_LIMITS, BOT_PROTOCOL_PATH, BOT_PROTOCOL_VERSION, BotError, PLATFORM_CHALLENGE_LIFETIME_MS, b64urlDecode, b64urlEncode, botAuthEpochsEqual, botMainThreadId, botSigningBytes, checkPlatformTime, computeBotBindingId, computeBotOfferDigest, isBotChatImageMimeType, parseBotHandshakeFrame, verifyBotAppProof, verifyBotNodeProof, verifyBotSigned, } from "@dsh-mobile/protocol";
+import { BOT_CAP_AGENT_PROFILE, BOT_CAP_BROWSER, BOT_CAP_CHAT_FEATURES, BOT_CAP_COMPUTER, BOT_CAP_MEMORY, BOT_CAP_PERSONAL_SETTINGS, BOT_CAP_GOOGLE_CONNECTION, BOT_CAP_CLI_CONNECTORS, BOT_CAP_MCP_CONNECTIONS, BOT_CAP_MAIL_CONNECTION, BOT_CAP_GITLAB_CONNECTION, BOT_CAP_CTEAM_CONNECTION, BOT_CAP_DSH_DISPATCH, BOT_CAP_OBSIDIAN_CONNECTION, BOT_CAP_REASONING, BOT_CAP_RECENT_HISTORY, BOT_CAP_SCHEDULES, BOT_CAP_SEARCH, BOT_CAP_SKILLS, BOT_CAP_THREADS, BOT_CAP_TURN_SOURCES, BOT_CAP_TURN_STATUS, BOT_CHAT_ATTACHMENT_MIME_TYPES, BOT_DEFAULT_LIMITS, BOT_PROTOCOL_PATH, BOT_PROTOCOL_VERSION, BotError, PLATFORM_CHALLENGE_LIFETIME_MS, b64urlDecode, b64urlEncode, botAuthEpochsEqual, botMainThreadId, botSigningBytes, checkPlatformTime, computeBotBindingId, computeBotOfferDigest, isBotChatImageMimeType, parseBotHandshakeFrame, verifyBotAppProof, verifyBotNodeProof, verifyBotSigned, } from "@dsh-mobile/protocol";
 import { getEffectiveBotDefinition, resolveBotMemoryConfig, resolveEffectiveQuotas, } from "./config.js";
 import { BotModelCatalogManager } from "./model-catalog.js";
 // ---------------------------------------------------------------------------
@@ -212,6 +212,7 @@ export class BotAdmissionController {
         const connectorsDisabledAccounts = new Set();
         const enterpriseConnectorsDisabledAccounts = new Set();
         const intranetConnectorsDisabledAccounts = new Set();
+        const dshDispatchDisabledAccounts = new Set();
         const connectorNodeRevoked = nextPolicy.nodeStatus !== "enabled" || nextPolicy.nodeApproval !== "approved" ||
             (prevPolicy !== null && nextPolicy.nodeEpoch !== prevPolicy.nodeEpoch);
         const revokedRegMap = new Map();
@@ -276,6 +277,9 @@ export class BotAdmissionController {
         if (prevPolicy) {
             for (const prevAp of prevPolicy.accountPolicies) {
                 const nextAp = nextPolicy.accountPolicies.find(a => a.accountId === prevAp.accountId);
+                if (prevAp.permissions.dshDispatch === true && (nextAp?.permissions.dshDispatch !== true || nextAp.status !== "enabled")) {
+                    dshDispatchDisabledAccounts.add(prevAp.accountId);
+                }
                 if (!nextAp || nextAp.status !== "enabled") {
                     connectorsDisabledAccounts.add(prevAp.accountId);
                     revokedAccounts.add(prevAp.accountId);
@@ -340,6 +344,7 @@ export class BotAdmissionController {
             connectorsDisabledAccounts: [...new Set([...connectorsDisabledAccounts, ...revokedAccounts])],
             enterpriseConnectorsDisabledAccounts: [...enterpriseConnectorsDisabledAccounts],
             intranetConnectorsDisabledAccounts: [...intranetConnectorsDisabledAccounts],
+            dshDispatchDisabledAccounts: [...dshDispatchDisabledAccounts],
             revokedRegistrations: [...revokedRegMap.values()],
             revokedLoginSessions: nextPolicy.revokedLoginSessions.map(r => r.loginSessionId),
         };
@@ -629,6 +634,7 @@ export class BotAdmissionController {
             ...(accountPolicy.permissions.connectors && accountPolicy.permissions.enterpriseConnectors === true ? { enterpriseConnectors: true } : {}),
             ...(accountPolicy.permissions.connectors && accountPolicy.permissions.intranetConnectors === true ? { intranetConnectors: true } : {}),
             ...(computerAllowed ? { computer: true } : {}),
+            ...(nodeCaps.dshDispatch === true && accountPolicy.permissions.dshDispatch === true ? { dshDispatch: true } : {}),
         };
         const capabilityPacks = ["core"];
         if (permissions.search)
@@ -976,6 +982,8 @@ export class BotNodeHandshakeSession {
                 return nodeCaps.cteamConnector === true && scope.permissions.connectors && scope.permissions.enterpriseConnectors === true;
             if (cap === BOT_CAP_OBSIDIAN_CONNECTION)
                 return nodeCaps.obsidianConnector === true && scope.permissions.connectors;
+            if (cap === BOT_CAP_DSH_DISPATCH)
+                return scope.permissions.dshDispatch === true;
             if (cap === BOT_CAP_COMPUTER)
                 return scope.permissions.computer === true && computerContext !== null;
             return true;
@@ -1008,6 +1016,7 @@ export class BotNodeHandshakeSession {
             ...(negotiatedCaps.includes(BOT_CAP_GITLAB_CONNECTION) ? { gitlabConnection: true } : {}),
             ...(negotiatedCaps.includes(BOT_CAP_CTEAM_CONNECTION) ? { cteamConnection: true } : {}),
             ...(negotiatedCaps.includes(BOT_CAP_OBSIDIAN_CONNECTION) ? { obsidianConnection: true } : {}),
+            ...(negotiatedCaps.includes(BOT_CAP_DSH_DISPATCH) ? { dshDispatch: true } : {}),
             ...(negotiatedCaps.includes(BOT_CAP_COMPUTER) && computerContext ? { computer: computerContext } : {}),
             ...(negotiatedCaps.includes(BOT_CAP_TURN_STATUS) ? { turnStatus: true } : {}),
             ...(negotiatedCaps.includes(BOT_CAP_RECENT_HISTORY) ? { recentHistory: true } : {}),
@@ -1047,7 +1056,12 @@ export class BotNodeHandshakeSession {
             modelCatalog: [...scope.allowedModels],
             capabilityPacks: [...scope.capabilityPacks],
             activeTurn,
-            pendingConfirmations,
+            pendingConfirmations: pendingConfirmations.filter(item => {
+                if (item.toolName !== "bot_dsh_dispatch" && item.toolName !== "bot_dsh_stop")
+                    return true;
+                return negotiatedCaps.includes(BOT_CAP_DSH_DISPATCH)
+                    && admission.accountPolicy.dshHosts?.some(host => host.hostId === item.argsPreview.hostId) === true;
+            }),
             // Older Apps validate the context as an exact record, so the reasoning keys exist only when offered.
             ...(negotiatedCaps.includes(BOT_CAP_REASONING)
                 ? {

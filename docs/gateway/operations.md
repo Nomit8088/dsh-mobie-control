@@ -106,7 +106,9 @@ Gateway 从旧版本升级到 schema 16 时会在事务中创建账号级 Bot �
 
 ## 应用连接器架构说明
 
-Gateway schema 17 已彻底移除平台侧 GitHub App 连接器与相关路由/表（`platform_connections`、`platform_connection_attempts`、`platform_connection_grants`，升级时自动清理旧表），不再需要 `CETUS_GITHUB_APP_*` 或 `CETUS_CONNECTOR_ENCRYPTION_KEY_FILE` 环境变量。当前 schema 仍为 17。Gateway 管理账号级连接器权限并展示节点上报的 GitLab、CTeam、Obsidian 能力。连接器与远程 MCP 的凭据和执行由 Bot 节点负责。[权限和能力上报](../shared/platform.md#应用连接器与节点边界) · [Bot 节点连接器配置](../../deploy/bot-runtime/README.md#节点侧应用连接器与自定义远程-mcp)
+Gateway schema 17 已彻底移除平台侧 GitHub App 连接器与相关路由/表（`platform_connections`、`platform_connection_attempts`、`platform_connection_grants`，升级时自动清理旧表），不再需要 `CETUS_GITHUB_APP_*` 或 `CETUS_CONNECTOR_ENCRYPTION_KEY_FILE` 环境变量。Gateway 管理账号级连接器权限并展示节点上报的 GitLab、CTeam、Obsidian 能力。连接器与远程 MCP 的凭据和执行由 Bot 节点负责。[权限和能力上报](../shared/platform.md#应用连接器与节点边界) · [Bot 节点连接器配置](../../deploy/bot-runtime/README.md#节点侧应用连接器与自定义远程-mcp)
+
+Gateway schema 18 新增 Bot 调度 DSH 主机所需的 `platform_bot_dsh_endpoints` 与 `platform_bot_host_grants` 两张表，从 17 升级时不改动既有数据，升级前照常备份 SQLite 与见证文件。账号详情「Bot 权限」可开启 `dshDispatch`（仅在节点上报该能力时生效），并列出该账号已开启的逐机授权。管理员只能撤销授权，开启须由主机固定 owner 本人在 App 中操作。每条授权记录最后操作者 `actor_id`：owner 本人、执行撤销的管理员，或权限、所有权、节点变化引发的自动撤销 `local:bot-dsh-authority`。[授权规则](../shared/platform.md#bot--dsh-逐机调度授权)
 
 ## 管理实例与扩展接入
 

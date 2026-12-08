@@ -59,6 +59,7 @@ export interface BuiltinConnectorStatusDeps {
  */
 export class BotConnectorStatusRegistry {
   readonly #providers: BotConnectorStatusProvider[] = [];
+  #dshProvider: BotConnectorStatusProvider | undefined;
 
   constructor(deps?: BuiltinConnectorStatusDeps) {
     if (deps) {
@@ -70,12 +71,17 @@ export class BotConnectorStatusRegistry {
     this.#providers.push(provider);
   }
 
+  registerDshProvider(provider: BotConnectorStatusProvider): void {
+    this.#dshProvider = provider;
+  }
+
   async collect(ctx: BotConnectorStatusContext): Promise<readonly BotConnectorStatusItem[]> {
-    if (!ctx.session.scope.permissions.connectors || !ctx.livePermissions.connectors) {
-      return [];
-    }
     const items: BotConnectorStatusItem[] = [];
-    const seenIds = new Set<string>();
+    if (this.#dshProvider && ctx.session.context.dshDispatch === true && ctx.livePermissions.dshDispatch === true) {
+      items.push(...await Promise.resolve().then(() => this.#dshProvider!(ctx)).catch(() => []));
+    }
+    if (!ctx.session.scope.permissions.connectors || !ctx.livePermissions.connectors) return items;
+    const seenIds = new Set<string>(["dsh"]);
     for (const provider of this.#providers) {
       const batch = await Promise.resolve(provider(ctx)).catch(() => []);
       for (const item of batch) {

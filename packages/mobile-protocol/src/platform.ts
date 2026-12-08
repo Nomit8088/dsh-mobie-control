@@ -23,6 +23,7 @@ export function platformBindingIdFromDigest(hex: string): string {
   return `b_${hex.slice(0, 32)}`;
 }
 export const PLATFORM_MAX_LIFETIME_MS = 86_400_000;
+export const BOT_DSH_LEASE_MAX_MS = 25_000;
 export const PLATFORM_CLOCK_TOLERANCE_MS = 5_000;
 export const PLATFORM_REPLAY_RETENTION_MS = 300_000;
 export const PLATFORM_CHALLENGE_LIFETIME_MS = 60_000;
@@ -65,6 +66,16 @@ export interface LoginRevocation {
 }
 export interface PlatformMember { accountId: string; status: PlatformStatus; membershipEpoch: number }
 export interface PlatformPhoneGrant extends PlatformSubject { status: PlatformStatus; grantEpoch: number }
+export interface BotDshAuthEpoch { account: number; host: number; membership: number; node: number }
+export interface BotDshHostGrant {
+  accountId: string; nodeId: string; nodePublicKey: string; nodeKeyFingerprint: string;
+  grantEpoch: number; authEpoch: BotDshAuthEpoch;
+}
+export interface BotDshLease {
+  schemaVersion: 1; leaseId: string; accountId: string; nodeId: string; nodeKeyFingerprint: string;
+  hostId: string; hostPublicKey: string; authEpoch: BotDshAuthEpoch; botHostGrantEpoch: number;
+  issuedAt: number; expiresAt: number;
+}
 export interface PlatformSubjectEpoch extends PlatformSubject {
   authEpoch: PlatformAuthEpoch; accountStatus: PlatformUserStatus;
   registrationStatus: PlatformStatus; registrationApproval: PlatformApproval;
@@ -77,6 +88,8 @@ export interface HostPolicySnapshot {
   subjectEpochs: PlatformSubjectEpoch[]; revokedLoginSessions: LoginRevocation[];
   /** Present only for a signed policy granting the complete fixed-owner history domain. */
   fixedOwnerDomainId?: string;
+  /** Omitted for hosts with no active Bot dispatch grants. */
+  botHostGrants?: BotDshHostGrant[];
 }
 export const CONTROL_OPERATION_TYPES = [
   'user.profile.set', 'user.status.set', 'user.role.set', 'registration.approval.set',
@@ -150,6 +163,7 @@ export interface PlatformPayloads {
   'business-lease': BusinessLease; 'host-policy': HostPolicySnapshot; 'login-revocation': LoginRevocation;
   'app-proof': PlatformProof; 'host-proof': PlatformProof;
   'platform-time': PlatformTimeResponse; 'session-share-receipt': SessionShareReceipt;
+  'bot-dsh-lease': BotDshLease;
 }
 export type PlatformPurpose = keyof PlatformPayloads;
 export type PlatformSigned<T extends PlatformPurpose = PlatformPurpose> = T extends PlatformPurpose ? {
@@ -187,6 +201,7 @@ export function isPlatformBase64url(value: unknown, bytes: number): value is str
 const id = (prefix: string): Check => v => typeof v === 'string' && v.startsWith(prefix) && isPlatformBase64url(v.slice(prefix.length), 16);
 const account = id('acc_'); const registration = id('reg_'); const login = id('ls_'); const lease = id('lease_');
 const host: Check = v => typeof v === 'string' && /^h_[0-9a-f]{32}$/.test(v);
+export const isBotNodeId = (v: unknown): v is string => typeof v === 'string' && /^bn_[0-9a-f]{32}$/.test(v);
 const device: Check = v => typeof v === 'string' && /^d_[0-9a-f]{32}$/.test(v);
 const binding: Check = v => typeof v === 'string' && /^b_[0-9a-f]{32}$/.test(v);
 const fingerprint: Check = v => typeof v === 'string' && /^[0-9a-f]{64}$/.test(v);
@@ -230,8 +245,16 @@ const revocation: Check = v => platformExact(v, { schemaVersion: literal(1), hos
 const member: Check = v => platformExact(v, { accountId: account, status, membershipEpoch: positive });
 const phoneGrant: Check = v => platformExact(v, { ...subject, status, grantEpoch: positive });
 const subjectEpoch: Check = v => platformExact(v, { ...subject, authEpoch: epoch, accountStatus: userStatus, registrationStatus: status, registrationApproval: approval });
+const botDshEpoch: Check = v => platformExact(v, { account: positive, host: positive, membership: positive, node: positive });
+const publicKey: Check = v => isPlatformBase64url(v, 32);
+const botDshGrant: Check = v => platformExact(v, { accountId: account, nodeId: isBotNodeId, nodePublicKey: publicKey,
+  nodeKeyFingerprint: fingerprint, grantEpoch: positive, authEpoch: botDshEpoch });
+const botDshLease: Check = v => platformExact(v, { schemaVersion: literal(1), leaseId: lease, accountId: account, hostId: host,
+  nodeId: isBotNodeId, nodeKeyFingerprint: fingerprint, hostPublicKey: publicKey, authEpoch: botDshEpoch,
+  botHostGrantEpoch: positive, issuedAt: platformInteger, expiresAt: platformInteger }) && lifetime(v, BOT_DSH_LEASE_MAX_MS);
 const policy: Check = v => platformExact(v, { schemaVersion: literal(1), hostId: host, policyRevision: positive, mode,
   ...(record(v) && Object.hasOwn(v, 'fixedOwnerDomainId') ? { fixedOwnerDomainId: fingerprint } : {}),
+  ...(record(v) && Object.hasOwn(v, 'botHostGrants') ? { botHostGrants: array<BotDshHostGrant>(botDshGrant, g => g.nodeId, PLATFORM_MAX_GRANTS) } : {}),
   hostEpoch: positive, hostStatus: status, hostApproval: approval, exclusiveOwnerAccountId: nullable(account),
   issuedAt: platformInteger, expiresAt: platformInteger, members: array<PlatformMember>(member, v => v.accountId, PLATFORM_MAX_MEMBERS),
   phoneGrants: array(phoneGrant, subjectKey, PLATFORM_MAX_GRANTS), subjectEpochs: array(subjectEpoch, subjectKey, PLATFORM_MAX_GRANTS),
@@ -243,7 +266,16 @@ const policy: Check = v => platformExact(v, { schemaVersion: literal(1), hostId:
     && (v as HostPolicySnapshot).subjectEpochs.every(s => s.accountId === (v as HostPolicySnapshot).exclusiveOwnerAccountId)))
   && (v as HostPolicySnapshot).phoneGrants.every(g => g.hostId === (v as HostPolicySnapshot).hostId)
   && (v as HostPolicySnapshot).subjectEpochs.every(e => e.hostId === (v as HostPolicySnapshot).hostId && e.authEpoch.host === (v as HostPolicySnapshot).hostEpoch)
-  && (v as HostPolicySnapshot).revokedLoginSessions.every(r => r.hostId === (v as HostPolicySnapshot).hostId);
+  && (v as HostPolicySnapshot).revokedLoginSessions.every(r => r.hostId === (v as HostPolicySnapshot).hostId)
+  && checkBotDshPolicy(v as HostPolicySnapshot);
+
+function checkBotDshPolicy(policy: HostPolicySnapshot): boolean {
+  if (!policy.botHostGrants?.length) return true;
+  if (policy.mode !== 'exclusive' || policy.hostApproval !== 'approved' || policy.hostStatus !== 'enabled') return false;
+  const owner = policy.members.find(member => member.accountId === policy.exclusiveOwnerAccountId && member.status === 'enabled');
+  return owner !== undefined && policy.botHostGrants.every(grant => grant.accountId === owner.accountId
+    && grant.authEpoch.host === policy.hostEpoch && grant.authEpoch.membership === owner.membershipEpoch);
+}
 const payloadChecks: { [K in ControlOperationType]: Check } = {
   'user.profile.set': v => platformExact(v, { accountId: account, displayName }),
   'user.status.set': v => platformExact(v, { accountId: account, status: userStatus }),
@@ -323,13 +355,13 @@ const shareReceipt: Check = v => platformExact(v, { schemaVersion: literal(1), o
   sessionId: text, ownerAccountId: account, sharedWithDigest: fingerprint, expectedAclRevision: positive,
   nonce: n => isPlatformBase64url(n, 32), issuedAt: platformInteger, expiresAt: platformInteger }) && lifetime(v, PLATFORM_SHARE_RECEIPT_LIFETIME_MS);
 const signedChecks: Record<PlatformPurpose, Check> = { 'business-lease': businessLease, 'host-policy': policy, 'login-revocation': revocation,
-  'app-proof': proof, 'host-proof': proof, 'platform-time': timeResponse, 'session-share-receipt': shareReceipt };
+  'app-proof': proof, 'host-proof': proof, 'platform-time': timeResponse, 'session-share-receipt': shareReceipt, 'bot-dsh-lease': botDshLease };
 const signed: Check = v => platformExact(v, { schemaVersion: literal(1), purpose: oneOf(Object.keys(signedChecks)), issuer: text,
   audience, kid: text, payload: p => record(v) && typeof v.purpose === 'string' && Object.hasOwn(signedChecks, v.purpose) && signedChecks[v.purpose as PlatformPurpose](p),
   signature: s => isPlatformBase64url(s, 64) }) && signedScope(v as PlatformSigned);
 function signedScope(v: PlatformSigned): boolean {
   switch (v.purpose) {
-    case 'business-lease': case 'host-policy': case 'login-revocation': case 'session-share-receipt':
+    case 'business-lease': case 'host-policy': case 'login-revocation': case 'session-share-receipt': case 'bot-dsh-lease':
       return v.audience.kind === 'host' && v.audience.hostId === v.payload.hostId;
     case 'platform-time': return sameAudience(v.audience, v.payload.request.audience);
     case 'app-proof': return device(v.issuer) && sameAudience(v.audience, v.payload.challenge.audience)

@@ -16,6 +16,7 @@ export declare class ControlSyncPendingError extends PlatformHttpError {
 export type HostRegistrationInput = Pick<PlatformInstance, 'hostId' | 'publicKey' | 'displayName' | 'description' | 'osVersion' | 'dshVersion' | 'bridgeVersion'> & {
     fixedOwnerDomainId?: string;
     endpoint?: BusinessEndpoint;
+    botDshEndpoint?: string;
 };
 export type PhoneRegistrationInput = Pick<PhoneRegistration, 'deviceId' | 'publicKey'>;
 export type LeaseEligibilityInput = Pick<BusinessLease, 'hostId' | 'registrationId' | 'accountId' | 'loginSessionId'>;

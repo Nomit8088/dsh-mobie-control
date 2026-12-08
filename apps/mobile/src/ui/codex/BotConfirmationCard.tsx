@@ -144,7 +144,7 @@ export function BotConfirmationCard({
                         : actions.confirmOnceAgainLabel
                   }
                   variant="primary"
-                  disabled={!canAct}
+                  disabled={!canAct || view.approvalDisabled}
                   onPress={() => {
                     const scope = confirmScope;
                     setConfirmScope(null);
@@ -162,7 +162,7 @@ export function BotConfirmationCard({
                 <ActionButton
                   label={actions.approveOnceLabel}
                   variant="primary"
-                  disabled={!canAct}
+                  disabled={!canAct || view.approvalDisabled}
                   onPress={() => {
                     setRejecting(false);
                     setConfirmScope("once");

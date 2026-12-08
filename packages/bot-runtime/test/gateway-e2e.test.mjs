@@ -4,16 +4,24 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { request } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { connect as connectTls } from "node:tls";
+import { openDirectDshSocket } from "../lib/dsh-transport.js";
+import { startDshBridgeFixture } from "./dsh-bridge-fixture.mjs";
+import { wholeDomainConsent } from "../../gateway/lib/platform-fixed-domain.js";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { WebSocket } from "ws";
 import {
   BOT_CAP_CORE,
+  BOT_CAP_DSH_DISPATCH,
   BOT_CAP_PERSONAL_SETTINGS,
   BOT_CAP_SCHEDULES,
   BOT_CAP_SEARCH,
+  DEFAULT_BOT_ACCOUNT_PERMISSIONS,
   DEFAULT_BOT_ACCOUNT_QUOTAS,
+  PLATFORM_APP_BOT_DSH_GRANTS_PATH,
+  PLATFORM_APP_BOT_DSH_HOSTS_PATH,
   PLATFORM_APP_BOTS_PATH,
   PLATFORM_APP_PERSONAL_BOTS_PATH,
   PLATFORM_APP_PERSONAL_BOT_OPERATIONS_PATH,
@@ -1163,4 +1171,231 @@ test("Real loopback Gateway <-> bot-runtime E2E: full lifecycle, revocation clos
   assert.equal(runtime.admission.getBotConfig(personalBotId), undefined);
   assert.equal(await runtime.engine.memory.getThreadById({ threadId: personalConnection.accepted.context.threadId }), null);
   assert.equal(runtime.ledger.getAccountDailyUsage(aliceAccountId, virtualNow).tokensUsed, usageAfterSecondBotTurn);
+});
+
+test("Gateway, Bot and Bridge enforce fixed-owner grants, exact fallback approval and live revocation", { timeout: 40_000 }, async t => {
+  const root = mkdtempSync(join(tmpdir(), "cetus-dsh-dispatch-e2e-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const signingKey = pemPrivate(generateKeyPairSync("ed25519"));
+  const dbPath = join(root, "gateway", "platform.sqlite");
+  const witnessPath = join(root, "witness", "platform.sqlite");
+  const store = new PlatformStore({ dbPath, witnessPath, origin: ORIGIN, initialize: true });
+  const platformIdForTest = store.issuer;
+  new PlatformSigning(store, signingKey).initialize();
+  const { token } = new PlatformAuth(store).bootstrap("admin", "Administrator");
+  store.close();
+  const gw = await startPlatform({ dbPath, witnessPath, origin: ORIGIN, port: 0, signingKey });
+  const port = gw.port;
+  t.after(() => gw.close());
+  const password = "fixture test password 123";
+  const activate = async token => {
+    const pre = await httpJson(port, "GET", "/api/v1/auth/web-csrf");
+    const result = await httpJson(port, "POST", "/api/v1/auth/activate", { token, password }, {
+      Origin: ORIGIN, Cookie: pre.headers["set-cookie"][0].split(";")[0], "X-CSRF-Token": pre.json.csrf,
+    });
+    assert.equal(result.status, 200, result.text);
+  };
+  await activate(token);
+  const admin = await loginAdminWeb(port, "admin", password);
+  const ownerInvite = await httpJson(port, "POST", "/api/v1/admin/users", {
+    operationId: platformId("op_"), username: "owner", displayName: "Owner", role: "user",
+  }, admin.headers);
+  assert.equal(ownerInvite.status, 201, ownerInvite.text);
+  await activate(ownerInvite.json.token);
+  const owner = await registerAndApprovePhone(port, admin, "owner", password);
+  const outsider = await registerAndApprovePhone(port, admin, "admin", password);
+
+  let promptStarted;
+  const promptEntered = new Promise(resolve => { promptStarted = resolve; });
+  let releasePrompt;
+  const heldPrompt = new Promise(resolve => { releasePrompt = resolve; });
+  t.after(() => releasePrompt());
+  const bridgeOptions = { origin: ORIGIN, gatewayPort: port, platformId: platformIdForTest };
+  const intended = await startDshBridgeFixture(t, { ...bridgeOptions, title: "Office", startOffline: true });
+  const spare = await startDshBridgeFixture(t, { ...bridgeOptions, title: "Spare", tailnetIp: "100.64.1.3", onPrompt: async () => {
+    if (spare.calls.prompt.length === 2) {
+      promptStarted();
+      await heldPrompt;
+    }
+  } });
+  const privateHost = await startDshBridgeFixture(t, { ...bridgeOptions, title: "Private", tailnetIp: "100.64.1.4" });
+  for (const bridge of [intended, spare, privateHost]) {
+    const control = (body) => httpJson(port, "POST", "/api/v1/admin/control-operations", {
+      operationId: platformId("op_"), ...body,
+    }, admin.headers);
+    const approved = await control({ type: "instance.approval.set", expectedRevision: 0, payload: { hostId: bridge.hostId, approved: true } });
+    assert.equal(approved.status, 200, approved.text);
+    const claimed = await control({ type: "fixed-owner.claim", expectedRevision: 1, hostId: bridge.hostId,
+      domainId: bridge.domainId, ownerAccountId: owner.accountId, consent: wholeDomainConsent });
+    assert.equal(claimed.status, 202, claimed.text);
+    await bridge.plane.pollOnce(0);
+    await bridge.plane.pollOnce(0);
+    const member = await control({ type: "instance.member.set", expectedRevision: bridge.plane.authority.current.policyRevision,
+      payload: { hostId: bridge.hostId, accountId: owner.accountId, status: "enabled" } });
+    assert.equal(member.status, 202, member.text);
+    await bridge.plane.pollOnce(0);
+    await bridge.plane.pollOnce(0);
+  }
+
+  const nodeKeyPair = generateBotEd25519KeyPair();
+  const nodeId = `bn_${"b".repeat(32)}`;
+  const modelId = "fixture/dispatch";
+  const requests = [];
+  const tools = [];
+  let scheduledCalls = 0;
+  let serial = 0;
+  const usage = { inputTokens: 4, outputTokens: 4, totalTokens: 8 };
+  const model = { specificationVersion: "v2", provider: "fixture", modelId: "dispatch", supportedUrls: {},
+    async doGenerate(options) {
+      scheduledCalls++;
+      tools.push({ scheduled: true, names: options.tools?.map(tool => tool.name) ?? [] });
+      return { content: [{ type: "text", text: "Daily check complete." }], finishReason: "stop", usage, warnings: [] };
+    },
+    async doStream(options) {
+      const names = options.tools?.map(tool => tool.name) ?? [];
+      tools.push({ scheduled: false, names });
+      const call = options.prompt.at(-1)?.role === "tool" ? null : requests.shift();
+      const chunks = call ? [{ type: "tool-call", toolName: call.tool, toolCallId: `dsh_${++serial}`, input: JSON.stringify(call.args) }]
+        : [{ type: "text-start", id: "text" }, { type: "text-delta", id: "text", delta: "DSH step checked." }, { type: "text-end", id: "text" }];
+      return { stream: new ReadableStream({ start(controller) {
+        controller.enqueue({ type: "stream-start", warnings: [] });
+        for (const chunk of chunks) controller.enqueue(chunk);
+        controller.enqueue({ type: "finish", finishReason: call ? "tool-calls" : "stop", usage });
+        controller.close();
+      } }) };
+    },
+  };
+  let proxyClosed = 0;
+  const dialer = (target, signal) => openDirectDshSocket(target, signal, {
+    connectTls: options => {
+      // The signed dial address on the wire is Tailnet. Use loopback as the test socket only.
+      assert.match(options.host, /^100\.64\.1\.[234]$/);
+      const socket = connectTls({ ...options, host: "127.0.0.1" });
+      socket.on("close", () => proxyClosed++);
+      return socket;
+    },
+  });
+  const runtime = createBotRuntimeServer({ config: { nodeId, platformId: platformIdForTest, platformOrigin: ORIGIN,
+    dataDir: join(root, "runtime"), publicEndpoint: "wss://bots.dispatch.example.com/bot/v1", models: [{ id: modelId }],
+    dshDispatch: { enabled: true, mode: "direct" }, systemPrompt: "Coordinate approved development tasks." }, nodeKeyPair,
+    modelResolver: () => model, dshDialer: dialer, schedulerTickIntervalMs: 100,
+    platformSync: { enabled: true, gatewayLoopbackUrl: `http://127.0.0.1:${port}`, pollWaitMs: 250, initialRetryMs: 50, maxRetryMs: 200 },
+  });
+  const listening = await runtime.start();
+  t.after(() => runtime.stop());
+  const nodeRecord = async () => (await httpJson(port, "GET", "/api/v1/admin/bot-nodes", undefined, admin.headers)).json.find(n => n.nodeId === nodeId);
+  await waitUntil(async () => (await nodeRecord())?.approval === "pending");
+  const approvedNode = await httpJson(port, "POST", "/api/v1/admin/bot-operations", {
+    type: "bot.node.approval.set", operationId: platformId("op_"), nodeId, approved: true, expectedRevision: 0,
+  }, admin.headers);
+  assert.equal(approvedNode.status, 202, approvedNode.text);
+  await waitUntil(async () => (await nodeRecord())?.capabilities?.dshDispatch === true);
+  const setPolicy = accountId => httpJson(port, "POST", `/api/v1/admin/bot-accounts/${accountId}`, {
+    nodeId, status: "enabled", canCreate: true, limit: 2, expectedRevision: 0,
+    permissions: { ...DEFAULT_BOT_ACCOUNT_PERMISSIONS, dshDispatch: true }, allowedModels: [modelId], defaultModel: modelId,
+    quotas: DEFAULT_BOT_ACCOUNT_QUOTAS,
+  }, admin.headers);
+  for (const account of [owner, outsider]) {
+    const result = await setPolicy(account.accountId);
+    assert.equal(result.status, 200, result.text);
+  }
+  const accountPolicy = account => runtime.admission.getSignedPolicyEnvelope()?.payload.accountPolicies.find(a => a.accountId === account.accountId);
+  await waitUntil(() => accountPolicy(owner)?.permissions.dshDispatch === true && accountPolicy(outsider)?.status === "enabled");
+  assert.equal(accountPolicy(outsider).permissions.dshDispatch, undefined);
+  const setGrant = (account, bridge, enabled, expectedRevision) => appCall(port, "POST", PLATFORM_APP_BOT_DSH_GRANTS_PATH, {
+    ...account, body: { nodeId, hostId: bridge.hostId, registrationId: account.registrationId, enabled, expectedRevision },
+  });
+  assert.equal((await appCall(port, "GET", PLATFORM_APP_BOT_DSH_HOSTS_PATH, outsider)).json.hosts.length, 0);
+  assert.equal((await setGrant(outsider, spare, true, 0)).status, 403, "administrator cannot grant another owner's host");
+  for (const bridge of [intended, spare]) {
+    const granted = await setGrant(owner, bridge, true, 0);
+    assert.equal(granted.status, 200, granted.text);
+    await bridge.plane.pollOnce(0);
+    await bridge.plane.pollOnce(0);
+  }
+  await waitUntil(() => accountPolicy(owner)?.dshHosts?.length === 2);
+  const connect = async (account, caps) => {
+    const create = await appCall(port, "POST", PLATFORM_APP_PERSONAL_BOT_OPERATIONS_PATH, { ...account,
+      body: { operationId: platformId("op_"), type: "create", displayName: "Dispatch Agent", avatar: "star:teal" } });
+    assert.equal(create.status, 200, create.text);
+    const botId = create.json.botId;
+    await waitUntil(async () => (await appCall(port, "GET", PLATFORM_APP_PERSONAL_BOTS_PATH, account)).json.bots?.some(bot => bot.botId === botId && bot.state === "ready"));
+    const result = await appCall(port, "POST", PLATFORM_BOT_CONNECT_PATH, { ...account, body: { nodeId, botId, registrationId: account.registrationId } });
+    assert.equal(result.status, 200, result.text);
+    const client = createWsClient(listening.url);
+    t.after(() => client.close());
+    await client.waitOpen();
+    const accepted = await client.handshake(new BotAppHandshakeClient({ binding: result.json.binding, lease: result.json.lease,
+      deviceKeyPair: account.deviceKeyPair, time: () => ({ now: Date.now(), lastTrustedNow: 0, trusted: true }) }), caps);
+    assert.equal(accepted.t, "bot/accepted", JSON.stringify(accepted));
+    return { client, context: accepted.context, botId };
+  };
+  const caps = [BOT_CAP_CORE, BOT_CAP_DSH_DISPATCH, BOT_CAP_SCHEDULES];
+  const { client, botId: ownerBotId, context: ownerContext } = await connect(owner, caps);
+  assert.equal(ownerContext.dshDispatch, true);
+  const other = await connect(outsider, caps);
+  assert.equal(other.context.dshDispatch, undefined);
+  assert.equal((await other.client.rpc("bot/dsh/connection", { action: "list" })).error.code, "permission/denied");
+  const initial = await client.rpc("bot/dsh/connection", { action: "list" });
+  assert.equal(initial.ok, true, JSON.stringify(initial));
+  assert.equal(initial.value.botEnabled, false);
+  assert.deepEqual(Object.fromEntries(initial.value.hosts.map(host => [host.hostId, host.online])), { [intended.hostId]: false, [spare.hostId]: true });
+  assert.equal(JSON.stringify(initial).includes(privateHost.hostId), false);
+  assert.equal(JSON.stringify(initial).includes(spare.botEndpoint), false);
+  assert.equal((await client.rpc("bot/dsh/connection", { action: "toggle", botEnabled: true })).value.botEnabled, true);
+
+  async function sendTool(requestId, tool, args) {
+    requests.push({ tool, args });
+    const sent = await client.rpc("bot/turn/send", { requestId, text: "Check the selected DSH development host." });
+    assert.equal(sent.ok, true, JSON.stringify(sent));
+    return sent.value.turnId;
+  }
+  const terminal = turnId => client.waitForFrame(frame => frame.t === "bot/turn/terminal" && frame.turnId === turnId);
+  const card = turnId => client.waitForFrame(frame => frame.t === "bot/confirm/request" && frame.turnId === turnId).then(frame => frame.confirmation);
+  const approve = (confirmation, digest = confirmation.argsDigest) => client.rpc("bot/confirm/respond", {
+    confirmId: confirmation.confirmId, toolCallId: confirmation.toolCallId, turnId: confirmation.turnId,
+    argsDigest: digest, decision: { approved: true },
+  });
+  const args = { action: "create_and_send", hostId: intended.hostId, workspaceId: intended.workspaceId, instruction: "Run the project unit tests." };
+  const offlineTurn = await sendTool("dsh_office", "bot_dsh_dispatch", args);
+  await terminal(offlineTurn);
+  assert.equal(runtime.ledger.listPendingConfirmations(ownerBotId, owner.accountId, Date.now()).length, 0,
+    "an offline host never yields a confirmation card");
+  assert.deepEqual(spare.calls.create, []);
+  const fallbackTurn = await sendTool("dsh_spare", "bot_dsh_dispatch", { ...args, hostId: spare.hostId, workspaceId: spare.workspaceId });
+  const confirmation = await card(fallbackTurn);
+  assert.equal(confirmation.argsPreview.hostId, spare.hostId);
+  assert.equal(confirmation.argsPreview.hostName, "Spare");
+  assert.equal(confirmation.argsPreview.workspaceName, "Spare workspace");
+  assert.equal(confirmation.argsPreview.instruction, args.instruction);
+  assert.equal(confirmation.allowTurnGrant, undefined);
+  assert.deepEqual(spare.calls.prompt, []);
+  assert.equal((await approve(confirmation, "0".repeat(64))).error.code, "confirm/mismatch");
+  assert.equal((await approve(confirmation)).ok, true);
+  assert.equal((await approve(confirmation)).error.code, "confirm/already-consumed");
+  const result = await terminal(fallbackTurn);
+  assert.deepEqual(result.dshDispatches, [{ hostId: spare.hostId, hostName: "Spare", sessionId: "fixture-created-1", workspaceName: "Spare workspace" }]);
+  assert.equal(spare.calls.create.length, 1);
+  assert.equal(spare.calls.prompt.length, 1);
+  assert.deepEqual(intended.calls.prompt, []);
+  assert.deepEqual(privateHost.calls.prompt, []);
+  assert.ok(tools.find(call => call.names.includes("bot_dsh_read")));
+
+  const again = await sendTool("dsh_revoke", "bot_dsh_dispatch", { action: "send_to_session", hostId: spare.hostId,
+    sessionId: "fixture-created-1", instruction: "Summarize the unit test results." });
+  assert.equal((await approve(await card(again))).ok, true);
+  await promptEntered;
+  const beforeRevoke = Date.now();
+  const closures = proxyClosed;
+  assert.equal((await setGrant(owner, spare, false, 1)).status, 200);
+  await spare.plane.pollOnce(0);
+  await waitUntil(() => proxyClosed > closures, 3_000, "DSH socket revoked during a request");
+  assert.ok(Date.now() - beforeRevoke <= 30_000);
+  releasePrompt();
+  const interrupted = await terminal(again);
+  assert.equal(interrupted.dshDispatches, undefined);
+  await waitUntil(() => !accountPolicy(owner)?.dshHosts?.some(host => host.hostId === spare.hostId));
+  const current = await client.rpc("bot/dsh/connection", { action: "list" });
+  assert.deepEqual(current.value.hosts.map(host => host.hostId), [intended.hostId]);
+  assert.equal(JSON.stringify((await client.rpc("bot/history")).value).includes('"dshDispatches"'), false);
 });

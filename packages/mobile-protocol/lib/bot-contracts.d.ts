@@ -1,6 +1,7 @@
 /** Shared Bot identities, signed envelopes, and business data types. */
 import { type BotCliConnectorsContext } from "./bot-cli-connectors.ts";
 import { type BotComputerContext } from "./bot-computer.ts";
+import { type BotDshDispatchReceipt, type BotDshHostSummary } from "./bot-dsh.ts";
 import { type BotMailConnectionContext } from "./bot-mail.ts";
 import { type BotMcpConnectionsContext } from "./bot-mcp.ts";
 import { type BotMemoryChangeEvent, type BotMemoryContext } from "./bot-memory.ts";
@@ -8,6 +9,7 @@ import { type BotSkillsContext } from "./bot-skills.ts";
 import { type BotThreadsContext } from "./bot-threads.ts";
 import { type BotConnectorHint, type BotTurnSource } from "./bot-turn-sources.ts";
 import { type PlatformTime, type PlatformVerify } from "./platform-sign.ts";
+import { isBotNodeId } from "./platform.ts";
 import { type TrustKeyset } from "./trust-keys.ts";
 export declare const BOT_PROTOCOL_VERSION: "bot/v1";
 export declare const BOT_PROTOCOL_PATH: "/bot/v1";
@@ -108,6 +110,7 @@ export interface BotNodeCapabilitiesReport {
     readonly gitlabConnector?: boolean;
     readonly cteamConnector?: boolean;
     readonly obsidianConnector?: boolean;
+    readonly dshDispatch?: boolean;
 }
 export interface BotAccountPermissions {
     readonly search: boolean;
@@ -117,6 +120,7 @@ export interface BotAccountPermissions {
     readonly computer?: boolean;
     readonly enterpriseConnectors?: boolean;
     readonly intranetConnectors?: boolean;
+    readonly dshDispatch?: boolean;
 }
 export interface BotAccountQuotas {
     readonly maxDailyTokens: number;
@@ -167,6 +171,7 @@ export interface BotAccountPolicyEntry {
     readonly defaultModel: string | null;
     readonly quotas: BotAccountQuotas;
     readonly policyRevision: number;
+    readonly dshHosts?: readonly BotDshHostSummary[];
 }
 export declare function botAgentId(botId: string): string;
 export declare function botResourceId(botId: string, accountId: string): string;
@@ -231,6 +236,22 @@ export declare const BOT_ERROR_DEFINITIONS: {
     readonly "permission/denied": {
         readonly retryable: false;
         readonly message: "bot authorization denied or revoked";
+    };
+    readonly "dsh/unavailable": {
+        readonly retryable: true;
+        readonly message: "DSH dispatch is unavailable";
+    };
+    readonly "dsh/host-offline": {
+        readonly retryable: true;
+        readonly message: "the authorized DSH host is offline or unreachable";
+    };
+    readonly "dsh/target-changed": {
+        readonly retryable: false;
+        readonly message: "the DSH grant or target changed; select it again and request a new confirmation";
+    };
+    readonly "dsh/result-unknown": {
+        readonly retryable: false;
+        readonly message: "DSH did not confirm the result; check the original host and session before retrying";
     };
     readonly "personal/settings-conflict": {
         readonly retryable: false;
@@ -794,6 +815,7 @@ export interface BotHistoryItem {
     readonly sources?: readonly BotTurnSource[];
     readonly connectorHints?: readonly BotConnectorHint[];
     readonly memoryEvents?: readonly BotMemoryChangeEvent[];
+    readonly dshDispatches?: readonly BotDshDispatchReceipt[];
 }
 export interface BotHistoryPage {
     readonly threadId: string;
@@ -860,6 +882,7 @@ export interface BotContextV1 {
     readonly gitlabConnection?: true;
     readonly cteamConnection?: true;
     readonly obsidianConnection?: true;
+    readonly dshDispatch?: true;
     /** Explicit admin computer control state. Requires {@link BOT_CAP_COMPUTER} plus node and account double-lock. */
     readonly computer?: BotComputerContext;
     /** Explicit node support. Requires {@link BOT_CAP_TURN_STATUS}. */
@@ -915,7 +938,7 @@ export declare const oneOf: (values: readonly string[]) => Check;
 export declare const nullable: (check: Check) => Check;
 export declare const positiveInt: Check;
 export declare const shortText: Check;
-export declare const isBotNodeId: (v: unknown) => v is string;
+export { isBotNodeId };
 export declare const isBotId: (v: unknown) => v is string;
 export declare const isBotBindingId: (v: unknown) => v is string;
 export declare const isAccountId: Check;

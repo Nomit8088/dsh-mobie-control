@@ -34,7 +34,7 @@ export const TRUST_MAX_KEYS = 64;
 export const TRUST_MAX_REVOKED_KEYS = 1_024;
 
 export const TRUST_DOMAIN_PURPOSES = {
-  dsh: ['business-lease', 'host-policy', 'login-revocation', 'platform-time', 'session-share-receipt'],
+  dsh: ['business-lease', 'host-policy', 'login-revocation', 'platform-time', 'session-share-receipt', 'bot-dsh-lease'],
   bot: ['bot-lease', 'bot-policy', 'bot-login-revocation', 'bot-personal-command'],
 } as const;
 export type TrustDomain = keyof typeof TRUST_DOMAIN_PURPOSES;

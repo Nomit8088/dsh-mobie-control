@@ -315,6 +315,18 @@ export class AuthorityStore {
   private generation = 0;
   get commitGeneration(): number { return this.generation; }
   private readonly reserveGeneration: AuthorityStoreOptions["reserveGeneration"];
+  private readonly policyListeners = new Set<() => void>();
+
+  onPolicyChange(listener: () => void): () => void {
+    this.policyListeners.add(listener);
+    return () => { this.policyListeners.delete(listener); };
+  }
+
+  private notifyPolicyChange(): void {
+    for (const listener of this.policyListeners) {
+      try { listener(); } catch { /* durable authority is independent of WebSocket observers */ }
+    }
+  }
   /** Set by `load()` when the snapshot + witness were both absent (first boot). */
   freshBoot = false;
   /**
@@ -586,10 +598,14 @@ export class AuthorityStore {
       // record the fence so authorization stops trusting the stale snapshot until
       // an explicit reload proves persistence is consistent again.
       this.unavailableReason = error instanceof Error ? error.message : String(error);
+      this.notifyPolicyChange();
       throw error;
     }
     // Only now is it safe to expose the new authority.
+    const policyChanged = this.data.policy?.policyRevision !== next.policy?.policyRevision
+      || this.data.pendingRestrictionRevision !== next.pendingRestrictionRevision;
     this.data = next;
+    if (policyChanged) this.notifyPolicyChange();
     return next;
   }
 

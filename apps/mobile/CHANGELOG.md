@@ -4,6 +4,7 @@
 
 ## Unreleased
 
+- 「连接应用」与 Bot 设置新增「DSH 开发主机」：列出账号作为固定所有者的 DSH 电脑，经设备证明接口逐台开启或撤销「允许 Bot 调度」（按修订 CAS），并提供单 Bot 开关和在线状态。只有能力位 `bot/v1/dsh-dispatch`、上下文 `dshDispatch` 与设备证明目录均满足时才显示入口，无权账号看不到。确认卡片展示派发或停止的目标电脑、工作区、会话与指令预览，不提供回合级授权。派发回执显示「在工作台打开会话」卡片，直达对应 `hostId + sessionId` 的工作台会话。[App 使用](../../docs/app/usage.md#dsh-开发主机)
 - 「连接应用」新增 GitLab 多实例、CTeam 工作项只读连接与 Obsidian Git Vault。详情支持验证、重新授权、单 Bot 开关和账号级断开。Obsidian 还可手动同步并选择写入前确认或自动写笔记。CTeam 只在已获权且节点明确支持时显示。[App 使用](../../docs/app/usage.md#连接应用)
 - 定时任务可使用已授权且对当前 Bot 启用的 Google、QQ 邮箱、GitLab、CTeam 和 Obsidian 只读工具，与交互聊天共享账号配额。[定时任务](../../docs/bot/architecture.md#133-无人值守定时任务)
 - 通用 Personal Agent 底座接入（Phase 1：`bot/v1/memory`、`bot/v1/threads`、`bot/v1/agent-profile`、`bot/v1/skills`）：

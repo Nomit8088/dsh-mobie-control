@@ -9,7 +9,7 @@ export interface ConnectionBotTarget {
 }
 
 export type GoogleAppScreenId = "google" | "gmail" | "google-calendar" | "google-drive";
-export type BotConnectorScreenId = BotCliConnector | BotAppConnector | GoogleAppScreenId | "mail" | "mcp" | McpPresetScreenId;
+export type BotConnectorScreenId = BotCliConnector | BotAppConnector | GoogleAppScreenId | "mail" | "mcp" | "dsh" | McpPresetScreenId;
 
 export interface BotConnectorRoute {
   readonly initialConnectorId?: BotConnectorScreenId;

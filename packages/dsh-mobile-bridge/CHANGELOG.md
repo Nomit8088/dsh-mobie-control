@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- Phase 3 新增 Bot 代理准入路径 `/mobile/bot-v1`，复用现有 TLS/SPKI 端点，使用独立的连接预算。握手为 `platform/bot-offer → bot-challenge → bot-hello → bot-accepted`，校验 Gateway 签名的 `bot-dsh-lease`、持久化 `exclusive` 策略与 owner、`botHostGrant` 代次以及双向 Ed25519 证明。策略变化、代次推进、模式切换、策略过期或租约到期时断开连接。方法硬白名单只开放只读观测与 `session/create|send|stop`，审批、提问、权限、文件、Diff、开发预览和手机控制均不开放。新增可选配置 `botDshTailnetHost`，登记时附带 `botDshEndpoint`，遇到旧 Gateway 时去掉该字段重新登记。`/mobile/v3` 与固定 owner 探针保持不变。[Bot 调度协议](../../docs/shared/protocol.md#bot-dsh-调度协议)
+
 - 固定所有者的 SQLite 写事务允许短暂等待本机读取锁，避免正常并发读取使水位提交立即失败。双库原子提交和水位校验继续生效。[固定所有者验证](../../docs/bridge/development.md#构建与检查)
 - 清理 `/mobile/v3` 请求派发中遗留的独立模式分支和固定角色判断。平台主体、连接授权、能力和发布前复核继续由当前托管路径执行。同步配置页和本机 JSON 诊断说明。
 - 修复在 DSH `0.2.1-rc.2`（Cordis 4.0.5）上 `dsh web` 启动失败的问题：Cordis 4.0.x 的服务实现记录直接暴露 `fiber`，4.1.x 暴露 `ctx.fiber`，`mobile-platform-provider` 现同时接受两种形态，仍要求归属为本插件挂载的 JSONL 子 fiber，失配继续 fail-closed。旧宿主 `list()` 不返回 `location` 时按后端 `locate()` 补齐绝对产物路径，使历史目录 catalog 可在同一根上核对；无法解析的行保持未匹配并阻断。

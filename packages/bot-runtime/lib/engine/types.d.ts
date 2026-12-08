@@ -1,5 +1,6 @@
-import type { BotAttachmentRef, BotCliConnector, BotConnectorHint, BotConfirmClosedReason, BotConfirmDecision, BotDeliverableSummary, BotGoogleService, BotMailProvider, BotMemoryChangeEvent, BotHistoryArgs, BotHistoryPage, BotPendingConfirmation, BotSchedule, BotScheduleCreateArgs, BotScheduleUpdateArgs, BotThreadSummary, BotTurnSource, BotTurnTerminalStatus, BotTurnUsage, BotWireError } from "@dsh-mobile/protocol";
+import type { BotAttachmentRef, BotCliConnector, BotConnectorHint, BotConfirmClosedReason, BotConfirmDecision, BotDeliverableSummary, BotDshDispatchReceipt, BotGoogleService, BotMailProvider, BotMemoryChangeEvent, BotHistoryArgs, BotHistoryPage, BotPendingConfirmation, BotSchedule, BotScheduleCreateArgs, BotScheduleUpdateArgs, BotThreadSummary, BotTurnSource, BotTurnTerminalStatus, BotTurnUsage, BotWireError } from "@dsh-mobile/protocol";
 import type { AppConnectorAccess } from "../app-connector-access.ts";
+import type { BotAuthenticatedSession } from "../admission.ts";
 import type { CliExecResult } from "../cli-connections.ts";
 import type { BotConnectorStatusItem } from "../connector-status.ts";
 import type { BotGoogleToolRequest } from "../google-connections.ts";
@@ -57,6 +58,7 @@ export type BotStreamEvent = {
     readonly sources?: readonly BotTurnSource[];
     readonly connectorHints?: readonly BotConnectorHint[];
     readonly memoryEvents?: readonly BotMemoryChangeEvent[];
+    readonly dshDispatches?: readonly BotDshDispatchReceipt[];
     readonly usage?: BotTurnUsage;
     readonly deliverables?: readonly BotDeliverableSummary[];
     readonly error?: BotWireError;
@@ -80,6 +82,7 @@ export interface BotSendTurnInput {
     /** Optional synchronous runtime fence. Tools may require a specific account permission. */
     readonly assertAccess?: (require?: BotAccessRequirement) => void;
     readonly appConnectorActor?: AppConnectorAccess;
+    readonly dshSession?: BotAuthenticatedSession;
     /** Google Workspace access bound to the originating account's authenticated Bot session. */
     readonly google?: {
         readonly services: readonly BotGoogleService[];

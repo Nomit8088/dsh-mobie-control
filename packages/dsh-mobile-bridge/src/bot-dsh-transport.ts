@@ -1,0 +1,325 @@
+import { randomBytes } from "node:crypto";
+import type { IncomingMessage } from "node:http";
+import { createRequire } from "node:module";
+import type { Duplex } from "node:stream";
+import type { WebSocket, WebSocketServer } from "ws";
+import {
+  BOT_DSH_PATH, BridgeError, CLOSE_CODES, DEFAULT_LIMITS, MAX_INBOUND_FRAME_BYTES, OUTBOUND_BUFFER_MAX_BYTES,
+  botDshProofSigningBytes, isTailnetHost, makeResError, parseBotDshEndpoint, parseBotDshHello, parseBotDshOffer,
+  parsePlatformCanonicalWire, platformCanonicalJson, platformExact,
+  type BotDshBridgeReply, type PlatformErrorCode, type PlatformSigned, type ReqFrame, type ResFrame,
+} from "@dsh-mobile/protocol";
+import type { PlatformAdmissionGate } from "./platform-admission.ts";
+import { sha256Hex, verifyEd25519, type Ed25519Signer } from "./platform-http.ts";
+
+const require = createRequire(import.meta.url);
+const BotWebSocketServer = require("ws").WebSocketServer as typeof WebSocketServer;
+const MAX_PENDING = 8;
+const MAX_READY = 8;
+const MAX_ACTIVE_REQUESTS = 32;
+const HANDSHAKE_TIMEOUT_MS = 5_000;
+const FENCE_INTERVAL_MS = 1_000;
+const CLOSE_TIMEOUT_MS = 1_000;
+
+type BotDshRejectCode = PlatformErrorCode | "protocol/bad-frame";
+
+export function botDshEndpointFor(mobileEndpoint: string, dnsHost?: string): string | null {
+  if (dnsHost !== undefined && (!dnsHost.endsWith(".ts.net") || !isTailnetHost(dnsHost))) return null;
+  const url = new URL(mobileEndpoint);
+  if (dnsHost !== undefined) url.hostname = dnsHost;
+  return parseBotDshEndpoint(url.origin + BOT_DSH_PATH);
+}
+
+/** The node proves possession of the key in the current persisted grant. */
+export class BotDshHandshake {
+  private transcript?: { lease: PlatformSigned<"bot-dsh-lease">; digest: string; nonce: string };
+  private readonly admission: PlatformAdmissionGate;
+  private readonly signer: Ed25519Signer;
+
+  constructor(admission: PlatformAdmissionGate, signer: Ed25519Signer) {
+    this.admission = admission;
+    this.signer = signer;
+  }
+
+  offer(raw: unknown): BotDshBridgeReply {
+    const offer = parseBotDshOffer(raw);
+    if (!offer || this.transcript) return this.rejected("protocol/bad-frame");
+    const decision = this.admission.recheckBotDsh(offer.lease);
+    if (!decision.admit) return this.rejected(decision.code);
+    const digest = sha256Hex(platformCanonicalJson(offer));
+    const nonce = randomBytes(32).toString("base64url");
+    const hostProof = this.signer.sign(botDshProofSigningBytes("host-proof", digest, nonce));
+    this.transcript = { lease: offer.lease, digest, nonce };
+    return { t: "platform/bot-challenge", schemaVersion: 1, nonce, hostProof: Buffer.from(hostProof).toString("base64url") };
+  }
+
+  hello(raw: unknown): { lease: PlatformSigned<"bot-dsh-lease"> } | { code: BotDshRejectCode } {
+    const transcript = this.transcript;
+    delete this.transcript;
+    const hello = parseBotDshHello(raw);
+    if (!transcript || !hello) return { code: "protocol/bad-frame" };
+    const decision = this.admission.recheckBotDsh(transcript.lease);
+    if (!decision.admit) return { code: decision.code };
+    const message = botDshProofSigningBytes("bot-node-proof", transcript.digest, transcript.nonce);
+    if (!verifyEd25519(Buffer.from(decision.grant.nodePublicKey, "base64url"), message, Buffer.from(hello.botNodeProof, "base64url"))) {
+      return { code: "auth/invalid" };
+    }
+    return { lease: transcript.lease };
+  }
+
+  recheckOffer() {
+    return this.transcript && this.admission.recheckBotDsh(this.transcript.lease);
+  }
+
+  private rejected(code: BotDshRejectCode): BotDshBridgeReply {
+    return { t: "platform/bot-rejected", schemaVersion: 1, code };
+  }
+}
+
+export interface BotDshRequestScope {
+  readonly connectionId: string;
+  readonly accountId: string;
+  readonly nodeId: string;
+  authorize(): void;
+}
+
+export interface BotDshTransportOptions {
+  available(): boolean;
+  createHandshake(): BotDshHandshake;
+  admission: PlatformAdmissionGate;
+  maxFrameBytes: number;
+  onRequest(scope: BotDshRequestScope, frame: ReqFrame): Promise<ResFrame>;
+  onClose(connectionId: string): void;
+}
+
+/** An independent WebSocket server on the Bridge TLS listener. */
+export class BotDshTransport {
+  private readonly wss = new BotWebSocketServer({ noServer: true, maxPayload: MAX_INBOUND_FRAME_BYTES });
+  private readonly connections = new Set<BotDshConnection>();
+  private activeRequests = 0;
+  private stopped = false;
+  readonly options: BotDshTransportOptions;
+
+  constructor(options: BotDshTransportOptions) {
+    this.options = options;
+  }
+
+  handleUpgrade(request: IncomingMessage, socket: Duplex, head: Buffer): void {
+    const pending = [...this.connections].filter(connection => !connection.accepted).length;
+    const failure = this.stopped || !this.options.available() ? "503 Service Unavailable"
+      : pending >= MAX_PENDING ? "429 Too Many Requests" : undefined;
+    if (failure) {
+      socket.write(`HTTP/1.1 ${failure}\r\nConnection: close\r\n\r\n`);
+      socket.destroy();
+      return;
+    }
+    this.wss.handleUpgrade(request, socket, head, (ws) => {
+      this.connections.add(new BotDshConnection(this, ws));
+    });
+  }
+
+  hasReadyCapacity(): boolean {
+    return [...this.connections].filter(connection => connection.accepted).length < MAX_READY;
+  }
+
+  retire(connection: BotDshConnection): void {
+    this.connections.delete(connection);
+    this.options.onClose(connection.id);
+  }
+
+  recheckConnections(): void {
+    for (const connection of this.connections) connection.recheck();
+  }
+
+  acquireRequest(): boolean {
+    if (this.activeRequests >= MAX_ACTIVE_REQUESTS) return false;
+    this.activeRequests++;
+    return true;
+  }
+
+  releaseRequest(): void {
+    this.activeRequests--;
+  }
+
+  stop(): void {
+    this.stopped = true;
+    for (const connection of this.connections) connection.shutdown();
+    this.wss.close();
+  }
+}
+
+function isRequest(value: unknown): value is ReqFrame {
+  return platformExact(value, {
+    t: t => t === "req",
+    id: id => typeof id === "string" && /^[A-Za-z0-9._-]{1,64}$/.test(id),
+    method: method => typeof method === "string" && method.length > 0 && method.length <= 128,
+    args: args => !!args && typeof args === "object" && !Array.isArray(args),
+  });
+}
+
+class BotDshConnection {
+  readonly id = "bot-dsh-" + randomBytes(16).toString("hex");
+  private readonly handshake: BotDshHandshake;
+  private lease?: PlatformSigned<"bot-dsh-lease">;
+  private closing = false;
+  private offered = false;
+  private handshakeTimer?: NodeJS.Timeout;
+  private fenceTimer?: NodeJS.Timeout;
+  private closeTimer?: NodeJS.Timeout;
+  private readonly inFlight = new Set<string>();
+  private readonly transport: BotDshTransport;
+  private readonly socket: WebSocket;
+
+  constructor(transport: BotDshTransport, socket: WebSocket) {
+    this.transport = transport;
+    this.socket = socket;
+    this.handshake = transport.options.createHandshake();
+    socket.on("message", (data, binary) => void this.handleMessage(data, binary));
+    socket.on("error", () => this.close(1002, "socket error"));
+    socket.once("close", () => {
+      this.closing = true;
+      this.clearTimers();
+      clearTimeout(this.closeTimer);
+      this.transport.retire(this);
+    });
+    this.handshakeTimer = setTimeout(() => this.reject("auth/expired"), HANDSHAKE_TIMEOUT_MS).unref();
+  }
+
+  get accepted(): boolean { return this.lease !== undefined; }
+
+  private clearTimers(): void {
+    clearTimeout(this.handshakeTimer);
+    clearTimeout(this.fenceTimer);
+  }
+
+  private close(code: number, reason: string): void {
+    if (this.closing) return;
+    this.closing = true;
+    this.clearTimers();
+    this.socket.close(code, reason);
+    this.closeTimer = setTimeout(() => this.socket.terminate(), CLOSE_TIMEOUT_MS).unref();
+  }
+
+  shutdown(): void {
+    this.close(CLOSE_CODES.hostRestart, "host restart");
+    this.socket.terminate();
+  }
+
+  private send(text: string): void {
+    if (this.closing || this.socket.readyState !== this.socket.OPEN) return;
+    const bytes = Buffer.byteLength(text);
+    if (bytes > this.transport.options.maxFrameBytes || this.socket.bufferedAmount + bytes > OUTBOUND_BUFFER_MAX_BYTES) {
+      this.close(CLOSE_CODES.backpressure, "response too large");
+      return;
+    }
+    this.socket.send(text);
+  }
+
+  private reject(code: BotDshRejectCode): void {
+    this.send(platformCanonicalJson({ t: "platform/bot-rejected", schemaVersion: 1, code }));
+    this.close(CLOSE_CODES.authFailed, code);
+  }
+
+  recheck(): boolean {
+    if (this.closing || this.socket.readyState !== this.socket.OPEN) return false;
+    if (!this.transport.options.available()) {
+      if (this.lease) this.close(CLOSE_CODES.revoked, "authority/unavailable");
+      else this.reject("authority/unavailable");
+      return false;
+    }
+    const decision = this.lease ? this.transport.options.admission.recheckBotDsh(this.lease) : this.handshake.recheckOffer();
+    if (!decision) return true;
+    if (!decision.admit) {
+      if (this.lease) this.close(CLOSE_CODES.revoked, decision.code);
+      else this.reject(decision.code);
+      return false;
+    }
+    // Retain the next deadline even when a request rechecks between timer ticks.
+    if (!this.fenceTimer) {
+      this.fenceTimer = setTimeout(() => {
+        delete this.fenceTimer;
+        this.recheck();
+      }, Math.min(decision.expiresInMs, FENCE_INTERVAL_MS)).unref();
+    }
+    return true;
+  }
+
+  private async handleMessage(data: WebSocket.RawData, binary: boolean): Promise<void> {
+    if (this.closing) return;
+    try {
+      const raw = !binary && parsePlatformCanonicalWire(Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer));
+      if (!raw || !raw.ok) {
+        if (this.lease) this.close(1002, "invalid frame");
+        else this.reject("protocol/bad-frame");
+        return;
+      }
+      if (!this.lease) {
+        if (!this.recheck()) return;
+        this.handleHandshake(raw.value);
+        return;
+      }
+      if (!this.recheck()) return;
+      if (!isRequest(raw.value) || this.inFlight.has(raw.value.id)) {
+        this.close(1002, "invalid request");
+        return;
+      }
+      await this.dispatch(this.lease, raw.value);
+    } catch {
+      this.close(1002, "invalid frame or response");
+    }
+  }
+
+  private handleHandshake(raw: unknown): void {
+    if (!this.offered) {
+      const reply = this.handshake.offer(raw);
+      this.send(platformCanonicalJson(reply));
+      if (reply.t === "platform/bot-rejected") this.close(CLOSE_CODES.authFailed, reply.code);
+      else {
+        this.offered = true;
+        this.recheck();
+      }
+      return;
+    }
+    const hello = this.handshake.hello(raw);
+    if ("code" in hello) return this.reject(hello.code);
+    if (!this.transport.hasReadyCapacity()) {
+      this.close(CLOSE_CODES.rateLimited, "too many authenticated connections");
+      return;
+    }
+    this.lease = hello.lease;
+    clearTimeout(this.handshakeTimer);
+    if (this.recheck()) this.send(platformCanonicalJson({ t: "platform/bot-accepted", schemaVersion: 1 }));
+  }
+
+  private async dispatch(lease: PlatformSigned<"bot-dsh-lease">, frame: ReqFrame): Promise<void> {
+    if (this.inFlight.size >= DEFAULT_LIMITS.maxInFlight || !this.transport.acquireRequest()) {
+      this.send(JSON.stringify(makeResError(frame.id, new BridgeError("transport/rate-limited").toWire())));
+      return;
+    }
+    this.inFlight.add(frame.id);
+    const scope: BotDshRequestScope = {
+      connectionId: this.id,
+      accountId: lease.payload.accountId,
+      nodeId: lease.payload.nodeId,
+      authorize: () => {
+        if (!this.recheck()) throw new BridgeError("permission/denied");
+      },
+    };
+    try {
+      let response: ResFrame;
+      try {
+        response = await this.transport.options.onRequest(scope, frame);
+      } catch (error) {
+        const code = error instanceof BridgeError ? error.code : "internal/bridge-error";
+        const sessionId = error instanceof BridgeError && code === "operation/unknown" ? error.details?.sessionId : undefined;
+        const details = typeof sessionId === "string" ? { sessionId } : undefined;
+        // Host exceptions can contain paths, content or operational details.
+        response = makeResError(frame.id, new BridgeError(code, undefined, details).toWire());
+      }
+      if (this.recheck()) this.send(JSON.stringify(response));
+    } finally {
+      this.inFlight.delete(frame.id);
+      this.transport.releaseRequest();
+    }
+  }
+}

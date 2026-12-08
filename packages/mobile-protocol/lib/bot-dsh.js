@@ -1,0 +1,91 @@
+import { platformParseData } from "./platform-data.js";
+import { platformCanonicalJson } from "./platform-sign.js";
+import { isBotNodeId, isPlatformBase64url, parsePlatformSigned, platformExact, platformInteger, } from "./platform.js";
+import { isTailnetHost } from "./tailnet.js";
+import { utf8 } from "./util.js";
+export const BOT_DSH_PATH = "/mobile/bot-v1";
+export const BOT_CAP_DSH_DISPATCH = "bot/v1/dsh-dispatch";
+export const PLATFORM_APP_BOT_DSH_HOSTS_PATH = "/api/v1/app/bot-dsh/hosts";
+export const PLATFORM_APP_BOT_DSH_GRANTS_PATH = "/api/v1/app/bot-dsh/grants";
+export const PLATFORM_BOT_NODE_DSH_LEASES_PATH = "/api/v1/bot-nodes/dsh-leases";
+export const BOT_DSH_MAX_HOSTS = 256;
+export const BOT_DSH_MAX_RECEIPTS_PER_TURN = 8;
+export const BOT_DSH_METHODS = [
+    "workspace/list", "session/list", "session/list/page", "session/search", "session/history",
+    "session/activity", "session/settings/get", "pending/snapshot", "session/create", "session/send", "session/stop",
+];
+const version = (v) => v === 1;
+const positive = (v) => platformInteger(v) && v > 0;
+const hostId = (v) => typeof v === "string" && /^h_[a-f0-9]{32}$/u.test(v);
+const accountId = (v) => typeof v === "string" && v.startsWith("acc_") && isPlatformBase64url(v.slice(4), 16);
+const registrationId = (v) => typeof v === "string" && v.startsWith("reg_") && isPlatformBase64url(v.slice(4), 16);
+const shortText = (v) => typeof v === "string" && v.length > 0 && v.length <= 512 && !/[\p{Cc}\p{Cs}]/u.test(v);
+const pin = (v) => isPlatformBase64url(v, 32);
+const nonce = (v) => isPlatformBase64url(v, 32);
+const proof = (v) => isPlatformBase64url(v, 64);
+const boolean = (v) => typeof v === "boolean";
+const hostLabel = { hostId, displayName: shortText, displayAlias: (v) => v === null || shortText(v) };
+/** Canonical pinned Bridge target. Relay mode adds a DNS-only constraint at the dialer. */
+export function parseBotDshEndpoint(value) {
+    if (typeof value !== "string" || value.length > 512)
+        return null;
+    try {
+        const url = new URL(value);
+        return url.protocol === "wss:" && !url.username && !url.password && isTailnetHost(url.hostname)
+            && value === `${url.origin}${BOT_DSH_PATH}` ? value : null;
+    }
+    catch {
+        return null;
+    }
+}
+export const checkBotDshHostSummary = (v) => platformExact(v, {
+    ...hostLabel, grantEpoch: positive, tailnetEndpoint: value => parseBotDshEndpoint(value) !== null, tlsSpkiSha256B64: pin,
+});
+const checkGrantView = (v) => platformExact(v, {
+    ...hostLabel, status: value => value === "enabled" || value === "revoked",
+    grantEpoch: platformInteger, revision: platformInteger,
+}) && (v.status === "revoked" || (v.grantEpoch > 0 && v.revision > 0));
+function hostList(v, check) {
+    return Array.isArray(v) && v.length <= BOT_DSH_MAX_HOSTS && v.every(check)
+        && new Set(v.map((row) => row.hostId)).size === v.length;
+}
+export const parseBotDshHostGrantView = (v) => platformParseData(v, checkGrantView);
+export const parseBotDshHostsDirectory = (v) => platformParseData(v, value => platformExact(value, {
+    nodeId: isBotNodeId, hosts: rows => hostList(rows, checkGrantView),
+}));
+export const parseBotDshGrantRequest = (v) => platformParseData(v, value => platformExact(value, {
+    nodeId: isBotNodeId, hostId, enabled: boolean, expectedRevision: platformInteger, registrationId,
+}));
+export const parseBotDshLeaseRequest = (v) => platformParseData(v, value => platformExact(value, {
+    accountId, hostId, grantEpoch: positive,
+}));
+export function parseBotDshSignedLease(v) {
+    const lease = parsePlatformSigned(v);
+    return lease?.purpose === "bot-dsh-lease" ? lease : null;
+}
+export const parseBotDshOffer = (v) => platformParseData(v, value => platformExact(value, {
+    t: t => t === "platform/bot-offer", schemaVersion: version, lease: l => parseBotDshSignedLease(l) !== null, connectionNonce: nonce,
+}));
+export const parseBotDshChallenge = (v) => platformParseData(v, value => platformExact(value, {
+    t: t => t === "platform/bot-challenge", schemaVersion: version, nonce, hostProof: proof,
+}));
+export const parseBotDshHello = (v) => platformParseData(v, value => platformExact(value, {
+    t: t => t === "platform/bot-hello", schemaVersion: version, botNodeProof: proof,
+}));
+/** Bind each proof to its direction, the exact lease and client nonce in the offer, and a fresh host nonce. */
+export function botDshProofSigningBytes(role, offerDigest, hostNonce) {
+    if (!/^[0-9a-f]{64}$/u.test(offerDigest) || !nonce(hostNonce))
+        throw new TypeError("Invalid Bot DSH transcript");
+    return utf8(platformCanonicalJson(["dsh-mobile/bot-dsh/v1", role, offerDigest, hostNonce]));
+}
+export function parseBotDshConnectionRequest(v) {
+    return platformParseData(v, value => platformExact(value, { action: action => action === "list" })
+        || platformExact(value, { action: action => action === "toggle", botEnabled: boolean }));
+}
+export const parseBotDshConnectionView = (v) => platformParseData(v, value => platformExact(value, {
+    botEnabled: boolean, hosts: rows => hostList(rows, row => platformExact(row, { ...hostLabel, online: boolean })),
+}));
+export const checkBotDshDispatchReceipt = (v) => platformExact(v, {
+    hostId, hostName: shortText, sessionId: shortText, workspaceName: shortText,
+});
+export const parseBotDshDispatches = (v) => platformParseData(v, value => Array.isArray(value) && value.length <= BOT_DSH_MAX_RECEIPTS_PER_TURN && value.every(checkBotDshDispatchReceipt));

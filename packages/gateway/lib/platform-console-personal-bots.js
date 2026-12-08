@@ -44,6 +44,8 @@ function renderCapabilityHint(nodeId, capabilities, active, showComputer = false
         items.push(['CTeam 连接器', capabilities.cteamConnector]);
     if (capabilities.obsidianConnector !== undefined)
         items.push(['Obsidian 连接器', capabilities.obsidianConnector]);
+    if (capabilities.dshDispatch !== undefined)
+        items.push(['DSH 工作台调度', capabilities.dshDispatch]);
     const pills = items.map(([label, ready]) => `<span class="pill ${ready ? 'active' : ''}">${escape(label)}：${ready ? '就绪' : '未启用'}</span>`).join(' ');
     return `<div class="status-group" data-node-cap-hint="${escape(nodeId)}"${hiddenAttr}><small class="muted">节点物理能力：</small>${pills}</div>`;
 }
@@ -198,6 +200,7 @@ export function consoleAccountBots(context, accountId, view, options = {}) {
               ${permCheck('permEnterpriseConnectors', '企业连接器 (enterpriseConnectors)', '允许使用 CTeam，需同时开启连接器总开关', perms.enterpriseConnectors === true)}
               ${permCheck('permIntranetConnectors', '内网连接器 (intranetConnectors)', '允许连接器访问节点明确放行的内网主机，需同时开启连接器总开关', perms.intranetConnectors === true)}
               ${computerPermHtml}
+              ${permCheck('permDshDispatch', 'DSH 工作台调度', '节点须支持调度，固定所有者须在 App 内逐台授权。', perms.dshDispatch === true)}
             </div>
           </fieldset>
           <fieldset class="bot-fieldset"><legend>3. 可用模型分配</legend>
@@ -246,6 +249,12 @@ export function consoleAccountBots(context, accountId, view, options = {}) {
             actionHtml,
         ];
     });
+    const dshRows = (options.dshGrants ?? []).map(grant => [
+        `<strong class="entity">${escape(grant.name)}</strong><small class="identifier">${code(grant.hostId)}</small>`,
+        code(grant.nodeId),
+        form(action, context.csrf, hidden('type', 'dsh-revoke') + hidden('nodeId', grant.nodeId)
+            + hidden('hostId', grant.hostId) + hidden('expectedRevision', grant.revision), '撤销授权', { buttonClass: 'button-danger-solid' }),
+    ]);
     const savedBanner = options.saved
         ? '<p class="notice" role="status">账号 Bot 策略已保存并推送至托管节点。</p>'
         : '';
@@ -258,6 +267,7 @@ export function consoleAccountBots(context, accountId, view, options = {}) {
     <p class="muted">所有远程 Bot 均由用户在 App 内自行创建、配置名称/提示词与删除；本页配置的权限、可用模型与每日配额对该账号名下全部 Bot 统一生效。</p>
     ${usageSection}
     ${policyForm}
+    ${dshRows.length ? consoleTable('DSH 工作台授权', ['电脑', '所属节点', '操作'], dshRows, '') : ''}
     ${consoleTable('该账号已创建的 Bot', ['Bot', '所属节点', '创建时间', '状态', '最近操作 ID', '操作'], botRecords, '该账号尚未创建任何 Bot。')}
   </section>`;
 }

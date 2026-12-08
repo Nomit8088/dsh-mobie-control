@@ -129,6 +129,8 @@ export function buildAgentSystemPrompt(input) {
         scenarioLines.push(input.attachmentGuidance);
     if (input.computerGuidance)
         scenarioLines.push(input.computerGuidance);
+    if (input.dshGuidance && !input.unattended)
+        scenarioLines.push(input.dshGuidance);
     if (input.unattended) {
         scenarioLines.push("Unattended Scheduled Run: No human user is actively watching to approve confirmations. " +
             "Execute only non-destructive, already-authorized read-only steps and produce a crisp summary for the user.");

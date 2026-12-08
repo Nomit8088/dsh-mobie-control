@@ -22,6 +22,7 @@ import {
   BOT_CAP_CLI_CONNECTORS,
   BOT_CAP_COMPUTER,
   BOT_CAP_CTEAM_CONNECTION,
+  BOT_CAP_DSH_DISPATCH,
   BOT_CAP_GITLAB_CONNECTION,
   BOT_CAP_GOOGLE_CONNECTION,
   BOT_CAP_MAIL_CONNECTION,
@@ -39,6 +40,9 @@ import {
   parseBotCliConnectionResponse,
   parseBotCTeamConnectionRequest,
   parseBotCTeamConnectionResponse,
+  parseBotDshConnectionRequest,
+  parseBotDshConnectionView,
+  parseBotDshDispatches,
   parseBotGitLabConnectionRequest,
   parseBotGitLabConnectionResponse,
   parseBotGoogleConnectionResponse,
@@ -95,6 +99,9 @@ import {
   type BotContextV1,
   type BotDeliverableChunk,
   type BotDeliverableSummary,
+  type BotDshConnectionRequest,
+  type BotDshConnectionView,
+  type BotDshDispatchReceipt,
   type BotGoogleConnectionRequest,
   type BotGoogleConnectionResponse,
   type BotMailConnectionRequest,
@@ -163,6 +170,7 @@ import {
   type CachedBotSummary,
 } from "./bot-cache.ts";
 import { botPrefKey, getBotHomePrefsStore } from "./bot-home-prefs.ts";
+import { botDshApprovalTarget, isBotDshWriteTool } from "./bot-dsh-view.ts";
 
 export type BotDirectoryStatus =
   | "idle"
@@ -196,6 +204,7 @@ export interface BotChatMessage {
   readonly createdAt: number;
   readonly truncated?: true;
   readonly deliverables?: readonly BotDeliverableSummary[];
+  readonly dshDispatches?: readonly BotDshDispatchReceipt[];
   readonly sources?: readonly BotTurnSource[];
   readonly connectorHints?: readonly BotConnectorHint[];
   readonly memoryEvents?: readonly BotMemoryChangeEvent[];
@@ -541,11 +550,13 @@ function mergeHistoryItems(
   const mapped: BotChatMessage[] = [];
   for (const item of incoming) {
     if (item.role !== "user" && item.role !== "assistant") continue;
+    const dshDispatches = parseBotDshDispatches(item.dshDispatches);
     mapped.push({
       messageId: item.messageId,
       role: item.role,
       text: item.text,
       createdAt: item.createdAt,
+      ...(dshDispatches?.length ? { dshDispatches } : {}),
       ...(isBotTurnSources(item.sources) ? { sources: item.sources } : {}),
       ...(isBotConnectorHints(item.connectorHints) ? { connectorHints: item.connectorHints } : {}),
       ...(isBotMemoryChangeEvents(item.memoryEvents) ? { memoryEvents: item.memoryEvents } : {}),
@@ -556,7 +567,7 @@ function mergeHistoryItems(
     return mapped.map(message => {
       const old = previous.get(message.messageId);
       if (!old) return message;
-      const { truncated: _cachedPreview, ...metadata } = old;
+      const { truncated: _cachedPreview, dshDispatches: _previousDshDispatches, ...metadata } = old;
       return { ...metadata, ...message };
     });
   }
@@ -1905,6 +1916,7 @@ export class BotStore {
             finalText.trim() ||
             frame.deliverables?.length ||
             frame.sources?.length ||
+            frame.dshDispatches?.length ||
             frame.connectorHints?.length ||
             frame.memoryEvents?.length
           ) {
@@ -1916,6 +1928,7 @@ export class BotStore {
               createdAt: frame.finishedAt,
               ...(frame.deliverables && frame.deliverables.length > 0 ? { deliverables: frame.deliverables } : {}),
               ...(frame.sources?.length ? { sources: frame.sources } : {}),
+              ...(frame.dshDispatches?.length ? { dshDispatches: frame.dshDispatches } : {}),
               ...(frame.connectorHints?.length ? { connectorHints: frame.connectorHints } : {}),
               ...(frame.memoryEvents?.length ? { memoryEvents: frame.memoryEvents } : {}),
             };
@@ -2282,6 +2295,9 @@ export class BotStore {
     if (!active || !conn || !conn.isOpen()) return false;
     const entry = active.pendingConfirmations.find(c => c.confirmation.confirmId === confirmId);
     if (!entry || entry.submitting) return false;
+    if (isBotDshWriteTool(entry.confirmation.toolName)
+      && (!this.isCurrentDshConnection(conn.context)
+        || (decision.approved && (decision.grantScope === "turn" || !botDshApprovalTarget(entry.confirmation))))) return false;
 
     this.updateActive(a => ({
       ...a,
@@ -2535,6 +2551,26 @@ export class BotStore {
     }
     const result = parseBotMailConnectionResponse(raw);
     if (!result || result.action !== request.action) throw new Error("Invalid mail connector response");
+    return result;
+  }
+
+  isCurrentDshConnection(context: BotContextV1): boolean {
+    return this.connection?.context === context && context.dshDispatch === true
+      && this.isCurrentCapabilityConnection(BOT_CAP_DSH_DISPATCH);
+  }
+
+  async dshConnection(context: BotContextV1, request: BotDshConnectionRequest, signal?: AbortSignal): Promise<BotDshConnectionView> {
+    const conn = this.connection;
+    const current = () => !signal?.aborted && this.isCurrentDshConnection(context);
+    if (!conn || !current()) throw new BotError("capability/unavailable");
+    const input = parseBotDshConnectionRequest(request);
+    if (!input) throw new BotError("protocol/args-invalid");
+    const raw = await conn.rpc("bot/dsh/connection", input, { signal });
+    if (!current()) throw new BotError("turn/cancelled");
+    const result = parseBotDshConnectionView(raw);
+    if (!result || (input.action === "toggle" && result.botEnabled !== input.botEnabled)) {
+      throw new Error("Invalid DSH connection response");
+    }
     return result;
   }
 

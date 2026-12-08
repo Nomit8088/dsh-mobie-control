@@ -1,4 +1,4 @@
-import { type BotDescriptor, type BotNodeCapabilitiesReport, type BotNodeControlPollResponse, type BotNodeRegisterResponse, type BotNodeReportResponse, type BotNodeUsageReportResponse, type BotPushEventRequest, type BotPushEventResponse, type PlatformTime, type TrustKeyset } from "@dsh-mobile/protocol";
+import { type BotDshLeaseRequest, type BotDescriptor, type BotNodeCapabilitiesReport, type BotNodeControlPollResponse, type BotNodeRegisterResponse, type BotNodeReportResponse, type BotNodeUsageReportResponse, type BotPushEventRequest, type BotPushEventResponse, type PlatformTime, type TrustKeyset } from "@dsh-mobile/protocol";
 import { type BotAdmissionController, type Ed25519KeyPair, type PolicyApplyDiff } from "./admission.ts";
 import type { BotRuntimeConfig } from "./config.ts";
 import { type BotLedger, type PersonalBotDefinition } from "./ledger.ts";
@@ -77,6 +77,15 @@ export declare class BotPlatformSync {
     syncTrustedTime(signal?: AbortSignal): Promise<PlatformTime>;
     bootstrapTrust(signal?: AbortSignal): Promise<void>;
     private authenticatedNodeRequest;
+    issueDshLease(body: BotDshLeaseRequest, signal: AbortSignal): Promise<{
+        schemaVersion: 1;
+        purpose: "bot-dsh-lease";
+        issuer: string;
+        audience: import("@dsh-mobile/protocol").PlatformAudience;
+        kid: string;
+        payload: import("@dsh-mobile/protocol").BotDshLease;
+        signature: string;
+    }>;
     registerNode(signal?: AbortSignal): Promise<BotNodeRegisterResponse>;
     reportCatalog(signal?: AbortSignal, force?: boolean): Promise<BotNodeReportResponse | null>;
     /**

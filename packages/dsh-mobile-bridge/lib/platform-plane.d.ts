@@ -65,6 +65,7 @@ export interface PlatformPlaneOptions {
     now?: () => number;
 }
 import type { PlatformVerifiedProvider } from "./platform-provider.ts";
+import { BotDshHandshake } from "./bot-dsh-transport.ts";
 export interface PlatformBusinessAvailabilityDiagnostics {
     available: boolean;
     reason: string;
@@ -122,6 +123,7 @@ export declare class PlatformPlane {
     private readonly logFn;
     private readonly dataDir;
     private endpoint;
+    private botDshEndpoint;
     /** True after a host registration was accepted; late endpoints then re-register. */
     private registered;
     private refreshRegistration;
@@ -197,7 +199,7 @@ export declare class PlatformPlane {
     reportBusinessEndpoint(endpoint: {
         socketUrl: string;
         tlsSpkiSha256B64: string;
-    }): Promise<void>;
+    }, botDshEndpoint?: string): Promise<void>;
     /** The trusted-time value used by every decision at call time. */
     time(): PlatformTime;
     /**
@@ -207,6 +209,8 @@ export declare class PlatformPlane {
      * become platform trust.
      */
     protected resolvePlatformBinding(bindingId: string): LocalBinding | undefined;
+    /** A fresh proof transcript on the independent Bot socket. */
+    createBotDshHandshake(): BotDshHandshake;
     /** A fresh handshake session for one mobile/v3 connection. */
     createHandshakeSession(): PlatformHandshakeSession;
     /** One poll → reconcile outstanding ACKs → apply/commit/ACK deliveries. */

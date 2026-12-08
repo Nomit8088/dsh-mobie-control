@@ -149,10 +149,13 @@ export class ControlSettingsService {
         return { sessionId, ...(model === undefined ? {} : { model }), ...(text(preset) ? { preset } : {}),
             ...(text(permission) ? { permission } : {}), blank: metadata.blank, running: agent.status === "running" };
     }
-    async get(request) {
+    async get(request, authorize) {
         const id = bounded(request.sessionId, "sessionId");
         try {
-            return await this.read(id, await this.resolve(id));
+            authorize?.();
+            const agent = await this.resolve(id);
+            authorize?.();
+            return await this.read(id, agent);
         }
         catch (error) {
             throw domainError(error);

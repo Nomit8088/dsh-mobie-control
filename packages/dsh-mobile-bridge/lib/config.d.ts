@@ -77,6 +77,8 @@ export declare const Config: z<Schemastery.ObjectS<NoInfer<{
     platformOrigin: z<string, string, "plain">;
     /** Platform id the trusted keyset is bound to (audience/issuer check). */
     platformId: z<string, string, "plain">;
+    /** Optional MagicDNS name to advertise for the Bot DSH endpoint. */
+    botDshTailnetHost: z<string, string, "plain">;
     /**
      * Enable the platform control loop (poll → durable commit → ACK) even before
      * the first mobile/v3 connection. Defaults on when an origin is configured.
@@ -154,6 +156,8 @@ export declare const Config: z<Schemastery.ObjectS<NoInfer<{
     platformOrigin: z<string, string, "plain">;
     /** Platform id the trusted keyset is bound to (audience/issuer check). */
     platformId: z<string, string, "plain">;
+    /** Optional MagicDNS name to advertise for the Bot DSH endpoint. */
+    botDshTailnetHost: z<string, string, "plain">;
     /**
      * Enable the platform control loop (poll → durable commit → ACK) even before
      * the first mobile/v3 connection. Defaults on when an origin is configured.

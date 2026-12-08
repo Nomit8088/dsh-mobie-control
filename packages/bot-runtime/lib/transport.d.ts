@@ -4,6 +4,7 @@ import type { BotAppConnections } from "./app-connections.ts";
 import type { BotSandboxFs } from "./capabilities/sandbox-fs.ts";
 import type { BotCliConnections } from "./cli-connections.ts";
 import type { ComputerBridgeServer } from "./computer-bridge.ts";
+import type { BotDshDispatch } from "./dsh-dispatch.ts";
 import type { BotConnectorStatusRegistry } from "./connector-status.ts";
 import type { BotEngine } from "./engine/types.ts";
 import type { BotGoogleConnections } from "./google-connections.ts";
@@ -30,6 +31,7 @@ export interface BotWssServerOptions {
     readonly mcp?: BotMcpConnections;
     readonly mail?: BotMailConnections;
     readonly appConnections?: BotAppConnections;
+    readonly dshDispatch?: BotDshDispatch;
     readonly computer?: ComputerBridgeServer;
     readonly skills?: BotSkillManager;
     readonly connectorStatusRegistry?: BotConnectorStatusRegistry;
@@ -87,6 +89,7 @@ export declare class BotWssServer {
     private handleGoogleCallback;
     private handleMcpCallback;
     private handleUpgrade;
+    private canSeeDshHost;
     private sendFrame;
     private closeConnection;
     private attachConnection;

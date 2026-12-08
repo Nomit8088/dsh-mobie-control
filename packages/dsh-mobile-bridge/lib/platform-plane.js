@@ -14,7 +14,7 @@
  * This object is deliberately side-effect light so it can be exercised in
  * isolation against a real in-process gateway control plane.
  */
-import { advancePlatformTime, isPlatformBase64url, platformCanonicalJson, verifyPlatformTimeResponse, verifyPlatformSigned, PLATFORM_TIME_PATH, } from "@dsh-mobile/protocol";
+import { advancePlatformTime, isPlatformBase64url, platformCanonicalJson, parseBotDshEndpoint, verifyPlatformTimeResponse, verifyPlatformSigned, PLATFORM_TIME_PATH, } from "@dsh-mobile/protocol";
 import { resolve } from "node:path";
 import { FixedOwnerDomain } from "./platform-fixed-owner.js";
 import { createHash, randomBytes } from "node:crypto";
@@ -129,6 +129,7 @@ function parsePhoneBinding(raw) {
         publicKey: phone.publicKey,
     };
 }
+import { BotDshHandshake } from "./bot-dsh-transport.js";
 /**
  * The Bridge-facing platform runtime. Construct, then `start()`.
  */
@@ -153,6 +154,7 @@ export class PlatformPlane {
     logFn;
     dataDir;
     endpoint;
+    botDshEndpoint;
     /** True after a host registration was accepted; late endpoints then re-register. */
     registered = false;
     refreshRegistration = false;
@@ -522,6 +524,7 @@ export class PlatformPlane {
             ...(options.onRecipientRetired === undefined ? {} : { onRecipientRetired: options.onRecipientRetired }),
             now: this.now,
         });
+        this.hostSigner = ed25519SignerFromIdentity(options.hostIdentity);
         this.admission = new PlatformAdmissionGate({
             authority: this.authority,
             hostId: options.hostId,
@@ -542,8 +545,22 @@ export class PlatformPlane {
                 return !!keyset && verifyPlatformSigned(lease, { purpose: 'business-lease', issuer: this.platformId,
                     audience: { kind: 'host', hostId: this.hostId }, keyset, time: this.time(), verify: this.verify }).ok;
             },
+            botDsh: {
+                hostPublicKey: this.hostSigner.publicKey,
+                leaseError: (lease, time) => {
+                    const keyset = this.trust.keyset;
+                    if (!keyset)
+                        return "authority/unavailable";
+                    const checked = verifyPlatformSigned(lease, { purpose: "bot-dsh-lease", issuer: this.platformId,
+                        audience: { kind: "host", hostId: this.hostId }, keyset, time, verify: this.verify });
+                    if (checked.ok)
+                        return undefined;
+                    if (checked.error === "auth/unknown-kid")
+                        this.refreshKeysetSoon();
+                    return checked.error;
+                },
+            },
         });
-        this.hostSigner = ed25519SignerFromIdentity(options.hostIdentity);
         this.control = new PlatformControlClient({
             hostId: options.hostId,
             transport: this.transport,
@@ -706,17 +723,17 @@ export class PlatformPlane {
         return verified.value.time;
     }
     async registerHost() {
+        const domainId = this.domain && this.providerIdentity && this.catalogRevision !== undefined
+            ? this.domain.domainId
+            : this.hasCoordinatedTestAuthority()
+                ? createHash("sha256").update("phase-d-fixture\0" + this.hostId).digest("hex")
+                : undefined;
         const result = await this.control.registerHost({
             displayName: this.hostName,
             description: "DSH Mobile bridge",
-            // The gateway rejects a fixed-owner domain without the business endpoint it
-            // fences, so both are sent together and only once the endpoint is known
-            // (it is advertised by the transport after this plane is constructed).
-            ...(this.domain && this.providerIdentity && this.catalogRevision !== undefined && this.endpoint
-                ? { fixedOwnerDomainId: this.domain.domainId, endpoint: this.endpoint }
-                : this.hasCoordinatedTestAuthority() && this.endpoint
-                    ? { fixedOwnerDomainId: createHash("sha256").update("phase-d-fixture\0" + this.hostId).digest("hex"), endpoint: this.endpoint }
-                    : {}),
+            // The fixed-owner domain and mobile endpoint are sent together.
+            ...(domainId && this.endpoint ? { fixedOwnerDomainId: domainId, endpoint: this.endpoint,
+                ...(this.botDshEndpoint ? { botDshEndpoint: this.botDshEndpoint } : {}) } : {}),
             osVersion: process.platform,
             dshVersion: this.dshVersion,
             bridgeVersion: this.bridgeVersion,
@@ -731,11 +748,13 @@ export class PlatformPlane {
      * registered, its registration is replayed with `fixedOwnerDomainId` +
      * `endpoint` so the gateway can report the fixed domain.
      */
-    async reportBusinessEndpoint(endpoint) {
+    async reportBusinessEndpoint(endpoint, botDshEndpoint) {
         const valid = parseBusinessEndpoint(endpoint);
         if (!valid)
             throw new Error("platform: invalid business endpoint");
+        const botEndpoint = parseBotDshEndpoint(botDshEndpoint);
         this.endpoint = valid;
+        this.botDshEndpoint = botEndpoint ?? undefined;
         if (this.registered && ((this.domain && this.providerIdentity && this.catalogRevision !== undefined) || this.hasCoordinatedTestAuthority())) {
             await this.registerHost();
         }
@@ -763,6 +782,10 @@ export class PlatformPlane {
     resolvePlatformBinding(bindingId) {
         return this.hasDomainAuthority() && this.clock().monotonicMs - this.checkpointTime < 60_000
             ? this.bindings.get(bindingId) : undefined;
+    }
+    /** A fresh proof transcript on the independent Bot socket. */
+    createBotDshHandshake() {
+        return new BotDshHandshake(this.admission, this.hostSigner);
     }
     /** A fresh handshake session for one mobile/v3 connection. */
     createHandshakeSession() {

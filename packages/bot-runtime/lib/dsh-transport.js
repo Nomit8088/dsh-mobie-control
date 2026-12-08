@@ -1,0 +1,475 @@
+import { createHash, timingSafeEqual, X509Certificate } from "node:crypto";
+import { lookup } from "node:dns/promises";
+import { addAbortListener } from "node:events";
+import { createServer } from "node:http";
+import { isIP } from "node:net";
+import { connect as connectTls } from "node:tls";
+import { WebSocket, WebSocketServer } from "ws";
+import { BOT_DSH_PATH, MAX_INBOUND_FRAME_BYTES, OUTBOUND_BUFFER_MAX_BYTES, isPlatformBase64url, isTailnetHost, parseBotDshEndpoint, } from "@dsh-mobile/protocol";
+export const DSH_TAILNET_RELAY_PATH = "/internal/dsh-relay/v1";
+export const DSH_TAILNET_RELAY_SLOTS = 8;
+export const DSH_TAILNET_RELAY_READY = "ready";
+const CONNECT_TIMEOUT_MS = 10_000;
+const RELAY_HEARTBEAT_MS = 15_000;
+const MAX_WAITING_DIALS = 32;
+const MAX_BUFFERED_FRAMES = 128;
+const WS_LIMITS = {
+    maxPayload: MAX_INBOUND_FRAME_BYTES,
+    maxFragments: 1024,
+    maxBufferedChunks: 1024,
+    perMessageDeflate: false,
+};
+function connectionDeadline(owner, timeoutMs = CONNECT_TIMEOUT_MS) {
+    if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > CONNECT_TIMEOUT_MS) {
+        throw new Error("Invalid DSH connection timeout");
+    }
+    owner.throwIfAborted();
+    const controller = new AbortController();
+    const timeout = new Error("DSH connection timed out");
+    const expiresAt = performance.now() + timeoutMs;
+    const timer = setTimeout(() => controller.abort(timeout), timeoutMs);
+    const subscription = addAbortListener(owner, () => controller.abort(owner.reason));
+    return {
+        signal: controller.signal,
+        check() {
+            controller.signal.throwIfAborted();
+            if (performance.now() >= expiresAt)
+                throw timeout;
+        },
+        dispose() {
+            clearTimeout(timer);
+            subscription[Symbol.dispose]();
+        },
+    };
+}
+async function abortable(operation, signal) {
+    let subscription;
+    try {
+        return await new Promise((resolve, reject) => {
+            operation.then(resolve, reject);
+            subscription = addAbortListener(signal, () => reject(signal.reason));
+        });
+    }
+    finally {
+        subscription?.[Symbol.dispose]();
+    }
+}
+function waitForConnection(socket, event, signal) {
+    return new Promise((resolve, reject) => {
+        const cleanup = () => {
+            socket.off(event, onConnect);
+            socket.off("error", onError);
+            socket.off("close", onClose);
+            subscription[Symbol.dispose]();
+        };
+        const onConnect = () => { cleanup(); resolve(); };
+        const onError = (error) => { cleanup(); reject(error); };
+        const onClose = () => onError(new Error("DSH socket closed during connection"));
+        const subscription = addAbortListener(signal, () => onError(signal.reason));
+        socket.once(event, onConnect);
+        socket.once("error", onError);
+        socket.once("close", onClose);
+    });
+}
+function targetUrl(target, requireDns) {
+    const endpoint = parseBotDshEndpoint(target.tailnetEndpoint);
+    if (!endpoint || !isPlatformBase64url(target.tlsSpkiSha256B64, 32)) {
+        throw new Error("Invalid DSH Tailnet endpoint or SPKI pin");
+    }
+    const url = new URL(endpoint);
+    if (url.pathname !== BOT_DSH_PATH || url.port === "0" || (requireDns && !url.hostname.endsWith(".ts.net"))) {
+        throw new Error("Invalid DSH Tailnet target");
+    }
+    return url;
+}
+export function parseDshRelayRequest(text) {
+    if (Buffer.byteLength(text) > 1024)
+        throw new Error("Invalid DSH relay request size");
+    const target = JSON.parse(text);
+    if (!target || typeof target !== "object" || Object.keys(target).length !== 2) {
+        throw new Error("Invalid DSH relay request");
+    }
+    targetUrl(target, true);
+    return target;
+}
+async function resolveTailnetAddress(hostname, dependencies, signal) {
+    const literal = hostname.startsWith("[") ? hostname.slice(1, -1) : hostname;
+    const family = isIP(literal);
+    if (family)
+        return { address: literal, family };
+    // Resolve the absolute name through the system resolver for MagicDNS. Dial only the checked numeric result.
+    const absoluteName = `${hostname}.`;
+    const resolved = await abortable(dependencies.lookup
+        ? dependencies.lookup(absoluteName)
+        : lookup(absoluteName, { all: true, verbatim: true }), signal);
+    const first = resolved[0];
+    if (!first || resolved.some(({ address, family }) => (family !== 4 && family !== 6) || isIP(address) !== family || !isTailnetHost(address))) {
+        throw new Error("DSH DNS must resolve exclusively to Tailnet addresses");
+    }
+    return first;
+}
+function verifyPeerPin(socket, expectedPin) {
+    const raw = socket.getPeerCertificate().raw;
+    if (!raw)
+        throw new Error("DSH TLS peer certificate missing");
+    const certificate = new X509Certificate(raw);
+    const key = certificate.publicKey.export({ type: "spki", format: "der" });
+    const digest = createHash("sha256").update(key).digest();
+    if (!timingSafeEqual(digest, Buffer.from(expectedPin, "base64url"))) {
+        throw new Error("DSH TLS SPKI pin mismatch");
+    }
+    const now = Date.now();
+    if (!(Date.parse(certificate.validFrom) <= now && now < Date.parse(certificate.validTo))) {
+        throw new Error("DSH TLS peer certificate is outside its validity period");
+    }
+}
+class TextWebSocket {
+    #ws;
+    #closed = new AbortController();
+    #queue = [];
+    #queuedBytes = 0;
+    #pendingWrites = 0;
+    #reader;
+    constructor(ws) {
+        this.#ws = ws;
+        ws.on("message", (data, binary) => {
+            // ws emits Buffer for text messages with its default binaryType.
+            if (binary || !Buffer.isBuffer(data)) {
+                this.#terminate(new Error("DSH transport requires text messages"));
+                return;
+            }
+            if (this.closed.aborted)
+                return;
+            if (this.#reader) {
+                this.#reader.resolve(data.toString("utf8"));
+                return;
+            }
+            if (this.#queue.length >= MAX_BUFFERED_FRAMES || this.#queuedBytes + data.length > OUTBOUND_BUFFER_MAX_BYTES) {
+                this.#terminate(new Error("DSH receive buffer limit exceeded"));
+                return;
+            }
+            this.#queue.push({ text: data.toString("utf8"), bytes: data.length });
+            this.#queuedBytes += data.length;
+        });
+        ws.on("error", error => this.#terminate(error));
+        ws.once("close", () => this.close());
+    }
+    get closed() { return this.#closed.signal; }
+    own(signal) {
+        if (this.closed.aborted)
+            return;
+        if (signal.aborted) {
+            this.#terminate(signal.reason);
+            return;
+        }
+        const subscription = addAbortListener(signal, () => this.#terminate(signal.reason));
+        this.closed.addEventListener("abort", () => subscription[Symbol.dispose](), { once: true });
+    }
+    heartbeat() {
+        let responsive = true;
+        this.#ws.on("pong", () => { responsive = true; });
+        const timer = setInterval(() => {
+            if (!responsive) {
+                this.#terminate(new Error("DSH relay heartbeat expired"));
+                return;
+            }
+            responsive = false;
+            this.#ws.ping((error) => { if (error)
+                this.#terminate(error); });
+        }, RELAY_HEARTBEAT_MS);
+        timer.unref();
+        this.closed.addEventListener("abort", () => clearInterval(timer), { once: true });
+    }
+    send(text) {
+        this.closed.throwIfAborted();
+        const bytes = Buffer.byteLength(text);
+        if (this.#ws.readyState !== WebSocket.OPEN || bytes > MAX_INBOUND_FRAME_BYTES
+            || this.#pendingWrites >= MAX_BUFFERED_FRAMES || this.#ws.bufferedAmount + bytes > OUTBOUND_BUFFER_MAX_BYTES) {
+            const error = new Error("DSH socket cannot send within transport limits");
+            this.#terminate(error);
+            throw error;
+        }
+        this.#pendingWrites++;
+        this.#ws.send(text, { binary: false }, error => {
+            this.#pendingWrites--;
+            if (error)
+                this.#terminate(error);
+        });
+    }
+    async next(signal) {
+        if (signal.aborted)
+            this.#terminate(signal.reason);
+        signal.throwIfAborted();
+        this.closed.throwIfAborted();
+        if (this.#reader)
+            throw new Error("DSH socket already has a pending read");
+        const queued = this.#queue.shift();
+        if (queued) {
+            this.#queuedBytes -= queued.bytes;
+            return queued.text;
+        }
+        return new Promise((resolve, reject) => {
+            const settle = () => {
+                this.#reader = undefined;
+                subscription[Symbol.dispose]();
+            };
+            const subscription = addAbortListener(signal, () => this.#terminate(signal.reason));
+            this.#reader = {
+                resolve: text => { settle(); resolve(text); },
+                reject: reason => { settle(); reject(reason); },
+            };
+        });
+    }
+    close() { this.#terminate(new Error("DSH socket closed")); }
+    #terminate(reason) {
+        if (this.closed.aborted)
+            return;
+        this.#closed.abort(reason);
+        this.#reader?.reject(reason);
+        this.#queue.length = 0;
+        this.#queuedBytes = 0;
+        this.#ws.terminate();
+    }
+}
+export async function openDirectDshSocket(target, signal, dependencies = {}) {
+    const url = targetUrl(target, false);
+    const expectedPin = target.tlsSpkiSha256B64;
+    const deadline = connectionDeadline(signal, dependencies.connectTimeoutMs);
+    let tls;
+    let channel;
+    try {
+        const { address } = await resolveTailnetAddress(url.hostname, dependencies, deadline.signal);
+        deadline.check();
+        const socket = tls = (dependencies.connectTls ?? connectTls)({
+            host: address,
+            port: Number(url.port || 443),
+            ...(url.hostname.endsWith(".ts.net") ? { servername: url.hostname } : {}),
+            minVersion: "TLSv1.2",
+            ALPNProtocols: ["http/1.1"],
+            // The signed SPKI is the trust anchor. Bridge certificates can be self-signed and lack a DNS SAN.
+            rejectUnauthorized: false,
+        });
+        // Consume socket errors while ownership is transferred from TLS to the upgrade request.
+        socket.on("error", () => { });
+        await waitForConnection(socket, "secureConnect", deadline.signal);
+        deadline.check();
+        verifyPeerPin(socket, expectedPin);
+        socket.disableRenegotiation();
+        deadline.check();
+        // Node uses this socket directly, without an HTTPS Agent or a second connection.
+        const ws = new WebSocket(url, { ...WS_LIMITS, createConnection: () => socket, followRedirects: false });
+        channel = new TextWebSocket(ws);
+        channel.own(signal);
+        await waitForConnection(ws, "open", deadline.signal);
+        deadline.check();
+        channel.closed.throwIfAborted();
+        return channel;
+    }
+    catch (error) {
+        channel?.close();
+        tls?.destroy();
+        throw deadline.signal.aborted ? deadline.signal.reason : error;
+    }
+    finally {
+        deadline.dispose();
+    }
+}
+function relayHost(host, allowContainerBind = false) {
+    if (host === "localhost" || host === "127.0.0.1")
+        return "127.0.0.1";
+    if (host === "::1")
+        return "::1";
+    if (allowContainerBind && host === "0.0.0.0")
+        return host;
+    throw new Error("DSH relay requires a loopback host or explicit container bind");
+}
+function validatePort(port, minimum) {
+    if (!Number.isInteger(port) || port < minimum || port > 65535)
+        throw new Error("Invalid DSH relay port");
+}
+function relayUrl(host, port) {
+    return `ws://${host === "::1" ? "[::1]" : host}:${port}${DSH_TAILNET_RELAY_PATH}`;
+}
+function secretBytes(token) {
+    if (!isPlatformBase64url(token, 32))
+        throw new Error("DSH relay secret must be 32 bytes encoded as base64url");
+    return Buffer.from(token, "base64url");
+}
+function tokenMatches(header, expected) {
+    const provided = header?.startsWith("Bearer ") ? header.slice(7) : undefined;
+    const valid = isPlatformBase64url(provided, 32);
+    const matches = timingSafeEqual(valid ? Buffer.from(provided, "base64url") : Buffer.alloc(32), expected);
+    return valid && matches;
+}
+/** Container-side listener. Each reverse WebSocket serves one DSH connection. */
+export class DshTailnetRelayServer {
+    #server = createServer({ maxHeaderSize: 4096 }, (_req, res) => {
+        res.writeHead(404, { Connection: "close" }).end();
+    });
+    #wss = new WebSocketServer({ ...WS_LIMITS, noServer: true, clientTracking: false });
+    #connections = new Set();
+    #closed = new AbortController();
+    #slots = new Map();
+    #idle = new Set();
+    #waiting = new Set();
+    #host;
+    #port;
+    #listenPromise;
+    #closePromise;
+    constructor(options, dependencies = {}) {
+        this.#host = relayHost(options.host, options.allowContainerBind === true);
+        validatePort(options.port, 0);
+        this.#port = options.port;
+        const expectedToken = secretBytes(options.authToken);
+        this.#server.maxConnections = DSH_TAILNET_RELAY_SLOTS * 2;
+        this.#server.setTimeout(CONNECT_TIMEOUT_MS);
+        this.#server.on("connection", socket => {
+            this.#connections.add(socket);
+            socket.once("close", () => this.#connections.delete(socket));
+        });
+        this.#server.on("upgrade", (req, socket, head) => {
+            const fail = (status) => socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`, () => socket.destroy());
+            if (req.url !== DSH_TAILNET_RELAY_PATH)
+                return fail("404 Not Found");
+            if (Object.keys(req.headers).some(name => name === "forwarded" || name.startsWith("x-forwarded-") || name === "via" || name === "x-real-ip")) {
+                return fail("403 Forbidden");
+            }
+            const authorization = req.headersDistinct.authorization;
+            if (!tokenMatches(req.headers.authorization, expectedToken) || authorization?.length !== 1) {
+                return fail("401 Unauthorized");
+            }
+            if (this.#closed.signal.aborted || this.#slots.size >= DSH_TAILNET_RELAY_SLOTS)
+                return fail("503 Service Unavailable");
+            this.#wss.handleUpgrade(req, socket, head, ws => {
+                const channel = new TextWebSocket(ws);
+                this.#slots.set(channel, false);
+                channel.heartbeat();
+                channel.closed.addEventListener("abort", () => {
+                    this.#slots.delete(channel);
+                    this.#idle.delete(channel);
+                }, { once: true });
+                ws.on("message", () => { if (!this.#slots.get(channel))
+                    channel.close(); });
+                const waiter = this.#waiting.values().next().value;
+                if (waiter)
+                    waiter(channel);
+                else
+                    this.#idle.add(channel);
+            });
+        });
+        this.dial = async (target, signal) => {
+            targetUrl(target, true);
+            const lifetime = AbortSignal.any([signal, this.#closed.signal]);
+            const deadline = connectionDeadline(lifetime, dependencies.connectTimeoutMs);
+            let channel;
+            try {
+                channel = await this.#claimSlot(deadline.signal);
+                deadline.check();
+                channel.closed.throwIfAborted();
+                channel.own(lifetime);
+                this.#slots.set(channel, true);
+                channel.send(JSON.stringify({ tailnetEndpoint: target.tailnetEndpoint, tlsSpkiSha256B64: target.tlsSpkiSha256B64 }));
+                if (await channel.next(deadline.signal) !== DSH_TAILNET_RELAY_READY)
+                    throw new Error("Invalid DSH relay response");
+                deadline.check();
+                channel.closed.throwIfAborted();
+                return channel;
+            }
+            catch (error) {
+                channel?.close();
+                throw error;
+            }
+            finally {
+                deadline.dispose();
+            }
+        };
+    }
+    dial;
+    #claimSlot(signal) {
+        signal.throwIfAborted();
+        if (!this.#server.listening)
+            throw new Error("DSH relay is not listening");
+        const idle = this.#idle.values().next().value;
+        if (idle) {
+            this.#idle.delete(idle);
+            return Promise.resolve(idle);
+        }
+        if (this.#waiting.size >= MAX_WAITING_DIALS)
+            throw new Error("DSH relay dial queue is full");
+        return new Promise((resolve, reject) => {
+            const cleanup = () => {
+                this.#waiting.delete(onAvailable);
+                subscription[Symbol.dispose]();
+            };
+            const onAvailable = (channel) => { cleanup(); resolve(channel); };
+            const subscription = addAbortListener(signal, () => { cleanup(); reject(signal.reason); });
+            this.#waiting.add(onAvailable);
+        });
+    }
+    listen() {
+        if (this.#closePromise)
+            return Promise.reject(new Error("DSH relay is closed"));
+        return this.#listenPromise ??= new Promise((resolve, reject) => {
+            this.#server.once("error", reject);
+            this.#server.listen(this.#port, this.#host, () => {
+                this.#server.off("error", reject);
+                const address = this.#server.address();
+                if (!address || typeof address === "string")
+                    return reject(new Error("DSH relay listen failed"));
+                resolve({ host: this.#host, port: address.port, url: relayUrl(this.#host, address.port) });
+            });
+        }).catch(error => {
+            this.#listenPromise = undefined;
+            throw error;
+        });
+    }
+    close() {
+        return this.#closePromise ??= this.#shutdown();
+    }
+    async #shutdown() {
+        this.#closed.abort(new Error("DSH relay is closed"));
+        for (const channel of this.#slots.keys())
+            channel.close();
+        await this.#listenPromise?.catch(() => { });
+        if (this.#server.listening) {
+            const closing = new Promise((resolve, reject) => {
+                this.#server.close(error => error ? reject(error) : resolve());
+            });
+            for (const socket of this.#connections)
+                socket.destroy();
+            await closing;
+        }
+        await new Promise(resolve => this.#wss.close(() => resolve()));
+    }
+}
+/** Validate local host-agent settings before starting its connection loop. */
+export function validateDshRelayClient(options) {
+    validatePort(options.port, 1);
+    secretBytes(options.authToken);
+    return relayUrl(relayHost(options.host ?? "127.0.0.1"), options.port);
+}
+export async function openDshRelaySlot(options, signal) {
+    const url = validateDshRelayClient(options);
+    const deadline = connectionDeadline(signal);
+    let channel;
+    try {
+        const ws = new WebSocket(url, {
+            ...WS_LIMITS, agent: false, followRedirects: false,
+            headers: { Authorization: `Bearer ${options.authToken}` },
+        });
+        channel = new TextWebSocket(ws);
+        channel.own(signal);
+        await waitForConnection(ws, "open", deadline.signal);
+        deadline.check();
+        channel.closed.throwIfAborted();
+        channel.heartbeat();
+        return channel;
+    }
+    catch (error) {
+        channel?.close();
+        throw deadline.signal.aborted ? deadline.signal.reason : error;
+    }
+    finally {
+        deadline.dispose();
+    }
+}

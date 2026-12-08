@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { mkdir } from "node:fs/promises";
 import { parsePublicPlatformOrigin, BRIDGE_CAPABILITIES, CAP_ATTACHMENT, CAP_DEVICE, CAP_FILE, CAP_FILE_PREVIEW, CAP_FILE_RESOURCE, CAP_SESSION_QUEUE, DEFAULT_LIMITS, DEFAULT_SNAPSHOT_MAX_BYTES } from "@dsh-mobile/protocol";
 import { BridgeError, toWireError } from "@dsh-mobile/protocol";
-import { makeResError, makeResOk, type ResFrame, type ReqFrame } from "@dsh-mobile/protocol";
+import { BOT_DSH_METHODS, isTailnetHost, makeResError, makeResOk, type BotDshMethod, type ResFrame, type ReqFrame, type SessionRecord, type SessionSummary } from "@dsh-mobile/protocol";
 import { CAP_NAS, NAS_LIMITS, parseNasTarget, parseNasReadRequest } from "@dsh-mobile/protocol";
 import { b64urlEncode, deriveHostId, newHostBootId, nowMs } from "@dsh-mobile/protocol";
 import { generateEd25519Identity } from "@dsh-mobile/protocol";
@@ -60,6 +60,8 @@ import { BridgeStore, identityFromStored, newStoreData, type StoreData } from ".
 import { generateTlsMaterial, localTailnetAddresses, pickTailnetAddress, validateTlsMaterial } from "./tls.ts";
 import { BRIDGE_VERSION, plainBridgeConfig, type BridgeConfig, type HostDescriptor } from "./types.ts";
 import { MobileTransport, type MobileConnection } from "./transport.ts";
+import { botDshEndpointFor, BotDshTransport, type BotDshRequestScope } from "./bot-dsh-transport.ts";
+import { sha256Hex } from "./platform-http.ts";
 import { PlatformPlane, type PlatformPlaneOptions } from "./platform-plane.ts";
 import { PlatformNasFiles } from "./platform-nas.ts";
 import { PlatformSessionError, platformSessionHostRequestId, type PlatformBusinessOperationResult, type PlatformSessionActor } from "./platform-session-service.ts";
@@ -88,6 +90,52 @@ import {
 } from "./bridge-rpc-helpers.ts";
 
 export { preExecuteAdapter, platformBusinessEndpointReport };
+
+const BOT_DSH_METHOD_SET: ReadonlySet<string> = new Set(BOT_DSH_METHODS);
+
+function botDshArgs(args: Record<string, unknown>, ...allowed: string[]): void {
+  if (Object.keys(args).some(key => !allowed.includes(key))) throw new BridgeError("protocol/args-invalid");
+}
+
+async function botDshWrite<T>(dispatch: () => Promise<T>): Promise<T> {
+  try {
+    return await dispatch();
+  } catch (error) {
+    if (error instanceof BridgeError) {
+      if (error.code === "workspace/attach-failed") {
+        const sessionId = hostCreationErrorSessionId(error);
+        throw new BridgeError("operation/unknown", undefined, sessionId === null ? undefined : { sessionId });
+      }
+      if (!["internal/upstream-error", "internal/bridge-error", "session/create-failed", "session/stop-failed"].includes(error.code)) throw error;
+    }
+    throw new BridgeError("operation/unknown");
+  }
+}
+
+function botDshSummary({ sessionId, title, running, updatedAt, workspaceId, archived, pinned }: SessionSummary) {
+  return { sessionId, title, running, updatedAt, workspaceId, archived, pinned };
+}
+
+function botDshHistory(records: SessionRecord[]): SessionRecord[] {
+  return records.flatMap<SessionRecord>(({ event: { type, seq, time, data }, truncated, originalBytes }) => {
+    if (!data || typeof data !== "object") return [];
+    const event = data as Record<string, unknown>;
+    const turn = typeof event.turn === "number" ? event.turn : undefined;
+    if (type === "turn/start" || type === "turn/end") {
+      return [{ type: "event", event: { type, seq, time, data: { turn, reason: typeof event.reason === "string" ? event.reason : undefined } } }];
+    }
+    const user = type === "user/message";
+    if (!user && type !== "assistant/message") return [];
+    const message = user ? event : event.message as Record<string, unknown> | undefined;
+    if (!Array.isArray(message?.content)) return [];
+    const content = message.content.flatMap(part => part?.type === "text" && typeof part.text === "string" ? [{ type: "text", text: part.text }] : []);
+    if (content.length === 0) return [];
+    const step = typeof event.step === "number" ? event.step : undefined;
+    const projected = user ? { role: "user", content } : { turn, step, message: { role: "assistant", content } };
+    return [{ type: "event", event: { type, seq, time, data: projected },
+      ...(truncated === undefined ? {} : { truncated }), ...(originalBytes === undefined ? {} : { originalBytes }) }];
+  });
+}
 
 export interface BridgeContext {
   sessionController: SessionControllerLike;
@@ -572,9 +620,24 @@ export class Bridge {
       this.push.start();
     }
 
+    const botDns = this.config.botDshTailnetHost;
+    const botEndpointConfigured = botDns === undefined || (botDns.endsWith(".ts.net") && isTailnetHost(botDns));
+    if (!botEndpointConfigured) this.log("warn", "botDshTailnetHost must be a .ts.net DNS name");
+    const botDshTransport = platformPlane && botEndpointConfigured ? new BotDshTransport({
+      admission: platformPlane.admission,
+      available: () => !this.stopped && platformPlane.businessAvailable,
+      createHandshake: () => platformPlane.createBotDshHandshake(),
+      maxFrameBytes: this.config.outboundMaxBytes ?? DEFAULT_LIMITS.maxFrameBytes,
+      onRequest: (scope, frame) => this.handleBotDshRequest(scope, frame),
+      onClose: (connectionId) => this.sessions?.closeConnection(connectionId),
+    }) : undefined;
+    if (platformPlane && botDshTransport) {
+      this.shutdownDisposers.push(platformPlane.authority.onPolicyChange(() => botDshTransport.recheckConnections()));
+    }
     const transport = new MobileTransport(
       {
         tls,
+        ...(botDshTransport ? { botDshTransport } : {}),
         bindHost,
         port,
         ...(this.config.outboundMaxBytes === undefined ? {} : { maxFrameBytes: this.config.outboundMaxBytes }),
@@ -661,7 +724,8 @@ export class Bridge {
     }
     if (platformPlane !== undefined && endpointReport !== null) {
       try {
-        await platformPlane.reportBusinessEndpoint(endpointReport);
+        const botEndpoint = botDshTransport ? botDshEndpointFor(endpointReport.socketUrl, botDns) : null;
+        await platformPlane.reportBusinessEndpoint(endpointReport, botEndpoint ?? undefined);
       } catch (error) {
         this.log("warn", "platform business endpoint report failed: " + (error instanceof Error ? error.message : String(error)));
       }
@@ -850,6 +914,130 @@ export class Bridge {
       plane.startRefreshLoop();
     }
     return plane;
+  }
+
+  private async handleBotDshRequest(scope: BotDshRequestScope, frame: ReqFrame): Promise<ResFrame> {
+    scope.authorize();
+    if (!BOT_DSH_METHOD_SET.has(frame.method)) throw new BridgeError("protocol/unknown-method");
+    const method = frame.method as BotDshMethod;
+    const args = frame.args;
+    const sessions = this.requireSessions();
+    const listScope = { key: scope.connectionId, connectionId: scope.connectionId, authorizationRevision: 0,
+      canRead: () => true, authorize: scope.authorize };
+    let value: unknown;
+    switch (method) {
+      case "workspace/list": {
+        botDshArgs(args);
+        const workspaces = this.requireWorkspaces();
+        const visible = await sessions.listVisible(listScope);
+        scope.authorize();
+        value = workspaces.list(visible);
+        break;
+      }
+      case "session/list": {
+        botDshArgs(args, "archived");
+        const archived = parseArchivedFilter(args);
+        const result = await sessions.list(archived === undefined ? {} : { archived }, listScope);
+        value = { items: result.items.map(botDshSummary) };
+        break;
+      }
+      case "session/list/page": {
+        botDshArgs(args, "archived", "workspaceId", "query", "cursor", "limit");
+        const archived = parseArchivedFilter(args);
+        const result = await sessions.listPage({
+          ...(archived === undefined ? {} : { archived }),
+          ...(args.workspaceId === undefined ? {} : { workspaceId: requireString(args, "workspaceId") }),
+          ...(args.query === undefined ? {} : { query: optionalString(args, "query")! }),
+          ...(args.cursor === undefined ? {} : { cursor: requireString(args, "cursor") }),
+          ...(args.limit === undefined ? {} : { limit: optionalNumber(args, "limit")! }),
+        }, listScope);
+        value = { ...result, items: result.items.map(botDshSummary) };
+        break;
+      }
+      case "session/search": {
+        botDshArgs(args, "query", "archived");
+        const archived = parseArchivedFilter(args);
+        const result = await sessions.search({ query: requireString(args, "query"), ...(archived === undefined ? {} : { archived }) });
+        value = { ...result, items: result.items.map(botDshSummary) };
+        break;
+      }
+      case "session/history": {
+        botDshArgs(args, "sessionId", "throughSeq", "beforeSeq", "maxMessages");
+        const throughSeq = optionalNumber(args, "throughSeq");
+        const beforeSeq = optionalNumber(args, "beforeSeq");
+        const maxMessages = optionalNumber(args, "maxMessages") ?? 20;
+        if ((throughSeq ?? 0) < 0 || (beforeSeq ?? 0) < 0 || maxMessages < 1 || maxMessages > 100) {
+          throw new BridgeError("protocol/args-invalid");
+        }
+        const page = await sessions.page({ sessionId: requireString(args, "sessionId"), maxMessages,
+          ...(throughSeq === undefined ? {} : { throughSeq }), ...(beforeSeq === undefined ? {} : { beforeSeq }) });
+        value = { records: botDshHistory(page.records), hasMore: page.hasMore };
+        break;
+      }
+      case "session/activity": {
+        botDshArgs(args, "sessionId");
+        const activity = await this.activity.list({ sessionId: requireString(args, "sessionId") }, listScope);
+        value = { ...activity, support: { ...activity.support, jobOutput: false, jobKill: false },
+          jobs: activity.jobs.map(({ detail: _detail, progress: _progress, ...job }) => job) };
+        break;
+      }
+      case "session/settings/get":
+        botDshArgs(args, "sessionId");
+        value = await this.requireControls().get({ sessionId: requireString(args, "sessionId") }, scope.authorize);
+        break;
+      case "pending/snapshot":
+        botDshArgs(args);
+        value = this.requirePending().botSnapshot();
+        break;
+      case "session/create": {
+        botDshArgs(args, "workspaceId", "cwd", "title");
+        const explicitWorkspace = optionalString(args, "workspaceId");
+        const cwd = optionalString(args, "cwd");
+        const title = optionalString(args, "title");
+        if ((explicitWorkspace === undefined) === (cwd === undefined)) {
+          throw new BridgeError("protocol/args-invalid", "select exactly one registered workspaceId or cwd");
+        }
+        if (title !== undefined && (title.trim().length === 0 || title.length > 256 || /[\p{Cc}\p{Cs}]/u.test(title))) {
+          throw new BridgeError("protocol/args-invalid", "invalid session title");
+        }
+        const workspaces = this.requireWorkspaces();
+        const workspaceId = cwd === undefined ? explicitWorkspace! : workspaces.idForRegisteredPath(cwd);
+        if (workspaces.pathFor(workspaceId) === undefined) throw new BridgeError("workspace/not-found");
+        const created = await botDshWrite(() => sessions.create({ workspaceId }, true, scope.authorize));
+        if (title === undefined) value = { sessionId: created.sessionId, workspaceId };
+        else {
+          scope.authorize();
+          try {
+            const renamed = await sessions.rename({ sessionId: created.sessionId, title }, scope.authorize);
+            value = { sessionId: created.sessionId, workspaceId, title: renamed.title };
+          } catch {
+            scope.authorize();
+            throw new BridgeError("operation/unknown", "session created but title not confirmed", { sessionId: created.sessionId });
+          }
+        }
+        break;
+      }
+      case "session/send": {
+        botDshArgs(args, "sessionId", "requestId", "mode", "content");
+        const send = parseSendArgs(args);
+        if (send.mode !== "queue" || !send.content.every(part => part.type === "text")
+          || !(args.content as Record<string, unknown>[]).every(part => Object.keys(part).length === 2)) {
+          throw new BridgeError("protocol/args-invalid", "Bot DSH sends support queued plain text");
+        }
+        const requestId = "bot_dsh_" + sha256Hex(JSON.stringify([scope.accountId, scope.nodeId, send.requestId]));
+        const content = send.content.flatMap(part => part.type === "text" ? [{ type: "text" as const, text: part.text }] : []);
+        value = await botDshWrite(() => sessions.prompt({ sessionId: send.sessionId, requestId, mode: "queue", content }, scope.authorize));
+        break;
+      }
+      case "session/stop": {
+        botDshArgs(args, "sessionId");
+        const sessionId = requireString(args, "sessionId");
+        value = await botDshWrite(() => sessions.cancel({ sessionId }, scope.authorize));
+        break;
+      }
+    }
+    scope.authorize();
+    return makeResOk(frame.id, value);
   }
 
   private async handleRequest(connection: MobileConnection, frame: ReqFrame): Promise<ResFrame> {

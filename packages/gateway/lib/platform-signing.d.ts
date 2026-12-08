@@ -25,7 +25,7 @@ export declare class PlatformSigning {
     hostPolicySigningDeadline(): number;
     botPolicySigningDeadline(): number;
     cachedDelivery(purpose: 'host-policy' | 'login-revocation' | 'session-share-receipt', stableId: string): PlatformSigned | null;
-    issue<T extends Exclude<PlatformPurpose, 'app-proof' | 'host-proof'>>(body: Pick<PlatformSigned<T>, 'schemaVersion' | 'purpose' | 'payload'>, audience: PlatformAudience, stableId?: string): PlatformSigned;
+    issue<T extends Exclude<PlatformPurpose, 'app-proof' | 'host-proof'>>(body: Pick<PlatformSigned<T>, 'schemaVersion' | 'purpose' | 'payload'>, audience: PlatformAudience, stableId?: string): PlatformSigned<T>;
     cachedBotDelivery<T extends 'bot-policy' | 'bot-login-revocation'>(purpose: T, stableId: string): BotSigned<T> | null;
     private issueBot;
     signBotPersonalCommand(command: Omit<BotPersonalCommand, 'issuedAt' | 'expiresAt' | 'platformId'>, now: number): BotPersonalSignedCommand;

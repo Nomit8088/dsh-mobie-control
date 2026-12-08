@@ -136,6 +136,10 @@ import {
   parseBotCTeamConnectionRequest, parseBotGitLabConnectionRequest, parseBotObsidianConnectionRequest,
 } from "./bot-app-connections.ts";
 import {
+  BOT_CAP_DSH_DISPATCH, parseBotDshDispatches, parseBotDshConnectionRequest,
+  type BotDshConnectionRequest, type BotDshDispatchReceipt,
+} from "./bot-dsh.ts";
+import {
   BOT_CAP_COMPUTER,
   type BotComputerControlArgs,
   type BotComputerSettingsSetArgs,
@@ -369,6 +373,7 @@ export interface BotRpcArgsMap {
   "bot/gitlab/connection": BotGitLabConnectionRequest;
   "bot/cteam/connection": BotCTeamConnectionRequest;
   "bot/obsidian/connection": BotObsidianConnectionRequest;
+  "bot/dsh/connection": BotDshConnectionRequest;
   "bot/computer/status": Record<string, never>;
   "bot/computer/stream/open": Record<string, never>;
   "bot/computer/stream/close": BotComputerStreamCloseArgs;
@@ -420,6 +425,7 @@ export const BOT_RPC_METHODS: readonly BotRpcMethod[] = [
   "bot/gitlab/connection",
   "bot/cteam/connection",
   "bot/obsidian/connection",
+  "bot/dsh/connection",
   "bot/computer/status",
   "bot/computer/stream/open",
   "bot/computer/stream/close",
@@ -522,6 +528,7 @@ export interface BotTurnTerminalFrame {
   readonly sources?: readonly BotTurnSource[];
   readonly connectorHints?: readonly BotConnectorHint[];
   readonly memoryEvents?: readonly BotMemoryChangeEvent[];
+  readonly dshDispatches?: readonly BotDshDispatchReceipt[];
   readonly usage?: BotTurnUsage;
   readonly deliverables?: readonly BotDeliverableSummary[];
   readonly error?: BotWireError;
@@ -872,6 +879,7 @@ const checkBotContextV1: Check = v => {
     gitlabConnection,
     cteamConnection,
     obsidianConnection,
+    dshDispatch,
     computer,
     chatFeatures,
     turnStatus,
@@ -892,6 +900,7 @@ const checkBotContextV1: Check = v => {
   if (Object.hasOwn(v, "gitlabConnection") && (gitlabConnection !== true || !context.negotiatedCaps.includes(BOT_CAP_GITLAB_CONNECTION))) return false;
   if (Object.hasOwn(v, "cteamConnection") && (cteamConnection !== true || !context.negotiatedCaps.includes(BOT_CAP_CTEAM_CONNECTION))) return false;
   if (Object.hasOwn(v, "obsidianConnection") && (obsidianConnection !== true || !context.negotiatedCaps.includes(BOT_CAP_OBSIDIAN_CONNECTION))) return false;
+  if (Object.hasOwn(v, "dshDispatch") && (dshDispatch !== true || !context.negotiatedCaps.includes(BOT_CAP_DSH_DISPATCH))) return false;
   if (Object.hasOwn(v, "computer") && (!context.negotiatedCaps.includes(BOT_CAP_COMPUTER) || !isBotComputerContext(computer))) return false;
   if (Object.hasOwn(v, "turnStatus") && (turnStatus !== true || !context.negotiatedCaps.includes(BOT_CAP_TURN_STATUS))) return false;
   if (Object.hasOwn(v, "recentHistory") && (recentHistory !== true || !context.negotiatedCaps.includes(BOT_CAP_RECENT_HISTORY))) return false;
@@ -1344,6 +1353,12 @@ export function parseBotRpcArgs<M extends BotRpcMethod>(method: M, rawArgs: unkn
         : method === "bot/cteam/connection" ? parseBotCTeamConnectionRequest(args)
         : parseBotObsidianConnectionRequest(args);
       if (!request) throw new BotError("protocol/args-invalid", "invalid connector request");
+      return request as BotRpcArgsMap[M];
+    }
+
+    case "bot/dsh/connection": {
+      const request = parseBotDshConnectionRequest(args);
+      if (!request) throw new BotError("protocol/args-invalid", "invalid DSH connection request");
       return request as BotRpcArgsMap[M];
     }
 
@@ -1849,6 +1864,7 @@ export function parseBotServerFrame(
           "sources",
           "connectorHints",
           "memoryEvents",
+          "dshDispatches",
           "usage",
           "deliverables",
           "error",
@@ -1867,6 +1883,7 @@ export function parseBotServerFrame(
         (snap.sources !== undefined && !isBotTurnSources(snap.sources)) ||
         (snap.connectorHints !== undefined && !isBotConnectorHints(snap.connectorHints)) ||
         (snap.memoryEvents !== undefined && !isBotMemoryChangeEvents(snap.memoryEvents)) ||
+        (snap.dshDispatches !== undefined && !parseBotDshDispatches(snap.dshDispatches)) ||
         (snap.usage !== undefined && !checkBotTurnUsage(snap.usage)) ||
         (snap.deliverables !== undefined &&
           !checkArray<BotDeliverableSummary>(checkBotDeliverableSummary, d => d.deliverableId, 64)(

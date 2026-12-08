@@ -134,6 +134,22 @@ export interface ResolvedBotComputerConfig {
     readonly maxImageHistorySteps: number;
     readonly execEnabled: boolean;
 }
+export interface BotDshRelayConfig {
+    readonly internalListenHost?: string;
+    readonly internalListenPort: number;
+    readonly allowContainerBind?: boolean;
+    readonly authTokenFile: string;
+}
+export interface BotDshDispatchConfig {
+    readonly enabled: boolean;
+    readonly mode?: "direct" | "relay";
+}
+export declare function resolveDshRelayConfig(config: BotRuntimeConfig): {
+    host: string;
+    port: number;
+    authToken: string;
+    allowContainerBind: boolean | undefined;
+} | null;
 export interface PublicMcpServerConfig {
     readonly name: string;
     readonly url: string;
@@ -175,6 +191,8 @@ export interface BotRuntimeConfig {
     readonly browser?: Partial<BotBrowserConfig>;
     /** Admin-only Mac mini host computer control reverse bridge configuration (loopback-only). */
     readonly computer?: BotComputerConfig;
+    readonly dshDispatch?: BotDshDispatchConfig;
+    readonly dshRelay?: BotDshRelayConfig;
     readonly intranetHostAllowlist?: readonly IntranetHostRule[];
     readonly gitlab?: {
         readonly enabled: boolean;

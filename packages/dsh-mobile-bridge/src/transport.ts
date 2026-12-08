@@ -41,12 +41,14 @@ import {
   type AccountContextV2,
   type Principal,
   type PlatformBusinessHandshake,
+  BOT_DSH_PATH,
   PLATFORM_BUSINESS_PATH,
   PLATFORM_REQUIRED_CAPABILITIES,
   parsePlatformCanonicalWire,
   platformCanonicalJson,
 } from "@dsh-mobile/protocol";
 import type { TlsMaterial } from "./types.ts";
+import type { BotDshTransport } from "./bot-dsh-transport.ts";
 import type { PlatformHandshakeSession } from "./platform-handshake.ts";
 import type { PlatformAdmissionGate, PlatformConnectionAuthorization } from "./platform-admission.ts";
 
@@ -70,6 +72,7 @@ export interface TransportDeps {
   maxFrameBytes?: number;
   /** Present only when the platform business plane is configured. */
   platformTransport?: PlatformTransportOptions;
+  botDshTransport?: BotDshTransport;
   /** True when a platform origin/platform id is configured (503 vs 404 when temporarily unavailable). */
   platformRequired?: boolean;
   /** Live availability probe for the platform business plane. */
@@ -582,6 +585,10 @@ export class MobileTransport {
     httpsServer.on("upgrade", (request, socket, head) => {
       if (this.deps.devPreviewUpgrade?.(request, socket, head) === true) return;
       const rawTarget = request.url ?? "/";
+      if (rawTarget === BOT_DSH_PATH && this.deps.botDshTransport) {
+        this.deps.botDshTransport.handleUpgrade(request, socket, head);
+        return;
+      }
       const upgrade = decideTransportUpgrade(
         rawTarget,
         this.deps.platformRequired === true,
@@ -642,6 +649,7 @@ export class MobileTransport {
   }
 
   async stop(): Promise<void> {
+    this.deps.botDshTransport?.stop();
     for (const connection of [...this.connections]) connection.close(CLOSE_CODES.hostRestart, "host-restart", false);
     this.connections.clear();
     const server = this.httpServer;

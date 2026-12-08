@@ -164,9 +164,14 @@ export class ControlSettingsService {
       ...(text(permission) ? { permission } : {}), blank: metadata.blank, running: agent.status === "running" };
   }
 
-  async get(request: { sessionId: string }): Promise<SessionControlSettings> {
+  async get(request: { sessionId: string }, authorize?: () => void): Promise<SessionControlSettings> {
     const id = bounded(request.sessionId, "sessionId");
-    try { return await this.read(id, await this.resolve(id)); } catch (error) { throw domainError(error); }
+    try {
+      authorize?.();
+      const agent = await this.resolve(id);
+      authorize?.();
+      return await this.read(id, agent);
+    } catch (error) { throw domainError(error); }
   }
 
   async update(request: SessionSettingsPatch, authorize?: () => void, onDispatch?: () => void): Promise<SessionControlSettings> {

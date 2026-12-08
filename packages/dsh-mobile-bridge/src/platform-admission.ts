@@ -25,9 +25,10 @@
  * time, halted trust, or a throwing authority store all deny — never default to
  * "admit".
  */
-import { platformEpochsEqual } from "@dsh-mobile/protocol";
-import type { HostPolicySnapshot, PlatformAuthEpoch, PlatformMode, PlatformSigned, PlatformTime, Principal } from "@dsh-mobile/protocol";
+import { BOT_DSH_LEASE_MAX_MS, isPlatformBase64url, platformEpochsEqual } from "@dsh-mobile/protocol";
+import type { BotDshHostGrant, HostPolicySnapshot, PlatformAuthEpoch, PlatformErrorCode, PlatformMode, PlatformSigned, PlatformTime, Principal } from "@dsh-mobile/protocol";
 import type { AuthorityStore } from "./platform-authority.ts";
+import { ed25519Fingerprint } from "./platform-http.ts";
 import type { BindingResolver, LocalBinding } from "./platform-handshake.ts";
 
 /** The full business-entry inventory that must sit behind object permission + fence. */
@@ -98,6 +99,10 @@ export interface AdmissionInput {
 }
 
 export type AdmissionDecision = { admit: true } | { admit: false; code: AdmissionFailureCode };
+
+export type BotDshAdmissionDecision =
+  | { admit: true; expiresInMs: number; grant: BotDshHostGrant }
+  | { admit: false; code: PlatformErrorCode };
 
 /**
  * Pure admission decision. "admin has no implicit business permission" is
@@ -178,6 +183,10 @@ export class PlatformAdmissionGate {
   private readonly resolveBinding: BindingResolver | undefined;
   private readonly sharedVerified: (() => boolean) | undefined;
   private readonly leaseCurrent: ((lease: PlatformSigned<"business-lease">) => boolean) | undefined;
+  private readonly botDsh: {
+    hostPublicKey: string;
+    leaseError(lease: PlatformSigned<"bot-dsh-lease">, time: PlatformTime): PlatformErrorCode | undefined;
+  } | undefined;
   /** Set by `stopAdmission()`; once stopping, every fresh admit/recheck denies. */
   private stopped = false;
 
@@ -192,6 +201,7 @@ export class PlatformAdmissionGate {
     resolveBinding?: BindingResolver;
     sharedVerified?: () => boolean;
     leaseCurrent?: (lease: PlatformSigned<"business-lease">) => boolean;
+    botDsh?: PlatformAdmissionGate["botDsh"];
   }) {
     this.authority = deps.authority;
     this.hostId = deps.hostId;
@@ -201,6 +211,7 @@ export class PlatformAdmissionGate {
     this.resolveBinding = deps.resolveBinding;
     this.sharedVerified = deps.sharedVerified;
     this.leaseCurrent = deps.leaseCurrent;
+    this.botDsh = deps.botDsh;
   }
 
   /**
@@ -340,6 +351,45 @@ export class PlatformAdmissionGate {
       return { admit: false, code: "authority/unavailable" };
     }
     return this.recheck(authz.principal);
+  }
+
+  /** Re-authorize the node against the applied exclusive policy and current signing trust. */
+  recheckBotDsh(signed: PlatformSigned<"bot-dsh-lease">): BotDshAdmissionDecision {
+    try {
+      if (this.stopped || this.authorityUnavailable() || !this.botDsh || this.halted?.() === true) {
+        return { admit: false, code: "authority/unavailable" };
+      }
+      const time = this.time?.();
+      if (!time?.trusted) return { admit: false, code: "auth/time-untrusted" };
+      const leaseError = this.botDsh.leaseError(signed, time);
+      if (leaseError) return { admit: false, code: leaseError };
+      const lease = signed.payload;
+      if (lease.hostId !== this.hostId || lease.hostPublicKey !== this.botDsh.hostPublicKey) {
+        return { admit: false, code: "auth/invalid" };
+      }
+      if (time.now < lease.issuedAt || time.now >= lease.expiresAt || lease.expiresAt - lease.issuedAt > BOT_DSH_LEASE_MAX_MS) {
+        return { admit: false, code: "auth/expired" };
+      }
+      const policy = this.authority.effectivePolicy();
+      if (!policy || policy.mode !== "exclusive" || time.now < policy.issuedAt || time.now >= policy.expiresAt) {
+        return { admit: false, code: "instance/mode-blocked" };
+      }
+      if (this.verified?.() !== true) return { admit: false, code: "authority/unavailable" };
+      const member = policy.members.find(({ accountId }) => accountId === lease.accountId);
+      const grant = policy.botHostGrants?.find(({ accountId, nodeId }) => accountId === lease.accountId && nodeId === lease.nodeId);
+      if (policy.hostId !== lease.hostId || policy.hostStatus !== "enabled" || policy.hostApproval !== "approved"
+        || policy.exclusiveOwnerAccountId !== lease.accountId || policy.hostEpoch !== lease.authEpoch.host
+        || member?.status !== "enabled" || member.membershipEpoch !== lease.authEpoch.membership
+        || !grant || grant.grantEpoch !== lease.botHostGrantEpoch || grant.nodeKeyFingerprint !== lease.nodeKeyFingerprint
+        || !isPlatformBase64url(grant.nodePublicKey, 32) || ed25519Fingerprint(grant.nodePublicKey) !== lease.nodeKeyFingerprint
+        || grant.authEpoch.account !== lease.authEpoch.account || grant.authEpoch.host !== lease.authEpoch.host
+        || grant.authEpoch.membership !== lease.authEpoch.membership || grant.authEpoch.node !== lease.authEpoch.node) {
+        return { admit: false, code: "permission/denied" };
+      }
+      return { admit: true, expiresInMs: Math.min(lease.expiresAt, policy.expiresAt) - time.now, grant };
+    } catch {
+      return { admit: false, code: "authority/unavailable" };
+    }
   }
 
   /** Capture a fence bound to a principal + entry for later re-checks. */

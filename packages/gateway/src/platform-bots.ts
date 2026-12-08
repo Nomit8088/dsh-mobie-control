@@ -155,6 +155,7 @@ function normalizeAccountPermissions(perms: BotAccountPermissions, allowComputer
     ...(allowComputer && perms.computer === true ? { computer: true } : {}),
     ...(perms.enterpriseConnectors === true ? { enterpriseConnectors: true } : {}),
     ...(perms.intranetConnectors === true ? { intranetConnectors: true } : {}),
+    ...(perms.dshDispatch === true ? { dshDispatch: true } : {}),
   };
 }
 
@@ -494,6 +495,10 @@ export class PlatformBots {
     this.store = store;
     this.control = control;
     this.signing = signing;
+    control.botDsh.setNodeProjection((now, nodeId, restrictive) => {
+      this.enqueuePolicy(now, nodeId, 'policy', platformId('op_'), restrictive);
+      queueMicrotask(() => this.notifyNode(nodeId));
+    });
   }
 
   private get<T>(sql: string, ...parameters: SQLInputValue[]): T | undefined {
@@ -752,11 +757,14 @@ export class PlatformBots {
       const account = this.account(row.account_id);
       const effectiveStatus: BotAccountPolicyStatus =
         account?.status === 'active' && parsed.status === 'enabled' ? 'enabled' : 'disabled';
-      const { enterpriseConnectors, intranetConnectors, ...basePermissions } = normalizeAccountPermissions(parsed.permissions, account?.role === 'admin');
+      const { enterpriseConnectors, intranetConnectors, dshDispatch, ...basePermissions } = normalizeAccountPermissions(parsed.permissions, account?.role === 'admin');
+      const dshHosts = effectiveStatus === 'enabled' && dshDispatch === true && reportedCaps?.dshDispatch === true
+        ? this.control.botDsh.nodeHosts(row.account_id, node.node_id, now) : null;
       const projectedPermissions: BotAccountPermissions = {
         ...basePermissions,
         ...(supportsConnectorGrants && enterpriseConnectors === true ? { enterpriseConnectors: true } : {}),
         ...(supportsConnectorGrants && intranetConnectors === true ? { intranetConnectors: true } : {}),
+        ...(dshHosts !== null ? { dshDispatch: true } : {}),
       };
       accountPoliciesById.set(row.account_id, { ...parsed, status: effectiveStatus, permissions: projectedPermissions });
       accountPolicies.push({
@@ -767,6 +775,7 @@ export class PlatformBots {
         defaultModel: parsed.defaultModel,
         quotas: parsed.quotas,
         policyRevision: parsed.revision,
+        ...(dshHosts?.length ? { dshHosts } : {}),
       });
     }
 
@@ -939,6 +948,7 @@ export class PlatformBots {
       const approval: BotApprovalStatus = input.approved ? 'approved' : 'rejected';
       const nextEpoch = increment(node.node_epoch);
       this.run('UPDATE platform_bot_nodes SET approval=?,node_epoch=?,updated_at=? WHERE node_id=?', approval, nextEpoch, now, input.nodeId);
+      this.control.botDsh.reconcile(now, { nodeId: input.nodeId }, true);
       const desiredRevision = this.enqueuePolicy(now, input.nodeId, 'operation', input.operationId, !input.approved);
       const record: BotOperationRecord = {
         operationId: input.operationId,
@@ -975,6 +985,7 @@ export class PlatformBots {
       requirePlatform(node.status !== 'revoked' || input.status === 'revoked', 'permission/denied');
       const nextEpoch = increment(node.node_epoch);
       this.run('UPDATE platform_bot_nodes SET status=?,node_epoch=?,updated_at=? WHERE node_id=?', input.status, nextEpoch, now, input.nodeId);
+      this.control.botDsh.reconcile(now, { nodeId: input.nodeId }, true);
       const desiredRevision = this.enqueuePolicy(now, input.nodeId, 'operation', input.operationId, input.status !== 'enabled');
       const record: BotOperationRecord = {
         operationId: input.operationId,
@@ -1015,6 +1026,7 @@ export class PlatformBots {
         'UPDATE platform_bot_nodes SET public_key=?,key_fingerprint=?,node_epoch=?,updated_at=? WHERE node_id=?',
         input.publicKey, keyFingerprint, nextEpoch, now, input.nodeId,
       );
+      this.control.botDsh.reconcile(now, { nodeId: input.nodeId }, true);
       const desiredRevision = this.enqueuePolicy(now, input.nodeId, 'operation', input.operationId, true);
       const record: BotOperationRecord = {
         operationId: input.operationId,
@@ -1067,6 +1079,9 @@ export class PlatformBots {
 
     this.run('UPDATE platform_bot_nodes SET last_contact_at=?,updated_at=? WHERE node_id=?', now, now, nodeId);
     if (catalogChanged) {
+      const lostDshDispatch = prev !== undefined
+        && (JSON.parse(prev.capabilities_json) as BotNodeCapabilitiesReport).dshDispatch === true && input.capabilities.dshDispatch !== true;
+      if (lostDshDispatch) this.control.botDsh.reconcile(now, { nodeId }, true);
       // Keep registrations' projected capability packs aligned if node browser readiness changed.
       const accountPolicies = this.all<AccountBotPolicyRow>(
         'SELECT * FROM platform_bot_account_policies WHERE node_id=?',
@@ -1082,7 +1097,7 @@ export class PlatformBots {
         );
       }
       if (accountPolicies.length > 0) {
-        this.enqueuePolicy(now, nodeId, 'policy', platformId('op_'), false);
+        this.enqueuePolicy(now, nodeId, 'policy', platformId('op_'), lostDshDispatch);
         queueMicrotask(() => this.notifyNode(nodeId));
       }
     }
@@ -1706,6 +1721,11 @@ export class PlatformBots {
         permissionsJson, allowedModelsJson, input.defaultModel, quotasJson, revision, now,
       );
 
+      this.control.botDsh.reconcile(now, { accountId }, true);
+      if (existing?.permissions.dshDispatch === true && existing.nodeId !== input.nodeId) {
+        this.enqueuePolicy(now, existing.nodeId, 'policy', platformId('op_'), true);
+        queueMicrotask(() => this.notifyNode(existing.nodeId));
+      }
       // Keep existing user Bots' registrations projected in sync with the account policy.
       const derivedPacks = this.deriveCapabilityPacks(normalizedPermissions, catalog?.capabilities ?? null);
       this.run(
@@ -1725,7 +1745,8 @@ export class PlatformBots {
           (existing.permissions.connectors && !normalizedPermissions.connectors) ||
           (Boolean(existing.permissions.computer) && !normalizedPermissions.computer) ||
           (existing.permissions.enterpriseConnectors === true && !normalizedPermissions.enterpriseConnectors) ||
-          (existing.permissions.intranetConnectors === true && !normalizedPermissions.intranetConnectors)
+          (existing.permissions.intranetConnectors === true && !normalizedPermissions.intranetConnectors) ||
+          (existing.permissions.dshDispatch === true && !normalizedPermissions.dshDispatch)
         ));
 
       this.enqueuePolicy(now, input.nodeId, 'operation', platformId('op_'), restrictive);

@@ -3,6 +3,7 @@ import type { Duplex } from "node:stream";
 import type { WebSocket } from "ws";
 import { BridgeError, type ClientResFrame, type DeviceToolProgressFrame, type DeviceToolResultFrame, type DeviceControlEventFrame, type OutboundFrame, type ReqFrame, type ResFrame, type AccountContextV2, type Principal } from "@dsh-mobile/protocol";
 import type { TlsMaterial } from "./types.ts";
+import type { BotDshTransport } from "./bot-dsh-transport.ts";
 import type { PlatformHandshakeSession } from "./platform-handshake.ts";
 import type { PlatformAdmissionGate, PlatformConnectionAuthorization } from "./platform-admission.ts";
 /** Optional platform (mobile/v3) business-transport wiring. Absent ⇒ /mobile/v3 404s. */
@@ -24,6 +25,7 @@ export interface TransportDeps {
     maxFrameBytes?: number;
     /** Present only when the platform business plane is configured. */
     platformTransport?: PlatformTransportOptions;
+    botDshTransport?: BotDshTransport;
     /** True when a platform origin/platform id is configured (503 vs 404 when temporarily unavailable). */
     platformRequired?: boolean;
     /** Live availability probe for the platform business plane. */

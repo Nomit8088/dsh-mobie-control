@@ -15,6 +15,10 @@ import {
   BOT_NODE_POLL_HEADER,
   BOT_NODE_PROOF_HEADER,
   PLATFORM_APP_BOTS_PATH,
+  PLATFORM_APP_BOT_DSH_HOSTS_PATH,
+  PLATFORM_APP_BOT_DSH_GRANTS_PATH,
+  PLATFORM_BOT_NODE_DSH_LEASES_PATH,
+  BOT_DSH_LEASE_MAX_MS,
   PLATFORM_APP_PERSONAL_BOTS_PATH,
   PLATFORM_APP_PERSONAL_BOT_OPERATIONS_PATH,
   PLATFORM_BOT_NODE_PERSONAL_SYNC_PATH,
@@ -56,6 +60,7 @@ import {
   platformCanonicalJson,
   platformSigningBytes,
   verifyBotSigned,
+  verifyPlatformSigned,
   bootstrapTrust,
   trustDomainOf,
   trustEffectiveKeyset,
@@ -64,10 +69,10 @@ import {
 import { platformId, sha256 } from '../src/platform-common.ts';
 import { controlAckResultDigest } from '../src/platform-control.ts';
 import { wholeDomainConsent } from '../src/platform-fixed-domain.ts';
-import { startPlatform } from '../src/platform-server.ts';
+import { platformServices, startPlatform } from '../src/platform-server.ts';
 import { PlatformSigning, ed25519Fingerprint, verifyEd25519 } from '../src/platform-signing.ts';
 import { PlatformStore } from '../src/platform-store.ts';
-import { removeBotSchema } from './push-schema-fixture.mjs';
+import { removeBotDshSchema, removeBotSchema } from './push-schema-fixture.mjs';
 
 const origin = 'https://bot-platform.fixture.example.com';
 const hostHeader = new URL(origin).host;
@@ -271,7 +276,7 @@ async function createAndActivateAppUser(port, adminWeb, username, password) {
   };
 }
 
-test('Schema v11->v17 migration preserves accounts, drops single-key keysets and legacy connection tables', async t => {
+test('Schema v11->v18 migration preserves accounts, drops single-key keysets and legacy connection tables', async t => {
   const root = mkdtempSync(join(tmpdir(), 'cetus-bot-v15-migrate-'));
   t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
 
@@ -330,7 +335,7 @@ test('Schema v11->v17 migration preserves accounts, drops single-key keysets and
 
   const checkDb = new DatabaseSync(dbPath, { readOnly: true });
   try {
-    assert.equal(checkDb.prepare('PRAGMA user_version').get().user_version, 17);
+    assert.equal(checkDb.prepare('PRAGMA user_version').get().user_version, 18);
     assert.equal(checkDb.prepare('SELECT count(*) AS n FROM platform_users').get().n, 1);
     assert.equal(checkDb.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE name IN ('platform_trust','platform_keysets','platform_bot_trust','platform_bot_keysets','platform_bot_personal_nodes','platform_bot_personal_accounts','platform_connections','platform_connection_grants','platform_connection_attempts')").get().n, 0);
     assert.equal(checkDb.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE type='table' AND name IN ('platform_bot_node_catalogs','platform_bot_account_policies','platform_bot_account_usage')").get().n, 3);
@@ -1106,6 +1111,7 @@ test('Schema v16->v17 drops legacy Gateway connector tables and keeps connectors
 
   const rawDb = new DatabaseSync(dbPath);
   try {
+    removeBotDshSchema(rawDb);
     rawDb.exec(`
       CREATE TABLE platform_connections (account_id TEXT NOT NULL, connection_id TEXT NOT NULL) STRICT;
       CREATE TABLE platform_connection_grants (account_id TEXT NOT NULL, connection_id TEXT NOT NULL) STRICT;
@@ -1130,7 +1136,7 @@ test('Schema v16->v17 drops legacy Gateway connector tables and keeps connectors
 
   const checkDb = new DatabaseSync(dbPath, { readOnly: true });
   try {
-    assert.equal(checkDb.prepare('PRAGMA user_version').get().user_version, 17);
+    assert.equal(checkDb.prepare('PRAGMA user_version').get().user_version, 18);
     assert.equal(checkDb.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE type='table' AND name IN ('platform_connections','platform_connection_grants','platform_connection_attempts')").get().n, 0);
   } finally {
     checkDb.close();
@@ -1420,4 +1426,268 @@ test('personal Bot creation: eligibility, signed node apply, owner-only access, 
   assert.equal((await personalCall(alice, 'POST', PLATFORM_APP_PERSONAL_BOT_OPERATIONS_PATH, {
     operationId: platformId('op_'), type: 'create', displayName: 'No eligibility', avatar: 'wave:blue',
   })).status, 403);
+});
+
+test('Bot DSH grants use owner device PoP and CAS, project only approved hosts, and issue short node-PoP leases', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'cetus-bot-dsh-'));
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+  let now = NOW;
+  const options = { dbPath: join(root, 'authority', 'platform.sqlite'), witnessPath: join(root, 'witness', 'witness.sqlite'),
+    origin, clock: { wall: () => now, monotonic: () => now - NOW }, signingKey: pemKey(generateKeyPairSync('ed25519')) };
+  const bootstrap = new PlatformStore({ ...options, initialize: true });
+  const { token } = platformServices(bootstrap).auth.bootstrap('admin', 'Admin');
+  bootstrap.close();
+  const { port, close } = await startPlatform({ ...options, port: 0, trustPlannerIntervalMs: 0 });
+  t.after(close);
+
+  const csrfPre = await sendHttp(port, 'GET', '/api/v1/auth/web-csrf');
+  assert.equal((await sendHttp(port, 'POST', '/api/v1/auth/activate', { token, password: 'AdminPass123!' }, {
+    Origin: origin, Cookie: csrfPre.headers['set-cookie'][0].split(';')[0], 'X-CSRF-Token': csrfPre.json.csrf,
+  })).status, 200);
+  const admin = await loginWebAdmin(port, 'admin', 'AdminPass123!');
+  const owner = await createAndActivateAppUser(port, admin, 'owner', 'OwnerPass123!');
+  const outsider = await createAndActivateAppUser(port, admin, 'outsider', 'OutsiderPass123!');
+
+  async function makeWorkbench(optIn) {
+    const key = generateKeyPairSync('ed25519');
+    const hostId = `h_${randomBytes(16).toString('hex')}`;
+    const domainId = randomBytes(32).toString('hex');
+    const publicKey = rawKey(key.publicKey);
+    const pin = Buffer.alloc(32, 255);
+    const botDshEndpoint = 'wss://host.tailnet.ts.net:8443/mobile/bot-v1';
+    const registration = { hostId, publicKey, displayName: optIn ? 'Dispatch Host' : 'Legacy Host', description: '',
+      osVersion: 'Linux', dshVersion: '1.0.0', bridgeVersion: '1.0.0', fixedOwnerDomainId: domainId,
+      endpoint: { socketUrl: 'wss://100.64.0.10:8443/mobile/v3', tlsSpkiSha256B64: pin.toString('base64') } };
+    async function hostCall(method, path, body, includeKey = false) {
+      const wire = platformCanonicalJson(body);
+      const identity = { deviceId: null, publicKey: includeKey ? publicKey : null, hostId, registrationId: null };
+      const ch = await sendHttp(port, 'POST', '/api/v1/auth/challenges', { ...identity, path, bodyDigest: sha256(wire) });
+      assert.equal(ch.status, 201, ch.text);
+      const kid = ed25519Fingerprint(publicKey);
+      const unsigned = { schemaVersion: 1, purpose: 'host-proof', issuer: hostId, audience: ch.json.audience,
+        kid, payload: { schemaVersion: 1, challenge: ch.json, keyFingerprint: kid } };
+      const proof = { ...unsigned, signature: sign(null, platformSigningBytes(unsigned), key.privateKey).toString('base64url') };
+      return sendHttp(port, method, path, method === 'GET' ? undefined : wire, {
+        'X-Platform-Proof': b64Header(proof), 'X-Platform-Identity': b64Header(identity),
+        ...(method === 'GET' ? { 'X-Platform-Poll': b64Header(body) } : {}),
+      });
+    }
+    const register = endpoint => hostCall('POST', '/api/v1/bridge/registrations',
+      { ...registration, ...(endpoint ? { botDshEndpoint: endpoint } : {}) }, true);
+    const { fixedOwnerDomainId: _domain, endpoint: _endpoint, ...metadata } = registration;
+    const registerMetadata = () => hostCall('POST', '/api/v1/bridge/registrations', metadata, true);
+    let cursor = 0;
+    let revision = 0;
+    async function nextHostPolicy() {
+      const poll = await hostCall('GET', '/api/v1/bridge/control', { afterCursor: cursor, reconcileOperationIds: [], waitMs: 0 });
+      assert.equal(poll.status, 200, poll.text);
+      const delivery = poll.json.deliveries[0];
+      assert.ok(delivery, poll.text);
+      const result = { operationId: delivery.operationId, status: 'applied', resultRevision: delivery.desiredRevision, controlCursor: delivery.cursor, error: null };
+      const ack = await hostCall('POST', '/api/v1/bridge/control-acks', { ...result, resultDigest: controlAckResultDigest(hostId, delivery, result) });
+      assert.equal(ack.status, 200, ack.text);
+      cursor = delivery.cursor;
+      revision = delivery.desiredRevision;
+      return { policy: delivery.snapshot, poll: poll.json };
+    }
+    if (optIn) assert.equal((await register(botDshEndpoint.replace(':8443', ':9443'))).status, 400);
+    assert.equal((await register(optIn ? botDshEndpoint : undefined)).status, 202);
+    const adminControl = (type, expectedRevision, payload) => sendHttp(port, 'POST', '/api/v1/admin/control-operations', {
+      operationId: platformId('op_'), type, expectedRevision, payload: { hostId, ...payload },
+    }, admin.headers);
+    assert.equal((await adminControl('instance.approval.set', 0, { approved: true })).status, 200);
+    assert.equal((await sendHttp(port, 'POST', '/api/v1/admin/control-operations', {
+      operationId: platformId('op_'), type: 'fixed-owner.claim', expectedRevision: 1,
+      hostId, ownerAccountId: owner.accountId, domainId, consent: wholeDomainConsent,
+    }, admin.headers)).status, 202);
+    const claim = await nextHostPolicy();
+    assert.equal(claim.policy.payload.botHostGrants, undefined);
+    assert.equal((await adminControl('instance.member.set', 2, { accountId: owner.accountId, status: 'enabled' })).status, 202);
+    const membership = await nextHostPolicy();
+    assert.equal(membership.policy.payload.botHostGrants, undefined);
+    assert.equal((await adminControl('instance.phone-grant.set', 3, {
+      accountId: owner.accountId, registrationId: owner.registrationId, deviceId: owner.deviceId, status: 'enabled',
+    })).status, 202);
+    const phoneGrant = await nextHostPolicy();
+    return { hostId, publicKey, nextHostPolicy, botDshEndpoint, pin, register, registerMetadata,
+      setMembership: status => adminControl('instance.member.set', revision, { accountId: owner.accountId, status }),
+      originalPhoneGrants: phoneGrant.policy.payload.phoneGrants };
+  }
+  const host = await makeWorkbench(true);
+  await makeWorkbench(false);
+  const nodeId = `bn_${randomBytes(16).toString('hex')}`;
+  const nodeKey = generateKeyPairSync('ed25519');
+  const nodeCall = (method, path, extra) => botNodeRequest(port, method, path, { nodeId, nodeKey, ...extra });
+  assert.equal((await nodeCall('POST', PLATFORM_BOT_NODE_REGISTER_PATH, { includePublicKey: true, body: {
+    schemaVersion: 1, nodeId, publicKey: rawKey(nodeKey.publicKey), displayName: 'DSH Bot Node', transport: 'public-wss',
+    endpoint: 'wss://bots.example.com/bot/v1', tlsSpkiSha256B64: null, runtimeVersion: '1.0.0',
+  } })).status, 202);
+  assert.equal((await sendHttp(port, 'POST', '/api/v1/admin/bot-operations', { type: 'bot.node.approval.set',
+    operationId: platformId('op_'), nodeId, approved: true, expectedRevision: 0 }, admin.headers)).status, 202);
+  const capabilities = { webSearch: false, webRead: false, browser: false, schedules: false, googleConnector: false };
+  const catalog = (reportRevision, dshDispatch) => nodeCall('POST', PLATFORM_BOT_NODE_REPORT_PATH, {
+    body: { schemaVersion: 1, reportRevision, capabilities: { ...capabilities, ...(dshDispatch === undefined ? {} : { dshDispatch }) }, models: [] },
+  });
+  assert.equal((await catalog(1)).status, 200);
+  const setPolicy = (accountId, expectedRevision, dshDispatch) => sendHttp(port, 'POST', `/api/v1/admin/bot-accounts/${accountId}`, {
+    nodeId, expectedRevision, status: 'enabled', canCreate: true, limit: 1, allowedModels: [], defaultModel: null,
+    permissions: { ...DEFAULT_BOT_ACCOUNT_PERMISSIONS, dshDispatch }, quotas: DEFAULT_BOT_ACCOUNT_QUOTAS,
+  }, admin.headers);
+  assert.equal((await setPolicy(owner.accountId, 0, true)).status, 200);
+  assert.equal((await setPolicy(outsider.accountId, 0, true)).status, 200);
+  let nodeCursor = 0;
+  async function drainNode() {
+    let policy;
+    for (;;) {
+      const poll = await nodeCall('GET', PLATFORM_BOT_NODE_CONTROL_PATH,
+        { poll: { afterCursor: nodeCursor, reconcileOperationIds: [], waitMs: 0 } });
+      assert.equal(poll.status, 200, poll.text);
+      const delivery = poll.json.deliveries[0];
+      if (!delivery) return policy;
+      policy = delivery.snapshot.payload;
+      const result = { operationId: delivery.operationId, controlCursor: delivery.cursor,
+        status: 'applied', resultRevision: delivery.desiredRevision, error: null };
+      const ack = await nodeCall('POST', PLATFORM_BOT_NODE_CONTROL_ACKS_PATH,
+        { body: { ...result, resultDigest: sha256(botNodeControlAckDigestBytes(nodeId, delivery.desiredRevision, result)) } });
+      assert.equal(ack.status, 200, ack.text);
+      nodeCursor = delivery.cursor;
+    }
+  }
+  const appDirectory = user => appRequest(port, 'GET', PLATFORM_APP_BOT_DSH_HOSTS_PATH, user);
+  assert.equal((await appDirectory(owner)).status, 403);
+  const oldNode = await drainNode();
+  assert.equal(oldNode.accountPolicies.find(x => x.accountId === owner.accountId).permissions.dshDispatch, undefined);
+  assert.equal((await catalog(2, true)).status, 200);
+  const ungrantedPolicy = await drainNode();
+  const ungranted = ungrantedPolicy.accountPolicies.find(x => x.accountId === owner.accountId);
+  assert.equal(ungranted.permissions.dshDispatch, true);
+  assert.equal(ungranted.dshHosts, undefined);
+  assert.equal(ungrantedPolicy.accountPolicies.find(x => x.accountId === outsider.accountId).permissions.dshDispatch, undefined);
+  const initial = await appDirectory(owner);
+  const hostLabel = { hostId: host.hostId, displayName: 'Dispatch Host', displayAlias: null };
+  assert.deepEqual(initial.json, { nodeId, hosts: [{ ...hostLabel, status: 'revoked', grantEpoch: 0, revision: 0 }] });
+  assert.deepEqual((await appDirectory(outsider)).json, { nodeId, hosts: [] });
+  assert.equal((await appDirectory({ ...owner, registrationId: outsider.registrationId })).status, 403);
+  const appGrant = (user, enabled, expectedRevision, overrides = {}) => appRequest(port, 'POST', PLATFORM_APP_BOT_DSH_GRANTS_PATH, {
+    ...user, body: { nodeId, hostId: host.hostId, enabled, expectedRevision, registrationId: user.registrationId, ...overrides },
+  });
+  assert.equal((await appGrant(outsider, true, 0)).status, 403);
+  assert.equal((await appGrant(owner, true, 0, { registrationId: outsider.registrationId })).status, 401);
+  const lease = (accountId, grantEpoch, extra = {}) => nodeCall('POST', PLATFORM_BOT_NODE_DSH_LEASES_PATH,
+    { body: { accountId, hostId: host.hostId, grantEpoch }, ...extra });
+  assert.equal((await lease(owner.accountId, 1)).status, 403);
+  const granted = await appGrant(owner, true, 0);
+  assert.equal(granted.status, 200, granted.text);
+  assert.deepEqual(granted.json, { ...hostLabel, status: 'enabled', grantEpoch: 1, revision: 1 });
+  function recordedGrantActor() {
+    const db = new DatabaseSync(options.dbPath, { readOnly: true });
+    try {
+      return { ...db.prepare(`SELECT actor_id,updated_at FROM platform_bot_host_grants
+        WHERE account_id=? AND node_id=? AND host_id=?`).get(owner.accountId, nodeId, host.hostId) };
+    } finally { db.close(); }
+  }
+  assert.deepEqual(recordedGrantActor(), { actor_id: owner.accountId, updated_at: now });
+  assert.equal((await appGrant(owner, true, 0)).status, 409);
+  assert.equal((await lease(owner.accountId, 1)).status, 403, 'host must ACK its grant before a lease can be issued');
+  const grantPolicy = await host.nextHostPolicy();
+  assert.deepEqual(grantPolicy.policy.payload.phoneGrants, host.originalPhoneGrants);
+  const grant = grantPolicy.policy.payload.botHostGrants[0];
+  assert.equal(grantPolicy.policy.payload.botHostGrants.length, 1);
+  assert.equal(grant.accountId, owner.accountId);
+  assert.equal(grant.nodePublicKey, rawKey(nodeKey.publicKey));
+  assert.equal(grant.grantEpoch, 1);
+  assert.deepEqual((await drainNode()).accountPolicies.find(x => x.accountId === owner.accountId).dshHosts, [{
+    ...hostLabel, grantEpoch: 1, tailnetEndpoint: host.botDshEndpoint, tlsSpkiSha256B64: host.pin.toString('base64url'),
+  }]);
+
+  now += 65_000;
+  assert.equal((await appDirectory(owner)).json.hosts[0].status, 'enabled');
+  const issued = await lease(owner.accountId, 1);
+  assert.equal(issued.status, 200, issued.text);
+  assert.deepEqual(issued.json.audience, { kind: 'host', hostId: host.hostId });
+  assert.deepEqual(issued.json.payload.authEpoch, grant.authEpoch);
+  assert.equal(issued.json.payload.botHostGrantEpoch, 1);
+  assert.equal(issued.json.payload.hostPublicKey, host.publicKey);
+  assert.equal(issued.json.payload.expiresAt - issued.json.payload.issuedAt, BOT_DSH_LEASE_MAX_MS);
+  const trust = (await sendHttp(port, 'GET', PLATFORM_TRUST_KEYS_PATH)).json.keyset.payload;
+  const verifyLease = at => verifyPlatformSigned(issued.json, { purpose: 'bot-dsh-lease', issuer: trust.issuer,
+    audience: issued.json.audience, keyset: trust, time: { now: at, lastTrustedNow: at, trusted: true }, verify: verifyEd25519 });
+  assert.equal(verifyLease(now).ok, true);
+  assert.equal(verifyLease(now + 30_000).ok, false);
+  assert.equal((await lease(outsider.accountId, 1)).status, 403);
+  assert.equal((await lease(owner.accountId, 1, { nodeKey: generateKeyPairSync('ed25519') })).status, 401);
+
+  const formPath = `/admin/users/${owner.accountId}/personal-bots`;
+  const console = await sendHttp(port, 'GET', `/console/users/${owner.accountId}`, undefined, { Cookie: admin.cookie });
+  assert.match(console.text, /name="permDshDispatch"[^>]* checked/);
+  assert.match(console.text, /name="type" value="dsh-revoke"/);
+  const adminForm = new URLSearchParams({ type: 'dsh-revoke', nodeId, hostId: host.hostId, expectedRevision: '1', csrf: admin.csrf });
+  const formHeaders = { Cookie: admin.cookie, Origin: origin, 'Content-Type': 'application/x-www-form-urlencoded' };
+  assert.equal((await sendHttp(port, 'POST', formPath, adminForm.toString(), { ...formHeaders, Origin: 'https://other.example.com' })).status, 403);
+  assert.equal((await sendHttp(port, 'POST', formPath, adminForm.toString(), formHeaders)).status, 303);
+  assert.deepEqual(recordedGrantActor(), { actor_id: admin.accountId, updated_at: now });
+  assert.equal((await lease(owner.accountId, 1)).status, 403, 'revoke denies before either consumer polls');
+  const revoked = await host.nextHostPolicy();
+  assert.equal(revoked.policy.payload.botHostGrants, undefined);
+  assert.ok(revoked.poll.restrictionPendingRevision);
+  assert.deepEqual(revoked.policy.payload.phoneGrants, host.originalPhoneGrants);
+  assert.equal((await drainNode()).accountPolicies.find(x => x.accountId === owner.accountId).dshHosts, undefined);
+  assert.deepEqual((await appDirectory(owner)).json.hosts[0], { ...hostLabel, status: 'revoked', grantEpoch: 2, revision: 2 });
+  assert.equal((await appGrant(owner, true, 2)).status, 200);
+  await host.nextHostPolicy();
+
+  now += 1_000;
+  assert.equal((await setPolicy(owner.accountId, 1, false)).status, 200);
+  assert.deepEqual(recordedGrantActor(), { actor_id: 'local:bot-dsh-authority', updated_at: now });
+  assert.equal((await lease(owner.accountId, 3)).status, 403);
+  assert.equal((await setPolicy(owner.accountId, 2, true)).status, 200);
+  assert.deepEqual((await appDirectory(owner)).json.hosts[0], { ...hostLabel, status: 'revoked', grantEpoch: 4, revision: 4 });
+  assert.equal((await host.nextHostPolicy()).policy.payload.botHostGrants, undefined);
+  assert.equal((await appGrant(owner, true, 4)).status, 200);
+  await host.nextHostPolicy();
+  assert.equal((await catalog(3, false)).status, 200);
+  assert.equal((await catalog(4, true)).status, 200);
+  assert.equal((await lease(owner.accountId, 5)).status, 403);
+  assert.deepEqual((await appDirectory(owner)).json.hosts[0], { ...hostLabel, status: 'revoked', grantEpoch: 6, revision: 6 });
+  assert.equal((await host.nextHostPolicy()).policy.payload.botHostGrants, undefined);
+  assert.equal((await appGrant(owner, true, 6)).status, 200);
+  await host.nextHostPolicy();
+  assert.equal((await host.registerMetadata()).status, 202);
+  assert.equal((await lease(owner.accountId, 7)).status, 200);
+  assert.equal((await host.register()).status, 202);
+  assert.equal((await lease(owner.accountId, 7)).status, 403);
+  assert.deepEqual((await appDirectory(owner)).json.hosts, []);
+  assert.equal((await host.nextHostPolicy()).policy.payload.botHostGrants, undefined);
+  assert.equal((await host.register(host.botDshEndpoint)).status, 202);
+  assert.deepEqual((await appDirectory(owner)).json.hosts[0], { ...hostLabel, status: 'revoked', grantEpoch: 8, revision: 8 });
+  assert.equal((await appGrant(owner, true, 8)).status, 200);
+  await host.nextHostPolicy();
+  assert.deepEqual((await appGrant(owner, false, 9)).json, { ...hostLabel, status: 'revoked', grantEpoch: 10, revision: 10 });
+  assert.deepEqual(recordedGrantActor(), { actor_id: owner.accountId, updated_at: now });
+  assert.equal((await lease(owner.accountId, 9)).status, 403);
+  await host.nextHostPolicy();
+  assert.equal((await appGrant(owner, true, 10)).status, 200);
+  await host.nextHostPolicy();
+  assert.equal((await host.setMembership('disabled')).status, 202);
+  assert.equal((await lease(owner.accountId, 11)).status, 403);
+  assert.deepEqual((await appDirectory(owner)).json.hosts, []);
+  await host.nextHostPolicy();
+  assert.equal((await host.setMembership('enabled')).status, 202);
+  assert.deepEqual((await appDirectory(owner)).json.hosts, [], 'restored membership needs the host ACK');
+  await host.nextHostPolicy();
+  assert.deepEqual((await appDirectory(owner)).json.hosts[0], { ...hostLabel, status: 'revoked', grantEpoch: 12, revision: 12 });
+  assert.equal((await appGrant(owner, true, 12)).status, 200);
+  await host.nextHostPolicy();
+  const currentNode = await drainNode();
+  const setNodeStatus = (status, expectedRevision) => sendHttp(port, 'POST', '/api/v1/admin/bot-operations', {
+    type: 'bot.node.status.set', operationId: platformId('op_'), nodeId, status, expectedRevision,
+  }, admin.headers);
+  const stopped = await setNodeStatus('disabled', currentNode.policyRevision);
+  assert.equal(stopped.status, 202, stopped.text);
+  assert.equal((await lease(owner.accountId, 13)).status, 401);
+  assert.equal((await setNodeStatus('enabled', stopped.json.operation.desiredRevision)).status, 202);
+  assert.equal((await lease(owner.accountId, 13)).status, 403);
+  assert.deepEqual((await appDirectory(owner)).json.hosts[0], { ...hostLabel, status: 'revoked', grantEpoch: 14, revision: 14 });
+  assert.equal((await host.nextHostPolicy()).policy.payload.botHostGrants, undefined);
+  assert.equal((await drainNode()).accountPolicies.find(x => x.accountId === owner.accountId).dshHosts, undefined);
 });

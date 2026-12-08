@@ -21,6 +21,7 @@ export interface PlatformBusinessBinding extends PlatformBindingSubject {
 export declare function platformBindingIdInput(s: PlatformBindingSubject): string;
 export declare function platformBindingIdFromDigest(hex: string): string;
 export declare const PLATFORM_MAX_LIFETIME_MS = 86400000;
+export declare const BOT_DSH_LEASE_MAX_MS = 25000;
 export declare const PLATFORM_CLOCK_TOLERANCE_MS = 5000;
 export declare const PLATFORM_REPLAY_RETENTION_MS = 300000;
 export declare const PLATFORM_CHALLENGE_LIFETIME_MS = 60000;
@@ -97,6 +98,33 @@ export interface PlatformPhoneGrant extends PlatformSubject {
     status: PlatformStatus;
     grantEpoch: number;
 }
+export interface BotDshAuthEpoch {
+    account: number;
+    host: number;
+    membership: number;
+    node: number;
+}
+export interface BotDshHostGrant {
+    accountId: string;
+    nodeId: string;
+    nodePublicKey: string;
+    nodeKeyFingerprint: string;
+    grantEpoch: number;
+    authEpoch: BotDshAuthEpoch;
+}
+export interface BotDshLease {
+    schemaVersion: 1;
+    leaseId: string;
+    accountId: string;
+    nodeId: string;
+    nodeKeyFingerprint: string;
+    hostId: string;
+    hostPublicKey: string;
+    authEpoch: BotDshAuthEpoch;
+    botHostGrantEpoch: number;
+    issuedAt: number;
+    expiresAt: number;
+}
 export interface PlatformSubjectEpoch extends PlatformSubject {
     authEpoch: PlatformAuthEpoch;
     accountStatus: PlatformUserStatus;
@@ -121,6 +149,8 @@ export interface HostPolicySnapshot {
     revokedLoginSessions: LoginRevocation[];
     /** Present only for a signed policy granting the complete fixed-owner history domain. */
     fixedOwnerDomainId?: string;
+    /** Omitted for hosts with no active Bot dispatch grants. */
+    botHostGrants?: BotDshHostGrant[];
 }
 export declare const CONTROL_OPERATION_TYPES: readonly ["user.profile.set", "user.status.set", "user.role.set", "registration.approval.set", "registration.status.set", "instance.approval.set", "instance.status.set", "instance.member.set", "instance.phone-grant.set", "instance.mode.set", "session.owner.assign"];
 export type ControlOperationType = typeof CONTROL_OPERATION_TYPES[number];
@@ -319,6 +349,7 @@ export interface PlatformPayloads {
     'host-proof': PlatformProof;
     'platform-time': PlatformTimeResponse;
     'session-share-receipt': SessionShareReceipt;
+    'bot-dsh-lease': BotDshLease;
 }
 export type PlatformPurpose = keyof PlatformPayloads;
 export type PlatformSigned<T extends PlatformPurpose = PlatformPurpose> = T extends PlatformPurpose ? {
@@ -334,6 +365,7 @@ type Check = (value: unknown) => boolean;
 export declare function platformExact(value: unknown, fields: Record<string, Check>): boolean;
 export declare const platformInteger: Check;
 export declare function isPlatformBase64url(value: unknown, bytes: number): value is string;
+export declare const isBotNodeId: (v: unknown) => v is string;
 export declare const isPlatformAccountId: (value: unknown) => value is string;
 export declare const isPlatformSessionId: (value: unknown) => value is string;
 export declare const isPlatformBusinessOperationId: (value: unknown) => value is string;
@@ -427,6 +459,14 @@ export declare const parsePlatformSigned: (v: unknown) => {
     audience: PlatformAudience;
     kid: string;
     payload: SessionShareReceipt;
+    signature: string;
+} | {
+    schemaVersion: 1;
+    purpose: "bot-dsh-lease";
+    issuer: string;
+    audience: PlatformAudience;
+    kid: string;
+    payload: BotDshLease;
     signature: string;
 } | null;
 export declare const parsePlatformTimeRequest: (v: unknown) => PlatformTimeRequest | null;

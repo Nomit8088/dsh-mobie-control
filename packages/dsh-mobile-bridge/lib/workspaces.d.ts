@@ -223,6 +223,8 @@ export declare class WorkspaceService {
     pinnedSessionIds(): readonly string[] | undefined;
     /** Canonical directory for one workspace. Undefined when that id is not registered. */
     pathFor(workspaceId: string): string | undefined;
+    /** Resolve an exact registered path without creating or opening a directory. */
+    idForRegisteredPath(path: string): string;
     /**
      * Project every Workspace plus the archived set and the configured default.
      *

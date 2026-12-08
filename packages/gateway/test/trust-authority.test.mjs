@@ -1,15 +1,18 @@
 import assert from 'node:assert/strict';
-import { generateKeyPairSync, randomBytes } from 'node:crypto';
+import { generateKeyPairSync, randomBytes, sign } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import {
-  PLATFORM_KEYSET_FRESHNESS_MS, applyTrustBundle, bootstrapTrust, trustEffectiveKeyset, verifyPlatformSigned,
+  PLATFORM_KEYSET_FRESHNESS_MS, applyTrustBundle, bootstrapTrust, platformCanonicalJson,
+  trustEffectiveKeyset, trustSigningBytes, verifyPlatformSigned,
 } from '@dsh-mobile/protocol';
 import { PlatformSigning, verifyEd25519 } from '../src/platform-signing.ts';
 import { PlatformStore } from '../src/platform-store.ts';
 import { SigningUnavailableError } from '../src/trust-authority.ts';
+import { platformId } from '../src/platform-common.ts';
+import { removeBotDshSchema } from './push-schema-fixture.mjs';
 
 const origin = 'https://platform.fixture.example.com';
 const epoch = 1_800_000_000_000;
@@ -61,6 +64,70 @@ test('the planner rotates leaf keys with no operator action; a consumer refreshi
   assert.ok(f.signing.bundle().keyset.payload.keys.length <= 6);
   const versions = f.store.db.prepare('SELECT count(*) AS n FROM trust_keysets').get().n;
   assert.ok(versions <= PLATFORM_KEYSET_FRESHNESS_MS / H + 2, `kept ${versions} documents`);
+});
+
+test('schema 17 upgrades without changing the legacy DSH key descriptor or existing signed objects', t => {
+  const f = setup(t);
+  const current = f.signing.initialize();
+  const oldKey = current.keyset.payload.keys.find(key => key.domain === 'dsh');
+  const legacyKey = { ...oldKey, purposes: oldKey.purposes.filter(purpose => purpose !== 'bot-dsh-lease') };
+  const { signature: ignored, ...unsigned } = current.keyset;
+  unsigned.payload = { ...unsigned.payload, keys: unsigned.payload.keys.map(key => key.kid === legacyKey.kid ? legacyKey : key) };
+  const legacyEnvelope = { ...unsigned, signature: sign(null, trustSigningBytes(unsigned), f.rootKey.privateKey).toString('base64url') };
+  f.store.transaction(() => {
+    f.store.db.prepare('UPDATE trust_keys SET purposes=? WHERE kid=?').run(JSON.stringify(legacyKey.purposes), legacyKey.kid);
+    f.store.db.prepare('UPDATE trust_keysets SET envelope=? WHERE version=1').run(platformCanonicalJson(legacyEnvelope));
+  });
+  const oldConsumer = bootstrapTrust(f.signing.bundle(), { issuer: f.store.issuer, verify: verifyEd25519 });
+  assert.equal(oldConsumer.ok, true);
+  const oldSigned = f.signing.issue({ schemaVersion: 1, purpose: 'platform-time', payload: {
+    schemaVersion: 1, request: timeRequest(f.store.issuer), serverTime: f.now, issuedAt: f.now, expiresAt: f.now + 30_000,
+  } }, { kind: 'platform', platformId: f.store.issuer }, 'pre-upgrade');
+  assert.equal(oldSigned.kid, legacyKey.kid);
+  const cached = f.store.db.prepare("SELECT envelope FROM platform_signed_delivery WHERE object_id='pre-upgrade'").get().envelope;
+  const account = platformId('acc_');
+  f.store.transaction(now => f.store.db.prepare(`INSERT INTO platform_users(account_id, username, display_name, role, status, account_epoch, password_hash, created_at, updated_at)
+    VALUES (?, 'legacy', 'Legacy', 'admin', 'active', 4, 'fixture', ?, ?)`).run(account, now, now));
+  removeBotDshSchema(f.store.db);
+  f.store.db.exec('PRAGMA user_version=17');
+  f.store.close();
+
+  f.at(100);
+  const migrated = new PlatformStore(f.options);
+  t.after(() => migrated.close());
+  assert.equal(migrated.issuer, oldConsumer.value.keyset.issuer);
+  assert.equal(migrated.db.prepare('PRAGMA user_version').get().user_version, 18);
+  assert.equal(migrated.db.prepare('SELECT account_epoch FROM platform_users WHERE account_id=?').get(account).account_epoch, 4);
+  assert.equal(migrated.db.prepare('SELECT count(*) AS total FROM platform_bot_host_grants').get().total, 0);
+  const grantColumns = migrated.db.prepare('PRAGMA table_info(platform_bot_host_grants)').all();
+  assert.deepEqual(grantColumns.filter(column => column.pk > 0).map(column => [column.name, column.pk]), [
+    ['account_id', 1], ['node_id', 2], ['host_id', 3],
+  ]);
+  assert.deepEqual(grantColumns.filter(column => ['actor_id', 'updated_at'].includes(column.name))
+    .map(column => [column.name, column.type, column.notnull]), [['actor_id', 'TEXT', 1], ['updated_at', 'INTEGER', 1]]);
+  assert.equal(migrated.db.prepare('SELECT count(*) AS total FROM platform_bot_dsh_endpoints').get().total, 0);
+  assert.equal(migrated.db.prepare("SELECT envelope FROM platform_signed_delivery WHERE object_id='pre-upgrade'").get().envelope, cached);
+  const signer = new PlatformSigning(migrated, pem(f.rootKey));
+  const hostId = `h_${'1'.repeat(32)}`;
+  const payload = { schemaVersion: 1, leaseId: platformId('lease_'), accountId: account, nodeId: `bn_${'2'.repeat(32)}`,
+    nodeKeyFingerprint: '3'.repeat(64), hostId, hostPublicKey: randomBytes(32).toString('base64url'),
+    authEpoch: { account: 4, host: 1, membership: 1, node: 1 }, botHostGrantEpoch: 1, issuedAt: f.now, expiresAt: f.now + 25_000 };
+  const audience = { kind: 'host', hostId };
+  const issueLease = () => signer.issue({ schemaVersion: 1, purpose: 'bot-dsh-lease', payload }, audience);
+  assert.throws(issueLease, error => error instanceof SigningUnavailableError && error.reason === 'no-active-key');
+  const upgraded = signer.initialize();
+  assert.equal(upgraded.keyset.payload.version, current.keyset.payload.version + 1);
+  assert.deepEqual(upgraded.keyset.payload.keys.find(key => key.kid === legacyKey.kid), legacyKey);
+  assert.deepEqual(upgraded.keyset.payload.revokedKeys, []);
+  const nextConsumer = applyTrustBundle(oldConsumer.value, upgraded, { verify: verifyEd25519 });
+  assert.equal(nextConsumer.ok, true);
+  const keyset = trustEffectiveKeyset(nextConsumer.value);
+  assert.equal(verifyTime(oldSigned, keyset, f.now).ok, true);
+  const issued = issueLease();
+  assert.notEqual(issued.kid, legacyKey.kid);
+  assert.equal(verifyPlatformSigned(issued, { purpose: 'bot-dsh-lease', issuer: keyset.issuer, audience, keyset,
+    time: { trusted: true, now: f.now, lastTrustedNow: f.now }, verify: verifyEd25519 }).ok, true);
+  assert.equal(signer.initialize().keyset.payload.version, upgraded.keyset.payload.version);
 });
 
 test('a planner outage turns yellow two days and red one day before impact; recovery is automatic; signing failure has an explicit reason', t => {

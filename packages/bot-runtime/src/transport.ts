@@ -50,6 +50,8 @@ import type { BotAppConnections } from "./app-connections.ts";
 import type { BotSandboxFs } from "./capabilities/sandbox-fs.ts";
 import type { BotCliConnections } from "./cli-connections.ts";
 import type { ComputerBridgeServer } from "./computer-bridge.ts";
+import { isDshWriteTool } from "./capabilities/dsh-dispatch.ts";
+import type { BotDshDispatch } from "./dsh-dispatch.ts";
 import type { BotConnectorStatusRegistry } from "./connector-status.ts";
 import type { BotAccessRequirement, BotEngine, BotStreamEvent } from "./engine/types.ts";
 import type { BotGoogleConnections } from "./google-connections.ts";
@@ -77,6 +79,7 @@ export interface BotWssServerOptions {
   readonly mcp?: BotMcpConnections;
   readonly mail?: BotMailConnections;
   readonly appConnections?: BotAppConnections;
+  readonly dshDispatch?: BotDshDispatch;
   readonly computer?: ComputerBridgeServer;
   readonly skills?: BotSkillManager;
   readonly connectorStatusRegistry?: BotConnectorStatusRegistry;
@@ -433,6 +436,10 @@ export class BotWssServer {
     });
   }
 
+  private canSeeDshHost(session: BotAuthenticatedSession | null, hostId: unknown): boolean {
+    return !!session && this.#options.dshDispatch?.canSee(session, hostId) === true;
+  }
+
   private sendFrame(conn: ConnectionContext, frame: BotServerFrame, fallbackFrame?: () => BotServerFrame): boolean {
     if (conn.closed || conn.ws.readyState !== WebSocket.OPEN) return false;
     try {
@@ -441,20 +448,27 @@ export class BotWssServer {
       let effectiveFrame: BotServerFrame = frame;
       let fallback = fallbackFrame;
 
+      if (frame.t === "bot/confirm/request" && isDshWriteTool(frame.confirmation.toolName)
+        && !this.canSeeDshHost(conn.session, frame.confirmation.argsPreview.hostId)) {
+        effectiveFrame = { t: "bot/tool/progress", turnId: frame.turnId, threadId: frame.threadId,
+          seq: frame.seq, toolCallId: frame.confirmation.toolCallId, toolName: "tool", phase: "failed", at: frame.confirmation.createdAt };
+      }
       if (frame.t === "bot/turn/terminal") {
         const hasSourceMeta =
           frame.sources !== undefined ||
           frame.connectorHints !== undefined ||
           frame.assistantMessageId !== undefined;
         const hasMemoryEvents = frame.memoryEvents !== undefined;
-        if (hasSourceMeta || hasMemoryEvents) {
-          const { sources, connectorHints, assistantMessageId, memoryEvents, ...plainTerminal } = frame;
+        if (hasSourceMeta || hasMemoryEvents || frame.dshDispatches !== undefined) {
+          const { sources, connectorHints, assistantMessageId, memoryEvents, dshDispatches, ...plainTerminal } = frame;
+          const visibleDispatches = dshDispatches?.filter(receipt => this.canSeeDshHost(conn.session, receipt.hostId));
           effectiveFrame = {
             ...plainTerminal,
             ...(supportsSources && sources !== undefined ? { sources } : {}),
             ...(supportsSources && connectorHints !== undefined ? { connectorHints } : {}),
             ...(supportsSources && assistantMessageId !== undefined ? { assistantMessageId } : {}),
             ...(supportsMemory && memoryEvents !== undefined ? { memoryEvents } : {}),
+            ...(visibleDispatches?.length ? { dshDispatches: visibleDispatches } : {}),
           };
           fallback = () => plainTerminal;
         }
@@ -1304,6 +1318,12 @@ export class BotWssServer {
           }
           break;
         }
+        case "bot/dsh/connection":
+          if (!this.#options.dshDispatch || session.context.dshDispatch !== true || livePerms?.dshDispatch !== true) {
+            throw new BotError("permission/denied");
+          }
+          value = await this.#options.dshDispatch.connection(session, frame.args, conn.closedSignal.signal);
+          break;
         case "bot/turn/send":
           value = await this.rpcTurnSend(conn, session, frame.args, livePerms);
           break;
@@ -1329,8 +1349,10 @@ export class BotWssServer {
           const supportsSources = session.context.turnSources === true;
           const supportsMemory = session.context.memory?.enabled === true;
           const filteredItems = page.items.map(item => {
-            const { sources, connectorHints, memoryEvents, ...plain } = item;
+            const { sources, connectorHints, memoryEvents, dshDispatches, ...plain } = item;
+            const visibleDispatches = dshDispatches?.filter(receipt => this.canSeeDshHost(session, receipt.hostId));
             return {
+              ...(visibleDispatches?.length ? { dshDispatches: visibleDispatches } : {}),
               ...plain,
               ...(supportsSources && sources !== undefined ? { sources } : {}),
               ...(supportsSources && connectorHints !== undefined ? { connectorHints } : {}),
@@ -1340,18 +1362,23 @@ export class BotWssServer {
           const filteredPage = { ...page, items: filteredItems };
           const response = { t: "res", id: frame.id, ok: true, value: filteredPage } as const;
           const hasOptionalMeta = filteredItems.some(
-            item => item.sources !== undefined || item.connectorHints !== undefined || item.memoryEvents !== undefined,
+            item => item.sources !== undefined || item.connectorHints !== undefined || item.memoryEvents !== undefined || item.dshDispatches !== undefined,
           );
           this.sendFrame(conn, response, hasOptionalMeta ? () => ({
             ...response,
             value: {
               ...page,
-              items: page.items.map(({ sources, connectorHints, memoryEvents, ...item }) => item),
+              items: page.items.map(({ sources, connectorHints, memoryEvents, dshDispatches, ...item }) => item),
             },
           }) : undefined);
           return;
         }
-        case "bot/confirm/respond":
+        case "bot/confirm/respond": {
+          const pending = this.#ledger.listPendingConfirmations(session.botId, session.accountId, this.#now())
+            .find(item => item.confirmId === frame.args.confirmId);
+          if (pending && isDshWriteTool(pending.toolName) && !this.canSeeDshHost(session, pending.argsPreview.hostId)) {
+            throw new BotError("permission/denied");
+          }
           await this.#engine.respondConfirmation({
             scope: session.scope,
             confirmId: frame.args.confirmId,
@@ -1362,6 +1389,7 @@ export class BotWssServer {
           });
           value = { accepted: true, confirmId: frame.args.confirmId };
           break;
+        }
         case "bot/model/set": {
           const { reasoningEffort } = frame.args;
           if (reasoningEffort !== undefined) {
@@ -1713,6 +1741,7 @@ export class BotWssServer {
       skillPermissionContext,
       assertAccess,
       appConnectorActor: appConnectorAccessForSession(this.#admission, session),
+      ...(session.context.dshDispatch ? { dshSession: session } : {}),
       ...(google && googleServices?.length ? { google: {
         services: googleServices,
         ...(showGoogleHints ? { isAvailable: (service: (typeof BOT_GOOGLE_SERVICES)[number]) => {
@@ -1921,6 +1950,7 @@ export class BotWssServer {
           ...(event.sources !== undefined ? { sources: event.sources } : {}),
           ...(event.connectorHints !== undefined ? { connectorHints: event.connectorHints } : {}),
           ...(event.memoryEvents !== undefined ? { memoryEvents: event.memoryEvents } : {}),
+          ...(event.dshDispatches !== undefined ? { dshDispatches: event.dshDispatches } : {}),
           ...(event.usage !== undefined ? { usage: event.usage } : {}),
           ...(event.deliverables !== undefined ? { deliverables: event.deliverables } : {}),
           ...(event.error !== undefined ? { error: event.error } : {}),
@@ -2089,7 +2119,7 @@ export class BotWssServer {
       session.botId,
       session.accountId,
       this.#now(),
-    );
+    ).filter(item => !isDshWriteTool(item.toolName) || this.canSeeDshHost(session, item.argsPreview.hostId));
 
     if (!target) {
       return {

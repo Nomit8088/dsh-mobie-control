@@ -25,7 +25,8 @@
  * time, halted trust, or a throwing authority store all deny — never default to
  * "admit".
  */
-import { platformEpochsEqual } from "@dsh-mobile/protocol";
+import { BOT_DSH_LEASE_MAX_MS, isPlatformBase64url, platformEpochsEqual } from "@dsh-mobile/protocol";
+import { ed25519Fingerprint } from "./platform-http.js";
 export const BUSINESS_ENTRY_INVENTORY = [
     "session.list", "session.search", "session.page", "session.total", "session.cursor",
     "session.history", "session.follow", "session.create", "session.send", "session.stop",
@@ -110,6 +111,7 @@ export class PlatformAdmissionGate {
     resolveBinding;
     sharedVerified;
     leaseCurrent;
+    botDsh;
     /** Set by `stopAdmission()`; once stopping, every fresh admit/recheck denies. */
     stopped = false;
     constructor(deps) {
@@ -121,6 +123,7 @@ export class PlatformAdmissionGate {
         this.resolveBinding = deps.resolveBinding;
         this.sharedVerified = deps.sharedVerified;
         this.leaseCurrent = deps.leaseCurrent;
+        this.botDsh = deps.botDsh;
     }
     /**
      * Stop admitting new work. Called first in a host-wide lifecycle stop so the
@@ -272,6 +275,48 @@ export class PlatformAdmissionGate {
             return { admit: false, code: "authority/unavailable" };
         }
         return this.recheck(authz.principal);
+    }
+    /** Re-authorize the node against the applied exclusive policy and current signing trust. */
+    recheckBotDsh(signed) {
+        try {
+            if (this.stopped || this.authorityUnavailable() || !this.botDsh || this.halted?.() === true) {
+                return { admit: false, code: "authority/unavailable" };
+            }
+            const time = this.time?.();
+            if (!time?.trusted)
+                return { admit: false, code: "auth/time-untrusted" };
+            const leaseError = this.botDsh.leaseError(signed, time);
+            if (leaseError)
+                return { admit: false, code: leaseError };
+            const lease = signed.payload;
+            if (lease.hostId !== this.hostId || lease.hostPublicKey !== this.botDsh.hostPublicKey) {
+                return { admit: false, code: "auth/invalid" };
+            }
+            if (time.now < lease.issuedAt || time.now >= lease.expiresAt || lease.expiresAt - lease.issuedAt > BOT_DSH_LEASE_MAX_MS) {
+                return { admit: false, code: "auth/expired" };
+            }
+            const policy = this.authority.effectivePolicy();
+            if (!policy || policy.mode !== "exclusive" || time.now < policy.issuedAt || time.now >= policy.expiresAt) {
+                return { admit: false, code: "instance/mode-blocked" };
+            }
+            if (this.verified?.() !== true)
+                return { admit: false, code: "authority/unavailable" };
+            const member = policy.members.find(({ accountId }) => accountId === lease.accountId);
+            const grant = policy.botHostGrants?.find(({ accountId, nodeId }) => accountId === lease.accountId && nodeId === lease.nodeId);
+            if (policy.hostId !== lease.hostId || policy.hostStatus !== "enabled" || policy.hostApproval !== "approved"
+                || policy.exclusiveOwnerAccountId !== lease.accountId || policy.hostEpoch !== lease.authEpoch.host
+                || member?.status !== "enabled" || member.membershipEpoch !== lease.authEpoch.membership
+                || !grant || grant.grantEpoch !== lease.botHostGrantEpoch || grant.nodeKeyFingerprint !== lease.nodeKeyFingerprint
+                || !isPlatformBase64url(grant.nodePublicKey, 32) || ed25519Fingerprint(grant.nodePublicKey) !== lease.nodeKeyFingerprint
+                || grant.authEpoch.account !== lease.authEpoch.account || grant.authEpoch.host !== lease.authEpoch.host
+                || grant.authEpoch.membership !== lease.authEpoch.membership || grant.authEpoch.node !== lease.authEpoch.node) {
+                return { admit: false, code: "permission/denied" };
+            }
+            return { admit: true, expiresInMs: Math.min(lease.expiresAt, policy.expiresAt) - time.now, grant };
+        }
+        catch {
+            return { admit: false, code: "authority/unavailable" };
+        }
     }
     /** Capture a fence bound to a principal + entry for later re-checks. */
     fence(capture) {

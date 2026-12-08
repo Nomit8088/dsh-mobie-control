@@ -661,7 +661,7 @@ export class SessionService {
     return page;
   }
 
-  async create(args: { workspaceId?: string; cwd?: string; agentPreset?: string }, preserveCandidate = false): Promise<{ sessionId: string; agentPreset?: string; workspaceId?: string }> {
+  async create(args: { workspaceId?: string; cwd?: string; agentPreset?: string }, preserveCandidate = false, authorize?: () => void): Promise<{ sessionId: string; agentPreset?: string; workspaceId?: string }> {
     if (args.workspaceId !== undefined && args.cwd !== undefined) {
       // Official create rejects both (implementation-facts.md §L3); fail locally
       // so the phone gets protocol/args-invalid instead of a gateway/bad-request.
@@ -672,8 +672,10 @@ export class SessionService {
       if (args.workspaceId !== undefined) request.workspaceId = args.workspaceId;
       if (args.cwd !== undefined) request.cwd = args.cwd;
       if (args.agentPreset !== undefined) request.agentPreset = args.agentPreset;
+      authorize?.();
       const value = await this.controller.create(request);
       this.invalidateList(value.sessionId);
+      authorize?.();
       return {
         sessionId: value.sessionId,
         ...(value.agentPreset === undefined ? {} : { agentPreset: value.agentPreset }),
@@ -685,10 +687,12 @@ export class SessionService {
     }
   }
 
-  async rename(args: { sessionId: string; title: string }): Promise<{ title: string; seq: number }> {
+  async rename(args: { sessionId: string; title: string }, authorize?: () => void): Promise<{ title: string; seq: number }> {
     try {
+      authorize?.();
       const value = await this.controller.rename({ sessionId: args.sessionId, title: args.title });
       this.invalidateList(args.sessionId);
+      authorize?.();
       return value;
     } catch (error) {
       throw mapUpstreamError(error);

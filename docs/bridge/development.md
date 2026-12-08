@@ -47,6 +47,7 @@ Web 配置页展示 `.volatile()` 字段。基础设施和平台身份用 DSH pr
 | `platformControlEnabled` | 默认 `true`，启动平台控制轮询和信任刷新。 |
 | `platformPushEnabled` | 默认 `false`。启用后依赖当前平台控制、可信时间、已生效的宿主策略及同 origin Gateway 的 `push/v1`。 |
 | `platformProviderEnabled` / `platformHistoryRoot` | provider 默认关闭，启用时必须指定既有会话历史目录的绝对路径。 |
+| `botDshTailnetHost` | 可选，留空时 Bot 调度端点使用监听的 Tailnet IP。填写本机 MagicDNS 名称（必须以 `.ts.net` 结尾）后，以该名称向 Gateway 登记 `wss://<name>:<port>/mobile/bot-v1`，Bot 节点使用 `relay` 模式时必须填写。端口和 TLS 证书与 `/mobile/v3` 相同，手机业务端点不受影响。[Bot 调度协议](../shared/protocol.md#bot-dsh-调度协议) |
 | `devPreviewEnabled` / `devPreviewAllowedPorts` / `devPreviewBlockedPorts` | 宿主机本地开发预览开关（默认 `true`，仅独占模式生效）、可选允许端口/区间（默认常见前端开发端口段）及额外黑名单；配置无法绕过特权/宿主/管理/基础设施硬禁止列表。 |
 
 数据目录保存本机授权数据、主机身份、TLS 材料和管理凭据。保留该目录以维持原宿主身份。开发探针用独立 `DSH_HOME` 或 `dataDir`。

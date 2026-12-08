@@ -200,6 +200,49 @@ Bot 节点负责连接器和远程 MCP 的凭据与执行。Gateway 通过账号
    - 参见 [mac-computer-daemon.config.example.json](./mac-computer-daemon.config.example.json)（省略 `streamBindHost` 时自动探测本机 Tailscale `utun` IPv4，默认监听 `18790`；禁止放进仓库或公开目录）。
    - 使用 `node packages/mac-computer-daemon/lib/index.js --init-token` 在内盘 `~/.cetus-computer-daemon/auth.token`（`0600`）初始化共享密钥，用 `--print-spki` 核对自签 TLS SPKI 指纹。
 
+## DSH 开发主机调度（可选）
+
+开启后，获授权账号的 Bot 可以查看已显式授权的 DSH 主机、工作区和会话，并在用户逐次确认后，把任务派发给对应主机的 DSH 执行。节点只连接 Gateway 签名策略里列出的主机，并且逐次申请最长 25 秒的 `bot-dsh-lease`。节点不保存主机地址、SPKI 或手机私钥。账号授权、所有者授权与撤销见[平台协议](../../docs/shared/platform.md#bot--dsh-逐机调度授权)。
+
+在 `bots.json` 顶层配置 `dshDispatch`。节点必须同时启用平台同步，才会上报 `capabilities.dshDispatch`：
+
+```json
+{ "dshDispatch": { "enabled": true, "mode": "direct" } }
+```
+
+| 模式 | 适用环境 | 连接方式 |
+| --- | --- | --- |
+| `direct` | 运行环境有 Tailnet 路由 | 节点直接连接签名策略中的 `wss://<tailnet-host>:<port>/mobile/bot-v1`，TLS 握手阶段校验 SPKI pin，校验通过后才发送 WebSocket 升级请求。目标解析结果必须是 Tailnet 地址，节点拒绝重定向，也不尝试其他地址。 |
+| `relay` | 容器无法直连 Tailnet，宿主机可以直连（如 Colima `vz`） | 节点只在内部端口监听反向 WebSocket（`/internal/dsh-relay/v1`）。宿主机中继进程主动连入，代为建立到目标 Bridge 的连接并校验 pin，只转发不透明的文本帧。 |
+
+`relay` 模式还需要 `dshRelay`：
+
+```json
+{
+  "dshDispatch": { "enabled": true, "mode": "relay" },
+  "dshRelay": {
+    "internalListenHost": "0.0.0.0",
+    "internalListenPort": 8790,
+    "allowContainerBind": true,
+    "authTokenFile": "/etc/cetus-bot/dsh-relay.token"
+  }
+}
+```
+
+- `internalListenHost` 默认 `127.0.0.1`。只有设置 `allowContainerBind: true` 时，才允许绑定 `0.0.0.0`，供容器端口映射使用。端口不得与 `/bot/v1` 或电脑控制桥接的端口相同。编排文件只允许映射为 `"127.0.0.1:8790:8790"`，不得把该端口加入 `tailscale serve` 或 Caddy。
+- `authTokenFile` 存放 32 字节随机密钥，格式为无填充 base64url（43 个字符），可用 `node -e "console.log(require('node:crypto').randomBytes(32).toString('base64url'))"` 生成。容器内与宿主机读取同一份内容。该文件放在宿主机内盘，权限设为 `0600`。
+- 监听端使用常量时间比较校验密钥，拒绝带 `X-Forwarded-For` 或 `Forwarded` 头的升级请求，最多同时保留 8 个反向连接槽位，排队等待的拨号最多 32 个。
+
+宿主机中继在已构建 Bot Runtime 的仓库检出中运行：
+
+```bash
+DSH_TAILNET_RELAY_PORT=8790 \
+DSH_TAILNET_RELAY_AUTH_TOKEN_FILE="$HOME/.cetus-bot/dsh-relay.token" \
+  node deploy/bot-runtime/dsh-tailnet-relay.mjs
+```
+
+`DSH_TAILNET_RELAY_HOST` 可选，默认 `127.0.0.1`。中继只接受规范 `*.ts.net` 目标和 43 字符 base64url SPKI pin，解析结果必须是 Tailnet 地址。TLS 握手阶段证书不匹配时，中继不发送 HTTP 请求。退权、超时或取消时，中继立即关闭对应的目标套接字。因此使用 relay 模式的 Bridge 须设置 `botDshTailnetHost`，向 Gateway 登记 MagicDNS 名称。[中继实现](dsh-tailnet-relay.mjs) · [传输测试](../../packages/bot-runtime/test/dsh-transport.test.mjs)
+
 ## 一致性在线备份与恢复
 
 使用 Node 24 内置 `node:sqlite` 对运行中的 `ledger.sqlite` 与 `mastra.sqlite` 生成一致性快照并执行 `PRAGMA integrity_check`：

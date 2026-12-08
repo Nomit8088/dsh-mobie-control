@@ -1,12 +1,14 @@
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { BOT_CAP_CTEAM_CONNECTION, BOT_CAP_GITLAB_CONNECTION, BOT_CAP_OBSIDIAN_CONNECTION, BotError, } from "@dsh-mobile/protocol";
+import { BOT_CAP_CTEAM_CONNECTION, BOT_CAP_DSH_DISPATCH, BOT_CAP_GITLAB_CONNECTION, BOT_CAP_OBSIDIAN_CONNECTION, BotError, } from "@dsh-mobile/protocol";
 import { BotAdmissionController, } from "./admission.js";
 import { BotBrowserManager, } from "./capabilities/browser.js";
 import { BotSandboxFs } from "./capabilities/sandbox-fs.js";
 import { resolveBotSearchOptions } from "./capabilities/search.js";
-import { projectUserBotDescriptor, resolveBotBrowserConfig, resolveBotComputerConfig, resolveBotSkillsConfig, validateBotRuntimeConfig, } from "./config.js";
+import { projectUserBotDescriptor, resolveBotBrowserConfig, resolveBotComputerConfig, resolveBotSkillsConfig, resolveDshRelayConfig, validateBotRuntimeConfig, } from "./config.js";
 import { ComputerBridgeServer } from "./computer-bridge.js";
+import { BotDshDispatch } from "./dsh-dispatch.js";
+import { DshTailnetRelayServer, openDirectDshSocket } from "./dsh-transport.js";
 import { BotConnectorStatusRegistry, } from "./connector-status.js";
 import { MastraEngine } from "./engine/mastra-engine.js";
 import { BotGoogleConnections } from "./google-connections.js";
@@ -72,6 +74,9 @@ export * from "./transport.js";
  */
 export function createBotRuntimeServer(options) {
     const config = validateBotRuntimeConfig(options.config);
+    const dshEnabled = config.dshDispatch?.enabled === true && options.platformSync?.enabled === true;
+    const relayConfig = dshEnabled ? resolveDshRelayConfig(config) : null;
+    const dshRelay = relayConfig ? new DshTailnetRelayServer(relayConfig) : null;
     mkdirSync(config.dataDir, { recursive: true });
     const ledger = new BotLedger(options.ledgerDbPath ?? join(config.dataDir, "ledger.sqlite"));
     const sandbox = new BotSandboxFs(config.dataDir, options.sandboxLimits);
@@ -148,6 +153,7 @@ export function createBotRuntimeServer(options) {
             ...(configuredAppConnectors.has("cteam") ? { cteamConnector: true } : {}),
             ...(configuredAppConnectors.has("obsidian") ? { obsidianConnector: true } : {}),
             ...(computerBridge ? { computer: true } : {}),
+            ...(dshEnabled ? { dshDispatch: true } : {}),
         };
     };
     let serverRef = null;
@@ -206,6 +212,9 @@ export function createBotRuntimeServer(options) {
                 permissions: scope.permissions,
                 configuredConnectors: configuredSkillConnectors,
                 isConnectorAuthorized: id => {
+                    if (id === "dsh")
+                        return caps.includes(BOT_CAP_DSH_DISPATCH) && ledger.getDshDispatchSettings(scope.botId, scope.accountId).enabled
+                            && (ledger.getSignedPolicy()?.payload.accountPolicies.find(policy => policy.accountId === scope.accountId)?.dshHosts?.length ?? 0) > 0;
                     if (isAppConnector(id))
                         return appConnections?.status(actor, id)?.status === "connected";
                     return options.isSkillConnectorAuthorized?.(id, scope) ?? configuredSkillConnectors.has(id);
@@ -232,6 +241,14 @@ export function createBotRuntimeServer(options) {
     const cli = options.cli && new BotCliConnections(options.cli, ledger.cli, sandbox, config.platformId, config.platformOrigin, assertConnectorsAccess, () => getTime().now);
     const mcp = options.mcp && new BotMcpConnections(options.mcp, ledger.mcp, config.platformId, config.platformOrigin, assertConnectorsAccess, () => getTime().now);
     const mail = options.mail && new BotMailConnections(options.mail, ledger.mail, config.platformId, config.platformOrigin, assertConnectorsAccess, () => getTime().now);
+    const dshDispatch = dshEnabled ? new BotDshDispatch({ admission, ledger, nodeKeyPair: options.nodeKeyPair,
+        dial: options.dshDialer ?? (dshRelay ? dshRelay.dial.bind(dshRelay) : openDirectDshSocket),
+        issueLease: (body, signal) => {
+            if (!platformSyncRef)
+                throw new BotError("dsh/unavailable");
+            return platformSyncRef.issueDshLease(body, signal);
+        },
+    }) : undefined;
     const engine = new MastraEngine({
         config,
         ledger,
@@ -242,6 +259,7 @@ export function createBotRuntimeServer(options) {
         computerBridge: computerBridge ?? undefined,
         skillManager: skills,
         appConnections,
+        dshDispatch,
         scheduledGoogle: google,
         scheduledMail: mail,
         configuredSkillConnectors,
@@ -284,6 +302,12 @@ export function createBotRuntimeServer(options) {
                 return item ? [item] : [];
             });
         });
+    if (dshDispatch)
+        connectorStatusRegistry.registerDshProvider(({ session }) => {
+            const { enabled, count } = dshDispatch.status(session);
+            return [{ id: "dsh", label: "DSH development hosts", status: count === 0 ? "available_unconnected" : enabled ? "connected" : "disabled_for_bot",
+                    detail: `${count} explicitly granted. Check list_hosts for reachability.` }];
+        });
     for (const provider of options.connectorStatusProviders ?? []) {
         connectorStatusRegistry.registerProvider(provider);
     }
@@ -294,10 +318,13 @@ export function createBotRuntimeServer(options) {
         mcp,
         mail,
         appConnections,
+        dshDispatch,
         computer: computerBridge ?? undefined,
         skills,
         connectorStatusRegistry,
         isSkillConnectorAuthorized: (id, session) => {
+            if (id === "dsh")
+                return dshDispatch?.usable(session) === true;
             if (isAppConnector(id))
                 return Boolean(appConnections?.status(appConnectorAccessForSession(admission, session), id)?.status === "connected");
             return options.isSkillConnectorAuthorized?.(id, session) ?? configuredSkillConnectors.has(id);
@@ -392,6 +419,8 @@ export function createBotRuntimeServer(options) {
                 return projectUserBotDescriptor(definition, allowed, caps);
             },
             onPolicyApplied: async (diff) => {
+                dshDispatch?.enforcePolicy();
+                server.invalidateConnectorContexts(new Set(diff.dshDispatchDisabledAccounts));
                 const connectorRevocations = new Set([
                     ...diff.connectorsDisabledAccounts,
                     ...diff.enterpriseConnectorsDisabledAccounts,
@@ -439,6 +468,7 @@ export function createBotRuntimeServer(options) {
                 await cleanup;
             },
             onLoginRevoked: async (revocation) => {
+                dshDispatch?.enforcePolicy();
                 // Single login revocation affects ONLY connections using that loginSessionId;
                 // account-level schedules MUST remain intact!
                 if (computerBridge && revocation.accountId === computerBridge.ownerAccountId) {
@@ -467,6 +497,7 @@ export function createBotRuntimeServer(options) {
         modelCatalog,
         browser,
         computerBridge,
+        dshRelay,
         skills,
         connectorStatusRegistry,
         admission,
@@ -483,6 +514,7 @@ export function createBotRuntimeServer(options) {
             if (computerBridge) {
                 await computerBridge.listen();
             }
+            await dshRelay?.listen();
             const listening = await server.listen();
             if (platformSyncRef && options.platformSync?.autoStart !== false) {
                 platformSyncRef.start();
@@ -491,6 +523,8 @@ export function createBotRuntimeServer(options) {
         },
         async stop() {
             unsubscribeComputerBridgeEngine?.();
+            dshDispatch?.close();
+            await dshRelay?.close();
             modelCatalog.stop();
             if (platformSyncRef) {
                 await platformSyncRef.stop();

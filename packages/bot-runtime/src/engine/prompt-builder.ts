@@ -34,6 +34,7 @@ export interface AgentPromptInput {
   readonly webGuidance?: string;
   readonly attachmentGuidance?: string;
   readonly computerGuidance?: string;
+  readonly dshGuidance?: string;
   readonly unattended?: boolean;
 }
 
@@ -195,6 +196,7 @@ export function buildAgentSystemPrompt(input: AgentPromptInput): string {
   if (input.webGuidance) scenarioLines.push(input.webGuidance);
   if (input.attachmentGuidance) scenarioLines.push(input.attachmentGuidance);
   if (input.computerGuidance) scenarioLines.push(input.computerGuidance);
+  if (input.dshGuidance && !input.unattended) scenarioLines.push(input.dshGuidance);
   if (input.unattended) {
     scenarioLines.push(
       "Unattended Scheduled Run: No human user is actively watching to approve confirmations. " +

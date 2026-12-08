@@ -24,6 +24,7 @@ import {
   BOT_CAP_CONFIRMATIONS,
   BOT_CAP_CORE,
   BOT_CAP_CTEAM_CONNECTION,
+  BOT_CAP_DSH_DISPATCH,
   BOT_CAP_GITLAB_CONNECTION,
   BOT_CAP_GOOGLE_CONNECTION,
   BOT_CAP_OBSIDIAN_CONNECTION,
@@ -306,6 +307,7 @@ async function createBotTestHarness(t, options = {}) {
         case "bot/gitlab/connection":
         case "bot/cteam/connection":
         case "bot/obsidian/connection":
+        case "bot/dsh/connection":
           return options.appConnections?.handle(clientFrame, replyOk, replyErr);
         case "bot/schedule/list":
           return replyOk({ schedules });
@@ -595,6 +597,78 @@ async function createBotTestHarness(t, options = {}) {
     replaceLogin: () => { authorizedSession = { ...session, loginSessionId: `ls_${b64urlEncode(randomBytes(16))}` }; },
   };
 }
+
+test("Bot DSH needs the negotiated marker and uses the current Bot socket for its own switch", async t => {
+  const legacy = await createBotTestHarness(t, { appConnections: { caps: [BOT_CAP_DSH_DISPATCH] } });
+  await legacy.store.openBot(legacy.nodeId, legacy.botId);
+  const oldContext = legacy.store.getSnapshot().active.context;
+  assert.ok(BOT_CLIENT_CAPS.includes(BOT_CAP_DSH_DISPATCH));
+  assert.equal(legacy.store.isCurrentDshConnection(oldContext), false);
+  await assert.rejects(legacy.store.dshConnection(oldContext, { action: "list" }), { code: "capability/unavailable" });
+  assert.equal(legacy.rpcCalls.some(call => call.method === "bot/dsh/connection"), false);
+
+  const hosts = [{ hostId: "h_" + "c".repeat(32), displayName: "Studio", displayAlias: null, online: true }];
+  let botEnabled = false;
+  let replyLater;
+  let defer = false;
+  const current = await createBotTestHarness(t, { appConnections: {
+    caps: [BOT_CAP_DSH_DISPATCH], markers: { dshDispatch: true },
+    handle: ({ args }, reply) => {
+      if (args.action === "toggle") botEnabled = args.botEnabled;
+      const response = { botEnabled, hosts };
+      if (defer) replyLater = () => reply(response);
+      else reply(response);
+    },
+  } });
+  await current.store.openBot(current.nodeId, current.botId);
+  const context = current.store.getSnapshot().active.context;
+  assert.equal(current.store.isCurrentDshConnection(context), true);
+  assert.deepEqual(await current.store.dshConnection(context, { action: "list" }), { botEnabled: false, hosts });
+  assert.deepEqual(await current.store.dshConnection(context, { action: "toggle", botEnabled: true }), { botEnabled: true, hosts });
+  assert.deepEqual(current.rpcCalls.filter(call => call.method === "bot/dsh/connection").map(call => call.args),
+    [{ action: "list" }, { action: "toggle", botEnabled: true }]);
+  defer = true;
+  const late = current.store.dshConnection(context, { action: "list" });
+  await waitFor(() => !!replyLater);
+  current.bumpGeneration();
+  replyLater();
+  await assert.rejects(late);
+  assert.equal(current.store.isCurrentDshConnection(context), false);
+});
+
+test("Bot DSH confirmations are one-shot and receipts project from terminal and history without entering cache", async t => {
+  const h = await createBotTestHarness(t, { appConnections: {
+    caps: [BOT_CAP_DSH_DISPATCH], markers: { dshDispatch: true },
+  } });
+  await h.store.openBot(h.nodeId, h.botId);
+  const receipt = { hostId: "h_" + "c".repeat(32), hostName: "Studio", workspaceName: "Repo", sessionId: "session-42" };
+  const now = Date.now();
+  const confirmation = { confirmId: "c_dsh", turnId: "turn_dsh", toolCallId: "call_dsh", toolName: "bot_dsh_dispatch",
+    title: "Confirm", summary: "Studio", argsDigest: "c".repeat(64), createdAt: now, expiresAt: now + 60_000,
+    argsPreview: { ...receipt, action: "send_to_session", sessionName: "Tests", instruction: "Run the tests" } };
+  for (const sock of h.activeSockets) {
+    sock.send(encodeBotFrame({ t: "bot/confirm/request", turnId: "turn_dsh", threadId: "thr_main", seq: 1, confirmation }));
+  }
+  await waitFor(() => h.store.getSnapshot().active?.pendingConfirmations.length === 1);
+  assert.equal(await h.store.respondConfirmation("c_dsh", { approved: true, grantScope: "turn" }), false);
+  assert.equal(h.rpcCalls.some(call => call.method === "bot/confirm/respond"), false);
+  assert.equal(await h.store.respondConfirmation("c_dsh", { approved: true }), true);
+  for (const sock of h.activeSockets) {
+    sock.send(encodeBotFrame({ t: "bot/turn/terminal", turnId: "turn_dsh", requestId: "req_dsh", threadId: "thr_main",
+      seq: 2, status: "completed", dshDispatches: [receipt], finishedAt: now + 1 }));
+  }
+  await waitFor(() => h.store.getSnapshot().active?.messages.some(message => message.dshDispatches?.length));
+  assert.deepEqual(h.store.getSnapshot().active.messages.at(-1).dshDispatches, [receipt]);
+  await h.cache.flush();
+  assert.equal(JSON.stringify(h.cache.getActiveHistory(h.nodeId, h.botId)).includes(receipt.sessionId), false);
+
+  h.history[0].dshDispatches = [receipt];
+  await h.store.reconnectActive();
+  assert.deepEqual(h.store.getSnapshot().active.messages[0].dshDispatches, [receipt]);
+  delete h.history[0].dshDispatches;
+  await h.store.reconnectActive();
+  assert.equal(h.store.getSnapshot().active.messages[0].dshDispatches, undefined);
+});
 
 test("Google RPC requires the configured node marker even when an old node echoes the capability", async t => {
   const h = await createBotTestHarness(t, { google: { cap: true, marker: false } });

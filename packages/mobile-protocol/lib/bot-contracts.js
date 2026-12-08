@@ -1,6 +1,7 @@
 /** Shared Bot identities, signed envelopes, and business data types. */
 import {} from "./bot-cli-connectors.js";
 import {} from "./bot-computer.js";
+import { BOT_DSH_MAX_HOSTS, checkBotDshHostSummary } from "./bot-dsh.js";
 import {} from "./bot-mail.js";
 import {} from "./bot-mcp.js";
 import {} from "./bot-memory.js";
@@ -9,7 +10,7 @@ import {} from "./bot-threads.js";
 import {} from "./bot-turn-sources.js";
 import { platformDataSnapshot, platformParseData } from "./platform-data.js";
 import { checkPlatformWindow, platformCanonicalJson } from "./platform-sign.js";
-import { PLATFORM_CHALLENGE_LIFETIME_MS, PLATFORM_MAX_LIFETIME_MS, PLATFORM_MAX_REVOCATIONS, PLATFORM_REPLAY_RETENTION_MS, isPlatformBase64url, isPublicPlatformOrigin, platformExact, platformInteger, } from "./platform.js";
+import { PLATFORM_CHALLENGE_LIFETIME_MS, PLATFORM_MAX_LIFETIME_MS, PLATFORM_MAX_REVOCATIONS, PLATFORM_REPLAY_RETENTION_MS, isBotNodeId, isPlatformBase64url, isPublicPlatformOrigin, platformExact, platformInteger, } from "./platform.js";
 import { isTailnetHost } from "./tailnet.js";
 import { authorizeTrustKey, parseTrustKeyset } from "./trust-keys.js";
 import { b64urlDecode, utf8 } from "./util.js";
@@ -160,6 +161,10 @@ export const BOT_ERROR_DEFINITIONS = {
     "auth/node-key-mismatch": { retryable: false, message: "node proof does not match attested nodePublicKey" },
     "auth/time-untrusted": { retryable: true, message: "trusted authority clock unavailable" },
     "permission/denied": { retryable: false, message: "bot authorization denied or revoked" },
+    "dsh/unavailable": { retryable: true, message: "DSH dispatch is unavailable" },
+    "dsh/host-offline": { retryable: true, message: "the authorized DSH host is offline or unreachable" },
+    "dsh/target-changed": { retryable: false, message: "the DSH grant or target changed; select it again and request a new confirmation" },
+    "dsh/result-unknown": { retryable: false, message: "DSH did not confirm the result; check the original host and session before retrying" },
     "personal/settings-conflict": { retryable: false, message: "personal bot instructions changed since they were loaded" },
     "google/connection-conflict": { retryable: false, message: "Google connection changed since it was loaded" },
     "cli/connection-conflict": { retryable: false, message: "CLI connection changed since it was loaded" },
@@ -493,7 +498,7 @@ export const nullable = (check) => v => v === null || check(v);
 export const positiveInt = v => platformInteger(v) && v > 0;
 export const shortText = v => typeof v === "string" && v.length > 0 && v.length <= 512 && !/[\p{Cc}\p{Cs}]/u.test(v);
 const prefixedId = (prefix) => v => typeof v === "string" && v.startsWith(prefix) && isPlatformBase64url(v.slice(prefix.length), 16);
-export const isBotNodeId = (v) => typeof v === "string" && /^bn_[0-9a-f]{32}$/.test(v);
+export { isBotNodeId };
 export const isBotId = (v) => typeof v === "string" && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(v);
 export const isBotBindingId = (v) => typeof v === "string" && /^bb_[0-9a-f]{32}$/.test(v);
 export const isAccountId = prefixedId("acc_");
@@ -668,6 +673,7 @@ export const checkBotNodeCapabilitiesReport = v => isPlainRecord(v) && platformE
     ...(Object.hasOwn(v, "gitlabConnector") ? { gitlabConnector: isBool } : {}),
     ...(Object.hasOwn(v, "cteamConnector") ? { cteamConnector: isBool } : {}),
     ...(Object.hasOwn(v, "obsidianConnector") ? { obsidianConnector: isBool } : {}),
+    ...(Object.hasOwn(v, "dshDispatch") ? { dshDispatch: isBool } : {}),
 });
 export const checkBotAccountPermissions = v => isPlainRecord(v) && platformExact(v, {
     search: isBool,
@@ -677,6 +683,7 @@ export const checkBotAccountPermissions = v => isPlainRecord(v) && platformExact
     ...(Object.hasOwn(v, "computer") ? { computer: isBool } : {}),
     ...(Object.hasOwn(v, "enterpriseConnectors") ? { enterpriseConnectors: isBool } : {}),
     ...(Object.hasOwn(v, "intranetConnectors") ? { intranetConnectors: isBool } : {}),
+    ...(Object.hasOwn(v, "dshDispatch") ? { dshDispatch: isBool } : {}),
 });
 export const checkBotAccountQuotas = v => platformExact(v, {
     maxDailyTokens: boundedInt(BOT_QUOTA_BOUNDS.maxDailyTokens.min, BOT_QUOTA_BOUNDS.maxDailyTokens.max),
@@ -688,7 +695,7 @@ export const checkBotAccountQuotas = v => platformExact(v, {
     minScheduleIntervalSec: boundedInt(BOT_QUOTA_BOUNDS.minScheduleIntervalSec.min, BOT_QUOTA_BOUNDS.minScheduleIntervalSec.max),
 });
 export const checkBotAccountPolicyEntry = v => {
-    if (!platformExact(v, {
+    if (!isPlainRecord(v) || !platformExact(v, {
         accountId: isAccountId,
         status: oneOf(["enabled", "disabled"]),
         permissions: checkBotAccountPermissions,
@@ -696,11 +703,15 @@ export const checkBotAccountPolicyEntry = v => {
         defaultModel: nullable(isModelId),
         quotas: checkBotAccountQuotas,
         policyRevision: positiveInt,
+        ...(Object.hasOwn(v, "dshHosts") ? {
+            dshHosts: checkArray(checkBotDshHostSummary, host => host.hostId, BOT_DSH_MAX_HOSTS),
+        } : {}),
     })) {
         return false;
     }
     const entry = v;
-    return entry.defaultModel === null || entry.allowedModels.includes(entry.defaultModel);
+    return (entry.defaultModel === null || entry.allowedModels.includes(entry.defaultModel))
+        && (!entry.dshHosts?.length || (entry.status === "enabled" && entry.permissions.dshDispatch === true));
 };
 export const parseBotModelMetadata = (v) => platformParseData(v, checkBotModelMetadata);
 export const parseBotNodeCapabilitiesReport = (v) => platformParseData(v, checkBotNodeCapabilitiesReport);

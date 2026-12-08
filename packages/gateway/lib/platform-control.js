@@ -6,10 +6,12 @@ import { isVerifiedControlFixture } from "./platform-control-test-capability.js"
 import { overlayView, queueOverlayRevocation } from "./platform-overlay.js";
 import { ControlSyncPendingError, controlAckResultDigest, createControlOperation, digestCheck, hostAliasMaxLength, hostIdCheck, increment, normalizeDisplayAlias, parseStoredGrant, parseStoredHost, parseStoredOperation, parseStoredPhone, parseStoredRevocation, parseStoredSnapshot, phoneAliasMaxLength, prefixedId, sessionInventoryLifetimeMs, controlAckWaitMs, verifyAckShape, } from "./platform-control-helpers.js";
 import { assembleHostPolicySnapshot, evaluateLeaseSubject } from "./platform-control-policy.js";
+import { PlatformBotDsh } from "./platform-bot-dsh.js";
 export { CONTROL_SCHEMA } from "./platform-control-schema.js";
 export { ControlSyncPendingError, controlAckResultDigest, phoneAliasMaxLength, hostAliasMaxLength, };
 /** Phase B control authority. Route handlers must verify current login and PoP within the outer transaction. */
 export class PlatformControl {
+    botDsh;
     store;
     domains;
     fixture;
@@ -27,6 +29,7 @@ export class PlatformControl {
         this.fixture = fixture;
         this.policySigningDeadline = policySigningDeadline;
         this.onPhoneChanged = onPhoneChanged;
+        this.botDsh = new PlatformBotDsh(store, (now, hostId, restrictive) => this.queuePolicy(now, this.host(hostId), restrictive));
     }
     get(sql, ...parameters) {
         return this.store.db.prepare(sql).get(...parameters);
@@ -85,8 +88,21 @@ export class PlatformControl {
                 const updated = parsePlatformInstance({ ...host, displayName: input.displayName, description: input.description,
                     osVersion: input.osVersion, dshVersion: input.dshVersion, bridgeVersion: input.bridgeVersion, updatedAt: now });
                 requirePlatform(updated);
-                this.domains.report(host.hostId, input.fixedOwnerDomainId, input.endpoint);
+                const hasEndpointReport = input.fixedOwnerDomainId !== undefined || input.endpoint !== undefined || input.botDshEndpoint !== undefined;
+                if (hasEndpointReport)
+                    this.domains.report(host.hostId, input.fixedOwnerDomainId, input.endpoint);
                 this.writeHost(updated);
+                // Bridge starts with a metadata-only registration while it binds the listener.
+                const endpointChanged = hasEndpointReport && this.botDsh.reportEndpoint(host.hostId, input.botDshEndpoint, input.endpoint);
+                if (endpointChanged)
+                    this.botDsh.reconcile(now, { hostId: host.hostId }, true, true);
+                if (endpointChanged) {
+                    this.botDsh.refreshNodeForHost(host.hostId, now, true, input.botDshEndpoint === undefined);
+                    return this.host(host.hostId);
+                }
+                if (updated.displayName !== host.displayName && this.botDsh.hasEnabledGrant(host.hostId)) {
+                    this.botDsh.refreshNodeForHost(host.hostId, now, false);
+                }
                 return updated;
             }
             const host = parsePlatformInstance({ schemaVersion: 1, hostId: input.hostId, publicKey: input.publicKey, hostKeyFingerprint,
@@ -97,6 +113,7 @@ export class PlatformControl {
             requirePlatform(host);
             this.run('INSERT INTO platform_control_hosts(host_id,entity) VALUES(?,?)', host.hostId, platformCanonicalJson(host));
             this.domains.report(host.hostId, input.fixedOwnerDomainId, input.endpoint);
+            this.botDsh.reportEndpoint(host.hostId, input.botDshEndpoint, input.endpoint);
             this.store.audit(now, 'instance.register', host.hostId, host.hostId);
             return host;
         });
@@ -108,7 +125,12 @@ export class PlatformControl {
             const result = this.store.db.prepare('UPDATE platform_control_hosts SET display_alias=? WHERE host_id=?').run(alias, hostId);
             requirePlatform(result.changes === 1, 'resource/not-found');
             this.store.audit(now, 'instance.alias.set', accountId, hostId);
+            if (this.botDsh.hasEnabledGrant(hostId))
+                this.botDsh.refreshNodeForHost(hostId, now, false);
         });
+    }
+    setBotDshGrant(accountId, input) {
+        return this.store.transaction(now => this.botDsh.setGrant(accountId, input, now, () => this.requireSettled(this.host(input.hostId))));
     }
     registerPhone(accountId, input) {
         return this.store.transaction(now => {
@@ -671,6 +693,11 @@ export class PlatformControl {
         const hostOnly = operation.type === 'instance.mode.set' || operation.type === 'session.owner.assign';
         if (status === 'blocked')
             return this.insertOperation({ ...operation, status, error: 'instance/mode-blocked' }, host.hostId);
+        if (operation.type === 'instance.mode.set' || operation.type === 'instance.approval.set'
+            || operation.type === 'instance.status.set' || operation.type === 'instance.member.set') {
+            this.botDsh.reconcile(now, { hostId: host.hostId }, false);
+            this.botDsh.refreshNodeForHost(host.hostId, now, true);
+        }
         if (!hostOnly && host.mode === null && !snapshotNeeded)
             return this.insertOperation(this.localResult(operation), host.hostId);
         const snapshot = snapshotNeeded && !restrictive ? this.buildSnapshot(host, operation.desiredRevision, now, allowance) : null;
@@ -814,6 +841,7 @@ export class PlatformControl {
             revokedLoginSessions,
             fixedOwnerDomainId: this.domains.claim(host.hostId)?.domain_id,
             policySigningDeadline: this.policySigningDeadline(),
+            botHostGrants: this.botDsh.hostGrants(host.hostId),
         });
     }
     persistSnapshot(snapshot) {
@@ -861,6 +889,7 @@ export class PlatformControl {
                     queueOverlayRevocation(this.store, phone.registration_id, now);
                 }
             }
+            this.botDsh.reconcile(now, { accountId }, false);
             const projection = account.status === 'active' ? { account: accountId } : { deniedAccount: accountId };
             for (const row of this.all(`SELECT host_id FROM platform_control_members WHERE account_id=? ORDER BY host_id`, accountId)) {
                 this.queuePolicy(now, this.host(row.host_id), true, projection, parentOperationId);
@@ -1110,6 +1139,7 @@ export class PlatformControl {
             const { resultDigest, ...result } = ack;
             requirePlatform(resultDigest === controlAckResultDigest(hostId, delivery, result), 'operation/conflict');
             let operation = delivery.kind === 'operation' ? this.storedOperation(delivery.operationId) : null;
+            const hadDshOwner = this.botDsh.hasAppliedOwner(hostId, now);
             const body = platformCanonicalJson(ack);
             if (row.ack === body)
                 return { delivery, ack, operation };
@@ -1186,6 +1216,9 @@ export class PlatformControl {
                 this.run('UPDATE platform_control_hosts SET consumed_cursor=? WHERE host_id=?', row.cursor, hostId);
             host.updatedAt = now;
             this.writeHost(host);
+            const hasDshOwner = this.botDsh.hasAppliedOwner(hostId, now);
+            if (hadDshOwner !== hasDshOwner)
+                this.botDsh.refreshNodeForHost(hostId, now, !hasDshOwner);
             this.store.audit(now, 'control.ack', hostId, delivery.operationId, ack.status);
             this.cleanupRevocations(hostId, now);
             return { delivery, ack, operation };

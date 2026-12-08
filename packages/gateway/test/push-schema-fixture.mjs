@@ -1,5 +1,10 @@
 // Reconstruct historical databases from the initialized current schema.
+export function removeBotDshSchema(db) {
+  db.exec('DROP TABLE IF EXISTS platform_bot_host_grants; DROP TABLE IF EXISTS platform_bot_dsh_endpoints;');
+}
+
 export function removePersonalBotSchema(db) {
+  removeBotDshSchema(db);
   db.exec(`DROP TABLE IF EXISTS platform_bot_account_usage; DROP TABLE IF EXISTS platform_bot_account_policies;
     DROP TABLE IF EXISTS platform_bot_node_catalogs; DROP TABLE IF EXISTS platform_bot_personal_operations;
     DROP TABLE IF EXISTS platform_bot_personal_items; DROP TABLE IF EXISTS platform_bot_personal_nodes;

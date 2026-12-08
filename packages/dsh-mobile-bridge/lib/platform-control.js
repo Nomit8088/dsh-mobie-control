@@ -101,6 +101,7 @@ export class PlatformControlClient {
             bridgeVersion: input.bridgeVersion,
             ...(input.fixedOwnerDomainId ? { fixedOwnerDomainId: input.fixedOwnerDomainId } : {}),
             ...(input.endpoint ? { endpoint: input.endpoint } : {}),
+            ...(input.botDshEndpoint ? { botDshEndpoint: input.botDshEndpoint } : {}),
         };
         const { headers, body } = await signPlatformRequest(this.transport, this.signer, {
             method: "POST",
@@ -110,6 +111,19 @@ export class PlatformControlClient {
         });
         const response = await this.transport.send({ method: "POST", path: "/api/v1/bridge/registrations", headers, body });
         if (response.status !== 202 && response.status !== 200) {
+            if (input.botDshEndpoint && response.status === 400) {
+                // Old Gateway exact-schema validation reports unknown fields as request/invalid.
+                let failure;
+                try {
+                    failure = response.json();
+                }
+                catch { /* preserve the original error */ }
+                if (failure && typeof failure === "object" && Object.keys(failure).length === 1
+                    && failure.error === "request/invalid") {
+                    const { botDshEndpoint: _unsupported, ...legacy } = input;
+                    return this.registerHost(legacy); // A new proof binds the changed request body.
+                }
+            }
             throw new Error(`control: host registration failed (${response.status}) ${response.text}`);
         }
         return response.json();

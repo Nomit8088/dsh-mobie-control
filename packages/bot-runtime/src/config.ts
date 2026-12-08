@@ -206,6 +206,36 @@ export interface ResolvedBotComputerConfig {
   readonly execEnabled: boolean;
 }
 
+export interface BotDshRelayConfig {
+  readonly internalListenHost?: string;
+  readonly internalListenPort: number;
+  readonly allowContainerBind?: boolean;
+  readonly authTokenFile: string;
+}
+
+export interface BotDshDispatchConfig {
+  readonly enabled: boolean;
+  readonly mode?: "direct" | "relay";
+}
+
+export function resolveDshRelayConfig(config: BotRuntimeConfig) {
+  const raw = config.dshRelay;
+  if (config.dshDispatch?.enabled !== true || config.dshDispatch.mode !== "relay") return null;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new BotError("protocol/args-invalid", "relay mode requires dshRelay");
+  const host = raw.internalListenHost ?? "127.0.0.1";
+  const port = raw.internalListenPort;
+  if ((raw.allowContainerBind !== undefined && typeof raw.allowContainerBind !== "boolean") || !isAllowedComputerListenHost(host, raw.allowContainerBind)) {
+    throw new BotError("protocol/args-invalid", "dshRelay requires loopback, or explicit container binding");
+  }
+  if (!Number.isInteger(port) || port < 1024 || port > 65535 || port === config.listenPort || port === config.computer?.internalListenPort) {
+    throw new BotError("protocol/args-invalid", "dshRelay requires a separate unprivileged internal port");
+  }
+  if (typeof raw.authTokenFile !== "string" || !isAbsolute(raw.authTokenFile)) throw new BotError("protocol/args-invalid", "dshRelay requires an absolute token file path");
+  const authToken = readFileSync(raw.authTokenFile, "utf8").trim();
+  if (!isPlatformBase64url(authToken, 32)) throw new BotError("protocol/args-invalid", "dshRelay requires a 32-byte base64url token");
+  return { host, port, authToken, allowContainerBind: raw.allowContainerBind };
+}
+
 export interface PublicMcpServerConfig {
   readonly name: string;
   readonly url: string;
@@ -250,6 +280,8 @@ export interface BotRuntimeConfig {
   readonly browser?: Partial<BotBrowserConfig>;
   /** Admin-only Mac mini host computer control reverse bridge configuration (loopback-only). */
   readonly computer?: BotComputerConfig;
+  readonly dshDispatch?: BotDshDispatchConfig;
+  readonly dshRelay?: BotDshRelayConfig;
   readonly intranetHostAllowlist?: readonly IntranetHostRule[];
   readonly gitlab?: { readonly enabled: boolean; readonly maxInstancesPerAccount?: number };
   readonly cteam?: { readonly enabled: boolean; readonly baseUrl: string; readonly openApi?: BotCTeamOpenApi };
@@ -895,6 +927,12 @@ export function validateBotRuntimeConfig(config: BotRuntimeConfig): BotRuntimeCo
     resolveBotComputerConfig(config);
   }
 
+  const dsh = config.dshDispatch;
+  if (dsh !== undefined && (!dsh || typeof dsh !== "object" || Array.isArray(dsh) || typeof dsh.enabled !== "boolean"
+    || (dsh.mode !== undefined && dsh.mode !== "direct" && dsh.mode !== "relay"))) {
+    throw new BotError("protocol/args-invalid", "dshDispatch requires an enabled flag and a direct or relay mode");
+  }
+  resolveDshRelayConfig(config);
   validateConnectorConfig(config);
 
   // Keep BOT_MODEL_INPUT_MODALITIES and BOT_REASONING_EFFORTS referenced for compile-time consistency

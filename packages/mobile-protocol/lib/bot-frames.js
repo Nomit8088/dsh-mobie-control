@@ -9,6 +9,7 @@ import { BOT_CAP_CLI_CONNECTORS, isBotCliConnectorsContext, parseBotCliConnectio
 import { BOT_CAP_MCP_CONNECTIONS, isBotMcpConnectionsContext, parseBotMcpConnectionRequest, } from "./bot-mcp.js";
 import { BOT_CAP_MAIL_CONNECTION, isBotMailConnectionContext, parseBotMailConnectionRequest, } from "./bot-mail.js";
 import { BOT_CAP_CTEAM_CONNECTION, BOT_CAP_GITLAB_CONNECTION, BOT_CAP_OBSIDIAN_CONNECTION, parseBotCTeamConnectionRequest, parseBotGitLabConnectionRequest, parseBotObsidianConnectionRequest, } from "./bot-app-connections.js";
+import { BOT_CAP_DSH_DISPATCH, parseBotDshDispatches, parseBotDshConnectionRequest, } from "./bot-dsh.js";
 import { BOT_CAP_COMPUTER, checkBotComputerStateFrame, isBotComputerContext, parseBotComputerControlArgs, parseBotComputerSettingsSetArgs, parseBotComputerStreamCloseArgs, } from "./bot-computer.js";
 import { BOT_CAP_TURN_SOURCES, isBotConnectorHints, isBotTurnSources, } from "./bot-turn-sources.js";
 import { platformParseData } from "./platform-data.js";
@@ -46,6 +47,7 @@ export const BOT_RPC_METHODS = [
     "bot/gitlab/connection",
     "bot/cteam/connection",
     "bot/obsidian/connection",
+    "bot/dsh/connection",
     "bot/computer/status",
     "bot/computer/stream/open",
     "bot/computer/stream/close",
@@ -294,7 +296,7 @@ const checkBotChatFeatures = v => platformExact(v, {
 const checkBotContextV1 = v => {
     if (!isPlainRecord(v))
         return false;
-    const { modelEfforts, selectedReasoningEffort, googleConnection, cliConnectors, mcpConnections, mailConnection, gitlabConnection, cteamConnection, obsidianConnection, computer, chatFeatures, turnStatus, recentHistory, turnSources, memory, threadsSummary, agentProfile, skills, ...rest } = v;
+    const { modelEfforts, selectedReasoningEffort, googleConnection, cliConnectors, mcpConnections, mailConnection, gitlabConnection, cteamConnection, obsidianConnection, dshDispatch, computer, chatFeatures, turnStatus, recentHistory, turnSources, memory, threadsSummary, agentProfile, skills, ...rest } = v;
     if (!checkBotContextBase(rest))
         return false;
     const context = rest;
@@ -311,6 +313,8 @@ const checkBotContextV1 = v => {
     if (Object.hasOwn(v, "cteamConnection") && (cteamConnection !== true || !context.negotiatedCaps.includes(BOT_CAP_CTEAM_CONNECTION)))
         return false;
     if (Object.hasOwn(v, "obsidianConnection") && (obsidianConnection !== true || !context.negotiatedCaps.includes(BOT_CAP_OBSIDIAN_CONNECTION)))
+        return false;
+    if (Object.hasOwn(v, "dshDispatch") && (dshDispatch !== true || !context.negotiatedCaps.includes(BOT_CAP_DSH_DISPATCH)))
         return false;
     if (Object.hasOwn(v, "computer") && (!context.negotiatedCaps.includes(BOT_CAP_COMPUTER) || !isBotComputerContext(computer)))
         return false;
@@ -741,6 +745,12 @@ export function parseBotRpcArgs(method, rawArgs) {
                     : parseBotObsidianConnectionRequest(args);
             if (!request)
                 throw new BotError("protocol/args-invalid", "invalid connector request");
+            return request;
+        }
+        case "bot/dsh/connection": {
+            const request = parseBotDshConnectionRequest(args);
+            if (!request)
+                throw new BotError("protocol/args-invalid", "invalid DSH connection request");
             return request;
         }
         case "bot/computer/status":
@@ -1199,6 +1209,7 @@ export function parseBotServerFrame(rawText, maxBytes = BOT_DEFAULT_LIMITS.maxFr
                 "sources",
                 "connectorHints",
                 "memoryEvents",
+                "dshDispatches",
                 "usage",
                 "deliverables",
                 "error",
@@ -1217,6 +1228,7 @@ export function parseBotServerFrame(rawText, maxBytes = BOT_DEFAULT_LIMITS.maxFr
                 (snap.sources !== undefined && !isBotTurnSources(snap.sources)) ||
                 (snap.connectorHints !== undefined && !isBotConnectorHints(snap.connectorHints)) ||
                 (snap.memoryEvents !== undefined && !isBotMemoryChangeEvents(snap.memoryEvents)) ||
+                (snap.dshDispatches !== undefined && !parseBotDshDispatches(snap.dshDispatches)) ||
                 (snap.usage !== undefined && !checkBotTurnUsage(snap.usage)) ||
                 (snap.deliverables !== undefined &&
                     !checkArray(checkBotDeliverableSummary, d => d.deliverableId, 64)(snap.deliverables)) ||

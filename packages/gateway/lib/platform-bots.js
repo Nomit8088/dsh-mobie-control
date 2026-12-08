@@ -13,6 +13,7 @@ function normalizeAccountPermissions(perms, allowComputer) {
         ...(allowComputer && perms.computer === true ? { computer: true } : {}),
         ...(perms.enterpriseConnectors === true ? { enterpriseConnectors: true } : {}),
         ...(perms.intranetConnectors === true ? { intranetConnectors: true } : {}),
+        ...(perms.dshDispatch === true ? { dshDispatch: true } : {}),
     };
 }
 export function botUtcDayKey(ms) {
@@ -105,6 +106,10 @@ export class PlatformBots {
         this.store = store;
         this.control = control;
         this.signing = signing;
+        control.botDsh.setNodeProjection((now, nodeId, restrictive) => {
+            this.enqueuePolicy(now, nodeId, 'policy', platformId('op_'), restrictive);
+            queueMicrotask(() => this.notifyNode(nodeId));
+        });
     }
     get(sql, ...parameters) {
         return this.store.db.prepare(sql).get(...parameters);
@@ -323,11 +328,14 @@ export class PlatformBots {
             const parsed = this.parseAccountPolicyRow(row);
             const account = this.account(row.account_id);
             const effectiveStatus = account?.status === 'active' && parsed.status === 'enabled' ? 'enabled' : 'disabled';
-            const { enterpriseConnectors, intranetConnectors, ...basePermissions } = normalizeAccountPermissions(parsed.permissions, account?.role === 'admin');
+            const { enterpriseConnectors, intranetConnectors, dshDispatch, ...basePermissions } = normalizeAccountPermissions(parsed.permissions, account?.role === 'admin');
+            const dshHosts = effectiveStatus === 'enabled' && dshDispatch === true && reportedCaps?.dshDispatch === true
+                ? this.control.botDsh.nodeHosts(row.account_id, node.node_id, now) : null;
             const projectedPermissions = {
                 ...basePermissions,
                 ...(supportsConnectorGrants && enterpriseConnectors === true ? { enterpriseConnectors: true } : {}),
                 ...(supportsConnectorGrants && intranetConnectors === true ? { intranetConnectors: true } : {}),
+                ...(dshHosts !== null ? { dshDispatch: true } : {}),
             };
             accountPoliciesById.set(row.account_id, { ...parsed, status: effectiveStatus, permissions: projectedPermissions });
             accountPolicies.push({
@@ -338,6 +346,7 @@ export class PlatformBots {
                 defaultModel: parsed.defaultModel,
                 quotas: parsed.quotas,
                 policyRevision: parsed.revision,
+                ...(dshHosts?.length ? { dshHosts } : {}),
             });
         }
         const botRows = this.all(`SELECT r.*, p.owner_account_id FROM platform_bot_registrations r
@@ -474,6 +483,7 @@ export class PlatformBots {
             const approval = input.approved ? 'approved' : 'rejected';
             const nextEpoch = increment(node.node_epoch);
             this.run('UPDATE platform_bot_nodes SET approval=?,node_epoch=?,updated_at=? WHERE node_id=?', approval, nextEpoch, now, input.nodeId);
+            this.control.botDsh.reconcile(now, { nodeId: input.nodeId }, true);
             const desiredRevision = this.enqueuePolicy(now, input.nodeId, 'operation', input.operationId, !input.approved);
             const record = {
                 operationId: input.operationId,
@@ -507,6 +517,7 @@ export class PlatformBots {
             requirePlatform(node.status !== 'revoked' || input.status === 'revoked', 'permission/denied');
             const nextEpoch = increment(node.node_epoch);
             this.run('UPDATE platform_bot_nodes SET status=?,node_epoch=?,updated_at=? WHERE node_id=?', input.status, nextEpoch, now, input.nodeId);
+            this.control.botDsh.reconcile(now, { nodeId: input.nodeId }, true);
             const desiredRevision = this.enqueuePolicy(now, input.nodeId, 'operation', input.operationId, input.status !== 'enabled');
             const record = {
                 operationId: input.operationId,
@@ -541,6 +552,7 @@ export class PlatformBots {
             requirePlatform(node.status !== 'revoked', 'permission/denied');
             const nextEpoch = increment(node.node_epoch);
             this.run('UPDATE platform_bot_nodes SET public_key=?,key_fingerprint=?,node_epoch=?,updated_at=? WHERE node_id=?', input.publicKey, keyFingerprint, nextEpoch, now, input.nodeId);
+            this.control.botDsh.reconcile(now, { nodeId: input.nodeId }, true);
             const desiredRevision = this.enqueuePolicy(now, input.nodeId, 'operation', input.operationId, true);
             const record = {
                 operationId: input.operationId,
@@ -586,6 +598,10 @@ export class PlatformBots {
          reported_at=excluded.reported_at`, nodeId, capabilitiesJson, modelsJson, input.reportRevision, now);
         this.run('UPDATE platform_bot_nodes SET last_contact_at=?,updated_at=? WHERE node_id=?', now, now, nodeId);
         if (catalogChanged) {
+            const lostDshDispatch = prev !== undefined
+                && JSON.parse(prev.capabilities_json).dshDispatch === true && input.capabilities.dshDispatch !== true;
+            if (lostDshDispatch)
+                this.control.botDsh.reconcile(now, { nodeId }, true);
             // Keep registrations' projected capability packs aligned if node browser readiness changed.
             const accountPolicies = this.all('SELECT * FROM platform_bot_account_policies WHERE node_id=?', nodeId);
             for (const row of accountPolicies) {
@@ -595,7 +611,7 @@ export class PlatformBots {
            WHERE node_id=? AND bot_id IN (SELECT bot_id FROM platform_bot_personal_items WHERE node_id=? AND owner_account_id=?)`, packsJson, nodeId, nodeId, row.account_id);
             }
             if (accountPolicies.length > 0) {
-                this.enqueuePolicy(now, nodeId, 'policy', platformId('op_'), false);
+                this.enqueuePolicy(now, nodeId, 'policy', platformId('op_'), lostDshDispatch);
                 queueMicrotask(() => this.notifyNode(nodeId));
             }
         }
@@ -1073,6 +1089,11 @@ export class PlatformBots {
            quotas_json=excluded.quotas_json,
            revision=excluded.revision,
            updated_at=excluded.updated_at`, accountId, input.nodeId, input.status, input.canCreate ? 1 : 0, input.limit, permissionsJson, allowedModelsJson, input.defaultModel, quotasJson, revision, now);
+            this.control.botDsh.reconcile(now, { accountId }, true);
+            if (existing?.permissions.dshDispatch === true && existing.nodeId !== input.nodeId) {
+                this.enqueuePolicy(now, existing.nodeId, 'policy', platformId('op_'), true);
+                queueMicrotask(() => this.notifyNode(existing.nodeId));
+            }
             // Keep existing user Bots' registrations projected in sync with the account policy.
             const derivedPacks = this.deriveCapabilityPacks(normalizedPermissions, catalog?.capabilities ?? null);
             this.run(`UPDATE platform_bot_registrations
@@ -1086,7 +1107,8 @@ export class PlatformBots {
                     (existing.permissions.connectors && !normalizedPermissions.connectors) ||
                     (Boolean(existing.permissions.computer) && !normalizedPermissions.computer) ||
                     (existing.permissions.enterpriseConnectors === true && !normalizedPermissions.enterpriseConnectors) ||
-                    (existing.permissions.intranetConnectors === true && !normalizedPermissions.intranetConnectors)));
+                    (existing.permissions.intranetConnectors === true && !normalizedPermissions.intranetConnectors) ||
+                    (existing.permissions.dshDispatch === true && !normalizedPermissions.dshDispatch)));
             this.enqueuePolicy(now, input.nodeId, 'operation', platformId('op_'), restrictive);
             this.store.audit(now, 'bot.account.policy.set', actorId, accountId, `${input.nodeId}:${input.status}:create=${input.canCreate ? 1 : 0}:limit=${input.limit}:models=${dedupedModels.length}${normalizedPermissions.computer ? ':computer=1' : ''}`);
             const saved = {

@@ -6,6 +6,7 @@ import type { BotBrowserManager } from "../capabilities/browser.ts";
 import { type BotBrowserToolsProvider, type BotToolMap } from "../capabilities/registry.ts";
 import type { BotSandboxFs } from "../capabilities/sandbox-fs.ts";
 import type { BotAppConnections } from "../app-connections.ts";
+import type { BotDshDispatch } from "../dsh-dispatch.ts";
 import type { BotGoogleConnections } from "../google-connections.ts";
 import type { BotMailConnections } from "../mail-connections.ts";
 import { type BotSearchCapabilityOptions } from "../capabilities/search.ts";
@@ -36,6 +37,7 @@ export interface MastraEngineOptions {
     readonly computerBridge?: ComputerBridgeServer;
     readonly skillManager?: BotSkillManager;
     readonly appConnections?: BotAppConnections;
+    readonly dshDispatch?: BotDshDispatch;
     readonly scheduledGoogle?: BotGoogleConnections;
     readonly scheduledMail?: BotMailConnections;
     readonly configuredSkillConnectors?: ReadonlySet<string>;

@@ -161,3 +161,31 @@ Phase 2 扩展现有控制接口与签名策略。`GET/POST /api/v1/admin/bot-ac
 节点通过 `POST /api/v1/bot-nodes/report` 在 `capabilities` 中上报可选布尔值 `gitlabConnector`、`cteamConnector` 和 `obsidianConnector`。管理台「Bot 与节点」显示上报能力。节点须启用对应连接器，CTeam 还须配置有效的 `cteam.openApi` 映射。报告只描述物理能力，执行仍按当前策略、账号连接状态和单 Bot 开关复核。[账号策略与节点上报契约](../../packages/mobile-protocol/src/bot-contracts.ts) · [节点配置](../../deploy/bot-runtime/README.md#gitlab-cteam-与-obsidian)
 
 App 经已认证的 `/bot/v1` 直接与节点交互。QQ 邮箱、GitHub / 飞书 / 企业微信 CLI、Google Workspace 和远程 MCP 分别使用 `bot/mail/connection`、`bot/cli/connection`、`bot/google/connection` 和 `bot/mcp/connection`。Google、MCP 的 OAuth 回调及 MCP SEP-991 元数据部署在 Bot 域名。GitLab、CTeam、Obsidian 的可选能力与 RPC 见[应用连接器协议](protocol.md#bot-应用连接器协议)。
+
+## Bot ↔ DSH 逐机调度授权
+
+Bot 调度 DSH 主机需要满足以下全部条件，任一项不满足时，该主机对 Bot 不可见，也无法连接：
+
+1. 节点上报 `capabilities.dshDispatch: true`，并且账号在该节点的策略为启用且 `permissions.dshDispatch === true`。权限默认关闭，管理员在账号详情「Bot 权限」中开启。撤销按 `restrictive` 降级处理。
+2. 目标主机已审核并启用，处于已确认的 `exclusive` 模式，且账号是该主机的固定 owner（`exclusiveOwnerAccountId`），并在 `platform_control_members` 中持有已启用的成员资格。管理员对他人主机没有任何隐式权限。
+3. 主机所有者本人通过 App 带设备证明的接口显式开启授权，Bridge 确认（ACK）了包含该授权的签名策略。
+4. 用户为当前 Bot 打开了 DSH 调度开关（`bot/dsh/connection`，默认关闭）。
+
+Gateway schema 18 在 17 的基础上新增两张表，不改动既有数据。`platform_bot_dsh_endpoints` 记录 Bridge 登记的 Bot 专用端点和 SPKI pin。`platform_bot_host_grants` 以 `(account_id, node_id, host_id)` 为主键，记录 `status`（`enabled` / `revoked`）、`grant_epoch`、`revision`、`actor_id`、`updated_at`，以及授权时的账号、主机、成员资格和节点代次。账号权限关闭、固定 owner 或成员资格变化、节点密钥或状态变化时，Gateway 撤销对应授权并推进 `grant_epoch`。权限恢复后也不会自动重新授权，需要所有者再次开启。
+
+| 路径（省略 `/api/v1`） | 认证 | 作用 |
+| --- | --- | --- |
+| `GET /app/bot-dsh/hosts` | App 设备持钥证明，绑定已批准的 `registrationId` | 返回 `{nodeId, hosts[]}`。`nodeId` 为账号当前分配的节点；`hosts` 只包含该账号拥有固定主权的主机，每项附带对此节点的授权状态 `{status, grantEpoch, revision}`。账号无权限或节点未上报能力时返回 `403 permission/denied`。 |
+| `POST /app/bot-dsh/grants` | 同上 | 请求体为 `{nodeId, hostId, enabled, expectedRevision, registrationId}`。所有者本人开启或撤销授权，`expectedRevision` 用于 CAS。修订不匹配或主机仍有未确认的控制操作时返回 `409 revision/conflict`。 |
+| `POST /bot-nodes/dsh-leases` | Bot 节点 Ed25519 证明 | 请求体为 `{accountId, hostId, grantEpoch}`，签发 `bot-dsh-lease`。主机必须已 ACK 该授权，且没有待生效的限制性修订。 |
+
+管理员可以在管理台账号详情中撤销任意授权（表单校验 Origin 和 CSRF），但不能开启授权。
+
+`bot-dsh-lease` 属于 `dsh` 信任域，受众为 `{kind:"host", hostId}`，有效期最长 `BOT_DSH_LEASE_MAX_MS`（25 秒）。租约绑定 `accountId / nodeId / nodeKeyFingerprint / hostId / hostPublicKey / authEpoch / botHostGrantEpoch`，与手机密钥无关。存量 Gateway 升级时，如果当前 `dsh` leaf 钥的 purpose 中没有 `bot-dsh-lease`，规划器会签发一把带该 purpose 的新 leaf 钥。旧 leaf 钥及其已签对象保持不变，可继续验证。
+
+签名策略按需附带调度信息，字段为空时一律省略，因此旧消费者收到的字段形状不变：
+
+- `HostPolicySnapshot.botHostGrants[]` 包含 `{accountId, nodeId, nodePublicKey, nodeKeyFingerprint, grantEpoch, authEpoch}`。协议校验要求宿主处于已审核、已启用的 `exclusive` 模式，授权账号即 owner 且持有已启用的成员资格，代次与策略一致。
+- `BotNodePolicySnapshot.accountPolicies[].dshHosts[]` 包含 `{hostId, displayName, displayAlias, grantEpoch, tailnetEndpoint, tlsSpkiSha256B64}`，只发给账号策略启用且 `dshDispatch === true` 的账号。
+
+Bridge 通过 `/api/v1/bridge/registrations` 的可选字段 `botDshEndpoint` 登记 Bot 专用端点，该端点与手机端点使用同一监听端口和 TLS 证书，路径为 `/mobile/bot-v1`。旧 Gateway 不认识该字段时，Bridge 去掉该字段重新登记。只上报元数据的启动登记会保留已有端点和授权。撤销后，Gateway 立即停止签发租约，Bridge 在收到新策略或现有租约到期时断开连接，在途调用最晚在 30 秒内中止。Bridge 准入和方法白名单见[业务协议](protocol.md#bot-dsh-调度协议)。[Gateway 实现](../../packages/gateway/src/platform-bot-dsh.ts) · [共享契约](../../packages/mobile-protocol/src/bot-dsh.ts)

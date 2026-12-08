@@ -9,6 +9,7 @@ import { type BotCliConnectionRequest } from "./bot-cli-connectors.ts";
 import { type BotMcpConnectionRequest } from "./bot-mcp.ts";
 import { type BotMailConnectionRequest } from "./bot-mail.ts";
 import { type BotCTeamConnectionRequest, type BotGitLabConnectionRequest, type BotObsidianConnectionRequest } from "./bot-app-connections.ts";
+import { type BotDshConnectionRequest, type BotDshDispatchReceipt } from "./bot-dsh.ts";
 import { type BotComputerControlArgs, type BotComputerSettingsSetArgs, type BotComputerStateFrame, type BotComputerStreamCloseArgs } from "./bot-computer.ts";
 import { type BotConnectorHint, type BotTurnSource } from "./bot-turn-sources.ts";
 import { type PlatformTime } from "./platform-sign.ts";
@@ -185,6 +186,7 @@ export interface BotRpcArgsMap {
     "bot/gitlab/connection": BotGitLabConnectionRequest;
     "bot/cteam/connection": BotCTeamConnectionRequest;
     "bot/obsidian/connection": BotObsidianConnectionRequest;
+    "bot/dsh/connection": BotDshConnectionRequest;
     "bot/computer/status": Record<string, never>;
     "bot/computer/stream/open": Record<string, never>;
     "bot/computer/stream/close": BotComputerStreamCloseArgs;
@@ -280,6 +282,7 @@ export interface BotTurnTerminalFrame {
     readonly sources?: readonly BotTurnSource[];
     readonly connectorHints?: readonly BotConnectorHint[];
     readonly memoryEvents?: readonly BotMemoryChangeEvent[];
+    readonly dshDispatches?: readonly BotDshDispatchReceipt[];
     readonly usage?: BotTurnUsage;
     readonly deliverables?: readonly BotDeliverableSummary[];
     readonly error?: BotWireError;

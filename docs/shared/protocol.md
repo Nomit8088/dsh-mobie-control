@@ -1854,6 +1854,47 @@ Phase 2 在 `/bot/v1` 增加三个可选能力。App 同时检查 `negotiatedCap
 
 [请求与响应解析器](../../packages/mobile-protocol/src/bot-app-connections.ts) · [握手与错误码](../../packages/mobile-protocol/src/bot-contracts.ts) · [帧校验](../../packages/mobile-protocol/src/bot-frames.ts) · [平台权限和能力上报](platform.md#应用连接器与节点边界)
 
+## Bot DSH 调度协议
+
+Phase 3 让 Bot 节点作为调度层连接获授权主机上的 Bridge，由 DSH 执行开发任务。授权与签名策略见[平台协议](platform.md#bot--dsh-逐机调度授权)。
+
+### Bridge `/mobile/bot-v1`
+
+Bot 连接使用独立路径 `wss://<tailnet-host>:<port>/mobile/bot-v1`，复用 Bridge 现有 TLS 端点与 SPKI，但单独计算连接预算：最多 8 条待握手连接、8 条已就绪连接和 32 个在途请求。`/mobile/v3` 的握手、`LocalBinding`、`business-lease`、方法和预算均保持不变。
+
+```text
+Bot → platform/bot-offer   {schemaVersion:1, lease: PlatformSigned<"bot-dsh-lease">, connectionNonce}
+Bridge → platform/bot-challenge {schemaVersion:1, nonce, hostProof}
+Bot → platform/bot-hello   {schemaVersion:1, botNodeProof}
+Bridge → platform/bot-accepted {schemaVersion:1} | platform/bot-rejected {schemaVersion:1, code}
+```
+
+- 握手帧使用规范 JSON。`offerDigest` 是 offer 规范 JSON 的 SHA-256，两端都用 `botDshProofSigningBytes(role, offerDigest, nonce)` 签名，`hostProof` 和 `botNodeProof` 的 `role` 分别为 `host-proof`、`bot-node-proof`。Bot 用租约中的 `hostPublicKey` 验证主机证明，Bridge 用策略授权中的 `nodePublicKey` 验证节点证明。
+- Bridge 在接受连接时校验以下全部条件：租约签名、受众与有效期；本地持久化策略有效且 `mode === "exclusive"`、`lease.accountId === exclusiveOwnerAccountId`，管理员没有旁路；策略中存在 `accountId / nodeId / nodeKeyFingerprint / grantEpoch / authEpoch` 全部一致的 `botHostGrant`；固定 owner provider 证据仍然有效。
+- 拒绝码为 `PlatformErrorCode` 或 `protocol/bad-frame`。已建立的连接在策略变化、`authEpoch` 或 `botHostGrantEpoch` 推进、模式切换、策略过期或租约到期时关闭，关闭码为 `4001`。空闲连接每秒复核一次。
+- 就绪后请求使用 `{t:"req", id, method, args}`。响应格式与 `/mobile/v3` 相同，是普通 JSON 文本，客户端用 `JSON.parse` 读取。
+
+Bridge 按连接类型硬编码方法白名单（`BOT_DSH_METHODS`），白名单外的方法一律拒绝，与宿主能力无关：
+
+| 类别 | 方法 | 限制 |
+| --- | --- | --- |
+| 只读观测 | `workspace/list`、`session/list`、`session/list/page`、`session/search`、`session/history`、`session/activity`、`session/settings/get`、`pending/snapshot` | `session/history` 可省略 `throughSeq` 以读取最新消息。`pending/snapshot` 只返回 `{items:[{sessionId, kind}]}`，不含审批或提问内容。 |
+| 调度控制 | `session/create`、`session/send`、`session/stop` | `create` 必须指定且只能指定一个已登记的 `workspaceId` 或 `cwd`，可选 `title`。会话已创建但标题未确认时返回 `operation/unknown`，并在详情中附带 `sessionId`。`send` 只接受 `mode:"queue"` 的纯文本，不支持附件或文件引用。`stop` 只接受 `{sessionId}`，停止当前回合。 |
+
+永久禁止的方法包括 `dev-preview/*`、`device/*`、`session/access/*`、`session/settings/update`、`approval/respond`、`question/respond`、`workspace/create|rename|remove`、`file/*`、`workspace/file/read`、`workspace/tree`、`workspace/git-diff/*`、`session/turn-diff/*` 和 `session/job/kill`。宿主机权限审批只能由用户在工作台确认。每次写入前、异步结果返回后，Bridge 都重新检查授权。[Bot 准入](../../packages/dsh-mobile-bridge/src/bot-dsh-transport.ts) · [白名单测试](../../packages/dsh-mobile-bridge/test/bot-dsh.test.mjs)
+
+### `/bot/v1/dsh-dispatch`
+
+可选能力 `bot/v1/dsh-dispatch` 只在节点启用调度、账号 `permissions.dshDispatch === true` 时协商。此时上下文带 `dshDispatch: true`。
+
+- `bot/dsh/connection`：`{action:"list"}` 或 `{action:"toggle", botEnabled}`，返回 `{botEnabled, hosts:[{hostId, displayName, displayAlias, online}]}`。`hosts` 只包含当前已授权的主机，`online` 为短时并发探测结果。单个 Bot 默认不开启调度。
+- 模型工具：`bot_dsh_read`（`list_hosts`、`list_workspaces`、`list_sessions`、`get_session_summary`，免确认）；`bot_dsh_dispatch`（`create_and_send` / `send_to_session`）和 `bot_dsh_stop` 必须经确认卡片。工具只在交互回合挂载，无人值守定时任务不挂载任何 DSH 工具。
+- 确认卡片的 `argsPreview` 为 `{action, hostId, hostName, workspaceName, sessionId?, sessionName?, instruction?}`，`argsDigest` 同时绑定工具参数和执行前核实的 `{hostId, grantEpoch, switchRevision, workspaceId, sessionId}`。卡片不提供回合级授权。执行前，节点重新核对权限、授权代次、单 Bot 开关、主机在线状态和目标工作区或会话，任何一项变化都返回 `dsh/target-changed`，不向 DSH 派发任务。
+- 派发成功后，`bot/turn/terminal` 和历史项可附带 `dshDispatches?: [{hostId, hostName, sessionId, workspaceName}]`，每回合最多 8 条。节点只向仍有授权的连接发送这些回执。
+- 新增错误码：`dsh/unavailable`（可重试）、`dsh/host-offline`（可重试）、`dsh/target-changed`，以及 `dsh/result-unknown`（写操作结果未知，用户需在原主机和会话核对，不得自动重放）。
+
+[契约](../../packages/mobile-protocol/src/bot-dsh.ts) · [节点调度](../../packages/bot-runtime/src/dsh-dispatch.ts) · [模型工具](../../packages/bot-runtime/src/capabilities/dsh-dispatch.ts)
+
 ## APK 更新分发
 
 托管 Android App 使用构建时配置的 `EXPO_PUBLIC_PLATFORM_ORIGIN`，从同一 Gateway 匿名读取当前发布的签名清单和 APK。发布目录每次公开一个 App 制品，发布时要求递增 `versionCode`。当前没有公开版本，或有效清单的构建号小于等于设备已安装构建号时，无可用更新。

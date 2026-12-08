@@ -16,6 +16,7 @@ import {
   type BotSchedule,
 } from "@dsh-mobile/protocol";
 import type { BotToolActivity } from "../../store/bot-store.ts";
+import { botDshApprovalTarget, isBotDshWriteTool } from "../../store/bot-dsh-view.ts";
 
 export type BotToolPresentationKind = "web" | "search" | "schedule" | "download" | "computer" | "terminal" | "tool";
 
@@ -668,7 +669,7 @@ export interface BotConfirmationActionLabels {
 
 export function getBotConfirmationActions(confirmation: BotPendingConfirmation): BotConfirmationActionLabels {
   const view = formatBotConfirmation(confirmation);
-  if (confirmation.allowTurnGrant === true) {
+  if (confirmation.allowTurnGrant === true && !isBotDshWriteTool(confirmation.toolName)) {
     return {
       allowTurnGrant: true,
       approveOnceLabel: "仅本次允许",
@@ -698,6 +699,7 @@ export interface FormattedBotConfirmation {
   readonly confirmAgainLabel: string;
   readonly rows: readonly ConfirmationFieldRow[];
   readonly rawJson?: string;
+  readonly approvalDisabled?: true;
 }
 
 function asString(value: unknown): string | undefined {
@@ -771,6 +773,32 @@ export function formatBotConfirmation(confirmation: BotPendingConfirmation): For
     if (Object.keys(args).length > 0) rawJson = JSON.stringify(args, null, 2);
   } catch {
     rawJson = undefined;
+  }
+
+  if (isBotDshWriteTool(confirmation.toolName)) {
+    const target = botDshApprovalTarget(confirmation);
+    if (!target) return {
+      title: "无法核对 DSH 操作目标",
+      summary: "请让 Bot 重新发起请求。",
+      approveLabel: "确认操作",
+      confirmAgainLabel: "再次点击 · 确认操作",
+      rows: [],
+      approvalDisabled: true,
+    };
+    const stop = target.action === "stop";
+    const action = stop ? "停止 DSH 回合" : target.action === "create_and_send" ? "新建 DSH 会话并派发" : "续发至 DSH 会话";
+    rows.push({ label: "电脑", value: target.hostName }, { label: "电脑 ID", value: target.hostId },
+      { label: "工作区", value: target.workspaceName });
+    if (target.sessionId) rows.push({ label: "会话 ID", value: target.sessionId });
+    if (target.sessionName) rows.push({ label: "会话名称", value: target.sessionName });
+    if (target.instruction) rows.push({ label: "指令预览", value: target.instruction });
+    return {
+      title: action,
+      approveLabel: stop ? "允许停止" : "允许派发",
+      confirmAgainLabel: stop ? "再次点击 · 确认停止" : "再次点击 · 确认派发",
+      rows,
+      ...(rawJson ? { rawJson } : {}),
+    };
   }
 
   if (tool === "bot_gitlab_write" || tool === "bot_obsidian_write") {

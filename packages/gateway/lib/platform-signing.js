@@ -84,7 +84,7 @@ export class PlatformSigning {
             const probe = { ...body, issuer: this.store.issuer, kid: '-', audience, signature: '' };
             const lifetime = platformSignedLifetime(probe);
             requirePlatform(lifetime.issuedAt <= now && now < lifetime.expiresAt, 'request/invalid');
-            const key = this.trust.signingKey(this.domainOf(body.purpose), now, lifetime, body.purpose === 'login-revocation');
+            const key = this.trust.signingKey(this.domainOf(body.purpose), now, lifetime, body.purpose, body.purpose === 'login-revocation');
             this.selfCheck(key.kid, body.purpose, lifetime, now);
             const unsigned = { ...body, issuer: this.store.issuer, kid: key.kid, audience };
             const signature = sign(null, platformSigningBytes(unsigned), key.privateKey).toString('base64url');
@@ -93,6 +93,7 @@ export class PlatformSigning {
             if (stableId !== undefined)
                 this.store.db.prepare('INSERT INTO platform_signed_delivery VALUES (?,?,?)')
                     .run(body.purpose, stableId, platformCanonicalJson(envelope));
+            requirePlatform(envelope.purpose === body.purpose, 'request/invalid');
             return envelope;
         });
     }
@@ -123,7 +124,7 @@ export class PlatformSigning {
             }
             const lifetime = botSignedLifetime({ schemaVersion: 1, purpose, issuer: this.store.issuer, audience, kid: '-', payload, signature: '' });
             requirePlatform(lifetime.issuedAt <= now && now < lifetime.expiresAt, 'request/invalid');
-            const key = this.trust.signingKey('bot', now, lifetime, purpose === 'bot-login-revocation');
+            const key = this.trust.signingKey('bot', now, lifetime, purpose, purpose === 'bot-login-revocation');
             this.selfCheck(key.kid, purpose, lifetime, now);
             const unsigned = { schemaVersion: 1, purpose, issuer: this.store.issuer, audience, kid: key.kid, payload };
             const signature = sign(null, botSigningBytes(unsigned), key.privateKey).toString('base64url');
@@ -139,7 +140,7 @@ export class PlatformSigning {
     signBotPersonalCommand(command, now) {
         return this.store.transaction(() => {
             const expiresAt = now + BOT_PERSONAL_COMMAND_LIFETIME_MS;
-            const key = this.trust.signingKey('bot', now, { issuedAt: now, expiresAt });
+            const key = this.trust.signingKey('bot', now, { issuedAt: now, expiresAt }, 'bot-personal-command');
             const payload = { ...command, platformId: this.store.issuer, issuedAt: now, expiresAt };
             this.selfCheck(key.kid, 'bot-personal-command', payload, now);
             const signature = sign(null, botPersonalCommandSigningBytes(payload), key.privateKey).toString('base64url');

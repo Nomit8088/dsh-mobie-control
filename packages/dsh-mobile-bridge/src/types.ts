@@ -58,6 +58,8 @@ export interface BridgeConfig {
   platformOrigin?: string;
   /** Platform id the trusted keyset is bound to (audience/issuer check). */
   platformId?: string;
+  /** Optional Tailnet DNS name for the Bot DSH endpoint. */
+  botDshTailnetHost?: string;
   /** Run the platform control poll loop even before a mobile/v3 connection. */
   platformControlEnabled?: boolean;
   /** Opt in to sending independently delivered live alerts to this same platform. */

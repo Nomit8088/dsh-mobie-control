@@ -232,8 +232,8 @@ export declare class BotLedger {
         unknownTurnIds: string[];
         incompleteTurnIds: string[];
     };
-    recordTurnEvidence(turnId: string, messageId: string, evidence: Pick<BotHistoryItem, "sources" | "connectorHints" | "memoryEvents">): void;
-    readTurnEvidence(botId: string, accountId: string, threadId: string, messageIds: readonly string[]): Map<string, Pick<BotHistoryItem, "sources" | "connectorHints" | "memoryEvents">>;
+    recordTurnEvidence(turnId: string, messageId: string, evidence: Pick<BotHistoryItem, "sources" | "connectorHints" | "memoryEvents" | "dshDispatches">): void;
+    readTurnEvidence(botId: string, accountId: string, threadId: string, messageIds: readonly string[]): Map<string, Pick<BotHistoryItem, "sources" | "connectorHints" | "memoryEvents" | "dshDispatches">>;
     getTurnById(turnId: string): BotTurnIntentRecord | null;
     getTurnByRequestId(botId: string, accountId: string, requestId: string): BotTurnIntentRecord | null;
     getActiveTurn(botId: string, accountId: string): BotTurnIntentRecord | null;
@@ -327,6 +327,11 @@ export declare class BotLedger {
         readonly execPolicy?: BotComputerExecPolicy;
         readonly expectedRevision?: number;
     }, now?: number): BotComputerSettings;
+    getDshDispatchSettings(botId: string, accountId: string): {
+        enabled: boolean;
+        revision: number;
+    };
+    setDshDispatchEnabled(botId: string, accountId: string, enabled: boolean): void;
     private mapConfirmationRow;
     createConfirmation(input: {
         confirmId: string;

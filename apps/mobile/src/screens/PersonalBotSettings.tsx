@@ -65,6 +65,7 @@ export function PersonalBotSettings({
   onOpenSkills,
   skillsSubtitle,
   computerSettingsOption,
+  dshAuthorized = false,
   initialPage = "menu",
   summarySubtitle,
   webCapabilitySummary,
@@ -86,6 +87,7 @@ export function PersonalBotSettings({
   onOpenSkills?: (() => void) | undefined;
   skillsSubtitle?: string | undefined;
   computerSettingsOption?: BotComputerSettingsOption | undefined;
+  dshAuthorized?: boolean;
   initialPage?: PersonalBotSettingsPage;
   summarySubtitle?: string;
   webCapabilitySummary?: string | undefined;
@@ -516,7 +518,7 @@ export function PersonalBotSettings({
             />
           ) : null}
           {item.state === "ready" && platformAccount?.getAuthorizedSession() ? (
-            <BotConnectorSettingsRows onOpen={choose} />
+            <BotConnectorSettingsRows onOpen={choose} dshAuthorized={dshAuthorized} />
           ) : null}
           {deliverablesOption && deliverablesOption.count > 0 ? (
             <SheetRow
