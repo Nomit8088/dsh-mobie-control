@@ -43,6 +43,8 @@ import {
   isBotComputerSessionId,
   parseBotBinding,
   parseBotComputerControlResult,
+  parseBotComputerSettings,
+  parseBotComputerSettingsSetArgs,
   parseBotComputerStatusResult,
   parseBotComputerStreamCloseResult,
   parseBotComputerStreamOpenResult,
@@ -53,6 +55,8 @@ import {
   type BotBinding,
   type BotComputerControlAction,
   type BotComputerControlResult,
+  type BotComputerSettings,
+  type BotComputerSettingsSetArgs,
   type BotComputerStatusResult,
   type BotComputerStreamCloseResult,
   type BotComputerStreamOpenResult,
@@ -132,6 +136,11 @@ export interface BotConnectionHandle {
     action: BotComputerControlAction,
     options?: { signal?: AbortSignal; timeoutMs?: number },
   ): Promise<BotComputerControlResult>;
+  getComputerSettings(options?: { signal?: AbortSignal; timeoutMs?: number }): Promise<BotComputerSettings>;
+  setComputerSettings(
+    patch: BotComputerSettingsSetArgs,
+    options?: { signal?: AbortSignal; timeoutMs?: number },
+  ): Promise<BotComputerSettings>;
   ping(timeoutMs?: number): Promise<number>;
   close(code?: number, reason?: string): void;
 }
@@ -537,6 +546,22 @@ export async function connectBotSession(options: BotConnectSessionOptions): Prom
             const rawRes = await invokeRpc("bot/computer/control", { action }, rpcOptions);
             const parsed = parseBotComputerControlResult(rawRes);
             if (!parsed) throw new BotError("protocol/bad-frame", "invalid bot/computer/control response");
+            return parsed;
+          },
+          async getComputerSettings(rpcOptions) {
+            const rawRes = await invokeRpc("bot/computer/settings/get", {}, rpcOptions);
+            const parsed = parseBotComputerSettings(rawRes);
+            if (!parsed) throw new BotError("protocol/bad-frame", "invalid bot/computer/settings/get response");
+            return parsed;
+          },
+          async setComputerSettings(patch, rpcOptions) {
+            const validated = parseBotComputerSettingsSetArgs(patch);
+            if (!validated) {
+              throw new BotError("protocol/args-invalid", "invalid computer settings patch");
+            }
+            const rawRes = await invokeRpc("bot/computer/settings/set", validated, rpcOptions);
+            const parsed = parseBotComputerSettings(rawRes);
+            if (!parsed) throw new BotError("protocol/bad-frame", "invalid bot/computer/settings/set response");
             return parsed;
           },
           ping: sendPing,

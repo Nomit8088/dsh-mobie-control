@@ -87,11 +87,13 @@ import {
 import {
   BOT_CAP_COMPUTER,
   type BotComputerControlArgs,
+  type BotComputerSettingsSetArgs,
   type BotComputerStateFrame,
   type BotComputerStreamCloseArgs,
   checkBotComputerStateFrame,
   isBotComputerContext,
   parseBotComputerControlArgs,
+  parseBotComputerSettingsSetArgs,
   parseBotComputerStreamCloseArgs,
 } from "./bot-computer.ts";
 import {
@@ -302,6 +304,8 @@ export interface BotRpcArgsMap {
   "bot/computer/stream/open": Record<string, never>;
   "bot/computer/stream/close": BotComputerStreamCloseArgs;
   "bot/computer/control": BotComputerControlArgs;
+  "bot/computer/settings/get": Record<string, never>;
+  "bot/computer/settings/set": BotComputerSettingsSetArgs;
   "bot/schedule/list": BotScheduleListArgs;
   "bot/schedule/create": BotScheduleCreateArgs;
   "bot/schedule/update": BotScheduleUpdateArgs;
@@ -334,6 +338,8 @@ export const BOT_RPC_METHODS: readonly BotRpcMethod[] = [
   "bot/computer/stream/open",
   "bot/computer/stream/close",
   "bot/computer/control",
+  "bot/computer/settings/get",
+  "bot/computer/settings/set",
   "bot/schedule/list",
   "bot/schedule/create",
   "bot/schedule/update",
@@ -730,6 +736,7 @@ const checkBotActiveTurnSnapshot: Check = v =>
   });
 
 const checkBotPendingConfirmation: Check = v =>
+  isPlainRecord(v) &&
   platformExact(v, {
     confirmId: x => isNonEmptyString(x, 128),
     turnId: x => isNonEmptyString(x, 128),
@@ -739,6 +746,7 @@ const checkBotPendingConfirmation: Check = v =>
     summary: x => typeof x === "string" && x.length <= 2048,
     argsDigest: isSha256Hex,
     argsPreview: x => isPlainRecord(x),
+    ...(Object.hasOwn(v, "allowTurnGrant") ? { allowTurnGrant: (x: unknown) => typeof x === "boolean" } : {}),
     createdAt: platformInteger,
     expiresAt: platformInteger,
   });
@@ -1062,8 +1070,13 @@ export function parseBotRpcArgs<M extends BotRpcMethod>(method: M, rawArgs: unkn
         throw new BotError("protocol/args-invalid", "invalid confirmation decision");
       }
       if (args.decision.approved) {
-        if (!checkOptionalKeys(args.decision, ["approved"])) {
-          throw new BotError("protocol/args-invalid", "unexpected field in approved decision");
+        if (
+          !checkOptionalKeys(args.decision, ["approved", "grantScope"]) ||
+          (args.decision.grantScope !== undefined &&
+            args.decision.grantScope !== "once" &&
+            args.decision.grantScope !== "turn")
+        ) {
+          throw new BotError("protocol/args-invalid", "invalid approved decision");
         }
       } else {
         if (
@@ -1126,11 +1139,18 @@ export function parseBotRpcArgs<M extends BotRpcMethod>(method: M, rawArgs: unkn
     }
 
     case "bot/computer/status":
-    case "bot/computer/stream/open": {
+    case "bot/computer/stream/open":
+    case "bot/computer/settings/get": {
       if (!platformExact(args, {})) {
         throw new BotError("protocol/args-invalid", `unexpected field in ${method}`);
       }
       return args as unknown as BotRpcArgsMap[M];
+    }
+
+    case "bot/computer/settings/set": {
+      const parsed = parseBotComputerSettingsSetArgs(args);
+      if (!parsed) throw new BotError("protocol/args-invalid", "invalid bot/computer/settings/set args");
+      return parsed as BotRpcArgsMap[M];
     }
 
     case "bot/computer/stream/close": {

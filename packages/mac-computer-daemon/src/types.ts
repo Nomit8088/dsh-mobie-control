@@ -14,7 +14,13 @@ export type ComputerErrorCode =
   | "computer/invalid-argument"
   | "computer/exec-denied"
   | "computer/exec-timeout"
+  | "computer/busy-by-other-bot"
   | "computer/auth-failed";
+
+export interface BotActionOwner {
+  readonly botId: string;
+  readonly botName?: string;
+}
 
 export class ComputerError extends Error {
   readonly code: ComputerErrorCode;
@@ -199,6 +205,8 @@ export interface BotComputerContext {
     readonly width: number;
     readonly height: number;
   };
+  readonly activeOwnerBotId?: string;
+  readonly activeOwnerBotName?: string;
 }
 
 export interface MouseActionParams {

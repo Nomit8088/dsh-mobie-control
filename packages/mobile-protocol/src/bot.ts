@@ -62,6 +62,7 @@ export {
   type BotChatAttachmentMimeType,
   type BotChatFeatures,
   type BotConfirmDecision,
+  type BotConfirmGrantScope,
   type BotContextV1,
   type BotDefinitionPolicyEntry,
   type BotDefinitionStatus,

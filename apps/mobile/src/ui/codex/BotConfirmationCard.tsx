@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useState } from "react";
 import { Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
-import type { BotConfirmDecision, BotPendingConfirmation } from "@dsh-mobile/protocol";
+import type { BotConfirmDecision, BotConfirmGrantScope, BotPendingConfirmation } from "@dsh-mobile/protocol";
 import { MAX_REJECTION_REASON_CHARS } from "../../chat/approval-risk.ts";
-import { formatBotConfirmation, formatRemainingTtl } from "./bot-ui-helpers.ts";
+import { formatBotConfirmation, formatRemainingTtl, getBotConfirmationActions } from "./bot-ui-helpers.ts";
 import { CardIconTile } from "./FileTypeBadge.tsx";
 import { AlertCircleIcon } from "./icons.tsx";
 import { RotatingChevron } from "./Motion.tsx";
@@ -41,7 +41,7 @@ export function BotConfirmationCard({
   const colors = useCodexColors();
   const fonts = useCodexFonts();
   const [now, setNow] = useState(Date.now);
-  const [confirming, setConfirming] = useState(false);
+  const [confirmScope, setConfirmScope] = useState<BotConfirmGrantScope | null>(null);
   const [showRaw, setShowRaw] = useState(false);
   const [rejecting, setRejecting] = useState(false);
   const [rejectReason, setRejectReason] = useState("");
@@ -52,6 +52,7 @@ export function BotConfirmationCard({
   }, []);
 
   const view = useMemo(() => formatBotConfirmation(confirmation), [confirmation]);
+  const actions = useMemo(() => getBotConfirmationActions(confirmation), [confirmation]);
   const ttl = formatRemainingTtl(confirmation.expiresAt, now);
   const canAct = answerable && !ttl.expired && !busy;
 
@@ -132,46 +133,67 @@ export function BotConfirmationCard({
       ) : (
         <View style={{ gap: metrics.space.sm, paddingTop: metrics.space.xs }}>
           <View style={styles.actionsRow}>
-            {confirming ? (
+            {confirmScope !== null ? (
               <>
                 <ActionButton
-                  label={busy ? "正在提交…" : view.confirmAgainLabel}
+                  label={
+                    busy
+                      ? "正在提交…"
+                      : confirmScope === "turn"
+                        ? (actions.confirmTurnAgainLabel ?? actions.confirmOnceAgainLabel)
+                        : actions.confirmOnceAgainLabel
+                  }
                   variant="primary"
                   disabled={!canAct}
                   onPress={() => {
-                    setConfirming(false);
-                    onRespond({ approved: true });
+                    const scope = confirmScope;
+                    setConfirmScope(null);
+                    onRespond(
+                      scope === "turn" && actions.allowTurnGrant
+                        ? { approved: true, grantScope: "turn" }
+                        : { approved: true },
+                    );
                   }}
                 />
-                <ActionButton label="取消" disabled={busy} onPress={() => setConfirming(false)} />
+                <ActionButton label="取消" disabled={busy} onPress={() => setConfirmScope(null)} />
               </>
             ) : (
               <>
                 <ActionButton
-                  label={view.approveLabel}
+                  label={actions.approveOnceLabel}
                   variant="primary"
                   disabled={!canAct}
                   onPress={() => {
                     setRejecting(false);
-                    setConfirming(true);
+                    setConfirmScope("once");
                   }}
                 />
+                {actions.allowTurnGrant && actions.turnGrantLabel ? (
+                  <ActionButton
+                    label={actions.turnGrantLabel}
+                    disabled={!canAct}
+                    onPress={() => {
+                      setRejecting(false);
+                      setConfirmScope("turn");
+                    }}
+                  />
+                ) : null}
                 <ActionButton
-                  label="拒绝"
+                  label={actions.rejectLabel}
                   variant="danger"
                   disabled={!canAct}
                   onPress={() => {
-                    setConfirming(false);
+                    setConfirmScope(null);
                     setRejecting(false);
                     onRespond({ approved: false });
                   }}
                 />
-                {!rejecting ? (
+                {!rejecting && !actions.allowTurnGrant ? (
                   <ActionButton
                     label="说明原因"
                     disabled={!canAct}
                     onPress={() => {
-                      setConfirming(false);
+                      setConfirmScope(null);
                       setRejecting(true);
                     }}
                   />

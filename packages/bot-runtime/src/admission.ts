@@ -1265,7 +1265,18 @@ export class BotNodeHandshakeSession {
       time.now,
     );
     const activeTurn = this.#controller.getActiveTurnSnapshot(lease.botId, lease.accountId);
-    const computerContext = scope.permissions.computer === true ? (this.getComputerContext?.() ?? null) : null;
+    const rawComputerContext = scope.permissions.computer === true ? (this.getComputerContext?.() ?? null) : null;
+    const botComputerSettings = rawComputerContext
+      ? this.#controller.ledger.getBotComputerSettings(lease.botId, lease.accountId)
+      : null;
+    const computerContext: BotComputerContext | null =
+      rawComputerContext && botComputerSettings
+        ? {
+            ...rawComputerContext,
+            botEnabled: botComputerSettings.enabled,
+            execPolicy: botComputerSettings.execPolicy,
+          }
+        : null;
     const negotiatedCaps = this.#offeredCaps.filter(cap => {
       if (cap === BOT_CAP_PERSONAL_SETTINGS) return true;
       if (cap === BOT_CAP_SEARCH) return scope.permissions.search;

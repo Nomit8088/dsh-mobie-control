@@ -124,4 +124,5 @@ export interface BotEngine {
     onComputerTakeover?(accountId?: string): void;
     onComputerRelease?(observe?: ComputerObservePayload | null, accountId?: string): void;
     onComputerEstop?(accountId?: string, reason?: string): void;
+    onComputerBotDisabled?(botId: string, accountId: string): void;
 }

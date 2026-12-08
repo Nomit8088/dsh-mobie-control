@@ -254,6 +254,8 @@ export interface MacHostProfile {
      ```ts
      export interface BotComputerContext {
        readonly enabled: true;
+       readonly botEnabled?: boolean;             // 单 Bot 级开关，缺省按 true 解释
+       readonly execPolicy?: "smart" | "auto_safe" | "always_ask"; // 默认 "smart"
        readonly daemonOnline: boolean;
        readonly displayReady: boolean;
        readonly screenLocked: boolean;
@@ -261,19 +263,24 @@ export interface MacHostProfile {
        readonly execEnabled: boolean;
        readonly controlMode: "idle" | "bot_active" | "human_takeover" | "yielding";
        readonly display: { readonly width: number; readonly height: number };
+       readonly activeOwnerBotId?: string;        // 当前占用副屏 GUI 锁的 Bot
+       readonly activeOwnerBotName?: string;
      }
      ```
 2. **新增 `/bot/v1` RPC 方法与服务端推帧**：
-   - `bot/computer/status`：查询最新 `BotComputerContext` 与精简 `MacHostProfile`；
+   - `bot/computer/status`：查询最新 `BotComputerContext`（含 `botEnabled`、`execPolicy`、`activeOwnerBotId/Name`）与精简 `MacHostProfile`；
+   - `bot/computer/settings/get` / `bot/computer/settings/set`：读取或修改单 Bot 级 Mac 电脑控制开关（`enabled`）与命令授权模式（`execPolicy`），受 `BOT_CAP_COMPUTER` + 管理员权限 + `ownerAccountId` 三重守卫；关闭 `enabled` 时立即吊销该 Bot 的活跃流并在后续回合不挂载任何 `bot_computer_*` 工具、拒绝 `stream/open` 与 `control`；
    - `bot/computer/stream/open`：签发一次性 30s 流票据，返回 `{ sessionId, ticket, expiresAt, tailnetUrl, tlsSpkiSha256B64, display, controlMode }`；
    - `bot/computer/stream/close`：主动关闭并吊销当前流会话；
    - `bot/computer/control`：`{ action: "takeover" | "release" | "estop" }`，驱动控制权状态机（`release` 触发自动补拍恢复挂起的 Bot 回合，`estop` 同时取消回合与释键）；
-   - 推帧 `bot/computer/state`：宿主机在线态、锁屏态、控制权模式（`bot_active / human_takeover / yielding / estop`）变化时实时通知 `BotChatScreen` 胶囊与 `BotComputerModal`。
+   - `bot/confirm/request` / `bot/confirm/respond` 向后兼容扩展：`BotPendingConfirmation` 新增可选 `allowTurnGrant?: boolean`（仅当 `bot_computer_exec` 为 L2 常规变更且策略允许时为 `true`，L3 及其他工具绝不下发）；`BotConfirmDecision`（`approved: true` 分支）新增可选 `grantScope?: "once" | "turn"`；
+   - 推帧 `bot/computer/state`：宿主机在线态、锁屏态、控制权模式（`bot_active / human_takeover / yielding / estop`）及当前副屏占用 Bot（可选 `activeOwnerBotId` / `activeOwnerBotName`）变化时实时通知 `BotChatScreen` 胶囊与 `BotComputerModal`。
 3. **新增结构化错误码**（同步纳入 App `contracts/platform-diagnostics.ts` 白名单）：
    - `computer/unavailable`（宿主机 daemon 未连接或未启用）
    - `computer/permission-missing`（缺少 macOS 录屏或辅助功能 TCC 授权）
    - `computer/screen-locked`（Mac mini 处于锁屏状态，Layer 2 不可用）
    - `computer/host-busy`（本机用户活跃，GUI 礼让超时）
+   - `computer/busy-by-other-bot`（另一只 Bot 正在占用 Mac 副屏 GUI 互斥锁且排队超时，可重试）
    - `computer/blocked-app`（命中敏感应用黑名单）
    - `computer/takeover-active`（用户接管中，暂不允许 Bot 注入键鼠）
    - `computer/model-no-vision`（当前模型不支持图片输入，拒绝启动视觉 GUI 循环）
@@ -359,6 +366,16 @@ export interface MacHostProfile {
 | 生产 Gateway（`tx_server`）M2 升级 | 备份 `platform.sqlite` 与 `cetus-witness` 并打回滚标签 `dsh-gateway-platform:before-m2-computer`，升级上线后 `GET /healthz/trust` 为 `green`；已为唯一 admin 账号开启「电脑控制（仅 Admin）」权限并同步至 `cetus-bot-runtime`（`policyRevision: 8`） |
 | Android Release APK `0.7.6`（`versionCode 32`） | `cetus_network_security_config.xml` 核实全局 `cleartextTrafficPermitted="false"`、仅放行 `127.0.0.1`；`cetus-0.7.6-vc32-release.apk`（`111,131,797` 字节，SHA-256 `c7fae54eeb2fbdd8d2bd2eadab24f898524503e6fdae14410cec87a9053de5c5`）已离线签发清单并发布至 Gateway（`release_4a504729-372a-41b8-9de2-2e9fb081ee81`，操作 ID `rop_8lkvvbk7FtUxuYbc`），匿名清单与 `HEAD` 校验通过 |
 | 真机端到端实测证据 | 真机更新至 `0.7.6` 后完成实机验收：`ledger.sqlite` 记录 `computer.bridge.connected`（1）、`computer.stream.opened`（29）、`computer.stream.closed`（27）、`computer.control.takeover`（1）；宿主机 `audit.jsonl` 记录真实设备 Tailnet P2P SPKI 鉴权建流、审批后本机命令执行（`exec.completed`, `exitCode: 0`）与人工接管（`control.takeover`）；全库扫描 `mastra.sqlite` 42 张表确认 `jpegBase64` / 原始 JPEG 落库数为 **0** |
+
+### 8.2 M4.1 交互体验、分层命令授权与多 Bot 管控优化
+
+在保持非管理员三层硬隔离、L0 硬禁红线与无人值守定时任务零挂载不变的前提下，M4.1 补齐以下 5 项运行时与移动端能力：
+
+1. **工具执行步骤脱敏短摘要与折叠展示**：`MastraEngine` 在 `tool-call` / `tool-result` / `tool-error` 发出 `bot/tool/progress` 时为 `bot_computer_*` 生成脱敏单行短摘要（`<= 120` 字符，严禁泄露 env/token/密钥）；移动端 `BotStore` 在阶段更新时保留已有摘要，新增 `BotToolCallGroup`（对标 DSH `ToolCallGroup` 样式），单步精简展示、`>= 2` 步默认折叠为单行汇总条并在新回合自动重置折叠。
+2. **`bot_computer_exec` 四级风险分级与本回合免再问**：服务端纯函数 `classifyComputerExecRisk` 将命令分为 **L0（`blocked` 硬禁红线，永不绕过）**、**L1（`readonly` 严格白名单只读，禁止重定向/命令替换/含非 L1 链/受保护路径）**、**L2（`standard` 常规本地命令）** 与 **L3（`high_risk` 删除/权限变更/系统配置/脚本自动化/外联网络）**；每 Bot 支持 `smart`（默认：L1 自动放行、L2 支持「本回合内免再问」且严格绑定单回合生命周期、L3 始终确认）、`auto_safe`（L1+L2 自动放行、L3 始终确认）与 `always_ask`（全弹窗），自动放行动作均写入审计（`auto_approved:readonly` / `auto_approved:turn_grant` / `auto_approved:bot_policy`）。
+3. **Bot 列表页最新消息预览**：纯客户端（`BotCache` + `BotStore`）提取最新一条 `user | assistant` 消息的纯文本首行摘要并剔除 Markdown 语法，实时同步至 Bots 列表副标题与右侧时间（完全不经 Gateway，严守零聊天明文边界）。
+4. **单 Bot 级 Mac 电脑控制开关与授权策略**：`ledger.sqlite` 新增 `bot_computer_settings(bot_id, account_id)` 持久化表，管理员可在单只 Bot 的设置页独立开关「允许此 Bot 控制我的 Mac」及切换 `execPolicy`；关闭时立即断开该 Bot 的 Mac 流、不挂载工具并隐藏顶栏屏幕入口与内嵌预览卡片。
+5. **跨 Bot Mac GUI 互斥锁**：宿主机 `ControlStateMachine.beginBotAction` 对 GUI 操作（`observe / mouse / keyboard / app`）实施单 owner 互斥 + FIFO 排队（默认 15s 超时返回 `computer/busy-by-other-bot`，不阻塞 `profile` 与 `exec`，同 Bot 可重入，支持 `AbortSignal` / `takeover` / `estop` / 断线即刻中止），并通过 `activeOwnerBotId` / `activeOwnerBotName` 在手机端优雅提示另一只 Bot 的占用状态。
 
 ---
 

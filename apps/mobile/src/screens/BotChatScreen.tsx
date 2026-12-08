@@ -35,6 +35,7 @@ import {
   BOT_DEFAULT_LIMITS,
   isBotChatImageMimeType,
   type BotAttachmentRef,
+  type BotComputerExecPolicy,
   type BotConnectorHint,
   type BotWebFeatureState,
   type BotDeliverableSummary,
@@ -66,22 +67,25 @@ import { BotComputerPreviewCard } from "../ui/codex/BotComputerPreviewCard.tsx";
 import { BotConfirmationCard } from "../ui/codex/BotConfirmationCard.tsx";
 import { BotReplySources } from "../ui/codex/BotReplySources.tsx";
 import { BotSchedulesSheet } from "../ui/codex/BotSchedulesSheet.tsx";
+import { BotToolCallGroup } from "../ui/codex/BotToolCallGroup.tsx";
 import { botScrubTranscript, buildBotTranscriptRows, type BotTranscriptRow } from "../ui/codex/bot-transcript.ts";
 import {
+  BOT_COMPUTER_EXEC_POLICY_OPTIONS,
   botFirstMessageExamples,
+  canManageBotComputerSettings,
   describeBotComputerCapsule,
   describeBotComputerStatusStrip,
+  formatBotComputerExecPolicyLabel,
   humanizeBotTool,
   isBotComputerToolName,
   shouldShowBotComputerEntry,
-  type BotToolPresentationKind,
 } from "../ui/codex/bot-ui-helpers.ts";
 import { ChatTurnScrubber } from "../ui/codex/ChatTurnScrubber.tsx";
 import { ChatMessageRow } from "../ui/codex/ChatRows.tsx";
 import { CodexComposer } from "../ui/codex/Composer.tsx";
 import { CodexSwitch } from "../ui/codex/Controls.tsx";
 import { DeliverablePreviewModal, type PreviewFile } from "../ui/codex/DeliverablePreview.tsx";
-import { CardIconTile, FileTypeBadge } from "../ui/codex/FileTypeBadge.tsx";
+import { FileTypeBadge } from "../ui/codex/FileTypeBadge.tsx";
 import {
   AlertCircleIcon,
   ChevronDownIcon,
@@ -90,11 +94,7 @@ import {
   ClockIcon,
   FileIcon,
   GalleryIcon,
-  GearIcon,
-  GlobeIcon,
   LaptopIcon,
-  SearchIcon,
-  TerminalPromptIcon,
   ThinkIcon,
 } from "../ui/codex/icons.tsx";
 import { MarkdownBlock } from "../ui/codex/MarkdownBlock.tsx";
@@ -249,25 +249,6 @@ function deriveBotStatus(input: {
   return { label: "未连接", tone: "muted" };
 }
 
-function BotToolGlyph({ kind, color }: { kind: BotToolPresentationKind; color: string }) {
-  switch (kind) {
-    case "web":
-      return <GlobeIcon size={13} color={color} />;
-    case "search":
-      return <SearchIcon size={13} color={color} />;
-    case "schedule":
-      return <ClockIcon size={13} color={color} />;
-    case "download":
-      return <FileIcon size={13} color={color} />;
-    case "computer":
-      return <LaptopIcon size={13} color={color} />;
-    case "terminal":
-      return <TerminalPromptIcon size={13} color={color} />;
-    default:
-      return <GearIcon size={13} color={color} />;
-  }
-}
-
 export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenProps) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
@@ -307,7 +288,9 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
 
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [chatConnector, setChatConnector] = useState<BotConnectorHint | null>(null);
-  const [fallbackDetailsPage, setFallbackDetailsPage] = useState<"menu" | BotConnectorRoute>("menu");
+  const [fallbackDetailsPage, setFallbackDetailsPage] = useState<"menu" | "computer" | BotConnectorRoute>("menu");
+  const [fallbackComputerBusy, setFallbackComputerBusy] = useState(false);
+  const [fallbackComputerError, setFallbackComputerError] = useState<string | null>(null);
   const [deliverablesSheetOpen, setDeliverablesSheetOpen] = useState(false);
   const [draft, setDraft] = useState("");
   const draftRef = useRef("");
@@ -434,22 +417,26 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
   const isConnected = active?.connectionState === "connected";
   const offlineReadOnly = active?.offlineReadOnly === true;
   const revoked = active?.connectionState === "revoked";
+  const canManageComputerSettings = canManageBotComputerSettings(active?.context, active?.computer, revoked);
   const canShowComputerEntry = shouldShowBotComputerEntry(active?.context, active?.computer, revoked);
   const computerCapsule = canShowComputerEntry
-    ? describeBotComputerCapsule(active?.computer, active?.computerStateMode)
+    ? describeBotComputerCapsule(active?.computer, active?.computerStateMode, botId)
     : null;
   const computerStatusStrip = canShowComputerEntry
-    ? describeBotComputerStatusStrip(active?.computer, active?.computerStateMode, active?.computerStateReason)
+    ? describeBotComputerStatusStrip(active?.computer, active?.computerStateMode, active?.computerStateReason, botId)
     : null;
   const streamingComputerTools = useMemo(
     () => (active?.streaming?.tools ?? []).filter(t => isBotComputerToolName(t.toolName)),
     [active?.streaming?.tools],
   );
+  const isThisBotOperatingMac =
+    active?.computerStateMode === "bot_active" &&
+    (!active.computer?.activeOwnerBotId || active.computer.activeOwnerBotId === botId);
   const streamingHasComputerActivity = Boolean(
     canShowComputerEntry &&
     active?.streaming &&
     (streamingComputerTools.length > 0 ||
-      active.computerStateMode === "bot_active" ||
+      isThisBotOperatingMac ||
       active.computerStateMode === "human_takeover"),
   );
   const latestLiveComputerRecord = useMemo(
@@ -1130,51 +1117,7 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
           </View>
           <View style={[styles.streamingBox, { borderColor: colors.borderStrong, backgroundColor: colors.bg }]}>
             {active.streaming.tools.length > 0 ? (
-              <View style={styles.toolList}>
-                {active.streaming.tools.map(tool => {
-                  const view = humanizeBotTool(tool);
-                  const isDone = tool.phase === "completed";
-                  const isErr = tool.phase === "failed";
-                  const tileTone = view.blocked ? "amber" : isErr ? "red" : isDone ? "green" : "blue";
-                  const iconColor = view.blocked
-                    ? colors.warn
-                    : isErr
-                      ? colors.danger
-                      : isDone
-                        ? colors.online
-                        : colors.text;
-                  return (
-                    <View
-                      key={tool.toolCallId}
-                      style={[
-                        styles.toolRow,
-                        {
-                          backgroundColor: colors.bgRow,
-                          borderColor: view.blocked ? colors.warn : colors.hairline,
-                        },
-                      ]}
-                    >
-                      <CardIconTile size={26} tone={tileTone}>
-                        {view.blocked ? (
-                          <AlertCircleIcon size={13} color={colors.warn} />
-                        ) : (
-                          <BotToolGlyph kind={view.kind} color={iconColor} />
-                        )}
-                      </CardIconTile>
-                      <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
-                        <Text numberOfLines={1} style={text(fonts.tiny, { color: colors.text, weight: "600" })}>
-                          {view.label}
-                        </Text>
-                        {view.detail ? (
-                          <Text numberOfLines={1} style={text(fonts.micro, { color: colors.textSecondary })}>
-                            {view.detail}
-                          </Text>
-                        ) : null}
-                      </View>
-                    </View>
-                  );
-                })}
-              </View>
+              <BotToolCallGroup turnId={active.streaming.turnId} tools={active.streaming.tools} />
             ) : null}
             {streamingHasComputerActivity && active.computer ? (() => {
               const lastComputerTool = streamingComputerTools.length > 0
@@ -1254,7 +1197,7 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
         {msg.messageId === recoveryMessageId ? recoveryNotice : null}
         {(() => {
           const computerRecord = computerRecordByMessageId.get(msg.messageId);
-          if (!computerRecord) return null;
+          if (!computerRecord || active?.computer?.botEnabled === false) return null;
           const canOpenLive = computerRecord.live && canShowComputerEntry && isConnected && !offlineReadOnly;
           return (
             <View style={{ alignSelf: "flex-start", width: "94%" }}>
@@ -1794,6 +1737,14 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
           prefsStore={prefsStore}
           savedAccessory={accessory}
           instructionsAvailable={isConnected && caps.includes(BOT_CAP_PERSONAL_SETTINGS)}
+          computerSettingsOption={
+            canManageComputerSettings && isConnected && active?.computer
+              ? {
+                  enabled: active.computer.botEnabled !== false,
+                  execPolicy: active.computer.execPolicy ?? "smart",
+                }
+              : undefined
+          }
           summarySubtitle={summaryParts}
           webCapabilitySummary={webCapabilitySummary}
           onReconnect={
@@ -1822,13 +1773,128 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
       ) : (
         <CodexSheet
           visible={detailsOpen}
-          title="Bot 设置与详情"
+          title={fallbackDetailsPage === "computer" ? "Mac 电脑控制" : "Bot 设置与详情"}
           bottomInset={insets.bottom}
+          onBack={fallbackDetailsPage === "computer" ? () => {
+            setFallbackComputerError(null);
+            setFallbackDetailsPage("menu");
+          } : undefined}
           onClose={() => {
+            setFallbackComputerError(null);
             setFallbackDetailsPage("menu");
             setDetailsOpen(false);
           }}
         >
+          {fallbackDetailsPage === "computer" && canManageComputerSettings && isConnected && active?.computer ? (() => {
+            const enabled = active.computer.botEnabled !== false;
+            const policy: BotComputerExecPolicy = active.computer.execPolicy ?? "smart";
+            const applyFallbackPatch = (patch: { enabled?: boolean; execPolicy?: BotComputerExecPolicy }) => {
+              if (fallbackComputerBusy) return;
+              setFallbackComputerBusy(true);
+              setFallbackComputerError(null);
+              void botStore.setComputerSettings(patch).then(
+                () => {
+                  setFallbackComputerBusy(false);
+                },
+                err => {
+                  setFallbackComputerBusy(false);
+                  setFallbackComputerError(err instanceof Error ? err.message : "保存 Mac 电脑控制设置失败，请重试。");
+                },
+              );
+            };
+            return (
+              <View style={{ paddingHorizontal: metrics.space.xl, gap: metrics.space.md }}>
+                <Pressable
+                  accessibilityRole="switch"
+                  accessibilityLabel="允许此 Bot 控制我的 Mac"
+                  accessibilityState={{ checked: enabled }}
+                  disabled={fallbackComputerBusy}
+                  onPress={() => applyFallbackPatch({ enabled: !enabled })}
+                  style={({ pressed }) => ({
+                    paddingHorizontal: metrics.space.md,
+                    paddingVertical: metrics.space.md,
+                    borderRadius: metrics.radius.card,
+                    borderWidth: 1,
+                    borderColor: colors.border,
+                    backgroundColor: pressed ? colors.bgRow : colors.bgElevated,
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: metrics.space.md,
+                    opacity: fallbackComputerBusy ? 0.65 : 1,
+                  })}
+                >
+                  <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                    <Text style={text(fonts.body, { color: colors.text, weight: "600" })}>
+                      允许此 Bot 控制我的 Mac
+                    </Text>
+                    <Text style={text(fonts.micro, { color: colors.textSecondary })}>
+                      关闭后此 Bot 不挂载 Mac 桌面与命令工具，顶部屏幕入口也会隐藏
+                    </Text>
+                  </View>
+                  <CodexSwitch
+                    accessibilityLabel="允许此 Bot 控制我的 Mac"
+                    value={enabled}
+                    disabled={fallbackComputerBusy}
+                    onValueChange={next => applyFallbackPatch({ enabled: next })}
+                  />
+                </Pressable>
+
+                {enabled ? (
+                  <View style={{ gap: metrics.space.sm }}>
+                    <Text style={text(fonts.small, { color: colors.textSecondary, weight: "600" })}>
+                      本机命令授权模式
+                    </Text>
+                    {BOT_COMPUTER_EXEC_POLICY_OPTIONS.map(option => {
+                      const selected = policy === option.value;
+                      return (
+                        <Pressable
+                          key={option.value}
+                          accessibilityRole="radio"
+                          accessibilityLabel={option.label}
+                          accessibilityState={{ selected }}
+                          disabled={fallbackComputerBusy}
+                          onPress={() => {
+                            if (!selected) applyFallbackPatch({ execPolicy: option.value });
+                          }}
+                          style={({ pressed }) => ({
+                            paddingHorizontal: metrics.space.md,
+                            paddingVertical: metrics.space.md,
+                            borderRadius: metrics.radius.card,
+                            borderWidth: 1,
+                            borderColor: selected ? colors.text : colors.border,
+                            backgroundColor: pressed ? colors.bgRow : colors.bgElevated,
+                            gap: 4,
+                            opacity: fallbackComputerBusy ? 0.65 : 1,
+                          })}
+                        >
+                          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: metrics.space.sm }}>
+                            <Text style={text(fonts.body, { color: colors.text, weight: "600", flex: 1 })}>
+                              {option.label}
+                            </Text>
+                            <Text style={text(fonts.tiny, { color: selected ? colors.online : colors.textTertiary, weight: "600" })}>
+                              {selected ? "当前" : ""}
+                            </Text>
+                          </View>
+                          <Text style={text(fonts.micro, { color: colors.textSecondary, lineHeight: Math.round(fonts.micro * 1.45) })}>
+                            {option.description}
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                    <Hint>L0 硬禁红线（sudo、钥匙串/私钥路径、破坏性系统命令）在任何模式下都永不放行。</Hint>
+                  </View>
+                ) : (
+                  <Hint>已关闭此 Bot 的 Mac 电脑控制权限。如需恢复，随时重新打开上方开关即可。</Hint>
+                )}
+
+                {fallbackComputerError ? (
+                  <Text accessibilityLiveRegion="polite" style={text(fonts.small, { color: colors.danger })}>
+                    {fallbackComputerError}
+                  </Text>
+                ) : null}
+              </View>
+            );
+          })() : (
           <View style={{ paddingHorizontal: metrics.space.xl, gap: metrics.space.md }}>
             <Card style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.md }}>
               <BotAvatar avatar={avatar} accessory={accessory} name={title} size={46} />
@@ -1854,6 +1920,21 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
             </Card>
 
             {webCapabilitySummary ? <Hint>{webCapabilitySummary}</Hint> : null}
+            {canManageComputerSettings && isConnected && active?.computer ? (
+              <SheetRow
+                title="Mac 电脑控制"
+                note={
+                  active.computer.botEnabled !== false
+                    ? `已开启 · ${formatBotComputerExecPolicyLabel(active.computer.execPolicy)}`
+                    : "已关闭"
+                }
+                onPress={() => {
+                  setFallbackComputerError(null);
+                  setFallbackDetailsPage("computer");
+                  void botStore.getComputerSettings().catch(() => undefined);
+                }}
+              />
+            ) : null}
             {session && !revoked && (liveEntry || cachedEntry || active?.context) ? (
               <BotConnectorSettingsRows onOpen={setFallbackDetailsPage} />
             ) : null}
@@ -1911,6 +1992,7 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
               {`连接状态：${botStatus.label}${active?.nodeDisplayName ? ` · 节点：${active.nodeDisplayName}` : ""}`}
             </Hint>
           </View>
+          )}
         </CodexSheet>
       )}
 
@@ -1997,6 +2079,7 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
       {/* Admin Mac Computer Fullscreen Watch & Takeover Modal */}
       {computerModalOpen && canShowComputerEntry && active?.computer ? (
         <BotComputerModal
+          currentBotId={botId}
           computer={active.computer}
           stateMode={active.computerStateMode}
           stateReason={active.computerStateReason}
@@ -2131,19 +2214,6 @@ const styles = StyleSheet.create({
     borderBottomLeftRadius: 4,
     borderWidth: 1,
     gap: metrics.space.sm,
-  },
-  toolList: {
-    gap: metrics.space.xs,
-  },
-  toolRow: {
-    minHeight: 40,
-    flexDirection: "row",
-    alignItems: "center",
-    gap: metrics.space.sm,
-    paddingHorizontal: metrics.space.sm,
-    paddingVertical: 6,
-    borderRadius: 10,
-    borderWidth: 1,
   },
   reasoningBtn: {
     minHeight: 44,

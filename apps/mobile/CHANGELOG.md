@@ -4,6 +4,13 @@
 
 ## Unreleased
 
+- 优化 Bot 对话体验、分层命令授权与多 Bot Mac 电脑管控（M4.1）：
+  - Bot 对话工具步骤列表新增可折叠组件 `BotToolCallGroup`（对齐 DSH `ToolCallGroup` 样式）：单步精简展示、`>= 2` 步默认折叠为单行汇总条（含总步数、完成计数与当前执行简述），开启新回合自动重置折叠；保留各步骤脱敏短摘要防止完成后消失。
+  - 审批卡片 `BotConfirmationCard`（含全屏 `BotComputerModal` 屏内卡片）适配 `allowTurnGrant`：对允许本回合授权的 Mac 常规变更命令提供「仅本次允许 / 本回合免再问 / 拒绝」操作，高危命令与非电脑审批保持原有双按钮不变。
+  - Bots 列表副标题改为展示最新一条 `user | assistant` 消息的纯文本首行摘要（纯客户端提取并剔除 Markdown 语法，发送/回合结束立即刷新，无聊天历史时展示简介或「暂无对话」），移除旧引导提示文案；右侧时间改用最新消息时间。
+  - Bot 设置新增仅对获授 `bot/v1/computer` 的管理员可见的「Mac 电脑控制」设置页，支持单 Bot 级开关「允许此 Bot 控制我的 Mac」（关闭后隐藏顶栏入口与内嵌预览卡片）及 3 档命令授权模式（「智能授权（推荐）」「本 Bot 自动执行」「每次都确认」）。
+  - 适配跨 Bot Mac 副屏 GUI 互斥锁与 `computer/busy-by-other-bot` 错误提示，在顶栏胶囊、提示条与全屏屏幕内优雅提示另一只正在占用 Mac 副屏的 Bot 名称。[Mac 电脑控制设计](../../docs/bot/mac-computer.md)
+
 ## 0.7.6 · 2026-12-07 · versionCode 32
 
 - 新增 **Admin 专属 Mac mini 电脑控制与实时屏幕（`bot/v1/computer`）**：

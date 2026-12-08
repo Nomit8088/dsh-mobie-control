@@ -387,6 +387,39 @@ async function createComputerBotHarness(t, options = {}) {
         }));
         return;
       }
+      if (frame.method === "bot/computer/settings/get") {
+        ws.send(encodeBotFrame({
+          t: "res",
+          id: frame.id,
+          ok: true,
+          value: {
+            enabled: computerContext.botEnabled !== false,
+            execPolicy: computerContext.execPolicy ?? "smart",
+            revision: 1,
+          },
+        }));
+        return;
+      }
+      if (frame.method === "bot/computer/settings/set") {
+        const nextEnabled = frame.args.enabled !== undefined ? frame.args.enabled : computerContext.botEnabled !== false;
+        const nextPolicy = frame.args.execPolicy ?? computerContext.execPolicy ?? "smart";
+        computerContext = {
+          ...computerContext,
+          botEnabled: nextEnabled,
+          execPolicy: nextPolicy,
+        };
+        ws.send(encodeBotFrame({
+          t: "res",
+          id: frame.id,
+          ok: true,
+          value: {
+            enabled: nextEnabled,
+            execPolicy: nextPolicy,
+            revision: 2,
+          },
+        }));
+        return;
+      }
       ws.send(encodeBotFrame({
         t: "res",
         id: frame.id,
@@ -1055,4 +1088,100 @@ test("viewer URL allowlist, 17B big-endian video header parser, close codes, com
   assert.ok(html.includes("/stream"));
   assert.ok(html.includes("createImageBitmap"));
   assert.ok(html.includes("isTakeover()"));
+});
+
+test("M4.1: BotStore preserves tool summaries, updates recentPreviews immediately, and syncs per-Bot computer settings", async t => {
+  const { nodeId, botId, accountId, store, pushToClients, getStopStreamsCount } = await createComputerBotHarness(t, {
+    computerEnabled: true,
+    advertiseCap: true,
+  });
+
+  await store.openBot(nodeId, botId);
+  assert.equal(store.getSnapshot().active?.connectionState, "connected");
+
+  const key = `${nodeId}:${botId}`;
+  // 1) History load immediately populates recentPreviews
+  assert.equal(store.getSnapshot().recentPreviews?.[key]?.text, "你好，我可以协助操作 Mac mini。");
+
+  // 2) Sending a message updates recentPreviews immediately before terminal
+  const sent = await store.sendMessage("帮我检查 **磁盘空间**");
+  assert.equal(sent.ok, true);
+  assert.equal(store.getSnapshot().recentPreviews?.[key]?.text, "帮我检查 磁盘空间");
+
+  // 3) Tool progress retains previous summary if completion frame omits summary
+  pushToClients({
+    t: "bot/tool/progress",
+    turnId: sent.turnId,
+    threadId: `main:${botId}:${accountId}`,
+    seq: 1,
+    toolCallId: "tc_df",
+    toolName: "bot_computer_exec",
+    phase: "started",
+    summary: "df -h",
+    at: Date.now(),
+  });
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(store.getSnapshot().active?.streaming?.tools[0]?.summary, "df -h");
+
+  pushToClients({
+    t: "bot/tool/progress",
+    turnId: sent.turnId,
+    threadId: `main:${botId}:${accountId}`,
+    seq: 2,
+    toolCallId: "tc_df",
+    toolName: "bot_computer_exec",
+    phase: "completed",
+    at: Date.now(),
+  });
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(store.getSnapshot().active?.streaming?.tools[0]?.phase, "completed");
+  assert.equal(store.getSnapshot().active?.streaming?.tools[0]?.summary, "df -h");
+
+  // 4) Turn terminal updates recentPreviews to assistant reply
+  pushToClients({
+    t: "bot/turn/terminal",
+    turnId: sent.turnId,
+    requestId: store.getSnapshot().active?.inFlightRequest?.requestId ?? "req_dummy",
+    threadId: `main:${botId}:${accountId}`,
+    seq: 3,
+    status: "completed",
+    text: "### 磁盘充足\n剩余 500GB。",
+    assistantMessageId: "msg_df_reply",
+    finishedAt: Date.now() + 100,
+  });
+  await new Promise(r => setTimeout(r, 25));
+  assert.equal(store.getSnapshot().recentPreviews?.[key]?.text, "磁盘充足");
+
+  // 5) Per-Bot computer settings get/set updates active.computer and stops streams when disabled
+  const currentSettings = await store.getComputerSettings();
+  assert.equal(currentSettings.enabled, true);
+  assert.equal(currentSettings.execPolicy, "smart");
+
+  const stopBefore = getStopStreamsCount();
+  const updated = await store.setComputerSettings({ enabled: false, execPolicy: "auto_safe" });
+  assert.equal(updated.enabled, false);
+  assert.equal(updated.execPolicy, "auto_safe");
+  assert.equal(store.getSnapshot().active?.computer?.botEnabled, false);
+  assert.equal(store.getSnapshot().active?.computer?.execPolicy, "auto_safe");
+  assert.ok(getStopStreamsCount() > stopBefore, "disabling Bot computer control must stop native streams");
+
+  // 6) bot/computer/state preserves botEnabled & execPolicy and applies activeOwner fields
+  pushToClients({
+    t: "bot/computer/state",
+    daemonOnline: true,
+    displayReady: true,
+    screenLocked: false,
+    tccReady: true,
+    execEnabled: true,
+    controlMode: "bot_active",
+    display: { width: 1280, height: 800 },
+    activeOwnerBotId: "bot_other",
+    activeOwnerBotName: "Other Bot",
+    at: Date.now(),
+  });
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(store.getSnapshot().active?.computer?.botEnabled, false);
+  assert.equal(store.getSnapshot().active?.computer?.execPolicy, "auto_safe");
+  assert.equal(store.getSnapshot().active?.computer?.activeOwnerBotId, "bot_other");
+  assert.equal(store.getSnapshot().active?.computer?.activeOwnerBotName, "Other Bot");
 });

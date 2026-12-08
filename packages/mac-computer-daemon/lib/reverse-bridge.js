@@ -216,6 +216,7 @@ export class ReverseBridgeClient {
             }
         }
         const tccReady = Boolean(st && st.tcc.screenCapture && st.tcc.accessibility && st.tcc.postEvent);
+        const activeOwner = this.controlState.activeOwner;
         return {
             enabled: true,
             daemonOnline: true,
@@ -228,6 +229,8 @@ export class ReverseBridgeClient {
                 width: st?.display.width ?? this.displayWidth,
                 height: st?.display.height ?? this.displayHeight,
             },
+            ...(activeOwner?.botId ? { activeOwnerBotId: activeOwner.botId } : {}),
+            ...(activeOwner?.botName ? { activeOwnerBotName: activeOwner.botName } : {}),
         };
     }
     async sendHello(ws) {
@@ -370,16 +373,22 @@ export class ReverseBridgeClient {
                 });
             }
             case "computer/observe": {
-                return this.performBotObserve(typeof params.quality === "number" ? params.quality : 0.65);
+                return this.performBotObserveLocked(typeof params.quality === "number" ? params.quality : 0.65, extractBotOwner(params));
             }
             case "computer/mouse": {
-                return this.performBotMouse(params);
+                const owner = extractBotOwner(params);
+                const { botId: _b, botName: _n, ...mouseParams } = params;
+                return this.performBotMouse(mouseParams, owner);
             }
             case "computer/keyboard": {
-                return this.performBotKeyboard(params);
+                const owner = extractBotOwner(params);
+                const { botId: _b, botName: _n, ...keyParams } = params;
+                return this.performBotKeyboard(keyParams, owner);
             }
             case "computer/app": {
-                return this.performBotApp(params);
+                const owner = extractBotOwner(params);
+                const { botId: _b, botName: _n, ...appParams } = params;
+                return this.performBotApp(appParams, owner);
             }
             case "computer/exec": {
                 if (!this.execEnabled) {
@@ -492,6 +501,25 @@ export class ReverseBridgeClient {
             return { ok: false, releasedModifiers: 0 };
         }
     }
+    async performBotObserveLocked(quality, owner) {
+        const lease = await this.controlState.beginBotAction(async () => {
+            const st = await this.helper.getStatus();
+            this.lastHelperStatus = st;
+            return {
+                screenLocked: st.screenLocked,
+                tccReady: st.tcc.screenCapture,
+                hidIdleSeconds: st.hidIdleSeconds,
+                humanIdleSeconds: st.humanIdleSeconds,
+                humanActive: st.humanActive,
+            };
+        }, { owner, skipHidYield: true });
+        try {
+            return await this.performBotObserve(quality);
+        }
+        finally {
+            lease.release();
+        }
+    }
     async performBotObserve(quality) {
         const status = await this.helper.getStatus();
         this.lastHelperStatus = status;
@@ -517,7 +545,7 @@ export class ReverseBridgeClient {
             })),
         };
     }
-    async performBotMouse(params) {
+    async performBotMouse(params, owner) {
         const lease = await this.controlState.beginBotAction(async () => {
             const st = await this.helper.getStatus();
             this.lastHelperStatus = st;
@@ -528,7 +556,7 @@ export class ReverseBridgeClient {
                 humanIdleSeconds: st.humanIdleSeconds,
                 humanActive: st.humanActive,
             };
-        });
+        }, { owner });
         try {
             const st = await this.helper.getStatus();
             this.lastHelperStatus = st;
@@ -553,7 +581,7 @@ export class ReverseBridgeClient {
             lease.release();
         }
     }
-    async performBotKeyboard(params) {
+    async performBotKeyboard(params, owner) {
         const lease = await this.controlState.beginBotAction(async () => {
             const st = await this.helper.getStatus();
             this.lastHelperStatus = st;
@@ -564,7 +592,7 @@ export class ReverseBridgeClient {
                 humanIdleSeconds: st.humanIdleSeconds,
                 humanActive: st.humanActive,
             };
-        });
+        }, { owner });
         try {
             const st = await this.helper.getStatus();
             this.lastHelperStatus = st;
@@ -586,15 +614,31 @@ export class ReverseBridgeClient {
             lease.release();
         }
     }
-    async performBotApp(params) {
+    async performBotApp(params, owner) {
         if (params.action === "wait") {
             const ms = Math.max(50, Math.min(10_000, Math.round(params.waitMs ?? 1_000)));
-            await delay(ms);
-            if (params.captureAfter) {
-                const observe = await this.performBotObserve(0.62);
-                return { ok: true, waitedMs: ms, observe };
+            const lease = await this.controlState.beginBotAction(async () => {
+                const st = await this.helper.getStatus();
+                this.lastHelperStatus = st;
+                return {
+                    screenLocked: st.screenLocked,
+                    tccReady: st.tcc.screenCapture,
+                    hidIdleSeconds: st.hidIdleSeconds,
+                    humanIdleSeconds: st.humanIdleSeconds,
+                    humanActive: st.humanActive,
+                };
+            }, { owner, skipHidYield: true });
+            try {
+                await delay(ms);
+                if (params.captureAfter) {
+                    const observe = await this.performBotObserve(0.62);
+                    return { ok: true, waitedMs: ms, observe };
+                }
+                return { ok: true, waitedMs: ms };
             }
-            return { ok: true, waitedMs: ms };
+            finally {
+                lease.release();
+            }
         }
         // Check target app against sensitive app blacklist BEFORE opening or focusing.
         this.sensitiveAppPolicy.assertAllowedTarget({
@@ -611,7 +655,7 @@ export class ReverseBridgeClient {
                 humanIdleSeconds: st.humanIdleSeconds,
                 humanActive: st.humanActive,
             };
-        });
+        }, { owner });
         try {
             const res = await this.helper.openApp({
                 appName: params.appName,
@@ -635,6 +679,14 @@ export class ReverseBridgeClient {
             lease.release();
         }
     }
+}
+function extractBotOwner(params) {
+    const rawId = typeof params.botId === "string" ? params.botId.trim() : "";
+    if (!rawId)
+        return undefined;
+    const botId = rawId.slice(0, 128);
+    const rawName = typeof params.botName === "string" ? params.botName.trim() : "";
+    return rawName ? { botId, botName: rawName.slice(0, 128) } : { botId };
 }
 function delay(ms) {
     return new Promise((resolvePromise) => {

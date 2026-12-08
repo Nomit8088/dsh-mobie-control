@@ -15,6 +15,7 @@ import {
   BOT_CACHE_STORAGE_KEY,
   BotCache,
   botCacheScopeKey,
+  extractBotPreviewText,
 } from "../src/store/bot-cache.ts";
 
 function createMemoryStore() {
@@ -257,4 +258,51 @@ test("BotCache enforces 96 KiB total record cap and 40-message / 24 KiB per-bot 
       assert.ok(history.messages.length <= BOT_CACHE_LIMITS.maxMessagesPerBot);
     }
   }
+});
+
+test("M4.1: extractBotPreviewText strips Markdown syntax and BotCache projects latest message preview", async () => {
+  assert.equal(
+    extractBotPreviewText("## **总结报告**\n- 第一条要点\n- 第二条要点"),
+    "总结报告",
+  );
+  assert.equal(
+    extractBotPreviewText("```bash\nls -la\n```\n已查看 [文档](https://example.com) 中的 `config.json` 配置。"),
+    "已查看 文档 中的 config.json 配置。",
+  );
+  assert.equal(
+    extractBotPreviewText("```ts\nconst answer = 42;\nconsole.log(answer);\n```"),
+    "const answer = 42;",
+  );
+  assert.equal(
+    extractBotPreviewText("> - [x] 完成 *构建* 与 **验证**"),
+    "完成 构建 与 验证",
+  );
+  const longText = "这是一段非常长的中文回复内容，用来验证提取列表预览文本时会按上限平滑截断并加上省略号而不是把整个卡片撑破。";
+  const clipped = extractBotPreviewText(longText, 24);
+  assert.ok(clipped.length <= 24);
+  assert.ok(clipped.endsWith("…"));
+
+  const storage = createMemoryStore();
+  const session = makeSession();
+  const cache = new BotCache(storage);
+  await cache.init(session);
+  cache.confirmRegistration({ registrationId: "reg_1", epoch: 1 });
+  const scope = {
+    ...session,
+    registrationId: "reg_1",
+    registrationEpoch: 1,
+    nodeId: NODE_ALPHA,
+    botId: "research",
+    botGrantEpoch: 1,
+  };
+
+  cache.recordHistory(scope, [
+    { messageId: "m1", role: "user", text: "帮我看一下 Mac mini 状态", createdAt: 1000 },
+    { messageId: "m2", role: "assistant", text: "### 状态正常\nCPU 占用较低。", createdAt: 2000 },
+  ], false);
+  await cache.flush();
+
+  const summary = cache.getSnapshot().bots.find(b => b.botId === scope.botId);
+  assert.equal(summary?.lastMessagePreview, "状态正常");
+  assert.equal(summary?.lastMessageAt, 2000);
 });

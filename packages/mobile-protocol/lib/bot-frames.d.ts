@@ -4,7 +4,7 @@ import { type BotGoogleConnectionRequest } from "./bot-google.ts";
 import { type BotCliConnectionRequest } from "./bot-cli-connectors.ts";
 import { type BotMcpConnectionRequest } from "./bot-mcp.ts";
 import { type BotMailConnectionRequest } from "./bot-mail.ts";
-import { type BotComputerControlArgs, type BotComputerStateFrame, type BotComputerStreamCloseArgs } from "./bot-computer.ts";
+import { type BotComputerControlArgs, type BotComputerSettingsSetArgs, type BotComputerStateFrame, type BotComputerStreamCloseArgs } from "./bot-computer.ts";
 import { type BotConnectorHint, type BotTurnSource } from "./bot-turn-sources.ts";
 import { type PlatformTime } from "./platform-sign.ts";
 export interface BotOfferFrame {
@@ -169,6 +169,8 @@ export interface BotRpcArgsMap {
     "bot/computer/stream/open": Record<string, never>;
     "bot/computer/stream/close": BotComputerStreamCloseArgs;
     "bot/computer/control": BotComputerControlArgs;
+    "bot/computer/settings/get": Record<string, never>;
+    "bot/computer/settings/set": BotComputerSettingsSetArgs;
     "bot/schedule/list": BotScheduleListArgs;
     "bot/schedule/create": BotScheduleCreateArgs;
     "bot/schedule/update": BotScheduleUpdateArgs;

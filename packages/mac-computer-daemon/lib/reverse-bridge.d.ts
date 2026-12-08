@@ -71,6 +71,7 @@ export declare class ReverseBridgeClient {
     /** Directly dispatch an RPC method (also exposed for unit/smoke testing). */
     dispatchRpc(method: string, params: Record<string, unknown>): Promise<unknown>;
     private safeReleaseModifiers;
+    private performBotObserveLocked;
     private performBotObserve;
     private performBotMouse;
     private performBotKeyboard;

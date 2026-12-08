@@ -293,6 +293,7 @@ export const BOT_ERROR_DEFINITIONS = {
   "computer/model-no-vision": { retryable: false, message: "selected model does not support image input for computer GUI control" },
   "computer/exec-denied": { retryable: false, message: "host command rejected by security policy" },
   "computer/exec-timeout": { retryable: true, message: "host command timed out" },
+  "computer/busy-by-other-bot": { retryable: true, message: "another Bot is currently using the Mac virtual display" },
   "internal/error": { retryable: false, message: "bot runtime internal error" },
 } as const;
 
@@ -588,12 +589,16 @@ export interface BotPendingConfirmation {
   readonly summary: string;
   readonly argsDigest: string;
   readonly argsPreview: Record<string, unknown>;
+  /** Optional. Only `true` for L2 `bot_computer_exec` when server policy permits a turn-scoped grant. */
+  readonly allowTurnGrant?: boolean;
   readonly createdAt: number;
   readonly expiresAt: number;
 }
 
+export type BotConfirmGrantScope = "once" | "turn";
+
 export type BotConfirmDecision =
-  | { readonly approved: true }
+  | { readonly approved: true; readonly grantScope?: BotConfirmGrantScope }
   | { readonly approved: false; readonly reason?: string };
 
 export interface BotActiveTurnSnapshot {

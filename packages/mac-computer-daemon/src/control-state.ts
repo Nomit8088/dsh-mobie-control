@@ -8,6 +8,7 @@ import {
   ComputerError,
   type ActiveStreamSession,
   type AuthEpochValue,
+  type BotActionOwner,
   type ControlMode,
   type ContextControlMode,
   type IssuedStreamTicket,
@@ -19,6 +20,7 @@ export interface ControlStateOptions {
   readonly hidYieldSeconds?: number;
   readonly hidWaitTimeoutMs?: number;
   readonly hidPollIntervalMs?: number;
+  readonly botQueueTimeoutMs?: number;
   readonly ticketTtlMs?: number;
   readonly bridgeDisconnectGraceMs?: number;
   readonly now?: () => number;
@@ -36,8 +38,27 @@ export interface BotActionProbe {
   readonly humanActive?: boolean;
 }
 
+export interface BotActionOptions {
+  readonly owner?: BotActionOwner;
+  readonly signal?: AbortSignal;
+  readonly queueTimeoutMs?: number;
+  readonly skipHidYield?: boolean;
+}
+
 export interface BotActionLease {
+  readonly owner: BotActionOwner;
   readonly release: () => void;
+}
+
+interface QueuedBotWaiter {
+  readonly owner: BotActionOwner;
+  readonly enqueuedAt: number;
+  readonly resolve: () => void;
+  readonly reject: (err: Error) => void;
+  readonly timer: ReturnType<typeof setTimeout>;
+  readonly signal?: AbortSignal;
+  readonly cleanupSignal?: () => void;
+  settled: boolean;
 }
 
 interface StoredTicket extends IssuedStreamTicket {
@@ -91,10 +112,14 @@ export class ControlStateMachine {
   private takeoverActor: string | null = null;
   private botWaitAbort: AbortController | null = null;
   private botLeaseCount = 0;
+  private leaseGeneration = 0;
+  private activeBotOwner: BotActionOwner | null = null;
+  private readonly botWaitQueue: QueuedBotWaiter[] = [];
 
   private readonly hidYieldSeconds: number;
   private readonly hidWaitTimeoutMs: number;
   private readonly hidPollIntervalMs: number;
+  private readonly botQueueTimeoutMs: number;
   private readonly ticketTtlMs: number;
   private readonly bridgeDisconnectGraceMs: number;
   private readonly now: () => number;
@@ -113,6 +138,7 @@ export class ControlStateMachine {
     this.hidYieldSeconds = options.hidYieldSeconds ?? 3;
     this.hidWaitTimeoutMs = options.hidWaitTimeoutMs ?? 15_000;
     this.hidPollIntervalMs = options.hidPollIntervalMs ?? 250;
+    this.botQueueTimeoutMs = options.botQueueTimeoutMs ?? 15_000;
     this.ticketTtlMs = options.ticketTtlMs ?? 30_000;
     this.bridgeDisconnectGraceMs = options.bridgeDisconnectGraceMs ?? 15_000;
     this.now = options.now ?? (() => Date.now());
@@ -132,6 +158,22 @@ export class ControlStateMachine {
 
   get activeTakeoverActor(): string | null {
     return this.takeoverActor;
+  }
+
+  get activeOwner(): BotActionOwner | null {
+    return this.activeBotOwner;
+  }
+
+  get activeOwnerBotId(): string | undefined {
+    return this.activeBotOwner?.botId;
+  }
+
+  get activeOwnerBotName(): string | undefined {
+    return this.activeBotOwner?.botName;
+  }
+
+  get queuedBotCount(): number {
+    return this.botWaitQueue.length;
   }
 
   onStateChange(listener: (mode: ControlMode, previous: ControlMode, reason: string) => void): () => void {
@@ -183,86 +225,245 @@ export class ControlStateMachine {
     }
   }
 
+  private acquireBotSlot(
+    owner: BotActionOwner,
+    signal?: AbortSignal,
+    queueTimeoutMs?: number,
+  ): Promise<number> {
+    this.assertBotAllowed();
+    if (signal?.aborted) {
+      return Promise.reject(new ComputerError("computer/unavailable", "Bot GUI action aborted"));
+    }
+
+    if (this.activeBotOwner === null) {
+      this.activeBotOwner = owner;
+      this.botLeaseCount = 1;
+      return Promise.resolve(this.leaseGeneration);
+    }
+
+    if (this.activeBotOwner.botId === owner.botId) {
+      if (!this.activeBotOwner.botName && owner.botName) {
+        this.activeBotOwner = owner;
+      }
+      this.botLeaseCount += 1;
+      return Promise.resolve(this.leaseGeneration);
+    }
+
+    const timeoutMs = queueTimeoutMs ?? this.botQueueTimeoutMs;
+    if (timeoutMs <= 0) {
+      const current = this.activeBotOwner;
+      const label = current.botName || current.botId;
+      return Promise.reject(
+        new ComputerError(
+          "computer/busy-by-other-bot",
+          `Another Bot (${label}) is currently using the Mac virtual display`,
+          {
+            ownerBotId: current.botId,
+            ...(current.botName ? { ownerBotName: current.botName } : {}),
+            waitedMs: 0,
+          },
+        ),
+      );
+    }
+
+    const enqueuedAt = this.now();
+    return new Promise<number>((resolve, reject) => {
+      const removeFromQueue = (target: QueuedBotWaiter) => {
+        const idx = this.botWaitQueue.indexOf(target);
+        if (idx >= 0) this.botWaitQueue.splice(idx, 1);
+      };
+
+      const onAbort = () => {
+        if (waiter.settled) return;
+        waiter.settled = true;
+        clearTimeout(waiter.timer);
+        removeFromQueue(waiter);
+        reject(new ComputerError("computer/unavailable", "Bot GUI action aborted while waiting for Mac display"));
+      };
+
+      const timer = setTimeout(() => {
+        if (waiter.settled) return;
+        waiter.settled = true;
+        waiter.cleanupSignal?.();
+        removeFromQueue(waiter);
+        const current = this.activeBotOwner;
+        const label = current?.botName || current?.botId || "another Bot";
+        reject(
+          new ComputerError(
+            "computer/busy-by-other-bot",
+            `Another Bot (${label}) is currently using the Mac virtual display`,
+            {
+              ...(current ? { ownerBotId: current.botId } : {}),
+              ...(current?.botName ? { ownerBotName: current.botName } : {}),
+              waitedMs: Math.max(0, this.now() - enqueuedAt),
+            },
+          ),
+        );
+      }, timeoutMs);
+      timer.unref?.();
+
+      const waiter: QueuedBotWaiter = {
+        owner,
+        enqueuedAt,
+        resolve: () => resolve(this.leaseGeneration),
+        reject,
+        timer,
+        signal,
+        cleanupSignal: signal ? () => signal.removeEventListener("abort", onAbort) : undefined,
+        settled: false,
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+      this.botWaitQueue.push(waiter);
+    });
+  }
+
+  private rejectAllQueuedBots(error: Error): void {
+    while (this.botWaitQueue.length > 0) {
+      const waiter = this.botWaitQueue.shift()!;
+      if (waiter.settled) continue;
+      waiter.settled = true;
+      clearTimeout(waiter.timer);
+      waiter.cleanupSignal?.();
+      waiter.reject(error);
+    }
+  }
+
+  private releaseBotSlot(expectedGeneration: number): void {
+    if (expectedGeneration !== this.leaseGeneration) return;
+    this.botLeaseCount = Math.max(0, this.botLeaseCount - 1);
+    if (this.botLeaseCount > 0) return;
+
+    // Hand off to the next waiting Bot in strict FIFO order if still allowed.
+    if (this.currentMode !== "human_takeover" && this.currentMode !== "estop") {
+      while (this.botWaitQueue.length > 0) {
+        const next = this.botWaitQueue.shift()!;
+        if (next.settled) continue;
+        next.settled = true;
+        clearTimeout(next.timer);
+        next.cleanupSignal?.();
+        if (next.signal?.aborted) {
+          next.reject(new ComputerError("computer/unavailable", "Bot GUI action aborted while waiting for Mac display"));
+          continue;
+        }
+        // Synchronously assign next owner before resolving so no concurrent caller can cut in line.
+        this.activeBotOwner = next.owner;
+        this.botLeaseCount = 1;
+        if (this.currentMode === "bot_active" || this.currentMode === "yielding") {
+          this.transition("idle", "bot-owner-handoff");
+        }
+        next.resolve();
+        return;
+      }
+    }
+
+    this.activeBotOwner = null;
+    if (this.currentMode === "bot_active" || this.currentMode === "yielding") {
+      this.transition("idle", "bot-action-complete");
+    }
+  }
+
   /**
    * Acquire exclusive Bot GUI execution lease.
-   * Enforces screen-lock, TCC readiness, takeover/estop lockout, and HID-active yielding.
+   * Enforces cross-Bot single-owner FIFO mutex, screen-lock, TCC readiness,
+   * takeover/estop lockout, and HID-active yielding.
    */
-  async beginBotAction(probe: () => Promise<BotActionProbe> | BotActionProbe): Promise<BotActionLease> {
-    this.assertBotAllowed();
+  async beginBotAction(
+    probe: () => Promise<BotActionProbe> | BotActionProbe,
+    options: BotActionOptions = {},
+  ): Promise<BotActionLease> {
+    const owner: BotActionOwner = options.owner?.botId
+      ? {
+          botId: options.owner.botId,
+          ...(options.owner.botName ? { botName: options.owner.botName } : {}),
+        }
+      : { botId: "default" };
+    const slotGeneration = await this.acquireBotSlot(owner, options.signal, options.queueTimeoutMs);
 
-    const startedAt = this.now();
-    let yielded = false;
+    let slotReleased = false;
+    const releaseSlotOnce = () => {
+      if (slotReleased) return;
+      slotReleased = true;
+      this.releaseBotSlot(slotGeneration);
+    };
 
-    while (true) {
+    try {
       this.assertBotAllowed();
-      const status = await probe();
-      if (status.screenLocked) {
-        if (yielded && this.currentMode === "yielding") {
-          this.transition("idle", "screen-locked");
-        }
-        throw new ComputerError("computer/screen-locked", "Mac screen is locked; Layer 2 GUI control is unavailable");
-      }
-      if (!status.tccReady) {
-        if (yielded && this.currentMode === "yielding") {
-          this.transition("idle", "permission-missing");
-        }
-        throw new ComputerError(
-          "computer/permission-missing",
-          "macOS Screen Recording or Accessibility TCC permission is missing",
-        );
+      if (options.signal?.aborted) {
+        throw new ComputerError("computer/unavailable", "Bot GUI action aborted");
       }
 
-      const effectiveIdle = status.humanIdleSeconds ?? status.hidIdleSeconds;
-      const hostBusy = status.humanActive === true || effectiveIdle < this.hidYieldSeconds;
+      const startedAt = this.now();
+      let yielded = false;
 
-      if (!hostBusy) {
+      while (true) {
         this.assertBotAllowed();
-        this.botLeaseCount += 1;
-        this.transition("bot_active", yielded ? "hid-idle-resumed" : "bot-action-start");
-        let released = false;
-        return {
-          release: () => {
-            if (released) return;
-            released = true;
-            this.botLeaseCount = Math.max(0, this.botLeaseCount - 1);
-            if (this.botLeaseCount === 0 && this.currentMode === "bot_active") {
-              this.transition("idle", "bot-action-complete");
-            }
-          },
-        };
-      }
-
-      const elapsed = this.now() - startedAt;
-      if (elapsed >= this.hidWaitTimeoutMs) {
-        if (this.currentMode === "yielding") {
-          this.transition("idle", "hid-yield-timeout");
+        if (options.signal?.aborted) {
+          throw new ComputerError("computer/unavailable", "Bot GUI action aborted");
         }
-        throw new ComputerError(
-          "computer/host-busy",
-          `Host user is actively using Mac (HID idle ${effectiveIdle.toFixed(1)}s < ${this.hidYieldSeconds}s); Bot yielded`,
-          { hidIdleSeconds: effectiveIdle, waitedMs: elapsed },
-        );
-      }
-
-      if (!yielded) {
-        yielded = true;
-        this.transition("yielding", "host-hid-active");
-      }
-
-      const waitMs = Math.min(this.hidPollIntervalMs, Math.max(1, this.hidWaitTimeoutMs - elapsed));
-      const ac = new AbortController();
-      this.botWaitAbort = ac;
-      try {
-        await this.sleepFn(waitMs, ac.signal);
-      } catch {
-        // Aborted by takeover, estop, or disconnect.
+        const status = await probe();
         this.assertBotAllowed();
-        throw new ComputerError("computer/host-busy", "Bot GUI action interrupted while yielding");
-      } finally {
-        if (this.botWaitAbort === ac) {
-          this.botWaitAbort = null;
+        if (status.screenLocked) {
+          throw new ComputerError("computer/screen-locked", "Mac screen is locked; Layer 2 GUI control is unavailable");
+        }
+        if (!status.tccReady) {
+          throw new ComputerError(
+            "computer/permission-missing",
+            "macOS Screen Recording or Accessibility TCC permission is missing",
+          );
+        }
+
+        const effectiveIdle = status.humanIdleSeconds ?? status.hidIdleSeconds;
+        const hostBusy =
+          options.skipHidYield !== true &&
+          (status.humanActive === true || effectiveIdle < this.hidYieldSeconds);
+
+        if (!hostBusy) {
+          this.assertBotAllowed();
+          this.transition("bot_active", yielded ? "hid-idle-resumed" : "bot-action-start");
+          return {
+            owner,
+            release: releaseSlotOnce,
+          };
+        }
+
+        const elapsed = this.now() - startedAt;
+        if (elapsed >= this.hidWaitTimeoutMs) {
+          throw new ComputerError(
+            "computer/host-busy",
+            `Host user is actively using Mac (HID idle ${effectiveIdle.toFixed(1)}s < ${this.hidYieldSeconds}s); Bot yielded`,
+            { hidIdleSeconds: effectiveIdle, waitedMs: elapsed },
+          );
+        }
+
+        if (!yielded) {
+          yielded = true;
+          this.transition("yielding", "host-hid-active");
+        }
+
+        const waitMs = Math.min(this.hidPollIntervalMs, Math.max(1, this.hidWaitTimeoutMs - elapsed));
+        const ac = new AbortController();
+        this.botWaitAbort = ac;
+        const onExternalAbort = () => ac.abort();
+        options.signal?.addEventListener("abort", onExternalAbort, { once: true });
+        try {
+          await this.sleepFn(waitMs, ac.signal);
+        } catch {
+          // Aborted by takeover, estop, disconnect, or caller signal.
+          this.assertBotAllowed();
+          if (options.signal?.aborted) {
+            throw new ComputerError("computer/unavailable", "Bot GUI action aborted while yielding");
+          }
+          throw new ComputerError("computer/host-busy", "Bot GUI action interrupted while yielding");
+        } finally {
+          options.signal?.removeEventListener("abort", onExternalAbort);
+          if (this.botWaitAbort === ac) {
+            this.botWaitAbort = null;
+          }
         }
       }
+    } catch (err) {
+      releaseSlotOnce();
+      throw err;
     }
   }
 
@@ -278,9 +479,14 @@ export class ControlStateMachine {
   /** Switch into human takeover mode (suspends Bot GUI input & enables remote input forwarding). */
   requestTakeover(actor = "admin"): ControlMode {
     this.takeoverActor = actor;
+    this.leaseGeneration += 1;
     this.botLeaseCount = 0;
+    this.activeBotOwner = null;
     this.botWaitAbort?.abort();
     this.botWaitAbort = null;
+    this.rejectAllQueuedBots(
+      new ComputerError("computer/takeover-active", "Human takeover is active; Bot GUI input is suspended"),
+    );
     this.transition("human_takeover", `takeover:${actor}`);
     return this.currentMode;
   }
@@ -288,7 +494,9 @@ export class ControlStateMachine {
   /** Release human takeover (or clear estop) back to idle. */
   releaseTakeover(actor = "admin"): ControlMode {
     this.takeoverActor = null;
+    this.leaseGeneration += 1;
     this.botLeaseCount = 0;
+    this.activeBotOwner = null;
     this.transition("idle", `release:${actor}`);
     return this.currentMode;
   }
@@ -296,9 +504,14 @@ export class ControlStateMachine {
   /** Emergency stop: abort waiting Bot loops, release modifiers, kill execs, and downgrade to read-only. */
   triggerEstop(reason = "estop"): ControlMode {
     this.takeoverActor = null;
+    this.leaseGeneration += 1;
     this.botLeaseCount = 0;
+    this.activeBotOwner = null;
     this.botWaitAbort?.abort();
     this.botWaitAbort = null;
+    this.rejectAllQueuedBots(
+      new ComputerError("computer/unavailable", "Emergency stop is active; release or clear estop before resuming Bot actions"),
+    );
     this.transition("estop", reason);
     this.emitEmergencyCleanup(reason);
     return this.currentMode;
@@ -530,6 +743,9 @@ export class ControlStateMachine {
 
   onBridgeDisconnected(): void {
     this.bridgeConnected = false;
+    this.rejectAllQueuedBots(
+      new ComputerError("computer/unavailable", "Reverse bridge disconnected; queued Bot GUI action cancelled"),
+    );
     if (this.bridgeGraceTimer) return;
     this.bridgeGraceTimer = setTimeout(() => {
       this.bridgeGraceTimer = null;
@@ -544,7 +760,10 @@ export class ControlStateMachine {
     this.botWaitAbort?.abort();
     this.botWaitAbort = null;
     this.takeoverActor = null;
+    this.leaseGeneration += 1;
     this.botLeaseCount = 0;
+    this.activeBotOwner = null;
+    this.rejectAllQueuedBots(new ComputerError("computer/unavailable", reason));
     if (this.currentMode !== "idle") {
       this.transition("idle", reason);
     }
@@ -559,6 +778,10 @@ export class ControlStateMachine {
     }
     this.botWaitAbort?.abort();
     this.botWaitAbort = null;
+    this.leaseGeneration += 1;
+    this.botLeaseCount = 0;
+    this.activeBotOwner = null;
+    this.rejectAllQueuedBots(new ComputerError("computer/unavailable", "daemon-shutdown"));
     this.revokeAllStreams("daemon-shutdown");
   }
 }

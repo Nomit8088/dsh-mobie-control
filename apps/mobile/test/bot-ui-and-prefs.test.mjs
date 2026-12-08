@@ -17,15 +17,26 @@ import {
   projectBotFolders,
 } from "../src/store/bot-folders.ts";
 import { BOT_AVATAR_ACCESSORIES, resolveBotAppearance } from "../src/theme/bot-appearance.ts";
+import { BOT_CAP_COMPUTER } from "@dsh-mobile/protocol";
 import {
   botFirstMessageExamples,
+  botRowPreviewSubtitle,
   buildPresetCron,
+  canManageBotComputerSettings,
+  describeBotComputerCapsule,
+  describeBotComputerModalStatus,
+  describeBotComputerStatusStrip,
   describeBotSchedule,
   describeCronExpression,
   formatBotConfirmation,
   formatRemainingTtl,
+  getBotConfirmationActions,
+  humanizeBotComputerError,
   humanizeBotTool,
   parseClockText,
+  shouldCollapseBotToolGroup,
+  shouldShowBotComputerEntry,
+  summarizeBotToolGroup,
 } from "../src/ui/codex/bot-ui-helpers.ts";
 
 function createMemoryStore() {
@@ -343,4 +354,115 @@ test("Bot first-message examples use only features advertised by the node", () =
     ["联网查资料", "提取 PDF 待办"]);
   assert.deepEqual(labels({ webSearch: "available", webRead: "available", imageModels: ["vision"], attachmentMimeTypes: ["image/jpeg"] }),
     ["总结网页", "解读图片"]);
+});
+
+test("M4.1: collapsible Bot tool group summary, allowTurnGrant buttons, list subtitle, and multi-Bot computer helpers", () => {
+  // Tool group collapse threshold & summary
+  const oneTool = [{ toolName: "bot_computer_exec", phase: "completed", summary: "ls -la · exit 0" }];
+  assert.equal(shouldCollapseBotToolGroup(oneTool), false);
+
+  const twoTools = [
+    { toolName: "bot_computer_observe", phase: "completed", summary: "副屏画面 · Safari" },
+    { toolName: "bot_computer_exec", phase: "started", summary: "git status" },
+  ];
+  assert.equal(shouldCollapseBotToolGroup(twoTools), true);
+  const group = summarizeBotToolGroup(twoTools);
+  assert.equal(group.total, 2);
+  assert.equal(group.completed, 1);
+  assert.equal(group.running, 1);
+  assert.match(group.headline, /2 步工具调用/);
+  assert.match(group.headline, /1\/2 完成/);
+  assert.match(group.activeBrief ?? "", /git status/);
+
+  // allowTurnGrant confirmation button labels
+  const baseConfirmation = {
+    confirmId: "cfm_1",
+    turnId: "turn_1",
+    toolCallId: "tc_1",
+    toolName: "bot_computer_exec",
+    title: "确认执行 Mac 本机命令",
+    argsPreview: { bin: "git", args: ["commit", "-m", "hi"] },
+    argsDigest: "a".repeat(64),
+    expiresAt: Date.now() + 60_000,
+    createdAt: Date.now(),
+  };
+  const l2Actions = getBotConfirmationActions({ ...baseConfirmation, allowTurnGrant: true });
+  assert.equal(l2Actions.allowTurnGrant, true);
+  assert.equal(l2Actions.approveOnceLabel, "仅本次允许");
+  assert.equal(l2Actions.turnGrantLabel, "本回合免再问");
+  assert.equal(l2Actions.rejectLabel, "拒绝");
+
+  const l3Actions = getBotConfirmationActions(baseConfirmation);
+  assert.equal(l3Actions.allowTurnGrant, false);
+  assert.equal(l3Actions.approveOnceLabel, "批准执行");
+  assert.equal(l3Actions.turnGrantLabel, undefined);
+
+  // Bot list row subtitle priority (no legacy hint string!)
+  assert.equal(
+    botRowPreviewSubtitle({
+      status: "online",
+      hasCache: true,
+      description: "我的助手",
+      lastMessagePreview: "最新一条消息内容",
+    }),
+    "最新一条消息内容",
+  );
+  assert.equal(
+    botRowPreviewSubtitle({
+      status: "cached",
+      hasCache: true,
+      description: "我的助手",
+      lastMessagePreview: "离线缓存的最新消息",
+    }),
+    "离线缓存的最新消息",
+  );
+  assert.equal(
+    botRowPreviewSubtitle({
+      status: "online",
+      hasCache: false,
+      description: "",
+    }),
+    "暂无对话",
+  );
+  assert.equal(
+    botRowPreviewSubtitle({
+      status: "online",
+      hasCache: false,
+      description: "代码助手",
+    }),
+    "代码助手",
+  );
+
+  // Per-Bot Mac toggle: botEnabled=false hides top-bar entry but keeps settings accessible to admin
+  const adminCtx = { negotiatedCaps: [BOT_CAP_COMPUTER] };
+  const disabledComputer = {
+    enabled: true,
+    botEnabled: false,
+    execPolicy: "smart",
+    daemonOnline: true,
+    displayReady: true,
+    screenLocked: false,
+    tccReady: true,
+    execEnabled: true,
+    controlMode: "idle",
+    display: { width: 1280, height: 800 },
+  };
+  assert.equal(canManageBotComputerSettings(adminCtx, disabledComputer, false), true);
+  assert.equal(shouldShowBotComputerEntry(adminCtx, disabledComputer, false), false);
+  assert.equal(describeBotComputerCapsule(disabledComputer, "idle", "bot_1"), null);
+
+  // Cross-Bot mutex UI helpers
+  assert.match(humanizeBotComputerError("computer/busy-by-other-bot", undefined, "Alpha"), /Alpha/);
+  const busyByAlpha = {
+    ...disabledComputer,
+    botEnabled: true,
+    controlMode: "bot_active",
+    activeOwnerBotId: "bot_alpha",
+    activeOwnerBotName: "Alpha",
+  };
+  assert.equal(describeBotComputerCapsule(busyByAlpha, "bot_active", "bot_beta")?.label, "其他 Bot 占用");
+  assert.equal(describeBotComputerModalStatus(busyByAlpha, "bot_active", "bot_beta").label, "其他 Bot 使用中");
+  assert.match(describeBotComputerStatusStrip(busyByAlpha, "bot_active", null, "bot_beta")?.label ?? "", /另一只 Bot（Alpha）正在使用 Mac 副屏/);
+  // Owner Bot itself still sees normal operating label
+  assert.equal(describeBotComputerCapsule(busyByAlpha, "bot_active", "bot_alpha")?.label, "正在操作 Mac");
 });

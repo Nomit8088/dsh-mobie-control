@@ -4,7 +4,7 @@ import { BOT_CAP_GOOGLE_CONNECTION, parseBotGoogleConnectionRequest, } from "./b
 import { BOT_CAP_CLI_CONNECTORS, isBotCliConnectorsContext, parseBotCliConnectionRequest, } from "./bot-cli-connectors.js";
 import { BOT_CAP_MCP_CONNECTIONS, isBotMcpConnectionsContext, parseBotMcpConnectionRequest, } from "./bot-mcp.js";
 import { BOT_CAP_MAIL_CONNECTION, isBotMailConnectionContext, parseBotMailConnectionRequest, } from "./bot-mail.js";
-import { BOT_CAP_COMPUTER, checkBotComputerStateFrame, isBotComputerContext, parseBotComputerControlArgs, parseBotComputerStreamCloseArgs, } from "./bot-computer.js";
+import { BOT_CAP_COMPUTER, checkBotComputerStateFrame, isBotComputerContext, parseBotComputerControlArgs, parseBotComputerSettingsSetArgs, parseBotComputerStreamCloseArgs, } from "./bot-computer.js";
 import { BOT_CAP_TURN_SOURCES, isBotConnectorHints, isBotTurnSources, } from "./bot-turn-sources.js";
 import { platformParseData } from "./platform-data.js";
 import { checkPlatformWindow } from "./platform-sign.js";
@@ -28,6 +28,8 @@ export const BOT_RPC_METHODS = [
     "bot/computer/stream/open",
     "bot/computer/stream/close",
     "bot/computer/control",
+    "bot/computer/settings/get",
+    "bot/computer/settings/set",
     "bot/schedule/list",
     "bot/schedule/create",
     "bot/schedule/update",
@@ -234,18 +236,20 @@ const checkBotActiveTurnSnapshot = v => platformExact(v, {
     startedAt: platformInteger,
     lastSeq: platformInteger,
 });
-const checkBotPendingConfirmation = v => platformExact(v, {
-    confirmId: x => isNonEmptyString(x, 128),
-    turnId: x => isNonEmptyString(x, 128),
-    toolCallId: x => isNonEmptyString(x, 128),
-    toolName: x => isNonEmptyString(x, 128),
-    title: x => isNonEmptyString(x, 256),
-    summary: x => typeof x === "string" && x.length <= 2048,
-    argsDigest: isSha256Hex,
-    argsPreview: x => isPlainRecord(x),
-    createdAt: platformInteger,
-    expiresAt: platformInteger,
-});
+const checkBotPendingConfirmation = v => isPlainRecord(v) &&
+    platformExact(v, {
+        confirmId: x => isNonEmptyString(x, 128),
+        turnId: x => isNonEmptyString(x, 128),
+        toolCallId: x => isNonEmptyString(x, 128),
+        toolName: x => isNonEmptyString(x, 128),
+        title: x => isNonEmptyString(x, 256),
+        summary: x => typeof x === "string" && x.length <= 2048,
+        argsDigest: isSha256Hex,
+        argsPreview: x => isPlainRecord(x),
+        ...(Object.hasOwn(v, "allowTurnGrant") ? { allowTurnGrant: (x) => typeof x === "boolean" } : {}),
+        createdAt: platformInteger,
+        expiresAt: platformInteger,
+    });
 const isBotReasoningEffort = v => typeof v === "string" && BOT_REASONING_EFFORTS.includes(v);
 const checkBotModelEfforts = v => {
     if (!isPlainRecord(v))
@@ -547,8 +551,11 @@ export function parseBotRpcArgs(method, rawArgs) {
                 throw new BotError("protocol/args-invalid", "invalid confirmation decision");
             }
             if (args.decision.approved) {
-                if (!checkOptionalKeys(args.decision, ["approved"])) {
-                    throw new BotError("protocol/args-invalid", "unexpected field in approved decision");
+                if (!checkOptionalKeys(args.decision, ["approved", "grantScope"]) ||
+                    (args.decision.grantScope !== undefined &&
+                        args.decision.grantScope !== "once" &&
+                        args.decision.grantScope !== "turn")) {
+                    throw new BotError("protocol/args-invalid", "invalid approved decision");
                 }
             }
             else {
@@ -606,11 +613,18 @@ export function parseBotRpcArgs(method, rawArgs) {
             return request;
         }
         case "bot/computer/status":
-        case "bot/computer/stream/open": {
+        case "bot/computer/stream/open":
+        case "bot/computer/settings/get": {
             if (!platformExact(args, {})) {
                 throw new BotError("protocol/args-invalid", `unexpected field in ${method}`);
             }
             return args;
+        }
+        case "bot/computer/settings/set": {
+            const parsed = parseBotComputerSettingsSetArgs(args);
+            if (!parsed)
+                throw new BotError("protocol/args-invalid", "invalid bot/computer/settings/set args");
+            return parsed;
         }
         case "bot/computer/stream/close": {
             const parsed = parseBotComputerStreamCloseArgs(args);

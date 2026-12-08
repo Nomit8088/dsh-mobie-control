@@ -1,4 +1,4 @@
-import { type BotAccountUsageItem, type BotHistoryItem, type BotGrantStatus, type BotLoginRevocation, type BotPendingConfirmation, type BotPersonalCommand, type BotPersonalNodeAck, type BotPersonalSettings, type BotReasoningEffort, type BotSigned, type BotTurnTerminalStatus, type BotTurnUsage, type TrustKeyset, type TrustState } from "@dsh-mobile/protocol";
+import { type BotAccountUsageItem, type BotComputerExecPolicy, type BotComputerSettings, type BotHistoryItem, type BotGrantStatus, type BotLoginRevocation, type BotPendingConfirmation, type BotPersonalCommand, type BotPersonalNodeAck, type BotPersonalSettings, type BotReasoningEffort, type BotSigned, type BotTurnTerminalStatus, type BotTurnUsage, type TrustKeyset, type TrustState } from "@dsh-mobile/protocol";
 import { BotGoogleStore } from "./google-store.ts";
 import { BotCliStore } from "./cli-store.ts";
 import { BotMcpStore } from "./mcp-store.ts";
@@ -302,6 +302,12 @@ export declare class BotLedger {
     suspendAccountSchedules(accountId: string, status?: "paused" | "revoked", now?: number): string[];
     revokeUserGrant(botId: string, accountId: string, nextGrantEpoch: number, now?: number): void;
     checkScheduleTriggerAllowed(scheduleId: string, agentId?: string): ScheduleTriggerGateResult;
+    getBotComputerSettings(botId: string, accountId: string): BotComputerSettings;
+    setBotComputerSettings(botId: string, accountId: string, patch: {
+        readonly enabled?: boolean;
+        readonly execPolicy?: BotComputerExecPolicy;
+        readonly expectedRevision?: number;
+    }, now?: number): BotComputerSettings;
     private mapConfirmationRow;
     createConfirmation(input: {
         confirmId: string;
@@ -315,6 +321,7 @@ export declare class BotLedger {
         summary: string;
         argsDigest: string;
         argsPreview: Record<string, unknown>;
+        allowTurnGrant?: boolean;
         ttlMs?: number;
         now?: number;
     }): BotConfirmationRow;

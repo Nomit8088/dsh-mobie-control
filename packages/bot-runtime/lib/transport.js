@@ -862,11 +862,48 @@ export class BotWssServer {
                 }
                 case "bot/computer/status": {
                     const computer = this.assertComputerRpcAccess(session, livePolicy);
-                    value = await computer.getStatus();
+                    const status = await computer.getStatus();
+                    const botSettings = this.#ledger.getBotComputerSettings(session.botId, session.accountId);
+                    value = {
+                        ...status,
+                        context: {
+                            ...status.context,
+                            botEnabled: botSettings.enabled,
+                            execPolicy: botSettings.execPolicy,
+                        },
+                    };
+                    break;
+                }
+                case "bot/computer/settings/get": {
+                    this.assertComputerRpcAccess(session, livePolicy);
+                    value = this.#ledger.getBotComputerSettings(session.botId, session.accountId);
+                    break;
+                }
+                case "bot/computer/settings/set": {
+                    const computer = this.assertComputerRpcAccess(session, livePolicy);
+                    const updated = this.#ledger.setBotComputerSettings(session.botId, session.accountId, frame.args, this.#now());
+                    this.#ledger.appendAudit({
+                        at: this.#now(),
+                        event: "computer.settings.updated",
+                        nodeId: session.nodeId,
+                        botId: session.botId,
+                        accountId: session.accountId,
+                        subject: `enabled:${updated.enabled ? 1 : 0},policy:${updated.execPolicy}`,
+                        outcome: `rev:${updated.revision}`,
+                    });
+                    if (!updated.enabled) {
+                        computer.revokeForBot(session.botId, session.accountId, "bot_computer_disabled");
+                        this.#engine.onComputerBotDisabled?.(session.botId, session.accountId);
+                    }
+                    value = updated;
                     break;
                 }
                 case "bot/computer/stream/open": {
                     const computer = this.assertComputerRpcAccess(session, livePolicy);
+                    const botSettings = this.#ledger.getBotComputerSettings(session.botId, session.accountId);
+                    if (!botSettings.enabled) {
+                        throw new BotError("permission/denied", "Mac computer control is disabled for this Bot");
+                    }
                     value = await computer.openStream({
                         accountId: session.accountId,
                         botId: session.botId,
@@ -884,6 +921,10 @@ export class BotWssServer {
                 }
                 case "bot/computer/control": {
                     const computer = this.assertComputerRpcAccess(session, livePolicy);
+                    const botSettings = this.#ledger.getBotComputerSettings(session.botId, session.accountId);
+                    if (!botSettings.enabled) {
+                        throw new BotError("permission/denied", "Mac computer control is disabled for this Bot");
+                    }
                     const action = frame.args.action;
                     if (action === "takeover") {
                         this.#engine.onComputerTakeover?.(session.accountId);

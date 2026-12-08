@@ -6,6 +6,18 @@ export declare const BOT_COMPUTER_STATE_MODES: readonly ["idle", "bot_active", "
 export type BotComputerStateMode = (typeof BOT_COMPUTER_STATE_MODES)[number];
 export declare const BOT_COMPUTER_CONTROL_ACTIONS: readonly ["takeover", "release", "estop"];
 export type BotComputerControlAction = (typeof BOT_COMPUTER_CONTROL_ACTIONS)[number];
+export declare const BOT_COMPUTER_EXEC_POLICIES: readonly ["smart", "auto_safe", "always_ask"];
+export type BotComputerExecPolicy = (typeof BOT_COMPUTER_EXEC_POLICIES)[number];
+export interface BotComputerSettings {
+    readonly enabled: boolean;
+    readonly execPolicy: BotComputerExecPolicy;
+    readonly revision: number;
+}
+export interface BotComputerSettingsSetArgs {
+    readonly enabled?: boolean;
+    readonly execPolicy?: BotComputerExecPolicy;
+    readonly expectedRevision?: number;
+}
 export interface BotComputerDisplay {
     readonly width: number;
     readonly height: number;
@@ -19,6 +31,13 @@ export interface BotComputerContext {
     readonly execEnabled: boolean;
     readonly controlMode: BotComputerControlMode;
     readonly display: BotComputerDisplay;
+    /** Per-Bot enable toggle; missing on older nodes means enabled (`true`). */
+    readonly botEnabled?: boolean;
+    /** Per-Bot `bot_computer_exec` approval policy; missing on older nodes means `"smart"`. */
+    readonly execPolicy?: BotComputerExecPolicy;
+    /** Active Bot currently holding the Mac virtual display GUI lock, if any. */
+    readonly activeOwnerBotId?: string;
+    readonly activeOwnerBotName?: string;
 }
 export interface MacHostDiskInfo {
     readonly mountPoint: string;
@@ -93,12 +112,15 @@ export interface BotComputerStateFrame {
     readonly execEnabled: boolean;
     readonly controlMode: BotComputerStateMode;
     readonly display: BotComputerDisplay;
+    readonly activeOwnerBotId?: string;
+    readonly activeOwnerBotName?: string;
     readonly reason?: string;
     readonly at: number;
 }
 export declare function isBotComputerControlMode(value: unknown): value is BotComputerControlMode;
 export declare function isBotComputerStateMode(value: unknown): value is BotComputerStateMode;
 export declare function isBotComputerControlAction(value: unknown): value is BotComputerControlAction;
+export declare function isBotComputerExecPolicy(value: unknown): value is BotComputerExecPolicy;
 export declare function isBotComputerSessionId(value: unknown): value is string;
 /**
  * Validates the 43-character canonical unpadded base64url SHA-256 SPKI pin
@@ -116,6 +138,9 @@ export declare function isValidBotComputerTailnetUrl(value: unknown): value is s
 export declare function isBotComputerDisplay(value: unknown): value is BotComputerDisplay;
 export declare function isBotComputerContext(value: unknown): value is BotComputerContext;
 export declare function parseBotComputerContext(value: unknown): BotComputerContext | null;
+export declare function isBotComputerSettings(value: unknown): value is BotComputerSettings;
+export declare function parseBotComputerSettings(value: unknown): BotComputerSettings | null;
+export declare function parseBotComputerSettingsSetArgs(value: unknown): BotComputerSettingsSetArgs | null;
 export declare function isMacHostProfile(value: unknown): value is MacHostProfile;
 export declare function parseMacHostProfile(value: unknown): MacHostProfile | null;
 export declare function parseBotComputerStatusResult(value: unknown): BotComputerStatusResult | null;

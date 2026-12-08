@@ -32,6 +32,8 @@ export interface ComputerMouseParams {
     readonly deltaY?: number;
     readonly restoreCursor?: boolean;
     readonly captureAfter?: boolean;
+    readonly botId?: string;
+    readonly botName?: string;
 }
 export interface ComputerKeyboardParams {
     readonly action: "type" | "hotkey" | "key_press" | "key_down" | "key_up";
@@ -40,6 +42,8 @@ export interface ComputerKeyboardParams {
     readonly key?: string;
     readonly modifiers?: readonly string[];
     readonly captureAfter?: boolean;
+    readonly botId?: string;
+    readonly botName?: string;
 }
 export interface ComputerAppParams {
     readonly action: "open" | "focus" | "wait";
@@ -49,6 +53,8 @@ export interface ComputerAppParams {
     readonly moveToBotDisplay?: boolean;
     readonly waitMs?: number;
     readonly captureAfter?: boolean;
+    readonly botId?: string;
+    readonly botName?: string;
 }
 export interface ComputerExecParams {
     readonly bin?: string;
@@ -129,6 +135,8 @@ export declare class ComputerBridgeServer {
     getProfile(signal?: AbortSignal): Promise<MacHostProfile>;
     observe(params?: {
         readonly quality?: number;
+        readonly botId?: string;
+        readonly botName?: string;
     }, signal?: AbortSignal): Promise<ComputerObservePayload>;
     mouse(params: ComputerMouseParams, signal?: AbortSignal): Promise<{
         readonly raw: Record<string, unknown>;
@@ -178,5 +186,6 @@ export declare class ComputerBridgeServer {
     }): boolean;
     revokeLoginSession(loginSessionId: string, accountId: string, reason?: string): number;
     revokeRegistration(accountId: string, registrationId: string, reason?: string): boolean;
+    revokeForBot(botId: string, accountId: string, reason?: string): number;
     revokeAllForAccount(accountId: string, reason?: string): boolean;
 }

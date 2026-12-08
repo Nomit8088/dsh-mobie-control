@@ -250,3 +250,138 @@ test("control-state: bridge disconnect grace cancels on quick reconnect and revo
   assert.equal(cleanups.length, 1);
   sm.dispose();
 });
+
+test("control-state: cross-Bot GUI mutex queues FIFO, allows same-Bot reentrancy, and times out with busy-by-other-bot", async () => {
+  const readyHealth = () => ({
+    screenLocked: false,
+    tccReady: true,
+    hidIdleSeconds: 10,
+    humanIdleSeconds: 10,
+    humanActive: false,
+  });
+  const sm = new ControlStateMachine({
+    hidYieldIdleSec: 3,
+    botQueueTimeoutMs: 120,
+  });
+  const order = [];
+
+  // Bot A acquires slot.
+  const leaseA = await sm.beginBotAction(readyHealth, {
+    owner: { botId: "bot_a", botName: "Alpha" },
+  });
+  order.push("A:acquired");
+  assert.equal(sm.mode, "bot_active");
+  assert.equal(sm.activeOwnerBotId, "bot_a");
+  assert.equal(sm.activeOwnerBotName, "Alpha");
+
+  // Same Bot A reentrant call succeeds immediately without queueing.
+  const leaseA2 = await sm.beginBotAction(readyHealth, {
+    owner: { botId: "bot_a", botName: "Alpha" },
+    skipHidYield: true,
+  });
+  order.push("A:reentrant");
+  leaseA2.release();
+  assert.equal(sm.activeOwnerBotId, "bot_a", "outer lease still owned by Bot A");
+
+  // Bot B and Bot C queue FIFO behind Bot A.
+  const waitB = sm.beginBotAction(readyHealth, {
+    owner: { botId: "bot_b", botName: "Beta" },
+  }).then((lease) => {
+    order.push("B:acquired");
+    return lease;
+  });
+  const waitC = sm.beginBotAction(readyHealth, {
+    owner: { botId: "bot_c", botName: "Gamma" },
+  }).then((lease) => {
+    order.push("C:acquired");
+    return lease;
+  });
+  assert.equal(sm.queuedBotCount, 2);
+
+  // Release Bot A -> Bot B acquires first.
+  leaseA.release();
+  const leaseB = await waitB;
+  assert.equal(sm.activeOwnerBotId, "bot_b");
+  assert.equal(sm.activeOwnerBotName, "Beta");
+
+  // Release Bot B -> Bot C acquires second.
+  leaseB.release();
+  const leaseC = await waitC;
+  assert.equal(sm.activeOwnerBotId, "bot_c");
+  assert.equal(sm.activeOwnerBotName, "Gamma");
+
+  // While Bot C holds slot beyond botQueueTimeoutMs, Bot D times out with computer/busy-by-other-bot.
+  await assert.rejects(
+    () =>
+      sm.beginBotAction(readyHealth, {
+        owner: { botId: "bot_d", botName: "Delta" },
+      }),
+    (err) =>
+      err instanceof ComputerError &&
+      err.code === "computer/busy-by-other-bot" &&
+      err.details?.ownerBotId === "bot_c" &&
+      err.details?.ownerBotName === "Gamma",
+  );
+
+  leaseC.release();
+  assert.equal(sm.mode, "idle");
+  assert.equal(sm.activeOwnerBotId, undefined);
+  assert.deepEqual(order, ["A:acquired", "A:reentrant", "B:acquired", "C:acquired"]);
+  sm.dispose();
+});
+
+test("control-state: queued Bot waiter cancels immediately on AbortSignal, takeover, and estop", async () => {
+  const readyHealth = () => ({
+    screenLocked: false,
+    tccReady: true,
+    hidIdleSeconds: 10,
+    humanIdleSeconds: 10,
+    humanActive: false,
+  });
+  const sm = new ControlStateMachine({
+    hidYieldIdleSec: 3,
+    botQueueTimeoutMs: 5_000,
+  });
+
+  // 1) AbortSignal cancels queued waiter immediately.
+  const leaseA = await sm.beginBotAction(readyHealth, {
+    owner: { botId: "bot_a", botName: "Alpha" },
+  });
+  const ac = new AbortController();
+  const waiterAbort = sm.beginBotAction(readyHealth, {
+    owner: { botId: "bot_b", botName: "Beta" },
+    signal: ac.signal,
+  });
+  ac.abort();
+  await assert.rejects(
+    () => waiterAbort,
+    (err) => err instanceof ComputerError && err.code === "computer/unavailable",
+  );
+
+  // 2) Takeover rejects queued waiter immediately with takeover-active.
+  const waiterTakeover = sm.beginBotAction(readyHealth, {
+    owner: { botId: "bot_c", botName: "Gamma" },
+  });
+  sm.requestTakeover("acc_admin");
+  await assert.rejects(
+    () => waiterTakeover,
+    (err) => err instanceof ComputerError && err.code === "computer/takeover-active",
+  );
+  leaseA.release();
+  sm.releaseTakeover("acc_admin");
+
+  // 3) E-Stop rejects queued waiter immediately with unavailable.
+  const leaseD = await sm.beginBotAction(readyHealth, {
+    owner: { botId: "bot_d", botName: "Delta" },
+  });
+  const waiterEstop = sm.beginBotAction(readyHealth, {
+    owner: { botId: "bot_e", botName: "Echo" },
+  });
+  sm.triggerEstop("acc_admin", "test");
+  await assert.rejects(
+    () => waiterEstop,
+    (err) => err instanceof ComputerError && err.code === "computer/unavailable",
+  );
+  leaseD.release();
+  sm.dispose();
+});

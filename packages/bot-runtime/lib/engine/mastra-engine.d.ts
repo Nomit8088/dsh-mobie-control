@@ -107,6 +107,7 @@ export declare class MastraEngine implements BotEngine {
     onComputerTakeover(accountId?: string): void;
     onComputerRelease(observe?: ComputerObservePayload | null, accountId?: string): void;
     onComputerEstop(accountId?: string, reason?: string): void;
+    onComputerBotDisabled(botId: string, accountId: string): void;
     private assembleTurnTools;
     /**
      * The stored reasoning effort applies only to a turn on the stored model selection. It is re-checked against

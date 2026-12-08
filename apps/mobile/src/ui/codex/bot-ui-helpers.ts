@@ -7,6 +7,7 @@ import {
   isBotChatImageMimeType,
   type BotChatFeatures,
   type BotComputerContext,
+  type BotComputerExecPolicy,
   type BotComputerStateMode,
   type BotContextV1,
   type BotPendingConfirmation,
@@ -44,7 +45,7 @@ export function botFirstMessageExamples(features?: BotChatFeatures) {
 
 const BLOCKED_PATTERN = /blocked|blocked-app|exec-denied|protected|ssrf|private|loopback|disallowed|forbidden|拦截|禁止访问|非公网|敏感应用|受保护/i;
 
-export function humanizeBotComputerError(code: string, fallback?: string): string {
+export function humanizeBotComputerError(code: string, fallback?: string, ownerBotName?: string): string {
   switch (code) {
     case "computer/unavailable":
       return "Mac 宿主机守护进程未连接或未启用，请检查 Mac mini 运行状态。";
@@ -64,12 +65,68 @@ export function humanizeBotComputerError(code: string, fallback?: string): strin
       return "该本机命令触及宿主机安全护栏（提权、系统安全配置或密钥路径），已被硬性拒绝。";
     case "computer/exec-timeout":
       return "Mac 本机命令执行超时并已中止，请缩小范围或延长超时后重试。";
+    case "computer/busy-by-other-bot":
+      return ownerBotName?.trim()
+        ? `另一只 Bot（${ownerBotName.trim()}）正在使用 Mac 副屏，请稍后再试。`
+        : "另一只 Bot 正在使用 Mac 副屏，请稍后再试。";
     default:
       return fallback || "Mac 电脑控制操作失败，请稍后重试。";
   }
 }
 
-export function shouldShowBotComputerEntry(
+export const BOT_COMPUTER_EXEC_POLICY_OPTIONS: readonly {
+  readonly value: BotComputerExecPolicy;
+  readonly label: string;
+  readonly shortLabel: string;
+  readonly description: string;
+}[] = [
+  {
+    value: "smart",
+    label: "智能授权（推荐）",
+    shortLabel: "智能授权",
+    description: "只读命令自动放行；常规变更首次审批可勾选「本回合免再问」；高危命令始终确认。",
+  },
+  {
+    value: "auto_safe",
+    label: "本 Bot 自动执行",
+    shortLabel: "自动执行",
+    description: "只读与常规本地命令自动放行；删除、权限变更、外联等高危命令仍始终弹窗确认。",
+  },
+  {
+    value: "always_ask",
+    label: "每次都确认",
+    shortLabel: "每次确认",
+    description: "除硬禁红线外，每次本机命令均需管理员手动批准，不开启本回合免再问。",
+  },
+] as const;
+
+export function formatBotComputerExecPolicyLabel(policy?: BotComputerExecPolicy): string {
+  const effective = policy ?? "smart";
+  const matched = BOT_COMPUTER_EXEC_POLICY_OPTIONS.find(option => option.value === effective);
+  return matched?.shortLabel ?? "智能授权";
+}
+
+export interface OtherBotComputerOwnerNotice {
+  readonly ownerBotId: string;
+  readonly ownerName: string;
+  readonly message: string;
+}
+
+export function describeOtherBotComputerOwner(
+  computer: BotComputerContext | null | undefined,
+  currentBotId?: string | null,
+): OtherBotComputerOwnerNotice | null {
+  if (!computer?.activeOwnerBotId || !currentBotId) return null;
+  if (computer.activeOwnerBotId === currentBotId) return null;
+  const ownerName = computer.activeOwnerBotName?.trim() || computer.activeOwnerBotId;
+  return {
+    ownerBotId: computer.activeOwnerBotId,
+    ownerName,
+    message: `另一只 Bot（${ownerName}）正在使用 Mac 副屏`,
+  };
+}
+
+export function canManageBotComputerSettings(
   context: BotContextV1 | null | undefined,
   computer: BotComputerContext | null | undefined,
   revoked: boolean,
@@ -78,6 +135,17 @@ export function shouldShowBotComputerEntry(
     !revoked &&
     context?.negotiatedCaps.includes(BOT_CAP_COMPUTER) &&
     computer?.enabled === true,
+  );
+}
+
+export function shouldShowBotComputerEntry(
+  context: BotContextV1 | null | undefined,
+  computer: BotComputerContext | null | undefined,
+  revoked: boolean,
+): boolean {
+  return Boolean(
+    canManageBotComputerSettings(context, computer, revoked) &&
+    computer?.botEnabled !== false,
   );
 }
 
@@ -91,8 +159,9 @@ export interface BotComputerCapsuleState {
 export function describeBotComputerCapsule(
   computer: BotComputerContext | null | undefined,
   stateMode: BotComputerStateMode | null | undefined,
+  currentBotId?: string | null,
 ): BotComputerCapsuleState | null {
-  if (!computer || computer.enabled !== true) return null;
+  if (!computer || computer.enabled !== true || computer.botEnabled === false) return null;
   const effectiveMode = stateMode ?? computer.controlMode;
   if (!computer.daemonOnline) {
     return {
@@ -134,6 +203,15 @@ export function describeBotComputerCapsule(
       accessibilityLabel: "电脑屏幕，本机使用中，Bot 已礼让",
     };
   }
+  const otherOwner = describeOtherBotComputerOwner(computer, currentBotId);
+  if (otherOwner) {
+    return {
+      label: "其他 Bot 占用",
+      tone: "warn",
+      pulse: false,
+      accessibilityLabel: `电脑屏幕，${otherOwner.message}`,
+    };
+  }
   if (effectiveMode === "bot_active") {
     return {
       label: "正在操作 Mac",
@@ -161,12 +239,14 @@ export function describeBotComputerCapsule(
 export function describeBotComputerModalStatus(
   computer: BotComputerContext | null | undefined,
   stateMode: BotComputerStateMode | null | undefined,
+  currentBotId?: string | null,
 ): { readonly label: string; readonly tone: "idle" | "online" | "warn" | "danger" | "muted" } {
   if (!computer || !computer.daemonOnline) return { label: "Mac 未连接", tone: "muted" };
   const effectiveMode = stateMode ?? computer.controlMode;
   if (computer.screenLocked) return { label: "已锁屏", tone: "danger" };
   if (!computer.tccReady) return { label: "权限缺失", tone: "danger" };
   if (effectiveMode === "human_takeover") return { label: "接管中", tone: "warn" };
+  if (describeOtherBotComputerOwner(computer, currentBotId)) return { label: "其他 Bot 使用中", tone: "warn" };
   if (effectiveMode === "bot_active") return { label: "Bot 操作中", tone: "online" };
   if (effectiveMode === "yielding") return { label: "本机使用中", tone: "warn" };
   if (effectiveMode === "estop") return { label: "已急停", tone: "danger" };
@@ -187,16 +267,17 @@ export interface BotComputerStatusStrip {
 /**
  * Slim sub-header attention strip in `BotChatScreen`.
  * Intentionally shown ONLY on high-attention / warning states (human takeover,
- * host-busy yielding, screen locked, missing TCC, or E-Stop) so normal idle and
- * `bot_active` (which already renders the inline 16:10 turn preview card) do not
- * duplicate chrome below the top bar.
+ * host-busy yielding, screen locked, missing TCC, other Bot holding display, or E-Stop)
+ * so normal idle and own `bot_active` (which already renders the inline 16:10 turn preview card)
+ * do not duplicate chrome below the top bar.
  */
 export function describeBotComputerStatusStrip(
   computer: BotComputerContext | null | undefined,
   stateMode: BotComputerStateMode | null | undefined,
   stateReason?: string | null,
+  currentBotId?: string | null,
 ): BotComputerStatusStrip | null {
-  if (!computer || computer.enabled !== true || !computer.daemonOnline) return null;
+  if (!computer || computer.enabled !== true || computer.botEnabled === false || !computer.daemonOnline) return null;
   const effectiveMode = stateMode ?? computer.controlMode;
   if (effectiveMode === "human_takeover") {
     return {
@@ -229,6 +310,15 @@ export function describeBotComputerStatusStrip(
       actionLabel: "查看屏幕",
       tone: "warn",
       accessibilityLabel: "本机正在使用 Mac，点击查看电脑屏幕",
+    };
+  }
+  const otherOwner = describeOtherBotComputerOwner(computer, currentBotId);
+  if (otherOwner) {
+    return {
+      label: `${otherOwner.message}，当前 Bot 将自动排队等待`,
+      actionLabel: "查看屏幕",
+      tone: "warn",
+      accessibilityLabel: `${otherOwner.message}，点击查看电脑屏幕`,
     };
   }
   if (effectiveMode === "estop") {
@@ -408,6 +498,97 @@ export function humanizeBotTool(tool: Pick<BotToolActivity, "toolName" | "phase"
   };
 }
 
+export interface BotToolGroupSummary {
+  readonly total: number;
+  readonly completed: number;
+  readonly failed: number;
+  readonly running: number;
+  readonly awaiting: number;
+  readonly incomplete: number;
+  readonly headline: string;
+  readonly activeBrief?: string;
+}
+
+export function shouldCollapseBotToolGroup(tools: readonly Pick<BotToolActivity, "toolName" | "phase" | "summary">[]): boolean {
+  return tools.length >= 2;
+}
+
+export function summarizeBotToolGroup(
+  tools: readonly Pick<BotToolActivity, "toolName" | "phase" | "summary">[],
+): BotToolGroupSummary {
+  let completed = 0;
+  let failed = 0;
+  let running = 0;
+  let awaiting = 0;
+  let activeTool: Pick<BotToolActivity, "toolName" | "phase" | "summary"> | null = null;
+  for (const tool of tools) {
+    if (tool.phase === "completed") completed += 1;
+    else if (tool.phase === "failed") failed += 1;
+    else if (tool.phase === "awaiting_confirmation") {
+      awaiting += 1;
+      activeTool = tool;
+    } else {
+      running += 1;
+      activeTool = tool;
+    }
+  }
+  const total = tools.length;
+  const incomplete = total - completed;
+  const parts: string[] = [`${total} 步工具调用`];
+  if (completed === total && total > 0) {
+    parts.push("全部完成");
+  } else {
+    parts.push(`${completed}/${total} 完成`);
+    if (failed > 0) parts.push(`${failed} 项未完成`);
+    else if (awaiting > 0) parts.push(`${awaiting} 项待审批`);
+    else if (running > 0) parts.push(`${running} 项进行中`);
+  }
+  let activeBrief: string | undefined;
+  if (activeTool) {
+    const view = humanizeBotTool(activeTool);
+    activeBrief = view.detail ? `${view.label} · ${view.detail}` : view.label;
+  }
+  return {
+    total,
+    completed,
+    failed,
+    running,
+    awaiting,
+    incomplete,
+    headline: parts.join(" · "),
+    ...(activeBrief ? { activeBrief } : {}),
+  };
+}
+
+export interface BotConfirmationActionLabels {
+  readonly allowTurnGrant: boolean;
+  readonly approveOnceLabel: string;
+  readonly confirmOnceAgainLabel: string;
+  readonly turnGrantLabel?: string;
+  readonly confirmTurnAgainLabel?: string;
+  readonly rejectLabel: string;
+}
+
+export function getBotConfirmationActions(confirmation: BotPendingConfirmation): BotConfirmationActionLabels {
+  const view = formatBotConfirmation(confirmation);
+  if (confirmation.allowTurnGrant === true) {
+    return {
+      allowTurnGrant: true,
+      approveOnceLabel: "仅本次允许",
+      confirmOnceAgainLabel: "再次点击 · 仅本次允许",
+      turnGrantLabel: "本回合免再问",
+      confirmTurnAgainLabel: "再次点击 · 本回合免再问",
+      rejectLabel: "拒绝",
+    };
+  }
+  return {
+    allowTurnGrant: false,
+    approveOnceLabel: view.approveLabel,
+    confirmOnceAgainLabel: view.confirmAgainLabel,
+    rejectLabel: "拒绝",
+  };
+}
+
 export interface ConfirmationFieldRow {
   readonly label: string;
   readonly value: string;
@@ -539,6 +720,26 @@ export function formatBotConfirmation(confirmation: BotPendingConfirmation): For
     rows,
     ...(rawJson ? { rawJson } : {}),
   };
+}
+
+export interface BotRowSubtitleInput {
+  readonly personalState?: string;
+  readonly status: "online" | "offline" | "unknown" | "cached";
+  readonly hasCache: boolean;
+  readonly description: string;
+  readonly lastMessagePreview?: string;
+}
+
+export function botRowPreviewSubtitle(row: BotRowSubtitleInput): string {
+  if (row.personalState === "preparing") return "正在准备 Bot 服务，就绪后自动可聊…";
+  if (row.personalState === "deleting") return "正在清理 Bot 数据…";
+  if (row.personalState === "failed") return "上次准备未能完成，可点击刷新或长按删除";
+  if (row.personalState === "disabled") return "此 Bot 已停用";
+  if (row.lastMessagePreview?.trim()) return row.lastMessagePreview.trim();
+  if (row.status === "offline") return row.hasCache ? "节点暂不可达 · 点击查看离线缓存" : "节点暂不可达";
+  if (row.status === "cached") return "离线只读 · 本机加密缓存";
+  if (row.description.trim()) return row.description.trim();
+  return "暂无对话";
 }
 
 export function formatRemainingTtl(expiresAt: number, now = Date.now()): {

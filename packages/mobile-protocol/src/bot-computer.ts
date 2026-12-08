@@ -14,6 +14,21 @@ export type BotComputerStateMode = (typeof BOT_COMPUTER_STATE_MODES)[number];
 export const BOT_COMPUTER_CONTROL_ACTIONS = ["takeover", "release", "estop"] as const;
 export type BotComputerControlAction = (typeof BOT_COMPUTER_CONTROL_ACTIONS)[number];
 
+export const BOT_COMPUTER_EXEC_POLICIES = ["smart", "auto_safe", "always_ask"] as const;
+export type BotComputerExecPolicy = (typeof BOT_COMPUTER_EXEC_POLICIES)[number];
+
+export interface BotComputerSettings {
+  readonly enabled: boolean;
+  readonly execPolicy: BotComputerExecPolicy;
+  readonly revision: number;
+}
+
+export interface BotComputerSettingsSetArgs {
+  readonly enabled?: boolean;
+  readonly execPolicy?: BotComputerExecPolicy;
+  readonly expectedRevision?: number;
+}
+
 export interface BotComputerDisplay {
   readonly width: number;
   readonly height: number;
@@ -28,6 +43,13 @@ export interface BotComputerContext {
   readonly execEnabled: boolean;
   readonly controlMode: BotComputerControlMode;
   readonly display: BotComputerDisplay;
+  /** Per-Bot enable toggle; missing on older nodes means enabled (`true`). */
+  readonly botEnabled?: boolean;
+  /** Per-Bot `bot_computer_exec` approval policy; missing on older nodes means `"smart"`. */
+  readonly execPolicy?: BotComputerExecPolicy;
+  /** Active Bot currently holding the Mac virtual display GUI lock, if any. */
+  readonly activeOwnerBotId?: string;
+  readonly activeOwnerBotName?: string;
 }
 
 export interface MacHostDiskInfo {
@@ -111,6 +133,8 @@ export interface BotComputerStateFrame {
   readonly execEnabled: boolean;
   readonly controlMode: BotComputerStateMode;
   readonly display: BotComputerDisplay;
+  readonly activeOwnerBotId?: string;
+  readonly activeOwnerBotName?: string;
   readonly reason?: string;
   readonly at: number;
 }
@@ -217,6 +241,10 @@ export function isBotComputerControlAction(value: unknown): value is BotComputer
   return typeof value === "string" && (BOT_COMPUTER_CONTROL_ACTIONS as readonly string[]).includes(value);
 }
 
+export function isBotComputerExecPolicy(value: unknown): value is BotComputerExecPolicy {
+  return typeof value === "string" && (BOT_COMPUTER_EXEC_POLICIES as readonly string[]).includes(value);
+}
+
 export function isBotComputerSessionId(value: unknown): value is string {
   return typeof value === "string" && SESSION_ID_RE.test(value);
 }
@@ -267,6 +295,7 @@ export function isBotComputerDisplay(value: unknown): value is BotComputerDispla
 }
 
 export function isBotComputerContext(value: unknown): value is BotComputerContext {
+  if (!isPlainObj(value)) return false;
   return platformExact(value, {
     enabled: v => v === true,
     daemonOnline: isBool,
@@ -276,11 +305,41 @@ export function isBotComputerContext(value: unknown): value is BotComputerContex
     execEnabled: isBool,
     controlMode: isBotComputerControlMode,
     display: isBotComputerDisplay,
+    ...(Object.hasOwn(value, "botEnabled") ? { botEnabled: isBool } : {}),
+    ...(Object.hasOwn(value, "execPolicy") ? { execPolicy: isBotComputerExecPolicy } : {}),
+    ...(Object.hasOwn(value, "activeOwnerBotId") ? { activeOwnerBotId: x => isSafeText(x, 128) } : {}),
+    ...(Object.hasOwn(value, "activeOwnerBotName") ? { activeOwnerBotName: x => isSafeText(x, 128) } : {}),
   });
 }
 
 export function parseBotComputerContext(value: unknown): BotComputerContext | null {
   return parseSnapshot<BotComputerContext>(value, isBotComputerContext);
+}
+
+export function isBotComputerSettings(value: unknown): value is BotComputerSettings {
+  return platformExact(value, {
+    enabled: isBool,
+    execPolicy: isBotComputerExecPolicy,
+    revision: v => isPosInt(v),
+  });
+}
+
+export function parseBotComputerSettings(value: unknown): BotComputerSettings | null {
+  return parseSnapshot<BotComputerSettings>(value, isBotComputerSettings);
+}
+
+export function parseBotComputerSettingsSetArgs(value: unknown): BotComputerSettingsSetArgs | null {
+  return parseSnapshot<BotComputerSettingsSetArgs>(value, v => {
+    if (!isPlainObj(v)) return false;
+    const hasEnabled = Object.hasOwn(v, "enabled");
+    const hasPolicy = Object.hasOwn(v, "execPolicy");
+    if (!hasEnabled && !hasPolicy) return false;
+    return platformExact(v, {
+      ...(hasEnabled ? { enabled: isBool } : {}),
+      ...(hasPolicy ? { execPolicy: isBotComputerExecPolicy } : {}),
+      ...(Object.hasOwn(v, "expectedRevision") ? { expectedRevision: x => isPosInt(x) } : {}),
+    });
+  });
 }
 
 function isMacHostDiskInfo(value: unknown): value is MacHostDiskInfo {
@@ -411,6 +470,8 @@ export function checkBotComputerStateFrame(value: unknown): value is BotComputer
     execEnabled: isBool,
     controlMode: isBotComputerStateMode,
     display: isBotComputerDisplay,
+    ...(Object.hasOwn(value, "activeOwnerBotId") ? { activeOwnerBotId: x => isSafeText(x, 128) } : {}),
+    ...(Object.hasOwn(value, "activeOwnerBotName") ? { activeOwnerBotName: x => isSafeText(x, 128) } : {}),
     ...(Object.hasOwn(value, "reason") ? { reason: x => isSafeText(x, 256) } : {}),
     at: platformInteger,
   });

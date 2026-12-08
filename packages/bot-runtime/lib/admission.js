@@ -885,7 +885,17 @@ export class BotNodeHandshakeSession {
         const selectedModel = selection?.model ?? null;
         const pendingConfirmations = this.#controller.ledger.listPendingConfirmations(lease.botId, lease.accountId, time.now);
         const activeTurn = this.#controller.getActiveTurnSnapshot(lease.botId, lease.accountId);
-        const computerContext = scope.permissions.computer === true ? (this.getComputerContext?.() ?? null) : null;
+        const rawComputerContext = scope.permissions.computer === true ? (this.getComputerContext?.() ?? null) : null;
+        const botComputerSettings = rawComputerContext
+            ? this.#controller.ledger.getBotComputerSettings(lease.botId, lease.accountId)
+            : null;
+        const computerContext = rawComputerContext && botComputerSettings
+            ? {
+                ...rawComputerContext,
+                botEnabled: botComputerSettings.enabled,
+                execPolicy: botComputerSettings.execPolicy,
+            }
+            : null;
         const negotiatedCaps = this.#offeredCaps.filter(cap => {
             if (cap === BOT_CAP_PERSONAL_SETTINGS)
                 return true;

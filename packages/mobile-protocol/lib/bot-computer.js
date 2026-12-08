@@ -6,6 +6,7 @@ export const BOT_COMPUTER_STREAM_PATH = "/computer/v1/stream";
 export const BOT_COMPUTER_CONTROL_MODES = ["idle", "bot_active", "human_takeover", "yielding"];
 export const BOT_COMPUTER_STATE_MODES = ["idle", "bot_active", "human_takeover", "yielding", "estop"];
 export const BOT_COMPUTER_CONTROL_ACTIONS = ["takeover", "release", "estop"];
+export const BOT_COMPUTER_EXEC_POLICIES = ["smart", "auto_safe", "always_ask"];
 // ---------------------------------------------------------------------------
 // Accessor-safe snapshot helper allowing finite non-negative floats (e.g. GB)
 // ---------------------------------------------------------------------------
@@ -103,6 +104,9 @@ export function isBotComputerStateMode(value) {
 export function isBotComputerControlAction(value) {
     return typeof value === "string" && BOT_COMPUTER_CONTROL_ACTIONS.includes(value);
 }
+export function isBotComputerExecPolicy(value) {
+    return typeof value === "string" && BOT_COMPUTER_EXEC_POLICIES.includes(value);
+}
 export function isBotComputerSessionId(value) {
     return typeof value === "string" && SESSION_ID_RE.test(value);
 }
@@ -158,6 +162,8 @@ export function isBotComputerDisplay(value) {
     });
 }
 export function isBotComputerContext(value) {
+    if (!isPlainObj(value))
+        return false;
     return platformExact(value, {
         enabled: v => v === true,
         daemonOnline: isBool,
@@ -167,10 +173,39 @@ export function isBotComputerContext(value) {
         execEnabled: isBool,
         controlMode: isBotComputerControlMode,
         display: isBotComputerDisplay,
+        ...(Object.hasOwn(value, "botEnabled") ? { botEnabled: isBool } : {}),
+        ...(Object.hasOwn(value, "execPolicy") ? { execPolicy: isBotComputerExecPolicy } : {}),
+        ...(Object.hasOwn(value, "activeOwnerBotId") ? { activeOwnerBotId: x => isSafeText(x, 128) } : {}),
+        ...(Object.hasOwn(value, "activeOwnerBotName") ? { activeOwnerBotName: x => isSafeText(x, 128) } : {}),
     });
 }
 export function parseBotComputerContext(value) {
     return parseSnapshot(value, isBotComputerContext);
+}
+export function isBotComputerSettings(value) {
+    return platformExact(value, {
+        enabled: isBool,
+        execPolicy: isBotComputerExecPolicy,
+        revision: v => isPosInt(v),
+    });
+}
+export function parseBotComputerSettings(value) {
+    return parseSnapshot(value, isBotComputerSettings);
+}
+export function parseBotComputerSettingsSetArgs(value) {
+    return parseSnapshot(value, v => {
+        if (!isPlainObj(v))
+            return false;
+        const hasEnabled = Object.hasOwn(v, "enabled");
+        const hasPolicy = Object.hasOwn(v, "execPolicy");
+        if (!hasEnabled && !hasPolicy)
+            return false;
+        return platformExact(v, {
+            ...(hasEnabled ? { enabled: isBool } : {}),
+            ...(hasPolicy ? { execPolicy: isBotComputerExecPolicy } : {}),
+            ...(Object.hasOwn(v, "expectedRevision") ? { expectedRevision: x => isPosInt(x) } : {}),
+        });
+    });
 }
 function isMacHostDiskInfo(value) {
     return platformExact(value, {
@@ -279,6 +314,8 @@ export function checkBotComputerStateFrame(value) {
         execEnabled: isBool,
         controlMode: isBotComputerStateMode,
         display: isBotComputerDisplay,
+        ...(Object.hasOwn(value, "activeOwnerBotId") ? { activeOwnerBotId: x => isSafeText(x, 128) } : {}),
+        ...(Object.hasOwn(value, "activeOwnerBotName") ? { activeOwnerBotName: x => isSafeText(x, 128) } : {}),
         ...(Object.hasOwn(value, "reason") ? { reason: x => isSafeText(x, 256) } : {}),
         at: platformInteger,
     });

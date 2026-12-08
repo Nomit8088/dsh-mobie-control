@@ -15,6 +15,8 @@ import {
   parseBotComputerContext,
   parseBotComputerControlArgs,
   parseBotComputerControlResult,
+  parseBotComputerSettings,
+  parseBotComputerSettingsSetArgs,
   parseBotComputerStateFrame,
   parseBotComputerStatusResult,
   parseBotComputerStreamCloseArgs,
@@ -294,6 +296,136 @@ describe("bot-computer protocol contracts and backward compatibility", () => {
     );
     assert.throws(() =>
       parseBotClientFrame(encodeBotFrame({ t: "req", id: "r6", method: "bot/computer/control", args: { action: "invalid" } })),
+    );
+  });
+
+  test("M4.1: validates per-Bot computer settings, grantScope/allowTurnGrant, activeOwner fields, and busy-by-other-bot error", () => {
+    // computer/busy-by-other-bot error code
+    assert.ok(BOT_ERROR_CODES.includes("computer/busy-by-other-bot"));
+    assert.equal(BOT_ERROR_DEFINITIONS["computer/busy-by-other-bot"].retryable, true);
+
+    // BotComputerSettings & RPCs
+    const settings = { enabled: true, execPolicy: "smart", revision: 1 };
+    assert.deepEqual(parseBotComputerSettings(settings), settings);
+    assert.deepEqual(parseBotComputerSettings({ enabled: false, execPolicy: "always_ask", revision: 3 }), {
+      enabled: false,
+      execPolicy: "always_ask",
+      revision: 3,
+    });
+    assert.equal(parseBotComputerSettings({ enabled: true, execPolicy: "yolo", revision: 1 }), null);
+    assert.equal(parseBotComputerSettings({ enabled: true, execPolicy: "smart", revision: 0 }), null);
+
+    assert.deepEqual(parseBotComputerSettingsSetArgs({ enabled: false }), { enabled: false });
+    assert.deepEqual(parseBotComputerSettingsSetArgs({ execPolicy: "auto_safe" }), { execPolicy: "auto_safe" });
+    assert.deepEqual(parseBotComputerSettingsSetArgs({ enabled: true, execPolicy: "smart" }), {
+      enabled: true,
+      execPolicy: "smart",
+    });
+    assert.equal(parseBotComputerSettingsSetArgs({}), null, "empty patch must be rejected");
+    assert.equal(parseBotComputerSettingsSetArgs({ execPolicy: "invalid" }), null);
+
+    for (const req of [
+      { t: "req", id: "cs1", method: "bot/computer/settings/get", args: {} },
+      { t: "req", id: "cs2", method: "bot/computer/settings/set", args: { enabled: false } },
+      { t: "req", id: "cs3", method: "bot/computer/settings/set", args: { execPolicy: "auto_safe" } },
+      { t: "req", id: "cs4", method: "bot/computer/settings/set", args: { enabled: true, execPolicy: "always_ask" } },
+    ]) {
+      assert.deepEqual(parseBotClientFrame(encodeBotFrame(req)), req);
+    }
+    assert.throws(() =>
+      parseBotClientFrame(encodeBotFrame({ t: "req", id: "cs5", method: "bot/computer/settings/set", args: {} })),
+    );
+
+    // BotComputerContext optional M4.1 fields (legacy without them still valid)
+    const legacyCtx = sampleComputerContext();
+    assert.deepEqual(parseBotComputerContext(legacyCtx), legacyCtx);
+    const enrichedCtx = sampleComputerContext({
+      botEnabled: false,
+      execPolicy: "auto_safe",
+      activeOwnerBotId: "bot_alpha",
+      activeOwnerBotName: "Alpha Bot",
+    });
+    assert.deepEqual(parseBotComputerContext(enrichedCtx), enrichedCtx);
+    assert.equal(parseBotComputerContext(sampleComputerContext({ execPolicy: "bad" })), null);
+    assert.equal(parseBotComputerContext(sampleComputerContext({ botEnabled: "no" })), null);
+
+    // BotComputerStateFrame optional activeOwner fields
+    const stateWithOwner = {
+      t: "bot/computer/state",
+      daemonOnline: true,
+      displayReady: true,
+      screenLocked: false,
+      tccReady: true,
+      execEnabled: true,
+      controlMode: "bot_active",
+      display: { width: 1280, height: 800 },
+      activeOwnerBotId: "bot_alpha",
+      activeOwnerBotName: "Alpha Bot",
+      at: 1_900_000_000_000,
+    };
+    assert.deepEqual(parseBotComputerStateFrame(stateWithOwner), stateWithOwner);
+    assert.deepEqual(parseBotServerFrame(encodeBotFrame(stateWithOwner)), stateWithOwner);
+
+    // BotConfirmDecision optional grantScope (once / turn / omitted) and rejection of invalid/denied grantScope
+    const baseConfirm = {
+      confirmId: "cfm_1",
+      turnId: "turn_1",
+      toolCallId: "tc_1",
+      argsDigest: "a".repeat(64),
+    };
+    for (const decision of [
+      { approved: true },
+      { approved: true, grantScope: "once" },
+      { approved: true, grantScope: "turn" },
+      { approved: false },
+      { approved: false, reason: "no thanks" },
+    ]) {
+      const frame = { t: "req", id: "cf1", method: "bot/confirm/respond", args: { ...baseConfirm, decision } };
+      assert.deepEqual(parseBotClientFrame(encodeBotFrame(frame)), frame);
+    }
+    assert.throws(() =>
+      parseBotClientFrame(encodeBotFrame({
+        t: "req",
+        id: "cf_bad1",
+        method: "bot/confirm/respond",
+        args: { ...baseConfirm, decision: { approved: true, grantScope: "forever" } },
+      })),
+    );
+    assert.throws(() =>
+      parseBotClientFrame(encodeBotFrame({
+        t: "req",
+        id: "cf_bad2",
+        method: "bot/confirm/respond",
+        args: { ...baseConfirm, decision: { approved: false, grantScope: "turn" } },
+      })),
+    );
+
+    // BotPendingConfirmation optional allowTurnGrant
+    const confirmReqFrame = {
+      t: "bot/confirm/request",
+      turnId: "turn_1",
+      threadId: "main:bot_1:acc_1",
+      seq: 2,
+      confirmation: {
+        confirmId: "cfm_2",
+        turnId: "turn_1",
+        toolCallId: "tc_2",
+        toolName: "bot_computer_exec",
+        title: "确认执行 Mac 本机命令",
+        summary: "git commit -m hi",
+        argsPreview: { bin: "git", args: ["commit", "-m", "hi"] },
+        argsDigest: "b".repeat(64),
+        allowTurnGrant: true,
+        expiresAt: 1_900_000_120_000,
+        createdAt: 1_900_000_000_000,
+      },
+    };
+    assert.deepEqual(parseBotServerFrame(encodeBotFrame(confirmReqFrame)), confirmReqFrame);
+    assert.throws(() =>
+      parseBotServerFrame(encodeBotFrame({
+        ...confirmReqFrame,
+        confirmation: { ...confirmReqFrame.confirmation, allowTurnGrant: "yes" },
+      })),
     );
   });
 });

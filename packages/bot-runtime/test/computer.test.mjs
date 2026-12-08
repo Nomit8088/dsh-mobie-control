@@ -24,13 +24,16 @@ import {
   BotAppHandshakeClient,
   COMPUTER_INTERNAL_BRIDGE_PATH,
   ComputerBridgeServer,
+  classifyComputerExecRisk,
   createBotRuntimeServer,
   evaluateComputerExecPrecheck,
+  formatComputerToolProgressSummary,
   generateBotEd25519KeyPair,
   mountAdminComputerTools,
   nodeSha256Hex,
   projectUserBotDescriptor,
   resolveBotComputerConfig,
+  sanitizeToolProgressText,
   signBotEnvelope,
   validateBotRuntimeConfig,
 } from "../lib/index.js";
@@ -1774,6 +1777,416 @@ describe("M2 Mac mini computer control (config, bridge, isolation, vision loop, 
       wakeTools.some(name => name.startsWith("bot_computer_")),
       false,
       `unattended schedule MUST NEVER mount bot_computer_* tools, got: ${JSON.stringify(wakeTools)}`,
+    );
+  });
+
+  test("M4.1: classifyComputerExecRisk enforces L0/L1/L2/L3 boundary matrix and fail-safe downgrades", () => {
+    // L0: hard-blocked redlines
+    for (const input of [
+      { command: "sudo ls" },
+      { bin: "cat", args: ["/Users/alice/.ssh/id_rsa"] },
+      { command: "security find-generic-password -s foo" },
+      { command: "tccutil reset All" },
+    ]) {
+      const res = classifyComputerExecRisk(input);
+      assert.equal(res.level, "blocked", `expected L0 blocked for ${JSON.stringify(input)}, got ${JSON.stringify(res)}`);
+    }
+
+    // L1: strict readonly whitelist
+    for (const input of [
+      { bin: "ls", args: ["-la"] },
+      { command: "pwd" },
+      { command: "whoami" },
+      { command: "uname -a" },
+      { command: "sw_vers" },
+      { command: "df -h" },
+      { command: "du -sh ." },
+      { command: "vm_stat" },
+      { command: "sysctl hw.memsize" },
+      { command: "ps aux" },
+      { command: "top -l 1" },
+      { command: "which node" },
+      { command: "cat README.md" },
+      { command: "head -n 20 package.json" },
+      { command: "tail -n 20 package.json" },
+      { command: "wc -l package.json" },
+      { command: "stat package.json" },
+      { command: "file package.json" },
+      { command: "rg hello src" },
+      { command: "grep hello package.json" },
+      { command: "find . -maxdepth 2 -name '*.ts'" },
+      { command: "git status" },
+      { command: "git log -n 5" },
+      { command: "git diff" },
+      { command: "git branch" },
+      { command: "git show HEAD --stat" },
+      { command: "git rev-parse HEAD" },
+      { command: "brew list" },
+      { command: "brew --version" },
+      { command: "docker ps" },
+      { command: "colima status" },
+      { command: "ls -la | grep package | wc -l" },
+      { command: "pwd && git status" },
+    ]) {
+      const res = classifyComputerExecRisk(input);
+      assert.equal(res.level, "readonly", `expected L1 readonly for ${JSON.stringify(input)}, got ${JSON.stringify(res)}`);
+    }
+
+    // Fail-safe downgrades: redirects, substitutions, unsafe flags/chains MUST NOT be L1
+    for (const input of [
+      { command: "ls > out.txt" },
+      { command: "cat a >> b" },
+      { command: "ls $(pwd)" },
+      { command: "ls `pwd`" },
+      { command: "cat $HOME/notes.txt" },
+      { command: "find . -delete" },
+      { command: "find . -exec rm {} \\;" },
+      { command: "sysctl -w kern.maxfiles=100" },
+      { command: "git -c core.sshCommand=evil status" },
+      { command: "top -l 5" },
+      { command: "ls | tee out.txt" },
+      { command: "pwd && pnpm test" },
+      { command: "env" },
+      { bin: "echo", args: ["hello"] },
+    ]) {
+      const res = classifyComputerExecRisk(input);
+      assert.notEqual(res.level, "readonly", `must NOT be L1 readonly: ${JSON.stringify(input)}`);
+    }
+
+    // L3: destructive, system, network, unsafe inline shell/code
+    for (const input of [
+      { command: "rm foo.txt" },
+      { command: "rmdir tmp" },
+      { command: "chmod 755 run.sh" },
+      { command: "chown root:wheel a" },
+      { command: "kill -9 12345" },
+      { command: "pkill node" },
+      { command: "killall Safari" },
+      { command: "launchctl list" },
+      { command: "pmset -g" },
+      { command: "diskutil list" },
+      { command: "networksetup -listallnetworkservices" },
+      { command: "defaults write com.apple.dock autohide -bool true" },
+      { command: "osascript -e 'beep'" },
+      { command: "curl https://example.com" },
+      { command: "wget https://example.com" },
+      { command: "scp a.txt host:/tmp" },
+      { command: "rsync -av a b" },
+      { command: "ssh user@host" },
+      { command: "git push origin main" },
+      { command: "npm publish" },
+      { command: "pnpm publish" },
+      { command: "brew uninstall jq" },
+      { command: "sh -c 'echo hi'" },
+      { command: "node -e 'require(\"fs\").writeFileSync(\"x\",\"1\")'" },
+      { command: "python3 -c 'import urllib.request'" },
+    ]) {
+      const res = classifyComputerExecRisk(input);
+      assert.equal(res.level, "high_risk", `expected L3 high_risk for ${JSON.stringify(input)}, got ${JSON.stringify(res)}`);
+    }
+
+    // L2: standard local actions
+    for (const input of [
+      { bin: "echo", args: ["hello-mac-mini"] },
+      { command: "git add ." },
+      { command: "git commit -m 'msg'" },
+      { command: "pnpm test" },
+      { command: "mkdir -p tmp/work" },
+      { command: "open -a Safari" },
+    ]) {
+      const res = classifyComputerExecRisk(input);
+      assert.equal(res.level, "standard", `expected L2 standard for ${JSON.stringify(input)}, got ${JSON.stringify(res)}`);
+    }
+  });
+
+  test("M4.1: formatComputerToolProgressSummary generates concise redacted summaries <= 120 chars", () => {
+    const execStart = formatComputerToolProgressSummary("bot_computer_exec", "started", {
+      command: "curl -H 'Authorization: Bearer sk-1234567890abcdef' https://user:secretpass@api.example.com/v1?token=abc987654321",
+    });
+    assert.ok(execStart && execStart.length <= 120);
+    assert.equal(execStart.includes("sk-1234567890abcdef"), false);
+    assert.equal(execStart.includes("secretpass"), false);
+    assert.equal(execStart.includes("abc987654321"), false);
+
+    assert.equal(
+      formatComputerToolProgressSummary("bot_computer_exec", "completed", { bin: "git", args: ["status"] }, { ok: true, exitCode: 0 }),
+      "git status · exit 0",
+    );
+    assert.equal(
+      formatComputerToolProgressSummary("bot_computer_exec", "failed", { bin: "pnpm", args: ["test"] }, { ok: false, exitCode: 2 }),
+      "pnpm test · exit 2",
+    );
+    assert.equal(
+      formatComputerToolProgressSummary("bot_computer_exec", "failed", { command: "sleep 60" }, { ok: false, timedOut: true }),
+      "sleep 60 · 已超时",
+    );
+    assert.match(
+      formatComputerToolProgressSummary("bot_computer_exec", "failed", { command: "sudo ls" }, { error: true, code: "computer/exec-denied", rule: "privilege_escalation" }) ?? "",
+      /已拦截\(privilege_escalation\)/,
+    );
+    assert.equal(
+      formatComputerToolProgressSummary("bot_computer_mouse", "started", { action: "click", x: 640, y: 400 }),
+      "点击 (640, 400)",
+    );
+    assert.equal(
+      formatComputerToolProgressSummary("bot_computer_app", "started", { action: "launch", appName: "Safari" }),
+      "打开 Safari",
+    );
+    assert.equal(
+      formatComputerToolProgressSummary("bot_computer_observe", "completed", {}, { frontmostApp: "Safari" }),
+      "截屏完成 · Safari",
+    );
+
+    const longSanitized = sanitizeToolProgressText(`OPENAI_API_KEY=sk-proj-supersecret ${"x".repeat(200)}`);
+    assert.ok(longSanitized.length <= 120);
+    assert.equal(longSanitized.includes("supersecret"), false);
+  });
+
+  test("M4.1: smart policy auto-approves L1, supports L2 turn grant expiring across turns, keeps L3 always prompted, and emits tool summaries", async t => {
+    let step = 0;
+    const daemonExecs = [];
+    const harness = createComputerHarness(controller => {
+      step++;
+      if (step === 1) {
+        // Turn 1, Step 1: L1 readonly -> auto-approved
+        emitToolCallTurn(controller, "tc_l1", "bot_computer_exec", { bin: "ls", args: ["-la"] });
+      } else if (step === 2) {
+        // Turn 1, Step 2: L2 standard -> prompts with allowTurnGrant: true -> admin approves with grantScope: "turn"
+        emitToolCallTurn(controller, "tc_l2_a", "bot_computer_exec", { bin: "echo", args: ["first-l2"] });
+      } else if (step === 3) {
+        // Turn 1, Step 3: L2 standard -> auto-approved by turn grant
+        emitToolCallTurn(controller, "tc_l2_b", "bot_computer_exec", { bin: "echo", args: ["second-l2"] });
+      } else if (step === 4) {
+        // Turn 1, Step 4: L3 high_risk -> MUST still prompt with allowTurnGrant !== true
+        emitToolCallTurn(controller, "tc_l3", "bot_computer_exec", { bin: "curl", args: ["https://example.com"] });
+      } else if (step === 5) {
+        emitTextTurn(controller, "turn1-done");
+      } else if (step === 6) {
+        // Turn 2, Step 1: L2 standard -> turn grant MUST have expired -> prompts again
+        emitToolCallTurn(controller, "tc_turn2_l2", "bot_computer_exec", { bin: "echo", args: ["turn2-l2"] });
+      } else {
+        emitTextTurn(controller, "turn2-done");
+      }
+    });
+    t.after(() => harness.cleanup());
+
+    const { url } = await harness.runtime.start();
+    const daemon = await connectMockDaemon(harness.runtime.computerBridge.url, STRONG_SECRET, async (method, params) => {
+      if (method === "computer/exec") {
+        daemonExecs.push(params);
+        return { ok: true, exitCode: 0, stdout: "ok\n", stderr: "", truncated: false, timedOut: false, durationMs: 4 };
+      }
+      return { ok: true };
+    });
+    t.after(() => daemon.close());
+
+    const client = createWsTestClient(url);
+    await client.waitOpen();
+    t.after(() => client.close());
+    const accepted = await client.handshake(harness.createAppClient("admin").appClient);
+    assert.equal(accepted.context.computer.botEnabled, true);
+    assert.equal(accepted.context.computer.execPolicy, "smart");
+
+    // Turn 1
+    const send1 = await client.rpc("bot/turn/send", { requestId: "req_smart_1", text: "run tiered execs" });
+    assert.equal(send1.ok, true);
+
+    // First confirmation MUST be tc_l2_a (tc_l1 was auto-approved!) with allowTurnGrant: true
+    const confirmL2 = await client.waitForFrame(f => f.t === "bot/confirm/request");
+    assert.equal(confirmL2.confirmation.toolCallId, "tc_l2_a");
+    assert.equal(confirmL2.confirmation.allowTurnGrant, true);
+
+    const resL2 = await client.rpc("bot/confirm/respond", {
+      confirmId: confirmL2.confirmation.confirmId,
+      turnId: confirmL2.turnId,
+      toolCallId: confirmL2.confirmation.toolCallId,
+      argsDigest: confirmL2.confirmation.argsDigest,
+      decision: { approved: true, grantScope: "turn" },
+    });
+    assert.equal(resL2.ok, true);
+
+    // Second confirmation MUST skip tc_l2_b and prompt for tc_l3 with allowTurnGrant !== true
+    const confirmL3 = await client.waitForFrame(
+      f => f.t === "bot/confirm/request" && f.confirmation.toolCallId !== "tc_l2_a",
+    );
+    assert.equal(confirmL3.confirmation.toolCallId, "tc_l3");
+    assert.equal(confirmL3.confirmation.allowTurnGrant, undefined);
+
+    const resL3 = await client.rpc("bot/confirm/respond", {
+      confirmId: confirmL3.confirmation.confirmId,
+      turnId: confirmL3.turnId,
+      toolCallId: confirmL3.confirmation.toolCallId,
+      argsDigest: confirmL3.confirmation.argsDigest,
+      decision: { approved: true },
+    });
+    assert.equal(resL3.ok, true);
+
+    const term1 = await client.waitForFrame(f => f.t === "bot/turn/terminal" && f.turnId === send1.value.turnId);
+    assert.equal(term1.status, "completed");
+    assert.equal(daemonExecs.length, 4);
+
+    // Inspect remaining queued frames from Turn 1: zero extra confirm requests, and L1 progress has summary
+    const turn1Frames = client.drainQueued();
+    assert.equal(
+      turn1Frames.filter(f => f.t === "bot/confirm/request").length,
+      0,
+      "L1 and second L2 must be auto-approved without extra confirmation cards",
+    );
+    const completedL1 = turn1Frames.find(f => f.t === "bot/tool/progress" && f.toolCallId === "tc_l1" && f.phase === "completed");
+    assert.equal(completedL1?.summary, "ls -la · exit 0");
+
+    // Turn 2: L2 MUST prompt again because turn grant is turn-scoped
+    const send2 = await client.rpc("bot/turn/send", { requestId: "req_smart_2", text: "second turn l2" });
+    assert.equal(send2.ok, true);
+    const confirmTurn2 = await client.waitForFrame(
+      f => f.t === "bot/confirm/request" && f.turnId === send2.value.turnId,
+    );
+    assert.equal(confirmTurn2.confirmation.toolCallId, "tc_turn2_l2");
+    assert.equal(confirmTurn2.confirmation.allowTurnGrant, true);
+
+    await client.rpc("bot/confirm/respond", {
+      confirmId: confirmTurn2.confirmation.confirmId,
+      turnId: confirmTurn2.turnId,
+      toolCallId: confirmTurn2.confirmation.toolCallId,
+      argsDigest: confirmTurn2.confirmation.argsDigest,
+      decision: { approved: true },
+    });
+    const term2 = await client.waitForFrame(f => f.t === "bot/turn/terminal" && f.turnId === send2.value.turnId);
+    assert.equal(term2.status, "completed");
+
+    // Verify audit records captured auto_approved:readonly and auto_approved:turn_grant
+    const auditRows = harness.runtime.ledger.listAudit(50);
+    assert.ok(auditRows.some(r => r.event === "capability.computer.exec_approval" && r.outcome === "auto_approved:readonly"));
+    assert.ok(auditRows.some(r => r.event === "capability.computer.exec_approval" && r.outcome === "auto_approved:turn_grant"));
+  });
+
+  test("M4.1: per-Bot computer settings enforce auto_safe, always_ask, botEnabled=false isolation, and non-admin denial", async t => {
+    let step = 0;
+    let lastTurnToolNames = [];
+    const daemonExecs = [];
+    const harness = createComputerHarness((controller, options) => {
+      step++;
+      lastTurnToolNames = Object.keys(options.tools ?? {});
+      if (step === 1) {
+        // Under auto_safe: L2 auto-executes without confirmation
+        emitToolCallTurn(controller, "tc_auto_l2", "bot_computer_exec", { bin: "echo", args: ["auto-safe-l2"] });
+      } else if (step === 2) {
+        emitTextTurn(controller, "auto-safe-done");
+      } else if (step === 3) {
+        // Under always_ask: L1 prompts WITHOUT allowTurnGrant
+        emitToolCallTurn(controller, "tc_ask_l1", "bot_computer_exec", { bin: "ls", args: ["-la"] });
+      } else if (step === 4) {
+        emitTextTurn(controller, "always-ask-done");
+      } else {
+        // Under botEnabled = false: zero computer tools mounted
+        emitTextTurn(controller, "disabled-done");
+      }
+    });
+    t.after(() => harness.cleanup());
+
+    const { url } = await harness.runtime.start();
+    const daemon = await connectMockDaemon(harness.runtime.computerBridge.url, STRONG_SECRET, async (method, params) => {
+      if (method === "computer/exec") {
+        daemonExecs.push(params);
+        return { ok: true, exitCode: 0, stdout: "ok\n", stderr: "", truncated: false, timedOut: false, durationMs: 3 };
+      }
+      if (method === "computer/stream/open") {
+        return {
+          sessionId: "cs_1",
+          ticket: b64urlEncode(randomBytes(32)),
+          expiresAt: Date.now() + 30_000,
+          tailnetUrl: "wss://100.102.47.126:18790/computer/v1/stream",
+          spkiFingerprint: b64urlEncode(randomBytes(32)),
+          display: { width: 1280, height: 800 },
+          controlMode: "idle",
+        };
+      }
+      return { ok: true };
+    });
+    t.after(() => daemon.close());
+
+    // Non-admin MUST be denied settings/get and settings/set
+    const otherClient = createWsTestClient(url);
+    await otherClient.waitOpen();
+    t.after(() => otherClient.close());
+    await otherClient.handshake(harness.createAppClient("other").appClient);
+    const otherGet = await otherClient.rpc("bot/computer/settings/get", {});
+    assert.equal(otherGet.ok, false);
+    assert.equal(otherGet.error.code, "permission/denied");
+    const otherSet = await otherClient.rpc("bot/computer/settings/set", { enabled: false });
+    assert.equal(otherSet.ok, false);
+    assert.equal(otherSet.error.code, "permission/denied");
+
+    // Admin connects
+    const adminClient = createWsTestClient(url);
+    await adminClient.waitOpen();
+    t.after(() => adminClient.close());
+    await adminClient.handshake(harness.createAppClient("admin").appClient);
+
+    // 1) Switch to auto_safe -> L2 auto-approved without confirmation card
+    const setAuto = await adminClient.rpc("bot/computer/settings/set", { execPolicy: "auto_safe" });
+    assert.equal(setAuto.ok, true);
+    assert.equal(setAuto.value.execPolicy, "auto_safe");
+    assert.equal(setAuto.value.enabled, true);
+
+    const sendAuto = await adminClient.rpc("bot/turn/send", { requestId: "req_pol_1", text: "run auto_safe" });
+    assert.equal(sendAuto.ok, true);
+    const termAuto = await adminClient.waitForFrame(f => f.t === "bot/turn/terminal" && f.turnId === sendAuto.value.turnId);
+    assert.equal(termAuto.status, "completed");
+    const autoFrames = adminClient.drainQueued();
+    assert.deepEqual(
+      autoFrames.filter(f => f.t === "bot/confirm/request"),
+      [],
+      "auto_safe must auto-approve L2 without confirmation cards",
+    );
+    assert.equal(daemonExecs.length, 1);
+
+    // 2) Switch to always_ask -> L1 MUST prompt with allowTurnGrant omitted
+    const setAsk = await adminClient.rpc("bot/computer/settings/set", { execPolicy: "always_ask" });
+    assert.equal(setAsk.ok, true);
+    assert.equal(setAsk.value.execPolicy, "always_ask");
+
+    const sendAsk = await adminClient.rpc("bot/turn/send", { requestId: "req_pol_2", text: "run always_ask" });
+    assert.equal(sendAsk.ok, true);
+    const confirmAsk = await adminClient.waitForFrame(f => f.t === "bot/confirm/request" && f.turnId === sendAsk.value.turnId);
+    assert.equal(confirmAsk.confirmation.toolCallId, "tc_ask_l1");
+    assert.equal(confirmAsk.confirmation.allowTurnGrant, undefined);
+    await adminClient.rpc("bot/confirm/respond", {
+      confirmId: confirmAsk.confirmation.confirmId,
+      turnId: confirmAsk.turnId,
+      toolCallId: confirmAsk.confirmation.toolCallId,
+      argsDigest: confirmAsk.confirmation.argsDigest,
+      decision: { approved: true },
+    });
+    const termAsk = await adminClient.waitForFrame(f => f.t === "bot/turn/terminal" && f.turnId === sendAsk.value.turnId);
+    assert.equal(termAsk.status, "completed");
+
+    // 3) Disable computer control for this Bot -> tools unmounted, stream/open & control rejected
+    const setDisabled = await adminClient.rpc("bot/computer/settings/set", { enabled: false });
+    assert.equal(setDisabled.ok, true);
+    assert.equal(setDisabled.value.enabled, false);
+
+    const statusRes = await adminClient.rpc("bot/computer/status", {});
+    assert.equal(statusRes.ok, true);
+    assert.equal(statusRes.value.context.botEnabled, false);
+    assert.equal(statusRes.value.context.execPolicy, "always_ask");
+
+    const streamDenied = await adminClient.rpc("bot/computer/stream/open", {});
+    assert.equal(streamDenied.ok, false);
+    assert.equal(streamDenied.error.code, "permission/denied");
+
+    const ctrlDenied = await adminClient.rpc("bot/computer/control", { action: "takeover" });
+    assert.equal(ctrlDenied.ok, false);
+    assert.equal(ctrlDenied.error.code, "permission/denied");
+
+    const sendDisabled = await adminClient.rpc("bot/turn/send", { requestId: "req_pol_3", text: "hello without computer" });
+    assert.equal(sendDisabled.ok, true);
+    const termDisabled = await adminClient.waitForFrame(f => f.t === "bot/turn/terminal" && f.turnId === sendDisabled.value.turnId);
+    assert.equal(termDisabled.status, "completed");
+    assert.equal(
+      lastTurnToolNames.some(name => name.startsWith("bot_computer_")),
+      false,
+      `disabled Bot MUST NOT mount bot_computer_* tools, got ${JSON.stringify(lastTurnToolNames)}`,
     );
   });
 });

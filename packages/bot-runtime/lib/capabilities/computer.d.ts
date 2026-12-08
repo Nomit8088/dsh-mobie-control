@@ -15,6 +15,22 @@ export interface ComputerExecPrecheckResult {
  * BEFORE any confirmation card is created or sent to the user's phone.
  */
 export declare function evaluateComputerExecPrecheck(request: ComputerExecParams, extraProtectedPaths?: readonly string[]): ComputerExecPrecheckResult;
+export type ComputerExecRiskLevel = "blocked" | "readonly" | "standard" | "high_risk";
+export interface ComputerExecRiskResult {
+    readonly level: ComputerExecRiskLevel;
+    readonly rule?: string;
+    readonly reason: string;
+}
+/**
+ * Pure, deterministic 4-level risk classifier for `bot_computer_exec`:
+ *  - L0 (`blocked`): hard-denied by `evaluateComputerExecPrecheck`; NEVER auto-approved, NEVER prompts.
+ *  - L3 (`high_risk`): destructive, privilege/system-config, network egress, or unsafe inline shell/code; ALWAYS prompts, NEVER allows turn grant.
+ *  - L1 (`readonly`): strict whitelist of read-only inspection commands without redirections/substitutions/protected paths.
+ *  - L2 (`standard`): everything else (local builds, tests, git commit, etc.); may use turn grant in `smart` or auto-approve in `auto_safe`.
+ */
+export declare function classifyComputerExecRisk(request: ComputerExecParams, extraProtectedPaths?: readonly string[]): ComputerExecRiskResult;
+export declare function sanitizeToolProgressText(raw: string, maxChars?: number): string;
+export declare function formatComputerToolProgressSummary(toolName: string, phase: "started" | "completed" | "failed", args?: Record<string, unknown>, resultOrError?: unknown): string | undefined;
 export interface ComputerFrameMetadata {
     readonly frameSeq: number;
     readonly width: number;
@@ -28,6 +44,7 @@ export interface ComputerFrameMetadata {
 export declare function extractComputerFrameMetadata(observe: ComputerObservePayload): ComputerFrameMetadata;
 export interface MountAdminComputerToolsOptions {
     readonly scope: BotActorScope;
+    readonly botName?: string;
     readonly computerConfig: ResolvedBotComputerConfig | null;
     readonly bridge: ComputerBridgeServer | null;
     readonly ledger: BotLedger;

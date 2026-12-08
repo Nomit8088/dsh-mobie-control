@@ -20,6 +20,7 @@ import {
   ComputerError,
   type AppActionParams,
   type AuthEpochValue,
+  type BotActionOwner,
   type BotComputerContext,
   type ExecRequest,
   type HelperStatusSnapshot,
@@ -263,6 +264,7 @@ export class ReverseBridgeClient {
       }
     }
     const tccReady = Boolean(st && st.tcc.screenCapture && st.tcc.accessibility && st.tcc.postEvent);
+    const activeOwner = this.controlState.activeOwner;
     return {
       enabled: true,
       daemonOnline: true,
@@ -275,6 +277,8 @@ export class ReverseBridgeClient {
         width: st?.display.width ?? this.displayWidth,
         height: st?.display.height ?? this.displayHeight,
       },
+      ...(activeOwner?.botId ? { activeOwnerBotId: activeOwner.botId } : {}),
+      ...(activeOwner?.botName ? { activeOwnerBotName: activeOwner.botName } : {}),
     };
   }
 
@@ -430,21 +434,28 @@ export class ReverseBridgeClient {
       }
 
       case "computer/observe": {
-        return this.performBotObserve(
+        return this.performBotObserveLocked(
           typeof params.quality === "number" ? params.quality : 0.65,
+          extractBotOwner(params),
         );
       }
 
       case "computer/mouse": {
-        return this.performBotMouse(params as unknown as MouseActionParams);
+        const owner = extractBotOwner(params);
+        const { botId: _b, botName: _n, ...mouseParams } = params;
+        return this.performBotMouse(mouseParams as unknown as MouseActionParams, owner);
       }
 
       case "computer/keyboard": {
-        return this.performBotKeyboard(params as unknown as KeyboardActionParams);
+        const owner = extractBotOwner(params);
+        const { botId: _b, botName: _n, ...keyParams } = params;
+        return this.performBotKeyboard(keyParams as unknown as KeyboardActionParams, owner);
       }
 
       case "computer/app": {
-        return this.performBotApp(params as unknown as AppActionParams);
+        const owner = extractBotOwner(params);
+        const { botId: _b, botName: _n, ...appParams } = params;
+        return this.performBotApp(appParams as unknown as AppActionParams, owner);
       }
 
       case "computer/exec": {
@@ -562,6 +573,32 @@ export class ReverseBridgeClient {
     }
   }
 
+  private async performBotObserveLocked(
+    quality: number,
+    owner?: BotActionOwner,
+  ): Promise<Record<string, unknown>> {
+    const lease = await this.controlState.beginBotAction(
+      async () => {
+        const st = await this.helper.getStatus();
+        this.lastHelperStatus = st;
+        return {
+          screenLocked: st.screenLocked,
+          tccReady: st.tcc.screenCapture,
+          hidIdleSeconds: st.hidIdleSeconds,
+          humanIdleSeconds: st.humanIdleSeconds,
+          humanActive: st.humanActive,
+        };
+      },
+      { owner, skipHidYield: true },
+    );
+
+    try {
+      return await this.performBotObserve(quality);
+    } finally {
+      lease.release();
+    }
+  }
+
   private async performBotObserve(quality: number): Promise<Record<string, unknown>> {
     const status = await this.helper.getStatus();
     this.lastHelperStatus = status;
@@ -589,18 +626,24 @@ export class ReverseBridgeClient {
     };
   }
 
-  private async performBotMouse(params: MouseActionParams): Promise<Record<string, unknown>> {
-    const lease = await this.controlState.beginBotAction(async () => {
-      const st = await this.helper.getStatus();
-      this.lastHelperStatus = st;
-      return {
-        screenLocked: st.screenLocked,
-        tccReady: st.tcc.accessibility && st.tcc.postEvent,
-        hidIdleSeconds: st.hidIdleSeconds,
-        humanIdleSeconds: st.humanIdleSeconds,
-        humanActive: st.humanActive,
-      };
-    });
+  private async performBotMouse(
+    params: MouseActionParams,
+    owner?: BotActionOwner,
+  ): Promise<Record<string, unknown>> {
+    const lease = await this.controlState.beginBotAction(
+      async () => {
+        const st = await this.helper.getStatus();
+        this.lastHelperStatus = st;
+        return {
+          screenLocked: st.screenLocked,
+          tccReady: st.tcc.accessibility && st.tcc.postEvent,
+          hidIdleSeconds: st.hidIdleSeconds,
+          humanIdleSeconds: st.humanIdleSeconds,
+          humanActive: st.humanActive,
+        };
+      },
+      { owner },
+    );
 
     try {
       const st = await this.helper.getStatus();
@@ -627,18 +670,24 @@ export class ReverseBridgeClient {
     }
   }
 
-  private async performBotKeyboard(params: KeyboardActionParams): Promise<Record<string, unknown>> {
-    const lease = await this.controlState.beginBotAction(async () => {
-      const st = await this.helper.getStatus();
-      this.lastHelperStatus = st;
-      return {
-        screenLocked: st.screenLocked,
-        tccReady: st.tcc.accessibility && st.tcc.postEvent,
-        hidIdleSeconds: st.hidIdleSeconds,
-        humanIdleSeconds: st.humanIdleSeconds,
-        humanActive: st.humanActive,
-      };
-    });
+  private async performBotKeyboard(
+    params: KeyboardActionParams,
+    owner?: BotActionOwner,
+  ): Promise<Record<string, unknown>> {
+    const lease = await this.controlState.beginBotAction(
+      async () => {
+        const st = await this.helper.getStatus();
+        this.lastHelperStatus = st;
+        return {
+          screenLocked: st.screenLocked,
+          tccReady: st.tcc.accessibility && st.tcc.postEvent,
+          hidIdleSeconds: st.hidIdleSeconds,
+          humanIdleSeconds: st.humanIdleSeconds,
+          humanActive: st.humanActive,
+        };
+      },
+      { owner },
+    );
 
     try {
       const st = await this.helper.getStatus();
@@ -662,15 +711,36 @@ export class ReverseBridgeClient {
     }
   }
 
-  private async performBotApp(params: AppActionParams): Promise<Record<string, unknown>> {
+  private async performBotApp(
+    params: AppActionParams,
+    owner?: BotActionOwner,
+  ): Promise<Record<string, unknown>> {
     if (params.action === "wait") {
       const ms = Math.max(50, Math.min(10_000, Math.round(params.waitMs ?? 1_000)));
-      await delay(ms);
-      if (params.captureAfter) {
-        const observe = await this.performBotObserve(0.62);
-        return { ok: true, waitedMs: ms, observe };
+      const lease = await this.controlState.beginBotAction(
+        async () => {
+          const st = await this.helper.getStatus();
+          this.lastHelperStatus = st;
+          return {
+            screenLocked: st.screenLocked,
+            tccReady: st.tcc.screenCapture,
+            hidIdleSeconds: st.hidIdleSeconds,
+            humanIdleSeconds: st.humanIdleSeconds,
+            humanActive: st.humanActive,
+          };
+        },
+        { owner, skipHidYield: true },
+      );
+      try {
+        await delay(ms);
+        if (params.captureAfter) {
+          const observe = await this.performBotObserve(0.62);
+          return { ok: true, waitedMs: ms, observe };
+        }
+        return { ok: true, waitedMs: ms };
+      } finally {
+        lease.release();
       }
-      return { ok: true, waitedMs: ms };
     }
 
     // Check target app against sensitive app blacklist BEFORE opening or focusing.
@@ -679,17 +749,20 @@ export class ReverseBridgeClient {
       appName: params.appName,
     });
 
-    const lease = await this.controlState.beginBotAction(async () => {
-      const st = await this.helper.getStatus();
-      this.lastHelperStatus = st;
-      return {
-        screenLocked: st.screenLocked,
-        tccReady: st.tcc.accessibility,
-        hidIdleSeconds: st.hidIdleSeconds,
-        humanIdleSeconds: st.humanIdleSeconds,
-        humanActive: st.humanActive,
-      };
-    });
+    const lease = await this.controlState.beginBotAction(
+      async () => {
+        const st = await this.helper.getStatus();
+        this.lastHelperStatus = st;
+        return {
+          screenLocked: st.screenLocked,
+          tccReady: st.tcc.accessibility,
+          hidIdleSeconds: st.hidIdleSeconds,
+          humanIdleSeconds: st.humanIdleSeconds,
+          humanActive: st.humanActive,
+        };
+      },
+      { owner },
+    );
 
     try {
       const res = await this.helper.openApp({
@@ -712,6 +785,14 @@ export class ReverseBridgeClient {
       lease.release();
     }
   }
+}
+
+function extractBotOwner(params: Record<string, unknown>): BotActionOwner | undefined {
+  const rawId = typeof params.botId === "string" ? params.botId.trim() : "";
+  if (!rawId) return undefined;
+  const botId = rawId.slice(0, 128);
+  const rawName = typeof params.botName === "string" ? params.botName.trim() : "";
+  return rawName ? { botId, botName: rawName.slice(0, 128) } : { botId };
 }
 
 function delay(ms: number): Promise<void> {

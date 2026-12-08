@@ -430,6 +430,10 @@ export declare const BOT_ERROR_DEFINITIONS: {
         readonly retryable: true;
         readonly message: "host command timed out";
     };
+    readonly "computer/busy-by-other-bot": {
+        readonly retryable: true;
+        readonly message: "another Bot is currently using the Mac virtual display";
+    };
     readonly "internal/error": {
         readonly retryable: false;
         readonly message: "bot runtime internal error";
@@ -653,11 +657,15 @@ export interface BotPendingConfirmation {
     readonly summary: string;
     readonly argsDigest: string;
     readonly argsPreview: Record<string, unknown>;
+    /** Optional. Only `true` for L2 `bot_computer_exec` when server policy permits a turn-scoped grant. */
+    readonly allowTurnGrant?: boolean;
     readonly createdAt: number;
     readonly expiresAt: number;
 }
+export type BotConfirmGrantScope = "once" | "turn";
 export type BotConfirmDecision = {
     readonly approved: true;
+    readonly grantScope?: BotConfirmGrantScope;
 } | {
     readonly approved: false;
     readonly reason?: string;

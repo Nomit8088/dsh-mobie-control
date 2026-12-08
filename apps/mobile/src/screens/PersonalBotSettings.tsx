@@ -3,6 +3,8 @@ import { Keyboard, Pressable, Text, TextInput, View } from "react-native";
 import {
   BOT_PERSONAL_MAX_INSTRUCTIONS,
   BOT_PERSONAL_MAX_NAME,
+  type BotComputerExecPolicy,
+  type BotComputerSettings,
   type BotPersonalItem,
   type BotPersonalMutation,
 } from "@dsh-mobile/protocol";
@@ -13,6 +15,10 @@ import { botAvatarPreset } from "../theme/appearance-identity.ts";
 import type { BotAvatarAccessory } from "../theme/bot-appearance.ts";
 import { BotIdentityFields } from "../ui/codex/BotAppearancePicker.tsx";
 import { BotAvatar } from "../ui/codex/BotAvatar.tsx";
+import {
+  BOT_COMPUTER_EXEC_POLICY_OPTIONS,
+  formatBotComputerExecPolicyLabel,
+} from "../ui/codex/bot-ui-helpers.ts";
 import { CodexSwitch } from "../ui/codex/Controls.tsx";
 import { ActionButton, Hint, text } from "../ui/codex/Primitives.tsx";
 import { CodexSheet, SheetRow } from "../ui/codex/Sheet.tsx";
@@ -21,9 +27,14 @@ import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
 import { useScreenInsets } from "../ui/hooks/useScreenInsets.ts";
 import { AppConnectionsModal, BotConnectorSettingsRows, type BotConnectorRoute } from "./AppConnectionsScreen.tsx";
 
-export type PersonalBotSettingsPage = "menu" | "identity" | "instructions" | "delete";
+export type PersonalBotSettingsPage = "menu" | "identity" | "instructions" | "computer" | "delete";
 type SettingsPage = PersonalBotSettingsPage | BotConnectorRoute;
 type ProfileMutation = Exclude<BotPersonalMutation, { type: "create" }>;
+
+export interface BotComputerSettingsOption {
+  readonly enabled: boolean;
+  readonly execPolicy: BotComputerExecPolicy;
+}
 
 export interface BotWorkbenchToggleOption {
   readonly enabled: boolean;
@@ -44,6 +55,7 @@ export function PersonalBotSettings({
   prefsStore,
   savedAccessory,
   instructionsAvailable,
+  computerSettingsOption,
   initialPage = "menu",
   summarySubtitle,
   webCapabilitySummary,
@@ -60,6 +72,7 @@ export function PersonalBotSettings({
   prefsStore: BotHomePrefsStore | null;
   savedAccessory: BotAvatarAccessory | null;
   instructionsAvailable: boolean;
+  computerSettingsOption?: BotComputerSettingsOption | undefined;
   initialPage?: PersonalBotSettingsPage;
   summarySubtitle?: string;
   webCapabilitySummary?: string | undefined;
@@ -91,7 +104,10 @@ export function PersonalBotSettings({
   const [instructionsRevision, setInstructionsRevision] = useState<number | null>(null);
   const [savedInstructions, setSavedInstructions] = useState("");
   const [instructionsAttempt, setInstructionsAttempt] = useState(0);
+  const [computerSettings, setComputerSettings] = useState<BotComputerSettings | null>(null);
+  const [computerLoading, setComputerLoading] = useState(false);
   const settingsAbort = useRef<AbortController | null>(null);
+  const computerAbort = useRef<AbortController | null>(null);
   const wasVisible = useRef(false);
 
   // Reset subpage cleanly whenever the sheet opens with an explicit initialPage.
@@ -133,6 +149,47 @@ export function PersonalBotSettings({
     );
     return () => controller.abort();
   }, [instructionsAvailable, instructionsAttempt, item.botId, item.nodeId, page, store, visible]);
+
+  useEffect(() => {
+    if (!visible || page !== "computer" || !computerSettingsOption) return;
+    const controller = new AbortController();
+    computerAbort.current = controller;
+    setError(null);
+    setComputerLoading(true);
+    void store.getComputerSettings(controller.signal).then(
+      loaded => {
+        if (controller.signal.aborted) return;
+        setComputerSettings(loaded);
+        setComputerLoading(false);
+      },
+      err => {
+        if (controller.signal.aborted) return;
+        setComputerLoading(false);
+        setError(err instanceof Error ? err.message : "暂时无法读取 Mac 电脑控制设置，请重试。");
+      },
+    );
+    return () => controller.abort();
+  }, [computerSettingsOption, page, store, visible]);
+
+  async function updateComputerSettings(patch: { enabled?: boolean; execPolicy?: BotComputerExecPolicy }) {
+    if (busyRef.current || !computerSettingsOption) return;
+    busyRef.current = true;
+    setBusy(true);
+    setError(null);
+    try {
+      const updated = await store.setComputerSettings(patch, computerAbort.current?.signal);
+      if (!computerAbort.current?.signal.aborted) {
+        setComputerSettings(updated);
+      }
+    } catch (err) {
+      if (!computerAbort.current?.signal.aborted) {
+        setError(err instanceof Error ? err.message : "保存 Mac 电脑控制设置失败，请重试。");
+      }
+    } finally {
+      busyRef.current = false;
+      setBusy(false);
+    }
+  }
 
   function choose(next: SettingsPage) {
     setError(null);
@@ -238,7 +295,15 @@ export function PersonalBotSettings({
   }
 
   const validName = name.trim().length > 0 && [...name.trim()].length <= BOT_PERSONAL_MAX_NAME;
-  const title = { menu: "Bot 设置与详情", identity: "名称与头像", instructions: "使用说明", delete: "删除个人 Bot" }[page];
+  const title = {
+    menu: "Bot 设置与详情",
+    identity: "名称与头像",
+    instructions: "使用说明",
+    computer: "Mac 电脑控制",
+    delete: "删除个人 Bot",
+  }[page];
+  const activeComputerEnabled = computerSettings?.enabled ?? computerSettingsOption?.enabled ?? true;
+  const activeComputerPolicy = computerSettings?.execPolicy ?? computerSettingsOption?.execPolicy ?? "smart";
 
   return (
     <CodexSheet
@@ -342,6 +407,17 @@ export function PersonalBotSettings({
               <Hint style={{ marginHorizontal: metrics.space.xl }}>使用说明需在 Bot 在线对话中编辑。</Hint>
             )
           ) : null}
+          {item.state === "ready" && computerSettingsOption ? (
+            <SheetRow
+              title="Mac 电脑控制"
+              note={
+                activeComputerEnabled
+                  ? `已开启 · ${formatBotComputerExecPolicyLabel(activeComputerPolicy)}`
+                  : "已关闭"
+              }
+              onPress={() => choose("computer")}
+            />
+          ) : null}
           {item.state === "ready" && platformAccount?.getAuthorizedSession() ? (
             <BotConnectorSettingsRows onOpen={choose} />
           ) : null}
@@ -427,6 +503,93 @@ export function PersonalBotSettings({
                 disabled={busy || !instructionsAvailable || instructionsRevision === null || instructions === savedInstructions}
                 onPress={() => void saveInstructions()}
               />
+            </>
+          ) : null}
+
+          {page === "computer" && computerSettingsOption ? (
+            <>
+              <Pressable
+                accessibilityRole="switch"
+                accessibilityLabel="允许此 Bot 控制我的 Mac"
+                accessibilityState={{ checked: activeComputerEnabled }}
+                disabled={busy || computerLoading}
+                onPress={() => void updateComputerSettings({ enabled: !activeComputerEnabled })}
+                style={({ pressed }) => ({
+                  paddingHorizontal: metrics.space.md,
+                  paddingVertical: metrics.space.md,
+                  borderRadius: metrics.radius.card,
+                  borderWidth: 1,
+                  borderColor: colors.border,
+                  backgroundColor: pressed ? colors.bgRow : colors.bgElevated,
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: metrics.space.md,
+                  opacity: busy || computerLoading ? 0.65 : 1,
+                })}
+              >
+                <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                  <Text style={text(fonts.body, { color: colors.text, weight: "600" })}>
+                    允许此 Bot 控制我的 Mac
+                  </Text>
+                  <Text style={text(fonts.micro, { color: colors.textSecondary })}>
+                    关闭后此 Bot 不挂载 Mac 桌面与命令工具，顶部屏幕入口也会隐藏
+                  </Text>
+                </View>
+                <CodexSwitch
+                  accessibilityLabel="允许此 Bot 控制我的 Mac"
+                  value={activeComputerEnabled}
+                  disabled={busy || computerLoading}
+                  onValueChange={next => void updateComputerSettings({ enabled: next })}
+                />
+              </Pressable>
+
+              {activeComputerEnabled ? (
+                <View style={{ gap: metrics.space.sm }}>
+                  <Text style={text(fonts.small, { color: colors.textSecondary, weight: "600" })}>
+                    本机命令授权模式
+                  </Text>
+                  {BOT_COMPUTER_EXEC_POLICY_OPTIONS.map(option => {
+                    const selected = activeComputerPolicy === option.value;
+                    return (
+                      <Pressable
+                        key={option.value}
+                        accessibilityRole="radio"
+                        accessibilityLabel={option.label}
+                        accessibilityState={{ selected }}
+                        disabled={busy || computerLoading}
+                        onPress={() => {
+                          if (!selected) void updateComputerSettings({ execPolicy: option.value });
+                        }}
+                        style={({ pressed }) => ({
+                          paddingHorizontal: metrics.space.md,
+                          paddingVertical: metrics.space.md,
+                          borderRadius: metrics.radius.card,
+                          borderWidth: 1,
+                          borderColor: selected ? colors.text : colors.border,
+                          backgroundColor: pressed ? colors.bgRow : colors.bgElevated,
+                          gap: 4,
+                          opacity: busy || computerLoading ? 0.65 : 1,
+                        })}
+                      >
+                        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: metrics.space.sm }}>
+                          <Text style={text(fonts.body, { color: colors.text, weight: "600", flex: 1 })}>
+                            {option.label}
+                          </Text>
+                          <Text style={text(fonts.tiny, { color: selected ? colors.online : colors.textTertiary, weight: "600" })}>
+                            {selected ? "当前" : ""}
+                          </Text>
+                        </View>
+                        <Text style={text(fonts.micro, { color: colors.textSecondary, lineHeight: Math.round(fonts.micro * 1.45) })}>
+                          {option.description}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                  <Hint>L0 硬禁红线（sudo、钥匙串/私钥路径、破坏性系统命令）在任何模式下都永不放行。</Hint>
+                </View>
+              ) : (
+                <Hint>已关闭此 Bot 的 Mac 电脑控制权限。如需恢复，随时重新打开上方开关即可。</Hint>
+              )}
             </>
           ) : null}
 

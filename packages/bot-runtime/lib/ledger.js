@@ -1,5 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
-import { BOT_DEFAULT_LIMITS, BOT_REASONING_EFFORTS, BotError, DEFAULT_BOT_ACCOUNT_QUOTAS, isBotTurnSources, isBotConnectorHints, parseBotLoginRevocation, parseBotPersonalSettings, parseBotSigned, parseTrustState, trustEffectiveKeyset, } from "@dsh-mobile/protocol";
+import { BOT_DEFAULT_LIMITS, BOT_REASONING_EFFORTS, BotError, DEFAULT_BOT_ACCOUNT_QUOTAS, isBotTurnSources, isBotConnectorHints, parseBotComputerSettings, parseBotLoginRevocation, parseBotPersonalSettings, parseBotSigned, parseTrustState, trustEffectiveKeyset, } from "@dsh-mobile/protocol";
 import { BotGoogleStore } from "./google-store.js";
 import { BotCliStore } from "./cli-store.js";
 import { BotMcpStore } from "./mcp-store.js";
@@ -398,6 +398,16 @@ export class BotLedger {
       CREATE INDEX IF NOT EXISTS idx_browser_egress_audit_at
         ON browser_egress_audit (at DESC);
 
+      CREATE TABLE IF NOT EXISTS bot_computer_settings (
+        bot_id TEXT NOT NULL,
+        account_id TEXT NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+        exec_policy TEXT NOT NULL DEFAULT 'smart' CHECK (exec_policy IN ('smart', 'auto_safe', 'always_ask')),
+        revision INTEGER NOT NULL DEFAULT 1,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (bot_id, account_id)
+      );
+
       CREATE TABLE IF NOT EXISTS revoked_login_sessions (
         login_session_id TEXT PRIMARY KEY,
         node_id TEXT NOT NULL,
@@ -414,6 +424,11 @@ export class BotLedger {
         const prefCols = this.#db.prepare("PRAGMA table_info(user_model_prefs)").all();
         if (!prefCols.some(col => col.name === "reasoning_effort")) {
             this.#db.exec("ALTER TABLE user_model_prefs ADD COLUMN reasoning_effort TEXT;");
+        }
+        // Smoothly migrate existing `confirmations` tables to persist optional `allow_turn_grant`.
+        const confirmCols = this.#db.prepare("PRAGMA table_info(confirmations)").all();
+        if (!confirmCols.some(col => col.name === "allow_turn_grant")) {
+            this.#db.exec("ALTER TABLE confirmations ADD COLUMN allow_turn_grant INTEGER NOT NULL DEFAULT 0;");
         }
         // Smoothly migrate existing M1/M2 `node_trust_state` tables with M3 sync columns.
         const trustCols = this.#db.prepare("PRAGMA table_info(node_trust_state)").all();
@@ -1577,6 +1592,58 @@ export class BotLedger {
         return { allowed: true, owner };
     }
     // -------------------------------------------------------------------------
+    // Per-Bot Mac computer control settings (`bot_computer_settings`)
+    // -------------------------------------------------------------------------
+    getBotComputerSettings(botId, accountId) {
+        const row = this.#db
+            .prepare(`
+        SELECT enabled, exec_policy, revision
+        FROM bot_computer_settings
+        WHERE bot_id = ? AND account_id = ?
+      `)
+            .get(botId, accountId);
+        if (!row) {
+            return { enabled: true, execPolicy: "smart", revision: 1 };
+        }
+        const parsed = parseBotComputerSettings({
+            enabled: row.enabled === 1,
+            execPolicy: row.exec_policy,
+            revision: row.revision,
+        });
+        return parsed ?? { enabled: true, execPolicy: "smart", revision: 1 };
+    }
+    setBotComputerSettings(botId, accountId, patch, now = Date.now()) {
+        if (patch.enabled === undefined && patch.execPolicy === undefined) {
+            throw new BotError("protocol/args-invalid", "computer settings update requires enabled or execPolicy");
+        }
+        return this.runTransaction(() => {
+            const current = this.getBotComputerSettings(botId, accountId);
+            if (patch.expectedRevision !== undefined && current.revision !== patch.expectedRevision) {
+                throw new BotError("personal/settings-conflict", "computer settings changed since they were loaded");
+            }
+            const next = parseBotComputerSettings({
+                enabled: patch.enabled ?? current.enabled,
+                execPolicy: patch.execPolicy ?? current.execPolicy,
+                revision: current.revision + 1,
+            });
+            if (!next) {
+                throw new BotError("protocol/args-invalid", "invalid computer settings");
+            }
+            this.#db
+                .prepare(`
+          INSERT INTO bot_computer_settings (bot_id, account_id, enabled, exec_policy, revision, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?)
+          ON CONFLICT (bot_id, account_id) DO UPDATE SET
+            enabled = excluded.enabled,
+            exec_policy = excluded.exec_policy,
+            revision = excluded.revision,
+            updated_at = excluded.updated_at
+        `)
+                .run(botId, accountId, next.enabled ? 1 : 0, next.execPolicy, next.revision, now);
+            return next;
+        });
+    }
+    // -------------------------------------------------------------------------
     // Confirmation card leases (strongly bound, single-use, TTL)
     // -------------------------------------------------------------------------
     mapConfirmationRow(row) {
@@ -1592,6 +1659,7 @@ export class BotLedger {
             summary: row.summary,
             argsDigest: row.args_digest,
             argsPreview: JSON.parse(row.args_preview_json),
+            ...(row.allow_turn_grant === 1 ? { allowTurnGrant: true } : {}),
             status: row.status,
             createdAt: row.created_at,
             expiresAt: row.expires_at,
@@ -1602,14 +1670,15 @@ export class BotLedger {
         const now = input.now ?? Date.now();
         const ttlMs = input.ttlMs ?? BOT_DEFAULT_LIMITS.confirmationTtlMs;
         const expiresAt = now + ttlMs;
+        const allowTurnGrant = input.allowTurnGrant === true;
         this.#db
             .prepare(`
         INSERT INTO confirmations (
           confirm_id, node_id, bot_id, account_id, turn_id, tool_call_id, tool_name,
-          title, summary, args_digest, args_preview_json, status, created_at, expires_at, settled_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, NULL)
+          title, summary, args_digest, args_preview_json, allow_turn_grant, status, created_at, expires_at, settled_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, NULL)
       `)
-            .run(input.confirmId, input.nodeId, input.botId, input.accountId, input.turnId, input.toolCallId, input.toolName, input.title, input.summary, input.argsDigest, JSON.stringify(input.argsPreview), now, expiresAt);
+            .run(input.confirmId, input.nodeId, input.botId, input.accountId, input.turnId, input.toolCallId, input.toolName, input.title, input.summary, input.argsDigest, JSON.stringify(input.argsPreview), allowTurnGrant ? 1 : 0, now, expiresAt);
         return {
             confirmId: input.confirmId,
             nodeId: input.nodeId,
@@ -1622,6 +1691,7 @@ export class BotLedger {
             summary: input.summary,
             argsDigest: input.argsDigest,
             argsPreview: input.argsPreview,
+            ...(allowTurnGrant ? { allowTurnGrant: true } : {}),
             status: "pending",
             createdAt: now,
             expiresAt,
@@ -1739,6 +1809,7 @@ export class BotLedger {
                 summary: c.summary,
                 argsDigest: c.argsDigest,
                 argsPreview: c.argsPreview,
+                ...(c.allowTurnGrant ? { allowTurnGrant: true } : {}),
                 createdAt: c.createdAt,
                 expiresAt: c.expiresAt,
             };
@@ -1837,6 +1908,7 @@ export class BotLedger {
     purgeUserRecords(botId, accountId, now = Date.now()) {
         this.runTransaction(() => {
             this.#db.prepare("DELETE FROM user_model_prefs WHERE bot_id = ? AND account_id = ?").run(botId, accountId);
+            this.#db.prepare("DELETE FROM bot_computer_settings WHERE bot_id = ? AND account_id = ?").run(botId, accountId);
             // Account-level daily usage (account_daily_usage) is intentionally preserved across Bot deletions!
             this.#db.prepare("DELETE FROM turn_intents WHERE bot_id = ? AND account_id = ?").run(botId, accountId);
             this.#db.prepare("DELETE FROM confirmations WHERE bot_id = ? AND account_id = ?").run(botId, accountId);

@@ -218,6 +218,8 @@ export class ComputerBridgeServer {
             execEnabled: ctx.execEnabled,
             controlMode: this.isDaemonOnline ? this.#controlMode : "idle",
             display: ctx.display,
+            ...(ctx.activeOwnerBotId ? { activeOwnerBotId: ctx.activeOwnerBotId } : {}),
+            ...(ctx.activeOwnerBotName ? { activeOwnerBotName: ctx.activeOwnerBotName } : {}),
             ...(reason ? { reason: reason.slice(0, 256) } : {}),
             at: this.#now(),
         };
@@ -349,8 +351,9 @@ export class ComputerBridgeServer {
             const wasReady = this.#daemonReady;
             this.#daemonReady = false;
             this.#controlMode = "idle";
+            const { activeOwnerBotId: _ownerId, activeOwnerBotName: _ownerName, ...baseCtx } = this.#context;
             this.#context = {
-                ...this.#context,
+                ...baseCtx,
                 daemonOnline: false,
                 controlMode: "idle",
             };
@@ -563,7 +566,11 @@ export class ComputerBridgeServer {
         return parsed;
     }
     async observe(params = {}, signal) {
-        const raw = await this.callRpc("computer/observe", params.quality !== undefined ? { quality: params.quality } : {}, { signal });
+        const raw = await this.callRpc("computer/observe", {
+            ...(params.quality !== undefined ? { quality: params.quality } : {}),
+            ...(params.botId ? { botId: params.botId } : {}),
+            ...(params.botName ? { botName: params.botName } : {}),
+        }, { signal });
         const parsed = parseObservePayload(raw);
         if (!parsed) {
             throw new BotError("computer/unavailable", "Mac computer daemon returned malformed observe payload");
@@ -760,6 +767,18 @@ export class ComputerBridgeServer {
             }
         }
         return this.pushRevoke({ accountId, registrationId, reason });
+    }
+    revokeForBot(botId, accountId, reason = "bot_computer_disabled") {
+        let pushed = 0;
+        for (const [sid, session] of this.#trackedSessions) {
+            if (session.botId === botId && session.accountId === accountId) {
+                this.#trackedSessions.delete(sid);
+                if (this.pushRevoke({ sessionId: sid, accountId, reason })) {
+                    pushed++;
+                }
+            }
+        }
+        return pushed;
     }
     revokeAllForAccount(accountId, reason = "account_revoked") {
         for (const [sid, session] of this.#trackedSessions) {

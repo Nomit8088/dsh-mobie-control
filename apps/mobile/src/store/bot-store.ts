@@ -49,6 +49,8 @@ import {
   type BotComputerContext,
   type BotComputerControlAction,
   type BotComputerControlResult,
+  type BotComputerSettings,
+  type BotComputerSettingsSetArgs,
   type BotComputerStateMode,
   type BotComputerStatusResult,
   type BotComputerStreamCloseResult,
@@ -96,7 +98,13 @@ import type { KeyValueStore } from "../contracts/storage.ts";
 import type { PinnedTransport, PublicWssTransport } from "../contracts/transport.ts";
 import { connectBotSession, type BotConnectionHandle } from "../transport/bot-connection.ts";
 import { isBotAvatarAccessory, type BotAvatarAccessory } from "../theme/bot-appearance.ts";
-import { BotCache, type BotCacheRegistration, type BotCacheScopeTuple, type CachedBotSummary } from "./bot-cache.ts";
+import {
+  BotCache,
+  extractBotPreviewText,
+  type BotCacheRegistration,
+  type BotCacheScopeTuple,
+  type CachedBotSummary,
+} from "./bot-cache.ts";
 import { botPrefKey, getBotHomePrefsStore } from "./bot-home-prefs.ts";
 
 export type BotDirectoryStatus =
@@ -296,10 +304,16 @@ function unknownPersonalOutcome(failure: PlatformAccountFailure): boolean {
   return failure.recoverable === true && (failure.status === undefined || failure.status >= 500);
 }
 
+export interface BotMessagePreview {
+  readonly text: string;
+  readonly at: number;
+}
+
 export interface BotStoreSnapshot {
   readonly directoryStatus: BotDirectoryStatus;
   readonly bots: readonly AppBotDirectoryItem[];
   readonly cachedBots: readonly CachedBotSummary[];
+  readonly recentPreviews?: Readonly<Record<string, BotMessagePreview>>;
   readonly directoryError: PlatformAccountFailure | null;
   readonly refreshingDirectory: boolean;
   readonly checkedAt: number | null;
@@ -381,6 +395,8 @@ export function humanizeBotRpcError(code: string, fallback: string): string {
       return "该本机命令触及宿主机安全护栏，已被硬性拒绝。";
     case "computer/exec-timeout":
       return "Mac 本机命令执行超时并已中止，请缩小范围或延长超时后重试。";
+    case "computer/busy-by-other-bot":
+      return "另一只 Bot 正在使用 Mac 副屏，请稍后再试。";
     default:
       return fallback;
   }
@@ -502,6 +518,7 @@ export class BotStore {
       directoryStatus: "idle",
       bots: [],
       cachedBots: options.cache.getSnapshot().bots,
+      recentPreviews: {},
       directoryError: null,
       refreshingDirectory: false,
       checkedAt: null,
@@ -588,6 +605,9 @@ export class BotStore {
       this.teardownConnection("registration-changed");
       this.lastTrackedTurn = null;
       this.seenTerminalTurnIds.clear();
+      if (this.snapshot.recentPreviews && Object.keys(this.snapshot.recentPreviews).length > 0) {
+        this.publish({ ...this.snapshot, recentPreviews: {} });
+      }
       this.updateActive(a => {
         const cached = registration ? this.options.cache.getActiveHistory(a.nodeId, a.botId) : null;
         return {
@@ -653,6 +673,7 @@ export class BotStore {
       directoryStatus: "idle",
       bots: [],
       cachedBots: this.options.cache.getSnapshot().bots,
+      recentPreviews: {},
       directoryError: null,
       refreshingDirectory: false,
       checkedAt: null,
@@ -1457,10 +1478,13 @@ export class BotStore {
             lastError: `Bot 访问权限已撤销（${reason}），本地加密缓存已清理`,
           }
         : active;
+    const nextPreviews = { ...(this.snapshot.recentPreviews ?? {}) };
+    delete nextPreviews[botPrefKey(nodeId, botId)];
     this.publish({
       ...this.snapshot,
       bots: remainingBots,
       cachedBots: this.options.cache.getSnapshot().bots,
+      recentPreviews: nextPreviews,
       active: nextActive,
     });
     try {
@@ -1553,15 +1577,18 @@ export class BotStore {
                   reasoning: "",
                   tools: [],
                 };
+          const idx = base.tools.findIndex(t => t.toolCallId === frame.toolCallId);
+          const existing = idx >= 0 ? base.tools[idx] : undefined;
+          const resolvedSummary = frame.summary !== undefined ? frame.summary : existing?.summary;
+          const resolvedDeliverableIds = frame.deliverableIds !== undefined ? frame.deliverableIds : existing?.deliverableIds;
           const activity: BotToolActivity = {
             toolCallId: frame.toolCallId,
             toolName: frame.toolName,
             phase: frame.phase,
-            ...(frame.summary !== undefined ? { summary: frame.summary } : {}),
-            ...(frame.deliverableIds !== undefined ? { deliverableIds: frame.deliverableIds } : {}),
+            ...(resolvedSummary !== undefined ? { summary: resolvedSummary } : {}),
+            ...(resolvedDeliverableIds !== undefined ? { deliverableIds: resolvedDeliverableIds } : {}),
             at: frame.at,
           };
-          const idx = base.tools.findIndex(t => t.toolCallId === frame.toolCallId);
           const tools = idx >= 0
             ? base.tools.map((t, i) => (i === idx ? activity : t))
             : [...base.tools, activity];
@@ -1707,6 +1734,7 @@ export class BotStore {
           };
         });
         if (nextMessagesForCache) {
+          this.syncRecentPreview(nodeId, botId, nextMessagesForCache);
           const dirEntry = this.snapshot.bots.find(b => b.nodeId === nodeId && b.bot.botId === botId);
           this.persistActiveHistory(nextMessagesForCache, this.snapshot.active?.hasMoreHistory ?? false, dirEntry);
         }
@@ -1718,7 +1746,11 @@ export class BotStore {
           if (!a.context?.negotiatedCaps.includes(BOT_CAP_COMPUTER) || a.context.computer?.enabled !== true) {
             return a;
           }
-          if (frame.controlMode === "bot_active" && a.streaming?.turnId) {
+          if (
+            frame.controlMode === "bot_active" &&
+            a.streaming?.turnId &&
+            (!frame.activeOwnerBotId || frame.activeOwnerBotId === a.botId)
+          ) {
             this.computerActiveTurnId = a.streaming.turnId;
           }
           const nextControlMode = frame.controlMode === "estop" ? "idle" : frame.controlMode;
@@ -1733,6 +1765,10 @@ export class BotStore {
               execEnabled: frame.execEnabled,
               controlMode: nextControlMode,
               display: frame.display,
+              ...(a.computer?.botEnabled !== undefined ? { botEnabled: a.computer.botEnabled } : {}),
+              ...(a.computer?.execPolicy !== undefined ? { execPolicy: a.computer.execPolicy } : {}),
+              ...(frame.activeOwnerBotId !== undefined ? { activeOwnerBotId: frame.activeOwnerBotId } : {}),
+              ...(frame.activeOwnerBotName !== undefined ? { activeOwnerBotName: frame.activeOwnerBotName } : {}),
             },
             computerStateMode: frame.controlMode,
             computerStateReason: frame.reason ?? null,
@@ -1852,6 +1888,7 @@ export class BotStore {
           ? { ...a.inFlightRequest, outcome: "dispatched", ...(res?.turnId ? { turnId: res.turnId } : {}) }
           : null,
       });
+      this.syncRecentPreview(active.nodeId, active.botId, this.snapshot.active?.messages ?? [userMessage]);
       return { ok: true, ...(res?.turnId ? { turnId: res.turnId } : {}), status };
     } catch (error) {
       if (this.connection !== conn) return unknownSendResult();
@@ -2383,6 +2420,70 @@ export class BotStore {
     }
   }
 
+  async getComputerSettings(signal?: AbortSignal): Promise<BotComputerSettings> {
+    const conn = this.connection;
+    if (!conn || signal?.aborted || !this.isCurrentComputerConnection(conn)) {
+      throw new BotError("capability/unavailable", "电脑控制设置仅对当前已授权的管理员会话可用");
+    }
+    try {
+      const result = await conn.getComputerSettings({ signal });
+      if (signal?.aborted || !this.isCurrentComputerConnection(conn)) {
+        throw new BotError("turn/cancelled", "Bot 连接已变更");
+      }
+      this.updateActive(a => ({
+        ...a,
+        ...(a.computer
+          ? {
+              computer: {
+                ...a.computer,
+                botEnabled: result.enabled,
+                execPolicy: result.execPolicy,
+              },
+            }
+          : {}),
+      }));
+      return result;
+    } catch (error) {
+      if (error instanceof BotError) throw new BotError(error.code, humanizeBotRpcError(error.code, error.message));
+      throw error;
+    }
+  }
+
+  async setComputerSettings(
+    patch: BotComputerSettingsSetArgs,
+    signal?: AbortSignal,
+  ): Promise<BotComputerSettings> {
+    const conn = this.connection;
+    if (!conn || signal?.aborted || !this.isCurrentComputerConnection(conn)) {
+      throw new BotError("capability/unavailable", "电脑控制设置仅对当前已授权的管理员会话可用");
+    }
+    try {
+      const result = await conn.setComputerSettings(patch, { signal });
+      if (signal?.aborted || !this.isCurrentComputerConnection(conn)) {
+        throw new BotError("turn/cancelled", "Bot 连接已变更");
+      }
+      if (!result.enabled) {
+        this.stopComputerStreamsBestEffort();
+      }
+      this.updateActive(a => ({
+        ...a,
+        ...(a.computer
+          ? {
+              computer: {
+                ...a.computer,
+                botEnabled: result.enabled,
+                execPolicy: result.execPolicy,
+              },
+            }
+          : {}),
+      }));
+      return result;
+    } catch (error) {
+      if (error instanceof BotError) throw new BotError(error.code, humanizeBotRpcError(error.code, error.message));
+      throw error;
+    }
+  }
+
   // ----- Personal Schedules CRUD (`bot/schedule/*`) -----------------------
 
   async refreshSchedules(): Promise<readonly BotSchedule[]> {
@@ -2628,12 +2729,39 @@ export class BotStore {
     if (scope) this.options.cache.clearPendingTurn(scope, requestId);
   }
 
+  private syncRecentPreview(nodeId: string, botId: string, messages: readonly BotChatMessage[]): void {
+    let latest: BotMessagePreview | null = null;
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const msg = messages[i]!;
+      if (msg.role !== "user" && msg.role !== "assistant") continue;
+      const preview = extractBotPreviewText(msg.text);
+      if (preview) {
+        latest = { text: preview, at: msg.createdAt };
+        break;
+      }
+    }
+    if (!latest) return;
+    const key = botPrefKey(nodeId, botId);
+    const prev = this.snapshot.recentPreviews?.[key];
+    if (prev && prev.text === latest.text && prev.at === latest.at) return;
+    this.publish({
+      ...this.snapshot,
+      recentPreviews: {
+        ...(this.snapshot.recentPreviews ?? {}),
+        [key]: latest,
+      },
+    });
+  }
+
   private persistActiveHistory(
     messages: readonly BotChatMessage[],
     partial: boolean,
     dirEntry: AppBotDirectoryItem | undefined,
   ): void {
     const active = this.snapshot.active;
+    if (active) {
+      this.syncRecentPreview(active.nodeId, active.botId, messages);
+    }
     const scope = this.activeCacheScope();
     if (!active?.context || !scope) return;
     const pendingId = active.inFlightRequest ? `local:${active.inFlightRequest.requestId}` : null;
@@ -2674,6 +2802,7 @@ export const emptyBotStoreSnapshot: BotStoreSnapshot = {
   directoryStatus: "idle",
   bots: [],
   cachedBots: [],
+  recentPreviews: {},
   directoryError: null,
   refreshingDirectory: false,
   checkedAt: null,

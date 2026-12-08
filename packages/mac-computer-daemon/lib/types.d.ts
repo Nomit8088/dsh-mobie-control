@@ -2,7 +2,11 @@
  * Shared types, structured error codes, and wire contracts for
  * @dsh-mobile/mac-computer-daemon (M1).
  */
-export type ComputerErrorCode = "computer/unavailable" | "computer/permission-missing" | "computer/screen-locked" | "computer/host-busy" | "computer/blocked-app" | "computer/takeover-active" | "computer/model-no-vision" | "computer/invalid-argument" | "computer/exec-denied" | "computer/exec-timeout" | "computer/auth-failed";
+export type ComputerErrorCode = "computer/unavailable" | "computer/permission-missing" | "computer/screen-locked" | "computer/host-busy" | "computer/blocked-app" | "computer/takeover-active" | "computer/model-no-vision" | "computer/invalid-argument" | "computer/exec-denied" | "computer/exec-timeout" | "computer/busy-by-other-bot" | "computer/auth-failed";
+export interface BotActionOwner {
+    readonly botId: string;
+    readonly botName?: string;
+}
 export declare class ComputerError extends Error {
     readonly code: ComputerErrorCode;
     readonly details?: Record<string, unknown>;
@@ -161,6 +165,8 @@ export interface BotComputerContext {
         readonly width: number;
         readonly height: number;
     };
+    readonly activeOwnerBotId?: string;
+    readonly activeOwnerBotName?: string;
 }
 export interface MouseActionParams {
     readonly action: "click" | "double_click" | "right_click" | "move" | "drag" | "scroll";

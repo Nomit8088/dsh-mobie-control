@@ -96,6 +96,8 @@ export interface CachedBotSummary {
   readonly capabilityPacks: readonly BotCapabilityPack[];
   readonly allowedModels: readonly string[];
   readonly updatedAt: number;
+  readonly lastMessagePreview?: string;
+  readonly lastMessageAt?: number;
 }
 
 interface StoredBotEntry extends CachedBotSummary {
@@ -179,6 +181,87 @@ function clip(value: string, maxChars: number): string {
   if (value.length <= maxChars) return value;
   const last = value.charCodeAt(maxChars - 1);
   return value.slice(0, last >= 0xd800 && last <= 0xdbff ? maxChars - 1 : maxChars);
+}
+
+const DEFAULT_PREVIEW_MAX_CHARS = 72;
+
+function cleanMarkdownLine(raw: string): string {
+  let line = raw.trim();
+  if (!line) return "";
+  // Drop horizontal rules like --- or ***
+  if (/^[-*_]{3,}$/.test(line)) return "";
+  // Strip leading blockquotes, headings, list bullets, and task checkboxes
+  line = line.replace(/^(?:>\s*)+/, "");
+  line = line.replace(/^#{1,6}\s+/, "");
+  line = line.replace(/^(?:[-*+•]\s+|\d+[.)]\s+)/, "");
+  line = line.replace(/^\[(?: |x|X)\]\s+/, "");
+  // Convert markdown images ![alt](url) and links [label](url)
+  line = line.replace(/!\[([^\]]*)\]\([^)]*\)/g, (_m, alt: string) => alt.trim() || "[图片]");
+  line = line.replace(/\[([^\]]+)\]\([^)]*\)/g, "$1");
+  // Unwrap inline code, bold/italic, strikethrough
+  line = line.replace(/`([^`]+)`/g, "$1");
+  line = line.replace(/~~([^~]+)~~/g, "$1");
+  line = line.replace(/\*\*([^*]+)\*\*/g, "$1");
+  line = line.replace(/__([^_]+)__/g, "$1");
+  line = line.replace(/(^|[\s(（【"'`])\*([^*]+)\*(?=$|[\s)）】"'`，。！？.,;:!?])/g, "$1$2");
+  line = line.replace(/(^|[\s(（【"'`])_([^_]+)_(?=$|[\s)）】"'`，。！？.,;:!?])/g, "$1$2");
+  line = line.replace(/\s+/g, " ").trim();
+  return line;
+}
+
+/**
+ * Extracts a clean, single-line plain-text preview from the first non-empty
+ * paragraph/line of a chat message (stripping Markdown syntax and truncating cleanly).
+ */
+export function extractBotPreviewText(text: string, maxChars = DEFAULT_PREVIEW_MAX_CHARS): string {
+  if (typeof text !== "string" || !text.trim()) return "";
+  const lines = text.replace(/\r\n?/g, "\n").split("\n");
+  let insideFence = false;
+  let firstCodeLine = "";
+  let firstTextLine = "";
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (/^(?:`{3,}|~{3,})/.test(trimmed)) {
+      insideFence = !insideFence;
+      continue;
+    }
+    if (insideFence) {
+      if (!firstCodeLine && trimmed) {
+        firstCodeLine = trimmed.replace(/\s+/g, " ");
+      }
+      continue;
+    }
+    const cleaned = cleanMarkdownLine(rawLine);
+    if (cleaned) {
+      firstTextLine = cleaned;
+      break;
+    }
+  }
+
+  const chosen = firstTextLine || firstCodeLine;
+  if (!chosen) return "";
+  const limit = Math.max(8, Math.trunc(maxChars));
+  if (chosen.length <= limit) return chosen;
+  return `${clip(chosen, limit - 1).trimEnd()}…`;
+}
+
+function projectLatestMessagePreview(
+  messages: readonly CachedBotMessage[] | undefined,
+): { readonly lastMessagePreview?: string; readonly lastMessageAt?: number } {
+  if (!messages || messages.length === 0) return {};
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const msg = messages[i]!;
+    if (msg.role !== "user" && msg.role !== "assistant") continue;
+    const preview = extractBotPreviewText(msg.text);
+    if (preview) {
+      return {
+        lastMessagePreview: preview,
+        lastMessageAt: msg.createdAt,
+      };
+    }
+  }
+  return {};
 }
 
 function jsonBytes(value: unknown): number {
@@ -667,7 +750,10 @@ export class BotCache {
   private publish(entries: readonly StoredBotEntry[]): void {
     this.entries = entries;
     this.snapshot = {
-      bots: entries.map(({ scopeKey: _k, registrationId: _r, registrationEpoch: _e, history: _h, pendingTurn: _p, ...summary }) => summary),
+      bots: entries.map(({ scopeKey: _k, registrationId: _r, registrationEpoch: _e, history, pendingTurn: _p, ...summary }) => ({
+        ...summary,
+        ...projectLatestMessagePreview(history?.messages),
+      })),
     };
     for (const listener of this.listeners) {
       try { listener(); } catch { /* UI observer */ }

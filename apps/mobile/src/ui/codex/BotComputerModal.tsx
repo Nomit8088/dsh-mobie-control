@@ -58,6 +58,7 @@ import { useModalOrientation } from "../hooks/useScreenOrientation.ts";
 import { BotConfirmationCard } from "./BotConfirmationCard.tsx";
 import {
   describeBotComputerModalStatus,
+  describeOtherBotComputerOwner,
   humanizeBotComputerError,
   humanizeBotTool,
 } from "./bot-ui-helpers.ts";
@@ -74,6 +75,7 @@ import { ActionButton, Badge, text } from "./Primitives.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
 
 export interface BotComputerModalProps {
+  currentBotId?: string;
   computer: BotComputerContext;
   stateMode: BotComputerStateMode | null;
   stateReason: string | null;
@@ -97,6 +99,7 @@ interface ActiveLocalStream {
 const BACKGROUND_GRACE_MS = 15_000;
 
 export function BotComputerModal({
+  currentBotId,
   computer,
   stateMode,
   stateReason,
@@ -146,7 +149,8 @@ export function BotComputerModal({
 
   const effectiveMode: BotComputerStateMode = stateMode ?? computer.controlMode;
   const isTakeover = effectiveMode === "human_takeover";
-  const statusView = describeBotComputerModalStatus(computer, stateMode);
+  const otherOwnerNotice = describeOtherBotComputerOwner(computer, currentBotId);
+  const statusView = describeBotComputerModalStatus(computer, stateMode, currentBotId);
   const latestTool = streaming?.tools.length ? streaming.tools[streaming.tools.length - 1] : null;
   const latestToolView = latestTool ? humanizeBotTool(latestTool) : null;
   const firstConfirmation = pendingConfirmations[0] ?? null;
@@ -685,8 +689,8 @@ export function BotComputerModal({
         </View>
       </View>
 
-      {/* Secondary live notices (host busy yielding / error banner) */}
-      {banner || effectiveMode === "yielding" ? (
+      {/* Secondary live notices (host busy yielding / other Bot owner / error banner) */}
+      {banner || effectiveMode === "yielding" || otherOwnerNotice ? (
         <View
           style={[
             styles.noticeStrip,
@@ -699,9 +703,11 @@ export function BotComputerModal({
             style={text(fonts.tiny, { color: colors.warn, flex: 1 })}
           >
             {banner ??
-              (stateReason?.trim()
-                ? `本机使用中，Bot 已礼让（${stateReason.trim()}）`
-                : "检测到你正在 Mac 本机操作键鼠，Bot 已自动礼让")}
+              (effectiveMode === "yielding"
+                ? (stateReason?.trim()
+                    ? `本机使用中，Bot 已礼让（${stateReason.trim()}）`
+                    : "检测到你正在 Mac 本机操作键鼠，Bot 已自动礼让")
+                : `${otherOwnerNotice!.message}，当前 Bot 将自动排队等待`)}
           </Text>
           {banner ? (
             <Pressable

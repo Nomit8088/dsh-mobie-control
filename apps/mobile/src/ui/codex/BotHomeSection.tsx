@@ -4,10 +4,11 @@ import { BOT_PERSONAL_DEFAULT_AVATAR, type AppBotDirectoryItem, type BotCapabili
 import { botAppearancePreference, botPrefKey, DEFAULT_BOT_HOME_PREFS, type BotHomePrefsState, type BotHomePrefsStore } from "../../store/bot-home-prefs.ts";
 import { folderNameErrorLabel, projectBotFolders } from "../../store/bot-folders.ts";
 import { resolveBotAppearance, type BotAppearance } from "../../theme/bot-appearance.ts";
-import { canCreatePersonalBot, type BotStore, type BotStoreSnapshot } from "../../store/bot-store.ts";
+import { canCreatePersonalBot, type BotMessagePreview, type BotStore, type BotStoreSnapshot } from "../../store/bot-store.ts";
 import type { CachedBotSummary } from "../../store/bot-cache.ts";
 import { PersonalBotSettings, type PersonalBotSettingsPage } from "../../screens/PersonalBotSettings.tsx";
 import { botFolderMoveAction } from "./bot-folder-actions.ts";
+import { botRowPreviewSubtitle } from "./bot-ui-helpers.ts";
 import { BotAvatar } from "./BotAvatar.tsx";
 import { BotContextMenu, type BotContextMenuTarget } from "./BotContextMenu.tsx";
 import { BotFolderMenu, type BotFolderMenuTarget } from "./BotFolderMenu.tsx";
@@ -30,11 +31,36 @@ export interface DisplayBotRow extends BotAppearance {
   readonly status: "online" | "offline" | "unknown" | "cached";
   readonly hasCache: boolean;
   readonly updatedAt?: number;
+  readonly lastMessagePreview?: string;
+  readonly lastMessageAt?: number;
+}
+
+function resolveRowPreview(
+  recent: BotMessagePreview | undefined,
+  cached: CachedBotSummary | undefined,
+): { readonly lastMessagePreview?: string; readonly lastMessageAt?: number } {
+  if (recent && cached?.lastMessagePreview && cached.lastMessageAt !== undefined) {
+    if (cached.lastMessageAt > recent.at) {
+      return { lastMessagePreview: cached.lastMessagePreview, lastMessageAt: cached.lastMessageAt };
+    }
+    return { lastMessagePreview: recent.text, lastMessageAt: recent.at };
+  }
+  if (recent) {
+    return { lastMessagePreview: recent.text, lastMessageAt: recent.at };
+  }
+  if (cached?.lastMessagePreview) {
+    return {
+      lastMessagePreview: cached.lastMessagePreview,
+      ...(cached.lastMessageAt !== undefined ? { lastMessageAt: cached.lastMessageAt } : {}),
+    };
+  }
+  return {};
 }
 
 function mergeRuntimeBots(
   live: readonly AppBotDirectoryItem[],
   cached: readonly CachedBotSummary[],
+  recentPreviews: Readonly<Record<string, BotMessagePreview>> | undefined,
   prefs: BotHomePrefsState,
 ): DisplayBotRow[] {
   const cacheMap = new Map(cached.map(item => [botPrefKey(item.nodeId, item.botId), item]));
@@ -42,6 +68,7 @@ function mergeRuntimeBots(
     return live.map(item => {
       const key = botPrefKey(item.nodeId, item.bot.botId);
       const cachedRow = cacheMap.get(key);
+      const preview = resolveRowPreview(recentPreviews?.[key], cachedRow);
       return {
         key,
         nodeId: item.nodeId,
@@ -54,29 +81,37 @@ function mergeRuntimeBots(
         status: item.presence,
         hasCache: cachedRow !== undefined,
         ...(cachedRow ? { updatedAt: cachedRow.updatedAt } : {}),
+        ...preview,
       };
     });
   }
-  return cached.map(bot => ({
-    key: botPrefKey(bot.nodeId, bot.botId),
-    nodeId: bot.nodeId,
-    botId: bot.botId,
-    displayName: bot.displayName,
-    ...resolveBotAppearance(bot.avatar, botAppearancePreference(prefs, botPrefKey(bot.nodeId, bot.botId))),
-    nodeDisplayName: bot.nodeDisplayName,
-    description: bot.description,
-    packs: bot.capabilityPacks,
-    status: "cached",
-    hasCache: true,
-    updatedAt: bot.updatedAt,
-  }));
+  return cached.map(bot => {
+    const key = botPrefKey(bot.nodeId, bot.botId);
+    const preview = resolveRowPreview(recentPreviews?.[key], bot);
+    return {
+      key,
+      nodeId: bot.nodeId,
+      botId: bot.botId,
+      displayName: bot.displayName,
+      ...resolveBotAppearance(bot.avatar, botAppearancePreference(prefs, key)),
+      nodeDisplayName: bot.nodeDisplayName,
+      description: bot.description,
+      packs: bot.capabilityPacks,
+      status: "cached",
+      hasCache: true,
+      updatedAt: bot.updatedAt,
+      ...preview,
+    };
+  });
 }
 
 /** Merge user-created Bots with live presence and encrypted offline cache into one ordered list. */
 export function resolveDisplayBots(snapshot: BotStoreSnapshot | null, prefs = DEFAULT_BOT_HOME_PREFS): DisplayBotRow[] {
   if (!snapshot) return [];
   const unsupported = snapshot.directoryStatus === "unsupported";
-  const runtimeRows = unsupported ? [] : mergeRuntimeBots(snapshot.bots ?? [], snapshot.cachedBots ?? [], prefs);
+  const runtimeRows = unsupported
+    ? []
+    : mergeRuntimeBots(snapshot.bots ?? [], snapshot.cachedBots ?? [], snapshot.recentPreviews, prefs);
   const personalBots = snapshot.personal?.directory?.bots ?? [];
   const runtimeByKey = new Map(runtimeRows.map(row => [row.key, row]));
 
@@ -85,6 +120,7 @@ export function resolveDisplayBots(snapshot: BotStoreSnapshot | null, prefs = DE
     const match = runtimeByKey.get(key);
     runtimeByKey.delete(key);
     if (item.state === "deleted") return [];
+    const fallbackPreview = !match ? resolveRowPreview(snapshot.recentPreviews?.[key], undefined) : {};
     return [
       {
         key,
@@ -101,6 +137,16 @@ export function resolveDisplayBots(snapshot: BotStoreSnapshot | null, prefs = DE
         status: match?.status ?? "unknown",
         hasCache: match?.hasCache ?? false,
         ...(match?.updatedAt !== undefined ? { updatedAt: match.updatedAt } : {}),
+        ...(match?.lastMessagePreview !== undefined
+          ? { lastMessagePreview: match.lastMessagePreview }
+          : fallbackPreview.lastMessagePreview !== undefined
+            ? { lastMessagePreview: fallbackPreview.lastMessagePreview }
+            : {}),
+        ...(match?.lastMessageAt !== undefined
+          ? { lastMessageAt: match.lastMessageAt }
+          : fallbackPreview.lastMessageAt !== undefined
+            ? { lastMessageAt: fallbackPreview.lastMessageAt }
+            : {}),
       },
     ];
   });
@@ -115,16 +161,7 @@ export function botPresenceKind(row: DisplayBotRow): "online" | "warn" | "prepar
   return "muted";
 }
 
-function previewSubtitle(row: DisplayBotRow): string {
-  if (row.personalState === "preparing") return "正在准备 Bot 服务，就绪后自动可聊…";
-  if (row.personalState === "deleting") return "正在清理 Bot 数据…";
-  if (row.personalState === "failed") return "上次准备未能完成，可点击刷新或长按删除";
-  if (row.personalState === "disabled") return "此 Bot 已停用";
-  if (row.status === "offline") return row.hasCache ? "节点暂不可达 · 点击查看离线缓存" : "节点暂不可达";
-  if (row.status === "cached") return "离线只读 · 本机加密缓存";
-  if (row.description.trim()) return row.description.trim();
-  return "点击开始对话 · 长按可管理设置";
-}
+export { botRowPreviewSubtitle };
 
 function formatCompactTime(epochMs?: number): string | null {
   if (epochMs === undefined || !Number.isFinite(epochMs)) return null;
@@ -323,7 +360,8 @@ export function BotHomeSection({
 
   const renderRow = (row: DisplayBotRow) => {
     const presence = botPresenceKind(row);
-    const timeText = formatCompactTime(row.updatedAt);
+    const timeText = formatCompactTime(row.lastMessageAt);
+    const subtitle = botRowPreviewSubtitle(row);
     const isMuted = row.status === "offline" || row.personalState === "deleting";
     const statusBadge =
       row.personalState && row.personalState !== "ready"
@@ -341,7 +379,7 @@ export function BotHomeSection({
       <Pressable
         key={row.key}
         accessibilityRole="button"
-        accessibilityLabel={`${row.displayName}，${previewSubtitle(row)}`}
+        accessibilityLabel={`${row.displayName}，${subtitle}`}
         accessibilityHint="点按打开对话，长按打开 Bot 操作菜单"
         accessibilityActions={[{ name: "longpress", label: "打开 Bot 操作菜单" }]}
         onAccessibilityAction={event => {
@@ -369,8 +407,8 @@ export function BotHomeSection({
             {statusBadge ? <Badge label={statusBadge.label} tone={statusBadge.tone} /> : null}
             {timeText ? <Text style={text(fonts.tiny, { color: colors.textTertiary })}>{timeText}</Text> : null}
           </View>
-          <Text numberOfLines={1} style={text(fonts.small, { color: colors.textSecondary })}>
-            {previewSubtitle(row)}
+          <Text numberOfLines={1} ellipsizeMode="tail" style={text(fonts.small, { color: colors.textSecondary })}>
+            {subtitle}
           </Text>
         </View>
       </Pressable>
