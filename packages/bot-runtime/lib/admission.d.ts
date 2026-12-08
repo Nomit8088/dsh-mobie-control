@@ -87,6 +87,11 @@ export interface BotAdmissionControllerOptions {
         search: boolean;
         read: boolean;
     };
+    readonly getSkillContext?: (scope: BotActorScope) => {
+        readonly maxPrivateSkills: number;
+        readonly publicCount: number;
+        readonly privateCount: number;
+    };
     readonly allowedAttachmentMimeTypes?: readonly string[];
 }
 /**
@@ -219,6 +224,12 @@ export declare class BotAdmissionController {
     buildActorScope(lease: BotLease, localBot: EffectiveBotDefinition, _botPolicy: BotDefinitionPolicyEntry, accountPolicy: BotAccountPolicyEntry): BotActorScope;
     describeChatFeatures(bot: EffectiveBotDefinition, scope: BotActorScope): BotChatFeatures;
     getActiveTurnSnapshot(botId: string, accountId: string): BotActiveTurnSnapshot | null;
+    getMemoryMaxPerScope(): number;
+    getSkillContextCounts(scope: BotActorScope): {
+        readonly maxPrivateSkills: number;
+        readonly publicCount: number;
+        readonly privateCount: number;
+    } | null;
     createHandshakeSession(googleConnectionEnabled?: boolean, cliConnectors?: import("@dsh-mobile/protocol").BotCliConnectorsContext, mcpConnections?: import("@dsh-mobile/protocol").BotMcpConnectionsContext, mailConnection?: import("@dsh-mobile/protocol").BotMailConnectionContext, getComputerContext?: () => BotComputerContext | null): BotNodeHandshakeSession;
 }
 export declare class BotNodeHandshakeSession {

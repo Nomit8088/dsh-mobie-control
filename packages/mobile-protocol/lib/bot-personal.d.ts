@@ -1,5 +1,5 @@
 /** Personal Bot lifecycle, settings, and signed node commands. */
-import { type BotDescriptor, type BotPersonalAvatar, type BotResult, type BotVerify } from "./bot-contracts.ts";
+import { type BotDescriptor, type BotPersonaPreset, type BotPersonalAvatar, type BotResult, type BotVerify } from "./bot-contracts.ts";
 import { type PlatformTime } from "./platform-sign.ts";
 import { type TrustKeyset } from "./trust-keys.ts";
 export declare const PLATFORM_APP_PERSONAL_BOTS_PATH: "/api/v1/app/bots/personal";
@@ -46,11 +46,24 @@ export type BotPersonalMutation = {
 export interface BotPersonalSettings {
     readonly revision: number;
     readonly instructions: string;
+    readonly personaPreset?: BotPersonaPreset;
+    readonly memoryEnabled?: boolean;
+    readonly inheritAccountMemory?: boolean;
+    readonly disabledSkillIds?: readonly string[];
+}
+export interface BotPersonalSettingsSetArgs {
+    readonly expectedRevision: number;
+    readonly instructions?: string;
+    readonly personaPreset?: BotPersonaPreset;
+    readonly memoryEnabled?: boolean;
+    readonly inheritAccountMemory?: boolean;
+    readonly disabledSkillIds?: readonly string[];
 }
 export declare const parseBotPersonalItem: (value: unknown) => BotPersonalItem | null;
 export declare const parseBotPersonalAppDirectory: (value: unknown) => BotPersonalAppDirectory | null;
 export declare const parseBotPersonalMutation: (value: unknown) => BotPersonalMutation | null;
 export declare const parseBotPersonalSettings: (value: unknown) => BotPersonalSettings | null;
+export declare const parseBotPersonalSettingsSetArgs: (value: unknown) => BotPersonalSettingsSetArgs | null;
 export interface BotPersonalCommand {
     readonly schemaVersion: 1;
     readonly platformId: string;

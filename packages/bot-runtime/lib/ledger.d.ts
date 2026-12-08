@@ -1,8 +1,11 @@
-import { type BotAccountUsageItem, type BotComputerExecPolicy, type BotComputerSettings, type BotHistoryItem, type BotGrantStatus, type BotLoginRevocation, type BotPendingConfirmation, type BotPersonalCommand, type BotPersonalNodeAck, type BotPersonalSettings, type BotReasoningEffort, type BotSigned, type BotTurnTerminalStatus, type BotTurnUsage, type TrustKeyset, type TrustState } from "@dsh-mobile/protocol";
+import { type BotAccountUsageItem, type BotComputerExecPolicy, type BotComputerSettings, type BotHistoryItem, type BotGrantStatus, type BotLoginRevocation, type BotPendingConfirmation, type BotPersonaPreset, type BotPersonalCommand, type BotPersonalNodeAck, type BotPersonalSettings, type BotPersonalSettingsSetArgs, type BotReasoningEffort, type BotSigned, type BotTurnTerminalStatus, type BotTurnUsage, type TrustKeyset, type TrustState } from "@dsh-mobile/protocol";
 import { BotGoogleStore } from "./google-store.ts";
 import { BotCliStore } from "./cli-store.ts";
 import { BotMcpStore } from "./mcp-store.ts";
 import { BotMailStore } from "./mail-store.ts";
+import { BotMemoryStore } from "./memory-store.ts";
+import { BotSkillStore } from "./skill-store.ts";
+import { BotThreadStore } from "./thread-store.ts";
 export declare const TURN_NOT_DISPATCHED_ERROR_CODE = "turn/not-dispatched";
 export type BotTurnIntentStatus = "intent" | "dispatched" | BotTurnTerminalStatus;
 export type BotScheduleLedgerStatus = "pending" | "active" | "paused" | "revoked" | "deleted" | "completed";
@@ -89,6 +92,14 @@ export interface PersonalBotDefinition {
     readonly deleted: boolean;
     readonly ready: boolean;
 }
+export interface PersonalBotSettingsProfile {
+    readonly revision: number;
+    readonly instructions: string;
+    readonly personaPreset: BotPersonaPreset;
+    readonly memoryEnabled: boolean;
+    readonly inheritAccountMemory: boolean;
+    readonly disabledSkillIds: readonly string[];
+}
 export interface PersonalDailyUsage {
     readonly turnsCount: number;
     readonly tokensUsed: number;
@@ -142,6 +153,9 @@ export declare class BotLedger {
     readonly cli: BotCliStore;
     readonly mcp: BotMcpStore;
     readonly mail: BotMailStore;
+    readonly memories: BotMemoryStore;
+    readonly threads: BotThreadStore;
+    readonly skills: BotSkillStore;
     setOnUsageChanged(handler: (() => void) | undefined): void;
     private notifyUsageChanged;
     constructor(dbPath: string);
@@ -154,7 +168,9 @@ export declare class BotLedger {
     listPersonalAcknowledgements(platformId: string, nodeId: string, limit: number): BotPersonalNodeAck[];
     acknowledgePersonalOperations(acks: readonly BotPersonalNodeAck[]): void;
     getPersonalSettings(botId: string, accountId: string): BotPersonalSettings;
+    getPersonalSettingsProfile(botId: string, accountId: string): PersonalBotSettingsProfile;
     setPersonalSettings(botId: string, accountId: string, expectedRevision: number, instructions: string): BotPersonalSettings;
+    setPersonalSettingsProfile(botId: string, accountId: string, args: BotPersonalSettingsSetArgs): PersonalBotSettingsProfile;
     getTrustedClockHighWater(): number;
     advanceTrustedClock(serverTimeMs: number, updatedAt?: number): number;
     /**
@@ -213,8 +229,8 @@ export declare class BotLedger {
         unknownTurnIds: string[];
         incompleteTurnIds: string[];
     };
-    recordTurnEvidence(turnId: string, messageId: string, evidence: Pick<BotHistoryItem, "sources" | "connectorHints">): void;
-    readTurnEvidence(botId: string, accountId: string, threadId: string, messageIds: readonly string[]): Map<string, Pick<BotHistoryItem, "sources" | "connectorHints">>;
+    recordTurnEvidence(turnId: string, messageId: string, evidence: Pick<BotHistoryItem, "sources" | "connectorHints" | "memoryEvents">): void;
+    readTurnEvidence(botId: string, accountId: string, threadId: string, messageIds: readonly string[]): Map<string, Pick<BotHistoryItem, "sources" | "connectorHints" | "memoryEvents">>;
     getTurnById(turnId: string): BotTurnIntentRecord | null;
     getTurnByRequestId(botId: string, accountId: string, requestId: string): BotTurnIntentRecord | null;
     getActiveTurn(botId: string, accountId: string): BotTurnIntentRecord | null;
@@ -371,7 +387,13 @@ export declare class BotLedger {
         reason: string;
     }): void;
     listBrowserEgressAudit(limit?: number): BotBrowserEgressAuditEntry[];
+    countActiveSchedulesForThread(botId: string, accountId: string, threadId: string): number;
     purgeUserRecords(botId: string, accountId: string, now?: number): void;
+    /**
+     * Physically purges ALL account-scoped Personal Agent data (L1/L2 memories, threads/summaries/history,
+     * private skills) for `accountId` when an account is deprovisioned or wiped.
+     */
+    purgeAccountRecords(accountId: string, now?: number): void;
     close(): void;
 }
 export interface SchedulePrepareHookContext {

@@ -1,5 +1,5 @@
 /** Personal Bot lifecycle, settings, and signed node commands. */
-import { BOT_PERSONAL_COMMAND_LIFETIME_MS, BOT_PERSONAL_MAX_PER_ACCOUNT, BOT_PERSONAL_SYNC_BATCH, botCanonicalJson, checkArray, checkBotDescriptor, checkBotPersonalInstructions, isAccountId, isBotId, isBotNodeId, isBotPersonalAvatar, isOperationId, isPlainRecord, isSha256Hex, literal, nullable, oneOf, positiveInt, safeDisplayName, shortText, } from "./bot-contracts.js";
+import { BOT_PERSONAL_COMMAND_LIFETIME_MS, BOT_PERSONAL_MAX_DISABLED_SKILLS, BOT_PERSONAL_MAX_PER_ACCOUNT, BOT_PERSONAL_SYNC_BATCH, botCanonicalJson, checkArray, checkBotDescriptor, checkBotPersonalInstructions, isAccountId, isBotId, isBotNodeId, isBotPersonaPreset, isBotPersonalAvatar, isOperationId, isPlainRecord, isSha256Hex, literal, nullable, oneOf, positiveInt, safeDisplayName, shortText, } from "./bot-contracts.js";
 import { platformParseData } from "./platform-data.js";
 import { checkPlatformWindow } from "./platform-sign.js";
 import { isPlatformBase64url, platformExact, platformInteger } from "./platform.js";
@@ -9,6 +9,9 @@ export const PLATFORM_APP_PERSONAL_BOTS_PATH = "/api/v1/app/bots/personal";
 export const PLATFORM_APP_PERSONAL_BOT_OPERATIONS_PATH = "/api/v1/app/bots/personal/operations";
 export const PLATFORM_BOT_NODE_PERSONAL_SYNC_PATH = "/api/v1/bot-nodes/personal/sync";
 export const BOT_PERSONAL_STATES = ["preparing", "ready", "failed", "disabled", "deleting", "deleted"];
+const DISABLED_SKILL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+const checkDisabledSkillIds = checkArray(v => typeof v === "string" && DISABLED_SKILL_ID_RE.test(v), s => s, BOT_PERSONAL_MAX_DISABLED_SKILLS);
+const isBool = v => typeof v === "boolean";
 const personalAppearanceFields = { displayName: safeDisplayName, avatar: isBotPersonalAvatar };
 const personalTargetFields = { nodeId: isBotNodeId, botId: isBotId, expectedRevision: positiveInt };
 const checkBotPersonalItem = value => platformExact(value, {
@@ -36,9 +39,37 @@ export const parseBotPersonalMutation = (value) => platformParseData(value, item
         default: return false;
     }
 });
-export const parseBotPersonalSettings = (value) => platformParseData(value, item => platformExact(item, {
-    revision: positiveInt, instructions: checkBotPersonalInstructions,
-}));
+export const parseBotPersonalSettings = (value) => platformParseData(value, item => {
+    if (!isPlainRecord(item))
+        return false;
+    return platformExact(item, {
+        revision: positiveInt,
+        instructions: checkBotPersonalInstructions,
+        ...(Object.hasOwn(item, "personaPreset") ? { personaPreset: isBotPersonaPreset } : {}),
+        ...(Object.hasOwn(item, "memoryEnabled") ? { memoryEnabled: isBool } : {}),
+        ...(Object.hasOwn(item, "inheritAccountMemory") ? { inheritAccountMemory: isBool } : {}),
+        ...(Object.hasOwn(item, "disabledSkillIds") ? { disabledSkillIds: checkDisabledSkillIds } : {}),
+    });
+});
+export const parseBotPersonalSettingsSetArgs = (value) => platformParseData(value, item => {
+    if (!isPlainRecord(item))
+        return false;
+    const hasEditableField = Object.hasOwn(item, "instructions") ||
+        Object.hasOwn(item, "personaPreset") ||
+        Object.hasOwn(item, "memoryEnabled") ||
+        Object.hasOwn(item, "inheritAccountMemory") ||
+        Object.hasOwn(item, "disabledSkillIds");
+    if (!hasEditableField)
+        return false;
+    return platformExact(item, {
+        expectedRevision: positiveInt,
+        ...(Object.hasOwn(item, "instructions") ? { instructions: checkBotPersonalInstructions } : {}),
+        ...(Object.hasOwn(item, "personaPreset") ? { personaPreset: isBotPersonaPreset } : {}),
+        ...(Object.hasOwn(item, "memoryEnabled") ? { memoryEnabled: isBool } : {}),
+        ...(Object.hasOwn(item, "inheritAccountMemory") ? { inheritAccountMemory: isBool } : {}),
+        ...(Object.hasOwn(item, "disabledSkillIds") ? { disabledSkillIds: checkDisabledSkillIds } : {}),
+    });
+});
 export function botPersonalCommandSigningBytes(payload) {
     return utf8(`dshmobile-bot-personal-command/v1\n${botCanonicalJson(payload)}`);
 }

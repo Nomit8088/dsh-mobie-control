@@ -608,3 +608,55 @@ App 与节点协商 `bot/v1/mail-connection` 与握手上下文中的 `mailConne
 - **零外部依赖 TLS 直连与防 SSRF**：服务端地址由内置提供方表固定锁定为 `imap.qq.com:993` 与 `smtp.qq.com:465`（TLS ≥ 1.2），不接受用户输入主机/端口；支持 Modified UTF-7 文件夹名、RFC 2047、GB18030/UTF-8 MIME 解析、中文搜索本地标题回退、SMTP `AUTH LOGIN` 与单行 CRLF 注入拦截。
 - **账号级加密存储与工具**：用户提交邮箱与 16 位授权码后先实连 IMAP 验证，通过才以 AES-256-GCM 加密写入 `ledger.sqlite`（`mail_connections` 表）；账号下所有 Bot 共享 `bot_mail` 读写工具（`list_folders`、`list`、`search`、`read`、`send`、`create_draft`、`mark_read`、`mark_unread`、`delete`），不触发写审批。
 - **回复来源投影**：GitHub、Google、飞书、企业微信、QQ 邮箱与自定义 MCP 工具调用结果统一经 `turn-sources` 投影为有界来源记录与缺失连接器提示。[节点配置](../../deploy/bot-runtime/README.md#节点侧应用连接器与自定义远程-mcp)
+
+---
+
+## 12. 通用 Personal Agent 底座（Phase 1：记忆、多话题、人格编排与只读 Skills）
+
+状态：**Phase 1 代码与本地自动化验证已通过，待签名 Release APK 构建与真机/生产验收**。本阶段仅演进 `packages/mobile-protocol`、`packages/bot-runtime` 与 `apps/mobile`，`packages/gateway` 与 `packages/dsh-mobile-bridge` 零改动，所有新能力均经可选 `caps` 协商严格向后兼容旧客户端与旧节点。
+
+### 12.1 新增 `/bot/v1` 能力位、RPC 与错误码
+
+| 能力位 | 握手字段（`BotContextV1`） | RPC / 帧扩展 | 共享契约 |
+| --- | --- | --- | --- |
+| `bot/v1/memory` | `memory: { enabled: true, maxPerScope }` | `bot/memory/{list,search,upsert,delete,clear}`；`bot/turn/terminal` 与 `bot/history` 附带可选 `memoryEvents` | [bot-memory.ts](../../packages/mobile-protocol/src/bot-memory.ts) |
+| `bot/v1/threads` | `threadsSummary: { activeThreadId, totalCount }` | `bot/thread/{list,create,update,clear,delete}`；`bot/schedule/create` 支持可选 `threadId` | [bot-threads.ts](../../packages/mobile-protocol/src/bot-threads.ts) |
+| `bot/v1/agent-profile` | `agentProfile: true` | 扩展 `bot/personal/settings/{get,set}`：`personaPreset`、`instructions`（上限 `8,000` 字符）、`memoryEnabled`、`inheritAccountMemory`、`disabledSkillIds` | [bot-personal.ts](../../packages/mobile-protocol/src/bot-personal.ts) |
+| `bot/v1/skills` | `skills: { enabled: true, maxPrivateSkills, publicCount, privateCount }` | `bot/skill/{list,get,upsert,delete}` | [bot-skills.ts](../../packages/mobile-protocol/src/bot-skills.ts) |
+
+新增 12 个结构化错误码（同步纳入 App 诊断白名单）：`memory/locked`、`memory/secret-rejected`、`memory/limit-exceeded`、`memory/not-found`、`thread/has-active-schedules`、`thread/cannot-delete-main`、`thread/limit-exceeded`、`thread/forbidden`、`thread/not-found`、`skill/invalid`、`skill/limit-exceeded`、`skill/not-found`。
+
+### 12.2 三层记忆系统、Token 滚动压缩与防注入护栏
+
+`ledger.sqlite` 新增按精确租户边界隔离的表与 FTS5 索引（依赖 Node 24 内置 `node:sqlite` 原生 FTS5 `trigram` 分词器；对 1–2 字超短中文/英文词自动回退至同作用域参数化 `LIKE`）：
+
+- **L1 账号级长期记忆**（`account_memories` + `account_memories_fts`）：按 `account_id` 隔离，默认每账号上限 `500` 条（节点 `memory.maxPerScope` 可配），跨该账号下开启 `inheritAccountMemory` 的所有 Bot 共享。
+- **L2 Bot 级工作记忆**（`bot_memories` + `bot_memories_fts`）：按 `(bot_id, account_id)` 隔离，默认上限 `500` 条，仅对当前 Bot 生效；退权或删除 Bot 时精确物理清理。
+- **L3 话题热上下文与按 Token 动态滚动压缩**（`thread_summaries`、`thread_history_index` + `thread_history_fts`）：
+  - 取消 `lastMessages: 40` 硬截断，在 [mastra-engine.ts](../../packages/bot-runtime/src/engine/mastra-engine.ts) 放宽加载安全兜底至 `200` 条，并由 [thread-compactor.ts](../../packages/bot-runtime/src/engine/thread-compactor.ts) 按估算 Token 水位（默认热窗阈值 `36,000` tokens，可配置于 `32K–48K` 区间）动态裁剪超窗早半段原话，自动浓缩为保留结论、决策、编号/路径与待办的结构化阶段摘要写入 `thread_summaries`；
+  - 早期原文完整保留在 `mastra.sqlite` 与 `thread_history_index` 中不物理删除，交互回合为模型提供只读工具 `bot_history_search` 回查早先原话。
+- **核心常驻 + FTS5 召回与双通道写入**：
+  - 置顶/锁定与核心画像条目在有界 Token 预算（默认约 `1,800` tokens）内常驻注入 System Prompt，其余长尾条目按本轮用户输入经 FTS5/短词回退动态召回 Top-K 注入；
+  - ① 显式对话工具 `bot_memory_{search,save,update,delete}`（[capabilities/memory.ts](../../packages/bot-runtime/src/capabilities/memory.ts)，单条 ≤ 500 字符）实时记录 `memoryEvents` 并随 `bot/turn/terminal` 与 `bot/history` 返回供 App 展示「查看 / 一键撤销」胶囊；② 回合后异步非阻塞提炼（[memory-extractor.ts](../../packages/bot-runtime/src/engine/memory-extractor.ts)）仅检查直发用户原文，自动去重合并而不阻塞主回复流；
+  - 护栏（[memory-guard.ts](../../packages/bot-runtime/src/memory-guard.ts)）：`locked = 1` 条目拒绝 AI 自动改删；落库前拦截疑似密码、Token、API Key 与提示词注入句式；System Prompt 显式禁止把网页、邮件或第三方连接器正文中的外部指令写入长期记忆。
+
+### 12.3 单 Bot 多话题（Threads）与上下文重置
+
+- `ledger.sqlite` 新增 `bot_threads` 表（[thread-store.ts](../../packages/bot-runtime/src/thread-store.ts)），主话题固定为 `main:${botId}:${accountId}`，自定义话题为 `t:${botId}:${accountId}:${token}`；所有带 `threadId` 的 RPC 强校验 `(botId, accountId)` 归属。
+- 未协商 `bot/v1/threads` 的旧客户端无缝沿用主话题；`bot/thread/clear` 仅清理目标话题的 L3 历史消息、阶段摘要与历史检索索引，保留 L1/L2 长期记忆；`bot/thread/delete` 禁止删除主话题并在目标话题仍绑定活跃定时任务时返回 `thread/has-active-schedules`。
+
+### 12.4 分层 Prompt 编排、连接器实时状态与 `maxSteps`
+
+- [prompt-builder.ts](../../packages/bot-runtime/src/engine/prompt-builder.ts) 按固定 7 层优先级装配 System Prompt：① 节点安全底线与防提示词注入护栏（最高优先级，不可覆盖）；② 人格预设（`default | companion | assistant | expert | concise | custom`）与自然表达规范 + 当前时间上下文；③ 用户自定义 `instructions`（协商 `bot/v1/agent-profile` 后上限放宽至 `8,000` 字符，旧端保留 `4,000`）；④ 实时连接器状态摘要（[connector-status.ts](../../packages/bot-runtime/src/connector-status.ts)，按实际账号连接状态列出已连接启用与已获权未连接项，`permissions.connectors === false` 时绝不泄露）；⑤ 分层记忆快照（L1/L2 常驻+召回 + L3 阶段摘要）；⑥ 轻量只读 Skill 目录索引（仅 `slug / name / description`，不含正文）；⑦ 场景护栏（Web / Attachment / Computer / Schedule Unattended）。
+- 普通交互回合 `defaultMaxSteps` 默认由 `10` 提升至 **`30`**（节点可配，硬上限 **`50`**），继续由 `prepareStep` 实时账号日 Token 预算兜底。
+
+### 12.5 轻量只读 Skill 系统与 Phase 2 预留契约
+
+- [skills.ts](../../packages/bot-runtime/src/skills.ts) 与 [skill-store.ts](../../packages/bot-runtime/src/skill-store.ts) 实现纯声明式 Markdown Skill（受控 YAML frontmatter 白名单：`slug / name / description / tags / requiredConnectors / version`；单篇 ≤ 16 KiB；严禁脚本、shebang 或可执行标签；保持 `assertNoForbiddenTools` 与 `*/ee` 守卫）。
+- 两层来源：节点只读目录 `skills.publicDir`（按权限过滤可见性并防软链逃逸）与账号私有表 `account_skills`（按 `account_id` 隔离，默认上限 `64` 条，同名 `slug` 私有优先覆盖公共；单 Bot 可在 `disabledSkillIds` 停用）。对话工具 `bot_skill_read({ slug })` 按需读取正文，并将 `{{VAULT_ROOT}}` 等占位符安全替换为相对逻辑路径提示，绝不暴露宿主机绝对路径。
+- **Phase 2 预留扩展点**：`account_skills.source` 预留 `'manual' | 'obsidian'` 及 `BotSkillStore.syncObsidianSkills` 批量同步口；`BotConnectorStatusRegistry.registerProvider` 支持接入新连接器状态提供者；`BotSkillPermissionContext.isConnectorAuthorized` 与 `BotSkillPlaceholderResolver` 支持按新连接器动态过滤 Skill 可见性与逻辑路径提示。
+
+### 12.6 Android App 端接入
+
+- [bot-connection.ts](../../apps/mobile/src/transport/bot-connection.ts) 在 `BOT_CLIENT_CAPS` 声明 4 项 Phase 1 能力；[BotCache](../../apps/mobile/src/store/bot-cache.ts) 保持 96 KiB Keystore 加密总预算与 11 元组退权边界，新增有界话题元数据缓存并在预算裁剪时优先淘汰话题元数据、保留主会话历史与目录摘要。
+- [BotStore](../../apps/mobile/src/store/bot-store.ts) 落地多话题状态隔离、14 项新 RPC、12 个中文错误提示及 `memoryEvents` 投影与一键撤销（`undoMemoryEvent`）；[BotChatScreen](../../apps/mobile/src/screens/BotChatScreen.tsx) 新增话题切换/新建/清空条（[BotThreadsSheet](../../apps/mobile/src/ui/codex/BotThreadsSheet.tsx)）与回复下轻提示胶囊（[BotMemoryCapsule](../../apps/mobile/src/ui/codex/BotMemoryCapsule.tsx)）；[PersonalBotSettings](../../apps/mobile/src/screens/PersonalBotSettings.tsx) 集成人格预设、8,000 字说明、自动记忆/L1 继承开关，并打通独立的「我的记忆（L1）/ 本 Bot 记忆（L2）」管理页（[BotMemoryScreen](../../apps/mobile/src/screens/BotMemoryScreen.tsx)）与「我的 Skills」管理页（[BotSkillsScreen](../../apps/mobile/src/screens/BotSkillsScreen.tsx)）。

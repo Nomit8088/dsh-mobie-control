@@ -7,22 +7,26 @@ import type {
   BotDeliverableSummary,
   BotGoogleService,
   BotMailProvider,
+  BotMemoryChangeEvent,
   BotHistoryArgs,
   BotHistoryPage,
   BotPendingConfirmation,
   BotSchedule,
   BotScheduleCreateArgs,
   BotScheduleUpdateArgs,
+  BotThreadSummary,
   BotTurnSource,
   BotTurnTerminalStatus,
   BotTurnUsage,
   BotWireError,
 } from "@dsh-mobile/protocol";
 import type { CliExecResult } from "../cli-connections.ts";
+import type { BotConnectorStatusItem } from "../connector-status.ts";
 import type { BotGoogleToolRequest } from "../google-connections.ts";
 import type { BotMailToolRequest, BotMailToolResult } from "../mail-connections.ts";
 import type { LoadedUserMcpTools } from "../mcp-connections.ts";
 import type { ComputerObservePayload } from "../computer-bridge.ts";
+import type { BotSkillPermissionContext } from "../skills.ts";
 import type { BotActorScope } from "../types.ts";
 
 export type BotScheduleInput = BotScheduleCreateArgs;
@@ -80,6 +84,7 @@ export type BotStreamEvent =
       readonly assistantMessageId?: string;
       readonly sources?: readonly BotTurnSource[];
       readonly connectorHints?: readonly BotConnectorHint[];
+      readonly memoryEvents?: readonly BotMemoryChangeEvent[];
       readonly usage?: BotTurnUsage;
       readonly deliverables?: readonly BotDeliverableSummary[];
       readonly error?: BotWireError;
@@ -92,10 +97,16 @@ export interface BotSendTurnInput {
   readonly scope: BotActorScope;
   readonly turnId: string;
   readonly requestId: string;
+  /** Optional owned threadId (defaults to main thread when omitted). */
+  readonly threadId?: string;
   readonly text: string;
   readonly attachments?: readonly BotAttachmentRef[];
   readonly modelOverride?: string;
   readonly signal: AbortSignal;
+  /** Live sanitized connector statuses for Layer 4 System Prompt injection. */
+  readonly connectorStatuses?: readonly BotConnectorStatusItem[];
+  /** Permission & connector visibility context for read-only Skills (Layer 6 + `bot_skill_read`). */
+  readonly skillPermissionContext?: BotSkillPermissionContext;
   /** Optional synchronous runtime fence. Tools may require a specific account permission. */
   readonly assertAccess?: (require?: BotAccessRequirement) => void;
   /** Google Workspace access bound to the originating account's authenticated Bot session. */
@@ -144,7 +155,17 @@ export interface BotEngine {
 
   listHistory(scope: BotActorScope, cursor?: string, limit?: number, order?: BotHistoryArgs["order"]): Promise<BotHistoryPage>;
 
-  listSchedules(scope: BotActorScope): Promise<readonly BotSchedule[]>;
+  listThreads?(scope: BotActorScope, options?: { readonly includeArchived?: boolean; readonly limit?: number }): Promise<readonly BotThreadSummary[]>;
+  createThread?(scope: BotActorScope, title?: string): Promise<BotThreadSummary>;
+  updateThread?(
+    scope: BotActorScope,
+    threadId: string,
+    patch: { readonly title?: string; readonly pinned?: boolean; readonly archived?: boolean },
+  ): Promise<BotThreadSummary>;
+  clearThread?(scope: BotActorScope, threadId: string): Promise<{ readonly thread: BotThreadSummary; readonly clearedMessages: number }>;
+  deleteThread?(scope: BotActorScope, threadId: string): Promise<void>;
+
+  listSchedules(scope: BotActorScope, threadId?: string): Promise<readonly BotSchedule[]>;
   createSchedule(scope: BotActorScope, spec: BotScheduleInput): Promise<BotSchedule>;
   updateSchedule(scope: BotActorScope, scheduleId: string, patch: BotSchedulePatch): Promise<BotSchedule>;
   pauseSchedule(scope: BotActorScope, scheduleId: string): Promise<void>;

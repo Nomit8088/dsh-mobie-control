@@ -9,9 +9,11 @@ import {
   type KeyObject,
 } from "node:crypto";
 import {
+  BOT_CAP_AGENT_PROFILE,
   BOT_CAP_BROWSER,
   BOT_CAP_CHAT_FEATURES,
   BOT_CAP_COMPUTER,
+  BOT_CAP_MEMORY,
   BOT_CAP_PERSONAL_SETTINGS,
   BOT_CAP_GOOGLE_CONNECTION,
   BOT_CAP_CLI_CONNECTORS,
@@ -21,6 +23,8 @@ import {
   BOT_CAP_RECENT_HISTORY,
   BOT_CAP_SCHEDULES,
   BOT_CAP_SEARCH,
+  BOT_CAP_SKILLS,
+  BOT_CAP_THREADS,
   BOT_CAP_TURN_SOURCES,
   BOT_CAP_TURN_STATUS,
   BOT_CHAT_ATTACHMENT_MIME_TYPES,
@@ -76,6 +80,7 @@ import {
 } from "@dsh-mobile/protocol";
 import {
   getEffectiveBotDefinition,
+  resolveBotMemoryConfig,
   resolveEffectiveQuotas,
   type BotRuntimeConfig,
   type EffectiveBotDefinition,
@@ -203,6 +208,11 @@ export interface BotAdmissionControllerOptions {
   readonly getSignedPolicy?: () => BotSigned<"bot-policy"> | null;
   readonly getActiveTurnSnapshot?: (botId: string, accountId: string) => BotActiveTurnSnapshot | null;
   readonly getPublicWebReadiness?: (bot: EffectiveBotDefinition) => { search: boolean; read: boolean };
+  readonly getSkillContext?: (scope: BotActorScope) => {
+    readonly maxPrivateSkills: number;
+    readonly publicCount: number;
+    readonly privateCount: number;
+  };
   readonly allowedAttachmentMimeTypes?: readonly string[];
 }
 
@@ -244,6 +254,7 @@ export class BotAdmissionController {
   readonly #getSignedPolicyOverride?: () => BotSigned<"bot-policy"> | null;
   readonly #getActiveTurnSnapshot?: (botId: string, accountId: string) => BotActiveTurnSnapshot | null;
   readonly #getPublicWebReadiness?: BotAdmissionControllerOptions["getPublicWebReadiness"];
+  readonly #getSkillContext?: BotAdmissionControllerOptions["getSkillContext"];
   readonly #allowedAttachmentMimeTypes?: readonly string[];
 
   // Signature verification memoization for hot-path runtime chunk checks.
@@ -266,6 +277,7 @@ export class BotAdmissionController {
     this.#getSignedPolicyOverride = options.getSignedPolicy;
     this.#getActiveTurnSnapshot = options.getActiveTurnSnapshot;
     this.#getPublicWebReadiness = options.getPublicWebReadiness;
+    this.#getSkillContext = options.getSkillContext;
     this.#allowedAttachmentMimeTypes = options.allowedAttachmentMimeTypes;
   }
 
@@ -959,6 +971,19 @@ export class BotAdmissionController {
     return this.#getActiveTurnSnapshot ? this.#getActiveTurnSnapshot(botId, accountId) : null;
   }
 
+  getMemoryMaxPerScope(): number {
+    const cfg = resolveBotMemoryConfig(this.#config);
+    return Math.min(cfg.maxAccountMemories, cfg.maxBotMemories);
+  }
+
+  getSkillContextCounts(scope: BotActorScope): {
+    readonly maxPrivateSkills: number;
+    readonly publicCount: number;
+    readonly privateCount: number;
+  } | null {
+    return this.#getSkillContext ? this.#getSkillContext(scope) : null;
+  }
+
   createHandshakeSession(
     googleConnectionEnabled = false,
     cliConnectors?: import("@dsh-mobile/protocol").BotCliConnectorsContext,
@@ -1279,6 +1304,10 @@ export class BotNodeHandshakeSession {
         : null;
     const negotiatedCaps = this.#offeredCaps.filter(cap => {
       if (cap === BOT_CAP_PERSONAL_SETTINGS) return true;
+      if (cap === BOT_CAP_MEMORY) return true;
+      if (cap === BOT_CAP_THREADS) return true;
+      if (cap === BOT_CAP_AGENT_PROFILE) return true;
+      if (cap === BOT_CAP_SKILLS) return this.#controller.getSkillContextCounts(scope) !== null;
       if (cap === BOT_CAP_SEARCH) return scope.permissions.search;
       if (cap === BOT_CAP_BROWSER) return scope.permissions.browser;
       if (cap === BOT_CAP_SCHEDULES) return scope.permissions.schedules;
@@ -1289,6 +1318,16 @@ export class BotNodeHandshakeSession {
       if (cap === BOT_CAP_COMPUTER) return scope.permissions.computer === true && computerContext !== null;
       return true;
     });
+
+    const threadsTotalCount = negotiatedCaps.includes(BOT_CAP_THREADS)
+      ? (() => {
+          this.#controller.ledger.threads.ensureMainThread(lease.botId, lease.accountId, time.now);
+          return this.#controller.ledger.threads.countThreads(lease.botId, lease.accountId);
+        })()
+      : null;
+    const skillCounts = negotiatedCaps.includes(BOT_CAP_SKILLS)
+      ? this.#controller.getSkillContextCounts(scope)
+      : null;
 
     const context: BotContextV1 = {
       schemaVersion: 1,
@@ -1310,6 +1349,23 @@ export class BotNodeHandshakeSession {
       ...(negotiatedCaps.includes(BOT_CAP_TURN_STATUS) ? { turnStatus: true as const } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_RECENT_HISTORY) ? { recentHistory: true as const } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_TURN_SOURCES) ? { turnSources: true as const } : {}),
+      ...(negotiatedCaps.includes(BOT_CAP_MEMORY)
+        ? { memory: { enabled: true as const, maxPerScope: this.#controller.getMemoryMaxPerScope() } }
+        : {}),
+      ...(negotiatedCaps.includes(BOT_CAP_THREADS) && threadsTotalCount !== null
+        ? { threadsSummary: { activeThreadId: scope.threadId, totalCount: threadsTotalCount } }
+        : {}),
+      ...(negotiatedCaps.includes(BOT_CAP_AGENT_PROFILE) ? { agentProfile: true as const } : {}),
+      ...(negotiatedCaps.includes(BOT_CAP_SKILLS) && skillCounts
+        ? {
+            skills: {
+              enabled: true as const,
+              maxPrivateSkills: skillCounts.maxPrivateSkills,
+              publicCount: skillCounts.publicCount,
+              privateCount: skillCounts.privateCount,
+            },
+          }
+        : {}),
       ...(negotiatedCaps.includes(BOT_CAP_CHAT_FEATURES)
         ? { chatFeatures: this.#controller.describeChatFeatures(admission.localBot, scope) }
         : {}),

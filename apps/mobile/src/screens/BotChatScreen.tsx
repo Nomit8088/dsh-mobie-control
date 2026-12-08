@@ -27,16 +27,21 @@ import {
 } from "react-native";
 import {
   BOT_ALLOWED_ATTACHMENT_MIME_TYPES,
+  BOT_CAP_AGENT_PROFILE,
   BOT_CAP_ATTACHMENTS,
   BOT_CAP_CHAT_FEATURES,
+  BOT_CAP_MEMORY,
   BOT_CAP_PERSONAL_SETTINGS,
   BOT_CAP_RECENT_HISTORY,
   BOT_CAP_SCHEDULES,
+  BOT_CAP_SKILLS,
+  BOT_CAP_THREADS,
   BOT_DEFAULT_LIMITS,
   isBotChatImageMimeType,
   type BotAttachmentRef,
   type BotComputerExecPolicy,
   type BotConnectorHint,
+  type BotMemoryScope,
   type BotWebFeatureState,
   type BotDeliverableSummary,
   type ControlModelOption,
@@ -65,8 +70,10 @@ import { BotAvatar } from "../ui/codex/BotAvatar.tsx";
 import { BotComputerModal } from "../ui/codex/BotComputerModal.tsx";
 import { BotComputerPreviewCard } from "../ui/codex/BotComputerPreviewCard.tsx";
 import { BotConfirmationCard } from "../ui/codex/BotConfirmationCard.tsx";
+import { BotMemoryCapsule } from "../ui/codex/BotMemoryCapsule.tsx";
 import { BotReplySources } from "../ui/codex/BotReplySources.tsx";
 import { BotSchedulesSheet } from "../ui/codex/BotSchedulesSheet.tsx";
+import { BotThreadsSheet } from "../ui/codex/BotThreadsSheet.tsx";
 import { BotToolCallGroup } from "../ui/codex/BotToolCallGroup.tsx";
 import { botScrubTranscript, buildBotTranscriptRows, type BotTranscriptRow } from "../ui/codex/bot-transcript.ts";
 import {
@@ -113,6 +120,8 @@ import { useBotHomePrefs } from "../ui/hooks/useBotHomePrefs.ts";
 import { MessageColumn } from "../ui/hooks/MessageColumn.tsx";
 import { screenEdges, useScreenInsets } from "../ui/hooks/useScreenInsets.ts";
 import { AppConnectionsModal, BotConnectorSettingsRows, type BotConnectorRoute } from "./AppConnectionsScreen.tsx";
+import { BotMemoryScreen } from "./BotMemoryScreen.tsx";
+import { BotSkillsScreen } from "./BotSkillsScreen.tsx";
 import { PersonalBotSettings } from "./PersonalBotSettings.tsx";
 
 export interface BotChatScreenProps {
@@ -307,6 +316,12 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
   const [attachmentSheetOpen, setAttachmentSheetOpen] = useState(false);
   const [modelPickerOpen, setModelPickerOpen] = useState(false);
   const [schedulesOpen, setSchedulesOpen] = useState(false);
+  const [threadsOpen, setThreadsOpen] = useState(false);
+  const [memoryScreen, setMemoryScreen] = useState<{ visible: boolean; scope: BotMemoryScope }>({
+    visible: false,
+    scope: "account",
+  });
+  const [skillsOpen, setSkillsOpen] = useState(false);
   const [computerModalOpen, setComputerModalOpen] = useState(false);
   const [appForeground, setAppForeground] = useState(() => AppState.currentState === "active");
   const [computerSupport] = useState(() => getNativeBotComputerSupport());
@@ -568,6 +583,9 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
   useEffect(() => {
     if (revoked) {
       setComputerModalOpen(false);
+      setThreadsOpen(false);
+      setMemoryScreen({ visible: false, scope: "account" });
+      setSkillsOpen(false);
       setLiveThumb(null);
       setFallbackDetailsPage("menu");
       setChatConnector(null);
@@ -600,6 +618,17 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
       style={{ alignSelf: "center" }} />
   ) : null;
   const supportsSchedules = caps.includes(BOT_CAP_SCHEDULES) || (active?.schedules.length ?? 0) > 0;
+  const supportsThreads = caps.includes(BOT_CAP_THREADS);
+  const supportsMemory = caps.includes(BOT_CAP_MEMORY);
+  const supportsAgentProfile = caps.includes(BOT_CAP_AGENT_PROFILE);
+  const supportsSkills = caps.includes(BOT_CAP_SKILLS);
+  const activeThread = useMemo(
+    () => (active?.threads ?? []).find(t => t.threadId === active?.activeThreadId) ?? (active?.threads ?? []).find(t => t.isMain) ?? null,
+    [active?.activeThreadId, active?.threads],
+  );
+  const skillsSummarySubtitle = active?.context?.skills
+    ? `私有 ${active.context.skills.privateCount} / ${active.context.skills.maxPrivateSkills} · 公共 ${active.context.skills.publicCount}`
+    : undefined;
   const chatFeatures = caps.includes(BOT_CAP_CHAT_FEATURES) ? active?.context?.chatFeatures : undefined;
   const attachmentMimeTypes = chatFeatures?.attachmentMimeTypes;
   const supportsAttachments = Boolean(attachmentMimeTypes?.length) && caps.includes(BOT_CAP_ATTACHMENTS) && isConnected && !offlineReadOnly;
@@ -1226,6 +1255,25 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
             } : undefined}
             onLinkError={() => showToast("无法打开来源链接", "warn")} />
         ) : null}
+        {msg.role === "assistant" && msg.memoryEvents?.length && supportsMemory ? (
+          <BotMemoryCapsule
+            events={msg.memoryEvents}
+            undoneEventIds={active?.undoneMemoryEventIds ?? []}
+            canMutate={isConnected && !offlineReadOnly && !revoked}
+            onInspect={scope => {
+              Keyboard.dismiss();
+              setMemoryScreen({ visible: true, scope });
+            }}
+            onUndo={async event => {
+              try {
+                await botStore.undoMemoryEvent(event);
+                showToast("已撤销记忆变更", "success");
+              } catch (err) {
+                showToast(err instanceof Error ? err.message : "撤销失败", "error");
+              }
+            }}
+          />
+        ) : null}
         {msg.deliverables && msg.deliverables.length > 0 ? (
           <View style={styles.deliverableList}>
             {msg.deliverables.map(deliv => (
@@ -1473,6 +1521,73 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
 
       {edgeBanner}
 
+      {supportsThreads && !revoked ? (
+        <View style={[styles.threadBar, { backgroundColor: colors.bgHeader, borderBottomColor: colors.border }]}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={`切换话题，当前话题 ${activeThread?.title ?? "默认主话题"}`}
+            onPress={() => {
+              Keyboard.dismiss();
+              setThreadsOpen(true);
+              if (isConnected) void botStore.refreshThreads();
+            }}
+            style={({ pressed }) => [
+              styles.threadSelector,
+              { backgroundColor: pressed ? colors.bgRow : colors.bgElevated, borderColor: colors.border },
+            ]}
+          >
+            <Text numberOfLines={1} style={text(fonts.tiny, { color: colors.text, weight: "600", flexShrink: 1 })}>
+              {`话题：${activeThread?.title ?? "默认主话题"}`}
+            </Text>
+            {(active?.threads.length ?? 0) > 1 ? (
+              <Text style={text(fonts.micro, { color: colors.textTertiary })}>
+                {`(${active!.threads.length})`}
+              </Text>
+            ) : null}
+            <ChevronDownIcon size={10} color={colors.textSecondary} />
+          </Pressable>
+          <View style={styles.threadBarActions}>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="新建话题"
+              disabled={!isConnected || offlineReadOnly || isStreaming}
+              onPress={() => {
+                Keyboard.dismiss();
+                void botStore.createThread().then(
+                  () => showToast("已创建并切换到新话题", "success"),
+                  err => showToast(err instanceof Error ? err.message : "创建话题失败", "error"),
+                );
+              }}
+              style={({ pressed }) => [
+                styles.threadActionBtn,
+                {
+                  borderColor: colors.border,
+                  backgroundColor: pressed ? colors.bgRow : "transparent",
+                  opacity: !isConnected || offlineReadOnly || isStreaming ? 0.45 : 1,
+                },
+              ]}
+            >
+              <Text style={text(fonts.tiny, { color: colors.text, weight: "600" })}>+ 新话题</Text>
+            </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="清空当前上下文或管理话题"
+              onPress={() => {
+                Keyboard.dismiss();
+                setThreadsOpen(true);
+                if (isConnected) void botStore.refreshThreads();
+              }}
+              style={({ pressed }) => [
+                styles.threadActionBtn,
+                { borderColor: colors.border, backgroundColor: pressed ? colors.bgRow : "transparent" },
+              ]}
+            >
+              <Text style={text(fonts.tiny, { color: colors.textSecondary, weight: "600" })}>清空/管理</Text>
+            </Pressable>
+          </View>
+        </View>
+      ) : null}
+
       {computerStatusStrip ? (
         <Pressable
           accessibilityRole="button"
@@ -1535,7 +1650,7 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
           data={transcriptRows}
           keyExtractor={item => item.key}
           renderItem={renderTranscriptItem}
-          extraData={`${active?.streaming?.lastSeq ?? ""}:${active?.streaming?.text.length ?? 0}:${active?.streaming?.reasoning.length ?? 0}:${active?.streaming?.tools.length ?? 0}:${recoveryStatus}:${offlineReadOnly}:${active?.loadingHistory === true}:${active?.computerStateMode ?? ""}:${active?.computerTurnRecords.length ?? 0}:${latestLiveComputerRecord?.messageId ?? ""}:${liveThumb?.dataUri.length ?? 0}:${thumbSyncing}`}
+          extraData={`${active?.activeThreadId ?? ""}:${active?.undoneMemoryEventIds.length ?? 0}:${active?.streaming?.lastSeq ?? ""}:${active?.streaming?.text.length ?? 0}:${active?.streaming?.reasoning.length ?? 0}:${active?.streaming?.tools.length ?? 0}:${recoveryStatus}:${offlineReadOnly}:${active?.loadingHistory === true}:${active?.computerStateMode ?? ""}:${active?.computerTurnRecords.length ?? 0}:${latestLiveComputerRecord?.messageId ?? ""}:${liveThumb?.dataUri.length ?? 0}:${thumbSyncing}`}
           style={styles.transcript}
           contentContainerStyle={styles.transcriptContent}
           keyboardShouldPersistTaps="handled"
@@ -1737,6 +1852,18 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
           prefsStore={prefsStore}
           savedAccessory={accessory}
           instructionsAvailable={isConnected && caps.includes(BOT_CAP_PERSONAL_SETTINGS)}
+          agentProfileAvailable={isConnected && supportsAgentProfile}
+          onOpenMemory={
+            isConnected && supportsMemory
+              ? scope => setMemoryScreen({ visible: true, scope })
+              : undefined
+          }
+          onOpenSkills={
+            isConnected && supportsSkills
+              ? () => setSkillsOpen(true)
+              : undefined
+          }
+          skillsSubtitle={skillsSummarySubtitle}
           computerSettingsOption={
             canManageComputerSettings && isConnected && active?.computer
               ? {
@@ -1938,6 +2065,36 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
             {session && !revoked && (liveEntry || cachedEntry || active?.context) ? (
               <BotConnectorSettingsRows onOpen={setFallbackDetailsPage} />
             ) : null}
+            {isConnected && supportsMemory ? (
+              <>
+                <SheetRow
+                  title="我的记忆（L1）"
+                  note="跨 Bot 共享的称呼、偏好与长期背景"
+                  onPress={() => {
+                    setDetailsOpen(false);
+                    setMemoryScreen({ visible: true, scope: "account" });
+                  }}
+                />
+                <SheetRow
+                  title="本 Bot 记忆（L2）"
+                  note="仅本 Bot 生效的工作记忆与项目背景"
+                  onPress={() => {
+                    setDetailsOpen(false);
+                    setMemoryScreen({ visible: true, scope: "bot" });
+                  }}
+                />
+              </>
+            ) : null}
+            {isConnected && supportsSkills ? (
+              <SheetRow
+                title="我的 Skills"
+                note={skillsSummarySubtitle || "管理只读 Markdown 指南"}
+                onPress={() => {
+                  setDetailsOpen(false);
+                  setSkillsOpen(true);
+                }}
+              />
+            ) : null}
 
             {workbenchToggle ? (
               <Pressable
@@ -2076,6 +2233,65 @@ export function BotChatScreen({ nodeId, botId, personalScope }: BotChatScreenPro
         }}
       />
 
+      {/* Multi-thread Switcher & Context Reset Sheet (`/bot/v1/threads`) */}
+      <BotThreadsSheet
+        visible={threadsOpen}
+        bottomInset={insets.bottom}
+        threads={active?.threads ?? []}
+        activeThreadId={active?.activeThreadId ?? active?.context?.threadId ?? null}
+        loading={active?.threadsLoading === true}
+        error={active?.threadsError ?? null}
+        canMutate={isConnected && !offlineReadOnly && !revoked && !isStreaming}
+        onClose={() => setThreadsOpen(false)}
+        onRefresh={includeArchived => void botStore.refreshThreads({ includeArchived })}
+        onSelect={async threadId => {
+          await botStore.selectThread(threadId);
+        }}
+        onCreate={async title => {
+          await botStore.createThread(title);
+        }}
+        onUpdate={async args => {
+          await botStore.updateThread(args);
+        }}
+        onClear={async threadId => {
+          await botStore.clearThread(threadId);
+        }}
+        onDelete={async threadId => {
+          await botStore.deleteThread(threadId);
+        }}
+        onToast={showToast}
+      />
+
+      {/* Three-Tier Transparent Memory Manager (`/bot/v1/memory`) */}
+      <BotMemoryScreen
+        visible={memoryScreen.visible && supportsMemory && !revoked}
+        store={botStore}
+        botName={title}
+        initialScope={memoryScreen.scope}
+        maxPerScope={active?.context?.memory?.maxPerScope}
+        canMutate={isConnected && !offlineReadOnly && !revoked}
+        onClose={() => setMemoryScreen(prev => ({ ...prev, visible: false }))}
+        onToast={showToast}
+      />
+
+      {/* Read-only Declarative Markdown Skills Manager (`/bot/v1/skills`) */}
+      <BotSkillsScreen
+        visible={skillsOpen && supportsSkills && !revoked}
+        store={botStore}
+        nodeId={nodeId}
+        botId={botId}
+        botName={title}
+        canMutate={isConnected && !offlineReadOnly && !revoked}
+        canToggleForBot={Boolean(
+          canManagePersonal &&
+          personalItem?.state === "ready" &&
+          caps.includes(BOT_CAP_PERSONAL_SETTINGS) &&
+          supportsAgentProfile,
+        )}
+        onClose={() => setSkillsOpen(false)}
+        onToast={showToast}
+      />
+
       {/* Admin Mac Computer Fullscreen Watch & Takeover Modal */}
       {computerModalOpen && canShowComputerEntry && active?.computer ? (
         <BotComputerModal
@@ -2162,6 +2378,39 @@ const styles = StyleSheet.create({
     alignItems: "center",
     gap: 2,
     flexShrink: 0,
+  },
+  threadBar: {
+    minHeight: 42,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: metrics.space.sm,
+    paddingHorizontal: metrics.space.md,
+    paddingVertical: 6,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  threadSelector: {
+    flex: 1,
+    minWidth: 0,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: metrics.radius.chip,
+    borderWidth: 1,
+  },
+  threadBarActions: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    flexShrink: 0,
+  },
+  threadActionBtn: {
+    paddingHorizontal: 9,
+    paddingVertical: 5,
+    borderRadius: metrics.radius.chip,
+    borderWidth: 1,
   },
   headerTitleBox: {
     flex: 1,

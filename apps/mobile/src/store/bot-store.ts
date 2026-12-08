@@ -17,15 +17,19 @@ import { bytesToHex } from "@noble/hashes/utils.js";
 import {
   BOT_ALLOWED_ATTACHMENT_MIME_TYPES,
   BOT_DEFAULT_LIMITS,
+  BOT_CAP_AGENT_PROFILE,
   BOT_CAP_CHAT_FEATURES,
   BOT_CAP_CLI_CONNECTORS,
   BOT_CAP_COMPUTER,
   BOT_CAP_GOOGLE_CONNECTION,
   BOT_CAP_MAIL_CONNECTION,
   BOT_CAP_MCP_CONNECTIONS,
+  BOT_CAP_MEMORY,
   BOT_CAP_PERSONAL_SETTINGS,
   BOT_CAP_REASONING,
   BOT_CAP_RECENT_HISTORY,
+  BOT_CAP_SKILLS,
+  BOT_CAP_THREADS,
   BOT_CAP_TURN_STATUS,
   BOT_REASONING_EFFORTS,
   BotError,
@@ -33,12 +37,27 @@ import {
   parseBotGoogleConnectionResponse,
   parseBotMailConnectionResponse,
   parseBotMcpConnectionResponse,
+  parseBotMemoryClearResponse,
+  parseBotMemoryDeleteResponse,
+  parseBotMemoryListResponse,
+  parseBotMemorySearchResponse,
+  parseBotMemoryUpsertResponse,
   parseBotPersonalMutation,
   parseBotPersonalSettings,
+  parseBotSkillDeleteResponse,
+  parseBotSkillGetResponse,
+  parseBotSkillListResponse,
+  parseBotSkillUpsertResponse,
+  parseBotThreadClearResponse,
+  parseBotThreadCreateResponse,
+  parseBotThreadDeleteResponse,
+  parseBotThreadListResponse,
+  parseBotThreadUpdateResponse,
   parseBotTurnStatusResponse,
   base64Decode,
   b64urlEncode,
   isBotChatImageMimeType,
+  isBotMemoryChangeEvents,
   isBotTurnSources,
   isBotConnectorHints,
   type AppBotDirectoryItem,
@@ -69,16 +88,38 @@ import {
   type BotMcpConnectionResponse,
   type BotHistoryItem,
   type BotHistoryPage,
+  type BotMemoryChangeEvent,
+  type BotMemoryClearArgs,
+  type BotMemoryClearResponse,
+  type BotMemoryDeleteArgs,
+  type BotMemoryDeleteResponse,
+  type BotMemoryListArgs,
+  type BotMemoryListResponse,
+  type BotMemorySearchArgs,
+  type BotMemorySearchResponse,
+  type BotMemoryUpsertArgs,
+  type BotMemoryUpsertResponse,
   type BotPendingConfirmation,
   type BotPersonalAppDirectory,
   type BotPersonalAvatar,
   type BotPersonalItem,
   type BotPersonalMutation,
+  type BotPersonalSettingsSetArgs,
   type BotPushFrame,
   type BotSchedule,
   type BotScheduleCreateArgs,
   type BotScheduleUpdateArgs,
   type BotSha256Hex,
+  type BotSkillDeleteResponse,
+  type BotSkillDetail,
+  type BotSkillListResponse,
+  type BotSkillSource,
+  type BotSkillUpsertArgs,
+  type BotSkillUpsertResponse,
+  type BotThreadClearResponse,
+  type BotThreadDeleteResponse,
+  type BotThreadSummary,
+  type BotThreadUpdateArgs,
   type BotTurnStatusResponse,
   type BotTurnSource,
   type BotVerify,
@@ -141,6 +182,7 @@ export interface BotChatMessage {
   readonly deliverables?: readonly BotDeliverableSummary[];
   readonly sources?: readonly BotTurnSource[];
   readonly connectorHints?: readonly BotConnectorHint[];
+  readonly memoryEvents?: readonly BotMemoryChangeEvent[];
 }
 
 export interface BotStreamingTurn {
@@ -211,6 +253,11 @@ export interface ActiveBotSessionSnapshot {
   readonly offlineReadOnly: boolean;
   readonly offlineSavedAt: number | null;
   readonly context: BotContextV1 | null;
+  readonly activeThreadId: string | null;
+  readonly threads: readonly BotThreadSummary[];
+  readonly threadsLoading: boolean;
+  readonly threadsError: string | null;
+  readonly undoneMemoryEventIds: readonly string[];
   readonly messages: readonly BotChatMessage[];
   readonly historyCursor: string | null;
   readonly hasMoreHistory: boolean;
@@ -397,6 +444,30 @@ export function humanizeBotRpcError(code: string, fallback: string): string {
       return "Mac 本机命令执行超时并已中止，请缩小范围或延长超时后重试。";
     case "computer/busy-by-other-bot":
       return "另一只 Bot 正在使用 Mac 副屏，请稍后再试。";
+    case "memory/locked":
+      return "该条记忆已锁定，无法自动改删，请先在记忆管理页解锁。";
+    case "memory/secret-rejected":
+      return "内容疑似包含密码、Token 或密钥，已自动拦截，不会写入长期记忆。";
+    case "memory/limit-exceeded":
+      return "当前作用域的记忆条目已达上限，请先清理部分旧记忆后再保存。";
+    case "memory/not-found":
+      return "未找到对应的记忆条目，可能已被删除。";
+    case "thread/has-active-schedules":
+      return "该话题下仍有活跃定时任务，请先暂停或删除相关定时任务后再删除话题。";
+    case "thread/cannot-delete-main":
+      return "默认主话题不支持删除，如需重置对话请使用「清空当前上下文」。";
+    case "thread/limit-exceeded":
+      return "该 Bot 的话题数量已达上限，请先归档或删除不再需要的话题。";
+    case "thread/forbidden":
+      return "无权访问或修改该话题。";
+    case "thread/not-found":
+      return "未找到对应的话题，可能已被删除。";
+    case "skill/invalid":
+      return "Skill 格式或内容不符合安全规范（仅支持声明式 Markdown，≤ 16 KiB，禁止脚本）。";
+    case "skill/limit-exceeded":
+      return "账号私有 Skill 数量已达上限，请先删除不需要的 Skill 后再添加。";
+    case "skill/not-found":
+      return "未找到对应的 Skill。";
     default:
       return fallback;
   }
@@ -435,6 +506,7 @@ function mergeHistoryItems(
       createdAt: item.createdAt,
       ...(isBotTurnSources(item.sources) ? { sources: item.sources } : {}),
       ...(isBotConnectorHints(item.connectorHints) ? { connectorHints: item.connectorHints } : {}),
+      ...(isBotMemoryChangeEvents(item.memoryEvents) ? { memoryEvents: item.memoryEvents } : {}),
     });
   }
   if (mode === "replace") {
@@ -507,6 +579,15 @@ export class BotStore {
   private turnReplay: BotTurnReplay | null = null;
   private readonly seenTerminalTurnIds = new Set<string>();
   private readonly deliverableCache = new Map<string, BotLoadedDeliverable>();
+  private readonly threadStates = new Map<
+    string,
+    {
+      readonly messages: readonly BotChatMessage[];
+      readonly historyCursor: string | null;
+      readonly hasMoreHistory: boolean;
+      readonly historyLoaded: boolean;
+    }
+  >();
 
   private snapshot: BotStoreSnapshot;
 
@@ -605,6 +686,7 @@ export class BotStore {
       this.teardownConnection("registration-changed");
       this.lastTrackedTurn = null;
       this.seenTerminalTurnIds.clear();
+      this.threadStates.clear();
       if (this.snapshot.recentPreviews && Object.keys(this.snapshot.recentPreviews).length > 0) {
         this.publish({ ...this.snapshot, recentPreviews: {} });
       }
@@ -616,6 +698,11 @@ export class BotStore {
           offlineReadOnly: Boolean(cached?.messages.length),
           offlineSavedAt: cached?.savedAt ?? null,
           context: null,
+          activeThreadId: null,
+          threads: [],
+          threadsLoading: false,
+          threadsError: null,
+          undoneMemoryEventIds: [],
           messages: cached?.messages ?? [],
           historyCursor: null,
           hasMoreHistory: cached?.partial ?? false,
@@ -666,6 +753,7 @@ export class BotStore {
     this.resetPersonalAuthorization();
     this.teardownConnection("session-invalidated");
     this.seenTerminalTurnIds.clear();
+    this.threadStates.clear();
     this.options.publicTransport.closeAll?.();
     // Bootstrap has already loaded the cache for this login. Set the target owner directly.
     this.options.cache.setSession(session);
@@ -761,10 +849,16 @@ export class BotStore {
       if ((!match && !awaitingFirstGrant) || (match && currentGrantEpoch !== undefined && match.grantEpoch !== currentGrantEpoch)) {
         this.teardownConnection("grant-changed");
         this.options.cache.retireBot(active.nodeId, active.botId);
+        this.threadStates.clear();
         nextActive = {
           ...active,
           connectionState: "revoked",
           offlineReadOnly: false,
+          activeThreadId: null,
+          threads: [],
+          threadsLoading: false,
+          threadsError: null,
+          undoneMemoryEventIds: [],
           messages: [],
           streaming: null,
           inFlightRequest: null,
@@ -1058,6 +1152,22 @@ export class BotStore {
     this.lastTrackedTurn = null;
     this.seenTerminalTurnIds.clear();
     this.deliverableCache.clear();
+    this.threadStates.clear();
+
+    const cachedThreads = this.options.cache.getActiveThreads(nodeId, botId);
+    const initialThreads: BotThreadSummary[] = cachedThreads
+      ? cachedThreads.threads.map(t => ({
+          threadId: t.threadId,
+          title: t.title,
+          isMain: t.isMain,
+          pinned: t.pinned,
+          archived: t.archived,
+          messageCount: t.messageCount,
+          lastMessageAt: t.lastMessageAt,
+          createdAt: cachedThreads.savedAt,
+          updatedAt: cachedThreads.savedAt,
+        }))
+      : [];
 
     const activeSnapshot: ActiveBotSessionSnapshot = {
       nodeId,
@@ -1069,6 +1179,11 @@ export class BotStore {
       offlineReadOnly: initialMessages.length > 0,
       offlineSavedAt: cachedHistory?.savedAt ?? null,
       context: null,
+      activeThreadId: null,
+      threads: initialThreads,
+      threadsLoading: false,
+      threadsError: null,
+      undoneMemoryEventIds: [],
       messages: initialMessages,
       historyCursor: null,
       hasMoreHistory: cachedHistory?.partial ?? false,
@@ -1111,6 +1226,7 @@ export class BotStore {
     this.lastTrackedTurn = null;
     this.computerActiveTurnId = null;
     this.seenTerminalTurnIds.clear();
+    this.threadStates.clear();
     if (this.snapshot.active !== null) {
       this.publish({ ...this.snapshot, active: null });
     }
@@ -1178,10 +1294,16 @@ export class BotStore {
         connectRes.code === "device/not-approved";
       if (revoked) {
         this.options.cache.retireBot(nodeId, botId);
+        this.threadStates.clear();
         this.updateActive(a => ({
           ...a,
           connectionState: "revoked",
           offlineReadOnly: false,
+          activeThreadId: null,
+          threads: [],
+          threadsLoading: false,
+          threadsError: null,
+          undoneMemoryEventIds: [],
           messages: [],
           streaming: null,
           inFlightRequest: null,
@@ -1241,12 +1363,19 @@ export class BotStore {
           ctx.negotiatedCaps.includes(BOT_CAP_COMPUTER) && ctx.computer?.enabled === true
             ? ctx.computer
             : null;
+        const supportsThreads = ctx.negotiatedCaps.includes(BOT_CAP_THREADS);
+        const resolvedThreadId =
+          supportsThreads && a.activeThreadId
+            ? a.activeThreadId
+            : (ctx.threadsSummary?.activeThreadId ?? ctx.threadId);
         return {
           ...a,
           connectionState: "connected",
           offlineReadOnly: false,
           offlineSavedAt: null,
           context: ctx,
+          activeThreadId: resolvedThreadId,
+          ...(supportsThreads ? {} : { threads: [], threadsLoading: false, threadsError: null }),
           ...(dropPreview && { messages: [], hasMoreHistory: false }),
           selectedModel: ctx.selectedModel,
           modelCatalog: [...ctx.modelCatalog],
@@ -1277,10 +1406,16 @@ export class BotStore {
       const code = error instanceof BotError ? error.code : "transport/internal";
       if (code === "permission/denied") {
         this.options.cache.retireBot(nodeId, botId);
+        this.threadStates.clear();
         this.updateActive(a => ({
           ...a,
           connectionState: "revoked",
           offlineReadOnly: false,
+          activeThreadId: null,
+          threads: [],
+          threadsLoading: false,
+          threadsError: null,
+          undoneMemoryEventIds: [],
           messages: [],
           streaming: null,
           inFlightRequest: null,
@@ -1306,6 +1441,14 @@ export class BotStore {
     }
   }
 
+  private currentThreadId(conn: BotConnectionHandle): string {
+    const active = this.snapshot.active;
+    if (conn.context.negotiatedCaps.includes(BOT_CAP_THREADS) && active?.activeThreadId) {
+      return active.activeThreadId;
+    }
+    return conn.context.threadId;
+  }
+
   private async hydrateAfterConnect(
     conn: BotConnectionHandle,
     dirEntry: AppBotDirectoryItem | undefined,
@@ -1313,14 +1456,20 @@ export class BotStore {
   ): Promise<void> {
     const ctx = conn.context;
     const prevTracked = this.lastTrackedTurn;
+    const targetThreadId = this.currentThreadId(conn);
 
-    // Fetch latest persisted history
+    // Fetch latest persisted history for the active thread
     try {
-      const historyRaw = (await conn.rpc("bot/history", { threadId: ctx.threadId, limit: 40, ...historyOrder(ctx) })) as BotHistoryPage;
+      const historyRaw = (await conn.rpc("bot/history", { threadId: targetThreadId, limit: 40, ...historyOrder(ctx) })) as BotHistoryPage;
       if (!isStillTarget() || this.connection !== conn) return;
-      this.updateActive(a => ({ ...a, ...applyLatestHistory(a, historyRaw, Boolean(historyOrder(ctx))) }));
+      this.updateActive(a => {
+        if ((a.activeThreadId ?? ctx.threadId) !== targetThreadId) return a;
+        return { ...a, ...applyLatestHistory(a, historyRaw, Boolean(historyOrder(ctx))) };
+      });
       const active = this.snapshot.active;
-      if (active) this.persistActiveHistory(active.messages, active.hasMoreHistory, dirEntry);
+      if (active && (active.activeThreadId ?? ctx.threadId) === targetThreadId) {
+        this.persistActiveHistory(active.messages, active.hasMoreHistory, dirEntry);
+      }
     } catch {
       /* History failure will still allow subscribe/retry. */
     }
@@ -1335,7 +1484,10 @@ export class BotStore {
     if (pending?.outcome === "unknown" && hasTurnStatus(conn.context)) {
       void this.checkTurnStatus(conn, pending);
     }
-    // Load schedules best-effort
+    // Load threads & schedules best-effort
+    if (ctx.negotiatedCaps.includes(BOT_CAP_THREADS)) {
+      void this.refreshThreads();
+    }
     void this.refreshSchedules();
   }
 
@@ -1346,13 +1498,14 @@ export class BotStore {
     isStillTarget: () => boolean,
   ): Promise<void> {
     const ctx = conn.context;
+    const targetThreadId = this.snapshot.active?.streaming?.threadId ?? this.currentThreadId(conn);
     const prevTracked = this.lastTrackedTurn;
     const afterSeq = prevTracked && prevTracked.turnId === turnIdToSub ? prevTracked.lastSeq : 0;
     const replay: BotTurnReplay = { turnId: turnIdToSub, throughSeq: null, pendingCompletion: null };
     this.turnReplay = replay;
     try {
       const sub = (await conn.rpc("bot/turn/subscribe", {
-        threadId: ctx.threadId,
+        threadId: targetThreadId,
         turnId: turnIdToSub,
         afterSeq,
       })) as {
@@ -1381,15 +1534,22 @@ export class BotStore {
       }
       if (sub.gap || !sub.active) {
         // Reload history snapshot to ensure zero missing turns if buffer wrapped or turn completed while offline.
-        const refreshed = (await conn.rpc("bot/history", { threadId: ctx.threadId, limit: 40, ...historyOrder(ctx) })) as BotHistoryPage;
+        const refreshed = (await conn.rpc("bot/history", { threadId: targetThreadId, limit: 40, ...historyOrder(ctx) })) as BotHistoryPage;
         if (!isStillTarget() || this.connection !== conn) return;
-        this.updateActive(a => ({
-          ...a,
-          ...applyLatestHistory(a, refreshed, Boolean(historyOrder(ctx))),
-          ...(sub.active ? {} : { streaming: null }),
-        }));
+        this.updateActive(a => {
+          if ((a.activeThreadId ?? ctx.threadId) !== targetThreadId) {
+            return sub.active ? a : { ...a, streaming: null };
+          }
+          return {
+            ...a,
+            ...applyLatestHistory(a, refreshed, Boolean(historyOrder(ctx))),
+            ...(sub.active ? {} : { streaming: null }),
+          };
+        });
         const active = this.snapshot.active;
-        if (active) this.persistActiveHistory(active.messages, active.hasMoreHistory, dirEntry);
+        if (active && (active.activeThreadId ?? ctx.threadId) === targetThreadId) {
+          this.persistActiveHistory(active.messages, active.hasMoreHistory, dirEntry);
+        }
       }
     } catch {
       /* Subscribe failure is non-fatal; history is already synced. */
@@ -1453,6 +1613,7 @@ export class BotStore {
     this.stopComputerStreamsBestEffort();
     this.options.cache.retireBot(nodeId, botId);
     this.deliverableCache.clear();
+    this.threadStates.clear();
     this.lastTrackedTurn = null;
     this.computerActiveTurnId = null;
     const remainingBots = this.snapshot.bots.filter(b => !(b.nodeId === nodeId && b.bot.botId === botId));
@@ -1463,6 +1624,11 @@ export class BotStore {
             ...active,
             connectionState: "revoked" as const,
             offlineReadOnly: false,
+            activeThreadId: null,
+            threads: [],
+            threadsLoading: false,
+            threadsError: null,
+            undoneMemoryEventIds: [],
             messages: [],
             streaming: null,
             inFlightRequest: null,
@@ -1501,6 +1667,15 @@ export class BotStore {
       case "bot/turn/started": {
         this.lastTrackedTurn = { turnId: frame.turnId, lastSeq: frame.seq };
         this.updateActive(a => {
+          const currentThread = a.activeThreadId ?? a.context?.threadId;
+          if (currentThread && frame.threadId !== currentThread) {
+            return {
+              ...a,
+              inFlightRequest: a.inFlightRequest?.requestId === frame.requestId
+                ? { ...a.inFlightRequest, outcome: "dispatched", turnId: frame.turnId }
+                : a.inFlightRequest,
+            };
+          }
           const sameTurn = a.streaming?.turnId === frame.turnId;
           return {
             ...a,
@@ -1528,6 +1703,8 @@ export class BotStore {
 
       case "bot/turn/delta": {
         this.updateActive(a => {
+          const currentThread = a.activeThreadId ?? a.context?.threadId;
+          if (currentThread && frame.threadId !== currentThread) return a;
           const current = a.streaming;
           if (current && current.turnId === frame.turnId && frame.seq <= current.lastSeq) return a;
           this.lastTrackedTurn = { turnId: frame.turnId, lastSeq: frame.seq };
@@ -1560,6 +1737,8 @@ export class BotStore {
 
       case "bot/tool/progress": {
         this.updateActive(a => {
+          const currentThread = a.activeThreadId ?? a.context?.threadId;
+          if (currentThread && frame.threadId !== currentThread) return a;
           const current = a.streaming;
           if (current && current.turnId === frame.turnId && frame.seq <= current.lastSeq) return a;
           this.lastTrackedTurn = { turnId: frame.turnId, lastSeq: frame.seq };
@@ -1633,8 +1812,10 @@ export class BotStore {
 
       case "bot/turn/terminal": {
         this.lastTrackedTurn = { turnId: frame.turnId, lastSeq: frame.seq };
+        const currentThreadId = active.activeThreadId ?? active.context?.threadId;
+        const isCurrentThread = !currentThreadId || frame.threadId === currentThreadId;
         let completedTurnId = active.completedTurnId;
-        if (frame.threadId === active.context?.threadId && !this.seenTerminalTurnIds.has(frame.turnId)) {
+        if (isCurrentThread && !this.seenTerminalTurnIds.has(frame.turnId)) {
           this.seenTerminalTurnIds.add(frame.turnId);
           if (frame.status === "completed") {
             const replay = this.turnReplay;
@@ -1648,6 +1829,21 @@ export class BotStore {
         }
         const pending = active.inFlightRequest?.requestId === frame.requestId ? active.inFlightRequest : null;
         if (pending && frame.status !== "unknown") this.clearPendingTurn(frame.requestId);
+        if (!isCurrentThread) {
+          this.threadStates.delete(frame.threadId);
+          this.updateActive(a => ({
+            ...a,
+            streaming: a.streaming?.turnId === frame.turnId ? null : a.streaming,
+            inFlightRequest: pending
+              ? frame.status === "unknown" ? { ...pending, outcome: "unknown", turnId: frame.turnId } : null
+              : a.inFlightRequest,
+            pendingConfirmations: a.pendingConfirmations.filter(c => c.confirmation.turnId !== frame.turnId),
+          }));
+          if (this.connection?.context.negotiatedCaps.includes(BOT_CAP_THREADS)) {
+            void this.refreshThreads();
+          }
+          return;
+        }
         let nextMessagesForCache: BotChatMessage[] | null = null;
         this.updateActive(a => {
           const finalText = frame.text ?? (a.streaming?.turnId === frame.turnId ? a.streaming.text : "");
@@ -1663,7 +1859,13 @@ export class BotStore {
             this.computerActiveTurnId = null;
           }
           let assistantMsgId: string | null = null;
-          if (finalText.trim() || frame.deliverables?.length || frame.sources?.length || frame.connectorHints?.length) {
+          if (
+            finalText.trim() ||
+            frame.deliverables?.length ||
+            frame.sources?.length ||
+            frame.connectorHints?.length ||
+            frame.memoryEvents?.length
+          ) {
             assistantMsgId = frame.assistantMessageId ?? `turn:${frame.turnId}`;
             const assistantMsg: BotChatMessage = {
               messageId: assistantMsgId,
@@ -1673,6 +1875,7 @@ export class BotStore {
               ...(frame.deliverables && frame.deliverables.length > 0 ? { deliverables: frame.deliverables } : {}),
               ...(frame.sources?.length ? { sources: frame.sources } : {}),
               ...(frame.connectorHints?.length ? { connectorHints: frame.connectorHints } : {}),
+              ...(frame.memoryEvents?.length ? { memoryEvents: frame.memoryEvents } : {}),
             };
             const existingIdx = messages.findIndex(m => m.messageId === assistantMsgId);
             if (existingIdx >= 0) messages[existingIdx] = assistantMsg;
@@ -1737,6 +1940,9 @@ export class BotStore {
           this.syncRecentPreview(nodeId, botId, nextMessagesForCache);
           const dirEntry = this.snapshot.bots.find(b => b.nodeId === nodeId && b.bot.botId === botId);
           this.persistActiveHistory(nextMessagesForCache, this.snapshot.active?.hasMoreHistory ?? false, dirEntry);
+        }
+        if (this.connection?.context.negotiatedCaps.includes(BOT_CAP_THREADS)) {
+          void this.refreshThreads();
         }
         return;
       }
@@ -1862,10 +2068,11 @@ export class BotStore {
     }
 
     try {
+      const targetThreadId = this.currentThreadId(conn);
       const res = (await conn.rpc("bot/turn/send", {
         requestId,
         text: trimmed,
-        threadId: conn.context.threadId,
+        threadId: targetThreadId,
         ...(attachments.length > 0 ? { attachments } : {}),
         ...(options.modelOverride ? { modelOverride: options.modelOverride } : {}),
       })) as { turnId?: string; status?: string };
@@ -1924,7 +2131,7 @@ export class BotStore {
 
   private async checkTurnStatus(conn: BotConnectionHandle, pending: BotInFlightTurnRequest): Promise<void> {
     const { requestId } = pending;
-    const threadId = conn.context.threadId;
+    const threadId = this.currentThreadId(conn);
     const isCurrent = () => this.connection === conn && this.snapshot.active?.inFlightRequest?.requestId === requestId;
     if (!isCurrent() || this.snapshot.active?.turnRecovery?.status === "checking") return;
     const checking: BotTurnRecovery = { request: pending, status: "checking" };
@@ -1968,11 +2175,12 @@ export class BotStore {
 
   private async refreshRecoveryHistory(conn: BotConnectionHandle): Promise<boolean> {
     const latestMessages = this.snapshot.active?.messages;
+    const targetThreadId = this.currentThreadId(conn);
     try {
-      const history = (await conn.rpc("bot/history", { threadId: conn.context.threadId, limit: 40, ...historyOrder(conn.context) })) as BotHistoryPage;
+      const history = (await conn.rpc("bot/history", { threadId: targetThreadId, limit: 40, ...historyOrder(conn.context) })) as BotHistoryPage;
       if (this.connection !== conn) return false;
       const active = this.snapshot.active;
-      if (active && active.messages === latestMessages) {
+      if (active && active.messages === latestMessages && (active.activeThreadId ?? conn.context.threadId) === targetThreadId) {
         const next = applyLatestHistory(active, history, Boolean(historyOrder(conn.context)));
         this.updateActive(a => ({ ...a, ...next }));
         const dirEntry = this.snapshot.bots.find(b => b.nodeId === active.nodeId && b.bot.botId === active.botId);
@@ -2012,7 +2220,7 @@ export class BotStore {
     try {
       await conn.rpc("bot/turn/cancel", {
         turnId,
-        threadId: conn.context.threadId,
+        threadId: active.streaming?.threadId ?? this.currentThreadId(conn),
         ...(reason ? { reason } : {}),
       });
       return true;
@@ -2126,21 +2334,25 @@ export class BotStore {
       return;
     }
     this.updateActive(a => ({ ...a, loadingHistory: true }));
+    const targetThreadId = this.currentThreadId(conn);
     try {
       const page = (await conn.rpc("bot/history", {
-        threadId: conn.context.threadId,
+        threadId: targetThreadId,
         cursor: active.historyCursor,
         limit: 40,
         ...historyOrder(conn.context),
       })) as BotHistoryPage;
       if (this.connection !== conn) return;
-      this.updateActive(a => ({
-        ...a,
-        messages: mergeHistoryItems(a.messages, page.items, historyOrder(conn.context) ? "prepend" : "append"),
-        historyCursor: page.nextCursor,
-        hasMoreHistory: page.hasMore,
-        loadingHistory: false,
-      }));
+      this.updateActive(a => {
+        if ((a.activeThreadId ?? conn.context.threadId) !== targetThreadId) return { ...a, loadingHistory: false };
+        return {
+          ...a,
+          messages: mergeHistoryItems(a.messages, page.items, historyOrder(conn.context) ? "prepend" : "append"),
+          historyCursor: page.nextCursor,
+          hasMoreHistory: page.hasMore,
+          loadingHistory: false,
+        };
+      });
     } catch (error) {
       if (this.connection !== conn) return;
       this.updateActive(a => ({
@@ -2284,7 +2496,7 @@ export class BotStore {
     return result;
   }
 
-  async personalSettings(nodeId: string, botId: string, update?: { expectedRevision: number; instructions: string }, signal?: AbortSignal) {
+  async personalSettings(nodeId: string, botId: string, update?: BotPersonalSettingsSetArgs, signal?: AbortSignal) {
     const conn = this.connection;
     const active = this.snapshot.active;
     const scope = this.snapshot.personal.scope;
@@ -2297,13 +2509,507 @@ export class BotStore {
       || !conn.context.negotiatedCaps.includes(BOT_CAP_PERSONAL_SETTINGS)) {
       throw new Error("请连接此 Bot 后再检查使用说明");
     }
-    const raw = update
-      ? await conn.rpc("bot/personal/settings/set", update, { signal })
+    const payload = update
+      ? conn.context.negotiatedCaps.includes(BOT_CAP_AGENT_PROFILE)
+        ? update
+        : { expectedRevision: update.expectedRevision, instructions: update.instructions }
+      : undefined;
+    const raw = payload
+      ? await conn.rpc("bot/personal/settings/set", payload, { signal })
       : await conn.rpc("bot/personal/settings/get", {}, { signal });
     if (!current()) throw new Error("连接已更新，请重新读取使用说明");
     const settings = parseBotPersonalSettings(raw);
     if (!settings) throw new Error("无法读取使用说明");
     return settings;
+  }
+
+  // ----- Phase 1 Personal Agent: Threads, Memory, Skills -----------------
+
+  private isCurrentCapabilityConnection(cap: string, expected?: BotConnectionHandle): boolean {
+    const conn = expected ?? this.connection;
+    const active = this.snapshot.active;
+    return conn !== null
+      && this.connection === conn
+      && conn.isOpen()
+      && active?.connectionState === "connected"
+      && active.context === conn.context
+      && conn.context.negotiatedCaps.includes(cap)
+      && this.registration?.registrationId === conn.context.registrationId
+      && this.registration.epoch === conn.context.authEpoch.registration
+      && this.owner !== null
+      && sameSession(this.owner, this.options.account.getAuthorizedSession())
+      && platformGenerationMatches(conn.generation, this.options.account.currentGeneration());
+  }
+
+  private persistActiveThreads(threads: readonly BotThreadSummary[], activeThreadId?: string): void {
+    const scope = this.activeCacheScope();
+    if (!scope) return;
+    this.options.cache.recordThreads(scope, threads, activeThreadId);
+  }
+
+  async refreshThreads(options: { includeArchived?: boolean; signal?: AbortSignal } = {}): Promise<readonly BotThreadSummary[]> {
+    const conn = this.connection;
+    if (!conn || !this.isCurrentCapabilityConnection(BOT_CAP_THREADS, conn)) return [];
+    this.updateActive(a => ({ ...a, threadsLoading: true, threadsError: null }));
+    try {
+      const raw = await conn.rpc(
+        "bot/thread/list",
+        options.includeArchived !== undefined ? { includeArchived: options.includeArchived } : {},
+        { signal: options.signal },
+      );
+      if (options.signal?.aborted || !this.isCurrentCapabilityConnection(BOT_CAP_THREADS, conn)) return [];
+      const parsed = parseBotThreadListResponse(raw);
+      if (!parsed) throw new BotError("protocol/args-invalid", "话题列表响应无效");
+      this.updateActive(a => ({
+        ...a,
+        threads: parsed.threads,
+        threadsLoading: false,
+        threadsError: null,
+      }));
+      this.persistActiveThreads(parsed.threads, this.snapshot.active?.activeThreadId ?? conn.context.threadId);
+      return parsed.threads;
+    } catch (error) {
+      if (this.connection !== conn) return [];
+      const botErr = error instanceof BotError ? error : null;
+      this.updateActive(a => ({
+        ...a,
+        threadsLoading: false,
+        threadsError: botErr ? humanizeBotRpcError(botErr.code, botErr.message) : (error instanceof Error ? error.message : "读取话题列表失败"),
+      }));
+      return [];
+    }
+  }
+
+  async selectThread(threadId: string, signal?: AbortSignal): Promise<boolean> {
+    const active = this.snapshot.active;
+    const conn = this.connection;
+    if (!active || !conn || !this.isCurrentCapabilityConnection(BOT_CAP_THREADS, conn)) return false;
+    const currentId = active.activeThreadId ?? conn.context.threadId;
+    if (currentId === threadId && active.historyLoaded) return true;
+
+    // Save current thread state in memory before switching.
+    this.threadStates.set(currentId, {
+      messages: active.messages,
+      historyCursor: active.historyCursor,
+      hasMoreHistory: active.hasMoreHistory,
+      historyLoaded: active.historyLoaded,
+    });
+
+    const cached = this.threadStates.get(threadId);
+    this.updateActive(a => ({
+      ...a,
+      activeThreadId: threadId,
+      messages: cached?.messages ?? [],
+      historyCursor: cached?.historyCursor ?? null,
+      hasMoreHistory: cached?.hasMoreHistory ?? false,
+      historyLoaded: cached?.historyLoaded ?? false,
+      loadingHistory: !cached?.historyLoaded,
+      streaming: a.streaming?.threadId === threadId ? a.streaming : null,
+      lastError: null,
+    }));
+    this.persistActiveThreads(active.threads, threadId);
+
+    try {
+      const page = (await conn.rpc(
+        "bot/history",
+        { threadId, limit: 40, ...historyOrder(conn.context) },
+        { signal },
+      )) as BotHistoryPage;
+      if (signal?.aborted || this.connection !== conn) return false;
+      this.updateActive(a => {
+        if (a.activeThreadId !== threadId) return a;
+        return {
+          ...a,
+          ...applyLatestHistory(a, page, Boolean(historyOrder(conn.context))),
+          loadingHistory: false,
+        };
+      });
+      const updated = this.snapshot.active;
+      if (updated && updated.activeThreadId === threadId) {
+        this.threadStates.set(threadId, {
+          messages: updated.messages,
+          historyCursor: updated.historyCursor,
+          hasMoreHistory: updated.hasMoreHistory,
+          historyLoaded: true,
+        });
+        if (threadId === conn.context.threadId) {
+          const dirEntry = this.snapshot.bots.find(b => b.nodeId === updated.nodeId && b.bot.botId === updated.botId);
+          this.persistActiveHistory(updated.messages, updated.hasMoreHistory, dirEntry);
+        }
+      }
+      return true;
+    } catch (error) {
+      if (this.connection !== conn) return false;
+      const botErr = error instanceof BotError ? error : null;
+      this.updateActive(a => ({
+        ...a,
+        loadingHistory: false,
+        lastError: botErr ? humanizeBotRpcError(botErr.code, botErr.message) : (error instanceof Error ? error.message : "切换话题失败"),
+      }));
+      return false;
+    }
+  }
+
+  async createThread(title?: string, signal?: AbortSignal): Promise<BotThreadSummary> {
+    const conn = this.connection;
+    if (!conn || !this.isCurrentCapabilityConnection(BOT_CAP_THREADS, conn)) {
+      throw new BotError("capability/unavailable", "当前 Bot 节点未启用多话题能力");
+    }
+    try {
+      const trimmed = title?.trim();
+      const raw = await conn.rpc("bot/thread/create", trimmed ? { title: trimmed } : {}, { signal });
+      if (signal?.aborted || !this.isCurrentCapabilityConnection(BOT_CAP_THREADS, conn)) {
+        throw new BotError("turn/cancelled", "Bot 连接已变更");
+      }
+      const parsed = parseBotThreadCreateResponse(raw);
+      if (!parsed) throw new BotError("protocol/args-invalid", "创建话题响应无效");
+
+      const currentActive = this.snapshot.active;
+      if (currentActive) {
+        const prevId = currentActive.activeThreadId ?? conn.context.threadId;
+        this.threadStates.set(prevId, {
+          messages: currentActive.messages,
+          historyCursor: currentActive.historyCursor,
+          hasMoreHistory: currentActive.hasMoreHistory,
+          historyLoaded: currentActive.historyLoaded,
+        });
+      }
+      const created = parsed.thread;
+      this.threadStates.set(created.threadId, {
+        messages: [],
+        historyCursor: null,
+        hasMoreHistory: false,
+        historyLoaded: true,
+      });
+      this.updateActive(a => {
+        const nextThreads = [created, ...a.threads.filter(t => t.threadId !== created.threadId)];
+        return {
+          ...a,
+          activeThreadId: created.threadId,
+          threads: nextThreads,
+          messages: [],
+          historyCursor: null,
+          hasMoreHistory: false,
+          historyLoaded: true,
+          loadingHistory: false,
+          streaming: null,
+          lastError: null,
+        };
+      });
+      const updated = this.snapshot.active;
+      if (updated) this.persistActiveThreads(updated.threads, created.threadId);
+      return created;
+    } catch (error) {
+      if (error instanceof BotError) throw new BotError(error.code, humanizeBotRpcError(error.code, error.message));
+      throw error;
+    }
+  }
+
+  async updateThread(args: BotThreadUpdateArgs, signal?: AbortSignal): Promise<BotThreadSummary> {
+    const conn = this.connection;
+    if (!conn || !this.isCurrentCapabilityConnection(BOT_CAP_THREADS, conn)) {
+      throw new BotError("capability/unavailable", "当前 Bot 节点未启用多话题能力");
+    }
+    try {
+      const raw = await conn.rpc("bot/thread/update", args, { signal });
+      if (signal?.aborted || !this.isCurrentCapabilityConnection(BOT_CAP_THREADS, conn)) {
+        throw new BotError("turn/cancelled", "Bot 连接已变更");
+      }
+      const parsed = parseBotThreadUpdateResponse(raw);
+      if (!parsed) throw new BotError("protocol/args-invalid", "更新话题响应无效");
+      this.updateActive(a => ({
+        ...a,
+        threads: a.threads.map(t => (t.threadId === parsed.thread.threadId ? parsed.thread : t)),
+      }));
+      const updated = this.snapshot.active;
+      if (updated) this.persistActiveThreads(updated.threads, updated.activeThreadId ?? conn.context.threadId);
+      return parsed.thread;
+    } catch (error) {
+      if (error instanceof BotError) throw new BotError(error.code, humanizeBotRpcError(error.code, error.message));
+      throw error;
+    }
+  }
+
+  async clearThread(threadId?: string, signal?: AbortSignal): Promise<BotThreadClearResponse> {
+    const conn = this.connection;
+    if (!conn || !this.isCurrentCapabilityConnection(BOT_CAP_THREADS, conn)) {
+      throw new BotError("capability/unavailable", "当前 Bot 节点未启用清空话题上下文能力");
+    }
+    const targetId = threadId ?? this.currentThreadId(conn);
+    try {
+      const raw = await conn.rpc("bot/thread/clear", { threadId: targetId }, { signal });
+      if (signal?.aborted || !this.isCurrentCapabilityConnection(BOT_CAP_THREADS, conn)) {
+        throw new BotError("turn/cancelled", "Bot 连接已变更");
+      }
+      const parsed = parseBotThreadClearResponse(raw);
+      if (!parsed) throw new BotError("protocol/args-invalid", "清空上下文响应无效");
+      this.threadStates.set(targetId, {
+        messages: [],
+        historyCursor: null,
+        hasMoreHistory: false,
+        historyLoaded: true,
+      });
+      this.updateActive(a => {
+        const isTargetActive = (a.activeThreadId ?? conn.context.threadId) === targetId;
+        const nextThreads = a.threads.some(t => t.threadId === parsed.thread.threadId)
+          ? a.threads.map(t => (t.threadId === parsed.thread.threadId ? parsed.thread : t))
+          : a.threads;
+        return {
+          ...a,
+          threads: nextThreads,
+          ...(isTargetActive
+            ? {
+                messages: [],
+                historyCursor: null,
+                hasMoreHistory: false,
+                historyLoaded: true,
+                streaming: null,
+                computerTurnRecords: [],
+              }
+            : {}),
+        };
+      });
+      const updated = this.snapshot.active;
+      if (updated && targetId === conn.context.threadId) {
+        const dirEntry = this.snapshot.bots.find(b => b.nodeId === updated.nodeId && b.bot.botId === updated.botId);
+        this.persistActiveHistory([], false, dirEntry);
+      }
+      if (updated) this.persistActiveThreads(updated.threads, updated.activeThreadId ?? conn.context.threadId);
+      return parsed;
+    } catch (error) {
+      if (error instanceof BotError) throw new BotError(error.code, humanizeBotRpcError(error.code, error.message));
+      throw error;
+    }
+  }
+
+  async deleteThread(threadId: string, signal?: AbortSignal): Promise<BotThreadDeleteResponse> {
+    const conn = this.connection;
+    if (!conn || !this.isCurrentCapabilityConnection(BOT_CAP_THREADS, conn)) {
+      throw new BotError("capability/unavailable", "当前 Bot 节点未启用多话题能力");
+    }
+    try {
+      const raw = await conn.rpc("bot/thread/delete", { threadId }, { signal });
+      if (signal?.aborted || !this.isCurrentCapabilityConnection(BOT_CAP_THREADS, conn)) {
+        throw new BotError("turn/cancelled", "Bot 连接已变更");
+      }
+      const parsed = parseBotThreadDeleteResponse(raw);
+      if (!parsed) throw new BotError("protocol/args-invalid", "删除话题响应无效");
+      this.threadStates.delete(threadId);
+      const wasActive = this.snapshot.active?.activeThreadId === threadId;
+      this.updateActive(a => ({
+        ...a,
+        threads: a.threads.filter(t => t.threadId !== threadId),
+      }));
+      const updated = this.snapshot.active;
+      if (updated) this.persistActiveThreads(updated.threads, wasActive ? conn.context.threadId : (updated.activeThreadId ?? conn.context.threadId));
+      if (wasActive) {
+        await this.selectThread(conn.context.threadId, signal);
+      }
+      return parsed;
+    } catch (error) {
+      if (error instanceof BotError) throw new BotError(error.code, humanizeBotRpcError(error.code, error.message));
+      throw error;
+    }
+  }
+
+  async listMemories(args: BotMemoryListArgs, signal?: AbortSignal): Promise<BotMemoryListResponse> {
+    const conn = this.connection;
+    if (!conn || !this.isCurrentCapabilityConnection(BOT_CAP_MEMORY, conn)) {
+      throw new BotError("capability/unavailable", "当前 Bot 节点未启用记忆管理能力");
+    }
+    try {
+      const raw = await conn.rpc("bot/memory/list", args, { signal });
+      if (signal?.aborted || !this.isCurrentCapabilityConnection(BOT_CAP_MEMORY, conn)) {
+        throw new BotError("turn/cancelled", "Bot 连接已变更");
+      }
+      const parsed = parseBotMemoryListResponse(raw);
+      if (!parsed) throw new BotError("protocol/args-invalid", "记忆列表响应无效");
+      return parsed;
+    } catch (error) {
+      if (error instanceof BotError) throw new BotError(error.code, humanizeBotRpcError(error.code, error.message));
+      throw error;
+    }
+  }
+
+  async searchMemories(args: BotMemorySearchArgs, signal?: AbortSignal): Promise<BotMemorySearchResponse> {
+    const conn = this.connection;
+    if (!conn || !this.isCurrentCapabilityConnection(BOT_CAP_MEMORY, conn)) {
+      throw new BotError("capability/unavailable", "当前 Bot 节点未启用记忆检索能力");
+    }
+    try {
+      const raw = await conn.rpc("bot/memory/search", args, { signal });
+      if (signal?.aborted || !this.isCurrentCapabilityConnection(BOT_CAP_MEMORY, conn)) {
+        throw new BotError("turn/cancelled", "Bot 连接已变更");
+      }
+      const parsed = parseBotMemorySearchResponse(raw);
+      if (!parsed) throw new BotError("protocol/args-invalid", "记忆检索响应无效");
+      return parsed;
+    } catch (error) {
+      if (error instanceof BotError) throw new BotError(error.code, humanizeBotRpcError(error.code, error.message));
+      throw error;
+    }
+  }
+
+  async upsertMemory(args: BotMemoryUpsertArgs, signal?: AbortSignal): Promise<BotMemoryUpsertResponse> {
+    const conn = this.connection;
+    if (!conn || !this.isCurrentCapabilityConnection(BOT_CAP_MEMORY, conn)) {
+      throw new BotError("capability/unavailable", "当前 Bot 节点未启用记忆管理能力");
+    }
+    try {
+      const raw = await conn.rpc("bot/memory/upsert", args, { signal });
+      if (signal?.aborted || !this.isCurrentCapabilityConnection(BOT_CAP_MEMORY, conn)) {
+        throw new BotError("turn/cancelled", "Bot 连接已变更");
+      }
+      const parsed = parseBotMemoryUpsertResponse(raw);
+      if (!parsed) throw new BotError("protocol/args-invalid", "保存记忆响应无效");
+      return parsed;
+    } catch (error) {
+      if (error instanceof BotError) throw new BotError(error.code, humanizeBotRpcError(error.code, error.message));
+      throw error;
+    }
+  }
+
+  async deleteMemory(args: BotMemoryDeleteArgs, signal?: AbortSignal): Promise<BotMemoryDeleteResponse> {
+    const conn = this.connection;
+    if (!conn || !this.isCurrentCapabilityConnection(BOT_CAP_MEMORY, conn)) {
+      throw new BotError("capability/unavailable", "当前 Bot 节点未启用记忆管理能力");
+    }
+    try {
+      const raw = await conn.rpc("bot/memory/delete", args, { signal });
+      if (signal?.aborted || !this.isCurrentCapabilityConnection(BOT_CAP_MEMORY, conn)) {
+        throw new BotError("turn/cancelled", "Bot 连接已变更");
+      }
+      const parsed = parseBotMemoryDeleteResponse(raw);
+      if (!parsed) throw new BotError("protocol/args-invalid", "删除记忆响应无效");
+      return parsed;
+    } catch (error) {
+      if (error instanceof BotError) throw new BotError(error.code, humanizeBotRpcError(error.code, error.message));
+      throw error;
+    }
+  }
+
+  async clearMemories(args: BotMemoryClearArgs, signal?: AbortSignal): Promise<BotMemoryClearResponse> {
+    const conn = this.connection;
+    if (!conn || !this.isCurrentCapabilityConnection(BOT_CAP_MEMORY, conn)) {
+      throw new BotError("capability/unavailable", "当前 Bot 节点未启用记忆管理能力");
+    }
+    try {
+      const raw = await conn.rpc("bot/memory/clear", args, { signal });
+      if (signal?.aborted || !this.isCurrentCapabilityConnection(BOT_CAP_MEMORY, conn)) {
+        throw new BotError("turn/cancelled", "Bot 连接已变更");
+      }
+      const parsed = parseBotMemoryClearResponse(raw);
+      if (!parsed) throw new BotError("protocol/args-invalid", "清空记忆响应无效");
+      return parsed;
+    } catch (error) {
+      if (error instanceof BotError) throw new BotError(error.code, humanizeBotRpcError(error.code, error.message));
+      throw error;
+    }
+  }
+
+  /** Reverts a single turn-level memory update capsule item (`created` -> delete, `updated`/`deleted` -> restore). */
+  async undoMemoryEvent(event: BotMemoryChangeEvent, signal?: AbortSignal): Promise<void> {
+    const active = this.snapshot.active;
+    if (!active || active.undoneMemoryEventIds.includes(event.eventId)) return;
+    if (event.action === "created") {
+      await this.deleteMemory({ scope: event.scope, memoryId: event.memoryId }, signal);
+    } else {
+      if (!event.previousContent) {
+        throw new BotError("memory/not-found", "缺少变更前的记忆内容，请进入记忆管理页手动编辑");
+      }
+      await this.upsertMemory(
+        {
+          scope: event.scope,
+          memoryId: event.memoryId,
+          content: event.previousContent,
+          ...(event.previousCategory ? { category: event.previousCategory } : {}),
+          ...(event.previousPinned !== undefined ? { pinned: event.previousPinned } : {}),
+          ...(event.previousLocked !== undefined ? { locked: event.previousLocked } : {}),
+        },
+        signal,
+      );
+    }
+    this.updateActive(a =>
+      a.undoneMemoryEventIds.includes(event.eventId)
+        ? a
+        : { ...a, undoneMemoryEventIds: [...a.undoneMemoryEventIds, event.eventId] },
+    );
+  }
+
+  async listSkills(includePublic = true, signal?: AbortSignal): Promise<BotSkillListResponse> {
+    const conn = this.connection;
+    if (!conn || !this.isCurrentCapabilityConnection(BOT_CAP_SKILLS, conn)) {
+      throw new BotError("capability/unavailable", "当前 Bot 节点未启用 Skills 能力");
+    }
+    try {
+      const raw = await conn.rpc("bot/skill/list", { includePublic }, { signal });
+      if (signal?.aborted || !this.isCurrentCapabilityConnection(BOT_CAP_SKILLS, conn)) {
+        throw new BotError("turn/cancelled", "Bot 连接已变更");
+      }
+      const parsed = parseBotSkillListResponse(raw);
+      if (!parsed) throw new BotError("protocol/args-invalid", "Skill 列表响应无效");
+      return parsed;
+    } catch (error) {
+      if (error instanceof BotError) throw new BotError(error.code, humanizeBotRpcError(error.code, error.message));
+      throw error;
+    }
+  }
+
+  async getSkill(slug: string, source?: BotSkillSource, signal?: AbortSignal): Promise<BotSkillDetail> {
+    const conn = this.connection;
+    if (!conn || !this.isCurrentCapabilityConnection(BOT_CAP_SKILLS, conn)) {
+      throw new BotError("capability/unavailable", "当前 Bot 节点未启用 Skills 能力");
+    }
+    try {
+      const raw = await conn.rpc("bot/skill/get", source ? { slug, source } : { slug }, { signal });
+      if (signal?.aborted || !this.isCurrentCapabilityConnection(BOT_CAP_SKILLS, conn)) {
+        throw new BotError("turn/cancelled", "Bot 连接已变更");
+      }
+      const parsed = parseBotSkillGetResponse(raw);
+      if (!parsed) throw new BotError("protocol/args-invalid", "Skill 详情响应无效");
+      return parsed.skill;
+    } catch (error) {
+      if (error instanceof BotError) throw new BotError(error.code, humanizeBotRpcError(error.code, error.message));
+      throw error;
+    }
+  }
+
+  async upsertSkill(args: BotSkillUpsertArgs, signal?: AbortSignal): Promise<BotSkillUpsertResponse> {
+    const conn = this.connection;
+    if (!conn || !this.isCurrentCapabilityConnection(BOT_CAP_SKILLS, conn)) {
+      throw new BotError("capability/unavailable", "当前 Bot 节点未启用 Skills 能力");
+    }
+    try {
+      const raw = await conn.rpc("bot/skill/upsert", args, { signal });
+      if (signal?.aborted || !this.isCurrentCapabilityConnection(BOT_CAP_SKILLS, conn)) {
+        throw new BotError("turn/cancelled", "Bot 连接已变更");
+      }
+      const parsed = parseBotSkillUpsertResponse(raw);
+      if (!parsed) throw new BotError("protocol/args-invalid", "保存 Skill 响应无效");
+      return parsed;
+    } catch (error) {
+      if (error instanceof BotError) throw new BotError(error.code, humanizeBotRpcError(error.code, error.message));
+      throw error;
+    }
+  }
+
+  async deleteSkill(slug: string, signal?: AbortSignal): Promise<BotSkillDeleteResponse> {
+    const conn = this.connection;
+    if (!conn || !this.isCurrentCapabilityConnection(BOT_CAP_SKILLS, conn)) {
+      throw new BotError("capability/unavailable", "当前 Bot 节点未启用 Skills 能力");
+    }
+    try {
+      const raw = await conn.rpc("bot/skill/delete", { slug }, { signal });
+      if (signal?.aborted || !this.isCurrentCapabilityConnection(BOT_CAP_SKILLS, conn)) {
+        throw new BotError("turn/cancelled", "Bot 连接已变更");
+      }
+      const parsed = parseBotSkillDeleteResponse(raw);
+      if (!parsed) throw new BotError("protocol/args-invalid", "删除 Skill 响应无效");
+      return parsed;
+    } catch (error) {
+      if (error instanceof BotError) throw new BotError(error.code, humanizeBotRpcError(error.code, error.message));
+      throw error;
+    }
   }
 
   // ----- Admin Mac Computer Control (`bot/computer/*`) -------------------
@@ -2492,7 +3198,10 @@ export class BotStore {
     if (!active || !conn || !conn.isOpen()) return [];
     this.updateActive(a => ({ ...a, schedulesLoading: true, schedulesError: null }));
     try {
-      const res = (await conn.rpc("bot/schedule/list", { threadId: conn.context.threadId })) as {
+      const listArgs = conn.context.negotiatedCaps.includes(BOT_CAP_THREADS)
+        ? {}
+        : { threadId: conn.context.threadId };
+      const res = (await conn.rpc("bot/schedule/list", listArgs)) as {
         schedules?: readonly BotSchedule[];
       };
       if (this.connection !== conn) return [];
@@ -2514,7 +3223,11 @@ export class BotStore {
     const conn = this.connection;
     if (!conn || !conn.isOpen()) throw new BotError("transport/internal", "未连接到 Bot 节点");
     try {
-      const res = (await conn.rpc("bot/schedule/create", args)) as { schedule: BotSchedule };
+      const payload: BotScheduleCreateArgs =
+        !args.threadId && conn.context.negotiatedCaps.includes(BOT_CAP_THREADS) && this.snapshot.active?.activeThreadId
+          ? { ...args, threadId: this.snapshot.active.activeThreadId }
+          : args;
+      const res = (await conn.rpc("bot/schedule/create", payload)) as { schedule: BotSchedule };
       await this.refreshSchedules();
       return res.schedule;
     } catch (error) {
@@ -2764,6 +3477,8 @@ export class BotStore {
     }
     const scope = this.activeCacheScope();
     if (!active?.context || !scope) return;
+    // Persist only the main thread's history to the 96 KiB offline Keystore cache.
+    if (active.activeThreadId && active.activeThreadId !== active.context.threadId) return;
     const pendingId = active.inFlightRequest ? `local:${active.inFlightRequest.requestId}` : null;
     this.options.cache.recordHistory(scope, toHistoryItemsForCache(messages.filter(m => m.messageId !== pendingId)), partial, {
       nodeDisplayName: dirEntry?.nodeDisplayName ?? active.nodeDisplayName,

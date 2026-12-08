@@ -4,6 +4,10 @@
 
 ## Unreleased
 
+- 通用 Personal Agent 底座接入（Phase 1：`bot/v1/memory`、`bot/v1/threads`、`bot/v1/agent-profile`、`bot/v1/skills`）：
+  - `BotStore` 与 `BotCache` 适配单 Bot 多话题、每话题消息/流隔离、14 项新 RPC、12 项中文错误提示与 `memoryEvents` 投影及一键撤销（`BotCache` 维持 96 KiB Keystore 加密总预算与 11 元组退权边界，超预算时优先淘汰可选话题元数据并保护主会话历史）。
+  - `BotChatScreen` 新增顶部轻量话题栏（切换话题 / 新建话题 / 清空当前上下文，`BotThreadsSheet`）以及回复下方「已更新记忆 · 查看 / 撤销」轻提示胶囊（`BotMemoryCapsule`）。
+  - `PersonalBotSettings` 新增 6 套人格预设、8,000 字使用说明（旧节点自动降级为 4,000 字）、自动记忆与 L1 账号记忆继承开关，并新增「我的记忆（L1）/ 本 Bot 记忆（L2）」透明管理页（`BotMemoryScreen`，支持搜索、分类筛选、新建/编辑、置顶/锁定、单删与保留锁定条目的一键清空）及「我的 Skills」管理页（`BotSkillsScreen`，支持只读预览、新建/粘贴 Markdown 导入、编辑删除与单 Bot 开关）。[Bot 架构 §12](../../docs/bot/architecture.md#12-通用-personal-agent-底座phase-1记忆多话题人格编排与只读-skills)
 - 精简 Bots 首页与工作台快捷区的长按菜单，移除「使用说明」「刷新状态」和「更多设置」。首页可直接打开个人 Bot 的「名称与头像」和删除确认面板。[Bot 使用](../../docs/app/usage.md#个人-bot-创建与设置)
 - 修复 Android 新建 Bot 分组时因缺少 Web Crypto 而静默失败的问题。确认后立即展开新分组并将选中的 Bot 移入，已有分组和置顶偏好会在修改前读回。[Bot 分组](../../docs/app/usage.md#bot-分组)
 - 优化 Bot 对话体验、分层命令授权与多 Bot Mac 电脑管控（M4.1）：

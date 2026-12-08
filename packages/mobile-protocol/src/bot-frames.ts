@@ -2,6 +2,7 @@
 import {
   BOT_ALLOWED_ATTACHMENT_MIME_TYPES,
   BOT_CAPABILITY_PACKS,
+  BOT_CAP_AGENT_PROFILE,
   BOT_CAP_CHAT_FEATURES,
   BOT_CAP_RECENT_HISTORY,
   BOT_CAP_TURN_STATUS,
@@ -39,7 +40,6 @@ import {
   checkBotAuthEpoch,
   checkBotBinding,
   checkBotCapabilityPack,
-  checkBotPersonalInstructions,
   checkBotSigned,
   isAccountId,
   isBotBindingId,
@@ -61,6 +61,52 @@ import {
   positiveInt,
   sameBotAudience,
 } from "./bot-contracts.ts";
+import {
+  type BotPersonalSettingsSetArgs,
+  parseBotPersonalSettingsSetArgs,
+} from "./bot-personal.ts";
+import {
+  BOT_CAP_MEMORY,
+  type BotMemoryChangeEvent,
+  type BotMemoryClearArgs,
+  type BotMemoryDeleteArgs,
+  type BotMemoryListArgs,
+  type BotMemorySearchArgs,
+  type BotMemoryUpsertArgs,
+  isBotMemoryChangeEvents,
+  isBotMemoryContext,
+  parseBotMemoryClearArgs,
+  parseBotMemoryDeleteArgs,
+  parseBotMemoryListArgs,
+  parseBotMemorySearchArgs,
+  parseBotMemoryUpsertArgs,
+} from "./bot-memory.ts";
+import {
+  BOT_CAP_THREADS,
+  type BotThreadClearArgs,
+  type BotThreadCreateArgs,
+  type BotThreadDeleteArgs,
+  type BotThreadListArgs,
+  type BotThreadUpdateArgs,
+  isBotThreadsContext,
+  parseBotThreadClearArgs,
+  parseBotThreadCreateArgs,
+  parseBotThreadDeleteArgs,
+  parseBotThreadListArgs,
+  parseBotThreadUpdateArgs,
+} from "./bot-threads.ts";
+import {
+  BOT_CAP_SKILLS,
+  type BotSkillDeleteArgs,
+  type BotSkillGetArgs,
+  type BotSkillListArgs,
+  type BotSkillUpsertArgs,
+  isBotSkillsContext,
+  parseBotSkillDeleteArgs,
+  parseBotSkillGetArgs,
+  parseBotSkillListArgs,
+  parseBotSkillUpsertArgs,
+} from "./bot-skills.ts";
 import {
   BOT_CAP_GOOGLE_CONNECTION,
   type BotGoogleConnectionRequest,
@@ -229,6 +275,7 @@ export interface BotScheduleListArgs {
 }
 
 export interface BotScheduleCreateArgs {
+  readonly threadId?: string;
   readonly name?: string;
   readonly prompt: string;
   readonly cron?: string;
@@ -295,7 +342,21 @@ export interface BotRpcArgsMap {
   "bot/confirm/respond": BotConfirmRespondArgs;
   "bot/model/set": BotModelSetArgs;
   "bot/personal/settings/get": Record<string, never>;
-  "bot/personal/settings/set": { readonly expectedRevision: number; readonly instructions: string };
+  "bot/personal/settings/set": BotPersonalSettingsSetArgs;
+  "bot/memory/list": BotMemoryListArgs;
+  "bot/memory/search": BotMemorySearchArgs;
+  "bot/memory/upsert": BotMemoryUpsertArgs;
+  "bot/memory/delete": BotMemoryDeleteArgs;
+  "bot/memory/clear": BotMemoryClearArgs;
+  "bot/thread/list": BotThreadListArgs;
+  "bot/thread/create": BotThreadCreateArgs;
+  "bot/thread/update": BotThreadUpdateArgs;
+  "bot/thread/clear": BotThreadClearArgs;
+  "bot/thread/delete": BotThreadDeleteArgs;
+  "bot/skill/list": BotSkillListArgs;
+  "bot/skill/get": BotSkillGetArgs;
+  "bot/skill/upsert": BotSkillUpsertArgs;
+  "bot/skill/delete": BotSkillDeleteArgs;
   "bot/google/connection": BotGoogleConnectionRequest;
   "bot/cli/connection": BotCliConnectionRequest;
   "bot/mcp/connection": BotMcpConnectionRequest;
@@ -330,6 +391,20 @@ export const BOT_RPC_METHODS: readonly BotRpcMethod[] = [
   "bot/model/set",
   "bot/personal/settings/get",
   "bot/personal/settings/set",
+  "bot/memory/list",
+  "bot/memory/search",
+  "bot/memory/upsert",
+  "bot/memory/delete",
+  "bot/memory/clear",
+  "bot/thread/list",
+  "bot/thread/create",
+  "bot/thread/update",
+  "bot/thread/clear",
+  "bot/thread/delete",
+  "bot/skill/list",
+  "bot/skill/get",
+  "bot/skill/upsert",
+  "bot/skill/delete",
   "bot/google/connection",
   "bot/cli/connection",
   "bot/mcp/connection",
@@ -435,6 +510,7 @@ export interface BotTurnTerminalFrame {
   readonly assistantMessageId?: string;
   readonly sources?: readonly BotTurnSource[];
   readonly connectorHints?: readonly BotConnectorHint[];
+  readonly memoryEvents?: readonly BotMemoryChangeEvent[];
   readonly usage?: BotTurnUsage;
   readonly deliverables?: readonly BotDeliverableSummary[];
   readonly error?: BotWireError;
@@ -775,7 +851,24 @@ const checkBotChatFeatures: Check = v => platformExact(v, {
 
 const checkBotContextV1: Check = v => {
   if (!isPlainRecord(v)) return false;
-  const { modelEfforts, selectedReasoningEffort, googleConnection, cliConnectors, mcpConnections, mailConnection, computer, chatFeatures, turnStatus, recentHistory, turnSources, ...rest } = v as Record<string, unknown>;
+  const {
+    modelEfforts,
+    selectedReasoningEffort,
+    googleConnection,
+    cliConnectors,
+    mcpConnections,
+    mailConnection,
+    computer,
+    chatFeatures,
+    turnStatus,
+    recentHistory,
+    turnSources,
+    memory,
+    threadsSummary,
+    agentProfile,
+    skills,
+    ...rest
+  } = v as Record<string, unknown>;
   if (!checkBotContextBase(rest)) return false;
   const context = rest as unknown as BotContextV1;
   if (Object.hasOwn(v, "googleConnection") && (googleConnection !== true || !context.negotiatedCaps.includes(BOT_CAP_GOOGLE_CONNECTION))) return false;
@@ -786,6 +879,10 @@ const checkBotContextV1: Check = v => {
   if (Object.hasOwn(v, "turnStatus") && (turnStatus !== true || !context.negotiatedCaps.includes(BOT_CAP_TURN_STATUS))) return false;
   if (Object.hasOwn(v, "recentHistory") && (recentHistory !== true || !context.negotiatedCaps.includes(BOT_CAP_RECENT_HISTORY))) return false;
   if (Object.hasOwn(v, "turnSources") && (turnSources !== true || !context.negotiatedCaps.includes(BOT_CAP_TURN_SOURCES))) return false;
+  if (Object.hasOwn(v, "memory") && (!context.negotiatedCaps.includes(BOT_CAP_MEMORY) || !isBotMemoryContext(memory))) return false;
+  if (Object.hasOwn(v, "threadsSummary") && (!context.negotiatedCaps.includes(BOT_CAP_THREADS) || !isBotThreadsContext(threadsSummary))) return false;
+  if (Object.hasOwn(v, "agentProfile") && (agentProfile !== true || !context.negotiatedCaps.includes(BOT_CAP_AGENT_PROFILE))) return false;
+  if (Object.hasOwn(v, "skills") && (!context.negotiatedCaps.includes(BOT_CAP_SKILLS) || !isBotSkillsContext(skills))) return false;
   if (Object.hasOwn(v, "chatFeatures")) {
     if (!context.negotiatedCaps.includes(BOT_CAP_CHAT_FEATURES) || !checkBotChatFeatures(chatFeatures)) return false;
     const features = chatFeatures as BotChatFeatures;
@@ -1108,10 +1205,95 @@ export function parseBotRpcArgs<M extends BotRpcMethod>(method: M, rawArgs: unkn
     }
 
     case "bot/personal/settings/set": {
-      if (!platformExact(args, { expectedRevision: positiveInt, instructions: checkBotPersonalInstructions })) {
+      const parsed = parseBotPersonalSettingsSetArgs(args);
+      if (!parsed) {
         throw new BotError("protocol/args-invalid", "invalid personal Bot settings");
       }
-      return args as unknown as BotRpcArgsMap[M];
+      return parsed as BotRpcArgsMap[M];
+    }
+
+    case "bot/memory/list": {
+      const parsed = parseBotMemoryListArgs(args);
+      if (!parsed) throw new BotError("protocol/args-invalid", "invalid bot/memory/list args");
+      return parsed as BotRpcArgsMap[M];
+    }
+
+    case "bot/memory/search": {
+      const parsed = parseBotMemorySearchArgs(args);
+      if (!parsed) throw new BotError("protocol/args-invalid", "invalid bot/memory/search args");
+      return parsed as BotRpcArgsMap[M];
+    }
+
+    case "bot/memory/upsert": {
+      const parsed = parseBotMemoryUpsertArgs(args);
+      if (!parsed) throw new BotError("protocol/args-invalid", "invalid bot/memory/upsert args");
+      return parsed as BotRpcArgsMap[M];
+    }
+
+    case "bot/memory/delete": {
+      const parsed = parseBotMemoryDeleteArgs(args);
+      if (!parsed) throw new BotError("protocol/args-invalid", "invalid bot/memory/delete args");
+      return parsed as BotRpcArgsMap[M];
+    }
+
+    case "bot/memory/clear": {
+      const parsed = parseBotMemoryClearArgs(args);
+      if (!parsed) throw new BotError("protocol/args-invalid", "invalid bot/memory/clear args");
+      return parsed as BotRpcArgsMap[M];
+    }
+
+    case "bot/thread/list": {
+      const parsed = parseBotThreadListArgs(args);
+      if (!parsed) throw new BotError("protocol/args-invalid", "invalid bot/thread/list args");
+      return parsed as BotRpcArgsMap[M];
+    }
+
+    case "bot/thread/create": {
+      const parsed = parseBotThreadCreateArgs(args);
+      if (!parsed) throw new BotError("protocol/args-invalid", "invalid bot/thread/create args");
+      return parsed as BotRpcArgsMap[M];
+    }
+
+    case "bot/thread/update": {
+      const parsed = parseBotThreadUpdateArgs(args);
+      if (!parsed) throw new BotError("protocol/args-invalid", "invalid bot/thread/update args");
+      return parsed as BotRpcArgsMap[M];
+    }
+
+    case "bot/thread/clear": {
+      const parsed = parseBotThreadClearArgs(args);
+      if (!parsed) throw new BotError("protocol/args-invalid", "invalid bot/thread/clear args");
+      return parsed as BotRpcArgsMap[M];
+    }
+
+    case "bot/thread/delete": {
+      const parsed = parseBotThreadDeleteArgs(args);
+      if (!parsed) throw new BotError("protocol/args-invalid", "invalid bot/thread/delete args");
+      return parsed as BotRpcArgsMap[M];
+    }
+
+    case "bot/skill/list": {
+      const parsed = parseBotSkillListArgs(args);
+      if (!parsed) throw new BotError("protocol/args-invalid", "invalid bot/skill/list args");
+      return parsed as BotRpcArgsMap[M];
+    }
+
+    case "bot/skill/get": {
+      const parsed = parseBotSkillGetArgs(args);
+      if (!parsed) throw new BotError("protocol/args-invalid", "invalid bot/skill/get args");
+      return parsed as BotRpcArgsMap[M];
+    }
+
+    case "bot/skill/upsert": {
+      const parsed = parseBotSkillUpsertArgs(args);
+      if (!parsed) throw new BotError("protocol/args-invalid", "invalid bot/skill/upsert args");
+      return parsed as BotRpcArgsMap[M];
+    }
+
+    case "bot/skill/delete": {
+      const parsed = parseBotSkillDeleteArgs(args);
+      if (!parsed) throw new BotError("protocol/args-invalid", "invalid bot/skill/delete args");
+      return parsed as BotRpcArgsMap[M];
     }
 
     case "bot/google/connection": {
@@ -1176,8 +1358,11 @@ export function parseBotRpcArgs<M extends BotRpcMethod>(method: M, rawArgs: unkn
     }
 
     case "bot/schedule/create": {
-      if (!checkOptionalKeys(args, ["name", "prompt", "cron", "runAt", "endAt", "timezone", "status"])) {
+      if (!checkOptionalKeys(args, ["threadId", "name", "prompt", "cron", "runAt", "endAt", "timezone", "status"])) {
         throw new BotError("protocol/args-invalid", "unexpected field in bot/schedule/create");
+      }
+      if (args.threadId !== undefined && !isNonEmptyString(args.threadId, 256)) {
+        throw new BotError("protocol/args-invalid", "invalid threadId");
       }
       if (!isNonEmptyString(args.prompt, 8_000)) {
         throw new BotError("protocol/args-invalid", "invalid schedule prompt");
@@ -1636,6 +1821,7 @@ export function parseBotServerFrame(
           "assistantMessageId",
           "sources",
           "connectorHints",
+          "memoryEvents",
           "usage",
           "deliverables",
           "error",
@@ -1653,6 +1839,7 @@ export function parseBotServerFrame(
           (typeof snap.assistantMessageId !== "string" || !ID_TOKEN_RE.test(snap.assistantMessageId))) ||
         (snap.sources !== undefined && !isBotTurnSources(snap.sources)) ||
         (snap.connectorHints !== undefined && !isBotConnectorHints(snap.connectorHints)) ||
+        (snap.memoryEvents !== undefined && !isBotMemoryChangeEvents(snap.memoryEvents)) ||
         (snap.usage !== undefined && !checkBotTurnUsage(snap.usage)) ||
         (snap.deliverables !== undefined &&
           !checkArray<BotDeliverableSummary>(checkBotDeliverableSummary, d => d.deliverableId, 64)(

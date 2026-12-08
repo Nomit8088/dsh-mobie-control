@@ -1,13 +1,15 @@
 import { type BotActiveTurnSnapshot, type BotTurnTerminalStatus } from "@dsh-mobile/protocol";
-import { type BotAdmissionController } from "./admission.ts";
+import { type BotAdmissionController, type BotAuthenticatedSession } from "./admission.ts";
 import type { BotSandboxFs } from "./capabilities/sandbox-fs.ts";
 import type { BotCliConnections } from "./cli-connections.ts";
 import type { ComputerBridgeServer } from "./computer-bridge.ts";
+import type { BotConnectorStatusRegistry } from "./connector-status.ts";
 import type { BotEngine } from "./engine/types.ts";
 import type { BotGoogleConnections } from "./google-connections.ts";
 import type { BotMailConnections } from "./mail-connections.ts";
 import type { BotMcpConnections } from "./mcp-connections.ts";
 import { type BotLedger } from "./ledger.ts";
+import type { BotSkillManager } from "./skills.ts";
 export interface BotWssServerOptions {
     readonly admission: BotAdmissionController;
     readonly engine: BotEngine;
@@ -27,6 +29,9 @@ export interface BotWssServerOptions {
     readonly mcp?: BotMcpConnections;
     readonly mail?: BotMailConnections;
     readonly computer?: ComputerBridgeServer;
+    readonly skills?: BotSkillManager;
+    readonly connectorStatusRegistry?: BotConnectorStatusRegistry;
+    readonly isSkillConnectorAuthorized?: (connectorId: string, session: BotAuthenticatedSession) => boolean;
     readonly onTurnTerminal?: (event: {
         readonly botId: string;
         readonly accountId: string;
@@ -96,6 +101,8 @@ export declare class BotWssServer {
     private revokeConnection;
     private sweepConnections;
     private onClientMessage;
+    private resolveSessionThreadId;
+    private buildSkillPermissionContext;
     private handleRpc;
     private rpcTurnSend;
     private registerTurnBuffer;

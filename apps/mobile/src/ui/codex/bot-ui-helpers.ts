@@ -10,7 +10,9 @@ import {
   type BotComputerExecPolicy,
   type BotComputerStateMode,
   type BotContextV1,
+  type BotMemoryCategory,
   type BotPendingConfirmation,
+  type BotPersonaPreset,
   type BotSchedule,
 } from "@dsh-mobile/protocol";
 import type { BotToolActivity } from "../../store/bot-store.ts";
@@ -72,6 +74,62 @@ export function humanizeBotComputerError(code: string, fallback?: string, ownerB
     default:
       return fallback || "Mac 电脑控制操作失败，请稍后重试。";
   }
+}
+
+export const BOT_PERSONA_PRESET_OPTIONS: readonly {
+  readonly value: BotPersonaPreset;
+  readonly label: string;
+  readonly description: string;
+}[] = [
+  {
+    value: "default",
+    label: "默认自然",
+    description: "温和、直接、有条理，像可靠的个人助理一样交流。",
+  },
+  {
+    value: "companion",
+    label: "随和陪伴",
+    description: "轻松亲切、少一点公文味，适合日常聊天、规划与思考整理。",
+  },
+  {
+    value: "assistant",
+    label: "高效助理",
+    description: "先给结论与下一步行动清单，聚焦推进事项与落地执行。",
+  },
+  {
+    value: "expert",
+    label: "严谨专家",
+    description: "重视依据、边界条件与风险提示，适合技术或专业分析。",
+  },
+  {
+    value: "concise",
+    label: "极简直给",
+    description: "能一句话说清绝不展开，默认精炼短句与要点。",
+  },
+  {
+    value: "custom",
+    label: "完全自定义",
+    description: "不附加预设人格模板，仅遵循你的自定义指令与节点安全边界。",
+  },
+] as const;
+
+export function formatPersonaPresetLabel(preset?: BotPersonaPreset): string {
+  const effective = preset ?? "default";
+  return BOT_PERSONA_PRESET_OPTIONS.find(option => option.value === effective)?.label ?? "默认自然";
+}
+
+export const BOT_MEMORY_CATEGORY_LABELS: Readonly<Record<BotMemoryCategory, string>> = {
+  profile: "个人画像",
+  preference: "偏好风格",
+  fact: "事实背景",
+  project: "项目进展",
+  workflow: "工作流程",
+  rule: "固定规则",
+  other: "其他",
+};
+
+export function formatBotMemoryCategory(category: BotMemoryCategory): string {
+  return BOT_MEMORY_CATEGORY_LABELS[category] ?? "其他";
 }
 
 export const BOT_COMPUTER_EXEC_POLICY_OPTIONS: readonly {
@@ -422,6 +480,45 @@ export function humanizeBotTool(tool: Pick<BotToolActivity, "toolName" | "phase"
     };
   }
 
+  if (name === "bot_memory_search") {
+    return {
+      kind: "tool",
+      label: tool.phase === "completed" ? "已检索长期记忆" : tool.phase === "failed" ? "检索记忆未完成" : "正在检索长期记忆",
+      ...(summary ? { detail: summary } : {}),
+      blocked,
+    };
+  }
+  if (name === "bot_memory_save" || name === "bot_memory_update" || name === "bot_memory_delete") {
+    const actionLabel =
+      name === "bot_memory_delete" ? "删除记忆" : name === "bot_memory_update" ? "更新记忆" : "记录记忆";
+    return {
+      kind: "tool",
+      label:
+        tool.phase === "completed"
+          ? `已${actionLabel}`
+          : tool.phase === "failed"
+            ? blocked ? "记忆写入已被安全护栏拦截" : `${actionLabel}未完成`
+            : `正在${actionLabel}`,
+      ...(summary ? { detail: summary } : {}),
+      blocked,
+    };
+  }
+  if (name === "bot_history_search") {
+    return {
+      kind: "tool",
+      label: tool.phase === "completed" ? "已回查早期对话" : tool.phase === "failed" ? "回查早期对话未完成" : "正在回查早期对话",
+      ...(summary ? { detail: summary } : {}),
+      blocked,
+    };
+  }
+  if (name === "bot_skill_read") {
+    return {
+      kind: "tool",
+      label: tool.phase === "completed" ? "已读取 Skill 指南" : tool.phase === "failed" ? "读取 Skill 未完成" : "正在读取 Skill 指南",
+      ...(summary ? { detail: summary } : {}),
+      blocked,
+    };
+  }
   if (name.includes("screenshot")) {
     return {
       kind: "web",

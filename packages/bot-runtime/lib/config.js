@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { BOT_ALLOWED_ATTACHMENT_MIME_TYPES, BOT_DEFAULT_LIMITS, BOT_MODEL_INPUT_MODALITIES, BOT_QUOTA_BOUNDS, BOT_REASONING_EFFORTS, BotError, DEFAULT_BOT_ACCOUNT_QUOTAS, isBotNodeId, isPlatformAccountId, isPlatformBase64url, isPublicPlatformOrigin, parseBotModelMetadata, parseBotSocketUrl, } from "@dsh-mobile/protocol";
+import { BOT_ALLOWED_ATTACHMENT_MIME_TYPES, BOT_DEFAULT_LIMITS, BOT_MEMORY_DEFAULT_LIMIT, BOT_MODEL_INPUT_MODALITIES, BOT_QUOTA_BOUNDS, BOT_REASONING_EFFORTS, BOT_SKILL_DEFAULT_MAX_PER_ACCOUNT, BOT_THREAD_MAX_PER_BOT, BotError, DEFAULT_BOT_ACCOUNT_QUOTAS, isBotNodeId, isPlatformAccountId, isPlatformBase64url, isPublicPlatformOrigin, parseBotModelMetadata, parseBotSocketUrl, } from "@dsh-mobile/protocol";
 export const DEFAULT_MAX_DAILY_SEARCHES = DEFAULT_BOT_ACCOUNT_QUOTAS.maxDailySearches;
 export const DEFAULT_MAX_DAILY_BROWSER_PAGES = DEFAULT_BOT_ACCOUNT_QUOTAS.maxDailyBrowserPages;
 export const DEFAULT_BOT_ACTOR_QUOTAS = DEFAULT_BOT_ACCOUNT_QUOTAS;
@@ -24,6 +24,23 @@ export const DEFAULT_COMPUTER_INTERNAL_LISTEN_HOST = "127.0.0.1";
 export const DEFAULT_COMPUTER_INTERNAL_LISTEN_PORT = 8789;
 export const DEFAULT_COMPUTER_MAX_STEPS = 30;
 export const DEFAULT_COMPUTER_MAX_IMAGE_HISTORY_STEPS = 3;
+export const DEFAULT_BOT_MAX_STEPS = 30;
+export const MAX_BOT_MAX_STEPS = 50;
+export const DEFAULT_BOT_MEMORY_CONFIG = {
+    maxAccountMemories: BOT_MEMORY_DEFAULT_LIMIT,
+    maxBotMemories: BOT_MEMORY_DEFAULT_LIMIT,
+    hotWindowTokens: 40_000,
+    hotMaxMessages: 200,
+    pinnedBudgetTokens: 1_800,
+    recallTopK: 8,
+    autoExtract: true,
+};
+export const DEFAULT_BOT_SKILLS_CONFIG = {
+    maxPrivatePerAccount: BOT_SKILL_DEFAULT_MAX_PER_ACCOUNT,
+};
+export const DEFAULT_BOT_THREADS_CONFIG = {
+    maxPerBot: BOT_THREAD_MAX_PER_BOT,
+};
 export function resolveBotBaseSystemPrompt(config) {
     const custom = config.systemPrompt?.trim();
     return custom && custom.length > 0 ? custom : DEFAULT_BOT_SYSTEM_PROMPT;
@@ -237,6 +254,35 @@ export function resolveBotComputerConfig(config, env = process.env) {
         execEnabled: raw.execEnabled ?? true,
     };
 }
+export function resolveBotDefaultMaxSteps(config, override) {
+    const candidate = override ?? config.defaultMaxSteps ?? DEFAULT_BOT_MAX_STEPS;
+    return Math.min(MAX_BOT_MAX_STEPS, Math.max(1, Math.floor(candidate)));
+}
+export function resolveBotMemoryConfig(config) {
+    const raw = config.memory ?? {};
+    return {
+        maxAccountMemories: raw.maxAccountMemories ?? DEFAULT_BOT_MEMORY_CONFIG.maxAccountMemories,
+        maxBotMemories: raw.maxBotMemories ?? DEFAULT_BOT_MEMORY_CONFIG.maxBotMemories,
+        hotWindowTokens: raw.hotWindowTokens ?? DEFAULT_BOT_MEMORY_CONFIG.hotWindowTokens,
+        hotMaxMessages: raw.hotMaxMessages ?? DEFAULT_BOT_MEMORY_CONFIG.hotMaxMessages,
+        pinnedBudgetTokens: raw.pinnedBudgetTokens ?? DEFAULT_BOT_MEMORY_CONFIG.pinnedBudgetTokens,
+        recallTopK: raw.recallTopK ?? DEFAULT_BOT_MEMORY_CONFIG.recallTopK,
+        autoExtract: raw.autoExtract ?? DEFAULT_BOT_MEMORY_CONFIG.autoExtract,
+    };
+}
+export function resolveBotSkillsConfig(config) {
+    const raw = config.skills ?? {};
+    return {
+        ...(raw.publicDir !== undefined ? { publicDir: raw.publicDir } : {}),
+        maxPrivatePerAccount: raw.maxPrivatePerAccount ?? DEFAULT_BOT_SKILLS_CONFIG.maxPrivatePerAccount,
+    };
+}
+export function resolveBotThreadsConfig(config) {
+    const raw = config.threads ?? {};
+    return {
+        maxPerBot: raw.maxPerBot ?? DEFAULT_BOT_THREADS_CONFIG.maxPerBot,
+    };
+}
 export function resolveBotBrowserConfig(config) {
     const raw = config.browser ?? {};
     const enabled = raw.enabled ?? false;
@@ -347,6 +393,46 @@ export function validateBotRuntimeConfig(config) {
     }
     if (config.systemPrompt !== undefined && (typeof config.systemPrompt !== "string" || config.systemPrompt.trim().length === 0)) {
         throw new BotError("protocol/args-invalid", "systemPrompt must be a non-empty string when provided");
+    }
+    if (config.defaultMaxSteps !== undefined &&
+        (!isPositiveFiniteInt(config.defaultMaxSteps) || config.defaultMaxSteps > MAX_BOT_MAX_STEPS)) {
+        throw new BotError("protocol/args-invalid", `defaultMaxSteps must be an integer in [1, ${MAX_BOT_MAX_STEPS}]`);
+    }
+    if (config.memory !== undefined) {
+        if (!config.memory || typeof config.memory !== "object" || Array.isArray(config.memory)) {
+            throw new BotError("protocol/args-invalid", "memory config must be an object");
+        }
+        const m = resolveBotMemoryConfig(config);
+        if (!isPositiveFiniteInt(m.maxAccountMemories) || m.maxAccountMemories > 5_000 ||
+            !isPositiveFiniteInt(m.maxBotMemories) || m.maxBotMemories > 5_000 ||
+            !isPositiveFiniteInt(m.hotWindowTokens) || m.hotWindowTokens < 256 || m.hotWindowTokens > 256_000 ||
+            !isPositiveFiniteInt(m.hotMaxMessages) || m.hotMaxMessages < 8 || m.hotMaxMessages > 1_000 ||
+            !isPositiveFiniteInt(m.pinnedBudgetTokens) || m.pinnedBudgetTokens < 256 || m.pinnedBudgetTokens > 16_000 ||
+            typeof m.recallTopK !== "number" || !Number.isSafeInteger(m.recallTopK) || m.recallTopK < 0 || m.recallTopK > 50 ||
+            typeof m.autoExtract !== "boolean") {
+            throw new BotError("protocol/args-invalid", "memory config contains invalid limits");
+        }
+    }
+    if (config.skills !== undefined) {
+        if (!config.skills || typeof config.skills !== "object" || Array.isArray(config.skills)) {
+            throw new BotError("protocol/args-invalid", "skills config must be an object");
+        }
+        const s = resolveBotSkillsConfig(config);
+        if (s.publicDir !== undefined && (typeof s.publicDir !== "string" || s.publicDir.trim().length === 0)) {
+            throw new BotError("protocol/args-invalid", "skills.publicDir must be a non-empty string when provided");
+        }
+        if (!isPositiveFiniteInt(s.maxPrivatePerAccount) || s.maxPrivatePerAccount > 512) {
+            throw new BotError("protocol/args-invalid", "skills.maxPrivatePerAccount must be an integer in [1, 512]");
+        }
+    }
+    if (config.threads !== undefined) {
+        if (!config.threads || typeof config.threads !== "object" || Array.isArray(config.threads)) {
+            throw new BotError("protocol/args-invalid", "threads config must be an object");
+        }
+        const t = resolveBotThreadsConfig(config);
+        if (!isPositiveFiniteInt(t.maxPerBot) || t.maxPerBot > 500) {
+            throw new BotError("protocol/args-invalid", "threads.maxPerBot must be an integer in [1, 500]");
+        }
     }
     if (config.maxQuotas !== undefined) {
         if (!config.maxQuotas || typeof config.maxQuotas !== "object" || Array.isArray(config.maxQuotas)) {

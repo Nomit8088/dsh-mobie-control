@@ -20,11 +20,13 @@ import {
   BotError,
   botMainThreadId,
   botValueCanonicalJson,
+  checkBotPersonalLegacyInstructions,
   encodeBotFrame,
   parseBotClientFrame,
   toBotWireError,
   type BotAccessRevokedFrame,
   type BotAccessRevokedReason,
+  type BotAccountPermissions,
   type BotActiveTurnSnapshot,
   type BotAuthEpoch,
   type BotCliConnector,
@@ -46,11 +48,13 @@ import {
 import type { BotSandboxFs } from "./capabilities/sandbox-fs.ts";
 import type { BotCliConnections } from "./cli-connections.ts";
 import type { ComputerBridgeServer } from "./computer-bridge.ts";
+import type { BotConnectorStatusRegistry } from "./connector-status.ts";
 import type { BotAccessRequirement, BotEngine, BotStreamEvent } from "./engine/types.ts";
 import type { BotGoogleConnections } from "./google-connections.ts";
 import type { BotMailConnections } from "./mail-connections.ts";
 import type { BotMcpConnections } from "./mcp-connections.ts";
 import { TURN_NOT_DISPATCHED_ERROR_CODE, type BotLedger } from "./ledger.ts";
+import type { BotSkillManager, BotSkillPermissionContext } from "./skills.ts";
 
 export interface BotWssServerOptions {
   readonly admission: BotAdmissionController;
@@ -71,6 +75,9 @@ export interface BotWssServerOptions {
   readonly mcp?: BotMcpConnections;
   readonly mail?: BotMailConnections;
   readonly computer?: ComputerBridgeServer;
+  readonly skills?: BotSkillManager;
+  readonly connectorStatusRegistry?: BotConnectorStatusRegistry;
+  readonly isSkillConnectorAuthorized?: (connectorId: string, session: BotAuthenticatedSession) => boolean;
   readonly onTurnTerminal?: (event: {
     readonly botId: string;
     readonly accountId: string;
@@ -422,19 +429,39 @@ export class BotWssServer {
     });
   }
 
-  private sendFrame(conn: ConnectionContext, frame: BotServerFrame, withoutSources?: () => BotServerFrame): boolean {
+  private sendFrame(conn: ConnectionContext, frame: BotServerFrame, fallbackFrame?: () => BotServerFrame): boolean {
     if (conn.closed || conn.ws.readyState !== WebSocket.OPEN) return false;
     try {
-      if (frame.t === "bot/turn/terminal" &&
-          (frame.sources !== undefined || frame.connectorHints !== undefined || frame.assistantMessageId !== undefined)) {
-        const { sources, connectorHints, assistantMessageId, ...plainTerminal } = frame;
-        withoutSources = () => plainTerminal;
-      }
       const supportsSources = conn.session?.context.turnSources === true;
-      let payload = encodeBotFrame(withoutSources && !supportsSources ? withoutSources() : frame);
-      if (withoutSources && supportsSources &&
-          Buffer.byteLength(payload, "utf8") > Math.min(this.#maxFrameBytes, BOT_DEFAULT_LIMITS.maxFrameBytes)) {
-        payload = encodeBotFrame(withoutSources());
+      const supportsMemory = conn.session?.context.memory?.enabled === true;
+      let effectiveFrame: BotServerFrame = frame;
+      let fallback = fallbackFrame;
+
+      if (frame.t === "bot/turn/terminal") {
+        const hasSourceMeta =
+          frame.sources !== undefined ||
+          frame.connectorHints !== undefined ||
+          frame.assistantMessageId !== undefined;
+        const hasMemoryEvents = frame.memoryEvents !== undefined;
+        if (hasSourceMeta || hasMemoryEvents) {
+          const { sources, connectorHints, assistantMessageId, memoryEvents, ...plainTerminal } = frame;
+          effectiveFrame = {
+            ...plainTerminal,
+            ...(supportsSources && sources !== undefined ? { sources } : {}),
+            ...(supportsSources && connectorHints !== undefined ? { connectorHints } : {}),
+            ...(supportsSources && assistantMessageId !== undefined ? { assistantMessageId } : {}),
+            ...(supportsMemory && memoryEvents !== undefined ? { memoryEvents } : {}),
+          };
+          fallback = () => plainTerminal;
+        }
+      }
+
+      let payload = encodeBotFrame(effectiveFrame);
+      if (
+        fallback &&
+        Buffer.byteLength(payload, "utf8") > Math.min(this.#maxFrameBytes, BOT_DEFAULT_LIMITS.maxFrameBytes)
+      ) {
+        payload = encodeBotFrame(fallback());
       }
       conn.ws.send(payload);
       return true;
@@ -907,6 +934,62 @@ export class BotWssServer {
     }
   }
 
+  private resolveSessionThreadId(session: BotAuthenticatedSession, requestedThreadId?: string): string {
+    const mainThread = botMainThreadId(session.botId, session.accountId);
+    if (!requestedThreadId || requestedThreadId === mainThread) {
+      return mainThread;
+    }
+    if (!session.context.threadsSummary) {
+      throw new BotError("permission/denied", "cannot access another thread");
+    }
+    return this.#ledger.threads.resolveOwnedThread(
+      session.botId,
+      session.accountId,
+      requestedThreadId,
+      this.#now(),
+    ).threadId;
+  }
+
+  private buildSkillPermissionContext(
+    session: BotAuthenticatedSession,
+    livePerms?: BotAccountPermissions,
+  ): BotSkillPermissionContext {
+    const configured = new Set<string>();
+    if (this.#options.google) configured.add("google");
+    if (this.#options.cli) {
+      for (const c of BOT_CLI_CONNECTORS) {
+        if (this.#options.cli.isConfigured(c)) configured.add(c);
+      }
+    }
+    if (this.#options.mail) {
+      for (const p of BOT_MAIL_PROVIDERS) {
+        if (this.#options.mail.isConfigured(p)) {
+          configured.add(p);
+          configured.add("mail");
+        }
+      }
+    }
+    if (this.#options.mcp) configured.add("mcp");
+    const effectivePerms: BotAccountPermissions = livePerms
+      ? {
+          search: session.scope.permissions.search && livePerms.search,
+          browser: session.scope.permissions.browser && livePerms.browser,
+          schedules: session.scope.permissions.schedules && livePerms.schedules,
+          connectors: session.scope.permissions.connectors && livePerms.connectors,
+          ...(session.scope.permissions.computer === true && livePerms.computer === true ? { computer: true } : {}),
+        }
+      : session.scope.permissions;
+    return {
+      accountId: session.accountId,
+      botId: session.botId,
+      permissions: effectivePerms,
+      configuredConnectors: configured,
+      ...(this.#options.isSkillConnectorAuthorized
+        ? { isConnectorAuthorized: (id: string) => this.#options.isSkillConnectorAuthorized!(id, session) }
+        : {}),
+    };
+  }
+
   private async handleRpc(
     conn: ConnectionContext,
     session: BotAuthenticatedSession,
@@ -926,11 +1009,238 @@ export class BotWssServer {
       let value: unknown;
       switch (frame.method) {
         case "bot/personal/settings/get":
-          value = this.#ledger.getPersonalSettings(session.botId, session.accountId);
+          value = session.context.agentProfile
+            ? this.#ledger.getPersonalSettingsProfile(session.botId, session.accountId)
+            : this.#ledger.getPersonalSettings(session.botId, session.accountId);
           break;
-        case "bot/personal/settings/set":
-          value = this.#ledger.setPersonalSettings(session.botId, session.accountId, frame.args.expectedRevision, frame.args.instructions);
+        case "bot/personal/settings/set": {
+          if (session.context.agentProfile) {
+            value = this.#ledger.setPersonalSettingsProfile(session.botId, session.accountId, frame.args);
+          } else {
+            const hasExtended =
+              frame.args.personaPreset !== undefined ||
+              frame.args.memoryEnabled !== undefined ||
+              frame.args.inheritAccountMemory !== undefined ||
+              frame.args.disabledSkillIds !== undefined;
+            if (hasExtended) {
+              throw new BotError("capability/unavailable", "agent profile settings were not negotiated");
+            }
+            if (
+              frame.args.instructions === undefined ||
+              !checkBotPersonalLegacyInstructions(frame.args.instructions)
+            ) {
+              throw new BotError("protocol/args-invalid", "invalid personal Bot settings");
+            }
+            value = this.#ledger.setPersonalSettings(
+              session.botId,
+              session.accountId,
+              frame.args.expectedRevision,
+              frame.args.instructions,
+            );
+          }
           break;
+        }
+        case "bot/memory/list": {
+          if (!session.context.memory?.enabled) {
+            throw new BotError("capability/unavailable", "memory capability was not negotiated");
+          }
+          const listed = this.#ledger.memories.list({
+            scope: frame.args.scope,
+            accountId: session.accountId,
+            botId: frame.args.scope === "bot" ? session.botId : undefined,
+            category: frame.args.category,
+            pinnedOnly: frame.args.pinnedOnly,
+            limit: frame.args.limit,
+            offset: frame.args.offset,
+          });
+          value = { scope: frame.args.scope, ...listed };
+          break;
+        }
+        case "bot/memory/search": {
+          if (!session.context.memory?.enabled) {
+            throw new BotError("capability/unavailable", "memory capability was not negotiated");
+          }
+          const items = this.#ledger.memories.search({
+            scope: frame.args.scope ?? "all",
+            accountId: session.accountId,
+            botId: session.botId,
+            query: frame.args.query,
+            category: frame.args.category,
+            limit: frame.args.limit,
+            includeAccountScope: true,
+          });
+          value = { items };
+          break;
+        }
+        case "bot/memory/upsert": {
+          if (!session.context.memory?.enabled) {
+            throw new BotError("capability/unavailable", "memory capability was not negotiated");
+          }
+          const res = this.#ledger.memories.upsert({
+            scope: frame.args.scope,
+            accountId: session.accountId,
+            botId: frame.args.scope === "bot" ? session.botId : undefined,
+            memoryId: frame.args.memoryId,
+            category: frame.args.category,
+            key: frame.args.key,
+            content: frame.args.content,
+            tags: frame.args.tags,
+            pinned: frame.args.pinned,
+            locked: frame.args.locked,
+            source: "explicit",
+            actor: "user",
+            maxPerScope: session.context.memory.maxPerScope,
+            now: this.#now(),
+          });
+          value = { item: res.item, created: res.created };
+          break;
+        }
+        case "bot/memory/delete": {
+          if (!session.context.memory?.enabled) {
+            throw new BotError("capability/unavailable", "memory capability was not negotiated");
+          }
+          const res = this.#ledger.memories.delete({
+            scope: frame.args.scope,
+            accountId: session.accountId,
+            botId: frame.args.scope === "bot" ? session.botId : undefined,
+            memoryId: frame.args.memoryId,
+            actor: "user",
+          });
+          value = { scope: frame.args.scope, memoryId: frame.args.memoryId, deleted: res.deleted };
+          break;
+        }
+        case "bot/memory/clear": {
+          if (!session.context.memory?.enabled) {
+            throw new BotError("capability/unavailable", "memory capability was not negotiated");
+          }
+          const deletedCount = this.#ledger.memories.clear({
+            scope: frame.args.scope,
+            accountId: session.accountId,
+            botId: frame.args.scope === "bot" ? session.botId : undefined,
+            includeLocked: frame.args.includeLocked,
+          });
+          value = { scope: frame.args.scope, deletedCount };
+          break;
+        }
+        case "bot/thread/list": {
+          if (!session.context.threadsSummary) {
+            throw new BotError("capability/unavailable", "threads capability was not negotiated");
+          }
+          const threads = this.#engine.listThreads
+            ? await this.#engine.listThreads(session.scope, frame.args)
+            : this.#ledger.threads.listThreads(session.botId, session.accountId, {
+                ...frame.args,
+                now: this.#now(),
+              });
+          value = { threads };
+          break;
+        }
+        case "bot/thread/create": {
+          if (!session.context.threadsSummary) {
+            throw new BotError("capability/unavailable", "threads capability was not negotiated");
+          }
+          const thread = this.#engine.createThread
+            ? await this.#engine.createThread(session.scope, frame.args.title)
+            : this.#ledger.threads.createThread(
+                session.botId,
+                session.accountId,
+                frame.args.title,
+                undefined,
+                this.#now(),
+              );
+          value = { thread };
+          break;
+        }
+        case "bot/thread/update": {
+          if (!session.context.threadsSummary) {
+            throw new BotError("capability/unavailable", "threads capability was not negotiated");
+          }
+          const { threadId, ...patch } = frame.args;
+          const thread = this.#engine.updateThread
+            ? await this.#engine.updateThread(session.scope, threadId, patch)
+            : this.#ledger.threads.updateThread(session.botId, session.accountId, threadId, patch, this.#now());
+          value = { thread };
+          break;
+        }
+        case "bot/thread/clear": {
+          if (!session.context.threadsSummary) {
+            throw new BotError("capability/unavailable", "threads capability was not negotiated");
+          }
+          if (this.#engine.clearThread) {
+            value = await this.#engine.clearThread(session.scope, frame.args.threadId);
+          } else {
+            const cleared = this.#ledger.threads.clearThreadData(
+              session.botId,
+              session.accountId,
+              frame.args.threadId,
+              this.#now(),
+            );
+            value = { thread: cleared.thread, clearedMessages: cleared.clearedIndexCount };
+          }
+          break;
+        }
+        case "bot/thread/delete": {
+          if (!session.context.threadsSummary) {
+            throw new BotError("capability/unavailable", "threads capability was not negotiated");
+          }
+          if (this.#engine.deleteThread) {
+            await this.#engine.deleteThread(session.scope, frame.args.threadId);
+          } else {
+            if (this.#ledger.countActiveSchedulesForThread(session.botId, session.accountId, frame.args.threadId) > 0) {
+              throw new BotError("thread/has-active-schedules");
+            }
+            this.#ledger.threads.deleteThreadRecord(
+              session.botId,
+              session.accountId,
+              frame.args.threadId,
+              this.#now(),
+            );
+          }
+          value = { threadId: frame.args.threadId, deleted: true };
+          break;
+        }
+        case "bot/skill/list": {
+          if (!session.context.skills || !this.#options.skills) {
+            throw new BotError("capability/unavailable", "skills capability was not negotiated");
+          }
+          const profile = this.#ledger.getPersonalSettingsProfile(session.botId, session.accountId);
+          const skillCtx = this.buildSkillPermissionContext(session, livePerms);
+          value = this.#options.skills.listForBot(skillCtx, profile.disabledSkillIds, frame.args);
+          break;
+        }
+        case "bot/skill/get": {
+          if (!session.context.skills || !this.#options.skills) {
+            throw new BotError("capability/unavailable", "skills capability was not negotiated");
+          }
+          const profile = this.#ledger.getPersonalSettingsProfile(session.botId, session.accountId);
+          const skillCtx = this.buildSkillPermissionContext(session, livePerms);
+          value = {
+            skill: this.#options.skills.getSkill(
+              skillCtx,
+              profile.disabledSkillIds,
+              frame.args.slug,
+              frame.args.source,
+            ),
+          };
+          break;
+        }
+        case "bot/skill/upsert": {
+          if (!session.context.skills || !this.#options.skills) {
+            throw new BotError("capability/unavailable", "skills capability was not negotiated");
+          }
+          const profile = this.#ledger.getPersonalSettingsProfile(session.botId, session.accountId);
+          const skillCtx = this.buildSkillPermissionContext(session, livePerms);
+          value = this.#options.skills.upsertPrivateSkill(skillCtx, profile.disabledSkillIds, frame.args);
+          break;
+        }
+        case "bot/skill/delete": {
+          if (!session.context.skills || !this.#options.skills) {
+            throw new BotError("capability/unavailable", "skills capability was not negotiated");
+          }
+          const deleted = this.#options.skills.deletePrivateSkill(session.accountId, frame.args.slug);
+          value = { slug: frame.args.slug, deleted };
+          break;
+        }
         case "bot/google/connection":
           if (!this.#options.google || !session.context.googleConnection || !session.scope.permissions.connectors || !livePerms?.connectors) {
             throw new BotError("capability/unavailable");
@@ -956,7 +1266,7 @@ export class BotWssServer {
           value = await this.#options.mail.request(session, frame.args);
           break;
         case "bot/turn/send":
-          value = await this.rpcTurnSend(conn, session, frame.args);
+          value = await this.rpcTurnSend(conn, session, frame.args, livePerms);
           break;
         case "bot/turn/cancel":
           await this.rpcTurnCancel(session, frame.args);
@@ -969,18 +1279,36 @@ export class BotWssServer {
           value = this.rpcTurnStatus(session, frame.args);
           break;
         case "bot/history": {
-          if (frame.args.threadId && frame.args.threadId !== session.scope.threadId) {
-            throw new BotError("permission/denied", "cannot access another thread");
-          }
+          const targetThreadId = this.resolveSessionThreadId(session, frame.args.threadId);
           if (frame.args.order === "recent" && !session.context.recentHistory) {
             throw new BotError("capability/unavailable", "recent history was not negotiated");
           }
-          const page = await this.#engine.listHistory(session.scope, frame.args.cursor, frame.args.limit, frame.args.order);
-          const response = { t: "res", id: frame.id, ok: true, value: page } as const;
-          const hasSources = page.items.some(item => item.sources !== undefined || item.connectorHints !== undefined);
-          this.sendFrame(conn, response, hasSources ? () => ({
+          const historyScope = targetThreadId === session.scope.threadId
+            ? session.scope
+            : { ...session.scope, threadId: targetThreadId };
+          const page = await this.#engine.listHistory(historyScope, frame.args.cursor, frame.args.limit, frame.args.order);
+          const supportsSources = session.context.turnSources === true;
+          const supportsMemory = session.context.memory?.enabled === true;
+          const filteredItems = page.items.map(item => {
+            const { sources, connectorHints, memoryEvents, ...plain } = item;
+            return {
+              ...plain,
+              ...(supportsSources && sources !== undefined ? { sources } : {}),
+              ...(supportsSources && connectorHints !== undefined ? { connectorHints } : {}),
+              ...(supportsMemory && memoryEvents !== undefined ? { memoryEvents } : {}),
+            };
+          });
+          const filteredPage = { ...page, items: filteredItems };
+          const response = { t: "res", id: frame.id, ok: true, value: filteredPage } as const;
+          const hasOptionalMeta = filteredItems.some(
+            item => item.sources !== undefined || item.connectorHints !== undefined || item.memoryEvents !== undefined,
+          );
+          this.sendFrame(conn, response, hasOptionalMeta ? () => ({
             ...response,
-            value: { ...page, items: page.items.map(({ sources, connectorHints, ...item }) => item) },
+            value: {
+              ...page,
+              items: page.items.map(({ sources, connectorHints, memoryEvents, ...item }) => item),
+            },
           }) : undefined);
           return;
         }
@@ -1018,12 +1346,23 @@ export class BotWssServer {
           value = reasoningEffort === undefined ? { model } : { model, reasoningEffort };
           break;
         }
-        case "bot/schedule/list":
-          value = { schedules: await this.#engine.listSchedules(session.scope) };
+        case "bot/schedule/list": {
+          const filterThreadId = frame.args.threadId
+            ? this.resolveSessionThreadId(session, frame.args.threadId)
+            : undefined;
+          value = { schedules: await this.#engine.listSchedules(session.scope, filterThreadId) };
           break;
-        case "bot/schedule/create":
-          value = { schedule: await this.#engine.createSchedule(session.scope, frame.args) };
+        }
+        case "bot/schedule/create": {
+          const targetThreadId = this.resolveSessionThreadId(session, frame.args.threadId);
+          value = {
+            schedule: await this.#engine.createSchedule(session.scope, {
+              ...frame.args,
+              threadId: targetThreadId,
+            }),
+          };
           break;
+        }
         case "bot/schedule/update": {
           const { scheduleId, ...patch } = frame.args;
           value = { schedule: await this.#engine.updateSchedule(session.scope, scheduleId, patch) };
@@ -1204,11 +1543,9 @@ export class BotWssServer {
     conn: ConnectionContext,
     session: BotAuthenticatedSession,
     args: Extract<BotReqFrame, { method: "bot/turn/send" }>["args"],
+    livePerms?: BotAccountPermissions,
   ): Promise<Record<string, unknown>> {
-    const threadId = botMainThreadId(session.botId, session.accountId);
-    if (args.threadId && args.threadId !== threadId) {
-      throw new BotError("permission/denied", "cannot send turn to another thread");
-    }
+    const threadId = this.resolveSessionThreadId(session, args.threadId);
 
     const argsDigest = nodeSha256Hex(
       Buffer.from(
@@ -1319,14 +1656,22 @@ export class BotWssServer {
     const googleServices = session.scope.permissions.connectors
       ? (showGoogleHints ? BOT_GOOGLE_SERVICES : google?.availableServices(session))
       : undefined;
+    const connectorStatuses =
+      this.#options.connectorStatusRegistry && livePerms
+        ? await this.#options.connectorStatusRegistry.collect({ session, livePermissions: livePerms })
+        : undefined;
+    const skillPermissionContext = this.buildSkillPermissionContext(session, livePerms);
     const iterable = this.#engine.sendTurnStream({
-      scope: session.scope,
+      scope: threadId === session.scope.threadId ? session.scope : { ...session.scope, threadId },
       turnId,
       requestId: args.requestId,
+      threadId,
       text: args.text,
       attachments: args.attachments,
       modelOverride: args.modelOverride,
       signal: controller.signal,
+      ...(connectorStatuses?.length ? { connectorStatuses } : {}),
+      skillPermissionContext,
       assertAccess,
       ...(google && googleServices?.length ? { google: {
         services: googleServices,
@@ -1535,6 +1880,7 @@ export class BotWssServer {
           ...(event.assistantMessageId !== undefined ? { assistantMessageId: event.assistantMessageId } : {}),
           ...(event.sources !== undefined ? { sources: event.sources } : {}),
           ...(event.connectorHints !== undefined ? { connectorHints: event.connectorHints } : {}),
+          ...(event.memoryEvents !== undefined ? { memoryEvents: event.memoryEvents } : {}),
           ...(event.usage !== undefined ? { usage: event.usage } : {}),
           ...(event.deliverables !== undefined ? { deliverables: event.deliverables } : {}),
           ...(event.error !== undefined ? { error: event.error } : {}),
@@ -1637,10 +1983,8 @@ export class BotWssServer {
     if (!session.context.turnStatus) {
       throw new BotError("capability/unavailable", "turn status was not negotiated");
     }
-    const { requestId, threadId } = args;
-    if (threadId !== session.scope.threadId) {
-      throw new BotError("permission/denied", "cannot access another thread");
-    }
+    const { requestId } = args;
+    const threadId = this.resolveSessionThreadId(session, args.threadId);
 
     const record = this.#ledger.getTurnByRequestId(session.botId, session.accountId, requestId);
     if (record) {
@@ -1681,9 +2025,8 @@ export class BotWssServer {
     session: BotAuthenticatedSession,
     args: Extract<BotReqFrame, { method: "bot/turn/subscribe" }>["args"],
   ): Record<string, unknown> {
-    const expectedThread = botMainThreadId(session.botId, session.accountId);
-    if (args.threadId && args.threadId !== expectedThread) {
-      throw new BotError("permission/denied", "cannot subscribe to another thread");
+    if (args.threadId) {
+      this.resolveSessionThreadId(session, args.threadId);
     }
 
     let target: TurnBuffer | undefined;

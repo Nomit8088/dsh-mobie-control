@@ -1,9 +1,12 @@
 import { DatabaseSync } from "node:sqlite";
-import { BOT_DEFAULT_LIMITS, BOT_REASONING_EFFORTS, BotError, DEFAULT_BOT_ACCOUNT_QUOTAS, isBotTurnSources, isBotConnectorHints, parseBotComputerSettings, parseBotLoginRevocation, parseBotPersonalSettings, parseBotSigned, parseTrustState, trustEffectiveKeyset, } from "@dsh-mobile/protocol";
+import { BOT_DEFAULT_LIMITS, BOT_REASONING_EFFORTS, BotError, DEFAULT_BOT_ACCOUNT_QUOTAS, checkBotPersonalLegacyInstructions, isBotConnectorHints, isBotMemoryChangeEvents, isBotPersonaPreset, isBotTurnSources, parseBotComputerSettings, parseBotLoginRevocation, parseBotPersonalSettings, parseBotPersonalSettingsSetArgs, parseBotSigned, parseTrustState, trustEffectiveKeyset, } from "@dsh-mobile/protocol";
 import { BotGoogleStore } from "./google-store.js";
 import { BotCliStore } from "./cli-store.js";
 import { BotMcpStore } from "./mcp-store.js";
 import { BotMailStore } from "./mail-store.js";
+import { BotMemoryStore } from "./memory-store.js";
+import { BotSkillStore } from "./skill-store.js";
+import { BotThreadStore } from "./thread-store.js";
 export const TURN_NOT_DISPATCHED_ERROR_CODE = "turn/not-dispatched";
 export const DEFAULT_MAX_ACTIVE_SCHEDULES = DEFAULT_BOT_ACCOUNT_QUOTAS.maxActiveSchedules;
 export const DEFAULT_MIN_SCHEDULE_INTERVAL_SEC = DEFAULT_BOT_ACCOUNT_QUOTAS.minScheduleIntervalSec;
@@ -200,6 +203,9 @@ export class BotLedger {
     cli;
     mcp;
     mail;
+    memories;
+    threads;
+    skills;
     #closed = false;
     #onUsageChanged;
     setOnUsageChanged(handler) {
@@ -217,6 +223,9 @@ export class BotLedger {
         this.cli = new BotCliStore(this.#db);
         this.mcp = new BotMcpStore(this.#db);
         this.mail = new BotMailStore(this.#db);
+        this.memories = new BotMemoryStore(this.#db);
+        this.threads = new BotThreadStore(this.#db);
+        this.skills = new BotSkillStore(this.#db);
         this.#db.exec(`
       CREATE TABLE IF NOT EXISTS node_trust_state (
         id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -430,6 +439,21 @@ export class BotLedger {
         if (!confirmCols.some(col => col.name === "allow_turn_grant")) {
             this.#db.exec("ALTER TABLE confirmations ADD COLUMN allow_turn_grant INTEGER NOT NULL DEFAULT 0;");
         }
+        // Smoothly migrate `personal_bot_definitions` with Phase 1 agent profile columns.
+        const personalCols = this.#db.prepare("PRAGMA table_info(personal_bot_definitions)").all();
+        const personalColNames = new Set(personalCols.map(col => col.name));
+        if (!personalColNames.has("persona_preset")) {
+            this.#db.exec("ALTER TABLE personal_bot_definitions ADD COLUMN persona_preset TEXT NOT NULL DEFAULT 'default';");
+        }
+        if (!personalColNames.has("memory_enabled")) {
+            this.#db.exec("ALTER TABLE personal_bot_definitions ADD COLUMN memory_enabled INTEGER NOT NULL DEFAULT 1;");
+        }
+        if (!personalColNames.has("inherit_account_memory")) {
+            this.#db.exec("ALTER TABLE personal_bot_definitions ADD COLUMN inherit_account_memory INTEGER NOT NULL DEFAULT 1;");
+        }
+        if (!personalColNames.has("disabled_skill_ids_json")) {
+            this.#db.exec("ALTER TABLE personal_bot_definitions ADD COLUMN disabled_skill_ids_json TEXT NOT NULL DEFAULT '[]';");
+        }
         // Smoothly migrate existing M1/M2 `node_trust_state` tables with M3 sync columns.
         const trustCols = this.#db.prepare("PRAGMA table_info(node_trust_state)").all();
         const trustColNames = new Set(trustCols.map(col => col.name));
@@ -572,9 +596,38 @@ export class BotLedger {
     `).get(botId, accountId);
         if (!settings)
             throw new BotError("permission/denied", "personal Bot owner required");
-        return settings;
+        return { revision: settings.revision, instructions: settings.instructions };
+    }
+    getPersonalSettingsProfile(botId, accountId) {
+        const row = this.#db.prepare(`
+      SELECT settings_revision, instructions, persona_preset, memory_enabled, inherit_account_memory, disabled_skill_ids_json
+      FROM personal_bot_definitions
+      WHERE bot_id = ? AND owner_account_id = ? AND ready = 1 AND deleted = 0
+    `).get(botId, accountId);
+        if (!row)
+            throw new BotError("permission/denied", "personal Bot owner required");
+        let disabledSkillIds = [];
+        try {
+            const parsed = JSON.parse(row.disabled_skill_ids_json);
+            if (Array.isArray(parsed))
+                disabledSkillIds = parsed.filter((x) => typeof x === "string");
+        }
+        catch {
+            disabledSkillIds = [];
+        }
+        return {
+            revision: row.settings_revision,
+            instructions: row.instructions,
+            personaPreset: isBotPersonaPreset(row.persona_preset) ? row.persona_preset : "default",
+            memoryEnabled: row.memory_enabled !== 0,
+            inheritAccountMemory: row.inherit_account_memory !== 0,
+            disabledSkillIds,
+        };
     }
     setPersonalSettings(botId, accountId, expectedRevision, instructions) {
+        if (!checkBotPersonalLegacyInstructions(instructions)) {
+            throw new BotError("protocol/args-invalid", "invalid personal Bot settings");
+        }
         const updated = parseBotPersonalSettings({ revision: expectedRevision + 1, instructions });
         if (!updated || !Number.isSafeInteger(expectedRevision) || expectedRevision < 1) {
             throw new BotError("protocol/args-invalid", "invalid personal Bot settings");
@@ -585,7 +638,38 @@ export class BotLedger {
                 throw new BotError("personal/settings-conflict");
             this.#db.prepare("UPDATE personal_bot_definitions SET settings_revision = ?, instructions = ? WHERE bot_id = ?")
                 .run(updated.revision, updated.instructions, botId);
-            return updated;
+            return { revision: updated.revision, instructions: updated.instructions };
+        });
+    }
+    setPersonalSettingsProfile(botId, accountId, args) {
+        const parsedArgs = parseBotPersonalSettingsSetArgs(args);
+        if (!parsedArgs) {
+            throw new BotError("protocol/args-invalid", "invalid personal Bot profile settings");
+        }
+        return this.runTransaction(() => {
+            const current = this.getPersonalSettingsProfile(botId, accountId);
+            if (current.revision !== parsedArgs.expectedRevision) {
+                throw new BotError("personal/settings-conflict");
+            }
+            const next = {
+                revision: current.revision + 1,
+                instructions: parsedArgs.instructions ?? current.instructions,
+                personaPreset: parsedArgs.personaPreset ?? current.personaPreset,
+                memoryEnabled: parsedArgs.memoryEnabled ?? current.memoryEnabled,
+                inheritAccountMemory: parsedArgs.inheritAccountMemory ?? current.inheritAccountMemory,
+                disabledSkillIds: parsedArgs.disabledSkillIds ?? current.disabledSkillIds,
+            };
+            const validated = parseBotPersonalSettings(next);
+            if (!validated) {
+                throw new BotError("protocol/args-invalid", "invalid personal Bot profile settings");
+            }
+            this.#db.prepare(`
+        UPDATE personal_bot_definitions
+        SET settings_revision = ?, instructions = ?, persona_preset = ?,
+            memory_enabled = ?, inherit_account_memory = ?, disabled_skill_ids_json = ?
+        WHERE bot_id = ? AND owner_account_id = ?
+      `).run(next.revision, next.instructions, next.personaPreset, next.memoryEnabled ? 1 : 0, next.inheritAccountMemory ? 1 : 0, JSON.stringify(next.disabledSkillIds), botId, accountId);
+            return next;
         });
     }
     // -------------------------------------------------------------------------
@@ -1028,6 +1112,7 @@ export class BotLedger {
             evidence.set(row.message_id, {
                 ...(isBotTurnSources(item.sources) ? { sources: item.sources } : {}),
                 ...(isBotConnectorHints(item.connectorHints) ? { connectorHints: item.connectorHints } : {}),
+                ...(isBotMemoryChangeEvents(item.memoryEvents) ? { memoryEvents: item.memoryEvents } : {}),
             });
         }
         return evidence;
@@ -1905,16 +1990,47 @@ export class BotLedger {
     // -------------------------------------------------------------------------
     // Purge user operational records (preserving sanitized audit trail)
     // -------------------------------------------------------------------------
+    countActiveSchedulesForThread(botId, accountId, threadId) {
+        const row = this.#db
+            .prepare(`
+        SELECT COUNT(*) AS cnt FROM bot_schedules
+        WHERE bot_id = ? AND account_id = ? AND thread_id = ? AND status IN ('pending', 'active')
+      `)
+            .get(botId, accountId, threadId);
+        return Number(row?.cnt ?? 0);
+    }
     purgeUserRecords(botId, accountId, now = Date.now()) {
         this.runTransaction(() => {
             this.#db.prepare("DELETE FROM user_model_prefs WHERE bot_id = ? AND account_id = ?").run(botId, accountId);
             this.#db.prepare("DELETE FROM bot_computer_settings WHERE bot_id = ? AND account_id = ?").run(botId, accountId);
-            // Account-level daily usage (account_daily_usage) is intentionally preserved across Bot deletions!
+            // Account-level daily usage (account_daily_usage), L1 account_memories, and account_skills
+            // are intentionally preserved across single-Bot deletions!
             this.#db.prepare("DELETE FROM turn_intents WHERE bot_id = ? AND account_id = ?").run(botId, accountId);
             this.#db.prepare("DELETE FROM confirmations WHERE bot_id = ? AND account_id = ?").run(botId, accountId);
             this.#db
                 .prepare("UPDATE bot_schedules SET status = 'deleted', updated_at = ? WHERE bot_id = ? AND account_id = ?")
                 .run(now, botId, accountId);
+        });
+        // Physically purge exact `(botId, accountId)` L2 memories & threads/summaries/history FTS
+        this.memories.purgeBotMemories(botId, accountId);
+        this.threads.purgeBotThreads(botId, accountId);
+    }
+    /**
+     * Physically purges ALL account-scoped Personal Agent data (L1/L2 memories, threads/summaries/history,
+     * private skills) for `accountId` when an account is deprovisioned or wiped.
+     */
+    purgeAccountRecords(accountId, now = Date.now()) {
+        this.memories.purgeAccountMemories(accountId);
+        this.threads.purgeAccountThreads(accountId);
+        this.skills.purgeAccountSkills(accountId);
+        this.runTransaction(() => {
+            this.#db.prepare("DELETE FROM user_model_prefs WHERE account_id = ?").run(accountId);
+            this.#db.prepare("DELETE FROM bot_computer_settings WHERE account_id = ?").run(accountId);
+            this.#db.prepare("DELETE FROM turn_intents WHERE account_id = ?").run(accountId);
+            this.#db.prepare("DELETE FROM confirmations WHERE account_id = ?").run(accountId);
+            this.#db
+                .prepare("UPDATE bot_schedules SET status = 'deleted', updated_at = ? WHERE account_id = ?")
+                .run(now, accountId);
         });
     }
     close() {

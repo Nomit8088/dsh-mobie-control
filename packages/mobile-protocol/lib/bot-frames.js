@@ -1,5 +1,9 @@
 /** Bot WebSocket handshake, RPC frames, and event encoding. */
-import { BOT_ALLOWED_ATTACHMENT_MIME_TYPES, BOT_CAPABILITY_PACKS, BOT_CAP_CHAT_FEATURES, BOT_CAP_RECENT_HISTORY, BOT_CAP_TURN_STATUS, BOT_CHAT_ATTACHMENT_MIME_TYPES, BOT_DEFAULT_LIMITS, BOT_ERROR_DEFINITIONS, BOT_HANDSHAKE_REJECT_CODES, BOT_MAX_MODELS_PER_NODE, BOT_PROTOCOL_PATH, BOT_PROTOCOL_VERSION, BOT_REASONING_EFFORTS, BotError, botCanonicalJson, botSigningBytes, checkArray, checkBotAuthEpoch, checkBotBinding, checkBotCapabilityPack, checkBotPersonalInstructions, checkBotSigned, isAccountId, isBotBindingId, isBotId, isBotNodeId, isCapName, isDeviceId, isLeaseId, isModelId, isPlainRecord, isRegistrationId, isSha256Hex, literal, nullable, oneOf, parseBotBinding, parseBotHandshakeChallenge, parseBotSigned, positiveInt, sameBotAudience, } from "./bot-contracts.js";
+import { BOT_ALLOWED_ATTACHMENT_MIME_TYPES, BOT_CAPABILITY_PACKS, BOT_CAP_AGENT_PROFILE, BOT_CAP_CHAT_FEATURES, BOT_CAP_RECENT_HISTORY, BOT_CAP_TURN_STATUS, BOT_CHAT_ATTACHMENT_MIME_TYPES, BOT_DEFAULT_LIMITS, BOT_ERROR_DEFINITIONS, BOT_HANDSHAKE_REJECT_CODES, BOT_MAX_MODELS_PER_NODE, BOT_PROTOCOL_PATH, BOT_PROTOCOL_VERSION, BOT_REASONING_EFFORTS, BotError, botCanonicalJson, botSigningBytes, checkArray, checkBotAuthEpoch, checkBotBinding, checkBotCapabilityPack, checkBotSigned, isAccountId, isBotBindingId, isBotId, isBotNodeId, isCapName, isDeviceId, isLeaseId, isModelId, isPlainRecord, isRegistrationId, isSha256Hex, literal, nullable, oneOf, parseBotBinding, parseBotHandshakeChallenge, parseBotSigned, positiveInt, sameBotAudience, } from "./bot-contracts.js";
+import { parseBotPersonalSettingsSetArgs, } from "./bot-personal.js";
+import { BOT_CAP_MEMORY, isBotMemoryChangeEvents, isBotMemoryContext, parseBotMemoryClearArgs, parseBotMemoryDeleteArgs, parseBotMemoryListArgs, parseBotMemorySearchArgs, parseBotMemoryUpsertArgs, } from "./bot-memory.js";
+import { BOT_CAP_THREADS, isBotThreadsContext, parseBotThreadClearArgs, parseBotThreadCreateArgs, parseBotThreadDeleteArgs, parseBotThreadListArgs, parseBotThreadUpdateArgs, } from "./bot-threads.js";
+import { BOT_CAP_SKILLS, isBotSkillsContext, parseBotSkillDeleteArgs, parseBotSkillGetArgs, parseBotSkillListArgs, parseBotSkillUpsertArgs, } from "./bot-skills.js";
 import { BOT_CAP_GOOGLE_CONNECTION, parseBotGoogleConnectionRequest, } from "./bot-google.js";
 import { BOT_CAP_CLI_CONNECTORS, isBotCliConnectorsContext, parseBotCliConnectionRequest, } from "./bot-cli-connectors.js";
 import { BOT_CAP_MCP_CONNECTIONS, isBotMcpConnectionsContext, parseBotMcpConnectionRequest, } from "./bot-mcp.js";
@@ -20,6 +24,20 @@ export const BOT_RPC_METHODS = [
     "bot/model/set",
     "bot/personal/settings/get",
     "bot/personal/settings/set",
+    "bot/memory/list",
+    "bot/memory/search",
+    "bot/memory/upsert",
+    "bot/memory/delete",
+    "bot/memory/clear",
+    "bot/thread/list",
+    "bot/thread/create",
+    "bot/thread/update",
+    "bot/thread/clear",
+    "bot/thread/delete",
+    "bot/skill/list",
+    "bot/skill/get",
+    "bot/skill/upsert",
+    "bot/skill/delete",
     "bot/google/connection",
     "bot/cli/connection",
     "bot/mcp/connection",
@@ -272,7 +290,7 @@ const checkBotChatFeatures = v => platformExact(v, {
 const checkBotContextV1 = v => {
     if (!isPlainRecord(v))
         return false;
-    const { modelEfforts, selectedReasoningEffort, googleConnection, cliConnectors, mcpConnections, mailConnection, computer, chatFeatures, turnStatus, recentHistory, turnSources, ...rest } = v;
+    const { modelEfforts, selectedReasoningEffort, googleConnection, cliConnectors, mcpConnections, mailConnection, computer, chatFeatures, turnStatus, recentHistory, turnSources, memory, threadsSummary, agentProfile, skills, ...rest } = v;
     if (!checkBotContextBase(rest))
         return false;
     const context = rest;
@@ -291,6 +309,14 @@ const checkBotContextV1 = v => {
     if (Object.hasOwn(v, "recentHistory") && (recentHistory !== true || !context.negotiatedCaps.includes(BOT_CAP_RECENT_HISTORY)))
         return false;
     if (Object.hasOwn(v, "turnSources") && (turnSources !== true || !context.negotiatedCaps.includes(BOT_CAP_TURN_SOURCES)))
+        return false;
+    if (Object.hasOwn(v, "memory") && (!context.negotiatedCaps.includes(BOT_CAP_MEMORY) || !isBotMemoryContext(memory)))
+        return false;
+    if (Object.hasOwn(v, "threadsSummary") && (!context.negotiatedCaps.includes(BOT_CAP_THREADS) || !isBotThreadsContext(threadsSummary)))
+        return false;
+    if (Object.hasOwn(v, "agentProfile") && (agentProfile !== true || !context.negotiatedCaps.includes(BOT_CAP_AGENT_PROFILE)))
+        return false;
+    if (Object.hasOwn(v, "skills") && (!context.negotiatedCaps.includes(BOT_CAP_SKILLS) || !isBotSkillsContext(skills)))
         return false;
     if (Object.hasOwn(v, "chatFeatures")) {
         if (!context.negotiatedCaps.includes(BOT_CAP_CHAT_FEATURES) || !checkBotChatFeatures(chatFeatures))
@@ -583,10 +609,95 @@ export function parseBotRpcArgs(method, rawArgs) {
             return args;
         }
         case "bot/personal/settings/set": {
-            if (!platformExact(args, { expectedRevision: positiveInt, instructions: checkBotPersonalInstructions })) {
+            const parsed = parseBotPersonalSettingsSetArgs(args);
+            if (!parsed) {
                 throw new BotError("protocol/args-invalid", "invalid personal Bot settings");
             }
-            return args;
+            return parsed;
+        }
+        case "bot/memory/list": {
+            const parsed = parseBotMemoryListArgs(args);
+            if (!parsed)
+                throw new BotError("protocol/args-invalid", "invalid bot/memory/list args");
+            return parsed;
+        }
+        case "bot/memory/search": {
+            const parsed = parseBotMemorySearchArgs(args);
+            if (!parsed)
+                throw new BotError("protocol/args-invalid", "invalid bot/memory/search args");
+            return parsed;
+        }
+        case "bot/memory/upsert": {
+            const parsed = parseBotMemoryUpsertArgs(args);
+            if (!parsed)
+                throw new BotError("protocol/args-invalid", "invalid bot/memory/upsert args");
+            return parsed;
+        }
+        case "bot/memory/delete": {
+            const parsed = parseBotMemoryDeleteArgs(args);
+            if (!parsed)
+                throw new BotError("protocol/args-invalid", "invalid bot/memory/delete args");
+            return parsed;
+        }
+        case "bot/memory/clear": {
+            const parsed = parseBotMemoryClearArgs(args);
+            if (!parsed)
+                throw new BotError("protocol/args-invalid", "invalid bot/memory/clear args");
+            return parsed;
+        }
+        case "bot/thread/list": {
+            const parsed = parseBotThreadListArgs(args);
+            if (!parsed)
+                throw new BotError("protocol/args-invalid", "invalid bot/thread/list args");
+            return parsed;
+        }
+        case "bot/thread/create": {
+            const parsed = parseBotThreadCreateArgs(args);
+            if (!parsed)
+                throw new BotError("protocol/args-invalid", "invalid bot/thread/create args");
+            return parsed;
+        }
+        case "bot/thread/update": {
+            const parsed = parseBotThreadUpdateArgs(args);
+            if (!parsed)
+                throw new BotError("protocol/args-invalid", "invalid bot/thread/update args");
+            return parsed;
+        }
+        case "bot/thread/clear": {
+            const parsed = parseBotThreadClearArgs(args);
+            if (!parsed)
+                throw new BotError("protocol/args-invalid", "invalid bot/thread/clear args");
+            return parsed;
+        }
+        case "bot/thread/delete": {
+            const parsed = parseBotThreadDeleteArgs(args);
+            if (!parsed)
+                throw new BotError("protocol/args-invalid", "invalid bot/thread/delete args");
+            return parsed;
+        }
+        case "bot/skill/list": {
+            const parsed = parseBotSkillListArgs(args);
+            if (!parsed)
+                throw new BotError("protocol/args-invalid", "invalid bot/skill/list args");
+            return parsed;
+        }
+        case "bot/skill/get": {
+            const parsed = parseBotSkillGetArgs(args);
+            if (!parsed)
+                throw new BotError("protocol/args-invalid", "invalid bot/skill/get args");
+            return parsed;
+        }
+        case "bot/skill/upsert": {
+            const parsed = parseBotSkillUpsertArgs(args);
+            if (!parsed)
+                throw new BotError("protocol/args-invalid", "invalid bot/skill/upsert args");
+            return parsed;
+        }
+        case "bot/skill/delete": {
+            const parsed = parseBotSkillDeleteArgs(args);
+            if (!parsed)
+                throw new BotError("protocol/args-invalid", "invalid bot/skill/delete args");
+            return parsed;
         }
         case "bot/google/connection": {
             const request = parseBotGoogleConnectionRequest(args);
@@ -648,8 +759,11 @@ export function parseBotRpcArgs(method, rawArgs) {
             return args;
         }
         case "bot/schedule/create": {
-            if (!checkOptionalKeys(args, ["name", "prompt", "cron", "runAt", "endAt", "timezone", "status"])) {
+            if (!checkOptionalKeys(args, ["threadId", "name", "prompt", "cron", "runAt", "endAt", "timezone", "status"])) {
                 throw new BotError("protocol/args-invalid", "unexpected field in bot/schedule/create");
+            }
+            if (args.threadId !== undefined && !isNonEmptyString(args.threadId, 256)) {
+                throw new BotError("protocol/args-invalid", "invalid threadId");
             }
             if (!isNonEmptyString(args.prompt, 8_000)) {
                 throw new BotError("protocol/args-invalid", "invalid schedule prompt");
@@ -1064,6 +1178,7 @@ export function parseBotServerFrame(rawText, maxBytes = BOT_DEFAULT_LIMITS.maxFr
                 "assistantMessageId",
                 "sources",
                 "connectorHints",
+                "memoryEvents",
                 "usage",
                 "deliverables",
                 "error",
@@ -1081,6 +1196,7 @@ export function parseBotServerFrame(rawText, maxBytes = BOT_DEFAULT_LIMITS.maxFr
                     (typeof snap.assistantMessageId !== "string" || !ID_TOKEN_RE.test(snap.assistantMessageId))) ||
                 (snap.sources !== undefined && !isBotTurnSources(snap.sources)) ||
                 (snap.connectorHints !== undefined && !isBotConnectorHints(snap.connectorHints)) ||
+                (snap.memoryEvents !== undefined && !isBotMemoryChangeEvents(snap.memoryEvents)) ||
                 (snap.usage !== undefined && !checkBotTurnUsage(snap.usage)) ||
                 (snap.deliverables !== undefined &&
                     !checkArray(checkBotDeliverableSummary, d => d.deliverableId, 64)(snap.deliverables)) ||

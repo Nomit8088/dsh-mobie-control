@@ -38,6 +38,7 @@ Bridge 声明 DSH `>=0.2.1-rc.2 <0.3.0`。升级宿主时按[宿主实现事实]
 | Bot 聊天能力 | `bot/v1/chat-features` 按需返回 `chatFeatures`。新 App 在旧节点继续提供文字聊天，等实际报告读取能力后开放附件。旧 App 未请求此能力时不会收到新增字段，可继续连接新节点。原有附件引用仍可解析，聊天提交不支持的格式会返回明确错误。现有 Gateway 无需迁移。参考 [Bot 协议](../bot/architecture.md#64-botv1-聊天能力协商)。 |
 | Bot 恢复、分页与来源 | `bot/v1/turn-status`、`bot/v1/recent-history`、`bot/v1/turn-sources` 各自需要显式握手字段。旧节点只刷新历史，使用原分页方向，回复继续显示普通 Markdown。旧 App 可连新节点并收到原有帧。现有 Gateway 无需迁移。[Bot 协议](../bot/architecture.md#63-会话帧断线恢复确认卡片与附件契约-p0-6) |
 | Bot 思考强度 | 可选能力 `bot/v1/reasoning`。App 提供该能力、`bot-runtime` 在上下文里带上 `modelEfforts` 与 `selectedReasoningEffort` 时，Bot 会话框的模型选择器才显示思考强度，`bot/model/set` 才接受 `reasoningEffort`。App 未提供该能力时，运行时不会添加新字段，因为旧 App 把上下文作为精确记录校验。运行时没有返回这两个字段时，新 App 隐藏思考强度。模型是否可调由 `bots.json` 的 `modelReasoningEfforts` 决定。 |
+| Bot 记忆、多话题、人格配置与只读 Skills（Phase 1） | 分别经可选能力 `bot/v1/memory`、`bot/v1/threads`、`bot/v1/agent-profile`、`bot/v1/skills` 协商，现有 Gateway 与 Bridge 无需迁移或改动。未协商 `bot/v1/memory` 的旧端不收到 `memory` 上下文字段与 `memoryEvents`；未协商 `bot/v1/threads` 时无缝沿用默认主会话 `main:${botId}:${accountId}`；未协商 `bot/v1/agent-profile` 时 `bot/personal/settings/{get,set}` 保持原 `{ revision, instructions }`（上限 `4,000` 字符）精确结构；未协商 `bot/v1/skills` 时隐藏 Skill 管理入口与字段。新 App 连旧节点时自动隐藏相应 UI 并在调用 `personalSettings` 时剔除扩展字段。[Bot 架构 §12](../bot/architecture.md#12-通用-personal-agent-底座phase-1记忆多话题人格编排与只读-skills) |
 
 同一业务版本中的可选能力以客户端和服务端的协商交集开放。新增字段缺失时按约定降级或显示未知；必需字段、签名上下文和旧语义变化按破坏性变更处理。字段和响应见[业务协议](protocol.md)。
 

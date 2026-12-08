@@ -2,6 +2,7 @@
 export {
   BOT_ALLOWED_ATTACHMENT_MIME_TYPES,
   BOT_CAPABILITY_PACKS,
+  BOT_CAP_AGENT_PROFILE,
   BOT_CAP_ATTACHMENTS,
   BOT_CAP_BROWSER,
   BOT_CAP_CHAT_FEATURES,
@@ -34,10 +35,13 @@ export {
   BOT_PERSONAL_AVATAR_SHAPES,
   BOT_PERSONAL_COMMAND_LIFETIME_MS,
   BOT_PERSONAL_DEFAULT_AVATAR,
+  BOT_PERSONAL_LEGACY_MAX_INSTRUCTIONS,
+  BOT_PERSONAL_MAX_DISABLED_SKILLS,
   BOT_PERSONAL_MAX_INSTRUCTIONS,
   BOT_PERSONAL_MAX_NAME,
   BOT_PERSONAL_MAX_PER_ACCOUNT,
   BOT_PERSONAL_SYNC_BATCH,
+  BOT_PERSONA_PRESETS,
   BOT_PROTOCOL_PATH,
   BOT_PROTOCOL_VERSION,
   BOT_PURPOSES,
@@ -88,6 +92,7 @@ export {
   type BotNodePolicySnapshot,
   type BotNodeStatus,
   type BotPendingConfirmation,
+  type BotPersonaPreset,
   type BotPersonalAvatar,
   type BotProof,
   type BotPurpose,
@@ -118,11 +123,14 @@ export {
   botSignedLifetime,
   botSigningBytes,
   botValueCanonicalJson,
+  checkBotPersonalInstructions,
+  checkBotPersonalLegacyInstructions,
   computeBotBindingId,
   isBotBindingId,
   isBotChatImageMimeType,
   isBotId,
   isBotNodeId,
+  isBotPersonaPreset,
   isBotPersonalAvatar,
   isBotPublicDnsHostname,
   isValidBotSocketUrl,
@@ -149,5 +157,8 @@ export * from "./bot-computer.ts";
 export * from "./bot-node.ts";
 export * from "./bot-directory.ts";
 export * from "./bot-personal.ts";
+export * from "./bot-memory.ts";
+export * from "./bot-threads.ts";
+export * from "./bot-skills.ts";
 export * from "./bot-push.ts";
 export { PLATFORM_CHALLENGE_LIFETIME_MS, PLATFORM_CLOCK_TOLERANCE_MS, PLATFORM_MAX_LIFETIME_MS } from "./platform.ts";

@@ -3,6 +3,9 @@ import {} from "./bot-cli-connectors.js";
 import {} from "./bot-computer.js";
 import {} from "./bot-mail.js";
 import {} from "./bot-mcp.js";
+import {} from "./bot-memory.js";
+import {} from "./bot-skills.js";
+import {} from "./bot-threads.js";
 import {} from "./bot-turn-sources.js";
 import { platformDataSnapshot, platformParseData } from "./platform-data.js";
 import { checkPlatformWindow, platformCanonicalJson } from "./platform-sign.js";
@@ -32,9 +35,20 @@ export const BOT_CAP_RECENT_HISTORY = "bot/v1/recent-history";
  * context as an exact record).
  */
 export const BOT_CAP_REASONING = "bot/v1/reasoning";
+/**
+ * Optional. When negotiated, `bot/personal/settings/{get,set}` supports extended agent profile fields
+ * (`personaPreset`, `memoryEnabled`, `inheritAccountMemory`, `disabledSkillIds`) and 8,000-char instructions.
+ */
+export const BOT_CAP_AGENT_PROFILE = "bot/v1/agent-profile";
 export const BOT_REASONING_EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+export const BOT_PERSONA_PRESETS = ["default", "companion", "assistant", "expert", "concise", "custom"];
+export function isBotPersonaPreset(value) {
+    return typeof value === "string" && BOT_PERSONA_PRESETS.includes(value);
+}
 export const BOT_PERSONAL_MAX_NAME = 80;
-export const BOT_PERSONAL_MAX_INSTRUCTIONS = 4_000;
+export const BOT_PERSONAL_LEGACY_MAX_INSTRUCTIONS = 4_000;
+export const BOT_PERSONAL_MAX_INSTRUCTIONS = 8_000;
+export const BOT_PERSONAL_MAX_DISABLED_SKILLS = 128;
 export const BOT_PERSONAL_MAX_PER_ACCOUNT = 32;
 export const BOT_PERSONAL_COMMAND_LIFETIME_MS = 120_000;
 export const BOT_PERSONAL_SYNC_BATCH = 16;
@@ -201,6 +215,18 @@ export const BOT_ERROR_DEFINITIONS = {
     "computer/exec-denied": { retryable: false, message: "host command rejected by security policy" },
     "computer/exec-timeout": { retryable: true, message: "host command timed out" },
     "computer/busy-by-other-bot": { retryable: true, message: "another Bot is currently using the Mac virtual display" },
+    "memory/not-found": { retryable: false, message: "memory item not found" },
+    "memory/locked": { retryable: false, message: "memory item is locked and cannot be automatically modified" },
+    "memory/limit-exceeded": { retryable: false, message: "maximum memory items reached for this scope" },
+    "memory/secret-rejected": { retryable: false, message: "memory content appears to contain credentials or secrets" },
+    "thread/not-found": { retryable: false, message: "thread not found" },
+    "thread/forbidden": { retryable: false, message: "thread does not belong to current bot and account scope" },
+    "thread/has-active-schedules": { retryable: false, message: "thread has active schedules; pause or delete them first" },
+    "thread/cannot-delete-main": { retryable: false, message: "main thread cannot be deleted; clear its context instead" },
+    "thread/limit-exceeded": { retryable: false, message: "maximum threads reached for this bot" },
+    "skill/not-found": { retryable: false, message: "skill not found" },
+    "skill/limit-exceeded": { retryable: false, message: "maximum private skills reached for this account" },
+    "skill/invalid": { retryable: false, message: "skill definition is invalid or contains disallowed content" },
     "internal/error": { retryable: false, message: "bot runtime internal error" },
 };
 export const BOT_ERROR_CODES = Object.keys(BOT_ERROR_DEFINITIONS);
@@ -846,5 +872,7 @@ export const checkBotDescriptor = v => platformExact(v, {
 }) &&
     v.capabilityPacks.includes("core");
 export const parseBotDescriptor = (v) => platformParseData(v, checkBotDescriptor);
+export const checkBotPersonalLegacyInstructions = value => typeof value === "string" && value.length <= BOT_PERSONAL_LEGACY_MAX_INSTRUCTIONS &&
+    !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\p{Cs}]/u.test(value);
 export const checkBotPersonalInstructions = value => typeof value === "string" && value.length <= BOT_PERSONAL_MAX_INSTRUCTIONS &&
     !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\p{Cs}]/u.test(value);

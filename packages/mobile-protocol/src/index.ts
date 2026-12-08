@@ -41,3 +41,6 @@ export * from "./bot-cli-connectors.ts";
 export * from "./bot-mcp.ts";
 export * from "./bot-mail.ts";
 export * from "./bot-turn-sources.ts";
+export * from "./bot-memory.ts";
+export * from "./bot-threads.ts";
+export * from "./bot-skills.ts";

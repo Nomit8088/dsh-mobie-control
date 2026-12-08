@@ -5,8 +5,9 @@ import { BotAdmissionController, } from "./admission.js";
 import { BotBrowserManager, } from "./capabilities/browser.js";
 import { BotSandboxFs } from "./capabilities/sandbox-fs.js";
 import { resolveBotSearchOptions } from "./capabilities/search.js";
-import { projectUserBotDescriptor, resolveBotBrowserConfig, resolveBotComputerConfig, validateBotRuntimeConfig, } from "./config.js";
+import { projectUserBotDescriptor, resolveBotBrowserConfig, resolveBotComputerConfig, resolveBotSkillsConfig, validateBotRuntimeConfig, } from "./config.js";
 import { ComputerBridgeServer } from "./computer-bridge.js";
+import { BotConnectorStatusRegistry, } from "./connector-status.js";
 import { MastraEngine } from "./engine/mastra-engine.js";
 import { BotGoogleConnections } from "./google-connections.js";
 import { BotCliConnections } from "./cli-connections.js";
@@ -16,6 +17,7 @@ import { BotLedger } from "./ledger.js";
 import { BotModelCatalogManager } from "./model-catalog.js";
 import { BotNotificationPublisher } from "./notifications.js";
 import { BotPlatformSync } from "./platform-sync.js";
+import { BotSkillManager, } from "./skills.js";
 import { BotWssServer } from "./transport.js";
 export * from "./types.js";
 export * from "./ee-guard.js";
@@ -37,17 +39,27 @@ export * from "./mcp-store.js";
 export * from "./mail-client.js";
 export * from "./mail-connections.js";
 export * from "./mail-store.js";
+export * from "./memory-guard.js";
+export * from "./memory-store.js";
+export * from "./thread-store.js";
+export * from "./skill-store.js";
+export * from "./skills.js";
+export * from "./connector-status.js";
 export * from "./computer-bridge.js";
 export * from "./capabilities/sandbox-fs.js";
 export * from "./capabilities/search.js";
 export * from "./capabilities/cli.js";
 export * from "./capabilities/mail.js";
+export * from "./capabilities/memory.js";
 export * from "./capabilities/computer.js";
 export { createDeepSeekSearchBackend } from "./capabilities/deepseek-search.js";
 export { createPublicUrlReader } from "./capabilities/public-url.js";
 export * from "./capabilities/browser.js";
 export * from "./capabilities/registry.js";
 export * from "./engine/types.js";
+export * from "./engine/prompt-builder.js";
+export * from "./engine/thread-compactor.js";
+export * from "./engine/memory-extractor.js";
 export * from "./engine/mastra-engine.js";
 export * from "./transport.js";
 /**
@@ -124,6 +136,33 @@ export function createBotRuntimeServer(options) {
     };
     let serverRef = null;
     let notificationsRef = null;
+    const skillsConfig = resolveBotSkillsConfig(config);
+    const skills = new BotSkillManager({
+        store: ledger.skills,
+        publicDir: skillsConfig.publicDir,
+        maxPrivatePerAccount: skillsConfig.maxPrivatePerAccount,
+        placeholderResolver: options.skillPlaceholderResolver,
+        now: () => getTime().now,
+    });
+    const configuredSkillConnectors = new Set();
+    if (options.google)
+        configuredSkillConnectors.add("google");
+    if (options.cli?.github)
+        configuredSkillConnectors.add("github");
+    if (options.cli?.feishu)
+        configuredSkillConnectors.add("feishu");
+    if (options.cli?.wecom)
+        configuredSkillConnectors.add("wecom");
+    if (options.mail) {
+        const mailProviders = options.mail.providers ?? ["qq"];
+        if (mailProviders.length > 0) {
+            configuredSkillConnectors.add("mail");
+            for (const provider of mailProviders)
+                configuredSkillConnectors.add(provider);
+        }
+    }
+    if (options.mcp)
+        configuredSkillConnectors.add("mcp");
     const admission = new BotAdmissionController({
         config,
         nodeKeyPair: options.nodeKeyPair,
@@ -138,6 +177,22 @@ export function createBotRuntimeServer(options) {
             const web = resolveBotSearchOptions(bot.botId, options.searchByBot, options.defaultSearch);
             return { search: Boolean(web?.backend), read: Boolean(web?.fetchReader) };
         },
+        getSkillContext: scope => {
+            const counts = skills.getContextCounts({
+                accountId: scope.accountId,
+                botId: scope.botId,
+                permissions: scope.permissions,
+                configuredConnectors: configuredSkillConnectors,
+                ...(options.isSkillConnectorAuthorized
+                    ? { isConnectorAuthorized: (id) => options.isSkillConnectorAuthorized(id, scope) }
+                    : {}),
+            });
+            return {
+                maxPrivateSkills: skills.maxPrivatePerAccount,
+                publicCount: counts.publicCount,
+                privateCount: counts.privateCount,
+            };
+        },
         getActiveTurnSnapshot: (botId, accountId) => serverRef ? serverRef.getActiveTurnSnapshot(botId, accountId) : null,
     });
     const engine = new MastraEngine({
@@ -148,6 +203,7 @@ export function createBotRuntimeServer(options) {
         modelCatalog,
         browserManager: browser ?? undefined,
         computerBridge: computerBridge ?? undefined,
+        skillManager: skills,
         mastraDbPath: options.mastraDbPath,
         modelResolver: options.modelResolver,
         searchByBot: options.searchByBot,
@@ -186,6 +242,15 @@ export function createBotRuntimeServer(options) {
     const cli = options.cli && new BotCliConnections(options.cli, ledger.cli, sandbox, config.platformId, config.platformOrigin, assertConnectorsAccess, () => getTime().now);
     const mcp = options.mcp && new BotMcpConnections(options.mcp, ledger.mcp, config.platformId, config.platformOrigin, assertConnectorsAccess, () => getTime().now);
     const mail = options.mail && new BotMailConnections(options.mail, ledger.mail, config.platformId, config.platformOrigin, assertConnectorsAccess, () => getTime().now);
+    const connectorStatusRegistry = new BotConnectorStatusRegistry({
+        google,
+        cli,
+        mail,
+        mcp,
+    });
+    for (const provider of options.connectorStatusProviders ?? []) {
+        connectorStatusRegistry.registerProvider(provider);
+    }
     const server = new BotWssServer({
         admission,
         google,
@@ -193,6 +258,16 @@ export function createBotRuntimeServer(options) {
         mcp,
         mail,
         computer: computerBridge ?? undefined,
+        skills,
+        connectorStatusRegistry,
+        ...(options.isSkillConnectorAuthorized
+            ? {
+                isSkillConnectorAuthorized: (connectorId, session) => options.isSkillConnectorAuthorized(connectorId, {
+                    accountId: session.accountId,
+                    botId: session.botId,
+                }),
+            }
+            : {}),
         engine,
         ledger,
         sandbox,
@@ -349,6 +424,8 @@ export function createBotRuntimeServer(options) {
         modelCatalog,
         browser,
         computerBridge,
+        skills,
+        connectorStatusRegistry,
         admission,
         engine,
         server,

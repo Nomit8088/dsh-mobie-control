@@ -1,5 +1,9 @@
 /** Bot WebSocket handshake, RPC frames, and event encoding. */
 import { type BotAttachmentRef, type BotAuthEpoch, type BotBinding, type BotConfirmDecision, type BotContextV1, type BotDeliverableSummary, type BotHandshakeChallenge, type BotHandshakeRejectCode, type BotPendingConfirmation, type BotReasoningEffort, type BotResult, type BotSha256Hex, type BotSigned, type BotTurnTerminalStatus, type BotTurnUsage, type BotVerify, type BotWireError } from "./bot-contracts.ts";
+import { type BotPersonalSettingsSetArgs } from "./bot-personal.ts";
+import { type BotMemoryChangeEvent, type BotMemoryClearArgs, type BotMemoryDeleteArgs, type BotMemoryListArgs, type BotMemorySearchArgs, type BotMemoryUpsertArgs } from "./bot-memory.ts";
+import { type BotThreadClearArgs, type BotThreadCreateArgs, type BotThreadDeleteArgs, type BotThreadListArgs, type BotThreadUpdateArgs } from "./bot-threads.ts";
+import { type BotSkillDeleteArgs, type BotSkillGetArgs, type BotSkillListArgs, type BotSkillUpsertArgs } from "./bot-skills.ts";
 import { type BotGoogleConnectionRequest } from "./bot-google.ts";
 import { type BotCliConnectionRequest } from "./bot-cli-connectors.ts";
 import { type BotMcpConnectionRequest } from "./bot-mcp.ts";
@@ -100,6 +104,7 @@ export interface BotScheduleListArgs {
     readonly threadId?: string;
 }
 export interface BotScheduleCreateArgs {
+    readonly threadId?: string;
     readonly name?: string;
     readonly prompt: string;
     readonly cron?: string;
@@ -157,10 +162,21 @@ export interface BotRpcArgsMap {
     "bot/confirm/respond": BotConfirmRespondArgs;
     "bot/model/set": BotModelSetArgs;
     "bot/personal/settings/get": Record<string, never>;
-    "bot/personal/settings/set": {
-        readonly expectedRevision: number;
-        readonly instructions: string;
-    };
+    "bot/personal/settings/set": BotPersonalSettingsSetArgs;
+    "bot/memory/list": BotMemoryListArgs;
+    "bot/memory/search": BotMemorySearchArgs;
+    "bot/memory/upsert": BotMemoryUpsertArgs;
+    "bot/memory/delete": BotMemoryDeleteArgs;
+    "bot/memory/clear": BotMemoryClearArgs;
+    "bot/thread/list": BotThreadListArgs;
+    "bot/thread/create": BotThreadCreateArgs;
+    "bot/thread/update": BotThreadUpdateArgs;
+    "bot/thread/clear": BotThreadClearArgs;
+    "bot/thread/delete": BotThreadDeleteArgs;
+    "bot/skill/list": BotSkillListArgs;
+    "bot/skill/get": BotSkillGetArgs;
+    "bot/skill/upsert": BotSkillUpsertArgs;
+    "bot/skill/delete": BotSkillDeleteArgs;
     "bot/google/connection": BotGoogleConnectionRequest;
     "bot/cli/connection": BotCliConnectionRequest;
     "bot/mcp/connection": BotMcpConnectionRequest;
@@ -259,6 +275,7 @@ export interface BotTurnTerminalFrame {
     readonly assistantMessageId?: string;
     readonly sources?: readonly BotTurnSource[];
     readonly connectorHints?: readonly BotConnectorHint[];
+    readonly memoryEvents?: readonly BotMemoryChangeEvent[];
     readonly usage?: BotTurnUsage;
     readonly deliverables?: readonly BotDeliverableSummary[];
     readonly error?: BotWireError;

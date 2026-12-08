@@ -24,6 +24,7 @@ import {
   type BotCapabilityPack,
   type BotGrantRole,
   type BotHistoryItem,
+  type BotThreadSummary,
 } from "@dsh-mobile/protocol";
 import type { PlatformSessionRecord } from "../contracts/platform-session.ts";
 import type { KeyValueStore } from "../contracts/storage.ts";
@@ -37,6 +38,7 @@ export const BOT_CACHE_LIMITS = {
   maxMessageChars: 8_192,
   maxMessageBytes: 12 * 1024,
   maxHistoryBytesPerBot: 24 * 1024,
+  maxThreadsPerBot: 16,
   maxTitleChars: 120,
   maxDescriptionChars: 300,
 } as const;
@@ -84,6 +86,22 @@ export interface CachedBotPendingTurn {
   readonly createdAt: number;
 }
 
+export interface CachedBotThreadSummary {
+  readonly threadId: string;
+  readonly title: string;
+  readonly isMain: boolean;
+  readonly pinned: boolean;
+  readonly archived: boolean;
+  readonly messageCount: number;
+  readonly lastMessageAt: number | null;
+}
+
+export interface CachedBotThreadsState {
+  readonly savedAt: number;
+  readonly activeThreadId?: string;
+  readonly threads: readonly CachedBotThreadSummary[];
+}
+
 export interface CachedBotSummary {
   readonly nodeId: string;
   readonly nodeDisplayName: string;
@@ -106,6 +124,7 @@ interface StoredBotEntry extends CachedBotSummary {
   readonly registrationEpoch: number;
   readonly history: CachedBotHistory | null;
   readonly pendingTurn?: CachedBotPendingTurn;
+  readonly threads?: CachedBotThreadsState;
 }
 
 export interface BotCacheSnapshot {
@@ -325,6 +344,45 @@ function projectMessages(
   };
 }
 
+function projectThreads(
+  rawThreads: readonly Pick<BotThreadSummary, "threadId" | "title" | "isMain" | "pinned" | "archived" | "messageCount" | "lastMessageAt">[],
+  savedAt: number,
+  activeThreadId?: string,
+): CachedBotThreadsState | null {
+  const kept: CachedBotThreadSummary[] = [];
+  const seen = new Set<string>();
+  for (const raw of rawThreads) {
+    if (kept.length >= BOT_CACHE_LIMITS.maxThreadsPerBot) break;
+    if (typeof raw.threadId !== "string" || raw.threadId.length === 0 || raw.threadId.length > 256 || seen.has(raw.threadId)) {
+      continue;
+    }
+    if (typeof raw.title !== "string" || !raw.title.trim()) continue;
+    if (typeof raw.isMain !== "boolean" || typeof raw.pinned !== "boolean" || typeof raw.archived !== "boolean") continue;
+    if (typeof raw.messageCount !== "number" || !Number.isSafeInteger(raw.messageCount) || raw.messageCount < 0) continue;
+    if (raw.lastMessageAt !== null && !isTimestamp(raw.lastMessageAt)) continue;
+    seen.add(raw.threadId);
+    kept.push({
+      threadId: raw.threadId,
+      title: clip(raw.title.trim(), BOT_CACHE_LIMITS.maxTitleChars),
+      isMain: raw.isMain,
+      pinned: raw.pinned,
+      archived: raw.archived,
+      messageCount: raw.messageCount,
+      lastMessageAt: raw.lastMessageAt,
+    });
+  }
+  if (kept.length === 0) return null;
+  const resolvedActive =
+    typeof activeThreadId === "string" && activeThreadId.length > 0 && activeThreadId.length <= 256 && seen.has(activeThreadId)
+      ? activeThreadId
+      : undefined;
+  return {
+    savedAt,
+    ...(resolvedActive ? { activeThreadId: resolvedActive } : {}),
+    threads: kept,
+  };
+}
+
 function parseStoredEntry(value: unknown, owner: BotCacheSessionOwner): StoredBotEntry | null {
   const row = record(value);
   if (!row || owner.platformId === null) return null;
@@ -381,6 +439,30 @@ function parseStoredEntry(value: unknown, owner: BotCacheSessionOwner): StoredBo
     ? { requestId: pending.requestId, createdAt: pending.createdAt }
     : null;
 
+  let threads: CachedBotThreadsState | null = null;
+  if (row.threads !== undefined && row.threads !== null) {
+    const rawThreadsObj = record(row.threads);
+    if (rawThreadsObj && isTimestamp(rawThreadsObj.savedAt) && Array.isArray(rawThreadsObj.threads)) {
+      threads = projectThreads(
+        rawThreadsObj.threads.filter((item): item is CachedBotThreadSummary => {
+          const rec = record(item);
+          return Boolean(
+            rec &&
+              typeof rec.threadId === "string" &&
+              typeof rec.title === "string" &&
+              typeof rec.isMain === "boolean" &&
+              typeof rec.pinned === "boolean" &&
+              typeof rec.archived === "boolean" &&
+              typeof rec.messageCount === "number" &&
+              (rec.lastMessageAt === null || typeof rec.lastMessageAt === "number"),
+          );
+        }),
+        rawThreadsObj.savedAt,
+        typeof rawThreadsObj.activeThreadId === "string" ? rawThreadsObj.activeThreadId : undefined,
+      );
+    }
+  }
+
   return {
     scopeKey: expectedScopeKey,
     registrationId: row.registrationId,
@@ -398,6 +480,7 @@ function parseStoredEntry(value: unknown, owner: BotCacheSessionOwner): StoredBo
     updatedAt: row.updatedAt,
     history,
     ...(pendingTurn ? { pendingTurn } : {}),
+    ...(threads ? { threads } : {}),
   };
 }
 
@@ -416,7 +499,25 @@ function fitEntries(
     if (utf8(serialized).length <= BOT_CACHE_LIMITS.maxRecordBytes) {
       return { entries, serialized };
     }
-    // First evict oldest bot history, preserving directory summaries.
+    // First evict optional thread metadata, preserving main history and directory summaries.
+    let oldestThreadsIdx = -1;
+    let oldestThreadsSavedAt = Number.POSITIVE_INFINITY;
+    for (let i = 0; i < entries.length; i++) {
+      const t = entries[i]!.threads;
+      if (t && t.savedAt < oldestThreadsSavedAt) {
+        oldestThreadsSavedAt = t.savedAt;
+        oldestThreadsIdx = i;
+      }
+    }
+    if (oldestThreadsIdx >= 0) {
+      entries = entries.map((entry, idx) => {
+        if (idx !== oldestThreadsIdx) return entry;
+        const { threads: _dropThreads, ...rest } = entry;
+        return rest;
+      });
+      continue;
+    }
+    // Next evict oldest bot history, preserving directory summaries.
     let oldestHistoryIdx = -1;
     let oldestSavedAt = Number.POSITIVE_INFINITY;
     for (let i = 0; i < entries.length; i++) {
@@ -739,6 +840,55 @@ export class BotCache {
     this.commit(this.entries.map(e => e === entry ? rest : e));
   }
 
+  /** Store bounded thread summaries for offline inspection under the exact 11-tuple isolation scope. */
+  recordThreads(
+    scope: BotCacheScopeTuple,
+    threads: readonly BotThreadSummary[],
+    activeThreadId?: string,
+  ): void {
+    const key = botCacheScopeKey(scope);
+    const entry = this.entries.find(e => e.scopeKey === key);
+    if (!entry) return;
+    const projected = projectThreads(threads, this.now(), activeThreadId);
+    const nextEntry: StoredBotEntry = projected
+      ? { ...entry, threads: projected }
+      : (() => {
+          const { threads: _drop, ...rest } = entry;
+          return rest;
+        })();
+    this.commit(this.entries.map(e => (e === entry ? nextEntry : e)));
+  }
+
+  /** Read bounded thread summaries for `(nodeId, botId)` under the active owner + confirmed registration + optional grantEpoch. */
+  getActiveThreads(nodeId: string, botId: string, expectedGrantEpoch?: number): CachedBotThreadsState | null {
+    const owner = this.owner;
+    const reg = this.registration;
+    if (!owner || owner.platformId === null) return null;
+    const entry = this.entries.find(e => e.nodeId === nodeId && e.botId === botId);
+    if (!entry || !entry.threads) return null;
+    if (reg !== undefined && (reg === null || entry.registrationId !== reg.registrationId || entry.registrationEpoch !== reg.epoch)) {
+      return null;
+    }
+    if (expectedGrantEpoch !== undefined && entry.grantEpoch !== expectedGrantEpoch) {
+      return null;
+    }
+    const expectedKey = botCacheScopeKey({
+      platformId: owner.platformId,
+      platformOrigin: owner.platformOrigin,
+      accountId: owner.accountId,
+      loginSessionId: owner.loginSessionId,
+      deviceId: owner.deviceId,
+      deviceKeyFingerprint: owner.deviceKeyFingerprint,
+      registrationId: entry.registrationId,
+      registrationEpoch: entry.registrationEpoch,
+      nodeId: entry.nodeId,
+      botId: entry.botId,
+      botGrantEpoch: entry.grantEpoch,
+    });
+    if (entry.scopeKey !== expectedKey) return null;
+    return entry.threads;
+  }
+
   /** Immediately retire one Bot's cached summary & history (e.g. on `bot/access/revoked` or `permission/denied`). */
   retireBot(nodeId: string, botId: string): void {
     const filtered = this.entries.filter(e => !(e.nodeId === nodeId && e.botId === botId));
@@ -750,7 +900,7 @@ export class BotCache {
   private publish(entries: readonly StoredBotEntry[]): void {
     this.entries = entries;
     this.snapshot = {
-      bots: entries.map(({ scopeKey: _k, registrationId: _r, registrationEpoch: _e, history, pendingTurn: _p, ...summary }) => ({
+      bots: entries.map(({ scopeKey: _k, registrationId: _r, registrationEpoch: _e, history, pendingTurn: _p, threads: _t, ...summary }) => ({
         ...summary,
         ...projectLatestMessagePreview(history?.messages),
       })),

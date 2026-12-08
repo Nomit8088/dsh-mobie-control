@@ -3,6 +3,9 @@ import { type BotCliConnectorsContext } from "./bot-cli-connectors.ts";
 import { type BotComputerContext } from "./bot-computer.ts";
 import { type BotMailConnectionContext } from "./bot-mail.ts";
 import { type BotMcpConnectionsContext } from "./bot-mcp.ts";
+import { type BotMemoryChangeEvent, type BotMemoryContext } from "./bot-memory.ts";
+import { type BotSkillsContext } from "./bot-skills.ts";
+import { type BotThreadsContext } from "./bot-threads.ts";
 import { type BotConnectorHint, type BotTurnSource } from "./bot-turn-sources.ts";
 import { platformDataSnapshot, platformParseData } from "./platform-data.ts";
 import { type PlatformTime, type PlatformVerify, checkPlatformWindow, platformCanonicalJson } from "./platform-sign.ts";
@@ -44,12 +47,26 @@ export const BOT_CAP_RECENT_HISTORY = "bot/v1/recent-history" as const;
  * context as an exact record).
  */
 export const BOT_CAP_REASONING = "bot/v1/reasoning" as const;
+/**
+ * Optional. When negotiated, `bot/personal/settings/{get,set}` supports extended agent profile fields
+ * (`personaPreset`, `memoryEnabled`, `inheritAccountMemory`, `disabledSkillIds`) and 8,000-char instructions.
+ */
+export const BOT_CAP_AGENT_PROFILE = "bot/v1/agent-profile" as const;
 
 export const BOT_REASONING_EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 export type BotReasoningEffort = (typeof BOT_REASONING_EFFORTS)[number];
 
+export const BOT_PERSONA_PRESETS = ["default", "companion", "assistant", "expert", "concise", "custom"] as const;
+export type BotPersonaPreset = (typeof BOT_PERSONA_PRESETS)[number];
+
+export function isBotPersonaPreset(value: unknown): value is BotPersonaPreset {
+  return typeof value === "string" && (BOT_PERSONA_PRESETS as readonly string[]).includes(value);
+}
+
 export const BOT_PERSONAL_MAX_NAME = 80;
-export const BOT_PERSONAL_MAX_INSTRUCTIONS = 4_000;
+export const BOT_PERSONAL_LEGACY_MAX_INSTRUCTIONS = 4_000;
+export const BOT_PERSONAL_MAX_INSTRUCTIONS = 8_000;
+export const BOT_PERSONAL_MAX_DISABLED_SKILLS = 128;
 export const BOT_PERSONAL_MAX_PER_ACCOUNT = 32;
 export const BOT_PERSONAL_COMMAND_LIFETIME_MS = 120_000;
 export const BOT_PERSONAL_SYNC_BATCH = 16;
@@ -294,6 +311,18 @@ export const BOT_ERROR_DEFINITIONS = {
   "computer/exec-denied": { retryable: false, message: "host command rejected by security policy" },
   "computer/exec-timeout": { retryable: true, message: "host command timed out" },
   "computer/busy-by-other-bot": { retryable: true, message: "another Bot is currently using the Mac virtual display" },
+  "memory/not-found": { retryable: false, message: "memory item not found" },
+  "memory/locked": { retryable: false, message: "memory item is locked and cannot be automatically modified" },
+  "memory/limit-exceeded": { retryable: false, message: "maximum memory items reached for this scope" },
+  "memory/secret-rejected": { retryable: false, message: "memory content appears to contain credentials or secrets" },
+  "thread/not-found": { retryable: false, message: "thread not found" },
+  "thread/forbidden": { retryable: false, message: "thread does not belong to current bot and account scope" },
+  "thread/has-active-schedules": { retryable: false, message: "thread has active schedules; pause or delete them first" },
+  "thread/cannot-delete-main": { retryable: false, message: "main thread cannot be deleted; clear its context instead" },
+  "thread/limit-exceeded": { retryable: false, message: "maximum threads reached for this bot" },
+  "skill/not-found": { retryable: false, message: "skill not found" },
+  "skill/limit-exceeded": { retryable: false, message: "maximum private skills reached for this account" },
+  "skill/invalid": { retryable: false, message: "skill definition is invalid or contains disallowed content" },
   "internal/error": { retryable: false, message: "bot runtime internal error" },
 } as const;
 
@@ -624,6 +653,7 @@ export interface BotHistoryItem {
   readonly createdAt: number;
   readonly sources?: readonly BotTurnSource[];
   readonly connectorHints?: readonly BotConnectorHint[];
+  readonly memoryEvents?: readonly BotMemoryChangeEvent[];
 }
 
 export interface BotHistoryPage {
@@ -701,6 +731,14 @@ export interface BotContextV1 {
   readonly recentHistory?: true;
   /** Explicit node support. Requires {@link BOT_CAP_TURN_SOURCES}. */
   readonly turnSources?: true;
+  /** Explicit node support. Requires {@link BOT_CAP_MEMORY}. */
+  readonly memory?: BotMemoryContext;
+  /** Explicit node support. Requires {@link BOT_CAP_THREADS}. */
+  readonly threadsSummary?: BotThreadsContext;
+  /** Explicit node support. Requires {@link BOT_CAP_AGENT_PROFILE}. */
+  readonly agentProfile?: true;
+  /** Explicit node support. Requires {@link BOT_CAP_SKILLS}. */
+  readonly skills?: BotSkillsContext;
   /** Present only with {@link BOT_CAP_CHAT_FEATURES}. Verify the field as well as the capability. */
   readonly chatFeatures?: BotChatFeatures;
   readonly capabilityPacks: readonly BotCapabilityPack[];
@@ -1440,6 +1478,10 @@ export const checkBotDescriptor: Check = v =>
 
 export const parseBotDescriptor = (v: unknown): BotDescriptor | null =>
   platformParseData<BotDescriptor>(v, checkBotDescriptor);
+
+export const checkBotPersonalLegacyInstructions: Check = value =>
+  typeof value === "string" && value.length <= BOT_PERSONAL_LEGACY_MAX_INSTRUCTIONS &&
+  !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\p{Cs}]/u.test(value);
 
 export const checkBotPersonalInstructions: Check = value =>
   typeof value === "string" && value.length <= BOT_PERSONAL_MAX_INSTRUCTIONS &&

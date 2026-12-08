@@ -6,6 +6,7 @@ import type { BotBrowserToolsProvider, BotToolMap } from "./capabilities/registr
 import { type BotSearchCapabilityOptions } from "./capabilities/search.ts";
 import { type BotBrowserConfig, type BotRuntimeConfig } from "./config.ts";
 import { ComputerBridgeServer } from "./computer-bridge.ts";
+import { BotConnectorStatusRegistry, type BotConnectorStatusProvider } from "./connector-status.ts";
 import { MastraEngine, type BotModelResolver } from "./engine/mastra-engine.ts";
 import { type BotGoogleOptions } from "./google-connections.ts";
 import { type BotCliOptions } from "./cli-connections.ts";
@@ -15,6 +16,7 @@ import { BotLedger, type SchedulePrepareDecisionEvent } from "./ledger.ts";
 import { BotModelCatalogManager } from "./model-catalog.ts";
 import { BotNotificationPublisher } from "./notifications.ts";
 import { BotPlatformSync } from "./platform-sync.ts";
+import { BotSkillManager, type BotSkillPlaceholderResolver } from "./skills.ts";
 import { BotWssServer } from "./transport.ts";
 import type { BotActorScope } from "./types.ts";
 export * from "./types.ts";
@@ -37,17 +39,27 @@ export * from "./mcp-store.ts";
 export * from "./mail-client.ts";
 export * from "./mail-connections.ts";
 export * from "./mail-store.ts";
+export * from "./memory-guard.ts";
+export * from "./memory-store.ts";
+export * from "./thread-store.ts";
+export * from "./skill-store.ts";
+export * from "./skills.ts";
+export * from "./connector-status.ts";
 export * from "./computer-bridge.ts";
 export * from "./capabilities/sandbox-fs.ts";
 export * from "./capabilities/search.ts";
 export * from "./capabilities/cli.ts";
 export * from "./capabilities/mail.ts";
+export * from "./capabilities/memory.ts";
 export * from "./capabilities/computer.ts";
 export { createDeepSeekSearchBackend } from "./capabilities/deepseek-search.ts";
 export { createPublicUrlReader, type PublicUrlReader, type PublicUrlResult } from "./capabilities/public-url.ts";
 export * from "./capabilities/browser.ts";
 export * from "./capabilities/registry.ts";
 export * from "./engine/types.ts";
+export * from "./engine/prompt-builder.ts";
+export * from "./engine/thread-compactor.ts";
+export * from "./engine/memory-extractor.ts";
 export * from "./engine/mastra-engine.ts";
 export * from "./transport.ts";
 export interface BotRuntimePlatformSyncOptions {
@@ -90,6 +102,15 @@ export interface BotRuntimeServerOptions {
     readonly browser?: BotRuntimeBrowserOptions;
     readonly browserToolsProvider?: BotBrowserToolsProvider;
     readonly computerBridge?: ComputerBridgeServer;
+    /** Optional Phase 2 extension hook: additional live connector status providers for Prompt Layer 4. */
+    readonly connectorStatusProviders?: readonly BotConnectorStatusProvider[];
+    /** Optional Phase 2 extension hook: logical path placeholder resolver for read-only Skills (e.g. `{{VAULT_ROOT}}`). */
+    readonly skillPlaceholderResolver?: BotSkillPlaceholderResolver;
+    /** Optional Phase 2 extension hook: custom connector authorization filter for read-only Skills. */
+    readonly isSkillConnectorAuthorized?: (connectorId: string, scope: {
+        readonly accountId: string;
+        readonly botId: string;
+    }) => boolean;
     readonly extraToolsProvider?: (scope: BotActorScope) => BotToolMap;
     readonly schedulerTickIntervalMs?: number;
     readonly confirmationTtlMs?: number;
@@ -120,6 +141,8 @@ export interface RunningBotRuntime {
     readonly modelCatalog: BotModelCatalogManager;
     readonly browser: BotBrowserManager | null;
     readonly computerBridge: ComputerBridgeServer | null;
+    readonly skills: BotSkillManager;
+    readonly connectorStatusRegistry: BotConnectorStatusRegistry;
     readonly admission: BotAdmissionController;
     readonly engine: MastraEngine;
     readonly server: BotWssServer;

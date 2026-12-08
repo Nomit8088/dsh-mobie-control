@@ -1,9 +1,11 @@
 /** Personal Bot lifecycle, settings, and signed node commands. */
 import {
   BOT_PERSONAL_COMMAND_LIFETIME_MS,
+  BOT_PERSONAL_MAX_DISABLED_SKILLS,
   BOT_PERSONAL_MAX_PER_ACCOUNT,
   BOT_PERSONAL_SYNC_BATCH,
   type BotDescriptor,
+  type BotPersonaPreset,
   type BotPersonalAvatar,
   type BotResult,
   type BotVerify,
@@ -15,6 +17,7 @@ import {
   isAccountId,
   isBotId,
   isBotNodeId,
+  isBotPersonaPreset,
   isBotPersonalAvatar,
   isOperationId,
   isPlainRecord,
@@ -71,7 +74,28 @@ export type BotPersonalMutation = { readonly operationId: string } & (
 export interface BotPersonalSettings {
   readonly revision: number;
   readonly instructions: string;
+  readonly personaPreset?: BotPersonaPreset;
+  readonly memoryEnabled?: boolean;
+  readonly inheritAccountMemory?: boolean;
+  readonly disabledSkillIds?: readonly string[];
 }
+
+export interface BotPersonalSettingsSetArgs {
+  readonly expectedRevision: number;
+  readonly instructions?: string;
+  readonly personaPreset?: BotPersonaPreset;
+  readonly memoryEnabled?: boolean;
+  readonly inheritAccountMemory?: boolean;
+  readonly disabledSkillIds?: readonly string[];
+}
+
+const DISABLED_SKILL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+const checkDisabledSkillIds: Check = checkArray<string>(
+  v => typeof v === "string" && DISABLED_SKILL_ID_RE.test(v),
+  s => s,
+  BOT_PERSONAL_MAX_DISABLED_SKILLS,
+);
+const isBool: Check = v => typeof v === "boolean";
 
 const personalAppearanceFields = { displayName: safeDisplayName, avatar: isBotPersonalAvatar };
 const personalTargetFields = { nodeId: isBotNodeId, botId: isBotId, expectedRevision: positiveInt };
@@ -107,9 +131,37 @@ export const parseBotPersonalMutation = (value: unknown): BotPersonalMutation | 
   });
 
 export const parseBotPersonalSettings = (value: unknown): BotPersonalSettings | null =>
-  platformParseData<BotPersonalSettings>(value, item => platformExact(item, {
-    revision: positiveInt, instructions: checkBotPersonalInstructions,
-  }));
+  platformParseData<BotPersonalSettings>(value, item => {
+    if (!isPlainRecord(item)) return false;
+    return platformExact(item, {
+      revision: positiveInt,
+      instructions: checkBotPersonalInstructions,
+      ...(Object.hasOwn(item, "personaPreset") ? { personaPreset: isBotPersonaPreset } : {}),
+      ...(Object.hasOwn(item, "memoryEnabled") ? { memoryEnabled: isBool } : {}),
+      ...(Object.hasOwn(item, "inheritAccountMemory") ? { inheritAccountMemory: isBool } : {}),
+      ...(Object.hasOwn(item, "disabledSkillIds") ? { disabledSkillIds: checkDisabledSkillIds } : {}),
+    });
+  });
+
+export const parseBotPersonalSettingsSetArgs = (value: unknown): BotPersonalSettingsSetArgs | null =>
+  platformParseData<BotPersonalSettingsSetArgs>(value, item => {
+    if (!isPlainRecord(item)) return false;
+    const hasEditableField =
+      Object.hasOwn(item, "instructions") ||
+      Object.hasOwn(item, "personaPreset") ||
+      Object.hasOwn(item, "memoryEnabled") ||
+      Object.hasOwn(item, "inheritAccountMemory") ||
+      Object.hasOwn(item, "disabledSkillIds");
+    if (!hasEditableField) return false;
+    return platformExact(item, {
+      expectedRevision: positiveInt,
+      ...(Object.hasOwn(item, "instructions") ? { instructions: checkBotPersonalInstructions } : {}),
+      ...(Object.hasOwn(item, "personaPreset") ? { personaPreset: isBotPersonaPreset } : {}),
+      ...(Object.hasOwn(item, "memoryEnabled") ? { memoryEnabled: isBool } : {}),
+      ...(Object.hasOwn(item, "inheritAccountMemory") ? { inheritAccountMemory: isBool } : {}),
+      ...(Object.hasOwn(item, "disabledSkillIds") ? { disabledSkillIds: checkDisabledSkillIds } : {}),
+    });
+  });
 
 export interface BotPersonalCommand {
   readonly schemaVersion: 1;

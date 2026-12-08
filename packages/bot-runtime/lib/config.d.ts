@@ -72,6 +72,37 @@ export declare const DEFAULT_COMPUTER_INTERNAL_LISTEN_HOST: "127.0.0.1";
 export declare const DEFAULT_COMPUTER_INTERNAL_LISTEN_PORT: 8789;
 export declare const DEFAULT_COMPUTER_MAX_STEPS: 30;
 export declare const DEFAULT_COMPUTER_MAX_IMAGE_HISTORY_STEPS: 3;
+export declare const DEFAULT_BOT_MAX_STEPS: 30;
+export declare const MAX_BOT_MAX_STEPS: 50;
+export interface BotMemoryConfig {
+    /** Max L1 account-level long-term memories per account (default 500). */
+    readonly maxAccountMemories: number;
+    /** Max L2 Bot-level working memories per `(botId, accountId)` (default 500). */
+    readonly maxBotMemories: number;
+    /** Target token threshold for L3 verbatim hot context before rolling compression (default 40_000). */
+    readonly hotWindowTokens: number;
+    /** Safety floor on maximum raw messages kept in L3 hot context (default 200). */
+    readonly hotMaxMessages: number;
+    /** Token budget for pinned/core L1+L2 memories always injected in System Prompt (default 1_800). */
+    readonly pinnedBudgetTokens: number;
+    /** Top-K long-tail memories recalled via FTS5 per user turn (default 8). */
+    readonly recallTopK: number;
+    /** Enable lightweight non-blocking post-turn memory extraction (default true). */
+    readonly autoExtract: boolean;
+}
+export declare const DEFAULT_BOT_MEMORY_CONFIG: BotMemoryConfig;
+export interface BotSkillsConfig {
+    /** Optional node-level read-only directory containing public declarative Markdown Skills. */
+    readonly publicDir?: string;
+    /** Max private skills per account in `ledger.sqlite` (default 64). */
+    readonly maxPrivatePerAccount: number;
+}
+export declare const DEFAULT_BOT_SKILLS_CONFIG: BotSkillsConfig;
+export interface BotThreadsConfig {
+    /** Max threads per `(botId, accountId)` (default 100). */
+    readonly maxPerBot: number;
+}
+export declare const DEFAULT_BOT_THREADS_CONFIG: BotThreadsConfig;
 export interface BotComputerConfig {
     readonly enabled: boolean;
     readonly ownerAccountId: string;
@@ -121,6 +152,14 @@ export interface BotRuntimeConfig {
     readonly tlsSpkiSha256B64?: string | null;
     /** Local-only base safety system prompt applied to all user-created Bots on this node. */
     readonly systemPrompt?: string;
+    /** Default max tool-loop steps for ordinary interactive turns (default 30, hard ceiling 50). */
+    readonly defaultMaxSteps?: number;
+    /** Three-tier memory and L3 token rolling compression limits. */
+    readonly memory?: Partial<BotMemoryConfig>;
+    /** Lightweight read-only declarative Markdown Skill configuration. */
+    readonly skills?: Partial<BotSkillsConfig>;
+    /** Multi-thread limits per Bot. */
+    readonly threads?: Partial<BotThreadsConfig>;
     /** Optional node-level safety ceilings capping Gateway-assigned account quotas. */
     readonly maxQuotas?: Partial<BotAccountQuotas>;
     readonly browser?: Partial<BotBrowserConfig>;
@@ -171,6 +210,10 @@ export declare function validateComputerSharedSecret(raw: unknown, label?: strin
  * Returns `null` when `config.computer` is absent or `enabled !== true`.
  */
 export declare function resolveBotComputerConfig(config: BotRuntimeConfig, env?: NodeJS.ProcessEnv): ResolvedBotComputerConfig | null;
+export declare function resolveBotDefaultMaxSteps(config: BotRuntimeConfig, override?: number): number;
+export declare function resolveBotMemoryConfig(config: BotRuntimeConfig): BotMemoryConfig;
+export declare function resolveBotSkillsConfig(config: BotRuntimeConfig): BotSkillsConfig;
+export declare function resolveBotThreadsConfig(config: BotRuntimeConfig): BotThreadsConfig;
 export declare function resolveBotBrowserConfig(config: BotRuntimeConfig): BotBrowserConfig;
 /**
  * Resolves effective account quotas from the Gateway-assigned account policy,

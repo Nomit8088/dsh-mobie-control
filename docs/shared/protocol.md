@@ -6,7 +6,7 @@
 
 托管 App 经内嵌 Tailscale 使用 `/mobile/v3` 连接 Bridge，由平台签发授权，Bridge 按当前策略执行（不再提供 `/mobile/v2` 或本机扫码配对/管理页面；本机 admin 仅保留 loopback JSON 诊断接口）。Gateway 提供 APK 分发和公网控制面。
 
-会话业务适配 `ctx.sessionController`；持久事件、assistant 流、审批提问与可选能力见 §4–§7。独立 Bot 的[回合状态与断线恢复](../bot/architecture.md#63-会话帧断线恢复确认卡片与附件契约-p0-6)及联网、模型、历史、来源和附件能力见 [Bot 聊天能力协商](../bot/architecture.md#64-botv1-聊天能力协商)，Google Workspace 授权与回调见 [Bot 连接协议](../bot/architecture.md#113-google-workspace)。本文的 DSH owner `$events` 仲裁是宿主内部服务，与 APK 分发 Gateway 无关。适用的宿主版本与 API 见[会话控制与事件](implementation-facts.md#会话控制与事件)、[审批、提问和 owner 会话](implementation-facts.md#审批提问和-owner-会话)及[工作区](implementation-facts.md#工作区)。
+会话业务适配 `ctx.sessionController`；持久事件、assistant 流、审批提问与可选能力见 §4–§7。独立 Bot 的[回合状态与断线恢复](../bot/architecture.md#63-会话帧断线恢复确认卡片与附件契约-p0-6)、[Bot 聊天能力协商](../bot/architecture.md#64-botv1-聊天能力协商)、[连接应用](../bot/architecture.md#11-连接应用)及[通用 Personal Agent 底座（记忆、多话题、人格编排与只读 Skills）](../bot/architecture.md#12-通用-personal-agent-底座phase-1记忆多话题人格编排与只读-skills)见 Bot 架构文档。本文的 DSH owner `$events` 仲裁是宿主内部服务，与 APK 分发 Gateway 无关。适用的宿主版本与 API 见[会话控制与事件](implementation-facts.md#会话控制与事件)、[审批、提问和 owner 会话](implementation-facts.md#审批提问和-owner-会话)及[工作区](implementation-facts.md#工作区)。
 
 源码依据：[常量](../../packages/mobile-protocol/src/constants.ts)、[帧](../../packages/mobile-protocol/src/frames.ts)、[签名](../../packages/mobile-protocol/src/sign.ts)、[端点校验](../../packages/mobile-protocol/src/tailnet.ts)。
 

@@ -1,6 +1,6 @@
 import { Mastra } from "@mastra/core";
 import { Memory } from "@mastra/memory";
-import { type BotActiveTurnSnapshot, type BotHistoryArgs, type BotHistoryPage, type BotSchedule } from "@dsh-mobile/protocol";
+import { type BotActiveTurnSnapshot, type BotHistoryArgs, type BotHistoryPage, type BotSchedule, type BotThreadSummary } from "@dsh-mobile/protocol";
 import { type BotAdmissionController } from "../admission.ts";
 import type { BotBrowserManager } from "../capabilities/browser.ts";
 import { type BotBrowserToolsProvider, type BotToolMap } from "../capabilities/registry.ts";
@@ -10,7 +10,9 @@ import type { ComputerBridgeServer, ComputerObservePayload } from "../computer-b
 import { type BotRuntimeConfig, type EffectiveBotDefinition } from "../config.ts";
 import { type BotLedger, type PersonalBotDefinition, type SchedulePrepareDecisionEvent } from "../ledger.ts";
 import { BotModelCatalogManager } from "../model-catalog.ts";
+import type { BotSkillManager } from "../skills.ts";
 import type { BotActorScope } from "../types.ts";
+import { type ThreadCompactorOptions } from "./thread-compactor.ts";
 import type { BotEngine, BotRespondConfirmationInput, BotScheduleInput, BotSchedulePatch, BotSendTurnInput, BotStreamEvent } from "./types.ts";
 export type BotModelResolver = (modelId: string, context: {
     readonly botId: string;
@@ -29,6 +31,8 @@ export interface MastraEngineOptions {
     readonly browserManager?: BotBrowserManager;
     readonly browserToolsProvider?: BotBrowserToolsProvider;
     readonly computerBridge?: ComputerBridgeServer;
+    readonly skillManager?: BotSkillManager;
+    readonly summarizeThreadWithModel?: ThreadCompactorOptions["summarizeWithModel"];
     readonly extraToolsProvider?: (scope: BotActorScope) => BotToolMap;
     readonly schedulerTickIntervalMs?: number;
     readonly confirmationTtlMs?: number;
@@ -81,7 +85,7 @@ export declare class MastraEngine implements BotEngine {
     private getAgentOrThrow;
     private resolveModelConfig;
     /**
-     * Idempotently ensures the deterministic user main thread exists in Mastra Memory.
+     * Idempotently ensures the deterministic user main thread exists in Mastra Memory and ledger.
      * Required before creating any threaded schedule to prevent Mastra 1.86.0
      * `AgentScheduleWorker` `selfClean` from deleting the schedule on `thread-missing`.
      */
@@ -89,6 +93,12 @@ export declare class MastraEngine implements BotEngine {
         threadId: string;
         resourceId: string;
     }>;
+    ensureThread(botId: string, accountId: string, threadId: string, title?: string): Promise<{
+        threadId: string;
+        resourceId: string;
+    }>;
+    private scheduleBackgroundTask;
+    private loadChronologicalThreadMessages;
     start(): Promise<void>;
     stop(): Promise<void>;
     private makeScheduleOps;
@@ -122,9 +132,24 @@ export declare class MastraEngine implements BotEngine {
     listHistory(scope: BotActorScope, cursor?: string, limit?: number, order?: BotHistoryArgs["order"]): Promise<BotHistoryPage>;
     private annotateHistory;
     private listRecentHistory;
+    listThreads(scope: BotActorScope, options?: {
+        readonly includeArchived?: boolean;
+        readonly limit?: number;
+    }): Promise<readonly BotThreadSummary[]>;
+    createThread(scope: BotActorScope, title?: string): Promise<BotThreadSummary>;
+    updateThread(scope: BotActorScope, threadId: string, patch: {
+        readonly title?: string;
+        readonly pinned?: boolean;
+        readonly archived?: boolean;
+    }): Promise<BotThreadSummary>;
+    clearThread(scope: BotActorScope, threadId: string): Promise<{
+        readonly thread: BotThreadSummary;
+        readonly clearedMessages: number;
+    }>;
+    deleteThread(scope: BotActorScope, threadId: string): Promise<void>;
     private toBotSchedule;
     private assertSchedulesEnabled;
-    listSchedules(scope: BotActorScope): Promise<readonly BotSchedule[]>;
+    listSchedules(scope: BotActorScope, threadId?: string): Promise<readonly BotSchedule[]>;
     createSchedule(scope: BotActorScope, spec: BotScheduleInput): Promise<BotSchedule>;
     updateSchedule(scope: BotActorScope, scheduleId: string, patch: BotSchedulePatch): Promise<BotSchedule>;
     pauseSchedule(scope: BotActorScope, scheduleId: string): Promise<void>;
