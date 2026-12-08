@@ -1,70 +1,71 @@
 # Cetus / DSH Mobile
 
-Cetus 是原生 Android App，通过内嵌 Tailscale 直连 DSH 主机插件。用户从公网 HTTPS 平台登录、登记手机并访问已授权的实例，可管理会话、处理审批与提问、预览交付物，也可使用本地助手和已授予的手机能力。Gateway 同时提供管理台与独立 APK 分发。
+Cetus 是一个 Android 客户端，可在同一账号下使用个人 Bot 和获授权的 DSH 工作台。手机经 Gateway 登录并完成登记，首页按账号权限显示入口。
 
-本仓库采用 **monorepo、三个产品独立版本与发布**。根包仅管理工作区，共享协议为内部依赖。
-
-## 三个模块
-
-| 模块 | 源码与开发入口 | 当前源码版本 | Tag 规则 | 当前文档 |
-| --- | --- | --- | --- | --- |
-| DSH 插件 | [@dsh-mobile/bridge](packages/dsh-mobile-bridge/README.md) | 0.2.0 | `bridge/vX.Y.Z` | [插件文档](docs/bridge/README.md) |
-| Android App | [@dsh-mobile/mobile](apps/mobile/README.md) | 0.7.6 / Android versionCode 32 | `app/vX.Y.Z` | [App 文档](docs/app/README.md) |
-| Gateway | [@dsh-mobile/gateway](packages/gateway/README.md) | 0.0.0 | `gateway/vX.Y.Z` | [网关文档](docs/gateway/README.md) |
-
-源码版本、APK 构建号与发布记录分别维护。新设备通过 Gateway 平台登记，当前 App 登录后统一使用 `mobile/v3`。运行前按[平台准入](docs/shared/platform.md#生产准入与验收)核对宿主能力；签名、发布和安装见[发布规范](docs/releases.md)。
+- **个人 Bot**运行在独立节点。用户可以自建 Bot、配置人格和记忆、组织多个话题、管理只读声明式 Skills，并按权限连接应用。纯 Bot 账号通过公网连接，无需加入 Tailnet。[Bot 使用指南](docs/app/usage.md#bots-与独立-bot-会话)
+- **DSH 工作台**通过 App 内嵌的 Tailscale 直连 DSH 主机，支持管理会话、处理审批和提问、预览交付物，以及浏览已授权的 NAS 目录。[App 使用指南](docs/app/usage.md) · [平台准入与验收](docs/shared/platform.md#生产准入与验收)
+- **本机助手**通过 Android 端的统一权限服务使用已授予的手机能力。获授权的管理员还可通过 Bot 在 Mac mini 上使用受控命令和副屏操作，并从 App 实时观看或接管副屏。[手机控制](docs/app/device-control.md) · [Mac 电脑控制](docs/bot/mac-computer.md)
 
 ## 架构
 
 ```text
-控制：    浏览器 / App / Bridge ── 公网 HTTPS ── 反代 ── loopback Gateway
-业务：    App ── 内嵌 Tailscale ── pinned WSS ── Bridge ── DSH sessionController
-更新：    App ── 平台 HTTPS ── Gateway 已发布的签名清单与 APK
-手机能力：App 本地助手 ── 手机统一权限服务 ── Android 原生模块
+平台控制面    浏览器 / App / Bridge / Bot Runtime → 公网 HTTPS 反代 → Gateway
+DSH 工作台    App → 内嵌 Tailscale / 固定证书公钥的 WSS (/mobile/v3) → Bridge → DSH
+个人 Bot      App → 独立公网域名 WSS (/bot/v1) → Bot Runtime → Mastra
+Mac 实时画面  App → 内嵌 Tailscale / 固定证书公钥的 WSS → Mac Computer Daemon
+Mac 控制桥    Mac Computer Daemon → 宿主机回环 WebSocket → Bot Runtime
+APK 更新      App → Gateway 公网 HTTPS → 签名更新清单与 APK
 ```
 
-Gateway 使用 Node.js + SQLite，账号与审核控制面和 APK 分发使用独立数据库。平台审核后为手机代发一次性入网凭据，Bridge 按当前授权接受业务；流量不经 Gateway 转发。配置见[网关运维](docs/gateway/operations.md)，职责与数据流见[架构](docs/shared/architecture.md)。
+Gateway 使用 Node.js 和 SQLite，负责账号、手机登记、实例与节点审核、授权和发布管理。它为工作台和 Bot 签发各自的绑定与租约，App 分别直连 Bridge 和 Bot 节点。连接器凭据与执行留在 Bot 节点，节点按 Gateway 下发的账号策略及单 Bot 授权开放能力。[系统架构](docs/shared/architecture.md) · [安全与权限](docs/shared/security.md)
+
+当前源码已接入 GitLab、CTeam 和 Obsidian。定时简报使用已授权的只读工具，可汇总 Google Workspace、QQ 邮箱及上述连接器的数据。Phase 2 已有本地自动化验证，真实上游、Android 真机和目标环境的定时投递仍待验收。[应用连接器与定时任务](docs/bot/architecture.md#13-phase-2-应用连接器与无人值守任务) · [验收状态](docs/shared/feature-matrix.md#phase-2-验收状态)
+
+## 仓库结构
+
+仓库使用 pnpm workspace。Android App、DSH Bridge 和 Gateway 通过现有工具独立管理版本与发布。Bot Runtime 有独立部署入口，Mac Computer Daemon 按需部署在 macOS 宿主机，共享协议供工作区内部复用。[独立发布规范](docs/releases.md)
+
+| 组件 | 源码入口 | 职责与文档 |
+| --- | --- | --- |
+| Android App | [apps/mobile](apps/mobile) | Expo / React Native 客户端、Android 原生能力与两条业务连接。[App 开发](docs/app/development.md) |
+| DSH Bridge | [packages/dsh-mobile-bridge](packages/dsh-mobile-bridge) | Cordis 插件，承接 `/mobile/v3` 并适配 DSH 会话、审批、交付物和宿主文件。[插件开发](docs/bridge/development.md) |
+| Gateway | [packages/gateway](packages/gateway) | 公网 HTTPS 控制面、管理台和签名 APK 分发。[网关运维](docs/gateway/operations.md) · [部署](deploy/README.md) |
+| Bot Runtime | [packages/bot-runtime](packages/bot-runtime) | 承接 `/bot/v1`，运行 Mastra、持久化 Bot 状态、执行连接器和定时任务。[Bot 架构](docs/bot/architecture.md) · [独立部署](deploy/bot-runtime/README.md) |
+| Mac Computer Daemon | [packages/mac-computer-daemon](packages/mac-computer-daemon) | macOS 守护进程与原生 Helper，提供管理员专用的副屏操控、画面流和人工接管。[Mac 控制架构](docs/bot/mac-computer.md) |
+| 共享协议 | [packages/mobile-protocol](packages/mobile-protocol) | 维护业务帧、类型、签名、能力协商和 APK 更新清单。[业务与更新协议](docs/shared/protocol.md) · [平台协议](docs/shared/platform.md) |
 
 ## 开发与验证
 
-参与开发先读[项目 Agent 工作约定](AGENTS.md)，文档调整遵循[文档维护约定](docs/documentation.md)。
+推荐 Node.js 24、pnpm 11.7.0。构建 Android Release APK 另需 JDK 17、Android SDK 和发布签名配置。开发前阅读[项目工作约定](AGENTS.md)，本机环境见[macOS 工具链](docs/shared/local-toolchain.md)。
 
-推荐 Node.js 24、pnpm 11.7.0；App 原生构建另需 JDK 17 和 Android SDK。本机 macOS 的外置盘工具链与入口见[本机 macOS 工具链](docs/shared/local-toolchain.md)。首次安装：
+从仓库根目录安装锁定的依赖。
 
-```powershell
+```sh
 pnpm install --frozen-lockfile
-pnpm release:list
-pnpm release:check
 ```
 
-按模块开发，所有命令均从仓库根目录运行：
-
-| 模块 | 构建 | 类型检查 | 单元测试 |
+| 组件 | 构建 | 类型检查 | 测试 |
 | --- | --- | --- | --- |
-| bridge | `pnpm build:bridge` | `pnpm typecheck:bridge` | `pnpm test:bridge` |
-| App | `pnpm build:app`（Release APK，Windows 构建脚本） | `pnpm typecheck:app` | `pnpm test:app` |
+| Android App | `pnpm build:app`（Windows）或 `pnpm build:app:macos` | `pnpm typecheck:app` | `pnpm test:app` |
+| DSH Bridge | `pnpm build:bridge` | `pnpm typecheck:bridge` | `pnpm test:bridge` |
 | Gateway | `pnpm build:gateway` | `pnpm typecheck:gateway` | `pnpm test:gateway` |
 | Bot Runtime | `pnpm --filter @dsh-mobile/bot-runtime build` | `pnpm --filter @dsh-mobile/bot-runtime typecheck` | `pnpm test:bot` |
+| Mac Computer Daemon | `pnpm --filter @dsh-mobile/mac-computer-daemon build`，原生 Helper 用同包的 `build:helper` | `pnpm --filter @dsh-mobile/mac-computer-daemon typecheck` | `pnpm --filter @dsh-mobile/mac-computer-daemon test` |
 
-跨模块改动运行 `pnpm verify`。它先编译共享协议和 Node 侧产物，再执行工作区与 App 类型检查、各模块和工具回归、文档链接及发布元数据检查。仅运行测试可用 `pnpm test`，测试使用当前编译产物。固定所有者回归可单独运行 `pnpm test:bridge:probe`。Bot 浏览器测试使用锁定版本的 Chromium，部署 TLS 回归使用可执行的 Caddy 2。Android 原生测试、APK 构建和真机验证见[App 开发指南](docs/app/development.md)和[本机工具链](docs/shared/local-toolchain.md)。
+跨模块改动运行 `pnpm verify`。它先编译共享协议、Bridge、Gateway 和 Bot Runtime，再运行类型检查、根测试套件、文档和版本检查。Bot 浏览器测试需要锁定版本的 Chromium，部署 TLS 测试需要 Caddy 2。Android JS 导出、签名 APK 与真机验证入口见 [App 开发指南](docs/app/development.md)。只改文档时运行 `pnpm docs:check` 和 `git diff --check`。
 
 ## 版本与发布
 
-```powershell
-# 预览插件版本变更，显式 --write 才写入
-pnpm release:version bridge 0.2.0
+| 产品 | 当前源码版本 | Tag 规则 |
+| --- | --- | --- |
+| DSH Bridge | 0.2.0 | `bridge/vX.Y.Z` |
+| Android App | 0.7.6 / Android versionCode 32 | `app/vX.Y.Z` |
+| Gateway | 0.0.0 | `gateway/vX.Y.Z` |
 
-# App 同时指定递增的 Android 构建号
-pnpm release:version app 0.6.6 --android-version-code 20
-
-# 在版本变更完成、验证并提交后的干净工作区检查发布目标
-pnpm release:prepare bridge
-```
-
-这些命令不会自动创建提交、tag、推送或部署。准备命令输出精确 commit 对应的人工 tag 命令。规则与完整步骤见[独立发布规范](docs/releases.md)，依赖边界见[兼容规则](docs/shared/compatibility.md)。
+用 `pnpm release:list` 查看源码版本，`pnpm release:check` 核对版本元数据。签名、制品发布及安装验收的步骤见[独立发布规范](docs/releases.md)，组合升级要求见[兼容规则](docs/shared/compatibility.md)。
 
 ## 文档
 
-- [文档中心](docs/README.md)提供 App、Bridge、Gateway 的使用和维护指南。
-- [公网平台协议](docs/shared/platform.md)、[业务与更新协议](docs/shared/protocol.md)及[安全与权限](docs/shared/security.md)定义共享契约。
-- [功能现状与验收](docs/shared/feature-matrix.md)记录当前实现及需真实环境验证的能力。
+- [文档中心](docs/README.md)汇总各模块的使用、开发和运维指南。
+- [功能现状与验收](docs/shared/feature-matrix.md)记录已实现的能力、验证环境和待验收事项。
+- [文档维护约定](docs/documentation.md)记录说明文档的归属和同步规则。
