@@ -1,44 +1,113 @@
 # Cetus / DSH Mobile
 
-Cetus 是一个 Android 客户端，可在同一账号下使用个人 Bot 和获授权的 DSH 工作台。手机经 Gateway 登录并完成登记，首页按账号权限显示入口。
+Cetus 是一个面向 DSH 工作台和个人 Bot 的 Android 客户端。你可以用手机继续电脑上的 DSH 会话、处理审批与提问、查看交付文件，也可以创建有独立话题、记忆和应用连接的个人 Bot。账号、手机登记和资源授权由 Gateway 统一管理，工作台和 Bot 会话各自直连对应的服务。
 
-- **个人 Bot**运行在独立节点。用户可以自建 Bot、配置人格和记忆、组织多个话题、管理只读声明式 Skills，并按权限连接应用。纯 Bot 账号通过公网连接，无需加入 Tailnet。[Bot 使用指南](docs/app/usage.md#bots-与独立-bot-会话)
-- **DSH 工作台**通过 App 内嵌的 Tailscale 直连 DSH 主机，支持管理会话、处理审批和提问、预览交付物，以及浏览已授权的 NAS 目录。[App 使用指南](docs/app/usage.md) · [平台准入与验收](docs/shared/platform.md#生产准入与验收)
-- **本机助手**通过 Android 端的统一权限服务使用已授予的手机能力。获授权的管理员还可通过 Bot 在 Mac mini 上使用受控命令和副屏操作，并从 App 实时观看或接管副屏。[手机控制](docs/app/device-control.md) · [Mac 电脑控制](docs/bot/mac-computer.md)
+[快速开始](#快速开始) · [主要功能](#主要功能) · [系统架构](#系统架构) · [仓库结构](#仓库结构) · [部署与接入](#部署与接入) · [开发与验证](#开发与验证) · [版本与发布](#版本与发布) · [验收状态](#验收状态)
 
-## 架构
+## 快速开始
 
-```text
-平台控制面    浏览器 / App / Bridge / Bot Runtime → 公网 HTTPS 反代 → Gateway
-DSH 工作台    App → 内嵌 Tailscale / 固定证书公钥的 WSS (/mobile/v3) → Bridge → DSH
-个人 Bot      App → 独立公网域名 WSS (/bot/v1) → Bot Runtime → Mastra
-Mac 实时画面  App → 内嵌 Tailscale / 固定证书公钥的 WSS → Mac Computer Daemon
-Mac 控制桥    Mac Computer Daemon → 宿主机回环 WebSocket → Bot Runtime
-APK 更新      App → Gateway 公网 HTTPS → 签名更新清单与 APK
+1. 从部署方获取已配置平台地址和身份的 Android APK，以及管理员启用的账号。安装后登录，点「登记此手机」，等待管理员审核。想先体验界面，可以从登录页进入「体验离线演示」，试用内置会话、审批卡片和交付物预览。
+2. **继续电脑上的工作**时，在「工作台」选择获授权的电脑，再选择工作区与会话。App 按需启动内嵌 Tailscale，可在会话中继续发送消息，也可从待处理事项直接打开对应的审批或提问。
+3. **使用个人 Bot**时，在「Bots」选择已有 Bot，或在管理员已开启自建资格并分配节点和模型后点「创建 Bot」。创建后可从聊天右上角设置人格、记忆和连接应用。只使用 Bot 聊天的账号通过公网连接，无需加入 Tailnet。
+4. **使用本机助手**时，从「Bots」或侧栏打开「本机助手」，按实际任务选择并授权手机资源。文件和 Android 原生操作由手机端的权限服务检查。
+
+[登录与手机接入](docs/app/usage.md#启动登录与手机接入) · [个人 Bot 创建与设置](docs/app/usage.md#个人-bot-创建与设置) · [手机权限](docs/app/device-control.md)
+
+## 主要功能
+
+### DSH 工作台
+
+- **会话与工作区**支持跨电脑切换、按工作区筛选和搜索、流式对话、历史分页与本机加密文字缓存。宿主提供相应能力时，可从手机切换模型和权限预设、调用命令与技能、引用文件，以及查看工作区文件树和 Git Diff。
+- **待处理事项**可以从工作台进入具体会话，核对并回答 DSH 的审批与提问。符合宿主能力和会话权限时，可查看计划、子代理及后台任务。断线后通过原会话或原操作核对结果。
+- **附件与交付物**支持把手机图片或文件发送到会话，预览 DSH `present` 的 Markdown、代码、图片、表格或 PDF，再按需保存。已配置只读挂载且另行获授权的 NAS 目录可从工作台浏览。Office 转 PDF 和资源引用等扩展由宿主能力决定。
+
+[工作台使用指南](docs/app/usage.md#实例会话与文件托管首页) · [NAS 共享目录](docs/gateway/operations.md#nas-共享目录)
+
+### 个人 Bot
+
+- **对话与话题**支持多话题、流式 Markdown、工具进度、回复来源和断线后查询原回合。图片与文档入口按节点和模型能力开放。打开曾读过的会话时可先看本机加密文字缓存。
+- **人格、记忆与 Skills**可以按 Bot 调整使用说明和记忆行为。运行时保存账号级与 Bot 级长期记忆，并对较长的话题生成摘要供后续检索。用户可以查看、锁定或管理记忆。Skills 以只读的声明式 Markdown 提供任务指引，可使用节点公共 Skills、账号私有 Skills，以及从授权的 Obsidian Vault 同步的 Skills。
+- **定时只读简报**支持单次延后或 Cron 调度。例如，可以让 Bot 每天汇总已授权的日历、未读邮件和 GitLab 议题。调度时重新检查账号权限、Bot 授权、连接状态与配额。任务只装配获准的读取工具，聊天和定时任务共用账号每日配额。配置推送后，可收到零正文的投递提醒。
+
+[Bot 会话使用指南](docs/app/usage.md#bots-与独立-bot-会话) · [记忆、话题与 Skills](docs/bot/architecture.md#12-通用-personal-agent-底座phase-1记忆多话题人格编排与只读-skills) · [定时任务工具范围](docs/bot/architecture.md#133-无人值守定时任务)
+
+### Bot 应用连接器
+
+从「连接应用」管理账号在当前 Bot 节点上的连接。可用性取决于节点配置和 Gateway 下发的账号权限。支持单 Bot 开关的连接可以进一步缩小授权范围。下面列出交互对话和定时任务各自的能力。
+
+| 连接器 | 交互对话 | 定时简报 |
+| --- | --- | --- |
+| Google Workspace、QQ 邮箱 | 按授权读取或操作邮件、日历和文档等资源 | 已授权服务的搜索与读取 |
+| GitLab | 连接多个实例，查询项目、仓库、议题和合并请求。指定写操作逐次确认 | 查询和读取 |
+| CTeam | 按节点配置的接口搜索工作项、按编号查找或读取详情 | 查询和读取 |
+| Obsidian | 同步 HTTPS Git Vault、读取和搜索笔记、导入声明式 Skills。笔记写入默认逐次确认，可按连接设置调整 | 读取笔记 |
+| GitHub、飞书、企业微信 | 由节点预装的 CLI 提供应用操作，按实际授权开放 | — |
+| 远程 MCP | 可连接内置服务或添加自定义 HTTPS 服务，按服务提供的工具操作 | — |
+
+[应用连接使用指南](docs/app/usage.md#连接应用) · [节点连接器配置](deploy/bot-runtime/README.md#节点侧应用连接器与自定义远程-mcp)
+
+### 管理员 Mac 电脑控制
+
+在单独启用 Mac 控制的部署上，获授权的管理员可通过 Bot 查询宿主配置、执行受授权策略约束的本机命令，并让 Bot 在专用虚拟副屏操作。App 可实时观看副屏，切换人工接管、交还 Bot 或急停。会话控制通过 Bot 节点与宿主的回环连接，手机上的屏幕流经 Tailnet 直连 Mac 守护进程。[使用步骤](docs/app/usage.md#mac-mini-电脑控制与实时屏幕仅-admin) · [Mac 控制架构与验收](docs/bot/mac-computer.md)
+
+## 系统架构
+
+```mermaid
+flowchart LR
+    Admin["浏览器管理台"] -->|公网 HTTPS| Platform["Gateway 平台反代"]
+    App["Cetus Android App"] -->|登录、登记、授权与 APK 更新| Platform
+    Platform -->|回环 HTTP| Gateway["Gateway · Node.js / SQLite"]
+    Bridge["DSH Bridge"] -->|登记与策略同步| Platform
+    Bot["Bot Runtime · Mastra / SQLite"] -->|节点审核、模型池与账号策略| Platform
+    App -->|"内嵌 Tailscale · /mobile/v3"| Bridge
+    Bridge -->|会话与审批适配| DSH["DSH · sessionController"]
+    App -->|公网 WSS · 独立域名| BotProxy["Bot 反代"]
+    BotProxy -->|"/bot/v1"| Bot
+    Bot -->|按授权调用| Apps["模型与应用服务"]
+    App -.->|"可选 · Tailnet 副屏流"| Mac["Mac Computer Daemon"]
+    Mac -.->|"可选 · 宿主机回环控制"| Bot
 ```
 
-Gateway 使用 Node.js 和 SQLite，负责账号、手机登记、实例与节点审核、授权和发布管理。它为工作台和 Bot 签发各自的绑定与租约，App 分别直连 Bridge 和 Bot 节点。连接器凭据与执行留在 Bot 节点，节点按 Gateway 下发的账号策略及单 Bot 授权开放能力。[系统架构](docs/shared/architecture.md) · [安全与权限](docs/shared/security.md)
+| 链路 | 准入与数据流 |
+| --- | --- |
+| 公网控制面 | App、管理员和端侧服务使用 Gateway 的同一公网 HTTPS origin。Gateway 管理账号、手机登记、实例与节点审核、授权、版本和发布目录。反代终止公网 TLS，平台服务监听回环。 |
+| DSH 工作台 | 手机获批后按需取得一次性 Tailscale 入网凭据，再获取实例绑定和短期业务租约。App 固定 Bridge 的证书公钥（SPKI），直连 Tailnet 上的 `/mobile/v3`。Bridge 校验当前授权，并把会话、待处理事项与文件请求映射到宿主。 |
+| 个人 Bot | App 取得 `BotBinding` 和 `BotLease`，用系统 CA 验证独立 Bot 域名并在 `/bot/v1` 上完成双向 Ed25519 握手。运行时按照节点能力、账号策略和当前 Bot 的授权交集提供工具。会话、记忆和连接器凭据保存在 Bot 节点，Gateway 接收策略所需的节点状态和脱敏用量。 |
+| APK 更新 | Gateway 提供当前发布的签名更新清单和 APK。App 独立验证清单和 APK 字节，再交由 Android 校验安装签名并安装。版本更新按 Android `versionCode` 比较。 |
 
-当前源码已接入 GitLab、CTeam 和 Obsidian。定时简报使用已授权的只读工具，可汇总 Google Workspace、QQ 邮箱及上述连接器的数据。Phase 2 已有本地自动化验证，真实上游、Android 真机和目标环境的定时投递仍待验收。[应用连接器与定时任务](docs/bot/architecture.md#13-phase-2-应用连接器与无人值守任务) · [验收状态](docs/shared/feature-matrix.md#phase-2-验收状态)
+[架构与数据流](docs/shared/architecture.md) · [平台协议](docs/shared/platform.md) · [业务与更新协议](docs/shared/protocol.md) · [安全与权限](docs/shared/security.md)
 
 ## 仓库结构
 
-仓库使用 pnpm workspace。Android App、DSH Bridge 和 Gateway 通过现有工具独立管理版本与发布。Bot Runtime 有独立部署入口，Mac Computer Daemon 按需部署在 macOS 宿主机，共享协议供工作区内部复用。[独立发布规范](docs/releases.md)
+仓库使用 pnpm workspace。Android App、DSH Bridge 和 Gateway 有各自的版本与发布流程。Bot Runtime 可独立部署，Mac Computer Daemon 按需部署在 macOS 宿主机，共享协议由工作区内部复用。
 
-| 组件 | 源码入口 | 职责与文档 |
+| 目录 | 实现与源码入口 | 指南 |
 | --- | --- | --- |
-| Android App | [apps/mobile](apps/mobile) | Expo / React Native 客户端、Android 原生能力与两条业务连接。[App 开发](docs/app/development.md) |
-| DSH Bridge | [packages/dsh-mobile-bridge](packages/dsh-mobile-bridge) | Cordis 插件，承接 `/mobile/v3` 并适配 DSH 会话、审批、交付物和宿主文件。[插件开发](docs/bridge/development.md) |
-| Gateway | [packages/gateway](packages/gateway) | 公网 HTTPS 控制面、管理台和签名 APK 分发。[网关运维](docs/gateway/operations.md) · [部署](deploy/README.md) |
-| Bot Runtime | [packages/bot-runtime](packages/bot-runtime) | 承接 `/bot/v1`，运行 Mastra、持久化 Bot 状态、执行连接器和定时任务。[Bot 架构](docs/bot/architecture.md) · [独立部署](deploy/bot-runtime/README.md) |
-| Mac Computer Daemon | [packages/mac-computer-daemon](packages/mac-computer-daemon) | macOS 守护进程与原生 Helper，提供管理员专用的副屏操控、画面流和人工接管。[Mac 控制架构](docs/bot/mac-computer.md) |
-| 共享协议 | [packages/mobile-protocol](packages/mobile-protocol) | 维护业务帧、类型、签名、能力协商和 APK 更新清单。[业务与更新协议](docs/shared/protocol.md) · [平台协议](docs/shared/platform.md) |
+| [apps/mobile](apps/mobile) | Expo、React Native 与 Kotlin 原生模块。 [App 启动入口](apps/mobile/App.tsx)负责界面启动，[bootstrap](apps/mobile/src/bootstrap.ts)组装网络、存储及原生服务。 | [App 开发](docs/app/development.md) |
+| [packages/dsh-mobile-bridge](packages/dsh-mobile-bridge) | DSH Cordis 插件。[插件入口](packages/dsh-mobile-bridge/src/index.ts)加载宿主适配，[Bridge 实现](packages/dsh-mobile-bridge/src/bridge.ts)承接业务连接。 | [Bridge 开发](docs/bridge/development.md) |
+| [packages/gateway](packages/gateway) | Node.js 与 SQLite 服务。[平台服务](packages/gateway/src/platform-server.ts)提供控制面，[分发服务](packages/gateway/src/server.ts)维护 APK 分发入口。 | [网关运维](docs/gateway/operations.md) |
+| [packages/bot-runtime](packages/bot-runtime) | [运行时入口](packages/bot-runtime/src/index.ts)装配准入、SQLite、连接器及 [Mastra 引擎](packages/bot-runtime/src/engine/mastra-engine.ts)。 | [Bot 架构](docs/bot/architecture.md) |
+| [packages/mac-computer-daemon](packages/mac-computer-daemon) | [守护进程入口](packages/mac-computer-daemon/src/index.ts)接线虚拟副屏、Swift Helper、宿主控制与手机屏幕流。 | [Mac 控制架构](docs/bot/mac-computer.md) |
+| [packages/mobile-protocol](packages/mobile-protocol) | [内部协议入口](packages/mobile-protocol/src/index.ts)提供帧、类型、签名、能力声明及更新清单。 | [兼容规则](docs/shared/compatibility.md) |
+| [deploy](deploy) · [tools](tools) | Gateway 与 Bot 部署资产，以及构建、宿主探针、联调、文档校验和发布工具。 | [部署手册](deploy/README.md) · [工具归属](docs/shared/architecture.md#工具归属) |
+
+## 部署与接入
+
+| 使用场景 | 需要的服务 |
+| --- | --- |
+| 公网个人 Bot | 带平台配置的 Android App、Gateway、独立公网域名下的 Bot Runtime，以及已分配给账号的节点与模型。 |
+| DSH 工作台 | 带平台配置的 Android App、Gateway、加入目标 Tailnet 的 DSH 主机、Bridge 插件及对应的实例授权。 |
+| 同时使用两种入口 | 同一个 Gateway 管理两条链路，各自配置实例与 Bot 授权。Mac 控制按需在对应 Bot 节点增加宿主守护进程。 |
+
+1. **先部署 Gateway。**准备公网 HTTPS 域名、平台数据目录、签名私钥和独立恢复见证，按 Compose 或 systemd 指南初始化首个管理员。启用工作台时配置 Tailscale OAuth 和手机到 Bridge 的访问策略。[Gateway 部署](deploy/README.md)
+2. **按场景接入服务。**工作台把 Bridge 安装到目标 DSH profile，配置与 Gateway 一致的平台 origin 和 `platformId`，在管理台审核实例并完成固定所有者准入。Bot 使用独立域名部署运行时，在管理台审核节点，再分配账号的自建资格、可用模型、功能权限和配额。[Bridge 配置与准入](docs/bridge/development.md#配置) · [Bot 节点首次部署](deploy/bot-runtime/README.md#首次部署步骤)
+3. **构建、安装并验收 App。**托管 APK 在构建时配置 `EXPO_PUBLIC_PLATFORM_ORIGIN` 和 `EXPO_PUBLIC_PLATFORM_ID`，生成签名 APK 后用目标手机登录、登记并审核。分别验证工作台能打开授权会话、Bot 能完成一轮对话，以及已配置的更新源和通知通道。[Android 构建](docs/app/development.md#android-开发与构建) · [部署后检查](deploy/README.md#部署后检查)
+
+生产 DSH 工作台目前以固定所有者独享路径为准。共享和模式转换依赖宿主提供完整协调能力，部署前按目标版本和实际运行产物验收。NAS 与 Mac 控制也需要对应的宿主配置和资源授权。[平台准入与验收](docs/shared/platform.md#生产准入与验收) · [Mac 桥接部署](deploy/bot-runtime/README.md#admin-专属-mac-mini-宿主机电脑控制桥接可选)
 
 ## 开发与验证
 
-推荐 Node.js 24、pnpm 11.7.0。构建 Android Release APK 另需 JDK 17、Android SDK 和发布签名配置。开发前阅读[项目工作约定](AGENTS.md)，本机环境见[macOS 工具链](docs/shared/local-toolchain.md)。
-
-从仓库根目录安装锁定的依赖。
+推荐 Node.js 24、pnpm 11.7.0。构建 Android Release APK 另需 JDK 17、Android SDK 和发布签名配置。以下命令从仓库根目录运行。[项目工作约定](AGENTS.md) · [macOS 工具链](docs/shared/local-toolchain.md)
 
 ```sh
 pnpm install --frozen-lockfile
@@ -50,9 +119,14 @@ pnpm install --frozen-lockfile
 | DSH Bridge | `pnpm build:bridge` | `pnpm typecheck:bridge` | `pnpm test:bridge` |
 | Gateway | `pnpm build:gateway` | `pnpm typecheck:gateway` | `pnpm test:gateway` |
 | Bot Runtime | `pnpm --filter @dsh-mobile/bot-runtime build` | `pnpm --filter @dsh-mobile/bot-runtime typecheck` | `pnpm test:bot` |
-| Mac Computer Daemon | `pnpm --filter @dsh-mobile/mac-computer-daemon build`，原生 Helper 用同包的 `build:helper` | `pnpm --filter @dsh-mobile/mac-computer-daemon typecheck` | `pnpm --filter @dsh-mobile/mac-computer-daemon test` |
+| Mac Computer Daemon | `pnpm --filter @dsh-mobile/mac-computer-daemon build`，原生 Helper 使用同包的 `build:helper` | `pnpm --filter @dsh-mobile/mac-computer-daemon typecheck` | `pnpm --filter @dsh-mobile/mac-computer-daemon test` |
+| 共享协议 | `pnpm --filter @dsh-mobile/protocol build` | `pnpm typecheck` | `pnpm test:protocol`，以及受影响的消费者测试 |
 
-跨模块改动运行 `pnpm verify`。它先编译共享协议、Bridge、Gateway 和 Bot Runtime，再运行类型检查、根测试套件、文档和版本检查。Bot 浏览器测试需要锁定版本的 Chromium，部署 TLS 测试需要 Caddy 2。Android JS 导出、签名 APK 与真机验证入口见 [App 开发指南](docs/app/development.md)。只改文档时运行 `pnpm docs:check` 和 `git diff --check`。
+- **跨模块改动**运行 `pnpm verify`，按顺序编译协议和 Node 侧产物，运行工作区与 App 类型检查、根测试套件、文档和版本检查。Bot 浏览器用例使用锁定版本的 Chromium，部署 TLS 用例使用 Caddy 2。
+- **宿主与 Android 原生改动**分别走独立验证入口。`pnpm test:bridge:probe` 运行固定所有者探针。`pnpm --filter @dsh-mobile/mobile export:android` 检查 Android JS 导出。原生测试、签名 APK 和真机验收按 App 开发指南执行。
+- **纯文档改动**运行 `pnpm docs:check` 和 `git diff --check`，并核对新增的标题锚点。
+
+[Bridge 探针](tools/bridge-probe/README.md) · [Android 验证](docs/app/development.md) · [文档维护约定](docs/documentation.md)
 
 ## 版本与发布
 
@@ -62,10 +136,19 @@ pnpm install --frozen-lockfile
 | Android App | 0.7.6 / Android versionCode 32 | `app/vX.Y.Z` |
 | Gateway | 0.0.0 | `gateway/vX.Y.Z` |
 
-用 `pnpm release:list` 查看源码版本，`pnpm release:check` 核对版本元数据。签名、制品发布及安装验收的步骤见[独立发布规范](docs/releases.md)，组合升级要求见[兼容规则](docs/shared/compatibility.md)。
+```sh
+pnpm release:list
+pnpm release:check
+```
 
-## 文档
+版本变更使用 `pnpm release:version` 预览，显式添加 `--write` 才更新版本源。App 发新版时还需递增 Android `versionCode`，重新生成原生工程并签名构建。验证并提交后，运行 `pnpm release:prepare` 并指定 `bridge`、`app` 或 `gateway`，获取指向已检查提交的 tag 命令。APK 发布时，在 Gateway 管理台提交已签名的 APK 和离线签名的更新清单，经校验后发布。[独立发布规范](docs/releases.md) · [APK 发布与撤回](docs/gateway/operations.md#管理台发布与撤回)
 
-- [文档中心](docs/README.md)汇总各模块的使用、开发和运维指南。
-- [功能现状与验收](docs/shared/feature-matrix.md)记录已实现的能力、验证环境和待验收事项。
-- [文档维护约定](docs/documentation.md)记录说明文档的归属和同步规则。
+## 验收状态
+
+| 范围 | 已有验证与后续验收 |
+| --- | --- |
+| Personal Agent 基础能力（Phase 1） | 记忆、多话题、人格与 Skills 已通过本地自动化、类型检查和 Android JS 导出。该阶段的签名 APK、真机界面及生产联调待验收。 |
+| 连接器与无人值守简报（Phase 2） | 已通过本地连接器夹具、Git/Vault 同步、权限撤销、定时只读工具和 Android 状态验证。真实 GitLab 与 CTeam、目标 Obsidian Vault、Android 真机操作及真实定时投递仍待验收。 |
+| 管理员 Mac 电脑控制 | 仓库记录了与 Android `0.7.6` 配套的一轮部署及真机验收，覆盖 Tailnet 副屏流、审批执行和人工接管。 |
+
+[功能现状与验收明细](docs/shared/feature-matrix.md) · [全部文档](docs/README.md)
