@@ -91,7 +91,15 @@ if (mode === "feishu") {
   if (args.includes("--device-code")) {
     const deadline = Date.now() + 8000;
     while (Date.now() < deadline) {
-      if (fs.existsSync(dir + "/approved")) process.exit(0);
+      if (fs.existsSync(dir + "/approved")) {
+        // Real lark-cli stores the token, then exits 3 ("ExitAuth") when the user
+        // authorized but not every requested scope was granted.
+        if (fs.existsSync(dir + "/partial-scope")) {
+          process.stdout.write(JSON.stringify({ event: "authorization_complete", user_name: "Ada" }) + "\\n");
+          process.exit(3);
+        }
+        process.exit(0);
+      }
       sleep(20);
     }
     process.exit(1);
@@ -117,6 +125,10 @@ if (mode === "wecom") {
     const outPath = args[args.indexOf("--output-qrcode") + 1];
     // Real wecom-cli refuses writing QR codes inside WECOM_CLI_CONFIG_DIR (PermissionError 893006)
     if (outPath.startsWith(dir + "/")) process.exit(3);
+    // Real wecom-cli also creates the PNG empty first and writes it ~100ms later. The connector
+    // must poll through that partial-write window instead of failing on the empty file.
+    fs.writeFileSync(outPath, "");
+    sleep(120);
     fs.writeFileSync(outPath, png);
     const deadline = Date.now() + 8000;
     while (Date.now() < deadline) {
@@ -292,4 +304,24 @@ test("Feishu supports zero-config per-user app init followed by user OAuth login
   assert.equal(finalView.state, "connected");
   assert.equal(finalView.label, "Ada");
   assert.equal(finalView.enabledForBot, true);
+});
+
+test("Feishu login is treated as connected when lark-cli stores the token but exits non-zero on partial scope grant", async t => {
+  // Configures a node app (appId/secret), so start() runs `auth login --no-wait --json`.
+  const fx = await fixture(t);
+  const started = await fx.service.request(account, { action: "start", connector: "feishu" });
+  assert.equal(started.challenge.kind, "url");
+
+  // The user authorizes on Feishu: the token is stored, but lark-cli exits 3 (ExitAuth) because
+  // a freshly created personal app does not have every requested business-domain scope enabled.
+  const dir = accountDir(fx.dataDir, "feishu");
+  await writeFile(join(dir, "approved"), "1");
+  await writeFile(join(dir, "partial-scope"), "1");
+
+  // A non-zero exit must not be reported as failure when auth status confirms a valid login.
+  assert.equal((await until(fx.service, started.attemptId)).state, "connected");
+  const view = (await fx.service.request(account, { action: "view", connector: "feishu" })).connection;
+  assert.equal(view.state, "connected");
+  assert.equal(view.label, "Ada");
+  assert.equal(view.enabledForBot, true);
 });

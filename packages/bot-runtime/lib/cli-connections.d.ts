@@ -52,6 +52,7 @@ export declare class BotCliConnections {
     private startFeishuInit;
     private startWecom;
     private settle;
+    private settledState;
     private toggle;
     private disconnect;
     private persistAfterAttempt;

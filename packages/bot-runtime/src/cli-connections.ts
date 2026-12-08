@@ -459,6 +459,8 @@ export class BotCliConnections {
   private async startWecom(session: BotAuthenticatedSession, dir: string): Promise<BotCliConnectionResponse> {
     const qrDir = await this.qrDir(session, "wecom");
     const png = join(qrDir, "login.png");
+    // Clear any stale QR from a previous attempt so readQr never serves an old image.
+    await rm(png, { force: true }).catch(() => {});
     const child = this.#spawn({
       bin: this.bin("wecom"),
       args: ["auth", "init", "--noninteractive", "--no-browser", "--output-qrcode", png],
@@ -481,10 +483,25 @@ export class BotCliConnections {
     if (attempt.state === "pending" && attempt.expiresAt <= this.now()) this.finish(attempt, "expired");
     if (action === "cancel" && attempt.state === "pending") this.finish(attempt, "cancelled");
     if (attempt.state === "pending" && attempt.settled && attempt.result) {
-      attempt.state = attempt.result.code === 0 ? "connected" : "failed";
+      attempt.state = await this.settledState(session, attempt);
       if (attempt.state === "connected") await this.persistAfterAttempt(session, attempt);
     }
     return { action, state: attempt.state };
+  }
+
+  // lark-cli `auth login --device-code` stores the user token and then exits with a non-zero
+  // code (3, "ExitAuth") when the user completed authorization but not all requested scopes were
+  // granted (e.g. a fresh personal app only has a subset of the business-domain scopes enabled).
+  // A zero exit alone therefore under-reports success: confirm the real token state before
+  // declaring failure, otherwise the app is stuck in "pending/failed" and each retry re-runs the
+  // device flow, invalidating the authorization URL the user just approved.
+  private async settledState(session: BotAuthenticatedSession, attempt: PendingAttempt): Promise<BotCliAttemptState> {
+    if (attempt.result!.code === 0) return "connected";
+    if (attempt.connector === "feishu") {
+      const dir = await this.authDir(session, "feishu");
+      if ((await this.feishuAuthStatus(dir)).loggedIn) return "connected";
+    }
+    return "failed";
   }
 
   private toggle(session: BotAuthenticatedSession, connector: BotCliConnector, revision: number, enabled: boolean): BotCliConnection | null {
@@ -670,15 +687,24 @@ export class BotCliConnections {
   private async readQr(png: string, timeoutMs: number): Promise<string | undefined> {
     const started = Date.now();
     while (Date.now() - started <= timeoutMs) {
+      let bytes: Buffer;
       try {
-        const bytes = await readFile(png);
-        await rm(png, { force: true }).catch(() => {});
-        const encoded = bytes.toString("base64");
-        if (bytes.length >= 24 && bytes.length <= 65_536 && bytes[0] === 0x89 && isCliQrPng(encoded)) return encoded;
-        return undefined;
+        bytes = await readFile(png);
       } catch {
+        // Not created yet; keep waiting for the CLI to write it.
         await new Promise(resolve => setTimeout(resolve, 50));
+        continue;
       }
+      // QR writers (notably wecom-cli) create the file first and then write the PNG in a
+      // separate step, so a freshly created file can be empty/partial for ~100ms. Only accept a
+      // complete, valid PNG and keep polling otherwise — returning early here deleted the
+      // in-progress file and made WeCom connect fail instantly with "auth/invalid".
+      const encoded = bytes.toString("base64");
+      if (bytes.length >= 24 && bytes.length <= 65_536 && bytes[0] === 0x89 && isCliQrPng(encoded)) {
+        await rm(png, { force: true }).catch(() => {});
+        return encoded;
+      }
+      await new Promise(resolve => setTimeout(resolve, 50));
     }
     return undefined;
   }
