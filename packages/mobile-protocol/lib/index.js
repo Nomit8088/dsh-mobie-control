@@ -40,6 +40,7 @@ export * from "./bot-google.js";
 export * from "./bot-cli-connectors.js";
 export * from "./bot-mcp.js";
 export * from "./bot-mail.js";
+export * from "./bot-app-connections.js";
 export * from "./bot-turn-sources.js";
 export * from "./bot-memory.js";
 export * from "./bot-threads.js";

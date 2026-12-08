@@ -1,6 +1,6 @@
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { BotError, } from "@dsh-mobile/protocol";
+import { BOT_CAP_CTEAM_CONNECTION, BOT_CAP_GITLAB_CONNECTION, BOT_CAP_OBSIDIAN_CONNECTION, BotError, } from "@dsh-mobile/protocol";
 import { BotAdmissionController, } from "./admission.js";
 import { BotBrowserManager, } from "./capabilities/browser.js";
 import { BotSandboxFs } from "./capabilities/sandbox-fs.js";
@@ -19,6 +19,8 @@ import { BotNotificationPublisher } from "./notifications.js";
 import { BotPlatformSync } from "./platform-sync.js";
 import { BotSkillManager, } from "./skills.js";
 import { BotWssServer } from "./transport.js";
+import { BotAppConnections } from "./app-connections.js";
+import { appConnectorAccessForSession } from "./app-connector-access.js";
 export * from "./types.js";
 export * from "./ee-guard.js";
 export * from "./egress-proxy.js";
@@ -123,6 +125,17 @@ export function createBotRuntimeServer(options) {
                 options.platformSync?.onSyncError?.(error, `model-discovery:${providerId}`);
             },
         });
+    const skillsConfig = resolveBotSkillsConfig(config);
+    const needsConnectorKey = config.gitlab?.enabled || (config.cteam?.enabled && config.cteam.openApi) || config.obsidian?.enabled;
+    if (needsConnectorKey && !options.connectorEncryptionKey) {
+        throw new Error("Configured app connectors require the node connector encryption key");
+    }
+    const appConnections = options.connectorEncryptionKey
+        ? new BotAppConnections(config, ledger.appConnections, ledger.skills, skillsConfig.maxPrivatePerAccount, options.connectorEncryptionKey, options.connectorNetwork)
+        : undefined;
+    const appKinds = ["gitlab", "cteam", "obsidian"];
+    const configuredAppConnectors = new Set(appKinds.filter(kind => appConnections?.configured(kind)));
+    const isAppConnector = (id) => appKinds.some(kind => kind === id);
     const getNodeCapabilities = () => {
         const web = resolveBotSearchOptions(undefined, options.searchByBot, options.defaultSearch);
         return {
@@ -131,20 +144,25 @@ export function createBotRuntimeServer(options) {
             browser: Boolean(browser && browser.config.enabled),
             schedules: true,
             googleConnector: Boolean(options.google),
+            ...(configuredAppConnectors.has("gitlab") ? { gitlabConnector: true } : {}),
+            ...(configuredAppConnectors.has("cteam") ? { cteamConnector: true } : {}),
+            ...(configuredAppConnectors.has("obsidian") ? { obsidianConnector: true } : {}),
             ...(computerBridge ? { computer: true } : {}),
         };
     };
     let serverRef = null;
     let notificationsRef = null;
-    const skillsConfig = resolveBotSkillsConfig(config);
     const skills = new BotSkillManager({
         store: ledger.skills,
         publicDir: skillsConfig.publicDir,
         maxPrivatePerAccount: skillsConfig.maxPrivatePerAccount,
-        placeholderResolver: options.skillPlaceholderResolver,
+        placeholderResolver: scope => ({
+            VAULT_ROOT: "vault:/",
+            ...options.skillPlaceholderResolver?.(scope),
+        }),
         now: () => getTime().now,
     });
-    const configuredSkillConnectors = new Set();
+    const configuredSkillConnectors = new Set(configuredAppConnectors);
     if (options.google)
         configuredSkillConnectors.add("google");
     if (options.cli?.github)
@@ -177,15 +195,21 @@ export function createBotRuntimeServer(options) {
             const web = resolveBotSearchOptions(bot.botId, options.searchByBot, options.defaultSearch);
             return { search: Boolean(web?.backend), read: Boolean(web?.fetchReader) };
         },
-        getSkillContext: scope => {
+        getSkillContext: (scope, authEpoch, caps) => {
+            const negotiated = appKinds.filter(kind => caps.includes({
+                gitlab: BOT_CAP_GITLAB_CONNECTION, cteam: BOT_CAP_CTEAM_CONNECTION, obsidian: BOT_CAP_OBSIDIAN_CONNECTION,
+            }[kind]));
+            const actor = { ...scope, authEpoch, negotiated, permissions: () => scope.permissions };
             const counts = skills.getContextCounts({
                 accountId: scope.accountId,
                 botId: scope.botId,
                 permissions: scope.permissions,
                 configuredConnectors: configuredSkillConnectors,
-                ...(options.isSkillConnectorAuthorized
-                    ? { isConnectorAuthorized: (id) => options.isSkillConnectorAuthorized(id, scope) }
-                    : {}),
+                isConnectorAuthorized: id => {
+                    if (isAppConnector(id))
+                        return appConnections?.status(actor, id)?.status === "connected";
+                    return options.isSkillConnectorAuthorized?.(id, scope) ?? configuredSkillConnectors.has(id);
+                },
             });
             return {
                 maxPrivateSkills: skills.maxPrivatePerAccount,
@@ -195,6 +219,19 @@ export function createBotRuntimeServer(options) {
         },
         getActiveTurnSnapshot: (botId, accountId) => serverRef ? serverRef.getActiveTurnSnapshot(botId, accountId) : null,
     });
+    const assertConnectorsAccess = (session) => {
+        const access = admission.checkRuntimeAccess(session);
+        if (!access.allowed)
+            throw new BotError(access.code);
+        const accountPolicy = admission.getAccountPolicy(access.policy, session.accountId);
+        if (!session.scope.permissions.connectors || !accountPolicy?.permissions.connectors) {
+            throw new BotError("capability/unavailable", "Connectors are unavailable for this account");
+        }
+    };
+    const google = options.google && new BotGoogleConnections(options.google, ledger.google, config.platformId, config.platformOrigin, assertConnectorsAccess, () => getTime().now);
+    const cli = options.cli && new BotCliConnections(options.cli, ledger.cli, sandbox, config.platformId, config.platformOrigin, assertConnectorsAccess, () => getTime().now);
+    const mcp = options.mcp && new BotMcpConnections(options.mcp, ledger.mcp, config.platformId, config.platformOrigin, assertConnectorsAccess, () => getTime().now);
+    const mail = options.mail && new BotMailConnections(options.mail, ledger.mail, config.platformId, config.platformOrigin, assertConnectorsAccess, () => getTime().now);
     const engine = new MastraEngine({
         config,
         ledger,
@@ -204,6 +241,10 @@ export function createBotRuntimeServer(options) {
         browserManager: browser ?? undefined,
         computerBridge: computerBridge ?? undefined,
         skillManager: skills,
+        appConnections,
+        scheduledGoogle: google,
+        scheduledMail: mail,
+        configuredSkillConnectors,
         mastraDbPath: options.mastraDbPath,
         modelResolver: options.modelResolver,
         searchByBot: options.searchByBot,
@@ -229,25 +270,20 @@ export function createBotRuntimeServer(options) {
         },
         onScheduleError: options.onScheduleError,
     });
-    const assertConnectorsAccess = (session) => {
-        const access = admission.checkRuntimeAccess(session);
-        if (!access.allowed)
-            throw new BotError(access.code);
-        const accountPolicy = admission.getAccountPolicy(access.policy, session.accountId);
-        if (!session.scope.permissions.connectors || !accountPolicy?.permissions.connectors) {
-            throw new BotError("capability/unavailable", "Connectors are unavailable for this account");
-        }
-    };
-    const google = options.google && new BotGoogleConnections(options.google, ledger.google, config.platformId, config.platformOrigin, assertConnectorsAccess, () => getTime().now);
-    const cli = options.cli && new BotCliConnections(options.cli, ledger.cli, sandbox, config.platformId, config.platformOrigin, assertConnectorsAccess, () => getTime().now);
-    const mcp = options.mcp && new BotMcpConnections(options.mcp, ledger.mcp, config.platformId, config.platformOrigin, assertConnectorsAccess, () => getTime().now);
-    const mail = options.mail && new BotMailConnections(options.mail, ledger.mail, config.platformId, config.platformOrigin, assertConnectorsAccess, () => getTime().now);
     const connectorStatusRegistry = new BotConnectorStatusRegistry({
         google,
         cli,
         mail,
         mcp,
     });
+    if (appConnections)
+        connectorStatusRegistry.registerProvider(({ session }) => {
+            const actor = appConnectorAccessForSession(admission, session);
+            return appKinds.flatMap(kind => {
+                const item = appConnections.status(actor, kind);
+                return item ? [item] : [];
+            });
+        });
     for (const provider of options.connectorStatusProviders ?? []) {
         connectorStatusRegistry.registerProvider(provider);
     }
@@ -257,17 +293,15 @@ export function createBotRuntimeServer(options) {
         cli,
         mcp,
         mail,
+        appConnections,
         computer: computerBridge ?? undefined,
         skills,
         connectorStatusRegistry,
-        ...(options.isSkillConnectorAuthorized
-            ? {
-                isSkillConnectorAuthorized: (connectorId, session) => options.isSkillConnectorAuthorized(connectorId, {
-                    accountId: session.accountId,
-                    botId: session.botId,
-                }),
-            }
-            : {}),
+        isSkillConnectorAuthorized: (id, session) => {
+            if (isAppConnector(id))
+                return Boolean(appConnections?.status(appConnectorAccessForSession(admission, session), id)?.status === "connected");
+            return options.isSkillConnectorAuthorized?.(id, session) ?? configuredSkillConnectors.has(id);
+        },
         engine,
         ledger,
         sandbox,
@@ -358,6 +392,14 @@ export function createBotRuntimeServer(options) {
                 return projectUserBotDescriptor(definition, allowed, caps);
             },
             onPolicyApplied: async (diff) => {
+                const connectorRevocations = new Set([
+                    ...diff.connectorsDisabledAccounts,
+                    ...diff.enterpriseConnectorsDisabledAccounts,
+                    ...diff.intranetConnectorsDisabledAccounts,
+                ]);
+                server.invalidateConnectorContexts(connectorRevocations);
+                engine.invalidateScheduledConnectorRuns(connectorRevocations);
+                const cleanup = appConnections?.drainCleanups().catch(error => syncOpts.onSyncError?.(error, "connector-cleanup"));
                 for (const revoked of diff.revokedUserBots) {
                     await engine.suspendAllForUser(revoked.botId, revoked.accountId);
                 }
@@ -394,6 +436,7 @@ export function createBotRuntimeServer(options) {
                     }
                 }
                 await server.enforcePolicyNow();
+                await cleanup;
             },
             onLoginRevoked: async (revocation) => {
                 // Single login revocation affects ONLY connections using that loginSessionId;
@@ -432,6 +475,7 @@ export function createBotRuntimeServer(options) {
         platformSync: platformSyncRef,
         notifications: notificationsRef,
         async start() {
+            await appConnections?.drainCleanups().catch(error => options.platformSync?.onSyncError?.(error, "connector-cleanup"));
             await modelCatalog.start().catch(err => {
                 options.platformSync?.onSyncError?.(err, "model-discovery");
             });
@@ -458,6 +502,7 @@ export function createBotRuntimeServer(options) {
             cli?.close();
             mcp?.close();
             await server.close();
+            await appConnections?.close();
             if (computerBridge) {
                 await computerBridge.close().catch(() => { });
             }

@@ -172,7 +172,7 @@ function runCli(root, label, args) {
   });
 }
 
-test('Gateway enforces admin-only permissions.computer, console visibility, and backward-compatible policy projection', async t => {
+test('Gateway projects optional Bot permissions, enforces the admin-only computer grant, and displays node capabilities', async t => {
   const root = mkdtempSync(join(tmpdir(), 'cetus-gw-bot-computer-'));
   t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
 
@@ -268,24 +268,23 @@ test('Gateway enforces admin-only permissions.computer, console visibility, and 
     },
   ];
 
-  // 1. Report capabilities WITHOUT computer -> Console must NOT show computer checkbox even for admin
-  const reportWithoutComputer = await botNodeRequest(server.port, 'POST', PLATFORM_BOT_NODE_REPORT_PATH, {
-    nodeId,
-    nodeKey,
-    body: {
-      schemaVersion: 1,
-      reportRevision: 1,
-      capabilities: {
-        webSearch: true,
-        webRead: true,
-        browser: false,
-        schedules: true,
-        googleConnector: false,
-      },
-      models: sampleModels,
-    },
-  });
-  assert.equal(reportWithoutComputer.status, 200, reportWithoutComputer.text);
+  const baseCapabilities = {
+    webSearch: true,
+    webRead: true,
+    browser: false,
+    schedules: true,
+    googleConnector: false,
+  };
+  const reportCapabilities = (reportRevision, capabilities) =>
+    botNodeRequest(server.port, 'POST', PLATFORM_BOT_NODE_REPORT_PATH, {
+      nodeId,
+      nodeKey,
+      body: { schemaVersion: 1, reportRevision, capabilities: { ...baseCapabilities, ...capabilities }, models: sampleModels },
+    });
+
+  // A legacy report omits all optional fields.
+  const legacyReport = await reportCapabilities(1, {});
+  assert.equal(legacyReport.status, 200, legacyReport.text);
 
   const adminPageBefore = await sendHttp(server.port, 'GET', `/console/users/${adminWeb.accountId}`, undefined, {
     Cookie: adminWeb.cookie,
@@ -294,25 +293,14 @@ test('Gateway enforces admin-only permissions.computer, console visibility, and 
   assert.doesNotMatch(adminPageBefore.text, /name="permComputer"/);
   assert.doesNotMatch(adminPageBefore.text, /电脑控制（仅 Admin）/);
 
-  // 2. Report capabilities WITH computer: true -> Admin sees checkbox; non-admin NEVER sees it
-  const reportWithComputer = await botNodeRequest(server.port, 'POST', PLATFORM_BOT_NODE_REPORT_PATH, {
-    nodeId,
-    nodeKey,
-    body: {
-      schemaVersion: 1,
-      reportRevision: 2,
-      capabilities: {
-        webSearch: true,
-        webRead: true,
-        browser: false,
-        schedules: true,
-        googleConnector: false,
-        computer: true,
-      },
-      models: sampleModels,
-    },
-  });
-  assert.equal(reportWithComputer.status, 200, reportWithComputer.text);
+  assert.doesNotMatch(adminPageBefore.text, /(?:GitLab|CTeam|Obsidian) 连接器：/);
+  for (const field of ['gitlabConnector', 'cteamConnector', 'obsidianConnector']) {
+    const invalid = await reportCapabilities(2, { [field]: 'true' });
+    assert.equal(invalid.status, 400, invalid.text);
+  }
+  const fullCapabilities = { computer: true, gitlabConnector: true, cteamConnector: true, obsidianConnector: true };
+  const fullReport = await reportCapabilities(2, fullCapabilities);
+  assert.equal(fullReport.status, 200, fullReport.text);
 
   const adminPageAfter = await sendHttp(server.port, 'GET', `/console/users/${adminWeb.accountId}`, undefined, {
     Cookie: adminWeb.cookie,
@@ -327,6 +315,11 @@ test('Gateway enforces admin-only permissions.computer, console visibility, and 
   assert.equal(alicePage.status, 200);
   assert.doesNotMatch(alicePage.text, /name="permComputer"/);
   assert.doesNotMatch(alicePage.text, /电脑控制（仅 Admin）/);
+  for (const connector of ['GitLab', 'CTeam', 'Obsidian']) {
+    assert.ok(alicePage.text.includes(`${connector} 连接器：就绪`));
+  }
+  assert.match(alicePage.text, /name="permEnterpriseConnectors" value="yes">/);
+  assert.match(alicePage.text, /name="permIntranetConnectors" value="yes">/);
 
   // 3. Non-admin account 100% hard-rejected on JSON API AND forged Console HTML form POST
   const aliceJsonAttempt = await sendHttp(server.port, 'POST', `/api/v1/admin/bot-accounts/${aliceId}`, {
@@ -377,25 +370,55 @@ test('Gateway enforces admin-only permissions.computer, console visibility, and 
   });
   assert.equal(aliceFormRes.status, 403, aliceFormRes.text);
 
-  // Alice CAN still receive a normal policy without computer
-  const aliceNormal = await sendHttp(server.port, 'POST', `/api/v1/admin/bot-accounts/${aliceId}`, {
-    nodeId,
-    status: 'enabled',
-    canCreate: true,
-    limit: 2,
-    allowedModels: ['openai/gpt-4.1'],
-    defaultModel: 'openai/gpt-4.1',
-    permissions: {
-      search: true,
-      browser: false,
-      schedules: true,
-      connectors: false,
-    },
-    quotas: { ...DEFAULT_BOT_ACCOUNT_QUOTAS },
-    expectedRevision: 0,
-  }, adminWeb.headers);
+  const alicePolicyPath = `/api/v1/admin/bot-accounts/${aliceId}`;
+  const basePermissions = { search: true, browser: false, schedules: false, connectors: false };
+  const setAlicePolicy = (expectedRevision, connectorPermissions = {}) =>
+    sendHttp(server.port, 'POST', alicePolicyPath, {
+      nodeId,
+      status: 'enabled',
+      canCreate: true,
+      limit: 2,
+      allowedModels: ['openai/gpt-4.1'],
+      defaultModel: 'openai/gpt-4.1',
+      permissions: { ...basePermissions, ...connectorPermissions },
+      quotas: { ...DEFAULT_BOT_ACCOUNT_QUOTAS },
+      expectedRevision,
+    }, adminWeb.headers);
+
+  for (const field of ['enterpriseConnectors', 'intranetConnectors']) {
+    const invalid = await setAlicePolicy(0, { [field]: 1 });
+    assert.equal(invalid.status, 400, invalid.text);
+  }
+  const aliceNormal = await setAlicePolicy(0);
   assert.equal(aliceNormal.status, 200, aliceNormal.text);
-  assert.equal(Object.hasOwn(aliceNormal.json.policy.permissions, 'computer'), false);
+  assert.deepEqual(aliceNormal.json.policy.permissions, basePermissions);
+
+  const aliceConnectorForm = new URLSearchParams(aliceFormAttempt);
+  aliceConnectorForm.delete('permComputer');
+  aliceConnectorForm.set('expectedRevision', '1');
+  aliceConnectorForm.set('permEnterpriseConnectors', 'yes');
+  aliceConnectorForm.set('permIntranetConnectors', 'yes');
+  const aliceConnectorSave = await sendHttp(server.port, 'POST', `/admin/users/${aliceId}/personal-bots`, aliceConnectorForm.toString(), {
+    Origin: origin,
+    Cookie: adminWeb.cookie,
+    'Content-Type': 'application/x-www-form-urlencoded',
+  });
+  assert.equal(aliceConnectorSave.status, 303, aliceConnectorSave.text);
+  const aliceGrantedPermissions = { ...basePermissions, enterpriseConnectors: true, intranetConnectors: true };
+  const alicePolicy = await sendHttp(server.port, 'GET', alicePolicyPath, undefined, adminWeb.headers);
+  assert.equal(alicePolicy.status, 200, alicePolicy.text);
+  assert.deepEqual(alicePolicy.json.policy.permissions, aliceGrantedPermissions);
+
+  const alicePolicyPage = await sendHttp(server.port, 'GET', `/console/users/${aliceId}`, undefined, adminWeb.headers);
+  assert.equal(alicePolicyPage.status, 200, alicePolicyPage.text);
+  assert.match(alicePolicyPage.text, /name="permEnterpriseConnectors" value="yes" checked>/);
+  assert.match(alicePolicyPage.text, /name="permIntranetConnectors" value="yes" checked>/);
+
+  const botsPage = await sendHttp(server.port, 'GET', '/console/bots', undefined, adminWeb.headers);
+  assert.equal(botsPage.status, 200, botsPage.text);
+  for (const badge of ['GitLab', 'CTeam', 'Obsidian', '企业连接器', '内网连接器']) {
+    assert.ok(botsPage.text.includes(`<span class="pill active">${badge}</span>`));
+  }
 
   // 4. Admin account CAN enable permissions.computer = true (both root and bobadmin)
   const rootEnable = await sendHttp(server.port, 'POST', `/api/v1/admin/bot-accounts/${adminWeb.accountId}`, {
@@ -448,6 +471,7 @@ test('Gateway enforces admin-only permissions.computer, console visibility, and 
   async function pollLatestPolicy(afterCursor) {
     let cursor = afterCursor;
     let latestPolicy = null;
+    let restrictionPendingRevision = null;
     for (let i = 0; i < 12; i++) {
       const pollRes = await botNodeRequest(server.port, 'GET', PLATFORM_BOT_NODE_CONTROL_PATH, {
         nodeId,
@@ -459,6 +483,7 @@ test('Gateway enforces admin-only permissions.computer, console visibility, and 
       assert.ok(parsed, 'control poll response must parse cleanly');
       if (parsed.deliveries.length === 0) break;
       const d = parsed.deliveries[0];
+      restrictionPendingRevision = parsed.restrictionPendingRevision;
       if (d.snapshot) {
         const verified = verifyBotSigned(d.snapshot, {
           purpose: 'bot-policy',
@@ -490,7 +515,7 @@ test('Gateway enforces admin-only permissions.computer, console visibility, and 
       cursor = d.cursor;
     }
     assert.ok(latestPolicy, 'expected at least one policy snapshot delivery');
-    return { cursor, policy: latestPolicy };
+    return { cursor, policy: latestPolicy, restrictionPendingRevision };
   }
 
   const snap1 = await pollLatestPolicy(0);
@@ -498,8 +523,7 @@ test('Gateway enforces admin-only permissions.computer, console visibility, and 
   const rootSnap1 = snap1.policy.accountPolicies.find(a => a.accountId === adminWeb.accountId);
   const bobSnap1 = snap1.policy.accountPolicies.find(a => a.accountId === bobAdminId);
   assert.ok(aliceSnap1 && rootSnap1 && bobSnap1);
-  // Critical backward-compat check: non-computer accounts OMIT `computer` key entirely
-  assert.equal(Object.hasOwn(aliceSnap1.permissions, 'computer'), false);
+  assert.deepEqual(aliceSnap1.permissions, aliceGrantedPermissions);
   assert.equal(rootSnap1.permissions.computer, true);
   assert.equal(bobSnap1.permissions.computer, true);
 
@@ -542,4 +566,38 @@ test('Gateway enforces admin-only permissions.computer, console visibility, and 
   const bobSnap3 = snap3.policy.accountPolicies.find(a => a.accountId === bobAdminId);
   assert.ok(bobSnap3);
   assert.equal(Object.hasOwn(bobSnap3.permissions, 'computer'), false);
+
+  const enterpriseOff = await setAlicePolicy(2, { enterpriseConnectors: false, intranetConnectors: true });
+  assert.equal(enterpriseOff.status, 200, enterpriseOff.text);
+  const intranetOnly = { ...basePermissions, intranetConnectors: true };
+  assert.deepEqual(enterpriseOff.json.policy.permissions, intranetOnly);
+  const snap4 = await pollLatestPolicy(snap3.cursor);
+  assert.equal(snap4.restrictionPendingRevision, snap4.policy.policyRevision);
+  assert.deepEqual(snap4.policy.accountPolicies.find(a => a.accountId === aliceId)?.permissions, intranetOnly);
+
+  const intranetOff = await setAlicePolicy(3);
+  assert.equal(intranetOff.status, 200, intranetOff.text);
+  assert.deepEqual(intranetOff.json.policy.permissions, basePermissions);
+  const snap5 = await pollLatestPolicy(snap4.cursor);
+  assert.equal(snap5.restrictionPendingRevision, snap5.policy.policyRevision);
+  assert.deepEqual(snap5.policy.accountPolicies.find(a => a.accountId === aliceId)?.permissions, basePermissions);
+
+  const reportDisabled = await reportCapabilities(3, { ...fullCapabilities, obsidianConnector: false });
+  assert.equal(reportDisabled.status, 200, reportDisabled.text);
+  const disabledCapabilityPage = await sendHttp(server.port, 'GET', `/console/users/${aliceId}`, undefined, adminWeb.headers);
+  assert.equal(disabledCapabilityPage.status, 200, disabledCapabilityPage.text);
+  assert.ok(disabledCapabilityPage.text.includes('Obsidian 连接器：未启用'));
+
+  const snap6 = await pollLatestPolicy(snap5.cursor);
+  const legacyAgain = await reportCapabilities(4, { computer: true });
+  assert.equal(legacyAgain.status, 200, legacyAgain.text);
+  const newGrants = await setAlicePolicy(4, { enterpriseConnectors: true, intranetConnectors: true });
+  assert.equal(newGrants.status, 200, newGrants.text);
+  assert.deepEqual(newGrants.json.policy.permissions, aliceGrantedPermissions);
+  const snap7 = await pollLatestPolicy(snap6.cursor);
+  assert.deepEqual(snap7.policy.accountPolicies.find(a => a.accountId === aliceId)?.permissions, basePermissions);
+  const upgraded = await reportCapabilities(5, { cteamConnector: true });
+  assert.equal(upgraded.status, 200, upgraded.text);
+  const snap8 = await pollLatestPolicy(snap7.cursor);
+  assert.deepEqual(snap8.policy.accountPolicies.find(a => a.accountId === aliceId)?.permissions, aliceGrantedPermissions);
 });

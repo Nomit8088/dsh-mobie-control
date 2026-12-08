@@ -1,6 +1,6 @@
 # Bridge 业务与 APK 更新协议
 
-状态：当前维护。本文定义 Host/Bridge 共用业务方法、帧格式与 APK 更新分发。当前 `mobile/v3` 握手、策略、会话 ACL 及原操作契约见[公网平台协议](platform.md)（已彻底移除废弃的 `mobile/v2` 独立链路）。
+状态：当前维护。本文定义 Host/Bridge 共用业务方法、帧格式、[Bot 应用连接器扩展](#bot-应用连接器协议)与 APK 更新分发。当前 `mobile/v3` 握手、策略、会话 ACL 及原操作契约见[公网平台协议](platform.md)（已彻底移除废弃的 `mobile/v2` 独立链路）。
 
 ## 1. 范围与责任
 
@@ -1836,6 +1836,23 @@ open ──断线/后台──> (保留于 bridge 注册表；重连后 pending/
 ```
 
 ---
+
+## Bot 应用连接器协议
+
+Phase 2 在 `/bot/v1` 增加三个可选能力。App 同时检查 `negotiatedCaps` 和 `bot/accepted.context` 中对应的 `true` 字段才调用管理 RPC。节点仅在双方协商成功且配置和账号权限满足时发送这些字段。缺失字段按不可用处理，旧 App 继续收到原上下文形状。
+
+| 可选能力 | `BotContextV1` 字段 | 管理 RPC | `action` |
+| --- | --- | --- | --- |
+| `bot/v1/gitlab-connection` | `gitlabConnection?: true` | `bot/gitlab/connection` | `list`、`view`、`test`、`connect`、`toggle`、`disconnect` |
+| `bot/v1/cteam-connection` | `cteamConnection?: true` | `bot/cteam/connection` | `view`、`test`、`connect`、`toggle`、`disconnect` |
+| `bot/v1/obsidian-connection` | `obsidianConnection?: true` | `bot/obsidian/connection` | `view`、`test`、`connect`、`toggle`、`disconnect`、`sync`、`update_policy` |
+
+- GitLab `connect` 接受 `baseUrl`、`accessToken` 和可选 `alias`。`view`、`test`、`toggle`、`disconnect` 用 `instanceId` 寻址，`list` 返回 `connections[]`。GitLab 视图附带 `instanceId`、`baseUrl` 与可空 `alias`。
+- CTeam `connect` 接受 `accessToken` 与 `userId`，视图附带 `userId`。节点拥有 `baseUrl` 及接口映射。
+- Obsidian `connect` 接受 `remoteUrl`、`accessToken`、`branch` 及可选 `notesSubdir`、`skillsSubdir`、`writePolicy`。视图返回仓库地址、分支、两个可空目录及写入策略 `always_ask | auto_notes`。`sync` 另返回 `status: synced | unchanged | conflict`，`update_policy` 接受 `writePolicy`。
+- `toggle` 提交 `botEnabled` 与 `revision`，`disconnect` 和 Obsidian `update_policy` 也提交 `revision`。除 GitLab `list` 外，响应携带原操作 `action` 和可空 `connection`。各视图都有 `revision`、`botEnabled`、`state: connected | reauthorize`。令牌只在发起连接时提交，视图中无凭据。修订冲突返回 `connector/conflict`，客户端应重新读取视图。目标阻断、认证失败、连接失败或缺失、实例数上限与 Vault 路径、容量、同步失败分别使用对应 `connector/*` 或 `obsidian/*` 错误码。
+
+[请求与响应解析器](../../packages/mobile-protocol/src/bot-app-connections.ts) · [握手与错误码](../../packages/mobile-protocol/src/bot-contracts.ts) · [帧校验](../../packages/mobile-protocol/src/bot-frames.ts) · [平台权限和能力上报](platform.md#应用连接器与节点边界)
 
 ## APK 更新分发
 

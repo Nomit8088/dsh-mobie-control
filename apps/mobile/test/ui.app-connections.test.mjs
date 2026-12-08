@@ -5,7 +5,10 @@ import { registerHooks } from "node:module";
 import ts from "typescript";
 import {
   BOT_CAP_CLI_CONNECTORS,
+  BOT_CAP_CTEAM_CONNECTION,
+  BOT_CAP_GITLAB_CONNECTION,
   BOT_CAP_GOOGLE_CONNECTION,
+  BOT_CAP_OBSIDIAN_CONNECTION,
   BOT_CAP_MAIL_CONNECTION,
   BOT_CAP_MCP_CONNECTIONS,
 } from "@dsh-mobile/protocol";
@@ -17,7 +20,9 @@ const modules = new Set([
   new URL("screens/bot-connector-types.ts", source).href,
   new URL("screens/connector-ui.tsx", source).href,
   new URL("screens/mcp-presets.ts", source).href,
+  new URL("screens/BotAppConnectionScreen.tsx", source).href,
   new URL("screens/BotCliConnectionScreen.tsx", source).href,
+  new URL("screens/bot-app-connector-catalog.ts", source).href,
   new URL("screens/BotGoogleConnectionScreen.tsx", source).href,
   new URL("screens/BotMailConnectionScreen.tsx", source).href,
   new URL("screens/BotMcpConnectionScreen.tsx", source).href,
@@ -29,7 +34,7 @@ const mocks = {
   react: ["useState", "useEffect", "useRef", "useCallback", "useMemo", "useSyncExternalStore"].map(name =>
     `export const ${name} = (...args) => globalThis.connectionTest.${name}(...args);`).join("\n"),
   "react/jsx-runtime": `export const Fragment = Symbol(); export const jsx = (type, props, key) => ({ type, props, key }); export const jsxs = jsx;`,
-  "react-native": `export const Modal = 'Modal', Text = 'Text', TextInput = 'TextInput', View = 'View', ScrollView = 'ScrollView', Image = 'Image', Pressable = 'Pressable', RefreshControl = 'RefreshControl';
+  "react-native": `export const Modal = 'Modal', Text = 'Text', TextInput = 'TextInput', View = 'View', ScrollView = 'ScrollView', Image = 'Image', Pressable = 'Pressable', RefreshControl = 'RefreshControl', Switch = 'Switch';
     export const StyleSheet = { hairlineWidth: 1 };
     export const Linking = { openURL: url => globalThis.connectionTest.openUrl(url) };
     export const Alert = { alert: (...args) => globalThis.connectionTest.alert(...args) };
@@ -114,12 +119,19 @@ function fixture() {
   let directoryBots = [];
   const listeners = new Set(), fibers = new Map(), effects = [];
   const cliRequests = [], googleRequests = [], mailRequests = [], mcpRequests = [], openedBots = [], urls = [], copied = [];
+  const appRequests = [];
+  const appCaps = { gitlab: BOT_CAP_GITLAB_CONNECTION, cteam: BOT_CAP_CTEAM_CONNECTION, obsidian: BOT_CAP_OBSIDIAN_CONNECTION };
   const noSubscription = () => () => {};
   let open = () => Promise.resolve();
   let handleCli = ({ action }) => Promise.resolve(action === "list" ? { action, connections: [] } : { action: "view", connection: null });
   let handleGoogle = () => Promise.resolve({ action: "view", connection: null });
   let handleMail = ({ action }) => Promise.resolve(action === "list" ? { action, connections: [] } : { action: "view", connection: null });
   let handleMcp = () => Promise.resolve({ action: "list", servers: [] });
+  let handleApp = (_kind, { action }) => action === "list" ? { action, connections: [] } : { action, connection: null };
+  const appConnection = kind => async (context, input, signal) => {
+    appRequests.push({ kind, context, input, signal });
+    return handleApp(kind, input);
+  };
 
   const client = {
     getAuthorizedSession: () => session,
@@ -159,6 +171,11 @@ function fixture() {
       mcpRequests.push({ context, input, signal });
       return handleMcp(input);
     },
+    isCurrentAppConnection: (kind, context) => context === active?.context && active.connectionState === "connected"
+      && context[`${kind}Connection`] === true && context.negotiatedCaps.includes(appCaps[kind]),
+    gitlabConnection: appConnection("gitlab"),
+    cteamConnection: appConnection("cteam"),
+    obsidianConnection: appConnection("obsidian"),
   };
   const pluginClipboard = {
     copy: async text => { copied.push(text); },
@@ -261,6 +278,7 @@ function fixture() {
   }
   function text(node = tree) {
     if (Array.isArray(node)) return node.map(item => text(item ?? null)).join(" ");
+    if (node?.type === "TextInput" && node.props.secureTextEntry) return "";
     return typeof node === "string" || typeof node === "number" ? String(node) : node?.children ? text(node.children) : "";
   }
   function lookup(label) {
@@ -285,7 +303,7 @@ function fixture() {
   function appState(value) { runtime.appState = value; for (const callback of listeners) callback(value); }
 
   return {
-    cliRequests, googleRequests, mailRequests, mcpRequests, openedBots, urls, copied,
+    cliRequests, googleRequests, mailRequests, mcpRequests, appRequests, openedBots, urls, copied,
     get, lookup, text, press, typeText, confirm, back, appState, flush,
     getAlert: () => alert,
     openSettings: target => { settingsTarget = target; settingsOpen = true; },
@@ -295,6 +313,8 @@ function fixture() {
     setGoogleHandler: fn => { handleGoogle = fn; },
     setMailHandler: fn => { handleMail = fn; },
     setMcpHandler: fn => { handleMcp = fn; },
+    setAppHandler: fn => { handleApp = fn; },
+    setInitialConnector: id => { props.initialConnectorId = id; },
     setOpen: fn => { open = fn; },
     setRegistration: value => { registration = value; },
     setSession: value => { session = value; },
@@ -374,6 +394,142 @@ test("account-level connector hub hides Bot topology, lists Gmail/Drive/Calendar
     assert.ok(f.lookup("GitHub"));
     assert.ok(f.lookup("Notes"));
     assert.equal(f.lookup("飞书"), undefined);
+  } finally { f.dispose(); }
+});
+
+test("CTeam is hidden from the global list, category, search, and detail route until the live context authorizes it", async () => {
+  const f = fixture();
+  try {
+    f.setDirectoryBots([research]);
+    await f.flush();
+    assert.equal(f.lookup("CTeam"), undefined);
+    await f.press("办公效率");
+    await f.typeText("搜索应用和 MCP", "cteam");
+    assert.match(f.text(), /没有找到匹配的应用/);
+    assert.doesNotMatch(f.text(), /CTeam|团队服务/);
+
+    f.setActiveBot(research, fullContext({ negotiatedCaps: [BOT_CAP_CTEAM_CONNECTION] }));
+    await f.flush();
+    assert.equal(f.lookup("CTeam"), undefined);
+    f.setInitialConnector("cteam");
+    await f.flush();
+    assert.doesNotMatch(f.text(), /CTeam|团队服务/);
+    assert.equal(f.appRequests.length, 0);
+
+    f.setInitialConnector(undefined);
+    f.setActiveBot(research, fullContext({ negotiatedCaps: [BOT_CAP_CTEAM_CONNECTION], cteamConnection: true }));
+    await f.flush();
+    await f.typeText("搜索应用和 MCP", "cteam");
+    assert.ok(f.lookup("CTeam"));
+    await f.press("CTeam");
+    await f.typeText("CTeam 用户 ID", "team-member");
+    await f.typeText("访问令牌", "demo-token");
+    assert.equal(f.get("访问令牌").secureTextEntry, true);
+    assert.doesNotMatch(f.text(), /demo-token/);
+    f.setActiveBot(research, fullContext({ negotiatedCaps: [BOT_CAP_CTEAM_CONNECTION] }));
+    await f.flush();
+    assert.doesNotMatch(f.text(), /CTeam|团队服务/);
+    assert.equal(f.lookup("访问令牌"), undefined);
+  } finally { f.dispose(); }
+});
+
+test("GitLab app search recognizes instance aliases and Bot settings use the exact Bot for testing, toggling, and disconnecting", async () => {
+  const f = fixture();
+  const context = fullContext({ negotiatedCaps: [BOT_CAP_GITLAB_CONNECTION], gitlabConnection: true });
+  const firstId = "c".repeat(32);
+  const secondId = "d".repeat(32);
+  let revision = 5;
+  let connections = [
+    { instanceId: firstId, baseUrl: "https://gitlab.example.com", alias: "Team Forge", state: "connected", botEnabled: true },
+    { instanceId: secondId, baseUrl: "https://other.example.com", alias: null, state: "connected", botEnabled: true },
+  ];
+  f.setAppHandler((kind, input) => {
+    assert.equal(kind, "gitlab");
+    if (input.action === "list") return { action: "list", connections: connections.map(connection => ({ ...connection, revision })) };
+    const index = connections.findIndex(connection => connection.instanceId === input.instanceId);
+    assert.notEqual(index, -1);
+    if (input.action === "toggle") {
+      assert.equal(input.revision, revision++);
+      connections[index].botEnabled = input.botEnabled;
+    }
+    if (input.action === "disconnect") {
+      assert.equal(input.revision, revision++);
+      connections = connections.filter(connection => connection.instanceId !== input.instanceId);
+      return { action: input.action, connection: null };
+    }
+    return { action: input.action, connection: { ...connections[index], revision } };
+  });
+  try {
+    f.setActiveBot(research, context);
+    await f.flush();
+    await f.press("开发");
+    await f.typeText("搜索应用和 MCP", "team forge");
+    assert.equal(f.get("GitLab").accessibilityValue.text, "已连接");
+
+    f.openSettings(support);
+    await f.flush();
+    await f.press("连接应用");
+    assert.deepEqual(f.openedBots.at(-1), { nodeId: support.nodeId, botId: support.botId });
+    f.setActiveBot(support, context);
+    await f.flush();
+    await f.press("GitLab");
+    await f.press("测试连接");
+    assert.match(f.text(), /连接测试通过/);
+    assert.match(f.text(), /Team Forge/);
+    assert.match(f.text(), /支持 Bot/);
+    f.get("允许此 Bot 使用").onValueChange(false);
+    await f.flush();
+    assert.deepEqual(f.appRequests.findLast(item => item.input.action === "toggle").input,
+      { action: "toggle", instanceId: firstId, revision: 5, botEnabled: false });
+    assert.equal(f.get("允许此 Bot 使用").value, false);
+
+    await f.press("断开连接");
+    await f.confirm();
+    await f.press("断开连接");
+    await f.confirm();
+    assert.deepEqual(f.appRequests.filter(item => item.input.action === "disconnect").map(item => item.input), [
+      { action: "disconnect", instanceId: firstId, revision: 6 },
+      { action: "disconnect", instanceId: secondId, revision: 7 },
+    ]);
+    assert.match(f.text(), /已断开连接/);
+  } finally { f.dispose(); }
+});
+
+test("Obsidian accepts a masked token, reports sync conflict, and saves write policy by revision", async () => {
+  const f = fixture();
+  let connection = null;
+  f.setAppHandler((kind, input) => {
+    assert.equal(kind, "obsidian");
+    if (input.action === "connect") connection = {
+      remoteUrl: input.remoteUrl, branch: input.branch, notesSubdir: input.notesSubdir, skillsSubdir: input.skillsSubdir,
+      writePolicy: input.writePolicy, state: "connected", revision: 3, botEnabled: true,
+    };
+    if (input.action === "update_policy") connection = { ...connection, revision: 4, writePolicy: input.writePolicy };
+    return { action: input.action, connection, ...(input.action === "sync" ? { status: "conflict" } : {}) };
+  });
+  try {
+    f.setActiveBot(research, fullContext({ negotiatedCaps: [BOT_CAP_OBSIDIAN_CONNECTION], obsidianConnection: true }));
+    await f.flush();
+    await f.press("Obsidian");
+    await f.typeText("Git 仓库地址（HTTPS）", "https://git.example.com/wiki.git");
+    await f.typeText("笔记目录（可选）", "notes");
+    await f.typeText("Skills 目录（可选）", "skills");
+    await f.typeText("访问令牌", "git-token");
+    assert.equal(f.get("访问令牌").secureTextEntry, true);
+    assert.equal(f.get("访问令牌").importantForAutofill, "no");
+    await f.press("验证并保存");
+    assert.deepEqual(f.appRequests.at(-1).input, {
+      action: "connect", remoteUrl: "https://git.example.com/wiki.git", branch: "main", accessToken: "git-token",
+      writePolicy: "always_ask", notesSubdir: "notes", skillsSubdir: "skills",
+    });
+    assert.equal(f.lookup("访问令牌"), undefined);
+    await f.press("立即同步");
+    assert.match(f.text(), /本地和远程存在冲突/);
+    await f.press("允许自动写笔记");
+    assert.deepEqual(f.appRequests.at(-1).input, { action: "update_policy", revision: 3, writePolicy: "auto_notes" });
+    assert.match(f.text(), /已保存写入策略/);
+    await f.press("断开连接");
+    assert.match(f.getAlert().message, /未同步的笔记修改/);
   } finally { f.dispose(); }
 });
 

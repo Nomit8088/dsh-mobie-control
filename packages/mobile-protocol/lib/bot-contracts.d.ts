@@ -105,6 +105,9 @@ export interface BotNodeCapabilitiesReport {
     readonly schedules: boolean;
     readonly googleConnector: boolean;
     readonly computer?: boolean;
+    readonly gitlabConnector?: boolean;
+    readonly cteamConnector?: boolean;
+    readonly obsidianConnector?: boolean;
 }
 export interface BotAccountPermissions {
     readonly search: boolean;
@@ -112,6 +115,8 @@ export interface BotAccountPermissions {
     readonly schedules: boolean;
     readonly connectors: boolean;
     readonly computer?: boolean;
+    readonly enterpriseConnectors?: boolean;
+    readonly intranetConnectors?: boolean;
 }
 export interface BotAccountQuotas {
     readonly maxDailyTokens: number;
@@ -495,6 +500,42 @@ export declare const BOT_ERROR_DEFINITIONS: {
         readonly retryable: false;
         readonly message: "skill definition is invalid or contains disallowed content";
     };
+    readonly "connector/target-blocked": {
+        readonly retryable: false;
+        readonly message: "destination is blocked by connector network policy";
+    };
+    readonly "connector/auth-failed": {
+        readonly retryable: false;
+        readonly message: "connector credentials were rejected";
+    };
+    readonly "connector/connect-failed": {
+        readonly retryable: true;
+        readonly message: "connector request could not be completed";
+    };
+    readonly "connector/not-connected": {
+        readonly retryable: false;
+        readonly message: "connector is disconnected or needs authorization";
+    };
+    readonly "connector/conflict": {
+        readonly retryable: false;
+        readonly message: "connector settings changed; reload and try again";
+    };
+    readonly "connector/limit-exceeded": {
+        readonly retryable: false;
+        readonly message: "maximum connector instances reached";
+    };
+    readonly "obsidian/unsafe-path": {
+        readonly retryable: false;
+        readonly message: "path is outside the allowed vault directory or is unsafe";
+    };
+    readonly "obsidian/quota-exceeded": {
+        readonly retryable: false;
+        readonly message: "vault or note exceeds the configured size limit";
+    };
+    readonly "obsidian/sync-failed": {
+        readonly retryable: true;
+        readonly message: "vault synchronization could not be completed";
+    };
     readonly "internal/error": {
         readonly retryable: false;
         readonly message: "bot runtime internal error";
@@ -816,6 +857,9 @@ export interface BotContextV1 {
     readonly mcpConnections?: BotMcpConnectionsContext;
     /** Explicit node support. Requires {@link BOT_CAP_MAIL_CONNECTION}. */
     readonly mailConnection?: BotMailConnectionContext;
+    readonly gitlabConnection?: true;
+    readonly cteamConnection?: true;
+    readonly obsidianConnection?: true;
     /** Explicit admin computer control state. Requires {@link BOT_CAP_COMPUTER} plus node and account double-lock. */
     readonly computer?: BotComputerContext;
     /** Explicit node support. Requires {@link BOT_CAP_TURN_STATUS}. */

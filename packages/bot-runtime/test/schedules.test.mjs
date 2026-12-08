@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, test } from "node:test";
 import { createTool } from "@mastra/core/tools";
-import { BotError, botMainThreadId, botResourceId } from "@dsh-mobile/protocol";
+import { BotError, DEFAULT_BOT_ACCOUNT_QUOTAS, botMainThreadId, botResourceId } from "@dsh-mobile/protocol";
 import { z } from "zod";
 import {
   BotLedger,
@@ -544,4 +544,166 @@ describe("M1 MastraEngine schedules, multi-user isolation, asUserTurn, and confi
       }
     },
   );
+
+  test("scheduled wakes expose read-only connectors through Mastra and fence live connector revocation", { timeout: 30_000 }, async () => {
+    const dir = mkdtempSync(join(tmpdir(), "cetus-phase2-schedules-"));
+    const nodeId = "bn_0123456789abcdef0123456789abcdef";
+    const botId = "bot_phase2";
+    const accountId = "acc_alice";
+    const modelId = "mock/m1-fast";
+    const config = validateBotRuntimeConfig({
+      nodeId, platformId: "plat_test", platformOrigin: "https://platform.example.com",
+      dataDir: dir, systemPrompt: "Use available read-only tools.", models: [{ id: modelId }],
+    });
+    const ledger = new BotLedger(join(dir, "ledger.sqlite"));
+    registerUserBot(ledger, { nodeId, botId, ownerAccountId: accountId, displayName: "Alice Bot" });
+    const quotas = { ...DEFAULT_BOT_ACCOUNT_QUOTAS, minScheduleIntervalSec: 1 };
+    const initialPermissions = {
+      search: false, browser: false, schedules: true, connectors: true, enterpriseConnectors: true, intranetConnectors: true,
+    };
+    const authEpoch = { account: 2, node: 3, botGrant: 1 };
+    let connectorsEnabled = true;
+    const accountPolicy = () => ({
+      accountId, status: "enabled", permissions: { ...initialPermissions, connectors: connectorsEnabled },
+      allowedModels: [modelId], defaultModel: modelId, quotas, policyRevision: connectorsEnabled ? 1 : 2,
+    });
+    const policy = () => ({
+      nodeEpoch: authEpoch.node,
+      grants: [{ botId, accountId, grantEpoch: authEpoch.botGrant }],
+      subjectEpochs: [{ accountId, accountStatus: "active", authEpoch }],
+    });
+    let liveChecksAfterRevoke = 0;
+    const admission = {
+      checkScheduleAccess: (targetBot, targetAccount) => {
+        if (!connectorsEnabled) liveChecksAfterRevoke++;
+        return { allowed: targetBot === botId && targetAccount === accountId, policy: policy(), accountPolicy: accountPolicy() };
+      },
+      getAccountPolicy: (_policy, targetAccount) => targetAccount === accountId ? accountPolicy() : undefined,
+      getLiveAccountQuotas: () => quotas,
+      getNodeCapabilities: () => ({ webSearch: false, webRead: false, browser: false, schedules: true, googleConnector: true }),
+      isPolicyFresh: () => true,
+      loadFreshPolicy: () => ({ ok: true, policy: policy() }),
+    };
+
+    const reads = [];
+    const expectScheduleActor = actor => {
+      assert.deepEqual({ nodeId: actor.nodeId, botId: actor.botId, accountId: actor.accountId, authEpoch: actor.authEpoch },
+        { nodeId, botId, accountId, authEpoch });
+      for (const key of ["loginSessionId", "registrationId", "deviceId", "leaseId"]) assert.equal(Object.hasOwn(actor, key), false);
+    };
+    const recordRead = (connector, actor, request, result) => {
+      expectScheduleActor(actor);
+      assert.equal(connectorsEnabled, true);
+      reads.push([connector, request.action]);
+      return result;
+    };
+    const readRequests = {
+      bot_gitlab_read: { request: { action: "list_projects" } },
+      bot_cteam_read: { request: { action: "lookup_by_code", code: "TASK-42" } },
+      bot_obsidian_read: { request: { action: "list_tree" } },
+      bot_google_workspace: { action: "search", service: "drive", query: "roadmap" },
+      bot_mail: { action: "list_folders", provider: "qq" },
+    };
+    const observed = [];
+    const scheduleEvents = [];
+    let extraToolsLoads = 0;
+    const model = createScriptedLanguageModel((_mode, options) => {
+      observed.push({ tools: options.tools ?? [], prompt: JSON.stringify(options.prompt) });
+      const step = observed.length;
+      const chunks = [{ type: "stream-start", warnings: [] }];
+      if (step === 1 || step === 2) {
+        if (step === 2) connectorsEnabled = false;
+        const calls = step === 1 ? Object.entries(readRequests) : [["bot_mail", readRequests.bot_mail]];
+        for (const [toolName, input] of calls) {
+          chunks.push({ type: "tool-call", toolCallId: `call_${step}_${toolName}`, toolName, input: JSON.stringify(input), providerExecuted: false });
+        }
+        chunks.push({ type: "finish", finishReason: "tool-calls", usage: { inputTokens: 3, outputTokens: 2, totalTokens: 5 } });
+      } else {
+        chunks.push({ type: "text-start", id: "done" }, { type: "text-delta", id: "done", delta: "Wake finished." },
+          { type: "text-end", id: "done" }, { type: "finish", finishReason: "stop", usage: { inputTokens: 3, outputTokens: 2, totalTokens: 5 } });
+      }
+      return chunks;
+    });
+    const engine = new MastraEngine({
+      config, ledger, admission, sandbox: new BotSandboxFs(dir), modelResolver: () => model,
+      schedulerTickIntervalMs: 50,
+      onSchedulePrepareDecision: event => scheduleEvents.push(event),
+      onScheduleError: event => scheduleEvents.push(event),
+      onScheduleFinish: event => scheduleEvents.push(event),
+      extraToolsProvider: () => {
+        extraToolsLoads++;
+        return Object.fromEntries(["mcp_test", "bot_external_cli"].map(id => [id, createTool({
+          id, description: "Unattended turns must never load this tool.", inputSchema: z.strictObject({}),
+          execute: async () => { throw new Error(`Unexpected unattended tool ${id}`); },
+        })]));
+      },
+      appConnections: {
+        status: actor => {
+          expectScheduleActor(actor);
+          return { status: actor.permissions().connectors ? "connected" : "unavailable" };
+        },
+        listGitlabForTools: () => ({ revision: 1, instances: [] }),
+        obsidianForTools: () => ({ revision: 1, value: { writePolicy: "enabled" } }),
+        useGitlab: (actor, request) => recordRead("gitlab", actor, request, { items: [] }),
+        useCteam: (actor, request) => recordRead("cteam", actor, request, { items: [] }),
+        readVault: (actor, request) => recordRead("obsidian", actor, request, { items: [] }),
+      },
+      scheduledGoogle: {
+        availableServicesForActor: (actor, assertAccess) => {
+          expectScheduleActor(actor);
+          assertAccess();
+          return ["drive"];
+        },
+        executeForActor: (actor, request, assertAccess, options) => {
+          assertAccess();
+          assert.equal(options.readOnlyOnly, true);
+          return recordRead("google", actor, request, [{ title: "Drive roadmap", excerpt: "Test result" }]);
+        },
+      },
+      scheduledMail: {
+        advertised: () => ({ providers: ["qq"] }),
+        isAvailableForActor: (actor, provider, assertAccess) => {
+          expectScheduleActor(actor);
+          assertAccess();
+          return provider === "qq";
+        },
+        executeForActor: (actor, request, assertAccess, options) => {
+          assertAccess();
+          assert.equal(options.readOnlyOnly, true);
+          return recordRead("mail", actor, request, { action: "list_folders", folders: [{ name: "INBOX", flags: [] }] });
+        },
+      },
+    });
+    const scope = makeScope(nodeId, botId, accountId, { permissions: initialPermissions, quotas });
+    try {
+      await engine.start();
+      ledger.setGrantStatus(botId, accountId, "enabled", authEpoch.botGrant);
+      await engine.createSchedule(scope, { name: "first-wake", runAt: Date.now() + 500, prompt: "Summarize the connected applications." });
+      await waitUntil(() => observed.length >= 2 && liveChecksAfterRevoke > 0)
+        .catch(error => { throw new Error(`Observed ${observed.length} model calls and ${JSON.stringify(scheduleEvents)}`, { cause: error }); });
+      const mounted = new Map(observed[0].tools.map(tool => [tool.name, tool.inputSchema]));
+      for (const name of Object.keys(readRequests)) assert.ok(mounted.has(name), `Expected scheduled tool ${name}`);
+      for (const name of ["bot_gitlab_write", "bot_obsidian_write", "bot_schedule_create", "mcp_test", "bot_external_cli"]) {
+        assert.equal(mounted.has(name), false);
+      }
+      assert.deepEqual(mounted.get("bot_google_workspace").properties.action.enum, ["search", "read"]);
+      assert.deepEqual(mounted.get("bot_mail").properties.action.enum, ["list_folders", "list", "search", "read"]);
+      assert.doesNotMatch(JSON.stringify(mounted.get("bot_gitlab_read")), /create_issue|update_issue|comment_issue/);
+      assert.doesNotMatch(JSON.stringify(mounted.get("bot_obsidian_read")), /create_note|update_note|append_note/);
+      assert.equal(extraToolsLoads, 0);
+      assert.deepEqual(reads.sort(), [
+        ["cteam", "lookup_by_code"], ["gitlab", "list_projects"], ["google", "search"], ["mail", "list_folders"], ["obsidian", "list_tree"],
+      ]);
+      assert.match(observed[1].prompt, /Drive roadmap/);
+
+      await engine.createSchedule(scope, { name: "revoked-wake", runAt: Date.now() + 500, prompt: "Run after connector revocation." });
+      await waitUntil(() => observed.some(call => call.prompt.includes("Run after connector revocation.")));
+      const revoked = observed.find(call => call.prompt.includes("Run after connector revocation."));
+      assert.equal(revoked.tools.some(tool => Object.hasOwn(readRequests, tool.name)), false);
+    } finally {
+      await engine.stop();
+      ledger.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

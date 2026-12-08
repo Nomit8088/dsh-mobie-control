@@ -1,3 +1,4 @@
+import { type BotCTeamOpenApi } from "./cteam-api.ts";
 import { type BotAccountQuotas, type BotDescriptor, type BotModelInputModality, type BotModelMetadata, type BotReasoningEffort, type BotTransportKind } from "@dsh-mobile/protocol";
 import type { BotLedger, PersonalBotDefinition } from "./ledger.ts";
 import type { BotActorQuotas, BotCapabilityPack } from "./types.ts";
@@ -139,6 +140,15 @@ export interface PublicMcpServerConfig {
     readonly allowedTools?: readonly string[];
     readonly timeoutMs?: number;
 }
+export interface IntranetHostRule {
+    readonly host: string;
+    readonly ports?: readonly number[];
+    readonly allowHttp?: boolean;
+    readonly allowedConnectors: readonly ("gitlab" | "cteam")[];
+}
+export declare const DEFAULT_OBSIDIAN_MAX_VAULT_BYTES: number;
+export declare const DEFAULT_OBSIDIAN_MAX_FILE_BYTES: number;
+export declare const DEFAULT_OBSIDIAN_SYNC_INTERVAL_SEC = 60;
 export interface BotRuntimeConfig {
     readonly nodeId: string;
     readonly nodeDisplayName?: string;
@@ -165,6 +175,23 @@ export interface BotRuntimeConfig {
     readonly browser?: Partial<BotBrowserConfig>;
     /** Admin-only Mac mini host computer control reverse bridge configuration (loopback-only). */
     readonly computer?: BotComputerConfig;
+    readonly intranetHostAllowlist?: readonly IntranetHostRule[];
+    readonly gitlab?: {
+        readonly enabled: boolean;
+        readonly maxInstancesPerAccount?: number;
+    };
+    readonly cteam?: {
+        readonly enabled: boolean;
+        readonly baseUrl: string;
+        readonly openApi?: BotCTeamOpenApi;
+    };
+    readonly obsidian?: {
+        readonly enabled: boolean;
+        readonly gitBinaryPath?: string;
+        readonly maxVaultBytes?: number;
+        readonly maxFileBytes?: number;
+        readonly syncIntervalSec?: number;
+    };
     readonly providers?: Readonly<Record<string, BotModelProviderConfig>>;
     /** Manually declared model pool entries (also enrich discovered provider models with modalities/efforts). */
     readonly models?: readonly BotModelConfigEntry[];

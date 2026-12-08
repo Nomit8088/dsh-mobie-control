@@ -3,6 +3,7 @@ import { BotGoogleStore } from "./google-store.ts";
 import { BotCliStore } from "./cli-store.ts";
 import { BotMcpStore } from "./mcp-store.ts";
 import { BotMailStore } from "./mail-store.ts";
+import { BotAppConnectionStore } from "./app-connection-store.ts";
 import { BotMemoryStore } from "./memory-store.ts";
 import { BotSkillStore } from "./skill-store.ts";
 import { BotThreadStore } from "./thread-store.ts";
@@ -153,6 +154,7 @@ export declare class BotLedger {
     readonly cli: BotCliStore;
     readonly mcp: BotMcpStore;
     readonly mail: BotMailStore;
+    readonly appConnections: BotAppConnectionStore;
     readonly memories: BotMemoryStore;
     readonly threads: BotThreadStore;
     readonly skills: BotSkillStore;
@@ -191,6 +193,7 @@ export declare class BotLedger {
     saveSignedPolicy(signedPolicy: BotSigned<"bot-policy">, now?: number, options?: {
         allowRevisionReset?: boolean;
         controlCursor?: number;
+        onSaved?: () => void;
     }): void;
     clearSignedPolicy(now?: number): void;
     getSignedPolicy(): BotSigned<"bot-policy"> | null;

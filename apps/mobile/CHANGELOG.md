@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- 「连接应用」新增 GitLab 多实例、CTeam 工作项只读连接与 Obsidian Git Vault。详情支持验证、重新授权、单 Bot 开关和账号级断开。Obsidian 还可手动同步并选择写入前确认或自动写笔记。CTeam 只在已获权且节点明确支持时显示。[App 使用](../../docs/app/usage.md#连接应用)
+- 定时任务可使用已授权且对当前 Bot 启用的 Google、QQ 邮箱、GitLab、CTeam 和 Obsidian 只读工具，与交互聊天共享账号配额。[定时任务](../../docs/bot/architecture.md#133-无人值守定时任务)
 - 通用 Personal Agent 底座接入（Phase 1：`bot/v1/memory`、`bot/v1/threads`、`bot/v1/agent-profile`、`bot/v1/skills`）：
   - `BotStore` 与 `BotCache` 适配单 Bot 多话题、每话题消息/流隔离、14 项新 RPC、12 项中文错误提示与 `memoryEvents` 投影及一键撤销（`BotCache` 维持 96 KiB Keystore 加密总预算与 11 元组退权边界，超预算时优先淘汰可选话题元数据并保护主会话历史）。
   - `BotChatScreen` 新增顶部轻量话题栏（切换话题 / 新建话题 / 清空当前上下文，`BotThreadsSheet`）以及回复下方「已更新记忆 · 查看 / 撤销」轻提示胶囊（`BotMemoryCapsule`）。

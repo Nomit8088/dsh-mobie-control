@@ -21,10 +21,13 @@ import {
   BOT_CAP_CHAT_FEATURES,
   BOT_CAP_CLI_CONNECTORS,
   BOT_CAP_COMPUTER,
+  BOT_CAP_CTEAM_CONNECTION,
+  BOT_CAP_GITLAB_CONNECTION,
   BOT_CAP_GOOGLE_CONNECTION,
   BOT_CAP_MAIL_CONNECTION,
   BOT_CAP_MCP_CONNECTIONS,
   BOT_CAP_MEMORY,
+  BOT_CAP_OBSIDIAN_CONNECTION,
   BOT_CAP_PERSONAL_SETTINGS,
   BOT_CAP_REASONING,
   BOT_CAP_RECENT_HISTORY,
@@ -34,6 +37,10 @@ import {
   BOT_REASONING_EFFORTS,
   BotError,
   parseBotCliConnectionResponse,
+  parseBotCTeamConnectionRequest,
+  parseBotCTeamConnectionResponse,
+  parseBotGitLabConnectionRequest,
+  parseBotGitLabConnectionResponse,
   parseBotGoogleConnectionResponse,
   parseBotMailConnectionResponse,
   parseBotMcpConnectionResponse,
@@ -42,6 +49,8 @@ import {
   parseBotMemoryListResponse,
   parseBotMemorySearchResponse,
   parseBotMemoryUpsertResponse,
+  parseBotObsidianConnectionRequest,
+  parseBotObsidianConnectionResponse,
   parseBotPersonalMutation,
   parseBotPersonalSettings,
   parseBotSkillDeleteResponse,
@@ -76,6 +85,12 @@ import {
   type BotComputerStreamOpenResult,
   type BotConfirmDecision,
   type BotConnectorHint,
+  type BotCTeamConnectionRequest,
+  type BotCTeamConnectionResponse,
+  type BotGitLabConnectionRequest,
+  type BotGitLabConnectionResponse,
+  type BotObsidianConnectionRequest,
+  type BotObsidianConnectionResponse,
   type BotReasoningEffort,
   type BotContextV1,
   type BotDeliverableChunk,
@@ -106,6 +121,7 @@ import {
   type BotPersonalMutation,
   type BotPersonalSettingsSetArgs,
   type BotPushFrame,
+  type BotRpcArgsMap,
   type BotSchedule,
   type BotScheduleCreateArgs,
   type BotScheduleUpdateArgs,
@@ -394,6 +410,14 @@ export interface BotStoreOptions {
   readonly stopComputerStreams?: () => void;
 }
 
+const APP_CONNECTION_CAPS = {
+  gitlab: BOT_CAP_GITLAB_CONNECTION,
+  cteam: BOT_CAP_CTEAM_CONNECTION,
+  obsidian: BOT_CAP_OBSIDIAN_CONNECTION,
+} as const;
+
+export type BotAppConnector = keyof typeof APP_CONNECTION_CAPS;
+
 function historyOrder(ctx: BotContextV1): { order: "recent" } | undefined {
   return ctx.recentHistory === true && ctx.negotiatedCaps.includes(BOT_CAP_RECENT_HISTORY) ? { order: "recent" } : undefined;
 }
@@ -468,6 +492,24 @@ export function humanizeBotRpcError(code: string, fallback: string): string {
       return "账号私有 Skill 数量已达上限，请先删除不需要的 Skill 后再添加。";
     case "skill/not-found":
       return "未找到对应的 Skill。";
+    case "connector/target-blocked":
+      return "节点的连接策略拦截了此目标，请检查地址或联系管理员。";
+    case "connector/auth-failed":
+      return "授权验证失败，请检查访问令牌和权限。";
+    case "connector/connect-failed":
+      return "节点暂时无法连接到此服务，请检查服务地址和状态。";
+    case "connector/not-connected":
+      return "连接已断开或需要重新授权，请刷新后查看。";
+    case "connector/conflict":
+      return "连接设置已变更，请刷新后重试。";
+    case "connector/limit-exceeded":
+      return "连接数量已达上限，请先断开不再使用的连接。";
+    case "obsidian/unsafe-path":
+      return "笔记或 Skills 目录不符合安全规则，请使用仓库内的相对路径。";
+    case "obsidian/quota-exceeded":
+      return "仓库超出同步容量上限，请缩小同步范围或清理仓库后重试。";
+    case "obsidian/sync-failed":
+      return "仓库同步失败，请检查分支、访问权限及远程仓库状态。";
     default:
       return fallback;
   }
@@ -2493,6 +2535,68 @@ export class BotStore {
     }
     const result = parseBotMailConnectionResponse(raw);
     if (!result || result.action !== request.action) throw new Error("Invalid mail connector response");
+    return result;
+  }
+
+  isCurrentAppConnection(kind: BotAppConnector, context: BotContextV1): boolean {
+    return this.connection?.context === context
+      && context[`${kind}Connection`] === true
+      && this.isCurrentCapabilityConnection(APP_CONNECTION_CAPS[kind]);
+  }
+
+  async gitlabConnection(
+    context: BotContextV1,
+    request: BotGitLabConnectionRequest,
+    signal?: AbortSignal,
+  ): Promise<BotGitLabConnectionResponse> {
+    const result = await this.appConnectionRpc("gitlab", context, "bot/gitlab/connection",
+      parseBotGitLabConnectionRequest(request), parseBotGitLabConnectionResponse, signal);
+    if ("instanceId" in request && "connection" in result && result.connection
+      && result.connection.instanceId !== request.instanceId) {
+      throw new Error("Invalid GitLab connection instance");
+    }
+    return result;
+  }
+
+  cteamConnection(context: BotContextV1, request: BotCTeamConnectionRequest, signal?: AbortSignal): Promise<BotCTeamConnectionResponse> {
+    return this.appConnectionRpc("cteam", context, "bot/cteam/connection",
+      parseBotCTeamConnectionRequest(request), parseBotCTeamConnectionResponse, signal);
+  }
+
+  obsidianConnection(context: BotContextV1, request: BotObsidianConnectionRequest, signal?: AbortSignal): Promise<BotObsidianConnectionResponse> {
+    // Remote Git operations can run beyond the standard 30-second RPC deadline.
+    const timeoutMs = request.action === "connect" || request.action === "sync" || request.action === "test" ? 120_000 : undefined;
+    return this.appConnectionRpc("obsidian", context, "bot/obsidian/connection",
+      parseBotObsidianConnectionRequest(request), parseBotObsidianConnectionResponse, signal, timeoutMs);
+  }
+
+  private async appConnectionRpc<M extends `bot/${BotAppConnector}/connection`, T extends { readonly action: string }>(
+    kind: BotAppConnector,
+    context: BotContextV1,
+    method: M,
+    request: BotRpcArgsMap[M] | null,
+    parse: (value: unknown) => T | null,
+    signal?: AbortSignal,
+    timeoutMs?: number,
+  ): Promise<T> {
+    const conn = this.connection;
+    const current = () => this.connection === conn && this.isCurrentAppConnection(kind, context);
+    if (!conn || !current()) throw new BotError("capability/unavailable", "Connector requires the current Bot connection");
+    if (!request) throw new BotError("protocol/args-invalid", "Invalid connection request");
+    const assertCurrent = () => {
+      if (signal?.aborted || !current()) throw new BotError("turn/cancelled", "Connector connection changed");
+    };
+    assertCurrent();
+    let raw: unknown;
+    try {
+      raw = await conn.rpc(method, request, { signal, timeoutMs });
+    } catch (error) {
+      assertCurrent();
+      throw error;
+    }
+    assertCurrent();
+    const result = parse(raw);
+    if (!result || result.action !== request.action) throw new Error("Invalid connector response");
     return result;
   }
 

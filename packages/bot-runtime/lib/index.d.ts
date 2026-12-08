@@ -18,6 +18,7 @@ import { BotNotificationPublisher } from "./notifications.ts";
 import { BotPlatformSync } from "./platform-sync.ts";
 import { BotSkillManager, type BotSkillPlaceholderResolver } from "./skills.ts";
 import { BotWssServer } from "./transport.ts";
+import type { ConnectorNetworkOptions } from "./connector-http.ts";
 import type { BotActorScope } from "./types.ts";
 export * from "./types.ts";
 export * from "./ee-guard.ts";
@@ -98,6 +99,8 @@ export interface BotRuntimeServerOptions {
     readonly cli?: BotCliOptions;
     readonly mcp?: BotMcpOptions;
     readonly mail?: BotMailOptions;
+    readonly connectorEncryptionKey?: Uint8Array;
+    readonly connectorNetwork?: Pick<ConnectorNetworkOptions, "resolve" | "dial">;
     readonly browserManager?: BotBrowserManager;
     readonly browser?: BotRuntimeBrowserOptions;
     readonly browserToolsProvider?: BotBrowserToolsProvider;

@@ -45,6 +45,8 @@ import {
   type BotAuthenticatedSession,
   type BotNodeHandshakeSession,
 } from "./admission.ts";
+import { appConnectorAccessForSession } from "./app-connector-access.ts";
+import type { BotAppConnections } from "./app-connections.ts";
 import type { BotSandboxFs } from "./capabilities/sandbox-fs.ts";
 import type { BotCliConnections } from "./cli-connections.ts";
 import type { ComputerBridgeServer } from "./computer-bridge.ts";
@@ -74,6 +76,7 @@ export interface BotWssServerOptions {
   readonly cli?: BotCliConnections;
   readonly mcp?: BotMcpConnections;
   readonly mail?: BotMailConnections;
+  readonly appConnections?: BotAppConnections;
   readonly computer?: ComputerBridgeServer;
   readonly skills?: BotSkillManager;
   readonly connectorStatusRegistry?: BotConnectorStatusRegistry;
@@ -136,6 +139,7 @@ interface ConnectionContext {
   revokedSent: boolean;
   closed: boolean;
   readonly lastSentSeqByTurn: Map<string, number>;
+  readonly closedSignal: AbortController;
 }
 
 function rawDataToUtf8(data: RawData, maxBytes: number): string {
@@ -473,6 +477,7 @@ export class BotWssServer {
   private closeConnection(conn: ConnectionContext, code: number, reason: string): void {
     if (conn.closed) return;
     conn.closed = true;
+    conn.closedSignal.abort(new BotError("turn/cancelled"));
     this.#connections.delete(conn);
     for (const buf of this.#turnsById.values()) {
       buf.subscribers.delete(conn);
@@ -508,6 +513,7 @@ export class BotWssServer {
       revokedSent: false,
       closed: false,
       lastSentSeqByTurn: new Map(),
+      closedSignal: new AbortController(),
     };
     this.#connections.add(conn);
 
@@ -517,6 +523,7 @@ export class BotWssServer {
 
     ws.on("close", () => {
       conn.closed = true;
+      conn.closedSignal.abort(new BotError("turn/cancelled"));
       this.#connections.delete(conn);
       for (const buf of this.#turnsById.values()) {
         buf.subscribers.delete(conn);
@@ -582,6 +589,19 @@ export class BotWssServer {
     this.enforceComputerPolicyNow();
 
     return revokedCount;
+  }
+
+  invalidateConnectorContexts(accountIds: ReadonlySet<string>): void {
+    for (const buf of this.#turnsById.values()) {
+      if (!buf.done && accountIds.has(buf.accountId)) {
+        buf.controller.abort(new BotError("permission/denied", "connector permissions changed"));
+      }
+    }
+    for (const conn of this.#connections) {
+      if (conn.session && accountIds.has(conn.session.accountId) && this.#admission.checkRuntimeAccess(conn.session).allowed) {
+        this.closeConnection(conn, 1012, "connector permissions changed");
+      }
+    }
   }
 
   private enforceComputerPolicyNow(): void {
@@ -977,6 +997,8 @@ export class BotWssServer {
           schedules: session.scope.permissions.schedules && livePerms.schedules,
           connectors: session.scope.permissions.connectors && livePerms.connectors,
           ...(session.scope.permissions.computer === true && livePerms.computer === true ? { computer: true } : {}),
+          ...(session.scope.permissions.enterpriseConnectors === true && livePerms.enterpriseConnectors === true ? { enterpriseConnectors: true } : {}),
+          ...(session.scope.permissions.intranetConnectors === true && livePerms.intranetConnectors === true ? { intranetConnectors: true } : {}),
         }
       : session.scope.permissions;
     return {
@@ -1265,6 +1287,23 @@ export class BotWssServer {
           }
           value = await this.#options.mail.request(session, frame.args);
           break;
+        case "bot/gitlab/connection":
+        case "bot/cteam/connection":
+        case "bot/obsidian/connection": {
+          const connectors = this.#options.appConnections;
+          if (!connectors || !livePerms?.connectors || !session.scope.permissions.connectors) throw new BotError("capability/unavailable");
+          const actor = appConnectorAccessForSession(this.#admission, session);
+          if (frame.method === "bot/gitlab/connection" && session.context.gitlabConnection === true) {
+            value = await connectors.gitlab(actor, frame.args, conn.closedSignal.signal);
+          } else if (frame.method === "bot/cteam/connection" && session.context.cteamConnection === true && livePerms.enterpriseConnectors === true) {
+            value = await connectors.cteam(actor, frame.args, conn.closedSignal.signal);
+          } else if (frame.method === "bot/obsidian/connection" && session.context.obsidianConnection === true) {
+            value = await connectors.obsidian(actor, frame.args, conn.closedSignal.signal);
+          } else {
+            throw new BotError("capability/unavailable");
+          }
+          break;
+        }
         case "bot/turn/send":
           value = await this.rpcTurnSend(conn, session, frame.args, livePerms);
           break;
@@ -1673,6 +1712,7 @@ export class BotWssServer {
       ...(connectorStatuses?.length ? { connectorStatuses } : {}),
       skillPermissionContext,
       assertAccess,
+      appConnectorActor: appConnectorAccessForSession(this.#admission, session),
       ...(google && googleServices?.length ? { google: {
         services: googleServices,
         ...(showGoogleHints ? { isAvailable: (service: (typeof BOT_GOOGLE_SERVICES)[number]) => {

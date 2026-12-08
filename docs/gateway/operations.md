@@ -98,7 +98,7 @@ Gateway 从旧版本升级到 schema 16 时会在事务中创建账号级 Bot �
 「Bot 与节点」（`/console/bots`）统一展示已登记 Bot 节点与物理能力/已上报模型池（含 Magpie 自动发现与静态配置计数）、全站账号 Bot 策略与今日 UTC 用量总览，以及全部用户 Bot 清单。进入账号详情的「Bot 权限」标签页（`/console/users/<accountId>#tab-bots`）或调用 JSON 管理 API（`GET/POST /api/v1/admin/bot-accounts/<accountId>`）可配置单账号的完整策略：
 
 - **托管节点与自建名额**：选择已批准且启用的 Bot 节点、开启/停用该账号的 Bot 总开关、设置是否允许新建及 Bot 数量上限（1–32）。该账号名下已有 Bot 后，须先删除全部 Bot 方可更换托管节点，避免节点侧用量与定义账本失配。
-- **功能权限（账号级）**：基础对话与附件（`core`）随账号启用自动开放；宿主 Shell 与脚本执行永久禁止。管理员按账号分别勾选 `search`（联网搜索与网页读取）、`browser`（受控只读浏览器）、`schedules`（定时任务与审批）、`connectors`（Bot 节点侧应用连接器与自定义远程 MCP 总开关），生效时与节点物理能力取交集。
+- **功能权限（账号级）**：基础对话与附件（`core`）随账号启用自动开放；宿主 Shell 与脚本执行永久禁止。管理员按账号分别勾选 `search`（联网搜索与网页读取）、`browser`（受控只读浏览器）、`schedules`（定时任务与审批）、`connectors`（Bot 节点侧应用连接器与自定义远程 MCP 总开关），生效时与节点物理能力取交集。CTeam 须另勾选 `enterpriseConnectors`，使用节点白名单出站路由须另勾选 `intranetConnectors`。
 - **可用模型分配**：从所选节点已上报的模型池中勾选分配给该账号的 `allowedModels` 并指定 `defaultModel`（或留空自动取首个已分配模型）。模型密钥与默认提示词始终留在 `bot-runtime` 本地，不上传 Gateway。
 - **每日配额与今日 UTC 用量**：按账号配置每日最大 Token 量、最大回合数、最大搜索次数、最大浏览器页数、单回合浏览器分钟上限、活跃定时任务数上限与定时任务最小间隔；配额每日 UTC 00:00 自动重置并由账号下全部 Bot 共享。页面与总览实时展示节点上报的脱敏今日 UTC 计数。
 - **单只 Bot 生命周期处置**：表格按 Bot 列出所属节点、创建时间、状态（「正在准备」「可使用」「创建失败」「已停用」「正在删除」「已删除」）、最近操作 ID 与处置入口。管理员可「停用此 Bot」立即收回访问权并挂起在途任务，也可对已停用 Bot 点「重新启用」恢复访问；「禁止新建」只阻止创建新 Bot，现有 Bot 继续可用。
@@ -106,7 +106,7 @@ Gateway 从旧版本升级到 schema 16 时会在事务中创建账号级 Bot �
 
 ## 应用连接器架构说明
 
-Gateway schema 17 已彻底移除平台侧 GitHub App 连接器与相关路由/表（`platform_connections`、`platform_connection_attempts`、`platform_connection_grants`，升级时自动清理旧表），不再需要 `CETUS_GITHUB_APP_*` 或 `CETUS_CONNECTOR_ENCRYPTION_KEY_FILE` 环境变量。Gateway 仅通过账号级 `permissions.connectors` 决定该账号是否允许在 Bot 节点上使用外部连接器与自定义远程 MCP；GitHub（`gh` CLI）、Google Workspace、飞书、企业微信与自定义远程 MCP 的凭据与执行均由 Bot 节点独立负责。[Bot 节点连接器配置](../../deploy/bot-runtime/README.md#节点侧应用连接器与自定义远程-mcp)
+Gateway schema 17 已彻底移除平台侧 GitHub App 连接器与相关路由/表（`platform_connections`、`platform_connection_attempts`、`platform_connection_grants`，升级时自动清理旧表），不再需要 `CETUS_GITHUB_APP_*` 或 `CETUS_CONNECTOR_ENCRYPTION_KEY_FILE` 环境变量。当前 schema 仍为 17。Gateway 管理账号级连接器权限并展示节点上报的 GitLab、CTeam、Obsidian 能力。连接器与远程 MCP 的凭据和执行由 Bot 节点负责。[权限和能力上报](../shared/platform.md#应用连接器与节点边界) · [Bot 节点连接器配置](../../deploy/bot-runtime/README.md#节点侧应用连接器与自定义远程-mcp)
 
 ## 管理实例与扩展接入
 

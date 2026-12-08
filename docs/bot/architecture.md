@@ -1,6 +1,6 @@
 # 独立 Bot 运行时与双轨权限模型架构设计
 
-状态：**M0–M4 V1 代码基线、M4.5 个人 Bot 自建代码基线与自动化验证门禁已通过（2026-12-01），待真机与生产部署验收**。本文沉淀独立 Bot 运行时（`packages/bot-runtime`）、“工作台 + Bot”三轨正交权限模型与分阶段落地规范。当前仓库已完整落地 `packages/mobile-protocol/src/bot.ts` 正式 `/bot/v1` 跨端线协议（纯 TS、零 `node:*`）、`packages/bot-runtime`（`0.0.0`）的统一 `ledger.sqlite` 真源与只读隔离浏览器及平台同步闭环、`packages/gateway` Schema v12 双轨控制面（M4.5 升级至 v13）与零正文 Bot 推送，以及 `apps/mobile` 双形态首页、免 Tailnet 两层准入门控、Android 原生 `PublicWssTransport` / Bot 推送识别、`/bot/v1` 连接器、`BotStore` / `BotCache` 与独立 `BotChatScreen`；M4.5 在同一基线上增加账号级个人 Bot 自建、节点持久定义、共享用量池与 Gateway 管理台。对外生效契约与验收边界已同步合入[系统架构](../shared/architecture.md)、[公网平台协议](../shared/platform.md)、[安全与权限模型](../shared/security.md)、[功能现状与环境依赖](../shared/feature-matrix.md)及 App 指南；本文继续保留作为 Bot 运行时全量架构与 M0–M4 实测验收记录。
+本文记录独立 Bot 运行时、工作台与 Bot 的权限模型，以及各阶段实现与验收。M0–M4 落地 `/bot/v1` 线协议、`ledger.sqlite`、只读隔离浏览器、Gateway 双轨控制面及零正文推送，并在 Android 提供双形态首页和免 Tailnet 的 Bot 会话。M4.5 增加个人 Bot 自建，账号级治理随后在 Gateway v16 引入。当前 Gateway schema 为 17。Phase 2 在 Phase 1 基线 `200f7ab` 上接入应用连接器和无人值守只读能力，真实环境验收见[功能现状](../shared/feature-matrix.md#phase-2-验收状态)。[系统架构](../shared/architecture.md) · [公网平台协议](../shared/platform.md) · [安全与权限](../shared/security.md)
 
 - **日期**：2026-12-01
 - **适用范围**：新增独立模块 `packages/bot-runtime`（规划为独立第四产品 `bot/vX.Y.Z`），以及 `packages/mobile-protocol`、`packages/gateway`、`apps/mobile`（含 Android 原生公网 WSS 通道增量）的对接；`packages/dsh-mobile-bridge` 保持零改动。
@@ -575,7 +575,7 @@ M4 全部 6 项核心交付（Android 原生 `PublicWssTransport` 与 `bpe_`/`bp
 
 ### 11.1 节点侧 CLI 连接器（GitHub / 飞书 / 企业微信）
 
-所有应用连接器均运行并保存在 Bot 节点本地，与 Gateway 完全解耦（Gateway 仅维护账号级 `accountPolicy.permissions.connectors` 总开关）。
+应用连接器的凭据和执行均留在 Bot 节点。Gateway 下发账号级 `accountPolicy.permissions.connectors` 总开关和可选企业、内网权限，并展示节点上报的能力。以下四节覆盖现有 CLI、Google、远程 MCP 和 QQ 邮箱，GitLab、CTeam、Obsidian 与定时任务见 [Phase 2](#13-phase-2-应用连接器与无人值守任务)。
 
 ```text
 Cetus App ── /bot/v1 (bot/cli/connection) ──→ Bot Runtime CLI 连接服务 ──→ gh / lark-cli / wecom-cli
@@ -650,13 +650,39 @@ App 与节点协商 `bot/v1/mail-connection` 与握手上下文中的 `mailConne
 - [prompt-builder.ts](../../packages/bot-runtime/src/engine/prompt-builder.ts) 按固定 7 层优先级装配 System Prompt：① 节点安全底线与防提示词注入护栏（最高优先级，不可覆盖）；② 人格预设（`default | companion | assistant | expert | concise | custom`）与自然表达规范 + 当前时间上下文；③ 用户自定义 `instructions`（协商 `bot/v1/agent-profile` 后上限放宽至 `8,000` 字符，旧端保留 `4,000`）；④ 实时连接器状态摘要（[connector-status.ts](../../packages/bot-runtime/src/connector-status.ts)，按实际账号连接状态列出已连接启用与已获权未连接项，`permissions.connectors === false` 时绝不泄露）；⑤ 分层记忆快照（L1/L2 常驻+召回 + L3 阶段摘要）；⑥ 轻量只读 Skill 目录索引（仅 `slug / name / description`，不含正文）；⑦ 场景护栏（Web / Attachment / Computer / Schedule Unattended）。
 - 普通交互回合 `defaultMaxSteps` 默认由 `10` 提升至 **`30`**（节点可配，硬上限 **`50`**），继续由 `prepareStep` 实时账号日 Token 预算兜底。
 
-### 12.5 轻量只读 Skill 系统与 Phase 2 预留契约
+### 12.5 轻量只读 Skill 系统
 
 - [skills.ts](../../packages/bot-runtime/src/skills.ts) 与 [skill-store.ts](../../packages/bot-runtime/src/skill-store.ts) 实现纯声明式 Markdown Skill（受控 YAML frontmatter 白名单：`slug / name / description / tags / requiredConnectors / version`；单篇 ≤ 16 KiB；严禁脚本、shebang 或可执行标签；保持 `assertNoForbiddenTools` 与 `*/ee` 守卫）。
 - 两层来源：节点只读目录 `skills.publicDir`（按权限过滤可见性并防软链逃逸）与账号私有表 `account_skills`（按 `account_id` 隔离，默认上限 `64` 条，同名 `slug` 私有优先覆盖公共；单 Bot 可在 `disabledSkillIds` 停用）。对话工具 `bot_skill_read({ slug })` 按需读取正文，并将 `{{VAULT_ROOT}}` 等占位符安全替换为相对逻辑路径提示，绝不暴露宿主机绝对路径。
-- **Phase 2 预留扩展点**：`account_skills.source` 预留 `'manual' | 'obsidian'` 及 `BotSkillStore.syncObsidianSkills` 批量同步口；`BotConnectorStatusRegistry.registerProvider` 支持接入新连接器状态提供者；`BotSkillPermissionContext.isConnectorAuthorized` 与 `BotSkillPlaceholderResolver` 支持按新连接器动态过滤 Skill 可见性与逻辑路径提示。
+- `account_skills.source` 区分 `manual` 与 `obsidian`。Obsidian 同步复用 `BotSkillStore.syncObsidianSkills` 写入派生 Skill，通过实时连接状态和单 Bot 权限控制可见性。同步规则见 [Phase 2](#132-obsidian-vault-与-skills)。
 
 ### 12.6 Android App 端接入
 
 - [bot-connection.ts](../../apps/mobile/src/transport/bot-connection.ts) 在 `BOT_CLIENT_CAPS` 声明 4 项 Phase 1 能力；[BotCache](../../apps/mobile/src/store/bot-cache.ts) 保持 96 KiB Keystore 加密总预算与 11 元组退权边界，新增有界话题元数据缓存并在预算裁剪时优先淘汰话题元数据、保留主会话历史与目录摘要。
 - [BotStore](../../apps/mobile/src/store/bot-store.ts) 落地多话题状态隔离、14 项新 RPC、12 个中文错误提示及 `memoryEvents` 投影与一键撤销（`undoMemoryEvent`）；[BotChatScreen](../../apps/mobile/src/screens/BotChatScreen.tsx) 新增话题切换/新建/清空条（[BotThreadsSheet](../../apps/mobile/src/ui/codex/BotThreadsSheet.tsx)）与回复下轻提示胶囊（[BotMemoryCapsule](../../apps/mobile/src/ui/codex/BotMemoryCapsule.tsx)）；[PersonalBotSettings](../../apps/mobile/src/screens/PersonalBotSettings.tsx) 集成人格预设、8,000 字说明、自动记忆/L1 继承开关，并打通独立的「我的记忆（L1）/ 本 Bot 记忆（L2）」管理页（[BotMemoryScreen](../../apps/mobile/src/screens/BotMemoryScreen.tsx)）与「我的 Skills」管理页（[BotSkillsScreen](../../apps/mobile/src/screens/BotSkillsScreen.tsx)）。
+
+## 13. Phase 2 应用连接器与无人值守任务
+
+Phase 2 基于 Phase 1 提交 `200f7ab` 演进，Gateway SQLite schema 为 17，账号级治理始于 v16。真实服务、真机和推送验收进度见[功能现状](../shared/feature-matrix.md#phase-2-验收状态)。
+
+### 13.1 节点侧应用连接
+
+GitLab、CTeam 和 Obsidian 按账号保存连接，连接成功后默认对该账号在本节点的 Bot 开启，可通过单 Bot 开关收窄。节点以 AES-256-GCM 将连接配置和令牌保存至 `ledger.sqlite`，关联平台、节点、账号、连接器类型及修订。Bot 工具挂载要求连接有效、该 Bot 已启用且当前策略允许。节点在操作前后重查权限与连接修订。管理请求经已认证 `/bot/v1` 发送，响应只返回连接视图。权限和上报见[平台协议](../shared/platform.md#应用连接器与节点边界)，握手字段与 RPC 见[业务协议](../shared/protocol.md#bot-应用连接器协议)。
+
+| 应用 | 交互回合 |
+| --- | --- |
+| GitLab | 账号可连接多个实例（默认 4 个，节点最多可配 16 个）。`bot_gitlab_read` 查询实例、项目、仓库树与文件、分支、提交、议题、合并请求、流水线和作业。`bot_gitlab_write` 仅允许创建、评论或更新议题和合并请求的标签/状态，每次绑定确认卡片与连接修订。 |
+| CTeam | 节点固定 `baseUrl` 和显式 `cteam.openApi` 读操作映射，账号额外需要 `enterpriseConnectors`。用户提供 `userId` 与访问令牌，`bot_cteam_read` 只开放搜索工作项、按编号查找及按 32 位十六进制 UUID 读详情。仅开启 `cteam.enabled` 时能力缺席。 |
+| Obsidian | 每账号一份 HTTPS Git 仓库与分支。`bot_obsidian_read` 浏览目录、查最近更新、搜索和读取 Markdown。`bot_obsidian_write` 仅创建、追加或更新允许目录的笔记，执行策略为默认逐次确认 `always_ask` 或自动写笔记 `auto_notes`。 |
+
+[运行时连接服务](../../packages/bot-runtime/src/app-connections.ts) · [模型工具](../../packages/bot-runtime/src/capabilities/app-connections.ts) · [节点配置](../../deploy/bot-runtime/README.md#gitlab-cteam-与-obsidian)
+
+### 13.2 Obsidian Vault 与 Skills
+
+Vault 副本按账号隔离。节点在连接、按需读取或手动同步时验证目标，固定 DNS 地址并保留 HTTPS 证书和主机名校验。Git 子命令经独立编译 worker 直接调用 `execFile`，参数固定并设 `shell: false`。节点只同步指定分支，更新仅允许快进，推送不强制覆盖，分叉或本地未结算变更按冲突处理。运行时对 Git 子进程、同步和文件体积均设限。路径使用相对 Vault 根的 Markdown 逻辑路径，Skill 的 `{{VAULT_ROOT}}` 展开为 `vault:/`。运行时拒绝宿主机绝对路径、路径穿越、符号链接和受保护目录中的笔记写入，包括配置的 Skills 目录与根目录下的 `skills`。
+
+配置 `skillsSubdir` 后，节点将该目录中符合声明式 Markdown 约定的文件差量同步为 `source='obsidian'` 的私有 Skills。同名手工 Skill 优先。导入项由仓库维护，在 App 中只读，且仅对当前可用的 Obsidian 连接及相应授权 Bot 可见。连接断开或相关权限撤销后清理节点副本与派生 Skills。待清理记录随策略或断开操作持久化，进程重启后会继续处理。默认 Vault 上限为 100 MiB（含 Git 元数据），每个仓库文件上限为 2 MiB，按需同步间隔为 60 秒。远端冲突时，本地未推送提交和可读取的相对路径冲突副本保留在节点。[Vault](../../packages/bot-runtime/src/obsidian-vault.ts) · [Git 调用](../../packages/bot-runtime/src/obsidian-git.ts) · [Skills](../../packages/bot-runtime/src/skills.ts)
+
+### 13.3 无人值守定时任务
+
+任务唤醒前复核账号、节点和 Bot 授权、话题归属与日配额，从账号白名单选用当前模型。模型仅装配当前任务获准的基础只读工具和显式允许的连接器读工具。原有公开搜索、网页读取与受控只读浏览器按各自权限保留。对已授权、已连接且为当前 Bot 开启的应用，只开放 Google Workspace 搜索/读取、QQ 邮箱文件夹和邮件列表/搜索/读取、GitLab、CTeam 与 Obsidian 的只读工具。Obsidian 读取可拉取快进更新到节点副本。任务零挂载第三方 CLI、平台预配或用户自定义 MCP、Mac 电脑控制、连接器写操作与审批型下载等工具。交互与定时任务共用账号 UTC 日配额，推送继续只发送脱敏的零正文投递信息。[任务运行与工具装配](../../packages/bot-runtime/src/engine/mastra-engine.ts) · [安全边界](../shared/security.md#phase-2-连接器出站与无人值守边界)

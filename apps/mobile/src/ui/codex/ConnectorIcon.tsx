@@ -1,7 +1,10 @@
 import { Image, View, type ImageSourcePropType } from "react-native";
+import { ChatBubbleIcon, FileIcon, ForkIcon } from "./icons.tsx";
 import { useCodexColors } from "./tokens.ts";
 
-export type ConnectorIconKind =
+import type { BotAppConnector } from "../../store/bot-store.ts";
+
+export type ConnectorIconKind = BotAppConnector
   | "github"
   | "gmail"
   | "google-calendar"
@@ -21,7 +24,7 @@ export type ConnectorIconKind =
   | "deepwiki"
   | "mcp";
 
-const CONNECTOR_IMAGES: Readonly<Record<ConnectorIconKind, ImageSourcePropType>> = {
+const CONNECTOR_IMAGES: Readonly<Record<Exclude<ConnectorIconKind, BotAppConnector>, ImageSourcePropType>> = {
   github: require("../../../assets/connectors/github.png"),
   gmail: require("../../../assets/connectors/gmail.png"),
   "google-calendar": require("../../../assets/connectors/google-calendar.png"),
@@ -67,6 +70,16 @@ export function ConnectorIcon({ kind, size = 44, muted = false }: {
 }) {
   const colors = useCodexColors();
   const radius = Math.round(size * 0.27);
+  if (kind === "gitlab" || kind === "cteam" || kind === "obsidian") {
+    const Icon = kind === "gitlab" ? ForkIcon : kind === "cteam" ? ChatBubbleIcon : FileIcon;
+    const tile = kind === "gitlab" ? "#A53D17" : kind === "cteam" ? "#17645E" : "#6545B3";
+    return (
+      <View style={{ width: size, height: size, borderRadius: radius, alignItems: "center", justifyContent: "center",
+        backgroundColor: tile, opacity: muted ? 0.48 : 1 }}>
+        <Icon color="#FFFFFF" size={size * 0.54} />
+      </View>
+    );
+  }
   const fullBleed = FULL_BLEED.has(kind);
   const dark = colors.bg === "#000000";
 

@@ -39,6 +39,7 @@ import { BotGoogleStore } from "./google-store.ts";
 import { BotCliStore } from "./cli-store.ts";
 import { BotMcpStore } from "./mcp-store.ts";
 import { BotMailStore } from "./mail-store.ts";
+import { BotAppConnectionStore } from "./app-connection-store.ts";
 import { BotMemoryStore } from "./memory-store.ts";
 import { BotSkillStore } from "./skill-store.ts";
 import { BotThreadStore } from "./thread-store.ts";
@@ -383,6 +384,7 @@ export class BotLedger {
   readonly cli: BotCliStore;
   readonly mcp: BotMcpStore;
   readonly mail: BotMailStore;
+  readonly appConnections: BotAppConnectionStore;
   readonly memories: BotMemoryStore;
   readonly threads: BotThreadStore;
   readonly skills: BotSkillStore;
@@ -406,6 +408,7 @@ export class BotLedger {
     this.cli = new BotCliStore(this.#db);
     this.mcp = new BotMcpStore(this.#db);
     this.mail = new BotMailStore(this.#db);
+    this.appConnections = new BotAppConnectionStore(this.#db);
     this.memories = new BotMemoryStore(this.#db);
     this.threads = new BotThreadStore(this.#db);
     this.skills = new BotSkillStore(this.#db);
@@ -1022,7 +1025,7 @@ export class BotLedger {
   saveSignedPolicy(
     signedPolicy: BotSigned<"bot-policy">,
     now = Date.now(),
-    options: { allowRevisionReset?: boolean; controlCursor?: number } = {},
+    options: { allowRevisionReset?: boolean; controlCursor?: number; onSaved?: () => void } = {},
   ): void {
     const parsed = parseBotSigned(signedPolicy);
     if (!parsed || parsed.purpose !== "bot-policy") {
@@ -1097,6 +1100,7 @@ export class BotLedger {
         upsertRev.run(rev.loginSessionId, rev.nodeId, rev.accountId, rev.operationId, rev.revokedAt, rev.retainUntil);
       }
       this.#db.prepare("DELETE FROM revoked_login_sessions WHERE retain_until <= ?").run(now);
+      options.onSaved?.();
     });
   }
 

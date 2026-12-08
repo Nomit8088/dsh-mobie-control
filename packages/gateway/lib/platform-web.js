@@ -482,6 +482,8 @@ export class PlatformWeb {
             permSchedules: literal('yes'),
             permConnectors: literal('yes'),
             permComputer: literal('yes'),
+            permEnterpriseConnectors: literal('yes'),
+            permIntranetConnectors: literal('yes'),
             returnTo: textCheck,
         });
         const returnTo = fields.returnTo !== undefined ? parseConsoleReturnTo(fields.returnTo) : null;
@@ -502,6 +504,8 @@ export class PlatformWeb {
                     schedules: fields.permSchedules === 'yes',
                     connectors: fields.permConnectors === 'yes',
                     ...(fields.permComputer === 'yes' ? { computer: true } : {}),
+                    ...(fields.permEnterpriseConnectors === 'yes' ? { enterpriseConnectors: true } : {}),
+                    ...(fields.permIntranetConnectors === 'yes' ? { intranetConnectors: true } : {}),
                 },
                 allowedModels,
                 defaultModel,

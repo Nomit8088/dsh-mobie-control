@@ -88,6 +88,7 @@ export declare class BotSkillManager {
     get maxPrivatePerAccount(): number;
     private loadPublicSkills;
     private toSummary;
+    private privateVisible;
     getContextCounts(ctx: BotSkillPermissionContext): {
         readonly publicCount: number;
         readonly privateCount: number;

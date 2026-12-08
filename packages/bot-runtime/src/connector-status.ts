@@ -80,6 +80,8 @@ export class BotConnectorStatusRegistry {
       const batch = await Promise.resolve(provider(ctx)).catch(() => []);
       for (const item of batch) {
         if (!item.id || seenIds.has(item.id)) continue;
+        if ((item.id === "cteam" || item.id.startsWith("cteam:")) &&
+            (ctx.session.scope.permissions.enterpriseConnectors !== true || ctx.livePermissions.enterpriseConnectors !== true)) continue;
         seenIds.add(item.id);
         items.push(item);
       }

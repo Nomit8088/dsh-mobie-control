@@ -148,6 +148,16 @@ App 与 Bridge 从同一 HTTPS origin 的 `GET /api/v1/trust/push` 协商 `push/
 
 ## 应用连接器与节点边界
 
-Gateway schema 17 已移除原有的平台侧 GitHub App 连接接口（`/api/v1/app/connections`、`/api/v1/connectors/github/callback` 与 `/api/v1/bot-nodes/connections/search`），不再经由 Gateway 中转外部应用令牌或查询。Gateway 仅通过账号策略中的 `accountPolicy.permissions.connectors` 布尔权限控制该账号是否允许在 Bot 节点上使用外部连接器与自定义远程 MCP。
+当前 Gateway SQLite schema 为 17，账号级治理从 v16 引入。v17 移除了平台侧 GitHub App 连接接口（`/api/v1/app/connections`、`/api/v1/connectors/github/callback` 与 `/api/v1/bot-nodes/connections/search`）。连接器凭据、查询和执行由 Bot 节点负责。
 
-所有应用连接器（QQ 邮箱 IMAP/SMTP、GitHub `gh` CLI、Google Workspace、飞书 `lark-cli`、企业微信 `wecom-cli`）与官方/自定义远程 MCP（OAuth 2.1 / Bearer / Headers / 免鉴权）均由 App 经已认证的 `/bot/v1` 通道（`bot/mail/connection`、`bot/cli/connection`、`bot/google/connection`、`bot/mcp/connection`）直接与 Bot 节点交互；OAuth 回调（`/oauth/google/callback`、`/oauth/mcp/callback`）与 SEP-991 元数据文档（`/oauth/mcp/client-metadata.json`）均部署在 Bot 节点域名上。详见 [Bot 连接器架构](../bot/architecture.md#11-连接应用) 与 [邮箱契约](../../packages/mobile-protocol/src/bot-mail.ts) · [CLI 契约](../../packages/mobile-protocol/src/bot-cli-connectors.ts) · [MCP 契约](../../packages/mobile-protocol/src/bot-mcp.ts)。
+Phase 2 扩展现有控制接口与签名策略。`GET/POST /api/v1/admin/bot-accounts/<accountId>` 和账号详情「Bot 权限」表单可设置两个可选布尔权限，经 `BotNodePolicySnapshot.accountPolicies[].permissions` 下发。缺失按关闭处理，Gateway 序列化时省略未开启项。节点上报至少一个 Phase 2 能力布尔字段后，Gateway 才向该节点签发已开启的新权限位，使旧节点继续收到可精确解析的签名策略。
+
+| 权限 | 生效条件 |
+| --- | --- |
+| `connectors` | 应用连接器与自定义远程 MCP 的总开关。 |
+| `enterpriseConnectors` | 与 `connectors` 同时开启，允许账号使用节点已配置的 CTeam。 |
+| `intranetConnectors` | 与 `connectors` 同时开启，允许对应连接器使用节点精确放行的白名单路由。CTeam 仍需企业连接器权限。 |
+
+节点通过 `POST /api/v1/bot-nodes/report` 在 `capabilities` 中上报可选布尔值 `gitlabConnector`、`cteamConnector` 和 `obsidianConnector`。管理台「Bot 与节点」显示上报能力。节点须启用对应连接器，CTeam 还须配置有效的 `cteam.openApi` 映射。报告只描述物理能力，执行仍按当前策略、账号连接状态和单 Bot 开关复核。[账号策略与节点上报契约](../../packages/mobile-protocol/src/bot-contracts.ts) · [节点配置](../../deploy/bot-runtime/README.md#gitlab-cteam-与-obsidian)
+
+App 经已认证的 `/bot/v1` 直接与节点交互。QQ 邮箱、GitHub / 飞书 / 企业微信 CLI、Google Workspace 和远程 MCP 分别使用 `bot/mail/connection`、`bot/cli/connection`、`bot/google/connection` 和 `bot/mcp/connection`。Google、MCP 的 OAuth 回调及 MCP SEP-991 元数据部署在 Bot 域名。GitLab、CTeam、Obsidian 的可选能力与 RPC 见[应用连接器协议](protocol.md#bot-应用连接器协议)。

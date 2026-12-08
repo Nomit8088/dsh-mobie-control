@@ -1,4 +1,5 @@
 import type { BotAttachmentRef, BotCliConnector, BotConnectorHint, BotConfirmClosedReason, BotConfirmDecision, BotDeliverableSummary, BotGoogleService, BotMailProvider, BotMemoryChangeEvent, BotHistoryArgs, BotHistoryPage, BotPendingConfirmation, BotSchedule, BotScheduleCreateArgs, BotScheduleUpdateArgs, BotThreadSummary, BotTurnSource, BotTurnTerminalStatus, BotTurnUsage, BotWireError } from "@dsh-mobile/protocol";
+import type { AppConnectorAccess } from "../app-connector-access.ts";
 import type { CliExecResult } from "../cli-connections.ts";
 import type { BotConnectorStatusItem } from "../connector-status.ts";
 import type { BotGoogleToolRequest } from "../google-connections.ts";
@@ -78,6 +79,7 @@ export interface BotSendTurnInput {
     readonly skillPermissionContext?: BotSkillPermissionContext;
     /** Optional synchronous runtime fence. Tools may require a specific account permission. */
     readonly assertAccess?: (require?: BotAccessRequirement) => void;
+    readonly appConnectorActor?: AppConnectorAccess;
     /** Google Workspace access bound to the originating account's authenticated Bot session. */
     readonly google?: {
         readonly services: readonly BotGoogleService[];

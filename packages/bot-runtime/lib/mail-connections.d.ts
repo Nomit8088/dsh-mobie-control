@@ -1,5 +1,6 @@
 import { type BotMailConnectionContext, type BotMailConnectionRequest, type BotMailConnectionResponse, type BotMailProvider } from "@dsh-mobile/protocol";
 import type { BotAuthenticatedSession } from "./admission.ts";
+import type { BotConnectorActor, BotConnectorExecutionOptions } from "./google-connections.ts";
 import { type MailFolderInfo, type MailMessageDetail, type MailMessageSummary, type MailSendInput, type MailTlsConnector } from "./mail-client.ts";
 import type { BotMailStore } from "./mail-store.ts";
 export interface BotMailOptions {
@@ -45,6 +46,8 @@ export type BotMailToolRequest = {
     readonly uid: number;
     readonly folder?: string;
 };
+export declare const BOT_MAIL_READ_ONLY_ACTIONS: readonly ["list_folders", "list", "search", "read"];
+export declare function isBotMailReadOnlyAction(action: BotMailToolRequest["action"]): boolean;
 export type BotMailToolResult = {
     readonly action: "list_folders";
     readonly folders: readonly MailFolderInfo[];
@@ -79,8 +82,11 @@ export declare class BotMailConnections {
     advertised(): BotMailConnectionContext | undefined;
     isConfigured(provider: BotMailProvider): boolean;
     isAvailable(session: BotAuthenticatedSession, provider: BotMailProvider): boolean;
+    isAvailableForActor(actor: BotConnectorActor, provider: BotMailProvider, assertAccess: () => void): boolean;
+    private isConnected;
     request(session: BotAuthenticatedSession, request: BotMailConnectionRequest): Promise<BotMailConnectionResponse>;
     execute(session: BotAuthenticatedSession, request: BotMailToolRequest, signal?: AbortSignal): Promise<BotMailToolResult>;
+    executeForActor(actor: BotConnectorActor, input: BotMailToolRequest, assertAccess: () => void, options?: BotConnectorExecutionOptions): Promise<BotMailToolResult>;
     private connect;
     private test;
     private disconnect;

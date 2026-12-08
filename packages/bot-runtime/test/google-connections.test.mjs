@@ -20,6 +20,7 @@ function fixture(t) {
   let revoked = false;
   let checkIdentity = () => {};
   let onRefresh = () => Response.json({ access_token: "fresh-access", expires_in: 3600 });
+  let onQuery = () => Response.json({ files: [{ id: "resource", name: "Private document" }] });
   const requests = [];
   const service = new BotGoogleConnections({ clientId: "fixture-client", clientSecret: "fixture-secret",
     publicOrigin: "https://bot.cetus.example", encryptionKey: Buffer.alloc(32, 1),
@@ -35,7 +36,7 @@ function fixture(t) {
         return Response.json({ access_token: "initial-access", refresh_token: "refresh-secret", expires_in: 120,
           scope: "openid email https://www.googleapis.com/auth/drive.readonly" });
       }
-      return Response.json({ files: [{ id: "resource", name: "Private document" }] });
+      return onQuery();
     },
   }, ledger.google, "platform", "https://cetus.example", () => {
     if (revoked) throw new BotError("permission/denied");
@@ -49,6 +50,7 @@ function fixture(t) {
     afterIdentity: handler => { checkIdentity = handler; },
     revoke: () => { revoked = true; },
     onRefresh: handler => { onRefresh = handler; },
+    onQuery: handler => { onQuery = handler; },
   };
 }
 
@@ -145,4 +147,40 @@ test("parallel searches share one refresh and a refused refresh preserves revoca
   assert.equal(view(fx).state, "reauthorize");
   assert.deepEqual(grant(fx, account, []).grantedServices, []);
   assert.equal(refreshes().length, 2);
+});
+
+test("Google account actors read with live policy and current connector grants, while scheduled writes never dispatch", async t => {
+  const fx = fixture(t);
+  const { service } = fx;
+  assert.equal(await service.callback(fx.callback(fx.start())), true);
+  const actor = { nodeId: "node", botId: "first", accountId: "alice", authEpoch: { account: 1, node: 1, botGrant: 1 } };
+  let allowed = true;
+  const assertAccess = () => {
+    if (!allowed) throw new BotError("permission/denied");
+  };
+  const options = { readOnlyOnly: true };
+  assert.deepEqual(service.availableServicesForActor(actor, assertAccess), ["drive"]);
+  assert.deepEqual(service.availableServicesForActor({ ...actor, accountId: "bob" }, assertAccess), []);
+  assert.deepEqual(service.availableServicesForActor({ ...actor, authEpoch: { ...actor.authEpoch, node: 2 } }, assertAccess), []);
+  for (const action of ["send", "create_draft", "create_event", "update_event", "delete_event", "create_file", "update_file"]) {
+    await assert.rejects(service.executeForActor(actor, { action, service: "drive" }, assertAccess, options), { code: "permission/denied" });
+  }
+  assert.equal(fx.requests.length, 2);
+  assert.equal((await service.executeForActor(actor, search, assertAccess, options))[0].title, "Private document");
+
+  fx.onQuery(() => {
+    allowed = false;
+    return Response.json({ files: [{ id: "resource", name: "Revoked document" }] });
+  });
+  await assert.rejects(service.executeForActor(actor, search, assertAccess, options), { code: "permission/denied" });
+  assert.throws(() => service.availableServicesForActor(actor, assertAccess), { code: "permission/denied" });
+
+  allowed = true;
+  fx.onQuery(() => {
+    grant(fx, account, []);
+    return Response.json({ files: [{ id: "resource", name: "Disallowed document" }] });
+  });
+  await assert.rejects(service.executeForActor(actor, search, assertAccess, options), { code: "capability/unavailable" });
+  assert.deepEqual(service.availableServicesForActor(actor, assertAccess), []);
+  assert.deepEqual(service.availableServicesForActor({ ...actor, botId: "second" }, assertAccess), ["drive"]);
 });

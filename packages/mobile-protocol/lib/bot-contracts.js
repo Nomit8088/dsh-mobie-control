@@ -227,6 +227,15 @@ export const BOT_ERROR_DEFINITIONS = {
     "skill/not-found": { retryable: false, message: "skill not found" },
     "skill/limit-exceeded": { retryable: false, message: "maximum private skills reached for this account" },
     "skill/invalid": { retryable: false, message: "skill definition is invalid or contains disallowed content" },
+    "connector/target-blocked": { retryable: false, message: "destination is blocked by connector network policy" },
+    "connector/auth-failed": { retryable: false, message: "connector credentials were rejected" },
+    "connector/connect-failed": { retryable: true, message: "connector request could not be completed" },
+    "connector/not-connected": { retryable: false, message: "connector is disconnected or needs authorization" },
+    "connector/conflict": { retryable: false, message: "connector settings changed; reload and try again" },
+    "connector/limit-exceeded": { retryable: false, message: "maximum connector instances reached" },
+    "obsidian/unsafe-path": { retryable: false, message: "path is outside the allowed vault directory or is unsafe" },
+    "obsidian/quota-exceeded": { retryable: false, message: "vault or note exceeds the configured size limit" },
+    "obsidian/sync-failed": { retryable: true, message: "vault synchronization could not be completed" },
     "internal/error": { retryable: false, message: "bot runtime internal error" },
 };
 export const BOT_ERROR_CODES = Object.keys(BOT_ERROR_DEFINITIONS);
@@ -649,20 +658,25 @@ export const checkBotModelMetadata = v => {
     };
     return platformExact(v, fields);
 };
-export const checkBotNodeCapabilitiesReport = v => platformExact(v, {
+export const checkBotNodeCapabilitiesReport = v => isPlainRecord(v) && platformExact(v, {
     webSearch: isBool,
     webRead: isBool,
     browser: isBool,
     schedules: isBool,
     googleConnector: isBool,
-    ...(isPlainRecord(v) && Object.hasOwn(v, "computer") ? { computer: isBool } : {}),
+    ...(Object.hasOwn(v, "computer") ? { computer: isBool } : {}),
+    ...(Object.hasOwn(v, "gitlabConnector") ? { gitlabConnector: isBool } : {}),
+    ...(Object.hasOwn(v, "cteamConnector") ? { cteamConnector: isBool } : {}),
+    ...(Object.hasOwn(v, "obsidianConnector") ? { obsidianConnector: isBool } : {}),
 });
-export const checkBotAccountPermissions = v => platformExact(v, {
+export const checkBotAccountPermissions = v => isPlainRecord(v) && platformExact(v, {
     search: isBool,
     browser: isBool,
     schedules: isBool,
     connectors: isBool,
-    ...(isPlainRecord(v) && Object.hasOwn(v, "computer") ? { computer: isBool } : {}),
+    ...(Object.hasOwn(v, "computer") ? { computer: isBool } : {}),
+    ...(Object.hasOwn(v, "enterpriseConnectors") ? { enterpriseConnectors: isBool } : {}),
+    ...(Object.hasOwn(v, "intranetConnectors") ? { intranetConnectors: isBool } : {}),
 });
 export const checkBotAccountQuotas = v => platformExact(v, {
     maxDailyTokens: boundedInt(BOT_QUOTA_BOUNDS.maxDailyTokens.min, BOT_QUOTA_BOUNDS.maxDailyTokens.max),

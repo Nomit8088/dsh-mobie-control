@@ -19,6 +19,9 @@ import {
   BOT_CAP_CLI_CONNECTORS,
   BOT_CAP_MCP_CONNECTIONS,
   BOT_CAP_MAIL_CONNECTION,
+  BOT_CAP_GITLAB_CONNECTION,
+  BOT_CAP_CTEAM_CONNECTION,
+  BOT_CAP_OBSIDIAN_CONNECTION,
   BOT_CAP_REASONING,
   BOT_CAP_RECENT_HISTORY,
   BOT_CAP_SCHEDULES,
@@ -189,6 +192,9 @@ export interface PolicyApplyDiff {
   readonly revokedAccounts: readonly string[];
   readonly schedulesDisabledAccounts: readonly string[];
   readonly computerDisabledAccounts: readonly string[];
+  readonly connectorsDisabledAccounts: readonly string[];
+  readonly enterpriseConnectorsDisabledAccounts: readonly string[];
+  readonly intranetConnectorsDisabledAccounts: readonly string[];
   readonly revokedRegistrations: ReadonlyArray<{
     readonly accountId: string;
     readonly registrationId: string;
@@ -208,7 +214,7 @@ export interface BotAdmissionControllerOptions {
   readonly getSignedPolicy?: () => BotSigned<"bot-policy"> | null;
   readonly getActiveTurnSnapshot?: (botId: string, accountId: string) => BotActiveTurnSnapshot | null;
   readonly getPublicWebReadiness?: (bot: EffectiveBotDefinition) => { search: boolean; read: boolean };
-  readonly getSkillContext?: (scope: BotActorScope) => {
+  readonly getSkillContext?: (scope: BotActorScope, authEpoch: BotAuthEpoch, caps: readonly string[]) => {
     readonly maxPrivateSkills: number;
     readonly publicCount: number;
     readonly privateCount: number;
@@ -394,13 +400,6 @@ export class BotAdmissionController {
       throw new BotError("auth/invalid", "policy snapshot nodeId mismatch");
     }
 
-    this.#ledger.saveSignedPolicy(verified.value, time.now, options);
-    this.#verifiedPolicyCache = {
-      rawSig: verified.value.signature,
-      keysetVersion: keyset.version,
-      kid: verified.value.kid,
-      envelope: verified.value,
-    };
 
     const revokedUserBots: Array<{ botId: string; accountId: string }> = [];
     const seen = new Set<string>();
@@ -434,6 +433,11 @@ export class BotAdmissionController {
     const revokedAccounts = new Set<string>();
     const schedulesDisabledAccounts = new Set<string>();
     const computerDisabledAccounts = new Set<string>();
+    const connectorsDisabledAccounts = new Set<string>();
+    const enterpriseConnectorsDisabledAccounts = new Set<string>();
+    const intranetConnectorsDisabledAccounts = new Set<string>();
+    const connectorNodeRevoked = nextPolicy.nodeStatus !== "enabled" || nextPolicy.nodeApproval !== "approved" ||
+      (prevPolicy !== null && nextPolicy.nodeEpoch !== prevPolicy.nodeEpoch);
     const revokedRegMap = new Map<string, { accountId: string; registrationId: string; authEpoch?: BotAuthEpoch }>();
     const addRevokedReg = (accountId: string, registrationId: string, authEpoch?: BotAuthEpoch) => {
       const k = `${accountId}\0${registrationId}`;
@@ -470,6 +474,7 @@ export class BotAdmissionController {
             s.registrationId === prevSe.registrationId &&
             s.deviceId === prevSe.deviceId,
         );
+        if (nextSe && nextSe.authEpoch.account !== prevSe.authEpoch.account) connectorsDisabledAccounts.add(prevSe.accountId);
         if (
           !nextSe ||
           nextSe.registrationStatus !== "enabled" ||
@@ -481,6 +486,9 @@ export class BotAdmissionController {
       }
     }
     for (const ap of nextPolicy.accountPolicies) {
+      if (connectorNodeRevoked || ap.status !== "enabled" || (!prevPolicy && !ap.permissions.connectors)) {
+        connectorsDisabledAccounts.add(ap.accountId);
+      }
       if (ap.status !== "enabled") {
         revokedAccounts.add(ap.accountId);
         schedulesDisabledAccounts.add(ap.accountId);
@@ -498,15 +506,25 @@ export class BotAdmissionController {
       for (const prevAp of prevPolicy.accountPolicies) {
         const nextAp = nextPolicy.accountPolicies.find(a => a.accountId === prevAp.accountId);
         if (!nextAp || nextAp.status !== "enabled") {
+          connectorsDisabledAccounts.add(prevAp.accountId);
           revokedAccounts.add(prevAp.accountId);
           schedulesDisabledAccounts.add(prevAp.accountId);
           computerDisabledAccounts.add(prevAp.accountId);
         } else {
+          if (prevAp.permissions.connectors && !nextAp.permissions.connectors) {
+            connectorsDisabledAccounts.add(prevAp.accountId);
+          }
           if (prevAp.permissions.schedules && !nextAp.permissions.schedules) {
             schedulesDisabledAccounts.add(prevAp.accountId);
           }
           if (prevAp.permissions.computer === true && nextAp.permissions.computer !== true) {
             computerDisabledAccounts.add(prevAp.accountId);
+          }
+          if (prevAp.permissions.enterpriseConnectors === true && nextAp.permissions.enterpriseConnectors !== true) {
+            enterpriseConnectorsDisabledAccounts.add(prevAp.accountId);
+          }
+          if (prevAp.permissions.intranetConnectors === true && nextAp.permissions.intranetConnectors !== true) {
+            intranetConnectorsDisabledAccounts.add(prevAp.accountId);
           }
         }
       }
@@ -516,6 +534,23 @@ export class BotAdmissionController {
         addRevoked(def.botId, def.ownerAccountId);
       }
     }
+
+    this.#ledger.saveSignedPolicy(verified.value, time.now, {
+      ...options,
+      onSaved: () => {
+        for (const accountId of [...new Set([...connectorsDisabledAccounts, ...revokedAccounts])]) {
+          this.#ledger.appConnections.queueCleanup(accountId, "all");
+        }
+        for (const accountId of enterpriseConnectorsDisabledAccounts) this.#ledger.appConnections.queueCleanup(accountId, "enterprise");
+        for (const accountId of intranetConnectorsDisabledAccounts) this.#ledger.appConnections.queueCleanup(accountId, "intranet");
+      },
+    });
+    this.#verifiedPolicyCache = {
+      rawSig: verified.value.signature,
+      keysetVersion: keyset.version,
+      kid: verified.value.kid,
+      envelope: verified.value,
+    };
 
     this.#ledger.appendAudit({
       at: time.now,
@@ -531,6 +566,9 @@ export class BotAdmissionController {
       revokedAccounts: [...revokedAccounts],
       schedulesDisabledAccounts: [...schedulesDisabledAccounts],
       computerDisabledAccounts: [...computerDisabledAccounts],
+      connectorsDisabledAccounts: [...new Set([...connectorsDisabledAccounts, ...revokedAccounts])],
+      enterpriseConnectorsDisabledAccounts: [...enterpriseConnectorsDisabledAccounts],
+      intranetConnectorsDisabledAccounts: [...intranetConnectorsDisabledAccounts],
       revokedRegistrations: [...revokedRegMap.values()],
       revokedLoginSessions: nextPolicy.revokedLoginSessions.map(r => r.loginSessionId),
     };
@@ -921,6 +959,8 @@ export class BotAdmissionController {
       browser: accountPolicy.permissions.browser && nodeCaps.browser,
       schedules: accountPolicy.permissions.schedules,
       connectors: accountPolicy.permissions.connectors,
+      ...(accountPolicy.permissions.connectors && accountPolicy.permissions.enterpriseConnectors === true ? { enterpriseConnectors: true } : {}),
+      ...(accountPolicy.permissions.connectors && accountPolicy.permissions.intranetConnectors === true ? { intranetConnectors: true } : {}),
       ...(computerAllowed ? { computer: true } : {}),
     };
     const capabilityPacks: BotCapabilityPack[] = ["core"];
@@ -976,12 +1016,16 @@ export class BotAdmissionController {
     return Math.min(cfg.maxAccountMemories, cfg.maxBotMemories);
   }
 
-  getSkillContextCounts(scope: BotActorScope): {
+  supportsSkills(): boolean {
+    return this.#getSkillContext !== undefined;
+  }
+
+  getSkillContextCounts(scope: BotActorScope, authEpoch: BotAuthEpoch, caps: readonly string[]): {
     readonly maxPrivateSkills: number;
     readonly publicCount: number;
     readonly privateCount: number;
   } | null {
-    return this.#getSkillContext ? this.#getSkillContext(scope) : null;
+    return this.#getSkillContext ? this.#getSkillContext(scope, authEpoch, caps) : null;
   }
 
   createHandshakeSession(
@@ -1302,12 +1346,13 @@ export class BotNodeHandshakeSession {
             execPolicy: botComputerSettings.execPolicy,
           }
         : null;
+    const nodeCaps = this.#controller.getNodeCapabilities();
     const negotiatedCaps = this.#offeredCaps.filter(cap => {
       if (cap === BOT_CAP_PERSONAL_SETTINGS) return true;
       if (cap === BOT_CAP_MEMORY) return true;
       if (cap === BOT_CAP_THREADS) return true;
       if (cap === BOT_CAP_AGENT_PROFILE) return true;
-      if (cap === BOT_CAP_SKILLS) return this.#controller.getSkillContextCounts(scope) !== null;
+      if (cap === BOT_CAP_SKILLS) return this.#controller.supportsSkills();
       if (cap === BOT_CAP_SEARCH) return scope.permissions.search;
       if (cap === BOT_CAP_BROWSER) return scope.permissions.browser;
       if (cap === BOT_CAP_SCHEDULES) return scope.permissions.schedules;
@@ -1315,6 +1360,9 @@ export class BotNodeHandshakeSession {
       if (cap === BOT_CAP_CLI_CONNECTORS) return this.cliConnectors !== undefined && scope.permissions.connectors;
       if (cap === BOT_CAP_MCP_CONNECTIONS) return this.mcpConnections !== undefined && scope.permissions.connectors;
       if (cap === BOT_CAP_MAIL_CONNECTION) return this.mailConnection !== undefined && scope.permissions.connectors;
+      if (cap === BOT_CAP_GITLAB_CONNECTION) return nodeCaps.gitlabConnector === true && scope.permissions.connectors;
+      if (cap === BOT_CAP_CTEAM_CONNECTION) return nodeCaps.cteamConnector === true && scope.permissions.connectors && scope.permissions.enterpriseConnectors === true;
+      if (cap === BOT_CAP_OBSIDIAN_CONNECTION) return nodeCaps.obsidianConnector === true && scope.permissions.connectors;
       if (cap === BOT_CAP_COMPUTER) return scope.permissions.computer === true && computerContext !== null;
       return true;
     });
@@ -1326,7 +1374,7 @@ export class BotNodeHandshakeSession {
         })()
       : null;
     const skillCounts = negotiatedCaps.includes(BOT_CAP_SKILLS)
-      ? this.#controller.getSkillContextCounts(scope)
+      ? this.#controller.getSkillContextCounts(scope, lease.authEpoch, negotiatedCaps)
       : null;
 
     const context: BotContextV1 = {
@@ -1345,6 +1393,9 @@ export class BotNodeHandshakeSession {
       ...(negotiatedCaps.includes(BOT_CAP_CLI_CONNECTORS) && this.cliConnectors ? { cliConnectors: this.cliConnectors } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_MCP_CONNECTIONS) && this.mcpConnections ? { mcpConnections: this.mcpConnections } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_MAIL_CONNECTION) && this.mailConnection ? { mailConnection: this.mailConnection } : {}),
+      ...(negotiatedCaps.includes(BOT_CAP_GITLAB_CONNECTION) ? { gitlabConnection: true as const } : {}),
+      ...(negotiatedCaps.includes(BOT_CAP_CTEAM_CONNECTION) ? { cteamConnection: true as const } : {}),
+      ...(negotiatedCaps.includes(BOT_CAP_OBSIDIAN_CONNECTION) ? { obsidianConnection: true as const } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_COMPUTER) && computerContext ? { computer: computerContext } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_TURN_STATUS) ? { turnStatus: true as const } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_RECENT_HISTORY) ? { recentHistory: true as const } : {}),

@@ -1,5 +1,6 @@
 import { type BotActiveTurnSnapshot, type BotTurnTerminalStatus } from "@dsh-mobile/protocol";
 import { type BotAdmissionController, type BotAuthenticatedSession } from "./admission.ts";
+import type { BotAppConnections } from "./app-connections.ts";
 import type { BotSandboxFs } from "./capabilities/sandbox-fs.ts";
 import type { BotCliConnections } from "./cli-connections.ts";
 import type { ComputerBridgeServer } from "./computer-bridge.ts";
@@ -28,6 +29,7 @@ export interface BotWssServerOptions {
     readonly cli?: BotCliConnections;
     readonly mcp?: BotMcpConnections;
     readonly mail?: BotMailConnections;
+    readonly appConnections?: BotAppConnections;
     readonly computer?: ComputerBridgeServer;
     readonly skills?: BotSkillManager;
     readonly connectorStatusRegistry?: BotConnectorStatusRegistry;
@@ -94,6 +96,7 @@ export declare class BotWssServer {
      * aborted, and is closed immediately.
      */
     enforcePolicyNow(): Promise<number>;
+    invalidateConnectorContexts(accountIds: ReadonlySet<string>): void;
     private enforceComputerPolicyNow;
     private broadcastComputerState;
     private assertComputerRpcAccess;

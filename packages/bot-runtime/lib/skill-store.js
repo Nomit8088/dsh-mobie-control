@@ -159,6 +159,10 @@ export class BotSkillStore {
                     continue;
                 }
                 if (prev) {
+                    if (prev.content === item.content && prev.name === item.name && prev.description === item.description &&
+                        prev.version === item.version && JSON.stringify(prev.tags) === JSON.stringify(item.tags) &&
+                        JSON.stringify(prev.requiredConnectors) === JSON.stringify(item.requiredConnectors))
+                        continue;
                     this.#db
                         .prepare(`
               UPDATE account_skills
@@ -171,7 +175,7 @@ export class BotSkillStore {
                 }
                 else {
                     if (currentCount >= maxPerAccount)
-                        break;
+                        continue;
                     const skillId = `skill_${randomBytes(10).toString("base64url")}`;
                     this.#db
                         .prepare(`

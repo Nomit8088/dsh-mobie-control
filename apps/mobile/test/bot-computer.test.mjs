@@ -976,7 +976,7 @@ test("inline 16:10 computer preview card lifecycle: live during/after turn, lock
     finishedAt: 1_735_000_012_000,
     seq: 3,
   });
-  await new Promise(resolve => setTimeout(resolve, 40));
+  await waitFor(() => h.store.getSnapshot().active?.computerTurnRecords?.some(record => record.messageId === "msg_comp_1"));
 
   let records = h.store.getSnapshot().active?.computerTurnRecords ?? [];
   assert.equal(records.length, 1);

@@ -5,6 +5,9 @@ import { type BotAdmissionController } from "../admission.ts";
 import type { BotBrowserManager } from "../capabilities/browser.ts";
 import { type BotBrowserToolsProvider, type BotToolMap } from "../capabilities/registry.ts";
 import type { BotSandboxFs } from "../capabilities/sandbox-fs.ts";
+import type { BotAppConnections } from "../app-connections.ts";
+import type { BotGoogleConnections } from "../google-connections.ts";
+import type { BotMailConnections } from "../mail-connections.ts";
 import { type BotSearchCapabilityOptions } from "../capabilities/search.ts";
 import type { ComputerBridgeServer, ComputerObservePayload } from "../computer-bridge.ts";
 import { type BotRuntimeConfig, type EffectiveBotDefinition } from "../config.ts";
@@ -32,6 +35,10 @@ export interface MastraEngineOptions {
     readonly browserToolsProvider?: BotBrowserToolsProvider;
     readonly computerBridge?: ComputerBridgeServer;
     readonly skillManager?: BotSkillManager;
+    readonly appConnections?: BotAppConnections;
+    readonly scheduledGoogle?: BotGoogleConnections;
+    readonly scheduledMail?: BotMailConnections;
+    readonly configuredSkillConnectors?: ReadonlySet<string>;
     readonly summarizeThreadWithModel?: ThreadCompactorOptions["summarizeWithModel"];
     readonly extraToolsProvider?: (scope: BotActorScope) => BotToolMap;
     readonly schedulerTickIntervalMs?: number;
@@ -111,6 +118,7 @@ export declare class MastraEngine implements BotEngine {
     private bindScheduleRun;
     private scheduleActorScope;
     private releaseScheduleRun;
+    invalidateScheduledConnectorRuns(accountIds: ReadonlySet<string>): void;
     private releaseAllScheduleRuns;
     private pushComputerFrame;
     private waitForComputerTakeoverRelease;

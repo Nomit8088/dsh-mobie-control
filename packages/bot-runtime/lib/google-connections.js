@@ -38,8 +38,8 @@ export class BotGoogleConnections {
             attempt.controller.abort();
         this.#attempts.clear();
     }
-    accountKey(session) {
-        return JSON.stringify([this.platformId, this.platformOrigin, session.nodeId, session.accountId]);
+    accountKey(actor) {
+        return JSON.stringify([this.platformId, this.platformOrigin, actor.nodeId, actor.accountId]);
     }
     owner(session) {
         const { authEpoch } = session;
@@ -72,16 +72,16 @@ export class BotGoogleConnections {
         const encrypted = Buffer.concat([cipher.update(JSON.stringify(record), "utf8"), cipher.final()]);
         this.store.write(key, row, { revision, sealed: Buffer.concat([iv, cipher.getAuthTag(), encrypted]).toString("base64url") });
     }
-    currentEpoch(record, session) {
-        return record.accountEpoch === session.authEpoch.account && record.nodeEpoch === session.authEpoch.node;
+    currentEpoch(record, actor) {
+        return record.accountEpoch === actor.authEpoch.account && record.nodeEpoch === actor.authEpoch.node;
     }
-    usable(record, session) {
-        return this.currentEpoch(record, session) && record.clientId === this.options.clientId && Boolean(record.refreshToken);
+    usable(record, actor) {
+        return this.currentEpoch(record, actor) && record.clientId === this.options.clientId && Boolean(record.refreshToken);
     }
-    grantServices(record, session) {
-        if (!this.currentEpoch(record, session))
+    grantServices(record, actor) {
+        if (!this.currentEpoch(record, actor))
             return [];
-        const override = record.grants.find(item => item.botId === session.botId && item.epoch === session.authEpoch.botGrant);
+        const override = record.grants.find(item => item.botId === actor.botId && item.epoch === actor.authEpoch.botGrant);
         if (!override)
             return record.services;
         return record.services.filter(service => override.services.includes(service));
@@ -238,21 +238,24 @@ export class BotGoogleConnections {
         return { accessToken: tokens.accessToken, refreshToken, accessExpiresAt: this.now() + tokens.expiresIn * 1000 };
     }
     availableServices(session) {
-        const key = this.accountKey(session);
+        return this.availableServicesForActor(session, () => this.assertAccess(session));
+    }
+    availableServicesForActor(actor, assertAccess) {
+        assertAccess();
+        const key = this.accountKey(actor);
         try {
             const record = this.open(key, this.store.get(key));
-            return record && this.usable(record, session) ? this.grantServices(record, session) : [];
+            return record && this.usable(record, actor) ? this.grantServices(record, actor) : [];
         }
         catch {
             // A stranded Google credential must not make ordinary chat unavailable.
             return [];
         }
     }
-    granted(session, key, service, expectedRevision) {
-        this.assertAccess(session);
+    granted(actor, key, service, expectedRevision) {
         const row = this.store.get(key);
         const record = this.open(key, row);
-        if (!record || !this.usable(record, session) || !this.grantServices(record, session).includes(service) ||
+        if (!record || !this.usable(record, actor) || !this.grantServices(record, actor).includes(service) ||
             (expectedRevision !== undefined && row.revision !== expectedRevision)) {
             throw new BotError("capability/unavailable", "Google access is unavailable for this Bot");
         }
@@ -285,17 +288,28 @@ export class BotGoogleConnections {
         this.#refreshes.set(key, refresh);
         return refresh;
     }
-    async execute(session, request, signal) {
-        const key = this.accountKey(session);
-        const { service } = request;
-        const initial = this.granted(session, key, service);
+    execute(session, request, signal) {
+        return this.executeForActor(session, request, () => this.assertAccess(session), { signal });
+    }
+    async executeForActor(actor, input, assertAccess, options = {}) {
+        const request = { ...input };
+        if (options.readOnlyOnly && request.action !== "search" && request.action !== "read") {
+            throw new BotError("permission/denied", "Only Google search and read are available in scheduled turns");
+        }
+        const signal = options.signal ?? this.#shutdown.signal;
+        const key = this.accountKey(actor);
+        const checkGrant = (expectedRevision) => {
+            assertAccess();
+            return this.granted(actor, key, request.service, expectedRevision);
+        };
+        const initial = checkGrant();
         const revision = initial.row.revision;
         let { record } = initial;
         signal.throwIfAborted();
         if (record.accessExpiresAt <= this.now() + REFRESH_MARGIN_MS) {
             await this.getRefresh(key, initial.row, record);
             signal.throwIfAborted();
-            ({ record } = this.granted(session, key, service, revision));
+            ({ record } = checkGrant(revision));
         }
         const invoke = () => {
             switch (request.action) {
@@ -318,15 +332,15 @@ export class BotGoogleConnections {
             if (!(error instanceof GoogleApiError) || error.code !== "unauthorized")
                 throw error;
             signal.throwIfAborted();
-            const current = this.granted(session, key, service, revision);
+            const current = checkGrant(revision);
             if (current.record.accessToken === record.accessToken)
                 await this.getRefresh(key, current.row, current.record);
             signal.throwIfAborted();
-            ({ record } = this.granted(session, key, service, revision));
+            ({ record } = checkGrant(revision));
             result = await invoke();
         }
         signal.throwIfAborted();
-        this.granted(session, key, service, revision);
+        checkGrant(revision);
         return Array.isArray(result) ? result : result ? [result] : [];
     }
 }

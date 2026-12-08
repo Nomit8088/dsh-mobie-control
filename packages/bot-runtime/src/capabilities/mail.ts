@@ -4,7 +4,7 @@ import { z } from "zod";
 import type { BotActorScope } from "../types.ts";
 import type { BotLedger } from "../ledger.ts";
 import type { BotSendTurnInput } from "../engine/types.ts";
-import type { BotMailToolRequest } from "../mail-connections.ts";
+import { BOT_MAIL_READ_ONLY_ACTIONS, isBotMailReadOnlyAction, type BotMailToolRequest } from "../mail-connections.ts";
 import type { BotToolMap } from "./registry.ts";
 
 const MAX_RESULT_BYTES = 32 * 1024;
@@ -86,36 +86,46 @@ export function createMailConnectorTools(params: {
   readonly mail: NonNullable<BotSendTurnInput["mail"]>;
   readonly signal: AbortSignal;
   readonly now: () => number;
+  readonly readOnlyOnly?: boolean;
 }): BotToolMap {
   if (params.mail.providers.length === 0) return {};
   const defaultProvider = params.mail.providers[0]!;
   const id = "bot_mail";
-
-  return {
-    [id]: createTool({
-      id,
-      description: [
-        "Read and write the user's connected QQ Mail (QQ 邮箱) via IMAP/SMTP.",
-        "Actions: list_folders; list (optional folder default INBOX, unreadOnly, limit 1-20); search (query, optional folder, limit);",
-        "read (uid, optional folder); send (to, subject, body, optional cc/bcc/inReplyTo);",
-        "create_draft (to, subject, body, optional cc); mark_read (uid); mark_unread (uid); delete (uid).",
-        "Status unavailable means QQ Mail is not connected yet; ask the user to connect QQ Mail in App Connections.",
-      ].join(" "),
-      inputSchema: z.strictObject({
-        action: z.enum(["list_folders", "list", "search", "read", "send", "create_draft", "mark_read", "mark_unread", "delete"]),
-        provider: z.enum(params.mail.providers as [BotMailProvider, ...BotMailProvider[]]).optional(),
-        folder: z.string().min(1).max(128).optional(),
-        unreadOnly: z.boolean().optional(),
-        limit: z.number().int().min(1).max(20).optional(),
-        query: z.string().min(1).max(200).optional(),
-        uid: z.number().int().positive().optional(),
+  const readOnly = params.readOnlyOnly === true;
+  const readFields = {
+    provider: z.enum(params.mail.providers as [BotMailProvider, ...BotMailProvider[]]).optional(),
+    folder: z.string().min(1).max(128).optional(),
+    unreadOnly: z.boolean().optional(),
+    limit: z.number().int().min(1).max(20).optional(),
+    query: z.string().min(1).max(200).optional(),
+    uid: z.number().int().positive().optional(),
+  };
+  const inputSchema = readOnly
+    ? z.strictObject({ ...readFields, action: z.enum(BOT_MAIL_READ_ONLY_ACTIONS) })
+    : z.strictObject({
+        ...readFields,
+        action: z.enum([...BOT_MAIL_READ_ONLY_ACTIONS, "send", "create_draft", "mark_read", "mark_unread", "delete"]),
         to: z.string().max(500).optional(),
         cc: z.string().max(500).optional(),
         bcc: z.string().max(500).optional(),
         subject: z.string().max(240).optional(),
         body: z.string().max(32_768).optional(),
         inReplyTo: z.string().max(256).optional(),
-      }),
+      });
+
+  return {
+    [id]: createTool({
+      id,
+      description: [
+        readOnly ? "Read the user's connected QQ Mail (QQ 邮箱) via IMAP." : "Read and write the user's connected QQ Mail (QQ 邮箱) via IMAP/SMTP.",
+        "Actions: list_folders; list (optional folder default INBOX, unreadOnly, limit 1-20); search (query, optional folder, limit); read (uid, optional folder).",
+        ...(readOnly ? [] : [
+          "send (to, subject, body, optional cc/bcc/inReplyTo); create_draft (to, subject, body, optional cc);",
+          "mark_read (uid); mark_unread (uid); delete (uid).",
+        ]),
+        "Status unavailable means QQ Mail is not connected yet; ask the user to connect QQ Mail in App Connections.",
+      ].join(" "),
+      inputSchema,
       outputSchema: z.object({
         status: z.enum(["ok", "unavailable", "error"]),
         items: z.array(z.object({
@@ -133,6 +143,9 @@ export function createMailConnectorTools(params: {
       }),
       requireApproval: false,
       execute: async input => {
+        if (readOnly && !isBotMailReadOnlyAction(input.action)) {
+          throw new BotError("permission/denied", "Only QQ Mail list, search and read are available in scheduled turns");
+        }
         const provider = input.provider ?? defaultProvider;
         const request = buildMailRequest(provider, input);
         if (!request) {

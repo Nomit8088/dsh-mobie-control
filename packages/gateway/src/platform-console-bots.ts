@@ -46,6 +46,9 @@ function renderNodeCapabilities(cap: BotNodeCapabilitiesReport | null): string {
   if (cap.schedules) tags.push('定时任务');
   if (cap.googleConnector) tags.push('Google');
   if (cap.computer) tags.push('电脑控制');
+  if (cap.gitlabConnector) tags.push('GitLab');
+  if (cap.cteamConnector) tags.push('CTeam');
+  if (cap.obsidianConnector) tags.push('Obsidian');
   if (!tags.length) return '<span class="muted">仅基础对话</span>';
   return `<div class="model-chips">${tags.map(t => `<span class="pill active">${escape(t)}</span>`).join('')}</div>`;
 }
@@ -166,6 +169,8 @@ export function consoleBots(
       if (policy.permissions.browser) permBadges.push('<span class="pill active">浏览器</span>');
       if (policy.permissions.schedules) permBadges.push('<span class="pill active">定时</span>');
       if (policy.permissions.connectors) permBadges.push('<span class="pill active">连接器</span>');
+      if (policy.permissions.enterpriseConnectors) permBadges.push('<span class="pill active">企业连接器</span>');
+      if (policy.permissions.intranetConnectors) permBadges.push('<span class="pill active">内网连接器</span>');
       if (account.role === 'admin' && policy.permissions.computer) permBadges.push('<span class="pill active">电脑控制</span>');
     }
     const permHtml = policy

@@ -83,30 +83,14 @@ export declare function createGoogleConnectionTool(params: {
     readonly options?: BotSearchCapabilityOptions;
     readonly signal: AbortSignal;
     readonly now: () => number;
+    readonly readOnlyOnly?: boolean;
 }): Tool<{
-    action: "search" | "read" | "send" | "create_draft" | "create_event" | "update_event" | "delete_event" | "create_file" | "update_file";
+    action: "search" | "read";
     service: "gmail" | "calendar" | "drive";
     query?: string | undefined;
     id?: string | undefined;
-    to?: string | undefined;
-    cc?: string | undefined;
-    bcc?: string | undefined;
-    subject?: string | undefined;
-    body?: string | undefined;
-    threadId?: string | undefined;
-    inReplyTo?: string | undefined;
-    summary?: string | undefined;
-    start?: string | undefined;
-    end?: string | undefined;
-    description?: string | undefined;
-    location?: string | undefined;
-    attendees?: string[] | undefined;
-    name?: string | undefined;
-    content?: string | undefined;
-    mimeType?: string | undefined;
-    parentId?: string | undefined;
 }, {
-    status: "ok" | "unavailable";
+    status: "unavailable" | "ok";
     items: {
         title: string;
         excerpt: string;

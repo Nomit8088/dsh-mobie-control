@@ -23,13 +23,17 @@ import {
   BOT_CAP_CHAT_FEATURES,
   BOT_CAP_CONFIRMATIONS,
   BOT_CAP_CORE,
+  BOT_CAP_CTEAM_CONNECTION,
+  BOT_CAP_GITLAB_CONNECTION,
   BOT_CAP_GOOGLE_CONNECTION,
+  BOT_CAP_OBSIDIAN_CONNECTION,
   BOT_CAP_REASONING,
   BOT_CAP_RECENT_HISTORY,
   BOT_CAP_SCHEDULES,
   BOT_CAP_SEARCH,
   BOT_CAP_TURN_STATUS,
   BOT_DEFAULT_LIMITS,
+  BOT_MAX_GITLAB_INSTANCES,
   BOT_PROTOCOL_PATH,
   BOT_PROTOCOL_VERSION,
   b64urlEncode,
@@ -46,7 +50,10 @@ import {
 } from "@dsh-mobile/protocol";
 import { platformEd25519Verify } from "../src/agent/platform-verify.ts";
 import { BotCache } from "../src/store/bot-cache.ts";
-import { BotStore } from "../src/store/bot-store.ts";
+import { BotStore, humanizeBotRpcError } from "../src/store/bot-store.ts";
+import { BOT_CLIENT_CAPS } from "../src/transport/bot-connection.ts";
+import { visibleBotAppConnectors } from "../src/screens/bot-app-connector-catalog.ts";
+import { getBotConfirmationActions, formatBotConfirmation } from "../src/ui/codex/bot-ui-helpers.ts";
 import { createNodePublicWssTransport } from "../src/transport/public-wss-node.ts";
 import { createNodeDeviceCrypto } from "./support/node.ts";
 
@@ -57,6 +64,11 @@ function rawPublicKey(keyObject) {
 
 function sha256Hex(bytes) {
   return createHash("sha256").update(Buffer.from(bytes)).digest("hex");
+}
+
+function sampleTrustedTime() {
+  const now = Date.now();
+  return { now, lastTrustedNow: now, trusted: true };
 }
 
 function createMemoryStore() {
@@ -223,7 +235,7 @@ async function createBotTestHarness(t, options = {}) {
           devicePublicKey: identity.publicKeyB64url,
           deviceKeyFingerprint,
           isChallengeConsumed: () => false,
-          time: { now: Date.now(), lastTrustedNow: Date.now(), trusted: true },
+          time: sampleTrustedTime(),
           verify: platformEd25519Verify,
           sha256Hex,
         });
@@ -247,7 +259,8 @@ async function createBotTestHarness(t, options = {}) {
               ...(reasoning.cap ? [BOT_CAP_REASONING] : []), ...(google.cap ? [BOT_CAP_GOOGLE_CONNECTION] : []),
               ...(options.chatFeatures ? [BOT_CAP_CHAT_FEATURES] : []),
                ...(options.turnStatus ? [BOT_CAP_TURN_STATUS] : []),
-               ...(options.historyPages ? [BOT_CAP_RECENT_HISTORY] : [])],
+               ...(options.historyPages ? [BOT_CAP_RECENT_HISTORY] : []), ...(options.appConnections?.caps ?? [])],
+             ...options.appConnections?.markers,
              ...(options.historyPages ? { recentHistory: true } : {}),
              ...(options.turnStatus === "supported" ? { turnStatus: true } : {}),
             ...(google.marker ? { googleConnection: true } : {}),
@@ -290,6 +303,10 @@ async function createBotTestHarness(t, options = {}) {
           return replyOk(options.historyPages?.(clientFrame.args) ?? { threadId: "thr_main", items: history, nextCursor: null, hasMore: false });
         case "bot/google/connection":
           return handleGoogle(clientFrame.args, replyOk);
+        case "bot/gitlab/connection":
+        case "bot/cteam/connection":
+        case "bot/obsidian/connection":
+          return options.appConnections?.handle(clientFrame, replyOk, replyErr);
         case "bot/schedule/list":
           return replyOk({ schedules });
         case "bot/schedule/create": {
@@ -450,8 +467,8 @@ async function createBotTestHarness(t, options = {}) {
   const account = {
     getAuthorizedSession: () => authorizedSession,
     currentGeneration: () => ({ bootId: "boot_e2e", connectionGeneration, taskGeneration: 1 }),
-    sampleTrustedTime: () => ({ now: Date.now(), lastTrustedNow: Date.now(), trusted: true }),
-    ensureBusinessTime: async () => ({ ok: true, value: { now: Date.now(), lastTrustedNow: Date.now(), trusted: true } }),
+    sampleTrustedTime,
+    ensureBusinessTime: async () => ({ ok: true, value: sampleTrustedTime() }),
     listBots: async () => ({ ok: true, value: { supported: true, bots: [botDirItem] } }),
     connectBot: async ({ nodeId: targetNodeId, botId: targetBotId, registrationId: regId }) => {
       if (connectOffline) return { ok: false, error: "network", retryable: true };
@@ -625,6 +642,114 @@ test("Google discards late results after platform generation or login changes", 
     assert.equal(h.rpcCalls.length, rpcCount);
     h.store.closeBot();
   }
+});
+
+test("Phase 2 caps are advertised and CTeam stays out of the app catalog until the live context authorizes it", async t => {
+  const caps = [BOT_CAP_GITLAB_CONNECTION, BOT_CAP_CTEAM_CONNECTION, BOT_CAP_OBSIDIAN_CONNECTION];
+  for (const cap of caps) assert.ok(BOT_CLIENT_CAPS.includes(cap));
+  assert.deepEqual(visibleBotAppConnectors(false), ["gitlab", "obsidian"]);
+  const h = await createBotTestHarness(t, { appConnections: { caps, markers: { gitlabConnection: true, obsidianConnection: true } } });
+  await h.store.openBot(h.nodeId, h.botId);
+  const context = h.store.getSnapshot().active.context;
+  assert.ok(context.negotiatedCaps.includes(BOT_CAP_CTEAM_CONNECTION));
+  const showCTeam = h.store.isCurrentAppConnection("cteam", context);
+  assert.equal(showCTeam, false);
+  assert.equal(visibleBotAppConnectors(showCTeam).includes("cteam"), false);
+  await assert.rejects(h.store.cteamConnection(context, { action: "view" }), { code: "capability/unavailable" });
+  assert.equal(h.rpcCalls.some(call => call.method === "bot/cteam/connection"), false);
+});
+
+test("Phase 2 RPCs validate arguments, full GitLab lists, requested action and instance, and Obsidian outcomes", async t => {
+  const view = { revision: 1, botEnabled: true, state: "connected" };
+  const gitlab = { ...view, instanceId: "a".repeat(32), baseUrl: "https://gitlab.example.com", alias: null };
+  const cteam = { ...view, userId: "test-team-user" };
+  const obsidian = { ...view, remoteUrl: "https://git.example.com/notes.git", branch: "main", notesSubdir: "notes",
+    skillsSubdir: "skills", writePolicy: "always_ask" };
+  const connections = Array.from({ length: BOT_MAX_GITLAB_INSTANCES }, (_, index) => ({
+    ...gitlab, instanceId: index.toString(16).padStart(32, "0"), alias: index === 0 ? "Personal" : null,
+  }));
+  let result;
+  const h = await createBotTestHarness(t, { appConnections: {
+    caps: [BOT_CAP_GITLAB_CONNECTION, BOT_CAP_CTEAM_CONNECTION, BOT_CAP_OBSIDIAN_CONNECTION],
+    markers: { gitlabConnection: true, cteamConnection: true, obsidianConnection: true },
+    handle: (_frame, reply) => reply(result),
+  } });
+  await h.store.openBot(h.nodeId, h.botId);
+  const context = h.store.getSnapshot().active.context;
+  assert.ok(visibleBotAppConnectors(h.store.isCurrentAppConnection("cteam", context)).includes("cteam"));
+
+  result = { action: "list", connections };
+  assert.deepEqual(await h.store.gitlabConnection(context, { action: "list" }), result);
+  result = { action: "list", connections: [...connections, gitlab] };
+  await assert.rejects(h.store.gitlabConnection(context, { action: "list" }), /Invalid connector response/);
+  const request = { action: "toggle", instanceId: gitlab.instanceId, revision: gitlab.revision, botEnabled: false };
+  result = { action: "toggle", connection: { ...gitlab, instanceId: "b".repeat(32) } };
+  await assert.rejects(h.store.gitlabConnection(context, request), /Invalid GitLab connection instance/);
+  result = { action: "view", connection: gitlab };
+  await assert.rejects(h.store.gitlabConnection(context, request), /Invalid connector response/);
+  result = { action: "toggle", connection: { ...gitlab, botEnabled: false } };
+  assert.deepEqual(await h.store.gitlabConnection(context, request), result);
+  assert.deepEqual(h.rpcCalls.at(-1), { method: "bot/gitlab/connection", args: request });
+
+  result = { action: "connect", connection: cteam };
+  assert.deepEqual(await h.store.cteamConnection(context, { action: "connect", userId: cteam.userId, accessToken: "test-token" }), result);
+  const prior = h.rpcCalls.length;
+  await assert.rejects(h.store.cteamConnection(context, { action: "connect", userId: "a b", accessToken: "test-token" }),
+    { code: "protocol/args-invalid" });
+  assert.equal(h.rpcCalls.length, prior);
+  result = { action: "view", connection: { ...cteam, accessToken: "unexpected-secret" } };
+  await assert.rejects(h.store.cteamConnection(context, { action: "view" }), /Invalid connector response/);
+
+  result = { action: "sync", connection: obsidian, status: "conflict" };
+  assert.deepEqual(await h.store.obsidianConnection(context, { action: "sync" }), result);
+  result = { ...result, status: "unknown" };
+  await assert.rejects(h.store.obsidianConnection(context, { action: "sync" }), /Invalid connector response/);
+  result = { action: "update_policy", connection: { ...obsidian, writePolicy: "auto_notes" } };
+  assert.deepEqual(await h.store.obsidianConnection(context, { action: "update_policy", writePolicy: "auto_notes", revision: 1 }), result);
+});
+
+test("Phase 2 RPCs and CTeam catalog authorization retire on generation, login, and socket changes", async t => {
+  const dispatched = Promise.withResolvers();
+  const h = await createBotTestHarness(t, { appConnections: {
+    caps: [BOT_CAP_CTEAM_CONNECTION], markers: { cteamConnection: true },
+    handle: (_frame, reply) => dispatched.resolve(reply),
+  } });
+  await h.store.openBot(h.nodeId, h.botId);
+  const context = h.store.getSnapshot().active.context;
+  const pending = h.store.cteamConnection(context, { action: "test" });
+  const reply = await dispatched.promise;
+  h.bumpGeneration();
+  reply({ action: "test", connection: { userId: "team-user", revision: 1, botEnabled: true, state: "connected" } });
+  await assert.rejects(pending, { code: "turn/cancelled" });
+  assert.equal(visibleBotAppConnectors(h.store.isCurrentAppConnection("cteam", context)).includes("cteam"), false);
+  await h.store.reconnectActive();
+  const reconnected = h.store.getSnapshot().active.context;
+  assert.notEqual(reconnected, context);
+  assert.equal(h.store.isCurrentAppConnection("cteam", reconnected), true);
+  await assert.rejects(h.store.cteamConnection(context, { action: "view" }), { code: "capability/unavailable" });
+  h.replaceLogin();
+  assert.equal(h.store.isCurrentAppConnection("cteam", reconnected), false);
+});
+
+test("Phase 2 connection errors and connector write confirmations render native text", () => {
+  const codes = ["connector/target-blocked", "connector/auth-failed", "connector/connect-failed", "connector/not-connected",
+    "connector/conflict", "connector/limit-exceeded", "obsidian/unsafe-path", "obsidian/quota-exceeded", "obsidian/sync-failed"];
+  for (const code of codes) assert.match(humanizeBotRpcError(code, "unexpected"), /[\u3400-\u9fff]/u);
+
+  const gitlab = { toolName: "bot_gitlab_write", argsPreview: { request: { action: "create_merge_request",
+    projectId: "group/project", sourceBranch: "topic", targetBranch: "main", title: "Fix tests" } } };
+  const gitlabView = formatBotConfirmation(gitlab);
+  assert.equal(gitlabView.title, "确认写入 GitLab");
+  assert.deepEqual(gitlabView.rows.slice(0, 2), [{ label: "操作", value: "创建合并请求" }, { label: "项目", value: "group/project" }]);
+  assert.ok(gitlabView.rows.some(row => row.label === "目标分支" && row.value === "main"));
+  assert.equal(getBotConfirmationActions(gitlab).allowTurnGrant, false);
+
+  const obsidian = formatBotConfirmation({ toolName: "bot_obsidian_write", argsPreview: { action: "append_note",
+    path: "notes/today.md", content: "x".repeat(350) } });
+  assert.equal(obsidian.title, "确认写入 Obsidian");
+  assert.deepEqual(obsidian.rows.slice(0, 2), [{ label: "操作", value: "追加笔记内容" }, { label: "笔记路径", value: "notes/today.md" }]);
+  assert.equal(obsidian.rows[2].value.length, 281);
+  assert.equal(JSON.parse(obsidian.rawJson).content.length, 350);
 });
 
 test("BotStore completes 4-step Ed25519 handshake, streams turns, persists BotCache, and falls back to offline read-only", async t => {

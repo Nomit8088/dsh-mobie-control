@@ -11,6 +11,8 @@ function normalizeAccountPermissions(perms, allowComputer) {
         schedules: perms.schedules,
         connectors: perms.connectors,
         ...(allowComputer && perms.computer === true ? { computer: true } : {}),
+        ...(perms.enterpriseConnectors === true ? { enterpriseConnectors: true } : {}),
+        ...(perms.intranetConnectors === true ? { intranetConnectors: true } : {}),
     };
 }
 export function botUtcDayKey(ms) {
@@ -310,6 +312,10 @@ export class PlatformBots {
         const expiresAt = Math.min(now + PLATFORM_MAX_LIFETIME_MS, deadline);
         requirePlatform(expiresAt > now, 'authority/unavailable');
         const catalog = this.nodeCatalog(node.node_id);
+        const reportedCaps = catalog?.capabilities;
+        // Older nodes validate signed policy objects exactly. Do not send new grant keys until a compatible report arrives.
+        const supportsConnectorGrants = reportedCaps?.gitlabConnector !== undefined || reportedCaps?.cteamConnector !== undefined ||
+            reportedCaps?.obsidianConnector !== undefined;
         const policyRows = this.all('SELECT * FROM platform_bot_account_policies WHERE node_id=? ORDER BY account_id', node.node_id);
         const accountPoliciesById = new Map();
         const accountPolicies = [];
@@ -317,7 +323,12 @@ export class PlatformBots {
             const parsed = this.parseAccountPolicyRow(row);
             const account = this.account(row.account_id);
             const effectiveStatus = account?.status === 'active' && parsed.status === 'enabled' ? 'enabled' : 'disabled';
-            const projectedPermissions = normalizeAccountPermissions(parsed.permissions, account?.role === 'admin');
+            const { enterpriseConnectors, intranetConnectors, ...basePermissions } = normalizeAccountPermissions(parsed.permissions, account?.role === 'admin');
+            const projectedPermissions = {
+                ...basePermissions,
+                ...(supportsConnectorGrants && enterpriseConnectors === true ? { enterpriseConnectors: true } : {}),
+                ...(supportsConnectorGrants && intranetConnectors === true ? { intranetConnectors: true } : {}),
+            };
             accountPoliciesById.set(row.account_id, { ...parsed, status: effectiveStatus, permissions: projectedPermissions });
             accountPolicies.push({
                 accountId: row.account_id,
@@ -1073,7 +1084,9 @@ export class PlatformBots {
                     (existing.permissions.browser && !normalizedPermissions.browser) ||
                     (existing.permissions.schedules && !normalizedPermissions.schedules) ||
                     (existing.permissions.connectors && !normalizedPermissions.connectors) ||
-                    (Boolean(existing.permissions.computer) && !normalizedPermissions.computer)));
+                    (Boolean(existing.permissions.computer) && !normalizedPermissions.computer) ||
+                    (existing.permissions.enterpriseConnectors === true && !normalizedPermissions.enterpriseConnectors) ||
+                    (existing.permissions.intranetConnectors === true && !normalizedPermissions.intranetConnectors)));
             this.enqueuePolicy(now, input.nodeId, 'operation', platformId('op_'), restrictive);
             this.store.audit(now, 'bot.account.policy.set', actorId, accountId, `${input.nodeId}:${input.status}:create=${input.canCreate ? 1 : 0}:limit=${input.limit}:models=${dedupedModels.length}${normalizedPermissions.computer ? ':computer=1' : ''}`);
             const saved = {

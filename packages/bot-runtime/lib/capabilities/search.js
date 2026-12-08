@@ -269,38 +269,42 @@ export function createGoogleConnectionTool(params) {
     const quota = params.scope.quotas.maxDailySearches ?? DEFAULT_MAX_DAILY_SEARCHES;
     const maxDailySearches = Math.min(params.options?.maxDailySearches ?? quota, quota);
     const maxBytes = params.options?.maxResultBytes ?? DEFAULT_SEARCH_MAX_RESULT_BYTES;
+    const readSchema = z.strictObject({
+        action: z.enum(["search", "read"]),
+        service,
+        query: z.string().max(400).optional(),
+        id: z.string().regex(/^[A-Za-z0-9_-]{1,512}$/u).optional(),
+    });
+    const writeSchema = readSchema.extend({
+        action: z.enum(["search", "read", "send", "create_draft", "create_event", "update_event", "delete_event", "create_file", "update_file"]),
+        to: z.string().max(500).optional(),
+        cc: z.string().max(500).optional(),
+        bcc: z.string().max(500).optional(),
+        subject: z.string().max(240).optional(),
+        body: z.string().max(32_768).optional(),
+        threadId: z.string().regex(/^[A-Za-z0-9_-]{1,512}$/u).optional(),
+        inReplyTo: z.string().max(256).optional(),
+        summary: z.string().max(240).optional(),
+        start: z.string().max(64).optional(),
+        end: z.string().max(64).optional(),
+        description: z.string().max(4000).optional(),
+        location: z.string().max(400).optional(),
+        attendees: z.array(z.string().max(254)).max(20).optional(),
+        name: z.string().max(200).optional(),
+        content: z.string().max(32_768).optional(),
+        mimeType: z.string().max(128).optional(),
+        parentId: z.string().regex(/^[A-Za-z0-9_-]{1,512}$/u).optional(),
+    });
     return createTool({
         id,
-        description: [
+        description: params.readOnlyOnly ? "Search or read connected Gmail, Calendar, or Drive data." : [
             "Read and write the user's connected Google Workspace services (Gmail, Calendar, Drive).",
             "Gmail: action=search (query), read (id), send (to, subject, body, optional cc/bcc/threadId/inReplyTo), create_draft (to, subject, body).",
             "Calendar: action=search (query, empty string lists upcoming events), read (id), create_event (summary, start, end, optional description/location/attendees), update_event (id + fields to update), delete_event (id).",
             "Drive: action=search (query), read (id), create_file (name, content, optional mimeType/parentId), update_file (id, content, optional mimeType).",
             "Dates use YYYY-MM-DD or RFC3339 (e.g. 2026-12-06T09:00:00+08:00). Status unavailable means Google is not connected or disabled for this Bot.",
         ].join(" "),
-        inputSchema: z.strictObject({
-            action: z.enum(["search", "read", "send", "create_draft", "create_event", "update_event", "delete_event", "create_file", "update_file"]),
-            service,
-            query: z.string().max(400).optional(),
-            id: z.string().regex(/^[A-Za-z0-9_-]{1,512}$/u).optional(),
-            to: z.string().max(500).optional(),
-            cc: z.string().max(500).optional(),
-            bcc: z.string().max(500).optional(),
-            subject: z.string().max(240).optional(),
-            body: z.string().max(32_768).optional(),
-            threadId: z.string().regex(/^[A-Za-z0-9_-]{1,512}$/u).optional(),
-            inReplyTo: z.string().max(256).optional(),
-            summary: z.string().max(240).optional(),
-            start: z.string().max(64).optional(),
-            end: z.string().max(64).optional(),
-            description: z.string().max(4000).optional(),
-            location: z.string().max(400).optional(),
-            attendees: z.array(z.string().max(254)).max(20).optional(),
-            name: z.string().max(200).optional(),
-            content: z.string().max(32_768).optional(),
-            mimeType: z.string().max(128).optional(),
-            parentId: z.string().regex(/^[A-Za-z0-9_-]{1,512}$/u).optional(),
-        }),
+        inputSchema: params.readOnlyOnly ? readSchema : writeSchema,
         outputSchema: z.object({
             status: z.enum(["ok", "unavailable"]),
             items: z.array(z.object({ id: z.string().optional(), title: z.string(), url: z.string().optional(), excerpt: z.string() })),
@@ -308,6 +312,9 @@ export function createGoogleConnectionTool(params) {
         }),
         requireApproval: false,
         execute: async (input) => {
+            if (params.readOnlyOnly && input.action !== "search" && input.action !== "read") {
+                throw new BotError("capability/forbidden", "scheduled Google Workspace actions must be read-only");
+            }
             const request = buildGoogleToolRequest(input);
             if (!request)
                 throw new BotError("protocol/args-invalid", "Invalid parameters for Google Workspace action");

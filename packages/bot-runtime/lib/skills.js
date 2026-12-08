@@ -226,13 +226,16 @@ export function isSkillAuthorizedForScope(requiredConnectors, ctx) {
                 return false;
             continue;
         }
+        if (!ctx.permissions.connectors)
+            return false;
+        if (req === "cteam" && ctx.permissions.enterpriseConnectors !== true)
+            return false;
         if (ctx.isConnectorAuthorized) {
             if (!ctx.isConnectorAuthorized(req))
                 return false;
             continue;
         }
-        // Connector-backed skills require the account-level connectors permission.
-        if (!ctx.permissions.connectors)
+        if (req === "gitlab" || req === "cteam" || req === "obsidian")
             return false;
         if (ctx.configuredConnectors && ctx.configuredConnectors.size > 0) {
             // Built-in standard connector IDs check node configuration when known.
@@ -368,9 +371,13 @@ export class BotSkillManager {
             updatedAt: rec.updatedAt,
         };
     }
+    privateVisible(skill, ctx) {
+        return (skill.source !== "obsidian" || isSkillAuthorizedForScope(["obsidian"], ctx)) &&
+            (!skill.requiredConnectors.includes("cteam") || isSkillAuthorizedForScope(["cteam"], ctx));
+    }
     getContextCounts(ctx) {
         const publicSkills = this.loadPublicSkills().filter(s => isSkillAuthorizedForScope(s.requiredConnectors, ctx));
-        const privateSkills = this.#store.listByAccount(ctx.accountId);
+        const privateSkills = this.#store.listByAccount(ctx.accountId).filter(s => this.privateVisible(s, ctx));
         return {
             publicCount: publicSkills.length,
             privateCount: privateSkills.length,
@@ -384,7 +391,7 @@ export class BotSkillManager {
     listForBot(ctx, disabledSkillIds, options = {}) {
         const disabledSet = new Set(disabledSkillIds);
         const includePublic = options.includePublic !== false;
-        const privates = this.#store.listByAccount(ctx.accountId);
+        const privates = this.#store.listByAccount(ctx.accountId).filter(s => this.privateVisible(s, ctx));
         const privateSlugs = new Set(privates.map(s => s.slug));
         const result = [];
         for (const priv of privates) {
@@ -415,7 +422,7 @@ export class BotSkillManager {
         for (const priv of this.#store.listByAccount(ctx.accountId)) {
             if (disabledSet.has(priv.slug) || disabledSet.has(priv.skillId))
                 continue;
-            if (!isSkillAuthorizedForScope(priv.requiredConnectors, ctx))
+            if (!this.privateVisible(priv, ctx) || !isSkillAuthorizedForScope(priv.requiredConnectors, ctx))
                 continue;
             seenSlugs.add(priv.slug);
             out.push({ slug: priv.slug, name: priv.name, description: priv.description });
@@ -438,7 +445,7 @@ export class BotSkillManager {
     getSkill(ctx, disabledSkillIds, slug, source) {
         const disabledSet = new Set(disabledSkillIds);
         const priv = source === "public" ? null : this.#store.getBySlug(ctx.accountId, slug);
-        if (priv && (!source || priv.source === source)) {
+        if (priv && (!source || priv.source === source) && this.privateVisible(priv, ctx)) {
             return {
                 ...this.toSummary(priv, priv.source, disabledSet),
                 content: priv.content,
@@ -447,7 +454,7 @@ export class BotSkillManager {
         if (source !== "manual" && source !== "obsidian") {
             const pub = this.loadPublicSkills().find(s => s.slug === slug);
             if (pub && isSkillAuthorizedForScope(pub.requiredConnectors, ctx)) {
-                const overridden = this.#store.getBySlug(ctx.accountId, slug) !== null;
+                const overridden = priv !== null && this.privateVisible(priv, ctx);
                 return {
                     ...this.toSummary(pub, "public", disabledSet, overridden ? true : undefined),
                     content: pub.content,
@@ -471,7 +478,7 @@ export class BotSkillManager {
             botId: ctx.botId,
         });
         const priv = this.#store.getBySlug(ctx.accountId, slug);
-        if (priv) {
+        if (priv && this.privateVisible(priv, ctx)) {
             if (disabledSet.has(priv.skillId)) {
                 throw new BotError("skill/not-found", `skill "${slug}" is disabled for this Bot`);
             }

@@ -30,6 +30,18 @@
 | 本地助手、手机控制、诊断 | 本地助手接入模型、设备文件和视觉控制，按资源授权，屏幕敏感内容在出站前遮罩。托管 App 未接线远端 DSH 或远端 Bot 手机控制。白名单诊断包由系统选择器保存。[手机控制](../app/device-control.md) |
 | APK 更新与版本管理 | 托管 App 从平台 Gateway 获取当前发布，核对签名清单和 APK 字节，再交 Android 检查覆盖安装。Gateway 管理台提供版本库存、制品发布、撤回和原操作核验。可选 Bearer 密钥支持自动创建或复用 App 草稿并暂存 APK。[APK 协议](protocol.md#apk-更新分发) · [发布规范](../releases.md) |
 
+## Phase 2 验收状态
+
+本轮基于 Phase 1 提交 `200f7ab`，Gateway SQLite schema 为 17（账号治理自 v16 引入）。本地验证覆盖签名策略与旧版本协商、连接器 HTTP 夹具与撤销、真实 Git 子进程和本地 HTTPS 远端、Skill 差量同步、Mastra 定时只读工具，以及 Android 页面、状态与 JS 导出。以下为目标环境待验收项。[Bot 架构](../bot/architecture.md#13-phase-2-应用连接器与无人值守任务)
+
+| 范围 | 待验证 |
+| --- | --- |
+| 真实网络与 GitLab | 从目标运行容器访问真实 GitLab，核对公网 HTTPS/443、获准的内网 DNS/端口与证书、实际令牌权限、读取与审批后写入。 |
+| 真实 CTeam | 获取目标部署的正式接口契约，按真实映射验证令牌、`userId`、工作项搜索、编号匹配与 UUID 详情。仓库夹具使用模拟路由与响应。 |
+| Obsidian 实际仓库 | 在包含 291 个文件的实际 Vault 上核对 HTTPS Git 初次同步、笔记读写、Skills 导入、同步冲突保留与恢复。 |
+| Android 真机 | 核对 GitLab 多实例、CTeam 的按权显隐、Obsidian 连接/同步/写入策略、单 Bot 开关和确认卡片。 |
+| 真实定时触发与推送 | 在目标环境验收只读数据汇总、授权和共享日配额，并从真实 FCM 或已配置 Webhook 核验零正文提醒及点击定位。 |
+
 ## V1 Bot 与双形态 App 验收状态（2026-12-01）
 
 | 范围 | 状态 | 说明与证据 |

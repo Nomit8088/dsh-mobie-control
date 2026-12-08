@@ -8,6 +8,7 @@ import { type BotGoogleConnectionRequest } from "./bot-google.ts";
 import { type BotCliConnectionRequest } from "./bot-cli-connectors.ts";
 import { type BotMcpConnectionRequest } from "./bot-mcp.ts";
 import { type BotMailConnectionRequest } from "./bot-mail.ts";
+import { type BotCTeamConnectionRequest, type BotGitLabConnectionRequest, type BotObsidianConnectionRequest } from "./bot-app-connections.ts";
 import { type BotComputerControlArgs, type BotComputerSettingsSetArgs, type BotComputerStateFrame, type BotComputerStreamCloseArgs } from "./bot-computer.ts";
 import { type BotConnectorHint, type BotTurnSource } from "./bot-turn-sources.ts";
 import { type PlatformTime } from "./platform-sign.ts";
@@ -181,6 +182,9 @@ export interface BotRpcArgsMap {
     "bot/cli/connection": BotCliConnectionRequest;
     "bot/mcp/connection": BotMcpConnectionRequest;
     "bot/mail/connection": BotMailConnectionRequest;
+    "bot/gitlab/connection": BotGitLabConnectionRequest;
+    "bot/cteam/connection": BotCTeamConnectionRequest;
+    "bot/obsidian/connection": BotObsidianConnectionRequest;
     "bot/computer/status": Record<string, never>;
     "bot/computer/stream/open": Record<string, never>;
     "bot/computer/stream/close": BotComputerStreamCloseArgs;

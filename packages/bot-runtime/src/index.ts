@@ -1,6 +1,7 @@
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import {
+  BOT_CAP_CTEAM_CONNECTION, BOT_CAP_GITLAB_CONNECTION, BOT_CAP_OBSIDIAN_CONNECTION,
   BotError,
   type BotNodeCapabilitiesReport,
   type BotSigned,
@@ -46,6 +47,10 @@ import {
   type BotSkillPlaceholderResolver,
 } from "./skills.ts";
 import { BotWssServer } from "./transport.ts";
+import { BotAppConnections } from "./app-connections.ts";
+import { appConnectorAccessForSession } from "./app-connector-access.ts";
+import type { BotAppConnector } from "./app-connection-store.ts";
+import type { ConnectorNetworkOptions } from "./connector-http.ts";
 import type { BotActorScope, BotCapabilityPack } from "./types.ts";
 
 export * from "./types.ts";
@@ -133,6 +138,8 @@ export interface BotRuntimeServerOptions {
   readonly cli?: BotCliOptions;
   readonly mcp?: BotMcpOptions;
   readonly mail?: BotMailOptions;
+  readonly connectorEncryptionKey?: Uint8Array;
+  readonly connectorNetwork?: Pick<ConnectorNetworkOptions, "resolve" | "dial">;
   readonly browserManager?: BotBrowserManager;
   readonly browser?: BotRuntimeBrowserOptions;
   readonly browserToolsProvider?: BotBrowserToolsProvider;
@@ -253,6 +260,19 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
       },
     });
 
+  const skillsConfig = resolveBotSkillsConfig(config);
+  const needsConnectorKey = config.gitlab?.enabled || (config.cteam?.enabled && config.cteam.openApi) || config.obsidian?.enabled;
+  if (needsConnectorKey && !options.connectorEncryptionKey) {
+    throw new Error("Configured app connectors require the node connector encryption key");
+  }
+  const appConnections = options.connectorEncryptionKey
+    ? new BotAppConnections(config, ledger.appConnections, ledger.skills, skillsConfig.maxPrivatePerAccount,
+      options.connectorEncryptionKey, options.connectorNetwork)
+    : undefined;
+  const appKinds = ["gitlab", "cteam", "obsidian"] as const;
+  const configuredAppConnectors = new Set<string>(appKinds.filter(kind => appConnections?.configured(kind)));
+  const isAppConnector = (id: string): id is BotAppConnector => appKinds.some(kind => kind === id);
+
   const getNodeCapabilities = (): BotNodeCapabilitiesReport => {
     const web = resolveBotSearchOptions(undefined, options.searchByBot, options.defaultSearch);
     return {
@@ -261,6 +281,9 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
       browser: Boolean(browser && browser.config.enabled),
       schedules: true,
       googleConnector: Boolean(options.google),
+      ...(configuredAppConnectors.has("gitlab") ? { gitlabConnector: true } : {}),
+      ...(configuredAppConnectors.has("cteam") ? { cteamConnector: true } : {}),
+      ...(configuredAppConnectors.has("obsidian") ? { obsidianConnector: true } : {}),
       ...(computerBridge ? { computer: true } : {}),
     };
   };
@@ -268,16 +291,18 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
   let serverRef: BotWssServer | null = null;
   let notificationsRef: BotNotificationPublisher | null = null;
 
-  const skillsConfig = resolveBotSkillsConfig(config);
   const skills = new BotSkillManager({
     store: ledger.skills,
     publicDir: skillsConfig.publicDir,
     maxPrivatePerAccount: skillsConfig.maxPrivatePerAccount,
-    placeholderResolver: options.skillPlaceholderResolver,
+    placeholderResolver: scope => ({
+      VAULT_ROOT: "vault:/",
+      ...options.skillPlaceholderResolver?.(scope),
+    }),
     now: () => getTime().now,
   });
 
-  const configuredSkillConnectors = new Set<string>();
+  const configuredSkillConnectors = new Set<string>(configuredAppConnectors);
   if (options.google) configuredSkillConnectors.add("google");
   if (options.cli?.github) configuredSkillConnectors.add("github");
   if (options.cli?.feishu) configuredSkillConnectors.add("feishu");
@@ -305,15 +330,20 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
       const web = resolveBotSearchOptions(bot.botId, options.searchByBot, options.defaultSearch);
       return { search: Boolean(web?.backend), read: Boolean(web?.fetchReader) };
     },
-    getSkillContext: scope => {
+    getSkillContext: (scope, authEpoch, caps) => {
+      const negotiated = appKinds.filter(kind => caps.includes({
+        gitlab: BOT_CAP_GITLAB_CONNECTION, cteam: BOT_CAP_CTEAM_CONNECTION, obsidian: BOT_CAP_OBSIDIAN_CONNECTION,
+      }[kind]));
+      const actor = { ...scope, authEpoch, negotiated, permissions: () => scope.permissions };
       const counts = skills.getContextCounts({
         accountId: scope.accountId,
         botId: scope.botId,
         permissions: scope.permissions,
         configuredConnectors: configuredSkillConnectors,
-        ...(options.isSkillConnectorAuthorized
-          ? { isConnectorAuthorized: (id: string) => options.isSkillConnectorAuthorized!(id, scope) }
-          : {}),
+        isConnectorAuthorized: id => {
+          if (isAppConnector(id)) return appConnections?.status(actor, id)?.status === "connected";
+          return options.isSkillConnectorAuthorized?.(id, scope) ?? configuredSkillConnectors.has(id);
+        },
       });
       return {
         maxPrivateSkills: skills.maxPrivatePerAccount,
@@ -323,41 +353,6 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
     },
     getActiveTurnSnapshot: (botId, accountId) =>
       serverRef ? serverRef.getActiveTurnSnapshot(botId, accountId) : null,
-  });
-
-  const engine = new MastraEngine({
-    config,
-    ledger,
-    sandbox,
-    admission,
-    modelCatalog,
-    browserManager: browser ?? undefined,
-    computerBridge: computerBridge ?? undefined,
-    skillManager: skills,
-    mastraDbPath: options.mastraDbPath,
-    modelResolver: options.modelResolver,
-    searchByBot: options.searchByBot,
-    defaultSearch: options.defaultSearch,
-    browserToolsProvider: options.browserToolsProvider,
-    extraToolsProvider: options.extraToolsProvider,
-    schedulerTickIntervalMs: options.schedulerTickIntervalMs,
-    confirmationTtlMs: options.confirmationTtlMs,
-    now: () => getTime().now,
-    onSchedulePrepareDecision: options.onSchedulePrepareDecision,
-    onScheduleFinish: evt => {
-      if (evt.botId && evt.accountId && evt.threadId && evt.outcome !== "skipped") {
-        notificationsRef?.notifyScheduleFired({
-          botId: evt.botId,
-          accountId: evt.accountId,
-          threadId: evt.threadId,
-          scheduleId: evt.scheduleId,
-          runId: evt.runId,
-          at: evt.at,
-        });
-      }
-      options.onScheduleFinish?.(evt);
-    },
-    onScheduleError: options.onScheduleError,
   });
 
   const assertConnectorsAccess = (session: import("./admission.ts").BotAuthenticatedSession) => {
@@ -385,11 +380,57 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
     options.mail, ledger.mail, config.platformId, config.platformOrigin, assertConnectorsAccess, () => getTime().now,
   );
 
+  const engine = new MastraEngine({
+    config,
+    ledger,
+    sandbox,
+    admission,
+    modelCatalog,
+    browserManager: browser ?? undefined,
+    computerBridge: computerBridge ?? undefined,
+    skillManager: skills,
+    appConnections,
+    scheduledGoogle: google,
+    scheduledMail: mail,
+    configuredSkillConnectors,
+    mastraDbPath: options.mastraDbPath,
+    modelResolver: options.modelResolver,
+    searchByBot: options.searchByBot,
+    defaultSearch: options.defaultSearch,
+    browserToolsProvider: options.browserToolsProvider,
+    extraToolsProvider: options.extraToolsProvider,
+    schedulerTickIntervalMs: options.schedulerTickIntervalMs,
+    confirmationTtlMs: options.confirmationTtlMs,
+    now: () => getTime().now,
+    onSchedulePrepareDecision: options.onSchedulePrepareDecision,
+    onScheduleFinish: evt => {
+      if (evt.botId && evt.accountId && evt.threadId && evt.outcome !== "skipped") {
+        notificationsRef?.notifyScheduleFired({
+          botId: evt.botId,
+          accountId: evt.accountId,
+          threadId: evt.threadId,
+          scheduleId: evt.scheduleId,
+          runId: evt.runId,
+          at: evt.at,
+        });
+      }
+      options.onScheduleFinish?.(evt);
+    },
+    onScheduleError: options.onScheduleError,
+  });
+
   const connectorStatusRegistry = new BotConnectorStatusRegistry({
     google,
     cli,
     mail,
     mcp,
+  });
+  if (appConnections) connectorStatusRegistry.registerProvider(({ session }) => {
+    const actor = appConnectorAccessForSession(admission, session);
+    return appKinds.flatMap(kind => {
+      const item = appConnections.status(actor, kind);
+      return item ? [item] : [];
+    });
   });
   for (const provider of options.connectorStatusProviders ?? []) {
     connectorStatusRegistry.registerProvider(provider);
@@ -401,18 +442,14 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
     cli,
     mcp,
     mail,
+    appConnections,
     computer: computerBridge ?? undefined,
     skills,
     connectorStatusRegistry,
-    ...(options.isSkillConnectorAuthorized
-      ? {
-          isSkillConnectorAuthorized: (connectorId, session) =>
-            options.isSkillConnectorAuthorized!(connectorId, {
-              accountId: session.accountId,
-              botId: session.botId,
-            }),
-        }
-      : {}),
+    isSkillConnectorAuthorized: (id, session) => {
+      if (isAppConnector(id)) return Boolean(appConnections?.status(appConnectorAccessForSession(admission, session), id)?.status === "connected");
+      return options.isSkillConnectorAuthorized?.(id, session) ?? configuredSkillConnectors.has(id);
+    },
     engine,
     ledger,
     sandbox,
@@ -505,6 +542,14 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
         return projectUserBotDescriptor(definition, allowed, caps);
       },
       onPolicyApplied: async diff => {
+        const connectorRevocations = new Set([
+          ...diff.connectorsDisabledAccounts,
+          ...diff.enterpriseConnectorsDisabledAccounts,
+          ...diff.intranetConnectorsDisabledAccounts,
+        ]);
+        server.invalidateConnectorContexts(connectorRevocations);
+        engine.invalidateScheduledConnectorRuns(connectorRevocations);
+        const cleanup = appConnections?.drainCleanups().catch(error => syncOpts.onSyncError?.(error, "connector-cleanup"));
         for (const revoked of diff.revokedUserBots) {
           await engine.suspendAllForUser(revoked.botId, revoked.accountId);
         }
@@ -538,6 +583,7 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
           }
         }
         await server.enforcePolicyNow();
+        await cleanup;
       },
       onLoginRevoked: async revocation => {
         // Single login revocation affects ONLY connections using that loginSessionId;
@@ -577,6 +623,7 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
     platformSync: platformSyncRef,
     notifications: notificationsRef,
     async start() {
+      await appConnections?.drainCleanups().catch(error => options.platformSync?.onSyncError?.(error, "connector-cleanup"));
       await modelCatalog.start().catch(err => {
         options.platformSync?.onSyncError?.(err, "model-discovery");
       });
@@ -603,6 +650,7 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
       cli?.close();
       mcp?.close();
       await server.close();
+      await appConnections?.close();
       if (computerBridge) {
         await computerBridge.close().catch(() => {});
       }

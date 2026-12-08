@@ -8,4 +8,5 @@ export declare function createMailConnectorTools(params: {
     readonly mail: NonNullable<BotSendTurnInput["mail"]>;
     readonly signal: AbortSignal;
     readonly now: () => number;
+    readonly readOnlyOnly?: boolean;
 }): BotToolMap;

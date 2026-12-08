@@ -1,8 +1,12 @@
 import { readFileSync } from "node:fs";
+import { isAbsolute } from "node:path";
+import { normalizeConnectorHost, parseConnectorBaseUrl } from "./connector-http.ts";
+import { cteamOpenApiSchema, type BotCTeamOpenApi } from "./cteam-api.ts";
 import {
   BOT_ALLOWED_ATTACHMENT_MIME_TYPES,
   BOT_DEFAULT_LIMITS,
   BOT_MEMORY_DEFAULT_LIMIT,
+  BOT_MAX_GITLAB_INSTANCES,
   BOT_MODEL_INPUT_MODALITIES,
   BOT_QUOTA_BOUNDS,
   BOT_REASONING_EFFORTS,
@@ -209,6 +213,17 @@ export interface PublicMcpServerConfig {
   readonly timeoutMs?: number;
 }
 
+export interface IntranetHostRule {
+  readonly host: string;
+  readonly ports?: readonly number[];
+  readonly allowHttp?: boolean;
+  readonly allowedConnectors: readonly ("gitlab" | "cteam")[];
+}
+
+export const DEFAULT_OBSIDIAN_MAX_VAULT_BYTES = 100 * 1024 * 1024;
+export const DEFAULT_OBSIDIAN_MAX_FILE_BYTES = 2 * 1024 * 1024;
+export const DEFAULT_OBSIDIAN_SYNC_INTERVAL_SEC = 60;
+
 export interface BotRuntimeConfig {
   readonly nodeId: string;
   readonly nodeDisplayName?: string;
@@ -235,6 +250,16 @@ export interface BotRuntimeConfig {
   readonly browser?: Partial<BotBrowserConfig>;
   /** Admin-only Mac mini host computer control reverse bridge configuration (loopback-only). */
   readonly computer?: BotComputerConfig;
+  readonly intranetHostAllowlist?: readonly IntranetHostRule[];
+  readonly gitlab?: { readonly enabled: boolean; readonly maxInstancesPerAccount?: number };
+  readonly cteam?: { readonly enabled: boolean; readonly baseUrl: string; readonly openApi?: BotCTeamOpenApi };
+  readonly obsidian?: {
+    readonly enabled: boolean;
+    readonly gitBinaryPath?: string;
+    readonly maxVaultBytes?: number;
+    readonly maxFileBytes?: number;
+    readonly syncIntervalSec?: number;
+  };
   readonly providers?: Readonly<Record<string, BotModelProviderConfig>>;
   /** Manually declared model pool entries (also enrich discovered provider models with modalities/efforts). */
   readonly models?: readonly BotModelConfigEntry[];
@@ -358,6 +383,53 @@ function validateDomainRuleList(list: unknown, label: string): readonly string[]
     out.push(normalized);
   }
   return out;
+}
+
+function validateConnectorConfig(config: BotRuntimeConfig): void {
+  const invalid = (field: string): never => { throw new BotError("protocol/args-invalid", `invalid node connector setting ${field}`); };
+  const { intranetHostAllowlist, gitlab, cteam, obsidian } = config;
+  if (intranetHostAllowlist !== undefined) {
+    if (!Array.isArray(intranetHostAllowlist) || intranetHostAllowlist.length > 64) invalid("intranetHostAllowlist");
+    for (const entry of intranetHostAllowlist) {
+      if (!entry || typeof entry !== "object" || Object.keys(entry).some(key =>
+        !["host", "ports", "allowHttp", "allowedConnectors"].includes(key)) || !entry.host ||
+        normalizeConnectorHost(entry.host) !== entry.host ||
+        (entry.allowHttp !== undefined && typeof entry.allowHttp !== "boolean") ||
+        !Array.isArray(entry.allowedConnectors) || entry.allowedConnectors.length < 1 ||
+        entry.allowedConnectors.some((kind: unknown) => kind !== "gitlab" && kind !== "cteam") ||
+        new Set(entry.allowedConnectors).size !== entry.allowedConnectors.length ||
+        (entry.ports !== undefined && (!Array.isArray(entry.ports) || entry.ports.length === 0 || entry.ports.length > 32 ||
+          entry.ports.some((port: number) => !isPositiveFiniteInt(port) || port > 65535) || new Set(entry.ports).size !== entry.ports.length))) {
+        invalid("intranetHostAllowlist entry");
+      }
+    }
+    if (new Set(intranetHostAllowlist.map(entry => entry.host)).size !== intranetHostAllowlist.length) invalid("duplicate intranet host");
+  }
+  for (const [name, entry] of [["gitlab", gitlab], ["cteam", cteam], ["obsidian", obsidian]] as const) {
+    if (entry !== undefined && (!entry || typeof entry !== "object" || Array.isArray(entry) || typeof entry.enabled !== "boolean")) {
+      invalid(`${name}.enabled`);
+    }
+  }
+  if (gitlab?.maxInstancesPerAccount !== undefined &&
+      (!isPositiveFiniteInt(gitlab.maxInstancesPerAccount) || gitlab.maxInstancesPerAccount > BOT_MAX_GITLAB_INSTANCES)) {
+    invalid("gitlab.maxInstancesPerAccount");
+  }
+  if (cteam) {
+    try { parseConnectorBaseUrl(cteam.baseUrl, "cteam"); } catch { invalid("cteam.baseUrl"); }
+    if (cteam.openApi !== undefined && !cteamOpenApiSchema.safeParse(cteam.openApi).success) invalid("cteam.openApi");
+  }
+  if (obsidian) {
+    const { gitBinaryPath, maxVaultBytes, maxFileBytes, syncIntervalSec } = obsidian;
+    if (gitBinaryPath !== undefined && (typeof gitBinaryPath !== "string" || !isAbsolute(gitBinaryPath) || /[\p{Cc}]/u.test(gitBinaryPath))) {
+      invalid("obsidian.gitBinaryPath");
+    }
+    if (maxVaultBytes !== undefined && (!isPositiveFiniteInt(maxVaultBytes) || maxVaultBytes > 1024 * 1024 * 1024)) invalid("obsidian.maxVaultBytes");
+    if (maxFileBytes !== undefined && (!isPositiveFiniteInt(maxFileBytes) || maxFileBytes > 16 * 1024 * 1024)) invalid("obsidian.maxFileBytes");
+    if ((maxFileBytes ?? DEFAULT_OBSIDIAN_MAX_FILE_BYTES) > (maxVaultBytes ?? DEFAULT_OBSIDIAN_MAX_VAULT_BYTES)) invalid("obsidian.maxFileBytes");
+    if (syncIntervalSec !== undefined && (!Number.isSafeInteger(syncIntervalSec) || syncIntervalSec < 0 || syncIntervalSec > 86_400)) {
+      invalid("obsidian.syncIntervalSec");
+    }
+  }
 }
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "::1", "localhost"]);
@@ -822,6 +894,8 @@ export function validateBotRuntimeConfig(config: BotRuntimeConfig): BotRuntimeCo
   if (config.computer !== undefined) {
     resolveBotComputerConfig(config);
   }
+
+  validateConnectorConfig(config);
 
   // Keep BOT_MODEL_INPUT_MODALITIES and BOT_REASONING_EFFORTS referenced for compile-time consistency
   void BOT_MODEL_INPUT_MODALITIES;

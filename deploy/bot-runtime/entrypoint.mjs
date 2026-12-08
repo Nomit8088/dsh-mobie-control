@@ -205,6 +205,7 @@ async function main() {
     cli: cliOptions,
     mcp: mcpOptions,
     mail: mailOptions,
+    connectorEncryptionKey: connectorKey,
     platformSync: {
       enabled: true,
       autoStart: true,

@@ -8,6 +8,7 @@ import { BOT_CAP_GOOGLE_CONNECTION, parseBotGoogleConnectionRequest, } from "./b
 import { BOT_CAP_CLI_CONNECTORS, isBotCliConnectorsContext, parseBotCliConnectionRequest, } from "./bot-cli-connectors.js";
 import { BOT_CAP_MCP_CONNECTIONS, isBotMcpConnectionsContext, parseBotMcpConnectionRequest, } from "./bot-mcp.js";
 import { BOT_CAP_MAIL_CONNECTION, isBotMailConnectionContext, parseBotMailConnectionRequest, } from "./bot-mail.js";
+import { BOT_CAP_CTEAM_CONNECTION, BOT_CAP_GITLAB_CONNECTION, BOT_CAP_OBSIDIAN_CONNECTION, parseBotCTeamConnectionRequest, parseBotGitLabConnectionRequest, parseBotObsidianConnectionRequest, } from "./bot-app-connections.js";
 import { BOT_CAP_COMPUTER, checkBotComputerStateFrame, isBotComputerContext, parseBotComputerControlArgs, parseBotComputerSettingsSetArgs, parseBotComputerStreamCloseArgs, } from "./bot-computer.js";
 import { BOT_CAP_TURN_SOURCES, isBotConnectorHints, isBotTurnSources, } from "./bot-turn-sources.js";
 import { platformParseData } from "./platform-data.js";
@@ -42,6 +43,9 @@ export const BOT_RPC_METHODS = [
     "bot/cli/connection",
     "bot/mcp/connection",
     "bot/mail/connection",
+    "bot/gitlab/connection",
+    "bot/cteam/connection",
+    "bot/obsidian/connection",
     "bot/computer/status",
     "bot/computer/stream/open",
     "bot/computer/stream/close",
@@ -290,7 +294,7 @@ const checkBotChatFeatures = v => platformExact(v, {
 const checkBotContextV1 = v => {
     if (!isPlainRecord(v))
         return false;
-    const { modelEfforts, selectedReasoningEffort, googleConnection, cliConnectors, mcpConnections, mailConnection, computer, chatFeatures, turnStatus, recentHistory, turnSources, memory, threadsSummary, agentProfile, skills, ...rest } = v;
+    const { modelEfforts, selectedReasoningEffort, googleConnection, cliConnectors, mcpConnections, mailConnection, gitlabConnection, cteamConnection, obsidianConnection, computer, chatFeatures, turnStatus, recentHistory, turnSources, memory, threadsSummary, agentProfile, skills, ...rest } = v;
     if (!checkBotContextBase(rest))
         return false;
     const context = rest;
@@ -301,6 +305,12 @@ const checkBotContextV1 = v => {
     if (Object.hasOwn(v, "mcpConnections") && (!context.negotiatedCaps.includes(BOT_CAP_MCP_CONNECTIONS) || !isBotMcpConnectionsContext(mcpConnections)))
         return false;
     if (Object.hasOwn(v, "mailConnection") && (!context.negotiatedCaps.includes(BOT_CAP_MAIL_CONNECTION) || !isBotMailConnectionContext(mailConnection)))
+        return false;
+    if (Object.hasOwn(v, "gitlabConnection") && (gitlabConnection !== true || !context.negotiatedCaps.includes(BOT_CAP_GITLAB_CONNECTION)))
+        return false;
+    if (Object.hasOwn(v, "cteamConnection") && (cteamConnection !== true || !context.negotiatedCaps.includes(BOT_CAP_CTEAM_CONNECTION)))
+        return false;
+    if (Object.hasOwn(v, "obsidianConnection") && (obsidianConnection !== true || !context.negotiatedCaps.includes(BOT_CAP_OBSIDIAN_CONNECTION)))
         return false;
     if (Object.hasOwn(v, "computer") && (!context.negotiatedCaps.includes(BOT_CAP_COMPUTER) || !isBotComputerContext(computer)))
         return false;
@@ -721,6 +731,16 @@ export function parseBotRpcArgs(method, rawArgs) {
             const request = parseBotMailConnectionRequest(args);
             if (!request)
                 throw new BotError("protocol/args-invalid", "invalid mail connection request");
+            return request;
+        }
+        case "bot/gitlab/connection":
+        case "bot/cteam/connection":
+        case "bot/obsidian/connection": {
+            const request = method === "bot/gitlab/connection" ? parseBotGitLabConnectionRequest(args)
+                : method === "bot/cteam/connection" ? parseBotCTeamConnectionRequest(args)
+                    : parseBotObsidianConnectionRequest(args);
+            if (!request)
+                throw new BotError("protocol/args-invalid", "invalid connector request");
             return request;
         }
         case "bot/computer/status":

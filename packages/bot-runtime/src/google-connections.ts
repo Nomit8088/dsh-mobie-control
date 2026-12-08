@@ -6,6 +6,7 @@ import {
   isBotGoogleAuthorizationUrl,
   isPlatformBase64url,
   isPublicPlatformOrigin,
+  type BotAuthEpoch,
   type BotGoogleAttemptState,
   type BotGoogleConnection,
   type BotGoogleConnectionRequest,
@@ -58,6 +59,15 @@ interface GoogleAttempt {
   verifier: string | null;
   status: BotGoogleAttemptState;
   readonly controller: AbortController;
+}
+
+export type BotConnectorActor = Pick<BotAuthenticatedSession, "nodeId" | "botId" | "accountId"> & {
+  readonly authEpoch: Pick<BotAuthEpoch, "account" | "node" | "botGrant">;
+};
+
+export interface BotConnectorExecutionOptions {
+  readonly signal?: AbortSignal;
+  readonly readOnlyOnly?: boolean;
 }
 
 export type BotGoogleToolRequest =
@@ -143,8 +153,8 @@ export class BotGoogleConnections {
     this.#attempts.clear();
   }
 
-  private accountKey(session: BotAuthenticatedSession): string {
-    return JSON.stringify([this.platformId, this.platformOrigin, session.nodeId, session.accountId]);
+  private accountKey(actor: BotConnectorActor): string {
+    return JSON.stringify([this.platformId, this.platformOrigin, actor.nodeId, actor.accountId]);
   }
 
   private owner(session: BotAuthenticatedSession): string {
@@ -180,17 +190,17 @@ export class BotGoogleConnections {
     this.store.write(key, row, { revision, sealed: Buffer.concat([iv, cipher.getAuthTag(), encrypted]).toString("base64url") });
   }
 
-  private currentEpoch(record: StoredConnection, session: BotAuthenticatedSession): boolean {
-    return record.accountEpoch === session.authEpoch.account && record.nodeEpoch === session.authEpoch.node;
+  private currentEpoch(record: StoredConnection, actor: BotConnectorActor): boolean {
+    return record.accountEpoch === actor.authEpoch.account && record.nodeEpoch === actor.authEpoch.node;
   }
 
-  private usable(record: StoredConnection, session: BotAuthenticatedSession): boolean {
-    return this.currentEpoch(record, session) && record.clientId === this.options.clientId && Boolean(record.refreshToken);
+  private usable(record: StoredConnection, actor: BotConnectorActor): boolean {
+    return this.currentEpoch(record, actor) && record.clientId === this.options.clientId && Boolean(record.refreshToken);
   }
 
-  private grantServices(record: StoredConnection, session: BotAuthenticatedSession): readonly BotGoogleService[] {
-    if (!this.currentEpoch(record, session)) return [];
-    const override = record.grants.find(item => item.botId === session.botId && item.epoch === session.authEpoch.botGrant);
+  private grantServices(record: StoredConnection, actor: BotConnectorActor): readonly BotGoogleService[] {
+    if (!this.currentEpoch(record, actor)) return [];
+    const override = record.grants.find(item => item.botId === actor.botId && item.epoch === actor.authEpoch.botGrant);
     if (!override) return record.services;
     return record.services.filter(service => override.services.includes(service));
   }
@@ -337,21 +347,25 @@ export class BotGoogleConnections {
   }
 
   availableServices(session: BotAuthenticatedSession): readonly BotGoogleService[] {
-    const key = this.accountKey(session);
+    return this.availableServicesForActor(session, () => this.assertAccess(session));
+  }
+
+  availableServicesForActor(actor: BotConnectorActor, assertAccess: () => void): readonly BotGoogleService[] {
+    assertAccess();
+    const key = this.accountKey(actor);
     try {
       const record = this.open(key, this.store.get(key));
-      return record && this.usable(record, session) ? this.grantServices(record, session) : [];
+      return record && this.usable(record, actor) ? this.grantServices(record, actor) : [];
     } catch {
       // A stranded Google credential must not make ordinary chat unavailable.
       return [];
     }
   }
 
-  private granted(session: BotAuthenticatedSession, key: string, service: BotGoogleService, expectedRevision?: number) {
-    this.assertAccess(session);
+  private granted(actor: BotConnectorActor, key: string, service: BotGoogleService, expectedRevision?: number) {
     const row = this.store.get(key);
     const record = this.open(key, row);
-    if (!record || !this.usable(record, session) || !this.grantServices(record, session).includes(service) ||
+    if (!record || !this.usable(record, actor) || !this.grantServices(record, actor).includes(service) ||
         (expectedRevision !== undefined && row.revision !== expectedRevision)) {
       throw new BotError("capability/unavailable", "Google access is unavailable for this Bot");
     }
@@ -383,17 +397,34 @@ export class BotGoogleConnections {
     return refresh;
   }
 
-  async execute(session: BotAuthenticatedSession, request: BotGoogleToolRequest, signal: AbortSignal) {
-    const key = this.accountKey(session);
-    const { service } = request;
-    const initial = this.granted(session, key, service);
+  execute(session: BotAuthenticatedSession, request: BotGoogleToolRequest, signal: AbortSignal) {
+    return this.executeForActor(session, request, () => this.assertAccess(session), { signal });
+  }
+
+  async executeForActor(
+    actor: BotConnectorActor,
+    input: BotGoogleToolRequest,
+    assertAccess: () => void,
+    options: BotConnectorExecutionOptions = {},
+  ) {
+    const request = { ...input };
+    if (options.readOnlyOnly && request.action !== "search" && request.action !== "read") {
+      throw new BotError("permission/denied", "Only Google search and read are available in scheduled turns");
+    }
+    const signal = options.signal ?? this.#shutdown.signal;
+    const key = this.accountKey(actor);
+    const checkGrant = (expectedRevision?: number) => {
+      assertAccess();
+      return this.granted(actor, key, request.service, expectedRevision);
+    };
+    const initial = checkGrant();
     const revision = initial.row.revision;
     let { record } = initial;
     signal.throwIfAborted();
     if (record.accessExpiresAt <= this.now() + REFRESH_MARGIN_MS) {
       await this.getRefresh(key, initial.row, record);
       signal.throwIfAborted();
-      ({ record } = this.granted(session, key, service, revision));
+      ({ record } = checkGrant(revision));
     }
     const invoke = () => {
       switch (request.action) {
@@ -414,14 +445,14 @@ export class BotGoogleConnections {
     } catch (error) {
       if (!(error instanceof GoogleApiError) || error.code !== "unauthorized") throw error;
       signal.throwIfAborted();
-      const current = this.granted(session, key, service, revision);
+      const current = checkGrant(revision);
       if (current.record.accessToken === record.accessToken) await this.getRefresh(key, current.row, current.record);
       signal.throwIfAborted();
-      ({ record } = this.granted(session, key, service, revision));
+      ({ record } = checkGrant(revision));
       result = await invoke();
     }
     signal.throwIfAborted();
-    this.granted(session, key, service, revision);
+    checkGrant(revision);
     return Array.isArray(result) ? result : result ? [result] : [];
   }
 }

@@ -1,0 +1,144 @@
+import { type BotCTeamConnectionRequest, type BotCTeamConnectionResponse, type BotGitLabConnectionRequest, type BotGitLabConnectionResponse, type BotObsidianConnection, type BotObsidianConnectionRequest, type BotObsidianConnectionResponse } from "@dsh-mobile/protocol";
+import type { AppConnectorAccess } from "./app-connector-access.ts";
+import type { BotAppConnector, BotAppConnectionStore, ConnectorCleanupTarget } from "./app-connection-store.ts";
+import { type BotRuntimeConfig } from "./config.ts";
+import { type ConnectorNetworkOptions } from "./connector-http.ts";
+import type { BotConnectorStatusItem } from "./connector-status.ts";
+import { type BotCTeamAction } from "./cteam-api.ts";
+import { type BotGitLabAction } from "./gitlab-api.ts";
+import { ObsidianVault } from "./obsidian-vault.ts";
+import type { BotSkillStore } from "./skill-store.ts";
+interface StoredConnection {
+    readonly accountEpoch: number;
+    readonly nodeEpoch: number;
+    readonly token: string;
+    readonly disabledBots: readonly string[];
+    readonly intranet: boolean;
+}
+type StoredObsidian = StoredConnection & Pick<BotObsidianConnection, "remoteUrl" | "branch" | "notesSubdir" | "skillsSubdir" | "writePolicy">;
+type ObsidianRead = {
+    readonly action: "list_tree" | "recent";
+    readonly prefix?: string;
+    readonly limit?: number;
+} | {
+    readonly action: "search";
+    readonly query: string;
+    readonly prefix?: string;
+    readonly limit?: number;
+} | {
+    readonly action: "read";
+    readonly paths: readonly string[];
+};
+type ObsidianWrite = {
+    readonly action: "create_note" | "append_note" | "update_note";
+    readonly path: string;
+    readonly content: string;
+};
+export declare class BotAppConnections {
+    #private;
+    private readonly config;
+    private readonly store;
+    private readonly skills;
+    private readonly maxPrivateSkills;
+    constructor(config: BotRuntimeConfig, store: BotAppConnectionStore, skills: BotSkillStore, maxPrivateSkills: number, key: Uint8Array, network?: Pick<ConnectorNetworkOptions, "resolve" | "dial"> & {
+        readonly obsidianVault?: ObsidianVault;
+    });
+    configured(kind: BotAppConnector): boolean;
+    private check;
+    private load;
+    private save;
+    private isIntranet;
+    private available;
+    private stamp;
+    private run;
+    private request;
+    private requireRevision;
+    gitlab(actor: AppConnectorAccess, args: BotGitLabConnectionRequest, outer?: AbortSignal): Promise<BotGitLabConnectionResponse>;
+    cteam(actor: AppConnectorAccess, args: BotCTeamConnectionRequest, outer?: AbortSignal): Promise<BotCTeamConnectionResponse>;
+    listGitlabForTools(actor: AppConnectorAccess): {
+        revision: number;
+        instances: {
+            instanceId: string;
+            alias: string | null;
+            host: string;
+        }[];
+    };
+    useGitlab(actor: AppConnectorAccess, action: BotGitLabAction, signal: AbortSignal, approval?: {
+        revision: number;
+    }): Promise<{
+        action: string;
+        items: {
+            kind: "project" | "file" | "issue" | "branch" | "tree_entry" | "commit" | "merge_request" | "pipeline" | "job" | "note" | "blob";
+            id?: string | number | undefined;
+            iid?: number | undefined;
+            projectId?: number | undefined;
+            title?: string | undefined;
+            path?: string | undefined;
+            state?: string | undefined;
+            excerpt?: string | undefined;
+            url?: string | undefined;
+            labels?: string[] | undefined;
+            ref?: string | undefined;
+            sha?: string | undefined;
+            size?: number | undefined;
+            sourceBranch?: string | undefined;
+            targetBranch?: string | undefined;
+            updatedAt?: string | undefined;
+            contentStatus?: "binary" | "text" | "too_large" | undefined;
+            contentTruncated?: boolean | undefined;
+            startLine?: number | undefined;
+        }[];
+        truncated: boolean;
+        nextPage?: number | undefined;
+    }>;
+    useCteam(actor: AppConnectorAccess, action: BotCTeamAction, signal: AbortSignal): Promise<{
+        action: "search_work_items" | "get_work_item_detail" | "lookup_by_code";
+        items: {
+            uuid: string;
+            code: string;
+            title?: string | undefined;
+            status?: string | undefined;
+            excerpt?: string | undefined;
+        }[];
+        truncated: boolean;
+    }>;
+    private serialized;
+    private gitRemote;
+    private syncSkills;
+    private refreshVault;
+    obsidian(actor: AppConnectorAccess, args: BotObsidianConnectionRequest, outer?: AbortSignal): Promise<BotObsidianConnectionResponse>;
+    obsidianForTools(actor: AppConnectorAccess): {
+        revision: number;
+        value: StoredObsidian;
+    } | null;
+    readVault(actor: AppConnectorAccess, args: ObsidianRead, signal: AbortSignal): Promise<{
+        entries: import("./obsidian-vault.ts").ObsidianVaultEntry[];
+        sync: "pending" | "conflict" | "synced" | "pushed" | "unchanged";
+        notes?: undefined;
+    } | {
+        entries: {
+            snippet: string;
+            path: string;
+            line: number;
+        }[];
+        sync: "pending" | "conflict" | "synced" | "pushed" | "unchanged";
+        notes?: undefined;
+    } | {
+        notes: {
+            content: string;
+            truncated: boolean;
+            path: string;
+            sizeBytes: number;
+            modifiedAt: number;
+        }[];
+        sync: "pending" | "conflict" | "synced" | "pushed" | "unchanged";
+        entries?: undefined;
+    }>;
+    writeVault(actor: AppConnectorAccess, args: ObsidianWrite, revision: number, approvalRequired: boolean, signal: AbortSignal): Promise<import("./obsidian-vault.ts").ObsidianVaultReceipt>;
+    status(actor: AppConnectorAccess, kind: BotAppConnector): BotConnectorStatusItem | undefined;
+    private eraseVault;
+    drainCleanups(): Promise<void>;
+    revoke(accountId: string, target: ConnectorCleanupTarget): Promise<void>;
+    close(): Promise<void>;
+}
+export {};

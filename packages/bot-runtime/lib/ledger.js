@@ -4,6 +4,7 @@ import { BotGoogleStore } from "./google-store.js";
 import { BotCliStore } from "./cli-store.js";
 import { BotMcpStore } from "./mcp-store.js";
 import { BotMailStore } from "./mail-store.js";
+import { BotAppConnectionStore } from "./app-connection-store.js";
 import { BotMemoryStore } from "./memory-store.js";
 import { BotSkillStore } from "./skill-store.js";
 import { BotThreadStore } from "./thread-store.js";
@@ -203,6 +204,7 @@ export class BotLedger {
     cli;
     mcp;
     mail;
+    appConnections;
     memories;
     threads;
     skills;
@@ -223,6 +225,7 @@ export class BotLedger {
         this.cli = new BotCliStore(this.#db);
         this.mcp = new BotMcpStore(this.#db);
         this.mail = new BotMailStore(this.#db);
+        this.appConnections = new BotAppConnectionStore(this.#db);
         this.memories = new BotMemoryStore(this.#db);
         this.threads = new BotThreadStore(this.#db);
         this.skills = new BotSkillStore(this.#db);
@@ -854,6 +857,7 @@ export class BotLedger {
                 upsertRev.run(rev.loginSessionId, rev.nodeId, rev.accountId, rev.operationId, rev.revokedAt, rev.retainUntil);
             }
             this.#db.prepare("DELETE FROM revoked_login_sessions WHERE retain_until <= ?").run(now);
+            options.onSaved?.();
         });
     }
     clearSignedPolicy(now = Date.now()) {

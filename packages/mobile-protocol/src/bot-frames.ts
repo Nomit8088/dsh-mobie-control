@@ -131,6 +131,11 @@ import {
   parseBotMailConnectionRequest,
 } from "./bot-mail.ts";
 import {
+  BOT_CAP_CTEAM_CONNECTION, BOT_CAP_GITLAB_CONNECTION, BOT_CAP_OBSIDIAN_CONNECTION,
+  type BotCTeamConnectionRequest, type BotGitLabConnectionRequest, type BotObsidianConnectionRequest,
+  parseBotCTeamConnectionRequest, parseBotGitLabConnectionRequest, parseBotObsidianConnectionRequest,
+} from "./bot-app-connections.ts";
+import {
   BOT_CAP_COMPUTER,
   type BotComputerControlArgs,
   type BotComputerSettingsSetArgs,
@@ -361,6 +366,9 @@ export interface BotRpcArgsMap {
   "bot/cli/connection": BotCliConnectionRequest;
   "bot/mcp/connection": BotMcpConnectionRequest;
   "bot/mail/connection": BotMailConnectionRequest;
+  "bot/gitlab/connection": BotGitLabConnectionRequest;
+  "bot/cteam/connection": BotCTeamConnectionRequest;
+  "bot/obsidian/connection": BotObsidianConnectionRequest;
   "bot/computer/status": Record<string, never>;
   "bot/computer/stream/open": Record<string, never>;
   "bot/computer/stream/close": BotComputerStreamCloseArgs;
@@ -409,6 +417,9 @@ export const BOT_RPC_METHODS: readonly BotRpcMethod[] = [
   "bot/cli/connection",
   "bot/mcp/connection",
   "bot/mail/connection",
+  "bot/gitlab/connection",
+  "bot/cteam/connection",
+  "bot/obsidian/connection",
   "bot/computer/status",
   "bot/computer/stream/open",
   "bot/computer/stream/close",
@@ -858,6 +869,9 @@ const checkBotContextV1: Check = v => {
     cliConnectors,
     mcpConnections,
     mailConnection,
+    gitlabConnection,
+    cteamConnection,
+    obsidianConnection,
     computer,
     chatFeatures,
     turnStatus,
@@ -875,6 +889,9 @@ const checkBotContextV1: Check = v => {
   if (Object.hasOwn(v, "cliConnectors") && (!context.negotiatedCaps.includes(BOT_CAP_CLI_CONNECTORS) || !isBotCliConnectorsContext(cliConnectors))) return false;
   if (Object.hasOwn(v, "mcpConnections") && (!context.negotiatedCaps.includes(BOT_CAP_MCP_CONNECTIONS) || !isBotMcpConnectionsContext(mcpConnections))) return false;
   if (Object.hasOwn(v, "mailConnection") && (!context.negotiatedCaps.includes(BOT_CAP_MAIL_CONNECTION) || !isBotMailConnectionContext(mailConnection))) return false;
+  if (Object.hasOwn(v, "gitlabConnection") && (gitlabConnection !== true || !context.negotiatedCaps.includes(BOT_CAP_GITLAB_CONNECTION))) return false;
+  if (Object.hasOwn(v, "cteamConnection") && (cteamConnection !== true || !context.negotiatedCaps.includes(BOT_CAP_CTEAM_CONNECTION))) return false;
+  if (Object.hasOwn(v, "obsidianConnection") && (obsidianConnection !== true || !context.negotiatedCaps.includes(BOT_CAP_OBSIDIAN_CONNECTION))) return false;
   if (Object.hasOwn(v, "computer") && (!context.negotiatedCaps.includes(BOT_CAP_COMPUTER) || !isBotComputerContext(computer))) return false;
   if (Object.hasOwn(v, "turnStatus") && (turnStatus !== true || !context.negotiatedCaps.includes(BOT_CAP_TURN_STATUS))) return false;
   if (Object.hasOwn(v, "recentHistory") && (recentHistory !== true || !context.negotiatedCaps.includes(BOT_CAP_RECENT_HISTORY))) return false;
@@ -1317,6 +1334,16 @@ export function parseBotRpcArgs<M extends BotRpcMethod>(method: M, rawArgs: unkn
     case "bot/mail/connection": {
       const request = parseBotMailConnectionRequest(args);
       if (!request) throw new BotError("protocol/args-invalid", "invalid mail connection request");
+      return request as BotRpcArgsMap[M];
+    }
+
+    case "bot/gitlab/connection":
+    case "bot/cteam/connection":
+    case "bot/obsidian/connection": {
+      const request = method === "bot/gitlab/connection" ? parseBotGitLabConnectionRequest(args)
+        : method === "bot/cteam/connection" ? parseBotCTeamConnectionRequest(args)
+        : parseBotObsidianConnectionRequest(args);
+      if (!request) throw new BotError("protocol/args-invalid", "invalid connector request");
       return request as BotRpcArgsMap[M];
     }
 

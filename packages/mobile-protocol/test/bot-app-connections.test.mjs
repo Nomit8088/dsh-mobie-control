@@ -1,0 +1,39 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  isBotVaultPath, parseBotCTeamConnectionResponse, parseBotGitLabConnectionResponse,
+  parseBotObsidianConnectionResponse, parseBotRpcArgs,
+} from "../lib/index.js";
+
+const instanceId = "0123456789abcdef0123456789abcdef";
+const credentials = { accessToken: "fixture-token" };
+
+test("new connector RPCs accept only each action's exact fields", () => {
+  const gitlab = { action: "connect", baseUrl: "https://forge.example.test", ...credentials, alias: "Fixture" };
+  assert.deepEqual(parseBotRpcArgs("bot/gitlab/connection", gitlab), gitlab);
+  assert.throws(() => parseBotRpcArgs("bot/gitlab/connection", { ...gitlab, accountId: "acc_other" }), { code: "protocol/args-invalid" });
+  assert.throws(() => parseBotRpcArgs("bot/gitlab/connection", { action: "toggle", instanceId, revision: 1, botEnabled: 1 }), { code: "protocol/args-invalid" });
+  assert.throws(() => parseBotRpcArgs("bot/cteam/connection", { action: "connect", userId: "reader", ...credentials, baseUrl: gitlab.baseUrl }), { code: "protocol/args-invalid" });
+  const vault = { action: "connect", remoteUrl: "https://notes.example.test/vault.git", branch: "main", ...credentials, notesSubdir: "笔记/工作" };
+  assert.deepEqual(parseBotRpcArgs("bot/obsidian/connection", vault), vault);
+  for (const remoteUrl of ["file:///repo", "ssh://git@example.test/vault.git", "http://notes.example.test/vault.git"]) {
+    assert.throws(() => parseBotRpcArgs("bot/obsidian/connection", { ...vault, remoteUrl }), { code: "protocol/args-invalid" });
+  }
+  for (const path of ["/notes", "../notes", "notes/%2e%2e", "notes\\x", "notes/.Git", "notes/.ＧＩＴ", "notes/.Obsidian", "notes/.. ", "notes/x：y"]) {
+    assert.equal(isBotVaultPath(path), false, path);
+  }
+});
+
+test("connector responses reject returned credentials and unexpected fields", () => {
+  const common = { revision: 1, state: "connected", botEnabled: true };
+  const gitlab = { ...common, instanceId, alias: null, baseUrl: "https://forge.example.test" };
+  const cteam = { ...common, userId: "reader" };
+  const vault = { ...common, remoteUrl: "https://notes.example.test/vault.git", branch: "main", notesSubdir: null, skillsSubdir: null, writePolicy: "always_ask" };
+  assert.notEqual(parseBotGitLabConnectionResponse({ action: "list", connections: [gitlab] }), null);
+  assert.equal(parseBotGitLabConnectionResponse({ action: "list", connections: [gitlab, gitlab] }), null);
+  assert.equal(parseBotGitLabConnectionResponse({ action: "view", connection: { ...gitlab, ...credentials } }), null);
+  assert.notEqual(parseBotCTeamConnectionResponse({ action: "connect", connection: cteam }), null);
+  assert.equal(parseBotCTeamConnectionResponse({ action: "connect", connection: { ...cteam, ...credentials } }), null);
+  assert.notEqual(parseBotObsidianConnectionResponse({ action: "sync", connection: vault, status: "conflict" }), null);
+  assert.equal(parseBotObsidianConnectionResponse({ action: "sync", connection: { ...vault, gitDirectory: "/tmp/vault" }, status: "synced" }), null);
+});

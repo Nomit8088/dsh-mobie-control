@@ -38,6 +38,12 @@ function renderCapabilityHint(nodeId, capabilities, active, showComputer = false
         ['Google 连接器', capabilities.googleConnector],
         ...(showComputer && capabilities.computer ? [['电脑控制（仅 Admin）', true]] : []),
     ];
+    if (capabilities.gitlabConnector !== undefined)
+        items.push(['GitLab 连接器', capabilities.gitlabConnector]);
+    if (capabilities.cteamConnector !== undefined)
+        items.push(['CTeam 连接器', capabilities.cteamConnector]);
+    if (capabilities.obsidianConnector !== undefined)
+        items.push(['Obsidian 连接器', capabilities.obsidianConnector]);
     const pills = items.map(([label, ready]) => `<span class="pill ${ready ? 'active' : ''}">${escape(label)}：${ready ? '就绪' : '未启用'}</span>`).join(' ');
     return `<div class="status-group" data-node-cap-hint="${escape(nodeId)}"${hiddenAttr}><small class="muted">节点物理能力：</small>${pills}</div>`;
 }
@@ -188,7 +194,9 @@ export function consoleAccountBots(context, accountId, view, options = {}) {
               ${permCheck('permSearch', '联网搜索与网页读取 (search)', 'DeepSeek 联网搜索与公开网页读取', perms.search)}
               ${permCheck('permBrowser', '受控只读浏览器 (browser)', '隔离 Chromium、截图与受控下载', perms.browser)}
               ${permCheck('permSchedules', '定时任务与审批 (schedules)', '创建/管理定时对话与后台唤醒', perms.schedules)}
-              ${permCheck('permConnectors', '外部连接器 (connectors)', '允许账号在 Bot 节点使用 GitHub、Google、飞书、企业微信与自定义远程 MCP', perms.connectors)}
+              ${permCheck('permConnectors', '连接器总开关 (connectors)', '允许账号使用 Bot 节点上的应用连接器与自定义远程 MCP', perms.connectors)}
+              ${permCheck('permEnterpriseConnectors', '企业连接器 (enterpriseConnectors)', '允许使用 CTeam，需同时开启连接器总开关', perms.enterpriseConnectors === true)}
+              ${permCheck('permIntranetConnectors', '内网连接器 (intranetConnectors)', '允许连接器访问节点明确放行的内网主机，需同时开启连接器总开关', perms.intranetConnectors === true)}
               ${computerPermHtml}
             </div>
           </fieldset>

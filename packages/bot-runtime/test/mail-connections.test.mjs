@@ -35,6 +35,8 @@ function createMockMailServers() {
   const drafts = [];
   const storedFlags = [];
   let expunged = 0;
+  let onList = () => {};
+  let connections = 0;
 
   const encodedSubject101 = `=?UTF-8?B?${Buffer.from("2026 发票报销单", "utf8").toString("base64")}?=`;
   const encodedFrom101 = `=?UTF-8?B?${Buffer.from("张三", "utf8").toString("base64")}?= <zhangsan@example.com>`;
@@ -124,6 +126,7 @@ function createMockMailServers() {
         } else if (rest.startsWith("ID ")) {
           send(`${tag} OK ID completed\r\n`);
         } else if (rest.startsWith("LIST ")) {
+          onList();
           send('* LIST (\\HasNoChildren) "/" "INBOX"\r\n');
           send('* LIST (\\Sent) "/" "&XfJT0ZAB-"\r\n');
           send('* LIST (\\Drafts) "/" "&g0l6P3ux-"\r\n');
@@ -257,7 +260,10 @@ function createMockMailServers() {
     drafts,
     storedFlags,
     getExpunged: () => expunged,
+    getConnections: () => connections,
+    onList: handler => { onList = handler; },
     connect: async ({ host, port }) => {
+      connections++;
       if (host === "imap.qq.com" && port === 993) return makeImapSocket();
       if (host === "smtp.qq.com" && port === 465) return makeSmtpSocket();
       throw new Error(`Unexpected endpoint ${host}:${port}`);
@@ -425,4 +431,58 @@ test("BotMailConnections encrypts QQ Mail credentials, verifies IMAP/SMTP, isola
     revision: afterFail.connection.revision,
   });
   assert.equal(disconnected.connection, null);
+});
+
+test("QQ Mail account actors honor live policy, current connection revision and a read-only tool schema", async t => {
+  const mock = createMockMailServers();
+  const ledger = new BotLedger(":memory:");
+  t.after(() => ledger.close());
+  const service = new BotMailConnections({ encryptionKey: Buffer.alloc(32, 5), connect: mock.connect },
+    ledger.mail, "platform", "https://cetus.example", () => {}, () => 1_000_000);
+  const connected = await service.request(account, {
+    action: "connect", provider: "qq", email: "123456@qq.com", authCode: "abcd1234efgh5678",
+  });
+  const actor = { nodeId: "node", botId: "second", accountId: "alice", authEpoch: { account: 1, node: 1, botGrant: 1 } };
+  let allowed = true;
+  const assertAccess = () => {
+    if (!allowed) throw new BotError("permission/denied");
+  };
+  const readOnlyOnly = true;
+  const signal = new AbortController().signal;
+  const execute = (request, signal) => service.executeForActor(actor, request, assertAccess, { signal, readOnlyOnly });
+  const available = provider => service.isAvailableForActor(actor, provider, assertAccess);
+  const { bot_mail: tool } = createMailConnectorTools({
+    scope: actor, ledger, mail: { providers: ["qq"], isAvailable: available, execute },
+    signal, now: () => 1_000_000, readOnlyOnly,
+  });
+
+  assert.equal(available("qq"), true);
+  assert.equal(service.isAvailableForActor({ ...actor, accountId: "bob" }, "qq", assertAccess), false);
+  assert.equal(service.isAvailableForActor({ ...actor, authEpoch: { ...actor.authEpoch, account: 2 } }, "qq", assertAccess), false);
+  assert.equal(tool.inputSchema.safeParse({ action: "list" }).success, true);
+  assert.equal(tool.inputSchema.safeParse({ action: "list", to: "user@qq.com" }).success, false);
+  const initialConnects = mock.getConnections();
+  for (const action of ["send", "create_draft", "mark_read", "mark_unread", "delete"]) {
+    assert.equal(tool.inputSchema.safeParse({ action }).success, false);
+    const invalidToolCall = await tool.execute({ action });
+    assert.notEqual(invalidToolCall.status, "ok");
+    await assert.rejects(execute({ action, provider: "qq" }, signal), { code: "permission/denied" });
+  }
+  assert.equal(mock.getConnections(), initialConnects);
+  assert.equal((await tool.execute({ action: "list_folders" })).status, "ok");
+  assert.match((await tool.execute({ action: "read", uid: 101 })).detail.body, /本月发票明细/);
+
+  const folders = { action: "list_folders", provider: "qq" };
+  mock.onList(() => { allowed = false; });
+  await assert.rejects(execute(folders, signal), { code: "permission/denied" });
+  assert.throws(() => available("qq"), { code: "permission/denied" });
+
+  allowed = true;
+  let disconnect;
+  mock.onList(() => {
+    disconnect = service.request(account, { action: "disconnect", provider: "qq", revision: connected.connection.revision });
+  });
+  await assert.rejects(execute(folders, signal), { code: "capability/unavailable" });
+  assert.equal((await disconnect).connection, null);
+  assert.equal(available("qq"), false);
 });

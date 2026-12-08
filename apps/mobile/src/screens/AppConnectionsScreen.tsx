@@ -8,17 +8,20 @@ import {
   type BotCliConnection,
   type BotCliConnector,
   type BotContextV1,
+  type BotCTeamConnection,
+  type BotGitLabConnection,
   type BotGoogleConnection,
   type BotGoogleService,
   type BotMailConnection,
   type BotMailProvider,
   type BotMcpServer,
+  type BotObsidianConnection,
 } from "@dsh-mobile/protocol";
 
 import type { PlatformAccountClient } from "../agent/platform-account.ts";
 import type { PlatformSessionRecord } from "../contracts/platform-session.ts";
 import { useAppStore } from "../store/AppStoreProvider.tsx";
-import type { BotStore, BotStoreSnapshot } from "../store/bot-store.ts";
+import type { BotAppConnector, BotStore, BotStoreSnapshot } from "../store/bot-store.ts";
 import { ConnectorIcon, type ConnectorIconKind } from "../ui/codex/ConnectorIcon.tsx";
 import { ActionButton, Hint, text } from "../ui/codex/Primitives.tsx";
 import { SearchField } from "../ui/codex/SearchField.tsx";
@@ -31,6 +34,8 @@ import {
   type ConnectionBotTarget,
   type GoogleAppScreenId,
 } from "./bot-connector-types.ts";
+import { BotAppConnectionScreen } from "./BotAppConnectionScreen.tsx";
+import { BOT_APP_CONNECTOR_CATALOG, isBotAppConnector, visibleBotAppConnectors } from "./bot-app-connector-catalog.ts";
 import { BotCliConnectionScreen } from "./BotCliConnectionScreen.tsx";
 import { BotGoogleConnectionScreen } from "./BotGoogleConnectionScreen.tsx";
 import { BotMailConnectionScreen } from "./BotMailConnectionScreen.tsx";
@@ -87,6 +92,15 @@ type BuiltinAppEntry =
       readonly title: string;
       readonly subtitle: string;
       readonly group: "办公效率";
+      readonly keywords: string;
+    }
+  | {
+      readonly id: BotAppConnector;
+      readonly kind: "app";
+      readonly icon: BotAppConnector;
+      readonly title: string;
+      readonly subtitle: string;
+      readonly group: "办公效率" | "开发";
       readonly keywords: string;
     };
 
@@ -182,11 +196,11 @@ function pickTransportTarget(
   snapshot: BotStoreSnapshot | null,
   preferred?: ConnectionBotTarget,
 ): ConnectionBotTarget | null {
-  if (!snapshot) return preferred ?? null;
-  if (snapshot.active && (!preferred || snapshot.active.nodeId === preferred.nodeId)) {
+  if (preferred) return preferred;
+  if (!snapshot) return null;
+  if (snapshot.active) {
     return { nodeId: snapshot.active.nodeId, botId: snapshot.active.botId, displayName: snapshot.active.displayName };
   }
-  if (preferred) return preferred;
   const readyPersonal = (snapshot.personal.directory?.bots ?? []).find(item => item.state === "ready");
   if (readyPersonal) {
     return { nodeId: readyPersonal.nodeId, botId: readyPersonal.botId, displayName: readyPersonal.displayName };
@@ -202,7 +216,7 @@ export function BotConnectorSettingsRows({ onOpen }: { onOpen: (route: BotConnec
   return (
     <SheetRow
       title="连接应用"
-      note="账号级共享 · 邮箱、办公、开发与精选 MCP"
+      note="管理账号连接和此 Bot 的应用权限"
       onPress={() => onOpen({})}
     />
   );
@@ -255,11 +269,21 @@ export function AppConnectionsModal({ client, target, initialConnectorId, onClos
   if (!session || scope !== openedScope) return null;
 
   const pageKey = JSON.stringify([registration?.registrationId, registration?.epoch, resolvedTarget?.nodeId, resolvedTarget?.botId, selectedPage]);
+  const active = botSnapshot?.active;
+  const context = active && resolvedTarget && active.nodeId === resolvedTarget.nodeId && active.botId === resolvedTarget.botId
+    && active.connectionState === "connected" ? active.context : null;
+  const cteamAuthorized = !!context && isCurrent() && botStore?.isCurrentAppConnection("cteam", context) === true;
   const closeSubPage = () => {
     if (initialConnectorId) onClose();
     else setSelectedPage(null);
   };
 
+  if (resolvedTarget && isBotAppConnector(selectedPage) && (selectedPage !== "cteam" || cteamAuthorized)) {
+    return (
+      <BotAppConnectionScreen key={`${pageKey}:${context?.leaseId ?? "offline"}`} kind={selectedPage}
+        store={botStore ?? null} context={isCurrent() ? context : null} isCurrent={isCurrent} botName={target?.displayName} onClose={closeSubPage} />
+    );
+  }
   if (resolvedTarget && (selectedPage === "github" || selectedPage === "feishu" || selectedPage === "wecom")) {
     return (
       <BotCliConnectionScreen
@@ -341,7 +365,15 @@ interface HubSummary {
   readonly google: BotGoogleConnection | null;
   readonly mail: readonly BotMailConnection[];
   readonly mcp: readonly BotMcpServer[];
+  readonly gitlab: readonly BotGitLabConnection[];
+  readonly cteam: BotCTeamConnection | null;
+  readonly obsidian: BotObsidianConnection | null;
+  readonly context: BotContextV1 | null;
 }
+
+const EMPTY_SUMMARY: HubSummary = {
+  loading: false, context: null, cli: [], google: null, mail: [], mcp: [], gitlab: [], cteam: null, obsidian: null,
+};
 
 function hostSummary(rawUrl: string): string {
   try {
@@ -363,7 +395,7 @@ function ConnectorHubScreen({ store, target, onOpenConnector, isCurrent, onClose
   const fonts = useCodexFonts();
   const [query, setQuery] = useState("");
   const [category, setCategory] = useState<CategoryId>("all");
-  const [summary, setSummary] = useState<HubSummary>({ loading: false, cli: [], google: null, mail: [], mcp: [] });
+  const [loadedSummary, setSummary] = useState(EMPTY_SUMMARY);
   const [refreshTick, setRefreshTick] = useState(0);
 
   const getActive = useCallback(() => {
@@ -374,21 +406,27 @@ function ConnectorHubScreen({ store, target, onOpenConnector, isCurrent, onClose
   const active = useSyncExternalStore(store?.subscribe ?? noSubscription, getActive);
   const context: BotContextV1 | null = active?.connectionState === "connected" ? active.context : null;
   const isConnecting = active?.connectionState === "connecting" || active?.connectionState === "reconnecting";
+  const current = !!context && isCurrent();
+  const summary = current && loadedSummary.context === context ? loadedSummary : EMPTY_SUMMARY;
+  const cteamAuthorized = current && store?.isCurrentAppConnection("cteam", context) === true;
 
   useEffect(() => {
-    if (!store || !context) {
-      setSummary({ loading: false, cli: [], google: null, mail: [], mcp: [] });
+    if (!store || !context || !isCurrent()) {
+      setSummary(EMPTY_SUMMARY);
       return;
     }
     const controller = new AbortController();
     const { signal } = controller;
-    setSummary(prev => ({ ...prev, loading: true }));
+    setSummary(prev => ({ ...(prev.context === context ? prev : EMPTY_SUMMARY), context, loading: true }));
     void (async () => {
       const tasks: Array<Promise<void>> = [];
       let cli: readonly BotCliConnection[] = [];
       let google: BotGoogleConnection | null = null;
       let mail: readonly BotMailConnection[] = [];
       let mcp: readonly BotMcpServer[] = [];
+      let gitlab: readonly BotGitLabConnection[] = [];
+      let cteam: BotCTeamConnection | null = null;
+      let obsidian: BotObsidianConnection | null = null;
 
       if (store.isCurrentCliConnection(context)) {
         tasks.push(
@@ -418,9 +456,21 @@ function ConnectorHubScreen({ store, target, onOpenConnector, isCurrent, onClose
             .catch(() => {}),
         );
       }
+      if (store.isCurrentAppConnection("gitlab", context)) {
+        tasks.push(store.gitlabConnection(context, { action: "list" }, signal)
+          .then(result => { if (result.action === "list") gitlab = result.connections; }).catch(() => {}));
+      }
+      if (store.isCurrentAppConnection("cteam", context)) {
+        tasks.push(store.cteamConnection(context, { action: "view" }, signal)
+          .then(result => { cteam = result.connection; }).catch(() => {}));
+      }
+      if (store.isCurrentAppConnection("obsidian", context)) {
+        tasks.push(store.obsidianConnection(context, { action: "view" }, signal)
+          .then(result => { obsidian = result.connection; }).catch(() => {}));
+      }
       await Promise.all(tasks);
       if (!signal.aborted && isCurrent()) {
-        setSummary({ loading: false, cli, google, mail, mcp });
+        setSummary({ loading: false, context, cli, google, mail, mcp, gitlab, cteam, obsidian });
       }
     })();
     return () => controller.abort();
@@ -431,6 +481,13 @@ function ConnectorHubScreen({ store, target, onOpenConnector, isCurrent, onClose
 
   function appStatus(app: BuiltinAppEntry): ItemStatus {
     if (!context) return "connecting";
+    if (app.kind === "app") {
+      if (!current || !store?.isCurrentAppConnection(app.id, context)) return "unavailable";
+      const states = app.id === "gitlab" ? summary.gitlab : [summary[app.id]];
+      if (states.some(item => item?.state === "connected")) return "connected";
+      if (states.some(item => item?.state === "reauthorize")) return "reauthorize";
+      return summary.loading ? "loading" : "disconnected";
+    }
     if (app.kind === "google") {
       if (context.googleConnection !== true || !context.negotiatedCaps.includes(BOT_CAP_GOOGLE_CONNECTION)) {
         return "unavailable";
@@ -478,7 +535,10 @@ function ConnectorHubScreen({ store, target, onOpenConnector, isCurrent, onClose
     return map;
   }, [summary.mcp]);
 
-  const resolvedBuiltins = BUILTIN_APPS.map(app => ({ app, status: appStatus(app) }));
+  const appEntries = visibleBotAppConnectors(cteamAuthorized).map((id): BuiltinAppEntry => ({
+    id, kind: "app", icon: id, ...BOT_APP_CONNECTOR_CATALOG[id],
+  }));
+  const resolvedBuiltins = [...BUILTIN_APPS, ...appEntries].map(app => ({ app, status: appStatus(app) }));
   const resolvedPresets = MCP_PRESETS.map(preset => {
     const server = mcpByNormalizedUrl.get(normalizeMcpUrl(preset.url));
     return { preset, server, status: presetStatus(preset, server) };
@@ -493,7 +553,8 @@ function ConnectorHubScreen({ store, target, onOpenConnector, isCurrent, onClose
   const matchesSearch = (haystack: string) => !needle || haystack.toLowerCase().includes(needle);
 
   const visibleBuiltins = resolvedBuiltins.filter(({ app, status }) => {
-    if (!matchesSearch(`${app.title} ${app.subtitle} ${app.group} ${app.keywords}`)) return false;
+    const gitlabInstances = app.id === "gitlab" ? summary.gitlab.map(item => `${item.alias ?? ""} ${item.baseUrl}`).join(" ") : "";
+    if (!matchesSearch(`${app.title} ${app.subtitle} ${app.group} ${app.keywords} ${gitlabInstances}`)) return false;
     if (category === "mcp") return false;
     if (category === "connected") return status === "connected";
     if (category === "办公效率" || category === "开发") return app.group === category;
@@ -528,6 +589,7 @@ function ConnectorHubScreen({ store, target, onOpenConnector, isCurrent, onClose
   };
 
   const openConnector = (id: BotConnectorScreenId) => {
+    if (id === "cteam" && (!context || !isCurrent() || !store?.isCurrentAppConnection("cteam", context))) return;
     Keyboard.dismiss();
     onOpenConnector(id);
   };

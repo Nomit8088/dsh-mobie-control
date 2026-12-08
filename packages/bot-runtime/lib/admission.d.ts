@@ -66,6 +66,9 @@ export interface PolicyApplyDiff {
     readonly revokedAccounts: readonly string[];
     readonly schedulesDisabledAccounts: readonly string[];
     readonly computerDisabledAccounts: readonly string[];
+    readonly connectorsDisabledAccounts: readonly string[];
+    readonly enterpriseConnectorsDisabledAccounts: readonly string[];
+    readonly intranetConnectorsDisabledAccounts: readonly string[];
     readonly revokedRegistrations: ReadonlyArray<{
         readonly accountId: string;
         readonly registrationId: string;
@@ -87,7 +90,7 @@ export interface BotAdmissionControllerOptions {
         search: boolean;
         read: boolean;
     };
-    readonly getSkillContext?: (scope: BotActorScope) => {
+    readonly getSkillContext?: (scope: BotActorScope, authEpoch: BotAuthEpoch, caps: readonly string[]) => {
         readonly maxPrivateSkills: number;
         readonly publicCount: number;
         readonly privateCount: number;
@@ -225,7 +228,8 @@ export declare class BotAdmissionController {
     describeChatFeatures(bot: EffectiveBotDefinition, scope: BotActorScope): BotChatFeatures;
     getActiveTurnSnapshot(botId: string, accountId: string): BotActiveTurnSnapshot | null;
     getMemoryMaxPerScope(): number;
-    getSkillContextCounts(scope: BotActorScope): {
+    supportsSkills(): boolean;
+    getSkillContextCounts(scope: BotActorScope, authEpoch: BotAuthEpoch, caps: readonly string[]): {
         readonly maxPrivateSkills: number;
         readonly publicCount: number;
         readonly privateCount: number;

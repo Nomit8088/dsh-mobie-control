@@ -80,7 +80,7 @@
 
 ## 节点侧应用连接器与自定义远程 MCP
 
-所有外部应用连接器与自定义远程 MCP 均在 Bot 节点本地运行和加密保存，与 Gateway 零耦合（Gateway 仅维护账号级 `connectors` 功能总开关）。用户在 App 中完成授权登录后，登录态在当前账号的本节点全部 Bot 间共享并自动启用，支持为单只 Bot 单独关闭。连接器与自定义 MCP 均支持读写操作且不触发写审批卡片。
+Bot 节点负责连接器和远程 MCP 的凭据与执行。Gateway 通过账号策略下发 `connectors` 总开关及可选的 `enterpriseConnectors`、`intranetConnectors`。用户授权后，连接默认对该账号在本节点的全部 Bot 生效，支持单 Bot 开关的连接可单独关闭。以下各节说明交互回合的读写权限。无人值守任务遵循[只读工具白名单](../../docs/bot/architecture.md#133-无人值守定时任务)。
 
 ### GitHub（`gh` CLI）
 
@@ -114,6 +114,61 @@
 - 节点默认开启用户自定义远程 HTTPS MCP（单账号默认最多 16 个，可用 `BOT_MCP_MAX_SERVERS` 调整或 `BOT_MCP_DISABLED=1` 关闭），凭据以 AES-256-GCM 加密保存在 `ledger.sqlite`。
 - 支持 `none`、`bearer`、`headers` 与 **OAuth 2.1**（PKCE S256 + RFC 9728 / RFC 8414 自动发现 + RFC 7591 动态注册（按服务端能力自动选用 `none` / `client_secret_post`）+ SEP-991 CIMD，自动刷新令牌）。需启用远程 MCP OAuth 时，在反代暴露 `/oauth/mcp/callback`（关闭访问日志）与 `/oauth/mcp/client-metadata.json`（见 [Caddyfile.bot.example](./Caddyfile.bot.example)）。App 内置 Notion、Atlassian、Linear、Vercel、Cloudflare、Sentry、Supabase、Context7 与 DeepWiki 一键预设。
 - 所有远程 MCP 均强制 HTTPS 并经过 DNS 与反 SSRF 校验（禁止 loopback / 私网 / 元数据地址）。连接就绪后自动发现并挂载该 MCP 的全部读写工具（`mcp_<slug>_<tool>`）。[App 使用](../../docs/app/usage.md#连接应用)
+
+### GitLab、CTeam 与 Obsidian
+
+在 `bots.json` 的顶层按需配置 `gitlab`、`cteam`、`obsidian`。连接凭据由用户在 App 提交，节点复用 `BOT_CONNECTOR_ENCRYPTION_KEY_FILE`，未设置时使用 `<dataDir>/connector-master.key`。在 Gateway 账号详情开启 `connectors`，CTeam 同时开启 `enterpriseConnectors`，私有路由同时开启 `intranetConnectors`。节点准备就绪后，查看「Bot 与节点」中的 GitLab、CTeam、Obsidian 能力报告。[平台权限](../../docs/shared/platform.md#应用连接器与节点边界)
+
+- `gitlab.enabled` 开启 GitLab REST 连接器。`gitlab.maxInstancesPerAccount` 默认 `4`，可设 `1–16`。用户在 App 提供实例基址和访问令牌，可分别配置多个实例。对只读用途使用只读令牌，需启用交互写入时由实例另授最小必要权限。
+- 节点须同时配置 `cteam.enabled: true`、`cteam.baseUrl` 和有效的 `cteam.openApi` 映射，才会上报 CTeam 能力。仓库与公开资料未提供可核实的 CTeam 厂商接口契约，部署方须依据目标服务的实际文档填写映射。用户只提交访问令牌和 `userId`，节点固定请求目标和映射，以 `X-DEVOPS-ACCESS-TOKEN` 传递令牌，按映射将名为 `userId` 的参数放入 query 或 JSON body。搜索、详情的 `GET` 参数必须位于 query 或映射允许的 path，`POST` 只用来调用文档明确标注的读取操作。连接测试用 `probeQuery` 发起限 1 条的搜索。详情 UUID 为 32 位十六进制。工作项编号查询先搜索并匹配确切编号，再读取详情。[CTeam 映射定义](../../packages/bot-runtime/src/cteam-api.ts)
+- `obsidian.enabled` 开启 Vault 连接器。镜像包含 Git，独立运行时需在 POSIX 环境提供支持 `http.curloptResolve` 的 Git，`obsidian.gitBinaryPath` 可指定绝对路径。用户提供 HTTPS 仓库 URL、分支和支持 `oauth2:<token>` Basic 认证的访问令牌。可设 `maxVaultBytes`、`maxFileBytes`、`syncIntervalSec`，默认分别为 100 MiB、2 MiB 和 60 秒。间隔限制按需读取触发的同步频率，设为 `0` 时每次读取可同步。手动同步主动检查远端和冲突。Vault 存在节点数据卷内，按账号隔离。Git 运行在独立编译 worker，命令超时 90 秒、Obsidian 操作超时 110 秒，证书与主机名校验和已核验 DNS 地址绑定。更新只允许快进，推送拒绝强制覆盖。[镜像](Dockerfile) · [Vault 架构](../../docs/bot/architecture.md#132-obsidian-vault-与-skills)
+
+默认公网路由只接受 HTTPS/443。`intranetHostAllowlist` 按精确的小写 DNS 主机、端口和 `allowedConnectors` 匹配，可选类型为 `gitlab`、`cteam`。规则命中后，即使目标解析到公网 IP，也需要账号开启 `intranetConnectors`。省略 `ports` 时默认 `[443]`，设置 `allowHttp: true` 后默认 `[80, 443]`。GitLab 与 CTeam 的白名单 HTTP 须显式允许，会明文传递令牌。Obsidian 始终用 HTTPS，并匹配 `gitlab` 类。白名单允许的 DNS 私有地址仅限 RFC 1918 与 IPv6 ULA（排除 Tailnet），所有重定向均拒绝。该配置只用于这三种连接器，公开网页、浏览器与 MCP 的出站规则各自独立。HTTPS 目标的证书须被节点信任并匹配目标主机名。[出站安全模型](../../docs/shared/security.md#phase-2-连接器出站与无人值守边界)
+
+下列 `bots.json` 片段中的域名、路由、探测词与字段均为测试夹具占位符，供核对配置形状。部署时根据实际服务契约与批准的出站目标替换。
+
+```json
+{
+  "intranetHostAllowlist": [
+    { "host": "cteam.fixture.example", "ports": [443], "allowedConnectors": ["cteam"] },
+    { "host": "git.fixture.example", "ports": [443], "allowedConnectors": ["gitlab"] }
+  ],
+  "gitlab": { "enabled": true, "maxInstancesPerAccount": 4 },
+  "cteam": {
+    "enabled": true,
+    "baseUrl": "https://cteam.fixture.example",
+    "openApi": {
+      "probeQuery": "fixture-probe",
+      "search": {
+        "method": "POST",
+        "segments": ["fixtures", "work-items", "search"],
+        "userId": "query",
+        "query": { "in": "body", "name": "text" },
+        "limit": { "in": "body", "name": "take" },
+        "items": ["payload", "results"],
+        "success": { "path": ["ok"], "equals": true }
+      },
+      "detail": {
+        "method": "GET",
+        "segments": ["fixtures", "work-items", "{key}"],
+        "userId": "query",
+        "uuid": { "in": "path", "name": "key" },
+        "item": ["payload"]
+      },
+      "fields": {
+        "uuid": ["key"],
+        "code": ["reference"],
+        "title": ["content", "title"],
+        "status": ["stage"],
+        "description": ["content", "description"]
+      }
+    }
+  },
+  "obsidian": { "enabled": true, "gitBinaryPath": "/usr/bin/git" }
+}
+```
+
+`search.items` 和 `detail.item` 是从 JSON 根定位列表与详情的路径，空数组指根对象。`fields.uuid` 和 `fields.code` 必填且使用不同路径，标题、状态、说明可选。两个操作的 `success` 可选，配置后要求指定字段与 `equals` 严格相等。详情 UUID 也可按契约绑定到 query 或 JSON body。使用 path 时，路由须恰好包含一个对应占位段。[夹具](../../packages/bot-runtime/test/cteam-api.test.mjs)
 
 ## Admin 专属 Mac mini 宿主机电脑控制桥接（可选）
 

@@ -718,6 +718,49 @@ function safeHostOf(rawUrl: string): string {
   }
 }
 
+const GITLAB_WRITE_ACTION_LABELS: Readonly<Record<string, string>> = {
+  create_issue: "创建议题",
+  comment_issue: "评论议题",
+  update_issue: "更新议题",
+  create_merge_request: "创建合并请求",
+  comment_merge_request: "评论合并请求",
+  update_merge_request: "更新合并请求",
+};
+
+const OBSIDIAN_WRITE_ACTION_LABELS: Readonly<Record<string, string>> = {
+  create_note: "创建笔记",
+  append_note: "追加笔记内容",
+  update_note: "更新笔记",
+};
+
+function connectorWriteRows(tool: string, args: Record<string, unknown>): ConfirmationFieldRow[] {
+  const request = args.request && typeof args.request === "object" && !Array.isArray(args.request)
+    ? args.request as Record<string, unknown> : args;
+  const rows: ConfirmationFieldRow[] = [];
+  const add = (label: string, value: unknown) => {
+    const rendered = asString(value);
+    if (rendered) rows.push({ label, value: rendered.length <= 280 ? rendered : `${rendered.slice(0, 280)}…` });
+  };
+  const action = asString(request.action) ?? "";
+  if (tool === "bot_gitlab_write") {
+    add("操作", Object.hasOwn(GITLAB_WRITE_ACTION_LABELS, action) ? GITLAB_WRITE_ACTION_LABELS[action] : "写入 GitLab");
+    add("项目", request.projectId ?? request.project);
+    add("实例 ID", request.instanceId);
+    add("项目内编号", request.iid);
+    add("标题", request.title);
+    add("来源分支", request.sourceBranch);
+    add("目标分支", request.targetBranch);
+    add("状态", request.state === "opened" ? "打开" : request.state === "closed" ? "关闭" : undefined);
+    if (Array.isArray(request.labels)) add("标签", request.labels.length ? request.labels.join("、") : "清空标签");
+    add("正文预览", request.body ?? request.description);
+  } else {
+    add("操作", Object.hasOwn(OBSIDIAN_WRITE_ACTION_LABELS, action) ? OBSIDIAN_WRITE_ACTION_LABELS[action] : "写入 Obsidian");
+    add("笔记路径", request.path);
+    add("正文预览", request.content);
+  }
+  return rows;
+}
+
 export function formatBotConfirmation(confirmation: BotPendingConfirmation): FormattedBotConfirmation {
   const args = confirmation.argsPreview ?? {};
   const tool = confirmation.toolName.toLowerCase();
@@ -728,6 +771,17 @@ export function formatBotConfirmation(confirmation: BotPendingConfirmation): For
     if (Object.keys(args).length > 0) rawJson = JSON.stringify(args, null, 2);
   } catch {
     rawJson = undefined;
+  }
+
+  if (tool === "bot_gitlab_write" || tool === "bot_obsidian_write") {
+    const service = tool === "bot_gitlab_write" ? "GitLab" : "Obsidian";
+    return {
+      title: `确认写入 ${service}`,
+      approveLabel: "允许写入",
+      confirmAgainLabel: "再次点击 · 确认写入",
+      rows: connectorWriteRows(tool, args),
+      ...(rawJson ? { rawJson } : {}),
+    };
   }
 
   if (tool === "bot_computer_exec" || tool.includes("computer_exec")) {
