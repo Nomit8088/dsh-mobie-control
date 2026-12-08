@@ -2,7 +2,14 @@
 
 Cetus 是一个面向 DSH 工作台和个人 Bot 的 Android 客户端。你可以用手机继续电脑上的 DSH 会话、处理审批与提问、查看交付文件，也可以创建有独立话题、记忆和应用连接的个人 Bot。账号、手机登记和资源授权由 Gateway 统一管理，工作台和 Bot 会话各自直连对应的服务。
 
-[快速开始](#快速开始) · [主要功能](#主要功能) · [系统架构](#系统架构) · [仓库结构](#仓库结构) · [部署与接入](#部署与接入) · [开发与验证](#开发与验证) · [版本与发布](#版本与发布) · [验收状态](#验收状态)
+[界面预览](#界面预览) · [快速开始](#快速开始) · [主要功能](#主要功能) · [系统架构](#系统架构) · [仓库结构](#仓库结构) · [部署与接入](#部署与接入) · [开发与验证](#开发与验证) · [版本与发布](#版本与发布) · [验收状态](#验收状态)
+
+## 界面预览
+
+| DSH 工作台 | 个人 Bot 与 Mac 审批 |
+| :---: | :---: |
+| <a href="docs/images/readme/android-workbench-preview.webp"><img src="docs/images/readme/android-workbench-preview.webp" width="270" alt="DSH 工作台中的电脑切换、待审批事项、待回答问题和会话列表"></a> | <a href="docs/images/readme/android-bot-mac-approval.webp"><img src="docs/images/readme/android-bot-mac-approval.webp" width="251" alt="Android 上的个人 Bot 对话，显示待审批的 Mac 命令及虚拟副屏预览"></a> |
+| 浏览器预览，使用示例会话 | Android 真机截图，名称和命令已脱敏 |
 
 ## 快速开始
 
@@ -92,6 +99,10 @@ flowchart LR
 | [deploy](deploy) · [tools](tools) | Gateway 与 Bot 部署资产，以及构建、宿主探针、联调、文档校验和发布工具。 | [部署手册](deploy/README.md) · [工具归属](docs/shared/architecture.md#工具归属) |
 
 ## 部署与接入
+
+Gateway 管理台的「拓扑关系」可查看手机登记、账号和 DSH 实例的关联，以及授权已生效或仍在等待 Bridge 同步的状态。截图中的账号、手机和部分实例名称已脱敏。
+
+[![Gateway 管理台的实例访问拓扑，显示手机登记、账号和 DSH 实例之间的授权关系](docs/images/readme/gateway-topology.webp)](docs/images/readme/gateway-topology.webp)
 
 | 使用场景 | 需要的服务 |
 | --- | --- |
