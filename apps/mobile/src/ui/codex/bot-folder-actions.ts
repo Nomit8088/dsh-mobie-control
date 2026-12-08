@@ -41,6 +41,8 @@ export function botFolderMoveAction(
       close();
       void prefsStore.createFolder(name, key).then(result => {
         onToast?.(result.ok ? botMovedToast(name) : folderNameErrorLabel(result.error), result.ok ? "info" : "warn");
+      }, () => {
+        onToast?.("无法创建分组，请重试", "error");
       });
     },
   };

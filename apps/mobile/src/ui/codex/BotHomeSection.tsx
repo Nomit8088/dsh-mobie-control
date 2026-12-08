@@ -6,7 +6,7 @@ import { folderNameErrorLabel, projectBotFolders } from "../../store/bot-folders
 import { resolveBotAppearance, type BotAppearance } from "../../theme/bot-appearance.ts";
 import { canCreatePersonalBot, type BotMessagePreview, type BotStore, type BotStoreSnapshot } from "../../store/bot-store.ts";
 import type { CachedBotSummary } from "../../store/bot-cache.ts";
-import { PersonalBotSettings, type PersonalBotSettingsPage } from "../../screens/PersonalBotSettings.tsx";
+import { PersonalBotSettings } from "../../screens/PersonalBotSettings.tsx";
 import { botFolderMoveAction } from "./bot-folder-actions.ts";
 import { botRowPreviewSubtitle } from "./bot-ui-helpers.ts";
 import { BotAvatar } from "./BotAvatar.tsx";
@@ -272,7 +272,7 @@ export function BotHomeSection({
   const [folderMenu, setFolderMenu] = useState<BotFolderMenuTarget | null>(null);
   const [settingsState, setSettingsState] = useState<{
     item: BotPersonalItem;
-    initialPage: PersonalBotSettingsPage;
+    initialPage: "identity" | "delete";
   } | null>(null);
 
   const allRows = resolveDisplayBots(snapshot, prefs);
@@ -348,7 +348,7 @@ export function BotHomeSection({
     });
   };
 
-  const openPersonalSettings = (target: BotContextMenuTarget, initialPage: PersonalBotSettingsPage) => {
+  const openPersonalSettings = (target: BotContextMenuTarget, initialPage: "identity" | "delete") => {
     const latest = botStore.findPersonalBot(target.nodeId, target.botId);
     setMenuTarget(null);
     if (!latest) {
@@ -631,31 +631,7 @@ export function BotHomeSection({
             : undefined
         }
         onEditIdentity={menuTarget?.canEditPersonal ? () => openPersonalSettings(menuTarget, "identity") : undefined}
-        onEditInstructions={
-          menuTarget?.canEditPersonal
-            ? () => {
-                const target = menuTarget;
-                setMenuTarget(null);
-                onOpenBot(target.nodeId, target.botId);
-                onToast?.("进入对话并连上后可在右上角 ⋯ 中编辑使用说明", "info");
-              }
-            : undefined
-        }
-        onRefresh={
-          onRefresh
-            ? () => {
-                setMenuTarget(null);
-                onRefresh();
-                onToast?.("已刷新 Bot 状态", "info");
-              }
-            : undefined
-        }
         onDelete={menuTarget?.canDeletePersonal ? () => openPersonalSettings(menuTarget, "delete") : undefined}
-        onOpenMore={
-          menuTarget
-            ? () => openPersonalSettings(menuTarget, "menu")
-            : undefined
-        }
       />
       <BotFolderMenu
         visible={folderMenu !== null}
@@ -697,17 +673,6 @@ export function BotHomeSection({
           savedAccessory={botAppearancePreference(prefs, botPrefKey(settingsState.item.nodeId, settingsState.item.botId))?.accessory ?? null}
           instructionsAvailable={false}
           initialPage={settingsState.initialPage}
-          workbenchToggle={
-            hasWorkbench && prefsStore
-              ? {
-                  enabled: workbenchSet.has(botPrefKey(settingsState.item.nodeId, settingsState.item.botId)),
-                  onToggle: () => {
-                    const key = botPrefKey(settingsState.item.nodeId, settingsState.item.botId);
-                    void prefsStore.toggleWorkbench(key);
-                  },
-                }
-              : undefined
-          }
           onDeleted={() => {
             const key = botPrefKey(settingsState.item.nodeId, settingsState.item.botId);
             void prefsStore?.removeKey(key);

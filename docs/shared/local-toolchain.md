@@ -107,6 +107,10 @@ Release APK 继续使用 [build-android.sh](../../tools/android-env/build-androi
 
 Caddy 无法在拨号时限内连上 Mac mini 时返回 502。先检查本机 `tailscale serve status` 和 `curl http://127.0.0.1:8788/healthz`，再从 `tx_server` 检查私网探测结果。探测失败时，对照 Caddy 与 `tailscaled` 同时段日志定位中继和拨号耗时。
 
+2026-12-08 核对 Google 连接器时，容器健康检查为 200，生效环境缺少 `BOT_GOOGLE_CLIENT_ID` 和 `BOT_GOOGLE_CLIENT_SECRET_FILE`，启动日志的 `connectors=` 未列出 `google`。回环和公网的 `/oauth/google/callback` 都返回运行时的 JSON 404。容器能解析 Google 域名，但 HTTPS 直连 `accounts.google.com`、`oauth2.googleapis.com` 和 `www.googleapis.com` 均超时。同批请求 Gateway 信任健康端点返回 200。
+
+运行容器未配置代理。给单次容器探针设置 `NODE_USE_ENV_PROXY=1` 和 `HTTPS_PROXY=http://host.docker.internal:<macOS 系统 HTTPS 代理端口>` 后，OpenID 配置和 Drive API 发现文档返回 200，Gmail、Calendar 与用户信息端点返回 401，无参数的令牌端点 GET 返回 404。探针验证了节点可经现有宿主代理访问 Google。启用连接器仍需配置客户端凭据、为常驻进程配置可用出站并完成真实 OAuth 验收。[Google 节点部署与验收](../../deploy/bot-runtime/README.md#google-workspaceoauth-读写)
+
 ## 仓库外参考源码（只读）
 
 - Mastra 参考仓：`/Volumes/EXT-1TB/agentPrograms/mastra`（浅克隆 + 稀疏检出 `packages/core`、`packages/memory`、`packages/mcp`、`stores/libsql`）。

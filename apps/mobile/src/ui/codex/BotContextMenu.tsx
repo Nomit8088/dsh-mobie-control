@@ -9,13 +9,11 @@ import {
   CheckIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
-  FileIcon,
   FolderIcon,
   FolderPlusIcon,
   GearIcon,
   LaptopIcon,
   PinIcon,
-  RefreshIcon,
   TrashIcon,
 } from "./icons.tsx";
 import { ActionButton, text } from "./Primitives.tsx";
@@ -41,10 +39,7 @@ export interface BotContextMenuProps {
   onTogglePin: () => void;
   onToggleWorkbench?: (() => void) | undefined;
   onEditIdentity?: (() => void) | undefined;
-  onEditInstructions?: (() => void) | undefined;
-  onRefresh?: (() => void) | undefined;
   onDelete?: (() => void) | undefined;
-  onOpenMore?: (() => void) | undefined;
   /** Present when this account can save a local folder choice. */
   folderMove?: BotFolderMoveAction | undefined;
 }
@@ -61,10 +56,7 @@ export function BotContextMenu({
   onTogglePin,
   onToggleWorkbench,
   onEditIdentity,
-  onEditInstructions,
-  onRefresh,
   onDelete,
-  onOpenMore,
   folderMove,
 }: BotContextMenuProps) {
   const colors = useCodexColors();
@@ -179,23 +171,6 @@ export function BotContextMenu({
               />
             )}
 
-            {target.canEditPersonal && onEditInstructions && (
-              <MenuRow
-                icon={<FileIcon size={16} color={colors.textSecondary} />}
-                label="使用说明"
-                chevron
-                onPress={onEditInstructions}
-              />
-            )}
-
-            {onRefresh && (
-              <MenuRow
-                icon={<RefreshIcon size={15} color={colors.textSecondary} />}
-                label="刷新状态"
-                onPress={onRefresh}
-              />
-            )}
-
             {target.canDeletePersonal && onDelete && (
               <>
                 <View style={[styles.sep, { backgroundColor: colors.hairline }]} />
@@ -204,18 +179,6 @@ export function BotContextMenu({
                   label="删除 Bot"
                   danger
                   onPress={onDelete}
-                />
-              </>
-            )}
-
-            {onOpenMore && (
-              <>
-                <View style={[styles.sep, { backgroundColor: colors.hairline }]} />
-                <MenuRow
-                  icon={<Text style={text(fonts.body, { color: colors.textSecondary, weight: "700" })}>⋯</Text>}
-                  label="更多设置"
-                  chevron
-                  onPress={onOpenMore}
                 />
               </>
             )}

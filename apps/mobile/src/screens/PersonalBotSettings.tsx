@@ -27,7 +27,7 @@ import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
 import { useScreenInsets } from "../ui/hooks/useScreenInsets.ts";
 import { AppConnectionsModal, BotConnectorSettingsRows, type BotConnectorRoute } from "./AppConnectionsScreen.tsx";
 
-export type PersonalBotSettingsPage = "menu" | "identity" | "instructions" | "computer" | "delete";
+type PersonalBotSettingsPage = "menu" | "identity" | "instructions" | "computer" | "delete";
 type SettingsPage = PersonalBotSettingsPage | BotConnectorRoute;
 type ProfileMutation = Exclude<BotPersonalMutation, { type: "create" }>;
 
@@ -313,7 +313,7 @@ export function PersonalBotSettings({
       avoidKeyboard
       onClose={close}
       onBack={
-        page === "menu"
+        page === initialPage
           ? undefined
           : () => {
               if (!busyRef.current) {

@@ -6,8 +6,6 @@
  * Callers still intersect keys with the live directory. A missing Bot is hidden,
  * not deleted, until `removeBotKeyFromFolders` runs for a real revoke or delete.
  */
-import { bytesToHex } from "@noble/hashes/utils.js";
-
 export const MAX_BOT_FOLDERS = 32;
 export const MAX_BOT_FOLDER_NAME = 24;
 export const UNGROUPED_FOLDER_LABEL = "未分组";
@@ -83,10 +81,15 @@ export function folderNameIssue(
   return null;
 }
 
-export function createBotFolderId(): string {
-  const bytes = new Uint8Array(8);
-  crypto.getRandomValues(bytes);
-  return `fld_${bytesToHex(bytes)}`;
+export function createBotFolderId(folders: readonly BotFolder[]): string {
+  // IDs only need to be unique within this account's local folder list.
+  let sequence = Date.now();
+  let id: string;
+  do {
+    id = `fld_${sequence.toString(16).padStart(16, "0")}`;
+    sequence += 1;
+  } while (folders.some(folder => folder.id === id));
+  return id;
 }
 
 export function folderIdForBot(folders: readonly BotFolder[], key: string): string | null {
@@ -155,7 +158,7 @@ export function addBotFolder(
   const name = normalizeFolderName(rawName);
   const key = initialKey !== undefined && isBotFolderKey(initialKey) ? initialKey : undefined;
   const base = key ? withoutKey(state.folders, key) : state.folders;
-  const folder: BotFolder = { id, name, botKeys: key ? [key] : [], collapsed: true };
+  const folder: BotFolder = { id, name, botKeys: key ? [key] : [], collapsed: false };
   return { ok: true, folderId: id, state: { ...state, folders: [...base, folder] } };
 }
 

@@ -205,6 +205,7 @@ export function createBotHomePrefsStore(
   const listeners = new Set<() => void>();
   let snapshot: BotHomePrefsState = DEFAULT_BOT_HOME_PREFS;
   let loaded = false;
+  let prefsLoad: Promise<void> | undefined;
   let queue: Promise<void> = Promise.resolve();
   let appearanceLoaded = false;
   let appearanceLoad: Promise<void> | undefined;
@@ -219,16 +220,30 @@ export function createBotHomePrefsStore(
     }
   };
 
-  const commit = (updater: (current: BotHomePrefsState) => BotHomePrefsState): Promise<BotHomePrefsState> => {
+  function loadPreferences(): Promise<void> {
+    prefsLoad ??= (async () => {
+      try {
+        const raw = await storage.get(storageKey);
+        snapshot = { ...parseBotHomePrefs(raw), appearances: snapshot.appearances };
+      } catch {
+        // Keep defaults if the current account's preferences cannot be read.
+      }
+      loaded = true;
+      emit();
+    })();
+    return prefsLoad;
+  }
+
+  const commit = async (updater: (current: BotHomePrefsState) => BotHomePrefsState): Promise<void> => {
+    if (!loaded) await loadPreferences();
     const next = updater(snapshot);
     snapshot = next;
-    loaded = true;
-    emit();
     const persisted = serializeBotHomePrefs(next);
     queue = queue
       .then(() => storage.set(storageKey, persisted))
       .catch(() => undefined);
-    return queue.then(() => snapshot);
+    emit();
+    await queue;
   };
 
   function loadAppearances(): Promise<void> {
@@ -273,18 +288,7 @@ export function createBotHomePrefsStore(
     async load() {
       const appearance = loadAppearances().catch(() => {});
       await queue;
-      if (!loaded) {
-        try {
-          const raw = await storage.get(storageKey);
-          if (!loaded) {
-            snapshot = { ...parseBotHomePrefs(raw), appearances: snapshot.appearances };
-            loaded = true;
-            emit();
-          }
-        } catch {
-          loaded = true;
-        }
-      }
+      if (!loaded) await loadPreferences();
       await appearance;
       return snapshot;
     },
@@ -323,23 +327,12 @@ export function createBotHomePrefsStore(
       await commit(current => ({ ...current, workbenchBotsCollapsed: collapsed }));
     },
     async createFolder(name, initialKey) {
-      const id = createBotFolderId();
-      let outcome: FolderMutation = addBotFolder(folderSlice(snapshot), name, initialKey, id);
-      if (!outcome.ok && outcome.error === "invalid") {
-        const retry = createBotFolderId();
-        outcome = addBotFolder(folderSlice(snapshot), name, initialKey, retry);
-      }
-      if (!outcome.ok) return outcome;
-      const folderId = outcome.folderId;
-      const settled = { current: outcome as FolderMutation };
-      await commit(current => {
-        const next = addBotFolder(folderSlice(current), name, initialKey, folderId);
-        settled.current = next;
-        return next.ok ? applyFolderSlice(current, next.state) : current;
-      });
-      return settled.current.ok
-        ? { ok: true as const, id: settled.current.folderId }
-        : { ok: false as const, error: settled.current.error };
+      if (!loaded) await loadPreferences();
+      const id = createBotFolderId(snapshot.folders);
+      const next = addBotFolder(folderSlice(snapshot), name, initialKey, id);
+      if (!next.ok) return next;
+      await commit(current => applyFolderSlice(current, next.state));
+      return { ok: true, id: next.folderId };
     },
     async moveBot(key, folderId) {
       const slice = folderSlice(snapshot);

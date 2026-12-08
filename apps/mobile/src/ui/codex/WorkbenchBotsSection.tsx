@@ -180,12 +180,6 @@ export function WorkbenchBotsSection({
             onToast?.(`已从工作台移除「${target.displayName}」`, "info");
           });
         }}
-        onOpenMore={() => {
-          if (!menuTarget) return;
-          const target = menuTarget;
-          setMenuTarget(null);
-          onOpenBot(target.nodeId, target.botId);
-        }}
       />
     </View>
   );

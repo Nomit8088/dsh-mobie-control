@@ -94,6 +94,10 @@
 2. 按[环境模板](.env.example)设置 `BOT_GOOGLE_CLIENT_ID`、`BOT_GOOGLE_CLIENT_SECRET_FILE`，并复用统一的 `BOT_PUBLIC_ORIGIN`（默认取 `publicEndpoint` 的 `https://` 源站）与 `BOT_CONNECTOR_ENCRYPTION_KEY_FILE`（未设置时自动在 `<dataDir>/connector-master.key` 生成 32 字节密钥；也兼容旧 `BOT_GOOGLE_PUBLIC_ORIGIN` / `BOT_GOOGLE_ENCRYPTION_KEY_FILE`）。
 3. 在反代配置中加入 [Google 回调路由](./Caddyfile.bot.example)（关闭访问日志）。支持 Gmail 检索/阅读/发送/草稿、Calendar 检索/创建/更新/删除、Drive 检索/阅读/创建/更新。
 
+如果 App 显示「节点未配置」，先查看运行容器的启动日志中 `connectors=` 是否包含 `google`，以及 Gateway 是否给该账号开启 `connectors`。从节点回环和公网入口分别请求不带查询参数的 `/oauth/google/callback`。运行时启用 Google 后会返回 HTTP 400，因为探测请求缺少授权参数。回环返回运行时的 JSON 404 时，检查启动容器是否收到客户端 ID 以及容器内可读的 secret 文件。回环返回 400 但公网返回 404 时，检查反代回源和路由。
+
+从运行容器验证到 `oauth2.googleapis.com` 的 HTTPS 出站，以确认节点能兑换和刷新令牌。实际连接还会访问 `openidconnect.googleapis.com`、`gmail.googleapis.com` 和 `www.googleapis.com`。浏览器需访问 `accounts.google.com` 完成用户授权。
+
 ### 飞书与企业微信（`lark-cli` / `wecom-cli`）
 
 - 官方 `bot-runtime` 镜像已预装官方原生二进制 `/usr/local/bin/lark-cli` 与 `/usr/local/bin/wecom-cli`，启动时自动探测启用（设置 `BOT_FEISHU_CLI=0` 或 `BOT_WECOM_CLI=0` 可显式关闭）。

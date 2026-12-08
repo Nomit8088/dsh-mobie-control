@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- 精简 Bots 首页与工作台快捷区的长按菜单，移除「使用说明」「刷新状态」和「更多设置」。首页可直接打开个人 Bot 的「名称与头像」和删除确认面板。[Bot 使用](../../docs/app/usage.md#个人-bot-创建与设置)
+- 修复 Android 新建 Bot 分组时因缺少 Web Crypto 而静默失败的问题。确认后立即展开新分组并将选中的 Bot 移入，已有分组和置顶偏好会在修改前读回。[Bot 分组](../../docs/app/usage.md#bot-分组)
 - 优化 Bot 对话体验、分层命令授权与多 Bot Mac 电脑管控（M4.1）：
   - Bot 对话工具步骤列表新增可折叠组件 `BotToolCallGroup`（对齐 DSH `ToolCallGroup` 样式）：单步精简展示、`>= 2` 步默认折叠为单行汇总条（含总步数、完成计数与当前执行简述），开启新回合自动重置折叠；保留各步骤脱敏短摘要防止完成后消失。
   - 审批卡片 `BotConfirmationCard`（含全屏 `BotComputerModal` 屏内卡片）适配 `allowTurnGrant`：对允许本回合授权的 Mac 常规变更命令提供「仅本次允许 / 本回合免再问 / 拒绝」操作，高危命令与非电脑审批保持原有双按钮不变。
