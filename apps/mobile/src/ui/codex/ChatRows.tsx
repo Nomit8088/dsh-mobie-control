@@ -169,7 +169,9 @@ function AssistantBubble({ content, reasoning, time, truncated, streaming = fals
   // Earlier replies in a run keep their actions behind a long press; the last reply always shows them.
   const actionsOnDemand = !runEdges.last && !streaming && hasActions;
   const showActions = (time !== undefined || hasActions) && (!actionsOnDemand || revealed);
-  const body = <View style={{ gap: metrics.space.sm }}>
+  // The framed card separates replies from user bubbles and keeps long Markdown answers readable.
+  const body = <View style={{ paddingHorizontal: metrics.space.lg, paddingVertical: metrics.space.md, borderRadius: 18, borderBottomLeftRadius: 4,
+    backgroundColor: colors.bg, borderWidth: 1, borderColor: streaming ? colors.borderStrong : colors.border, gap: metrics.space.sm }}>
     {hasReasoning && <Pressable accessibilityRole="button" accessibilityLabel="查看思考过程"
       onPress={() => onOpenReasoning(reasoning)} style={({ pressed }) => ({ minHeight: 44, alignSelf: "flex-start", flexDirection: "row", alignItems: "center",
         gap: metrics.space.sm, paddingHorizontal: metrics.space.md, paddingVertical: metrics.space.xs,
@@ -189,8 +191,7 @@ function AssistantBubble({ content, reasoning, time, truncated, streaming = fals
     )}
     {truncated && <Text style={text(fonts.tiny, { color: colors.warn })}>内容过长 · 已截断</Text>}
   </View>;
-  // Replies sit directly on the canvas (no border or fill) so long answers read like a document.
-  return <View style={{ alignSelf: "stretch", gap: metrics.space.xs, marginTop: runEdges.first ? 0 : -metrics.space.xs }}>
+  return <View style={{ alignSelf: "flex-start", width: "94%", gap: metrics.space.xs, marginTop: runEdges.first ? 0 : -metrics.space.xs }}>
     {runEdges.first && <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm }}>
       {assistantIdentity?.avatar ?? <SessionAvatar status="history" variant="reply" />}
       <Text style={text(fonts.small, { color: colors.textSecondary, weight: "600", flexShrink: 1 })}>
@@ -201,10 +202,10 @@ function AssistantBubble({ content, reasoning, time, truncated, streaming = fals
       accessibilityHint={revealed ? "长按收起操作" : "长按显示复制等操作"}
       accessibilityActions={[{ name: "longpress", label: revealed ? "收起操作" : "显示操作" }]}
       onAccessibilityAction={(event) => { if (event.nativeEvent.actionName === "longpress") setRevealed((value) => !value); }}
-      style={({ pressed }) => ({ borderRadius: 12, backgroundColor: pressed ? colors.bgRow : "transparent" })}>
+      style={({ pressed }) => ({ borderRadius: 18, opacity: pressed ? 0.8 : 1 })}>
       {body}
     </Pressable> : body}
-    {showActions && <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 2, marginLeft: -metrics.space.sm }}>
+    {showActions && <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 2 }}>
       {canCopy && <BubbleAction kind="copy" accessibilityLabel="复制助手回复" onPress={() => onCopyText(content)} />}
       {canQuote && <BubbleAction kind="quote" accessibilityLabel="引用助手回复" onPress={onQuote} />}
       {canFork && <BubbleAction kind="fork" accessibilityLabel="从此轮分叉" onPress={onFork} />}

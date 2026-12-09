@@ -1254,14 +1254,14 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
     }
     if (item.kind === "streaming" && active?.streaming) {
       return (
-        <View style={{ alignSelf: "stretch", gap: metrics.space.xs }}>
+        <View style={{ alignSelf: "flex-start", width: "94%", gap: metrics.space.xs }}>
           <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm }}>
             {identity.avatar}
             <Text style={text(fonts.small, { color: colors.textSecondary, weight: "600", flexShrink: 1 })}>
               {identity.name}
             </Text>
           </View>
-          <View style={styles.streamingBox}>
+          <View style={[styles.streamingBox, { borderColor: colors.borderStrong, backgroundColor: colors.bg }]}>
             <BotToolCallGroup turnId={active.streaming.turnId}
               tools={active.streaming.tools.filter(tool => dshAuthorized || !isBotDshTool(tool.toolName))} />
             {streamingHasComputerActivity && active.computer ? (() => {
@@ -2557,8 +2557,13 @@ const styles = StyleSheet.create({
     alignItems: "center",
     gap: metrics.space.sm,
   },
-  // Matches finished replies in ChatRows: content sits on the canvas without a bubble frame.
+  // Matches the framed reply card in ChatRows.
   streamingBox: {
+    paddingHorizontal: metrics.space.lg,
+    paddingVertical: metrics.space.md,
+    borderRadius: 18,
+    borderBottomLeftRadius: 4,
+    borderWidth: 1,
     gap: metrics.space.sm,
   },
   reasoningBtn: {
