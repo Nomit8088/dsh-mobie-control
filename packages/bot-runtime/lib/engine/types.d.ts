@@ -1,4 +1,4 @@
-import type { BotAttachmentRef, BotCliConnector, BotConnectorHint, BotConfirmClosedReason, BotConfirmDecision, BotDeliverableSummary, BotDshDispatchReceipt, BotGoogleService, BotGroupMemoryItem, BotGroupMessage, BotGroupQuotaMode, BotGroupVisibilityMode, BotMailProvider, BotMemoryChangeEvent, BotHistoryArgs, BotHistoryPage, BotPendingConfirmation, BotPersonaPreset, BotSchedule, BotScheduleCreateArgs, BotScheduleUpdateArgs, BotThreadSummary, BotTurnSource, BotTurnTerminalStatus, BotTurnUsage, BotWireError } from "@dsh-mobile/protocol";
+import type { BotAttachmentRef, BotCliConnector, BotConnectorHint, BotConfirmClosedReason, BotConfirmDecision, BotDeliverableSummary, BotDshDispatchReceipt, BotGoogleService, BotGroupMemoryItem, BotGroupMessage, BotGroupQuotaMode, BotGroupVisibilityMode, BotMailProvider, BotMemoryChangeEvent, BotHistoryArgs, BotHistoryPage, BotPendingConfirmation, BotPersonaPreset, BotSchedule, BotScheduleCreateArgs, BotScheduleUpdateArgs, BotThreadSuggestion, BotThreadSummary, BotTurnSource, BotTurnTerminalStatus, BotTurnUsage, BotWireError } from "@dsh-mobile/protocol";
 import type { AppConnectorAccess } from "../app-connector-access.ts";
 import type { BotSessionActor } from "../admission.ts";
 import type { GroupExecutionPrivacy } from "./group-orchestrator.ts";
@@ -60,6 +60,7 @@ export type BotStreamEvent = {
     readonly connectorHints?: readonly BotConnectorHint[];
     readonly memoryEvents?: readonly BotMemoryChangeEvent[];
     readonly dshDispatches?: readonly BotDshDispatchReceipt[];
+    readonly threadSuggestion?: BotThreadSuggestion;
     readonly usage?: BotTurnUsage;
     readonly deliverables?: readonly BotDeliverableSummary[];
     readonly error?: BotWireError;
@@ -102,6 +103,8 @@ export interface BotSendTurnInput {
     readonly attachments?: readonly BotAttachmentRef[];
     readonly modelOverride?: string;
     readonly signal: AbortSignal;
+    /** Interactive single-Bot chat negotiated `bot/v1/thread-suggest`; mounts `bot_thread_suggest_new` when eligible. */
+    readonly threadSuggest?: boolean;
     /** Live sanitized connector statuses for Layer 4 System Prompt injection. */
     readonly connectorStatuses?: readonly BotConnectorStatusItem[];
     /** Permission & connector visibility context for read-only Skills (Layer 6 + `bot_skill_read`). */

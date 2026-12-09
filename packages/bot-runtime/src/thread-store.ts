@@ -17,6 +17,7 @@ import {
   estimateTextTokens,
   extractSearchTerms,
 } from "./memory-guard.ts";
+import { deriveThreadTitle } from "./thread-titles.ts";
 
 export const DEFAULT_MAIN_THREAD_TITLE = "默认对话";
 export const DEFAULT_NEW_THREAD_TITLE = "新话题";
@@ -53,6 +54,8 @@ interface RawThreadRow {
   last_message_at: number | null;
   created_at: number;
   updated_at: number;
+  title_auto?: number;
+  suggested_at_count?: number | null;
   summary_text?: string | null;
 }
 
@@ -93,17 +96,8 @@ function mapThreadRow(row: RawThreadRow): BotThreadSummary {
   };
 }
 
-function deriveAutoTitle(userText: string): string {
-  const cleaned = userText
-    .replace(/[\r\n\t]+/g, " ")
-    .replace(/[\p{Cc}\p{Cs}]/gu, "")
-    .replace(/\s+/g, " ")
-    .trim();
-  if (!cleaned) return DEFAULT_NEW_THREAD_TITLE;
-  const chars = [...cleaned];
-  if (chars.length <= 28) return cleaned;
-  return `${chars.slice(0, 27).join("")}…`;
-}
+/** User messages scanned (oldest first) for a usable auto-title. */
+const AUTO_TITLE_CANDIDATES = 5;
 
 /**
  * SQLite store for multi-thread conversation metadata (`bot_threads`),
@@ -170,6 +164,30 @@ export class BotThreadStore {
         tokenize='trigram'
       );
     `);
+    this.migrate();
+  }
+
+  /**
+   * Additive, idempotent columns on `bot_threads`:
+   * - `title_auto`: 1 while the title is the runtime default or derived by auto-titling, 0 once a user set it.
+   *   Existing custom threads still titled with the default are backfilled to 1 in the same transaction.
+   * - `suggested_at_count`: thread message count when the last topic-switch suggestion was shown.
+   */
+  private migrate(): void {
+    const columns = new Set(
+      (this.#db.prepare("PRAGMA table_info(bot_threads)").all() as Array<{ name: string }>).map(c => c.name),
+    );
+    if (!columns.has("title_auto")) {
+      this.runTransaction(() => {
+        this.#db.exec("ALTER TABLE bot_threads ADD COLUMN title_auto INTEGER NOT NULL DEFAULT 0 CHECK (title_auto IN (0, 1));");
+        this.#db
+          .prepare("UPDATE bot_threads SET title_auto = 1 WHERE is_main = 0 AND title = ?")
+          .run(DEFAULT_NEW_THREAD_TITLE);
+      });
+    }
+    if (!columns.has("suggested_at_count")) {
+      this.#db.exec("ALTER TABLE bot_threads ADD COLUMN suggested_at_count INTEGER;");
+    }
   }
 
   private runTransaction<T>(fn: () => T): T {
@@ -270,6 +288,8 @@ export class BotThreadStore {
     now = Date.now(),
   ): BotThreadSummary {
     const resolvedTitle = title !== undefined ? title.trim() : DEFAULT_NEW_THREAD_TITLE;
+    // An explicit default title is treated like an omitted one, so the thread can still be auto-titled.
+    const titleAuto = resolvedTitle === DEFAULT_NEW_THREAD_TITLE ? 1 : 0;
     if (!isBotThreadTitle(resolvedTitle)) {
       throw new BotError("protocol/args-invalid", `invalid thread title (1..${BOT_THREAD_MAX_TITLE} chars)`);
     }
@@ -284,10 +304,11 @@ export class BotThreadStore {
       this.#db
         .prepare(`
           INSERT INTO bot_threads (
-            thread_id, bot_id, account_id, title, is_main, pinned, archived, message_count, last_message_at, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, 0, 0, 0, 0, NULL, ?, ?)
+            thread_id, bot_id, account_id, title, is_main, pinned, archived, message_count, last_message_at, created_at, updated_at,
+            title_auto
+          ) VALUES (?, ?, ?, ?, 0, 0, 0, 0, NULL, ?, ?, ?)
         `)
-        .run(threadId, botId, accountId, resolvedTitle, now, now);
+        .run(threadId, botId, accountId, resolvedTitle, now, now, titleAuto);
       return this.getThread(botId, accountId, threadId)!;
     });
   }
@@ -313,11 +334,66 @@ export class BotThreadStore {
     this.#db
       .prepare(`
         UPDATE bot_threads
-        SET title = ?, pinned = ?, archived = ?, updated_at = ?
+        SET title = ?, pinned = ?, archived = ?, updated_at = ?,
+          title_auto = CASE WHEN ? THEN 0 ELSE title_auto END
         WHERE thread_id = ? AND bot_id = ? AND account_id = ?
       `)
-      .run(nextTitle, nextPinned ? 1 : 0, nextArchived ? 1 : 0, now, threadId, botId, accountId);
+      .run(
+        nextTitle,
+        nextPinned ? 1 : 0,
+        nextArchived ? 1 : 0,
+        now,
+        patch.title !== undefined ? 1 : 0,
+        threadId,
+        botId,
+        accountId,
+      );
     return this.getThread(botId, accountId, threadId)!;
+  }
+
+  /**
+   * Titles a custom thread from its earliest usable user message after a completed turn. Applies only while
+   * the title is still the default and was never set by the user; returns the updated thread or `null`.
+   */
+  applyAutoTitle(botId: string, accountId: string, threadId: string, now = Date.now()): BotThreadSummary | null {
+    return this.runTransaction(() => {
+      const row = this.#db
+        .prepare("SELECT is_main, title, title_auto FROM bot_threads WHERE thread_id = ? AND bot_id = ? AND account_id = ?")
+        .get(threadId, botId, accountId) as Pick<RawThreadRow, "is_main" | "title" | "title_auto"> | undefined;
+      if (!row || row.is_main === 1 || row.title_auto !== 1 || row.title !== DEFAULT_NEW_THREAD_TITLE) return null;
+      const candidates = this.#db
+        .prepare(`
+          SELECT content FROM thread_history_index
+          WHERE thread_id = ? AND bot_id = ? AND account_id = ? AND role = 'user'
+          ORDER BY created_at ASC, message_id ASC
+          LIMIT ?
+        `)
+        .all(threadId, botId, accountId, AUTO_TITLE_CANDIDATES) as Array<{ content: string }>;
+      let title: string | null = null;
+      for (const candidate of candidates) {
+        title = deriveThreadTitle(candidate.content);
+        if (title) break;
+      }
+      if (!title || title === DEFAULT_NEW_THREAD_TITLE) return null;
+      this.#db
+        .prepare("UPDATE bot_threads SET title = ?, updated_at = ? WHERE thread_id = ? AND bot_id = ? AND account_id = ?")
+        .run(title, now, threadId, botId, accountId);
+      return this.getThread(botId, accountId, threadId);
+    });
+  }
+
+  /** Thread message count at the last topic-switch suggestion, or `null` when none since creation or clear. */
+  getSuggestionMark(botId: string, accountId: string, threadId: string): number | null {
+    const row = this.#db
+      .prepare("SELECT suggested_at_count FROM bot_threads WHERE thread_id = ? AND bot_id = ? AND account_id = ?")
+      .get(threadId, botId, accountId) as { suggested_at_count: number | null } | undefined;
+    return row?.suggested_at_count ?? null;
+  }
+
+  markSuggestion(botId: string, accountId: string, threadId: string, messageCount: number): void {
+    this.#db
+      .prepare("UPDATE bot_threads SET suggested_at_count = ? WHERE thread_id = ? AND bot_id = ? AND account_id = ?")
+      .run(messageCount, threadId, botId, accountId);
   }
 
   // -------------------------------------------------------------------------
@@ -413,7 +489,6 @@ export class BotThreadStore {
         VALUES (?, ?, ?, ?, ?)
       `);
 
-      let firstUserText: string | null = null;
       let latestTs = 0;
       for (const msg of messages) {
         const text = msg.content.trim();
@@ -421,7 +496,6 @@ export class BotThreadStore {
         insertIdx.run(msg.messageId, threadId, botId, accountId, msg.role, text, msg.createdAt);
         delFts.run(msg.messageId);
         insFts.run(msg.messageId, threadId, botId, accountId, text);
-        if (msg.role === "user" && !firstUserText) firstUserText = text;
         if (msg.createdAt > latestTs) latestTs = msg.createdAt;
       }
 
@@ -430,15 +504,13 @@ export class BotThreadStore {
         .get(threadId, botId, accountId) as { cnt: number; last_ts: number | null };
       const current = this.getThread(botId, accountId, threadId);
       if (current) {
-        const shouldAutoTitle = !current.isMain && current.title === DEFAULT_NEW_THREAD_TITLE && firstUserText !== null;
         this.#db
           .prepare(`
             UPDATE bot_threads
-            SET title = ?, message_count = ?, last_message_at = ?, updated_at = ?
+            SET message_count = ?, last_message_at = ?, updated_at = ?
             WHERE thread_id = ? AND bot_id = ? AND account_id = ?
           `)
           .run(
-            shouldAutoTitle ? deriveAutoTitle(firstUserText!) : current.title,
             Number(countRow?.cnt ?? current.messageCount),
             countRow?.last_ts ?? (latestTs || current.lastMessageAt),
             now,
@@ -565,7 +637,7 @@ export class BotThreadStore {
       this.#db
         .prepare(`
           UPDATE bot_threads
-          SET message_count = 0, last_message_at = NULL, updated_at = ?
+          SET message_count = 0, last_message_at = NULL, suggested_at_count = NULL, updated_at = ?
           WHERE thread_id = ? AND bot_id = ? AND account_id = ?
         `)
         .run(now, threadId, botId, accountId);

@@ -8,6 +8,7 @@ import {
   BOT_CAP_MEMORY,
   BOT_CAP_SKILLS,
   BOT_CAP_THREADS,
+  BOT_CAP_THREAD_SUGGEST,
   BOT_DEFAULT_LIMITS,
   BOT_ERROR_DEFINITIONS,
   BOT_MEMORY_MAX_CONTENT,
@@ -24,6 +25,7 @@ import {
   isBotMemoryItem,
   isBotPersonaPreset,
   isBotSkillDetail,
+  isBotThreadSuggestion,
   isOwnedBotThreadId,
   parseBotClientFrame,
   parseBotContextV1,
@@ -336,6 +338,32 @@ describe("bot Phase 1 protocol contracts", () => {
       })),
       err => err?.code === "protocol/args-invalid",
     );
+  });
+
+  it("accepts the optional threadSuggestion on terminal frames and rejects malformed shapes", () => {
+    assert.equal(BOT_CAP_THREAD_SUGGEST, "bot/v1/thread-suggest");
+    assert.equal(isBotThreadSuggestion({ title: "旅行计划" }), true);
+    for (const bad of [{}, { title: "" }, { title: "   " }, { title: "a\nb" }, { title: "x".repeat(121) },
+      { title: "ok", extra: 1 }, "ok", null]) {
+      assert.equal(isBotThreadSuggestion(bad), false, JSON.stringify(bad));
+    }
+    const base = {
+      t: "bot/turn/terminal",
+      turnId: "turn_1",
+      requestId: "req_1",
+      threadId: botMainThreadId(BOT_ID, ACCOUNT_ID),
+      seq: 2,
+      status: "completed",
+      text: "好的",
+      finishedAt: 1_700_000_000_100,
+    };
+    const terminal = parseBotServerFrame(JSON.stringify({ ...base, threadSuggestion: { title: "旅行计划" } }));
+    assert.deepEqual(terminal.threadSuggestion, { title: "旅行计划" });
+    assert.equal(parseBotServerFrame(JSON.stringify(base)).threadSuggestion, undefined);
+    for (const threadSuggestion of [{ title: "" }, { title: "a", why: "b" }, "旅行"]) {
+      assert.throws(() => parseBotServerFrame(JSON.stringify({ ...base, threadSuggestion })),
+        err => err?.code === "protocol/bad-frame");
+    }
   });
 
   it("validates skill contracts and enforces 16 KiB UTF-8 content cap", () => {

@@ -401,6 +401,7 @@ const CONNECTOR_TOOL_LABELS: Readonly<Record<string, readonly [string, string, s
   bot_dsh_read: ["正在查看 DSH 主机", "已查看 DSH 主机", "查看 DSH 主机未完成"],
   bot_dsh_dispatch: ["正在向 DSH 主机派发任务", "已向 DSH 主机派发任务", "向 DSH 主机派发任务未完成", "等待确认派发任务到 DSH 主机"],
   bot_dsh_stop: ["正在停止 DSH 会话回合", "已停止 DSH 会话回合", "停止 DSH 会话回合未完成", "等待确认停止 DSH 会话回合"],
+  bot_thread_suggest_new: ["正在整理话题建议", "已建议另开话题", "话题建议未完成"],
 };
 
 export function humanizeBotTool(tool: Pick<BotToolActivity, "toolName" | "phase" | "summary">): HumanizedBotTool {

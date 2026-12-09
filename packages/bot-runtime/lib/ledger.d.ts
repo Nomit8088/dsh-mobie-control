@@ -236,8 +236,8 @@ export declare class BotLedger {
         unknownTurnIds: string[];
         incompleteTurnIds: string[];
     };
-    recordTurnEvidence(turnId: string, messageId: string, evidence: Pick<BotHistoryItem, "sources" | "connectorHints" | "memoryEvents" | "dshDispatches">): void;
-    readTurnEvidence(botId: string, accountId: string, threadId: string, messageIds: readonly string[]): Map<string, Pick<BotHistoryItem, "sources" | "connectorHints" | "memoryEvents" | "dshDispatches">>;
+    recordTurnEvidence(turnId: string, messageId: string, evidence: Pick<BotHistoryItem, "sources" | "connectorHints" | "memoryEvents" | "dshDispatches" | "threadSuggestion">): void;
+    readTurnEvidence(botId: string, accountId: string, threadId: string, messageIds: readonly string[]): Map<string, Pick<BotHistoryItem, "sources" | "connectorHints" | "memoryEvents" | "dshDispatches" | "threadSuggestion">>;
     getTurnById(turnId: string): BotTurnIntentRecord | null;
     getTurnByRequestId(botId: string, accountId: string, requestId: string): BotTurnIntentRecord | null;
     getActiveTurn(botId: string, accountId: string): BotTurnIntentRecord | null;

@@ -25,8 +25,8 @@ export interface BotThreadsSheetProps {
 }
 
 /**
- * Multi-thread switcher & context reset sheet (`/bot/v1/threads`).
- * Lets users create/rename/pin/archive/delete topics and clear current thread L3 context
+ * Multi-thread switcher & context reset sheet (`/bot/v1/threads`), opened from the composer topic capsule.
+ * Lets users create (one tap, auto-titled by the node, or named)/rename/pin/archive/delete topics and clear current thread L3 context
  * while preserving L1/L2 long-term memories.
  */
 export function BotThreadsSheet({
@@ -88,9 +88,9 @@ export function BotThreadsSheet({
     }
   };
 
-  const handleCreate = () =>
+  const handleCreate = (title: string | undefined) =>
     void runAction(async () => {
-      await onCreate(newTitle.trim() || undefined);
+      await onCreate(title);
       setCreating(false);
       setNewTitle("");
       onToast("已创建新话题", "success");
@@ -124,16 +124,16 @@ export function BotThreadsSheet({
       <View style={styles.container}>
         {/* Primary quick actions: New Topic & Clear Current Context */}
         <View style={styles.topActions}>
+          {/* One tap: the node names the thread from its first message. */}
           <ActionButton
-            label={creating ? "取消新建" : "新建话题"}
+            label="新话题"
             variant="primary"
             size="sm"
             disabled={!canMutate || busy}
             onPress={() => {
-              setActionError(null);
               setConfirmClearId(null);
               setConfirmDeleteId(null);
-              setCreating(v => !v);
+              handleCreate(undefined);
             }}
             style={{ flex: 1 }}
           />
@@ -161,6 +161,24 @@ export function BotThreadsSheet({
           ) : null}
         </View>
 
+        {canMutate && !creating ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="命名并新建话题"
+            disabled={busy}
+            onPress={() => {
+              setActionError(null);
+              setConfirmClearId(null);
+              setConfirmDeleteId(null);
+              setCreating(true);
+            }}
+            hitSlop={6}
+            style={{ alignSelf: "flex-start" }}
+          >
+            <Text style={text(fonts.tiny, { color: colors.textSecondary, weight: "600" })}>命名后新建…</Text>
+          </Pressable>
+        ) : null}
+
         {confirmClearId ? (
           <Hint>
             再次点击「确认清空上下文」将重置该话题的近期对话历史与阶段摘要，但你的账号记忆（L1）和本 Bot 记忆（L2）不会受影响。
@@ -172,14 +190,14 @@ export function BotThreadsSheet({
             <Text style={text(fonts.small, { color: colors.text, weight: "600" })}>新建话题</Text>
             <TextInput
               accessibilityLabel="话题标题"
-              placeholder="输入话题名称（可留空，发送首句后自动命名）"
+              placeholder="输入话题名称（留空则按首条消息自动命名）"
               placeholderTextColor={colors.textTertiary}
               value={newTitle}
               onChangeText={setNewTitle}
               maxLength={BOT_THREAD_MAX_TITLE}
               editable={!busy}
               returnKeyType="done"
-              onSubmitEditing={handleCreate}
+              onSubmitEditing={() => handleCreate(newTitle.trim() || undefined)}
               style={text(fonts.body, {
                 color: colors.text,
                 backgroundColor: colors.bg,
@@ -192,7 +210,7 @@ export function BotThreadsSheet({
             />
             <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: metrics.space.sm }}>
               <ActionButton label="取消" size="sm" disabled={busy} onPress={() => setCreating(false)} />
-              <ActionButton label={busy ? "创建中…" : "创建并切换"} variant="primary" size="sm" disabled={busy} onPress={handleCreate} />
+              <ActionButton label={busy ? "创建中…" : "创建并切换"} variant="primary" size="sm" disabled={busy} onPress={() => handleCreate(newTitle.trim() || undefined)} />
             </View>
           </Card>
         ) : null}

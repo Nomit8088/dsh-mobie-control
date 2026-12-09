@@ -851,11 +851,13 @@ test("BotStore Phase 1 multi-threads, memoryEvents + undo, memory/skill RPCs, an
     assistantMessageId: "msg_p1_1",
     text: "好的，已记住项目截止时间。",
     memoryEvents: [evCreated, evUpdated],
+    threadSuggestion: { title: "项目排期" },
     finishedAt: Date.now(),
   });
   await waitFor(() => h.store.getSnapshot().active?.messages.length === 1);
   const reply = h.store.getSnapshot().active.messages[0];
   assert.equal(reply.memoryEvents?.length, 2);
+  assert.deepEqual(reply.threadSuggestion, { title: "项目排期" });
 
   // Undo "created" -> deletes mem_created_by_turn; undo "updated" -> restores previousContent
   await h.store.undoMemoryEvent(evCreated);

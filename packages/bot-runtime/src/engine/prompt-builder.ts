@@ -36,6 +36,8 @@ export interface AgentPromptInput {
   readonly attachmentGuidance?: string;
   readonly computerGuidance?: string;
   readonly dshGuidance?: string;
+  /** Interactive single-Bot chats only, when `bot_thread_suggest_new` is mounted. */
+  readonly threadSuggestGuidance?: string;
   readonly unattended?: boolean;
   readonly groupTurn?: { readonly hasHandoffTool: boolean };
 }
@@ -212,6 +214,7 @@ export function buildAgentSystemPrompt(input: AgentPromptInput): string {
   if (input.attachmentGuidance) scenarioLines.push(input.attachmentGuidance);
   if (input.computerGuidance) scenarioLines.push(input.computerGuidance);
   if (input.dshGuidance && !input.unattended) scenarioLines.push(input.dshGuidance);
+  if (input.threadSuggestGuidance && !input.unattended && !input.groupTurn) scenarioLines.push(input.threadSuggestGuidance);
   if (input.groupTurn) {
     scenarioLines.push(
       "Group discussion: reply as the selected Bot. Address the current participant's message in light of the group context, " +

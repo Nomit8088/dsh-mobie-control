@@ -1,5 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
-import { BOT_DEFAULT_LIMITS, BOT_REASONING_EFFORTS, BotError, DEFAULT_BOT_ACCOUNT_QUOTAS, checkBotPersonalLegacyInstructions, isBotConnectorHints, isBotMemoryChangeEvents, isBotPersonaPreset, isBotTurnSources, parseBotComputerSettings, parseBotDshDispatches, parseBotLoginRevocation, parseBotPersonalSettings, parseBotPersonalSettingsSetArgs, parseBotSigned, parseTrustState, trustEffectiveKeyset, } from "@dsh-mobile/protocol";
+import { BOT_DEFAULT_LIMITS, BOT_REASONING_EFFORTS, BotError, DEFAULT_BOT_ACCOUNT_QUOTAS, checkBotPersonalLegacyInstructions, isBotConnectorHints, isBotMemoryChangeEvents, isBotThreadSuggestion, isBotPersonaPreset, isBotTurnSources, parseBotComputerSettings, parseBotDshDispatches, parseBotLoginRevocation, parseBotPersonalSettings, parseBotPersonalSettingsSetArgs, parseBotSigned, parseTrustState, trustEffectiveKeyset, } from "@dsh-mobile/protocol";
 import { BotGoogleStore } from "./google-store.js";
 import { BotCliStore } from "./cli-store.js";
 import { BotMcpStore } from "./mcp-store.js";
@@ -1151,6 +1151,7 @@ export class BotLedger {
                 ...(isBotTurnSources(item.sources) ? { sources: item.sources } : {}),
                 ...(isBotConnectorHints(item.connectorHints) ? { connectorHints: item.connectorHints } : {}),
                 ...(isBotMemoryChangeEvents(item.memoryEvents) ? { memoryEvents: item.memoryEvents } : {}),
+                ...(isBotThreadSuggestion(item.threadSuggestion) ? { threadSuggestion: item.threadSuggestion } : {}),
             });
         }
         return evidence;

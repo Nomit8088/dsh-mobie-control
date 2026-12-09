@@ -20,6 +20,7 @@ import type {
   BotSchedule,
   BotScheduleCreateArgs,
   BotScheduleUpdateArgs,
+  BotThreadSuggestion,
   BotThreadSummary,
   BotTurnSource,
   BotTurnTerminalStatus,
@@ -95,6 +96,7 @@ export type BotStreamEvent =
       readonly connectorHints?: readonly BotConnectorHint[];
       readonly memoryEvents?: readonly BotMemoryChangeEvent[];
       readonly dshDispatches?: readonly BotDshDispatchReceipt[];
+      readonly threadSuggestion?: BotThreadSuggestion;
       readonly usage?: BotTurnUsage;
       readonly deliverables?: readonly BotDeliverableSummary[];
       readonly error?: BotWireError;
@@ -133,6 +135,8 @@ export interface BotSendTurnInput {
   readonly attachments?: readonly BotAttachmentRef[];
   readonly modelOverride?: string;
   readonly signal: AbortSignal;
+  /** Interactive single-Bot chat negotiated `bot/v1/thread-suggest`; mounts `bot_thread_suggest_new` when eligible. */
+  readonly threadSuggest?: boolean;
   /** Live sanitized connector statuses for Layer 4 System Prompt injection. */
   readonly connectorStatuses?: readonly BotConnectorStatusItem[];
   /** Permission & connector visibility context for read-only Skills (Layer 6 + `bot_skill_read`). */

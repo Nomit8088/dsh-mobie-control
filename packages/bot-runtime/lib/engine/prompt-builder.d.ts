@@ -34,6 +34,8 @@ export interface AgentPromptInput {
     readonly attachmentGuidance?: string;
     readonly computerGuidance?: string;
     readonly dshGuidance?: string;
+    /** Interactive single-Bot chats only, when `bot_thread_suggest_new` is mounted. */
+    readonly threadSuggestGuidance?: string;
     readonly unattended?: boolean;
     readonly groupTurn?: {
         readonly hasHandoffTool: boolean;

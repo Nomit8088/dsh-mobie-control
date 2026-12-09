@@ -1850,6 +1850,12 @@ open ──断线/后台──> (保留于 bridge 注册表；重连后 pending/
 
 App 使用现有 `bot/model/set` 写入选择。节点用当前模型目录校验档位。已被移除的已保存档位在下一回合按模型默认值执行。图片能力以及下一回合使用的思考档位在 Bot 节点解析。[协议类型与校验](../../packages/mobile-protocol/src/bot-frames.ts) · [模型目录与热更新](../../deploy/bot-runtime/README.md#模型目录与热更新)
 
+## Bot 话题建议协议
+
+可选能力 `bot/v1/thread-suggest` 依赖 `bot/v1/threads`：App 同时提供两者时节点才协商它，握手上下文不增加字段。协商后，节点可在 `status: "completed"` 的 `bot/turn/terminal` 上附带 `threadSuggestion: { title }`，并在对应助手 `bot/history` 项上返回同一字段。`title` 按 `isBotThreadTitle` 校验（去空白后 1–120 个字符，无控制字符），对象不允许其他键。旧 App 的帧校验拒绝未知键，因此节点只向协商了该能力的连接发送此字段，其余连接收到不含该字段的原帧。旧节点可能回显未知能力名，但不会发送该字段，App 只在字段存在时显示建议。
+
+该字段只是建议，节点不会因此新建话题。App 在用户点按后调用现有 `bot/thread/create`（带建议标题），再切换话题并预填输入框。触发条件与守卫见 [Bot 架构 §12.3](../bot/architecture.md#123-单-bot-多话题threads与上下文重置)。[契约与校验](../../packages/mobile-protocol/src/bot-threads.ts) · [帧校验](../../packages/mobile-protocol/src/bot-frames.ts)
+
 ## Bot 应用连接器协议
 
 Phase 2 在 `/bot/v1` 增加三个可选能力。App 同时检查 `negotiatedCaps` 和 `bot/accepted.context` 中对应的 `true` 字段才调用管理 RPC。节点仅在双方协商成功且配置和账号权限满足时发送这些字段。缺失字段按不可用处理，旧 App 继续收到原上下文形状。

@@ -101,10 +101,12 @@ import { DeliverablePreviewModal, type PreviewFile } from "../ui/codex/Deliverab
 import { FileTypeBadge } from "../ui/codex/FileTypeBadge.tsx";
 import {
   AlertCircleIcon,
+  ChatBubbleIcon,
   ChevronDownIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
   ClockIcon,
+  CloseIcon,
   FileIcon,
   GalleryIcon,
   LaptopIcon,
@@ -114,6 +116,7 @@ import { MarkdownBlock } from "../ui/codex/MarkdownBlock.tsx";
 import { PulseView } from "../ui/codex/Motion.tsx";
 import { personalBotError, personalBotStateLabel } from "../ui/codex/personal-bot-view.ts";
 import { scheduleThreadNames, shouldShowPersonaOnboarding } from "../ui/codex/personal-settings-view.ts";
+import { botThreadCapsuleView, botThreadSuggestionTarget, type BotThreadSuggestionTarget } from "../ui/codex/bot-thread-view.ts";
 import { PersonaOnboardingRow } from "../ui/codex/PersonaOnboardingRow.tsx";
 import { ActionButton, Card, Hint, text } from "../ui/codex/Primitives.tsx";
 import { formatByteSize } from "../ui/codex/session-progress.ts";
@@ -326,6 +329,8 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
   const [modelPickerContext, setModelPickerContext] = useState<BotContextV1 | null>(null);
   const [schedulesOpen, setSchedulesOpen] = useState(false);
   const [threadsOpen, setThreadsOpen] = useState(false);
+  /** Topic-switch suggestions the user used or dismissed on this page (by assistant message ID). */
+  const [dismissedSuggestions, setDismissedSuggestions] = useState<ReadonlySet<string>>(() => new Set());
   const [memoryScreen, setMemoryScreen] = useState<{ visible: boolean; scope: BotMemoryScope }>({
     visible: false,
     scope: "account",
@@ -634,11 +639,45 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
   const supportsMemory = caps.includes(BOT_CAP_MEMORY);
   const supportsAgentProfile = caps.includes(BOT_CAP_AGENT_PROFILE);
   const supportsSkills = caps.includes(BOT_CAP_SKILLS);
-  const activeThread = useMemo(
-    () => (active?.threads ?? []).find(t => t.threadId === active?.activeThreadId) ?? (active?.threads ?? []).find(t => t.isMain) ?? null,
-    [active?.activeThreadId, active?.threads],
-  );
   const scheduleThreadTitles = useMemo(() => scheduleThreadNames(active?.threads ?? []), [active?.threads]);
+  const threadCapsule = useMemo(
+    () => botThreadCapsuleView(active?.threads ?? [], active?.activeThreadId ?? active?.context?.threadId),
+    [active?.threads, active?.activeThreadId, active?.context?.threadId],
+  );
+  const threadSuggestion = useMemo(
+    () => botThreadSuggestionTarget(active?.messages ?? [], {
+      hidden: !supportsThreads || !isConnected || offlineReadOnly || revoked || isStreaming,
+      dismissed: dismissedSuggestions,
+    }),
+    [active?.messages, supportsThreads, isConnected, offlineReadOnly, revoked, isStreaming, dismissedSuggestions],
+  );
+  const dismissThreadSuggestion = useCallback((messageId: string) => {
+    setDismissedSuggestions(previous => new Set(previous).add(messageId));
+  }, []);
+  const openThreadsSheet = useCallback(() => {
+    Keyboard.dismiss();
+    setThreadsOpen(true);
+    if (isConnected) void botStore?.refreshThreads();
+  }, [botStore, isConnected]);
+  const handleThreadSuggestion = useCallback(async (target: BotThreadSuggestionTarget) => {
+    if (!botStore) return;
+    Keyboard.dismiss();
+    dismissThreadSuggestion(target.messageId);
+    try {
+      await botStore.createThread(target.title);
+      // Prefill only an empty composer so a draft in progress is never replaced; the user sends it.
+      const prefilled = Boolean(target.triggerText) && !draftRef.current.trim();
+      if (prefilled) updateDraft(target.triggerText);
+      showToast(`已切换到新话题「${target.title}」${prefilled ? "，原问题已填入输入框" : ""}`, "success");
+    } catch (err) {
+      setDismissedSuggestions(previous => {
+        const next = new Set(previous);
+        next.delete(target.messageId);
+        return next;
+      });
+      showToast(err instanceof Error ? err.message : "创建话题失败", "error");
+    }
+  }, [botStore, dismissThreadSuggestion, showToast, updateDraft]);
 
   // First-chat persona quick picks: read the stored preset once per connection while the
   // owner's personal transcript is empty; the row renders only after the read says `default`.
@@ -1365,6 +1404,33 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
             }}
           />
         ) : null}
+        {threadSuggestion?.messageId === msg.messageId ? (
+          <View style={styles.threadSuggestRow}>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={threadSuggestion.label}
+              accessibilityHint="新建这个话题并把原问题填入输入框，不会自动发送"
+              onPress={() => void handleThreadSuggestion(threadSuggestion)}
+              style={({ pressed }) => [styles.threadSuggestBtn, {
+                backgroundColor: pressed ? colors.bgRow : colors.bgElevated, borderColor: colors.border,
+              }]}
+            >
+              <ChatBubbleIcon size={14} color={colors.textSecondary} />
+              <Text numberOfLines={1} style={text(fonts.small, { color: colors.text, weight: "600", flexShrink: 1 })}>
+                {threadSuggestion.label}
+              </Text>
+            </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="不用另开话题"
+              hitSlop={8}
+              onPress={() => dismissThreadSuggestion(threadSuggestion.messageId)}
+              style={({ pressed }) => [styles.threadSuggestDismiss, { opacity: pressed ? 0.6 : 1 }]}
+            >
+              <CloseIcon size={12} color={colors.textTertiary} />
+            </Pressable>
+          </View>
+        ) : null}
         {msg.deliverables && msg.deliverables.length > 0 ? (
           <View style={styles.deliverableList}>
             {msg.deliverables.map(deliv => (
@@ -1612,73 +1678,6 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
 
       {edgeBanner}
 
-      {supportsThreads && !revoked ? (
-        <View style={[styles.threadBar, { backgroundColor: colors.bgHeader, borderBottomColor: colors.border }]}>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={`切换话题，当前话题 ${activeThread?.title ?? "默认主话题"}`}
-            onPress={() => {
-              Keyboard.dismiss();
-              setThreadsOpen(true);
-              if (isConnected) void botStore.refreshThreads();
-            }}
-            style={({ pressed }) => [
-              styles.threadSelector,
-              { backgroundColor: pressed ? colors.bgRow : colors.bgElevated, borderColor: colors.border },
-            ]}
-          >
-            <Text numberOfLines={1} style={text(fonts.tiny, { color: colors.text, weight: "600", flexShrink: 1 })}>
-              {`话题：${activeThread?.title ?? "默认主话题"}`}
-            </Text>
-            {(active?.threads.length ?? 0) > 1 ? (
-              <Text style={text(fonts.micro, { color: colors.textTertiary })}>
-                {`(${active!.threads.length})`}
-              </Text>
-            ) : null}
-            <ChevronDownIcon size={10} color={colors.textSecondary} />
-          </Pressable>
-          <View style={styles.threadBarActions}>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="新建话题"
-              disabled={!isConnected || offlineReadOnly || isStreaming}
-              onPress={() => {
-                Keyboard.dismiss();
-                void botStore.createThread().then(
-                  () => showToast("已创建并切换到新话题", "success"),
-                  err => showToast(err instanceof Error ? err.message : "创建话题失败", "error"),
-                );
-              }}
-              style={({ pressed }) => [
-                styles.threadActionBtn,
-                {
-                  borderColor: colors.border,
-                  backgroundColor: pressed ? colors.bgRow : "transparent",
-                  opacity: !isConnected || offlineReadOnly || isStreaming ? 0.45 : 1,
-                },
-              ]}
-            >
-              <Text style={text(fonts.tiny, { color: colors.text, weight: "600" })}>+ 新话题</Text>
-            </Pressable>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="清空当前上下文或管理话题"
-              onPress={() => {
-                Keyboard.dismiss();
-                setThreadsOpen(true);
-                if (isConnected) void botStore.refreshThreads();
-              }}
-              style={({ pressed }) => [
-                styles.threadActionBtn,
-                { borderColor: colors.border, backgroundColor: pressed ? colors.bgRow : "transparent" },
-              ]}
-            >
-              <Text style={text(fonts.tiny, { color: colors.textSecondary, weight: "600" })}>清空/管理</Text>
-            </Pressable>
-          </View>
-        </View>
-      ) : null}
-
       {computerStatusStrip ? (
         <Pressable
           accessibilityRole="button"
@@ -1741,7 +1740,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
           data={transcriptRows}
           keyExtractor={item => item.key}
           renderItem={renderTranscriptItem}
-          extraData={`${active?.activeThreadId ?? ""}:${active?.undoneMemoryEventIds.length ?? 0}:${active?.streaming?.lastSeq ?? ""}:${active?.streaming?.text.length ?? 0}:${active?.streaming?.reasoning.length ?? 0}:${active?.streaming?.tools.length ?? 0}:${recoveryStatus}:${offlineReadOnly}:${active?.loadingHistory === true}:${active?.computerStateMode ?? ""}:${active?.computerTurnRecords.length ?? 0}:${latestLiveComputerRecord?.messageId ?? ""}:${liveThumb?.dataUri.length ?? 0}:${thumbSyncing}`}
+          extraData={`${active?.activeThreadId ?? ""}:${active?.undoneMemoryEventIds.length ?? 0}:${active?.streaming?.lastSeq ?? ""}:${active?.streaming?.text.length ?? 0}:${active?.streaming?.reasoning.length ?? 0}:${active?.streaming?.tools.length ?? 0}:${recoveryStatus}:${offlineReadOnly}:${active?.loadingHistory === true}:${active?.computerStateMode ?? ""}:${active?.computerTurnRecords.length ?? 0}:${latestLiveComputerRecord?.messageId ?? ""}:${liveThumb?.dataUri.length ?? 0}:${thumbSyncing}:${threadSuggestion?.messageId ?? ""}`}
           style={styles.transcript}
           contentContainerStyle={styles.transcriptContent}
           keyboardShouldPersistTaps="handled"
@@ -1796,6 +1795,16 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
               ? () => {
                   Keyboard.dismiss();
                   setAttachmentSheetOpen(true);
+                }
+              : undefined
+          }
+          threadControl={
+            supportsThreads && !revoked
+              ? {
+                  label: threadCapsule.label,
+                  accessibilityLabel: threadCapsule.accessibilityLabel,
+                  iconOnly: threadCapsule.iconOnly,
+                  onPress: openThreadsSheet,
                 }
               : undefined
           }
@@ -2491,38 +2500,28 @@ const styles = StyleSheet.create({
     gap: 2,
     flexShrink: 0,
   },
-  threadBar: {
-    minHeight: 42,
+  threadSuggestRow: {
     flexDirection: "row",
     alignItems: "center",
-    justifyContent: "space-between",
-    gap: metrics.space.sm,
+    alignSelf: "flex-start",
+    maxWidth: "94%",
+    gap: metrics.space.xs,
+  },
+  threadSuggestBtn: {
+    flexShrink: 1,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    minHeight: 36,
     paddingHorizontal: metrics.space.md,
-    paddingVertical: 6,
-    borderBottomWidth: StyleSheet.hairlineWidth,
-  },
-  threadSelector: {
-    flex: 1,
-    minWidth: 0,
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 6,
-    paddingHorizontal: 10,
-    paddingVertical: 6,
     borderRadius: metrics.radius.chip,
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
   },
-  threadBarActions: {
-    flexDirection: "row",
+  threadSuggestDismiss: {
+    width: 28,
+    height: 28,
     alignItems: "center",
-    gap: 6,
-    flexShrink: 0,
-  },
-  threadActionBtn: {
-    paddingHorizontal: 9,
-    paddingVertical: 5,
-    borderRadius: metrics.radius.chip,
-    borderWidth: 1,
+    justifyContent: "center",
   },
   headerTitleBox: {
     flex: 1,

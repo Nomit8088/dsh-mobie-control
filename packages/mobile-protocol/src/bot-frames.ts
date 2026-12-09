@@ -90,7 +90,9 @@ import {
   type BotThreadCreateArgs,
   type BotThreadDeleteArgs,
   type BotThreadListArgs,
+  type BotThreadSuggestion,
   type BotThreadUpdateArgs,
+  isBotThreadSuggestion,
   isBotThreadsContext,
   parseBotThreadClearArgs,
   parseBotThreadCreateArgs,
@@ -548,6 +550,8 @@ export interface BotTurnTerminalFrame {
   readonly connectorHints?: readonly BotConnectorHint[];
   readonly memoryEvents?: readonly BotMemoryChangeEvent[];
   readonly dshDispatches?: readonly BotDshDispatchReceipt[];
+  /** Only with `bot/v1/thread-suggest`, on completed turns: the Bot suggests a new thread for this request. */
+  readonly threadSuggestion?: BotThreadSuggestion;
   readonly usage?: BotTurnUsage;
   readonly deliverables?: readonly BotDeliverableSummary[];
   readonly error?: BotWireError;
@@ -1936,6 +1940,7 @@ export function parseBotServerFrame(
           "connectorHints",
           "memoryEvents",
           "dshDispatches",
+          "threadSuggestion",
           "usage",
           "deliverables",
           "error",
@@ -1955,6 +1960,7 @@ export function parseBotServerFrame(
         (snap.connectorHints !== undefined && !isBotConnectorHints(snap.connectorHints)) ||
         (snap.memoryEvents !== undefined && !isBotMemoryChangeEvents(snap.memoryEvents)) ||
         (snap.dshDispatches !== undefined && !parseBotDshDispatches(snap.dshDispatches)) ||
+        (snap.threadSuggestion !== undefined && !isBotThreadSuggestion(snap.threadSuggestion)) ||
         (snap.usage !== undefined && !checkBotTurnUsage(snap.usage)) ||
         (snap.deliverables !== undefined &&
           !checkArray<BotDeliverableSummary>(checkBotDeliverableSummary, d => d.deliverableId, 64)(

@@ -621,6 +621,7 @@ App 与节点协商 `bot/v1/mail-connection` 与握手上下文中的 `mailConne
 | --- | --- | --- | --- |
 | `bot/v1/memory` | `memory: { enabled: true, maxPerScope }` | `bot/memory/{list,search,upsert,delete,clear}`；`bot/turn/terminal` 与 `bot/history` 附带可选 `memoryEvents` | [bot-memory.ts](../../packages/mobile-protocol/src/bot-memory.ts) |
 | `bot/v1/threads` | `threadsSummary: { activeThreadId, totalCount }` | `bot/thread/{list,create,update,clear,delete}`；`bot/schedule/create` 支持可选 `threadId` | [bot-threads.ts](../../packages/mobile-protocol/src/bot-threads.ts) |
+| `bot/v1/thread-suggest` | 无（需同时协商 `bot/v1/threads`） | `bot/turn/terminal` 与助手 `bot/history` 项附带可选 `threadSuggestion: { title }` | [bot-threads.ts](../../packages/mobile-protocol/src/bot-threads.ts) |
 | `bot/v1/agent-profile` | `agentProfile: true` | 扩展 `bot/personal/settings/{get,set}`：`personaPreset`、`instructions`（上限 `8,000` 字符）、`memoryEnabled`、`inheritAccountMemory`、`disabledSkillIds` | [bot-personal.ts](../../packages/mobile-protocol/src/bot-personal.ts) |
 | `bot/v1/skills` | `skills: { enabled: true, maxPrivateSkills, publicCount, privateCount }` | `bot/skill/{list,get,upsert,delete}` | [bot-skills.ts](../../packages/mobile-protocol/src/bot-skills.ts) |
 
@@ -644,6 +645,8 @@ App 与节点协商 `bot/v1/mail-connection` 与握手上下文中的 `mailConne
 
 - `ledger.sqlite` 新增 `bot_threads` 表（[thread-store.ts](../../packages/bot-runtime/src/thread-store.ts)），主话题固定为 `main:${botId}:${accountId}`，自定义话题为 `t:${botId}:${accountId}:${token}`；所有带 `threadId` 的 RPC 强校验 `(botId, accountId)` 归属。
 - 未协商 `bot/v1/threads` 的旧客户端无缝沿用主话题；`bot/thread/clear` 仅清理目标话题的 L3 历史消息、阶段摘要与历史检索索引，保留 L1/L2 长期记忆；`bot/thread/delete` 禁止删除主话题并在目标话题仍绑定活跃定时任务时返回 `thread/has-active-schedules`。
+- **自动命名**（[thread-titles.ts](../../packages/bot-runtime/src/thread-titles.ts)）：未带标题或以「新话题」创建的自定义话题，在首个完成的交互回合后由节点按最早可用的用户消息确定性命名，不调用模型、不占配额。命名时去掉 Markdown、代码块、`@` 提及、URL、附件占位与多余空白，取第一条可用行，按宽字符 1.75、其他字符 1 的宽度截到 28 个单位（约 16 个汉字或 28 个拉丁字符），截断时以「…」结尾；没有可用文字时保留「新话题」，后续回合再试。主话题不自动命名。`bot_threads.title_auto` 记录标题仍由节点管理，`bot/thread/update` 改名后置 0，之后不再覆盖（即使改回「新话题」）。该列与 `suggested_at_count` 均以幂等 `ALTER TABLE ADD COLUMN` 迁移加入，旧库中仍为「新话题」的自定义话题回填为自动。App 在每次 `bot/turn/terminal` 后刷新话题列表以显示新标题。
+- **另开话题建议**（[thread-suggest.ts](../../packages/bot-runtime/src/capabilities/thread-suggest.ts)）：App 协商 `bot/v1/thread-suggest` 后，单 Bot 交互回合可挂载模型工具 `bot_thread_suggest_new({ title })`。群聊回合与无人值守定时任务不挂载。节点只在当前话题此前已有至少 `6` 条消息、且距上次建议至少 `20` 条消息时挂载该工具，并附加场景提示要求仅在新请求与当前话题明显无关时少量使用，且照常在同一回复中回答。每回合只接受第一次调用，标题按自动命名规则清洗截断。回合完成时建议作为 `threadSuggestion` 附在 `bot/turn/terminal` 上，并写入 `turn_evidence` 随助手历史项返回；`suggested_at_count` 记录建议时的消息数，清空话题上下文时重置。未协商该能力的连接收不到该字段。
 
 ### 12.4 分层 Prompt 编排、连接器实时状态与 `maxSteps`
 
@@ -659,7 +662,7 @@ App 与节点协商 `bot/v1/mail-connection` 与握手上下文中的 `mailConne
 ### 12.6 Android App 端接入
 
 - [bot-connection.ts](../../apps/mobile/src/transport/bot-connection.ts) 在 `BOT_CLIENT_CAPS` 声明 4 项 Phase 1 能力；[BotCache](../../apps/mobile/src/store/bot-cache.ts) 保持 96 KiB Keystore 加密总预算与 11 元组退权边界，新增有界话题元数据缓存并在预算裁剪时优先淘汰话题元数据、保留主会话历史与目录摘要。
-- [BotStore](../../apps/mobile/src/store/bot-store.ts) 落地多话题状态隔离、14 项新 RPC、12 个中文错误提示及 `memoryEvents` 投影与一键撤销（`undoMemoryEvent`）；[BotChatScreen](../../apps/mobile/src/screens/BotChatScreen.tsx) 新增话题切换/新建/清空条（[BotThreadsSheet](../../apps/mobile/src/ui/codex/BotThreadsSheet.tsx)）与回复下轻提示胶囊（[BotMemoryCapsule](../../apps/mobile/src/ui/codex/BotMemoryCapsule.tsx)）；[PersonalBotSettings](../../apps/mobile/src/screens/PersonalBotSettings.tsx) 集成人格预设、8,000 字说明、自动记忆/L1 继承开关，并打通独立的「我的记忆（L1）/ 本 Bot 记忆（L2）」管理页（[BotMemoryScreen](../../apps/mobile/src/screens/BotMemoryScreen.tsx)）与「我的 Skills」管理页（[BotSkillsScreen](../../apps/mobile/src/screens/BotSkillsScreen.tsx)）。
+- [BotStore](../../apps/mobile/src/store/bot-store.ts) 落地多话题状态隔离、14 项新 RPC、12 个中文错误提示及 `memoryEvents` 投影与一键撤销（`undoMemoryEvent`）；[BotChatScreen](../../apps/mobile/src/screens/BotChatScreen.tsx) 在输入框底栏模型旁显示话题胶囊，点按打开话题面板（[BotThreadsSheet](../../apps/mobile/src/ui/codex/BotThreadsSheet.tsx)，一键新话题、命名新建与清空当前上下文），最新回复下按 `threadSuggestion` 显示可关闭的「另开话题「标题」继续」与回复下轻提示胶囊（[BotMemoryCapsule](../../apps/mobile/src/ui/codex/BotMemoryCapsule.tsx)）；[PersonalBotSettings](../../apps/mobile/src/screens/PersonalBotSettings.tsx) 集成人格预设、8,000 字说明、自动记忆/L1 继承开关，并打通独立的「我的记忆（L1）/ 本 Bot 记忆（L2）」管理页（[BotMemoryScreen](../../apps/mobile/src/screens/BotMemoryScreen.tsx)）与「我的 Skills」管理页（[BotSkillsScreen](../../apps/mobile/src/screens/BotSkillsScreen.tsx)）。
 
 ## 13. Phase 2 应用连接器与无人值守任务
 

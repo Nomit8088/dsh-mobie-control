@@ -28,6 +28,13 @@ export interface ThreadHistorySearchHit {
 export declare class BotThreadStore {
     #private;
     constructor(db: DatabaseSync);
+    /**
+     * Additive, idempotent columns on `bot_threads`:
+     * - `title_auto`: 1 while the title is the runtime default or derived by auto-titling, 0 once a user set it.
+     *   Existing custom threads still titled with the default are backfilled to 1 in the same transaction.
+     * - `suggested_at_count`: thread message count when the last topic-switch suggestion was shown.
+     */
+    private migrate;
     private runTransaction;
     ensureMainThread(botId: string, accountId: string, now?: number): BotThreadSummary;
     getThread(botId: string, accountId: string, threadId: string): BotThreadSummary | null;
@@ -50,6 +57,14 @@ export declare class BotThreadStore {
         readonly pinned?: boolean;
         readonly archived?: boolean;
     }, now?: number): BotThreadSummary;
+    /**
+     * Titles a custom thread from its earliest usable user message after a completed turn. Applies only while
+     * the title is still the default and was never set by the user; returns the updated thread or `null`.
+     */
+    applyAutoTitle(botId: string, accountId: string, threadId: string, now?: number): BotThreadSummary | null;
+    /** Thread message count at the last topic-switch suggestion, or `null` when none since creation or clear. */
+    getSuggestionMark(botId: string, accountId: string, threadId: string): number | null;
+    markSuggestion(botId: string, accountId: string, threadId: string, messageCount: number): void;
     getSummary(botId: string, accountId: string, threadId: string): ThreadSummaryRecord | null;
     upsertSummary(record: {
         readonly threadId: string;

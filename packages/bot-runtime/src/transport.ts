@@ -9,6 +9,7 @@ import {
   BOT_CAP_PERSONAL_SETTINGS,
   BOT_CAP_REASONING,
   BOT_CAP_SCHEDULES,
+  BOT_CAP_THREAD_SUGGEST,
   BOT_CLI_CONNECTORS,
   BOT_DEFAULT_LIMITS,
   BOT_CAP_GROUPS,
@@ -493,6 +494,7 @@ export class BotWssServer {
     try {
       const supportsSources = conn.session?.context.turnSources === true;
       const supportsMemory = conn.session?.context.memory?.enabled === true;
+      const supportsThreadSuggest = conn.session?.context.negotiatedCaps.includes(BOT_CAP_THREAD_SUGGEST) === true;
       let effectiveFrame: BotServerFrame = frame;
       let fallback = fallbackFrame;
 
@@ -507,8 +509,8 @@ export class BotWssServer {
           frame.connectorHints !== undefined ||
           frame.assistantMessageId !== undefined;
         const hasMemoryEvents = frame.memoryEvents !== undefined;
-        if (hasSourceMeta || hasMemoryEvents || frame.dshDispatches !== undefined) {
-          const { sources, connectorHints, assistantMessageId, memoryEvents, dshDispatches, ...plainTerminal } = frame;
+        if (hasSourceMeta || hasMemoryEvents || frame.dshDispatches !== undefined || frame.threadSuggestion !== undefined) {
+          const { sources, connectorHints, assistantMessageId, memoryEvents, dshDispatches, threadSuggestion, ...plainTerminal } = frame;
           const visibleDispatches = dshDispatches?.filter(receipt => this.canSeeDshHost(conn.session, receipt.hostId));
           effectiveFrame = {
             ...plainTerminal,
@@ -517,6 +519,7 @@ export class BotWssServer {
             ...(supportsSources && assistantMessageId !== undefined ? { assistantMessageId } : {}),
             ...(supportsMemory && memoryEvents !== undefined ? { memoryEvents } : {}),
             ...(visibleDispatches?.length ? { dshDispatches: visibleDispatches } : {}),
+            ...(supportsThreadSuggest && threadSuggestion !== undefined ? { threadSuggestion } : {}),
           };
           fallback = () => plainTerminal;
         }
@@ -1676,8 +1679,9 @@ export class BotWssServer {
           const page = await this.#engine.listHistory(historyScope, frame.args.cursor, frame.args.limit, frame.args.order);
           const supportsSources = session.context.turnSources === true;
           const supportsMemory = session.context.memory?.enabled === true;
+          const supportsThreadSuggest = session.context.negotiatedCaps.includes(BOT_CAP_THREAD_SUGGEST);
           const filteredItems = page.items.map(item => {
-            const { sources, connectorHints, memoryEvents, dshDispatches, ...plain } = item;
+            const { sources, connectorHints, memoryEvents, dshDispatches, threadSuggestion, ...plain } = item;
             const visibleDispatches = dshDispatches?.filter(receipt => this.canSeeDshHost(session, receipt.hostId));
             return {
               ...(visibleDispatches?.length ? { dshDispatches: visibleDispatches } : {}),
@@ -1685,18 +1689,20 @@ export class BotWssServer {
               ...(supportsSources && sources !== undefined ? { sources } : {}),
               ...(supportsSources && connectorHints !== undefined ? { connectorHints } : {}),
               ...(supportsMemory && memoryEvents !== undefined ? { memoryEvents } : {}),
+              ...(supportsThreadSuggest && threadSuggestion !== undefined ? { threadSuggestion } : {}),
             };
           });
           const filteredPage = { ...page, items: filteredItems };
           const response = { t: "res", id: frame.id, ok: true, value: filteredPage } as const;
           const hasOptionalMeta = filteredItems.some(
-            item => item.sources !== undefined || item.connectorHints !== undefined || item.memoryEvents !== undefined || item.dshDispatches !== undefined,
+            item => item.sources !== undefined || item.connectorHints !== undefined || item.memoryEvents !== undefined
+              || item.dshDispatches !== undefined || item.threadSuggestion !== undefined,
           );
           this.sendFrame(conn, response, hasOptionalMeta ? () => ({
             ...response,
             value: {
               ...page,
-              items: page.items.map(({ sources, connectorHints, memoryEvents, dshDispatches, ...item }) => item),
+              items: page.items.map(({ sources, connectorHints, memoryEvents, dshDispatches, threadSuggestion, ...item }) => item),
             },
           }) : undefined);
           return;
@@ -2147,6 +2153,7 @@ export class BotWssServer {
       attachments: args.attachments,
       modelOverride: args.modelOverride,
       signal: controller.signal,
+      ...(session.context.negotiatedCaps.includes(BOT_CAP_THREAD_SUGGEST) ? { threadSuggest: true } : {}),
       ...tools,
       assertAccess,
     });
@@ -2300,6 +2307,7 @@ export class BotWssServer {
           ...(event.connectorHints !== undefined ? { connectorHints: event.connectorHints } : {}),
           ...(event.memoryEvents !== undefined ? { memoryEvents: event.memoryEvents } : {}),
           ...(event.dshDispatches !== undefined ? { dshDispatches: event.dshDispatches } : {}),
+          ...(event.threadSuggestion !== undefined ? { threadSuggestion: event.threadSuggestion } : {}),
           ...(event.usage !== undefined ? { usage: event.usage } : {}),
           ...(event.deliverables !== undefined ? { deliverables: event.deliverables } : {}),
           ...(event.error !== undefined ? { error: event.error } : {}),

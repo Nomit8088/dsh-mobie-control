@@ -2,6 +2,11 @@
 import { platformParseData } from "./platform-data.js";
 import { platformExact, platformInteger } from "./platform.js";
 export const BOT_CAP_THREADS = "bot/v1/threads";
+/**
+ * Optional Bot topic-switch suggestion. Requires {@link BOT_CAP_THREADS}. Only when negotiated may the node
+ * attach `threadSuggestion` to `bot/turn/terminal` and `bot/history` items; strict older Apps reject the key.
+ */
+export const BOT_CAP_THREAD_SUGGEST = "bot/v1/thread-suggest";
 export const BOT_THREAD_MAX_TITLE = 120;
 export const BOT_THREAD_MAX_SUMMARY = 500;
 export const BOT_THREAD_MAX_PER_BOT = 100;
@@ -47,6 +52,9 @@ export function isBotThreadsContext(value) {
         activeThreadId: isBotThreadId,
         totalCount: v => platformInteger(v) && v >= 0 && v <= 1_000,
     });
+}
+export function isBotThreadSuggestion(value) {
+    return platformExact(value, { title: isBotThreadTitle });
 }
 export function isBotThreadSummary(value) {
     if (!isPlainRecord(value))

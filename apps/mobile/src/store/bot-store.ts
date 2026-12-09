@@ -72,6 +72,7 @@ import {
   b64urlEncode,
   isBotChatImageMimeType,
   isBotMemoryChangeEvents,
+  isBotThreadSuggestion,
   isBotTurnSources,
   isBotConnectorHints,
   type AppBotDirectoryItem,
@@ -113,6 +114,7 @@ import {
   type BotHistoryItem,
   type BotHistoryPage,
   type BotMemoryChangeEvent,
+  type BotThreadSuggestion,
   type BotMemoryClearArgs,
   type BotMemoryClearResponse,
   type BotMemoryDeleteArgs,
@@ -211,6 +213,8 @@ export interface BotChatMessage {
   readonly sources?: readonly BotTurnSource[];
   readonly connectorHints?: readonly BotConnectorHint[];
   readonly memoryEvents?: readonly BotMemoryChangeEvent[];
+  /** `bot/v1/thread-suggest`: the Bot suggests continuing the triggering request in a new thread. */
+  readonly threadSuggestion?: BotThreadSuggestion;
 }
 
 export interface BotStreamingTurn {
@@ -569,6 +573,7 @@ function mergeHistoryItems(
       ...(isBotTurnSources(item.sources) ? { sources: item.sources } : {}),
       ...(isBotConnectorHints(item.connectorHints) ? { connectorHints: item.connectorHints } : {}),
       ...(isBotMemoryChangeEvents(item.memoryEvents) ? { memoryEvents: item.memoryEvents } : {}),
+      ...(item.role === "assistant" && isBotThreadSuggestion(item.threadSuggestion) ? { threadSuggestion: item.threadSuggestion } : {}),
     });
   }
   if (mode === "replace") {
@@ -1965,7 +1970,8 @@ export class BotStore {
             frame.sources?.length ||
             frame.dshDispatches?.length ||
             frame.connectorHints?.length ||
-            frame.memoryEvents?.length
+            frame.memoryEvents?.length ||
+            frame.threadSuggestion
           ) {
             assistantMsgId = frame.assistantMessageId ?? `turn:${frame.turnId}`;
             const assistantMsg: BotChatMessage = {
@@ -1978,6 +1984,7 @@ export class BotStore {
               ...(frame.dshDispatches?.length ? { dshDispatches: frame.dshDispatches } : {}),
               ...(frame.connectorHints?.length ? { connectorHints: frame.connectorHints } : {}),
               ...(frame.memoryEvents?.length ? { memoryEvents: frame.memoryEvents } : {}),
+              ...(frame.threadSuggestion ? { threadSuggestion: frame.threadSuggestion } : {}),
             };
             const existingIdx = messages.findIndex(m => m.messageId === assistantMsgId);
             if (existingIdx >= 0) messages[existingIdx] = assistantMsg;

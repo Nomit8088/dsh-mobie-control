@@ -2,7 +2,7 @@
 import { type BotAttachmentRef, type BotAuthEpoch, type BotBinding, type BotChatFeatures, type BotConfirmDecision, type BotContextV1, type BotDeliverableSummary, type BotHandshakeChallenge, type BotHandshakeRejectCode, type BotPendingConfirmation, type BotReasoningEffort, type BotResult, type BotSha256Hex, type BotSigned, type BotTurnTerminalStatus, type BotTurnUsage, type BotVerify, type BotWireError } from "./bot-contracts.ts";
 import { type BotPersonalSettingsSetArgs } from "./bot-personal.ts";
 import { type BotMemoryChangeEvent, type BotMemoryClearArgs, type BotMemoryDeleteArgs, type BotMemoryListArgs, type BotMemorySearchArgs, type BotMemoryUpsertArgs } from "./bot-memory.ts";
-import { type BotThreadClearArgs, type BotThreadCreateArgs, type BotThreadDeleteArgs, type BotThreadListArgs, type BotThreadUpdateArgs } from "./bot-threads.ts";
+import { type BotThreadClearArgs, type BotThreadCreateArgs, type BotThreadDeleteArgs, type BotThreadListArgs, type BotThreadSuggestion, type BotThreadUpdateArgs } from "./bot-threads.ts";
 import { type BotSkillDeleteArgs, type BotSkillGetArgs, type BotSkillListArgs, type BotSkillUpsertArgs } from "./bot-skills.ts";
 import { type BotGoogleConnectionRequest } from "./bot-google.ts";
 import { type BotCliConnectionRequest } from "./bot-cli-connectors.ts";
@@ -293,6 +293,8 @@ export interface BotTurnTerminalFrame {
     readonly connectorHints?: readonly BotConnectorHint[];
     readonly memoryEvents?: readonly BotMemoryChangeEvent[];
     readonly dshDispatches?: readonly BotDshDispatchReceipt[];
+    /** Only with `bot/v1/thread-suggest`, on completed turns: the Bot suggests a new thread for this request. */
+    readonly threadSuggestion?: BotThreadSuggestion;
     readonly usage?: BotTurnUsage;
     readonly deliverables?: readonly BotDeliverableSummary[];
     readonly error?: BotWireError;

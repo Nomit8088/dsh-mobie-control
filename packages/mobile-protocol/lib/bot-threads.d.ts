@@ -1,4 +1,9 @@
 export declare const BOT_CAP_THREADS: "bot/v1/threads";
+/**
+ * Optional Bot topic-switch suggestion. Requires {@link BOT_CAP_THREADS}. Only when negotiated may the node
+ * attach `threadSuggestion` to `bot/turn/terminal` and `bot/history` items; strict older Apps reject the key.
+ */
+export declare const BOT_CAP_THREAD_SUGGEST: "bot/v1/thread-suggest";
 export declare const BOT_THREAD_MAX_TITLE = 120;
 export declare const BOT_THREAD_MAX_SUMMARY = 500;
 export declare const BOT_THREAD_MAX_PER_BOT = 100;
@@ -17,6 +22,10 @@ export interface BotThreadSummary {
     readonly lastMessageAt: number | null;
     readonly createdAt: number;
     readonly updatedAt: number;
+}
+/** A Bot suggestion to continue the triggering request in a new thread with this title. */
+export interface BotThreadSuggestion {
+    readonly title: string;
 }
 export interface BotThreadListArgs {
     readonly includeArchived?: boolean;
@@ -64,6 +73,7 @@ export declare function isOwnedBotThreadId(threadId: unknown, botId: string, acc
 export declare function isBotThreadId(value: unknown): value is string;
 export declare function isBotThreadTitle(value: unknown): value is string;
 export declare function isBotThreadsContext(value: unknown): value is BotThreadsContext;
+export declare function isBotThreadSuggestion(value: unknown): value is BotThreadSuggestion;
 export declare function isBotThreadSummary(value: unknown): value is BotThreadSummary;
 export declare function parseBotThreadListArgs(value: unknown): BotThreadListArgs | null;
 export declare function parseBotThreadCreateArgs(value: unknown): BotThreadCreateArgs | null;

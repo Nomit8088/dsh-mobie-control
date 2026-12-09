@@ -31,6 +31,7 @@ import {
   BOT_CAP_SEARCH,
   BOT_CAP_SKILLS,
   BOT_CAP_THREADS,
+  BOT_CAP_THREAD_SUGGEST,
   BOT_CAP_TURN_SOURCES,
   BOT_CAP_TURN_STATUS,
   BOT_CHAT_ATTACHMENT_MIME_TYPES,
@@ -1535,6 +1536,7 @@ export class BotNodeHandshakeSession {
       if (cap === BOT_CAP_PERSONAL_SETTINGS) return true;
       if (cap === BOT_CAP_MEMORY) return true;
       if (cap === BOT_CAP_THREADS) return true;
+      if (cap === BOT_CAP_THREAD_SUGGEST) return this.#offeredCaps.includes(BOT_CAP_THREADS);
       if (cap === BOT_CAP_AGENT_PROFILE) return true;
       if (cap === BOT_CAP_SKILLS) return this.#controller.supportsSkills();
       if (cap === BOT_CAP_SEARCH) return scope.permissions.search;

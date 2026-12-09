@@ -4,6 +4,12 @@ import { platformExact, platformInteger } from "./platform.ts";
 
 export const BOT_CAP_THREADS = "bot/v1/threads" as const;
 
+/**
+ * Optional Bot topic-switch suggestion. Requires {@link BOT_CAP_THREADS}. Only when negotiated may the node
+ * attach `threadSuggestion` to `bot/turn/terminal` and `bot/history` items; strict older Apps reject the key.
+ */
+export const BOT_CAP_THREAD_SUGGEST = "bot/v1/thread-suggest" as const;
+
 export const BOT_THREAD_MAX_TITLE = 120;
 export const BOT_THREAD_MAX_SUMMARY = 500;
 export const BOT_THREAD_MAX_PER_BOT = 100;
@@ -24,6 +30,11 @@ export interface BotThreadSummary {
   readonly lastMessageAt: number | null;
   readonly createdAt: number;
   readonly updatedAt: number;
+}
+
+/** A Bot suggestion to continue the triggering request in a new thread with this title. */
+export interface BotThreadSuggestion {
+  readonly title: string;
 }
 
 export interface BotThreadListArgs {
@@ -116,6 +127,10 @@ export function isBotThreadsContext(value: unknown): value is BotThreadsContext 
     activeThreadId: isBotThreadId,
     totalCount: v => platformInteger(v) && (v as number) >= 0 && (v as number) <= 1_000,
   });
+}
+
+export function isBotThreadSuggestion(value: unknown): value is BotThreadSuggestion {
+  return platformExact(value, { title: isBotThreadTitle });
 }
 
 export function isBotThreadSummary(value: unknown): value is BotThreadSummary {

@@ -7,6 +7,7 @@ import {
   checkBotPersonalLegacyInstructions,
   isBotConnectorHints,
   isBotMemoryChangeEvents,
+  isBotThreadSuggestion,
   isBotPersonaPreset,
   isBotTurnSources,
   parseBotComputerSettings,
@@ -1451,7 +1452,7 @@ export class BotLedger {
   recordTurnEvidence(
     turnId: string,
     messageId: string,
-    evidence: Pick<BotHistoryItem, "sources" | "connectorHints" | "memoryEvents" | "dshDispatches">,
+    evidence: Pick<BotHistoryItem, "sources" | "connectorHints" | "memoryEvents" | "dshDispatches" | "threadSuggestion">,
   ): void {
     this.#db.prepare(`
       INSERT INTO turn_evidence (turn_id, message_id, evidence_json) VALUES (?, ?, ?)
@@ -1460,7 +1461,7 @@ export class BotLedger {
   }
 
   readTurnEvidence(botId: string, accountId: string, threadId: string, messageIds: readonly string[]) {
-    const evidence = new Map<string, Pick<BotHistoryItem, "sources" | "connectorHints" | "memoryEvents" | "dshDispatches">>();
+    const evidence = new Map<string, Pick<BotHistoryItem, "sources" | "connectorHints" | "memoryEvents" | "dshDispatches" | "threadSuggestion">>();
     if (messageIds.length === 0) return evidence;
     const placeholders = messageIds.map(() => "?").join(", ");
     const rows = this.#db.prepare(`
@@ -1476,6 +1477,7 @@ export class BotLedger {
         ...(isBotTurnSources(item.sources) ? { sources: item.sources } : {}),
         ...(isBotConnectorHints(item.connectorHints) ? { connectorHints: item.connectorHints } : {}),
         ...(isBotMemoryChangeEvents(item.memoryEvents) ? { memoryEvents: item.memoryEvents } : {}),
+        ...(isBotThreadSuggestion(item.threadSuggestion) ? { threadSuggestion: item.threadSuggestion } : {}),
       });
     }
     return evidence;

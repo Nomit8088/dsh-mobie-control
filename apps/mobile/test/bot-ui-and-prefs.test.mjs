@@ -294,7 +294,7 @@ test("humanizeBotTool maps browser, SSRF block, search, and schedule steps clean
 
 test("humanizeBotTool gives Chinese labels to connector and DSH tools", () => {
   const tools = ["bot_gitlab_read", "bot_gitlab_write", "bot_cteam_read", "bot_obsidian_read",
-    "bot_obsidian_write", "bot_dsh_read", "bot_dsh_dispatch", "bot_dsh_stop"];
+    "bot_obsidian_write", "bot_dsh_read", "bot_dsh_dispatch", "bot_dsh_stop", "bot_thread_suggest_new"];
   for (const toolName of tools) {
     for (const phase of ["started", "progress", "completed", "failed", "awaiting_confirmation"]) {
       const view = humanizeBotTool({ toolName, phase });
@@ -307,6 +307,7 @@ test("humanizeBotTool gives Chinese labels to connector and DSH tools", () => {
   assert.equal(humanizeBotTool({ toolName: "bot_cteam_read", phase: "completed" }).label, "已查询 CTeam 工作项");
   assert.equal(humanizeBotTool({ toolName: "bot_dsh_dispatch", phase: "completed" }).label, "已向 DSH 主机派发任务");
   assert.equal(humanizeBotTool({ toolName: "bot_dsh_stop", phase: "failed", summary: "permission forbidden" }).label, "已被安全策略拦截");
+  assert.equal(humanizeBotTool({ toolName: "bot_thread_suggest_new", phase: "completed" }).label, "已建议另开话题");
   assert.equal(humanizeBotTool({ toolName: "constructor", phase: "started" }).label, "constructor · 正在处理");
 });
 

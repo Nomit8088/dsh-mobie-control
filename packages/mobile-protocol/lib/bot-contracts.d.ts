@@ -7,7 +7,7 @@ import { type BotMcpConnectionsContext } from "./bot-mcp.ts";
 import { type BotMemoryChangeEvent, type BotMemoryContext } from "./bot-memory.ts";
 import { type BotSkillsContext } from "./bot-skills.ts";
 import { type BotGroupsContext } from "./bot-groups.ts";
-import { type BotThreadsContext } from "./bot-threads.ts";
+import { type BotThreadSuggestion, type BotThreadsContext } from "./bot-threads.ts";
 import { type BotConnectorHint, type BotTurnSource } from "./bot-turn-sources.ts";
 import { type PlatformTime, type PlatformVerify } from "./platform-sign.ts";
 import { isBotNodeId } from "./platform.ts";
@@ -883,6 +883,8 @@ export interface BotHistoryItem {
     readonly connectorHints?: readonly BotConnectorHint[];
     readonly memoryEvents?: readonly BotMemoryChangeEvent[];
     readonly dshDispatches?: readonly BotDshDispatchReceipt[];
+    /** Only with `bot/v1/thread-suggest`, on assistant items. */
+    readonly threadSuggestion?: BotThreadSuggestion;
 }
 export interface BotHistoryPage {
     readonly threadId: string;

@@ -1,7 +1,7 @@
 import { useState, type ReactNode } from "react";
 import { ActivityIndicator, Pressable, Text, TextInput, useWindowDimensions, View } from "react-native";
 import type { InputSelection } from "../../chat/input-trigger.ts";
-import { ArrowUpIcon, ChevronDownIcon, MicIcon, PlusIcon, SlidersIcon, StopIcon } from "./icons.tsx";
+import { ArrowUpIcon, ChatBubbleIcon, ChevronDownIcon, MicIcon, PlusIcon, SlidersIcon, StopIcon } from "./icons.tsx";
 import { ScalePressable } from "./Motion.tsx";
 import { text } from "./Primitives.tsx";
 import { PermissionPresetIcon } from "./SessionPermissionPicker.tsx";
@@ -34,7 +34,7 @@ export function ComposerIconButton({ label, hint, children, onPress, onLongPress
 
 /** The capsule is a fixed sibling of the transcript inside the keyboard viewport. */
 export function CodexComposer({ value, onChange, selection, onSelectionChange, onFocusChange, onSend, onStop, stopLabel = "停止生成", stopDisabled = false, onSendOptions, onAttachments, modelControl,
-  permissionControl, onVoice, inputLabel = "平台会话消息", sendLabel, voiceLabel = "语音输入", voiceBusy = false, voiceDisabled = false,
+  threadControl, permissionControl, onVoice, inputLabel = "平台会话消息", sendLabel, voiceLabel = "语音输入", voiceBusy = false, voiceDisabled = false,
   placeholder, disabled, canSend, sending, bottomInset, accessory, suggestions, dock, expanded = false, maxLength = 4000 }: {
   value: string;
   onChange: (next: string) => void;
@@ -49,6 +49,11 @@ export function CodexComposer({ value, onChange, selection, onSelectionChange, o
   onSendOptions?: (() => void) | undefined;
   onAttachments?: (() => void) | undefined;
   modelControl?: { label: string; effort?: string | undefined; onPress: () => void };
+  /**
+   * Bot topic capsule beside the model capsule. `iconOnly` hides the title (e.g. only the main thread exists);
+   * narrow toolbars collapse it to an icon with the same rule as the model capsule.
+   */
+  threadControl?: { label: string; accessibilityLabel: string; iconOnly?: boolean | undefined; disabled?: boolean | undefined; onPress: () => void } | undefined;
   permissionControl?: { id?: string | undefined; label: string; highRisk?: boolean | undefined; onPress: () => void } | undefined;
   onVoice?: (() => void) | undefined;
   inputLabel?: string;
@@ -75,9 +80,10 @@ export function CodexComposer({ value, onChange, selection, onSelectionChange, o
   const [composerWidth, setComposerWidth] = useState(0);
   const [measurement, setMeasurement] = useState({ text: "", height: INPUT_MIN_HEIGHT });
   const landscape = width > height;
-  const hasToolbar = expanded || modelControl !== undefined || permissionControl !== undefined;
+  const hasToolbar = expanded || modelControl !== undefined || threadControl !== undefined || permissionControl !== undefined;
   const toolCount = 1 + [onAttachments, onSendOptions, permissionControl, onVoice].filter(Boolean).length;
-  const minimumToolbarWidth = (toolCount + Number(modelControl !== undefined)) * 44;
+  const capsuleCount = Number(modelControl !== undefined) + Number(threadControl !== undefined);
+  const minimumToolbarWidth = (toolCount + capsuleCount) * 44;
   // The session list, details, and safe insets can make this column narrower than the window.
   const availableWidth = Math.min(composerWidth || width, width);
   const gutter = Math.min(metrics.space.lg, Math.max(0, Math.floor((availableWidth - minimumToolbarWidth) / 2) - metrics.space.sm - 1));
@@ -88,8 +94,17 @@ export function CodexComposer({ value, onChange, selection, onSelectionChange, o
   const contentLimit = Math.max(INPUT_MIN_HEIGHT, Math.min(lineHeight * (landscape ? 2 : 6) + verticalPadding * 2, Math.floor(height * 0.28)));
   const lineFloor = value.split("\n").length * lineHeight + verticalPadding * 2;
   const inputHeight = value ? Math.min(contentLimit, Math.max(INPUT_MIN_HEIGHT, lineFloor, measurement.height)) : INPUT_MIN_HEIGHT;
-  const modelWidth = inlineToolbar ? Math.min(160, innerWidth - toolCount * 44 - minInputWidth) : innerWidth - toolCount * 44;
-  const modelIconOnly = modelWidth < 70 * (fonts.small / metrics.font.small) * fontScale;
+  // Model and topic capsules share the space left by the 44dp tools; each collapses to an icon below 70dp.
+  const capsuleSpace = inlineToolbar
+    ? Math.min(160 * Math.max(1, capsuleCount), innerWidth - toolCount * 44 - minInputWidth)
+    : innerWidth - toolCount * 44;
+  const iconThreshold = 70 * (fonts.small / metrics.font.small) * fontScale;
+  const threadIconOnly = threadControl !== undefined
+    && (threadControl.iconOnly === true || capsuleSpace / Math.max(1, capsuleCount) < iconThreshold);
+  const threadWidth = threadControl === undefined ? 0
+    : threadIconOnly ? 44 : Math.floor(modelControl ? capsuleSpace / 2 : capsuleSpace);
+  const modelWidth = capsuleSpace - threadWidth;
+  const modelIconOnly = modelWidth < iconThreshold;
   const model = modelControl && <Pressable accessibilityRole="button"
     accessibilityLabel={`模型设置，${modelControl.label}${modelControl.effort ? `，思考强度 ${modelControl.effort}` : ""}`}
     onPress={modelControl.onPress}
@@ -101,6 +116,21 @@ export function CodexComposer({ value, onChange, selection, onSelectionChange, o
         {compactModelLabel(modelControl.label)}
       </Text>
       {modelControl.effort && <Text numberOfLines={1} style={text(fonts.tiny, { color: colors.textSecondary, flexShrink: 1 })}>· {modelControl.effort}</Text>}
+      <ChevronDownIcon size={12} color={colors.textSecondary} />
+    </>}
+  </Pressable>;
+  const thread = threadControl && <Pressable accessibilityRole="button" accessibilityLabel={threadControl.accessibilityLabel}
+    accessibilityState={{ disabled: threadControl.disabled === true }} disabled={threadControl.disabled}
+    onPress={threadControl.onPress}
+    style={({ pressed }) => ({ minHeight: 44, minWidth: 44, ...(threadIconOnly ? { width: 44 } : { flex: 1 }), flexDirection: "row",
+      alignItems: "center", justifyContent: threadIconOnly ? "center" : "flex-start", paddingHorizontal: threadIconOnly ? 0 : metrics.space.xs,
+      gap: metrics.space.xs, borderRadius: metrics.radius.chip, opacity: threadControl.disabled ? 0.42 : 1,
+      backgroundColor: pressed ? colors.bgPill : "transparent" })}>
+    <ChatBubbleIcon size={16} color={colors.textSecondary} />
+    {threadIconOnly ? null : <>
+      <Text numberOfLines={1} style={text(fonts.small, { color: colors.text, flexShrink: 1, minWidth: 0, weight: "600" })}>
+        {threadControl.label}
+      </Text>
       <ChevronDownIcon size={12} color={colors.textSecondary} />
     </>}
   </Pressable>;
@@ -172,7 +202,8 @@ export function CodexComposer({ value, onChange, selection, onSelectionChange, o
           <View style={{ flexDirection: "row", alignItems: "center" }}>
             {attachment}
             {inlineToolbar && model ? <View style={{ width: modelIconOnly ? 44 : modelWidth, flexDirection: "row" }}>{model}</View> : model}
-            {!inlineToolbar && !model && <View style={{ flex: 1 }} />}
+            {inlineToolbar && thread ? <View style={{ width: threadWidth, flexDirection: "row" }}>{thread}</View> : thread}
+            {!inlineToolbar && !model && (!thread || threadIconOnly) && <View style={{ flex: 1 }} />}
             {permission}
             {voice}
             {onSendOptions ? <ComposerIconButton label="发送选项" disabled={disabled || !canSend} onPress={onSendOptions}>
