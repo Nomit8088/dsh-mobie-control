@@ -50,6 +50,8 @@ export type ScreenRoute =
   /** On-device assistant (需求③, D3): offline skills + optional cloud loop. */
   | { name: "local_assistant" }
   | { name: "bot_create"; personalScope: number }
+  /** Per-node L1 account memory and Skills library opened from the home drawer. */
+  | { name: "bot_account_library"; personalScope: number }
   /** Independent remote Bot conversation (`/bot/v1`, M4). */
   | { name: "bot_chat"; nodeId: string; botId: string; personalScope?: number }
   | { name: "bot_group_create"; groupScope: number; shared?: true }

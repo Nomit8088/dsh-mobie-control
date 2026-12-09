@@ -292,6 +292,24 @@ test("humanizeBotTool maps browser, SSRF block, search, and schedule steps clean
   assert.equal(search.label, "正在联网检索");
 });
 
+test("humanizeBotTool gives Chinese labels to connector and DSH tools", () => {
+  const tools = ["bot_gitlab_read", "bot_gitlab_write", "bot_cteam_read", "bot_obsidian_read",
+    "bot_obsidian_write", "bot_dsh_read", "bot_dsh_dispatch", "bot_dsh_stop"];
+  for (const toolName of tools) {
+    for (const phase of ["started", "progress", "completed", "failed", "awaiting_confirmation"]) {
+      const view = humanizeBotTool({ toolName, phase });
+      assert.doesNotMatch(view.label, /bot_/, `${toolName} ${phase}`);
+      assert.equal(view.kind, "tool");
+    }
+  }
+  assert.equal(humanizeBotTool({ toolName: "bot_gitlab_read", phase: "started" }).label, "正在读取 GitLab");
+  assert.equal(humanizeBotTool({ toolName: "bot_gitlab_write", phase: "awaiting_confirmation" }).label, "等待确认写入 GitLab");
+  assert.equal(humanizeBotTool({ toolName: "bot_cteam_read", phase: "completed" }).label, "已查询 CTeam 工作项");
+  assert.equal(humanizeBotTool({ toolName: "bot_dsh_dispatch", phase: "completed" }).label, "已向 DSH 主机派发任务");
+  assert.equal(humanizeBotTool({ toolName: "bot_dsh_stop", phase: "failed", summary: "permission forbidden" }).label, "已被安全策略拦截");
+  assert.equal(humanizeBotTool({ toolName: "constructor", phase: "started" }).label, "constructor · 正在处理");
+});
+
 test("formatBotConfirmation and formatRemainingTtl build structured 6-tuple verification rows", () => {
   const sched = formatBotConfirmation({
     confirmId: "cfm_1",

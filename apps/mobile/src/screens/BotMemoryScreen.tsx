@@ -22,7 +22,6 @@ import {
 } from "@dsh-mobile/protocol";
 import { useAppStore } from "../store/AppStoreProvider.tsx";
 import { groupErrorMessage, type ActiveBotGroup, type BotGroupStore, type BotGroupTarget } from "../store/bot-group-store.ts";
-import type { BotStore } from "../store/bot-store.ts";
 import { formatBotMemoryCategory, formatLocalDateTime } from "../ui/codex/bot-ui-helpers.ts";
 import { CodexSwitch } from "../ui/codex/Controls.tsx";
 import { ManagementPage } from "../ui/codex/ManagementPage.tsx";
@@ -35,7 +34,8 @@ import { useScreenInsets } from "../ui/hooks/useScreenInsets.ts";
 
 type MemoryItem = Omit<BotMemoryItem, "scope" | "botId"> & { readonly scope?: BotMemoryScope };
 
-interface MemoryRequests {
+/** Request surface shared by `BotStore`, group memory and the per-node account library. */
+export interface BotMemoryRequests {
   listMemories(args: BotMemoryListArgs, signal: AbortSignal): Promise<{ items: readonly MemoryItem[]; total: number; limit: number }>;
   searchMemories(args: BotMemorySearchArgs, signal: AbortSignal): Promise<{ items: readonly MemoryItem[] }>;
   upsertMemory(args: BotMemoryUpsertArgs, signal: AbortSignal): Promise<unknown>;
@@ -51,9 +51,14 @@ const SOURCE_LABELS: Readonly<Record<BotMemoryItem["source"], string>> = {
 
 export interface BotMemoryScreenProps {
   readonly visible: boolean;
-  readonly store: BotStore;
+  /** `BotStore` satisfies this structurally; other callers pass a scoped adapter. */
+  readonly store: BotMemoryRequests;
   readonly botName: string;
   readonly initialScope?: BotMemoryScope;
+  /** Only L1 account memory: hides the L2 switch and pins every request to `scope: "account"`. */
+  readonly accountOnly?: boolean;
+  readonly title?: string;
+  readonly subtitle?: string;
   readonly maxPerScope?: number;
   readonly canMutate: boolean;
   readonly onClose: () => void;
@@ -70,7 +75,7 @@ export function BotMemoryScreen(props: BotMemoryScreenProps) {
 
 type GroupMemoryMethod = Extract<BotGroupRpcMethod, `bot/group/memory/${string}`>;
 
-function groupMemoryRequests(store: BotGroupStore, target: BotGroupTarget, scope: number, contentGeneration: number): MemoryRequests {
+function groupMemoryRequests(store: BotGroupStore, target: BotGroupTarget, scope: number, contentGeneration: number): BotMemoryRequests {
   function assertCurrent(signal: AbortSignal) {
     const snapshot = store.getSnapshot();
     const active = snapshot.active;
@@ -121,7 +126,7 @@ export function BotGroupMemoryScreen({ groupController, onClose }: { groupContro
 }
 
 interface MemoryManagerProps extends Omit<BotMemoryScreenProps, "store"> {
-  readonly store: MemoryRequests;
+  readonly store: BotMemoryRequests;
   readonly group?: Pick<ActiveBotGroup, "state" | "error"> & { reconnect: () => void; multiUser: boolean; canManageLocked: boolean };
 }
 
@@ -135,13 +140,17 @@ function MemoryManager({
   visible,
   store,
   botName,
-  initialScope = "account",
+  initialScope: requestedScope = "account",
+  accountOnly = false,
+  title,
+  subtitle,
   maxPerScope = 500,
   canMutate,
   onClose,
   onToast,
   group,
 }: MemoryManagerProps) {
+  const initialScope: BotMemoryScope = accountOnly ? "account" : requestedScope;
   const colors = useCodexColors();
   const fonts = useCodexFonts();
   const insets = useScreenInsets();
@@ -388,7 +397,7 @@ function MemoryManager({
   return (
     <>
       <ManagementPage
-        title={group?.multiUser ? "群共享记忆" : shared ? "群聊记忆" : "记忆管理"}
+        title={title ?? (group?.multiUser ? "群共享记忆" : shared ? "群聊记忆" : "记忆管理")}
         close={!shared}
         columns={false}
         onBack={onClose}
@@ -402,7 +411,8 @@ function MemoryManager({
             {group.state === "offline" ? <ActionButton label="重新连接" size="sm" onPress={group.reconnect} /> : null}
           </Card>
         ) : null}
-        {shared ? null : <View style={styles.tabRow}>
+        {subtitle ? <Hint>{subtitle}</Hint> : null}
+        {shared || accountOnly ? null : <View style={styles.tabRow}>
           <Pressable
             accessibilityRole="tab"
             accessibilityState={{ selected: scope === "account" }}
@@ -767,7 +777,8 @@ function MemoryManager({
         <View style={{ paddingHorizontal: metrics.space.xl, gap: metrics.space.md }}>
           <Hint>
             {shared ? (botName ? `将永久清除「${botName}」的共享记忆。` : "将永久清除此群聊的共享记忆。")
-              : scope === "account" ? "将清除当前账号下所有跨 Bot 共享的 L1 长期记忆。操作不可恢复。"
+              : accountOnly ? "将清除此节点保存的当前账号 L1 长期记忆，其他节点的账号记忆不受影响。操作不可恢复。"
+                : scope === "account" ? "将清除当前账号下所有跨 Bot 共享的 L1 长期记忆。操作不可恢复。"
                 : `将清除「${botName}」的所有 L2 工作记忆，不影响 L1 账号记忆。操作不可恢复。`}
           </Hint>
           <View style={styles.switchRow}>

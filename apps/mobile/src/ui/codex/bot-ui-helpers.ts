@@ -391,6 +391,18 @@ export function describeBotComputerStatusStrip(
   return null;
 }
 
+/** Phase 2/3 connector and DSH tools: [running, completed, failed, awaiting confirmation]. */
+const CONNECTOR_TOOL_LABELS: Readonly<Record<string, readonly [string, string, string, string?]>> = {
+  bot_gitlab_read: ["正在读取 GitLab", "已读取 GitLab", "读取 GitLab 未完成"],
+  bot_gitlab_write: ["正在写入 GitLab", "已写入 GitLab", "写入 GitLab 未完成", "等待确认写入 GitLab"],
+  bot_cteam_read: ["正在查询 CTeam 工作项", "已查询 CTeam 工作项", "查询 CTeam 未完成"],
+  bot_obsidian_read: ["正在读取 Obsidian 笔记", "已读取 Obsidian 笔记", "读取 Obsidian 笔记未完成"],
+  bot_obsidian_write: ["正在写入 Obsidian 笔记", "已写入 Obsidian 笔记", "写入 Obsidian 笔记未完成", "等待确认写入 Obsidian 笔记"],
+  bot_dsh_read: ["正在查看 DSH 主机", "已查看 DSH 主机", "查看 DSH 主机未完成"],
+  bot_dsh_dispatch: ["正在向 DSH 主机派发任务", "已向 DSH 主机派发任务", "向 DSH 主机派发任务未完成", "等待确认派发任务到 DSH 主机"],
+  bot_dsh_stop: ["正在停止 DSH 会话回合", "已停止 DSH 会话回合", "停止 DSH 会话回合未完成", "等待确认停止 DSH 会话回合"],
+};
+
 export function humanizeBotTool(tool: Pick<BotToolActivity, "toolName" | "phase" | "summary">): HumanizedBotTool {
   const name = tool.toolName.toLowerCase();
   const summary = tool.summary?.trim() || undefined;
@@ -516,6 +528,23 @@ export function humanizeBotTool(tool: Pick<BotToolActivity, "toolName" | "phase"
     return {
       kind: "tool",
       label: tool.phase === "completed" ? "已读取 Skill 指南" : tool.phase === "failed" ? "读取 Skill 未完成" : "正在读取 Skill 指南",
+      ...(summary ? { detail: summary } : {}),
+      blocked,
+    };
+  }
+  const connectorTool = Object.hasOwn(CONNECTOR_TOOL_LABELS, name) ? CONNECTOR_TOOL_LABELS[name] : undefined;
+  if (connectorTool) {
+    const [running, completed, failed, awaiting] = connectorTool;
+    return {
+      kind: "tool",
+      label:
+        tool.phase === "awaiting_confirmation" && awaiting
+          ? awaiting
+          : tool.phase === "completed"
+            ? completed
+            : tool.phase === "failed"
+              ? blocked ? "已被安全策略拦截" : failed
+              : running,
       ...(summary ? { detail: summary } : {}),
       blocked,
     };

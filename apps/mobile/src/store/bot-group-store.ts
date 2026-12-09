@@ -1,19 +1,24 @@
+import { sha256 } from "@noble/hashes/sha2.js";
+import { bytesToHex } from "@noble/hashes/utils.js";
 import {
-  BOT_CAP_DSH_DISPATCH, BOT_CAP_GROUPS, BOT_ERROR_CODES, BotError, b64urlEncode, isBotGroupId,
+  BOT_CAP_ATTACHMENTS, BOT_CAP_CHAT_FEATURES, BOT_CAP_DSH_DISPATCH, BOT_CAP_GROUPS, BOT_CAP_MEMORY, BOT_DEFAULT_LIMITS,
+  BOT_ERROR_CODES, BOT_GROUP_MAX_ATTACHMENTS, BOT_GROUP_MAX_CHAIN_REPLIES, BotError, b64urlEncode, checkBotGroupAttachmentRef, isBotGroupId,
   isBotSharedGroupBotIds, isBotSharedGroupInviteToken, isBotSharedGroupTitle, sameBotSharedGroupScope, BOT_SHARED_GROUP_ANCHOR,
   type BotSharedGroupInvitesResponse, type BotSharedGroupScope, type BotSharedGroupView,
-  parseBotGroupRpcArgs, parseBotGroupRpcResult,
-  type AppBotDirectoryItem, type BotAccessRevokedReason, type BotConfirmDecision, type BotDshDispatchReceipt,
-  type BotGroupCreateArgs, type BotGroupDetail, type BotGroupRpcArgsMap, type BotGroupRpcMethod,
+  parseBotGroupRpcArgs, parseBotGroupRpcResult, parseBotMemoryDeleteResponse, parseBotMemoryUpsertResponse,
+  type AppBotDirectoryItem, type BotAccessRevokedReason, type BotAttachmentRef, type BotConfirmDecision, type BotDshDispatchReceipt,
+  type BotGroupCreateArgs, type BotGroupDetail, type BotGroupMessage, type BotGroupRoutingMode, type BotGroupRpcArgsMap, type BotGroupRpcMethod,
   type BotGroupRpcResultMap, type BotGroupSummary, type BotGroupUpdateArgs, type BotGroupsContext,
-  type BotPersonalItem, type BotPushFrame,
+  type BotMemoryChangeEvent, type BotPersonalItem, type BotPushFrame,
 } from "@dsh-mobile/protocol";
 import { platformGenerationMatches } from "../contracts/platform-transport.ts";
+import { encodeBase64 } from "../preview/model.ts";
 import { connectBotSession, type BotConnectionHandle } from "../transport/bot-connection.ts";
 import { botCacheOwnerKey, type BotCacheRegistration } from "./bot-cache.ts";
 import { botDshApprovalTarget, isBotDshWriteTool } from "./bot-dsh-view.ts";
 import { groupMemberGrants, sameGroupGrants } from "./bot-group-cache.ts";
 import { applyGroupFrame, mergeGroupMessages, type GroupChainFrame, type GroupTranscript } from "./bot-group-transcript.ts";
+export type { GroupActiveChain, GroupActiveTurn, GroupToolActivity } from "./bot-group-transcript.ts";
 import type { SharedBotGroupInviteAction, SharedBotGroupWrite } from "../agent/platform-account.ts";
 import type { PlatformAccountFailure } from "../agent/platform-account-wire.ts";
 import type { BotStoreOptions } from "./bot-store.ts";
@@ -45,6 +50,28 @@ interface GroupAnchor {
 
 interface PendingSend { readonly requestId: string; readonly status: "sending" | "unknown" }
 
+/** Personal-group uploads go through the anchor Bot connection, which then owns the files for the chain. */
+export interface GroupAttachmentPolicy {
+  readonly mimeTypes: readonly string[];
+  readonly maxBytes: number;
+  readonly chunkBytes: number;
+}
+
+export interface GroupReplySettings {
+  readonly routingMode: BotGroupRoutingMode;
+  readonly maxChainReplies: number;
+}
+
+interface PendingReplySettings extends GroupReplySettings {
+  readonly scope: number;
+  readonly target: BotGroupTarget;
+  readonly timer: ReturnType<typeof setTimeout>;
+  readonly settle: (applied: boolean) => void;
+}
+
+/** Waits for the new collaboration group's connection before applying creation-time reply settings. */
+const REPLY_SETTINGS_TIMEOUT_MS = 60_000;
+
 export interface ActiveBotGroup extends BotGroupTarget, GroupTranscript {
   readonly contentGeneration: number;
   readonly state: "connecting" | "online" | "offline" | "unavailable";
@@ -61,6 +88,11 @@ export interface ActiveBotGroup extends BotGroupTarget, GroupTranscript {
   readonly confirming: string | null;
   readonly error: string | null;
   readonly notice: string | null;
+  /** Personal groups only: the Bot whose connection carries this route, its uploads and memory RPCs. */
+  readonly anchorBot?: { readonly botId: string; readonly displayName: string } | null;
+  readonly attachmentPolicy?: GroupAttachmentPolicy | null;
+  readonly memoryEnabled?: boolean;
+  readonly undoneMemoryEventIds?: readonly string[];
 }
 
 export interface BotGroupsSnapshot {
@@ -93,6 +125,8 @@ interface GroupRoute extends BotGroupTarget {
   frames: GroupChainFrame[] | null;
   retry: number;
   timer: ReturnType<typeof setTimeout> | null;
+  /** Attachment refs committed on the current anchor connection; reset with the socket. */
+  uploads: Map<string, BotAttachmentRef>;
 }
 
 export function groupErrorMessage(error: unknown): string {
@@ -113,6 +147,12 @@ export function groupErrorMessage(error: unknown): string {
     case "memory/locked": return "请先解锁这条记忆。";
     case "memory/limit-exceeded": return "已达到群聊记忆上限。";
     case "memory/not-found": return "这条记忆已删除。";
+    case "attachment/expired":
+    case "attachment/not-found": return "附件已失效，请移除后重新添加。";
+    case "attachment/too-large": return "附件超出大小限制。";
+    case "attachment/mime-not-allowed": return "当前 Bot 无法读取此附件格式。";
+    case "attachment/quota-exceeded": return "附件存储空间已满。";
+    case "turn/cancelled": return "已取消。";
     case "confirm/expired": return "这张确认卡片已过期。";
     case "protocol/args-invalid": return "请检查输入内容后重试。";
     default: return "暂时无法完成群聊操作，请重试。";
@@ -150,6 +190,26 @@ export function canCancelGroupChain(group: ActiveBotGroup): boolean {
     || (group.accountId && group.chain.triggerAccountId === group.accountId)));
 }
 
+/**
+ * Undo goes through the route anchor's personal connection, so only account-wide memory or the anchor Bot's own
+ * memory can be reverted from a group. Other speakers' memory stays with their own chats.
+ */
+export function canUndoGroupMemoryEvent(group: ActiveBotGroup, message: BotGroupMessage, event: BotMemoryChangeEvent): boolean {
+  return !group.shared && group.state === "online" && group.memoryEnabled === true && Boolean(group.anchorBot)
+    && message.senderKind === "bot" && message.groupId === group.groupId
+    && Boolean(message.metadata?.memoryEvents?.some(item => item.eventId === event.eventId))
+    && (event.scope === "account" || message.senderId === group.anchorBot!.botId);
+}
+
+/** Keeps the first reference per attachment and rejects collaboration sends and overflow. */
+export function groupSendAttachments(group: Pick<ActiveBotGroup, "shared">, attachments: readonly BotAttachmentRef[]): readonly BotAttachmentRef[] {
+  if (!attachments.length) return [];
+  if (group.shared) throw new BotError("permission/denied");
+  const unique = [...new Map(attachments.map(ref => [ref.attachmentId, ref])).values()];
+  if (unique.length > BOT_GROUP_MAX_ATTACHMENTS) throw new BotError("protocol/args-invalid");
+  return unique;
+}
+
 function summaryFor(detail: BotGroupDetail): BotGroupSummary {
   const { activeChain: _chain, ...summary } = detail;
   return summary;
@@ -173,6 +233,7 @@ export class BotGroupStore {
   private discovery: AbortController | null = null;
   private readonly createRequests = new Set<AbortController>();
   private route: GroupRoute | null = null;
+  private pendingReply: PendingReplySettings | null = null;
   private readonly sharedGroups = new Map<string, BotSharedGroupView>();
   private readonly retiredSharedMembers = new Map<string, BotSharedGroupScope & { accountEpoch: number }>();
   private sharedDirectoryRequest: AbortController | null = null;
@@ -213,6 +274,7 @@ export class BotGroupStore {
     this.retiredSharedMembers.clear();
     for (const request of this.createRequests) request.abort();
     this.createRequests.clear();
+    this.dropPendingReply();
     if (this.route) this.closeRouteSocket(this.route);
     this.route = null;
     this.registration = registration;
@@ -463,6 +525,7 @@ export class BotGroupStore {
     if (definitive && groupScope && member) this.retiredSharedMembers.set(view.groupId, { ...groupScope, accountEpoch: member.accountEpoch });
     this.sharedDirectoryVersion++;
     this.sharedGroups.delete(view.groupId);
+    if (this.pendingReply?.target.groupId === view.groupId) this.dropPendingReply();
     this.options.cache.retireGroup(view.nodeId, view.groupId);
     const route = this.route;
     if (route?.shared && route.groupId === view.groupId && route.nodeId === view.nodeId) {
@@ -648,9 +711,10 @@ export class BotGroupStore {
     const key = groupKey(target);
     const sharedView = target.shared ? this.sharedGroups.get(target.groupId) : undefined;
     if (target.shared && (sharedView?.nodeId !== target.nodeId || !this.groupScope(sharedView))) return;
+    this.dropPendingReply(undefined, target);
     const cached = target.shared ? undefined : this.options.cache.getGroups().find(entry => groupKey(entry.summary.group) === key);
     const route: GroupRoute = { ...target, abort: null, conn: null, anchor: null, cachedPreview: Boolean(cached),
-      reload: 0, revision: 0, frames: null, retry: 0, timer: null };
+      reload: 0, revision: 0, frames: null, retry: 0, timer: null, uploads: new Map() };
     this.route = route;
     this.publish({ active: {
       ...target, contentGeneration: route.revision, state: "connecting",
@@ -658,12 +722,14 @@ export class BotGroupStore {
       ...(sharedView ? { sharedView, sharedRole: this.sharedMember(sharedView)!.role, accountId: this.sharedMember(sharedView)!.accountId } : {}),
       messages: cached?.history?.messages ?? [], nextCursor: null, loadingHistory: false, cursor: null, chain: null,
       pending: null, cancelling: false, confirming: null, error: null, notice: null,
+      anchorBot: null, attachmentPolicy: null, memoryEnabled: false, undoneMemoryEventIds: [],
     } });
     if (this.foreground) void this.dialRoute(route);
   }
 
   close(target: BotGroupTarget): void {
     if (!this.route || !sameTarget(this.route, target)) return;
+    this.dropPendingReply();
     this.closeRouteSocket(this.route);
     this.route = null;
     this.publish({ active: null });
@@ -686,6 +752,7 @@ export class BotGroupStore {
     if (route.timer) clearTimeout(route.timer);
     route.timer = null;
     route.frames = null;
+    route.uploads = new Map();
     const { conn, abort } = route;
     route.conn = null;
     route.abort = null;
@@ -698,7 +765,7 @@ export class BotGroupStore {
     const pending = this.snapshot.active?.pending;
     const route = this.route;
     this.updateActive({ state: "offline", chain: null, cursor: null, nextCursor: null, loadingHistory: false,
-      cancelling: false, confirming: null, pending: pending ? { ...pending, status: "unknown" } : null, error,
+      anchorBot: null, attachmentPolicy: null, memoryEnabled: false, cancelling: false, confirming: null, pending: pending ? { ...pending, status: "unknown" } : null, error,
       ...(route?.shared ? { messages: [], summary: null, limits: null, notice: null, contentGeneration: ++route.revision } : {}) });
   }
 
@@ -885,13 +952,14 @@ export class BotGroupStore {
       // The socket can deliver pushes while the snapshot and history are in flight.
       const cursor = chain ? { chainId: chain.chainId, seq: chain.seq } : null;
       const pending = this.snapshot.active?.pending;
-      this.updateActive({ summary: summaryFor(detail), limits: conn.context.groups ?? null, chain, cursor,
+      this.updateActive({ summary: summaryFor(detail), limits: conn.context.groups ?? null, chain, cursor, ...this.anchorFeatures(route, conn),
         messages: page.items, nextCursor: page.nextCursor, pending: chain && pending?.requestId === chain.requestId ? null : pending ?? null });
       for (const frame of frames ?? []) this.applyFrame(frame, false);
       this.updateActive({ state: "online" });
       route.retry = 0;
       route.cachedPreview = false;
       this.rememberTranscript();
+      if (route.shared) void this.applyPendingReply(route);
     } catch (error) {
       if (!current()) return;
       if (inaccessible(error) && !route.shared) this.unavailable(route, error);
@@ -904,12 +972,31 @@ export class BotGroupStore {
     }
   }
 
+  private anchorFeatures(route: GroupRoute, conn: BotConnectionHandle): Pick<ActiveBotGroup, "anchorBot" | "attachmentPolicy" | "memoryEnabled"> {
+    const anchor = route.anchor;
+    const context = conn.context;
+    if (route.shared || !anchor || context.botId !== anchor.botId) return { anchorBot: null, attachmentPolicy: null, memoryEnabled: false };
+    const caps = context.negotiatedCaps;
+    const displayName = this.personal.find(bot => bot.nodeId === anchor.nodeId && bot.botId === anchor.botId)?.displayName ?? anchor.botId;
+    const mimeTypes = caps.includes(BOT_CAP_ATTACHMENTS) && caps.includes(BOT_CAP_CHAT_FEATURES) ? context.chatFeatures?.attachmentMimeTypes ?? [] : [];
+    return {
+      anchorBot: { botId: anchor.botId, displayName },
+      attachmentPolicy: mimeTypes.length ? {
+        mimeTypes,
+        maxBytes: context.limits.maxAttachmentBytes || BOT_DEFAULT_LIMITS.maxAttachmentBytes,
+        chunkBytes: Math.min(context.limits.maxAttachmentChunkBytes || BOT_DEFAULT_LIMITS.maxAttachmentChunkBytes, BOT_DEFAULT_LIMITS.maxAttachmentChunkBytes),
+      } : null,
+      memoryEnabled: context.memory?.enabled === true && caps.includes(BOT_CAP_MEMORY),
+    };
+  }
+
   private unavailable(route: GroupRoute, error: unknown): void {
     this.closeRouteSocket(route);
     this.options.cache.retireGroup(route.nodeId, route.groupId);
     this.summaries.delete(groupKey(route));
     this.updateActive({ contentGeneration: ++route.revision, state: "unavailable", summary: null, limits: null, messages: [], chain: null, cursor: null, nextCursor: null,
-      loadingHistory: false, pending: null, cancelling: false, confirming: null, error: groupErrorMessage(error) });
+      loadingHistory: false, pending: null, cancelling: false, confirming: null, error: groupErrorMessage(error),
+      anchorBot: null, attachmentPolicy: null, memoryEnabled: false });
     this.publishHome();
   }
 
@@ -942,6 +1029,15 @@ export class BotGroupStore {
   }
 
   private invalidateGroup(target: BotGroupTarget, change: "configuration" | "cleared" | "deleted"): void {
+    if (target.shared) {
+      // Collaboration content is never cached; only the open route needs fresh history.
+      const route = this.route;
+      if (change !== "deleted" && route?.shared && sameTarget(route, target) && !this.snapshot.active?.retired) {
+        this.updateActive({ messages: [], chain: null, cursor: null, nextCursor: null, loadingHistory: false });
+        if (route.conn) void this.hydrate(route, route.conn);
+      }
+      return;
+    }
     const { nodeId, groupId } = target;
     this.nodeRevisions.set(nodeId, (this.nodeRevisions.get(nodeId) ?? 0) + 1);
     this.options.cache.retireGroup(nodeId, groupId);
@@ -1009,8 +1105,12 @@ export class BotGroupStore {
     }
   }
 
-  async send(target: BotGroupTarget, text: string, mentions: readonly string[]): Promise<boolean> {
+  async send(target: BotGroupTarget, text: string, mentions: readonly string[], attachments: readonly BotAttachmentRef[] = []): Promise<boolean> {
     const { active, route, conn } = this.activeConnection(target);
+    const refs = groupSendAttachments(route, attachments);
+    // Refs must come from this anchor connection; a reconnect may have switched the owning Bot.
+    if (refs.some(ref => route.uploads.get(ref.attachmentId)?.sha256 !== ref.sha256)) throw new BotError("attachment/expired");
+    if (!text.trim() && !refs.length) return false;
     const plainChat = target.shared && active.summary?.group.routingMode === "mention_only" && mentions.length === 0;
     if (active.pending || (active.chain && !plainChat)) return false;
     const revision = route.revision;
@@ -1019,7 +1119,8 @@ export class BotGroupStore {
       || (this.snapshot.active?.chain && !plainChat) || this.snapshot.active?.state !== "online") return false;
     this.updateActive({ pending: { requestId, status: "sending" }, notice: null, error: null });
     try {
-      const result = await this.rpc(conn, "bot/group/turn/send", { groupId: target.groupId, requestId, text, mentions });
+      const result = await this.rpc(conn, "bot/group/turn/send", { groupId: target.groupId, requestId, text, mentions,
+        ...(refs.length ? { attachments: refs } : {}) });
       if (this.route !== route || route.conn !== conn) return true;
       if (route.revision !== revision) {
         if (this.snapshot.active?.pending?.requestId === requestId) this.updateActive({ pending: null });
@@ -1089,6 +1190,13 @@ export class BotGroupStore {
       && platformGenerationMatches(conn.generation, this.options.account.currentGeneration());
   }
 
+  /** Whether the current personal-group connection may show DSH tool activity, matching the single-chat filter. */
+  canShowDshActivity(target: BotGroupTarget): boolean {
+    const conn = this.route?.conn;
+    const active = this.snapshot.active;
+    return Boolean(conn?.isOpen() && active?.state === "online" && !active.shared && sameTarget(active, target) && this.hasDsh(conn));
+  }
+
   dshReceiptContext(target: BotGroupTarget, receipt: BotDshDispatchReceipt): BotConnectionHandle | null {
     const conn = this.route?.conn;
     const active = this.snapshot.active;
@@ -1109,10 +1217,148 @@ export class BotGroupStore {
   }
 
   async remove(target: BotGroupTarget, method: "bot/group/clear" | "bot/group/delete"): Promise<void> {
-    const { route, conn } = this.activeConnection(target);
-    if (route.shared) throw new BotError("permission/denied");
+    const { route, conn, active } = this.activeConnection(target);
+    // Collaboration owners may clear history on the group connection; dissolving stays on Gateway.
+    if (route.shared && (method !== "bot/group/clear" || active.sharedRole !== "owner")) throw new BotError("permission/denied");
     await this.rpc(conn, method, { groupId: target.groupId });
-    if (this.route === route && route.conn === conn) this.invalidateGroup(target, method === "bot/group/delete" ? "deleted" : "cleared");
+    if (this.route === route && route.conn === conn) this.invalidateGroup(route, method === "bot/group/delete" ? "deleted" : "cleared");
+  }
+
+  /** Uploads one personal-group attachment through the anchor connection (`bot/attachment/*`). */
+  async uploadAttachment(target: BotGroupTarget, input: {
+    readonly fileName: string;
+    readonly mimeType: string;
+    readonly bytes: Uint8Array;
+    readonly signal?: AbortSignal;
+    readonly onProgress?: (sentBytes: number, totalBytes: number) => void;
+  }): Promise<BotAttachmentRef> {
+    const { route, conn, active } = this.activeConnection(target);
+    if (route.shared || target.shared) throw new BotError("permission/denied");
+    const policy = active.attachmentPolicy;
+    if (!policy || !route.anchor) throw new BotError("capability/unavailable");
+    if (!policy.mimeTypes.includes(input.mimeType)) throw new BotError("attachment/mime-not-allowed");
+    if (input.bytes.byteLength <= 0 || input.bytes.byteLength > policy.maxBytes) throw new BotError("attachment/too-large");
+    const current = () => this.route === route && route.conn === conn && conn.isOpen();
+    const checkCurrent = () => {
+      if (input.signal?.aborted) throw new BotError("turn/cancelled");
+      if (!current()) throw new BotError("authority/unavailable");
+    };
+    const options = { signal: input.signal };
+    const sha256Hex = this.options.sha256Hex ?? (bytes => bytesToHex(sha256(bytes)));
+    const digest = sha256Hex(input.bytes);
+    const uploadId = `up_${b64urlEncode(await this.options.crypto.randomBytes(12))}`;
+    checkCurrent();
+    await conn.rpc("bot/attachment/begin", { uploadId, fileName: input.fileName, mimeType: input.mimeType,
+      totalBytes: input.bytes.byteLength, sha256: digest }, options);
+    try {
+      let seq = 0;
+      for (let offset = 0; offset < input.bytes.byteLength; offset += policy.chunkBytes) {
+        checkCurrent();
+        const slice = input.bytes.subarray(offset, Math.min(offset + policy.chunkBytes, input.bytes.byteLength));
+        await conn.rpc("bot/attachment/chunk", { uploadId, seq: seq++, data: encodeBase64(slice) }, options);
+        input.onProgress?.(offset + slice.byteLength, input.bytes.byteLength);
+      }
+      checkCurrent();
+      const committed = await conn.rpc("bot/attachment/commit", { uploadId, sha256: digest }, options) as { attachment?: unknown };
+      checkCurrent();
+      const ref = committed?.attachment;
+      if (!checkBotGroupAttachmentRef(ref)) throw new BotError("protocol/bad-frame");
+      const attachment = ref as BotAttachmentRef;
+      if (attachment.sha256 !== digest || attachment.bytes !== input.bytes.byteLength || attachment.mimeType !== input.mimeType) {
+        throw new BotError("protocol/bad-frame");
+      }
+      route.uploads.set(attachment.attachmentId, attachment);
+      return attachment;
+    } catch (error) {
+      if (conn.isOpen()) await conn.rpc("bot/attachment/abort", { uploadId }).catch(() => undefined);
+      if (input.signal?.aborted) throw new BotError("turn/cancelled");
+      throw error;
+    }
+  }
+
+  /** Reverts one memory capsule item on the route anchor's personal connection. */
+  async undoMemoryEvent(target: BotGroupTarget, messageId: string, eventId: string): Promise<void> {
+    const { route, conn, active } = this.activeConnection(target);
+    const message = active.messages.find(item => item.messageId === messageId);
+    const event = message?.metadata?.memoryEvents?.find(item => item.eventId === eventId);
+    if (route.shared || !message || !event || !route.anchor || conn.context.botId !== route.anchor.botId
+      || !canUndoGroupMemoryEvent(active, message, event)) throw new BotError("permission/denied");
+    if (active.undoneMemoryEventIds?.includes(eventId)) return;
+    const revision = route.revision;
+    let valid: boolean;
+    if (event.action === "created") {
+      const raw = await conn.rpc("bot/memory/delete", { scope: event.scope, memoryId: event.memoryId });
+      const parsed = parseBotMemoryDeleteResponse(raw);
+      valid = Boolean(parsed && parsed.memoryId === event.memoryId && parsed.scope === event.scope);
+    } else {
+      if (!event.previousContent) throw new BotError("memory/not-found");
+      const raw = await conn.rpc("bot/memory/upsert", {
+        scope: event.scope, memoryId: event.memoryId, content: event.previousContent,
+        ...(event.previousCategory ? { category: event.previousCategory } : {}),
+        ...(event.previousPinned !== undefined ? { pinned: event.previousPinned } : {}),
+        ...(event.previousLocked !== undefined ? { locked: event.previousLocked } : {}),
+      });
+      const parsed = parseBotMemoryUpsertResponse(raw);
+      valid = Boolean(parsed && parsed.item.memoryId === event.memoryId && parsed.item.scope === event.scope);
+    }
+    if (this.route !== route || route.conn !== conn || route.revision !== revision) throw new BotError("authority/unavailable");
+    if (!valid) throw new BotError("protocol/bad-frame");
+    const undone = this.snapshot.active?.undoneMemoryEventIds ?? [];
+    if (!undone.includes(eventId)) this.updateActive({ undoneMemoryEventIds: [...undone, eventId] });
+  }
+
+  /**
+   * Gateway creates collaboration groups with the runtime defaults. The chosen reply settings are applied once
+   * the new group's own connection is online, using its runtime revision. Resolves `false` when not saved.
+   */
+  queueSharedReplySettings(target: BotGroupTarget, settings: GroupReplySettings, scope: number): Promise<boolean> {
+    if (!target.shared || this.snapshot.scope !== scope || this.sharedGroups.get(target.groupId)?.nodeId !== target.nodeId) {
+      return Promise.resolve(false);
+    }
+    this.dropPendingReply();
+    return new Promise(resolve => {
+      let settled = false;
+      const pending: PendingReplySettings = {
+        ...settings, scope, target: { nodeId: target.nodeId, groupId: target.groupId, shared: true },
+        timer: setTimeout(() => this.dropPendingReply(pending), REPLY_SETTINGS_TIMEOUT_MS),
+        settle: applied => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(pending.timer);
+          if (this.pendingReply === pending) this.pendingReply = null;
+          resolve(applied);
+        },
+      };
+      this.pendingReply = pending;
+      const route = this.route;
+      if (route?.shared && sameTarget(route, pending.target) && this.snapshot.active?.state === "online") void this.applyPendingReply(route);
+    });
+  }
+
+  private dropPendingReply(only?: PendingReplySettings, keep?: BotGroupTarget): void {
+    const pending = this.pendingReply;
+    if (!pending || (only && pending !== only) || (keep && sameTarget(pending.target, keep))) return;
+    pending.settle(false);
+  }
+
+  private async applyPendingReply(route: GroupRoute): Promise<void> {
+    const pending = this.pendingReply;
+    const active = this.snapshot.active;
+    if (!pending || !sameTarget(route, pending.target) || this.route !== route) return;
+    if (this.snapshot.scope !== pending.scope) return pending.settle(false);
+    const record = active?.summary?.group;
+    if (!record || active.state !== "online" || active.sharedRole !== "owner") return;
+    // Take ownership so the hydrate after `update` does not apply it again.
+    this.pendingReply = null;
+    const maxChainReplies = Math.min(pending.maxChainReplies, active.limits?.maxChainReplies ?? BOT_GROUP_MAX_CHAIN_REPLIES);
+    if (record.routingMode === pending.routingMode && record.maxChainReplies === maxChainReplies) return pending.settle(true);
+    try {
+      await this.update(pending.target, { groupId: record.groupId, expectedRevision: record.revision,
+        routingMode: pending.routingMode, maxChainReplies });
+      pending.settle(this.snapshot.scope === pending.scope);
+    } catch {
+      pending.settle(false);
+    }
   }
 
   async memory<M extends Extract<BotGroupRpcMethod, `bot/group/memory/${string}`>>(target: BotGroupTarget, method: M,

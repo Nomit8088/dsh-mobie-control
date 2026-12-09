@@ -9,6 +9,7 @@ import {
   type BotMemoryScope,
   type BotPersonalItem,
   type BotPersonalMutation,
+  type BotPersonalSettings,
   type BotPersonaPreset,
 } from "@dsh-mobile/protocol";
 import { botPrefKey, type BotHomePrefsStore } from "../store/bot-home-prefs.ts";
@@ -20,19 +21,25 @@ import { BotIdentityFields } from "../ui/codex/BotAppearancePicker.tsx";
 import { BotAvatar } from "../ui/codex/BotAvatar.tsx";
 import {
   BOT_COMPUTER_EXEC_POLICY_OPTIONS,
-  BOT_PERSONA_PRESET_OPTIONS,
   formatBotComputerExecPolicyLabel,
-  formatPersonaPresetLabel,
 } from "../ui/codex/bot-ui-helpers.ts";
+import {
+  instructionsSavePayload,
+  memoryMenuNote,
+  memorySavePayload,
+  personaMenuNote,
+  type PersonalSettingsSummaryStatus,
+} from "../ui/codex/personal-settings-view.ts";
 import { CodexSwitch } from "../ui/codex/Controls.tsx";
 import { ActionButton, Hint, text } from "../ui/codex/Primitives.tsx";
 import { CodexSheet, SheetRow } from "../ui/codex/Sheet.tsx";
+import { PersonaPresetRadioList } from "../ui/codex/PersonaPresetRadioList.tsx";
 import { personalBotError } from "../ui/codex/personal-bot-view.ts";
 import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
 import { useScreenInsets } from "../ui/hooks/useScreenInsets.ts";
 import { AppConnectionsModal, BotConnectorSettingsRows, type BotConnectorRoute } from "./AppConnectionsScreen.tsx";
 
-type PersonalBotSettingsPage = "menu" | "identity" | "instructions" | "computer" | "delete";
+type PersonalBotSettingsPage = "menu" | "identity" | "instructions" | "memorySettings" | "computer" | "delete";
 type SettingsPage = PersonalBotSettingsPage | BotConnectorRoute;
 type ProfileMutation = Exclude<BotPersonalMutation, { type: "create" }>;
 
@@ -73,6 +80,7 @@ export function PersonalBotSettings({
   workbenchToggle,
   deliverablesOption,
   onDeleted,
+  onSettingsLoaded,
   onClose,
 }: {
   visible: boolean;
@@ -95,6 +103,8 @@ export function PersonalBotSettings({
   workbenchToggle?: BotWorkbenchToggleOption | undefined;
   deliverablesOption?: BotDeliverablesMenuOption | undefined;
   onDeleted?: (() => void) | undefined;
+  /** Called with every successfully read or saved profile, e.g. to refresh the chat persona row. */
+  onSettingsLoaded?: ((settings: BotPersonalSettings) => void) | undefined;
   onClose: () => void;
 }) {
   const colors = useCodexColors();
@@ -124,13 +134,38 @@ export function PersonalBotSettings({
   const [savedMemoryEnabled, setSavedMemoryEnabled] = useState(true);
   const [inheritAccountMemory, setInheritAccountMemory] = useState(true);
   const [savedInheritAccountMemory, setSavedInheritAccountMemory] = useState(true);
-  const [disabledSkillIds, setDisabledSkillIds] = useState<readonly string[]>([]);
+  // Menu subtitles only show saved* values after a successful read (summary or editor).
+  const [summaryStatus, setSummaryStatus] = useState<PersonalSettingsSummaryStatus>("loading");
   const [instructionsAttempt, setInstructionsAttempt] = useState(0);
   const [computerSettings, setComputerSettings] = useState<BotComputerSettings | null>(null);
   const [computerLoading, setComputerLoading] = useState(false);
   const settingsAbort = useRef<AbortController | null>(null);
   const computerAbort = useRef<AbortController | null>(null);
+  // Highest settings revision applied to saved*; a late summary read never overwrites newer values.
+  const latestSettingsRevision = useRef(0);
+  const onSettingsLoadedRef = useRef(onSettingsLoaded);
+  onSettingsLoadedRef.current = onSettingsLoaded;
   const wasVisible = useRef(false);
+
+  function applySavedSettings(settings: BotPersonalSettings, fallback?: {
+    personaPreset: BotPersonaPreset;
+    memoryEnabled: boolean;
+    inheritAccountMemory: boolean;
+  }) {
+    const loaded = {
+      personaPreset: settings.personaPreset ?? fallback?.personaPreset ?? "default",
+      memoryEnabled: settings.memoryEnabled ?? fallback?.memoryEnabled ?? true,
+      inheritAccountMemory: settings.inheritAccountMemory ?? fallback?.inheritAccountMemory ?? true,
+    };
+    latestSettingsRevision.current = Math.max(latestSettingsRevision.current, settings.revision);
+    setSavedInstructions(settings.instructions);
+    setSavedPersonaPreset(loaded.personaPreset);
+    setSavedMemoryEnabled(loaded.memoryEnabled);
+    setSavedInheritAccountMemory(loaded.inheritAccountMemory);
+    setSummaryStatus("ready");
+    onSettingsLoadedRef.current?.({ ...settings, ...loaded });
+    return loaded;
+  }
 
   // Reset subpage cleanly whenever the sheet opens with an explicit initialPage.
   useEffect(() => {
@@ -153,7 +188,31 @@ export function PersonalBotSettings({
   }, [item.state, page]);
 
   useEffect(() => {
-    if (!visible || page !== "instructions" || !instructionsAvailable) return;
+    latestSettingsRevision.current = 0;
+    setSummaryStatus("loading");
+  }, [item.botId, item.nodeId]);
+
+  // Menu summary: read once per open (any page) so the menu subtitles reflect stored values.
+  // Uses its own controller; the editor read below owns settingsAbort, which saving depends on.
+  useEffect(() => {
+    if (!visible || !instructionsAvailable || !agentProfileAvailable) return;
+    const controller = new AbortController();
+    setSummaryStatus(status => (status === "ready" ? status : "loading"));
+    void store.personalSettings(item.nodeId, item.botId, undefined, controller.signal).then(
+      settings => {
+        if (controller.signal.aborted || settings.revision < latestSettingsRevision.current) return;
+        applySavedSettings(settings);
+      },
+      () => {
+        if (!controller.signal.aborted) setSummaryStatus(status => (status === "ready" ? status : "failed"));
+      },
+    );
+    return () => controller.abort();
+  }, [agentProfileAvailable, instructionsAvailable, item.botId, item.nodeId, store, visible]);
+
+  // Editor read for the persona/instructions page and the memory settings page.
+  useEffect(() => {
+    if (!visible || (page !== "instructions" && page !== "memorySettings") || !instructionsAvailable) return;
     const controller = new AbortController();
     settingsAbort.current = controller;
     setError(null);
@@ -161,24 +220,19 @@ export function PersonalBotSettings({
     void store.personalSettings(item.nodeId, item.botId, undefined, controller.signal).then(
       settings => {
         if (controller.signal.aborted) return;
-        const loadedPreset = settings.personaPreset ?? "default";
-        const loadedMemoryEnabled = settings.memoryEnabled ?? true;
-        const loadedInheritAccount = settings.inheritAccountMemory ?? true;
-        setSavedInstructions(settings.instructions);
-        setSavedPersonaPreset(loadedPreset);
-        setSavedMemoryEnabled(loadedMemoryEnabled);
-        setSavedInheritAccountMemory(loadedInheritAccount);
-        setDisabledSkillIds(settings.disabledSkillIds ?? []);
+        const loaded = applySavedSettings(settings);
         if (instructionsAttempt === 0) {
           setInstructions(settings.instructions);
-          setPersonaPreset(loadedPreset);
-          setMemoryEnabled(loadedMemoryEnabled);
-          setInheritAccountMemory(loadedInheritAccount);
+          setPersonaPreset(loaded.personaPreset);
+          setMemoryEnabled(loaded.memoryEnabled);
+          setInheritAccountMemory(loaded.inheritAccountMemory);
         }
         setInstructionsRevision(settings.revision);
       },
       () => {
-        if (!controller.signal.aborted) setError("暂时无法读取使用说明，请重试。");
+        if (!controller.signal.aborted) {
+          setError(page === "memorySettings" ? "暂时无法读取记忆设置，请重试。" : "暂时无法读取使用说明，请重试。");
+        }
       },
     );
     return () => controller.abort();
@@ -234,7 +288,7 @@ export function PersonalBotSettings({
       setAvatar(pending?.type === "update" ? pending.avatar : item.avatar);
       setAccessoryDraft(pending?.type === "update" ? pendingAccessory.current : undefined);
     }
-    if (next === "instructions") {
+    if (next === "instructions" || next === "memorySettings") {
       setInstructionsAttempt(0);
       setInstructionsRevision(null);
     }
@@ -291,24 +345,19 @@ export function PersonalBotSettings({
     }
   }
 
-  async function saveInstructions() {
+  // Each page submits only its own fields; disabledSkillIds stays owned by the Skills page.
+  async function saveSettings(kind: "instructions" | "memory") {
     const controller = settingsAbort.current;
     if (!controller || controller.signal.aborted || busyRef.current || instructionsRevision === null) return;
+    if (kind === "memory" && !agentProfileAvailable) return;
     busyRef.current = true;
     setBusy(true);
     setError(null);
     Keyboard.dismiss();
     try {
-      const payload = agentProfileAvailable
-        ? {
-            expectedRevision: instructionsRevision,
-            instructions,
-            personaPreset,
-            memoryEnabled,
-            inheritAccountMemory,
-            disabledSkillIds,
-          }
-        : { expectedRevision: instructionsRevision, instructions };
+      const payload = kind === "instructions"
+        ? instructionsSavePayload({ expectedRevision: instructionsRevision, instructions, personaPreset, agentProfileAvailable })
+        : memorySavePayload({ expectedRevision: instructionsRevision, memoryEnabled, inheritAccountMemory });
       const result = await store.personalSettings(
         item.nodeId,
         item.botId,
@@ -316,24 +365,22 @@ export function PersonalBotSettings({
         controller.signal,
       );
       if (!controller.signal.aborted) {
-        const nextPreset = result.personaPreset ?? personaPreset;
-        const nextMemory = result.memoryEnabled ?? memoryEnabled;
-        const nextInherit = result.inheritAccountMemory ?? inheritAccountMemory;
+        // Fields this page did not submit fall back to the last read values, never to drafts.
+        const saved = applySavedSettings(result, kind === "instructions"
+          ? { personaPreset, memoryEnabled: savedMemoryEnabled, inheritAccountMemory: savedInheritAccountMemory }
+          : { personaPreset: savedPersonaPreset, memoryEnabled, inheritAccountMemory });
         setInstructions(result.instructions);
-        setSavedInstructions(result.instructions);
-        setPersonaPreset(nextPreset);
-        setSavedPersonaPreset(nextPreset);
-        setMemoryEnabled(nextMemory);
-        setSavedMemoryEnabled(nextMemory);
-        setInheritAccountMemory(nextInherit);
-        setSavedInheritAccountMemory(nextInherit);
-        setDisabledSkillIds(result.disabledSkillIds ?? disabledSkillIds);
+        setPersonaPreset(saved.personaPreset);
+        setMemoryEnabled(saved.memoryEnabled);
+        setInheritAccountMemory(saved.inheritAccountMemory);
         setInstructionsRevision(result.revision);
         choose("menu");
       }
     } catch {
       if (!controller.signal.aborted) {
-        setError("无法确认使用说明已保存。请读取最新版本后再提交，当前编辑会保留。");
+        setError(kind === "instructions"
+          ? "无法确认使用说明已保存。请读取最新版本后再提交，当前编辑会保留。"
+          : "无法确认记忆设置已保存。请读取最新设置后再提交，当前选择会保留。");
         setInstructionsRevision(null);
       }
     } finally {
@@ -351,15 +398,20 @@ export function PersonalBotSettings({
   const validName = name.trim().length > 0 && [...name.trim()].length <= BOT_PERSONAL_MAX_NAME;
   const maxInstructionsLen = agentProfileAvailable ? BOT_PERSONAL_MAX_INSTRUCTIONS : BOT_PERSONAL_LEGACY_MAX_INSTRUCTIONS;
   const instructionsDirty =
-    instructions !== savedInstructions ||
-    (agentProfileAvailable &&
-      (personaPreset !== savedPersonaPreset ||
-        memoryEnabled !== savedMemoryEnabled ||
-        inheritAccountMemory !== savedInheritAccountMemory));
+    instructions !== savedInstructions || (agentProfileAvailable && personaPreset !== savedPersonaPreset);
+  const memoryDirty = memoryEnabled !== savedMemoryEnabled || inheritAccountMemory !== savedInheritAccountMemory;
+  const editorLocked = busy || !instructionsAvailable || instructionsRevision === null;
+  const settingsSummary = {
+    status: summaryStatus,
+    personaPreset: savedPersonaPreset,
+    memoryEnabled: savedMemoryEnabled,
+    inheritAccountMemory: savedInheritAccountMemory,
+  };
   const title = {
     menu: "Bot 设置与详情",
     identity: "名称与头像",
     instructions: agentProfileAvailable ? "人格预设与使用说明" : "使用说明",
+    memorySettings: "记忆设置",
     computer: "Mac 电脑控制",
     delete: "删除个人 Bot",
   }[page];
@@ -465,11 +517,7 @@ export function PersonalBotSettings({
             instructionsAvailable ? (
               <SheetRow
                 title={agentProfileAvailable ? "人格预设与使用说明" : "使用说明"}
-                note={
-                  agentProfileAvailable
-                    ? `${formatPersonaPresetLabel(savedPersonaPreset)} · 支持最多 8,000 字与自动记忆开关`
-                    : "可选 · 指导 Bot 如何回复"
-                }
+                note={personaMenuNote(agentProfileAvailable, settingsSummary)}
                 onPress={() => choose("instructions")}
               />
             ) : (
@@ -495,6 +543,9 @@ export function PersonalBotSettings({
                 }}
               />
             </>
+          ) : null}
+          {item.state === "ready" && instructionsAvailable && agentProfileAvailable ? (
+            <SheetRow title="记忆设置" note={memoryMenuNote(settingsSummary)} onPress={() => choose("memorySettings")} />
           ) : null}
           {item.state === "ready" && onOpenSkills ? (
             <SheetRow
@@ -577,39 +628,7 @@ export function PersonalBotSettings({
               {agentProfileAvailable ? (
                 <View style={{ gap: metrics.space.xs }}>
                   <Text style={text(fonts.small, { color: colors.textSecondary, weight: "600" })}>人格预设</Text>
-                  <View style={{ gap: metrics.space.xs }}>
-                    {BOT_PERSONA_PRESET_OPTIONS.map(option => {
-                      const selected = personaPreset === option.value;
-                      return (
-                        <Pressable
-                          key={option.value}
-                          accessibilityRole="radio"
-                          accessibilityLabel={option.label}
-                          accessibilityState={{ selected }}
-                          disabled={busy || !instructionsAvailable || instructionsRevision === null}
-                          onPress={() => setPersonaPreset(option.value)}
-                          style={({ pressed }) => ({
-                            paddingHorizontal: metrics.space.md,
-                            paddingVertical: metrics.space.sm + 2,
-                            borderRadius: metrics.radius.card,
-                            borderWidth: 1,
-                            borderColor: selected ? colors.text : colors.border,
-                            backgroundColor: pressed ? colors.bgRow : colors.bgElevated,
-                            gap: 2,
-                            opacity: busy || !instructionsAvailable || instructionsRevision === null ? 0.65 : 1,
-                          })}
-                        >
-                          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: metrics.space.sm }}>
-                            <Text style={text(fonts.body, { color: colors.text, weight: "600" })}>{option.label}</Text>
-                            {selected ? (
-                              <Text style={text(fonts.tiny, { color: colors.online, weight: "600" })}>当前</Text>
-                            ) : null}
-                          </View>
-                          <Text style={text(fonts.micro, { color: colors.textSecondary })}>{option.description}</Text>
-                        </Pressable>
-                      );
-                    })}
-                  </View>
+                  <PersonaPresetRadioList value={personaPreset} disabled={editorLocked} onChange={setPersonaPreset} />
                 </View>
               ) : null}
 
@@ -643,76 +662,6 @@ export function PersonalBotSettings({
                 />
               </View>
 
-              {agentProfileAvailable ? (
-                <View style={{ gap: metrics.space.sm }}>
-                  <Pressable
-                    accessibilityRole="switch"
-                    accessibilityLabel="自动记忆"
-                    accessibilityState={{ checked: memoryEnabled }}
-                    disabled={busy || !instructionsAvailable || instructionsRevision === null}
-                    onPress={() => setMemoryEnabled(v => !v)}
-                    style={({ pressed }) => ({
-                      paddingHorizontal: metrics.space.md,
-                      paddingVertical: metrics.space.md,
-                      borderRadius: metrics.radius.card,
-                      borderWidth: 1,
-                      borderColor: colors.border,
-                      backgroundColor: pressed ? colors.bgRow : colors.bgElevated,
-                      flexDirection: "row",
-                      alignItems: "center",
-                      gap: metrics.space.md,
-                      opacity: busy || !instructionsAvailable || instructionsRevision === null ? 0.65 : 1,
-                    })}
-                  >
-                    <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                      <Text style={text(fonts.body, { color: colors.text, weight: "600" })}>自动记忆</Text>
-                      <Text style={text(fonts.micro, { color: colors.textSecondary })}>
-                        允许此 Bot 在对话中记录重要偏好、决定与工作记忆（敏感密钥会自动拦截）
-                      </Text>
-                    </View>
-                    <CodexSwitch
-                      accessibilityLabel="自动记忆"
-                      value={memoryEnabled}
-                      disabled={busy || !instructionsAvailable || instructionsRevision === null}
-                      onValueChange={setMemoryEnabled}
-                    />
-                  </Pressable>
-
-                  <Pressable
-                    accessibilityRole="switch"
-                    accessibilityLabel="继承我的账号记忆（L1）"
-                    accessibilityState={{ checked: inheritAccountMemory }}
-                    disabled={busy || !instructionsAvailable || instructionsRevision === null}
-                    onPress={() => setInheritAccountMemory(v => !v)}
-                    style={({ pressed }) => ({
-                      paddingHorizontal: metrics.space.md,
-                      paddingVertical: metrics.space.md,
-                      borderRadius: metrics.radius.card,
-                      borderWidth: 1,
-                      borderColor: colors.border,
-                      backgroundColor: pressed ? colors.bgRow : colors.bgElevated,
-                      flexDirection: "row",
-                      alignItems: "center",
-                      gap: metrics.space.md,
-                      opacity: busy || !instructionsAvailable || instructionsRevision === null ? 0.65 : 1,
-                    })}
-                  >
-                    <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                      <Text style={text(fonts.body, { color: colors.text, weight: "600" })}>继承我的账号记忆（L1）</Text>
-                      <Text style={text(fonts.micro, { color: colors.textSecondary })}>
-                        关闭后此 Bot 将不再读取你在「我的记忆（L1）」中保存的跨 Bot 通用信息
-                      </Text>
-                    </View>
-                    <CodexSwitch
-                      accessibilityLabel="继承我的账号记忆（L1）"
-                      value={inheritAccountMemory}
-                      disabled={busy || !instructionsAvailable || instructionsRevision === null}
-                      onValueChange={setInheritAccountMemory}
-                    />
-                  </Pressable>
-                </View>
-              ) : null}
-
               {instructionsAvailable && instructionsRevision === null && error ? (
                 <ActionButton label="读取最新说明" onPress={() => setInstructionsAttempt(attempt => attempt + 1)} />
               ) : null}
@@ -722,10 +671,93 @@ export function PersonalBotSettings({
               <ActionButton
                 label={busy ? "正在保存…" : agentProfileAvailable ? "保存人格与说明" : "保存说明"}
                 variant="primary"
-                disabled={busy || !instructionsAvailable || instructionsRevision === null || !instructionsDirty}
-                onPress={() => void saveInstructions()}
+                disabled={editorLocked || !instructionsDirty}
+                onPress={() => void saveSettings("instructions")}
               />
             </ScrollView>
+          ) : null}
+
+          {page === "memorySettings" ? (
+            <>
+              {!instructionsAvailable || !agentProfileAvailable ? (
+                <Hint accessibilityLiveRegion="polite">请先打开该 Bot 并保持在线后再修改记忆设置。</Hint>
+              ) : null}
+              <Pressable
+                accessibilityRole="switch"
+                accessibilityLabel="自动记忆"
+                accessibilityState={{ checked: memoryEnabled }}
+                disabled={editorLocked}
+                onPress={() => setMemoryEnabled(v => !v)}
+                style={({ pressed }) => ({
+                  paddingHorizontal: metrics.space.md,
+                  paddingVertical: metrics.space.md,
+                  borderRadius: metrics.radius.card,
+                  borderWidth: 1,
+                  borderColor: colors.border,
+                  backgroundColor: pressed ? colors.bgRow : colors.bgElevated,
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: metrics.space.md,
+                  opacity: editorLocked ? 0.65 : 1,
+                })}
+              >
+                <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                  <Text style={text(fonts.body, { color: colors.text, weight: "600" })}>自动记忆</Text>
+                  <Text style={text(fonts.micro, { color: colors.textSecondary })}>
+                    允许此 Bot 在对话中记录重要偏好、决定与工作记忆（敏感密钥会自动拦截）
+                  </Text>
+                </View>
+                <CodexSwitch
+                  accessibilityLabel="自动记忆"
+                  value={memoryEnabled}
+                  disabled={editorLocked}
+                  onValueChange={setMemoryEnabled}
+                />
+              </Pressable>
+
+              <Pressable
+                accessibilityRole="switch"
+                accessibilityLabel="继承我的账号记忆（L1）"
+                accessibilityState={{ checked: inheritAccountMemory }}
+                disabled={editorLocked}
+                onPress={() => setInheritAccountMemory(v => !v)}
+                style={({ pressed }) => ({
+                  paddingHorizontal: metrics.space.md,
+                  paddingVertical: metrics.space.md,
+                  borderRadius: metrics.radius.card,
+                  borderWidth: 1,
+                  borderColor: colors.border,
+                  backgroundColor: pressed ? colors.bgRow : colors.bgElevated,
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: metrics.space.md,
+                  opacity: editorLocked ? 0.65 : 1,
+                })}
+              >
+                <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                  <Text style={text(fonts.body, { color: colors.text, weight: "600" })}>继承我的账号记忆（L1）</Text>
+                  <Text style={text(fonts.micro, { color: colors.textSecondary })}>
+                    关闭后此 Bot 将不再读取你在「我的记忆（L1）」中保存的跨 Bot 通用信息
+                  </Text>
+                </View>
+                <CodexSwitch
+                  accessibilityLabel="继承我的账号记忆（L1）"
+                  value={inheritAccountMemory}
+                  disabled={editorLocked}
+                  onValueChange={setInheritAccountMemory}
+                />
+              </Pressable>
+
+              {instructionsAvailable && instructionsRevision === null && error ? (
+                <ActionButton label="重新读取记忆设置" onPress={() => setInstructionsAttempt(attempt => attempt + 1)} />
+              ) : null}
+              <ActionButton
+                label={busy ? "正在保存…" : "保存记忆设置"}
+                variant="primary"
+                disabled={editorLocked || !agentProfileAvailable || !memoryDirty}
+                onPress={() => void saveSettings("memory")}
+              />
+            </>
           ) : null}
 
           {page === "computer" && computerSettingsOption ? (

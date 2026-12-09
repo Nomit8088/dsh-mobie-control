@@ -44,6 +44,7 @@ import {
   type BotContextV1,
   type BotDshDispatchReceipt,
   type BotMemoryScope,
+  type BotPersonaPreset,
   type BotWebFeatureState,
   type BotDeliverableSummary,
   type ControlModelOption,
@@ -87,6 +88,7 @@ import {
   describeBotComputerCapsule,
   describeBotComputerStatusStrip,
   formatBotComputerExecPolicyLabel,
+  formatPersonaPresetLabel,
   humanizeBotTool,
   isBotComputerToolName,
   shouldShowBotComputerEntry,
@@ -111,6 +113,8 @@ import {
 import { MarkdownBlock } from "../ui/codex/MarkdownBlock.tsx";
 import { PulseView } from "../ui/codex/Motion.tsx";
 import { personalBotError, personalBotStateLabel } from "../ui/codex/personal-bot-view.ts";
+import { scheduleThreadNames, shouldShowPersonaOnboarding } from "../ui/codex/personal-settings-view.ts";
+import { PersonaOnboardingRow } from "../ui/codex/PersonaOnboardingRow.tsx";
 import { ActionButton, Card, Hint, text } from "../ui/codex/Primitives.tsx";
 import { formatByteSize } from "../ui/codex/session-progress.ts";
 import { botModelName, botModelOption, botModelSelection } from "../ui/codex/bot-model-name.ts";
@@ -634,6 +638,64 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
     () => (active?.threads ?? []).find(t => t.threadId === active?.activeThreadId) ?? (active?.threads ?? []).find(t => t.isMain) ?? null,
     [active?.activeThreadId, active?.threads],
   );
+  const scheduleThreadTitles = useMemo(() => scheduleThreadNames(active?.threads ?? []), [active?.threads]);
+
+  // First-chat persona quick picks: read the stored preset once per connection while the
+  // owner's personal transcript is empty; the row renders only after the read says `default`.
+  const personaContext = active?.context ?? null;
+  const personaEmptyTranscript = (active?.messages.length ?? 0) === 0 && active?.streaming == null;
+  const personaInputs = {
+    canManagePersonal: Boolean(personalItem) && personal?.scope != null,
+    personalState: personalItem?.state,
+    connected: isConnected && !revoked,
+    offlineReadOnly,
+    personalSettingsCap: caps.includes(BOT_CAP_PERSONAL_SETTINGS),
+    agentProfileCap: supportsAgentProfile,
+    emptyTranscript: personaEmptyTranscript && active?.historyLoaded === true,
+  };
+  const personaReadEligible = shouldShowPersonaOnboarding({ ...personaInputs, loadedPreset: "default" });
+  const [personaState, setPersonaState] = useState<{ context: BotContextV1; preset: BotPersonaPreset } | null>(null);
+  const [personaSaving, setPersonaSaving] = useState<BotPersonaPreset | null>(null);
+  const personaKnown = personaState !== null && personaState.context === personaContext;
+  const showPersonaOnboarding = shouldShowPersonaOnboarding({
+    ...personaInputs,
+    loadedPreset: personaKnown ? personaState.preset : null,
+  });
+  useEffect(() => {
+    if (!personaReadEligible || !botStore || !personaContext || personaKnown) return;
+    const controller = new AbortController();
+    void botStore.personalSettings(nodeId, botId, undefined, controller.signal).then(
+      settings => {
+        if (!controller.signal.aborted && mounted.current) {
+          setPersonaState({ context: personaContext, preset: settings.personaPreset ?? "default" });
+        }
+      },
+      () => undefined,
+    );
+    return () => controller.abort();
+  }, [botId, botStore, nodeId, personaContext, personaKnown, personaReadEligible]);
+  const choosePersonaPreset = useCallback(async (preset: BotPersonaPreset) => {
+    if (!botStore || !personaContext || personaSaving !== null) return;
+    setPersonaSaving(preset);
+    try {
+      // Re-read for a fresh revision so a change made elsewhere is neither clobbered nor conflicting.
+      const current = await botStore.personalSettings(nodeId, botId);
+      const stored = current.personaPreset ?? "default";
+      if (stored !== "default") {
+        if (mounted.current) setPersonaState({ context: personaContext, preset: stored });
+        showToast(`当前已使用「${formatPersonaPresetLabel(stored)}」回复风格`, "info");
+        return;
+      }
+      const saved = await botStore.personalSettings(nodeId, botId, { expectedRevision: current.revision, personaPreset: preset });
+      const next = saved.personaPreset ?? preset;
+      if (mounted.current) setPersonaState({ context: personaContext, preset: next });
+      showToast(`已设为「${formatPersonaPresetLabel(next)}」回复风格，可在 Bot 设置中修改`, "success");
+    } catch (err) {
+      showToast(err instanceof Error && err.message ? err.message : "保存回复风格失败，请重试。", "error");
+    } finally {
+      if (mounted.current) setPersonaSaving(null);
+    }
+  }, [botId, botStore, nodeId, personaContext, personaSaving, showToast]);
   const skillsSummarySubtitle = active?.context?.skills
     ? `私有 ${active.context.skills.privateCount} / ${active.context.skills.maxPrivateSkills} · 公共 ${active.context.skills.publicCount}`
     : undefined;
@@ -1102,6 +1164,9 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
                 <Text style={text(fonts.small, { color: colors.textSecondary, textAlign: "center" })}>
                   {active.description}
                 </Text>
+              ) : null}
+              {showPersonaOnboarding ? (
+                <PersonaOnboardingRow saving={personaSaving} onSelect={preset => void choosePersonaPreset(preset)} />
               ) : null}
               {isConnected && active?.historyLoaded && !hasUnknownTurn && !draft.trim() && attachmentDrafts.length === 0 ? (
                 <View style={{ flexDirection: "row", justifyContent: "center", flexWrap: "wrap", gap: metrics.space.sm }}>
@@ -1864,6 +1929,9 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
         visible={schedulesOpen}
         bottomInset={insets.bottom}
         schedules={active?.schedules ?? []}
+        supportsThreads={supportsThreads}
+        threadNames={scheduleThreadTitles}
+        currentThreadId={active?.activeThreadId ?? active?.context?.threadId ?? null}
         loading={active?.schedulesLoading === true}
         error={active?.schedulesError ?? null}
         canMutate={isConnected && !offlineReadOnly && !revoked}
@@ -1891,6 +1959,11 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
           savedAccessory={accessory}
           instructionsAvailable={isConnected && caps.includes(BOT_CAP_PERSONAL_SETTINGS)}
           agentProfileAvailable={isConnected && supportsAgentProfile}
+          onSettingsLoaded={settings => {
+            if (personaContext && supportsAgentProfile) {
+              setPersonaState({ context: personaContext, preset: settings.personaPreset ?? "default" });
+            }
+          }}
           onOpenMemory={
             isConnected && supportsMemory
               ? scope => setMemoryScreen({ visible: true, scope })

@@ -72,6 +72,7 @@ import { PlatformBackground } from "./store/platform-background.ts";
 import { PlatformPush } from "./store/platform-push.ts";
 import { BotCache } from "./store/bot-cache.ts";
 import { BotStore } from "./store/bot-store.ts";
+import { BotAccountLibraryStore } from "./store/bot-account-library.ts";
 import type { PlatformHostPreferences } from "./store/platform-host-preferences.ts";
 import { createPlatformHostPreferences } from "./store/platform-host-preferences.ts";
 import { createWorkbenchAvailability, type WorkbenchAvailability } from "./store/workbench-availability.ts";
@@ -138,6 +139,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
   let platformPush: PlatformPush | undefined;
   let botCache: BotCache | undefined;
   let botStore: BotStore | undefined;
+  let botAccountLibrary: BotAccountLibraryStore | undefined;
   let update: ApkUpdateBridge | undefined;
   if (PLATFORM_ORIGIN !== "" && PLATFORM_AUTHORITY_ID !== "") {
     try {
@@ -176,6 +178,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
             platformBusiness?.invalidateConnections();
             void stopAllNativeBotComputerStreams();
             botStore?.invalidate();
+            botAccountLibrary?.invalidate();
             recent.setSession(null);
             outbox.setSession(null);
             platformOverlay?.invalidate();
@@ -217,6 +220,14 @@ export async function createAppDependencies(): Promise<AppDependencies> {
       });
       localBotStore.syncSession();
       botStore = localBotStore;
+      const accountLibrary = new BotAccountLibraryStore({
+        account: platformClient,
+        crypto,
+        publicTransport: publicWssTransport,
+        pinnedTransport: botTailnetTransport,
+        bots: localBotStore,
+      });
+      botAccountLibrary = accountLibrary;
       const computers = new PlatformComputers({ account: platformClient, storage: platformStorage,
         onListVerified: allowed => platformBusiness?.reconcileHosts(allowed) });
       computers.syncSession();
@@ -277,6 +288,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
           const previous = computers.getRegistration();
           computers.confirmRegistration(registration);
           localBotStore.confirmRegistration(registration);
+          accountLibrary.confirmRegistration(registration);
           if (previous && (registration?.registrationId !== previous.registrationId || registration.epoch !== previous.epoch)) {
             platformBackground?.invalidate();
             business.invalidateConnections();
@@ -364,6 +376,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
       platformOverlay = undefined;
       botCache = undefined;
       botStore = undefined;
+      botAccountLibrary = undefined;
     }
   }
 
@@ -444,6 +457,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
     ...(platformPush ? { platformPush } : {}),
     ...(botCache ? { botCache } : {}),
     ...(botStore ? { botStore } : {}),
+    ...(botAccountLibrary ? { botAccountLibrary } : {}),
     ...(platformBusiness ? { observePlatformNotificationTaps: createPlatformNotificationTaps(nativeModule) } : {}),
     notificationSettings: createNotificationSettings(nativeModule),
     diagnostics: createAppDiagnostics({

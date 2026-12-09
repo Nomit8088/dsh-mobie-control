@@ -18,6 +18,7 @@ import type { PlatformRecentSessions } from "../store/platform-recent.ts";
 import type { DualHomeMode } from "../store/bot-home-prefs.ts";
 import { canCreatePersonalBot, type BotStore, type BotStoreSnapshot } from "../store/bot-store.ts";
 import { EMPTY_BOT_GROUPS, type BotGroupTarget } from "../store/bot-group-store.ts";
+import { showsAccountLibraryEntry, type BotAccountLibraryStore } from "../store/bot-account-library.ts";
 import { computerPresence, computerPresentation, emptyComputers, hostAccessDenied, noComputersSubscription, type ComputerIconKey, type PlatformComputers } from "../store/platform-computers.ts";
 import type { SessionRecoveryStatus } from "./PlatformCachedChatScreen.tsx";
 import { requestAvatarMotion, type AvatarMotionRequest } from "../ui/brand/avatar-motion.ts";
@@ -33,7 +34,7 @@ import { overlayLabels, useOverlayState } from "../ui/codex/PlatformAccountContr
 import { ActionButton, Hint, ListRow, text } from "../ui/codex/Primitives.tsx";
 import { CodexSheet, Drawer, SheetRow } from "../ui/codex/Sheet.tsx";
 import { WorkbenchBotsSection } from "../ui/codex/WorkbenchBotsSection.tsx";
-import { DotIcon, FileIcon, GearIcon, InboxIcon, LaptopIcon, MenuIcon, PlusIcon, PowerIcon, RefreshIcon, SearchIcon, SidebarIcon, SparkIcon } from "../ui/codex/icons.tsx";
+import { DotIcon, FileIcon, GearIcon, InboxIcon, LaptopIcon, MenuIcon, PlusIcon, PowerIcon, RefreshIcon, SearchIcon, SidebarIcon, SparkIcon, ThinkIcon } from "../ui/codex/icons.tsx";
 import { failureLabel, foregroundConnectRetryMs, homeConnectionLabel, instanceAvailability } from "../ui/codex/platform-account-view.ts";
 import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
 import { ToastHost } from "../ui/components/ToastHost.tsx";
@@ -54,7 +55,8 @@ interface HomeStateProps {
 }
 
 export function PlatformHomeScreen(props: HomeStateProps) {
-  const { platformAccount, platformBusiness, platformOverlay, platformRecent, platformComputers, workbenchAvailability, botStore, settingsStore } = useAppStore(state => state.deps);
+  const { platformAccount, platformBusiness, platformOverlay, platformRecent, platformComputers, workbenchAvailability, botStore,
+    botAccountLibrary, settingsStore } = useAppStore(state => state.deps);
   const session = platformAccount?.getAuthorizedSession();
   const hasWorkbench = useSyncExternalStore(workbenchAvailability?.subscribe ?? noSubscription, workbenchAvailability?.getSnapshot ?? (() => false));
   const colors = useCodexColors();
@@ -64,7 +66,7 @@ export function PlatformHomeScreen(props: HomeStateProps) {
   return <Home key={session.loginSessionId} {...props} client={platformAccount} accountId={session.accountId}
     platformOrigin={session.platformOrigin} settingsStore={settingsStore}
     loginSessionId={session.loginSessionId} business={platformBusiness} overlay={platformOverlay} recent={platformRecent}
-    directory={platformComputers} botStore={botStore} hasWorkbench={hasWorkbench} />;
+    directory={platformComputers} botStore={botStore} accountLibrary={botAccountLibrary} hasWorkbench={hasWorkbench} />;
 }
 
 type RecentSnapshot = ReturnType<PlatformRecentSessions["getSnapshot"]>;
@@ -92,7 +94,8 @@ function retryable(failure: ConnectFailure) {
 }
 
 function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onConnectionStatus, onOpenCachedSession,
-  client, accountId, platformOrigin, settingsStore, loginSessionId, business, overlay, recent, directory, botStore, hasWorkbench, onNewSession }: HomeStateProps & {
+  client, accountId, platformOrigin, settingsStore, loginSessionId, business, overlay, recent, directory, botStore, accountLibrary,
+  hasWorkbench, onNewSession }: HomeStateProps & {
   client: PlatformAccountClient;
   accountId: string;
   platformOrigin: string;
@@ -103,6 +106,7 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
   recent: PlatformRecentSessions | undefined;
   directory: PlatformComputers | undefined;
   botStore: BotStore | undefined;
+  accountLibrary: BotAccountLibraryStore | undefined;
   hasWorkbench: boolean;
 }) {
   const colors = useCodexColors();
@@ -444,6 +448,14 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
     Keyboard.dismiss();
     const personalScope = botStore?.findPersonalBot(nodeId, botId) ? botStore.getSnapshot().personal.scope ?? undefined : undefined;
     navigate({ name: "bot_chat", nodeId, botId, personalScope });
+  }, [botStore, navigate]);
+
+  const showAccountLibrary = Boolean(botStore && accountLibrary) && showsAccountLibraryEntry(botState);
+  const openAccountLibrary = useCallback(() => {
+    setDrawer(false);
+    const scope = botStore?.getSnapshot().personal.scope;
+    if (scope == null || !showsAccountLibraryEntry(botStore?.getSnapshot())) return;
+    navigate({ name: "bot_account_library", personalScope: scope });
   }, [botStore, navigate]);
 
   const openCreateBot = useCallback(() => {
@@ -795,6 +807,8 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
           onPress={() => { setDrawer(false); navigate({ name: "platform_account" }); }} />
       </View>
       <SheetRow title="本机助手" icon={<SparkIcon />} onPress={() => { setDrawer(false); navigate({ name: "local_assistant" }); }} />
+      {showAccountLibrary && <SheetRow title="我的记忆与 Skills" note="按 Bot 节点分别保存" icon={<ThinkIcon />}
+        onPress={openAccountLibrary} />}
       {hasWorkbench && active && (nasAvailable ? <SheetRow title="NAS 文件" icon={<FileIcon />} note={selectedComputer?.title ?? "当前电脑"}
         onPress={() => {
           const nas = business?.nasFor(active);

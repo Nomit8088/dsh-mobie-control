@@ -16,6 +16,7 @@ import { BotGroupCreateScreen, BotGroupSettingsScreen } from "./BotGroupSettings
 import { BotSharedGroupCreateScreen, BotSharedGroupInvitesScreen, BotSharedGroupJoinScreen, BotSharedGroupSettingsScreen } from "./BotSharedGroupScreens.tsx";
 import type { BotGroupTarget } from "../store/bot-group-store.ts";
 import { BotGroupMemoryScreen } from "./BotMemoryScreen.tsx";
+import { BotAccountLibraryScreen } from "./BotAccountLibraryScreen.tsx";
 import { CreatePersonalBotScreen } from "./CreatePersonalBotScreen.tsx";
 import { getEmptyBotStoreSnapshot, noBotStoreSubscription } from "../store/bot-store.ts";
 import { platformGenerationMatches } from "../contracts/platform-transport.ts";
@@ -41,10 +42,11 @@ export function AppNavigator() {
   const routes = useAppStore((state) => state.routes);
   const route = routes[routes.length - 1] ?? { name: "home" as const };
   const { platformBusiness: business, platformAccount, platformOverlay, platformComputers, platformRecent: recent,
-    platformPush, pluginClipboard, observePlatformNotificationTaps, botStore } = useAppStore(state => state.deps);
+    platformPush, pluginClipboard, observePlatformNotificationTaps, botStore, botAccountLibrary } = useAppStore(state => state.deps);
   const botScope = useSyncExternalStore(botStore?.subscribe ?? noBotStoreSubscription,
     () => (botStore?.getSnapshot() ?? getEmptyBotStoreSnapshot()).personal.scope);
-  const routeScope = route.name === "bot_create" || route.name === "bot_chat" ? route.personalScope : undefined;
+  const routeScope = route.name === "bot_create" || route.name === "bot_chat" || route.name === "bot_account_library"
+    ? route.personalScope : undefined;
   const groupController = botStore?.groups;
   const groupScope = useSyncExternalStore(groupController?.subscribe ?? noBotStoreSubscription,
     () => groupController?.getSnapshot().scope ?? null);
@@ -329,6 +331,8 @@ export function AppNavigator() {
           }] });
         }} />;
     })()}
+    {route.name === "bot_account_library" && botAccountLibrary && routeScope === botScope &&
+      <BotAccountLibraryScreen key={route.personalScope} library={botAccountLibrary} scope={route.personalScope} onBack={back} />}
     {route.name === "bot_chat" && (routeScope === undefined || routeScope === botScope) &&
       <BotChatScreen key={`${route.nodeId}:${route.botId}`} nodeId={route.nodeId} botId={route.botId} personalScope={route.personalScope}
         onOpenDshReceipt={openDshReceipt} />}

@@ -1,5 +1,5 @@
 import { Image, View, type ImageSourcePropType } from "react-native";
-import { ChatBubbleIcon, FileIcon, ForkIcon } from "./icons.tsx";
+import { FileIcon } from "./icons.tsx";
 import { useCodexColors } from "./tokens.ts";
 
 import type { BotAppConnector } from "../../store/bot-store.ts";
@@ -24,7 +24,9 @@ export type ConnectorIconKind = BotAppConnector
   | "deepwiki"
   | "mcp";
 
-const CONNECTOR_IMAGES: Readonly<Record<Exclude<ConnectorIconKind, BotAppConnector>, ImageSourcePropType>> = {
+const CONNECTOR_IMAGES: Readonly<Record<Exclude<ConnectorIconKind, "obsidian">, ImageSourcePropType>> = {
+  gitlab: require("../../../assets/connectors/gitlab.png"),
+  cteam: require("../../../assets/connectors/cteam.png"),
   github: require("../../../assets/connectors/github.png"),
   gmail: require("../../../assets/connectors/gmail.png"),
   "google-calendar": require("../../../assets/connectors/google-calendar.png"),
@@ -47,6 +49,7 @@ const CONNECTOR_IMAGES: Readonly<Record<Exclude<ConnectorIconKind, BotAppConnect
 
 const FULL_BLEED = new Set<ConnectorIconKind>([
   "github",
+  "cteam",
   "wecom",
   "qq-mail",
   "linear",
@@ -70,13 +73,12 @@ export function ConnectorIcon({ kind, size = 44, muted = false }: {
 }) {
   const colors = useCodexColors();
   const radius = Math.round(size * 0.27);
-  if (kind === "gitlab" || kind === "cteam" || kind === "obsidian") {
-    const Icon = kind === "gitlab" ? ForkIcon : kind === "cteam" ? ChatBubbleIcon : FileIcon;
-    const tile = kind === "gitlab" ? "#A53D17" : kind === "cteam" ? "#17645E" : "#6545B3";
+  // Obsidian keeps a vector placeholder until its official artwork lands with the deferred connector work.
+  if (kind === "obsidian") {
     return (
       <View style={{ width: size, height: size, borderRadius: radius, alignItems: "center", justifyContent: "center",
-        backgroundColor: tile, opacity: muted ? 0.48 : 1 }}>
-        <Icon color="#FFFFFF" size={size * 0.54} />
+        backgroundColor: "#6545B3", opacity: muted ? 0.48 : 1 }}>
+        <FileIcon color="#FFFFFF" size={size * 0.54} />
       </View>
     );
   }

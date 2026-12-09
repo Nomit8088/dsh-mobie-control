@@ -8,9 +8,14 @@ import {
   type RoutinePresetKind,
 } from "./bot-ui-helpers.ts";
 import { RotatingChevron } from "./Motion.tsx";
+import { scheduleThreadLabel, shouldLabelScheduleThreads } from "./personal-settings-view.ts";
 import { ActionButton, Badge, Card, Hint, Pill, text } from "./Primitives.tsx";
 import { CodexSheet } from "./Sheet.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
+
+const NO_THREAD_NAMES: ReadonlyMap<string, string> = new Map();
+/** Matches the unattended run sandbox in bot-runtime (read-only tools, no DSH/computer/write connectors). */
+export const BOT_SCHEDULE_UNATTENDED_HINT = "定时例程在后台运行，只能读取信息，不会发送邮件、写入外部服务或操作电脑。";
 
 const PRESETS: readonly { id: RoutinePresetKind; label: string }[] = [
   { id: "daily", label: "每天" },
@@ -31,6 +36,12 @@ export interface BotSchedulesSheetProps {
   visible: boolean;
   bottomInset: number;
   schedules: readonly BotSchedule[];
+  /** Node negotiated multi-thread conversations; the list then spans every thread. */
+  supportsThreads?: boolean;
+  /** threadId → thread title from the Bot store; unknown IDs show「其他话题」. */
+  threadNames?: ReadonlyMap<string, string>;
+  /** Thread new routines are bound to (the conversation's active thread). */
+  currentThreadId?: string | null;
   loading: boolean;
   error: string | null;
   canMutate: boolean;
@@ -54,6 +65,9 @@ export function BotSchedulesSheet({
   visible,
   bottomInset,
   schedules,
+  supportsThreads = false,
+  threadNames = NO_THREAD_NAMES,
+  currentThreadId = null,
   loading,
   error,
   canMutate,
@@ -79,6 +93,7 @@ export function BotSchedulesSheet({
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   const activeCount = schedules.filter(item => item.status === "active").length;
+  const labelThreads = shouldLabelScheduleThreads(supportsThreads, schedules, threadNames, currentThreadId);
 
   const handleClose = () => {
     setCreating(false);
@@ -174,6 +189,7 @@ export function BotSchedulesSheet({
 
         {!creating ? (
           <>
+            <Hint>{BOT_SCHEDULE_UNATTENDED_HINT}</Hint>
             <View style={styles.topActions}>
               <ActionButton
                 label="新建例程"
@@ -198,6 +214,7 @@ export function BotSchedulesSheet({
                 {schedules.map(item => {
                   const info = describeBotSchedule(item);
                   const confirmingDelete = confirmDeleteId === item.scheduleId;
+                  const thread = labelThreads ? scheduleThreadLabel(item.threadId, threadNames, currentThreadId) : null;
                   return (
                     <Card key={item.scheduleId} style={{ gap: metrics.space.xs + 2 }}>
                       <View style={styles.cardHeader}>
@@ -209,6 +226,14 @@ export function BotSchedulesSheet({
                           tone={item.status === "active" ? "online" : "muted"}
                         />
                       </View>
+                      {thread ? (
+                        <Text
+                          numberOfLines={1}
+                          style={text(fonts.micro, { color: thread.current ? colors.text : colors.textSecondary, weight: "600" })}
+                        >
+                          {thread.label}
+                        </Text>
+                      ) : null}
                       <Text numberOfLines={2} style={text(fonts.small, { color: colors.textSecondary })}>
                         {item.prompt}
                       </Text>
@@ -277,6 +302,11 @@ export function BotSchedulesSheet({
           </>
         ) : (
           <View style={{ gap: metrics.space.sm + 2 }}>
+            <Hint>
+              {supportsThreads
+                ? `结果会发到当前话题。${BOT_SCHEDULE_UNATTENDED_HINT}`
+                : BOT_SCHEDULE_UNATTENDED_HINT}
+            </Hint>
             <TextInput
               accessibilityLabel="例程名称"
               placeholder="例程名称（可选，如：早报汇总）"

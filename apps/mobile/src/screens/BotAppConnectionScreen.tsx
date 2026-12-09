@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState, type ReactNode } from "react";
-import { Alert, Switch, Text, TextInput, View } from "react-native";
+import { Alert, Text, TextInput, View } from "react-native";
 import {
   BOT_MAX_GITLAB_INSTANCES,
   BotError,
@@ -11,6 +11,7 @@ import {
   type BotObsidianWritePolicy,
 } from "@dsh-mobile/protocol";
 import { humanizeBotRpcError, type BotAppConnector, type BotStore } from "../store/bot-store.ts";
+import { CodexSwitch } from "../ui/codex/Controls.tsx";
 import { ActionButton, Hint, text } from "../ui/codex/Primitives.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
 import { usePlatformAction } from "../ui/codex/usePlatformAction.ts";
@@ -380,7 +381,7 @@ function ConnectionCard({ title, subtitle, connection, botName, busy, onTest, on
       {children}
       {botName ? (
         <ConnectorCardRow label="允许此 Bot 使用" subtitle={botName} divider value={
-          <Switch accessibilityLabel="允许此 Bot 使用" disabled={busy || !connected} value={connection.botEnabled} onValueChange={onToggle} />
+          <CodexSwitch accessibilityLabel="允许此 Bot 使用" disabled={busy || !connected} value={connection.botEnabled} onValueChange={onToggle} />
         } />
       ) : null}
       <View style={{ flexDirection: "row", flexWrap: "wrap", gap: metrics.space.sm, padding: metrics.space.md }}>

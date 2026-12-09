@@ -1,13 +1,13 @@
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { AppState, Keyboard, TextInput, View } from "react-native";
 import {
-  BOT_GROUP_MAX_BOTS, BOT_GROUP_MAX_CHAIN_REPLIES, BOT_SHARED_GROUP_INVITE_MAX_USES, BotError,
+  BOT_GROUP_DEFAULT_CHAIN_REPLIES, BOT_GROUP_MAX_BOTS, BOT_GROUP_MAX_CHAIN_REPLIES, BOT_SHARED_GROUP_INVITE_MAX_USES, BotError,
   isBotSharedGroupInviteToken, isBotSharedGroupTitle, type BotGroupRoutingMode,
   type BotSharedGroupInvite, type BotSharedGroupMember, type BotSharedGroupView,
 } from "@dsh-mobile/protocol";
 import type { SharedBotGroupInviteAction } from "../agent/platform-account.ts";
 import { useAppStore } from "../store/AppStoreProvider.tsx";
-import { groupErrorMessage, type ActiveBotGroup, type BotGroupStore, type BotGroupTarget } from "../store/bot-group-store.ts";
+import { groupErrorMessage, type ActiveBotGroup, type BotGroupStore, type BotGroupTarget, type GroupReplySettings } from "../store/bot-group-store.ts";
 import { BotAvatar } from "../ui/codex/BotAvatar.tsx";
 import { formatLocalDateTime } from "../ui/codex/bot-ui-helpers.ts";
 import { ManagementGroup, ManagementPage, ManagementRow } from "../ui/codex/ManagementPage.tsx";
@@ -24,9 +24,14 @@ interface EntryProps {
   onEntered: (target: BotGroupTarget) => void;
 }
 
+/** Runtime defaults for a new collaboration group; other choices are applied after the group comes online. */
+const SHARED_REPLY_DEFAULTS: GroupReplySettings = { routingMode: "mention_only", maxChainReplies: BOT_GROUP_DEFAULT_CHAIN_REPLIES };
+
 export function BotSharedGroupCreateScreen({ groupController, onClose, onEntered }: EntryProps) {
-  const { scope, sharedNodes, canCreateShared, refreshingShared } = useSyncExternalStore(groupController.subscribe, groupController.getSnapshot);
+  const { scope, sharedNodes, nodes, canCreateShared, refreshingShared } = useSyncExternalStore(groupController.subscribe, groupController.getSnapshot);
+  const toast = useAppStore(state => state.showToast);
   const [title, setTitle] = useState("");
+  const [reply, setReply] = useState<GroupReplySettings>(SHARED_REPLY_DEFAULTS);
   const [nodeId, setNodeId] = useState<string | null>(null);
   const [choices, setChoices] = useState<readonly string[]>([]);
   const [busy, setBusy] = useState(false);
@@ -35,6 +40,8 @@ export function BotSharedGroupCreateScreen({ groupController, onClose, onEntered
   const submitting = useRef(false);
   const node = sharedNodes.find(item => item.nodeId === nodeId) ?? sharedNodes[0];
   const botIds = nodeId === node?.nodeId ? choices.filter(id => node.candidates.some(bot => bot.botId === id)) : [];
+  const maxReplies = nodes.find(item => item.nodeId === node?.nodeId)?.limits.maxChainReplies ?? BOT_GROUP_MAX_CHAIN_REPLIES;
+  const replyFields: GroupReplySettings = { ...reply, maxChainReplies: Math.min(reply.maxChainReplies, maxReplies) };
   const allowed = scope !== null && canCreateShared && !!node && botIds.length > 0 && isBotSharedGroupTitle(title.trim()) && !resultUnknown;
 
   async function create() {
@@ -45,7 +52,15 @@ export function BotSharedGroupCreateScreen({ groupController, onClose, onEntered
     Keyboard.dismiss();
     try {
       const view = await groupController.saveShared({ action: "create", nodeId: node.nodeId, title: title.trim(), botIds }, scope);
-      onEntered({ nodeId: view.nodeId, groupId: view.groupId, shared: true });
+      const target: BotGroupTarget = { nodeId: view.nodeId, groupId: view.groupId, shared: true };
+      const custom = replyFields.routingMode !== SHARED_REPLY_DEFAULTS.routingMode
+        || replyFields.maxChainReplies !== SHARED_REPLY_DEFAULTS.maxChainReplies;
+      // Registered before navigation so opening the new route keeps it; the store fences scope and route changes.
+      const applied = custom ? groupController.queueSharedReplySettings(target, replyFields, scope) : null;
+      onEntered(target);
+      void applied?.then(saved => {
+        if (!saved && groupController.getSnapshot().scope === scope) toast("群已创建，回复方式未保存，可在群设置中修改", "warn");
+      });
     } catch (reason) {
       if (reason instanceof BotError && ["transport/internal", "protocol/bad-frame", "authority/unavailable"].includes(reason.code)) {
         setResultUnknown(true);
@@ -69,6 +84,8 @@ export function BotSharedGroupCreateScreen({ groupController, onClose, onEntered
         </ManagementGroup>
         <GroupMemberChoices members={node.candidates.map(bot => ({ ...bot, available: true }))} selectedIds={botIds}
           minimum={1} limit={BOT_GROUP_MAX_BOTS} disabled={busy} onToggle={id => { setNodeId(node.nodeId); setChoices(toggleMember(botIds, id)); }} />
+        <GroupReplyOptions draft={replyFields} disabled={busy} maxReplies={maxReplies}
+          onChange={change => setReply(previous => ({ ...previous, ...change }))} />
       </> : <Hint>{refreshingShared ? "正在读取可用节点…" : "请先准备至少一位已就绪的个人 Bot。"}</Hint>}
       {error ? <GroupNotice message={error} error /> : null}
       <ActionButton variant="primary" label={busy ? "正在创建…" : "创建协作群"} disabled={!allowed || busy} onPress={() => void create()} />
@@ -120,7 +137,7 @@ export function BotSharedGroupJoinScreen({ groupController, onClose, onEntered }
   </KeyboardViewport>;
 }
 
-type Removal = ({ kind: "member"; member: BotSharedGroupMember } | { kind: "leave" | "dissolve" }) & { revision: number };
+type Removal = ({ kind: "member"; member: BotSharedGroupMember } | { kind: "leave" | "dissolve" | "clear" }) & { revision: number };
 
 export function BotSharedGroupSettingsScreen({ groupController, onClose, onOpenMemory, onOpenInvites }: {
   groupController: BotGroupStore;
@@ -170,7 +187,10 @@ function SharedSettingsForm({ groupController, active, view, scope, choices, onC
   const botIds = patch?.botIds ?? view.botIds;
   const fieldsChanged = Boolean(patch && patch.revision !== view.revision);
   const routingChanged = Boolean(routing && record && routing.revision !== record.revision);
-  const confirmationTitle = confirmation?.kind === "member" ? "移除成员" : confirmation?.kind === "dissolve" ? "解散协作群" : "退出协作群";
+  const confirmationTitle = confirmation?.kind === "member" ? "移除成员" : confirmation?.kind === "dissolve" ? "解散协作群"
+    : confirmation?.kind === "clear" ? "清空聊天记录" : "退出协作群";
+  const clearing = confirmation?.kind === "clear";
+  const canClear = owner && online && !active.chain;
 
   async function perform(work: () => Promise<unknown>, success: string, onDone?: () => void) {
     if (submitting.current || groupController.getSnapshot().scope !== scope) return;
@@ -214,7 +234,10 @@ function SharedSettingsForm({ groupController, active, view, scope, choices, onC
     if (!confirmation) return;
     const { groupId } = view;
     const { revision } = confirmation;
-    if (confirmation.kind === "member") {
+    if (confirmation.kind === "clear") {
+      if (!canClear) return;
+      void perform(() => groupController.remove(target, "bot/group/clear"), "已清空聊天记录", () => setConfirmation(null));
+    } else if (confirmation.kind === "member") {
       const accountId = confirmation.member.accountId;
       void perform(() => groupController.saveShared({ action: "members/remove", groupId, expectedRevision: revision, accountId }, scope), "已移除成员", () => setConfirmation(null));
     } else {
@@ -253,6 +276,8 @@ function SharedSettingsForm({ groupController, active, view, scope, choices, onC
       <ManagementGroup>
         {owner ? <ManagementRow label="管理邀请" onPress={onOpenInvites} disabled={busy} /> : null}
         <ManagementRow label="群共享记忆" onPress={onOpenMemory} disabled={busy || !online} />
+        {owner ? <ManagementRow label="清空聊天记录" tone="danger" disabled={busy || !online}
+          onPress={() => { Keyboard.dismiss(); setError(null); setConfirmation({ kind: "clear", revision: view.revision }); }} /> : null}
         <ManagementRow label={owner ? "解散协作群" : "退出协作群"} tone="danger" disabled={busy}
           onPress={() => { setError(null); setConfirmation({ kind: owner ? "dissolve" : "leave", revision: view.revision }); }} />
       </ManagementGroup>
@@ -262,9 +287,13 @@ function SharedSettingsForm({ groupController, active, view, scope, choices, onC
       <View style={{ paddingHorizontal: metrics.space.xl, gap: metrics.space.md }}>
         <Hint>{confirmation?.kind === "member" ? `移除「${confirmation.member.displayName}」后，此成员将失去对群聊和群共享记忆的访问权限。`
           : confirmation?.kind === "dissolve" ? `解散「${view.title}」后，所有成员将失去访问权限，群聊记录与群共享记忆将被清除。`
+            : clearing ? `将永久删除「${view.title}」中全部 ${view.members.length} 位成员看到的聊天记录和群摘要。群共享记忆会保留。`
             : `退出「${view.title}」后，你将失去对群聊和群共享记忆的访问权限。`}</Hint>
+        {clearing && active.chain ? <GroupNotice message="请等候或停止当前回复后再清空。" /> : null}
+        {clearing && !online ? <GroupNotice message="连接协作群后才能清空。" /> : null}
         {error ? <GroupNotice message={error} error /> : null}
-        <ActionButton label={busy ? "正在处理…" : `确认${confirmationTitle}`} variant="danger" disabled={busy} onPress={remove} />
+        <ActionButton label={busy ? "正在处理…" : clearing ? "确认清空" : `确认${confirmationTitle}`} variant="danger"
+          disabled={busy || (clearing && !canClear)} onPress={remove} />
         <ActionButton label="取消" disabled={busy} onPress={() => setConfirmation(null)} />
       </View>
     </CodexSheet>

@@ -1,15 +1,30 @@
-import { useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { ActivityIndicator, FlatList, Keyboard, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
-import { BOT_GROUP_MAX_TEXT, type BotDshDispatchReceipt, type BotGroupBotView, type BotGroupMessage, type BotSharedGroupMember } from "@dsh-mobile/protocol";
-import { canCancelGroupChain, groupErrorMessage, type ActiveBotGroup, type BotGroupStore, type BotGroupTarget } from "../store/bot-group-store.ts";
+import {
+  BOT_GROUP_MAX_TEXT, BotError, isBotChatImageMimeType,
+  type BotConnectorHint, type BotDshDispatchReceipt, type BotGroupBotView, type BotGroupMessage, type BotMemoryChangeEvent, type BotSharedGroupMember,
+} from "@dsh-mobile/protocol";
+import { useAppStore } from "../store/AppStoreProvider.tsx";
+import { isBotDshTool } from "../store/bot-dsh-view.ts";
+import {
+  canCancelGroupChain, canUndoGroupMemoryEvent, groupErrorMessage, type ActiveBotGroup, type BotGroupStore, type BotGroupTarget, type GroupToolActivity,
+} from "../store/bot-group-store.ts";
+import { AttachmentDock } from "../ui/codex/AttachmentDock.tsx";
 import { BotAvatar } from "../ui/codex/BotAvatar.tsx";
 import { BotConfirmationCard } from "../ui/codex/BotConfirmationCard.tsx";
 import { GroupAvatarStack } from "../ui/codex/BotGroupHomeSection.tsx";
+import { BotMemoryCapsule } from "../ui/codex/BotMemoryCapsule.tsx";
+import { BotReplySources } from "../ui/codex/BotReplySources.tsx";
+import { BotToolCallGroup } from "../ui/codex/BotToolCallGroup.tsx";
 import { ManagementIconButton } from "../ui/codex/ManagementPage.tsx";
 import { MarkdownBlock } from "../ui/codex/MarkdownBlock.tsx";
 import { ActionButton, Hint, text } from "../ui/codex/Primitives.tsx";
-import { ArrowUpIcon, ChevronLeftIcon, ChevronRightIcon, GearIcon, LaptopIcon, StopIcon } from "../ui/codex/icons.tsx";
+import { CodexSheet, SheetRow } from "../ui/codex/Sheet.tsx";
+import { ArrowUpIcon, ChevronLeftIcon, ChevronRightIcon, FileIcon, GalleryIcon, GearIcon, LaptopIcon, PlusIcon, StopIcon } from "../ui/codex/icons.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
+import { ToastHost } from "../ui/components/ToastHost.tsx";
+import { AppConnectionsModal } from "./AppConnectionsScreen.tsx";
+import { GROUP_ATTACHMENT_LABELS, useGroupAttachments } from "./useGroupAttachments.ts";
 import { KeyboardViewport } from "../ui/hooks/KeyboardViewport.tsx";
 import { screenEdges, useScreenInsets } from "../ui/hooks/useScreenInsets.ts";
 
@@ -34,7 +49,11 @@ function GroupChat({ groupController, target, onBack, onSettings, onOpenDshRecei
   const colors = useCodexColors();
   const fonts = useCodexFonts();
   const insets = useScreenInsets();
+  const showToast = useAppStore(state => state.showToast);
+  const platformAccount = useAppStore(state => state.deps.platformAccount);
   const [draft, setDraft] = useState("");
+  const [attachmentSheet, setAttachmentSheet] = useState(false);
+  const [connector, setConnector] = useState<{ connector: BotConnectorHint; botId: string; displayName: string } | null>(null);
   const [mentions, setMentions] = useState<readonly string[]>([]);
   const [mentionPicker, setMentionPicker] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
@@ -52,7 +71,12 @@ function GroupChat({ groupController, target, onBack, onSettings, onOpenDshRecei
   const nextBot = nextBotId ? members.find(member => member.botId === nextBotId) : undefined;
   const plainChat = target.shared && active?.summary?.group.routingMode === "mention_only" && selected.length === 0;
   const busy = Boolean(active?.pending || (active?.chain && !plainChat));
-  const canSend = online && !busy && Boolean(draft.trim());
+  const personal = !target.shared;
+  const notify = useCallback((message: string, tone: "warn" | "error") => showToast(message, tone), [showToast]);
+  const files = useGroupAttachments({ groupController, target, policy: online && personal ? active.attachmentPolicy ?? null : null, notify });
+  const imageFormats = active?.attachmentPolicy?.mimeTypes.filter(isBotChatImageMimeType) ?? [];
+  const canSend = online && !busy && !files.uploading && !files.hasFailed && Boolean(draft.trim() || files.refs.length);
+  const showDsh = groupController.canShowDshActivity(target);
 
   const updateDraft = (value: string) => {
     ++draftRevision.current;
@@ -76,14 +100,20 @@ function GroupChat({ groupController, target, onBack, onSettings, onOpenDshRecei
     const revision = draftRevision.current;
     setLocalError(null);
     setMentionPicker(false);
+    const refs = files.refs;
     try {
-      if (await groupController.send(target, draft.trim(), selected) && revision === draftRevision.current) {
-        setDraft("");
-        setMentions([]);
+      if (await groupController.send(target, draft.trim(), selected, refs)) {
+        files.consume(refs);
+        if (revision === draftRevision.current) {
+          setDraft("");
+          setMentions([]);
+        }
         scrollLatest();
       }
-    } catch (error) { setLocalError(groupErrorMessage(error)); }
-    finally { sending.current = false; }
+    } catch (error) {
+      if (error instanceof BotError && error.code === "attachment/expired") files.expire();
+      setLocalError(groupErrorMessage(error));
+    } finally { sending.current = false; }
   };
 
   const terminal = active?.state === "unavailable";
@@ -120,6 +150,7 @@ function GroupChat({ groupController, target, onBack, onSettings, onOpenDshRecei
       </View> : null}
       <FlatList ref={timeline} data={active?.messages ?? []} keyExtractor={item => item.messageId}
         keyboardShouldPersistTaps="handled" contentContainerStyle={styles.timeline}
+        extraData={`${online}:${active?.anchorBot?.botId ?? ""}:${active?.memoryEnabled === true}:${active?.undoneMemoryEventIds?.length ?? 0}`}
         maintainVisibleContentPosition={{ minIndexForVisible: 1 }}
         onScroll={event => {
           const { contentOffset, contentSize, layoutMeasurement } = event.nativeEvent;
@@ -138,9 +169,27 @@ function GroupChat({ groupController, target, onBack, onSettings, onOpenDshRecei
           </>}
         </View> : undefined}
         renderItem={({ item }) => <GroupMessage item={item} online={online} memberNames={members}
-          accounts={active?.sharedView?.members} accountId={active?.accountId} canOpenReceipt={receipt => Boolean(groupController.dshReceiptContext(target, receipt))} onOpenReceipt={onOpenDshReceipt} />}
+          accounts={active?.sharedView?.members} accountId={active?.accountId} canOpenReceipt={receipt => Boolean(groupController.dshReceiptContext(target, receipt))} onOpenReceipt={onOpenDshReceipt}
+          onLinkError={() => showToast("无法打开来源链接", "warn")}
+          onManageConnector={personal && online && platformAccount ? hint => {
+            Keyboard.dismiss();
+            setConnector({ connector: hint, botId: item.senderId, displayName: item.senderName });
+          } : undefined}
+          memory={personal && active ? <GroupMemoryEvents group={active} message={item}
+            onInspect={message => showToast(message, "warn")}
+            onUndo={async event => {
+              if (event.action !== "created" && !event.previousContent) {
+                showToast("缺少变更前的内容，请在该 Bot 的对话中手动编辑记忆。", "warn");
+                return;
+              }
+              try {
+                await groupController.undoMemoryEvent(target, item.messageId, event.eventId);
+                showToast("已撤销记忆变更", "success");
+              } catch (reason) { showToast(groupErrorMessage(reason), "error"); }
+            }} /> : null} />}
         ListFooterComponent={<View style={{ gap: metrics.space.sm }}>
-          {turn ? <SpeakerReply name={turn.botName} avatar={turn.botAvatar ?? members.find(bot => bot.botId === turn.speakerBotId)?.avatar} content={turn.text} online={online} streaming /> : null}
+          {turn ? <SpeakerReply name={turn.botName} avatar={turn.botAvatar ?? members.find(bot => bot.botId === turn.speakerBotId)?.avatar} content={turn.text} online={online} streaming
+            turnId={turn.turnId} tools={turn.tools?.filter(tool => showDsh || !isBotDshTool(tool.toolName))} /> : null}
           {!target.shared && turn?.confirmations.map(confirmation => <View key={`${turn.turnId}:${confirmation.confirmId}`} style={{ gap: metrics.space.xs }}>
             <View style={styles.speaker}>
               <BotAvatar name={turn.botName} avatar={turn.botAvatar} size={24} />
@@ -193,7 +242,21 @@ function GroupChat({ groupController, target, onBack, onSettings, onOpenDshRecei
             </Pressable>;
           })}
         </View> : null}
+        {files.items.length ? <View style={{ gap: metrics.space.xs }}>
+          <AttachmentDock drafts={files.items.map(item => item.draft)}
+            uploads={Object.fromEntries(files.items.map(item => [item.draft.localId, item.upload]))}
+            disabled={files.uploading} onRemove={files.remove} onRetry={files.enabled ? files.retry : undefined} />
+          {files.uploading ? <View style={[styles.wrap, { alignItems: "center", gap: metrics.space.xs }]}>
+            <Hint style={{ flex: 1 }}>正在上传附件…</Hint>
+            <ActionButton label="取消上传" size="sm" onPress={files.cancel} />
+          </View> : null}
+          {files.failures.length ? <Hint accessibilityLiveRegion="polite">{files.failures.join("；")}。请重试或移除后再发送。</Hint> : null}
+          {active?.anchorBot ? <Hint>附件由「{active.anchorBot.displayName}」读取，该 Bot 不可用时整条回复会停止。</Hint> : null}
+        </View> : null}
         <View style={[styles.inputWrap, { borderColor: colors.border, backgroundColor: colors.bgElevated }]}>
+          {files.enabled ? <ManagementIconButton label="添加附件" disabled={!online || files.uploading} onPress={() => { Keyboard.dismiss(); setAttachmentSheet(true); }}>
+            <PlusIcon size={20} color={colors.text} />
+          </ManagementIconButton> : null}
           <ManagementIconButton label="@ Bot" disabled={!online || available.length === 0} onPress={() => setMentionPicker(value => !value)}>
             <Text style={text(fonts.title, { color: colors.text, weight: "600" })}>@</Text>
           </ManagementIconButton>
@@ -208,11 +271,23 @@ function GroupChat({ groupController, target, onBack, onSettings, onOpenDshRecei
         </View>
       </View>}
     </KeyboardViewport>
+    {connector && platformAccount && personal ? <AppConnectionsModal initialConnectorId={connector.connector} client={platformAccount}
+      target={{ nodeId: target.nodeId, botId: connector.botId, displayName: connector.displayName }} onClose={() => setConnector(null)} /> : null}
+    {files.enabled ? <CodexSheet visible={attachmentSheet} title="添加附件" bottomInset={insets.bottom} onClose={() => setAttachmentSheet(false)}>
+      {imageFormats.length ? <SheetRow icon={<GalleryIcon />} title="从相册选择图片"
+        note={imageFormats.map(mime => GROUP_ATTACHMENT_LABELS[mime] ?? mime).join(" / ")}
+        onPress={() => { setAttachmentSheet(false); void files.pick("library"); }} /> : null}
+      <SheetRow icon={<FileIcon />} title="选择文件"
+        note={(active?.attachmentPolicy?.mimeTypes ?? []).map(mime => GROUP_ATTACHMENT_LABELS[mime] ?? mime).join(" / ")}
+        onPress={() => { setAttachmentSheet(false); void files.pick("files"); }} />
+    </CodexSheet> : null}
+    <ToastHost bottomOffset={insets.bottom + 80} />
   </View>;
 }
 
-function SpeakerReply({ name, avatar, content, online, date, streaming = false }: {
+function SpeakerReply({ name, avatar, content, online, date, streaming = false, turnId, tools }: {
   name: string; avatar?: string | undefined; content: string; online: boolean; date?: string; streaming?: boolean;
+  turnId?: string; tools?: readonly GroupToolActivity[] | undefined;
 }) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
@@ -222,17 +297,21 @@ function SpeakerReply({ name, avatar, content, online, date, streaming = false }
       <Text style={text(fonts.small, { color: colors.text, weight: "600", flexShrink: 1 })}>{name}</Text>
       {date ? <Text style={text(fonts.tiny, { color: colors.textTertiary })}>{date}</Text> : null}
     </View>
+    {turnId && tools?.length ? <View style={{ paddingLeft: metrics.space.xl }}><BotToolCallGroup turnId={turnId} tools={tools} /></View> : null}
     {content || streaming ? <View style={{ paddingLeft: metrics.space.xl }}>
       {content ? <MarkdownBlock source={content} linksEnabled={online} /> : <Hint>正在组织回复…</Hint>}
     </View> : null}
   </View>;
 }
 
-function GroupMessage({ item, online, memberNames, accounts, accountId, canOpenReceipt, onOpenReceipt }: {
+function GroupMessage({ item, online, memberNames, accounts, accountId, canOpenReceipt, onOpenReceipt, onLinkError, onManageConnector, memory }: {
   item: BotGroupMessage; online: boolean; memberNames: readonly BotGroupBotView[];
   accounts?: readonly BotSharedGroupMember[] | undefined; accountId?: string | undefined;
   canOpenReceipt: (receipt: BotDshDispatchReceipt) => boolean;
   onOpenReceipt: (receipt: BotDshDispatchReceipt) => void;
+  onLinkError: () => void;
+  onManageConnector?: ((connector: BotConnectorHint) => void) | undefined;
+  memory: ReactNode;
 }) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
@@ -270,6 +349,37 @@ function GroupMessage({ item, online, memberNames, accounts, accountId, canOpenR
       </View>
       <ChevronRightIcon color={colors.textTertiary} />
     </Pressable>)}
+    {item.metadata?.sources?.length || item.metadata?.connectorHints?.length ? <View style={{ paddingLeft: metrics.space.xl }}>
+      <BotReplySources sources={item.metadata.sources} connectorHints={item.metadata.connectorHints}
+        linksEnabled={online} onLinkError={onLinkError} {...(onManageConnector ? { onManageConnector } : {})} />
+    </View> : null}
+    {memory}
+  </View>;
+}
+
+/**
+ * Personal-group memory capsules. Undo uses the route anchor's connection, so only account memory or the anchor
+ * Bot's own memory is mutable here; another speaker's memory is managed in that Bot's own chat.
+ */
+function GroupMemoryEvents({ group, message, onInspect, onUndo }: {
+  group: ActiveBotGroup;
+  message: BotGroupMessage;
+  onInspect: (hint: string) => void;
+  onUndo: (event: BotMemoryChangeEvent) => Promise<void>;
+}) {
+  const events = message.metadata?.memoryEvents ?? [];
+  if (message.senderKind !== "bot" || !events.length) return null;
+  const anchorId = group.anchorBot?.botId;
+  const owned = anchorId ? events.filter(event => event.scope === "account" || message.senderId === anchorId) : [];
+  const foreign = anchorId ? events.filter(event => !owned.includes(event)) : events;
+  const undone = group.undoneMemoryEventIds ?? [];
+  const botHint = `请在「${message.senderName}」的对话中管理记忆`;
+  const inspect = (scope: BotMemoryChangeEvent["scope"]) => onInspect(scope === "account" ? "请在任一个人 Bot 的对话中查看「我的记忆」" : botHint);
+  return <View style={{ paddingLeft: metrics.space.xl, gap: metrics.space.xs }}>
+    {owned.length ? <BotMemoryCapsule events={owned} undoneEventIds={undone}
+      canMutate={owned.every(event => canUndoGroupMemoryEvent(group, message, event))} onInspect={inspect} onUndo={onUndo} /> : null}
+    {foreign.length ? <BotMemoryCapsule events={foreign} undoneEventIds={undone} canMutate={false} onInspect={inspect} onUndo={async () => {}} /> : null}
+    {foreign.length && anchorId ? <Hint>{botHint}</Hint> : null}
   </View>;
 }
 

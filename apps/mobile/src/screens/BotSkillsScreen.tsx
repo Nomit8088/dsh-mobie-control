@@ -7,7 +7,10 @@ import {
   BOT_SKILL_MAX_SLUG,
   utf8,
   type BotSkillDetail,
+  type BotSkillListResponse,
+  type BotSkillSource,
   type BotSkillSummary,
+  type BotSkillUpsertArgs,
 } from "@dsh-mobile/protocol";
 import type { BotStore } from "../store/bot-store.ts";
 import { CodexSwitch } from "../ui/codex/Controls.tsx";
@@ -24,15 +27,28 @@ const SOURCE_BADGES: Readonly<Record<BotSkillSummary["source"], { label: string;
   public: { label: "节点公共", tone: "idle" },
 };
 
+/** Request surface shared by `BotStore` and the per-node account library. */
+export interface BotSkillRequests {
+  listSkills(includePublic: boolean, signal?: AbortSignal): Promise<Pick<BotSkillListResponse, "skills" | "maxPrivateSkills">>;
+  getSkill(slug: string, source?: BotSkillSource, signal?: AbortSignal): Promise<BotSkillDetail>;
+  upsertSkill(args: BotSkillUpsertArgs, signal?: AbortSignal): Promise<unknown>;
+  deleteSkill(slug: string, signal?: AbortSignal): Promise<unknown>;
+  /** Needed only for per-Bot enablement; absent callers must pass `canToggleForBot={false}`. */
+  personalSettings?: BotStore["personalSettings"];
+}
+
 export interface BotSkillsScreenProps {
   readonly visible: boolean;
-  readonly store: BotStore;
+  /** `BotStore` satisfies this structurally. */
+  readonly store: BotSkillRequests;
   readonly nodeId: string;
   readonly botId: string;
   readonly botName: string;
   readonly canMutate: boolean;
   /** True when this Bot supports `bot/personal/settings/{get,set}` with `bot/v1/agent-profile` (`disabledSkillIds`). */
   readonly canToggleForBot: boolean;
+  readonly title?: string;
+  readonly subtitle?: string;
   readonly onClose: () => void;
   readonly onToast: (message: string, tone?: "info" | "success" | "warn" | "error") => void;
 }
@@ -51,6 +67,8 @@ export function BotSkillsScreen({
   botName,
   canMutate,
   canToggleForBot,
+  title = "我的 Skills",
+  subtitle,
   onClose,
   onToast,
 }: BotSkillsScreenProps) {
@@ -210,14 +228,15 @@ export function BotSkillsScreen({
   };
 
   const handleToggleSkillForBot = async (skill: BotSkillSummary, enable: boolean) => {
-    if (!canMutate || !canToggleForBot || togglingSlug !== null) return;
+    const personalSettings = store.personalSettings;
+    if (!canMutate || !canToggleForBot || !personalSettings || togglingSlug !== null) return;
     setTogglingSlug(skill.slug);
     try {
-      const current = await store.personalSettings(nodeId, botId);
+      const current = await personalSettings.call(store, nodeId, botId);
       const prevDisabled = new Set(current.disabledSkillIds ?? []);
       if (enable) prevDisabled.delete(skill.slug);
       else prevDisabled.add(skill.slug);
-      await store.personalSettings(nodeId, botId, {
+      await personalSettings.call(store, nodeId, botId, {
         expectedRevision: current.revision,
         instructions: current.instructions,
         ...(current.personaPreset ? { personaPreset: current.personaPreset } : {}),
@@ -268,7 +287,7 @@ export function BotSkillsScreen({
               </Text>
             ) : null}
           </View>
-          {canToggleForBot && !skill.overriddenByPrivate ? (
+          {canToggleForBot && store.personalSettings && !skill.overriddenByPrivate ? (
             <CodexSwitch
               accessibilityLabel={`为 ${botName} 启用 ${skill.name}`}
               value={enabledForBot}
@@ -317,7 +336,7 @@ export function BotSkillsScreen({
   return (
     <Modal visible={visible} animationType="slide" onRequestClose={onClose}>
       <ManagementPage
-        title="我的 Skills"
+        title={title}
         close
         columns={false}
         onBack={onClose}
@@ -327,6 +346,7 @@ export function BotSkillsScreen({
           ) : undefined
         }
       >
+        {subtitle ? <Hint>{subtitle}</Hint> : null}
         <Hint>
           Skill 为只读声明式 Markdown 指南（≤ 16 KiB，禁止脚本执行）。模型在对话中只看目录摘要，需要时再按需读取正文。同名 slug 下你的私有 Skill 优先于节点公共 Skill。
         </Hint>
