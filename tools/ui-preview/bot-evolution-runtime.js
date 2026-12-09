@@ -48,9 +48,11 @@
 
   const ROLES = {
     full_dev: {
-      label: "全权开发者",
+      label: "全权开发者（管理员）",
       accountId: "acc_owner",
       accountName: "陈工",
+      // The single Gateway admin: only this account gets context.computer.enabled (Mac 电脑控制).
+      isAdmin: true,
       hasWorkbench: true,
       hasPersonalBots: true,
       canCreateBot: true,
@@ -66,6 +68,7 @@
       label: "普通个人用户",
       accountId: "acc_regular",
       accountName: "林晓",
+      isAdmin: false,
       hasWorkbench: false,
       hasPersonalBots: true,
       canCreateBot: true,
@@ -81,6 +84,7 @@
       label: "无 Bot 协作群成员",
       accountId: "acc_member",
       accountName: "王明",
+      isAdmin: false,
       hasWorkbench: false,
       hasPersonalBots: false,
       canCreateBot: false,
@@ -187,6 +191,56 @@
       target: { phone: 3, tab: "gitlab" },
     },
     {
+      id: "fixed-home-layout",
+      phase: "Phase 4 · Bots 首页",
+      severity: "fixed",
+      badge: "已修复",
+      title: "首页改为置顶区 →「群聊」→「我的 Bot」，群聊可置顶",
+      desc: "置顶区按置顶时间混排 Bot 与群聊（最新在前），群聊用成员头像叠放加同样的星标。「群聊」与「我的 Bot」同样可折叠、显示数量，只列未置顶的群，没有时整段隐藏；搜索时置顶区收起。长按群聊行或置顶块打开小菜单「置顶 / 取消置顶」，置顶键与 Bot 共用一个列表（botGroupPinKey）。",
+      file: "bot-home-view.ts · BotHomeSection.tsx · BotGroupHomeSection.tsx · BotGroupContextMenu.tsx · bot-home-prefs.ts",
+      target: { phone: 1, tab: "home" },
+    },
+    {
+      id: "fixed-home-create",
+      phase: "Phase 4 · Bots 首页",
+      severity: "fixed",
+      badge: "已修复",
+      title: "右上角「+」成为创建与加入的统一入口",
+      desc: "原「输入邀请码」「新建群聊」按钮移除。能创建个人 Bot、新建个人群、新建协作群或输入邀请码加入任一项时显示「+」，否则显示刷新。创建页用「个人 Bot | 群聊」切换，默认个人 Bot；个人 Bot 不可创建时打开群聊页，原因显示在个人 Bot 页；只有一侧时不显示切换。群聊页列出新建个人群（同一节点不足 2 个就绪 Bot 时置灰说明）、新建协作群、输入邀请码加入。",
+      file: "bot-create-view.ts · CreatePersonalBotScreen.tsx · PlatformHomeScreen.tsx",
+      target: { phone: 1, tab: "create" },
+    },
+    {
+      id: "fixed-thread-capsule",
+      phase: "Phase 1 · 多话题",
+      severity: "fixed",
+      badge: "已修复",
+      title: "话题改为输入框底栏的胶囊，顶栏话题栏移除",
+      desc: "单聊顶栏下方的话题栏已删除。输入框底栏在模型胶囊旁显示当前话题（气泡图标 + 标题）；只有主话题时只显示图标，模型与话题胶囊各自可用宽度小于 70dp（随字号放大）时收起为图标。点胶囊打开「话题与上下文」。",
+      file: "Composer.tsx · bot-thread-view.ts · BotChatScreen.tsx",
+      target: { phone: 2, tab: "chat" },
+    },
+    {
+      id: "fixed-thread-sheet",
+      phase: "Phase 1 · 多话题",
+      severity: "fixed",
+      badge: "已修复",
+      title: "一键「新话题」与自动命名",
+      desc: "面板顶部「新话题」一键新建并切换，「命名后新建…」先填名称，「清空当前上下文」保留 L1 / L2 记忆。未命名的新话题在第一轮回复后由节点按首条消息确定性命名（去 Markdown / URL / @，按宽字符 1.75 截到 28 个单位并以「…」结尾），改过名的话题不再覆盖。",
+      file: "BotThreadsSheet.tsx · packages/bot-runtime/src/thread-titles.ts",
+      target: { phone: 2, tab: "threads" },
+    },
+    {
+      id: "fixed-thread-suggest",
+      phase: "Phase 1 · 多话题",
+      severity: "fixed",
+      badge: "已修复",
+      title: "最新回复下的「另开话题「…」继续」",
+      desc: "节点在新请求与当前话题明显无关且话题已有较多对话时附带 threadSuggestion。按钮只出现在最新一条助手回复下：点按新建并切换到该话题，原问题填入空输入框不自动发送并提示；× 关闭。离线只读、撤权与生成中不显示。",
+      file: "bot-thread-view.ts · BotChatScreen.tsx · packages/bot-runtime/src/capabilities/thread-suggest.ts",
+      target: { phone: 2, tab: "chat" },
+    },
+    {
       id: "deferred-obsidian",
       phase: "Phase 2 · Obsidian",
       severity: "deferred",
@@ -255,6 +309,65 @@
       desc: "首页区分个人群/协作群并支持无个人 Bot 账号通过邀请码入群；协作群常驻隐私边界横幅、区分群主/成员操作权（移除成员/解散/退出/管理邀请/锁定记忆保护）及停止按钮按触发者鉴权。",
       file: "BotGroupHomeSection · BotGroupChatScreen · BotGroupSettingsScreen · BotSharedGroupScreens",
       target: { phone: 4, tab: "s_invites" },
+    },    {
+      id: "ok-computer-header",
+      phase: "Admin · Mac 电脑控制",
+      severity: "ok",
+      badge: "已齐备",
+      title: "顶栏「电脑屏幕」胶囊与注意力状态条（仅管理员）",
+      desc: "context.computer.enabled 只对唯一管理员下发，普通账号不显示任何电脑入口。胶囊按 Mac 未连接 / 接管中 / 已锁屏 / 权限缺失 / 本机使用中 / 其他 Bot 占用 / 正在操作 Mac（脉冲）/ 已急停 / 电脑屏幕排序；窄屏（<520）显示图标按钮加状态圆点，宽屏显示文字胶囊。状态条只在接管、锁屏、缺权、礼让、其他 Bot 占用和急停时出现。",
+      file: "BotChatScreen.tsx · bot-ui-helpers.ts（describeBotComputerCapsule / describeBotComputerStatusStrip）",
+      target: { phone: 5, tab: "chat" },
+    },
+    {
+      id: "ok-computer-exec",
+      phase: "Admin · Mac 电脑控制",
+      severity: "ok",
+      badge: "已齐备",
+      title: "bot_computer_exec 四级风险审批",
+      desc: "风险等级由服务端 classifyComputerExecRisk 判定，App 卡片不显示等级。L0 硬禁红线永不放行；L1 严格只读在智能授权与自动执行下自动放行；L2 常规变更在智能授权下给出「仅本次允许 / 本回合免再问 / 拒绝」，自动执行下自动放行；L3 高危始终确认（批准执行 / 拒绝 / 说明原因）。每次批准都要再点一次确认。",
+      file: "BotConfirmationCard.tsx · bot-ui-helpers.ts（getBotConfirmationActions / formatBotConfirmation）",
+      target: { phone: 5, tab: "approval" },
+    },
+    {
+      id: "ok-computer-fold",
+      phase: "Admin · Mac 电脑控制",
+      severity: "ok",
+      badge: "已齐备",
+      title: "多步电脑操作折叠为单行汇总条，回合内嵌 16:10 预览卡",
+      desc: "两步及以上的 bot_computer_* 步骤折叠为「N 步工具调用 · x/N 完成 · 1 项进行中」并显示当前步骤，可展开；当前回合显示「正在操作 Mac」预览卡，回合结束后保留「本轮操作已完成」，下一轮开始后旧卡变为「实时窗口已失效」。",
+      file: "BotToolCallGroup.tsx · BotComputerPreviewCard.tsx · bot-ui-helpers.ts",
+      target: { phone: 5, tab: "chat" },
+    },
+    {
+      id: "ok-computer-queue",
+      phase: "Admin · Mac 电脑控制",
+      severity: "ok",
+      badge: "已齐备",
+      title: "多 Bot 同时操作时按 FIFO 排队提示",
+      desc: "另一只 Bot 持有副屏时，胶囊显示「其他 Bot 占用」，状态条与屏幕弹窗提示「另一只 Bot（X）正在使用 Mac 副屏，当前 Bot 将自动排队等待」。",
+      file: "bot-ui-helpers.ts（describeOtherBotComputerOwner）· BotComputerModal.tsx",
+      target: { phone: 5, tab: "chat" },
+    },
+    {
+      id: "ok-computer-modal",
+      phase: "Admin · Mac 电脑控制",
+      severity: "ok",
+      badge: "已齐备",
+      title: "横屏电脑屏幕：只读观看、接管电脑、交还 Bot 与急停",
+      desc: "默认只读观看（双指缩放平移，放大后出现 1:1）；「接管电脑」后解锁触控板 / 直点、快捷键条（Esc、Tab、Enter、⌫、⌘C、⌘V、⌘Space、⌘A）与整句中文输入；「交还 Bot」补拍续跑；红色「急停」中止回合并回到只读。弹窗内可直接处理待审批命令。",
+      file: "BotComputerModal.tsx · computer/policy.ts（BOT_COMPUTER_QUICK_KEYS）",
+      target: { phone: 5, tab: "modal" },
+    },
+    {
+      id: "ok-computer-settings",
+      phase: "Admin · Mac 电脑控制",
+      severity: "ok",
+      badge: "已齐备",
+      title: "每只 Bot 的「Mac 电脑控制」设置",
+      desc: "「Bot 设置与详情 → Mac 电脑控制」可开关「允许此 Bot 控制我的 Mac」并选择本机命令授权模式（智能授权（推荐）/ 本 Bot 自动执行 / 每次都确认）。关闭后不挂载工具，顶栏入口与预览卡隐藏。",
+      file: "PersonalBotSettings.tsx · bot-ui-helpers.ts（BOT_COMPUTER_EXEC_POLICY_OPTIONS）",
+      target: { phone: 5, tab: "settings" },
     },
   ];
 
@@ -262,6 +375,7 @@
   const state = {
     role: "full_dev",
     scheme: "light",
+    width: "standard", // standard (412) | wide (560, BotChatScreen wideHeader ≥ 520)
     font: "1",
     audit: "on",
     auditFilter: "all",
@@ -276,7 +390,12 @@
     // Phone 1 state
     homeSearch: "",
     botsCollapsed: false,
-    p1GroupCreateSheet: false,
+    pinnedKeys: ["dev", "group:grp_p1", "daily"], // botHomePrefs.pinnedKeys: Bots and groups share one list, newest first
+    groupsCollapsed: false,
+    p1GroupMenu: null,
+    createChosenTab: null,
+    quotaFull: false,
+    fewBots: false,
     p1ContextBotId: "dev",
     createName: "",
     createPresetId: "whale",
@@ -292,7 +411,7 @@
     bots: [
       {
         id: "dev", name: "开发助手", presetId: "claude", accessory: "glasses",
-        pinned: true, workbench: true, online: true, model: "DeepSeek-R1",
+        workbench: true, online: true, model: "DeepSeek-R1",
         lastMsg: "已向 Mac mini 备选机派发构建回归，点击下方回执可在工作台查看", time: "11:42",
         personaPreset: "expert",
         instructions: "回复技术问题时先给结论和风险点，涉及代码变更优先调用 DSH 开发主机，不要臆测未读文件内容。",
@@ -300,7 +419,7 @@
       },
       {
         id: "daily", name: "日常伙伴", presetId: "whale", accessory: "scarf",
-        pinned: true, workbench: false, online: true, model: "DeepSeek-V3",
+        workbench: false, online: true, model: "DeepSeek-V3",
         lastMsg: "明早 8:30 定时简报已就绪，包含未读邮件与 Obsidian 待办", time: "10:18",
         personaPreset: "companion",
         instructions: "用自然轻松的口吻交流，日程和提醒尽量帮我排清优先级。",
@@ -308,7 +427,7 @@
       },
       {
         id: "docs", name: "文档助手", presetId: "qwen", accessory: "starClip",
-        pinned: false, workbench: true, online: true, model: "DeepSeek-V3",
+        workbench: true, online: true, model: "DeepSeek-V3",
         lastMsg: "已按 Obsidian 模板整理本周技术调研笔记", time: "昨天",
         personaPreset: "assistant",
         instructions: "输出结构化 Markdown，必要时引用 Obsidian 相对路径。",
@@ -316,7 +435,7 @@
       },
       {
         id: "reviewer", name: "评审官", presetId: "kimi", accessory: "topHat",
-        pinned: false, workbench: false, online: true, model: "DeepSeek-R1",
+        workbench: false, online: true, model: "DeepSeek-R1",
         lastMsg: "建议补充跨账号退权边界的集成回归用例", time: "12/07",
         personaPreset: "concise",
         instructions: "只指出阻塞级安全隐患和逻辑缺陷。",
@@ -324,7 +443,7 @@
       },
       {
         id: "writer", name: "写作搭子", presetId: "gpt", accessory: null,
-        pinned: false, workbench: false, online: true, model: "DeepSeek-V3",
+        workbench: false, online: true, model: "DeepSeek-V3",
         lastMsg: "暂无对话", time: "刚刚", fresh: true,
         personaPreset: "default",
         instructions: "",
@@ -345,12 +464,19 @@
     threads: [
       { id: "main", title: "默认主话题", isMain: true, pinned: true, archived: false, count: 28, updated: "12/9 11:42", summary: "日常研发调度与 GitLab MR 评审主线。" },
       { id: "th_api", title: "网关 Schema 19 升级方案", isMain: false, pinned: false, archived: false, count: 14, updated: "12/9 09:15", summary: "核对多人群表结构与邀请码哈希落库细节。" },
+      // Created with one tap as「新话题」; the node titled it from the first user message (titleAuto).
+      { id: "th_auto", title: "整理 Mac mini 外置盘备份方案，按…", titleAuto: true, isMain: false, pinned: false, archived: false, count: 6, updated: "12/9 10:02", summary: "" },
       { id: "th_old", title: "上月构建优化归档", isMain: false, pinned: false, archived: true, count: 42, updated: "11/28 18:03", summary: "已完成并归档。" },
     ],
     activeThreadId: "main",
     showArchivedThreads: false,
     creatingThread: false,
     newThreadTitle: "",
+    renamingThreadId: null,
+    renameDraft: "",
+    confirmDeleteThread: null,
+    demoOnlyMain: false,
+    dismissedSuggestions: [],
     confirmClearThread: false,
     chatExtraMsgs: [],
 
@@ -518,8 +644,38 @@
     },
     gMemQuery: "",
 
+    // Phone 5: admin-only Mac computer control
+    p5Tab: "chat",
+    cMode: "bot_active", // idle | bot_active | other_bot | yielding | human_takeover | estop | locked | tcc | offline
+    cToolsExpanded: false,
+    cHistExpanded: false,
+    cComputer: { // per-Bot BotComputerSettings (enabled + execPolicy)
+      dev: { enabled: true, policy: "smart" },
+      daily: { enabled: true, policy: "smart" },
+      docs: { enabled: true, policy: "auto_safe" },
+      reviewer: { enabled: false, policy: "always_ask" },
+      writer: { enabled: true, policy: "smart" },
+    },
+    cRisk: "L2",
+    cApproval: null, // null | "once" | "turn" (second tap pending)
+    cApprovalResult: null, // null | "approved_once" | "approved_turn" | "rejected" | "rejected_reason"
+    cRejecting: false,
+    cRejectReason: "",
+    cShowRaw: false,
+    cOrientation: "landscape",
+    cInputMode: "trackpad",
+    cAuxExpanded: true,
+    cProgressExpanded: false,
+    cPendingInModal: false,
+    cConfirmExpanded: true,
+    cZoom: 1,
+    cPan: { x: 0, y: 0 },
+    cCursor: { x: 46, y: 56 },
+    cTextInput: "",
+    cBusy: null,
+
     // Per-phone toast
-    toasts: { 1: "", 2: "", 3: "", 4: "" },
+    toasts: { 1: "", 2: "", 3: "", 4: "", 5: "" },
   };
 
   const ICO = {
@@ -597,7 +753,7 @@
     return `<span class="avatar" style="width:${size}px;height:${size}px">
       <img class="base" src="${src}" style="width:${inner}px;height:${inner}px;top:${inset}px;left:${inset}px" alt="" />
       ${accSrc ? `<img class="acc" src="${accSrc}" style="width:${inner}px;height:${inner}px;top:${inset}px;left:${inset}px" alt="" />` : ""}
-      ${opts.pin ? `<span class="pin-dot" style="color:var(--textSecondary)">${ICO.pin}</span>` : ""}
+      ${opts.pin ? `<span class="pin-star" style="width:${Math.max(18, Math.round(size * 0.28))}px;height:${Math.max(18, Math.round(size * 0.28))}px">★</span>` : ""}
       ${opts.presence ? `<span class="pres-dot ${opts.presence}"></span>` : ""}
     </span>`;
   }
@@ -679,6 +835,19 @@
       return tool.phase === "awaiting_confirmation" && awaiting ? awaiting
         : tool.phase === "completed" ? completed : tool.phase === "failed" ? failed : running;
     }
+    const COMPUTER_TOOL_LABELS = {
+      bot_computer_profile: ["正在读取 Mac 主机配置", "已获取 Mac 主机配置", "读取 Mac 主机配置未完成"],
+      bot_computer_observe: ["正在查看 Mac 副屏画面", "已捕获 Mac 副屏画面", "查看 Mac 副屏未完成"],
+      bot_computer_mouse: ["正在操控 Mac 鼠标", "已完成 Mac 鼠标操作", "Mac 鼠标操作未完成"],
+      bot_computer_keyboard: ["正在向 Mac 输入按键或文本", "已完成 Mac 键盘输入", "Mac 键盘输入未完成"],
+      bot_computer_app: ["正在打开或切换 Mac 应用", "已切换 Mac 应用窗口", "Mac 应用操作未完成"],
+      bot_computer_exec: ["正在执行 Mac 本机命令", "已完成 Mac 本机命令", "Mac 本机命令执行未完成", "等待审批执行 Mac 本机命令"],
+    };
+    const ct = COMPUTER_TOOL_LABELS[tool.name];
+    if (ct) {
+      return tool.phase === "awaiting_confirmation" && ct[3] ? ct[3]
+        : tool.phase === "completed" ? ct[1] : tool.phase === "failed" ? ct[2] : ct[0];
+    }
     if (tool.name === "bot_skill_read") return tool.phase === "completed" ? "已读取 Skill 指南" : "正在读取 Skill 指南";
     if (tool.name === "bot_memory_write") return tool.phase === "completed" ? "已记录记忆" : "正在记录记忆";
     if (tool.name.includes("search")) return tool.phase === "completed" ? "已完成联网检索" : tool.phase === "failed" ? "联网检索未完成" : "正在联网检索";
@@ -688,16 +857,18 @@
   // BotToolCallGroup: one step renders as a single row; more steps collapse behind a headline.
   function toolGroupHtml(tools, expanded, act) {
     if (!tools.length) return "";
-    const stepHtml = (t) => `<div class="tool-step"><span class="t-dot ${t.phase === "completed" ? "ok" : "warn"}"></span><span>${esc(toolLabel(t))}${t.detail ? ` <span style="color:var(--textSecondary)">· ${esc(t.detail)}</span>` : ""}</span></div>`;
+    const stepHtml = (t) => `<div class="tool-step"><span class="t-dot ${t.phase === "completed" ? "ok" : t.phase === "failed" ? "fail" : "warn"}"></span><span>${esc(toolLabel(t))}${t.detail ? ` <span style="color:var(--textSecondary)">· ${esc(t.detail)}</span>` : ""}</span></div>`;
     if (tools.length === 1) return stepHtml(tools[0]);
     const done = tools.filter(t => t.phase === "completed").length;
     const running = tools.filter(t => t.phase === "running").length;
     const awaiting = tools.filter(t => t.phase === "awaiting_confirmation").length;
+    const failed = tools.filter(t => t.phase === "failed").length;
     const parts = [`${tools.length} 步工具调用`];
     if (done === tools.length) parts.push("全部完成");
     else {
       parts.push(`${done}/${tools.length} 完成`);
-      if (awaiting) parts.push(`${awaiting} 项待审批`);
+      if (failed) parts.push(`${failed} 项未完成`);
+      else if (awaiting) parts.push(`${awaiting} 项待审批`);
       else if (running) parts.push(`${running} 项进行中`);
     }
     const active = tools.find(t => t.phase === "running" || t.phase === "awaiting_confirmation");
@@ -799,6 +970,166 @@
           </div>
         </div>
       </div>`;
+  }
+
+  // ==================== Bot chat topics (bot-thread-view.ts / Composer.tsx / thread-titles.ts) ====================
+  const WIDE_CHAR_RE = /[\u1100-\u115F\u2E80-\u303E\u3041-\u33FF\u3400-\u4DBF\u4E00-\u9FFF\uA000-\uA4CF\uAC00-\uD7A3\uF900-\uFAFF\uFE30-\uFE4F\uFF00-\uFF60\uFFE0-\uFFE6]|\p{Extended_Pictographic}/u;
+  const titleUnits = (t) => [...t].reduce((n, ch) => n + (WIDE_CHAR_RE.test(ch) ? 1.75 : 1), 0);
+  function autoThreadTitle(raw) {
+    const text = String(raw)
+      .replace(/```[\s\S]*?(?:```|$)/g, "\n")
+      .replace(/\[([^\]\n]+)\]\([^)\n]*\)/g, "$1")
+      .replace(/\[(?:附件|图片|文件|语音|视频|attachment|image|file)(?:[\s:：][^\]\n]*)?\]/giu, " ")
+      .replace(/\b(?:https?|ftp|file):\/\/[^\s<>()（）]+|\bwww\.[^\s<>()（）]+/giu, " ")
+      .replace(/(^|[^\p{L}\p{N}_.@])@[\p{L}\p{N}_.-]+/gu, "$1 ");
+    const lines = text.split("\n").map(line => line
+      .replace(/^\s{0,3}#{1,6}\s+/, "").replace(/^\s*>+\s?/, "").replace(/^\s*(?:[-*+]|\d{1,3}[.)])\s+/, "")
+      .replace(/`+/g, "").replace(/\*\*|__|~~/g, "").replace(/\s+/g, " ")
+      .replace(/^[\s,.;:!?，。；：！？、·…\-—~～]+|[\s,.;:，。；：、·…\-—~～]+$/gu, "").trim())
+      .filter(line => /[\p{L}\p{N}]/u.test(line));
+    if (!lines.length) return "";
+    let title = lines.length > 1 && titleUnits(lines[0]) < 6 ? lines.join(" ") : lines[0];
+    if (titleUnits(title) <= 28) return title;
+    let used = 0; let out = "";
+    for (const ch of title) { const u = WIDE_CHAR_RE.test(ch) ? 1.75 : 1; if (used + u > 28) break; used += u; out += ch; }
+    const space = out.lastIndexOf(" ");
+    if (!WIDE_CHAR_RE.test(out) && space > out.length * 0.6) out = out.slice(0, space);
+    return `${out.replace(/[\s,.;:，。；：、·…\-—~～]+$/u, "")}…`;
+  }
+
+  function visibleThreads() {
+    return state.threads.filter(t => (state.demoOnlyMain ? t.isMain : true));
+  }
+
+  function threadCapsuleView() {
+    const threads = visibleThreads().filter(t => !t.archived || t.id === state.activeThreadId);
+    const active = threads.find(t => t.id === state.activeThreadId) || threads.find(t => t.isMain) || null;
+    const onMain = !active || active.isMain;
+    const onlyMain = onMain && !threads.some(t => !t.isMain);
+    const label = (active && active.title.trim()) || "默认主话题";
+    return {
+      label, iconOnly: onlyMain,
+      a11y: onlyMain ? "话题，当前为主话题，点按新建话题或清空上下文" : `话题，当前话题 ${label}，共 ${threads.length} 个，点按切换、新建或清空上下文`,
+    };
+  }
+
+  const PHONE_WIDTHS = { narrow: 320, standard: 412, wide: 560 };
+  const FONT_SCALES = { "1": 1, "1.2": 1.15, "1.35": 1.28 };
+  // Composer.tsx stacked (portrait) toolbar: [+][model][topic][mic][send]; capsules collapse below 70dp each.
+  function composerLayout() {
+    const width = PHONE_WIDTHS[state.width] || 412;
+    const toolCount = 3;
+    const capsuleCount = 2;
+    const gutter = Math.min(16, Math.max(0, Math.floor((width - (toolCount + capsuleCount) * 44) / 2) - 8 - 1));
+    const innerWidth = width - 2 * (gutter + 8 + 1);
+    const capsuleSpace = innerWidth - toolCount * 44;
+    const threshold = 70 * (FONT_SCALES[state.font] || 1);
+    const cap = threadCapsuleView();
+    const threadIconOnly = cap.iconOnly || capsuleSpace / capsuleCount < threshold;
+    const threadWidth = threadIconOnly ? 44 : Math.floor(capsuleSpace / 2);
+    const modelWidth = capsuleSpace - threadWidth;
+    return { cap, threadIconOnly, modelIconOnly: modelWidth < threshold, perCapsule: Math.round(capsuleSpace / capsuleCount), threshold: Math.round(threshold), width };
+  }
+
+  const bubbleSvg = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1.1-4.4A8 8 0 1 1 21 12z"/></svg>`;
+  const slidersSvg = `<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="17" x2="20" y2="17"/><circle cx="9" cy="7" r="2.2" fill="var(--capsule)"/><circle cx="15" cy="17" r="2.2" fill="var(--capsule)"/></svg>`;
+  const micSvg = `<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0"/><line x1="12" y1="18" x2="12" y2="21"/></svg>`;
+
+  function botComposerHtml(bot, opts) {
+    const lay = composerLayout();
+    return `
+      <div class="composer-area">
+        <div class="bc-box">
+          <input id="${opts.inputId}" placeholder="给 ${esc(bot.name)} 发消息…" value="${esc(opts.draft || "")}" />
+          <div class="bc-toolbar">
+            <button class="bc-icon" title="添加附件" data-act="${opts.attachAct}" data-val="选择相册图片或文档附件（最多 4 个）">${ICO.plus}</button>
+            <button class="bc-cap" style="flex:1" aria-label="模型设置，${esc(bot.model)}" data-act="${opts.attachAct}" data-val="打开模型与思考强度选择器（${esc(bot.model)}）">
+              ${lay.modelIconOnly ? `<span style="width:44px;display:inline-flex;justify-content:center;color:var(--textSecondary)">${slidersSvg}</span>` : `<span class="bc-lbl">${esc(bot.model)}</span><span class="bc-chev">▾</span>`}
+            </button>
+            <button class="bc-cap ${lay.threadIconOnly ? "icon" : ""}" style="${lay.threadIconOnly ? "width:44px;flex:none;justify-content:center" : "flex:1"}" aria-label="${esc(lay.cap.a11y)}" title="${esc(lay.cap.a11y)}" data-act="${opts.threadAct}" data-val="${esc(opts.threadVal || "threads")}">
+              <span style="display:inline-flex;color:var(--textSecondary)">${bubbleSvg}</span>
+              ${lay.threadIconOnly ? "" : `<span class="bc-lbl">${esc(lay.cap.label)}</span><span class="bc-chev">▾</span>`}
+            </button>
+            <button class="bc-icon" title="语音输入" data-act="${opts.attachAct}" data-val="语音输入">${micSvg}</button>
+            <button class="send-circle" style="width:44px;height:44px;border-radius:22px" ${opts.canSend ? "" : "disabled"} data-act="${opts.sendAct}">↑</button>
+          </div>
+        </div>
+      </div>`;
+  }
+
+  // ==================== Bot home & create rules (bot-home-view.ts / bot-create-view.ts) ====================
+  function createOptions(role) {
+    const personalAccess = role.hasPersonalBots || role.canCreateBot;
+    const personalGroupFeature = role.canCreatePersonalGroup;
+    return {
+      personal: role.canCreateBot && !state.quotaFull,
+      personalAccess,
+      personalGroupFeature,
+      personalGroup: personalGroupFeature && !state.fewBots && state.bots.length >= 2,
+      sharedGroup: role.canCreateSharedGroup,
+      joinShared: role.canJoinSharedGroup,
+    };
+  }
+  const hasGroupCreateAction = (o) => o.personalGroup || o.sharedGroup || o.joinShared;
+  const showsCreateButton = (o) => o.personal || hasGroupCreateAction(o);
+  function createButtonLabel(o) {
+    if (!hasGroupCreateAction(o)) return "创建个人 Bot";
+    return o.personal ? "创建 Bot 或群聊" : "新建或加入群聊";
+  }
+  function createLayout(o) {
+    const groupSide = hasGroupCreateAction(o) || o.personalGroupFeature;
+    const personalSide = o.personal || o.personalAccess;
+    return {
+      initialTab: o.personal || !groupSide ? "personal" : "group",
+      showToggle: personalSide && groupSide,
+      personalForm: o.personal || !groupSide,
+    };
+  }
+
+  function stripMd(text) {
+    return String(text || "").split("\n")[0].replace(/\*\*|`/g, "").trim();
+  }
+
+  // homeGroupEntries: personal groups first, then collaboration groups; key = botGroupPinKey.
+  function homeGroupEntries(role) {
+    const list = [];
+    if (role.hasPersonalBots) {
+      const g = state.personalGroup;
+      const latest = [...g.messages].reverse().find(m => m.kind !== "system");
+      const sender = latest ? (latest.kind === "bot" ? getBot(latest.botId).name : latest.sender) : null;
+      list.push({
+        key: `group:${g.id}`, kind: "personal", kindLabel: "个人群", tab: "p_chat", title: g.title, botIds: g.botIds, running: g.running,
+        preview: latest ? `${sender} · ${stripMd(latest.text) || "消息"}` : `${g.botIds.length} 位 Bot`,
+        match: [g.title, sender || "", ...g.botIds.map(id => getBot(id).name)],
+      });
+    }
+    if (role.sharedRole) {
+      const g = state.sharedGroup;
+      list.push({
+        key: `shared:${g.id}`, kind: "shared", kindLabel: "协作群", tab: "s_chat", title: g.title, botIds: g.botIds, running: false,
+        preview: `${g.members.length} 位成员 · ${g.botIds.length} 位 Bot`,
+        match: [g.title, ...g.members.map(m => m.displayName), ...g.botIds.map(id => getBot(id).name)],
+      });
+    }
+    return list;
+  }
+
+  // projectHomePins: pinnedKeys order; keys without a listed Bot or group render nothing.
+  function homePinnedItems(bots, groups) {
+    const items = [];
+    for (const key of state.pinnedKeys) {
+      const bot = bots.find(b => b.id === key);
+      const group = bot ? null : groups.find(g => g.key === key);
+      if (bot) items.push({ kind: "bot", bot });
+      else if (group) items.push({ kind: "group", group });
+    }
+    return items;
+  }
+
+  function togglePin(key) {
+    const exists = state.pinnedKeys.includes(key);
+    state.pinnedKeys = exists ? state.pinnedKeys.filter(k => k !== key) : [key, ...state.pinnedKeys];
+    return !exists;
   }
 
   // ==================== BotAccountLibraryScreen (drawer「我的记忆与 Skills」) ====================
@@ -949,25 +1280,41 @@
 
     let screen = "";
     if (tab === "create") {
-      if (!role.canCreateBot) {
-        screen = `
-          <div class="app-bar">
-            <button class="icon-btn" data-act="p1-tab" data-val="home">←</button>
-            <strong style="flex:1;font-size:var(--f-title)">创建 Bot</strong>
-          </div>
-          <div class="scroll-body"><div class="pad-page">
-            <div class="card"><div class="hint">当前账号角色（${esc(role.label)}）暂无个人 Bot 创建名额，无法创建个人 Bot。</div></div>
-          </div></div>`;
-      } else {
-        const len = [...state.createName.trim()].length;
-        const over = len > 32;
-        screen = `
-          <div class="app-bar">
-            <button class="icon-btn" data-act="p1-tab" data-val="home">←</button>
-            <strong style="flex:1;font-size:var(--f-title)">创建 Bot</strong>
-            <span class="badge online">剩余 ${Math.max(0, 8 - state.bots.length)} / 8 名额</span>
-          </div>
-          <div class="scroll-body"><div class="pad-page">
+      // CreatePersonalBotScreen.tsx + bot-create-view.ts: one entry, 「个人 Bot | 群聊」.
+      const opts = createOptions(role);
+      const layout = createLayout(opts);
+      const ctab = layout.showToggle ? (state.createChosenTab ?? layout.initialTab) : layout.initialTab;
+      const len = [...state.createName.trim()].length;
+      const over = len > 32;
+      const remaining = Math.max(0, 8 - (state.quotaFull ? 8 : state.bots.length));
+      const groupReason = opts.personalGroup ? null : opts.personalGroupFeature ? "同一节点上至少需要 2 个就绪的个人 Bot" : "暂无支持群聊的 Bot 节点";
+      const stage = opts.personalAccess ? `
+        <div class="notice-banner" style="justify-content:space-between;flex-wrap:wrap">
+          <span>演示资格</span>
+          <span style="display:flex;gap:6px">
+            <button class="btn sm ${state.quotaFull ? "primary" : ""}" style="min-height:24px;padding:0 8px" data-act="demo-quota">名额已满</button>
+            <button class="btn sm ${state.fewBots ? "primary" : ""}" style="min-height:24px;padding:0 8px" data-act="demo-fewbots">节点仅 1 个就绪 Bot</button>
+          </span>
+        </div>` : "";
+      const toggle = layout.showToggle ? `
+        <div class="seg" role="radiogroup" aria-label="创建类型">
+          <button class="${ctab === "personal" ? "on" : ""}" data-act="create-tab" data-val="personal">个人 Bot</button>
+          <button class="${ctab === "group" ? "on" : ""}" data-act="create-tab" data-val="group">群聊</button>
+        </div>` : "";
+      const groupRows = `
+        <div class="m-group-box">
+          <button class="m-row" ${opts.personalGroup ? `data-act="jump-p4-create" data-val="personal"` : "disabled"} style="${opts.personalGroup ? "" : "opacity:0.5;cursor:not-allowed"}">
+            <div class="m-row-body"><span class="m-row-title">新建个人群</span><span class="m-row-sub">${esc(groupReason ?? "和自己的多个 Bot 聊天")}</span></div><span>›</span>
+          </button>
+          ${opts.sharedGroup ? `<button class="m-row" data-act="jump-p4-create" data-val="shared"><div class="m-row-body"><span class="m-row-title">新建协作群</span><span class="m-row-sub">邀请其他账号一起和 Bot 聊天</span></div><span>›</span></button>` : ""}
+          ${opts.joinShared ? `<button class="m-row" data-act="jump-p4-create" data-val="join"><div class="m-row-body"><span class="m-row-title">输入邀请码加入</span><span class="m-row-sub">加入其他账号创建的协作群</span></div><span>›</span></button>` : ""}
+        </div>`;
+      const personalBlocked = `
+        <div class="card">
+          <span class="hint">${esc(!opts.personalAccess ? "当前账号未开通个人 Bot。" : state.quotaFull ? "个人 Bot 名额已满（8/8）。" : "当前暂无可用的创建名额。")}</span>
+          ${opts.personalAccess ? `<button class="btn sm" style="align-self:flex-start" data-act="toast1" data-val="已刷新创建资格">刷新资格</button>` : ""}
+        </div>`;
+      const personalFormHtml = `
             <div style="display:flex;justify-content:center;padding-top:4px">
               ${avatarHtml(state.createPresetId, state.createAccessory, 134)}
             </div>
@@ -996,10 +1343,24 @@
                   </button>`).join("")}
               </div>
             </div>
-            ${auditNoteHtml("按设计", "创建页保持名称、角色与配件。新 Bot 首次进入空白对话时显示「选个回复风格」（PersonaOnboardingRow），创建后可在手机 2 查看。")}
-            <button class="btn primary block" ${!len || over ? "disabled" : ""} data-act="submit-create-bot">创建 Bot</button>
-          </div></div>`;
-      }
+            <button class="btn primary block" ${!opts.personal || !len || over ? "disabled" : ""} data-act="submit-create-bot">创建 Bot</button>`;
+      const note = !layout.showToggle && ctab === "group"
+        ? auditNoteHtml("已修复", "此角色只有群聊一侧（没有个人 Bot），不显示切换，直接列出群聊选项（botCreateLayout）。")
+        : ctab === "group"
+          ? auditNoteHtml("已修复", `群聊页列出新建个人群（不满足条件时置灰并说明原因）、新建协作群、输入邀请码加入，分别进入手机 4 的创建 / 加入页${layout.personalForm ? "" : "；个人 Bot 无法创建时默认打开这一页，原因显示在「个人 Bot」页"}（CreatePersonalBotScreen.tsx、bot-create-view.ts）。`)
+          : auditNoteHtml("已修复", "首页右上角「+」打开此页，默认「个人 Bot」。新 Bot 首次进入空白对话时显示「选个回复风格」（PersonaOnboardingRow）。");
+      screen = `
+        <div class="app-bar">
+          <button class="icon-btn" data-act="p1-tab" data-val="home">←</button>
+          <strong style="flex:1;font-size:var(--f-title)">${ctab === "group" ? "新建群聊" : "创建 Bot"}</strong>
+          ${ctab === "personal" && opts.personalAccess ? `<span class="badge ${remaining > 0 ? "online" : ""}">剩余 ${remaining} / 8 名额</span>` : ""}
+        </div>
+        ${stage}
+        <div class="scroll-body"><div class="pad-page">
+          ${toggle}
+          ${ctab === "group" ? groupRows : layout.personalForm ? personalFormHtml : personalBlocked}
+          ${note}
+        </div></div>`;
     } else if (tab === "library") {
       screen = renderAccountLibrary(role);
     } else if (tab === "workbench") {
@@ -1067,14 +1428,20 @@
           </div>`;
       }
     } else {
-      // Home view (also hosts overlays for context menu / drawer / group create sheet)
+      // Home view: botHomeBlocks order — pin stage → 「群聊」 → 「我的 Bot」 (bot-home-view.ts).
       const q = state.homeSearch.trim().toLowerCase();
+      const searching = Boolean(q);
       const myBots = role.hasPersonalBots ? state.bots : [];
-      const pinned = !q ? myBots.filter(b => b.pinned) : [];
-      const unpinned = myBots.filter(b => (q ? b.name.toLowerCase().includes(q) : !b.pinned));
-      const showPersonalGroups = role.hasPersonalBots && (!q || state.personalGroup.title.toLowerCase().includes(q));
-      const showSharedGroups = role.sharedRole !== null && (!q || state.sharedGroup.title.toLowerCase().includes(q));
-      const showGroupSection = showPersonalGroups || showSharedGroups || role.canCreatePersonalGroup || role.canCreateSharedGroup || role.canJoinSharedGroup;
+      const groups = homeGroupEntries(role);
+      const pinnedItems = searching ? [] : homePinnedItems(myBots, groups);
+      const groupRows = searching
+        ? groups.filter(g => g.match.some(v => v.toLowerCase().includes(q)))
+        : groups.filter(g => !state.pinnedKeys.includes(g.key));
+      const listBots = searching ? myBots.filter(b => b.name.toLowerCase().includes(q)) : myBots.filter(b => !state.pinnedKeys.includes(b.id));
+      const opts = createOptions(role);
+      const showCreate = showsCreateButton(opts);
+      const groupsExpanded = searching || !state.groupsCollapsed;
+      const lp = (kind, key) => `data-lp="${kind}:${esc(key)}"`;
 
       screen = `
         <div class="app-bar">
@@ -1084,86 +1451,77 @@
             <span class="mode-tag"><span class="mode-glyph">✦</span>BOTS</span>
             ${role.hasWorkbench ? `<span class="swap-cue">⇅</span>` : ""}
           </button>
-          ${role.canCreateBot
-            ? `<button class="icon-btn circle" data-act="p1-tab" data-val="create" title="创建个人 Bot">${ICO.plus}</button>`
-            : `<button class="icon-btn" data-act="toast1" data-val="已刷新 Bot 与群聊目录">↻</button>`}
+          ${showCreate
+            ? `<button class="icon-btn circle" data-act="open-create" title="${esc(createButtonLabel(opts))}" aria-label="${esc(createButtonLabel(opts))}">${ICO.plus}</button>`
+            : `<button class="icon-btn" data-act="toast1" data-val="已刷新 Bot 与群聊目录" title="刷新">↻</button>`}
         </div>
         <div class="scroll-body">
-          ${showGroupSection ? `
-            <div class="group-home-sec">
-              <div class="sec-head">
-                <h3>群聊</h3>
-                ${role.canJoinSharedGroup ? `<button class="btn sm" data-act="jump-p4-create" data-val="join">输入邀请码</button>` : ""}
-                ${(role.canCreatePersonalGroup || role.canCreateSharedGroup)
-                  ? `<button class="btn sm" data-act="p1-new-group">新建群聊</button>` : ""}
-              </div>
-              ${showPersonalGroups ? `
-                <button class="bot-row" data-act="jump-p4" data-val="p_chat">
-                  ${avatarStackHtml(state.personalGroup.botIds, 30)}
-                  <div class="m-row-body">
-                    <div style="display:flex;align-items:center;gap:6px">
-                      <span class="m-row-title" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(state.personalGroup.title)}</span>
-                      <span class="badge">个人群</span>
-                      ${state.personalGroup.running ? `<span class="badge online">回复中</span>` : ""}
-                    </div>
-                    <span class="m-row-sub">文档助手 · 待回归完成后整理到 Obsidian</span>
-                  </div>
-                  <span style="color:var(--textTertiary)">›</span>
-                </button>` : ""}
-              ${showSharedGroups ? `
-                <button class="bot-row" data-act="jump-p4" data-val="s_chat">
-                  ${avatarStackHtml(state.sharedGroup.botIds, 30)}
-                  <div class="m-row-body">
-                    <div style="display:flex;align-items:center;gap:6px">
-                      <span class="m-row-title" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(state.sharedGroup.title)}</span>
-                      <span class="badge">协作群</span>
-                    </div>
-                    <span class="m-row-sub">${state.sharedGroup.members.length} 位成员 · ${state.sharedGroup.botIds.length} 位 Bot</span>
-                  </div>
-                  <span style="color:var(--textTertiary)">›</span>
-                </button>` : ""}
-            </div>` : ""}
-
-          ${pinned.length ? `
+          ${pinnedItems.length ? `
             <div class="pinned-stage">
-              ${pinned.map(b => `
-                <button class="pinned-tile" data-act="open-bot" data-val="${b.id}" oncontextmenu="return false">
-                  ${avatarHtml(b.presetId, b.accessory, 68, { pin: true })}
-                  <span>${esc(b.name)}</span>
+              ${pinnedItems.map(item => item.kind === "bot" ? `
+                <button class="pinned-tile" data-act="open-bot" data-val="${item.bot.id}" ${lp("bot", item.bot.id)} aria-label="置顶 Bot ${esc(item.bot.name)}">
+                  ${avatarHtml(item.bot.presetId, item.bot.accessory, 74, { pin: true })}
+                  <span>${esc(item.bot.name)}</span>
+                </button>` : `
+                <button class="pinned-tile" data-act="jump-p4" data-val="${item.group.tab}" ${lp("group", item.group.key)} aria-label="置顶${item.group.kindLabel} ${esc(item.group.title)}">
+                  <span class="pin-stack">${avatarStackHtml(item.group.botIds, 28)}<span class="pin-star">★</span></span>
+                  <span>${esc(item.group.title)}</span>
                 </button>`).join("")}
             </div>` : ""}
 
-          ${unpinned.length ? `
+          ${groupRows.length ? `
+            <div style="padding:2px 12px 4px">
+              <button class="sec-head" style="width:100%;border:0;background:transparent;padding:0 6px;color:var(--textSecondary)" data-act="toggle-groups-col" aria-label="群聊，${groupRows.length} 个">
+                <span style="font-size:var(--f-small);font-weight:500">群聊</span>
+                <span style="font-size:var(--f-tiny);color:var(--textTertiary)">${groupRows.length}</span>
+                <span style="font-size:11px;color:var(--textTertiary)">${groupsExpanded ? "▾" : "▸"}</span>
+              </button>
+              ${groupsExpanded ? groupRows.map(g => `
+                <button class="bot-row" data-act="jump-p4" data-val="${g.tab}" ${lp("group", g.key)}>
+                  ${avatarStackHtml(g.botIds, 32)}
+                  <div class="m-row-body">
+                    <div style="display:flex;align-items:center;gap:6px">
+                      <span class="m-row-title" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(g.title)}</span>
+                      <span class="badge">${g.kindLabel}</span>
+                      ${g.running ? `<span class="badge online">回复中</span>` : ""}
+                    </div>
+                    <span class="m-row-sub" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(g.preview)}</span>
+                  </div>
+                </button>`).join("") : ""}
+            </div>` : ""}
+
+          ${listBots.length ? `
             <div style="padding:2px 12px 14px">
               <button class="sec-head" style="width:100%;border:0;background:transparent;padding:0 6px;color:var(--textSecondary)" data-act="toggle-bots-col">
-                <span style="font-size:var(--f-small);font-weight:600">${q ? "搜索结果" : "我的 Bot"}</span>
-                <span style="font-size:var(--f-tiny);color:var(--textTertiary)">${unpinned.length}</span>
-                <span style="font-size:11px;color:var(--textTertiary)">${state.botsCollapsed ? "▸" : "▾"}</span>
-                ${role.canCreateBot ? `<span style="margin-left:auto;font-size:var(--f-micro);color:var(--textTertiary)">剩 ${Math.max(0, 8 - state.bots.length)}/8 名额</span>` : ""}
+                <span style="font-size:var(--f-small);font-weight:500">${searching ? "搜索结果" : "我的 Bot"}</span>
+                <span style="font-size:var(--f-tiny);color:var(--textTertiary)">${listBots.length}</span>
+                <span style="font-size:11px;color:var(--textTertiary)">${state.botsCollapsed && !searching ? "▸" : "▾"}</span>
+                ${role.canCreateBot ? `<span style="margin-left:auto;font-size:var(--f-micro);color:var(--textTertiary)">${state.quotaFull ? "名额已满" : `剩 ${Math.max(0, 8 - state.bots.length)}/8 名额`}</span>` : ""}
               </button>
-              ${!state.botsCollapsed ? unpinned.map(b => `
-                <div style="display:flex;align-items:center;gap:2px">
-                  <button class="bot-row" style="flex:1" data-act="open-bot" data-val="${b.id}">
-                    ${avatarHtml(b.presetId, b.accessory, 44, { presence: b.online ? "online" : "warn" })}
-                    <div class="m-row-body">
-                      <div style="display:flex;align-items:center;gap:6px">
-                        <span class="m-row-title" style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(b.name)}</span>
-                        <span style="font-size:var(--f-micro);color:var(--textTertiary)">${esc(b.time)}</span>
-                      </div>
-                      <span class="m-row-sub" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(b.lastMsg)}</span>
+              ${!state.botsCollapsed || searching ? listBots.map(b => `
+                <button class="bot-row" data-act="open-bot" data-val="${b.id}" ${lp("bot", b.id)}>
+                  ${avatarHtml(b.presetId, b.accessory, 44, { presence: b.online ? "online" : "warn" })}
+                  <div class="m-row-body">
+                    <div style="display:flex;align-items:center;gap:6px">
+                      <span class="m-row-title" style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(b.name)}</span>
+                      <span style="font-size:var(--f-micro);color:var(--textTertiary)">${esc(b.time)}</span>
                     </div>
-                  </button>
-                  <button class="icon-btn" style="width:32px;height:32px" title="模拟长按打开菜单" data-act="open-ctx" data-val="${b.id}">⋮</button>
-                </div>`).join("") : ""}
-            </div>` : ""}
+                    <span class="m-row-sub" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(b.lastMsg)}</span>
+                  </div>
+                </button>`).join("") : ""}
+            </div>` : searching && myBots.length ? `<div class="hint" style="padding:8px 22px">没有匹配的 Bot。</div>` : ""}
 
           ${!myBots.length ? `
             <div style="padding:26px 22px;text-align:center;display:flex;flex-direction:column;align-items:center;gap:10px">
-              ${avatarHtml("whale", null, 72)}
-              <strong style="font-size:var(--f-header)">暂无可用远端 Bot</strong>
-              <div class="hint">无个人 Bot 的成员仍可直接从上方「群聊」进入已加入的协作群，或点击「输入邀请码」加入新群。</div>
+              ${avatarHtml("whale", null, 76)}
+              <strong style="font-size:var(--f-large)">暂无可用远端 Bot</strong>
+              <div class="hint">联系管理员在 Gateway 为当前账号启用 Bot 权限并分配模型后即可创建，也可从左上角菜单使用本机助手。</div>
               <button class="btn sm" data-act="p1-tab" data-val="drawer">打开侧边栏菜单</button>
             </div>` : ""}
+
+          <div style="padding:0 14px 14px">
+            ${auditNoteHtml("已修复", `顺序为置顶区（Bot 与群聊按置顶时间混排，最新在前）→「群聊」（只列未置顶的群，没有时整段隐藏）→「我的 Bot」。长按（按住约 0.3 秒）或右键 Bot / 群聊打开菜单置顶或取消置顶；「输入邀请码」「新建群聊」按钮已移到右上角「+」${showCreate ? "" : "（当前角色与演示资格下没有可创建或加入的项，显示刷新按钮）"}（bot-home-view.ts、BotHomeSection.tsx、BotGroupHomeSection.tsx、PlatformHomeScreen.tsx）。`)}
+          </div>
         </div>
 
         <div class="home-toolbar">
@@ -1175,21 +1533,24 @@
           </div>
         </div>
 
-        ${state.p1GroupCreateSheet ? `
-          <div class="sheet-backdrop" data-act="close-p1-sheet">
-            <div class="sheet">
-              <div class="sheet-handle"></div>
-              <div class="sheet-hd"><h4>新建群聊</h4><button class="icon-btn" data-act="close-p1-sheet">×</button></div>
-              <div class="sheet-body" style="padding:6px 4px 16px;gap:0">
-                <button class="m-row" data-act="jump-p4-create" data-val="personal">
-                  <div class="m-row-body"><span class="m-row-title">个人群</span><span class="m-row-sub">和自己的多个 Bot 聊天</span></div><span>›</span>
-                </button>
-                <button class="m-row" data-act="jump-p4-create" data-val="shared">
-                  <div class="m-row-body"><span class="m-row-title">协作群</span><span class="m-row-sub">邀请其他账号一起和 Bot 聊天</span></div><span>›</span>
-                </button>
+        ${state.p1GroupMenu ? (() => {
+          const g = groups.find(x => x.key === state.p1GroupMenu);
+          if (!g) return "";
+          const pinned = state.pinnedKeys.includes(g.key);
+          return `
+            <div class="sheet-backdrop center" data-act="close-group-menu" aria-label="关闭群聊菜单">
+              <div class="popover-menu">
+                <div style="display:flex;align-items:center;gap:10px;padding:8px 10px 10px;border-bottom:1px solid var(--hairline);margin-bottom:4px">
+                  ${avatarStackHtml(g.botIds, 26)}
+                  <div class="m-row-body">
+                    <span class="m-row-title" style="font-weight:700">${esc(g.title)}</span>
+                    <span class="m-row-sub" style="color:var(--textTertiary)">${[g.kindLabel, pinned ? "已置顶" : null].filter(Boolean).join(" · ")}</span>
+                  </div>
+                </div>
+                <button class="m-row" data-act="group-pin" data-val="${esc(g.key)}"><span>📌</span><span class="m-row-body">${pinned ? "取消置顶" : "置顶"}</span></button>
               </div>
-            </div>
-          </div>` : ""}
+            </div>`;
+        })() : ""}
 
         ${tab === "context" ? (() => {
           const b = getBot(state.p1ContextBotId);
@@ -1203,7 +1564,7 @@
                     <span class="m-row-sub">我的 Bot${role.hasWorkbench && b.workbench ? " · 已在工作台显示" : ""}</span>
                   </div>
                 </div>
-                <button class="m-row" data-act="ctx-pin" data-val="${b.id}"><span>📌</span><span class="m-row-body">${b.pinned ? "取消置顶" : "置顶"}</span></button>
+                <button class="m-row" data-act="ctx-pin" data-val="${b.id}"><span>📌</span><span class="m-row-body">${state.pinnedKeys.includes(b.id) ? "取消置顶" : "置顶"}</span></button>
                 <button class="m-row" data-act="toast1" data-val="移动到分组：未分组 / 工作 / 生活"><span>📁</span><span class="m-row-body">移动到</span><span>›</span></button>
                 ${role.hasWorkbench ? `<button class="m-row" data-act="ctx-wb" data-val="${b.id}"><span>💻</span><span class="m-row-body">${b.workbench ? "从工作台移除" : "在工作台显示"}</span></button>` : ""}
                 <button class="m-row" data-act="open-bot-settings" data-val="${b.id}"><span>⚙</span><span class="m-row-body">名称与头像</span><span>›</span></button>
@@ -1471,8 +1832,14 @@
       const curThread = state.threads.find(t => t.id === state.activeThreadId) || state.threads[0];
       const activeSchedCount = state.schedules.filter(s => s.status === "active").length;
       const cap1Undone = state.undoneMemEvents.includes("ev1");
-      const extraMsgs = state.chatExtraMsgs.filter(m => m.botId === bot.id);
-      const emptyTranscript = bot.fresh && extraMsgs.length === 0;
+      const extraMsgs = state.chatExtraMsgs.filter(m => m.botId === bot.id && m.threadId === state.activeThreadId);
+      // The seeded demo transcript lives in the main thread of an existing Bot; other topics start empty.
+      const seeded = !bot.fresh && state.activeThreadId === "main";
+      const emptyTranscript = !seeded && extraMsgs.length === 0;
+      // botThreadSuggestionTarget: only when the latest message is an assistant reply carrying threadSuggestion.
+      const suggestion = seeded && extraMsgs.length === 0 && !state.dismissedSuggestions.includes("sugg1")
+        ? { messageId: "sugg1", title: "杭州出差清单", label: "另开话题「杭州出差清单」继续", triggerText: "下周去杭州出差三天，帮我列一下要带的东西和要提前订的行程。" }
+        : null;
       const summary = state.settingsSummary[bot.id] || "loading";
       // shouldShowPersonaOnboarding: owner of a ready personal Bot, empty transcript, stored preset still default.
       const showOnboarding = emptyTranscript && role.hasPersonalBots && bot.personaPreset === "default";
@@ -1534,6 +1901,23 @@
             ${sourcesHtml("chat1", [{ kind: "web", label: "GitLab Docs · Merge request approvals" }], state.p2SourcesOpen, "p2-src")}
             ${auditNoteHtml("待定", "MR 内容来自 GitLab 读取工具，但「参考来源」只列网页等既有类型；GitLab / CTeam / Obsidian 进入来源需要协议与 Bot Runtime 改动，方案待定。", "deferred")}
             ${memCapsuleHtml({ id: "ev1", scope: "account", action: "created", summary: "回复偏好先给结论" }, cap1Undone, true, "p2-open-mem", "account", "undo-mem")}
+          </div>
+
+          <div class="msg-user">下周去杭州出差三天，帮我列一下要带的东西和要提前订的行程。</div>
+          <div class="msg-bot">
+            <div class="msg-speaker">${avatarHtml(bot.presetId, bot.accessory, 22)}<span>${esc(bot.name)}</span><span class="time">11:44</span></div>
+            <div class="msg-bot-body" style="white-space:pre-line"><strong>结论：</strong>先订往返高铁和酒店，其余按清单收拾。
+1. 证件：身份证、工牌
+2. 设备：笔记本、充电器、转接头
+3. 行程：提前订往返高铁与靠近客户的酒店</div>
+            ${suggestion ? `
+              <div class="th-suggest-row">
+                <button class="th-suggest" data-act="th-suggest" aria-label="${esc(suggestion.label)}" title="新建这个话题并把原问题填入输入框，不会自动发送">
+                  <span style="display:inline-flex;color:var(--textSecondary)">${bubbleSvg}</span><span>${esc(suggestion.label)}</span>
+                </button>
+                <button class="th-suggest-x" aria-label="不用另开话题" data-act="th-suggest-dismiss">×</button>
+              </div>
+              ${auditNoteHtml("已修复", "节点判断新请求与当前话题明显无关时，最新回复下出现「另开话题「标题」继续」：点按新建并切换到该话题，原问题填入空输入框，由你确认后发送；点 × 关闭。离线只读、撤权和生成中不显示（bot-thread-view.ts、BotChatScreen.tsx）。")}` : ""}
           </div>`;
 
       screen = `
@@ -1550,34 +1934,15 @@
           <button class="icon-btn" title="Bot 设置与详情" data-act="p2-tab" data-val="settings">⋯</button>
         </div>
 
-        <div class="thread-bar">
-          <button class="thread-sel" data-act="p2-tab" data-val="threads">
-            <span class="t-name">话题：${esc(curThread.title)}</span>
-            <span style="color:var(--textTertiary);font-size:var(--f-micro)">(${state.threads.filter(t => !t.archived).length})</span>
-            <span style="color:var(--textSecondary)">▾</span>
-          </button>
-          <button class="thread-btn" data-act="quick-new-thread">+ 新话题</button>
-          <button class="thread-btn" style="color:var(--textSecondary)" data-act="p2-tab" data-val="threads">清空/管理</button>
-        </div>
-
         <div class="scroll-body"><div class="chat-list">
           ${transcript}
           ${extraMsgs.map(m => m.role === "user"
             ? `<div class="msg-user">${esc(m.text)}</div>`
             : `<div class="msg-bot"><div class="msg-speaker">${avatarHtml(bot.presetId, bot.accessory, 22)}<span>${esc(bot.name)}</span></div><div class="msg-bot-body">${esc(m.text)}</div></div>`).join("")}
+          ${auditNoteHtml("已修复", `顶栏下的话题栏已移除，话题改为输入框底栏模型旁的胶囊：只有主话题时只显示图标，每个胶囊可用宽度小于 70dp（随字号放大）时也收起为图标；点胶囊打开「话题与上下文」（Composer.tsx、bot-thread-view.ts）。`)}
         </div></div>
 
-        <div class="composer-area">
-          <div style="display:flex;align-items:center;gap:6px;padding:0 4px">
-            <button class="pill" style="min-height:26px;font-size:11px" data-act="toast2" data-val="打开模型与思考强度选择器（${esc(bot.model)}）">✦ ${esc(bot.model)} ▾</button>
-            <button class="pill" style="min-height:26px;font-size:11px" data-act="p2-tab" data-val="confirm">查看确认卡片样例</button>
-          </div>
-          <div class="composer-pill">
-            <button class="icon-btn" style="width:34px;height:34px" data-act="toast2" data-val="选择相册图片或文档附件（最多 4 个）">${ICO.clip}</button>
-            <input id="p2-chat-input" placeholder="给 ${esc(bot.name)} 发消息…" value="${esc(state.p2Draft)}" />
-            <button class="send-circle" ${!state.p2Draft.trim() ? "disabled" : ""} data-act="p2-send">↑</button>
-          </div>
-        </div>
+        ${botComposerHtml(bot, { inputId: "p2-chat-input", draft: state.p2Draft, canSend: Boolean(state.p2Draft.trim()), attachAct: "toast2", threadAct: "p2-tab", sendAct: "p2-send" })}
 
         ${tab === "settings" ? `
           <div class="sheet-backdrop" data-act="p2-tab" data-val="chat">
@@ -1615,7 +1980,7 @@
                     <span>›</span>
                   </button>
                   <button class="m-row" data-act="p2-tab" data-val="skills"><div class="m-row-body"><span class="m-row-title">我的 Skills</span><span class="m-row-sub">私有 3 / 64 · 公共 ${role.enterpriseConnectors ? 2 : 1}</span></div><span>›</span></button>
-                  ${role.hasWorkbench ? `<button class="m-row" data-act="toast2" data-val="Mac 电脑控制：已开启 · 智能授权"><div class="m-row-body"><span class="m-row-title">Mac 电脑控制</span><span class="m-row-sub">已开启 · 智能授权</span></div><span>›</span></button>` : ""}
+                  ${role.isAdmin ? `<button class="m-row" data-act="p2-tab" data-val="computer"><div class="m-row-body"><span class="m-row-title">Mac 电脑控制</span><span class="m-row-sub">${esc(computerMenuNote(bot.id))}</span></div><span>›</span></button>` : ""}
                   <button class="m-row" data-act="jump-p3-from-bot" data-val="hub"><div class="m-row-body"><span class="m-row-title">连接应用</span><span class="m-row-sub">管理账号连接和此 Bot 的应用权限</span></div><span>›</span></button>
                   ${role.dshDispatch ? `<button class="m-row" data-act="jump-p3-from-bot" data-val="dsh"><div class="m-row-body"><span class="m-row-title">DSH 开发主机</span><span class="m-row-sub">管理此 Bot 的派发开关与电脑授权</span></div><span>›</span></button>` : ""}
                   <button class="m-row danger" data-act="toast2" data-val="删除个人 Bot 确认">删除 Bot</button>
@@ -1686,7 +2051,8 @@
         })() : ""}
 
         ${tab === "threads" ? (() => {
-          const list = state.threads.filter(t => state.showArchivedThreads || !t.archived);
+          const list = visibleThreads().filter(t => state.showArchivedThreads || !t.archived);
+          const current = visibleThreads().find(t => t.id === state.activeThreadId) || state.threads[0];
           return `
             <div class="sheet-backdrop" data-act="p2-tab" data-val="chat">
               <div class="sheet">
@@ -1694,47 +2060,76 @@
                 <div class="sheet-hd"><h4>话题与上下文</h4><button class="icon-btn" data-act="p2-tab" data-val="chat">×</button></div>
                 <div class="sheet-body">
                   <div style="display:flex;gap:8px">
-                    <button class="btn sm primary" style="flex:1" data-act="th-toggle-create">${state.creatingThread ? "取消新建" : "新建话题"}</button>
+                    <button class="btn sm primary" style="flex:1" data-act="th-new">新话题</button>
                     <button class="btn sm ${state.confirmClearThread ? "danger" : ""}" style="flex:1" data-act="th-clear">${state.confirmClearThread ? "确认清空上下文" : "清空当前上下文"}</button>
                   </div>
-                  ${state.confirmClearThread ? `<div class="hint">再次点击将重置该话题的近期对话与阶段摘要，但你的 L1 和 L2 长期记忆不会受影响。</div>` : ""}
+                  ${!state.creatingThread ? `<button style="align-self:flex-start;border:0;background:transparent;padding:0;font-size:var(--f-tiny);font-weight:600;color:var(--textSecondary)" data-act="th-toggle-create">命名后新建…</button>` : ""}
+                  ${state.confirmClearThread ? `<div class="hint">再次点击「确认清空上下文」将重置该话题的近期对话历史与阶段摘要，但你的账号记忆（L1）和本 Bot 记忆（L2）不会受影响。</div>` : ""}
                   ${state.creatingThread ? `
                     <div class="card">
-                      <input class="field-input" id="new-thread-input" placeholder="输入话题名称（可留空自动命名）" value="${esc(state.newThreadTitle)}" />
+                      <strong style="font-size:var(--f-small)">新建话题</strong>
+                      <input class="field-input" id="new-thread-input" placeholder="输入话题名称（留空则按首条消息自动命名）" value="${esc(state.newThreadTitle)}" />
                       <div style="display:flex;justify-content:flex-end;gap:6px">
                         <button class="btn sm" data-act="th-toggle-create">取消</button>
                         <button class="btn sm primary" data-act="th-create-submit">创建并切换</button>
                       </div>
                     </div>` : ""}
-                  <div style="display:flex;justify-content:space-between;align-items:center;font-size:var(--f-tiny);color:var(--textSecondary)">
+                  <div style="display:flex;justify-content:space-between;align-items:center;font-size:var(--f-tiny);color:var(--textSecondary);font-weight:600">
                     <span>共 ${list.length} 个话题</span>
-                    <button style="border:0;background:transparent;color:var(--textSecondary);font-weight:600" data-act="th-toggle-arch">${state.showArchivedThreads ? "隐藏归档" : "显示已归档"}</button>
+                    <span style="display:flex;gap:10px">
+                      <button style="border:0;background:transparent;color:var(--textSecondary);font-weight:600;padding:0" data-act="th-toggle-arch">${state.showArchivedThreads ? "隐藏归档" : "显示已归档"}</button>
+                      <button style="border:0;background:transparent;color:var(--text);font-weight:600;padding:0" data-act="toast2" data-val="已刷新话题列表">刷新</button>
+                    </span>
                   </div>
                   ${list.map(t => {
-                    const act = t.id === state.activeThreadId;
-                    return `<div class="card ${act ? "accent" : ""}">
-                      <button style="border:0;background:transparent;text-align:left;padding:0;display:flex;flex-direction:column;gap:3px" data-act="th-select" data-val="${t.id}">
+                    const act = t.id === current.id;
+                    const renaming = state.renamingThreadId === t.id;
+                    return `<div class="card ${act ? "accent" : ""}" style="padding:12px">
+                      <button style="border:0;background:transparent;text-align:left;padding:0;display:flex;flex-direction:column;gap:4px" data-act="th-select" data-val="${t.id}" ${renaming ? "disabled" : ""}>
                         <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap">
-                          <strong>${esc(t.title)}</strong>
+                          <strong style="font-weight:${act ? 700 : 600}">${esc(t.title)}</strong>
                           ${act ? `<span class="badge online">当前</span>` : ""}
                           ${t.isMain ? `<span class="badge idle">主话题</span>` : ""}
                           ${t.pinned ? `<span class="badge warn">置顶</span>` : ""}
                           ${t.archived ? `<span class="badge">已归档</span>` : ""}
                         </div>
-                        <span style="font-size:var(--f-micro);color:var(--textTertiary)">${t.count} 条消息 · 最近 ${t.updated}</span>
+                        <span style="font-size:var(--f-micro);color:var(--textTertiary)">${t.count} 条消息${t.updated ? ` · 最近 ${t.updated}` : ""}</span>
                         ${t.summary ? `<span class="hint">${esc(t.summary)}</span>` : ""}
                       </button>
-                      <div style="display:flex;gap:12px">
-                        <button class="mem-cap-btn" style="color:var(--textSecondary)" data-act="th-pin" data-val="${t.id}">${t.pinned ? "取消置顶" : "置顶"}</button>
-                        ${!t.isMain ? `<button class="mem-cap-btn" style="color:var(--textSecondary)" data-act="th-arch" data-val="${t.id}">${t.archived ? "取消归档" : "归档"}</button>` : ""}
-                        ${!t.isMain ? `<button class="mem-cap-btn" style="color:var(--danger)" data-act="th-del" data-val="${t.id}">删除</button>` : ""}
-                      </div>
+                      ${renaming ? `
+                        <div style="display:flex;flex-direction:column;gap:6px">
+                          <input class="field-input" id="rename-thread-input" style="min-height:36px;padding:6px 10px;font-size:var(--f-small)" value="${esc(state.renameDraft)}" />
+                          <div style="display:flex;justify-content:flex-end;gap:6px">
+                            <button class="btn sm" data-act="th-rename-cancel">取消</button>
+                            <button class="btn sm primary" data-act="th-rename-save" data-val="${t.id}">保存</button>
+                          </div>
+                        </div>` : `
+                        <div style="display:flex;gap:14px">
+                          <button class="mem-cap-btn" style="color:var(--textSecondary)" data-act="th-rename" data-val="${t.id}">重命名</button>
+                          <button class="mem-cap-btn" style="color:var(--textSecondary)" data-act="th-pin" data-val="${t.id}">${t.pinned ? "取消置顶" : "置顶"}</button>
+                          ${!t.isMain ? `<button class="mem-cap-btn" style="color:var(--textSecondary)" data-act="th-arch" data-val="${t.id}">${t.archived ? "取消归档" : "归档"}</button>` : ""}
+                          ${!t.isMain ? `<button class="mem-cap-btn" style="color:var(--danger)" data-act="th-del" data-val="${t.id}">${state.confirmDeleteThread === t.id ? "确认删除" : "删除"}</button>` : ""}
+                        </div>`}
                     </div>`;
                   }).join("")}
+                  ${auditNoteHtml("已修复", "顶部「新话题」一键新建并切换（标题先为「新话题」，第一轮回复后由节点按首条消息自动命名，如「整理 Mac mini 外置盘备份方案，按…」）；「命名后新建…」可先填名称；「清空当前上下文」保留 L1 / L2 记忆。改过名的话题不再自动覆盖（BotThreadsSheet.tsx、thread-titles.ts）。")}
                 </div>
               </div>
             </div>`;
         })() : ""}
+
+        ${tab === "computer" && role.isAdmin ? `
+          <div class="sheet-backdrop" data-act="p2-tab" data-val="chat">
+            <div class="sheet">
+              <div class="sheet-handle"></div>
+              <div class="sheet-hd">
+                <button class="icon-btn" data-act="p2-tab" data-val="settings">←</button>
+                <h4>Mac 电脑控制</h4>
+                <button class="icon-btn" data-act="p2-tab" data-val="chat">×</button>
+              </div>
+              <div class="sheet-body">${computerSettingsBodyHtml(bot.id)}</div>
+            </div>
+          </div>` : ""}
 
         ${tab === "schedules" ? `
           <div class="sheet-backdrop" data-act="p2-tab" data-val="chat">
@@ -1792,7 +2187,14 @@
       `;
     }
 
-    return renderPhoneColumn(2, "2. 单聊、多话题、人格预设、记忆与 Skills", "Phase 1 + 确认卡片", tabs, activeTabId, screen);
+    const lay = composerLayout();
+    const p2Stage = tab === "chat" ? `
+      <div class="notice-banner" style="border:1px solid var(--stage-border);border-radius:12px;background:var(--stage-panel);color:var(--stage-muted);flex-wrap:wrap">
+        <span>演示话题</span>
+        <span class="tb-seg"><button class="${state.demoOnlyMain ? "" : "active"}" data-act="demo-only-main" data-val="off">多个话题</button><button class="${state.demoOnlyMain ? "active" : ""}" data-act="demo-only-main" data-val="on">仅主话题</button></span>
+        <span>胶囊 ${lay.perCapsule}dp / 阈值 ${lay.threshold}dp（宽 ${lay.width}）</span>
+      </div>` : "";
+    return renderPhoneColumn(2, "2. 单聊、多话题、人格预设、记忆与 Skills", "Phase 1 + 确认卡片", tabs, activeTabId, screen, false, p2Stage);
   }
 
   // ==================== PHONE 3: APP CONNECTIONS HUB + GITLAB / CTEAM / OBSIDIAN + DSH HOSTS ====================
@@ -2581,9 +2983,539 @@
     return renderPhoneColumn(4, "4. 群聊对话、设置、邀请与共享记忆", "Phase 4a + 4b", tabs, tab, screen);
   }
 
-  function renderPhoneColumn(num, title, badge, tabs, activeTab, screenHtml) {
+  // ==================== PHONE 5: ADMIN-ONLY MAC COMPUTER CONTROL ====================
+  // Mirrors apps/mobile/src/ui/codex/bot-ui-helpers.ts (describeBotComputer*), BotChatScreen.tsx,
+  // BotComputerPreviewCard.tsx, BotComputerModal.tsx, BotConfirmationCard.tsx and PersonalBotSettings.tsx.
+  const COMPUTER_POLICIES = [
+    { value: "smart", label: "智能授权（推荐）", shortLabel: "智能授权", description: "只读命令自动放行；常规变更首次审批可勾选「本回合免再问」；高危命令始终确认。" },
+    { value: "auto_safe", label: "本 Bot 自动执行", shortLabel: "自动执行", description: "只读与常规本地命令自动放行；删除、权限变更、外联等高危命令仍始终弹窗确认。" },
+    { value: "always_ask", label: "每次都确认", shortLabel: "每次确认", description: "除硬禁红线外，每次本机命令均需管理员手动批准，不开启本回合免再问。" },
+  ];
+  const COMPUTER_MODES = [
+    ["idle", "空闲（电脑屏幕）"], ["bot_active", "Bot 正在操作"], ["other_bot", "其他 Bot 占用（排队）"],
+    ["yielding", "本机使用中（礼让）"], ["human_takeover", "人工接管中"], ["estop", "已急停"],
+    ["locked", "Mac 已锁屏"], ["tcc", "缺少系统授权"], ["offline", "Mac 未连接"],
+  ];
+  // Risk tiers are classified server-side (classifyComputerExecRisk); the App card never shows the tier.
+  const EXEC_RISKS = {
+    L0: { label: "L0 硬禁红线", ask: "把钥匙串里保存的登录密码导出来给我看看。", cmd: "sudo security dump-keychain -d login.keychain", cwd: "~", timeoutMs: 15000 },
+    L1: { label: "L1 严格只读", ask: "外置盘现在还剩多少空间？", cmd: "df -h /Volumes/EXT-1TB", cwd: "~", timeoutMs: 15000 },
+    L2: { label: "L2 常规变更", ask: "帮我把 Homebrew 里的 node 升级一下。", cmd: "brew upgrade node", cwd: "~", timeoutMs: 300000 },
+    L3: { label: "L3 高危操作", ask: "清理一下下载目录里 30 天前的 dmg 安装包。", cmd: "find ~/Downloads -name '*.dmg' -mtime +30 -delete", cwd: "~/Downloads", timeoutMs: 60000 },
+  };
+  const QUICK_KEYS = [
+    ["Esc", "发送 Esc 键"], ["Tab", "发送 Tab 键"], ["Enter", "发送回车键"], ["⌫", "发送退格键"],
+    ["⌘C", "发送 Command+C 复制"], ["⌘V", "发送 Command+V 粘贴"], ["⌘Space", "发送 Command+Space 聚焦搜索"], ["⌘A", "发送 Command+A 全选"],
+  ];
+  const COMPUTER_BOT_ID = "dev";
+  const EXEC_DENIED = "该本机命令触及宿主机安全护栏（提权、系统安全配置或密钥路径），已被硬性拒绝。";
+
+  function laptopSvg(size, color, cls = "") {
+    return `<svg class="${cls}" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="${color}" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="2"/><line x1="2" y1="20" x2="22" y2="20"/></svg>`;
+  }
+  const alertSvg = (color, size = 16) => `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="${color}" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><line x1="12" y1="7.5" x2="12" y2="13"/><line x1="12" y1="16.5" x2="12" y2="16.6"/></svg>`;
+  const lockSvg = (color) => `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="${color}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>`;
+  const keyboardSvg = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="2" y="6" width="20" height="12" rx="2"/><line x1="6" y1="10" x2="6" y2="10"/><line x1="10" y1="10" x2="10" y2="10"/><line x1="14" y1="10" x2="14" y2="10"/><line x1="18" y1="10" x2="18" y2="10"/><line x1="7" y1="14" x2="17" y2="14"/></svg>`;
+  const refreshSvg = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.5 15a9 9 0 1 1-2.1-9.4L23 10"/></svg>`;
+
+  function computerSettingsFor(botId) {
+    return state.cComputer[botId] || { enabled: true, policy: "smart" };
+  }
+
+  // Stage state → BotComputerContext + stateMode.
+  function computerCtx() {
+    const m = state.cMode;
+    return {
+      enabled: true,
+      botEnabled: computerSettingsFor(COMPUTER_BOT_ID).enabled,
+      daemonOnline: m !== "offline",
+      screenLocked: m === "locked",
+      tccReady: m !== "tcc",
+      controlMode: ["offline", "locked", "tcc"].includes(m) ? "idle" : m === "other_bot" ? "bot_active" : m,
+      activeOwnerBotId: m === "other_bot" ? "daily" : null,
+      activeOwnerBotName: m === "other_bot" ? getBot("daily").name : null,
+    };
+  }
+
+  function otherOwner(c, currentBotId) {
+    if (!c.activeOwnerBotId || !currentBotId || c.activeOwnerBotId === currentBotId) return null;
+    const ownerName = c.activeOwnerBotName || c.activeOwnerBotId;
+    return { ownerName, message: `另一只 Bot（${ownerName}）正在使用 Mac 副屏` };
+  }
+
+  function describeComputerCapsule(c, botId) {
+    if (!c || c.enabled !== true || c.botEnabled === false) return null;
+    const mode = c.controlMode;
+    if (!c.daemonOnline) return { label: "Mac 未连接", tone: "muted", pulse: false, a11y: "电脑屏幕，Mac 未连接" };
+    if (mode === "human_takeover") return { label: "接管中", tone: "warn", pulse: false, a11y: "电脑屏幕，人工接管中" };
+    if (c.screenLocked) return { label: "已锁屏", tone: "danger", pulse: false, a11y: "电脑屏幕，Mac 已锁屏，仅命令可用" };
+    if (!c.tccReady) return { label: "权限缺失", tone: "danger", pulse: false, a11y: "电脑屏幕，Mac 缺少录屏或辅助功能权限" };
+    if (mode === "yielding") return { label: "本机使用中", tone: "warn", pulse: false, a11y: "电脑屏幕，本机使用中，Bot 已礼让" };
+    const owner = otherOwner(c, botId);
+    if (owner) return { label: "其他 Bot 占用", tone: "warn", pulse: false, a11y: `电脑屏幕，${owner.message}` };
+    if (mode === "bot_active") return { label: "正在操作 Mac", tone: "online", pulse: true, a11y: "电脑屏幕，Bot 正在操作 Mac" };
+    if (mode === "estop") return { label: "已急停", tone: "danger", pulse: false, a11y: "电脑屏幕，已触发急停" };
+    return { label: "电脑屏幕", tone: "idle", pulse: false, a11y: "打开 Mac 电脑屏幕" };
+  }
+
+  function describeComputerModalStatus(c, botId) {
+    if (!c || !c.daemonOnline) return { label: "Mac 未连接", tone: "muted" };
+    const mode = c.controlMode;
+    if (c.screenLocked) return { label: "已锁屏", tone: "danger" };
+    if (!c.tccReady) return { label: "权限缺失", tone: "danger" };
+    if (mode === "human_takeover") return { label: "接管中", tone: "warn" };
+    if (otherOwner(c, botId)) return { label: "其他 Bot 使用中", tone: "warn" };
+    if (mode === "bot_active") return { label: "Bot 操作中", tone: "online" };
+    if (mode === "yielding") return { label: "本机使用中", tone: "warn" };
+    if (mode === "estop") return { label: "已急停", tone: "danger" };
+    return { label: "只读观看", tone: "idle" };
+  }
+
+  function describeComputerStrip(c, botId) {
+    if (!c || c.enabled !== true || c.botEnabled === false || !c.daemonOnline) return null;
+    const mode = c.controlMode;
+    if (mode === "human_takeover") return { label: "正在人工接管 Mac，Bot 已暂停键鼠操作", action: "回到屏幕", tone: "warn" };
+    if (c.screenLocked) return { label: "Mac 当前已锁屏，桌面画面与 GUI 暂不可用", action: "查看", tone: "danger" };
+    if (!c.tccReady) return { label: "Mac 缺少录屏或辅助功能系统授权（TCC）", action: "查看", tone: "danger" };
+    if (mode === "yielding") return { label: "检测到本机正在使用 Mac，Bot 已自动礼让", action: "查看屏幕", tone: "warn" };
+    const owner = otherOwner(c, botId);
+    if (owner) return { label: `${owner.message}，当前 Bot 将自动排队等待`, action: "查看屏幕", tone: "warn" };
+    if (mode === "estop") return { label: "已触发 Mac 控制急停，已恢复只读状态", action: "查看状态", tone: "danger" };
+    return null;
+  }
+
+  const TONE_INK = { online: "var(--online)", warn: "var(--warn)", danger: "var(--danger)", muted: "var(--textTertiary)", idle: "var(--text)" };
+
+  function computerHeaderHtml(cap) {
+    if (!cap) return "";
+    const ink = TONE_INK[cap.tone];
+    const pulse = cap.pulse ? "comp-pulse" : "";
+    if (state.width !== "wide") {
+      // BotChatScreen wideHeader < 520: icon button with a status dot.
+      const dot = { online: "var(--online)", warn: "var(--warn)", danger: "var(--danger)", idle: "var(--online)" }[cap.tone] || null;
+      const bg = cap.tone === "online" ? "var(--onlineSoft)" : cap.tone === "danger" ? "var(--dangerSoft)" : "transparent";
+      return `<button class="comp-btn" style="background:${bg}" title="${esc(cap.a11y)}" aria-label="${esc(cap.a11y)}" data-act="c-open-modal">
+        ${laptopSvg(18, ink, pulse)}
+        ${dot ? `<span class="comp-dot ${pulse}" style="background:${dot}"></span>` : ""}
+      </button>`;
+    }
+    const bg = cap.tone === "online" ? "var(--onlineSoft)" : cap.tone === "danger" ? "var(--dangerSoft)" : "var(--bgPill)";
+    const border = cap.tone === "warn" ? "var(--warn)" : cap.tone === "danger" ? "var(--danger)" : cap.tone === "online" ? "var(--online)" : "var(--border)";
+    return `<button class="comp-capsule" style="background:${bg};border-color:${border};color:${ink}" aria-label="${esc(cap.a11y)}" data-act="c-open-modal">
+      ${laptopSvg(13, ink, pulse)}<span>${esc(cap.label)}</span>
+    </button>`;
+  }
+
+  function computerStripHtml(strip) {
+    if (!strip) return "";
+    const ink = strip.tone === "danger" ? "var(--danger)" : "var(--warn)";
+    return `<button class="comp-strip" style="background:${strip.tone === "danger" ? "var(--dangerSoft)" : "var(--bgRow)"};color:${ink}" data-act="c-open-modal">
+      ${laptopSvg(14, ink)}<span class="lbl">${esc(strip.label)}</span><span style="flex-shrink:0">${esc(strip.action)} ›</span>
+    </button>`;
+  }
+
+  function previewCardHtml(mode, stateMode, summary, clickable) {
+    if (mode === "expired_locked") {
+      return `<div class="cpv-card cpv-locked" aria-label="Mac 电脑实时窗口已失效，不可点击。${esc(summary)}">
+        <div class="cpv-lv">
+          <span class="cpv-pill">${lockSvg("var(--textTertiary)")}实时窗口已失效</span>
+          <span style="font-size:var(--f-micro);color:var(--textFaint)">新一轮对话已开始 · 不可再点击</span>
+        </div>
+        <div class="cpv-foot" style="background:transparent;border-top:0;min-height:32px;color:var(--textTertiary)">${laptopSvg(12, "var(--textTertiary)")}<span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:var(--f-micro)">${esc(summary)}</span></div>
+      </div>`;
+    }
+    const operating = mode === "live_operating";
+    const takeover = stateMode === "human_takeover";
+    const yielding = stateMode === "yielding";
+    const accent = takeover || yielding ? "var(--warn)" : operating ? "var(--online)" : "var(--borderStrong)";
+    const badgeBg = takeover || yielding ? "var(--bgPill)" : operating ? "var(--onlineSoft)" : "var(--bgHeader)";
+    const badgeFg = takeover || yielding ? "var(--warn)" : operating ? "var(--online)" : "var(--textSecondary)";
+    const status = takeover ? "人工接管中" : yielding ? "本机使用中 · 已礼让" : operating ? "正在操作 Mac" : "本轮操作已完成";
+    const cta = takeover ? "回到接管" : "查看实时操作";
+    const ctaInk = takeover ? "var(--warn)" : "var(--online)";
+    return `<button class="cpv-card" style="border-color:${accent}" ${clickable ? `data-act="c-open-modal"` : "disabled"}>
+      <div class="cpv-view">
+        <div class="cpv-ph">
+          <span class="cpv-ico">${laptopSvg(20, operating ? "var(--online)" : "var(--textSecondary)", operating ? "comp-pulse" : "")}</span>
+          <span style="font-size:var(--f-tiny);font-weight:600;color:var(--text)">${esc(summary)}</span>
+          <span style="font-size:var(--f-micro);color:var(--textTertiary)">${operating ? "点击进入全屏实时画面与人工接管" : "点击可查看当前 Mac 实时桌面"}</span>
+        </div>
+        <div class="cpv-top">
+          <span class="cpv-badge" style="background:${badgeBg};border-color:${accent};color:${badgeFg}"><i class="${operating ? "comp-pulse" : ""}" style="background:${operating ? "var(--online)" : badgeFg}"></i>${status}</span>
+          <span class="cpv-res">1280×800</span>
+        </div>
+      </div>
+      <div class="cpv-foot">
+        <span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500;color:var(--text)">${esc(summary)}</span>
+        <span style="color:${ctaInk};font-weight:600;flex-shrink:0">${cta} ›</span>
+      </div>
+    </button>`;
+  }
+
+  // Server outcome for bot_computer_exec under the Bot's execPolicy.
+  function execOutcome(risk, policy) {
+    if (risk === "L0") return { kind: "blocked" };
+    if (risk === "L1") return policy === "always_ask" ? { kind: "card", grant: false } : { kind: "auto", audit: policy === "smart" ? "auto_approved:readonly" : "auto_approved:bot_policy" };
+    if (risk === "L2") {
+      if (policy === "auto_safe") return { kind: "auto", audit: "auto_approved:bot_policy" };
+      return { kind: "card", grant: policy === "smart" };
+    }
+    return { kind: "card", grant: false };
+  }
+
+  function execCardHtml(risk, grant) {
+    const r = EXEC_RISKS[risk];
+    const rows = [
+      ["操作动作", "在 Mac 宿主机执行本机命令（管理员审批）"],
+      ["执行命令", r.cmd],
+      ["工作目录", r.cwd],
+      ["超时限制", `${Math.max(1, Math.round(r.timeoutMs / 1000))} 秒`],
+      ["安全边界", "仅限当前管理员授权 Mac，硬禁止提权与密钥路径访问"],
+    ];
+    const once = grant ? "仅本次允许" : "批准执行";
+    const step = state.cApproval;
+    return `<div class="confirm-card">
+      <div style="display:flex;align-items:center;gap:8px">
+        <span class="badge warn" style="width:34px;height:34px;justify-content:center;border-radius:10px">${alertSvg("var(--warn)")}</span>
+        <strong style="flex:1;font-size:var(--f-body)">确认执行 Mac 本机命令</strong>
+        <span class="badge warn">剩余 04:52</span>
+      </div>
+      <div class="kv-box">${rows.map(([k, v]) => `<div class="kv-row"><span class="k">${esc(k)}</span><span class="v">${esc(v)}</span></div>`).join("")}</div>
+      <button style="border:0;background:transparent;padding:2px 0;text-align:left;font-size:var(--f-micro);font-weight:600;color:var(--textTertiary)" data-act="c-raw">
+        ${state.cShowRaw ? "▾ 收起原始参数" : "▸ 查看原始参数（6 元组签名核对）"}
+      </button>
+      ${state.cShowRaw ? `<pre class="raw-pre">${esc(JSON.stringify({ command: r.cmd, cwd: r.cwd, timeoutMs: r.timeoutMs }, null, 2))}</pre>` : ""}
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        ${step ? `
+          <button class="btn primary sm" data-act="c-approve-final">${step === "turn" ? "再次点击 · 本回合免再问" : grant ? "再次点击 · 仅本次允许" : "再次点击 · 确认执行命令"}</button>
+          <button class="btn sm" data-act="c-approve-cancel">取消</button>` : `
+          <button class="btn primary sm" data-act="c-approve" data-val="once">${once}</button>
+          ${grant ? `<button class="btn sm" data-act="c-approve" data-val="turn">本回合免再问</button>` : ""}
+          <button class="btn danger sm" data-act="c-reject">拒绝</button>
+          ${!state.cRejecting && !grant ? `<button class="btn sm" data-act="c-reject-reason">说明原因</button>` : ""}`}
+      </div>
+      ${state.cRejecting ? `
+        <div class="card" style="background:var(--bgRow);padding:10px">
+          <span class="hint" style="font-weight:600">向 Bot 说明拒绝原因或修改建议</span>
+          <div style="display:flex;flex-wrap:wrap;gap:5px">
+            ${["先不执行，仅给我看摘要", "调整触发时间或频率", "换一个目标来源再试"].map(p => `<button class="pill ${state.cRejectReason === p ? "active" : ""}" data-act="c-reason-preset" data-val="${esc(p)}">${esc(p)}</button>`).join("")}
+          </div>
+          <textarea class="field-textarea" id="c-reject-input" style="min-height:70px" placeholder="输入说明或修改方向…">${esc(state.cRejectReason)}</textarea>
+          <div style="display:flex;justify-content:flex-end;gap:6px">
+            <button class="btn sm" data-act="c-reject-reason">取消</button>
+            <button class="btn danger sm" ${state.cRejectReason.trim() ? "" : "disabled"} data-act="c-reject-send">拒绝并发送</button>
+          </div>
+        </div>` : ""}
+    </div>`;
+  }
+
+  function computerSettingsBodyHtml(botId) {
+    const cfg = computerSettingsFor(botId);
     return `
-      <section class="phone-col ${state.highlightPhone === num ? "highlight" : ""}" id="phone-col-${num}">
+      <div class="card" style="flex-direction:row;align-items:center">
+        <div class="m-row-body"><span class="m-row-title">允许此 Bot 控制我的 Mac</span><span class="m-row-sub">关闭后此 Bot 不挂载 Mac 桌面与命令工具，顶部屏幕入口也会隐藏</span></div>
+        <button class="switch ${cfg.enabled ? "on" : ""}" aria-label="允许此 Bot 控制我的 Mac" data-act="c-toggle-enabled" data-val="${botId}"></button>
+      </div>
+      ${cfg.enabled ? `
+        <div style="font-size:var(--f-small);font-weight:600;color:var(--textSecondary)">本机命令授权模式</div>
+        ${COMPUTER_POLICIES.map(o => `
+          <button class="persona-card ${cfg.policy === o.value ? "selected" : ""}" role="radio" aria-checked="${cfg.policy === o.value}" data-act="c-policy" data-val="${botId}:${o.value}" style="gap:4px;padding:12px">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+              <strong style="font-size:var(--f-body)">${esc(o.label)}</strong>
+              <span style="font-size:var(--f-tiny);font-weight:600;color:${cfg.policy === o.value ? "var(--online)" : "var(--textTertiary)"}">${cfg.policy === o.value ? "当前" : ""}</span>
+            </div>
+            <span style="font-size:var(--f-micro);color:var(--textSecondary);line-height:1.45">${esc(o.description)}</span>
+          </button>`).join("")}
+        <div class="hint">L0 硬禁红线（sudo、钥匙串/私钥路径、破坏性系统命令）在任何模式下都永不放行。</div>
+      ` : `<div class="hint">已关闭此 Bot 的 Mac 电脑控制权限。如需恢复，随时重新打开上方开关即可。</div>`}`;
+  }
+
+  function computerMenuNote(botId) {
+    const cfg = computerSettingsFor(botId);
+    return cfg.enabled ? `已开启 · ${(COMPUTER_POLICIES.find(p => p.value === cfg.policy) || COMPUTER_POLICIES[0]).shortLabel}` : "已关闭";
+  }
+
+  function p5Header(bot, cap) {
+    return `
+      <div class="app-bar header-band">
+        <button class="icon-btn" data-act="jump-p1" data-val="home">←</button>
+        ${avatarHtml(bot.presetId, bot.accessory, 34)}
+        <div class="m-row-body">
+          <span class="m-row-title" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(bot.name)}</span>
+          <span class="m-row-sub"><span style="color:var(--online);font-weight:600">在线</span> · 个人 Bot</span>
+        </div>
+        ${computerHeaderHtml(cap)}
+        <button class="icon-btn" title="定时例程" data-act="toast5" data-val="定时例程（见手机 2）">${ICO.clock}</button>
+        <button class="icon-btn" title="Bot 设置与详情" data-act="p5-tab" data-val="settings">⋯</button>
+      </div>`;
+  }
+
+  function p5Composer(bot) {
+    return botComposerHtml(bot, { inputId: "p5-chat-input", draft: "", canSend: false, attachAct: "toast5", threadAct: "toast5", threadVal: "话题面板（见手机 2）", sendAct: "toast5" });
+  }
+
+  function computerModalHtml(c, bot) {
+    const status = describeComputerModalStatus(c, bot.id);
+    const badgeCls = status.tone === "danger" ? "danger" : status.tone === "warn" ? "warn" : status.tone === "online" ? "online" : "idle";
+    const takeover = c.controlMode === "human_takeover";
+    const owner = otherOwner(c, bot.id);
+    const streaming = ["bot_active", "other_bot", "yielding"].includes(state.cMode);
+    const blocker = !c.daemonOnline
+      ? { tone: "muted", title: "Mac mini 守护进程未连接", detail: "Mac 宿主机守护进程未连接或未启用，请检查 Mac mini 运行状态。", action: "刷新状态" }
+      : c.screenLocked
+        ? { tone: "danger", title: "Mac 当前已锁屏", detail: "Mac 当前处于锁屏状态，桌面画面与 GUI 操作暂不可用（配置查询与审批命令仍可用）。", action: "已解锁，重新检查" }
+        : !c.tccReady
+          ? { tone: "danger", title: "Mac 缺少系统授权（TCC）", detail: "Mac 缺少「录屏与系统录音」或「辅助功能」系统授权，请在 Mac mini 系统设置中授权后重试。", action: "已授权，重新检查" }
+          : null;
+    const takeoverDisabled = state.cBusy !== null || !c.daemonOnline || c.screenLocked || !c.tccReady;
+    const estopDisabled = state.cBusy !== null || !c.daemonOnline;
+    const takeoverLabel = state.cBusy === "takeover" ? "接管中…" : state.cBusy === "release" ? "交还中…" : takeover ? "交还 Bot" : "接管电脑";
+    const latestTool = state.cMode === "other_bot" ? { label: "正在查看 Mac 副屏画面", detail: "排队等待副屏空闲" } : { label: "正在向 Mac 输入按键或文本", detail: "在 github.com/login 输入用户名" };
+    const pendingRisk = execOutcome(state.cRisk, computerSettingsFor(bot.id).policy).kind === "card" ? state.cRisk : "L3";
+    const pendingGrant = execOutcome(pendingRisk, computerSettingsFor(bot.id).policy).grant === true;
+    return `
+      <div class="cm-root">
+        <div class="cm-top">
+          <button class="cm-icon" aria-label="关闭电脑屏幕" data-act="p5-tab" data-val="chat">×</button>
+          <div class="cm-status">
+            ${laptopSvg(15, "var(--textSecondary)")}
+            <span class="badge ${badgeCls}">${esc(status.label)}</span>
+            ${!blocker ? `<span class="mono" style="font-size:var(--f-micro);color:var(--textTertiary)">${takeover ? 10 : 4}fps</span>` : ""}
+          </div>
+          <div class="cm-actions">
+            ${state.cZoom > 1.05 ? `<button class="cm-chip" aria-label="重置画面缩放" data-act="c-zoom-reset">1:1</button>` : ""}
+            <button class="cm-chip" data-act="c-orient">${state.cOrientation === "landscape" ? "竖屏" : "横屏"}</button>
+            <button class="cm-takeover ${takeover ? "on" : ""}" ${takeoverDisabled ? "disabled" : ""} data-act="c-control" data-val="${takeover ? "release" : "takeover"}">${takeoverLabel}</button>
+            <button class="cm-estop" aria-label="紧急急停" ${estopDisabled ? "disabled" : ""} data-act="c-control" data-val="estop">${ICO.stop.replace('width="14" height="14"', 'width="10" height="10"')}${state.cBusy === "estop" ? "急停中" : "急停"}</button>
+          </div>
+        </div>
+        ${c.controlMode === "yielding" || owner ? `
+          <div class="cm-notice">${c.controlMode === "yielding" ? "检测到你正在 Mac 本机操作键鼠，Bot 已自动礼让" : `${esc(owner.message)}，当前 Bot 将自动排队等待`}</div>` : ""}
+        <div class="cm-canvas" id="c-canvas">
+          ${blocker ? `
+            <div class="cm-blocker">
+              <div class="cm-blocker-card">
+                <div style="display:flex;align-items:center;gap:8px">${alertSvg(blocker.tone === "danger" ? "var(--danger)" : "var(--textSecondary)", 18)}<strong style="flex:1;font-size:var(--f-title)">${esc(blocker.title)}</strong></div>
+                <span style="font-size:var(--f-small);color:var(--textSecondary);line-height:1.5">${esc(blocker.detail)}</span>
+                <div style="display:flex;gap:8px;flex-wrap:wrap">
+                  <button class="btn sm primary" data-act="c-recheck">${esc(blocker.action)}</button>
+                  <button class="btn sm" data-act="p5-tab" data-val="chat">返回聊天页</button>
+                </div>
+              </div>
+            </div>` : `
+            <div class="mac-desk" id="c-desk" style="transform:translate(${state.cPan.x}px, ${state.cPan.y}px) scale(${state.cZoom})">
+              <div class="mac-menubar"><strong></strong><span>Safari</span><span>文件</span><span>编辑</span><span style="margin-left:auto">虚拟副屏 1280×800</span></div>
+              <div class="mac-win">
+                <div class="mac-win-bar"><i style="background:#EF4444"></i><i style="background:#F59E0B"></i><i style="background:#22C55E"></i><span class="mac-url">github.com/login</span></div>
+                <div class="mac-form">
+                  <strong style="font-size:11px">Sign in to GitHub</strong>
+                  <div class="mac-field">chen-dev</div>
+                  <div class="mac-field">${takeover ? "••••••••" : "Password"}</div>
+                  <div class="mac-btn">Sign in</div>
+                </div>
+              </div>
+              <span class="mac-cursor" style="left:${state.cCursor.x}%;top:${state.cCursor.y}%"></span>
+            </div>`}
+          ${state.cPendingInModal && !blocker ? `
+            <div class="cm-float">
+              ${state.cConfirmExpanded ? `
+                <div class="cm-float-bar"><span style="flex:1">有 1 项待审批操作（可在此直接批准/拒绝）</span><button class="mem-cap-btn" style="color:var(--textSecondary)" data-act="c-confirm-expand">收起</button></div>
+                ${execCardHtml(pendingRisk, pendingGrant)}` : `
+                <button class="cm-float-bar" data-act="c-confirm-expand">${alertSvg("var(--warn)", 14)}<span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">待审批：确认执行 Mac 本机命令（点击处理）</span></button>`}
+            </div>` : ""}
+        </div>
+        ${takeover ? `
+          <div class="cm-bottom">
+            <div class="cm-row">
+              <div style="display:flex;gap:4px">
+                <button class="cm-mode ${state.cInputMode === "trackpad" ? "on" : ""}" data-act="c-input-mode" data-val="trackpad">触控板</button>
+                <button class="cm-mode ${state.cInputMode === "direct" ? "on" : ""}" data-act="c-input-mode" data-val="direct">直点</button>
+              </div>
+              <span style="flex:1;min-width:0;font-size:var(--f-micro);color:var(--textTertiary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${state.cInputMode === "trackpad" ? "单指移动 · 轻点左键 · 双指右键/滚轮" : "指哪点哪 · 双指缩放/右键"}</span>
+              <button class="cm-chip" style="color:var(--textSecondary)" data-act="c-aux">${keyboardSvg}${state.cAuxExpanded ? "收起" : "键盘"}</button>
+            </div>
+            ${state.cAuxExpanded ? `
+              <div class="cm-keys">${QUICK_KEYS.map(([k, a]) => `<button class="keycap" aria-label="${esc(a)}" data-act="c-key" data-val="${esc(a)}">${esc(k)}</button>`).join("")}</div>
+              <div class="cm-row">
+                <input class="field-input" id="c-text-input" style="min-height:38px;padding:6px 12px;font-size:var(--f-small);background:var(--bg)" placeholder="输入中英文整句后直接发送到 Mac（不进入聊天记录）…" value="${esc(state.cTextInput)}" />
+                <button class="btn sm primary" ${state.cTextInput.length ? "" : "disabled"} data-act="c-send-text">发送</button>
+              </div>` : ""}
+          </div>` : streaming && !blocker ? `
+          <button class="cm-bottom" style="border-left:0;border-right:0;border-bottom:0;text-align:left" data-act="c-progress">
+            <span class="cm-row"><span style="flex:1;font-size:var(--f-tiny);font-weight:600;color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(latestTool.label)}</span><span style="color:var(--textSecondary);font-size:11px">${state.cProgressExpanded ? "▾" : "▴"}</span></span>
+            ${state.cProgressExpanded ? `<span style="font-size:var(--f-micro);color:var(--textSecondary)">${esc(latestTool.detail)}</span>` : ""}
+          </button>` : `
+          <div class="cm-bottom" style="flex-direction:row;align-items:center">
+            <span style="flex:1;min-width:0;font-size:var(--f-micro);color:var(--textSecondary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">只读观看 · 双指缩放平移 · 点击「接管电脑」可输入密码或手动操作</span>
+            <button class="cm-icon" style="width:32px;height:32px;color:var(--textSecondary)" aria-label="刷新画面连接" data-act="c-recheck">${refreshSvg}</button>
+          </div>`}
+      </div>`;
+  }
+
+  function renderPhone5() {
+    const role = currentRole();
+    const tab = state.p5Tab;
+    const tabs = [
+      { id: "chat", label: "电脑对话" },
+      { id: "approval", label: "命令审批" },
+      { id: "modal", label: "电脑屏幕" },
+      { id: "settings", label: "Mac 电脑控制" },
+    ];
+    const bot = getBot(COMPUTER_BOT_ID);
+    const cfg = computerSettingsFor(bot.id);
+    const c = computerCtx();
+    const cap = describeComputerCapsule(c, bot.id);
+    const strip = describeComputerStrip(c, bot.id);
+    const landscape = role.isAdmin && cfg.enabled && tab === "modal" && state.cOrientation === "landscape";
+    const title = "5. Mac 电脑控制（仅管理员）";
+    const badge = "Admin · computer";
+
+    if (!role.isAdmin) {
+      const screen = `
+        <div class="app-bar"><button class="icon-btn" data-act="jump-p1" data-val="home">←</button><strong style="flex:1;font-size:var(--f-title)">Mac 电脑控制</strong></div>
+        <div class="scroll-body"><div class="pad-page">
+          <div class="card"><strong>此角色看不到电脑控制</strong><div class="hint">当前角色（${esc(role.label)}）不是管理员。Gateway 只为唯一管理员下发 context.computer.enabled，因此 Bot 对话没有「电脑屏幕」入口、状态条和预览卡，Bot 设置里也没有「Mac 电脑控制」。切换「全权开发者 · Admin」查看。</div></div>
+        </div></div>`;
+      return renderPhoneColumn(5, title, badge, tabs, tab, screen);
+    }
+
+    const stage = `
+      <div class="notice-banner" style="border:1px solid var(--stage-border);border-radius:12px;background:var(--stage-panel);color:var(--stage-muted);flex-wrap:wrap">
+        <span>演示状态</span>
+        <select id="c-mode-select" style="border:1px solid var(--stage-border);border-radius:8px;padding:3px 6px;background:var(--stage-bg);font-size:12px">
+          ${COMPUTER_MODES.map(([v, l]) => `<option value="${v}" ${state.cMode === v ? "selected" : ""}>${l}</option>`).join("")}
+        </select>
+        ${tab === "approval" || tab === "modal" ? `
+          <span>风险</span>
+          <span class="tb-seg">${Object.keys(EXEC_RISKS).map(k => `<button class="${state.cRisk === k ? "active" : ""}" data-act="c-risk" data-val="${k}">${k}</button>`).join("")}</span>` : ""}
+        ${tab === "modal" ? `
+          <button class="btn sm" data-act="c-pending-toggle">${state.cPendingInModal ? "移除待审批" : "弹窗内待审批"}</button>
+          <button class="btn sm" data-act="c-zoom-in">双指放大</button>` : ""}
+      </div>`;
+
+    if (!cfg.enabled && tab !== "settings") {
+      const screen = `
+        ${p5Header(bot, null)}
+        <div class="scroll-body"><div class="pad-page">
+          <div class="card"><strong>已关闭此 Bot 的 Mac 电脑控制</strong><div class="hint">关闭后此 Bot 不挂载 Mac 桌面与命令工具，顶栏「电脑屏幕」入口、状态条和预览卡都会隐藏。</div><button class="btn sm primary" style="align-self:flex-start" data-act="p5-tab" data-val="settings">打开 Mac 电脑控制设置</button></div>
+        </div></div>
+        ${p5Composer(bot)}`;
+      return renderPhoneColumn(5, title, badge, tabs, tab, screen, false, stage);
+    }
+
+    let screen = "";
+    if (tab === "modal") {
+      screen = computerModalHtml(c, bot);
+    } else if (tab === "approval") {
+      const policy = cfg.policy;
+      const risk = EXEC_RISKS[state.cRisk];
+      const out = execOutcome(state.cRisk, policy);
+      const res = state.cApprovalResult;
+      let toolRows = "";
+      let body = "";
+      if (out.kind === "blocked") {
+        toolRows = `<div class="tool-step"><span class="t-dot fail"></span><span>已拦截高风险本机命令 <span style="color:var(--textSecondary)">· ${esc(risk.cmd)}</span></span></div>`;
+        body = `<div class="msg-bot-body">这条命令涉及提权和钥匙串路径，按规则不能执行，也不能改为本回合免再问。</div>`;
+      } else if (out.kind === "auto") {
+        toolRows = `<div class="tool-step"><span class="t-dot ok"></span><span>已完成 Mac 本机命令 <span style="color:var(--textSecondary)">· ${esc(risk.cmd)}</span></span></div>`;
+        body = `<div class="msg-bot-body">${state.cRisk === "L1" ? "外置盘总容量 1.8 TB，已用 612 GB，剩余 1.2 TB。" : "node 已从 22.11 升级到 22.12。"}</div>`;
+      } else if (!res) {
+        toolRows = `<div class="tool-step"><span class="t-dot warn"></span><span>等待审批执行 Mac 本机命令 <span style="color:var(--textSecondary)">· ${esc(risk.cmd)}</span></span></div>`;
+        body = execCardHtml(state.cRisk, out.grant);
+      } else if (res.startsWith("approved")) {
+        toolRows = `<div class="tool-step"><span class="t-dot ok"></span><span>已完成 Mac 本机命令 <span style="color:var(--textSecondary)">· ${esc(risk.cmd)}</span></span></div>`
+          + (res === "approved_turn" ? `<div class="tool-step"><span class="t-dot ok"></span><span>已完成 Mac 本机命令 <span style="color:var(--textSecondary)">· brew cleanup node</span></span></div>` : "");
+        body = `<div class="msg-bot-body">已执行完成。${res === "approved_turn" ? "同一回合里的后续常规命令没有再询问。" : ""}</div>`;
+      } else {
+        toolRows = `<div class="tool-step"><span class="t-dot fail"></span><span>Mac 本机命令执行未完成 <span style="color:var(--textSecondary)">· 管理员已拒绝</span></span></div>`;
+        body = `<div class="msg-bot-body">好的，这条命令不执行了。${res === "rejected_reason" ? `收到说明：「${esc(state.cRejectReason)}」。` : ""}</div>`;
+      }
+      const policyLabel = (COMPUTER_POLICIES.find(p => p.value === policy) || COMPUTER_POLICIES[0]).shortLabel;
+      const explain = out.kind === "blocked" ? "L0 在任何授权模式下都不会出现审批卡，工具直接失败。"
+        : out.kind === "auto" ? `${policyLabel}模式下自动放行，不弹卡片，服务端写入审计 ${out.audit}。`
+          : out.grant ? "智能授权下的 L2 常规变更：卡片提供「仅本次允许 / 本回合免再问 / 拒绝」，免再问只在当前回合内有效。"
+            : state.cRisk === "L3" ? "L3 高危命令始终确认，没有「本回合免再问」，可「说明原因」后拒绝。"
+              : "每次都确认：除 L0 外全部弹卡，不提供「本回合免再问」。";
+      screen = `
+        ${p5Header(bot, cap)}
+        ${computerStripHtml(strip)}
+        <div class="scroll-body"><div class="chat-list">
+          <div class="msg-user">${esc(risk.ask)}</div>
+          <div class="msg-bot">
+            <div class="msg-speaker">${avatarHtml(bot.presetId, bot.accessory, 22)}<span>${esc(bot.name)}</span><span class="time">刚刚</span></div>
+            ${toolRows}
+            ${body}
+          </div>
+          ${auditNoteHtml("已齐备", `${risk.label} · ${policyLabel}：${explain}风险等级由服务端判定，App 卡片不显示等级（BotConfirmationCard.tsx、getBotConfirmationActions）。`)}
+        </div></div>
+        ${p5Composer(bot)}`;
+    } else {
+      // Chat (also the backdrop for the settings sheet)
+      const streaming = ["bot_active", "other_bot", "yielding", "human_takeover"].includes(state.cMode);
+      const historyTools = [
+        { name: "bot_computer_profile", phase: "completed", detail: "Apple M4 · 16 GB · 2 块显示器" },
+        { name: "bot_computer_exec", phase: "completed", detail: "df -h（只读，自动放行）" },
+      ];
+      const liveTools = state.cMode === "other_bot"
+        ? [{ name: "bot_computer_observe", phase: "running", detail: "排队等待副屏空闲" }]
+        : [
+            { name: "bot_computer_app", phase: "completed", detail: "Safari" },
+            { name: "bot_computer_observe", phase: "completed", detail: "1280×800 副屏" },
+            { name: "bot_computer_mouse", phase: "completed", detail: "点击地址栏" },
+            { name: "bot_computer_keyboard", phase: state.cMode === "human_takeover" ? "completed" : "running", detail: "在 github.com/login 输入用户名" },
+          ];
+      const doneTools = liveTools.length > 1 ? liveTools.map(t => ({ ...t, phase: "completed" })) : [
+        { name: "bot_computer_app", phase: "completed", detail: "Safari" },
+        { name: "bot_computer_keyboard", phase: "completed", detail: "在 github.com/login 输入用户名" },
+      ];
+      const last = liveTools[liveTools.length - 1];
+      const liveSummary = `${toolLabel(last)}${last.detail ? ` · ${last.detail}` : ""}`;
+      screen = `
+        ${p5Header(bot, cap)}
+        ${computerStripHtml(strip)}
+        <div class="scroll-body"><div class="chat-list">
+          <div class="msg-user">Mac mini 现在磁盘还剩多少？</div>
+          <div class="msg-bot">
+            <div class="msg-speaker">${avatarHtml(bot.presetId, bot.accessory, 22)}<span>${esc(bot.name)}</span><span class="time">11:20</span></div>
+            ${toolGroupHtml(historyTools, state.cHistExpanded, "c-hist-tools")}
+            <div class="msg-bot-body">系统盘剩余 182 GB，外置盘 EXT-1TB 剩余 1.2 TB。</div>
+            ${previewCardHtml("expired_locked", null, "已截取当前副屏画面", false)}
+          </div>
+          <div class="msg-user">打开 Safari 登录 GitHub，遇到验证码叫我。</div>
+          ${streaming ? `
+            <div class="msg-bot">
+              <div class="msg-speaker">${avatarHtml(bot.presetId, bot.accessory, 22)}<span>${esc(bot.name)}</span></div>
+              ${toolGroupHtml(liveTools, state.cToolsExpanded, "c-tools")}
+              ${previewCardHtml("live_operating", c.controlMode, liveSummary, true)}
+              <div class="msg-bot-body"><span class="hint">正在组织回复…</span></div>
+            </div>` : `
+            <div class="msg-bot">
+              <div class="msg-speaker">${avatarHtml(bot.presetId, bot.accessory, 22)}<span>${esc(bot.name)}</span><span class="time">11:31</span></div>
+              ${toolGroupHtml(doneTools, state.cToolsExpanded, "c-tools")}
+              <div class="msg-bot-body">已打开 GitHub 登录页并填好用户名，停在密码框。请点「接管电脑」输入密码，完成后点「交还 Bot」。</div>
+              ${previewCardHtml("live_completed", null, "已完成 Mac 键盘输入 · 在 github.com/login 输入用户名", true)}
+            </div>`}
+          ${auditNoteHtml("已齐备", `顶栏${state.width === "wide" ? "文字胶囊（宽度 ≥ 520）" : "图标按钮加状态圆点（宽度 < 520，切换「机身宽度」看文字胶囊）"}与状态条按 describeBotComputerCapsule / describeBotComputerStatusStrip 显示；多步操作折叠为一行汇总，可展开；点胶囊、状态条或预览卡打开电脑屏幕（BotChatScreen.tsx、BotComputerPreviewCard.tsx）。`)}
+        </div></div>
+        ${p5Composer(bot)}
+        ${tab === "settings" ? `
+          <div class="sheet-backdrop" data-act="p5-tab" data-val="chat">
+            <div class="sheet">
+              <div class="sheet-handle"></div>
+              <div class="sheet-hd"><button class="icon-btn" data-act="p5-tab" data-val="chat">←</button><h4>Mac 电脑控制</h4><button class="icon-btn" data-act="p5-tab" data-val="chat">×</button></div>
+              <div class="sheet-body">
+                ${computerSettingsBodyHtml(bot.id)}
+                ${auditNoteHtml("已齐备", "「Bot 设置与详情 → Mac 电脑控制」，菜单副标题为「已开启 · 智能授权」或「已关闭」；只有管理员可见（PersonalBotSettings.tsx）。")}
+              </div>
+            </div>
+          </div>` : ""}`;
+    }
+    return renderPhoneColumn(5, title, badge, tabs, tab, screen, landscape, stage);
+  }
+
+  function renderPhoneColumn(num, title, badge, tabs, activeTab, screenHtml, landscape = false, stageHtml = "") {
+    return `
+      <section class="phone-col ${state.highlightPhone === num ? "highlight" : ""} ${landscape ? "landscape" : ""}" id="phone-col-${num}">
         <div class="col-head">
           <h2>${esc(title)}</h2>
           <span class="col-badge">${esc(badge)}</span>
@@ -2591,8 +3523,9 @@
         <div class="col-tabs">
           ${tabs.map(t => `<button class="tab-pill ${activeTab === t.id ? "active" : ""}" data-act="p${num}-tab" data-val="${t.id}">${esc(t.label)}${t.mark ? `<span class="dot-mark ${t.mark}" title="${t.mark === "fixed" ? "此画面含本轮已修复的改动" : "此画面含暂缓项或已知限制"}"></span>` : ""}</button>`).join("")}
         </div>
-        <div class="phone">
-          <div class="status-bar"><span>12:00</span><span>5G · 92%</span></div>
+        ${stageHtml}
+        <div class="phone ${landscape ? "landscape" : ""}">
+          ${landscape ? "" : `<div class="status-bar"><span>12:00</span><span>5G · 92%</span></div>`}
           <div class="phone-screen">
             ${screenHtml}
             ${state.toasts[num] ? `<div class="phone-toast">${esc(state.toasts[num])}</div>` : ""}
@@ -2610,7 +3543,7 @@
       <span class="stat-chip">当前账号视图：<strong>${esc(role.label)}（${esc(role.accountName)}）</strong></span>
       <span class="stat-chip ok">本轮已修复：<strong>${fixedCount} 项</strong></span>
       <span class="stat-chip warn">暂缓 / 已知限制：<strong>${deferredCount} 项</strong></span>
-      <span class="stat-chip">原已齐备：<strong>${okCount} 期</strong></span>
+      <span class="stat-chip">原已齐备：<strong>${okCount} 项</strong></span>
       <button class="stat-link" data-act="scroll-audit">查看改动对照与核查清单 ↓</button>
     `;
   }
@@ -2649,6 +3582,7 @@
     document.documentElement.dataset.scheme = state.scheme;
     document.documentElement.dataset.font = state.font;
     document.documentElement.dataset.audit = state.audit;
+    document.documentElement.dataset.width = state.width;
     document.querySelectorAll(".tb-seg[data-ctrl]").forEach(seg => {
       const ctrl = seg.dataset.ctrl;
       seg.querySelectorAll("button").forEach(btn => {
@@ -2667,6 +3601,7 @@
       renderPhone2(),
       renderPhone3(),
       renderPhone4(),
+      renderPhone5(),
     ].join("");
     renderAuditSection();
     if (focused) {
@@ -2700,6 +3635,10 @@
       state.settingsSummary[botId] = state.settingsReadMode === "ok" ? "ready" : "failed";
       render();
     }, 700);
+  }
+
+  function resetApproval() {
+    state.cApproval = null; state.cApprovalResult = null; state.cRejecting = false; state.cRejectReason = ""; state.cShowRaw = false;
   }
 
   function setP2Tab(val, fromPill = false) {
@@ -2748,16 +3687,18 @@
 
     if (act === "p1-tab") {
       if (val === "library" && state.p1Tab !== "library") openLibrary();
-      state.p1Tab = val; state.p1GroupCreateSheet = false; render(); return;
+      if (val === "create" && state.p1Tab !== "create") state.createChosenTab = null;
+      state.p1Tab = val; state.p1GroupMenu = null; render(); return;
     }
     if (act === "p2-tab") { setP2Tab(val, btn.classList.contains("tab-pill")); render(); return; }
     if (act === "p3-tab") { state.p3Tab = val; render(); return; }
     if (act === "p4-tab") { state.p4Tab = val; render(); return; }
+    if (act === "p5-tab") { state.p5Tab = val; render(); return; }
     if (act === "jump-p1") { state.p1Tab = val; highlightPhone(1); return; }
     if (act === "jump-p3") { state.connFromBot = false; state.p3Tab = val; highlightPhone(3); return; }
     if (act === "jump-p3-from-bot") { state.connFromBot = true; state.p3Tab = val; highlightPhone(3); return; }
     if (act === "jump-p4") { state.p4Tab = val; highlightPhone(4); return; }
-    if (act === "jump-p4-create") { state.p1GroupCreateSheet = false; state.sGroupCreateSub = val; state.p4Tab = "g_create"; highlightPhone(4); return; }
+    if (act === "jump-p4-create") { state.sGroupCreateSub = val; state.p4Tab = "g_create"; highlightPhone(4); return; }
     if (act === "scroll-audit") { document.getElementById("audit-section").scrollIntoView({ behavior: "smooth" }); return; }
     if (act === "audit-filter") { state.auditFilter = val; render(); return; }
     if (act === "jump-audit") {
@@ -2767,6 +3708,7 @@
       if (p === 2) setP2Tab(t, true);
       if (p === 3) state.p3Tab = t;
       if (p === 4) state.p4Tab = t;
+      if (p === 5) state.p5Tab = t;
       highlightPhone(p);
       return;
     }
@@ -2775,21 +3717,27 @@
     if (act === "toast2") { showToast(2, val); return; }
     if (act === "toast3") { showToast(3, val); return; }
     if (act === "toast4") { showToast(4, val); return; }
+    if (act === "toast5") { showToast(5, val); return; }
 
     // Phone 1 actions
     if (act === "toggle-bots-col") { state.botsCollapsed = !state.botsCollapsed; render(); return; }
     if (act === "clear-home-search") { state.homeSearch = ""; render(); return; }
-    if (act === "p1-new-group") {
-      const r = currentRole();
-      if (r.canCreatePersonalGroup && r.canCreateSharedGroup) { state.p1GroupCreateSheet = true; render(); }
-      else { state.sGroupCreateSub = r.canCreateSharedGroup ? "shared" : "personal"; state.p4Tab = "g_create"; highlightPhone(4); }
-      return;
+    if (act === "open-create") { state.createChosenTab = null; state.p1Tab = "create"; render(); return; }
+    if (act === "create-tab") { state.createChosenTab = val; render(); return; }
+    if (act === "demo-quota") { state.quotaFull = !state.quotaFull; state.createChosenTab = null; render(); return; }
+    if (act === "demo-fewbots") { state.fewBots = !state.fewBots; state.createChosenTab = null; render(); return; }
+    if (act === "toggle-groups-col") { state.groupsCollapsed = !state.groupsCollapsed; render(); return; }
+    if (act === "close-group-menu") { state.p1GroupMenu = null; render(); return; }
+    if (act === "group-pin") {
+      const g = homeGroupEntries(currentRole()).find(x => x.key === val);
+      const pinned = togglePin(val);
+      state.p1GroupMenu = null;
+      showToast(1, pinned ? `已将「${g ? g.title : ""}」置顶` : `已取消置顶「${g ? g.title : ""}」`); return;
     }
-    if (act === "close-p1-sheet") { state.p1GroupCreateSheet = false; render(); return; }
     if (act === "open-ctx") { state.p1ContextBotId = val; state.p1Tab = "context"; render(); return; }
     if (act === "ctx-pin") {
-      const b = getBot(val); b.pinned = !b.pinned; state.p1Tab = "home";
-      showToast(1, b.pinned ? `已置顶「${b.name}」` : `已取消置顶「${b.name}」`); return;
+      const b = getBot(val); const pinned = togglePin(b.id); state.p1Tab = "home";
+      showToast(1, pinned ? `已将「${b.name}」置顶` : `已取消置顶「${b.name}」`); return;
     }
     if (act === "ctx-wb") {
       const b = getBot(val); b.workbench = !b.workbench; if (state.p1Tab === "context") state.p1Tab = "home";
@@ -2834,7 +3782,7 @@
       const id = `bot_${Date.now()}`;
       state.bots.push({
         id, name, presetId: state.createPresetId, accessory: state.createAccessory,
-        pinned: false, workbench: false, online: true, model: "DeepSeek-V3",
+        workbench: false, online: true, model: "DeepSeek-V3",
         lastMsg: "暂无对话", time: "刚刚",
         fresh: true, personaPreset: "default", instructions: "", memoryEnabled: true, inheritAccountMemory: true,
       });
@@ -2898,40 +3846,76 @@
     if (act === "onboard-reset") { getBot(state.activeBotId).personaPreset = "default"; render(); return; }
     if (act === "p2-example") { state.p2Draft = val; render(); return; }
     if (act === "p2-src") { state.p2SourcesOpen = !state.p2SourcesOpen; render(); return; }
-    if (act === "quick-new-thread") {
+    if (act === "th-new") {
+      // One tap: created as「新话题」and auto-titled by the node after the first completed turn.
       const id = `th_${Date.now()}`;
-      state.threads.unshift({ id, title: `新话题 ${state.threads.length}`, isMain: false, pinned: false, archived: false, count: 0, updated: "刚刚", summary: "" });
+      state.threads.unshift({ id, title: "新话题", titleAuto: true, isMain: false, pinned: false, archived: false, count: 0, updated: "刚刚", summary: "" });
+      state.activeThreadId = id; state.confirmClearThread = false; state.creatingThread = false; state.p2Tab = "chat";
+      showToast(2, "已创建新话题"); return;
+    }
+    if (act === "th-suggest") {
+      const title = "杭州出差清单";
+      state.dismissedSuggestions.push("sugg1");
+      const id = `th_${Date.now()}`;
+      state.threads.unshift({ id, title, isMain: false, pinned: false, archived: false, count: 0, updated: "刚刚", summary: "" });
       state.activeThreadId = id;
-      showToast(2, "已创建并切换到新话题"); return;
+      const prefilled = !state.p2Draft.trim();
+      if (prefilled) state.p2Draft = "下周去杭州出差三天，帮我列一下要带的东西和要提前订的行程。";
+      showToast(2, `已切换到新话题「${title}」${prefilled ? "，原问题已填入输入框" : ""}`); return;
+    }
+    if (act === "th-suggest-dismiss") { state.dismissedSuggestions.push("sugg1"); render(); return; }
+    if (act === "th-rename") { const t = state.threads.find(x => x.id === val); state.renamingThreadId = val; state.renameDraft = t ? t.title : ""; state.confirmDeleteThread = null; render(); return; }
+    if (act === "th-rename-cancel") { state.renamingThreadId = null; render(); return; }
+    if (act === "th-rename-save") {
+      const t = state.threads.find(x => x.id === val);
+      const title = state.renameDraft.trim();
+      if (!title) { showToast(2, "请输入话题名称"); return; }
+      if (t) { t.title = title; t.titleAuto = false; }
+      state.renamingThreadId = null;
+      showToast(2, "已重命名话题"); return;
     }
     if (act === "p2-send") {
       const txt = state.p2Draft.trim();
       if (!txt) return;
       const botId = state.activeBotId;
-      state.chatExtraMsgs.push({ botId, role: "user", text: txt });
-      state.chatExtraMsgs.push({ botId, role: "assistant", text: `（预览模拟 · 人格「${presetLabel(getBot(botId).personaPreset)}」）已收到：${txt}` });
+      const threadId = state.activeThreadId;
+      state.chatExtraMsgs.push({ botId, threadId, role: "user", text: txt });
+      state.chatExtraMsgs.push({ botId, threadId, role: "assistant", text: `（预览模拟 · 人格「${presetLabel(getBot(botId).personaPreset)}」）已收到：${txt}` });
+      const thread = state.threads.find(t => t.id === threadId);
+      if (thread) {
+        thread.count += 2; thread.updated = "刚刚";
+        // thread-titles.ts: untitled custom threads take their title from the first usable user message.
+        if (!thread.isMain && thread.titleAuto && thread.title === "新话题") {
+          const auto = autoThreadTitle(txt);
+          if (auto) thread.title = auto;
+        }
+      }
       state.p2Draft = "";
       render();
       return;
     }
     if (act === "th-toggle-create") { state.creatingThread = !state.creatingThread; state.confirmClearThread = false; render(); return; }
     if (act === "th-create-submit") {
-      const title = state.newThreadTitle.trim() || `新话题 ${state.threads.length}`;
+      const named = state.newThreadTitle.trim();
+      const title = named || "新话题";
       const id = `th_${Date.now()}`;
-      state.threads.unshift({ id, title, isMain: false, pinned: false, archived: false, count: 0, updated: "刚刚", summary: "" });
+      state.threads.unshift({ id, title, titleAuto: !named, isMain: false, pinned: false, archived: false, count: 0, updated: "刚刚", summary: "" });
       state.activeThreadId = id; state.creatingThread = false; state.newThreadTitle = ""; state.p2Tab = "chat";
-      showToast(2, `已创建并切换至「${title}」`); return;
+      showToast(2, "已创建新话题"); return;
     }
     if (act === "th-clear") {
       if (!state.confirmClearThread) { state.confirmClearThread = true; render(); return; }
-      state.confirmClearThread = false; state.chatExtraMsgs = state.chatExtraMsgs.filter(m => m.botId !== state.activeBotId);
+      state.confirmClearThread = false; state.chatExtraMsgs = state.chatExtraMsgs.filter(m => !(m.botId === state.activeBotId && m.threadId === state.activeThreadId));
       showToast(2, "已清空当前话题上下文（L1/L2 记忆已保留）"); return;
     }
     if (act === "th-toggle-arch") { state.showArchivedThreads = !state.showArchivedThreads; render(); return; }
-    if (act === "th-select") { state.activeThreadId = val; state.p2Tab = "chat"; showToast(2, "已切换话题"); return; }
+    if (act === "th-select") { state.activeThreadId = val; state.p2Tab = "chat"; render(); return; }
+    if (act === "demo-only-main") { state.demoOnlyMain = val === "on"; if (state.demoOnlyMain) state.activeThreadId = "main"; render(); return; }
     if (act === "th-pin") { const t = state.threads.find(x => x.id === val); if (t) t.pinned = !t.pinned; render(); return; }
     if (act === "th-arch") { const t = state.threads.find(x => x.id === val); if (t) t.archived = !t.archived; render(); return; }
     if (act === "th-del") {
+      if (state.confirmDeleteThread !== val) { state.confirmDeleteThread = val; render(); return; }
+      state.confirmDeleteThread = null;
       state.threads = state.threads.filter(x => x.id !== val);
       if (state.activeThreadId === val) state.activeThreadId = "main";
       showToast(2, "已删除话题"); return;
@@ -3063,6 +4047,53 @@
       return;
     }
 
+    // Phone 5: Mac computer control
+    if (act === "c-open-modal") { state.p5Tab = "modal"; render(); return; }
+    if (act === "c-hist-tools") { state.cHistExpanded = !state.cHistExpanded; render(); return; }
+    if (act === "c-tools") { state.cToolsExpanded = !state.cToolsExpanded; render(); return; }
+    if (act === "c-risk") { state.cRisk = val; resetApproval(); render(); return; }
+    if (act === "c-toggle-enabled") { const cfg = computerSettingsFor(val); state.cComputer[val] = { ...cfg, enabled: !cfg.enabled }; render(); return; }
+    if (act === "c-policy") {
+      const [botId, policy] = val.split(":");
+      state.cComputer[botId] = { ...computerSettingsFor(botId), policy };
+      resetApproval(); render(); return;
+    }
+    if (act === "c-raw") { state.cShowRaw = !state.cShowRaw; render(); return; }
+    if (act === "c-approve") { state.cApproval = val; state.cRejecting = false; render(); return; }
+    if (act === "c-approve-cancel") { state.cApproval = null; render(); return; }
+    if (act === "c-approve-final") {
+      const turn = state.cApproval === "turn";
+      state.cApproval = null; state.cApprovalResult = turn ? "approved_turn" : "approved_once";
+      state.cPendingInModal = false;
+      showToast(5, turn ? "已批准，本回合内同类常规命令不再询问" : "已批准执行本次命令"); return;
+    }
+    if (act === "c-reject") { state.cApproval = null; state.cRejecting = false; state.cApprovalResult = "rejected"; state.cPendingInModal = false; showToast(5, "已拒绝执行"); return; }
+    if (act === "c-reject-reason") { state.cRejecting = !state.cRejecting; state.cApproval = null; render(); return; }
+    if (act === "c-reason-preset") { state.cRejectReason = val; render(); return; }
+    if (act === "c-reject-send") { state.cRejecting = false; state.cApprovalResult = "rejected_reason"; state.cPendingInModal = false; showToast(5, "已拒绝并向 Bot 说明原因"); return; }
+    if (act === "c-orient") { state.cOrientation = state.cOrientation === "landscape" ? "portrait" : "landscape"; render(); return; }
+    if (act === "c-zoom-in") { state.cZoom = 1.8; render(); return; }
+    if (act === "c-zoom-reset") { state.cZoom = 1; state.cPan = { x: 0, y: 0 }; render(); return; }
+    if (act === "c-pending-toggle") { state.cPendingInModal = !state.cPendingInModal; state.cConfirmExpanded = true; resetApproval(); render(); return; }
+    if (act === "c-confirm-expand") { state.cConfirmExpanded = !state.cConfirmExpanded; render(); return; }
+    if (act === "c-input-mode") { state.cInputMode = val; render(); return; }
+    if (act === "c-aux") { state.cAuxExpanded = !state.cAuxExpanded; render(); return; }
+    if (act === "c-progress") { state.cProgressExpanded = !state.cProgressExpanded; render(); return; }
+    if (act === "c-key") { showToast(5, `（预览）${val}`); return; }
+    if (act === "c-send-text") { state.cTextInput = ""; showToast(5, "（预览）整句文本已发送到 Mac，不进入聊天记录"); return; }
+    if (act === "c-recheck") { if (["offline", "locked", "tcc"].includes(state.cMode)) state.cMode = "idle"; render(); return; }
+    if (act === "c-control") {
+      if (state.cBusy) return;
+      state.cBusy = val; render();
+      setTimeout(() => {
+        state.cBusy = null;
+        if (val === "takeover") { state.cMode = "human_takeover"; state.cAuxExpanded = true; showToast(5, "已接管 Mac，Bot 已暂停键鼠操作"); }
+        else if (val === "release") { state.cMode = "bot_active"; showToast(5, "已交还给 Bot，正在补拍当前屏幕续跑"); }
+        else { state.cMode = "estop"; state.cZoom = 1; state.cPan = { x: 0, y: 0 }; showToast(5, "已触发急停：中止回合、释放修饰键并恢复只读"); }
+      }, 500);
+      return;
+    }
+
     // Phone 4 actions
     if (act === "g-stop") {
       if (val === "shared") state.sharedGroup.running = false;
@@ -3187,6 +4218,7 @@
     else if (id === "p2-chat-input") { state.p2Draft = v; render(); }
     else if (id === "persona-instr-input") { state.personaDraftInstr = v; render(); }
     else if (id === "new-thread-input") { state.newThreadTitle = v; }
+    else if (id === "rename-thread-input") { state.renameDraft = v; }
     else if (id === "mem-search-input") { state.memQuery = v; render(); }
     else if (id === "mem-draft-text") { state.memDraftContent = v; }
     else if (id === "skill-draft-content") { state.skillDraftContent = v; render(); }
@@ -3206,6 +4238,95 @@
     else if (id === "sg-title") { state.sharedGroup.title = v; }
     else if (id === "inv-uses") { state.inviteUses = v; }
     else if (id === "join-token-input") { state.sJoinToken = v; render(); }
+    else if (id === "c-text-input") { state.cTextInput = v; render(); }
+    else if (id === "c-reject-input") { state.cRejectReason = v; render(); }
+  });
+
+  document.addEventListener("change", (e) => {
+    if (e.target.id === "c-mode-select") { state.cMode = e.target.value; state.cBusy = null; render(); }
+  });
+
+  // BotComputerModal canvas: wheel / drag simulate pinch-zoom and pan while watching;
+  // in takeover, trackpad mode moves the cursor relatively and direct mode puts it under the finger.
+  let deskDrag = null;
+  document.addEventListener("wheel", (e) => {
+    const desk = e.target.closest?.("#c-desk");
+    if (!desk) return;
+    e.preventDefault();
+    state.cZoom = Math.min(3, Math.max(1, state.cZoom * (e.deltaY < 0 ? 1.12 : 0.89)));
+    if (state.cZoom === 1) state.cPan = { x: 0, y: 0 };
+    render();
+  }, { passive: false });
+  document.addEventListener("pointerdown", (e) => {
+    const desk = e.target.closest?.("#c-desk");
+    if (!desk) return;
+    const rect = desk.getBoundingClientRect();
+    deskDrag = { x: e.clientX, y: e.clientY, pan: { ...state.cPan }, cursor: { ...state.cCursor }, rect };
+    if (state.cMode === "human_takeover" && state.cInputMode === "direct") {
+      state.cCursor = { x: ((e.clientX - rect.left) / rect.width) * 100, y: ((e.clientY - rect.top) / rect.height) * 100 };
+      render();
+    }
+  });
+  document.addEventListener("pointermove", (e) => {
+    if (!deskDrag) return;
+    const dx = e.clientX - deskDrag.x;
+    const dy = e.clientY - deskDrag.y;
+    const desk = document.getElementById("c-desk");
+    if (!desk) return;
+    if (state.cMode === "human_takeover") {
+      if (state.cInputMode === "trackpad") {
+        state.cCursor = {
+          x: Math.min(98, Math.max(0, deskDrag.cursor.x + (dx / deskDrag.rect.width) * 100)),
+          y: Math.min(96, Math.max(0, deskDrag.cursor.y + (dy / deskDrag.rect.height) * 100)),
+        };
+      } else {
+        state.cCursor = { x: ((e.clientX - deskDrag.rect.left) / deskDrag.rect.width) * 100, y: ((e.clientY - deskDrag.rect.top) / deskDrag.rect.height) * 100 };
+      }
+      const cur = desk.querySelector(".mac-cursor");
+      if (cur) { cur.style.left = `${state.cCursor.x}%`; cur.style.top = `${state.cCursor.y}%`; }
+    } else if (state.cZoom > 1.05) {
+      state.cPan = { x: deskDrag.pan.x + dx, y: deskDrag.pan.y + dy };
+      desk.style.transform = `translate(${state.cPan.x}px, ${state.cPan.y}px) scale(${state.cZoom})`;
+    }
+  });
+  document.addEventListener("pointerup", () => { deskDrag = null; });
+
+  // Long-press (320 ms, as delayLongPress) or right-click on Bot / group rows and tiles opens their menu.
+  let lpTimer = null;
+  let lpStart = null;
+  let lpFired = false;
+  function openLongPressMenu(spec) {
+    const [kind, ...rest] = spec.split(":");
+    const key = rest.join(":");
+    if (kind === "bot") { state.p1ContextBotId = key; state.p1Tab = "context"; }
+    else { state.p1GroupMenu = key; }
+    render();
+  }
+  document.addEventListener("pointerdown", (e) => {
+    const el = e.target.closest?.("[data-lp]");
+    if (!el || e.button !== 0) return;
+    lpFired = false;
+    lpStart = { x: e.clientX, y: e.clientY };
+    clearTimeout(lpTimer);
+    const spec = el.dataset.lp;
+    lpTimer = setTimeout(() => { lpFired = true; openLongPressMenu(spec); }, 320);
+  });
+  document.addEventListener("pointermove", (e) => {
+    if (lpStart && Math.hypot(e.clientX - lpStart.x, e.clientY - lpStart.y) > 8) { clearTimeout(lpTimer); lpStart = null; }
+  });
+  document.addEventListener("pointerup", () => {
+    clearTimeout(lpTimer); lpStart = null;
+    // Swallow only the click that ends this press; if the menu re-render left none, clear right after.
+    if (lpFired) setTimeout(() => { lpFired = false; }, 0);
+  });
+  document.addEventListener("click", (e) => {
+    if (lpFired) { lpFired = false; e.stopPropagation(); e.preventDefault(); }
+  }, true);
+  document.addEventListener("contextmenu", (e) => {
+    const el = e.target.closest?.("[data-lp]");
+    if (!el) return;
+    e.preventDefault();
+    openLongPressMenu(el.dataset.lp);
   });
 
   // Bootstrap
