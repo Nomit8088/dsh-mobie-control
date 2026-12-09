@@ -132,6 +132,21 @@ import {
   PLATFORM_APP_BOT_PUSH_RESOLVE_PATH,
   PLATFORM_APP_BOT_PUSH_STATUS_PATH,
   PLATFORM_BOT_CONNECT_PATH,
+  PLATFORM_APP_BOT_GROUPS_PATH,
+  PLATFORM_BOT_GROUP_CONNECT_PATH,
+  BOT_SHARED_GROUP_ANCHOR,
+  checkBotSharedGroupScope,
+  parseAppBotGroupsResponse,
+  parseBotSharedGroupConnectRequest,
+  parseBotSharedGroupInvitesResponse,
+  parseBotSharedGroupResult,
+  parseBotSharedGroupRetired,
+  sameBotSharedGroupScope,
+  verifyBotSigned,
+  type AppBotGroupsResponse,
+  type BotSharedGroupInvitesResponse,
+  type BotSharedGroupScope,
+  type BotSharedGroupView,
   botBindingIdFromDigest,
   botBindingIdInput,
   parseAppBotsResponse,
@@ -283,6 +298,19 @@ export type {
 /**
  * Single-account platform client. One instance owns one install's platform account lifecycle.
  */
+export type SharedBotGroupVersion = { groupId: string; expectedRevision: number };
+export type SharedBotGroupWrite =
+  | { action: "create"; nodeId: string; title: string; botIds: readonly string[] }
+  | { action: "join"; token: string }
+  | ({ action: "update"; title?: string; botIds?: readonly string[] } & SharedBotGroupVersion)
+  | ({ action: "members/remove"; accountId: string } & SharedBotGroupVersion);
+export type SharedBotGroupInviteAction =
+  | { action: "list"; groupId: string }
+  | ({ action: "create"; maxUses?: number } & SharedBotGroupVersion)
+  | ({ action: "revoke"; inviteId: string } & SharedBotGroupVersion);
+
+type BotConnectionRequest = { registrationId: string; signal?: AbortSignal; timeoutMs?: number };
+
 export class PlatformAccountClient {
   private timeline: readonly PlatformRequestDiagnostic[] = [];
   private readonly timelineListeners = new Set<() => void>();
@@ -1695,6 +1723,32 @@ export class PlatformAccountClient {
     return this.registeredAppRequest(PLATFORM_APP_PERSONAL_BOT_OPERATIONS_PATH, registrationId, parseBotPersonalItem, signal, body);
   }
 
+  async listSharedBotGroups(registrationId: string, signal?: AbortSignal): Promise<PlatformAccountResult<AppBotGroupsResponse | null>> {
+    const result = await this.registeredAppRequest(PLATFORM_APP_BOT_GROUPS_PATH, registrationId, parseAppBotGroupsResponse, signal);
+    if (!result.ok && ([403, 404, 405, 501].includes(result.status ?? 0)
+      || (result.status === 400 && result.code === "request/invalid"))) return ok(null);
+    return result;
+  }
+
+  saveSharedBotGroup(registrationId: string, input: SharedBotGroupWrite, signal?: AbortSignal): Promise<PlatformAccountResult<BotSharedGroupView>> {
+    const { action, ...fields } = input;
+    const path = action === "create" ? PLATFORM_APP_BOT_GROUPS_PATH : `${PLATFORM_APP_BOT_GROUPS_PATH}/${action}`;
+    return this.registeredAppRequest(path, registrationId, raw => parseBotSharedGroupResult(raw)?.group ?? null,
+      signal, { ...fields, registrationId });
+  }
+
+  retireSharedBotGroup(registrationId: string, action: "leave" | "dissolve", input: SharedBotGroupVersion,
+    signal?: AbortSignal): Promise<PlatformAccountResult<{ readonly groupId: string; readonly retired: true }>> {
+    return this.registeredAppRequest(`${PLATFORM_APP_BOT_GROUPS_PATH}/${action}`, registrationId, parseBotSharedGroupRetired,
+      signal, { ...input, registrationId });
+  }
+
+  sharedBotGroupInvites(registrationId: string, input: SharedBotGroupInviteAction,
+    signal?: AbortSignal): Promise<PlatformAccountResult<BotSharedGroupInvitesResponse>> {
+    return this.registeredAppRequest(`${PLATFORM_APP_BOT_GROUPS_PATH}/invites`, registrationId, parseBotSharedGroupInvitesResponse,
+      signal, { ...input, registrationId });
+  }
+
   listBotDshHosts(registrationId: string, signal?: AbortSignal): Promise<PlatformAccountResult<BotDshHostsDirectory>> {
     return this.registeredAppRequest(PLATFORM_APP_BOT_DSH_HOSTS_PATH, registrationId, parseBotDshHostsDirectory, signal);
   }
@@ -1710,7 +1764,7 @@ export class PlatformAccountClient {
   }
 
   private async registeredAppRequest<T>(path: string, registrationId: string, parseResponse: (input: unknown) => T | null,
-    signal?: AbortSignal, body?: BotPersonalMutation | BotDshGrantRequest): Promise<PlatformAccountResult<T>> {
+    signal?: AbortSignal, body?: object): Promise<PlatformAccountResult<T>> {
     const generation = this.generation;
     const access = await this.ensureAccess();
     if (!access.ok) return access;
@@ -1736,19 +1790,31 @@ export class PlatformAccountClient {
    * `bodyDigest` bound to `{ nodeId, botId, registrationId }`), and locally verifies
    * every scope/fingerprint/bindingId/expiry invariant before returning.
    */
-  async connectBot(input: {
+  connectBot(input: {
     nodeId: string;
     botId: string;
     registrationId: string;
     signal?: AbortSignal;
     timeoutMs?: number;
   }): Promise<PlatformAccountResult<BotConnectResponse>> {
-    const requestBody = parseBotConnectRequest({
+    const body = parseBotConnectRequest({
       nodeId: input.nodeId,
       botId: input.botId,
       registrationId: input.registrationId,
     });
-    if (requestBody === null) return fail("invalid-input", false);
+    if (!body || body.botId === BOT_SHARED_GROUP_ANCHOR) return Promise.resolve(fail("invalid-input", false));
+    return this.requestBotConnection(PLATFORM_BOT_CONNECT_PATH, body, input);
+  }
+
+  connectSharedBotGroup(input: BotConnectionRequest & { nodeId: string; groupScope: BotSharedGroupScope }): Promise<PlatformAccountResult<BotConnectResponse>> {
+    const body = parseBotSharedGroupConnectRequest({ groupId: input.groupScope.groupId, registrationId: input.registrationId });
+    if (!body || !checkBotSharedGroupScope(input.groupScope)) return Promise.resolve(fail("invalid-input", false));
+    return this.requestBotConnection(PLATFORM_BOT_GROUP_CONNECT_PATH, body, { ...input, botId: BOT_SHARED_GROUP_ANCHOR });
+  }
+
+  private async requestBotConnection(path: string, body: object, input: BotConnectionRequest & {
+    nodeId: string; botId: string; groupScope?: BotSharedGroupScope;
+  }): Promise<PlatformAccountResult<BotConnectResponse>> {
     const generation = this.generation;
     const access = await this.ensureAccess();
     if (!access.ok) return access;
@@ -1762,11 +1828,12 @@ export class PlatformAccountClient {
       return fail("stale-generation", true);
     }
     const res = await this.proven({
-      path: PLATFORM_BOT_CONNECT_PATH,
+      path,
       method: "POST",
-      body: requestBody,
-      identity: { deviceId: expectedDeviceId, publicKey: null, hostId: null, registrationId: requestBody.registrationId },
+      body,
+      identity: { deviceId: expectedDeviceId, publicKey: null, hostId: null, registrationId: input.registrationId },
       credential: { scheme: "bearer", token: session.accessToken },
+      ...(input.groupScope ? { expectedProfileLogin: session.loginSessionId, expectedProofPurpose: "lease-request" as const } : {}),
       signal: input.signal,
       timeoutMs: input.timeoutMs,
     });
@@ -1785,13 +1852,14 @@ export class PlatformAccountClient {
       binding.platformOrigin !== this.origin ||
       (this.expectedPlatformId !== null && binding.platformId !== this.expectedPlatformId) ||
       (this.trust !== null && binding.platformId !== this.trust.keyset.issuer) ||
-      binding.nodeId !== requestBody.nodeId ||
-      binding.botId !== requestBody.botId ||
+      binding.nodeId !== input.nodeId ||
+      binding.botId !== input.botId ||
+      !sameBotSharedGroupScope(binding.groupScope, input.groupScope) ||
       binding.accountId !== session.accountId ||
-      binding.registrationId !== requestBody.registrationId ||
+      binding.registrationId !== input.registrationId ||
       binding.deviceId !== expectedDeviceId ||
       binding.deviceKeyFingerprint !== session.deviceKeyFingerprint ||
-      presence.nodeId !== requestBody.nodeId
+      presence.nodeId !== input.nodeId
     ) {
       return fail("invalid-response", false);
     }
@@ -1803,10 +1871,11 @@ export class PlatformAccountClient {
             botBindingIdInput({
               platformId: binding.platformId,
               platformOrigin: this.origin,
-              nodeId: requestBody.nodeId,
-              botId: requestBody.botId,
+              nodeId: input.nodeId,
+              botId: input.botId,
+              ...(input.groupScope ? { groupScope: input.groupScope } : {}),
               accountId: session.accountId,
-              registrationId: requestBody.registrationId,
+              registrationId: input.registrationId,
               deviceId: expectedDeviceId,
               deviceKeyFingerprint: session.deviceKeyFingerprint,
             }),
@@ -1823,17 +1892,18 @@ export class PlatformAccountClient {
       lease.purpose !== "bot-lease" ||
       lease.issuer !== binding.platformId ||
       lease.audience.kind !== "bot-node" ||
-      lease.audience.nodeId !== requestBody.nodeId
+      lease.audience.nodeId !== input.nodeId
     ) {
       return fail("lease-invalid", false);
     }
     const lp = lease.payload;
     if (
-      lp.nodeId !== requestBody.nodeId ||
-      lp.botId !== requestBody.botId ||
+      lp.nodeId !== input.nodeId ||
+      lp.botId !== input.botId ||
+      !sameBotSharedGroupScope(lp.groupScope, input.groupScope) ||
       lp.accountId !== session.accountId ||
       lp.loginSessionId !== session.loginSessionId ||
-      lp.registrationId !== requestBody.registrationId ||
+      lp.registrationId !== input.registrationId ||
       lp.deviceId !== expectedDeviceId ||
       lp.deviceKeyFingerprint !== session.deviceKeyFingerprint ||
       lp.leaseId !== binding.leaseId ||
@@ -1844,6 +1914,20 @@ export class PlatformAccountClient {
       this.clock() >= lp.expiresAt
     ) {
       return fail("lease-invalid", false);
+    }
+
+    if (input.groupScope) {
+      let keyset = this.getEffectiveKeyset();
+      if (!keyset?.keys.some(key => key.kid === lease.kid)) {
+        const refreshed = await this.bootstrapTrustKeys(input);
+        if (!refreshed.ok) return refreshed;
+        keyset = trustEffectiveKeyset(refreshed.value);
+      }
+      const verified = verifyBotSigned(lease, {
+        purpose: "bot-lease", issuer: binding.platformId, audience: { kind: "bot-node", nodeId: input.nodeId },
+        keyset, time: this.sampleTrustedTime(), verify: platformEd25519Verify,
+      });
+      if (!verified.ok) return fail("lease-invalid", false, { code: verified.error });
     }
 
     if (
@@ -2399,7 +2483,7 @@ export class PlatformAccountClient {
     const challenge = parsePlatformChallenge(safeJson(challengeRes.value.body));
     if (challenge === null) return fail("invalid-response", false);
     if (target.expectedProfileLogin !== undefined && (challenge.loginSessionId !== target.expectedProfileLogin
-      || challenge.purpose !== "app-register" || challenge.origin !== this.origin || challenge.issuer !== target.identity.deviceId
+      || challenge.purpose !== (target.expectedProofPurpose ?? "app-register") || challenge.origin !== this.origin || challenge.issuer !== target.identity.deviceId
       || challenge.path !== target.path || challenge.method !== target.method || challenge.bodyDigest !== challengeBody.bodyDigest
       || (this.expectedPlatformId !== null && (challenge.audience.kind !== "platform" || challenge.audience.platformId !== this.expectedPlatformId)))) {
       return fail("invalid-response", false);

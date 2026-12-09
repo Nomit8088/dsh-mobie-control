@@ -7,6 +7,7 @@ import {} from "./bot-mcp.js";
 import {} from "./bot-memory.js";
 import {} from "./bot-skills.js";
 import {} from "./bot-groups.js";
+import { BOT_GROUP_MAX_BOTS, BOT_GROUP_MAX_TITLE, isBotGroupId } from "./bot-group-base.js";
 import {} from "./bot-threads.js";
 import {} from "./bot-turn-sources.js";
 import { platformDataSnapshot, platformParseData } from "./platform-data.js";
@@ -21,6 +22,12 @@ import { b64urlDecode, utf8 } from "./util.js";
 export const BOT_PROTOCOL_VERSION = "bot/v1";
 export const BOT_PROTOCOL_PATH = "/bot/v1";
 export const BOT_SCHEMA_VERSION = 1;
+export const BOT_CAP_MULTI_USER_GROUPS = "bot/v1/multi-user-groups";
+export const BOT_SHARED_GROUP_ANCHOR = "shared-group";
+export const BOT_SHARED_GROUP_POLICY_TTL_MS = 25_000;
+export const BOT_SHARED_GROUP_MAX_MEMBERS = 16;
+export const BOT_SHARED_GROUP_MAX_PER_ACCOUNT = 16;
+export const BOT_SHARED_GROUP_MAX_PER_NODE = 256;
 export const BOT_CAP_CORE = "bot/v1/core";
 export const BOT_CAP_SEARCH = "bot/v1/search";
 export const BOT_CAP_BROWSER = "bot/v1/browser";
@@ -238,6 +245,8 @@ export const BOT_ERROR_DEFINITIONS = {
     "group/member-invalid": { retryable: false, message: "group member is unavailable or invalid" },
     "group/busy": { retryable: true, message: "group already has an active chain" },
     "group/conflict": { retryable: false, message: "group revision or request conflicts" },
+    "group/invite-invalid": { retryable: false, message: "group invitation is unavailable" },
+    "group/owner-must-dissolve": { retryable: false, message: "the owner must dissolve the group to leave" },
     "skill/limit-exceeded": { retryable: false, message: "maximum private skills reached for this account" },
     "skill/invalid": { retryable: false, message: "skill definition is invalid or contains disallowed content" },
     "connector/target-blocked": { retryable: false, message: "destination is blocked by connector network policy" },
@@ -387,7 +396,7 @@ export function botValueCanonicalJson(value) {
 /** Domain-separated binding ID input tuple. Consumers hash UTF-8 bytes with SHA-256. */
 export function botBindingIdInput(subject) {
     return JSON.stringify([
-        "dsh-mobile/bot-binding/v1",
+        subject.groupScope ? "dsh-mobile/bot-group-binding/v1" : "dsh-mobile/bot-binding/v1",
         subject.platformId,
         subject.platformOrigin,
         subject.nodeId,
@@ -396,6 +405,7 @@ export function botBindingIdInput(subject) {
         subject.registrationId,
         subject.deviceId,
         subject.deviceKeyFingerprint,
+        ...(subject.groupScope ? [subject.groupScope.groupId, subject.groupScope.groupEpoch, subject.groupScope.memberEpoch] : []),
     ]);
 }
 export function botBindingIdFromDigest(hex) {
@@ -573,6 +583,7 @@ export const checkBotBinding = v => {
         tlsSpkiSha256B64: nullable(isSpkiB64),
         nodePublicKey: k => isPlatformBase64url(k, 32),
         nodeKeyFingerprint: isSha256Hex,
+        ...(isPlainRecord(v) && Object.hasOwn(v, "groupScope") ? { groupScope: checkBotSharedGroupScope } : {}),
         definitionRevision: positiveInt,
         grantEpoch: positiveInt,
         leaseId: isLeaseId,
@@ -581,6 +592,8 @@ export const checkBotBinding = v => {
         return false;
     }
     const b = v;
+    if ((b.botId === BOT_SHARED_GROUP_ANCHOR) !== (b.groupScope !== undefined))
+        return false;
     if (!isValidBotSocketUrl(b.socketUrl, b.transport))
         return false;
     if (b.transport === "public-wss" && b.tlsSpkiSha256B64 !== null)
@@ -601,11 +614,13 @@ const checkBotLease = v => {
         issuedAt: platformInteger,
         expiresAt: platformInteger,
         loginAbsoluteExpiresAt: platformInteger,
+        ...(isPlainRecord(v) && Object.hasOwn(v, "groupScope") ? { groupScope: checkBotSharedGroupScope } : {}),
     })) {
         return false;
     }
     const l = v;
-    return checkLifetime(l, PLATFORM_MAX_LIFETIME_MS) && l.expiresAt <= l.loginAbsoluteExpiresAt;
+    return (l.botId === BOT_SHARED_GROUP_ANCHOR) === (l.groupScope !== undefined)
+        && checkLifetime(l, PLATFORM_MAX_LIFETIME_MS) && l.expiresAt <= l.loginAbsoluteExpiresAt;
 };
 const checkBotGrantEntry = v => platformExact(v, {
     botId: isBotId,
@@ -681,6 +696,7 @@ export const checkBotNodeCapabilitiesReport = v => isPlainRecord(v) && platformE
     ...(Object.hasOwn(v, "gitlabConnector") ? { gitlabConnector: isBool } : {}),
     ...(Object.hasOwn(v, "cteamConnector") ? { cteamConnector: isBool } : {}),
     ...(Object.hasOwn(v, "obsidianConnector") ? { obsidianConnector: isBool } : {}),
+    ...(Object.hasOwn(v, "multiUserGroups") ? { multiUserGroups: isBool } : {}),
     ...(Object.hasOwn(v, "dshDispatch") ? { dshDispatch: isBool } : {}),
 });
 export const checkBotAccountPermissions = v => isPlainRecord(v) && platformExact(v, {
@@ -691,6 +707,7 @@ export const checkBotAccountPermissions = v => isPlainRecord(v) && platformExact
     ...(Object.hasOwn(v, "computer") ? { computer: isBool } : {}),
     ...(Object.hasOwn(v, "enterpriseConnectors") ? { enterpriseConnectors: isBool } : {}),
     ...(Object.hasOwn(v, "intranetConnectors") ? { intranetConnectors: isBool } : {}),
+    ...(Object.hasOwn(v, "multiUserGroups") ? { multiUserGroups: isBool } : {}),
     ...(Object.hasOwn(v, "dshDispatch") ? { dshDispatch: isBool } : {}),
 });
 export const checkBotAccountQuotas = v => platformExact(v, {
@@ -726,6 +743,40 @@ export const parseBotNodeCapabilitiesReport = (v) => platformParseData(v, checkB
 export const parseBotAccountPermissions = (v) => platformParseData(v, checkBotAccountPermissions);
 export const parseBotAccountQuotas = (v) => platformParseData(v, checkBotAccountQuotas);
 export const parseBotAccountPolicyEntry = (v) => platformParseData(v, checkBotAccountPolicyEntry);
+export function checkBotSharedGroupScope(value) {
+    return platformExact(value, { groupId: isBotGroupId, groupEpoch: positiveInt, memberEpoch: positiveInt });
+}
+export function sameBotSharedGroupScope(a, b) {
+    return a === b || !!(a && b && a.groupId === b.groupId && a.groupEpoch === b.groupEpoch && a.memberEpoch === b.memberEpoch);
+}
+function displayText(value, max) {
+    return typeof value === "string" && value.trim().length > 0 && [...value].length <= max && !/[\p{Cc}\p{Cs}]/u.test(value);
+}
+export function isBotSharedGroupTitle(value) {
+    return typeof value === "string" && value.length <= BOT_GROUP_MAX_TITLE && displayText(value, BOT_GROUP_MAX_TITLE);
+}
+export function isBotSharedGroupBotIds(value) {
+    return checkArray(id => isBotId(id) && id !== BOT_SHARED_GROUP_ANCHOR, id => id, BOT_GROUP_MAX_BOTS)(value);
+}
+function checkMember(value) {
+    return platformExact(value, {
+        accountId: isAccountId, role: role => role === "owner" || role === "member",
+        displayName: name => displayText(name, 80), accountEpoch: positiveInt, memberEpoch: positiveInt,
+    });
+}
+export function checkBotSharedGroupPolicy(value) {
+    if (!platformExact(value, {
+        groupId: isBotGroupId, ownerAccountId: isAccountId, title: isBotSharedGroupTitle,
+        groupEpoch: positiveInt, membershipRevision: positiveInt,
+        members: checkArray(checkMember, member => member.accountId, BOT_SHARED_GROUP_MAX_MEMBERS),
+        botIds: isBotSharedGroupBotIds,
+    }))
+        return false;
+    const group = value;
+    return group.members.some(member => member.accountId === group.ownerAccountId)
+        && group.members.every(member => member.memberEpoch <= group.membershipRevision
+            && (member.role === "owner") === (member.accountId === group.ownerAccountId));
+}
 const checkBotNodePolicySnapshot = v => {
     if (!platformExact(v, {
         schemaVersion: literal(1),
@@ -740,11 +791,23 @@ const checkBotNodePolicySnapshot = v => {
         grants: checkArray(checkBotGrantEntry, g => `${g.botId}:${g.accountId}`, BOT_MAX_GRANTS),
         accountPolicies: checkArray(checkBotAccountPolicyEntry, a => a.accountId, BOT_MAX_ACCOUNT_POLICIES),
         subjectEpochs: checkArray(checkBotSubjectEpochEntry, botSubjectKey, BOT_MAX_SUBJECT_EPOCHS),
+        ...(isPlainRecord(v) && Object.hasOwn(v, "sharedGroups") ? {
+            sharedGroups: checkArray(checkBotSharedGroupPolicy, g => g.groupId, BOT_SHARED_GROUP_MAX_PER_NODE),
+            sharedGroupsExpiresAt: positiveInt,
+        } : {}),
         revokedLoginSessions: checkArray(checkBotLoginRevocation, r => r.loginSessionId, BOT_MAX_REVOCATIONS),
     })) {
         return false;
     }
     const p = v;
+    if (p.sharedGroups !== undefined) {
+        const expiry = p.sharedGroupsExpiresAt;
+        if (expiry <= p.issuedAt || expiry > Math.min(p.expiresAt, p.issuedAt + BOT_SHARED_GROUP_POLICY_TTL_MS))
+            return false;
+        const eligible = new Set(p.accountPolicies.filter(a => a.status === "enabled" && a.permissions.multiUserGroups === true).map(a => a.accountId));
+        if (p.sharedGroups.some(group => group.members.some(member => !eligible.has(member.accountId))))
+            return false;
+    }
     return (checkLifetime(p, PLATFORM_MAX_LIFETIME_MS) &&
         p.subjectEpochs.every(s => s.nodeId === p.nodeId && s.authEpoch.node === p.nodeEpoch) &&
         p.revokedLoginSessions.every(r => r.nodeId === p.nodeId));

@@ -1,5 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
-import { type BotGroupChainStatus, type BotGroupMember, type BotGroupMemoryItem, type BotGroupMessage, type BotGroupRecord, type BotMemoryCategory, type BotMemorySource } from "@dsh-mobile/protocol";
+import { type BotGroupChainStatus, type BotGroupMember, type BotGroupMemoryItem, type BotGroupMessage, type BotGroupRecord, type BotMemoryCategory, type BotMemorySource, type BotSharedGroupPolicy } from "@dsh-mobile/protocol";
 export interface GroupCreateInput {
     readonly groupId?: string;
     readonly nodeId: string;
@@ -58,6 +58,7 @@ export interface GroupChainBeginInput {
     readonly requestId: string;
     readonly requestFingerprint: string;
     readonly expectedRevision: number;
+    readonly chatOnly?: boolean;
     readonly message: Omit<GroupMessageInput, "groupId" | "chainId" | "senderKind"> & {
         readonly senderKind: "account";
     };
@@ -87,7 +88,7 @@ export interface GroupMemoryWriteOptions {
     readonly locked?: boolean;
     readonly source?: BotMemorySource;
     readonly confidence?: number;
-    readonly actor: "user" | "ai";
+    readonly actor: "user" | "member" | "ai";
     readonly maxPerScope?: number;
     readonly now?: number;
 }
@@ -110,6 +111,11 @@ export declare class BotGroupStore {
     constructor(db: DatabaseSync);
     private runTransaction;
     getGroup(groupId: string): BotGroupRecord | null;
+    getSharedGroupEpoch(groupId: string): number | null;
+    getSharedGroupMembershipRevision(groupId: string): number | null;
+    private getSharedProjection;
+    /** Apply a complete Gateway projection. Its savepoint also supports use inside a signed-policy transaction. */
+    applySharedGroups(nodeId: string, groups: readonly BotSharedGroupPolicy[], now?: number): string[];
     getOwnedGroup(nodeId: string, ownerAccountId: string, groupId: string): BotGroupRecord | null;
     listGroups(nodeId: string, ownerAccountId: string, options?: {
         readonly includeArchived?: boolean;
@@ -143,7 +149,7 @@ export declare class BotGroupStore {
     appendMessage(input: GroupMessageInput): BotGroupMessage;
     private isActiveMember;
     getChain(groupId: string, chainId: string): GroupChainRecord | null;
-    getChainByRequest(groupId: string, requestId: string): GroupChainRecord | null;
+    getChainByRequest(groupId: string, requestId: string, triggerAccountId?: string): GroupChainRecord | null;
     getActiveChain(groupId: string): GroupChainRecord | null;
     /** Reserve the request and append the original user message atomically. */
     beginChain(input: GroupChainBeginInput): BeginGroupChainResult;
@@ -185,15 +191,14 @@ export declare class BotGroupStore {
     upsertMemory(input: GroupMemoryUpsertInput): GroupMemoryUpsertResult;
     editMemory(input: GroupMemoryEditInput): GroupMemoryUpsertResult;
     private writeMemory;
-    deleteMemory(input: {
-        readonly groupId: string;
+    deleteMemory(input: Pick<GroupMemoryWriteOptions, "groupId" | "actor"> & {
         readonly memoryId: string;
-        readonly actor: "user" | "ai";
     }): {
         readonly deleted: boolean;
         readonly previous?: BotGroupMemoryItem;
     };
     clearMemories(groupId: string, options?: {
         readonly includeLocked?: boolean;
+        readonly actor?: GroupMemoryWriteOptions["actor"];
     }): number;
 }

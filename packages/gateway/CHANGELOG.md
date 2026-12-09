@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- SQLite schema 19 无损新增多人群、成员、Bot 和邀请表。启用 `multiUserGroups` 的账号可用设备证明建群、邀请、加入及取得群专用租约。权限变化与群退役排入限制性签名策略。管理台支持脱敏群清单与解散。[控制面](../../docs/shared/platform.md#多人协作群控制面)
+
 - Phase 3 Bot 调度 DSH 主机（SQLite schema 18，自 17 无损新增 `platform_bot_dsh_endpoints` 与 `platform_bot_host_grants`）。账号权限新增 `dshDispatch`，只对上报 `capabilities.dshDispatch` 的节点签发。新增 App 设备证明接口 `GET /api/v1/app/bot-dsh/hosts`、`POST /api/v1/app/bot-dsh/grants`（CAS）和节点证明接口 `POST /api/v1/bot-nodes/dsh-leases`，签发最长 25 秒的 `bot-dsh-lease`。授权只能由主机的 `exclusive` 固定 owner 本人开启，管理员可在账号详情撤销，但不能代为开启。权限、所有权或节点变化时自动撤销并推进代次。签名策略只在存在授权时附带 `botHostGrants` / `dshHosts`。`dsh` 域旧 leaf 钥缺少新 purpose 时，规划器自动补签带该 purpose 的新 leaf 钥。[平台协议](../../docs/shared/platform.md#bot--dsh-逐机调度授权)
 
 - Phase 2 在 SQLite schema 17 上扩展 Bot 账号权限与节点报告。账号详情与管理 API 增加 `enterpriseConnectors`、`intranetConnectors`，节点报告与「Bot 与节点」支持 GitLab、CTeam 和 Obsidian 能力。签名策略仅向已上报 Phase 2 能力字段的节点下发已开启的新权限。连接凭据和操作由 Bot 节点处理。[平台接口](../../docs/shared/platform.md#应用连接器与节点边界)

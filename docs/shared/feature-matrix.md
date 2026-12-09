@@ -30,6 +30,7 @@
 | Bot 通用 Personal Agent 底座（Phase 1：`memory`/`threads`/`agent-profile`/`skills`） | `packages/mobile-protocol`、`packages/bot-runtime` 与 `apps/mobile` 新增三层记忆（L1 账号级 + L2 Bot 级 + L3 按 Token 滚动压缩与 `bot_history_search`，Node 24 SQLite FTS5 `trigram` + 短词参数化 `LIKE` 回退、锁保护、防密钥与防注入、回复胶囊查看/一键撤销）、单 Bot 多话题（列表/新建/重命名/置顶/归档/清空上下文/删话题活跃定时任务保护）、7 层 Prompt 编排（6 套人格预设、8,000 字说明、自动记忆与 L1 继承开关、连接器实时状态摘要、`defaultMaxSteps=30`/上限 `50`）与两段式只读声明式 Markdown Skills（节点公共目录 + 账号私有表覆盖 + 单 Bot 开关，预留 `source='obsidian'` 供 Phase 2 同步）。Gateway 与 Bridge 零改动，全量本地自动化单测、类型检查与 Android JS 导出已通过；签名 Release APK 与真机 UI/生产联调待验收。[Bot 架构 §12](../bot/architecture.md#12-通用-personal-agent-底座phase-1记忆多话题人格编排与只读-skills) |
 | Bot 调度 DSH 开发主机（Phase 3） | Gateway schema 18 提供账号 `dshDispatch` 权限和固定 owner 逐机授权（管理员只能撤销），签名策略按需附带 `botHostGrants` / `dshHosts`，并签发 25 秒 `bot-dsh-lease`。Bridge 提供独立的 `/mobile/bot-v1` 准入与方法硬白名单。Bot 节点支持直连和宿主机反向中继两种 Tailnet 传输、读写分离的 DSH 工具、绑定目标的确认卡片和派发回执。App 提供授权页、单 Bot 开关、确认卡片和工作台跳转。已完成本地自动化验证，真实 Tailnet 与真机待验收，见下文。[Bot 架构](../bot/architecture.md#14-phase-3bot-调度-dsh-开发主机) |
 | 单账号 Bot 群聊（Phase 4a） | 同账号、同节点的个人 Bot 在一条串行发言链中按 `@` 或群路由发言，通过已认证的 `/bot/v1` 可选能力接入。支持历史与活动链恢复、群记忆、群确认和按权展示 DSH 回执。当前是本地代码及自动化验证基线。签名 APK、Android 真机、真实模型和 Tailnet 待验收，见下文。[Bot 架构](../bot/architecture.md#15-phase-4a-单账号-bot-群聊) · [App 使用](../app/usage.md#bot-群聊) |
+| 多人协作群（Phase 4b） | Gateway schema 19 支持真人成员和限时邀请，独立群租约支持没有个人 Bot 的成员。Runtime 提供真人消息实时传递、触发者模型和日配额、权限退役，App 提供创建、加入和成员管理。生产迁移、签名 APK 和多手机验收见下文。[Bot 架构](../bot/architecture.md#16-phase-4b-多人协作群) · [App 使用](../app/usage.md#多人协作群) |
 | 本地助手、手机控制、诊断 | 本地助手接入模型、设备文件和视觉控制，按资源授权，屏幕敏感内容在出站前遮罩。托管 App 未接线远端 DSH 或远端 Bot 手机控制。白名单诊断包由系统选择器保存。[手机控制](../app/device-control.md) |
 | APK 更新与版本管理 | 托管 App 从平台 Gateway 获取当前发布，核对签名清单和 APK 字节，再交 Android 检查覆盖安装。Gateway 管理台提供版本库存、制品发布、撤回和原操作核验。可选 Bearer 密钥支持自动创建或复用 App 草稿并暂存 APK。[APK 协议](protocol.md#apk-更新分发) · [发布规范](../releases.md) |
 
@@ -42,7 +43,16 @@
 | Android Release 与真机 | 构建签名 APK，在目标机验证创建与设置、`@` 发送、多 Bot 流、停止、重连、群记忆、缓存退役及确认卡片。 |
 | 真实模型与部署 | 在目标 Bot 节点用真实模型验证串行发言、自动路由和交接工具，以及配额和确认后的恢复。 |
 | 真实 Tailnet 和 DSH | 在已获逐机授权的真实主机上验证群确认、实际派发、回执展示与工作台跳转。 |
-| Phase 4b | 跨账号准入、成员访问、推送、撤权及隔离的完整链路留待 Phase 4b 验收。 |
+
+## Phase 4b 验收状态
+
+本轮基于 `db52574`，覆盖 Gateway 控制面、共享协议、Bot Runtime 与 Android App。本地通过 `pnpm verify`、`pnpm --filter @dsh-mobile/mobile export:android`、`pnpm docs:check` 和 `git diff --check`。自动化采用独立临时 Gateway 和 SQLite、两个独立账号及设备密钥、回环 WebSocket 和受控模型，另有协议、迁移、引擎隔离及 App 状态回归。[端到端测试](../../packages/bot-runtime/test/gateway-e2e.test.mjs) · [群协议测试](../../packages/mobile-protocol/test/bot-groups.test.mjs)
+
+| 范围 | 待验证 |
+| --- | --- |
+| 双账号 Android 真机 | 在两部已审核手机验证邀请码复制及输入、无个人 Bot 的账号进入群、真人与 Bot 发言、软键盘点名、群设置和前后台重连。检验退群、移出、解散后列表导航、内容退役与本机缓存。 |
+| 目标 Gateway 与 Bot 节点 | 在生产库副本执行 18→19 迁移，核对账号权限开关、管理台脱敏解散、真实公网 TLS 下 restrictive 传播及失联新鲜度上限。 |
+| 真实模型与公开联网 | 按两个账号不同白名单和日配额验证模型回退、无可用模型拒绝、公开搜索及读取权限，核对节点用量与实际流式中断。 |
 
 ## Phase 3 验收状态
 

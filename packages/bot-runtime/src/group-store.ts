@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import {
   BOT_GROUP_DEFAULT_CHAIN_REPLIES,
@@ -13,6 +13,8 @@ import {
   BOT_MEMORY_MAX_LIST_LIMIT,
   BOT_MEMORY_MAX_SEARCH_LIMIT,
   BotError,
+  botValueCanonicalJson,
+  checkBotSharedGroupPolicy,
   isBotId,
   isBotMemoryCategory,
   isBotMemoryContent,
@@ -27,6 +29,7 @@ import {
   type BotGroupRecord,
   type BotMemoryCategory,
   type BotMemorySource,
+  type BotSharedGroupPolicy,
 } from "@dsh-mobile/protocol";
 import {
   buildFts5OrQuery,
@@ -101,6 +104,7 @@ export interface GroupChainBeginInput {
   readonly requestId: string;
   readonly requestFingerprint: string;
   readonly expectedRevision: number;
+  readonly chatOnly?: boolean;
   readonly message: Omit<GroupMessageInput, "groupId" | "chainId" | "senderKind"> & { readonly senderKind: "account" };
   readonly now?: number;
 }
@@ -120,7 +124,7 @@ export interface GroupMemoryWriteOptions {
   readonly locked?: boolean;
   readonly source?: BotMemorySource;
   readonly confidence?: number;
-  readonly actor: "user" | "ai";
+  readonly actor: "user" | "member" | "ai";
   readonly maxPerScope?: number;
   readonly now?: number;
 }
@@ -223,6 +227,10 @@ function mapMemory(row: RawMemory): BotGroupMemoryItem {
   };
 }
 
+function sharedRequestId(accountId: string, requestId: string): string {
+  return `shared/${createHash("sha256").update(JSON.stringify([accountId, requestId])).digest("hex")}`;
+}
+
 function boundedInt(value: number | undefined, fallback: number, min: number, max: number): number {
   return value === undefined || !Number.isFinite(value) ? fallback : Math.min(max, Math.max(min, Math.trunc(value)));
 }
@@ -269,6 +277,13 @@ export class BotGroupStore {
       );
       CREATE INDEX IF NOT EXISTS idx_bot_groups_owner
         ON bot_groups (node_id, owner_account_id, status, updated_at DESC, group_id);
+
+      CREATE TABLE IF NOT EXISTS bot_shared_group_projections (
+        group_id TEXT PRIMARY KEY REFERENCES bot_groups(group_id) ON DELETE CASCADE,
+        group_epoch INTEGER NOT NULL CHECK (group_epoch >= 1),
+        membership_revision INTEGER NOT NULL CHECK (membership_revision >= 1),
+        members_json TEXT NOT NULL
+      );
 
       CREATE TABLE IF NOT EXISTS bot_group_members (
         group_id TEXT NOT NULL REFERENCES bot_groups(group_id) ON DELETE CASCADE,
@@ -395,6 +410,94 @@ export class BotGroupStore {
     return row ? { ...row } : null;
   }
 
+  getSharedGroupEpoch(groupId: string): number | null {
+    return this.getSharedProjection(groupId)?.group_epoch ?? null;
+  }
+
+  getSharedGroupMembershipRevision(groupId: string): number | null {
+    return this.getSharedProjection(groupId)?.membership_revision ?? null;
+  }
+
+  private getSharedProjection(groupId: string): {
+    group_epoch: number; membership_revision: number; members_json: string;
+  } | undefined {
+    return this.#db.prepare("SELECT group_epoch, membership_revision, members_json FROM bot_shared_group_projections WHERE group_id = ?")
+      .get(groupId) as { group_epoch: number; membership_revision: number; members_json: string } | undefined;
+  }
+
+  /** Apply a complete Gateway projection. Its savepoint also supports use inside a signed-policy transaction. */
+  applySharedGroups(nodeId: string, groups: readonly BotSharedGroupPolicy[], now = Date.now()): string[] {
+    const groupIds = new Set(groups.map(group => group.groupId));
+    if (groupIds.size !== groups.length || groups.some(group => !checkBotSharedGroupPolicy(group))) {
+      throw new BotError("protocol/args-invalid", "invalid shared group projection");
+    }
+    this.#db.exec("SAVEPOINT shared_group_projection");
+    try {
+      const local = this.#db.prepare("SELECT group_id FROM bot_groups WHERE node_id = ? AND visibility_mode = 'multi_account'")
+        .all(nodeId) as Array<{ group_id: string }>;
+      const remove = this.#db.prepare("DELETE FROM bot_groups WHERE group_id = ?");
+      const changed: string[] = [];
+      for (const { group_id: groupId } of local) {
+        if (groupIds.has(groupId)) continue;
+        remove.run(groupId);
+        changed.push(groupId);
+      }
+      for (const policy of groups) {
+        const { groupId, groupEpoch, membershipRevision, ownerAccountId, title, members, botIds } = policy;
+        const current = this.getGroup(groupId);
+        if (current && (current.nodeId !== nodeId || current.visibilityMode !== "multi_account")) {
+          throw new BotError("group/conflict", "shared group ID collides with an existing group");
+        }
+        const projection = this.getSharedProjection(groupId);
+        const retain = current && projection?.group_epoch === groupEpoch;
+        const currentBots = retain ? this.listMembers(groupId).filter(member => member.memberKind === "bot")
+          .map(member => member.memberId) : [];
+        const membersJson = botValueCanonicalJson(members);
+        if (retain && current.ownerAccountId === ownerAccountId && current.title === title &&
+            projection.membership_revision === membershipRevision && projection.members_json === membersJson &&
+            currentBots.length === botIds.length && currentBots.every((id, i) => id === botIds[i])) continue;
+
+        const revision = (current?.revision ?? 0) + 1;
+        if (retain) {
+          this.#db.prepare("UPDATE bot_groups SET owner_account_id = ?, title = ?, revision = ?, updated_at = ? WHERE group_id = ?")
+            .run(ownerAccountId, title, revision, now, groupId);
+        } else {
+          if (current) remove.run(groupId);
+          this.#db.prepare(`INSERT INTO bot_groups VALUES (?, ?, ?, ?, 'multi_account', 'mention_only', ?, 'trigger_account', 'active', ?, ?, ?)`)
+            .run(groupId, nodeId, ownerAccountId, title, BOT_GROUP_DEFAULT_CHAIN_REPLIES, revision, now, now);
+        }
+        this.#db.prepare(`
+          INSERT INTO bot_shared_group_projections VALUES (?, ?, ?, ?)
+          ON CONFLICT (group_id) DO UPDATE SET group_epoch = excluded.group_epoch,
+            membership_revision = excluded.membership_revision, members_json = excluded.members_json
+        `).run(groupId, groupEpoch, membershipRevision, membersJson);
+        const activeAccounts = new Set(members.map(member => member.accountId));
+        const deleteAccount = this.#db.prepare("DELETE FROM bot_group_members WHERE group_id = ? AND member_kind = 'account' AND member_id = ?");
+        for (const member of this.listMembers(groupId)) {
+          if (member.memberKind === "account" && !activeAccounts.has(member.memberId)) deleteAccount.run(groupId, member.memberId);
+        }
+        const upsertAccount = this.#db.prepare(`
+          INSERT INTO bot_group_members (group_id, member_kind, member_id, role, added_by_account_id,
+            display_alias, status, ordinal, joined_revision, joined_at)
+          VALUES (?, 'account', ?, ?, ?, ?, 'active', ?, ?, ?)
+          ON CONFLICT (group_id, member_kind, member_id) DO UPDATE SET role = excluded.role,
+            display_alias = excluded.display_alias, ordinal = excluded.ordinal
+        `);
+        for (const [ordinal, member] of members.entries()) {
+          upsertAccount.run(groupId, member.accountId, member.role, ownerAccountId, member.displayName, ordinal, revision, now);
+        }
+        this.setBotMembers({ groupId, ownerAccountId, revision }, currentBots, botIds, now);
+        this.#db.prepare("DELETE FROM bot_group_members WHERE group_id = ? AND status = 'removed'").run(groupId);
+        changed.push(groupId);
+      }
+      this.#db.exec("RELEASE shared_group_projection");
+      return changed;
+    } catch (error) {
+      this.#db.exec("ROLLBACK TO shared_group_projection; RELEASE shared_group_projection");
+      throw error;
+    }
+  }
+
   getOwnedGroup(nodeId: string, ownerAccountId: string, groupId: string): BotGroupRecord | null {
     const row = this.#db.prepare(`
       SELECT ${GROUP_COLUMNS} FROM bot_groups
@@ -439,9 +542,11 @@ export class BotGroupStore {
       updatedAt: now,
     };
     validateGroupSettings(group);
+    if (group.visibilityMode === "multi_account") throw new BotError("group/forbidden", "shared groups are managed by Gateway");
     return this.runTransaction(() => {
       const { count } = this.#db.prepare(`
-        SELECT count(*) AS count FROM bot_groups WHERE node_id = ? AND owner_account_id = ? AND status <> 'deleted'
+        SELECT count(*) AS count FROM bot_groups
+        WHERE node_id = ? AND owner_account_id = ? AND visibility_mode = 'single_account' AND status <> 'deleted'
       `).get(group.nodeId, group.ownerAccountId) as { count: number };
       if (count >= BOT_GROUP_MAX_GROUPS_PER_ACCOUNT) {
         throw new BotError("group/limit-exceeded", `group limit (${BOT_GROUP_MAX_GROUPS_PER_ACCOUNT}) reached`);
@@ -470,6 +575,10 @@ export class BotGroupStore {
   updateGroup(groupId: string, expectedRevision: number, patch: GroupUpdatePatch): BotGroupRecord {
     return this.runTransaction(() => {
       const current = this.requireGroup(groupId, expectedRevision);
+      if (current.visibilityMode === "multi_account" &&
+          (patch.title !== undefined || patch.botIds !== undefined || patch.quotaMode !== undefined || patch.status !== undefined)) {
+        throw new BotError("group/forbidden", "shared group configuration is managed by Gateway");
+      }
       const currentBots = this.listMembers(groupId).filter(member => member.memberKind === "bot").map(member => member.memberId);
       if (patch.botIds) validateBotIds(patch.botIds);
       const now = patch.now ?? Date.now();
@@ -494,7 +603,7 @@ export class BotGroupStore {
     });
   }
 
-  private setBotMembers(group: BotGroupRecord, currentBots: readonly string[], botIds: readonly string[], now: number): void {
+  private setBotMembers(group: Pick<BotGroupRecord, "groupId" | "ownerAccountId" | "revision">, currentBots: readonly string[], botIds: readonly string[], now: number): void {
     const deactivate = this.#db.prepare(`
       UPDATE bot_group_members SET status = 'removed', removed_at = ?
       WHERE group_id = ? AND member_kind = 'bot' AND member_id = ? AND status = 'active'
@@ -530,7 +639,7 @@ export class BotGroupStore {
 
   removeDeletedBotMemberships(nodeId: string, botId: string, now = Date.now()): string[] {
     return this.removeMemberships(now, `member_id = ? AND group_id IN (
-      SELECT group_id FROM bot_groups WHERE node_id = ?
+      SELECT group_id FROM bot_groups WHERE node_id = ? AND visibility_mode = 'single_account'
     )`, botId, nodeId);
   }
 
@@ -568,6 +677,7 @@ export class BotGroupStore {
     return this.runTransaction(() => {
       const group = this.getGroup(groupId);
       if (!group) return false;
+      if (group.visibilityMode === "multi_account") throw new BotError("group/forbidden", "shared groups are managed by Gateway");
       if (expectedRevision !== undefined && group.revision !== expectedRevision) {
         throw new BotError("group/conflict", "group revision changed");
       }
@@ -673,9 +783,10 @@ export class BotGroupStore {
     return row ? mapChain(row) : null;
   }
 
-  getChainByRequest(groupId: string, requestId: string): GroupChainRecord | null {
+  getChainByRequest(groupId: string, requestId: string, triggerAccountId?: string): GroupChainRecord | null {
+    const storedRequestId = triggerAccountId === undefined ? requestId : sharedRequestId(triggerAccountId, requestId);
     const row = this.#db.prepare(`SELECT ${CHAIN_COLUMNS} FROM bot_group_chains WHERE group_id = ? AND request_id = ?`)
-      .get(groupId, requestId) as RawChain | undefined;
+      .get(groupId, storedRequestId) as RawChain | undefined;
     return row ? mapChain(row) : null;
   }
 
@@ -691,7 +802,12 @@ export class BotGroupStore {
     const accountId = input.message.senderId;
     const now = input.now ?? Date.now();
     return this.runTransaction(() => {
-      const existing = this.getChainByRequest(groupId, requestId);
+      const group = this.requireGroup(groupId);
+      const shared = group.visibilityMode === "multi_account";
+      if (shared && (group.status !== "active" || !this.isActiveMember(groupId, "account", accountId))) {
+        throw new BotError("group/forbidden", "group does not allow this sender");
+      }
+      const existing = this.getChainByRequest(groupId, requestId, shared ? accountId : undefined);
       if (existing) {
         if (existing.requestFingerprint !== requestFingerprint || existing.triggerAccountId !== accountId) {
           return { kind: "conflict", record: existing };
@@ -703,11 +819,15 @@ export class BotGroupStore {
           ...(message?.seq === existing.userMessageSeq ? { message } : {}),
         };
       }
-      const group = this.requireGroup(groupId, input.expectedRevision);
-      if (group.status !== "active" || !this.isActiveMember(groupId, "account", accountId)) {
+      if (group.revision !== input.expectedRevision) throw new BotError("group/conflict", "group revision changed");
+      if (!shared && (group.status !== "active" || !this.isActiveMember(groupId, "account", accountId))) {
         throw new BotError("group/forbidden", "group does not allow this sender");
       }
-      const active = this.getActiveChain(groupId);
+      const chatOnly = input.chatOnly === true;
+      if (chatOnly && (!shared || group.routingMode !== "mention_only" || input.message.mentions?.length)) {
+        throw new BotError("protocol/args-invalid", "invalid human-only group message");
+      }
+      const active = chatOnly ? null : this.getActiveChain(groupId);
       if (active) return { kind: "busy", activeChainId: active.chainId };
       if (this.getChain(groupId, chainId)) throw new BotError("group/conflict", "chain ID is already in use");
 
@@ -716,10 +836,11 @@ export class BotGroupStore {
       const row = this.#db.prepare(`
         INSERT INTO bot_group_chains (group_id, chain_id, request_id, request_fingerprint, trigger_account_id,
           group_revision, max_chain_replies, user_message_id, user_message_seq, status, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?) RETURNING ${CHAIN_COLUMNS}
-      `).get(groupId, chainId, requestId, requestFingerprint, accountId, group.revision, group.maxChainReplies,
-        messageId, seq, now, now) as unknown as RawChain;
-      const message = this.insertMessage({ ...input.message, groupId, chainId, senderKind: "account" }, seq, messageId, now);
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING ${CHAIN_COLUMNS}
+      `).get(groupId, chainId, shared ? sharedRequestId(accountId, requestId) : requestId,
+        requestFingerprint, accountId, group.revision, group.maxChainReplies,
+        messageId, seq, chatOnly ? "completed" : "active", now, now) as unknown as RawChain;
+      const message = this.insertMessage({ ...input.message, groupId, ...(chatOnly ? {} : { chainId }), senderKind: "account" }, seq, messageId, now);
       return { kind: "created", record: mapChain(row), message };
     });
   }
@@ -873,7 +994,10 @@ export class BotGroupStore {
     const key = input.key === undefined ? existing?.key ?? null : input.key;
     const category = input.category ?? existing?.category ?? "fact";
     const tags = input.tags ?? existing?.tags ?? [];
-    const source = input.source ?? (input.actor === "user" ? "explicit" : existing?.source ?? "tool");
+    const source = input.source ?? (input.actor === "ai" ? existing?.source ?? "tool" : "explicit");
+    if (input.actor !== "user" && (existing?.locked || (input.actor === "member" && input.locked === true))) {
+      throw new BotError("memory/locked", "this actor cannot modify or set a group memory lock");
+    }
     if (!isBotMemoryContent(content) || !isBotMemoryCategory(category) ||
         (key !== null && !isBotMemoryKey(key)) || !isBotMemoryTags(tags) || !isBotMemorySource(source) ||
         (input.memoryId !== undefined && !isBotMemoryId(input.memoryId))) {
@@ -885,13 +1009,10 @@ export class BotGroupStore {
     if (detectMemoryInjection(memoryText)) {
       throw new BotError("memory/secret-rejected", "disallowed instruction pattern rejected from memory");
     }
-    if (input.actor === "ai" && existing?.locked) {
-      throw new BotError("memory/locked", "cannot automatically modify a locked memory item");
-    }
     if (key) {
       const occupant = this.getMemoryByKey(input.groupId, key);
       if (occupant && occupant.memoryId !== existing?.memoryId) {
-        if (input.actor === "ai" && occupant.locked) throw new BotError("memory/locked", "target key belongs to a locked memory item");
+        if (input.actor !== "user" && occupant.locked) throw new BotError("memory/locked", "target key belongs to a locked memory item");
         throw new BotError("group/conflict", "group memory key is already in use");
       }
     }
@@ -905,7 +1026,7 @@ export class BotGroupStore {
     const memoryId = existing?.memoryId ?? input.memoryId ?? `mem_${randomBytes(10).toString("base64url")}`;
     const pinned = input.pinned ?? existing?.pinned ?? false;
     const locked = (input.actor === "user" ? input.locked : undefined) ?? existing?.locked ?? false;
-    const confidence = boundedInt(input.confidence, existing?.confidence ?? (input.actor === "user" ? 100 : 85), 0, 100);
+    const confidence = boundedInt(input.confidence, existing?.confidence ?? (input.actor === "ai" ? 85 : 100), 0, 100);
     const now = input.now ?? Date.now();
     const row = this.#db.prepare(`
       INSERT INTO bot_group_memories (group_id, memory_id, category, slot_key, content, tags_json, pinned, locked, source,
@@ -919,23 +1040,23 @@ export class BotGroupStore {
     return { item: mapMemory(row), created: !existing, ...(existing ? { previous: existing } : {}) };
   }
 
-  deleteMemory(input: { readonly groupId: string; readonly memoryId: string; readonly actor: "user" | "ai" }): {
+  deleteMemory(input: Pick<GroupMemoryWriteOptions, "groupId" | "actor"> & { readonly memoryId: string }): {
     readonly deleted: boolean;
     readonly previous?: BotGroupMemoryItem;
   } {
     return this.runTransaction(() => {
       const existing = this.getMemory(input.groupId, input.memoryId);
       if (!existing) return { deleted: false };
-      if (input.actor === "ai" && existing.locked) {
-        throw new BotError("memory/locked", "cannot automatically delete a locked memory item");
+      if (input.actor !== "user" && existing.locked) {
+        throw new BotError("memory/locked", "this actor cannot delete a locked group memory item");
       }
       this.#db.prepare("DELETE FROM bot_group_memories WHERE group_id = ? AND memory_id = ?").run(input.groupId, input.memoryId);
       return { deleted: true, previous: existing };
     });
   }
 
-  clearMemories(groupId: string, options: { readonly includeLocked?: boolean } = {}): number {
+  clearMemories(groupId: string, options: { readonly includeLocked?: boolean; readonly actor?: GroupMemoryWriteOptions["actor"] } = {}): number {
     return Number(this.#db.prepare("DELETE FROM bot_group_memories WHERE group_id = ? AND (? OR locked = 0)")
-      .run(groupId, options.includeLocked ? 1 : 0).changes);
+      .run(groupId, options.includeLocked && (options.actor ?? "user") === "user" ? 1 : 0).changes);
   }
 }

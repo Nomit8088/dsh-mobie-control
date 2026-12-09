@@ -101,18 +101,20 @@ export function BotGroupMemoryScreen({ groupController, onClose }: { groupContro
   const nodeId = active?.nodeId;
   const groupId = active?.groupId;
   const contentGeneration = active?.contentGeneration;
+  const sharedGroup = active?.shared;
   const requests = useMemo(() => nodeId && groupId && scope !== null && contentGeneration !== undefined
-    ? groupMemoryRequests(groupController, { nodeId, groupId }, scope, contentGeneration) : null,
-  [groupController, nodeId, groupId, scope, contentGeneration]);
+    ? groupMemoryRequests(groupController, { nodeId, groupId, ...(sharedGroup ? { shared: true } : {}) }, scope, contentGeneration) : null,
+  [groupController, nodeId, groupId, scope, contentGeneration, sharedGroup]);
   if (!active || !requests || active.state === "unavailable") {
-    return <ManagementPage title="群聊记忆" onBack={onClose}>
+    return <ManagementPage title={sharedGroup ? "群共享记忆" : "群聊记忆"} onBack={onClose}>
       <Hint>{active?.error ?? "当前无法读取群聊记忆。"}</Hint>
     </ManagementPage>;
   }
   return (
     <KeyboardViewport>
-      <MemoryManager key={JSON.stringify([scope, nodeId, groupId, contentGeneration])} visible store={requests} botName={active.summary?.group.title ?? ""}
-        group={{ state: active.state, error: active.error, reconnect: () => groupController.reconnect() }}
+      <MemoryManager key={JSON.stringify([scope, nodeId, groupId, contentGeneration])} visible store={requests} botName={active.sharedView?.title ?? active.summary?.group.title ?? ""}
+        group={{ state: active.state, error: active.error, reconnect: () => groupController.reconnect(),
+          multiUser: Boolean(sharedGroup), canManageLocked: !sharedGroup || active.sharedRole === "owner" }}
         canMutate={active.state === "online"} onClose={onClose} onToast={showToast} />
     </KeyboardViewport>
   );
@@ -120,7 +122,7 @@ export function BotGroupMemoryScreen({ groupController, onClose }: { groupContro
 
 interface MemoryManagerProps extends Omit<BotMemoryScreenProps, "store"> {
   readonly store: MemoryRequests;
-  readonly group?: Pick<ActiveBotGroup, "state" | "error"> & { reconnect: () => void };
+  readonly group?: Pick<ActiveBotGroup, "state" | "error"> & { reconnect: () => void; multiUser: boolean; canManageLocked: boolean };
 }
 
 function memoryError(error: unknown, fallback: string, group: boolean): string {
@@ -179,6 +181,8 @@ function MemoryManager({
   const abortRef = useRef<AbortController | null>(null);
   const mutationRef = useRef<AbortController | null>(null);
   const shared = group !== undefined;
+  const canManageLocked = group?.canManageLocked ?? true;
+  const canEditItem = (item: MemoryItem) => canMutate && (canManageLocked || !item.locked);
   const readable = !group || group.state === "online";
   const trimmed = query.trim();
   const listKey = JSON.stringify([scope, trimmed, categoryFilter]);
@@ -262,6 +266,7 @@ function MemoryManager({
   };
 
   const openEditEditor = (item: MemoryItem) => {
+    if (!canEditItem(item)) return;
     setEditingItem(item);
     setDraftContent(item.content);
     setDraftCategory(item.category);
@@ -274,6 +279,7 @@ function MemoryManager({
   };
 
   const handleSaveDraft = async () => {
+    if (editingItem && !canEditItem(editingItem)) return;
     const content = draftContent.trim();
     if (!content) {
       setDraftError("请输入记忆内容");
@@ -296,7 +302,7 @@ function MemoryManager({
         content,
         tags: uniqueTags,
         pinned: draftPinned,
-        locked: draftLocked,
+        ...(canManageLocked ? { locked: draftLocked } : {}),
       }, controller.signal);
       if (controller.signal.aborted) return;
       setEditorOpen(false);
@@ -311,6 +317,7 @@ function MemoryManager({
   };
 
   const handleToggleFlag = async (item: MemoryItem, patch: { pinned?: boolean; locked?: boolean }) => {
+    if (!canEditItem(item) || (!canManageLocked && patch.locked !== undefined)) return;
     const controller = beginMutation();
     if (!controller) return;
     setBusyId(item.memoryId);
@@ -323,7 +330,7 @@ function MemoryManager({
         content: item.content,
         tags: item.tags,
         pinned: patch.pinned ?? item.pinned,
-        locked: patch.locked ?? item.locked,
+        ...(canManageLocked ? { locked: patch.locked ?? item.locked } : {}),
       }, controller.signal);
       if (!controller.signal.aborted) setRefresh(previous => previous + 1);
     } catch (err) {
@@ -335,7 +342,7 @@ function MemoryManager({
   };
 
   const handleDelete = async (item: MemoryItem) => {
-    if (!canMutate || mutationRef.current) return;
+    if (!canEditItem(item) || mutationRef.current) return;
     if (confirmDeleteId !== item.memoryId) {
       setConfirmDeleteId(item.memoryId);
       return;
@@ -358,6 +365,7 @@ function MemoryManager({
   };
 
   const handleClearScope = async () => {
+    if (!canManageLocked) return;
     const controller = beginMutation();
     if (!controller) return;
     setClearing(true);
@@ -380,7 +388,7 @@ function MemoryManager({
   return (
     <>
       <ManagementPage
-        title={shared ? "群聊记忆" : "记忆管理"}
+        title={group?.multiUser ? "群共享记忆" : shared ? "群聊记忆" : "记忆管理"}
         close={!shared}
         columns={false}
         onBack={onClose}
@@ -479,7 +487,7 @@ function MemoryManager({
               : shared ? `共 ${total} 条记忆`
                 : `已存 ${total} / ${limit} 条 · 置顶与锁定条目会优先常驻注入`}
           </Text> : null}
-          {canMutate && (shared || visibleItems.length > 0) ? (
+          {canMutate && canManageLocked && (shared || visibleItems.length > 0) ? (
             <Pressable
               accessibilityRole="button"
               accessibilityState={{ disabled: mutating }}
@@ -550,7 +558,7 @@ function MemoryManager({
                     </Text>
                   ) : null}
 
-                  {canMutate ? (
+                  {canEditItem(item) ? (
                     <View style={styles.itemActions}>
                       <Pressable
                         accessibilityRole="button"
@@ -562,7 +570,7 @@ function MemoryManager({
                           {item.pinned ? "取消置顶" : "置顶"}
                         </Text>
                       </Pressable>
-                      <Pressable
+                      {canManageLocked ? <Pressable
                         accessibilityRole="button"
                         disabled={mutating}
                         onPress={() => void handleToggleFlag(item, { locked: !item.locked })}
@@ -571,7 +579,7 @@ function MemoryManager({
                         <Text style={text(fonts.tiny, { color: colors.textSecondary, weight: "600" })}>
                           {item.locked ? "解锁" : "锁定"}
                         </Text>
-                      </Pressable>
+                      </Pressable> : null}
                       <Pressable
                         accessibilityRole="button"
                         disabled={mutating}
@@ -724,13 +732,13 @@ function MemoryManager({
             <CodexSwitch accessibilityLabel="置顶常驻" value={draftPinned} disabled={!canMutate || savingDraft} onValueChange={setDraftPinned} />
           </View>
 
-          <View style={styles.switchRow}>
+          {canManageLocked ? <View style={styles.switchRow}>
             <View style={{ flex: 1, gap: 2 }}>
               <Text style={text(fonts.body, { color: colors.text, weight: "600" })}>锁定保护</Text>
-              <Text style={text(fonts.micro, { color: colors.textSecondary })}>禁止 AI 在对话中自动修改或删除此条目</Text>
+              <Text style={text(fonts.micro, { color: colors.textSecondary })}>{group?.multiUser ? "锁定后仅群主可修改或删除此条目。" : "禁止 AI 在对话中自动修改或删除此条目"}</Text>
             </View>
             <CodexSwitch accessibilityLabel="锁定保护" value={draftLocked} disabled={!canMutate || savingDraft} onValueChange={setDraftLocked} />
-          </View>
+          </View> : null}
 
           {draftError ? (
             <Text accessibilityLiveRegion="polite" style={text(fonts.small, { color: colors.danger })}>

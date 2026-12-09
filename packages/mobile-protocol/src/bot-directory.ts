@@ -1,5 +1,7 @@
 /** App Bot directory and connection contract. */
 import {
+  BOT_SHARED_GROUP_ANCHOR,
+  sameBotSharedGroupScope,
   BOT_MAX_GRANTS,
   type BotBinding,
   type BotDescriptor,
@@ -105,19 +107,27 @@ export function parseBotConnectRequest(value: unknown): BotConnectRequest | null
   return platformParseData<BotConnectRequest>(value, v =>
     platformExact(v, {
       nodeId: isBotNodeId,
-      botId: isBotId,
+      botId: v => isBotId(v) && v !== BOT_SHARED_GROUP_ANCHOR,
       registrationId: isRegistrationId,
     }),
   );
 }
 
 export function parseBotConnectResponse(value: unknown): BotConnectResponse | null {
-  return platformParseData<BotConnectResponse>(value, v =>
-    platformExact(v, {
+  return platformParseData<BotConnectResponse>(value, v => {
+    if (!platformExact(v, {
       schemaVersion: literal(1),
       binding: checkBotBinding,
       lease: l => checkBotSigned(l) && (l as BotSigned).purpose === "bot-lease",
       presence: checkBotNodePresence,
-    }),
-  );
+    })) return false;
+    const { binding, lease: { payload }, presence } = v as BotConnectResponse;
+    if (!binding.groupScope && !payload.groupScope) return true;
+    return sameBotSharedGroupScope(binding.groupScope, payload.groupScope)
+      && binding.nodeId === payload.nodeId && binding.nodeId === presence.nodeId
+      && binding.accountId === payload.accountId && binding.registrationId === payload.registrationId
+      && binding.deviceId === payload.deviceId && binding.deviceKeyFingerprint === payload.deviceKeyFingerprint
+      && binding.leaseId === payload.leaseId && binding.expiresAt === payload.expiresAt
+      && binding.grantEpoch === payload.authEpoch.botGrant;
+  });
 }

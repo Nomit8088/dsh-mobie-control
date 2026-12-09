@@ -58,7 +58,7 @@ export function platformServices(store, fixture, signing) {
     }, (accountId, now, parentOperationId) => {
         control.projectAccountPolicy(now, accountId, parentOperationId);
         activeBots.projectAccountPolicy(now, accountId, parentOperationId);
-    });
+    }, (accountId, now) => activeBots.projectGroupDisplayName(accountId, now));
     return { control, auth, bots: activeBots };
 }
 const validDistributionPath = (path) => /^\/v1\/updates\/(?:[A-Za-z0-9_-]+\/){0,2}[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(path);

@@ -1927,6 +1927,14 @@ Phase 4a 在现有已认证的 `/bot/v1` 上提供可选能力 `bot/v1/groups`�
 - 发言链的 `status` 为 `running` 或终态 `completed`、`cancelled`、`partial`、`failed`。`mention_only` 下无有效 `@` 时保留用户消息，链终态可附 `reason: "mention_required"`。断线后用历史和活动链快照恢复，必要时用原发送请求核对状态。历史中的 `seq` 是群内持久消息序号，推送中的 `seq` 是这一条链的事件序号。
 - `BotGroupMessage` 含明确发送者、正文、时间、可选链与回合坐标、引用和 `mentions`，`metadata` 可带来源、连接器提示、DSH 调度回执或记忆事件。DSH 回执按当前查看者的逐机授权过滤。群错误码包括 `group/not-found`、`group/forbidden`、`group/member-invalid`、`group/limit-exceeded`、`group/busy`（可重试）和 `group/conflict`（修订或请求冲突）。[协议类型与解析器](../../packages/mobile-protocol/src/bot-groups.ts) · [传输与分页](../../packages/bot-runtime/src/transport.ts)
 
+### 多人协作群数据面
+
+多人群需要协商 `bot/v1/groups` 与 `bot/v1/multi-user-groups`，并核对 `context.multiUserGroups === true`。连接继续用 `/bot/v1` 的双向持钥证明。Gateway 签发的 `BotBinding` 和 `bot-lease` 都带 `groupScope: {groupId, groupEpoch, memberEpoch}` 和保留 `botId: "shared-group"`。两者的作用域必须一致，并参与 `dsh-mobile/bot-group-binding/v1` 绑定 ID 的计算。常规个人绑定仍用原签名输入。[平台签发](platform.md#多人协作群控制面) · [签名契约](../../packages/mobile-protocol/src/bot-contracts.ts)
+
+- 群连接只能访问当前群。`bot/group/list` 仅返回该群，创建、改名、成员管理和解散经 Gateway 完成。`bot/group/update` 在群连接上仅允许群主更新 `routingMode` 和 `maxChainReplies`，使用运行时修订。清空聊天仅限群主。余下成员可发言、读取共享历史和增删改非锁定共享记忆。群主可取消任意链，普通成员只能取消自己发起的链。共享活动链快照附 `triggerAccountId`，`chain/started.message.senderId` 是发起账号。
+- 默认「仅 @」下没有点名时，`turn/send` 仍返回已保存消息和结算状态，同时向在线群连接发送 `bot/group/message/created {groupId,message}`。这条消息不启动模型链。点名、自动和全员模式的模型链沿用各阶段的群推帧。发送请求按群和触发账号独立去重，正文由同一时间线的持久 `seq` 排序，作者名由签名成员投影确定。
+- 退权后，节点拒绝群 RPC，并以 `bot/group/changed` 的 `change: "deleted"` 退役受影响的在线手机数据。临时失联或授权过期也会切断连接。App 重新通过 Gateway 核实仍有群访问权限后才可恢复历史。共用错误包括 `group/forbidden`、`group/not-found` 与 `turn/model-not-allowed`，邀请错误由 Gateway 返回。[群推帧](../../packages/mobile-protocol/src/bot-groups.ts) · [运行时扇出](../../packages/bot-runtime/src/transport.ts)
+
 ## APK 更新分发
 
 托管 Android App 使用构建时配置的 `EXPO_PUBLIC_PLATFORM_ORIGIN`，从同一 Gateway 匿名读取当前发布的签名清单和 APK。发布目录每次公开一个 App 制品，发布时要求递增 `versionCode`。当前没有公开版本，或有效清单的构建号小于等于设备已安装构建号时，无可用更新。

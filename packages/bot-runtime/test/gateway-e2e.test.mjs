@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync, randomBytes, sign } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -14,6 +14,12 @@ import { setTimeout as delay } from "node:timers/promises";
 import { WebSocket } from "ws";
 import {
   BOT_CAP_CORE,
+  BOT_CAP_GROUPS,
+  BOT_CAP_MULTI_USER_GROUPS,
+  BOT_SHARED_GROUP_ANCHOR,
+  BOT_SHARED_GROUP_POLICY_TTL_MS,
+  PLATFORM_APP_BOT_GROUPS_PATH,
+  PLATFORM_BOT_GROUP_CONNECT_PATH,
   BOT_CAP_DSH_DISPATCH,
   BOT_CAP_PERSONAL_SETTINGS,
   BOT_CAP_SCHEDULES,
@@ -1398,4 +1404,331 @@ test("Gateway, Bot and Bridge enforce fixed-owner grants, exact fallback approva
   const current = await client.rpc("bot/dsh/connection", { action: "list" });
   assert.deepEqual(current.value.hosts.map(host => host.hostId), [intended.hostId]);
   assert.equal(JSON.stringify((await client.rpc("bot/history")).value).includes('"dshDispatches"'), false);
+});
+
+test("two independent Gateway accounts share chat without sharing private data, tools, models or quotas", { timeout: 50_000 }, async t => {
+  const root = mkdtempSync(join(tmpdir(), "cetus-shared-group-e2e-"));
+  const dbPath = join(root, "gateway", "platform.sqlite");
+  const witnessPath = join(root, "witness", "platform.sqlite");
+  const store = new PlatformStore({ dbPath, witnessPath, origin: ORIGIN, initialize: true });
+  const platform = store.issuer;
+  const signingKey = pemPrivate(generateKeyPairSync("ed25519"));
+  new PlatformSigning(store, signingKey).initialize();
+  const auth = new PlatformAuth(store);
+  const { token } = auth.bootstrap("admin", "Administrator");
+  store.close();
+  const gw = await startPlatform({ dbPath, witnessPath, origin: ORIGIN, port: 0, signingKey });
+  let runtime;
+  const sockets = [];
+  t.after(async () => {
+    for (const socket of sockets) socket.close();
+    await runtime?.stop();
+    await gw.close();
+    rmSync(root, { recursive: true, force: true });
+  });
+  const port = gw.port;
+  const password = "shared group fixture password 123";
+  const activate = async activationToken => {
+    const pre = await httpJson(port, "GET", "/api/v1/auth/web-csrf");
+    const result = await httpJson(port, "POST", "/api/v1/auth/activate", { token: activationToken, password }, {
+      Origin: ORIGIN, Cookie: pre.headers["set-cookie"][0].split(";")[0], "X-CSRF-Token": pre.json.csrf,
+    });
+    assert.equal(result.status, 200, result.text);
+  };
+  await activate(token);
+  const admin = await loginAdminWeb(port, "admin", password);
+  async function createAccount(username, displayName) {
+    const result = await httpJson(port, "POST", "/api/v1/admin/users", {
+      operationId: platformId("op_"), username, displayName, role: "user",
+    }, admin.headers);
+    assert.equal(result.status, 201, result.text);
+    await activate(result.json.token);
+    return registerAndApprovePhone(port, admin, username, password);
+  }
+  const owner = await createAccount("owner", "Quinn Owner");
+  const member = await createAccount("member", "Robin Member");
+  const dataDir = join(root, "runtime");
+  const publicDir = join(root, "skills");
+  mkdirSync(publicDir);
+  writeFileSync(join(publicDir, "public-checklist.md"), "---\nname: Public Checklist\ndescription: Public Checklist Marker\n---\nPublic guidance");
+  writeFileSync(join(publicDir, "private-dependent.md"), "---\nname: Connector Skill Marker\nrequiredConnectors: [gitlab]\n---\nConnector-only guidance");
+  const ownerModel = "fixture/advanced";
+  const memberModel = "fixture/basic";
+  const nodeId = `bn_${"4".repeat(32)}`;
+  const calls = [];
+  const usage = { inputTokens: 4, outputTokens: 4, totalTokens: 8 };
+  let holdNext = false;
+  let heldSignal;
+  let clockOffset = 0;
+  runtime = createBotRuntimeServer({ getTime: () => ({ now: Date.now() + clockOffset, lastTrustedNow: 0, trusted: true }),
+    config: { nodeId, platformId: platform, platformOrigin: ORIGIN, dataDir,
+    publicEndpoint: "wss://shared-bots.example.com/bot/v1", models: [{ id: ownerModel }, { id: memberModel }],
+    systemPrompt: "Node Private Baseline Marker", skills: { publicDir },
+  }, nodeKeyPair: generateBotEd25519KeyPair(),
+  defaultSearch: { backend: async () => [], fetchReader: { async read() { throw new Error("unexpected web read"); } } },
+  modelResolver: modelId => ({ specificationVersion: "v2", provider: "fixture", modelId, supportedUrls: {},
+    async doStream(options) {
+      calls.push({ modelId, prompt: options.prompt, tools: options.tools?.map(tool => tool.name) ?? [] });
+      const hold = holdNext;
+      holdNext = false;
+      return { stream: new ReadableStream({ start(controller) {
+        controller.enqueue({ type: "stream-start", warnings: [] });
+        controller.enqueue({ type: "text-start", id: "reply" });
+        controller.enqueue({ type: "text-delta", id: "reply", delta: "Shared reply" });
+        if (hold) {
+          heldSignal = options.abortSignal;
+          options.abortSignal.addEventListener("abort", () => controller.close(), { once: true });
+          return;
+        }
+        controller.enqueue({ type: "text-end", id: "reply" });
+        controller.enqueue({ type: "finish", finishReason: "stop", usage });
+        controller.close();
+      } }) };
+    },
+  }),
+  platformSync: { enabled: true, gatewayLoopbackUrl: `http://127.0.0.1:${port}`, pollWaitMs: 200, initialRetryMs: 50, maxRetryMs: 200 } });
+  const listening = await runtime.start();
+  const node = async () => (await httpJson(port, "GET", "/api/v1/admin/bot-nodes", undefined, admin.headers)).json.find(n => n.nodeId === nodeId);
+  await waitUntil(async () => (await node())?.approval === "pending");
+  const approval = await httpJson(port, "POST", "/api/v1/admin/bot-operations", {
+    type: "bot.node.approval.set", operationId: platformId("op_"), nodeId, approved: true, expectedRevision: 0,
+  }, admin.headers);
+  assert.equal(approval.status, 202, approval.text);
+  await waitUntil(async () => (await node())?.capabilities?.multiUserGroups === true);
+  const setAccount = (account, body) => httpJson(port, "POST", `/api/v1/admin/bot-accounts/${account.accountId}`,
+    { nodeId, status: "enabled", ...body }, admin.headers);
+  const memberPolicy = { canCreate: false, limit: 1, permissions: { ...DEFAULT_BOT_ACCOUNT_PERMISSIONS, search: false, multiUserGroups: true },
+    allowedModels: [memberModel], defaultModel: memberModel, quotas: { ...DEFAULT_BOT_ACCOUNT_QUOTAS, maxDailyTurns: 5 } };
+  const ownerPolicy = { canCreate: true, limit: 2, permissions: { ...DEFAULT_BOT_ACCOUNT_PERMISSIONS,
+    search: true, browser: true, connectors: true, enterpriseConnectors: true, intranetConnectors: true, multiUserGroups: true },
+    allowedModels: [ownerModel], defaultModel: ownerModel, quotas: DEFAULT_BOT_ACCOUNT_QUOTAS };
+  for (const [account, policy] of [[owner, ownerPolicy], [member, memberPolicy]]) {
+    const result = await setAccount(account, { ...policy, expectedRevision: 0 });
+    assert.equal(result.status, 200, result.text);
+  }
+  const signedPolicy = () => runtime.admission.getSignedPolicyEnvelope()?.payload;
+  await waitUntil(() => signedPolicy()?.accountPolicies.filter(account => account.permissions.multiUserGroups).length === 2);
+  const createBot = await appCall(port, "POST", PLATFORM_APP_PERSONAL_BOT_OPERATIONS_PATH, { ...owner,
+    body: { operationId: platformId("op_"), type: "create", displayName: "Shared Speaker", avatar: "star:teal" } });
+  assert.equal(createBot.status, 200, createBot.text);
+  const { botId } = createBot.json;
+  await waitUntil(async () => (await appCall(port, "GET", PLATFORM_APP_PERSONAL_BOTS_PATH, owner)).json.bots?.some(bot => bot.botId === botId && bot.state === "ready"));
+  runtime.ledger.setPersonalSettingsProfile(botId, owner.accountId, { expectedRevision: 1,
+    instructions: "Owner Private Instructions Marker", personaPreset: "concise", memoryEnabled: true, inheritAccountMemory: true });
+  for (const [scope, content] of [["account", "Owner L1 Marker"], ["bot", "Owner L2 Marker"]]) {
+    runtime.ledger.memories.upsert({ scope, accountId: owner.accountId, botId, category: "preference",
+      content, pinned: true, source: "explicit", actor: "user" });
+  }
+  runtime.ledger.setUserModel(botId, owner.accountId, ownerModel, [ownerModel]);
+  const privateRead = () => assert.fail("shared execution read a private store");
+  runtime.ledger.getPersonalSettingsProfile = privateRead;
+  runtime.ledger.memories.selectForPrompt = privateRead;
+  runtime.ledger.skills.listByAccount = privateRead;
+  runtime.ledger.skills.getBySlug = privateRead;
+  const groupCall = (account, suffix, body) => appCall(port, body ? "POST" : "GET", `${PLATFORM_APP_BOT_GROUPS_PATH}${suffix}`,
+    { ...account, ...(body ? { body: { ...body, registrationId: account.registrationId } } : {}) });
+  const mustSucceed = result => {
+    assert.ok(result.status >= 200 && result.status < 300, result.text);
+    return result.json;
+  };
+  let { group } = mustSucceed(await groupCall(owner, "", { nodeId, title: "Collaboration fixture", botIds: [botId] }));
+  let { groupId } = group;
+  const issueInvite = async () => {
+    const result = mustSucceed(await groupCall(owner, "/invites", { action: "create", groupId, expectedRevision: group.revision, maxUses: 4 }));
+    group = { ...group, revision: result.revision };
+    return result.token;
+  };
+  const joinGroup = async invite => {
+    const joined = mustSucceed(await groupCall(member, "/join", { token: invite }));
+    group = joined.group;
+    const memberEpoch = group.members.find(row => row.accountId === member.accountId)?.memberEpoch;
+    await waitUntil(() => signedPolicy()?.sharedGroups?.find(row => row.groupId === groupId)?.members
+      .some(row => row.accountId === member.accountId && row.memberEpoch === memberEpoch));
+  };
+  const groupCaps = [BOT_CAP_CORE, BOT_CAP_GROUPS, BOT_CAP_MULTI_USER_GROUPS, BOT_CAP_PERSONAL_SETTINGS, BOT_CAP_DSH_DISPATCH];
+  const connect = async (account, connectResult) => {
+    const client = createWsClient(listening.url);
+    sockets.push(client);
+    await client.waitOpen();
+    const reply = await client.handshake(new BotAppHandshakeClient({ binding: connectResult.binding, lease: connectResult.lease,
+      deviceKeyPair: account.deviceKeyPair, time: () => ({ now: Date.now(), lastTrustedNow: 0, trusted: true }) }), groupCaps);
+    return { client, reply };
+  };
+  const mint = account => appCall(port, "POST", PLATFORM_BOT_GROUP_CONNECT_PATH, { ...account, body: { groupId, registrationId: account.registrationId } });
+  const connectGroup = async account => {
+    let issued;
+    await waitUntil(async () => (issued = await mint(account)).status === 200);
+    const { client, reply } = await connect(account, issued.json);
+    assert.equal(reply.t, "bot/accepted", JSON.stringify(reply));
+    assert.equal(reply.context.botId, BOT_SHARED_GROUP_ANCHOR);
+    assert.equal(reply.context.multiUserGroups, true);
+    assert.deepEqual(reply.context.negotiatedCaps, [BOT_CAP_CORE, BOT_CAP_GROUPS, BOT_CAP_MULTI_USER_GROUPS]);
+    return { client, issued: issued.json };
+  };
+  assert.equal((await mint(member)).status, 403);
+  const invite = await issueInvite();
+  await joinGroup(invite);
+  assert.equal(mustSucceed(await groupCall(member, "")).groups[0].members.find(row => row.accountId === member.accountId).displayName, "Robin Member");
+  const A = (await connectGroup(owner)).client;
+  let B = await connectGroup(member);
+  const rpc = async (client, method, args = {}) => {
+    const result = await client.rpc(`bot/group/${method}`, { groupId, ...args });
+    assert.equal(result.ok, true, JSON.stringify(result));
+    return result.value;
+  };
+  const detail = await rpc(B.client, "get");
+  assert.equal(detail.group.routingMode, "mention_only");
+  for (const [method, args] of [["bot/history", {}], ["bot/memory/list", { scope: "account" }],
+    ["bot/memory/list", { scope: "bot" }], ["bot/personal/settings/get", {}], ["bot/skill/list", {}],
+    ["bot/dsh/connection", { action: "list" }], ["bot/google/connection", { action: "view" }],
+    ["bot/cli/connection", { action: "view", connector: "github" }], ["bot/mcp/connection", { action: "list" }],
+    ["bot/mail/connection", { action: "view", provider: "qq" }], ["bot/computer/status", {}],
+    ["bot/gitlab/connection", { action: "list" }], ["bot/cteam/connection", { action: "view" }],
+    ["bot/obsidian/connection", { action: "view" }], ["bot/group/update", { groupId, expectedRevision: detail.group.revision, routingMode: "all" }],
+    ["bot/group/clear", { groupId }], ["bot/group/delete", { groupId }]]) {
+    const denied = await B.client.rpc(method, args);
+    assert.equal(denied.error?.code, "group/forbidden", JSON.stringify({ method, denied }));
+  }
+  const forged = await B.client.rpc("bot/group/history", { groupId: "grp_foreign" });
+  assert.equal(forged.error?.code, "group/not-found");
+  const locked = await rpc(A, "memory/upsert", { content: "Group Locked Marker", locked: true, pinned: true });
+  const shared = await rpc(B.client, "memory/upsert", { content: "Group Working Marker", pinned: true });
+  assert.equal((await B.client.rpc("bot/group/memory/delete", { groupId, memoryId: locked.item.memoryId })).ok, false);
+  assert.equal((await rpc(B.client, "memory/list")).items.some(item => item.memoryId === shared.item.memoryId), true);
+  const human = await rpc(B.client, "turn/send", { requestId: "plain", text: "Human-only greeting" });
+  const packet = await A.waitForFrame(frame => frame.t === "bot/group/message/created");
+  assert.equal(packet.message.senderId, member.accountId);
+  assert.equal(packet.message.senderName, "Robin Member");
+  assert.equal(packet.message.text, "Human-only greeting");
+  assert.equal((await rpc(B.client, "turn/send", { requestId: "plain", text: "Human-only greeting" })).message.messageId, human.message.messageId);
+  assert.equal(calls.length, 0);
+  assert.equal(runtime.ledger.getAccountDailyUsage(member.accountId).turnsCount, 0);
+  const turn = await rpc(B.client, "turn/send", { requestId: "assistant", text: "Please summarize our plans", mentions: [botId] });
+  const seen = ["chain/started", "turn/started", "turn/delta", "turn/terminal", "chain/terminal"];
+  for (const viewer of [A, B.client]) {
+    for (const type of seen) {
+      const event = await viewer.waitForFrame(frame => frame.chainId === turn.chainId && frame.t === `bot/group/${type}`);
+      if (type === "turn/started") assert.equal(event.model, memberModel);
+      if (type.endsWith("terminal")) assert.equal(event.status, "completed", JSON.stringify(event));
+    }
+  }
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].modelId, memberModel);
+  assert.deepEqual(calls[0].tools, ["bot_skill_read"]);
+  const prompt = JSON.stringify(calls[0].prompt);
+  assert.match(prompt, /Shared Speaker/);
+  assert.match(prompt, /Group Working Marker/);
+  assert.match(prompt, /Human-only greeting/);
+  assert.match(prompt, /Public Checklist Marker/);
+  assert.doesNotMatch(prompt, /Owner Private Instructions Marker|Owner L[12] Marker|Connector Skill Marker|Node Private Baseline Marker/);
+  assert.equal(runtime.ledger.getAccountDailyUsage(owner.accountId).turnsCount, 0);
+  assert.equal(runtime.ledger.getAccountDailyUsage(owner.accountId).tokensUsed, 0);
+  assert.equal(runtime.ledger.getAccountDailyUsage(member.accountId).turnsCount, 1);
+  assert.equal(runtime.ledger.getAccountDailyUsage(member.accountId).tokensUsed, 8);
+  assert.equal(runtime.ledger.getAccountDailyUsage(member.accountId).searchCalls, 0);
+
+  const holdChain = async (viewer, requestId) => {
+    heldSignal = undefined;
+    holdNext = true;
+    const started = await rpc(viewer, "turn/send", { requestId, text: "Keep this response open", mentions: [botId] });
+    await viewer.waitForFrame(frame => frame.t === "bot/group/turn/delta" && frame.chainId === started.chainId);
+    assert.ok(heldSignal && !heldSignal.aborted);
+    return started.chainId;
+  };
+  const awaitRetire = async viewer => {
+    await viewer.waitForFrame(frame => frame.t === "bot/group/changed" && frame.change === "deleted", 4_000);
+    assert.equal((await viewer.waitClose()).code, 1008);
+  };
+  const assertOldLeaseDenied = async (account, issued) => {
+    const { reply } = await connect(account, issued);
+    assert.equal(reply.t, "bot/rejected", JSON.stringify(reply));
+    assert.equal(reply.code, "permission/denied");
+  };
+  const leftChain = await holdChain(B.client, "leave_while_streaming");
+  const startedLeaveAt = Date.now();
+  mustSucceed(await groupCall(member, "/leave", { groupId, expectedRevision: group.revision }));
+  await awaitRetire(B.client);
+  assert.ok(Date.now() - startedLeaveAt < 4000);
+  assert.equal(heldSignal.aborted, true);
+  const stopped = await A.waitForFrame(frame => frame.t === "bot/group/chain/terminal" && frame.chainId === leftChain);
+  assert.notEqual(stopped.status, "completed");
+  assert.equal((await mint(member)).status, 403);
+  await assertOldLeaseDenied(member, B.issued);
+  await joinGroup(invite);
+  await assertOldLeaseDenied(member, B.issued);
+  B = await connectGroup(member);
+  const ownerChain = await holdChain(A, "owner_stream");
+  const forbiddenCancel = await B.client.rpc("bot/group/turn/cancel", { groupId, chainId: ownerChain });
+  assert.ok(forbiddenCancel.ok === false || forbiddenCancel.value.cancelled === false);
+  assert.equal(heldSignal.aborted, false);
+  assert.equal((await rpc(A, "turn/cancel", { chainId: ownerChain })).cancelled, true);
+  await A.waitForFrame(frame => frame.t === "bot/group/chain/terminal" && frame.chainId === ownerChain);
+  await holdChain(B.client, "remove_while_streaming");
+  ({ group } = mustSucceed(await groupCall(owner, "/members/remove", { groupId, accountId: member.accountId, expectedRevision: group.revision })));
+  await awaitRetire(B.client);
+  assert.equal(heldSignal.aborted, true);
+  await assertOldLeaseDenied(member, B.issued);
+  await joinGroup(await issueInvite());
+  B = await connectGroup(member);
+  await holdChain(B.client, "dissolve_while_streaming");
+  mustSucceed(await groupCall(owner, "/dissolve", { groupId, expectedRevision: group.revision }));
+  await Promise.all([awaitRetire(A), awaitRetire(B.client)]);
+  assert.equal(heldSignal.aborted, true);
+  assert.equal(runtime.ledger.groups.getGroup(groupId), null);
+  assert.equal(runtime.ledger.groups.listMessages(groupId, {}).items.length, 0);
+  assert.equal(runtime.ledger.groups.getSummary(groupId), null);
+  assert.equal(runtime.ledger.groups.listMemories({ groupId }).items.length, 0);
+  assert.equal((await mint(member)).status, 403);
+  await assertOldLeaseDenied(member, B.issued);
+  assert.equal(signedPolicy().sharedGroupsExpiresAt - signedPolicy().issuedAt, BOT_SHARED_GROUP_POLICY_TTL_MS);
+
+  ({ group } = mustSucceed(await groupCall(owner, "", { nodeId, title: "Policy fixture", botIds: [botId] })));
+  groupId = group.groupId;
+  const policyInvite = await issueInvite();
+  await joinGroup(policyInvite);
+  const ownerNew = (await connectGroup(owner)).client;
+  B = await connectGroup(member);
+  mustSucceed(await setAccount(member, { ...memberPolicy, expectedRevision: 1, allowedModels: [], defaultModel: null }));
+  await waitUntil(() => signedPolicy()?.accountPolicies.find(row => row.accountId === member.accountId)?.allowedModels.length === 0);
+  B = await connectGroup(member);
+  const callsBeforeNoModel = calls.length;
+  const modelRejected = await rpc(B.client, "turn/send", { requestId: "no_model", text: "Use the owner's model", mentions: [botId] });
+  const deniedModel = await B.client.waitForFrame(frame => frame.t === "bot/group/chain/terminal" && frame.chainId === modelRejected.chainId);
+  assert.equal(deniedModel.error?.code, "turn/model-not-allowed");
+  assert.equal(calls.length, callsBeforeNoModel);
+  mustSucceed(await setAccount(member, { ...memberPolicy, expectedRevision: 2 }));
+  await waitUntil(() => signedPolicy()?.accountPolicies.find(row => row.accountId === member.accountId)?.allowedModels.length === 1);
+  await holdChain(B.client, "policy_revoked_while_streaming");
+  mustSucceed(await setAccount(member, { ...memberPolicy, expectedRevision: 3, permissions: { ...memberPolicy.permissions, multiUserGroups: false } }));
+  await awaitRetire(B.client);
+  assert.equal(heldSignal.aborted, true);
+  assert.equal((await mint(member)).status, 403);
+  await assertOldLeaseDenied(member, B.issued);
+
+  const retiringBotChain = await holdChain(ownerNew, "bot_disabled_while_streaming");
+  assert.ok(calls.at(-1).tools.includes("bot_web_search"));
+  assert.ok(calls.at(-1).tools.includes("bot_read_public_url"));
+  const disableBot = await httpJson(port, "POST", `/admin/users/${owner.accountId}/personal-bots`, new URLSearchParams({
+    csrf: admin.csrf, type: "disable", nodeId, botId, expectedRevision: "1", operationId: platformId("op_"),
+  }).toString(), { ...admin.headers, "Content-Type": "application/x-www-form-urlencoded" });
+  assert.equal(disableBot.status, 303, disableBot.text);
+  await ownerNew.waitForFrame(frame => frame.t === "bot/group/chain/terminal" && frame.chainId === retiringBotChain);
+  assert.equal(heldSignal.aborted, true);
+  assert.equal((await rpc(ownerNew, "get")).members.length, 0);
+  const beforeNoBotChat = calls.length;
+  await rpc(ownerNew, "turn/send", { requestId: "after_bot_removal", text: "Human chat continues" });
+  assert.equal(calls.length, beforeNoBotChat);
+  assert.ok((await rpc(ownerNew, "history")).items.some(message => message.text === "Human chat continues"));
+
+  // Keep the general node policy valid and advance only past the signed group deadline during a control outage.
+  await runtime.platformSync.stop();
+  const now = Date.now();
+  const expiry = signedPolicy().sharedGroupsExpiresAt;
+  assert.ok(expiry > now && expiry < signedPolicy().expiresAt);
+  clockOffset = expiry - now + 1;
+  await runtime.server.enforcePolicyNow();
+  const outage = await ownerNew.waitForFrame(frame => frame.t === "bot/access/revoked");
+  assert.equal(outage.reason, "policy_expired");
+  assert.equal((await ownerNew.waitClose()).code, 1008);
+  assert.equal(runtime.admission.isPolicyFresh(), true, "shared outage leaves the general signed policy valid");
 });

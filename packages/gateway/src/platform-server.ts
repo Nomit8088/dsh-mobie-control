@@ -65,7 +65,7 @@ export function platformServices(store: PlatformStore, fixture?: PlatformControl
   }, (accountId, now, parentOperationId) => {
     control.projectAccountPolicy(now, accountId, parentOperationId);
     activeBots.projectAccountPolicy(now, accountId, parentOperationId);
-  });
+  }, (accountId, now) => activeBots.projectGroupDisplayName(accountId, now));
   return { control, auth, bots: activeBots };
 }
 

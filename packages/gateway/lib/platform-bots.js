@@ -1,9 +1,12 @@
 import { randomBytes } from 'node:crypto';
-import { BOT_MAX_BOTS_PER_NODE, BOT_MAX_MODELS_PER_NODE, BOT_NODE_PRESENCE_MS, BOT_PERSONAL_DEFAULT_AVATAR, BOT_PERSONAL_MAX_PER_ACCOUNT, BOT_PERSONAL_SYNC_BATCH, DEFAULT_BOT_ACCOUNT_PERMISSIONS, DEFAULT_BOT_ACCOUNT_QUOTAS, PLATFORM_CHALLENGE_LIFETIME_MS, PLATFORM_MAX_LIFETIME_MS, PLATFORM_MAX_SIGNED_BYTES, PLATFORM_REPLAY_RETENTION_MS, botAuthEpochsEqual, botCanonicalJson, botNodeControlAckDigestBytes, computeBotBindingId, isBotId, isBotNodeId, isBotPersonalAvatar, isPlatformAccountId, isPlatformBase64url, parseBotAccountPermissions, parseBotAccountQuotas, parseBotBinding, parseBotLease, parseBotLoginRevocation, parseBotNodeControlAckRequest, parseBotNodeHttpChallenge, parseBotNodePolicySnapshot, parseBotNodeRegisterRequest, parseBotNodeReportRequest, parseBotNodeUsageReportRequest, parsePhoneRegistration, platformInteger, platformLeaseExpiresAt, platformRevocationRetainUntil, verifyBotNodeHttpProof, } from '@dsh-mobile/protocol';
+import { BOT_MAX_BOTS_PER_NODE, BOT_MAX_MODELS_PER_NODE, BOT_NODE_PRESENCE_MS, BOT_PERSONAL_DEFAULT_AVATAR, BOT_PERSONAL_MAX_PER_ACCOUNT, BOT_PERSONAL_SYNC_BATCH, BOT_SHARED_GROUP_ANCHOR, BOT_SHARED_GROUP_POLICY_TTL_MS, DEFAULT_BOT_ACCOUNT_PERMISSIONS, DEFAULT_BOT_ACCOUNT_QUOTAS, PLATFORM_CHALLENGE_LIFETIME_MS, PLATFORM_MAX_LIFETIME_MS, PLATFORM_MAX_SIGNED_BYTES, PLATFORM_REPLAY_RETENTION_MS, botAuthEpochsEqual, botCanonicalJson, botNodeControlAckDigestBytes, computeBotBindingId, isBotId, isBotNodeId, isBotPersonalAvatar, isPlatformAccountId, isPlatformBase64url, parseBotAccountPermissions, parseBotAccountQuotas, parseBotBinding, parseBotLease, parseBotLoginRevocation, parseBotNodeControlAckRequest, parseBotNodeHttpChallenge, parseBotNodePolicySnapshot, parseBotNodeRegisterRequest, parseBotNodeReportRequest, parseBotNodeUsageReportRequest, parsePhoneRegistration, platformInteger, platformLeaseExpiresAt, platformRevocationRetainUntil, verifyBotNodeHttpProof, } from '@dsh-mobile/protocol';
+import { PlatformBotGroups } from "./platform-bot-groups.js";
 import { PlatformHttpError, platformId, requirePlatform, sha256 } from "./platform-common.js";
 import { increment, normalizeDisplayAlias, prefixedId } from "./platform-control-helpers.js";
 import { ed25519Fingerprint, verifyEd25519 } from "./platform-signing.js";
 export const BOT_NODE_ALIAS_MAX_LENGTH = 128;
+const SHARED_GROUP_POLICY_RENEWAL_MS = 10_000;
+const SHARED_GROUP_RENEWAL_HISTORY_MS = 5 * 60_000;
 function normalizeAccountPermissions(perms, allowComputer) {
     return {
         search: perms.search,
@@ -14,6 +17,7 @@ function normalizeAccountPermissions(perms, allowComputer) {
         ...(perms.enterpriseConnectors === true ? { enterpriseConnectors: true } : {}),
         ...(perms.intranetConnectors === true ? { intranetConnectors: true } : {}),
         ...(perms.dshDispatch === true ? { dshDispatch: true } : {}),
+        ...(perms.multiUserGroups === true ? { multiUserGroups: true } : {}),
     };
 }
 export function botUtcDayKey(ms) {
@@ -97,6 +101,7 @@ export class PlatformBotProofs {
     }
 }
 export class PlatformBots {
+    groups;
     store;
     control;
     signing;
@@ -106,10 +111,12 @@ export class PlatformBots {
         this.store = store;
         this.control = control;
         this.signing = signing;
-        control.botDsh.setNodeProjection((now, nodeId, restrictive) => {
+        const project = (now, nodeId, restrictive) => {
             this.enqueuePolicy(now, nodeId, 'policy', platformId('op_'), restrictive);
             queueMicrotask(() => this.notifyNode(nodeId));
-        });
+        };
+        this.groups = new PlatformBotGroups(store, project);
+        control.botDsh.setNodeProjection(project);
     }
     get(sql, ...parameters) {
         return this.store.db.prepare(sql).get(...parameters);
@@ -312,12 +319,13 @@ export class PlatformBots {
             packs.push('browser');
         return packs;
     }
-    buildPolicySnapshot(node, revision, now) {
+    buildPolicySnapshot(node, revision, now, allowSharedOverflow = false) {
         const deadline = this.signing ? this.signing.botPolicySigningDeadline() : now + PLATFORM_MAX_LIFETIME_MS;
         const expiresAt = Math.min(now + PLATFORM_MAX_LIFETIME_MS, deadline);
         requirePlatform(expiresAt > now, 'authority/unavailable');
         const catalog = this.nodeCatalog(node.node_id);
         const reportedCaps = catalog?.capabilities;
+        const supportsSharedGroups = reportedCaps?.multiUserGroups === true;
         // Older nodes validate signed policy objects exactly. Do not send new grant keys until a compatible report arrives.
         const supportsConnectorGrants = reportedCaps?.gitlabConnector !== undefined || reportedCaps?.cteamConnector !== undefined ||
             reportedCaps?.obsidianConnector !== undefined;
@@ -328,7 +336,7 @@ export class PlatformBots {
             const parsed = this.parseAccountPolicyRow(row);
             const account = this.account(row.account_id);
             const effectiveStatus = account?.status === 'active' && parsed.status === 'enabled' ? 'enabled' : 'disabled';
-            const { enterpriseConnectors, intranetConnectors, dshDispatch, ...basePermissions } = normalizeAccountPermissions(parsed.permissions, account?.role === 'admin');
+            const { enterpriseConnectors, intranetConnectors, dshDispatch, multiUserGroups, ...basePermissions } = normalizeAccountPermissions(parsed.permissions, account?.role === 'admin');
             const dshHosts = effectiveStatus === 'enabled' && dshDispatch === true && reportedCaps?.dshDispatch === true
                 ? this.control.botDsh.nodeHosts(row.account_id, node.node_id, now) : null;
             const projectedPermissions = {
@@ -336,6 +344,7 @@ export class PlatformBots {
                 ...(supportsConnectorGrants && enterpriseConnectors === true ? { enterpriseConnectors: true } : {}),
                 ...(supportsConnectorGrants && intranetConnectors === true ? { intranetConnectors: true } : {}),
                 ...(dshHosts !== null ? { dshDispatch: true } : {}),
+                ...(supportsSharedGroups && effectiveStatus === 'enabled' && multiUserGroups === true ? { multiUserGroups: true } : {}),
             };
             accountPoliciesById.set(row.account_id, { ...parsed, status: effectiveStatus, permissions: projectedPermissions });
             accountPolicies.push({
@@ -377,28 +386,30 @@ export class PlatformBots {
         const subjectEpochs = [];
         const accountsById = new Map();
         const phonesByAccount = new Map();
-        for (const grant of grantRows) {
-            let account = accountsById.get(grant.account_id);
+        const addSubjects = (accountId, botId, grantEpoch, approvedOnly = false) => {
+            let account = accountsById.get(accountId);
             if (!account) {
-                account = this.account(grant.account_id);
+                account = this.account(accountId);
                 requirePlatform(account, 'authority/unavailable');
-                accountsById.set(grant.account_id, account);
+                accountsById.set(accountId, account);
             }
-            let phones = phonesByAccount.get(grant.account_id);
+            let phones = phonesByAccount.get(accountId);
             if (!phones) {
-                const phoneRows = this.all('SELECT entity FROM platform_control_phones WHERE account_id=? ORDER BY registration_id', grant.account_id);
+                const phoneRows = this.all('SELECT entity FROM platform_control_phones WHERE account_id=? ORDER BY registration_id', accountId);
                 phones = phoneRows.map(r => {
                     const parsed = parsePhoneRegistration(JSON.parse(r.entity));
                     requirePlatform(parsed, 'authority/unavailable');
                     return parsed;
                 });
-                phonesByAccount.set(grant.account_id, phones);
+                phonesByAccount.set(accountId, phones);
             }
             for (const phone of phones) {
+                if (approvedOnly && (phone.approval !== 'approved' || phone.status !== 'enabled'))
+                    continue;
                 subjectEpochs.push({
                     nodeId: node.node_id,
-                    botId: grant.bot_id,
-                    accountId: grant.account_id,
+                    botId,
+                    accountId,
                     registrationId: phone.registrationId,
                     deviceId: phone.deviceId,
                     devicePublicKey: phone.publicKey,
@@ -407,20 +418,27 @@ export class PlatformBots {
                         account: account.account_epoch,
                         node: node.node_epoch,
                         registration: phone.registrationEpoch,
-                        botGrant: grant.grant_epoch,
+                        botGrant: grantEpoch,
                     },
                     accountStatus: account.status === 'active' ? 'active' : 'disabled',
                     registrationStatus: phone.status,
                     registrationApproval: phone.approval,
                 });
             }
-        }
+        };
+        for (const grant of grantRows)
+            addSubjects(grant.account_id, grant.bot_id, grant.grant_epoch);
+        const personalSubjectCount = subjectEpochs.length;
+        const sharedGroups = supportsSharedGroups ? this.groups.policies(node.node_id, node.status === 'revoked') : undefined;
+        const groupAccounts = new Set(sharedGroups?.flatMap(group => group.members.map(member => member.accountId)));
+        for (const accountId of [...groupAccounts].sort())
+            addSubjects(accountId, BOT_SHARED_GROUP_ANCHOR, 1, true);
         const revokedLoginSessions = this.all('SELECT body FROM platform_bot_revocations WHERE node_id=? AND retain_until>? ORDER BY login_session_id', node.node_id, now).map(row => {
             const parsed = parseBotLoginRevocation(JSON.parse(row.body));
             requirePlatform(parsed, 'authority/unavailable');
             return parsed;
         });
-        const snapshot = parseBotNodePolicySnapshot({
+        const baseSnapshot = {
             schemaVersion: 1,
             nodeId: node.node_id,
             policyRevision: revision,
@@ -434,9 +452,31 @@ export class PlatformBots {
             grants,
             subjectEpochs,
             revokedLoginSessions,
-        });
+        };
+        const parseWithinBudget = (input) => {
+            const snapshot = parseBotNodePolicySnapshot(input);
+            if (!snapshot)
+                return null;
+            // Its canonical serialization also caps bytes. An oversized roster can hit that cap
+            // before a size is returned, so let the caller try the base projection in either case.
+            try {
+                return Buffer.byteLength(botCanonicalJson(snapshot)) <= PLATFORM_MAX_SIGNED_BYTES - 8192 ? snapshot : null;
+            }
+            catch (error) {
+                if (error instanceof TypeError)
+                    return null;
+                throw error;
+            }
+        };
+        let snapshot = parseWithinBudget(sharedGroups
+            ? { ...baseSnapshot, sharedGroups, sharedGroupsExpiresAt: Math.min(expiresAt, now + BOT_SHARED_GROUP_POLICY_TTL_MS) }
+            : baseSnapshot);
+        if (!snapshot && sharedGroups && allowSharedOverflow) {
+            // An oversized shared projection must not prevent a restriction from committing. A
+            // snapshot without the group roster or its synthetic subjects suspends shared admission.
+            snapshot = parseWithinBudget({ ...baseSnapshot, subjectEpochs: subjectEpochs.slice(0, personalSubjectCount) });
+        }
         requirePlatform(snapshot, 'authority/unavailable');
-        requirePlatform(Buffer.byteLength(botCanonicalJson(snapshot)) <= PLATFORM_MAX_SIGNED_BYTES - 8192, 'authority/unavailable');
         return snapshot;
     }
     persistPolicySnapshot(snapshot) {
@@ -447,13 +487,13 @@ export class PlatformBots {
         else
             this.run('INSERT INTO platform_bot_node_policies(node_id,revision,body) VALUES(?,?,?)', snapshot.nodeId, snapshot.policyRevision, body);
     }
-    enqueuePolicy(now, nodeId, kind, operationId, restrictive, parentOperationId = null) {
+    enqueuePolicy(now, nodeId, kind, operationId, restrictive, parentOperationId = null, sharedGroupRenewal = false) {
         const node = this.requireNode(nodeId);
         const desiredRevision = increment(node.desired_revision);
         const cursor = increment(node.next_cursor);
         this.run('UPDATE platform_bot_nodes SET desired_revision=?,next_cursor=?,updated_at=? WHERE node_id=?', desiredRevision, cursor, now, nodeId);
         const updatedNode = this.requireNode(nodeId);
-        const snapshot = this.buildPolicySnapshot(updatedNode, desiredRevision, now);
+        const snapshot = this.buildPolicySnapshot(updatedNode, desiredRevision, now, restrictive || sharedGroupRenewal);
         this.persistPolicySnapshot(snapshot);
         const delivery = {
             cursor,
@@ -466,7 +506,17 @@ export class PlatformBots {
         };
         this.run(`INSERT INTO platform_bot_node_outbox(node_id,cursor,operation_id,revision,restrictive,body,ack,parent_operation_id,queued_at,ack_at)
        VALUES(?,?,?,?,?,?,NULL,?,?,NULL)`, nodeId, cursor, operationId, desiredRevision, restrictive ? 1 : 0, botCanonicalJson(delivery), parentOperationId, now);
+        if (sharedGroupRenewal)
+            this.run('INSERT INTO platform_bot_group_policy_renewals VALUES(?,?)', nodeId, cursor);
         return desiredRevision;
+    }
+    checkNodeRevision(node, expected) {
+        if (node.desired_revision === expected)
+            return;
+        const renewals = this.get(`SELECT count(*) AS count FROM platform_bot_group_policy_renewals r
+      JOIN platform_bot_node_outbox o ON o.node_id=r.node_id AND o.cursor=r.cursor
+      WHERE r.node_id=? AND o.revision>?`, node.node_id, expected);
+        requirePlatform(renewals && renewals.count === node.desired_revision - expected, 'revision/conflict');
     }
     approveNode(actorId, input) {
         requirePlatform(prefixedId(input.operationId, 'op_') && isBotNodeId(input.nodeId)
@@ -478,7 +528,7 @@ export class PlatformBots {
             if (replay)
                 return replay;
             const node = this.requireNode(input.nodeId);
-            requirePlatform(node.desired_revision === input.expectedRevision, 'revision/conflict');
+            this.checkNodeRevision(node, input.expectedRevision);
             requirePlatform(node.status !== 'revoked' || !input.approved, 'permission/denied');
             const approval = input.approved ? 'approved' : 'rejected';
             const nextEpoch = increment(node.node_epoch);
@@ -513,10 +563,12 @@ export class PlatformBots {
             if (replay)
                 return replay;
             const node = this.requireNode(input.nodeId);
-            requirePlatform(node.desired_revision === input.expectedRevision, 'revision/conflict');
+            this.checkNodeRevision(node, input.expectedRevision);
             requirePlatform(node.status !== 'revoked' || input.status === 'revoked', 'permission/denied');
             const nextEpoch = increment(node.node_epoch);
             this.run('UPDATE platform_bot_nodes SET status=?,node_epoch=?,updated_at=? WHERE node_id=?', input.status, nextEpoch, now, input.nodeId);
+            if (input.status === 'revoked')
+                this.groups.retireNode(input.nodeId, now);
             this.control.botDsh.reconcile(now, { nodeId: input.nodeId }, true);
             const desiredRevision = this.enqueuePolicy(now, input.nodeId, 'operation', input.operationId, input.status !== 'enabled');
             const record = {
@@ -548,7 +600,7 @@ export class PlatformBots {
             if (replay)
                 return replay;
             const node = this.requireNode(input.nodeId);
-            requirePlatform(node.desired_revision === input.expectedRevision, 'revision/conflict');
+            this.checkNodeRevision(node, input.expectedRevision);
             requirePlatform(node.status !== 'revoked', 'permission/denied');
             const nextEpoch = increment(node.node_epoch);
             this.run('UPDATE platform_bot_nodes SET public_key=?,key_fingerprint=?,node_epoch=?,updated_at=? WHERE node_id=?', input.publicKey, keyFingerprint, nextEpoch, now, input.nodeId);
@@ -598,8 +650,9 @@ export class PlatformBots {
          reported_at=excluded.reported_at`, nodeId, capabilitiesJson, modelsJson, input.reportRevision, now);
         this.run('UPDATE platform_bot_nodes SET last_contact_at=?,updated_at=? WHERE node_id=?', now, now, nodeId);
         if (catalogChanged) {
-            const lostDshDispatch = prev !== undefined
-                && JSON.parse(prev.capabilities_json).dshDispatch === true && input.capabilities.dshDispatch !== true;
+            const previousCapabilities = prev ? JSON.parse(prev.capabilities_json) : null;
+            const lostDshDispatch = previousCapabilities?.dshDispatch === true && input.capabilities.dshDispatch !== true;
+            const lostSharedGroups = previousCapabilities?.multiUserGroups === true && input.capabilities.multiUserGroups !== true;
             if (lostDshDispatch)
                 this.control.botDsh.reconcile(now, { nodeId }, true);
             // Keep registrations' projected capability packs aligned if node browser readiness changed.
@@ -611,7 +664,7 @@ export class PlatformBots {
            WHERE node_id=? AND bot_id IN (SELECT bot_id FROM platform_bot_personal_items WHERE node_id=? AND owner_account_id=?)`, packsJson, nodeId, nodeId, row.account_id);
             }
             if (accountPolicies.length > 0) {
-                this.enqueuePolicy(now, nodeId, 'policy', platformId('op_'), lostDshDispatch);
+                this.enqueuePolicy(now, nodeId, 'policy', platformId('op_'), lostDshDispatch || lostSharedGroups);
                 queueMicrotask(() => this.notifyNode(nodeId));
             }
         }
@@ -669,13 +722,20 @@ export class PlatformBots {
          UNION
          SELECT node_id FROM platform_bot_account_policies WHERE account_id=?
          ORDER BY node_id`, accountId, accountId);
-            for (const { node_id } of nodes) {
-                this.enqueuePolicy(now, node_id, 'policy', platformId('op_'), true, parentOperationId ?? null);
+            const ids = new Set([...nodes.map(node => node.node_id), ...this.groups.reconcileAccount(accountId, now)]);
+            for (const nodeId of ids) {
+                this.enqueuePolicy(now, nodeId, 'policy', platformId('op_'), true, parentOperationId ?? null);
             }
-            return nodes.map(n => n.node_id);
+            return [...ids];
         });
         for (const nodeId of affectedNodes)
             queueMicrotask(() => this.notifyNode(nodeId));
+    }
+    projectGroupDisplayName(accountId, now) {
+        for (const nodeId of this.groups.memberNodes(accountId)) {
+            this.enqueuePolicy(now, nodeId, 'policy', platformId('op_'), false);
+            queueMicrotask(() => this.notifyNode(nodeId));
+        }
     }
     projectPhoneChange(now, accountId, _registrationId, restrictive, parentOperationId) {
         const affectedNodes = this.store.transaction(txNow => {
@@ -722,7 +782,7 @@ export class PlatformBots {
                 this.run('UPDATE platform_bot_nodes SET desired_revision=?,next_cursor=?,updated_at=? WHERE node_id=?', desiredRevision, cursor, now, row.node_id);
                 this.run('INSERT INTO platform_bot_revocations(node_id,login_session_id,retain_until,body) VALUES(?,?,?,?)', row.node_id, loginSessionId, retainUntil, botCanonicalJson(revocation));
                 const updatedNode = this.requireNode(row.node_id);
-                const snapshot = this.buildPolicySnapshot(updatedNode, desiredRevision, now);
+                const snapshot = this.buildPolicySnapshot(updatedNode, desiredRevision, now, true);
                 this.persistPolicySnapshot(snapshot);
                 const delivery = {
                     cursor,
@@ -755,10 +815,17 @@ export class PlatformBots {
     // ---------------------------------------------------------------------------
     // Control long-poll & idempotent ACK
     // ---------------------------------------------------------------------------
+    sharedGroupCompatible(nodeId, snapshot) {
+        if (snapshot.sharedGroups === undefined && !snapshot.accountPolicies.some(policy => policy.permissions.multiUserGroups === true))
+            return true;
+        return this.nodeCatalog(nodeId)?.capabilities.multiUserGroups === true;
+    }
     signOutboxDelivery(nodeId, stored, now) {
         requirePlatform(this.signing, 'authority/unavailable');
         let signedSnapshot = null;
-        if (stored.snapshot) {
+        // On downgrade, let the node consume old cursors without an unsupported payload. A fresh
+        // cumulative policy follows the capability report and preserves ordinary Bot policy changes.
+        if (stored.snapshot && this.sharedGroupCompatible(nodeId, stored.snapshot)) {
             const stableId = `${nodeId}:${stored.snapshot.policyRevision}`;
             if (stored.snapshot.expiresAt <= now) {
                 signedSnapshot = this.signing.cachedBotDelivery('bot-policy', stableId);
@@ -783,6 +850,24 @@ export class PlatformBots {
             snapshot: signedSnapshot,
             revocation: signedRevocation,
         };
+    }
+    sharedGroupPollWait(nodeId, waitMs) {
+        return this.groups.activeOnNode(nodeId) ? Math.min(waitMs, SHARED_GROUP_POLICY_RENEWAL_MS) : waitMs;
+    }
+    pendingRestriction(nodeId, appliedRevision) {
+        const restriction = this.get(`SELECT MAX(revision) AS revision FROM platform_bot_node_outbox
+       WHERE node_id=? AND restrictive=1 AND (ack IS NULL OR (revision>? AND json_extract(ack,'$.status')<>'applied'))`, nodeId, appliedRevision);
+        return restriction?.revision ?? null;
+    }
+    cleanupGroupRenewals(node, now) {
+        const obsolete = this.all(`SELECT o.cursor,o.revision
+      FROM platform_bot_group_policy_renewals r JOIN platform_bot_node_outbox o ON o.node_id=r.node_id AND o.cursor=r.cursor
+      WHERE r.node_id=? AND o.queued_at<=? AND o.cursor<=? AND o.revision NOT IN (?,?) ORDER BY o.cursor LIMIT 100`, node.node_id, now - SHARED_GROUP_RENEWAL_HISTORY_MS, node.consumed_cursor, node.applied_revision, node.desired_revision);
+        for (const { cursor, revision } of obsolete) {
+            this.run('DELETE FROM platform_bot_node_outbox WHERE node_id=? AND cursor=?', node.node_id, cursor);
+            this.run('DELETE FROM platform_bot_node_policies WHERE node_id=? AND revision=?', node.node_id, revision);
+            this.run("DELETE FROM platform_bot_signed_delivery WHERE purpose='bot-policy' AND object_id=?", `${node.node_id}:${revision}`);
+        }
     }
     cleanupRevocations(nodeId, now) {
         this.run(`DELETE FROM platform_bot_revocations WHERE node_id=? AND login_session_id IN (
@@ -809,18 +894,21 @@ export class PlatformBots {
         const node = this.requireNode(nodeId);
         requirePlatform(afterCursor <= node.consumed_cursor, 'revision/conflict');
         this.cleanupRevocations(nodeId, now);
+        this.cleanupGroupRenewals(node, now);
         // Renew expiring or expired applied policy automatically when outbox is drained.
         // An applied policy with no signature in the current delivery cache was signed under
         // trust this Gateway no longer holds (the cache is cleared when trust is rebuilt), so
         // the node cannot verify it: issue a fresh revision instead of waiting for expiry.
         const currentSnapshot = this.appliedSnapshot(nodeId);
         const unsignedUnderCurrentTrust = currentSnapshot !== null && !this.get(`SELECT 1 FROM platform_bot_signed_delivery WHERE purpose='bot-policy' AND object_id=?`, `${nodeId}:${currentSnapshot.policyRevision}`);
-        if (node.next_cursor === node.consumed_cursor &&
-            node.approval === 'approved' &&
-            node.status === 'enabled' &&
-            ((currentSnapshot && (currentSnapshot.expiresAt <= now + 60_000 || unsignedUnderCurrentTrust))
-                || (node.applied_revision === 0 && node.desired_revision === 0))) {
-            this.enqueuePolicy(now, nodeId, 'policy', platformId('op_'), false);
+        if (node.next_cursor === node.consumed_cursor && node.approval === 'approved' && node.status === 'enabled') {
+            const latest = node.desired_revision === node.applied_revision ? currentSnapshot : this.appliedSnapshot(nodeId, node.desired_revision);
+            const sharedGroupRenewal = this.groups.activeOnNode(nodeId)
+                && (!latest || latest.issuedAt + SHARED_GROUP_POLICY_RENEWAL_MS <= now);
+            if (sharedGroupRenewal || (currentSnapshot && (currentSnapshot.expiresAt <= now + 60_000 || unsignedUnderCurrentTrust))
+                || (node.applied_revision === 0 && node.desired_revision === 0)) {
+                this.enqueuePolicy(now, nodeId, 'policy', platformId('op_'), false, null, sharedGroupRenewal);
+            }
         }
         const refreshed = this.requireNode(nodeId);
         const nextRow = this.get('SELECT * FROM platform_bot_node_outbox WHERE node_id=? AND cursor>? ORDER BY cursor LIMIT 1', nodeId, refreshed.consumed_cursor);
@@ -832,8 +920,7 @@ export class PlatformBots {
                 this.run('UPDATE platform_bot_nodes SET delivered_cursor=? WHERE node_id=?', nextRow.cursor, nodeId);
             }
         }
-        const restriction = this.get(`SELECT MAX(revision) AS revision FROM platform_bot_node_outbox
-       WHERE node_id=? AND restrictive=1 AND (ack IS NULL OR (revision>? AND json_extract(ack,'$.status')<>'applied'))`, nodeId, refreshed.applied_revision);
+        const restrictionPendingRevision = this.pendingRestriction(nodeId, refreshed.applied_revision);
         const reconciliation = [];
         if (reconcileOperationIds.length > 0) {
             const requested = this.get(`SELECT * FROM platform_bot_node_outbox
@@ -854,7 +941,7 @@ export class PlatformBots {
             desiredRevision: refreshed.desired_revision,
             appliedRevision: refreshed.applied_revision,
             controlCursor: refreshed.consumed_cursor,
-            restrictionPendingRevision: restriction?.revision ?? null,
+            restrictionPendingRevision,
             deliveries,
             reconciliation,
         };
@@ -884,7 +971,7 @@ export class PlatformBots {
         }
         if (ack.status === 'applied') {
             requirePlatform(ack.resultRevision === stored.desiredRevision, 'revision/conflict');
-            if (stored.snapshot) {
+            if (stored.snapshot && this.sharedGroupCompatible(nodeId, stored.snapshot)) {
                 requirePlatform(stored.snapshot.policyRevision >= node.applied_revision, 'revision/conflict');
                 this.run('UPDATE platform_bot_nodes SET applied_revision=?,policy_issued_at=?,policy_expires_at=?,updated_at=?,last_contact_at=? WHERE node_id=?', stored.snapshot.policyRevision, stored.snapshot.issuedAt, stored.snapshot.expiresAt, now, now, nodeId);
                 this.reconcilePersonalPolicy(stored.snapshot, now);
@@ -1090,16 +1177,21 @@ export class PlatformBots {
            revision=excluded.revision,
            updated_at=excluded.updated_at`, accountId, input.nodeId, input.status, input.canCreate ? 1 : 0, input.limit, permissionsJson, allowedModelsJson, input.defaultModel, quotasJson, revision, now);
             this.control.botDsh.reconcile(now, { accountId }, true);
-            if (existing?.permissions.dshDispatch === true && existing.nodeId !== input.nodeId) {
-                this.enqueuePolicy(now, existing.nodeId, 'policy', platformId('op_'), true);
-                queueMicrotask(() => this.notifyNode(existing.nodeId));
+            const affectedGroupNodes = new Set(this.groups.reconcileAccount(accountId, now));
+            if (existing?.permissions.dshDispatch === true && existing.nodeId !== input.nodeId)
+                affectedGroupNodes.add(existing.nodeId);
+            for (const nodeId of affectedGroupNodes) {
+                if (nodeId === input.nodeId)
+                    continue;
+                this.enqueuePolicy(now, nodeId, 'policy', platformId('op_'), true);
+                queueMicrotask(() => this.notifyNode(nodeId));
             }
             // Keep existing user Bots' registrations projected in sync with the account policy.
             const derivedPacks = this.deriveCapabilityPacks(normalizedPermissions, catalog?.capabilities ?? null);
             this.run(`UPDATE platform_bot_registrations
          SET allowed_models_json=?,capabilities_json=?
          WHERE node_id=? AND bot_id IN (SELECT bot_id FROM platform_bot_personal_items WHERE node_id=? AND owner_account_id=?)`, allowedModelsJson, botCanonicalJson(derivedPacks), input.nodeId, input.nodeId, accountId);
-            const restrictive = input.status !== 'enabled' ||
+            const restrictive = affectedGroupNodes.has(input.nodeId) || input.status !== 'enabled' ||
                 (existing !== null && (existing.allowedModels.some(m => !seenModels.has(m)) ||
                     (existing.permissions.search && !normalizedPermissions.search) ||
                     (existing.permissions.browser && !normalizedPermissions.browser) ||
@@ -1108,7 +1200,8 @@ export class PlatformBots {
                     (Boolean(existing.permissions.computer) && !normalizedPermissions.computer) ||
                     (existing.permissions.enterpriseConnectors === true && !normalizedPermissions.enterpriseConnectors) ||
                     (existing.permissions.intranetConnectors === true && !normalizedPermissions.intranetConnectors) ||
-                    (existing.permissions.dshDispatch === true && !normalizedPermissions.dshDispatch)));
+                    (existing.permissions.dshDispatch === true && !normalizedPermissions.dshDispatch) ||
+                    (existing.permissions.multiUserGroups === true && !normalizedPermissions.multiUserGroups)));
             this.enqueuePolicy(now, input.nodeId, 'operation', platformId('op_'), restrictive);
             this.store.audit(now, 'bot.account.policy.set', actorId, accountId, `${input.nodeId}:${input.status}:create=${input.canCreate ? 1 : 0}:limit=${input.limit}:models=${dedupedModels.length}${normalizedPermissions.computer ? ':computer=1' : ''}`);
             const saved = {
@@ -1137,9 +1230,15 @@ export class PlatformBots {
         this.store.audit(now, `bot.personal.${type}`, actorId, `${row.node_id}:${row.bot_id}`, row.current_operation_id);
     }
     stopPersonalAccess(row, now) {
+        const groupChanged = this.groups.removeBot(row.node_id, row.bot_id, now);
         const grant = this.get(`SELECT * FROM platform_bot_grants WHERE node_id=? AND bot_id=? AND account_id=?`, row.node_id, row.bot_id, row.owner_account_id);
-        if (!grant || grant.status === 'revoked')
-            return row.policy_revision;
+        if (!grant || grant.status === 'revoked') {
+            if (!groupChanged)
+                return row.policy_revision;
+            const revision = this.enqueuePolicy(now, row.node_id, 'operation', platformId('op_'), true, row.current_operation_id);
+            queueMicrotask(() => this.notifyNode(row.node_id));
+            return revision;
+        }
         this.run(`UPDATE platform_bot_grants SET status='revoked',grant_epoch=?,revision=?,updated_at=?
       WHERE node_id=? AND bot_id=? AND account_id=?`, increment(grant.grant_epoch), increment(grant.revision), now, row.node_id, row.bot_id, row.owner_account_id);
         this.run(`UPDATE platform_bot_registrations SET status='disabled' WHERE node_id=? AND bot_id=?`, row.node_id, row.bot_id);
@@ -1422,7 +1521,7 @@ export class PlatformBots {
         });
         return { schemaVersion: 1, bots };
     }
-    evaluateBotAccess(input, now, requireAccessToken) {
+    evaluateConnectionIdentity(input, now, requireAccessToken) {
         const account = this.activeAccount(input.accountId);
         const login = this.login(input.loginSessionId);
         requirePlatform(login?.account_id === input.accountId &&
@@ -1434,6 +1533,10 @@ export class PlatformBots {
         requirePlatform(phone && phone.accountId === input.accountId && phone.deviceId === input.deviceId
             && phone.deviceKeyFingerprint === input.deviceKeyFingerprint, 'permission/denied');
         requirePlatform(phone.approval === 'approved' && phone.status === 'enabled', 'device/not-approved');
+        return { account, login, phone };
+    }
+    evaluateBotAccess(input, now, requireAccessToken) {
+        const { account, login, phone } = this.evaluateConnectionIdentity(input, now, requireAccessToken);
         const node = this.nodeRow(input.nodeId);
         requirePlatform(node && node.approval === 'approved' && node.status === 'enabled', 'permission/denied');
         const policyRow = this.accountPolicyRow(input.accountId);
@@ -1493,10 +1596,35 @@ export class PlatformBots {
         };
     }
     botConnect(input, now) {
+        const { node, bot, snapshot, eligibility } = this.evaluateBotAccess(input, now, true);
+        return this.issueBotConnection(input, node, snapshot, eligibility.authEpoch, eligibility.loginAbsoluteExpiresAt, bot.definition_revision, now);
+    }
+    groupConnect(input, now) {
+        const { account, login, phone } = this.evaluateConnectionIdentity(input, now, true);
+        const { nodeId, groupScope } = this.groups.scope(input.accountId, input.groupId);
+        const node = this.requireNode(nodeId);
+        const snapshot = this.appliedSnapshot(nodeId);
+        requirePlatform(snapshot && snapshot.expiresAt > now && (snapshot.sharedGroupsExpiresAt ?? 0) > now, 'auth/expired');
+        requirePlatform(this.pendingRestriction(nodeId, node.applied_revision) === null, 'permission/denied');
+        const group = snapshot.sharedGroups?.find(group => group.groupId === groupScope.groupId && group.groupEpoch === groupScope.groupEpoch);
+        const member = group?.members.find(member => member.accountId === input.accountId);
+        const policy = snapshot.accountPolicies.find(policy => policy.accountId === input.accountId);
+        const authEpoch = { account: account.account_epoch, node: node.node_epoch, registration: phone.registrationEpoch, botGrant: 1 };
+        const subject = snapshot.subjectEpochs.find(subject => subject.botId === BOT_SHARED_GROUP_ANCHOR
+            && subject.accountId === input.accountId && subject.registrationId === input.registrationId && subject.deviceId === input.deviceId);
+        requirePlatform(snapshot.nodeStatus === 'enabled' && snapshot.nodeApproval === 'approved' && snapshot.nodeEpoch === node.node_epoch
+            && member?.memberEpoch === groupScope.memberEpoch && member.accountEpoch === account.account_epoch
+            && policy?.status === 'enabled' && policy.permissions.multiUserGroups === true
+            && subject?.accountStatus === 'active' && subject.registrationStatus === 'enabled' && subject.registrationApproval === 'approved'
+            && subject.devicePublicKey === phone.publicKey && subject.deviceKeyFingerprint === input.deviceKeyFingerprint
+            && botAuthEpochsEqual(subject.authEpoch, authEpoch)
+            && !snapshot.revokedLoginSessions.some(revocation => revocation.loginSessionId === input.loginSessionId), 'permission/denied');
+        return this.issueBotConnection({ ...input, nodeId, botId: BOT_SHARED_GROUP_ANCHOR }, node, snapshot, authEpoch, login.absolute_expires_at, groupScope.groupEpoch, now, groupScope);
+    }
+    issueBotConnection(input, node, snapshot, authEpoch, loginAbsoluteExpiresAt, definitionRevision, now, groupScope) {
         requirePlatform(this.signing, 'authority/unavailable');
-        const { node, bot, grant, snapshot, eligibility } = this.evaluateBotAccess(input, now, true);
         const leaseId = platformId('lease_');
-        const leaseExpiresAt = Math.min(platformLeaseExpiresAt(now, eligibility.loginAbsoluteExpiresAt), snapshot.expiresAt);
+        const leaseExpiresAt = Math.min(platformLeaseExpiresAt(now, loginAbsoluteExpiresAt), snapshot.expiresAt);
         const lease = parseBotLease({
             schemaVersion: 1,
             nodeId: input.nodeId,
@@ -1507,11 +1635,12 @@ export class PlatformBots {
             leaseId,
             loginSessionId: input.loginSessionId,
             deviceKeyFingerprint: input.deviceKeyFingerprint,
-            authEpoch: eligibility.authEpoch,
+            authEpoch,
             policyRevision: snapshot.policyRevision,
             issuedAt: now,
             expiresAt: leaseExpiresAt,
-            loginAbsoluteExpiresAt: eligibility.loginAbsoluteExpiresAt,
+            loginAbsoluteExpiresAt,
+            ...(groupScope ? { groupScope } : {}),
         });
         requirePlatform(lease, 'authority/unavailable');
         const signedLease = this.signing.signBotLease(lease);
@@ -1524,6 +1653,7 @@ export class PlatformBots {
             registrationId: input.registrationId,
             deviceId: input.deviceId,
             deviceKeyFingerprint: input.deviceKeyFingerprint,
+            ...(groupScope ? { groupScope } : {}),
         };
         const binding = parseBotBinding({
             schemaVersion: 1,
@@ -1534,15 +1664,15 @@ export class PlatformBots {
             tlsSpkiSha256B64: node.tls_spki_sha256_b64,
             nodePublicKey: node.public_key,
             nodeKeyFingerprint: node.key_fingerprint,
-            definitionRevision: bot.definition_revision,
-            grantEpoch: grant.grant_epoch,
+            definitionRevision,
+            grantEpoch: authEpoch.botGrant,
             leaseId,
-            expiresAt: Math.min(leaseExpiresAt, snapshot.expiresAt),
+            expiresAt: leaseExpiresAt,
         });
         requirePlatform(binding, 'authority/unavailable');
         this.run(`INSERT INTO platform_bot_lease_max(node_id,login_session_id,account_id,expires_at) VALUES(?,?,?,?)
        ON CONFLICT(node_id,login_session_id) DO UPDATE SET expires_at=max(expires_at, excluded.expires_at)`, input.nodeId, input.loginSessionId, input.accountId, lease.expiresAt);
-        this.store.audit(now, 'bot.connect', input.accountId, `${input.nodeId}:${input.botId}`, leaseId);
+        this.store.audit(now, groupScope ? 'bot.group.connect' : 'bot.connect', input.accountId, groupScope?.groupId ?? `${input.nodeId}:${input.botId}`, leaseId);
         return {
             schemaVersion: 1,
             binding,

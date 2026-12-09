@@ -2,9 +2,11 @@
 
 ## Unreleased
 
+- 多人协作群消费签名群成员与 Bot 清单。支持群作用域准入、实时真人发言、触发者模型和配额、共享记忆角色门控与退权断流。跨账号群执行只装配公共能力。[群聊架构](../../docs/bot/architecture.md#16-phase-4b-多人协作群)
+
 - 模型目录支持按提供商启用图片模态和思考档位发现，并热更新本地 `models[]`。已连接的 App 可以从 Bot 节点读取新选项，档位保存和回合启动均校验当前目录。[节点部署](../../deploy/bot-runtime/README.md#模型目录与热更新)
 - Phase 4a 单账号 Bot 群聊复用已认证的 `/bot/v1`。新增 `bot/v1/groups` 协商、同节点同所有者准入、群管理、发言链订阅与独立确认。群支持按 `@`、成员顺序或自动路由串行发言，自动路由可在链上限内交接。每个账号在同一节点最多 32 群，每群 8 只 Bot，每链 5 次 Bot 回合。[群聊协议](../../docs/shared/protocol.md#bot-群聊协议)
-- 群台账保存单调消息序号、滚动摘要、带 FTS 的群记忆，以及可在重启后结算的发送请求。清空历史保留记忆与去重记录，删除群级联清理。群回合使用独立的内存工作流，不写个人 Mastra 持久话题。面向 Phase 4b 的内部引擎路径在装配工具前限制为公开资源。[群聊架构](../../docs/bot/architecture.md#15-phase-4a-单账号-bot-群聊)
+- 群台账保存单调消息序号、滚动摘要、带 FTS 的群记忆，以及可在重启后结算的发送请求。清空历史保留记忆与去重记录，删除群级联清理。群回合使用独立的内存工作流，不写个人 Mastra 持久话题。多人群在装配工具前限制为公开资源。[群聊架构](../../docs/bot/architecture.md#15-phase-4a-单账号-bot-群聊)
 
 - Phase 3 Bot 调度 DSH 开发主机：可选 `dshDispatch`（`direct` / `relay`）与 `dshRelay` 配置，能力位 `bot/v1/dsh-dispatch`，单 Bot 开关 `bot/dsh/connection`，模型工具 `bot_dsh_read`、`bot_dsh_dispatch`、`bot_dsh_stop`。派发与停止必须经确认卡片，卡片绑定主机、授权代次、开关修订与目标，执行前再次核实，批准只能使用一次。派发回执通过 `dshDispatches` 下发。无人值守定时任务不挂载 DSH 工具。直连模式在 TLS 握手阶段校验 SPKI pin，反向中继由宿主机脚本 `deploy/bot-runtime/dsh-tailnet-relay.mjs` 承担。[节点部署](../../deploy/bot-runtime/README.md#dsh-开发主机调度可选)
 

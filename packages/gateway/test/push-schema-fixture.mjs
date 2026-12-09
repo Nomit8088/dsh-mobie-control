@@ -1,5 +1,12 @@
 // Reconstruct historical databases from the initialized current schema.
+export function removeBotGroupsSchema(db) {
+  db.exec(`DROP TABLE IF EXISTS platform_bot_group_invites; DROP TABLE IF EXISTS platform_bot_group_bots;
+    DROP TABLE IF EXISTS platform_bot_group_members; DROP TABLE IF EXISTS platform_bot_groups;
+    DROP TABLE IF EXISTS platform_bot_group_policy_renewals;`);
+}
+
 export function removeBotDshSchema(db) {
+  removeBotGroupsSchema(db);
   db.exec('DROP TABLE IF EXISTS platform_bot_host_grants; DROP TABLE IF EXISTS platform_bot_dsh_endpoints;');
 }
 

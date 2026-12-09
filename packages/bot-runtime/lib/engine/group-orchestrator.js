@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
-import { BOT_ERROR_CODES, BOT_GROUP_MAX_CHAIN_REPLIES, BOT_GROUP_MAX_TEXT, BotError, botValueCanonicalJson, toBotWireError, } from "@dsh-mobile/protocol";
+import { BOT_ERROR_CODES, BOT_GROUP_MAX_CHAIN_REPLIES, BOT_GROUP_MAX_TEXT, BotError, botValueCanonicalJson, isBotPersonaPreset, toBotWireError, } from "@dsh-mobile/protocol";
 import { estimateTextTokens } from "../memory-guard.js";
 import { buildDeterministicStageSummary } from "./thread-compactor.js";
 /** Shared groups always charge the triggering account and use only the public tool and memory scope. */
@@ -61,16 +61,20 @@ export class GroupOrchestrator {
             throw new BotError("authority/unavailable");
         this.options.assertAnchor(anchor);
         this.options.assertGroupAccess(anchor, group);
-        if (group.visibilityMode === "multi_account" && args.attachments?.length)
+        const { store } = this.options;
+        const shared = group.visibilityMode === "multi_account";
+        const sharedGroupEpoch = shared ? store.getSharedGroupEpoch(group.groupId) : null;
+        if (shared && (sharedGroupEpoch === null || args.attachments?.length))
             throw new BotError("group/forbidden");
+        const chatOnly = shared && !args.mentions?.length && (group.routingMode === "mention_only"
+            || !store.listMembers(group.groupId).some(member => member.memberKind === "bot"));
         const requestFingerprint = createHash("sha256").update(botValueCanonicalJson({
             text: args.text, mentions: args.mentions ?? [], attachments: args.attachments ?? [],
         })).digest("hex");
-        const { store } = this.options;
         const originalText = args.text.trim() ? args.text : "[附件]";
         const receipt = store.beginChain({
             groupId: group.groupId, chainId: `chain_${randomUUID()}`, requestId: args.requestId,
-            requestFingerprint, expectedRevision: group.revision,
+            requestFingerprint, expectedRevision: group.revision, chatOnly,
             message: { senderKind: "account", senderId: anchor.accountId, senderName, text: originalText,
                 ...(args.mentions?.length ? { mentions: args.mentions } : {}) },
             now: this.options.now(),
@@ -85,8 +89,12 @@ export class GroupOrchestrator {
         };
         if (receipt.kind !== "created")
             return result;
+        if (chatOnly) {
+            this.options.broadcast(group, { t: "bot/group/message/created", groupId: group.groupId, message: receipt.message });
+            return result;
+        }
         const live = {
-            group, record: receipt.record, original: receipt.message, anchor, args, candidates: new Map(),
+            group, record: receipt.record, sharedGroupEpoch, original: receipt.message, anchor, args, candidates: new Map(),
             abort: new AbortController(), retiredBotIds: new Set(), queue: [], plannedBotIds: [],
             seq: 0, attempted: 0, cancelled: false, done: Promise.resolve(),
         };
@@ -102,9 +110,12 @@ export class GroupOrchestrator {
         if (!live || !group)
             return null;
         this.options.assertGroupAccess(viewer, group);
+        if (!this.matchesSharedChain(live, group))
+            return null;
         const turn = live.current;
         return {
-            chainId: live.record.chainId, requestId: live.record.requestId, seq: live.seq,
+            chainId: live.record.chainId, requestId: live.args.requestId, seq: live.seq,
+            ...(live.sharedGroupEpoch === null ? {} : { triggerAccountId: live.record.triggerAccountId }),
             plannedBotIds: live.plannedBotIds, queuedBotIds: live.queue.filter(id => !live.retiredBotIds.has(id)), startedAt: live.record.createdAt,
             ...(turn && !live.abort.signal.aborted && !turn.abort.signal.aborted ? { activeTurn: {
                     ...turn.speaker, text: turn.text,
@@ -112,18 +123,32 @@ export class GroupOrchestrator {
                 } } : {}),
         };
     }
-    isRunning(groupId) { return this.#active.has(groupId); }
-    cancel(groupId, chainId) {
+    isRunning(groupId) {
+        const live = this.#active.get(groupId);
+        return !!live && this.matchesSharedChain(live, live.group);
+    }
+    cancel(groupId, chainId, callerAccountId) {
         const live = this.#active.get(groupId);
         if (!live || live.record.chainId !== chainId || live.abort.signal.aborted)
             return false;
+        if (live.sharedGroupEpoch !== null) {
+            const group = this.options.store.getGroup(groupId);
+            if (!group || !this.matchesSharedChain(live, group) ||
+                (callerAccountId !== live.record.triggerAccountId && callerAccountId !== group.ownerAccountId))
+                return false;
+        }
+        this.cancelChain(live);
+        return true;
+    }
+    cancelChain(live) {
         live.cancelled = true;
         live.queue.length = 0;
         live.abort.abort(new BotError("turn/cancelled"));
-        return true;
     }
     async respondConfirmation(group, viewer, args) {
         this.options.assertGroupAccess(viewer, group);
+        if (group.visibilityMode === "multi_account")
+            throw new BotError("confirm/not-found");
         const live = this.#active.get(group.groupId);
         const turn = live?.current;
         if (!live || live.record.chainId !== args.chainId || !turn || turn.speaker.turnId !== args.turnId
@@ -170,13 +195,14 @@ export class GroupOrchestrator {
     }
     invalidateAccountTools(accountIds) {
         for (const live of this.#active.values()) {
-            if (accountIds.has(live.anchor.accountId))
+            if (live.sharedGroupEpoch === null && accountIds.has(live.anchor.accountId))
                 live.abort.abort(new BotError("permission/denied"));
         }
     }
     retireBot(botId, accountId) {
         for (const live of this.#active.values()) {
-            if (live.anchor.accountId !== accountId)
+            const speakerOwner = live.sharedGroupEpoch === null ? live.anchor.accountId : live.group.ownerAccountId;
+            if (speakerOwner !== accountId)
                 continue;
             const error = new BotError("group/member-invalid");
             if (live.anchor.botId === botId && live.args.attachments?.length)
@@ -189,11 +215,15 @@ export class GroupOrchestrator {
     async close() {
         this.#closed = true;
         const active = [...this.#active.values()];
-        for (const live of active)
-            this.cancel(live.group.groupId, live.record.chainId);
+        for (const live of active) {
+            if (!live.abort.signal.aborted)
+                this.cancelChain(live);
+        }
         await Promise.allSettled(active.map(live => live.done));
     }
     emit(live, frame) {
+        if (!this.matchesSharedChain(live, live.group))
+            return;
         this.options.broadcast(live.group, { ...frame, groupId: live.group.groupId, chainId: live.record.chainId, seq: ++live.seq });
     }
     checkChain(live) {
@@ -221,14 +251,22 @@ export class GroupOrchestrator {
                 throw error;
         }
         const group = this.options.store.getGroup(live.group.groupId);
-        if (!group || group.status !== "active" || group.visibilityMode !== live.group.visibilityMode)
+        if (!group || group.status !== "active" || group.visibilityMode !== live.group.visibilityMode ||
+            !this.matchesSharedChain(live, group))
             throw new BotError("group/forbidden");
         this.options.assertGroupAccess(live.anchor, group);
         return group;
     }
+    matchesSharedChain(live, group) {
+        return live.sharedGroupEpoch === null || this.options.store.getSharedGroupEpoch(group.groupId) === live.sharedGroupEpoch;
+    }
     checkMember(live, access, require) {
         if (live.retiredBotIds.has(access.botId) || !this.options.store.listMembers(live.group.groupId).some(m => m.memberKind === "bot" && m.memberId === access.botId))
             throw new BotError("group/member-invalid");
+        if (live.sharedGroupEpoch !== null && (access.actor.accountId !== live.record.triggerAccountId ||
+            access.actor.scope.accountId !== live.record.triggerAccountId || access.actor.scope.botId !== access.botId)) {
+            throw new BotError("group/member-invalid");
+        }
         this.options.assertSpeaker(access, require);
     }
     checkTurn(live, turn, require) {
@@ -253,7 +291,7 @@ export class GroupOrchestrator {
             }
             const candidates = [...live.candidates.values()];
             const useAuto = group.routingMode === "auto" && !args.mentions?.length;
-            const allowPrivateRouting = group.visibilityMode === "single_account" && group.ownerAccountId === live.anchor.accountId;
+            const allowPrivateRouting = live.sharedGroupEpoch === null && group.ownerAccountId === live.anchor.accountId;
             const routingTimer = new AbortController();
             let botProfiles = allowPrivateRouting ? candidates
                 : candidates.map(({ botId, name, persona }) => ({ botId, name, persona }));
@@ -324,7 +362,8 @@ export class GroupOrchestrator {
                         ...(hint ? { reason: hint } : {}), ...(terminalError ? { error: terminalError } : {}) });
             }
             finally {
-                this.#active.delete(group.groupId);
+                if (this.#active.get(group.groupId) === live)
+                    this.#active.delete(group.groupId);
             }
         }
     }
@@ -337,19 +376,22 @@ export class GroupOrchestrator {
         const signal = AbortSignal.any([live.abort.signal, turn.abort.signal]);
         const assertAccess = (require) => this.checkTurn(live, turn, require);
         const privacy = resolveGroupExecutionPrivacy(group, live.anchor.accountId, access.botId);
+        const shared = group.visibilityMode === "multi_account";
+        const sharedModel = shared ? access.actor.context.selectedModel ?? access.actor.scope.defaultModel : undefined;
         const { store } = this.options;
         let handoffBotId;
         let terminal;
         let outcomeError;
         let started = false;
         try {
-            const context = this.prepareGroupContext(group.groupId, live.original.seq, live.args.text);
+            const context = this.prepareGroupContext(live);
             const handoffIds = allowHandoff ? [...live.candidates.keys()].filter(id => id !== access.botId
                 && !live.queue.includes(id) && !live.retiredBotIds.has(id)) : [];
             const groupContext = {
                 groupId: group.groupId, triggerAccountId: live.anchor.accountId, ownerAccountId: group.ownerAccountId,
                 visibilityMode: group.visibilityMode, quotaMode: group.quotaMode, title: group.title,
                 speakerBotId: access.botId, speakerName: access.name, privacy, ...context,
+                ...(shared && isBotPersonaPreset(access.persona) ? { sharedPersona: access.persona } : {}),
                 members: [...live.candidates.values()].filter(bot => !live.retiredBotIds.has(bot.botId)).map(bot => ({
                     botId: bot.botId, name: bot.name, ...(privacy.personalInstructions && bot.specialty ? { specialty: bot.specialty } : {}),
                 })),
@@ -376,7 +418,8 @@ export class GroupOrchestrator {
             assertAccess();
             for await (const event of this.options.engine.sendTurnStream({
                 ...tools, scope: access.actor.scope, groupContext, signal, assertAccess, turnId, requestId: `group/${turnId}`,
-                text: live.args.text, ...(live.args.attachments?.length ? { attachments: live.args.attachments } : {}),
+                text: live.args.text, ...(sharedModel ? { modelOverride: sharedModel } : {}),
+                ...(live.args.attachments?.length ? { attachments: live.args.attachments } : {}),
             })) {
                 if (event.turnId !== turnId)
                     throw new BotError("turn/failed");
@@ -405,13 +448,17 @@ export class GroupOrchestrator {
                     }
                     case "tool_progress":
                         this.emit(live, { t: "bot/group/tool/progress", ...speaker, toolCallId: event.toolCallId, toolName: event.toolName,
-                            phase: event.phase, ...(event.summary ? { summary: event.summary.slice(0, 2048) } : {}), at: event.at });
+                            phase: event.phase, ...(!shared && event.summary ? { summary: event.summary.slice(0, 2048) } : {}), at: event.at });
                         break;
                     case "confirm_request":
+                        if (shared)
+                            throw new BotError("capability/forbidden");
                         turn.confirmations.set(event.confirmation.confirmId, event.confirmation);
                         this.emit(live, { t: "bot/group/confirm/request", ...speaker, confirmation: event.confirmation });
                         break;
                     case "confirm_closed":
+                        if (shared)
+                            break;
                         turn.confirmations.delete(event.confirmId);
                         this.emit(live, { t: "bot/group/confirm/closed", ...speaker, confirmId: event.confirmId });
                         break;
@@ -424,7 +471,7 @@ export class GroupOrchestrator {
                 this.checkChainAccess(live);
                 this.checkMember(live, access);
                 const finishedAt = this.options.now();
-                const receipts = terminal?.dshDispatches;
+                const receipts = privacy.dshDispatch ? terminal?.dshDispatches : undefined;
                 const message = receipts?.length ? store.appendMessage({ groupId: group.groupId, senderKind: "bot",
                     senderId: access.botId, senderName: access.name, ...(access.avatar ? { senderAvatar: access.avatar } : {}),
                     chainId: live.record.chainId, turnId, replyToMessageId: live.original.messageId, text: "", createdAt: finishedAt,
@@ -438,7 +485,10 @@ export class GroupOrchestrator {
                 throw new BotError("turn/failed");
             if (terminal.status !== "completed")
                 outcomeError = terminal.error ? groupWireError(terminal.error.code) : new BotError("turn/failed").toWire();
-            const { sources, connectorHints, dshDispatches, memoryEvents } = terminal;
+            const sources = shared ? terminal.sources?.filter(source => source.kind === "web") : terminal.sources;
+            const connectorHints = shared ? undefined : terminal.connectorHints;
+            const dshDispatches = shared ? undefined : terminal.dshDispatches;
+            const memoryEvents = shared ? undefined : terminal.memoryEvents;
             const metadata = {
                 ...(sources?.length ? { sources } : {}), ...(connectorHints?.length ? { connectorHints } : {}),
                 ...(dshDispatches?.length ? { dshDispatches } : {}), ...(memoryEvents?.length ? { memoryEvents } : {}),
@@ -470,7 +520,8 @@ export class GroupOrchestrator {
         }
         return outcomeError;
     }
-    prepareGroupContext(groupId, userSeq, query) {
+    prepareGroupContext(live) {
+        const { group: { groupId }, record: { chainId }, original: { seq: userSeq }, args: { text: query } } = live;
         const { store, hotWindowTokens, hotMaxMessages, memoryBudgetTokens, memoryRecallTopK } = this.options;
         const previous = store.getSummary(groupId);
         let throughSeq = previous?.throughSeq ?? 0;
@@ -484,7 +535,8 @@ export class GroupOrchestrator {
             hasMore = page.hasMore;
             for (const message of page.items) {
                 afterSeq = message.seq;
-                if (message.seq === userSeq)
+                // A human post interleaved with this chain becomes context for the next chain.
+                if (message.seq === userSeq || (live.sharedGroupEpoch !== null && message.seq > userSeq && message.chainId !== chainId))
                     continue;
                 const { metadata: _metadata, ...messageText } = message;
                 const cost = estimateTextTokens(message.text) + estimateTextTokens(message.senderName) + 12;

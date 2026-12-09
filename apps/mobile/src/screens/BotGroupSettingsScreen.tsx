@@ -34,14 +34,14 @@ type GroupDraft = Required<BotGroupCreateArgs>;
 type GroupSettings = GroupDraft & { revision: number };
 type GroupRemoval = "bot/group/clear" | "bot/group/delete";
 
-interface MemberChoice {
+export interface MemberChoice {
   botId: string;
   displayName: string;
   avatar?: string | undefined;
   available: boolean;
 }
 
-function ChoiceRow({ label, subtitle, leading, selected, disabled, onPress, role, order }: {
+export function ChoiceRow({ label, subtitle, leading, selected, disabled, onPress, role, order }: {
   label: string;
   subtitle?: string;
   leading?: ReactNode;
@@ -81,7 +81,7 @@ function ChoiceRow({ label, subtitle, leading, selected, disabled, onPress, role
   );
 }
 
-function GroupTitleField({ title, disabled, onChange }: { title: string; disabled: boolean; onChange: (value: string) => void }) {
+export function GroupTitleField({ title, disabled, onChange }: { title: string; disabled: boolean; onChange: (value: string) => void }) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
   return (
@@ -101,15 +101,16 @@ function GroupTitleField({ title, disabled, onChange }: { title: string; disable
   );
 }
 
-function GroupMemberChoices({ members, selectedIds, limit, disabled, onToggle }: {
+export function GroupMemberChoices({ members, selectedIds, limit, minimum = BOT_GROUP_MIN_BOTS, disabled, onToggle }: {
   members: readonly MemberChoice[];
   selectedIds: readonly string[];
   limit: number;
+  minimum?: number;
   disabled: boolean;
   onToggle: (botId: string) => void;
 }) {
   return (
-    <ManagementGroup title={`成员 · ${selectedIds.length} / ${limit}`} hint={`选择同一节点的 ${BOT_GROUP_MIN_BOTS}–${limit} 位个人 Bot。数字表示全员模式的发言顺序。`}>
+    <ManagementGroup title={`发言 Bot · ${selectedIds.length} / ${limit}`} hint={`选择同一节点的 ${minimum}–${limit} 位个人 Bot。数字表示全员模式的发言顺序。`}>
       {members.length ? members.map(member => {
         const order = selectedIds.indexOf(member.botId) + 1;
         return (
@@ -130,11 +131,11 @@ function GroupMemberChoices({ members, selectedIds, limit, disabled, onToggle }:
   );
 }
 
-function GroupReplyOptions({ draft, disabled, maxReplies, onChange }: {
-  draft: GroupDraft;
+export function GroupReplyOptions({ draft, disabled, maxReplies, onChange }: {
+  draft: Pick<GroupDraft, "routingMode" | "maxChainReplies">;
   disabled: boolean;
   maxReplies: number;
-  onChange: (patch: Partial<GroupDraft>) => void;
+  onChange: (patch: Partial<Pick<GroupDraft, "routingMode" | "maxChainReplies">>) => void;
 }) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
@@ -163,13 +164,13 @@ function GroupReplyOptions({ draft, disabled, maxReplies, onChange }: {
   );
 }
 
-function GroupNotice({ message, error = false }: { message: string; error?: boolean }) {
+export function GroupNotice({ message, error = false }: { message: string; error?: boolean }) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
   return <Text accessibilityLiveRegion="polite" style={text(fonts.small, { color: error ? colors.danger : colors.textSecondary })}>{message}</Text>;
 }
 
-function toggleMember(ids: readonly string[], botId: string): readonly string[] {
+export function toggleMember(ids: readonly string[], botId: string): readonly string[] {
   return ids.includes(botId) ? ids.filter(id => id !== botId) : [...ids, botId];
 }
 
@@ -235,7 +236,7 @@ export function BotGroupCreateScreen({ groupController, onClose, onCreated }: {
 
   return (
     <KeyboardViewport>
-      <ManagementPage title="创建群聊" onBack={() => { Keyboard.dismiss(); onClose(); }} columns={false}>
+      <ManagementPage title="创建个人群" onBack={() => { Keyboard.dismiss(); onClose(); }} columns={false}>
         <GroupTitleField title={draft.title} disabled={busy || scope === null} onChange={title => change({ title })} />
         {node ? (
           <>

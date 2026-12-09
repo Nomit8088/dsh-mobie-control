@@ -593,12 +593,19 @@ export class BotPlatformSync {
       capabilities,
       models,
     };
-    const res = await this.authenticatedNodeRequest({
+    const report = (reportBody: BotNodeReportRequest) => this.authenticatedNodeRequest({
       path: PLATFORM_BOT_NODE_REPORT_PATH,
       method: "POST",
       purpose: "bot-node-control",
-      body,
+      body: reportBody,
       signal,
+    });
+    const res = await report(body).catch(error => {
+      if (capabilities.multiUserGroups === undefined || !(error instanceof PlatformSyncHttpError)
+        || error.status !== 400 || error.code !== "request/invalid") throw error;
+      // An older Gateway validates catalog reports as exact records.
+      const { multiUserGroups: _multiUserGroups, ...legacyCapabilities } = capabilities;
+      return report({ ...body, capabilities: legacyCapabilities });
     });
     const parsed = parseBotNodeReportResponse(res.body);
     if (!parsed) throw new BotError("authority/unavailable", "invalid bot-node report response");
@@ -772,6 +779,7 @@ export class BotPlatformSync {
     if (!parsed) {
       throw new BotError("authority/unavailable", "invalid bot-node control poll response");
     }
+    this.#admission.observeSharedRestriction(parsed.restrictionPendingRevision);
     for (const delivery of parsed.deliveries) {
       await this.processDelivery(delivery, signal);
     }

@@ -297,6 +297,7 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
       ...(configuredAppConnectors.has("obsidian") ? { obsidianConnector: true } : {}),
       ...(computerBridge ? { computer: true } : {}),
       ...(dshEnabled ? { dshDispatch: true } : {}),
+      multiUserGroups: true,
     };
   };
 
@@ -582,6 +583,7 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
         ]);
         server.invalidateConnectorContexts(connectorRevocations);
         engine.invalidateScheduledConnectorRuns(connectorRevocations);
+        await server.enforcePolicyNow();
         const cleanup = appConnections?.drainCleanups().catch(error => syncOpts.onSyncError?.(error, "connector-cleanup"));
         for (const revoked of diff.revokedUserBots) {
           await engine.suspendAllForUser(revoked.botId, revoked.accountId);
@@ -615,7 +617,6 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
             computerBridge.revokeLoginSession(loginSessionId, ownerId, "login_revoked");
           }
         }
-        await server.enforcePolicyNow();
         await cleanup;
       },
       onLoginRevoked: async revocation => {

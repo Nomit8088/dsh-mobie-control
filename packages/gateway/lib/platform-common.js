@@ -8,6 +8,7 @@ const errorStatus = {
     'auth/time-untrusted': 503, 'trust/rollback': 503, 'trust/key-conflict': 503, 'trust/stale': 503,
     'authority/signing-unavailable': 503,
     'bot/personal-limit': 409, 'bot/personal-unavailable': 503,
+    'group/invite-invalid': 400, 'group/owner-must-dissolve': 409, 'group/limit-exceeded': 409,
 };
 export class PlatformHttpError extends Error {
     status;

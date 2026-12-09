@@ -1,5 +1,5 @@
 import type { PlatformErrorCode } from '@dsh-mobile/protocol';
-export type GatewayHttpErrorCode = PlatformErrorCode | 'bot/personal-limit' | 'bot/personal-unavailable';
+export type GatewayHttpErrorCode = PlatformErrorCode | 'bot/personal-limit' | 'bot/personal-unavailable' | 'group/invite-invalid' | 'group/owner-must-dissolve' | 'group/limit-exceeded';
 export declare class PlatformHttpError extends Error {
     readonly status: number;
     readonly code: GatewayHttpErrorCode;

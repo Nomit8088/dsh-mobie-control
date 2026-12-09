@@ -46,6 +46,7 @@ function renderCapabilityHint(nodeId, capabilities, active, showComputer = false
         items.push(['Obsidian 连接器', capabilities.obsidianConnector]);
     if (capabilities.dshDispatch !== undefined)
         items.push(['DSH 工作台调度', capabilities.dshDispatch]);
+    items.push(['跨账号 Bot 群聊', capabilities.multiUserGroups === true]);
     const pills = items.map(([label, ready]) => `<span class="pill ${ready ? 'active' : ''}">${escape(label)}：${ready ? '就绪' : '未启用'}</span>`).join(' ');
     return `<div class="status-group" data-node-cap-hint="${escape(nodeId)}"${hiddenAttr}><small class="muted">节点物理能力：</small>${pills}</div>`;
 }
@@ -201,6 +202,7 @@ export function consoleAccountBots(context, accountId, view, options = {}) {
               ${permCheck('permIntranetConnectors', '内网连接器 (intranetConnectors)', '允许连接器访问节点明确放行的内网主机，需同时开启连接器总开关', perms.intranetConnectors === true)}
               ${computerPermHtml}
               ${permCheck('permDshDispatch', 'DSH 工作台调度', '节点须支持调度，固定所有者须在 App 内逐台授权。', perms.dshDispatch === true)}
+              ${permCheck('permMultiUserGroups', '跨账号 Bot 群聊', '允许在支持该能力的托管节点创建群聊和使用邀请加入群聊。', perms.multiUserGroups === true)}
             </div>
           </fieldset>
           <fieldset class="bot-fieldset"><legend>3. 可用模型分配</legend>

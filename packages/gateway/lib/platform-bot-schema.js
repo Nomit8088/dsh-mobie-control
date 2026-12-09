@@ -44,6 +44,72 @@ export const BOT_DSH_SCHEMA = `
   CREATE INDEX platform_bot_host_grants_node ON platform_bot_host_grants(node_id, status);
 `;
 export const BOT_DSH_TABLES = ['platform_bot_dsh_endpoints', 'platform_bot_host_grants'];
+export const BOT_SHARED_GROUP_TABLES = [
+    'platform_bot_groups',
+    'platform_bot_group_members',
+    'platform_bot_group_bots',
+    'platform_bot_group_invites',
+    'platform_bot_group_policy_renewals',
+];
+export const BOT_SHARED_GROUP_SCHEMA = `
+  CREATE TABLE platform_bot_groups (
+    group_id TEXT PRIMARY KEY,
+    node_id TEXT NOT NULL REFERENCES platform_bot_nodes(node_id),
+    owner_account_id TEXT NOT NULL REFERENCES platform_users(account_id),
+    title TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('active','dissolved')),
+    group_epoch INTEGER NOT NULL CHECK (group_epoch > 0),
+    revision INTEGER NOT NULL CHECK (revision > 0),
+    membership_revision INTEGER NOT NULL CHECK (membership_revision > 0),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  ) STRICT;
+  CREATE INDEX platform_bot_groups_node ON platform_bot_groups(node_id, status, group_id);
+
+  CREATE TABLE platform_bot_group_members (
+    group_id TEXT NOT NULL REFERENCES platform_bot_groups(group_id),
+    account_id TEXT NOT NULL REFERENCES platform_users(account_id),
+    role TEXT NOT NULL CHECK (role IN ('owner','member')),
+    status TEXT NOT NULL CHECK (status IN ('active','left','removed')),
+    member_epoch INTEGER NOT NULL CHECK (member_epoch > 0),
+    removed_revision INTEGER CHECK (removed_revision > 0),
+    joined_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (group_id, account_id)
+  ) STRICT;
+  CREATE INDEX platform_bot_group_members_account ON platform_bot_group_members(account_id, status, group_id);
+
+  CREATE TABLE platform_bot_group_bots (
+    group_id TEXT NOT NULL REFERENCES platform_bot_groups(group_id),
+    bot_id TEXT NOT NULL,
+    owner_account_id TEXT NOT NULL REFERENCES platform_users(account_id),
+    sort_order INTEGER NOT NULL CHECK (sort_order >= 0),
+    status TEXT NOT NULL CHECK (status IN ('active','removed')),
+    PRIMARY KEY (group_id, bot_id)
+  ) STRICT;
+  CREATE INDEX platform_bot_group_bots_bot ON platform_bot_group_bots(bot_id, status, group_id);
+
+  CREATE TABLE platform_bot_group_invites (
+    invite_id TEXT PRIMARY KEY,
+    group_id TEXT NOT NULL REFERENCES platform_bot_groups(group_id),
+    token_hash TEXT NOT NULL UNIQUE,
+    created_by_account_id TEXT NOT NULL REFERENCES platform_users(account_id),
+    max_uses INTEGER NOT NULL CHECK (max_uses > 0),
+    used_count INTEGER NOT NULL DEFAULT 0 CHECK (used_count >= 0 AND used_count <= max_uses),
+    expires_at INTEGER NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('active','revoked','expired')),
+    issued_revision INTEGER NOT NULL CHECK (issued_revision > 0),
+    created_at INTEGER NOT NULL
+  ) STRICT;
+  CREATE INDEX platform_bot_group_invites_group ON platform_bot_group_invites(group_id, invite_id);
+
+  CREATE TABLE platform_bot_group_policy_renewals (
+    node_id TEXT NOT NULL,
+    cursor INTEGER NOT NULL,
+    PRIMARY KEY (node_id, cursor),
+    FOREIGN KEY (node_id, cursor) REFERENCES platform_bot_node_outbox(node_id, cursor) ON DELETE CASCADE
+  ) STRICT;
+`;
 export const BOT_MANAGEMENT_TABLES = [
     'platform_bot_node_catalogs',
     'platform_bot_account_policies',

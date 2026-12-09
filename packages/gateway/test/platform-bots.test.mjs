@@ -11,6 +11,15 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import {
   BOT_MIN_APP_VERSION,
+  BOT_SHARED_GROUP_ANCHOR,
+  BOT_SHARED_GROUP_INVITE_TTL_MS,
+  BOT_SHARED_GROUP_POLICY_TTL_MS,
+  PLATFORM_APP_BOT_GROUPS_PATH,
+  PLATFORM_APP_PROFILE_NAME_PATH,
+  PLATFORM_BOT_GROUP_CONNECT_PATH,
+  parseAppBotGroupsResponse,
+  parseBotSharedGroupInvitesResponse,
+  parseBotSharedGroupResult,
   BOT_NODE_IDENTITY_HEADER,
   BOT_NODE_POLL_HEADER,
   BOT_NODE_PROOF_HEADER,
@@ -72,7 +81,7 @@ import { wholeDomainConsent } from '../src/platform-fixed-domain.ts';
 import { platformServices, startPlatform } from '../src/platform-server.ts';
 import { PlatformSigning, ed25519Fingerprint, verifyEd25519 } from '../src/platform-signing.ts';
 import { PlatformStore } from '../src/platform-store.ts';
-import { removeBotDshSchema, removeBotSchema } from './push-schema-fixture.mjs';
+import { removeBotDshSchema, removeBotGroupsSchema, removeBotSchema } from './push-schema-fixture.mjs';
 
 const origin = 'https://bot-platform.fixture.example.com';
 const hostHeader = new URL(origin).host;
@@ -276,7 +285,7 @@ async function createAndActivateAppUser(port, adminWeb, username, password) {
   };
 }
 
-test('Schema v11->v18 migration preserves accounts, drops single-key keysets and legacy connection tables', async t => {
+test('Schema v11->v19 migration preserves accounts, drops single-key keysets and legacy connection tables', async t => {
   const root = mkdtempSync(join(tmpdir(), 'cetus-bot-v15-migrate-'));
   t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
 
@@ -335,7 +344,7 @@ test('Schema v11->v18 migration preserves accounts, drops single-key keysets and
 
   const checkDb = new DatabaseSync(dbPath, { readOnly: true });
   try {
-    assert.equal(checkDb.prepare('PRAGMA user_version').get().user_version, 18);
+    assert.equal(checkDb.prepare('PRAGMA user_version').get().user_version, 19);
     assert.equal(checkDb.prepare('SELECT count(*) AS n FROM platform_users').get().n, 1);
     assert.equal(checkDb.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE name IN ('platform_trust','platform_keysets','platform_bot_trust','platform_bot_keysets','platform_bot_personal_nodes','platform_bot_personal_accounts','platform_connections','platform_connection_grants','platform_connection_attempts')").get().n, 0);
     assert.equal(checkDb.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE type='table' AND name IN ('platform_bot_node_catalogs','platform_bot_account_policies','platform_bot_account_usage')").get().n, 3);
@@ -1136,7 +1145,7 @@ test('Schema v16->v17 drops legacy Gateway connector tables and keeps connectors
 
   const checkDb = new DatabaseSync(dbPath, { readOnly: true });
   try {
-    assert.equal(checkDb.prepare('PRAGMA user_version').get().user_version, 18);
+    assert.equal(checkDb.prepare('PRAGMA user_version').get().user_version, 19);
     assert.equal(checkDb.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE type='table' AND name IN ('platform_connections','platform_connection_grants','platform_connection_attempts')").get().n, 0);
   } finally {
     checkDb.close();
@@ -1690,4 +1699,352 @@ test('Bot DSH grants use owner device PoP and CAS, project only approved hosts, 
   assert.deepEqual((await appDirectory(owner)).json.hosts[0], { ...hostLabel, status: 'revoked', grantEpoch: 14, revision: 14 });
   assert.equal((await host.nextHostPolicy()).policy.payload.botHostGrants, undefined);
   assert.equal((await drainNode()).accountPolicies.find(x => x.accountId === owner.accountId).dshHosts, undefined);
+});
+
+
+test('shared Bot groups enforce membership, one-time invitations, moderation, and rolling signed policy', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'cetus-shared-bots-'));
+  const dbPath = join(root, 'authority', 'platform.sqlite');
+  const witnessPath = join(root, 'witness', 'platform.sqlite');
+  const signingKey = pemKey(generateKeyPairSync('ed25519'));
+  const baseNow = Date.now();
+  let now = baseNow;
+  const options = { dbPath, witnessPath, origin, clock: { wall: () => now, monotonic: () => now - baseNow } };
+  const initial = new PlatformStore({ ...options, initialize: true });
+  const { auth, bots } = platformServices(initial, undefined, new PlatformSigning(initial, signingKey));
+  const adminToken = auth.bootstrap('admin', 'Fixture Admin').token;
+  const nodeKey = generateKeyPairSync('ed25519');
+  const nodeId = `bn_${'4'.repeat(32)}`;
+  bots.registerNode({ schemaVersion: 1, nodeId, publicKey: rawKey(nodeKey.publicKey), displayName: 'Shared Node',
+    transport: 'public-wss', endpoint: 'wss://bots.example.com/bot/v1', tlsSpkiSha256B64: null, runtimeVersion: '0.1.0' });
+  const legacyAccounts = initial.db.prepare('SELECT * FROM platform_users').all();
+  const legacyNodes = initial.db.prepare('SELECT * FROM platform_bot_nodes').all();
+  const legacyIssuer = initial.issuer;
+  removeBotGroupsSchema(initial.db);
+  initial.db.exec('PRAGMA user_version=18');
+  initial.close();
+  const migrated = new PlatformStore(options);
+  assert.equal(migrated.issuer, legacyIssuer);
+  assert.equal(migrated.db.prepare('PRAGMA user_version').get().user_version, 19);
+  assert.deepEqual(migrated.db.prepare('SELECT * FROM platform_users').all(), legacyAccounts);
+  assert.deepEqual(migrated.db.prepare('SELECT * FROM platform_bot_nodes').all(), legacyNodes);
+  for (const table of ['platform_bot_groups', 'platform_bot_group_members', 'platform_bot_group_bots', 'platform_bot_group_invites']) {
+    assert.equal(migrated.db.prepare(`SELECT count(*) AS count FROM ${table}`).get().count, 0);
+  }
+  migrated.close();
+
+  const server = await startPlatform({ ...options, signingKey, port: 0, trustPlannerIntervalMs: 0 });
+  const db = new DatabaseSync(dbPath);
+  t.after(async () => {
+    db.close();
+    await server.close();
+    rmSync(root, { recursive: true, force: true });
+  });
+  const csrfPre = await sendHttp(server.port, 'GET', '/api/v1/auth/web-csrf');
+  assert.equal((await sendHttp(server.port, 'POST', '/api/v1/auth/activate', { token: adminToken, password: 'AdminPassword123!' }, {
+    Origin: origin, Cookie: csrfPre.headers['set-cookie'][0].split(';')[0], 'X-CSRF-Token': csrfPre.json.csrf,
+  })).status, 200);
+  const admin = await loginWebAdmin(server.port, 'admin', 'AdminPassword123!');
+  const alice = await createAndActivateAppUser(server.port, admin, 'alice', 'AliceFixture123!');
+  const bob = await createAndActivateAppUser(server.port, admin, 'bob', 'BobFixture123!');
+  const carol = await createAndActivateAppUser(server.port, admin, 'carol', 'CarolFixture123!');
+  const carolWeb = await loginWebAdmin(server.port, carol.username, 'CarolFixture123!');
+  const app = (user, method, path, body) => appRequest(server.port, method, path, { ...user, body });
+  const groupPath = PLATFORM_APP_BOT_GROUPS_PATH;
+  const mutate = (user, suffix, body) => app(user, 'POST', groupPath + suffix, { ...body, registrationId: user.registrationId });
+  const list = async user => {
+    const response = await app(user, 'GET', groupPath);
+    assert.equal(response.status, 200, response.text);
+    const parsed = parseAppBotGroupsResponse(response.json);
+    assert.ok(parsed);
+    return parsed;
+  };
+  const connect = (user, groupId) => app(user, 'POST', PLATFORM_BOT_GROUP_CONNECT_PATH, { groupId, registrationId: user.registrationId });
+  const node = (method, path, options) => botNodeRequest(server.port, method, path, { nodeId, nodeKey, ...options });
+  const adminNode = (type, details) => sendHttp(server.port, 'POST', '/api/v1/admin/bot-operations', {
+    type, operationId: platformId('op_'), nodeId, ...details,
+  }, admin.headers);
+  assert.equal((await adminNode('bot.node.approval.set', { approved: true, expectedRevision: 0 })).status, 202);
+  const models = [{ id: 'mock/model', displayName: 'Mock', providerId: 'mock', inputModalities: ['text'], source: 'config' }];
+  const capabilities = { webSearch: true, webRead: true, browser: false, schedules: false, googleConnector: false };
+  const report = (reportRevision, supported) => node('POST', PLATFORM_BOT_NODE_REPORT_PATH, {
+    body: { schemaVersion: 1, reportRevision, capabilities: { ...capabilities, ...(supported ? { multiUserGroups: true } : {}) }, models },
+  });
+  const policy = (user, expectedRevision, multiUserGroups, status = 'enabled') => sendHttp(server.port, 'POST',
+    `/api/v1/admin/bot-accounts/${user.accountId}`, { nodeId, status, canCreate: user === alice, limit: 1,
+      permissions: { ...DEFAULT_BOT_ACCOUNT_PERMISSIONS, multiUserGroups }, allowedModels: ['mock/model'], defaultModel: 'mock/model',
+      quotas: DEFAULT_BOT_ACCOUNT_QUOTAS, expectedRevision }, admin.headers);
+  assert.equal((await report(1, false)).status, 200);
+  assert.equal((await policy(alice, 0, true)).status, 200);
+  assert.equal((await policy(bob, 0, true)).status, 200);
+  assert.equal((await policy(carol, 0, false)).status, 200);
+  const bundle = (await sendHttp(server.port, 'GET', PLATFORM_TRUST_KEYS_PATH)).json;
+  const keyset = trustEffectiveKeyset(bootstrapTrust(bundle, { issuer: bundle.keyset.issuer, verify: verifyEd25519 }).value);
+  let cursor = 0;
+  const poll = (waitMs = 0) => node('GET', PLATFORM_BOT_NODE_CONTROL_PATH, { poll: { afterCursor: cursor, reconcileOperationIds: [], waitMs } });
+  const apply = async response => {
+    assert.equal(response.status, 200, response.text);
+    const delivery = response.json.deliveries[0];
+    if (!delivery) return null;
+    let snapshot = null;
+    if (delivery.snapshot) {
+      const signed = verifyBotSigned(delivery.snapshot, { purpose: 'bot-policy', issuer: keyset.issuer,
+        audience: { kind: 'bot-node', nodeId }, keyset, time: { now, lastTrustedNow: now, trusted: true }, verify: verifyEd25519 });
+      assert.equal(signed.ok, true, JSON.stringify(signed));
+      snapshot = signed.value.payload;
+    }
+    const ackFields = { operationId: delivery.operationId, status: 'applied', resultRevision: delivery.desiredRevision,
+      controlCursor: delivery.cursor, error: null };
+    const ack = await node('POST', PLATFORM_BOT_NODE_CONTROL_ACKS_PATH, {
+      body: { ...ackFields, resultDigest: sha256(botNodeControlAckDigestBytes(nodeId, delivery.desiredRevision, ackFields)) },
+    });
+    assert.equal(ack.status, 200, ack.text);
+    cursor = delivery.cursor;
+    return snapshot;
+  };
+  const drain = async () => {
+    let latest;
+    for (let counter = 0; counter < 16; counter++) {
+      const response = await poll();
+      assert.equal(response.status, 200, response.text);
+      if (!response.json.deliveries.length) return latest;
+      latest = await apply(response) ?? latest;
+    }
+    assert.fail('Bot outbox failed to drain');
+  };
+  const unsupported = await drain();
+  assert.ok(unsupported.accountPolicies.every(item => !Object.hasOwn(item.permissions, 'multiUserGroups')));
+  assert.equal(unsupported.sharedGroups, undefined);
+  assert.deepEqual(await list(alice), { schemaVersion: 1, canCreate: false, canJoin: false, groups: [] });
+  assert.equal((await report(2, true)).status, 200);
+  const botOperation = platformId('op_');
+  const createBot = await app(alice, 'POST', PLATFORM_APP_PERSONAL_BOT_OPERATIONS_PATH, {
+    operationId: botOperation, type: 'create', displayName: 'Owner Bot', avatar: 'star:teal',
+  });
+  assert.equal(createBot.status, 200, createBot.text);
+  const botId = createBot.json.botId;
+  assert.equal((await node('POST', PLATFORM_BOT_NODE_PERSONAL_SYNC_PATH, { body: { schemaVersion: 1, acknowledgements: [{
+    operationId: botOperation, botId, revision: 1, status: 'applied', error: null,
+    descriptor: { botId, displayName: 'Owner Bot', description: '', avatar: 'star:teal', status: 'enabled',
+      definitionRevision: 1, allowedModels: ['mock/model'], capabilityPacks: ['core'] },
+  }] } })).status, 200);
+  await drain();
+  assert.equal((await list(alice)).canCreate, true);
+  assert.deepEqual(await list(bob), { schemaVersion: 1, canCreate: false, canJoin: true, groups: [] });
+  assert.equal((await mutate(bob, '', { nodeId, title: 'Out of scope', botIds: [botId] })).status, 403);
+  assert.equal((await mutate(alice, '', { nodeId, title: 'Private title', botIds: [BOT_SHARED_GROUP_ANCHOR] })).status, 400);
+  const created = await mutate(alice, '', { nodeId, title: 'Private title', botIds: [botId] });
+  assert.equal(created.status, 200, created.text);
+  const { group: { groupId } } = parseBotSharedGroupResult(created.json);
+  assert.equal((await connect(bob, groupId)).status, 403);
+  const invite = await mutate(alice, '/invites', { groupId, action: 'create', expectedRevision: 1, maxUses: 2 });
+  assert.equal(invite.status, 200, invite.text);
+  const { token, revision, invites: [inviteMeta] } = parseBotSharedGroupInvitesResponse(invite.json);
+  assert.ok(token);
+  assert.deepEqual({ ...db.prepare('SELECT token_hash,status FROM platform_bot_group_invites').get() }, { token_hash: sha256(token), status: 'active' });
+  assert.equal((await mutate(alice, '/update', { groupId, expectedRevision: 1, title: 'Stale' })).json.error, 'revision/conflict');
+  const noLeak = await mutate(carol, '/join', { token });
+  const badToken = await mutate(carol, '/join', { token: 'not a token' });
+  assert.deepEqual(noLeak.json, badToken.json);
+  assert.equal(noLeak.json.error, 'group/invite-invalid');
+  assert.equal((await mutate(bob, '/invites', { groupId, action: 'list' })).status, 403);
+  const joined = await mutate(bob, '/join', { token });
+  assert.equal(joined.status, 200, joined.text);
+  const joinedGroup = parseBotSharedGroupResult(joined.json).group;
+  const memberEpoch = joinedGroup.members.find(member => member.accountId === bob.accountId).memberEpoch;
+  assert.equal(joinedGroup.revision, revision + 1);
+  assert.equal((await mutate(alice, '/leave', { groupId, expectedRevision: joinedGroup.revision })).json.error, 'group/owner-must-dissolve');
+  assert.equal((await mutate(bob, '/dissolve', { groupId, expectedRevision: joinedGroup.revision })).status, 403);
+  const firstSnapshot = await drain();
+  assert.equal(firstSnapshot.sharedGroupsExpiresAt - firstSnapshot.issuedAt, BOT_SHARED_GROUP_POLICY_TTL_MS);
+  assert.ok(firstSnapshot.expiresAt > firstSnapshot.sharedGroupsExpiresAt);
+  assert.equal(firstSnapshot.sharedGroups[0].members.length, 2);
+  assert.equal(firstSnapshot.subjectEpochs.filter(subject => subject.botId === BOT_SHARED_GROUP_ANCHOR).length, 2);
+  assert.ok(firstSnapshot.subjectEpochs.filter(subject => subject.botId === BOT_SHARED_GROUP_ANCHOR).every(subject => subject.authEpoch.botGrant === 1));
+  assert.ok(firstSnapshot.bots.every(bot => bot.botId !== BOT_SHARED_GROUP_ANCHOR));
+  assert.ok(firstSnapshot.grants.every(grant => grant.botId !== BOT_SHARED_GROUP_ANCHOR));
+  const session = await connect(bob, groupId);
+  assert.equal(session.status, 200, session.text);
+  const scoped = parseBotConnectResponse(session.json);
+  assert.ok(scoped);
+  assert.equal(scoped.binding.botId, BOT_SHARED_GROUP_ANCHOR);
+  assert.deepEqual(scoped.binding.groupScope, { groupId, groupEpoch: 1, memberEpoch });
+  assert.deepEqual(scoped.lease.payload.groupScope, scoped.binding.groupScope);
+  assert.ok(scoped.lease.payload.expiresAt > firstSnapshot.sharedGroupsExpiresAt);
+  const personal = await app(alice, 'POST', PLATFORM_BOT_CONNECT_PATH, { nodeId, botId, registrationId: alice.registrationId });
+  assert.ok(parseBotConnectResponse(personal.json));
+  assert.equal(personal.json.binding.groupScope, undefined);
+  assert.equal((await app(bob, 'POST', PLATFORM_BOT_CONNECT_PATH, { nodeId, botId, registrationId: bob.registrationId })).status, 403);
+  now += 10_000;
+  const renewal = await apply(await poll());
+  assert.equal(renewal.issuedAt, now);
+  assert.deepEqual(renewal.sharedGroups, firstSnapshot.sharedGroups);
+  assert.ok(renewal.policyRevision > firstSnapshot.policyRevision);
+  assert.equal((await poll()).json.deliveries.length, 0);
+  now += BOT_SHARED_GROUP_POLICY_TTL_MS + 1;
+  assert.equal((await connect(bob, groupId)).json.error, 'auth/expired');
+  assert.equal((await app(alice, 'POST', PLATFORM_BOT_CONNECT_PATH, { nodeId, botId, registrationId: alice.registrationId })).status, 200);
+  await drain();
+  const rename = await app(bob, 'POST', PLATFORM_APP_PROFILE_NAME_PATH, { displayName: 'Bob Renamed' });
+  assert.equal(rename.status, 400, rename.text);
+  const renamed = await appRequest(server.port, 'POST', PLATFORM_APP_PROFILE_NAME_PATH, {
+    ...bob, registrationId: null, body: { displayName: 'Bob Renamed' },
+  });
+  assert.equal(renamed.status, 200, renamed.text);
+  const renamedPolicy = await drain();
+  assert.equal(renamedPolicy.sharedGroups[0].members.find(member => member.accountId === bob.accountId).displayName, 'Bob Renamed');
+  assert.equal(renamedPolicy.sharedGroups[0].membershipRevision, joinedGroup.membershipRevision);
+  const wait = poll(25_000);
+  await delay(50);
+  const removed = await mutate(alice, '/members/remove', { groupId, accountId: bob.accountId, expectedRevision: joinedGroup.revision });
+  assert.equal(removed.status, 200, removed.text);
+  const restriction = await wait;
+  assert.ok(restriction.json.restrictionPendingRevision);
+  assert.equal((await connect(bob, groupId)).status, 403);
+  const restrictedSnapshot = await apply(restriction);
+  assert.equal(restrictedSnapshot.sharedGroups[0].members.length, 1);
+  assert.equal((await mutate(bob, '/join', { token })).json.error, 'group/invite-invalid');
+  const newInvite = await mutate(alice, '/invites', { groupId, action: 'create', expectedRevision: removed.json.group.revision });
+  assert.equal(newInvite.status, 200, newInvite.text);
+  const rejoined = await mutate(bob, '/join', { token: newInvite.json.token });
+  assert.equal(rejoined.status, 200, rejoined.text);
+  const newMemberEpoch = rejoined.json.group.members.find(member => member.accountId === bob.accountId).memberEpoch;
+  assert.ok(newMemberEpoch > memberEpoch);
+  await drain();
+  assert.notEqual((await connect(bob, groupId)).json.binding.bindingId, scoped.binding.bindingId);
+  assert.equal((await mutate(bob, '/join', { token: newInvite.json.token })).json.error, 'group/invite-invalid');
+  const inviteState = await mutate(alice, '/invites', { groupId, action: 'list' });
+  assert.equal(inviteState.json.token, undefined);
+  assert.deepEqual(inviteState.json.invites.find(invite => invite.inviteId === inviteMeta.inviteId), { ...inviteMeta, usedCount: 1 });
+  assert.deepEqual(inviteState.json.invites.find(invite => invite.inviteId !== inviteMeta.inviteId), {
+    ...newInvite.json.invites.find(invite => invite.inviteId !== inviteMeta.inviteId), usedCount: 1, status: 'expired',
+  });
+  assert.equal((await policy(bob, 1, false)).status, 200);
+  assert.equal((await connect(bob, groupId)).status, 403);
+  assert.equal(db.prepare('SELECT status FROM platform_bot_group_members WHERE account_id=?').get(bob.accountId).status, 'removed');
+  assert.equal((await policy(bob, 2, true)).status, 200);
+  assert.deepEqual((await list(bob)).groups, []);
+  const enabled = await drain();
+
+  now += 301_000;
+  const retainedRenewal = await apply(await poll());
+  assert.equal(retainedRenewal.issuedAt, now);
+  assert.equal(db.prepare('SELECT count(*) AS count FROM platform_bot_group_policy_renewals').get().count, 1,
+    'obsolete renewal history is pruned after the current policy has superseded it');
+  assert.equal(db.prepare('SELECT count(*) AS count FROM platform_bot_node_policies WHERE revision=?').get(renewal.policyRevision).count, 0);
+  assert.equal((await adminNode('bot.node.status.set', { status: 'disabled', expectedRevision: enabled.policyRevision })).status, 202);
+  assert.equal((await connect(alice, groupId)).status, 403);
+  const pausedDirectory = await list(alice);
+  assert.deepEqual(pausedDirectory.groups.map(group => group.groupId), [groupId]);
+  assert.equal(pausedDirectory.canCreate, false);
+  assert.equal(pausedDirectory.canJoin, false);
+  const pausedTitle = await mutate(alice, '/update', { groupId, expectedRevision: pausedDirectory.groups[0].revision, title: 'Private title while paused' });
+  assert.equal(pausedTitle.status, 200, pausedTitle.text);
+  const pausedInvite = await mutate(alice, '/invites', { groupId, action: 'create', expectedRevision: pausedTitle.json.group.revision });
+  assert.equal(pausedInvite.status, 200, pausedInvite.text);
+  assert.equal((await mutate(bob, '/join', { token: pausedInvite.json.token })).json.error, 'group/invite-invalid');
+  const paused = await drain();
+  assert.equal(paused.nodeStatus, 'disabled');
+  assert.equal(paused.sharedGroups, undefined);
+  assert.equal((await adminNode('bot.node.status.set', { status: 'enabled', expectedRevision: paused.policyRevision })).status, 202);
+  assert.equal((await drain()).sharedGroups[0].groupId, groupId);
+  assert.equal((await connect(alice, groupId)).status, 200);
+
+  // A legacy report can arrive while a new-format snapshot is queued. Its cursor still drains,
+  // and the old node sees neither the extension nor the permissions until it reports support again.
+  now += 10_000;
+  assert.equal((await poll()).json.deliveries.length, 1);
+  assert.equal((await report(3, false)).status, 200);
+  assert.equal((await poll()).json.deliveries[0].snapshot, null);
+  const downgraded = await drain();
+  assert.equal(downgraded.sharedGroups, undefined);
+  assert.ok(downgraded.accountPolicies.every(policy => !Object.hasOwn(policy.permissions, 'multiUserGroups')));
+  const downgradedDirectory = await list(alice);
+  assert.deepEqual(downgradedDirectory.groups.map(group => group.groupId), [groupId]);
+  assert.equal(downgradedDirectory.canCreate, false);
+  assert.equal(downgradedDirectory.canJoin, false);
+  assert.equal((await connect(alice, groupId)).status, 403);
+  assert.equal((await report(4, true)).status, 200);
+  assert.equal((await drain()).sharedGroups[0].groupId, groupId);
+  assert.equal((await connect(alice, groupId)).status, 200);
+  const secondGroup = await mutate(alice, '', { nodeId, title: 'Another private title', botIds: [botId] });
+  assert.equal(secondGroup.status, 200, secondGroup.text);
+  const anotherGroupId = secondGroup.json.group.groupId;
+  const twoGroups = await drain();
+  assert.equal(twoGroups.sharedGroups.length, 2);
+  assert.equal(twoGroups.subjectEpochs.filter(subject => subject.botId === BOT_SHARED_GROUP_ANCHOR).length, 1,
+    'members sharing multiple groups have one synthetic subject per device');
+
+  const issued = await mutate(alice, '/invites', { groupId: anotherGroupId, action: 'create', expectedRevision: 1 });
+  assert.equal(issued.status, 200, issued.text);
+  const expiring = issued.json.invites[0];
+  assert.equal(expiring.expiresAt, now + BOT_SHARED_GROUP_INVITE_TTL_MS);
+  const toRevoke = await mutate(alice, '/invites', { groupId: anotherGroupId, action: 'create', expectedRevision: issued.json.revision });
+  assert.equal(toRevoke.status, 200, toRevoke.text);
+  const revokedId = toRevoke.json.invites.find(invite => invite.inviteId !== expiring.inviteId).inviteId;
+  const revoked = await mutate(alice, '/invites', { groupId: anotherGroupId, action: 'revoke', expectedRevision: toRevoke.json.revision, inviteId: revokedId });
+  assert.equal(revoked.status, 200, revoked.text);
+  assert.equal((await mutate(bob, '/join', { token: toRevoke.json.token })).json.error, 'group/invite-invalid');
+  // Bring the expiry boundary into the current login window without changing normal TTL issuance.
+  db.prepare('UPDATE platform_bot_group_invites SET expires_at=? WHERE invite_id=?').run(now + 1, expiring.inviteId);
+  now++;
+  assert.equal((await mutate(bob, '/join', { token: issued.json.token })).json.error, 'group/invite-invalid');
+  const invites = await mutate(alice, '/invites', { groupId: anotherGroupId, action: 'list' });
+  assert.equal(invites.json.invites.find(invite => invite.inviteId === expiring.inviteId).status, 'expired');
+  assert.equal(invites.json.invites.find(invite => invite.inviteId === revokedId).status, 'revoked');
+
+  const phoneTemplate = JSON.parse(db.prepare('SELECT entity FROM platform_control_phones WHERE registration_id=?').get(alice.registrationId).entity);
+  const addPhone = db.prepare('INSERT INTO platform_control_phones(registration_id,account_id,device_id,status,entity) VALUES(?,?,?,?,?)');
+  const addedPhones = [];
+  db.exec('BEGIN');
+  for (let index = 0; index < 1_600; index++) {
+    const registrationId = platformId('reg_');
+    const deviceId = `d_${index.toString(16).padStart(32, '0')}`;
+    addedPhones.push(registrationId);
+    addPhone.run(registrationId, alice.accountId, deviceId, 'enabled', platformCanonicalJson({ ...phoneTemplate, registrationId, deviceId }));
+  }
+  db.exec('COMMIT');
+  const blockedCreate = await mutate(alice, '', { nodeId, title: 'Exceeds policy budget', botIds: [botId] });
+  assert.equal(blockedCreate.status, 503, blockedCreate.text);
+  assert.equal((await list(alice)).groups.length, 2);
+  const restrictionCommit = await policy(bob, 3, false, 'disabled');
+  assert.equal(restrictionCommit.status, 200, restrictionCommit.text);
+  const fallback = await drain();
+  assert.equal(fallback.sharedGroups, undefined);
+  assert.equal(fallback.sharedGroupsExpiresAt, undefined);
+  assert.ok(fallback.subjectEpochs.every(subject => subject.botId !== BOT_SHARED_GROUP_ANCHOR));
+  assert.equal((await connect(alice, groupId)).json.error, 'auth/expired');
+  const deletePhone = db.prepare('DELETE FROM platform_control_phones WHERE registration_id=?');
+  db.exec('BEGIN');
+  for (const registrationId of addedPhones) deletePhone.run(registrationId);
+  db.exec('COMMIT');
+  now += 10_000;
+  assert.equal((await drain()).sharedGroups.length, 2);
+  assert.equal((await connect(alice, groupId)).status, 200);
+
+  const botDisable = await sendHttp(server.port, 'POST', `/admin/users/${alice.accountId}/personal-bots`, new URLSearchParams({
+    csrf: admin.csrf, type: 'disable', nodeId, botId, expectedRevision: '1', operationId: platformId('op_'),
+  }).toString(), { ...admin.headers, 'Content-Type': 'application/x-www-form-urlencoded' });
+  assert.equal(botDisable.status, 303, botDisable.text);
+  assert.deepEqual((await list(alice)).groups[0].botIds, []);
+  assert.equal(db.prepare('SELECT status FROM platform_bot_group_bots WHERE bot_id=?').get(botId).status, 'removed');
+  assert.deepEqual((await drain()).sharedGroups[0].botIds, []);
+  assert.equal((await connect(alice, groupId)).status, 200);
+  const adminPage = await sendHttp(server.port, 'GET', '/console/bots', undefined, { Cookie: admin.cookie });
+  assert.match(adminPage.text, new RegExp(groupId));
+  assert.doesNotMatch(adminPage.text, /Private title|bgi_/);
+  const dissolvePath = '/api/v1/admin/bot-groups/dissolve';
+  const retirement = { groupId, expectedRevision: (await list(alice)).groups.find(group => group.groupId === groupId).revision };
+  assert.equal((await sendHttp(server.port, 'POST', dissolvePath, retirement, { ...admin.headers, Origin: 'https://evil.example.com' })).status, 403);
+  assert.equal((await sendHttp(server.port, 'POST', dissolvePath, retirement, { Origin: origin, Cookie: admin.cookie })).status, 403);
+  assert.equal((await sendHttp(server.port, 'POST', dissolvePath, retirement, carolWeb.headers)).status, 403);
+  assert.equal((await sendHttp(server.port, 'POST', dissolvePath, retirement, admin.headers)).status, 200);
+  assert.deepEqual((await drain()).sharedGroups.map(group => group.groupId), [anotherGroupId]);
+  assert.equal((await connect(alice, groupId)).status, 403);
+  assert.equal(db.prepare('SELECT status FROM platform_bot_groups WHERE group_id=?').get(groupId).status, 'dissolved');
+  assert.equal((await policy(alice, 1, false)).status, 200);
+  assert.equal((await connect(alice, anotherGroupId)).status, 403);
+  assert.deepEqual((await drain()).sharedGroups, []);
+  assert.equal(db.prepare('SELECT status FROM platform_bot_groups WHERE group_id=?').get(anotherGroupId).status, 'dissolved');
+  assert.equal(db.prepare('SELECT count(*) AS count FROM platform_audit WHERE detail LIKE ? OR subject LIKE ?').get(`%${token}%`, `%${token}%`).count, 0);
 });

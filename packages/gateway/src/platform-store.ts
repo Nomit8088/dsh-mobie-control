@@ -15,6 +15,8 @@ import { NAS_SCHEMA } from './platform-nas.ts';
 import {
   BOT_DSH_SCHEMA,
   BOT_DSH_TABLES,
+  BOT_SHARED_GROUP_SCHEMA,
+  BOT_SHARED_GROUP_TABLES,
   BOT_MANAGEMENT_TABLES,
   BOT_SCHEMA,
   BOT_TABLES,
@@ -25,7 +27,7 @@ import {
 } from './platform-bot-schema.ts';
 import { TRUST_SCHEMA, TRUST_TABLES } from './trust-authority.ts';
 
-const VERSION = 18;
+const VERSION = 19;
 const LEGACY_CONNECTION_DROP = `
   DROP TABLE IF EXISTS platform_connection_grants;
   DROP TABLE IF EXISTS platform_connection_attempts;
@@ -116,7 +118,8 @@ function checkSchema(db: DatabaseSync, id: number): 'empty' | 'ready' {
           && db.prepare('PRAGMA table_info(platform_challenges)').all().some(row => row.name === 'registration_id')))
         && (version < 15 || hasTables(db, TRUST_TABLES))
         && (version < 16 || hasTables(db, BOT_MANAGEMENT_TABLES))
-        && (version < 18 || hasTables(db, BOT_DSH_TABLES))) return 'ready';
+        && (version < 18 || hasTables(db, BOT_DSH_TABLES))
+        && (version < 19 || hasTables(db, BOT_SHARED_GROUP_TABLES))) return 'ready';
     }
   }
   if (version === 0 && app === 0 && !db.prepare('SELECT 1 FROM sqlite_schema LIMIT 1').get()) return 'empty';
@@ -220,7 +223,7 @@ export class PlatformStore {
         requirePlatform(platformInteger(now), 'auth/time-untrusted');
         db.exec(CORE_SCHEMA + AUTH_SCHEMA + CONTROL_SCHEMA + FIXED_DOMAIN_SCHEMA + PLATFORM_VERSION_SCHEMA
           + CONTROL_DELIVERY_SCHEMA + RESOURCE_SCHEMA + HOST_ALIAS_SCHEMA + OVERLAY_SCHEMA + PHONE_ALIAS_SCHEMA
-          + PUSH_SCHEMA + NAS_SCHEMA + WEBHOOK_SCHEMA + BOT_SCHEMA + PERSONAL_BOT_SCHEMA + TRUST_SCHEMA + BOT_DSH_SCHEMA);
+          + PUSH_SCHEMA + NAS_SCHEMA + WEBHOOK_SCHEMA + BOT_SCHEMA + PERSONAL_BOT_SCHEMA + TRUST_SCHEMA + BOT_DSH_SCHEMA + BOT_SHARED_GROUP_SCHEMA);
         db.prepare('INSERT INTO platform_meta VALUES (1, ?, 1, ?, ?)').run(witness.issuer, now, this.origin);
         db.exec(`PRAGMA user_version=${VERSION}; PRAGMA application_id=${APPLICATION_ID};`);
       }
@@ -246,6 +249,7 @@ export class PlatformStore {
       // v17: connectors belong exclusively to bot-runtime; drop legacy Gateway GitHub connection tables.
       if (version < 17) db.exec(LEGACY_CONNECTION_DROP);
       if (version < 18) db.exec(BOT_DSH_SCHEMA);
+      if (version < 19) db.exec(BOT_SHARED_GROUP_SCHEMA);
       if (version < VERSION) db.exec(`PRAGMA user_version=${VERSION};`);
       this.issuer = meta.issuer;
       this.sample(meta.trusted_now);

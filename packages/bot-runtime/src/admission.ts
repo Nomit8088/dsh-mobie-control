@@ -12,6 +12,7 @@ import {
   BOT_CAP_AGENT_PROFILE,
   BOT_CAP_BROWSER,
   BOT_CAP_CHAT_FEATURES,
+  BOT_CAP_CORE,
   BOT_CAP_COMPUTER,
   BOT_CAP_MEMORY,
   BOT_CAP_PERSONAL_SETTINGS,
@@ -35,6 +36,9 @@ import {
   BOT_CHAT_ATTACHMENT_MIME_TYPES,
   BOT_DEFAULT_LIMITS,
   BOT_CAP_GROUPS,
+  BOT_CAP_MULTI_USER_GROUPS,
+  BOT_SHARED_GROUP_ANCHOR,
+  BOT_SHARED_GROUP_MAX_PER_ACCOUNT,
   BOT_GROUP_MAX_BOTS,
   BOT_GROUP_MAX_CHAIN_REPLIES,
   BOT_GROUP_MAX_GROUPS_PER_ACCOUNT,
@@ -49,6 +53,7 @@ import {
   botSigningBytes,
   checkPlatformTime,
   computeBotBindingId,
+  sameBotSharedGroupScope,
   computeBotOfferDigest,
   isBotChatImageMimeType,
   parseBotHandshakeFrame,
@@ -84,6 +89,8 @@ import {
   type BotSha256Hex,
   type BotSigned,
   type BotSubjectEpochEntry,
+  type BotSharedGroupPolicy,
+  type BotSharedGroupScope,
   type BotUnsigned,
   type BotVerify,
   type PlatformTime,
@@ -157,6 +164,7 @@ export function signBotEnvelope<P extends BotPurpose>(
 
 /** Transport-fenced execution identity. A delegated group speaker carries policy evidence, not a new signed lease. */
 export interface BotSessionActor {
+  readonly groupScope?: BotSharedGroupScope;
   readonly nodeId: string;
   readonly botId: string;
   readonly accountId: string;
@@ -274,6 +282,7 @@ export class BotAdmissionController {
   readonly #getPublicWebReadiness?: BotAdmissionControllerOptions["getPublicWebReadiness"];
   readonly #getSkillContext?: BotAdmissionControllerOptions["getSkillContext"];
   readonly #allowedAttachmentMimeTypes?: readonly string[];
+  #sharedRestrictionRevision = 0;
 
   // Signature verification memoization for hot-path runtime chunk checks.
   // Expiry, clock trust, and every policy field are ALWAYS checked live.
@@ -325,6 +334,10 @@ export class BotAdmissionController {
 
   getNodeCapabilities(): BotNodeCapabilitiesReport {
     return this.#getNodeCapabilities();
+  }
+
+  observeSharedRestriction(revision: number | null): void {
+    if (revision !== null) this.#sharedRestrictionRevision = Math.max(this.#sharedRestrictionRevision, revision);
   }
 
   getBotConfig(botId: string): EffectiveBotDefinition | undefined {
@@ -467,6 +480,7 @@ export class BotAdmissionController {
       computerDisabledAccounts.add(this.#config.computer.ownerAccountId);
     }
     for (const se of nextPolicy.subjectEpochs) {
+      if (se.botId === BOT_SHARED_GROUP_ANCHOR) continue;
       if (se.accountStatus !== "active") {
         addRevoked(se.botId, se.accountId);
         revokedAccounts.add(se.accountId);
@@ -479,6 +493,7 @@ export class BotAdmissionController {
     }
     if (prevPolicy) {
       for (const prevSe of prevPolicy.subjectEpochs) {
+        if (prevSe.botId === BOT_SHARED_GROUP_ANCHOR) continue;
         const nextSe = nextPolicy.subjectEpochs.find(
           s =>
             s.nodeId === prevSe.nodeId &&
@@ -786,6 +801,7 @@ export class BotAdmissionController {
     readonly leaseExpiresAt: number;
     readonly loginAbsoluteExpiresAt: number;
     readonly scope?: BotActorScope;
+    readonly groupScope?: BotSharedGroupScope;
   }): BotRuntimeFenceResult {
     const time = this.getEffectiveTime();
     const fresh = this.loadFreshPolicy(time);
@@ -805,6 +821,7 @@ export class BotAdmissionController {
       loginSessionId: session.loginSessionId,
       deviceKeyFingerprint: session.deviceKeyFingerprint,
       authEpoch: session.authEpoch,
+      ...(session.groupScope ? { groupScope: session.groupScope } : {}),
       expiresAt: session.leaseExpiresAt,
       loginAbsoluteExpiresAt: session.loginAbsoluteExpiresAt,
     }, time);
@@ -818,9 +835,9 @@ export class BotAdmissionController {
       };
     }
 
-    const { localBot, accountPolicy } = evalRes;
     const scope = session.scope;
-    if (scope) {
+    if (scope && evalRes.kind === "personal") {
+      const { localBot, accountPolicy } = evalRes;
       const modelRevoked = scope.allowedModels.some(
         model => !accountPolicy.allowedModels.includes(model) || !this.#modelCatalog.hasModel(model),
       );
@@ -855,16 +872,19 @@ export class BotAdmissionController {
       | "authEpoch"
       | "expiresAt"
       | "loginAbsoluteExpiresAt"
+      | "groupScope"
     >,
     time: PlatformTime,
   ):
     | {
         readonly ok: true;
+        readonly kind: "personal";
         readonly subjectEpoch: BotSubjectEpochEntry;
         readonly botPolicy: BotDefinitionPolicyEntry;
         readonly localBot: EffectiveBotDefinition;
         readonly accountPolicy: BotAccountPolicyEntry;
       }
+    | { readonly ok: true; readonly kind: "shared"; readonly subjectEpoch: BotSubjectEpochEntry; readonly accountPolicy: BotAccountPolicyEntry }
     | {
         readonly ok: false;
         readonly code: BotHandshakeRejectCode;
@@ -894,23 +914,42 @@ export class BotAdmissionController {
       return { ok: false, code: "permission/denied", revokeReason: "account_disabled" };
     }
 
-    const localBot = this.getBotConfig(lease.botId);
-    const botPolicy = policy.bots.find(b => b.botId === lease.botId);
-    if (!localBot || !botPolicy || botPolicy.status !== "enabled" ||
-        !this.personalPolicyAllows(localBot, botPolicy, lease.accountId)) {
-      return { ok: false, code: "permission/denied", revokeReason: "grant_disabled" };
+    if (lease.groupScope) {
+      if (lease.botId !== BOT_SHARED_GROUP_ANCHOR || lease.authEpoch.botGrant !== 1) {
+        return { ok: false, code: "auth/invalid", revokeReason: "epoch_mismatch" };
+      }
+      const group = this.findSharedGroup(policy, lease);
+      if (accountPolicy.permissions.multiUserGroups !== true || (policy.sharedGroups !== undefined && !group)) {
+        return { ok: false, code: "permission/denied", revokeReason: "grant_revoked" };
+      }
+      if (!group || policy.policyRevision < this.#sharedRestrictionRevision || time.now >= (policy.sharedGroupsExpiresAt ?? 0)) {
+        return { ok: false, code: "authority/unavailable", revokeReason: "policy_expired" };
+      }
+    } else if (lease.botId === BOT_SHARED_GROUP_ANCHOR) {
+      return { ok: false, code: "auth/invalid", revokeReason: "grant_revoked" };
     }
 
-    const grant = policy.grants.find(g => g.botId === lease.botId && g.accountId === lease.accountId);
-    if (!grant || grant.status !== "enabled") {
-      return {
-        ok: false,
-        code: "permission/denied",
-        revokeReason: grant?.status === "disabled" ? "grant_disabled" : "grant_revoked",
-      };
-    }
-    if (grant.grantEpoch !== lease.authEpoch.botGrant) {
-      return { ok: false, code: "permission/denied", revokeReason: "epoch_mismatch" };
+    let personal: { botPolicy: BotDefinitionPolicyEntry; localBot: EffectiveBotDefinition } | undefined;
+    if (!lease.groupScope) {
+      const localBot = this.getBotConfig(lease.botId);
+      const botPolicy = policy.bots.find(b => b.botId === lease.botId);
+      if (!localBot || !botPolicy || botPolicy.status !== "enabled" ||
+          !this.personalPolicyAllows(localBot, botPolicy, lease.accountId)) {
+        return { ok: false, code: "permission/denied", revokeReason: "grant_disabled" };
+      }
+
+      const grant = policy.grants.find(g => g.botId === lease.botId && g.accountId === lease.accountId);
+      if (!grant || grant.status !== "enabled") {
+        return {
+          ok: false,
+          code: "permission/denied",
+          revokeReason: grant?.status === "disabled" ? "grant_disabled" : "grant_revoked",
+        };
+      }
+      if (grant.grantEpoch !== lease.authEpoch.botGrant) {
+        return { ok: false, code: "permission/denied", revokeReason: "epoch_mismatch" };
+      }
+      personal = { botPolicy, localBot };
     }
 
     const subjectEpoch = policy.subjectEpochs.find(
@@ -955,12 +994,75 @@ export class BotAdmissionController {
       return { ok: false, code: "auth/invalid", revokeReason: "registration_revoked" };
     }
 
-    return { ok: true, subjectEpoch, botPolicy, localBot, accountPolicy };
+    return personal
+      ? { ok: true, kind: "personal", subjectEpoch, ...personal, accountPolicy }
+      : { ok: true, kind: "shared", subjectEpoch, accountPolicy };
+  }
+
+  private findSharedGroup(policy: BotNodePolicySnapshot, actor: Pick<BotSessionActor, "accountId" | "authEpoch" | "groupScope">): BotSharedGroupPolicy | undefined {
+    const scope = actor.groupScope;
+    const group = scope && policy.sharedGroups?.find(item => item.groupId === scope.groupId);
+    return group && group.groupEpoch === scope.groupEpoch && group.members.some(member =>
+      member.accountId === actor.accountId && member.accountEpoch === actor.authEpoch.account && member.memberEpoch === scope.memberEpoch)
+      ? group : undefined;
+  }
+
+  isSharedMembershipRetired(actor: BotSessionActor): boolean {
+    const fresh = this.loadFreshPolicy();
+    if (!fresh.ok || !actor.groupScope || fresh.policy.sharedGroups === undefined) return false;
+    return this.findSharedGroup(fresh.policy, actor) === undefined;
+  }
+
+  getSharedGroup(actor: BotSessionActor): BotSharedGroupPolicy | undefined {
+    if (!actor.groupScope || !actor.context.multiUserGroups) return undefined;
+    const current = this.checkRuntimeAccess({ ...actor, botId: BOT_SHARED_GROUP_ANCHOR });
+    return current.allowed ? this.findSharedGroup(current.policy, actor) : undefined;
+  }
+
+  /** Resolve a group's public speaker identity under the triggering account's live model policy. */
+  resolveSharedGroupSpeaker(anchor: BotSessionActor, botId: string): BotSessionActor | null {
+    if (!anchor.groupScope || !anchor.context.multiUserGroups) return null;
+    const current = this.checkRuntimeAccess({ ...anchor, botId: BOT_SHARED_GROUP_ANCHOR });
+    if (!current.allowed) return null;
+    const group = this.findSharedGroup(current.policy, anchor);
+    const account = this.getAccountPolicy(current.policy, anchor.accountId);
+    if (!group?.botIds.includes(botId) || !account) return null;
+    const localBot = this.getBotConfig(botId);
+    const policyBot = current.policy.bots.find(bot => bot.botId === botId && bot.status === "enabled");
+    const ownerGrant = current.policy.grants.find(grant => grant.botId === botId && grant.accountId === group.ownerAccountId);
+    if (!localBot || !policyBot || ownerGrant?.status !== "enabled" || !this.personalPolicyAllows(localBot, policyBot, group.ownerAccountId)) return null;
+    const scope = this.buildSharedGroupScope(anchor, account, botId, localBot.definitionRevision, group.ownerAccountId);
+    if (!scope.allowedModels.length) throw new BotError("turn/model-not-allowed");
+    return { ...anchor, botId, scope, context: { ...anchor.context, botId, threadId: scope.threadId,
+      capabilityPacks: scope.capabilityPacks, modelCatalog: scope.allowedModels, selectedModel: scope.defaultModel ?? null } };
+  }
+
+  buildSharedGroupScope(
+    anchor: Pick<BotSessionActor, "accountId" | "authEpoch" | "groupScope">,
+    account: BotAccountPolicyEntry,
+    botId = BOT_SHARED_GROUP_ANCHOR as string,
+    definitionRevision?: number,
+    ownerAccountId?: string,
+  ): BotActorScope {
+    const allowedModels = ownerAccountId ? account.allowedModels.filter(model => this.#modelCatalog.hasModel(model)) : [];
+    const preferred = ownerAccountId && this.#ledger.getUserModel(botId, ownerAccountId, allowedModels);
+    const defaultModel = preferred || (account.defaultModel && allowedModels.includes(account.defaultModel)
+      ? account.defaultModel : allowedModels[0]) || null;
+    const search = account.permissions.search;
+    return {
+      nodeId: this.nodeId, botId, accountId: anchor.accountId, threadId: `group:${anchor.groupScope!.groupId}`,
+      botGrantEpoch: anchor.authEpoch.botGrant, accountPolicyRevision: account.policyRevision,
+      ...(definitionRevision === undefined ? {} : { personalDefinitionRevision: definitionRevision }),
+      allowedModels, defaultModel,
+      permissions: { search, browser: false, schedules: false, connectors: false },
+      capabilityPacks: search ? ["core", "search"] : ["core"],
+      quotas: resolveEffectiveQuotas(this.#config, account.quotas),
+    };
   }
 
   /** Resolve a same-owner speaker against the current signed policy for the original phone and login. */
   resolveGroupSpeaker(anchor: BotAuthenticatedSession, botId: string): BotSessionActor | null {
-    if (!anchor.context.groups || !anchor.context.negotiatedCaps.includes(BOT_CAP_GROUPS)) return null;
+    if (anchor.groupScope || !anchor.context.groups || !anchor.context.negotiatedCaps.includes(BOT_CAP_GROUPS)) return null;
     const current = this.checkRuntimeAccess(anchor);
     if (!current.allowed) return null;
     const subject = current.policy.subjectEpochs.find(entry => entry.nodeId === anchor.nodeId && entry.botId === botId
@@ -973,7 +1075,7 @@ export class BotAdmissionController {
       authEpoch: subject.authEpoch, expiresAt: anchor.leaseExpiresAt, loginAbsoluteExpiresAt: anchor.loginAbsoluteExpiresAt,
     };
     const checked = this.evaluatePolicyForLease(current.policy, identity, this.getEffectiveTime());
-    if (!checked.ok) return null;
+    if (!checked.ok || checked.kind !== "personal") return null;
     const scope = this.buildActorScope(identity, checked.localBot, checked.botPolicy, checked.accountPolicy);
     if (!scope.allowedModels.length) return null;
     return {
@@ -1187,6 +1289,10 @@ export class BotNodeHandshakeSession {
       return rejectStep(leaseRes.error);
     }
     const lease = leaseRes.value.payload;
+    if (lease.groupScope && (!offer.caps.includes(BOT_CAP_GROUPS) || !offer.caps.includes(BOT_CAP_MULTI_USER_GROUPS))) {
+      this.#stage = "failed";
+      return rejectStep("protocol/incompatible");
+    }
 
     // 2. Verify binding identity consistency with verified lease & node
     const expectedBindingId = computeBotBindingId(
@@ -1199,6 +1305,7 @@ export class BotNodeHandshakeSession {
         registrationId: lease.registrationId,
         deviceId: lease.deviceId,
         deviceKeyFingerprint: lease.deviceKeyFingerprint,
+        ...(lease.groupScope ? { groupScope: lease.groupScope } : {}),
       },
       nodeSha256Hex,
     );
@@ -1212,6 +1319,7 @@ export class BotNodeHandshakeSession {
       offer.binding.deviceId !== lease.deviceId ||
       offer.binding.deviceKeyFingerprint !== lease.deviceKeyFingerprint ||
       offer.binding.leaseId !== lease.leaseId ||
+      !sameBotSharedGroupScope(offer.binding.groupScope, lease.groupScope) ||
       offer.binding.bindingId !== expectedBindingId
     ) {
       this.#stage = "failed";
@@ -1392,19 +1500,21 @@ export class BotNodeHandshakeSession {
     }
 
     this.#stage = "done";
-    const scope = this.#controller.buildActorScope(lease, admission.localBot, admission.botPolicy, admission.accountPolicy);
-    const selection = this.#controller.ledger.getUserModelSelection(
+    const scope = admission.kind === "shared"
+      ? this.#controller.buildSharedGroupScope(lease, admission.accountPolicy)
+      : this.#controller.buildActorScope(lease, admission.localBot, admission.botPolicy, admission.accountPolicy);
+    const selection = admission.kind === "shared" ? null : this.#controller.ledger.getUserModelSelection(
       lease.botId,
       lease.accountId,
       scope.allowedModels,
     );
     const selectedModel = selection?.model ?? null;
-    const pendingConfirmations = this.#controller.ledger.listPendingConfirmations(
+    const pendingConfirmations = admission.kind === "shared" ? [] : this.#controller.ledger.listPendingConfirmations(
       lease.botId,
       lease.accountId,
       time.now,
     );
-    const activeTurn = this.#controller.getActiveTurnSnapshot(lease.botId, lease.accountId);
+    const activeTurn = admission.kind === "shared" ? null : this.#controller.getActiveTurnSnapshot(lease.botId, lease.accountId);
     const rawComputerContext = scope.permissions.computer === true ? (this.getComputerContext?.() ?? null) : null;
     const botComputerSettings = rawComputerContext
       ? this.#controller.ledger.getBotComputerSettings(lease.botId, lease.accountId)
@@ -1419,6 +1529,8 @@ export class BotNodeHandshakeSession {
         : null;
     const nodeCaps = this.#controller.getNodeCapabilities();
     const negotiatedCaps = this.#offeredCaps.filter(cap => {
+      if (admission.kind === "shared") return cap === BOT_CAP_CORE || cap === BOT_CAP_GROUPS || cap === BOT_CAP_MULTI_USER_GROUPS;
+      if (cap === BOT_CAP_MULTI_USER_GROUPS) return false;
       if (cap === BOT_CAP_GROUPS) return Boolean(admission.localBot.ownerAccountId === lease.accountId && scope.allowedModels.length);
       if (cap === BOT_CAP_PERSONAL_SETTINGS) return true;
       if (cap === BOT_CAP_MEMORY) return true;
@@ -1463,9 +1575,10 @@ export class BotNodeHandshakeSession {
       threadId: scope.threadId,
       negotiatedCaps,
       ...(negotiatedCaps.includes(BOT_CAP_GROUPS) ? { groups: {
-        enabled: true as const, maxGroupsPerAccount: BOT_GROUP_MAX_GROUPS_PER_ACCOUNT,
+        enabled: true as const, maxGroupsPerAccount: admission.kind === "shared" ? BOT_SHARED_GROUP_MAX_PER_ACCOUNT : BOT_GROUP_MAX_GROUPS_PER_ACCOUNT,
         maxBotsPerGroup: BOT_GROUP_MAX_BOTS, maxChainReplies: BOT_GROUP_MAX_CHAIN_REPLIES,
       } } : {}),
+      ...(admission.kind === "shared" ? { multiUserGroups: true as const } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_GOOGLE_CONNECTION) ? { googleConnection: true as const } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_CLI_CONNECTORS) && this.cliConnectors ? { cliConnectors: this.cliConnectors } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_MCP_CONNECTIONS) && this.mcpConnections ? { mcpConnections: this.mcpConnections } : {}),
@@ -1495,7 +1608,7 @@ export class BotNodeHandshakeSession {
             },
           }
         : {}),
-      ...(negotiatedCaps.includes(BOT_CAP_CHAT_FEATURES)
+      ...(admission.kind === "personal" && negotiatedCaps.includes(BOT_CAP_CHAT_FEATURES)
         ? { chatFeatures: this.#controller.describeChatFeatures(admission.localBot, scope) }
         : {}),
       limits: {
@@ -1549,6 +1662,7 @@ export class BotNodeHandshakeSession {
       leaseExpiresAt: lease.expiresAt,
       loginAbsoluteExpiresAt: lease.loginAbsoluteExpiresAt,
       getSignedLease: () => signedLease,
+      ...(lease.groupScope ? { groupScope: lease.groupScope } : {}),
       scope,
       context,
     };

@@ -614,6 +614,13 @@ export class BotLedger {
                 update.run(ack.operationId);
         });
     }
+    getSharedSpeakerPersona(botId, ownerAccountId) {
+        const row = this.#db.prepare(`
+      SELECT persona_preset FROM personal_bot_definitions
+      WHERE bot_id = ? AND owner_account_id = ? AND ready = 1 AND deleted = 0
+    `).get(botId, ownerAccountId);
+        return isBotPersonaPreset(row?.persona_preset) ? row.persona_preset : "default";
+    }
     getPersonalSettings(botId, accountId) {
         const settings = this.#db.prepare(`
       SELECT settings_revision AS revision, instructions FROM personal_bot_definitions
@@ -868,6 +875,8 @@ export class BotLedger {
                 }
             }
             this.groups.removeUnavailableBotMemberships(payload.nodeId, payload.bots.filter(bot => bot.status === "enabled").map(bot => bot.botId), now);
+            if (payload.sharedGroups !== undefined)
+                this.groups.applySharedGroups(payload.nodeId, payload.sharedGroups, now);
             // Synchronize login revocations carried in snapshot and prune expired entries
             const upsertRev = this.#db.prepare(`
         INSERT INTO revoked_login_sessions (login_session_id, node_id, account_id, operation_id, revoked_at, retain_until)

@@ -243,6 +243,7 @@ export interface ProvenTarget {
   readonly signal?: AbortSignal;
   readonly timeoutMs?: number;
   readonly expectedProfileLogin?: string;
+  readonly expectedProofPurpose?: "lease-request";
   readonly beforeDispatch?: () => Promise<PlatformAccountResult<void>>;
 }
 

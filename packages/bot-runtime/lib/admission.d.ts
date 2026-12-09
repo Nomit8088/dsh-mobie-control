@@ -1,5 +1,5 @@
 import { createPrivateKey, type KeyObject } from "node:crypto";
-import { type BotAcceptedFrame, type BotAccessRevokedReason, type BotAccountPermissions, type BotAccountPolicyEntry, type BotAccountQuotas, type BotActiveTurnSnapshot, type BotAuthEpoch, type BotBinding, type BotChallengeFrame, type BotChatFeatures, type BotComputerContext, type BotContextV1, type BotDefinitionPolicyEntry, type BotErrorCode, type BotHandshakeRejectCode, type BotHelloFrame, type TrustKeyset, type BotLease, type BotModelOptions, type BotNodeCapabilitiesReport, type BotNodePolicySnapshot, type BotOfferFrame, type BotPurpose, type BotReasoningEffort, type BotRejectedFrame, type BotSha256Hex, type BotSigned, type BotSubjectEpochEntry, type BotUnsigned, type BotVerify, type PlatformTime } from "@dsh-mobile/protocol";
+import { type BotAcceptedFrame, type BotAccessRevokedReason, type BotAccountPermissions, type BotAccountPolicyEntry, type BotAccountQuotas, type BotActiveTurnSnapshot, type BotAuthEpoch, type BotBinding, type BotChallengeFrame, type BotChatFeatures, type BotComputerContext, type BotContextV1, type BotDefinitionPolicyEntry, type BotErrorCode, type BotHandshakeRejectCode, type BotHelloFrame, type TrustKeyset, type BotLease, type BotModelOptions, type BotNodeCapabilitiesReport, type BotNodePolicySnapshot, type BotOfferFrame, type BotPurpose, type BotReasoningEffort, type BotRejectedFrame, type BotSha256Hex, type BotSigned, type BotSubjectEpochEntry, type BotSharedGroupPolicy, type BotSharedGroupScope, type BotUnsigned, type BotVerify, type PlatformTime } from "@dsh-mobile/protocol";
 import { type BotRuntimeConfig, type EffectiveBotDefinition } from "./config.ts";
 import type { BotLedger } from "./ledger.ts";
 import { BotModelCatalogManager } from "./model-catalog.ts";
@@ -18,6 +18,7 @@ export declare function signBotEnvelope<P extends BotPurpose>(unsigned: BotUnsig
 }, privateKey: KeyObject): BotSigned<P>;
 /** Transport-fenced execution identity. A delegated group speaker carries policy evidence, not a new signed lease. */
 export interface BotSessionActor {
+    readonly groupScope?: BotSharedGroupScope;
     readonly nodeId: string;
     readonly botId: string;
     readonly accountId: string;
@@ -122,6 +123,7 @@ export declare class BotAdmissionController {
     get ledger(): BotLedger;
     get modelCatalog(): BotModelCatalogManager;
     getNodeCapabilities(): BotNodeCapabilitiesReport;
+    observeSharedRestriction(revision: number | null): void;
     getBotConfig(botId: string): EffectiveBotDefinition | undefined;
     getAccountPolicy(policy: BotNodePolicySnapshot, accountId: string): BotAccountPolicyEntry | undefined;
     isComputerAuthorizedForAccount(accountId: string, accountPolicy?: BotAccountPolicyEntry): boolean;
@@ -214,13 +216,20 @@ export declare class BotAdmissionController {
         readonly leaseExpiresAt: number;
         readonly loginAbsoluteExpiresAt: number;
         readonly scope?: BotActorScope;
+        readonly groupScope?: BotSharedGroupScope;
     }): BotRuntimeFenceResult;
     private personalPolicyAllows;
-    evaluatePolicyForLease(policy: BotNodePolicySnapshot, lease: Pick<BotLease, "nodeId" | "botId" | "accountId" | "registrationId" | "deviceId" | "loginSessionId" | "deviceKeyFingerprint" | "authEpoch" | "expiresAt" | "loginAbsoluteExpiresAt">, time: PlatformTime): {
+    evaluatePolicyForLease(policy: BotNodePolicySnapshot, lease: Pick<BotLease, "nodeId" | "botId" | "accountId" | "registrationId" | "deviceId" | "loginSessionId" | "deviceKeyFingerprint" | "authEpoch" | "expiresAt" | "loginAbsoluteExpiresAt" | "groupScope">, time: PlatformTime): {
         readonly ok: true;
+        readonly kind: "personal";
         readonly subjectEpoch: BotSubjectEpochEntry;
         readonly botPolicy: BotDefinitionPolicyEntry;
         readonly localBot: EffectiveBotDefinition;
+        readonly accountPolicy: BotAccountPolicyEntry;
+    } | {
+        readonly ok: true;
+        readonly kind: "shared";
+        readonly subjectEpoch: BotSubjectEpochEntry;
         readonly accountPolicy: BotAccountPolicyEntry;
     } | {
         readonly ok: false;
@@ -228,6 +237,12 @@ export declare class BotAdmissionController {
         readonly revokeReason: BotAccessRevokedReason;
         readonly currentEpoch?: BotAuthEpoch;
     };
+    private findSharedGroup;
+    isSharedMembershipRetired(actor: BotSessionActor): boolean;
+    getSharedGroup(actor: BotSessionActor): BotSharedGroupPolicy | undefined;
+    /** Resolve a group's public speaker identity under the triggering account's live model policy. */
+    resolveSharedGroupSpeaker(anchor: BotSessionActor, botId: string): BotSessionActor | null;
+    buildSharedGroupScope(anchor: Pick<BotSessionActor, "accountId" | "authEpoch" | "groupScope">, account: BotAccountPolicyEntry, botId?: string, definitionRevision?: number, ownerAccountId?: string): BotActorScope;
     /** Resolve a same-owner speaker against the current signed policy for the original phone and login. */
     resolveGroupSpeaker(anchor: BotAuthenticatedSession, botId: string): BotSessionActor | null;
     buildActorScope(lease: Pick<BotLease, "botId" | "accountId" | "authEpoch">, localBot: EffectiveBotDefinition, _botPolicy: BotDefinitionPolicyEntry, accountPolicy: BotAccountPolicyEntry): BotActorScope;

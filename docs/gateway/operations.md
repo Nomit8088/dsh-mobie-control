@@ -136,6 +136,12 @@ Gateway schema 18 新增 Bot 调度 DSH 主机所需的 `platform_bot_dsh_endpoi
 
 实例策略结束时间受当前签名密钥和平台信任清单的有效期约束。升级后，旧版已经入队、仍有效且尚未签名或发出的策略，可以在首次投递时缩短有效期，并沿用原操作 ID 和修订。已签名、已发出的策略按原字节处理。App 租约的完整签发窗口及撤销保留期仍需由信任清单覆盖。续发信任清单前预留客户端更新时间，核对 Bridge 已接受新清单，再提交需要新期限的控制操作。[Bridge 控制实现](../../packages/dsh-mobile-bridge/src/platform-control.ts)
 
+## 多人协作群管理
+
+Gateway 由 schema 18 升级至 19 时，仅添加多人群控制面表及索引。升级前按本指南备份平台 SQLite 和外置见证，生产切换前先在库副本验证迁移。继续沿用现有平台 ID、用户、登记和签名密钥。先核对 Bot 节点目录已上报多人群能力，再在账号详情的「Bot 权限」启用「多人协作群」。没有个人 Bot 自建资格的账号也可以授予多人群权限。收回权限会移出成员，群主失去准入会触发群退役。
+
+群主在 App 管理邀请和成员。管理员通过管理台群清单核对群 ID、节点和规模，按当前修订解散群。管理操作要求管理员会话、精确 Origin 和 CSRF。Gateway 审计用群、邀请及操作坐标记录变更，无需访问聊天正文或邀请码明文。节点失联时核对 `sharedGroupsExpiresAt`，正常节点持续轮询；恢复后同步新修订才恢复多人群访问。生产升级前在库副本验证 18→19，切换后用两台已审核手机验证连接、退权和历史封禁。[平台接口与签名投影](../shared/platform.md#多人协作群控制面)
+
 ## 独立推送
 
 `platform-start` 可从 `CETUS_FCM_SERVICE_ACCOUNT_FILE` 读取 FCM HTTP v1 服务账号。文件由目标运行账号读取并保存在服务端密钥目录。FCM 默认关闭，部署时先在测试环境核对对应 Firebase Android 应用、Bridge 的启用配置和 App 的通道登记。[FCM provider](../../packages/gateway/src/platform-push-provider.ts) · [Android 构建](../app/development.md#可选-fcm-构建)

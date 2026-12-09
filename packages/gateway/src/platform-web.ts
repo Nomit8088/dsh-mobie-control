@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import {
-  BOT_MIN_APP_VERSION, isBotId, isBotNodeId,
+  BOT_MIN_APP_VERSION, isBotGroupId, isBotId, isBotNodeId,
   isNasDisplayName, isNasResourceId, isPlatformSessionId, isWebhookChannel, isWebhookId,
   parseBotAccountPermissions, parseBotAccountQuotas,
   parseWebhookSaveRequest, platformCanonicalJson, PLATFORM_DISPLAY_NAME_MAX_LENGTH,
@@ -13,6 +13,7 @@ import { consoleAccountBots } from './platform-console-personal-bots.ts';
 import { consoleBots } from './platform-console-bots.ts';
 import { consoleNasDirectory } from './platform-console-nas.ts';
 import { PlatformBots, type SetAccountBotPolicyInput } from './platform-bots.ts';
+import { adminBotGroupDissolvePath, consoleBotGroupDissolvePath } from './platform-bot-groups.ts';
 import { PlatformNas } from './platform-nas.ts';
 import { code, CONSOLE_ROUTES, consoleAccount, consoleCredential, consoleLogin, consolePersonal, consoleUsers, page, rows, time, type AccountDirectoryStats, type ConsoleContext } from './platform-console.ts';
 import { consoleWebhooks, WEBHOOK_CONSOLE_ROUTES } from './platform-console-webhooks.ts';
@@ -338,6 +339,7 @@ export class PlatformWeb {
         const savedTag = botsMatch?.[1];
         const savedNotice = savedTag === 'saved-first' ? 'saved-first' : savedTag === 'saved' ? 'saved' : undefined;
         return consoleBots(context, botNodes, accountSummaries, userBots, {
+          sharedGroups: this.bots.groups.adminGroups(),
           savedNotice,
           errorMessage: relationshipError?.message,
         });
@@ -539,6 +541,7 @@ export class PlatformWeb {
       permEnterpriseConnectors: literal('yes'),
       permIntranetConnectors: literal('yes'),
       permDshDispatch: literal('yes'),
+      permMultiUserGroups: literal('yes'),
       returnTo: textCheck,
     });
     const returnTo = fields.returnTo !== undefined ? parseConsoleReturnTo(fields.returnTo) : null;
@@ -561,6 +564,7 @@ export class PlatformWeb {
           ...(fields.permEnterpriseConnectors === 'yes' ? { enterpriseConnectors: true } : {}),
           ...(fields.permIntranetConnectors === 'yes' ? { intranetConnectors: true } : {}),
           ...(fields.permDshDispatch === 'yes' ? { dshDispatch: true } : {}),
+          ...(fields.permMultiUserGroups === 'yes' ? { multiUserGroups: true } : {}),
         },
         allowedModels,
         defaultModel,
@@ -787,7 +791,8 @@ export class PlatformWeb {
       || instanceMembersReceipt.test(path) || reviewDetail.test(path) || entityReceiptDetail.test(path)
       || sectionReceiptDetail.test(path) || nasSavedPage.test(path) || botsRouteDetail.test(path)
       || relationshipDetail.test(path);
-    const known = adminPage || webhookPage || webhookFormAction || path === PLATFORM_WEB_WEBHOOKS_PATH || webhookApi !== null
+    const groupDissolve = path === adminBotGroupDissolvePath || path === consoleBotGroupDissolvePath;
+    const known = adminPage || groupDissolve || webhookPage || webhookFormAction || path === PLATFORM_WEB_WEBHOOKS_PATH || webhookApi !== null
       || path === CONSOLE_ROUTES.me || path === '/' || path === '/api/v1/me' || path === '/api/v1/me/instances' || path === '/api/v1/me/registrations'
       || path === CONSOLE_ROUTES.logout || path === '/api/v1/auth/logout' || path === CONSOLE_ROUTES.changePassword || path === '/api/v1/me/password'
       || path === CONSOLE_ROUTES.changeProfile || path === PLATFORM_WEB_PROFILE_PATH
@@ -810,7 +815,7 @@ export class PlatformWeb {
     requirePlatform(actor, 'auth/invalid');
     const accountId = actor.account.accountId;
     const context = { principal: actor, csrf };
-    const adminPath = adminPage || /^\/(?:api\/v1\/)?admin\//.test(path);
+    const adminPath = adminPage || groupDissolve || /^\/(?:api\/v1\/)?admin\//.test(path);
     if (adminPath) requirePlatform(actor.account.role === 'admin', 'permission/denied');
     if (method === 'GET') {
       if (webhookPage) htmlResponse(res, 200, this.renderWebhooksPage(context, webhookEdit?.[1]));
@@ -852,6 +857,14 @@ export class PlatformWeb {
       return true;
     }
     const input = form ?? await jsonBody(req);
+    if (groupDissolve) {
+      if (form) {
+        const fields = exact(form, { csrf: textCheck, groupId: isBotGroupId, expectedRevision: positiveRevision });
+        this.bots.groups.adminDissolve(accountId, { groupId: fields.groupId, expectedRevision: Number(fields.expectedRevision) });
+        this.redirect(res, `${CONSOLE_ROUTES.bots}#shared-groups`);
+      } else jsonResponse(res, 200, this.bots.groups.adminDissolve(accountId, input));
+      return true;
+    }
     if (!html && botAccountApi) {
       const targetId = botAccountApi[1]!;
       requirePlatform(accountCheck(targetId));

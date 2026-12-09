@@ -9,6 +9,7 @@ export {
   BOT_CAP_CONFIRMATIONS,
   BOT_CAP_CORE,
   BOT_CAP_MODEL_OPTIONS,
+  BOT_CAP_MULTI_USER_GROUPS,
   BOT_CAP_PERSONAL_SETTINGS,
   BOT_CAP_REASONING,
   BOT_CAP_RECENT_HISTORY,
@@ -49,6 +50,11 @@ export {
   BOT_QUOTA_BOUNDS,
   BOT_REASONING_EFFORTS,
   BOT_SCHEMA_VERSION,
+  BOT_SHARED_GROUP_ANCHOR,
+  BOT_SHARED_GROUP_MAX_MEMBERS,
+  BOT_SHARED_GROUP_MAX_PER_ACCOUNT,
+  BOT_SHARED_GROUP_MAX_PER_NODE,
+  BOT_SHARED_GROUP_POLICY_TTL_MS,
   DEFAULT_BOT_ACCOUNT_PERMISSIONS,
   DEFAULT_BOT_ACCOUNT_QUOTAS,
   type BotAccountPermissions,
@@ -106,6 +112,9 @@ export {
   type BotSignedPayloadMap,
   type BotSubject,
   type BotSubjectEpochEntry,
+  type BotSharedGroupMember,
+  type BotSharedGroupPolicy,
+  type BotSharedGroupScope,
   type BotTransportKind,
   type BotTurnTerminalStatus,
   type BotTurnUsage,
@@ -127,6 +136,11 @@ export {
   checkBotPersonalInstructions,
   checkBotPersonalLegacyInstructions,
   computeBotBindingId,
+  checkBotSharedGroupPolicy,
+  checkBotSharedGroupScope,
+  isBotSharedGroupBotIds,
+  isBotSharedGroupTitle,
+  sameBotSharedGroupScope,
   isBotBindingId,
   isBotChatImageMimeType,
   isBotId,
@@ -155,6 +169,7 @@ export {
 } from "./bot-contracts.ts";
 export * from "./bot-frames.ts";
 export * from "./bot-groups.ts";
+export * from "./bot-shared-groups.ts";
 export * from "./bot-computer.ts";
 export * from "./bot-dsh.ts";
 export * from "./bot-node.ts";

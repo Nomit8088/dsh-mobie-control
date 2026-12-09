@@ -171,6 +171,7 @@ export declare class BotLedger {
     finishPersonalOperation(ack: BotPersonalNodeAck): void;
     listPersonalAcknowledgements(platformId: string, nodeId: string, limit: number): BotPersonalNodeAck[];
     acknowledgePersonalOperations(acks: readonly BotPersonalNodeAck[]): void;
+    getSharedSpeakerPersona(botId: string, ownerAccountId: string): PersonalBotSettingsProfile["personaPreset"];
     getPersonalSettings(botId: string, accountId: string): BotPersonalSettings;
     getPersonalSettingsProfile(botId: string, accountId: string): PersonalBotSettingsProfile;
     setPersonalSettings(botId: string, accountId: string, expectedRevision: number, instructions: string): BotPersonalSettings;

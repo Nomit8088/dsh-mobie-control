@@ -105,10 +105,12 @@ export class PlatformAuth {
     store;
     revoke;
     accountChanged;
-    constructor(store, revoke, accountChanged) {
+    displayNameChanged;
+    constructor(store, revoke, accountChanged, displayNameChanged = () => { }) {
         this.store = store;
         this.revoke = revoke;
         this.accountChanged = accountChanged;
+        this.displayNameChanged = displayNameChanged;
     }
     bootstrap(username, displayName = username) {
         return this.store.transaction(now => {
@@ -398,6 +400,9 @@ export class PlatformAuth {
                 this.invalidateCredentials(accountId, now);
             this.revokeAll(accountId, now, parentOperationId);
             this.accountChanged(accountId, now, parentOperationId);
+        }
+        else if (displayName !== user.display_name) {
+            this.displayNameChanged(accountId, now);
         }
         this.store.audit(now, 'account.update', actor.account.accountId, accountId, JSON.stringify({ role, status }));
         return accountView(next);

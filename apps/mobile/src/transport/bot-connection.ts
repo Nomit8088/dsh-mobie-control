@@ -26,6 +26,8 @@ import {
   BOT_CAP_GITLAB_CONNECTION,
   BOT_CAP_GOOGLE_CONNECTION,
   BOT_CAP_GROUPS,
+  BOT_CAP_MULTI_USER_GROUPS,
+  BOT_SHARED_GROUP_ANCHOR,
   BOT_CAP_CLI_CONNECTORS,
   BOT_CAP_MCP_CONNECTIONS,
   BOT_CAP_MAIL_CONNECTION,
@@ -61,6 +63,8 @@ import {
   parseBotServerFrame,
   parseBotSigned,
   verifyBotNodeProof,
+  sameBotSharedGroupScope,
+  type BotSharedGroupScope,
   type BotAccessRevokedFrame,
   type BotBinding,
   type BotComputerControlAction,
@@ -184,6 +188,7 @@ export interface BotConnectSessionOptions {
   readonly rpcTimeoutMs?: number;
   readonly heartbeatIntervalMs?: number;
   readonly groups?: boolean;
+  readonly groupScope?: BotSharedGroupScope;
   readonly onPush: (frame: BotPushFrame) => void;
   readonly onRevoked?: (frame: BotAccessRevokedFrame) => void;
   readonly onClosed: (info: BotConnectionCloseInfo) => void;
@@ -196,6 +201,12 @@ interface PendingRpc {
   readonly cleanupAbort?: () => void;
 }
 
+const SHARED_GROUP_RPCS: ReadonlySet<BotRpcMethod> = new Set([
+  "bot/group/get", "bot/group/update", "bot/group/history", "bot/group/turn/send", "bot/group/turn/cancel",
+  "bot/group/turn/subscribe", "bot/group/memory/list", "bot/group/memory/search", "bot/group/memory/upsert",
+  "bot/group/memory/delete", "bot/group/memory/clear",
+]);
+
 export async function connectBotSession(options: BotConnectSessionOptions): Promise<BotConnectionHandle> {
   const binding = parseBotBinding(options.binding);
   const signedLease = parseBotSigned(options.lease);
@@ -203,6 +214,13 @@ export async function connectBotSession(options: BotConnectSessionOptions): Prom
     throw new BotError("auth/invalid", "invalid bot binding or signed lease");
   }
   const lease = signedLease;
+  const shared = options.groupScope;
+  if ((binding.botId === BOT_SHARED_GROUP_ANCHOR) !== Boolean(shared)
+    || lease.payload.botId !== binding.botId
+    || !sameBotSharedGroupScope(binding.groupScope, shared)
+    || !sameBotSharedGroupScope(lease.payload.groupScope, shared)) {
+    throw new BotError("auth/invalid", "bot binding and lease scope mismatch");
+  }
   if (options.signal?.aborted || !options.isCurrent()) {
     throw new BotError("authority/unavailable", "bot connection cancelled or stale");
   }
@@ -229,7 +247,8 @@ export async function connectBotSession(options: BotConnectSessionOptions): Prom
   const offer: BotOfferFrame = {
     t: "bot/offer",
     schemaVersion: 1,
-    caps: options.groups ? [...BOT_CLIENT_CAPS, BOT_CAP_GROUPS] : [...BOT_CLIENT_CAPS],
+    caps: shared ? [BOT_CAP_CORE, BOT_CAP_GROUPS, BOT_CAP_MULTI_USER_GROUPS]
+      : options.groups ? [...BOT_CLIENT_CAPS, BOT_CAP_GROUPS] : [...BOT_CLIENT_CAPS],
     binding,
     connectionNonce,
     lease,
@@ -238,7 +257,7 @@ export async function connectBotSession(options: BotConnectSessionOptions): Prom
   return new Promise<BotConnectionHandle>((resolve, reject) => {
     let raw: PublicWssSocket | PinnedSocket | undefined;
     let state: "connecting" | "offered" | "signing" | "hello" | "ready" | "closed" = "connecting";
-    let validUntil = binding.expiresAt;
+    let validUntil = Math.min(binding.expiresAt, lease.payload.expiresAt);
     let maxFrameBytes: number = BOT_DEFAULT_LIMITS.maxFrameBytes;
     let reqCounter = 0;
     const pendingRpcs = new Map<string, PendingRpc>();
@@ -453,19 +472,24 @@ export async function connectBotSession(options: BotConnectSessionOptions): Prom
           ctx.deviceId !== binding.deviceId ||
           ctx.leaseId !== binding.leaseId ||
           ctx.bindingId !== binding.bindingId ||
+          (shared && ctx.threadId !== `group:${shared.groupId}`) ||
           !botAuthEpochsEqual(ctx.authEpoch, lease.payload.authEpoch)
         ) {
           stop({ code: 1008, reason: "auth/invalid", error: new BotError("auth/invalid", "accepted context scope mismatch") });
           return;
         }
-        validUntil = Math.min(binding.expiresAt, ctx.leaseExpiresAt, ctx.policyExpiresAt);
+        validUntil = Math.min(validUntil, ctx.leaseExpiresAt, ctx.policyExpiresAt);
         maxFrameBytes = Math.min(BOT_DEFAULT_LIMITS.maxFrameBytes, ctx.limits.maxFrameBytes);
         const accessErr = checkLiveAccess();
         if (accessErr) {
           stop({ code: 1008, reason: accessErr.code, error: accessErr });
           return;
         }
-        acceptsGroupPushes = options.groups === true && ctx.groups?.enabled === true && ctx.negotiatedCaps.includes(BOT_CAP_GROUPS);
+        acceptsGroupPushes = (options.groups === true || Boolean(shared)) && ctx.groups?.enabled === true && ctx.negotiatedCaps.includes(BOT_CAP_GROUPS);
+        if (shared && (!acceptsGroupPushes || ctx.multiUserGroups !== true || !ctx.negotiatedCaps.includes(BOT_CAP_MULTI_USER_GROUPS))) {
+          stop({ code: 1008, reason: "groups-unsupported", error: new BotError("capability/unavailable") });
+          return;
+        }
         state = "ready";
         clearTimeout(hsTimer);
         if (heartbeatIntervalMs > 0) {
@@ -490,6 +514,10 @@ export async function connectBotSession(options: BotConnectSessionOptions): Prom
           }
           if (rpcOptions?.signal?.aborted) {
             return Promise.reject(new BotError("turn/cancelled", "rpc aborted"));
+          }
+          if (shared && (!SHARED_GROUP_RPCS.has(method) || !("groupId" in args) || args.groupId !== shared.groupId
+            || (method === "bot/group/update" && ("title" in args || "botIds" in args)))) {
+            return Promise.reject(new BotError("permission/denied"));
           }
           const id = `r_${++reqCounter}`;
           const reqFrame: BotReqFrame<M> = { t: "req", id, method, args } as BotReqFrame<M>;
@@ -649,6 +677,7 @@ export async function connectBotSession(options: BotConnectSessionOptions): Prom
           });
           return;
         }
+        case "bot/group/message/created":
         case "bot/group/chain/started":
         case "bot/group/chain/terminal":
         case "bot/group/turn/started":
@@ -658,7 +687,8 @@ export async function connectBotSession(options: BotConnectSessionOptions): Prom
         case "bot/group/confirm/request":
         case "bot/group/confirm/closed":
         case "bot/group/changed": {
-          if (acceptsGroupPushes) options.onPush(frame);
+          if (acceptsGroupPushes && (!shared || (frame.groupId === shared.groupId
+            && frame.t !== "bot/group/confirm/request" && frame.t !== "bot/group/confirm/closed"))) options.onPush(frame);
           return;
         }
         case "bot/turn/started":
@@ -668,7 +698,7 @@ export async function connectBotSession(options: BotConnectSessionOptions): Prom
         case "bot/confirm/closed":
         case "bot/turn/terminal":
         case "bot/computer/state": {
-          options.onPush(frame);
+          if (!shared) options.onPush(frame);
           return;
         }
         default:

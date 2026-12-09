@@ -29,12 +29,15 @@ import {
   isGatewayApkPath,
   type UpdateStatus,
 } from "../update/logic.ts";
+import type { BotGroupTarget } from "./bot-group-store.ts";
 import type { AppBuildInfo, ApkDownloadInput, ApkDownloadState, DownloadedApk } from "../contracts/update.ts";
 
 /**
  * Managed-only navigation. Every route below is reachable after the platform
  * gate; the home screen itself lists the platform-authorized instances.
  */
+type GroupScreen<Name extends string> = BotGroupTarget & { name: Name; groupScope: number };
+
 export type ScreenRoute =
   | { name: "home" }
   | { name: "settings" | "settings_notifications" | "settings_appearance" | "settings_about" }
@@ -49,10 +52,12 @@ export type ScreenRoute =
   | { name: "bot_create"; personalScope: number }
   /** Independent remote Bot conversation (`/bot/v1`, M4). */
   | { name: "bot_chat"; nodeId: string; botId: string; personalScope?: number }
-  | { name: "bot_group_create"; groupScope: number }
-  | { name: "bot_group_chat"; nodeId: string; groupId: string; groupScope: number }
-  | { name: "bot_group_settings"; nodeId: string; groupId: string; groupScope: number }
-  | { name: "bot_group_memory"; nodeId: string; groupId: string; groupScope: number };
+  | { name: "bot_group_create"; groupScope: number; shared?: true }
+  | { name: "bot_group_join"; groupScope: number }
+  | GroupScreen<"bot_group_chat">
+  | GroupScreen<"bot_group_settings">
+  | GroupScreen<"bot_group_memory">
+  | GroupScreen<"bot_group_invites">;
 
 export interface ToastState {
   id: number;

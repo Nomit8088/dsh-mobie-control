@@ -1,6 +1,6 @@
 # 独立 Bot 运行时与双轨权限模型架构设计
 
-本文记录独立 Bot 运行时、工作台与 Bot 的权限模型，以及各阶段实现与验收。M0–M4 落地 `/bot/v1` 线协议、`ledger.sqlite`、只读隔离浏览器、Gateway 双轨控制面及零正文推送，并在 Android 提供双形态首页和免 Tailnet 的 Bot 会话。M4.5 增加个人 Bot 自建，账号级治理随后在 Gateway v16 引入。当前 Gateway schema 为 18。Phase 2 在 Phase 1 基线 `200f7ab` 上接入应用连接器和无人值守只读能力。Phase 3 在 `2c982d9` 上接入 Bot 调度 DSH 主机（见 [§14](#14-phase-3bot-调度-dsh-开发主机)）。真实环境验收见[功能现状](../shared/feature-matrix.md#phase-3-验收状态)。[系统架构](../shared/architecture.md) · [公网平台协议](../shared/platform.md) · [安全与权限](../shared/security.md)
+本文记录独立 Bot 运行时、工作台与 Bot 的权限模型，以及各阶段实现与验收。M0–M4 落地 `/bot/v1` 线协议、`ledger.sqlite`、只读隔离浏览器、Gateway 双轨控制面及零正文推送，并在 Android 提供双形态首页和免 Tailnet 的 Bot 会话。M4.5 增加个人 Bot 自建，账号级治理随后在 Gateway v16 引入。当前 Gateway schema 为 19，增加多人协作群（见 [§16](#16-phase-4b-多人协作群)）。Phase 2 在 Phase 1 基线 `200f7ab` 上接入应用连接器和无人值守只读能力。Phase 3 在 `2c982d9` 上接入 Bot 调度 DSH 主机（见 [§14](#14-phase-3bot-调度-dsh-开发主机)）。真实环境验收见[功能现状](../shared/feature-matrix.md#phase-3-验收状态)。[系统架构](../shared/architecture.md) · [公网平台协议](../shared/platform.md) · [安全与权限](../shared/security.md)
 
 - **日期**：2026-12-01
 - **适用范围**：新增独立模块 `packages/bot-runtime`（规划为独立第四产品 `bot/vX.Y.Z`），以及 `packages/mobile-protocol`、`packages/gateway`、`apps/mobile`（含 Android 原生公网 WSS 通道增量）的对接；`packages/dsh-mobile-bridge` 保持零改动。
@@ -722,7 +722,7 @@ Bot 只负责理解需求、整理上下文和调度。修改代码、运行测�
 
 ## 15. Phase 4a 单账号 Bot 群聊
 
-群聊通过现有已认证的 `/bot/v1` 提供。App 用一个本账号、本节点的个人 Bot 建立连接，等双方协商 `bot/v1/groups` 且 `context.groups.enabled === true` 后进入群聊。节点从当前签名策略为每位发言 Bot 解析同一登录、设备和登记的身份，独立复核其所有者、定义、授权代次与可用模型。Phase 4a 的 RPC 只开放 `single_account`。上限为每账号每节点 32 个群、每群 8 只 Bot、每条发言链 5 次 Bot 回合。创建或更新时至少选择 2 只不同的 Bot。退权或删除 Bot 可使可用成员少于 2 只，历史仍保留。[准入](../../packages/bot-runtime/src/admission.ts) · [群聊协议](../shared/protocol.md#bot-群聊协议)
+群聊通过现有已认证的 `/bot/v1` 提供。App 用一个本账号、本节点的个人 Bot 建立连接，等双方协商 `bot/v1/groups` 且 `context.groups.enabled === true` 后进入群聊。节点从当前签名策略为每位发言 Bot 解析同一登录、设备和登记的身份，独立复核其所有者、定义、授权代次与可用模型。`single_account` 由账号本人通过节点 RPC 管理。上限为每账号每节点 32 个群、每群 8 只 Bot、每条发言链 5 次 Bot 回合。创建或更新时至少选择 2 只不同的 Bot。退权或删除 Bot 可使可用成员少于 2 只，历史仍保留。[准入](../../packages/bot-runtime/src/admission.ts) · [群聊协议](../shared/protocol.md#bot-群聊协议)
 
 ### 15.1 路由、执行与恢复
 
@@ -744,3 +744,11 @@ Bot 只负责理解需求、整理上下文和调度。修改代码、运行测�
 每位发言 Bot 收到该群的有界近期消息、较早消息的滚动摘要，以及预算内的置顶和按查询召回的群记忆。摘要和历史按资料处理。群回合使用独立的内存工作流状态，供工具确认期间暂停及恢复。群对话正文只进入 `ledger.sqlite` 的群时间线，Mastra 的持久个人话题不接收群消息。个人 L2 和继承的 L1 仅在单账号群中按发言 Bot 的记忆设置读取。群记忆由用户通过 App 管理，群回合和回合后提炼不写群记忆或个人长期记忆。计费使用发起账号的 UTC 日配额。
 
 清空聊天删除此群的消息和摘要，保留群配置、成员、群记忆、序号水位及用于去重的请求指纹和终态。链仍在运行时先结算再清空。删除群级联删除其成员、历史、摘要、记忆索引和链记录。账号清理仅删除该账号拥有的单账号群。[群台账](../../packages/bot-runtime/src/group-store.ts) · [Mastra 引擎](../../packages/bot-runtime/src/engine/mastra-engine.ts) · [安全边界](../shared/security.md#phase-4a-bot-群聊边界)
+
+## 16. Phase 4b 多人协作群
+
+Gateway 管理群名、真人角色、成员资格、邀请和同节点的群主 Bot 清单。Bot Runtime 把签名清单投影到原有群台账，独立管理聊天、摘要、群记忆、群路由及接力上限。群的持久作用域使用 `groupEpoch`，真人重新入群时获得新的 `memberEpoch`。默认采用 `mention_only`，每条发言链默认最多 3 次 Bot 回合，上限 5 次。没有点名的真人消息立即写入群时间线并扇出，在 Bot 回合进行期间也能发送，不占用模型回合或 Token 配额。[控制面](../shared/platform.md#多人协作群控制面) · [群台账](../../packages/bot-runtime/src/group-store.ts)
+
+手机用群专用凭证连接相同的 `/bot/v1`，没有个人 Bot 的成员也能进入。节点每次读取、工具执行和推帧时复核签名成员、手机登记、登录和代次。发言 Bot 的公开名称、头像、预设人格与该群的历史、滚动摘要和共享记忆进入群执行环境。按触发者的权限装配公开网页能力和公共 Skill。模型取触发者白名单与节点当前模型目录的交集，优先使用交集内的发言 Bot 偏好，再选择触发者默认模型或交集首项。回合、Token 和搜索记入触发账号的 UTC 日用量，群回合与持久个人话题分离。[准入](../../packages/bot-runtime/src/admission.ts) · [发言编排](../../packages/bot-runtime/src/engine/group-orchestrator.ts) · [安全边界](../shared/security.md#phase-4b-跨账号群聊边界)
+
+移出、退出或退权后，节点中止该成员发起的链并拒绝历史与消息请求。群解散会删除节点上的群历史、摘要、共享记忆和依附该群的记录。客户端只能在线通过当前授权读取多人群正文。对应的个人群仍使用已有按账号和登记隔离的加密缓存。[App 使用](../app/usage.md#多人协作群) · [验收状态](../shared/feature-matrix.md#phase-4b-验收状态)

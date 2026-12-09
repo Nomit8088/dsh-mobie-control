@@ -22,7 +22,7 @@ import { createAppConnectorTools } from "../capabilities/app-connections.js";
 import { createDshDispatchTools, isDshWriteTool } from "../capabilities/dsh-dispatch.js";
 import { createMailConnectorTools } from "../capabilities/mail.js";
 import { createGoogleConnectionTool, loadPublicReadOnlyMcpTools, resolveBotSearchOptions, } from "../capabilities/search.js";
-import { DEFAULT_COMPUTER_MAX_IMAGE_HISTORY_STEPS, DEFAULT_COMPUTER_MAX_STEPS, getEffectiveBotDefinition, resolveBotComputerConfig, resolveBotDefaultMaxSteps, resolveBotMemoryConfig, resolveBotThreadsConfig, resolveEffectiveQuotas, resolveProviderCredentials, resolveUserBotDefinition, } from "../config.js";
+import { DEFAULT_BOT_SYSTEM_PROMPT, DEFAULT_COMPUTER_MAX_IMAGE_HISTORY_STEPS, DEFAULT_COMPUTER_MAX_STEPS, getEffectiveBotDefinition, resolveBotComputerConfig, resolveBotDefaultMaxSteps, resolveBotMemoryConfig, resolveBotThreadsConfig, resolveEffectiveQuotas, resolveProviderCredentials, resolveUserBotDefinition, } from "../config.js";
 import { createLedgerSchedulePrepareHook, } from "../ledger.js";
 import { estimateTextTokens } from "../memory-guard.js";
 import { BotModelCatalogManager } from "../model-catalog.js";
@@ -325,10 +325,9 @@ function extractDeliverableIdsFromToolResult(result) {
     return ids;
 }
 function groupPrivacyForTurn(group, scope) {
-    if (!isBotGroupId(group.groupId) || group.speakerBotId !== scope.botId ||
+    if (!isBotGroupId(group.groupId) || group.speakerBotId !== scope.botId || group.triggerAccountId !== scope.accountId ||
         (group.visibilityMode !== "single_account" && group.visibilityMode !== "multi_account") ||
-        (group.visibilityMode === "single_account" &&
-            (group.ownerAccountId !== scope.accountId || group.triggerAccountId !== scope.accountId))) {
+        (group.visibilityMode === "single_account" && group.ownerAccountId !== scope.accountId)) {
         throw new BotError("permission/denied", "Invalid scope for a group speaker turn");
     }
     const canonical = resolveGroupExecutionPrivacy(group, group.triggerAccountId, scope.botId);
@@ -559,7 +558,7 @@ export class MastraEngine {
         }
         return null;
     }
-    createAgent(bot, useMemory = true) {
+    createAgent(bot, accountId, useMemory = true) {
         return new Agent({
             id: botAgentId(bot.botId),
             name: bot.displayName,
@@ -671,8 +670,8 @@ export class MastraEngine {
             model: ({ requestContext }) => {
                 const override = requestContext?.get(RC_MODEL);
                 const scope = requestContext?.get(RC_SCOPE);
-                if (!scope || scope.accountId !== bot.ownerAccountId || !override || !scope.allowedModels.includes(override)) {
-                    throw new BotError("permission/denied", "Bot turn requires an authorized model and owner scope");
+                if (!scope || scope.accountId !== accountId || !override || !scope.allowedModels.includes(override)) {
+                    throw new BotError("permission/denied", "Bot turn requires an authorized account and model");
                 }
                 return this.resolveModelConfig(bot.botId, override, scope.accountId);
             },
@@ -687,7 +686,7 @@ export class MastraEngine {
         const bot = resolveUserBotDefinition(this.#config, definition);
         if (!bot)
             throw new BotError("permission/denied", "invalid or deleted Bot definition");
-        const agent = this.createAgent(bot);
+        const agent = this.createAgent(bot, bot.ownerAccountId);
         this.#mastra.removeAgent(agent.id);
         this.#agents.delete(bot.botId);
         this.#mastra.addAgent(agent);
@@ -1264,8 +1263,9 @@ export class MastraEngine {
         }
     }
     async assembleTurnTools(bot, scope, signal, assertAccess, google, cli, loadUserMcpTools, mail, unattended = false, computerContext, personalAgentContext, appConnectorActor, consumeAppWriteApproval, dshTools, groupContext) {
-        const searchCfg = resolveBotSearchOptions(bot.botId, this.#options.searchByBot, this.#options.defaultSearch);
         const sharedGroup = groupContext?.visibilityMode === "multi_account";
+        const searchCfg = sharedGroup ? this.#options.defaultSearch
+            : resolveBotSearchOptions(bot.botId, this.#options.searchByBot, this.#options.defaultSearch);
         const extraTools = groupContext ? createGroupHandoffTool(groupContext, signal)
             : unattended ? {} : { ...this.#options.extraToolsProvider?.(scope) };
         const mcpServers = sharedGroup ? undefined : searchCfg?.publicMcpServers ?? bot.publicMcpServers;
@@ -1323,7 +1323,12 @@ export class MastraEngine {
                 scope,
                 ledger: this.#ledger,
                 scheduleOps: scope.permissions.schedules && !unattended && !groupContext ? this.makeScheduleOps() : undefined,
-                search: scope.permissions.search && searchCfg ? { ...searchCfg, now: this.#now } : undefined,
+                search: scope.permissions.search && searchCfg ? {
+                    backend: searchCfg.backend, fetchReader: searchCfg.fetchReader, defaultMaxResults: searchCfg.defaultMaxResults,
+                    maxResultBytes: searchCfg.maxResultBytes, timeoutMs: searchCfg.timeoutMs, now: this.#now,
+                    maxDailySearches: sharedGroup ? Math.min(searchCfg.maxDailySearches ?? Infinity, scope.quotas.maxDailySearches)
+                        : searchCfg.maxDailySearches,
+                } : undefined,
                 browserToolsProvider: effectiveBrowserProvider,
                 extraTools,
                 signal,
@@ -1480,20 +1485,20 @@ export class MastraEngine {
     }
     async *sendTurnStream(input) {
         const { scope: rawScope, turnId, requestId, text, attachments, modelOverride, signal, assertAccess, groupContext } = input;
-        const bot = this.getBotConfigOrThrow(rawScope.botId);
-        if (bot.ownerAccountId !== rawScope.accountId || rawScope.personalDefinitionRevision !== bot.definitionRevision) {
+        const groupPrivacy = groupContext ? groupPrivacyForTurn(groupContext, rawScope) : undefined;
+        const shared = groupContext?.visibilityMode === "multi_account" ? groupContext : undefined;
+        if (shared && (!assertAccess || rawScope.threadId !== `group:${shared.groupId}` || rawScope.nodeId !== this.#config.nodeId)) {
+            throw new BotError("permission/denied", "A shared turn requires the authorized group scope");
+        }
+        assertAccess?.();
+        const personalBot = shared ? undefined : this.getBotConfigOrThrow(rawScope.botId);
+        if (personalBot && (personalBot.ownerAccountId !== rawScope.accountId || rawScope.personalDefinitionRevision !== personalBot.definitionRevision)) {
             throw new BotError("permission/denied", "Bot owner and current definition required");
         }
-        const personalAgent = this.getAgentOrThrow(rawScope.botId);
-        assertAccess?.();
-        const groupPrivacy = groupContext ? groupPrivacyForTurn(groupContext, rawScope) : undefined;
+        const bot = personalBot ?? { botId: rawScope.botId, displayName: shared.speakerName, systemPrompt: DEFAULT_BOT_SYSTEM_PROMPT };
+        const personalAgent = groupContext ? undefined : this.getAgentOrThrow(rawScope.botId);
         const quotaAccountId = groupPrivacy?.quotaAccountId ?? rawScope.accountId;
-        if (quotaAccountId !== rawScope.accountId && !this.#admission) {
-            throw new BotError("authority/unavailable", "Cannot resolve the group quota account's live budget");
-        }
         const liveQuotas = this.#admission?.getLiveAccountQuotas(quotaAccountId) ?? rawScope.quotas;
-        const speakerQuotas = quotaAccountId === rawScope.accountId ? liveQuotas
-            : this.#admission.getLiveAccountQuotas(rawScope.accountId);
         const resolvedThread = groupContext ? undefined : this.#ledger.threads.resolveOwnedThread(rawScope.botId, rawScope.accountId, input.threadId ?? rawScope.threadId, this.#now());
         const threadId = groupContext ? `group:${groupContext.groupId}` : resolvedThread.threadId;
         const permissions = groupPrivacy ? {
@@ -1506,7 +1511,9 @@ export class MastraEngine {
             dshDispatch: groupPrivacy.dshDispatch && rawScope.permissions.dshDispatch === true,
             computer: groupPrivacy.computer && rawScope.permissions.computer === true,
         } : rawScope.permissions;
-        const scope = { ...rawScope, threadId, quotas: speakerQuotas, permissions };
+        const scope = { ...rawScope, threadId, quotas: liveQuotas, permissions };
+        const intentBotId = shared ? `shared:${shared.groupId}:${scope.botId}` : scope.botId;
+        const requestedModel = modelOverride ?? (shared ? scope.defaultModel ?? scope.allowedModels[0] : undefined);
         const memory = resolvedThread ? { thread: threadId, resource: botResourceId(scope.botId, scope.accountId) } : undefined;
         const attachmentScope = groupContext?.attachmentScope ?? scope;
         if (groupContext && attachments?.length &&
@@ -1518,15 +1525,15 @@ export class MastraEngine {
             text,
             threadId,
             attachments: (attachments ?? []).map(a => ({ id: a.attachmentId, sha256: a.sha256 })),
-            modelOverride: modelOverride ?? null,
+            modelOverride: requestedModel ?? null,
             ...(groupContext && attachments?.length ? { attachmentBotId: attachmentScope.botId } : {}),
         }), "utf8"));
         // Settled requests can be replayed even if their attachment files or model configuration have changed.
-        const previous = this.#ledger.getTurnByRequestId(scope.botId, scope.accountId, requestId);
+        const previous = this.#ledger.getTurnByRequestId(intentBotId, scope.accountId, requestId);
         const effectiveModel = previous
             ? previous.model ?? scope.defaultModel ?? scope.allowedModels[0] ?? "unknown"
-            : this.resolveTurnModel(scope, modelOverride);
-        const reasoningEffort = this.resolveTurnReasoningEffort(scope, effectiveModel, modelOverride);
+            : this.resolveTurnModel(scope, requestedModel);
+        const reasoningEffort = shared ? null : this.resolveTurnReasoningEffort(scope, effectiveModel, modelOverride);
         const effectiveModelSupportsImages = this.#modelCatalog.supportsImages(effectiveModel);
         const attachmentContent = !previous && attachments?.length
             ? await prepareTurnAttachmentContent({
@@ -1542,7 +1549,7 @@ export class MastraEngine {
         signal.throwIfAborted();
         const now = this.#now();
         const intent = this.#ledger.beginTurnIntent({
-            botId: scope.botId,
+            botId: intentBotId,
             accountId: scope.accountId,
             requestId,
             turnId,
@@ -1575,7 +1582,7 @@ export class MastraEngine {
                 ...(intent.record.usage ? { usage: intent.record.usage } : {}),
                 ...(intent.record.errorCode
                     ? {
-                        error: {
+                        error: shared ? new BotError(intent.record.errorCode).toWire() : {
                             code: intent.record.errorCode,
                             message: intent.record.errorMessage ?? intent.record.errorCode,
                             retryable: false,
@@ -1595,7 +1602,7 @@ export class MastraEngine {
         const handle = {
             turnId,
             requestId,
-            botId: scope.botId,
+            botId: intentBotId,
             accountId: scope.accountId,
             threadId,
             model: effectiveModel,
@@ -1608,7 +1615,7 @@ export class MastraEngine {
         };
         this.#activeTurns.set(turnId, handle);
         const isAccessRevoked = (error) => error instanceof BotError && (error.code === "permission/denied" || error.code === "authority/unavailable" || error.code === "auth/expired" ||
-            (groupContext && error.code === "group/member-invalid"));
+            (groupContext && error.code === "group/member-invalid") || (shared && error.code === "group/forbidden"));
         const onExternalAbort = () => {
             if (!handle.abortReason)
                 handle.abortReason = groupContext && isAccessRevoked(signal.reason) ? "revoked" : "cancelled";
@@ -1635,7 +1642,11 @@ export class MastraEngine {
             if (resolvedThread)
                 await this.ensureThread(scope.botId, scope.accountId, threadId, resolvedThread.title);
             assertAccess?.();
-            const profile = this.#ledger.getPersonalSettingsProfile(scope.botId, scope.accountId);
+            const profile = !groupPrivacy || groupPrivacy.personalInstructions || groupPrivacy.personalMemory || groupPrivacy.privateSkills
+                ? this.#ledger.getPersonalSettingsProfile(scope.botId, scope.accountId) : undefined;
+            const memoryEnabled = profile?.memoryEnabled ?? false;
+            const inheritAccountMemory = profile?.inheritAccountMemory ?? false;
+            const disabledSkillIds = !groupPrivacy || groupPrivacy.privateSkills ? profile?.disabledSkillIds ?? [] : [];
             const defaultSkillContext = {
                 accountId: scope.accountId,
                 botId: scope.botId,
@@ -1646,7 +1657,7 @@ export class MastraEngine {
                     ? { ...input.skillPermissionContext, ...defaultSkillContext }
                     : { ...defaultSkillContext, publicOnly: true }
                 : input.skillPermissionContext ?? defaultSkillContext;
-            const readMemory = !groupPrivacy || (groupPrivacy.personalMemory && profile.memoryEnabled);
+            const readMemory = !groupPrivacy || (groupPrivacy.personalMemory && memoryEnabled);
             const memoryEventCollector = createTurnMemoryEventCollector();
             let threadSummary;
             if (memory) {
@@ -1726,9 +1737,9 @@ export class MastraEngine {
             const allowConnectors = !groupPrivacy || scope.permissions.connectors;
             const assembled = await this.assembleTurnTools(bot, scope, turnController.signal, assertAccess, allowConnectors ? input.google : undefined, allowConnectors ? input.cli : undefined, allowConnectors ? input.loadUserMcpTools : undefined, allowConnectors ? input.mail : undefined, false, computerTurnState ? { supportsImages: effectiveModelSupportsImages, state: computerTurnState } : undefined, {
                 threadId,
-                memoryEnabled: !groupContext && profile.memoryEnabled,
-                inheritAccountMemory: profile.inheritAccountMemory,
-                disabledSkillIds: profile.disabledSkillIds,
+                memoryEnabled: !groupContext && memoryEnabled,
+                inheritAccountMemory,
+                disabledSkillIds,
                 skillPermissionContext: skillPermCtx,
                 memoryEventCollector,
                 readMemory,
@@ -1775,22 +1786,23 @@ export class MastraEngine {
                 botId: scope.botId,
                 accountId: scope.accountId,
                 queryText: text,
-                inheritAccountMemory: profile.inheritAccountMemory,
+                inheritAccountMemory,
                 pinnedBudgetTokens: this.#memoryConfig.pinnedBudgetTokens,
                 recallTopK: this.#memoryConfig.recallTopK,
             }) : undefined;
             const skillCatalog = this.#skillManager
-                ? this.#skillManager.getPromptCatalog(skillPermCtx, profile.disabledSkillIds)
+                ? this.#skillManager.getPromptCatalog(skillPermCtx, disabledSkillIds)
                 : [];
+            const personalInstructions = !groupPrivacy || groupPrivacy.personalInstructions;
             const builtSystemPrompt = buildAgentSystemPrompt({
                 baseSystemPrompt: bot.systemPrompt,
-                personaPreset: profile.personaPreset,
+                personaPreset: (personalInstructions ? profile?.personaPreset : shared?.sharedPersona) ?? "default",
                 botDisplayName: groupContext ? undefined : bot.displayName,
                 nowMs: this.#now(),
-                userInstructions: !groupPrivacy || groupPrivacy.personalInstructions ? profile.instructions : undefined,
+                userInstructions: personalInstructions ? profile?.instructions : undefined,
                 connectorStatuses: allowConnectors ? input.connectorStatuses : undefined,
-                memoryEnabled: profile.memoryEnabled,
-                inheritAccountMemory: profile.inheritAccountMemory,
+                memoryEnabled,
+                inheritAccountMemory,
                 accountPinnedMemories: memSelection?.accountPinned,
                 accountRecalledMemories: memSelection?.accountRecalled,
                 botPinnedMemories: memSelection?.botPinned,
@@ -1810,7 +1822,7 @@ export class MastraEngine {
                 receivedInput = `${builtSystemPrompt}\n\n${groupPrefill}\n\n${authoredMessage.content}`;
             // The pinned Mastra version needs a workflow store to park an approval.
             // Each group speaker gets a separate in-memory store and no chat Memory instance.
-            const agent = groupContext ? this.createAgent(bot, false) : personalAgent;
+            const agent = personalAgent ?? this.createAgent(bot, scope.accountId, false);
             if (groupContext) {
                 groupMastra = new Mastra({
                     logger: false,
@@ -1953,11 +1965,11 @@ export class MastraEngine {
                         const isErr = Boolean(payload?.isError) || isStructuredError || isExecFailure;
                         if (!isErr)
                             sourceCollector.addToolResult(toolName, rawResult);
-                        const summary = isErr
+                        const summary = shared ? undefined : isErr
                             ? (formatComputerToolProgressSummary(toolName, "failed", cachedCall?.args, rawResult) ??
                                 publicWebFailureSummary(toolName, rawResult))
                             : formatComputerToolProgressSummary(toolName, "completed", cachedCall?.args, rawResult);
-                        const deliverableIds = isErr ? [] : extractDeliverableIdsFromToolResult(rawResult);
+                        const deliverableIds = shared || isErr ? [] : extractDeliverableIdsFromToolResult(rawResult);
                         for (const dlvId of deliverableIds) {
                             if (!seenDeliverableIds.has(dlvId)) {
                                 seenDeliverableIds.add(dlvId);
@@ -1985,8 +1997,9 @@ export class MastraEngine {
                         const toolCallId = String(payload?.toolCallId ?? "");
                         const toolName = String(payload?.toolName ?? "");
                         const cachedCall = toolCallId ? toolCallsById.get(toolCallId) : undefined;
-                        const summary = formatComputerToolProgressSummary(toolName, "failed", cachedCall?.args, payload?.error) ??
-                            publicWebFailureSummary(toolName, payload?.error);
+                        const summary = shared ? undefined :
+                            formatComputerToolProgressSummary(toolName, "failed", cachedCall?.args, payload?.error) ??
+                                publicWebFailureSummary(toolName, payload?.error);
                         yield {
                             type: "tool_progress",
                             turnId,
@@ -1999,6 +2012,8 @@ export class MastraEngine {
                         };
                     }
                     else if (cType === "tool-call-approval") {
+                        if (shared)
+                            throw new BotError("capability/forbidden");
                         pendingApproval = {
                             runId: String(payload?.runId ?? currentStream.runId ?? ""),
                             toolCallId: String(payload?.toolCallId ?? ""),
@@ -2343,11 +2358,11 @@ export class MastraEngine {
                 ], finishedAt);
             }
             // Only direct personal conversation is eligible for automatic extraction.
-            if (memory && this.#memoryConfig.autoExtract && profile.memoryEnabled && !memoryEventCollector.hasWrites()) {
+            if (memory && this.#memoryConfig.autoExtract && memoryEnabled && !memoryEventCollector.hasWrites()) {
                 const extractBotId = scope.botId;
                 const extractAccountId = scope.accountId;
                 const extractText = text;
-                const extractInherit = profile.inheritAccountMemory;
+                const extractInherit = inheritAccountMemory;
                 this.scheduleBackgroundTask(() => {
                     runPostTurnMemoryExtraction({
                         botId: extractBotId,
@@ -2407,9 +2422,10 @@ export class MastraEngine {
                 };
             }
             const status = isCancel ? "cancelled" : "failed";
-            const safeError = attachmentContent && !(error instanceof BotError)
-                ? new BotError("turn/failed", "Model failed to process the attachment turn")
-                : error;
+            const safeError = shared ? new BotError(toBotWireError(error, "turn/failed").code)
+                : attachmentContent && !(error instanceof BotError)
+                    ? new BotError("turn/failed", "Model failed to process the attachment turn")
+                    : error;
             const wireErr = isCancel ? undefined : toBotWireError(safeError, "turn/failed");
             if (!settled) {
                 this.#ledger.settleTurn(turnId, status, {

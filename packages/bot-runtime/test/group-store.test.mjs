@@ -38,6 +38,13 @@ function create(groups, patch = {}) {
   return groups.createGroup({ nodeId, ownerAccountId, title: "Project chat", botIds: ["bot_a", "bot_b"], now, ...patch });
 }
 
+function sharedPolicy(patch = {}) {
+  return { groupId: "grp_shared_test", ownerAccountId, title: "Shared chat", groupEpoch: 1, membershipRevision: 2,
+    members: [{ accountId: ownerAccountId, role: "owner", displayName: "Owner", accountEpoch: 1, memberEpoch: 1 },
+      { accountId: otherAccountId, role: "member", displayName: "Member", accountEpoch: 1, memberEpoch: 2 }],
+    botIds: ["bot_a", "bot_b"], ...patch };
+}
+
 function chainInput(group, requestId, patch = {}) {
   return {
     groupId: group.groupId,
@@ -259,11 +266,67 @@ test("group memories support guarded CRUD, search, ordering, locking, and physic
   assert.equal(groups.searchMemories({ groupId: other, query: "blueprints" }).length, 1);
 });
 
+test("Gateway projections preserve same-epoch state and cascade dissolved or replaced groups", t => {
+  const { ledger: { groups }, reopen, path } = withLedger(t);
+  const policy = sharedPolicy();
+  const { groupId } = policy;
+  const single = create(groups);
+  assert.throws(() => create(groups, { visibilityMode: "multi_account" }), { code: "group/forbidden" });
+  assert.deepEqual(groups.applySharedGroups(nodeId, [policy], now), [groupId]);
+  const group = groups.getGroup(groupId);
+  assert.equal(group.routingMode, "mention_only");
+  assert.deepEqual(groups.listMembers(groupId).filter(member => member.memberKind === "account").map(member => member.displayAlias), ["Owner", "Member"]);
+  assert.throws(() => groups.updateGroup(groupId, group.revision, { botIds: [] }), { code: "group/forbidden" });
+  assert.throws(() => groups.deleteGroup(groupId), { code: "group/forbidden" });
+  const routed = groups.updateGroup(groupId, group.revision, { routingMode: "all", maxChainReplies: 4, now });
+  const chain = groups.beginChain(chainInput(routed, "shared_history"));
+  groups.finishChain(groupId, chain.record.chainId, "completed");
+  groups.putSummary({ groupId, throughSeq: chain.message.seq, text: "Prior shared exchange" });
+  const locked = groups.upsertMemory({ groupId, actor: "user", content: "Shared blueprints", key: "blueprints", locked: true }).item;
+  assert.throws(() => groups.upsertMemory({ groupId, actor: "member", content: "Replace memory", key: "blueprints" }), { code: "memory/locked" });
+  assert.throws(() => groups.upsertMemory({ groupId, actor: "member", content: "Create a lock", locked: true }), { code: "memory/locked" });
+  assert.throws(() => groups.editMemory({ groupId, actor: "member", memoryId: locked.memoryId, locked: false }), { code: "memory/locked" });
+  assert.throws(() => groups.deleteMemory({ groupId, actor: "member", memoryId: locked.memoryId }), { code: "memory/locked" });
+  assert.equal(groups.upsertMemory({ groupId, actor: "member", content: "A shared fact" }).item.source, "explicit");
+  assert.equal(groups.clearMemories(groupId, { actor: "member", includeLocked: true }), 1);
+  assert.deepEqual(groups.applySharedGroups(nodeId, [policy], now + 1), []);
+  const revised = sharedPolicy({ title: "Renamed", membershipRevision: 3, botIds: ["bot_c"], members: [policy.members[0]] });
+  assert.deepEqual(groups.applySharedGroups(nodeId, [revised], now + 2), [groupId]);
+  const after = reopen().groups;
+  assert.equal(after.getSharedGroupEpoch(groupId), 1);
+  assert.equal(after.getSharedGroupMembershipRevision(groupId), 3);
+  assert.equal(after.getGroup(groupId).title, "Renamed");
+  assert.equal(after.getGroup(groupId).routingMode, "all");
+  assert.equal(after.getGroup(groupId).maxChainReplies, 4);
+  assert.deepEqual(activeBots(after, groupId), ["bot_c"]);
+  assert.equal(after.listMembers(groupId).some(member => member.memberId === otherAccountId), false);
+  assert.deepEqual(after.listMessages(groupId).items, [chain.message]);
+  assert.equal(after.getChainByRequest(groupId, "shared_history", ownerAccountId).status, "completed");
+  assert.equal(after.getSummary(groupId).throughSeq, chain.message.seq);
+  assert.deepEqual(after.searchMemories({ groupId, query: "blueprints" }), [locked]);
+  assert.throws(() => after.applySharedGroups(nodeId, [sharedPolicy({ groupId: single.groupId })], now + 3), { code: "group/conflict" });
+  assert.equal(after.getSharedGroupEpoch(groupId), 1);
+  assert.deepEqual(after.applySharedGroups(nodeId, [sharedPolicy({ groupEpoch: 2, botIds: [] })], now + 4), [groupId]);
+  assert.equal(after.getSharedGroupEpoch(groupId), 2);
+  assert.equal(after.getGroup(groupId).routingMode, "mention_only");
+  assert.deepEqual(after.listMessages(groupId).items, []);
+  assert.equal(after.getChain(groupId, chain.record.chainId), null);
+  assert.deepEqual(after.applySharedGroups(nodeId, [], now + 5), [groupId]);
+  assert.equal(after.getGroup(groupId), null);
+  assert.equal(after.getSharedGroupEpoch(groupId), null);
+  assert.ok(after.getGroup(single.groupId));
+  const db = new DatabaseSync(path);
+  t.after(() => db.close());
+  assert.equal(db.prepare("SELECT count(*) AS count FROM bot_group_memories_fts").get().count, 0);
+});
+
 test("policy, definition, user and account changes preserve unrelated membership scopes and message history", t => {
   const { ledger } = withLedger(t);
   const groups = ledger.groups;
   const mine = create(groups).groupId;
-  const shared = create(groups, { visibilityMode: "multi_account" }).groupId;
+  const policy = sharedPolicy();
+  groups.applySharedGroups(nodeId, [policy], now);
+  const shared = policy.groupId;
   const other = create(groups, { ownerAccountId: otherAccountId }).groupId;
   const remote = create(groups, { nodeId: otherNodeId }).groupId;
   append(groups, mine, { senderId: "bot_a" });
@@ -286,14 +349,14 @@ test("policy, definition, user and account changes preserve unrelated membership
     botId: "bot_b", issuedAt: now, expiresAt: now + 60_000, change: { type: "delete" },
   };
   ledger.beginPersonalOperation(operation, "delete-operation");
-  assert.deepEqual(activeBots(groups, shared), ["bot_a"]);
+  assert.deepEqual(activeBots(groups, shared), ["bot_a", "bot_b"]);
   assert.deepEqual(activeBots(groups, other), []);
   assert.deepEqual(activeBots(groups, remote), ["bot_a", "bot_b"]);
   const direct = create(groups, { botIds: ["bot_a", "bot_c"] }).groupId;
   ledger.revokeUserGrant("bot_a", ownerAccountId, 3, now + 3);
   assert.deepEqual(activeBots(groups, direct), ["bot_c"]);
   assert.deepEqual(activeBots(groups, remote), ["bot_a", "bot_b"]);
-  assert.deepEqual(activeBots(groups, shared), ["bot_a"]);
+  assert.deepEqual(activeBots(groups, shared), ["bot_a", "bot_b"]);
   ledger.purgeAccountRecords(ownerAccountId, now + 4);
   assert.equal(groups.getGroup(mine), null);
   assert.equal(groups.getGroup(remote), null);

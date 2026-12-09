@@ -1,5 +1,6 @@
 import { BOT_MIN_APP_VERSION } from '@dsh-mobile/protocol';
 import { platformId } from "./platform-common.js";
+import { consoleBotGroupDissolvePath } from "./platform-bot-groups.js";
 import { code, consoleTable, CONSOLE_ROUTES as routes, escape, form, hidden, icon, notice, page, time } from "./platform-console.js";
 import { unifiedDevicePill, userPath } from "./platform-console-control.js";
 import { personalBotAdminPath } from "./platform-console-personal-bots.js";
@@ -51,6 +52,8 @@ function renderNodeCapabilities(cap) {
         tags.push('Obsidian');
     if (cap.dshDispatch)
         tags.push('DSH 工作台调度');
+    if (cap.multiUserGroups)
+        tags.push('跨账号 Bot 群聊');
     if (!tags.length)
         return '<span class="muted">仅基础对话</span>';
     return `<div class="model-chips">${tags.map(t => `<span class="pill active">${escape(t)}</span>`).join('')}</div>`;
@@ -159,6 +162,8 @@ export function consoleBots(context, botNodes, accountSummaries, userBots, optio
                 permBadges.push('<span class="pill active">内网连接器</span>');
             if (policy.permissions.dshDispatch)
                 permBadges.push('<span class="pill active">DSH 工作台调度</span>');
+            if (policy.permissions.multiUserGroups)
+                permBadges.push('<span class="pill active">跨账号群聊</span>');
             if (account.role === 'admin' && policy.permissions.computer)
                 permBadges.push('<span class="pill active">电脑控制</span>');
         }
@@ -221,9 +226,14 @@ export function consoleBots(context, botNodes, accountSummaries, userBots, optio
             actionHtml,
         ];
     });
+    const sharedGroupRecords = (options.sharedGroups ?? []).map(group => [
+        code(group.groupId), code(group.nodeId), String(group.memberCount), String(group.botCount),
+        `<details class="danger-fold"><summary>解散群聊</summary><div class="confirm"><p>解散后，群成员将失去访问权限。</p>${form(consoleBotGroupDissolvePath, csrf, hidden('groupId', group.groupId) + hidden('expectedRevision', group.revision), '确认解散', { buttonClass: 'button-danger-solid' })}</div></details>`,
+    ]);
     const body = `${bannerHtml}${statsHtml}
     ${consoleTable('Bot 节点与模型池', ['节点', '状态', '连接', '运行时与修订', '节点能力', '已上报模型池', '托管规模', '操作'], nodeRecords, '暂无已登记 Bot 节点。部署 bot-runtime 容器并完成注册后将自动上报可用模型与能力。', '查找节点')}
     ${consoleTable(`账号 Bot 策略与今日用量（UTC ${dayKey}，00:00 重置）`, ['账号', '策略状态与节点', '功能权限', '已分配模型', '今日用量 / 每日配额', 'Bot 数量', '操作'], accountRecords, '暂无账号记录。', '查找账号')}
-    ${consoleTable('全部用户 Bot', ['Bot', '所属账号', '所属节点', '状态', '创建时间', '操作'], userBotRecords, '全站暂无用户创建的 Bot。', '查找 Bot')}`;
+    ${consoleTable('全部用户 Bot', ['Bot', '所属账号', '所属节点', '状态', '创建时间', '操作'], userBotRecords, '全站暂无用户创建的 Bot。', '查找 Bot')}
+    <div id="shared-groups">${consoleTable('跨账号 Bot 群聊', ['群聊 ID', '节点 ID', '成员数', 'Bot 数', '操作'], sharedGroupRecords, '暂无跨账号 Bot 群聊。', '查找群聊')}</div>`;
     return page('Bot 与节点', body, context, routes.bots, '', `<a class="button button-quiet" href="${relationshipsPath}">拓扑视图</a>`);
 }

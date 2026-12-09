@@ -57,7 +57,8 @@ export declare class GroupOrchestrator {
     start(anchor: BotAuthenticatedSession, group: BotGroupRecord, args: BotGroupSendArgs, senderName: string): BotGroupSendResult;
     snapshot(groupId: string, viewer: BotAuthenticatedSession): BotGroupActiveChain | null;
     isRunning(groupId: string): boolean;
-    cancel(groupId: string, chainId: string): boolean;
+    cancel(groupId: string, chainId: string, callerAccountId?: string): boolean;
+    private cancelChain;
     respondConfirmation(group: BotGroupRecord, viewer: BotAuthenticatedSession, args: BotGroupConfirmArgs): Promise<void>;
     enforcePolicy(groupId?: string): void;
     invalidateAccountTools(accountIds: ReadonlySet<string>): void;
@@ -66,6 +67,7 @@ export declare class GroupOrchestrator {
     private emit;
     private checkChain;
     private checkChainAccess;
+    private matchesSharedChain;
     private checkMember;
     private checkTurn;
     private run;

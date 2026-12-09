@@ -9,6 +9,12 @@ import { setImmediate as yieldImmediate } from "node:timers/promises";
 import {
   PLATFORM_APP_BOTS_PATH,
   PLATFORM_BOT_CONNECT_PATH,
+  PLATFORM_APP_BOT_GROUPS_PATH,
+  PLATFORM_BOT_GROUP_CONNECT_PATH,
+  BOT_SHARED_GROUP_ANCHOR,
+  TRUST_DOMAIN_PURPOSES,
+  trustSigningBytes,
+  trustKeyWindows,
   b64urlDecode,
   b64urlEncode,
   botSigningBytes,
@@ -200,6 +206,14 @@ function createInMemoryGateway() {
   const issuer = generateKeyPairSync("ed25519");
   const issuerPub = rawPublicKey(issuer.publicKey);
   const issuerKid = sha256Hex(issuerPub);
+  const root = generateKeyPairSync("ed25519");
+  const rootPub = rawPublicKey(root.publicKey);
+  const trustRoot = { kid: sha256Hex(rootPub), publicKey: b64urlEncode(rootPub) };
+  const botLeaf = generateKeyPairSync("ed25519");
+  const botPub = rawPublicKey(botLeaf.publicKey);
+  const botKid = sha256Hex(botPub);
+  const issuedAt = Date.now() - 1_000;
+  const sharedScope = { groupId: "grp_test", groupEpoch: 4, memberEpoch: 7 };
   const nodeKey = generateKeyPairSync("ed25519");
   const nodePub = rawPublicKey(nodeKey.publicKey);
   const nodeKeyFp = sha256Hex(nodePub);
@@ -207,6 +221,7 @@ function createInMemoryGateway() {
 
   let botsBehavior = "ok";
   let connectBehavior = "ok";
+  let groupsBehavior = "ok";
   let session = null;
   let gen = { bootId: "boot_m4", connectionGeneration: 1, taskGeneration: 1 };
   const challenges = new Map();
@@ -217,6 +232,9 @@ function createInMemoryGateway() {
     [PLATFORM_LOGOUT_PATH, ["app-logout", "POST"]],
     [PLATFORM_APP_BOTS_PATH, ["app-register", "GET"]],
     [PLATFORM_BOT_CONNECT_PATH, ["lease-request", "POST"]],
+    [PLATFORM_BOT_GROUP_CONNECT_PATH, ["lease-request", "POST"]],
+    [PLATFORM_APP_BOT_GROUPS_PATH, ["app-register", "GET"]],
+    [`${PLATFORM_APP_BOT_GROUPS_PATH}/invites`, ["app-register", "POST"]],
   ]);
 
   function signPlatform(unsigned, key = issuer.privateKey) {
@@ -282,28 +300,16 @@ function createInMemoryGateway() {
       const now = Date.now();
 
       if (req.method === "GET" && req.path === PLATFORM_TRUST_KEYS_PATH) {
-        return jsonResp(200, signPlatform({
-          schemaVersion: 1,
-          purpose: "keyset",
-          issuer: platformId,
-          audience: { kind: "platform", platformId },
-          kid: issuerKid,
-          payload: {
-            schemaVersion: 1,
-            issuer: platformId,
-            version: 1,
-            issuedAt: now - 1_000,
-            expiresAt: now + 6 * 86_400_000,
-            keys: [{
-              kid: issuerKid,
-              algorithm: "Ed25519",
-              publicKey: b64urlEncode(issuerPub),
-              purposes: ["keyset", "business-lease", "platform-time"],
-              notBefore: now - 1_000,
-              expiresAt: now + 6 * 86_400_000,
-            }],
-          },
-        }));
+        const payload = { schemaVersion: 2, issuer: platformId, version: 1, issuedAt, expiresAt: issuedAt + 86_400_000,
+          root: trustRoot, revokedKeys: [], keys: [
+            { kid: issuerKid, algorithm: "Ed25519", publicKey: b64urlEncode(issuerPub), domain: "dsh",
+              purposes: TRUST_DOMAIN_PURPOSES.dsh, ...trustKeyWindows(issuedAt) },
+            { kid: botKid, algorithm: "Ed25519", publicKey: b64urlEncode(botPub), domain: "bot",
+              purposes: TRUST_DOMAIN_PURPOSES.bot, ...trustKeyWindows(issuedAt) },
+          ] };
+        const unsigned = { schemaVersion: 1, purpose: "trust-keyset", issuer: platformId, kid: trustRoot.kid, payload };
+        const signature = nodeSign(null, Buffer.from(trustSigningBytes(unsigned)), root.privateKey);
+        return jsonResp(200, { keyset: { ...unsigned, signature: b64urlEncode(signature) }, rootChain: [] });
       }
 
       if (req.method === "POST" && req.path === PLATFORM_TRUST_TIME_PATH) {
@@ -325,7 +331,8 @@ function createInMemoryGateway() {
         }
         const route = routeMap.get(body.path);
         if (!route) return jsonResp(400, { code: "request/invalid", message: "Unknown route" });
-        const [purpose, method] = route;
+        const [purpose, defaultMethod] = route;
+        const method = body.path === PLATFORM_APP_BOT_GROUPS_PATH && body.bodyDigest !== sha256Hex(utf8("")) ? "POST" : defaultMethod;
         const challenge = {
           schemaVersion: 1,
           challengeId: "ch_" + b64urlEncode(randomBytes(16)),
@@ -433,12 +440,40 @@ function createInMemoryGateway() {
         });
       }
 
-      if (req.method === "POST" && req.path === PLATFORM_BOT_CONNECT_PATH) {
-        const { identity } = verifyAppProof(headers, req.path, bodyText);
+      if (req.path === PLATFORM_APP_BOT_GROUPS_PATH || req.path === `${PLATFORM_APP_BOT_GROUPS_PATH}/invites`) {
+        const { identity, stored } = verifyAppProof(headers, req.path, bodyText);
+        assert.equal(stored.purpose, "app-register");
+        assert.equal(identity.hostId, null);
+        assert.ok(identity.registrationId);
+        if (req.method === "GET") {
+          if (groupsBehavior === "404") return jsonResp(404, { code: "request/not-found" });
+          if (groupsBehavior === "403") return jsonResp(403, { code: "permission/denied" });
+          return jsonResp(200, { schemaVersion: 1, canCreate: true, canJoin: true, groups: [] });
+        }
         const body = JSON.parse(bodyText);
+        assert.equal(identity.registrationId, body.registrationId);
+        if (req.path.endsWith("/invites")) {
+          assert.deepEqual(body, { action: "list", groupId: sharedScope.groupId, registrationId: identity.registrationId });
+          return jsonResp(200, { revision: 1, invites: [] });
+        }
+        assert.deepEqual(body, { nodeId, botIds: ["research"], registrationId: identity.registrationId, title: "小组" });
+        return jsonResp(200, { group: { groupId: sharedScope.groupId, groupEpoch: sharedScope.groupEpoch, nodeId, ownerAccountId: session.accountId, title: body.title,
+          revision: 1, membershipRevision: sharedScope.memberEpoch, botIds: body.botIds,
+          members: [{ accountId: session.accountId, role: "owner", displayName: "小组成员", accountEpoch: 1, memberEpoch: sharedScope.memberEpoch }],
+          bots: [{ botId: "research", displayName: "Research Bot", avatar: "whale:blue", status: "active", ready: true }],
+          } });
+      }
+
+      if (req.method === "POST" && (req.path === PLATFORM_BOT_CONNECT_PATH || req.path === PLATFORM_BOT_GROUP_CONNECT_PATH)) {
+        const { identity, stored } = verifyAppProof(headers, req.path, bodyText);
+        const body = JSON.parse(bodyText);
+        assert.equal(stored.purpose, "lease-request");
         assert.equal(identity.hostId, null, "bot-connect PoP must keep hostId null");
         assert.equal(identity.registrationId, body.registrationId, "bot-connect PoP must bind registrationId");
-        const targetNodeId = connectBehavior === "mismatch-node" ? "bn_" + "b".repeat(32) : body.nodeId;
+        const shared = req.path === PLATFORM_BOT_GROUP_CONNECT_PATH;
+        if (shared) assert.deepEqual(body, { groupId: sharedScope.groupId, registrationId: identity.registrationId });
+        const botId = shared ? BOT_SHARED_GROUP_ANCHOR : body.botId;
+        const targetNodeId = connectBehavior === "mismatch-node" ? "bn_" + "b".repeat(32) : shared ? nodeId : body.nodeId;
         const leaseId = "lease_" + b64urlEncode(randomBytes(16));
         const bindingId = computeBotBindingId(
           {
@@ -450,14 +485,16 @@ function createInMemoryGateway() {
             deviceKeyFingerprint: session.fingerprint,
             nodeId: targetNodeId,
             nodeKeyFingerprint: nodeKeyFp,
-            botId: body.botId,
+            botId,
+            ...(shared ? { groupScope: sharedScope } : {}),
           },
           sha256Hex,
         );
         const binding = {
           schemaVersion: 1,
           nodeId: targetNodeId,
-          botId: body.botId,
+          botId,
+          ...(shared ? { groupScope: sharedScope } : {}),
           accountId: session.accountId,
           registrationId: body.registrationId,
           deviceId: session.deviceId,
@@ -478,7 +515,8 @@ function createInMemoryGateway() {
         const leasePayload = {
           schemaVersion: 1,
           nodeId: targetNodeId,
-          botId: body.botId,
+          botId,
+          ...(shared ? { groupScope: connectBehavior === "mismatch-scope" ? { ...sharedScope, memberEpoch: sharedScope.memberEpoch + 1 } : sharedScope } : {}),
           accountId: session.accountId,
           registrationId: body.registrationId,
           deviceId: session.deviceId,
@@ -491,14 +529,14 @@ function createInMemoryGateway() {
           expiresAt: now + 300_000,
           loginAbsoluteExpiresAt: session.absoluteExpiresAt,
         };
-        const leaseKey = connectBehavior === "bad-sig" ? generateKeyPairSync("ed25519").privateKey : issuer.privateKey;
+        const leaseKey = connectBehavior === "bad-sig" ? generateKeyPairSync("ed25519").privateKey : shared ? botLeaf.privateKey : issuer.privateKey;
         const lease = signBot(
           {
             schemaVersion: 1,
             purpose: "bot-lease",
             issuer: platformId,
             audience: { kind: "bot-node", nodeId: targetNodeId },
-            kid: issuerKid,
+            kid: shared ? botKid : issuerKid,
             payload: leasePayload,
           },
           leaseKey,
@@ -519,8 +557,10 @@ function createInMemoryGateway() {
     origin,
     platformId,
     nodeId,
+    sharedScope,
     transport,
     requests,
+    setGroupsBehavior(next) { groupsBehavior = next; },
     setBotsBehavior(next) { botsBehavior = next; },
     setConnectBehavior(next) { connectBehavior = next; },
   };
@@ -624,4 +664,38 @@ test("PlatformAccountClient.connectBot sends registration-bound lease-request Po
   gw.setConnectBehavior("ok");
   const okAgain = await client.connectBot({ nodeId: gw.nodeId, botId: "research", registrationId });
   assert.equal(okAgain.ok, true);
+});
+
+
+test("collaboration uses registration-bound app proof and verifies the exact group lease signature", async () => {
+  const gw = createInMemoryGateway();
+  const client = createPlatformAccountClient({ transport: gw.transport, crypto: createNodeDeviceCrypto(), store: createMemoryStore(),
+    origin: gw.origin, platformId: gw.platformId, bootId: "boot_m4", verify: platformEd25519Verify, sha256: platformSha256 });
+  assert.equal((await client.init()).ok, true);
+  assert.equal((await client.login({ username: "m4user", password: "secret" })).ok, true);
+  const time = await client.ensureBusinessTime();
+  assert.equal(time.ok, true, JSON.stringify(time));
+  const registrationId = `reg_${b64urlEncode(randomBytes(16))}`;
+  const input = { nodeId: gw.nodeId, registrationId, groupScope: gw.sharedScope };
+  assert.deepEqual(await client.listSharedBotGroups(registrationId), { ok: true, value: { schemaVersion: 1, canCreate: true, canJoin: true, groups: [] } });
+  for (const status of ["403", "404"]) {
+    gw.setGroupsBehavior(status);
+    assert.deepEqual(await client.listSharedBotGroups(registrationId), { ok: true, value: null });
+  }
+  const created = await client.saveSharedBotGroup(registrationId, { action: "create", nodeId: gw.nodeId, title: "小组", botIds: ["research"] });
+  assert.equal(created.ok, true);
+  assert.equal(created.value.groupId, gw.sharedScope.groupId);
+  assert.deepEqual(await client.sharedBotGroupInvites(registrationId, { action: "list", groupId: gw.sharedScope.groupId }),
+    { ok: true, value: { revision: 1, invites: [] } });
+  const connected = await client.connectSharedBotGroup(input);
+  assert.equal(connected.ok, true, JSON.stringify(connected));
+  assert.equal(connected.value.binding.botId, BOT_SHARED_GROUP_ANCHOR);
+  assert.deepEqual(connected.value.binding.groupScope, gw.sharedScope);
+  assert.deepEqual(connected.value.lease.payload.groupScope, gw.sharedScope);
+  for (const behavior of ["mismatch-scope", "bad-sig"]) {
+    gw.setConnectBehavior(behavior);
+    const rejected = await client.connectSharedBotGroup(input);
+    assert.equal(rejected.ok, false);
+    assert.equal(rejected.error, behavior === "mismatch-scope" ? "invalid-response" : "lease-invalid");
+  }
 });

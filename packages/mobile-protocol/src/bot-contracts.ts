@@ -7,6 +7,7 @@ import { type BotMcpConnectionsContext } from "./bot-mcp.ts";
 import { type BotMemoryChangeEvent, type BotMemoryContext } from "./bot-memory.ts";
 import { type BotSkillsContext } from "./bot-skills.ts";
 import { type BotGroupsContext } from "./bot-groups.ts";
+import { BOT_GROUP_MAX_BOTS, BOT_GROUP_MAX_TITLE, isBotGroupId } from "./bot-group-base.ts";
 import { type BotThreadsContext } from "./bot-threads.ts";
 import { type BotConnectorHint, type BotTurnSource } from "./bot-turn-sources.ts";
 import { platformDataSnapshot, platformParseData } from "./platform-data.ts";
@@ -33,6 +34,13 @@ import { b64urlDecode, utf8 } from "./util.ts";
 export const BOT_PROTOCOL_VERSION = "bot/v1" as const;
 export const BOT_PROTOCOL_PATH = "/bot/v1" as const;
 export const BOT_SCHEMA_VERSION = 1 as const;
+
+export const BOT_CAP_MULTI_USER_GROUPS = "bot/v1/multi-user-groups";
+export const BOT_SHARED_GROUP_ANCHOR = "shared-group";
+export const BOT_SHARED_GROUP_POLICY_TTL_MS = 25_000;
+export const BOT_SHARED_GROUP_MAX_MEMBERS = 16;
+export const BOT_SHARED_GROUP_MAX_PER_ACCOUNT = 16;
+export const BOT_SHARED_GROUP_MAX_PER_NODE = 256;
 
 export const BOT_CAP_CORE = "bot/v1/core" as const;
 export const BOT_CAP_SEARCH = "bot/v1/search" as const;
@@ -171,6 +179,7 @@ export interface BotNodeCapabilitiesReport {
   readonly cteamConnector?: boolean;
   readonly obsidianConnector?: boolean;
   readonly dshDispatch?: boolean;
+  readonly multiUserGroups?: boolean;
 }
 
 export interface BotAccountPermissions {
@@ -182,6 +191,7 @@ export interface BotAccountPermissions {
   readonly enterpriseConnectors?: boolean;
   readonly intranetConnectors?: boolean;
   readonly dshDispatch?: boolean;
+  readonly multiUserGroups?: boolean;
 }
 
 export interface BotAccountQuotas {
@@ -343,6 +353,8 @@ export const BOT_ERROR_DEFINITIONS = {
   "group/member-invalid": { retryable: false, message: "group member is unavailable or invalid" },
   "group/busy": { retryable: true, message: "group already has an active chain" },
   "group/conflict": { retryable: false, message: "group revision or request conflicts" },
+  "group/invite-invalid": { retryable: false, message: "group invitation is unavailable" },
+  "group/owner-must-dissolve": { retryable: false, message: "the owner must dissolve the group to leave" },
   "skill/limit-exceeded": { retryable: false, message: "maximum private skills reached for this account" },
   "skill/invalid": { retryable: false, message: "skill definition is invalid or contains disallowed content" },
   "connector/target-blocked": { retryable: false, message: "destination is blocked by connector network policy" },
@@ -467,6 +479,7 @@ export interface BotSubject {
 }
 
 export interface BotBindingSubject extends BotSubject {
+  readonly groupScope?: BotSharedGroupScope;
   readonly platformId: string;
   readonly platformOrigin: string;
   readonly deviceKeyFingerprint: string;
@@ -487,6 +500,7 @@ export interface BotBinding extends BotBindingSubject {
 }
 
 export interface BotLease extends BotSubject {
+  readonly groupScope?: BotSharedGroupScope;
   readonly schemaVersion: 1;
   readonly leaseId: string;
   readonly loginSessionId: string;
@@ -534,6 +548,30 @@ export interface BotLoginRevocation {
   readonly retainUntil: number;
 }
 
+export interface BotSharedGroupMember {
+  readonly accountId: string;
+  readonly role: "owner" | "member";
+  readonly displayName: string;
+  readonly accountEpoch: number;
+  readonly memberEpoch: number;
+}
+
+export interface BotSharedGroupPolicy {
+  readonly groupId: string;
+  readonly ownerAccountId: string;
+  readonly title: string;
+  readonly groupEpoch: number;
+  readonly membershipRevision: number;
+  readonly members: readonly BotSharedGroupMember[];
+  readonly botIds: readonly string[];
+}
+
+export interface BotSharedGroupScope {
+  readonly groupId: string;
+  readonly groupEpoch: number;
+  readonly memberEpoch: number;
+}
+
 export interface BotNodePolicySnapshot {
   readonly schemaVersion: 1;
   readonly nodeId: string;
@@ -548,6 +586,8 @@ export interface BotNodePolicySnapshot {
   readonly accountPolicies: readonly BotAccountPolicyEntry[];
   readonly subjectEpochs: readonly BotSubjectEpochEntry[];
   readonly revokedLoginSessions: readonly BotLoginRevocation[];
+  readonly sharedGroups?: readonly BotSharedGroupPolicy[];
+  readonly sharedGroupsExpiresAt?: number;
 }
 
 export interface BotHandshakeChallenge {
@@ -779,6 +819,7 @@ export interface BotContextV1 {
   readonly skills?: BotSkillsContext;
   /** Present only after negotiating `bot/v1/groups` on a personal Bot connection. */
   readonly groups?: BotGroupsContext;
+  readonly multiUserGroups?: true;
   /** Present only with {@link BOT_CAP_CHAT_FEATURES}. Verify the field as well as the capability. */
   readonly chatFeatures?: BotChatFeatures;
   readonly capabilityPacks: readonly BotCapabilityPack[];
@@ -875,7 +916,7 @@ export function botValueCanonicalJson(value: unknown): string {
 /** Domain-separated binding ID input tuple. Consumers hash UTF-8 bytes with SHA-256. */
 export function botBindingIdInput(subject: BotBindingSubject): string {
   return JSON.stringify([
-    "dsh-mobile/bot-binding/v1",
+    subject.groupScope ? "dsh-mobile/bot-group-binding/v1" : "dsh-mobile/bot-binding/v1",
     subject.platformId,
     subject.platformOrigin,
     subject.nodeId,
@@ -884,6 +925,7 @@ export function botBindingIdInput(subject: BotBindingSubject): string {
     subject.registrationId,
     subject.deviceId,
     subject.deviceKeyFingerprint,
+    ...(subject.groupScope ? [subject.groupScope.groupId, subject.groupScope.groupEpoch, subject.groupScope.memberEpoch] : []),
   ]);
 }
 
@@ -1087,6 +1129,7 @@ export const checkBotBinding: Check = v => {
       tlsSpkiSha256B64: nullable(isSpkiB64),
       nodePublicKey: k => isPlatformBase64url(k, 32),
       nodeKeyFingerprint: isSha256Hex,
+      ...(isPlainRecord(v) && Object.hasOwn(v, "groupScope") ? { groupScope: checkBotSharedGroupScope } : {}),
       definitionRevision: positiveInt,
       grantEpoch: positiveInt,
       leaseId: isLeaseId,
@@ -1096,6 +1139,7 @@ export const checkBotBinding: Check = v => {
     return false;
   }
   const b = v as BotBinding;
+  if ((b.botId === BOT_SHARED_GROUP_ANCHOR) !== (b.groupScope !== undefined)) return false;
   if (!isValidBotSocketUrl(b.socketUrl, b.transport)) return false;
   if (b.transport === "public-wss" && b.tlsSpkiSha256B64 !== null) return false;
   if (b.transport === "tailnet-wss" && b.tlsSpkiSha256B64 === null) return false;
@@ -1115,12 +1159,14 @@ const checkBotLease: Check = v => {
       issuedAt: platformInteger,
       expiresAt: platformInteger,
       loginAbsoluteExpiresAt: platformInteger,
+      ...(isPlainRecord(v) && Object.hasOwn(v, "groupScope") ? { groupScope: checkBotSharedGroupScope } : {}),
     })
   ) {
     return false;
   }
   const l = v as BotLease;
-  return checkLifetime(l, PLATFORM_MAX_LIFETIME_MS) && l.expiresAt <= l.loginAbsoluteExpiresAt;
+  return (l.botId === BOT_SHARED_GROUP_ANCHOR) === (l.groupScope !== undefined)
+    && checkLifetime(l, PLATFORM_MAX_LIFETIME_MS) && l.expiresAt <= l.loginAbsoluteExpiresAt;
 };
 
 const checkBotGrantEntry: Check = v =>
@@ -1214,6 +1260,7 @@ export const checkBotNodeCapabilitiesReport: Check = v =>
     ...(Object.hasOwn(v, "gitlabConnector") ? { gitlabConnector: isBool } : {}),
     ...(Object.hasOwn(v, "cteamConnector") ? { cteamConnector: isBool } : {}),
     ...(Object.hasOwn(v, "obsidianConnector") ? { obsidianConnector: isBool } : {}),
+    ...(Object.hasOwn(v, "multiUserGroups") ? { multiUserGroups: isBool } : {}),
     ...(Object.hasOwn(v, "dshDispatch") ? { dshDispatch: isBool } : {}),
   });
 
@@ -1226,6 +1273,7 @@ export const checkBotAccountPermissions: Check = v =>
     ...(Object.hasOwn(v, "computer") ? { computer: isBool } : {}),
     ...(Object.hasOwn(v, "enterpriseConnectors") ? { enterpriseConnectors: isBool } : {}),
     ...(Object.hasOwn(v, "intranetConnectors") ? { intranetConnectors: isBool } : {}),
+    ...(Object.hasOwn(v, "multiUserGroups") ? { multiUserGroups: isBool } : {}),
     ...(Object.hasOwn(v, "dshDispatch") ? { dshDispatch: isBool } : {}),
   });
 
@@ -1273,6 +1321,46 @@ export const parseBotAccountQuotas = (v: unknown): BotAccountQuotas | null =>
 export const parseBotAccountPolicyEntry = (v: unknown): BotAccountPolicyEntry | null =>
   platformParseData<BotAccountPolicyEntry>(v, checkBotAccountPolicyEntry);
 
+export function checkBotSharedGroupScope(value: unknown): value is BotSharedGroupScope {
+  return platformExact(value, { groupId: isBotGroupId, groupEpoch: positiveInt, memberEpoch: positiveInt });
+}
+
+export function sameBotSharedGroupScope(a: BotSharedGroupScope | undefined, b: BotSharedGroupScope | undefined): boolean {
+  return a === b || !!(a && b && a.groupId === b.groupId && a.groupEpoch === b.groupEpoch && a.memberEpoch === b.memberEpoch);
+}
+
+function displayText(value: unknown, max: number): boolean {
+  return typeof value === "string" && value.trim().length > 0 && [...value].length <= max && !/[\p{Cc}\p{Cs}]/u.test(value);
+}
+
+export function isBotSharedGroupTitle(value: unknown): value is string {
+  return typeof value === "string" && value.length <= BOT_GROUP_MAX_TITLE && displayText(value, BOT_GROUP_MAX_TITLE);
+}
+
+export function isBotSharedGroupBotIds(value: unknown): value is readonly string[] {
+  return checkArray<string>(id => isBotId(id) && id !== BOT_SHARED_GROUP_ANCHOR, id => id, BOT_GROUP_MAX_BOTS)(value);
+}
+
+function checkMember(value: unknown): boolean {
+  return platformExact(value, {
+    accountId: isAccountId, role: role => role === "owner" || role === "member",
+    displayName: name => displayText(name, 80), accountEpoch: positiveInt, memberEpoch: positiveInt,
+  });
+}
+
+export function checkBotSharedGroupPolicy(value: unknown): value is BotSharedGroupPolicy {
+  if (!platformExact(value, {
+    groupId: isBotGroupId, ownerAccountId: isAccountId, title: isBotSharedGroupTitle,
+    groupEpoch: positiveInt, membershipRevision: positiveInt,
+    members: checkArray<BotSharedGroupMember>(checkMember, member => member.accountId, BOT_SHARED_GROUP_MAX_MEMBERS),
+    botIds: isBotSharedGroupBotIds,
+  })) return false;
+  const group = value as BotSharedGroupPolicy;
+  return group.members.some(member => member.accountId === group.ownerAccountId)
+    && group.members.every(member => member.memberEpoch <= group.membershipRevision
+      && (member.role === "owner") === (member.accountId === group.ownerAccountId));
+}
+
 const checkBotNodePolicySnapshot: Check = v => {
   if (
     !platformExact(v, {
@@ -1304,6 +1392,10 @@ const checkBotNodePolicySnapshot: Check = v => {
         botSubjectKey,
         BOT_MAX_SUBJECT_EPOCHS,
       ),
+      ...(isPlainRecord(v) && Object.hasOwn(v, "sharedGroups") ? {
+        sharedGroups: checkArray<BotSharedGroupPolicy>(checkBotSharedGroupPolicy, g => g.groupId, BOT_SHARED_GROUP_MAX_PER_NODE),
+        sharedGroupsExpiresAt: positiveInt,
+      } : {}),
       revokedLoginSessions: checkArray<BotLoginRevocation>(
         checkBotLoginRevocation,
         r => r.loginSessionId,
@@ -1314,6 +1406,12 @@ const checkBotNodePolicySnapshot: Check = v => {
     return false;
   }
   const p = v as BotNodePolicySnapshot;
+  if (p.sharedGroups !== undefined) {
+    const expiry = p.sharedGroupsExpiresAt!;
+    if (expiry <= p.issuedAt || expiry > Math.min(p.expiresAt, p.issuedAt + BOT_SHARED_GROUP_POLICY_TTL_MS)) return false;
+    const eligible = new Set(p.accountPolicies.filter(a => a.status === "enabled" && a.permissions.multiUserGroups === true).map(a => a.accountId));
+    if (p.sharedGroups.some(group => group.members.some(member => !eligible.has(member.accountId)))) return false;
+  }
   return (
     checkLifetime(p, PLATFORM_MAX_LIFETIME_MS) &&
     p.subjectEpochs.every(s => s.nodeId === p.nodeId && s.authEpoch.node === p.nodeEpoch) &&

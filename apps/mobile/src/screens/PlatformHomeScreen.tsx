@@ -457,19 +457,27 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
     const scope = groupController?.getSnapshot().scope;
     if (scope == null) return;
     Keyboard.dismiss();
-    navigate({ name: "bot_group_chat", nodeId: target.nodeId, groupId: target.groupId, groupScope: scope });
+    navigate({ name: "bot_group_chat", nodeId: target.nodeId, groupId: target.groupId, groupScope: scope, ...(target.shared ? { shared: true } : {}) });
   }, [groupController, navigate]);
 
-  const openCreateGroup = useCallback(() => {
+  const openCreateGroup = useCallback((shared?: true) => {
     const scope = groupController?.getSnapshot().scope;
     if (scope == null) return;
     Keyboard.dismiss();
-    navigate({ name: "bot_group_create", groupScope: scope });
+    navigate({ name: "bot_group_create", groupScope: scope, ...(shared ? { shared } : {}) });
+  }, [groupController, navigate]);
+
+  const openJoinGroup = useCallback(() => {
+    const snapshot = groupController?.getSnapshot();
+    if (snapshot?.scope == null || !snapshot.canJoinShared) return;
+    Keyboard.dismiss();
+    navigate({ name: "bot_group_join", groupScope: snapshot.scope });
   }, [groupController, navigate]);
 
   const refreshBotsAndDirectory = useCallback(() => {
     void botStore?.refreshDirectory();
     void groupController?.refreshDirectory();
+    void groupController?.refreshSharedDirectory();
     void directory?.refresh();
   }, [botStore, directory, groupController]);
 
@@ -480,8 +488,8 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
   );
   const hasBotSurface = Boolean(
     botStore &&
-    botState?.directoryStatus !== "unsupported" &&
-    (resolveDisplayBots(botState).length > 0 || canCreateBot || groups.groups.length > 0),
+    ((botState?.directoryStatus !== "unsupported" && (resolveDisplayBots(botState).length > 0 || canCreateBot || groups.groups.length > 0))
+      || groups.sharedGroups.length > 0 || groups.canCreateShared || groups.canJoinShared),
   );
   const canSwitchMode = hasWorkbench && hasBotSurface;
   const showBotHome = Boolean(botStore) && (!hasWorkbench || (canSwitchMode && botPrefs.homeMode === "bots"));
@@ -623,7 +631,7 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
       {instances.failure && <ActionButton label="重新查询" style={{ alignSelf: "flex-start" }} onPress={refreshComputers} disabled={listing} />}
     </View>}
   </>;
-  const refreshingBots = botState?.refreshingDirectory === true || personal?.refreshing === true || groups.refreshing;
+  const refreshingBots = botState?.refreshingDirectory === true || personal?.refreshing === true || groups.refreshing || groups.refreshingShared;
   return <View style={{ flex: 1, backgroundColor: colors.bg, ...screenEdges(insets) }}>
     {showBotHome && botStore ? <>
       <View style={[styles.header, frame.landscape && styles.compactHeader]}>
@@ -665,7 +673,7 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
         <ScrollView style={{ flex: 1 }} keyboardShouldPersistTaps="handled"
           refreshControl={<RefreshControl refreshing={refreshingBots} onRefresh={refreshBotsAndDirectory}
             colors={[colors.text]} tintColor={colors.text} />}>
-          <BotGroupHomeSection snapshot={groups} query={botQuery} onOpen={openGroup} onCreate={openCreateGroup} />
+          <BotGroupHomeSection snapshot={groups} query={botQuery} onOpen={openGroup} onCreate={openCreateGroup} onJoin={openJoinGroup} />
           <BotHomeSection
             snapshot={botState}
             botStore={botStore}

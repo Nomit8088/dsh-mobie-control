@@ -189,3 +189,23 @@ Gateway schema 18 在 17 的基础上新增两张表，不改动既有数据。`
 - `BotNodePolicySnapshot.accountPolicies[].dshHosts[]` 包含 `{hostId, displayName, displayAlias, grantEpoch, tailnetEndpoint, tlsSpkiSha256B64}`，只发给账号策略启用且 `dshDispatch === true` 的账号。
 
 Bridge 通过 `/api/v1/bridge/registrations` 的可选字段 `botDshEndpoint` 登记 Bot 专用端点，该端点与手机端点使用同一监听端口和 TLS 证书，路径为 `/mobile/bot-v1`。旧 Gateway 不认识该字段时，Bridge 去掉该字段重新登记。只上报元数据的启动登记会保留已有端点和授权。撤销后，Gateway 立即停止签发租约，Bridge 在收到新策略或现有租约到期时断开连接，在途调用最晚在 30 秒内中止。Bridge 准入和方法白名单见[业务协议](protocol.md#bot-dsh-调度协议)。[Gateway 实现](../../packages/gateway/src/platform-bot-dsh.ts) · [共享契约](../../packages/mobile-protocol/src/bot-dsh.ts)
+
+## 多人协作群控制面
+
+Gateway SQLite schema 19 在 18 的基础上增加 `platform_bot_groups`、`platform_bot_group_members`、`platform_bot_group_bots` 和 `platform_bot_group_invites`，并用 `platform_bot_group_policy_renewals` 记录可回收的续签游标，保留既有表和数据。成员账号须为 `active`，在群所在节点有已启用的账号策略 `permissions.multiUserGroups: true`，节点须已审核启用并报告 `capabilities.multiUserGroups: true`。账号同时参与最多 16 个群，每群最多 16 位真人，每节点最多 256 个群。创建时可选择同节点中自己名下 1–8 只就绪的个人 Bot。Bot 停用或删除后退出 Bot 清单，群可以继续用于真人聊天。[共享类型](../../packages/mobile-protocol/src/bot-shared-groups.ts)
+
+| 方法与路径（省略 `/api/v1`） | 功能 |
+| --- | --- |
+| `GET /app/bot-groups` | 设备证明目录返回 `{schemaVersion:1, canCreate, canJoin, groups}`。群条目含当前成员、Bot 摘要、群代次、成员修订与 Gateway 写修订。 |
+| `POST /app/bot-groups` | `{registrationId,nodeId,title,botIds}` 创建多人群。 |
+| `POST /app/bot-groups/update` | 群主提交 `{registrationId,groupId,expectedRevision,title?,botIds?}` 改名或调整同节点自有 Bot。 |
+| `POST /app/bot-groups/invites` | 群主提交 `action: create / list / revoke`、`registrationId`、`groupId`。创建和撤销需 `expectedRevision`，创建可选 `maxUses`，撤销需 `inviteId`。返回邀请摘要和当前修订，创建响应另有一次性展示的 `token`。 |
+| `POST /app/bot-groups/join` | `{registrationId,token}` 入群。未知、失效、已撤销、用尽的邀请统一返回 `group/invite-invalid`。 |
+| `POST /app/bot-groups/leave` | `{registrationId,groupId,expectedRevision}` 自助退出。群主需解散，冲突返回 `group/owner-must-dissolve`。 |
+| `POST /app/bot-groups/members/remove` | 群主提交 `{registrationId,groupId,expectedRevision,accountId}` 移出当前群成员。 |
+| `POST /app/bot-groups/dissolve` | 群主提交 `{registrationId,groupId,expectedRevision}` 解散群。管理员可经独立 Origin 与 CSRF 检查解散管理台中的脱敏群。 |
+| `POST /bot-group-connect` | `{registrationId,groupId}` 取得当前登录和设备的群作用域 `BotBinding + BotLease`。 |
+
+所有 App 路径需要当前登录、获批登记与设备签名。群主的定址写入按 `expectedRevision` 比较后提交，冲突返回 `revision/conflict`。群、成员和邀请变化在 Gateway 事务中更新并记审计。邀请使用 256 位随机令牌、默认有效 24 小时、最多使用 20 次。库中只存令牌的 SHA-256，已入群成员再次提交同一邀请不会重复计次。被移出的账号只能用移出后签发的新邀请重新加入，判断依据为群写修订，即使两次操作发生在同一毫秒也能区分先后。控制面按邀请和当前群成员工作，成员显示名取自 Gateway 资料。节点暂时不可用时，群主仍可从控制面管理已有群并解散。群作用域不授予个人 Bot 访问权限。[Gateway 实现](../../packages/gateway/src/platform-bot-groups.ts)
+
+支持的节点从签名 `BotNodePolicySnapshot.sharedGroups` 读取 `{groupId, ownerAccountId, title, groupEpoch, membershipRevision, members, botIds}`，成员带 `accountId`、角色、显示名、账号代次与成员代次。非空群清单在控制轮询中每 10 秒续签，授权有效期由签名 `sharedGroupsExpiresAt` 独立限制到 25 秒。常规 Bot 策略保留自身有效期。节点正常轮询收到限制修订后即时停用旧权限，失联时等群授权到期关闭。退群、移出、解散、账号禁用、收回权限及群内 Bot 去除会入队限制策略。已接收且清单为空的权威快照也会触发节点清理。签名策略受总字节预算限制，超过预算的建群或加入会拒绝并回滚。限制操作在基础策略仍可签发时可以先提交省略群扩展的签名策略，暂停群访问，直到完整群清单可重新签发。[数据面协议](protocol.md#多人协作群数据面)

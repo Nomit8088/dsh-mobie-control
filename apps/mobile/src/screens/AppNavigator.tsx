@@ -13,6 +13,8 @@ import { PlatformNasScreen } from "./PlatformNasScreen.tsx";
 import { BotChatScreen } from "./BotChatScreen.tsx";
 import { BotGroupChatScreen } from "./BotGroupChatScreen.tsx";
 import { BotGroupCreateScreen, BotGroupSettingsScreen } from "./BotGroupSettingsScreen.tsx";
+import { BotSharedGroupCreateScreen, BotSharedGroupInvitesScreen, BotSharedGroupJoinScreen, BotSharedGroupSettingsScreen } from "./BotSharedGroupScreens.tsx";
+import type { BotGroupTarget } from "../store/bot-group-store.ts";
 import { BotGroupMemoryScreen } from "./BotMemoryScreen.tsx";
 import { CreatePersonalBotScreen } from "./CreatePersonalBotScreen.tsx";
 import { getEmptyBotStoreSnapshot, noBotStoreSubscription } from "../store/bot-store.ts";
@@ -52,6 +54,11 @@ export function AppNavigator() {
   const groupSettings = groupSettingsRoute?.groupScope === groupScope ? groupSettingsRoute : undefined;
   const groupNodeId = activeGroupRoute?.nodeId;
   const groupId = activeGroupRoute?.groupId;
+  const groupShared = activeGroupRoute?.shared;
+  const sharedGroupRetired = useSyncExternalStore(groupController?.subscribe ?? noBotStoreSubscription, () => {
+    const active = groupController?.getSnapshot().active;
+    return Boolean(groupShared && active?.retired && active.groupId === groupId && active.nodeId === groupNodeId);
+  });
   const back = useAppStore(state => state.back);
   const businessState = useSyncExternalStore(business?.subscribe ?? noBusinessSubscription, business?.getSnapshot ?? noBusinessState);
   const cache = useSyncExternalStore(recent?.subscribe ?? noBusinessSubscription, recent?.getSnapshot ?? noRecent);
@@ -205,12 +212,16 @@ export function AppNavigator() {
     store.setState({ routes: routes.filter(item => !("groupScope" in item)) });
   }, [groupScope, route, routes, store]);
 
+  useLayoutEffect(() => {
+    if (sharedGroupRetired) store.setState({ routes: store.getState().routes.filter(item => !("groupScope" in item)) });
+  }, [sharedGroupRetired, store]);
+
   useEffect(() => {
     if (!groupController || groupScope === null || !groupNodeId || !groupId) return;
-    const target = { nodeId: groupNodeId, groupId };
+    const target: BotGroupTarget = { nodeId: groupNodeId, groupId, ...(groupShared ? { shared: true } : {}) };
     groupController.open(target, groupScope);
     return () => groupController.close(target);
-  }, [groupController, groupId, groupNodeId, groupScope]);
+  }, [groupController, groupId, groupNodeId, groupScope, groupShared]);
 
   useEffect(() => {
     if (!platformPush) return;
@@ -321,29 +332,38 @@ export function AppNavigator() {
     {route.name === "bot_chat" && (routeScope === undefined || routeScope === botScope) &&
       <BotChatScreen key={`${route.nodeId}:${route.botId}`} nodeId={route.nodeId} botId={route.botId} personalScope={route.personalScope}
         onOpenDshReceipt={openDshReceipt} />}
-    {route.name === "bot_group_create" && groupController && route.groupScope === groupScope &&
-      <BotGroupCreateScreen groupController={groupController} onClose={back} onCreated={target => {
+    {(route.name === "bot_group_create" || route.name === "bot_group_join") && groupController && route.groupScope === groupScope && (() => {
+      const enter = (target: BotGroupTarget) => {
         const current = store.getState().routes;
         if (current.at(-1) !== route || groupController.getSnapshot().scope !== route.groupScope) return;
         store.setState({ routes: [...current.slice(0, -1), { name: "bot_group_chat", ...target, groupScope: route.groupScope }] });
-      }} />}
-    {activeGroupRoute && groupController && <View style={{ flex: 1, display: route === activeGroupRoute ? "flex" : "none" }}
+      };
+      if (route.name === "bot_group_join") return <BotSharedGroupJoinScreen groupController={groupController} onClose={back} onEntered={enter} />;
+      return route.shared ? <BotSharedGroupCreateScreen groupController={groupController} onClose={back} onEntered={enter} />
+        : <BotGroupCreateScreen groupController={groupController} onClose={back} onCreated={enter} />;
+    })()}
+    {activeGroupRoute && groupController && !sharedGroupRetired && <View style={{ flex: 1, display: route === activeGroupRoute ? "flex" : "none" }}
       importantForAccessibility={route === activeGroupRoute ? "auto" : "no-hide-descendants"}>
       <BotGroupChatScreen key={`${activeGroupRoute.nodeId}:${activeGroupRoute.groupId}`} groupController={groupController}
         target={activeGroupRoute} onBack={back} onOpenDshReceipt={openDshReceipt}
         onSettings={() => store.getState().navigate({ ...activeGroupRoute, name: "bot_group_settings" })} />
     </View>}
-    {groupSettings && groupController && <View style={{ flex: 1, display: route === groupSettings ? "flex" : "none" }}
+    {groupSettings && groupController && !sharedGroupRetired && <View style={{ flex: 1, display: route === groupSettings ? "flex" : "none" }}
       importantForAccessibility={route === groupSettings ? "auto" : "no-hide-descendants"}>
-      <BotGroupSettingsScreen groupController={groupController} onClose={back}
+      {groupSettings.shared ? <BotSharedGroupSettingsScreen groupController={groupController} onClose={back}
         onOpenMemory={() => store.getState().navigate({ ...groupSettings, name: "bot_group_memory" })}
-        onDeleted={() => {
-          const current = store.getState().routes;
-          if (current.at(-1) !== groupSettings) return;
-          store.setState({ routes: current.filter(item => !("groupScope" in item)) });
-        }} />
+        onOpenInvites={() => store.getState().navigate({ ...groupSettings, name: "bot_group_invites" })} />
+        : <BotGroupSettingsScreen groupController={groupController} onClose={back}
+          onOpenMemory={() => store.getState().navigate({ ...groupSettings, name: "bot_group_memory" })}
+          onDeleted={() => {
+            const current = store.getState().routes;
+            if (current.at(-1) !== groupSettings) return;
+            store.setState({ routes: current.filter(item => !("groupScope" in item)) });
+          }} />}
     </View>}
-    {route.name === "bot_group_memory" && groupController && route.groupScope === groupScope &&
+    {route.name === "bot_group_memory" && groupController && route.groupScope === groupScope && !sharedGroupRetired &&
       <BotGroupMemoryScreen groupController={groupController} onClose={back} />}
+    {route.name === "bot_group_invites" && groupController && route.groupScope === groupScope && !sharedGroupRetired &&
+      <BotSharedGroupInvitesScreen groupController={groupController} onClose={back} />}
   </View>;
 }

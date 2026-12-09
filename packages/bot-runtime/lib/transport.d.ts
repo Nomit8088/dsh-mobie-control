@@ -115,6 +115,7 @@ export declare class BotWssServer {
     private assertGroupActor;
     private resolveGroupSpeaker;
     private isGroupViewer;
+    private sharedGroupMember;
     private requireGroup;
     private assertGroupBotIds;
     private groupSummary;

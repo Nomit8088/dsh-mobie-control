@@ -1,7 +1,7 @@
 import { useRef, useState, useSyncExternalStore } from "react";
 import { ActivityIndicator, FlatList, Keyboard, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
-import { BOT_GROUP_MAX_TEXT, type BotDshDispatchReceipt, type BotGroupBotView, type BotGroupMessage } from "@dsh-mobile/protocol";
-import { groupErrorMessage, type BotGroupStore, type BotGroupTarget } from "../store/bot-group-store.ts";
+import { BOT_GROUP_MAX_TEXT, type BotDshDispatchReceipt, type BotGroupBotView, type BotGroupMessage, type BotSharedGroupMember } from "@dsh-mobile/protocol";
+import { canCancelGroupChain, groupErrorMessage, type ActiveBotGroup, type BotGroupStore, type BotGroupTarget } from "../store/bot-group-store.ts";
 import { BotAvatar } from "../ui/codex/BotAvatar.tsx";
 import { BotConfirmationCard } from "../ui/codex/BotConfirmationCard.tsx";
 import { GroupAvatarStack } from "../ui/codex/BotGroupHomeSection.tsx";
@@ -23,12 +23,17 @@ interface Props {
   readonly onOpenDshReceipt: (receipt: BotDshDispatchReceipt) => void;
 }
 
-export function BotGroupChatScreen({ groupController, target, onBack, onSettings, onOpenDshReceipt }: Props) {
+export function BotGroupChatScreen(props: Props) {
+  const { groupController, target } = props;
+  const state = useSyncExternalStore(groupController.subscribe, groupController.getSnapshot).active;
+  const active = state?.nodeId === target.nodeId && state.groupId === target.groupId && state.shared === target.shared ? state : null;
+  return <GroupChat key={target.shared ? active?.contentGeneration ?? -1 : 0} {...props} active={active} />;
+}
+
+function GroupChat({ groupController, target, onBack, onSettings, onOpenDshReceipt, active }: Props & { active: ActiveBotGroup | null }) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
   const insets = useScreenInsets();
-  const state = useSyncExternalStore(groupController.subscribe, groupController.getSnapshot).active;
-  const active = state?.nodeId === target.nodeId && state.groupId === target.groupId ? state : null;
   const [draft, setDraft] = useState("");
   const [mentions, setMentions] = useState<readonly string[]>([]);
   const [mentionPicker, setMentionPicker] = useState(false);
@@ -39,13 +44,14 @@ export function BotGroupChatScreen({ groupController, target, onBack, onSettings
   const followsLatest = useRef(true);
   const timeline = useRef<FlatList<BotGroupMessage>>(null);
   const online = active?.state === "online";
-  const members = active?.summary?.members ?? NO_MEMBERS;
+  const members = active?.summary?.members ?? active?.sharedView?.bots ?? NO_MEMBERS;
   const available = members.filter(member => member.status === "active" && member.ready);
   const selected = mentions.filter(id => available.some(member => member.botId === id));
   const turn = active?.chain?.activeTurn;
   const nextBotId = active?.chain?.queuedBotIds.find(id => id !== turn?.speakerBotId);
   const nextBot = nextBotId ? members.find(member => member.botId === nextBotId) : undefined;
-  const busy = Boolean(active?.chain || active?.pending);
+  const plainChat = target.shared && active?.summary?.group.routingMode === "mention_only" && selected.length === 0;
+  const busy = Boolean(active?.pending || (active?.chain && !plainChat));
   const canSend = online && !busy && Boolean(draft.trim());
 
   const updateDraft = (value: string) => {
@@ -91,17 +97,20 @@ export function BotGroupChatScreen({ groupController, target, onBack, onSettings
       <GroupAvatarStack members={members} size={24} />
       <View style={{ flex: 1, minWidth: 0 }}>
         <Text numberOfLines={1} accessibilityRole="header" style={text(fonts.title, { color: colors.text, weight: "700" })}>
-          {active?.summary?.group.title ?? "Bot 群聊"}
+          {active?.sharedView?.title ?? active?.summary?.group.title ?? (target.shared ? "协作群" : "个人群")}
         </Text>
         <Text accessibilityLiveRegion="polite" style={text(fonts.tiny, { color: colors.textSecondary })}>{status}</Text>
       </View>
-      <ManagementIconButton label="群聊设置" disabled={!online} onPress={() => { Keyboard.dismiss(); onSettings(); }}>
+      <ManagementIconButton label="群聊设置" disabled={target.shared ? !active?.sharedView : !online} onPress={() => { Keyboard.dismiss(); onSettings(); }}>
         <GearIcon size={21} color={colors.text} />
       </ManagementIconButton>
     </View>
     <KeyboardViewport>
+      {target.shared ? <View style={[styles.notice, { backgroundColor: colors.bgRow }]}>
+        <Hint style={{ flex: 1 }}>多人共享群 · 仅使用群共享记忆与公共能力，不读取任何人的私人记忆与已连应用</Hint>
+      </View> : null}
       {error || (active?.state === "offline" && !error) ? <View style={[styles.notice, { backgroundColor: colors.bgRow }]}>
-        <Hint accessibilityLiveRegion="polite" style={{ flex: 1 }}>{error ?? "当前显示本机记录。"}</Hint>
+        <Hint accessibilityLiveRegion="polite" style={{ flex: 1 }}>{error ?? (target.shared ? "重新验证访问权限后将读取群聊记录。" : "当前显示本机记录。")}</Hint>
         {active?.state === "offline" ? <ActionButton label="重连" size="sm" onPress={() => groupController.reconnect()} /> : null}
       </View> : null}
       {active?.pending?.status === "unknown" ? <View style={[styles.notice, styles.wrap, { backgroundColor: colors.bgRow }]}>
@@ -125,14 +134,14 @@ export function BotGroupChatScreen({ groupController, target, onBack, onSettings
         ListEmptyComponent={!turn && !terminal ? <View style={styles.empty}>
           {active?.state === "connecting" ? <ActivityIndicator color={colors.textSecondary} /> : <>
             <GroupAvatarStack members={members} size={42} />
-            <Hint>{online ? "发一条消息开始群聊。输入 @ 可以指定多个 Bot 回复。" : "暂无可显示的群聊记录。"}</Hint>
+            <Hint>{online ? available.length ? "发一条消息开始群聊。输入 @ 可以指定 Bot 回复。" : "发一条消息开始群聊。" : "暂无可显示的群聊记录。"}</Hint>
           </>}
         </View> : undefined}
         renderItem={({ item }) => <GroupMessage item={item} online={online} memberNames={members}
-          canOpenReceipt={receipt => Boolean(groupController.dshReceiptContext(target, receipt))} onOpenReceipt={onOpenDshReceipt} />}
+          accounts={active?.sharedView?.members} accountId={active?.accountId} canOpenReceipt={receipt => Boolean(groupController.dshReceiptContext(target, receipt))} onOpenReceipt={onOpenDshReceipt} />}
         ListFooterComponent={<View style={{ gap: metrics.space.sm }}>
-          {turn ? <SpeakerReply name={turn.botName} avatar={turn.botAvatar} content={turn.text} online={online} streaming /> : null}
-          {turn?.confirmations.map(confirmation => <View key={`${turn.turnId}:${confirmation.confirmId}`} style={{ gap: metrics.space.xs }}>
+          {turn ? <SpeakerReply name={turn.botName} avatar={turn.botAvatar ?? members.find(bot => bot.botId === turn.speakerBotId)?.avatar} content={turn.text} online={online} streaming /> : null}
+          {!target.shared && turn?.confirmations.map(confirmation => <View key={`${turn.turnId}:${confirmation.confirmId}`} style={{ gap: metrics.space.xs }}>
             <View style={styles.speaker}>
               <BotAvatar name={turn.botName} avatar={turn.botAvatar} size={24} />
               <Text style={text(fonts.small, { color: colors.text, weight: "600" })}>{turn.botName} 请求确认</Text>
@@ -145,17 +154,17 @@ export function BotGroupChatScreen({ groupController, target, onBack, onSettings
         </View>} />
       {away ? <ActionButton label="回到最新" size="sm" style={{ alignSelf: "center", marginBottom: metrics.space.xs }} onPress={scrollLatest} /> : null}
       {online && active.chain ? <View style={[styles.chain, { backgroundColor: colors.bgRow, borderColor: colors.hairline }]}>
-        {turn ? <BotAvatar name={turn.botName} avatar={turn.botAvatar} size={27} /> : <ActivityIndicator size="small" color={colors.textSecondary} />}
+        {turn ? <BotAvatar name={turn.botName} avatar={turn.botAvatar ?? members.find(bot => bot.botId === turn.speakerBotId)?.avatar} size={27} /> : <ActivityIndicator size="small" color={colors.textSecondary} />}
         <View accessibilityLiveRegion="polite" style={{ flex: 1, minWidth: 0, gap: 2 }}>
           <Text numberOfLines={1} style={text(fonts.small, { color: colors.text, weight: "600" })}>
             {turn ? `${turn.botName} 正在回复` : "正在安排回复"}
           </Text>
           {nextBot ? <Text numberOfLines={1} style={text(fonts.tiny, { color: colors.textSecondary })}>下一位 · {nextBot.displayName}</Text> : null}
         </View>
-        <ManagementIconButton label="停止本轮回复" disabled={active.cancelling} onPress={() => {
+        {canCancelGroupChain(active) ? <ManagementIconButton label="停止本轮回复" disabled={active.cancelling} onPress={() => {
           setLocalError(null);
           void groupController.cancel(target).catch(reason => setLocalError(groupErrorMessage(reason)));
-        }}><StopIcon color={colors.danger} /></ManagementIconButton>
+        }}><StopIcon color={colors.danger} /></ManagementIconButton> : null}
       </View> : null}
       {terminal ? null : <View style={[styles.composer, { backgroundColor: colors.bg, borderTopColor: colors.hairline }]}>
         {mentionPicker && online ? <View style={[styles.picker, { borderColor: colors.border, backgroundColor: colors.bgElevated }]}>
@@ -185,7 +194,7 @@ export function BotGroupChatScreen({ groupController, target, onBack, onSettings
           })}
         </View> : null}
         <View style={[styles.inputWrap, { borderColor: colors.border, backgroundColor: colors.bgElevated }]}>
-          <ManagementIconButton label="@ 成员" disabled={!online || available.length === 0} onPress={() => setMentionPicker(value => !value)}>
+          <ManagementIconButton label="@ Bot" disabled={!online || available.length === 0} onPress={() => setMentionPicker(value => !value)}>
             <Text style={text(fonts.title, { color: colors.text, weight: "600" })}>@</Text>
           </ManagementIconButton>
           <TextInput accessibilityLabel="群聊消息" multiline editable={online} value={draft} maxLength={BOT_GROUP_MAX_TEXT}
@@ -219,8 +228,9 @@ function SpeakerReply({ name, avatar, content, online, date, streaming = false }
   </View>;
 }
 
-function GroupMessage({ item, online, memberNames, canOpenReceipt, onOpenReceipt }: {
+function GroupMessage({ item, online, memberNames, accounts, accountId, canOpenReceipt, onOpenReceipt }: {
   item: BotGroupMessage; online: boolean; memberNames: readonly BotGroupBotView[];
+  accounts?: readonly BotSharedGroupMember[] | undefined; accountId?: string | undefined;
   canOpenReceipt: (receipt: BotDshDispatchReceipt) => boolean;
   onOpenReceipt: (receipt: BotDshDispatchReceipt) => void;
 }) {
@@ -233,12 +243,14 @@ function GroupMessage({ item, online, memberNames, canOpenReceipt, onOpenReceipt
       const member = memberNames.find(bot => bot.botId === id);
       return member ? [`@${member.displayName}`] : [];
     });
-    return <View style={[styles.account, { backgroundColor: colors.bgPill }]}>
+    const name = accounts?.find(member => member.accountId === item.senderId)?.displayName ?? item.senderName;
+    const other = Boolean(accountId && item.senderId !== accountId);
+    return <View style={[styles.account, { backgroundColor: other ? colors.bgRow : colors.bgPill, alignSelf: other ? "flex-start" : "flex-end" }]}>
       <View style={styles.speaker}>
         <View style={[styles.senderAvatar, { backgroundColor: colors.bgElevated }]}>
-          <Text style={text(fonts.tiny, { color: colors.text, weight: "700" })}>{Array.from(item.senderName)[0]}</Text>
+          <Text style={text(fonts.tiny, { color: colors.text, weight: "700" })}>{Array.from(name)[0]}</Text>
         </View>
-        <Text style={text(fonts.small, { color: colors.text, weight: "600", flexShrink: 1 })}>{item.senderName}</Text>
+        <Text style={text(fonts.small, { color: colors.text, weight: "600", flexShrink: 1 })}>{name}</Text>
         <Text style={text(fonts.tiny, { color: colors.textTertiary })}>{time}</Text>
       </View>
       {mentions?.length ? <Text style={text(fonts.small, { color: colors.textSecondary })}>{mentions.join("  ")}</Text> : null}
@@ -246,7 +258,7 @@ function GroupMessage({ item, online, memberNames, canOpenReceipt, onOpenReceipt
     </View>;
   }
   return <View style={{ gap: metrics.space.xs }}>
-    <SpeakerReply name={item.senderName} avatar={item.senderAvatar} content={item.text} online={online} date={time} />
+    <SpeakerReply name={item.senderName} avatar={item.senderAvatar ?? memberNames.find(bot => bot.botId === item.senderId)?.avatar} content={item.text} online={online} date={time} />
     {item.metadata?.dshDispatches?.filter(canOpenReceipt).map((receipt, index) => <Pressable
       key={`${receipt.hostId}:${receipt.sessionId}:${index}`} accessibilityRole="button"
       accessibilityLabel={`在工作台打开 ${receipt.hostName} 的会话`} onPress={() => { Keyboard.dismiss(); onOpenReceipt(receipt); }}

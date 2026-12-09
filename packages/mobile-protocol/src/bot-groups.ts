@@ -5,6 +5,7 @@ import {
   type BotAttachmentRef, type BotConfirmDecision, type BotPendingConfirmation,
   type BotTurnTerminalStatus, type BotWireError,
 } from "./bot-contracts.ts";
+import { BOT_GROUP_MAX_BOTS, BOT_GROUP_MAX_TITLE, isBotGroupId } from "./bot-group-base.ts";
 import { parseBotDshDispatches, type BotDshDispatchReceipt } from "./bot-dsh.ts";
 import {
   isBotMemoryChangeEvents, isBotMemoryItem, parseBotMemoryClearArgs, parseBotMemoryDeleteArgs,
@@ -16,13 +17,13 @@ import { isBotConnectorHints, isBotTurnSources, type BotConnectorHint, type BotT
 import { platformParseData } from "./platform-data.ts";
 import { platformExact, platformInteger } from "./platform.ts";
 
+export { BOT_GROUP_MAX_BOTS, BOT_GROUP_MAX_TITLE, isBotGroupId } from "./bot-group-base.ts";
+
 export const BOT_CAP_GROUPS = "bot/v1/groups";
 export const BOT_GROUP_MAX_GROUPS_PER_ACCOUNT = 32;
 export const BOT_GROUP_MIN_BOTS = 2;
-export const BOT_GROUP_MAX_BOTS = 8;
 export const BOT_GROUP_MAX_CHAIN_REPLIES = 5;
 export const BOT_GROUP_DEFAULT_CHAIN_REPLIES = 3;
-export const BOT_GROUP_MAX_TITLE = 80;
 export const BOT_GROUP_MAX_TEXT = 32_000;
 export const BOT_GROUP_MAX_HISTORY_LIMIT = 100;
 export const BOT_GROUP_MAX_ATTACHMENTS = 6;
@@ -109,6 +110,7 @@ export interface BotGroupSpeaker {
 export interface BotGroupActiveChain {
   readonly chainId: string;
   readonly requestId: string;
+  readonly triggerAccountId?: string;
   readonly seq: number;
   readonly plannedBotIds: readonly string[];
   readonly queuedBotIds: readonly string[];
@@ -232,10 +234,10 @@ export type BotGroupPushFrame =
   | (SpeakerFrame & { readonly t: "bot/group/confirm/closed"; readonly confirmId: string })
   | (SpeakerFrame & { readonly t: "bot/group/turn/terminal"; readonly status: BotTurnTerminalStatus; readonly queuedBotIds?: readonly string[]; readonly message?: BotGroupMessage; readonly error?: BotWireError; readonly finishedAt: number })
   | (ChainFrame & { readonly t: "bot/group/chain/terminal"; readonly status: BotGroupChainStatus; readonly finishedAt: number; readonly reason?: "mention_required"; readonly error?: BotWireError })
+  | { readonly t: "bot/group/message/created"; readonly groupId: string; readonly message: BotGroupMessage }
   | { readonly t: "bot/group/changed"; readonly groupId: string; readonly change: "configuration" | "cleared" | "deleted" };
 
 const token = (v: unknown): v is string => typeof v === "string" && /^[A-Za-z0-9._:-]{1,128}$/.test(v);
-export const isBotGroupId = (v: unknown): v is string => token(v) && v.startsWith("grp_") && v.length > 4;
 const stringUpTo = (max: number) => (v: unknown): v is string => typeof v === "string" && v.length <= max;
 const singleLine = (max: number) => (v: unknown): v is string => stringUpTo(max)(v) && v.trim().length > 0 && !/[\p{Cc}\p{Cs}]/u.test(v);
 const integer = (min: number, max = Number.MAX_SAFE_INTEGER) => (v: unknown): v is number =>
@@ -338,7 +340,7 @@ function groupRecord(v: unknown): boolean {
   });
 }
 
-function groupBot(v: unknown): boolean {
+export function isBotGroupBotView(v: unknown): v is BotGroupBotView {
   return record(v, { botId: isBotId, displayName: singleLine(160), status: oneOf(["active", "removed"]), ready: boolean }, { avatar: isBotPersonalAvatar });
 }
 
@@ -372,13 +374,14 @@ export function checkBotGroupConfirmation(v: unknown): boolean {
 
 function activeChain(v: unknown): boolean {
   return record(v, { chainId: token, requestId: token, seq: integer(0), plannedBotIds: botIds, queuedBotIds: botIds, startedAt: platformInteger }, {
+    triggerAccountId: isAccountId,
     activeTurn: x => record(x, { ...speaker, text: stringUpTo(BOT_GROUP_MAX_TEXT), confirmations: listOf(checkBotGroupConfirmation, 16) }, speakerOption)
       && (x as NonNullable<BotGroupActiveChain["activeTurn"]>).confirmations.every(c => c.turnId === (x as BotGroupSpeaker).turnId),
   });
 }
 
 const summaryFields = {
-  group: groupRecord, members: listOf(groupBot, BOT_GROUP_MAX_BOTS), latestMessage: nullOr(isBotGroupMessage), running: boolean,
+  group: groupRecord, members: listOf(isBotGroupBotView, BOT_GROUP_MAX_BOTS), latestMessage: nullOr(isBotGroupMessage), running: boolean,
 };
 function summaryMatches(v: unknown): boolean {
   const { group, latestMessage, members } = v as BotGroupSummary;
@@ -435,6 +438,7 @@ const pushFields = {
     ...speakerOption, queuedBotIds: botIds, message: isBotGroupMessage, error: wireError,
   }),
   "bot/group/chain/terminal": v => record(v, { ...chain, status: chainStatus, finishedAt: platformInteger }, { reason: oneOf(["mention_required"]), error: wireError }),
+  "bot/group/message/created": v => record(v, { ...groupIdField, message: isBotGroupMessage }),
   "bot/group/changed": v => record(v, { ...groupIdField, change: oneOf(["configuration", "cleared", "deleted"]) }),
 } satisfies Record<BotGroupPushFrame["t"], (v: unknown) => boolean>;
 
@@ -444,6 +448,9 @@ export function checkBotGroupPushFrame(value: unknown): value is BotGroupPushFra
   if (!pushFields[t as BotGroupPushFrame["t"]](fields)) return false;
   const frame = value as unknown as BotGroupPushFrame;
   if (frame.t === "bot/group/confirm/request") return frame.turnId === frame.confirmation.turnId;
+  if (frame.t === "bot/group/message/created") {
+    return frame.message.groupId === frame.groupId && frame.message.senderKind === "account";
+  }
   if (frame.t === "bot/group/chain/started") {
     return frame.message.groupId === frame.groupId && frame.message.chainId === frame.chainId && frame.message.senderKind === "account";
   }

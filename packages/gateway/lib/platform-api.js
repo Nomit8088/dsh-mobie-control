@@ -1,11 +1,12 @@
 import { randomBytes } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import { BOT_CONTROL_MAX_WAIT_MS, BOT_NODE_IDENTITY_HEADER, BOT_NODE_POLL_HEADER, BOT_NODE_PROOF_HEADER, PLATFORM_APP_BOTS_PATH, PLATFORM_APP_BOT_PUSH_PREFERENCES_PATH, PLATFORM_APP_BOT_PUSH_RESOLVE_PATH, PLATFORM_APP_BOT_PUSH_STATUS_PATH, PLATFORM_BOT_CONNECT_PATH, PLATFORM_BOT_NODE_CHALLENGES_PATH, PLATFORM_BOT_NODE_CONTROL_ACKS_PATH, PLATFORM_BOT_NODE_CONTROL_PATH, PLATFORM_BOT_NODE_PUSH_EVENTS_PATH, PLATFORM_BOT_NODE_REGISTER_PATH, PLATFORM_BOT_NODE_REPORT_PATH, PLATFORM_BOT_NODE_USAGE_PATH, PLATFORM_TRUST_KEYS_PATH, PLATFORM_APP_PERSONAL_BOTS_PATH, PLATFORM_APP_PERSONAL_BOT_OPERATIONS_PATH, PLATFORM_BOT_NODE_PERSONAL_SYNC_PATH, PLATFORM_APP_BOT_DSH_HOSTS_PATH, PLATFORM_APP_BOT_DSH_GRANTS_PATH, PLATFORM_BOT_NODE_DSH_LEASES_PATH, parseBotDshEndpoint, parseBotDshGrantRequest, parseBotDshLeaseRequest, parseBotPersonalMutation, parseBotPersonalNodeSyncRequest, botCanonicalJson, isBotNodeId, isPlatformBase64url, parseBotConnectRequest, parseBotNodeChallengeRequest, parseBotNodeControlPollRequest, parseBotNodeHttpSignedProof, parseBotPushEventRequest, parseBotPushPreferencesRequest, parseBotPushResolveRequest, parseBotPushStatusRequest, parsePlatformSessionInventoryReport, parsePlatformSigned, parsePlatformTimeRequest, parseOverlayEnrollRequest, parseOverlayNodeRequest, parsePlatformAppVersionReport, parseSessionShareAuthorizationRequest, platformCanonicalJson, platformShareTargetBytes, PLATFORM_OVERLAY_ENROLL_PATH as enrollPath, PLATFORM_OVERLAY_NODES_PATH as nodePath, PLATFORM_APP_VERSION_REPORT_PATH, PLATFORM_BRIDGE_SESSION_REPORTS_PATH, PLATFORM_BUSINESS_BINDINGS_PATH, PLATFORM_BUSINESS_CONNECT_PATH, PLATFORM_INSTANCE_PRESENCE_HEADER, PLATFORM_INSTANCE_PRESENCE_VERSION, PLATFORM_APP_PROFILE_PATH, PLATFORM_APP_PROFILE_NAME_PATH, PLATFORM_APP_PROFILE_PASSWORD_PATH, PLATFORM_SHARE_AUTHORIZATIONS_PATH, PLATFORM_SHARE_RECEIPT_LIFETIME_MS, PLATFORM_NAS_REPORT_PATH, PLATFORM_NAS_AUTHORIZE_PATH, parseNasAuthorization, parseNasReport, PLATFORM_APP_PUSH_CHANNEL_PATH, PLATFORM_APP_PUSH_PREFERENCES_PATH, PLATFORM_APP_PUSH_RESOLVE_PATH, PLATFORM_APP_PUSH_STATUS_PATH, PLATFORM_APP_PUSH_WEBHOOKS_PATH, PLATFORM_APP_PUSH_WEBHOOK_DELETE_PATH, PLATFORM_APP_PUSH_WEBHOOK_SAVE_PATH, PLATFORM_APP_PUSH_WEBHOOK_TEST_PATH, PLATFORM_BRIDGE_PUSH_EVENTS_PATH, PLATFORM_BRIDGE_PUSH_RECIPIENTS_PATH, PLATFORM_PUSH_CAPABILITIES_PATH, PLATFORM_PUSH_CAPABILITIES_VERSION, PLATFORM_PUSH_CAPABILITIES_VERSION_HEADER, parsePushChannelRequest, parsePushPreferencesRequest, parsePushResolveRequest, parsePushStatusRequest, parsePushEventRequest, parsePushRecipientsRequest, parseWebhookDeleteRequest, parseWebhookSaveRequest, parseWebhookTestRequest, } from '@dsh-mobile/protocol';
+import { BOT_CONTROL_MAX_WAIT_MS, BOT_NODE_IDENTITY_HEADER, BOT_NODE_POLL_HEADER, BOT_NODE_PROOF_HEADER, PLATFORM_APP_BOTS_PATH, PLATFORM_APP_BOT_PUSH_PREFERENCES_PATH, PLATFORM_APP_BOT_PUSH_RESOLVE_PATH, PLATFORM_APP_BOT_PUSH_STATUS_PATH, PLATFORM_BOT_CONNECT_PATH, PLATFORM_BOT_NODE_CHALLENGES_PATH, PLATFORM_BOT_NODE_CONTROL_ACKS_PATH, PLATFORM_BOT_NODE_CONTROL_PATH, PLATFORM_BOT_NODE_PUSH_EVENTS_PATH, PLATFORM_BOT_NODE_REGISTER_PATH, PLATFORM_BOT_NODE_REPORT_PATH, PLATFORM_BOT_NODE_USAGE_PATH, PLATFORM_TRUST_KEYS_PATH, PLATFORM_APP_PERSONAL_BOTS_PATH, PLATFORM_APP_PERSONAL_BOT_OPERATIONS_PATH, PLATFORM_BOT_NODE_PERSONAL_SYNC_PATH, PLATFORM_APP_BOT_GROUPS_PATH, PLATFORM_BOT_GROUP_CONNECT_PATH, parseBotSharedGroupConnectRequest, PLATFORM_APP_BOT_DSH_HOSTS_PATH, PLATFORM_APP_BOT_DSH_GRANTS_PATH, PLATFORM_BOT_NODE_DSH_LEASES_PATH, parseBotDshEndpoint, parseBotDshGrantRequest, parseBotDshLeaseRequest, parseBotPersonalMutation, parseBotPersonalNodeSyncRequest, botCanonicalJson, isBotNodeId, isPlatformBase64url, parseBotConnectRequest, parseBotNodeChallengeRequest, parseBotNodeControlPollRequest, parseBotNodeHttpSignedProof, parseBotPushEventRequest, parseBotPushPreferencesRequest, parseBotPushResolveRequest, parseBotPushStatusRequest, parsePlatformSessionInventoryReport, parsePlatformSigned, parsePlatformTimeRequest, parseOverlayEnrollRequest, parseOverlayNodeRequest, parsePlatformAppVersionReport, parseSessionShareAuthorizationRequest, platformCanonicalJson, platformShareTargetBytes, PLATFORM_OVERLAY_ENROLL_PATH as enrollPath, PLATFORM_OVERLAY_NODES_PATH as nodePath, PLATFORM_APP_VERSION_REPORT_PATH, PLATFORM_BRIDGE_SESSION_REPORTS_PATH, PLATFORM_BUSINESS_BINDINGS_PATH, PLATFORM_BUSINESS_CONNECT_PATH, PLATFORM_INSTANCE_PRESENCE_HEADER, PLATFORM_INSTANCE_PRESENCE_VERSION, PLATFORM_APP_PROFILE_PATH, PLATFORM_APP_PROFILE_NAME_PATH, PLATFORM_APP_PROFILE_PASSWORD_PATH, PLATFORM_SHARE_AUTHORIZATIONS_PATH, PLATFORM_SHARE_RECEIPT_LIFETIME_MS, PLATFORM_NAS_REPORT_PATH, PLATFORM_NAS_AUTHORIZE_PATH, parseNasAuthorization, parseNasReport, PLATFORM_APP_PUSH_CHANNEL_PATH, PLATFORM_APP_PUSH_PREFERENCES_PATH, PLATFORM_APP_PUSH_RESOLVE_PATH, PLATFORM_APP_PUSH_STATUS_PATH, PLATFORM_APP_PUSH_WEBHOOKS_PATH, PLATFORM_APP_PUSH_WEBHOOK_DELETE_PATH, PLATFORM_APP_PUSH_WEBHOOK_SAVE_PATH, PLATFORM_APP_PUSH_WEBHOOK_TEST_PATH, PLATFORM_BRIDGE_PUSH_EVENTS_PATH, PLATFORM_BRIDGE_PUSH_RECIPIENTS_PATH, PLATFORM_PUSH_CAPABILITIES_PATH, PLATFORM_PUSH_CAPABILITIES_VERSION, PLATFORM_PUSH_CAPABILITIES_VERSION_HEADER, parsePushChannelRequest, parsePushPreferencesRequest, parsePushResolveRequest, parsePushStatusRequest, parsePushEventRequest, parsePushRecipientsRequest, parseWebhookDeleteRequest, parseWebhookSaveRequest, parseWebhookTestRequest, } from '@dsh-mobile/protocol';
 /** Unauthenticated trust health for external monitors. */
 export const PLATFORM_TRUST_HEALTH_PATH = '/healthz/trust';
 import { PlatformOverlay } from "./platform-overlay.js";
 import { PlatformAuth } from "./platform-auth.js";
 import { PlatformBots, PlatformBotProofs } from "./platform-bots.js";
+import { appBotGroupPaths } from "./platform-bot-groups.js";
 import { PlatformBotPush } from "./platform-bot-push.js";
 import { PlatformControl } from "./platform-control.js";
 import { validEndpoint } from "./platform-fixed-domain.js";
@@ -39,6 +40,13 @@ const proofRoutes = {
     [PLATFORM_APP_BOTS_PATH]: ['app-register', 'GET', false],
     [PLATFORM_APP_BOT_DSH_HOSTS_PATH]: ['app-register', 'GET', false],
     [PLATFORM_APP_BOT_DSH_GRANTS_PATH]: ['app-register', 'POST', false],
+    [appBotGroupPaths.create]: ['app-register', 'GET', false],
+    [appBotGroupPaths.update]: ['app-register', 'POST', false],
+    [appBotGroupPaths.join]: ['app-register', 'POST', false],
+    [appBotGroupPaths.leave]: ['app-register', 'POST', false],
+    [appBotGroupPaths.dissolve]: ['app-register', 'POST', false],
+    [appBotGroupPaths.remove]: ['app-register', 'POST', false],
+    [appBotGroupPaths.invites]: ['app-register', 'POST', false],
     [PLATFORM_APP_PERSONAL_BOTS_PATH]: ['app-register', 'GET', false],
     [PLATFORM_APP_PERSONAL_BOT_OPERATIONS_PATH]: ['app-register', 'POST', false],
     [PLATFORM_APP_PROFILE_PATH]: ['app-register', 'GET', false],
@@ -60,6 +68,7 @@ const proofRoutes = {
     [PLATFORM_BUSINESS_BINDINGS_PATH]: ['lease-request', 'POST', false],
     [PLATFORM_BUSINESS_CONNECT_PATH]: ['lease-request', 'POST', false],
     [PLATFORM_BOT_CONNECT_PATH]: ['lease-request', 'POST', false],
+    [PLATFORM_BOT_GROUP_CONNECT_PATH]: ['lease-request', 'POST', false],
     '/api/v1/bridge/registrations': ['host-register', 'POST', true],
     '/api/v1/bridge/control': ['host-control', 'GET', true],
     '/api/v1/bridge/control-acks': ['host-control-ack', 'POST', true],
@@ -88,6 +97,9 @@ const isAppBotPushPath = (path) => path === PLATFORM_APP_BOT_PUSH_PREFERENCES_PA
     || path === PLATFORM_APP_BOT_PUSH_RESOLVE_PATH || path === PLATFORM_APP_BOT_PUSH_STATUS_PATH;
 const isAppPersonalBotPath = (path) => path === PLATFORM_APP_PERSONAL_BOTS_PATH || path === PLATFORM_APP_PERSONAL_BOT_OPERATIONS_PATH;
 const isAppBotDshPath = (path) => path === PLATFORM_APP_BOT_DSH_HOSTS_PATH || path === PLATFORM_APP_BOT_DSH_GRANTS_PATH;
+const appBotGroupPathSet = new Set(Object.values(appBotGroupPaths));
+const isAppBotGroupPath = (path) => appBotGroupPathSet.has(path);
+const isBotConnectPath = (path) => path === PLATFORM_BOT_CONNECT_PATH || path === PLATFORM_BOT_GROUP_CONNECT_PATH;
 const isAppWebhookPath = (path) => path === PLATFORM_APP_PUSH_WEBHOOKS_PATH
     || path === PLATFORM_APP_PUSH_WEBHOOK_SAVE_PATH || path === PLATFORM_APP_PUSH_WEBHOOK_DELETE_PATH
     || path === PLATFORM_APP_PUSH_WEBHOOK_TEST_PATH;
@@ -159,7 +171,7 @@ export class PlatformApi {
         }
         requirePlatform(deviceId && publicKey === null);
         if (path === PLATFORM_APP_PROFILE_PATH || path === PLATFORM_APP_PROFILE_NAME_PATH || path === PLATFORM_APP_PROFILE_PASSWORD_PATH
-            || path === PLATFORM_APP_BOTS_PATH || path === PLATFORM_BOT_CONNECT_PATH || isAppWebhookPath(path)) {
+            || path === PLATFORM_APP_BOTS_PATH || isBotConnectPath(path) || isAppWebhookPath(path)) {
             requirePlatform(header(req, 'cookie') === undefined, 'auth/invalid');
         }
         const principal = path === '/api/v1/auth/refresh' ? this.auth.appRefreshPrincipal(bearer(req))
@@ -171,7 +183,7 @@ export class PlatformApi {
             && row.key_fingerprint === principal.deviceKeyFingerprint, 'auth/invalid');
         let subject = null;
         if (kind === 'lease-request') {
-            if (path === PLATFORM_BOT_CONNECT_PATH) {
+            if (isBotConnectPath(path)) {
                 requirePlatform(hostId === null && registrationId);
                 const registration = this.control.phoneKey(principal.account.accountId, registrationId);
                 requirePlatform(registration?.deviceId === deviceId && registration.keyFingerprint === row.key_fingerprint, 'device/not-approved');
@@ -183,7 +195,7 @@ export class PlatformApi {
                 subject = { accountId: principal.account.accountId, deviceId, hostId, registrationId };
             }
         }
-        else if (isAppPushPath(path) || isAppBotPushPath(path) || isAppPersonalBotPath(path) || isAppBotDshPath(path)) {
+        else if (isAppPushPath(path) || isAppBotPushPath(path) || isAppPersonalBotPath(path) || isAppBotDshPath(path) || isAppBotGroupPath(path)) {
             requirePlatform(hostId === null && registrationId && header(req, 'cookie') === undefined, 'auth/invalid');
             const phone = this.control.overlayPhone(principal.account.accountId, registrationId);
             requirePlatform(phone?.deviceId === deviceId && phone.deviceKeyFingerprint === row.key_fingerprint
@@ -198,7 +210,8 @@ export class PlatformApi {
         else
             requirePlatform(hostId === null && registrationId === null);
         return { issuer: deviceId, publicKey: row.public_key, keyFingerprint: row.key_fingerprint, loginSessionId: principal.loginSessionId, subject,
-            ...((isAppPersonalBotPath(path) || isAppBotDshPath(path)) && registrationId ? { registrationId } : {}) };
+            ...((isAppPersonalBotPath(path) || isAppBotDshPath(path) || isAppBotGroupPath(path) || path === PLATFORM_BOT_GROUP_CONNECT_PATH)
+                && registrationId ? { registrationId } : {}) };
     }
     signPolicy(snapshot) {
         return snapshot === null ? null : this.signing.issue({ schemaVersion: 1, purpose: 'host-policy', payload: snapshot }, { kind: 'host', hostId: snapshot.hostId }, `${snapshot.hostId}:${snapshot.policyRevision}`);
@@ -296,7 +309,9 @@ export class PlatformApi {
         if (method === 'POST' && path === '/api/v1/auth/challenges') {
             this.store.rate('proof:issue:ingress', 6_600, 60_000);
             const target = exact(await jsonBody(req), { path: pathCheck, bodyDigest: fingerprintCheck, ...targetFields });
-            const [purpose, method, host] = proofRoutes[target.path];
+            const [purpose, defaultMethod, host] = proofRoutes[target.path];
+            // The directory and creation share a path. Empty GET and canonical POST bodies have distinct proof digests.
+            const method = target.path === PLATFORM_APP_BOT_GROUPS_PATH && target.bodyDigest !== sha256('') ? 'POST' : defaultMethod;
             const subject = target.deviceId ?? target.hostId;
             if (target.path === PLATFORM_NAS_AUTHORIZE_PATH) {
                 // Bounded file windows need independent quotas so an ordinary read cannot exhaust login and control proofs.
@@ -312,13 +327,15 @@ export class PlatformApi {
             jsonResponse(res, 201, this.proofs.create({ path: target.path, bodyDigest: target.bodyDigest, purpose, method, host }, () => this.identity(target, req)));
             return;
         }
-        if (pathCheck(path) && method === proofRoutes[path][1] && header(req, 'x-platform-proof') !== undefined) {
+        if (pathCheck(path) && (method === proofRoutes[path][1] || (path === PLATFORM_APP_BOT_GROUPS_PATH && method === 'POST'))
+            && header(req, 'x-platform-proof') !== undefined) {
             await this.proven(req, res, path);
             return;
         }
         if (await this.releaseWeb.handle(req, res, path) || await this.web.handle(req, res, path))
             return;
-        if ((pathCheck(path) && method === proofRoutes[path][1]) || (botNodePathCheck(path) && method === botNodeRoutes[path][1])) {
+        if ((pathCheck(path) && (method === proofRoutes[path][1] || (path === PLATFORM_APP_BOT_GROUPS_PATH && method === 'POST')))
+            || (botNodePathCheck(path) && method === botNodeRoutes[path][1])) {
             throw new PlatformHttpError('auth/invalid');
         }
         throw new PlatformHttpError('resource/not-found');
@@ -328,7 +345,8 @@ export class PlatformApi {
             this.store.rate('proof:nas:use', 6_000, 60_000);
         else
             this.store.rate('proof:use', 600, 60_000);
-        const [purpose, method, host] = proofRoutes[path];
+        const [purpose, defaultMethod, host] = proofRoutes[path];
+        const method = path === PLATFORM_APP_BOT_GROUPS_PATH && req.method === 'POST' ? 'POST' : defaultMethod;
         const proof = parsePlatformSigned(encodedHeader(req, 'x-platform-proof'));
         requirePlatform(proof?.purpose === (host ? 'host-proof' : 'app-proof'), 'auth/invalid');
         const context = exact(encodedHeader(req, 'x-platform-identity'), targetFields);
@@ -595,6 +613,37 @@ export class PlatformApi {
                 jsonResponse(res, 200, result);
                 return;
             }
+            case PLATFORM_APP_BOT_GROUPS_PATH:
+            case appBotGroupPaths.update:
+            case appBotGroupPaths.join:
+            case appBotGroupPaths.leave:
+            case appBotGroupPaths.dissolve:
+            case appBotGroupPaths.remove:
+            case appBotGroupPaths.invites: {
+                requirePlatform(context.registrationId, 'device/not-approved');
+                const registrationId = context.registrationId;
+                if (path === appBotGroupPaths.join) {
+                    const { accountId } = pushIdentity(registrationId);
+                    this.store.rate(`bot:group:join:${accountId}`, 30, 60_000);
+                }
+                const result = consume(now => {
+                    const { accountId } = pushIdentity(registrationId);
+                    return method === 'GET' ? this.bots.groups.directory(accountId)
+                        : this.bots.groups.mutate(path, accountId, registrationId, body, now);
+                });
+                jsonResponse(res, 200, result);
+                return;
+            }
+            case PLATFORM_BOT_GROUP_CONNECT_PATH: {
+                const input = parseBotSharedGroupConnectRequest(body);
+                requirePlatform(input);
+                jsonResponse(res, 200, consume(now => {
+                    const principal = pushIdentity(input.registrationId);
+                    return this.bots.groupConnect({ ...input, accountId: principal.accountId, loginSessionId: principal.loginId,
+                        deviceId: principal.deviceId, deviceKeyFingerprint: principal.keyFingerprint }, now);
+                }));
+                return;
+            }
             case PLATFORM_BOT_CONNECT_PATH: {
                 const input = parseBotConnectRequest(body);
                 requirePlatform(input);
@@ -810,9 +859,9 @@ export class PlatformApi {
         this.botPolling.add(nodeId);
         const ac = new AbortController();
         const abort = () => ac.abort();
-        req.once('close', abort);
         res.once('close', abort);
-        const deadline = performance.now() + Math.min(waitMs, BOT_CONTROL_MAX_WAIT_MS);
+        const started = performance.now();
+        const maximumWait = Math.min(waitMs, BOT_CONTROL_MAX_WAIT_MS);
         try {
             while (!res.destroyed && !req.socket.destroyed) {
                 const { response, now } = this.store.transaction(now => {
@@ -820,6 +869,7 @@ export class PlatformApi {
                     return { response: this.bots.poll(nodeId, afterCursor, reconcileOperationIds, now), now };
                 });
                 this.bots.noteNodeContact(nodeId, now);
+                const deadline = started + this.bots.sharedGroupPollWait(nodeId, maximumWait);
                 if (response.deliveries.length || response.reconciliation.length || response.restrictionPendingRevision !== null
                     || performance.now() >= deadline) {
                     return response;
@@ -830,7 +880,6 @@ export class PlatformApi {
             return null;
         }
         finally {
-            req.off('close', abort);
             res.off('close', abort);
             this.botPolling.delete(nodeId);
         }

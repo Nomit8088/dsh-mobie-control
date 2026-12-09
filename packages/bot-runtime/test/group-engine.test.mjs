@@ -135,6 +135,8 @@ test("shared group mounts only public capabilities even if caller privacy allows
   const handoffs = [];
   const searched = [];
   const accessChecks = [];
+  const modelCalls = [];
+  const quotaAccounts = [];
   const model = scriptedModel(calls, () => [
     toolCall("bot_skill_read", { slug: "public-checklist" }),
     toolCall("bot_skill_read", { slug: "private-dependent" }, "restricted-skill"),
@@ -148,13 +150,15 @@ test("shared group mounts only public capabilities even if caller privacy allows
     writeFileSync(join(publicDir, "public-checklist.md"), "---\nname: Public Checklist\ndescription: Openly available checklist\n---\n# Public Checklist\nPublic skill body.");
     writeFileSync(join(publicDir, "private-dependent.md"), "---\nname: Private Connector Skill\nrequiredConnectors: [gitlab]\n---\nPrivate dependent body.");
     return {
-      sandbox: { readAttachment: unexpected },
+      sandbox: { readAttachment: unexpected, getDeliverableSummary: unexpected },
       skillManager: new BotSkillManager({ publicDir, store: { listByAccount: unexpected, getBySlug: unexpected }, placeholderResolver: unexpected }),
-      admission: { getLiveAccountQuotas: () => DEFAULT_BOT_ACCOUNT_QUOTAS },
+      admission: { getLiveAccountQuotas: account => { quotaAccounts.push(account); return DEFAULT_BOT_ACCOUNT_QUOTAS; } },
+      modelResolver: (id, identity) => { modelCalls.push({ id, ...identity }); return model; },
       browserToolsProvider: unexpected, extraToolsProvider: unexpected,
       appConnections: { status: unexpected }, dshDispatch: { usable: unexpected },
+      searchByBot: { get [botId]() { return unexpected(); } },
       defaultSearch: {
-        publicMcpServers: [{ get name() { return unexpected(); } }],
+        get publicMcpServers() { return unexpected(); },
         backend: async ({ query }) => {
           searched.push(query);
           return [{ title: "Public reference", url: "https://public.example.com/reference", snippet: "Public facts" }];
@@ -166,13 +170,24 @@ test("shared group mounts only public capabilities even if caller privacy allows
   forbidPersonalThreads(ledger, engine, unexpected);
   for (const name of ["selectForPrompt", "search", "upsert", "delete"]) ledger.memories[name] = unexpected;
   ledger.getBotComputerSettings = unexpected;
+  ledger.getPersonalBotDefinition = unexpected;
+  ledger.getPersonalSettingsProfile = unexpected;
+  ledger.getUserModel = unexpected;
+  ledger.getUserModelSelection = unexpected;
   ledger.recordTurnEvidence = unexpected;
   const group = groupContext({
-    visibilityMode: "multi_account", triggerAccountId,
+    visibilityMode: "multi_account", triggerAccountId, sharedPersona: "concise",
     handoff: { allowedBotIds: [botId, "peer_bot", "not_a_member"], request: id => { handoffs.push(id); return true; } },
   });
-  await assert.rejects(runTurn(engine, "shared_attachment", group, { attachments: [{ attachmentId: "private_attachment" }] }), { code: "permission/denied" });
+  const triggerScope = { ...scope, accountId: triggerAccountId, threadId: `group:${groupId}` };
+  await assert.rejects(runTurn(engine, "wrong_trigger", group), { code: "permission/denied" });
+  await assert.rejects(runTurn(engine, "shared_attachment", group, {
+    scope: triggerScope, attachments: [{ attachmentId: "private_attachment" }],
+  }), { code: "permission/denied" });
+  ledger.beginTurnIntent({ botId, accountId: triggerAccountId, turnId: "personal_namespace", requestId: "group/shared",
+    threadId: botMainThreadId(botId, triggerAccountId), argsDigest: "different", model: modelId });
   const events = await runTurn(engine, "shared", group, {
+    scope: triggerScope,
     assertAccess: permission => accessChecks.push(permission),
     loadUserMcpTools: unexpected,
     get google() { return unexpected(); },
@@ -185,11 +200,11 @@ test("shared group mounts only public capabilities even if caller privacy allows
   });
   assert.deepEqual(calls[0].names.sort(), ["bot_group_handoff", "bot_read_public_url", "bot_skill_read", "bot_web_search"]);
   assert.match(JSON.stringify(calls[0].prompt), /Group discussion.*Group Speaker/);
-  for (const text of ["Public node baseline", "Ultra-concise", "Design discussion", "Shared group memory", "Shared group summary",
+  for (const text of ["You are a helpful, concise personal AI assistant", "Ultra-concise", "Design discussion", "Shared group memory", "Shared group summary",
     "Prior group reply", "Openly available checklist", "Please consider the group discussion"]) {
     assert.ok(JSON.stringify(calls[0].prompt).toLowerCase().includes(text.toLowerCase()), text);
   }
-  assert.doesNotMatch(JSON.stringify(calls), /Private profile text|Private account connector|Private history connector|Private Connector Skill|Private dependent body|Foreign group secret|secret\.example|acc_speaker|acc_trigger/);
+  assert.doesNotMatch(JSON.stringify(calls), /Public node baseline|Private profile text|Private account connector|Private history connector|Private Connector Skill|Private dependent body|Foreign group secret|secret\.example|acc_speaker|acc_trigger/);
   assert.match(JSON.stringify(calls.at(-1).prompt), /Public skill body/);
   assert.deepEqual(handoffs, ["peer_bot"]);
   assert.deepEqual(searched, ["public query"]);
@@ -197,8 +212,13 @@ test("shared group mounts only public capabilities even if caller privacy allows
   assert.equal(events.at(-1).status, "completed");
   assert.deepEqual(events.at(-1).sources, [{ kind: "web", label: "Public reference", url: "https://public.example.com/reference" }]);
   assert.ok(events.every(event => event.threadId === `group:${groupId}`));
-  assert.equal(ledger.getTurnById("shared").accountId, accountId);
+  assert.ok(modelCalls.length > 0);
+  assert.ok(modelCalls.every(call => call.id === modelId && call.botId === botId && call.accountId === triggerAccountId));
+  assert.ok(quotaAccounts.length > 0 && quotaAccounts.every(id => id === triggerAccountId));
+  assert.equal(ledger.getTurnById("personal_namespace").status, "intent");
+  assert.equal(ledger.getTurnById("shared").accountId, triggerAccountId);
   assert.equal(ledger.getAccountDailyUsage(triggerAccountId).turnsCount, 1);
+  assert.equal(ledger.getAccountDailyUsage(triggerAccountId).searchCalls, 1);
   assert.equal(ledger.getAccountDailyUsage(accountId).turnsCount, 0);
 });
 

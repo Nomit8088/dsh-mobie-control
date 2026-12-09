@@ -1,5 +1,7 @@
 /** Bot WebSocket handshake, RPC frames, and event encoding. */
 import {
+  BOT_SHARED_GROUP_ANCHOR,
+  BOT_CAP_MULTI_USER_GROUPS,
   BOT_ALLOWED_ATTACHMENT_MIME_TYPES,
   BOT_CAPABILITY_PACKS,
   BOT_CAP_AGENT_PROFILE,
@@ -938,6 +940,7 @@ const checkBotContextV1: Check = v => {
     agentProfile,
     skills,
     groups,
+    multiUserGroups,
     ...rest
   } = v as Record<string, unknown>;
   if (!checkBotContextBase(rest)) return false;
@@ -960,6 +963,9 @@ const checkBotContextV1: Check = v => {
   if (Object.hasOwn(v, "agentProfile") && (agentProfile !== true || !context.negotiatedCaps.includes(BOT_CAP_AGENT_PROFILE))) return false;
   if (Object.hasOwn(v, "skills") && (!context.negotiatedCaps.includes(BOT_CAP_SKILLS) || !isBotSkillsContext(skills))) return false;
   if (Object.hasOwn(v, "groups") && (!context.negotiatedCaps.includes(BOT_CAP_GROUPS) || !isBotGroupsContext(groups))) return false;
+  if ((context.botId === BOT_SHARED_GROUP_ANCHOR) !== (multiUserGroups === true)) return false;
+  if (Object.hasOwn(v, "multiUserGroups") && (multiUserGroups !== true || groups === undefined
+    || !context.negotiatedCaps.includes(BOT_CAP_MULTI_USER_GROUPS))) return false;
   if (Object.hasOwn(v, "chatFeatures")) {
     if (!context.negotiatedCaps.includes(BOT_CAP_CHAT_FEATURES) || !checkBotChatFeatures(chatFeatures)) return false;
     const features = chatFeatures as BotChatFeatures;

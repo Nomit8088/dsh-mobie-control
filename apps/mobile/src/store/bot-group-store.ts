@@ -1,5 +1,7 @@
 import {
-  BOT_CAP_DSH_DISPATCH, BOT_CAP_GROUPS, BotError, b64urlEncode, isBotGroupId,
+  BOT_CAP_DSH_DISPATCH, BOT_CAP_GROUPS, BOT_ERROR_CODES, BotError, b64urlEncode, isBotGroupId,
+  isBotSharedGroupBotIds, isBotSharedGroupInviteToken, isBotSharedGroupTitle, sameBotSharedGroupScope, BOT_SHARED_GROUP_ANCHOR,
+  type BotSharedGroupInvitesResponse, type BotSharedGroupScope, type BotSharedGroupView,
   parseBotGroupRpcArgs, parseBotGroupRpcResult,
   type AppBotDirectoryItem, type BotAccessRevokedReason, type BotConfirmDecision, type BotDshDispatchReceipt,
   type BotGroupCreateArgs, type BotGroupDetail, type BotGroupRpcArgsMap, type BotGroupRpcMethod,
@@ -12,13 +14,20 @@ import { botCacheOwnerKey, type BotCacheRegistration } from "./bot-cache.ts";
 import { botDshApprovalTarget, isBotDshWriteTool } from "./bot-dsh-view.ts";
 import { groupMemberGrants, sameGroupGrants } from "./bot-group-cache.ts";
 import { applyGroupFrame, mergeGroupMessages, type GroupChainFrame, type GroupTranscript } from "./bot-group-transcript.ts";
+import type { SharedBotGroupInviteAction, SharedBotGroupWrite } from "../agent/platform-account.ts";
+import type { PlatformAccountFailure } from "../agent/platform-account-wire.ts";
 import type { BotStoreOptions } from "./bot-store.ts";
 
 const GROUP_HISTORY_LIMIT = 30;
 const RECONNECT_DELAYS = [1_000, 3_000, 10_000, 30_000] as const;
 const GROUP_HOME_REFRESH_MS = 20_000;
 
-export interface BotGroupTarget { readonly nodeId: string; readonly groupId: string }
+export interface BotGroupTarget { readonly nodeId: string; readonly groupId: string; readonly shared?: true }
+export interface BotSharedGroupNode {
+  readonly nodeId: string;
+  readonly label: string;
+  readonly candidates: readonly BotPersonalItem[];
+}
 export interface BotGroupNode {
   readonly nodeId: string;
   readonly label: string;
@@ -40,6 +49,10 @@ export interface ActiveBotGroup extends BotGroupTarget, GroupTranscript {
   readonly contentGeneration: number;
   readonly state: "connecting" | "online" | "offline" | "unavailable";
   readonly summary: BotGroupSummary | null;
+  readonly sharedView?: BotSharedGroupView | null;
+  readonly sharedRole?: "owner" | "member" | null;
+  readonly accountId?: string;
+  readonly retired?: true;
   readonly limits: BotGroupsContext | null;
   readonly nextCursor: string | null;
   readonly loadingHistory: boolean;
@@ -54,12 +67,21 @@ export interface BotGroupsSnapshot {
   readonly scope: number | null;
   readonly nodes: readonly BotGroupNode[];
   readonly groups: readonly BotGroupSummary[];
+  readonly sharedGroups: readonly BotSharedGroupView[];
+  readonly sharedNodes: readonly BotSharedGroupNode[];
+  readonly canCreateShared: boolean;
+  readonly canJoinShared: boolean;
+  readonly refreshingShared: boolean;
+  readonly sharedError: string | null;
   readonly refreshing: boolean;
   readonly directoryError: string | null;
   readonly active: ActiveBotGroup | null;
 }
 
-export const EMPTY_BOT_GROUPS: BotGroupsSnapshot = { scope: null, nodes: [], groups: [], refreshing: false, directoryError: null, active: null };
+export const EMPTY_BOT_GROUPS: BotGroupsSnapshot = {
+  scope: null, nodes: [], groups: [], refreshing: false, directoryError: null, active: null,
+  sharedGroups: [], sharedNodes: [], canCreateShared: false, canJoinShared: false, refreshingShared: false, sharedError: null,
+};
 
 interface GroupRoute extends BotGroupTarget {
   abort: AbortController | null;
@@ -79,6 +101,8 @@ export function groupErrorMessage(error: unknown): string {
     case "capability/unavailable": return "此节点暂未开放 Bot 群聊。";
     case "group/busy": return "群聊正在回复，请等候或停止当前回复。";
     case "group/conflict": return "群聊设置已更新。请读取最新设置后再保存。";
+    case "group/invite-invalid": return "邀请码无效、已过期或已用完。";
+    case "group/owner-must-dissolve": return "群主可以解散协作群。";
     case "group/limit-exceeded": return "已达到此节点的群聊或成员上限。";
     case "group/member-invalid": return "所选 Bot 已失效或不属于同一节点，请重新选择。";
     case "group/not-found": return "此群聊已删除或无法访问。";
@@ -104,11 +128,26 @@ function anchorWasRevoked(reason: BotAccessRevokedReason): boolean {
 }
 
 function sameTarget(a: BotGroupTarget | undefined | null, b: BotGroupTarget): boolean {
-  return a?.nodeId === b.nodeId && a.groupId === b.groupId;
+  return a?.nodeId === b.nodeId && a.groupId === b.groupId && a.shared === b.shared;
 }
 
 function groupKey({ nodeId, groupId }: BotGroupTarget): string {
   return `${nodeId}:${groupId}`;
+}
+
+function gatewayGroupError(failure: PlatformAccountFailure): BotError {
+  const code = BOT_ERROR_CODES.find(code => code === failure.code);
+  if (code) return new BotError(code);
+  if (failure.status === 409) return new BotError("group/conflict");
+  if (failure.status === 404) return new BotError("group/not-found");
+  if (failure.status === 403) return new BotError("permission/denied");
+  if (failure.status === 400) return new BotError("protocol/args-invalid");
+  return new BotError("transport/internal");
+}
+
+export function canCancelGroupChain(group: ActiveBotGroup): boolean {
+  return Boolean(group.chain && (!group.shared || group.sharedRole === "owner"
+    || (group.accountId && group.chain.triggerAccountId === group.accountId)));
 }
 
 function summaryFor(detail: BotGroupDetail): BotGroupSummary {
@@ -134,6 +173,12 @@ export class BotGroupStore {
   private discovery: AbortController | null = null;
   private readonly createRequests = new Set<AbortController>();
   private route: GroupRoute | null = null;
+  private readonly sharedGroups = new Map<string, BotSharedGroupView>();
+  private readonly retiredSharedMembers = new Map<string, BotSharedGroupScope & { accountEpoch: number }>();
+  private sharedDirectoryRequest: AbortController | null = null;
+  private sharedWriteRequest: AbortController | null = null;
+  private sharedDirectoryVersion = 0;
+  private sharedTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly options: BotStoreOptions;
 
   constructor(options: BotStoreOptions) {
@@ -161,6 +206,11 @@ export class BotGroupStore {
   reset(registration: BotCacheRegistration | null): void {
     this.scope++;
     this.stopDiscovery();
+    this.stopSharedDirectory();
+    this.sharedWriteRequest?.abort();
+    this.sharedWriteRequest = null;
+    this.sharedGroups.clear();
+    this.retiredSharedMembers.clear();
     for (const request of this.createRequests) request.abort();
     this.createRequests.clear();
     if (this.route) this.closeRouteSocket(this.route);
@@ -176,15 +226,20 @@ export class BotGroupStore {
     this.nodeRevisions.clear();
     this.publish({ ...EMPTY_BOT_GROUPS, scope: this.ownerKey ? this.scope : null });
     this.publishHome();
+    void this.refreshSharedDirectory();
   }
 
   setForeground(foreground: boolean): void {
     this.foreground = foreground;
     if (foreground) {
       void this.refreshDirectory();
+      void this.refreshSharedDirectory();
       if (this.route && this.snapshot.active?.state !== "unavailable") void this.dialRoute(this.route);
     } else {
       this.stopDiscovery();
+      this.stopSharedDirectory();
+      this.sharedWriteRequest?.abort();
+      this.sharedWriteRequest = null;
       if (this.route && this.snapshot.active?.state !== "unavailable") {
         this.closeRouteSocket(this.route);
         this.markOffline(null);
@@ -195,7 +250,7 @@ export class BotGroupStore {
   setHomeVisible(visible: boolean): void {
     if (this.homeVisible === visible) return;
     this.homeVisible = visible;
-    if (visible) void this.refreshDirectory();
+    if (visible) { void this.refreshDirectory(); void this.refreshSharedDirectory(); }
     else this.stopDiscovery();
   }
 
@@ -226,9 +281,9 @@ export class BotGroupStore {
       route.cachedPreview = false;
       this.updateActive({ contentGeneration: ++route.revision, summary: null, messages: [] });
     }
-    if (route && previousAnchors.some(anchor => anchor.nodeId === route.nodeId) && !anchors.some(anchor => anchor.nodeId === route.nodeId)) {
+    if (route && !route.shared && previousAnchors.some(anchor => anchor.nodeId === route.nodeId) && !anchors.some(anchor => anchor.nodeId === route.nodeId)) {
       this.unavailable(route, new BotError("group/forbidden"));
-    } else if (route?.anchor && !currentKeys.has(`${route.anchor.nodeId}:${route.anchor.botId}:${route.anchor.grantEpoch}`)) {
+    } else if (route?.anchor && !route.shared && !currentKeys.has(`${route.anchor.nodeId}:${route.anchor.botId}:${route.anchor.grantEpoch}`)) {
       this.closeRouteSocket(route);
       this.updateActive({ contentGeneration: ++route.revision });
       this.markOffline("Bot 授权已变更，正在核对群聊。");
@@ -262,9 +317,9 @@ export class BotGroupStore {
       for (const [key, summary] of this.summaries) if (summary.group.nodeId === nodeId) this.summaries.delete(key);
     }
     const route = this.route;
-    if (route?.nodeId === nodeId && !nodeHasAnchor) {
+    if (route?.nodeId === nodeId && !route.shared && !nodeHasAnchor) {
       this.unavailable(route, new BotError("group/forbidden"));
-    } else if (route?.anchor?.nodeId === nodeId && route.anchor.botId === botId) {
+    } else if (!route?.shared && route?.anchor?.nodeId === nodeId && route.anchor.botId === botId) {
       this.closeRouteSocket(route);
       this.updateActive({ contentGeneration: ++route.revision });
       this.markOffline("当前连接的 Bot 授权已变更。");
@@ -298,9 +353,13 @@ export class BotGroupStore {
       const candidates = this.personal.filter(bot => bot.nodeId === nodeId && node.some(anchor => anchor.botId === bot.botId));
       return [{ nodeId, label: node[0]!.label, candidates, limits }];
     });
+    const sharedNodes = [...new Map(anchors.map(anchor => [anchor.nodeId, anchor])).values()].map(anchor => ({
+      nodeId: anchor.nodeId, label: anchor.label,
+      candidates: this.personal.filter(bot => bot.nodeId === anchor.nodeId && anchors.some(item => item.nodeId === bot.nodeId && item.botId === bot.botId)),
+    }));
     const groups = new Map(this.options.cache.getGroups().map(entry => [groupKey(entry.summary.group), entry.summary]));
     for (const [key, summary] of this.summaries) groups.set(key, summary);
-    this.publish({ ...patch, nodes, groups: [...groups.values()].sort((a, b) =>
+    this.publish({ ...patch, nodes, sharedNodes, sharedGroups: [...this.sharedGroups.values()], groups: [...groups.values()].sort((a, b) =>
       (b.latestMessage?.createdAt ?? b.group.updatedAt) - (a.latestMessage?.createdAt ?? a.group.updatedAt)) });
   }
 
@@ -355,6 +414,212 @@ export class BotGroupStore {
     if (this.homeVisible && this.foreground) this.homeTimer = setTimeout(() => { void this.refreshDirectory(); }, GROUP_HOME_REFRESH_MS);
   }
 
+  private stopSharedDirectory(): void {
+    this.sharedDirectoryRequest?.abort();
+    this.sharedDirectoryRequest = null;
+    if (this.sharedTimer) clearTimeout(this.sharedTimer);
+    this.sharedTimer = null;
+    if (this.snapshot.refreshingShared) this.publish({ refreshingShared: false });
+  }
+
+  private sharedMember(view: BotSharedGroupView) {
+    const accountId = this.options.account.getAuthorizedSession()?.accountId;
+    return view.members.find(member => member.accountId === accountId);
+  }
+
+  private groupScope(view: BotSharedGroupView | undefined): BotSharedGroupScope | undefined {
+    const member = view && this.sharedMember(view);
+    return view && member ? { groupId: view.groupId, groupEpoch: view.groupEpoch, memberEpoch: member.memberEpoch } : undefined;
+  }
+
+  private rememberShared(view: BotSharedGroupView): boolean {
+    const member = this.sharedMember(view);
+    if (!member) return false;
+    const groupScope = { groupId: view.groupId, groupEpoch: view.groupEpoch, memberEpoch: member.memberEpoch };
+    const retired = this.retiredSharedMembers.get(view.groupId);
+    if (retired && (view.groupEpoch < retired.groupEpoch || (view.groupEpoch === retired.groupEpoch && (
+      member.memberEpoch < retired.memberEpoch || (member.memberEpoch === retired.memberEpoch && member.accountEpoch <= retired.accountEpoch))))) return false;
+    const previous = this.sharedGroups.get(view.groupId);
+    if (previous && (view.nodeId !== previous.nodeId || view.ownerAccountId !== previous.ownerAccountId
+      || view.groupEpoch < previous.groupEpoch || view.membershipRevision < previous.membershipRevision || view.revision < previous.revision)) return false;
+    this.sharedGroups.set(view.groupId, view);
+    const route = this.route;
+    if (route?.shared && route.groupId === view.groupId && route.nodeId === view.nodeId && !this.snapshot.active?.retired) {
+      const scopeChanged = previous && (!sameBotSharedGroupScope(groupScope, this.groupScope(previous))
+        || this.sharedMember(previous)?.accountEpoch !== this.sharedMember(view)?.accountEpoch);
+      if (scopeChanged) {
+        this.closeRouteSocket(route);
+        this.markOffline(null);
+      }
+      this.updateActive({ sharedView: view, sharedRole: member.role });
+      if (scopeChanged) void this.dialRoute(route);
+    }
+    return true;
+  }
+
+  private retireShared(view: BotSharedGroupView, definitive = true): void {
+    const groupScope = this.groupScope(view);
+    const member = this.sharedMember(view);
+    if (definitive && groupScope && member) this.retiredSharedMembers.set(view.groupId, { ...groupScope, accountEpoch: member.accountEpoch });
+    this.sharedDirectoryVersion++;
+    this.sharedGroups.delete(view.groupId);
+    this.options.cache.retireGroup(view.nodeId, view.groupId);
+    const route = this.route;
+    if (route?.shared && route.groupId === view.groupId && route.nodeId === view.nodeId) {
+      this.closeRouteSocket(route);
+      this.updateActive({ contentGeneration: ++route.revision, state: "unavailable", retired: true,
+        sharedView: null, sharedRole: null, summary: null, limits: null, messages: [], chain: null, cursor: null, nextCursor: null,
+        loadingHistory: false, pending: null, cancelling: false, confirming: null, error: "已无法访问此协作群。", notice: null });
+    }
+    this.publishHome();
+  }
+
+  async refreshSharedDirectory(): Promise<void> {
+    const { account } = this.options;
+    const { registration } = this;
+    if (!this.foreground || !registration || !account.listSharedBotGroups || this.sharedDirectoryRequest || this.sharedWriteRequest) return;
+    if (this.sharedTimer) clearTimeout(this.sharedTimer);
+    this.sharedTimer = null;
+    const request = new AbortController();
+    const version = this.sharedDirectoryVersion;
+    const currentLogin = this.sharedSessionFence(request.signal);
+    this.sharedDirectoryRequest = request;
+    this.publish({ refreshingShared: true });
+    try {
+      const result = await account.listSharedBotGroups(registration.registrationId, request.signal);
+      if (!currentLogin() || version !== this.sharedDirectoryVersion) return;
+      if (!result.ok) throw gatewayGroupError(result);
+      const incoming = result.value?.groups ?? [];
+      if (incoming.some(view => !this.sharedMember(view))) throw new BotError("protocol/bad-frame");
+      for (const view of [...this.sharedGroups.values()]) {
+        if (!incoming.some(group => group.groupId === view.groupId)) this.retireShared(view, false);
+      }
+      for (const view of incoming) this.rememberShared(view);
+      this.publishHome({ canCreateShared: result.value?.canCreate ?? false, canJoinShared: result.value?.canJoin ?? false, sharedError: null });
+    } catch (error) {
+      if (currentLogin()) this.publish({ canCreateShared: false, canJoinShared: false, sharedError: this.sharedGroups.size ? groupErrorMessage(error) : null });
+    } finally {
+      if (this.sharedDirectoryRequest === request) {
+        this.sharedDirectoryRequest = null;
+        this.publish({ refreshingShared: false });
+        if (this.foreground) this.sharedTimer = setTimeout(() => { void this.refreshSharedDirectory(); },
+          version === this.sharedDirectoryVersion || !currentLogin() ? GROUP_HOME_REFRESH_MS : 0);
+      }
+    }
+  }
+
+  private sharedSessionFence(signal: AbortSignal): () => boolean {
+    const { account } = this.options;
+    const generation = account.currentGeneration();
+    const scope = this.scope;
+    return () => {
+      const owner = account.getAuthorizedSession();
+      return !signal.aborted && this.foreground && scope === this.scope && Boolean(owner && botCacheOwnerKey(owner) === this.ownerKey)
+        && platformGenerationMatches(generation, account.currentGeneration());
+    };
+  }
+
+  private async sharedOperation<T>(scope: number, run: (registrationId: string, signal: AbortSignal, current: () => boolean) => Promise<T>): Promise<T> {
+    const { registration } = this;
+    if (!registration || this.snapshot.scope !== scope || this.sharedWriteRequest) throw new BotError("authority/unavailable");
+    const request = new AbortController();
+    const current = this.sharedSessionFence(request.signal);
+    if (!current()) throw new BotError("authority/unavailable");
+    this.stopSharedDirectory();
+    this.sharedWriteRequest = request;
+    try {
+      const result = await run(registration.registrationId, request.signal, current);
+      if (!current()) throw new BotError("authority/unavailable");
+      return result;
+    } finally {
+      if (this.sharedWriteRequest === request) {
+        this.sharedWriteRequest = null;
+        if (this.foreground) this.sharedTimer = setTimeout(() => { void this.refreshSharedDirectory(); }, GROUP_HOME_REFRESH_MS);
+      }
+    }
+  }
+
+  private requireSharedMember(groupId: string, owner: boolean, expectedRevision?: number): BotSharedGroupView {
+    const view = this.sharedGroups.get(groupId);
+    const member = view && this.sharedMember(view);
+    if (!view || !member || (owner && member.role !== "owner")) throw new BotError("permission/denied");
+    if (expectedRevision !== undefined && expectedRevision !== view.revision) throw new BotError("group/conflict");
+    return view;
+  }
+
+  async saveShared(input: SharedBotGroupWrite, scope: number): Promise<BotSharedGroupView> {
+    const { account } = this.options;
+    if (!account.saveSharedBotGroup) throw new BotError("capability/unavailable");
+    const previous = "groupId" in input ? this.requireSharedMember(input.groupId, true, input.expectedRevision) : undefined;
+    if ((input.action === "create" && !this.snapshot.canCreateShared) || (input.action === "join" && !this.snapshot.canJoinShared)) {
+      throw new BotError("permission/denied");
+    }
+    if (("title" in input && input.title !== undefined && !isBotSharedGroupTitle(input.title))
+      || ("botIds" in input && input.botIds !== undefined && (!isBotSharedGroupBotIds(input.botIds) || !input.botIds.length))
+      || (input.action === "join" && !isBotSharedGroupInviteToken(input.token))) throw new BotError("protocol/args-invalid");
+    try {
+      return await this.sharedOperation(scope, async (registrationId, signal, current) => {
+        const result = await account.saveSharedBotGroup!(registrationId, input, signal);
+        if (!current()) throw new BotError("authority/unavailable");
+        if (!result.ok) throw gatewayGroupError(result);
+        const view = result.value;
+        if ((previous && (previous.groupId !== view.groupId || previous.nodeId !== view.nodeId || previous.revision > view.revision))
+          || (input.action === "create" && (view.nodeId !== input.nodeId || this.sharedMember(view)?.role !== "owner"))
+          || !this.rememberShared(view)) throw new BotError("protocol/bad-frame");
+        this.publishHome();
+        return view;
+      });
+    } catch (error) {
+      if (this.snapshot.scope === scope) void this.refreshSharedDirectory();
+      throw error;
+    }
+  }
+
+  async leaveShared(groupId: string, action: "leave" | "dissolve", expectedRevision: number, scope: number): Promise<void> {
+    const { account } = this.options;
+    const view = this.requireSharedMember(groupId, action === "dissolve", expectedRevision);
+    if (action === "leave" && this.sharedMember(view)?.role === "owner") throw new BotError("group/owner-must-dissolve");
+    if (!account.retireSharedBotGroup) throw new BotError("capability/unavailable");
+    try {
+      await this.sharedOperation(scope, async (registrationId, signal, current) => {
+        const result = await account.retireSharedBotGroup!(registrationId, action, { groupId, expectedRevision }, signal);
+        if (!current()) throw new BotError("authority/unavailable");
+        if (!result.ok) throw gatewayGroupError(result);
+        if (result.value.groupId !== groupId) throw new BotError("protocol/bad-frame");
+        this.retireShared(view);
+      });
+    } catch (error) {
+      if (this.snapshot.scope === scope) void this.refreshSharedDirectory();
+      throw error;
+    }
+  }
+
+  async invites(input: SharedBotGroupInviteAction, scope: number): Promise<BotSharedGroupInvitesResponse> {
+    const { account } = this.options;
+    const view = this.requireSharedMember(input.groupId, true, "expectedRevision" in input ? input.expectedRevision : undefined);
+    const route = this.route;
+    if (!account.sharedBotGroupInvites || !route?.shared || route.groupId !== view.groupId || route.nodeId !== view.nodeId) {
+      throw new BotError("permission/denied");
+    }
+    try {
+      return await this.sharedOperation(scope, async (registrationId, signal, current) => {
+        const result = await account.sharedBotGroupInvites!(registrationId, input, signal);
+        if (!current() || this.route !== route || this.snapshot.active?.retired) throw new BotError("authority/unavailable");
+        const latest = this.requireSharedMember(view.groupId, true);
+        if (!sameBotSharedGroupScope(this.groupScope(latest), this.groupScope(view))
+          || this.sharedMember(latest)?.accountEpoch !== this.sharedMember(view)?.accountEpoch) throw new BotError("authority/unavailable");
+        if (!result.ok) throw gatewayGroupError(result);
+        if (result.value.revision < latest.revision || Boolean(result.value.token) !== (input.action === "create")) throw new BotError("protocol/bad-frame");
+        this.rememberShared({ ...latest, revision: result.value.revision });
+        this.publishHome();
+        return result.value;
+      });
+    } catch (error) {
+      if (this.snapshot.scope === scope) void this.refreshSharedDirectory();
+      throw error;
+    }
+  }
+
   async create(nodeId: string, fields: BotGroupCreateArgs, scope: number): Promise<BotGroupDetail> {
     const anchor = this.anchors().find(item => item.nodeId === nodeId);
     const node = this.snapshot.nodes.find(item => item.nodeId === nodeId);
@@ -381,12 +646,16 @@ export class BotGroupStore {
     if (this.snapshot.scope !== scope || !isBotGroupId(target.groupId) || sameTarget(this.route, target)) return;
     if (this.route) this.closeRouteSocket(this.route);
     const key = groupKey(target);
-    const cached = this.options.cache.getGroups().find(entry => groupKey(entry.summary.group) === key);
+    const sharedView = target.shared ? this.sharedGroups.get(target.groupId) : undefined;
+    if (target.shared && (sharedView?.nodeId !== target.nodeId || !this.groupScope(sharedView))) return;
+    const cached = target.shared ? undefined : this.options.cache.getGroups().find(entry => groupKey(entry.summary.group) === key);
     const route: GroupRoute = { ...target, abort: null, conn: null, anchor: null, cachedPreview: Boolean(cached),
       reload: 0, revision: 0, frames: null, retry: 0, timer: null };
     this.route = route;
     this.publish({ active: {
-      ...target, contentGeneration: route.revision, state: "connecting", summary: this.summaries.get(key) ?? cached?.summary ?? null, limits: null,
+      ...target, contentGeneration: route.revision, state: "connecting",
+      summary: target.shared ? null : this.summaries.get(key) ?? cached?.summary ?? null, limits: null,
+      ...(sharedView ? { sharedView, sharedRole: this.sharedMember(sharedView)!.role, accountId: this.sharedMember(sharedView)!.accountId } : {}),
       messages: cached?.history?.messages ?? [], nextCursor: null, loadingHistory: false, cursor: null, chain: null,
       pending: null, cancelling: false, confirming: null, error: null, notice: null,
     } });
@@ -427,8 +696,10 @@ export class BotGroupStore {
 
   private markOffline(error: string | null): void {
     const pending = this.snapshot.active?.pending;
+    const route = this.route;
     this.updateActive({ state: "offline", chain: null, cursor: null, nextCursor: null, loadingHistory: false,
-      cancelling: false, confirming: null, pending: pending ? { ...pending, status: "unknown" } : null, error });
+      cancelling: false, confirming: null, pending: pending ? { ...pending, status: "unknown" } : null, error,
+      ...(route?.shared ? { messages: [], summary: null, limits: null, notice: null, contentGeneration: ++route.revision } : {}) });
   }
 
   private retryRoute(route: GroupRoute): void {
@@ -438,9 +709,10 @@ export class BotGroupStore {
   }
 
   private async dialRoute(route: GroupRoute): Promise<void> {
-    if (this.route !== route || route.conn || route.abort || !this.foreground) return;
-    const anchor = this.anchors().find(item => item.nodeId === route.nodeId);
-    if (!anchor) {
+    if (this.route !== route || route.conn || route.abort || !this.foreground || (route.shared && this.snapshot.active?.retired)) return;
+    const anchor = route.shared ? null : this.anchors().find(item => item.nodeId === route.nodeId);
+    const shared = route.shared ? this.sharedGroups.get(route.groupId) : undefined;
+    if (!anchor && !shared) {
       this.markOffline("暂时没有可连接的同节点 Bot。");
       return;
     }
@@ -448,28 +720,69 @@ export class BotGroupStore {
     route.timer = null;
     const request = new AbortController();
     route.abort = request;
-    route.anchor = anchor;
+    route.anchor = anchor ?? null;
     this.updateActive({ state: "connecting", error: null });
+    const push = (frame: BotPushFrame) => {
+      if (this.route === route && route.abort === request) this.onPush(route.nodeId, route, frame);
+    };
+    const closed = () => {
+      if (this.route !== route || route.abort !== request) return;
+      this.closeRouteSocket(route);
+      this.markOffline("群聊连接已中断。");
+      if (route.shared) void this.refreshSharedDirectory();
+      this.retryRoute(route);
+    };
     try {
-      const conn = await this.dial(anchor, request.signal, frame => this.onPush(route.nodeId, route, frame), () => {
-        if (this.route !== route || route.abort !== request) return;
-        this.closeRouteSocket(route);
-        this.markOffline("群聊连接已中断。");
-        this.retryRoute(route);
-      });
+      const conn = shared ? await this.dialShared(shared, request.signal, push, closed)
+        : await this.dial(anchor!, request.signal, push, closed);
       if (this.route !== route || route.abort !== request || !conn.isOpen()) {
         conn.close(1000, "stale-group-route");
         return;
       }
       route.conn = conn;
-      this.checkedNodes.set(route.nodeId, conn.context.groups!);
+      if (!route.shared) this.checkedNodes.set(route.nodeId, conn.context.groups!);
       await this.hydrate(route, conn);
     } catch (error) {
       if (route.abort !== request || this.route !== route) return;
       this.closeRouteSocket(route);
-      if (inaccessible(error)) this.unavailable(route, error);
-      else { this.markOffline(groupErrorMessage(error)); this.retryRoute(route); }
+      if (inaccessible(error) && !route.shared) this.unavailable(route, error);
+      else {
+        this.markOffline(groupErrorMessage(error));
+        if (route.shared) void this.refreshSharedDirectory();
+        this.retryRoute(route);
+      }
     }
+  }
+
+  private async dialShared(view: BotSharedGroupView, signal: AbortSignal, onPush: (frame: BotPushFrame) => void,
+    onClosed: () => void): Promise<BotConnectionHandle> {
+    const { account } = this.options;
+    const { registration } = this;
+    const groupScope = this.groupScope(view);
+    const member = this.sharedMember(view);
+    if (!registration || !groupScope || !member || !account.connectSharedBotGroup) throw new BotError("authority/unavailable");
+    const generation = account.currentGeneration();
+    const currentLogin = this.sharedSessionFence(signal);
+    const current = () => {
+      const latest = this.sharedGroups.get(view.groupId);
+      return currentLogin() && Boolean(latest && latest.nodeId === view.nodeId && latest.ownerAccountId === view.ownerAccountId
+        && sameBotSharedGroupScope(groupScope, this.groupScope(latest)) && this.sharedMember(latest)?.accountEpoch === member.accountEpoch);
+    };
+    if (!current()) throw new BotError("authority/unavailable");
+    const time = await account.ensureBusinessTime({ signal });
+    if (!time.ok || !current()) throw new BotError("authority/unavailable");
+    const result = await account.connectSharedBotGroup({ nodeId: view.nodeId, groupScope, registrationId: registration.registrationId, signal });
+    if (!current()) throw new BotError("authority/unavailable");
+    if (!result.ok) throw gatewayGroupError(result);
+    if (result.value.lease.payload.authEpoch.account !== member.accountEpoch || result.value.lease.payload.authEpoch.registration !== registration.epoch) {
+      throw new BotError("auth/invalid");
+    }
+    return connectBotSession({
+      ...result.value, groupScope, crypto: this.options.crypto, publicTransport: this.options.publicTransport,
+      pinnedTransport: this.options.pinnedTransport, verify: this.options.verify, sha256Hex: this.options.sha256Hex,
+      heartbeatIntervalMs: this.options.heartbeatIntervalMs, generation, isCurrent: current,
+      time: () => account.sampleTrustedTime(), signal, onPush, onClosed,
+    });
   }
 
   private async dial(anchor: GroupAnchor, signal: AbortSignal, onPush: (frame: BotPushFrame) => void, onClosed = () => {}): Promise<BotConnectionHandle> {
@@ -525,11 +838,12 @@ export class BotGroupStore {
     return result;
   }
 
-  private checkSummary<T extends BotGroupSummary>(nodeId: string, summary: T, groupId?: string): T {
+  private checkSummary<T extends BotGroupSummary>(nodeId: string, summary: T, groupId?: string, shared?: true): T {
     const group = summary.group;
+    const ownerAccountId = shared && groupId ? this.sharedGroups.get(groupId)?.ownerAccountId : this.options.account.getAuthorizedSession()?.accountId;
     if (group.nodeId !== nodeId || (groupId !== undefined && group.groupId !== groupId)
-      || group.ownerAccountId !== this.options.account.getAuthorizedSession()?.accountId || group.status !== "active"
-      || group.visibilityMode !== "single_account") {
+      || group.ownerAccountId !== ownerAccountId || group.status !== "active"
+      || group.visibilityMode !== (shared ? "multi_account" : "single_account")) {
       throw new BotError("protocol/bad-frame", "Invalid group response scope");
     }
     return summary;
@@ -542,7 +856,7 @@ export class BotGroupStore {
 
   private rememberTranscript(): void {
     const active = this.snapshot.active;
-    if (!active?.summary) return;
+    if (!active?.summary || active.shared) return;
     const latestMessage = active.messages.at(-1) ?? null;
     const summary = { ...active.summary, latestMessage, running: active.chain !== null };
     this.remember(summary, { items: active.messages, partial: active.nextCursor !== null });
@@ -553,11 +867,13 @@ export class BotGroupStore {
     const sequence = ++route.reload;
     const current = () => this.route === route && route.conn === conn && sequence === route.reload;
     const { groupId } = route;
-    this.updateActive({ state: "connecting", loadingHistory: false, error: null });
+    if (route.shared) route.frames = [];
+    this.updateActive({ state: "connecting", loadingHistory: false, error: null,
+      ...(route.shared ? { messages: [], chain: null, cursor: null, nextCursor: null, summary: null, notice: null } : {}) });
     try {
-      const detail = this.checkSummary(route.nodeId, await this.rpc(conn, "bot/group/get", { groupId }), groupId);
+      const detail = this.checkSummary(route.nodeId, await this.rpc(conn, "bot/group/get", { groupId }), groupId, route.shared);
       if (!current()) return;
-      route.frames = [];
+      route.frames ??= [];
       const subscribed = await this.rpc(conn, "bot/group/turn/subscribe", { groupId });
       if (!current()) return;
       const page = await this.rpc(conn, "bot/group/history", { groupId, order: "recent", limit: GROUP_HISTORY_LIMIT });
@@ -578,10 +894,11 @@ export class BotGroupStore {
       this.rememberTranscript();
     } catch (error) {
       if (!current()) return;
-      if (inaccessible(error)) this.unavailable(route, error);
+      if (inaccessible(error) && !route.shared) this.unavailable(route, error);
       else {
         this.closeRouteSocket(route);
         this.markOffline(groupErrorMessage(error));
+        if (route.shared) void this.refreshSharedDirectory();
         this.retryRoute(route);
       }
     }
@@ -597,8 +914,26 @@ export class BotGroupStore {
   }
 
   private onPush(nodeId: string, route: GroupRoute | null, frame: BotPushFrame): void {
+    if (route?.shared && frame.t === "bot/access/revoked") {
+      const view = this.sharedGroups.get(route.groupId);
+      if (!view || frame.nodeId !== route.nodeId || frame.botId !== BOT_SHARED_GROUP_ANCHOR || frame.accountId !== this.snapshot.active?.accountId) return;
+      if (frame.reason === "account_disabled" || frame.reason === "registration_revoked" || frame.reason === "login_revoked") {
+        this.retireShared(view);
+        void this.refreshSharedDirectory();
+      }
+      return;
+    }
     if (frame.t === "bot/group/changed") {
-      this.invalidateGroup({ nodeId, groupId: frame.groupId }, frame.change);
+      if (route?.shared) {
+        const view = this.sharedGroups.get(route.groupId);
+        if (!view || route !== this.route || frame.groupId !== route.groupId) return;
+        if (frame.change === "deleted") this.retireShared(view);
+        else {
+          this.sharedDirectoryVersion++;
+          if (route.conn) void this.hydrate(route, route.conn);
+        }
+        void this.refreshSharedDirectory();
+      } else this.invalidateGroup({ nodeId, groupId: frame.groupId }, frame.change);
       return;
     }
     if (!route || route !== this.route || !route.conn || !("groupId" in frame) || frame.groupId !== route.groupId) return;
@@ -613,7 +948,7 @@ export class BotGroupStore {
     const key = groupKey(target);
     this.summaries.delete(key);
     const route = this.route;
-    if (route && sameTarget(route, target)) {
+    if (route && !route.shared && sameTarget(route, target)) {
       route.revision++;
       if (change === "deleted") {
         // Keep the socket until the delete response has settled for the initiating route.
@@ -632,6 +967,7 @@ export class BotGroupStore {
   private applyFrame(frame: GroupChainFrame, persist: boolean): void {
     const active = this.snapshot.active;
     if (!active || active.state === "unavailable") return;
+    if ("message" in frame && frame.message?.groupId !== undefined && frame.message.groupId !== active.groupId) return;
     const next = applyGroupFrame(active, frame);
     if (next === active) return;
     const pending = frame.t === "bot/group/chain/started" && active.pending?.requestId === frame.requestId ? null : active.pending;
@@ -675,11 +1011,12 @@ export class BotGroupStore {
 
   async send(target: BotGroupTarget, text: string, mentions: readonly string[]): Promise<boolean> {
     const { active, route, conn } = this.activeConnection(target);
-    if (active.pending || active.chain) return false;
+    const plainChat = target.shared && active.summary?.group.routingMode === "mention_only" && mentions.length === 0;
+    if (active.pending || (active.chain && !plainChat)) return false;
     const revision = route.revision;
     const requestId = `gr_${b64urlEncode(await this.options.crypto.randomBytes(16))}`;
-    if (this.route !== route || route.conn !== conn || route.revision !== revision || this.snapshot.active?.pending || this.snapshot.active?.chain
-      || this.snapshot.active?.state !== "online") return false;
+    if (this.route !== route || route.conn !== conn || route.revision !== revision || this.snapshot.active?.pending
+      || (this.snapshot.active?.chain && !plainChat) || this.snapshot.active?.state !== "online") return false;
     this.updateActive({ pending: { requestId, status: "sending" }, notice: null, error: null });
     try {
       const result = await this.rpc(conn, "bot/group/turn/send", { groupId: target.groupId, requestId, text, mentions });
@@ -688,14 +1025,15 @@ export class BotGroupStore {
         if (this.snapshot.active?.pending?.requestId === requestId) this.updateActive({ pending: null });
         return true;
       }
-      if (result.message && (result.message.groupId !== target.groupId || result.message.chainId !== result.chainId
-        || result.message.senderKind !== "account")) throw new BotError("protocol/bad-frame");
+      if (result.message && (result.message.groupId !== target.groupId || result.message.senderKind !== "account"
+        || (plainChat ? result.message.chainId !== undefined : result.message.chainId !== result.chainId)
+        || (target.shared && result.message.senderId !== active.accountId))) throw new BotError("protocol/bad-frame");
       const current = this.snapshot.active;
       if (!current || current.state === "unavailable") return true;
       if (result.message) this.updateActive({ messages: mergeGroupMessages(current.messages, [result.message]) });
       if (current.pending?.requestId === requestId) {
         this.updateActive({ pending: null });
-        if (!current.chain && current.cursor?.chainId !== result.chainId) void this.hydrate(route, conn);
+        if (!plainChat && !current.chain && current.cursor?.chainId !== result.chainId) void this.hydrate(route, conn);
       }
       this.rememberTranscript();
       return true;
@@ -714,7 +1052,7 @@ export class BotGroupStore {
 
   async cancel(target: BotGroupTarget): Promise<void> {
     const { route, conn, active } = this.activeConnection(target);
-    if (!active.chain || active.cancelling) return;
+    if (!active.chain || active.cancelling || !canCancelGroupChain(active)) return;
     this.updateActive({ cancelling: true, error: null });
     try {
       const result = await this.rpc(conn, "bot/group/turn/cancel", { groupId: target.groupId, chainId: active.chain.chainId });
@@ -726,6 +1064,7 @@ export class BotGroupStore {
 
   async confirm(target: BotGroupTarget, confirmId: string, decision: BotConfirmDecision): Promise<void> {
     const { route, conn, active } = this.activeConnection(target);
+    if (route.shared) throw new BotError("permission/denied");
     const chain = active.chain;
     const turn = chain?.activeTurn;
     const confirmation = turn?.confirmations.find(item => item.confirmId === confirmId);
@@ -753,15 +1092,17 @@ export class BotGroupStore {
   dshReceiptContext(target: BotGroupTarget, receipt: BotDshDispatchReceipt): BotConnectionHandle | null {
     const conn = this.route?.conn;
     const active = this.snapshot.active;
-    return conn?.isOpen() && active?.state === "online" && sameTarget(active, target) && this.hasDsh(conn)
+    return conn?.isOpen() && active?.state === "online" && !active.shared && sameTarget(active, target) && this.hasDsh(conn)
       && active.messages.some(message => message.metadata?.dshDispatches?.includes(receipt)) ? conn : null;
   }
 
   async update(target: BotGroupTarget, patch: BotGroupUpdateArgs): Promise<BotGroupDetail> {
-    const { route, conn } = this.activeConnection(target);
+    const { route, conn, active } = this.activeConnection(target);
+    if (route.shared && (active.sharedRole !== "owner" || patch.title !== undefined || patch.botIds !== undefined)) throw new BotError("permission/denied");
     try {
       const detail = await this.rpc(conn, "bot/group/update", { ...patch, groupId: target.groupId });
-      return this.checkSummary(target.nodeId, detail, target.groupId);
+      if (this.route !== route || route.conn !== conn || this.snapshot.active?.retired) throw new BotError("authority/unavailable");
+      return this.checkSummary(target.nodeId, detail, target.groupId, route.shared);
     } finally {
       if (this.route === route && route.conn === conn) void this.hydrate(route, conn);
     }
@@ -769,13 +1110,16 @@ export class BotGroupStore {
 
   async remove(target: BotGroupTarget, method: "bot/group/clear" | "bot/group/delete"): Promise<void> {
     const { route, conn } = this.activeConnection(target);
+    if (route.shared) throw new BotError("permission/denied");
     await this.rpc(conn, method, { groupId: target.groupId });
     if (this.route === route && route.conn === conn) this.invalidateGroup(target, method === "bot/group/delete" ? "deleted" : "cleared");
   }
 
   async memory<M extends Extract<BotGroupRpcMethod, `bot/group/memory/${string}`>>(target: BotGroupTarget, method: M,
     args: Omit<BotGroupRpcArgsMap[M], "groupId">, signal?: AbortSignal): Promise<BotGroupRpcResultMap[M]> {
-    const { route, conn } = this.activeConnection(target);
+    const { route, conn, active } = this.activeConnection(target);
+    if (route.shared && active.sharedRole !== "owner"
+      && (method === "bot/group/memory/clear" || "locked" in args)) throw new BotError("permission/denied");
     const revision = route.revision;
     const result = await this.rpc(conn, method, { ...args, groupId: target.groupId } as BotGroupRpcArgsMap[M], signal);
     if (this.route !== route || route.conn !== conn || route.revision !== revision || this.snapshot.active?.state !== "online") {

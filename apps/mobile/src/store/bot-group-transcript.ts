@@ -15,12 +15,15 @@ export function mergeGroupMessages(previous: readonly BotGroupMessage[], incomin
 }
 
 export function applyGroupFrame(state: GroupTranscript, frame: GroupChainFrame): GroupTranscript {
+  if (frame.t === "bot/group/message/created") {
+    return { ...state, messages: mergeGroupMessages(state.messages, [frame.message]) };
+  }
   if (state.cursor?.chainId === frame.chainId && frame.seq <= state.cursor.seq) return state;
   const cursor = { chainId: frame.chainId, seq: frame.seq };
   if (frame.t === "bot/group/chain/started") {
     return {
       cursor, messages: mergeGroupMessages(state.messages, [frame.message]),
-      chain: { ...cursor, requestId: frame.requestId, plannedBotIds: frame.plannedBotIds, queuedBotIds: frame.plannedBotIds, startedAt: frame.startedAt },
+      chain: { ...cursor, requestId: frame.requestId, triggerAccountId: frame.message.senderId, plannedBotIds: frame.plannedBotIds, queuedBotIds: frame.plannedBotIds, startedAt: frame.startedAt },
     };
   }
   const chain = state.chain;

@@ -28,6 +28,8 @@ import {
   BOT_CAP_GITLAB_CONNECTION,
   BOT_CAP_GOOGLE_CONNECTION,
   BOT_CAP_GROUPS,
+  BOT_CAP_MULTI_USER_GROUPS,
+  BOT_SHARED_GROUP_ANCHOR,
   BOT_CAP_MODEL_OPTIONS,
   BOT_CAP_OBSIDIAN_CONNECTION,
   BOT_CAP_REASONING,
@@ -53,6 +55,7 @@ import {
 } from "@dsh-mobile/protocol";
 import { platformEd25519Verify } from "../src/agent/platform-verify.ts";
 import { BotCache } from "../src/store/bot-cache.ts";
+import { canCancelGroupChain } from "../src/store/bot-group-store.ts";
 import { BotStore, humanizeBotRpcError } from "../src/store/bot-store.ts";
 import { BOT_CLIENT_CAPS } from "../src/transport/bot-connection.ts";
 import { visibleBotAppConnectors } from "../src/screens/bot-app-connector-catalog.ts";
@@ -193,7 +196,7 @@ async function createBotTestHarness(t, options = {}) {
           audience: { kind: "device", deviceId: frame.binding.deviceId },
           subject: {
             nodeId,
-            botId,
+            botId: frame.binding.botId,
             accountId: frame.binding.accountId,
             registrationId: frame.binding.registrationId,
             deviceId: frame.binding.deviceId,
@@ -246,21 +249,23 @@ async function createBotTestHarness(t, options = {}) {
         assert.equal(verifiedApp.ok, true, `server must accept real Ed25519 app-proof: ${JSON.stringify(verifiedApp)}`);
         phase = "ready";
         const now = Date.now();
-        const groups = expectedOffer.caps.includes(BOT_CAP_GROUPS) ? options.groups?.context : undefined;
+        const shared = expectedOffer.binding.groupScope !== undefined;
+        const groups = expectedOffer.caps.includes(BOT_CAP_GROUPS) ? (shared ? options.shared : options.groups)?.context : undefined;
+        if (shared) assert.deepEqual(expectedOffer.caps, [BOT_CAP_CORE, BOT_CAP_GROUPS, BOT_CAP_MULTI_USER_GROUPS]);
         ws.send(encodeBotFrame({
           t: "bot/accepted",
           context: {
             schemaVersion: 1,
             protocolVersion: BOT_PROTOCOL_VERSION,
             nodeId,
-            botId,
+            botId: expectedOffer.binding.botId,
             accountId,
             registrationId,
             deviceId: identity.deviceId,
             leaseId: expectedOffer.binding.leaseId,
             bindingId: expectedOffer.binding.bindingId,
-            threadId: "thr_main",
-            negotiatedCaps: [BOT_CAP_CORE, BOT_CAP_SEARCH, BOT_CAP_SCHEDULES, BOT_CAP_ATTACHMENTS, BOT_CAP_CONFIRMATIONS,
+            threadId: shared ? `group:${expectedOffer.binding.groupScope.groupId}` : "thr_main",
+            negotiatedCaps: shared ? [BOT_CAP_CORE, BOT_CAP_GROUPS, BOT_CAP_MULTI_USER_GROUPS] : [BOT_CAP_CORE, BOT_CAP_SEARCH, BOT_CAP_SCHEDULES, BOT_CAP_ATTACHMENTS, BOT_CAP_CONFIRMATIONS,
               ...(reasoning.cap ? [BOT_CAP_REASONING] : []), ...(google.cap ? [BOT_CAP_GOOGLE_CONNECTION] : []),
               ...(options.chatFeatures ? [BOT_CAP_CHAT_FEATURES] : []),
               ...(options.modelOptions ? [BOT_CAP_MODEL_OPTIONS] : []),
@@ -268,6 +273,7 @@ async function createBotTestHarness(t, options = {}) {
                ...(options.historyPages ? [BOT_CAP_RECENT_HISTORY] : []), ...(options.appConnections?.caps ?? []),
                 ...(groups ? [BOT_CAP_GROUPS] : [])],
               ...(groups ? { groups } : {}),
+               ...(shared && options.shared.marker !== false ? { multiUserGroups: true } : {}),
              ...options.appConnections?.markers,
              ...(options.historyPages ? { recentHistory: true } : {}),
              ...(options.turnStatus === "supported" ? { turnStatus: true } : {}),
@@ -285,8 +291,8 @@ async function createBotTestHarness(t, options = {}) {
             policyRevision: 1,
             leaseExpiresAt: now + 300_000,
             policyExpiresAt: now + 300_000,
-            selectedModel,
-            modelCatalog,
+             selectedModel: shared ? null : selectedModel,
+             modelCatalog: shared ? [] : modelCatalog,
             ...(reasoning.fields ? { modelEfforts, selectedReasoningEffort: selectedEffort } : {}),
             capabilityPacks: ["core", "search"],
             activeTurn: activeTurnSnapshot,
@@ -309,7 +315,8 @@ async function createBotTestHarness(t, options = {}) {
 
       if (clientFrame.method.startsWith("bot/group/")) {
         assert.ok(expectedOffer.caps.includes(BOT_CAP_GROUPS));
-        return options.groups.handle(ws, clientFrame, replyOk, replyErr);
+        const fixture = expectedOffer.binding.groupScope ? options.shared : options.groups;
+        return fixture.handle(ws, clientFrame, replyOk, replyErr);
       }
       switch (clientFrame.method) {
         case "bot/history":
@@ -483,86 +490,101 @@ async function createBotTestHarness(t, options = {}) {
   const writerDirItem = { ...botDirItem, bot: { ...botDirItem.bot, botId: "writer", displayName: "Writer Bot" }, grantEpoch: 7 };
   let authorizedSession = session;
   let connectionGeneration = 1;
+  const connectionRequests = [];
   const account = {
     getAuthorizedSession: () => authorizedSession,
     currentGeneration: () => ({ bootId: "boot_e2e", connectionGeneration, taskGeneration: 1 }),
     sampleTrustedTime,
     ensureBusinessTime: async () => ({ ok: true, value: sampleTrustedTime() }),
-    listBots: async () => ({ ok: true, value: { supported: true, bots: [botDirItem, ...(options.groups ? [writerDirItem] : [])] } }),
+    listBots: async () => ({ ok: true, value: { supported: true, bots: options.noPersonalGrants ? [] : [botDirItem, ...(options.groups ? [writerDirItem] : [])] } }),
     ...(options.groups ? {
       listPersonalBots: async () => ({ ok: true, value: { schemaVersion: 1, creation: null, bots: [botId, "writer"].map((id, index) => ({
         nodeId, botId: id, displayName: index === 0 ? "Research Bot" : "Writer Bot", avatar: "cetus", revision: 1,
         operationId: `op_${id}`, state: "ready",
       })) } }),
     } : {}),
-    connectBot: async ({ nodeId: targetNodeId, botId: targetBotId, registrationId: regId }) => {
-      if (connectOffline) return { ok: false, error: "network", retryable: true };
-      const now = Date.now();
-      const leaseId = "lease_" + b64urlEncode(randomBytes(16));
-      const bindingId = computeBotBindingId(
-        {
-          platformId,
-          platformOrigin,
-          accountId,
-          registrationId: regId,
-          deviceId: identity.deviceId,
-          deviceKeyFingerprint,
-          nodeId: targetNodeId,
-          nodeKeyFingerprint: nodeKeyFp,
-          botId: targetBotId,
-        },
-        sha256Hex,
-      );
-      const binding = {
-        schemaVersion: 1,
-        nodeId: targetNodeId,
-        botId: targetBotId,
+    ...(options.shared ? {
+      listSharedBotGroups: (...args) => options.shared.directory?.(...args) ?? Promise.resolve({ ok: true,
+        value: { schemaVersion: 1, groups: options.shared.views ?? [], canCreate: true, canJoin: true } }),
+      saveSharedBotGroup: (...args) => options.shared.save(...args),
+      retireSharedBotGroup: (...args) => options.shared.retire(...args),
+      sharedBotGroupInvites: (...args) => options.shared.invites(...args),
+      connectSharedBotGroup: input => connect({ ...input, botId: BOT_SHARED_GROUP_ANCHOR }),
+    } : {}),
+    connectBot: input => connect(input),
+  };
+
+  async function connect({ nodeId: targetNodeId, botId: targetBotId, registrationId: regId, groupScope }) {
+    connectionRequests.push({ targetNodeId, targetBotId, groupScope });
+    if (connectOffline) return { ok: false, error: "network", retryable: true };
+    const now = Date.now();
+    const leaseId = "lease_" + b64urlEncode(randomBytes(16));
+    const bindingId = computeBotBindingId(
+      {
+        platformId,
+        platformOrigin,
         accountId,
         registrationId: regId,
         deviceId: identity.deviceId,
-        platformId,
-        platformOrigin,
         deviceKeyFingerprint,
-        bindingId,
-        transport: "public-wss",
-        socketUrl: "wss://bot.example.com/bot/v1",
-        tlsSpkiSha256B64: null,
-        nodePublicKey: b64urlEncode(nodePub),
+        nodeId: targetNodeId,
         nodeKeyFingerprint: nodeKeyFp,
-        definitionRevision: 1,
-        grantEpoch: 3,
-        leaseId,
-        expiresAt: now + 300_000,
-      };
-      const lease = signBotEnvelope(
-        {
+        botId: targetBotId,
+        ...(groupScope ? { groupScope } : {}),
+      },
+      sha256Hex,
+    );
+    const binding = {
+      schemaVersion: 1,
+      nodeId: targetNodeId,
+      botId: targetBotId,
+      ...(groupScope ? { groupScope: options.shared.bindingScope?.(groupScope) ?? groupScope } : {}),
+      accountId,
+      registrationId: regId,
+      deviceId: identity.deviceId,
+      platformId,
+      platformOrigin,
+      deviceKeyFingerprint,
+      bindingId,
+      transport: "public-wss",
+      socketUrl: "wss://bot.example.com/bot/v1",
+      tlsSpkiSha256B64: null,
+      nodePublicKey: b64urlEncode(nodePub),
+      nodeKeyFingerprint: nodeKeyFp,
+      definitionRevision: 1,
+      grantEpoch: 3,
+      leaseId,
+      expiresAt: now + 300_000,
+    };
+    const lease = signBotEnvelope(
+      {
+        schemaVersion: 1,
+        purpose: "bot-lease",
+        issuer: platformId,
+        audience: { kind: "bot-node", nodeId: targetNodeId },
+        kid: issuerKid,
+        payload: {
           schemaVersion: 1,
-          purpose: "bot-lease",
-          issuer: platformId,
-          audience: { kind: "bot-node", nodeId: targetNodeId },
-          kid: issuerKid,
-          payload: {
-            schemaVersion: 1,
-            nodeId: targetNodeId,
-            botId: targetBotId,
-            accountId,
-            registrationId: regId,
-            deviceId: identity.deviceId,
-            leaseId,
-            loginSessionId,
-            deviceKeyFingerprint,
-            authEpoch: { account: 1, node: 1, registration: 1, botGrant: 3 },
-            policyRevision: 1,
-            issuedAt: now,
-            expiresAt: now + 300_000,
-            loginAbsoluteExpiresAt: session.absoluteExpiresAt,
-          },
+          nodeId: targetNodeId,
+          botId: targetBotId,
+          ...(groupScope ? { groupScope: options.shared.leaseScope?.(groupScope) ?? groupScope } : {}),
+          accountId,
+          registrationId: regId,
+          deviceId: identity.deviceId,
+          leaseId,
+          loginSessionId,
+          deviceKeyFingerprint,
+          authEpoch: { account: 1, node: 1, registration: 1, botGrant: 3 },
+          policyRevision: 1,
+          issuedAt: now,
+          expiresAt: now + 300_000,
+          loginAbsoluteExpiresAt: session.absoluteExpiresAt,
         },
-        issuerKey.privateKey,
-      );
-      return { ok: true, value: { schemaVersion: 1, binding, lease } };
-    },
-  };
+      },
+      issuerKey.privateKey,
+    );
+    return { ok: true, value: { schemaVersion: 1, binding, lease } };
+  }
 
   const storage = createMemoryStore();
   const cache = new BotCache(storage);
@@ -607,6 +629,8 @@ async function createBotTestHarness(t, options = {}) {
     history,
     deliverables,
     rpcCalls,
+    connectionRequests,
+    storedValues: storage.map,
     activeSockets,
     revokedEvents,
     setSpoofNodeProof: v => { spoofNodeProof = v; },
@@ -1540,4 +1564,201 @@ test("group route recovers snapshot and speaker approval without replacing perso
   groupSocket.send(encodeBotFrame({ t: "bot/group/changed", groupId, change: "cleared" }));
   await waitFor(() => controller.getSnapshot().active?.state === "online" && !controller.getSnapshot().active.messages.length);
   assert.deepEqual(h.cache.getGroups()[0].history.messages, []);
+});
+
+function sharedGroupFixture(h, { owner = false, groupId = "grp_collaboration" } = {}) {
+  const otherId = "acc_" + b64urlEncode(randomBytes(16));
+  const ownerAccountId = owner ? h.accountId : otherId;
+  const bots = [{ botId: h.botId, displayName: "研究 Bot", avatar: "whale:blue", status: "active", ready: true }];
+  const members = [
+    { accountId: ownerAccountId, role: "owner", displayName: "群主阿晴", accountEpoch: 1, memberEpoch: 1 },
+    { accountId: owner ? otherId : h.accountId, role: "member", displayName: "成员小林", accountEpoch: 1, memberEpoch: 2 },
+  ];
+  const view = { groupId, nodeId: h.nodeId, ownerAccountId, title: "协作群测试", groupEpoch: 1, membershipRevision: 2, revision: 2,
+    members, botIds: bots.map(bot => bot.botId), bots };
+  const record = { groupId, nodeId: h.nodeId, ownerAccountId, title: view.title, visibilityMode: "multi_account", routingMode: "mention_only",
+    maxChainReplies: 3, quotaMode: "trigger_account", status: "active", revision: 5, createdAt: Date.now(), updatedAt: Date.now() };
+  return { view, record, otherId, target: { nodeId: h.nodeId, groupId, shared: true }, otherName: owner ? "成员小林" : "群主阿晴" };
+}
+
+const sharedContext = { enabled: true, maxGroupsPerAccount: 16, maxBotsPerGroup: 8, maxChainReplies: 5 };
+
+function directoryWith(...groups) {
+  return { ok: true, value: { schemaVersion: 1, canCreate: true, canJoin: true, groups } };
+}
+
+test("shared group joins without a personal grant, receives real-time messages and clears history before reauthorization", async t => {
+  let fixture;
+  let socket;
+  let history = [];
+  let releaseHistory;
+  let holdHistory = false;
+  let chain = null;
+  const shared = { context: sharedContext, views: [], handle(ws, frame, reply) {
+    const { record, view } = fixture;
+    switch (frame.method) {
+      case "bot/group/get": return reply({ group: record, members: view.bots, latestMessage: history.at(-1) ?? null, running: !!chain, activeChain: chain });
+      case "bot/group/turn/subscribe": socket = ws; return reply({ activeChain: chain });
+      case "bot/group/history": {
+        const result = { groupId: record.groupId, items: history, nextCursor: null, hasMore: false };
+        if (holdHistory) { releaseHistory = () => reply(result); return; }
+        return reply(result);
+      }
+      case "bot/group/turn/send": {
+        assert.deepEqual(frame.args.mentions, []);
+        const message = { groupId: record.groupId, seq: 3, messageId: "msg_plain", senderKind: "account", senderId: h.accountId,
+          senderName: "成员小林", text: frame.args.text, createdAt: Date.now() };
+        history.push(message);
+        ws.send(encodeBotFrame({ t: "bot/group/message/created", groupId: record.groupId, message }));
+        return reply({ chainId: "plain_send", status: "completed", duplicate: false, message });
+      }
+      case "bot/group/turn/cancel": return reply({ cancelled: true });
+      default: assert.fail(`Unexpected shared group method ${frame.method}`);
+    }
+  } };
+  const h = await createBotTestHarness(t, { shared, noPersonalGrants: true });
+  fixture = sharedGroupFixture(h);
+  shared.save = async (_registration, input) => {
+    assert.equal(input.action, "join");
+    shared.views = [fixture.view];
+    return { ok: true, value: fixture.view };
+  };
+  const groups = h.store.groups;
+  const active = () => groups.getSnapshot().active;
+  assert.equal(groups.getSnapshot().canJoinShared, true);
+  assert.deepEqual(await groups.saveShared({ action: "join", token: `bgi_${b64urlEncode(randomBytes(32))}` }, groups.getSnapshot().scope), fixture.view);
+  const target = fixture.target;
+  groups.open(target, groups.getSnapshot().scope);
+  await waitFor(() => active()?.state === "online");
+  const { record, otherId, otherName } = fixture;
+  assert.deepEqual(h.connectionRequests, [{ targetNodeId: h.nodeId, targetBotId: BOT_SHARED_GROUP_ANCHOR,
+    groupScope: { groupId: record.groupId, groupEpoch: 1, memberEpoch: 2 } }]);
+  assert.equal(h.store.getSnapshot().active, null);
+  assert.equal(active().sharedRole, "member");
+  const send = frame => socket.send(encodeBotFrame({ groupId: record.groupId, ...frame }));
+  const human = { groupId: record.groupId, seq: 1, messageId: "msg_other", senderKind: "account", senderId: otherId,
+    senderName: otherName, text: "敏感群历史样例", createdAt: Date.now() };
+  history.push(human);
+  send({ t: "bot/group/message/created", message: human });
+  await waitFor(() => active()?.messages[0]?.senderName === otherName);
+  const chainMessage = { ...human, seq: 2, messageId: "msg_chain", chainId: "chain_other", text: "@研究 Bot" };
+  history.push(chainMessage);
+  chain = { chainId: "chain_other", requestId: "r_other", seq: 1, plannedBotIds: [h.botId], queuedBotIds: [h.botId],
+    triggerAccountId: otherId, startedAt: Date.now() };
+  send({ t: "bot/group/chain/started", chainId: chain.chainId, seq: 1, requestId: chain.requestId,
+    plannedBotIds: chain.plannedBotIds, message: chainMessage, startedAt: chain.startedAt });
+  await waitFor(() => Boolean(active()?.chain));
+  assert.equal(canCancelGroupChain(active()), false);
+  await groups.cancel(target);
+  await assert.rejects(groups.memory(target, "bot/group/memory/clear", {}), { code: "permission/denied" });
+  await assert.rejects(groups.memory(target, "bot/group/memory/upsert", { locked: false }), { code: "permission/denied" });
+  assert.equal(await groups.send(target, "继续真人聊天", []), true);
+  await waitFor(() => active().messages.length === 3);
+  assert.equal(active().messages.filter(item => item.messageId === "msg_plain").length, 1);
+  assert.equal(h.rpcCalls.some(call => call.method === "bot/group/turn/cancel"), false);
+  assert.deepEqual(h.cache.getGroups(), []);
+  assert.equal([...h.storedValues.values()].some(value => value.includes(human.text)), false);
+
+  holdHistory = true;
+  socket.terminate();
+  await waitFor(() => active()?.state === "offline");
+  assert.deepEqual(active().messages, []);
+  groups.reconnect();
+  await waitFor(() => !!releaseHistory);
+  assert.equal(active().state, "connecting");
+  assert.deepEqual(active().messages, []);
+  send({ t: "bot/group/changed", change: "deleted" });
+  await waitFor(() => active()?.retired === true);
+  releaseHistory();
+  await yieldImmediate();
+  assert.deepEqual(active().messages, []);
+  assert.equal(active().sharedView, null);
+  assert.deepEqual(groups.getSnapshot().sharedGroups, []);
+  await groups.refreshSharedDirectory();
+  assert.deepEqual(groups.getSnapshot().sharedGroups, [], "same membership epoch from a stale directory must stay retired");
+});
+
+test("collaboration requires matching binding and lease scopes plus explicit runtime capability", async t => {
+  let fixture;
+  const shared = { context: sharedContext, views: [], marker: false,
+    handle: () => assert.fail("unnegotiated collaboration must not request group content") };
+  const h = await createBotTestHarness(t, { shared });
+  fixture = sharedGroupFixture(h, { owner: true });
+  shared.views = [fixture.view];
+  const groups = h.store.groups;
+  await groups.refreshSharedDirectory();
+  const scope = groups.getSnapshot().scope;
+  shared.leaseScope = groupScope => ({ ...groupScope, memberEpoch: groupScope.memberEpoch + 1 });
+  groups.open(fixture.target, scope);
+  await waitFor(() => groups.getSnapshot().active?.state === "offline");
+  assert.equal(h.activeSockets.size, 0, "mismatched lease must fail before opening WSS");
+  delete shared.leaseScope;
+  groups.reconnect();
+  await waitFor(() => h.connectionRequests.length >= 2 && groups.getSnapshot().active?.state === "offline");
+  assert.deepEqual(h.rpcCalls, []);
+});
+
+
+test("owner invitation mutations use Gateway revisions and discard a token returned after login retirement", async t => {
+  let fixture;
+  let resolveInvitation;
+  const invitation = { inviteId: `bgi_${b64urlEncode(randomBytes(16))}`, usedCount: 0, maxUses: 3,
+    expiresAt: Date.now() + 86_400_000, status: "active" };
+  const token = `bgi_${b64urlEncode(randomBytes(32))}`;
+  let revision = 2;
+  let invitations = [];
+  const shared = { context: sharedContext, views: [], handle(_socket, frame, reply) {
+    switch (frame.method) {
+      case "bot/group/get": return reply({ group: fixture.record, members: fixture.view.bots, latestMessage: null, running: false, activeChain: null });
+      case "bot/group/turn/subscribe": return reply({ activeChain: null });
+      case "bot/group/history": return reply({ groupId: fixture.target.groupId, items: [], nextCursor: null, hasMore: false });
+      default: assert.fail(`Unexpected shared group method ${frame.method}`);
+    }
+  }, async invites(_registration, input) {
+    assert.equal(input.groupId, fixture.target.groupId);
+    if (input.action === "list") return { ok: true, value: { revision, invites: invitations } };
+    assert.equal(input.expectedRevision, revision);
+    if (input.action === "revoke") {
+      assert.equal(input.inviteId, invitation.inviteId);
+      invitations = [{ ...invitation, status: "revoked" }];
+      return { ok: true, value: { revision: ++revision, invites: invitations } };
+    }
+    if (revision === 4) return new Promise(resolve => { resolveInvitation = resolve; });
+    assert.equal(input.maxUses, 3);
+    invitations = [invitation];
+    return { ok: true, value: { revision: ++revision, invites: invitations, token } };
+  } };
+  const h = await createBotTestHarness(t, { shared });
+  fixture = sharedGroupFixture(h, { owner: true });
+  shared.views = [fixture.view];
+  const groups = h.store.groups;
+  await groups.refreshSharedDirectory();
+  const scope = groups.getSnapshot().scope;
+  const groupId = fixture.target.groupId;
+  h.setConnectOffline(true);
+  groups.open(fixture.target, scope);
+  await waitFor(() => groups.getSnapshot().active?.state === "offline");
+  assert.equal(groups.getSnapshot().active.sharedRole, "owner");
+  assert.deepEqual(await groups.invites({ action: "list", groupId }, scope), { revision: 2, invites: [] });
+  const created = await groups.invites({ action: "create", groupId, expectedRevision: 2, maxUses: 3 }, scope);
+  assert.equal(created.token, token);
+  assert.equal(created.invites[0].maxUses, 3);
+  assert.equal(groups.getSnapshot().active.sharedView.revision, 3);
+  h.setConnectOffline(false);
+  groups.reconnect();
+  await waitFor(() => groups.getSnapshot().active?.state === "online");
+  assert.equal(groups.getSnapshot().active.summary.group.revision, fixture.record.revision, "Gateway revision must stay separate from runtime revision");
+  assert.equal(JSON.stringify(groups.getSnapshot()).includes(token), false);
+  assert.equal([...h.storedValues.values()].some(value => value.includes(token)), false);
+  await assert.rejects(groups.invites({ action: "revoke", groupId, inviteId: invitation.inviteId, expectedRevision: 2 }, scope), { code: "group/conflict" });
+  const revoked = await groups.invites({ action: "revoke", groupId, inviteId: invitation.inviteId, expectedRevision: 3 }, scope);
+  assert.equal(revoked.invites[0].status, "revoked");
+  const stale = groups.invites({ action: "create", groupId, expectedRevision: 4 }, scope);
+  await waitFor(() => Boolean(resolveInvitation));
+  h.store.invalidate();
+  resolveInvitation({ ok: true, value: { revision: 5, invites: [invitation], token } });
+  await assert.rejects(stale, { code: "authority/unavailable" });
+  assert.equal(groups.getSnapshot().scope, null);
+  assert.equal(groups.getSnapshot().active, null);
+  assert.deepEqual(groups.getSnapshot().sharedGroups, []);
 });

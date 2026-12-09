@@ -1,5 +1,5 @@
 /** App Bot directory and connection contract. */
-import { BOT_MAX_GRANTS, checkArray, checkBotBinding, checkBotDescriptor, checkBotSigned, isBotId, isBotNodeId, isRegistrationId, literal, nullable, oneOf, positiveInt, safeDisplayName, } from "./bot-contracts.js";
+import { BOT_SHARED_GROUP_ANCHOR, sameBotSharedGroupScope, BOT_MAX_GRANTS, checkArray, checkBotBinding, checkBotDescriptor, checkBotSigned, isBotId, isBotNodeId, isRegistrationId, literal, nullable, oneOf, positiveInt, safeDisplayName, } from "./bot-contracts.js";
 import { platformParseData } from "./platform-data.js";
 import { platformExact, platformInteger } from "./platform.js";
 export const PLATFORM_APP_BOTS_PATH = "/api/v1/app/bots";
@@ -33,15 +33,27 @@ export function parseAppBotsResponse(value) {
 export function parseBotConnectRequest(value) {
     return platformParseData(value, v => platformExact(v, {
         nodeId: isBotNodeId,
-        botId: isBotId,
+        botId: v => isBotId(v) && v !== BOT_SHARED_GROUP_ANCHOR,
         registrationId: isRegistrationId,
     }));
 }
 export function parseBotConnectResponse(value) {
-    return platformParseData(value, v => platformExact(v, {
-        schemaVersion: literal(1),
-        binding: checkBotBinding,
-        lease: l => checkBotSigned(l) && l.purpose === "bot-lease",
-        presence: checkBotNodePresence,
-    }));
+    return platformParseData(value, v => {
+        if (!platformExact(v, {
+            schemaVersion: literal(1),
+            binding: checkBotBinding,
+            lease: l => checkBotSigned(l) && l.purpose === "bot-lease",
+            presence: checkBotNodePresence,
+        }))
+            return false;
+        const { binding, lease: { payload }, presence } = v;
+        if (!binding.groupScope && !payload.groupScope)
+            return true;
+        return sameBotSharedGroupScope(binding.groupScope, payload.groupScope)
+            && binding.nodeId === payload.nodeId && binding.nodeId === presence.nodeId
+            && binding.accountId === payload.accountId && binding.registrationId === payload.registrationId
+            && binding.deviceId === payload.deviceId && binding.deviceKeyFingerprint === payload.deviceKeyFingerprint
+            && binding.leaseId === payload.leaseId && binding.expiresAt === payload.expiresAt
+            && binding.grantEpoch === payload.authEpoch.botGrant;
+    });
 }

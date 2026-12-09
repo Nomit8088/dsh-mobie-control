@@ -3,13 +3,12 @@ import { type BotAttachmentRef, type BotConfirmDecision, type BotPendingConfirma
 import { type BotDshDispatchReceipt } from "./bot-dsh.ts";
 import { type BotMemoryChangeEvent, type BotMemoryClearArgs, type BotMemoryDeleteArgs, type BotMemoryItem, type BotMemoryListArgs, type BotMemorySearchArgs, type BotMemoryUpsertArgs } from "./bot-memory.ts";
 import { type BotConnectorHint, type BotTurnSource } from "./bot-turn-sources.ts";
+export { BOT_GROUP_MAX_BOTS, BOT_GROUP_MAX_TITLE, isBotGroupId } from "./bot-group-base.ts";
 export declare const BOT_CAP_GROUPS = "bot/v1/groups";
 export declare const BOT_GROUP_MAX_GROUPS_PER_ACCOUNT = 32;
 export declare const BOT_GROUP_MIN_BOTS = 2;
-export declare const BOT_GROUP_MAX_BOTS = 8;
 export declare const BOT_GROUP_MAX_CHAIN_REPLIES = 5;
 export declare const BOT_GROUP_DEFAULT_CHAIN_REPLIES = 3;
-export declare const BOT_GROUP_MAX_TITLE = 80;
 export declare const BOT_GROUP_MAX_TEXT = 32000;
 export declare const BOT_GROUP_MAX_HISTORY_LIMIT = 100;
 export declare const BOT_GROUP_MAX_ATTACHMENTS = 6;
@@ -87,6 +86,7 @@ export interface BotGroupSpeaker {
 export interface BotGroupActiveChain {
     readonly chainId: string;
     readonly requestId: string;
+    readonly triggerAccountId?: string;
     readonly seq: number;
     readonly plannedBotIds: readonly string[];
     readonly queuedBotIds: readonly string[];
@@ -267,20 +267,23 @@ export type BotGroupPushFrame = (ChainFrame & {
     readonly reason?: "mention_required";
     readonly error?: BotWireError;
 }) | {
+    readonly t: "bot/group/message/created";
+    readonly groupId: string;
+    readonly message: BotGroupMessage;
+} | {
     readonly t: "bot/group/changed";
     readonly groupId: string;
     readonly change: "configuration" | "cleared" | "deleted";
 };
-export declare const isBotGroupId: (v: unknown) => v is string;
 export declare function isBotGroupsContext(value: unknown): value is BotGroupsContext;
 export declare const checkBotGroupAttachmentRef: (v: unknown) => boolean;
 export type BotGroupRpcMethod = keyof BotGroupRpcArgsMap;
 export declare const BOT_GROUP_RPC_METHODS: readonly BotGroupRpcMethod[];
 export declare function isBotGroupRpcMethod(method: string): method is BotGroupRpcMethod;
 export declare function parseBotGroupRpcArgs<M extends BotGroupRpcMethod>(method: M, value: unknown): BotGroupRpcArgsMap[M] | null;
+export declare function isBotGroupBotView(v: unknown): v is BotGroupBotView;
 export declare function isBotGroupMessageMetadata(v: unknown): v is BotGroupMessageMetadata;
 export declare function isBotGroupMessage(v: unknown): v is BotGroupMessage;
 export declare function checkBotGroupConfirmation(v: unknown): boolean;
 export declare function parseBotGroupRpcResult<M extends BotGroupRpcMethod>(method: M, value: unknown): BotGroupRpcResultMap[M] | null;
 export declare function checkBotGroupPushFrame(value: unknown): value is BotGroupPushFrame;
-export {};

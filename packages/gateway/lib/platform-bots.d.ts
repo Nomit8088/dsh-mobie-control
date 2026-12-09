@@ -1,4 +1,5 @@
 import { DEFAULT_BOT_ACCOUNT_PERMISSIONS, DEFAULT_BOT_ACCOUNT_QUOTAS, type AppBotsResponse, type BotAccountPermissions, type BotAccountPolicyStatus, type BotAccountQuotas, type BotAccountUsageItem, type BotApprovalStatus, type BotAuthEpoch, type BotConnectResponse, type BotLoginRevocation, type BotModelMetadata, type BotNodeCapabilitiesReport, type BotNodeControlAckRequest, type BotNodeControlDelivery, type BotNodeControlPollResponse, type BotNodeHttpChallenge, type BotNodePolicySnapshot, type BotNodePresence, type BotNodeProofPurpose, type BotNodeRegisterResponse, type BotNodeReportResponse, type BotNodeStatus, type BotNodeUsageReportResponse, type BotPersonalAppDirectory, type BotPersonalAvatar, type BotPersonalItem, type BotPersonalMutation, type BotPersonalNodeSyncRequest, type BotPersonalNodeSyncResponse, type BotPersonalState, type BotTransportKind } from '@dsh-mobile/protocol';
+import { PlatformBotGroups } from './platform-bot-groups.ts';
 import type { PlatformControl } from './platform-control.ts';
 import { type PlatformSigning } from './platform-signing.ts';
 import type { PlatformStore } from './platform-store.ts';
@@ -110,6 +111,7 @@ export interface BotConnectInput {
     readonly botId: string;
     readonly registrationId: string;
 }
+type BotConnectionIdentity = Omit<BotConnectInput, 'nodeId' | 'botId'>;
 export interface BotPushSubjectEligibility {
     readonly nodeId: string;
     readonly botId: string;
@@ -139,6 +141,7 @@ export declare class PlatformBotProofs {
     consume<T>(id: string, proof: unknown, request: BotNodeProofRequest, identity: () => BotNodeProofIdentity, fn: (now: number) => T): T;
 }
 export declare class PlatformBots {
+    readonly groups: PlatformBotGroups;
     private readonly store;
     private readonly control;
     private readonly signing?;
@@ -178,6 +181,7 @@ export declare class PlatformBots {
     private buildPolicySnapshot;
     private persistPolicySnapshot;
     private enqueuePolicy;
+    private checkNodeRevision;
     approveNode(actorId: string, input: {
         operationId: string;
         nodeId: string;
@@ -200,10 +204,15 @@ export declare class PlatformBots {
     reportUsage(nodeId: string, rawInput: unknown, now: number): BotNodeUsageReportResponse;
     accountHasEnabledBotGrant(accountId: string): boolean;
     projectAccountPolicy(now: number, accountId: string, parentOperationId?: string): void;
+    projectGroupDisplayName(accountId: string, now: number): void;
     projectPhoneChange(now: number, accountId: string, _registrationId: string, restrictive: boolean, parentOperationId?: string): void;
     projectLoginRevocation(now: number, accountId: string, loginSessionId: string, revokedAt?: number, parentOperationId?: string): void;
     loginRevocations(loginSessionId: string): BotLoginRevocation[];
+    private sharedGroupCompatible;
     private signOutboxDelivery;
+    sharedGroupPollWait(nodeId: string, waitMs: number): number;
+    private pendingRestriction;
+    private cleanupGroupRenewals;
     private cleanupRevocations;
     appliedSnapshot(nodeId: string, revision?: number): BotNodePolicySnapshot | null;
     poll(nodeId: string, afterCursor: number, reconcileOperationIds: readonly string[], now: number): BotNodeControlPollResponse;
@@ -236,8 +245,13 @@ export declare class PlatformBots {
     private publishPersonalBot;
     private reconcilePersonalPolicy;
     appBots(accountId: string, now: number): AppBotsResponse;
+    private evaluateConnectionIdentity;
     private evaluateBotAccess;
     botConnect(input: BotConnectInput, now: number): BotConnectResponse;
+    groupConnect(input: BotConnectionIdentity & {
+        groupId: string;
+    }, now: number): BotConnectResponse;
+    private issueBotConnection;
     botPushPolicy(nodeId: string, now: number): BotNodePolicySnapshot;
     botPushSubjectEligibility(input: BotConnectInput, now: number): BotPushSubjectEligibility;
     botWebhookAccountEligibility(nodeId: string, botId: string, accountId: string, now: number): BotWebhookAccountEligibility | null;

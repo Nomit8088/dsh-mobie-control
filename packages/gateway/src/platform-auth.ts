@@ -157,15 +157,18 @@ export class PlatformAuth {
   private readonly store: PlatformStore;
   private readonly revoke: (loginSessionId: string, accountId: string, now: number, parentOperationId?: string) => void;
   private readonly accountChanged: (accountId: string, now: number, parentOperationId?: string) => void;
+  private readonly displayNameChanged: (accountId: string, now: number) => void;
 
   constructor(
     store: PlatformStore,
     revoke: (loginSessionId: string, accountId: string, now: number, parentOperationId?: string) => void,
     accountChanged: (accountId: string, now: number, parentOperationId?: string) => void,
+    displayNameChanged: (accountId: string, now: number) => void = () => {},
   ) {
     this.store = store;
     this.revoke = revoke;
     this.accountChanged = accountChanged;
+    this.displayNameChanged = displayNameChanged;
   }
 
   bootstrap(username: string, displayName = username): CredentialIssue {
@@ -461,6 +464,8 @@ export class PlatformAuth {
       if (status === 'disabled') this.invalidateCredentials(accountId, now);
       this.revokeAll(accountId, now, parentOperationId);
       this.accountChanged(accountId, now, parentOperationId);
+    } else if (displayName !== user.display_name) {
+      this.displayNameChanged(accountId, now);
     }
     this.store.audit(now, 'account.update', actor.account.accountId, accountId, JSON.stringify({ role, status }));
     return accountView(next);

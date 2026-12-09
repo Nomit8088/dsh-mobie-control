@@ -15,6 +15,12 @@ import { type TrustKeyset } from "./trust-keys.ts";
 export declare const BOT_PROTOCOL_VERSION: "bot/v1";
 export declare const BOT_PROTOCOL_PATH: "/bot/v1";
 export declare const BOT_SCHEMA_VERSION: 1;
+export declare const BOT_CAP_MULTI_USER_GROUPS = "bot/v1/multi-user-groups";
+export declare const BOT_SHARED_GROUP_ANCHOR = "shared-group";
+export declare const BOT_SHARED_GROUP_POLICY_TTL_MS = 25000;
+export declare const BOT_SHARED_GROUP_MAX_MEMBERS = 16;
+export declare const BOT_SHARED_GROUP_MAX_PER_ACCOUNT = 16;
+export declare const BOT_SHARED_GROUP_MAX_PER_NODE = 256;
 export declare const BOT_CAP_CORE: "bot/v1/core";
 export declare const BOT_CAP_SEARCH: "bot/v1/search";
 export declare const BOT_CAP_BROWSER: "bot/v1/browser";
@@ -113,6 +119,7 @@ export interface BotNodeCapabilitiesReport {
     readonly cteamConnector?: boolean;
     readonly obsidianConnector?: boolean;
     readonly dshDispatch?: boolean;
+    readonly multiUserGroups?: boolean;
 }
 export interface BotAccountPermissions {
     readonly search: boolean;
@@ -123,6 +130,7 @@ export interface BotAccountPermissions {
     readonly enterpriseConnectors?: boolean;
     readonly intranetConnectors?: boolean;
     readonly dshDispatch?: boolean;
+    readonly multiUserGroups?: boolean;
 }
 export interface BotAccountQuotas {
     readonly maxDailyTokens: number;
@@ -539,6 +547,14 @@ export declare const BOT_ERROR_DEFINITIONS: {
         readonly retryable: false;
         readonly message: "group revision or request conflicts";
     };
+    readonly "group/invite-invalid": {
+        readonly retryable: false;
+        readonly message: "group invitation is unavailable";
+    };
+    readonly "group/owner-must-dissolve": {
+        readonly retryable: false;
+        readonly message: "the owner must dissolve the group to leave";
+    };
     readonly "skill/limit-exceeded": {
         readonly retryable: false;
         readonly message: "maximum private skills reached for this account";
@@ -649,6 +665,7 @@ export interface BotSubject {
     readonly deviceId: string;
 }
 export interface BotBindingSubject extends BotSubject {
+    readonly groupScope?: BotSharedGroupScope;
     readonly platformId: string;
     readonly platformOrigin: string;
     readonly deviceKeyFingerprint: string;
@@ -667,6 +684,7 @@ export interface BotBinding extends BotBindingSubject {
     readonly expiresAt: number;
 }
 export interface BotLease extends BotSubject {
+    readonly groupScope?: BotSharedGroupScope;
     readonly schemaVersion: 1;
     readonly leaseId: string;
     readonly loginSessionId: string;
@@ -709,6 +727,27 @@ export interface BotLoginRevocation {
     readonly maxIssuedLeaseExpiresAt: number;
     readonly retainUntil: number;
 }
+export interface BotSharedGroupMember {
+    readonly accountId: string;
+    readonly role: "owner" | "member";
+    readonly displayName: string;
+    readonly accountEpoch: number;
+    readonly memberEpoch: number;
+}
+export interface BotSharedGroupPolicy {
+    readonly groupId: string;
+    readonly ownerAccountId: string;
+    readonly title: string;
+    readonly groupEpoch: number;
+    readonly membershipRevision: number;
+    readonly members: readonly BotSharedGroupMember[];
+    readonly botIds: readonly string[];
+}
+export interface BotSharedGroupScope {
+    readonly groupId: string;
+    readonly groupEpoch: number;
+    readonly memberEpoch: number;
+}
 export interface BotNodePolicySnapshot {
     readonly schemaVersion: 1;
     readonly nodeId: string;
@@ -723,6 +762,8 @@ export interface BotNodePolicySnapshot {
     readonly accountPolicies: readonly BotAccountPolicyEntry[];
     readonly subjectEpochs: readonly BotSubjectEpochEntry[];
     readonly revokedLoginSessions: readonly BotLoginRevocation[];
+    readonly sharedGroups?: readonly BotSharedGroupPolicy[];
+    readonly sharedGroupsExpiresAt?: number;
 }
 export interface BotHandshakeChallenge {
     readonly schemaVersion: 1;
@@ -929,6 +970,7 @@ export interface BotContextV1 {
     readonly skills?: BotSkillsContext;
     /** Present only after negotiating `bot/v1/groups` on a personal Bot connection. */
     readonly groups?: BotGroupsContext;
+    readonly multiUserGroups?: true;
     /** Present only with {@link BOT_CAP_CHAT_FEATURES}. Verify the field as well as the capability. */
     readonly chatFeatures?: BotChatFeatures;
     readonly capabilityPacks: readonly BotCapabilityPack[];
@@ -999,6 +1041,11 @@ export declare const parseBotNodeCapabilitiesReport: (v: unknown) => BotNodeCapa
 export declare const parseBotAccountPermissions: (v: unknown) => BotAccountPermissions | null;
 export declare const parseBotAccountQuotas: (v: unknown) => BotAccountQuotas | null;
 export declare const parseBotAccountPolicyEntry: (v: unknown) => BotAccountPolicyEntry | null;
+export declare function checkBotSharedGroupScope(value: unknown): value is BotSharedGroupScope;
+export declare function sameBotSharedGroupScope(a: BotSharedGroupScope | undefined, b: BotSharedGroupScope | undefined): boolean;
+export declare function isBotSharedGroupTitle(value: unknown): value is string;
+export declare function isBotSharedGroupBotIds(value: unknown): value is readonly string[];
+export declare function checkBotSharedGroupPolicy(value: unknown): value is BotSharedGroupPolicy;
 export declare const checkBotSigned: Check;
 export declare const parseBotBinding: (v: unknown) => BotBinding | null;
 export declare const parseBotLease: (v: unknown) => BotLease | null;

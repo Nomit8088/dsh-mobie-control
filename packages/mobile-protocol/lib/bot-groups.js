@@ -1,23 +1,22 @@
 /** Optional group chat over an authenticated `/bot/v1` connection. */
 import { BOT_ALLOWED_ATTACHMENT_MIME_TYPES, BOT_DEFAULT_LIMITS, BOT_ERROR_CODES, isAccountId, isBotId, isBotNodeId, isBotPersonalAvatar, isModelId, isPlainRecord, isSha256Hex, } from "./bot-contracts.js";
+import { BOT_GROUP_MAX_BOTS, BOT_GROUP_MAX_TITLE, isBotGroupId } from "./bot-group-base.js";
 import { parseBotDshDispatches } from "./bot-dsh.js";
 import { isBotMemoryChangeEvents, isBotMemoryItem, parseBotMemoryClearArgs, parseBotMemoryDeleteArgs, parseBotMemoryListArgs, parseBotMemorySearchArgs, parseBotMemoryUpsertArgs, } from "./bot-memory.js";
 import { isBotConnectorHints, isBotTurnSources } from "./bot-turn-sources.js";
 import { platformParseData } from "./platform-data.js";
 import { platformExact, platformInteger } from "./platform.js";
+export { BOT_GROUP_MAX_BOTS, BOT_GROUP_MAX_TITLE, isBotGroupId } from "./bot-group-base.js";
 export const BOT_CAP_GROUPS = "bot/v1/groups";
 export const BOT_GROUP_MAX_GROUPS_PER_ACCOUNT = 32;
 export const BOT_GROUP_MIN_BOTS = 2;
-export const BOT_GROUP_MAX_BOTS = 8;
 export const BOT_GROUP_MAX_CHAIN_REPLIES = 5;
 export const BOT_GROUP_DEFAULT_CHAIN_REPLIES = 3;
-export const BOT_GROUP_MAX_TITLE = 80;
 export const BOT_GROUP_MAX_TEXT = 32_000;
 export const BOT_GROUP_MAX_HISTORY_LIMIT = 100;
 export const BOT_GROUP_MAX_ATTACHMENTS = 6;
 export const BOT_GROUP_ROUTING_MODES = ["auto", "mention_only", "all"];
 const token = (v) => typeof v === "string" && /^[A-Za-z0-9._:-]{1,128}$/.test(v);
-export const isBotGroupId = (v) => token(v) && v.startsWith("grp_") && v.length > 4;
 const stringUpTo = (max) => (v) => typeof v === "string" && v.length <= max;
 const singleLine = (max) => (v) => stringUpTo(max)(v) && v.trim().length > 0 && !/[\p{Cc}\p{Cs}]/u.test(v);
 const integer = (min, max = Number.MAX_SAFE_INTEGER) => (v) => typeof v === "number" && Number.isSafeInteger(v) && v >= min && v <= max;
@@ -113,7 +112,7 @@ function groupRecord(v) {
         revision: integer(1), createdAt: platformInteger, updatedAt: platformInteger,
     });
 }
-function groupBot(v) {
+export function isBotGroupBotView(v) {
     return record(v, { botId: isBotId, displayName: singleLine(160), status: oneOf(["active", "removed"]), ready: boolean }, { avatar: isBotPersonalAvatar });
 }
 export function isBotGroupMessageMetadata(v) {
@@ -143,12 +142,13 @@ export function checkBotGroupConfirmation(v) {
 }
 function activeChain(v) {
     return record(v, { chainId: token, requestId: token, seq: integer(0), plannedBotIds: botIds, queuedBotIds: botIds, startedAt: platformInteger }, {
+        triggerAccountId: isAccountId,
         activeTurn: x => record(x, { ...speaker, text: stringUpTo(BOT_GROUP_MAX_TEXT), confirmations: listOf(checkBotGroupConfirmation, 16) }, speakerOption)
             && x.confirmations.every(c => c.turnId === x.turnId),
     });
 }
 const summaryFields = {
-    group: groupRecord, members: listOf(groupBot, BOT_GROUP_MAX_BOTS), latestMessage: nullOr(isBotGroupMessage), running: boolean,
+    group: groupRecord, members: listOf(isBotGroupBotView, BOT_GROUP_MAX_BOTS), latestMessage: nullOr(isBotGroupMessage), running: boolean,
 };
 function summaryMatches(v) {
     const { group, latestMessage, members } = v;
@@ -204,6 +204,7 @@ const pushFields = {
         ...speakerOption, queuedBotIds: botIds, message: isBotGroupMessage, error: wireError,
     }),
     "bot/group/chain/terminal": v => record(v, { ...chain, status: chainStatus, finishedAt: platformInteger }, { reason: oneOf(["mention_required"]), error: wireError }),
+    "bot/group/message/created": v => record(v, { ...groupIdField, message: isBotGroupMessage }),
     "bot/group/changed": v => record(v, { ...groupIdField, change: oneOf(["configuration", "cleared", "deleted"]) }),
 };
 export function checkBotGroupPushFrame(value) {
@@ -215,6 +216,9 @@ export function checkBotGroupPushFrame(value) {
     const frame = value;
     if (frame.t === "bot/group/confirm/request")
         return frame.turnId === frame.confirmation.turnId;
+    if (frame.t === "bot/group/message/created") {
+        return frame.message.groupId === frame.groupId && frame.message.senderKind === "account";
+    }
     if (frame.t === "bot/group/chain/started") {
         return frame.message.groupId === frame.groupId && frame.message.chainId === frame.chainId && frame.message.senderKind === "account";
     }

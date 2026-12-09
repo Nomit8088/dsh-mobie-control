@@ -16,6 +16,7 @@ import type {
   BotHistoryArgs,
   BotHistoryPage,
   BotPendingConfirmation,
+  BotPersonaPreset,
   BotSchedule,
   BotScheduleCreateArgs,
   BotScheduleUpdateArgs,
@@ -111,6 +112,7 @@ export interface GroupExecutionContext {
   readonly title: string;
   readonly speakerBotId: string;
   readonly speakerName: string;
+  readonly sharedPersona?: BotPersonaPreset;
   readonly members: readonly { readonly botId: string; readonly name: string; readonly specialty?: string }[];
   readonly messages: readonly BotGroupMessage[];
   readonly memories: readonly BotGroupMemoryItem[];
