@@ -19,6 +19,7 @@ import {
   BOT_CAP_GOOGLE_CONNECTION,
   BOT_CAP_GROUPS,
   BOT_CAP_MCP_CONNECTIONS,
+  BOT_CAP_MODEL_OPTIONS,
   BOT_CAP_PERSONAL_SETTINGS,
   BOT_CAP_REASONING,
   BOT_CAP_RECENT_HISTORY,
@@ -35,6 +36,7 @@ import {
   computeBotBindingId,
   encodeBotFrame,
   parseBotServerFrame,
+  parseBotModelOptions,
   parseBotGroupRpcResult,
 } from "@dsh-mobile/protocol";
 import {
@@ -2674,6 +2676,8 @@ describe("Bot reasoning effort (bot/v1/reasoning)", () => {
     const legacy = await open([BOT_CAP_CORE, BOT_CAP_SEARCH]);
     assert.equal("modelEfforts" in legacy.context, false);
     assert.equal("selectedReasoningEffort" in legacy.context, false);
+    assert.equal("modelOptions" in legacy.context, false);
+    assert.equal((await legacy.client.rpc("bot/model/options", {})).error.code, "capability/unavailable");
     const refused = await legacy.client.rpc("bot/model/set", { model: "mock/model-a", reasoningEffort: "low" });
     assert.equal(refused.ok, false);
     assert.equal(refused.error.code, "capability/unavailable");
@@ -2731,6 +2735,50 @@ describe("Bot reasoning effort (bot/v1/reasoning)", () => {
     fx.runtime.ledger.setUserModel(fx.botId, fx.accountId, "mock/model-a", ["mock/model-a"], Date.now(), "xhigh");
     await runTurn(client, "req_effort_stale");
     assert.equal(calls[0], undefined);
+  });
+
+  test("live model capabilities are usable on the same socket and stay within the account allowlist", async t => {
+    const calls = [];
+    const fx = createE2eHarness(async (controller, options) => {
+      calls.push(options.providerOptions);
+      controller.enqueue({ type: "stream-start", warnings: [] });
+      controller.enqueue({ type: "finish", finishReason: "stop", usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 } });
+    });
+    t.after(() => fx.cleanup());
+    const { url } = await fx.runtime.start();
+    const client = createWsTestClient(url);
+    t.after(() => client.close());
+    await client.waitOpen();
+    const { context } = await client.handshake(fx.makeAppClient(), [BOT_CAP_CORE, BOT_CAP_REASONING, BOT_CAP_MODEL_OPTIONS]);
+    assert.equal(context.modelOptions, true);
+    assert.deepEqual(context.modelEfforts, {});
+    assert.deepEqual(parseBotModelOptions((await client.rpc("bot/model/options", {})).value).imageModels, []);
+
+    fx.runtime.modelCatalog.replaceStaticModels([
+      { id: "mock/model-a", inputModalities: ["text", "image"], reasoningEfforts: ["none", "low", "high", "max"] },
+      { id: "mock/model-b" },
+      { id: "mock/unassigned", inputModalities: ["text", "image"], reasoningEfforts: ["high"] },
+    ]);
+    const options = parseBotModelOptions((await client.rpc("bot/model/options", {})).value);
+    assert.deepEqual(options.modelCatalog, ["mock/model-a", "mock/model-b"]);
+    assert.deepEqual(options.modelEfforts, { "mock/model-a": ["none", "low", "high", "max"] });
+    assert.deepEqual(options.imageModels, ["mock/model-a"]);
+    assert.ok(options.attachmentMimeTypes.includes("image/png"));
+    assert.equal((await client.rpc("bot/model/set", { model: "mock/unassigned", reasoningEffort: "high" })).error.code, "turn/model-not-allowed");
+    assert.equal((await client.rpc("bot/model/set", { model: "mock/model-a", reasoningEffort: "high" })).ok, true);
+    assert.equal(parseBotModelOptions((await client.rpc("bot/model/options", {})).value).selectedReasoningEffort, "high");
+    await runTurn(client, "req_live_effort");
+    assert.equal(calls[0].openai.reasoningEffort, "high");
+
+    fx.runtime.modelCatalog.replaceStaticModels([{ id: "mock/model-a", reasoningEfforts: ["low"] }, { id: "mock/model-b" }]);
+    const changed = parseBotModelOptions((await client.rpc("bot/model/options", {})).value);
+    assert.equal(changed.selectedModel, "mock/model-a");
+    assert.equal(changed.selectedReasoningEffort, null);
+    assert.deepEqual(changed.imageModels, []);
+    assert.ok(!changed.attachmentMimeTypes.includes("image/png"));
+    assert.equal((await client.rpc("bot/model/set", { model: "mock/model-a", reasoningEffort: "high" })).error.code, "protocol/args-invalid");
+    await runTurn(client, "req_removed_effort");
+    assert.equal(calls[1], undefined);
   });
 
   test("a personal Bot inherits the efforts and keeps its metered output cap alongside them", async t => {

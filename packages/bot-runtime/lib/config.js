@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { normalizeConnectorHost, parseConnectorBaseUrl } from "./connector-http.js";
 import { cteamOpenApiSchema } from "./cteam-api.js";
-import { BOT_ALLOWED_ATTACHMENT_MIME_TYPES, BOT_DEFAULT_LIMITS, BOT_MEMORY_DEFAULT_LIMIT, BOT_MAX_GITLAB_INSTANCES, BOT_MODEL_INPUT_MODALITIES, BOT_QUOTA_BOUNDS, BOT_REASONING_EFFORTS, BOT_SKILL_DEFAULT_MAX_PER_ACCOUNT, BOT_THREAD_MAX_PER_BOT, BotError, DEFAULT_BOT_ACCOUNT_QUOTAS, isBotNodeId, isPlatformAccountId, isPlatformBase64url, isPublicPlatformOrigin, parseBotModelMetadata, parseBotSocketUrl, } from "@dsh-mobile/protocol";
+import { BOT_ALLOWED_ATTACHMENT_MIME_TYPES, BOT_DEFAULT_LIMITS, BOT_MEMORY_DEFAULT_LIMIT, BOT_MAX_GITLAB_INSTANCES, BOT_QUOTA_BOUNDS, BOT_SKILL_DEFAULT_MAX_PER_ACCOUNT, BOT_THREAD_MAX_PER_BOT, BotError, DEFAULT_BOT_ACCOUNT_QUOTAS, isBotNodeId, isPlatformAccountId, isPlatformBase64url, isPublicPlatformOrigin, parseBotModelMetadata, parseBotSocketUrl, } from "@dsh-mobile/protocol";
 export const DEFAULT_MAX_DAILY_SEARCHES = DEFAULT_BOT_ACCOUNT_QUOTAS.maxDailySearches;
 export const DEFAULT_MAX_DAILY_BROWSER_PAGES = DEFAULT_BOT_ACCOUNT_QUOTAS.maxDailyBrowserPages;
 export const DEFAULT_BOT_ACTOR_QUOTAS = DEFAULT_BOT_ACCOUNT_QUOTAS;
@@ -410,25 +410,25 @@ export function resolveEffectiveQuotas(config, accountQuotas) {
     };
 }
 export function normalizeStaticModelEntries(models) {
-    if (!models)
+    if (models === undefined)
         return [];
+    if (!Array.isArray(models)) {
+        throw new BotError("protocol/args-invalid", "models must be an array");
+    }
     const out = [];
     const seen = new Set();
     for (const entry of models) {
-        if (!entry || typeof entry !== "object") {
+        if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
             throw new BotError("protocol/args-invalid", "model entry must be an object");
         }
         const slashIdx = typeof entry.id === "string" ? entry.id.indexOf("/") : -1;
-        const providerId = entry.providerId ?? (slashIdx > 0 ? entry.id.slice(0, slashIdx) : undefined);
-        const inputModalities = entry.inputModalities
-            ? [...entry.inputModalities]
-            : ["text"];
+        const providerId = entry.providerId === undefined && slashIdx > 0 ? entry.id.slice(0, slashIdx) : entry.providerId;
         const candidate = {
             id: entry.id,
             ...(entry.displayName !== undefined ? { displayName: entry.displayName } : {}),
             ...(providerId !== undefined ? { providerId } : {}),
-            inputModalities,
-            ...(entry.reasoningEfforts !== undefined ? { reasoningEfforts: [...entry.reasoningEfforts] } : {}),
+            inputModalities: entry.inputModalities === undefined ? ["text"] : entry.inputModalities,
+            ...(entry.reasoningEfforts !== undefined ? { reasoningEfforts: entry.reasoningEfforts } : {}),
             source: "config",
         };
         const parsed = parseBotModelMetadata(candidate);
@@ -528,12 +528,7 @@ export function validateBotRuntimeConfig(config) {
             }
         }
     }
-    if (config.models !== undefined) {
-        if (!Array.isArray(config.models)) {
-            throw new BotError("protocol/args-invalid", "models must be an array");
-        }
-        normalizeStaticModelEntries(config.models);
-    }
+    normalizeStaticModelEntries(config.models);
     if (config.providers !== undefined) {
         if (!config.providers || typeof config.providers !== "object" || Array.isArray(config.providers)) {
             throw new BotError("protocol/args-invalid", "providers must be an object");
@@ -544,6 +539,9 @@ export function validateBotRuntimeConfig(config) {
             }
             if (typeof provider.providerId !== "string" || provider.providerId.trim().length === 0) {
                 throw new BotError("protocol/args-invalid", `provider "${key}" requires providerId`);
+            }
+            if (provider.discoverModelCapabilities !== undefined && typeof provider.discoverModelCapabilities !== "boolean") {
+                throw new BotError("protocol/args-invalid", `provider "${key}" discoverModelCapabilities must be a boolean`);
             }
             if (provider.discoveryIntervalMs !== undefined && (!isPositiveFiniteInt(provider.discoveryIntervalMs) || provider.discoveryIntervalMs < 5_000)) {
                 throw new BotError("protocol/args-invalid", `provider "${key}" discoveryIntervalMs must be >= 5000`);
@@ -613,9 +611,6 @@ export function validateBotRuntimeConfig(config) {
     }
     resolveDshRelayConfig(config);
     validateConnectorConfig(config);
-    // Keep BOT_MODEL_INPUT_MODALITIES and BOT_REASONING_EFFORTS referenced for compile-time consistency
-    void BOT_MODEL_INPUT_MODALITIES;
-    void BOT_REASONING_EFFORTS;
     return config;
 }
 export function loadBotRuntimeConfig(filePath) {

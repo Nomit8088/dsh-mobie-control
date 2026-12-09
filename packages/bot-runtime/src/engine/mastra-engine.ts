@@ -1743,7 +1743,7 @@ export class MastraEngine implements BotEngine {
     if (modelOverride !== undefined || !scope.allowedModels.includes(effectiveModel)) return null;
     const selection = this.#ledger.getUserModelSelection(scope.botId, scope.accountId, scope.allowedModels);
     if (!selection || selection.model !== effectiveModel || selection.reasoningEffort === null) return null;
-    return scope.modelReasoningEfforts?.[effectiveModel]?.includes(selection.reasoningEffort)
+    return this.#modelCatalog.getReasoningEfforts(effectiveModel)?.includes(selection.reasoningEffort)
       ? selection.reasoningEffort : null;
   }
 
@@ -1830,12 +1830,13 @@ export class MastraEngine implements BotEngine {
       ? previous.model ?? scope.defaultModel ?? scope.allowedModels[0] ?? "unknown"
       : this.resolveTurnModel(scope, modelOverride);
     const reasoningEffort = this.resolveTurnReasoningEffort(scope, effectiveModel, modelOverride);
+    const effectiveModelSupportsImages = this.#modelCatalog.supportsImages(effectiveModel);
     const attachmentContent = !previous && attachments?.length
       ? await prepareTurnAttachmentContent({
           sandbox: this.#sandbox,
           scope: attachmentScope,
           attachments,
-          supportsImages: this.#modelCatalog.supportsImages(effectiveModel),
+          supportsImages: effectiveModelSupportsImages,
           signal,
           assertAccess,
         })
@@ -2012,7 +2013,6 @@ export class MastraEngine implements BotEngine {
         this.#computerTurns.set(turnId, computerTurnState);
       }
 
-      const effectiveModelSupportsImages = this.#modelCatalog.supportsImages(effectiveModel);
       const approvedAppWrites = new Map<string, { tool: string; digest: string }>();
       const digestApproval = (args: unknown, binding?: Record<string, unknown>) =>
         nodeSha256Hex(Buffer.from(botValueCanonicalJson(binding ? { args, binding } : args)));

@@ -1,9 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
-import {
-  BotModelCatalogManager,
-  validateBotRuntimeConfig,
-} from "../lib/index.js";
+import { validateBotRuntimeConfig } from "../lib/config.js";
+import { BotModelCatalogManager } from "../lib/model-catalog.js";
 
 describe("BotModelCatalogManager (static models + Magpie /v1/models auto-discovery)", () => {
   const baseConfig = {
@@ -90,6 +88,115 @@ describe("BotModelCatalogManager (static models + Magpie /v1/models auto-discove
     // Identical second refresh does not emit spurious change notifications
     await catalog.refreshNow();
     assert.equal(changedSnapshots.length, 1);
+  });
+
+  test("discovers opt-in model capabilities and applies explicit overrides independently", async () => {
+    const config = validateBotRuntimeConfig({
+      ...baseConfig,
+      providers: {
+        magpie: {
+          providerId: "magpie",
+          baseUrl: "https://magpie.example.com/v1",
+          discoverModels: true,
+          discoverModelCapabilities: true,
+        },
+        plain: { providerId: "plain", baseUrl: "https://plain.example.com/v1", discoverModels: true },
+      },
+      models: [
+        { id: "magpie/flash", displayName: "Local Flash" },
+        { id: "magpie/text-only", inputModalities: ["text"] },
+        { id: "magpie/override-efforts", reasoningEfforts: ["high"] },
+      ],
+    });
+    const advertised = {
+      modalities: { input: ["image", "audio", "text", "image"], output: ["text"] },
+      reasoning_levels: ["none", "low", "high", "ultra", "max", "low", null],
+      supported_reasoning_levels: [{ effort: "medium" }],
+    };
+    const catalog = new BotModelCatalogManager({
+      config,
+      fetch: async () => Response.json({ data: [
+        { id: "flash", display_name: "Upstream Flash", ...advertised },
+        { id: "text-only", ...advertised },
+        { id: "override-efforts", ...advertised },
+        {
+          id: "fallback-efforts",
+          modalities: { input: "image" },
+          reasoning_levels: ["unknown"],
+          supported_reasoning_levels: [{ effort: "high" }, null, { effort: "high" }, { effort: "max" }],
+        },
+        { id: "malformed", modalities: { output: ["image"] }, reasoning_levels: "high" },
+        { id: "no-reasoning", reasoning: false, reasoning_levels: ["high"] },
+      ] }),
+    });
+    await catalog.refreshNow();
+
+    assert.equal(catalog.getModel("magpie/flash").displayName, "Local Flash");
+    assert.deepEqual(catalog.getModel("magpie/flash").inputModalities, ["text", "image"]);
+    assert.equal(catalog.supportsImages("magpie/text-only"), false);
+    assert.deepEqual(catalog.getReasoningEfforts("magpie/text-only"), ["none", "low", "high", "max"]);
+    assert.equal(catalog.supportsImages("magpie/override-efforts"), true);
+    assert.deepEqual(catalog.getReasoningEfforts("magpie/override-efforts"), ["high"]);
+    assert.deepEqual(catalog.getReasoningEfforts("magpie/fallback-efforts"), ["high", "max"]);
+    assert.equal(catalog.supportsImages("magpie/fallback-efforts"), false);
+    assert.deepEqual(catalog.getModel("magpie/malformed").inputModalities, ["text"]);
+    assert.equal(catalog.getReasoningEfforts("magpie/malformed"), undefined);
+    assert.equal(catalog.getReasoningEfforts("magpie/no-reasoning"), undefined);
+    assert.deepEqual(catalog.getModel("plain/flash").inputModalities, ["text"]);
+    assert.equal(catalog.getReasoningEfforts("plain/flash"), undefined);
+  });
+
+  test("uses the latest static replacement when an in-flight provider refresh completes", async () => {
+    const changedSnapshots = [];
+    const { promise, resolve } = Promise.withResolvers();
+    let requests = 0;
+    const catalog = new BotModelCatalogManager({
+      config: validateBotRuntimeConfig({
+        ...baseConfig,
+        providers: { magpie: {
+          providerId: "magpie",
+          baseUrl: "https://magpie.example.com/v1",
+          discoverModels: true,
+          discoverModelCapabilities: true,
+        } },
+        models: [{ id: "magpie/flash", inputModalities: ["text", "image"] }],
+      }),
+      fetch: () => {
+        requests += 1;
+        return promise;
+      },
+      onChanged: models => changedSnapshots.push(models),
+    });
+    const refresh = catalog.refreshNow();
+    const overlappingRefresh = catalog.refreshNow();
+    const replacement = [{ id: "magpie/flash", inputModalities: ["text"], reasoningEfforts: ["low"] }];
+    assert.equal(catalog.replaceStaticModels(replacement), true);
+    assert.equal(catalog.replaceStaticModels(replacement), false);
+    assert.throws(() => catalog.replaceStaticModels([...replacement, ...replacement]), /duplicate model pool entry/);
+    assert.equal(requests, 1);
+    assert.deepEqual(catalog.getReasoningEfforts("magpie/flash"), ["low"]);
+    resolve(Response.json({ data: [{
+      id: "flash",
+      modalities: { input: ["text", "image"] },
+      reasoning_levels: ["high"],
+    }] }));
+    await Promise.all([refresh, overlappingRefresh]);
+    assert.equal(catalog.getModel("magpie/flash").source, "discovered");
+    assert.equal(catalog.supportsImages("magpie/flash"), false);
+    assert.deepEqual(catalog.getReasoningEfforts("magpie/flash"), ["low"]);
+    assert.equal(changedSnapshots.length, 2);
+
+    assert.equal(catalog.replaceStaticModels(undefined), true);
+    assert.equal(catalog.supportsImages("magpie/flash"), true);
+    assert.deepEqual(catalog.getReasoningEfforts("magpie/flash"), ["high"]);
+    assert.equal(changedSnapshots.length, 3);
+  });
+
+  test("rejects non-boolean opt-in values", () => {
+    assert.throws(() => validateBotRuntimeConfig({
+      ...baseConfig,
+      providers: { magpie: { providerId: "magpie", discoverModelCapabilities: "true" } },
+    }), /discoverModelCapabilities must be a boolean/);
   });
 
   test("keeps static models and reports error without crashing when upstream /v1/models fails", async () => {

@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { createServer as createHttpServer } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
 import { WebSocket, WebSocketServer } from "ws";
-import { BOT_CAP_COMPUTER, BOT_CAP_PERSONAL_SETTINGS, BOT_CAP_REASONING, BOT_CAP_SCHEDULES, BOT_CLI_CONNECTORS, BOT_DEFAULT_LIMITS, BOT_CAP_GROUPS, isBotGroupRpcMethod, isBotPersonalAvatar, BOT_GOOGLE_CALLBACK_PATH, BOT_GOOGLE_SERVICES, BOT_MAIL_PROVIDERS, BOT_MCP_CLIENT_METADATA_PATH, BOT_MCP_OAUTH_CALLBACK_PATH, BOT_PROTOCOL_PATH, BOT_PROTOCOL_VERSION, BotError, botMainThreadId, botValueCanonicalJson, checkBotPersonalLegacyInstructions, encodeBotFrame, parseBotClientFrame, toBotWireError, } from "@dsh-mobile/protocol";
+import { BOT_CAP_COMPUTER, BOT_CAP_MODEL_OPTIONS, BOT_CAP_PERSONAL_SETTINGS, BOT_CAP_REASONING, BOT_CAP_SCHEDULES, BOT_CLI_CONNECTORS, BOT_DEFAULT_LIMITS, BOT_CAP_GROUPS, isBotGroupRpcMethod, isBotPersonalAvatar, BOT_GOOGLE_CALLBACK_PATH, BOT_GOOGLE_SERVICES, BOT_MAIL_PROVIDERS, BOT_MCP_CLIENT_METADATA_PATH, BOT_MCP_OAUTH_CALLBACK_PATH, BOT_PROTOCOL_PATH, BOT_PROTOCOL_VERSION, BotError, botMainThreadId, botValueCanonicalJson, checkBotPersonalLegacyInstructions, encodeBotFrame, parseBotClientFrame, toBotWireError, } from "@dsh-mobile/protocol";
 import { nodeSha256Hex, } from "./admission.js";
 import { appConnectorAccessForSession } from "./app-connector-access.js";
 import { isDshWriteTool } from "./capabilities/dsh-dispatch.js";
@@ -1400,6 +1400,16 @@ export class BotWssServer {
                     value = { accepted: true, confirmId: frame.args.confirmId };
                     break;
                 }
+                case "bot/model/options": {
+                    if (session.context.modelOptions !== true || !session.context.negotiatedCaps.includes(BOT_CAP_MODEL_OPTIONS)) {
+                        throw new BotError("capability/unavailable", "model options were not negotiated");
+                    }
+                    const bot = this.#admission.getBotConfig(session.botId);
+                    if (!bot)
+                        throw new BotError("capability/unavailable", "此 Bot 的模型选项暂不可用");
+                    value = this.#admission.describeModelOptions(bot, session.scope, session.context.negotiatedCaps.includes(BOT_CAP_REASONING));
+                    break;
+                }
                 case "bot/model/set": {
                     const { reasoningEffort } = frame.args;
                     if (reasoningEffort !== undefined) {
@@ -1408,7 +1418,7 @@ export class BotWssServer {
                         }
                         // A model outside the allowlist is reported by the ledger as turn/model-not-allowed.
                         if (session.scope.allowedModels.includes(frame.args.model) &&
-                            !session.scope.modelReasoningEfforts?.[frame.args.model]?.includes(reasoningEffort)) {
+                            !this.#admission.getModelReasoningEfforts(frame.args.model)?.includes(reasoningEffort)) {
                             throw new BotError("protocol/args-invalid", "reasoningEffort is not offered for this model");
                         }
                     }

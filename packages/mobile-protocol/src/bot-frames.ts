@@ -4,6 +4,7 @@ import {
   BOT_CAPABILITY_PACKS,
   BOT_CAP_AGENT_PROFILE,
   BOT_CAP_CHAT_FEATURES,
+  BOT_CAP_MODEL_OPTIONS,
   BOT_CAP_RECENT_HISTORY,
   BOT_CAP_TURN_STATUS,
   BOT_CHAT_ATTACHMENT_MIME_TYPES,
@@ -277,6 +278,15 @@ export interface BotConfirmRespondArgs {
   readonly decision: BotConfirmDecision;
 }
 
+export interface BotModelOptions {
+  readonly modelCatalog: readonly string[];
+  readonly selectedModel: string | null;
+  readonly modelEfforts: Readonly<Record<string, readonly BotReasoningEffort[]>>;
+  readonly selectedReasoningEffort: BotReasoningEffort | null;
+  readonly imageModels: readonly string[];
+  readonly attachmentMimeTypes: BotChatFeatures["attachmentMimeTypes"];
+}
+
 export interface BotModelSetArgs {
   readonly model: string;
   /** Requires {@link BOT_CAP_REASONING}. Omitted selects the model default. */
@@ -353,6 +363,7 @@ export interface BotRpcArgsMap extends BotGroupRpcArgsMap {
   "bot/turn/status": BotTurnStatusArgs;
   "bot/history": BotHistoryArgs;
   "bot/confirm/respond": BotConfirmRespondArgs;
+  "bot/model/options": Record<string, never>;
   "bot/model/set": BotModelSetArgs;
   "bot/personal/settings/get": Record<string, never>;
   "bot/personal/settings/set": BotPersonalSettingsSetArgs;
@@ -405,6 +416,7 @@ export const BOT_RPC_METHODS: readonly BotRpcMethod[] = [
   "bot/turn/status",
   "bot/history",
   "bot/confirm/respond",
+  "bot/model/options",
   "bot/model/set",
   "bot/personal/settings/get",
   "bot/personal/settings/set",
@@ -864,13 +876,42 @@ const checkBotModelEfforts: Check = v => {
   });
 };
 
+const checkBotModelList = checkArray<string>(isModelId, model => model, BOT_MAX_MODELS_PER_NODE);
+const checkBotChatAttachmentMimeTypes = checkArray<string>(oneOf(BOT_CHAT_ATTACHMENT_MIME_TYPES), mime => mime, BOT_CHAT_ATTACHMENT_MIME_TYPES.length);
+
+export function parseBotModelOptions(value: unknown): BotModelOptions | null {
+  let snap: unknown;
+  try {
+    snap = botDataSnapshot(value);
+  } catch {
+    return null;
+  }
+  if (!platformExact(snap, {
+    modelCatalog: checkBotModelList,
+    selectedModel: nullable(isModelId),
+    modelEfforts: checkBotModelEfforts,
+    selectedReasoningEffort: nullable(isBotReasoningEffort),
+    imageModels: checkBotModelList,
+    attachmentMimeTypes: checkBotChatAttachmentMimeTypes,
+  })) return null;
+  const options = snap as BotModelOptions;
+  const { modelCatalog, selectedModel, modelEfforts, selectedReasoningEffort, imageModels } = options;
+  const models = new Set(modelCatalog);
+  if ((selectedModel !== null && !models.has(selectedModel)) ||
+      !imageModels.every(model => models.has(model)) ||
+      !Object.keys(modelEfforts).every(model => models.has(model))) return null;
+  if (selectedReasoningEffort !== null && (selectedModel === null ||
+      !Object.hasOwn(modelEfforts, selectedModel) || !modelEfforts[selectedModel]?.includes(selectedReasoningEffort))) return null;
+  return options;
+}
+
 const checkBotWebFeatureState = oneOf(["available", "unconfigured", "disabled"]);
 const checkBotChatFeatures: Check = v => platformExact(v, {
   webSearch: checkBotWebFeatureState,
   webRead: checkBotWebFeatureState,
   defaultModel: nullable(isModelId),
-  imageModels: checkArray<string>(isModelId, model => model, BOT_MAX_MODELS_PER_NODE),
-  attachmentMimeTypes: checkArray<string>(oneOf(BOT_CHAT_ATTACHMENT_MIME_TYPES), mime => mime, BOT_CHAT_ATTACHMENT_MIME_TYPES.length),
+  imageModels: checkBotModelList,
+  attachmentMimeTypes: checkBotChatAttachmentMimeTypes,
 });
 
 const checkBotContextV1: Check = v => {
@@ -878,6 +919,7 @@ const checkBotContextV1: Check = v => {
   const {
     modelEfforts,
     selectedReasoningEffort,
+    modelOptions,
     googleConnection,
     cliConnectors,
     mcpConnections,
@@ -900,6 +942,7 @@ const checkBotContextV1: Check = v => {
   } = v as Record<string, unknown>;
   if (!checkBotContextBase(rest)) return false;
   const context = rest as unknown as BotContextV1;
+  if (Object.hasOwn(v, "modelOptions") && (modelOptions !== true || !context.negotiatedCaps.includes(BOT_CAP_MODEL_OPTIONS))) return false;
   if (Object.hasOwn(v, "googleConnection") && (googleConnection !== true || !context.negotiatedCaps.includes(BOT_CAP_GOOGLE_CONNECTION))) return false;
   if (Object.hasOwn(v, "cliConnectors") && (!context.negotiatedCaps.includes(BOT_CAP_CLI_CONNECTORS) || !isBotCliConnectorsContext(cliConnectors))) return false;
   if (Object.hasOwn(v, "mcpConnections") && (!context.negotiatedCaps.includes(BOT_CAP_MCP_CONNECTIONS) || !isBotMcpConnectionsContext(mcpConnections))) return false;
@@ -1224,6 +1267,13 @@ export function parseBotRpcArgs(method: BotRpcMethod, rawArgs: unknown): unknown
         ) {
           throw new BotError("protocol/args-invalid", "invalid declined decision");
         }
+      }
+      return args;
+    }
+
+    case "bot/model/options": {
+      if (!platformExact(args, {})) {
+        throw new BotError("protocol/args-invalid", "invalid Bot model options query");
       }
       return args;
     }

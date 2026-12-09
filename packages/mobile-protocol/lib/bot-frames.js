@@ -1,5 +1,5 @@
 /** Bot WebSocket handshake, RPC frames, and event encoding. */
-import { BOT_ALLOWED_ATTACHMENT_MIME_TYPES, BOT_CAPABILITY_PACKS, BOT_CAP_AGENT_PROFILE, BOT_CAP_CHAT_FEATURES, BOT_CAP_RECENT_HISTORY, BOT_CAP_TURN_STATUS, BOT_CHAT_ATTACHMENT_MIME_TYPES, BOT_DEFAULT_LIMITS, BOT_ERROR_DEFINITIONS, BOT_HANDSHAKE_REJECT_CODES, BOT_MAX_MODELS_PER_NODE, BOT_PROTOCOL_PATH, BOT_PROTOCOL_VERSION, BOT_REASONING_EFFORTS, BotError, botCanonicalJson, botSigningBytes, checkArray, checkBotAuthEpoch, checkBotBinding, checkBotCapabilityPack, checkBotSigned, isAccountId, isBotBindingId, isBotId, isBotNodeId, isCapName, isDeviceId, isLeaseId, isModelId, isPlainRecord, isRegistrationId, isSha256Hex, literal, nullable, oneOf, parseBotBinding, parseBotHandshakeChallenge, parseBotSigned, positiveInt, sameBotAudience, } from "./bot-contracts.js";
+import { BOT_ALLOWED_ATTACHMENT_MIME_TYPES, BOT_CAPABILITY_PACKS, BOT_CAP_AGENT_PROFILE, BOT_CAP_CHAT_FEATURES, BOT_CAP_MODEL_OPTIONS, BOT_CAP_RECENT_HISTORY, BOT_CAP_TURN_STATUS, BOT_CHAT_ATTACHMENT_MIME_TYPES, BOT_DEFAULT_LIMITS, BOT_ERROR_DEFINITIONS, BOT_HANDSHAKE_REJECT_CODES, BOT_MAX_MODELS_PER_NODE, BOT_PROTOCOL_PATH, BOT_PROTOCOL_VERSION, BOT_REASONING_EFFORTS, BotError, botCanonicalJson, botSigningBytes, checkArray, checkBotAuthEpoch, checkBotBinding, checkBotCapabilityPack, checkBotSigned, isAccountId, isBotBindingId, isBotId, isBotNodeId, isCapName, isDeviceId, isLeaseId, isModelId, isPlainRecord, isRegistrationId, isSha256Hex, literal, nullable, oneOf, parseBotBinding, parseBotHandshakeChallenge, parseBotSigned, positiveInt, sameBotAudience, } from "./bot-contracts.js";
 import { parseBotPersonalSettingsSetArgs, } from "./bot-personal.js";
 import { BOT_CAP_MEMORY, isBotMemoryChangeEvents, isBotMemoryContext, parseBotMemoryClearArgs, parseBotMemoryDeleteArgs, parseBotMemoryListArgs, parseBotMemorySearchArgs, parseBotMemoryUpsertArgs, } from "./bot-memory.js";
 import { BOT_CAP_THREADS, isBotThreadsContext, parseBotThreadClearArgs, parseBotThreadCreateArgs, parseBotThreadDeleteArgs, parseBotThreadListArgs, parseBotThreadUpdateArgs, } from "./bot-threads.js";
@@ -24,6 +24,7 @@ export const BOT_RPC_METHODS = [
     "bot/turn/status",
     "bot/history",
     "bot/confirm/respond",
+    "bot/model/options",
     "bot/model/set",
     "bot/personal/settings/get",
     "bot/personal/settings/set",
@@ -287,21 +288,54 @@ const checkBotModelEfforts = v => {
             && efforts.length > 0;
     });
 };
+const checkBotModelList = checkArray(isModelId, model => model, BOT_MAX_MODELS_PER_NODE);
+const checkBotChatAttachmentMimeTypes = checkArray(oneOf(BOT_CHAT_ATTACHMENT_MIME_TYPES), mime => mime, BOT_CHAT_ATTACHMENT_MIME_TYPES.length);
+export function parseBotModelOptions(value) {
+    let snap;
+    try {
+        snap = botDataSnapshot(value);
+    }
+    catch {
+        return null;
+    }
+    if (!platformExact(snap, {
+        modelCatalog: checkBotModelList,
+        selectedModel: nullable(isModelId),
+        modelEfforts: checkBotModelEfforts,
+        selectedReasoningEffort: nullable(isBotReasoningEffort),
+        imageModels: checkBotModelList,
+        attachmentMimeTypes: checkBotChatAttachmentMimeTypes,
+    }))
+        return null;
+    const options = snap;
+    const { modelCatalog, selectedModel, modelEfforts, selectedReasoningEffort, imageModels } = options;
+    const models = new Set(modelCatalog);
+    if ((selectedModel !== null && !models.has(selectedModel)) ||
+        !imageModels.every(model => models.has(model)) ||
+        !Object.keys(modelEfforts).every(model => models.has(model)))
+        return null;
+    if (selectedReasoningEffort !== null && (selectedModel === null ||
+        !Object.hasOwn(modelEfforts, selectedModel) || !modelEfforts[selectedModel]?.includes(selectedReasoningEffort)))
+        return null;
+    return options;
+}
 const checkBotWebFeatureState = oneOf(["available", "unconfigured", "disabled"]);
 const checkBotChatFeatures = v => platformExact(v, {
     webSearch: checkBotWebFeatureState,
     webRead: checkBotWebFeatureState,
     defaultModel: nullable(isModelId),
-    imageModels: checkArray(isModelId, model => model, BOT_MAX_MODELS_PER_NODE),
-    attachmentMimeTypes: checkArray(oneOf(BOT_CHAT_ATTACHMENT_MIME_TYPES), mime => mime, BOT_CHAT_ATTACHMENT_MIME_TYPES.length),
+    imageModels: checkBotModelList,
+    attachmentMimeTypes: checkBotChatAttachmentMimeTypes,
 });
 const checkBotContextV1 = v => {
     if (!isPlainRecord(v))
         return false;
-    const { modelEfforts, selectedReasoningEffort, googleConnection, cliConnectors, mcpConnections, mailConnection, gitlabConnection, cteamConnection, obsidianConnection, dshDispatch, computer, chatFeatures, turnStatus, recentHistory, turnSources, memory, threadsSummary, agentProfile, skills, groups, ...rest } = v;
+    const { modelEfforts, selectedReasoningEffort, modelOptions, googleConnection, cliConnectors, mcpConnections, mailConnection, gitlabConnection, cteamConnection, obsidianConnection, dshDispatch, computer, chatFeatures, turnStatus, recentHistory, turnSources, memory, threadsSummary, agentProfile, skills, groups, ...rest } = v;
     if (!checkBotContextBase(rest))
         return false;
     const context = rest;
+    if (Object.hasOwn(v, "modelOptions") && (modelOptions !== true || !context.negotiatedCaps.includes(BOT_CAP_MODEL_OPTIONS)))
+        return false;
     if (Object.hasOwn(v, "googleConnection") && (googleConnection !== true || !context.negotiatedCaps.includes(BOT_CAP_GOOGLE_CONNECTION)))
         return false;
     if (Object.hasOwn(v, "cliConnectors") && (!context.negotiatedCaps.includes(BOT_CAP_CLI_CONNECTORS) || !isBotCliConnectorsContext(cliConnectors)))
@@ -614,6 +648,12 @@ export function parseBotRpcArgs(method, rawArgs) {
                         (typeof args.decision.reason !== "string" || args.decision.reason.length > 512))) {
                     throw new BotError("protocol/args-invalid", "invalid declined decision");
                 }
+            }
+            return args;
+        }
+        case "bot/model/options": {
+            if (!platformExact(args, {})) {
+                throw new BotError("protocol/args-invalid", "invalid Bot model options query");
             }
             return args;
         }

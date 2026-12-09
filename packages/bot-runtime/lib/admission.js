@@ -1,5 +1,5 @@
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, sign as cryptoSign, verify as cryptoVerify, } from "node:crypto";
-import { BOT_CAP_AGENT_PROFILE, BOT_CAP_BROWSER, BOT_CAP_CHAT_FEATURES, BOT_CAP_COMPUTER, BOT_CAP_MEMORY, BOT_CAP_PERSONAL_SETTINGS, BOT_CAP_GOOGLE_CONNECTION, BOT_CAP_CLI_CONNECTORS, BOT_CAP_MCP_CONNECTIONS, BOT_CAP_MAIL_CONNECTION, BOT_CAP_GITLAB_CONNECTION, BOT_CAP_CTEAM_CONNECTION, BOT_CAP_DSH_DISPATCH, BOT_CAP_OBSIDIAN_CONNECTION, BOT_CAP_REASONING, BOT_CAP_RECENT_HISTORY, BOT_CAP_SCHEDULES, BOT_CAP_SEARCH, BOT_CAP_SKILLS, BOT_CAP_THREADS, BOT_CAP_TURN_SOURCES, BOT_CAP_TURN_STATUS, BOT_CHAT_ATTACHMENT_MIME_TYPES, BOT_DEFAULT_LIMITS, BOT_CAP_GROUPS, BOT_GROUP_MAX_BOTS, BOT_GROUP_MAX_CHAIN_REPLIES, BOT_GROUP_MAX_GROUPS_PER_ACCOUNT, BOT_PROTOCOL_PATH, BOT_PROTOCOL_VERSION, BotError, PLATFORM_CHALLENGE_LIFETIME_MS, b64urlDecode, b64urlEncode, botAuthEpochsEqual, botMainThreadId, botSigningBytes, checkPlatformTime, computeBotBindingId, computeBotOfferDigest, isBotChatImageMimeType, parseBotHandshakeFrame, verifyBotAppProof, verifyBotNodeProof, verifyBotSigned, } from "@dsh-mobile/protocol";
+import { BOT_CAP_AGENT_PROFILE, BOT_CAP_BROWSER, BOT_CAP_CHAT_FEATURES, BOT_CAP_COMPUTER, BOT_CAP_MEMORY, BOT_CAP_PERSONAL_SETTINGS, BOT_CAP_GOOGLE_CONNECTION, BOT_CAP_CLI_CONNECTORS, BOT_CAP_MCP_CONNECTIONS, BOT_CAP_MAIL_CONNECTION, BOT_CAP_GITLAB_CONNECTION, BOT_CAP_CTEAM_CONNECTION, BOT_CAP_DSH_DISPATCH, BOT_CAP_OBSIDIAN_CONNECTION, BOT_CAP_MODEL_OPTIONS, BOT_CAP_REASONING, BOT_CAP_RECENT_HISTORY, BOT_CAP_SCHEDULES, BOT_CAP_SEARCH, BOT_CAP_SKILLS, BOT_CAP_THREADS, BOT_CAP_TURN_SOURCES, BOT_CAP_TURN_STATUS, BOT_CHAT_ATTACHMENT_MIME_TYPES, BOT_DEFAULT_LIMITS, BOT_CAP_GROUPS, BOT_GROUP_MAX_BOTS, BOT_GROUP_MAX_CHAIN_REPLIES, BOT_GROUP_MAX_GROUPS_PER_ACCOUNT, BOT_PROTOCOL_PATH, BOT_PROTOCOL_VERSION, BotError, PLATFORM_CHALLENGE_LIFETIME_MS, b64urlDecode, b64urlEncode, botAuthEpochsEqual, botMainThreadId, botSigningBytes, checkPlatformTime, computeBotBindingId, computeBotOfferDigest, isBotChatImageMimeType, parseBotHandshakeFrame, verifyBotAppProof, verifyBotNodeProof, verifyBotSigned, } from "@dsh-mobile/protocol";
 import { getEffectiveBotDefinition, resolveBotMemoryConfig, resolveEffectiveQuotas, } from "./config.js";
 import { BotModelCatalogManager } from "./model-catalog.js";
 // ---------------------------------------------------------------------------
@@ -674,13 +674,7 @@ export class BotAdmissionController {
             capabilityPacks.push("search");
         if (permissions.browser)
             capabilityPacks.push("browser");
-        const modelReasoningEfforts = {};
-        for (const model of effectiveModels) {
-            const efforts = this.#modelCatalog.getReasoningEfforts(model);
-            if (efforts && efforts.length > 0) {
-                modelReasoningEfforts[model] = efforts;
-            }
-        }
+        const modelReasoningEfforts = this.describeModelEfforts(effectiveModels);
         return {
             nodeId: this.#config.nodeId,
             botId: lease.botId,
@@ -695,6 +689,34 @@ export class BotAdmissionController {
             permissions,
             capabilityPacks,
             quotas: resolveEffectiveQuotas(this.#config, accountPolicy.quotas),
+        };
+    }
+    getModelReasoningEfforts(model) {
+        return this.#modelCatalog.getReasoningEfforts(model);
+    }
+    describeModelEfforts(models) {
+        const entries = [];
+        for (const model of models) {
+            const efforts = this.getModelReasoningEfforts(model);
+            if (efforts?.length)
+                entries.push([model, efforts]);
+        }
+        return Object.fromEntries(entries);
+    }
+    describeModelOptions(bot, scope, includeReasoning) {
+        const { allowedModels, botId, accountId } = scope;
+        const selection = this.#ledger.getUserModelSelection(botId, accountId, allowedModels);
+        const modelEfforts = includeReasoning ? this.describeModelEfforts(allowedModels) : {};
+        const effort = selection?.reasoningEffort;
+        const { imageModels, attachmentMimeTypes } = this.describeChatFeatures(bot, scope);
+        return {
+            modelCatalog: allowedModels,
+            selectedModel: selection?.model ?? null,
+            modelEfforts,
+            selectedReasoningEffort: selection && effort && includeReasoning &&
+                this.getModelReasoningEfforts(selection.model)?.includes(effort) ? effort : null,
+            imageModels,
+            attachmentMimeTypes,
         };
     }
     describeChatFeatures(bot, scope) {
@@ -1093,6 +1115,7 @@ export class BotNodeHandshakeSession {
             policyExpiresAt: policyRes.policy.expiresAt,
             selectedModel,
             modelCatalog: [...scope.allowedModels],
+            ...(negotiatedCaps.includes(BOT_CAP_MODEL_OPTIONS) ? { modelOptions: true } : {}),
             capabilityPacks: [...scope.capabilityPacks],
             activeTurn,
             pendingConfirmations: pendingConfirmations.filter(item => {

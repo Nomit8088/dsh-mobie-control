@@ -9,6 +9,7 @@ import {
   BOT_CAP_CORE,
   BOT_CAP_GOOGLE_CONNECTION,
   BOT_CAP_MAIL_CONNECTION,
+  BOT_CAP_MODEL_OPTIONS,
   BOT_CAP_REASONING,
   BOT_CAP_RECENT_HISTORY,
   BOT_CAP_TURN_SOURCES,
@@ -94,6 +95,7 @@ import {
   parseBotAccountPolicyEntry,
   parseBotAccountQuotas,
   parseBotModelMetadata,
+  parseBotModelOptions,
   parseBotNodeCapabilitiesReport,
   parseBotNodeReportRequest,
   parseBotNodeReportResponse,
@@ -624,6 +626,7 @@ describe("bot/v1 cross-platform wire protocol", () => {
           decision: { approved: true },
         },
       },
+      { t: "req", id: "r6a", method: "bot/model/options", args: {} },
       { t: "req", id: "r6", method: "bot/model/set", args: { model: "ollama/qwen3:8b" } },
       { t: "req", id: "r6b", method: "bot/model/set", args: { model: "ollama/qwen3:8b", reasoningEffort: "high" } },
       { t: "req", id: "r7", method: "bot/schedule/list", args: {} },
@@ -1278,6 +1281,25 @@ describe("optional bot context fields", () => {
       { attachmentMimeTypes: ["image/gif"] }, { attachmentMimeTypes: ["image/png", "image/png"] },
     ]) {
       assert.equal(parseBotContextV1({ ...context, chatFeatures: { ...chatFeatures, ...patch } }), null);
+    }
+  });
+  test("live model options require explicit support and reference only catalog models", () => {
+    const context = { ...base(), negotiatedCaps: [BOT_CAP_CORE, BOT_CAP_MODEL_OPTIONS] };
+    assert.equal(parseBotContextV1(context).modelOptions, undefined);
+    assert.equal(parseBotContextV1({ ...context, modelOptions: true }).modelOptions, true);
+    assert.equal(parseBotContextV1({ ...base(), modelOptions: true }), null);
+    assert.throws(() => parseBotRpcArgs("bot/model/options", { accountId: "other" }), { code: "protocol/args-invalid" });
+    const options = {
+      modelCatalog: ["a/b", "a/c"], selectedModel: "a/b", modelEfforts: { "a/b": ["high"] },
+      selectedReasoningEffort: "high", imageModels: ["a/c"], attachmentMimeTypes: ["image/png", "text/plain"],
+    };
+    assert.deepEqual(parseBotModelOptions(options), options);
+    for (const patch of [
+      { imageModels: ["a/unknown"] }, { selectedModel: "a/unknown" },
+      { selectedReasoningEffort: "low" }, { modelEfforts: { "a/b": ["high"], "a/unknown": ["low"] } },
+      { attachmentMimeTypes: ["image/gif"] },
+    ]) {
+      assert.equal(parseBotModelOptions({ ...options, ...patch }), null);
     }
   });
   test("Google's explicit support marker requires a negotiated capability and accepts legacy context", () => {

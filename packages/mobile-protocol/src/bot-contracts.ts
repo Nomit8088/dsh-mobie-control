@@ -50,6 +50,7 @@ export const BOT_CAP_RECENT_HISTORY = "bot/v1/recent-history" as const;
  * context as an exact record).
  */
 export const BOT_CAP_REASONING = "bot/v1/reasoning" as const;
+export const BOT_CAP_MODEL_OPTIONS = "bot/v1/model-options" as const;
 /**
  * Optional. When negotiated, `bot/personal/settings/{get,set}` supports extended agent profile fields
  * (`personaPreset`, `memoryEnabled`, `inheritAccountMemory`, `disabledSkillIds`) and 8,000-char instructions.
@@ -746,6 +747,8 @@ export interface BotContextV1 {
   readonly modelEfforts?: Readonly<Record<string, readonly BotReasoningEffort[]>>;
   /** Present only with {@link BOT_CAP_REASONING}. `null` means the model default. */
   readonly selectedReasoningEffort?: BotReasoningEffort | null;
+  /** Explicit node support for `bot/model/options`. Older runtimes may echo the capability alone. */
+  readonly modelOptions?: true;
   /** Explicit node support. Older runtimes can echo the requested capability without supporting it. */
   readonly googleConnection?: true;
   /** Explicit node support. Requires {@link BOT_CAP_CLI_CONNECTORS}. Only configured connectors are present. */

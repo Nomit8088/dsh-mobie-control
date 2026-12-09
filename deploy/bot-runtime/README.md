@@ -20,7 +20,7 @@
    ```
    将 `bots.json`（含 `nodeId`、`platformId`、`platformOrigin`、`publicEndpoint`、`providers` 以及可选的 `models[]`、`systemPrompt`、`maxQuotas`、`browser`）放入 `/etc/cetus-bot/bots.json`，并复制 `.env.example` 为 `/etc/cetus-bot/bot.env`（`chmod 600`）填入本地模型供应商 API Key（例如 `MAGPIE_API_KEY`）。节点不再定义静态官方 Bot 或固定模板；所有远程 Bot 均由用户在 App 中自行创建。
 
-   **Magpie 模型自动发现与能力声明**：在 `providers.<id>` 中开启 `discoverModels: true` 后，节点会定期拉取 `<baseUrl>/models`（OpenAI 兼容接口）并按可选 `includeModels` / `excludeModels` glob 过滤，将脱敏后的可用模型池与节点物理能力自动上报给 Gateway；管理员在 Gateway 管理台按账号勾选分配可用模型与默认模型。对于已验证支持视觉输入或推理强度的模型，可在顶层 `models[]` 中补充元数据（`displayName`、`inputModalities`、`reasoningEfforts`），自动发现的同名模型会继承这些元数据：
+   在 `providers.<id>` 中开启 `discoverModels: true` 后，节点会定期读取 `<baseUrl>/models`，按可选的 `includeModels` 和 `excludeModels` glob 过滤，并向 Gateway 上报模型池。可信的 Magpie 端点可同时开启 `discoverModelCapabilities: true`。如需为特定模型手工声明能力，在顶层 `models[]` 中使用完整模型 ID。[模型目录与热更新](#模型目录与热更新)
    ```json
    {
      "providers": {
@@ -29,6 +29,7 @@
          "baseUrl": "https://api.magpie.example/v1",
          "apiKeyEnv": "MAGPIE_API_KEY",
          "discoverModels": true,
+         "discoverModelCapabilities": true,
          "excludeModels": ["*-embedding*"]
        }
      },
@@ -46,7 +47,7 @@
      ]
    }
    ```
-   `reasoningEfforts` 取值为 `none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`，每个模型的列表非空且不重复；配置有误时节点拒绝启动。强度由 App 通过可选能力 `bot/v1/reasoning` 选择，以 `reasoning_effort` 发给 OpenAI 兼容端点，只为确认支持的模型配置。如需对节点施加硬上限，可在 `bots.json` 中配置可选 `maxQuotas`（Gateway 账号配额会与之取较小值）。
+   如需对节点施加硬上限，可在 `bots.json` 中配置可选 `maxQuotas`。实际额度取节点上限和 Gateway 账号配额中较小的值。
 
 2. **确认 Gateway 信任状态**：Gateway（schema 15 起，Bot 账号治理自 schema 16 起）在同一份 root 签名 keyset 中自动维护 `bot` 域 leaf 钥，无需任何 Bot keyset 初始化或发布命令。部署前确认 `GET <origin>/healthz/trust` 返回 `"status":"green"`。
 
@@ -64,6 +65,14 @@
    - 审核通过后，Bot 节点自动向 `POST /api/v1/bot-nodes/report` 上报节点物理能力与可用模型池，并开始长轮询签名策略快照及按 UTC 00:00 周期上报脱敏账号日用量（`POST /api/v1/bot-nodes/usage`）。
    - 进入目标账号详情 → 「Bot 权限」标签页，选择托管节点、开启账号 Bot 权限与自建开关（设置 Bot 数量上限 `1–32`），勾选功能权限（`search`、`browser`、`schedules`、`connectors`）、从节点模型池勾选可用模型与默认模型，并调整每日 Token、回合、搜索、浏览器与定时任务配额。保存后立即经签名策略推送至节点，用户在 App 中即可自主创建、定制和删除 Bot。
 
+## 模型目录与热更新
+
+启用 `discoverModels` 后，节点默认每 5 分钟查询一次提供商目录，可用 `discoveryIntervalMs` 调整。对可信的 Magpie 端点，同时开启 `discoverModelCapabilities: true`，节点会读取 `modalities.input` 和 `reasoning_levels` 或 `supported_reasoning_levels`，保留协议支持的图片模态和思考档位。未启用能力发现的模型使用手工声明或纯文本默认值。模型目录中的元数据属于提供商声明，实际效果仍需按路由验证。[Magpie 目录契约](https://usemagpie.ai/docs/integrate#gateway)
+
+顶层 `models[]` 按完整 ID 逐字段覆盖对应自动发现条目。省略的字段继承上游能力。显式设置 `inputModalities: ["text"]` 可关闭该路由的图片输入。`reasoningEfforts` 取值为 `none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`，声明的列表必须非空且无重复。App 选中的档位经 `bot/model/set` 保存在 Bot 节点，并通过 `reasoning_effort` 传给 OpenAI 兼容端点。
+
+容器入口每 5 秒检查 `BOT_CONFIG_PATH`（默认 `/etc/cetus-bot/bots.json`）中的顶层 `models[]`。有效变更整组生效，读取或校验失败时继续使用上一次有效目录。保留配置目录的只读挂载，使用宿主机上的目录内文件进行更新。其他启动配置（包括 `providers` 和能力发现开关）在启动时读取。升级 Bot Runtime 时可以一并启用能力发现，后续编辑 `models[]` 无需重启。配套 App 打开会话模型选择器时向 Bot 节点读取最新选项。已获账号授权的模型可以直接更新能力，新增模型 ID 仍由 Gateway 分配。[Bot 模型选项协议](../../docs/shared/protocol.md#bot-模型选项协议)
+
 ## 公网搜索与网页读取
 
 账号在 Gateway 获授 `search` 权限时，其名下 Bot 可以读取已知的公开网页链接，并在节点有 DeepSeek API Key 时调用 DeepSeek Search API 搜索公网。网页读取单独可用，无需搜索密钥或 Chromium。
@@ -74,7 +83,7 @@
 
 ## 图片和文档输入
 
-对每条实际验证过的图片模型路由，在 `bots.json` 顶层 `models[]` 中声明 `inputModalities: ["text", "image"]`（见上方配置示例），并在 Gateway 中将该模型分配给对应账号。未声明图片模态的模型按纯文字处理。
+账号可用模型由 Gateway 分配。可通过开启提供商的能力发现或在 `bots.json` 顶层 `models[]` 声明 `inputModalities: ["text", "image"]` 开放图片输入。[模型目录与热更新](#模型目录与热更新)
 
 默认读取 PNG、JPEG、静态 WebP、UTF-8 文本、Markdown、CSV、JSON，以及带文字层的 PDF。聊天回合最多接收 20 MiB 附件原始数据。单图最多 10 MiB、任一边最多 8,192 像素、总像素最多 16,777,216。单份文本或提取后的 PDF 正文最多 32 KiB，回合累计最多 64 KiB。PDF 还受 5 MiB、20 页和 4 秒提取限制。扫描 PDF、加密文件、动图与 Office 文件返回明确错误。附件内容在相关回合发给所选模型，聊天历史保留文字与附件标签。[App 使用说明](../../docs/app/usage.md#联网和附件)
 
@@ -195,7 +204,7 @@ Bot 节点负责连接器和远程 MCP 的凭据与执行。Gateway 通过账号
    }
    ```
    - 若将 256-bit 共享密钥以最小权限只读文件挂载入容器，也可用 `"authTokenFile": "/etc/cetus-bot-computer/auth.token"` 替代 `"authTokenEnv"`；使用 `authTokenEnv` 时，建议将密钥仅写入 macOS 内盘 `0600` 文件（如 `~/.cetus-computer-daemon/bridge.env`）供宿主机 `docker compose` 读取，`entrypoint.mjs` 读取后会立即清除该环境变量防止被子进程继承，**严禁将共享密钥明文写入仓库或未加密外置盘**。
-   - 若需启用 Layer 2 视觉 GUI 控制，请同时在 `bots.json` 顶层 `models[]` 中为已验证的视觉模型声明 `"inputModalities": ["text", "image"]`。
+   - 视觉 GUI 工具要求当前模型已通过自动发现或本地声明标为支持图片输入。[模型目录与热更新](#模型目录与热更新)
 3. **宿主机 `mac-computer-daemon` 脱敏配置模板**：
    - 参见 [mac-computer-daemon.config.example.json](./mac-computer-daemon.config.example.json)（省略 `streamBindHost` 时自动探测本机 Tailscale `utun` IPv4，默认监听 `18790`；禁止放进仓库或公开目录）。
    - 使用 `node packages/mac-computer-daemon/lib/index.js --init-token` 在内盘 `~/.cetus-computer-daemon/auth.token`（`0600`）初始化共享密钥，用 `--print-spki` 核对自签 TLS SPKI 指纹。

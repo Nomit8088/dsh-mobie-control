@@ -53,6 +53,8 @@ export interface BotModelProviderConfig {
     readonly api?: "chat" | "responses";
     /** Automatically discover models via OpenAI-compatible GET `<baseUrl>/models` (e.g. Magpie). */
     readonly discoverModels?: boolean;
+    /** Trust this discovery endpoint's model input modalities and reasoning levels. */
+    readonly discoverModelCapabilities?: boolean;
     /** Optional explicit models endpoint URL (defaults to `<baseUrl>/models`). */
     readonly modelsUrl?: string;
     /** Periodic discovery refresh interval in ms (default 300_000 = 5 min). */

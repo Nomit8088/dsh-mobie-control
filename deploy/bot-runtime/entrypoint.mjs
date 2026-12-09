@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { b64urlEncode, isPlatformBase64url } from "../../packages/mobile-protocol/lib/index.js";
 import {
-  createBotRuntimeServer, createDeepSeekSearchBackend, createPublicUrlReader, loadBotRuntimeConfig,
+  createBotRuntimeServer, createDeepSeekSearchBackend, createPublicUrlReader, loadBotRuntimeConfig, startBotModelConfigPolling,
 } from "../../packages/bot-runtime/lib/index.js";
 
 function loadOrCreateNodeKeyPair(keyPath, autoInit) {
@@ -229,9 +229,11 @@ async function main() {
   }
 
   let shuttingDown = false;
+  let stopModelConfigPolling;
   const shutdown = async signal => {
     if (shuttingDown) return;
     shuttingDown = true;
+    stopModelConfigPolling?.();
     process.stderr.write(`[bot-runtime] received ${signal}, shutting down gracefully...\n`);
     try {
       await runtime.stop();
@@ -246,6 +248,16 @@ async function main() {
   process.once("SIGTERM", () => void shutdown("SIGTERM"));
 
   const listening = await runtime.start();
+  if (!shuttingDown) {
+    stopModelConfigPolling = startBotModelConfigPolling(configPath, runtime.modelCatalog, {
+      nodeId: config.nodeId,
+      platformId: config.platformId,
+      onError(stage) {
+        const message = stage === "read" ? "could not read the config file" : "invalid config identity, JSON or models list";
+        process.stderr.write(`[bot-runtime] model config reload skipped (${message})\n`);
+      },
+    });
+  }
   const enabledConnectors = [
     ...(cliOptions?.github ? ["github"] : []),
     ...(googleOptions ? ["google"] : []),

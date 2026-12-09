@@ -23,6 +23,7 @@ import {
   BOT_CAP_CTEAM_CONNECTION,
   BOT_CAP_DSH_DISPATCH,
   BOT_CAP_OBSIDIAN_CONNECTION,
+  BOT_CAP_MODEL_OPTIONS,
   BOT_CAP_REASONING,
   BOT_CAP_RECENT_HISTORY,
   BOT_CAP_SCHEDULES,
@@ -73,6 +74,7 @@ import {
   type BotHelloFrame,
   type TrustKeyset,
   type BotLease,
+  type BotModelOptions,
   type BotNodeCapabilitiesReport,
   type BotNodePolicySnapshot,
   type BotOfferFrame,
@@ -1012,13 +1014,7 @@ export class BotAdmissionController {
     if (permissions.search) capabilityPacks.push("search");
     if (permissions.browser) capabilityPacks.push("browser");
 
-    const modelReasoningEfforts: Record<string, readonly BotReasoningEffort[]> = {};
-    for (const model of effectiveModels) {
-      const efforts = this.#modelCatalog.getReasoningEfforts(model);
-      if (efforts && efforts.length > 0) {
-        modelReasoningEfforts[model] = efforts;
-      }
-    }
+    const modelReasoningEfforts = this.describeModelEfforts(effectiveModels);
 
     return {
       nodeId: this.#config.nodeId,
@@ -1034,6 +1030,36 @@ export class BotAdmissionController {
       permissions,
       capabilityPacks,
       quotas: resolveEffectiveQuotas(this.#config, accountPolicy.quotas),
+    };
+  }
+
+  getModelReasoningEfforts(model: string): readonly BotReasoningEffort[] | undefined {
+    return this.#modelCatalog.getReasoningEfforts(model);
+  }
+
+  private describeModelEfforts(models: readonly string[]): BotModelOptions["modelEfforts"] {
+    const entries: Array<[string, readonly BotReasoningEffort[]]> = [];
+    for (const model of models) {
+      const efforts = this.getModelReasoningEfforts(model);
+      if (efforts?.length) entries.push([model, efforts]);
+    }
+    return Object.fromEntries(entries);
+  }
+
+  describeModelOptions(bot: EffectiveBotDefinition, scope: BotActorScope, includeReasoning: boolean): BotModelOptions {
+    const { allowedModels, botId, accountId } = scope;
+    const selection = this.#ledger.getUserModelSelection(botId, accountId, allowedModels);
+    const modelEfforts = includeReasoning ? this.describeModelEfforts(allowedModels) : {};
+    const effort = selection?.reasoningEffort;
+    const { imageModels, attachmentMimeTypes } = this.describeChatFeatures(bot, scope);
+    return {
+      modelCatalog: allowedModels,
+      selectedModel: selection?.model ?? null,
+      modelEfforts,
+      selectedReasoningEffort: selection && effort && includeReasoning &&
+        this.getModelReasoningEfforts(selection.model)?.includes(effort) ? effort : null,
+      imageModels,
+      attachmentMimeTypes,
     };
   }
 
@@ -1485,6 +1511,7 @@ export class BotNodeHandshakeSession {
       policyExpiresAt: policyRes.policy.expiresAt,
       selectedModel,
       modelCatalog: [...scope.allowedModels],
+      ...(negotiatedCaps.includes(BOT_CAP_MODEL_OPTIONS) ? { modelOptions: true as const } : {}),
       capabilityPacks: [...scope.capabilityPacks],
       activeTurn,
       pendingConfirmations: pendingConfirmations.filter(item => {

@@ -53,6 +53,7 @@ import {
   parseBotMemoryListResponse,
   parseBotMemorySearchResponse,
   parseBotMemoryUpsertResponse,
+  parseBotModelOptions,
   parseBotObsidianConnectionRequest,
   parseBotObsidianConnectionResponse,
   parseBotPersonalMutation,
@@ -76,6 +77,7 @@ import {
   type AppBotDirectoryItem,
   type BotAccessRevokedReason,
   type BotAttachmentRef,
+  type BotChatAttachmentMimeType,
   type BotCliConnectionRequest,
   type BotCliConnectionResponse,
   type BotComputerContext,
@@ -160,7 +162,7 @@ import type { PlatformSessionRecord } from "../contracts/platform-session.ts";
 import { platformGenerationMatches } from "../contracts/platform-transport.ts";
 import type { KeyValueStore } from "../contracts/storage.ts";
 import type { PinnedTransport, PublicWssTransport } from "../contracts/transport.ts";
-import { connectBotSession, type BotConnectionHandle } from "../transport/bot-connection.ts";
+import { connectBotSession, supportsBotModelOptions, type BotConnectionHandle } from "../transport/bot-connection.ts";
 import { isBotAvatarAccessory, type BotAvatarAccessory } from "../theme/bot-appearance.ts";
 import {
   BotCache,
@@ -297,10 +299,15 @@ export interface ActiveBotSessionSnapshot {
   readonly pendingConfirmations: readonly BotConfirmationEntry[];
   readonly selectedModel: string | null;
   readonly modelCatalog: readonly string[];
-  /** Adjustable efforts per model id. Empty unless the connection negotiated the reasoning cap and sent the map. */
+  /** Adjustable efforts per model id from the handshake or a model options refresh. */
   readonly modelEfforts: Readonly<Record<string, readonly BotReasoningEffort[]>>;
   /** Stored effort for {@link selectedModel}. `null` means the model default. */
   readonly selectedReasoningEffort: BotReasoningEffort | null;
+  readonly imageModels: readonly string[];
+  /** Undefined when a legacy runtime did not advertise attachment types. */
+  readonly attachmentMimeTypes: readonly BotChatAttachmentMimeType[] | undefined;
+  readonly loadingModelOptions: boolean;
+  readonly modelOptionsError: string | null;
   readonly savingModel: boolean;
   readonly schedules: readonly BotSchedule[];
   readonly schedulesLoading: boolean;
@@ -630,6 +637,7 @@ export class BotStore {
   private personalJournal: Promise<void> = Promise.resolve();
   private connectAbort: AbortController | null = null;
   private connection: BotConnectionHandle | null = null;
+  private modelOptionsRequest = 0;
   private lastTrackedTurn: { turnId: string; lastSeq: number } | null = null;
   private computerActiveTurnId: string | null = null;
   private turnReplay: BotTurnReplay | null = null;
@@ -785,6 +793,10 @@ export class BotStore {
           selectedModel: null,
           modelEfforts: {},
           selectedReasoningEffort: null,
+          imageModels: [],
+          attachmentMimeTypes: undefined,
+          loadingModelOptions: false,
+          modelOptionsError: null,
           savingModel: false,
           revokedReason: null,
           lastError: registration ? "手机登记已更新，请重新连接" : "手机登记已失效",
@@ -1268,6 +1280,10 @@ export class BotStore {
       modelEfforts: {},
       selectedReasoningEffort: null,
       modelCatalog: dirEntry?.bot.allowedModels ? [...dirEntry.bot.allowedModels] : cachedEntry?.allowedModels ? [...cachedEntry.allowedModels] : [],
+      imageModels: [],
+      attachmentMimeTypes: undefined,
+      loadingModelOptions: false,
+      modelOptionsError: null,
       savingModel: false,
       schedules: [],
       schedulesLoading: false,
@@ -1327,6 +1343,9 @@ export class BotStore {
     this.updateActive(a => ({
       ...a,
       connectionState: isReconnect ? "reconnecting" : "connecting",
+      loadingModelOptions: false,
+      modelOptionsError: null,
+      savingModel: false,
       inFlightRequest: a.inFlightRequest ? { ...a.inFlightRequest, outcome: "unknown" } : null,
       turnRecovery: a.turnRecovery?.status === "checking" ? null : a.turnRecovery,
       loadingHistory: false,
@@ -1424,6 +1443,7 @@ export class BotStore {
       this.connection = conn;
       this.connectAbort = null;
       const ctx = conn.context;
+      const chatFeatures = ctx.negotiatedCaps.includes(BOT_CAP_CHAT_FEATURES) ? ctx.chatFeatures : undefined;
       const dirEntry = this.snapshot.bots.find(b => b.nodeId === nodeId && b.bot.botId === botId);
 
       this.updateActive(a => {
@@ -1450,6 +1470,8 @@ export class BotStore {
           selectedModel: ctx.selectedModel,
           modelCatalog: [...ctx.modelCatalog],
           ...contextReasoning(ctx),
+          imageModels: chatFeatures?.imageModels ?? [],
+          attachmentMimeTypes: chatFeatures?.attachmentMimeTypes,
           pendingConfirmations: ctx.pendingConfirmations.map(c => ({ confirmation: c, submitting: false })),
           computer: computerCtx,
           computerStateMode: computerCtx?.controlMode ?? null,
@@ -1667,6 +1689,9 @@ export class BotStore {
       ...a,
       connectionState: "offline",
       offlineReadOnly: a.messages.length > 0,
+      loadingModelOptions: false,
+      modelOptionsError: null,
+      savingModel: false,
       computer: null,
       computerStateMode: null,
       computerStateReason: null,
@@ -1695,6 +1720,9 @@ export class BotStore {
             ...active,
             connectionState: "revoked" as const,
             offlineReadOnly: false,
+            loadingModelOptions: false,
+            modelOptionsError: null,
+            savingModel: false,
             activeThreadId: null,
             threads: [],
             threadsLoading: false,
@@ -2086,14 +2114,14 @@ export class BotStore {
     if (!trimmed && attachments.length === 0) {
       return { ok: false, code: "protocol/args-invalid", message: "请输入内容或添加附件" };
     }
-    const features = conn.context.negotiatedCaps.includes(BOT_CAP_CHAT_FEATURES) ? conn.context.chatFeatures : undefined;
-    if (features && attachments.length > 0) {
-      if (attachments.some(attachment => !features.attachmentMimeTypes.some(mime => mime === attachment.mimeType))) {
+    const allowedMimeTypes = active.attachmentMimeTypes;
+    if (allowedMimeTypes && attachments.length > 0) {
+      if (attachments.some(attachment => !allowedMimeTypes.some(mime => mime === attachment.mimeType))) {
         return { ok: false, code: "attachment/mime-not-allowed", message: "此 Bot 无法读取其中的附件，请移除后重试。" };
       }
-      const turnModel = options.modelOverride ?? active.selectedModel ?? features.defaultModel;
+      const turnModel = options.modelOverride ?? active.selectedModel ?? conn.context.chatFeatures?.defaultModel;
       if (attachments.some(attachment => isBotChatImageMimeType(attachment.mimeType)) &&
-          !features.imageModels.some(model => model === turnModel)) {
+          !active.imageModels.some(model => model === turnModel)) {
         return { ok: false, code: "capability/unavailable", message: "当前模型只支持文字，请选择支持图片的模型。" };
       }
     }
@@ -2359,10 +2387,44 @@ export class BotStore {
     }
   }
 
+  async refreshModelOptions(): Promise<void> {
+    const conn = this.connection;
+    if (!conn || !supportsBotModelOptions(conn.context) || !this.isCurrentAuthorizedConnection(conn)
+      || this.snapshot.active?.savingModel) return;
+
+    const request = ++this.modelOptionsRequest;
+    const isCurrent = () => this.modelOptionsRequest === request && this.isCurrentAuthorizedConnection(conn);
+    this.updateActive(a => ({ ...a, loadingModelOptions: true, modelOptionsError: null }));
+    try {
+      const raw = await conn.rpc("bot/model/options", {});
+      if (!isCurrent()) return;
+      const options = parseBotModelOptions(raw);
+      if (!options) throw new Error("模型设置响应无效，请重试");
+      const hasReasoning = conn.context.negotiatedCaps.includes(BOT_CAP_REASONING);
+      this.updateActive(a => ({
+        ...a,
+        ...options,
+        modelEfforts: hasReasoning ? options.modelEfforts : {},
+        selectedReasoningEffort: hasReasoning ? options.selectedReasoningEffort : null,
+        loadingModelOptions: false,
+      }));
+    } catch (error) {
+      if (!isCurrent()) return;
+      this.updateActive(a => ({
+        ...a,
+        loadingModelOptions: false,
+        modelOptionsError: error instanceof BotError
+          ? humanizeBotRpcError(error.code, error.message)
+          : error instanceof Error ? error.message : "读取模型设置失败",
+      }));
+    }
+  }
+
   async setModel(model: string, reasoningEffort?: string): Promise<boolean> {
     const active = this.snapshot.active;
     const conn = this.connection;
-    if (!active || !conn || !conn.isOpen()) return false;
+    if (!active || !conn || !this.isCurrentAuthorizedConnection(conn)
+      || active.loadingModelOptions || active.modelOptionsError !== null || active.savingModel) return false;
     if (active.modelCatalog.length > 0 && !active.modelCatalog.includes(model)) {
       this.updateActive(a => ({ ...a, lastError: "所选模型不在该 Bot 的允许白名单内" }));
       return false;
@@ -2382,7 +2444,7 @@ export class BotStore {
         model,
         ...(effort === undefined ? {} : { reasoningEffort: effort }),
       })) as { model?: string; reasoningEffort?: unknown };
-      if (this.connection !== conn) return false;
+      if (!this.isCurrentAuthorizedConnection(conn)) return false;
       const applied = typeof res?.model === "string" && res.model !== "" ? res.model : model;
       this.updateActive(a => ({
         ...a,
@@ -2393,6 +2455,7 @@ export class BotStore {
       }));
       return true;
     } catch (error) {
+      if (!this.isCurrentAuthorizedConnection(conn)) return false;
       const botErr = error instanceof BotError ? error : null;
       this.updateActive(a => ({
         ...a,
@@ -2683,20 +2746,22 @@ export class BotStore {
 
   // ----- Phase 1 Personal Agent: Threads, Memory, Skills -----------------
 
-  private isCurrentCapabilityConnection(cap: string, expected?: BotConnectionHandle): boolean {
-    const conn = expected ?? this.connection;
+  private isCurrentAuthorizedConnection(conn: BotConnectionHandle): boolean {
     const active = this.snapshot.active;
-    return conn !== null
-      && this.connection === conn
+    return this.connection === conn
       && conn.isOpen()
       && active?.connectionState === "connected"
       && active.context === conn.context
-      && conn.context.negotiatedCaps.includes(cap)
       && this.registration?.registrationId === conn.context.registrationId
       && this.registration.epoch === conn.context.authEpoch.registration
       && this.owner !== null
       && sameSession(this.owner, this.options.account.getAuthorizedSession())
       && platformGenerationMatches(conn.generation, this.options.account.currentGeneration());
+  }
+
+  private isCurrentCapabilityConnection(cap: string, expected?: BotConnectionHandle): boolean {
+    const conn = expected ?? this.connection;
+    return conn !== null && conn.context.negotiatedCaps.includes(cap) && this.isCurrentAuthorizedConnection(conn);
   }
 
   private persistActiveThreads(threads: readonly BotThreadSummary[], activeThreadId?: string): void {
@@ -3438,7 +3503,7 @@ export class BotStore {
     if (!conn || !conn.isOpen()) {
       throw new BotError("transport/internal", "未连接到 Bot 节点");
     }
-    const allowedMimeTypes = conn.context.chatFeatures?.attachmentMimeTypes ?? BOT_ALLOWED_ATTACHMENT_MIME_TYPES;
+    const allowedMimeTypes = this.snapshot.active?.attachmentMimeTypes ?? BOT_ALLOWED_ATTACHMENT_MIME_TYPES;
     if (!allowedMimeTypes.some(mime => mime === input.mimeType)) {
       throw new BotError("attachment/mime-not-allowed", `不支持的附件类型：${input.mimeType}`);
     }

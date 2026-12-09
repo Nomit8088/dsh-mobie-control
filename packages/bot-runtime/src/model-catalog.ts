@@ -1,15 +1,18 @@
 import { createHash } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import {
   BOT_MAX_MODELS_PER_NODE,
+  BOT_MODEL_INPUT_MODALITIES,
+  BOT_REASONING_EFFORTS,
   botCanonicalJson,
   parseBotModelMetadata,
-  type BotModelInputModality,
   type BotModelMetadata,
   type BotReasoningEffort,
 } from "@dsh-mobile/protocol";
 import {
   normalizeStaticModelEntries,
   resolveProviderCredentials,
+  type BotModelConfigEntry,
   type BotModelProviderConfig,
   type BotRuntimeConfig,
 } from "./config.ts";
@@ -51,7 +54,33 @@ function filterModelId(
   return true;
 }
 
-function extractRawModelEntries(payload: unknown): Array<{ id: string; displayName?: string }> {
+type DiscoveredModelEntry = Pick<BotModelMetadata, "id" | "displayName" | "reasoningEfforts"> &
+  Partial<Pick<BotModelMetadata, "inputModalities">>;
+
+function discoverCapabilities(entry: Record<string, unknown>): Partial<DiscoveredModelEntry> {
+  const input = (entry.modalities as { input?: unknown } | undefined)?.input;
+  const inputModalities = BOT_MODEL_INPUT_MODALITIES.filter(modality =>
+    modality === "text" || (Array.isArray(input) && input.includes(modality)));
+  const reasoningEfforts = new Set<BotReasoningEffort>();
+  if (entry.reasoning !== false) {
+    if (Array.isArray(entry.reasoning_levels)) {
+      for (const value of entry.reasoning_levels) {
+        const effort = BOT_REASONING_EFFORTS.find(candidate => candidate === value);
+        if (effort !== undefined) reasoningEfforts.add(effort);
+      }
+    }
+    if (reasoningEfforts.size === 0 && Array.isArray(entry.supported_reasoning_levels)) {
+      for (const value of entry.supported_reasoning_levels) {
+        const level: unknown = value?.effort;
+        const effort = BOT_REASONING_EFFORTS.find(candidate => candidate === level);
+        if (effort !== undefined) reasoningEfforts.add(effort);
+      }
+    }
+  }
+  return { inputModalities, ...(reasoningEfforts.size ? { reasoningEfforts: [...reasoningEfforts] } : {}) };
+}
+
+function extractRawModelEntries(payload: unknown, includeCapabilities: boolean): DiscoveredModelEntry[] {
   let list: unknown[] | null = null;
   if (Array.isArray(payload)) {
     list = payload;
@@ -62,7 +91,7 @@ function extractRawModelEntries(payload: unknown): Array<{ id: string; displayNa
   }
   if (!list) return [];
 
-  const out: Array<{ id: string; displayName?: string }> = [];
+  const out: DiscoveredModelEntry[] = [];
   for (const item of list) {
     if (typeof item === "string" && item.trim().length > 0) {
       out.push({ id: item.trim() });
@@ -80,7 +109,11 @@ function extractRawModelEntries(payload: unknown): Array<{ id: string; displayNa
           : typeof rec.name === "string" && rec.name.trim() && rec.name.trim() !== rawId
             ? rec.name.trim()
             : undefined;
-    out.push({ id: rawId, ...(rawName ? { displayName: rawName } : {}) });
+    out.push({
+      ...(includeCapabilities ? discoverCapabilities(rec) : {}),
+      id: rawId,
+      ...(rawName ? { displayName: rawName } : {}),
+    });
   }
   return out;
 }
@@ -95,6 +128,20 @@ function modelsEndpointForProvider(
   return trimmed.endsWith("/models") ? trimmed : `${trimmed}/models`;
 }
 
+interface StaticModelEntry {
+  readonly model: BotModelMetadata;
+  readonly overridesInputModalities: boolean;
+  readonly overridesProviderId: boolean;
+}
+
+function staticModelsById(models: readonly BotModelConfigEntry[] | undefined): Map<string, StaticModelEntry> {
+  return new Map(normalizeStaticModelEntries(models).map((model, index) => [model.id, {
+    model,
+    overridesInputModalities: models?.[index]?.inputModalities !== undefined,
+    overridesProviderId: models?.[index]?.providerId !== undefined,
+  }]));
+}
+
 /**
  * Maintains this node's live model pool by merging manually configured `config.models`
  * with models dynamically discovered from OpenAI-compatible providers (such as Magpie's
@@ -106,14 +153,14 @@ export class BotModelCatalogManager {
   readonly #fetch: typeof fetch;
   readonly #onChanged?: (models: readonly BotModelMetadata[]) => void;
   readonly #onError?: (providerId: string, error: unknown) => void;
-  readonly #staticEntries: readonly BotModelMetadata[];
-  readonly #staticById: ReadonlyMap<string, BotModelMetadata>;
+  #staticById: ReadonlyMap<string, StaticModelEntry>;
   readonly #discoveredByProvider = new Map<string, readonly BotModelMetadata[]>();
+  readonly #discoveringByProvider = new Map<string, Promise<boolean>>();
+  #discoveryAbort = new AbortController();
   #merged: readonly BotModelMetadata[] = [];
   #byId = new Map<string, BotModelMetadata>();
   #digest = "";
   #timers: NodeJS.Timeout[] = [];
-  #stopped = false;
 
   constructor(options: BotModelCatalogOptions) {
     this.#config = options.config;
@@ -121,8 +168,7 @@ export class BotModelCatalogManager {
     this.#fetch = options.fetch ?? globalThis.fetch;
     this.#onChanged = options.onChanged;
     this.#onError = options.onError;
-    this.#staticEntries = normalizeStaticModelEntries(options.config.models);
-    this.#staticById = new Map(this.#staticEntries.map(m => [m.id, m]));
+    this.#staticById = staticModelsById(options.config.models);
     this.rebuild(false);
   }
 
@@ -150,6 +196,12 @@ export class BotModelCatalogManager {
     return this.#digest;
   }
 
+  /** Replace the complete local models list. On validation failure the current catalog stays active. */
+  replaceStaticModels(models: readonly BotModelConfigEntry[] | undefined): boolean {
+    this.#staticById = staticModelsById(models);
+    return this.rebuild(true);
+  }
+
   private discoveryProviders(): Array<[string, BotModelProviderConfig]> {
     if (!this.#config.providers) return [];
     return Object.entries(this.#config.providers).filter(([, p]) => p.discoverModels === true);
@@ -163,29 +215,23 @@ export class BotModelCatalogManager {
       for (const discovered of models) {
         if (mergedMap.size >= BOT_MAX_MODELS_PER_NODE) break;
         const override = this.#staticById.get(discovered.id);
-        if (override) {
-          const combined: BotModelMetadata = {
-            id: discovered.id,
-            ...(override.displayName ?? discovered.displayName
-              ? { displayName: override.displayName ?? discovered.displayName }
-              : {}),
-            ...(override.providerId ?? discovered.providerId
-              ? { providerId: override.providerId ?? discovered.providerId }
-              : {}),
-            inputModalities: override.inputModalities,
-            ...(override.reasoningEfforts ? { reasoningEfforts: override.reasoningEfforts } : {}),
-            source: "discovered",
-          };
-          const parsed = parseBotModelMetadata(combined);
-          if (parsed) mergedMap.set(parsed.id, parsed);
-        } else {
+        if (!override) {
           mergedMap.set(discovered.id, discovered);
+          continue;
         }
+        // Each overridden field and each discovered field has already passed protocol validation.
+        mergedMap.set(discovered.id, {
+          ...discovered,
+          ...(override.model.displayName !== undefined ? { displayName: override.model.displayName } : {}),
+          ...(override.overridesProviderId ? { providerId: override.model.providerId } : {}),
+          ...(override.overridesInputModalities ? { inputModalities: override.model.inputModalities } : {}),
+          ...(override.model.reasoningEfforts !== undefined ? { reasoningEfforts: override.model.reasoningEfforts } : {}),
+        });
       }
     }
 
     // 2. Add any statically configured models not returned by discovery.
-    for (const staticEntry of this.#staticEntries) {
+    for (const { model: staticEntry } of this.#staticById.values()) {
       if (mergedMap.has(staticEntry.id)) continue;
       if (mergedMap.size >= BOT_MAX_MODELS_PER_NODE) break;
       mergedMap.set(staticEntry.id, staticEntry);
@@ -203,7 +249,17 @@ export class BotModelCatalogManager {
     return changed;
   }
 
-  async discoverProvider(
+  discoverProvider(key: string, provider: BotModelProviderConfig, signal?: AbortSignal): Promise<boolean> {
+    const pending = this.#discoveringByProvider.get(key);
+    if (pending) return pending;
+    const refresh = this.fetchDiscoveredModels(key, provider, signal).finally(() => {
+      if (this.#discoveringByProvider.get(key) === refresh) this.#discoveringByProvider.delete(key);
+    });
+    this.#discoveringByProvider.set(key, refresh);
+    return refresh;
+  }
+
+  private async fetchDiscoveredModels(
     key: string,
     provider: BotModelProviderConfig,
     signal?: AbortSignal,
@@ -222,7 +278,9 @@ export class BotModelCatalogManager {
     }
 
     const timeout = AbortSignal.timeout(DISCOVERY_TIMEOUT_MS);
-    const combinedSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+    const lifecycle = this.#discoveryAbort.signal;
+    const combinedSignal = AbortSignal.any(signal ? [lifecycle, signal, timeout] : [lifecycle, timeout]);
+    combinedSignal.throwIfAborted();
     const response = await this.#fetch(endpoint, {
       method: "GET",
       headers,
@@ -237,7 +295,7 @@ export class BotModelCatalogManager {
       throw new Error(`model discovery response too large from ${providerId}`);
     }
     const parsedJson = JSON.parse(text) as unknown;
-    const rawEntries = extractRawModelEntries(parsedJson);
+    const rawEntries = extractRawModelEntries(parsedJson, provider.discoverModelCapabilities === true);
     const discovered: BotModelMetadata[] = [];
     const seen = new Set<string>();
     const prefix = `${providerId}/`;
@@ -246,12 +304,12 @@ export class BotModelCatalogManager {
       const fullId = entry.id.startsWith(prefix) ? entry.id : `${prefix}${entry.id}`;
       if (seen.has(fullId)) continue;
       if (!filterModelId(entry.id, fullId, provider.includeModels, provider.excludeModels)) continue;
-      const modalities: readonly BotModelInputModality[] = ["text"];
       const valid = parseBotModelMetadata({
         id: fullId,
         ...(entry.displayName && entry.displayName.length <= 80 ? { displayName: entry.displayName } : {}),
         providerId,
-        inputModalities: modalities,
+        inputModalities: entry.inputModalities ?? ["text"],
+        ...(entry.reasoningEfforts === undefined ? {} : { reasoningEfforts: entry.reasoningEfforts }),
         source: "discovered",
       });
       if (!valid) continue;
@@ -260,6 +318,7 @@ export class BotModelCatalogManager {
       if (discovered.length >= BOT_MAX_MODELS_PER_NODE) break;
     }
 
+    combinedSignal.throwIfAborted();
     this.#discoveredByProvider.set(key, discovered);
     return this.rebuild(true);
   }
@@ -271,7 +330,7 @@ export class BotModelCatalogManager {
         try {
           await this.discoverProvider(key, provider, signal);
         } catch (error) {
-          this.#onError?.(provider.providerId || key, error);
+          if (!signal?.aborted) this.#onError?.(provider.providerId || key, error);
         }
       }),
     );
@@ -279,19 +338,20 @@ export class BotModelCatalogManager {
   }
 
   async start(): Promise<void> {
-    this.#stopped = false;
+    if (this.#discoveryAbort.signal.aborted) this.#discoveryAbort = new AbortController();
+    const lifecycle = this.#discoveryAbort.signal;
     const providers = this.discoveryProviders();
     if (providers.length === 0) return;
 
-    await this.refreshNow();
-    if (this.#stopped) return;
+    await this.refreshNow(lifecycle);
+    if (lifecycle.aborted) return;
 
     for (const [key, provider] of providers) {
       const intervalMs = provider.discoveryIntervalMs ?? DEFAULT_DISCOVERY_INTERVAL_MS;
       const timer = setInterval(() => {
-        if (this.#stopped) return;
+        if (this.#discoveringByProvider.has(key)) return;
         void this.discoverProvider(key, provider).catch(error => {
-          this.#onError?.(provider.providerId || key, error);
+          if (!lifecycle.aborted) this.#onError?.(provider.providerId || key, error);
         });
       }, intervalMs);
       timer.unref?.();
@@ -300,8 +360,64 @@ export class BotModelCatalogManager {
   }
 
   stop(): void {
-    this.#stopped = true;
+    this.#discoveryAbort.abort();
+    this.#discoveringByProvider.clear();
     for (const timer of this.#timers) clearInterval(timer);
     this.#timers = [];
   }
+}
+
+interface BotModelConfigPollingOptions {
+  readonly nodeId: string;
+  readonly platformId: string;
+  readonly intervalMs?: number;
+  readonly onError?: (stage: "read" | "validate") => void;
+}
+
+/** Polls the configured file by path so updates work across bind mounts and atomic renames. */
+export function startBotModelConfigPolling(
+  filePath: string,
+  catalog: BotModelCatalogManager,
+  options: BotModelConfigPollingOptions,
+): () => void {
+  let active = true;
+  let polling = false;
+  let readFailed = false;
+  let lastReadDigest: string | undefined;
+  const poll = async () => {
+    if (!active || polling) return;
+    polling = true;
+    try {
+      const source = await readFile(filePath, "utf8").catch(() => undefined);
+      if (!active) return;
+      if (source === undefined) {
+        if (!readFailed) options.onError?.("read");
+        readFailed = true;
+        return;
+      }
+      readFailed = false;
+      const digest = createHash("sha256").update(source).digest("hex");
+      if (digest === lastReadDigest) return;
+      lastReadDigest = digest;
+      try {
+        const config = JSON.parse(source) as Pick<BotRuntimeConfig, "nodeId" | "platformId" | "models"> | null;
+        if (config?.nodeId !== options.nodeId || config.platformId !== options.platformId) {
+          throw new TypeError("Bot config does not match the running node");
+        }
+        catalog.replaceStaticModels(config.models);
+      } catch {
+        // The file can contain provider secrets, which JSON parse errors may include.
+        options.onError?.("validate");
+      }
+    } finally {
+      polling = false;
+    }
+  };
+  const timer = setInterval(() => void poll(), options.intervalMs ?? 5_000);
+  timer.unref();
+  void poll();
+  return () => {
+    active = false;
+    clearInterval(timer);
+  };
 }

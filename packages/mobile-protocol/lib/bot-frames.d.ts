@@ -1,5 +1,5 @@
 /** Bot WebSocket handshake, RPC frames, and event encoding. */
-import { type BotAttachmentRef, type BotAuthEpoch, type BotBinding, type BotConfirmDecision, type BotContextV1, type BotDeliverableSummary, type BotHandshakeChallenge, type BotHandshakeRejectCode, type BotPendingConfirmation, type BotReasoningEffort, type BotResult, type BotSha256Hex, type BotSigned, type BotTurnTerminalStatus, type BotTurnUsage, type BotVerify, type BotWireError } from "./bot-contracts.ts";
+import { type BotAttachmentRef, type BotAuthEpoch, type BotBinding, type BotChatFeatures, type BotConfirmDecision, type BotContextV1, type BotDeliverableSummary, type BotHandshakeChallenge, type BotHandshakeRejectCode, type BotPendingConfirmation, type BotReasoningEffort, type BotResult, type BotSha256Hex, type BotSigned, type BotTurnTerminalStatus, type BotTurnUsage, type BotVerify, type BotWireError } from "./bot-contracts.ts";
 import { type BotPersonalSettingsSetArgs } from "./bot-personal.ts";
 import { type BotMemoryChangeEvent, type BotMemoryClearArgs, type BotMemoryDeleteArgs, type BotMemoryListArgs, type BotMemorySearchArgs, type BotMemoryUpsertArgs } from "./bot-memory.ts";
 import { type BotThreadClearArgs, type BotThreadCreateArgs, type BotThreadDeleteArgs, type BotThreadListArgs, type BotThreadUpdateArgs } from "./bot-threads.ts";
@@ -98,6 +98,14 @@ export interface BotConfirmRespondArgs {
     readonly argsDigest: string;
     readonly decision: BotConfirmDecision;
 }
+export interface BotModelOptions {
+    readonly modelCatalog: readonly string[];
+    readonly selectedModel: string | null;
+    readonly modelEfforts: Readonly<Record<string, readonly BotReasoningEffort[]>>;
+    readonly selectedReasoningEffort: BotReasoningEffort | null;
+    readonly imageModels: readonly string[];
+    readonly attachmentMimeTypes: BotChatFeatures["attachmentMimeTypes"];
+}
 export interface BotModelSetArgs {
     readonly model: string;
     /** Requires {@link BOT_CAP_REASONING}. Omitted selects the model default. */
@@ -163,6 +171,7 @@ export interface BotRpcArgsMap extends BotGroupRpcArgsMap {
     "bot/turn/status": BotTurnStatusArgs;
     "bot/history": BotHistoryArgs;
     "bot/confirm/respond": BotConfirmRespondArgs;
+    "bot/model/options": Record<string, never>;
     "bot/model/set": BotModelSetArgs;
     "bot/personal/settings/get": Record<string, never>;
     "bot/personal/settings/set": BotPersonalSettingsSetArgs;
@@ -330,6 +339,7 @@ export interface BotAppProofVerifyContext {
  * device public key and expected handshake challenge, rejecting replays.
  */
 export declare function verifyBotAppProof(value: unknown, context: BotAppProofVerifyContext): BotResult<BotSigned<"app-proof">, BotHandshakeRejectCode>;
+export declare function parseBotModelOptions(value: unknown): BotModelOptions | null;
 export declare function parseBotContextV1(value: unknown): BotContextV1 | null;
 export declare function parseBotHandshakeFrame(value: unknown): BotHandshakeFrame | null;
 export declare function isBotRpcMethod(method: unknown): method is BotRpcMethod;

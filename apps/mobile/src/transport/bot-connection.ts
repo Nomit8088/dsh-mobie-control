@@ -30,6 +30,7 @@ import {
   BOT_CAP_MCP_CONNECTIONS,
   BOT_CAP_MAIL_CONNECTION,
   BOT_CAP_MEMORY,
+  BOT_CAP_MODEL_OPTIONS,
   BOT_CAP_OBSIDIAN_CONNECTION,
   BOT_CAP_PERSONAL_SETTINGS,
   BOT_CAP_REASONING,
@@ -100,6 +101,7 @@ export const BOT_CLIENT_CAPS = [
   BOT_CAP_CONFIRMATIONS,
   BOT_CAP_PERSONAL_SETTINGS,
   BOT_CAP_REASONING,
+  BOT_CAP_MODEL_OPTIONS,
   BOT_CAP_RECENT_HISTORY,
   BOT_CAP_GOOGLE_CONNECTION,
   BOT_CAP_CLI_CONNECTORS,
@@ -118,6 +120,10 @@ export const BOT_CLIENT_CAPS = [
   BOT_CAP_AGENT_PROFILE,
   BOT_CAP_SKILLS,
 ] as const;
+
+export function supportsBotModelOptions(context: BotContextV1 | null | undefined): boolean {
+  return context?.modelOptions === true && context.negotiatedCaps.includes(BOT_CAP_MODEL_OPTIONS);
+}
 
 const DEFAULT_HANDSHAKE_TIMEOUT_MS = 20_000;
 const DEFAULT_RPC_TIMEOUT_MS = 30_000;

@@ -28,6 +28,7 @@ import {
   BOT_CAP_GITLAB_CONNECTION,
   BOT_CAP_GOOGLE_CONNECTION,
   BOT_CAP_GROUPS,
+  BOT_CAP_MODEL_OPTIONS,
   BOT_CAP_OBSIDIAN_CONNECTION,
   BOT_CAP_REASONING,
   BOT_CAP_RECENT_HISTORY,
@@ -180,6 +181,7 @@ async function createBotTestHarness(t, options = {}) {
         assert.ok(frame && frame.t === "bot/offer", "first frame must be valid bot/offer");
         expectedOffer = frame;
         if (google.cap) assert.ok(frame.caps.includes(BOT_CAP_GOOGLE_CONNECTION));
+        if (options.modelOptions) assert.ok(frame.caps.includes(BOT_CAP_MODEL_OPTIONS));
         const offerDigest = computeBotOfferDigest(frame, sha256Hex);
         const now = Date.now();
         issuedChallenge = {
@@ -261,6 +263,7 @@ async function createBotTestHarness(t, options = {}) {
             negotiatedCaps: [BOT_CAP_CORE, BOT_CAP_SEARCH, BOT_CAP_SCHEDULES, BOT_CAP_ATTACHMENTS, BOT_CAP_CONFIRMATIONS,
               ...(reasoning.cap ? [BOT_CAP_REASONING] : []), ...(google.cap ? [BOT_CAP_GOOGLE_CONNECTION] : []),
               ...(options.chatFeatures ? [BOT_CAP_CHAT_FEATURES] : []),
+              ...(options.modelOptions ? [BOT_CAP_MODEL_OPTIONS] : []),
                ...(options.turnStatus ? [BOT_CAP_TURN_STATUS] : []),
                ...(options.historyPages ? [BOT_CAP_RECENT_HISTORY] : []), ...(options.appConnections?.caps ?? []),
                 ...(groups ? [BOT_CAP_GROUPS] : [])],
@@ -269,6 +272,7 @@ async function createBotTestHarness(t, options = {}) {
              ...(options.historyPages ? { recentHistory: true } : {}),
              ...(options.turnStatus === "supported" ? { turnStatus: true } : {}),
             ...(google.marker ? { googleConnection: true } : {}),
+            ...(options.modelOptions?.marker ? { modelOptions: true } : {}),
             ...(options.chatFeatures ? { chatFeatures: options.chatFeatures } : {}),
             limits: {
               maxFrameBytes: BOT_DEFAULT_LIMITS.maxFrameBytes,
@@ -351,6 +355,10 @@ async function createBotTestHarness(t, options = {}) {
         case "bot/schedule/delete":
           schedules = schedules.filter(s => s.scheduleId !== clientFrame.args.scheduleId);
           return replyOk({ ok: true });
+        case "bot/model/options":
+          return options.modelOptions?.handle
+            ? options.modelOptions.handle(replyOk)
+            : replyErr("protocol/unknown-method", "model options unavailable");
         case "bot/model/set":
           if (!modelCatalog.includes(clientFrame.args.model)) {
             return replyErr("model/not-allowed", "模型不在白名单中");
@@ -1314,9 +1322,14 @@ test("BotStore keeps reasoning efforts only when the cap is negotiated and the f
   assert.equal(none.store.getSnapshot().active?.selectedReasoningEffort, null);
 
   // An older runtime may echo the cap without the fields: no effort UI, and an effort is never sent.
-  const capOnly = await createBotTestHarness(t, { reasoning: { cap: true, fields: false } });
+  const capOnly = await createBotTestHarness(t, {
+    reasoning: { cap: true, fields: false }, modelOptions: { marker: false },
+  });
   await capOnly.store.openBot(capOnly.nodeId, capOnly.botId);
   assert.equal(capOnly.store.getSnapshot().active?.connectionState, "connected");
+  assert.ok(capOnly.store.getSnapshot().active?.context?.negotiatedCaps.includes(BOT_CAP_MODEL_OPTIONS));
+  await capOnly.store.refreshModelOptions();
+  assert.equal(capOnly.rpcCalls.some(call => call.method === "bot/model/options"), false);
   assert.deepEqual(capOnly.store.getSnapshot().active?.modelEfforts, {});
   assert.equal(await capOnly.store.setModel("deepseek-reasoner", "high"), false);
   assert.equal(capOnly.rpcCalls.filter(call => call.method === "bot/model/set").length, 0);
@@ -1363,6 +1376,86 @@ test("BotStore sends reasoningEffort when negotiated, tracks the response, and r
   assert.equal(await h.store.setModel("deepseek-reasoner", "low"), true);
   assert.equal(await h.store.setModel("deepseek-chat"), true);
   assert.equal(h.store.getSnapshot().active?.selectedReasoningEffort, null);
+});
+
+test("BotStore refreshes model choices and attachment capabilities on the active socket", async t => {
+  const refreshed = {
+    modelCatalog: ["deepseek-reasoner"], selectedModel: "deepseek-reasoner",
+    modelEfforts: { "deepseek-reasoner": ["none", "max"] }, selectedReasoningEffort: "none",
+    imageModels: ["deepseek-reasoner"], attachmentMimeTypes: ["text/plain", "image/png"],
+  };
+  let reply = { ...refreshed, imageModels: ["unknown-model"] };
+  const h = await createBotTestHarness(t, {
+    reasoning: { cap: true, fields: true },
+    chatFeatures: {
+      webSearch: "unconfigured", webRead: "available", defaultModel: "deepseek-chat",
+      imageModels: [], attachmentMimeTypes: ["text/plain"],
+    },
+    modelOptions: { marker: true, handle: send => send(reply) },
+  });
+  await h.store.openBot(h.nodeId, h.botId);
+  const active = () => h.store.getSnapshot().active;
+  const context = active().context;
+  const image = { fileName: "image.png", mimeType: "image/png", bytes: new Uint8Array([1, 2, 3]) };
+  await assert.rejects(h.store.uploadAttachment(image), { code: "attachment/mime-not-allowed" });
+
+  await h.store.refreshModelOptions();
+  assert.equal(active().loadingModelOptions, false);
+  assert.ok(active().modelOptionsError);
+  assert.equal(active().selectedModel, "deepseek-chat");
+  assert.deepEqual(active().attachmentMimeTypes, ["text/plain"]);
+
+  reply = refreshed;
+  await h.store.refreshModelOptions();
+  assert.equal(active().modelOptionsError, null);
+  assert.equal(active().context, context, "the authenticated context and its chat defaults should remain intact");
+  for (const [key, value] of Object.entries(refreshed)) assert.deepEqual(active()[key], value, key);
+  assert.deepEqual(h.rpcCalls.filter(call => call.method === "bot/model/options").map(call => call.args), [{}, {}]);
+  assert.equal(await h.store.setModel("deepseek-reasoner", "max"), true);
+  const attachment = await h.store.uploadAttachment(image);
+  h.setTurnHandler((_ws, _frame, send) => send({ turnId: "image_refresh", status: "completed" }));
+  assert.equal((await h.store.sendMessage("Read this image", { attachments: [attachment] })).ok, true);
+});
+
+test("BotStore discards model option replies superseded by a refresh, model save, or generation change", async t => {
+  const sendReplies = [];
+  const h = await createBotTestHarness(t, {
+    reasoning: { cap: true, fields: true },
+    modelOptions: { marker: true, handle: send => sendReplies.push(send) },
+  });
+  await h.store.openBot(h.nodeId, h.botId);
+  const active = () => h.store.getSnapshot().active;
+  const initialOptions = {
+    modelCatalog: ["deepseek-chat", "deepseek-reasoner"], selectedModel: "deepseek-chat",
+    modelEfforts: {}, selectedReasoningEffort: null, imageModels: [], attachmentMimeTypes: [],
+  };
+  const older = h.store.refreshModelOptions();
+  await waitFor(() => sendReplies.length === 1);
+  assert.equal(active().loadingModelOptions, true);
+  assert.equal(await h.store.setModel("deepseek-reasoner", "high"), false);
+  assert.equal(h.rpcCalls.some(call => call.method === "bot/model/set"), false);
+
+  const newer = h.store.refreshModelOptions();
+  await waitFor(() => sendReplies.length === 2);
+  sendReplies[1]({ ...initialOptions, modelEfforts: { "deepseek-reasoner": ["max"] } });
+  await newer;
+  assert.equal(active().loadingModelOptions, false);
+  assert.equal(await h.store.setModel("deepseek-reasoner", "max"), true);
+  sendReplies[0](initialOptions);
+  await older;
+  assert.equal(active().selectedModel, "deepseek-reasoner");
+  assert.equal(active().selectedReasoningEffort, "max");
+  assert.deepEqual(active().modelEfforts, { "deepseek-reasoner": ["max"] });
+
+  const retired = h.store.refreshModelOptions();
+  await waitFor(() => sendReplies.length === 3);
+  h.bumpGeneration();
+  sendReplies[2](initialOptions);
+  await retired;
+  assert.equal(active().selectedModel, "deepseek-reasoner");
+  assert.deepEqual(active().modelEfforts, { "deepseek-reasoner": ["max"] });
+  await h.store.reconnectActive();
+  assert.equal(active().loadingModelOptions, false);
 });
 
 test("group route recovers snapshot and speaker approval without replacing personal Bot or replaying sends", async t => {

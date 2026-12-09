@@ -1837,6 +1837,19 @@ open ──断线/后台──> (保留于 bridge 注册表；重连后 pending/
 
 ---
 
+## Bot 模型选项协议
+
+已认证的 `/bot/v1` 连接同时获得 `bot/v1/model-options` 和 `bot/accepted.context.modelOptions: true` 后，App 可以调用 `bot/model/options`。参数为 `{}`。设备、账号、Bot 和模型授权沿用连接准入与当前签名策略复核。旧节点可能回显未知能力名，客户端同时检查握手标记。
+
+| 响应字段 | 含义 |
+| --- | --- |
+| `modelCatalog` | 当前连接获准使用的完整模型 ID 列表。 |
+| `selectedModel` | Bot 和账号已保存的模型偏好。`null` 表示采用账号默认模型。 |
+| `modelEfforts`、`selectedReasoningEffort` | 可选档位映射及已保存且仍有效的档位。`null` 表示采用模型默认档位。未协商 `bot/v1/reasoning` 时返回空映射和 `null`。 |
+| `imageModels`、`attachmentMimeTypes` | 当前支持图片输入的模型与节点接受的附件类型。 |
+
+App 使用现有 `bot/model/set` 写入选择。节点用当前模型目录校验档位。已被移除的已保存档位在下一回合按模型默认值执行。图片能力以及下一回合使用的思考档位在 Bot 节点解析。[协议类型与校验](../../packages/mobile-protocol/src/bot-frames.ts) · [模型目录与热更新](../../deploy/bot-runtime/README.md#模型目录与热更新)
+
 ## Bot 应用连接器协议
 
 Phase 2 在 `/bot/v1` 增加三个可选能力。App 同时检查 `negotiatedCaps` 和 `bot/accepted.context` 中对应的 `true` 字段才调用管理 RPC。节点仅在双方协商成功且配置和账号权限满足时发送这些字段。缺失字段按不可用处理，旧 App 继续收到原上下文形状。

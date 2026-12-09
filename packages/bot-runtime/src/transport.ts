@@ -5,6 +5,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { WebSocket, WebSocketServer, type RawData } from "ws";
 import {
   BOT_CAP_COMPUTER,
+  BOT_CAP_MODEL_OPTIONS,
   BOT_CAP_PERSONAL_SETTINGS,
   BOT_CAP_REASONING,
   BOT_CAP_SCHEDULES,
@@ -1662,6 +1663,15 @@ export class BotWssServer {
           value = { accepted: true, confirmId: frame.args.confirmId };
           break;
         }
+        case "bot/model/options": {
+          if (session.context.modelOptions !== true || !session.context.negotiatedCaps.includes(BOT_CAP_MODEL_OPTIONS)) {
+            throw new BotError("capability/unavailable", "model options were not negotiated");
+          }
+          const bot = this.#admission.getBotConfig(session.botId);
+          if (!bot) throw new BotError("capability/unavailable", "此 Bot 的模型选项暂不可用");
+          value = this.#admission.describeModelOptions(bot, session.scope, session.context.negotiatedCaps.includes(BOT_CAP_REASONING));
+          break;
+        }
         case "bot/model/set": {
           const { reasoningEffort } = frame.args;
           if (reasoningEffort !== undefined) {
@@ -1670,7 +1680,7 @@ export class BotWssServer {
             }
             // A model outside the allowlist is reported by the ledger as turn/model-not-allowed.
             if (session.scope.allowedModels.includes(frame.args.model) &&
-                !session.scope.modelReasoningEfforts?.[frame.args.model]?.includes(reasoningEffort)) {
+                !this.#admission.getModelReasoningEfforts(frame.args.model)?.includes(reasoningEffort)) {
               throw new BotError("protocol/args-invalid", "reasoningEffort is not offered for this model");
             }
           }

@@ -37,6 +37,7 @@ export const BOT_CAP_RECENT_HISTORY = "bot/v1/recent-history";
  * context as an exact record).
  */
 export const BOT_CAP_REASONING = "bot/v1/reasoning";
+export const BOT_CAP_MODEL_OPTIONS = "bot/v1/model-options";
 /**
  * Optional. When negotiated, `bot/personal/settings/{get,set}` supports extended agent profile fields
  * (`personaPreset`, `memoryEnabled`, `inheritAccountMemory`, `disabledSkillIds`) and 8,000-char instructions.

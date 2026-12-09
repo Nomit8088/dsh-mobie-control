@@ -41,6 +41,7 @@ import {
   type BotAttachmentRef,
   type BotComputerExecPolicy,
   type BotConnectorHint,
+  type BotContextV1,
   type BotDshDispatchReceipt,
   type BotMemoryScope,
   type BotWebFeatureState,
@@ -66,6 +67,7 @@ import type { BotLoadedDeliverable, BotStoreSnapshot } from "../store/bot-store.
 import { isBotDshTool } from "../store/bot-dsh-view.ts";
 import { resolveBotAppearance } from "../theme/bot-appearance.ts";
 import { useTheme } from "../theme/ThemeProvider.tsx";
+import { supportsBotModelOptions } from "../transport/bot-connection.ts";
 import { ChatAvatar } from "../ui/brand/ChatAvatar.tsx";
 import { AttachmentDock } from "../ui/codex/AttachmentDock.tsx";
 import { BotAvatar } from "../ui/codex/BotAvatar.tsx";
@@ -317,7 +319,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
   const attachments = useMemo(() => attachmentDrafts.flatMap(item => item.ref ? [item.ref] : []), [attachmentDrafts]);
   const hasFailedAttachment = attachmentDrafts.some(item => item.upload?.status === "failed");
   const [attachmentSheetOpen, setAttachmentSheetOpen] = useState(false);
-  const [modelPickerOpen, setModelPickerOpen] = useState(false);
+  const [modelPickerContext, setModelPickerContext] = useState<BotContextV1 | null>(null);
   const [schedulesOpen, setSchedulesOpen] = useState(false);
   const [threadsOpen, setThreadsOpen] = useState(false);
   const [memoryScreen, setMemoryScreen] = useState<{ visible: boolean; scope: BotMemoryScope }>({
@@ -636,7 +638,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
     ? `私有 ${active.context.skills.privateCount} / ${active.context.skills.maxPrivateSkills} · 公共 ${active.context.skills.publicCount}`
     : undefined;
   const chatFeatures = caps.includes(BOT_CAP_CHAT_FEATURES) ? active?.context?.chatFeatures : undefined;
-  const attachmentMimeTypes = chatFeatures?.attachmentMimeTypes;
+  const attachmentMimeTypes = active?.attachmentMimeTypes;
   const supportsAttachments = Boolean(attachmentMimeTypes?.length) && caps.includes(BOT_CAP_ATTACHMENTS) && isConnected && !offlineReadOnly;
   const imageFormats = attachmentMimeTypes?.filter(isBotChatImageMimeType) ?? [];
   const fileFormats = attachmentMimeTypes?.filter(mime => !isBotChatImageMimeType(mime)) ?? [];
@@ -653,10 +655,14 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
   const selectedModelId = active?.selectedModel ?? chatFeatures?.defaultModel ?? undefined;
   const selectedModelHasEfforts = selectedModelId !== undefined && (modelEfforts?.[selectedModelId]?.length ?? 0) > 0;
   const anyModelHasEfforts = modelOptions.some(option => (option.reasoningEfforts?.length ?? 0) > 0);
+  const canRefreshModelOptions = supportsBotModelOptions(active?.context);
+  const canOpenModelPicker = isConnected && !offlineReadOnly && !revoked
+    && (canRefreshModelOptions || modelOptions.length > 1 || selectedModelHasEfforts);
 
+  const imageModels = active?.imageModels ?? [];
   const needsImageModel = attachments.some(attachment => isBotChatImageMimeType(attachment.mimeType)) &&
-    !chatFeatures?.imageModels.some(model => model === selectedModelId);
-  const imageModel = chatFeatures?.imageModels.find(model => model === chatFeatures.defaultModel) ?? chatFeatures?.imageModels[0];
+    !imageModels.some(model => model === selectedModelId);
+  const imageModel = imageModels.find(model => model === chatFeatures?.defaultModel) ?? imageModels[0];
 
   const hasHistoryPage = Boolean(active?.hasMoreHistory && active.historyCursor && isConnected);
   const transcriptRows = useMemo(() => buildBotTranscriptRows({
@@ -1714,7 +1720,6 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
         ) : null}
         </View>
 
-        {/* Composer: in-place 44dp red Stop button during streaming; single-row capsule when <=1 model; ZERO DSH shield */}
         <CodexComposer
           value={draft}
           onChange={updateDraft}
@@ -1730,13 +1735,16 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
               : undefined
           }
           modelControl={
-            (modelOptions.length > 1 || selectedModelHasEfforts) && !offlineReadOnly && !revoked
+            canOpenModelPicker
               ? {
                   label: currentModelLabel || "默认模型",
                   ...(selectedModelHasEfforts ? { effort: modelEffortLabel(active?.selectedReasoningEffort ?? undefined) } : {}),
                   onPress: () => {
+                    const context = active?.context;
+                    if (!context || botStore.getSnapshot().active?.context !== context) return;
                     Keyboard.dismiss();
-                    setModelPickerOpen(true);
+                    void botStore.refreshModelOptions();
+                    setModelPickerContext(context);
                   },
                 }
               : undefined
@@ -1819,19 +1827,29 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
 
       {/* Whitelist Model Picker */}
       <SessionModelPicker
-        visible={modelPickerOpen}
-        onClose={() => setModelPickerOpen(false)}
+        visible={isConnected && modelPickerContext !== null && modelPickerContext === active?.context}
+        onClose={() => setModelPickerContext(null)}
         bottomInset={insets.bottom}
         title={anyModelHasEfforts ? "模型与思考强度" : "切换助手模型"}
         emptyText="当前 Bot 没有可选模型"
         models={modelOptions}
         current={selectedModelId ? botModelSelection(selectedModelId, selectedModelHasEfforts ? active?.selectedReasoningEffort : null) : undefined}
+        loading={active?.loadingModelOptions === true}
         saving={active?.savingModel === true}
+        error={active?.modelOptionsError ?? undefined}
+        onRetry={canRefreshModelOptions ? () => {
+          if (modelPickerContext && botStore.getSnapshot().active?.context === modelPickerContext) {
+            void botStore.refreshModelOptions();
+          }
+        } : undefined}
         applyLabel="切换 Bot 模型"
         onApply={selection => {
+          const context = modelPickerContext;
+          if (!context || botStore.getSnapshot().active?.context !== context) return;
           void botStore.setModel(selection.model, selection.reasoningEffort).then(ok => {
+            if (!mounted.current || botStore.getSnapshot().active?.context !== context) return;
             if (ok) {
-              setModelPickerOpen(false);
+              setModelPickerContext(null);
               const effort = selection.reasoningEffort ? `，思考强度 ${modelEffortLabel(selection.reasoningEffort)}` : "";
               showToast(`已切换模型：${botModelName(selection.model).name}${effort}`, "success");
             } else {

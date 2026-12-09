@@ -1,5 +1,5 @@
 import { type BotModelMetadata, type BotReasoningEffort } from "@dsh-mobile/protocol";
-import { type BotModelProviderConfig, type BotRuntimeConfig } from "./config.ts";
+import { type BotModelConfigEntry, type BotModelProviderConfig, type BotRuntimeConfig } from "./config.ts";
 export interface BotModelCatalogOptions {
     readonly config: BotRuntimeConfig;
     readonly env?: NodeJS.ProcessEnv;
@@ -21,10 +21,22 @@ export declare class BotModelCatalogManager {
     supportsImages(modelId: string): boolean;
     getReasoningEfforts(modelId: string): readonly BotReasoningEffort[] | undefined;
     getDigest(): string;
+    /** Replace the complete local models list. On validation failure the current catalog stays active. */
+    replaceStaticModels(models: readonly BotModelConfigEntry[] | undefined): boolean;
     private discoveryProviders;
     private rebuild;
     discoverProvider(key: string, provider: BotModelProviderConfig, signal?: AbortSignal): Promise<boolean>;
+    private fetchDiscoveredModels;
     refreshNow(signal?: AbortSignal): Promise<readonly BotModelMetadata[]>;
     start(): Promise<void>;
     stop(): void;
 }
+interface BotModelConfigPollingOptions {
+    readonly nodeId: string;
+    readonly platformId: string;
+    readonly intervalMs?: number;
+    readonly onError?: (stage: "read" | "validate") => void;
+}
+/** Polls the configured file by path so updates work across bind mounts and atomic renames. */
+export declare function startBotModelConfigPolling(filePath: string, catalog: BotModelCatalogManager, options: BotModelConfigPollingOptions): () => void;
+export {};
