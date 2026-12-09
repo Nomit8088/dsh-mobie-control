@@ -1,0 +1,354 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { BotError, DEFAULT_BOT_ACCOUNT_QUOTAS, botMainThreadId, botValueCanonicalJson } from "@dsh-mobile/protocol";
+import { validateBotRuntimeConfig } from "../lib/config.js";
+import { MastraEngine } from "../lib/engine/mastra-engine.js";
+import { BotLedger } from "../lib/ledger.js";
+import { BotSkillManager } from "../lib/skills.js";
+
+const nodeId = "bn_0123456789abcdef0123456789abcdef";
+const modelId = "mock/group-engine";
+const platformId = "plat_test";
+const botId = "speaker_bot";
+const accountId = "acc_speaker";
+const groupId = "grp_engine_test";
+const scope = {
+  nodeId, botId, accountId, threadId: botMainThreadId(botId, accountId),
+  botGrantEpoch: 1, personalDefinitionRevision: 1,
+  allowedModels: [modelId], defaultModel: modelId, quotas: DEFAULT_BOT_ACCOUNT_QUOTAS,
+  permissions: { search: true, browser: true, schedules: true, connectors: true, computer: true, dshDispatch: true },
+  capabilityPacks: ["core", "search", "browser"],
+};
+const fullPrivacy = {
+  personalMemory: true, personalInstructions: true, privateConnectors: true, privateSkills: true,
+  dshDispatch: true, computer: true, browser: true, quotaAccountId: accountId,
+};
+
+function groupContext(overrides) {
+  return {
+    groupId, title: "Design discussion", visibilityMode: "single_account", quotaMode: "trigger_account",
+    triggerAccountId: accountId, ownerAccountId: accountId, speakerBotId: botId, speakerName: "Group Speaker",
+    members: [{ botId, name: "Group Speaker" }, { botId: "peer_bot", name: "Review Bot", specialty: "Testing" }],
+    messages: [{ groupId, seq: 1, messageId: "previous", senderKind: "bot", senderId: "peer_bot", senderName: "Review Bot",
+      text: "Prior group reply", metadata: { connectorHints: [{ label: "Private history connector" }] }, createdAt: 1 }],
+    memories: [{ groupId, memoryId: "group_memory", category: "fact", content: "Shared group memory" },
+      { groupId: "grp_foreign", memoryId: "foreign_memory", category: "fact", content: "Foreign group secret" }],
+    summary: "Shared group summary",
+    privacy: fullPrivacy,
+    ...overrides,
+  };
+}
+
+function toolCall(toolName, args, toolCallId = toolName) {
+  return { type: "tool-call", toolCallId, toolName, input: JSON.stringify(args), providerExecuted: false };
+}
+
+function scriptedModel(prompts, onFirstStep, usage) {
+  return {
+    specificationVersion: "v2", provider: "group-test", modelId, supportedUrls: {},
+    async doStream({ prompt, tools }) {
+      const first = prompt.at(-1)?.role !== "tool";
+      prompts.push({ prompt, names: tools?.map(tool => tool.name) ?? [] });
+      const calls = first ? onFirstStep() : [];
+      const chunks = calls.length ? calls : [
+        { type: "text-start", id: "reply" },
+        { type: "text-delta", id: "reply", delta: "Group response" },
+        { type: "text-end", id: "reply" },
+      ];
+      return {
+        stream: new ReadableStream({
+          start(controller) {
+            controller.enqueue({ type: "stream-start", warnings: [] });
+            for (const chunk of chunks) controller.enqueue(chunk);
+            controller.enqueue({ type: "finish", finishReason: calls.length ? "tool-calls" : "stop", usage });
+            controller.close();
+          },
+        }),
+      };
+    },
+  };
+}
+
+async function fixture(t, model, options) {
+  const dataDir = mkdtempSync(join(tmpdir(), "cetus-group-engine-"));
+  const config = validateBotRuntimeConfig({
+    nodeId, platformId, platformOrigin: "https://platform.example.com", dataDir,
+    systemPrompt: "Public node baseline", models: [{ id: modelId }], memory: { autoExtract: true },
+  });
+  const ledger = new BotLedger(join(dataDir, "ledger.sqlite"));
+  let engine;
+  t.after(async () => {
+    try { await engine?.stop(); }
+    finally {
+      ledger.close();
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+  const now = Date.now();
+  ledger.beginPersonalOperation({
+    schemaVersion: 1, platformId, nodeId, botId, ownerAccountId: accountId, operationId: "op_group_engine",
+    revision: 1, issuedAt: now, expiresAt: now + 60_000, change: { type: "upsert", displayName: "Speaker Bot", avatar: null },
+  }, "op_group_engine");
+  ledger.finishPersonalOperation({
+    operationId: "op_group_engine", botId, revision: 1, status: "applied", error: null,
+    descriptor: { botId, displayName: "Speaker Bot", description: "", avatar: null, status: "enabled",
+      definitionRevision: 1, allowedModels: [], capabilityPacks: scope.capabilityPacks },
+  });
+  ledger.setGrantStatus(botId, accountId, "enabled", 1);
+  ledger.setPersonalSettingsProfile(botId, accountId, {
+    expectedRevision: ledger.getPersonalSettingsProfile(botId, accountId).revision,
+    instructions: "Private profile text", personaPreset: "concise", memoryEnabled: true, inheritAccountMemory: true,
+  });
+  engine = new MastraEngine({ config, ledger, modelResolver: () => model, ...options({ dataDir, ledger }) });
+  await engine.start();
+  return { ledger, engine };
+}
+
+async function runTurn(engine, turnId, group, options, confirm) {
+  const events = [];
+  const input = Object.defineProperties({
+    scope, turnId, requestId: `group/${turnId}`, groupContext: group,
+    text: "Please consider the group discussion.", signal: new AbortController().signal,
+    assertAccess: () => {},
+  }, Object.getOwnPropertyDescriptors(options ?? {}));
+  for await (const event of engine.sendTurnStream(input)) {
+    events.push(event);
+    if (event.type === "confirm_request") await confirm?.(event.confirmation);
+  }
+  return events;
+}
+
+function forbidPersonalThreads(ledger, engine, unexpected) {
+  for (const name of ["resolveOwnedThread", "getSummary", "indexHistoryMessages", "searchHistory"]) ledger.threads[name] = unexpected;
+  for (const name of ["getThreadById", "createThread", "query", "saveMessages"]) engine.memory[name] = unexpected;
+}
+
+const unexpected = () => { assert.fail("Group execution touched a disallowed capability"); };
+
+test("shared group mounts only public capabilities even if caller privacy allows private access", { timeout: 15_000 }, async t => {
+  const triggerAccountId = "acc_trigger";
+  const calls = [];
+  const handoffs = [];
+  const searched = [];
+  const accessChecks = [];
+  const model = scriptedModel(calls, () => [
+    toolCall("bot_skill_read", { slug: "public-checklist" }),
+    toolCall("bot_skill_read", { slug: "private-dependent" }, "restricted-skill"),
+    toolCall("bot_group_handoff", { botId: "peer_bot" }),
+    toolCall("bot_group_handoff", { botId: "peer_bot" }, "duplicate-handoff"),
+    toolCall("bot_web_search", { query: "public query" }),
+  ], { inputTokens: 15, outputTokens: 5, totalTokens: 20 });
+  const { engine, ledger } = await fixture(t, model, ({ dataDir }) => {
+    const publicDir = join(dataDir, "skills");
+    mkdirSync(publicDir);
+    writeFileSync(join(publicDir, "public-checklist.md"), "---\nname: Public Checklist\ndescription: Openly available checklist\n---\n# Public Checklist\nPublic skill body.");
+    writeFileSync(join(publicDir, "private-dependent.md"), "---\nname: Private Connector Skill\nrequiredConnectors: [gitlab]\n---\nPrivate dependent body.");
+    return {
+      sandbox: { readAttachment: unexpected },
+      skillManager: new BotSkillManager({ publicDir, store: { listByAccount: unexpected, getBySlug: unexpected }, placeholderResolver: unexpected }),
+      admission: { getLiveAccountQuotas: () => DEFAULT_BOT_ACCOUNT_QUOTAS },
+      browserToolsProvider: unexpected, extraToolsProvider: unexpected,
+      appConnections: { status: unexpected }, dshDispatch: { usable: unexpected },
+      defaultSearch: {
+        publicMcpServers: [{ get name() { return unexpected(); } }],
+        backend: async ({ query }) => {
+          searched.push(query);
+          return [{ title: "Public reference", url: "https://public.example.com/reference", snippet: "Public facts" }];
+        },
+        fetchReader: unexpected,
+      },
+    };
+  });
+  forbidPersonalThreads(ledger, engine, unexpected);
+  for (const name of ["selectForPrompt", "search", "upsert", "delete"]) ledger.memories[name] = unexpected;
+  ledger.getBotComputerSettings = unexpected;
+  ledger.recordTurnEvidence = unexpected;
+  const group = groupContext({
+    visibilityMode: "multi_account", triggerAccountId,
+    handoff: { allowedBotIds: [botId, "peer_bot", "not_a_member"], request: id => { handoffs.push(id); return true; } },
+  });
+  await assert.rejects(runTurn(engine, "shared_attachment", group, { attachments: [{ attachmentId: "private_attachment" }] }), { code: "permission/denied" });
+  const events = await runTurn(engine, "shared", group, {
+    assertAccess: permission => accessChecks.push(permission),
+    loadUserMcpTools: unexpected,
+    get google() { return unexpected(); },
+    get cli() { return unexpected(); },
+    get mail() { return unexpected(); },
+    get dshSession() { return unexpected(); },
+    get appConnectorActor() { return unexpected(); },
+    get skillPermissionContext() { return unexpected(); },
+    connectorStatuses: [{ id: "gitlab", label: "Private account connector", detail: "secret.example", status: "connected" }],
+  });
+  assert.deepEqual(calls[0].names.sort(), ["bot_group_handoff", "bot_read_public_url", "bot_skill_read", "bot_web_search"]);
+  assert.match(JSON.stringify(calls[0].prompt), /Group discussion.*Group Speaker/);
+  for (const text of ["Public node baseline", "Ultra-concise", "Design discussion", "Shared group memory", "Shared group summary",
+    "Prior group reply", "Openly available checklist", "Please consider the group discussion"]) {
+    assert.ok(JSON.stringify(calls[0].prompt).toLowerCase().includes(text.toLowerCase()), text);
+  }
+  assert.doesNotMatch(JSON.stringify(calls), /Private profile text|Private account connector|Private history connector|Private Connector Skill|Private dependent body|Foreign group secret|secret\.example|acc_speaker|acc_trigger/);
+  assert.match(JSON.stringify(calls.at(-1).prompt), /Public skill body/);
+  assert.deepEqual(handoffs, ["peer_bot"]);
+  assert.deepEqual(searched, ["public query"]);
+  assert.ok(accessChecks.includes("search"));
+  assert.equal(events.at(-1).status, "completed");
+  assert.deepEqual(events.at(-1).sources, [{ kind: "web", label: "Public reference", url: "https://public.example.com/reference" }]);
+  assert.ok(events.every(event => event.threadId === `group:${groupId}`));
+  assert.equal(ledger.getTurnById("shared").accountId, accountId);
+  assert.equal(ledger.getAccountDailyUsage(triggerAccountId).turnsCount, 1);
+  assert.equal(ledger.getAccountDailyUsage(accountId).turnsCount, 0);
+});
+
+test("single-account group resumes an approved connector write with group context and anchor attachments", { timeout: 15_000 }, async t => {
+  const calls = [];
+  const writes = [];
+  const attachmentReads = [];
+  const text = Buffer.from("Prepared attachment for this group only.");
+  const ref = { attachmentId: "shared-note", fileName: "note.txt", mimeType: "text/plain", bytes: text.length,
+    sha256: createHash("sha256").update(text).digest("hex") };
+  const args = { request: { action: "create_issue", projectId: "example/project", title: "Track group decision" } };
+  const actor = { nodeId, botId, accountId, authEpoch: { account: 1, node: 1, botGrant: 1 }, permissions: () => scope.permissions };
+  const providerUsage = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
+  const model = scriptedModel(calls, () => [toolCall("bot_gitlab_write", args)], providerUsage);
+  const { engine, ledger } = await fixture(t, model, () => ({
+    sandbox: { readAttachment: async (actorScope, id) => {
+      attachmentReads.push({ ...actorScope, id });
+      return { ref, data: text };
+    } },
+    appConnections: {
+      status: (_, kind) => kind === "gitlab" ? { id: "gitlab", label: "GitLab", status: "connected" } : undefined,
+      listGitlabForTools: () => ({ revision: 7, instances: [{ instanceId: "a".repeat(32), alias: null, host: "gitlab.example.com" }] }),
+      async useGitlab(target, request, signal, approval) {
+        signal.throwIfAborted();
+        writes.push({ target, request, approval });
+        return { iid: 1, title: request.title };
+      },
+    },
+  }));
+  forbidPersonalThreads(ledger, engine, unexpected);
+  for (const [memoryScope, content] of [["account", "Personal account prefers UK spelling"], ["bot", "Personal Bot prefers Markdown"]]) {
+    ledger.memories.upsert({ scope: memoryScope, accountId, botId, category: "preference", content, pinned: true,
+      source: "explicit", actor: "user", maxPerScope: 10 });
+  }
+  ledger.memories.upsert = unexpected;
+  const anchor = { botId: "anchor_bot", accountId };
+  const group = groupContext({ attachmentScope: anchor });
+  await assert.rejects(runTurn(engine, "wrong_anchor", groupContext({ attachmentScope: { ...anchor, accountId: "acc_foreign" } }), {
+    attachments: [ref],
+  }), { code: "permission/denied" });
+
+  const workflowStore = await engine.mastra.getStorage().getStore("workflows");
+  const turnId = "single_account";
+  const events = await runTurn(engine, turnId, group, { attachments: [ref], appConnectorActor: actor }, async confirmation => {
+    assert.deepEqual(writes, []);
+    assert.equal(confirmation.toolName, "bot_gitlab_write");
+    assert.equal(confirmation.argsDigest, createHash("sha256").update(botValueCanonicalJson(args)).digest("hex"));
+    assert.equal((await workflowStore.listWorkflowRuns({ workflowName: "agentic-loop" })).runs.length, 0);
+    const decision = { scope, turnId, confirmId: confirmation.confirmId, toolCallId: confirmation.toolCallId,
+      argsDigest: confirmation.argsDigest, decision: { approved: true } };
+    await assert.rejects(engine.respondConfirmation({ ...decision, argsDigest: "f".repeat(64) }), { code: "confirm/mismatch" });
+    await engine.respondConfirmation(decision);
+    await assert.rejects(engine.respondConfirmation(decision), { code: "confirm/already-consumed" });
+  });
+  assert.equal(events.at(-1).status, "completed", JSON.stringify(events.at(-1)));
+  assert.ok(events.some(event => event.type === "confirm_closed" && event.reason === "approved"));
+  assert.deepEqual(writes, [{ target: actor, request: args.request, approval: { revision: 7 } }]);
+  assert.deepEqual(attachmentReads, [{ ...anchor, id: ref.attachmentId }]);
+  assert.equal(calls.length, 2);
+  assert.ok(calls[0].names.includes("bot_memory_search"));
+  assert.ok(calls[0].names.includes("bot_gitlab_write"));
+  assert.ok(calls[0].names.every(name => !/bot_history_search|bot_memory_(save|update|delete)|bot_schedule_/.test(name)));
+  for (const call of calls) {
+    const serialized = JSON.stringify(call.prompt);
+    for (const context of ["Private profile text", "Personal account prefers UK spelling", "Personal Bot prefers Markdown",
+      "Shared group memory", "Prior group reply", "Prepared attachment for this group only"]) assert.ok(serialized.includes(context), context);
+  }
+  assert.ok(ledger.getAccountDailyUsage(accountId).tokensUsed > 300);
+
+  ledger.setPersonalSettingsProfile(botId, accountId, {
+    expectedRevision: ledger.getPersonalSettingsProfile(botId, accountId).revision, memoryEnabled: false,
+  });
+  ledger.memories.selectForPrompt = unexpected;
+  Object.assign(providerUsage, { inputTokens: 11, outputTokens: 5, totalTokens: 16 });
+  const usageBeforeDecline = ledger.getAccountDailyUsage(accountId).tokensUsed;
+  const declinedTurnId = "declined_group";
+  const declined = await runTurn(engine, declinedTurnId, group, { appConnectorActor: actor }, confirmation => engine.respondConfirmation({
+    scope, turnId: declinedTurnId, confirmId: confirmation.confirmId, toolCallId: confirmation.toolCallId,
+    argsDigest: confirmation.argsDigest, decision: { approved: false },
+  }));
+  assert.ok(declined.some(event => event.type === "confirm_closed" && event.reason === "declined"));
+  assert.equal(declined.at(-1).status, "completed");
+  assert.equal(writes.length, 1);
+  assert.ok(!calls.at(-1).names.includes("bot_memory_search"));
+  assert.doesNotMatch(JSON.stringify(calls.at(-1).prompt), /Personal account prefers|Personal Bot prefers/);
+  assert.equal(ledger.getAccountDailyUsage(accountId).tokensUsed - usageBeforeDecline, 32);
+
+  const abandonedTurnId = "abandoned_group";
+  const abandoned = engine.sendTurnStream({
+    scope, groupContext: group, appConnectorActor: actor, turnId: abandonedTurnId, requestId: `group/${abandonedTurnId}`,
+    text: "Please consider the group discussion.", signal: new AbortController().signal, assertAccess: () => {},
+  });
+  let confirmId;
+  for await (const event of abandoned) {
+    if (event.type !== "confirm_request") continue;
+    confirmId = event.confirmation.confirmId;
+    assert.equal(ledger.getConfirmation(confirmId).status, "pending");
+    break;
+  }
+  assert.ok(confirmId);
+  assert.notEqual(ledger.getConfirmation(confirmId).status, "pending");
+  assert.equal(ledger.getTurnById(abandonedTurnId).status, "unknown");
+  assert.equal(writes.length, 1);
+});
+
+test("a known DSH receipt survives explicit group cancellation and stays private on revocation", { timeout: 15_000 }, async t => {
+  const hostId = `h_${"a".repeat(32)}`;
+  const receipt = { hostId, hostName: "Dev host", sessionId: "dev_session", workspaceName: "Project" };
+  const target = { host: { hostId, displayName: receipt.hostName, grantEpoch: 1 }, switchRevision: 1,
+    workspaceId: "workspace", workspaceName: receipt.workspaceName, sessionId: receipt.sessionId, sessionName: "Dev session" };
+  const args = { action: "send_to_session", hostId, sessionId: receipt.sessionId, instruction: "Update project documentation" };
+  const model = scriptedModel([], () => [toolCall("bot_dsh_dispatch", args)], { inputTokens: 20, outputTokens: 5, totalTokens: 25 });
+  const dispatches = [];
+  const { engine, ledger } = await fixture(t, model, () => ({
+    sandbox: {},
+    dshDispatch: {
+      usable: () => true,
+      prepare: async () => target,
+      async execute(_actor, request, _target, signal, consumeApproval) {
+        signal.throwIfAborted();
+        consumeApproval();
+        dispatches.push(request);
+        return receipt;
+      },
+    },
+  }));
+  ledger.recordTurnEvidence = unexpected;
+
+  for (const status of ["cancelled", "revoked"]) {
+    const controller = new AbortController();
+    const turnId = `dsh_${status}`;
+    const events = [];
+    for await (const event of engine.sendTurnStream({
+      scope, turnId, requestId: `group/${turnId}`, groupContext: groupContext(), dshSession: { botId, accountId },
+      text: "Please ask DSH to update the docs", signal: controller.signal,
+      assertAccess: () => controller.signal.throwIfAborted(),
+    })) {
+      events.push(event);
+      if (event.type === "confirm_request") {
+        const { confirmId, toolCallId, argsDigest } = event.confirmation;
+        await engine.respondConfirmation({ scope, turnId, confirmId, toolCallId, argsDigest, decision: { approved: true } });
+      }
+      if (event.type === "tool_progress" && event.toolName === "bot_dsh_dispatch" && event.phase === "completed") {
+        controller.abort(new BotError(status === "cancelled" ? "turn/cancelled" : "permission/denied"));
+      }
+    }
+    assert.ok(events.some(event => event.type === "confirm_closed" && event.reason === "approved"));
+    const terminal = events.at(-1);
+    assert.equal(terminal.status, status === "cancelled" ? "cancelled" : "failed");
+    assert.deepEqual(terminal.dshDispatches, status === "cancelled" ? [receipt] : undefined);
+  }
+  assert.deepEqual(dispatches, [args, args]);
+});

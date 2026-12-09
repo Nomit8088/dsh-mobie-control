@@ -6,6 +6,7 @@ import {} from "./bot-mail.js";
 import {} from "./bot-mcp.js";
 import {} from "./bot-memory.js";
 import {} from "./bot-skills.js";
+import {} from "./bot-groups.js";
 import {} from "./bot-threads.js";
 import {} from "./bot-turn-sources.js";
 import { platformDataSnapshot, platformParseData } from "./platform-data.js";
@@ -230,6 +231,12 @@ export const BOT_ERROR_DEFINITIONS = {
     "thread/cannot-delete-main": { retryable: false, message: "main thread cannot be deleted; clear its context instead" },
     "thread/limit-exceeded": { retryable: false, message: "maximum threads reached for this bot" },
     "skill/not-found": { retryable: false, message: "skill not found" },
+    "group/not-found": { retryable: false, message: "group not found" },
+    "group/forbidden": { retryable: false, message: "group access is forbidden" },
+    "group/limit-exceeded": { retryable: false, message: "group limit exceeded" },
+    "group/member-invalid": { retryable: false, message: "group member is unavailable or invalid" },
+    "group/busy": { retryable: true, message: "group already has an active chain" },
+    "group/conflict": { retryable: false, message: "group revision or request conflicts" },
     "skill/limit-exceeded": { retryable: false, message: "maximum private skills reached for this account" },
     "skill/invalid": { retryable: false, message: "skill definition is invalid or contains disallowed content" },
     "connector/target-blocked": { retryable: false, message: "destination is blocked by connector network policy" },

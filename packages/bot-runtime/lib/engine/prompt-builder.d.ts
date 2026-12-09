@@ -1,5 +1,6 @@
 import type { BotMemoryItem, BotPersonaPreset } from "@dsh-mobile/protocol";
 import type { BotConnectorStatusItem } from "../connector-status.ts";
+import type { GroupExecutionContext } from "./types.ts";
 export interface PromptSkillCatalogEntry {
     readonly slug: string;
     readonly name: string;
@@ -34,7 +35,11 @@ export interface AgentPromptInput {
     readonly computerGuidance?: string;
     readonly dshGuidance?: string;
     readonly unattended?: boolean;
+    readonly groupTurn?: {
+        readonly hasHandoffTool: boolean;
+    };
 }
+export declare function formatGroupPromptContext(group: GroupExecutionContext): string;
 /**
  * Assembles the 7-layer System Prompt for `MastraEngine` in strict priority order:
  * 1. Node safety baseline + anti-prompt-injection & memory guardrails (highest priority)

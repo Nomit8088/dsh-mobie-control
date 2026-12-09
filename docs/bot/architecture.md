@@ -719,3 +719,28 @@ Bot 只负责理解需求、整理上下文和调度。修改代码、运行测�
 ### 14.4 传输
 
 `direct` 与 `relay` 两种模式共用 `DshSocket` 文本帧接口，部署配置见[节点部署](../../deploy/bot-runtime/README.md#dsh-开发主机调度可选)。`relay` 沿用[电脑控制](mac-computer.md)已验证的回环反向连接方式：Colima `vz` 容器无法直连 Tailnet，因此由宿主机中继进程主动连入容器回环端口，再代为建立带 pin 校验的 TLS 连接。
+
+## 15. Phase 4a 单账号 Bot 群聊
+
+群聊通过现有已认证的 `/bot/v1` 提供。App 用一个本账号、本节点的个人 Bot 建立连接，等双方协商 `bot/v1/groups` 且 `context.groups.enabled === true` 后进入群聊。节点从当前签名策略为每位发言 Bot 解析同一登录、设备和登记的身份，独立复核其所有者、定义、授权代次与可用模型。Phase 4a 的 RPC 只开放 `single_account`。上限为每账号每节点 32 个群、每群 8 只 Bot、每条发言链 5 次 Bot 回合。创建或更新时至少选择 2 只不同的 Bot。退权或删除 Bot 可使可用成员少于 2 只，历史仍保留。[准入](../../packages/bot-runtime/src/admission.ts) · [群聊协议](../shared/protocol.md#bot-群聊协议)
+
+### 15.1 路由、执行与恢复
+
+- 显式 `@` 按请求中的顺序安排仍有资格的 Bot，优先于群默认路由。无显式 `@` 时，`mention_only` 保存用户消息并提示选择 Bot，`all` 按群成员顺序发言，`auto` 按消息、近期上下文、Bot 名称、人格、专长和能力排序，初始选 1–2 只。
+- 同群同时只运行一条链，链内串行执行当前发言 Bot 的回合，使用该 Bot 的已授权模型和工具。`auto` 在无显式 `@` 时可以按剩余名额挂载 `bot_group_handoff`。每次发言最多接受一次交接请求，成功回合结束后才把仍获授权的目标放入待发言列表。整条链受发起时的回复上限与运行中较低的配置上限约束，默认 3 次、最高 5 次尝试，失败的已发起回合也占名额。停止会中止当前发言并清空队列。单只 Bot 失权时中止该 Bot 的发言或跳过其待发言项，其他仍获授权的 Bot 可以继续。
+- 同一事务写入原始用户消息和按 `(groupId, requestId)` 去重的请求。原请求指纹覆盖正文、`@` 列表和附件引用。同 ID、同内容返回已有链和状态，改内容返回 `group/conflict`。运行时重启后将未结算的链标为 `partial`（已有持久回复）或 `failed`，不重派旧请求。用户停止后可保留节点已收到且仍有权查看的 DSH 回执，未知的主机操作结果需到原会话核对。App 可重新读取历史，并订阅仍在运行的链以恢复当前回复和待确认卡片。[发言编排](../../packages/bot-runtime/src/engine/group-orchestrator.ts) · [WSS 处理](../../packages/bot-runtime/src/transport.ts)
+
+### 15.2 台账、上下文与清理
+
+| SQLite 表 | 键与用途 |
+| --- | --- |
+| `bot_groups` | `group_id` 主键，按 `(node_id, owner_account_id)` 查询。记录标题、可见性、路由、链上限、计费方式、状态、修订和时间。更新按 `expectedRevision` 比较后写入。 |
+| `bot_group_members` | `(group_id, member_kind, member_id)` 主键。记录账号所有者及 Bot 成员、`ordinal`、添加人和加入/移除状态。移除 Bot 保留成员行和历史署名，重新加入时激活该行。 |
+| `bot_group_messages` | `(group_id, seq)` 主键，`message_id` 全局唯一。保存发送人、链、回合、引用、`@`、正文和有界元数据。`bot_group_message_sequences` 按 `group_id` 单调分配 `seq`，清空后继续递增。 |
+| `bot_group_summaries` | `group_id` 主键，通过 `through_seq` 和 `text` 保存最新滚动摘要。只有仍存在于该群的消息可以推进摘要。 |
+| `bot_group_memories` | `(group_id, memory_id)` 唯一键，每群的非空记忆键唯一。`bot_group_memories_fts` 以稳定的行号维护 trigram 索引，短词使用转义后的参数化 `LIKE`。 |
+| `bot_group_chains` | `(group_id, chain_id)` 主键，`(group_id, request_id)` 唯一，部分唯一索引保证每群最多一个活动请求。保留请求指纹、原消息坐标、回复数和终态供恢复。 |
+
+每位发言 Bot 收到该群的有界近期消息、较早消息的滚动摘要，以及预算内的置顶和按查询召回的群记忆。摘要和历史按资料处理。群回合使用独立的内存工作流状态，供工具确认期间暂停及恢复。群对话正文只进入 `ledger.sqlite` 的群时间线，Mastra 的持久个人话题不接收群消息。个人 L2 和继承的 L1 仅在单账号群中按发言 Bot 的记忆设置读取。群记忆由用户通过 App 管理，群回合和回合后提炼不写群记忆或个人长期记忆。计费使用发起账号的 UTC 日配额。
+
+清空聊天删除此群的消息和摘要，保留群配置、成员、群记忆、序号水位及用于去重的请求指纹和终态。链仍在运行时先结算再清空。删除群级联删除其成员、历史、摘要、记忆索引和链记录。账号清理仅删除该账号拥有的单账号群。[群台账](../../packages/bot-runtime/src/group-store.ts) · [Mastra 引擎](../../packages/bot-runtime/src/engine/mastra-engine.ts) · [安全边界](../shared/security.md#phase-4a-bot-群聊边界)

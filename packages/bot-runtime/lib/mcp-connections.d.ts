@@ -1,5 +1,5 @@
 import { type BotMcpConnectionRequest, type BotMcpConnectionResponse, type BotMcpConnectionsContext } from "@dsh-mobile/protocol";
-import type { BotAuthenticatedSession } from "./admission.ts";
+import type { BotSessionActor } from "./admission.ts";
 import { type EgressDnsResolver } from "./capabilities/egress-proxy.ts";
 import type { BotToolMap } from "./capabilities/registry.ts";
 import type { BotLedger } from "./ledger.ts";
@@ -24,13 +24,13 @@ export declare class BotMcpConnections {
     private readonly platformOrigin;
     private readonly assertAccess;
     private readonly now;
-    constructor(options: BotMcpOptions, store: BotMcpStore, platformId: string, platformOrigin: string, assertAccess: (session: BotAuthenticatedSession) => void, now: () => number);
+    constructor(options: BotMcpOptions, store: BotMcpStore, platformId: string, platformOrigin: string, assertAccess: (session: BotSessionActor) => void, now: () => number);
     close(): void;
     advertised(): BotMcpConnectionsContext;
     clientMetadataDocument(): Record<string, unknown> | null;
-    request(session: BotAuthenticatedSession, request: BotMcpConnectionRequest): Promise<BotMcpConnectionResponse>;
+    request(session: BotSessionActor, request: BotMcpConnectionRequest): Promise<BotMcpConnectionResponse>;
     oauthCallback(params: URLSearchParams): Promise<boolean>;
-    loadToolsForTurn(session: BotAuthenticatedSession, ledger: BotLedger, signal: AbortSignal): Promise<LoadedUserMcpTools>;
+    loadToolsForTurn(session: BotSessionActor, ledger: BotLedger, signal: AbortSignal): Promise<LoadedUserMcpTools>;
     private createServer;
     private updateServer;
     private startOAuth;

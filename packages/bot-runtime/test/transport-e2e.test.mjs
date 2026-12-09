@@ -8,13 +8,16 @@ import { join } from "node:path";
 import { describe, test } from "node:test";
 import { LibSQLStore } from "@mastra/libsql";
 import { MCPClient } from "@mastra/mcp";
+import { createTool } from "@mastra/core/tools";
 import { WebSocket } from "ws";
+import { z } from "zod";
 import {
   BOT_CAP_BROWSER,
   BOT_CAP_CHAT_FEATURES,
   BOT_CAP_CLI_CONNECTORS,
   BOT_CAP_CORE,
   BOT_CAP_GOOGLE_CONNECTION,
+  BOT_CAP_GROUPS,
   BOT_CAP_MCP_CONNECTIONS,
   BOT_CAP_PERSONAL_SETTINGS,
   BOT_CAP_REASONING,
@@ -32,6 +35,7 @@ import {
   computeBotBindingId,
   encodeBotFrame,
   parseBotServerFrame,
+  parseBotGroupRpcResult,
 } from "@dsh-mobile/protocol";
 import {
   BotAppHandshakeClient,
@@ -186,6 +190,7 @@ function createSlowOrScriptedModel(handler) {
 
 function createE2eHarness(modelHandler, {
   personal = false, ownerAccountId, defaultQuotas, accountPermissions, botPatch, providers, realModels = false, platformSync, google, cli, mcp, defaultSearch, searchByBot,
+  moreBots = [], memory, browserToolsProvider,
 } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "cetus-m1-e2e-"));
   const baseNow = Date.now();
@@ -314,6 +319,8 @@ function createE2eHarness(modelHandler, {
               allowedModels: allowedModelIds,
               capabilityPacks: ["core", ...(defaultPerms.search ? ["search"] : []), ...(defaultPerms.browser ? ["browser"] : [])],
             },
+            ...moreBots.map(peer => ({ botId: peer.botId, definitionRevision: 1, status: "enabled",
+              allowedModels: allowedModelIds, capabilityPacks: ["core"] })),
           ],
           accountPolicies: [
             {
@@ -325,6 +332,10 @@ function createE2eHarness(modelHandler, {
               quotas: effectiveQuotas,
               policyRevision: rev,
             },
+            ...moreBots.filter(peer => peer.accountId && peer.accountId !== accountId).map(peer => ({
+              accountId: peer.accountId, status: "enabled", permissions: defaultPerms, allowedModels: allowedModelIds,
+              defaultModel: defaultModelId, quotas: effectiveQuotas, policyRevision: rev,
+            })),
           ],
           grants: [
             {
@@ -334,6 +345,7 @@ function createE2eHarness(modelHandler, {
               status: "enabled",
               grantEpoch: 1,
             },
+            ...moreBots.map(peer => ({ botId: peer.botId, accountId: peer.accountId ?? accountId, role: "user", status: "enabled", grantEpoch: 1 })),
           ],
           subjectEpochs: [
             {
@@ -349,6 +361,9 @@ function createE2eHarness(modelHandler, {
               registrationStatus: "enabled",
               registrationApproval: "approved",
             },
+            ...moreBots.map(peer => ({ nodeId, botId: peer.botId, accountId: peer.accountId ?? accountId,
+              registrationId, deviceId, devicePublicKey: deviceKey.publicKeyB64Url, deviceKeyFingerprint: deviceKey.fingerprint,
+              authEpoch, accountStatus: "active", registrationStatus: "enabled", registrationApproval: "approved" })),
           ],
           revokedLoginSessions: [],
           ...patch,
@@ -376,6 +391,8 @@ function createE2eHarness(modelHandler, {
       systemPrompt: "Helpful assistant",
       ...(providers === undefined ? {} : { providers }),
       models: configModels,
+      ...(memory ? { memory } : {}),
+      ...(browserToolsProvider ? { browser: { enabled: true } } : {}),
     },
     nodeKeyPair: nodeKey,
     getTime,
@@ -385,36 +402,41 @@ function createE2eHarness(modelHandler, {
     mcp,
     defaultSearch,
     searchByBot,
+    browserToolsProvider,
     ...(realModels ? {} : { modelResolver: () => model }),
     accessCheckIntervalMs: 100,
     schedulerTickIntervalMs: 500,
   });
 
-  {
+  for (const entry of [{ botId, accountId: ownerAccountId ?? accountId,
+    name: personal ? "Private fixture" : "E2E Assistant", avatar: personal ? "whale:blue" : null }, ...moreBots]) {
     const command = {
-      schemaVersion: 1, platformId, nodeId, botId, ownerAccountId: ownerAccountId ?? accountId,
+      schemaVersion: 1, platformId, nodeId, botId: entry.botId, ownerAccountId: entry.accountId ?? accountId,
       operationId: `op_${b64urlEncode(randomBytes(16))}`, revision: 1,
       issuedAt: baseNow, expiresAt: baseNow + 60_000,
-      change: { type: "upsert", displayName: personal ? "Private fixture" : "E2E Assistant", avatar: personal ? "whale:blue" : null },
+      change: { type: "upsert", displayName: entry.name, avatar: entry.avatar ?? null },
     };
     const definition = runtime.ledger.beginPersonalOperation(command, "fixture");
     runtime.engine.loadPersonalBot(definition);
     const descriptor = projectUserBotDescriptor(definition, allowedModelIds, ["core", "search"]);
     runtime.ledger.finishPersonalOperation({
-      operationId: command.operationId, botId, revision: 1, status: "applied", descriptor, error: null,
+      operationId: command.operationId, botId: command.botId, revision: 1, status: "applied", descriptor, error: null,
     });
   }
   runtime.ledger.advanceTrustedClock(baseNow, baseNow);
   runtime.ledger.saveTrustState(keyset, baseNow);
   runtime.admission.applySignedPolicy(makePolicy());
 
-  const makeAppClient = () =>
-    new BotAppHandshakeClient({
-      binding,
-      lease: signedLease,
-      deviceKeyPair: deviceKey,
-      time: getTime,
-    });
+  const makeAppClient = (peer) => {
+    if (!peer) return new BotAppHandshakeClient({ binding, lease: signedLease, deviceKeyPair: deviceKey, time: getTime });
+    const coords = { ...binding, botId: peer.botId, accountId: peer.accountId ?? accountId };
+    const peerBinding = { ...coords, bindingId: computeBotBindingId(coords, nodeSha256Hex) };
+    const { signature: _signature, ...unsigned } = signedLease;
+    const peerLease = signBotEnvelope({ ...unsigned, payload: {
+      ...signedLease.payload, botId: peer.botId, accountId: peer.accountId ?? accountId,
+    } }, gatewayKey.privateKey);
+    return new BotAppHandshakeClient({ binding: peerBinding, lease: peerLease, deviceKeyPair: deviceKey, time: getTime });
+  };
 
   return {
     dir,
@@ -2782,4 +2804,208 @@ describe("Bot reasoning effort (bot/v1/reasoning)", () => {
     assert.equal(bodies.length, 2);
     assert.equal("reasoning_effort" in bodies[1].body, false);
   });
+});
+
+const groupCaps = [BOT_CAP_CORE, BOT_CAP_GROUPS];
+const groupChainTerminal = chainId => f => f.t === "bot/group/chain/terminal" && f.chainId === chainId;
+
+async function groupRpc(client, method, args) {
+  const result = await client.rpc(method, args);
+  assert.equal(result.ok, true, JSON.stringify(result.error));
+  const parsed = parseBotGroupRpcResult(method, result.value);
+  assert.ok(parsed, `Invalid ${method} result ${JSON.stringify(result.value)}`);
+  return parsed;
+}
+
+async function groupConnect(t, url, appClient, caps = groupCaps) {
+  const ws = createWsTestClient(url);
+  t.after(() => ws.close());
+  await ws.waitOpen();
+  const accepted = await ws.handshake(appClient, caps);
+  assert.equal(accepted.t, "bot/accepted", JSON.stringify(accepted));
+  assert.equal(accepted.context.groups?.enabled === true, caps.includes(BOT_CAP_GROUPS));
+  return ws;
+}
+
+function finishGroupModel(controller, id) {
+  controller.enqueue({ type: "text-end", id });
+  controller.enqueue({ type: "finish", finishReason: "stop", usage: { inputTokens: 11, outputTokens: 7, totalTokens: 18 } });
+}
+
+test("group WSS scopes the anchor, orders mentions, resumes a peer's stream and keeps one durable timeline", async t => {
+  const first = { botId: "bot_architecture", name: "Architecture", avatar: "whale:blue" };
+  const second = { botId: "bot_qa", name: "Quality" };
+  const other = { botId: "bot_other_account", name: "Outside", accountId: `acc_${b64urlEncode(randomBytes(16))}` };
+  const delayFirst = Promise.withResolvers();
+  const prompts = [];
+  const fx = createE2eHarness(async (controller, options) => {
+    prompts.push(JSON.stringify(options.prompt));
+    const id = `group-${prompts.length}`;
+    controller.enqueue({ type: "stream-start", warnings: [] });
+    controller.enqueue({ type: "text-start", id });
+    controller.enqueue({ type: "text-delta", id, delta: prompts.length === 1 ? "first completed reply" : "second reply" });
+    if (prompts.length === 1) await delayFirst.promise;
+    finishGroupModel(controller, id);
+  }, { moreBots: [first, second, other] });
+  t.after(() => { delayFirst.resolve(); return fx.cleanup(); });
+  const { url } = await fx.runtime.start();
+  const client = await groupConnect(t, url, fx.makeAppClient());
+  const legacy = await groupConnect(t, url, fx.makeAppClient(), [BOT_CAP_CORE]);
+  const outsider = await groupConnect(t, url, fx.makeAppClient(other));
+  assert.equal((await legacy.rpc("bot/group/list")).error.code, "capability/unavailable");
+  assert.equal((await client.rpc("bot/group/create", { title: "Group", botIds: [first.botId, other.botId] })).error.code, "group/member-invalid");
+  const created = await groupRpc(client, "bot/group/create", { title: "Engineering group", botIds: [first.botId, second.botId], routingMode: "all" });
+  const groupId = created.group.groupId;
+  assert.equal((await groupRpc(outsider, "bot/group/list")).items.length, 0);
+  assert.equal((await outsider.rpc("bot/group/get", { groupId })).error.code, "group/not-found");
+  assert.equal((await outsider.rpc("bot/group/turn/subscribe", { groupId })).error.code, "group/not-found");
+  const input = { groupId, requestId: "req_group_1", text: "Review the spec", mentions: [second.botId, first.botId] };
+  const sent = await groupRpc(client, "bot/group/turn/send", input);
+  assert.equal(sent.status, "running");
+  const plan = await client.waitForFrame(f => f.t === "bot/group/chain/started");
+  assert.deepEqual(plan.plannedBotIds, input.mentions);
+  const delta = await client.waitForFrame(f => f.t === "bot/group/turn/delta");
+  assert.equal(delta.speakerBotId, second.botId);
+  assert.equal((await client.rpc("bot/group/turn/send", { ...input, requestId: "req_group_busy" })).error.code, "group/busy");
+  assert.equal((await client.rpc("bot/group/turn/send", { ...input, text: "changed" })).error.code, "group/conflict");
+  assert.equal((await groupRpc(client, "bot/group/turn/send", input)).duplicate, true);
+  assert.equal((await groupRpc(client, "bot/group/list")).items[0].running, true);
+  const peer = await groupConnect(t, url, fx.makeAppClient(first));
+  client.close();
+  const snap = (await groupRpc(peer, "bot/group/turn/subscribe", { groupId })).activeChain;
+  assert.equal(snap.chainId, sent.chainId);
+  assert.equal(snap.activeTurn.speakerBotId, second.botId);
+  assert.equal(snap.activeTurn.text, delta.delta);
+  assert.deepEqual(snap.queuedBotIds, [first.botId]);
+  delayFirst.resolve();
+  assert.equal((await peer.waitForFrame(groupChainTerminal(sent.chainId))).status, "completed");
+  const recent = await groupRpc(peer, "bot/group/history", { groupId, order: "recent", limit: 2 });
+  assert.deepEqual(recent.items.map(m => m.senderId), [second.botId, first.botId]);
+  assert.equal(recent.hasMore, true);
+  assert.equal((await groupRpc(peer, "bot/group/history", { groupId, order: "recent", cursor: recent.nextCursor })).items[0].senderKind, "account");
+  assert.match(prompts[1], /first completed reply/);
+  assert.equal(fx.runtime.ledger.getAccountDailyUsage(fx.accountId).turnsCount, 2);
+  assert.equal((await legacy.rpc("bot/history")).value.items.length, 0);
+  assert.equal(legacy.drainQueued().some(f => f.t.startsWith("bot/group/")), false);
+  assert.equal(outsider.drainQueued().some(f => f.t.startsWith("bot/group/")), false);
+  const memory = await groupRpc(peer, "bot/group/memory/upsert", { groupId, content: "团队测试计划", pinned: true });
+  assert.equal((await groupRpc(peer, "bot/group/memory/search", { groupId, query: "团队" })).items[0].memoryId, memory.item.memoryId);
+  const updated = await groupRpc(peer, "bot/group/update", { groupId, expectedRevision: created.group.revision, routingMode: "mention_only" });
+  assert.equal((await peer.rpc("bot/group/update", { groupId, expectedRevision: created.group.revision, title: "Stale" })).error.code, "group/conflict");
+  assert.equal(updated.group.routingMode, "mention_only");
+  const noMention = await groupRpc(peer, "bot/group/turn/send", { groupId, requestId: "req_no_mention", text: "Waiting" });
+  assert.equal((await peer.waitForFrame(groupChainTerminal(noMention.chainId))).reason, "mention_required");
+  await groupRpc(peer, "bot/group/clear", { groupId });
+  assert.equal((await groupRpc(peer, "bot/group/history", { groupId })).items.length, 0);
+  assert.equal((await groupRpc(peer, "bot/group/memory/list", { groupId })).total, 1);
+  const replay = await groupRpc(peer, "bot/group/turn/send", input);
+  assert.deepEqual({ ...replay }, { chainId: sent.chainId, status: "completed", duplicate: true });
+  await groupRpc(peer, "bot/group/delete", { groupId });
+  assert.equal((await peer.rpc("bot/group/memory/list", { groupId })).error.code, "group/not-found");
+});
+
+test("group WSS interrupts a revoked speaker, preserves its peers, and cancels the whole next queue", async t => {
+  const first = { botId: "bot_revoked_peer", name: "First" };
+  const second = { botId: "bot_surviving_peer", name: "Second" };
+  const third = { botId: "bot_queued_peer", name: "Third" };
+  let calls = 0;
+  const fx = createE2eHarness(async (controller, options) => {
+    const call = ++calls;
+    const id = `reply-${call}`;
+    controller.enqueue({ type: "stream-start", warnings: [] });
+    controller.enqueue({ type: "text-start", id });
+    controller.enqueue({ type: "text-delta", id, delta: `reply ${call}` });
+    if (call === 1 || call === 3 || call === 4) {
+      const signal = options.abortSignal;
+      if (!signal.aborted) await new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
+      return;
+    }
+    finishGroupModel(controller, id);
+  }, { moreBots: [first, second, third] });
+  t.after(() => fx.cleanup());
+  const { url } = await fx.runtime.start();
+  const client = await groupConnect(t, url, fx.makeAppClient());
+  const groupId = (await groupRpc(client, "bot/group/create", { title: "Policy group", botIds: [first.botId, second.botId, third.botId] })).group.groupId;
+  const run = await groupRpc(client, "bot/group/turn/send", { groupId, requestId: "req_revoke", text: "Discuss", mentions: [first.botId, second.botId] });
+  await client.waitForFrame(f => f.t === "bot/group/turn/delta" && f.speakerBotId === first.botId);
+  const permission = fx.makePolicy();
+  fx.runtime.admission.applySignedPolicy(fx.makePolicy({ grants: permission.payload.grants.map(grant => grant.botId === first.botId
+    ? { ...grant, status: "revoked", grantEpoch: 2 } : grant) }));
+  await fx.runtime.server.enforcePolicyNow();
+  const completion = await client.waitForFrame(groupChainTerminal(run.chainId));
+  assert.equal(completion.status, "partial");
+  const detail = await groupRpc(client, "bot/group/get", { groupId });
+  assert.equal(detail.members.find(m => m.botId === first.botId).status, "removed");
+  assert.deepEqual((await groupRpc(client, "bot/group/history", { groupId })).items.map(m => m.senderId), [fx.accountId, second.botId]);
+  const next = await groupRpc(client, "bot/group/turn/send", { groupId, requestId: "req_cancel", text: "Stop after first delta", mentions: [second.botId, third.botId] });
+  await client.waitForFrame(f => f.t === "bot/group/turn/delta" && f.chainId === next.chainId);
+  assert.equal((await groupRpc(client, "bot/group/turn/cancel", { groupId, chainId: next.chainId })).cancelled, true);
+  assert.equal((await client.waitForFrame(groupChainTerminal(next.chainId))).status, "cancelled");
+  assert.equal(calls, 3);
+
+  const nextGroupId = (await groupRpc(client, "bot/group/create", { title: "Anchor as speaker", botIds: [fx.botId, second.botId] })).group.groupId;
+  const watcher = await groupConnect(t, url, fx.makeAppClient(second));
+  await groupRpc(watcher, "bot/group/turn/subscribe", { groupId: nextGroupId });
+  const anchorRun = await groupRpc(client, "bot/group/turn/send", { groupId: nextGroupId, requestId: "req_anchor_revoked",
+    text: "Follow up", mentions: [fx.botId, second.botId] });
+  await watcher.waitForFrame(f => f.t === "bot/group/turn/delta" && f.chainId === anchorRun.chainId && f.speakerBotId === fx.botId);
+  const current = fx.runtime.admission.loadFreshPolicy().policy;
+  fx.runtime.admission.applySignedPolicy(fx.makePolicy({ grants: current.grants.map(grant => grant.botId === fx.botId
+    ? { ...grant, status: "revoked", grantEpoch: 2 } : grant) }));
+  await fx.runtime.server.enforcePolicyNow();
+  assert.equal((await watcher.waitForFrame(groupChainTerminal(anchorRun.chainId))).status, "partial");
+  assert.deepEqual((await groupRpc(watcher, "bot/group/history", { groupId: nextGroupId })).items.map(m => m.senderId), [fx.accountId, second.botId]);
+  assert.equal(calls, 5);
+});
+
+test("group WSS routes approvals to the actual speaker and presents them only in the group", async t => {
+  const writer = { botId: "bot_writer_peer", name: "Writer", avatar: "whale:blue" };
+  const peer = { botId: "bot_reader_peer", name: "Reader" };
+  let writes = 0;
+  const fx = createE2eHarness(async (controller, options) => {
+    controller.enqueue({ type: "stream-start", warnings: [] });
+    if (options.prompt.at(-1)?.role !== "tool") {
+      controller.enqueue({ type: "tool-call", toolName: "bot_fixture_write", toolCallId: "call:writer",
+        input: JSON.stringify({ body: "approved fixture payload" }), providerExecuted: false });
+      controller.enqueue({ type: "finish", finishReason: "tool-calls", usage: { inputTokens: 2, outputTokens: 1 } });
+      return;
+    }
+    const id = "approved";
+    controller.enqueue({ type: "text-start", id });
+    controller.enqueue({ type: "text-delta", id, delta: "Saved after review." });
+    finishGroupModel(controller, id);
+  }, { moreBots: [writer, peer], accountPermissions: { browser: true }, browserToolsProvider: scope => scope.botId === writer.botId ? {
+    bot_fixture_write: createTool({ id: "bot_fixture_write", description: "Save an entry in a test fixture",
+      inputSchema: z.strictObject({ body: z.string() }), requireApproval: true,
+      execute: async ({ body }) => { writes++; return { saved: body === "approved fixture payload" }; } }),
+  } : {} });
+  t.after(() => fx.cleanup());
+  const { url } = await fx.runtime.start();
+  const anchor = await groupConnect(t, url, fx.makeAppClient());
+  const groupId = (await groupRpc(anchor, "bot/group/create", { title: "Review", botIds: [writer.botId, peer.botId] })).group.groupId;
+  const { chainId } = await groupRpc(anchor, "bot/group/turn/send", { groupId, requestId: "req_group_approval", text: "Save this", mentions: [writer.botId] });
+  const cardFrame = await anchor.waitForFrame(f => f.t === "bot/group/confirm/request");
+  assert.equal(cardFrame.speakerBotId, writer.botId);
+  assert.equal(cardFrame.botName, writer.name);
+  assert.equal(cardFrame.botAvatar, writer.avatar);
+  const { turnId, confirmation: { confirmId, toolCallId, argsDigest } } = cardFrame;
+  const approval = { groupId, chainId, speakerBotId: writer.botId, turnId, confirmId, toolCallId, argsDigest, decision: { approved: true } };
+  const legacyWriter = await groupConnect(t, url, fx.makeAppClient(writer), [BOT_CAP_CORE]);
+  assert.deepEqual((await legacyWriter.rpc("bot/turn/subscribe")).value.pendingConfirmations, []);
+  assert.equal((await legacyWriter.rpc("bot/confirm/respond", { turnId, confirmId, toolCallId, argsDigest, decision: approval.decision })).error.code, "confirm/not-found");
+  assert.equal((await legacyWriter.rpc("bot/turn/cancel", { turnId })).error.code, "turn/not-found");
+  const viewer = await groupConnect(t, url, fx.makeAppClient(peer));
+  const resumed = (await groupRpc(viewer, "bot/group/turn/subscribe", { groupId })).activeChain.activeTurn;
+  assert.equal(resumed.speakerBotId, writer.botId);
+  assert.equal(resumed.confirmations[0].confirmId, confirmId);
+  assert.equal((await viewer.rpc("bot/group/confirm/respond", { ...approval, speakerBotId: peer.botId })).error.code, "confirm/not-found");
+  assert.equal((await viewer.rpc("bot/group/confirm/respond", { ...approval, argsDigest: "f".repeat(64) })).error.code, "confirm/mismatch");
+  assert.equal(writes, 0);
+  await groupRpc(viewer, "bot/group/confirm/respond", approval);
+  assert.equal((await viewer.waitForFrame(groupChainTerminal(chainId))).status, "completed");
+  assert.equal(writes, 1);
+  assert.equal((await viewer.rpc("bot/group/confirm/respond", approval)).error.code, "confirm/not-found");
+  await groupRpc(viewer, "bot/group/delete", { groupId });
+  assert.equal(fx.runtime.ledger.getTurnById(turnId), null);
+  assert.equal(fx.runtime.ledger.getConfirmation(confirmId), null);
 });

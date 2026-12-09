@@ -20,7 +20,7 @@ import {
   type BotMcpHeaderEntry,
   type BotMcpServer,
 } from "@dsh-mobile/protocol";
-import type { BotAuthenticatedSession } from "./admission.ts";
+import type { BotSessionActor } from "./admission.ts";
 import { resolveAndValidateEgressTarget, type EgressDnsResolver } from "./capabilities/egress-proxy.ts";
 import type { BotToolMap } from "./capabilities/registry.ts";
 import type { BotLedger } from "./ledger.ts";
@@ -90,7 +90,7 @@ interface McpOAuthAttempt {
   readonly clientId: string;
   readonly clientSecret?: string;
   readonly resource: string;
-  readonly session: BotAuthenticatedSession;
+  readonly session: BotSessionActor;
   readonly expiresAt: number;
   verifier: string | null;
   status: BotMcpAttemptState;
@@ -158,7 +158,7 @@ export class BotMcpConnections {
     private readonly store: BotMcpStore,
     private readonly platformId: string,
     private readonly platformOrigin: string,
-    private readonly assertAccess: (session: BotAuthenticatedSession) => void,
+    private readonly assertAccess: (session: BotSessionActor) => void,
     private readonly now: () => number,
   ) {
     if (options.encryptionKey.byteLength !== 32) {
@@ -199,7 +199,7 @@ export class BotMcpConnections {
     };
   }
 
-  async request(session: BotAuthenticatedSession, request: BotMcpConnectionRequest): Promise<BotMcpConnectionResponse> {
+  async request(session: BotSessionActor, request: BotMcpConnectionRequest): Promise<BotMcpConnectionResponse> {
     this.assertAccess(session);
     const key = this.accountKey(session);
     switch (request.action) {
@@ -307,7 +307,7 @@ export class BotMcpConnections {
   }
 
   async loadToolsForTurn(
-    session: BotAuthenticatedSession,
+    session: BotSessionActor,
     ledger: BotLedger,
     signal: AbortSignal,
   ): Promise<LoadedUserMcpTools> {
@@ -395,7 +395,7 @@ export class BotMcpConnections {
   }
 
   private async createServer(
-    session: BotAuthenticatedSession,
+    session: BotSessionActor,
     key: string,
     request: Extract<BotMcpConnectionRequest, { action: "create" }>,
   ): Promise<BotMcpConnectionResponse> {
@@ -442,7 +442,7 @@ export class BotMcpConnections {
   }
 
   private async updateServer(
-    session: BotAuthenticatedSession,
+    session: BotSessionActor,
     key: string,
     request: Extract<BotMcpConnectionRequest, { action: "update" }>,
   ): Promise<BotMcpConnectionResponse> {
@@ -495,7 +495,7 @@ export class BotMcpConnections {
   }
 
   private async startOAuth(
-    session: BotAuthenticatedSession,
+    session: BotSessionActor,
     key: string,
     serverId: string,
     expectedRevision: number,
@@ -567,11 +567,11 @@ export class BotMcpConnections {
     return { action: "oauth_start", serverId, attemptId, authorizationUrl, expiresAt };
   }
 
-  private async testServer(session: BotAuthenticatedSession, key: string, serverId: string): Promise<BotMcpServer> {
+  private async testServer(session: BotSessionActor, key: string, serverId: string): Promise<BotMcpServer> {
     return this.probeAndPersistTools(session, key, serverId);
   }
 
-  private async probeAndPersistTools(session: BotAuthenticatedSession, key: string, serverId: string): Promise<BotMcpServer> {
+  private async probeAndPersistTools(session: BotSessionActor, key: string, serverId: string): Promise<BotMcpServer> {
     const loaded = this.loadServers(key);
     const server = loaded.servers.find(item => item.serverId === serverId);
     if (!server) throw new BotError("mcp/connection-conflict", "MCP server not found");
@@ -634,7 +634,7 @@ export class BotMcpConnections {
   }
 
   private toggleServer(
-    session: BotAuthenticatedSession,
+    session: BotSessionActor,
     key: string,
     serverId: string,
     expectedRevision: number,
@@ -650,7 +650,7 @@ export class BotMcpConnections {
     return this.toView(updated, session);
   }
 
-  private deleteServer(session: BotAuthenticatedSession, key: string, serverId: string, expectedRevision: number): string {
+  private deleteServer(session: BotSessionActor, key: string, serverId: string, expectedRevision: number): string {
     const loaded = this.loadServers(key);
     const existing = loaded.servers.find(item => item.serverId === serverId);
     if (!existing || existing.revision !== expectedRevision) throw new BotError("mcp/connection-conflict");
@@ -835,7 +835,7 @@ export class BotMcpConnections {
   }
 
   private async resolveAuthHeaders(
-    session: BotAuthenticatedSession,
+    session: BotSessionActor,
     key: string,
     server: StoredMcpServer,
     signal: AbortSignal,
@@ -986,13 +986,13 @@ export class BotMcpConnections {
     return parsed;
   }
 
-  private isServerEnabledForTurn(server: StoredMcpServer, session: BotAuthenticatedSession): boolean {
+  private isServerEnabledForTurn(server: StoredMcpServer, session: BotSessionActor): boolean {
     if (server.state !== "ready") return false;
     if (server.accountEpoch !== session.authEpoch.account || server.nodeEpoch !== session.authEpoch.node) return false;
     return !server.disabledBots.some(entry => entry.botId === session.botId && entry.epoch === session.authEpoch.botGrant);
   }
 
-  private toView(server: StoredMcpServer, session: BotAuthenticatedSession): BotMcpServer {
+  private toView(server: StoredMcpServer, session: BotSessionActor): BotMcpServer {
     const staleEpoch = server.accountEpoch !== session.authEpoch.account || server.nodeEpoch !== session.authEpoch.node;
     const state: BotMcpConnectionState = staleEpoch && server.authMode === "oauth" ? "reauthorize" : server.state;
     const enabledForBot = !staleEpoch && !server.disabledBots.some(entry => entry.botId === session.botId && entry.epoch === session.authEpoch.botGrant);
@@ -1029,11 +1029,11 @@ export class BotMcpConnections {
     if (attempt.expiresAt <= this.now()) throw new BotError("auth/expired");
   }
 
-  private accountKey(session: BotAuthenticatedSession): string {
+  private accountKey(session: BotSessionActor): string {
     return JSON.stringify([this.platformId, this.platformOrigin, session.nodeId, session.accountId]);
   }
 
-  private owner(session: BotAuthenticatedSession): string {
+  private owner(session: BotSessionActor): string {
     const { authEpoch } = session;
     return JSON.stringify([
       session.nodeId, session.accountId, session.botId, session.loginSessionId,

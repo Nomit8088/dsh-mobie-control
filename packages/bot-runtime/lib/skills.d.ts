@@ -31,6 +31,8 @@ export interface BotSkillPermissionContext {
     readonly permissions: BotAccountPermissions;
     readonly configuredConnectors?: ReadonlySet<string>;
     readonly isConnectorAuthorized?: (connectorId: string) => boolean;
+    /** Shared groups can use node public skills backed only by public web tools. */
+    readonly publicOnly?: boolean;
 }
 /**
  * Reserved Phase 2 extension point for resolving logical path placeholders

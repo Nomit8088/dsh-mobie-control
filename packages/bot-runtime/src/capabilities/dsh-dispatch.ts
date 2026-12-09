@@ -1,7 +1,7 @@
 import { createTool } from "@mastra/core/tools";
 import { z } from "zod";
 import { BotError, botValueCanonicalJson, type BotDshDispatchReceipt } from "@dsh-mobile/protocol";
-import type { BotAuthenticatedSession } from "../admission.ts";
+import type { BotSessionActor } from "../admission.ts";
 import { redactDshText, type BotDshDispatch, type DshPreparedTarget, type DshWriteRequest } from "../dsh-dispatch.ts";
 import type { BotToolMap } from "./registry.ts";
 
@@ -32,7 +32,7 @@ export interface DshApprovalDetails {
 
 /** Call only for an authenticated interactive turn, never from the scheduler. */
 export function createDshDispatchTools(options: {
-  service: BotDshDispatch; session: BotAuthenticatedSession; signal: AbortSignal;
+  service: BotDshDispatch; session: BotSessionActor; signal: AbortSignal;
   consumeApproval: (tool: string, callId: string | undefined, args: unknown, binding: Record<string, unknown>) => void;
   onReceipt: (receipt: BotDshDispatchReceipt) => void;
 }): { tools: BotToolMap; approvalDetails: (tool: string, args: unknown) => DshApprovalDetails | undefined } {

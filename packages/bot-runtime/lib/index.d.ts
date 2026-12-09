@@ -61,6 +61,8 @@ export * from "./capabilities/registry.ts";
 export * from "./engine/types.ts";
 export * from "./engine/prompt-builder.ts";
 export * from "./engine/thread-compactor.ts";
+export * from "./engine/group-orchestrator.ts";
+export * from "./group-store.ts";
 export * from "./engine/memory-extractor.ts";
 export * from "./engine/mastra-engine.ts";
 export * from "./transport.ts";

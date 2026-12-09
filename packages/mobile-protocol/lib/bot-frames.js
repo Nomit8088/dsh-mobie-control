@@ -12,6 +12,7 @@ import { BOT_CAP_CTEAM_CONNECTION, BOT_CAP_GITLAB_CONNECTION, BOT_CAP_OBSIDIAN_C
 import { BOT_CAP_DSH_DISPATCH, parseBotDshDispatches, parseBotDshConnectionRequest, } from "./bot-dsh.js";
 import { BOT_CAP_COMPUTER, checkBotComputerStateFrame, isBotComputerContext, parseBotComputerControlArgs, parseBotComputerSettingsSetArgs, parseBotComputerStreamCloseArgs, } from "./bot-computer.js";
 import { BOT_CAP_TURN_SOURCES, isBotConnectorHints, isBotTurnSources, } from "./bot-turn-sources.js";
+import { BOT_CAP_GROUPS, BOT_GROUP_RPC_METHODS, checkBotGroupPushFrame, isBotGroupRpcMethod, isBotGroupsContext, parseBotGroupRpcArgs, } from "./bot-groups.js";
 import { platformParseData } from "./platform-data.js";
 import { checkPlatformWindow } from "./platform-sign.js";
 import { isPlatformBase64url, platformExact, platformInteger } from "./platform.js";
@@ -64,6 +65,7 @@ export const BOT_RPC_METHODS = [
     "bot/attachment/commit",
     "bot/attachment/abort",
     "bot/deliverable/read",
+    ...BOT_GROUP_RPC_METHODS,
 ];
 // ---------------------------------------------------------------------------
 // Handshake proof verification
@@ -296,7 +298,7 @@ const checkBotChatFeatures = v => platformExact(v, {
 const checkBotContextV1 = v => {
     if (!isPlainRecord(v))
         return false;
-    const { modelEfforts, selectedReasoningEffort, googleConnection, cliConnectors, mcpConnections, mailConnection, gitlabConnection, cteamConnection, obsidianConnection, dshDispatch, computer, chatFeatures, turnStatus, recentHistory, turnSources, memory, threadsSummary, agentProfile, skills, ...rest } = v;
+    const { modelEfforts, selectedReasoningEffort, googleConnection, cliConnectors, mcpConnections, mailConnection, gitlabConnection, cteamConnection, obsidianConnection, dshDispatch, computer, chatFeatures, turnStatus, recentHistory, turnSources, memory, threadsSummary, agentProfile, skills, groups, ...rest } = v;
     if (!checkBotContextBase(rest))
         return false;
     const context = rest;
@@ -331,6 +333,8 @@ const checkBotContextV1 = v => {
     if (Object.hasOwn(v, "agentProfile") && (agentProfile !== true || !context.negotiatedCaps.includes(BOT_CAP_AGENT_PROFILE)))
         return false;
     if (Object.hasOwn(v, "skills") && (!context.negotiatedCaps.includes(BOT_CAP_SKILLS) || !isBotSkillsContext(skills)))
+        return false;
+    if (Object.hasOwn(v, "groups") && (!context.negotiatedCaps.includes(BOT_CAP_GROUPS) || !isBotGroupsContext(groups)))
         return false;
     if (Object.hasOwn(v, "chatFeatures")) {
         if (!context.negotiatedCaps.includes(BOT_CAP_CHAT_FEATURES) || !checkBotChatFeatures(chatFeatures))
@@ -490,6 +494,12 @@ export function parseBotRpcArgs(method, rawArgs) {
     }
     if (!isPlainRecord(args)) {
         throw new BotError("protocol/args-invalid", `${method} args must be a plain object`);
+    }
+    if (isBotGroupRpcMethod(method)) {
+        const parsed = parseBotGroupRpcArgs(method, args);
+        if (!parsed)
+            throw new BotError("protocol/args-invalid", `invalid ${method} args`);
+        return parsed;
     }
     switch (method) {
         case "bot/turn/send": {
@@ -1268,6 +1278,8 @@ export function parseBotServerFrame(rawText, maxBytes = BOT_DEFAULT_LIMITS.maxFr
             return snap;
         }
         default:
+            if (checkBotGroupPushFrame(snap))
+                return snap;
             throw new BotError("protocol/bad-frame", `unsupported server frame type: ${snap.t}`);
     }
 }

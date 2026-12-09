@@ -5,7 +5,7 @@ import {
   type BotCliConnector,
   type BotMailProvider,
 } from "@dsh-mobile/protocol";
-import type { BotAuthenticatedSession } from "./admission.ts";
+import type { BotSessionActor } from "./admission.ts";
 import type { BotCliConnections } from "./cli-connections.ts";
 import type { BotGoogleConnections } from "./google-connections.ts";
 import type { BotMailConnections } from "./mail-connections.ts";
@@ -22,7 +22,7 @@ export interface BotConnectorStatusItem {
 }
 
 export interface BotConnectorStatusContext {
-  readonly session: BotAuthenticatedSession;
+  readonly session: BotSessionActor;
   readonly livePermissions: BotAccountPermissions;
 }
 

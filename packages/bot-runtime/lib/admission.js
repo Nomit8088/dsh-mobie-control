@@ -1,5 +1,5 @@
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, sign as cryptoSign, verify as cryptoVerify, } from "node:crypto";
-import { BOT_CAP_AGENT_PROFILE, BOT_CAP_BROWSER, BOT_CAP_CHAT_FEATURES, BOT_CAP_COMPUTER, BOT_CAP_MEMORY, BOT_CAP_PERSONAL_SETTINGS, BOT_CAP_GOOGLE_CONNECTION, BOT_CAP_CLI_CONNECTORS, BOT_CAP_MCP_CONNECTIONS, BOT_CAP_MAIL_CONNECTION, BOT_CAP_GITLAB_CONNECTION, BOT_CAP_CTEAM_CONNECTION, BOT_CAP_DSH_DISPATCH, BOT_CAP_OBSIDIAN_CONNECTION, BOT_CAP_REASONING, BOT_CAP_RECENT_HISTORY, BOT_CAP_SCHEDULES, BOT_CAP_SEARCH, BOT_CAP_SKILLS, BOT_CAP_THREADS, BOT_CAP_TURN_SOURCES, BOT_CAP_TURN_STATUS, BOT_CHAT_ATTACHMENT_MIME_TYPES, BOT_DEFAULT_LIMITS, BOT_PROTOCOL_PATH, BOT_PROTOCOL_VERSION, BotError, PLATFORM_CHALLENGE_LIFETIME_MS, b64urlDecode, b64urlEncode, botAuthEpochsEqual, botMainThreadId, botSigningBytes, checkPlatformTime, computeBotBindingId, computeBotOfferDigest, isBotChatImageMimeType, parseBotHandshakeFrame, verifyBotAppProof, verifyBotNodeProof, verifyBotSigned, } from "@dsh-mobile/protocol";
+import { BOT_CAP_AGENT_PROFILE, BOT_CAP_BROWSER, BOT_CAP_CHAT_FEATURES, BOT_CAP_COMPUTER, BOT_CAP_MEMORY, BOT_CAP_PERSONAL_SETTINGS, BOT_CAP_GOOGLE_CONNECTION, BOT_CAP_CLI_CONNECTORS, BOT_CAP_MCP_CONNECTIONS, BOT_CAP_MAIL_CONNECTION, BOT_CAP_GITLAB_CONNECTION, BOT_CAP_CTEAM_CONNECTION, BOT_CAP_DSH_DISPATCH, BOT_CAP_OBSIDIAN_CONNECTION, BOT_CAP_REASONING, BOT_CAP_RECENT_HISTORY, BOT_CAP_SCHEDULES, BOT_CAP_SEARCH, BOT_CAP_SKILLS, BOT_CAP_THREADS, BOT_CAP_TURN_SOURCES, BOT_CAP_TURN_STATUS, BOT_CHAT_ATTACHMENT_MIME_TYPES, BOT_DEFAULT_LIMITS, BOT_CAP_GROUPS, BOT_GROUP_MAX_BOTS, BOT_GROUP_MAX_CHAIN_REPLIES, BOT_GROUP_MAX_GROUPS_PER_ACCOUNT, BOT_PROTOCOL_PATH, BOT_PROTOCOL_VERSION, BotError, PLATFORM_CHALLENGE_LIFETIME_MS, b64urlDecode, b64urlEncode, botAuthEpochsEqual, botMainThreadId, botSigningBytes, checkPlatformTime, computeBotBindingId, computeBotOfferDigest, isBotChatImageMimeType, parseBotHandshakeFrame, verifyBotAppProof, verifyBotNodeProof, verifyBotSigned, } from "@dsh-mobile/protocol";
 import { getEffectiveBotDefinition, resolveBotMemoryConfig, resolveEffectiveQuotas, } from "./config.js";
 import { BotModelCatalogManager } from "./model-catalog.js";
 // ---------------------------------------------------------------------------
@@ -619,6 +619,39 @@ export class BotAdmissionController {
         }
         return { ok: true, subjectEpoch, botPolicy, localBot, accountPolicy };
     }
+    /** Resolve a same-owner speaker against the current signed policy for the original phone and login. */
+    resolveGroupSpeaker(anchor, botId) {
+        if (!anchor.context.groups || !anchor.context.negotiatedCaps.includes(BOT_CAP_GROUPS))
+            return null;
+        const current = this.checkRuntimeAccess(anchor);
+        if (!current.allowed)
+            return null;
+        const subject = current.policy.subjectEpochs.find(entry => entry.nodeId === anchor.nodeId && entry.botId === botId
+            && entry.accountId === anchor.accountId && entry.deviceId === anchor.deviceId && entry.registrationId === anchor.registrationId);
+        if (!subject || subject.authEpoch.account !== anchor.authEpoch.account || subject.authEpoch.node !== anchor.authEpoch.node
+            || subject.authEpoch.registration !== anchor.authEpoch.registration)
+            return null;
+        const identity = {
+            nodeId: anchor.nodeId, botId, accountId: anchor.accountId, registrationId: anchor.registrationId,
+            deviceId: anchor.deviceId, loginSessionId: anchor.loginSessionId, deviceKeyFingerprint: anchor.deviceKeyFingerprint,
+            authEpoch: subject.authEpoch, expiresAt: anchor.leaseExpiresAt, loginAbsoluteExpiresAt: anchor.loginAbsoluteExpiresAt,
+        };
+        const checked = this.evaluatePolicyForLease(current.policy, identity, this.getEffectiveTime());
+        if (!checked.ok)
+            return null;
+        const scope = this.buildActorScope(identity, checked.localBot, checked.botPolicy, checked.accountPolicy);
+        if (!scope.allowedModels.length)
+            return null;
+        return {
+            nodeId: anchor.nodeId, botId, accountId: anchor.accountId, registrationId: anchor.registrationId, deviceId: anchor.deviceId,
+            loginSessionId: anchor.loginSessionId, deviceKeyFingerprint: anchor.deviceKeyFingerprint, leaseId: anchor.leaseId,
+            bindingId: anchor.bindingId, authEpoch: subject.authEpoch, leaseExpiresAt: anchor.leaseExpiresAt,
+            loginAbsoluteExpiresAt: anchor.loginAbsoluteExpiresAt, scope,
+            context: { ...anchor.context, botId, threadId: scope.threadId, authEpoch: subject.authEpoch,
+                capabilityPacks: scope.capabilityPacks, modelCatalog: scope.allowedModels, selectedModel: scope.defaultModel ?? null,
+                activeTurn: null, pendingConfirmations: [] },
+        };
+    }
     buildActorScope(lease, localBot, _botPolicy, accountPolicy) {
         const nodeCaps = this.#getNodeCapabilities();
         const effectiveModels = accountPolicy.allowedModels.filter(m => this.#modelCatalog.hasModel(m));
@@ -952,6 +985,8 @@ export class BotNodeHandshakeSession {
             : null;
         const nodeCaps = this.#controller.getNodeCapabilities();
         const negotiatedCaps = this.#offeredCaps.filter(cap => {
+            if (cap === BOT_CAP_GROUPS)
+                return Boolean(admission.localBot.ownerAccountId === lease.accountId && scope.allowedModels.length);
             if (cap === BOT_CAP_PERSONAL_SETTINGS)
                 return true;
             if (cap === BOT_CAP_MEMORY)
@@ -1009,6 +1044,10 @@ export class BotNodeHandshakeSession {
             bindingId: binding.bindingId,
             threadId: scope.threadId,
             negotiatedCaps,
+            ...(negotiatedCaps.includes(BOT_CAP_GROUPS) ? { groups: {
+                    enabled: true, maxGroupsPerAccount: BOT_GROUP_MAX_GROUPS_PER_ACCOUNT,
+                    maxBotsPerGroup: BOT_GROUP_MAX_BOTS, maxChainReplies: BOT_GROUP_MAX_CHAIN_REPLIES,
+                } } : {}),
             ...(negotiatedCaps.includes(BOT_CAP_GOOGLE_CONNECTION) ? { googleConnection: true } : {}),
             ...(negotiatedCaps.includes(BOT_CAP_CLI_CONNECTORS) && this.cliConnectors ? { cliConnectors: this.cliConnectors } : {}),
             ...(negotiatedCaps.includes(BOT_CAP_MCP_CONNECTIONS) && this.mcpConnections ? { mcpConnections: this.mcpConnections } : {}),
@@ -1057,6 +1096,8 @@ export class BotNodeHandshakeSession {
             capabilityPacks: [...scope.capabilityPacks],
             activeTurn,
             pendingConfirmations: pendingConfirmations.filter(item => {
+                if (this.#controller.ledger.getTurnById(item.turnId)?.threadId.startsWith("group:"))
+                    return false;
                 if (item.toolName !== "bot_dsh_dispatch" && item.toolName !== "bot_dsh_stop")
                     return true;
                 return negotiatedCaps.includes(BOT_CAP_DSH_DISPATCH)

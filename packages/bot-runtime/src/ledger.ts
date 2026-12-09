@@ -41,6 +41,7 @@ import { BotCliStore } from "./cli-store.ts";
 import { BotMcpStore } from "./mcp-store.ts";
 import { BotMailStore } from "./mail-store.ts";
 import { BotAppConnectionStore } from "./app-connection-store.ts";
+import { BotGroupStore } from "./group-store.ts";
 import { BotMemoryStore } from "./memory-store.ts";
 import { BotSkillStore } from "./skill-store.ts";
 import { BotThreadStore } from "./thread-store.ts";
@@ -386,6 +387,7 @@ export class BotLedger {
   readonly mcp: BotMcpStore;
   readonly mail: BotMailStore;
   readonly appConnections: BotAppConnectionStore;
+  readonly groups: BotGroupStore;
   readonly memories: BotMemoryStore;
   readonly threads: BotThreadStore;
   readonly skills: BotSkillStore;
@@ -410,6 +412,7 @@ export class BotLedger {
     this.mcp = new BotMcpStore(this.#db);
     this.mail = new BotMailStore(this.#db);
     this.appConnections = new BotAppConnectionStore(this.#db);
+    this.groups = new BotGroupStore(this.#db);
     this.memories = new BotMemoryStore(this.#db);
     this.threads = new BotThreadStore(this.#db);
     this.skills = new BotSkillStore(this.#db);
@@ -564,6 +567,15 @@ export class BotLedger {
         ON confirmations (bot_id, account_id, status);
       CREATE INDEX IF NOT EXISTS idx_confirmations_turn
         ON confirmations (turn_id, status);
+
+      CREATE INDEX IF NOT EXISTS idx_turn_intents_group_thread
+        ON turn_intents (thread_id) WHERE thread_id GLOB 'group:*';
+      CREATE TRIGGER IF NOT EXISTS bot_groups_purge_engine_records AFTER DELETE ON bot_groups BEGIN
+        DELETE FROM confirmations WHERE turn_id IN (
+          SELECT turn_id FROM turn_intents WHERE thread_id GLOB 'group:*' AND thread_id = 'group:' || old.group_id
+        );
+        DELETE FROM turn_intents WHERE thread_id GLOB 'group:*' AND thread_id = 'group:' || old.group_id;
+      END;
 
       CREATE TABLE IF NOT EXISTS audit_log (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -758,6 +770,7 @@ export class BotLedger {
           instructions = CASE WHEN excluded.deleted = 1 THEN '' ELSE personal_bot_definitions.instructions END
       `).run(botId, platformId, nodeId, ownerAccountId, operationId, revision,
         change.type === "upsert" ? change.displayName : "", change.type === "upsert" ? change.avatar : null, deleted ? 1 : 0);
+      if (deleted) this.groups.removeDeletedBotMemberships(nodeId, botId);
       return this.getPersonalBotDefinition(botId);
     });
   }
@@ -1097,6 +1110,8 @@ export class BotLedger {
         }
       }
 
+      this.groups.removeUnavailableBotMemberships(payload.nodeId, payload.bots.filter(bot => bot.status === "enabled").map(bot => bot.botId), now);
+
       // Synchronize login revocations carried in snapshot and prune expired entries
       const upsertRev = this.#db.prepare(`
         INSERT INTO revoked_login_sessions (login_session_id, node_id, account_id, operation_id, revoked_at, retain_until)
@@ -1209,6 +1224,7 @@ export class BotLedger {
     argsDigest: string;
     model?: string | null;
     accountQuotas?: { maxDailyTurns: number; maxDailyTokens: number };
+    quotaAccountId?: string;
     now?: number;
   }): BeginTurnIntentResult {
     const now = input.now ?? Date.now();
@@ -1268,7 +1284,7 @@ export class BotLedger {
         );
 
       const reserved = input.accountQuotas
-        ? this.reserveAccountTurn(input.accountId, input.turnId, input.accountQuotas, now)
+        ? this.reserveAccountTurn(input.quotaAccountId ?? input.accountId, input.turnId, input.accountQuotas, now)
         : undefined;
       if (reserved !== undefined) queueMicrotask(() => this.notifyUsageChanged());
       return {
@@ -1818,6 +1834,10 @@ export class BotLedger {
     grantEpoch = 1,
     now = Date.now(),
   ): void {
+    this.runTransaction(() => this.writeGrantStatus(botId, accountId, status, grantEpoch, now));
+  }
+
+  private writeGrantStatus(botId: string, accountId: string, status: BotGrantStatus, grantEpoch: number, now: number): void {
     this.#db
       .prepare(`
         INSERT INTO bot_grants (bot_id, account_id, status, grant_epoch, updated_at)
@@ -1828,6 +1848,12 @@ export class BotLedger {
           updated_at = excluded.updated_at
       `)
       .run(botId, accountId, status, grantEpoch, now);
+    if (status !== "enabled") this.removeUserGroupMemberships(botId, accountId, now);
+  }
+
+  private removeUserGroupMemberships(botId: string, accountId: string, now: number): void {
+    const nodeId = this.getPersonalBotDefinition(botId)?.nodeId ?? this.getSignedPolicy()?.payload.nodeId;
+    this.groups.removeBotMemberships(botId, accountId, now, nodeId);
   }
 
   getGrantStatus(botId: string, accountId: string): { status: BotGrantStatus; grantEpoch: number } | null {
@@ -2159,7 +2185,7 @@ export class BotLedger {
 
   revokeUserGrant(botId: string, accountId: string, nextGrantEpoch: number, now = Date.now()): void {
     this.runTransaction(() => {
-      this.setGrantStatus(botId, accountId, "revoked", nextGrantEpoch, now);
+      this.writeGrantStatus(botId, accountId, "revoked", nextGrantEpoch, now);
       this.#db
         .prepare(`
           UPDATE bot_schedules
@@ -2676,6 +2702,7 @@ export class BotLedger {
 
   purgeUserRecords(botId: string, accountId: string, now = Date.now()): void {
     this.runTransaction(() => {
+      this.removeUserGroupMemberships(botId, accountId, now);
       this.#db.prepare("DELETE FROM user_model_prefs WHERE bot_id = ? AND account_id = ?").run(botId, accountId);
       this.#db.prepare("DELETE FROM bot_computer_settings WHERE bot_id = ? AND account_id = ?").run(botId, accountId);
       this.#db.prepare("DELETE FROM bot_dsh_dispatch_settings WHERE bot_id = ? AND account_id = ?").run(botId, accountId);
@@ -2701,6 +2728,7 @@ export class BotLedger {
     this.threads.purgeAccountThreads(accountId);
     this.skills.purgeAccountSkills(accountId);
     this.runTransaction(() => {
+      this.groups.purgeOwnedSingleAccountGroups(accountId);
       this.#db.prepare("DELETE FROM user_model_prefs WHERE account_id = ?").run(accountId);
       this.#db.prepare("DELETE FROM bot_computer_settings WHERE account_id = ?").run(accountId);
       this.#db.prepare("DELETE FROM bot_dsh_dispatch_settings WHERE account_id = ?").run(accountId);

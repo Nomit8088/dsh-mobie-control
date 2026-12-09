@@ -17,11 +17,13 @@ import type { NewSessionDraftTarget } from "../chat/new-session-draft.ts";
 import type { PlatformRecentSessions } from "../store/platform-recent.ts";
 import type { DualHomeMode } from "../store/bot-home-prefs.ts";
 import { canCreatePersonalBot, type BotStore, type BotStoreSnapshot } from "../store/bot-store.ts";
+import { EMPTY_BOT_GROUPS, type BotGroupTarget } from "../store/bot-group-store.ts";
 import { computerPresence, computerPresentation, emptyComputers, hostAccessDenied, noComputersSubscription, type ComputerIconKey, type PlatformComputers } from "../store/platform-computers.ts";
 import type { SessionRecoveryStatus } from "./PlatformCachedChatScreen.tsx";
 import { requestAvatarMotion, type AvatarMotionRequest } from "../ui/brand/avatar-motion.ts";
 import { WhaleModeSwitcher } from "../ui/brand/WhaleModeSwitcher.tsx";
 import { BotHomeSection, resolveDisplayBots } from "../ui/codex/BotHomeSection.tsx";
+import { BotGroupHomeSection } from "../ui/codex/BotGroupHomeSection.tsx";
 import { BotHomeToolbar } from "../ui/codex/BotHomeToolbar.tsx";
 import { CachedHomeSessions } from "../ui/codex/CachedHomeSessions.tsx";
 import { ComputerIcon } from "../ui/codex/ComputerIcon.tsx";
@@ -72,6 +74,7 @@ type Computer = { hostId: string; title: string; iconKey: ComputerIconKey; insta
 
 const noSubscription = () => () => {};
 const noBotSnapshot = (): BotStoreSnapshot | null => null;
+const noGroupSnapshot = () => EMPTY_BOT_GROUPS;
 const emptyRecent: RecentSnapshot = { preferredHostId: null, autoConnectSuppressed: false, hosts: [] };
 const noRecent = () => emptyRecent;
 
@@ -115,6 +118,8 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
   const showToast = useAppStore(state => state.showToast);
   const phase = useOverlayState(overlay);
   const botState = useSyncExternalStore(botStore?.subscribe ?? noSubscription, botStore?.getSnapshot ?? noBotSnapshot);
+  const groupController = botStore?.groups;
+  const groups = useSyncExternalStore(groupController?.subscribe ?? noSubscription, groupController?.getSnapshot ?? noGroupSnapshot);
   const { store: botPrefsStore, prefs: botPrefs } = useBotHomePrefs(settingsStore, { platformOrigin, accountId });
   const connectedScope = useSyncExternalStore(business?.subscribe ?? noSubscription, () => business?.getSnapshot().active ?? null);
   const active = connectedScope?.accountId === accountId ? connectedScope : null;
@@ -448,10 +453,25 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
     navigate({ name: "bot_create", personalScope: scope });
   }, [botStore, navigate]);
 
+  const openGroup = useCallback((target: BotGroupTarget) => {
+    const scope = groupController?.getSnapshot().scope;
+    if (scope == null) return;
+    Keyboard.dismiss();
+    navigate({ name: "bot_group_chat", nodeId: target.nodeId, groupId: target.groupId, groupScope: scope });
+  }, [groupController, navigate]);
+
+  const openCreateGroup = useCallback(() => {
+    const scope = groupController?.getSnapshot().scope;
+    if (scope == null) return;
+    Keyboard.dismiss();
+    navigate({ name: "bot_group_create", groupScope: scope });
+  }, [groupController, navigate]);
+
   const refreshBotsAndDirectory = useCallback(() => {
     void botStore?.refreshDirectory();
+    void groupController?.refreshDirectory();
     void directory?.refresh();
-  }, [botStore, directory]);
+  }, [botStore, directory, groupController]);
 
   const personal = botState?.personal;
   const canCreateBot = Boolean(
@@ -461,13 +481,18 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
   const hasBotSurface = Boolean(
     botStore &&
     botState?.directoryStatus !== "unsupported" &&
-    (resolveDisplayBots(botState).length > 0 || canCreateBot),
+    (resolveDisplayBots(botState).length > 0 || canCreateBot || groups.groups.length > 0),
   );
   const canSwitchMode = hasWorkbench && hasBotSurface;
   const showBotHome = Boolean(botStore) && (!hasWorkbench || (canSwitchMode && botPrefs.homeMode === "bots"));
   useEffect(() => {
     if (!visible || !showBotHome) setConnectionsOpen(false);
   }, [showBotHome, visible]);
+  useEffect(() => {
+    const visibleBots = visible && showBotHome;
+    groupController?.setHomeVisible(visibleBots);
+    return () => groupController?.setHomeVisible(false);
+  }, [groupController, showBotHome, visible]);
   const toggleHomeMode = useCallback(() => {
     if (!canSwitchMode || !botPrefsStore) return;
     Keyboard.dismiss();
@@ -598,7 +623,7 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
       {instances.failure && <ActionButton label="重新查询" style={{ alignSelf: "flex-start" }} onPress={refreshComputers} disabled={listing} />}
     </View>}
   </>;
-  const refreshingBots = botState?.refreshingDirectory === true || personal?.refreshing === true;
+  const refreshingBots = botState?.refreshingDirectory === true || personal?.refreshing === true || groups.refreshing;
   return <View style={{ flex: 1, backgroundColor: colors.bg, ...screenEdges(insets) }}>
     {showBotHome && botStore ? <>
       <View style={[styles.header, frame.landscape && styles.compactHeader]}>
@@ -640,6 +665,7 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
         <ScrollView style={{ flex: 1 }} keyboardShouldPersistTaps="handled"
           refreshControl={<RefreshControl refreshing={refreshingBots} onRefresh={refreshBotsAndDirectory}
             colors={[colors.text]} tintColor={colors.text} />}>
+          <BotGroupHomeSection snapshot={groups} query={botQuery} onOpen={openGroup} onCreate={openCreateGroup} />
           <BotHomeSection
             snapshot={botState}
             botStore={botStore}

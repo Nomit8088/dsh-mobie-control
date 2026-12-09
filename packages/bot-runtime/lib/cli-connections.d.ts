@@ -1,5 +1,5 @@
 import { type BotCliConnectionRequest, type BotCliConnectionResponse, type BotCliConnector, type BotCliConnectorsContext } from "@dsh-mobile/protocol";
-import type { BotAuthenticatedSession } from "./admission.ts";
+import type { BotSessionActor } from "./admission.ts";
 import type { BotSandboxFs } from "./capabilities/sandbox-fs.ts";
 import { type CliChild, type CliSpawnSpec } from "./cli-process.ts";
 import { BotCliStore } from "./cli-store.ts";
@@ -36,13 +36,13 @@ export declare class BotCliConnections {
     private readonly platformOrigin;
     private readonly assertAccess;
     private readonly now;
-    constructor(options: BotCliOptions, store: BotCliStore, sandbox: BotSandboxFs, platformId: string, platformOrigin: string, assertAccess: (session: BotAuthenticatedSession) => void, now: () => number);
+    constructor(options: BotCliOptions, store: BotCliStore, sandbox: BotSandboxFs, platformId: string, platformOrigin: string, assertAccess: (session: BotSessionActor) => void, now: () => number);
     close(): void;
     advertised(): BotCliConnectorsContext | undefined;
     isConfigured(connector: BotCliConnector): boolean;
-    isEnabledForBot(session: BotAuthenticatedSession, connector: BotCliConnector): boolean;
-    request(session: BotAuthenticatedSession, request: BotCliConnectionRequest): Promise<BotCliConnectionResponse>;
-    execute(session: BotAuthenticatedSession, connector: BotCliConnector, args: readonly string[], signal: AbortSignal): Promise<CliExecResult>;
+    isEnabledForBot(session: BotSessionActor, connector: BotCliConnector): boolean;
+    request(session: BotSessionActor, request: BotCliConnectionRequest): Promise<BotCliConnectionResponse>;
+    execute(session: BotSessionActor, connector: BotCliConnector, args: readonly string[], signal: AbortSignal): Promise<CliExecResult>;
     private isDisabledForBot;
     private view;
     private start;

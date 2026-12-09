@@ -52,8 +52,8 @@ function summarizeChange(prefix: string, content: string): string {
 export interface CreateMemoryAndSkillToolsOptions {
   readonly scope: BotActorScope;
   readonly threadId: string;
-  readonly memoryStore: BotMemoryStore;
-  readonly threadStore: BotThreadStore;
+  readonly memoryStore?: BotMemoryStore;
+  readonly threadStore?: BotThreadStore;
   readonly skillManager?: BotSkillManager;
   readonly skillPermissionContext?: BotSkillPermissionContext;
   readonly disabledSkillIds?: readonly string[];
@@ -91,8 +91,9 @@ export function createPersonalAgentTools(options: CreateMemoryAndSkillToolsOptio
     now,
   } = options;
 
-  const tools: BotToolMap = {
-    bot_memory_search: createTool({
+  const tools: BotToolMap = {};
+  if (memoryStore) {
+    tools.bot_memory_search = createTool({
       id: "bot_memory_search",
       description:
         "Search the user's long-term account memories (L1) and this Bot's working memories (L2) by keyword.",
@@ -119,9 +120,11 @@ export function createPersonalAgentTools(options: CreateMemoryAndSkillToolsOptio
         });
         return { items };
       },
-    }),
+    });
+  }
 
-    bot_history_search: createTool({
+  if (threadStore) {
+    tools.bot_history_search = createTool({
       id: "bot_history_search",
       description:
         "Search earlier verbatim messages from condensed conversation history in this Bot (read-only). Defaults to the current thread.",
@@ -149,10 +152,10 @@ export function createPersonalAgentTools(options: CreateMemoryAndSkillToolsOptio
           })),
         };
       },
-    }),
-  };
+    });
+  }
 
-  if (!unattended && memoryEnabled) {
+  if (memoryStore && !unattended && memoryEnabled) {
     tools.bot_memory_save = createTool({
       id: "bot_memory_save",
       description:

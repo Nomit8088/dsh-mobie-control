@@ -205,6 +205,9 @@ export function resolveSkillPlaceholders(content, extraPlaceholders) {
  * in their catalog or list responses.
  */
 export function isSkillAuthorizedForScope(requiredConnectors, ctx) {
+    if (ctx.publicOnly) {
+        return requiredConnectors.every(req => ctx.permissions.search && (req === "search" || req === "web"));
+    }
     for (const req of requiredConnectors) {
         if (req === "search" || req === "web") {
             if (!ctx.permissions.search)
@@ -424,13 +427,15 @@ export class BotSkillManager {
         const disabledSet = new Set(disabledSkillIds);
         const out = [];
         const seenSlugs = new Set();
-        for (const priv of this.#store.listByAccount(ctx.accountId)) {
-            if (disabledSet.has(priv.slug) || disabledSet.has(priv.skillId))
-                continue;
-            if (!this.privateVisible(priv, ctx) || !isSkillAuthorizedForScope(priv.requiredConnectors, ctx))
-                continue;
-            seenSlugs.add(priv.slug);
-            out.push({ slug: priv.slug, name: priv.name, description: priv.description });
+        if (!ctx.publicOnly) {
+            for (const priv of this.#store.listByAccount(ctx.accountId)) {
+                if (disabledSet.has(priv.slug) || disabledSet.has(priv.skillId))
+                    continue;
+                if (!this.privateVisible(priv, ctx) || !isSkillAuthorizedForScope(priv.requiredConnectors, ctx))
+                    continue;
+                seenSlugs.add(priv.slug);
+                out.push({ slug: priv.slug, name: priv.name, description: priv.description });
+            }
         }
         for (const pub of this.loadPublicSkills()) {
             if (seenSlugs.has(pub.slug))
@@ -478,11 +483,11 @@ export class BotSkillManager {
         if (disabledSet.has(slug)) {
             throw new BotError("skill/not-found", `skill "${slug}" is disabled for this Bot`);
         }
-        const placeholders = this.#placeholderResolver?.({
+        const placeholders = ctx.publicOnly ? undefined : this.#placeholderResolver?.({
             accountId: ctx.accountId,
             botId: ctx.botId,
         });
-        const priv = this.#store.getBySlug(ctx.accountId, slug);
+        const priv = ctx.publicOnly ? null : this.#store.getBySlug(ctx.accountId, slug);
         if (priv && this.privateVisible(priv, ctx)) {
             if (disabledSet.has(priv.skillId)) {
                 throw new BotError("skill/not-found", `skill "${slug}" is disabled for this Bot`);

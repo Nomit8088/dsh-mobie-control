@@ -1,6 +1,7 @@
-import type { BotAttachmentRef, BotCliConnector, BotConnectorHint, BotConfirmClosedReason, BotConfirmDecision, BotDeliverableSummary, BotDshDispatchReceipt, BotGoogleService, BotMailProvider, BotMemoryChangeEvent, BotHistoryArgs, BotHistoryPage, BotPendingConfirmation, BotSchedule, BotScheduleCreateArgs, BotScheduleUpdateArgs, BotThreadSummary, BotTurnSource, BotTurnTerminalStatus, BotTurnUsage, BotWireError } from "@dsh-mobile/protocol";
+import type { BotAttachmentRef, BotCliConnector, BotConnectorHint, BotConfirmClosedReason, BotConfirmDecision, BotDeliverableSummary, BotDshDispatchReceipt, BotGoogleService, BotGroupMemoryItem, BotGroupMessage, BotGroupQuotaMode, BotGroupVisibilityMode, BotMailProvider, BotMemoryChangeEvent, BotHistoryArgs, BotHistoryPage, BotPendingConfirmation, BotSchedule, BotScheduleCreateArgs, BotScheduleUpdateArgs, BotThreadSummary, BotTurnSource, BotTurnTerminalStatus, BotTurnUsage, BotWireError } from "@dsh-mobile/protocol";
 import type { AppConnectorAccess } from "../app-connector-access.ts";
-import type { BotAuthenticatedSession } from "../admission.ts";
+import type { BotSessionActor } from "../admission.ts";
+import type { GroupExecutionPrivacy } from "./group-orchestrator.ts";
 import type { CliExecResult } from "../cli-connections.ts";
 import type { BotConnectorStatusItem } from "../connector-status.ts";
 import type { BotGoogleToolRequest } from "../google-connections.ts";
@@ -64,13 +65,38 @@ export type BotStreamEvent = {
     readonly error?: BotWireError;
     readonly finishedAt: number;
 };
-export type BotAccessRequirement = boolean | "search" | "browser" | "schedules" | "connectors" | "computer";
+export type BotAccessRequirement = boolean | "search" | "browser" | "schedules" | "connectors" | "computer" | "dshDispatch";
+export interface GroupExecutionContext {
+    readonly groupId: string;
+    readonly triggerAccountId: string;
+    readonly ownerAccountId: string;
+    readonly quotaMode: BotGroupQuotaMode;
+    readonly visibilityMode: BotGroupVisibilityMode;
+    readonly title: string;
+    readonly speakerBotId: string;
+    readonly speakerName: string;
+    readonly members: readonly {
+        readonly botId: string;
+        readonly name: string;
+        readonly specialty?: string;
+    }[];
+    readonly messages: readonly BotGroupMessage[];
+    readonly memories: readonly BotGroupMemoryItem[];
+    readonly summary?: string;
+    readonly attachmentScope?: Pick<BotActorScope, "botId" | "accountId">;
+    readonly handoff?: {
+        readonly allowedBotIds: readonly string[];
+        readonly request: (botId: string) => boolean;
+    };
+    readonly privacy: GroupExecutionPrivacy;
+}
 export interface BotSendTurnInput {
     readonly scope: BotActorScope;
     readonly turnId: string;
     readonly requestId: string;
     /** Optional owned threadId (defaults to main thread when omitted). */
     readonly threadId?: string;
+    readonly groupContext?: GroupExecutionContext;
     readonly text: string;
     readonly attachments?: readonly BotAttachmentRef[];
     readonly modelOverride?: string;
@@ -82,7 +108,7 @@ export interface BotSendTurnInput {
     /** Optional synchronous runtime fence. Tools may require a specific account permission. */
     readonly assertAccess?: (require?: BotAccessRequirement) => void;
     readonly appConnectorActor?: AppConnectorAccess;
-    readonly dshSession?: BotAuthenticatedSession;
+    readonly dshSession?: BotSessionActor;
     /** Google Workspace access bound to the originating account's authenticated Bot session. */
     readonly google?: {
         readonly services: readonly BotGoogleService[];

@@ -85,6 +85,11 @@ async function waitFor(predicate, timeoutMs = 4_000) {
   throw new Error("Timed out waiting for condition");
 }
 
+function sampleTrustedTime() {
+  const now = Date.now();
+  return { now, lastTrustedNow: now, trusted: true };
+}
+
 async function createPhase1Harness(t, options = {}) {
   const platformId = "plat_phase1";
   const platformOrigin = "https://platform.example.com";
@@ -277,7 +282,7 @@ async function createPhase1Harness(t, options = {}) {
           devicePublicKey: identity.publicKeyB64url,
           deviceKeyFingerprint,
           isChallengeConsumed: () => false,
-          time: { now: Date.now(), lastTrustedNow: Date.now(), trusted: true },
+          time: sampleTrustedTime(),
           verify: platformEd25519Verify,
           sha256Hex,
         });
@@ -564,8 +569,8 @@ async function createPhase1Harness(t, options = {}) {
   const accountClient = {
     getAuthorizedSession: () => session,
     currentGeneration: () => ({ bootId: "boot-p1", connectionGeneration: 1, taskGeneration: 1 }),
-    ensureBusinessTime: async () => ({ ok: true, value: { now: Date.now(), lastTrustedNow: Date.now(), trusted: true } }),
-    sampleTrustedTime: () => ({ now: Date.now(), lastTrustedNow: Date.now(), trusted: true }),
+    ensureBusinessTime: async () => ({ ok: true, value: sampleTrustedTime() }),
+    sampleTrustedTime,
     listBots: async () => ({
       ok: true,
       value: {

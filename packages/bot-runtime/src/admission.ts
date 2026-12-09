@@ -33,6 +33,10 @@ import {
   BOT_CAP_TURN_STATUS,
   BOT_CHAT_ATTACHMENT_MIME_TYPES,
   BOT_DEFAULT_LIMITS,
+  BOT_CAP_GROUPS,
+  BOT_GROUP_MAX_BOTS,
+  BOT_GROUP_MAX_CHAIN_REPLIES,
+  BOT_GROUP_MAX_GROUPS_PER_ACCOUNT,
   BOT_PROTOCOL_PATH,
   BOT_PROTOCOL_VERSION,
   BotError,
@@ -149,7 +153,8 @@ export function signBotEnvelope<P extends BotPurpose>(
 // Authenticated session descriptor & runtime fence result types
 // ---------------------------------------------------------------------------
 
-export interface BotAuthenticatedSession {
+/** Transport-fenced execution identity. A delegated group speaker carries policy evidence, not a new signed lease. */
+export interface BotSessionActor {
   readonly nodeId: string;
   readonly botId: string;
   readonly accountId: string;
@@ -162,10 +167,13 @@ export interface BotAuthenticatedSession {
   readonly authEpoch: BotAuthEpoch;
   readonly leaseExpiresAt: number;
   readonly loginAbsoluteExpiresAt: number;
-  /** Server-only accessor for the original authenticated envelope. */
-  readonly getSignedLease: () => BotSigned<"bot-lease">;
   readonly scope: BotActorScope;
   readonly context: BotContextV1;
+}
+
+export interface BotAuthenticatedSession extends BotSessionActor {
+  /** Server-only accessor for the original authenticated envelope. */
+  readonly getSignedLease: () => BotSigned<"bot-lease">;
 }
 
 export type BotRuntimeFenceResult =
@@ -948,8 +956,37 @@ export class BotAdmissionController {
     return { ok: true, subjectEpoch, botPolicy, localBot, accountPolicy };
   }
 
+  /** Resolve a same-owner speaker against the current signed policy for the original phone and login. */
+  resolveGroupSpeaker(anchor: BotAuthenticatedSession, botId: string): BotSessionActor | null {
+    if (!anchor.context.groups || !anchor.context.negotiatedCaps.includes(BOT_CAP_GROUPS)) return null;
+    const current = this.checkRuntimeAccess(anchor);
+    if (!current.allowed) return null;
+    const subject = current.policy.subjectEpochs.find(entry => entry.nodeId === anchor.nodeId && entry.botId === botId
+      && entry.accountId === anchor.accountId && entry.deviceId === anchor.deviceId && entry.registrationId === anchor.registrationId);
+    if (!subject || subject.authEpoch.account !== anchor.authEpoch.account || subject.authEpoch.node !== anchor.authEpoch.node
+      || subject.authEpoch.registration !== anchor.authEpoch.registration) return null;
+    const identity = {
+      nodeId: anchor.nodeId, botId, accountId: anchor.accountId, registrationId: anchor.registrationId,
+      deviceId: anchor.deviceId, loginSessionId: anchor.loginSessionId, deviceKeyFingerprint: anchor.deviceKeyFingerprint,
+      authEpoch: subject.authEpoch, expiresAt: anchor.leaseExpiresAt, loginAbsoluteExpiresAt: anchor.loginAbsoluteExpiresAt,
+    };
+    const checked = this.evaluatePolicyForLease(current.policy, identity, this.getEffectiveTime());
+    if (!checked.ok) return null;
+    const scope = this.buildActorScope(identity, checked.localBot, checked.botPolicy, checked.accountPolicy);
+    if (!scope.allowedModels.length) return null;
+    return {
+      nodeId: anchor.nodeId, botId, accountId: anchor.accountId, registrationId: anchor.registrationId, deviceId: anchor.deviceId,
+      loginSessionId: anchor.loginSessionId, deviceKeyFingerprint: anchor.deviceKeyFingerprint, leaseId: anchor.leaseId,
+      bindingId: anchor.bindingId, authEpoch: subject.authEpoch, leaseExpiresAt: anchor.leaseExpiresAt,
+      loginAbsoluteExpiresAt: anchor.loginAbsoluteExpiresAt, scope,
+      context: { ...anchor.context, botId, threadId: scope.threadId, authEpoch: subject.authEpoch,
+        capabilityPacks: scope.capabilityPacks, modelCatalog: scope.allowedModels, selectedModel: scope.defaultModel ?? null,
+        activeTurn: null, pendingConfirmations: [] },
+    };
+  }
+
   buildActorScope(
-    lease: BotLease,
+    lease: Pick<BotLease, "botId" | "accountId" | "authEpoch">,
     localBot: EffectiveBotDefinition,
     _botPolicy: BotDefinitionPolicyEntry,
     accountPolicy: BotAccountPolicyEntry,
@@ -1356,6 +1393,7 @@ export class BotNodeHandshakeSession {
         : null;
     const nodeCaps = this.#controller.getNodeCapabilities();
     const negotiatedCaps = this.#offeredCaps.filter(cap => {
+      if (cap === BOT_CAP_GROUPS) return Boolean(admission.localBot.ownerAccountId === lease.accountId && scope.allowedModels.length);
       if (cap === BOT_CAP_PERSONAL_SETTINGS) return true;
       if (cap === BOT_CAP_MEMORY) return true;
       if (cap === BOT_CAP_THREADS) return true;
@@ -1398,6 +1436,10 @@ export class BotNodeHandshakeSession {
       bindingId: binding.bindingId,
       threadId: scope.threadId,
       negotiatedCaps,
+      ...(negotiatedCaps.includes(BOT_CAP_GROUPS) ? { groups: {
+        enabled: true as const, maxGroupsPerAccount: BOT_GROUP_MAX_GROUPS_PER_ACCOUNT,
+        maxBotsPerGroup: BOT_GROUP_MAX_BOTS, maxChainReplies: BOT_GROUP_MAX_CHAIN_REPLIES,
+      } } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_GOOGLE_CONNECTION) ? { googleConnection: true as const } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_CLI_CONNECTORS) && this.cliConnectors ? { cliConnectors: this.cliConnectors } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_MCP_CONNECTIONS) && this.mcpConnections ? { mcpConnections: this.mcpConnections } : {}),
@@ -1446,6 +1488,7 @@ export class BotNodeHandshakeSession {
       capabilityPacks: [...scope.capabilityPacks],
       activeTurn,
       pendingConfirmations: pendingConfirmations.filter(item => {
+        if (this.#controller.ledger.getTurnById(item.turnId)?.threadId.startsWith("group:")) return false;
         if (item.toolName !== "bot_dsh_dispatch" && item.toolName !== "bot_dsh_stop") return true;
         return negotiatedCaps.includes(BOT_CAP_DSH_DISPATCH)
           && admission.accountPolicy.dshHosts?.some(host => host.hostId === item.argsPreview.hostId) === true;

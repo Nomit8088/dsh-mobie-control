@@ -113,7 +113,7 @@ export declare class BotAppConnections {
     } | null;
     readVault(actor: AppConnectorAccess, args: ObsidianRead, signal: AbortSignal): Promise<{
         entries: import("./obsidian-vault.ts").ObsidianVaultEntry[];
-        sync: "pending" | "conflict" | "synced" | "pushed" | "unchanged";
+        sync: "conflict" | "pending" | "synced" | "pushed" | "unchanged";
         notes?: undefined;
     } | {
         entries: {
@@ -121,7 +121,7 @@ export declare class BotAppConnections {
             path: string;
             line: number;
         }[];
-        sync: "pending" | "conflict" | "synced" | "pushed" | "unchanged";
+        sync: "conflict" | "pending" | "synced" | "pushed" | "unchanged";
         notes?: undefined;
     } | {
         notes: {
@@ -131,7 +131,7 @@ export declare class BotAppConnections {
             sizeBytes: number;
             modifiedAt: number;
         }[];
-        sync: "pending" | "conflict" | "synced" | "pushed" | "unchanged";
+        sync: "conflict" | "pending" | "synced" | "pushed" | "unchanged";
         entries?: undefined;
     }>;
     writeVault(actor: AppConnectorAccess, args: ObsidianWrite, revision: number, approvalRequired: boolean, signal: AbortSignal): Promise<import("./obsidian-vault.ts").ObsidianVaultReceipt>;

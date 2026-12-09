@@ -10,6 +10,9 @@ import {
   BOT_CAP_SCHEDULES,
   BOT_CLI_CONNECTORS,
   BOT_DEFAULT_LIMITS,
+  BOT_CAP_GROUPS,
+  isBotGroupRpcMethod,
+  isBotPersonalAvatar,
   BOT_GOOGLE_CALLBACK_PATH,
   BOT_GOOGLE_SERVICES,
   BOT_MAIL_PROVIDERS,
@@ -32,6 +35,15 @@ import {
   type BotCliConnector,
   type BotComputerStateFrame,
   type BotMailProvider,
+  type BotGroupBotView,
+  type BotGroupDetail,
+  type BotGroupHistoryArgs,
+  type BotGroupHistoryPage,
+  type BotGroupMessage,
+  type BotGroupPushFrame,
+  type BotGroupRecord,
+  type BotGroupRpcMethod,
+  type BotGroupSummary,
   type BotPushFrame,
   type BotReqFrame,
   type BotServerFrame,
@@ -43,6 +55,7 @@ import {
   nodeSha256Hex,
   type BotAdmissionController,
   type BotAuthenticatedSession,
+  type BotSessionActor,
   type BotNodeHandshakeSession,
 } from "./admission.ts";
 import { appConnectorAccessForSession } from "./app-connector-access.ts";
@@ -53,7 +66,9 @@ import type { ComputerBridgeServer } from "./computer-bridge.ts";
 import { isDshWriteTool } from "./capabilities/dsh-dispatch.ts";
 import type { BotDshDispatch } from "./dsh-dispatch.ts";
 import type { BotConnectorStatusRegistry } from "./connector-status.ts";
-import type { BotAccessRequirement, BotEngine, BotStreamEvent } from "./engine/types.ts";
+import { DEFAULT_BOT_MEMORY_CONFIG, type BotMemoryConfig } from "./config.ts";
+import { GroupOrchestrator, type GroupSpeakerAccess } from "./engine/group-orchestrator.ts";
+import type { BotAccessRequirement, BotEngine, BotSendTurnInput, BotStreamEvent } from "./engine/types.ts";
 import type { BotGoogleConnections } from "./google-connections.ts";
 import type { BotMailConnections } from "./mail-connections.ts";
 import type { BotMcpConnections } from "./mcp-connections.ts";
@@ -83,7 +98,8 @@ export interface BotWssServerOptions {
   readonly computer?: ComputerBridgeServer;
   readonly skills?: BotSkillManager;
   readonly connectorStatusRegistry?: BotConnectorStatusRegistry;
-  readonly isSkillConnectorAuthorized?: (connectorId: string, session: BotAuthenticatedSession) => boolean;
+  readonly groupMemoryConfig?: BotMemoryConfig;
+  readonly isSkillConnectorAuthorized?: (connectorId: string, session: BotSessionActor) => boolean;
   readonly onTurnTerminal?: (event: {
     readonly botId: string;
     readonly accountId: string;
@@ -142,6 +158,7 @@ interface ConnectionContext {
   revokedSent: boolean;
   closed: boolean;
   readonly lastSentSeqByTurn: Map<string, number>;
+  readonly groupWatches: Map<string, number>;
   readonly closedSignal: AbortController;
 }
 
@@ -185,6 +202,7 @@ export class BotWssServer {
   readonly #engine: BotEngine;
   readonly #ledger: BotLedger;
   readonly #sandbox: BotSandboxFs;
+  readonly #groups: GroupOrchestrator;
   readonly #maxFrameBytes: number;
   readonly #handshakeTimeoutMs: number;
   readonly #idleTimeoutMs: number;
@@ -220,6 +238,30 @@ export class BotWssServer {
     this.#maxBufferedEvents = options.maxBufferedEventsPerTurn ?? 2048;
     this.#maxRetainedTurnsPerUser = options.maxRetainedTurnsPerUser ?? 20;
     this.#now = options.now ?? (() => Date.now());
+    const memory = options.groupMemoryConfig ?? DEFAULT_BOT_MEMORY_CONFIG;
+    this.#ledger.groups.reconcileActiveChains(this.#now());
+    this.#groups = new GroupOrchestrator({
+      store: this.#ledger.groups, engine: this.#engine, now: this.#now,
+      hotWindowTokens: memory.hotWindowTokens, hotMaxMessages: memory.hotMaxMessages,
+      memoryBudgetTokens: memory.pinnedBudgetTokens, memoryRecallTopK: memory.recallTopK,
+      assertAnchor: session => this.assertGroupActor(session),
+      assertGroupAccess: (viewer, group) => {
+        if (!this.isGroupViewer(viewer, group)) throw new BotError("group/forbidden");
+      },
+      resolveSpeaker: (anchor, group, botId) => this.isGroupViewer(anchor, group) ? this.resolveGroupSpeaker(anchor, botId) : null,
+      assertSpeaker: (speaker, require) => this.assertGroupActor(speaker.actor, require),
+      routingCapabilities: async ({ actor }) => {
+        const livePermissions = this.assertGroupActor(actor);
+        const statuses = await this.#options.connectorStatusRegistry?.collect({ session: actor, livePermissions }) ?? [];
+        return [...actor.scope.capabilityPacks, ...statuses.filter(item => item.status === "connected").map(item => item.label)];
+      },
+      turnTools: async ({ actor }, signal, assertAccess) => {
+        signal.throwIfAborted();
+        return this.resolveTurnTools(actor, assertAccess, this.assertGroupActor(actor));
+      },
+      confirmationVisible: (actor, card) => !isDshWriteTool(card.toolName) || this.canSeeDshHost(actor, card.argsPreview.hostId),
+      broadcast: (group, frame) => this.broadcastGroupFrame(group, frame),
+    });
 
     this.#httpServer = createHttpServer((req, res) => this.handleHttpRequest(req, res));
     this.#wss = new WebSocketServer({
@@ -324,6 +366,7 @@ export class BotWssServer {
 
   async close(): Promise<void> {
     this.#unsubscribeComputerState?.();
+    const groupsClosed = this.#groups.close();
     if (this.#sweepTimer) {
       clearInterval(this.#sweepTimer);
       this.#sweepTimer = null;
@@ -353,6 +396,7 @@ export class BotWssServer {
         this.#httpServer.close(err => (err ? reject(err) : resolve()));
       });
     }
+    await groupsClosed;
   }
 
   private userKey(botId: string, accountId: string): string {
@@ -436,7 +480,7 @@ export class BotWssServer {
     });
   }
 
-  private canSeeDshHost(session: BotAuthenticatedSession | null, hostId: unknown): boolean {
+  private canSeeDshHost(session: BotSessionActor | null, hostId: unknown): boolean {
     return !!session && this.#options.dshDispatch?.canSee(session, hostId) === true;
   }
 
@@ -527,6 +571,7 @@ export class BotWssServer {
       revokedSent: false,
       closed: false,
       lastSentSeqByTurn: new Map(),
+      groupWatches: new Map(),
       closedSignal: new AbortController(),
     };
     this.#connections.add(conn);
@@ -555,6 +600,8 @@ export class BotWssServer {
    * aborted, and is closed immediately.
    */
   async enforcePolicyNow(): Promise<number> {
+    this.#groups.enforcePolicy();
+    this.refreshGroupWatches();
     let revokedCount = 0;
     const suspendedUsers = new Set<string>();
 
@@ -606,6 +653,7 @@ export class BotWssServer {
   }
 
   invalidateConnectorContexts(accountIds: ReadonlySet<string>): void {
+    this.#groups.invalidateAccountTools(accountIds);
     for (const buf of this.#turnsById.values()) {
       if (!buf.done && accountIds.has(buf.accountId)) {
         buf.controller.abort(new BotError("permission/denied", "connector permissions changed"));
@@ -740,6 +788,7 @@ export class BotWssServer {
   }
 
   async drainPersonalUser(botId: string, accountId: string): Promise<void> {
+    this.#groups.retireBot(botId, accountId);
     for (const conn of this.#connections) {
       if (conn.session?.botId === botId && conn.session.accountId === accountId) {
         this.revokeConnection(conn, "grant_revoked");
@@ -985,7 +1034,7 @@ export class BotWssServer {
   }
 
   private buildSkillPermissionContext(
-    session: BotAuthenticatedSession,
+    session: BotSessionActor,
     livePerms?: BotAccountPermissions,
   ): BotSkillPermissionContext {
     const configured = new Set<string>();
@@ -1026,6 +1075,221 @@ export class BotWssServer {
     };
   }
 
+  private isGroupTurn(turnId: string): boolean {
+    return this.#ledger.getTurnById(turnId)?.threadId.startsWith("group:") === true;
+  }
+
+  private assertGroupActor(actor: BotSessionActor, requirement?: BotAccessRequirement): BotAccountPermissions {
+    if (!actor.context.groups?.enabled || !actor.context.negotiatedCaps.includes(BOT_CAP_GROUPS)) throw new BotError("capability/unavailable");
+    const access = this.#admission.checkRuntimeAccess(actor);
+    if (!access.allowed) throw new BotError(access.code);
+    const account = this.#admission.getAccountPolicy(access.policy, actor.accountId);
+    if (!account || account.status !== "enabled") throw new BotError("group/forbidden");
+    const perm = requirement === true ? "search" : typeof requirement === "string" ? requirement : undefined;
+    if (perm && (!actor.scope.permissions[perm] || !account.permissions[perm])) throw new BotError("capability/unavailable");
+    if (perm === "computer" && !this.#admission.isComputerAuthorizedForAccount(actor.accountId, account)) throw new BotError("permission/denied");
+    return account.permissions;
+  }
+
+  private resolveGroupSpeaker(anchor: BotAuthenticatedSession, botId: string): GroupSpeakerAccess | null {
+    const actor = this.#admission.resolveGroupSpeaker(anchor, botId);
+    const bot = actor && this.#admission.getBotConfig(botId);
+    if (!actor || !bot) return null;
+    const profile = this.#ledger.getPersonalSettingsProfile(botId, anchor.accountId);
+    return {
+      actor, botId, name: bot.displayName, persona: profile.personaPreset,
+      ...(bot.avatar && isBotPersonalAvatar(bot.avatar) ? { avatar: bot.avatar } : {}),
+      ...(profile.instructions ? { specialty: profile.instructions.replace(/\s+/g, " ").slice(0, 400) } : {}),
+    };
+  }
+
+  private isGroupViewer(session: BotAuthenticatedSession, group: BotGroupRecord): boolean {
+    return group.status === "active" && group.visibilityMode === "single_account"
+      && group.nodeId === session.nodeId && group.ownerAccountId === session.accountId;
+  }
+
+  private requireGroup(session: BotAuthenticatedSession, groupId: string): BotGroupRecord {
+    const group = this.#ledger.groups.getOwnedGroup(session.nodeId, session.accountId, groupId);
+    if (!group || !this.isGroupViewer(session, group)) throw new BotError("group/not-found");
+    return group;
+  }
+
+  private assertGroupBotIds(session: BotAuthenticatedSession, botIds: readonly string[]): void {
+    for (const id of botIds) {
+      if (!this.#admission.resolveGroupSpeaker(session, id)) throw new BotError("group/member-invalid");
+    }
+  }
+
+  private groupSummary(session: BotAuthenticatedSession, group: BotGroupRecord): BotGroupSummary {
+    const members: BotGroupBotView[] = this.#ledger.groups.listMembers(group.groupId, { includeRemoved: true })
+      .filter(member => member.memberKind === "bot").sort((a, b) => Number(a.status === "removed") - Number(b.status === "removed"))
+      .slice(0, session.context.groups!.maxBotsPerGroup).map(member => {
+        const bot = this.#admission.getBotConfig(member.memberId);
+        const owned = bot?.ownerAccountId === session.accountId ? bot : undefined;
+        const avatar = owned?.avatar;
+        return { botId: member.memberId, displayName: member.displayAlias ?? owned?.displayName ?? member.memberId,
+          ...(isBotPersonalAvatar(avatar) ? { avatar } : {}), status: member.status,
+          ready: member.status === "active" && !!this.#admission.resolveGroupSpeaker(session, member.memberId) };
+      });
+    const item = this.#ledger.groups.listMessages(group.groupId, { order: "recent", limit: 1 }).items[0];
+    const { metadata: _metadata, ...preview } = item ?? {};
+    return { group, members, running: this.#groups.isRunning(group.groupId),
+      latestMessage: item ? { ...preview as BotGroupMessage, text: item.text.slice(0, 240) } : null };
+  }
+
+  private groupDetail(session: BotAuthenticatedSession, group: BotGroupRecord): BotGroupDetail {
+    return { ...this.groupSummary(session, group), activeChain: this.#groups.snapshot(group.groupId, session) };
+  }
+
+  private groupMessageForViewer(session: BotAuthenticatedSession, message: BotGroupMessage): BotGroupMessage {
+    if (!message.metadata?.dshDispatches?.length) return message;
+    const { dshDispatches, ...metadata } = message.metadata;
+    const visible = dshDispatches.filter(entry => this.canSeeDshHost(session, entry.hostId));
+    return { ...message, metadata: { ...metadata, ...(visible.length ? { dshDispatches: visible } : {}) } };
+  }
+
+  private groupHistory(session: BotAuthenticatedSession, args: BotGroupHistoryArgs): BotGroupHistoryPage {
+    const { groupId, cursor } = args;
+    const order = args.order === "recent" ? "recent" : "forward";
+    const cursorPrefix = `${groupId}:${order}:`;
+    const seq = cursor?.startsWith(cursorPrefix) ? Number(cursor.slice(cursorPrefix.length)) : NaN;
+    if (cursor && (!Number.isSafeInteger(seq) || seq < 1 || cursor !== cursorPrefix + seq)) {
+      throw new BotError("protocol/args-invalid", "invalid group history cursor");
+    }
+    const page = this.#ledger.groups.listMessages(groupId, { order, limit: args.limit ?? 30,
+      ...(cursor ? order === "recent" ? { beforeSeq: seq } : { afterSeq: seq } : {}) });
+    const ordered = order === "recent" ? [...page.items].reverse() : page.items;
+    // Keep the cursor at the last actually returned sequence when the byte budget cuts a page.
+    let remaining = Math.min(this.#maxFrameBytes, BOT_DEFAULT_LIMITS.maxFrameBytes) - 2048;
+    const items: BotGroupMessage[] = [];
+    for (const row of ordered) {
+      let item = this.groupMessageForViewer(session, row);
+      let bytes = Buffer.byteLength(JSON.stringify(item)) + 1;
+      if (bytes > remaining && !items.length) {
+        const { metadata: _metadata, ...plain } = item;
+        item = plain;
+        while (item.text.length && Buffer.byteLength(JSON.stringify(item)) + 1 > remaining) {
+          item = { ...item, text: item.text.slice(0, Math.floor(item.text.length / 2)) };
+        }
+        bytes = Buffer.byteLength(JSON.stringify(item)) + 1;
+      }
+      if (bytes > remaining) break;
+      items.push(item);
+      remaining -= bytes;
+    }
+    if (ordered.length && !items.length) throw new BotError("transport/frame-too-large");
+    const hasMore = items.length < ordered.length || page.hasMore;
+    const nextCursor = hasMore ? cursorPrefix + items.at(-1)!.seq : null;
+    return { groupId, items: order === "recent" ? items.reverse() : items, hasMore, nextCursor };
+  }
+
+  /** Filter by current group scope at the point of emission. Multi-account fanout can supply a live member ACL here. */
+  private broadcastGroupFrame(group: BotGroupRecord, frame: BotGroupPushFrame): void {
+    for (const conn of this.#connections) {
+      const session = conn.session;
+      if (conn.closed || !session?.context.groups?.enabled || !this.isGroupViewer(session, group)
+        || !this.#admission.checkRuntimeAccess(session).allowed) continue;
+      if (frame.t === "bot/group/changed") {
+        if (frame.change === "deleted") conn.groupWatches.delete(group.groupId);
+        else if (conn.groupWatches.has(group.groupId)) conn.groupWatches.set(group.groupId, group.revision);
+        this.sendFrame(conn, frame);
+        continue;
+      }
+      if (!conn.groupWatches.has(group.groupId)) continue;
+      if (frame.t === "bot/group/confirm/request" && isDshWriteTool(frame.confirmation.toolName)
+        && !this.canSeeDshHost(session, frame.confirmation.argsPreview.hostId)) continue;
+      if (frame.t === "bot/group/turn/terminal" && frame.message) {
+        const message = this.groupMessageForViewer(session, frame.message);
+        const { metadata: _metadata, ...plain } = message;
+        this.sendFrame(conn, { ...frame, message }, () => ({ ...frame, message: plain }));
+      } else {
+        this.sendFrame(conn, frame);
+      }
+    }
+  }
+
+  private refreshGroupWatches(): void {
+    const changed = new Map<string, BotGroupRecord>();
+    for (const conn of this.#connections) {
+      const session = conn.session;
+      if (conn.closed || !session?.context.groups?.enabled || !this.#admission.checkRuntimeAccess(session).allowed) continue;
+      for (const [groupId, revision] of conn.groupWatches) {
+        const group = this.#ledger.groups.getOwnedGroup(session.nodeId, session.accountId, groupId);
+        if (!group || group.status !== "active" || group.visibilityMode !== "single_account") {
+          conn.groupWatches.delete(groupId);
+          this.sendFrame(conn, { t: "bot/group/changed", groupId, change: "deleted" });
+        } else if (group.revision !== revision) {
+          changed.set(groupId, group);
+        }
+      }
+    }
+    for (const group of changed.values()) this.broadcastGroupFrame(group, { t: "bot/group/changed", groupId: group.groupId, change: "configuration" });
+  }
+
+  private async handleGroupRpc(
+    conn: ConnectionContext, session: BotAuthenticatedSession, frame: Extract<BotReqFrame, { method: BotGroupRpcMethod }>,
+  ): Promise<unknown> {
+    this.assertGroupActor(session);
+    const store = this.#ledger.groups;
+    const { method, args } = frame;
+    if (method === "bot/group/list") {
+      return { items: store.listGroups(session.nodeId, session.accountId, { includeArchived: false })
+        .filter(group => group.visibilityMode === "single_account").map(group => this.groupSummary(session, group)) };
+    }
+    if (method === "bot/group/create") {
+      this.assertGroupBotIds(session, args.botIds);
+      const group = store.createGroup({ ...args, nodeId: session.nodeId, ownerAccountId: session.accountId, now: this.#now() });
+      this.broadcastGroupFrame(group, { t: "bot/group/changed", groupId: group.groupId, change: "configuration" });
+      return this.groupDetail(session, group);
+    }
+    const group = this.requireGroup(session, args.groupId);
+    const { groupId } = group;
+    switch (method) {
+      case "bot/group/get": return this.groupDetail(session, group);
+      case "bot/group/update": {
+        if (args.botIds) this.assertGroupBotIds(session, args.botIds);
+        const { groupId: _groupId, expectedRevision, ...patch } = args;
+        const updated = store.updateGroup(groupId, expectedRevision, { ...patch, now: this.#now() });
+        this.#groups.enforcePolicy(groupId);
+        this.broadcastGroupFrame(updated, { t: "bot/group/changed", groupId, change: "configuration" });
+        return this.groupDetail(session, updated);
+      }
+      case "bot/group/clear":
+        store.clearMessages(groupId);
+        this.broadcastGroupFrame(group, { t: "bot/group/changed", groupId, change: "cleared" });
+        return { cleared: true };
+      case "bot/group/delete":
+        store.deleteGroup(groupId);
+        this.#groups.enforcePolicy(groupId);
+        this.broadcastGroupFrame(group, { t: "bot/group/changed", groupId, change: "deleted" });
+        return { deleted: true };
+      case "bot/group/history": return this.groupHistory(session, args);
+      case "bot/group/turn/send":
+        conn.groupWatches.set(groupId, group.revision);
+        return this.#groups.start(session, group, args, "群主");
+      case "bot/group/turn/cancel": return { cancelled: this.#groups.cancel(groupId, args.chainId) };
+      case "bot/group/turn/subscribe": {
+        if (args.subscribe === false) {
+          conn.groupWatches.delete(groupId);
+          return { activeChain: null };
+        }
+        conn.groupWatches.set(groupId, group.revision);
+        return { activeChain: this.#groups.snapshot(groupId, session) };
+      }
+      case "bot/group/confirm/respond":
+        await this.#groups.respondConfirmation(group, session, args);
+        return { accepted: true };
+      case "bot/group/memory/list": return store.listMemories({ ...args, limit: Math.min(args.limit ?? 50, 50) });
+      case "bot/group/memory/search": return { items: store.searchMemories(args) };
+      case "bot/group/memory/upsert": {
+        const { item, created } = store.upsertMemory({ ...args, actor: "user", now: this.#now() });
+        return { item, created };
+      }
+      case "bot/group/memory/delete": return { deleted: store.deleteMemory({ ...args, actor: "user" }).deleted };
+      case "bot/group/memory/clear": return { deletedCount: store.clearMemories(groupId, args) };
+    }
+  }
+
   private async handleRpc(
     conn: ConnectionContext,
     session: BotAuthenticatedSession,
@@ -1041,6 +1305,13 @@ export class BotWssServer {
           (!session.context.negotiatedCaps.includes(BOT_CAP_PERSONAL_SETTINGS) ||
            this.#admission.getBotConfig(session.botId)?.ownerAccountId !== session.accountId)) {
         throw new BotError("permission/denied", "Bot settings require the owner and negotiated capability");
+      }
+      if (isBotGroupRpcMethod(frame.method)) {
+        const value = await this.handleGroupRpc(conn, session, frame as Extract<BotReqFrame, { method: BotGroupRpcMethod }>);
+        if (!conn.closed && this.#admission.checkRuntimeAccess(session).allowed) {
+          this.sendFrame(conn, { t: "res", id: frame.id, ok: true, value });
+        }
+        return;
       }
       let value: unknown;
       switch (frame.method) {
@@ -1374,6 +1645,7 @@ export class BotWssServer {
           return;
         }
         case "bot/confirm/respond": {
+          if (this.isGroupTurn(frame.args.turnId)) throw new BotError("confirm/not-found");
           const pending = this.#ledger.listPendingConfirmations(session.botId, session.accountId, this.#now())
             .find(item => item.confirmId === frame.args.confirmId);
           if (pending && isDshWriteTool(pending.toolName) && !this.canSeeDshHost(session, pending.argsPreview.hostId)) {
@@ -1606,6 +1878,100 @@ export class BotWssServer {
     }
   }
 
+  private async resolveTurnTools(
+    session: BotSessionActor,
+    assertAccess: NonNullable<BotSendTurnInput["assertAccess"]>,
+    livePerms?: BotAccountPermissions,
+  ) {
+    const google = this.#options.google;
+    const cli = this.#options.cli;
+    const mcp = this.#options.mcp;
+    const mail = this.#options.mail;
+    const showHints = session.context.turnSources === true;
+    const cliConnectors: BotCliConnector[] = cli && session.scope.permissions.connectors
+      ? BOT_CLI_CONNECTORS.filter(connector =>
+          cli.isConfigured(connector) && (showHints || cli.isEnabledForBot(session, connector)))
+      : [];
+    const showMailHints = Boolean(session.context.mailConnection) && showHints;
+    const mailProviders: BotMailProvider[] = mail && session.scope.permissions.connectors
+      ? BOT_MAIL_PROVIDERS.filter(provider =>
+          mail.isConfigured(provider) && (showMailHints || mail.isAvailable(session, provider)))
+      : [];
+    const showGoogleHints = session.context.googleConnection === true && showHints;
+    const googleServices = session.scope.permissions.connectors
+      ? (showGoogleHints ? BOT_GOOGLE_SERVICES : google?.availableServices(session))
+      : undefined;
+    const connectorStatuses =
+      this.#options.connectorStatusRegistry && livePerms
+        ? await this.#options.connectorStatusRegistry.collect({ session, livePermissions: livePerms })
+        : undefined;
+    const skillPermissionContext = this.buildSkillPermissionContext(session, livePerms);
+    return {
+      ...(connectorStatuses?.length ? { connectorStatuses } : {}),
+      skillPermissionContext,
+      appConnectorActor: appConnectorAccessForSession(this.#admission, session),
+      ...(session.context.dshDispatch ? { dshSession: session } : {}),
+      ...(google && googleServices?.length ? { google: {
+        services: googleServices,
+        ...(showGoogleHints ? { isAvailable: (service: (typeof BOT_GOOGLE_SERVICES)[number]) => {
+          assertAccess("connectors");
+          return google.availableServices(session).includes(service);
+        } } : {}),
+        execute: async (request, signal) => {
+          assertAccess("connectors");
+          signal.throwIfAborted();
+          if (!google.availableServices(session).includes(request.service)) {
+            throw new BotError("capability/unavailable", "Google access is unavailable for this Bot");
+          }
+          const result = await google.execute(session, request, signal);
+          signal.throwIfAborted();
+          assertAccess("connectors");
+          return result;
+        },
+      } } : {}),
+      ...(cli && cliConnectors.length ? {
+        cli: {
+          connectors: cliConnectors,
+          isAvailable: (connector: BotCliConnector) => {
+            assertAccess("connectors");
+            return cli.isEnabledForBot(session, connector);
+          },
+          execute: async (connector: BotCliConnector, cliArgs: readonly string[], signal: AbortSignal) => {
+            assertAccess("connectors");
+            signal.throwIfAborted();
+            const result = await cli.execute(session, connector, cliArgs, signal);
+            signal.throwIfAborted();
+            assertAccess("connectors");
+            return result;
+          },
+        },
+      } : {}),
+      ...(mcp && session.scope.permissions.connectors ? {
+        loadUserMcpTools: async (signal: AbortSignal) => {
+          assertAccess("connectors");
+          return mcp.loadToolsForTurn(session, this.#ledger, signal);
+        },
+      } : {}),
+      ...(mail && mailProviders.length ? {
+        mail: {
+          providers: mailProviders,
+          isAvailable: (provider: BotMailProvider) => {
+            assertAccess("connectors");
+            return mail.isAvailable(session, provider);
+          },
+          execute: async (request, signal) => {
+            assertAccess("connectors");
+            signal.throwIfAborted();
+            const result = await mail.execute(session, request, signal);
+            signal.throwIfAborted();
+            assertAccess("connectors");
+            return result;
+          },
+        },
+      } : {}),
+    } satisfies Partial<BotSendTurnInput>;
+  }
+
   private async rpcTurnSend(
     conn: ConnectionContext,
     session: BotAuthenticatedSession,
@@ -1705,29 +2071,7 @@ export class BotWssServer {
     };
 
     assertAccess();
-    const google = this.#options.google;
-    const cli = this.#options.cli;
-    const mcp = this.#options.mcp;
-    const mail = this.#options.mail;
-    const showHints = session.context.turnSources === true;
-    const cliConnectors: BotCliConnector[] = cli && session.scope.permissions.connectors
-      ? BOT_CLI_CONNECTORS.filter(connector =>
-          cli.isConfigured(connector) && (showHints || cli.isEnabledForBot(session, connector)))
-      : [];
-    const showMailHints = Boolean(session.context.mailConnection) && showHints;
-    const mailProviders: BotMailProvider[] = mail && session.scope.permissions.connectors
-      ? BOT_MAIL_PROVIDERS.filter(provider =>
-          mail.isConfigured(provider) && (showMailHints || mail.isAvailable(session, provider)))
-      : [];
-    const showGoogleHints = session.context.googleConnection === true && showHints;
-    const googleServices = session.scope.permissions.connectors
-      ? (showGoogleHints ? BOT_GOOGLE_SERVICES : google?.availableServices(session))
-      : undefined;
-    const connectorStatuses =
-      this.#options.connectorStatusRegistry && livePerms
-        ? await this.#options.connectorStatusRegistry.collect({ session, livePermissions: livePerms })
-        : undefined;
-    const skillPermissionContext = this.buildSkillPermissionContext(session, livePerms);
+    const tools = await this.resolveTurnTools(session, assertAccess, livePerms);
     const iterable = this.#engine.sendTurnStream({
       scope: threadId === session.scope.threadId ? session.scope : { ...session.scope, threadId },
       turnId,
@@ -1737,69 +2081,8 @@ export class BotWssServer {
       attachments: args.attachments,
       modelOverride: args.modelOverride,
       signal: controller.signal,
-      ...(connectorStatuses?.length ? { connectorStatuses } : {}),
-      skillPermissionContext,
+      ...tools,
       assertAccess,
-      appConnectorActor: appConnectorAccessForSession(this.#admission, session),
-      ...(session.context.dshDispatch ? { dshSession: session } : {}),
-      ...(google && googleServices?.length ? { google: {
-        services: googleServices,
-        ...(showGoogleHints ? { isAvailable: (service: (typeof BOT_GOOGLE_SERVICES)[number]) => {
-          assertAccess("connectors");
-          return google.availableServices(session).includes(service);
-        } } : {}),
-        execute: async (request, signal) => {
-          assertAccess("connectors");
-          signal.throwIfAborted();
-          if (!google.availableServices(session).includes(request.service)) {
-            throw new BotError("capability/unavailable", "Google access is unavailable for this Bot");
-          }
-          const result = await google.execute(session, request, signal);
-          signal.throwIfAborted();
-          assertAccess("connectors");
-          return result;
-        },
-      } } : {}),
-      ...(cli && cliConnectors.length ? {
-        cli: {
-          connectors: cliConnectors,
-          isAvailable: (connector: BotCliConnector) => {
-            assertAccess("connectors");
-            return cli.isEnabledForBot(session, connector);
-          },
-          execute: async (connector: BotCliConnector, cliArgs: readonly string[], signal: AbortSignal) => {
-            assertAccess("connectors");
-            signal.throwIfAborted();
-            const result = await cli.execute(session, connector, cliArgs, signal);
-            signal.throwIfAborted();
-            assertAccess("connectors");
-            return result;
-          },
-        },
-      } : {}),
-      ...(mcp && session.scope.permissions.connectors ? {
-        loadUserMcpTools: async (signal: AbortSignal) => {
-          assertAccess("connectors");
-          return mcp.loadToolsForTurn(session, this.#ledger, signal);
-        },
-      } : {}),
-      ...(mail && mailProviders.length ? {
-        mail: {
-          providers: mailProviders,
-          isAvailable: (provider: BotMailProvider) => {
-            assertAccess("connectors");
-            return mail.isAvailable(session, provider);
-          },
-          execute: async (request, signal) => {
-            assertAccess("connectors");
-            signal.throwIfAborted();
-            const result = await mail.execute(session, request, signal);
-            signal.throwIfAborted();
-            assertAccess("connectors");
-            return result;
-          },
-        },
-      } : {}),
     });
     const iterator = iterable[Symbol.asyncIterator]();
 
@@ -2080,6 +2363,7 @@ export class BotWssServer {
     session: BotAuthenticatedSession,
     args: Extract<BotReqFrame, { method: "bot/turn/cancel" }>["args"],
   ): Promise<void> {
+    if (this.isGroupTurn(args.turnId)) throw new BotError("turn/not-found");
     const buf = this.#turnsById.get(args.turnId);
     if (buf) {
       if (buf.botId !== session.botId || buf.accountId !== session.accountId) {
@@ -2119,7 +2403,7 @@ export class BotWssServer {
       session.botId,
       session.accountId,
       this.#now(),
-    ).filter(item => !isDshWriteTool(item.toolName) || this.canSeeDshHost(session, item.argsPreview.hostId));
+    ).filter(item => !this.isGroupTurn(item.turnId) && (!isDshWriteTool(item.toolName) || this.canSeeDshHost(session, item.argsPreview.hostId)));
 
     if (!target) {
       return {

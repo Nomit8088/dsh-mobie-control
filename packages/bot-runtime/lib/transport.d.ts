@@ -1,11 +1,12 @@
 import { type BotActiveTurnSnapshot, type BotTurnTerminalStatus } from "@dsh-mobile/protocol";
-import { type BotAdmissionController, type BotAuthenticatedSession } from "./admission.ts";
+import { type BotAdmissionController, type BotSessionActor } from "./admission.ts";
 import type { BotAppConnections } from "./app-connections.ts";
 import type { BotSandboxFs } from "./capabilities/sandbox-fs.ts";
 import type { BotCliConnections } from "./cli-connections.ts";
 import type { ComputerBridgeServer } from "./computer-bridge.ts";
 import type { BotDshDispatch } from "./dsh-dispatch.ts";
 import type { BotConnectorStatusRegistry } from "./connector-status.ts";
+import { type BotMemoryConfig } from "./config.ts";
 import type { BotEngine } from "./engine/types.ts";
 import type { BotGoogleConnections } from "./google-connections.ts";
 import type { BotMailConnections } from "./mail-connections.ts";
@@ -35,7 +36,8 @@ export interface BotWssServerOptions {
     readonly computer?: ComputerBridgeServer;
     readonly skills?: BotSkillManager;
     readonly connectorStatusRegistry?: BotConnectorStatusRegistry;
-    readonly isSkillConnectorAuthorized?: (connectorId: string, session: BotAuthenticatedSession) => boolean;
+    readonly groupMemoryConfig?: BotMemoryConfig;
+    readonly isSkillConnectorAuthorized?: (connectorId: string, session: BotSessionActor) => boolean;
     readonly onTurnTerminal?: (event: {
         readonly botId: string;
         readonly accountId: string;
@@ -109,7 +111,22 @@ export declare class BotWssServer {
     private onClientMessage;
     private resolveSessionThreadId;
     private buildSkillPermissionContext;
+    private isGroupTurn;
+    private assertGroupActor;
+    private resolveGroupSpeaker;
+    private isGroupViewer;
+    private requireGroup;
+    private assertGroupBotIds;
+    private groupSummary;
+    private groupDetail;
+    private groupMessageForViewer;
+    private groupHistory;
+    /** Filter by current group scope at the point of emission. Multi-account fanout can supply a live member ACL here. */
+    private broadcastGroupFrame;
+    private refreshGroupWatches;
+    private handleGroupRpc;
     private handleRpc;
+    private resolveTurnTools;
     private rpcTurnSend;
     private registerTurnBuffer;
     private emitTurnEvent;

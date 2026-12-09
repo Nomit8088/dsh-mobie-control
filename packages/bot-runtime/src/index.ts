@@ -23,6 +23,7 @@ import {
   projectUserBotDescriptor,
   resolveBotBrowserConfig,
   resolveBotComputerConfig,
+  resolveBotMemoryConfig,
   resolveBotSkillsConfig,
   resolveDshRelayConfig,
   validateBotRuntimeConfig,
@@ -96,6 +97,8 @@ export * from "./capabilities/registry.ts";
 export * from "./engine/types.ts";
 export * from "./engine/prompt-builder.ts";
 export * from "./engine/thread-compactor.ts";
+export * from "./engine/group-orchestrator.ts";
+export * from "./group-store.ts";
 export * from "./engine/memory-extractor.ts";
 export * from "./engine/mastra-engine.ts";
 export * from "./transport.ts";
@@ -366,7 +369,7 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
       serverRef ? serverRef.getActiveTurnSnapshot(botId, accountId) : null,
   });
 
-  const assertConnectorsAccess = (session: import("./admission.ts").BotAuthenticatedSession) => {
+  const assertConnectorsAccess = (session: import("./admission.ts").BotSessionActor) => {
     const access = admission.checkRuntimeAccess(session);
     if (!access.allowed) throw new BotError(access.code);
     const accountPolicy = admission.getAccountPolicy(access.policy, session.accountId);
@@ -472,6 +475,7 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
     computer: computerBridge ?? undefined,
     skills,
     connectorStatusRegistry,
+    groupMemoryConfig: resolveBotMemoryConfig(config),
     isSkillConnectorAuthorized: (id, session) => {
       if (id === "dsh") return dshDispatch?.usable(session) === true;
       if (isAppConnector(id)) return Boolean(appConnections?.status(appConnectorAccessForSession(admission, session), id)?.status === "connected");

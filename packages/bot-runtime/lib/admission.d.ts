@@ -16,7 +16,8 @@ export declare function generateBotEd25519KeyPair(): Ed25519KeyPair;
 export declare function signBotEnvelope<P extends BotPurpose>(unsigned: BotUnsigned<P> & {
     readonly purpose: P;
 }, privateKey: KeyObject): BotSigned<P>;
-export interface BotAuthenticatedSession {
+/** Transport-fenced execution identity. A delegated group speaker carries policy evidence, not a new signed lease. */
+export interface BotSessionActor {
     readonly nodeId: string;
     readonly botId: string;
     readonly accountId: string;
@@ -29,10 +30,12 @@ export interface BotAuthenticatedSession {
     readonly authEpoch: BotAuthEpoch;
     readonly leaseExpiresAt: number;
     readonly loginAbsoluteExpiresAt: number;
-    /** Server-only accessor for the original authenticated envelope. */
-    readonly getSignedLease: () => BotSigned<"bot-lease">;
     readonly scope: BotActorScope;
     readonly context: BotContextV1;
+}
+export interface BotAuthenticatedSession extends BotSessionActor {
+    /** Server-only accessor for the original authenticated envelope. */
+    readonly getSignedLease: () => BotSigned<"bot-lease">;
 }
 export type BotRuntimeFenceResult = {
     readonly allowed: true;
@@ -225,7 +228,9 @@ export declare class BotAdmissionController {
         readonly revokeReason: BotAccessRevokedReason;
         readonly currentEpoch?: BotAuthEpoch;
     };
-    buildActorScope(lease: BotLease, localBot: EffectiveBotDefinition, _botPolicy: BotDefinitionPolicyEntry, accountPolicy: BotAccountPolicyEntry): BotActorScope;
+    /** Resolve a same-owner speaker against the current signed policy for the original phone and login. */
+    resolveGroupSpeaker(anchor: BotAuthenticatedSession, botId: string): BotSessionActor | null;
+    buildActorScope(lease: Pick<BotLease, "botId" | "accountId" | "authEpoch">, localBot: EffectiveBotDefinition, _botPolicy: BotDefinitionPolicyEntry, accountPolicy: BotAccountPolicyEntry): BotActorScope;
     describeChatFeatures(bot: EffectiveBotDefinition, scope: BotActorScope): BotChatFeatures;
     getActiveTurnSnapshot(botId: string, accountId: string): BotActiveTurnSnapshot | null;
     getMemoryMaxPerScope(): number;

@@ -6,6 +6,7 @@ import { type BotMailConnectionContext } from "./bot-mail.ts";
 import { type BotMcpConnectionsContext } from "./bot-mcp.ts";
 import { type BotMemoryChangeEvent, type BotMemoryContext } from "./bot-memory.ts";
 import { type BotSkillsContext } from "./bot-skills.ts";
+import { type BotGroupsContext } from "./bot-groups.ts";
 import { type BotThreadsContext } from "./bot-threads.ts";
 import { type BotConnectorHint, type BotTurnSource } from "./bot-turn-sources.ts";
 import { platformDataSnapshot, platformParseData } from "./platform-data.ts";
@@ -335,6 +336,12 @@ export const BOT_ERROR_DEFINITIONS = {
   "thread/cannot-delete-main": { retryable: false, message: "main thread cannot be deleted; clear its context instead" },
   "thread/limit-exceeded": { retryable: false, message: "maximum threads reached for this bot" },
   "skill/not-found": { retryable: false, message: "skill not found" },
+  "group/not-found": { retryable: false, message: "group not found" },
+  "group/forbidden": { retryable: false, message: "group access is forbidden" },
+  "group/limit-exceeded": { retryable: false, message: "group limit exceeded" },
+  "group/member-invalid": { retryable: false, message: "group member is unavailable or invalid" },
+  "group/busy": { retryable: true, message: "group already has an active chain" },
+  "group/conflict": { retryable: false, message: "group revision or request conflicts" },
   "skill/limit-exceeded": { retryable: false, message: "maximum private skills reached for this account" },
   "skill/invalid": { retryable: false, message: "skill definition is invalid or contains disallowed content" },
   "connector/target-blocked": { retryable: false, message: "destination is blocked by connector network policy" },
@@ -767,6 +774,8 @@ export interface BotContextV1 {
   readonly agentProfile?: true;
   /** Explicit node support. Requires {@link BOT_CAP_SKILLS}. */
   readonly skills?: BotSkillsContext;
+  /** Present only after negotiating `bot/v1/groups` on a personal Bot connection. */
+  readonly groups?: BotGroupsContext;
   /** Present only with {@link BOT_CAP_CHAT_FEATURES}. Verify the field as well as the capability. */
   readonly chatFeatures?: BotChatFeatures;
   readonly capabilityPacks: readonly BotCapabilityPack[];

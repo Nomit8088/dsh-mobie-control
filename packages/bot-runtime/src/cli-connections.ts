@@ -17,7 +17,7 @@ import {
   type BotCliConnector,
   type BotCliConnectorsContext,
 } from "@dsh-mobile/protocol";
-import type { BotAuthenticatedSession } from "./admission.ts";
+import type { BotSessionActor } from "./admission.ts";
 import type { BotSandboxFs } from "./capabilities/sandbox-fs.ts";
 import { spawnCli, type CliChild, type CliChildResult, type CliSpawnSpec } from "./cli-process.ts";
 import { BotCliStore, type CliConnectionRow } from "./cli-store.ts";
@@ -183,7 +183,7 @@ export class BotCliConnections {
     private readonly sandbox: BotSandboxFs,
     private readonly platformId: string,
     private readonly platformOrigin: string,
-    private readonly assertAccess: (session: BotAuthenticatedSession) => void,
+    private readonly assertAccess: (session: BotSessionActor) => void,
     private readonly now: () => number,
   ) {
     this.#spawn = options.spawn ?? spawnCli;
@@ -208,14 +208,14 @@ export class BotCliConnections {
       : Boolean(this.options.wecom);
   }
 
-  isEnabledForBot(session: BotAuthenticatedSession, connector: BotCliConnector): boolean {
+  isEnabledForBot(session: BotSessionActor, connector: BotCliConnector): boolean {
     if (!this.isConfigured(connector)) return false;
     const row = this.store.get(this.accountKey(session, connector));
     if (!row.connected || row.accountEpoch !== session.authEpoch.account) return false;
     return !this.isDisabledForBot(row, session);
   }
 
-  async request(session: BotAuthenticatedSession, request: BotCliConnectionRequest): Promise<BotCliConnectionResponse> {
+  async request(session: BotSessionActor, request: BotCliConnectionRequest): Promise<BotCliConnectionResponse> {
     this.assertAccess(session);
     switch (request.action) {
       case "list": {
@@ -246,7 +246,7 @@ export class BotCliConnections {
   }
 
   async execute(
-    session: BotAuthenticatedSession,
+    session: BotSessionActor,
     connector: BotCliConnector,
     args: readonly string[],
     signal: AbortSignal,
@@ -271,11 +271,11 @@ export class BotCliConnections {
     };
   }
 
-  private isDisabledForBot(row: CliConnectionRow, session: BotAuthenticatedSession): boolean {
+  private isDisabledForBot(row: CliConnectionRow, session: BotSessionActor): boolean {
     return row.disabledBots.some(entry => entry.botId === session.botId && entry.epoch === session.authEpoch.botGrant);
   }
 
-  private view(session: BotAuthenticatedSession, connector: BotCliConnector): BotCliConnection | null {
+  private view(session: BotSessionActor, connector: BotCliConnector): BotCliConnection | null {
     const row = this.store.get(this.accountKey(session, connector));
     if (!row.connected || row.revision === 0) return null;
     const currentAccount = row.accountEpoch === session.authEpoch.account;
@@ -288,7 +288,7 @@ export class BotCliConnections {
     };
   }
 
-  private async start(session: BotAuthenticatedSession, connector: BotCliConnector): Promise<BotCliConnectionResponse> {
+  private async start(session: BotSessionActor, connector: BotCliConnector): Promise<BotCliConnectionResponse> {
     if (!this.isConfigured(connector)) {
       throw new BotError("capability/unavailable", `${connector} CLI is not installed on this Bot node`);
     }
@@ -305,7 +305,7 @@ export class BotCliConnections {
     return this.startWecom(session, dir);
   }
 
-  private async startGitHub(session: BotAuthenticatedSession, dir: string): Promise<BotCliConnectionResponse> {
+  private async startGitHub(session: BotSessionActor, dir: string): Promise<BotCliConnectionResponse> {
     let buffer = "";
     let resolveCode!: (challenge: { userCode: string; verificationUrl: string } | null) => void;
     let resolved = false;
@@ -356,7 +356,7 @@ export class BotCliConnections {
     };
   }
 
-  private async loginWithToken(session: BotAuthenticatedSession, token: string): Promise<BotCliConnectionResponse> {
+  private async loginWithToken(session: BotSessionActor, token: string): Promise<BotCliConnectionResponse> {
     if (!this.options.github) {
       throw new BotError("capability/unavailable", "GitHub CLI is not installed on this Bot node");
     }
@@ -388,7 +388,7 @@ export class BotCliConnections {
     return { action: "token", connection: this.view(session, "github") };
   }
 
-  private async startFeishu(session: BotAuthenticatedSession, dir: string): Promise<BotCliConnectionResponse> {
+  private async startFeishu(session: BotSessionActor, dir: string): Promise<BotCliConnectionResponse> {
     const feishu = this.options.feishu;
     if (!feishu) throw new BotError("capability/unavailable");
     const hasConfiguredApp = Boolean((feishu.appId && feishu.appSecret) || existsSync(join(dir, "config.json")));
@@ -411,7 +411,7 @@ export class BotCliConnections {
     return { action: "start", connector: "feishu", attemptId: attempt.id, expiresAt, challenge };
   }
 
-  private async startFeishuInit(session: BotAuthenticatedSession, dir: string): Promise<BotCliConnectionResponse> {
+  private async startFeishuInit(session: BotSessionActor, dir: string): Promise<BotCliConnectionResponse> {
     let buffer = "";
     let resolveUrl!: (url: string | null) => void;
     let resolved = false;
@@ -456,7 +456,7 @@ export class BotCliConnections {
     return { action: "start", connector: "feishu", attemptId: attempt.id, expiresAt, challenge };
   }
 
-  private async startWecom(session: BotAuthenticatedSession, dir: string): Promise<BotCliConnectionResponse> {
+  private async startWecom(session: BotSessionActor, dir: string): Promise<BotCliConnectionResponse> {
     const qrDir = await this.qrDir(session, "wecom");
     const png = join(qrDir, "login.png");
     // Clear any stale QR from a previous attempt so readQr never serves an old image.
@@ -477,7 +477,7 @@ export class BotCliConnections {
     return { action: "start", connector: "wecom", attemptId: attempt.id, expiresAt, challenge: { kind: "qr", qrPngBase64: qr } };
   }
 
-  private async settle(session: BotAuthenticatedSession, action: "status" | "cancel", attemptId: string): Promise<BotCliConnectionResponse> {
+  private async settle(session: BotSessionActor, action: "status" | "cancel", attemptId: string): Promise<BotCliConnectionResponse> {
     const attempt = this.#attempts.get(attemptId);
     if (!attempt || attempt.owner !== this.owner(session)) return { action, state: "expired" };
     if (attempt.state === "pending" && attempt.expiresAt <= this.now()) this.finish(attempt, "expired");
@@ -495,7 +495,7 @@ export class BotCliConnections {
   // A zero exit alone therefore under-reports success: confirm the real token state before
   // declaring failure, otherwise the app is stuck in "pending/failed" and each retry re-runs the
   // device flow, invalidating the authorization URL the user just approved.
-  private async settledState(session: BotAuthenticatedSession, attempt: PendingAttempt): Promise<BotCliAttemptState> {
+  private async settledState(session: BotSessionActor, attempt: PendingAttempt): Promise<BotCliAttemptState> {
     if (attempt.result!.code === 0) return "connected";
     if (attempt.connector === "feishu") {
       const dir = await this.authDir(session, "feishu");
@@ -504,7 +504,7 @@ export class BotCliConnections {
     return "failed";
   }
 
-  private toggle(session: BotAuthenticatedSession, connector: BotCliConnector, revision: number, enabled: boolean): BotCliConnection | null {
+  private toggle(session: BotSessionActor, connector: BotCliConnector, revision: number, enabled: boolean): BotCliConnection | null {
     const key = this.accountKey(session, connector);
     const row = this.store.get(key);
     if (row.revision !== revision || !row.connected) throw new BotError("cli/connection-conflict");
@@ -515,7 +515,7 @@ export class BotCliConnections {
     return this.view(session, connector);
   }
 
-  private async disconnect(session: BotAuthenticatedSession, connector: BotCliConnector, revision: number): Promise<null> {
+  private async disconnect(session: BotSessionActor, connector: BotCliConnector, revision: number): Promise<null> {
     const key = this.accountKey(session, connector);
     const row = this.store.get(key);
     if (row.revision !== revision || !row.connected) throw new BotError("cli/connection-conflict");
@@ -533,7 +533,7 @@ export class BotCliConnections {
     return null;
   }
 
-  private async persistAfterAttempt(session: BotAuthenticatedSession, attempt: PendingAttempt): Promise<void> {
+  private async persistAfterAttempt(session: BotSessionActor, attempt: PendingAttempt): Promise<void> {
     const dir = await this.authDir(session, attempt.connector);
     if (attempt.connector === "feishu" && attempt.phase === "init") {
       const status = await this.feishuAuthStatus(dir);
@@ -560,7 +560,7 @@ export class BotCliConnections {
     this.persistConnected(session, attempt.connector, label);
   }
 
-  private persistConnected(session: BotAuthenticatedSession, connector: BotCliConnector, label: string): void {
+  private persistConnected(session: BotSessionActor, connector: BotCliConnector, label: string): void {
     const key = this.accountKey(session, connector);
     const row = this.store.get(key);
     this.store.write(key, row, {
@@ -602,7 +602,7 @@ export class BotCliConnections {
   }
 
   private track(
-    session: BotAuthenticatedSession,
+    session: BotSessionActor,
     connector: BotCliConnector,
     expiresAt: number,
     child: CliChild,
@@ -632,11 +632,11 @@ export class BotCliConnections {
     attempt.state = state;
   }
 
-  private async authDir(session: BotAuthenticatedSession, connector: BotCliConnector): Promise<string> {
+  private async authDir(session: BotSessionActor, connector: BotCliConnector): Promise<string> {
     return this.sandbox.ensureAccountConfinedSubdir(session.accountId, `cli-auth/${connector}`);
   }
 
-  private async qrDir(session: BotAuthenticatedSession, connector: BotCliConnector): Promise<string> {
+  private async qrDir(session: BotSessionActor, connector: BotCliConnector): Promise<string> {
     return this.sandbox.ensureAccountConfinedSubdir(session.accountId, `cli-qr/${connector}`);
   }
 
@@ -768,11 +768,11 @@ export class BotCliConnections {
     this.#starts.set(accountId, recent);
   }
 
-  private accountKey(session: BotAuthenticatedSession, connector: BotCliConnector): string {
+  private accountKey(session: BotSessionActor, connector: BotCliConnector): string {
     return JSON.stringify([this.platformId, this.platformOrigin, session.nodeId, session.accountId, connector]);
   }
 
-  private owner(session: BotAuthenticatedSession): string {
+  private owner(session: BotSessionActor): string {
     const { authEpoch } = session;
     return JSON.stringify([
       session.nodeId, session.accountId, session.botId, session.loginSessionId,

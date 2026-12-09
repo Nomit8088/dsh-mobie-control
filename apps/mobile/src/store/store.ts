@@ -48,7 +48,11 @@ export type ScreenRoute =
   | { name: "local_assistant" }
   | { name: "bot_create"; personalScope: number }
   /** Independent remote Bot conversation (`/bot/v1`, M4). */
-  | { name: "bot_chat"; nodeId: string; botId: string; personalScope?: number };
+  | { name: "bot_chat"; nodeId: string; botId: string; personalScope?: number }
+  | { name: "bot_group_create"; groupScope: number }
+  | { name: "bot_group_chat"; nodeId: string; groupId: string; groupScope: number }
+  | { name: "bot_group_settings"; nodeId: string; groupId: string; groupScope: number }
+  | { name: "bot_group_memory"; nodeId: string; groupId: string; groupScope: number };
 
 export interface ToastState {
   id: number;

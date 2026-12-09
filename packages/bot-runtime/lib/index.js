@@ -5,7 +5,7 @@ import { BotAdmissionController, } from "./admission.js";
 import { BotBrowserManager, } from "./capabilities/browser.js";
 import { BotSandboxFs } from "./capabilities/sandbox-fs.js";
 import { resolveBotSearchOptions } from "./capabilities/search.js";
-import { projectUserBotDescriptor, resolveBotBrowserConfig, resolveBotComputerConfig, resolveBotSkillsConfig, resolveDshRelayConfig, validateBotRuntimeConfig, } from "./config.js";
+import { projectUserBotDescriptor, resolveBotBrowserConfig, resolveBotComputerConfig, resolveBotMemoryConfig, resolveBotSkillsConfig, resolveDshRelayConfig, validateBotRuntimeConfig, } from "./config.js";
 import { ComputerBridgeServer } from "./computer-bridge.js";
 import { BotDshDispatch } from "./dsh-dispatch.js";
 import { DshTailnetRelayServer, openDirectDshSocket } from "./dsh-transport.js";
@@ -63,6 +63,8 @@ export * from "./capabilities/registry.js";
 export * from "./engine/types.js";
 export * from "./engine/prompt-builder.js";
 export * from "./engine/thread-compactor.js";
+export * from "./engine/group-orchestrator.js";
+export * from "./group-store.js";
 export * from "./engine/memory-extractor.js";
 export * from "./engine/mastra-engine.js";
 export * from "./transport.js";
@@ -322,6 +324,7 @@ export function createBotRuntimeServer(options) {
         computer: computerBridge ?? undefined,
         skills,
         connectorStatusRegistry,
+        groupMemoryConfig: resolveBotMemoryConfig(config),
         isSkillConnectorAuthorized: (id, session) => {
             if (id === "dsh")
                 return dshDispatch?.usable(session) === true;

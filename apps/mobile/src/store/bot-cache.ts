@@ -17,17 +17,24 @@ import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
 import {
   BOT_CAPABILITY_PACKS,
+  BOT_GROUP_MAX_GROUPS_PER_ACCOUNT,
   isBotId,
   isBotNodeId,
   utf8,
   type AppBotDirectoryItem,
   type BotCapabilityPack,
   type BotGrantRole,
+  type BotGroupMessage,
+  type BotGroupSummary,
   type BotHistoryItem,
   type BotThreadSummary,
 } from "@dsh-mobile/protocol";
 import type { PlatformSessionRecord } from "../contracts/platform-session.ts";
 import type { KeyValueStore } from "../contracts/storage.ts";
+import {
+  groupHistoryForCache, groupMemberGrants, groupSummaryForCache, parseCachedGroup, sameGroupGrants,
+  type CachedBotGroup, type StoredBotGroup,
+} from "./bot-group-cache.ts";
 
 export const BOT_CACHE_STORAGE_KEY = "dsh-mobile.bot.cache.v1";
 
@@ -38,6 +45,7 @@ export const BOT_CACHE_LIMITS = {
   maxMessageChars: 8_192,
   maxMessageBytes: 12 * 1024,
   maxHistoryBytesPerBot: 24 * 1024,
+  maxGroupMessageChars: 4_096,
   maxThreadsPerBot: 16,
   maxTitleChars: 120,
   maxDescriptionChars: 300,
@@ -135,8 +143,10 @@ interface StoredBotCacheRecord {
   readonly version: 1;
   readonly ownerKey: string;
   readonly bots: readonly StoredBotEntry[];
+  readonly groups?: readonly StoredBotGroup[];
 }
 
+const EMPTY_GROUPS: readonly StoredBotGroup[] = [];
 const EMPTY_STORED: readonly StoredBotEntry[] = [];
 const EMPTY_SNAPSHOT: BotCacheSnapshot = { bots: [] };
 
@@ -486,18 +496,20 @@ function parseStoredEntry(value: unknown, owner: BotCacheSessionOwner): StoredBo
 
 function fitEntries(
   initial: readonly StoredBotEntry[],
+  initialGroups: readonly StoredBotGroup[],
   owner: BotCacheSessionOwner | null,
-): { entries: readonly StoredBotEntry[]; serialized: string | null } {
-  if (!owner || owner.platformId === null || initial.length === 0) {
-    return { entries: EMPTY_STORED, serialized: null };
+): { entries: readonly StoredBotEntry[]; groups: readonly StoredBotGroup[]; serialized: string | null } {
+  if (!owner || owner.platformId === null) {
+    return { entries: EMPTY_STORED, groups: EMPTY_GROUPS, serialized: null };
   }
   const ownerKey = botCacheOwnerKey(owner);
   let entries = initial.slice(0, BOT_CACHE_LIMITS.maxBots);
-  while (entries.length > 0) {
-    const payload: StoredBotCacheRecord = { version: 1, ownerKey, bots: entries };
+  let groups = initialGroups.slice(0, BOT_GROUP_MAX_GROUPS_PER_ACCOUNT);
+  while (entries.length > 0 || groups.length > 0) {
+    const payload: StoredBotCacheRecord = { version: 1, ownerKey, bots: entries, ...(groups.length ? { groups } : {}) };
     const serialized = JSON.stringify(payload);
     if (utf8(serialized).length <= BOT_CACHE_LIMITS.maxRecordBytes) {
-      return { entries, serialized };
+      return { entries, groups, serialized };
     }
     // First evict optional thread metadata, preserving main history and directory summaries.
     let oldestThreadsIdx = -1;
@@ -527,22 +539,39 @@ function fitEntries(
         oldestHistoryIdx = i;
       }
     }
-    if (oldestHistoryIdx >= 0) {
-      entries = entries.map((entry, idx) => (idx === oldestHistoryIdx ? { ...entry, history: null } : entry));
+    let oldestGroupHistoryIdx = -1;
+    for (let i = 0; i < groups.length; i++) {
+      const history = groups[i]!.history;
+      if (history && history.savedAt < oldestSavedAt) {
+        oldestSavedAt = history.savedAt;
+        oldestGroupHistoryIdx = i;
+      }
+    }
+    if (oldestGroupHistoryIdx >= 0) {
+      groups = groups.map((entry, idx) => idx === oldestGroupHistoryIdx ? { ...entry, history: null } : entry);
       continue;
     }
-    // Still over budget: evict oldest summary entry.
-    let oldestBotIdx = 0;
-    for (let i = 1; i < entries.length; i++) {
-      if (entries[i]!.updatedAt < entries[oldestBotIdx]!.updatedAt) oldestBotIdx = i;
+    if (oldestHistoryIdx >= 0) {
+      entries = entries.map((entry, idx) => idx === oldestHistoryIdx ? { ...entry, history: null } : entry);
+      continue;
     }
-    entries = entries.filter((_, idx) => idx !== oldestBotIdx);
+    // Still over budget: evict the oldest summary across both kinds.
+    const oldestBot = entries.reduce<StoredBotEntry | undefined>((oldest, entry) =>
+      !oldest || entry.updatedAt < oldest.updatedAt ? entry : oldest, undefined);
+    const oldestGroup = groups.reduce<StoredBotGroup | undefined>((oldest, entry) =>
+      !oldest || entry.summary.group.updatedAt < oldest.summary.group.updatedAt ? entry : oldest, undefined);
+    if (oldestGroup && (!oldestBot || oldestGroup.summary.group.updatedAt < oldestBot.updatedAt)) {
+      groups = groups.filter(entry => entry !== oldestGroup);
+    } else {
+      entries = entries.filter(entry => entry !== oldestBot);
+    }
   }
-  return { entries: EMPTY_STORED, serialized: null };
+  return { entries: EMPTY_STORED, groups: EMPTY_GROUPS, serialized: null };
 }
 
 export class BotCache {
   private entries: readonly StoredBotEntry[] = EMPTY_STORED;
+  private groups: readonly StoredBotGroup[] = EMPTY_GROUPS;
   private snapshot: BotCacheSnapshot = EMPTY_SNAPSHOT;
   private owner: BotCacheSessionOwner | null = null;
   private registration: BotCacheRegistration | null | undefined;
@@ -572,7 +601,7 @@ export class BotCache {
     this.owner = session;
     this.registration = undefined;
     const rev = ++this.revision;
-    if (this.entries.length > 0) this.publish(EMPTY_STORED);
+    if (this.entries.length > 0 || this.groups.length > 0) this.publish(EMPTY_STORED, EMPTY_GROUPS);
     try {
       const raw = await this.storage.get(BOT_CACHE_STORAGE_KEY).catch(() => undefined);
       if (this.revision !== rev || raw === null || raw === undefined) return;
@@ -608,12 +637,23 @@ export class BotCache {
           : reg === null
             ? EMPTY_STORED
             : loaded.filter(e => e.registrationId === reg.registrationId && e.registrationEpoch === reg.epoch);
-      const fitted = fitEntries(filtered, session);
+      const loadedGroups: StoredBotGroup[] = [];
+      if (Array.isArray(parsed.groups) && reg !== null) {
+        for (const rawGroup of parsed.groups.slice(0, BOT_GROUP_MAX_GROUPS_PER_ACCOUNT)) {
+          const entry = parseCachedGroup(rawGroup, session.accountId, BOT_CACHE_LIMITS);
+          if (!entry || (reg && (entry.registrationId !== reg.registrationId || entry.registrationEpoch !== reg.epoch))) continue;
+          const key = `${entry.summary.group.nodeId}:${entry.summary.group.groupId}`;
+          if (seenKeys.has(key)) continue;
+          seenKeys.add(key);
+          loadedGroups.push(entry);
+        }
+      }
+      const fitted = fitEntries(filtered, loadedGroups, session);
       if (fitted.serialized !== raw) {
-        this.commit(fitted.entries);
+        this.commit(fitted.entries, fitted.groups);
         await this.pending;
       } else {
-        this.publish(fitted.entries);
+        this.publish(fitted.entries, fitted.groups);
       }
     } catch {
       /* Unreadable optional cache must not block startup. */
@@ -629,7 +669,7 @@ export class BotCache {
     }
     this.owner = session;
     this.registration = undefined;
-    this.commit(EMPTY_STORED);
+    this.commit(EMPTY_STORED, EMPTY_GROUPS);
   }
 
   /** Durably delete all cached Bot data on logout or account switch. */
@@ -639,7 +679,7 @@ export class BotCache {
     ++this.revision;
     const job = this.pending.then(() => this.storage.delete(BOT_CACHE_STORAGE_KEY));
     this.pending = job.catch(() => {});
-    if (this.entries.length > 0) this.publish(EMPTY_STORED);
+    if (this.entries.length > 0 || this.groups.length > 0) this.publish(EMPTY_STORED, EMPTY_GROUPS);
     await job;
   }
 
@@ -655,8 +695,10 @@ export class BotCache {
         : this.entries.filter(
             e => e.registrationId === registration.registrationId && e.registrationEpoch === registration.epoch,
           );
-    if (filtered.length !== this.entries.length) {
-      this.commit(filtered);
+    const groups = registration === null ? EMPTY_GROUPS : this.groups.filter(entry =>
+      entry.registrationId === registration.registrationId && entry.registrationEpoch === registration.epoch);
+    if (filtered.length !== this.entries.length || groups.length !== this.groups.length) {
+      this.commit(filtered, groups);
     }
   }
 
@@ -708,7 +750,44 @@ export class BotCache {
         ...(prev?.scopeKey === scopeKey && prev.pendingTurn ? { pendingTurn: prev.pendingTurn } : {}),
       });
     }
-    this.commit(next);
+    const groups = this.groups.filter(entry => sameGroupGrants(entry.memberGrants, groupMemberGrants(entry.summary, items)));
+    this.commit(next, groups);
+  }
+
+  getGroups(): readonly CachedBotGroup[] {
+    return this.registration ? this.groups : EMPTY_GROUPS;
+  }
+
+  reconcileGroupGrants(directory: readonly AppBotDirectoryItem[]): void {
+    const groups = this.groups.filter(entry => sameGroupGrants(entry.memberGrants, groupMemberGrants(entry.summary, directory)));
+    if (groups.length !== this.groups.length) this.commit(this.entries, groups);
+  }
+
+  recordGroup(summary: BotGroupSummary, directory: readonly AppBotDirectoryItem[], history?: {
+    readonly items: readonly BotGroupMessage[]; readonly partial: boolean;
+  }): void {
+    const reg = this.registration;
+    const { nodeId, groupId, ownerAccountId, status } = summary.group;
+    const memberGrants = groupMemberGrants(summary, directory);
+    if (!reg || this.owner?.accountId !== ownerAccountId || status !== "active" || summary.group.visibilityMode !== "single_account" || !memberGrants) return;
+    const previous = this.groups.find(entry => entry.summary.group.nodeId === nodeId && entry.summary.group.groupId === groupId);
+    const next: StoredBotGroup = {
+      summary: groupSummaryForCache(summary), registrationId: reg.registrationId, registrationEpoch: reg.epoch, memberGrants,
+      history: history ? groupHistoryForCache(history.items, this.now(), history.partial, BOT_CACHE_LIMITS)
+        : previous && summary.latestMessage && previous.summary.group.revision === summary.group.revision
+          && sameGroupGrants(previous.memberGrants, memberGrants) ? previous.history : null,
+    };
+    this.commit(this.entries, [next, ...this.groups.filter(entry => entry !== previous)]);
+  }
+
+  reconcileNodeGroups(nodeId: string, groupIds: ReadonlySet<string>): void {
+    const groups = this.groups.filter(entry => entry.summary.group.nodeId !== nodeId || groupIds.has(entry.summary.group.groupId));
+    if (groups.length !== this.groups.length) this.commit(this.entries, groups);
+  }
+
+  retireGroup(nodeId: string, groupId: string): void {
+    const groups = this.groups.filter(entry => entry.summary.group.nodeId !== nodeId || entry.summary.group.groupId !== groupId);
+    if (groups.length !== this.groups.length) this.commit(this.entries, groups);
   }
 
   /** Persist plain-text conversation history for one exact Bot scope tuple. */
@@ -890,15 +969,19 @@ export class BotCache {
   }
 
   /** Immediately retire one Bot's cached summary & history (e.g. on `bot/access/revoked` or `permission/denied`). */
-  retireBot(nodeId: string, botId: string): void {
+  retireBot(nodeId: string, botId: string, retireGroups = true): void {
     const filtered = this.entries.filter(e => !(e.nodeId === nodeId && e.botId === botId));
-    if (filtered.length !== this.entries.length) {
-      this.commit(filtered);
+    const groups = retireGroups
+      ? this.groups.filter(entry => entry.summary.group.nodeId !== nodeId || !entry.memberGrants.some(([id]) => id === botId))
+      : this.groups;
+    if (filtered.length !== this.entries.length || groups.length !== this.groups.length) {
+      this.commit(filtered, groups);
     }
   }
 
-  private publish(entries: readonly StoredBotEntry[]): void {
+  private publish(entries: readonly StoredBotEntry[], groups: readonly StoredBotGroup[]): void {
     this.entries = entries;
+    this.groups = groups;
     this.snapshot = {
       bots: entries.map(({ scopeKey: _k, registrationId: _r, registrationEpoch: _e, history, pendingTurn: _p, threads: _t, ...summary }) => ({
         ...summary,
@@ -910,8 +993,8 @@ export class BotCache {
     }
   }
 
-  private commit(initial: readonly StoredBotEntry[]): void {
-    const { entries, serialized } = fitEntries(initial, this.owner);
+  private commit(initial: readonly StoredBotEntry[], initialGroups = this.groups): void {
+    const { entries, groups, serialized } = fitEntries(initial, initialGroups, this.owner);
     const rev = ++this.revision;
     this.pending = this.pending
       .then(async () => {
@@ -922,6 +1005,6 @@ export class BotCache {
       .catch(async () => {
         await this.storage.delete(BOT_CACHE_STORAGE_KEY).catch(() => {});
       });
-    this.publish(entries);
+    this.publish(entries, groups);
   }
 }

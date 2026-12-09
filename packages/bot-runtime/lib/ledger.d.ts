@@ -4,6 +4,7 @@ import { BotCliStore } from "./cli-store.ts";
 import { BotMcpStore } from "./mcp-store.ts";
 import { BotMailStore } from "./mail-store.ts";
 import { BotAppConnectionStore } from "./app-connection-store.ts";
+import { BotGroupStore } from "./group-store.ts";
 import { BotMemoryStore } from "./memory-store.ts";
 import { BotSkillStore } from "./skill-store.ts";
 import { BotThreadStore } from "./thread-store.ts";
@@ -155,6 +156,7 @@ export declare class BotLedger {
     readonly mcp: BotMcpStore;
     readonly mail: BotMailStore;
     readonly appConnections: BotAppConnectionStore;
+    readonly groups: BotGroupStore;
     readonly memories: BotMemoryStore;
     readonly threads: BotThreadStore;
     readonly skills: BotSkillStore;
@@ -213,6 +215,7 @@ export declare class BotLedger {
             maxDailyTurns: number;
             maxDailyTokens: number;
         };
+        quotaAccountId?: string;
         now?: number;
     }): BeginTurnIntentResult;
     markTurnDispatched(turnId: string, now?: number): void;
@@ -264,6 +267,8 @@ export declare class BotLedger {
     checkAndConsumeSearchQuota(botId: string, accountId: string, maxDailySearches: number, now?: number): BotDailyUsageRow;
     checkAndConsumeBrowserPageQuota(botId: string, accountId: string, maxDailyBrowserPages: number, now?: number): BotDailyUsageRow;
     setGrantStatus(botId: string, accountId: string, status: BotGrantStatus, grantEpoch?: number, now?: number): void;
+    private writeGrantStatus;
+    private removeUserGroupMemberships;
     getGrantStatus(botId: string, accountId: string): {
         status: BotGrantStatus;
         grantEpoch: number;

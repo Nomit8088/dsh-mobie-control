@@ -12,6 +12,7 @@ import { type BotCTeamConnectionRequest, type BotGitLabConnectionRequest, type B
 import { type BotDshConnectionRequest, type BotDshDispatchReceipt } from "./bot-dsh.ts";
 import { type BotComputerControlArgs, type BotComputerSettingsSetArgs, type BotComputerStateFrame, type BotComputerStreamCloseArgs } from "./bot-computer.ts";
 import { type BotConnectorHint, type BotTurnSource } from "./bot-turn-sources.ts";
+import { type BotGroupPushFrame, type BotGroupRpcArgsMap } from "./bot-groups.ts";
 import { type PlatformTime } from "./platform-sign.ts";
 export interface BotOfferFrame {
     readonly t: "bot/offer";
@@ -155,7 +156,7 @@ export interface BotDeliverableReadArgs {
     readonly offset?: number;
     readonly length?: number;
 }
-export interface BotRpcArgsMap {
+export interface BotRpcArgsMap extends BotGroupRpcArgsMap {
     "bot/turn/send": BotTurnSendArgs;
     "bot/turn/cancel": BotTurnCancelArgs;
     "bot/turn/subscribe": BotTurnSubscribeArgs;
@@ -298,7 +299,7 @@ export interface BotAccessRevokedFrame {
     readonly authEpoch?: BotAuthEpoch;
     readonly at: number;
 }
-export type BotPushFrame = BotTurnStartedFrame | BotTurnDeltaFrame | BotToolProgressFrame | BotConfirmRequestFrame | BotConfirmClosedFrame | BotTurnTerminalFrame | BotAccessRevokedFrame | BotComputerStateFrame;
+export type BotPushFrame = BotTurnStartedFrame | BotTurnDeltaFrame | BotToolProgressFrame | BotConfirmRequestFrame | BotConfirmClosedFrame | BotTurnTerminalFrame | BotAccessRevokedFrame | BotComputerStateFrame | BotGroupPushFrame;
 export type BotClientFrame = BotOfferFrame | BotHelloFrame | BotReqFrame | BotPingFrame | BotByeFrame;
 export type BotServerFrame = BotChallengeFrame | BotAcceptedFrame | BotRejectedFrame | BotResFrame | BotPushFrame | BotPongFrame | BotByeFrame | BotErrorFrame;
 export declare function computeBotOfferDigest(offer: BotOfferFrame, sha256Hex: BotSha256Hex): string;

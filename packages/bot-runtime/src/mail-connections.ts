@@ -8,7 +8,7 @@ import {
   type BotMailConnectionResponse,
   type BotMailProvider,
 } from "@dsh-mobile/protocol";
-import type { BotAuthenticatedSession } from "./admission.ts";
+import type { BotSessionActor } from "./admission.ts";
 import type { BotConnectorActor, BotConnectorExecutionOptions } from "./google-connections.ts";
 import {
   BotMailClient,
@@ -76,7 +76,7 @@ export class BotMailConnections {
     private readonly store: BotMailStore,
     private readonly platformId: string,
     private readonly platformOrigin: string,
-    private readonly assertAccess: (session: BotAuthenticatedSession) => void,
+    private readonly assertAccess: (session: BotSessionActor) => void,
     private readonly now: () => number,
   ) {
     if (options.encryptionKey.byteLength !== 32) {
@@ -97,7 +97,7 @@ export class BotMailConnections {
     return this.#providers.includes(provider);
   }
 
-  isAvailable(session: BotAuthenticatedSession, provider: BotMailProvider): boolean {
+  isAvailable(session: BotSessionActor, provider: BotMailProvider): boolean {
     return this.isAvailableForActor(session, provider, () => this.assertAccess(session));
   }
 
@@ -112,7 +112,7 @@ export class BotMailConnections {
     return entry.state === "connected" && entry.accountEpoch === actor.authEpoch.account && entry.nodeEpoch === actor.authEpoch.node;
   }
 
-  async request(session: BotAuthenticatedSession, request: BotMailConnectionRequest): Promise<BotMailConnectionResponse> {
+  async request(session: BotSessionActor, request: BotMailConnectionRequest): Promise<BotMailConnectionResponse> {
     this.assertAccess(session);
     const key = this.accountKey(session);
     switch (request.action) {
@@ -138,7 +138,7 @@ export class BotMailConnections {
     }
   }
 
-  execute(session: BotAuthenticatedSession, request: BotMailToolRequest, signal?: AbortSignal): Promise<BotMailToolResult> {
+  execute(session: BotSessionActor, request: BotMailToolRequest, signal?: AbortSignal): Promise<BotMailToolResult> {
     return this.executeForActor(session, request, () => this.assertAccess(session), { signal });
   }
 
@@ -236,7 +236,7 @@ export class BotMailConnections {
   }
 
   private async connect(
-    session: BotAuthenticatedSession,
+    session: BotSessionActor,
     key: string,
     provider: BotMailProvider,
     rawEmail: string,
@@ -279,7 +279,7 @@ export class BotMailConnections {
   }
 
   private async test(
-    session: BotAuthenticatedSession,
+    session: BotSessionActor,
     key: string,
     provider: BotMailProvider,
   ): Promise<BotMailConnectionResponse> {
@@ -411,7 +411,7 @@ export class BotMailConnections {
     this.store.write(key, expected, { revision: nextRevision, sealed });
   }
 
-  private toView(entry: StoredMailAccount, revision: number, session: BotAuthenticatedSession): BotMailConnection {
+  private toView(entry: StoredMailAccount, revision: number, session: BotSessionActor): BotMailConnection {
     const staleEpoch = entry.accountEpoch !== session.authEpoch.account || entry.nodeEpoch !== session.authEpoch.node;
     return {
       provider: entry.provider,

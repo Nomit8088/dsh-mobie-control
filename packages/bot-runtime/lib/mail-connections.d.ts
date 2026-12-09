@@ -1,5 +1,5 @@
 import { type BotMailConnectionContext, type BotMailConnectionRequest, type BotMailConnectionResponse, type BotMailProvider } from "@dsh-mobile/protocol";
-import type { BotAuthenticatedSession } from "./admission.ts";
+import type { BotSessionActor } from "./admission.ts";
 import type { BotConnectorActor, BotConnectorExecutionOptions } from "./google-connections.ts";
 import { type MailFolderInfo, type MailMessageDetail, type MailMessageSummary, type MailSendInput, type MailTlsConnector } from "./mail-client.ts";
 import type { BotMailStore } from "./mail-store.ts";
@@ -78,14 +78,14 @@ export declare class BotMailConnections {
     private readonly platformOrigin;
     private readonly assertAccess;
     private readonly now;
-    constructor(options: BotMailOptions, store: BotMailStore, platformId: string, platformOrigin: string, assertAccess: (session: BotAuthenticatedSession) => void, now: () => number);
+    constructor(options: BotMailOptions, store: BotMailStore, platformId: string, platformOrigin: string, assertAccess: (session: BotSessionActor) => void, now: () => number);
     advertised(): BotMailConnectionContext | undefined;
     isConfigured(provider: BotMailProvider): boolean;
-    isAvailable(session: BotAuthenticatedSession, provider: BotMailProvider): boolean;
+    isAvailable(session: BotSessionActor, provider: BotMailProvider): boolean;
     isAvailableForActor(actor: BotConnectorActor, provider: BotMailProvider, assertAccess: () => void): boolean;
     private isConnected;
-    request(session: BotAuthenticatedSession, request: BotMailConnectionRequest): Promise<BotMailConnectionResponse>;
-    execute(session: BotAuthenticatedSession, request: BotMailToolRequest, signal?: AbortSignal): Promise<BotMailToolResult>;
+    request(session: BotSessionActor, request: BotMailConnectionRequest): Promise<BotMailConnectionResponse>;
+    execute(session: BotSessionActor, request: BotMailToolRequest, signal?: AbortSignal): Promise<BotMailToolResult>;
     executeForActor(actor: BotConnectorActor, input: BotMailToolRequest, assertAccess: () => void, options?: BotConnectorExecutionOptions): Promise<BotMailToolResult>;
     private connect;
     private test;

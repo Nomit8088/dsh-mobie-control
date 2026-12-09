@@ -11,6 +11,9 @@ import { PlatformCachedChatScreen, type SessionRecoveryStatus } from "./Platform
 import { PlatformHomeScreen } from "./PlatformHomeScreen.tsx";
 import { PlatformNasScreen } from "./PlatformNasScreen.tsx";
 import { BotChatScreen } from "./BotChatScreen.tsx";
+import { BotGroupChatScreen } from "./BotGroupChatScreen.tsx";
+import { BotGroupCreateScreen, BotGroupSettingsScreen } from "./BotGroupSettingsScreen.tsx";
+import { BotGroupMemoryScreen } from "./BotMemoryScreen.tsx";
 import { CreatePersonalBotScreen } from "./CreatePersonalBotScreen.tsx";
 import { getEmptyBotStoreSnapshot, noBotStoreSubscription } from "../store/bot-store.ts";
 import { platformGenerationMatches } from "../contracts/platform-transport.ts";
@@ -40,6 +43,15 @@ export function AppNavigator() {
   const botScope = useSyncExternalStore(botStore?.subscribe ?? noBotStoreSubscription,
     () => (botStore?.getSnapshot() ?? getEmptyBotStoreSnapshot()).personal.scope);
   const routeScope = route.name === "bot_create" || route.name === "bot_chat" ? route.personalScope : undefined;
+  const groupController = botStore?.groups;
+  const groupScope = useSyncExternalStore(groupController?.subscribe ?? noBotStoreSubscription,
+    () => groupController?.getSnapshot().scope ?? null);
+  const groupRoute = routes.find(item => item.name === "bot_group_chat");
+  const activeGroupRoute = groupRoute && groupRoute.groupScope === groupScope ? groupRoute : undefined;
+  const groupSettingsRoute = routes.find(item => item.name === "bot_group_settings");
+  const groupSettings = groupSettingsRoute?.groupScope === groupScope ? groupSettingsRoute : undefined;
+  const groupNodeId = activeGroupRoute?.nodeId;
+  const groupId = activeGroupRoute?.groupId;
   const back = useAppStore(state => state.back);
   const businessState = useSyncExternalStore(business?.subscribe ?? noBusinessSubscription, business?.getSnapshot ?? noBusinessState);
   const cache = useSyncExternalStore(recent?.subscribe ?? noBusinessSubscription, recent?.getSnapshot ?? noRecent);
@@ -188,6 +200,18 @@ export function AppNavigator() {
     if (routeScope !== undefined && routeScope !== botScope && store.getState().routes.at(-1) === route) back();
   }, [back, botScope, route, routeScope, store]);
 
+  useLayoutEffect(() => {
+    if (!("groupScope" in route) || route.groupScope === groupScope || store.getState().routes.at(-1) !== route) return;
+    store.setState({ routes: routes.filter(item => !("groupScope" in item)) });
+  }, [groupScope, route, routes, store]);
+
+  useEffect(() => {
+    if (!groupController || groupScope === null || !groupNodeId || !groupId) return;
+    const target = { nodeId: groupNodeId, groupId };
+    groupController.open(target, groupScope);
+    return () => groupController.close(target);
+  }, [groupController, groupId, groupNodeId, groupScope]);
+
   useEffect(() => {
     if (!platformPush) return;
     return platformPush.observeBotOpens((target, authorized) => {
@@ -201,19 +225,26 @@ export function AppNavigator() {
 
   const receiptOpen = useRef<{ routes: typeof routes } | null>(null);
   const openDshReceipt = (receipt: BotDshDispatchReceipt) => {
-    if (route.name !== "bot_chat" || !platformAccount || !botStore || AppState.currentState !== "active") return;
-    const activeBot = botStore.getSnapshot().active;
-    if (!activeBot?.context || activeBot.nodeId !== route.nodeId || activeBot.botId !== route.botId
-      || !botStore.isCurrentDshConnection(activeBot.context)) return;
-    const context = activeBot.context;
-    const threadId = activeBot.activeThreadId;
+    if (!platformAccount || !botStore || AppState.currentState !== "active") return;
+    let isBotConnectionCurrent: () => boolean;
+    if (route.name === "bot_chat") {
+      const activeBot = botStore.getSnapshot().active;
+      if (!activeBot?.context || activeBot.nodeId !== route.nodeId || activeBot.botId !== route.botId) return;
+      const { context, activeThreadId } = activeBot;
+      isBotConnectionCurrent = () => botStore.isCurrentDshConnection(context)
+        && botStore.getSnapshot().active?.activeThreadId === activeThreadId;
+    } else if (route.name === "bot_group_chat" && groupController) {
+      const context = groupController.dshReceiptContext(route, receipt);
+      if (!context) return;
+      isBotConnectionCurrent = () => groupController.dshReceiptContext(route, receipt) === context;
+    } else return;
     const registered = platformOverlay?.getApprovedRegistration();
     const registrationId = platformOverlay?.getReadyRegistrationId();
     const routesBefore = store.getState().routes;
     const generation = platformAccount.currentGeneration();
     const currentBot = () => store.getState().routes === routesBefore && routesBefore.at(-1) === route
       && AppState.currentState === "active" && platformGenerationMatches(generation, platformAccount.currentGeneration())
-      && botStore.isCurrentDshConnection(context) && botStore.getSnapshot().active?.activeThreadId === threadId;
+      && isBotConnectionCurrent();
     if (!currentBot() || receiptOpen.current?.routes === routesBefore) return;
     if (!business || !registrationId || registered?.registrationId !== registrationId) {
       platformOverlay?.refresh({ recover: true });
@@ -290,5 +321,29 @@ export function AppNavigator() {
     {route.name === "bot_chat" && (routeScope === undefined || routeScope === botScope) &&
       <BotChatScreen key={`${route.nodeId}:${route.botId}`} nodeId={route.nodeId} botId={route.botId} personalScope={route.personalScope}
         onOpenDshReceipt={openDshReceipt} />}
+    {route.name === "bot_group_create" && groupController && route.groupScope === groupScope &&
+      <BotGroupCreateScreen groupController={groupController} onClose={back} onCreated={target => {
+        const current = store.getState().routes;
+        if (current.at(-1) !== route || groupController.getSnapshot().scope !== route.groupScope) return;
+        store.setState({ routes: [...current.slice(0, -1), { name: "bot_group_chat", ...target, groupScope: route.groupScope }] });
+      }} />}
+    {activeGroupRoute && groupController && <View style={{ flex: 1, display: route === activeGroupRoute ? "flex" : "none" }}
+      importantForAccessibility={route === activeGroupRoute ? "auto" : "no-hide-descendants"}>
+      <BotGroupChatScreen key={`${activeGroupRoute.nodeId}:${activeGroupRoute.groupId}`} groupController={groupController}
+        target={activeGroupRoute} onBack={back} onOpenDshReceipt={openDshReceipt}
+        onSettings={() => store.getState().navigate({ ...activeGroupRoute, name: "bot_group_settings" })} />
+    </View>}
+    {groupSettings && groupController && <View style={{ flex: 1, display: route === groupSettings ? "flex" : "none" }}
+      importantForAccessibility={route === groupSettings ? "auto" : "no-hide-descendants"}>
+      <BotGroupSettingsScreen groupController={groupController} onClose={back}
+        onOpenMemory={() => store.getState().navigate({ ...groupSettings, name: "bot_group_memory" })}
+        onDeleted={() => {
+          const current = store.getState().routes;
+          if (current.at(-1) !== groupSettings) return;
+          store.setState({ routes: current.filter(item => !("groupScope" in item)) });
+        }} />
+    </View>}
+    {route.name === "bot_group_memory" && groupController && route.groupScope === groupScope &&
+      <BotGroupMemoryScreen groupController={groupController} onClose={back} />}
   </View>;
 }

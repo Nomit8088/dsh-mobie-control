@@ -1,6 +1,6 @@
 import { BotError, type BotAccountPermissions, type BotAuthEpoch } from "@dsh-mobile/protocol";
 import type { BotAppConnector } from "./app-connection-store.ts";
-import type { BotAdmissionController, BotAuthenticatedSession } from "./admission.ts";
+import type { BotAdmissionController, BotSessionActor } from "./admission.ts";
 import type { BotConnectorActor } from "./google-connections.ts";
 
 export interface AppConnectorAccess extends BotConnectorActor {
@@ -8,7 +8,7 @@ export interface AppConnectorAccess extends BotConnectorActor {
   readonly negotiated?: readonly BotAppConnector[];
 }
 
-export function appConnectorAccessForSession(admission: BotAdmissionController, session: BotAuthenticatedSession): AppConnectorAccess {
+export function appConnectorAccessForSession(admission: BotAdmissionController, session: BotSessionActor): AppConnectorAccess {
   return {
     nodeId: session.nodeId, botId: session.botId, accountId: session.accountId, authEpoch: session.authEpoch,
     negotiated: (["gitlab", "cteam", "obsidian"] as const).filter(kind => session.context[`${kind}Connection`] === true),

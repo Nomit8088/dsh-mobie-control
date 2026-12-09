@@ -28,8 +28,20 @@
 | Admin 专属 Mac mini 电脑控制（`bot/v1/computer`） | Gateway 仅允许 `role === "admin"` 开启 `permissions.computer`；`bot-runtime` 本地硬锁唯一 `ownerAccountId` 并通过仅宿主机回环映射的 `127.0.0.1:8789` 反向桥接内盘常驻的 `mac-computer-daemon` + 稳定签名 `CetusComputerHelper.app`（双虚拟屏 `1920×1080` + `1280×800 @ (1920, 0)`）；App `0.7.6`（`versionCode 32`）经原生 `BotComputerLocalProxy`（`127.0.0.1` 回环明文 + Tailnet P2P SPKI + 30s 一次性票据）支持横屏实时观看、触控板/直点人工接管、快捷键与红色急停。2026-12-07 已完成 M1–M4 部署（内盘守护进程、本机 `cetus-bot-runtime`、生产 Gateway 升级及 `0.7.6` 发布）与真机验收，核实 `mastra.sqlite` 零 base64 落库。[Mac 电脑控制设计](../bot/mac-computer.md) · [App 使用](../app/usage.md#mac-mini-电脑控制与实时屏幕仅-admin) |
 | Bot 通用 Personal Agent 底座（Phase 1：`memory`/`threads`/`agent-profile`/`skills`） | `packages/mobile-protocol`、`packages/bot-runtime` 与 `apps/mobile` 新增三层记忆（L1 账号级 + L2 Bot 级 + L3 按 Token 滚动压缩与 `bot_history_search`，Node 24 SQLite FTS5 `trigram` + 短词参数化 `LIKE` 回退、锁保护、防密钥与防注入、回复胶囊查看/一键撤销）、单 Bot 多话题（列表/新建/重命名/置顶/归档/清空上下文/删话题活跃定时任务保护）、7 层 Prompt 编排（6 套人格预设、8,000 字说明、自动记忆与 L1 继承开关、连接器实时状态摘要、`defaultMaxSteps=30`/上限 `50`）与两段式只读声明式 Markdown Skills（节点公共目录 + 账号私有表覆盖 + 单 Bot 开关，预留 `source='obsidian'` 供 Phase 2 同步）。Gateway 与 Bridge 零改动，全量本地自动化单测、类型检查与 Android JS 导出已通过；签名 Release APK 与真机 UI/生产联调待验收。[Bot 架构 §12](../bot/architecture.md#12-通用-personal-agent-底座phase-1记忆多话题人格编排与只读-skills) |
 | Bot 调度 DSH 开发主机（Phase 3） | Gateway schema 18 提供账号 `dshDispatch` 权限和固定 owner 逐机授权（管理员只能撤销），签名策略按需附带 `botHostGrants` / `dshHosts`，并签发 25 秒 `bot-dsh-lease`。Bridge 提供独立的 `/mobile/bot-v1` 准入与方法硬白名单。Bot 节点支持直连和宿主机反向中继两种 Tailnet 传输、读写分离的 DSH 工具、绑定目标的确认卡片和派发回执。App 提供授权页、单 Bot 开关、确认卡片和工作台跳转。已完成本地自动化验证，真实 Tailnet 与真机待验收，见下文。[Bot 架构](../bot/architecture.md#14-phase-3bot-调度-dsh-开发主机) |
+| 单账号 Bot 群聊（Phase 4a） | 同账号、同节点的个人 Bot 在一条串行发言链中按 `@` 或群路由发言，通过已认证的 `/bot/v1` 可选能力接入。支持历史与活动链恢复、群记忆、群确认和按权展示 DSH 回执。当前是本地代码及自动化验证基线。签名 APK、Android 真机、真实模型和 Tailnet 待验收，见下文。[Bot 架构](../bot/architecture.md#15-phase-4a-单账号-bot-群聊) · [App 使用](../app/usage.md#bot-群聊) |
 | 本地助手、手机控制、诊断 | 本地助手接入模型、设备文件和视觉控制，按资源授权，屏幕敏感内容在出站前遮罩。托管 App 未接线远端 DSH 或远端 Bot 手机控制。白名单诊断包由系统选择器保存。[手机控制](../app/device-control.md) |
 | APK 更新与版本管理 | 托管 App 从平台 Gateway 获取当前发布，核对签名清单和 APK 字节，再交 Android 检查覆盖安装。Gateway 管理台提供版本库存、制品发布、撤回和原操作核验。可选 Bearer 密钥支持自动创建或复用 App 草稿并暂存 APK。[APK 协议](protocol.md#apk-更新分发) · [发布规范](../releases.md) |
+
+## Phase 4a 验收状态
+
+基于提交 `bff25eb` 的 Phase 4a 工作区变更。本地通过 `pnpm verify`、`pnpm --filter @dsh-mobile/mobile export:android`、`pnpm docs:check` 和 `git diff --check`。App 回环夹具验证群流重连、确认归属和清空后的历史刷新，缓存夹具覆盖成员授权、登记和登录变化。SQLite 回归覆盖群作用域与修订、分页、原请求去重、崩溃结算、FTS/短词查找和级联清理。受控模型与回环 WebSocket 覆盖能力协商、跨账号拒绝、发言顺序与交接上限、重连快照、历史刷新和失权中断。引擎夹具覆盖私有工具工厂隔离、群回合确认恢复、配额归属与停止后保存已获知的 DSH 回执。[协议测试](../../packages/mobile-protocol/test/bot-groups.test.mjs) · [存储测试](../../packages/bot-runtime/test/group-store.test.mjs) · [回环测试](../../packages/bot-runtime/test/transport-e2e.test.mjs) · [引擎测试](../../packages/bot-runtime/test/group-engine.test.mjs) · [编排测试](../../packages/bot-runtime/test/group-orchestrator.test.mjs)
+
+| 范围 | 待验证 |
+| --- | --- |
+| Android Release 与真机 | 构建签名 APK，在目标机验证创建与设置、`@` 发送、多 Bot 流、停止、重连、群记忆、缓存退役及确认卡片。 |
+| 真实模型与部署 | 在目标 Bot 节点用真实模型验证串行发言、自动路由和交接工具，以及配额和确认后的恢复。 |
+| 真实 Tailnet 和 DSH | 在已获逐机授权的真实主机上验证群确认、实际派发、回执展示与工作台跳转。 |
+| Phase 4b | 跨账号准入、成员访问、推送、撤权及隔离的完整链路留待 Phase 4b 验收。 |
 
 ## Phase 3 验收状态
 

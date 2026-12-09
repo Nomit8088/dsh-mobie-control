@@ -13,7 +13,7 @@ import {
   type BotGoogleConnectionResponse,
   type BotGoogleService,
 } from "@dsh-mobile/protocol";
-import type { BotAuthenticatedSession } from "./admission.ts";
+import type { BotSessionActor } from "./admission.ts";
 import { GoogleApi, GoogleApiError, type GoogleOAuthTokens } from "./google-api.ts";
 import type { BotGoogleStore, GoogleConnectionRow } from "./google-store.ts";
 
@@ -54,14 +54,14 @@ interface GoogleAttempt {
   readonly expectedRevision: number;
   readonly stateDigest: string;
   readonly services: readonly BotGoogleService[];
-  readonly session: BotAuthenticatedSession;
+  readonly session: BotSessionActor;
   readonly expiresAt: number;
   verifier: string | null;
   status: BotGoogleAttemptState;
   readonly controller: AbortController;
 }
 
-export type BotConnectorActor = Pick<BotAuthenticatedSession, "nodeId" | "botId" | "accountId"> & {
+export type BotConnectorActor = Pick<BotSessionActor, "nodeId" | "botId" | "accountId"> & {
   readonly authEpoch: Pick<BotAuthEpoch, "account" | "node" | "botGrant">;
 };
 
@@ -136,7 +136,7 @@ export class BotGoogleConnections {
     private readonly store: BotGoogleStore,
     private readonly platformId: string,
     private readonly platformOrigin: string,
-    private readonly assertAccess: (session: BotAuthenticatedSession) => void,
+    private readonly assertAccess: (session: BotSessionActor) => void,
     private readonly now: () => number,
   ) {
     if (!isPublicPlatformOrigin(options.publicOrigin) || options.publicOrigin === platformOrigin || options.encryptionKey.length !== 32) {
@@ -157,7 +157,7 @@ export class BotGoogleConnections {
     return JSON.stringify([this.platformId, this.platformOrigin, actor.nodeId, actor.accountId]);
   }
 
-  private owner(session: BotAuthenticatedSession): string {
+  private owner(session: BotSessionActor): string {
     const { authEpoch } = session;
     return JSON.stringify([session.nodeId, session.accountId, session.botId, session.loginSessionId,
       session.registrationId, session.deviceId, session.deviceKeyFingerprint,
@@ -205,7 +205,7 @@ export class BotGoogleConnections {
     return record.services.filter(service => override.services.includes(service));
   }
 
-  private view(session: BotAuthenticatedSession, key: string): BotGoogleConnection | null {
+  private view(session: BotSessionActor, key: string): BotGoogleConnection | null {
     const row = this.store.get(key);
     const record = this.open(key, row);
     if (!record) return null;
@@ -213,7 +213,7 @@ export class BotGoogleConnections {
       services: record.services, grantedServices: this.grantServices(record, session) };
   }
 
-  request(session: BotAuthenticatedSession, request: BotGoogleConnectionRequest): BotGoogleConnectionResponse {
+  request(session: BotSessionActor, request: BotGoogleConnectionRequest): BotGoogleConnectionResponse {
     this.assertAccess(session);
     const key = this.accountKey(session);
     switch (request.action) {
@@ -257,7 +257,7 @@ export class BotGoogleConnections {
     }
   }
 
-  private start(session: BotAuthenticatedSession, key: string, services: readonly BotGoogleService[]): BotGoogleConnectionResponse {
+  private start(session: BotSessionActor, key: string, services: readonly BotGoogleService[]): BotGoogleConnectionResponse {
     const now = this.now();
     const owner = this.owner(session);
     for (const [id, attempt] of this.#attempts) {
@@ -346,7 +346,7 @@ export class BotGoogleConnections {
     return { accessToken: tokens.accessToken, refreshToken, accessExpiresAt: this.now() + tokens.expiresIn * 1000 };
   }
 
-  availableServices(session: BotAuthenticatedSession): readonly BotGoogleService[] {
+  availableServices(session: BotSessionActor): readonly BotGoogleService[] {
     return this.availableServicesForActor(session, () => this.assertAccess(session));
   }
 
@@ -397,7 +397,7 @@ export class BotGoogleConnections {
     return refresh;
   }
 
-  execute(session: BotAuthenticatedSession, request: BotGoogleToolRequest, signal: AbortSignal) {
+  execute(session: BotSessionActor, request: BotGoogleToolRequest, signal: AbortSignal) {
     return this.executeForActor(session, request, () => this.assertAccess(session), { signal });
   }
 

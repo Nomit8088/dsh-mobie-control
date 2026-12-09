@@ -1895,6 +1895,25 @@ Bridge 按连接类型硬编码方法白名单（`BOT_DSH_METHODS`），白名�
 
 [契约](../../packages/mobile-protocol/src/bot-dsh.ts) · [节点调度](../../packages/bot-runtime/src/dsh-dispatch.ts) · [模型工具](../../packages/bot-runtime/src/capabilities/dsh-dispatch.ts)
 
+## Bot 群聊协议
+
+Phase 4a 在现有已认证的 `/bot/v1` 上提供可选能力 `bot/v1/groups`。客户端需在 `negotiatedCaps` 中看到该能力，并核对 `bot/accepted.context.groups` 中的 `enabled: true`、`maxGroupsPerAccount`、`maxBotsPerGroup` 和 `maxChainReplies`。当前上限分别为 32、8 和 5。群仅对同节点的所有者账号可见。客户端选择已获授权的同账号个人 Bot 连接节点，消息中的身份字段由服务端设置。[能力与消息契约](../../packages/mobile-protocol/src/bot-groups.ts) · [节点准入](../../packages/bot-runtime/src/admission.ts)
+
+| RPC | 参数与结果 |
+| --- | --- |
+| `bot/group/list`、`bot/group/get` | `list` 以 `{}` 查询当前账号在该节点的群，返回 `{items}`。`get` 传 `groupId`，返回群记录、Bot 成员、最新消息预览、运行状态和可空的活动链快照。 |
+| `bot/group/create`、`bot/group/update` | 创建传 `title`、有序 `botIds`，可选 `routingMode` 和 `maxChainReplies`。标题最多 80 字符，成员为 2–8 只不同的同账号、同节点 Bot。路由值为 `auto`、`mention_only`、`all`。链上限为 1–5，默认 3。更新传 `groupId`、`expectedRevision` 和需要修改的字段。两者返回群详情。 |
+| `bot/group/clear`、`bot/group/delete` | 传 `groupId`，分别返回 `{cleared: true}`、`{deleted: true}`。清空消息与摘要须等当前链结算，并保留群记忆及请求去重记录。删除级联清理依附该群的数据。 |
+| `bot/group/history` | 传 `groupId`、可选 `order`、不透明 `cursor` 与 `limit`（1–100，默认 30）。省略 `order` 从最早向后分页，`order: "recent"` 从最新页向更早分页。每页内部按持久消息 `seq` 升序。`{groupId, items, nextCursor, hasMore}` 受帧字节预算约束。游标绑定原群及原方向，后续请求原样回传。 |
+| `bot/group/turn/send` | 传 `groupId`、持久 `requestId`、`text`（最多 32,000 字符）和可选 `mentions`、`attachments`（最多 6 个引用）。返回 `chainId`、`status`、`duplicate`，以及仍存在的原始 `message`。同一 `requestId` 须原样重复，节点按正文、`@` 序列和附件引用的指纹识别冲突。另一个请求在活动链期间返回 `group/busy`。 |
+| `bot/group/turn/cancel`、`bot/group/turn/subscribe` | `cancel` 传 `groupId` 和 `chainId`，返回 `{cancelled}`。`subscribe` 传 `groupId` 和可选 `subscribe`，返回 `{activeChain}`，内含当前发言、文本、待确认卡片和队列，以及链内 `seq`。关闭订阅用 `subscribe: false`。 |
+| `bot/group/confirm/respond` | 传 `groupId`、`chainId`、`speakerBotId`、`turnId`、`confirmId`、`toolCallId`、`argsDigest` 和 `decision`。节点按当前发言 Bot 核对并结算该卡片，受理返回 `{accepted: true}`。工具有独立的执行结果。 |
+| `bot/group/memory/list`、`search`、`upsert`、`delete`、`clear` | 沿用对应个人记忆方法的字段，用 `groupId` 定位作用域。列表返回 `items`、`total`、`limit`，搜索返回 `items`，新增或编辑返回 `item`、`created`。清空返回 `deletedCount`，默认保留锁定条目。 |
+
+- 订阅后接收 `bot/group/chain/started`、`bot/group/turn/started`、`bot/group/turn/delta`、`bot/group/tool/progress`、`bot/group/confirm/request`、`bot/group/confirm/closed`、`bot/group/turn/terminal` 和 `bot/group/chain/terminal`。这些帧携带 `groupId`、`chainId` 和链内 `seq`，发言相关帧另带 `speakerBotId`、`turnId` 和 Bot 展示信息。`turn/started` 与 `turn/terminal` 可同步剩余待发言 Bot，终态队列包含本回合接受的交接。`bot/group/changed` 通过 `groupId` 通知 `configuration`、`cleared` 或 `deleted` 变化，可触发刷新群列表或详情。
+- 发言链的 `status` 为 `running` 或终态 `completed`、`cancelled`、`partial`、`failed`。`mention_only` 下无有效 `@` 时保留用户消息，链终态可附 `reason: "mention_required"`。断线后用历史和活动链快照恢复，必要时用原发送请求核对状态。历史中的 `seq` 是群内持久消息序号，推送中的 `seq` 是这一条链的事件序号。
+- `BotGroupMessage` 含明确发送者、正文、时间、可选链与回合坐标、引用和 `mentions`，`metadata` 可带来源、连接器提示、DSH 调度回执或记忆事件。DSH 回执按当前查看者的逐机授权过滤。群错误码包括 `group/not-found`、`group/forbidden`、`group/member-invalid`、`group/limit-exceeded`、`group/busy`（可重试）和 `group/conflict`（修订或请求冲突）。[协议类型与解析器](../../packages/mobile-protocol/src/bot-groups.ts) · [传输与分页](../../packages/bot-runtime/src/transport.ts)
+
 ## APK 更新分发
 
 托管 Android App 使用构建时配置的 `EXPO_PUBLIC_PLATFORM_ORIGIN`，从同一 Gateway 匿名读取当前发布的签名清单和 APK。发布目录每次公开一个 App 制品，发布时要求递增 `versionCode`。当前没有公开版本，或有效清单的构建号小于等于设备已安装构建号时，无可用更新。

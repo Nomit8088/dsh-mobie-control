@@ -306,3 +306,56 @@ test("M4.1: extractBotPreviewText strips Markdown syntax and BotCache projects l
   assert.equal(summary?.lastMessagePreview, "状态正常");
   assert.equal(summary?.lastMessageAt, 2000);
 });
+
+test("group cache shares the personal budget and retires only affected member grants, registration and login", async () => {
+  const storage = createMemoryStore();
+  const session = makeSession({ accountId: `acc_${Buffer.alloc(16, 10).toString("base64url")}` });
+  const registration = { registrationId: "reg_1", epoch: 1 };
+  const cache = new BotCache(storage, () => 9_000);
+  await cache.init(session);
+  cache.confirmRegistration(registration);
+  const directory = ["research", "writer", "design", "review"].map(id => makeBotItem({
+    bot: { ...makeBotItem().bot, botId: id, displayName: id },
+  }));
+  cache.reconcileDirectory(directory);
+  for (const { bot } of directory) {
+    cache.recordHistory({ ...session, registrationId: registration.registrationId, registrationEpoch: registration.epoch,
+      nodeId: NODE_ALPHA, botId: bot.botId, botGrantEpoch: 1 },
+    [{ messageId: `msg_${bot.botId}`, role: "assistant", text: "🐳".repeat(4_000), createdAt: 4_000 }], false);
+  }
+  const recordGroup = (groupId, botIds, updatedAt) => {
+    const messages = Array.from({ length: 12 }, (_, index) => ({
+      groupId, seq: index + 1, messageId: `msg_${index}`, senderKind: "bot", senderId: botIds[0], senderName: "Speaker",
+      createdAt: updatedAt, text: "群".repeat(8_000), metadata: { sources: [{ kind: "web", label: "metadata must not persist" }] },
+      chainId: "live_chain", turnId: "live_turn",
+    }));
+    cache.recordGroup({ group: { groupId, nodeId: NODE_ALPHA, ownerAccountId: session.accountId, title: groupId,
+      visibilityMode: "single_account", routingMode: "auto", maxChainReplies: 3, quotaMode: "trigger_account", status: "active",
+      revision: 1, createdAt: 1, updatedAt },
+    members: botIds.map(botId => ({ botId, displayName: botId, status: "active", ready: true })), latestMessage: messages.at(-1), running: true,
+    }, directory, { items: messages, partial: false });
+  };
+  recordGroup("grp_one", ["research", "writer"], 4_000);
+  recordGroup("grp_two", ["review", "design"], 5_000);
+  recordGroup("grp_three", ["research", "design"], 6_000);
+  await cache.flush();
+  const payload = storage.map.get(BOT_CACHE_STORAGE_KEY);
+  assert.ok(Buffer.byteLength(payload) <= BOT_CACHE_LIMITS.maxRecordBytes);
+  assert.doesNotMatch(payload, /metadata must not persist|live_chain|live_turn/);
+  assert.ok(cache.getGroups().some(entry => entry.history?.partial));
+  assert.equal(cache.getGroups().every(entry => !entry.summary.running), true);
+
+  const restored = new BotCache(storage);
+  await restored.init(session);
+  assert.equal(restored.getGroups().length, 0);
+  restored.confirmRegistration(registration);
+  assert.equal(restored.getGroups().length, 3);
+  restored.reconcileDirectory(directory.map(item => item.bot.botId === "research" ? { ...item, grantEpoch: 2 } : item));
+  assert.deepEqual(restored.getGroups().map(row => row.summary.group.groupId), ["grp_two"]);
+  assert.equal(restored.getSnapshot().bots.length, 4);
+  restored.confirmRegistration({ ...registration, epoch: 2 });
+  assert.equal(restored.getGroups().length, 0);
+  await restored.flush();
+  await restored.retireLogin();
+  assert.equal(storage.map.has(BOT_CACHE_STORAGE_KEY), false);
+});

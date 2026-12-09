@@ -169,6 +169,7 @@ import {
   type BotCacheScopeTuple,
   type CachedBotSummary,
 } from "./bot-cache.ts";
+import { BotGroupStore } from "./bot-group-store.ts";
 import { botPrefKey, getBotHomePrefsStore } from "./bot-home-prefs.ts";
 import { botDshApprovalTarget, isBotDshWriteTool } from "./bot-dsh-view.ts";
 
@@ -608,6 +609,8 @@ function toHistoryItemsForCache(messages: readonly BotChatMessage[]): BotHistory
 }
 
 export class BotStore {
+  readonly groups: BotGroupStore;
+  private groupDirectory: readonly AppBotDirectoryItem[] = [];
   private readonly options: BotStoreOptions;
   private readonly sha256Hex: BotSha256Hex;
   private readonly now: () => number;
@@ -646,6 +649,7 @@ export class BotStore {
 
   constructor(options: BotStoreOptions) {
     this.options = options;
+    this.groups = new BotGroupStore(options);
     this.sha256Hex = options.sha256Hex ?? defaultSha256Hex;
     this.now = options.now ?? Date.now;
     this.snapshot = {
@@ -703,8 +707,9 @@ export class BotStore {
   setForeground(foreground: boolean): void {
     if (this.foreground === foreground) return;
     this.foreground = foreground;
+    if (foreground) this.syncSession();
+    this.groups.setForeground(foreground);
     if (foreground) {
-      this.syncSession();
       if (this.owner) {
         void this.refreshDirectory();
         const active = this.snapshot.active;
@@ -730,6 +735,8 @@ export class BotStore {
     this.registration = registration;
     this.options.cache.confirmRegistration(registration);
     if (changed) {
+      this.groupDirectory = [];
+      this.groups.reset(registration);
       this.resetPersonalAuthorization();
       if (registration && this.owner && this.options.account.listPersonalBots) {
         this.setPersonal({ scope: this.personalScope });
@@ -810,6 +817,8 @@ export class BotStore {
     this.options.publicTransport.closeAll?.();
     // Bootstrap has already loaded the cache for this login. Set the target owner directly.
     this.options.cache.setSession(session);
+    this.groupDirectory = [];
+    this.groups.reset(null);
     this.publish({
       directoryStatus: "idle",
       bots: [],
@@ -868,6 +877,9 @@ export class BotStore {
 
     const payload: AppBotsDirectoryResult = result.value;
     if (!payload.supported) {
+      this.groupDirectory = [];
+      this.options.cache.reconcileGroupGrants(this.groupDirectory);
+      this.groups.syncDirectory(this.groupDirectory, this.snapshot.personal.directory?.bots ?? []);
       this.publish({
         ...this.snapshot,
         directoryStatus: "unsupported",
@@ -886,7 +898,11 @@ export class BotStore {
       return [{ ...item, bot: { ...item.bot, displayName: personal.displayName, avatar: personal.avatar } }];
     });
     const previousCache = this.snapshot.cachedBots;
-    if (this.registration) this.options.cache.reconcileDirectory(bots);
+    if (this.registration) {
+      this.options.cache.reconcileDirectory(bots);
+      this.groupDirectory = bots;
+      this.groups.syncDirectory(bots, this.snapshot.personal.directory?.bots ?? []);
+    }
 
     // Fence open history even if the socket has not yet authenticated for this launch.
     const active = this.snapshot.active;
@@ -949,6 +965,7 @@ export class BotStore {
 
   private setPersonal(update: Partial<PersonalBotsSnapshot>): void {
     this.publish({ ...this.snapshot, personal: { ...this.snapshot.personal, ...update } });
+    if (update.directory !== undefined) this.groups.syncDirectory(this.groupDirectory, update.directory?.bots ?? []);
     this.schedulePersonalPoll();
   }
 
@@ -1346,7 +1363,7 @@ export class BotStore {
         connectRes.code === "permission/denied" ||
         connectRes.code === "device/not-approved";
       if (revoked) {
-        this.options.cache.retireBot(nodeId, botId);
+        this.groups.retireAnchor(nodeId, botId);
         this.threadStates.clear();
         this.updateActive(a => ({
           ...a,
@@ -1458,7 +1475,7 @@ export class BotStore {
       if (!isStillTarget()) return;
       const code = error instanceof BotError ? error.code : "transport/internal";
       if (code === "permission/denied") {
-        this.options.cache.retireBot(nodeId, botId);
+        this.groups.retireAnchor(nodeId, botId);
         this.threadStates.clear();
         this.updateActive(a => ({
           ...a,
@@ -1664,7 +1681,8 @@ export class BotStore {
   private handleRevoked(nodeId: string, botId: string, gen: number, reason: BotAccessRevokedReason): void {
     if (gen !== this.sessionGeneration) return;
     this.stopComputerStreamsBestEffort();
-    this.options.cache.retireBot(nodeId, botId);
+    this.options.cache.retireBot(nodeId, botId, false);
+    this.groups.retireAnchor(nodeId, botId, reason);
     this.deliverableCache.clear();
     this.threadStates.clear();
     this.lastTrackedTurn = null;

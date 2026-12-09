@@ -4,7 +4,7 @@ import {
   type BotDshConnectionRequest, type BotDshConnectionView, type BotDshDispatchReceipt, type BotDshHostSummary,
   type BotDshLeaseRequest, type BotDshMethod, type BotDshOffer, type PlatformSigned,
 } from "@dsh-mobile/protocol";
-import { nodeSha256Hex, nodeVerifyEd25519, type BotAdmissionController, type BotAuthenticatedSession, type Ed25519KeyPair } from "./admission.ts";
+import { nodeSha256Hex, nodeVerifyEd25519, type BotAdmissionController, type BotSessionActor, type Ed25519KeyPair } from "./admission.ts";
 import type { DshDialer, DshSocket } from "./dsh-transport.ts";
 import type { BotLedger } from "./ledger.ts";
 
@@ -65,7 +65,7 @@ export class BotDshDispatch {
     issueLease: LeaseIssuer; dial: DshDialer;
   }) {}
 
-  private hosts(session: BotAuthenticatedSession): readonly BotDshHostSummary[] {
+  private hosts(session: BotSessionActor): readonly BotDshHostSummary[] {
     if (session.context.dshDispatch !== true || session.scope.permissions.dshDispatch !== true) throw new BotError("permission/denied");
     const access = this.options.admission.checkRuntimeAccess(session);
     if (!access.allowed) throw new BotError(access.code);
@@ -74,19 +74,19 @@ export class BotDshDispatch {
     return account.dshHosts ?? [];
   }
 
-  usable(session: BotAuthenticatedSession): boolean {
+  usable(session: BotSessionActor): boolean {
     try { return this.hosts(session).length > 0 && this.settings(session).enabled; } catch { return false; }
   }
 
-  canSee(session: BotAuthenticatedSession, hostId: unknown): boolean {
+  canSee(session: BotSessionActor, hostId: unknown): boolean {
     try { return this.hosts(session).some(host => host.hostId === hostId); } catch { return false; }
   }
 
-  private settings(session: BotAuthenticatedSession) {
+  private settings(session: BotSessionActor) {
     return this.options.ledger.getDshDispatchSettings(session.botId, session.accountId);
   }
 
-  private target(session: BotAuthenticatedSession, hostId: string, revision?: number): BotDshHostSummary {
+  private target(session: BotSessionActor, hostId: string, revision?: number): BotDshHostSummary {
     const host = this.hosts(session).find(item => item.hostId === hostId);
     if (!host) throw new BotError("permission/denied");
     if (revision !== undefined) {
@@ -107,12 +107,12 @@ export class BotDshDispatch {
     this.#probes.clear();
   }
 
-  status(session: BotAuthenticatedSession) {
+  status(session: BotSessionActor) {
     const hosts = this.hosts(session);
     return { enabled: this.settings(session).enabled, count: hosts.length };
   }
 
-  async connection(session: BotAuthenticatedSession, request: BotDshConnectionRequest, signal: AbortSignal): Promise<BotDshConnectionView> {
+  async connection(session: BotSessionActor, request: BotDshConnectionRequest, signal: AbortSignal): Promise<BotDshConnectionView> {
     this.hosts(session);
     if (request.action === "toggle") {
       this.options.ledger.setDshDispatchEnabled(session.botId, session.accountId, request.botEnabled);
@@ -122,7 +122,7 @@ export class BotDshDispatch {
     return { botEnabled: this.settings(session).enabled, hosts };
   }
 
-  private async listHosts(session: BotAuthenticatedSession, signal: AbortSignal, revision?: number) {
+  private async listHosts(session: BotSessionActor, signal: AbortSignal, revision?: number) {
     const hosts = this.hosts(session);
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(PROBE_MS)]);
     const online = new Map<string, boolean>();
@@ -152,7 +152,7 @@ export class BotDshDispatch {
       online: hosts.some(host => host.hostId === hostId && host.grantEpoch === grantEpoch) && online.get(hostId) === true }));
   }
 
-  private async withHost<T>(session: BotAuthenticatedSession, host: BotDshHostSummary, revision: number | undefined,
+  private async withHost<T>(session: BotSessionActor, host: BotDshHostSummary, revision: number | undefined,
     parent: AbortSignal, run: (client: DshClient) => Promise<T>): Promise<T> {
     const authorize = () => {
       const current = this.target(session, host.hostId, revision);
@@ -235,7 +235,7 @@ export class BotDshDispatch {
     }
   }
 
-  async read(session: BotAuthenticatedSession, request: DshReadRequest, signal: AbortSignal): Promise<unknown> {
+  async read(session: BotSessionActor, request: DshReadRequest, signal: AbortSignal): Promise<unknown> {
     const settings = this.settings(session);
     if (!settings.enabled) throw new BotError("permission/denied");
     if (request.action === "list_hosts") return { hosts: await this.listHosts(session, signal, settings.revision) };
@@ -313,13 +313,13 @@ export class BotDshDispatch {
       sessionName: session ? redactDshText(session.title, 160) || String(session.sessionId) : null };
   }
 
-  async prepare(session: BotAuthenticatedSession, request: DshWriteRequest, signal: AbortSignal): Promise<DshPreparedTarget> {
+  async prepare(session: BotSessionActor, request: DshWriteRequest, signal: AbortSignal): Promise<DshPreparedTarget> {
     const { revision } = this.settings(session);
     const host = this.target(session, request.hostId, revision);
     return this.withHost(session, host, revision, signal, client => this.resolveTarget(client, request, host, revision));
   }
 
-  async execute(session: BotAuthenticatedSession, request: DshWriteRequest, target: DshPreparedTarget, signal: AbortSignal,
+  async execute(session: BotSessionActor, request: DshWriteRequest, target: DshPreparedTarget, signal: AbortSignal,
     consumeApproval: () => void): Promise<BotDshDispatchReceipt | { stopped: true; sessionId: string }> {
     if (target.host.hostId !== request.hostId) throw new BotError("dsh/target-changed");
     return this.withHost(session, target.host, target.switchRevision, signal, async client => {

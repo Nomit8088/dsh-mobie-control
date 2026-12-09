@@ -1,5 +1,5 @@
 import { type BotDshConnectionRequest, type BotDshConnectionView, type BotDshDispatchReceipt, type BotDshHostSummary, type BotDshLeaseRequest, type PlatformSigned } from "@dsh-mobile/protocol";
-import { type BotAdmissionController, type BotAuthenticatedSession, type Ed25519KeyPair } from "./admission.ts";
+import { type BotAdmissionController, type BotSessionActor, type Ed25519KeyPair } from "./admission.ts";
 import type { DshDialer } from "./dsh-transport.ts";
 import type { BotLedger } from "./ledger.ts";
 /** Keep snippets textual and bounded. Remove common secret formats before truncating. */
@@ -55,27 +55,27 @@ export declare class BotDshDispatch {
         dial: DshDialer;
     });
     private hosts;
-    usable(session: BotAuthenticatedSession): boolean;
-    canSee(session: BotAuthenticatedSession, hostId: unknown): boolean;
+    usable(session: BotSessionActor): boolean;
+    canSee(session: BotSessionActor, hostId: unknown): boolean;
     private settings;
     private target;
     enforcePolicy(): void;
     close(): void;
-    status(session: BotAuthenticatedSession): {
+    status(session: BotSessionActor): {
         enabled: boolean;
         count: number;
     };
-    connection(session: BotAuthenticatedSession, request: BotDshConnectionRequest, signal: AbortSignal): Promise<BotDshConnectionView>;
+    connection(session: BotSessionActor, request: BotDshConnectionRequest, signal: AbortSignal): Promise<BotDshConnectionView>;
     private listHosts;
     private withHost;
-    read(session: BotAuthenticatedSession, request: DshReadRequest, signal: AbortSignal): Promise<unknown>;
+    read(session: BotSessionActor, request: DshReadRequest, signal: AbortSignal): Promise<unknown>;
     private workspaces;
     private pending;
     private session;
     private sessionSummary;
     private resolveTarget;
-    prepare(session: BotAuthenticatedSession, request: DshWriteRequest, signal: AbortSignal): Promise<DshPreparedTarget>;
-    execute(session: BotAuthenticatedSession, request: DshWriteRequest, target: DshPreparedTarget, signal: AbortSignal, consumeApproval: () => void): Promise<BotDshDispatchReceipt | {
+    prepare(session: BotSessionActor, request: DshWriteRequest, signal: AbortSignal): Promise<DshPreparedTarget>;
+    execute(session: BotSessionActor, request: DshWriteRequest, target: DshPreparedTarget, signal: AbortSignal, consumeApproval: () => void): Promise<BotDshDispatchReceipt | {
         stopped: true;
         sessionId: string;
     }>;

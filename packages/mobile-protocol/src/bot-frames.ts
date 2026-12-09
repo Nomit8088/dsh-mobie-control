@@ -158,6 +158,10 @@ import {
   isBotConnectorHints,
   isBotTurnSources,
 } from "./bot-turn-sources.ts";
+import {
+  BOT_CAP_GROUPS, BOT_GROUP_RPC_METHODS, checkBotGroupPushFrame, isBotGroupRpcMethod, isBotGroupsContext,
+  parseBotGroupRpcArgs, type BotGroupPushFrame, type BotGroupRpcArgsMap,
+} from "./bot-groups.ts";
 import { platformParseData } from "./platform-data.ts";
 import { type PlatformTime, checkPlatformWindow } from "./platform-sign.ts";
 import { isPlatformBase64url, platformExact, platformInteger } from "./platform.ts";
@@ -342,7 +346,7 @@ export interface BotDeliverableReadArgs {
   readonly length?: number;
 }
 
-export interface BotRpcArgsMap {
+export interface BotRpcArgsMap extends BotGroupRpcArgsMap {
   "bot/turn/send": BotTurnSendArgs;
   "bot/turn/cancel": BotTurnCancelArgs;
   "bot/turn/subscribe": BotTurnSubscribeArgs;
@@ -442,6 +446,7 @@ export const BOT_RPC_METHODS: readonly BotRpcMethod[] = [
   "bot/attachment/commit",
   "bot/attachment/abort",
   "bot/deliverable/read",
+  ...BOT_GROUP_RPC_METHODS,
 ] as const;
 
 export type BotReqFrame<M extends BotRpcMethod = BotRpcMethod> = M extends BotRpcMethod
@@ -565,7 +570,8 @@ export type BotPushFrame =
   | BotConfirmClosedFrame
   | BotTurnTerminalFrame
   | BotAccessRevokedFrame
-  | BotComputerStateFrame;
+  | BotComputerStateFrame
+  | BotGroupPushFrame;
 
 export type BotClientFrame =
   | BotOfferFrame
@@ -889,6 +895,7 @@ const checkBotContextV1: Check = v => {
     threadsSummary,
     agentProfile,
     skills,
+    groups,
     ...rest
   } = v as Record<string, unknown>;
   if (!checkBotContextBase(rest)) return false;
@@ -909,6 +916,7 @@ const checkBotContextV1: Check = v => {
   if (Object.hasOwn(v, "threadsSummary") && (!context.negotiatedCaps.includes(BOT_CAP_THREADS) || !isBotThreadsContext(threadsSummary))) return false;
   if (Object.hasOwn(v, "agentProfile") && (agentProfile !== true || !context.negotiatedCaps.includes(BOT_CAP_AGENT_PROFILE))) return false;
   if (Object.hasOwn(v, "skills") && (!context.negotiatedCaps.includes(BOT_CAP_SKILLS) || !isBotSkillsContext(skills))) return false;
+  if (Object.hasOwn(v, "groups") && (!context.negotiatedCaps.includes(BOT_CAP_GROUPS) || !isBotGroupsContext(groups))) return false;
   if (Object.hasOwn(v, "chatFeatures")) {
     if (!context.negotiatedCaps.includes(BOT_CAP_CHAT_FEATURES) || !checkBotChatFeatures(chatFeatures)) return false;
     const features = chatFeatures as BotChatFeatures;
@@ -1073,7 +1081,8 @@ export function isBotRpcMethod(method: unknown): method is BotRpcMethod {
   return typeof method === "string" && (BOT_RPC_METHODS as readonly string[]).includes(method);
 }
 
-export function parseBotRpcArgs<M extends BotRpcMethod>(method: M, rawArgs: unknown): BotRpcArgsMap[M] {
+export function parseBotRpcArgs<M extends BotRpcMethod>(method: M, rawArgs: unknown): BotRpcArgsMap[M];
+export function parseBotRpcArgs(method: BotRpcMethod, rawArgs: unknown): unknown {
   let args: unknown;
   try {
     args = botDataSnapshot(rawArgs);
@@ -1082,6 +1091,12 @@ export function parseBotRpcArgs<M extends BotRpcMethod>(method: M, rawArgs: unkn
   }
   if (!isPlainRecord(args)) {
     throw new BotError("protocol/args-invalid", `${method} args must be a plain object`);
+  }
+
+  if (isBotGroupRpcMethod(method)) {
+    const parsed = parseBotGroupRpcArgs(method, args);
+    if (!parsed) throw new BotError("protocol/args-invalid", `invalid ${method} args`);
+    return parsed;
   }
 
   switch (method) {
@@ -1110,7 +1125,7 @@ export function parseBotRpcArgs<M extends BotRpcMethod>(method: M, rawArgs: unkn
       if (args.modelOverride !== undefined && !isModelId(args.modelOverride)) {
         throw new BotError("protocol/args-invalid", "invalid modelOverride");
       }
-      return args as unknown as BotRpcArgsMap[M];
+      return args;
     }
 
     case "bot/turn/cancel": {
@@ -1126,7 +1141,7 @@ export function parseBotRpcArgs<M extends BotRpcMethod>(method: M, rawArgs: unkn
       if (args.reason !== undefined && (typeof args.reason !== "string" || args.reason.length > 256)) {
         throw new BotError("protocol/args-invalid", "invalid reason");
       }
-      return args as unknown as BotRpcArgsMap[M];
+      return args;
     }
 
     case "bot/turn/subscribe": {
@@ -1142,7 +1157,7 @@ export function parseBotRpcArgs<M extends BotRpcMethod>(method: M, rawArgs: unkn
       if (args.afterSeq !== undefined && !platformInteger(args.afterSeq)) {
         throw new BotError("protocol/args-invalid", "invalid afterSeq");
       }
-      return args as unknown as BotRpcArgsMap[M];
+      return args;
     }
 
     case "bot/turn/status": {
@@ -1152,7 +1167,7 @@ export function parseBotRpcArgs<M extends BotRpcMethod>(method: M, rawArgs: unkn
       })) {
         throw new BotError("protocol/args-invalid", "invalid turn status query");
       }
-      return args as unknown as BotRpcArgsMap[M];
+      return args;
     }
 
     case "bot/history": {
@@ -1171,7 +1186,7 @@ export function parseBotRpcArgs<M extends BotRpcMethod>(method: M, rawArgs: unkn
       if (args.limit !== undefined && (!positiveInt(args.limit) || (args.limit as number) > 200)) {
         throw new BotError("protocol/args-invalid", "invalid limit");
       }
-      return args as unknown as BotRpcArgsMap[M];
+      return args;
     }
 
     case "bot/confirm/respond": {
@@ -1210,7 +1225,7 @@ export function parseBotRpcArgs<M extends BotRpcMethod>(method: M, rawArgs: unkn
           throw new BotError("protocol/args-invalid", "invalid declined decision");
         }
       }
-      return args as unknown as BotRpcArgsMap[M];
+      return args;
     }
 
     case "bot/model/set": {
@@ -1220,14 +1235,14 @@ export function parseBotRpcArgs<M extends BotRpcMethod>(method: M, rawArgs: unkn
       if (args.reasoningEffort !== undefined && !isBotReasoningEffort(args.reasoningEffort)) {
         throw new BotError("protocol/args-invalid", "invalid reasoningEffort");
       }
-      return args as unknown as BotRpcArgsMap[M];
+      return args;
     }
 
     case "bot/personal/settings/get": {
       if (!platformExact(args, {})) {
         throw new BotError("protocol/args-invalid", "invalid personal Bot settings query");
       }
-      return args as unknown as BotRpcArgsMap[M];
+      return args;
     }
 
     case "bot/personal/settings/set": {
@@ -1235,115 +1250,115 @@ export function parseBotRpcArgs<M extends BotRpcMethod>(method: M, rawArgs: unkn
       if (!parsed) {
         throw new BotError("protocol/args-invalid", "invalid personal Bot settings");
       }
-      return parsed as BotRpcArgsMap[M];
+      return parsed;
     }
 
     case "bot/memory/list": {
       const parsed = parseBotMemoryListArgs(args);
       if (!parsed) throw new BotError("protocol/args-invalid", "invalid bot/memory/list args");
-      return parsed as BotRpcArgsMap[M];
+      return parsed;
     }
 
     case "bot/memory/search": {
       const parsed = parseBotMemorySearchArgs(args);
       if (!parsed) throw new BotError("protocol/args-invalid", "invalid bot/memory/search args");
-      return parsed as BotRpcArgsMap[M];
+      return parsed;
     }
 
     case "bot/memory/upsert": {
       const parsed = parseBotMemoryUpsertArgs(args);
       if (!parsed) throw new BotError("protocol/args-invalid", "invalid bot/memory/upsert args");
-      return parsed as BotRpcArgsMap[M];
+      return parsed;
     }
 
     case "bot/memory/delete": {
       const parsed = parseBotMemoryDeleteArgs(args);
       if (!parsed) throw new BotError("protocol/args-invalid", "invalid bot/memory/delete args");
-      return parsed as BotRpcArgsMap[M];
+      return parsed;
     }
 
     case "bot/memory/clear": {
       const parsed = parseBotMemoryClearArgs(args);
       if (!parsed) throw new BotError("protocol/args-invalid", "invalid bot/memory/clear args");
-      return parsed as BotRpcArgsMap[M];
+      return parsed;
     }
 
     case "bot/thread/list": {
       const parsed = parseBotThreadListArgs(args);
       if (!parsed) throw new BotError("protocol/args-invalid", "invalid bot/thread/list args");
-      return parsed as BotRpcArgsMap[M];
+      return parsed;
     }
 
     case "bot/thread/create": {
       const parsed = parseBotThreadCreateArgs(args);
       if (!parsed) throw new BotError("protocol/args-invalid", "invalid bot/thread/create args");
-      return parsed as BotRpcArgsMap[M];
+      return parsed;
     }
 
     case "bot/thread/update": {
       const parsed = parseBotThreadUpdateArgs(args);
       if (!parsed) throw new BotError("protocol/args-invalid", "invalid bot/thread/update args");
-      return parsed as BotRpcArgsMap[M];
+      return parsed;
     }
 
     case "bot/thread/clear": {
       const parsed = parseBotThreadClearArgs(args);
       if (!parsed) throw new BotError("protocol/args-invalid", "invalid bot/thread/clear args");
-      return parsed as BotRpcArgsMap[M];
+      return parsed;
     }
 
     case "bot/thread/delete": {
       const parsed = parseBotThreadDeleteArgs(args);
       if (!parsed) throw new BotError("protocol/args-invalid", "invalid bot/thread/delete args");
-      return parsed as BotRpcArgsMap[M];
+      return parsed;
     }
 
     case "bot/skill/list": {
       const parsed = parseBotSkillListArgs(args);
       if (!parsed) throw new BotError("protocol/args-invalid", "invalid bot/skill/list args");
-      return parsed as BotRpcArgsMap[M];
+      return parsed;
     }
 
     case "bot/skill/get": {
       const parsed = parseBotSkillGetArgs(args);
       if (!parsed) throw new BotError("protocol/args-invalid", "invalid bot/skill/get args");
-      return parsed as BotRpcArgsMap[M];
+      return parsed;
     }
 
     case "bot/skill/upsert": {
       const parsed = parseBotSkillUpsertArgs(args);
       if (!parsed) throw new BotError("protocol/args-invalid", "invalid bot/skill/upsert args");
-      return parsed as BotRpcArgsMap[M];
+      return parsed;
     }
 
     case "bot/skill/delete": {
       const parsed = parseBotSkillDeleteArgs(args);
       if (!parsed) throw new BotError("protocol/args-invalid", "invalid bot/skill/delete args");
-      return parsed as BotRpcArgsMap[M];
+      return parsed;
     }
 
     case "bot/google/connection": {
       const request = parseBotGoogleConnectionRequest(args);
       if (!request) throw new BotError("protocol/args-invalid", "invalid Google connection request");
-      return request as BotRpcArgsMap[M];
+      return request;
     }
 
     case "bot/cli/connection": {
       const request = parseBotCliConnectionRequest(args);
       if (!request) throw new BotError("protocol/args-invalid", "invalid CLI connection request");
-      return request as BotRpcArgsMap[M];
+      return request;
     }
 
     case "bot/mcp/connection": {
       const request = parseBotMcpConnectionRequest(args);
       if (!request) throw new BotError("protocol/args-invalid", "invalid MCP connection request");
-      return request as BotRpcArgsMap[M];
+      return request;
     }
 
     case "bot/mail/connection": {
       const request = parseBotMailConnectionRequest(args);
       if (!request) throw new BotError("protocol/args-invalid", "invalid mail connection request");
-      return request as BotRpcArgsMap[M];
+      return request;
     }
 
     case "bot/gitlab/connection":
@@ -1353,13 +1368,13 @@ export function parseBotRpcArgs<M extends BotRpcMethod>(method: M, rawArgs: unkn
         : method === "bot/cteam/connection" ? parseBotCTeamConnectionRequest(args)
         : parseBotObsidianConnectionRequest(args);
       if (!request) throw new BotError("protocol/args-invalid", "invalid connector request");
-      return request as BotRpcArgsMap[M];
+      return request;
     }
 
     case "bot/dsh/connection": {
       const request = parseBotDshConnectionRequest(args);
       if (!request) throw new BotError("protocol/args-invalid", "invalid DSH connection request");
-      return request as BotRpcArgsMap[M];
+      return request;
     }
 
     case "bot/computer/status":
@@ -1368,25 +1383,25 @@ export function parseBotRpcArgs<M extends BotRpcMethod>(method: M, rawArgs: unkn
       if (!platformExact(args, {})) {
         throw new BotError("protocol/args-invalid", `unexpected field in ${method}`);
       }
-      return args as unknown as BotRpcArgsMap[M];
+      return args;
     }
 
     case "bot/computer/settings/set": {
       const parsed = parseBotComputerSettingsSetArgs(args);
       if (!parsed) throw new BotError("protocol/args-invalid", "invalid bot/computer/settings/set args");
-      return parsed as BotRpcArgsMap[M];
+      return parsed;
     }
 
     case "bot/computer/stream/close": {
       const parsed = parseBotComputerStreamCloseArgs(args);
       if (!parsed) throw new BotError("protocol/args-invalid", "invalid bot/computer/stream/close args");
-      return parsed as BotRpcArgsMap[M];
+      return parsed;
     }
 
     case "bot/computer/control": {
       const parsed = parseBotComputerControlArgs(args);
       if (!parsed) throw new BotError("protocol/args-invalid", "invalid bot/computer/control args");
-      return parsed as BotRpcArgsMap[M];
+      return parsed;
     }
 
     case "bot/schedule/list": {
@@ -1396,7 +1411,7 @@ export function parseBotRpcArgs<M extends BotRpcMethod>(method: M, rawArgs: unkn
       if (args.threadId !== undefined && !isNonEmptyString(args.threadId, 256)) {
         throw new BotError("protocol/args-invalid", "invalid threadId");
       }
-      return args as unknown as BotRpcArgsMap[M];
+      return args;
     }
 
     case "bot/schedule/create": {
@@ -1432,7 +1447,7 @@ export function parseBotRpcArgs<M extends BotRpcMethod>(method: M, rawArgs: unkn
       if (args.status !== undefined && args.status !== "active" && args.status !== "paused") {
         throw new BotError("protocol/args-invalid", "invalid schedule status");
       }
-      return args as unknown as BotRpcArgsMap[M];
+      return args;
     }
 
     case "bot/schedule/update": {
@@ -1474,7 +1489,7 @@ export function parseBotRpcArgs<M extends BotRpcMethod>(method: M, rawArgs: unkn
       if (args.status !== undefined && args.status !== "active" && args.status !== "paused") {
         throw new BotError("protocol/args-invalid", "invalid status");
       }
-      return args as unknown as BotRpcArgsMap[M];
+      return args;
     }
 
     case "bot/schedule/pause":
@@ -1485,7 +1500,7 @@ export function parseBotRpcArgs<M extends BotRpcMethod>(method: M, rawArgs: unkn
       if (typeof args.scheduleId !== "string" || !ID_TOKEN_RE.test(args.scheduleId)) {
         throw new BotError("protocol/args-invalid", "invalid scheduleId");
       }
-      return args as unknown as BotRpcArgsMap[M];
+      return args;
     }
 
     case "bot/attachment/begin": {
@@ -1510,7 +1525,7 @@ export function parseBotRpcArgs<M extends BotRpcMethod>(method: M, rawArgs: unkn
       if (args.sha256 !== undefined && !isSha256Hex(args.sha256)) {
         throw new BotError("protocol/args-invalid", "invalid sha256");
       }
-      return args as unknown as BotRpcArgsMap[M];
+      return args;
     }
 
     case "bot/attachment/chunk": {
@@ -1526,7 +1541,7 @@ export function parseBotRpcArgs<M extends BotRpcMethod>(method: M, rawArgs: unkn
       if (typeof args.data !== "string" || !isCanonicalStandardBase64(args.data)) {
         throw new BotError("protocol/args-invalid", "invalid base64 chunk data");
       }
-      return args as unknown as BotRpcArgsMap[M];
+      return args;
     }
 
     case "bot/attachment/commit": {
@@ -1539,7 +1554,7 @@ export function parseBotRpcArgs<M extends BotRpcMethod>(method: M, rawArgs: unkn
       if (args.sha256 !== undefined && !isSha256Hex(args.sha256)) {
         throw new BotError("protocol/args-invalid", "invalid sha256");
       }
-      return args as unknown as BotRpcArgsMap[M];
+      return args;
     }
 
     case "bot/attachment/abort": {
@@ -1549,7 +1564,7 @@ export function parseBotRpcArgs<M extends BotRpcMethod>(method: M, rawArgs: unkn
       if (typeof args.uploadId !== "string" || !ID_TOKEN_RE.test(args.uploadId)) {
         throw new BotError("protocol/args-invalid", "invalid uploadId");
       }
-      return args as unknown as BotRpcArgsMap[M];
+      return args;
     }
 
     case "bot/deliverable/read": {
@@ -1568,7 +1583,7 @@ export function parseBotRpcArgs<M extends BotRpcMethod>(method: M, rawArgs: unkn
       ) {
         throw new BotError("protocol/args-invalid", "invalid length");
       }
-      return args as unknown as BotRpcArgsMap[M];
+      return args;
     }
   }
 }
@@ -1928,6 +1943,7 @@ export function parseBotServerFrame(
       return snap as unknown as BotComputerStateFrame;
     }
     default:
+      if (checkBotGroupPushFrame(snap)) return snap;
       throw new BotError("protocol/bad-frame", `unsupported server frame type: ${snap.t}`);
   }
 }

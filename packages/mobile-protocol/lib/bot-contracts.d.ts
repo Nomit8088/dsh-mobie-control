@@ -6,6 +6,7 @@ import { type BotMailConnectionContext } from "./bot-mail.ts";
 import { type BotMcpConnectionsContext } from "./bot-mcp.ts";
 import { type BotMemoryChangeEvent, type BotMemoryContext } from "./bot-memory.ts";
 import { type BotSkillsContext } from "./bot-skills.ts";
+import { type BotGroupsContext } from "./bot-groups.ts";
 import { type BotThreadsContext } from "./bot-threads.ts";
 import { type BotConnectorHint, type BotTurnSource } from "./bot-turn-sources.ts";
 import { type PlatformTime, type PlatformVerify } from "./platform-sign.ts";
@@ -513,6 +514,30 @@ export declare const BOT_ERROR_DEFINITIONS: {
         readonly retryable: false;
         readonly message: "skill not found";
     };
+    readonly "group/not-found": {
+        readonly retryable: false;
+        readonly message: "group not found";
+    };
+    readonly "group/forbidden": {
+        readonly retryable: false;
+        readonly message: "group access is forbidden";
+    };
+    readonly "group/limit-exceeded": {
+        readonly retryable: false;
+        readonly message: "group limit exceeded";
+    };
+    readonly "group/member-invalid": {
+        readonly retryable: false;
+        readonly message: "group member is unavailable or invalid";
+    };
+    readonly "group/busy": {
+        readonly retryable: true;
+        readonly message: "group already has an active chain";
+    };
+    readonly "group/conflict": {
+        readonly retryable: false;
+        readonly message: "group revision or request conflicts";
+    };
     readonly "skill/limit-exceeded": {
         readonly retryable: false;
         readonly message: "maximum private skills reached for this account";
@@ -899,6 +924,8 @@ export interface BotContextV1 {
     readonly agentProfile?: true;
     /** Explicit node support. Requires {@link BOT_CAP_SKILLS}. */
     readonly skills?: BotSkillsContext;
+    /** Present only after negotiating `bot/v1/groups` on a personal Bot connection. */
+    readonly groups?: BotGroupsContext;
     /** Present only with {@link BOT_CAP_CHAT_FEATURES}. Verify the field as well as the capability. */
     readonly chatFeatures?: BotChatFeatures;
     readonly capabilityPacks: readonly BotCapabilityPack[];

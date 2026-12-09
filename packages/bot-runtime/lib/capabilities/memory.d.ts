@@ -13,8 +13,8 @@ export declare function createTurnMemoryEventCollector(): TurnMemoryEventCollect
 export interface CreateMemoryAndSkillToolsOptions {
     readonly scope: BotActorScope;
     readonly threadId: string;
-    readonly memoryStore: BotMemoryStore;
-    readonly threadStore: BotThreadStore;
+    readonly memoryStore?: BotMemoryStore;
+    readonly threadStore?: BotThreadStore;
     readonly skillManager?: BotSkillManager;
     readonly skillPermissionContext?: BotSkillPermissionContext;
     readonly disabledSkillIds?: readonly string[];

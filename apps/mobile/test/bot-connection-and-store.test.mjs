@@ -27,6 +27,7 @@ import {
   BOT_CAP_DSH_DISPATCH,
   BOT_CAP_GITLAB_CONNECTION,
   BOT_CAP_GOOGLE_CONNECTION,
+  BOT_CAP_GROUPS,
   BOT_CAP_OBSIDIAN_CONNECTION,
   BOT_CAP_REASONING,
   BOT_CAP_RECENT_HISTORY,
@@ -243,6 +244,7 @@ async function createBotTestHarness(t, options = {}) {
         assert.equal(verifiedApp.ok, true, `server must accept real Ed25519 app-proof: ${JSON.stringify(verifiedApp)}`);
         phase = "ready";
         const now = Date.now();
+        const groups = expectedOffer.caps.includes(BOT_CAP_GROUPS) ? options.groups?.context : undefined;
         ws.send(encodeBotFrame({
           t: "bot/accepted",
           context: {
@@ -260,7 +262,9 @@ async function createBotTestHarness(t, options = {}) {
               ...(reasoning.cap ? [BOT_CAP_REASONING] : []), ...(google.cap ? [BOT_CAP_GOOGLE_CONNECTION] : []),
               ...(options.chatFeatures ? [BOT_CAP_CHAT_FEATURES] : []),
                ...(options.turnStatus ? [BOT_CAP_TURN_STATUS] : []),
-               ...(options.historyPages ? [BOT_CAP_RECENT_HISTORY] : []), ...(options.appConnections?.caps ?? [])],
+               ...(options.historyPages ? [BOT_CAP_RECENT_HISTORY] : []), ...(options.appConnections?.caps ?? []),
+                ...(groups ? [BOT_CAP_GROUPS] : [])],
+              ...(groups ? { groups } : {}),
              ...options.appConnections?.markers,
              ...(options.historyPages ? { recentHistory: true } : {}),
              ...(options.turnStatus === "supported" ? { turnStatus: true } : {}),
@@ -299,6 +303,10 @@ async function createBotTestHarness(t, options = {}) {
       const replyOk = result => ws.send(encodeBotFrame({ t: "res", id: clientFrame.id, ok: true, value: result }));
       const replyErr = (code, message) => ws.send(encodeBotFrame({ t: "res", id: clientFrame.id, ok: false, error: { code, message, retryable: false } }));
 
+      if (clientFrame.method.startsWith("bot/group/")) {
+        assert.ok(expectedOffer.caps.includes(BOT_CAP_GROUPS));
+        return options.groups.handle(ws, clientFrame, replyOk, replyErr);
+      }
       switch (clientFrame.method) {
         case "bot/history":
           return replyOk(options.historyPages?.(clientFrame.args) ?? { threadId: "thr_main", items: history, nextCursor: null, hasMore: false });
@@ -464,6 +472,7 @@ async function createBotTestHarness(t, options = {}) {
     presenceValidForMs: 30_000,
   };
 
+  const writerDirItem = { ...botDirItem, bot: { ...botDirItem.bot, botId: "writer", displayName: "Writer Bot" }, grantEpoch: 7 };
   let authorizedSession = session;
   let connectionGeneration = 1;
   const account = {
@@ -471,7 +480,13 @@ async function createBotTestHarness(t, options = {}) {
     currentGeneration: () => ({ bootId: "boot_e2e", connectionGeneration, taskGeneration: 1 }),
     sampleTrustedTime,
     ensureBusinessTime: async () => ({ ok: true, value: sampleTrustedTime() }),
-    listBots: async () => ({ ok: true, value: { supported: true, bots: [botDirItem] } }),
+    listBots: async () => ({ ok: true, value: { supported: true, bots: [botDirItem, ...(options.groups ? [writerDirItem] : [])] } }),
+    ...(options.groups ? {
+      listPersonalBots: async () => ({ ok: true, value: { schemaVersion: 1, creation: null, bots: [botId, "writer"].map((id, index) => ({
+        nodeId, botId: id, displayName: index === 0 ? "Research Bot" : "Writer Bot", avatar: "cetus", revision: 1,
+        operationId: `op_${id}`, state: "ready",
+      })) } }),
+    } : {}),
     connectBot: async ({ nodeId: targetNodeId, botId: targetBotId, registrationId: regId }) => {
       if (connectOffline) return { ok: false, error: "network", retryable: true };
       const now = Date.now();
@@ -558,7 +573,11 @@ async function createBotTestHarness(t, options = {}) {
       onBotRevoked: evt => revokedEvents.push(evt),
     });
     store.syncSession();
-    t.after(() => store.closeBot());
+    t.after(() => {
+      store.groups.setHomeVisible(false);
+      store.setForeground(false);
+      store.closeBot();
+    });
     return store;
   };
   const store = startStore(cache);
@@ -585,6 +604,7 @@ async function createBotTestHarness(t, options = {}) {
     setSpoofNodeProof: v => { spoofNodeProof = v; },
     setConnectOffline: v => { connectOffline = v; },
     setDirectoryGrantEpoch: epoch => { botDirItem.grantEpoch = epoch; },
+    setWriterGrantEpoch: epoch => { writerDirItem.grantEpoch = epoch; },
     setTurnHandler: fn => { turnHandler = fn; },
     setTurnStatus: status => { turnStatus = status; },
     setActiveTurnSnapshot: snap => { activeTurnSnapshot = snap; },
@@ -1343,4 +1363,88 @@ test("BotStore sends reasoningEffort when negotiated, tracks the response, and r
   assert.equal(await h.store.setModel("deepseek-reasoner", "low"), true);
   assert.equal(await h.store.setModel("deepseek-chat"), true);
   assert.equal(h.store.getSnapshot().active?.selectedReasoningEffort, null);
+});
+
+test("group route recovers snapshot and speaker approval without replacing personal Bot or replaying sends", async t => {
+  const groupId = "grp_test";
+  const groupCaps = { enabled: true, maxGroupsPerAccount: 32, maxBotsPerGroup: 8, maxChainReplies: 5 };
+  const createdAt = Date.now();
+  const members = [
+    { botId: "research", displayName: "Research", status: "active", ready: true },
+    { botId: "writer", displayName: "Writer", status: "active", ready: true },
+  ];
+  const speaker = { speakerBotId: "writer", botName: "Writer", turnId: "turn_writer" };
+  const confirmation = {
+    confirmId: "confirm_writer", turnId: speaker.turnId, toolCallId: "tool_writer", toolName: "approved_fixture",
+    title: "Confirm fixture", summary: "Review fixture", argsDigest: "a".repeat(64), argsPreview: {},
+    createdAt, expiresAt: createdAt + 60_000,
+  };
+  let history = [];
+  let chain = null;
+  let groupSocket;
+  let group;
+  const summary = () => ({ group, members, latestMessage: history.at(-1) ?? null, running: chain !== null });
+  const h = await createBotTestHarness(t, { groups: { context: groupCaps, handle(ws, frame, reply) {
+    switch (frame.method) {
+      case "bot/group/list": return reply({ items: [summary()] });
+      case "bot/group/get": return reply({ ...summary(), activeChain: chain });
+      case "bot/group/history": return reply({ groupId, items: history, nextCursor: null, hasMore: false });
+      case "bot/group/turn/subscribe": {
+        groupSocket = ws;
+        reply({ activeChain: chain });
+        if (chain) ws.send(encodeBotFrame({ t: "bot/group/turn/delta", groupId, chainId: chain.chainId, seq: 4,
+          ...speaker, delta: " + after snapshot", at: createdAt }));
+        return;
+      }
+      case "bot/group/turn/send": {
+        assert.deepEqual(frame.args.mentions, ["writer", "research"]);
+        const message = { groupId, seq: 1, messageId: "m_group_user", senderKind: "account", senderId: group.ownerAccountId,
+          senderName: "Owner", chainId: "chain_test", text: frame.args.text, createdAt };
+        history = [message];
+        chain = { chainId: "chain_test", requestId: frame.args.requestId, seq: 3, plannedBotIds: ["writer", "research"],
+          queuedBotIds: ["research"], startedAt: createdAt, activeTurn: { ...speaker, text: "snapshot", confirmations: [confirmation] } };
+        // The user message is committed but the initiating phone never receives the send result.
+        return ws.terminate();
+      }
+      case "bot/group/confirm/respond": {
+        assert.deepEqual(frame.args, { groupId, chainId: "chain_test", ...{ speakerBotId: speaker.speakerBotId, turnId: speaker.turnId },
+          confirmId: confirmation.confirmId, toolCallId: confirmation.toolCallId, argsDigest: confirmation.argsDigest, decision: { approved: true } });
+        return reply({ accepted: true });
+      }
+      default: assert.fail(`Unexpected group method ${frame.method}`);
+    }
+  } } });
+  group = { groupId, nodeId: h.nodeId, ownerAccountId: h.accountId, title: "Projects", visibilityMode: "single_account", routingMode: "auto",
+    maxChainReplies: 3, quotaMode: "trigger_account", status: "active", revision: 1, createdAt, updatedAt: createdAt };
+  const controller = h.store.groups;
+  const target = { nodeId: h.nodeId, groupId };
+  await h.store.openBot(h.nodeId, h.botId);
+  const personal = h.store.getSnapshot().active;
+  assert.ok(personal.context);
+  assert.equal(personal.context.negotiatedCaps.includes(BOT_CAP_GROUPS), false);
+  controller.setHomeVisible(true);
+  await waitFor(() => controller.getSnapshot().groups.length === 1);
+  assert.equal(controller.getSnapshot().nodes[0].candidates.length, 2);
+  controller.setHomeVisible(false);
+  controller.open(target, controller.getSnapshot().scope);
+  await waitFor(() => controller.getSnapshot().active?.state === "online");
+  assert.equal(await controller.send(target, "Group message", ["writer", "research"]), false);
+  assert.equal(controller.getSnapshot().active.pending.status, "unknown");
+  controller.reconnect();
+  await waitFor(() => controller.getSnapshot().active?.state === "online");
+  const recovered = controller.getSnapshot().active;
+  assert.equal(recovered.pending, null);
+  assert.equal(recovered.chain.activeTurn.text, "snapshot + after snapshot");
+  assert.deepEqual(recovered.chain.queuedBotIds, ["research"]);
+  assert.equal(recovered.messages[0].senderName, "Owner");
+  assert.equal(h.rpcCalls.filter(call => call.method === "bot/group/turn/send").length, 1);
+  assert.equal(h.store.getSnapshot().active.context, personal.context);
+  await controller.confirm(target, confirmation.confirmId, { approved: true });
+  assert.deepEqual(controller.getSnapshot().active.chain.activeTurn.confirmations, []);
+  assert.equal(h.cache.getGroups()[0].history.messages[0].text, "Group message");
+  history = [];
+  chain = null;
+  groupSocket.send(encodeBotFrame({ t: "bot/group/changed", groupId, change: "cleared" }));
+  await waitFor(() => controller.getSnapshot().active?.state === "online" && !controller.getSnapshot().active.messages.length);
+  assert.deepEqual(h.cache.getGroups()[0].history.messages, []);
 });

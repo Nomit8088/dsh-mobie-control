@@ -25,6 +25,7 @@ import {
   BOT_CAP_DSH_DISPATCH,
   BOT_CAP_GITLAB_CONNECTION,
   BOT_CAP_GOOGLE_CONNECTION,
+  BOT_CAP_GROUPS,
   BOT_CAP_CLI_CONNECTORS,
   BOT_CAP_MCP_CONNECTIONS,
   BOT_CAP_MAIL_CONNECTION,
@@ -176,6 +177,7 @@ export interface BotConnectSessionOptions {
   readonly handshakeTimeoutMs?: number;
   readonly rpcTimeoutMs?: number;
   readonly heartbeatIntervalMs?: number;
+  readonly groups?: boolean;
   readonly onPush: (frame: BotPushFrame) => void;
   readonly onRevoked?: (frame: BotAccessRevokedFrame) => void;
   readonly onClosed: (info: BotConnectionCloseInfo) => void;
@@ -221,7 +223,7 @@ export async function connectBotSession(options: BotConnectSessionOptions): Prom
   const offer: BotOfferFrame = {
     t: "bot/offer",
     schemaVersion: 1,
-    caps: [...BOT_CLIENT_CAPS],
+    caps: options.groups ? [...BOT_CLIENT_CAPS, BOT_CAP_GROUPS] : [...BOT_CLIENT_CAPS],
     binding,
     connectionNonce,
     lease,
@@ -236,6 +238,7 @@ export async function connectBotSession(options: BotConnectSessionOptions): Prom
     const pendingRpcs = new Map<string, PendingRpc>();
     const pendingPings: Array<{ resolve: (at: number) => void; reject: (err: unknown) => void; timer: ReturnType<typeof setTimeout> }> = [];
     let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+    let acceptsGroupPushes = false;
 
     const failAllPending = (error: unknown) => {
       for (const [id, entry] of pendingRpcs.entries()) {
@@ -456,6 +459,7 @@ export async function connectBotSession(options: BotConnectSessionOptions): Prom
           stop({ code: 1008, reason: accessErr.code, error: accessErr });
           return;
         }
+        acceptsGroupPushes = options.groups === true && ctx.groups?.enabled === true && ctx.negotiatedCaps.includes(BOT_CAP_GROUPS);
         state = "ready";
         clearTimeout(hsTimer);
         if (heartbeatIntervalMs > 0) {
@@ -637,6 +641,18 @@ export async function connectBotSession(options: BotConnectSessionOptions): Prom
             revoked: frame,
             error: new BotError("permission/denied", `bot access revoked: ${frame.reason}`),
           });
+          return;
+        }
+        case "bot/group/chain/started":
+        case "bot/group/chain/terminal":
+        case "bot/group/turn/started":
+        case "bot/group/turn/delta":
+        case "bot/group/turn/terminal":
+        case "bot/group/tool/progress":
+        case "bot/group/confirm/request":
+        case "bot/group/confirm/closed":
+        case "bot/group/changed": {
+          if (acceptsGroupPushes) options.onPush(frame);
           return;
         }
         case "bot/turn/started":

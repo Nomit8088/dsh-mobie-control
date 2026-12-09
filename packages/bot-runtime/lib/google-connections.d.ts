@@ -1,5 +1,5 @@
 import { type BotAuthEpoch, type BotGoogleConnectionRequest, type BotGoogleConnectionResponse, type BotGoogleService } from "@dsh-mobile/protocol";
-import type { BotAuthenticatedSession } from "./admission.ts";
+import type { BotSessionActor } from "./admission.ts";
 import type { BotGoogleStore } from "./google-store.ts";
 export interface BotGoogleOptions {
     readonly clientId: string;
@@ -8,7 +8,7 @@ export interface BotGoogleOptions {
     readonly encryptionKey: Uint8Array;
     readonly fetch?: typeof fetch;
 }
-export type BotConnectorActor = Pick<BotAuthenticatedSession, "nodeId" | "botId" | "accountId"> & {
+export type BotConnectorActor = Pick<BotSessionActor, "nodeId" | "botId" | "accountId"> & {
     readonly authEpoch: Pick<BotAuthEpoch, "account" | "node" | "botGrant">;
 };
 export interface BotConnectorExecutionOptions {
@@ -77,7 +77,7 @@ export declare class BotGoogleConnections {
     private readonly platformOrigin;
     private readonly assertAccess;
     private readonly now;
-    constructor(options: BotGoogleOptions, store: BotGoogleStore, platformId: string, platformOrigin: string, assertAccess: (session: BotAuthenticatedSession) => void, now: () => number);
+    constructor(options: BotGoogleOptions, store: BotGoogleStore, platformId: string, platformOrigin: string, assertAccess: (session: BotSessionActor) => void, now: () => number);
     close(): void;
     private accountKey;
     private owner;
@@ -88,18 +88,18 @@ export declare class BotGoogleConnections {
     private usable;
     private grantServices;
     private view;
-    request(session: BotAuthenticatedSession, request: BotGoogleConnectionRequest): BotGoogleConnectionResponse;
+    request(session: BotSessionActor, request: BotGoogleConnectionRequest): BotGoogleConnectionResponse;
     private start;
     private endAttempt;
     private checkAttempt;
     callback(params: URLSearchParams): Promise<boolean>;
     private restrictGrants;
     private tokenFields;
-    availableServices(session: BotAuthenticatedSession): readonly BotGoogleService[];
+    availableServices(session: BotSessionActor): readonly BotGoogleService[];
     availableServicesForActor(actor: BotConnectorActor, assertAccess: () => void): readonly BotGoogleService[];
     private granted;
     private refresh;
     private getRefresh;
-    execute(session: BotAuthenticatedSession, request: BotGoogleToolRequest, signal: AbortSignal): Promise<import("./google-api.ts").GoogleItem[]>;
+    execute(session: BotSessionActor, request: BotGoogleToolRequest, signal: AbortSignal): Promise<import("./google-api.ts").GoogleItem[]>;
     executeForActor(actor: BotConnectorActor, input: BotGoogleToolRequest, assertAccess: () => void, options?: BotConnectorExecutionOptions): Promise<import("./google-api.ts").GoogleItem[]>;
 }

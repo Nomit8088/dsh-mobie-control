@@ -1,13 +1,27 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { ActivityIndicator, Modal, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 import {
   BOT_MEMORY_CATEGORIES,
   BOT_MEMORY_MAX_CONTENT,
   BOT_MEMORY_MAX_KEY,
+  BOT_MEMORY_MAX_LIST_LIMIT,
+  BOT_MEMORY_MAX_QUERY,
+  BOT_MEMORY_MAX_SEARCH_LIMIT,
+  BOT_MEMORY_MAX_TAGS,
+  BotError,
+  type BotGroupRpcArgsMap,
+  type BotGroupRpcMethod,
   type BotMemoryCategory,
+  type BotMemoryClearArgs,
+  type BotMemoryDeleteArgs,
   type BotMemoryItem,
+  type BotMemoryListArgs,
   type BotMemoryScope,
+  type BotMemorySearchArgs,
+  type BotMemoryUpsertArgs,
 } from "@dsh-mobile/protocol";
+import { useAppStore } from "../store/AppStoreProvider.tsx";
+import { groupErrorMessage, type ActiveBotGroup, type BotGroupStore, type BotGroupTarget } from "../store/bot-group-store.ts";
 import type { BotStore } from "../store/bot-store.ts";
 import { formatBotMemoryCategory, formatLocalDateTime } from "../ui/codex/bot-ui-helpers.ts";
 import { CodexSwitch } from "../ui/codex/Controls.tsx";
@@ -16,7 +30,18 @@ import { ActionButton, Badge, Card, Hint, Pill, text } from "../ui/codex/Primiti
 import { SearchField } from "../ui/codex/SearchField.tsx";
 import { CodexSheet } from "../ui/codex/Sheet.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
+import { KeyboardViewport } from "../ui/hooks/KeyboardViewport.tsx";
 import { useScreenInsets } from "../ui/hooks/useScreenInsets.ts";
+
+type MemoryItem = Omit<BotMemoryItem, "scope" | "botId"> & { readonly scope?: BotMemoryScope };
+
+interface MemoryRequests {
+  listMemories(args: BotMemoryListArgs, signal: AbortSignal): Promise<{ items: readonly MemoryItem[]; total: number; limit: number }>;
+  searchMemories(args: BotMemorySearchArgs, signal: AbortSignal): Promise<{ items: readonly MemoryItem[] }>;
+  upsertMemory(args: BotMemoryUpsertArgs, signal: AbortSignal): Promise<unknown>;
+  deleteMemory(args: BotMemoryDeleteArgs, signal: AbortSignal): Promise<unknown>;
+  clearMemories(args: BotMemoryClearArgs, signal: AbortSignal): Promise<{ deletedCount: number }>;
+}
 
 const SOURCE_LABELS: Readonly<Record<BotMemoryItem["source"], string>> = {
   explicit: "手动",
@@ -35,12 +60,76 @@ export interface BotMemoryScreenProps {
   readonly onToast: (message: string, tone?: "info" | "success" | "warn" | "error") => void;
 }
 
-/**
- * Full-screen transparent memory manager for L1 (account-wide) & L2 (per-Bot) memories.
- * Supports listing, FTS5/short-word search, category filters, create/edit, pin/lock toggles,
- * single-item deletion, and one-tap scope clear (preserving locked entries by default).
- */
-export function BotMemoryScreen({
+export function BotMemoryScreen(props: BotMemoryScreenProps) {
+  return (
+    <Modal visible={props.visible} animationType="slide" onRequestClose={props.onClose}>
+      <MemoryManager {...props} />
+    </Modal>
+  );
+}
+
+type GroupMemoryMethod = Extract<BotGroupRpcMethod, `bot/group/memory/${string}`>;
+
+function groupMemoryRequests(store: BotGroupStore, target: BotGroupTarget, scope: number, contentGeneration: number): MemoryRequests {
+  function assertCurrent(signal: AbortSignal) {
+    const snapshot = store.getSnapshot();
+    const active = snapshot.active;
+    if (signal.aborted || snapshot.scope !== scope || active?.contentGeneration !== contentGeneration
+      || active.nodeId !== target.nodeId || active.groupId !== target.groupId) {
+      throw new BotError("authority/unavailable");
+    }
+  }
+
+  async function request<M extends GroupMemoryMethod>(method: M, args: Omit<BotGroupRpcArgsMap[M], "groupId">, signal: AbortSignal) {
+    assertCurrent(signal);
+    const result = await store.memory(target, method, args, signal);
+    assertCurrent(signal);
+    return result;
+  }
+  return {
+    listMemories: ({ scope: _scope, ...args }, signal) => request("bot/group/memory/list", args, signal),
+    searchMemories: ({ scope: _scope, ...args }, signal) => request("bot/group/memory/search", args, signal),
+    upsertMemory: ({ scope: _scope, ...args }, signal) => request("bot/group/memory/upsert", args, signal),
+    deleteMemory: ({ scope: _scope, ...args }, signal) => request("bot/group/memory/delete", args, signal),
+    clearMemories: ({ scope: _scope, ...args }, signal) => request("bot/group/memory/clear", args, signal),
+  };
+}
+
+export function BotGroupMemoryScreen({ groupController, onClose }: { groupController: BotGroupStore; onClose: () => void }) {
+  const { active, scope } = useSyncExternalStore(groupController.subscribe, groupController.getSnapshot);
+  const showToast = useAppStore(state => state.showToast);
+  const nodeId = active?.nodeId;
+  const groupId = active?.groupId;
+  const contentGeneration = active?.contentGeneration;
+  const requests = useMemo(() => nodeId && groupId && scope !== null && contentGeneration !== undefined
+    ? groupMemoryRequests(groupController, { nodeId, groupId }, scope, contentGeneration) : null,
+  [groupController, nodeId, groupId, scope, contentGeneration]);
+  if (!active || !requests || active.state === "unavailable") {
+    return <ManagementPage title="群聊记忆" onBack={onClose}>
+      <Hint>{active?.error ?? "当前无法读取群聊记忆。"}</Hint>
+    </ManagementPage>;
+  }
+  return (
+    <KeyboardViewport>
+      <MemoryManager key={JSON.stringify([scope, nodeId, groupId, contentGeneration])} visible store={requests} botName={active.summary?.group.title ?? ""}
+        group={{ state: active.state, error: active.error, reconnect: () => groupController.reconnect() }}
+        canMutate={active.state === "online"} onClose={onClose} onToast={showToast} />
+    </KeyboardViewport>
+  );
+}
+
+interface MemoryManagerProps extends Omit<BotMemoryScreenProps, "store"> {
+  readonly store: MemoryRequests;
+  readonly group?: Pick<ActiveBotGroup, "state" | "error"> & { reconnect: () => void };
+}
+
+function memoryError(error: unknown, fallback: string, group: boolean): string {
+  if (!group) return error instanceof Error ? error.message : fallback;
+  if (error instanceof BotError && error.code === "group/conflict") return "这个唯一键已用于其他群聊记忆。";
+  return groupErrorMessage(error);
+}
+
+function MemoryManager({
   visible,
   store,
   botName,
@@ -49,7 +138,8 @@ export function BotMemoryScreen({
   canMutate,
   onClose,
   onToast,
-}: BotMemoryScreenProps) {
+  group,
+}: MemoryManagerProps) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
   const insets = useScreenInsets();
@@ -57,9 +147,12 @@ export function BotMemoryScreen({
   const [scope, setScope] = useState<BotMemoryScope>(initialScope);
   const [categoryFilter, setCategoryFilter] = useState<BotMemoryCategory | "all">("all");
   const [query, setQuery] = useState("");
-  const [items, setItems] = useState<readonly BotMemoryItem[]>([]);
+  const [items, setItems] = useState<readonly MemoryItem[]>([]);
   const [total, setTotal] = useState(0);
   const [limit, setLimit] = useState(maxPerScope);
+  const [nextOffset, setNextOffset] = useState<number | null>(null);
+  const [loadedKey, setLoadedKey] = useState<string | null>(null);
+  const [refresh, setRefresh] = useState(0);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -67,7 +160,7 @@ export function BotMemoryScreen({
 
   // Create / edit sheet state
   const [editorOpen, setEditorOpen] = useState(false);
-  const [editingItem, setEditingItem] = useState<BotMemoryItem | null>(null);
+  const [editingItem, setEditingItem] = useState<MemoryItem | null>(null);
   const [draftContent, setDraftContent] = useState("");
   const [draftCategory, setDraftCategory] = useState<BotMemoryCategory>("fact");
   const [draftKey, setDraftKey] = useState("");
@@ -81,82 +174,85 @@ export function BotMemoryScreen({
   const [clearSheetOpen, setClearSheetOpen] = useState(false);
   const [clearIncludeLocked, setClearIncludeLocked] = useState(false);
   const [clearing, setClearing] = useState(false);
+  const [clearError, setClearError] = useState<string | null>(null);
 
   const abortRef = useRef<AbortController | null>(null);
-
-  useEffect(() => {
-    if (visible) {
-      setScope(initialScope);
-      setCategoryFilter("all");
-      setQuery("");
-      setConfirmDeleteId(null);
-      setError(null);
-    }
-  }, [initialScope, visible]);
-
-  const loadMemories = useCallback(
-    async (nextScope: BotMemoryScope, nextQuery: string, nextCategory: BotMemoryCategory | "all") => {
-      abortRef.current?.abort();
-      const controller = new AbortController();
-      abortRef.current = controller;
-      setLoading(true);
-      setError(null);
-      try {
-        const trimmed = nextQuery.trim();
-        if (trimmed) {
-          const res = await store.searchMemories(
-            {
-              scope: nextScope,
-              query: trimmed,
-              ...(nextCategory !== "all" ? { category: nextCategory } : {}),
-              limit: 50,
-            },
-            controller.signal,
-          );
-          if (controller.signal.aborted) return;
-          setItems(res.items);
-        } else {
-          const res = await store.listMemories(
-            {
-              scope: nextScope,
-              ...(nextCategory !== "all" ? { category: nextCategory } : {}),
-              limit: 200,
-            },
-            controller.signal,
-          );
-          if (controller.signal.aborted) return;
-          setItems(res.items);
-          setTotal(res.total);
-          setLimit(res.limit);
-        }
-      } catch (err) {
-        if (!controller.signal.aborted) {
-          setError(err instanceof Error ? err.message : "读取记忆失败，请重试");
-        }
-      } finally {
-        if (!controller.signal.aborted) {
-          setLoading(false);
-        }
-      }
-    },
-    [store],
-  );
+  const mutationRef = useRef<AbortController | null>(null);
+  const shared = group !== undefined;
+  const readable = !group || group.state === "online";
+  const trimmed = query.trim();
+  const listKey = JSON.stringify([scope, trimmed, categoryFilter]);
+  const visibleItems = readable && loadedKey === listKey ? items : [];
+  const mutating = busyId !== null || savingDraft || clearing;
 
   useEffect(() => {
     if (!visible) return;
-    const timer = setTimeout(() => {
-      void loadMemories(scope, query, categoryFilter);
-    }, query.trim() ? 220 : 0);
+    setScope(initialScope);
+    setCategoryFilter("all");
+    setQuery("");
+    setConfirmDeleteId(null);
+    setError(null);
+  }, [initialScope, visible]);
+
+  useLayoutEffect(() => () => {
+    abortRef.current?.abort();
+    mutationRef.current?.abort();
+  }, [store]);
+
+  const loadMemories = useCallback(async (offset = 0) => {
+    if (!readable) return;
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    setLoading(true);
+    setError(null);
+    const filter = categoryFilter === "all" ? {} : { category: categoryFilter };
+    try {
+      if (trimmed) {
+        const res = await store.searchMemories({ scope, query: trimmed, ...filter, limit: BOT_MEMORY_MAX_SEARCH_LIMIT }, controller.signal);
+        if (controller.signal.aborted) return;
+        setItems(res.items);
+      } else {
+        const res = await store.listMemories({ scope, ...filter, limit: BOT_MEMORY_MAX_LIST_LIMIT, ...(offset ? { offset } : {}) }, controller.signal);
+        if (controller.signal.aborted) return;
+        setItems(previous => offset ? [...previous, ...res.items.filter(item => !previous.some(row => row.memoryId === item.memoryId))] : res.items);
+        setTotal(res.total);
+        setLimit(res.limit);
+        const loaded = offset + res.items.length;
+        setNextOffset(res.items.length > 0 && loaded < res.total ? loaded : null);
+      }
+      setLoadedKey(listKey);
+    } catch (err) {
+      if (!controller.signal.aborted) setError(memoryError(err, "读取记忆失败，请重试", shared));
+    } finally {
+      if (!controller.signal.aborted) setLoading(false);
+    }
+  }, [categoryFilter, listKey, readable, scope, shared, store, trimmed]);
+
+  useEffect(() => {
+    if (!visible || !readable) return;
+    const timer = setTimeout(() => void loadMemories(), trimmed ? 220 : 0);
     return () => {
       clearTimeout(timer);
       abortRef.current?.abort();
     };
-  }, [categoryFilter, loadMemories, query, scope, visible]);
+  }, [loadMemories, readable, refresh, trimmed, visible]);
+
+  function beginMutation() {
+    if (!canMutate || mutationRef.current) return null;
+    const controller = new AbortController();
+    mutationRef.current = controller;
+    return controller;
+  }
+
+  function endMutation(controller: AbortController) {
+    if (mutationRef.current === controller) mutationRef.current = null;
+  }
 
   const openNewEditor = () => {
     setEditingItem(null);
     setDraftContent("");
-    setDraftCategory(scope === "account" ? "profile" : "project");
+    setDraftCategory(!shared && scope === "account" ? "profile" : "project");
     setDraftKey("");
     setDraftTags("");
     setDraftPinned(false);
@@ -165,7 +261,7 @@ export function BotMemoryScreen({
     setEditorOpen(true);
   };
 
-  const openEditEditor = (item: BotMemoryItem) => {
+  const openEditEditor = (item: MemoryItem) => {
     setEditingItem(item);
     setDraftContent(item.content);
     setDraftCategory(item.category);
@@ -178,25 +274,22 @@ export function BotMemoryScreen({
   };
 
   const handleSaveDraft = async () => {
-    if (savingDraft) return;
     const content = draftContent.trim();
     if (!content) {
       setDraftError("请输入记忆内容");
       return;
     }
+    const controller = beginMutation();
+    if (!controller) return;
     const keyTrimmed = draftKey.trim().toLowerCase();
-    const tags = draftTags
-      .split(/[,，、\s]+/)
-      .map(s => s.trim())
-      .filter(Boolean)
-      .slice(0, 8);
-    const uniqueTags = Array.from(new Set(tags));
+    const tags = draftTags.split(/[,，、\s]+/).filter(Boolean);
+    const uniqueTags = [...new Set(tags)].slice(0, BOT_MEMORY_MAX_TAGS);
 
     setSavingDraft(true);
     setDraftError(null);
     try {
       await store.upsertMemory({
-        scope,
+        scope: editingItem?.scope ?? scope,
         ...(editingItem ? { memoryId: editingItem.memoryId } : {}),
         category: draftCategory,
         ...(keyTrimmed ? { key: keyTrimmed } : editingItem?.key ? { key: null } : {}),
@@ -204,23 +297,26 @@ export function BotMemoryScreen({
         tags: uniqueTags,
         pinned: draftPinned,
         locked: draftLocked,
-      });
+      }, controller.signal);
+      if (controller.signal.aborted) return;
       setEditorOpen(false);
       onToast(editingItem ? "已更新记忆" : "已新增记忆", "success");
-      await loadMemories(scope, query, categoryFilter);
+      setRefresh(previous => previous + 1);
     } catch (err) {
-      setDraftError(err instanceof Error ? err.message : "保存记忆失败，请检查内容后重试");
+      if (!controller.signal.aborted) setDraftError(memoryError(err, "保存记忆失败，请检查内容后重试", shared));
     } finally {
-      setSavingDraft(false);
+      endMutation(controller);
+      if (!controller.signal.aborted) setSavingDraft(false);
     }
   };
 
-  const handleToggleFlag = async (item: BotMemoryItem, patch: { pinned?: boolean; locked?: boolean }) => {
-    if (!canMutate || busyId !== null) return;
+  const handleToggleFlag = async (item: MemoryItem, patch: { pinned?: boolean; locked?: boolean }) => {
+    const controller = beginMutation();
+    if (!controller) return;
     setBusyId(item.memoryId);
     try {
       await store.upsertMemory({
-        scope: item.scope,
+        scope: item.scope ?? scope,
         memoryId: item.memoryId,
         category: item.category,
         ...(item.key ? { key: item.key } : {}),
@@ -228,65 +324,77 @@ export function BotMemoryScreen({
         tags: item.tags,
         pinned: patch.pinned ?? item.pinned,
         locked: patch.locked ?? item.locked,
-      });
-      await loadMemories(scope, query, categoryFilter);
+      }, controller.signal);
+      if (!controller.signal.aborted) setRefresh(previous => previous + 1);
     } catch (err) {
-      onToast(err instanceof Error ? err.message : "更新失败", "error");
+      if (!controller.signal.aborted) onToast(memoryError(err, "更新失败", shared), "error");
     } finally {
-      setBusyId(null);
+      endMutation(controller);
+      if (!controller.signal.aborted) setBusyId(null);
     }
   };
 
-  const handleDelete = async (item: BotMemoryItem) => {
-    if (!canMutate || busyId !== null) return;
+  const handleDelete = async (item: MemoryItem) => {
+    if (!canMutate || mutationRef.current) return;
     if (confirmDeleteId !== item.memoryId) {
       setConfirmDeleteId(item.memoryId);
       return;
     }
+    const controller = beginMutation();
+    if (!controller) return;
     setBusyId(item.memoryId);
     try {
-      await store.deleteMemory({ scope: item.scope, memoryId: item.memoryId });
+      await store.deleteMemory({ scope: item.scope ?? scope, memoryId: item.memoryId }, controller.signal);
+      if (controller.signal.aborted) return;
       setConfirmDeleteId(null);
       onToast("已删除记忆", "success");
-      await loadMemories(scope, query, categoryFilter);
+      setRefresh(previous => previous + 1);
     } catch (err) {
-      onToast(err instanceof Error ? err.message : "删除记忆失败", "error");
+      if (!controller.signal.aborted) onToast(memoryError(err, "删除记忆失败", shared), "error");
     } finally {
-      setBusyId(null);
+      endMutation(controller);
+      if (!controller.signal.aborted) setBusyId(null);
     }
   };
 
   const handleClearScope = async () => {
-    if (!canMutate || clearing) return;
+    const controller = beginMutation();
+    if (!controller) return;
     setClearing(true);
+    setClearError(null);
     try {
-      const res = await store.clearMemories({ scope, includeLocked: clearIncludeLocked });
+      const res = await store.clearMemories({ scope, includeLocked: clearIncludeLocked }, controller.signal);
+      if (controller.signal.aborted) return;
       setClearSheetOpen(false);
       setClearIncludeLocked(false);
       onToast(`已清理 ${res.deletedCount} 条记忆`, "success");
-      await loadMemories(scope, query, categoryFilter);
+      setRefresh(previous => previous + 1);
     } catch (err) {
-      onToast(err instanceof Error ? err.message : "清空记忆失败", "error");
+      if (!controller.signal.aborted) setClearError(memoryError(err, "清空记忆失败", shared));
     } finally {
-      setClearing(false);
+      endMutation(controller);
+      if (!controller.signal.aborted) setClearing(false);
     }
   };
 
   return (
-    <Modal visible={visible} animationType="slide" onRequestClose={onClose}>
+    <>
       <ManagementPage
-        title="记忆管理"
-        close
+        title={shared ? "群聊记忆" : "记忆管理"}
+        close={!shared}
         columns={false}
         onBack={onClose}
-        trailing={
-          canMutate ? (
-            <ActionButton label="新建" variant="primary" size="sm" onPress={openNewEditor} />
-          ) : undefined
-        }
+        trailing={canMutate ? <ActionButton label="新建" variant="primary" size="sm" disabled={mutating} onPress={openNewEditor} /> : undefined}
       >
-        {/* Segmented L1 / L2 Scope Tabs */}
-        <View style={styles.tabRow}>
+        {group && !readable ? (
+          <Card>
+            <Hint accessibilityLiveRegion="polite">
+              {group.error ?? (group.state === "connecting" ? "正在连接群聊…" : "连接群聊后可查看和管理记忆。")}
+            </Hint>
+            {group.state === "offline" ? <ActionButton label="重新连接" size="sm" onPress={group.reconnect} /> : null}
+          </Card>
+        ) : null}
+        {shared ? null : <View style={styles.tabRow}>
           <Pressable
             accessibilityRole="tab"
             accessibilityState={{ selected: scope === "account" }}
@@ -329,12 +437,12 @@ export function BotMemoryScreen({
               仅「{botName}」使用
             </Text>
           </Pressable>
-        </View>
+        </View>}
 
         <SearchField
-          label={scope === "account" ? "搜索我的长期记忆…" : "搜索本 Bot 记忆…"}
+          label={shared ? "搜索群聊记忆…" : scope === "account" ? "搜索我的长期记忆…" : "搜索本 Bot 记忆…"}
           value={query}
-          onChangeText={setQuery}
+          onChangeText={value => { setQuery(value.slice(0, BOT_MEMORY_MAX_QUERY)); setConfirmDeleteId(null); }}
         />
 
         {/* Category Filter Pills */}
@@ -365,54 +473,55 @@ export function BotMemoryScreen({
           })}
         </ScrollView>
 
-        {/* Quota bar & Clear button */}
         <View style={styles.summaryRow}>
-          <Text style={text(fonts.tiny, { color: colors.textSecondary })}>
-            {query.trim()
-              ? `检索命中 ${items.length} 条`
-              : `已存 ${total} / ${limit} 条 · 置顶与锁定条目会优先常驻注入`}
-          </Text>
-          {canMutate && items.length > 0 ? (
+          {readable && loadedKey === listKey ? <Text style={text(fonts.tiny, { color: colors.textSecondary, flex: 1 })}>
+            {trimmed ? `检索命中 ${visibleItems.length} 条`
+              : shared ? `共 ${total} 条记忆`
+                : `已存 ${total} / ${limit} 条 · 置顶与锁定条目会优先常驻注入`}
+          </Text> : null}
+          {canMutate && (shared || visibleItems.length > 0) ? (
             <Pressable
               accessibilityRole="button"
+              accessibilityState={{ disabled: mutating }}
+              disabled={mutating}
               onPress={() => {
                 setClearIncludeLocked(false);
+                setClearError(null);
                 setClearSheetOpen(true);
               }}
-              hitSlop={6}
+              style={{ minHeight: 44, justifyContent: "center" }}
             >
-              <Text style={text(fonts.tiny, { color: colors.danger, weight: "600" })}>一键清空</Text>
+              <Text style={text(fonts.tiny, { color: colors.danger, weight: "600" })}>{shared ? "清空群聊记忆" : "一键清空"}</Text>
             </Pressable>
           ) : null}
         </View>
 
-        {error ? (
+        {error && readable ? (
           <Card>
-            <Text style={text(fonts.small, { color: colors.danger })}>{error}</Text>
-            <ActionButton label="重试" size="sm" onPress={() => void loadMemories(scope, query, categoryFilter)} />
+            <Text accessibilityLiveRegion="polite" style={text(fonts.small, { color: colors.danger })}>{error}</Text>
+            <ActionButton label="重试" size="sm" onPress={() => void loadMemories()} />
           </Card>
         ) : null}
 
-        {loading && items.length === 0 ? (
+        {readable && !error && (loading || loadedKey !== listKey) && visibleItems.length === 0 ? (
           <View style={{ paddingVertical: metrics.space.xxl, alignItems: "center" }}>
             <ActivityIndicator color={colors.textSecondary} />
           </View>
-        ) : items.length === 0 ? (
+        ) : visibleItems.length === 0 ? (readable && !error && loadedKey === listKey ? (
           <Card>
             <Text style={text(fonts.body, { color: colors.text, weight: "600" })}>
-              {query.trim() ? "没有匹配的记忆" : scope === "account" ? "还没有账号级长期记忆" : "本 Bot 还没有工作记忆"}
+              {trimmed ? "没有匹配的记忆" : shared ? "还没有群聊记忆" : scope === "account" ? "还没有账号级长期记忆" : "本 Bot 还没有工作记忆"}
             </Text>
-            <Hint>
-              {scope === "account"
-                ? "你可以手动记录称呼、沟通偏好和长期背景，或在对话中让 Bot 记住；所有敏感密码/密钥都会被自动拦截。"
-                : "本 Bot 的项目背景、特定规则与工作记忆会保存在这里，不会泄露给其他账号。"}
-            </Hint>
-            {canMutate ? <ActionButton label="新建一条记忆" variant="primary" size="sm" onPress={openNewEditor} /> : null}
+            {trimmed ? null : <Hint>
+              {shared ? "可在这里记录群成员共用的项目背景、规则和偏好。"
+                : scope === "account" ? "你可以手动记录称呼、沟通偏好和长期背景，或在对话中让 Bot 记住；所有敏感密码/密钥都会被自动拦截。"
+                  : "本 Bot 的项目背景、特定规则与工作记忆会保存在这里，不会泄露给其他账号。"}
+            </Hint>}
+            {canMutate ? <ActionButton label="新建一条记忆" variant="primary" size="sm" disabled={mutating} onPress={openNewEditor} /> : null}
           </Card>
-        ) : (
+        ) : null) : (
           <View style={{ gap: metrics.space.sm }}>
-            {items.map(item => {
-              const itemBusy = busyId === item.memoryId;
+            {visibleItems.map(item => {
               const confirmingDelete = confirmDeleteId === item.memoryId;
               return (
                 <Card key={item.memoryId} accent={item.pinned} style={{ padding: metrics.space.md, gap: metrics.space.sm }}>
@@ -445,7 +554,7 @@ export function BotMemoryScreen({
                     <View style={styles.itemActions}>
                       <Pressable
                         accessibilityRole="button"
-                        disabled={itemBusy}
+                        disabled={mutating}
                         onPress={() => void handleToggleFlag(item, { pinned: !item.pinned })}
                         hitSlop={6}
                       >
@@ -455,7 +564,7 @@ export function BotMemoryScreen({
                       </Pressable>
                       <Pressable
                         accessibilityRole="button"
-                        disabled={itemBusy}
+                        disabled={mutating}
                         onPress={() => void handleToggleFlag(item, { locked: !item.locked })}
                         hitSlop={6}
                       >
@@ -465,7 +574,7 @@ export function BotMemoryScreen({
                       </Pressable>
                       <Pressable
                         accessibilityRole="button"
-                        disabled={itemBusy}
+                        disabled={mutating}
                         onPress={() => openEditEditor(item)}
                         hitSlop={6}
                       >
@@ -473,7 +582,7 @@ export function BotMemoryScreen({
                       </Pressable>
                       <Pressable
                         accessibilityRole="button"
-                        disabled={itemBusy}
+                        disabled={mutating}
                         onPress={() => void handleDelete(item)}
                         hitSlop={6}
                       >
@@ -486,6 +595,10 @@ export function BotMemoryScreen({
                 </Card>
               );
             })}
+            {shared && readable && !trimmed && nextOffset !== null ? (
+              <ActionButton label={loading ? "正在加载…" : "加载更多"} disabled={loading || mutating}
+                onPress={() => void loadMemories(nextOffset)} />
+            ) : null}
           </View>
         )}
       </ManagementPage>
@@ -493,7 +606,7 @@ export function BotMemoryScreen({
       {/* Create / Edit Memory Sheet */}
       <CodexSheet
         visible={editorOpen}
-        title={editingItem ? "编辑记忆" : scope === "account" ? "新建我的记忆（L1）" : "新建本 Bot 记忆（L2）"}
+        title={editingItem ? "编辑记忆" : shared ? "新建群聊记忆" : scope === "account" ? "新建我的记忆（L1）" : "新建本 Bot 记忆（L2）"}
         bottomInset={insets.bottom}
         avoidKeyboard
         onClose={() => {
@@ -521,7 +634,7 @@ export function BotMemoryScreen({
               maxLength={BOT_MEMORY_MAX_CONTENT}
               placeholder="例如：请默认用简洁中文回复，先给结论再给细节"
               placeholderTextColor={colors.textTertiary}
-              editable={!savingDraft}
+              editable={canMutate && !savingDraft}
               style={text(fonts.body, {
                 color: colors.text,
                 backgroundColor: colors.bgElevated,
@@ -544,7 +657,7 @@ export function BotMemoryScreen({
                   <Pill
                     key={cat}
                     tone={selected ? "active" : "idle"}
-                    onPress={() => setDraftCategory(cat)}
+                    onPress={canMutate && !savingDraft ? () => setDraftCategory(cat) : undefined}
                     style={{ minHeight: 34, paddingVertical: 5, paddingHorizontal: 10 }}
                   >
                     <Text style={text(fonts.tiny, { color: colors.text, weight: selected ? "700" : "500" })}>
@@ -567,7 +680,7 @@ export function BotMemoryScreen({
               autoCorrect={false}
               placeholder="例如：reply_style 或 timezone"
               placeholderTextColor={colors.textTertiary}
-              editable={!savingDraft}
+              editable={canMutate && !savingDraft}
               style={text(fonts.small, {
                 color: colors.text,
                 backgroundColor: colors.bgElevated,
@@ -588,7 +701,7 @@ export function BotMemoryScreen({
               onChangeText={setDraftTags}
               placeholder="例如：写作, 偏好"
               placeholderTextColor={colors.textTertiary}
-              editable={!savingDraft}
+              editable={canMutate && !savingDraft}
               style={text(fonts.small, {
                 color: colors.text,
                 backgroundColor: colors.bgElevated,
@@ -604,9 +717,11 @@ export function BotMemoryScreen({
           <View style={styles.switchRow}>
             <View style={{ flex: 1, gap: 2 }}>
               <Text style={text(fonts.body, { color: colors.text, weight: "600" })}>置顶常驻</Text>
-              <Text style={text(fonts.micro, { color: colors.textSecondary })}>优先常驻注入每轮系统提示词</Text>
+              <Text style={text(fonts.micro, { color: colors.textSecondary })}>
+                {shared ? "群成员回复时优先参考这条记忆" : "优先常驻注入每轮系统提示词"}
+              </Text>
             </View>
-            <CodexSwitch accessibilityLabel="置顶常驻" value={draftPinned} disabled={savingDraft} onValueChange={setDraftPinned} />
+            <CodexSwitch accessibilityLabel="置顶常驻" value={draftPinned} disabled={!canMutate || savingDraft} onValueChange={setDraftPinned} />
           </View>
 
           <View style={styles.switchRow}>
@@ -614,7 +729,7 @@ export function BotMemoryScreen({
               <Text style={text(fonts.body, { color: colors.text, weight: "600" })}>锁定保护</Text>
               <Text style={text(fonts.micro, { color: colors.textSecondary })}>禁止 AI 在对话中自动修改或删除此条目</Text>
             </View>
-            <CodexSwitch accessibilityLabel="锁定保护" value={draftLocked} disabled={savingDraft} onValueChange={setDraftLocked} />
+            <CodexSwitch accessibilityLabel="锁定保护" value={draftLocked} disabled={!canMutate || savingDraft} onValueChange={setDraftLocked} />
           </View>
 
           {draftError ? (
@@ -626,7 +741,7 @@ export function BotMemoryScreen({
           <ActionButton
             label={savingDraft ? "正在保存…" : "保存记忆"}
             variant="primary"
-            disabled={savingDraft || !draftContent.trim()}
+            disabled={!canMutate || savingDraft || !draftContent.trim()}
             onPress={() => void handleSaveDraft()}
           />
         </ScrollView>
@@ -635,7 +750,7 @@ export function BotMemoryScreen({
       {/* Clear Scope Confirmation Sheet */}
       <CodexSheet
         visible={clearSheetOpen}
-        title={scope === "account" ? "清空我的记忆（L1）" : "清空本 Bot 记忆（L2）"}
+        title={shared ? "清空群聊记忆" : scope === "account" ? "清空我的记忆（L1）" : "清空本 Bot 记忆（L2）"}
         bottomInset={insets.bottom}
         onClose={() => {
           if (!clearing) setClearSheetOpen(false);
@@ -643,9 +758,9 @@ export function BotMemoryScreen({
       >
         <View style={{ paddingHorizontal: metrics.space.xl, gap: metrics.space.md }}>
           <Hint>
-            {scope === "account"
-              ? "将清除当前账号下所有跨 Bot 共享的 L1 长期记忆。操作不可恢复。"
-              : `将清除「${botName}」的所有 L2 工作记忆，不影响 L1 账号记忆。操作不可恢复。`}
+            {shared ? (botName ? `将永久清除「${botName}」的共享记忆。` : "将永久清除此群聊的共享记忆。")
+              : scope === "account" ? "将清除当前账号下所有跨 Bot 共享的 L1 长期记忆。操作不可恢复。"
+                : `将清除「${botName}」的所有 L2 工作记忆，不影响 L1 账号记忆。操作不可恢复。`}
           </Hint>
           <View style={styles.switchRow}>
             <View style={{ flex: 1, gap: 2 }}>
@@ -655,20 +770,21 @@ export function BotMemoryScreen({
             <CodexSwitch
               accessibilityLabel="同时清除已锁定条目"
               value={clearIncludeLocked}
-              disabled={clearing}
+              disabled={!canMutate || clearing}
               onValueChange={setClearIncludeLocked}
             />
           </View>
+          {clearError ? <Text accessibilityLiveRegion="polite" style={text(fonts.small, { color: colors.danger })}>{clearError}</Text> : null}
           <ActionButton
             label={clearing ? "正在清空…" : "确认清空"}
             variant="danger"
-            disabled={clearing}
+            disabled={!canMutate || clearing}
             onPress={() => void handleClearScope()}
           />
           <ActionButton label="取消" disabled={clearing} onPress={() => setClearSheetOpen(false)} />
         </View>
       </CodexSheet>
-    </Modal>
+    </>
   );
 }
 
