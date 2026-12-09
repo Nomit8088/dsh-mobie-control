@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- 新增可选能力 `bot/v1/group-sender-name`：个人 Bot 连接协商后，握手上下文带 `groupSenderName: true`，个人群的 `bot/group/turn/send` 可附带账号显示名称 `senderName`，用户消息和群内 Bot 看到的发言人改用这个名字，未提供时仍为「群主」。多人群拒绝该字段。[群聊协议](../../docs/shared/protocol.md#bot-群聊协议)
+
 ## 0.1.0 · 2026-12-09
 
 - 修复节点重启时把已确认删除的个人 Bot 当作待加载 Agent 的问题。启动只加载就绪且未删除的 Bot，保留删除标记和操作账本。

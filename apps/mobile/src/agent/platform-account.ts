@@ -67,8 +67,12 @@ import {
   parsePlatformTimeRequest,
   parsePlatformTimeResponse,
   isPlatformPassword,
+  parsePlatformAvatarRequest,
+  parsePlatformAvatarView,
   parsePlatformProfile,
   parsePlatformProfileNameRequest,
+  PLATFORM_APP_ACCOUNT_AVATAR_PATH,
+  PLATFORM_APP_PROFILE_AVATAR_PATH,
   PLATFORM_APP_PROFILE_PATH,
   PLATFORM_APP_PROFILE_NAME_PATH,
   PLATFORM_APP_PROFILE_PASSWORD_PATH,
@@ -168,6 +172,8 @@ import {
   type PlatformClockSample,
   type PlatformInstance,
   type PlatformInstancePresence,
+  type PlatformAvatar,
+  type PlatformAvatarView,
   type PlatformProfile,
   type PlatformProfilePasswordRequest,
   type PlatformTime,
@@ -355,6 +361,11 @@ export class PlatformAccountClient {
   readonly getPasswordChangeNotice = (): PasswordChangeNotice | null => this.passwordChangeNotice;
   private readonly profileListeners = new Set<() => void>();
   private rejectedLoginId: string | null = null;
+  /** Avatars of this account and of shared-group members, kept in memory for the current login only. */
+  private avatars = new Map<string, { view: PlatformAvatarView; fetchedAt: number }>();
+  private readonly avatarReads = new Map<string, Promise<PlatformAccountResult<PlatformAvatarView>>>();
+  private readonly avatarListeners = new Set<() => void>();
+  private avatarLogin: string | null = null;
 
   private rejectLogin(record: PlatformSessionRecord): void {
     if (this.session !== record || this.rejectedLoginId === record.loginSessionId) return;
@@ -402,6 +413,11 @@ export class PlatformAccountClient {
 
   private publishSession(session: PlatformSessionRecord | null, profile: PlatformAccountProfile | null = null): void {
     this.session = session;
+    if ((session?.loginSessionId ?? null) !== this.avatarLogin) {
+      this.avatarLogin = session?.loginSessionId ?? null;
+      this.avatarReads.clear();
+      if (this.avatars.size) this.publishAvatars(new Map());
+    }
     if (session !== null) this.passwordChangeNotice = null;
     this.publishProfile(profile);
     for (const listener of this.sessionListeners) listener();
@@ -1307,6 +1323,86 @@ export class PlatformAccountClient {
       this.publishProfile(profile);
       return ok(profile);
     });
+  }
+
+  // ----- account avatars ---------------------------------------------------
+
+  readonly subscribeAvatars = (listener: () => void): (() => void) => {
+    this.avatarListeners.add(listener);
+    return () => { this.avatarListeners.delete(listener); };
+  };
+
+  /** Returns the cached avatar view; `undefined` means it has not been read for this login yet. */
+  readonly getAccountAvatar = (accountId: string): PlatformAvatarView | undefined =>
+    this.getAuthorizedSession() === null ? undefined : this.avatars.get(accountId)?.view;
+
+  private publishAvatars(next: Map<string, { view: PlatformAvatarView; fetchedAt: number }>): void {
+    this.avatars = next;
+    for (const listener of this.avatarListeners) {
+      try { listener(); } catch { /* An avatar observer cannot interrupt account operations. */ }
+    }
+  }
+
+  private storeAvatar(view: PlatformAvatarView): void {
+    const next = new Map(this.avatars);
+    next.set(view.accountId, { view, fetchedAt: this.clock() });
+    this.publishAvatars(next);
+  }
+
+  /**
+   * Reads an avatar once per `maxAgeMs`. Other accounts are only readable while both accounts share an active
+   * group; a `resource/not-found` answer is cached as "no avatar" so the chat falls back to the name initial.
+   */
+  ensureAccountAvatar(accountId: string, maxAgeMs = 5 * 60_000): Promise<PlatformAccountResult<PlatformAvatarView>> {
+    const cached = this.avatars.get(accountId);
+    if (cached && this.clock() - cached.fetchedAt < maxAgeMs) return Promise.resolve(ok(cached.view));
+    const running = this.avatarReads.get(accountId);
+    if (running) return running;
+    const read = this.requestAvatar(PLATFORM_APP_ACCOUNT_AVATAR_PATH, { accountId }, accountId, {}).then(result => {
+      if (this.avatarReads.get(accountId) === read) this.avatarReads.delete(accountId);
+      if (!result.ok && result.status === 404 && this.getAuthorizedSession()?.loginSessionId === this.avatarLogin) {
+        this.storeAvatar({ schemaVersion: 1, accountId, avatar: null, updatedAt: null });
+      }
+      return result;
+    });
+    this.avatarReads.set(accountId, read);
+    return read;
+  }
+
+  updateAvatar(avatar: PlatformAvatar | null, options: ProfileRequestOptions = {}): Promise<PlatformAccountResult<PlatformAvatarView>> {
+    const body = parsePlatformAvatarRequest({ avatar });
+    const session = this.getAuthorizedSession();
+    if (!session) return Promise.resolve(fail("not-logged-in", false));
+    return body === null ? Promise.resolve(fail("invalid-input", false))
+      : this.requestAvatar(PLATFORM_APP_PROFILE_AVATAR_PATH, body, session.accountId, options);
+  }
+
+  private async requestAvatar(path: string, body: object, accountId: string,
+    options: ProfileRequestOptions): Promise<PlatformAccountResult<PlatformAvatarView>> {
+    const session = this.getAuthorizedSession();
+    if (!session) return fail("not-logged-in", false);
+    if (options.expectedLoginSessionId !== undefined && options.expectedLoginSessionId !== session.loginSessionId) {
+      return fail("stale-generation", false);
+    }
+    const generation = this.generation;
+    const loginEpoch = this.loginEpoch;
+    const current = () => this.loginEpoch === loginEpoch && this.getAuthorizedSession()?.loginSessionId === session.loginSessionId
+      && platformGenerationMatches(generation, this.generation);
+    const access = await this.access();
+    if (!access.ok) return access;
+    if (!current()) return fail("stale-generation", true);
+    const res = await this.proven({
+      path, method: "POST", body,
+      identity: { deviceId: session.deviceId, publicKey: null, hostId: null, registrationId: null },
+      credential: { scheme: "bearer", token: access.value.accessToken },
+      signal: options.signal, timeoutMs: options.timeoutMs, expectedProfileLogin: session.loginSessionId,
+    });
+    if (!res.ok) return res;
+    if (!current()) return fail("stale-generation", true);
+    const view = parsePlatformAvatarView(safeJson(res.value.body));
+    if (res.value.status !== 200 || view?.accountId !== accountId) return fail("invalid-response", false);
+    this.storeAvatar(view);
+    return ok(view);
   }
 
   changePassword(input: PlatformProfilePasswordRequest & { confirmation: string } & ProfileRequestOptions): Promise<PlatformAccountResult<void>> {

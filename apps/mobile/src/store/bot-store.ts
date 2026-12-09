@@ -414,7 +414,7 @@ export interface BotStoreOptions {
     | "ensureBusinessTime"
     | "sampleTrustedTime"
     | "currentGeneration"
-  > & Partial<Pick<PlatformAccountClient, "listPersonalBots" | "mutatePersonalBot" | "listSharedBotGroups" | "saveSharedBotGroup"
+  > & Partial<Pick<PlatformAccountClient, "getAccountProfile" | "listPersonalBots" | "mutatePersonalBot" | "listSharedBotGroups" | "saveSharedBotGroup"
     | "retireSharedBotGroup" | "sharedBotGroupInvites" | "connectSharedBotGroup">>;
   readonly personalStorage?: Pick<KeyValueStore, "get" | "set" | "delete">;
   readonly appearanceStorage?: KeyValueStore;

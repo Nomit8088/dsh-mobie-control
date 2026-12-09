@@ -13,7 +13,7 @@ import {
 } from "@dsh-mobile/protocol";
 import { platformGenerationMatches } from "../contracts/platform-transport.ts";
 import { encodeBase64 } from "../preview/model.ts";
-import { connectBotSession, type BotConnectionHandle } from "../transport/bot-connection.ts";
+import { connectBotSession, supportsGroupSenderName, type BotConnectionHandle } from "../transport/bot-connection.ts";
 import { botCacheOwnerKey, type BotCacheRegistration } from "./bot-cache.ts";
 import { botDshApprovalTarget, isBotDshWriteTool } from "./bot-dsh-view.ts";
 import { groupMemberGrants, sameGroupGrants } from "./bot-group-cache.ts";
@@ -1119,8 +1119,9 @@ export class BotGroupStore {
       || (this.snapshot.active?.chain && !plainChat) || this.snapshot.active?.state !== "online") return false;
     this.updateActive({ pending: { requestId, status: "sending" }, notice: null, error: null });
     try {
+      const senderName = !target.shared && supportsGroupSenderName(conn.context) ? this.options.account.getAccountProfile?.()?.displayName : undefined;
       const result = await this.rpc(conn, "bot/group/turn/send", { groupId: target.groupId, requestId, text, mentions,
-        ...(refs.length ? { attachments: refs } : {}) });
+        ...(refs.length ? { attachments: refs } : {}), ...(senderName ? { senderName } : {}) });
       if (this.route !== route || route.conn !== conn) return true;
       if (route.revision !== revision) {
         if (this.snapshot.active?.pending?.requestId === requestId) this.updateActive({ pending: null });

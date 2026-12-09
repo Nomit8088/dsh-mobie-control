@@ -49,7 +49,7 @@
 | `POST /bridge/registrations` | 宿主 `host-register` 证明。首次公钥自签只建立待审核记录，随注册可上报版本、固定域和业务端点。 |
 | `GET /bridge/control`、`POST /bridge/control-acks` | 登记实例钥，分别使用 `host-control` 和 `host-control-ack`。 |
 | `GET /me`、`GET /me/{instances,registrations}`、`POST /me/{profile,password}` | 当前 Web 会话。资料和密码写入需精确 Origin 与 CSRF。 |
-| `GET /app/profile`、`POST /app/profile/{display-name,password}` | 当前 App access Bearer 与 `app-register` 设备证明。证明的宿主和登记字段为空。 |
+| `GET /app/profile`、`POST /app/profile/{display-name,password,avatar}`、`POST /app/accounts/avatar` | 当前 App access Bearer 与 `app-register` 设备证明。证明的宿主和登记字段为空。 |
 | `GET /admin/{users,instances,registrations,audit}`、`GET /admin/operations/<operationId>` | 当前管理员 Web 会话，原操作查询返回账本结果。 |
 | `POST /admin/users`、`POST /admin/users/<accountId>/{invitations,password-resets}`、`POST /admin/control-operations` | 当前管理员 Web 会话、Origin 和 CSRF。邀请/重置代码只在签发时展示。 |
 
@@ -60,6 +60,16 @@
 ### 自助资料和密码
 
 App 资料接口返回账号 ID、用户名、显示名称、角色、状态、创建时间与资料修订。改名请求只包含 `{displayName}`，长度为 1–80 Unicode 码点，成功后保留登录。密码请求发送 `{currentPassword,newPassword}`，成功返回 `{changed:true}`，并撤销该账号的 Web 与 App 登录、排队发送 Bridge 登录撤销。App 在派发前在安全存储写入退役标记。提交结果不确定时回到登录页核对。Web 改名使用 `/api/v1/me/profile` 或 `/me/profile` 表单，用户身份取自当前会话。[资料契约](../../packages/mobile-protocol/src/platform-profile.ts)
+
+### 账号头像
+
+头像是独立资源，资料接口的响应形状不变，旧 App 不受影响。Gateway SQLite schema 20 增加 `platform_account_avatars`，每个账号最多一行，删除头像即删除该行。
+
+- `POST /app/profile/avatar` 发送 `{avatar}` 修改自己的头像。`avatar` 为 `null`（恢复名字首字）、`{kind:"preset",preset}` 或 `{kind:"image",dataUri}`。`preset` 是六款 Bot 形象之一，取值同 Bot 的 `avatar`（如 `moon:violet`）。`dataUri` 为 JPEG、PNG 或 WebP 的 base64 data URI，最多 48,000 字符，Gateway 核对开头字节与声明类型一致。审计事件 `account.avatar` 只记录类型。
+- `POST /app/accounts/avatar` 发送 `{accountId}` 读取头像。本人总能读取；读取他人时，双方须同为某个有效多人协作群的 `active` 成员，且对方账号为 `active`。其余情况一律返回 `404 resource/not-found`，不暴露账号是否存在。
+- 两个接口都返回 `{schemaVersion:1, accountId, avatar, updatedAt}`，没有头像时 `avatar` 和 `updatedAt` 都是 `null`。
+
+App 只在当前登录期内按账号缓存头像 5 分钟，退出或切换登录即清空。读取他人头像得到 `404` 时按没有头像处理，显示名字首字。旧 Gateway 不认识这两个路径时，App 显示名字首字，保存头像时提示升级 Gateway。[头像契约](../../packages/mobile-protocol/src/platform-profile.ts) · [Gateway 实现](../../packages/gateway/src/platform-auth.ts)
 
 ## 手机 overlay 登记
 

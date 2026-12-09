@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- SQLite schema 20 新增 `platform_account_avatars`。App 设备证明接口 `POST /api/v1/app/profile/avatar` 设置或清除自己的头像（六款 Bot 形象之一，或最多 48,000 字符的 JPEG/PNG/WebP data URI，核对开头字节），`POST /api/v1/app/accounts/avatar` 读取本人或同一有效协作群成员的头像，其他情况统一返回 `404 resource/not-found`。资料接口形状不变。[账号头像](../../docs/shared/platform.md#账号头像)
+
 ## 0.1.0 · 2026-12-09
 
 - SQLite schema 19 无损新增多人群、成员、Bot 和邀请表。启用 `multiUserGroups` 的账号可用设备证明建群、邀请、加入及取得群专用租约。权限变化与群退役排入限制性签名策略。管理台支持脱敏群清单与解散。[控制面](../../docs/shared/platform.md#多人协作群控制面)

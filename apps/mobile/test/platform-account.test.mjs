@@ -44,6 +44,9 @@ import {
   PLATFORM_APP_BOT_DSH_HOSTS_PATH,
   PLATFORM_APP_PROFILE_PATH,
   PLATFORM_APP_PROFILE_NAME_PATH,
+  PLATFORM_APP_PROFILE_AVATAR_PATH,
+  PLATFORM_APP_ACCOUNT_AVATAR_PATH,
+  parsePlatformAvatarRequest,
   PLATFORM_APP_PROFILE_PASSWORD_PATH,
   parsePlatformProfileNameRequest,
   platformBindingIdFromDigest,
@@ -149,6 +152,8 @@ const ROUTES = new Map([
   [PLATFORM_APP_BOT_DSH_GRANTS_PATH, ["app-register", "POST"]],
   [PLATFORM_APP_PROFILE_PATH, ["app-register", "GET"]],
   [PLATFORM_APP_PROFILE_NAME_PATH, ["app-register", "POST"]],
+  [PLATFORM_APP_PROFILE_AVATAR_PATH, ["app-register", "POST"]],
+  [PLATFORM_APP_ACCOUNT_AVATAR_PATH, ["app-register", "POST"]],
   [PLATFORM_APP_PROFILE_PASSWORD_PATH, ["app-register", "POST"]],
   ["/api/v1/business-leases", ["lease-request", "POST"]],
   ["/api/v1/business-bindings", ["lease-request", "POST"]],
@@ -599,6 +604,20 @@ class FakeGateway {
         }
         return { status: 200, body: { changed: true } };
       }
+      case PLATFORM_APP_PROFILE_AVATAR_PATH: {
+        const update = parsePlatformAvatarRequest(body);
+        if (!update) throw new HttpError(400, "request/invalid");
+        this.avatars ??= new Map();
+        if (update.avatar) this.avatars.set(session.accountId, update.avatar);
+        else this.avatars.delete(session.accountId);
+        const avatar = this.avatars.get(session.accountId) ?? null;
+        return { status: 200, body: { schemaVersion: 1, accountId: session.accountId, avatar, updatedAt: avatar ? 1 : null } };
+      }
+      case PLATFORM_APP_ACCOUNT_AVATAR_PATH: {
+        if (body.accountId !== session.accountId && !this.visibleAvatars?.has(body.accountId)) throw new HttpError(404, "resource/not-found");
+        const avatar = this.avatars?.get(body.accountId) ?? null;
+        return { status: 200, body: { schemaVersion: 1, accountId: body.accountId, avatar, updatedAt: avatar ? 1 : null } };
+      }
       case PLATFORM_APP_PROFILE_NAME_PATH:
       case PLATFORM_APP_PROFILE_PATH: {
         if (path === PLATFORM_APP_PROFILE_NAME_PATH) {
@@ -1044,6 +1063,35 @@ test("native profile: validates inputs, updates the profile and fences a delayed
     const { client: restart } = await makeClient({ ...options, bootId: "renamed-cache" });
     assert.ok((await restart.init()).ok);
     assert.equal(restart.getAccountDisplayName(), "海鲸🐋");
+  });
+});
+
+test("account avatars: saves, caches per login, and treats a hidden account as having none", async () => {
+  await withGateway({}, async gateway => {
+    gateway.addAccount("alice", "old password", "Alice");
+    const options = { gateway, clock: gateway.clock, store: makeStore(), seed: await makeSeedIdentity(), platformId: gateway.issuer };
+    const { client } = await makeClient(options);
+    assert.ok((await client.init()).ok);
+    const login = await client.login({ username: "alice", password: "old password" });
+    assert.ok(login.ok);
+    const self = login.value.accountId;
+    assert.equal(client.getAccountAvatar(self), undefined);
+    assert.equal((await client.updateAvatar({ kind: "preset", preset: "moon:green" })).error, "invalid-input");
+    let changes = 0;
+    client.subscribeAvatars(() => changes++);
+    const saved = await client.updateAvatar({ kind: "preset", preset: "moon:violet" });
+    assert.ok(saved.ok);
+    assert.deepEqual(client.getAccountAvatar(self).avatar, { kind: "preset", preset: "moon:violet" });
+    const before = gateway.requestLog.length;
+    assert.deepEqual((await client.ensureAccountAvatar(self)).value.avatar, saved.value.avatar);
+    assert.equal(gateway.requestLog.length, before, "a fresh cache entry needs no request");
+    const stranger = "acc_ZZZZZZZZZZZZZZZZZZZZZZ";
+    const hidden = await client.ensureAccountAvatar(stranger);
+    assert.equal(hidden.status, 404);
+    assert.equal(client.getAccountAvatar(stranger).avatar, null);
+    assert.ok(changes >= 2);
+    assert.ok((await client.logout({ offline: true })).ok);
+    assert.equal(client.getAccountAvatar(self), undefined);
   });
 });
 

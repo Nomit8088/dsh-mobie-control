@@ -1,10 +1,10 @@
 import { argon2, randomBytes, timingSafeEqual } from 'node:crypto';
 import {
   decideControlAdmission, isPlatformBase64url, isPlatformPassword, isPlatformProfileUsername,
-  parseControlOperation, parsePlatformProfileNameRequest, parsePlatformUser,
+  parseControlOperation, parsePlatformAccountAvatarRequest, parsePlatformAvatarRequest, parsePlatformProfileNameRequest, parsePlatformUser,
   platformCanonicalJson, platformExact, platformInteger, PLATFORM_APP_ABSOLUTE_MS, PLATFORM_APP_ACCESS_MS,
   PLATFORM_REFRESH_RETRY_MS, PLATFORM_WEB_ABSOLUTE_MS, PLATFORM_WEB_IDLE_MS,
-  type ControlOperation, type OneTimeCredential, type PlatformProfile, type PlatformUser,
+  type ControlOperation, type OneTimeCredential, type PlatformAvatar, type PlatformAvatarView, type PlatformProfile, type PlatformUser,
 } from '@dsh-mobile/protocol';
 import { platformId, PlatformHttpError, requirePlatform, sha256 } from './platform-common.ts';
 import type { ControlIntent } from './platform-control.ts';
@@ -65,6 +65,17 @@ export const AUTH_SCHEMA = `
     PRIMARY KEY (actor_id, request_id)
   ) STRICT;
 `;
+
+/** v20: one optional avatar per account, either a built-in Bot portrait or a small image data URI. */
+export const ACCOUNT_AVATAR_SCHEMA = `
+  CREATE TABLE IF NOT EXISTS platform_account_avatars (
+    account_id TEXT PRIMARY KEY NOT NULL REFERENCES platform_users(account_id),
+    kind TEXT NOT NULL CHECK (kind IN ('preset', 'image')),
+    value TEXT NOT NULL CHECK (length(value) BETWEEN 1 AND 48000),
+    updated_at INTEGER NOT NULL
+  ) STRICT;
+`;
+export const ACCOUNT_AVATAR_TABLES = ['platform_account_avatars'] as const;
 
 export type PlatformAccount = Omit<PlatformUser, 'passwordHash'> & { accountRevision: number };
 export type CredentialPurpose = OneTimeCredential['purpose'];
@@ -352,6 +363,49 @@ export class PlatformAuth {
       const user = this.currentActor(principal, now);
       return profileView(this.applyAccountPatch(principal, user, patch, now));
     });
+  }
+
+  /**
+   * Reads one account avatar. Other accounts are visible only when `canView` confirms a shared relationship;
+   * every other case answers `resource/not-found` so account IDs cannot be probed.
+   */
+  readAvatar(principal: PlatformPrincipal, input: unknown, canView: (viewerId: string, accountId: string) => boolean): PlatformAvatarView {
+    const request = parsePlatformAccountAvatarRequest(input);
+    requirePlatform(request);
+    return this.store.transaction(now => {
+      const viewer = this.currentActor(principal, now);
+      if (request.accountId !== viewer.account_id) {
+        const target = this.findUser(request.accountId);
+        requirePlatform(target?.status === 'active' && canView(viewer.account_id, target.account_id), 'resource/not-found');
+      }
+      return this.avatarView(request.accountId);
+    });
+  }
+
+  changeAvatar(principal: PlatformPrincipal, input: unknown): PlatformAvatarView {
+    const request = parsePlatformAvatarRequest(input);
+    requirePlatform(request);
+    return this.store.transaction(now => {
+      const user = this.currentActor(principal, now);
+      const { avatar } = request;
+      if (avatar === null) {
+        this.store.db.prepare('DELETE FROM platform_account_avatars WHERE account_id = ?').run(user.account_id);
+      } else {
+        this.store.db.prepare(`INSERT INTO platform_account_avatars (account_id, kind, value, updated_at) VALUES (?, ?, ?, ?)
+          ON CONFLICT(account_id) DO UPDATE SET kind = excluded.kind, value = excluded.value, updated_at = excluded.updated_at`)
+          .run(user.account_id, avatar.kind, avatar.kind === 'preset' ? avatar.preset : avatar.dataUri, now);
+      }
+      this.store.audit(now, 'account.avatar', user.account_id, user.account_id, JSON.stringify({ kind: avatar?.kind ?? null }));
+      return this.avatarView(user.account_id);
+    });
+  }
+
+  private avatarView(accountId: string): PlatformAvatarView {
+    const row = this.store.db.prepare('SELECT kind, value, updated_at FROM platform_account_avatars WHERE account_id = ?')
+      .get(accountId) as { kind: PlatformAvatar['kind']; value: string; updated_at: number } | undefined;
+    if (!row) return { schemaVersion: 1, accountId, avatar: null, updatedAt: null };
+    const avatar = (row.kind === 'preset' ? { kind: 'preset', preset: row.value } : { kind: 'image', dataUri: row.value }) as PlatformAvatar;
+    return { schemaVersion: 1, accountId, avatar, updatedAt: row.updated_at };
   }
 
   /** Step-up for dangerous admin actions: re-verify the signed-in account's current password. */

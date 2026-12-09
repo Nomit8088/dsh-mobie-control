@@ -1515,6 +1515,8 @@ test("group route recovers snapshot and speaker approval without replacing perso
       }
       case "bot/group/turn/send": {
         assert.deepEqual(frame.args.mentions, ["writer", "research"]);
+        // The node did not confirm `groupSenderName`, so the App keeps the default sender label.
+        assert.equal(Object.hasOwn(frame.args, "senderName"), false);
         const message = { groupId, seq: 1, messageId: "m_group_user", senderKind: "account", senderId: group.ownerAccountId,
           senderName: "Owner", chainId: "chain_test", text: frame.args.text, createdAt };
         history = [message];

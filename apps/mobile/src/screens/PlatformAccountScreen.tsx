@@ -1,22 +1,24 @@
-import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
-import { AppState, BackHandler, Image, Keyboard, Text, TextInput, View, type TextInputProps } from "react-native";
+import { useCallback, useEffect, useState, useSyncExternalStore, type ReactNode } from "react";
+import { AppState, BackHandler, Keyboard, Pressable, Text, TextInput, View, type TextInputProps } from "react-native";
 import {
   isPlatformPassword, parsePlatformProfileNameRequest, PLATFORM_DISPLAY_NAME_MAX_LENGTH,
-  PLATFORM_PASSWORD_MAX_BYTES, PLATFORM_PASSWORD_MIN_BYTES,
+  PLATFORM_PASSWORD_MAX_BYTES, PLATFORM_PASSWORD_MIN_BYTES, type PlatformAvatar,
 } from "@dsh-mobile/protocol";
-import whaleMark from "../../assets/brand/whale-maid.png";
 import type { PlatformAccountClient, PlatformAccountFailure, PlatformPhoneView } from "../agent/platform-account.ts";
 import type { PlatformOverlay, PlatformOverlayState } from "../agent/platform-overlay.ts";
 import type { PlatformSessionRecord } from "../contracts/platform-session.ts";
 import type { PluginClipboard } from "../contracts/plugin-interactions.ts";
 import { useAppStore } from "../store/AppStoreProvider.tsx";
 import { DotIcon, InfoIcon, PermissionReadOnlyIcon, PowerIcon, RefreshIcon } from "../ui/codex/icons.tsx";
-import { ManagementGroup, ManagementHero, ManagementPage, ManagementRow, ManagementTile } from "../ui/codex/ManagementPage.tsx";
+import { ManagementGroup, ManagementHero, ManagementPage, ManagementRow } from "../ui/codex/ManagementPage.tsx";
 import { PlatformSignOutSheet, useOverlayState } from "../ui/codex/PlatformAccountControls.tsx";
 import { deviceActions, diagnosticLines, emptyList, failureLabel, refreshedList, sourceLabel } from "../ui/codex/platform-account-view.ts";
 import { ActionButton, text } from "../ui/codex/Primitives.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
 import { usePlatformAction } from "../ui/codex/usePlatformAction.ts";
+import { UserAvatar, useAccountAvatar } from "../ui/codex/UserAvatar.tsx";
+import { AVATAR_PRESETS } from "../theme/appearance-identity.ts";
+import { pickCustomAvatarImage } from "../theme/avatar-picker.ts";
 import { AppConnectionsModal } from "./AppConnectionsScreen.tsx";
 
 interface PlatformAccountScreenProps {
@@ -30,7 +32,7 @@ const registrationLabels = { enabled: "已登记", disabled: "已停用", revoke
 const approvalLabels = { approved: "已通过", pending: "待审核", rejected: "未通过" };
 const accountRoles = { admin: "管理员", user: "普通用户" };
 const accountStates = { active: "已启用", disabled: "已停用", invited: "待激活" };
-type EditAccount = "name" | "password";
+type EditAccount = "name" | "password" | "avatar";
 const overlayStatusLabels: Record<PlatformOverlayState, { label: string; tone?: "online" | "warn" }> = {
   idle: { label: "正在检查" },
   unregistered: { label: "未接入" },
@@ -64,6 +66,7 @@ function AccountScreen({ client, overlay, clipboard, onBack, session }: Platform
   const [profileFailure, setProfileFailure] = useState<PlatformAccountFailure | null>(null);
   const [confirmSignOut, setConfirmSignOut] = useState(false);
   const { accountId, loginSessionId, deviceId, deviceKeyFingerprint } = session;
+  const avatar = useAccountAvatar(client, accountId);
   const currentLogin = useCallback(() => {
     const current = client.getAuthorizedSession();
     return current?.loginSessionId === loginSessionId && current.accountId === accountId
@@ -124,6 +127,10 @@ function AccountScreen({ client, overlay, clipboard, onBack, session }: Platform
   });
   const feedback = notice ? <Text accessibilityLiveRegion="polite" style={text(fonts.small, { color: colors.textSecondary })}>{notice}</Text> : null;
 
+  if (edit === "avatar") return <AvatarEditScreen client={client} loginSessionId={loginSessionId}
+    name={client.getAccountDisplayName()} current={avatar ?? null} onBack={() => setEdit(null)}
+    onSaved={() => { setEdit(null); showToast("头像已保存", "success"); }} />;
+
   if (edit) return <AccountEditScreen mode={edit} client={client} loginSessionId={loginSessionId}
     displayName={profile?.displayName ?? ""} onBack={() => setEdit(null)} onSaved={() => {
       setProfileFailure(null);
@@ -153,12 +160,11 @@ function AccountScreen({ client, overlay, clipboard, onBack, session }: Platform
 
   return <ManagementPage key="account" title="账号管理" onBack={onBack}>
     <ManagementHero title={client.getAccountDisplayName()} subtitle={profile ? `@${profile.username} · Cetus 平台` : "Cetus 平台"}
-      leading={<ManagementTile size={52}>{profile
-        ? <Text style={text(fonts.header, { color: colors.text, weight: "600" })}>{Array.from(profile.displayName)[0]}</Text>
-        : <Image source={whaleMark} accessible={false} resizeMode="contain" style={{ width: 34, height: 34 }} />}
-      </ManagementTile>} />
+      leading={<UserAvatar avatar={avatar} name={client.getAccountDisplayName()} size={52} />} />
     <ManagementGroup title="账号资料" hint={profileUnavailable ? "当前 Gateway 版本暂不支持 App 内修改账号资料。" : undefined}>
-      <ManagementRow label="显示名称" value={profile?.displayName ?? "未知"} disabled={profileUnavailable}
+      <ManagementRow label="头像" value={<UserAvatar avatar={avatar} name={client.getAccountDisplayName()} size={28} crown={false} />}
+        accessibilityLabel="修改头像" onPress={() => setEdit("avatar")} />
+      <ManagementRow label="显示名称" subtitle="群聊和 Bot 用这个名字称呼你" value={profile?.displayName ?? "未知"} disabled={profileUnavailable}
         onPress={() => setEdit("name")} />
       <ManagementRow label="用户名" value={profile?.username ?? "未知"} />
       <ManagementRow label="角色" value={profile?.role ? accountRoles[profile.role] : "未知"} />
@@ -282,5 +288,69 @@ function AccountEditScreen({ mode, client, loginSessionId, displayName, onBack, 
     </> : field("显示名称", { value: name, onChangeText: setName, autoComplete: "off", maxLength: 2 * PLATFORM_DISPLAY_NAME_MAX_LENGTH })}
     {notice && <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={text(fonts.small, { color: colors.danger })}>{notice}</Text>}
     <ActionButton label={busy ? "正在保存…" : passwordMode ? "修改密码" : "保存显示名称"} variant="primary" disabled={busy} onPress={submit} />
+  </ManagementPage>;
+}
+
+/** Pick a built-in Bot portrait or an album picture. People keep a crown badge in chats either way. */
+function AvatarEditScreen({ client, loginSessionId, name, current, onBack, onSaved }: {
+  client: PlatformAccountClient;
+  loginSessionId: string;
+  name: string;
+  current: PlatformAvatar | null;
+  onBack: () => void;
+  onSaved: () => void;
+}) {
+  const colors = useCodexColors();
+  const fonts = useCodexFonts();
+  const [choice, setChoice] = useState<PlatformAvatar | null>(current);
+  const [picking, setPicking] = useState(false);
+  const [pickError, setPickError] = useState<string | null>(null);
+  const { busy, notice, run } = usePlatformAction(client);
+  useEffect(() => {
+    const back = BackHandler.addEventListener("hardwareBackPress", () => { onBack(); return true; });
+    return () => back.remove();
+  }, [onBack]);
+  const pick = () => {
+    setPicking(true);
+    setPickError(null);
+    void pickCustomAvatarImage().then(result => {
+      if (result.ok) setChoice({ kind: "image", dataUri: result.dataUri });
+      else if (result.error) setPickError(result.error);
+    }).finally(() => setPicking(false));
+  };
+  const save = () => run(async signal => {
+    const result = await client.updateAvatar(choice, { signal, expectedLoginSessionId: loginSessionId });
+    if (!result.ok) return result.status === 404 ? "当前 Gateway 版本暂不支持头像，请升级 Gateway。" : failureLabel(result, "保存头像");
+    if (!signal.aborted) onSaved();
+  });
+  const tile = (key: string, selected: boolean, label: string, onPress: () => void, child: ReactNode) =>
+    <Pressable key={key} accessibilityRole="radio" accessibilityState={{ selected }} accessibilityLabel={label} onPress={onPress}
+      disabled={busy} style={({ pressed }) => ({ alignItems: "center", gap: metrics.space.xs, width: 76, paddingVertical: metrics.space.sm,
+        borderRadius: metrics.radius.card, borderWidth: selected ? 2 : 1, borderColor: selected ? colors.text : colors.border,
+        backgroundColor: colors.bgElevated, opacity: pressed ? 0.8 : 1 })}>
+      {child}
+      <Text numberOfLines={1} style={text(fonts.tiny, { color: colors.textSecondary })}>{label}</Text>
+    </Pressable>;
+  const sameChoice = JSON.stringify(choice) === JSON.stringify(current);
+  return <ManagementPage title="修改头像" onBack={onBack}>
+    <View style={{ alignItems: "center", gap: metrics.space.sm, paddingVertical: metrics.space.md }}>
+      <UserAvatar avatar={choice} name={name} size={88} />
+      <Text style={text(fonts.small, { color: colors.textSecondary, textAlign: "center" })}>头像右上角的小王冠表示真人，用来和 Bot 区分。</Text>
+    </View>
+    <ManagementGroup title="自己的图片">
+      <ManagementRow label={picking ? "正在读取…" : "从相册选择"} disabled={busy || picking} onPress={pick} />
+      <ManagementRow label="使用名字首字" value={choice === null ? "已选" : undefined} disabled={busy} onPress={() => setChoice(null)} />
+    </ManagementGroup>
+    <ManagementGroup title="Bot 形象">
+      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: metrics.space.sm, padding: metrics.space.md }}>
+        {AVATAR_PRESETS.map(preset => tile(preset.id, choice?.kind === "preset" && choice.preset === preset.avatar, preset.label.split(" ")[0] ?? preset.label,
+          () => setChoice({ kind: "preset", preset: preset.avatar }),
+          <UserAvatar avatar={{ kind: "preset", preset: preset.avatar }} name={name} size={44} crown={false} />))}
+      </View>
+    </ManagementGroup>
+    {pickError || notice ? <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={text(fonts.small, { color: colors.danger })}>
+      {pickError ?? notice}
+    </Text> : null}
+    <ActionButton label={busy ? "正在保存…" : "保存头像"} variant="primary" disabled={busy || picking || sameChoice} onPress={save} />
   </ManagementPage>;
 }

@@ -94,7 +94,8 @@ import {
   shouldShowBotComputerEntry,
 } from "../ui/codex/bot-ui-helpers.ts";
 import { ChatTurnScrubber } from "../ui/codex/ChatTurnScrubber.tsx";
-import { ChatMessageRow } from "../ui/codex/ChatRows.tsx";
+import { BUBBLE_AVATAR_SIZE, BUBBLE_INDENT, ChatBubbleRow, PeerBubbleFrame } from "../ui/codex/ChatBubbles.tsx";
+import { messageRunEdges, type MessageRunRole } from "../chat/message-runs.ts";
 import { CodexComposer } from "../ui/codex/Composer.tsx";
 import { CodexSwitch } from "../ui/codex/Controls.tsx";
 import { DeliverablePreviewModal, type PreviewFile } from "../ui/codex/DeliverablePreview.tsx";
@@ -1006,7 +1007,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
     personalItem ? { avatar: null, accessory: savedAppearance?.accessory ?? null } : savedAppearance);
   const { avatar, accessory } = appearance;
   const currentModelLabel = (selectedModelId ? botModelName(selectedModelId).name : undefined) || modelOptions[0]?.label || undefined;
-  const identity = { name: title, avatar: <BotAvatar avatar={avatar} accessory={accessory} name={title} size={22} /> };
+  const bubbleAvatar = <BotAvatar avatar={avatar} accessory={accessory} name={title} size={BUBBLE_AVATAR_SIZE} />;
   const ownerScope = personal?.scope ?? null;
   const canManagePersonal =
     Boolean(personalItem) &&
@@ -1183,6 +1184,10 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
   ) : null;
 
   const locatedMessages = new Map((active?.messages ?? []).map((message, index) => [message.messageId, { message, index }] as const));
+  // IM runs: consecutive messages from one side share an avatar, bubble tail and time stamp.
+  const botRunRoles: MessageRunRole[] = transcriptRows.map(row => row.kind === "message"
+    ? (row.messageId ? locatedMessages.get(row.messageId)?.message.role ?? "inside" : "inside")
+    : row.kind === "streaming" ? "assistant" : row.kind === "history" ? "break" : "inside");
   const showEmptyTranscript = (active?.messages.length ?? 0) === 0 && active?.streaming == null;
   const transcriptFooter = (recentHistory && hasHistoryPage) || showEmptyTranscript ? (
     <View style={{ gap: metrics.space.md }}>
@@ -1224,7 +1229,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
       ) : null}
     </View>
   ) : undefined;
-  const renderTranscriptItem = ({ item }: { item: BotTranscriptRow }) => {
+  const renderTranscriptItem = ({ item, index }: { item: BotTranscriptRow; index: number }) => {
     if (item.kind === "history") return <View>{historyControl}</View>;
     if (item.kind === "recovery") return recoveryNotice ?? <View />;
     if (item.kind === "reconnecting") {
@@ -1254,14 +1259,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
     }
     if (item.kind === "streaming" && active?.streaming) {
       return (
-        <View style={{ alignSelf: "flex-start", width: "94%", gap: metrics.space.xs }}>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm }}>
-            {identity.avatar}
-            <Text style={text(fonts.small, { color: colors.textSecondary, weight: "600", flexShrink: 1 })}>
-              {identity.name}
-            </Text>
-          </View>
-          <View style={[styles.streamingBox, { borderColor: colors.borderStrong, backgroundColor: colors.bg }]}>
+        <PeerBubbleFrame avatar={bubbleAvatar} runEdges={messageRunEdges(botRunRoles, index, true)} header={<>
             <BotToolCallGroup turnId={active.streaming.turnId}
               tools={active.streaming.tools.filter(tool => dshAuthorized || !isBotDshTool(tool.toolName))} />
             {streamingHasComputerActivity && active.computer ? (() => {
@@ -1290,6 +1288,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
                 />
               );
             })() : null}
+          </>}>
             {active.streaming.reasoning.trim().length > 0 ? (
               <Pressable
                 accessibilityRole="button"
@@ -1297,7 +1296,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
                 onPress={() => setReasoningSheet(active.streaming?.reasoning ?? null)}
                 style={({ pressed }) => [
                   styles.reasoningBtn,
-                  { backgroundColor: colors.bgRow, opacity: pressed ? 0.75 : 1 },
+                  { backgroundColor: colors.bg, opacity: pressed ? 0.75 : 1 },
                 ]}
               >
                 <ThinkIcon size={15} color={colors.textSecondary} />
@@ -1317,8 +1316,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
                 ▍
               </Text>
             </PulseView>
-          </View>
-        </View>
+        </PeerBubbleFrame>
       );
     }
     const located = item.messageId ? locatedMessages.get(item.messageId) : undefined;
@@ -1326,19 +1324,18 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
     const msg = located.message;
     return (
       <View style={{ gap: metrics.space.xs }}>
-        <ChatMessageRow
-          item={{
-            id: msg.messageId,
-            seq: located.index + 1,
-            kind: msg.role,
-            text: msg.text,
-            time: msg.createdAt,
-            ...(msg.truncated ? { truncated: true } : {}),
-          }}
-          assistantIdentity={identity}
+        <ChatBubbleRow
+          role={msg.role}
+          content={msg.text}
+          time={msg.createdAt}
+          truncated={msg.truncated}
+          avatar={bubbleAvatar}
+          runEdges={messageRunEdges(botRunRoles, index, true)}
           linksEnabled={!offlineReadOnly}
           onCopyText={pluginClipboard ? handleCopyText : undefined}
         />
+        {/* Cards that belong to a Bot reply line up with its bubble, not with the avatar. */}
+        <View style={{ gap: metrics.space.xs, paddingLeft: msg.role === "assistant" ? BUBBLE_INDENT : 0 }}>
         {msg.messageId === recoveryMessageId ? recoveryNotice : null}
         {(() => {
           const computerRecord = computerRecordByMessageId.get(msg.messageId);
@@ -1464,6 +1461,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
             ))}
           </View>
         ) : null}
+        </View>
       </View>
     );
   };
@@ -2555,15 +2553,6 @@ const styles = StyleSheet.create({
     paddingVertical: metrics.space.xxl,
     paddingHorizontal: metrics.space.lg,
     alignItems: "center",
-    gap: metrics.space.sm,
-  },
-  // Matches the framed reply card in ChatRows.
-  streamingBox: {
-    paddingHorizontal: metrics.space.lg,
-    paddingVertical: metrics.space.md,
-    borderRadius: 18,
-    borderBottomLeftRadius: 4,
-    borderWidth: 1,
     gap: metrics.space.sm,
   },
   reasoningBtn: {

@@ -20,7 +20,7 @@ import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
 
 type Message = Extract<ChatItem, { kind: "assistant" | "user" }>;
 
-function MessageTime({ time }: { time: number }) {
+export function MessageTime({ time }: { time: number }) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
   const date = messageDate(time);
@@ -40,7 +40,7 @@ function QuoteBubbleIcon() {
   </View>;
 }
 
-function BubbleAction({ kind, accessibilityLabel, onPress }: {
+export function BubbleAction({ kind, accessibilityLabel, onPress }: {
   kind: "copy" | "quote" | "fork";
   accessibilityLabel: string;
   onPress: () => void;

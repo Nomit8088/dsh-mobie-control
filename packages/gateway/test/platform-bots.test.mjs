@@ -16,6 +16,8 @@ import {
   BOT_SHARED_GROUP_POLICY_TTL_MS,
   PLATFORM_APP_BOT_GROUPS_PATH,
   PLATFORM_APP_PROFILE_NAME_PATH,
+  PLATFORM_APP_PROFILE_AVATAR_PATH,
+  PLATFORM_APP_ACCOUNT_AVATAR_PATH,
   PLATFORM_BOT_GROUP_CONNECT_PATH,
   parseAppBotGroupsResponse,
   parseBotSharedGroupInvitesResponse,
@@ -344,7 +346,7 @@ test('Schema v11->v19 migration preserves accounts, drops single-key keysets and
 
   const checkDb = new DatabaseSync(dbPath, { readOnly: true });
   try {
-    assert.equal(checkDb.prepare('PRAGMA user_version').get().user_version, 19);
+    assert.equal(checkDb.prepare('PRAGMA user_version').get().user_version, 20);
     assert.equal(checkDb.prepare('SELECT count(*) AS n FROM platform_users').get().n, 1);
     assert.equal(checkDb.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE name IN ('platform_trust','platform_keysets','platform_bot_trust','platform_bot_keysets','platform_bot_personal_nodes','platform_bot_personal_accounts','platform_connections','platform_connection_grants','platform_connection_attempts')").get().n, 0);
     assert.equal(checkDb.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE type='table' AND name IN ('platform_bot_node_catalogs','platform_bot_account_policies','platform_bot_account_usage')").get().n, 3);
@@ -1145,7 +1147,7 @@ test('Schema v16->v17 drops legacy Gateway connector tables and keeps connectors
 
   const checkDb = new DatabaseSync(dbPath, { readOnly: true });
   try {
-    assert.equal(checkDb.prepare('PRAGMA user_version').get().user_version, 19);
+    assert.equal(checkDb.prepare('PRAGMA user_version').get().user_version, 20);
     assert.equal(checkDb.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE type='table' AND name IN ('platform_connections','platform_connection_grants','platform_connection_attempts')").get().n, 0);
   } finally {
     checkDb.close();
@@ -1725,7 +1727,7 @@ test('shared Bot groups enforce membership, one-time invitations, moderation, an
   initial.close();
   const migrated = new PlatformStore(options);
   assert.equal(migrated.issuer, legacyIssuer);
-  assert.equal(migrated.db.prepare('PRAGMA user_version').get().user_version, 19);
+  assert.equal(migrated.db.prepare('PRAGMA user_version').get().user_version, 20);
   assert.deepEqual(migrated.db.prepare('SELECT * FROM platform_users').all(), legacyAccounts);
   assert.deepEqual(migrated.db.prepare('SELECT * FROM platform_bot_nodes').all(), legacyNodes);
   for (const table of ['platform_bot_groups', 'platform_bot_group_members', 'platform_bot_group_bots', 'platform_bot_group_invites']) {
@@ -1894,12 +1896,35 @@ test('shared Bot groups enforce membership, one-time invitations, moderation, an
   const renamedPolicy = await drain();
   assert.equal(renamedPolicy.sharedGroups[0].members.find(member => member.accountId === bob.accountId).displayName, 'Bob Renamed');
   assert.equal(renamedPolicy.sharedGroups[0].membershipRevision, joinedGroup.membershipRevision);
+  const profileCall = (who, path, body) => appRequest(server.port, 'POST', path, { ...who, registrationId: null, body });
+  const readAvatar = (who, accountId) => profileCall(who, PLATFORM_APP_ACCOUNT_AVATAR_PATH, { accountId });
+  const unset = await readAvatar(bob, bob.accountId);
+  assert.equal(unset.status, 200, unset.text);
+  assert.deepEqual(unset.json, { schemaVersion: 1, accountId: bob.accountId, avatar: null, updatedAt: null });
+  assert.equal((await profileCall(bob, PLATFORM_APP_PROFILE_AVATAR_PATH, { avatar: { kind: 'preset', preset: 'nope:blue' } })).status, 400);
+  assert.equal((await profileCall(bob, PLATFORM_APP_PROFILE_AVATAR_PATH, {
+    avatar: { kind: 'image', dataUri: `data:image/png;base64,${Buffer.from('not really a png image').toString('base64')}` },
+  })).status, 400);
+  const preset = await profileCall(bob, PLATFORM_APP_PROFILE_AVATAR_PATH, { avatar: { kind: 'preset', preset: 'moon:violet' } });
+  assert.equal(preset.status, 200, preset.text);
+  assert.deepEqual(preset.json.avatar, { kind: 'preset', preset: 'moon:violet' });
+  assert.deepEqual((await readAvatar(alice, bob.accountId)).json, preset.json);
+  const outsider = await readAvatar(carol, bob.accountId);
+  assert.equal(outsider.json.error, 'resource/not-found');
+  assert.deepEqual((await readAvatar(alice, `acc_${randomBytes(16).toString('base64url')}`)).json, outsider.json);
+  const jpeg = `data:image/jpeg;base64,${Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), randomBytes(64)]).toString('base64')}`;
+  const image = await profileCall(bob, PLATFORM_APP_PROFILE_AVATAR_PATH, { avatar: { kind: 'image', dataUri: jpeg } });
+  assert.equal(image.status, 200, image.text);
+  assert.deepEqual((await readAvatar(alice, bob.accountId)).json.avatar, { kind: 'image', dataUri: jpeg });
+  assert.doesNotMatch(JSON.stringify(db.prepare("SELECT detail FROM platform_audit WHERE event='account.avatar'").all()), /base64/);
   const wait = poll(25_000);
   await delay(50);
   const removed = await mutate(alice, '/members/remove', { groupId, accountId: bob.accountId, expectedRevision: joinedGroup.revision });
   assert.equal(removed.status, 200, removed.text);
   const restriction = await wait;
   assert.ok(restriction.json.restrictionPendingRevision);
+  assert.equal((await readAvatar(alice, bob.accountId)).json.error, 'resource/not-found');
+  assert.equal((await readAvatar(bob, bob.accountId)).status, 200);
   assert.equal((await connect(bob, groupId)).status, 403);
   const restrictedSnapshot = await apply(restriction);
   assert.equal(restrictedSnapshot.sharedGroups[0].members.length, 1);

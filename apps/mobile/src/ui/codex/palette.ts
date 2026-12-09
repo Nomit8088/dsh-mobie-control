@@ -82,6 +82,16 @@ export interface CodexColors {
   overlay: string;
   capsule: string;
   capsuleBorder: string;
+  /** IM-style Bot chat: the user's own bubble (right) and its ink. */
+  bubbleSelf: string;
+  bubbleSelfInk: string;
+  /** IM-style Bot chat: the Bot's bubble (left). */
+  bubblePeer: string;
+  /** Group chats: another person's bubble (left), tinted so people and Bots read apart. */
+  bubbleMember: string;
+  /** Inline `@name` tokens inside peer bubbles, and inside the user's own filled bubble. */
+  mentionInk: string;
+  bubbleSelfMention: string;
 }
 
 export const CODEX_COLORS: Record<"dark" | "light", CodexColors> = {
@@ -113,6 +123,12 @@ export const CODEX_COLORS: Record<"dark" | "light", CodexColors> = {
     overlay: "rgba(0, 0, 0, 0.72)",
     capsule: "#1E1E20",
     capsuleBorder: "#2E2E31",
+    bubbleSelf: "#3A3A42",
+    bubbleSelfInk: "#FFFFFF",
+    bubblePeer: "#1C1C1F",
+    bubbleMember: "#16273D",
+    mentionInk: "#7CB4FF",
+    bubbleSelfMention: "#A9CBFF",
   },
   light: {
     bg: "#FFFFFF",
@@ -142,6 +158,12 @@ export const CODEX_COLORS: Record<"dark" | "light", CodexColors> = {
     overlay: "rgba(0, 0, 0, 0.32)",
     capsule: "#F4F4F5",
     capsuleBorder: "#E4E4E7",
+    bubbleSelf: "#18181B",
+    bubbleSelfInk: "#FFFFFF",
+    bubblePeer: "#F2F2F4",
+    bubbleMember: "#E6F0FF",
+    mentionInk: "#2563EB",
+    bubbleSelfMention: "#A9CBFF",
   },
 };
 

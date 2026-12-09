@@ -1324,7 +1324,9 @@ export class BotWssServer {
       case "bot/group/history": return this.groupHistory(session, args);
       case "bot/group/turn/send":
         conn.groupWatches.set(groupId, group.revision);
-        return this.#groups.start(session, group, args, member?.displayName ?? "群主");
+        // Shared groups name members from the signed Gateway policy; only a personal group takes the App's label.
+        if (member && args.senderName !== undefined) throw new BotError("group/forbidden");
+        return this.#groups.start(session, group, args, member?.displayName ?? args.senderName ?? "群主");
       case "bot/group/turn/cancel": return { cancelled: this.#groups.cancel(groupId, args.chainId, member ? session.accountId : undefined) };
       case "bot/group/turn/subscribe": {
         if (args.subscribe === false) {

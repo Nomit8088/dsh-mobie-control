@@ -1924,7 +1924,7 @@ Phase 4a 在现有已认证的 `/bot/v1` 上提供可选能力 `bot/v1/groups`�
 | `bot/group/create`、`bot/group/update` | 创建传 `title`、有序 `botIds`，可选 `routingMode` 和 `maxChainReplies`。标题最多 80 字符，成员为 2–8 只不同的同账号、同节点 Bot。路由值为 `auto`、`mention_only`、`all`。链上限为 1–5，默认 3。更新传 `groupId`、`expectedRevision` 和需要修改的字段。两者返回群详情。 |
 | `bot/group/clear`、`bot/group/delete` | 传 `groupId`，分别返回 `{cleared: true}`、`{deleted: true}`。清空消息与摘要须等当前链结算，并保留群记忆及请求去重记录。删除级联清理依附该群的数据。 |
 | `bot/group/history` | 传 `groupId`、可选 `order`、不透明 `cursor` 与 `limit`（1–100，默认 30）。省略 `order` 从最早向后分页，`order: "recent"` 从最新页向更早分页。每页内部按持久消息 `seq` 升序。`{groupId, items, nextCursor, hasMore}` 受帧字节预算约束。游标绑定原群及原方向，后续请求原样回传。 |
-| `bot/group/turn/send` | 传 `groupId`、持久 `requestId`、`text`（最多 32,000 字符）和可选 `mentions`、`attachments`（最多 6 个引用）。返回 `chainId`、`status`、`duplicate`，以及仍存在的原始 `message`。同一 `requestId` 须原样重复，节点按正文、`@` 序列和附件引用的指纹识别冲突。另一个请求在活动链期间返回 `group/busy`。 |
+| `bot/group/turn/send` | 传 `groupId`、持久 `requestId`、`text`（最多 32,000 字符）和可选 `mentions`、`attachments`（最多 6 个引用）、`senderName`（见下文）。返回 `chainId`、`status`、`duplicate`，以及仍存在的原始 `message`。同一 `requestId` 须原样重复，节点按正文、`@` 序列和附件引用的指纹识别冲突。另一个请求在活动链期间返回 `group/busy`。 |
 | `bot/group/turn/cancel`、`bot/group/turn/subscribe` | `cancel` 传 `groupId` 和 `chainId`，返回 `{cancelled}`。`subscribe` 传 `groupId` 和可选 `subscribe`，返回 `{activeChain}`，内含当前发言、文本、待确认卡片和队列，以及链内 `seq`。关闭订阅用 `subscribe: false`。 |
 | `bot/group/confirm/respond` | 传 `groupId`、`chainId`、`speakerBotId`、`turnId`、`confirmId`、`toolCallId`、`argsDigest` 和 `decision`。节点按当前发言 Bot 核对并结算该卡片，受理返回 `{accepted: true}`。工具有独立的执行结果。 |
 | `bot/group/memory/list`、`search`、`upsert`、`delete`、`clear` | 沿用对应个人记忆方法的字段，用 `groupId` 定位作用域。列表返回 `items`、`total`、`limit`，搜索返回 `items`，新增或编辑返回 `item`、`created`。清空返回 `deletedCount`，默认保留锁定条目。 |
@@ -1934,6 +1934,8 @@ Phase 4a 在现有已认证的 `/bot/v1` 上提供可选能力 `bot/v1/groups`�
 - `BotGroupMessage` 含明确发送者、正文、时间、可选链与回合坐标、引用和 `mentions`，`metadata` 可带来源、连接器提示、DSH 调度回执或记忆事件。DSH 回执按当前查看者的逐机授权过滤。群错误码包括 `group/not-found`、`group/forbidden`、`group/member-invalid`、`group/limit-exceeded`、`group/busy`（可重试）和 `group/conflict`（修订或请求冲突）。[协议类型与解析器](../../packages/mobile-protocol/src/bot-groups.ts) · [传输与分页](../../packages/bot-runtime/src/transport.ts)
 
 ### 多人协作群数据面
+
+可选能力 `bot/v1/group-sender-name` 只用于个人群。App 在个人 Bot 连接上与 `bot/v1/groups` 一起提供它，节点协商后在握手上下文加 `groupSenderName: true`。旧节点可能回显未知能力名，所以 App 同时检查能力和这个标记，两者都有时才在 `bot/group/turn/send` 附带 `senderName`。`senderName` 是账号显示名称：去掉首尾空白后不变，1–80 个 Unicode 码点，不含控制字符。节点把它写进用户消息的 `senderName`，群里的 Bot 也用这个名字称呼用户。未提供时沿用默认的 `群主`。多人群的成员名字来自 Gateway 签名策略，带 `senderName` 的多人群发送返回 `group/forbidden`。只有协商了该能力的连接才会收到这个上下文标记，旧 App 收到原形状。[能力与参数](../../packages/mobile-protocol/src/bot-groups.ts) · [节点实现](../../packages/bot-runtime/src/transport.ts)
 
 多人群需要协商 `bot/v1/groups` 与 `bot/v1/multi-user-groups`，并核对 `context.multiUserGroups === true`。连接继续用 `/bot/v1` 的双向持钥证明。Gateway 签发的 `BotBinding` 和 `bot-lease` 都带 `groupScope: {groupId, groupEpoch, memberEpoch}` 和保留 `botId: "shared-group"`。两者的作用域必须一致，并参与 `dsh-mobile/bot-group-binding/v1` 绑定 ID 的计算。常规个人绑定仍用原签名输入。[平台签发](platform.md#多人协作群控制面) · [签名契约](../../packages/mobile-protocol/src/bot-contracts.ts)
 

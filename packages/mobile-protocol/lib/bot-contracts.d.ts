@@ -972,6 +972,8 @@ export interface BotContextV1 {
     readonly skills?: BotSkillsContext;
     /** Present only after negotiating `bot/v1/groups` on a personal Bot connection. */
     readonly groups?: BotGroupsContext;
+    /** Explicit node support. Requires `bot/v1/group-sender-name` and {@link groups}. */
+    readonly groupSenderName?: true;
     readonly multiUserGroups?: true;
     /** Present only with {@link BOT_CAP_CHAT_FEATURES}. Verify the field as well as the capability. */
     readonly chatFeatures?: BotChatFeatures;

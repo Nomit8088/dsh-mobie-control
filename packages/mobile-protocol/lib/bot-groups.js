@@ -8,6 +8,13 @@ import { platformParseData } from "./platform-data.js";
 import { platformExact, platformInteger } from "./platform.js";
 export { BOT_GROUP_MAX_BOTS, BOT_GROUP_MAX_TITLE, isBotGroupId } from "./bot-group-base.js";
 export const BOT_CAP_GROUPS = "bot/v1/groups";
+/**
+ * Personal groups only. The App may send its account display name with `bot/group/turn/send`, and the node
+ * confirms support with `context.groupSenderName: true` because older nodes echo unknown capability names.
+ */
+export const BOT_CAP_GROUP_SENDER_NAME = "bot/v1/group-sender-name";
+/** Same budget as the platform display name (80 code points). */
+export const BOT_GROUP_MAX_SENDER_NAME = 160;
 export const BOT_GROUP_MAX_GROUPS_PER_ACCOUNT = 32;
 export const BOT_GROUP_MIN_BOTS = 2;
 export const BOT_GROUP_MAX_CHAIN_REPLIES = 5;
@@ -72,7 +79,8 @@ const groupArgChecks = {
         if (!record(v, {
             ...groupIdField, requestId: token,
             text: x => stringUpTo(BOT_GROUP_MAX_TEXT)(x) && !/\p{Cs}/u.test(x),
-        }, { mentions: botIds, attachments: listOf(checkBotGroupAttachmentRef, BOT_GROUP_MAX_ATTACHMENTS) }))
+        }, { mentions: botIds, attachments: listOf(checkBotGroupAttachmentRef, BOT_GROUP_MAX_ATTACHMENTS),
+            senderName: x => singleLine(BOT_GROUP_MAX_SENDER_NAME)(x) && x.trim() === x && [...x].length <= 80 }))
             return false;
         const { text, attachments } = v;
         if (attachments && new Set(attachments.map(a => a.attachmentId)).size !== attachments.length)

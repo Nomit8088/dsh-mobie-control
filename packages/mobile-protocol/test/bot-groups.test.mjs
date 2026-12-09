@@ -2,11 +2,11 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import {
-  BOT_CAP_GROUPS, BOT_DEFAULT_LIMITS, BOT_ERROR_CODES, BOT_GROUP_RPC_METHODS, BOT_PROTOCOL_VERSION,
+  BOT_CAP_GROUPS, BOT_CAP_GROUP_SENDER_NAME, BOT_DEFAULT_LIMITS, BOT_ERROR_CODES, BOT_GROUP_RPC_METHODS, BOT_PROTOCOL_VERSION,
   BOT_CAP_MULTI_USER_GROUPS, BOT_SHARED_GROUP_ANCHOR, BOT_SHARED_GROUP_POLICY_TTL_MS,
   DEFAULT_BOT_ACCOUNT_PERMISSIONS, DEFAULT_BOT_ACCOUNT_QUOTAS,
   botBindingIdInput, isBotSharedGroupInviteToken, parseAppBotGroupsResponse, parseBotNodePolicySnapshot,
-  parseBotClientFrame, parseBotContextV1, parseBotGroupRpcResult, parseBotServerFrame,
+  parseBotClientFrame, parseBotContextV1, parseBotGroupRpcArgs, parseBotGroupRpcResult, parseBotServerFrame,
 } from "../lib/index.js";
 
 const groupId = "grp_one";
@@ -38,6 +38,20 @@ test("groups is portable and must be offered before its context is accepted", ()
   assert.equal(parseBotContextV1(shared), null);
   assert.equal(parseBotContextV1({ ...shared,
     negotiatedCaps: [...shared.negotiatedCaps, BOT_CAP_MULTI_USER_GROUPS] })?.multiUserGroups, true);
+  // The sender-name marker needs the negotiated capability and the groups context.
+  assert.equal(parseBotContextV1({ ...context, groupSenderName: true }), null);
+  const named = { ...context, negotiatedCaps: [...context.negotiatedCaps, BOT_CAP_GROUP_SENDER_NAME], groupSenderName: true };
+  assert.equal(parseBotContextV1(named)?.groupSenderName, true);
+  assert.equal(parseBotContextV1({ ...named, groups: undefined }), null);
+  assert.equal(parseBotContextV1({ ...named, groupSenderName: false }), null);
+});
+
+test("group sends accept an optional single-line sender name", () => {
+  const base = { groupId, requestId: "req_one", text: "你好" };
+  assert.equal(parseBotGroupRpcArgs("bot/group/turn/send", { ...base, senderName: "阿成" })?.senderName, "阿成");
+  for (const senderName of ["", " 阿成", "阿\n成", "名".repeat(81), 7]) {
+    assert.equal(parseBotGroupRpcArgs("bot/group/turn/send", { ...base, senderName }), null, String(senderName));
+  }
 });
 
 test("shared group snapshots bind eligible members and bounded freshness", () => {

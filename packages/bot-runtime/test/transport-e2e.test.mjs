@@ -18,6 +18,7 @@ import {
   BOT_CAP_CORE,
   BOT_CAP_GOOGLE_CONNECTION,
   BOT_CAP_GROUPS,
+  BOT_CAP_GROUP_SENDER_NAME,
   BOT_CAP_MCP_CONNECTIONS,
   BOT_CAP_MODEL_OPTIONS,
   BOT_CAP_PERSONAL_SETTINGS,
@@ -2879,6 +2880,41 @@ function finishGroupModel(controller, id) {
   controller.enqueue({ type: "text-end", id });
   controller.enqueue({ type: "finish", finishReason: "stop", usage: { inputTokens: 11, outputTokens: 7, totalTokens: 18 } });
 }
+
+test("personal group sends carry the account display name only after the node confirms support", async t => {
+  const first = { botId: "bot_name_a", name: "Name A" };
+  const second = { botId: "bot_name_b", name: "Name B" };
+  const prompts = [];
+  const fx = createE2eHarness(async (controller, options) => {
+    prompts.push(JSON.stringify(options.prompt));
+    const id = `named-${prompts.length}`;
+    controller.enqueue({ type: "stream-start", warnings: [] });
+    controller.enqueue({ type: "text-start", id });
+    controller.enqueue({ type: "text-delta", id, delta: "ok" });
+    finishGroupModel(controller, id);
+  }, { moreBots: [first, second] });
+  t.after(() => fx.cleanup());
+  const { url } = await fx.runtime.start();
+  const named = createWsTestClient(url);
+  t.after(() => named.close());
+  await named.waitOpen();
+  const accepted = await named.handshake(fx.makeAppClient(), [...groupCaps, BOT_CAP_GROUP_SENDER_NAME]);
+  assert.equal(accepted.context.groupSenderName, true);
+  assert.ok(accepted.context.negotiatedCaps.includes(BOT_CAP_GROUP_SENDER_NAME));
+  const legacy = createWsTestClient(url);
+  t.after(() => legacy.close());
+  await legacy.waitOpen();
+  assert.equal(Object.hasOwn((await legacy.handshake(fx.makeAppClient(), groupCaps)).context, "groupSenderName"), false);
+  const { group: { groupId } } = await groupRpc(named, "bot/group/create", { title: "Names", botIds: [first.botId, second.botId] });
+  const sent = await groupRpc(named, "bot/group/turn/send", { groupId, requestId: "req_named", text: "你是谁", mentions: [first.botId], senderName: "阿成" });
+  await named.waitForFrame(groupChainTerminal(sent.chainId));
+  const plain = await groupRpc(named, "bot/group/turn/send", { groupId, requestId: "req_unnamed", text: "再说一次", mentions: [first.botId] });
+  await named.waitForFrame(groupChainTerminal(plain.chainId));
+  const history = await groupRpc(named, "bot/group/history", { groupId });
+  const accounts = history.items.filter(item => item.senderKind === "account");
+  assert.deepEqual(accounts.map(item => item.senderName).sort(), ["群主", "阿成"].sort());
+  assert.match(prompts.join("\n"), /阿成/);
+});
 
 test("group WSS scopes the anchor, orders mentions, resumes a peer's stream and keeps one durable timeline", async t => {
   const first = { botId: "bot_architecture", name: "Architecture", avatar: "whale:blue" };

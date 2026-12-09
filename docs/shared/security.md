@@ -65,6 +65,7 @@ Bridge 在接受连接、执行业务和发布异步内容时复核持钥身份�
 
 ### Phase 4a Bot 群聊边界
 
+- 账号头像只对本人和同一有效多人协作群的 `active` 成员可读。其他读取统一返回 `404 resource/not-found`，不暴露账号是否存在。上传的图片限定为 JPEG、PNG 或 WebP data URI（最多 48,000 字符），Gateway 核对开头字节，审计只记录头像类型。[头像接口](platform.md#账号头像)
 - 群 RPC 和推送复用 `/bot/v1` 已认证连接，要求协商 `bot/v1/groups`、握手明确启用群聊，并校验当前账号和节点是群的所有者作用域。节点按每只发言 Bot 的签名策略核对定义、授权代次、设备登记和可用模型，在执行工具、消费确认、输出消息和推送时复核当前授权。失权 Bot 从群的可用成员中移除，已持久化的消息保留原发送者。群确认经 `bot/group/confirm/respond` 绑定群、链、发言 Bot、回合、卡片、工具调用和参数摘要，个人会话的确认入口拒绝群回合。涉及 DSH 的卡片与回执还受查看者当前逐机授权约束。[准入](../../packages/bot-runtime/src/admission.ts) · [群传输](../../packages/bot-runtime/src/transport.ts)
 - 单账号群可使用发言 Bot 当前获准的连接器、Skills、浏览器、DSH 调度和电脑工具，并遵守各自门禁及确认规则。群回合禁用定时任务工具与个人历史检索。仅当发言 Bot 打开记忆时可读取其 L2，L1 还要求开启账号记忆继承。群记忆管理经 App 显式提交，节点检查正文、键和标签中的疑似凭据及提示词注入模式，默认清空保留锁定条目。群回复不触发自动记忆提炼。群消息、摘要、专长和记忆均作为不可信参考资料进入模型上下文，群确认的临时状态存在内存，群对话不写入 Mastra 的持久个人会话库。[群上下文](../../packages/bot-runtime/src/engine/group-orchestrator.ts) · [引擎](../../packages/bot-runtime/src/engine/mastra-engine.ts) · [群台账](../../packages/bot-runtime/src/group-store.ts)
 

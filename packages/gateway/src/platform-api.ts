@@ -18,6 +18,7 @@ import {
   PLATFORM_OVERLAY_ENROLL_PATH as enrollPath, PLATFORM_OVERLAY_NODES_PATH as nodePath, PLATFORM_APP_VERSION_REPORT_PATH, PLATFORM_BRIDGE_SESSION_REPORTS_PATH,
   PLATFORM_BUSINESS_BINDINGS_PATH, PLATFORM_BUSINESS_CONNECT_PATH, PLATFORM_INSTANCE_PRESENCE_HEADER, PLATFORM_INSTANCE_PRESENCE_VERSION,
   PLATFORM_APP_PROFILE_PATH, PLATFORM_APP_PROFILE_NAME_PATH, PLATFORM_APP_PROFILE_PASSWORD_PATH,
+  PLATFORM_APP_PROFILE_AVATAR_PATH, PLATFORM_APP_ACCOUNT_AVATAR_PATH,
   PLATFORM_SHARE_AUTHORIZATIONS_PATH, PLATFORM_SHARE_RECEIPT_LIFETIME_MS,
   PLATFORM_NAS_REPORT_PATH, PLATFORM_NAS_AUTHORIZE_PATH, parseNasAuthorization, parseNasReport,
   PLATFORM_APP_PUSH_CHANNEL_PATH, PLATFORM_APP_PUSH_PREFERENCES_PATH, PLATFORM_APP_PUSH_RESOLVE_PATH, PLATFORM_APP_PUSH_STATUS_PATH,
@@ -83,6 +84,8 @@ const proofRoutes = {
   [PLATFORM_APP_PROFILE_PATH]: ['app-register', 'GET', false],
   [PLATFORM_APP_PROFILE_NAME_PATH]: ['app-register', 'POST', false],
   [PLATFORM_APP_PROFILE_PASSWORD_PATH]: ['app-register', 'POST', false],
+  [PLATFORM_APP_PROFILE_AVATAR_PATH]: ['app-register', 'POST', false],
+  [PLATFORM_APP_ACCOUNT_AVATAR_PATH]: ['app-register', 'POST', false],
   [PLATFORM_APP_VERSION_REPORT_PATH]: ['app-register', 'POST', false],
   [PLATFORM_APP_PUSH_CHANNEL_PATH]: ['app-register', 'POST', false],
   [PLATFORM_APP_PUSH_PREFERENCES_PATH]: ['app-register', 'POST', false],
@@ -209,6 +212,7 @@ export class PlatformApi {
     }
     requirePlatform(deviceId && publicKey === null);
     if (path === PLATFORM_APP_PROFILE_PATH || path === PLATFORM_APP_PROFILE_NAME_PATH || path === PLATFORM_APP_PROFILE_PASSWORD_PATH
+      || path === PLATFORM_APP_PROFILE_AVATAR_PATH || path === PLATFORM_APP_ACCOUNT_AVATAR_PATH
       || path === PLATFORM_APP_BOTS_PATH || isBotConnectPath(path) || isAppWebhookPath(path)) {
       requirePlatform(header(req, 'cookie') === undefined, 'auth/invalid');
     }
@@ -399,7 +403,9 @@ export class PlatformApi {
     switch (path) {
       case PLATFORM_APP_PROFILE_PATH:
       case PLATFORM_APP_PROFILE_NAME_PATH:
-      case PLATFORM_APP_PROFILE_PASSWORD_PATH: {
+      case PLATFORM_APP_PROFILE_PASSWORD_PATH:
+      case PLATFORM_APP_PROFILE_AVATAR_PATH:
+      case PLATFORM_APP_ACCOUNT_AVATAR_PATH: {
         const authorize = () => {
           const current = this.auth.appAccessPrincipal(bearer(req), identity().keyFingerprint);
           requirePlatform(current, 'auth/invalid');
@@ -410,6 +416,11 @@ export class PlatformApi {
           const principal = consume(authorize);
           await this.auth.changePassword(principal, input.currentPassword, input.newPassword, 'serve:loopback');
           jsonResponse(res, 200, { changed: true });
+        } else if (path === PLATFORM_APP_PROFILE_AVATAR_PATH) {
+          jsonResponse(res, 200, consume(() => this.auth.changeAvatar(authorize(), body)));
+        } else if (path === PLATFORM_APP_ACCOUNT_AVATAR_PATH) {
+          jsonResponse(res, 200, consume(() => this.auth.readAvatar(authorize(), body,
+            (viewerId, accountId) => this.bots.groups.sharesActiveGroup(viewerId, accountId))));
         } else {
           const profile = consume(() => path === PLATFORM_APP_PROFILE_PATH ? this.auth.selfProfile(authorize())
             : this.auth.changeDisplayName(authorize(), body));

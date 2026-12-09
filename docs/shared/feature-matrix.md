@@ -32,6 +32,7 @@
 | Bot 调度 DSH 开发主机（Phase 3） | Gateway schema 18 提供账号 `dshDispatch` 权限和固定 owner 逐机授权（管理员只能撤销），签名策略按需附带 `botHostGrants` / `dshHosts`，并签发 25 秒 `bot-dsh-lease`。Bridge 提供独立的 `/mobile/bot-v1` 准入与方法硬白名单。Bot 节点支持直连和宿主机反向中继两种 Tailnet 传输、读写分离的 DSH 工具、绑定目标的确认卡片和派发回执。App 提供授权页、单 Bot 开关、确认卡片和工作台跳转。已完成本地自动化验证，真实 Tailnet 与真机待验收，见下文。[Bot 架构](../bot/architecture.md#14-phase-3bot-调度-dsh-开发主机) |
 | 单账号 Bot 群聊（Phase 4a） | 同账号、同节点的个人 Bot 在一条串行发言链中按 `@` 或群路由发言，通过已认证的 `/bot/v1` 可选能力接入。支持历史与活动链恢复、群记忆、群确认和按权展示 DSH 回执。当前是本地代码及自动化验证基线。签名 APK、Android 真机、真实模型和 Tailnet 待验收，见下文。[Bot 架构](../bot/architecture.md#15-phase-4a-单账号-bot-群聊) · [App 使用](../app/usage.md#bot-群聊) |
 | 多人协作群（Phase 4b） | Gateway schema 19 支持真人成员和限时邀请，独立群租约支持没有个人 Bot 的成员。Runtime 提供真人消息实时传递、触发者模型和日配额、权限退役，App 提供创建、加入和成员管理。生产迁移、签名 APK 和多手机验收见下文。[Bot 架构](../bot/architecture.md#16-phase-4b-多人协作群) · [App 使用](../app/usage.md#多人协作群) |
+| 账号头像、群聊称呼与正文 `@` | Gateway schema 20 保存账号头像，只对本人和同一有效协作群成员可读。Bot Runtime 经 `bot/v1/group-sender-name` 在个人群用显示名称代替「群主」。App 提供头像编辑、带王冠的真人头像、成员浅蓝气泡和正文内 `@` 候选。当前是本地自动化验证基线（Gateway、Runtime、App 单测与 JS 导出），未做生产迁移、签名 APK 和真机验收。[账号头像](platform.md#账号头像) · [App 使用](../app/usage.md#bot-群聊) |
 | 本地助手、手机控制、诊断 | 本地助手接入模型、设备文件和视觉控制，按资源授权，屏幕敏感内容在出站前遮罩。托管 App 未接线远端 DSH 或远端 Bot 手机控制。白名单诊断包由系统选择器保存。[手机控制](../app/device-control.md) |
 | APK 更新与版本管理 | 托管 App 从平台 Gateway 获取当前发布，核对签名清单和 APK 字节，再交 Android 检查覆盖安装。Gateway 管理台提供版本库存、制品发布、撤回和原操作核验。可选 Bearer 密钥支持自动创建或复用 App 草稿并暂存 APK。[APK 协议](protocol.md#apk-更新分发) · [发布规范](../releases.md) |
 

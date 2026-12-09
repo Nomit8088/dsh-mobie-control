@@ -27,6 +27,7 @@ import {
   BOT_CAP_GOOGLE_CONNECTION,
   BOT_CAP_GROUPS,
   BOT_CAP_MULTI_USER_GROUPS,
+  BOT_CAP_GROUP_SENDER_NAME,
   BOT_SHARED_GROUP_ANCHOR,
   BOT_CAP_CLI_CONNECTORS,
   BOT_CAP_MCP_CONNECTIONS,
@@ -126,6 +127,11 @@ export const BOT_CLIENT_CAPS = [
   BOT_CAP_AGENT_PROFILE,
   BOT_CAP_SKILLS,
 ] as const;
+
+/** Older nodes echo unknown capability names, so the handshake marker is checked as well. */
+export function supportsGroupSenderName(context: BotContextV1 | null | undefined): boolean {
+  return context?.groupSenderName === true && context.negotiatedCaps.includes(BOT_CAP_GROUP_SENDER_NAME);
+}
 
 export function supportsBotModelOptions(context: BotContextV1 | null | undefined): boolean {
   return context?.modelOptions === true && context.negotiatedCaps.includes(BOT_CAP_MODEL_OPTIONS);
@@ -250,7 +256,7 @@ export async function connectBotSession(options: BotConnectSessionOptions): Prom
     t: "bot/offer",
     schemaVersion: 1,
     caps: shared ? [BOT_CAP_CORE, BOT_CAP_GROUPS, BOT_CAP_MULTI_USER_GROUPS]
-      : options.groups ? [...BOT_CLIENT_CAPS, BOT_CAP_GROUPS] : [...BOT_CLIENT_CAPS],
+      : options.groups ? [...BOT_CLIENT_CAPS, BOT_CAP_GROUPS, BOT_CAP_GROUP_SENDER_NAME] : [...BOT_CLIENT_CAPS],
     binding,
     connectionNonce,
     lease,

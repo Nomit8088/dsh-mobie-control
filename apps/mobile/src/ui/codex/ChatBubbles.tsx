@@ -1,0 +1,176 @@
+/**
+ * IM-style message bubbles for Bot chats: the Bot speaks from the left with its
+ * avatar, the user from the right in a filled bubble. Consecutive messages from
+ * one side share a run (avatar and bubble tail on the first, time on the last).
+ * Copy and other actions sit behind a long press, like a messenger.
+ */
+import { useState, type ReactNode } from "react";
+import { Pressable, Text, View } from "react-native";
+
+import { splitMentionText, type MentionCandidate } from "../../chat/group-mentions.ts";
+import type { MessageRunEdges } from "../../chat/message-runs.ts";
+import { BubbleAction, MessageTime } from "./ChatRows.tsx";
+import { MarkdownBlock } from "./MarkdownBlock.tsx";
+import { text } from "./Primitives.tsx";
+import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
+
+export const BUBBLE_AVATAR_SIZE = 34;
+/** Left inset that aligns cards under a Bot message with its bubble. */
+export const BUBBLE_INDENT = BUBBLE_AVATAR_SIZE + metrics.space.sm;
+const TAIL_RADIUS = 6;
+const RADIUS = 18;
+const SOLO: MessageRunEdges = { first: true, last: true };
+
+/** Avatar column plus the left-hand bubble. Also used for the streaming reply. */
+export function PeerBubbleFrame({ avatar, name, runEdges = SOLO, header, footer, children, onLongPress, longPressLabel, tone = "bot",
+  onAvatarLongPress, avatarLongPressLabel }: {
+  avatar: ReactNode;
+  /** Group chats: long-press the avatar to @ that Bot. */
+  onAvatarLongPress?: (() => void) | undefined;
+  avatarLongPressLabel?: string | undefined;
+  /** `member` tints another person's bubble in a group so people and Bots read apart. */
+  tone?: "bot" | "member";
+  /** Full-width content above the bubble, e.g. live tool progress or a computer preview. */
+  header?: ReactNode;
+  /** Sender name above the first bubble; omit in one-to-one chats where the title bar names the Bot. */
+  name?: string | undefined;
+  runEdges?: MessageRunEdges;
+  footer?: ReactNode;
+  children: ReactNode;
+  onLongPress?: (() => void) | undefined;
+  longPressLabel?: string | undefined;
+}) {
+  const colors = useCodexColors();
+  const fonts = useCodexFonts();
+  const bubble = <View style={{ backgroundColor: tone === "member" ? colors.bubbleMember : colors.bubblePeer, borderRadius: RADIUS,
+    borderTopLeftRadius: runEdges.first ? TAIL_RADIUS : RADIUS,
+    paddingHorizontal: metrics.space.md + 2, paddingVertical: metrics.space.sm + 2, gap: metrics.space.sm }}>
+    {children}
+  </View>;
+  return <View style={{ flexDirection: "row", alignItems: "flex-start", gap: metrics.space.sm,
+    marginTop: runEdges.first ? 0 : -metrics.space.sm }}>
+    {runEdges.first && onAvatarLongPress ? <Pressable onLongPress={onAvatarLongPress} delayLongPress={320}
+      accessibilityRole="button" accessibilityLabel={avatarLongPressLabel ?? "@ 这个 Bot"}
+      accessibilityActions={[{ name: "longpress", label: avatarLongPressLabel ?? "@ 这个 Bot" }]}
+      onAccessibilityAction={(event) => { if (event.nativeEvent.actionName === "longpress") onAvatarLongPress(); }}
+      hitSlop={6} style={({ pressed }) => ({ width: BUBBLE_AVATAR_SIZE, alignItems: "center", opacity: pressed ? 0.7 : 1 })}>
+      {avatar}
+    </Pressable> : <View style={{ width: BUBBLE_AVATAR_SIZE, alignItems: "center" }}>{runEdges.first ? avatar : null}</View>}
+    <View style={{ flex: 1, minWidth: 0, alignItems: "flex-start", gap: metrics.space.xs, paddingRight: metrics.space.xl }}>
+      {runEdges.first && name ? <Text numberOfLines={1} style={text(fonts.tiny, { color: colors.textTertiary, weight: "600" })}>{name}</Text> : null}
+      {header ? <View style={{ alignSelf: "stretch", gap: metrics.space.sm }}>{header}</View> : null}
+      {onLongPress ? <Pressable onLongPress={onLongPress} delayLongPress={320} accessibilityHint={longPressLabel}
+        accessibilityActions={[{ name: "longpress", label: longPressLabel ?? "显示操作" }]}
+        onAccessibilityAction={(event) => { if (event.nativeEvent.actionName === "longpress") onLongPress(); }}
+        style={({ pressed }) => ({ maxWidth: "100%", opacity: pressed ? 0.82 : 1 })}>
+        {bubble}
+      </Pressable> : <View style={{ maxWidth: "100%" }}>{bubble}</View>}
+      {footer}
+    </View>
+  </View>;
+}
+
+function MessageMeta({ align, time, showTime, revealed, actions }: {
+  align: "flex-start" | "flex-end";
+  time: number;
+  showTime: boolean;
+  revealed: boolean;
+  actions: ReactNode;
+}) {
+  if (!showTime && !revealed) return null;
+  return <View style={{ flexDirection: "row", alignItems: "center", alignSelf: align, gap: 2, minHeight: revealed ? 44 : undefined }}>
+    {revealed ? actions : null}
+    {showTime ? <MessageTime time={time} /> : null}
+  </View>;
+}
+
+/** Plain text with `@Name` tokens highlighted. `self` is the user's own filled bubble. */
+function MentionText({ content, mentions, self }: { content: string; mentions: readonly MentionCandidate[] | undefined; self: boolean }) {
+  const colors = useCodexColors();
+  const fonts = useCodexFonts();
+  const lineHeight = Math.round(fonts.body * 1.45);
+  const style = self ? text(fonts.body, { color: colors.bubbleSelfInk, lineHeight }) : text(fonts.body, { color: colors.text, lineHeight });
+  const mention = self ? text(fonts.body, { color: colors.bubbleSelfMention, weight: "600" }) : text(fonts.body, { color: colors.mentionInk, weight: "600" });
+  if (!mentions?.length) return <Text style={style}>{content}</Text>;
+  return <Text style={style}>
+    {splitMentionText(content, mentions).map((part, index) => part.mention ? <Text key={index} style={mention}>{part.text}</Text> : part.text)}
+  </Text>;
+}
+
+export function ChatBubbleRow({ role, content, time, truncated, avatar, name, runEdges = SOLO, linksEnabled = true, onCopyText, plain = false, lead,
+  tone, selfAvatar, mentions, onAvatarLongPress, avatarLongPressLabel }: {
+  role: "user" | "assistant";
+  onAvatarLongPress?: (() => void) | undefined;
+  avatarLongPressLabel?: string | undefined;
+  tone?: "bot" | "member";
+  /** Group chats show the user's own avatar right of their bubbles. */
+  selfAvatar?: ReactNode;
+  /** Names highlighted as `@Name` inside plain text. */
+  mentions?: readonly MentionCandidate[] | undefined;
+  content: string;
+  /** Plain text instead of Markdown, for messages written by people. */
+  plain?: boolean;
+  /** Short line above the text inside the bubble, e.g. the Bots a group message @-mentions. */
+  lead?: string | undefined;
+  time: number;
+  truncated?: boolean | undefined;
+  avatar: ReactNode;
+  name?: string | undefined;
+  runEdges?: MessageRunEdges | undefined;
+  linksEnabled?: boolean;
+  onCopyText?: ((value: string) => void) | undefined;
+}) {
+  const colors = useCodexColors();
+  const fonts = useCodexFonts();
+  const [revealed, setRevealed] = useState(false);
+  const canCopy = content.trim().length > 0 && onCopyText !== undefined;
+  const toggle = canCopy ? () => setRevealed((value) => !value) : undefined;
+  const label = revealed ? "收起操作" : "显示复制等操作";
+  const meta = <MessageMeta align={role === "user" ? "flex-end" : "flex-start"} time={time} showTime={runEdges.last} revealed={revealed}
+    actions={canCopy ? <BubbleAction kind="copy" accessibilityLabel={role === "user" ? "复制此消息" : "复制 Bot 回复"}
+      onPress={() => { onCopyText(content); setRevealed(false); }} /> : null} />;
+
+  if (role === "assistant") {
+    return <PeerBubbleFrame avatar={avatar} name={name} runEdges={runEdges} footer={meta} onLongPress={toggle} longPressLabel={label} tone={tone}
+      onAvatarLongPress={onAvatarLongPress} avatarLongPressLabel={avatarLongPressLabel}>
+      {lead ? <Text style={text(fonts.small, { color: colors.textSecondary, weight: "600" })}>{lead}</Text> : null}
+      {!content.trim() ? null : plain
+        ? <MentionText content={content} mentions={mentions} self={false} />
+        : <MarkdownBlock source={content} linksEnabled={linksEnabled} onCopyCode={onCopyText} selectable={false} />}
+      {truncated ? <Text style={text(fonts.tiny, { color: colors.warn })}>内容过长 · 已截断</Text> : null}
+    </PeerBubbleFrame>;
+  }
+  const bubble = <View style={{ backgroundColor: colors.bubbleSelf, borderRadius: RADIUS,
+    borderTopRightRadius: runEdges.first ? TAIL_RADIUS : RADIUS,
+    paddingHorizontal: metrics.space.md + 2, paddingVertical: metrics.space.sm + 2, gap: metrics.space.xs }}>
+    {lead ? <Text style={text(fonts.small, { color: colors.bubbleSelfInk, weight: "600", opacity: 0.72 })}>{lead}</Text> : null}
+    {content.trim() ? <MentionText content={content} mentions={mentions} self /> : null}
+    {truncated ? <Text style={text(fonts.tiny, { color: colors.bubbleSelfInk, opacity: 0.72 })}>内容过长 · 已截断</Text> : null}
+  </View>;
+  const column = <View style={{ alignSelf: "flex-end", alignItems: "flex-end", maxWidth: selfAvatar ? "100%" : "80%", flexShrink: 1,
+    gap: metrics.space.xs, marginTop: runEdges.first || selfAvatar ? 0 : -metrics.space.sm }}>
+    {toggle ? <Pressable onLongPress={toggle} delayLongPress={320} accessibilityHint={label}
+      accessibilityActions={[{ name: "longpress", label }]}
+      onAccessibilityAction={(event) => { if (event.nativeEvent.actionName === "longpress") toggle(); }}
+      style={({ pressed }) => ({ maxWidth: "100%", opacity: pressed ? 0.82 : 1 })}>
+      {bubble}
+    </Pressable> : bubble}
+    {meta}
+  </View>;
+  if (!selfAvatar) return column;
+  return <View style={{ flexDirection: "row", justifyContent: "flex-end", alignItems: "flex-start", gap: metrics.space.sm,
+    paddingLeft: metrics.space.xl + BUBBLE_AVATAR_SIZE, marginTop: runEdges.first ? 0 : -metrics.space.sm }}>
+    {column}
+    <View style={{ width: BUBBLE_AVATAR_SIZE, alignItems: "center" }}>{runEdges.first ? selfAvatar : null}</View>
+  </View>;
+}
+
+/** Round initial for people in group chats, sized like a Bot avatar in the bubble column. */
+export function InitialAvatar({ name, size = BUBBLE_AVATAR_SIZE }: { name: string; size?: number }) {
+  const colors = useCodexColors();
+  const fonts = useCodexFonts();
+  return <View importantForAccessibility="no-hide-descendants" style={{ width: size, height: size, borderRadius: size / 2,
+    alignItems: "center", justifyContent: "center", backgroundColor: colors.bgPill }}>
+    <Text style={text(fonts.small, { color: colors.text, weight: "700" })}>{Array.from(name.trim())[0] ?? "?"}</Text>
+  </View>;
+}

@@ -29,6 +29,8 @@ export declare class PlatformBotGroups {
     private run;
     private group;
     private eligibleMembers;
+    /** True when both accounts are active members of the same active shared group. */
+    sharesActiveGroup(accountId: string, otherAccountId: string): boolean;
     private membershipGroups;
     memberNodes(accountId: string): string[];
     private accountNode;

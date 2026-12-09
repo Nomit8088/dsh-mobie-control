@@ -84,6 +84,14 @@ export class PlatformBotGroups {
         AND json_extract(p.permissions_json,'$.multiUserGroups')=1 ORDER BY m.account_id`, group.node_id, group.group_id);
   }
 
+  /** True when both accounts are active members of the same active shared group. */
+  sharesActiveGroup(accountId: string, otherAccountId: string): boolean {
+    return this.store.db.prepare(`SELECT 1 FROM platform_bot_group_members a
+      JOIN platform_bot_group_members b ON b.group_id=a.group_id AND b.account_id=? AND b.status='active'
+      JOIN platform_bot_groups g ON g.group_id=a.group_id AND g.status='active'
+      WHERE a.account_id=? AND a.status='active' LIMIT 1`).get(otherAccountId, accountId) !== undefined;
+  }
+
   private membershipGroups(accountId: string): GroupRow[] {
     return this.all(`SELECT g.* FROM platform_bot_group_members m
       JOIN platform_bot_groups g ON g.group_id=m.group_id

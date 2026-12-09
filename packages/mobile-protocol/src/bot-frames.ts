@@ -164,7 +164,7 @@ import {
   isBotTurnSources,
 } from "./bot-turn-sources.ts";
 import {
-  BOT_CAP_GROUPS, BOT_GROUP_RPC_METHODS, checkBotGroupPushFrame, isBotGroupRpcMethod, isBotGroupsContext,
+  BOT_CAP_GROUPS, BOT_CAP_GROUP_SENDER_NAME, BOT_GROUP_RPC_METHODS, checkBotGroupPushFrame, isBotGroupRpcMethod, isBotGroupsContext,
   parseBotGroupRpcArgs, type BotGroupPushFrame, type BotGroupRpcArgsMap,
 } from "./bot-groups.ts";
 import { platformParseData } from "./platform-data.ts";
@@ -944,6 +944,7 @@ const checkBotContextV1: Check = v => {
     agentProfile,
     skills,
     groups,
+    groupSenderName,
     multiUserGroups,
     ...rest
   } = v as Record<string, unknown>;
@@ -967,6 +968,8 @@ const checkBotContextV1: Check = v => {
   if (Object.hasOwn(v, "agentProfile") && (agentProfile !== true || !context.negotiatedCaps.includes(BOT_CAP_AGENT_PROFILE))) return false;
   if (Object.hasOwn(v, "skills") && (!context.negotiatedCaps.includes(BOT_CAP_SKILLS) || !isBotSkillsContext(skills))) return false;
   if (Object.hasOwn(v, "groups") && (!context.negotiatedCaps.includes(BOT_CAP_GROUPS) || !isBotGroupsContext(groups))) return false;
+  if (Object.hasOwn(v, "groupSenderName") && (groupSenderName !== true || groups === undefined
+    || !context.negotiatedCaps.includes(BOT_CAP_GROUP_SENDER_NAME))) return false;
   if ((context.botId === BOT_SHARED_GROUP_ANCHOR) !== (multiUserGroups === true)) return false;
   if (Object.hasOwn(v, "multiUserGroups") && (multiUserGroups !== true || groups === undefined
     || !context.negotiatedCaps.includes(BOT_CAP_MULTI_USER_GROUPS))) return false;

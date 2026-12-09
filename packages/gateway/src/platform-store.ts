@@ -3,7 +3,7 @@ import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path
 import { DatabaseSync } from 'node:sqlite';
 import { PLATFORM_CLOCK_TOLERANCE_MS, platformInteger } from '@dsh-mobile/protocol';
 import { CONTROL_DELIVERY_SCHEMA, FIXED_DOMAIN_SCHEMA, HOST_ALIAS_SCHEMA, PHONE_ALIAS_SCHEMA, RESOURCE_SCHEMA } from './platform-control-schema.ts';
-import { AUTH_SCHEMA } from './platform-auth.ts';
+import { ACCOUNT_AVATAR_SCHEMA, ACCOUNT_AVATAR_TABLES, AUTH_SCHEMA } from './platform-auth.ts';
 import { CONTROL_SCHEMA } from './platform-control.ts';
 import { PlatformHttpError, platformId, requirePlatform } from './platform-common.ts';
 import { PLATFORM_VERSION_SCHEMA } from './platform-version-schema.ts';
@@ -27,7 +27,7 @@ import {
 } from './platform-bot-schema.ts';
 import { TRUST_SCHEMA, TRUST_TABLES } from './trust-authority.ts';
 
-const VERSION = 19;
+const VERSION = 20;
 const LEGACY_CONNECTION_DROP = `
   DROP TABLE IF EXISTS platform_connection_grants;
   DROP TABLE IF EXISTS platform_connection_attempts;
@@ -119,7 +119,8 @@ function checkSchema(db: DatabaseSync, id: number): 'empty' | 'ready' {
         && (version < 15 || hasTables(db, TRUST_TABLES))
         && (version < 16 || hasTables(db, BOT_MANAGEMENT_TABLES))
         && (version < 18 || hasTables(db, BOT_DSH_TABLES))
-        && (version < 19 || hasTables(db, BOT_SHARED_GROUP_TABLES))) return 'ready';
+        && (version < 19 || hasTables(db, BOT_SHARED_GROUP_TABLES))
+        && (version < 20 || hasTables(db, ACCOUNT_AVATAR_TABLES))) return 'ready';
     }
   }
   if (version === 0 && app === 0 && !db.prepare('SELECT 1 FROM sqlite_schema LIMIT 1').get()) return 'empty';
@@ -223,7 +224,7 @@ export class PlatformStore {
         requirePlatform(platformInteger(now), 'auth/time-untrusted');
         db.exec(CORE_SCHEMA + AUTH_SCHEMA + CONTROL_SCHEMA + FIXED_DOMAIN_SCHEMA + PLATFORM_VERSION_SCHEMA
           + CONTROL_DELIVERY_SCHEMA + RESOURCE_SCHEMA + HOST_ALIAS_SCHEMA + OVERLAY_SCHEMA + PHONE_ALIAS_SCHEMA
-          + PUSH_SCHEMA + NAS_SCHEMA + WEBHOOK_SCHEMA + BOT_SCHEMA + PERSONAL_BOT_SCHEMA + TRUST_SCHEMA + BOT_DSH_SCHEMA + BOT_SHARED_GROUP_SCHEMA);
+          + PUSH_SCHEMA + NAS_SCHEMA + WEBHOOK_SCHEMA + BOT_SCHEMA + PERSONAL_BOT_SCHEMA + TRUST_SCHEMA + BOT_DSH_SCHEMA + BOT_SHARED_GROUP_SCHEMA + ACCOUNT_AVATAR_SCHEMA);
         db.prepare('INSERT INTO platform_meta VALUES (1, ?, 1, ?, ?)').run(witness.issuer, now, this.origin);
         db.exec(`PRAGMA user_version=${VERSION}; PRAGMA application_id=${APPLICATION_ID};`);
       }
@@ -250,6 +251,7 @@ export class PlatformStore {
       if (version < 17) db.exec(LEGACY_CONNECTION_DROP);
       if (version < 18) db.exec(BOT_DSH_SCHEMA);
       if (version < 19) db.exec(BOT_SHARED_GROUP_SCHEMA);
+      if (version < 20) db.exec(ACCOUNT_AVATAR_SCHEMA);
       if (version < VERSION) db.exec(`PRAGMA user_version=${VERSION};`);
       this.issuer = meta.issuer;
       this.sample(meta.trusted_now);

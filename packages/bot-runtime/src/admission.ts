@@ -37,6 +37,7 @@ import {
   BOT_CHAT_ATTACHMENT_MIME_TYPES,
   BOT_DEFAULT_LIMITS,
   BOT_CAP_GROUPS,
+  BOT_CAP_GROUP_SENDER_NAME,
   BOT_CAP_MULTI_USER_GROUPS,
   BOT_SHARED_GROUP_ANCHOR,
   BOT_SHARED_GROUP_MAX_PER_ACCOUNT,
@@ -1533,6 +1534,9 @@ export class BotNodeHandshakeSession {
       if (admission.kind === "shared") return cap === BOT_CAP_CORE || cap === BOT_CAP_GROUPS || cap === BOT_CAP_MULTI_USER_GROUPS;
       if (cap === BOT_CAP_MULTI_USER_GROUPS) return false;
       if (cap === BOT_CAP_GROUPS) return Boolean(admission.localBot.ownerAccountId === lease.accountId && scope.allowedModels.length);
+      if (cap === BOT_CAP_GROUP_SENDER_NAME) {
+        return this.#offeredCaps.includes(BOT_CAP_GROUPS) && Boolean(admission.localBot.ownerAccountId === lease.accountId && scope.allowedModels.length);
+      }
       if (cap === BOT_CAP_PERSONAL_SETTINGS) return true;
       if (cap === BOT_CAP_MEMORY) return true;
       if (cap === BOT_CAP_THREADS) return true;
@@ -1580,6 +1584,7 @@ export class BotNodeHandshakeSession {
         enabled: true as const, maxGroupsPerAccount: admission.kind === "shared" ? BOT_SHARED_GROUP_MAX_PER_ACCOUNT : BOT_GROUP_MAX_GROUPS_PER_ACCOUNT,
         maxBotsPerGroup: BOT_GROUP_MAX_BOTS, maxChainReplies: BOT_GROUP_MAX_CHAIN_REPLIES,
       } } : {}),
+      ...(negotiatedCaps.includes(BOT_CAP_GROUPS) && negotiatedCaps.includes(BOT_CAP_GROUP_SENDER_NAME) ? { groupSenderName: true as const } : {}),
       ...(admission.kind === "shared" ? { multiUserGroups: true as const } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_GOOGLE_CONNECTION) ? { googleConnection: true as const } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_CLI_CONNECTORS) && this.cliConnectors ? { cliConnectors: this.cliConnectors } : {}),
