@@ -59,6 +59,7 @@ function blockContent(
   fontScale: number,
   linksEnabled: boolean,
   onCopyCode?: (code: string) => void,
+  selectable = true,
 ): ReactNode[] {
   return nodes.map((node, index) => {
     const key = `${node.type}:${String(index)}`;
@@ -69,7 +70,7 @@ function blockContent(
       return (
         <Text
           key={key}
-          selectable
+          selectable={selectable}
           accessibilityRole={heading ? "header" : undefined}
           style={text(size, { color: colors.text, weight: heading ? "700" : "400", lineHeight: Math.round(size * 1.5) })}
         >
@@ -81,7 +82,7 @@ function blockContent(
       return <CodeBlock key={key} language={node.language ?? ""} code={node.content} onCopy={onCopyCode} />;
     }
     if (node.type === "quote") {
-      return <View key={key} style={{ borderLeftWidth: 3, borderLeftColor: colors.borderStrong, paddingLeft: metrics.space.md, gap: metrics.space.sm, minWidth: 0 }}>{blockContent(node.children, colors, fonts, fontScale, linksEnabled, onCopyCode)}</View>;
+      return <View key={key} style={{ borderLeftWidth: 3, borderLeftColor: colors.borderStrong, paddingLeft: metrics.space.md, gap: metrics.space.sm, minWidth: 0 }}>{blockContent(node.children, colors, fonts, fontScale, linksEnabled, onCopyCode, selectable)}</View>;
     }
     if (node.type === "rule") return <View key={key} style={{ height: 1, backgroundColor: colors.border, marginVertical: metrics.space.xs }} />;
     if (node.type === "list") {
@@ -92,7 +93,7 @@ function blockContent(
               <Text style={text(fonts.body, { color: colors.textSecondary, lineHeight: Math.round(fonts.body * 1.53), minWidth: node.ordered ? 28 : 18, textAlign: "right" })}>
                 {item.checked !== undefined ? item.checked ? "☑" : "☐" : node.ordered ? `${String(node.start + itemIndex)}.` : "•"}
               </Text>
-              <View style={{ flex: 1, minWidth: 0, gap: metrics.space.sm }}>{blockContent(item.children, colors, fonts, fontScale, linksEnabled, onCopyCode)}</View>
+              <View style={{ flex: 1, minWidth: 0, gap: metrics.space.sm }}>{blockContent(item.children, colors, fonts, fontScale, linksEnabled, onCopyCode, selectable)}</View>
             </View>
           ))}
         </View>
@@ -105,7 +106,7 @@ function blockContent(
             <View key={String(rowIndex)} style={{ flexDirection: "row", backgroundColor: rowIndex === 0 ? colors.bgRow : colors.bgElevated }}>
               {row.map((cell, column) => (
                 <View key={String(column)} style={{ width: TABLE_COLUMN_WIDTH, padding: metrics.space.sm, borderTopWidth: rowIndex === 0 ? 0 : 1, borderTopColor: colors.border, borderLeftWidth: column === 0 ? 0 : 1, borderLeftColor: colors.border }}>
-                  <Text selectable style={text(fonts.small, { color: colors.text, weight: rowIndex === 0 ? "600" : "400", lineHeight: Math.round(fonts.small * 1.5), textAlign: node.alignments[column] ?? "left" })}>{inlineContent(cell, colors, fonts, linksEnabled)}</Text>
+                  <Text selectable={selectable} style={text(fonts.small, { color: colors.text, weight: rowIndex === 0 ? "600" : "400", lineHeight: Math.round(fonts.small * 1.5), textAlign: node.alignments[column] ?? "left" })}>{inlineContent(cell, colors, fonts, linksEnabled)}</Text>
                 </View>
               ))}
             </View>
@@ -116,14 +117,16 @@ function blockContent(
   });
 }
 
-export const MarkdownBlock = memo(function MarkdownBlock({ source, linksEnabled = true, onCopyCode }: {
+export const MarkdownBlock = memo(function MarkdownBlock({ source, linksEnabled = true, onCopyCode, selectable = true }: {
   source: string;
   linksEnabled?: boolean;
   onCopyCode?: ((code: string) => void) | undefined;
+  /** Off when a parent long-press reveals message actions, so text selection does not swallow the gesture. */
+  selectable?: boolean;
 }) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
   const fontScale = useCodexFontScale();
   const blocks = useMemo(() => parseMarkdown(source), [source]);
-  return <View style={{ alignSelf: "stretch", maxWidth: "100%", minWidth: 0, gap: metrics.space.md }}>{blockContent(blocks, colors, fonts, fontScale, linksEnabled, onCopyCode)}</View>;
+  return <View style={{ alignSelf: "stretch", maxWidth: "100%", minWidth: 0, gap: metrics.space.md }}>{blockContent(blocks, colors, fonts, fontScale, linksEnabled, onCopyCode, selectable)}</View>;
 });

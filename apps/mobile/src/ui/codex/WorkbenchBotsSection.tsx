@@ -87,7 +87,7 @@ export function WorkbenchBotsSection({
           onPress={() => void prefsStore?.setWorkbenchBotsCollapsed(!collapsed)}
           style={({ pressed }) => [styles.toggleBtn, { opacity: pressed ? 0.7 : 1 }]}
         >
-          <RotatingChevron expanded={!collapsed} collapsedDeg={0} expandedDeg={90} size={11} color={colors.textTertiary} />
+          <RotatingChevron expanded={!collapsed} size={11} color={colors.textTertiary} />
           <Text style={text(fonts.small, { color: colors.textSecondary, weight: "600" })}>Bots</Text>
           <Text style={text(fonts.tiny, { color: colors.textTertiary })}>{optedRows.length}</Text>
         </Pressable>

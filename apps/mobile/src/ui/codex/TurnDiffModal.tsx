@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { ActivityIndicator, Modal, Pressable, ScrollView, Text, View } from "react-native";
+import { ActivityIndicator, Modal, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import type { TurnDiffFile, TurnDiffPatch, TurnDiffSummary } from "@dsh-mobile/protocol";
 import type { DiffLineSelection, DiffQuotedLine } from "../../chat/diff-quote.ts";
 import type { PlatformBusinessStore } from "../../store/platform-business.ts";
@@ -8,9 +8,9 @@ import { screenEdges, useScreenInsets } from "../hooks/useScreenInsets.ts";
 import { useModalOrientation } from "../hooks/useScreenOrientation.ts";
 import { diffLanguageForPath, SYNTAX_COLORS, tokenizeCodeLine } from "./diff-highlight.ts";
 import { FileTypeBadge } from "./FileTypeBadge.tsx";
-import { CloseIcon } from "./icons.tsx";
 import { ActionButton, text } from "./Primitives.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
+import { TopBarBackButton } from "./TopBar.tsx";
 
 interface LineSelectionState {
   hunkIndex: number;
@@ -250,26 +250,12 @@ export function TurnDiffModal({
             paddingHorizontal: metrics.space.sm,
             paddingVertical: metrics.space.xs,
             gap: metrics.space.xs,
-            backgroundColor: colors.bgHeader,
-            borderBottomWidth: 1,
+            backgroundColor: colors.bg,
+            borderBottomWidth: StyleSheet.hairlineWidth,
             borderBottomColor: colors.border,
           }}
         >
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="关闭全屏差异"
-            onPress={onClose}
-            style={({ pressed }) => ({
-              width: 44,
-              height: 44,
-              borderRadius: 22,
-              alignItems: "center",
-              justifyContent: "center",
-              backgroundColor: pressed ? colors.bgRow : "transparent",
-            })}
-          >
-            <CloseIcon size={16} color={colors.text} />
-          </Pressable>
+          <TopBarBackButton close label="关闭全屏差异" onPress={onClose} />
           <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
             <Text accessibilityRole="header" numberOfLines={1} style={text(fonts.header, { color: colors.text, weight: "600" })}>
               {fileName}

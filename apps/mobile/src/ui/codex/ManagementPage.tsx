@@ -4,9 +4,10 @@ import { Pressable, ScrollView, StyleSheet, Text, View, useWindowDimensions, typ
 import { screenEdges, useScreenInsets } from "../hooks/useScreenInsets.ts";
 import { useLayoutFrame } from "../hooks/useLayoutFrame.ts";
 import { ToastHost } from "../components/ToastHost.tsx";
-import { ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, CloseIcon } from "./icons.tsx";
+import { ChevronDownIcon, ChevronRightIcon } from "./icons.tsx";
 import { Card, text } from "./Primitives.tsx";
 import { metrics, useCodexColors, useCodexFonts, useCodexFontScale } from "./tokens.ts";
+import { TopBar, TopBarBackButton, TopBarTitle } from "./TopBar.tsx";
 
 const PAGE_INSET = metrics.space.lg;
 const ROW_INSET = metrics.space.md;
@@ -26,20 +27,16 @@ export function ManagementPage({ title, onBack, close = false, trailing, footer,
   scroll?: boolean;
 }) {
   const colors = useCodexColors();
-  const fonts = useCodexFonts();
   const insets = useScreenInsets();
   const frame = useLayoutFrame();
   const body = columns && scroll && frame.twoColumns ? columnize(children) : children;
   return (
     <View style={{ flex: 1, backgroundColor: colors.bg, ...screenEdges(insets) }}>
-      <View style={{ minHeight: 55, flexDirection: "row", alignItems: "center", gap: 5, paddingHorizontal: metrics.space.sm,
-        paddingVertical: 3, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: colors.hairline }}>
-        <ManagementIconButton label={close ? "关闭" : "返回"} onPress={onBack}>
-          {close ? <CloseIcon size={16} color={colors.text} /> : <ChevronLeftIcon size={18} color={colors.text} />}
-        </ManagementIconButton>
-        <Text accessibilityRole="header" style={text(fonts.header, { color: colors.text, weight: "600", flex: 1 })}>{title}</Text>
+      <TopBar>
+        <TopBarBackButton close={close} onPress={onBack} />
+        <TopBarTitle title={title} titleLines={2} />
         {trailing}
-      </View>
+      </TopBar>
       {scroll ? <ScrollView ref={scrollRef} keyboardShouldPersistTaps="handled" {...scrollProps} style={{ flex: 1 }}
         contentContainerStyle={{ padding: PAGE_INSET, paddingBottom: metrics.space.xxl + (footer ? 0 : insets.bottom), gap: metrics.space.lg }}>
         {body}

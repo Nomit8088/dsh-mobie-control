@@ -3,7 +3,7 @@ import { AppState, BackHandler, Pressable, ScrollView, Text, View } from "react-
 import type { DeviceControlRequest, DeviceControlResource, DeviceControlSnapshot, DeviceGrantAction } from "../contracts/device-control.ts";
 import { useAppStore } from "../store/AppStoreProvider.tsx";
 import { describeError } from "../store/logic.ts";
-import { ChevronLeftIcon, ChevronRightIcon } from "../ui/codex/icons.tsx";
+import { ChevronRightIcon } from "../ui/codex/icons.tsx";
 import { ActionButton, text } from "../ui/codex/Primitives.tsx";
 import { useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
 import { ToastHost } from "../ui/components/ToastHost.tsx";
@@ -11,6 +11,7 @@ import { useLayoutFrame } from "../ui/hooks/useLayoutFrame.ts";
 import { screenEdges, useScreenInsets } from "../ui/hooks/useScreenInsets.ts";
 import { ControlBody, ControlList, ControlNote, ControlRow, ControlSearch, ControlSection, ControlToggle } from "./device-control-components.tsx";
 import { ACTION_LABELS, CAPABILITY_LABELS, CATEGORY_CAPABILITIES, CATEGORY_LABELS, actionSummary, activeRequest, approveRequest, categoryAuthorizationCount, categoryResources, changeGrantAction, grantDraft, pendingRequests, requestApprovalProblem, resourceAuthorization, selectionConfirmationKey, systemPermissionView, taskStateLabel, type ResourceCategory } from "./device-control-model.ts";
+import { TopBar, TopBarBackButton, TopBarTitle } from "../ui/codex/TopBar.tsx";
 
 const REQUEST_STATES = { pending: "待授权", approved: "已批准", denied: "已拒绝", cancelled: "已取消", expired: "已到期", superseded: "已被新选择替代" };
 type PageData =
@@ -25,7 +26,6 @@ type Page = PageData & { key: string };
 
 export function DeviceControlScreen() {
   const colors = useCodexColors();
-  const fonts = useCodexFonts();
   const insets = useScreenInsets();
   const api = useAppStore((state) => state.deps.deviceControl);
   const storeBack = useAppStore((state) => state.back);
@@ -335,11 +335,11 @@ export function DeviceControlScreen() {
     </PageScroll>;
   }
   return <View style={{ flex: 1, backgroundColor: colors.bg, ...screenEdges(insets) }}>
-    <View style={{ flexDirection: "row", alignItems: "center", paddingHorizontal: 12, paddingVertical: 8, borderBottomWidth: 1, borderBottomColor: colors.hairline, gap: 8 }}>
-      <Pressable accessibilityRole="button" accessibilityLabel={pages.length > 1 ? "返回上一级" : "返回设置"} onPress={back} style={{ minWidth: 44, minHeight: 44, alignItems: "center", justifyContent: "center" }}><ChevronLeftIcon size={20} color={colors.text} /></Pressable>
-      <Text accessibilityRole="header" numberOfLines={2} style={text(fonts.header, { color: colors.text, weight: "600", flex: 1, lineHeight: Math.round(fonts.header * 1.4) })}>{title}</Text>
+    <TopBar>
+      <TopBarBackButton label={pages.length > 1 ? "返回上一级" : "返回设置"} onPress={back} />
+      <TopBarTitle title={title} titleLines={2} />
       <ActionButton label={busy("refresh") ? "刷新中" : "刷新"} disabled={busy("refresh")} onPress={() => void run("refresh", async () => { await reload(); })} />
-    </View>
+    </TopBar>
     {error && snapshot ? <View style={{ padding: 12 }}><ControlBody muted>{error}。当前状态未知，请刷新后再保存。</ControlBody></View> : null}
     <View key={page.key} style={{ flex: 1 }}>{content}</View>{footer}<ToastHost bottomOffset={insets.bottom + 72} />
   </View>;

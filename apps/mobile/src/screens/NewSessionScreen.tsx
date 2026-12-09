@@ -16,19 +16,20 @@ import { useAppStore } from "../store/AppStoreProvider.tsx";
 import type { PlatformBusinessState, PlatformBusinessStore } from "../store/platform-business.ts";
 import { platformScopeMatches } from "../store/platform-scope.ts";
 import { AttachmentDock } from "../ui/codex/AttachmentDock.tsx";
-import { CodexComposer, ComposerIconButton } from "../ui/codex/Composer.tsx";
+import { CodexComposer } from "../ui/codex/Composer.tsx";
 import { ActionButton, Hint, Pill, text } from "../ui/codex/Primitives.tsx";
 import { SessionCommandPicker, type SessionCommandTab } from "../ui/codex/SessionCommandPicker.tsx";
 import { SessionModelPicker, modelEffortLabel } from "../ui/codex/SessionModelPicker.tsx";
 import { PermissionPresetIcon, SessionPermissionPicker, SessionPresetPicker } from "../ui/codex/SessionPermissionPicker.tsx";
 import { isHighRiskPermissionPreset, permissionOptionLabel, presetOptionLabel } from "../ui/codex/session-permissions.ts";
 import { CodexSheet, SheetRow } from "../ui/codex/Sheet.tsx";
-import { CameraIcon, ChevronLeftIcon, ChevronRightIcon, CloseIcon, FileIcon, GalleryIcon, SparkIcon } from "../ui/codex/icons.tsx";
+import { CameraIcon, ChevronRightIcon, CloseIcon, FileIcon, GalleryIcon, SparkIcon } from "../ui/codex/icons.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
 import { ToastHost } from "../ui/components/ToastHost.tsx";
 import { KeyboardViewport } from "../ui/hooks/KeyboardViewport.tsx";
 import { MessageColumn } from "../ui/hooks/MessageColumn.tsx";
 import { screenEdges, useScreenInsets } from "../ui/hooks/useScreenInsets.ts";
+import { TopBar, TopBarBackButton, TopBarTitle } from "../ui/codex/TopBar.tsx";
 
 const EMPTY_DRAFT: NewSessionDraft = { text: "", attachments: [] };
 type Catalog<T> = { items?: T; loading?: boolean; error?: string };
@@ -371,13 +372,10 @@ export function NewSessionScreen({ business, state, target, computerTitle, onCha
   };
 
   return <View style={{ flex: 1, backgroundColor: colors.bg, ...screenEdges(insets) }}>
-    <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm, paddingHorizontal: metrics.space.sm, paddingBottom: metrics.space.sm }}>
-      <ComposerIconButton label="返回会话列表" onPress={close} disabled={busy}><ChevronLeftIcon color={colors.text} /></ComposerIconButton>
-      <View style={{ flex: 1, minWidth: 0 }}>
-        <Text accessibilityRole="header" style={text(fonts.header, { color: colors.text, weight: "600" })}>新建会话</Text>
-        <Text numberOfLines={1} style={muted}>{computerTitle || target.hostLabel}</Text>
-      </View>
-    </View>
+    <TopBar style={{ marginBottom: metrics.space.sm }}>
+      <TopBarBackButton label="返回会话列表" onPress={close} disabled={busy} />
+      <TopBarTitle title="新建会话" subtitle={computerTitle || target.hostLabel} />
+    </TopBar>
     {hasWorkspaceCap && <Pressable accessibilityRole="button" accessibilityLabel={`工作区，${currentWorkspaceLabel}`}
       accessibilityState={{ disabled: workspaceLocked }} disabled={workspaceLocked}
       onPress={() => selectSheet("workspace")}

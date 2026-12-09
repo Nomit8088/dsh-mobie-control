@@ -1,6 +1,6 @@
 import { CAP_ATTACHMENT, CAP_DEV_PREVIEW, CAP_SESSION_QUEUE, CAP_PLATFORM_SESSION_ACCESS, CAP_SESSION_ATTACHMENT, CAP_SESSION_REFERENCES, CAP_SESSION_TURN_DIFF, CAP_WORKSPACE_GIT_DIFF, CAP_WORKSPACE_TREE, GOAL_MAX_OBJECTIVE_CHARS, utf8, type SessionGoalAction, type DeliverableTarget, type HostCommandSummary, type HostSkillSummary, type ImageMediaType, type ModelSelection, type QuestionItem, type SessionJob, type SessionRecord, type SessionSubagent, type TurnDiffSummary, type WorkspaceTreeEntry } from "@dsh-mobile/protocol";
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
-import { Alert, Animated, AppState, Easing, FlatList, Keyboard, Pressable, Share, Text, TextInput, View } from "react-native";
+import { Alert, Animated, AppState, Easing, FlatList, Keyboard, Pressable, Share, StyleSheet, Text, TextInput, View } from "react-native";
 
 import { getNativeModule } from "../../modules/dsh-mobile-native/index.ts";
 import { DEFAULT_ATTACHMENT_LIMITS } from "../attachments/limits.ts";
@@ -34,6 +34,7 @@ import { AttachmentDock } from "../ui/codex/AttachmentDock.tsx";
 import { copyOrShareText } from "../ui/codex/copy-text.ts";
 import { DeliverablePreviewModal } from "../ui/codex/DeliverablePreview.tsx";
 import { ChatRow, CompactionStatusRow } from "../ui/codex/ChatRows.tsx";
+import { messageRunEdges, transcriptRunRole } from "../chat/message-runs.ts";
 import { ChatTurnScrubber } from "../ui/codex/ChatTurnScrubber.tsx";
 import { FileTypeBadge } from "../ui/codex/FileTypeBadge.tsx";
 import { activeTurnIndexFromVisibleRows, extractTurnAnchors, type TurnAnchor } from "../ui/codex/turn-scrubber-model.ts";
@@ -48,7 +49,7 @@ import { buildScreenshotDraftPrompt } from "../dev-preview/policy.ts";
 import type { OfflineOutboxItem } from "../store/platform-outbox.ts";
 import { CodexComposer, ComposerIconButton } from "../ui/codex/Composer.tsx";
 import { ComposerSuggestions, type ComposerSuggestion } from "../ui/codex/ComposerSuggestions.tsx";
-import { CameraIcon, ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, CloseIcon, FileIcon, GalleryIcon, RefreshIcon, SparkIcon, StopIcon } from "../ui/codex/icons.tsx";
+import { CameraIcon, ChevronDownIcon, ChevronRightIcon, CloseIcon, FileIcon, GalleryIcon, RefreshIcon, SparkIcon, StopIcon } from "../ui/codex/icons.tsx";
 import { ActionButton, Badge, Card, Pill, text } from "../ui/codex/Primitives.tsx";
 import { SessionCommandPicker } from "../ui/codex/SessionCommandPicker.tsx";
 import { modelEffortLabel, SessionModelPicker } from "../ui/codex/SessionModelPicker.tsx";
@@ -90,6 +91,7 @@ import {
   type Sheet,
   type SubagentDetailState,
 } from "./platform-chat/types.ts";
+import { TopBarBackButton } from "../ui/codex/TopBar.tsx";
 
 const noOutboxSub = () => () => {};
 const EMPTY_OUTBOX_SNAPSHOT = { revision: 0, totalItems: 0 } as const;
@@ -321,6 +323,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
   const chatForRows = state.chat ?? fallbackChat;
   const rows = useMemo(() => chatForRows === null ? [] : transcriptRows(rowsCache.getRows(chatForRows, [], owner), chatForRows.turnForkPoints,
     state.caps.includes(CAP_SESSION_TURN_DIFF) ? chatForRows.turnDiffMarkers : undefined), [chatForRows, owner, rowsCache, state.caps]);
+  const runRoles = useMemo(() => rows.map(transcriptRunRole), [rows]);
   const pendingCompaction = business.getPendingCompaction();
   const compactCommand = pendingCompaction && chatForRows ? findCompactionCommand(chatForRows.items, pendingCompaction.afterSeq) : undefined;
   const pendingCompactId = pendingCompaction?.operationId;
@@ -1881,11 +1884,10 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
       paddingRight: metrics.space.sm + landscapeSide.paddingRight,
       paddingTop: headerPadding + (frame.landscape ? edges.paddingTop : 0), paddingBottom: headerPadding,
       flexDirection: "row", alignItems: "center", gap: metrics.space.xs,
-      backgroundColor: quietLandscapeHeader ? colors.bg : colors.bgHeader,
-      borderBottomWidth: quietLandscapeHeader ? 0 : 1, borderBottomColor: colors.border }}>
-      <ComposerIconButton label="返回会话列表" onPress={() => { speechRef.current?.cancel(); Keyboard.dismiss(); onBack(); }}>
-        <ChevronLeftIcon size={18} color={colors.text} />
-      </ComposerIconButton>
+      // Same surface as the status bar and canvas, so the system bar and title bar read as one band.
+      backgroundColor: colors.bg,
+      borderBottomWidth: quietLandscapeHeader ? 0 : StyleSheet.hairlineWidth, borderBottomColor: colors.border }}>
+      <TopBarBackButton label="返回会话列表" onPress={() => { speechRef.current?.cancel(); Keyboard.dismiss(); onBack(); }} />
       {compactHeader ? null : <SessionAvatar status={avatarStatus} motion={{
         idle: avatarStatus === "idle" || avatarStatus === "completed",
         thinking: avatarStatus === "thinking",
@@ -1949,12 +1951,12 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
         ListHeaderComponent={pendingHeader}
         ListFooterComponent={state.chat?.hasMore || olderLoading ? <ActionButton label={olderLoading ? "正在加载更早的消息…" : "加载更早的消息"}
           variant="secondary" disabled={busy || olderLoading} onPress={loadOlder} /> : undefined}
-        renderItem={({ item }) => item.kind === "turnDiff" ? <TurnDiffPanel business={business} sessionId={sessionId} eventSeq={item.eventSeq}
+        renderItem={({ item, index }) => item.kind === "turnDiff" ? <TurnDiffPanel business={business} sessionId={sessionId} eventSeq={item.eventSeq}
           onOpenFullScreen={(summary, fileIndex) => {
             Keyboard.dismiss();
             setDiffModal({ kind: "turn", eventSeq: item.eventSeq, summary, initialIndex: fileIndex });
           }} /> :
-          <ChatRow row={item} expandedTools={expandedTools} onToggleTools={toggleTools}
+          <ChatRow row={item} expandedTools={expandedTools} onToggleTools={toggleTools} runEdges={messageRunEdges(runRoles, index, true)}
           compactionOutcomeUnknown={pendingCompaction?.status === "unknown" && item.kind === "item" && item.item.id === compactCommand?.id}
           onOpenTool={openTool} onOpenReasoning={openReasoning} onCopyText={copyText}
           onQuoteMessage={canWrite && draftReady ? quoteMessage : undefined}

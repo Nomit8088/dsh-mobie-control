@@ -20,13 +20,14 @@ import { ManagementIconButton } from "../ui/codex/ManagementPage.tsx";
 import { MarkdownBlock } from "../ui/codex/MarkdownBlock.tsx";
 import { ActionButton, Hint, text } from "../ui/codex/Primitives.tsx";
 import { CodexSheet, SheetRow } from "../ui/codex/Sheet.tsx";
-import { ArrowUpIcon, ChevronLeftIcon, ChevronRightIcon, FileIcon, GalleryIcon, GearIcon, LaptopIcon, PlusIcon, StopIcon } from "../ui/codex/icons.tsx";
+import { ArrowUpIcon, ChevronRightIcon, FileIcon, GalleryIcon, GearIcon, LaptopIcon, PlusIcon, StopIcon } from "../ui/codex/icons.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
 import { ToastHost } from "../ui/components/ToastHost.tsx";
 import { AppConnectionsModal } from "./AppConnectionsScreen.tsx";
 import { GROUP_ATTACHMENT_LABELS, useGroupAttachments } from "./useGroupAttachments.ts";
 import { KeyboardViewport } from "../ui/hooks/KeyboardViewport.tsx";
 import { screenEdges, useScreenInsets } from "../ui/hooks/useScreenInsets.ts";
+import { TopBar, TopBarBackButton, TopBarTitle } from "../ui/codex/TopBar.tsx";
 
 const NO_MEMBERS: readonly BotGroupBotView[] = [];
 
@@ -122,19 +123,15 @@ function GroupChat({ groupController, target, onBack, onSettings, onOpenDshRecei
   const error = active?.error ?? localError;
 
   return <View style={{ flex: 1, backgroundColor: colors.bg, ...screenEdges(insets) }}>
-    <View style={[styles.topbar, { borderBottomColor: colors.hairline }]}>
-      <ManagementIconButton label="返回" onPress={onBack}><ChevronLeftIcon size={20} color={colors.text} /></ManagementIconButton>
+    <TopBar>
+      <TopBarBackButton onPress={onBack} />
       <GroupAvatarStack members={members} size={24} />
-      <View style={{ flex: 1, minWidth: 0 }}>
-        <Text numberOfLines={1} accessibilityRole="header" style={text(fonts.title, { color: colors.text, weight: "700" })}>
-          {active?.sharedView?.title ?? active?.summary?.group.title ?? (target.shared ? "协作群" : "个人群")}
-        </Text>
-        <Text accessibilityLiveRegion="polite" style={text(fonts.tiny, { color: colors.textSecondary })}>{status}</Text>
-      </View>
+      <TopBarTitle title={active?.sharedView?.title ?? active?.summary?.group.title ?? (target.shared ? "协作群" : "个人群")}
+        subtitle={status} subtitleLive />
       <ManagementIconButton label="群聊设置" disabled={target.shared ? !active?.sharedView : !online} onPress={() => { Keyboard.dismiss(); onSettings(); }}>
         <GearIcon size={21} color={colors.text} />
       </ManagementIconButton>
-    </View>
+    </TopBar>
     <KeyboardViewport>
       {target.shared ? <View style={[styles.notice, { backgroundColor: colors.bgRow }]}>
         <Hint style={{ flex: 1 }}>多人共享群 · 仅使用群共享记忆与公共能力，不读取任何人的私人记忆与已连应用</Hint>
@@ -384,7 +381,6 @@ function GroupMemoryEvents({ group, message, onInspect, onUndo }: {
 }
 
 const styles = StyleSheet.create({
-  topbar: { borderBottomWidth: StyleSheet.hairlineWidth, minHeight: 54, flexDirection: "row", alignItems: "center", gap: metrics.space.xs, paddingHorizontal: metrics.space.xs },
   notice: { flexDirection: "row", alignItems: "center", gap: metrics.space.xs, paddingHorizontal: metrics.space.lg, paddingVertical: metrics.space.xs },
   wrap: { flexDirection: "row", flexWrap: "wrap" },
   timeline: { paddingHorizontal: metrics.space.lg, paddingVertical: metrics.space.lg, gap: metrics.space.md, alignSelf: "center", width: "100%", maxWidth: 780 },

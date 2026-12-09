@@ -10,7 +10,8 @@ const sourceRoot = new URL('../src/', import.meta.url);
 const screenUrl = new URL('screens/DeviceControlScreen.tsx', sourceRoot).href;
 const componentsUrl = new URL('screens/device-control-components.tsx', sourceRoot).href;
 const primitivesUrl = new URL('ui/codex/Primitives.tsx', sourceRoot).href;
-const realComponents = new Set([screenUrl, componentsUrl, primitivesUrl]);
+const topBarUrl = new URL('ui/codex/TopBar.tsx', sourceRoot).href;
+const realComponents = new Set([screenUrl, componentsUrl, primitivesUrl, topBarUrl]);
 const stub = 'device-control-test:';
 globalThis.__deviceControlPalette = { colors: codexColors('dark'), metrics };
 const hooks = registerHooks({
@@ -36,11 +37,11 @@ const hooks = registerHooks({
       const sources = {
         react: `export const useState = value => globalThis.__dc.useState(value); export const useRef = value => globalThis.__dc.useRef(value); export const useEffect = (fn,deps) => globalThis.__dc.useEffect(fn,deps); export const useCallback = (fn,deps) => globalThis.__dc.useCallback(fn,deps); export const Children = { toArray: value => Array.isArray(value) ? value.flat() : value == null || value === false ? [] : [value] };`,
         'react/jsx-runtime': `export const Fragment=Symbol.for('dc.fragment');export const jsx=(type,props,key)=>({type,props:props??{},key});export const jsxs=jsx;`,
-        'react-native': `export const View='View',Text='Text',Pressable='Pressable',ScrollView='ScrollView',TextInput='TextInput',FlatList='FlatList';export const StyleSheet={flatten:s=>Array.isArray(s)?Object.assign({},...s.filter(Boolean)):s};export const StatusBar={currentHeight:24};export const AppState={addEventListener:(_,fn)=>globalThis.__dc.listen('app',fn)};export const BackHandler={addEventListener:(_,fn)=>globalThis.__dc.listen('back',fn)};`,
+        'react-native': `export const View='View',Text='Text',Pressable='Pressable',ScrollView='ScrollView',TextInput='TextInput',FlatList='FlatList';export const StyleSheet={hairlineWidth:0.5,create:s=>s,flatten:s=>Array.isArray(s)?Object.assign({},...s.filter(Boolean)):s};export const StatusBar={currentHeight:24};export const AppState={addEventListener:(_,fn)=>globalThis.__dc.listen('app',fn)};export const BackHandler={addEventListener:(_,fn)=>globalThis.__dc.listen('back',fn)};`,
         store: `export const useAppStore=selector=>selector(globalThis.__dc.store);`,
         logic: `export const describeError=value=>value?.message??String(value);`,
         tokens: `export const metrics=globalThis.__deviceControlPalette.metrics;export const useCodexColors=()=>globalThis.__deviceControlPalette.colors;export const useCodexFonts=()=>globalThis.__deviceControlPalette.metrics.font;export const useCodexFontScale=()=>1;`,
-        icons: `export const ChevronLeftIcon='ChevronLeftIcon',ChevronRightIcon='ChevronRightIcon';`,
+        icons: `export const ChevronLeftIcon='ChevronLeftIcon',ChevronRightIcon='ChevronRightIcon',CloseIcon='CloseIcon';`,
         motion: `export const ScalePressable='Pressable';`,
         controls: `export const CodexSwitch=({accessibilityLabel,...props})=>({type:'Switch',props:{...props,accessibilityLabel}});`,
         toast: `export const ToastHost=()=>null;`,

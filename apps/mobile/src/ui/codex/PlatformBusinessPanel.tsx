@@ -379,7 +379,7 @@ export function PlatformBusinessPanel({ business, visible, computerTitle, render
           onPress={busy || !canOpen ? undefined : () => openSession(() => business.openPending(item), "暂时无法打开待处理事项")} />;
       })}
     </>}
-    <HomeSessionHeading title={found ? `搜索结果 · ${rows?.length ?? 0}` : rows ? `会话 · ${rows.length}` : "会话"}
+    <HomeSessionHeading title={found ? "搜索结果" : "会话"} count={found ? rows?.length ?? 0 : rows?.length}
       trailing={<View style={styles.sessionActions}>
         {groupedMode && workspaceGroups.some(group => group.sessions.length > 0) && (
           <Pressable
@@ -414,11 +414,11 @@ export function PlatformBusinessPanel({ business, visible, computerTitle, render
         }}><ScheduleIcon color={colors.textSecondary} /></IconAction>}
         <IconAction label="刷新会话" disabled={busy} onPress={() => run(refresh)}><RefreshIcon size={18} color={colors.textSecondary} /></IconAction>
         {canCreate && <ScalePressable accessibilityRole="button" accessibilityLabel="新建会话" accessibilityState={{ disabled: busy }}
-          disabled={busy} onPress={createSession} containerStyle={styles.createButton}
+          disabled={busy} onPress={createSession} containerStyle={styles.createButton} hitSlop={{ top: 2, bottom: 2 }}
           style={({ pressed }) => ({
-            minHeight: 44,
+            minHeight: 40,
             paddingHorizontal: metrics.space.md + 2,
-            borderRadius: 16,
+            borderRadius: 20,
             flexDirection: "row",
             alignItems: "center",
             justifyContent: "center",

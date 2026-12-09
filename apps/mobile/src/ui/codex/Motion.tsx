@@ -1,5 +1,5 @@
-import { useEffect, useRef, type ReactNode } from "react";
-import { Animated, Easing, Pressable, type PressableProps, type StyleProp, type ViewStyle } from "react-native";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { Animated, Easing, Pressable, View, type PressableProps, type StyleProp, type ViewStyle } from "react-native";
 import { useTheme } from "../../theme/ThemeProvider.tsx";
 import { ChevronDownIcon } from "./icons.tsx";
 
@@ -99,6 +99,48 @@ export function ScalePressable({
       </Pressable>
     </Animated.View>
   );
+}
+
+/**
+ * Hairline indeterminate progress track, e.g. under a chat title bar while the
+ * connection is being restored. With reduced motion it stays a static tinted line.
+ */
+export function IndeterminateBar({ active = true, color, trackColor, height = 2 }: {
+  active?: boolean;
+  color: string;
+  trackColor?: string | undefined;
+  height?: number;
+}) {
+  const { reduceMotion } = useTheme();
+  const [width, setWidth] = useState(0);
+  const progress = useRef(new Animated.Value(0)).current;
+  const animate = active && !reduceMotion && width > 0;
+
+  useEffect(() => {
+    if (!animate) {
+      progress.setValue(0);
+      return;
+    }
+    progress.setValue(0);
+    const loop = Animated.loop(Animated.timing(progress, {
+      toValue: 1,
+      duration: 1300,
+      easing: Easing.inOut(Easing.cubic),
+      useNativeDriver: true,
+      isInteraction: false,
+    }));
+    loop.start();
+    return () => loop.stop();
+  }, [animate, progress]);
+
+  if (!active) return null;
+  const segment = Math.max(48, Math.round(width * 0.32));
+  const translateX = progress.interpolate({ inputRange: [0, 1], outputRange: [-segment, width] });
+  return <View importantForAccessibility="no-hide-descendants" onLayout={({ nativeEvent }) => setWidth(nativeEvent.layout.width)}
+    style={{ height, overflow: "hidden", backgroundColor: trackColor ?? "transparent" }}>
+    {reduceMotion ? <View style={{ flex: 1, backgroundColor: color, opacity: 0.45 }} />
+      : <Animated.View style={{ width: segment, height, borderRadius: height / 2, backgroundColor: color, transform: [{ translateX }] }} />}
+  </View>;
 }
 
 export function PulseView({

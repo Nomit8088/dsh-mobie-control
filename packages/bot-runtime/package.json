@@ -1,7 +1,7 @@
 {
   "name": "@dsh-mobile/bot-runtime",
   "private": true,
-  "version": "0.0.0",
+  "version": "0.1.0",
   "type": "module",
   "description": "Standalone multi-tenant Personal Agent / Bot runtime for Cetus",
   "main": "./lib/index.js",

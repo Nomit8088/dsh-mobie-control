@@ -622,7 +622,7 @@ export function BotHomeSection({
                 >
                   <Text style={text(fonts.small, { color: colors.textSecondary, weight: "500" })}>我的 Bot</Text>
                   <Text style={text(fonts.tiny, { color: colors.textTertiary })}>{unpinnedBots.length}</Text>
-                  <RotatingChevron expanded={!botsCollapsed} collapsedDeg={0} expandedDeg={90} size={11} color={colors.textTertiary} />
+                  <RotatingChevron expanded={!botsCollapsed} size={11} color={colors.textTertiary} />
                   {quotaLabel ? (
                     <Text style={text(fonts.micro, { color: colors.textTertiary, marginLeft: "auto" })}>{quotaLabel}</Text>
                   ) : null}

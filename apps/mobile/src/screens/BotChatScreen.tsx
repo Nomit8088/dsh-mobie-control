@@ -63,7 +63,7 @@ import { saveBytesToPhone } from "../preview/save-to-phone.ts";
 import type { ViewerMode } from "../preview/viewer/model.ts";
 import { createNativeSpeechInput } from "../speech/native.ts";
 import { useAppStore } from "../store/AppStoreProvider.tsx";
-import { botAppearancePreference, botPrefKey } from "../store/bot-home-prefs.ts";
+import { botAppearancePreference, botPrefKey, botThreadSuggestionKey } from "../store/bot-home-prefs.ts";
 import type { BotLoadedDeliverable, BotStoreSnapshot } from "../store/bot-store.ts";
 import { isBotDshTool } from "../store/bot-dsh-view.ts";
 import { resolveBotAppearance } from "../theme/bot-appearance.ts";
@@ -103,7 +103,6 @@ import {
   AlertCircleIcon,
   ChatBubbleIcon,
   ChevronDownIcon,
-  ChevronLeftIcon,
   ChevronRightIcon,
   ClockIcon,
   CloseIcon,
@@ -134,6 +133,7 @@ import { AppConnectionsModal, BotConnectorSettingsRows, type BotConnectorRoute }
 import { BotMemoryScreen } from "./BotMemoryScreen.tsx";
 import { BotSkillsScreen } from "./BotSkillsScreen.tsx";
 import { PersonalBotSettings } from "./PersonalBotSettings.tsx";
+import { TopBarBackButton } from "../ui/codex/TopBar.tsx";
 
 export interface BotChatScreenProps {
   nodeId: string;
@@ -329,8 +329,6 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
   const [modelPickerContext, setModelPickerContext] = useState<BotContextV1 | null>(null);
   const [schedulesOpen, setSchedulesOpen] = useState(false);
   const [threadsOpen, setThreadsOpen] = useState(false);
-  /** Topic-switch suggestions the user used or dismissed on this page (by assistant message ID). */
-  const [dismissedSuggestions, setDismissedSuggestions] = useState<ReadonlySet<string>>(() => new Set());
   const [memoryScreen, setMemoryScreen] = useState<{ visible: boolean; scope: BotMemoryScope }>({
     visible: false,
     scope: "account",
@@ -644,6 +642,14 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
     () => botThreadCapsuleView(active?.threads ?? [], active?.activeThreadId ?? active?.context?.threadId),
     [active?.threads, active?.activeThreadId, active?.context?.threadId],
   );
+  // Used or dismissed suggestions are remembered per account on this phone, so they stay hidden after restarts.
+  // The page-local set covers the moment before the write lands and phones without a prefs scope.
+  const [pageDismissedSuggestions, setPageDismissedSuggestions] = useState<ReadonlySet<string>>(() => new Set());
+  const dismissedSuggestions = useMemo(() => {
+    const prefix = `${currentBotKey}:`;
+    const stored = prefs.dismissedThreadSuggestions.filter(key => key.startsWith(prefix)).map(key => key.slice(prefix.length));
+    return new Set([...stored, ...pageDismissedSuggestions]);
+  }, [currentBotKey, pageDismissedSuggestions, prefs.dismissedThreadSuggestions]);
   const threadSuggestion = useMemo(
     () => botThreadSuggestionTarget(active?.messages ?? [], {
       hidden: !supportsThreads || !isConnected || offlineReadOnly || revoked || isStreaming,
@@ -652,8 +658,9 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
     [active?.messages, supportsThreads, isConnected, offlineReadOnly, revoked, isStreaming, dismissedSuggestions],
   );
   const dismissThreadSuggestion = useCallback((messageId: string) => {
-    setDismissedSuggestions(previous => new Set(previous).add(messageId));
-  }, []);
+    setPageDismissedSuggestions(previous => new Set(previous).add(messageId));
+    void prefsStore?.dismissThreadSuggestion(botThreadSuggestionKey(currentBotKey, messageId)).catch(() => {});
+  }, [currentBotKey, prefsStore]);
   const openThreadsSheet = useCallback(() => {
     Keyboard.dismiss();
     setThreadsOpen(true);
@@ -670,14 +677,15 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
       if (prefilled) updateDraft(target.triggerText);
       showToast(`已切换到新话题「${target.title}」${prefilled ? "，原问题已填入输入框" : ""}`, "success");
     } catch (err) {
-      setDismissedSuggestions(previous => {
+      setPageDismissedSuggestions(previous => {
         const next = new Set(previous);
         next.delete(target.messageId);
         return next;
       });
+      void prefsStore?.restoreThreadSuggestion(botThreadSuggestionKey(currentBotKey, target.messageId)).catch(() => {});
       showToast(err instanceof Error ? err.message : "创建话题失败", "error");
     }
-  }, [botStore, dismissThreadSuggestion, showToast, updateDraft]);
+  }, [botStore, currentBotKey, dismissThreadSuggestion, prefsStore, showToast, updateDraft]);
 
   // First-chat persona quick picks: read the stored preset once per connection while the
   // owner's personal transcript is empty; the row renders only after the read says `default`.
@@ -1050,18 +1058,11 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
 
     return (
       <View style={[styles.screen, { backgroundColor: colors.bg, ...screenEdges(insets) }]}>
-        <View style={[styles.header, { backgroundColor: colors.bgHeader, borderBottomColor: colors.border }]}>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="返回首页"
-            onPress={back}
-            style={({ pressed }) => [styles.headerBtn, { backgroundColor: pressed ? colors.bgRow : "transparent" }]}
-          >
-            <ChevronLeftIcon size={18} color={colors.text} />
-          </Pressable>
+        <View style={[styles.header, { backgroundColor: colors.bg, borderBottomColor: colors.border }]}>
+          <TopBarBackButton label="返回首页" onPress={back} />
           <BotAvatar avatar={avatar} accessory={accessory} name={title} size={36} />
           <View style={styles.headerTitleBox}>
-            <Text accessibilityRole="header" numberOfLines={1} style={text(fonts.title, { color: colors.text, weight: "600" })}>
+            <Text accessibilityRole="header" numberOfLines={1} style={text(fonts.header, { color: colors.text, weight: "600" })}>
               {title}
             </Text>
             <Text numberOfLines={1} style={text(fonts.micro, { color: colors.textSecondary })}>
@@ -1253,14 +1254,14 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
     }
     if (item.kind === "streaming" && active?.streaming) {
       return (
-        <View style={{ alignSelf: "flex-start", width: "94%", gap: metrics.space.xs }}>
+        <View style={{ alignSelf: "stretch", gap: metrics.space.xs }}>
           <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm }}>
             {identity.avatar}
             <Text style={text(fonts.small, { color: colors.textSecondary, weight: "600", flexShrink: 1 })}>
               {identity.name}
             </Text>
           </View>
-          <View style={[styles.streamingBox, { borderColor: colors.borderStrong, backgroundColor: colors.bg }]}>
+          <View style={styles.streamingBox}>
             <BotToolCallGroup turnId={active.streaming.turnId}
               tools={active.streaming.tools.filter(tool => dshAuthorized || !isBotDshTool(tool.toolName))} />
             {streamingHasComputerActivity && active.computer ? (() => {
@@ -1296,11 +1297,11 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
                 onPress={() => setReasoningSheet(active.streaming?.reasoning ?? null)}
                 style={({ pressed }) => [
                   styles.reasoningBtn,
-                  { backgroundColor: colors.bgElevated, borderColor: colors.border, opacity: pressed ? 0.75 : 1 },
+                  { backgroundColor: colors.bgRow, opacity: pressed ? 0.75 : 1 },
                 ]}
               >
                 <ThinkIcon size={15} color={colors.textSecondary} />
-                <Text style={text(fonts.small, { color: colors.textSecondary, weight: "500", flex: 1 })}>
+                <Text style={text(fonts.small, { color: colors.textSecondary, weight: "500" })}>
                   深度思考 · 点击查看
                 </Text>
                 <ChevronRightIcon size={11} color={colors.textTertiary} />
@@ -1365,7 +1366,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
           <Pressable key={`${receipt.hostId}:${receipt.sessionId}:${index}`} accessibilityRole="button"
             accessibilityLabel={`在工作台打开 ${receipt.hostName} 的会话`}
             onPress={() => { Keyboard.dismiss(); onOpenDshReceipt(receipt); }}
-            style={({ pressed }) => [styles.reasoningBtn, { backgroundColor: colors.bgElevated,
+            style={({ pressed }) => [styles.receiptCard, { backgroundColor: colors.bgElevated,
               borderColor: colors.border, opacity: pressed ? 0.75 : 1 }]}>
             <LaptopIcon size={16} color={colors.textSecondary} />
             <View style={{ flex: 1, gap: 2 }}>
@@ -1515,19 +1516,8 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
 
   return (
     <View style={[styles.screen, { backgroundColor: colors.bg, ...screenEdges(insets) }]}>
-      <View style={[styles.header, { backgroundColor: colors.bgHeader, borderBottomColor: colors.border }]}>
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="返回首页"
-          onPress={() => {
-            speechSession.cancel();
-            Keyboard.dismiss();
-            back();
-          }}
-          style={({ pressed }) => [styles.headerBtn, { backgroundColor: pressed ? colors.bgRow : "transparent" }]}
-        >
-          <ChevronLeftIcon size={18} color={colors.text} />
-        </Pressable>
+      <View style={[styles.header, { backgroundColor: colors.bg, borderBottomColor: colors.border }]}>
+        <TopBarBackButton label="返回首页" onPress={() => { speechSession.cancel(); Keyboard.dismiss(); back(); }} />
 
         <ChatAvatar signals={{
           idle: botStatus.tone === "online" && !active?.inFlightRequest,
@@ -1538,7 +1528,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
         </ChatAvatar>
 
         <View style={styles.headerTitleBox}>
-          <Text accessibilityRole="header" numberOfLines={1} style={text(fonts.title, { color: colors.text, weight: "600" })}>
+          <Text accessibilityRole="header" numberOfLines={1} style={text(fonts.header, { color: colors.text, weight: "600" })}>
             {title}
           </Text>
           <View style={styles.headerMeta}>
@@ -1602,7 +1592,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
                 </PulseView>
                 {dotColor ? (
                   <PulseView active={computerCapsule.pulse} minOpacity={0.3} duration={750} style={styles.computerDotWrap}>
-                    <View style={[styles.computerDot, { backgroundColor: dotColor, borderColor: colors.bgHeader }]} />
+                    <View style={[styles.computerDot, { backgroundColor: dotColor, borderColor: colors.bg }]} />
                   </PulseView>
                 ) : null}
               </Pressable>
@@ -2567,21 +2557,27 @@ const styles = StyleSheet.create({
     alignItems: "center",
     gap: metrics.space.sm,
   },
+  // Matches finished replies in ChatRows: content sits on the canvas without a bubble frame.
   streamingBox: {
-    paddingHorizontal: metrics.space.lg,
-    paddingVertical: metrics.space.md,
-    borderRadius: 18,
-    borderBottomLeftRadius: 4,
-    borderWidth: 1,
     gap: metrics.space.sm,
   },
   reasoningBtn: {
+    minHeight: 44,
+    alignSelf: "flex-start",
+    flexDirection: "row",
+    alignItems: "center",
+    gap: metrics.space.sm,
+    paddingHorizontal: metrics.space.md,
+    borderRadius: 22,
+  },
+  receiptCard: {
     minHeight: 44,
     flexDirection: "row",
     alignItems: "center",
     gap: metrics.space.sm,
     paddingHorizontal: metrics.space.md,
-    borderRadius: 10,
+    paddingVertical: metrics.space.sm,
+    borderRadius: 12,
     borderWidth: 1,
   },
   resumeNotice: {

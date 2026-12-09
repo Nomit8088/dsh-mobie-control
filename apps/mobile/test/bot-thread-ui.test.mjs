@@ -14,6 +14,7 @@ import { BOT_CAP_THREAD_SUGGEST, botMainThreadId } from "@dsh-mobile/protocol";
 import { codexColors, metrics } from "../src/ui/codex/palette.ts";
 import { botThreadCapsuleView, botThreadSuggestionTarget } from "../src/ui/codex/bot-thread-view.ts";
 import { BOT_CLIENT_CAPS } from "../src/transport/bot-connection.ts";
+import { botPrefKey, botThreadSuggestionKey, createBotHomePrefsStore } from "../src/store/bot-home-prefs.ts";
 
 const readSource = path => readFileSync(new URL(`../src/${path}`, import.meta.url), "utf8");
 const chatSource = readSource("screens/BotChatScreen.tsx");
@@ -141,4 +142,53 @@ test("chat page drops the thread bar and wires the capsule, sheet and suggestion
   assert.match(sheetSource, /handleCreate\(undefined\)/);
   assert.match(sheetSource, /命名后新建/);
   assert.match(sheetSource, /"清空当前上下文"/);
+});
+
+test("used or dismissed suggestions persist per account and Bot across restarts", async () => {
+  const map = new Map();
+  const storage = { get: async key => map.get(key) ?? null, set: async (key, value) => { map.set(key, value); }, delete: async key => { map.delete(key); } };
+  const scope = { platformOrigin: "https://cetus.example", accountId: "acc_1" };
+  const node = "bn_" + "c".repeat(32);
+  const bot = botPrefKey(node, "alpha");
+  const other = botPrefKey(node, "beta");
+  const store = createBotHomePrefsStore(storage, scope);
+  await store.load();
+  const pending = store.dismissThreadSuggestion(botThreadSuggestionKey(bot, "a1"));
+  assert.deepEqual(store.getSnapshot().dismissedThreadSuggestions, [`${bot}:a1`], "hidden before the write lands");
+  await pending;
+  await store.dismissThreadSuggestion(botThreadSuggestionKey(other, "b1"));
+  await store.dismissThreadSuggestion(botThreadSuggestionKey(bot, "a1"));
+
+  const restarted = createBotHomePrefsStore(storage, scope);
+  assert.deepEqual((await restarted.load()).dismissedThreadSuggestions, [`${other}:b1`, `${bot}:a1`]);
+  const otherAccount = createBotHomePrefsStore(storage, { ...scope, accountId: "acc_2" });
+  assert.deepEqual((await otherAccount.load()).dismissedThreadSuggestions, []);
+
+  await restarted.restoreThreadSuggestion(botThreadSuggestionKey(other, "b1"));
+  await restarted.dismissThreadSuggestion(botThreadSuggestionKey(other, "b2"));
+  await restarted.removeKey(other);
+  assert.deepEqual(restarted.getSnapshot().dismissedThreadSuggestions, [`${bot}:a1`], "deleting a Bot drops its entries");
+  assert.deepEqual((await createBotHomePrefsStore(storage, scope).load()).dismissedThreadSuggestions, [`${bot}:a1`]);
+  await assert.rejects(restarted.dismissThreadSuggestion("bad\nkey"), /Invalid topic suggestion key/);
+
+  // The list lives under its own key, so the main prefs record keeps its old shape (it is never written here).
+  assert.ok([...map.keys()].every(key => key.endsWith(".thread-suggestions")));
+});
+
+test("bounded storage keeps the newest 200 dismissed suggestions", async () => {
+  const map = new Map();
+  const storage = { get: async key => map.get(key) ?? null, set: async (key, value) => { map.set(key, value); }, delete: async () => {} };
+  const store = createBotHomePrefsStore(storage, { platformOrigin: "https://cetus.example", accountId: "acc_cap" });
+  await store.load();
+  for (let i = 0; i < 205; i++) await store.dismissThreadSuggestion(`bn_x:alpha:m${i}`);
+  const list = store.getSnapshot().dismissedThreadSuggestions;
+  assert.equal(list.length, 200);
+  assert.equal(list[0], "bn_x:alpha:m204");
+  assert.ok(!list.includes("bn_x:alpha:m4"));
+});
+
+test("chat page reads and writes suggestion dismissals through the prefs store", () => {
+  assert.match(chatSource, /prefs\.dismissedThreadSuggestions/);
+  assert.match(chatSource, /prefsStore\?\.dismissThreadSuggestion\(botThreadSuggestionKey\(currentBotKey, messageId\)\)/);
+  assert.match(chatSource, /prefsStore\?\.restoreThreadSuggestion\(botThreadSuggestionKey\(currentBotKey, target\.messageId\)\)/);
 });

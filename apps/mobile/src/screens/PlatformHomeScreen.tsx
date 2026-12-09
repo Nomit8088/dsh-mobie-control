@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type ComponentRef, type ReactNode, type RefObject } from "react";
-import { ActivityIndicator, AppState, Image, Keyboard, Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } from "react-native";
+import { AppState, Image, Keyboard, Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } from "react-native";
 import { CAP_NAS, type PlatformInstance } from "@dsh-mobile/protocol";
 import whaleMark from "../../assets/brand/whale-maid.png";
 import type { PlatformAccountClient } from "../agent/platform-account.ts";
@@ -22,6 +22,8 @@ import { showsAccountLibraryEntry, type BotAccountLibraryStore } from "../store/
 import { computerPresence, computerPresentation, emptyComputers, hostAccessDenied, noComputersSubscription, type ComputerIconKey, type PlatformComputers } from "../store/platform-computers.ts";
 import type { SessionRecoveryStatus } from "./PlatformCachedChatScreen.tsx";
 import { requestAvatarMotion, type AvatarMotionRequest } from "../ui/brand/avatar-motion.ts";
+import { sessionAvatarRing } from "../ui/brand/session-avatar-status.ts";
+import { useTheme } from "../theme/ThemeProvider.tsx";
 import { WhaleModeSwitcher } from "../ui/brand/WhaleModeSwitcher.tsx";
 import { BotHomeSection, resolveDisplayBots } from "../ui/codex/BotHomeSection.tsx";
 import { BotHomeToolbar } from "../ui/codex/BotHomeToolbar.tsx";
@@ -29,6 +31,7 @@ import { botCreateOptions, homeCreateButtonLabel, showsHomeCreateButton } from "
 import { CachedHomeSessions } from "../ui/codex/CachedHomeSessions.tsx";
 import { ComputerIcon } from "../ui/codex/ComputerIcon.tsx";
 import { GlobalInboxSheet, type GlobalInboxHostEntry } from "../ui/codex/GlobalInboxSheet.tsx";
+import { IndeterminateBar, PulseView } from "../ui/codex/Motion.tsx";
 import { PlatformBusinessPanel } from "../ui/codex/PlatformBusinessPanel.tsx";
 import { overlayLabels, useOverlayState } from "../ui/codex/PlatformAccountControls.tsx";
 import { ActionButton, Hint, ListRow, text } from "../ui/codex/Primitives.tsx";
@@ -113,6 +116,7 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
   const fonts = useCodexFonts();
   const insets = useScreenInsets();
   const frame = useLayoutFrame();
+  const { resolvedScheme } = useTheme();
   const searchBridge = useRef<(() => void) | undefined>(undefined);
   const [searchAvailable, setSearchAvailable] = useState(false);
   const onSearchAvailable = useCallback((available: boolean) => {
@@ -544,6 +548,7 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
     const pressable = active?.hostId !== computer.hostId && connectingId !== computer.hostId && canChoose(computer);
     return <ComputerChip key={computer.hostId} title={computer.title} iconKey={computer.iconKey} status={computerStatus(computer)}
       block={frame.landscape} dotColor={connectingId === computer.hostId ? colors.warn : active?.hostId === computer.hostId ? colors.online : colors.textTertiary}
+      pulsing={connectingId === computer.hostId}
       selected={selected} disabled={!pressable} onPress={pressable ? () => chooseComputer(computer.hostId) : undefined} />;
   });
   function workbenchChrome(onSearch?: () => void) {
@@ -600,9 +605,14 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
       </Pressable>
     </View>;
   }
+  // Same connecting cue as the chat title bar: a sweeping hairline plus a breathing status line.
   const connectionNote = !live && selectedComputer ? <View style={styles.connectionStatus}>
-    {showConnecting && <ActivityIndicator size="small" color={colors.warn} />}
-    <Hint accessibilityLiveRegion="polite" style={{ flex: 1 }}>{connectionLabel}</Hint>
+    <View pointerEvents="none" style={styles.connectionSweep}>
+      <IndeterminateBar active={showConnecting} color={sessionAvatarRing("connecting", resolvedScheme)} />
+    </View>
+    <PulseView active={showConnecting} minOpacity={0.45} duration={800} style={{ flex: 1 }}>
+      <Text accessibilityLiveRegion="polite" numberOfLines={2} style={text(fonts.tiny, { color: colors.textSecondary })}>{connectionLabel}</Text>
+    </PulseView>
   </View> : null;
   function header(onSearch?: () => void) {
     if (frame.landscape) return null;
@@ -862,7 +872,8 @@ function ComputerRail({ offset, vertical = false, children }: { offset: RefObjec
   </ScrollView>;
 }
 
-function ComputerChip({ title, iconKey, status, dotColor, selected, disabled, block = false, onPress }: {
+function ComputerChip({ title, iconKey, status, dotColor, selected, disabled, block = false, pulsing = false, onPress }: {
+  pulsing?: boolean;
   title: string;
   iconKey: ComputerIconKey;
   status: string;
@@ -881,7 +892,7 @@ function ComputerChip({ title, iconKey, status, dotColor, selected, disabled, bl
       borderColor: selected ? colors.borderStrong : colors.border,
       opacity: pressed ? 0.7 : 1,
     }]}>
-    <DotIcon color={dotColor} />
+    <PulseView active={pulsing} minOpacity={0.3} duration={700}><DotIcon color={dotColor} /></PulseView>
     <ComputerIcon iconKey={iconKey} size={15} color={colors.textSecondary} />
     <Text numberOfLines={1} style={text(fonts.body, { flexShrink: 1, color: disabled && !selected ? colors.textSecondary : colors.text,
       weight: selected ? "600" : "500" })}>{title}</Text>
@@ -944,8 +955,9 @@ const styles = StyleSheet.create({
   computerColumnChips: { paddingHorizontal: metrics.space.sm, paddingBottom: metrics.space.sm, gap: metrics.space.xs },
   computerMore: { minHeight: 44, flexDirection: "row", alignItems: "center", gap: metrics.space.sm, paddingHorizontal: metrics.space.md, margin: metrics.space.xs, borderRadius: 12 },
   moreIcon: { flexDirection: "row", alignItems: "center", gap: 3 },
-  connectionStatus: { flexDirection: "row", alignItems: "center", gap: metrics.space.sm,
-    paddingHorizontal: metrics.space.xl, paddingVertical: metrics.space.sm },
+  connectionStatus: { position: "relative", flexDirection: "row", alignItems: "center",
+    paddingHorizontal: metrics.space.lg, paddingTop: metrics.space.sm, paddingBottom: 2 },
+  connectionSweep: { position: "absolute", left: 0, right: 0, top: -1 },
   pickerHint: { paddingHorizontal: metrics.space.xl, paddingVertical: metrics.space.sm },
   pickerIcon: { width: 26, alignItems: "center" },
   pickerRow: { flexDirection: "row", alignItems: "center", gap: metrics.space.md, paddingVertical: metrics.space.md + 2 },

@@ -5,7 +5,8 @@
  *  - Strictly keyed by SHA-256(`[platformOrigin, accountId]`) so switching accounts
  *    or platforms never leaks pinned/workbench Bot preferences.
  *  - Stores opaque `"${nodeId}:${botId}"` keys (plus `group:` / `shared:` group pin keys in
- *    `pinnedKeys`) and local UI choices, including appearance and Bot folder names. Never
+ *    `pinnedKeys`) and local UI choices, including appearance, Bot folder names and the
+ *    assistant message IDs of used or dismissed topic suggestions. Never
  *    stores messages, prompts, credentials, or tokens.
  *  - Consumers MUST intersect `pinnedKeys` / `workbenchKeys` / folder membership with
  *    the live authorized Bot directory; revoked or deleted Bots vanish automatically
@@ -53,9 +54,13 @@ export interface BotHomePrefsState {
   /** Collapse state for the residual bucket. Ignored until the account has a folder. */
   readonly ungroupedCollapsed: boolean;
   readonly appearances: readonly BotAppearanceEntry[];
+  /** Topic-switch suggestions used or dismissed, as `botThreadSuggestionKey` entries, newest first. */
+  readonly dismissedThreadSuggestions: readonly string[];
 }
 
 const MAX_APPEARANCES = 256;
+const MAX_DISMISSED_SUGGESTIONS = 200;
+const MAX_SUGGESTION_KEY_CHARS = 640;
 const VERSION = 1;
 const MAX_KEYS = 64;
 const MAX_KEY_CHARS = 256;
@@ -70,6 +75,7 @@ export const DEFAULT_BOT_HOME_PREFS: BotHomePrefsState = Object.freeze({
   folders: EMPTY_BOT_FOLDERS.folders,
   ungroupedCollapsed: false,
   appearances: Object.freeze([]),
+  dismissedThreadSuggestions: Object.freeze([]),
 });
 
 export function botAppearancePreference(state: BotHomePrefsState, key: string): BotAppearancePreference | undefined {
@@ -87,6 +93,11 @@ export function botPrefKey(nodeId: string, botId: string): string {
  */
 export function botGroupPinKey(target: { readonly nodeId: string; readonly groupId: string; readonly shared?: boolean | undefined }): string {
   return `${target.shared ? "shared" : "group"}:${target.nodeId}:${target.groupId}`;
+}
+
+/** Entry for a used or dismissed topic-switch suggestion: the Bot key plus the assistant message ID. */
+export function botThreadSuggestionKey(botKey: string, messageId: string): string {
+  return `${botKey}:${messageId}`;
 }
 
 export function botHomePrefsStorageKey(scope: BotHomePrefsScope): string {
@@ -135,6 +146,7 @@ export function parseBotHomePrefs(raw: string | null): BotHomePrefsState {
       folders: folders.folders,
       ungroupedCollapsed: folders.ungroupedCollapsed,
       appearances: DEFAULT_BOT_HOME_PREFS.appearances,
+      dismissedThreadSuggestions: DEFAULT_BOT_HOME_PREFS.dismissedThreadSuggestions,
     };
   } catch {
     return DEFAULT_BOT_HOME_PREFS;
@@ -160,6 +172,21 @@ function serializeBotHomePrefs(state: BotHomePrefsState): string {
     folders: state.folders,
     ungroupedCollapsed: state.ungroupedCollapsed,
   });
+}
+
+function validSuggestionKey(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && value.length <= MAX_SUGGESTION_KEY_CHARS && !/[\p{Cc}\p{Cs}]/u.test(value);
+}
+
+function parseDismissedSuggestions(raw: string | null): readonly string[] {
+  if (!raw || raw.length > MAX_DISMISSED_SUGGESTIONS * (MAX_SUGGESTION_KEY_CHARS + 4)) return [];
+  try {
+    const entries: unknown = JSON.parse(raw);
+    if (!Array.isArray(entries)) return [];
+    return [...new Set(entries.filter(validSuggestionKey))].slice(0, MAX_DISMISSED_SUGGESTIONS);
+  } catch {
+    return [];
+  }
 }
 
 function parseBotAppearances(raw: string | null): readonly BotAppearanceEntry[] {
@@ -198,6 +225,10 @@ export interface BotHomePrefsStore {
   setFolderCollapsed(id: string, collapsed: boolean): Promise<void>;
   setUngroupedCollapsed(collapsed: boolean): Promise<void>;
   setAppearance(key: string, preference: BotAppearancePreference): Promise<void>;
+  /** Remembers a used or dismissed topic-switch suggestion so it stays hidden after restarts. */
+  dismissThreadSuggestion(key: string): Promise<void>;
+  /** Undoes `dismissThreadSuggestion`, e.g. when opening the suggested topic failed. */
+  restoreThreadSuggestion(key: string): Promise<void>;
   removeKey(key: string): Promise<void>;
 }
 
@@ -212,6 +243,7 @@ export function createBotHomePrefsStore(
 ): BotHomePrefsStore {
   const storageKey = botHomePrefsStorageKey(scope);
   const appearanceKey = `${storageKey}.appearance`;
+  const suggestionKey = `${storageKey}.thread-suggestions`;
   const listeners = new Set<() => void>();
   let snapshot: BotHomePrefsState = DEFAULT_BOT_HOME_PREFS;
   let loaded = false;
@@ -219,6 +251,8 @@ export function createBotHomePrefsStore(
   let queue: Promise<void> = Promise.resolve();
   let appearanceLoaded = false;
   let appearanceLoad: Promise<void> | undefined;
+  let suggestionsLoaded = false;
+  let suggestionsLoad: Promise<void> | undefined;
 
   const emit = () => {
     for (const listener of listeners) {
@@ -234,7 +268,11 @@ export function createBotHomePrefsStore(
     prefsLoad ??= (async () => {
       try {
         const raw = await storage.get(storageKey);
-        snapshot = { ...parseBotHomePrefs(raw), appearances: snapshot.appearances };
+        snapshot = {
+          ...parseBotHomePrefs(raw),
+          appearances: snapshot.appearances,
+          dismissedThreadSuggestions: snapshot.dismissedThreadSuggestions,
+        };
       } catch {
         // Keep defaults if the current account's preferences cannot be read.
       }
@@ -285,6 +323,32 @@ export function createBotHomePrefsStore(
     return write;
   }
 
+  function loadSuggestions(): Promise<void> {
+    if (suggestionsLoaded) return Promise.resolve();
+    suggestionsLoad ??= storage.get(suggestionKey).then(raw => {
+      suggestionsLoaded = true;
+      // Keep entries recorded before the read finished.
+      const merged = [...new Set([...snapshot.dismissedThreadSuggestions, ...parseDismissedSuggestions(raw)])];
+      snapshot = { ...snapshot, dismissedThreadSuggestions: merged.slice(0, MAX_DISMISSED_SUGGESTIONS) };
+      emit();
+    }).finally(() => { suggestionsLoad = undefined; });
+    return suggestionsLoad;
+  }
+
+  function updateSuggestions(update: (current: readonly string[]) => readonly string[]): Promise<void> {
+    // Update the snapshot first so the button hides immediately; storage follows in order.
+    const next = update(snapshot.dismissedThreadSuggestions);
+    if (next === snapshot.dismissedThreadSuggestions) return queue;
+    snapshot = { ...snapshot, dismissedThreadSuggestions: next };
+    emit();
+    const write = queue.then(async () => {
+      await loadSuggestions();
+      await storage.set(suggestionKey, JSON.stringify(snapshot.dismissedThreadSuggestions));
+    });
+    queue = write.catch(() => {});
+    return write;
+  }
+
   return {
     subscribe(listener) {
       listeners.add(listener);
@@ -297,9 +361,11 @@ export function createBotHomePrefsStore(
     },
     async load() {
       const appearance = loadAppearances().catch(() => {});
+      const suggestions = loadSuggestions().catch(() => {});
       await queue;
       if (!loaded) await loadPreferences();
       await appearance;
+      await suggestions;
       return snapshot;
     },
     async togglePinned(key) {
@@ -382,8 +448,19 @@ export function createBotHomePrefsStore(
       await commit(current => applyFolderSlice(current, setUngroupedCollapsed(folderSlice(current), collapsed)));
     },
     setAppearance,
+    dismissThreadSuggestion(key) {
+      if (!validSuggestionKey(key)) return Promise.reject(new Error("Invalid topic suggestion key"));
+      return updateSuggestions(current => current.includes(key) ? current
+        : [key, ...current].slice(0, MAX_DISMISSED_SUGGESTIONS));
+    },
+    restoreThreadSuggestion(key) {
+      return updateSuggestions(current => current.includes(key) ? current.filter(item => item !== key) : current);
+    },
     async removeKey(key) {
       const clearAppearance = setAppearance(key, { avatar: null, accessory: null }).catch(() => {});
+      const prefix = `${key}:`;
+      const clearSuggestions = updateSuggestions(current => current.some(item => item.startsWith(prefix))
+        ? current.filter(item => !item.startsWith(prefix)) : current).catch(() => {});
       const inFolder = snapshot.folders.some(folder => folder.botKeys.includes(key));
       if (snapshot.pinnedKeys.includes(key) || snapshot.workbenchKeys.includes(key) || inFolder) {
         await commit(current => applyFolderSlice({
@@ -393,6 +470,7 @@ export function createBotHomePrefsStore(
         }, removeBotKeyFromFolders(folderSlice(current), key)));
       }
       await clearAppearance;
+      await clearSuggestions;
     },
   };
 }

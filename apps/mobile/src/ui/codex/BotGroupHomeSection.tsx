@@ -56,7 +56,7 @@ export function BotGroupHomeSection({ rows, expanded, directoryError, sharedErro
     >
       <Text style={text(fonts.small, { color: colors.textSecondary, weight: "500" })}>群聊</Text>
       <Text style={text(fonts.tiny, { color: colors.textTertiary })}>{rows.length}</Text>
-      <RotatingChevron expanded={expanded} collapsedDeg={0} expandedDeg={90} size={11} color={colors.textTertiary} />
+      <RotatingChevron expanded={expanded} size={11} color={colors.textTertiary} />
     </Pressable> : null}
     {expanded ? rows.map(entry => {
       const running = entry.kind === "personal" && entry.summary.running;

@@ -1,8 +1,10 @@
 # Gateway 变更记录
 
-模块 tag 使用 `gateway/v<version>`。当前 [package.json](package.json) 源码版本为 **0.0.0**；以下整理为未发布基线，不追认历史发布或 tag。
+模块 tag 使用 `gateway/v<version>`。版本源见 [package.json](package.json)。
 
 ## Unreleased
+
+## 0.1.0 · 2026-12-09
 
 - SQLite schema 19 无损新增多人群、成员、Bot 和邀请表。启用 `multiUserGroups` 的账号可用设备证明建群、邀请、加入及取得群专用租约。权限变化与群退役排入限制性签名策略。管理台支持脱敏群清单与解散。[控制面](../../docs/shared/platform.md#多人协作群控制面)
 

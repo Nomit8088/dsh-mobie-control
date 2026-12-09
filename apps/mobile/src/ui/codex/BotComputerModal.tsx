@@ -571,7 +571,7 @@ export function BotComputerModal({
         style={[
           styles.topBar,
           {
-            backgroundColor: colors.bgHeader,
+            backgroundColor: colors.bg,
             borderBottomColor: colors.border,
           },
         ]}
@@ -1076,7 +1076,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: metrics.space.xs,
     paddingVertical: metrics.space.xs,
     gap: metrics.space.xs,
-    borderBottomWidth: 1,
+    borderBottomWidth: StyleSheet.hairlineWidth,
   },
   iconBtn: {
     width: 38,

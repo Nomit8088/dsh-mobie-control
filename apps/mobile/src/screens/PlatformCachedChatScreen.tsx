@@ -1,14 +1,19 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { ActivityIndicator, FlatList, Share, Text, TextInput, View } from "react-native";
+import { FlatList, Share, StyleSheet, Text, View } from "react-native";
 import { useAppStore } from "../store/AppStoreProvider.tsx";
 import { OFFLINE_OUTBOX_LIMITS } from "../store/platform-outbox.ts";
 import type { OfflinePlatformHistory } from "../store/platform-recent.ts";
 import type { PlatformScope } from "../store/platform-scope.ts";
+import { useTheme } from "../theme/ThemeProvider.tsx";
 import { SessionAvatar } from "../ui/brand/SessionAvatar.tsx";
+import { sessionAvatarRing } from "../ui/brand/session-avatar-status.ts";
+import { messageRunEdges } from "../chat/message-runs.ts";
 import { ChatMessageRow } from "../ui/codex/ChatRows.tsx";
-import { ComposerIconButton } from "../ui/codex/Composer.tsx";
+import { CodexComposer, ComposerIconButton } from "../ui/codex/Composer.tsx";
 import { copyOrShareText } from "../ui/codex/copy-text.ts";
-import { ChevronLeftIcon } from "../ui/codex/icons.tsx";
+import { RefreshIcon } from "../ui/codex/icons.tsx";
+import { TopBarBackButton } from "../ui/codex/TopBar.tsx";
+import { IndeterminateBar, PulseView } from "../ui/codex/Motion.tsx";
 import { OfflineOutboxBar } from "../ui/codex/OfflineOutboxBar.tsx";
 import { ActionButton, Hint, text } from "../ui/codex/Primitives.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
@@ -49,6 +54,7 @@ export function PlatformCachedChatScreen({
   const colors = useCodexColors();
   const fonts = useCodexFonts();
   const insets = useScreenInsets();
+  const { resolvedScheme } = useTheme();
   const showToast = useAppStore((state) => state.showToast);
   const pluginClipboard = useAppStore((state) => state.deps.pluginClipboard);
   const platformOutbox = useAppStore((state) => state.deps.platformOutbox);
@@ -107,7 +113,11 @@ export function PlatformCachedChatScreen({
   };
 
   const connecting = status === "connecting";
-  const statusLabel = connecting ? `正在连接到 ${computer}…` : status === "offline" ? `${computer} 离线` : "暂时无法恢复会话";
+  // The cached reader mirrors the live chat page: same title bar, transcript and composer.
+  // Connecting only adds the avatar ring, a sweeping hairline and the header status text.
+  const statusLabel = connecting ? "正在连接…" : status === "offline" ? "电脑离线" : "暂时无法恢复会话";
+  const sessionContext = [computer, workspace].filter(Boolean).join(" / ");
+  const offlineQueue = canQueue && !connecting;
   const messages = useMemo(
     () =>
       history?.messages
@@ -122,138 +132,99 @@ export function PlatformCachedChatScreen({
         .reverse(),
     [history],
   );
+  const runRoles = useMemo(() => messages?.map((message) => message.kind) ?? [], [messages]);
   return (
     <View style={{ flex: 1, backgroundColor: colors.bg, ...screenEdges(insets) }}>
       <View
         style={{
           flexDirection: "row",
           alignItems: "center",
-          gap: metrics.space.sm,
+          gap: metrics.space.xs,
           paddingHorizontal: metrics.space.sm,
           paddingVertical: metrics.space.xs,
-          backgroundColor: colors.bgHeader,
-          borderBottomWidth: 1,
+          backgroundColor: colors.bg,
+          borderBottomWidth: StyleSheet.hairlineWidth,
           borderBottomColor: colors.border,
+          zIndex: 1,
         }}
       >
-        <ComposerIconButton label="返回会话列表" onPress={onBack}>
-          <ChevronLeftIcon size={18} color={colors.text} />
-        </ComposerIconButton>
+        <View pointerEvents="none" style={{ position: "absolute", left: 0, right: 0, bottom: -1 }}>
+          <IndeterminateBar active={connecting} color={sessionAvatarRing("connecting", resolvedScheme)} />
+        </View>
+        <TopBarBackButton label="返回会话列表" onPress={onBack} />
         <SessionAvatar status={connecting ? "connecting" : "disconnected"} />
-        <View style={{ flex: 1, minWidth: 0, paddingVertical: metrics.space.xs }}>
+        <View style={{ flex: 1, minWidth: 0, paddingVertical: metrics.space.xs, justifyContent: "center" }}>
           <Text accessibilityRole="header" numberOfLines={1} style={text(fonts.header, { color: colors.text, weight: "600" })}>
             {title}
           </Text>
-          <Text numberOfLines={1} style={text(fonts.small, { color: colors.textSecondary })}>
-            {[computer, workspace, history && "本机缓存"].filter(Boolean).join(" · ")}
-          </Text>
+          <View accessibilityLiveRegion="polite" style={{ flexDirection: "row", alignItems: "center", columnGap: metrics.space.xs }}>
+            <Text numberOfLines={1} style={text(fonts.small, { color: colors.textSecondary, flexShrink: 1 })}>{sessionContext}</Text>
+            <PulseView active={connecting} minOpacity={0.4} duration={800}>
+              <Text style={text(fonts.tiny, { color: connecting ? colors.textSecondary : colors.warn })}>{`· ${statusLabel}`}</Text>
+            </PulseView>
+          </View>
         </View>
+        {connecting ? (
+          // Keeps the title width identical to the live page so nothing shifts once the session opens.
+          <ComposerIconButton label="会话详情，连接后可用" disabled onPress={() => {}}>
+            <Text style={text(fonts.large, { color: colors.textSecondary, weight: "600" })}>⋯</Text>
+          </ComposerIconButton>
+        ) : (
+          <ComposerIconButton label="重新连接" onPress={onRetry}>
+            <RefreshIcon size={18} color={colors.textSecondary} />
+          </ComposerIconButton>
+        )}
       </View>
       <KeyboardViewport>
         <MessageColumn>
         <View style={{ flex: 1 }}>
           {history ? (
-            <>
-              <View
-                style={{
-                  flexDirection: "row",
-                  alignItems: "center",
-                  gap: metrics.space.sm,
-                  paddingHorizontal: metrics.space.lg,
-                  paddingVertical: metrics.space.sm,
-                }}
-              >
-                {connecting && <ActivityIndicator size="small" color={colors.warn} />}
-                <Hint accessibilityLiveRegion="polite" style={{ flex: 1 }}>
-                  {statusLabel}
-                </Hint>
-                {!connecting && <ActionButton label="重试" variant="secondary" onPress={onRetry} />}
-              </View>
-              <FlatList
-                inverted
-                data={messages}
-                keyExtractor={(item) => item.id}
-                style={{ flex: 1 }}
-                keyboardShouldPersistTaps="handled"
-                contentContainerStyle={{
-                  paddingHorizontal: metrics.space.lg,
-                  paddingTop: metrics.space.lg,
-                  paddingBottom: metrics.space.lg,
-                  gap: metrics.space.md,
-                }}
-                ListEmptyComponent={<Hint>本机没有可显示的消息</Hint>}
-                ListFooterComponent={
-                  history.partial ? <Hint>这里显示最近缓存的文字消息。连接后可读取完整历史。</Hint> : undefined
-                }
-                renderItem={({ item }) => <ChatMessageRow item={item} linksEnabled={false} onCopyText={copyText} />}
-              />
-            </>
+            <FlatList
+              inverted
+              data={messages}
+              keyExtractor={(item) => item.id}
+              style={{ flex: 1 }}
+              keyboardShouldPersistTaps="handled"
+              contentContainerStyle={{
+                paddingHorizontal: metrics.space.lg,
+                paddingVertical: metrics.space.sm,
+                gap: metrics.space.md,
+              }}
+              ListEmptyComponent={<Hint>本机没有可显示的消息</Hint>}
+              ListFooterComponent={
+                history.partial ? <Hint style={{ textAlign: "center" }}>这里显示最近缓存的文字消息，连接后可读取完整历史</Hint> : undefined
+              }
+              renderItem={({ item, index }) => <ChatMessageRow item={item} linksEnabled={false} onCopyText={copyText}
+                runEdges={messageRunEdges(runRoles, index, true)} />}
+            />
           ) : (
             <View style={{ flex: 1, alignItems: "center", justifyContent: "center", padding: metrics.space.xxl, gap: metrics.space.md }}>
-              {connecting && <ActivityIndicator size="large" color={colors.warn} />}
-              <Text accessibilityLiveRegion="polite" style={text(fonts.body, { color: colors.text, weight: "500", textAlign: "center" })}>
-                {statusLabel}
+              <Text accessibilityLiveRegion="polite" style={text(fonts.body, { color: colors.textSecondary, textAlign: "center" })}>
+                {connecting ? `正在连接到 ${computer}…` : "此会话的历史尚未缓存"}
               </Text>
-              {!connecting && (
-                <>
-                  <Hint>此会话的历史尚未缓存</Hint>
-                  <ActionButton label="重新连接" variant="secondary" onPress={onRetry} />
-                </>
-              )}
+              {!connecting && <ActionButton label="重新连接" variant="secondary" onPress={onRetry} />}
             </View>
           )}
         </View>
-        {canQueue && (
-          <>
-            <OfflineOutboxBar mode="offline" items={outboxItems} onEdit={editQueued} onRemove={removeQueued} />
-            <View
-              style={{
-                borderTopWidth: 1,
-                borderTopColor: colors.border,
-                backgroundColor: colors.bgHeader,
-                paddingHorizontal: metrics.space.lg,
-                paddingTop: metrics.space.sm,
-                paddingBottom: insets.bottom + metrics.space.sm,
-                gap: metrics.space.xs,
-              }}
-            >
-              <View style={{ flexDirection: "row", alignItems: "flex-end", gap: metrics.space.sm }}>
-                <TextInput
-                  accessibilityLabel="离线待发消息输入框"
-                  multiline
-                  maxLength={OFFLINE_OUTBOX_LIMITS.maxTextChars}
-                  value={draftText}
-                  onChangeText={setDraftText}
-                  placeholder="离线编辑消息，联网后确认发送…"
-                  placeholderTextColor={colors.textTertiary}
-                  style={{
-                    flex: 1,
-                    color: colors.text,
-                    fontSize: fonts.body,
-                    borderColor: colors.border,
-                    borderWidth: 1,
-                    borderRadius: 12,
-                    backgroundColor: colors.bgRow,
-                    paddingHorizontal: metrics.space.md,
-                    paddingVertical: metrics.space.sm,
-                    minHeight: 42,
-                    maxHeight: 112,
-                  }}
-                />
-                <ActionButton
-                  label="加入待发"
-                  size="sm"
-                  variant="primary"
-                  disabled={draftText.trim().length === 0}
-                  onPress={queueMessage}
-                />
-              </View>
-              <Text style={text(fonts.micro, { color: colors.textSecondary })}>
-                离线暂存仅保存在本机加密存储中，恢复连接后需手动确认发送，绝不会自动发送。
-              </Text>
-            </View>
-          </>
-        )}
+        {offlineQueue && <OfflineOutboxBar mode="offline" items={outboxItems} onEdit={editQueued} onRemove={removeQueued} />}
+        <CodexComposer
+          value={offlineQueue ? draftText : ""}
+          onChange={setDraftText}
+          onSend={queueMessage}
+          inputLabel={offlineQueue ? "离线待发消息输入框" : "平台会话消息"}
+          sendLabel={offlineQueue ? "加入离线待发" : "发送消息"}
+          placeholder={connecting ? `正在连接到 ${computer}…` : offlineQueue ? "离线编辑，联网后确认发送…" : `${computer} 离线`}
+          disabled={!offlineQueue}
+          canSend={offlineQueue && draftText.trim().length > 0}
+          sending={false}
+          maxLength={OFFLINE_OUTBOX_LIMITS.maxTextChars}
+          bottomInset={insets.bottom}
+          accessory={offlineQueue ? (
+            <Text style={text(fonts.micro, { color: colors.textTertiary, paddingHorizontal: metrics.space.md })}>
+              仅加密保存在本机，恢复连接后需手动确认发送
+            </Text>
+          ) : undefined}
+        />
         </MessageColumn>
       </KeyboardViewport>
       <ToastHost bottomOffset={insets.bottom + 84} />

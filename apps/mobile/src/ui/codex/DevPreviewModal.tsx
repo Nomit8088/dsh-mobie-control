@@ -194,8 +194,8 @@ export function DevPreviewModal({
           paddingHorizontal: metrics.space.xs,
           paddingVertical: metrics.space.xs,
           gap: metrics.space.xs,
-          backgroundColor: colors.bgHeader,
-          borderBottomWidth: 1,
+          backgroundColor: colors.bg,
+          borderBottomWidth: StyleSheet.hairlineWidth,
           borderBottomColor: colors.border,
         }}
       >

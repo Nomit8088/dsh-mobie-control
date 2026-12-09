@@ -53,7 +53,7 @@ export function CachedHomeSessions({ host, status, visible, onSelectWorkspace, o
     }
     setGroupOverrides(next);
   };
-  const header = <HomeSessionHeading title={`${host.sessionList === null ? "最近打开" : "会话"} · ${total}`}
+  const header = <HomeSessionHeading title={host.sessionList === null ? "最近打开" : "会话"} count={total}
     trailing={<View style={styles.status}>
       {groupedMode && workspaceGroups.some(group => group.sessions.length > 0) && (
         <Pressable

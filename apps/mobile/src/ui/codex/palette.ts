@@ -46,10 +46,10 @@ export const SECTION_CARD_GAP = 6;
 export interface CodexColors {
   bg: string;
   /**
-   * Chrome band of a detail screen (the chat title bar). It has to be one step
-   * away from the canvas *and* from {@link CodexColors.bgSection}, because the
-   * session page stacks three surfaces: title bar / session cards / conversation
-   * canvas (docs/app/ui-style.md §2.1).
+   * Chrome band of modal and preview screens (diff, deliverable, computer view).
+   * Chat title bars (workbench, Bot, local assistant) use {@link CodexColors.bg} so they continue the
+   * status bar; keep this one step away from the canvas and from
+   * {@link CodexColors.bgSection}.
    */
   bgHeader: string;
   /**

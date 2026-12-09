@@ -1,22 +1,23 @@
 import { useEffect, useMemo, useState } from "react";
-import { BackHandler, FlatList, Keyboard, Text, View } from "react-native";
+import { BackHandler, FlatList, Keyboard, View } from "react-native";
 
 import { buildChatRows } from "../chat/index.ts";
 import { createChatDemo, DEMO_APPROVAL_TOOL, DEMO_FILE_MARKDOWN, DEMO_FILE_NAME, DEMO_PROMPT } from "../chat/demo.ts";
 import { transcriptRows, type TranscriptRow } from "../chat/transcript.ts";
 import type { ChatToolItem } from "../contracts/chat.ts";
 import { ApprovalRequestCard } from "../ui/codex/ApprovalRequestCard.tsx";
+import { messageRunEdges, transcriptRunRole } from "../chat/message-runs.ts";
 import { ChatRow } from "../ui/codex/ChatRows.tsx";
 import { CodexComposer, ComposerIconButton } from "../ui/codex/Composer.tsx";
 import { DeliverablePreviewModal } from "../ui/codex/DeliverablePreview.tsx";
-import { ChevronLeftIcon, RefreshIcon } from "../ui/codex/icons.tsx";
+import { RefreshIcon } from "../ui/codex/icons.tsx";
 import { MarkdownBlock } from "../ui/codex/MarkdownBlock.tsx";
-import { text } from "../ui/codex/Primitives.tsx";
 import { CodexSheet } from "../ui/codex/Sheet.tsx";
 import { ToolCallDetail } from "../ui/codex/ToolCallViews.tsx";
-import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
+import { metrics, useCodexColors } from "../ui/codex/tokens.ts";
 import { KeyboardViewport } from "../ui/hooks/KeyboardViewport.tsx";
 import { screenEdges, useScreenInsets } from "../ui/hooks/useScreenInsets.ts";
+import { TopBar, TopBarBackButton, TopBarTitle } from "../ui/codex/TopBar.tsx";
 
 const REPLAY_DELAYS = { thinking: 1000, requesting: 1000, reporting: 550 };
 
@@ -32,7 +33,6 @@ export function ChatDemoScreen({ onBack }: { onBack: () => void }) {
 
 function ChatDemoVisit({ onBack, onRestart }: { onBack: () => void; onRestart: () => void }) {
   const colors = useCodexColors();
-  const fonts = useCodexFonts();
   const insets = useScreenInsets();
   const [demo] = useState(createChatDemo);
   const [{ chat, phase }, setSnapshot] = useState(demo.getSnapshot);
@@ -41,6 +41,7 @@ function ChatDemoVisit({ onBack, onRestart }: { onBack: () => void; onRestart: (
   const [confirming, setConfirming] = useState(false);
   const [sheet, setSheet] = useState<DemoSheet | null>(null);
   const rows = useMemo(() => transcriptRows(buildChatRows(chat, [])), [chat]);
+  const runRoles = useMemo(() => rows.map(transcriptRunRole), [rows]);
   const previewFile = useMemo(() => sheet?.kind === "preview"
     ? { name: DEMO_FILE_NAME, mode: "markdown" as const, bytes: new TextEncoder().encode(DEMO_FILE_MARKDOWN) }
     : null, [sheet]);
@@ -89,19 +90,13 @@ function ChatDemoVisit({ onBack, onRestart }: { onBack: () => void; onRestart: (
 
   const waiting = phase !== "idle";
   return <View style={{ flex: 1, backgroundColor: colors.bg, ...screenEdges(insets) }}>
-    <View style={{ paddingHorizontal: metrics.space.sm, paddingVertical: metrics.space.xs, flexDirection: "row", alignItems: "center",
-      gap: metrics.space.sm, backgroundColor: colors.bgHeader, borderBottomWidth: 1, borderBottomColor: colors.border }}>
-      <ComposerIconButton label="返回登录" onPress={() => { Keyboard.dismiss(); onBack(); }}>
-        <ChevronLeftIcon size={18} color={colors.text} />
-      </ComposerIconButton>
-      <View style={{ flex: 1, minWidth: 0 }}>
-        <Text accessibilityRole="header" style={text(fonts.header, { color: colors.text, weight: "600" })}>离线演示</Text>
-        <Text style={text(fonts.tiny, { color: colors.textSecondary })}>使用内置样例，所有操作仅在本机模拟</Text>
-      </View>
+    <TopBar>
+      <TopBarBackButton label="返回登录" onPress={() => { Keyboard.dismiss(); onBack(); }} />
+      <TopBarTitle title="离线演示" subtitle="使用内置样例，所有操作仅在本机模拟" />
       <ComposerIconButton label="重新演示" onPress={onRestart}>
         <RefreshIcon color={colors.textSecondary} />
       </ComposerIconButton>
-    </View>
+    </TopBar>
     <KeyboardViewport>
       <FlatList<TranscriptRow> inverted data={rows} extraData={expandedTools} keyExtractor={row => row.key} style={{ flex: 1 }}
         keyboardShouldPersistTaps="handled" maintainVisibleContentPosition={{ minIndexForVisible: 0, autoscrollToTopThreshold: 36 }}
@@ -113,7 +108,8 @@ function ChatDemoVisit({ onBack, onRestart }: { onBack: () => void; onRestart: (
             setConfirming(false);
             setSnapshot(demo.getSnapshot());
           }} /> : undefined}
-        renderItem={({ item }) => <ChatRow row={item} expandedTools={expandedTools} onToggleTools={toggleTools}
+        renderItem={({ item, index }) => <ChatRow row={item} expandedTools={expandedTools} onToggleTools={toggleTools}
+          runEdges={messageRunEdges(runRoles, index, true)}
           onOpenTool={item => openSheet({ kind: "tool", item })}
           onOpenReasoning={source => openSheet({ kind: "reasoning", source })}
           onOpenDeliverable={(seq, index) => {

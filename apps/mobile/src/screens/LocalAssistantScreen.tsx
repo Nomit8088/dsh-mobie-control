@@ -1,6 +1,6 @@
 /** On-device assistant: explicit actions, cancellable execution and local history. */
 import { type ComponentRef, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { AppState, Keyboard, Pressable, ScrollView, Share, Text, TextInput, View } from "react-native";
+import { AppState, Keyboard, Pressable, ScrollView, Share, StyleSheet, Text, TextInput, View } from "react-native";
 
 import { getNativeModule } from "../../modules/dsh-mobile-native/index.ts";
 import type { AccountLoginPhase } from "../agent/account.ts";
@@ -18,12 +18,13 @@ import { useAppStore } from "../store/AppStoreProvider.tsx";
 import { DEFAULT_AVATAR_PRESET } from "../theme/appearance-identity.ts";
 import { SessionAvatar } from "../ui/brand/SessionAvatar.tsx";
 import type { SessionAvatarStatus } from "../ui/brand/session-avatar-status.ts";
+import { messageRunEdges, type MessageRunRole } from "../chat/message-runs.ts";
 import { ChatMessageRow } from "../ui/codex/ChatRows.tsx";
 import { CodexComposer } from "../ui/codex/Composer.tsx";
 import { CodexSegmented, CodexSwitch } from "../ui/codex/Controls.tsx";
 import { copyOrShareText } from "../ui/codex/copy-text.ts";
 import { CardIconTile } from "../ui/codex/FileTypeBadge.tsx";
-import { AlertCircleIcon, ChevronLeftIcon, GearIcon, PermissionReadOnlyIcon, SparkIcon } from "../ui/codex/icons.tsx";
+import { AlertCircleIcon, GearIcon, PermissionReadOnlyIcon, SparkIcon } from "../ui/codex/icons.tsx";
 import { ActionButton, Badge, Card, Hint, text, type BadgeTone } from "../ui/codex/Primitives.tsx";
 import { CodexSheet } from "../ui/codex/Sheet.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
@@ -32,6 +33,7 @@ import { KeyboardViewport } from "../ui/hooks/KeyboardViewport.tsx";
 import { MessageColumn } from "../ui/hooks/MessageColumn.tsx";
 import { screenEdges, useScreenInsets } from "../ui/hooks/useScreenInsets.ts";
 import { changeModelRoute, needsLegacyConfirmation, stopLocalAssistant } from "./local-assistant-control.ts";
+import { TopBarBackButton } from "../ui/codex/TopBar.tsx";
 
 type Settings = ModelSettings & { signedIn: boolean };
 function errorText(failure: unknown): string {
@@ -531,6 +533,7 @@ export function LocalAssistantScreen() {
   };
   const cloudReady = Boolean(settings && (settings.source === "account" ? settings.signedIn : settings.hasApiKey));
   const canSend = Boolean(assistant && loaded && !signingIn && !saving && !busy && input.trim());
+  const runRoles = useMemo(() => runRolesFor(conversation.entries), [conversation.entries]);
   const avatarStatus: SessionAvatarStatus =
     confirmation !== null || logicalPending
       ? "approval"
@@ -556,37 +559,19 @@ export function LocalAssistantScreen() {
           flexDirection: "row",
           alignItems: "center",
           paddingHorizontal: metrics.space.sm,
-          backgroundColor: colors.bgHeader,
-          borderBottomWidth: 1,
+          backgroundColor: colors.bg,
+          borderBottomWidth: StyleSheet.hairlineWidth,
           borderBottomColor: colors.border,
           gap: metrics.space.sm,
         }}
       >
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="返回"
-          onPress={() => {
-            speechSession.cancel();
-            Keyboard.dismiss();
-            back();
-          }}
-          style={({ pressed }) => ({
-            width: 44,
-            height: 44,
-            borderRadius: 22,
-            alignItems: "center",
-            justifyContent: "center",
-            backgroundColor: pressed ? colors.bgRow : "transparent",
-          })}
-        >
-          <ChevronLeftIcon size={18} color={colors.text} />
-        </Pressable>
+        <TopBarBackButton label="返回" onPress={() => { speechSession.cancel(); Keyboard.dismiss(); back(); }} />
         <SessionAvatar status={avatarStatus} presetOverride={DEFAULT_AVATAR_PRESET} motion={{
           idle: !busy && !logicalPending && !confirmation,
           completedTurnId,
         }} />
         <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
-          <Text accessibilityRole="header" numberOfLines={1} style={text(fonts.title, { weight: "600", color: colors.text })}>
+          <Text accessibilityRole="header" numberOfLines={1} style={text(fonts.header, { weight: "600", color: colors.text })}>
             本机助手
           </Text>
           <Text numberOfLines={1} style={text(fonts.micro, { color: colors.textSecondary })}>
@@ -760,6 +745,7 @@ export function LocalAssistantScreen() {
                   item={{ id: entry.id, seq: index + 1, kind: entry.role, text: entry.text, time: 0 }}
                   assistantIdentity={localIdentity}
                   onCopyText={copyText}
+                  runEdges={messageRunEdges(runRoles, index, false)}
                 />
               );
             }
@@ -986,4 +972,10 @@ export function LocalAssistantScreen() {
       <ToastHost bottomOffset={insets.bottom + 84} />
     </View>
   );
+}
+
+/** Local actions sit inside an assistant run; error notices break it. */
+function runRolesFor(entries: readonly { role: string }[]): MessageRunRole[] {
+  return entries.map((entry) => entry.role === "assistant" || entry.role === "user" ? entry.role
+    : entry.role === "action" ? "inside" : "break");
 }

@@ -1,6 +1,6 @@
 import { randomUUID } from "expo-crypto";
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
-import { ActivityIndicator, Modal, Pressable, ScrollView, Text, View, useWindowDimensions } from "react-native";
+import { ActivityIndicator, Modal, Pressable, ScrollView, StyleSheet, Text, View, useWindowDimensions } from "react-native";
 import { WebView } from "react-native-webview";
 
 import { encodeBase64, shouldStartPreviewNavigation } from "../../preview/model.ts";
@@ -10,9 +10,10 @@ import { useTheme } from "../../theme/ThemeProvider.tsx";
 import { screenEdges, useScreenInsets } from "../hooks/useScreenInsets.ts";
 import { useModalOrientation } from "../hooks/useScreenOrientation.ts";
 import { ActionButton, Card, text } from "./Primitives.tsx";
-import { ChevronLeftIcon, CloseIcon, FileIcon } from "./icons.tsx";
+import { CloseIcon, FileIcon } from "./icons.tsx";
 import { formatByteSize } from "./session-progress.ts";
 import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
+import { TopBarBackButton } from "./TopBar.tsx";
 
 export interface PreviewFile {
   mode: ViewerMode | "download";
@@ -153,26 +154,12 @@ export function DeliverablePreviewModal({
             paddingHorizontal: metrics.space.sm,
             paddingVertical: metrics.space.xs,
             gap: metrics.space.xs,
-            backgroundColor: colors.bgHeader,
-            borderBottomWidth: 1,
+            backgroundColor: colors.bg,
+            borderBottomWidth: StyleSheet.hairlineWidth,
             borderBottomColor: colors.border,
           }}
         >
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={onBack ? "返回交付文件" : "关闭预览"}
-            onPress={onBack ?? onClose}
-            style={({ pressed }) => ({
-              width: 44,
-              height: 44,
-              borderRadius: 22,
-              alignItems: "center",
-              justifyContent: "center",
-              backgroundColor: pressed ? colors.bgRow : "transparent",
-            })}
-          >
-            {onBack ? <ChevronLeftIcon size={18} color={colors.text} /> : <CloseIcon size={16} color={colors.text} />}
-          </Pressable>
+          <TopBarBackButton close={!onBack} label={onBack ? "返回交付文件" : "关闭预览"} onPress={onBack ?? onClose} />
           <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
             <Text accessibilityRole="header" numberOfLines={1} style={text(fonts.header, { color: colors.text, weight: "600" })}>
               {title}

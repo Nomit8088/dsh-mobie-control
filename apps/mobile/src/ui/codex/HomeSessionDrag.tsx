@@ -194,7 +194,7 @@ export function HomeSessionCell({ item, index, onLayout, style, onFocusCapture, 
   }, [cells, id, currentCell]);
   const raised = drag?.activeId === id;
   return <Animated.View onFocusCapture={onFocusCapture} style={[style, { transform: [{ translateY: currentCell.offset }] },
-    raised && [styles.raised, { shadowColor: colors.overlay }]]}
+    raised && [styles.raised, { shadowColor: colors.overlay, backgroundColor: colors.bgElevated }]]}
     onLayout={event => {
       const { y, height } = event.nativeEvent.layout;
       currentCell.frame = { index, y, height };

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { ActivityIndicator, AppState, Pressable, ScrollView, Text, View } from "react-native";
 import type { SessionRecord, SessionSubagent } from "@dsh-mobile/protocol";
 
+import { messageRunEdges, transcriptRunRole } from "../../chat/message-runs.ts";
 import { ChatRow } from "./ChatRows.tsx";
 import { StopIcon } from "./icons.tsx";
 import { ActionButton, Badge, Card, Pill, text } from "./Primitives.tsx";
@@ -228,6 +229,7 @@ export function SubagentHistoryView({
   const rows = cursor !== null
     ? buildSubagentRows(subagent.id, cursor, records, hasMore)
     : [];
+  const runRoles = rows.map(transcriptRunRole);
   const oldest = oldestRecordSeq(records);
 
   const toggleTools = (items: readonly ChatToolItem[]) => {
@@ -327,10 +329,11 @@ export function SubagentHistoryView({
         <Text style={muted}>暂无可显示的子代理记录</Text>
       ) : (
         <View style={{ gap: metrics.space.md }}>
-          {rows.map((row) => (
+          {rows.map((row, index) => (
             <ChatRow
               key={row.key}
               row={row}
+              runEdges={messageRunEdges(runRoles, index, false)}
               expandedTools={expandedTools}
               onToggleTools={toggleTools}
               onOpenTool={setDetailTool}
