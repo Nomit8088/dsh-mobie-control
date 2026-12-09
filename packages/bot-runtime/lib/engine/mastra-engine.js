@@ -808,7 +808,7 @@ export class MastraEngine {
             return;
         await this.#storage.init();
         for (const definition of this.#ledger.listPersonalBotDefinitions()) {
-            if (definition.ready)
+            if (definition.ready && !definition.deleted)
                 this.loadPersonalBot(definition);
         }
         const now = this.#now();

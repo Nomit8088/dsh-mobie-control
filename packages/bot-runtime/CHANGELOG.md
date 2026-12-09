@@ -4,6 +4,7 @@
 
 ## 0.1.0 · 2026-12-09
 
+- 修复节点重启时把已确认删除的个人 Bot 当作待加载 Agent 的问题。启动只加载就绪且未删除的 Bot，保留删除标记和操作账本。
 - 自定义话题在首个完成的回合后按首条用户消息确定性命名（不调用模型、不占配额）：去掉 Markdown、`@` 提及、URL、附件占位和多余空白，截到约 16 个汉字或 28 个拉丁字符并以「…」结尾，无可用文字时保留「新话题」。`bot_threads` 以幂等 `ALTER TABLE ADD COLUMN` 新增 `title_auto` 与 `suggested_at_count`，用户经 `bot/thread/update` 改名后不再自动覆盖。新增可选能力 `bot/v1/thread-suggest` 与模型工具 `bot_thread_suggest_new`：仅在协商该能力的单 Bot 交互回合挂载，话题已有至少 6 条消息、距上次建议至少 20 条消息、每回合最多 1 次；结果作为 `threadSuggestion` 附在完成回合的 `bot/turn/terminal` 与助手历史项上，未协商的连接收不到该字段。[多话题](../../docs/bot/architecture.md#123-单-bot-多话题threads与上下文重置)
 - 多人协作群消费签名群成员与 Bot 清单。支持群作用域准入、实时真人发言、触发者模型和配额、共享记忆角色门控与退权断流。跨账号群执行只装配公共能力。[群聊架构](../../docs/bot/architecture.md#16-phase-4b-多人协作群)
 

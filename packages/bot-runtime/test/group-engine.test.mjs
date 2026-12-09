@@ -129,6 +129,32 @@ function forbidPersonalThreads(ledger, engine, unexpected) {
 
 const unexpected = () => { assert.fail("Group execution touched a disallowed capability"); };
 
+test("startup loads active Bots alongside acknowledged deletion records", async t => {
+  const deletedBotId = "deleted_bot";
+  const operationId = "op_group_engine_delete";
+  const model = scriptedModel([], () => [], { inputTokens: 15, outputTokens: 5, totalTokens: 20 });
+  const { ledger, engine } = await fixture(t, model, ({ ledger }) => {
+    const now = Date.now();
+    ledger.beginPersonalOperation({
+      schemaVersion: 1, platformId, nodeId, botId: deletedBotId, ownerAccountId: accountId, operationId,
+      revision: 2, issuedAt: now, expiresAt: now + 60_000, change: { type: "delete" },
+    }, operationId);
+    ledger.finishPersonalOperation({
+      operationId, botId: deletedBotId, revision: 2, status: "applied", error: null, descriptor: null,
+    });
+    return {};
+  });
+  const deleted = ledger.getPersonalBotDefinition(deletedBotId);
+  assert.equal(deleted.ready, true);
+  assert.equal(deleted.deleted, true);
+  assert.throws(() => engine.loadPersonalBot(deleted), error => error instanceof BotError && error.code === "permission/denied");
+  const events = await runTurn(engine, "startup-active-bot", groupContext());
+  const terminal = events.at(-1);
+  assert.equal(terminal.type, "terminal");
+  assert.equal(terminal.status, "completed");
+  assert.equal(terminal.text, "Group response");
+});
+
 test("shared group mounts only public capabilities even if caller privacy allows private access", { timeout: 15_000 }, async t => {
   const triggerAccountId = "acc_trigger";
   const calls = [];
