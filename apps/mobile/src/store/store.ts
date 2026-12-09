@@ -49,7 +49,11 @@ export type ScreenRoute =
   | { name: "device_control" }
   /** On-device assistant (需求③, D3): offline skills + optional cloud loop. */
   | { name: "local_assistant" }
-  | { name: "bot_create"; personalScope: number }
+  /**
+   * Single create entry: 「个人 Bot | 群聊」. `personalScope` is null when the account has no personal Bot
+   * surface; `groupScope` is present only when group actions were offered when the route was opened.
+   */
+  | { name: "bot_create"; personalScope: number | null; groupScope?: number }
   /** Per-node L1 account memory and Skills library opened from the home drawer. */
   | { name: "bot_account_library"; personalScope: number }
   /** Independent remote Bot conversation (`/bot/v1`, M4). */

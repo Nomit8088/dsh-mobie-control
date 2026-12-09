@@ -5,31 +5,64 @@ import {
   BOT_PERSONAL_MAX_NAME,
   type BotPersonalItem,
 } from "@dsh-mobile/protocol";
+import { EMPTY_BOT_GROUPS, type BotGroupStore } from "../store/bot-group-store.ts";
 import { canCreatePersonalBot, type BotStore } from "../store/bot-store.ts";
 import type { BotAppearance } from "../theme/bot-appearance.ts";
 import { BotIdentityFields } from "../ui/codex/BotAppearancePicker.tsx";
-import { ManagementPage } from "../ui/codex/ManagementPage.tsx";
+import {
+  botCreateLayout,
+  botCreateOptions,
+  botCreateTab,
+  personalCreateBlockedReason,
+  personalGroupBlockedReason,
+  type BotCreateTab,
+} from "../ui/codex/bot-create-view.ts";
+import { CodexSegmented } from "../ui/codex/Controls.tsx";
+import { ManagementGroup, ManagementPage, ManagementRow } from "../ui/codex/ManagementPage.tsx";
 import { ActionButton, Badge, Card, Hint, text } from "../ui/codex/Primitives.tsx";
 import { personalBotError } from "../ui/codex/personal-bot-view.ts";
 import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
 import { KeyboardViewport } from "../ui/hooks/KeyboardViewport.tsx";
 import { useLayoutFrame } from "../ui/hooks/useLayoutFrame.ts";
 
+export type BotGroupCreateAction = "personal" | "shared" | "join";
+
+const noSubscription = () => () => {};
+const noGroups = () => EMPTY_BOT_GROUPS;
+const TABS = [
+  { value: "personal", label: "个人 Bot" },
+  { value: "group", label: "群聊" },
+] as const;
+
+/**
+ * The single creation entry behind the home "+": 「个人 Bot | 群聊」. The personal tab is the original form;
+ * the group tab links to the existing group create and join routes. `groupController` is passed only while
+ * the route's group scope is current.
+ */
 export function CreatePersonalBotScreen({
   store,
   scope,
+  groupController,
   onBack,
   onAccepted,
+  onGroupAction,
 }: {
   store: BotStore;
-  scope: number;
+  scope: number | null;
+  groupController?: BotGroupStore | undefined;
   onBack: () => void;
   onAccepted: (item: BotPersonalItem) => void;
+  onGroupAction?: (action: BotGroupCreateAction) => void;
 }) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
   const frame = useLayoutFrame();
   const { personal } = useSyncExternalStore(store.subscribe, store.getSnapshot);
+  const groups = useSyncExternalStore(groupController?.subscribe ?? noSubscription, groupController?.getSnapshot ?? noGroups);
+  const options = botCreateOptions(personal, groupController && onGroupAction ? groups : null);
+  const layout = botCreateLayout(options);
+  const [chosenTab, setChosenTab] = useState<BotCreateTab>(layout.initialTab);
+  const tab = botCreateTab(layout, chosenTab);
   const intent = personal.createIntent;
   const [name, setName] = useState(intent?.displayName ?? "");
   const [appearance, setAppearance] = useState<BotAppearance>({ avatar: BOT_PERSONAL_DEFAULT_AVATAR, accessory: null });
@@ -44,7 +77,7 @@ export function CreatePersonalBotScreen({
       ? personal.directory?.bots.find(item => item.operationId === previousIntent.current?.operationId)
       : undefined;
   const canonicalName = (intent?.displayName ?? name).trim();
-  const scopeCurrent = personal.scope === scope;
+  const scopeCurrent = scope !== null && personal.scope === scope;
   const readyToCreate = scopeCurrent && (canCreatePersonalBot(personal) || !!intent);
   const creation = personal.directory?.creation;
   const remainingQuota = creation ? Math.max(0, creation.limit - creation.used) : 0;
@@ -54,7 +87,7 @@ export function CreatePersonalBotScreen({
       : undefined;
 
   const submit = async () => {
-    if (!readyToCreate || submitting.current || !canonicalName || [...canonicalName].length > BOT_PERSONAL_MAX_NAME) {
+    if (scope === null || !readyToCreate || submitting.current || !canonicalName || [...canonicalName].length > BOT_PERSONAL_MAX_NAME) {
       return;
     }
     submitting.current = true;
@@ -130,22 +163,67 @@ export function CreatePersonalBotScreen({
     />
   );
 
+  // Keep the form once a submit or match is in flight, even if eligibility flickers meanwhile.
+  const personalForm = layout.personalForm || busy || !!intent || !!matched;
+  const landscapeForm = frame.landscape && tab === "personal" && personalForm;
+  const toggle = layout.showToggle ? (
+    <CodexSegmented options={TABS} value={tab} accessibilityLabel="创建类型"
+      disabled={busy} onChange={value => { Keyboard.dismiss(); setChosenTab(value); }} />
+  ) : null;
+  const groupReason = personalGroupBlockedReason(options);
+  const groupActions = (
+    <ManagementGroup>
+      <ManagementRow
+        label="新建个人群"
+        subtitle={groupReason ?? "和自己的多个 Bot 聊天"}
+        disabled={!options.personalGroup}
+        onPress={() => { if (options.personalGroup) onGroupAction?.("personal"); }}
+      />
+      {options.sharedGroup ? (
+        <ManagementRow label="新建协作群" subtitle="邀请其他账号一起和 Bot 聊天" onPress={() => onGroupAction?.("shared")} />
+      ) : null}
+      {options.joinShared ? (
+        <ManagementRow label="输入邀请码加入" subtitle="加入其他账号创建的协作群" onPress={() => onGroupAction?.("join")} />
+      ) : null}
+    </ManagementGroup>
+  );
+  const personalBlocked = (
+    <Card style={{ gap: metrics.space.sm }}>
+      <Hint accessibilityLiveRegion="polite">{personalCreateBlockedReason(personal)}</Hint>
+      {scopeCurrent ? (
+        <ActionButton
+          label="刷新资格"
+          size="sm"
+          disabled={personal.refreshing}
+          onPress={() => void store.refreshPersonalDirectory()}
+          style={{ alignSelf: "flex-start" }}
+        />
+      ) : null}
+    </Card>
+  );
+
   return (
     <KeyboardViewport>
       <ManagementPage
-        title="创建 Bot"
+        title={tab === "group" ? "新建群聊" : "创建 Bot"}
         onBack={() => {
           Keyboard.dismiss();
           onBack();
         }}
-        trailing={quotaText ? <Badge label={quotaText} tone={remainingQuota > 0 ? "online" : "muted"} /> : undefined}
+        trailing={tab === "personal" && quotaText ? <Badge label={quotaText} tone={remainingQuota > 0 ? "online" : "muted"} /> : undefined}
         columns={false}
-        scroll={!frame.landscape}
+        scroll={!landscapeForm}
       >
-        {frame.landscape ? fields : <>
-          {pendingCard}
-          {fields}
-          {actions}
+        {landscapeForm ? <>
+          {toggle ? <View style={{ paddingHorizontal: metrics.space.lg, paddingTop: metrics.space.sm }}>{toggle}</View> : null}
+          <View style={{ flex: 1, minHeight: 0 }}>{fields}</View>
+        </> : <>
+          {toggle}
+          {tab === "group" ? groupActions : personalForm ? <>
+            {pendingCard}
+            {fields}
+            {actions}
+          </> : personalBlocked}
         </>}
       </ManagementPage>
     </KeyboardViewport>

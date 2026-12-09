@@ -24,8 +24,8 @@ import type { SessionRecoveryStatus } from "./PlatformCachedChatScreen.tsx";
 import { requestAvatarMotion, type AvatarMotionRequest } from "../ui/brand/avatar-motion.ts";
 import { WhaleModeSwitcher } from "../ui/brand/WhaleModeSwitcher.tsx";
 import { BotHomeSection, resolveDisplayBots } from "../ui/codex/BotHomeSection.tsx";
-import { BotGroupHomeSection } from "../ui/codex/BotGroupHomeSection.tsx";
 import { BotHomeToolbar } from "../ui/codex/BotHomeToolbar.tsx";
+import { botCreateOptions, homeCreateButtonLabel, showsHomeCreateButton } from "../ui/codex/bot-create-view.ts";
 import { CachedHomeSessions } from "../ui/codex/CachedHomeSessions.tsx";
 import { ComputerIcon } from "../ui/codex/ComputerIcon.tsx";
 import { GlobalInboxSheet, type GlobalInboxHostEntry } from "../ui/codex/GlobalInboxSheet.tsx";
@@ -472,19 +472,18 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
     navigate({ name: "bot_group_chat", nodeId: target.nodeId, groupId: target.groupId, groupScope: scope, ...(target.shared ? { shared: true } : {}) });
   }, [groupController, navigate]);
 
-  const openCreateGroup = useCallback((shared?: true) => {
-    const scope = groupController?.getSnapshot().scope;
-    if (scope == null) return;
+  // The header "+" opens the create screen, which offers 「个人 Bot | 群聊」 for whichever sides exist.
+  const openCreateEntry = useCallback(() => {
+    const personalSnapshot = botStore?.getSnapshot().personal;
+    const groupSnapshot = groupController?.getSnapshot();
+    if (!personalSnapshot || !showsHomeCreateButton(botCreateOptions(personalSnapshot, groupSnapshot))) return;
     Keyboard.dismiss();
-    navigate({ name: "bot_group_create", groupScope: scope, ...(shared ? { shared } : {}) });
-  }, [groupController, navigate]);
-
-  const openJoinGroup = useCallback(() => {
-    const snapshot = groupController?.getSnapshot();
-    if (snapshot?.scope == null || !snapshot.canJoinShared) return;
-    Keyboard.dismiss();
-    navigate({ name: "bot_group_join", groupScope: snapshot.scope });
-  }, [groupController, navigate]);
+    navigate({
+      name: "bot_create",
+      personalScope: personalSnapshot.scope,
+      ...(groupSnapshot?.scope != null ? { groupScope: groupSnapshot.scope } : {}),
+    });
+  }, [botStore, groupController, navigate]);
 
   const refreshBotsAndDirectory = useCallback(() => {
     void botStore?.refreshDirectory();
@@ -503,6 +502,8 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
     ((botState?.directoryStatus !== "unsupported" && (resolveDisplayBots(botState).length > 0 || canCreateBot || groups.groups.length > 0))
       || groups.sharedGroups.length > 0 || groups.canCreateShared || groups.canJoinShared),
   );
+  const createOptions = botCreateOptions(personal, groups);
+  const showCreate = Boolean(botStore) && showsHomeCreateButton(createOptions);
   const canSwitchMode = hasWorkbench && hasBotSurface;
   const showBotHome = Boolean(botStore) && (!hasWorkbench || (canSwitchMode && botPrefs.homeMode === "bots"));
   useEffect(() => {
@@ -658,11 +659,11 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
           onToggle={toggleHomeMode}
         />
         <View style={styles.headerRightGroup}>
-          {canCreateBot ? (
+          {showCreate ? (
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel={personal?.createIntent ? "继续创建个人 Bot" : "创建个人 Bot"}
-              onPress={openCreateBot}
+              accessibilityLabel={homeCreateButtonLabel(createOptions)}
+              onPress={openCreateEntry}
               style={({ pressed }) => [
                 styles.botCreateCircle,
                 {
@@ -685,7 +686,6 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
         <ScrollView style={{ flex: 1 }} keyboardShouldPersistTaps="handled"
           refreshControl={<RefreshControl refreshing={refreshingBots} onRefresh={refreshBotsAndDirectory}
             colors={[colors.text]} tintColor={colors.text} />}>
-          <BotGroupHomeSection snapshot={groups} query={botQuery} onOpen={openGroup} onCreate={openCreateGroup} onJoin={openJoinGroup} />
           <BotHomeSection
             snapshot={botState}
             botStore={botStore}
@@ -699,6 +699,8 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
             onToast={showToast}
             searchQuery={botQuery}
             compact={frame.landscape}
+            groups={groups}
+            onOpenGroup={openGroup}
           />
         </ScrollView>
         <BotHomeToolbar query={botQuery} onQueryChange={setBotQuery} onOpenConnections={() => {

@@ -321,13 +321,26 @@ export function AppNavigator() {
     {route.name === "local_assistant" && <LocalAssistantScreen />}
     {route.name === "bot_create" && botStore && platformAccount && routeScope === botScope && (() => {
       const generation = platformAccount.currentGeneration();
-      return <CreatePersonalBotScreen key={route.personalScope} store={botStore} scope={route.personalScope} onBack={back}
+      const routeGroups = groupController && route.groupScope !== undefined && route.groupScope === groupScope ? groupController : undefined;
+      return <CreatePersonalBotScreen key={route.personalScope ?? "none"} store={botStore} scope={route.personalScope} onBack={back}
+        groupController={routeGroups}
+        onGroupAction={action => {
+          // Replace the chooser so leaving or finishing the group flow returns to home, not back to「群聊」.
+          const routes = store.getState().routes;
+          const snapshot = routeGroups?.getSnapshot();
+          if (routes.at(-1) !== route || route.groupScope === undefined || snapshot?.scope !== route.groupScope) return;
+          if (action === "join" && !snapshot.canJoinShared) return;
+          const next = action === "join" ? { name: "bot_group_join" as const, groupScope: route.groupScope }
+            : { name: "bot_group_create" as const, groupScope: route.groupScope, ...(action === "shared" ? { shared: true as const } : {}) };
+          store.setState({ routes: [...routes.slice(0, -1), next] });
+        }}
         onAccepted={item => {
           const routes = store.getState().routes;
-          if (routes.at(-1) !== route || botStore.getSnapshot().personal.scope !== route.personalScope
+          const personalScope = route.personalScope;
+          if (routes.at(-1) !== route || personalScope === null || botStore.getSnapshot().personal.scope !== personalScope
             || !platformGenerationMatches(generation, platformAccount.currentGeneration())) return;
           store.setState({ routes: [...routes.slice(0, -1), {
-            name: "bot_chat", nodeId: item.nodeId, botId: item.botId, personalScope: route.personalScope,
+            name: "bot_chat", nodeId: item.nodeId, botId: item.botId, personalScope,
           }] });
         }} />;
     })()}

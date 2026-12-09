@@ -1,13 +1,11 @@
-import { useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import type { BotGroupBotView } from "@dsh-mobile/protocol";
 import { extractBotPreviewText } from "../../store/bot-cache.ts";
-import type { BotGroupsSnapshot, BotGroupTarget } from "../../store/bot-group-store.ts";
-import { BotAvatar } from "./BotAvatar.tsx";
-import { ActionButton, Badge, Hint, text } from "./Primitives.tsx";
-import { ChevronRightIcon } from "./icons.tsx";
-import { CodexSheet, SheetRow } from "./Sheet.tsx";
-import { useScreenInsets } from "../hooks/useScreenInsets.ts";
+import type { BotGroupTarget } from "../../store/bot-group-store.ts";
+import { BotAvatar, BotPinBadge } from "./BotAvatar.tsx";
+import type { HomeGroupEntry } from "./bot-home-view.ts";
+import { RotatingChevron } from "./Motion.tsx";
+import { Badge, Hint, text } from "./Primitives.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
 
 export function GroupAvatarStack({ members, size = 32 }: { members: readonly BotGroupBotView[]; size?: number }) {
@@ -22,85 +20,121 @@ export function GroupAvatarStack({ members, size = 32 }: { members: readonly Bot
   </View>;
 }
 
-export function BotGroupHomeSection({ snapshot, query, onOpen, onCreate, onJoin }: {
-  snapshot: BotGroupsSnapshot;
-  query: string;
+const MENU_HINT = "点按打开群聊，长按置顶或取消置顶";
+const MENU_ACTION = [{ name: "longpress", label: "打开群聊操作菜单" }] as const;
+
+function groupPreview(entry: HomeGroupEntry): string {
+  if (entry.kind === "shared") return `${entry.shared.members.length} 位成员 · ${entry.members.length} 位 Bot`;
+  const latest = entry.summary.latestMessage;
+  return latest ? `${latest.senderName} · ${extractBotPreviewText(latest.text) || "消息"}`
+    : `${entry.members.filter(member => member.status === "active").length} 位 Bot`;
+}
+
+/**
+ * The 「群聊」 section between the pin stage and the Bot sections. Same collapsible header as 「我的 Bot」;
+ * creating and joining live behind the home "+".
+ */
+export function BotGroupHomeSection({ rows, expanded, directoryError, sharedError, compact = false, onToggle, onOpen, onMenu }: {
+  rows: readonly HomeGroupEntry[];
+  expanded: boolean;
+  directoryError: string | null;
+  sharedError: string | null;
+  compact?: boolean;
+  onToggle: () => void;
   onOpen: (target: BotGroupTarget) => void;
-  onCreate: (shared?: true) => void;
-  onJoin: () => void;
+  onMenu: (entry: HomeGroupEntry) => void;
 }) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
-  const insets = useScreenInsets();
-  const [createOpen, setCreateOpen] = useState(false);
-  const search = query.trim().toLocaleLowerCase();
-  const rows = snapshot.groups.filter(({ group, members, latestMessage }) => !search
-    || [group.title, latestMessage?.senderName, ...members.map(member => member.displayName)]
-      .some(value => value?.toLocaleLowerCase().includes(search)));
-  const sharedRows = snapshot.sharedGroups.filter(group => !search
-    || [group.title, ...group.members.map(member => member.displayName), ...group.bots.map(bot => bot.displayName)]
-      .some(value => value.toLocaleLowerCase().includes(search)));
-  const canCreatePersonal = !search && snapshot.nodes.some(node => node.candidates.length >= 2);
-  const canCreateShared = !search && snapshot.canCreateShared;
-  const canJoin = !search && snapshot.canJoinShared;
-  if (!rows.length && !sharedRows.length && !canCreatePersonal && !canCreateShared && !canJoin && !snapshot.directoryError && !snapshot.sharedError) return null;
-  const openCreate = (shared?: true) => { setCreateOpen(false); onCreate(shared); };
-  return <View style={[styles.section, { borderBottomColor: colors.hairline }]}>
-    <View style={styles.header}>
-      <Text accessibilityRole="header" style={text(fonts.body, { color: colors.text, weight: "700", flex: 1 })}>群聊</Text>
-      {canJoin ? <ActionButton label="输入邀请码" size="sm" onPress={onJoin} /> : null}
-      {canCreatePersonal || canCreateShared ? <ActionButton label="新建群聊" size="sm" onPress={() => {
-        if (canCreatePersonal && canCreateShared) setCreateOpen(true);
-        else openCreate(canCreateShared ? true : undefined);
-      }} /> : null}
-    </View>
-    {rows.map(({ group, members, latestMessage, running }) => {
-      const preview = latestMessage ? `${latestMessage.senderName} · ${extractBotPreviewText(latestMessage.text) || "消息"}`
-        : `${members.filter(member => member.status === "active").length} 位 Bot`;
-      return <Pressable key={`${group.nodeId}:${group.groupId}`} accessibilityRole="button"
-        accessibilityLabel={[group.title, "个人群", running ? "正在回复" : null, preview].filter(Boolean).join("，")}
-        onPress={() => onOpen(group)} style={({ pressed }) => [styles.row, { backgroundColor: pressed ? colors.bgRow : "transparent" }]}>
-        <GroupAvatarStack members={members} />
+  return <View style={styles.section}>
+    {rows.length > 0 ? <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={`群聊，${rows.length} 个`}
+      accessibilityState={{ expanded }}
+      onPress={onToggle}
+      style={({ pressed }) => [styles.header, { opacity: pressed ? 0.72 : 1 }]}
+    >
+      <Text style={text(fonts.small, { color: colors.textSecondary, weight: "500" })}>群聊</Text>
+      <Text style={text(fonts.tiny, { color: colors.textTertiary })}>{rows.length}</Text>
+      <RotatingChevron expanded={expanded} collapsedDeg={0} expandedDeg={90} size={11} color={colors.textTertiary} />
+    </Pressable> : null}
+    {expanded ? rows.map(entry => {
+      const running = entry.kind === "personal" && entry.summary.running;
+      const kindLabel = entry.kind === "shared" ? "协作群" : "个人群";
+      const preview = groupPreview(entry);
+      return <Pressable key={entry.key} accessibilityRole="button"
+        accessibilityLabel={[entry.title, kindLabel, running ? "正在回复" : null, preview].filter(Boolean).join("，")}
+        accessibilityHint={MENU_HINT}
+        accessibilityActions={MENU_ACTION}
+        onAccessibilityAction={event => { if (event.nativeEvent.actionName === "longpress") onMenu(entry); }}
+        onPress={() => onOpen(entry.target)}
+        onLongPress={() => onMenu(entry)}
+        delayLongPress={320}
+        style={({ pressed }) => [styles.row, compact && styles.compactRow, { backgroundColor: pressed ? colors.bgRow : "transparent" }]}>
+        <GroupAvatarStack members={entry.members} size={compact ? 28 : 32} />
         <View style={styles.rowBody}>
           <View style={styles.rowTitle}>
-            <Text numberOfLines={1} style={text(fonts.title, { color: colors.text, weight: "600", flexShrink: 1 })}>{group.title}</Text>
-            <Badge label="个人群" tone="muted" />
+            <Text numberOfLines={1} style={text(fonts.title, { color: colors.text, weight: "600", flexShrink: 1 })}>{entry.title}</Text>
+            <Badge label={kindLabel} tone="muted" />
             {running ? <Badge label="回复中" tone="online" /> : null}
           </View>
           <Text numberOfLines={1} style={text(fonts.small, { color: colors.textSecondary })}>{preview}</Text>
         </View>
-        <ChevronRightIcon color={colors.textTertiary} />
       </Pressable>;
-    })}
-    {sharedRows.map(group => <Pressable key={`shared:${group.nodeId}:${group.groupId}`} accessibilityRole="button"
-      accessibilityLabel={`${group.title}，协作群，${group.members.length} 位成员，${group.bots.length} 位 Bot`}
-      onPress={() => onOpen({ nodeId: group.nodeId, groupId: group.groupId, shared: true })}
-      style={({ pressed }) => [styles.row, { backgroundColor: pressed ? colors.bgRow : "transparent" }]}>
-      <GroupAvatarStack members={group.bots} />
-      <View style={styles.rowBody}>
-        <View style={styles.rowTitle}>
-          <Text numberOfLines={1} style={text(fonts.title, { color: colors.text, weight: "600", flexShrink: 1 })}>{group.title}</Text>
-          <Badge label="协作群" tone="muted" />
-        </View>
-        <Text numberOfLines={1} style={text(fonts.small, { color: colors.textSecondary })}>{group.members.length} 位成员 · {group.bots.length} 位 Bot</Text>
-      </View>
-      <ChevronRightIcon color={colors.textTertiary} />
-    </Pressable>)}
-    {snapshot.directoryError ? <Hint accessibilityLiveRegion="polite">{snapshot.directoryError}</Hint> : null}
-    {snapshot.sharedError ? <Hint accessibilityLiveRegion="polite">{snapshot.sharedError}</Hint> : null}
-    <CodexSheet visible={createOpen && canCreatePersonal && canCreateShared} title="新建群聊" bottomInset={insets.bottom} onClose={() => setCreateOpen(false)}>
-      <SheetRow title="个人群" note="和自己的多个 Bot 聊天" onPress={() => openCreate()} />
-      <SheetRow title="协作群" note="邀请其他账号一起和 Bot 聊天" onPress={() => openCreate(true)} />
-    </CodexSheet>
+    }) : null}
+    {directoryError ? <Hint accessibilityLiveRegion="polite" style={styles.hint}>{directoryError}</Hint> : null}
+    {sharedError ? <Hint accessibilityLiveRegion="polite" style={styles.hint}>{sharedError}</Hint> : null}
   </View>;
 }
 
+/** Pin-stage tile for a group: avatar stack, title and the same star badge as pinned Bots. */
+export function BotGroupPinnedTile({ entry, compact, onOpen, onMenu }: {
+  entry: HomeGroupEntry;
+  compact: boolean;
+  onOpen: (target: BotGroupTarget) => void;
+  onMenu: (entry: HomeGroupEntry) => void;
+}) {
+  const colors = useCodexColors();
+  const fonts = useCodexFonts();
+  const stage = compact ? 36 : 74;
+  return <Pressable
+    accessibilityRole="button"
+    accessibilityLabel={`置顶${entry.kind === "shared" ? "协作群" : "个人群"} ${entry.title}`}
+    accessibilityHint={MENU_HINT}
+    accessibilityActions={MENU_ACTION}
+    onAccessibilityAction={event => { if (event.nativeEvent.actionName === "longpress") onMenu(entry); }}
+    onPress={() => onOpen(entry.target)}
+    onLongPress={() => onMenu(entry)}
+    delayLongPress={320}
+    style={({ pressed }) => [
+      compact ? [styles.pinnedChip, { borderColor: colors.hairline }] : styles.pinnedTile,
+      { backgroundColor: pressed ? colors.bgRow : compact ? colors.bgElevated : "transparent" },
+    ]}
+  >
+    <View style={[compact ? styles.pinnedStackCompact : styles.pinnedStack, !compact && { backgroundColor: colors.bgElevated, borderColor: colors.hairline }]}>
+      <GroupAvatarStack members={entry.members} size={compact ? 22 : 28} />
+      <BotPinBadge size={stage} />
+    </View>
+    <Text numberOfLines={1} style={text(fonts.small, { color: colors.text, weight: "600", maxWidth: compact ? 120 : 92,
+      textAlign: compact ? "left" : "center" })}>
+      {entry.title}
+    </Text>
+  </Pressable>;
+}
+
 const styles = StyleSheet.create({
-  section: { borderBottomWidth: StyleSheet.hairlineWidth, paddingHorizontal: metrics.space.lg, paddingBottom: metrics.space.sm },
-  header: { flexDirection: "row", alignItems: "center", gap: metrics.space.sm, minHeight: 44 },
+  section: { marginTop: metrics.space.xs },
+  header: { minHeight: 44, paddingHorizontal: metrics.space.xl, flexDirection: "row", alignItems: "center", gap: metrics.space.xs + 2 },
   avatars: { flexDirection: "row", alignItems: "center", flexShrink: 0 },
-  row: { minHeight: 64, borderRadius: metrics.radius.card, flexDirection: "row", alignItems: "center", gap: metrics.space.sm,
-    paddingHorizontal: metrics.space.sm, paddingVertical: metrics.space.xs },
-  rowBody: { flex: 1, minWidth: 0, gap: 2 },
+  row: { minHeight: 68, flexDirection: "row", alignItems: "center", gap: metrics.space.md,
+    paddingHorizontal: metrics.space.xl, paddingVertical: metrics.space.sm + 2 },
+  compactRow: { minHeight: 52, paddingVertical: metrics.space.xs },
+  rowBody: { flex: 1, minWidth: 0, gap: 3 },
   rowTitle: { flexDirection: "row", alignItems: "center", gap: metrics.space.xs },
+  hint: { paddingHorizontal: metrics.space.xl, paddingVertical: metrics.space.xs },
+  pinnedTile: { width: 96, alignItems: "center", gap: metrics.space.sm, paddingVertical: metrics.space.xs, borderRadius: metrics.radius.card },
+  pinnedChip: { minHeight: 48, flexDirection: "row", alignItems: "center", paddingHorizontal: metrics.space.sm, gap: metrics.space.sm,
+    borderWidth: 1, borderRadius: metrics.radius.card },
+  pinnedStack: { width: 74, height: 74, borderRadius: 24, borderWidth: StyleSheet.hairlineWidth, alignItems: "center", justifyContent: "center" },
+  pinnedStackCompact: { height: 36, minWidth: 36, paddingRight: 6, justifyContent: "center" },
 });

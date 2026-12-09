@@ -28,32 +28,7 @@ export function BotAvatar({
   const preset = botAvatarPreset(avatar) ?? DEFAULT_AVATAR_PRESET;
 
   const badgeNode = pinBadge ? (
-    <View
-      style={{
-        position: "absolute",
-        right: -2,
-        bottom: -2,
-        width: Math.max(18, Math.round(size * 0.28)),
-        height: Math.max(18, Math.round(size * 0.28)),
-        borderRadius: Math.max(9, Math.round(size * 0.14)),
-        backgroundColor: "#F59E0B",
-        borderWidth: 2,
-        borderColor: colors.bg,
-        alignItems: "center",
-        justifyContent: "center",
-      }}
-    >
-      <Text
-        allowFontScaling={false}
-        style={text(Math.max(9, Math.round(size * 0.14)), {
-          color: "#FFFFFF",
-          weight: "800",
-          includeFontPadding: false,
-        })}
-      >
-        ★
-      </Text>
-    </View>
+    <BotPinBadge size={size} />
   ) : presence ? (
     <View
       style={{
@@ -81,6 +56,39 @@ export function BotAvatar({
     <View importantForAccessibility="no-hide-descendants" style={{ width: size, height: size, flexShrink: 0, position: "relative" }}>
       <AvatarPortrait preset={preset} size={size} accessory={accessory} motion={motion} />
       {badgeNode}
+    </View>
+  );
+}
+
+/** Amber star shown on pinned tiles; `size` is the avatar it decorates. */
+export function BotPinBadge({ size }: { size: number }) {
+  const colors = useCodexColors();
+  return (
+    <View
+      style={{
+        position: "absolute",
+        right: -2,
+        bottom: -2,
+        width: Math.max(18, Math.round(size * 0.28)),
+        height: Math.max(18, Math.round(size * 0.28)),
+        borderRadius: Math.max(9, Math.round(size * 0.14)),
+        backgroundColor: "#F59E0B",
+        borderWidth: 2,
+        borderColor: colors.bg,
+        alignItems: "center",
+        justifyContent: "center",
+      }}
+    >
+      <Text
+        allowFontScaling={false}
+        style={text(Math.max(9, Math.round(size * 0.14)), {
+          color: "#FFFFFF",
+          weight: "800",
+          includeFontPadding: false,
+        })}
+      >
+        ★
+      </Text>
     </View>
   );
 }

@@ -272,7 +272,7 @@ function MoveChoice({ icon, label, selected, onPress }: {
   );
 }
 
-function MenuRow({
+export function MenuRow({
   icon,
   label,
   danger = false,

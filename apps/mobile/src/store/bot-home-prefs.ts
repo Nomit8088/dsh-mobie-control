@@ -4,8 +4,9 @@
  * Isolation & security invariants:
  *  - Strictly keyed by SHA-256(`[platformOrigin, accountId]`) so switching accounts
  *    or platforms never leaks pinned/workbench Bot preferences.
- *  - Stores opaque `"${nodeId}:${botId}"` keys and local UI choices, including appearance
- *    and Bot folder names. Never stores messages, prompts, credentials, or tokens.
+ *  - Stores opaque `"${nodeId}:${botId}"` keys (plus `group:` / `shared:` group pin keys in
+ *    `pinnedKeys`) and local UI choices, including appearance and Bot folder names. Never
+ *    stores messages, prompts, credentials, or tokens.
  *  - Consumers MUST intersect `pinnedKeys` / `workbenchKeys` / folder membership with
  *    the live authorized Bot directory; revoked or deleted Bots vanish automatically
  *    without trusting stale local keys. Folder names stay until the user deletes them.
@@ -77,6 +78,15 @@ export function botAppearancePreference(state: BotHomePrefsState, key: string): 
 
 export function botPrefKey(nodeId: string, botId: string): string {
   return `${nodeId}:${botId}`;
+}
+
+/**
+ * Pin key for a group chat, stored in the same `pinnedKeys` list so Bots and groups share one pin order.
+ * Bot keys always begin with a `bn_` node id, so the `group:` / `shared:` prefixes cannot collide with them,
+ * and Bot-only consumers (folders, Workbench) simply find no matching Bot row for these keys.
+ */
+export function botGroupPinKey(target: { readonly nodeId: string; readonly groupId: string; readonly shared?: boolean | undefined }): string {
+  return `${target.shared ? "shared" : "group"}:${target.nodeId}:${target.groupId}`;
 }
 
 export function botHomePrefsStorageKey(scope: BotHomePrefsScope): string {
