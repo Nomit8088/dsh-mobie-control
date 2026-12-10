@@ -73,6 +73,12 @@
 
 容器入口每 5 秒检查 `BOT_CONFIG_PATH`（默认 `/etc/cetus-bot/bots.json`）中的顶层 `models[]`。有效变更整组生效，读取或校验失败时继续使用上一次有效目录。保留配置目录的只读挂载，使用宿主机上的目录内文件进行更新。其他启动配置（包括 `providers` 和能力发现开关）在启动时读取。升级 Bot Runtime 时可以一并启用能力发现，后续编辑 `models[]` 无需重启。配套 App 打开会话模型选择器时向 Bot 节点读取最新选项。已获账号授权的模型可以直接更新能力，新增模型 ID 仍由 Gateway 分配。[Bot 模型选项协议](../../docs/shared/protocol.md#bot-模型选项协议)
 
+### 群聊模型故障排查
+
+节点台账 `ledger.sqlite` 中的 `audit_log` 记录 `turn.model_retry` 和 `turn.model_error`，可用 `subject` 对应 `turn_intents.turn_id`，查询该发言 Bot 的模型和回合终态。`outcome` 记录结构化类别，例如 `network:EAI_AGAIN`、`request:http:503` 或 `stream:unclassified`。审计只保存分类和回合坐标，供应商原始错误、请求体、响应体与凭据不进入该记录。群聊每只 Bot 的回合最多重试一次尚未建立的模型流。上游要求等待超过两秒时，当前回合直接结算。
+
+同一时间多个 Bot 失败时，从正在运行的容器分别检查模型端点、平台域名与网页工具使用的外部域名。若容器反复报 `EAI_AGAIN` 而宿主机能解析同一个域名，优先检查容器和 VM 的 DNS 转发。模型 HTTP 请求失败时，对照模型网关同一时间的请求记录。探活通过表示服务能接受连接，验证回复恢复要另测一条短的流式模型请求。
+
 ## 公网搜索与网页读取
 
 账号在 Gateway 获授 `search` 权限时，其名下 Bot 可以读取已知的公开网页链接，并在节点有 DeepSeek API Key 时调用 DeepSeek Search API 搜索公网。网页读取单独可用，无需搜索密钥或 Chromium。

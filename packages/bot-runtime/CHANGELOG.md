@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- 群聊每只 Bot 的单个回合最多重试一次尚未建立流的模型请求，覆盖暂时性连接错误和部分上游 HTTP 错误。已执行的工具和已开始的回复流不会因这次重试重放。在节点台账按原回合 ID 记录脱敏的模型重试和失败类别。[节点排查](../../deploy/bot-runtime/README.md#群聊模型故障排查)
+
 - 新增可选能力 `bot/v1/group-sender-name`：个人 Bot 连接协商后，握手上下文带 `groupSenderName: true`，个人群的 `bot/group/turn/send` 可附带账号显示名称 `senderName`，用户消息和群内 Bot 看到的发言人改用这个名字，未提供时仍为「群主」。多人群拒绝该字段。[群聊协议](../../docs/shared/protocol.md#bot-群聊协议)
 
 ## 0.1.0 · 2026-12-09

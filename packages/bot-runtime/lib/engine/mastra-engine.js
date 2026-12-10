@@ -5,6 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { Mastra } from "@mastra/core";
 import { Agent } from "@mastra/core/agent";
+import { resolveModelConfig } from "@mastra/core/llm";
 import { RequestContext } from "@mastra/core/request-context";
 import { InMemoryStore, TABLE_MESSAGES } from "@mastra/core/storage";
 import { createTool } from "@mastra/core/tools";
@@ -12,6 +13,7 @@ import { z } from "zod";
 import { LibSQLStore } from "@mastra/libsql";
 import { Memory, asUserTurn } from "@mastra/memory";
 import { BOT_DEFAULT_LIMITS, BOT_DSH_MAX_RECEIPTS_PER_TURN, BotError, botAgentId, botMainThreadId, botResourceId, botValueCanonicalJson, isBotGroupId, isBotId, toBotWireError, } from "@dsh-mobile/protocol";
+import { StreamErrorRetryProcessor } from "@mastra/core/processors";
 import { nodeSha256Hex } from "../admission.js";
 import { classifyComputerExecRisk, evaluateComputerExecPrecheck, formatComputerToolProgressSummary, mountAdminComputerTools, } from "../capabilities/computer.js";
 import { createPersonalAgentTools, createTurnMemoryEventCollector, } from "../capabilities/memory.js";
@@ -28,6 +30,7 @@ import { createLedgerSchedulePrepareHook, } from "../ledger.js";
 import { estimateTextTokens } from "../memory-guard.js";
 import { BotModelCatalogManager } from "../model-catalog.js";
 import { injectTurnAttachmentContent, prepareTurnAttachmentContent } from "./attachment-content.js";
+import { describeGroupModelFailure, withGroupModelRecovery } from "./group-model-recovery.js";
 import { resolveGroupExecutionPrivacy } from "./group-orchestrator.js";
 import { runPostTurnMemoryExtraction } from "./memory-extractor.js";
 import { buildAgentSystemPrompt, formatGroupPromptContext } from "./prompt-builder.js";
@@ -559,7 +562,8 @@ export class MastraEngine {
         }
         return null;
     }
-    createAgent(bot, accountId, useMemory = true) {
+    createAgent(bot, accountId, groupModelRecovery) {
+        const useMemory = groupModelRecovery === undefined;
         return new Agent({
             id: botAgentId(bot.botId),
             name: bot.displayName,
@@ -667,14 +671,19 @@ export class MastraEngine {
                     },
                 }],
             maxRetries: 0,
+            // Replace Mastra's stream retry processor for groups. The request retry runs before a stream is returned.
+            ...(groupModelRecovery ? { errorProcessors: [new StreamErrorRetryProcessor({ maxRetries: 0 })] } : {}),
             defaultOptions: { maxSteps: this.#defaultMaxSteps },
-            model: ({ requestContext }) => {
+            model: ({ requestContext, mastra }) => {
                 const override = requestContext?.get(RC_MODEL);
                 const scope = requestContext?.get(RC_SCOPE);
                 if (!scope || scope.accountId !== accountId || !override || !scope.allowedModels.includes(override)) {
                     throw new BotError("permission/denied", "Bot turn requires an authorized account and model");
                 }
-                return this.resolveModelConfig(bot.botId, override, scope.accountId);
+                const config = this.resolveModelConfig(bot.botId, override, scope.accountId);
+                if (!groupModelRecovery)
+                    return config;
+                return resolveModelConfig(config, requestContext, mastra).then(model => model.specificationVersion === "v1" ? model : withGroupModelRecovery(model, groupModelRecovery));
             },
             tools: ({ requestContext }) => {
                 const injected = requestContext?.get(RC_TOOLS);
@@ -1637,6 +1646,11 @@ export class MastraEngine {
         let settled = false;
         let toolsCleanup = null;
         let groupMastra;
+        let groupModelFailure;
+        const auditGroupModel = (event, outcome) => {
+            this.#ledger.appendAudit({ at: this.#now(), event, nodeId: scope.nodeId, botId: scope.botId,
+                accountId: scope.accountId, subject: turnId, outcome });
+        };
         let receivedInput = text;
         const estimateFallbackTokens = () => estimateTurnTokens(receivedInput, fullText, attachmentContent?.inputTokenBudget ?? 0);
         try {
@@ -1840,7 +1854,19 @@ export class MastraEngine {
                 receivedInput = `${builtSystemPrompt}\n\n${groupPrefill}\n\n${authoredMessage.content}`;
             // The pinned Mastra version needs a workflow store to park an approval.
             // Each group speaker gets a separate in-memory store and no chat Memory instance.
-            const agent = personalAgent ?? this.createAgent(bot, scope.accountId, false);
+            let modelRetryAvailable = true;
+            const agent = personalAgent ?? this.createAgent(bot, scope.accountId, {
+                takeRetry: () => {
+                    const available = modelRetryAvailable;
+                    modelRetryAvailable = false;
+                    return available;
+                },
+                beforeRetry: category => {
+                    assertAccess?.();
+                    auditGroupModel("turn.model_retry", category);
+                },
+                onFailure: category => { groupModelFailure = `request:${category}`; },
+            });
             if (groupContext) {
                 groupMastra = new Mastra({
                     logger: false,
@@ -2040,6 +2066,9 @@ export class MastraEngine {
                         };
                     }
                     else if (cType === "error" || cType === "tripwire") {
+                        if (groupContext) {
+                            groupModelFailure ??= cType === "tripwire" ? "tripwire" : `stream:${describeGroupModelFailure(payload?.error).category}`;
+                        }
                         throw new BotError("turn/failed", attachmentContent ? "Model failed to process the attachment turn" : "Bot model run failed");
                     }
                     else if (cType === "finish") {
@@ -2438,6 +2467,8 @@ export class MastraEngine {
             const finishedAt = this.#now();
             const isRevoke = handle.abortReason === "revoked" || isAccessRevoked(error);
             const isCancel = !isRevoke && (turnController.signal.aborted || (error instanceof BotError && error.code === "turn/cancelled"));
+            if (groupModelFailure && !isRevoke && !isCancel)
+                auditGroupModel("turn.model_error", groupModelFailure);
             const retired = this.#ledger.retireConfirmationsForTurn(turnId, isRevoke ? "revoked" : "cancelled", finishedAt);
             for (const c of retired) {
                 yield {

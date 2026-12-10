@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { once } from "node:events";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -155,6 +157,88 @@ test("startup loads active Bots alongside acknowledged deletion records", async 
   assert.equal(terminal.text, "Group response");
 });
 
+test("group model requests retry transient HTTP failures once and audit only their safe classifications", { timeout: 15_000 }, async t => {
+  const scenarios = [503, 200, 401, 429, 503, 503];
+  const requests = [];
+  const server = createServer((req, res) => {
+    req.resume();
+    const status = scenarios.shift();
+    requests.push(status);
+    if (status !== 200) {
+      res.writeHead(status ?? 500, { "content-type": "application/json", ...(status === 429 ? { "retry-after": "60" } : {}) });
+      res.end(JSON.stringify({ error: { message: "private provider payload" } }));
+      return;
+    }
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    const choices = [{ index: 0, delta: { content: "Recovered" }, finish_reason: "stop" }];
+    res.end(`data: ${JSON.stringify({ id: "diagnostic", model: modelId, choices })}\n\ndata: [DONE]\n\n`);
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => new Promise(resolve => {
+    server.close(resolve);
+    server.closeAllConnections();
+  }));
+  const { engine, ledger } = await fixture(t, {
+    id: modelId, url: `http://127.0.0.1:${server.address().port}/v1`, apiKey: "fixture-api-key",
+  }, () => ({}));
+
+  const recovered = await runTurn(engine, "http_recovered", groupContext());
+  assert.equal(recovered.at(-1).status, "completed");
+  assert.equal(recovered.at(-1).text, "Recovered");
+  const unauthorized = await runTurn(engine, "http_unauthorized", groupContext());
+  const throttled = await runTurn(engine, "http_long_retry_after", groupContext());
+  const unavailable = await runTurn(engine, "http_unavailable", groupContext());
+  for (const events of [unauthorized, throttled, unavailable]) {
+    assert.equal(events.at(-1).status, "failed");
+    assert.equal(events.at(-1).error.code, "turn/failed");
+    assert.doesNotMatch(JSON.stringify(events), /private provider payload|fixture-api-key/u);
+  }
+  assert.deepEqual(requests, [503, 200, 401, 429, 503, 503]);
+  assert.deepEqual(ledger.listAudit().filter(row => row.event.startsWith("turn.model_")).reverse()
+    .map(({ subject, event, outcome }) => [subject, event, outcome]), [
+    ["http_recovered", "turn.model_retry", "http:503"],
+    ["http_unauthorized", "turn.model_error", "request:http:401"],
+    ["http_long_retry_after", "turn.model_error", "request:http:429"],
+    ["http_unavailable", "turn.model_retry", "http:503"],
+    ["http_unavailable", "turn.model_error", "request:http:503"],
+  ]);
+  assert.equal(ledger.getAccountDailyUsage(accountId).turnsCount, 4);
+});
+
+test("group model recovery leaves an open stream alone and respects cancellation during backoff", { timeout: 15_000 }, async t => {
+  let requests = 0;
+  const abort = new AbortController();
+  const networkError = () => Object.assign(new Error("private input"), { code: "EAI_AGAIN" });
+  const model = {
+    ...scriptedModel([], () => [], {}),
+    async doStream() {
+      requests++;
+      if (requests === 1) {
+        return { stream: new ReadableStream({ start(controller) {
+          controller.enqueue({ type: "stream-start", warnings: [] });
+          controller.enqueue({ type: "text-start", id: "reply" });
+          controller.enqueue({ type: "text-delta", id: "reply", delta: "Interrupted" });
+          controller.enqueue({ type: "error", error: networkError() });
+          controller.close();
+        } }) };
+      }
+      setImmediate(() => abort.abort(new BotError("turn/cancelled")));
+      throw networkError();
+    },
+  };
+  const { engine, ledger } = await fixture(t, model, () => ({}));
+  const failed = await runTurn(engine, "stream_interrupted", groupContext());
+  assert.equal(failed.at(-1).status, "failed");
+  assert.ok(failed.some(event => event.type === "delta" && event.delta === "Interrupted"));
+  assert.equal(requests, 1);
+  const cancelled = await runTurn(engine, "retry_cancelled", groupContext(), { signal: abort.signal });
+  assert.equal(cancelled.at(-1).status, "cancelled");
+  assert.equal(requests, 2);
+  const audit = ledger.listAudit().filter(row => row.event.startsWith("turn.model_"));
+  assert.deepEqual(audit.map(row => [row.event, row.outcome]), [["turn.model_error", "stream:network:EAI_AGAIN"]]);
+});
+
 test("shared group mounts only public capabilities even if caller privacy allows private access", { timeout: 15_000 }, async t => {
   const triggerAccountId = "acc_trigger";
   const calls = [];
@@ -259,6 +343,15 @@ test("single-account group resumes an approved connector write with group contex
   const actor = { nodeId, botId, accountId, authEpoch: { account: 1, node: 1, botGrant: 1 }, permissions: () => scope.permissions };
   const providerUsage = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
   const model = scriptedModel(calls, () => [toolCall("bot_gitlab_write", args)], providerUsage);
+  const sendModelStream = model.doStream;
+  let dropContinuation = true;
+  model.doStream = async options => {
+    if (dropContinuation && options.prompt.at(-1)?.role === "tool") {
+      dropContinuation = false;
+      throw new Error("temporary transport failure", { cause: { code: "EAI_AGAIN" } });
+    }
+    return sendModelStream(options);
+  };
   const { engine, ledger } = await fixture(t, model, () => ({
     sandbox: { readAttachment: async (actorScope, id) => {
       attachmentReads.push({ ...actorScope, id });
@@ -301,6 +394,8 @@ test("single-account group resumes an approved connector write with group contex
   });
   assert.equal(events.at(-1).status, "completed", JSON.stringify(events.at(-1)));
   assert.ok(events.some(event => event.type === "confirm_closed" && event.reason === "approved"));
+  assert.equal(dropContinuation, false);
+  assert.ok(ledger.listAudit().some(row => row.event === "turn.model_retry" && row.outcome === "network:EAI_AGAIN"));
   assert.deepEqual(writes, [{ target: actor, request: args.request, approval: { revision: 7 } }]);
   assert.deepEqual(attachmentReads, [{ ...anchor, id: ref.attachmentId }]);
   assert.equal(calls.length, 2);

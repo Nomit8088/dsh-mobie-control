@@ -143,6 +143,7 @@ export function groupErrorMessage(error: unknown): string {
     case "group/forbidden":
     case "permission/denied": return "当前账号无法访问此群聊。";
     case "turn/quota-exceeded": return "今日 Bot 交互额度已用完。";
+    case "turn/model-not-allowed": return "当前 Bot 无法使用所选模型，请在 Bot 会话里检查模型设置。";
     case "memory/secret-rejected": return "记忆似乎包含凭据或密钥，请移除后再保存。";
     case "memory/locked": return "请先解锁这条记忆。";
     case "memory/limit-exceeded": return "已达到群聊记忆上限。";
@@ -1070,10 +1071,15 @@ export class BotGroupStore {
     let notice = active.notice;
     if (frame.t === "bot/group/chain/started") notice = null;
     if (frame.t === "bot/group/chain/terminal") {
-      notice = frame.reason === "mention_required" ? "这条消息已保存。请使用 @ 指定要回复的 Bot。"
-        : frame.status === "cancelled" ? "已停止本轮回复。"
-          : frame.status === "partial" ? "本轮部分 Bot 未能回复。"
-            : frame.status === "failed" ? groupErrorMessage(frame.error ? new BotError(frame.error.code) : null) : null;
+      if (frame.reason === "mention_required") {
+        notice = "这条消息已保存。请使用 @ 指定要回复的 Bot。";
+      } else if (frame.status === "failed") {
+        notice = frame.error && frame.error.code !== "turn/failed" ? groupErrorMessage(new BotError(frame.error.code))
+          : "消息已保存，但 Bot 未能完成回复。";
+      } else {
+        notice = frame.status === "cancelled" ? "已停止本轮回复。"
+          : frame.status === "partial" ? "本轮部分 Bot 未能回复。" : null;
+      }
     }
     this.updateActive({ ...next, pending, notice });
     if (persist && (next.messages !== active.messages || frame.t === "bot/group/chain/terminal")) this.rememberTranscript();

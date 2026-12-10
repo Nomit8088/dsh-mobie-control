@@ -111,6 +111,8 @@ Caddy 无法在拨号时限内连上 Mac mini 时返回 502。先检查本机 `t
 
 运行容器未配置代理。给单次容器探针设置 `NODE_USE_ENV_PROXY=1` 和 `HTTPS_PROXY=http://host.docker.internal:<macOS 系统 HTTPS 代理端口>` 后，OpenID 配置和 Drive API 发现文档返回 200，Gmail、Calendar 与用户信息端点返回 401，无参数的令牌端点 GET 返回 404。探针验证了节点可经现有宿主代理访问 Google。启用连接器仍需配置客户端凭据、为常驻进程配置可用出站并完成真实 OAuth 验收。[Google 节点部署与验收](../../deploy/bot-runtime/README.md#google-workspaceoauth-读写)
 
+2026-12-10 排查群聊回复失败时，macOS 查询平台、目标网页及搜索域名用时 16–217 毫秒。容器系统解析两项用时约 4 秒，另一项超过 6 秒。Docker DNS 将外部查询交给 Colima 配置的 `1.1.1.1` 和 `8.8.8.8`。从同一容器分别直查，前者三次超时，后者均在 100 毫秒内返回。Colima 当前禁用了 Lima 的宿主解析器转发。修复时可先在维护窗口移除不可达的静态解析器，或改用宿主解析器转发，再从容器验证这三个域名、平台健康入口以及真实流式模型请求。本次检查未切换现网 DNS。[群聊模型故障排查](../../deploy/bot-runtime/README.md#群聊模型故障排查)
+
 ## 仓库外参考源码（只读）
 
 - Mastra 参考仓：`/Volumes/EXT-1TB/agentPrograms/mastra`（浅克隆 + 稀疏检出 `packages/core`、`packages/memory`、`packages/mcp`、`stores/libsql`）。

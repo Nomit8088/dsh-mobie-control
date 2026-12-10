@@ -157,7 +157,11 @@ async function openPersonal(t, { caps, extra, history, handle } = {}) {
   const conn = connection({ botId: "research", caps, extra: { chatFeatures: { webSearch: "enabled", webRead: "enabled", defaultModel: null,
     imageModels: [], attachmentMimeTypes: ["text/plain"] }, memory: { enabled: true, maxPerScope: 100 } },
     handle: groupHandler({ record, history, extra: handle }) });
-  store.dial = async () => conn;
+  let push;
+  store.dial = async (_anchor, _signal, onPush, onClosed) => {
+    if (onClosed) push = onPush;
+    return conn;
+  };
   store.setForeground(true);
   store.syncDirectory(
     [{ nodeId, grantEpoch: 1, nodeDisplayName: "节点", presence: "online", bot: { botId: "research" } },
@@ -167,8 +171,24 @@ async function openPersonal(t, { caps, extra, history, handle } = {}) {
   const target = { nodeId, groupId: "grp_personal" };
   store.open(target, store.getSnapshot().scope);
   await waitFor(() => store.getSnapshot().active?.state === "online");
-  return { store, conn, target };
+  return { store, conn, target, push };
 }
+
+test("a failed reply chain keeps the message and shows a reply failure while connected", async t => {
+  const { store, target, push } = await openPersonal(t);
+  const chain = { groupId: target.groupId, chainId: "chain_failed" };
+  const message = { ...chain, messageId: "m_saved", seq: 1, senderKind: "account", senderId: accountId,
+    senderName: "群主", text: "查项目进展", createdAt: now };
+  push({ t: "bot/group/chain/started", ...chain, seq: 1, requestId: "req_failed", plannedBotIds: ["research"],
+    startedAt: now, message });
+  push({ t: "bot/group/chain/terminal", ...chain, seq: 2, status: "failed", finishedAt: now,
+    error: new BotError("turn/failed").toWire() });
+  const active = store.getSnapshot().active;
+  assert.equal(active.state, "online");
+  assert.equal(active.chain, null);
+  assert.deepEqual(active.messages, [message]);
+  assert.equal(active.notice, "消息已保存，但 Bot 未能完成回复。");
+});
 
 // ----- Attachments ----------------------------------------------------------------------------------------------
 
