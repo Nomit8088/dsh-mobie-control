@@ -27,6 +27,18 @@ import relayHappy from "../../../assets/bot-avatar-expressions/relay-happy.png";
 import penguinBlink from "../../../assets/bot-avatar-expressions/penguin-blink.png";
 import penguinThinking from "../../../assets/bot-avatar-expressions/penguin-thinking.png";
 import penguinHappy from "../../../assets/bot-avatar-expressions/penguin-happy.png";
+import nailoongBlink from "../../../assets/bot-avatar-expressions/nailoong-blink.png";
+import nailoongThinking from "../../../assets/bot-avatar-expressions/nailoong-thinking.png";
+import nailoongHappy from "../../../assets/bot-avatar-expressions/nailoong-happy.png";
+import geminiBlink from "../../../assets/bot-avatar-expressions/gemini-blink.png";
+import geminiThinking from "../../../assets/bot-avatar-expressions/gemini-thinking.png";
+import geminiHappy from "../../../assets/bot-avatar-expressions/gemini-happy.png";
+import grokBlink from "../../../assets/bot-avatar-expressions/grok-blink.png";
+import grokThinking from "../../../assets/bot-avatar-expressions/grok-thinking.png";
+import grokHappy from "../../../assets/bot-avatar-expressions/grok-happy.png";
+import kitTBlink from "../../../assets/bot-avatar-expressions/kit-t-blink.png";
+import kitTThinking from "../../../assets/bot-avatar-expressions/kit-t-thinking.png";
+import kitTHappy from "../../../assets/bot-avatar-expressions/kit-t-happy.png";
 import bun from "../../../assets/bot-avatars/bun.png";
 import penguin from "../../../assets/bot-avatars/penguin.png";
 import relay from "../../../assets/bot-avatars/relay.png";
@@ -35,6 +47,10 @@ import glmFox from "../../../assets/bot-avatars/glm-fox.png";
 import gptDragon from "../../../assets/bot-avatars/gpt-dragon.png";
 import kimiMoon from "../../../assets/bot-avatars/kimi-moon.png";
 import qwenFan from "../../../assets/bot-avatars/qwen-fan.png";
+import nailoong from "../../../assets/bot-avatars/nailoong.png";
+import gemini from "../../../assets/bot-avatars/gemini.png";
+import grok from "../../../assets/bot-avatars/grok.png";
+import kitT from "../../../assets/bot-avatars/kit-t.png";
 import whaleMark from "../../../assets/brand/whale-maid.png";
 import type { AvatarPresetId } from "../../theme/appearance-identity.ts";
 import type { BotAvatarAccessory } from "../../theme/bot-appearance.ts";
@@ -54,6 +70,10 @@ const PORTRAITS = {
   bun,
   relay,
   penguin,
+  nailoong,
+  gemini,
+  grok,
+  "kit-t": kitT,
 } satisfies Record<AvatarPresetId, ImageSourcePropType>;
 
 const EXPRESSIONS = {
@@ -66,6 +86,10 @@ const EXPRESSIONS = {
   bun: { blink: bunBlink, thinking: bunThinking, happy: bunHappy },
   relay: { blink: relayBlink, thinking: relayThinking, happy: relayHappy },
   penguin: { blink: penguinBlink, thinking: penguinThinking, happy: penguinHappy },
+  nailoong: { blink: nailoongBlink, thinking: nailoongThinking, happy: nailoongHappy },
+  gemini: { blink: geminiBlink, thinking: geminiThinking, happy: geminiHappy },
+  grok: { blink: grokBlink, thinking: grokThinking, happy: grokHappy },
+  "kit-t": { blink: kitTBlink, thinking: kitTThinking, happy: kitTHappy },
 } satisfies Record<AvatarPresetId, AvatarExpressions>;
 
 export function AvatarPortrait({ preset, size, fallback, accessory, motion }: {

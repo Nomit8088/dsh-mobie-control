@@ -4,7 +4,9 @@
 
 ## Unreleased
 
-- SQLite schema 20 新增 `platform_account_avatars`。App 设备证明接口 `POST /api/v1/app/profile/avatar` 设置或清除自己的头像（九款 Bot 形象之一，或最多 48,000 字符的 JPEG/PNG/WebP data URI，核对开头字节），`POST /api/v1/app/accounts/avatar` 读取本人或同一有效协作群成员的头像，其他情况统一返回 `404 resource/not-found`。资料接口形状不变。[账号头像](../../docs/shared/platform.md#账号头像)
+- 个人 Bot 和账号头像接口接受奶龙、Gemini、Grok 与呆猫预设。同步个人 Bot 时请使用对应的 App 和 Bot Runtime。[升级兼容](../../docs/shared/compatibility.md#宿主能力与可选扩展)
+
+- SQLite schema 20 新增 `platform_account_avatars`。App 设备证明接口 `POST /api/v1/app/profile/avatar` 设置或清除自己的头像（预设 Bot 形象之一，或最多 48,000 字符的 JPEG/PNG/WebP data URI，核对开头字节），`POST /api/v1/app/accounts/avatar` 读取本人或同一有效协作群成员的头像，其他情况统一返回 `404 resource/not-found`。资料接口形状不变。[账号头像](../../docs/shared/platform.md#账号头像)
 
 ## 0.1.0 · 2026-12-09
 

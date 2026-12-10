@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from "react";
-import { Image, Pressable, ScrollView, Text, TextInput, View } from "react-native";
+import { Image, Pressable, ScrollView, Text, TextInput, View, type ViewStyle } from "react-native";
 import { BOT_PERSONAL_MAX_NAME, type BotPersonalAvatar } from "@dsh-mobile/protocol";
 import { AVATAR_PRESETS, botAvatarPreset } from "../../theme/appearance-identity.ts";
 import { BOT_AVATAR_ACCESSORIES, type BotAppearance, type BotAvatarAccessory } from "../../theme/bot-appearance.ts";
@@ -18,7 +18,7 @@ interface BotAppearancePickerProps {
   subtitle?: string | undefined;
   /** Small caption under the hero, used when there is no name field. */
   caption?: string | undefined;
-  /** Optional field rendered between the hero and the two tracks. */
+  /** Optional field rendered between the hero and the appearance choices. */
   children?: ReactNode;
   /** Landscape create-bot: portrait on the left, fields and the pinned action on the right. */
   arrangement?: "stack" | "aside";
@@ -26,11 +26,19 @@ interface BotAppearancePickerProps {
   footer?: ReactNode;
 }
 
-/**
- * Grok-style appearance editor: one large borderless portrait, then the name
- * field (optional), then two rows of plain icon choices. No tiles or colored
- * frames, so the portrait blends into the page background.
- */
+const APPEARANCE_TILE_SIZE = 44;
+const PORTRAIT_COLUMNS = 5;
+const PORTRAIT_COLUMN_GAP = metrics.space.lg;
+const PORTRAIT_GRID: ViewStyle = {
+  alignSelf: "center",
+  width: "100%",
+  maxWidth: PORTRAIT_COLUMNS * APPEARANCE_TILE_SIZE + (PORTRAIT_COLUMNS - 1) * PORTRAIT_COLUMN_GAP,
+  justifyContent: "center",
+  columnGap: PORTRAIT_COLUMN_GAP,
+  rowGap: metrics.space.md,
+};
+
+/** A large preview, an optional name field, and separate role and accessory choices. */
 export function BotAppearancePicker({
   name, appearance, onChange, disabled, subtitle, caption, children, arrangement = "stack", leading, footer,
 }: BotAppearancePickerProps) {
@@ -86,7 +94,7 @@ export function BotAppearancePicker({
   const tracks = <>
       {children}
 
-      <AppearanceTrack label="角色">
+      <AppearanceTrack label="角色" optionsStyle={PORTRAIT_GRID}>
         {AVATAR_PRESETS.map(preset => {
           const selected = preset.id === selectedPreset.id;
           return (
@@ -142,13 +150,17 @@ export function BotAppearancePicker({
   );
 }
 
-function AppearanceTrack({ label, children }: { label: string; children: ReactNode }) {
+function AppearanceTrack({ label, optionsStyle, children }: { label: string; optionsStyle?: ViewStyle; children: ReactNode }) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
   return (
     <View style={{ gap: metrics.space.xs }}>
       <Text accessibilityRole="header" style={text(fonts.small, { color: colors.textSecondary, weight: "600" })}>{label}</Text>
-      <View accessibilityRole="radiogroup" accessibilityLabel={label} style={{ flexDirection: "row", flexWrap: "wrap", gap: metrics.space.xs }}>
+      <View
+        accessibilityRole="radiogroup"
+        accessibilityLabel={label}
+        style={[{ flexDirection: "row", flexWrap: "wrap", gap: metrics.space.xs }, optionsStyle]}
+      >
         {children}
       </View>
     </View>
@@ -171,9 +183,9 @@ function AppearanceTile({ label, selected, disabled, onPress, children }: {
       disabled={disabled}
       onPress={onPress}
       style={({ pressed }) => ({
-        width: 44,
-        height: 44,
-        borderRadius: 22,
+        width: APPEARANCE_TILE_SIZE,
+        height: APPEARANCE_TILE_SIZE,
+        borderRadius: APPEARANCE_TILE_SIZE / 2,
         borderWidth: 1.5,
         borderColor: selected ? colors.borderStrong : "transparent",
         backgroundColor: "transparent",

@@ -4,6 +4,10 @@
 
 ## Unreleased
 
+- 「创建 Bot」和「名称与头像」的角色选项改为居中多行网格，每行最多五个，窄屏自动减列。[Bot 使用](../../docs/app/usage.md#bots-与独立-bot-会话)
+
+- Bot 形象新增奶龙、Gemini 猫耳少女、Grok 蝠翼少女与呆猫，各有眨眼、思考、开心图层及六件适配配件。创建或更换 Bot 形象时可选择，账号头像和工作台会话助手标识也共用这些预设。[Bot 使用](../../docs/app/usage.md#bots-与独立-bot-会话) · [升级兼容](../../docs/shared/compatibility.md#宿主能力与可选扩展)
+
 - 群聊已保存消息但 Bot 回复失败时，显示「消息已保存，但 Bot 未能完成回复。」模型权限错误会提示检查 Bot 的模型设置。[Bot 群聊](../../docs/app/usage.md#bot-群聊)
 
 - 新增豆包少女、故障机器人和花生企鹅三款 Q 版 Bot 形象。三款均采用头部构图，支持眨眼、思考、微笑及现有六件配件。创建或更换 Bot 形象时可选择，账号头像和工作台会话助手标识也共用这组预设。使用新预设同步个人 Bot 需要配套的 Gateway、Bot Runtime 与 App。[升级兼容](../../docs/shared/compatibility.md#宿主能力与可选扩展)

@@ -1905,9 +1905,9 @@ test('shared Bot groups enforce membership, one-time invitations, moderation, an
   assert.equal((await profileCall(bob, PLATFORM_APP_PROFILE_AVATAR_PATH, {
     avatar: { kind: 'image', dataUri: `data:image/png;base64,${Buffer.from('not really a png image').toString('base64')}` },
   })).status, 400);
-  const preset = await profileCall(bob, PLATFORM_APP_PROFILE_AVATAR_PATH, { avatar: { kind: 'preset', preset: 'penguin:slate' } });
+  const preset = await profileCall(bob, PLATFORM_APP_PROFILE_AVATAR_PATH, { avatar: { kind: 'preset', preset: 'gemini:violet' } });
   assert.equal(preset.status, 200, preset.text);
-  assert.deepEqual(preset.json.avatar, { kind: 'preset', preset: 'penguin:slate' });
+  assert.deepEqual(preset.json.avatar, { kind: 'preset', preset: 'gemini:violet' });
   assert.deepEqual((await readAvatar(alice, bob.accountId)).json, preset.json);
   const outsider = await readAvatar(carol, bob.accountId);
   assert.equal(outsider.json.error, 'resource/not-found');

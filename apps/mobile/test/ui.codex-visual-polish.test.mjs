@@ -190,6 +190,10 @@ test("Bot avatars and assistant settings resolve the same presets and support sa
     ["bun", "bun:rose"],
     ["relay", "relay:teal"],
     ["penguin", "penguin:slate"],
+    ["nailoong", "nailoong:amber"],
+    ["gemini", "gemini:violet"],
+    ["grok", "grok:rose"],
+    ["kit-t", "kit-t:teal"],
   ]);
   for (const shape of BOT_PERSONAL_AVATAR_SHAPES) {
     const preset = AVATAR_PRESETS.find(item => item.avatar.startsWith(`${shape}:`));

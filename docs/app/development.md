@@ -157,7 +157,9 @@ App 版本源为包版本、Expo 版本及 `APP_VERSION_FALLBACK`。每次发布
 
 ## Bot 角色资源
 
-豆包少女、故障机器人和花生企鹅的头部原画保存在[角色资源目录](../../apps/mobile/assets/bot-avatars)。在 macOS 上运行 `node tools/brand-assets/build-bot-portraits.mjs` 可依据这三张原画重新生成 256 × 256 透明表情与配件图层。脚本使用系统 `sips`，通过角色各自的坐标对齐脸部、头饰和领口。[头像组件](../../apps/mobile/src/ui/brand/AvatarPortrait.tsx)叠画这些图层。修改预设取值时同步检查[共用头像契约](../../packages/mobile-protocol/src/bot-contracts.ts)和[升级兼容](../shared/compatibility.md#宿主能力与可选扩展)。
+豆包少女、故障机器人和花生企鹅的头部原画保存在[角色资源目录](../../apps/mobile/assets/bot-avatars)。在 macOS 上运行 `node tools/brand-assets/build-bot-portraits.mjs` 可依据这三张原画重新生成 256 × 256 透明表情与配件图层。脚本使用系统 `sips`，通过角色各自的坐标对齐脸部、头饰和领口。
+
+奶龙、Gemini、Grok 和呆猫使用定稿的 256 × 256 PNG，底图、表情与配件分别放在[角色资源目录](../../apps/mobile/assets/bot-avatars)、[表情目录](../../apps/mobile/assets/bot-avatar-expressions)与[配件目录](../../apps/mobile/assets/bot-avatar-accessories)。[头像组件](../../apps/mobile/src/ui/brand/AvatarPortrait.tsx)按同一坐标叠画底图、局部表情和配件，并对整组应用动作。替换素材时保留各层的透明留白和对齐关系。修改预设取值时同步检查[共用头像契约](../../packages/mobile-protocol/src/bot-contracts.ts)和[升级兼容](../shared/compatibility.md#宿主能力与可选扩展)。
 
 ## 验证范围
 

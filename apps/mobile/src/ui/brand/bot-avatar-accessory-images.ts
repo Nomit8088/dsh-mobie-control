@@ -78,6 +78,38 @@ export const BOT_PORTRAIT_ACCESSORY_IMAGES: Readonly<Record<AvatarPresetId, Acce
     starClip: require("../../../assets/bot-avatar-accessories/penguin-starClip.png"),
     cape: require("../../../assets/bot-avatar-accessories/penguin-cape.png"),
   },
+  nailoong: {
+    scarf: require("../../../assets/bot-avatar-accessories/nailoong-scarf.png"),
+    glasses: require("../../../assets/bot-avatar-accessories/nailoong-glasses.png"),
+    bow: require("../../../assets/bot-avatar-accessories/nailoong-bow.png"),
+    topHat: require("../../../assets/bot-avatar-accessories/nailoong-topHat.png"),
+    starClip: require("../../../assets/bot-avatar-accessories/nailoong-starClip.png"),
+    cape: require("../../../assets/bot-avatar-accessories/nailoong-cape.png"),
+  },
+  gemini: {
+    scarf: require("../../../assets/bot-avatar-accessories/gemini-scarf.png"),
+    glasses: require("../../../assets/bot-avatar-accessories/gemini-glasses.png"),
+    bow: require("../../../assets/bot-avatar-accessories/gemini-bow.png"),
+    topHat: require("../../../assets/bot-avatar-accessories/gemini-topHat.png"),
+    starClip: require("../../../assets/bot-avatar-accessories/gemini-starClip.png"),
+    cape: require("../../../assets/bot-avatar-accessories/gemini-cape.png"),
+  },
+  grok: {
+    scarf: require("../../../assets/bot-avatar-accessories/grok-scarf.png"),
+    glasses: require("../../../assets/bot-avatar-accessories/grok-glasses.png"),
+    bow: require("../../../assets/bot-avatar-accessories/grok-bow.png"),
+    topHat: require("../../../assets/bot-avatar-accessories/grok-topHat.png"),
+    starClip: require("../../../assets/bot-avatar-accessories/grok-starClip.png"),
+    cape: require("../../../assets/bot-avatar-accessories/grok-cape.png"),
+  },
+  "kit-t": {
+    scarf: require("../../../assets/bot-avatar-accessories/kit-t-scarf.png"),
+    glasses: require("../../../assets/bot-avatar-accessories/kit-t-glasses.png"),
+    bow: require("../../../assets/bot-avatar-accessories/kit-t-bow.png"),
+    topHat: require("../../../assets/bot-avatar-accessories/kit-t-topHat.png"),
+    starClip: require("../../../assets/bot-avatar-accessories/kit-t-starClip.png"),
+    cape: require("../../../assets/bot-avatar-accessories/kit-t-cape.png"),
+  },
 };
 
 export const BOT_PICKER_ACCESSORY_IMAGES: AccessoryImages = {

@@ -65,7 +65,7 @@ App 资料接口返回账号 ID、用户名、显示名称、角色、状态、�
 
 头像是独立资源，资料接口的响应形状不变，旧 App 不受影响。Gateway SQLite schema 20 增加 `platform_account_avatars`，每个账号最多一行，删除头像即删除该行。
 
-- `POST /app/profile/avatar` 发送 `{avatar}` 修改自己的头像。`avatar` 为 `null`（恢复名字首字）、`{kind:"preset",preset}` 或 `{kind:"image",dataUri}`。`preset` 取值同 Bot 的 `avatar`，例如 `moon:violet` 或 `penguin:slate`。`dataUri` 为 JPEG、PNG 或 WebP 的 base64 data URI，最多 48,000 字符，Gateway 核对开头字节与声明类型一致。审计事件 `account.avatar` 只记录类型。
+- `POST /app/profile/avatar` 发送 `{avatar}` 修改自己的头像。`avatar` 为 `null`（恢复名字首字）、`{kind:"preset",preset}` 或 `{kind:"image",dataUri}`。`preset` 取值同 Bot 的 `avatar`，例如 `moon:violet` 或 `gemini:violet`。`dataUri` 为 JPEG、PNG 或 WebP 的 base64 data URI，最多 48,000 字符，Gateway 核对开头字节与声明类型一致。审计事件 `account.avatar` 只记录类型。
 - `POST /app/accounts/avatar` 发送 `{accountId}` 读取头像。本人总能读取；读取他人时，双方须同为某个有效多人协作群的 `active` 成员，且对方账号为 `active`。其余情况一律返回 `404 resource/not-found`，不暴露账号是否存在。
 - 两个接口都返回 `{schemaVersion:1, accountId, avatar, updatedAt}`，没有头像时 `avatar` 和 `updatedAt` 都是 `null`。
 
