@@ -107,9 +107,17 @@ function GroupChat({ groupController, target, onBack, onSettings, onOpenDshRecei
     );
   } : undefined;
   // IM runs per sender; the live reply is appended so it continues its speaker's run.
-  const messages = active?.messages ?? NO_MESSAGES;
-  const runKeys = [...messages.map(message => message.senderKind === "system" ? null : `${message.senderKind}:${message.senderId}`),
-    turn ? `bot:${turn.speakerBotId}` : undefined];
+  const messages = useMemo(() => active?.messages.filter(message => {
+    if (message.senderKind !== "bot" || message.text.trim()) return true;
+    const metadata = message.metadata;
+    return Boolean(metadata?.sources?.length || metadata?.connectorHints?.length ||
+      metadata?.dshDispatches?.length || metadata?.memoryEvents?.length);
+  }) ?? NO_MESSAGES, [active?.messages]);
+  const runKeys = [...messages.map(message => {
+    if (message.senderKind === "system") return null;
+    if (message.senderKind === "bot" && !message.text.trim()) return undefined;
+    return `${message.senderKind}:${message.senderId}`;
+  }), turn ? `bot:${turn.speakerBotId}` : undefined];
 
   const updateDraft = (value: string) => {
     ++draftRevision.current;
@@ -326,9 +334,9 @@ function StreamingReply({ name, avatar, content, online, runEdges, turnId, tools
   const colors = useCodexColors();
   const fonts = useCodexFonts();
   return <PeerBubbleFrame avatar={<BotAvatar name={name} avatar={avatar} size={BUBBLE_AVATAR_SIZE} />} name={name} runEdges={runEdges}
-    onAvatarLongPress={onMention} avatarLongPressLabel={`@ ${name}`}
+    onAvatarLongPress={onMention} avatarLongPressLabel={`@ ${name}`} stretchBody
     header={tools?.length ? <BotToolCallGroup turnId={turnId} tools={tools} /> : undefined}>
-    {content ? <MarkdownBlock source={content} linksEnabled={online} /> : <Text style={text(fonts.body, { color: colors.textSecondary })}>正在组织回复…</Text>}
+    {content.trim() ? <MarkdownBlock source={content} linksEnabled={online} /> : <Text style={text(fonts.body, { color: colors.textSecondary })}>正在组织回复…</Text>}
     <PulseView active minOpacity={0.2} duration={650} style={{ alignSelf: "flex-start" }}>
       <Text importantForAccessibility="no" style={text(fonts.small, { color: colors.warn })}>▍</Text>
     </PulseView>

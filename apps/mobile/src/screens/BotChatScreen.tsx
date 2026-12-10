@@ -775,17 +775,23 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
   const imageModel = imageModels.find(model => model === chatFeatures?.defaultModel) ?? imageModels[0];
 
   const hasHistoryPage = Boolean(active?.hasMoreHistory && active.historyCursor && isConnected);
+  // History includes tool-only assistant records. Keep rows that carry reply cards or a preview.
+  const transcriptMessages = useMemo(() => (active?.messages ?? []).filter(message =>
+    message.role === "user" || message.text.trim() || message.truncated || message.deliverables?.length ||
+    message.dshDispatches?.length || message.sources?.length || message.connectorHints?.length ||
+    message.memoryEvents?.length || message.threadSuggestion || computerRecordByMessageId.has(message.messageId)
+  ), [active?.messages, computerRecordByMessageId]);
   const transcriptRows = useMemo(() => buildBotTranscriptRows({
-    messageIds: (active?.messages ?? []).map(message => message.messageId),
+    messageIds: transcriptMessages.map(message => message.messageId),
     confirmationIds: visibleConfirmations.map(entry => entry.confirmation.confirmId),
     streaming: active?.streaming != null,
     reconnecting: isReconnecting,
     showRecovery: Boolean(recoveryRequest && !revoked && !recoveryInline),
     showTailHistory: !recentHistory && hasHistoryPage,
-  }), [active?.messages, active?.streaming, hasHistoryPage, isReconnecting, recentHistory, recoveryInline, recoveryRequest, revoked, visibleConfirmations]);
+  }), [transcriptMessages, active?.streaming, hasHistoryPage, isReconnecting, recentHistory, recoveryInline, recoveryRequest, revoked, visibleConfirmations]);
   const turnAnchors = useMemo(
-    () => extractTurnAnchors(botScrubTranscript(transcriptRows, active?.messages ?? [], active?.streaming?.text ?? "")),
-    [active?.messages, active?.streaming?.text, transcriptRows],
+    () => extractTurnAnchors(botScrubTranscript(transcriptRows, transcriptMessages, active?.streaming?.text ?? "")),
+    [transcriptMessages, active?.streaming?.text, transcriptRows],
   );
   const turnAnchorsRef = useRef(turnAnchors);
   turnAnchorsRef.current = turnAnchors;
@@ -1183,12 +1189,15 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
     </View>
   ) : null;
 
-  const locatedMessages = new Map((active?.messages ?? []).map((message, index) => [message.messageId, { message, index }] as const));
-  // IM runs: consecutive messages from one side share an avatar, bubble tail and time stamp.
-  const botRunRoles: MessageRunRole[] = transcriptRows.map(row => row.kind === "message"
-    ? (row.messageId ? locatedMessages.get(row.messageId)?.message.role ?? "inside" : "inside")
-    : row.kind === "streaming" ? "assistant" : row.kind === "history" ? "break" : "inside");
-  const showEmptyTranscript = (active?.messages.length ?? 0) === 0 && active?.streaming == null;
+  const locatedMessages = new Map(transcriptMessages.map(message => [message.messageId, message] as const));
+  // Card-only replies belong inside the run but do not claim a bubble's avatar or timestamp.
+  const botRunRoles: MessageRunRole[] = transcriptRows.map(row => {
+    if (row.kind === "streaming") return "assistant";
+    if (row.kind === "history") return "break";
+    const message = row.messageId ? locatedMessages.get(row.messageId) : undefined;
+    return message && (message.role === "user" || message.text.trim() || message.truncated) ? message.role : "inside";
+  });
+  const showEmptyTranscript = transcriptMessages.length === 0 && active?.streaming == null;
   const transcriptFooter = (recentHistory && hasHistoryPage) || showEmptyTranscript ? (
     <View style={{ gap: metrics.space.md }}>
       {recentHistory && hasHistoryPage ? <View>{historyControl}</View> : null}
@@ -1259,7 +1268,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
     }
     if (item.kind === "streaming" && active?.streaming) {
       return (
-        <PeerBubbleFrame avatar={bubbleAvatar} runEdges={messageRunEdges(botRunRoles, index, true)} header={<>
+        <PeerBubbleFrame avatar={bubbleAvatar} runEdges={messageRunEdges(botRunRoles, index, true)} stretchBody header={<>
             <BotToolCallGroup turnId={active.streaming.turnId}
               tools={active.streaming.tools.filter(tool => dshAuthorized || !isBotDshTool(tool.toolName))} />
             {streamingHasComputerActivity && active.computer ? (() => {
@@ -1319,9 +1328,8 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
         </PeerBubbleFrame>
       );
     }
-    const located = item.messageId ? locatedMessages.get(item.messageId) : undefined;
-    if (!located) return <View />;
-    const msg = located.message;
+    const msg = item.messageId ? locatedMessages.get(item.messageId) : undefined;
+    if (!msg) return <View />;
     return (
       <View style={{ gap: metrics.space.xs }}>
         <ChatBubbleRow

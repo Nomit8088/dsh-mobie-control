@@ -23,8 +23,10 @@ const SOLO: MessageRunEdges = { first: true, last: true };
 
 /** Avatar column plus the left-hand bubble. Also used for the streaming reply. */
 export function PeerBubbleFrame({ avatar, name, runEdges = SOLO, header, footer, children, onLongPress, longPressLabel, tone = "bot",
-  onAvatarLongPress, avatarLongPressLabel }: {
+  onAvatarLongPress, avatarLongPressLabel, stretchBody = false }: {
   avatar: ReactNode;
+  /** Markdown needs the column width before Yoga measures nested lists and scroll views. */
+  stretchBody?: boolean;
   /** Group chats: long-press the avatar to @ that Bot. */
   onAvatarLongPress?: (() => void) | undefined;
   avatarLongPressLabel?: string | undefined;
@@ -42,6 +44,7 @@ export function PeerBubbleFrame({ avatar, name, runEdges = SOLO, header, footer,
 }) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
+  const bodyLayout = stretchBody ? { alignSelf: "stretch" as const } : { maxWidth: "100%" as const };
   const bubble = <View style={{ backgroundColor: tone === "member" ? colors.bubbleMember : colors.bubblePeer, borderRadius: RADIUS,
     borderTopLeftRadius: runEdges.first ? TAIL_RADIUS : RADIUS,
     paddingHorizontal: metrics.space.md + 2, paddingVertical: metrics.space.sm + 2, gap: metrics.space.sm }}>
@@ -62,9 +65,9 @@ export function PeerBubbleFrame({ avatar, name, runEdges = SOLO, header, footer,
       {onLongPress ? <Pressable onLongPress={onLongPress} delayLongPress={320} accessibilityHint={longPressLabel}
         accessibilityActions={[{ name: "longpress", label: longPressLabel ?? "显示操作" }]}
         onAccessibilityAction={(event) => { if (event.nativeEvent.actionName === "longpress") onLongPress(); }}
-        style={({ pressed }) => ({ maxWidth: "100%", opacity: pressed ? 0.82 : 1 })}>
+        style={({ pressed }) => ({ ...bodyLayout, opacity: pressed ? 0.82 : 1 })}>
         {bubble}
-      </Pressable> : <View style={{ maxWidth: "100%" }}>{bubble}</View>}
+      </Pressable> : <View style={bodyLayout}>{bubble}</View>}
       {footer}
     </View>
   </View>;
@@ -123,7 +126,8 @@ export function ChatBubbleRow({ role, content, time, truncated, avatar, name, ru
   const colors = useCodexColors();
   const fonts = useCodexFonts();
   const [revealed, setRevealed] = useState(false);
-  const canCopy = content.trim().length > 0 && onCopyText !== undefined;
+  const hasText = content.trim().length > 0;
+  const canCopy = hasText && onCopyText !== undefined;
   const toggle = canCopy ? () => setRevealed((value) => !value) : undefined;
   const label = revealed ? "收起操作" : "显示复制等操作";
   const meta = <MessageMeta align={role === "user" ? "flex-end" : "flex-start"} time={time} showTime={runEdges.last} revealed={revealed}
@@ -131,10 +135,11 @@ export function ChatBubbleRow({ role, content, time, truncated, avatar, name, ru
       onPress={() => { onCopyText(content); setRevealed(false); }} /> : null} />;
 
   if (role === "assistant") {
+    if (!hasText && !lead && !truncated) return null;
     return <PeerBubbleFrame avatar={avatar} name={name} runEdges={runEdges} footer={meta} onLongPress={toggle} longPressLabel={label} tone={tone}
-      onAvatarLongPress={onAvatarLongPress} avatarLongPressLabel={avatarLongPressLabel}>
+      onAvatarLongPress={onAvatarLongPress} avatarLongPressLabel={avatarLongPressLabel} stretchBody={hasText && !plain}>
       {lead ? <Text style={text(fonts.small, { color: colors.textSecondary, weight: "600" })}>{lead}</Text> : null}
-      {!content.trim() ? null : plain
+      {!hasText ? null : plain
         ? <MentionText content={content} mentions={mentions} self={false} />
         : <MarkdownBlock source={content} linksEnabled={linksEnabled} onCopyCode={onCopyText} selectable={false} />}
       {truncated ? <Text style={text(fonts.tiny, { color: colors.warn })}>内容过长 · 已截断</Text> : null}
@@ -144,7 +149,7 @@ export function ChatBubbleRow({ role, content, time, truncated, avatar, name, ru
     borderTopRightRadius: runEdges.first ? TAIL_RADIUS : RADIUS,
     paddingHorizontal: metrics.space.md + 2, paddingVertical: metrics.space.sm + 2, gap: metrics.space.xs }}>
     {lead ? <Text style={text(fonts.small, { color: colors.bubbleSelfInk, weight: "600", opacity: 0.72 })}>{lead}</Text> : null}
-    {content.trim() ? <MentionText content={content} mentions={mentions} self /> : null}
+    {hasText ? <MentionText content={content} mentions={mentions} self /> : null}
     {truncated ? <Text style={text(fonts.tiny, { color: colors.bubbleSelfInk, opacity: 0.72 })}>内容过长 · 已截断</Text> : null}
   </View>;
   const column = <View style={{ alignSelf: "flex-end", alignItems: "flex-end", maxWidth: selfAvatar ? "100%" : "80%", flexShrink: 1,
