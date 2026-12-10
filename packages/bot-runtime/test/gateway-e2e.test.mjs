@@ -662,9 +662,10 @@ test("Real loopback Gateway <-> bot-runtime E2E: full lifecycle, revocation clos
     deviceId: phone1.deviceId,
     deviceKey: phone1.deviceKey,
     registrationId: phone1.registrationId,
-    body: { operationId: platformId("op_"), type: "create", displayName: "Research Bot", avatar: "star:teal" },
+    body: { operationId: platformId("op_"), type: "create", displayName: "Research Bot", avatar: "relay:teal" },
   });
   assert.equal(createBotOp.status, 200, JSON.stringify(createBotOp.json));
+  assert.equal(createBotOp.json.avatar, "relay:teal");
   const primaryBotId = createBotOp.json.botId;
 
   await waitUntil(async () => {
@@ -686,6 +687,7 @@ test("Real loopback Gateway <-> bot-runtime E2E: full lifecycle, revocation clos
   assert.equal(appBots.status, 200);
   assert.equal(appBots.json.bots.length, 1);
   assert.equal(appBots.json.bots[0].bot.botId, primaryBotId);
+  assert.equal(appBots.json.bots[0].bot.avatar, "relay:teal");
   assert.equal(appBots.json.bots[0].presence, "online");
 
   const connectPhone = async (phone, botId = primaryBotId, caps) => {

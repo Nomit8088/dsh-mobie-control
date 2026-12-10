@@ -148,7 +148,7 @@ function AppearanceTrack({ label, children }: { label: string; children: ReactNo
   return (
     <View style={{ gap: metrics.space.xs }}>
       <Text accessibilityRole="header" style={text(fonts.small, { color: colors.textSecondary, weight: "600" })}>{label}</Text>
-      <View accessibilityRole="radiogroup" accessibilityLabel={label} style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "space-between" }}>
+      <View accessibilityRole="radiogroup" accessibilityLabel={label} style={{ flexDirection: "row", flexWrap: "wrap", gap: metrics.space.xs }}>
         {children}
       </View>
     </View>

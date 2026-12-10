@@ -155,6 +155,10 @@ App 版本源为包版本、Expo 版本及 `APP_VERSION_FALLBACK`。每次发布
 
 [原生导出](../../apps/mobile/modules/dsh-mobile-native/android/src/main/java/dev/dshmobile/nativemod/DiagnosticExporter.kt)复核 schema 2，重新编码后直接写入 Android `ACTION_CREATE_DOCUMENT` 返回的 URI。缺少可选导出方法时仍可查看诊断摘要。
 
+## Bot 角色资源
+
+豆包少女、故障机器人和花生企鹅的头部原画保存在[角色资源目录](../../apps/mobile/assets/bot-avatars)。在 macOS 上运行 `node tools/brand-assets/build-bot-portraits.mjs` 可依据这三张原画重新生成 256 × 256 透明表情与配件图层。脚本使用系统 `sips`，通过角色各自的坐标对齐脸部、头饰和领口。[头像组件](../../apps/mobile/src/ui/brand/AvatarPortrait.tsx)叠画这些图层。修改预设取值时同步检查[共用头像契约](../../packages/mobile-protocol/src/bot-contracts.ts)和[升级兼容](../shared/compatibility.md#宿主能力与可选扩展)。
+
 ## 验证范围
 
 `pnpm test:app` 覆盖平台接线、业务投影、聊天、设置、诊断和更新。[原生 JVM 测试](../../apps/mobile/modules/dsh-mobile-native/scripts/test-control.ps1)覆盖手机控制的原生逻辑，需要 JDK 与 Gradle 已缓存的 Kotlin 编译器。设备控制与任务续接的验证边界见[手机控制](device-control.md)。记录验证时注明源码基线、命令、构建及 APK、宿主和设备版本，分别列出本地检查和现场结果。

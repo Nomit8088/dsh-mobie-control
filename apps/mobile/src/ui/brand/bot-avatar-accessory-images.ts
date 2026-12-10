@@ -54,6 +54,30 @@ export const BOT_PORTRAIT_ACCESSORY_IMAGES: Readonly<Record<AvatarPresetId, Acce
     starClip: require("../../../assets/bot-avatar-accessories/kimi-starClip.png"),
     cape: require("../../../assets/bot-avatar-accessories/kimi-cape.png"),
   },
+  bun: {
+    scarf: require("../../../assets/bot-avatar-accessories/bun-scarf.png"),
+    glasses: require("../../../assets/bot-avatar-accessories/bun-glasses.png"),
+    bow: require("../../../assets/bot-avatar-accessories/bun-bow.png"),
+    topHat: require("../../../assets/bot-avatar-accessories/bun-topHat.png"),
+    starClip: require("../../../assets/bot-avatar-accessories/bun-starClip.png"),
+    cape: require("../../../assets/bot-avatar-accessories/bun-cape.png"),
+  },
+  relay: {
+    scarf: require("../../../assets/bot-avatar-accessories/relay-scarf.png"),
+    glasses: require("../../../assets/bot-avatar-accessories/relay-glasses.png"),
+    bow: require("../../../assets/bot-avatar-accessories/relay-bow.png"),
+    topHat: require("../../../assets/bot-avatar-accessories/relay-topHat.png"),
+    starClip: require("../../../assets/bot-avatar-accessories/relay-starClip.png"),
+    cape: require("../../../assets/bot-avatar-accessories/relay-cape.png"),
+  },
+  penguin: {
+    scarf: require("../../../assets/bot-avatar-accessories/penguin-scarf.png"),
+    glasses: require("../../../assets/bot-avatar-accessories/penguin-glasses.png"),
+    bow: require("../../../assets/bot-avatar-accessories/penguin-bow.png"),
+    topHat: require("../../../assets/bot-avatar-accessories/penguin-topHat.png"),
+    starClip: require("../../../assets/bot-avatar-accessories/penguin-starClip.png"),
+    cape: require("../../../assets/bot-avatar-accessories/penguin-cape.png"),
+  },
 };
 
 export const BOT_PICKER_ACCESSORY_IMAGES: AccessoryImages = {

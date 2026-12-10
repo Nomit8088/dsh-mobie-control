@@ -55,7 +55,7 @@ export declare const BOT_PERSONAL_MAX_DISABLED_SKILLS = 128;
 export declare const BOT_PERSONAL_MAX_PER_ACCOUNT = 32;
 export declare const BOT_PERSONAL_COMMAND_LIFETIME_MS = 120000;
 export declare const BOT_PERSONAL_SYNC_BATCH = 16;
-export declare const BOT_PERSONAL_AVATAR_SHAPES: readonly ["whale", "wave", "star", "moon", "leaf", "spark"];
+export declare const BOT_PERSONAL_AVATAR_SHAPES: readonly ["whale", "wave", "star", "moon", "leaf", "spark", "bun", "relay", "penguin"];
 export declare const BOT_PERSONAL_AVATAR_COLORS: readonly ["slate", "blue", "teal", "amber", "rose", "violet"];
 export type BotPersonalAvatar = `${(typeof BOT_PERSONAL_AVATAR_SHAPES)[number]}:${(typeof BOT_PERSONAL_AVATAR_COLORS)[number]}`;
 export declare const BOT_PERSONAL_DEFAULT_AVATAR: BotPersonalAvatar;

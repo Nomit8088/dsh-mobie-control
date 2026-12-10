@@ -286,9 +286,9 @@ export function drawScaled(dst, src, dx, dy, w, h) {
       const inverse = 1 - outA;
       const resultA = outA + dstA * inverse;
       if (resultA <= 0) continue;
-      dst.data[o] = Math.round((outR + (dst.data[o] / 255) * dstA * inverse) / resultA);
-      dst.data[o + 1] = Math.round((outG + (dst.data[o + 1] / 255) * dstA * inverse) / resultA);
-      dst.data[o + 2] = Math.round((outB + (dst.data[o + 2] / 255) * dstA * inverse) / resultA);
+      dst.data[o] = Math.round((outR + dst.data[o] * dstA * inverse) / resultA);
+      dst.data[o + 1] = Math.round((outG + dst.data[o + 1] * dstA * inverse) / resultA);
+      dst.data[o + 2] = Math.round((outB + dst.data[o + 2] * dstA * inverse) / resultA);
       dst.data[o + 3] = Math.round(Math.min(1, resultA) * 255);
     }
   }

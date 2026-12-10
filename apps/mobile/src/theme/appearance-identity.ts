@@ -13,6 +13,9 @@ export const AVATAR_PRESETS = [
   { id: "qwen", label: "Qwen 蓝扇少女", avatar: "spark:blue" },
   { id: "glm", label: "GLM 阔耳狐娘", avatar: "leaf:slate" },
   { id: "kimi", label: "Kimi 月白少女", avatar: "moon:violet" },
+  { id: "bun", label: "豆包少女", avatar: "bun:rose" },
+  { id: "relay", label: "故障机器人", avatar: "relay:teal" },
+  { id: "penguin", label: "花生企鹅", avatar: "penguin:slate" },
 ] as const satisfies readonly { id: string; label: string; avatar: BotPersonalAvatar }[];
 
 export type AvatarPresetId = (typeof AVATAR_PRESETS)[number]["id"];

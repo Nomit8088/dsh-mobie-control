@@ -18,6 +18,18 @@ import glmHappy from "../../../assets/bot-avatar-expressions/glm-happy.png";
 import kimiBlink from "../../../assets/bot-avatar-expressions/kimi-blink.png";
 import kimiThinking from "../../../assets/bot-avatar-expressions/kimi-thinking.png";
 import kimiHappy from "../../../assets/bot-avatar-expressions/kimi-happy.png";
+import bunBlink from "../../../assets/bot-avatar-expressions/bun-blink.png";
+import bunThinking from "../../../assets/bot-avatar-expressions/bun-thinking.png";
+import bunHappy from "../../../assets/bot-avatar-expressions/bun-happy.png";
+import relayBlink from "../../../assets/bot-avatar-expressions/relay-blink.png";
+import relayThinking from "../../../assets/bot-avatar-expressions/relay-thinking.png";
+import relayHappy from "../../../assets/bot-avatar-expressions/relay-happy.png";
+import penguinBlink from "../../../assets/bot-avatar-expressions/penguin-blink.png";
+import penguinThinking from "../../../assets/bot-avatar-expressions/penguin-thinking.png";
+import penguinHappy from "../../../assets/bot-avatar-expressions/penguin-happy.png";
+import bun from "../../../assets/bot-avatars/bun.png";
+import penguin from "../../../assets/bot-avatars/penguin.png";
+import relay from "../../../assets/bot-avatars/relay.png";
 import claudeScribe from "../../../assets/bot-avatars/claude-scribe.png";
 import glmFox from "../../../assets/bot-avatars/glm-fox.png";
 import gptDragon from "../../../assets/bot-avatars/gpt-dragon.png";
@@ -39,6 +51,9 @@ const PORTRAITS = {
   qwen: qwenFan,
   glm: glmFox,
   kimi: kimiMoon,
+  bun,
+  relay,
+  penguin,
 } satisfies Record<AvatarPresetId, ImageSourcePropType>;
 
 const EXPRESSIONS = {
@@ -48,6 +63,9 @@ const EXPRESSIONS = {
   qwen: { blink: qwenBlink, thinking: qwenThinking, happy: qwenHappy },
   glm: { blink: glmBlink, thinking: glmThinking, happy: glmHappy },
   kimi: { blink: kimiBlink, thinking: kimiThinking, happy: kimiHappy },
+  bun: { blink: bunBlink, thinking: bunThinking, happy: bunHappy },
+  relay: { blink: relayBlink, thinking: relayThinking, happy: relayHappy },
+  penguin: { blink: penguinBlink, thinking: penguinThinking, happy: penguinHappy },
 } satisfies Record<AvatarPresetId, AvatarExpressions>;
 
 export function AvatarPortrait({ preset, size, fallback, accessory, motion }: {
