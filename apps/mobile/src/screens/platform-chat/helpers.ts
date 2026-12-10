@@ -23,6 +23,7 @@ export function failureLabel(error: unknown, fallback: string): string {
     case "authority/unavailable": return "平台中心或授权服务暂不可用，未能确认操作";
     case "operation/conflict": return "操作发生冲突，请刷新并核对当前状态";
     case "session/steer-unavailable": return "当前回合暂时无法介入，草稿已保留";
+    case "session/queue-item-not-found": return "这条消息已发送或已移出队列";
     case "session/agent-busy": return "本轮结束后可修改";
     case "control/model-unavailable": return "此电脑暂时无法切换模型";
     case "control/permission-unavailable": return "此电脑暂未开放权限预设切换";

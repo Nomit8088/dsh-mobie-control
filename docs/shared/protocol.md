@@ -1047,12 +1047,14 @@ DSH 的 `present` 工具会把「最终交付文件」以 `deliverables/presente
 
 `session/send` 的 `mode: "queue" | "steer"` 由宿主处理。App 在发送待确认时显示乐观行，最终以 `inbox` projection 为准；缺少 projection 表示未知，空 projection 才表示队列为空。
 
+follow 流只转发 `event` 与 `assistant` 帧，不推送 projection 变更。托管 App 以快照或 `session/projections` 的 `inbox`（及其 `asOfSeq`）为基线，按 DSH `inboxProjectionDefinition` 的规则把之后的 `agent/inbox/spliced` 实时事件折叠进队列：排队发送、插入当前回合（next-turn 移到 next-step）、步骤或回合边界的认领以及移除，各自对应一次 splice。快照记录已包含在基线中，不再重复折叠；`asOfSeq` 早于已折叠位置的读取不覆盖队列。splice 无法应用或缺少基线时，队列标为未知并重读 `session/projections`。
+
 当前队列写方法为 `session/queue/update {sessionId, itemId, action}`，能力位 `session/queue` 依赖宿主 `updateQueue`。共享调用还需原 `operationId`。`itemId` 是宿主队列 UserMessage 的真实 MessageId，手机本地乐观行不得当作已确认 itemId。
 
 - `action: {kind:"remove"}` 移除仍在等待的项目。
 - `action: {kind:"steer"}` 只适用于仍运行回合的 next-turn 项；宿主确认是否可打断。
 - `action: {kind:"edit", content:[{type:"text",text}]}` 在协议中定义且只接受文本；当前托管 App 为可确认的纯文本项目提供编辑，并支持移出和插入当前回合。
-- 成功返回 `{accepted:true}`，随后重读权威 projection；`session/queue-item-not-found` 表示刷新收敛，`session/steer-unavailable` 表示当前不再可打断。其他写操作失败不自动重放。
+- 成功返回 `{accepted:true}`。未在 follow 时随后重读权威 projection；follow 中由实时 splice 更新队列。`session/queue-item-not-found` 表示该项已被认领或移除，`session/steer-unavailable` 表示该项已在 next-step 或回合已结束；两者都说明本地行已过期，App 无论是否在 follow 都会重读 projection 收敛。其他写操作失败不自动重放。
 
 类型见 [methods.ts](../../packages/mobile-protocol/src/methods.ts)。
 

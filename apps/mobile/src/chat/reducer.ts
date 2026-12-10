@@ -49,7 +49,7 @@ import {
   sessionProjectionAsOfSeq,
   unwrapSessionProjections,
 } from "../ui/codex/session-metrics.ts";
-import { parseInboxProjection } from "./queue.ts";
+import { applyInboxSplice, parseInboxProjection, rawInbox, type RawInbox } from "./queue.ts";
 import { goalHasRef, parseGoalChange, parseGoalProjection } from "./goal.ts";
 import {
   applyChunkToBuffers,
@@ -323,6 +323,10 @@ class ChatReducerImpl implements ChatReducer {
   private currentStep: number | null = null;
   /** True while the current event is already counted in `truncatedEvents`. */
   private truncatedCounted = true;
+  /** Raw `inbox` projection the live `agent/inbox/spliced` events fold into; undefined is unknown. */
+  private inbox: RawInbox | undefined;
+  /** Event seq the raw inbox reflects: the projection cut or the last folded splice. */
+  private inboxAsOfSeq: number | undefined;
 
   constructor(sessionId: string) {
     this.state = createEmptyChatState(sessionId);
@@ -378,6 +382,13 @@ class ChatReducerImpl implements ChatReducer {
     if (asOfSeq !== undefined && this.state.projectionAsOfSeq !== undefined && asOfSeq < this.state.projectionAsOfSeq) return;
     const progress = readProgressProjections(projections);
     const acceptsGoal = this.state.goalAsOfSeq === undefined || asOfSeq !== undefined && asOfSeq >= this.state.goalAsOfSeq;
+    // Live splices may already have moved the inbox past this read's cut; an
+    // older read must not resurrect a queued item the follow stream retired.
+    const acceptsInbox = asOfSeq === undefined || this.inboxAsOfSeq === undefined || asOfSeq >= this.inboxAsOfSeq;
+    if (acceptsInbox) {
+      this.inbox = rawInbox(projections.inbox);
+      this.inboxAsOfSeq = asOfSeq ?? this.inboxAsOfSeq;
+    }
     this.state = {
       ...this.state,
       projections: { ...projections },
@@ -387,7 +398,7 @@ class ChatReducerImpl implements ChatReducer {
       // REPLACES it. A transition to `unknown` (the host detached the agent, so
       // the inbox left the projection set) therefore clears the rows instead of
       // leaving earlier poll results on screen as if they were still queued.
-      queue: parseInboxProjection(projections.inbox),
+      queue: acceptsInbox ? parseInboxProjection(projections.inbox) : this.state.queue,
       ...progress,
       ...(acceptsGoal ? { goalAsOfSeq: asOfSeq } : { goal: this.state.goal }),
     };
@@ -452,6 +463,8 @@ class ChatReducerImpl implements ChatReducer {
     }
 
     const projections = unwrapSessionProjections(record.projections);
+    this.inbox = rawInbox(projections?.inbox);
+    this.inboxAsOfSeq = sessionProjectionAsOfSeq(record.projections) ?? cursor;
     this.state = {
       ...this.state,
       sessionId,
@@ -863,6 +876,11 @@ class ChatReducerImpl implements ChatReducer {
         this.handleCommandDone(event, seq, time);
         return;
       }
+      case "agent/inbox/spliced": {
+        // Snapshot/history records are already folded into the baseline projection.
+        if (!rebuild) this.applyInboxSplice(event.data, seq);
+        return;
+      }
       case "deliverables/presented": {
         // DSH `present` tool output (protocol §5.11): agent-declared files the
         // user can open. Rendered as one deliverable card row per event.
@@ -885,6 +903,18 @@ class ChatReducerImpl implements ChatReducer {
         return;
       }
     }
+  }
+
+  /** Keep the queue view current from the follow stream (protocol §5.13). */
+  private applyInboxSplice(data: unknown, seq: number): void {
+    if (this.inboxAsOfSeq !== undefined && seq <= this.inboxAsOfSeq) return;
+    this.inboxAsOfSeq = seq;
+    if (this.inbox === undefined) return;
+    this.inbox = applyInboxSplice(this.inbox, data);
+    this.state = {
+      ...this.state,
+      queue: this.inbox === undefined ? { status: "unknown", reason: "malformed" } : parseInboxProjection(this.inbox),
+    };
   }
 
   /**

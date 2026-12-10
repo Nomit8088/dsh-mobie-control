@@ -172,6 +172,64 @@ export function parseInboxProjection(value: unknown): SessionQueueView {
   return { status: "ready", items };
 }
 
+/** Raw `inbox` projection state: the two upstream lists, unparsed. */
+export interface RawInbox {
+  "next-turn": readonly unknown[];
+  "next-step": readonly unknown[];
+}
+
+/** Accept a well-formed raw `inbox` value; anything else is unknown. */
+export function rawInbox(value: unknown): RawInbox | undefined {
+  const inbox = asRecord(value);
+  if (inbox === undefined) return undefined;
+  const nextTurn = inbox["next-turn"];
+  const nextStep = inbox["next-step"];
+  if (!Array.isArray(nextTurn) || !Array.isArray(nextStep)) return undefined;
+  return { "next-turn": nextTurn, "next-step": nextStep };
+}
+
+function messageId(value: unknown): string | undefined {
+  const id = asRecord(value)?.id;
+  return typeof id === "string" ? id : undefined;
+}
+
+/**
+ * Fold one durable `agent/inbox/spliced` payload into the raw inbox, mirroring
+ * `@deepseek-ai/dsh-agent-loop` `inboxProjectionDefinition.apply`.
+ *
+ * The follow stream carries no projection frames, so this fold is how the phone
+ * keeps the queue current between snapshots: a queued send, a steer (next-turn
+ * → next-step), a claim at the step or turn boundary and a removal each commit
+ * exactly one splice. Returns `undefined` when the splice cannot apply to the
+ * known state (bad range, duplicate id, malformed payload); the caller must
+ * then treat the queue as unknown until the next authoritative projection.
+ */
+export function applyInboxSplice(inbox: RawInbox, data: unknown): RawInbox | undefined {
+  const splice = asRecord(data);
+  if (splice === undefined) return undefined;
+  const target = splice.target;
+  if (target !== "next-turn" && target !== "next-step") return undefined;
+  const list = inbox[target];
+  const start = splice.start;
+  const removedCount = splice.removedCount ?? 0;
+  const inserted = splice.inserted ?? [];
+  if (typeof start !== "number" || !Number.isSafeInteger(start) || start < 0 || start > list.length) return undefined;
+  if (typeof removedCount !== "number" || !Number.isSafeInteger(removedCount) || removedCount < 0
+    || start + removedCount > list.length || !Array.isArray(inserted)) return undefined;
+  const next = [...list.slice(0, start), ...inserted, ...list.slice(start + removedCount)];
+  const result: RawInbox = target === "next-turn"
+    ? { "next-turn": next, "next-step": inbox["next-step"] }
+    : { "next-turn": inbox["next-turn"], "next-step": next };
+  const ids = new Set<string>();
+  for (const message of [...result["next-turn"], ...result["next-step"]]) {
+    const id = messageId(message);
+    if (id === undefined) continue;
+    if (ids.has(id)) return undefined;
+    ids.add(id);
+  }
+  return result;
+}
+
 /**
  * Extract the queue view from a raw `session/projections` response.
  *

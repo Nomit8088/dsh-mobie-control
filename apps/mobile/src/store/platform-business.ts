@@ -872,6 +872,9 @@ export class PlatformBusinessStore {
           : undefined;
         this.applyChat((reducer) => reducer.applyEvent(record.event, meta), false);
         const { type, seq, surfaceOp } = record.event;
+        // Live splices keep a known queue current; without a baseline (or after a
+        // splice that did not apply) only an authoritative read can recover it.
+        if (type === "agent/inbox/spliced" && this.chatReducer?.getState().queue?.status !== "ready") this.recoverQueue();
         if ((type === "user/message" || type === "assistant/message" || surfaceOp !== undefined)
           && active.follow === follow && this.state.history === history && this.state.sessionId === follow.sessionId
           && this.hasSession(active, follow.sessionId) && this.chatReducer?.getState().lastSeq === seq) {
@@ -2098,6 +2101,14 @@ export class PlatformBusinessStore {
     }, guard.request), true);
     guard.check();
     if (result?.accepted !== true) throw badFrame();
+  }
+
+  private queueRecovery = false;
+
+  private recoverQueue(): void {
+    if (this.queueRecovery || !this.state.caps.includes("session/projections")) return;
+    this.queueRecovery = true;
+    void this.refreshProjections().catch(() => undefined).finally(() => { this.queueRecovery = false; });
   }
 
   /** Replace the open chat's queue and other projections from `session/projections`. */

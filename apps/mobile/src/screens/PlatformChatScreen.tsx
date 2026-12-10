@@ -1424,8 +1424,18 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
     </ComposerIconButton>
   </View> : null;
   const updateQueue = async (itemId: string, change: Parameters<PlatformBusinessStore["updateQueue"]>[1]) => {
-    if (change.kind === "steer" && !isTurnRunning(business.getSnapshot(), sessionId)) throw new PlatformBusinessRpcError("session/steer-unavailable");
-    await business.updateQueue(itemId, change);
+    try {
+      if (change.kind === "steer" && !isTurnRunning(business.getSnapshot(), sessionId)) throw new PlatformBusinessRpcError("session/steer-unavailable");
+      await business.updateQueue(itemId, change);
+    } catch (error) {
+      // Both refusals mean this row is stale (already steered, claimed or
+      // removed): re-read the inbox so it can no longer be acted on.
+      const code = error instanceof PlatformBusinessRpcError ? error.code : undefined;
+      if (code === "session/queue-item-not-found" || code === "session/steer-unavailable") {
+        await business.refreshProjections().catch(() => undefined);
+      }
+      throw error;
+    }
     if (!business.getSnapshot().following) {
       try { await business.refreshProjections(); }
       catch { if (current()) setNotice("操作已确认，暂时无法刷新队列"); }

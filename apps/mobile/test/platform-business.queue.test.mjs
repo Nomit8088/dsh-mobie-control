@@ -81,3 +81,37 @@ test("managed send accepts content parts, queue actions, and clears the stream a
   assert.equal(chatTurnActive(store.getSnapshot().chat), false);
   assert.equal(store.getSnapshot().chat?.items.some((item) => item.kind === "user" && item.text === "kept"), true);
 });
+
+test("a live inbox splice updates a known queue and re-reads an unknown one", async (t) => {
+  const calls = [];
+  const m1 = { id: "m1", role: "user", content: [{ type: "text", text: "追加" }], source: { kind: "user" } };
+  let inbox = { "next-turn": [], "next-step": [] };
+  const f = fixture({ shared: true });
+  const { store, transport } = await connectShared(t, f, { rpc: ({ method }) => {
+    calls.push(method);
+    switch (method) {
+      case "host/info": return ok({ caps: CAPS });
+      case "session/list": return ok({ items: [{ sessionId: "S" }] });
+      case "session/subscribe": return ok({ subId: "sub-S", snapshot: snapshot({
+        cursor: 1, records: [userMessage(1, 100, "kept")], projections: { asOfSeq: 1, values: {} },
+      }) });
+      case "session/unsubscribe": return ok({});
+      case "session/projections": return ok({ kind: "sequenced", asOfSeq: 2, values: { inbox } });
+      default: throw new Error(method);
+    }
+  } });
+  await store.openHistory("S");
+  assert.equal(store.getSnapshot().chat?.queue?.status, "unknown");
+  const push = transport.sockets[0].push;
+  const splice = (seq, data) => push({ t: "event", subId: "sub-S", sessionId: "S", seq,
+    event: { type: "agent/inbox/spliced", seq, time: 100 + seq, data } });
+  inbox = { "next-turn": [m1], "next-step": [] };
+  splice(2, { target: "next-turn", start: 0, inserted: [m1] });
+  await delay(120);
+  assert.equal(calls.filter((method) => method === "session/projections").length, 1);
+  assert.deepEqual(store.getSnapshot().chat?.queue, { status: "ready", items: [{ id: "m1", text: "追加", target: "next-turn", textOnly: true }] });
+  splice(3, { target: "next-turn", start: 0, removedCount: 1, inserted: [] });
+  await delay(120);
+  assert.equal(calls.filter((method) => method === "session/projections").length, 1);
+  assert.deepEqual(store.getSnapshot().chat?.queue, { status: "ready", items: [] });
+});
