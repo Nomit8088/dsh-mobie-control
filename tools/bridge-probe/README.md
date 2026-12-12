@@ -18,6 +18,39 @@ node --test tools/bridge-probe/phase-c-fixed-owner-integration.test.mjs
 > 已移除随 `mobile/v2` 废弃的独立探针脚本（原 `bridge-probe.mjs`、`admin-api-check.mjs`、`admin-page-render.mjs`、`pairing-fixture.mjs`）。
 > 下文 `## 测试实例说明` 中若有提及，均只针对当前宿主夹具规则。
 
+## 多端调度基线
+
+从仓库根目录用 Node.js 24 执行。`$runtime` 指向受信任的 DSH 安装包根，须含该版本实际使用的 `node_modules/@deepseek-ai`。以下为 Windows npm 全局安装示例。使用现有工作区依赖和匹配的 Bridge、protocol 产物，无需启用或重启插件。
+
+```powershell
+$runtime = Join-Path $env:APPDATA 'npm/node_modules/@deepseek-ai/dsh'
+node tools/bridge-probe/phase-a-host.mjs --runtime-root $runtime
+node tools/bridge-probe/managed-skills.mjs --runtime-root $runtime
+node --experimental-transform-types tools/bridge-probe/resource-baseline.mjs
+```
+
+- [宿主探针](managed-skills.mjs)加载实际 controller、Skill 注册表、工具插件及工具执行准备逻辑，使用仓库 Bridge 的 `lib`。从已鉴权后的派发函数开始，模拟 Agent、历史和权限回调。两个虚构 Skill 仅含固定文本。不读 profile、真实 Skill 或会话，不启动模型。输出包版本、入口 SHA-256 和断言结果。`managedExecution: unproven` 表示工具守卫覆盖范围有限，不能据此开放受管写入。
+- [节点探针](resource-baseline.mjs)通过当前进程的模块解析钩子加载工作区协议和 Bot 源码。未使用的 GitLab、CTeam API 用调用即报错的替身隔离。权限、DNS 和 Vault 用内存夹具。`push` 表示现有手动同步请求了推送，未连接 Git 远端。两个脚本断言失败时退出非零。升级后若观察变化，先核对实际加载版本和行为，再调整基线。
+
+协议、Bridge、App 和 Gateway 旧行为另用以下回归验证。服务使用临时目录和随机回环端口。
+
+```powershell
+node --test --test-isolation=none --test-reporter=spec `
+  packages/mobile-protocol/test/bot-dsh.test.mjs packages/mobile-protocol/test/bot-app-connections.test.mjs packages/mobile-protocol/test/bot-phase1.test.mjs `
+  packages/dsh-mobile-bridge/test/bot-dsh.test.mjs packages/dsh-mobile-bridge/test/command-catalog.test.mjs packages/dsh-mobile-bridge/test/pending.test.mjs `
+  packages/dsh-mobile-bridge/test/pending-freshness.test.mjs packages/dsh-mobile-bridge/test/sessions.test.mjs `
+  apps/mobile/test/bot-dsh-view.test.mjs apps/mobile/test/store.logic.test.mjs apps/mobile/test/bot-cache.test.mjs tools/bridge-probe/phase-c-fixed-owner-integration.test.mjs
+node --test --test-isolation=none --test-name-pattern='Bot DSH grants' packages/gateway/test/platform-bots.test.mjs
+```
+
+可另跑 [Bot 传输夹具](../../packages/bot-runtime/test/dsh-transport.test.mjs)。需要 `openssl`、`ws` 和节点的 `lib`。以下只选回环测试，跳过含容器监听的用例。工作区依赖齐全时直接执行最后一行并去掉 `--import $url`。节点未链接共享协议时，临时映射仅在该 Node 进程内生效。
+
+```powershell
+$hook = 'import {registerHooks} from "node:module";import {pathToFileURL} from "node:url";registerHooks({resolve(id,ctx,next){return id==="@dsh-mobile/protocol"?{url:pathToFileURL("packages/mobile-protocol/lib/index.js").href,shortCircuit:true}:next(id,ctx)}})'
+$url = 'data:text/javascript;base64,'+[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($hook))
+node --import $url --test --test-isolation=none --test-reporter=spec --test-name-pattern='^(direct |relay (?!is an authenticated))' packages/bot-runtime/test/dsh-transport.test.mjs
+```
+
 ## 测试实例说明
 
 probe 会在临时 dsh 的 profile patch 中把 shipped `standard` agent preset 的 `tool-ask-user` 覆盖为

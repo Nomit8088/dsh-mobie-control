@@ -1441,15 +1441,20 @@ test('personal Bot creation: eligibility, signed node apply, owner-only access, 
 
 test('Bot DSH grants use owner device PoP and CAS, project only approved hosts, and issue short node-PoP leases', async t => {
   const root = mkdtempSync(join(tmpdir(), 'cetus-bot-dsh-'));
-  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+  let server;
+  t.after(async () => {
+    // Windows keeps the SQLite files locked until the platform closes.
+    await server?.close();
+    rmSync(root, { recursive: true, force: true, maxRetries: 5 });
+  });
   let now = NOW;
   const options = { dbPath: join(root, 'authority', 'platform.sqlite'), witnessPath: join(root, 'witness', 'witness.sqlite'),
     origin, clock: { wall: () => now, monotonic: () => now - NOW }, signingKey: pemKey(generateKeyPairSync('ed25519')) };
   const bootstrap = new PlatformStore({ ...options, initialize: true });
   const { token } = platformServices(bootstrap).auth.bootstrap('admin', 'Admin');
   bootstrap.close();
-  const { port, close } = await startPlatform({ ...options, port: 0, trustPlannerIntervalMs: 0 });
-  t.after(close);
+  server = await startPlatform({ ...options, port: 0, trustPlannerIntervalMs: 0 });
+  const { port } = server;
 
   const csrfPre = await sendHttp(port, 'GET', '/api/v1/auth/web-csrf');
   assert.equal((await sendHttp(port, 'POST', '/api/v1/auth/activate', { token, password: 'AdminPass123!' }, {

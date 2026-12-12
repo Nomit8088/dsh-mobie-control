@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- 验证与运维文档更新。Bot 逐机授权测试在删除临时目录前关闭平台服务，避免 Windows 下 SQLite 文件占用。校正[回退检查](../../docs/gateway/operations.md#回退前检查)中的平台库与见证版本。本次未变更数据库或授权接口。
+
 - 个人 Bot 和账号头像接口接受奶龙、Gemini、Grok 与呆猫预设。同步个人 Bot 时请使用对应的 App 和 Bot Runtime。[升级兼容](../../docs/shared/compatibility.md#宿主能力与可选扩展)
 
 - SQLite schema 20 新增 `platform_account_avatars`。App 设备证明接口 `POST /api/v1/app/profile/avatar` 设置或清除自己的头像（预设 Bot 形象之一，或最多 48,000 字符的 JPEG/PNG/WebP data URI，核对开头字节），`POST /api/v1/app/accounts/avatar` 读取本人或同一有效协作群成员的头像，其他情况统一返回 `404 resource/not-found`。资料接口形状不变。[账号头像](../../docs/shared/platform.md#账号头像)
