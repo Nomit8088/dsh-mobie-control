@@ -54,7 +54,7 @@ export function PlatformCachedChatScreen({
   const colors = useCodexColors();
   const fonts = useCodexFonts();
   const insets = useScreenInsets();
-  const { resolvedScheme } = useTheme();
+  const { resolvedScheme, reduceMotion } = useTheme();
   const showToast = useAppStore((state) => state.showToast);
   const pluginClipboard = useAppStore((state) => state.deps.pluginClipboard);
   const platformOutbox = useAppStore((state) => state.deps.platformOutbox);
@@ -132,6 +132,8 @@ export function PlatformCachedChatScreen({
         .reverse(),
     [history],
   );
+  const transcript = useRef<FlatList<NonNullable<typeof messages>[number]>>(null);
+  const [away, setAway] = useState(false);
   const runRoles = useMemo(() => messages?.map((message) => message.kind) ?? [], [messages]);
   return (
     <View style={{ flex: 1, backgroundColor: colors.bg, ...screenEdges(insets) }}>
@@ -179,7 +181,7 @@ export function PlatformCachedChatScreen({
         <MessageColumn>
         <View style={{ flex: 1 }}>
           {history ? (
-            <FlatList
+            <FlatList ref={transcript} onScroll={({ nativeEvent }) => setAway(nativeEvent.contentOffset.y > 112)} scrollEventThrottle={64}
               inverted
               data={messages}
               keyExtractor={(item) => item.id}
@@ -205,6 +207,8 @@ export function PlatformCachedChatScreen({
               {!connecting && <ActionButton label="重新连接" variant="secondary" onPress={onRetry} />}
             </View>
           )}
+          {history && away && <ActionButton label="回到最新" style={{ position: "absolute", right: metrics.space.lg, bottom: metrics.space.sm }}
+            onPress={() => transcript.current?.scrollToOffset({ offset: 0, animated: !reduceMotion })} />}
         </View>
         {offlineQueue && <OfflineOutboxBar mode="offline" items={outboxItems} onEdit={editQueued} onRemove={removeQueued} />}
         <CodexComposer

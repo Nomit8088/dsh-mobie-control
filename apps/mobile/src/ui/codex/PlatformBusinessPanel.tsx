@@ -16,7 +16,9 @@ import { HomePinnedBadge, HomeSessionHeading, HomeSessionRow, HomeWorkspaceGroup
 import { formatRelativeTime, recentTurnLabels } from "./home-sessions.ts";
 import { areAllGroupsExpanded, buildWorkspaceGroups, flattenWorkspaceTree, type WorkspaceTreeItem } from "./home-workspace-tree.ts";
 import { AlertCircleIcon, ArchiveIcon, ChevronRightIcon, CloseIcon, CopyIcon, ForkIcon, PinIcon, PlusIcon, QuestionCircleIcon, RefreshIcon, SearchIcon } from "./icons.tsx";
-import { ScalePressable } from "./Motion.tsx";
+import { HomeEmpty, HomeLoading, useHomeFold } from "./HomeFeedback.tsx";
+import { homePending, homeSessionOrder } from "./home-priority.ts";
+import { RotatingChevron, ScalePressable, useHaptics } from "./Motion.tsx";
 import {
   ARCHIVED_FILTER_OPTIONS,
   archivedFilterLabel,
@@ -67,6 +69,11 @@ export function PlatformBusinessPanel({ business, visible, computerTitle, render
   const [showCopyId, setShowCopyId] = useState(false);
   const [recentClock, setRecentClock] = useState(Date.now);
   const [groupOverrides, setGroupOverrides] = useState<Record<string, boolean>>({});
+  const [toolsOpen, setToolsOpen] = useState(false);
+  const [byUpdate, setByUpdate] = useState(false);
+  const [allPending, setAllPending] = useState(false);
+  const fold = useHomeFold();
+  const haptic = useHaptics();
   const searchField = useRef<React.ComponentRef<typeof TextInput>>(null);
   const initialized = useRef(false);
   const wasVisible = useRef(visible);
@@ -172,14 +179,15 @@ export function PlatformBusinessPanel({ business, visible, computerTitle, render
   const rows = found ? found.ids.flatMap(id => {
     const session = sessionById.get(id);
     return session ? [session] : [];
-  }) : workspaceSessions;
+  }) : homeSessionOrder(workspaceSessions, byUpdate && !search);
   const groupedMode = state.workspaceId === null && !search && found === null && state.workspaces !== null && state.workspaces.length > 0 && rows !== null;
-  const canReorder = !groupedMode && canReorderGroup({ reorderCapability: caps.includes("session/reorder"), searching: search || found !== null });
+  const canReorder = !byUpdate && !groupedMode && canReorderGroup({ reorderCapability: caps.includes("session/reorder"), searching: search || found !== null });
   const drag = useHomeSessionDrag({ rows, revision: state.sessions, enabled: canReorder && visible && sheet === null && !busy,
     canStart: () => !inFlight.current && !rowRefresh.current && current() && homeVisible.current && AppState.currentState === "active",
     onDrop: (sessionId, beforeSessionId, settled) => {
       const task = run(async () => {
         await business.reorderSession(sessionId, beforeSessionId);
+        if (current() && homeVisible.current) haptic("success");
         return "顺序已更新";
       }, "未能确认排序结果，请刷新会话后核对");
       if (task) void task.finally(settled);
@@ -315,10 +323,12 @@ export function PlatformBusinessPanel({ business, visible, computerTitle, render
   const allGroupsExpanded = groupedMode ? areAllGroupsExpanded(workspaceGroups, groupOverrides) : false;
 
   function toggleWorkspaceGroup(groupId: string, expanded: boolean) {
+    fold();
     setGroupOverrides(prev => ({ ...prev, [groupId]: !expanded }));
   }
 
   function toggleAllWorkspaceGroups() {
+    fold();
     const nextExpanded = !allGroupsExpanded;
     const next: Record<string, boolean> = {};
     for (const group of workspaceGroups) {
@@ -367,11 +377,19 @@ export function PlatformBusinessPanel({ business, visible, computerTitle, render
     </HomeSessionRow>;
   }
 
+  const pending = homePending(search ? [] : state.pending, allPending);
   const listHeader = <>
-    {!search && renderTopSection?.()}
     {!search && state.pending.length > 0 && <>
-      <SectionHeader title={`待处理 · ${state.pending.length}`} tone="alert" />
-      {state.pending.map(item => {
+      {pending.collapsible ? <Pressable accessibilityRole="button" accessibilityState={{ expanded: allPending }}
+        accessibilityLabel={`待处理 ${state.pending.length} 项，${pending.summary}，${allPending ? "收起" : "查看全部"}`}
+        onPress={() => { fold(); setAllPending(value => !value); }}
+        style={({ pressed }) => [styles.pendingHeading, { backgroundColor: pressed ? colors.bgRow : "transparent" }]}>
+        <Text style={text(fonts.body, { color: colors.warn, weight: "700" })}>待处理 · {state.pending.length}</Text>
+        <Text style={text(fonts.tiny, { color: colors.textSecondary, flex: 1 })}>{pending.summary}</Text>
+        <Text style={text(fonts.tiny, { color: colors.textSecondary })}>{allPending ? "收起" : "查看全部"}</Text>
+        <RotatingChevron expanded={allPending} color={colors.textSecondary} />
+      </Pressable> : <SectionHeader title={`待处理 · ${state.pending.length}`} tone="alert" />}
+      {pending.visible.map(item => {
         const session = sessionById.get(item.sessionId);
         const workspaceId = session?.workspaceId ?? item.workspaceId;
         return <PendingHomeRow key={`${item.kind}:${item.pendingId}`} item={item}
@@ -379,40 +397,16 @@ export function PlatformBusinessPanel({ business, visible, computerTitle, render
           onPress={busy || !canOpen ? undefined : () => openSession(() => business.openPending(item), "暂时无法打开待处理事项")} />;
       })}
     </>}
+    {!search && renderTopSection?.()}
     <HomeSessionHeading title={found ? "搜索结果" : "会话"} count={found ? rows?.length ?? 0 : rows?.length}
       trailing={<View style={styles.sessionActions}>
-        {groupedMode && workspaceGroups.some(group => group.sessions.length > 0) && (
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={allGroupsExpanded ? "收起全部工作区分组" : "展开全部工作区分组"}
-            disabled={busy}
-            onPress={toggleAllWorkspaceGroups}
-            style={({ pressed }) => [styles.expandAllButton, {
-              backgroundColor: colors.bgRow,
-              opacity: busy ? 0.45 : pressed ? 0.72 : 1,
-            }]}
-          >
-            <Text style={text(fonts.micro, { color: colors.textSecondary, weight: "600" })}>
-              {allGroupsExpanded ? "全部收起" : "全部展开"}
-            </Text>
-          </Pressable>
-        )}
-        {!search && showArchivedFilterButton({ workspacesAvailable: state.workspaces !== null }) && (
-          <View style={{ position: "relative" }}>
-            <IconAction label={`筛选会话，当前：${archivedFilterLabel(state.archivedFilter)}`} disabled={busy}
-              onPress={() => { Keyboard.dismiss(); setSheet("filter"); }}>
-              <ArchiveIcon size={18} color={!isDefaultArchivedFilter(state.archivedFilter) ? colors.text : colors.textSecondary} />
-            </IconAction>
-            {!isDefaultArchivedFilter(state.archivedFilter) && (
-              <View pointerEvents="none" style={{ position: "absolute", top: 9, right: 9, width: 7, height: 7, borderRadius: 3.5, backgroundColor: colors.warn }} />
-            )}
-          </View>
-        )}
-        {!search && caps.includes("schedule/read") && <IconAction label="查看定时计划" disabled={busy} onPress={() => {
-          setSheet("schedules");
-          run(async () => { await business.loadSchedules(); }, "无法读取定时计划");
-        }}><ScheduleIcon color={colors.textSecondary} /></IconAction>}
-        <IconAction label="刷新会话" disabled={busy} onPress={() => run(refresh)}><RefreshIcon size={18} color={colors.textSecondary} /></IconAction>
+        {!search && <Pressable accessibilityRole="button" accessibilityLabel="会话排序、筛选与更多操作"
+          accessibilityState={{ expanded: toolsOpen }} onPress={() => { fold(); setToolsOpen(value => !value); }}
+          style={({ pressed }) => [styles.toolButton, { backgroundColor: pressed || toolsOpen ? colors.bgRow : "transparent" }]}>
+          <Text style={text(fonts.small, { color: colors.textSecondary })}>{byUpdate ? "最近更新" : "更多"}</Text>
+          <RotatingChevron expanded={toolsOpen} color={colors.textSecondary} />
+        </Pressable>}
+        {search && <IconAction label="刷新会话" disabled={busy} onPress={() => run(refresh)}><RefreshIcon size={18} color={colors.textSecondary} /></IconAction>}
         {canCreate && <ScalePressable accessibilityRole="button" accessibilityLabel="新建会话" accessibilityState={{ disabled: busy }}
           disabled={busy} onPress={createSession} containerStyle={styles.createButton} hitSlop={{ top: 2, bottom: 2 }}
           style={({ pressed }) => ({
@@ -430,6 +424,19 @@ export function PlatformBusinessPanel({ business, visible, computerTitle, render
           <Text style={text(fonts.small, { color: colors.invert, weight: "600" })}>新建</Text>
         </ScalePressable>}
       </View>} />
+    {!search && toolsOpen && <View style={[styles.sessionActions, { paddingHorizontal: metrics.space.lg, paddingBottom: metrics.space.sm }]}>
+      <HomeTool label={byUpdate ? "恢复默认排序" : "最近更新优先"} disabled={busy || drag.activeId !== null}
+        onPress={() => { fold(); setByUpdate(value => !value); }} />
+      {groupedMode && workspaceGroups.some(group => group.sessions.length > 0) &&
+        <HomeTool label={allGroupsExpanded ? "全部收起" : "全部展开"} disabled={busy} onPress={toggleAllWorkspaceGroups} />}
+      {showArchivedFilterButton({ workspacesAvailable: state.workspaces !== null }) &&
+        <HomeTool label="归档筛选" disabled={busy} onPress={() => { Keyboard.dismiss(); setSheet("filter"); }} />}
+      {caps.includes("schedule/read") && <HomeTool label="定时计划" disabled={busy} onPress={() => {
+        setSheet("schedules");
+        run(async () => { await business.loadSchedules(); }, "无法读取定时计划");
+      }} />}
+      <HomeTool label="刷新会话" disabled={busy} onPress={() => run(refresh)} />
+    </View>}
     {!search && !isDefaultArchivedFilter(state.archivedFilter) && (
       <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingHorizontal: metrics.space.xl, paddingBottom: metrics.space.sm, gap: metrics.space.sm }}>
         <Badge label={archivedFilterLabel(state.archivedFilter)} tone="idle" />
@@ -442,18 +449,19 @@ export function PlatformBusinessPanel({ business, visible, computerTitle, render
     )}
   </>;
 
-  const listEmpty = rows === null
-    ? <Hint style={{ padding: metrics.space.xl }}>{refreshing ? "正在读取会话…" : "暂无可显示的会话"}</Hint>
-    : <Hint style={{ padding: metrics.space.xl }}>
-        {found ? "没有匹配的会话" : state.archivedFilter === "only" ? "没有已归档的会话" : "这个工作区还没有可见会话"}
-      </Hint>;
+  const listEmpty = rows === null && !notice && (refreshing || !initialListComplete)
+    ? <HomeLoading label="正在读取会话…" />
+    : <HomeEmpty title={found ? "没有匹配的会话" : rows === null ? "暂无可显示的会话"
+        : state.archivedFilter === "only" ? "没有已归档的会话" : "这个工作区还没有可见会话"}>
+        {found ? <Hint>试试更短的关键词。</Hint> : canCreate && state.archivedFilter !== "only" ? <Hint>点「新建」开始一次对话。</Hint> : null}
+      </HomeEmpty>;
 
   const listFooter = found?.nextCursor
     ? <ActionButton label="更多搜索结果" disabled={busy || found.query !== query.trim()} onPress={() => searchSessions(true)}
         style={{ alignSelf: "center", marginTop: metrics.space.lg }} />
     : undefined;
 
-  const listRefreshControl = <RefreshControl refreshing={refreshing} onRefresh={() => run(refresh)} colors={[colors.text]} tintColor={colors.text} />;
+  const listRefreshControl = <RefreshControl refreshing={refreshing && rows !== null} onRefresh={() => run(refresh)} colors={[colors.text]} tintColor={colors.text} />;
 
   return <>
     {renderHeader(caps.includes("session/search") ? () => {
@@ -682,7 +690,10 @@ export function PlatformBusinessPanel({ business, visible, computerTitle, render
   function sessionAction(action: () => Promise<void>, message: string) {
     run(async () => {
       await action();
-      if (current()) closeSheet();
+      if (current()) {
+        if (homeVisible.current) haptic("success");
+        closeSheet();
+      }
       return message;
     }, "未能确认会话操作结果");
   }
@@ -735,10 +746,13 @@ function formatScheduledAt(value: string): string {
   return Number.isFinite(date.getTime()) ? scheduledAtFormat.format(date) : value;
 }
 
-function ScheduleIcon({ color }: { color: string }) {
-  return <View style={[styles.scheduleIcon, { borderColor: color }]}>
-    <View style={[styles.scheduleIconHands, { borderColor: color }]} />
-  </View>;
+function HomeTool({ label, disabled, onPress }: { label: string; disabled: boolean; onPress: () => void }) {
+  const colors = useCodexColors();
+  const fonts = useCodexFonts();
+  return <Pressable accessibilityRole="button" disabled={disabled} accessibilityState={{ disabled }} onPress={onPress}
+    style={({ pressed }) => [styles.toolButton, { backgroundColor: pressed ? colors.bgPill : colors.bgRow, opacity: disabled ? 0.45 : 1 }]}>
+    <Text style={text(fonts.tiny, { color: colors.text, weight: "500" })}>{label}</Text>
+  </Pressable>;
 }
 
 function IconAction({ label, children, onPress, disabled = false }: {
@@ -760,13 +774,12 @@ const styles = StyleSheet.create({
   forkConfirm: { paddingHorizontal: metrics.space.xl, paddingVertical: metrics.space.sm, gap: metrics.space.lg },
   forkActions: { flexDirection: "row", flexWrap: "wrap", justifyContent: "flex-end", gap: metrics.space.sm },
   sessionActions: { maxWidth: "100%", flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 4 },
-  expandAllButton: { minHeight: 36, minWidth: 44, paddingHorizontal: 10, borderRadius: 12, alignItems: "center", justifyContent: "center" },
+  pendingHeading: { minHeight: 48, flexDirection: "row", alignItems: "center", gap: metrics.space.sm, paddingHorizontal: metrics.space.lg },
+  toolButton: { minHeight: 44, flexDirection: "row", gap: 6, minWidth: 44, paddingHorizontal: 10, borderRadius: 12, alignItems: "center", justifyContent: "center" },
   createButton: { marginLeft: metrics.space.xs },
   pendingCard: { marginHorizontal: metrics.space.lg, marginBottom: metrics.space.sm, borderRadius: metrics.radius.card, borderWidth: 1, overflow: "hidden" },
   pendingInner: { minHeight: 56, flexDirection: "row", alignItems: "center", gap: metrics.space.md, paddingHorizontal: metrics.space.md, paddingVertical: metrics.space.md },
   syncStatus: { flexDirection: "row", alignItems: "center", gap: metrics.space.xs },
-  scheduleIcon: { width: 14, height: 14, borderRadius: 7, borderWidth: 1.5 },
-  scheduleIconHands: { width: 4, height: 5, position: "absolute", top: 2, left: 5, borderLeftWidth: 1.5, borderBottomWidth: 1.5 },
 });
 
 function failureLabel(error: unknown, fallback: string): string {

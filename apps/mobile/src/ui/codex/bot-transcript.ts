@@ -1,4 +1,4 @@
-import type { TranscriptRow } from "../../chat/transcript.ts";
+import type { ScrubRow } from "./turn-scrubber-model.ts";
 
 /**
  * Rows for the inverted bot transcript. Index 0 is the visual bottom, so the
@@ -41,16 +41,17 @@ export function buildBotTranscriptRows(input: {
 /** Same inverted order as the bot list, so {@link extractTurnAnchors} indexes match `scrollToIndex`. */
 export function botScrubTranscript(
   rows: readonly BotTranscriptRow[],
-  messages: readonly { messageId: string; role: "user" | "assistant"; text: string; createdAt: number }[],
+  messages: readonly { messageId: string; role: "user" | "assistant"; text: string; createdAt: number; deliverables?: readonly unknown[] | undefined }[],
   streamingText: string,
-): TranscriptRow[] {
+): ScrubRow[] {
   const byId = new Map(messages.map(message => [message.messageId, message]));
-  return rows.map((row, index): TranscriptRow => {
+  return rows.map((row, index): ScrubRow => {
     if (row.kind === "message" && row.messageId) {
       const message = byId.get(row.messageId);
       if (message) {
         return {
           key: row.key,
+          ...(message.deliverables?.length && { deliveredFiles: message.deliverables.length }),
           kind: "item",
           item: {
             kind: message.role,
@@ -62,6 +63,7 @@ export function botScrubTranscript(
         };
       }
     }
+    if (row.kind === "confirmation") return { kind: "date", key: row.key, label: "", awaitingConfirmation: true };
     if (row.kind === "streaming") return { key: row.key, kind: "streaming", text: streamingText };
     return { kind: "date", key: row.key, label: "" };
   });

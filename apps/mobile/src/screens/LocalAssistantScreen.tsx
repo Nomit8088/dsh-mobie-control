@@ -1,3 +1,6 @@
+import { useTheme } from "../theme/ThemeProvider.tsx";
+import { CardFocus, ChatReveal, useLiveEdge } from "../ui/codex/ChatEffects.tsx";
+import { useHaptics } from "../ui/codex/Motion.tsx";
 /** On-device assistant: explicit actions, cancellable execution and local history. */
 import { type ComponentRef, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { AppState, Keyboard, Pressable, ScrollView, Share, StyleSheet, Text, TextInput, View } from "react-native";
@@ -91,6 +94,7 @@ export function LocalAssistantScreen() {
   const assistant = useAppStore(state => state.deps.localAssistant);
   const pluginClipboard = useAppStore(state => state.deps.pluginClipboard);
 
+  const [composing, setComposing] = useState(false);
   const [input, setInput] = useState("");
   const inputRef = useRef("");
   const inputRevision = useRef(0);
@@ -110,6 +114,14 @@ export function LocalAssistantScreen() {
   const [error, setError] = useState("");
   const [conversation, setConversation] = useState<AssistantConversation>(emptyConversation);
   const conversationRef = useRef<AssistantConversation>(emptyConversation());
+  const { reduceMotion } = useTheme();
+  const haptic = useHaptics();
+  const followsLatest = useRef(true);
+  const [away, setAway] = useState(false);
+  const [focusPulse, setFocusPulse] = useState(0);
+  const latest = conversation.entries.at(-1)?.id;
+  const edge = useLiveEdge({ scope: "local", ready: loaded, latest, streaming: false }, away, latest ?? "");
+  const cardTop = useRef(0);
   const scrollRef = useRef<ComponentRef<typeof ScrollView>>(null);
   const [confirmation, setConfirmation] = useState<{ summary: string; finish: (allowed: boolean) => void } | null>(null);
   const pendingConfirmation = useRef<((allowed: boolean) => void) | null>(null);
@@ -162,10 +174,17 @@ export function LocalAssistantScreen() {
   }, [speechSession, speechState.phase]);
 
   useEffect(() => () => pluginClipboard?.retire(), [pluginClipboard]);
-  useEffect(() => {
-    if (!loaded) return;
-    scrollRef.current?.scrollToEnd({ animated: true });
-  }, [loaded, conversation.entries.length, busy, confirmation]);
+  const followIfNear = () => {
+    if (loaded && followsLatest.current) scrollRef.current?.scrollToEnd({ animated: false });
+  };
+  const locateLatest = () => {
+    haptic("selection");
+    if (confirmation) {
+      Keyboard.dismiss();
+      scrollRef.current?.scrollTo({ y: Math.max(0, cardTop.current - 12), animated: !reduceMotion });
+      setFocusPulse(value => value + 1);
+    } else scrollRef.current?.scrollToEnd({ animated: !reduceMotion });
+  };
 
   const updateConversation = (change: (current: AssistantConversation) => AssistantConversation) => {
     if (!mounted.current) return;
@@ -261,6 +280,7 @@ export function LocalAssistantScreen() {
         finish(false);
         return;
       }
+      setFocusPulse(0);
       pendingConfirmation.current = finish;
       signal?.addEventListener("abort", cancel, { once: true });
       setConfirmation({ summary, finish });
@@ -276,6 +296,7 @@ export function LocalAssistantScreen() {
     const turnId = nextId();
     const priorHistory = conversationRef.current.history;
     updateInput("");
+    followsLatest.current = true;
     push("user", message);
     setBusy(true);
     setError("");
@@ -567,7 +588,7 @@ export function LocalAssistantScreen() {
       >
         <TopBarBackButton label="返回" onPress={() => { speechSession.cancel(); Keyboard.dismiss(); back(); }} />
         <SessionAvatar status={avatarStatus} presetOverride={DEFAULT_AVATAR_PRESET} motion={{
-          idle: !busy && !logicalPending && !confirmation,
+          composing, idle: !busy && !logicalPending && !confirmation,
           completedTurnId,
         }} />
         <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
@@ -672,6 +693,11 @@ export function LocalAssistantScreen() {
         <MessageColumn>
         <ScrollView
           ref={scrollRef}
+          onContentSizeChange={followIfNear} onLayout={followIfNear} scrollEventThrottle={64}
+          onScroll={({ nativeEvent: { contentOffset, contentSize, layoutMeasurement } }) => {
+            followsLatest.current = contentSize.height - contentOffset.y - layoutMeasurement.height < 95;
+            setAway(!followsLatest.current);
+          }}
           keyboardShouldPersistTaps="handled"
           style={{ flex: 1 }}
           contentContainerStyle={{ padding: metrics.space.lg, gap: metrics.space.md }}
@@ -740,13 +766,14 @@ export function LocalAssistantScreen() {
             }
             if (entry.role === "user" || entry.role === "assistant") {
               return (
+                <ChatReveal key={entry.id} enter={edge.fresh === entry.id}>
                 <ChatMessageRow
-                  key={entry.id}
                   item={{ id: entry.id, seq: index + 1, kind: entry.role, text: entry.text, time: 0 }}
                   assistantIdentity={localIdentity}
                   onCopyText={copyText}
                   runEdges={messageRunEdges(runRoles, index, false)}
                 />
+                </ChatReveal>
               );
             }
             const isError = entry.role === "error";
@@ -775,6 +802,7 @@ export function LocalAssistantScreen() {
 
           {/* In-stream Local Action Confirmation Card (replaces abrupt center Modal) */}
           {confirmation !== null ? (
+            <View onLayout={({ nativeEvent }) => { cardTop.current = nativeEvent.layout.y; }}>
             <Card accent style={{ gap: metrics.space.md }}>
               <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm }}>
                 <CardIconTile size={34} tone="amber">
@@ -791,6 +819,8 @@ export function LocalAssistantScreen() {
                 <ActionButton label="取消" variant="secondary" onPress={() => confirmation.finish(false)} />
               </View>
             </Card>
+            <CardFocus pulse={focusPulse} />
+            </View>
           ) : null}
 
           {busy ? (
@@ -799,8 +829,10 @@ export function LocalAssistantScreen() {
             </Text>
           ) : null}
         </ScrollView>
+        {away && <ChatReveal enter style={{ alignSelf: "center" }}><ActionButton onPress={locateLatest}
+          label={confirmation ? "待确认 ↓" : edge.unread ? "有新内容 ↓" : "回到最新"} /></ChatReveal>}
 
-        <CodexComposer
+        <CodexComposer onFocusChange={setComposing}
           value={input}
           onChange={updateInput}
           onSend={() => void send()}

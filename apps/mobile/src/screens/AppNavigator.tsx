@@ -5,6 +5,7 @@ import type { BotDshDispatchReceipt } from "@dsh-mobile/protocol";
 import { useAppStore, useAppStoreApi } from "../store/AppStoreProvider.tsx";
 import { newSessionDraftKey, type NewSessionDraftTarget } from "../chat/new-session-draft.ts";
 import { NewSessionScreen } from "./NewSessionScreen.tsx";
+import { PageTransition } from "../ui/codex/PageTransition.tsx";
 import { useCodexColors } from "../ui/codex/tokens.ts";
 import { PlatformChatScreen } from "./PlatformChatScreen.tsx";
 import { PlatformCachedChatScreen, type SessionRecoveryStatus } from "./PlatformCachedChatScreen.tsx";
@@ -285,7 +286,10 @@ export function AppNavigator() {
     }).finally(() => { if (receiptOpen.current === attempt) receiptOpen.current = null; });
   };
 
+  const page = route.name !== "home" ? route.name : homeVisible ? "home" : newSession ? "draft" : "session";
+  const depth = route.name === "home" ? Number(!homeVisible) : routes.length - 1;
   return <View style={{ flex: 1, backgroundColor: colors.bg }}>
+    <PageTransition page={page} depth={depth}>
     <View style={{ flex: 1, display: homeVisible ? "flex" : "none" }}
       accessibilityElementsHidden={!homeVisible} importantForAccessibility={homeVisible ? "auto" : "no-hide-descendants"}>
       <PlatformHomeScreen visible={homeVisible} maintainConnection={route.name === "home"}
@@ -382,5 +386,6 @@ export function AppNavigator() {
       <BotGroupMemoryScreen groupController={groupController} onClose={back} />}
     {route.name === "bot_group_invites" && groupController && route.groupScope === groupScope && !sharedGroupRetired &&
       <BotSharedGroupInvitesScreen groupController={groupController} onClose={back} />}
+    </PageTransition>
   </View>;
 }

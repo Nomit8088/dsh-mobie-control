@@ -7,6 +7,7 @@ import { BotAvatar } from "./BotAvatar.tsx";
 import { BotContextMenu, type BotContextMenuTarget } from "./BotContextMenu.tsx";
 import { botPresenceKind, resolveDisplayBots, type DisplayBotRow } from "./BotHomeSection.tsx";
 import { PlusIcon } from "./icons.tsx";
+import { useHomeFold } from "./HomeFeedback.tsx";
 import { RotatingChevron } from "./Motion.tsx";
 import { Badge, text } from "./Primitives.tsx";
 import { personalBotStateLabel } from "./personal-bot-view.ts";
@@ -40,6 +41,7 @@ export function WorkbenchBotsSection({
 }: WorkbenchBotsSectionProps) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
+  const fold = useHomeFold();
   const [menuTarget, setMenuTarget] = useState<BotContextMenuTarget | null>(null);
 
   if (prefs.workbenchKeys.length === 0) return null;
@@ -84,7 +86,7 @@ export function WorkbenchBotsSection({
           accessibilityRole="button"
           accessibilityLabel={`Bots，${optedRows.length} 个，${collapsed ? "展开" : "收起"}`}
           accessibilityState={{ expanded: !collapsed }}
-          onPress={() => void prefsStore?.setWorkbenchBotsCollapsed(!collapsed)}
+          onPress={() => { fold(); void prefsStore?.setWorkbenchBotsCollapsed(!collapsed); }}
           style={({ pressed }) => [styles.toggleBtn, { opacity: pressed ? 0.7 : 1 }]}
         >
           <RotatingChevron expanded={!collapsed} size={11} color={colors.textTertiary} />

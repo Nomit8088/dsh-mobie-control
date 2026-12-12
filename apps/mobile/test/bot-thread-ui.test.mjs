@@ -29,7 +29,8 @@ const stubs = {
     + " export const useWindowDimensions = () => globalThis.__composerDims;",
   "./icons.tsx": "export const ArrowUpIcon = 'ArrowUpIcon', ChatBubbleIcon = 'ChatBubbleIcon', ChevronDownIcon = 'ChevronDownIcon',"
     + " MicIcon = 'MicIcon', PlusIcon = 'PlusIcon', SlidersIcon = 'SlidersIcon', StopIcon = 'StopIcon';",
-  "./Motion.tsx": "export const ScalePressable = 'ScalePressable';",
+  "./ChatEffects.tsx": "export const ChatReveal = 'ChatReveal', ComposerInput = 'TextInput', useComposerHeight = height => height;",
+  "./Motion.tsx": "export const useHaptics = () => () => {}, ScalePressable = 'ScalePressable';",
   "./Primitives.tsx": "export const text = (fontSize, style) => ({ fontSize, ...style });",
   "./SessionPermissionPicker.tsx": "export const PermissionPresetIcon = 'PermissionPresetIcon';",
   "./tokens.ts": "export const { metrics, colors } = globalThis.__composerPalette; export const useCodexColors = () => colors, useCodexFonts = () => metrics.font;",

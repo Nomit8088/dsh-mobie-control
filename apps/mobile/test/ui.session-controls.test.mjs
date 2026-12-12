@@ -13,7 +13,8 @@ const stubs = {
   'react/jsx-runtime': 'export const Fragment = Symbol(); export const jsx = (type, props) => ({ type, props }); export const jsxs = jsx;',
   'react-native': 'export const View = "View", Text = "Text", Pressable = "Pressable", ScrollView = "ScrollView", TextInput = "TextInput", ActivityIndicator = "ActivityIndicator"; export const useWindowDimensions = () => globalThis.__sessionUi.dimensions; export const AppState = { addEventListener: () => ({ remove() {} }) };',
   './icons.tsx': 'export const ArrowUpIcon = "ArrowUpIcon", ChatBubbleIcon = "ChatBubbleIcon", ChevronDownIcon = "ChevronDownIcon", MicIcon = "MicIcon", PlusIcon = "PlusIcon", SlidersIcon = "SlidersIcon", StopIcon = "StopIcon";',
-  './Motion.tsx': 'export const ScalePressable = "Pressable";',
+  './ChatEffects.tsx': 'export const ChatReveal = "ChatReveal", ComposerInput = "TextInput", useComposerHeight = height => height;',
+  './Motion.tsx': 'export const useHaptics = () => () => {}, ScalePressable = "Pressable";',
   './tokens.ts': 'export const { metrics, colors } = globalThis.__sessionUiPalette; export const useCodexColors = () => colors, useCodexFonts = () => metrics.font;',
   './Primitives.tsx': 'export const text = (fontSize, style) => ({ fontSize, ...style }); export const ActionButton = "ActionButton", Badge = "Badge", Card = "Card", Pill = "Pill";',
   './SessionPermissionPicker.tsx': 'export const PermissionPresetIcon = "PermissionPresetIcon";',
@@ -124,4 +125,22 @@ test('stop sends only on a second press within three seconds', (context) => {
   button().onPress();
   assert.equal(calls, 1);
   assert.equal(button().accessibilityLabel, '停止任务，后台任务一');
+});
+
+
+test('composer focus feedback preserves editor callbacks and operation semantics', () => {
+  const render = fixture();
+  const events = [];
+  const props = { value: '草稿', onChange: noop, onSend: () => events.push('send'), sendLabel: '发送',
+    onFocusChange: value => events.push(value), onAttachments: () => events.push('pick'), canSend: true, bottomInset: 0 };
+  const compose = () => allNodes(render(CodexComposer, props));
+  const input = compose().find(node => node.type === 'TextInput');
+  input.props.onFocus();
+  const focused = compose();
+  assert.equal(focused.find(node => children(node).some(child => child.type === 'TextInput')).props.style.borderColor,
+    globalThis.__sessionUiPalette.colors.borderStrong);
+  input.props.onBlur();
+  focused.find(node => node.props?.label === '添加附件').props.onPress();
+  focused.find(node => node.props?.label === '发送').props.onPress();
+  assert.deepEqual(events, [true, false, 'pick', 'send']);
 });

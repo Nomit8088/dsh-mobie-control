@@ -31,13 +31,14 @@ import { botCreateOptions, homeCreateButtonLabel, showsHomeCreateButton } from "
 import { CachedHomeSessions } from "../ui/codex/CachedHomeSessions.tsx";
 import { ComputerIcon } from "../ui/codex/ComputerIcon.tsx";
 import { GlobalInboxSheet, type GlobalInboxHostEntry } from "../ui/codex/GlobalInboxSheet.tsx";
-import { IndeterminateBar, PulseView } from "../ui/codex/Motion.tsx";
+import { HomeEmpty, HomeLoading, HomeSurface } from "../ui/codex/HomeFeedback.tsx";
+import { IndeterminateBar, useHaptics } from "../ui/codex/Motion.tsx";
 import { PlatformBusinessPanel } from "../ui/codex/PlatformBusinessPanel.tsx";
 import { overlayLabels, useOverlayState } from "../ui/codex/PlatformAccountControls.tsx";
 import { ActionButton, Hint, ListRow, text } from "../ui/codex/Primitives.tsx";
 import { CodexSheet, Drawer, SheetRow } from "../ui/codex/Sheet.tsx";
 import { WorkbenchBotsSection } from "../ui/codex/WorkbenchBotsSection.tsx";
-import { DotIcon, FileIcon, GearIcon, InboxIcon, LaptopIcon, MenuIcon, PlusIcon, PowerIcon, RefreshIcon, SearchIcon, SidebarIcon, SparkIcon, ThinkIcon } from "../ui/codex/icons.tsx";
+import { DotIcon, FileIcon, GearIcon, InboxIcon, MenuIcon, PlusIcon, PowerIcon, RefreshIcon, SearchIcon, SidebarIcon, SparkIcon, ThinkIcon } from "../ui/codex/icons.tsx";
 import { failureLabel, foregroundConnectRetryMs, homeConnectionLabel, instanceAvailability } from "../ui/codex/platform-account-view.ts";
 import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
 import { ToastHost } from "../ui/components/ToastHost.tsx";
@@ -117,6 +118,7 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
   const insets = useScreenInsets();
   const frame = useLayoutFrame();
   const { resolvedScheme } = useTheme();
+  const haptic = useHaptics();
   const searchBridge = useRef<(() => void) | undefined>(undefined);
   const [searchAvailable, setSearchAvailable] = useState(false);
   const onSearchAvailable = useCallback((available: boolean) => {
@@ -419,12 +421,13 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
     if (!ready) overlay?.refresh({ recover: true });
   }
 
-  function chooseComputer(hostId: string) {
+  function chooseComputer(hostId: string, retryOffline = false) {
+    haptic("selection");
     Keyboard.dismiss();
     cancelDial();
     setRetry(null);
     setNotice("");
-    setForcedHost(null);
+    setForcedHost(retryOffline ? hostId : null);
     setSelection({ hostId, reconnect: true, retryDenied: true });
     setOverviewRequest(0);
     const current = business?.getSnapshot().active;
@@ -521,11 +524,12 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
   const toggleHomeMode = useCallback(() => {
     if (!canSwitchMode || !botPrefsStore) return;
     Keyboard.dismiss();
+    haptic("selection");
     const next = botPrefs.homeMode === "bots" ? "workbench" : "bots";
     // The two headers mount separately. Carry the gesture to the destination header.
     setModeGreeting({ mode: next, request: requestAvatarMotion("greet") });
     void botPrefsStore.setHomeMode(next);
-  }, [botPrefs.homeMode, botPrefsStore, canSwitchMode]);
+  }, [botPrefs.homeMode, botPrefsStore, canSwitchMode, haptic]);
 
   const workbenchBotsTopSection = useCallback(() => {
     if (!hasWorkbench || !canSwitchMode || !botStore) return null;
@@ -548,7 +552,6 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
     const pressable = active?.hostId !== computer.hostId && connectingId !== computer.hostId && canChoose(computer);
     return <ComputerChip key={computer.hostId} title={computer.title} iconKey={computer.iconKey} status={computerStatus(computer)}
       block={frame.landscape} dotColor={connectingId === computer.hostId ? colors.warn : active?.hostId === computer.hostId ? colors.online : colors.textTertiary}
-      pulsing={connectingId === computer.hostId}
       selected={selected} disabled={!pressable} onPress={pressable ? () => chooseComputer(computer.hostId) : undefined} />;
   });
   function workbenchChrome(onSearch?: () => void) {
@@ -605,14 +608,13 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
       </Pressable>
     </View>;
   }
-  // Same connecting cue as the chat title bar: a sweeping hairline plus a breathing status line.
   const connectionNote = !live && selectedComputer ? <View style={styles.connectionStatus}>
     <View pointerEvents="none" style={styles.connectionSweep}>
-      <IndeterminateBar active={showConnecting} color={sessionAvatarRing("connecting", resolvedScheme)} />
+      <IndeterminateBar active={visible && foreground && showConnecting} color={sessionAvatarRing("connecting", resolvedScheme)} />
     </View>
-    <PulseView active={showConnecting} minOpacity={0.45} duration={800} style={{ flex: 1 }}>
+    <View style={{ flex: 1 }}>
       <Text accessibilityLiveRegion="polite" numberOfLines={2} style={text(fonts.tiny, { color: colors.textSecondary })}>{connectionLabel}</Text>
-    </PulseView>
+    </View>
   </View> : null;
   function header(onSearch?: () => void) {
     if (frame.landscape) return null;
@@ -643,19 +645,21 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
     onWorkspaceChange={id => recent?.setPreferredWorkspace(active, id)} onNewSession={onNewSession} onToast={showToast} /> : null;
   const offlineWorkbench = <>
     {workbenchBotsTopSection()}
-    {renderCachedSessions?.() ?? <View style={{ flex: 1, justifyContent: "center", padding: metrics.space.xxl, gap: metrics.space.md }}>
-      <LaptopIcon size={28} color={colors.textSecondary} />
-      <Text accessibilityRole="header" style={text(fonts.header, { color: colors.text, weight: "600" })}>
-        {selectedComputer ? selectedComputer.title : instances.rows === null && !instances.failure ? "正在查询电脑…"
-          : computers.size ? "选择一台电脑" : instances.failure ? "暂时无法查询电脑" : "暂无可用电脑"}
-      </Text>
-      <Hint>{notice || (!business ? "电脑连接服务不可用" : !selectedComputer && !ready ? phase ? overlayLabels[phase] : "托管网络服务不可用"
-        : instances.rows?.length === 0 ? "请联系平台管理员分配电脑。" : listNotice || null)}</Hint>
-      {instances.failure && <ActionButton label="重新查询" style={{ alignSelf: "flex-start" }} onPress={refreshComputers} disabled={listing} />}
-    </View>}
+    {renderCachedSessions?.() ?? <ScrollView style={{ flex: 1 }} contentContainerStyle={{ flexGrow: 1, justifyContent: "center" }}>
+      {showConnecting || (!selectedComputer && instances.rows === null && !instances.failure && directory)
+        ? <HomeLoading label={selectedComputer ? `正在连接 ${selectedComputer.title}…` : "正在查询电脑…"} />
+        : <HomeEmpty title={selectedComputer?.title ?? (computers.size ? "选择一台电脑" : instances.failure ? "暂时无法查询电脑" : "暂无可用电脑")}>
+          <Hint>{notice || (!business ? "电脑连接服务不可用" : !selectedComputer && !ready ? phase ? overlayLabels[phase] : "托管网络服务不可用"
+            : instances.rows?.length === 0 ? "请联系平台管理员分配电脑。" : listNotice || null)}</Hint>
+          {instances.failure && <ActionButton label="重新查询" onPress={refreshComputers} disabled={listing} />}
+          {selectedComputer && !instances.failure && canChoose(selectedComputer) && !admissionBlocked && business && overlay &&
+            <ActionButton label="连接电脑" onPress={() => chooseComputer(selectedComputer.hostId, selectedOffline)} />}
+        </HomeEmpty>}
+    </ScrollView>}
   </>;
   const refreshingBots = botState?.refreshingDirectory === true || personal?.refreshing === true || groups.refreshing || groups.refreshingShared;
   return <View style={{ flex: 1, backgroundColor: colors.bg, ...screenEdges(insets) }}>
+    <HomeSurface bots={showBotHome} visible={visible}>
     {showBotHome && botStore ? <>
       <View style={[styles.header, frame.landscape && styles.compactHeader]}>
         <View style={styles.headerLeftGroup}>
@@ -694,9 +698,10 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
       </View>
       <KeyboardViewport>
         <ScrollView style={{ flex: 1 }} keyboardShouldPersistTaps="handled"
-          refreshControl={<RefreshControl refreshing={refreshingBots} onRefresh={refreshBotsAndDirectory}
+          refreshControl={<RefreshControl refreshing={refreshingBots && (botState?.directoryStatus !== "loading" || Boolean(botState?.cachedBots?.length))} onRefresh={refreshBotsAndDirectory}
             colors={[colors.text]} tintColor={colors.text} />}>
           <BotHomeSection
+            visible={visible}
             snapshot={botState}
             botStore={botStore}
             prefs={botPrefs}
@@ -732,6 +737,7 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
       {header()}
       {offlineWorkbench}
     </>}
+    </HomeSurface>
     <CodexSheet visible={visible && computerPicker} title="选择电脑" bottomInset={insets.bottom}
       placement={frame.landscape ? "end" : "bottom"} onClose={closeComputerPicker}>
       {business && ready && !instances.failure && Boolean(available?.length) && (
@@ -872,8 +878,7 @@ function ComputerRail({ offset, vertical = false, children }: { offset: RefObjec
   </ScrollView>;
 }
 
-function ComputerChip({ title, iconKey, status, dotColor, selected, disabled, block = false, pulsing = false, onPress }: {
-  pulsing?: boolean;
+function ComputerChip({ title, iconKey, status, dotColor, selected, disabled, block = false, onPress }: {
   title: string;
   iconKey: ComputerIconKey;
   status: string;
@@ -892,7 +897,7 @@ function ComputerChip({ title, iconKey, status, dotColor, selected, disabled, bl
       borderColor: selected ? colors.borderStrong : colors.border,
       opacity: pressed ? 0.7 : 1,
     }]}>
-    <PulseView active={pulsing} minOpacity={0.3} duration={700}><DotIcon color={dotColor} /></PulseView>
+    <DotIcon color={dotColor} />
     <ComputerIcon iconKey={iconKey} size={15} color={colors.textSecondary} />
     <Text numberOfLines={1} style={text(fonts.body, { flexShrink: 1, color: disabled && !selected ? colors.textSecondary : colors.text,
       weight: selected ? "600" : "500" })}>{title}</Text>

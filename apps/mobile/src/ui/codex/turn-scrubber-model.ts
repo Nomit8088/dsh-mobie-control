@@ -1,6 +1,11 @@
 import type { TranscriptRow } from "../../chat/transcript.ts";
 
+export type ScrubRow = TranscriptRow & { deliveredFiles?: number; awaitingConfirmation?: boolean };
+
 export interface TurnAnchor {
+  fileCount?: number;
+  hasError?: boolean;
+  pending?: boolean;
   turnNumber: number;
   rowKey: string;
   rowIndex: number;
@@ -35,7 +40,7 @@ export function stripMarkdownForPreview(source: string): string {
   return cleaned;
 }
 
-export function extractTurnAnchors(rows: readonly TranscriptRow[]): TurnAnchor[] {
+export function extractTurnAnchors(rows: readonly ScrubRow[], pendingAtTail = false): TurnAnchor[] {
   const anchors: TurnAnchor[] = [];
   let current: TurnAnchor | null = null;
 
@@ -64,6 +69,13 @@ export function extractTurnAnchors(rows: readonly TranscriptRow[]): TurnAnchor[]
     }
 
     if (!current) continue;
+    if (row.kind === "pending" || row.awaitingConfirmation) current.pending = true;
+    if ((row.kind === "tool-group" && row.items.some(tool => tool.status === "error")) ||
+        (row.kind === "item" && (row.item.kind === "tool" || row.item.kind === "command") && row.item.status === "error")) {
+      current.hasError = true;
+    }
+    const count = row.kind === "item" && row.item.kind === "deliverable" ? row.item.files.length : row.deliveredFiles;
+    if (count) current.fileCount = (current.fileCount ?? 0) + count;
 
     if (row.kind === "item" && row.item.kind === "assistant") {
       const preview = stripMarkdownForPreview(row.item.text);
@@ -74,6 +86,8 @@ export function extractTurnAnchors(rows: readonly TranscriptRow[]): TurnAnchor[]
     }
   }
 
+  const latest = anchors.at(-1);
+  if (latest && pendingAtTail) latest.pending = true;
   return anchors;
 }
 
@@ -116,4 +130,18 @@ export function scrubberTickMetrics(
   if (distance === 1) return { width: 12, opacity: 0.65, active: false };
   if (distance === 2) return { width: 8, opacity: 0.42, active: false };
   return { width: 5, opacity: 0.25, active: false };
+}
+
+/** Compress the whole timeline, preserving important events between two visible ticks. */
+export function timelineMarks(anchors: readonly TurnAnchor[], count: number, saved: ReadonlySet<string>) {
+  const marks = Array.from({ length: count }, () => ({ pending: false, error: false, files: false, saved: false }));
+  anchors.forEach((anchor, index) => {
+    const mark = marks[Math.round(index / Math.max(1, anchors.length - 1) * (count - 1))];
+    if (!mark) return;
+    mark.pending ||= !!anchor.pending;
+    mark.error ||= !!anchor.hasError;
+    mark.files ||= !!anchor.fileCount;
+    mark.saved ||= saved.has(anchor.rowKey);
+  });
+  return marks;
 }

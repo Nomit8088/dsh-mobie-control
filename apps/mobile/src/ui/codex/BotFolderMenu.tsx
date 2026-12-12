@@ -1,5 +1,6 @@
+import { usePopover } from "./usePopover.ts";
 import { useEffect, useState } from "react";
-import { KeyboardAvoidingView, Modal, Pressable, StyleSheet, Text, TextInput, View } from "react-native";
+import { Animated, KeyboardAvoidingView, Modal, Pressable, StyleSheet, Text, TextInput, View } from "react-native";
 import { folderNameErrorLabel, folderNameIssue, normalizeFolderName } from "../../store/bot-folders.ts";
 import { ActionButton, text } from "./Primitives.tsx";
 import { ChevronLeftIcon } from "./icons.tsx";
@@ -15,7 +16,7 @@ export interface BotFolderMenuTarget {
 
 export function BotFolderMenu({
   visible,
-  target,
+  target: selection,
   folders,
   onClose,
   onRename,
@@ -32,12 +33,13 @@ export function BotFolderMenu({
 }) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
+  const { target, scale, opacity } = usePopover(visible ? selection : null);
   const [page, setPage] = useState<"actions" | "rename" | "delete">("actions");
   const [draft, setDraft] = useState("");
   const [nameError, setNameError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!visible) {
+    if (!target) {
       setPage("actions");
       setDraft("");
       setNameError(null);
@@ -60,10 +62,12 @@ export function BotFolderMenu({
   }
 
   return (
-    <Modal visible={visible} transparent animationType="none" statusBarTranslucent onRequestClose={onClose}>
+    <Modal visible transparent animationType="none" statusBarTranslucent onRequestClose={onClose}>
+      <Animated.View pointerEvents={visible ? "auto" : "none"} importantForAccessibility={visible ? "auto" : "no-hide-descendants"}
+        style={{ flex: 1, opacity }}>
       <KeyboardAvoidingView behavior="padding" style={[styles.backdrop, { backgroundColor: colors.overlay }]}>
         <Pressable accessibilityRole="button" accessibilityLabel="关闭分组菜单" onPress={onClose} style={StyleSheet.absoluteFill} />
-        <View style={[styles.popover, { backgroundColor: colors.bgSheet, borderColor: colors.borderStrong }]}>
+        <Animated.View style={[styles.popover, { transform: [{ scale }], backgroundColor: colors.bgSheet, borderColor: colors.borderStrong }]}>
           {page === "actions" ? (
             <>
               <Text numberOfLines={1} style={text(fonts.body, { color: colors.text, weight: "700", paddingHorizontal: metrics.space.md, paddingVertical: metrics.space.sm })}>
@@ -108,8 +112,9 @@ export function BotFolderMenu({
               </View>
             </View>
           ) : null}
-        </View>
+        </Animated.View>
       </KeyboardAvoidingView>
+      </Animated.View>
     </Modal>
   );
 }

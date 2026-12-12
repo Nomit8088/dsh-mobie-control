@@ -2,6 +2,7 @@ import { createContext, useContext, useLayoutEffect, useRef, useState, type Comp
 import { Animated, AppState, Easing, StyleSheet, View, type FlatListProps } from "react-native";
 import type { PlatformBusinessSession } from "../../store/platform-business.ts";
 import { useTheme } from "../../theme/ThemeProvider.tsx";
+import { useHaptics } from "./Motion.tsx";
 import { GripIcon } from "./icons.tsx";
 import { canMoveSessionBeside, moveSessionInList } from "./session-organization.ts";
 import { metrics, useCodexColors } from "./tokens.ts";
@@ -33,6 +34,7 @@ type Options = {
 
 export function useHomeSessionDrag(options: Options) {
   const { reduceMotion } = useTheme();
+  const haptic = useHaptics();
   const latest = useRef(options);
   latest.current = options;
   const cells = useRef(new Map<string, Cell>()).current;
@@ -87,6 +89,7 @@ export function useHomeSessionDrag(options: Options) {
     const peers = measured.filter(row => canMoveSessionBeside(source, row.row));
     if (peers.length < 2) return;
     gesture.current = { source, start: origin, pageY, measured, peers, target: source, settling: false, shifted: new Map() };
+    haptic("light");
     setActiveId(source.sessionId);
   }
 
@@ -117,6 +120,7 @@ export function useHomeSessionDrag(options: Options) {
       target = next.row;
     }
     if (target === drag.target) return;
+    haptic("selection");
     drag.target = target;
     const offsets = previewOffsets(drag);
     for (const { row } of drag.measured) {

@@ -1,6 +1,5 @@
-import { useEffect, useRef } from "react";
+import { usePopover } from "./usePopover.ts";
 import { Animated, Modal, Pressable, StyleSheet, Text, View } from "react-native";
-import { useTheme } from "../../theme/ThemeProvider.tsx";
 import { MenuRow } from "./BotContextMenu.tsx";
 import { GroupAvatarStack } from "./BotGroupHomeSection.tsx";
 import type { HomeGroupEntry } from "./bot-home-view.ts";
@@ -9,7 +8,7 @@ import { text } from "./Primitives.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
 
 /** Long-press popover for a group row or pinned group tile, styled like `BotContextMenu`. */
-export function BotGroupContextMenu({ target, pinned, onClose, onTogglePin }: {
+export function BotGroupContextMenu({ target: selection, pinned, onClose, onTogglePin }: {
   target: HomeGroupEntry | null;
   pinned: boolean;
   onClose: () => void;
@@ -17,34 +16,18 @@ export function BotGroupContextMenu({ target, pinned, onClose, onTogglePin }: {
 }) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
-  const { reduceMotion } = useTheme();
-  const scale = useRef(new Animated.Value(reduceMotion ? 1 : 0.92)).current;
-  const opacity = useRef(new Animated.Value(reduceMotion ? 1 : 0)).current;
-  const visible = target !== null;
-
-  useEffect(() => {
-    if (!visible) return;
-    if (reduceMotion) {
-      scale.setValue(1);
-      opacity.setValue(1);
-      return;
-    }
-    scale.setValue(0.92);
-    opacity.setValue(0);
-    Animated.parallel([
-      Animated.spring(scale, { toValue: 1, useNativeDriver: true, speed: 24, bounciness: 5 }),
-      Animated.timing(opacity, { toValue: 1, duration: 150, useNativeDriver: true }),
-    ]).start();
-  }, [opacity, reduceMotion, scale, visible]);
-
+  const visible = selection !== null;
+  const { target, scale, opacity } = usePopover(visible ? selection : null);
   if (!target) return null;
   const subtitle = [target.kind === "shared" ? "协作群" : "个人群", pinned ? "已置顶" : null].filter(Boolean).join(" · ");
 
   return (
     <Modal visible transparent animationType="none" statusBarTranslucent onRequestClose={onClose}>
+      <Animated.View pointerEvents={visible ? "auto" : "none"} importantForAccessibility={visible ? "auto" : "no-hide-descendants"}
+        style={{ flex: 1, opacity }}>
       <View style={[styles.backdrop, { backgroundColor: colors.overlay }]}>
         <Pressable accessibilityRole="button" accessibilityLabel="关闭群聊菜单" onPress={onClose} style={StyleSheet.absoluteFill} />
-        <Animated.View style={[styles.popover, { backgroundColor: colors.bgSheet, borderColor: colors.borderStrong, opacity, transform: [{ scale }] }]}>
+        <Animated.View style={[styles.popover, { backgroundColor: colors.bgSheet, borderColor: colors.borderStrong, transform: [{ scale }] }]}>
           <View style={[styles.header, { borderBottomColor: colors.hairline }]}>
             <GroupAvatarStack members={target.members} size={26} />
             <View style={styles.headerBody}>
@@ -55,6 +38,7 @@ export function BotGroupContextMenu({ target, pinned, onClose, onTogglePin }: {
           <MenuRow icon={<PinIcon size={16} color={colors.textSecondary} />} label={pinned ? "取消置顶" : "置顶"} onPress={onTogglePin} />
         </Animated.View>
       </View>
+      </Animated.View>
     </Modal>
   );
 }

@@ -5,6 +5,7 @@
 import type { ReactNode } from "react";
 import { Pressable, StyleSheet, Text, View, type StyleProp, type TextStyle, type ViewStyle } from "react-native";
 
+import { useTheme } from "../../theme/ThemeProvider.tsx";
 import { ScalePressable } from "./Motion.tsx";
 import { useCodexColors, useCodexFonts, useCodexFontScale, metrics, type CodexColors } from "./tokens.ts";
 
@@ -73,9 +74,10 @@ export function ListRow({
     },
     style,
   ];
+  const { reduceMotion } = useTheme();
   if (onPress === undefined) return <View style={base}>{children}</View>;
   return (
-    <Pressable
+    <Pressable android_ripple={reduceMotion ? undefined : { color: colors.hairline, foreground: true }}
       accessibilityRole="button"
       accessibilityLabel={accessibilityLabel}
       onPress={onPress}
@@ -126,9 +128,10 @@ export function Pill({
     },
     style,
   ];
+  const { reduceMotion } = useTheme();
   if (onPress === undefined) return <View style={base}>{children}</View>;
   return (
-    <Pressable
+    <Pressable android_ripple={reduceMotion ? undefined : { color: colors.hairline, foreground: true }}
       accessibilityRole="button"
       accessibilityLabel={accessibilityLabel}
       accessibilityState={{ selected: tone === "active" }}

@@ -1,13 +1,14 @@
-import { useEffect, useRef, useState, type ComponentRef } from "react";
+import { useEffect, useMemo, useRef, useState, type ComponentRef } from "react";
 import { Animated, Easing, PanResponder, Text, View } from "react-native";
 import { messageDate } from "../../chat/transcript.ts";
 import { useTheme } from "../../theme/ThemeProvider.tsx";
 import { text } from "./Primitives.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
-import { scrubberTickMetrics, type TurnAnchor } from "./turn-scrubber-model.ts";
+import { useHaptics } from "./Motion.tsx";
+import { scrubberTickMetrics, timelineMarks, type TurnAnchor } from "./turn-scrubber-model.ts";
 
 const MAX_VISUAL_TICKS = 28;
-const POPOVER_HEIGHT_ESTIMATE = 98;
+const POPOVER_HEIGHT_ESTIMATE = 142;
 
 function clamp(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, value));
@@ -34,7 +35,29 @@ export function ChatTurnScrubber({
   const fonts = useCodexFonts();
   const { reduceMotion } = useTheme();
 
+  const haptic = useHaptics();
+  const feedback = useRef(haptic);
+  feedback.current = haptic;
+  const [saved, setSaved] = useState<ReadonlySet<string>>(() => new Set());
+  const tickCount = Math.min(MAX_VISUAL_TICKS, anchors.length);
+  const marks = useMemo(() => timelineMarks(anchors, tickCount, saved), [anchors, tickCount, saved]);
+  const toggleSaved = (key: string) => {
+    feedback.current("light");
+    setSaved(previous => {
+      const next = new Set(previous);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
+  const [idle, setIdle] = useState(false);
   const [scrubIndex, setScrubIndex] = useState<number | null>(null);
+  useEffect(() => {
+    setIdle(false);
+    if (scrubIndex !== null) return;
+    const timer = setTimeout(() => setIdle(true), 2600);
+    return () => clearTimeout(timer);
+  }, [activeIndex, scrubIndex]);
   const [popoverVisible, setPopoverVisible] = useState(false);
 
   const anchorsRef = useRef(anchors);
@@ -139,7 +162,7 @@ export function ChatTurnScrubber({
         if (!verticalLockedRef.current) {
           if (Math.abs(gesture.dy) > 8) {
             verticalLockedRef.current = true;
-          } else if (Math.abs(gesture.dx) > 22 && Math.abs(gesture.dx) > Math.abs(gesture.dy) * 1.5) {
+          } else if (gesture.dx > 22 && Math.abs(gesture.dx) > Math.abs(gesture.dy) * 1.5) {
             cancelledRef.current = true;
             scrubIndexRef.current = null;
             setScrubIndex(null);
@@ -147,13 +170,15 @@ export function ChatTurnScrubber({
             return;
           }
         }
+        if (gesture.dx < -48) return;
         const next = indexFromPageY(event.nativeEvent.pageY);
         if (next !== scrubIndexRef.current) {
+          feedback.current("selection");
           scrubIndexRef.current = next;
           setScrubIndex(next);
         }
       },
-      onPanResponderRelease: () => {
+      onPanResponderRelease: (_, gesture) => {
         const chosenIndex = scrubIndexRef.current;
         const wasCancelled = cancelledRef.current;
         scrubIndexRef.current = null;
@@ -163,7 +188,8 @@ export function ChatTurnScrubber({
         hidePreview();
         if (!wasCancelled && chosenIndex !== null) {
           const anchor = anchorsRef.current[chosenIndex];
-          if (anchor) onSelectRef.current(anchor);
+          if (anchor && gesture.dx < -48) toggleSaved(anchor.rowKey);
+          else if (anchor) onSelectRef.current(anchor);
         }
       },
       onPanResponderTerminate: () => {
@@ -188,7 +214,6 @@ export function ChatTurnScrubber({
 
   const fallbackActive = clamp(activeIndex >= 0 ? activeIndex : anchors.length - 1, 0, anchors.length - 1);
   const displayIndex = clamp(scrubIndex ?? fallbackActive, 0, anchors.length - 1);
-  const tickCount = Math.min(MAX_VISUAL_TICKS, anchors.length);
   const displayTick =
     anchors.length <= MAX_VISUAL_TICKS
       ? displayIndex
@@ -256,6 +281,11 @@ export function ChatTurnScrubber({
           <Text numberOfLines={1} style={text(fonts.small, { color: colors.text, weight: "600" })}>
             {previewAnchor.userText}
           </Text>
+          <Text numberOfLines={1} style={text(fonts.micro, { color: colors.textSecondary })}>
+            {[previewAnchor.pending && "待处理", previewAnchor.hasError && "操作出错",
+              previewAnchor.fileCount && `${previewAnchor.fileCount} 个文件`,
+              saved.has(previewAnchor.rowKey) ? "已标记 · 左滑取消" : "选中后左滑标记"].filter(Boolean).join(" · ")}
+          </Text>
           {previewAnchor.assistantPreview ? (
             <Text
               numberOfLines={3}
@@ -274,6 +304,13 @@ export function ChatTurnScrubber({
         accessible
         accessibilityRole="adjustable"
         accessibilityLabel={`记录转轮，共 ${anchors.length} 轮，当前第 ${displayIndex + 1} 轮`}
+        accessibilityValue={{ min: 1, max: anchors.length, now: displayIndex + 1, text: `第 ${displayIndex + 1} 轮${previewAnchor && saved.has(previewAnchor.rowKey) ? "，已标记" : ""}` }}
+        accessibilityActions={[{ name: "increment" }, { name: "decrement" }, { name: "toggle", label: "标记或取消标记" }]}
+        onAccessibilityAction={({ nativeEvent: { actionName } }) => {
+          if (actionName === "toggle" && previewAnchor) { toggleSaved(previewAnchor.rowKey); return; }
+          const next = anchors[displayIndex + (actionName === "increment" ? 1 : -1)];
+          if (next) { haptic("selection"); onSelectTurn(next); }
+        }}
         onLayout={() => measureBounds()}
         {...panResponder.panHandlers}
         style={{
@@ -298,15 +335,17 @@ export function ChatTurnScrubber({
         >
           {Array.from({ length: tickCount }, (_, tickIndex) => {
             const tick = scrubberTickMetrics(tickIndex, displayTick);
+            const mark = marks[tickIndex];
+            const color = mark?.pending ? colors.warn : mark?.error ? colors.danger : mark?.saved ? colors.online : undefined;
             return (
               <View
                 key={tickIndex}
                 style={{
-                  width: tick.width,
+                  width: tick.width + (mark?.files ? 5 : 0),
                   height: tick.active ? 2.5 : 2,
                   borderRadius: 2,
-                  backgroundColor: tick.active ? colors.text : colors.textTertiary,
-                  opacity: scrubbing ? Math.min(1, tick.opacity + 0.15) : tick.opacity * 0.72,
+                  backgroundColor: color ?? (tick.active ? colors.text : colors.textTertiary),
+                  opacity: color ? 0.94 : scrubbing ? Math.min(1, tick.opacity + 0.15) : tick.opacity * (idle ? 0.48 : 0.78),
                 }}
               />
             );

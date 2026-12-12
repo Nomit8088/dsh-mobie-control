@@ -1,5 +1,5 @@
 import { Fragment, useState } from "react";
-import { ActivityIndicator, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { BOT_PERSONAL_DEFAULT_AVATAR, type AppBotDirectoryItem, type BotCapabilityPack, type BotPersonalItem } from "@dsh-mobile/protocol";
 import { botAppearancePreference, botPrefKey, DEFAULT_BOT_HOME_PREFS, type BotHomePrefsState, type BotHomePrefsStore } from "../../store/bot-home-prefs.ts";
 import { folderNameErrorLabel, projectBotFolders } from "../../store/bot-folders.ts";
@@ -16,6 +16,7 @@ import { BotFolderMenu, type BotFolderMenuTarget } from "./BotFolderMenu.tsx";
 import { BotGroupContextMenu } from "./BotGroupContextMenu.tsx";
 import { BotGroupHomeSection, BotGroupPinnedTile } from "./BotGroupHomeSection.tsx";
 import { botHomeBlocks, homeGroupEntries, homeGroupSectionRows, projectHomePins, type HomeGroupEntry } from "./bot-home-view.ts";
+import { HomeLoading, useHomeFold } from "./HomeFeedback.tsx";
 import { RotatingChevron } from "./Motion.tsx";
 import { ActionButton, Badge, Card, Hint, text } from "./Primitives.tsx";
 import { personalBotError, personalBotStateLabel } from "./personal-bot-view.ts";
@@ -227,6 +228,7 @@ function BotListSectionHeader({
 }
 
 export interface BotHomeSectionProps {
+  visible?: boolean;
   snapshot: BotStoreSnapshot | null;
   botStore: BotStore;
   prefs: BotHomePrefsState;
@@ -256,6 +258,7 @@ export interface BotHomeSectionProps {
  *    groups get a pin-only popover
  */
 export function BotHomeSection({
+  visible = true,
   snapshot,
   botStore,
   prefs,
@@ -273,6 +276,7 @@ export function BotHomeSection({
 }: BotHomeSectionProps) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
+  const fold = useHomeFold();
   const status = snapshot?.directoryStatus ?? "idle";
   const personal = snapshot?.personal;
   const refreshing = snapshot?.refreshingDirectory === true || personal?.refreshing === true;
@@ -280,6 +284,7 @@ export function BotHomeSection({
 
   const [botsCollapsed, setBotsCollapsed] = useState(false);
   const [groupsCollapsed, setGroupsCollapsed] = useState(false);
+  const [collapsedSearch, setCollapsedSearch] = useState<string | null>(null);
   const [groupMenu, setGroupMenu] = useState<HomeGroupEntry | null>(null);
   const [menuTarget, setMenuTarget] = useState<BotContextMenuTarget | null>(null);
   const [folderMenu, setFolderMenu] = useState<BotFolderMenuTarget | null>(null);
@@ -324,7 +329,7 @@ export function BotHomeSection({
     ...pinnedRows,
     ...(botsCollapsed ? [] : unpinnedBots),
   ];
-  const livelyRowKey = visibleRows.find(row => row.status === "online" && (row.personalState === undefined || row.personalState === "ready"))?.key;
+  const livelyRowKey = visible && visibleRows.find(row => row.status === "online" && (row.personalState === undefined || row.personalState === "ready"))?.key;
 
   const createIntent = personal?.createIntent ?? null;
   const canCreate = Boolean(personal && canCreatePersonalBot(personal));
@@ -348,6 +353,7 @@ export function BotHomeSection({
       : null;
 
   const showEmpty =
+    !searching && groupEntries.length === 0 && !groups?.refreshing && !groups?.refreshingShared && !groups?.directoryError && !groups?.sharedError &&
     allRows.length === 0 &&
     !createIntent &&
     !personal?.error &&
@@ -498,10 +504,7 @@ export function BotHomeSection({
       ) : null}
 
       {!unsupported && status === "loading" && allRows.length === 0 ? (
-        <View style={styles.loadingWrap}>
-          <ActivityIndicator size="small" color={colors.textSecondary} />
-          <Hint>正在加载 Bots…</Hint>
-        </View>
+        <HomeLoading label="正在加载 Bots…" />
       ) : null}
 
       {!unsupported && errorText ? (
@@ -552,11 +555,15 @@ export function BotHomeSection({
               <BotGroupHomeSection
                 key="groups"
                 rows={groupRows}
-                expanded={searching || !groupsCollapsed}
+                expanded={searching ? collapsedSearch !== needle : !groupsCollapsed}
                 directoryError={groups?.directoryError ?? null}
                 sharedError={groups?.sharedError ?? null}
                 compact={compact}
-                onToggle={() => setGroupsCollapsed(value => !value)}
+                onToggle={() => {
+                  fold();
+                  if (searching) setCollapsedSearch(value => value === needle ? null : needle);
+                  else setGroupsCollapsed(value => !value);
+                }}
                 onOpen={openGroup}
                 onMenu={setGroupMenu}
               />
@@ -566,7 +573,7 @@ export function BotHomeSection({
           case "search":
             return searchResults.length > 0
               ? <View key="search">{searchResults.map(renderRow)}</View>
-              : <Hint key="search" style={styles.noticePad}>没有匹配的 Bot。</Hint>;
+              : null;
           case "folder": {
             const group = projected.folders[block.index]!;
             const index = block.index;
@@ -579,7 +586,7 @@ export function BotHomeSection({
                   expanded={expanded}
                   accessibilityLabel={`分组 ${group.folder.name}，${group.rows.length} 个 Bot`}
                   trailing={index === 0 ? quotaLabel : undefined}
-                  onToggle={() => void prefsStore?.setFolderCollapsed(group.folder.id, expanded)}
+                  onToggle={() => { fold(); void prefsStore?.setFolderCollapsed(group.folder.id, expanded); }}
                   onLongPress={() => setFolderMenu({
                     id: group.folder.id,
                     name: group.folder.name,
@@ -606,7 +613,7 @@ export function BotHomeSection({
                   count={projected.ungrouped.length}
                   expanded={!prefs.ungroupedCollapsed}
                   accessibilityLabel={`未分组，${projected.ungrouped.length} 个 Bot`}
-                  onToggle={() => void prefsStore?.setUngroupedCollapsed(!prefs.ungroupedCollapsed)}
+                  onToggle={() => { fold(); void prefsStore?.setUngroupedCollapsed(!prefs.ungroupedCollapsed); }}
                 />
                 {!prefs.ungroupedCollapsed ? projected.ungrouped.map(renderRow) : null}
               </View>
@@ -614,19 +621,9 @@ export function BotHomeSection({
           case "bots":
             return (
               <View key="bots" style={styles.groupBlock}>
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityState={{ expanded: !botsCollapsed }}
-                  onPress={() => setBotsCollapsed(value => !value)}
-                  style={({ pressed }) => [styles.groupHeader, { opacity: pressed ? 0.72 : 1 }]}
-                >
-                  <Text style={text(fonts.small, { color: colors.textSecondary, weight: "500" })}>我的 Bot</Text>
-                  <Text style={text(fonts.tiny, { color: colors.textTertiary })}>{unpinnedBots.length}</Text>
-                  <RotatingChevron expanded={!botsCollapsed} size={11} color={colors.textTertiary} />
-                  {quotaLabel ? (
-                    <Text style={text(fonts.micro, { color: colors.textTertiary, marginLeft: "auto" })}>{quotaLabel}</Text>
-                  ) : null}
-                </Pressable>
+                <BotListSectionHeader title="我的 Bot" count={unpinnedBots.length} expanded={!botsCollapsed}
+                  accessibilityLabel={`我的 Bot，${unpinnedBots.length} 个${quotaLabel ? `，${quotaLabel}` : ""}`}
+                  trailing={quotaLabel} onToggle={() => { fold(); setBotsCollapsed(value => !value); }} />
                 {!botsCollapsed ? unpinnedBots.map(renderRow) : null}
               </View>
             );
@@ -634,24 +631,27 @@ export function BotHomeSection({
       })}
 
       {/* Gentle Empty State */}
+      {searching && !searchResults.length && !groupRows.length && !refreshing && !groups?.refreshing && !groups?.refreshingShared &&
+        !groups?.directoryError && !groups?.sharedError && !errorText && !personalNotice && (status === "ready" || unsupported) ?
+        <Hint style={styles.noticePad}>没有匹配的 Bot 或群聊，试试更短的关键词。</Hint> : null}
       {showEmpty ? (
         <View style={styles.emptyStage}>
-          <BotAvatar avatar={BOT_PERSONAL_DEFAULT_AVATAR} name="Bot" size={76} motion={{ idle: true }} />
+          <BotAvatar avatar={BOT_PERSONAL_DEFAULT_AVATAR} name="Bot" size={compact ? 56 : 88} motion={{ idle: visible }} />
           <Text accessibilityRole="header" style={text(fonts.large, { color: colors.text, weight: "700", textAlign: "center" })}>
             {canCreate ? "创建你的第一个 Bot" : "暂无可用远端 Bot"}
           </Text>
           <Hint style={{ textAlign: "center" }}>
             {canCreate
-              ? "由你自由定制名称、形象与使用说明，拥有独立记忆、定时例程与账号专属配额。"
+              ? "先选一个形象，取个名字。创建后还可以设置记忆和定时例程。"
               : creation && !creation.available
                 ? "当前 Bot 数量已达上限或托管节点暂不可用，请稍后刷新。"
-                : "联系管理员在 Gateway 为当前账号启用 Bot 权限并分配模型后即可创建，也可从左上角菜单使用本机助手。"}
+                : "请联系管理员开通 Bot 权限，或从侧边栏使用本机助手。"}
           </Hint>
           <View style={styles.emptyActions}>
             {canCreate ? (
               <ActionButton label="创建 Bot" variant="primary" onPress={onCreateBot} />
             ) : onOpenDrawer ? (
-              <ActionButton label="打开侧边栏菜单" onPress={onOpenDrawer} />
+              <ActionButton label="打开侧边栏" onPress={onOpenDrawer} />
             ) : null}
           </View>
         </View>
@@ -804,13 +804,6 @@ const styles = StyleSheet.create({
   noticePad: {
     paddingHorizontal: metrics.space.lg,
     paddingVertical: metrics.space.xs,
-  },
-  loadingWrap: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "center",
-    gap: metrics.space.sm,
-    paddingVertical: metrics.space.xxl,
   },
   groupBlock: {
     marginTop: metrics.space.xs,

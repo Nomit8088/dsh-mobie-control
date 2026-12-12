@@ -305,6 +305,7 @@ export function SettingsAppearanceScreen() {
     assistantAvatarUri,
     setMode,
     setFontScale,
+    setHaptics,
     setSimplifiedShadows,
     setShowSessionGoal,
     setShowSessionSendQueue,
@@ -351,6 +352,8 @@ export function SettingsAppearanceScreen() {
         <AppearanceChoices<FontScaleName> label="字号大小" options={FONT_OPTIONS} value={settings.fontScale} onChange={setFontScale} />
         <AppearanceSwitch label="减少动画" subtitle="关闭头像呼吸、面板滑入与交互动效"
           value={settings.simplifiedShadows} onValueChange={setSimplifiedShadows} />
+        <AppearanceSwitch label="触觉反馈" subtitle="切换、拖动和操作结果跟随系统触感设置"
+          value={settings.haptics} onValueChange={setHaptics} />
       </ManagementGroup>
       <ManagementGroup title="会话页面" hint="工作台会话和 Bot 会话都会使用这些开关。工作台里关闭后，计划、队列和活动仍可在右上角「会话详情」查看；记录转轮关闭后，两侧会话都不再显示右侧刻度。">
         <AppearanceSwitch label="计划" subtitle="在会话顶部显示计划和操作"

@@ -1,4 +1,7 @@
-import { useEffect, useMemo, useState } from "react";
+import { ChatReveal, useLiveEdge } from "../ui/codex/ChatEffects.tsx";
+import { ActionButton } from "../ui/codex/Primitives.tsx";
+import { useTheme } from "../theme/ThemeProvider.tsx";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { BackHandler, FlatList, Keyboard, View } from "react-native";
 
 import { buildChatRows } from "../chat/index.ts";
@@ -41,6 +44,11 @@ function ChatDemoVisit({ onBack, onRestart }: { onBack: () => void; onRestart: (
   const [confirming, setConfirming] = useState(false);
   const [sheet, setSheet] = useState<DemoSheet | null>(null);
   const rows = useMemo(() => transcriptRows(buildChatRows(chat, [])), [chat]);
+  const list = useRef<FlatList<TranscriptRow>>(null);
+  const [away, setAway] = useState(false);
+  const { reduceMotion } = useTheme();
+  const latest = chat.items.at(-1)?.id;
+  const edge = useLiveEdge({ scope: "demo", latest, ready: true, streaming: !!chat.streaming }, away, latest ?? "");
   const runRoles = useMemo(() => rows.map(transcriptRunRole), [rows]);
   const previewFile = useMemo(() => sheet?.kind === "preview"
     ? { name: DEMO_FILE_NAME, mode: "markdown" as const, bytes: new TextEncoder().encode(DEMO_FILE_MARKDOWN) }
@@ -98,7 +106,8 @@ function ChatDemoVisit({ onBack, onRestart }: { onBack: () => void; onRestart: (
       </ComposerIconButton>
     </TopBar>
     <KeyboardViewport>
-      <FlatList<TranscriptRow> inverted data={rows} extraData={expandedTools} keyExtractor={row => row.key} style={{ flex: 1 }}
+      <FlatList<TranscriptRow> ref={list} onScroll={({ nativeEvent }) => setAway(nativeEvent.contentOffset.y > 112)}
+        scrollEventThrottle={64} inverted data={rows} extraData={expandedTools} keyExtractor={row => row.key} style={{ flex: 1 }}
         keyboardShouldPersistTaps="handled" maintainVisibleContentPosition={{ minIndexForVisible: 0, autoscrollToTopThreshold: 36 }}
         contentContainerStyle={{ paddingHorizontal: metrics.space.lg, paddingVertical: metrics.space.sm, gap: metrics.space.md }}
         ListHeaderComponent={phase === "approval" ? <ApprovalRequestCard toolName={DEMO_APPROVAL_TOOL} answerable
@@ -108,7 +117,7 @@ function ChatDemoVisit({ onBack, onRestart }: { onBack: () => void; onRestart: (
             setConfirming(false);
             setSnapshot(demo.getSnapshot());
           }} /> : undefined}
-        renderItem={({ item, index }) => <ChatRow row={item} expandedTools={expandedTools} onToggleTools={toggleTools}
+        renderItem={({ item, index }) => <ChatReveal enter={item.kind === "item" && edge.fresh === item.item.id}><ChatRow row={item} expandedTools={expandedTools} onToggleTools={toggleTools}
           runEdges={messageRunEdges(runRoles, index, true)}
           onOpenTool={item => openSheet({ kind: "tool", item })}
           onOpenReasoning={source => openSheet({ kind: "reasoning", source })}
@@ -117,7 +126,9 @@ function ChatDemoVisit({ onBack, onRestart }: { onBack: () => void; onRestart: (
             if (file?.kind === "deliverable" && file.files.some(entry => entry.index === index && entry.name === DEMO_FILE_NAME)) {
               openSheet({ kind: "preview" });
             }
-          }} />} />
+          }} /></ChatReveal>} />
+      {away && <ActionButton label={phase === "approval" ? "待审批 ↓" : "回到最新"} style={{ alignSelf: "center" }}
+        onPress={() => list.current?.scrollToOffset({ offset: 0, animated: !reduceMotion })} />}
       <CodexComposer value={draft} onChange={setDraft} onSend={send} inputLabel="演示消息" sendLabel="发送演示消息"
         voiceLabel="" voiceBusy={false} voiceDisabled={true} placeholder={phase === "approval" ? "等待演示审批…" : "输入演示消息…"}
         disabled={waiting} canSend={draft.trim().length > 0} sending={false} bottomInset={insets.bottom} />

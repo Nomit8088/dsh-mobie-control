@@ -1,11 +1,12 @@
-import { useEffect, useMemo, useState } from "react";
-import { Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
+import { CardFocus, ChatReveal } from "./ChatEffects.tsx";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { ActivityIndicator, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 import type { BotConfirmDecision, BotConfirmGrantScope, BotPendingConfirmation } from "@dsh-mobile/protocol";
 import { MAX_REJECTION_REASON_CHARS } from "../../chat/approval-risk.ts";
 import { formatBotConfirmation, formatRemainingTtl, getBotConfirmationActions } from "./bot-ui-helpers.ts";
 import { CardIconTile } from "./FileTypeBadge.tsx";
 import { AlertCircleIcon } from "./icons.tsx";
-import { RotatingChevron } from "./Motion.tsx";
+import { RotatingChevron, useHaptics } from "./Motion.tsx";
 import { ActionButton, Badge, Pill, text } from "./Primitives.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
 
@@ -17,6 +18,7 @@ const BOT_REJECTION_PRESETS = [
 
 export interface BotConfirmationCardProps {
   confirmation: BotPendingConfirmation;
+  focusPulse?: number;
   answerable: boolean;
   busy: boolean;
   error?: string;
@@ -33,13 +35,20 @@ export interface BotConfirmationCardProps {
  */
 export function BotConfirmationCard({
   confirmation,
+  focusPulse = 0,
   answerable,
   busy,
   error,
   onRespond,
 }: BotConfirmationCardProps) {
+  const haptic = useHaptics();
   const colors = useCodexColors();
   const fonts = useCodexFonts();
+  const previousError = useRef(error);
+  useEffect(() => {
+    if (error && previousError.current !== error) haptic("error");
+    previousError.current = error;
+  }, [error, haptic]);
   const [now, setNow] = useState(Date.now);
   const [confirmScope, setConfirmScope] = useState<BotConfirmGrantScope | null>(null);
   const [showRaw, setShowRaw] = useState(false);
@@ -62,7 +71,7 @@ export function BotConfirmationCard({
         styles.card,
         {
           backgroundColor: colors.bgElevated,
-          borderColor: ttl.expired ? colors.border : colors.borderStrong,
+          borderColor: ttl.expired ? colors.border : ttl.urgent ? colors.warn : colors.borderStrong,
         },
       ]}
     >
@@ -73,7 +82,7 @@ export function BotConfirmationCard({
         <Text numberOfLines={2} style={text(fonts.body, { color: colors.text, weight: "600", flex: 1 })}>
           {view.title}
         </Text>
-        <Badge label={ttl.label} tone={ttl.expired ? "danger" : ttl.urgent ? "warn" : "warn"} />
+        <Badge label={ttl.label} tone={ttl.expired || ttl.urgent ? "danger" : "warn"} />
       </View>
 
       {view.summary && view.summary !== view.title ? (
@@ -165,6 +174,7 @@ export function BotConfirmationCard({
                   disabled={!canAct || view.approvalDisabled}
                   onPress={() => {
                     setRejecting(false);
+                    haptic("selection");
                     setConfirmScope("once");
                   }}
                 />
@@ -174,6 +184,7 @@ export function BotConfirmationCard({
                     disabled={!canAct}
                     onPress={() => {
                       setRejecting(false);
+                      haptic("selection");
                       setConfirmScope("turn");
                     }}
                   />
@@ -258,11 +269,16 @@ export function BotConfirmationCard({
         </View>
       )}
 
+      {busy ? <ChatReveal enter style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm }}>
+        <ActivityIndicator size="small" color={colors.textSecondary} />
+        <Text accessibilityLiveRegion="polite" style={text(fonts.tiny, { color: colors.textSecondary })}>正在提交决定…</Text>
+      </ChatReveal> : null}
       {error ? (
         <Text accessibilityRole="alert" style={text(fonts.tiny, { color: colors.danger })}>
           {error}
         </Text>
       ) : null}
+      <CardFocus pulse={focusPulse} />
     </View>
   );
 }

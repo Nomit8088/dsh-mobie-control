@@ -1,6 +1,6 @@
 import { randomUUID } from "expo-crypto";
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
-import { ActivityIndicator, Modal, Pressable, ScrollView, StyleSheet, Text, View, useWindowDimensions } from "react-native";
+import { ActivityIndicator, Animated, Easing, Modal, Pressable, ScrollView, StyleSheet, Text, View, useWindowDimensions } from "react-native";
 import { WebView } from "react-native-webview";
 
 import { encodeBase64, shouldStartPreviewNavigation } from "../../preview/model.ts";
@@ -13,6 +13,8 @@ import { ActionButton, Card, text } from "./Primitives.tsx";
 import { CloseIcon, FileIcon } from "./icons.tsx";
 import { formatByteSize } from "./session-progress.ts";
 import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
+import { takePreviewSource } from "./preview-origin.ts";
+import { motion } from "./Motion.tsx";
 import { TopBarBackButton } from "./TopBar.tsx";
 
 export interface PreviewFile {
@@ -142,10 +144,39 @@ export function DeliverablePreviewModal({
   const orientation = useModalOrientation(visible);
   const showDownloadOriginal = Boolean(onDownloadOriginal && !error && file && file.mode !== "download");
   const showFooter = Boolean(notice) || showDownloadOriginal;
+  const { reduceMotion } = useTheme();
+  const { width, height } = useWindowDimensions();
+  const [source, setSource] = useState<ReturnType<typeof takePreviewSource>>();
+  const progress = useRef(new Animated.Value(reduceMotion ? 1 : 0)).current;
+  const closing = useRef(false);
+  const closeAction = useRef(onBack ?? onClose);
+  closeAction.current = onBack ?? onClose;
+  useLayoutEffect(() => {
+    closing.current = false;
+    if (!visible) return;
+    setSource(takePreviewSource());
+    if (reduceMotion) { progress.setValue(1); return; }
+    progress.setValue(0);
+    Animated.timing(progress, { toValue: 1, duration: motion.page, easing: Easing.out(Easing.cubic), useNativeDriver: true }).start();
+    return () => progress.stopAnimation();
+  }, [progress, visible, reduceMotion]);
+  const dismiss = () => {
+    if (closing.current) return;
+    if (reduceMotion) { closeAction.current(); return; }
+    closing.current = true;
+    Animated.timing(progress, { toValue: 0, duration: motion.release, easing: Easing.in(Easing.cubic), useNativeDriver: true })
+      .start(({ finished }) => { if (finished && closing.current) closeAction.current(); });
+  };
+  const from = (start: number, end: number) => progress.interpolate({ inputRange: [0, 1], outputRange: [start, end] });
 
   return (
-    <Modal visible={visible} animationType="slide" statusBarTranslucent onRequestClose={onBack ?? onClose}>
-      <View style={{ flex: 1, backgroundColor: colors.bg, ...screenEdges(insets) }}>
+    <Modal visible={visible} transparent animationType="none" statusBarTranslucent onRequestClose={dismiss}>
+      <Animated.View style={{ flex: 1, backgroundColor: colors.bg, ...screenEdges(insets), opacity: progress,
+        transform: [
+          { translateX: from(source ? source.x + source.width / 2 - width / 2 : 0, 0) },
+          { translateY: from(source ? source.y + source.height / 2 - height / 2 : 24, 0) },
+          { scale: from(source ? Math.min(1, Math.max(0.22, source.width / width, source.height / height)) : 0.96, 1) },
+        ] }}>
         <View
           style={{
             minHeight: 56,
@@ -159,7 +190,7 @@ export function DeliverablePreviewModal({
             borderBottomColor: colors.border,
           }}
         >
-          <TopBarBackButton close={!onBack} label={onBack ? "返回交付文件" : "关闭预览"} onPress={onBack ?? onClose} />
+          <TopBarBackButton close={!onBack} label={onBack ? "返回交付文件" : "关闭预览"} onPress={dismiss} />
           <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
             <Text accessibilityRole="header" numberOfLines={1} style={text(fonts.header, { color: colors.text, weight: "600" })}>
               {title}
@@ -319,7 +350,7 @@ export function DeliverablePreviewModal({
             ) : null}
           </View>
         ) : null}
-      </View>
+      </Animated.View>
     </Modal>
   );
 }

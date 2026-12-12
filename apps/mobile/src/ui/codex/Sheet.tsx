@@ -1,9 +1,11 @@
 /**
  * Minimal Codex mobile sheets and drawer with plain list rows.
  */
-import { Fragment, useEffect, useRef, useState, type ReactNode } from "react";
-import { Animated, Easing, Modal, Pressable, ScrollView, Text, View } from "react-native";
+import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Animated, Easing, Modal, PanResponder, Pressable, ScrollView, Text, View } from "react-native";
 import { useTheme } from "../../theme/ThemeProvider.tsx";
+import { motion, useHaptics } from "./Motion.tsx";
+import { captureSheetDrag, sheetAction } from "./sheet-gesture.ts";
 import { KeyboardViewport } from "../hooks/KeyboardViewport.tsx";
 import { useScreenInsets } from "../hooks/useScreenInsets.ts";
 
@@ -41,6 +43,60 @@ export function CodexSheet({ visible, onClose, onBack, headerAction, title, subt
   renderedRef.current = rendered;
   const progress = useRef(new Animated.Value(visible ? 1 : 0)).current;
   const animToken = useRef(0);
+  const haptic = useHaptics();
+  const [expanded, setExpanded] = useState(false);
+  const drag = useRef(new Animated.Value(0)).current;
+  const horizontal = useRef(new Animated.Value(0)).current;
+  const scrollY = useRef(0);
+  const height = useRef(SHEET_SLIDE_OFFSET);
+  const callbacks = useRef({ onClose, haptic, visible });
+  callbacks.current = { onClose, haptic, visible };
+  const previousLevel = useRef(Boolean(onBack));
+  const nested = Boolean(onBack);
+  useLayoutEffect(() => {
+    const changed = nested !== previousLevel.current;
+    previousLevel.current = nested;
+    if (!visible || !changed || reduceMotion) { horizontal.setValue(0); return; }
+    horizontal.setValue(nested ? 24 : -24);
+    const slide = Animated.timing(horizontal, { toValue: 0, duration: motion.normal, easing: Easing.out(Easing.cubic), useNativeDriver: true });
+    slide.start();
+    return () => slide.stop();
+  }, [nested, horizontal, reduceMotion, visible]);
+  useLayoutEffect(() => {
+    if (!visible) return;
+    drag.setValue(0);
+    scrollY.current = 0;
+    setExpanded(false);
+  }, [visible, drag, placement]);
+  const handlers = useMemo(() => {
+    const restore = () => {
+      if (reduceMotion) drag.setValue(0);
+      else Animated.spring(drag, { toValue: 0, speed: 22, bounciness: 0, useNativeDriver: true }).start();
+    };
+    const responder = (header: boolean) => PanResponder.create({
+      onMoveShouldSetPanResponderCapture: (_, { dx, dy, numberActiveTouches }) =>
+        visible && numberActiveTouches === 1 && captureSheetDrag(dx, dy, header, scrollY.current),
+      onPanResponderGrant: () => drag.stopAnimation(),
+      onPanResponderMove: (_, { dy }) => {
+        if (!reduceMotion) drag.setValue(Math.max(0, dy));
+      },
+      onPanResponderRelease: (_, { dy, vy }) => {
+        const action = sheetAction(dy, vy, height.current, expanded);
+        if (action === "close") {
+          callbacks.current.onClose();
+          // A busy parent may veto dismissal. Restore only if it stayed open.
+          requestAnimationFrame(() => { if (callbacks.current.visible) restore(); });
+          return;
+        } else if (action !== "restore" && expanded !== (action === "expand")) {
+          callbacks.current.haptic("selection");
+          setExpanded(action === "expand");
+        }
+        restore();
+      },
+      onPanResponderTerminate: restore,
+    }).panHandlers;
+    return { header: responder(true), body: responder(false) };
+  }, [visible, drag, reduceMotion, expanded]);
 
   useEffect(() => {
     const token = ++animToken.current;
@@ -54,7 +110,7 @@ export function CodexSheet({ visible, onClose, onBack, headerAction, title, subt
       progress.setValue(0);
       Animated.timing(progress, {
         toValue: 1,
-        duration: 240,
+        duration: motion.page,
         easing: Easing.out(Easing.cubic),
         useNativeDriver: true,
         isInteraction: false,
@@ -69,7 +125,7 @@ export function CodexSheet({ visible, onClose, onBack, headerAction, title, subt
     }
     Animated.timing(progress, {
       toValue: 0,
-      duration: 180,
+      duration: motion.normal,
       easing: Easing.in(Easing.cubic),
       useNativeDriver: true,
       isInteraction: false,
@@ -80,19 +136,22 @@ export function CodexSheet({ visible, onClose, onBack, headerAction, title, subt
 
   const translateY = progress.interpolate({
     inputRange: [0, 1],
-    outputRange: [SHEET_SLIDE_OFFSET, 0],
+    outputRange: [height.current, 0],
   });
   const translateX = progress.interpolate({
     inputRange: [0, 1],
     outputRange: [320, 0],
   });
   const end = placement === "end";
+  const shade = end ? progress : Animated.multiply(progress, drag.interpolate({
+    inputRange: [0, Math.max(height.current, 1)], outputRange: [1, 0], extrapolate: "clamp",
+  }));
 
   return (
     <Modal visible={rendered} transparent animationType="none" statusBarTranslucent onRequestClose={onBack ?? onClose}>
       <Viewport>
       <View style={end ? { flex: 1, flexDirection: "row", justifyContent: "flex-end" } : { flex: 1, justifyContent: "flex-end" }}>
-        <Animated.View style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0, opacity: progress }}>
+        <Animated.View style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0, opacity: shade }}>
           <Pressable
             accessibilityRole="button"
             accessibilityLabel="关闭面板"
@@ -101,6 +160,7 @@ export function CodexSheet({ visible, onClose, onBack, headerAction, title, subt
           />
         </Animated.View>
         <Animated.View
+          onLayout={event => { height.current = Math.max(1, event.nativeEvent.layout.height); }}
           style={end ? {
             width: "84%",
             maxWidth: 320,
@@ -122,13 +182,15 @@ export function CodexSheet({ visible, onClose, onBack, headerAction, title, subt
             borderColor: colors.border,
             paddingTop: metrics.space.sm,
             paddingBottom: resolvedBottom + metrics.space.lg,
-            maxHeight: "86%",
-            transform: [{ translateY }],
+            ...(expanded ? { flex: 1, marginTop: insets.top + 8 } : { maxHeight: "86%" as const }),
+            transform: [{ translateY: Animated.add(translateY, drag) }],
           }}
         >
-          {end ? null : <View style={{ alignItems: "center", paddingBottom: metrics.space.sm }}>
+          <View {...(end ? {} : handlers.header)}>
+          {end ? null : <Pressable accessibilityRole="button" accessibilityLabel={expanded ? "收起面板" : "展开面板"}
+            hitSlop={6} onPress={() => { haptic("selection"); setExpanded(value => !value); }} style={{ alignItems: "center", justifyContent: "center", height: 24 }}>
             <View style={{ width: 36, height: 4, borderRadius: 2, backgroundColor: colors.borderStrong }} />
-          </View>}
+          </Pressable>}
           {title === undefined ? null : (
             <View
               style={{
@@ -177,8 +239,13 @@ export function CodexSheet({ visible, onClose, onBack, headerAction, title, subt
               </Pressable>
             </View>
           )}
+          </View>
+          <Animated.View {...(!end && scroll ? handlers.body : {})}
+            style={[end || expanded ? { flex: 1 } : { flexShrink: 1 }, { transform: [{ translateX: horizontal }] }]}>
           {scroll ? (
             <ScrollView
+              onScroll={event => { scrollY.current = event.nativeEvent.contentOffset.y; }}
+              scrollEventThrottle={16}
               keyboardShouldPersistTaps="handled"
               showsVerticalScrollIndicator={false}
               style={end ? { flex: 1 } : undefined}
@@ -189,6 +256,7 @@ export function CodexSheet({ visible, onClose, onBack, headerAction, title, subt
           ) : (
             children
           )}
+          </Animated.View>
         </Animated.View>
       </View>
       </Viewport>
@@ -294,7 +362,7 @@ export function Drawer({
       progress.setValue(0);
       Animated.timing(progress, {
         toValue: 1,
-        duration: 240,
+        duration: motion.page,
         easing: Easing.out(Easing.cubic),
         useNativeDriver: true,
         isInteraction: false,
@@ -309,7 +377,7 @@ export function Drawer({
     }
     Animated.timing(progress, {
       toValue: 0,
-      duration: 180,
+      duration: motion.normal,
       easing: Easing.in(Easing.cubic),
       useNativeDriver: true,
       isInteraction: false,

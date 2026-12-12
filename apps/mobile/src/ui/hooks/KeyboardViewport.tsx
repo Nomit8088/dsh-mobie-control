@@ -6,10 +6,21 @@
  * edge-to-edge Android and iOS, without double-counting native window resize.
  */
 import { useCallback, useEffect, useRef, useState, type ComponentRef, type ReactNode } from "react";
-import { Keyboard, Platform, View, type KeyboardEvent, type KeyboardMetrics } from "react-native";
+import { getNativeModule } from "../../../modules/dsh-mobile-native/index.ts";
+import { useTheme } from "../../theme/ThemeProvider.tsx";
+import { findNodeHandle, Keyboard, Platform, View, type KeyboardEvent, type KeyboardMetrics } from "react-native";
 
 export function KeyboardViewport({ children }: { children: ReactNode }) {
   const viewport = useRef<ComponentRef<typeof View>>(null);
+  const inner = useRef<ComponentRef<typeof View>>(null);
+  const { reduceMotion } = useTheme();
+  useEffect(() => {
+    if (Platform.OS !== "android" || Platform.Version < 30) return;
+    const tag = findNodeHandle(inner.current);
+    if (typeof tag !== "number") return;
+    try { void getNativeModule().bindKeyboardMotion?.(tag, !reduceMotion).catch(() => undefined); }
+    catch { /* The measured fallback also works with older binaries. */ }
+  }, [reduceMotion]);
   const keyboard = useRef<KeyboardMetrics | undefined>(Keyboard.metrics() ?? undefined);
   const measurement = useRef(0);
   const [overlap, setOverlap] = useState(0);
@@ -60,7 +71,7 @@ export function KeyboardViewport({ children }: { children: ReactNode }) {
 
   return (
     <View ref={viewport} collapsable={false} onLayout={measureOverlap} style={{ flex: 1 }}>
-      <View style={{ flex: 1, marginBottom: overlap }}>{children}</View>
+      <View ref={inner} collapsable={false} style={{ flex: 1, marginBottom: overlap }}>{children}</View>
     </View>
   );
 }

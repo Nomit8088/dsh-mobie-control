@@ -67,7 +67,7 @@ export function TurnDiffModal({
   const colors = useCodexColors();
   const fonts = useCodexFonts();
   const insets = useScreenInsets();
-  const { resolvedScheme } = useTheme();
+  const { resolvedScheme, reduceMotion } = useTheme();
   const orientation = useModalOrientation(visible);
 
   const fallbackIndex = summary.files[0]?.index ?? 0;
@@ -240,7 +240,7 @@ export function TurnDiffModal({
   );
 
   return (
-    <Modal visible={visible} animationType="slide" statusBarTranslucent onRequestClose={onClose}>
+    <Modal visible={visible} animationType={reduceMotion ? "none" : "slide"} statusBarTranslucent onRequestClose={onClose}>
       <View style={{ flex: 1, backgroundColor: colors.bg, ...screenEdges(insets) }}>
         <View
           style={{

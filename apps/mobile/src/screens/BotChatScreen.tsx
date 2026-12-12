@@ -1,3 +1,6 @@
+import { measurePreviewSource } from "../ui/codex/preview-origin.ts";
+import { CardFocus, ChatReveal, useLiveEdge } from "../ui/codex/ChatEffects.tsx";
+import { useHaptics } from "../ui/codex/Motion.tsx";
 /**
  * Standalone remote Bot chat screen (`/bot/v1`).
  *
@@ -314,6 +317,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
   const [fallbackComputerBusy, setFallbackComputerBusy] = useState(false);
   const [fallbackComputerError, setFallbackComputerError] = useState<string | null>(null);
   const [deliverablesSheetOpen, setDeliverablesSheetOpen] = useState(false);
+  const [composing, setComposing] = useState(false);
   const [draft, setDraft] = useState("");
   const draftRef = useRef("");
   const draftRevision = useRef(0);
@@ -781,6 +785,22 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
     message.dshDispatches?.length || message.sources?.length || message.connectorHints?.length ||
     message.memoryEvents?.length || message.threadSuggestion || computerRecordByMessageId.has(message.messageId)
   ), [active?.messages, computerRecordByMessageId]);
+  const haptic = useHaptics();
+  const [turnFocus, setTurnFocus] = useState({ key: "", pulse: 0 });
+  const [focusPulse, setFocusPulse] = useState(0);
+  const latestId = transcriptMessages.at(-1)?.messageId;
+  const edge = useLiveEdge({ scope: `${currentBotKey}:${active?.activeThreadId ?? active?.context?.threadId ?? ""}`,
+    latest: latestId, streaming: !!active?.streaming, ready: isConnected && !active?.loadingHistory },
+    awayFromLatest, `${latestId}:${active?.streaming?.lastSeq ?? 0}`);
+  const showConfirmations = visibleConfirmations.length > 0;
+  const locateLatest = () => {
+    haptic("selection");
+    if (showConfirmations) {
+      Keyboard.dismiss();
+      setFocusPulse(value => value + 1);
+      transcriptRef.current?.scrollToIndex({ index: 0, animated: !reduceMotion, viewPosition: 1 });
+    } else scrollToLatest(true);
+  };
   const transcriptRows = useMemo(() => buildBotTranscriptRows({
     messageIds: transcriptMessages.map(message => message.messageId),
     confirmationIds: visibleConfirmations.map(entry => entry.confirmation.confirmId),
@@ -813,6 +833,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
     const index = list.findIndex(row => row.key === anchor.rowKey);
     const targetIndex = index >= 0 ? index : anchor.rowIndex;
     if (targetIndex < 0 || targetIndex >= list.length) return;
+    setTurnFocus(previous => ({ key: anchor.rowKey, pulse: previous.pulse + 1 }));
     transcriptRef.current?.scrollToIndex({ index: targetIndex, animated: !reduceMotion, viewPosition: 0.75 });
   }, [reduceMotion]);
 
@@ -1256,12 +1277,15 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
       if (!entry) return <View />;
       return (
         <BotConfirmationCard
+          focusPulse={index === 0 ? focusPulse : 0}
           confirmation={entry.confirmation}
           answerable={isConnected && !offlineReadOnly && !revoked}
           busy={entry.submitting}
           error={entry.error}
           onRespond={decision => {
-            void botStore.respondConfirmation(entry.confirmation.confirmId, decision);
+            void botStore.respondConfirmation(entry.confirmation.confirmId, decision).then(ok => {
+              if (ok && mounted.current && botStore.getSnapshot().active?.context === active?.context) { haptic("success"); showToast("决定已提交", "success"); }
+            });
           }}
         />
       );
@@ -1315,11 +1339,13 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
                 <ChevronRightIcon size={11} color={colors.textTertiary} />
               </Pressable>
             ) : null}
+            <ChatReveal signal={!!active.streaming.text.trim()}>
             {active.streaming.text.trim().length > 0 ? (
               <MarkdownBlock source={active.streaming.text} linksEnabled={!offlineReadOnly} onCopyCode={handleCopyText} />
             ) : (
               <Text style={text(fonts.body, { color: colors.textSecondary })}>正在组织回答…</Text>
             )}
+            </ChatReveal>
             <PulseView active minOpacity={0.2} duration={650} style={{ alignSelf: "flex-start" }}>
               <Text importantForAccessibility="no" style={text(fonts.small, { color: colors.warn })}>
                 ▍
@@ -1332,6 +1358,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
     if (!msg) return <View />;
     return (
       <View style={{ gap: metrics.space.xs }}>
+        <ChatReveal enter={edge.fresh === msg.messageId}>
         <ChatBubbleRow
           role={msg.role}
           content={msg.text}
@@ -1342,6 +1369,8 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
           linksEnabled={!offlineReadOnly}
           onCopyText={pluginClipboard ? handleCopyText : undefined}
         />
+        </ChatReveal>
+        {turnFocus.key === item.key && <CardFocus pulse={turnFocus.pulse} />}
         {/* Cards that belong to a Bot reply line up with its bubble, not with the avatar. */}
         <View style={{ gap: metrics.space.xs, paddingLeft: msg.role === "assistant" ? BUBBLE_INDENT : 0 }}>
         {msg.messageId === recoveryMessageId ? recoveryNotice : null}
@@ -1439,11 +1468,14 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
         ) : null}
         {msg.deliverables && msg.deliverables.length > 0 ? (
           <View style={styles.deliverableList}>
+            <Text style={text(fonts.tiny, { color: colors.textSecondary, weight: "600" })}>
+              {`交付 ${msg.deliverables.length} 个文件 · ${formatByteSize(msg.deliverables.reduce((sum, file) => sum + file.bytes, 0))}`}
+            </Text>
             {msg.deliverables.map(deliv => (
               <Pressable
                 key={deliv.deliverableId}
                 accessibilityRole="button"
-                accessibilityLabel={`预览交付物 ${deliv.fileName}`}
+                onPressIn={measurePreviewSource} accessibilityLabel={`预览交付物 ${deliv.fileName}`}
                 disabled={offlineReadOnly || !isConnected}
                 onPress={() => void handleOpenDeliverable(deliv)}
                 style={({ pressed }) => [
@@ -1526,7 +1558,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
         <TopBarBackButton label="返回首页" onPress={() => { speechSession.cancel(); Keyboard.dismiss(); back(); }} />
 
         <ChatAvatar signals={{
-          idle: botStatus.tone === "online" && !active?.inFlightRequest,
+          composing, idle: botStatus.tone === "online" && !active?.inFlightRequest,
           thinking: botStatus.thinking,
           completedTurnId: active?.completedTurnId,
         }}>
@@ -1538,7 +1570,9 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
             {title}
           </Text>
           <View style={styles.headerMeta}>
-            <Text numberOfLines={1} style={text(fonts.micro, { color: subColor, weight: "600", flexShrink: 0 })}>
+            <Text accessibilityRole={showConfirmations ? "button" : undefined}
+              accessibilityLabel={showConfirmations ? `${botStatus.label}，定位到待确认事项` : undefined}
+              onPress={showConfirmations ? locateLatest : undefined} numberOfLines={1} style={text(fonts.micro, { color: subColor, weight: "600", flexShrink: 0 })}>
               {botStatus.label}
             </Text>
             {currentModelLabel && modelOptions.length <= 1 ? (
@@ -1736,7 +1770,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
           data={transcriptRows}
           keyExtractor={item => item.key}
           renderItem={renderTranscriptItem}
-          extraData={`${active?.activeThreadId ?? ""}:${active?.undoneMemoryEventIds.length ?? 0}:${active?.streaming?.lastSeq ?? ""}:${active?.streaming?.text.length ?? 0}:${active?.streaming?.reasoning.length ?? 0}:${active?.streaming?.tools.length ?? 0}:${recoveryStatus}:${offlineReadOnly}:${active?.loadingHistory === true}:${active?.computerStateMode ?? ""}:${active?.computerTurnRecords.length ?? 0}:${latestLiveComputerRecord?.messageId ?? ""}:${liveThumb?.dataUri.length ?? 0}:${thumbSyncing}:${threadSuggestion?.messageId ?? ""}`}
+          extraData={`${focusPulse}:${active?.activeThreadId ?? ""}:${active?.undoneMemoryEventIds.length ?? 0}:${active?.streaming?.lastSeq ?? ""}:${active?.streaming?.text.length ?? 0}:${active?.streaming?.reasoning.length ?? 0}:${active?.streaming?.tools.length ?? 0}:${recoveryStatus}:${offlineReadOnly}:${active?.loadingHistory === true}:${active?.computerStateMode ?? ""}:${active?.computerTurnRecords.length ?? 0}:${latestLiveComputerRecord?.messageId ?? ""}:${liveThumb?.dataUri.length ?? 0}:${thumbSyncing}:${threadSuggestion?.messageId ?? ""}`}
           style={styles.transcript}
           contentContainerStyle={styles.transcriptContent}
           keyboardShouldPersistTaps="handled"
@@ -1758,7 +1792,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
         />
         )}
         {settings.showSessionTurnScrubber ? (
-          <ChatTurnScrubber
+          <ChatTurnScrubber key={`${currentBotKey}:${active?.activeThreadId ?? active?.context?.threadId ?? ""}`}
             anchors={turnAnchors}
             activeIndex={activeTurnIndex}
             hasMore={active?.hasMoreHistory === true}
@@ -1766,21 +1800,21 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
           />
         ) : null}
         {awayFromLatest ? (
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="回到最新"
-            onPress={() => scrollToLatest(true)}
-            style={({ pressed }) => [styles.backToLatest, {
-              backgroundColor: pressed ? colors.bgRow : colors.bgElevated,
-              borderColor: colors.borderStrong,
-            }]}
-          >
-            <ChevronDownIcon size={17} color={colors.text} />
-          </Pressable>
+          <ChatReveal enter style={{ position: "absolute", end: metrics.space.lg, bottom: metrics.space.sm }}>
+            <Pressable accessibilityRole="button" onPress={locateLatest}
+              accessibilityLabel={showConfirmations ? `定位到${visibleConfirmations.length}项待确认` : "回到最新"}
+              style={({ pressed }) => [styles.backToLatest, { backgroundColor: pressed ? colors.bgRow : colors.bgElevated,
+                borderColor: showConfirmations ? colors.warn : colors.borderStrong }]}>
+              {showConfirmations || edge.unread ? <Text style={text(fonts.small, { color: showConfirmations ? colors.warn : colors.text })}>
+                {showConfirmations ? `待确认 · ${visibleConfirmations.length}` : "有新内容"}
+              </Text> : null}
+              <ChevronDownIcon size={17} color={showConfirmations ? colors.warn : colors.text} />
+            </Pressable>
+          </ChatReveal>
         ) : null}
         </View>
 
-        <CodexComposer
+        <CodexComposer onFocusChange={setComposing}
           value={draft}
           onChange={updateDraft}
           onSend={() => void handleSend()}
@@ -1858,6 +1892,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
                     ) : <Hint>请移除图片后发送。</Hint>}
                   </View>
                 ) : null}
+                <ChatReveal enter signal={attachmentDrafts.length}>
                 <AttachmentDock
                   drafts={attachmentDrafts.map(item => item.draft)}
                   uploads={Object.fromEntries(attachmentDrafts.map(item => [item.draft.localId, item.upload]))}
@@ -1865,6 +1900,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
                   onRemove={localId => setAttachmentDrafts(items => items.filter(item => item.draft.localId !== localId))}
                   onRetry={supportsAttachments ? item => void uploadDrafts([item]) : undefined}
                 />
+                </ChatReveal>
                 {hasFailedAttachment ? <Hint>请重试或移除上传失败的附件。</Hint> : null}
               </View>
             ) : undefined
@@ -2282,7 +2318,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
             <Pressable
               key={deliv.deliverableId}
               accessibilityRole="button"
-              accessibilityLabel={`打开交付物 ${deliv.fileName}`}
+              onPressIn={measurePreviewSource} accessibilityLabel={`打开交付物 ${deliv.fileName}`}
               disabled={!isConnected}
               onPress={() => {
                 setDeliverablesSheetOpen(false);
@@ -2539,10 +2575,8 @@ const styles = StyleSheet.create({
   },
   transcriptArea: { flex: 1, minHeight: 0 },
   backToLatest: {
-    position: "absolute",
-    end: metrics.space.lg,
-    bottom: metrics.space.sm,
-    width: 44,
+    flexDirection: "row", gap: metrics.space.xs, paddingHorizontal: metrics.space.sm, elevation: 4,
+    minWidth: 44,
     height: 44,
     borderRadius: 22,
     borderWidth: StyleSheet.hairlineWidth,

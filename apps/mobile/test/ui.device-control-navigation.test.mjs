@@ -18,6 +18,7 @@ const hooks = registerHooks({
   resolve(specifier, context, next) {
     if (realComponents.has(context.parentURL)) {
       if (specifier === 'react' || specifier === 'react/jsx-runtime' || specifier === 'react-native') return { url: stub + specifier, shortCircuit: true };
+      if (specifier.endsWith('ThemeProvider.tsx')) return { url: stub + 'theme', shortCircuit: true };
       if (specifier.endsWith('AppStoreProvider.tsx')) return { url: stub + 'store', shortCircuit: true };
       if (specifier.endsWith('/logic.ts')) return { url: stub + 'logic', shortCircuit: true };
       if (specifier.endsWith('tokens.ts') || specifier === './tokens.ts') return { url: stub + 'tokens', shortCircuit: true };
@@ -42,6 +43,7 @@ const hooks = registerHooks({
         logic: `export const describeError=value=>value?.message??String(value);`,
         tokens: `export const metrics=globalThis.__deviceControlPalette.metrics;export const useCodexColors=()=>globalThis.__deviceControlPalette.colors;export const useCodexFonts=()=>globalThis.__deviceControlPalette.metrics.font;export const useCodexFontScale=()=>1;`,
         icons: `export const ChevronLeftIcon='ChevronLeftIcon',ChevronRightIcon='ChevronRightIcon',CloseIcon='CloseIcon';`,
+        theme: `export const useTheme=()=>({reduceMotion:false});`,
         motion: `export const ScalePressable='Pressable';`,
         controls: `export const CodexSwitch=({accessibilityLabel,...props})=>({type:'Switch',props:{...props,accessibilityLabel}});`,
         toast: `export const ToastHost=()=>null;`,

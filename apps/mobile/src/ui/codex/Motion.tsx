@@ -1,7 +1,21 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { Animated, Easing, Pressable, View, type PressableProps, type StyleProp, type ViewStyle } from "react-native";
 import { useTheme } from "../../theme/ThemeProvider.tsx";
+import { getNativeModule } from "../../../modules/dsh-mobile-native/index.ts";
 import { ChevronDownIcon } from "./icons.tsx";
+
+export const motion = { press: 90, fast: 120, release: 140, normal: 180, page: 240, expressive: 320 } as const;
+
+export function useHaptics() {
+  const { settings, settingsLoaded } = useTheme();
+  const enabled = settingsLoaded && settings.haptics;
+  return useCallback((kind: "selection" | "light" | "success" | "error") => {
+    if (!enabled) return;
+    try {
+      void getNativeModule().performHaptic?.(kind).catch(() => undefined);
+    } catch { /* Offline previews may have no native module. */ }
+  }, [enabled]);
+}
 
 export function RotatingChevron({
   expanded,
@@ -27,7 +41,7 @@ export function RotatingChevron({
     }
     const anim = Animated.timing(progress, {
       toValue: target,
-      duration: 180,
+      duration: motion.normal,
       easing: Easing.out(Easing.cubic),
       useNativeDriver: true,
       isInteraction: false,
@@ -66,6 +80,7 @@ export function ScalePressable({
   const { reduceMotion } = useTheme();
   const scale = useRef(new Animated.Value(1)).current;
 
+  useEffect(() => { if (disabled || reduceMotion) scale.setValue(1); }, [disabled, reduceMotion, scale]);
   const animateTo = (toValue: number, duration: number) => {
     if (reduceMotion || disabled) {
       scale.setValue(1);
@@ -85,11 +100,11 @@ export function ScalePressable({
       <Pressable
         disabled={disabled}
         onPressIn={(event) => {
-          animateTo(pressedScale, 90);
+          animateTo(pressedScale, motion.press);
           onPressIn?.(event);
         }}
         onPressOut={(event) => {
-          animateTo(1, 140);
+          animateTo(1, motion.release);
           onPressOut?.(event);
         }}
         style={style}

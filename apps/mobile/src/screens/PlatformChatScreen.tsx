@@ -1,3 +1,6 @@
+import { ChatReveal, CardFocus, ResultLine, useLiveEdge } from "../ui/codex/ChatEffects.tsx";
+import { cardOffset, turnSummary } from "../ui/codex/chat-feedback.ts";
+import { useHaptics } from "../ui/codex/Motion.tsx";
 import { CAP_ATTACHMENT, CAP_DEV_PREVIEW, CAP_SESSION_QUEUE, CAP_PLATFORM_SESSION_ACCESS, CAP_SESSION_ATTACHMENT, CAP_SESSION_REFERENCES, CAP_SESSION_TURN_DIFF, CAP_WORKSPACE_GIT_DIFF, CAP_WORKSPACE_TREE, GOAL_MAX_OBJECTIVE_CHARS, utf8, type SessionGoalAction, type DeliverableTarget, type HostCommandSummary, type HostSkillSummary, type ImageMediaType, type ModelSelection, type QuestionItem, type SessionJob, type SessionRecord, type SessionSubagent, type TurnDiffSummary, type WorkspaceTreeEntry } from "@dsh-mobile/protocol";
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { Alert, Animated, AppState, Easing, FlatList, Keyboard, Pressable, Share, StyleSheet, Text, TextInput, View } from "react-native";
@@ -58,7 +61,7 @@ import { imageFilenameWithExt, isHighRiskPermissionPreset, permissionOptionLabel
 import { formatByteSize } from "../ui/codex/session-progress.ts";
 import { SessionActionIcon } from "../ui/codex/SessionActionIcon.tsx";
 import { isLiveJob, SessionActivityList, type ActivitySelection } from "../ui/codex/SessionActivityList.tsx";
-import { SessionProgressStrip } from "../ui/codex/SessionProgressStrip.tsx";
+import { SessionProgressStrip, TodoMeter } from "../ui/codex/SessionProgressStrip.tsx";
 import { SessionQueueDock } from "../ui/codex/SessionQueueDock.tsx";
 import { SessionStatistics } from "../ui/codex/SessionStatistics.tsx";
 import { ChatDetailPanel } from "../ui/codex/ChatDetailPanel.tsx";
@@ -124,6 +127,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
   const action = useRef(false);
   const restored = useRef(false);
   const revision = useRef(0);
+  const [composing, setComposing] = useState(false);
   const [draft, setDraft] = useState<Draft>({ text: "", attachments: [] });
   const latestDraft = useRef(draft);
   const [draftReady, setDraftReady] = useState(false);
@@ -212,17 +216,22 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
     const snapshot = business.getSnapshot();
     return mounted.current && owner !== null && snapshot.active === owner && snapshot.sessionId === sessionId;
   };
-  const run: RunAction = (work, fallback = "暂时无法完成此操作") => {
+  const run = (work: Parameters<RunAction>[0], fallback = "暂时无法完成此操作", decision = false) => {
     if (action.current || !current()) return;
     action.current = true;
     setBusy(true);
     setNotice("");
     void Promise.resolve().then(() => current() ? work() : undefined).then((message) => {
       if (!message || !current()) return;
+      const warning = message.includes("未知") || message.includes("未能");
+      if (decision && !warning) haptic("success");
       if (sheetOpenRef.current !== null) setNotice(message);
-      else showToast(message, message.includes("未知") ? "warn" : "success");
+      else showToast(message, warning ? "warn" : "success");
     }).catch((error: unknown) => {
-      if (current()) setNotice(failureLabel(error, fallback));
+      if (current()) {
+        if (decision) haptic("error");
+        setNotice(failureLabel(error, fallback));
+      }
     }).finally(() => {
       action.current = false;
       if (current()) setBusy(false);
@@ -323,6 +332,27 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
   const chatForRows = state.chat ?? fallbackChat;
   const rows = useMemo(() => chatForRows === null ? [] : transcriptRows(rowsCache.getRows(chatForRows, [], owner), chatForRows.turnForkPoints,
     state.caps.includes(CAP_SESSION_TURN_DIFF) ? chatForRows.turnDiffMarkers : undefined), [chatForRows, owner, rowsCache, state.caps]);
+  const haptic = useHaptics();
+  const boundary = state.chat?.turnBoundary;
+  const capturedStart = useRef<{ owner: typeof owner; sessionId: string; seq: number; cursor: number; end?: number } | null>(null);
+  useEffect(() => {
+    if (!state.following || !state.chat) capturedStart.current = null;
+    else if (boundary?.running) capturedStart.current = { owner, sessionId, seq: boundary.seq, cursor: state.chat.cursor };
+    else if (capturedStart.current && boundary) capturedStart.current.end ??= boundary.seq;
+  }, [boundary, state.following, state.chat?.cursor, owner, sessionId]);
+  const start = capturedStart.current;
+  const result = useMemo(() => state.following && state.chat && start && start.owner === owner && start.sessionId === sessionId &&
+    start.cursor === state.chat.cursor && (start.end === undefined || start.end === boundary?.seq) ? turnSummary(state.chat, start.seq) : undefined, [owner, sessionId, start, state.chat, state.following, boundary]);
+  const latest = chatForRows?.items.at(-1)?.id;
+  const stream = chatForRows?.streaming;
+  const edge = useLiveEdge({ scope: sessionId, ready: state.following && state.chat !== null, latest,
+    streaming: !!stream && !stream.retainedUntilStepEnd }, awayFromLatest, `${latest}:${stream?.nextIndex ?? 0}`);
+  const [focus, setFocus] = useState({ key: "", pulse: 0 });
+  const pendingLayout = useRef({ height: 0, viewport: 0, tops: new Map<string, number>() });
+  useEffect(() => {
+    const active = new Set(pendingHere.map(item => `${item.kind}:${item.pendingId}`));
+    for (const key of pendingLayout.current.tops.keys()) if (!active.has(key)) pendingLayout.current.tops.delete(key);
+  }, [pendingHere]);
   const runRoles = useMemo(() => rows.map(transcriptRunRole), [rows]);
   const pendingCompaction = business.getPendingCompaction();
   const compactCommand = pendingCompaction && chatForRows ? findCompactionCommand(chatForRows.items, pendingCompaction.afterSeq) : undefined;
@@ -1364,6 +1394,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
     : resumePlan ? "待继续" : currentGoal?.phase === "active" ? "进行中" : "";
   const todoCount = todos.length;
   const todosComplete = todos.filter((item) => item.status === "completed").length;
+  const currentStep = todos.find(item => item.status === "in_progress")?.content;
   const planTitle = !currentGoal && todoCount > 0 ? "待办" : "计划";
   const todoProgress = todoCount > 0 ? `${todosComplete}/${todoCount}` : undefined;
   const planSummary = currentGoal ? [planStatus, todoProgress].filter(Boolean).join(" · ") :
@@ -1392,7 +1423,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
   const activitySummary = runningActivities === null ? "" : runningActivities > 0 ? `${runningActivities} 项运行中` : "暂无运行中";
   const progressRow = (kind: "plan" | "activity", divided?: "top" | "left") => {
     const plan = kind === "plan";
-    const summary = plan ? planSummary : activitySummary;
+    const summary = plan ? [planSummary, !resumePlan && currentGoal?.phase !== "complete" && currentStep].filter(Boolean).join(" · ") : activitySummary;
     return <Pressable accessibilityRole="button"
       accessibilityLabel={plan ? [`查看${planTitle}`, summary].filter(Boolean).join("，") : ["子代理与后台任务", summary].filter(Boolean).join("，")}
       onPress={plan ? () => openSheet("plan") : () => openActivitySheet()}
@@ -1404,6 +1435,9 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
       <Text numberOfLines={1} style={text(fonts.small, { color: colors.text, weight: "600", flexShrink: 1 })}>{plan ? planTitle : "子代理与后台任务"}</Text>
       {summary ? <Text numberOfLines={1} style={text(fonts.tiny, { color: plan && paused ? colors.warn : colors.textSecondary, flex: 1, textAlign: "right" })}>{summary}</Text> : <View style={{ flex: 1 }} />}
       <ChevronRightIcon color={colors.textSecondary} />
+      {plan && todoCount > 0 && <View style={{ position: "absolute", left: metrics.space.md, right: metrics.space.md, bottom: 1 }}>
+        <TodoMeter completed={todosComplete} total={todoCount} />
+      </View>}
     </Pressable>;
   };
   const progressCard = (direction: "column" | "row", plan: boolean, activity: boolean, fill = false) => (plan || activity) ? <Card style={{ ...cardGroup, ...(fill ? { flex: 1 } : null), flexDirection: direction }}>
@@ -1731,7 +1765,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
 
   const initialLoading = state.history === null && (refreshing || state.historyStatus === "loading");
   const olderLoading = loadingOlder || state.chat?.loadingHistory === true;
-  const turnAnchors = useMemo(() => extractTurnAnchors(rows), [rows]);
+  const turnAnchors = useMemo(() => extractTurnAnchors(rows, pendingCount > 0), [rows, pendingCount]);
   const turnAnchorsRef = useRef(turnAnchors);
   turnAnchorsRef.current = turnAnchors;
   const rowsRef = useRef(rows);
@@ -1769,6 +1803,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
     const index = listRows.findIndex((row) => row.key === anchor.rowKey);
     const targetIndex = index >= 0 ? index : anchor.rowIndex;
     if (targetIndex < 0 || targetIndex >= listRows.length) return;
+    setFocus(previous => ({ key: `turn:${anchor.rowKey}`, pulse: previous.pulse + 1 }));
     transcriptRef.current?.scrollToIndex({
       index: targetIndex,
       animated: !reduceMotion,
@@ -1777,19 +1812,30 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
   };
   const jumpToLatest = () => {
     Keyboard.dismiss();
-    transcriptRef.current?.scrollToOffset({ offset: 0, animated: !reduceMotion });
+    const target = pendingHere.findLast(item => item.answerable);
+    const layout = pendingLayout.current;
+    const key = target ? `${target.kind}:${target.pendingId}` : "";
+    const top = layout.tops.get(key);
+    const offset = target && top !== undefined ? cardOffset(layout.height, top, layout.viewport) : 0;
+    if (target) setFocus(previous => ({ key, pulse: previous.pulse + 1 }));
+    haptic("selection");
+    transcriptRef.current?.scrollToOffset({ offset, animated: !reduceMotion });
   };
   const settledCompact = compactOutcome && chatForRows ? findCompactionCommand(chatForRows.items, compactOutcome.afterSeq, compactOutcome.commandId) : undefined;
   const compactDisplay = compactOutcome && settledCompact?.status !== "success" && settledCompact?.status !== "error" ? compactOutcome : undefined;
   const compactMarker = pendingCompaction && !compactCommand ? <CompactionStatusRow status={pendingCompaction.status} /> :
     !pendingCompaction && compactDisplay ? <CompactionStatusRow status={compactDisplay.status} detail={compactDisplay.detail} /> : undefined;
-  const pendingHeader = pendingHere.length > 0 || compactMarker ? <View style={{ gap: metrics.space.sm }}>
+  const pendingHeader = pendingHere.length > 0 || compactMarker || result ? <View style={{ gap: metrics.space.sm }}
+    onLayout={({ nativeEvent }) => { pendingLayout.current.height = nativeEvent.layout.height; }}>
+    {result && <ResultLine label={result} />}
     {compactMarker}
-    {pendingHere.map((item) => <View key={`${item.kind}:${item.pendingId}`} style={pendingMatches(item, state.pendingFocus) ? {
+    {pendingHere.map((item) => <View key={`${item.kind}:${item.pendingId}`} onLayout={({ nativeEvent }) => { pendingLayout.current.tops.set(`${item.kind}:${item.pendingId}`, nativeEvent.layout.y); }}
+      style={pendingMatches(item, state.pendingFocus) ? {
       borderWidth: 1, borderColor: colors.warn, borderRadius: metrics.radius.card, padding: metrics.space.xs,
     } : undefined}>
-      <SessionPendingCard item={item} busy={busy} business={business} sessionId={sessionId} run={run}
+      <SessionPendingCard item={item} busy={busy} business={business} sessionId={sessionId} run={(work, fallback) => run(work, fallback, true)}
         pendingApproval={pendingApproval} setPendingApproval={setPendingApproval} canRejectWithReason={canWrite} />
+      {focus.key === `${item.kind}:${item.pendingId}` && <CardFocus pulse={focus.pulse} />}
     </View>)}
   </View> : undefined;
   const jumpScale = jumpAnim.interpolate({ inputRange: [0, 1], outputRange: [0.85, 1] });
@@ -1824,7 +1870,10 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
           <ChevronDownIcon size={13} color={colors.warn} />
           <Text style={text(fonts.small, { color: colors.warn, weight: "600" })}>{`待处理 · ${pendingCount}`}</Text>
         </Pill>
-      ) : (
+      ) : edge.unread ? <Pill onPress={jumpToLatest} accessibilityLabel="有新内容，回到最新"
+        style={{ minHeight: 44, backgroundColor: colors.bgElevated, elevation: 4 }}>
+        <Text style={text(fonts.small, { color: colors.text })}>有新内容</Text><ChevronDownIcon color={colors.text} />
+      </Pill> : (
         <Pressable
           accessibilityRole="button"
           accessibilityLabel="回到最新"
@@ -1899,7 +1948,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
       borderBottomWidth: quietLandscapeHeader ? 0 : StyleSheet.hairlineWidth, borderBottomColor: colors.border }}>
       <TopBarBackButton label="返回会话列表" onPress={() => { speechRef.current?.cancel(); Keyboard.dismiss(); onBack(); }} />
       {compactHeader ? null : <SessionAvatar status={avatarStatus} motion={{
-        idle: avatarStatus === "idle" || avatarStatus === "completed",
+        composing, idle: avatarStatus === "idle" || avatarStatus === "completed",
         thinking: avatarStatus === "thinking",
         completedTurnId: state.following ? liveSessionAvatarCompletion(state.chat) : null,
       }} />}
@@ -1937,6 +1986,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
       {landscapePanels}
       <View style={{ flex: 1, position: "relative" }}>
       <FlatList<TranscriptRow> ref={transcriptRef} inverted data={rows} extraData={expandedTools} keyExtractor={(row) => row.key} style={{ flex: 1 }} keyboardShouldPersistTaps="handled"
+        onLayout={({ nativeEvent }) => { pendingLayout.current.viewport = nativeEvent.layout.height; }}
         onScroll={({ nativeEvent }) => setAwayFromLatest(nativeEvent.contentOffset.y > 112)} scrollEventThrottle={64}
         onViewableItemsChanged={onViewableItemsChanged.current}
         viewabilityConfig={viewabilityConfig.current}
@@ -1966,6 +2016,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
             Keyboard.dismiss();
             setDiffModal({ kind: "turn", eventSeq: item.eventSeq, summary, initialIndex: fileIndex });
           }} /> :
+          <View><ChatReveal enter={item.kind === "item" && (item.item.kind === "assistant" || item.item.kind === "user") && edge.fresh === item.item.id}>
           <ChatRow row={item} expandedTools={expandedTools} onToggleTools={toggleTools} runEdges={messageRunEdges(runRoles, index, true)}
           compactionOutcomeUnknown={pendingCompaction?.status === "unknown" && item.kind === "item" && item.item.id === compactCommand?.id}
           onOpenTool={openTool} onOpenReasoning={openReasoning} onCopyText={copyText}
@@ -1977,9 +2028,10 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
             openSheet("fork");
           } : undefined}
           {...(state.caps.includes("file") ? { onOpenDeliverable: selectFile } : {})}
-          {...(state.caps.includes(CAP_SESSION_ATTACHMENT) ? { onOpenImageAttachment: openImageAttachment } : {})} />} />
+          {...(state.caps.includes(CAP_SESSION_ATTACHMENT) ? { onOpenImageAttachment: openImageAttachment } : {})} /></ChatReveal>
+          {focus.key === `turn:${item.key}` && <CardFocus pulse={focus.pulse} />}</View>} />
         {settings.showSessionTurnScrubber && (
-          <ChatTurnScrubber anchors={turnAnchors} activeIndex={activeTurnIndex} hasMore={state.chat?.hasMore === true} onSelectTurn={scrollToTurn} />
+          <ChatTurnScrubber key={sessionId} anchors={turnAnchors} activeIndex={activeTurnIndex} hasMore={state.chat?.hasMore === true} onSelectTurn={scrollToTurn} />
         )}
         {floatingJumpButton}
       </View>
@@ -1999,7 +2051,10 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
           onRemove={(itemId) => platformOutbox.remove(owner, sessionId, itemId)}
         />
       )}
-      {canWrite ? <CodexComposer value={draft.text} onChange={editComposerText} {...composerTrigger.input} suggestions={suggestions}
+      {canWrite ? <CodexComposer value={draft.text} onChange={editComposerText} {...composerTrigger.input} onFocusChange={focused => {
+        setComposing(focused);
+        composerTrigger.input.onFocusChange?.(focused);
+      }} suggestions={suggestions}
         maxLength={allowAttachments ? null : DRAFT_LIMIT}
         onSend={() => {
           if (!compactDraft) { send(); return; }
@@ -2022,8 +2077,8 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
         sendLabel={activeTurn ? "排队发送" : "发送消息"}
         placeholder={activeTurn ? "追加消息…" : "发送消息…"} disabled={busy || !draftReady} canSend={canSend}
         sending={sending} bottomInset={insets.bottom} dock={queueDock} accessory={<>
-          {draft.attachments.length > 0 && <AttachmentDock drafts={draft.attachments} uploads={uploads} disabled={busy}
-            onRemove={removeAttachment} onRetry={(item) => run(async () => await uploadDraft(item) ? "附件已上传" : "附件上传失败，可重试或移除")} />}
+          {draft.attachments.length > 0 && <ChatReveal enter signal={draft.attachments.length}><AttachmentDock drafts={draft.attachments} uploads={uploads} disabled={busy}
+            onRemove={removeAttachment} onRetry={(item) => run(async () => await uploadDraft(item) ? "附件已上传" : "附件上传失败，可重试或移除")} /></ChatReveal>}
           {draft.skill && <Pressable accessibilityRole="button" accessibilityLabel={`移除技能 ${draft.skill}`} disabled={busy}
             onPress={() => changeDraft({ ...latestDraft.current, skill: undefined })}
             style={{ minHeight: 44, alignSelf: "flex-start", maxWidth: "100%", flexDirection: "row", alignItems: "center", gap: metrics.space.sm,

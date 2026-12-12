@@ -1,3 +1,5 @@
+import { measurePreviewSource } from "./preview-origin.ts";
+import { ChatReveal } from "./ChatEffects.tsx";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Animated, Easing, Pressable, Text, View } from "react-native";
 import { isDurableAttachmentId } from "@dsh-mobile/protocol";
@@ -80,7 +82,7 @@ function UserBubble({ item, onCopyText, onQuoteMessage, onOpenImageAttachment }:
           key={`${attachment.attachmentId ?? "img"}:${index}`}
           accessibilityRole="button"
           accessibilityLabel={`预览图片 ${attachment.name}${meta ? `，${meta}` : ""}`}
-          onPress={() => onOpenImageAttachment(attachment)}
+          onPressIn={measurePreviewSource} onPress={() => onOpenImageAttachment(attachment)}
           style={({ pressed }) => ({
             minHeight: 44,
             maxWidth: "100%",
@@ -182,8 +184,10 @@ function AssistantBubble({ content, reasoning, time, truncated, streaming = fals
       </Text>
       <ChevronRightIcon size={11} color={colors.textTertiary} />
     </Pressable>}
+    {(hasText || (streaming && !hasReasoning)) && <ChatReveal signal={streaming ? hasText : undefined}>
     {hasText && <MarkdownBlock source={content} linksEnabled={linksEnabled} onCopyCode={onCopyText} selectable={!actionsOnDemand} />}
     {streaming && !hasText && !hasReasoning && <Text style={text(fonts.body, { color: colors.textSecondary })}>正在组织回答…</Text>}
+    </ChatReveal>}
     {streaming && (hasText || !hasReasoning) && (
       <PulseView active={streaming} minOpacity={0.2} duration={650} style={{ alignSelf: "flex-start" }}>
         <Text importantForAccessibility="no" style={text(fonts.small, { color: colors.warn })}>▍</Text>
@@ -396,7 +400,7 @@ export function ChatRow({ row, expandedTools, onToggleTools, onOpenTool, onOpenR
       const description = file.description?.trim();
       return <Pressable key={`${file.seq}:${file.index}`} accessibilityRole={onOpenDeliverable ? "button" : undefined}
         accessibilityLabel={`${onOpenDeliverable ? "打开交付文件" : "交付文件"} ${file.name}${description ? `，${description}` : ""}`}
-        disabled={!onOpenDeliverable} onPress={() => onOpenDeliverable?.(file.seq, file.index)}
+        onPressIn={measurePreviewSource} disabled={!onOpenDeliverable} onPress={() => onOpenDeliverable?.(file.seq, file.index)}
         style={({ pressed }) => ({ minHeight: 58, flexDirection: "row", alignItems: "center", gap: metrics.space.md,
           paddingHorizontal: metrics.space.md, paddingVertical: metrics.space.md, borderWidth: 1, borderRadius: metrics.radius.card,
           borderColor: colors.border, backgroundColor: pressed ? colors.bgRow : colors.bgElevated })}>

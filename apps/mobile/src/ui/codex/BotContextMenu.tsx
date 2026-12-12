@@ -1,7 +1,7 @@
-import { useEffect, useRef, useState } from "react";
+import { usePopover } from "./usePopover.ts";
+import { useEffect, useState } from "react";
 import { Animated, KeyboardAvoidingView, Modal, Pressable, StyleSheet, Text, TextInput, View } from "react-native";
 import { folderNameErrorLabel, folderNameIssue, normalizeFolderName } from "../../store/bot-folders.ts";
-import { useTheme } from "../../theme/ThemeProvider.tsx";
 import type { BotAppearance } from "../../theme/bot-appearance.ts";
 import type { BotFolderMoveAction } from "./bot-folder-actions.ts";
 import { BotAvatar } from "./BotAvatar.tsx";
@@ -50,7 +50,7 @@ export interface BotContextMenuProps {
  */
 export function BotContextMenu({
   visible,
-  target,
+  target: selection,
   allowWorkbenchToggle,
   onClose,
   onTogglePin,
@@ -61,30 +61,13 @@ export function BotContextMenu({
 }: BotContextMenuProps) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
-  const { reduceMotion } = useTheme();
-  const scale = useRef(new Animated.Value(reduceMotion ? 1 : 0.92)).current;
-  const opacity = useRef(new Animated.Value(reduceMotion ? 1 : 0)).current;
+  const { target, scale, opacity } = usePopover(visible ? selection : null);
   const [page, setPage] = useState<"root" | "move" | "create">("root");
   const [draft, setDraft] = useState("");
   const [nameError, setNameError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!visible) return;
-    if (reduceMotion) {
-      scale.setValue(1);
-      opacity.setValue(1);
-      return;
-    }
-    scale.setValue(0.92);
-    opacity.setValue(0);
-    Animated.parallel([
-      Animated.spring(scale, { toValue: 1, useNativeDriver: true, speed: 24, bounciness: 5 }),
-      Animated.timing(opacity, { toValue: 1, duration: 150, useNativeDriver: true }),
-    ]).start();
-  }, [opacity, reduceMotion, scale, visible]);
-
-  useEffect(() => {
-    if (!visible) {
+    if (!target) {
       setPage("root");
       setDraft("");
       setNameError(null);
@@ -107,7 +90,9 @@ export function BotContextMenu({
   if (allowWorkbenchToggle && target.shownInWorkbench) subtitleParts.push("已在工作台显示");
 
   return (
-    <Modal visible={visible} transparent animationType="none" statusBarTranslucent onRequestClose={page === "root" ? onClose : () => setPage(page === "create" ? "move" : "root")}>
+    <Modal visible transparent animationType="none" statusBarTranslucent onRequestClose={page === "root" ? onClose : () => setPage(page === "create" ? "move" : "root")}>
+      <Animated.View pointerEvents={visible ? "auto" : "none"} importantForAccessibility={visible ? "auto" : "no-hide-descendants"}
+        style={{ flex: 1, opacity }}>
       <KeyboardAvoidingView behavior="padding" style={[styles.backdrop, { backgroundColor: colors.overlay }]}>
         <Pressable
           accessibilityRole="button"
@@ -121,7 +106,6 @@ export function BotContextMenu({
             {
               backgroundColor: colors.bgSheet,
               borderColor: colors.borderStrong,
-              opacity,
               transform: [{ scale }],
             },
           ]}
@@ -246,6 +230,7 @@ export function BotContextMenu({
           ) : null}
         </Animated.View>
       </KeyboardAvoidingView>
+      </Animated.View>
     </Modal>
   );
 }

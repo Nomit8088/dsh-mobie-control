@@ -397,6 +397,10 @@ export interface DshMobileNativeApi {
   botComputerStreamStop?(localSessionId: string): Promise<boolean>;
   botComputerStreamStopAll?(): Promise<boolean>;
 
+  bindKeyboardMotion?(tag: number, enabled: boolean): Promise<void>;
+  performHaptic?(kind: "selection" | "light" | "success" | "error"): Promise<boolean>;
+  setBackPreview?(enabled: boolean): Promise<void>;
+
   // ---- pinned transport (contracts/transport.ts) -------------------------------------
   /** HTTPS GET/POST over a TLS connection whose peer SPKI must equal `expectedSpkiB64`. */
   request(

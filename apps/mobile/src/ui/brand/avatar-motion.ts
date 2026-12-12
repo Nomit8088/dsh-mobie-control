@@ -1,4 +1,4 @@
-export type AvatarAction = "greet" | "think" | "celebrate";
+export type AvatarAction = "greet" | "listen" | "think" | "celebrate";
 export type AvatarExpression = "blink" | "thinking" | "happy";
 
 export interface AvatarMotionRequest {
@@ -52,6 +52,11 @@ export const AVATAR_MOTION_CLIPS: Readonly<Record<AvatarAction | "idle", AvatarM
       [690, -3, 16, -7, 1.045, .90], [940, 0, -4, 2.7, 1, 1.02], rest(1200)],
     expressions: { blink: [[0, 0], [390, 0], [510, 1], [685, 1], [810, 0], [1200, 0]] },
   },
+  listen: {
+    duration: 620,
+    poses: [rest(0), [180, 0, 5, -4, 1.012, .987], [350, 1, 3, -3, 1, 1], rest(620)],
+    expressions: { blink: [[0, 0], [120, 0], [165, 1], [225, 1], [285, 0], [620, 0]] },
+  },
   think: {
     duration: 2620,
     poses: [rest(0), rest(140), [480, 5, -2, 5.3, 1, 1], [840, 9, -7, 12.5, 1, 1],
@@ -72,6 +77,7 @@ export const AVATAR_MOTION_CLIPS: Readonly<Record<AvatarAction | "idle", AvatarM
 
 export interface ChatAvatarSignals {
   readonly idle: boolean;
+  readonly composing?: boolean | undefined;
   readonly thinking?: boolean | undefined;
   /** An authoritative success reported by the active conversation. */
   readonly completedTurnId?: string | null | undefined;
@@ -82,4 +88,5 @@ export function chatAvatarAction(before: ChatAvatarSignals, after: ChatAvatarSig
     return "celebrate";
   }
   if (after.thinking && !before.thinking) return "think";
+  if (after.idle && !after.thinking && after.composing && !before.composing) return "listen";
 }

@@ -3,6 +3,8 @@ import { Image, Pressable, ScrollView, Text, TextInput, View, type ViewStyle } f
 import { BOT_PERSONAL_MAX_NAME, type BotPersonalAvatar } from "@dsh-mobile/protocol";
 import { AVATAR_PRESETS, botAvatarPreset } from "../../theme/appearance-identity.ts";
 import { BOT_AVATAR_ACCESSORIES, type BotAppearance, type BotAvatarAccessory } from "../../theme/bot-appearance.ts";
+import { useTheme } from "../../theme/ThemeProvider.tsx";
+import { ScalePressable, useHaptics } from "./Motion.tsx";
 import { AvatarPortrait } from "../brand/AvatarPortrait.tsx";
 import { requestAvatarMotion, type AvatarMotionRequest } from "../brand/avatar-motion.ts";
 import { BOT_PICKER_ACCESSORY_IMAGES } from "../brand/bot-avatar-accessory-images.ts";
@@ -44,17 +46,20 @@ export function BotAppearancePicker({
 }: BotAppearancePickerProps) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
+  const haptic = useHaptics();
+  const { reduceMotion } = useTheme();
   const presetId = botAvatarPreset(appearance.avatar);
   const selectedPreset = AVATAR_PRESETS.find(preset => preset.id === presetId) ?? AVATAR_PRESETS[0];
   const selectedAccessory = BOT_AVATAR_ACCESSORIES.find(option => option.id === appearance.accessory) ?? BOT_AVATAR_ACCESSORIES[0];
   const [picked, setPicked] = useState<{ appearance: BotAppearance; request: AvatarMotionRequest }>();
-  const [intro] = useState<AvatarMotionRequest>(() => requestAvatarMotion("greet"));
+  const [intro, setIntro] = useState<AvatarMotionRequest>(() => requestAvatarMotion("greet"));
   const introMotion = { request: intro };
   const selectionMotion = !disabled && picked?.appearance.avatar === appearance.avatar &&
     picked.appearance.accessory === appearance.accessory ? { request: picked.request } : undefined;
   const heroMotion = selectionMotion ?? introMotion;
 
   function selectPortrait(avatar: BotPersonalAvatar) {
+    haptic("selection");
     const next = { ...appearance, avatar };
     setPicked({ appearance: next, request: requestAvatarMotion("celebrate") });
     if (avatar !== appearance.avatar) onChange(next);
@@ -62,6 +67,7 @@ export function BotAppearancePicker({
 
   function selectAccessory(accessory: BotAvatarAccessory | null) {
     if (accessory === appearance.accessory) return;
+    haptic("selection");
     const next = { ...appearance, accessory };
     setPicked({ appearance: next, request: requestAvatarMotion("celebrate") });
     onChange(next);
@@ -69,12 +75,12 @@ export function BotAppearancePicker({
 
   const hero = (
     <View style={{ alignItems: "center", gap: metrics.space.xs, paddingTop: metrics.space.xs }}>
-      <AvatarPortrait
-        preset={selectedPreset.id}
-        size={arrangement === "aside" ? 148 : 140}
-        accessory={selectedAccessory.id}
-        motion={heroMotion}
-      />
+      <Pressable accessibilityRole="button" accessible={!disabled && !reduceMotion} disabled={disabled || reduceMotion}
+        accessibilityLabel={`让${name.trim() || selectedPreset.label}点头问好`}
+        onPress={() => { haptic("light"); setPicked(undefined); setIntro(requestAvatarMotion("greet")); }}>
+        <AvatarPortrait preset={selectedPreset.id} size={arrangement === "aside" ? 148 : 140}
+          accessory={selectedAccessory.id} motion={heroMotion} />
+      </Pressable>
       {caption || subtitle ? (
         <View style={{ alignItems: "center", gap: 2, paddingHorizontal: metrics.space.lg }}>
           {caption ? (
@@ -176,7 +182,7 @@ function AppearanceTile({ label, selected, disabled, onPress, children }: {
 }) {
   const colors = useCodexColors();
   return (
-    <Pressable
+    <ScalePressable pressedScale={0.92}
       accessibilityRole="radio"
       accessibilityLabel={label}
       accessibilityState={{ checked: selected, disabled }}
@@ -195,7 +201,7 @@ function AppearanceTile({ label, selected, disabled, onPress, children }: {
       })}
     >
       {children}
-    </Pressable>
+    </ScalePressable>
   );
 }
 
@@ -208,6 +214,7 @@ interface BotIdentityFieldsProps extends Omit<BotAppearancePickerProps, "onChang
 export function BotIdentityFields({ name, appearance, onName, onAppearance, disabled, onSubmit, subtitle, arrangement, leading, footer }: BotIdentityFieldsProps) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
+  const [focused, setFocused] = useState(false);
   const charCount = [...name.trim()].length;
   const overLimit = charCount > BOT_PERSONAL_MAX_NAME;
 
@@ -223,7 +230,9 @@ export function BotIdentityFields({ name, appearance, onName, onAppearance, disa
         </View>
         <TextInput
           accessibilityLabel="Bot 名称"
-          placeholder="为BOT取个名字"
+          placeholder="为 Bot 取个名字"
+          onFocus={() => setFocused(true)}
+          onBlur={() => setFocused(false)}
           placeholderTextColor={colors.textTertiary}
           value={name}
           onChangeText={onName}
@@ -238,7 +247,7 @@ export function BotIdentityFields({ name, appearance, onName, onAppearance, disa
             minHeight: 56,
             borderRadius: 28,
             borderWidth: 1,
-            borderColor: overLimit ? colors.danger : colors.borderStrong,
+            borderColor: overLimit ? colors.danger : focused ? colors.text : colors.borderStrong,
             backgroundColor: colors.bgElevated,
             paddingHorizontal: metrics.space.lg,
             paddingVertical: metrics.space.sm,

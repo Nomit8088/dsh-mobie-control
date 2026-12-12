@@ -3,6 +3,7 @@ import { FlatList, Pressable, StyleSheet, Text, View } from "react-native";
 import type { OfflinePlatformSession, RecentPlatformHost } from "../../store/platform-recent.ts";
 import { useScreenInsets } from "../hooks/useScreenInsets.ts";
 import { HomePinnedBadge, HomeSessionHeading, HomeSessionRow, HomeWorkspaceGroupHeader, HomeWorkspacePicker, HomeWorkspaceSheet } from "./HomeSessionList.tsx";
+import { HomeEmpty, useHomeFold } from "./HomeFeedback.tsx";
 import { cachedHomeRows, formatRelativeTime } from "./home-sessions.ts";
 import { areAllGroupsExpanded, buildWorkspaceGroups, flattenWorkspaceTree, type WorkspaceTreeItem } from "./home-workspace-tree.ts";
 import { Hint, text } from "./Primitives.tsx";
@@ -18,6 +19,7 @@ export function CachedHomeSessions({ host, status, visible, onSelectWorkspace, o
   const colors = useCodexColors();
   const fonts = useCodexFonts();
   const insets = useScreenInsets();
+  const fold = useHomeFold();
   const [picker, setPicker] = useState(false);
   const [otherExpanded, setOtherExpanded] = useState(false);
   const [groupOverrides, setGroupOverrides] = useState<Record<string, boolean>>({});
@@ -46,6 +48,7 @@ export function CachedHomeSessions({ host, status, visible, onSelectWorkspace, o
     setPicker(false);
   };
   const toggleAllGroups = () => {
+    fold();
     const nextExpanded = !allExpanded;
     const next: Record<string, boolean> = {};
     for (const group of workspaceGroups) {
@@ -70,7 +73,7 @@ export function CachedHomeSessions({ host, status, visible, onSelectWorkspace, o
       <Text style={text(fonts.tiny, { color: colors.textSecondary })}>本机缓存</Text>
       {status}
     </View>} />;
-  const empty = <Hint style={styles.hint}>{workspace ? "这个工作区没有已缓存的会话" : "没有已缓存的会话"}</Hint>;
+  const empty = <HomeEmpty title={workspace ? "这个工作区没有已缓存的会话" : "没有已缓存的会话"} />;
   const footer = host.listPartial ? <Hint style={styles.hint}>当前显示部分会话，连接后可查看完整列表。</Hint> : undefined;
   return <>
     {!!host.workspaces?.length && <HomeWorkspacePicker title={workspace ? workspace.title || workspace.workspaceId : "全部工作区"}
@@ -94,7 +97,7 @@ export function CachedHomeSessions({ host, status, visible, onSelectWorkspace, o
                 kind={group.kind}
                 expanded={expanded}
                 expandable={group.sessions.length > 0}
-                onToggle={() => setGroupOverrides(prev => ({ ...prev, [group.id]: !expanded }))}
+                onToggle={() => { fold(); setGroupOverrides(prev => ({ ...prev, [group.id]: !expanded })); }}
                 onFocus={group.workspaceId !== null ? () => select(group.workspaceId) : undefined}
               />
             );
@@ -132,6 +135,6 @@ export function CachedHomeSessions({ host, status, visible, onSelectWorkspace, o
 
 const styles = StyleSheet.create({
   status: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: metrics.space.sm },
-  expandAllBtn: { minHeight: 32, minWidth: 44, paddingHorizontal: 10, borderRadius: 12, alignItems: "center", justifyContent: "center" },
+  expandAllBtn: { minHeight: 44, minWidth: 44, paddingHorizontal: 10, borderRadius: 12, alignItems: "center", justifyContent: "center" },
   hint: { paddingHorizontal: metrics.space.lg, paddingVertical: metrics.space.sm },
 });

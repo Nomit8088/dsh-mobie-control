@@ -164,4 +164,8 @@ App 版本源为包版本、Expo 版本及 `APP_VERSION_FALLBACK`。每次发布
 
 ## 验证范围
 
+[通用动效](../../apps/mobile/src/ui/codex/Motion.tsx)共用时长和触觉偏好。修改原生反馈后重建 Android 工程。Android 11 起，[键盘跟随](../../apps/mobile/modules/dsh-mobile-native/android/src/main/java/dev/dshmobile/nativemod/KeyboardMotion.kt)根据窗口内视口底边的实际位移补间，保留 `adjustResize` 与剩余遮挡测量。Android 14 起，[预测返回](../../apps/mobile/modules/dsh-mobile-native/android/src/main/java/dev/dshmobile/nativemod/CetusInteraction.kt)在非首页跟随手势，取消时复位，提交交给原有返回处理。低版本继续使用常规返回和视口测量。
+
+设备回归需覆盖横竖屏、连续开合输入法、上翻时收到流式消息、拖动面板与嵌套滚动、预测返回取消与提交、切换账号后菜单关闭、TalkBack、减少动画和系统触觉禁用。转轮与面板边界见[交互测试](../../apps/mobile/test/ui.interaction.test.mjs)。
+
 `pnpm test:app` 覆盖平台接线、业务投影、聊天、设置、诊断和更新。[原生 JVM 测试](../../apps/mobile/modules/dsh-mobile-native/scripts/test-control.ps1)覆盖手机控制的原生逻辑，需要 JDK 与 Gradle 已缓存的 Kotlin 编译器。设备控制与任务续接的验证边界见[手机控制](device-control.md)。记录验证时注明源码基线、命令、构建及 APK、宿主和设备版本，分别列出本地检查和现场结果。

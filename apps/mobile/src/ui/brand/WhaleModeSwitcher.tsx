@@ -1,8 +1,9 @@
-import { Image, Pressable, StyleSheet, Text, View } from "react-native";
+import { Image, StyleSheet, Text, View } from "react-native";
 import whaleMark from "../../../assets/brand/whale-maid.png";
 import type { DualHomeMode } from "../../store/bot-home-prefs.ts";
 import { useTheme } from "../../theme/ThemeProvider.tsx";
 import { SparkIcon, SwapVerticalIcon, TerminalPromptIcon } from "../codex/icons.tsx";
+import { ScalePressable } from "../codex/Motion.tsx";
 import { text } from "../codex/Primitives.tsx";
 import { metrics, useCodexColors } from "../codex/tokens.ts";
 import { AvatarPortrait } from "./AvatarPortrait.tsx";
@@ -69,9 +70,10 @@ export function WhaleModeSwitcher({ mode, canSwitch, showBadge, onToggle, greeti
   }
 
   return (
-    <Pressable
+    <ScalePressable pressedScale={0.95}
       accessibilityRole="button"
       accessibilityLabel={isBots ? "当前为 Bots 模式，双击切换至工作台" : "当前为工作台模式，双击切换至 Bots"}
+      accessibilityHint={isBots ? "查看电脑和会话" : "查看 Bot 和群聊"}
       onPress={onToggle}
       style={({ pressed }) => [
         styles.lockupPressable,
@@ -79,7 +81,7 @@ export function WhaleModeSwitcher({ mode, canSwitch, showBadge, onToggle, greeti
       ]}
     >
       {lockup}
-    </Pressable>
+    </ScalePressable>
   );
 }
 

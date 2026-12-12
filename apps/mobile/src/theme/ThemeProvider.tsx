@@ -34,6 +34,7 @@ export const SETTINGS_AVATAR_STORAGE_KEY = "appearance.avatar";
 export interface AppearanceSettings {
   mode: ThemeMode;
   fontScale: FontScaleName;
+  haptics: boolean;
   simplifiedShadows: boolean;
   showSessionGoal: boolean;
   showSessionSendQueue: boolean;
@@ -46,6 +47,7 @@ export interface AppearanceSettings {
 const DEFAULT_SETTINGS: AppearanceSettings = {
   mode: "dark",
   fontScale: "standard",
+  haptics: true,
   simplifiedShadows: false,
   showSessionGoal: true,
   showSessionSendQueue: true,
@@ -63,6 +65,7 @@ export interface ThemeContextValue {
   settingsLoaded: boolean;
   setMode(mode: ThemeMode): void;
   setFontScale(fontScale: FontScaleName): void;
+  setHaptics(value: boolean): void;
   setSimplifiedShadows(value: boolean): void;
   setShowSessionGoal(value: boolean): void;
   setShowSessionSendQueue(value: boolean): void;
@@ -99,6 +102,7 @@ function parseSettings(raw: string | null, hasCustomAvatar: boolean): Appearance
         fontScale === "small" || fontScale === "standard" || fontScale === "large"
           ? fontScale
           : DEFAULT_SETTINGS.fontScale,
+      haptics: typeof record.haptics === "boolean" ? record.haptics : DEFAULT_SETTINGS.haptics,
       simplifiedShadows: typeof simplifiedShadows === "boolean" ? simplifiedShadows : DEFAULT_SETTINGS.simplifiedShadows,
       showSessionGoal: typeof showSessionGoal === "boolean" ? showSessionGoal : DEFAULT_SETTINGS.showSessionGoal,
       showSessionSendQueue: typeof showSessionSendQueue === "boolean" ? showSessionSendQueue : DEFAULT_SETTINGS.showSessionSendQueue,
@@ -197,6 +201,7 @@ export function ThemeProvider({ settingsStore, children }: ThemeProviderProps) {
 
   const setMode = useCallback((mode: ThemeMode) => update({ mode }), [update]);
   const setFontScale = useCallback((fontScale: FontScaleName) => update({ fontScale }), [update]);
+  const setHaptics = useCallback((haptics: boolean) => update({ haptics }), [update]);
   const setSimplifiedShadows = useCallback(
     (simplifiedShadows: boolean) => update({ simplifiedShadows }),
     [update],
@@ -263,6 +268,7 @@ export function ThemeProvider({ settingsStore, children }: ThemeProviderProps) {
       settingsLoaded,
       setMode,
       setFontScale,
+      setHaptics,
       setSimplifiedShadows,
       setShowSessionGoal,
       setShowSessionSendQueue,
@@ -281,6 +287,7 @@ export function ThemeProvider({ settingsStore, children }: ThemeProviderProps) {
       settingsLoaded,
       setMode,
       setFontScale,
+      setHaptics,
       setSimplifiedShadows,
       setShowSessionGoal,
       setShowSessionSendQueue,

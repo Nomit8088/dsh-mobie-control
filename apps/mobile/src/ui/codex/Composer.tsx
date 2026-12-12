@@ -1,8 +1,9 @@
 import { useState, type ReactNode } from "react";
-import { ActivityIndicator, Pressable, Text, TextInput, useWindowDimensions, View } from "react-native";
+import { ActivityIndicator, Pressable, Text, useWindowDimensions, View } from "react-native";
 import type { InputSelection } from "../../chat/input-trigger.ts";
 import { ArrowUpIcon, ChatBubbleIcon, ChevronDownIcon, MicIcon, PlusIcon, SlidersIcon, StopIcon } from "./icons.tsx";
-import { ScalePressable } from "./Motion.tsx";
+import { ChatReveal, ComposerInput, useComposerHeight } from "./ChatEffects.tsx";
+import { ScalePressable, useHaptics } from "./Motion.tsx";
 import { text } from "./Primitives.tsx";
 import { PermissionPresetIcon } from "./SessionPermissionPicker.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
@@ -76,6 +77,8 @@ export function CodexComposer({ value, onChange, selection, onSelectionChange, o
   const fonts = useCodexFonts();
   const lineHeight = Math.round(fonts.body * 1.4);
   const verticalPadding = Math.max(4, Math.floor((INPUT_MIN_HEIGHT - lineHeight) / 2));
+  const [focused, setFocused] = useState(false);
+  const haptic = useHaptics();
   const { width, height, fontScale } = useWindowDimensions();
   const [composerWidth, setComposerWidth] = useState(0);
   const [measurement, setMeasurement] = useState({ text: "", height: INPUT_MIN_HEIGHT });
@@ -137,12 +140,13 @@ export function CodexComposer({ value, onChange, selection, onSelectionChange, o
   const permission = permissionControl && <ComposerIconButton label={`权限预设，${permissionControl.label}`} onPress={permissionControl.onPress}>
     <PermissionPresetIcon id={permissionControl.id} size={17} color={permissionControl.highRisk ? colors.danger : colors.textSecondary} />
   </ComposerIconButton>;
-  const input = <TextInput accessibilityLabel={inputLabel} accessibilityHint="回车换行，使用发送按钮提交"
+  const animatedHeight = useComposerHeight(inputHeight, expanded);
+  const input = <ComposerInput accessibilityLabel={inputLabel} accessibilityHint="回车换行，使用发送按钮提交"
     placeholder={placeholder} placeholderTextColor={colors.textTertiary} value={value} onChangeText={onChange}
     editable={!disabled} multiline disableFullscreenUI={landscape} submitBehavior="newline" textAlignVertical="top"
     {...(typeof maxLength === "number" ? { maxLength } : {})}
     selection={selection} onSelectionChange={onSelectionChange && ((event) => onSelectionChange(event.nativeEvent.selection))}
-    onFocus={onFocusChange && (() => onFocusChange(true))} onBlur={onFocusChange && (() => onFocusChange(false))}
+    onFocus={() => { setFocused(true); onFocusChange?.(true); }} onBlur={() => { setFocused(false); onFocusChange?.(false); }}
     onContentSizeChange={({ nativeEvent }) => {
       const measured = Math.round(nativeEvent.contentSize.height);
       if (!Number.isFinite(measured) || measured <= 0) return;
@@ -151,14 +155,14 @@ export function CodexComposer({ value, onChange, selection, onSelectionChange, o
         return previous.text === value && previous.height === nextHeight ? previous : { text: value, height: nextHeight };
       });
     }}
-    style={{ ...(expanded ? { flex: 1, minHeight: INPUT_MIN_HEIGHT } : { ...(stacked ? {} : { flex: 1 }), height: inputHeight }), minWidth: 0, color: colors.text,
+    style={{ ...(expanded ? { flex: 1, minHeight: INPUT_MIN_HEIGHT } : { ...(stacked ? {} : { flex: 1 }), height: animatedHeight }), minWidth: 0, color: colors.text,
       fontSize: fonts.body, lineHeight, paddingHorizontal: stacked ? metrics.space.md : metrics.space.sm,
       paddingVertical: verticalPadding }} />;
-  const attachment = onAttachments && <ComposerIconButton label="添加附件" onPress={onAttachments}>
+  const attachment = onAttachments && <ComposerIconButton label="添加附件" onPress={() => { haptic("selection"); onAttachments(); }}>
     <PlusIcon size={18} color={colors.text} />
   </ComposerIconButton>;
   const voice = onVoice && <ComposerIconButton label={voiceLabel} disabled={voiceDisabled} busy={voiceBusy} onPress={onVoice}>
-    <MicIcon size={17} color={voiceBusy ? colors.online : colors.textSecondary} />
+    <ChatReveal signal={voiceBusy}><MicIcon size={17} color={voiceBusy ? colors.online : colors.textSecondary} /></ChatReveal>
   </ComposerIconButton>;
   const send = onStop ? (
     <ScalePressable
@@ -178,11 +182,13 @@ export function CodexComposer({ value, onChange, selection, onSelectionChange, o
         opacity: stopDisabled ? 0.42 : pressed ? 0.76 : 1,
       })}
     >
-      <StopIcon size={14} color={colors.danger} />
+      <ChatReveal enter><StopIcon size={14} color={colors.danger} /></ChatReveal>
     </ScalePressable>
   ) : (
-    <ComposerIconButton label={sending ? "正在发送" : sendLabel} disabled={disabled || !canSend} busy={sending} filled onPress={onSend}>
-      {sending ? <ActivityIndicator size="small" color={colors.invert} /> : <ArrowUpIcon size={18} color={colors.invert} />}
+    <ComposerIconButton label={sending ? "正在发送" : sendLabel} disabled={disabled || !canSend} busy={sending} filled onPress={() => { haptic("light"); onSend(); }}>
+      <ChatReveal enter signal={sending ? "sending" : canSend ? "ready" : "idle"}>
+        {sending ? <ActivityIndicator size="small" color={colors.invert} /> : <ArrowUpIcon size={18} color={colors.invert} />}
+      </ChatReveal>
     </ComposerIconButton>
   );
   return <View onLayout={({ nativeEvent }) => setComposerWidth(nativeEvent.layout.width)}
@@ -193,7 +199,7 @@ export function CodexComposer({ value, onChange, selection, onSelectionChange, o
     <View style={expanded ? { flex: 1 } : undefined}>
       {dock}
       <View style={{ minHeight: 56, borderRadius: stacked ? metrics.radius.sheet : metrics.radius.capsule,
-        borderWidth: 1, borderColor: colors.capsuleBorder, backgroundColor: colors.capsule, paddingHorizontal: metrics.space.sm,
+        borderWidth: 1, borderColor: focused ? colors.borderStrong : colors.capsuleBorder, backgroundColor: colors.capsule, paddingHorizontal: metrics.space.sm,
         paddingVertical: metrics.space.xs, ...(expanded && { flex: 1 }),
         ...(stacked ? {} : { flexDirection: "row", alignItems: inlineToolbar ? "flex-end" : "center" }) }}>
         {!hasToolbar && attachment}

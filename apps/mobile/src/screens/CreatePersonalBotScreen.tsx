@@ -19,6 +19,7 @@ import {
 } from "../ui/codex/bot-create-view.ts";
 import { CodexSegmented } from "../ui/codex/Controls.tsx";
 import { ManagementGroup, ManagementPage, ManagementRow } from "../ui/codex/ManagementPage.tsx";
+import { useHaptics } from "../ui/codex/Motion.tsx";
 import { ActionButton, Badge, Card, Hint, text } from "../ui/codex/Primitives.tsx";
 import { personalBotError } from "../ui/codex/personal-bot-view.ts";
 import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
@@ -57,6 +58,7 @@ export function CreatePersonalBotScreen({
   const colors = useCodexColors();
   const fonts = useCodexFonts();
   const frame = useLayoutFrame();
+  const haptic = useHaptics();
   const { personal } = useSyncExternalStore(store.subscribe, store.getSnapshot);
   const groups = useSyncExternalStore(groupController?.subscribe ?? noSubscription, groupController?.getSnapshot ?? noGroups);
   const options = botCreateOptions(personal, groupController && onGroupAction ? groups : null);
@@ -96,8 +98,14 @@ export function CreatePersonalBotScreen({
     Keyboard.dismiss();
     try {
       const result = await store.createPersonalBot(scope, canonicalName, draftAppearance.avatar, draftAppearance.accessory);
-      if (result.ok) onAccepted(result.value);
-      else if (store.getSnapshot().personal.scope === scope) setError(personalBotError(result));
+      if (store.getSnapshot().personal.scope !== scope) return;
+      if (result.ok) {
+        haptic("success");
+        onAccepted(result.value);
+      } else {
+        if (!store.getSnapshot().personal.createIntent) haptic("error");
+        setError(personalBotError(result));
+      }
     } finally {
       submitting.current = false;
       setBusy(false);
@@ -168,7 +176,7 @@ export function CreatePersonalBotScreen({
   const landscapeForm = frame.landscape && tab === "personal" && personalForm;
   const toggle = layout.showToggle ? (
     <CodexSegmented options={TABS} value={tab} accessibilityLabel="创建类型"
-      disabled={busy} onChange={value => { Keyboard.dismiss(); setChosenTab(value); }} />
+      disabled={busy} onChange={value => { Keyboard.dismiss(); if (value !== tab) haptic("selection"); setChosenTab(value); }} />
   ) : null;
   const groupReason = personalGroupBlockedReason(options);
   const groupActions = (

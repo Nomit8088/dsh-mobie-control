@@ -28,6 +28,7 @@ import com.facebook.react.jstasks.HeadlessJsTaskContext
 import org.json.JSONObject
 
 class DshMobileNativeModule : Module() {
+  private val interaction = CetusInteraction()
   private val accountLoginLock = Any()
   private var accountLogin: DeepSeekLoginCallback? = null
   @Volatile private var pluginEffectsForeground = true
@@ -346,6 +347,18 @@ class DshMobileNativeModule : Module() {
       true
     }.runOnQueue(Queues.MAIN)
 
+    AsyncFunction("bindKeyboardMotion") { tag: Int, enabled: Boolean ->
+      KeyboardMotion.bind(appContext.reactContext as? ReactContext, tag, enabled)
+    }.runOnQueue(Queues.MAIN)
+
+    AsyncFunction("performHaptic") { kind: String ->
+      interaction.feedback(appContext.currentActivity, kind)
+    }.runOnQueue(Queues.MAIN)
+
+    AsyncFunction("setBackPreview") { enabled: Boolean ->
+      interaction.preview(if (enabled) appContext.currentActivity else null)
+    }.runOnQueue(Queues.MAIN)
+
     AsyncFunction("getSystemBarInsets") {
       val activity = appContext.currentActivity
       (activity?.let { CetusSystemBars.readInsets(it) } ?: ScreenInsets()).toMap()
@@ -366,6 +379,7 @@ class DshMobileNativeModule : Module() {
     }
 
     OnDestroy {
+      android.os.Handler(android.os.Looper.getMainLooper()).post { interaction.preview(null) }
       pluginEffectsForeground = false
       speechRecognizer.destroy()
       networkStatus.stop()
