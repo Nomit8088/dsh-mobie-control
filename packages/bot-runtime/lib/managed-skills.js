@@ -1,4 +1,4 @@
-import { BOT_SKILL_MAX_LIST_ITEMS, BotError, isSkillInventoryResponse, resolveSkillDependencies, } from "@dsh-mobile/protocol";
+import { BOT_SKILL_MAX_LIST_ITEMS, BotError, botSkillDescriptionPreview, isSkillInventoryResponse, resolveSkillDependencies, } from "@dsh-mobile/protocol";
 import { isSkillAuthorizedForScope, parseSkillMarkdown } from "./skills.js";
 const platform = process.platform === "win32" ? "windows" : process.platform;
 const hostPath = /(?:^|[\s`'"(=<>])(?:[a-z]:[\\/]|\\\\|\/(?!\/)|~\/)|file:\/\/|^\s*#!/im;
@@ -105,7 +105,7 @@ export class BotManagedSkills {
                 missing.push("unknown");
             else if (hosts.length && !hosts.some(host => host.installed))
                 missing.push("not-installed");
-            rows.push({ skillId: item.skillId, slug: item.slug, spaceId, name: item.name, description: item.description, version: item.version,
+            rows.push({ skillId: item.skillId, slug: item.slug, spaceId, name: item.name, description: botSkillDescriptionPreview(item.description), version: item.version,
                 enabled: false, available: missing.length === 0, revision: 0, requiredConnectors: item.requiredConnectors, resources: [],
                 requiresSkills: [], mode: "dispatch", missing, missingConnectors, hosts });
         }
@@ -174,7 +174,7 @@ export class BotManagedSkills {
                     unavailableReason = "connector";
                 if (!unavailableReason)
                     active.set(slug, item);
-                summaries.push({ skillId, slug, spaceId: space.spaceId, name: m.name, description: m.description, version: m.version,
+                summaries.push({ skillId, slug, spaceId: space.spaceId, name: m.name, description: botSkillDescriptionPreview(m.description), version: m.version,
                     enabled, available: !unavailableReason, revision: choices.get(slug)?.revision ?? 0,
                     requiredConnectors: closure?.requiredConnectors ?? m.requiredConnectors, resources: closure?.resources ?? m.resources,
                     requiresSkills: m.requiresSkills, ...(unavailableReason ? { unavailableReason } : {}) });

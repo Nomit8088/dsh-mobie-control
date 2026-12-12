@@ -53,8 +53,9 @@ export class PlatformSkills {
     constructor(store, signing, options = {}) {
         this.store = store;
         this.signing = signing;
-        this.files = new SkillFiles(store.db.location());
         this.library = options.library === true;
+        // A personal library runs only on the owner's computers: local paths in contents are allowed there.
+        this.files = new SkillFiles(store.db.location(), this.library ? { localPaths: true } : {});
     }
     item(who, skillId, minimum = 'use') {
         const row = sqliteGet(this.store, `${selectItem} WHERE s.skill_id=?`, who.accountId, skillId);

@@ -4,7 +4,13 @@ import { lstat, open, opendir, realpath } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { PLATFORM_MAX_HTTP_BODY_BYTES } from './platform.ts';
 import { platformCanonicalJson } from './platform-sign.ts';
-import { isSkillManifest, skillCanonicalDigest, type SkillManifest } from './skill-resources.ts';
+import { isSkillManifest, SKILL_DIRECTORIES, SKILL_ROOT_FILES, skillCanonicalDigest, type SkillManifest } from './skill-resources.ts';
+
+/**
+ * Optional relaxations. `localPaths` accepts local file system paths inside file contents. Only a personal library opts in:
+ * its skills run on the owner's own computers. Credentials, metadata and path names keep the strict rules.
+ */
+export interface SkillBundleRules { localPaths?: boolean }
 
 export const MAX_BUNDLE_BYTES = 8 * 1024 * 1024;
 const MAX_FILE = 1024 * 1024, MAX_TOTAL = 5 * MAX_FILE, MAX_FILES = 256;
@@ -60,23 +66,27 @@ function metadata(text: string) {
 const forbiddenName = /^(?:node_modules|__pycache__|cache|env|cw-env|config|settings|credentials?|secrets?|passwords?|tokens?|id_(?:rsa|ed25519|ecdsa|dsa))(?:[._-]|$)|\.(?:pem|key|p12|pfx|jks|keystore|env|pyc|log|sqlite|db|zip|tar|gz|7z|rar|exe|dll)$/i;
 const localPath = /(?:\b[a-z]:[\\/]|\\\\|~\/|file:\/\/|(?:^|[\s"'`(=：:])\/[^/\s]+\/|\/(?:Users|Volumes|home|root|private|tmp|etc|mnt|opt|var|usr|data|storage|media)\/)/i;
 const credential = /-----BEGIN [\w ]*PRIVATE KEY-----|(?:token|password|passwd|secret|api[_-]?key|authorization)["']?\s*[:=]\s*\S|\bBearer\s+\S+|:\/\/[^/:\s]+:[^/\s]+@|\b(?:gh[pousr]_|github_pat_|sk-|AKIA)[\w-]{12,}/i;
-export function assertSkillText(text: string): void {
+export function assertSkillText(text: string, rules: SkillBundleRules = {}): void {
   check(typeof text === 'string' && !/[\x00-\x08\x0b-\x0c\x0e-\x1f\x7f]/.test(text), 'content');
   const normalized = text.normalize('NFKC');
-  check(!localPath.test(normalized) && !credential.test(normalized), 'sensitive');
+  check((rules.localPaths === true || !localPath.test(normalized)) && !credential.test(normalized), 'sensitive');
 }
-function textFile(data: Buffer) {
+/** Whether text contains a local file system path under the strict rule. For notices only. */
+export function skillTextHasLocalPath(text: string): boolean {
+  return typeof text === 'string' && localPath.test(text.normalize('NFKC'));
+}
+function textFile(data: Buffer, rules: SkillBundleRules = {}) {
   const text = data.toString('utf8');
   check(Buffer.from(text).equals(data), 'content');
-  assertSkillText(text);
+  assertSkillText(text, rules);
   return text;
 }
 function safePath(path: string, directory: boolean) {
   check(Buffer.byteLength(path) <= 240 && path.normalize('NFC') === path, 'path');
   const parts = path.split('/');
   check(parts.length <= 8, 'path');
-  if (!directory && (path === 'SKILL.md' || path === metadataPath)) return;
-  check(['references', 'scripts', 'templates'].includes(parts[0]) && (directory || parts.length > 1), 'path');
+  if (!directory && (SKILL_ROOT_FILES as readonly string[]).includes(path)) return;
+  check((SKILL_DIRECTORIES as readonly string[]).includes(parts[0]!) && (directory || parts.length > 1), 'path');
   for (const segment of parts) {
     const part = segment.normalize('NFKC');
     assertSkillText(part);
@@ -95,7 +105,7 @@ function encode(manifest: SkillManifest, contents: string[]) {
   return bytes;
 }
 
-function describe(paths: string[], contents: string[]): SkillManifest {
+function describe(paths: string[], contents: string[], rules: SkillBundleRules = {}): SkillManifest {
   check(paths.length <= MAX_FILES && contents.length === paths.length, 'too-large');
   const names = new Map<string, string>();
   let total = 0, fields: Record<string, unknown> | undefined;
@@ -114,7 +124,7 @@ function describe(paths: string[], contents: string[]): SkillManifest {
     total += data.length;
     check(data.toString('base64url') === value, 'content');
     check(data.length <= limit(path) && total <= MAX_TOTAL, 'too-large');
-    const text = textFile(data);
+    const text = textFile(data, path === metadataPath ? {} : rules);
     if (path === 'SKILL.md') check(text.trim(), 'manifest');
     if (path === metadataPath) fields = metadata(text);
     return { path, bytes: data.length, digest: sha(data) };
@@ -127,18 +137,18 @@ function describe(paths: string[], contents: string[]): SkillManifest {
   return manifest;
 }
 
-export function verifySkillBundle(bytes: Buffer) {
-  const { contents, ...facts } = readBundle(bytes);
+export function verifySkillBundle(bytes: Buffer, rules: SkillBundleRules = {}) {
+  const { contents, ...facts } = readBundle(bytes, rules);
   return facts;
 }
 
 /** Verified file bytes in manifest order. Callers write them only below their own staging directory. */
-export function unpackSkillBundle(bytes: Buffer) {
-  const { contents, ...facts } = readBundle(bytes);
+export function unpackSkillBundle(bytes: Buffer, rules: SkillBundleRules = {}) {
+  const { contents, ...facts } = readBundle(bytes, rules);
   return { ...facts, files: facts.manifest.files.map((file, i) => ({ path: file.path, data: Buffer.from(contents[i]!, 'base64url') })) };
 }
 
-function readBundle(bytes: Buffer) {
+function readBundle(bytes: Buffer, rules: SkillBundleRules = {}) {
   check(Buffer.isBuffer(bytes) && bytes.length <= MAX_BUNDLE_BYTES);
   // Bound the large array before parsing any JSON. Canonical base64url strings never contain quotes.
   const wire = bytes.toString('utf8'), prefix = '{"contents":["', separator = '"],"manifest":';
@@ -151,21 +161,23 @@ function readBundle(bytes: Buffer) {
   const manifest = describe(supplied.files.map((file: unknown) => {
     check(file && typeof file === 'object' && 'path' in file && typeof file.path === 'string');
     return file.path;
-  }), contents);
+  }), contents, rules);
   // Exact reconstruction rejects duplicate keys, trailing data, undeclared fields and forged file descriptors.
   check(encode(manifest, contents).equals(bytes));
   return { manifest, manifestDigest: skillCanonicalDigest(manifest), treeDigest: skillCanonicalDigest(manifest.files), bundleDigest: sha(bytes), contents };
 }
 
-export interface SkillPackOptions {
-  /** Local editor or OS metadata names to leave out, e.g. `.DS_Store`. Never applied to release trees. */
+export interface SkillPackOptions extends SkillBundleRules {
+  /** Local editor or OS metadata file names to leave out, e.g. `.DS_Store`. Never applied to release trees. */
   ignore?(name: string): boolean;
+  /** Local cache directory names to leave out with their contents, e.g. `__pycache__`. Never applied to release trees. */
+  ignoreDirectory?(name: string): boolean;
 }
 export async function packSkillBundle(root: string, options: SkillPackOptions = {}): Promise<Buffer> {
   try {
     const entries = await readDirectory(root, options);
     const paths = [...entries.keys()].sort(), contents = paths.map(path => entries.get(path)!);
-    return encode(describe(paths, contents), contents);
+    return encode(describe(paths, contents, options), contents);
   } catch (error) { rethrow(error); }
 }
 
@@ -186,19 +198,19 @@ export async function readSkillDirectory(root: string, options: SkillPackOptions
       const data = Buffer.from(entries.get(path)!, 'base64url');
       safePath(path, false);
       check(data.length <= limit(path), 'too-large');
-      textFile(data);
+      textFile(data, options);
       return { path, data };
     });
   } catch (error) { rethrow(error); }
 }
 
 /** Canonical bundle for in-memory files, e.g. after Gateway rewrites `manifest.yaml`. Same checks as a packed folder. */
-export function packSkillFiles(files: readonly SkillFileData[]): Buffer {
+export function packSkillFiles(files: readonly SkillFileData[], rules: SkillBundleRules = {}): Buffer {
   check(Array.isArray(files) && files.length <= MAX_FILES, 'too-large');
   const sorted = [...files].sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
   check(sorted.every((file, i) => typeof file?.path === 'string' && Buffer.isBuffer(file.data) && (!i || sorted[i - 1]!.path !== file.path)), 'path');
   const contents = sorted.map(file => file.data.toString('base64url'));
-  return encode(describe(sorted.map(file => file.path), contents), contents);
+  return encode(describe(sorted.map(file => file.path), contents, rules), contents);
 }
 
 /** `manifest.yaml` text for the given v1 fields, as canonical JSON. Rejects anything the verifier would not read back. */
@@ -227,6 +239,7 @@ async function readDirectory(root: string, options: SkillPackOptions): Promise<M
       const path = dir ? `${dir}/${name}` : name;
       const absolute = join(base, path);
       if (!entry.isDirectory() && !entry.isSymbolicLink() && options.ignore?.(name)) continue;
+      if (entry.isDirectory() && options.ignoreDirectory?.(name)) continue;
       check(!entry.isSymbolicLink(), 'link');
       safePath(path, entry.isDirectory());
       if (entry.isDirectory()) {

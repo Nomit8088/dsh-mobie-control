@@ -11,7 +11,10 @@ import { join, relative } from 'node:path';
 import {
   CAP_RESOURCES_V1, CAP_SKILL_LIBRARY_V1, PLATFORM_KEYSET_FRESHNESS_MS, SKILL_LIBRARY_HEADER, skillSigningBytes,
 } from '@dsh-mobile/protocol';
-import { packSkillFiles, readSkillDirectory, skillManifestText, verifySkillBundle } from '@dsh-mobile/protocol/skill-bundle';
+import { packSkillFiles, readSkillDirectory, skillManifestText, unpackSkillBundle, verifySkillBundle } from '@dsh-mobile/protocol/skill-bundle';
+
+/** The library Gateway and hosts accept local paths in file contents. */
+const LIBRARY = { localPaths: true };
 import { testRoot, trustLeaf } from './trust-fixture.mjs';
 import { HostSkillLibrary, SkillSyncTool, resolveSkillLibraryConfig, SKILL_SYNC_TOOL } from '../src/platform-skill-library.ts';
 import { PlatformPlane } from '../src/platform-plane.ts';
@@ -91,8 +94,8 @@ function gateway() {
   };
   g.trust = () => ({ issuer, keyset, time: { trusted: true, now: Date.now(), lastTrustedNow: 0 }, verify: verifyRaw });
   g.release = (skillId, files, manifest) => {
-    const bytes = packSkillFiles([...files, { path: 'manifest.yaml', data: Buffer.from(skillManifestText(manifest)) }]);
-    const facts = verifySkillBundle(bytes);
+    const bytes = packSkillFiles([...files, { path: 'manifest.yaml', data: Buffer.from(skillManifestText(manifest)) }], LIBRARY);
+    const facts = verifySkillBundle(bytes, LIBRARY);
     const release = { skillId, releaseId: `release_${hex()}`, version: manifest.version, createdAt: Date.now(), bytes: bytes.length, data: bytes,
       manifest: facts.manifest, manifestDigest: facts.manifestDigest, bundleDigest: facts.bundleDigest, treeDigest: facts.treeDigest };
     const skill = g.skills.get(skillId);
@@ -109,9 +112,10 @@ function gateway() {
     return delivery;
   };
   /** A version made on another computer and published to all of the owner's hosts. */
-  g.remote = (skillId, body) => {
+  g.remote = (skillId, body, { keep = false } = {}) => {
     const skill = g.skills.get(skillId);
     const files = [{ path: 'SKILL.md', data: Buffer.from(`---\nname: ${skill.slug}\ndescription: Synthetic library skill\n---\n\n${body}`) }];
+    if (keep) files.push(...unpackSkillBundle(skill.current.data, LIBRARY).files.filter(f => f.path !== 'SKILL.md' && f.path !== 'manifest.yaml'));
     const release = g.release(skillId, files, { ...stripFiles(skill.current.manifest), version: `remote.${g.revision + 1}` });
     g.deliver(skillId);
     return release;
@@ -168,7 +172,7 @@ function gateway() {
     }
     const upload = g.uploads.get(data.uploadId);
     const bytes = Buffer.concat(upload.parts);
-    const facts = verifySkillBundle(bytes);
+    const facts = verifySkillBundle(bytes, LIBRARY);
     let skillId = upload.begin.skillId;
     if (!skillId) {
       const { newSkill } = upload.begin;
@@ -225,7 +229,7 @@ function gateway() {
     }
     if (method === 'review') {
       const candidate = skill.candidates.find(c => c.candidateId === data.candidateId);
-      const facts = verifySkillBundle(candidate.bytes);
+      const facts = verifySkillBundle(candidate.bytes, LIBRARY);
       const contents = JSON.parse(candidate.bytes.toString('utf8')).contents;
       const release = g.release(skill.skillId, facts.manifest.files.map((file, i) => ({ path: file.path, data: Buffer.from(contents[i], 'base64url') }))
         .filter(file => file.path !== 'manifest.yaml'), stripFiles(facts.manifest));
@@ -379,7 +383,10 @@ test('a linked user root is resolved once; an unmounted or replaced root pauses 
 test('scan classifies one-level skill folders without paths or contents', async t => {
   const s = setup(t);
   writeSkill(s.real, 'alpha', { files: { 'references/notes.md': 'Plain reference.\n' }, disable: true });
-  writeSkill(s.real, 'leaky', { body: 'Open /Users/someone/private/notes before use.\n' });
+  writeSkill(s.real, 'leaky', { body: 'Use token: abcdef123 for the call.\n' });
+  writeSkill(s.real, 'localpath', { body: 'Open /Users/someone/private/notes before use.\n' });
+  writeSkill(s.real, 'longdesc', { description: 'd'.repeat(1024) });
+  writeSkill(s.real, 'toolong', { description: 'd'.repeat(1025) });
   writeSkill(s.real, 'strayfile', { files: { 'notes.txt': 'Not in an allowed folder.\n' } });
   writeSkill(s.real, 'huge', { files: { 'references/big.md': 'x'.repeat(1024 * 1024 + 1) } });
   writeSkill(s.real, 'renamed', { name: 'other-name' });
@@ -396,8 +403,11 @@ test('scan classifies one-level skill folders without paths or contents', async 
   const before = snapshot(s.real);
   await s.lib.sync();
   const view = Object.fromEntries(s.lib.status().skills.map(item => [item.slug, item.status === 'candidate' ? 'ok' : item.reason]));
-  assert.deepEqual(view, { alpha: 'ok', binary: 'unreadable', huge: 'too-large', leaky: 'sensitive', linked: 'link', packaged: 'manifest',
-    renamed: 'manifest', strayfile: 'path' });
+  assert.deepEqual(view, { alpha: 'ok', binary: 'unreadable', huge: 'too-large', leaky: 'sensitive', linked: 'link', localpath: 'ok',
+    longdesc: 'ok', packaged: 'manifest', renamed: 'manifest', strayfile: 'path', toolong: 'manifest' });
+  // Local paths are a notice in a personal library, never a rejection. Credentials stay rejected.
+  assert.equal(statusOf(s.lib, 'localpath').notice, 'local-path');
+  assert.equal(statusOf(s.lib, 'alpha').notice, undefined);
   assert.equal(statusOf(s.lib, 'alpha').modelInvocable, false);
   const text = JSON.stringify(s.lib.status());
   assert.ok(!text.includes(s.base) && !text.includes('Synthetic instructions') && !text.includes('notes'));
@@ -408,6 +418,30 @@ test('scan classifies one-level skill folders without paths or contents', async 
 });
 
 // ---- takeover -----------------------------------------------------------------------------------------------------
+
+test('agents/, assets/, README.md and local paths are managed; caches and editor files stay local and survive landing', async t => {
+  const s = setup(t);
+  writeSkill(s.real, 'tooling', { body: 'Run C:\\work\\tool or /Volumes/EXT/tool.\n', files: {
+    'README.md': 'Readme.\n', 'agents/openai.yaml': 'display: Tooling\n', 'assets/icon.svg': '<svg/>\n', 'scripts/run.py': 'print(1)\n',
+    'scripts/__pycache__/run.cpython-315.pyc': 'cache', '.gitignore': '__pycache__/\n', '.pytest_cache/README.md': 'cache' } });
+  await s.lib.sync();
+  assert.equal(statusOf(s.lib, 'tooling').status, 'candidate');
+  assert.equal(statusOf(s.lib, 'tooling').notice, 'local-path');
+  await takeover(s);
+  await s.lib.sync();
+  const skillId = statusOf(s.lib, 'tooling').skillId;
+  const sent = verifySkillBundle(Buffer.concat(s.gw.uploads.values().next().value.parts), { localPaths: true });
+  assert.deepEqual(sent.manifest.files.map(f => f.path),
+    ['README.md', 'SKILL.md', 'agents/openai.yaml', 'assets/icon.svg', 'manifest.yaml', 'scripts/run.py']);
+  // A new version from another computer replaces the folder; local-only files are carried over unchanged.
+  s.gw.remote(skillId, 'Version two at /Users/someone/tool.\n', { keep: true });
+  await s.lib.sync();
+  assert.match(readFileSync(join(s.real, 'tooling', 'SKILL.md'), 'utf8'), /Version two/);
+  assert.equal(readFileSync(join(s.real, 'tooling', '.gitignore'), 'utf8'), '__pycache__/\n');
+  assert.equal(readFileSync(join(s.real, 'tooling', 'scripts', '__pycache__', 'run.cpython-315.pyc'), 'utf8'), 'cache');
+  assert.equal(readFileSync(join(s.real, 'tooling', '.pytest_cache', 'README.md'), 'utf8'), 'cache');
+  assert.equal(statusOf(s.lib, 'tooling').status, 'synced');
+});
 
 test('takeover requires an approved confirm, verifies a full backup, then imports only eligible skills', async t => {
   const s = setup(t, { link: true });

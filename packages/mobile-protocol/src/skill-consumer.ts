@@ -8,7 +8,7 @@ import { join, resolve, sep } from 'node:path';
 import { platformExact, platformInteger } from './platform.ts';
 import { platformCanonicalJson as json } from './platform-sign.ts';
 import type { PlatformResult } from './platform.ts';
-import { packSkillBundle, unpackSkillBundle, verifySkillBundle } from './skill-bundle.ts';
+import { packSkillBundle, unpackSkillBundle, verifySkillBundle, type SkillBundleRules } from './skill-bundle.ts';
 import {
   CAP_RESOURCES_V1, isSkillResourceId, isSkillStatus, resolveSkillDependencies, SKILL_MAX_CHUNK_BYTES,
   type SkillManifest, type SkillOwnerKind, type SkillReport, type SkillRequestMap, type SkillTarget,
@@ -32,6 +32,8 @@ export interface SkillConsumerOptions {
   root: string;
   /** False when the root must already exist, e.g. an operator-chosen directory on a removable volume. Default true. */
   createRoot?: boolean;
+  /** Package rule relaxations for this consumer. Only a personal library host accepts local paths. Default strict. */
+  bundleRules?: SkillBundleRules;
   targetId: string;
   kind: SkillTarget['targetKind'];
   capabilities(): readonly string[];
@@ -269,8 +271,9 @@ export class SkillConsumer {
   /** Re-derive every fact from disk. The repacked bytes must equal the signed transport bundle. */
   private async read(entry: InstallEntry): Promise<ManagedSkill> {
     const directory = this.path('releases', entry.delivery.deliveryId);
-    const bytes = await packSkillBundle(directory);
-    const facts = verifySkillBundle(bytes);
+    const rules = this.options.bundleRules ?? {};
+    const bytes = await packSkillBundle(directory, rules);
+    const facts = verifySkillBundle(bytes, rules);
     const { delivery } = entry;
     if (facts.treeDigest !== delivery.treeDigest || facts.manifestDigest !== delivery.manifestDigest
       || facts.bundleDigest !== delivery.bundleDigest || bytes.length !== delivery.bytes) throw new Failure('digest-mismatch');
@@ -520,7 +523,7 @@ export class SkillConsumer {
       return this.download(entry);
     }
     let facts;
-    try { facts = unpackSkillBundle(data); } catch { throw new Failure('invalid-bundle'); }
+    try { facts = unpackSkillBundle(data, this.options.bundleRules); } catch { throw new Failure('invalid-bundle'); }
     if (facts.manifestDigest !== entry.delivery.manifestDigest || facts.treeDigest !== entry.delivery.treeDigest) throw new Failure('digest-mismatch');
     Object.assign(entry, { phase: 'downloaded', slug: facts.manifest.slug });
     await this.save();
@@ -531,7 +534,7 @@ export class SkillConsumer {
     const { deliveryId } = entry.delivery;
     const bundle = this.path('staging', `${deliveryId}.bundle`);
     let facts;
-    try { facts = unpackSkillBundle(await readFile(bundle)); } catch {
+    try { facts = unpackSkillBundle(await readFile(bundle), this.options.bundleRules); } catch {
       // The verified bundle vanished. Restart from a clean download.
       Object.assign(entry, { phase: 'downloading' });
       await this.save();

@@ -58,11 +58,17 @@ export interface SkillManifest extends SkillMetadata {
     modelInvocable: boolean;
     files: SkillFile[];
 }
+/** Skill manifest descriptions follow DSH, which has no Bot display limit. Bot frames show at most 320 characters. */
+export declare const SKILL_MAX_DESCRIPTION = 1024;
+export declare function isSkillDescription(v: unknown): v is string;
 export declare function isSkillResourceName(v: unknown): v is string;
 export declare function isSkillGrant(v: unknown): v is SkillGrant;
 export declare function isSkillTarget(v: unknown): v is SkillTarget;
 export declare function isSkillNew(v: unknown): v is SkillNew;
 export declare function isSkillVersion(v: unknown): v is string;
+/** Top-level files and directories a skill bundle may carry. Shared by the manifest check and the packer. */
+export declare const SKILL_ROOT_FILES: readonly ["SKILL.md", "manifest.yaml", "README.md"];
+export declare const SKILL_DIRECTORIES: readonly ["references", "templates", "scripts", "agents", "assets"];
 export declare function isSkillManifest(v: unknown): v is SkillManifest;
 export interface SkillDependencyContext {
     executor: SkillManifest['executors'][number];

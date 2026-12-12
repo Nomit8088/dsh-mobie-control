@@ -45,6 +45,11 @@ export function isBotSkillDescription(value) {
         [...value].length <= BOT_SKILL_MAX_DESCRIPTION &&
         !SINGLE_LINE_CONTROL_RE.test(value));
 }
+/** First 320 characters of a longer skill description, for Bot frames and the prompt catalog. */
+export function botSkillDescriptionPreview(value) {
+    const chars = [...value];
+    return chars.length <= BOT_SKILL_MAX_DESCRIPTION ? value : chars.slice(0, BOT_SKILL_MAX_DESCRIPTION).join("");
+}
 export function isBotSkillContent(value) {
     if (typeof value !== "string" || value.trim().length === 0)
         return false;

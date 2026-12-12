@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- 受管技能描述可达 1024 个字符，节点在受管摘要、Bot 发起状态行和提示词目录中截取前 320 个字符。
+
+- 共享包校验接受顶层 `README.md` 与 `agents/`、`assets/` 目录。节点仍拒绝内容含本机路径的包。
+
 - 个人技能库模式：每轮受管技能同步后调用 Gateway 节点通道 `inventory`，结果缓存在内存，旧 Gateway 或任何失败都记为未知，不影响技能同步。新增可选能力 `bot/v1/managed-skills-dispatch`（须同时协商 `bot/v1/managed-skills`）。协商后受管技能列表追加「Bot 发起、电脑执行」状态行，列出缺少的连接器、未分配 DSH 电脑、电脑未安装或状态未知。这类行始终关闭且无开关，写入返回 `permission/denied`，不进入提示词目录，不挂工具。未协商的连接列表不变。[受管技能](../../docs/bot/architecture.md#受管技能)
 
 - 共享消费端随 protocol 更新。节点数据目录丢失后补装一次当前已授权的受管技能，Gateway 拒绝计划时立即停止投影。本机卸载和下架在状态丢失后仍然有效。[受管技能](../../docs/bot/architecture.md#受管技能)

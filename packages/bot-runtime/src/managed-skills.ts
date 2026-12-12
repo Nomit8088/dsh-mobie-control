@@ -1,5 +1,5 @@
 import {
-  BOT_SKILL_MAX_LIST_ITEMS, BotError, isSkillInventoryResponse, resolveSkillDependencies,
+  BOT_SKILL_MAX_LIST_ITEMS, BotError, botSkillDescriptionPreview, isSkillInventoryResponse, resolveSkillDependencies,
   type BotManagedSkillHost, type BotManagedSkillMissing, type BotManagedSkillSetArgs, type BotManagedSkillSummary,
   type SkillInventoryItem, type SkillManifest, type SkillTarget,
 } from "@dsh-mobile/protocol";
@@ -119,7 +119,7 @@ export class BotManagedSkills {
       if (!hosts.length) missing.push("dsh-host");
       if (state === "unknown") missing.push("unknown");
       else if (hosts.length && !hosts.some(host => host.installed)) missing.push("not-installed");
-      rows.push({ skillId: item.skillId, slug: item.slug, spaceId, name: item.name, description: item.description, version: item.version,
+      rows.push({ skillId: item.skillId, slug: item.slug, spaceId, name: item.name, description: botSkillDescriptionPreview(item.description), version: item.version,
         enabled: false, available: missing.length === 0, revision: 0, requiredConnectors: item.requiredConnectors, resources: [],
         requiresSkills: [], mode: "dispatch", missing, missingConnectors, hosts });
     }
@@ -175,7 +175,7 @@ export class BotManagedSkills {
       else if (closure.resources.some(id => !space.resources.includes(id))) unavailableReason = "resource";
       else if (!isSkillAuthorizedForScope(closure.requiredConnectors, ctx) || closure.requiredConnectors.some(id => !ctx.managedConnector?.(id))) unavailableReason = "connector";
       if (!unavailableReason) active.set(slug, item);
-      summaries.push({ skillId, slug, spaceId: space.spaceId, name: m.name, description: m.description, version: m.version,
+      summaries.push({ skillId, slug, spaceId: space.spaceId, name: m.name, description: botSkillDescriptionPreview(m.description), version: m.version,
         enabled, available: !unavailableReason, revision: choices.get(slug)?.revision ?? 0,
         requiredConnectors: closure?.requiredConnectors ?? m.requiredConnectors, resources: closure?.resources ?? m.resources,
         requiresSkills: m.requiresSkills, ...(unavailableReason ? { unavailableReason } : {}) });

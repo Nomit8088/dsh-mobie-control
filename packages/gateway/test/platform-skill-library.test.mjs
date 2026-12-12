@@ -122,7 +122,7 @@ function fixture(t, library = true) {
     return { preview, result: await f.run(actor, method, { ...input, operationId: operationId(), expectedRevision, confirmationId: preview.confirmationId }) };
   };
   let packs = 0;
-  f.pack = async ({ slug, version = '1.0.0', body = 'Synthetic content', files = {}, fields = {} }) => {
+  f.pack = async ({ slug, version = '1.0.0', body = 'Synthetic content', files = {}, fields = {}, rules = {} }) => {
     const source = join(dir, `pack-${packs++}`);
     mkdirSync(source);
     writeFileSync(join(source, 'SKILL.md'), body);
@@ -132,12 +132,12 @@ function fixture(t, library = true) {
     }
     writeFileSync(join(source, 'manifest.yaml'), JSON.stringify({ slug, name: slug, description: 'Synthetic fixture', version, schema: 1,
       executors: ['dsh'], requiredConnectors: [], requiresSkills: [], resources: [], modelInvocable: true, platforms: ['darwin'], ...fields }));
-    return packSkillBundle(source);
+    return packSkillBundle(source, rules);
   };
   /** Bridge upload: first import with `newSkill`, later edits with `skillId` and an optional baseline. */
   f.upload = async (target, { skillId, baseReleaseId, ...pack }) => {
     const bytes = await f.pack(pack);
-    const { manifest, manifestDigest, bundleDigest } = verifySkillBundle(bytes);
+    const { manifest, manifestDigest, bundleDigest } = verifySkillBundle(bytes, pack.rules);
     const actor = f.hostActor(target);
     const begin = await f.run(actor, 'begin', { operationId: operationId(), expectedRevision: 0, totalBytes: bytes.length, bundleDigest,
       ...(skillId ? { skillId } : { newSkill: { slug: pack.slug, name: manifest.name, description: manifest.description, ownerKind: 'personal',
@@ -265,6 +265,28 @@ test('library uploads auto-publish: first import reaches every eligible host, ed
   // The stored receipt reports the publication, so a lost response is reconciled without a second release.
   const status = await f.run(f.hostActor(f.hostA), 'status', { method: 'candidate', operationId: operationId() });
   assert.deepEqual(status, { state: 'unknown' });
+});
+
+test('library package rules: agents/, assets/, README.md and local paths publish; Bot kinds and the strict Gateway still refuse local paths', async t => {
+  const local = { localPaths: true };
+  const files = { 'README.md': 'Readme\n', 'agents/openai.yaml': 'display: x\n', 'assets/a.svg': '<svg/>\n', 'scripts/run.py': 'open("/Users/me/x")\n' };
+  const f = fixture(t), { alice, nodeTarget } = f;
+  const first = await f.upload(f.hostA, { slug: 'tooling', body: 'Run from /Volumes/EXT/tool\n', files, rules: local });
+  assert.equal(first.state, 'published');
+  const [onB] = await f.apply(f.hostB);
+  assert.equal(onB.releaseId, first.releaseId);
+  const download = await f.pull(f.hostB, 'download', { deliveryId: onB.deliveryId, releaseId: onB.releaseId, offset: 0, length: 32768 });
+  assert.ok(download.bytes);
+  // A Bot executor needs plain text: adding it to a skill with local paths is refused, so is an upload that declares it.
+  const item = await f.item(alice, first.skillId);
+  await assert.rejects(f.run(alice, 'preview', { operationId: operationId(), expectedRevision: item.revision, action: 'kind',
+    change: { skillId: first.skillId, executors: ['bot', 'dsh'], bots: [nodeTarget] } }), denied);
+  await assert.rejects(f.upload(f.hostA, { slug: 'botty', body: 'See /Users/me\n', fields: { executors: ['bot', 'dsh'] }, rules: local }), invalid);
+  // New directories are part of the package format everywhere; local paths are not, without library mode.
+  const strict = fixture(t, false);
+  const plain = await strict.upload(strict.hostA, { slug: 'plain', files: { 'README.md': 'Readme\n', 'agents/a.yaml': 'x: 1\n' } });
+  assert.equal(plain.state, 'pending');
+  await assert.rejects(strict.upload(strict.hostA, { slug: 'leaky', body: 'Run from /Volumes/EXT/tool\n', rules: local }), invalid);
 });
 
 test('identical content is already published and a stale concurrent edit stays as a retrievable conflict', async t => {

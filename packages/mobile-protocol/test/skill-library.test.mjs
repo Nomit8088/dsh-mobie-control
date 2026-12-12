@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import * as p from '../src/index.ts';
-import { packSkillFiles, readSkillDirectory, skillManifestText, verifySkillBundle } from '../src/skill-bundle.ts';
+import { packSkillFiles, readSkillDirectory, skillManifestText, skillTextHasLocalPath, unpackSkillBundle, verifySkillBundle } from '../src/skill-bundle.ts';
 
 const id = kind => `${kind}_${'a'.repeat(32)}`;
 const accountId = `acc_${'A'.repeat(22)}`;
@@ -159,13 +159,79 @@ test('a DSH-native folder packs with a generated manifest that the verifier read
   assert.throws(() => skillManifestText({ ...fields, extra: 1 }), e => p.skillBundleReason?.(e) === 'manifest' || /Invalid/.test(e.message));
 });
 
+test('package format allows agents/, assets/ and a top-level README.md; other directories stay rejected', async t => {
+  const reason = async promise => { try { await promise; return 'ok'; } catch (error) { return error.reason; } };
+  const root = await folder(t, { 'SKILL.md': '# A\n', 'README.md': 'Readme\n', 'agents/openai.yaml': 'x: 1\n', 'assets/a.svg': '<svg/>\n' });
+  const files = await readSkillDirectory(root);
+  assert.deepEqual(files.map(f => f.path), ['README.md', 'SKILL.md', 'agents/openai.yaml', 'assets/a.svg']);
+  const bundle = packSkillFiles([...files, { path: 'manifest.yaml', data: Buffer.from(skillManifestText(fields)) }]);
+  assert.deepEqual(verifySkillBundle(bundle).manifest.files.map(f => f.path),
+    ['README.md', 'SKILL.md', 'agents/openai.yaml', 'assets/a.svg', 'manifest.yaml']);
+  assert.ok(p.isSkillManifest({ ...fields, files: ['README.md', 'SKILL.md', 'agents/a.md', 'assets/b.svg', 'manifest.yaml']
+    .map(path => ({ path, bytes: 1, digest: '1'.repeat(64) })) }));
+  for (const bad of ['NOTES.md', 'agents', 'state/x.yml', 'docs/README.md']) {
+    assert.equal(p.isSkillManifest({ ...fields, files: ['SKILL.md', 'manifest.yaml', bad].sort()
+      .map(path => ({ path, bytes: 1, digest: '1'.repeat(64) })) }), false, bad);
+  }
+  assert.equal(await reason(readSkillDirectory(await folder(t, { 'SKILL.md': '# A\n', 'state/x.yml': 'x' }))), 'path');
+  assert.equal(await reason(readSkillDirectory(await folder(t, { 'SKILL.md': '# A\n', 'docs/README.md': 'x' }))), 'path');
+});
+
+test('skill descriptions may reach 1024 characters; Bot frames keep their 320 limit', () => {
+  assert.equal(p.SKILL_MAX_DESCRIPTION, 1024);
+  const long = 'd'.repeat(1024), files = ['SKILL.md', 'manifest.yaml'].map(path => ({ path, bytes: 1, digest: '1'.repeat(64) }));
+  assert.ok(p.isSkillManifest({ ...fields, description: long, files }));
+  assert.equal(p.isSkillManifest({ ...fields, description: long + 'd', files }), false);
+  assert.equal(p.isSkillManifest({ ...fields, description: 'a\u0000b', files }), false);
+  assert.ok(skillManifestText({ ...fields, description: long }));
+  const summary = { slug: 'demo', name: 'Demo', description: long, ownerKind: 'personal', ownerId: accountId, skillId, revision: 1, publishMode: 'auto' };
+  assert.equal(p.isSkillListResponse({ items: [summary] }), true);
+  assert.equal(p.isSkillInventoryResponse({ items: [{ skillId, accountId, slug: 'demo', name: 'Demo', description: long, version: 'p.1',
+    requiredConnectors: [], bots: [], hosts: [] }] }), true);
+  assert.equal(p.isSkillNew({ slug: 'demo', name: 'Demo', description: long, ownerKind: 'personal', ownerId: accountId, targets: [] }), true);
+  // Bot frames are unchanged: a node truncates before projecting.
+  const row = { skillId, spaceId: id('space'), slug: 'demo', name: 'Demo', description: 'd'.repeat(321), version: 'p.1',
+    requiresSkills: [], requiredConnectors: [], resources: [], enabled: false, revision: 0, available: false };
+  assert.equal(p.parseBotManagedSkillListResponse({ skills: [row] }), null);
+  assert.equal(p.botSkillDescriptionPreview('d'.repeat(1024)).length, 320);
+  assert.equal(p.botSkillDescriptionPreview('short'), 'short');
+  assert.equal([...p.botSkillDescriptionPreview('字'.repeat(400))].length, 320);
+});
+
+test('local paths in file contents are allowed only when the caller opts in; credentials never are', async t => {
+  const reason = async promise => { try { await promise; return 'ok'; } catch (error) { return error.reason; } };
+  const local = await folder(t, { 'SKILL.md': 'Run from /Users/me/project\n', 'references/a.md': 'C:\\work\\x\n' });
+  assert.equal(await reason(readSkillDirectory(local)), 'sensitive');
+  const files = await readSkillDirectory(local, { localPaths: true });
+  assert.equal(skillTextHasLocalPath('see /Volumes/EXT/x'), true);
+  assert.equal(skillTextHasLocalPath('plain text'), false);
+  const manifest = { path: 'manifest.yaml', data: Buffer.from(skillManifestText(fields)) };
+  assert.throws(() => packSkillFiles([...files, manifest]), e => e.reason === 'sensitive');
+  const bundle = packSkillFiles([...files, manifest], { localPaths: true });
+  assert.throws(() => verifySkillBundle(bundle), e => e.reason === 'sensitive');
+  assert.ok(verifySkillBundle(bundle, { localPaths: true }).manifest);
+  assert.throws(() => unpackSkillBundle(bundle), e => e.reason === 'sensitive');
+  assert.equal(unpackSkillBundle(bundle, { localPaths: true }).files.length, 3);
+  // Credentials, metadata and path names keep the strict rules.
+  assert.equal(await reason(readSkillDirectory(await folder(t, { 'SKILL.md': 'token: abcdef\n' }), { localPaths: true })), 'sensitive');
+  assert.throws(() => skillManifestText({ ...fields, description: 'at /Users/me' }));
+  // Cache directories and editor files can be skipped by name before any rule applies.
+  const cached = await folder(t, { 'SKILL.md': '# A\n', 'scripts/a.py': 'print(1)\n', 'scripts/__pycache__/a.cpython-315.pyc': 'x', '.gitignore': 'x' });
+  assert.ok(['sensitive', 'path'].includes(await reason(readSkillDirectory(cached))));
+  const kept = await readSkillDirectory(cached, { ignore: name => name === '.gitignore' || name.endsWith('.pyc'),
+    ignoreDirectory: name => name === '__pycache__' });
+  // The file predicate never skips a directory.
+  assert.equal(await reason(readSkillDirectory(cached, { ignore: name => name === '.gitignore' || name.endsWith('.pyc') || name === '__pycache__' })), 'sensitive');
+  assert.deepEqual(kept.map(f => f.path), ['SKILL.md', 'scripts/a.py']);
+});
+
 test('directory reads keep the package rules: links, paths, sensitive text and a missing manifest are rejected', async t => {
   const reason = async promise => { try { await promise; return 'ok'; } catch (error) { return error.reason; } };
   const outside = await folder(t, { 'x.md': 'x' });
   const linked = await folder(t, { 'SKILL.md': '# A\n' });
   await symlink(join(outside, 'x.md'), join(linked, 'references'));
   assert.equal(await reason(readSkillDirectory(linked)), 'link');
-  assert.equal(await reason(readSkillDirectory(await folder(t, { 'SKILL.md': '# A\n', 'agents/x.md': 'x' }))), 'path');
+  assert.equal(await reason(readSkillDirectory(await folder(t, { 'SKILL.md': '# A\n', 'docs/x.md': 'x' }))), 'path');
   assert.equal(await reason(readSkillDirectory(await folder(t, { 'SKILL.md': 'see /Users/me/notes\n' }))), 'sensitive');
   const files = await readSkillDirectory(await folder(t, { 'SKILL.md': '# A\n' }));
   assert.throws(() => packSkillFiles(files), e => e.reason === 'manifest' || e.reason === 'invalid');

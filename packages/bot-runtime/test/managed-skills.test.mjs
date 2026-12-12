@@ -115,6 +115,18 @@ test("stable choice survives restart and disabled entries cannot fall back to a 
   assert.equal(reopened.managed.list(ctx)[0].revision, 0);
 });
 
+test("long skill descriptions are cut to the Bot limit in summaries, dispatch rows and the prompt catalog", t => {
+  const long = "长".repeat(1024);
+  const inventory = { state: "ok", items: [{ skillId: id(9), accountId: space.accountId, slug: "remote", name: "remote", description: long,
+    version: "p.1", requiredConnectors: [], bots: [{ botId: space.botId, spaceId: space.spaceId }], hosts: [] }] };
+  const source = { inventory: () => inventory, hosts: () => [] };
+  const { ctx, skills, managed } = setup(t, [fixture(1, "verbose", { description: long })], source);
+  const list = managed.list({ ...ctx, managedDispatch: true });
+  assert.ok(parseBotManagedSkillListResponse({ skills: list }));
+  for (const row of list) assert.equal([...row.description].length, 320);
+  assert.equal([...skills.getPromptCatalog(ctx, [])[0].description].length, 320);
+});
+
 const hostId = n => `h_${String(n).repeat(32).slice(0, 32)}`;
 function dispatchItem(n, slug, patch = {}) {
   return { skillId: id(n), accountId: space.accountId, slug, name: slug, description: "Runs on a computer", version: "p.1",

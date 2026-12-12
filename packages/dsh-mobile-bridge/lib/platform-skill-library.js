@@ -16,8 +16,8 @@ import { createHash, randomBytes } from 'node:crypto';
 import { watch as fsWatch } from 'node:fs';
 import { lstat, mkdir, open, readdir, readFile, readlink, realpath, rename, rm, stat, unlink } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { isBotSkillDescription, isBotSkillName, isBotSkillSlug, isSkillListResponse, isSkillResourceId, isSkillStatus, isSkillWriteResult, skillCanonicalDigest, SKILL_MAX_CHUNK_BYTES, } from '@dsh-mobile/protocol';
-import { packSkillFiles, readSkillDirectory, skillBundleReason, skillManifestText, verifySkillBundle, } from '@dsh-mobile/protocol/skill-bundle';
+import { isBotSkillName, isBotSkillSlug, isSkillDescription, isSkillListResponse, isSkillResourceId, isSkillStatus, isSkillWriteResult, skillCanonicalDigest, SKILL_MAX_CHUNK_BYTES, } from '@dsh-mobile/protocol';
+import { packSkillFiles, readSkillDirectory, skillBundleReason, skillManifestText, skillTextHasLocalPath, verifySkillBundle, } from '@dsh-mobile/protocol/skill-bundle';
 import { assertSupportedSchemaLike } from "./device-tools.js";
 const DEFAULT_THRESHOLD = { count: 3, ratio: 0.2 };
 const STAGING = '.cetus-staging';
@@ -51,6 +51,12 @@ export function resolveSkillLibraryConfig(config, log) {
 /** OS and editor metadata that never becomes part of a skill. Same list as the edit copies. */
 const junk = (name) => name === '.DS_Store' || name === 'Thumbs.db' || name === 'desktop.ini'
     || /^\..*\.sw[a-p]$/.test(name) || name.endsWith('~') || name.startsWith('.#') || name.startsWith('~$');
+/** Files and directories that belong to this computer only: never uploaded, kept in place when a version lands. */
+const localFile = (name) => junk(name) || name === '.gitignore' || /\.py[co]$/.test(name);
+const localDirectory = (name) => name === '__pycache__' || name === '.pytest_cache';
+/** A personal library runs on the owner's own computers: local paths in contents are a notice, not a rejection. */
+const RULES = { localPaths: true };
+const LOCAL = { ignore: localFile, ignoreDirectory: localDirectory, ...RULES };
 const sha = (data) => createHash('sha256').update(data).digest('hex');
 const facts = (files) => files.filter(file => file.path !== MANIFEST)
     .map(({ path, data }) => ({ path, bytes: data.length, digest: sha(data) }));
@@ -144,7 +150,7 @@ export function libraryVersion(now, tree) {
 async function classify(dir, slug) {
     let files;
     try {
-        files = await readSkillDirectory(dir, { ignore: junk });
+        files = await readSkillDirectory(dir, LOCAL);
     }
     catch (error) {
         return { class: reasonClass(error) };
@@ -153,17 +159,48 @@ async function classify(dir, slug) {
         return { class: 'manifest' };
     const front = skillFrontmatter(files.find(file => file.path === 'SKILL.md').data.toString('utf8'));
     const modelInvocable = invocation(front?.['disable-model-invocation']);
-    if (!front || front.name !== slug || !isBotSkillName(front.name) || !front.description || !isBotSkillDescription(front.description)
+    if (!front || front.name !== slug || !isBotSkillName(front.name) || !front.description || !isSkillDescription(front.description)
         || modelInvocable === undefined)
         return { class: 'manifest' };
     const parsed = { name: front.name, description: front.description, modelInvocable };
     try {
-        packSkillFiles([...files, { path: MANIFEST, data: Buffer.from(skillManifestText(manifestFields(slug, parsed, '0', DEFAULT_FIELDS))) }]);
+        packSkillFiles([...files, { path: MANIFEST, data: Buffer.from(skillManifestText(manifestFields(slug, parsed, '0', DEFAULT_FIELDS))) }], RULES);
     }
     catch (error) {
         return { class: reasonClass(error) };
     }
-    return { class: 'ok', files, tree: treeOf(files), front: parsed };
+    return { class: 'ok', files, tree: treeOf(files), front: parsed, localPath: files.some(file => skillTextHasLocalPath(file.data.toString('utf8'))) };
+}
+/** Move this computer's cache and editor entries from the replaced folder into the new one, where their parent still exists. */
+async function carryLocal(from, to) {
+    let entries;
+    try {
+        entries = await readdir(from, { withFileTypes: true });
+    }
+    catch {
+        return;
+    }
+    for (const entry of entries) {
+        const source = join(from, entry.name), target = join(to, entry.name);
+        if (entry.isSymbolicLink())
+            continue;
+        const local = entry.isDirectory() ? localDirectory(entry.name) : entry.isFile() && localFile(entry.name);
+        if (local) {
+            try {
+                await lstat(target);
+                continue;
+            }
+            catch { /* absent: carry it */ }
+            await rename(source, target).catch(() => undefined);
+        }
+        else if (entry.isDirectory()) {
+            try {
+                if ((await lstat(target)).isDirectory())
+                    await carryLocal(source, target);
+            }
+            catch { /* not in the new version */ }
+        }
+    }
 }
 const op = () => ({ operationId: `operation_${randomBytes(16).toString('hex')}` });
 class Transient extends Error {
@@ -236,13 +273,15 @@ export class HostSkillLibrary {
             const scan = this.scanned.get(rec.slug);
             const invalid = scan && scan.class !== 'ok' && rec.status !== 'retired' && rec.status !== 'delete-pending' && rec.status !== 'missing';
             skills.push({ slug: rec.slug, status: invalid ? 'invalid' : rec.conflict && rec.status !== 'synced' ? 'conflict' : rec.status,
-                ...(invalid ? { reason: scan.class } : rec.reason ? { reason: rec.reason } : {}), ...(rec.skillId ? { skillId: rec.skillId } : {}) });
+                ...(invalid ? { reason: scan.class } : rec.reason ? { reason: rec.reason } : {}), ...(rec.skillId ? { skillId: rec.skillId } : {}),
+                ...(scan?.class === 'ok' && scan.localPath ? { notice: 'local-path' } : {}) });
         }
         for (const [slug, scan] of this.scanned) {
             if (Object.hasOwn(recs, slug))
                 continue;
             skills.push(scan.class === 'ok'
-                ? { slug, status: this.waiting.has(slug) ? 'waiting-gateway' : 'candidate', modelInvocable: scan.front.modelInvocable }
+                ? { slug, status: this.waiting.has(slug) ? 'waiting-gateway' : 'candidate', modelInvocable: scan.front.modelInvocable,
+                    ...(scan.localPath ? { notice: 'local-path' } : {}) }
                 : { slug, status: 'unmanaged', reason: scan.class });
         }
         skills.sort((a, b) => a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0);
@@ -374,7 +413,7 @@ export class HostSkillLibrary {
         if (!this.consumer) {
             const { SkillConsumer } = await import('@dsh-mobile/protocol/skill-consumer');
             this.consumer = new SkillConsumer({
-                root: this.options.privateRoot, createRoot: false, targetId: channel.targetId, kind: channel.kind,
+                root: this.options.privateRoot, createRoot: false, bundleRules: RULES, targetId: channel.targetId, kind: channel.kind,
                 capabilities: () => this.ready() ? channel.capabilities() : [],
                 trust: () => channel.trust(),
                 authority: target => this.stopped ? undefined : channel.authority(target),
@@ -557,13 +596,13 @@ export class HostSkillLibrary {
         const version = libraryVersion(this.now(), scan.tree);
         let bytes;
         try {
-            bytes = packSkillFiles([...scan.files, { path: MANIFEST, data: Buffer.from(skillManifestText(manifestFields(rec.slug, scan.front, version, fields))) }]);
+            bytes = packSkillFiles([...scan.files, { path: MANIFEST, data: Buffer.from(skillManifestText(manifestFields(rec.slug, scan.front, version, fields))) }], RULES);
         }
         catch (error) {
             Object.assign(rec, { status: 'invalid', reason: reasonClass(error), observed: undefined });
             return;
         }
-        const checked = verifySkillBundle(bytes);
+        const checked = verifySkillBundle(bytes, RULES);
         const id = randomBytes(16).toString('hex');
         await mkdir(this.libraryPath('outbox'), { recursive: true });
         await writeAtomic(this.libraryPath('outbox', `${id}.bundle`), bytes);
@@ -649,7 +688,7 @@ export class HostSkillLibrary {
                 upload.next += part.length;
                 await this.save();
             }
-            const checked = verifySkillBundle(bytes);
+            const checked = verifySkillBundle(bytes, RULES);
             const result = await this.call('candidate', { operationId: upload.candidate.operationId, uploadId: upload.uploadId,
                 expectedRevision: upload.revision, manifest: checked.manifest, manifestDigest: checked.manifestDigest,
                 ...(upload.base ? { baseReleaseId: upload.base } : {}) });
@@ -759,7 +798,7 @@ export class HostSkillLibrary {
     }
     // ---- landing ------------------------------------------------------------------------------------------------------
     async releaseFiles(directory) {
-        const files = (await readSkillDirectory(directory)).filter(file => file.path !== MANIFEST);
+        const files = (await readSkillDirectory(directory, RULES)).filter(file => file.path !== MANIFEST);
         return { files, tree: treeOf(files), facts: facts(files) };
     }
     async localTree(dir) {
@@ -772,7 +811,7 @@ export class HostSkillLibrary {
             return error.code === 'ENOENT' ? { exists: false } : { exists: true };
         }
         try {
-            const files = await readSkillDirectory(dir, { ignore: junk });
+            const files = await readSkillDirectory(dir, LOCAL);
             return { exists: true, tree: treeOf(files), files };
         }
         catch {
@@ -840,6 +879,7 @@ export class HostSkillLibrary {
                 }
                 if (backup)
                     await this.backupFolder(aside, slug);
+                await carryLocal(aside, next);
             }
             else if (expected !== undefined && !backup)
                 return false;

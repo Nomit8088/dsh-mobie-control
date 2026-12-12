@@ -216,8 +216,9 @@ export class SkillConsumer {
     /** Re-derive every fact from disk. The repacked bytes must equal the signed transport bundle. */
     async read(entry) {
         const directory = this.path('releases', entry.delivery.deliveryId);
-        const bytes = await packSkillBundle(directory);
-        const facts = verifySkillBundle(bytes);
+        const rules = this.options.bundleRules ?? {};
+        const bytes = await packSkillBundle(directory, rules);
+        const facts = verifySkillBundle(bytes, rules);
         const { delivery } = entry;
         if (facts.treeDigest !== delivery.treeDigest || facts.manifestDigest !== delivery.manifestDigest
             || facts.bundleDigest !== delivery.bundleDigest || bytes.length !== delivery.bytes)
@@ -510,7 +511,7 @@ export class SkillConsumer {
         }
         let facts;
         try {
-            facts = unpackSkillBundle(data);
+            facts = unpackSkillBundle(data, this.options.bundleRules);
         }
         catch {
             throw new Failure('invalid-bundle');
@@ -526,7 +527,7 @@ export class SkillConsumer {
         const bundle = this.path('staging', `${deliveryId}.bundle`);
         let facts;
         try {
-            facts = unpackSkillBundle(await readFile(bundle));
+            facts = unpackSkillBundle(await readFile(bundle), this.options.bundleRules);
         }
         catch {
             // The verified bundle vanished. Restart from a clean download.

@@ -121,6 +121,7 @@ export declare class HostSkillLibrary {
             reason?: string;
             skillId?: string;
             modelInvocable?: boolean;
+            notice?: "local-path";
         }[];
         revoked?: boolean | undefined;
         paused?: string | undefined;
@@ -240,6 +241,7 @@ export declare function startHostLibrary(plane: Pick<PlatformPlane, 'skillChanne
             reason?: string;
             skillId?: string;
             modelInvocable?: boolean;
+            notice?: "local-path";
         }[];
         revoked?: boolean | undefined;
         paused?: string | undefined;

@@ -66,7 +66,9 @@ export class PlatformSkills {
   /** Personal library mode (Gateway switch `skillLibrary`). Off keeps every P1 rule unchanged. */
   protected readonly library: boolean;
   constructor(store: ControlStore, signing: PlatformSigning, options: SkillLibraryOptions = {}) {
-    this.store = store; this.signing = signing; this.files = new SkillFiles(store.db.location()!); this.library = options.library === true;
+    this.store = store; this.signing = signing; this.library = options.library === true;
+    // A personal library runs only on the owner's computers: local paths in contents are allowed there.
+    this.files = new SkillFiles(store.db.location()!, this.library ? { localPaths: true } : {});
   }
 
   protected item(who: Subject, skillId: string, minimum: SkillRole = 'use') {

@@ -4,6 +4,7 @@ import {
   BOT_SKILL_DEFAULT_MAX_PER_ACCOUNT,
   BOT_SKILL_MAX_CONTENT_BYTES,
   BOT_SKILL_MAX_DESCRIPTION,
+  botSkillDescriptionPreview,
   BOT_SKILL_MAX_NAME,
   BotError,
   isBotSkillContent,
@@ -565,7 +566,8 @@ export class BotSkillManager {
     const managed = ctx.managedSkillSpaceId && !ctx.publicOnly ? this.managed?.catalog(ctx) : undefined;
     const seenSlugs = new Set(managed?.reserved);
     for (const { manifest: { slug, name, description } } of managed?.active.values() ?? []) {
-      out.push({ slug, name, description });
+      // Manifests allow 1024 characters; the catalog keeps the Bot display limit.
+      out.push({ slug, name, description: botSkillDescriptionPreview(description) });
     }
 
     if (!ctx.publicOnly) {

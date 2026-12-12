@@ -17,13 +17,13 @@ import { watch as fsWatch, type FSWatcher } from 'node:fs';
 import { lstat, mkdir, open, readdir, readFile, readlink, realpath, rename, rm, stat, unlink } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import {
-  isBotSkillDescription, isBotSkillName, isBotSkillSlug, isSkillListResponse, isSkillResourceId, isSkillStatus,
+  isBotSkillName, isBotSkillSlug, isSkillDescription, isSkillListResponse, isSkillResourceId, isSkillStatus,
   isSkillWriteResult, skillCanonicalDigest, SKILL_MAX_CHUNK_BYTES,
   type SkillManifest, type SkillNew, type SkillRequestMap, type SkillSummary, type SkillTarget, type SkillWriteMethod,
 } from '@dsh-mobile/protocol';
 import type { ManagedSkill, SkillConsumerOptions } from '@dsh-mobile/protocol/skill-consumer';
 import {
-  packSkillFiles, readSkillDirectory, skillBundleReason, skillManifestText, verifySkillBundle, type SkillFileData,
+  packSkillFiles, readSkillDirectory, skillBundleReason, skillManifestText, skillTextHasLocalPath, verifySkillBundle, type SkillFileData,
 } from '@dsh-mobile/protocol/skill-bundle';
 import type { SkillUploadRequest } from './platform-skill-sync.ts';
 import type { PlatformPlane } from './platform-plane.ts';
@@ -75,6 +75,12 @@ export function resolveSkillLibraryConfig(config: { platformSkillRoot?: string; 
 /** OS and editor metadata that never becomes part of a skill. Same list as the edit copies. */
 const junk = (name: string) => name === '.DS_Store' || name === 'Thumbs.db' || name === 'desktop.ini'
   || /^\..*\.sw[a-p]$/.test(name) || name.endsWith('~') || name.startsWith('.#') || name.startsWith('~$');
+/** Files and directories that belong to this computer only: never uploaded, kept in place when a version lands. */
+const localFile = (name: string) => junk(name) || name === '.gitignore' || /\.py[co]$/.test(name);
+const localDirectory = (name: string) => name === '__pycache__' || name === '.pytest_cache';
+/** A personal library runs on the owner's own computers: local paths in contents are a notice, not a rejection. */
+const RULES = { localPaths: true } as const;
+const LOCAL = { ignore: localFile, ignoreDirectory: localDirectory, ...RULES };
 const sha = (data: Buffer) => createHash('sha256').update(data).digest('hex');
 interface FileFact { path: string; bytes: number; digest: string }
 const facts = (files: readonly SkillFileData[]): FileFact[] => files.filter(file => file.path !== MANIFEST)
@@ -85,7 +91,7 @@ const treeOf = (files: readonly SkillFileData[]) => skillCanonicalDigest(facts(f
 /** Redacted classification of one folder. Only `ok` folders are ever managed. */
 export type SkillLibraryClass = 'ok' | 'link' | 'sensitive' | 'path' | 'too-large' | 'manifest' | 'unreadable';
 interface Front { name: string; description: string; modelInvocable: boolean }
-type OkScan = { class: 'ok'; files: SkillFileData[]; tree: string; front: Front };
+type OkScan = { class: 'ok'; files: SkillFileData[]; tree: string; front: Front; localPath: boolean };
 type ScanEntry = OkScan | { class: Exclude<SkillLibraryClass, 'ok'> };
 type Classified = ScanEntry;
 
@@ -160,17 +166,34 @@ export function libraryVersion(now: number, tree: string): string {
 
 async function classify(dir: string, slug: string): Promise<Classified> {
   let files: SkillFileData[];
-  try { files = await readSkillDirectory(dir, { ignore: junk }); } catch (error) { return { class: reasonClass(error) }; }
+  try { files = await readSkillDirectory(dir, LOCAL); } catch (error) { return { class: reasonClass(error) }; }
   if (files.some(file => file.path === MANIFEST) || !isBotSkillSlug(slug)) return { class: 'manifest' };
   const front = skillFrontmatter(files.find(file => file.path === 'SKILL.md')!.data.toString('utf8'));
   const modelInvocable = invocation(front?.['disable-model-invocation']);
-  if (!front || front.name !== slug || !isBotSkillName(front.name) || !front.description || !isBotSkillDescription(front.description)
+  if (!front || front.name !== slug || !isBotSkillName(front.name) || !front.description || !isSkillDescription(front.description)
     || modelInvocable === undefined) return { class: 'manifest' };
   const parsed = { name: front.name, description: front.description, modelInvocable };
   try {
-    packSkillFiles([...files, { path: MANIFEST, data: Buffer.from(skillManifestText(manifestFields(slug, parsed, '0', DEFAULT_FIELDS as unknown as Fields))) }]);
+    packSkillFiles([...files, { path: MANIFEST, data: Buffer.from(skillManifestText(manifestFields(slug, parsed, '0', DEFAULT_FIELDS as unknown as Fields))) }], RULES);
   } catch (error) { return { class: reasonClass(error) }; }
-  return { class: 'ok', files, tree: treeOf(files), front: parsed };
+  return { class: 'ok', files, tree: treeOf(files), front: parsed, localPath: files.some(file => skillTextHasLocalPath(file.data.toString('utf8'))) };
+}
+
+/** Move this computer's cache and editor entries from the replaced folder into the new one, where their parent still exists. */
+async function carryLocal(from: string, to: string): Promise<void> {
+  let entries;
+  try { entries = await readdir(from, { withFileTypes: true }); } catch { return; }
+  for (const entry of entries) {
+    const source = join(from, entry.name), target = join(to, entry.name);
+    if (entry.isSymbolicLink()) continue;
+    const local = entry.isDirectory() ? localDirectory(entry.name) : entry.isFile() && localFile(entry.name);
+    if (local) {
+      try { await lstat(target); continue; } catch { /* absent: carry it */ }
+      await rename(source, target).catch(() => undefined);
+    } else if (entry.isDirectory()) {
+      try { if ((await lstat(target)).isDirectory()) await carryLocal(source, target); } catch { /* not in the new version */ }
+    }
+  }
 }
 
 // ---- persisted state --------------------------------------------------------------------------------------------
@@ -288,18 +311,20 @@ export class HostSkillLibrary {
 
   /** Redacted status for diagnostics and the sync tool. */
   status() {
-    const skills: { slug: string; status: SkillLibraryStatus; reason?: string; skillId?: string; modelInvocable?: boolean }[] = [];
+    const skills: { slug: string; status: SkillLibraryStatus; reason?: string; skillId?: string; modelInvocable?: boolean; notice?: 'local-path' }[] = [];
     const recs = this.state?.skills ?? {};
     for (const rec of Object.values(recs)) {
       const scan = this.scanned.get(rec.slug);
       const invalid = scan && scan.class !== 'ok' && rec.status !== 'retired' && rec.status !== 'delete-pending' && rec.status !== 'missing';
       skills.push({ slug: rec.slug, status: invalid ? 'invalid' : rec.conflict && rec.status !== 'synced' ? 'conflict' : rec.status,
-        ...(invalid ? { reason: scan.class } : rec.reason ? { reason: rec.reason } : {}), ...(rec.skillId ? { skillId: rec.skillId } : {}) });
+        ...(invalid ? { reason: scan.class } : rec.reason ? { reason: rec.reason } : {}), ...(rec.skillId ? { skillId: rec.skillId } : {}),
+        ...(scan?.class === 'ok' && scan.localPath ? { notice: 'local-path' as const } : {}) });
     }
     for (const [slug, scan] of this.scanned) {
       if (Object.hasOwn(recs, slug)) continue;
       skills.push(scan.class === 'ok'
-        ? { slug, status: this.waiting.has(slug) ? 'waiting-gateway' : 'candidate', modelInvocable: scan.front.modelInvocable }
+        ? { slug, status: this.waiting.has(slug) ? 'waiting-gateway' : 'candidate', modelInvocable: scan.front.modelInvocable,
+          ...(scan.localPath ? { notice: 'local-path' as const } : {}) }
         : { slug, status: 'unmanaged', reason: scan.class });
     }
     skills.sort((a, b) => a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0);
@@ -415,7 +440,7 @@ export class HostSkillLibrary {
     if (!this.consumer) {
       const { SkillConsumer } = await import('@dsh-mobile/protocol/skill-consumer');
       this.consumer = new SkillConsumer({
-        root: this.options.privateRoot, createRoot: false, targetId: channel.targetId, kind: channel.kind,
+        root: this.options.privateRoot, createRoot: false, bundleRules: RULES, targetId: channel.targetId, kind: channel.kind,
         capabilities: () => this.ready() ? channel.capabilities() : [],
         trust: () => channel.trust(),
         authority: target => this.stopped ? undefined : channel.authority(target),
@@ -567,12 +592,12 @@ export class HostSkillLibrary {
     const version = libraryVersion(this.now(), scan.tree);
     let bytes: Buffer;
     try {
-      bytes = packSkillFiles([...scan.files, { path: MANIFEST, data: Buffer.from(skillManifestText(manifestFields(rec.slug, scan.front, version, fields))) }]);
+      bytes = packSkillFiles([...scan.files, { path: MANIFEST, data: Buffer.from(skillManifestText(manifestFields(rec.slug, scan.front, version, fields))) }], RULES);
     } catch (error) {
       Object.assign(rec, { status: 'invalid', reason: reasonClass(error), observed: undefined });
       return;
     }
-    const checked = verifySkillBundle(bytes);
+    const checked = verifySkillBundle(bytes, RULES);
     const id = randomBytes(16).toString('hex');
     await mkdir(this.libraryPath('outbox'), { recursive: true });
     await writeAtomic(this.libraryPath('outbox', `${id}.bundle`), bytes);
@@ -643,7 +668,7 @@ export class HostSkillLibrary {
         upload.next += part.length;
         await this.save();
       }
-      const checked = verifySkillBundle(bytes);
+      const checked = verifySkillBundle(bytes, RULES);
       const result = await this.call('candidate', { operationId: upload.candidate.operationId, uploadId: upload.uploadId!,
         expectedRevision: upload.revision!, manifest: checked.manifest, manifestDigest: checked.manifestDigest,
         ...(upload.base ? { baseReleaseId: upload.base } : {}) });
@@ -739,7 +764,7 @@ export class HostSkillLibrary {
   // ---- landing ------------------------------------------------------------------------------------------------------
 
   private async releaseFiles(directory: string) {
-    const files = (await readSkillDirectory(directory)).filter(file => file.path !== MANIFEST);
+    const files = (await readSkillDirectory(directory, RULES)).filter(file => file.path !== MANIFEST);
     return { files, tree: treeOf(files), facts: facts(files) };
   }
 
@@ -751,7 +776,7 @@ export class HostSkillLibrary {
       return (error as NodeJS.ErrnoException).code === 'ENOENT' ? { exists: false } : { exists: true };
     }
     try {
-      const files = await readSkillDirectory(dir, { ignore: junk });
+      const files = await readSkillDirectory(dir, LOCAL);
       return { exists: true, tree: treeOf(files), files };
     } catch { return { exists: true }; }
   }
@@ -811,6 +836,7 @@ export class HostSkillLibrary {
           return false;
         }
         if (backup) await this.backupFolder(aside, slug);
+        await carryLocal(aside, next);
       } else if (expected !== undefined && !backup) return false;
       await rename(next, live);
       return true;

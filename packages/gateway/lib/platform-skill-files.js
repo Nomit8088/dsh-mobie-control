@@ -76,7 +76,9 @@ async function put(stage, target, bytes, digest) {
 }
 export class SkillFiles {
     root;
-    constructor(database) { this.root = `${database}.skills`; }
+    /** Personal library mode accepts local paths in stored artifacts. Default strict. */
+    rules;
+    constructor(database, rules = {}) { this.root = `${database}.skills`; this.rules = rules; }
     async stage(uploadId) {
         requirePlatform(isSkillResourceId(uploadId, 'upload'));
         const root = await directory(this.root);
@@ -124,7 +126,7 @@ export class SkillFiles {
             };
             const before = stamp();
             const data = await read(path, bytes, bundle_digest, true);
-            const actual = verifySkillBundle(data);
+            const actual = verifySkillBundle(data, this.rules);
             requirePlatform(actual.manifestDigest === facts.manifest_digest && actual.treeDigest === facts.tree_digest);
             const recheck = () => {
                 try {

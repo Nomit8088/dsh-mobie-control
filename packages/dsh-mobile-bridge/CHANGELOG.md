@@ -4,6 +4,10 @@
 
 ## Unreleased
 
+- 个人技能库按 1024 个字符的技能描述上限扫描。
+
+- 个人技能库模式放宽包规则：可纳管顶层 `README.md` 与 `agents/`、`assets/` 目录，内容里的本机路径只在状态中提示 `local-path`；`.gitignore`、`*.pyc`、`__pycache__/`、`.pytest_cache/` 留在本机不上传，落地新版本时原样保留。凭据规则不变。
+
 - 新增默认关闭的个人技能库模式 `platformSkillLibrary`（`enabled`、绝对路径 `userRoot`、可选 `missingThreshold`）。开启后不注册受管提供者、忽略 `platformSkillEditEnabled`，只读扫描用户根的一级技能目录并按 `ok`、`link`、`sensitive`、`path`、`too-large`、`manifest`、`unreadable` 分类。经同步工具 `cetus_skill_sync` 审批接管后，先把真实根整树备份到私有目录并复核摘要，再导入合格技能；验签后的版本原子落地到用户根，有本地修改时不覆盖并标为冲突；本地修改与新目录以生成的 `manifest.yaml` 和 `p.<时间>.<摘要>` 版本上传；单个目录被删标为删除待确认，批量缺失、根不可达或被替换、私有状态丢失时全部暂停；Gateway 不可达只推迟，计划 403 停止同步，只有验签通过的移除才删除目录。库模式下主机技能通道不因 `botHostGrants` 关闭，请求带 `x-cetus-skill-library` 头，`library/*` 只在 Gateway 回显该头时可用。写操作先预览再由 DSH 审批卡确认，预览令牌由 Bridge 本地签发且只能用一次。冲突时选择保留 Gateway 版，会同时在 Gateway 拒绝本机的冲突候选，该候选仍可读取。挑战阶段就被旧 Gateway 按未知路径拒绝时，同样显示「Gateway 不支持」。附带技能 [cetus-skill-sync](skills/cetus-skill-sync/SKILL.md)，`/admin/debug` 在库模式下增加脱敏的 `managedSkillLibrary`。
 
 - 共享消费端随 protocol 更新：受控根换成空目录或状态丢失后补装一次当前版本；Gateway 拒绝计划时立即停止提供受管技能；由 P1-G 之前版本写入的状态首次加载时重核一次，原地升级的 P1-E 实例借此补完此前跳过的移除。E01 安装版演练发现，DSH 用户根中的同名条目会遮蔽受管条目。[受管技能同步](../../docs/bridge/development.md#受管技能同步)

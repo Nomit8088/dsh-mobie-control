@@ -1,3 +1,4 @@
+import { type SkillBundleRules } from './skill-bundle.ts';
 import { type SkillManifest, type SkillOwnerKind, type SkillRequestMap, type SkillTarget } from './skill-resources.ts';
 import { type SkillDelivery, type SkillVerifyContext } from './skill-sign.ts';
 export type ManagedDelivery = Extract<SkillDelivery, {
@@ -26,6 +27,8 @@ export interface SkillConsumerOptions {
     root: string;
     /** False when the root must already exist, e.g. an operator-chosen directory on a removable volume. Default true. */
     createRoot?: boolean;
+    /** Package rule relaxations for this consumer. Only a personal library host accepts local paths. Default strict. */
+    bundleRules?: SkillBundleRules;
     targetId: string;
     kind: SkillTarget['targetKind'];
     capabilities(): readonly string[];

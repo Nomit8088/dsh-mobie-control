@@ -3,7 +3,7 @@ import { constants, lstatSync } from 'node:fs';
 import { link, lstat, mkdir, open, rm, unlink } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { isSkillDigest, isSkillResourceId } from '@dsh-mobile/protocol';
-import { MAX_BUNDLE_BYTES, verifySkillBundle } from './skill-bundle.ts';
+import { MAX_BUNDLE_BYTES, verifySkillBundle, type SkillBundleRules } from './skill-bundle.ts';
 import { PlatformHttpError, requirePlatform, sha256 } from './platform-common.ts';
 
 export type Chunk = { offset: number; bytes: number; digest: string };
@@ -58,7 +58,9 @@ async function put(stage: string, target: string, bytes: Buffer, digest: string)
 
 export class SkillFiles {
   private readonly root: string;
-  constructor(database: string) { this.root = `${database}.skills`; }
+  /** Personal library mode accepts local paths in stored artifacts. Default strict. */
+  readonly rules: SkillBundleRules;
+  constructor(database: string, rules: SkillBundleRules = {}) { this.root = `${database}.skills`; this.rules = rules; }
 
   private async stage(uploadId: string) {
     requirePlatform(isSkillResourceId(uploadId, 'upload'));
@@ -112,7 +114,7 @@ export class SkillFiles {
       };
       const before = stamp();
       const data = await read(path, bytes, bundle_digest, true);
-      const actual = verifySkillBundle(data);
+      const actual = verifySkillBundle(data, this.rules);
       requirePlatform(actual.manifestDigest === facts.manifest_digest && actual.treeDigest === facts.tree_digest);
       const recheck = () => {
         try { requirePlatform(stamp() === before); }

@@ -71,8 +71,15 @@ export class PlatformSkillKind extends PlatformSkillLifecycle {
         if (!facts.executorsChanged && !facts.addsBot)
             return { recheck() { } };
         const file = await this.files.inspect(facts.release);
-        const bundle = checked(() => unpackSkillBundle(file.data));
+        const bundle = checked(() => unpackSkillBundle(file.data, this.files.rules));
         if (facts.addsBot) {
+            // A Bot executor needs plain text: the strict rules, without library relaxations.
+            try {
+                verifySkillBundle(file.data);
+            }
+            catch {
+                throw new PlatformHttpError('permission/denied');
+            }
             const body = bundle.files.find(entry => entry.path === 'SKILL.md')?.data.toString('utf8') ?? '';
             requirePlatform(isBotSkillBody(body), 'permission/denied');
         }
@@ -81,8 +88,8 @@ export class PlatformSkillKind extends PlatformSkillLifecycle {
         const version = facts.version;
         const { files: _files, ...fields } = bundle.manifest;
         const text = checked(() => skillManifestText({ ...fields, executors: facts.executors, version }));
-        const bytes = checked(() => packSkillFiles(bundle.files.map(entry => entry.path === 'manifest.yaml' ? { path: entry.path, data: Buffer.from(text) } : entry)));
-        const verified = checked(() => verifySkillBundle(bytes));
+        const bytes = checked(() => packSkillFiles(bundle.files.map(entry => entry.path === 'manifest.yaml' ? { path: entry.path, data: Buffer.from(text) } : entry), this.files.rules));
+        const verified = checked(() => verifySkillBundle(bytes, this.files.rules));
         requirePlatform(this.contentKey(verified.manifest) === this.contentKey({ ...facts.current, executors: facts.executors }), 'authority/unavailable');
         if (save)
             await this.files.save(bytes, verified.bundleDigest);

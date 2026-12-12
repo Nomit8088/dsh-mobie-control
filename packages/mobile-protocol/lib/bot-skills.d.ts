@@ -76,6 +76,8 @@ export declare function isBotSkillSource(value: unknown): value is BotSkillSourc
 export declare function isBotSkillSlug(value: unknown): value is string;
 export declare function isBotSkillName(value: unknown): value is string;
 export declare function isBotSkillDescription(value: unknown): value is string;
+/** First 320 characters of a longer skill description, for Bot frames and the prompt catalog. */
+export declare function botSkillDescriptionPreview(value: string): string;
 export declare function isBotSkillContent(value: unknown): value is string;
 export declare function isBotSkillTags(value: unknown): value is readonly string[];
 export declare function isBotSkillRequiredConnectors(value: unknown): value is readonly string[];

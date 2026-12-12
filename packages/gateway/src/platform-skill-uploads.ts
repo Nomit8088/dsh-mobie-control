@@ -229,7 +229,15 @@ export class PlatformSkillUploads extends PlatformSkillReview {
       }
       requirePlatform('manifest' in input);
       const bytes = await this.files.assemble(uploadId, prepared.parts, row.total_bytes);
-      const facts = checked(() => verifySkillBundle(bytes));
+      // Strict first. In library mode local paths are allowed, but never for a Bot executor, which needs plain text.
+      const facts = checked(() => {
+        try { return verifySkillBundle(bytes); } catch (error) {
+          if (!this.files.rules.localPaths) throw error;
+          const relaxed = verifySkillBundle(bytes, this.files.rules);
+          requirePlatform(!relaxed.manifest.executors.includes('bot'));
+          return relaxed;
+        }
+      });
       requirePlatform(facts.bundleDigest === row.bundle_digest && facts.manifestDigest === input.manifestDigest);
       await this.files.retain(uploadId, bytes, facts.bundleDigest);
       const auto = transact(ctx => {

@@ -1,6 +1,6 @@
 import { lstatSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { basename, extname, join, relative, resolve, sep } from "node:path";
-import { BOT_SKILL_DEFAULT_MAX_PER_ACCOUNT, BOT_SKILL_MAX_CONTENT_BYTES, BOT_SKILL_MAX_DESCRIPTION, BOT_SKILL_MAX_NAME, BotError, isBotSkillContent, isSkillResourceId, isBotSkillDescription, isBotSkillName, isBotSkillRequiredConnectors, isBotSkillSlug, isBotSkillTags, } from "@dsh-mobile/protocol";
+import { BOT_SKILL_DEFAULT_MAX_PER_ACCOUNT, BOT_SKILL_MAX_CONTENT_BYTES, BOT_SKILL_MAX_DESCRIPTION, botSkillDescriptionPreview, BOT_SKILL_MAX_NAME, BotError, isBotSkillContent, isSkillResourceId, isBotSkillDescription, isBotSkillName, isBotSkillRequiredConnectors, isBotSkillSlug, isBotSkillTags, } from "@dsh-mobile/protocol";
 const ALLOWED_FRONTMATTER_KEYS = new Set([
     "slug",
     "name",
@@ -431,7 +431,8 @@ export class BotSkillManager {
         const managed = ctx.managedSkillSpaceId && !ctx.publicOnly ? this.managed?.catalog(ctx) : undefined;
         const seenSlugs = new Set(managed?.reserved);
         for (const { manifest: { slug, name, description } } of managed?.active.values() ?? []) {
-            out.push({ slug, name, description });
+            // Manifests allow 1024 characters; the catalog keeps the Bot display limit.
+            out.push({ slug, name, description: botSkillDescriptionPreview(description) });
         }
         if (!ctx.publicOnly) {
             for (const priv of this.#store.listByAccount(ctx.accountId)) {

@@ -1,5 +1,5 @@
 import { isBotId } from "./bot-contracts.js";
-import { isBotSkillDescription, isBotSkillName, isBotSkillRequiredConnectors, isBotSkillSlug } from "./bot-skills.js";
+import { isBotSkillName, isBotSkillRequiredConnectors, isBotSkillSlug } from "./bot-skills.js";
 import { isBotNodeId, isPlatformAccountId, isPlatformBase64url, platformExact, platformInteger, PLATFORM_MAX_HTTP_BODY_BYTES, PLATFORM_ERROR_CODES } from "./platform.js";
 import { platformParseData } from "./platform-data.js";
 import { platformCanonicalJson } from "./platform-sign.js";
@@ -33,7 +33,12 @@ const positive = v => platformInteger(v) && Number(v) > 0;
 const hostId = v => typeof v === 'string' && /^h_[0-9a-f]{32}$/.test(v);
 const targetId = v => hostId(v) || isBotNodeId(v);
 const ownerKind = oneOf('builtin', 'shared', 'personal');
-const metadata = { slug: isBotSkillSlug, name: isBotSkillName, description: isBotSkillDescription };
+/** Skill manifest descriptions follow DSH, which has no Bot display limit. Bot frames show at most 320 characters. */
+export const SKILL_MAX_DESCRIPTION = 1024;
+export function isSkillDescription(v) {
+    return typeof v === 'string' && [...v].length <= SKILL_MAX_DESCRIPTION && !/[\p{Cc}\p{Cs}]/u.test(v);
+}
+const metadata = { slug: isBotSkillSlug, name: isBotSkillName, description: isSkillDescription };
 const skillId = id('skill'), releaseId = id('release'), candidateId = id('candidate'), deliveryId = id('delivery');
 const uploadId = id('upload'), confirmationId = id('confirmation'), operationId = id('operation');
 const versionId = v => releaseId(v) || candidateId(v);
@@ -58,10 +63,13 @@ export function isSkillNew(v) {
 export function isSkillVersion(v) {
     return typeof v === 'string' && /^[A-Za-z0-9._+-]{1,32}$/.test(v);
 }
+/** Top-level files and directories a skill bundle may carry. Shared by the manifest check and the packer. */
+export const SKILL_ROOT_FILES = ['SKILL.md', 'manifest.yaml', 'README.md'];
+export const SKILL_DIRECTORIES = ['references', 'templates', 'scripts', 'agents', 'assets'];
 function filePath(v) {
-    if (v === 'SKILL.md' || v === 'manifest.yaml')
+    if (SKILL_ROOT_FILES.includes(v))
         return true;
-    if (typeof v !== 'string' || v.normalize('NFC') !== v || !/^(references|templates|scripts)\//.test(v))
+    if (typeof v !== 'string' || v.normalize('NFC') !== v || !SKILL_DIRECTORIES.includes(v.split('/')[0]) || !v.includes('/'))
         return false;
     return v.split('/').every(part => part && part.trim() === part && !part.startsWith('.') && !part.endsWith('.')
         && !/[\p{Cc}\p{Cs}<>:"\\|?*]/u.test(part) && !/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i.test(part));
