@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto';
-import { constants } from 'node:fs';
+import { constants, lstatSync } from 'node:fs';
 import { link, lstat, mkdir, open, rm, unlink } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { isSkillDigest, isSkillResourceId } from '@dsh-mobile/protocol';
-import { requirePlatform, sha256 } from './platform-common.ts';
+import { MAX_BUNDLE_BYTES, verifySkillBundle } from './skill-bundle.ts';
+import { PlatformHttpError, requirePlatform, sha256 } from './platform-common.ts';
 
 export type Chunk = { offset: number; bytes: number; digest: string };
 
@@ -14,7 +15,9 @@ async function directory(path: string) {
   return path;
 }
 
-async function read(path: string, size: number, digest: string) {
+export type ArtifactFacts = { manifest_digest: string; bundle_digest: string; tree_digest: string; bytes: number };
+
+async function read(path: string, size: number, digest: string, strict = false) {
   const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const stat = await file.stat();
@@ -27,6 +30,11 @@ async function read(path: string, size: number, digest: string) {
       offset += bytesRead;
     }
     requirePlatform(sha256(data) === digest);
+    if (strict) {
+      const current = await lstat(path);
+      requirePlatform(current.isFile() && current.nlink === 1 && stat.nlink === 1 && current.dev === stat.dev
+        && current.ino === stat.ino && current.ctimeMs === stat.ctimeMs && current.size === stat.size);
+    }
     return data;
   } finally { await file.close(); }
 }
@@ -81,6 +89,30 @@ export class SkillFiles {
     const stage = await this.stage(uploadId);
     const objects = await directory(join(this.root, 'sha256'));
     await put(stage, join(objects, digest), bytes, digest);
+  }
+
+  async inspect(facts: ArtifactFacts) {
+    try {
+      const { bundle_digest, bytes } = facts;
+      requirePlatform(isSkillDigest(bundle_digest) && Number.isSafeInteger(bytes) && bytes > 0 && bytes <= MAX_BUNDLE_BYTES);
+      const objects = join(this.root, 'sha256'), path = join(objects, bundle_digest);
+      const stamp = () => {
+        requirePlatform(lstatSync(this.root).isDirectory() && lstatSync(objects).isDirectory());
+        const stat = lstatSync(path, { bigint: true });
+        requirePlatform(stat.isFile() && stat.nlink === 1n);
+        return `${stat.dev}:${stat.ino}:${stat.ctimeNs}:${stat.size}`;
+      };
+      const before = stamp();
+      const data = await read(path, bytes, bundle_digest, true);
+      const actual = verifySkillBundle(data);
+      requirePlatform(actual.manifestDigest === facts.manifest_digest && actual.treeDigest === facts.tree_digest);
+      const recheck = () => {
+        try { requirePlatform(stamp() === before); }
+        catch { throw new PlatformHttpError('authority/unavailable'); }
+      };
+      recheck();
+      return { data, recheck };
+    } catch { throw new PlatformHttpError('authority/unavailable'); }
   }
 
   async discard(uploadId: string) {

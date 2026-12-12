@@ -3,6 +3,12 @@ export type Chunk = {
     bytes: number;
     digest: string;
 };
+export type ArtifactFacts = {
+    manifest_digest: string;
+    bundle_digest: string;
+    tree_digest: string;
+    bytes: number;
+};
 export declare class SkillFiles {
     private readonly root;
     constructor(database: string);
@@ -10,5 +16,9 @@ export declare class SkillFiles {
     write(uploadId: string, part: Chunk, data: Buffer): Promise<void>;
     assemble(uploadId: string, parts: Chunk[], total: number): Promise<Buffer<ArrayBuffer>>;
     retain(uploadId: string, bytes: Buffer, digest: string): Promise<void>;
+    inspect(facts: ArtifactFacts): Promise<{
+        data: Buffer<ArrayBuffer>;
+        recheck: () => void;
+    }>;
     discard(uploadId: string): Promise<void>;
 }

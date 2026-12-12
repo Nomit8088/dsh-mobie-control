@@ -8,7 +8,7 @@
 | --- | --- |
 | 公网平台、登录、手机审核、overlay | Gateway 提供账号关系画布、原地审核、拖拽关联与 App、Bridge API。审核后代发一次性入网凭据，按实际 Cloud 登记确认节点，停用后通过 outbox 追踪云端删除。[网关运维](../gateway/operations.md) |
 | 平台签名信任与自动密钥轮换 | Gateway schema 15：root 只签 keyset 文档，`dsh`/`bot` leaf 钥自动轮换，文档每小时重签；Bridge、App、bot-runtime 按 root 签名应用文档、离线后自动恢复；管理台“签名与信任”页、`/healthz/trust` 与管理员 `system/trust` Webhook 提醒。[平台协议](platform.md#签名信任与密钥轮换) · [运维](../gateway/operations.md#签名信任运维) |
-| Skill 资源与受控上传 | [共享契约](protocol.md#skill-资源契约)和 [Gateway 授权](platform.md#skill-元数据)已用虚构主机、独立库与临时 HTTPS 验证分块续传、文件复核、撤权和候选生成。未部署，未开放审核下载或端侧安装。 |
+| Skill 审核与签名分发 | [共享契约](protocol.md#审核与签名分发)和 [Gateway 授权](platform.md#skill-元数据)已用临时 HTTPS、独立库、合成目录、两台虚构主机及节点验证上传、审核、配置、发布、逐目标签名、分块下载、撤权和回报对账。未部署，未接管真实目录或验证宿主隔离。 |
 | NAS 共享目录 | Gateway 核对账号、当前手机与指定读取实例的权限，Bridge 从本地只读挂载提供目录和流式分片文件读取，App 使用当前连接浏览并支持流式写入本地缓存后导出。[平台协议](platform.md#nas-共享目录) |
 | 托管实例与 `mobile/v3` | App 登录后优先经 `POST /api/v1/business-connect` 单次持钥请求获取绑定、短期租约与在线状态（遇旧版 Gateway 自动降级为并发 `/business-bindings` + `/business-leases`）并接入 `/mobile/v3`（已完全移除废弃的 `mobile/v2` 链路）。生产固定 owner 验证宿主 provider、物理历史域、认领和当前 checkpoint；共享及模式转换受完整协调门控约束。[平台协议](platform.md) |
 | Android 交互反馈 | 工作台待处理折叠和排序、聊天进度与摘要、转轮标记、面板拖动和文件预览转场已接入。已验证 Android JS 导出、原生模块调试单测与 ARM64 Debug 构建。键盘跟随、预测返回、触感、读屏与流畅度待真机验收。[界面规范](../app/ui-style.md) · [设备回归](../app/development.md#验证范围) |

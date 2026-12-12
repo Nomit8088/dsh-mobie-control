@@ -1,4 +1,4 @@
-import { type SkillSigned, type SkillUnsigned, type BotLease, type BotLoginRevocation, type BotNodePolicySnapshot, type BotPersonalCommand, type BotPersonalSignedCommand, type BotSigned, type PlatformAudience, type PlatformPurpose, type PlatformSigned, type PlatformTimeRequest, type PlatformVerify, type TrustBundle } from '@dsh-mobile/protocol';
+import { type SkillDelivery, type SkillSigned, type SkillUnsigned, type BotLease, type BotLoginRevocation, type BotNodePolicySnapshot, type BotPersonalCommand, type BotPersonalSignedCommand, type BotSigned, type PlatformAudience, type PlatformPurpose, type PlatformSigned, type PlatformTimeRequest, type PlatformVerify, type TrustBundle } from '@dsh-mobile/protocol';
 import type { PlatformStore } from './platform-store.ts';
 import { TrustAuthority } from './trust-authority.ts';
 export declare const verifyEd25519: PlatformVerify;
@@ -20,6 +20,18 @@ export declare class PlatformSigning {
     private selfCheck;
     private domainOf;
     signSkill(body: Omit<SkillUnsigned, 'issuer' | 'kid' | 'schemaVersion'>): SkillSigned;
+    private skillContext;
+    skillRelease(signature: string, expected: SkillDelivery, now: number): {
+        schemaVersion: 1;
+        issuer: string;
+        kid: string;
+    } & {
+        purpose: "skill-release";
+        payload: import("@dsh-mobile/protocol").SkillReleaseEvidence;
+    } & {
+        signature: string;
+    };
+    checkSkillDelivery(signature: string, expected: SkillDelivery, now: number): void;
     verifyBusinessLease(value: unknown, hostId: string): PlatformSigned<'business-lease'>;
     time(request: PlatformTimeRequest): PlatformSigned;
     /** Policies may last up to the protocol maximum; the active key always covers that. */

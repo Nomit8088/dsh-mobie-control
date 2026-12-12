@@ -163,6 +163,13 @@ for (const [target, domain, purpose] of [[host, 'dsh', 'host-skill-delivery'], [
     for (const patch of [{ desiredRevision: 3 }, { treeDigest: digest }, { action: 'rollback' }, { extra: 1 }]) {
       assert.equal(p.verifySkillDelivery({ ...permit, payload: { ...payload, ...patch } }, ctx).ok, false);
     }
+    for (const patch of [{ kid: digest }, { signature: 'A'.repeat(86) }, { issuer: 'other' },
+      { purpose: domain === 'bot' ? 'host-skill-delivery' : 'bot-skill-delivery' }]) {
+      assert.equal(p.verifySkillDelivery({ ...permit, ...patch },ctx).ok,false);
+    }
+    if (domain === 'bot') for (const patch of [{ botId: 'another' }, { spaceId: `space_${'b'.repeat(32)}` }]) {
+      assert.equal(p.verifySkillDelivery(permit,{ ...ctx,target:{ ...target,...patch } }).ok,false);
+    }
     const wrong = fixture(domain === 'bot' ? 'dsh' : 'bot');
     assert.equal(p.verifySkillDelivery(wrong.signed(purpose, payload), { ...wrong.context, ...binding }).error, 'auth/purpose');
     assert.equal(p.verifySkillDelivery(signed('skill-release', release), ctx).ok, false);
@@ -172,3 +179,9 @@ for (const [target, domain, purpose] of [[host, 'dsh', 'host-skill-delivery'], [
     }
   });
 }
+
+test('resource plan page and admin path stay bounded and exact', () => {
+  assert.equal(p.skillMethodForPath('admin', '/api/v1/admin/resources/skills/review'), 'review');
+  assert.equal(p.skillMethodForPath('admin', '/api/v1/admin/resources/skills/download'), null);
+  for (const limit of [0,1,20,21,1.5]) assert.equal(p.isSkillRequest('host','plan',{ ...requests.plan, limit }), [1,20].includes(limit));
+});

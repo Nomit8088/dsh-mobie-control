@@ -1,4 +1,4 @@
-import { isSkillTarget, platformCanonicalJson, type SkillTarget } from '@dsh-mobile/protocol';
+import { isSkillTarget, parseBotNodePolicySnapshot, parseHostPolicySnapshot, platformCanonicalJson, type SkillTarget } from '@dsh-mobile/protocol';
 import { requirePlatform } from './platform-common.ts';
 import { sqliteGet, type ControlStore } from './platform-control-helpers.ts';
 
@@ -25,6 +25,11 @@ export function skillSubject(store: ControlStore, actor: SkillActor, now: number
   return { accountId, admin: false, subject: platformCanonicalJson({ ...identity, registrationId, deviceId, deviceEpoch: phone.epoch }) };
 }
 
+export function resourceSubject(store: ControlStore, actor: SkillActor, now: number) {
+  const who = skillSubject(store, actor, now);
+  return { ...who, subject: platformCanonicalJson({ resources: who.subject }) };
+}
+
 /** Distribution does not confer a dispatch lease or permission to execute a connector. */
 export function skillAuthority(store: ControlStore, target: SkillTarget, now: number) {
   requirePlatform(isSkillTarget(target));
@@ -49,5 +54,53 @@ export function skillAuthority(store: ControlStore, target: SkillTarget, now: nu
       AND n.approval='approved' AND n.status='enabled' AND n.applied_revision=n.desired_revision`).get(targetId,accountId,target.botId);
   requirePlatform(row && Object.values(row).every(x => typeof x === 'number' && Number.isSafeInteger(x) && x > 0)
     && Number(row.expiresAt) > now, 'permission/denied');
-  return { ...row, grantEpoch: Number(row.grantEpoch), policyRevision: Number(row.policyRevision), expiresAt: Number(row.expiresAt) };
+  return { ...row, endpointEpoch: Number(row.endpointEpoch), grantEpoch: Number(row.grantEpoch), policyRevision: Number(row.policyRevision), expiresAt: Number(row.expiresAt) };
+}
+
+// Keep the v22 upload subject stable. Release approvals additionally pin the recipient key.
+export function deliveryAuthority(store: ControlStore, target: SkillTarget, now: number) {
+  const endpoint = target.targetKind === 'host'
+    ? store.db.prepare("SELECT json_extract(entity,'$.hostKeyFingerprint') AS fingerprint FROM platform_control_hosts WHERE host_id=?").get(target.targetId)
+    : store.db.prepare('SELECT key_fingerprint AS fingerprint FROM platform_bot_nodes WHERE node_id=?').get(target.targetId);
+  return { ...skillAuthority(store,target,now), fingerprint: endpoint?.fingerprint ?? null };
+}
+
+export type SkillEndpoint = { hostId: string; keyFingerprint: string } | { nodeId: string; keyFingerprint: string };
+
+/** Compare current database grants with what the authenticated endpoint actually applied. */
+export function skillProjection(store: ControlStore, actor: SkillEndpoint, now: number) {
+  if ('hostId' in actor) {
+    const row = store.db.prepare(`SELECT f.domain_id,f.owner_id,p.body FROM platform_control_hosts h
+      JOIN platform_fixed_claims f USING(host_id) JOIN platform_control_policies p USING(host_id)
+      WHERE h.host_id=? AND json_extract(h.entity,'$.hostKeyFingerprint')=? AND p.revision=json_extract(h.entity,'$.appliedRevision')`)
+      .get(actor.hostId,actor.keyFingerprint);
+    const policy = row && parseHostPolicySnapshot(JSON.parse(String(row.body)));
+    const target = { targetKind: 'host' as const, targetId: actor.hostId, accountId: String(row?.owner_id) };
+    requirePlatform(policy && policy.hostId === actor.hostId && policy.fixedOwnerDomainId === row?.domain_id
+      && policy.hostStatus === 'enabled' && policy.hostApproval === 'approved' && policy.mode === 'exclusive'
+      && policy.exclusiveOwnerAccountId === target.accountId && policy.expiresAt > now,'permission/denied');
+    const member = policy.members.find(m => m.accountId === target.accountId);
+    const live = skillAuthority(store,target,now);
+    requirePlatform(policy.hostEpoch === live.endpointEpoch && policy.policyRevision === live.policyRevision && policy.expiresAt === live.expiresAt
+      && member?.status === 'enabled' && member.membershipEpoch === live.grantEpoch,'permission/denied');
+    return { kind: 'host' as const, id: actor.hostId, allows: (scope: SkillTarget) => platformCanonicalJson(scope) === platformCanonicalJson(target) };
+  }
+  const row = store.db.prepare(`SELECT n.node_epoch,n.applied_revision,n.policy_expires_at,p.body FROM platform_bot_nodes n
+    JOIN platform_bot_node_policies p USING(node_id) WHERE n.node_id=? AND n.key_fingerprint=? AND n.status='enabled'
+    AND n.approval='approved' AND n.desired_revision=n.applied_revision AND p.revision=n.applied_revision AND n.policy_expires_at>?`)
+    .get(actor.nodeId,actor.keyFingerprint,now);
+  const policy = row && parseBotNodePolicySnapshot(JSON.parse(String(row.body)));
+  requirePlatform(policy && policy.nodeId === actor.nodeId && policy.nodeEpoch === row?.node_epoch && policy.policyRevision === row?.applied_revision
+    && policy.nodeStatus === 'enabled' && policy.nodeApproval === 'approved' && policy.expiresAt === row?.policy_expires_at,'permission/denied');
+  return { kind: 'node' as const, id: actor.nodeId, allows: (target: SkillTarget) => {
+    if (target.targetKind !== 'node' || target.targetId !== actor.nodeId) return false;
+    const account = policy.accountPolicies.find(a => a.accountId === target.accountId);
+    const bot = policy.bots.find(b => b.botId === target.botId);
+    const grant = policy.grants.find(g => g.accountId === target.accountId && g.botId === target.botId);
+    if (account?.status !== 'enabled' || bot?.status !== 'enabled' || grant?.status !== 'enabled') return false;
+    return !!store.db.prepare(`SELECT 1 FROM platform_bot_grants g JOIN platform_bot_account_policies p USING(node_id,account_id)
+      JOIN platform_bot_registrations r USING(node_id,bot_id) WHERE g.node_id=? AND g.account_id=? AND g.bot_id=?
+      AND g.grant_epoch=? AND p.revision=? AND r.definition_revision=?`).get(actor.nodeId,target.accountId,target.botId,
+      grant.grantEpoch,account.policyRevision,bot.definitionRevision);
+  } };
 }

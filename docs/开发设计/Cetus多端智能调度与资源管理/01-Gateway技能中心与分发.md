@@ -131,11 +131,11 @@ Gateway 控制台、制品目录、策略签名、协议、Bridge 本机安装�
 | F 双向更新、分叉与撤销 | D、E | 文件监听合并保存，启动和周期扫描补漏。实现上游跟踪、冲突、回退、本机卸载和全局下架。保留恢复入口与删除修订 | 同基线并改保留两份。实装回报不触发再上传。拔盘不下架，本机卸载不重装，下架后旧报告不能复活，回退仍用更高分发修订 |
 | G 验收与回退 | A～F | 先跑独立夹具，待两端安装与授权核实且本人选择后，在独立受控目录演练 E01。同步协议、平台说明、兼容表、变更记录并构建审阅跟踪产物 | 旧客户端混用、断网补齐、安装失败恢复、授权收回和原入口恢复各留证。未验证主机执行限制时不向 Bot 暴露受限执行 |
 
-**2026-12-12 进度**　A、B 已在 Mac 隔离库验证，见[协议测试](../../../packages/mobile-protocol/test/skill-resources.test.mjs)、[迁移测试](../../../packages/gateway/test/platform-storage.test.mjs)和[元数据测试](../../../packages/gateway/test/platform-skills.test.mjs)。两台虚构主机使用临时密钥和模拟字节核验个人候选、确认、签发和精确回报。C 已在 Mac 用[合成目录](../../../packages/gateway/test/skill-bundle.test.mjs)、[独立 HTTPS](../../../packages/gateway/test/platform-skill-api.test.mjs)和 v22 分块日志验证[实际包与候选](../../shared/protocol.md#受控包与上传)。D～G 仍需审核下载、定向分发、运行环境检查、安装和恢复。
+**2026-12-12 进度**　A、B 已在 Mac 隔离库验证，见[协议测试](../../../packages/mobile-protocol/test/skill-resources.test.mjs)、[迁移测试](../../../packages/gateway/test/platform-storage.test.mjs)和[元数据测试](../../../packages/gateway/test/platform-skills.test.mjs)。两台虚构主机使用临时密钥和模拟字节核验个人候选、确认、签发和精确回报。C 已在 Mac 用[合成目录](../../../packages/gateway/test/skill-bundle.test.mjs)、[独立 HTTPS](../../../packages/gateway/test/platform-skill-api.test.mjs)和 v22 分块日志验证[实际包与候选](../../shared/protocol.md#受控包与上传)。D 已在 Mac 通过[四端 HTTPS](../../../packages/gateway/test/platform-skill-api.test.mjs)、[审核与恢复](../../../packages/gateway/test/platform-skills.test.mjs)及[分发回归](../../../packages/gateway/test/platform-skill-delivery.test.mjs)。真实文件由虚构端点下载验签，回报为模拟结果。E～G 仍需运行环境检查、安装、同步和恢复。
 
 **A 步需要固定的接口细节**
 
-1. [节点挑战](../../../packages/mobile-protocol/src/bot-node.ts)的请求和应答都限定 `/api/v1/bot-nodes/`。[Gateway 路由](../../../packages/gateway/src/platform-api.ts)按路径区分主机、手机和节点证明。拟保留下方通用路径作为逻辑操作名，传输分别使用 `/api/v1/bridge/resources/skills/`、`/api/v1/bot-nodes/resources/skills/`、`/api/v1/app/resources/skills/` 下的精确操作，管理台沿用登录、Origin 和 CSRF 检查，统一进入一套业务授权。节点只为自己的获准投影拉取和回报，主机另可提交本人选择的候选，发布及扩权须核实维护者。任何端侧证明都不直接授予维护权。拒绝身份混用，保留现有挑战规则。
+1. [节点挑战](../../../packages/mobile-protocol/src/bot-node.ts)的请求和应答都限定 `/api/v1/bot-nodes/`。[Gateway 路由](../../../packages/gateway/src/platform-api.ts)按路径区分主机、手机和节点证明。保留下方通用路径作为逻辑操作名，传输分别使用 `/api/v1/bridge/resources/skills/`、`/api/v1/bot-nodes/resources/skills/`、`/api/v1/app/resources/skills/` 下的精确操作，管理台沿用登录、Origin 和 CSRF 检查，统一进入一套业务授权。节点只为自己的获准投影拉取和回报，主机另可提交本人选择的候选，发布及扩权须核实维护者。任何端侧证明都不直接授予维护权。拒绝身份混用，保留现有挑战规则。
 2. `begin` 首次导入要声明归属和接管范围，服务端核实主体。清单以规范相对路径排序的记录数组表示，[规范 JSON](../../../packages/mobile-protocol/src/platform-sign.ts) 不接受路径作为对象键。区分清单摘要、传输包摘要、实装文件树摘要及本人预览的变更摘要。变更摘要涵盖候选、基线、依赖、授权差异、目标与策略修订。分块编码后连同信封须符合 [65,536 字节请求限制](../../../packages/mobile-protocol/src/platform.ts)。文件写入前预留上传记录，写完再在短事务复查授权和修订，禁止在同步事务内等待文件操作。
 3. [主机与节点信任域](../../../packages/mobile-protocol/src/trust-keys.ts)分配不同签名用途。不可变发布证据与有期限的定向分发许可分开，后者绑定目标类型和 ID、账号范围、授权代次、动作、修订和摘要。每块下载重验当前计划。回退和下架也要重新授权。
 4. `plan` 的 `sinceRevision` 表示该目标变更流的单调游标，与单个 Skill 的编辑修订分开。游标过旧则重新核对全量。`report` 需指向原分发记录、期望修订和版本，应用成功须匹配实装摘要。写请求按主体、方法、`operationId` 与规范参数摘要持久对账，异参拒绝，未知结果可查原操作。安装队列不得阻塞策略撤权。
@@ -150,7 +150,7 @@ Gateway 控制台、制品目录、策略签名、协议、Bridge 本机安装�
 
 ## 接口文档
 
-下表用 `/api/v1/resources/skills/{操作}` 表示逻辑操作。Gateway HTTPS `POST` 已开放 `begin/upload/candidate` 和对应 `status`，其余操作待接入，实际路径按 [P1 实施顺序](#p1-实施顺序) 的身份前缀区分，沿用 [00](00-总体架构与产品设计.md) 的身份、分页和写入约定。控制台通过管理服务调用同一权限检查，主机只能以已登记身份操作自己的目标。包上传和下载使用有界分块，二进制不进入 Bot 提示词。
+下表用 `/api/v1/resources/skills/{操作}` 表示逻辑操作。Gateway HTTPS `POST` 已接通[审核与签名分发](../../shared/protocol.md#审核与签名分发)，`fork/rollback/remove` 留待 F，实际路径按 [P1 实施顺序](#p1-实施顺序) 的身份前缀区分，沿用 [00](00-总体架构与产品设计.md) 的身份、分页和写入约定。控制台通过管理服务调用同一权限检查，主机只能以已登记身份操作自己的目标。包上传和下载使用有界分块，二进制不进入 Bot 提示词。
 
 | 操作 | 输入 → 返回 | 关键条件 |
 | --- | --- | --- |
@@ -162,7 +162,7 @@ Gateway 控制台、制品目录、策略签名、协议、Bridge 本机安装�
 | `configure` | `skillId,grants,targets,publishMode,changeDigest,confirmationId? → revision` | 扩权须确认，普通使用者不能提升权限 |
 | `fork`、`rollback` | `fork(skillId,releaseId) → skillId,baseReleaseId`，`rollback(skillId,releaseId,confirmationId) → revision` | 回退保留版本历史 |
 | `remove` | `skillId,mode=local/retire,targetId?,confirmationId → state` | 本机卸载必须指定目标，退役须维护权 |
-| `plan` | `targetId,sinceRevision → signedChanges,nextRevision,resetRequired` | 每条变更绑定 `deliveryId,skillId,desiredRevision,action,releaseId?`。删除动作无需版本包 |
+| `plan` | `targetId,sinceRevision,limit? → signedChanges,releases,nextRevision,resetRequired,hasMore` | 每条变更绑定 `deliveryId,skillId,desiredRevision,action,releaseId?`。删除动作无需版本包 |
 | `download`、`report` | `download(deliveryId,releaseId,offset,length) → bytes,eof`，`report(deliveryId,desiredRevision,releaseId?,state,observedDigest?,error?) → revision` | 仅服务自身授权的目标。安装成功必填版本与实装摘要，错误脱敏 |
 | `status` | `method,operationId → state,receipt?` | 限原主体，仍须当前可见。未知不可当作未执行 |
 

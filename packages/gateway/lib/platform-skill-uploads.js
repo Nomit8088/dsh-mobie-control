@@ -2,9 +2,9 @@ import { randomBytes } from 'node:crypto';
 import { parseSkillRequest, platformCanonicalJson as json, skillCanonicalDigest as digest, SKILL_MAX_CHUNK_BYTES, } from '@dsh-mobile/protocol';
 import { PlatformHttpError, requirePlatform, sha256 } from "./platform-common.js";
 import { sqliteAll, sqliteGet } from "./platform-control-helpers.js";
-import { skillAuthority, skillSubject } from "./platform-skill-access.js";
-import { SkillFiles } from "./platform-skill-files.js";
-import { PlatformSkills } from "./platform-skills.js";
+import { skillAuthority, resourceSubject } from "./platform-skill-access.js";
+import { PlatformSkillDelivery } from "./platform-skill-delivery.js";
+import { PlatformSkillReview } from "./platform-skill-review.js";
 import { assertSkillText, MAX_BUNDLE_BYTES, verifySkillBundle } from "./skill-bundle.js";
 const lifetime = 30 * 60_000;
 const maxChunks = 1024;
@@ -16,12 +16,7 @@ function checked(read) {
         throw new PlatformHttpError('request/invalid');
     }
 }
-export class PlatformSkillUploads extends PlatformSkills {
-    files;
-    constructor(store, signing) {
-        super(store, signing);
-        this.files = new SkillFiles(store.db.location());
-    }
+export class PlatformSkillUploads extends PlatformSkillReview {
     context(actor, now) {
         if ('hostId' in actor) {
             const row = this.store.db.prepare('SELECT owner_id FROM platform_fixed_claims WHERE host_id=?').get(actor.hostId);
@@ -31,8 +26,7 @@ export class PlatformSkillUploads extends PlatformSkills {
             const authority = skillAuthority(this.store, host, now);
             return { now, host, who: { accountId, admin: false, subject: json({ host, keyFingerprint: actor.keyFingerprint, authority }) } };
         }
-        const who = skillSubject(this.store, actor, now);
-        return { now, who: { ...who, subject: json({ resources: who.subject }) } };
+        return { now, who: resourceSubject(this.store, actor, now) };
     }
     authority(ctx, skillId, targets) {
         const item = this.item(ctx.who, skillId, 'suggest');
@@ -114,9 +108,19 @@ export class PlatformSkillUploads extends PlatformSkills {
         }
     }
     async execute(actor, method, data, reauthenticate) {
-        const channel = 'hostId' in actor ? 'host' : actor.deviceId ? 'app' : 'admin';
-        const input = parseSkillRequest(channel, method, data);
-        requirePlatform(input);
+        const channel = 'nodeId' in actor ? 'node' : 'hostId' in actor ? 'host' : actor.deviceId ? 'app' : 'admin';
+        const request = parseSkillRequest(channel, method, data);
+        requirePlatform(request);
+        if ('nodeId' in actor || method === 'plan' || method === 'download' || method === 'report' || ('method' in request && request.method === 'report')) {
+            requirePlatform('hostId' in actor || 'nodeId' in actor, 'permission/denied');
+            return new PlatformSkillDelivery(this.store, this.signing).pull(actor, method, request, reauthenticate);
+        }
+        if (['list', 'diff', 'preview', 'configure', 'review'].includes(method) || ('method' in request && ['preview', 'configure', 'review'].includes(request.method))) {
+            requirePlatform(!('hostId' in actor), 'permission/denied');
+            return this.manage(actor, method, request, reauthenticate);
+        }
+        requirePlatform(method === 'begin' || method === 'upload' || method === 'candidate' || method === 'status');
+        const input = request;
         const transact = (fn) => this.store.transaction(now => {
             reauthenticate();
             return fn(this.context(actor, now));
@@ -218,6 +222,21 @@ export class PlatformSkillUploads extends PlatformSkills {
             const facts = checked(() => verifySkillBundle(bytes));
             requirePlatform(facts.bundleDigest === row.bundle_digest && facts.manifestDigest === input.manifestDigest);
             await this.files.retain(uploadId, bytes, facts.bundleDigest);
+            const auto = transact(ctx => {
+                if (lookup(ctx))
+                    return;
+                const { item } = this.active(ctx, uploadId);
+                if (ctx.host || item.publish_mode !== 'auto' || item.current_release_id !== input.baseReleaseId)
+                    return;
+                return this.checkDependencies(ctx.who, item.skill_id, facts.manifest);
+            });
+            const checks = [];
+            if (auto) {
+                checks.push((await this.files.inspect({ manifest_digest: facts.manifestDigest, tree_digest: facts.treeDigest,
+                    bundle_digest: facts.bundleDigest, bytes: bytes.length })).recheck);
+                for (const dep of auto)
+                    checks.push((await this.files.inspect(dep)).recheck);
+            }
             return transact(ctx => {
                 const previous = lookup(ctx);
                 if (previous)
@@ -225,12 +244,23 @@ export class PlatformSkillUploads extends PlatformSkills {
                 const { item, binding } = this.active(ctx, uploadId);
                 const base = item.current_release_id ?? item.base_release_id;
                 requirePlatform(item.revision === binding.revision || (input.baseReleaseId ?? null) !== base, 'revision/conflict');
-                this.checkDependencies(ctx.who, item.skill_id, facts.manifest);
+                const deps = this.checkDependencies(ctx.who, item.skill_id, facts.manifest);
                 const result = this.insertCandidate(ctx.who, { ...facts, skillId: item.skill_id, operationId, expectedRevision: item.revision,
                     bytes: bytes.length, ...(input.baseReleaseId ? { baseReleaseId: input.baseReleaseId } : {}) });
-                save(ctx, item.skill_id, result, binding.targets);
+                let saved = result;
+                if (auto && result.state === 'pending' && JSON.stringify(auto) === JSON.stringify(deps)) {
+                    for (const check of checks)
+                        check();
+                    const release = this.autoPublish(ctx.who, { action: 'publish', operationId, skillId: item.skill_id,
+                        candidateId: result.candidateId, expectedRevision: item.revision }, ctx.now);
+                    for (const check of checks)
+                        check();
+                    if (release?.releaseId)
+                        saved = { ...result, state: 'published', revision: release.revision, releaseId: release.releaseId };
+                }
+                save(ctx, item.skill_id, saved, binding.targets);
                 this.store.db.prepare('UPDATE platform_skill_uploads SET expires_at=0 WHERE upload_id=?').run(uploadId);
-                return result;
+                return saved;
             });
         }
         catch (error) {

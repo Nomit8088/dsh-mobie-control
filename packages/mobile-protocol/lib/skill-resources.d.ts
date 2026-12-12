@@ -183,6 +183,7 @@ export interface SkillRequestMap {
     plan: {
         targetId: string;
         sinceRevision: number;
+        limit?: number;
     };
     download: {
         deliveryId: string;
@@ -211,6 +212,13 @@ export interface SkillSummary extends SkillMetadata {
     skillId: string;
     revision: number;
     publishMode: SkillPublishMode;
+    role?: SkillRole;
+    candidates?: {
+        candidateId: string;
+        state: 'pending' | 'conflict';
+        version: string;
+        baseReleaseId?: string;
+    }[];
     currentReleaseId?: string;
     upstreamId?: string;
     baseReleaseId?: string;
@@ -220,7 +228,19 @@ export interface SkillDiff {
         path: string;
         change: 'added' | 'modified' | 'removed';
     }[];
-    scopeChanges: ('grants' | 'targets' | 'dependencies' | 'publishMode' | 'executors' | 'resources' | 'scripts')[];
+    scopeChanges: ('grants' | 'targets' | 'dependencies' | 'publishMode' | 'executors' | 'resources' | 'scripts' | 'metadata' | 'connectors' | 'platforms' | 'modelInvocable')[];
+    before?: Omit<SkillManifest, 'files'>;
+    after?: Omit<SkillManifest, 'files'>;
+    targets?: SkillTarget[];
+    configuration?: {
+        previous: Configuration;
+        proposed: Configuration;
+    };
+    dependencies?: {
+        skillId: string;
+        releaseId: string;
+        revision: number;
+    }[];
 }
 interface Revision {
     revision: number;
@@ -243,6 +263,11 @@ export interface SkillResponseMap {
         skillId: string;
         candidateId: string;
         state: 'pending' | 'conflict';
+    } | Revision & {
+        skillId: string;
+        candidateId: string;
+        state: 'published';
+        releaseId: string;
     };
     preview: Revision & {
         changeDigest: string;
@@ -271,6 +296,10 @@ export interface SkillResponseMap {
         }>[];
         nextRevision: number;
         resetRequired: boolean;
+        hasMore?: boolean;
+        releases?: Extract<SkillSigned, {
+            purpose: 'skill-release';
+        }>[];
     };
     download: {
         bytes: string;

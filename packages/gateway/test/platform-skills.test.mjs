@@ -35,7 +35,7 @@ function fixture(t) {
   const options = { dbPath: join(root, 'data/platform.sqlite'), witnessPath: join(root, 'witness.sqlite'), origin: 'https://fixture.example.com' };
   const pem = generateKeyPairSync('ed25519').privateKey.export({ type: 'pkcs8', format: 'pem' });
   const f = { open(initialize = false) {
-    f.store = new PlatformStore({ ...options, initialize });
+    f.store = new PlatformStore({ ...options, initialize, fault: phase => f.fault?.(phase) });
     f.signing = new PlatformSigning(f.store, pem);
     f.signing.initialize();
     f.skills = new PlatformSkills(f.store, f.signing);
@@ -268,14 +268,18 @@ test('role downgrade blocks maintenance receipts and fork permission is independ
   assert.throws(() => s.status(alice,'preview',change.operationId),denied);
 });
 
-async function realPack(t, slug = 'review-commit', extra = {}) {
+async function realPack(t, slug = 'review-commit', extra = {}, content = {}) {
   const { packSkillBundle, verifySkillBundle } = await import('../src/skill-bundle.ts');
-  const { writeFileSync } = await import('node:fs');
+  const { writeFileSync, mkdirSync } = await import('node:fs');
   const root = mkdtempSync(join(tmpdir(), 'skill-source-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const { files, ...metadata } = artifact(slug, extra).manifest;
   writeFileSync(join(root, 'SKILL.md'), 'Synthetic fixture\n');
   writeFileSync(join(root, 'manifest.yaml'), JSON.stringify(metadata));
+  for (const [path,text] of Object.entries(content)) {
+    mkdirSync(join(root,path,'..'),{ recursive: true });
+    writeFileSync(join(root,path),text);
+  }
   const bytes = await packSkillBundle(root);
   const { manifest, manifestDigest, bundleDigest } = verifySkillBundle(bytes);
   return { bytes, begin: { ...write(0), totalBytes: bytes.length, bundleDigest, newSkill: skill(slug) },
@@ -442,3 +446,189 @@ test('new skill declaration must match the verified package and a host cannot sw
   await run('upload', chunk(uploadId, bytes), actor);
   await assert.rejects(run('candidate', { ...candidate, uploadId }, actor), { code: 'request/invalid' });
 });
+
+async function submit(run, pack, previous, actor = alice) {
+  const { bytes, begin, candidate } = pack;
+  const start = previous ? { ...write(previous.revision), skillId: previous.skillId, totalBytes: bytes.length, bundleDigest: begin.bundleDigest } : begin;
+  const { uploadId, revision } = await run('begin', start, actor);
+  await run('upload', chunk(uploadId, bytes), actor);
+  return run('candidate', { ...candidate, uploadId, expectedRevision: revision, ...(previous?.releaseId ? { baseReleaseId: previous.releaseId } : {}) }, actor);
+}
+async function approve(run, item, action = 'publish', configuration, actor = alice) {
+  const change = configuration ?? { candidateId: item.candidateId };
+  const preview = { ...write(item.revision), action, change };
+  const { confirmationId, changeDigest } = await run('preview', preview, actor);
+  return { ...write(item.revision), ...change, ...(configuration ? {} : { action }), confirmationId, changeDigest };
+}
+test('resource review binds uploaded bytes, confirmation, revision and wire receipt after reopen', async t => {
+  const f = fixture(t), run = await uploads(f), pack = await realPack(t);
+  pack.begin.newSkill.targets = [host,other];
+  const item = await submit(run,pack);
+  assert.deepEqual((await run('list',{},bob)).items,[]);
+  const [row] = (await run('list',{})).items;
+  assert.equal(row.candidates[0].candidateId,item.candidateId);
+  const request = await approve(run,item);
+  await assert.rejects(run('review',request,bob),denied);
+  await assert.rejects(run('review',{ ...request, changeDigest: sha256('bad') }),denied);
+  const results = await Promise.all([run('review',request),run('review',request)]);
+  assert.deepEqual(results[0],results[1]);
+  assert.equal(results[0].state,'published');
+  assert.equal(f.store.db.prepare('SELECT count(*) AS n FROM platform_skill_installs').get().n,2);
+  await assert.rejects(run('review',{ ...request, action: 'reject' }),{ code: 'operation/conflict' });
+  await assert.rejects(run('review',{ ...request, operationId: id('operation') }));
+  f.store.close(); f.open();
+  const resumed = await uploads(f), query = { method: 'review', operationId: request.operationId };
+  const status = await resumed('status',query);
+  assert.equal((await import('@dsh-mobile/protocol')).isSkillStatus(status,query),true);
+  assert.equal(status.receipt.parameterDigest,sha256(platformCanonicalJson(request)));
+  assert.deepEqual(status.receipt.result,results[0]);
+});
+
+async function published(run, pack) {
+  const item = await submit(run,pack);
+  const release = await run('review',await approve(run,item));
+  return { ...release, skillId: item.skillId };
+}
+async function configure(run, item, publishMode, grants = [], targets = []) {
+  const request = await approve(run,item,'configure',{ skillId: item.skillId, grants, targets, publishMode });
+  const result = await run('configure',request);
+  assert.deepEqual(await run('configure',request),result);
+  return { ...item,...result };
+}
+test('explicit auto policy publishes only low-risk maintainer updates and stops on scope changes or revocation', async t => {
+  const f = fixture(t), run = await uploads(f);
+  const base = await published(run,await realPack(t));
+  const auto = await configure(run,base,'auto');
+  const next = await submit(run,await realPack(t,'review-commit',{ version:'2' },{ 'SKILL.md':'new text' }),auto);
+  assert.equal(next.state,'published');
+  for (const [meta,content] of [[{}, { 'scripts/check.sh':'echo fixture' }], [{ platforms:['darwin','linux'] }],
+    [{ resources:['project.root'] }], [{ requiredConnectors:['dsh','cteam'] }], [{ executors:['bot','dsh'] }]]) {
+    const pending = await submit(run,await realPack(t,'review-commit',{ version:'3',...meta },content),next);
+    assert.equal(pending.state,'pending');
+  }
+  const revoked = await configure(run,next,'confirm');
+  assert.equal((await submit(run,await realPack(t,'review-commit',{ version:'4' }),revoked)).state,'pending');
+});
+test('publication refuses absent, corrupted or linked artifacts, expired confirmation and changed target epochs', async t => {
+  const f = fixture(t), run = await uploads(f), pack = await realPack(t);
+  pack.begin.newSkill.targets = [host];
+  const item = await submit(run,pack), request = await approve(run,item);
+  const path = join(`${f.store.db.location()}.skills`,'sha256',pack.begin.bundleDigest);
+  const { renameSync, writeFileSync, unlinkSync, symlinkSync, linkSync } = await import('node:fs');
+  renameSync(path,path+'.orig');
+  await assert.rejects(run('review',request));
+  writeFileSync(path,Buffer.alloc(pack.bytes.length));
+  await assert.rejects(run('review',request));
+  unlinkSync(path);
+  for (const link of [linkSync,...(process.platform === 'win32' ? [] : [symlinkSync])]) {
+    link(path+'.orig',path);
+    await assert.rejects(run('review',request));
+    unlinkSync(path);
+  }
+  renameSync(path+'.orig',path);
+  f.store.db.exec(`UPDATE platform_skill_confirmations SET expires_at=1`);
+  await assert.rejects(run('review',request),denied);
+  const fresh = await approve(run,item);
+  f.store.db.exec(`UPDATE platform_control_members SET entity=json_set(entity,'$.membershipEpoch',2)`);
+  await assert.rejects(run('review',fresh),denied);
+  assert.equal(f.store.db.prepare('SELECT count(*) AS n FROM platform_skill_releases').get().n,0);
+});
+test('list cursor binds subject and filter, diff enforces candidate access and compares verified manifests', async t => {
+  const f = fixture(t), run = await uploads(f);
+  const first = await published(run,await realPack(t,'cw-design',{}, { 'templates/a.md':'a', 'references/b.md':'b' }));
+  await published(run,await realPack(t));
+  const page = await run('list',{ ownerKind:'personal',limit:1 });
+  assert.equal(page.items[0].skillId,first.skillId);
+  assert.equal((await run('list',{ ownerKind:'personal',cursor:page.nextCursor })).items[0].slug,'review-commit');
+  await assert.rejects(run('list',{ cursor:page.nextCursor }));
+  await assert.rejects(run('list',{ ownerKind:'personal',cursor:page.nextCursor },bob));
+  const current = await configure(run,first,'confirm',[{ subjectId:bob.accountId,role:'use',allowFork:false }]);
+  const item = await submit(run,await realPack(t,'cw-design',{ version:'2',modelInvocable:false,resources:['project.root'] },
+    { 'templates/a.md':'changed','scripts/tool.py':'fixture' }),current);
+  const request = { skillId:first.skillId,fromId:first.releaseId,toId:item.candidateId };
+  await assert.rejects(run('diff',request,bob),denied);
+  assert.equal((await run('list',{},bob)).items[0].candidates,undefined);
+  const diff = await run('diff',request);
+  assert.deepEqual(new Set(diff.files.map(row=>row.change)),new Set(['modified','added','removed']));
+  assert.deepEqual(diff.after.resources,['project.root']);
+  for (const change of ['modelInvocable','resources','metadata','scripts']) assert.ok(diff.scopeChanges.includes(change));
+  assert.equal((await run('review',await approve(run,item,'reject'))).state,'rejected');
+});
+
+for (const phase of ['before-commit','after-commit']) test(`review ${phase} fault reconciles using original operation and immutable release`, async t => {
+  const f = fixture(t), run = await uploads(f), item = await submit(run,await realPack(t));
+  const request = await approve(run,item);
+  f.fault = point => {
+    if (point === phase && f.store.db.prepare('SELECT 1 FROM platform_skill_releases').get()) throw Error('fixture crash');
+  };
+  await assert.rejects(run('review',request),/fixture crash/);
+  f.fault = undefined;
+  f.store.close(); f.open();
+  const resumed = await uploads(f);
+  const status = await resumed('status',{ method:'review',operationId:request.operationId });
+  assert.equal(status.state,phase === 'before-commit' ? 'unknown' : 'succeeded');
+  const result = await resumed('review',request);
+  if (status.receipt) assert.deepEqual(status.receipt.result,result);
+  assert.equal(f.store.db.prepare('SELECT count(*) AS n FROM platform_skill_releases').get().n,1);
+});
+
+test('competing reviews and reused versions cannot consume a second release or lose a candidate', async t => {
+  const f = fixture(t), run = await uploads(f);
+  const base = await published(run,await realPack(t));
+  const same = await submit(run,await realPack(t),base);
+  await assert.rejects(run('review',await approve(run,same)),conflict);
+  const a = await submit(run,await realPack(t,'review-commit',{ version:'2' }),base);
+  const b = await submit(run,await realPack(t,'review-commit',{ version:'3' }),base);
+  const asks = await Promise.all([approve(run,a),approve(run,b)]);
+  const results = await Promise.allSettled(asks.map(input => run('review',input)));
+  assert.equal(results.filter(r => r.status === 'fulfilled').length,1);
+  assert.equal(results.find(r => r.status === 'rejected').reason.code,conflict.code);
+  assert.equal(f.store.db.prepare(`SELECT count(*) AS n FROM platform_skill_candidates WHERE state='conflict'`).get().n,2);
+});
+
+test('shared suggest cannot auto-publish, preview receipt is fenced by live maintenance and grant epochs', async t => {
+  const f = fixture(t), run = await uploads(f), pack = await realPack(t);
+  pack.begin.newSkill.ownerKind = 'shared';
+  const first = await published(run,pack);
+  const grant = role => ({ subjectId:bob.accountId, role, allowFork:false });
+  const shared = await configure(run,first,'auto',[grant('suggest')]);
+  const item = await submit(run,await realPack(t,'review-commit',{ version:'2' }),shared,bob);
+  assert.equal(item.state,'pending');
+  await assert.rejects(approve(run,item,'publish',undefined,bob),denied);
+  const updated = await configure(run,shared,'confirm',[grant('maintain')]);
+  const preview = { ...write(updated.revision),action:'publish',change:{ candidateId:item.candidateId } };
+  const confirmed = await run('preview',preview,bob);
+  const status = { method:'preview',operationId:preview.operationId };
+  assert.ok((await import('@dsh-mobile/protocol')).isSkillStatus(await run('status',status,bob),status));
+  const review = { ...write(updated.revision),...preview.change,action:'publish',changeDigest:confirmed.changeDigest,confirmationId:confirmed.confirmationId };
+  await assert.rejects(run('review',review),denied);
+  const config = await approve(run,updated,'configure',{ skillId:first.skillId,grants:[grant('use')],targets:[],publishMode:'confirm' });
+  f.store.db.prepare('UPDATE platform_users SET account_epoch=account_epoch+1 WHERE account_id=?').run(bob.accountId);
+  await assert.rejects(run('configure',config),denied);
+  f.store.db.prepare('UPDATE platform_users SET account_epoch=account_epoch-1 WHERE account_id=?').run(bob.accountId);
+  await configure(run,updated,'confirm',[grant('use')]);
+  await assert.rejects(run('status',status,bob),denied);
+});
+
+for (const [slug,dependency] of [['grill-me','grilling'],['cw-bugfix','cw-dev-env']]) {
+  test(`${slug} approval binds real dependency bytes and target selection`, async t => {
+    const f = fixture(t), run = await uploads(f);
+    const source = await realPack(t,dependency);
+    source.begin.newSkill.targets = [host];
+    const base = await published(run,source);
+    const pack = await realPack(t,slug,{ requiresSkills:[base.skillId], ...(slug === 'grill-me' ? { modelInvocable:false }
+      : { requiredConnectors:['dsh','cteam'],resources:['project.root'] }) });
+    pack.begin.newSkill.targets = [host];
+    const item = await submit(run,pack);
+    const old = await approve(run,item);
+    const removed = await configure(run,base,'confirm');
+    await assert.rejects(run('review',old),denied);
+    await configure(run,removed,'confirm',[],[host]);
+    const updated = await run('review',await approve(run,item));
+    assert.equal(updated.state,'published');
+    assert.equal(f.skills.plan(host,0).length,2);
+    const path = join(`${f.store.db.location()}.skills`,'sha256',source.begin.bundleDigest);
+    (await import('node:fs')).writeFileSync(path,Buffer.alloc(source.bytes.length));
+    await assert.rejects(approve(run,updated,'configure',{ skillId:item.skillId,grants:[],targets:[host],publishMode:'auto' }),{ code:'authority/unavailable' });
+  });
+}

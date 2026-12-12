@@ -1,22 +1,20 @@
-import { type SkillResponseMap } from '@dsh-mobile/protocol';
+import { type SkillMethod } from '@dsh-mobile/protocol';
 import { type SkillActor } from './platform-skill-access.ts';
-import { PlatformSkills } from './platform-skills.ts';
-import type { PlatformSigning } from './platform-signing.ts';
-import type { PlatformStore } from './platform-store.ts';
+import { PlatformSkillReview } from './platform-skill-review.ts';
 type Actor = SkillActor | {
     hostId: string;
     keyFingerprint: string;
 };
-type Method = 'begin' | 'upload' | 'candidate';
-export declare class PlatformSkillUploads extends PlatformSkills {
-    private readonly files;
-    constructor(store: PlatformStore, signing: PlatformSigning);
+export declare class PlatformSkillUploads extends PlatformSkillReview {
     private context;
     private authority;
     private begin;
     private active;
     private reserve;
     private clean;
-    execute(actor: Actor, method: Method | 'status', data: unknown, reauthenticate: () => void): Promise<SkillResponseMap[Method | 'status']>;
+    execute(actor: Actor | {
+        nodeId: string;
+        keyFingerprint: string;
+    }, method: SkillMethod, data: unknown, reauthenticate: () => void): Promise<any>;
 }
 export {};

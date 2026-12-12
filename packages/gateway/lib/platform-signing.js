@@ -1,5 +1,5 @@
 import { createPublicKey, sign, verify } from 'node:crypto';
-import { BOT_PERSONAL_COMMAND_LIFETIME_MS, PLATFORM_CHALLENGE_LIFETIME_MS, authorizeTrustKey, botCanonicalJson, botPersonalCommandSigningBytes, botSignedLifetime, botSigningBytes, parseBotSigned, parsePlatformSigned, platformCanonicalJson, platformSignedLifetime, platformSigningBytes, trustDomainOf, verifyPlatformSigned, skillSigningBytes, } from '@dsh-mobile/protocol';
+import { BOT_PERSONAL_COMMAND_LIFETIME_MS, PLATFORM_CHALLENGE_LIFETIME_MS, authorizeTrustKey, botCanonicalJson, botPersonalCommandSigningBytes, botSignedLifetime, botSigningBytes, parseBotSigned, parsePlatformSigned, platformCanonicalJson, platformSignedLifetime, platformSigningBytes, trustDomainOf, verifyPlatformSigned, skillSigningBytes, verifySkillDelivery, verifySkillRelease, } from '@dsh-mobile/protocol';
 import { requirePlatform, sha256 } from "./platform-common.js";
 import { SigningUnavailableError, TrustAuthority } from "./trust-authority.js";
 const SPKI_ED25519 = Buffer.from('302a300506032b6570032100', 'hex');
@@ -55,6 +55,26 @@ export class PlatformSigning {
             const unsigned = { ...body, schemaVersion: 1, issuer: this.store.issuer, kid: key.kid };
             return { ...unsigned, signature: sign(null, skillSigningBytes(unsigned), key.privateKey).toString('base64url') };
         });
+    }
+    skillContext(now) {
+        return { issuer: this.store.issuer, keyset: this.trust.currentKeyset(), time: timeContext(now), verify: verifyEd25519 };
+    }
+    skillRelease(signature, expected, now) {
+        const signed = JSON.parse(signature);
+        const release = verifySkillRelease(signed, this.skillContext(now));
+        requirePlatform(signed.purpose === 'skill-release' && release.ok && expected.action !== 'remove'
+            && release.value.skillId === expected.skillId && release.value.releaseId === expected.releaseId
+            && release.value.manifestDigest === expected.manifestDigest && release.value.bundleDigest === expected.bundleDigest
+            && release.value.treeDigest === expected.treeDigest && release.value.bytes === expected.bytes, 'auth/invalid');
+        return signed;
+    }
+    checkSkillDelivery(signature, expected, now) {
+        const { target, grantEpoch, policyRevision } = expected;
+        const result = verifySkillDelivery(JSON.parse(signature), { ...this.skillContext(now), target, grantEpoch, policyRevision });
+        requirePlatform(result.ok, !result.ok && result.error === 'auth/expired' ? 'auth/expired' : 'auth/invalid');
+        const { issuedAt, expiresAt } = result.value;
+        requirePlatform(issuedAt <= now && now < expiresAt && expiresAt <= expected.expiresAt, 'auth/expired');
+        requirePlatform(platformCanonicalJson(result.value) === platformCanonicalJson({ ...expected, issuedAt, expiresAt }), 'permission/denied');
     }
     verifyBusinessLease(value, hostId) {
         return this.store.transaction(now => {

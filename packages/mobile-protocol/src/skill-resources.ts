@@ -92,11 +92,12 @@ function files(v: unknown): boolean {
   }
   return paths.has('skill.md') && paths.has('manifest.yaml');
 }
-export function isSkillManifest(v: unknown): v is SkillManifest {
-  return platformParseData(v, value => platformExact(value, { ...metadata, schema: x => x === 1, version: isSkillVersion,
+const manifestFields: Record<string, Check> = { ...metadata, schema: x => x === 1, version: isSkillVersion,
     executors: unique(oneOf('bot', 'dsh'), undefined, 1), requiredConnectors: isBotSkillRequiredConnectors,
     requiresSkills: unique(skillId), resources: unique(x => typeof x === 'string' && /^[a-zA-Z][\w-]*(\.[a-zA-Z][\w-]*)*$/.test(x)),
-    platforms: unique(oneOf('windows', 'darwin', 'linux'), undefined, 1), modelInvocable: bool, files })) !== null;
+    platforms: unique(oneOf('windows', 'darwin', 'linux'), undefined, 1), modelInvocable: bool };
+export function isSkillManifest(v: unknown): v is SkillManifest {
+  return platformParseData(v, value => platformExact(value, { ...manifestFields, files })) !== null;
 }
 
 export interface SkillDependencyContext {
@@ -157,7 +158,7 @@ export interface SkillRequestMap {
   fork: Edit & { skillId: string; releaseId: string };
   rollback: Edit & { skillId: string; releaseId: string; confirmationId: string };
   remove: Edit & Removal & { confirmationId: string };
-  plan: { targetId: string; sinceRevision: number };
+  plan: { targetId: string; sinceRevision: number; limit?: number };
   download: { deliveryId: string; releaseId: string; offset: number; length: number };
   report: SkillReport;
   status: { method: SkillWriteMethod; operationId: string };
@@ -170,9 +171,9 @@ const pull = ['plan', 'download', 'report', 'status'] as const;
 export const SKILL_CHANNEL_METHODS: Record<SkillChannel, readonly SkillMethod[]> = {
   host: ['begin', 'upload', 'candidate', ...pull], node: pull, app: management, admin: management,
 };
-const prefixes = { host: '/api/v1/bridge/', node: '/api/v1/bot-nodes/', app: '/api/v1/app/' };
+const prefixes = { host: '/api/v1/bridge/', node: '/api/v1/bot-nodes/', app: '/api/v1/app/', admin: '/api/v1/admin/' };
 export function skillMethodForPath(channel: SkillChannel, path: string): SkillMethod | null {
-  if (channel === 'admin' || !Object.hasOwn(prefixes, channel)) return null;
+  if (!Object.hasOwn(prefixes, channel)) return null;
   return SKILL_CHANNEL_METHODS[channel].find(method => path === `${prefixes[channel]}resources/skills/${method}`) ?? null;
 }
 const edit = { operationId, expectedRevision: platformInteger };
@@ -222,7 +223,7 @@ const checks: Record<SkillMethod, (v: Record<string, unknown>, channel: SkillCha
   fork: v => platformExact(v, { ...edit, skillId, releaseId }),
   rollback: v => platformExact(v, { ...edit, skillId, releaseId, confirmationId }),
   remove: v => removal(v, { ...edit, confirmationId }),
-  plan: (v, channel) => platformExact(v, { targetId: channel === 'node' ? isBotNodeId : hostId, sinceRevision: platformInteger }),
+  plan: (v, channel) => platformExact(v, { targetId: channel === 'node' ? isBotNodeId : hostId, sinceRevision: platformInteger, ...optional(v, { limit: x => positive(x) && Number(x) <= 20 }) }),
   download: v => platformExact(v, { deliveryId, releaseId, offset: platformInteger, length: x => positive(x) && Number(x) <= SKILL_MAX_CHUNK_BYTES }),
   report: isSkillReport,
   status: (v, channel) => platformExact(v, { method: x => isWrite(x) && SKILL_CHANNEL_METHODS[channel].includes(x), operationId }),
@@ -239,11 +240,16 @@ export function isSkillRequest<M extends SkillMethod>(channel: SkillChannel, met
 
 export interface SkillSummary extends SkillMetadata {
   ownerKind: SkillOwnerKind; ownerId: string; skillId: string; revision: number; publishMode: SkillPublishMode;
+  role?: SkillRole; candidates?: { candidateId: string; state: 'pending' | 'conflict'; version: string; baseReleaseId?: string }[];
   currentReleaseId?: string; upstreamId?: string; baseReleaseId?: string;
 }
 export interface SkillDiff {
   files: { path: string; change: 'added' | 'modified' | 'removed' }[];
-  scopeChanges: ('grants' | 'targets' | 'dependencies' | 'publishMode' | 'executors' | 'resources' | 'scripts')[];
+  scopeChanges: ('grants' | 'targets' | 'dependencies' | 'publishMode' | 'executors' | 'resources' | 'scripts' | 'metadata' | 'connectors' | 'platforms' | 'modelInvocable')[];
+  before?: Omit<SkillManifest, 'files'>; after?: Omit<SkillManifest, 'files'>;
+  targets?: SkillTarget[];
+  configuration?: { previous: Configuration; proposed: Configuration };
+  dependencies?: { skillId: string; releaseId: string; revision: number }[];
 }
 interface Revision { revision: number }
 export interface SkillResponseMap {
@@ -251,14 +257,14 @@ export interface SkillResponseMap {
   diff: SkillDiff;
   begin: Revision & { uploadId: string; maxChunkBytes: number; expiresAt: number };
   upload: Revision & { nextOffset: number };
-  candidate: Revision & { skillId: string; candidateId: string; state: 'pending' | 'conflict' };
+  candidate: Revision & { skillId: string; candidateId: string; state: 'pending' | 'conflict' } | Revision & { skillId: string; candidateId: string; state: 'published'; releaseId: string };
   preview: Revision & { changeDigest: string; diff: SkillDiff; confirmationId: string; expiresAt: number };
   review: Revision & ({ state: 'published'; releaseId: string } | { state: 'rejected' | 'conflict' });
   configure: Revision;
   fork: Revision & { skillId: string; baseReleaseId: string };
   rollback: Revision;
   remove: Revision & { state: 'uninstalled' | 'retired' };
-  plan: { signedChanges: Exclude<SkillSigned, { purpose: 'skill-release' }>[]; nextRevision: number; resetRequired: boolean };
+  plan: { signedChanges: Exclude<SkillSigned, { purpose: 'skill-release' }>[]; nextRevision: number; resetRequired: boolean; hasMore?: boolean; releases?: Extract<SkillSigned, { purpose: 'skill-release' }>[] };
   download: { bytes: string; eof: boolean };
   report: Revision;
   status: SkillStatus;
@@ -269,15 +275,22 @@ export type SkillReceipt = { [M in SkillWriteMethod]: {
 export type SkillErrorCode = PlatformErrorCode | 'scope/denied' | 'capability/unavailable' | 'target/changed' | 'result/unknown';
 export type SkillStatus = { state: 'pending' | 'unknown' | 'cancelled' } | { state: 'failed'; error: SkillErrorCode }
   | { state: 'succeeded'; receipt: SkillReceipt };
-const diff: Check = v => platformExact(v, {
+const configuration: Check = x => platformExact(x, config);
+const snapshot: Check = x => platformExact(x, manifestFields);
+const diff: Check = v => !!v && typeof v === 'object' && platformExact(v, {
+  ...optional(v, { before: snapshot, after: snapshot, targets,
+    configuration: x => platformExact(x, { previous: configuration, proposed: configuration }),
+    dependencies: unique(x => platformExact(x, { skillId, releaseId, revision: positive }), x => (x as { skillId: string }).skillId),
+  }),
   files: unique(x => platformExact(x, { path: filePath, change: oneOf('added', 'modified', 'removed') }), x => (x as SkillFile).path),
-  scopeChanges: unique(oneOf('grants', 'targets', 'dependencies', 'publishMode', 'executors', 'resources', 'scripts')),
+  scopeChanges: unique(oneOf('grants', 'targets', 'dependencies', 'publishMode', 'executors', 'resources', 'scripts', 'metadata', 'connectors', 'platforms', 'modelInvocable')),
 });
 const revision = { revision: platformInteger };
 const resultChecks: Record<SkillWriteMethod, Check> = {
   begin: v => platformExact(v, { ...revision, uploadId, maxChunkBytes: x => positive(x) && Number(x) <= SKILL_MAX_CHUNK_BYTES, expiresAt: positive }),
   upload: v => platformExact(v, { ...revision, nextOffset: positive }),
-  candidate: v => platformExact(v, { ...revision, skillId, candidateId, state: oneOf('pending', 'conflict') }),
+  candidate: v => platformExact(v, { ...revision, skillId, candidateId, state: oneOf('pending', 'conflict') })
+    || platformExact(v, { ...revision, skillId, candidateId, state: oneOf('published'), releaseId }),
   preview: v => platformExact(v, { ...revision, changeDigest: isSkillDigest, diff, confirmationId, expiresAt: positive }),
   review: v => platformExact(v, { ...revision, state: oneOf('published'), releaseId }) || platformExact(v, { ...revision, state: oneOf('conflict', 'rejected') }),
   configure: v => platformExact(v, revision),

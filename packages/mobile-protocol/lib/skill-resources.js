@@ -78,11 +78,12 @@ function files(v) {
     }
     return paths.has('skill.md') && paths.has('manifest.yaml');
 }
+const manifestFields = { ...metadata, schema: x => x === 1, version: isSkillVersion,
+    executors: unique(oneOf('bot', 'dsh'), undefined, 1), requiredConnectors: isBotSkillRequiredConnectors,
+    requiresSkills: unique(skillId), resources: unique(x => typeof x === 'string' && /^[a-zA-Z][\w-]*(\.[a-zA-Z][\w-]*)*$/.test(x)),
+    platforms: unique(oneOf('windows', 'darwin', 'linux'), undefined, 1), modelInvocable: bool };
 export function isSkillManifest(v) {
-    return platformParseData(v, value => platformExact(value, { ...metadata, schema: x => x === 1, version: isSkillVersion,
-        executors: unique(oneOf('bot', 'dsh'), undefined, 1), requiredConnectors: isBotSkillRequiredConnectors,
-        requiresSkills: unique(skillId), resources: unique(x => typeof x === 'string' && /^[a-zA-Z][\w-]*(\.[a-zA-Z][\w-]*)*$/.test(x)),
-        platforms: unique(oneOf('windows', 'darwin', 'linux'), undefined, 1), modelInvocable: bool, files })) !== null;
+    return platformParseData(v, value => platformExact(value, { ...manifestFields, files })) !== null;
 }
 /** Input is the current authorized selection for one target. A slug never substitutes for a missing ID. */
 export function resolveSkillDependencies(root, entries, ctx) {
@@ -128,9 +129,9 @@ const pull = ['plan', 'download', 'report', 'status'];
 export const SKILL_CHANNEL_METHODS = {
     host: ['begin', 'upload', 'candidate', ...pull], node: pull, app: management, admin: management,
 };
-const prefixes = { host: '/api/v1/bridge/', node: '/api/v1/bot-nodes/', app: '/api/v1/app/' };
+const prefixes = { host: '/api/v1/bridge/', node: '/api/v1/bot-nodes/', app: '/api/v1/app/', admin: '/api/v1/admin/' };
 export function skillMethodForPath(channel, path) {
-    if (channel === 'admin' || !Object.hasOwn(prefixes, channel))
+    if (!Object.hasOwn(prefixes, channel))
         return null;
     return SKILL_CHANNEL_METHODS[channel].find(method => path === `${prefixes[channel]}resources/skills/${method}`) ?? null;
 }
@@ -182,7 +183,7 @@ const checks = {
     fork: v => platformExact(v, { ...edit, skillId, releaseId }),
     rollback: v => platformExact(v, { ...edit, skillId, releaseId, confirmationId }),
     remove: v => removal(v, { ...edit, confirmationId }),
-    plan: (v, channel) => platformExact(v, { targetId: channel === 'node' ? isBotNodeId : hostId, sinceRevision: platformInteger }),
+    plan: (v, channel) => platformExact(v, { targetId: channel === 'node' ? isBotNodeId : hostId, sinceRevision: platformInteger, ...optional(v, { limit: x => positive(x) && Number(x) <= 20 }) }),
     download: v => platformExact(v, { deliveryId, releaseId, offset: platformInteger, length: x => positive(x) && Number(x) <= SKILL_MAX_CHUNK_BYTES }),
     report: isSkillReport,
     status: (v, channel) => platformExact(v, { method: x => isWrite(x) && SKILL_CHANNEL_METHODS[channel].includes(x), operationId }),
@@ -197,15 +198,22 @@ export function parseSkillRequest(channel, method, value) {
 export function isSkillRequest(channel, method, value) {
     return parseSkillRequest(channel, method, value) !== null;
 }
-const diff = v => platformExact(v, {
+const configuration = x => platformExact(x, config);
+const snapshot = x => platformExact(x, manifestFields);
+const diff = v => !!v && typeof v === 'object' && platformExact(v, {
+    ...optional(v, { before: snapshot, after: snapshot, targets,
+        configuration: x => platformExact(x, { previous: configuration, proposed: configuration }),
+        dependencies: unique(x => platformExact(x, { skillId, releaseId, revision: positive }), x => x.skillId),
+    }),
     files: unique(x => platformExact(x, { path: filePath, change: oneOf('added', 'modified', 'removed') }), x => x.path),
-    scopeChanges: unique(oneOf('grants', 'targets', 'dependencies', 'publishMode', 'executors', 'resources', 'scripts')),
+    scopeChanges: unique(oneOf('grants', 'targets', 'dependencies', 'publishMode', 'executors', 'resources', 'scripts', 'metadata', 'connectors', 'platforms', 'modelInvocable')),
 });
 const revision = { revision: platformInteger };
 const resultChecks = {
     begin: v => platformExact(v, { ...revision, uploadId, maxChunkBytes: x => positive(x) && Number(x) <= SKILL_MAX_CHUNK_BYTES, expiresAt: positive }),
     upload: v => platformExact(v, { ...revision, nextOffset: positive }),
-    candidate: v => platformExact(v, { ...revision, skillId, candidateId, state: oneOf('pending', 'conflict') }),
+    candidate: v => platformExact(v, { ...revision, skillId, candidateId, state: oneOf('pending', 'conflict') })
+        || platformExact(v, { ...revision, skillId, candidateId, state: oneOf('published'), releaseId }),
     preview: v => platformExact(v, { ...revision, changeDigest: isSkillDigest, diff, confirmationId, expiresAt: positive }),
     review: v => platformExact(v, { ...revision, state: oneOf('published'), releaseId }) || platformExact(v, { ...revision, state: oneOf('conflict', 'rejected') }),
     configure: v => platformExact(v, revision),

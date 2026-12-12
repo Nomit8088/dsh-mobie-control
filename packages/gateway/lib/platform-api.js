@@ -25,20 +25,32 @@ const resourceReport = '/api/v1/bridge/resources/report';
 const resourcePoll = '/api/v1/bridge/resources/poll';
 const resourceAck = '/api/v1/bridge/resources/ack';
 const skillHeader = 'x-cetus-resources';
-const skillMethods = ['begin', 'upload', 'candidate', 'status'];
-function skillHeaders(req, res) {
-    requirePlatform(header(req, skillHeader) === CAP_RESOURCES_V1 && header(req, BOT_NODE_PROOF_HEADER) === undefined
-        && header(req, BOT_NODE_IDENTITY_HEADER) === undefined && header(req, BOT_NODE_POLL_HEADER) === undefined);
+const skillMethods = ['begin', 'upload', 'candidate', 'status', 'list', 'diff', 'preview', 'review', 'configure', 'plan', 'download', 'report'];
+function skillHeaders(req, res, proof) {
+    requirePlatform(header(req, skillHeader) === CAP_RESOURCES_V1 && header(req, BOT_NODE_POLL_HEADER) === undefined
+        && header(req, 'x-platform-poll') === undefined);
+    if (proof !== 'node')
+        requirePlatform(header(req, BOT_NODE_PROOF_HEADER) === undefined && header(req, BOT_NODE_IDENTITY_HEADER) === undefined);
+    if (proof !== 'platform')
+        requirePlatform(header(req, 'x-platform-proof') === undefined && header(req, 'x-platform-identity') === undefined);
     res.setHeader(skillHeader, CAP_RESOURCES_V1);
 }
 const proofRoutes = {
     '/api/v1/bridge/resources/skills/begin': ['host-control', 'POST', true],
     '/api/v1/bridge/resources/skills/upload': ['host-control', 'POST', true],
     '/api/v1/bridge/resources/skills/candidate': ['host-control', 'POST', true],
+    '/api/v1/bridge/resources/skills/plan': ['host-control', 'POST', true],
+    '/api/v1/bridge/resources/skills/download': ['host-control', 'POST', true],
+    '/api/v1/bridge/resources/skills/report': ['host-control', 'POST', true],
     '/api/v1/bridge/resources/skills/status': ['host-control', 'POST', true],
     '/api/v1/app/resources/skills/begin': ['app-register', 'POST', false],
     '/api/v1/app/resources/skills/upload': ['app-register', 'POST', false],
     '/api/v1/app/resources/skills/candidate': ['app-register', 'POST', false],
+    '/api/v1/app/resources/skills/list': ['app-register', 'POST', false],
+    '/api/v1/app/resources/skills/diff': ['app-register', 'POST', false],
+    '/api/v1/app/resources/skills/preview': ['app-register', 'POST', false],
+    '/api/v1/app/resources/skills/review': ['app-register', 'POST', false],
+    '/api/v1/app/resources/skills/configure': ['app-register', 'POST', false],
     '/api/v1/app/resources/skills/status': ['app-register', 'POST', false],
     [enrollPath]: ['app-register', 'POST', false],
     [nodePath]: ['app-register', 'POST', false],
@@ -96,6 +108,10 @@ const proofRoutes = {
     [PLATFORM_BRIDGE_PUSH_EVENTS_PATH]: ['host-control', 'POST', true],
 };
 const botNodeRoutes = {
+    '/api/v1/bot-nodes/resources/skills/plan': ['bot-node-control', 'POST'],
+    '/api/v1/bot-nodes/resources/skills/download': ['bot-node-control', 'POST'],
+    '/api/v1/bot-nodes/resources/skills/report': ['bot-node-control', 'POST'],
+    '/api/v1/bot-nodes/resources/skills/status': ['bot-node-control', 'POST'],
     [PLATFORM_BOT_NODE_REGISTER_PATH]: ['bot-node-register', 'POST'],
     [PLATFORM_BOT_NODE_REPORT_PATH]: ['bot-node-control', 'POST'],
     [PLATFORM_BOT_NODE_DSH_LEASES_PATH]: ['bot-node-control', 'POST'],
@@ -318,6 +334,8 @@ export class PlatformApi {
             this.store.rate('bot:proof:issue', 600, 60_000);
             const target = parseBotNodeChallengeRequest(await jsonBody(req));
             requirePlatform(target && botNodePathCheck(target.path));
+            if (skillMethodForPath('node', target.path))
+                skillHeaders(req, res);
             this.store.rate(`bot:proof:issue:${target.nodeId}`, 180, 60_000);
             const [purpose, expectedMethod] = botNodeRoutes[target.path];
             jsonResponse(res, 201, this.botProofs.create({ path: target.path, bodyDigest: target.bodyDigest, purpose, method: expectedMethod }, () => this.botNodeIdentity(target.path, target.nodeId, target.publicKey)));
@@ -327,10 +345,10 @@ export class PlatformApi {
             await this.provenBotNode(req, res, path);
             return;
         }
-        const adminSkill = skillMethods.find(name => path === `/api/v1/admin/resources/skills/${name}`);
+        const adminMethod = skillMethodForPath('admin', path);
+        const adminSkill = skillMethods.find(name => name === adminMethod);
         if (method === 'POST' && adminSkill) {
             skillHeaders(req, res);
-            requirePlatform(header(req, 'x-platform-proof') === undefined && header(req, 'x-platform-identity') === undefined);
             requirePlatform(header(req, 'origin') === this.store.origin && header(req, 'authorization') === undefined, 'permission/denied');
             const session = platformWebSession(req);
             requirePlatform(session, 'auth/invalid');
@@ -355,7 +373,6 @@ export class PlatformApi {
             const [purpose, defaultMethod, host] = proofRoutes[target.path];
             if (skillMethodForPath(host ? 'host' : 'app', target.path)) {
                 skillHeaders(req, res);
-                requirePlatform(header(req, 'x-platform-proof') === undefined && header(req, 'x-platform-identity') === undefined);
             }
             // The directory and creation share a path. Empty GET and canonical POST bodies have distinct proof digests.
             const method = target.path === PLATFORM_APP_BOT_GROUPS_PATH && target.bodyDigest !== sha256('') ? 'POST' : defaultMethod;
@@ -416,7 +433,7 @@ export class PlatformApi {
         const channel = host ? 'host' : 'app';
         const skillMethod = skillMethodForPath(channel, path);
         if (skillMethod) {
-            skillHeaders(req, res);
+            skillHeaders(req, res, 'platform');
             const operation = skillMethods.find(name => name === skillMethod);
             requirePlatform(operation, 'resource/not-found');
             const input = parseSkillRequest(channel, operation, body);
@@ -925,7 +942,7 @@ export class PlatformApi {
         requirePlatform(isBotNodeId(nodeId));
         const pinned = (path === PLATFORM_BOT_NODE_REPORT_PATH || path === PLATFORM_BOT_NODE_USAGE_PATH
             || path === PLATFORM_BOT_NODE_PUSH_EVENTS_PATH || path === PLATFORM_BOT_NODE_DSH_LEASES_PATH
-            || path === PLATFORM_BOT_NODE_PERSONAL_SYNC_PATH)
+            || path === PLATFORM_BOT_NODE_PERSONAL_SYNC_PATH || skillMethodForPath('node', path))
             ? this.bots.approvedNodeKey(nodeId)
             : this.bots.nodeKey(nodeId);
         if (path === PLATFORM_BOT_NODE_REGISTER_PATH) {
@@ -990,6 +1007,22 @@ export class PlatformApi {
         const identity = () => this.botNodeIdentity(path, context.nodeId, context.publicKey);
         const id = proof.payload.challenge.challengeId;
         const consume = (fn) => this.botProofs.consume(id, proof, request, identity, fn);
+        const operation = skillMethodForPath('node', path);
+        if (operation) {
+            skillHeaders(req, res, 'node');
+            requirePlatform(operation === 'plan' || operation === 'download' || operation === 'report' || operation === 'status');
+            const input = parseSkillRequest('node', operation, body);
+            requirePlatform(input);
+            const verified = consume(identity);
+            const actor = { nodeId: verified.nodeId, keyFingerprint: verified.keyFingerprint };
+            const reauthenticate = () => {
+                const live = identity();
+                requirePlatform(live.nodeId === verified.nodeId && live.publicKey === verified.publicKey
+                    && live.keyFingerprint === verified.keyFingerprint, 'auth/invalid');
+            };
+            jsonResponse(res, 200, await this.skillUploads.execute(actor, operation, input, reauthenticate));
+            return;
+        }
         switch (path) {
             case PLATFORM_BOT_NODE_REGISTER_PATH: {
                 const { registered, now } = consume(now => {

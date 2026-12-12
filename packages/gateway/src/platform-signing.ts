@@ -3,7 +3,7 @@ import {
   BOT_PERSONAL_COMMAND_LIFETIME_MS, PLATFORM_CHALLENGE_LIFETIME_MS,
   authorizeTrustKey, botCanonicalJson, botPersonalCommandSigningBytes, botSignedLifetime, botSigningBytes,
   parseBotSigned, parsePlatformSigned, platformCanonicalJson, platformSignedLifetime, platformSigningBytes, trustDomainOf,
-  verifyPlatformSigned, skillSigningBytes, type SkillSigned, type SkillUnsigned,
+  verifyPlatformSigned, skillSigningBytes, verifySkillDelivery, verifySkillRelease, type SkillDelivery, type SkillSigned, type SkillUnsigned,
   type BotLease, type BotLoginRevocation, type BotNodePolicySnapshot,
   type BotPersonalCommand, type BotPersonalSignedCommand, type BotSigned, type BotSignedPayloadMap, type BotUnsigned,
   type PlatformAudience, type PlatformPurpose, type PlatformSigned, type PlatformTimeRequest, type PlatformUnsigned, type PlatformVerify,
@@ -73,6 +73,29 @@ export class PlatformSigning {
       const unsigned = { ...body, schemaVersion: 1, issuer: this.store.issuer, kid: key.kid } as SkillUnsigned;
       return { ...unsigned, signature: sign(null, skillSigningBytes(unsigned), key.privateKey).toString('base64url') };
     });
+  }
+
+  private skillContext(now: number) {
+    return { issuer: this.store.issuer, keyset: this.trust.currentKeyset(), time: timeContext(now), verify: verifyEd25519 };
+  }
+
+  skillRelease(signature: string, expected: SkillDelivery, now: number) {
+    const signed: SkillSigned = JSON.parse(signature);
+    const release = verifySkillRelease(signed, this.skillContext(now));
+    requirePlatform(signed.purpose === 'skill-release' && release.ok && expected.action !== 'remove'
+      && release.value.skillId === expected.skillId && release.value.releaseId === expected.releaseId
+      && release.value.manifestDigest === expected.manifestDigest && release.value.bundleDigest === expected.bundleDigest
+      && release.value.treeDigest === expected.treeDigest && release.value.bytes === expected.bytes, 'auth/invalid');
+    return signed;
+  }
+
+  checkSkillDelivery(signature: string, expected: SkillDelivery, now: number) {
+    const { target, grantEpoch, policyRevision } = expected;
+    const result = verifySkillDelivery(JSON.parse(signature), { ...this.skillContext(now), target, grantEpoch, policyRevision });
+    requirePlatform(result.ok, !result.ok && result.error === 'auth/expired' ? 'auth/expired' : 'auth/invalid');
+    const { issuedAt, expiresAt } = result.value;
+    requirePlatform(issuedAt <= now && now < expiresAt && expiresAt <= expected.expiresAt, 'auth/expired');
+    requirePlatform(platformCanonicalJson(result.value) === platformCanonicalJson({ ...expected, issuedAt, expiresAt }), 'permission/denied');
   }
 
   verifyBusinessLease(value: unknown, hostId: string): PlatformSigned<'business-lease'> {

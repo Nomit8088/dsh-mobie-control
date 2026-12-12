@@ -13,9 +13,39 @@ export declare function skillSubject(store: ControlStore, actor: SkillActor, now
     admin: boolean;
     subject: string;
 };
+export declare function resourceSubject(store: ControlStore, actor: SkillActor, now: number): {
+    subject: string;
+    accountId: string;
+    admin: boolean;
+};
 /** Distribution does not confer a dispatch lease or permission to execute a connector. */
 export declare function skillAuthority(store: ControlStore, target: SkillTarget, now: number): {
+    endpointEpoch: number;
     grantEpoch: number;
     policyRevision: number;
     expiresAt: number;
+};
+export declare function deliveryAuthority(store: ControlStore, target: SkillTarget, now: number): {
+    fingerprint: string | number | bigint | NodeJS.NonSharedUint8Array | null;
+    endpointEpoch: number;
+    grantEpoch: number;
+    policyRevision: number;
+    expiresAt: number;
+};
+export type SkillEndpoint = {
+    hostId: string;
+    keyFingerprint: string;
+} | {
+    nodeId: string;
+    keyFingerprint: string;
+};
+/** Compare current database grants with what the authenticated endpoint actually applied. */
+export declare function skillProjection(store: ControlStore, actor: SkillEndpoint, now: number): {
+    kind: "host";
+    id: string;
+    allows: (scope: SkillTarget) => boolean;
+} | {
+    kind: "node";
+    id: string;
+    allows: (target: SkillTarget) => boolean;
 };
