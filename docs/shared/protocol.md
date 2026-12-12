@@ -1953,9 +1953,20 @@ Phase 4a 在现有已认证的 `/bot/v1` 上提供可选能力 `bot/v1/groups`�
 
 ## Skill 资源契约
 
-[资源类型与校验](../../packages/mobile-protocol/src/skill-resources.ts)定义可选 `resources/v1`、按调用端区分的操作允许表、精确请求字段、操作回执和状态。仅有双方协商通过才能使用。当前尚未接通 HTTPS 资源端点。清单用有序相对路径数组，依赖按 `skillId` 解析。调用方须先按目标和授权选择活动版本，再检查执行端、平台、入口、连接器与资源。用户专用别名仅限 DSH 用户显式调用。
+[资源类型与校验](../../packages/mobile-protocol/src/skill-resources.ts)定义可选 `resources/v1`、按调用端区分的操作允许表、精确请求字段、操作回执和状态。仅有双方协商通过才能使用。当前开放下列上传操作，节点无上传入口。清单用有序相对路径数组，依赖按 `skillId` 解析。调用方须先按目标和授权选择活动版本，再检查执行端、平台、入口、连接器与资源。用户专用别名仅限 DSH 用户显式调用。
 
 [签名验证](../../packages/mobile-protocol/src/skill-sign.ts)将 `skill-release` 发布证据与 `host-skill-delivery`、`bot-skill-delivery` 限时许可隔离。前两者使用 dsh 域，节点许可使用 bot 域。验签核对 issuer、密钥用途与可信时间，许可还核对目标、范围、授权代次和策略修订。清单、传输包、实装树和变更分别计算摘要。[平台状态](platform.md#skill-元数据)
+
+### 受控包与上传
+
+[HTTPS 路由](../../packages/gateway/src/platform-api.ts)只接受 `POST /api/v1/{bridge|app|admin}/resources/skills/{begin|upload|candidate|status}`。挑战申请和业务请求带 `x-cetus-resources: resources/v1`，服务端回显。Bridge、App 分别按 `host-control`、`app-register` 申请一次性挑战，绑定精确路径、正文摘要和登记身份。每次重发重新取证。管理台使用管理员会话、同源 Origin 和 CSRF。沿用平台规范 JSON 和 65,536 字节正文限制。
+
+1. `begin` 提交 `operationId,expectedRevision,totalBytes,bundleDigest`。已有项带 `skillId` 和当前编辑修订，新建带 `newSkill` 和修订 0。主机仅可声明本人个人项和自身目标。接管范围用于校验上传，暂不启用安装。返回 `uploadId,revision,maxChunkBytes,expiresAt`。
+2. `upload` 提交 `operationId,uploadId,offset,chunk,chunkDigest`。偏移按原始传输包字节计，每块最多 32 KiB，无填充 base64url 最多 43,691 字节，剩余空间容纳字段与信封。分块摘要取解码字节。返回 `nextOffset,revision`。相同偏移、长度及摘要可重传，不能跳块。
+3. `candidate` 提交 `operationId,uploadId,expectedRevision,manifest,manifestDigest`，修订沿用 `begin` 返回值，更新另带 `baseReleaseId`。Gateway 重新计算文件事实和依赖闭包，返回 `skillId,candidateId,revision,state`。基线匹配进入 `pending`，过时进入 `conflict`，均不自动发布。
+4. `status` 带原写方法 `method` 与 `operationId`，成功回执含规范请求摘要 `parameterDigest` 和原结果。操作处理中、取消、失败和未知分开表达。相同主体同方法的操作号不得改参。响应丢失先查原操作，未知结果不自动重试。
+
+[包实现](../../packages/gateway/src/skill-bundle.ts)要求根目录有非空 `SKILL.md` 和 `manifest.yaml`，其余文件仅在 `references/`、`templates/`、`scripts/` 下。清单源是去掉 `files` 的 v1 元数据，接受 JSON 对象或扁平 YAML 标量和行内列表。文件保留 UTF-8 原始字节，换行变化会改变摘要。相对路径使用 NFC、正斜线，按 UTF-16 码元升序排列。`files` 每项为 `path,bytes,digest`。传输包是规范 JSON 对象，`contents` 为同序无填充 base64url 字符串数组，`manifest` 为含 `files` 的完整清单。文件和包分别对原始字节取 SHA-256，清单和实装树分别对规范 JSON 的 `manifest` 和 `manifest.files` 取 SHA-256，均用小写十六进制。详见[存储与限额](../gateway/operations.md#skill-上传存储)。
 
 ## APK 更新分发
 

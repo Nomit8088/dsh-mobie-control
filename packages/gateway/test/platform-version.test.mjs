@@ -66,7 +66,7 @@ test('v2 migration keeps registered hosts and phones with honest never-reported 
     PRAGMA user_version=2;`);
   fixture.reopen();
   const { store } = fixture;
-  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 21);
+  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 22);
   const inventory = new PlatformVersionInventory(store, new PlatformControl(store));
   assert.deepEqual(inventory.list({ hostId }).items.map(({ product, version, lastReportedAt, status }) =>
     [product, version, lastReportedAt, status]), [['bridge', null, null, 'never'], ['dsh', null, null, 'never']]);

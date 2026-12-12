@@ -131,7 +131,7 @@ Gateway 控制台、制品目录、策略签名、协议、Bridge 本机安装�
 | F 双向更新、分叉与撤销 | D、E | 文件监听合并保存，启动和周期扫描补漏。实现上游跟踪、冲突、回退、本机卸载和全局下架。保留恢复入口与删除修订 | 同基线并改保留两份。实装回报不触发再上传。拔盘不下架，本机卸载不重装，下架后旧报告不能复活，回退仍用更高分发修订 |
 | G 验收与回退 | A～F | 先跑独立夹具，待两端安装与授权核实且本人选择后，在独立受控目录演练 E01。同步协议、平台说明、兼容表、变更记录并构建审阅跟踪产物 | 旧客户端混用、断网补齐、安装失败恢复、授权收回和原入口恢复各留证。未验证主机执行限制时不向 Bot 暴露受限执行 |
 
-**2026-12-12 进度**　A、B 已在 Mac 隔离库验证，见[协议测试](../../../packages/mobile-protocol/test/skill-resources.test.mjs)、[迁移测试](../../../packages/gateway/test/platform-storage.test.mjs)和[元数据测试](../../../packages/gateway/test/platform-skills.test.mjs)。两台虚构主机使用临时密钥和模拟字节核验个人候选、确认、签发和精确回报。内部接口接收已校验的包事实，C～G 仍需实现真实包处理、网络接口、运行环境检查、安装和恢复。
+**2026-12-12 进度**　A、B 已在 Mac 隔离库验证，见[协议测试](../../../packages/mobile-protocol/test/skill-resources.test.mjs)、[迁移测试](../../../packages/gateway/test/platform-storage.test.mjs)和[元数据测试](../../../packages/gateway/test/platform-skills.test.mjs)。两台虚构主机使用临时密钥和模拟字节核验个人候选、确认、签发和精确回报。C 已在 Mac 用[合成目录](../../../packages/gateway/test/skill-bundle.test.mjs)、[独立 HTTPS](../../../packages/gateway/test/platform-skill-api.test.mjs)和 v22 分块日志验证[实际包与候选](../../shared/protocol.md#受控包与上传)。D～G 仍需审核下载、定向分发、运行环境检查、安装和恢复。
 
 **A 步需要固定的接口细节**
 
@@ -150,7 +150,7 @@ Gateway 控制台、制品目录、策略签名、协议、Bridge 本机安装�
 
 ## 接口文档
 
-下表用 `/api/v1/resources/skills/{操作}` 表示逻辑操作。拟新增 Gateway HTTPS `POST`，实际路径按 [P1 实施顺序](#p1-实施顺序) 的身份前缀区分，沿用 [00](00-总体架构与产品设计.md) 的身份、分页和写入约定。控制台通过管理服务调用同一权限检查，主机只能以已登记身份操作自己的目标。包上传和下载使用有界分块，二进制不进入 Bot 提示词。
+下表用 `/api/v1/resources/skills/{操作}` 表示逻辑操作。Gateway HTTPS `POST` 已开放 `begin/upload/candidate` 和对应 `status`，其余操作待接入，实际路径按 [P1 实施顺序](#p1-实施顺序) 的身份前缀区分，沿用 [00](00-总体架构与产品设计.md) 的身份、分页和写入约定。控制台通过管理服务调用同一权限检查，主机只能以已登记身份操作自己的目标。包上传和下载使用有界分块，二进制不进入 Bot 提示词。
 
 | 操作 | 输入 → 返回 | 关键条件 |
 | --- | --- | --- |

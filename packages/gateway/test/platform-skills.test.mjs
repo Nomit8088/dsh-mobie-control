@@ -267,3 +267,178 @@ test('role downgrade blocks maintenance receipts and fork permission is independ
   assert.throws(() => s.preview(alice,change),denied);
   assert.throws(() => s.status(alice,'preview',change.operationId),denied);
 });
+
+async function realPack(t, slug = 'review-commit', extra = {}) {
+  const { packSkillBundle, verifySkillBundle } = await import('../src/skill-bundle.ts');
+  const { writeFileSync } = await import('node:fs');
+  const root = mkdtempSync(join(tmpdir(), 'skill-source-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const { files, ...metadata } = artifact(slug, extra).manifest;
+  writeFileSync(join(root, 'SKILL.md'), 'Synthetic fixture\n');
+  writeFileSync(join(root, 'manifest.yaml'), JSON.stringify(metadata));
+  const bytes = await packSkillBundle(root);
+  const { manifest, manifestDigest, bundleDigest } = verifySkillBundle(bytes);
+  return { bytes, begin: { ...write(0), totalBytes: bytes.length, bundleDigest, newSkill: skill(slug) },
+    candidate: { ...write(1), manifest, manifestDigest } };
+}
+const chunk = (uploadId, bytes, offset = 0) => ({ operationId: id('operation'), uploadId, offset,
+  chunk: bytes.toString('base64url'), chunkDigest: sha256(bytes) });
+async function uploads(f) {
+  const { PlatformSkillUploads } = await import('../src/platform-skill-uploads.ts');
+  const service = new PlatformSkillUploads(f.store, f.signing);
+  return (method, data, actor = alice, check = () => {}) => service.execute(actor, method, data, check);
+}
+
+test('upload reservations survive restart, recheck identity and produce exactly one immutable pending candidate', async t => {
+  const f = fixture(t);
+  let run = await uploads(f);
+  const { begin, bytes, candidate } = await realPack(t);
+  const started = await run('begin', begin);
+  const { uploadId } = started;
+  assert.deepEqual(await run('begin', begin), started);
+  await assert.rejects(run('begin', { ...begin, totalBytes: 2 }), { code: 'operation/conflict' });
+  const first = chunk(uploadId, bytes.subarray(0, 10));
+  await assert.rejects(run('upload', first, bob), denied);
+  await assert.rejects(run('upload', { ...first, chunkDigest: sha256('bad') }));
+  await assert.rejects(run('upload', { ...first, offset: 1 }));
+  let calls = 0;
+  await assert.rejects(run('upload', first, alice, () => { if (++calls === 2) throw Error('interrupt'); }), /interrupt/);
+  const status = { method: 'upload', operationId: first.operationId };
+  assert.equal((await run('status', status)).state, 'pending');
+  f.store.close(); f.open(); run = await uploads(f);
+  const result = await run('upload', first);
+  assert.equal(result.nextOffset, 10);
+  assert.deepEqual(await run('upload', { ...first, operationId: id('operation') }), result);
+  await assert.rejects(run('upload', chunk(uploadId, bytes.subarray(0, 9))));
+  const { isSkillStatus } = await import('@dsh-mobile/protocol');
+  assert.ok(isSkillStatus(await run('status', status), status));
+  await assert.rejects(run('candidate', { ...candidate, uploadId }));
+  await run('upload', chunk(uploadId, bytes.subarray(10), 10));
+  await assert.rejects(run('candidate', { ...candidate, operationId: id('operation'), uploadId, manifestDigest: sha256('wrong') }));
+  const saved = await run('candidate', { ...candidate, uploadId });
+  assert.equal(saved.state, 'pending');
+  assert.deepEqual(await run('candidate', { ...candidate, uploadId }), saved);
+  await assert.rejects(run('candidate', { ...candidate, uploadId, operationId: id('operation') }));
+  assert.equal(f.skills.list(alice)[0].releaseId, null);
+  assert.throws(() => f.store.db.exec("UPDATE platform_skill_candidates SET bytes=1"), /immutable/);
+});
+
+test('independent authorities, concurrent hosts, missing reserved file and cleanup remain isolated', async t => {
+  const f = fixture(t), second = fixture(t);
+  const run = await uploads(f), isolated = await uploads(second);
+  const { begin, bytes, candidate } = await realPack(t);
+  const actor = { hostId: host.targetId, keyFingerprint: sha256('host') }, peer = { hostId: other.targetId, keyFingerprint: sha256('peer') };
+  const start = target => ({ ...begin, newSkill: { ...begin.newSkill, targets: [target] } });
+  await assert.rejects(run('begin', start(other), actor), denied);
+  const [a, b] = await Promise.all([run('begin', start(host), actor), run('begin', start(other), peer)]);
+  const first = chunk(a.uploadId, bytes);
+  await assert.rejects(isolated('upload', first, actor), denied);
+  await assert.rejects(run('upload', first, peer), denied);
+  let count = 0;
+  await assert.rejects(run('upload', first, actor, () => { if (++count === 2) throw Error('interrupted'); }));
+  const root = `${f.store.db.location()}.skills`;
+  const { existsSync, unlinkSync, readFileSync } = await import('node:fs');
+  const staged = join(root, 'staging', a.uploadId, '0');
+  unlinkSync(staged);
+  f.store.close(); f.open();
+  const resumed = await uploads(f);
+  await Promise.all([resumed('upload', first, actor), resumed('upload', chunk(b.uploadId, bytes), peer)]);
+  assert.deepEqual(readFileSync(staged), bytes);
+  f.store.db.prepare('UPDATE platform_skill_uploads SET expires_at=1 WHERE upload_id=?').run(a.uploadId);
+  await assert.rejects(resumed('upload', first, actor), denied);
+  await assert.rejects(resumed('candidate', { ...candidate, uploadId: a.uploadId }, actor), denied);
+  const saved = await resumed('candidate', { ...candidate, uploadId: b.uploadId }, peer);
+  assert.equal(saved.state, 'pending');
+  assert.equal(existsSync(staged), false);
+  assert.deepEqual(readFileSync(join(root, 'sha256', begin.bundleDigest)), bytes);
+  assert.equal(second.skills.list(alice).length, 0);
+});
+
+test('invalid package has a durable failed status and cannot overwrite a good artifact', async t => {
+  const f = fixture(t), run = await uploads(f);
+  const { begin, bytes, candidate } = await realPack(t);
+  const { uploadId } = await run('begin', begin);
+  const bad = Buffer.from(bytes); bad[0] ^= 1;
+  await run('upload', chunk(uploadId, bad));
+  await assert.rejects(run('candidate', { ...candidate, uploadId }), { code: 'request/invalid' });
+  const query = { method: 'candidate', operationId: candidate.operationId };
+  assert.deepEqual(await run('status', query), { state: 'failed', error: 'request/invalid' });
+  assert.equal(f.store.db.prepare('SELECT count(*) AS n FROM platform_skill_candidates').get().n, 0);
+  await assert.rejects(run('begin', { ...begin, operationId: id('operation'), totalBytes: 9 * 1024 ** 2 }), { code: 'request/too-large' });
+  await assert.rejects(run('begin', { ...begin, operationId: id('operation'), newSkill: { ...skill('unsafe'), description: '/custom/fixture' } }));
+  assert.equal(f.skills.list(alice).length, 1);
+});
+
+test('revoked suggest grant blocks transfer and receipts, stale publication keeps the uploaded conflict', async t => {
+  const f = fixture(t), run = await uploads(f), s = f.skills;
+  const item = s.create(alice, { ...write(0), newSkill: skill('review-commit', alice, 'shared') });
+  const grant = { subjectId: bob.accountId, role: 'suggest', allowFork: false };
+  const configure = (revision, grants) => s.commit(alice, confirmed(s, alice, config({ ...item, revision }, [], grants)));
+  const start = async (actor, pack) => run('begin', { ...write(s.list(actor)[0].revision), skillId: item.skillId,
+    bundleDigest: pack.begin.bundleDigest, totalBytes: pack.bytes.length }, actor);
+  configure(1, [grant]);
+  const pack = await realPack(t);
+  const a = await start(bob, pack);
+  const first = chunk(a.uploadId, pack.bytes.subarray(0, 10));
+  await run('upload', first, bob);
+  configure(2, []);
+  await assert.rejects(run('upload', chunk(a.uploadId, pack.bytes.subarray(10), 10), bob), denied);
+  await assert.rejects(run('status', { operationId: first.operationId, method: 'upload' }, bob), denied);
+  configure(3, [grant]);
+  await assert.rejects(run('upload', chunk(a.uploadId, pack.bytes.subarray(10), 10), bob), denied);
+  const v1 = publish(s, alice, { ...item, revision: 4 }, artifact('review-commit'));
+  const b = await start(alice, pack);
+  await run('upload', chunk(b.uploadId, pack.bytes));
+  const v2 = publish(s, alice, { ...item, revision: v1.revision }, { ...artifact('review-commit', { version: '2' }), baseReleaseId: v1.releaseId });
+  const result = await run('candidate', { ...pack.candidate, expectedRevision: b.revision, uploadId: b.uploadId, baseReleaseId: v1.releaseId });
+  assert.equal(result.state, 'conflict');
+  assert.equal(s.list(alice)[0].releaseId, v2.releaseId);
+});
+
+test('uploaded aliases require exact published dependencies and reject cycles', async t => {
+  const f = fixture(t), run = await uploads(f);
+  const dependency = f.skills.create(alice, { ...write(0), newSkill: skill('grilling') });
+  const pack = await realPack(t, 'grill-me', { modelInvocable: false, requiresSkills: [dependency.skillId] });
+  const { uploadId } = await run('begin', pack.begin);
+  await run('upload', chunk(uploadId, pack.bytes));
+  await assert.rejects(run('candidate', { ...pack.candidate, uploadId }), denied);
+  publish(f.skills, alice, dependency, artifact('grilling'));
+  const alias = await run('candidate', { ...pack.candidate, operationId: id('operation'), uploadId });
+  assert.equal(alias.state, 'pending');
+  const cycle = await realPack(t, 'grill-me', { requiresSkills: [alias.skillId] });
+  const b = await run('begin', { ...write(1), skillId: alias.skillId, totalBytes: cycle.bytes.length, bundleDigest: cycle.begin.bundleDigest });
+  await run('upload', chunk(b.uploadId, cycle.bytes));
+  await assert.rejects(run('candidate', { ...cycle.candidate, uploadId: b.uploadId }), { code: 'request/invalid' });
+});
+
+test('configuration revisions fence a reserved chunk before its offset is committed', async t => {
+  const f = fixture(t), run = await uploads(f);
+  const { begin, bytes } = await realPack(t);
+  const { uploadId } = await run('begin', begin);
+  const item = f.skills.list(alice)[0];
+  const change = confirmed(f.skills, alice, config(item, []));
+  const pending = run('upload', chunk(uploadId, bytes));
+  f.skills.commit(alice, change);
+  await assert.rejects(pending, conflict);
+  assert.equal(f.store.db.prepare('SELECT next_offset FROM platform_skill_uploads').get().next_offset, 0);
+});
+
+test('parallel candidate retries acknowledge the same operation once', async t => {
+  const f = fixture(t), run = await uploads(f);
+  const { begin, bytes, candidate } = await realPack(t);
+  const { uploadId } = await run('begin', begin);
+  await run('upload', chunk(uploadId, bytes));
+  const results = await Promise.all(Array.from({ length: 5 }, () => run('candidate', { ...candidate, uploadId })));
+  assert.equal(new Set(results.map(r => r.candidateId)).size, 1);
+  assert.equal(f.store.db.prepare('SELECT count(*) AS n FROM platform_skill_candidates').get().n, 1);
+});
+
+test('new skill declaration must match the verified package and a host cannot switch keys', async t => {
+  const f = fixture(t), run = await uploads(f);
+  const { begin, bytes, candidate } = await realPack(t);
+  const actor = { hostId: host.targetId, keyFingerprint: sha256('key') };
+  const { uploadId } = await run('begin', { ...begin, newSkill: { ...begin.newSkill, name: 'other', targets: [host] } }, actor);
+  await assert.rejects(run('upload', chunk(uploadId, bytes), { ...actor, keyFingerprint: sha256('changed') }), denied);
+  await run('upload', chunk(uploadId, bytes), actor);
+  await assert.rejects(run('candidate', { ...candidate, uploadId }, actor), { code: 'request/invalid' });
+});

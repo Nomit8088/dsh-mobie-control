@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import { BOT_CONTROL_MAX_WAIT_MS, BOT_NODE_IDENTITY_HEADER, BOT_NODE_POLL_HEADER, BOT_NODE_PROOF_HEADER, PLATFORM_APP_BOTS_PATH, PLATFORM_APP_BOT_PUSH_PREFERENCES_PATH, PLATFORM_APP_BOT_PUSH_RESOLVE_PATH, PLATFORM_APP_BOT_PUSH_STATUS_PATH, PLATFORM_BOT_CONNECT_PATH, PLATFORM_BOT_NODE_CHALLENGES_PATH, PLATFORM_BOT_NODE_CONTROL_ACKS_PATH, PLATFORM_BOT_NODE_CONTROL_PATH, PLATFORM_BOT_NODE_PUSH_EVENTS_PATH, PLATFORM_BOT_NODE_REGISTER_PATH, PLATFORM_BOT_NODE_REPORT_PATH, PLATFORM_BOT_NODE_USAGE_PATH, PLATFORM_TRUST_KEYS_PATH, PLATFORM_APP_PERSONAL_BOTS_PATH, PLATFORM_APP_PERSONAL_BOT_OPERATIONS_PATH, PLATFORM_BOT_NODE_PERSONAL_SYNC_PATH, PLATFORM_APP_BOT_GROUPS_PATH, PLATFORM_BOT_GROUP_CONNECT_PATH, parseBotSharedGroupConnectRequest, PLATFORM_APP_BOT_DSH_HOSTS_PATH, PLATFORM_APP_BOT_DSH_GRANTS_PATH, PLATFORM_BOT_NODE_DSH_LEASES_PATH, parseBotDshEndpoint, parseBotDshGrantRequest, parseBotDshLeaseRequest, parseBotPersonalMutation, parseBotPersonalNodeSyncRequest, botCanonicalJson, isBotNodeId, isPlatformBase64url, parseBotConnectRequest, parseBotNodeChallengeRequest, parseBotNodeControlPollRequest, parseBotNodeHttpSignedProof, parseBotPushEventRequest, parseBotPushPreferencesRequest, parseBotPushResolveRequest, parseBotPushStatusRequest, parsePlatformSessionInventoryReport, parsePlatformSigned, parsePlatformTimeRequest, parseOverlayEnrollRequest, parseOverlayNodeRequest, parsePlatformAppVersionReport, parseSessionShareAuthorizationRequest, platformCanonicalJson, platformShareTargetBytes, PLATFORM_OVERLAY_ENROLL_PATH as enrollPath, PLATFORM_OVERLAY_NODES_PATH as nodePath, PLATFORM_APP_VERSION_REPORT_PATH, PLATFORM_BRIDGE_SESSION_REPORTS_PATH, PLATFORM_BUSINESS_BINDINGS_PATH, PLATFORM_BUSINESS_CONNECT_PATH, PLATFORM_INSTANCE_PRESENCE_HEADER, PLATFORM_INSTANCE_PRESENCE_VERSION, PLATFORM_APP_PROFILE_PATH, PLATFORM_APP_PROFILE_NAME_PATH, PLATFORM_APP_PROFILE_PASSWORD_PATH, PLATFORM_APP_PROFILE_AVATAR_PATH, PLATFORM_APP_ACCOUNT_AVATAR_PATH, PLATFORM_SHARE_AUTHORIZATIONS_PATH, PLATFORM_SHARE_RECEIPT_LIFETIME_MS, PLATFORM_NAS_REPORT_PATH, PLATFORM_NAS_AUTHORIZE_PATH, parseNasAuthorization, parseNasReport, PLATFORM_APP_PUSH_CHANNEL_PATH, PLATFORM_APP_PUSH_PREFERENCES_PATH, PLATFORM_APP_PUSH_RESOLVE_PATH, PLATFORM_APP_PUSH_STATUS_PATH, PLATFORM_APP_PUSH_WEBHOOKS_PATH, PLATFORM_APP_PUSH_WEBHOOK_DELETE_PATH, PLATFORM_APP_PUSH_WEBHOOK_SAVE_PATH, PLATFORM_APP_PUSH_WEBHOOK_TEST_PATH, PLATFORM_BRIDGE_PUSH_EVENTS_PATH, PLATFORM_BRIDGE_PUSH_RECIPIENTS_PATH, PLATFORM_PUSH_CAPABILITIES_PATH, PLATFORM_PUSH_CAPABILITIES_VERSION, PLATFORM_PUSH_CAPABILITIES_VERSION_HEADER, parsePushChannelRequest, parsePushPreferencesRequest, parsePushResolveRequest, parsePushStatusRequest, parsePushEventRequest, parsePushRecipientsRequest, parseWebhookDeleteRequest, parseWebhookSaveRequest, parseWebhookTestRequest, } from '@dsh-mobile/protocol';
+import { BOT_CONTROL_MAX_WAIT_MS, BOT_NODE_IDENTITY_HEADER, BOT_NODE_POLL_HEADER, BOT_NODE_PROOF_HEADER, PLATFORM_APP_BOTS_PATH, PLATFORM_APP_BOT_PUSH_PREFERENCES_PATH, PLATFORM_APP_BOT_PUSH_RESOLVE_PATH, PLATFORM_APP_BOT_PUSH_STATUS_PATH, PLATFORM_BOT_CONNECT_PATH, PLATFORM_BOT_NODE_CHALLENGES_PATH, PLATFORM_BOT_NODE_CONTROL_ACKS_PATH, PLATFORM_BOT_NODE_CONTROL_PATH, PLATFORM_BOT_NODE_PUSH_EVENTS_PATH, PLATFORM_BOT_NODE_REGISTER_PATH, PLATFORM_BOT_NODE_REPORT_PATH, PLATFORM_BOT_NODE_USAGE_PATH, PLATFORM_TRUST_KEYS_PATH, PLATFORM_APP_PERSONAL_BOTS_PATH, PLATFORM_APP_PERSONAL_BOT_OPERATIONS_PATH, PLATFORM_BOT_NODE_PERSONAL_SYNC_PATH, PLATFORM_APP_BOT_GROUPS_PATH, PLATFORM_BOT_GROUP_CONNECT_PATH, parseBotSharedGroupConnectRequest, PLATFORM_APP_BOT_DSH_HOSTS_PATH, PLATFORM_APP_BOT_DSH_GRANTS_PATH, PLATFORM_BOT_NODE_DSH_LEASES_PATH, parseBotDshEndpoint, parseBotDshGrantRequest, parseBotDshLeaseRequest, parseBotPersonalMutation, parseBotPersonalNodeSyncRequest, botCanonicalJson, isBotNodeId, isPlatformBase64url, parseBotConnectRequest, parseBotNodeChallengeRequest, parseBotNodeControlPollRequest, parseBotNodeHttpSignedProof, parseBotPushEventRequest, parseBotPushPreferencesRequest, parseBotPushResolveRequest, parseBotPushStatusRequest, parsePlatformSessionInventoryReport, parsePlatformSigned, parsePlatformTimeRequest, parseOverlayEnrollRequest, parseOverlayNodeRequest, parsePlatformAppVersionReport, parseSessionShareAuthorizationRequest, platformCanonicalJson, platformShareTargetBytes, PLATFORM_OVERLAY_ENROLL_PATH as enrollPath, PLATFORM_OVERLAY_NODES_PATH as nodePath, PLATFORM_APP_VERSION_REPORT_PATH, PLATFORM_BRIDGE_SESSION_REPORTS_PATH, PLATFORM_BUSINESS_BINDINGS_PATH, PLATFORM_BUSINESS_CONNECT_PATH, PLATFORM_INSTANCE_PRESENCE_HEADER, PLATFORM_INSTANCE_PRESENCE_VERSION, PLATFORM_APP_PROFILE_PATH, PLATFORM_APP_PROFILE_NAME_PATH, PLATFORM_APP_PROFILE_PASSWORD_PATH, PLATFORM_APP_PROFILE_AVATAR_PATH, PLATFORM_APP_ACCOUNT_AVATAR_PATH, PLATFORM_SHARE_AUTHORIZATIONS_PATH, PLATFORM_SHARE_RECEIPT_LIFETIME_MS, PLATFORM_NAS_REPORT_PATH, PLATFORM_NAS_AUTHORIZE_PATH, parseNasAuthorization, parseNasReport, PLATFORM_APP_PUSH_CHANNEL_PATH, PLATFORM_APP_PUSH_PREFERENCES_PATH, PLATFORM_APP_PUSH_RESOLVE_PATH, PLATFORM_APP_PUSH_STATUS_PATH, PLATFORM_APP_PUSH_WEBHOOKS_PATH, PLATFORM_APP_PUSH_WEBHOOK_DELETE_PATH, PLATFORM_APP_PUSH_WEBHOOK_SAVE_PATH, PLATFORM_APP_PUSH_WEBHOOK_TEST_PATH, PLATFORM_BRIDGE_PUSH_EVENTS_PATH, PLATFORM_BRIDGE_PUSH_RECIPIENTS_PATH, PLATFORM_PUSH_CAPABILITIES_PATH, PLATFORM_PUSH_CAPABILITIES_VERSION, PLATFORM_PUSH_CAPABILITIES_VERSION_HEADER, parsePushChannelRequest, parsePushPreferencesRequest, parsePushResolveRequest, parsePushStatusRequest, parsePushEventRequest, parsePushRecipientsRequest, parseWebhookDeleteRequest, parseWebhookSaveRequest, parseWebhookTestRequest, CAP_RESOURCES_V1, parseSkillRequest, skillMethodForPath, } from '@dsh-mobile/protocol';
 /** Unauthenticated trust health for external monitors. */
 export const PLATFORM_TRUST_HEALTH_PATH = '/healthz/trust';
 import { PlatformOverlay } from "./platform-overlay.js";
@@ -13,8 +13,9 @@ import { validEndpoint } from "./platform-fixed-domain.js";
 import { PlatformHttpError, platformId, requirePlatform, sha256 } from "./platform-common.js";
 import { ed25519Fingerprint, PlatformSigning } from "./platform-signing.js";
 import { PlatformProofs } from "./platform-proof.js";
-import { accountCheck, deviceIdCheck, emptyBody, encodedHeader, exact, exactWithOptional, fingerprintCheck, header, hostIdCheck, integerCheck, jsonBody, jsonResponse, literal, nullable, operationIdCheck, parseCanonical, positiveCheck, publicKeyCheck, readBytes, registrationCheck, roleCheck, textCheck, tokenCheck } from "./platform-http-wire.js";
-import { PlatformWeb } from "./platform-web.js";
+import { accountCheck, checkCsrf, deviceIdCheck, emptyBody, encodedHeader, exact, exactWithOptional, fingerprintCheck, header, hostIdCheck, integerCheck, jsonBody, jsonResponse, literal, nullable, operationIdCheck, parseCanonical, positiveCheck, publicKeyCheck, readBytes, registrationCheck, roleCheck, textCheck, tokenCheck } from "./platform-http-wire.js";
+import { PlatformWeb, platformWebSession } from "./platform-web.js";
+import { PlatformSkillUploads } from "./platform-skill-uploads.js";
 import { PlatformReleaseWeb } from "./platform-release-web.js";
 import { PlatformVersionInventory } from "./platform-version.js";
 import { PlatformResources } from "./platform-resources.js";
@@ -23,7 +24,22 @@ import { PlatformPush } from "./platform-push.js";
 const resourceReport = '/api/v1/bridge/resources/report';
 const resourcePoll = '/api/v1/bridge/resources/poll';
 const resourceAck = '/api/v1/bridge/resources/ack';
+const skillHeader = 'x-cetus-resources';
+const skillMethods = ['begin', 'upload', 'candidate', 'status'];
+function skillHeaders(req, res) {
+    requirePlatform(header(req, skillHeader) === CAP_RESOURCES_V1 && header(req, BOT_NODE_PROOF_HEADER) === undefined
+        && header(req, BOT_NODE_IDENTITY_HEADER) === undefined && header(req, BOT_NODE_POLL_HEADER) === undefined);
+    res.setHeader(skillHeader, CAP_RESOURCES_V1);
+}
 const proofRoutes = {
+    '/api/v1/bridge/resources/skills/begin': ['host-control', 'POST', true],
+    '/api/v1/bridge/resources/skills/upload': ['host-control', 'POST', true],
+    '/api/v1/bridge/resources/skills/candidate': ['host-control', 'POST', true],
+    '/api/v1/bridge/resources/skills/status': ['host-control', 'POST', true],
+    '/api/v1/app/resources/skills/begin': ['app-register', 'POST', false],
+    '/api/v1/app/resources/skills/upload': ['app-register', 'POST', false],
+    '/api/v1/app/resources/skills/candidate': ['app-register', 'POST', false],
+    '/api/v1/app/resources/skills/status': ['app-register', 'POST', false],
     [enrollPath]: ['app-register', 'POST', false],
     [nodePath]: ['app-register', 'POST', false],
     [resourceReport]: ['host-control', 'POST', true],
@@ -116,6 +132,7 @@ function bearer(req) {
 export class PlatformApi {
     overlay;
     resources;
+    skillUploads;
     nas;
     proofs;
     botProofs;
@@ -141,6 +158,7 @@ export class PlatformApi {
         this.control = control;
         this.signing = signing;
         this.resources = new PlatformResources(store, control);
+        this.skillUploads = new PlatformSkillUploads(store, signing);
         this.nas = new PlatformNas(store, control);
         this.proofs = new PlatformProofs(store);
         this.botProofs = new PlatformBotProofs(store);
@@ -153,7 +171,7 @@ export class PlatformApi {
         const kind = proofRoutes[path][0];
         if (proofRoutes[path][2]) {
             requirePlatform(hostId && !deviceId && !registrationId);
-            const metadataRoute = path === PLATFORM_SHARE_AUTHORIZATIONS_PATH || path === PLATFORM_BRIDGE_SESSION_REPORTS_PATH
+            const metadataRoute = skillMethodForPath('host', path) !== null || path === PLATFORM_SHARE_AUTHORIZATIONS_PATH || path === PLATFORM_BRIDGE_SESSION_REPORTS_PATH
                 || path === resourceReport || path === resourcePoll || path === resourceAck
                 || path === PLATFORM_NAS_REPORT_PATH || path === PLATFORM_NAS_AUTHORIZE_PATH
                 || path === PLATFORM_BRIDGE_PUSH_RECIPIENTS_PATH || path === PLATFORM_BRIDGE_PUSH_EVENTS_PATH;
@@ -198,7 +216,7 @@ export class PlatformApi {
                 subject = { accountId: principal.account.accountId, deviceId, hostId, registrationId };
             }
         }
-        else if (isAppPushPath(path) || isAppBotPushPath(path) || isAppPersonalBotPath(path) || isAppBotDshPath(path) || isAppBotGroupPath(path)) {
+        else if (skillMethodForPath('app', path) || isAppPushPath(path) || isAppBotPushPath(path) || isAppPersonalBotPath(path) || isAppBotDshPath(path) || isAppBotGroupPath(path)) {
             requirePlatform(hostId === null && registrationId && header(req, 'cookie') === undefined, 'auth/invalid');
             const phone = this.control.overlayPhone(principal.account.accountId, registrationId);
             requirePlatform(phone?.deviceId === deviceId && phone.deviceKeyFingerprint === row.key_fingerprint
@@ -213,7 +231,7 @@ export class PlatformApi {
         else
             requirePlatform(hostId === null && registrationId === null);
         return { issuer: deviceId, publicKey: row.public_key, keyFingerprint: row.key_fingerprint, loginSessionId: principal.loginSessionId, subject,
-            ...((isAppPersonalBotPath(path) || isAppBotDshPath(path) || isAppBotGroupPath(path) || path === PLATFORM_BOT_GROUP_CONNECT_PATH)
+            ...((skillMethodForPath('app', path) || isAppPersonalBotPath(path) || isAppBotDshPath(path) || isAppBotGroupPath(path) || path === PLATFORM_BOT_GROUP_CONNECT_PATH)
                 && registrationId ? { registrationId } : {}) };
     }
     signPolicy(snapshot) {
@@ -309,10 +327,36 @@ export class PlatformApi {
             await this.provenBotNode(req, res, path);
             return;
         }
+        const adminSkill = skillMethods.find(name => path === `/api/v1/admin/resources/skills/${name}`);
+        if (method === 'POST' && adminSkill) {
+            skillHeaders(req, res);
+            requirePlatform(header(req, 'x-platform-proof') === undefined && header(req, 'x-platform-identity') === undefined);
+            requirePlatform(header(req, 'origin') === this.store.origin && header(req, 'authorization') === undefined, 'permission/denied');
+            const session = platformWebSession(req);
+            requirePlatform(session, 'auth/invalid');
+            checkCsrf(session.csrf, header(req, 'x-csrf-token'));
+            const input = parseSkillRequest('admin', adminSkill, await jsonBody(req));
+            requirePlatform(input);
+            const current = this.auth.webPrincipal(session.token);
+            requirePlatform(current, 'auth/invalid');
+            requirePlatform(current.account.role === 'admin', 'permission/denied');
+            const actor = { accountId: current.account.accountId, loginSessionId: current.loginSessionId };
+            const reauthenticate = () => {
+                const live = this.auth.webPrincipal(session.token, false);
+                requirePlatform(live && live.loginSessionId === actor.loginSessionId && live.account.accountId === actor.accountId, 'auth/invalid');
+                requirePlatform(live.account.role === 'admin', 'permission/denied');
+            };
+            jsonResponse(res, 200, await this.skillUploads.execute(actor, adminSkill, input, reauthenticate));
+            return;
+        }
         if (method === 'POST' && path === '/api/v1/auth/challenges') {
             this.store.rate('proof:issue:ingress', 6_600, 60_000);
             const target = exact(await jsonBody(req), { path: pathCheck, bodyDigest: fingerprintCheck, ...targetFields });
             const [purpose, defaultMethod, host] = proofRoutes[target.path];
+            if (skillMethodForPath(host ? 'host' : 'app', target.path)) {
+                skillHeaders(req, res);
+                requirePlatform(header(req, 'x-platform-proof') === undefined && header(req, 'x-platform-identity') === undefined);
+            }
             // The directory and creation share a path. Empty GET and canonical POST bodies have distinct proof digests.
             const method = target.path === PLATFORM_APP_BOT_GROUPS_PATH && target.bodyDigest !== sha256('') ? 'POST' : defaultMethod;
             const subject = target.deviceId ?? target.hostId;
@@ -369,6 +413,32 @@ export class PlatformApi {
         const identity = () => this.identity({ path, bodyDigest, ...context }, req);
         const id = proof.payload.challenge.challengeId;
         const consume = (fn) => this.proofs.consume(id, proof, request, identity, fn);
+        const channel = host ? 'host' : 'app';
+        const skillMethod = skillMethodForPath(channel, path);
+        if (skillMethod) {
+            skillHeaders(req, res);
+            const operation = skillMethods.find(name => name === skillMethod);
+            requirePlatform(operation, 'resource/not-found');
+            const input = parseSkillRequest(channel, operation, body);
+            requirePlatform(input);
+            // Consume exactly once. File I/O runs outside this transaction, with the same principal rechecked at commit.
+            const { verified, actor } = consume(() => {
+                const verified = identity();
+                if (host)
+                    return { verified, actor: { hostId: verified.issuer, keyFingerprint: verified.keyFingerprint } };
+                const current = this.auth.appAccessPrincipal(bearer(req), verified.keyFingerprint);
+                requirePlatform(current && current.loginSessionId === verified.loginSessionId && verified.registrationId, 'auth/invalid');
+                return { verified, actor: { accountId: current.account.accountId, loginSessionId: current.loginSessionId,
+                        registrationId: verified.registrationId, deviceId: verified.issuer, deviceKeyFingerprint: verified.keyFingerprint } };
+            });
+            const reauthenticate = () => {
+                const live = identity();
+                requirePlatform(live.issuer === verified.issuer && live.publicKey === verified.publicKey && live.keyFingerprint === verified.keyFingerprint
+                    && live.loginSessionId === verified.loginSessionId && live.registrationId === verified.registrationId, 'auth/invalid');
+            };
+            jsonResponse(res, 200, await this.skillUploads.execute(actor, operation, input, reauthenticate));
+            return;
+        }
         const pushIdentity = (registrationId) => {
             const device = identity();
             const current = this.auth.appAccessPrincipal(bearer(req), device.keyFingerprint);

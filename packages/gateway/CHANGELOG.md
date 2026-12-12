@@ -4,7 +4,7 @@
 
 ## Unreleased
 
-- 平台库升级到 schema 21，见证保持 2。新增 Skill 元数据、授权、持久操作回执和独立签名用途。仅在隔离夹具验证定向分发，尚未开放资源路由。[回退前检查](../../docs/gateway/operations.md#回退前检查)
+- 平台库经 v21 的 Skill 元数据、授权与回执升级到 v22 分块日志，见证保持 2。接通[受控包与 HTTPS 上传](../../docs/shared/protocol.md#skill-资源契约)，支持重开续传、按摘要存储、待审或冲突候选。定向签名仅在隔离夹具验证，未开放下载或发布。[回退前检查](../../docs/gateway/operations.md#回退前检查)
 
 - 验证与运维文档更新。Bot 逐机授权测试在删除临时目录前关闭平台服务，避免 Windows 下 SQLite 文件占用。校正[回退检查](../../docs/gateway/operations.md#回退前检查)中的平台库与见证版本。本次未变更数据库或授权接口。
 

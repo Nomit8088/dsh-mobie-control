@@ -26,9 +26,9 @@ import {
   PERSONAL_BOT_TABLES,
 } from './platform-bot-schema.ts';
 import { TRUST_SCHEMA, TRUST_TABLES } from './trust-authority.ts';
-import { SKILL_SCHEMA, SKILL_TABLES } from './platform-skill-schema.ts';
+import { SKILL_CHUNK_SCHEMA, SKILL_SCHEMA, SKILL_TABLES } from './platform-skill-schema.ts';
 
-const VERSION = 21;
+const VERSION = 22;
 const LEGACY_CONNECTION_DROP = `
   DROP TABLE IF EXISTS platform_connection_grants;
   DROP TABLE IF EXISTS platform_connection_attempts;
@@ -122,7 +122,8 @@ function checkSchema(db: DatabaseSync, id: number): 'empty' | 'ready' {
         && (version < 18 || hasTables(db, BOT_DSH_TABLES))
         && (version < 19 || hasTables(db, BOT_SHARED_GROUP_TABLES))
         && (version < 20 || hasTables(db, ACCOUNT_AVATAR_TABLES))
-        && (version < 21 || hasTables(db, SKILL_TABLES))) return 'ready';
+        && (version < 21 || hasTables(db, SKILL_TABLES))
+        && (version < 22 || hasTables(db, ['platform_skill_chunks']))) return 'ready';
     }
   }
   if (version === 0 && app === 0 && !db.prepare('SELECT 1 FROM sqlite_schema LIMIT 1').get()) return 'empty';
@@ -226,7 +227,7 @@ export class PlatformStore {
         requirePlatform(platformInteger(now), 'auth/time-untrusted');
         db.exec(CORE_SCHEMA + AUTH_SCHEMA + CONTROL_SCHEMA + FIXED_DOMAIN_SCHEMA + PLATFORM_VERSION_SCHEMA
           + CONTROL_DELIVERY_SCHEMA + RESOURCE_SCHEMA + HOST_ALIAS_SCHEMA + OVERLAY_SCHEMA + PHONE_ALIAS_SCHEMA
-          + PUSH_SCHEMA + NAS_SCHEMA + WEBHOOK_SCHEMA + BOT_SCHEMA + PERSONAL_BOT_SCHEMA + TRUST_SCHEMA + BOT_DSH_SCHEMA + BOT_SHARED_GROUP_SCHEMA + ACCOUNT_AVATAR_SCHEMA + SKILL_SCHEMA);
+          + PUSH_SCHEMA + NAS_SCHEMA + WEBHOOK_SCHEMA + BOT_SCHEMA + PERSONAL_BOT_SCHEMA + TRUST_SCHEMA + BOT_DSH_SCHEMA + BOT_SHARED_GROUP_SCHEMA + ACCOUNT_AVATAR_SCHEMA + SKILL_SCHEMA + SKILL_CHUNK_SCHEMA);
         db.prepare('INSERT INTO platform_meta VALUES (1, ?, 1, ?, ?)').run(witness.issuer, now, this.origin);
         db.exec(`PRAGMA user_version=${VERSION}; PRAGMA application_id=${APPLICATION_ID};`);
       }
@@ -255,6 +256,7 @@ export class PlatformStore {
       if (version < 19) db.exec(BOT_SHARED_GROUP_SCHEMA);
       if (version < 20) db.exec(ACCOUNT_AVATAR_SCHEMA);
       if (version < 21) db.exec(SKILL_SCHEMA);
+      if (version < 22) db.exec(SKILL_CHUNK_SCHEMA);
       if (version < VERSION) db.exec(`PRAGMA user_version=${VERSION};`);
       this.issuer = meta.issuer;
       this.sample(meta.trusted_now);

@@ -1,7 +1,8 @@
 import { type SkillDiff, type SkillManifest, type SkillNew, type SkillOwnerKind, type SkillReport, type SkillRequestMap, type SkillRole, type SkillTarget } from '@dsh-mobile/protocol';
 import { type ControlStore } from './platform-control-helpers.ts';
-import { type SkillActor } from './platform-skill-access.ts';
+import { skillSubject, type SkillActor } from './platform-skill-access.ts';
 import type { PlatformSigning } from './platform-signing.ts';
+export type Subject = ReturnType<typeof skillSubject>;
 type Edit = {
     operationId: string;
     expectedRevision: number;
@@ -22,16 +23,37 @@ type Change = Edit & {
 } | ({
     action: 'configure';
 } & Omit<SkillRequestMap['configure'], 'changeDigest' | 'confirmationId'>));
+type Item = {
+    skill_id: string;
+    slug: string;
+    name: string;
+    description: string;
+    owner_kind: SkillOwnerKind;
+    owner_id: string;
+    upstream_id: string | null;
+    base_release_id: string | null;
+    current_release_id: string | null;
+    revision: number;
+    targets: string;
+    publish_mode: 'auto' | 'confirm';
+    role: SkillRole | null;
+    allow_fork: number | null;
+};
 type Receipt = {
     skillId: string;
     revision: number;
 };
+type Operation = {
+    skill_id: string;
+    parameter_digest: string;
+    receipt: string;
+};
 /** Internal metadata boundary. Callers supply authenticated identities and verified package facts, never package bytes. */
 export declare class PlatformSkills {
-    private readonly store;
+    protected readonly store: ControlStore;
     private readonly signing;
     constructor(store: ControlStore, signing: PlatformSigning);
-    private item;
+    protected item(who: Subject, skillId: string, minimum?: SkillRole): Item;
     list(actor: SkillActor): {
         skillId: string;
         slug: string;
@@ -43,13 +65,18 @@ export declare class PlatformSkills {
         role: SkillRole | null;
         releaseId: string | null;
     }[];
-    private operation;
+    protected operation(subject: string, method: string, operationId: string): Operation | undefined;
     status(actor: SkillActor, method: string, operationId: string): Receipt | null;
     private checkReceipt;
     private forkSource;
     private record;
     private write;
-    private insert;
+    protected insert(input: SkillNew, upstreamId?: string, baseReleaseId?: string): {
+        upstreamId?: string | undefined;
+        baseReleaseId?: string | undefined;
+        skillId: string;
+        revision: number;
+    };
     create(actor: SkillActor, request: Edit & {
         newSkill: SkillNew;
     }): {
@@ -67,9 +94,16 @@ export declare class PlatformSkills {
     candidate(actor: SkillActor, request: Candidate): {
         skillId: string;
         candidateId: string;
-        state: string;
+        state: "pending" | "conflict";
         revision: number;
     };
+    protected insertCandidate(who: Subject, request: Candidate): {
+        skillId: string;
+        candidateId: string;
+        state: "pending" | "conflict";
+        revision: number;
+    };
+    protected checkDependencies(who: Subject, skillId: string, manifest: SkillManifest): void;
     private prepare;
     preview(actor: SkillActor, change: Change): {
         skillId: string;

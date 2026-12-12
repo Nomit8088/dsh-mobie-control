@@ -71,3 +71,11 @@ export const SKILL_SCHEMA = `
     FOREIGN KEY(skill_id,applied_release_id) REFERENCES platform_skill_releases(skill_id,release_id)
   ) STRICT;
 `;
+export const SKILL_CHUNK_SCHEMA = `
+  CREATE TABLE IF NOT EXISTS platform_skill_chunks (
+    upload_id TEXT NOT NULL REFERENCES platform_skill_uploads(upload_id) ON DELETE CASCADE,
+    offset INTEGER NOT NULL CHECK(offset >= 0), bytes INTEGER NOT NULL CHECK(bytes > 0),
+    digest TEXT NOT NULL, PRIMARY KEY(upload_id,offset)
+  ) STRICT;
+  CREATE INDEX IF NOT EXISTS platform_skill_expiry ON platform_skill_uploads(expires_at);
+`;

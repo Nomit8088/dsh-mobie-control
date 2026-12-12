@@ -13,6 +13,7 @@ import { PlatformPush } from './platform-push.ts';
 export declare class PlatformApi {
     private readonly overlay;
     private readonly resources;
+    private readonly skillUploads;
     private readonly nas;
     private readonly proofs;
     private readonly botProofs;

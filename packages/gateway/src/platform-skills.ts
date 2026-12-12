@@ -10,7 +10,7 @@ import { increment, sqliteAll, sqliteGet, type ControlStore } from './platform-c
 import { skillAuthority, skillSubject, type SkillActor } from './platform-skill-access.ts';
 import type { PlatformSigning } from './platform-signing.ts';
 
-type Subject = ReturnType<typeof skillSubject>;
+export type Subject = ReturnType<typeof skillSubject>;
 type Edit = { operationId: string; expectedRevision: number };
 type Candidate = Edit & { skillId: string; baseReleaseId?: string; manifest: SkillManifest; bundleDigest: string; treeDigest: string; bytes: number };
 type Change = Edit & { skillId: string } & ({ action: 'publish' | 'reject'; candidateId: string }
@@ -48,11 +48,11 @@ function access(who: Subject, item: Item): SkillRole | null {
 
 /** Internal metadata boundary. Callers supply authenticated identities and verified package facts, never package bytes. */
 export class PlatformSkills {
-  private readonly store: ControlStore;
+  protected readonly store: ControlStore;
   private readonly signing: PlatformSigning;
   constructor(store: ControlStore, signing: PlatformSigning) { this.store = store; this.signing = signing; }
 
-  private item(who: Subject, skillId: string, minimum: SkillRole = 'use') {
+  protected item(who: Subject, skillId: string, minimum: SkillRole = 'use') {
     const row = sqliteGet<Item>(this.store, `${selectItem} WHERE s.skill_id=?`, who.accountId, skillId);
     const role = row && access(who, row);
     requirePlatform(row && role && (minimum === 'use' || role === 'maintain' || role === minimum), 'permission/denied');
@@ -69,7 +69,7 @@ export class PlatformSkills {
     });
   }
 
-  private operation(subject: string, method: string, operationId: string) {
+  protected operation(subject: string, method: string, operationId: string) {
     requirePlatform(isSkillResourceId(operationId, 'operation'));
     return sqliteGet<Operation>(this.store, 'SELECT * FROM platform_skill_operations WHERE subject=? AND method=? AND operation_id=?', subject,method,operationId);
   }
@@ -118,7 +118,7 @@ export class PlatformSkills {
     });
   }
 
-  private insert(input: SkillNew, upstreamId?: string, baseReleaseId?: string) {
+  protected insert(input: SkillNew, upstreamId?: string, baseReleaseId?: string) {
     const { slug, name, description, ownerKind, ownerId } = input;
     const skillId = id('skill');
     const result = this.store.db.prepare(`INSERT INTO platform_skills(skill_id,slug,name,description,owner_kind,owner_id,upstream_id,base_release_id,revision)
@@ -148,20 +148,40 @@ export class PlatformSkills {
   }
 
   candidate(actor: SkillActor, request: Candidate) {
-    return this.write(actor, 'candidate', request, who => {
-      const item = this.item(who,request.skillId,'suggest');
-      const { manifest, baseReleaseId, bundleDigest, treeDigest, bytes } = request;
-      requirePlatform(isSkillManifest(manifest) && manifest.slug === item.slug && isSkillDigest(bundleDigest)
-        && treeDigest === digest(manifest.files) && platformInteger(bytes) && bytes > 0);
-      requirePlatform(item.revision === request.expectedRevision, 'revision/conflict');
-      if (baseReleaseId && baseReleaseId !== item.base_release_id) requirePlatform(this.store.db.prepare(
-        'SELECT 1 FROM platform_skill_releases WHERE skill_id=? AND release_id=?').get(item.skill_id,baseReleaseId), 'permission/denied');
-      const state = (baseReleaseId ?? null) === (item.current_release_id ?? item.base_release_id) ? 'pending' : 'conflict';
-      const candidateId = id('candidate');
-      this.store.db.prepare('INSERT INTO platform_skill_candidates VALUES (?,?,?,?,?,?,?,?,?,?)')
-        .run(candidateId,item.skill_id,who.accountId,baseReleaseId ?? null,json(manifest),digest(manifest),bundleDigest,treeDigest,bytes,state);
-      return { skillId: item.skill_id, candidateId, state, revision: item.revision };
-    });
+    return this.write(actor, 'candidate', request, who => this.insertCandidate(who, request));
+  }
+
+  protected insertCandidate(who: Subject, request: Candidate) {
+    const item = this.item(who,request.skillId,'suggest');
+    const { manifest, baseReleaseId, bundleDigest, treeDigest, bytes } = request;
+    requirePlatform(isSkillManifest(manifest) && manifest.slug === item.slug && isSkillDigest(bundleDigest)
+      && treeDigest === digest(manifest.files) && platformInteger(bytes) && bytes > 0);
+    requirePlatform(item.revision === request.expectedRevision, 'revision/conflict');
+    if (baseReleaseId && baseReleaseId !== item.base_release_id) requirePlatform(this.store.db.prepare(
+      'SELECT 1 FROM platform_skill_releases WHERE skill_id=? AND release_id=?').get(item.skill_id,baseReleaseId), 'permission/denied');
+    const state: 'pending' | 'conflict' = (baseReleaseId ?? null) === (item.current_release_id ?? item.base_release_id) ? 'pending' : 'conflict';
+    const candidateId = id('candidate');
+    this.store.db.prepare('INSERT INTO platform_skill_candidates VALUES (?,?,?,?,?,?,?,?,?,?)')
+      .run(candidateId,item.skill_id,who.accountId,baseReleaseId ?? null,json(manifest),digest(manifest),bundleDigest,treeDigest,bytes,state);
+    return { skillId: item.skill_id, candidateId, state, revision: item.revision };
+  }
+
+  protected checkDependencies(who: Subject, skillId: string, manifest: SkillManifest) {
+    const entries = new Map([[skillId, manifest]]);
+    for (const current of entries.values()) {
+      for (const key of current.requiresSkills) {
+        if (entries.has(key)) continue;
+        const dependency = this.item(who, key);
+        const row = this.store.db.prepare(`SELECT c.manifest FROM platform_skill_releases r
+          JOIN platform_skill_candidates c USING(candidate_id) WHERE r.release_id=?`).get(dependency.current_release_id);
+        requirePlatform(row && entries.size < 256, 'permission/denied');
+        entries.set(key, JSON.parse(String(row.manifest)));
+      }
+    }
+    const selection = Array.from(entries, ([skillId, manifest]) => ({ skillId, manifest }));
+    for (const executor of manifest.executors) for (const platform of manifest.platforms) {
+      requirePlatform(resolveSkillDependencies(skillId, selection, { executor, platform, invocation: 'user' }));
+    }
   }
 
   private prepare(who: Subject, change: Change, now: number) {

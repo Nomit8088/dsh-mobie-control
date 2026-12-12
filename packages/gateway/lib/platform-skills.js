@@ -125,20 +125,40 @@ export class PlatformSkills {
         });
     }
     candidate(actor, request) {
-        return this.write(actor, 'candidate', request, who => {
-            const item = this.item(who, request.skillId, 'suggest');
-            const { manifest, baseReleaseId, bundleDigest, treeDigest, bytes } = request;
-            requirePlatform(isSkillManifest(manifest) && manifest.slug === item.slug && isSkillDigest(bundleDigest)
-                && treeDigest === digest(manifest.files) && platformInteger(bytes) && bytes > 0);
-            requirePlatform(item.revision === request.expectedRevision, 'revision/conflict');
-            if (baseReleaseId && baseReleaseId !== item.base_release_id)
-                requirePlatform(this.store.db.prepare('SELECT 1 FROM platform_skill_releases WHERE skill_id=? AND release_id=?').get(item.skill_id, baseReleaseId), 'permission/denied');
-            const state = (baseReleaseId ?? null) === (item.current_release_id ?? item.base_release_id) ? 'pending' : 'conflict';
-            const candidateId = id('candidate');
-            this.store.db.prepare('INSERT INTO platform_skill_candidates VALUES (?,?,?,?,?,?,?,?,?,?)')
-                .run(candidateId, item.skill_id, who.accountId, baseReleaseId ?? null, json(manifest), digest(manifest), bundleDigest, treeDigest, bytes, state);
-            return { skillId: item.skill_id, candidateId, state, revision: item.revision };
-        });
+        return this.write(actor, 'candidate', request, who => this.insertCandidate(who, request));
+    }
+    insertCandidate(who, request) {
+        const item = this.item(who, request.skillId, 'suggest');
+        const { manifest, baseReleaseId, bundleDigest, treeDigest, bytes } = request;
+        requirePlatform(isSkillManifest(manifest) && manifest.slug === item.slug && isSkillDigest(bundleDigest)
+            && treeDigest === digest(manifest.files) && platformInteger(bytes) && bytes > 0);
+        requirePlatform(item.revision === request.expectedRevision, 'revision/conflict');
+        if (baseReleaseId && baseReleaseId !== item.base_release_id)
+            requirePlatform(this.store.db.prepare('SELECT 1 FROM platform_skill_releases WHERE skill_id=? AND release_id=?').get(item.skill_id, baseReleaseId), 'permission/denied');
+        const state = (baseReleaseId ?? null) === (item.current_release_id ?? item.base_release_id) ? 'pending' : 'conflict';
+        const candidateId = id('candidate');
+        this.store.db.prepare('INSERT INTO platform_skill_candidates VALUES (?,?,?,?,?,?,?,?,?,?)')
+            .run(candidateId, item.skill_id, who.accountId, baseReleaseId ?? null, json(manifest), digest(manifest), bundleDigest, treeDigest, bytes, state);
+        return { skillId: item.skill_id, candidateId, state, revision: item.revision };
+    }
+    checkDependencies(who, skillId, manifest) {
+        const entries = new Map([[skillId, manifest]]);
+        for (const current of entries.values()) {
+            for (const key of current.requiresSkills) {
+                if (entries.has(key))
+                    continue;
+                const dependency = this.item(who, key);
+                const row = this.store.db.prepare(`SELECT c.manifest FROM platform_skill_releases r
+          JOIN platform_skill_candidates c USING(candidate_id) WHERE r.release_id=?`).get(dependency.current_release_id);
+                requirePlatform(row && entries.size < 256, 'permission/denied');
+                entries.set(key, JSON.parse(String(row.manifest)));
+            }
+        }
+        const selection = Array.from(entries, ([skillId, manifest]) => ({ skillId, manifest }));
+        for (const executor of manifest.executors)
+            for (const platform of manifest.platforms) {
+                requirePlatform(resolveSkillDependencies(skillId, selection, { executor, platform, invocation: 'user' }));
+            }
     }
     prepare(who, change, now) {
         const { skillId, action, expectedRevision, operationId } = change;
