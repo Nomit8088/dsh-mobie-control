@@ -10,6 +10,10 @@
 
 - 修复个人 Bot 和群聊的空白气泡及长 Markdown 气泡的布局异常。只有工具记录的空白消息不再占用聊天行，仅含来源、记忆或交付物的消息直接显示附属卡片。流式回复和历史回复都按可用列宽测量 Markdown。[App 开发](../../docs/app/development.md#平台登录手机接入与托管连接)
 
+## 0.7.8 · 2026-12-10 · versionCode 34
+
+- 构建与分发：以 `004b9a3` 及本版版本元数据在 macOS 外置盘工具链完成签名 Release APK；`pnpm typecheck:app`、`pnpm test:app` 通过（1275 pass / 1 skipped / 0 fail）。`aapt2` 核对包名 `dev.dshmobile.app`、`versionName='0.7.8'`、`versionCode='34'`，V2 签名证书 SHA-256 `8b57bfdadcca3036b7d380b4f8acc4e01e0d50f65af0c2aba072eca80d68ac26`，产物 `cetus-0.7.8-vc34-release.apk`（SHA-256 `5ef9bd92c9e019a2276d701973de7e5fd534fa4fd31d3e8d6fe58eaad4a71e76`，`112274666` 字节）。Gateway 发布 `release_3270d9f3-a695-4932-a81f-11c91ede3f99`（操作 `op_3ugZHMHHOuRnwlQsi45U1w`，已核对·已生效）；匿名清单 `GET /v1/updates/apk/manifest` 返回 `0.7.8 / 34`，`HEAD` 200、`Range 206` 与完整下载 SHA-256 一致。真机覆盖安装待验收。
+
 - 修复工作台会话运行中追加消息后发送队列不更新的问题：发出的消息不再从页面消失，「立即发送」后对应行转为「当前步骤结束后发送」并隐藏该按钮，消息被当前回合或下一回合接收后从队列移除。App 现在把 follow 流中的 `agent/inbox/spliced` 事件实时折叠进队列；宿主报告该项已发送、已移出或已不可介入时也会重读队列，不再留下无法删除的旧行。[运行中发送与队列更新](../../docs/shared/protocol.md#513-运行中发送与队列更新)
 
 - 「创建 Bot」和「名称与头像」的角色选项改为居中多行网格，每行最多五个，窄屏自动减列。[Bot 使用](../../docs/app/usage.md#bots-与独立-bot-会话)
