@@ -31,6 +31,7 @@ import {
   BOT_CAP_SEARCH,
   BOT_CAP_SKILLS,
   BOT_CAP_MANAGED_SKILLS,
+  BOT_CAP_MANAGED_SKILLS_DISPATCH,
   BOT_CAP_THREADS,
   BOT_CAP_THREAD_SUGGEST,
   BOT_CAP_TURN_SOURCES,
@@ -1555,6 +1556,8 @@ export class BotNodeHandshakeSession {
       if (cap === BOT_CAP_THREAD_SUGGEST) return this.#offeredCaps.includes(BOT_CAP_THREADS);
       if (cap === BOT_CAP_AGENT_PROFILE) return true;
       if (cap === BOT_CAP_MANAGED_SKILLS) return !!managedSpace;
+      // Read-only rows on top of the managed list, never on their own.
+      if (cap === BOT_CAP_MANAGED_SKILLS_DISPATCH) return !!managedSpace;
       if (cap === BOT_CAP_SKILLS) return this.#controller.supportsSkills();
       if (cap === BOT_CAP_SEARCH) return scope.permissions.search;
       if (cap === BOT_CAP_BROWSER) return scope.permissions.browser;

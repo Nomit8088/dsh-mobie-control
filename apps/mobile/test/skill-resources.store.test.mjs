@@ -403,3 +403,54 @@ test("response parsers accept the Gateway shapes and reject unknown fields", () 
   assert.equal(parseSkillResult("status", status, { state: "succeeded", receipt: { method: "remove", operationId: `operation_${hex("9")}`,
     parameterDigest: "0".repeat(64), result: { revision: 8, state: "uninstalled" } } }), null, "a receipt for another operation is rejected");
 });
+
+test("library mode lists only personal skills and hides copies, upstream, tracking and version switches", async () => {
+  const removedAt = 5;
+  const personal = skill({
+    skillId: FORK, role: "maintain", ownerKind: "personal", ownerId: ACCOUNT, upstreamId: SKILL, baseReleaseId: R1,
+    upstream: { state: "available", releaseId: UP, version: "3.0", modified: false },
+    candidates: [{ candidateId: `candidate_${hex("e")}`, state: "conflict", version: "2.1", baseReleaseId: R1 }],
+    releases: [{ releaseId: R2, version: "2.0", createdAt: 2 }, { releaseId: R1, version: "1.0", createdAt: 1 }],
+    removals: [{ mode: "local", target: own, revision: 8, removedAt }],
+  });
+  const shared = skill();
+  const h = harness({ items: [shared, personal] });
+  h.handlers.list = () => ({ ok: true, value: { supported: true, value: { items: h.state.items, library: true } } });
+  const release = h.store.attach({});
+  await settle();
+  const snap = h.snapshot();
+  assert.equal(snap.library, true);
+  assert.deepEqual(snap.items.map(item => item.skillId), [FORK]);
+  const row = skillResourceRow(snap.items[0], ACCOUNT, snap.lifecycle, snap.library);
+  assert.deepEqual(row.notices, ["候选 v2.1 与当前版本冲突，需在管理端三方核对"]);
+  assert.deepEqual(row.targets.map(t => [t.label, t.state, !!t.remove, !!t.restore]), [["Bot research", "已安装 · v2.0", false, false]]);
+  assert.deepEqual([row.versions, row.track], [[], []]);
+  // The same row in the multi-user view still offers them; the store refuses them in library mode.
+  assert.ok(skillResourceRow(personal, ACCOUNT, true).versions.length);
+  for (const action of [{ kind: "rollback", skillId: FORK, releaseId: R1 }, { kind: "restore", skillId: FORK, targetId: NODE },
+    { kind: "track", skillId: FORK, upstreamReleaseId: UP, decision: "adopt" }]) {
+    assert.equal(skillActionAllowed(personal, ACCOUNT, action), true);
+    assert.equal(skillActionAllowed(personal, ACCOUNT, action, true), false);
+    await h.store.preview(action);
+  }
+  assert.deepEqual(h.methods(), ["list"]);
+  release();
+});
+
+test("without the library flag the snapshot and rows keep the multi-user shape", async () => {
+  const personal = skill({ skillId: FORK, ownerKind: "personal", ownerId: ACCOUNT });
+  const h = harness({ items: [skill(), personal] });
+  const release = h.store.attach({});
+  await settle();
+  assert.equal(Object.hasOwn(h.snapshot(), "library"), false);
+  assert.deepEqual(h.snapshot().items.map(item => item.skillId), [SKILL, FORK]);
+  // A later reply without the flag leaves library mode.
+  h.handlers.list = () => ({ ok: true, value: { supported: true, value: { items: h.state.items, library: true } } });
+  await h.store.refresh();
+  assert.equal(h.snapshot().library, true);
+  h.handlers.list = () => ({ ok: true, value: { supported: true, value: { items: h.state.items } } });
+  await h.store.refresh();
+  assert.equal(Object.hasOwn(h.snapshot(), "library"), false);
+  assert.deepEqual(h.snapshot().items.map(item => item.skillId), [SKILL, FORK]);
+  release();
+});

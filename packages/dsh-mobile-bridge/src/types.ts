@@ -68,6 +68,11 @@ export interface BridgeConfig {
   platformSkillRoot?: string;
   /** Explicit opt-in. Watches only `platformSkillRoot/workspace` and uploads changed copies as candidates. */
   platformSkillEditEnabled?: boolean;
+  /**
+   * Personal library mode, default off. `userRoot` is the operator's existing DSH user skill root (a link or junction is
+   * resolved once at start). Requires `platformSkillRoot` for private state; the two real paths must not contain each other.
+   */
+  platformSkillLibrary?: { enabled?: boolean; userRoot?: string; missingThreshold?: { count?: number; ratio?: number } };
   /** Opt in to observing the mounted same-package provider for this existing history root. */
   platformProviderEnabled?: boolean;
   platformHistoryRoot?: string;

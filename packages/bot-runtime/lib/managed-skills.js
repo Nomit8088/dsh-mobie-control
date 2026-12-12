@@ -1,4 +1,4 @@
-import { BOT_SKILL_MAX_LIST_ITEMS, BotError, resolveSkillDependencies, } from "@dsh-mobile/protocol";
+import { BOT_SKILL_MAX_LIST_ITEMS, BotError, isSkillInventoryResponse, resolveSkillDependencies, } from "@dsh-mobile/protocol";
 import { isSkillAuthorizedForScope, parseSkillMarkdown } from "./skills.js";
 const platform = process.platform === "win32" ? "windows" : process.platform;
 const hostPath = /(?:^|[\s`'"(=<>])(?:[a-z]:[\\/]|\\\\|\/(?!\/)|~\/)|file:\/\/|^\s*#!/im;
@@ -27,17 +27,92 @@ export function botSkillAuthority(admission, target) {
     if (grant?.status === "enabled")
         return { grantEpoch: grant.grantEpoch, policyRevision: access.policy.policyRevision };
 }
+/** Node-channel `inventory` cache. Any failure, including 404/400 from an older Gateway, only marks it `unknown`. */
+export class BotSkillInventoryCache {
+    targetId;
+    request;
+    #current = { state: "unknown", items: [] };
+    constructor(targetId, request) {
+        this.targetId = targetId;
+        this.request = request;
+    }
+    current() {
+        return this.#current;
+    }
+    async refresh() {
+        try {
+            const body = await this.request({ targetId: this.targetId });
+            if (!isSkillInventoryResponse(body))
+                throw new BotError("authority/unavailable");
+            this.#current = { state: "ok", items: body.items };
+        }
+        catch {
+            this.#current = { state: "unknown", items: this.#current.items };
+        }
+    }
+}
+const MAX_DISPATCH_HOSTS = 64;
+const dispatchHostId = /^h_[0-9a-f]{32}$/;
+function hostName({ hostId, displayName, displayAlias }) {
+    for (const raw of [displayAlias, displayName]) {
+        const name = typeof raw === "string" ? [...raw.replace(/\p{Cc}/gu, " ").trim()].slice(0, 80).join("").trimEnd() : "";
+        if (name)
+            return name;
+    }
+    return hostId;
+}
 export class BotManagedSkills {
     admission;
     store;
     installed;
     removed;
+    dispatch;
     /** `removed` lists completed removals of this node. Their names stay reserved so a same-name public skill never takes over. */
-    constructor(admission, store, installed, removed = () => []) {
+    constructor(admission, store, installed, removed = () => [], dispatch) {
         this.admission = admission;
         this.store = store;
         this.installed = installed;
         this.removed = removed;
+        this.dispatch = dispatch;
+    }
+    /**
+     * Status rows for skills this Bot may start on a computer. Only for connections that negotiated the dispatch view.
+     * They carry no switch, never join the prompt catalog and attach no tool.
+     */
+    dispatchRows(ctx, spaceId, taken, room) {
+        if (!ctx.managedDispatch || !this.dispatch || room <= 0)
+            return [];
+        const { state, items } = this.dispatch.inventory();
+        const assigned = this.dispatch.hosts(ctx.accountId, ctx.botId).filter(h => dispatchHostId.test(h.hostId)).slice(0, MAX_DISPATCH_HOSTS);
+        const rows = [];
+        for (const item of items) {
+            if (rows.length >= room)
+                break;
+            if (item.accountId !== ctx.accountId || taken.has(item.skillId)
+                || !item.bots.some(bot => bot.botId === ctx.botId && bot.spaceId === spaceId))
+                continue;
+            // `dsh` is the computer itself, covered by `dsh-host`. Credentials on the computer are checked when it runs.
+            const missingConnectors = item.requiredConnectors.filter(id => id !== "dsh"
+                && (!isSkillAuthorizedForScope([id], ctx) || !ctx.managedConnector?.(id)));
+            const hosts = assigned.map(host => ({ hostId: host.hostId, name: hostName(host),
+                installed: item.hosts.some(h => h.hostId === host.hostId && h.installed) }));
+            const missing = [];
+            if (missingConnectors.length)
+                missing.push("connector");
+            if (!hosts.length)
+                missing.push("dsh-host");
+            if (state === "unknown")
+                missing.push("unknown");
+            else if (hosts.length && !hosts.some(host => host.installed))
+                missing.push("not-installed");
+            rows.push({ skillId: item.skillId, slug: item.slug, spaceId, name: item.name, description: item.description, version: item.version,
+                enabled: false, available: missing.length === 0, revision: 0, requiredConnectors: item.requiredConnectors, resources: [],
+                requiresSkills: [], mode: "dispatch", missing, missingConnectors, hosts });
+        }
+        return rows;
+    }
+    withDispatch(ctx, summaries, spaceId) {
+        return [...summaries, ...this.dispatchRows(ctx, spaceId, new Set(summaries.map(s => s.skillId)), BOT_SKILL_MAX_LIST_ITEMS - summaries.length)];
     }
     evaluate(ctx, proposed) {
         const space = this.admission.managedSkillSpace(ctx.accountId, ctx.botId);
@@ -111,13 +186,17 @@ export class BotManagedSkills {
         return { summaries, active, space, reserved: new Set([...choices.keys(), ...groups.keys(), ...retired]) };
     }
     list(ctx) {
-        return this.evaluate(ctx).summaries;
+        const { summaries, space } = this.evaluate(ctx);
+        return this.withDispatch(ctx, summaries, space.spaceId);
     }
     set(ctx, args) {
         const { summaries, space } = this.evaluate(ctx, args);
         const skill = summaries.find(item => item.skillId === args.skillId);
-        if (!skill)
+        if (!skill) {
+            if (this.withDispatch(ctx, summaries, space.spaceId).some(item => item.skillId === args.skillId))
+                throw new BotError("permission/denied");
             throw new BotError("skill/not-found");
+        }
         if (args.enabled && !skill.available)
             throw new BotError("permission/denied");
         this.store.setManagedChoice(space, skill);

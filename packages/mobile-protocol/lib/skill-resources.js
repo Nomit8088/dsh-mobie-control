@@ -6,6 +6,12 @@ import { platformCanonicalJson } from "./platform-sign.js";
 import { trustSha256Hex } from "./trust-keys.js";
 import { utf8 } from "./util.js";
 export const CAP_RESOURCES_V1 = 'resources/v1';
+/**
+ * Personal library mode. A separate request header that older Gateways ignore. Gateway echoes it only while the mode is on,
+ * and only then serves the `library` channel. Older peers keep every existing path and shape.
+ */
+export const CAP_SKILL_LIBRARY_V1 = 'resources/library/v1';
+export const SKILL_LIBRARY_HEADER = 'x-cetus-skill-library';
 // 32 KiB becomes 43,691 base64url characters, leaving room for the signed HTTP envelope.
 export const SKILL_MAX_CHUNK_BYTES = 32 * 1024;
 export function supportsSkillResources(local, peer) {
@@ -127,17 +133,21 @@ export function resolveSkillDependencies(root, entries, ctx) {
     }
     return { skillIds: [...done], requiredConnectors: [...connectors].sort(), resources: [...resources].sort() };
 }
-const management = ['list', 'diff', 'begin', 'upload', 'candidate', 'preview', 'review', 'configure', 'fork', 'rollback', 'remove', 'restore', 'track', 'status'];
+const management = ['list', 'diff', 'begin', 'upload', 'candidate', 'preview', 'review', 'configure', 'fork', 'rollback', 'remove', 'restore', 'track', 'status', 'kind'];
 const pull = ['plan', 'download', 'report', 'status'];
 export const SKILL_CHANNEL_METHODS = {
-    host: ['begin', 'upload', 'candidate', ...pull], node: pull, app: management, admin: management,
+    host: ['begin', 'upload', 'candidate', ...pull], node: [...pull, 'inventory'], app: management, admin: management,
+    library: ['list', 'diff', 'preview', 'review', 'rollback', 'remove', 'restore', 'kind', 'status'],
 };
-const prefixes = { host: '/api/v1/bridge/', node: '/api/v1/bot-nodes/', app: '/api/v1/app/', admin: '/api/v1/admin/' };
+const prefixes = { host: '/api/v1/bridge/resources/skills/', node: '/api/v1/bot-nodes/resources/skills/', app: '/api/v1/app/resources/skills/',
+    admin: '/api/v1/admin/resources/skills/', library: '/api/v1/bridge/resources/skills/library/' };
 export function skillMethodForPath(channel, path) {
     if (!Object.hasOwn(prefixes, channel))
         return null;
-    return SKILL_CHANNEL_METHODS[channel].find(method => path === `${prefixes[channel]}resources/skills/${method}`) ?? null;
+    return SKILL_CHANNEL_METHODS[channel].find(method => path === `${prefixes[channel]}${method}`) ?? null;
 }
+/** Library previews: only actions a personal library uses. Grants, targets, forks and upstream tracking stay hidden. */
+const libraryActions = ['publish', 'reject', 'rollback', 'remove', 'restore', 'kind'];
 const edit = { operationId, expectedRevision: platformInteger };
 const track = { skillId, upstreamReleaseId: releaseId, decision: oneOf('ignore', 'adopt') };
 const config = { skillId, grants: unique(isSkillGrant, x => x.subjectId), targets, publishMode: oneOf('confirm', 'auto') };
@@ -163,7 +173,11 @@ export function isSkillReport(value) {
     }) !== null;
 }
 const isWrite = (m) => typeof m === 'string' && Object.hasOwn(checks, m)
-    && !['list', 'diff', 'plan', 'download', 'status'].includes(m);
+    && !['list', 'diff', 'plan', 'download', 'status', 'inventory'].includes(m);
+const nodeTarget = v => isSkillTarget(v) && v.targetKind === 'node';
+const kind = { skillId, executors: unique(oneOf('bot', 'dsh'), undefined, 1), bots: unique(nodeTarget, platformCanonicalJson) };
+/** The library channel only retires globally. Per-target uninstall belongs to the multi-user view. */
+const libraryRemoval = (v, fields, channel) => channel === 'library' ? platformExact(v, { ...fields, skillId, mode: oneOf('retire') }) : removal(v, fields);
 const checks = {
     list: v => platformExact(v, optional(v, { ownerKind, cursor, limit: x => positive(x) && Number(x) <= 50 })),
     diff: v => platformExact(v, { skillId, fromId: versionId, toId: versionId }),
@@ -174,13 +188,15 @@ const checks = {
     },
     upload: v => platformExact(v, { operationId, uploadId, offset: platformInteger, chunk, chunkDigest: isSkillDigest }),
     candidate: v => platformExact(v, { ...edit, ...optional(v, { baseReleaseId: releaseId }), uploadId, manifest: isSkillManifest, manifestDigest: isSkillDigest }),
-    preview: v => platformExact(v, { ...edit, action: oneOf('publish', 'reject', 'configure', 'rollback', 'remove', 'restore', 'track'), change: x => {
+    preview: (v, channel) => platformExact(v, { ...edit, action: x => oneOf('publish', 'reject', 'configure', 'rollback', 'remove', 'restore', 'track', 'kind')(x)
+            && (channel !== 'library' || libraryActions.includes(x)), change: x => {
             switch (v.action) {
                 case 'configure': return platformExact(x, config);
                 case 'rollback': return platformExact(x, { skillId, releaseId });
                 case 'remove':
-                case 'restore': return removal(x, {});
+                case 'restore': return libraryRemoval(x, {}, channel);
                 case 'track': return platformExact(x, track);
+                case 'kind': return platformExact(x, kind);
                 default: return platformExact(x, { candidateId });
             }
         } }),
@@ -188,9 +204,11 @@ const checks = {
     configure: v => platformExact(v, { ...edit, ...config, changeDigest: isSkillDigest, ...optional(v, { confirmationId }) }),
     fork: v => platformExact(v, { ...edit, skillId, releaseId }),
     rollback: v => platformExact(v, { ...edit, skillId, releaseId, confirmationId }),
-    remove: v => removal(v, { ...edit, confirmationId }),
-    restore: v => removal(v, { ...edit, confirmationId }),
+    remove: (v, channel) => libraryRemoval(v, { ...edit, confirmationId }, channel),
+    restore: (v, channel) => libraryRemoval(v, { ...edit, confirmationId }, channel),
     track: v => platformExact(v, { ...edit, ...track, confirmationId }),
+    kind: v => platformExact(v, { ...edit, ...kind, changeDigest: isSkillDigest, confirmationId }),
+    inventory: v => platformExact(v, { targetId: isBotNodeId }),
     plan: (v, channel) => platformExact(v, { targetId: channel === 'node' ? isBotNodeId : hostId, sinceRevision: platformInteger, ...optional(v, { limit: x => positive(x) && Number(x) <= 20, inspectDeliveryId: deliveryId }) }),
     download: v => platformExact(v, { deliveryId, releaseId, offset: platformInteger, length: x => positive(x) && Number(x) <= SKILL_MAX_CHUNK_BYTES }),
     report: isSkillReport,
@@ -236,7 +254,7 @@ const summary = v => !!v && typeof v === 'object' && platformExact(v, {
     skillId, revision: platformInteger, publishMode: oneOf('confirm', 'auto'),
 });
 const listResponse = v => !!v && typeof v === 'object' && platformExact(v, {
-    ...optional(v, { nextCursor: cursor }), items: capped(unique(summary, x => x.skillId), 50),
+    ...optional(v, { nextCursor: cursor, library: x => x === true }), items: capped(unique(summary, x => x.skillId), 50),
 });
 export function isSkillSummary(value) {
     return platformParseData(value, summary) !== null;
@@ -244,6 +262,16 @@ export function isSkillSummary(value) {
 /** One page of `list`: at most 50 exact summaries with distinct skill IDs. */
 export function isSkillListResponse(value) {
     return platformParseData(value, listResponse) !== null;
+}
+export const SKILL_MAX_INVENTORY_ITEMS = 200;
+const inventoryItem = v => platformExact(v, { ...metadata, skillId, accountId: isPlatformAccountId, version: isSkillVersion,
+    requiredConnectors: isBotSkillRequiredConnectors,
+    bots: capped(unique(x => platformExact(x, { botId: isBotId, spaceId: id('space') }), platformCanonicalJson), 64),
+    hosts: capped(unique(x => platformExact(x, { hostId, installed: bool }), x => x.hostId), 64) });
+export function isSkillInventoryResponse(value) {
+    return platformParseData(value, v => platformExact(v, {
+        items: capped(unique(inventoryItem, x => x.skillId), SKILL_MAX_INVENTORY_ITEMS)
+    })) !== null;
 }
 const configuration = x => platformExact(x, config);
 const snapshot = x => platformExact(x, manifestFields);
@@ -273,6 +301,7 @@ const resultChecks = {
     restore: v => platformExact(v, { ...revision, state: oneOf('restored') }),
     track: v => platformExact(v, { ...revision, state: oneOf('ignored') }) || platformExact(v, { ...revision, state: oneOf('adopted'), ...optional(v, { releaseId }) }),
     report: v => platformExact(v, revision),
+    kind: v => platformExact(v, { ...revision, ...optional(v, { releaseId }) }),
 };
 const writeResult = (method, value) => isWrite(method) && resultChecks[method](value);
 /** The exact result of one write method, as returned directly or wrapped in a receipt. */

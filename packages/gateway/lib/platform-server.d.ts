@@ -54,6 +54,8 @@ export declare function startPlatform(options: PlatformStoreOptions & {
     timeouts?: PlatformTimeoutOptions;
     pushProvider?: PushProvider | readonly PushProvider[] | null;
     webhookPush?: PlatformWebhookOptions;
+    /** Personal skill library mode. Default off. */
+    skillLibrary?: boolean;
     /** Tests only: override the planner cadence (0 disables the timer). */
     trustPlannerIntervalMs?: number;
 }): Promise<{

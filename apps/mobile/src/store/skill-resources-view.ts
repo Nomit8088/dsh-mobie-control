@@ -72,13 +72,18 @@ function ownTargets(item: SkillSummary, accountId: string): SkillTarget[] {
   return [...seen.values()];
 }
 
-/** Lifecycle actions offered for one skill. Admin-only actions such as retirement are never offered. */
-export function skillResourceRow(item: SkillSummary, accountId: string, lifecycle: boolean): SkillResourceRow {
+/**
+ * Lifecycle actions offered for one skill. Admin-only actions such as retirement are never offered.
+ * `library` (personal library mode) keeps conflicts and install states but drops copy/upstream notices,
+ * tracking, version switches and per-target uninstall or restore: every computer follows the one library.
+ */
+export function skillResourceRow(item: SkillSummary, accountId: string, lifecycle: boolean, library = false): SkillResourceRow {
+  if (library) lifecycle = false;
   const retired = item.retiredRevision !== undefined;
   const maintain = item.role === "maintain";
   const notices: string[] = [];
   if (retired) notices.push("已停用，不再分发");
-  const upstream = item.upstream;
+  const upstream = library ? undefined : item.upstream;
   if (upstream?.state === "available") notices.push(`上游有更新 v${upstream.version}${upstream.modified ? "，本地已修改" : ""}`);
   else if (upstream?.state === "ignored") notices.push(`已忽略上游 v${upstream.version}`);
   else if (upstream?.state === "unavailable") notices.push("上游已不可用");
@@ -109,8 +114,8 @@ export function skillResourceRow(item: SkillSummary, accountId: string, lifecycl
 
 const sameAction = (a: SkillLifecycleAction, b: SkillLifecycleAction) => platformCanonicalJson(a) === platformCanonicalJson(b);
 
-export function skillActionAllowed(item: SkillSummary, accountId: string, action: SkillLifecycleAction): boolean {
-  const row = skillResourceRow(item, accountId, true);
+export function skillActionAllowed(item: SkillSummary, accountId: string, action: SkillLifecycleAction, library = false): boolean {
+  const row = skillResourceRow(item, accountId, true, library);
   const offered = [
     ...row.targets.flatMap(target => [target.remove, target.restoreBlocked ? undefined : target.restore]),
     ...row.versions.map(entry => entry.action), ...row.track.map(entry => entry.action),

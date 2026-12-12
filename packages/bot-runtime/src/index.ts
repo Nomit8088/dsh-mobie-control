@@ -368,7 +368,16 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
   const skills: BotSkillManager = new BotSkillManager({
     store: ledger.skills,
     managed: managedSkillsEnabled ? new BotManagedSkills(admission, ledger.skills, () => platformSyncRef?.managedSkills() ?? [],
-      () => platformSyncRef?.removedManagedSkills() ?? []) : undefined,
+      () => platformSyncRef?.removedManagedSkills() ?? [], {
+        inventory: () => platformSyncRef?.skillInventory() ?? { state: "unknown", items: [] },
+        // Same assignment the DSH dispatch tools use: the account's DSH computers while this Bot's dispatch switch is on.
+        hosts: (accountId, botId) => {
+          const access = admission.checkAccountBotAccess(botId, accountId);
+          if (!access.allowed || access.accountPolicy.permissions.dshDispatch !== true
+              || !ledger.getDshDispatchSettings(botId, accountId).enabled) return [];
+          return access.accountPolicy.dshHosts ?? [];
+        },
+      }) : undefined,
     publicDir: skillsConfig.publicDir,
     maxPrivatePerAccount: skillsConfig.maxPrivatePerAccount,
     placeholderResolver: scope => ({

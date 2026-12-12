@@ -24,6 +24,8 @@ export declare const platformTimeoutCliOptions: {
     };
 };
 export declare const platformTimeoutHelp: string;
+/** Personal skill library mode, off unless `CETUS_SKILL_LIBRARY` is 1, true or yes. */
+export declare function skillLibraryEnabledFromEnv(env?: NodeJS.ProcessEnv): boolean;
 export declare function platformTimeoutValuesFromEnv(env: NodeJS.ProcessEnv): TimeoutValues;
 export interface PlatformCliOptions extends TimeoutValues {
     'data-dir'?: string;

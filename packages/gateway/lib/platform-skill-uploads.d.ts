@@ -5,6 +5,12 @@ type Actor = SkillActor | {
     hostId: string;
     keyFingerprint: string;
 };
+/** A host calling the personal-library channel. Library mode maps it to its owner. */
+export type LibraryActor = {
+    hostId: string;
+    keyFingerprint: string;
+    library: true;
+};
 export declare class PlatformSkillUploads extends PlatformSkillReview {
     private context;
     private authority;
@@ -12,7 +18,7 @@ export declare class PlatformSkillUploads extends PlatformSkillReview {
     private active;
     private reserve;
     private clean;
-    execute(actor: Actor | {
+    execute(actor: Actor | LibraryActor | {
         nodeId: string;
         keyFingerprint: string;
     }, method: SkillMethod, data: unknown, reauthenticate: () => void): Promise<any>;

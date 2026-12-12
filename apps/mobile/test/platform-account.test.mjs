@@ -1682,6 +1682,8 @@ test("Gateway Skill resources send the capability header on challenge and reques
     const [challenge, list] = gateway.requestLog.slice(start);
     assert.equal(challenge.headers["x-cetus-resources"], "resources/v1");
     assert.equal(list.headers["x-cetus-resources"], "resources/v1");
+    // Every skill request asks for library mode; only the list body reports whether it is on.
+    assert.equal(list.headers["x-cetus-skill-library"], "resources/library/v1");
     assert.deepEqual([list.method, list.path, list.body], ["POST", "/api/v1/app/resources/skills/list", platformCanonicalJson({ limit: 50 })]);
     const challengeBody = JSON.parse(challenge.body);
     assert.equal(challengeBody.path, list.path);
@@ -1702,6 +1704,12 @@ test("Gateway Skill resources send the capability header on challenge and reques
     assert.equal((await client.skillResource("remove", registrationId, { ...commit, confirmationId: "nope" })).error, "invalid-input");
     assert.equal(gateway.requestLog.length, count);
     listReply = { items: [{ ...item, extra: true }] };
+    assert.equal((await client.skillResource("list", registrationId, { limit: 50 })).error, "invalid-response");
+
+    listReply = { items: [item], library: true };
+    assert.deepEqual(await client.skillResource("list", registrationId, { limit: 50 }), { ok: true, value: { supported: true, value: listReply } });
+    assert.equal(gateway.requestLog.at(-1).headers["x-cetus-skill-library"], "resources/library/v1");
+    listReply = { items: [item], library: false };
     assert.equal((await client.skillResource("list", registrationId, { limit: 50 })).error, "invalid-response");
 
     // A 2xx without the echoed header is treated as a Gateway without this API.

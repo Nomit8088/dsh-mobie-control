@@ -1,7 +1,7 @@
 import { randomBytes, sign as cryptoSign } from "node:crypto";
 import { join } from "node:path";
 import { SkillConsumer } from "@dsh-mobile/protocol/skill-consumer";
-import { botManifestAllowed, botSkillAuthority, projectBotSkill } from "./managed-skills.ts";
+import { BotSkillInventoryCache, botManifestAllowed, botSkillAuthority, projectBotSkill } from "./managed-skills.ts";
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import {
@@ -193,6 +193,7 @@ export class BotPlatformSync {
   #personalSyncUnsupported = false;
   #personalSyncInFlight: Promise<void> | null = null;
   readonly #skillConsumer?: SkillConsumer;
+  readonly #skillInventory?: BotSkillInventoryCache;
   #skillSync?: Promise<void>;
   #running = false;
   #abortController: AbortController | null = null;
@@ -234,7 +235,16 @@ export class BotPlatformSync {
         available: (_target, manifest) => botManifestAllowed(manifest),
         validate: skill => { try { projectBotSkill(skill); return true; } catch { return false; } },
       });
+      this.#skillInventory = new BotSkillInventoryCache(this.#config.nodeId, async body => (await this.authenticatedNodeRequest({
+        method: "POST", purpose: "bot-node-control", path: "/api/v1/bot-nodes/resources/skills/inventory",
+        body, signal: this.#abortController?.signal,
+      })).body);
     }
+  }
+
+  /** Skills this node's Bots may start on a computer. `unknown` until the Gateway answers, and after any failure. */
+  skillInventory() {
+    return this.#skillInventory?.current() ?? { state: "unknown" as const, items: [] };
   }
 
   managedSkills() {
@@ -249,7 +259,9 @@ export class BotPlatformSync {
   async syncSkillsOnce(): Promise<void> {
     if (!this.#skillConsumer) return;
     if (!this.#skillSync) {
-      this.#skillSync = this.#skillConsumer.sync().then(() => {}).finally(() => { this.#skillSync = undefined; });
+      // Inventory follows every round, whatever the sync result. It never throws, so sync errors pass through unchanged.
+      this.#skillSync = this.#skillConsumer.sync().then(() => {}).finally(() => this.#skillInventory?.refresh())
+        .finally(() => { this.#skillSync = undefined; });
     }
     await this.#skillSync;
   }

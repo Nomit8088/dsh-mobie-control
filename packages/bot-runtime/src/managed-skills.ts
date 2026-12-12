@@ -1,6 +1,7 @@
 import {
-  BOT_SKILL_MAX_LIST_ITEMS, BotError, resolveSkillDependencies,
-  type BotManagedSkillSetArgs, type BotManagedSkillSummary, type SkillManifest, type SkillTarget,
+  BOT_SKILL_MAX_LIST_ITEMS, BotError, isSkillInventoryResponse, resolveSkillDependencies,
+  type BotManagedSkillHost, type BotManagedSkillMissing, type BotManagedSkillSetArgs, type BotManagedSkillSummary,
+  type SkillInventoryItem, type SkillManifest, type SkillTarget,
 } from "@dsh-mobile/protocol";
 import type { ManagedSkill, RemovedSkill } from "@dsh-mobile/protocol/skill-consumer";
 import type { BotAdmissionController } from "./admission.ts";
@@ -34,6 +35,50 @@ export function botSkillAuthority(admission: BotAdmissionController, target: Ski
   if (grant?.status === "enabled") return { grantEpoch: grant.grantEpoch, policyRevision: access.policy.policyRevision };
 }
 
+/** Last inventory answer. `unknown` keeps the last known items: an old Gateway or an outage never hides what was known. */
+export interface BotSkillInventory {
+  readonly state: "ok" | "unknown";
+  readonly items: readonly SkillInventoryItem[];
+}
+
+/** Node-channel `inventory` cache. Any failure, including 404/400 from an older Gateway, only marks it `unknown`. */
+export class BotSkillInventoryCache {
+  #current: BotSkillInventory = { state: "unknown", items: [] };
+
+  constructor(private readonly targetId: string, private readonly request: (body: { targetId: string }) => Promise<unknown>) {}
+
+  current(): BotSkillInventory {
+    return this.#current;
+  }
+
+  async refresh(): Promise<void> {
+    try {
+      const body = await this.request({ targetId: this.targetId });
+      if (!isSkillInventoryResponse(body)) throw new BotError("authority/unavailable");
+      this.#current = { state: "ok", items: body.items };
+    } catch {
+      this.#current = { state: "unknown", items: this.#current.items };
+    }
+  }
+}
+
+/** DSH computers assigned to a Bot, as named in the account policy. Empty while the Bot's DSH dispatch is off. */
+export interface BotManagedSkillDispatchHost { readonly hostId: string; readonly displayName: string; readonly displayAlias: string | null }
+export interface BotManagedSkillDispatchSource {
+  inventory(): BotSkillInventory;
+  hosts(accountId: string, botId: string): readonly BotManagedSkillDispatchHost[];
+}
+
+const MAX_DISPATCH_HOSTS = 64;
+const dispatchHostId = /^h_[0-9a-f]{32}$/;
+function hostName({ hostId, displayName, displayAlias }: BotManagedSkillDispatchHost): string {
+  for (const raw of [displayAlias, displayName]) {
+    const name = typeof raw === "string" ? [...raw.replace(/\p{Cc}/gu, " ").trim()].slice(0, 80).join("").trimEnd() : "";
+    if (name) return name;
+  }
+  return hostId;
+}
+
 interface Projection {
   skillId: string;
   manifest: SkillManifest;
@@ -48,7 +93,42 @@ export class BotManagedSkills {
     private readonly store: BotSkillStore,
     private readonly installed: () => readonly ManagedSkill[],
     private readonly removed: () => readonly RemovedSkill[] = () => [],
+    private readonly dispatch?: BotManagedSkillDispatchSource,
   ) {}
+
+  /**
+   * Status rows for skills this Bot may start on a computer. Only for connections that negotiated the dispatch view.
+   * They carry no switch, never join the prompt catalog and attach no tool.
+   */
+  private dispatchRows(ctx: BotSkillPermissionContext, spaceId: string, taken: ReadonlySet<string>, room: number): BotManagedSkillSummary[] {
+    if (!ctx.managedDispatch || !this.dispatch || room <= 0) return [];
+    const { state, items } = this.dispatch.inventory();
+    const assigned = this.dispatch.hosts(ctx.accountId, ctx.botId).filter(h => dispatchHostId.test(h.hostId)).slice(0, MAX_DISPATCH_HOSTS);
+    const rows: BotManagedSkillSummary[] = [];
+    for (const item of items) {
+      if (rows.length >= room) break;
+      if (item.accountId !== ctx.accountId || taken.has(item.skillId)
+          || !item.bots.some(bot => bot.botId === ctx.botId && bot.spaceId === spaceId)) continue;
+      // `dsh` is the computer itself, covered by `dsh-host`. Credentials on the computer are checked when it runs.
+      const missingConnectors = item.requiredConnectors.filter(id => id !== "dsh"
+        && (!isSkillAuthorizedForScope([id], ctx) || !ctx.managedConnector?.(id)));
+      const hosts: BotManagedSkillHost[] = assigned.map(host => ({ hostId: host.hostId, name: hostName(host),
+        installed: item.hosts.some(h => h.hostId === host.hostId && h.installed) }));
+      const missing: BotManagedSkillMissing[] = [];
+      if (missingConnectors.length) missing.push("connector");
+      if (!hosts.length) missing.push("dsh-host");
+      if (state === "unknown") missing.push("unknown");
+      else if (hosts.length && !hosts.some(host => host.installed)) missing.push("not-installed");
+      rows.push({ skillId: item.skillId, slug: item.slug, spaceId, name: item.name, description: item.description, version: item.version,
+        enabled: false, available: missing.length === 0, revision: 0, requiredConnectors: item.requiredConnectors, resources: [],
+        requiresSkills: [], mode: "dispatch", missing, missingConnectors, hosts });
+    }
+    return rows;
+  }
+
+  private withDispatch(ctx: BotSkillPermissionContext, summaries: BotManagedSkillSummary[], spaceId: string) {
+    return [...summaries, ...this.dispatchRows(ctx, spaceId, new Set(summaries.map(s => s.skillId)), BOT_SKILL_MAX_LIST_ITEMS - summaries.length)];
+  }
 
   private evaluate(ctx: BotSkillPermissionContext, proposed?: BotManagedSkillSetArgs) {
     const space = this.admission.managedSkillSpace(ctx.accountId, ctx.botId);
@@ -107,13 +187,17 @@ export class BotManagedSkills {
   }
 
   list(ctx: BotSkillPermissionContext) {
-    return this.evaluate(ctx).summaries;
+    const { summaries, space } = this.evaluate(ctx);
+    return this.withDispatch(ctx, summaries, space.spaceId);
   }
 
   set(ctx: BotSkillPermissionContext, args: BotManagedSkillSetArgs) {
     const { summaries, space } = this.evaluate(ctx, args);
     const skill = summaries.find(item => item.skillId === args.skillId);
-    if (!skill) throw new BotError("skill/not-found");
+    if (!skill) {
+      if (this.withDispatch(ctx, summaries, space.spaceId).some(item => item.skillId === args.skillId)) throw new BotError("permission/denied");
+      throw new BotError("skill/not-found");
+    }
     if (args.enabled && !skill.available) throw new BotError("permission/denied");
     this.store.setManagedChoice(space, skill);
     return { ...skill, revision: skill.revision + 1 };

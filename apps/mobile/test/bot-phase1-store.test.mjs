@@ -20,6 +20,7 @@ import {
   BOT_CAP_CORE,
   BOT_CAP_MEMORY,
   BOT_CAP_MANAGED_SKILLS,
+  BOT_CAP_MANAGED_SKILLS_DISPATCH,
   BOT_CAP_PERSONAL_SETTINGS,
   BOT_CAP_SCHEDULES,
   BOT_CAP_SKILLS,
@@ -122,6 +123,7 @@ async function createPhase1Harness(t, options = {}) {
         BOT_CAP_AGENT_PROFILE,
         BOT_CAP_SKILLS,
         ...(options.managed ? [BOT_CAP_MANAGED_SKILLS] : []),
+        ...(options.managed && options.dispatch ? [BOT_CAP_MANAGED_SKILLS_DISPATCH] : []),
       ]
     : [BOT_CAP_CORE, BOT_CAP_PERSONAL_SETTINGS, BOT_CAP_SCHEDULES];
 
@@ -863,6 +865,36 @@ test("managed Skills share one displayed revision, reject stale rows and reconci
   assert.equal(state(), undefined);
   assert.equal(h.store.isCurrentManagedSkillConnection(context), false);
 });
+
+for (const negotiated of [true, false]) {
+  test(`dispatch rows are read-only and need the negotiated view (negotiated: ${negotiated})`, async t => {
+    const spaceId = `space_${"a".repeat(32)}`;
+    const row = { skillId: `skill_${"3".repeat(32)}`, spaceId, slug: "remote", name: "Remote", description: "", version: "p.1", requiresSkills: [],
+      requiredConnectors: ["gitlab"], resources: [], enabled: false, available: false, revision: 0, mode: "dispatch",
+      missing: ["connector", "not-installed"], missingConnectors: ["gitlab"], hosts: [{ hostId: `h_${"1".repeat(32)}`, name: "Office Mac", installed: false }] };
+    const h = await createPhase1Harness(t, { spaceId, dispatch: negotiated, managed(method, _args, ok) {
+      if (method === "bot/skill/managed/list") return ok({ skills: [row] });
+      assert.fail("dispatch rows never send a write");
+    } });
+    await h.store.openBot(h.nodeId, h.botId);
+    await waitFor(() => h.store.getSnapshot().active?.connectionState === "connected");
+    const context = h.store.getSnapshot().active.context;
+    assert.ok(BOT_CLIENT_CAPS.includes(BOT_CAP_MANAGED_SKILLS_DISPATCH));
+    assert.ok(h.getObservedOfferCaps().includes(BOT_CAP_MANAGED_SKILLS_DISPATCH));
+    await h.store.refreshManagedSkills(context);
+    const state = h.store.getSnapshot().active.managedSkills;
+    if (!negotiated) {
+      assert.deepEqual(state.items, []);
+      assert.match(state.message, /格式无效/);
+      return;
+    }
+    assert.deepEqual(state.items, [row]);
+    assert.equal(state.message, undefined);
+    for (const enabled of [true, false]) await h.store.refreshManagedSkills(context, { skill: state.items[0], enabled });
+    assert.equal(h.rpcCalls.filter(c => c.m === "bot/skill/managed/set").length, 0);
+    assert.equal(h.store.getSnapshot().active.managedSkills, state);
+  });
+}
 
 test("echoing the managed capability without an explicit space never sends new RPCs", async t => {
   const h = await createPhase1Harness(t, { managed: () => assert.fail("unexpected managed RPC") });

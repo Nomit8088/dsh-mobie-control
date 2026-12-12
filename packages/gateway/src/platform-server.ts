@@ -143,6 +143,8 @@ export async function startPlatform(options: PlatformStoreOptions & { signingKey
   timeouts?: PlatformTimeoutOptions;
   pushProvider?: PushProvider | readonly PushProvider[] | null;
   webhookPush?: PlatformWebhookOptions;
+  /** Personal skill library mode. Default off. */
+  skillLibrary?: boolean;
   /** Tests only: override the planner cadence (0 disables the timer). */
   trustPlannerIntervalMs?: number;
 }): Promise<{ port: number; distributionPort?: number; timeouts: ResolvedPlatformTimeouts; close(): Promise<void> }> {
@@ -175,7 +177,7 @@ export async function startPlatform(options: PlatformStoreOptions & { signingKey
     const webhooks = new PlatformWebhook(store, control, options.webhookPush);
     const push = new PlatformPush(store, control, options.pushProvider, webhooks);
     const botPush = new PlatformBotPush(store, control, bots, options.pushProvider, webhooks);
-    const api = new PlatformApi(store, auth, control, signing, releases, overlay, push, bots, botPush);
+    const api = new PlatformApi(store, auth, control, signing, releases, overlay, push, bots, botPush, { skillLibrary: options.skillLibrary === true });
     const expectedHost = new URL(options.origin).host;
     const serverOptions = { maxHeaderSize: 16 * 1024, headersTimeout: timeouts.headersMs,
       requestTimeout: Math.max(timeouts.requestMs, timeouts.uploadMs) };

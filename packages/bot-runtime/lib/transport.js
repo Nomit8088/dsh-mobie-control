@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { createServer as createHttpServer } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
 import { WebSocket, WebSocketServer } from "ws";
-import { BOT_CAP_COMPUTER, BOT_CAP_MODEL_OPTIONS, BOT_CAP_MANAGED_SKILLS, BOT_CAP_PERSONAL_SETTINGS, BOT_CAP_REASONING, BOT_CAP_SCHEDULES, BOT_CAP_THREAD_SUGGEST, BOT_CLI_CONNECTORS, BOT_DEFAULT_LIMITS, BOT_CAP_GROUPS, BOT_SHARED_GROUP_ANCHOR, isBotGroupRpcMethod, isBotPersonalAvatar, BOT_GOOGLE_CALLBACK_PATH, BOT_GOOGLE_SERVICES, BOT_MAIL_PROVIDERS, BOT_MCP_CLIENT_METADATA_PATH, BOT_MCP_OAUTH_CALLBACK_PATH, BOT_PROTOCOL_PATH, BOT_PROTOCOL_VERSION, BotError, botMainThreadId, botValueCanonicalJson, checkBotPersonalLegacyInstructions, encodeBotFrame, parseBotClientFrame, toBotWireError, } from "@dsh-mobile/protocol";
+import { BOT_CAP_COMPUTER, BOT_CAP_MODEL_OPTIONS, BOT_CAP_MANAGED_SKILLS, BOT_CAP_MANAGED_SKILLS_DISPATCH, BOT_CAP_PERSONAL_SETTINGS, BOT_CAP_REASONING, BOT_CAP_SCHEDULES, BOT_CAP_THREAD_SUGGEST, BOT_CLI_CONNECTORS, BOT_DEFAULT_LIMITS, BOT_CAP_GROUPS, BOT_SHARED_GROUP_ANCHOR, isBotGroupRpcMethod, isBotPersonalAvatar, BOT_GOOGLE_CALLBACK_PATH, BOT_GOOGLE_SERVICES, BOT_MAIL_PROVIDERS, BOT_MCP_CLIENT_METADATA_PATH, BOT_MCP_OAUTH_CALLBACK_PATH, BOT_PROTOCOL_PATH, BOT_PROTOCOL_VERSION, BotError, botMainThreadId, botValueCanonicalJson, checkBotPersonalLegacyInstructions, encodeBotFrame, parseBotClientFrame, toBotWireError, } from "@dsh-mobile/protocol";
 import { nodeSha256Hex, } from "./admission.js";
 import { appConnectorAccessForSession } from "./app-connector-access.js";
 import { isDshWriteTool } from "./capabilities/dsh-dispatch.js";
@@ -845,6 +845,7 @@ export class BotWssServer {
             permissions: effectivePerms,
             ...(session.context.negotiatedCaps.includes(BOT_CAP_MANAGED_SKILLS) && session.context.managedSkillSpaceId ? {
                 managedSkillSpaceId: session.context.managedSkillSpaceId,
+                ...(session.context.negotiatedCaps.includes(BOT_CAP_MANAGED_SKILLS_DISPATCH) ? { managedDispatch: true } : {}),
                 managedAccess: () => this.#admission.checkRuntimeAccess(session).allowed,
                 managedConnector: (id) => {
                     if (id === "google")

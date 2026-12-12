@@ -47,6 +47,7 @@ Web 配置页展示 `.volatile()` 字段。基础设施和平台身份用 DSH pr
 | `platformControlEnabled` | 默认 `true`，启动平台控制轮询和信任刷新。 |
 | `platformSkillRoot` | 默认留空，关闭[受管技能同步](#受管技能同步)。启用时指定已存在的独立受控目录绝对路径，Bridge 不会创建该目录。 |
 | `platformSkillEditEnabled` | 默认 `false`。开启后在受控根的 `workspace/` 下维护可编辑副本，把本机修改上传为候选。 |
+| `platformSkillLibrary` | 默认不配置，关闭[个人技能库模式](#个人技能库模式)。开启需 `enabled: true` 和绝对路径 `userRoot`（本人的 DSH 用户技能根，可以是软链或 Junction），可选 `missingThreshold: {count, ratio}`（默认 3 和 0.2）。还要求配置 `platformSkillRoot` 作为私有状态根，两者真实路径不能互相包含。开启后 `platformSkillEditEnabled` 不生效。 |
 | `platformPushEnabled` | 默认 `false`。启用后依赖当前平台控制、可信时间、已生效的宿主策略及同 origin Gateway 的 `push/v1`。 |
 | `platformProviderEnabled` / `platformHistoryRoot` | provider 默认关闭，启用时必须指定既有会话历史目录的绝对路径。 |
 | `botDshTailnetHost` | 可选，留空时 Bot 调度端点使用监听的 Tailnet IP。填写本机 MagicDNS 名称（必须以 `.ts.net` 结尾）后，以该名称向 Gateway 登记 `wss://<name>:<port>/mobile/bot-v1`，Bot 节点使用 `relay` 模式时必须填写。端口和 TLS 证书与 `/mobile/v3` 相同，手机业务端点不受影响。[Bot 调度协议](../shared/protocol.md#bot-dsh-调度协议) |
@@ -71,6 +72,20 @@ Web 配置页展示 `.volatile()` 字段。基础设施和平台身份用 DSH pr
 回退按安装流程切换。移除分发到达后立即注销提供者，写入墓碑并回报 `removed`。被取代或移除的版本目录在本进程所有 Agent 空闲时删除，撤权和结果未知的版本保留。
 
 开启 `platformSkillEditEnabled` 后，Bridge 只监听和扫描 `workspace/`，从已验证的实装版本复制副本。修改须同时更新 `manifest.yaml` 的 `version`，否则显示 `version-unchanged`。连续保存在静默期后合并扫描，同一内容两次扫描一致才上传，启动和每轮同步按摘要补漏。上传以当前实装版本为基线，走主机身份的 `begin`、`upload` 和 `candidate`，候选默认待审。新版本到达时干净副本跟随更新，有本地修改的副本保留并标为冲突，由维护者在管理台三方核对。要放弃本地修改，删除该副本目录，受控根完好时会从当前实装版本重建。受控根缺失时暂停，不创建目录、不上传。换成其他目录时，按上一段补装当前版本并生成干净副本，同样不上传。两种情况都不会让 Gateway 卸载或下架。状态见 `/admin/debug` 的 `managedSkillEdits`，只含 slug、ID、状态与原因类别。[编辑区实现](../../packages/dsh-mobile-bridge/src/platform-skill-sync.ts)
+
+### 个人技能库模式
+
+只有本人使用时，把 DSH 用户技能根直接作为受管目录，所有电脑经 Gateway 保持一致。需要 Gateway 同时开启库模式，线上约定见[共享协议](../shared/protocol.md#个人技能库模式)，实现见[库模式](../../packages/dsh-mobile-bridge/src/platform-skill-library.ts)。开启后 Bridge 不注册受管提供者，DSH 直接读用户根，技能可用性不依赖 Gateway 许可。
+
+1. **只读扫描。** 配置生效后 Bridge 只扫描，不写也不上传。启动时解析真实根，记下真实路径和目录标识。用户根下每个含 `SKILL.md` 的一级目录是一个技能，目录名即 slug，`SKILL.md` frontmatter 的 `name` 须与目录名相同。点开头的目录、`.system` 和根下散落文件不纳管。每个技能分类为 `ok`、`link`、`sensitive`（含凭据样式文本或本机路径）、`path`（文件不在 `references/`、`templates/`、`scripts/` 下）、`too-large`、`manifest`（名称或描述不合格，或目录里已有 `manifest.yaml`）或 `unreadable`。不合格的技能留在本机，不纳管也不改动。
+2. **接管。** 只能经同步工具的 `takeover` 预览加审批确认。确认后先把真实根整树复制到 `<platformSkillRoot>/library/backups/<UTC 时间>Z/`，逐文件复核 sha256 并记下软链指向，复核通过才导入。Gateway 没有同名技能时作为新个人技能上传，Gateway 自动发布到本人所有电脑。已有同名技能时先等 Gateway 下发，内容相同认作已安装，不同则标冲突，本地保留并以无基线候选上传。
+3. **落地。** 共享消费端仍在 `platformSkillRoot` 下载、验签和解包。激活时去掉 `manifest.yaml`，在用户根同卷的 `.cetus-staging/` 暂存后原子替换 `<用户根>/<slug>/`。本地有未同步修改时不替换，标为冲突。验签通过的移除才删除目录，本地有修改的先复制到备份目录。
+4. **监听与上传。** 递归监听真实根，静默期后两次扫描一致才处理。已纳管技能有改动时，以上次已装版本为基线上传；新出现且合格的目录作为新技能导入。清单由 Bridge 生成，版本为 `p.<UTC 时间>.<树摘要前 8 位>`，不用手改版本号。Bridge 自己落地的写入不会触发上传。
+5. **删除与暂停。** 单个已纳管目录在相隔静默期的两次扫描中都不见，标为 `delete-pending`，不重建也不通知 Gateway，由本人在同步工具确认下架或恢复本机目录。一次新缺失达到 `count` 个，或至少 2 个且超过已纳管数的 `ratio` 时全部暂停（`mass-missing`）。根不可达、真实路径或标识变化、私有状态丢失或两根重叠时也暂停，原因分别为 `root-unavailable`、`root-changed`、`state-missing`、`root-overlap` 等。暂停期间不上传、不删除、不落地，也不创建替代目录。
+6. **离线。** Gateway 不可达（网络、超时、5xx、429）只推迟同步。计划返回 403 时停止同步，已装文件不动。库模式下主机技能通道不因策略中的 `botHostGrants` 关闭。`library/*` 只在 Gateway 回显 `x-cetus-skill-library` 时使用，否则同步工具显示 Gateway 不支持，现有上传与拉取照常。
+7. **同步工具。** 仅库模式注册 DSH 工具 `cetus_skill_sync`，动作为 `status`、`scan`、`diff`、`sync`、`takeover`、`preview`、`confirm`、`restore-local`。只读动作、立即同步和恢复本机目录直接执行。下架、恢复上架、回退、修改种类、解决冲突（`gateway`、`local` 或 `merged`）、确认本地删除和接管都要先 `preview` 拿到 Bridge 本地签发的一次性 `previewToken`，再 `confirm`。`confirm` 经 `tools/pre-execute` 发起 DSH 审批卡片并展示预览摘要，还要核对本次调用确实经过本插件的审批钩子。会话审批策略为 `never` 或没有应答方时不执行。工具结果不含令牌、密钥或 Gateway 确认号。配套技能见 [cetus-skill-sync](../../packages/dsh-mobile-bridge/skills/cetus-skill-sync/SKILL.md)，声明 `disable-model-invocation: true`，只能由本人用 `/cetus-skill-sync` 启动。
+
+状态见 `/admin/debug` 的 `managedSkillLibrary`，只含暂停原因、slug、状态与原因类别。停用时删除 `platformSkillLibrary` 并重载 profile，用户根中的文件和私有备份都保留。
 
 可通过以下命令在隔离上下文中核对安装版 DSH 的目录行为。测试只加载宿主模块与合成数据，不加载用户 profile 和文件系统 Skill 提供者。
 

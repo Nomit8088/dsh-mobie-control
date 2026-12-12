@@ -4,14 +4,15 @@ import { PlatformHttpError, requirePlatform } from "./platform-common.js";
 import { sqliteAll } from "./platform-control-helpers.js";
 import { deliveryBinding, resourceSubject } from "./platform-skill-access.js";
 import { access, manifestDiff, selectItem } from "./platform-skills.js";
-import { lifecycleMethod, lifecycleRole, PlatformSkillLifecycle } from "./platform-skill-lifecycle.js";
+import { PlatformSkillKind } from "./platform-skill-kind.js";
+import { lifecycleMethod, lifecycleRole } from "./platform-skill-lifecycle.js";
 // Endpoints can supply arbitrary token-shaped strings. Never echo an unrecognized one.
 const safeInstallErrors = new Set(['digest-mismatch', 'signature-invalid', 'dependency-missing', 'invalid-bundle', 'unsupported-platform', 'storage-full', 'install-failed']);
 // Only a fork returns the ID it created. Every other result is bound to the request's own skill.
 function result({ skillId, autoScope, local, ...fields }, method) {
     return method === 'fork' ? { ...fields, skillId } : fields;
 }
-export class PlatformSkillReview extends PlatformSkillLifecycle {
+export class PlatformSkillReview extends PlatformSkillKind {
     installs(item, now, eligible) {
         const rows = sqliteAll(this.store, `SELECT d.scope,d.authority_digest,d.delivery_id,d.action,
         d.release_id AS desiredReleaseId,d.revision AS desiredRevision,r.version AS desiredVersion,i.state,i.error,
@@ -54,7 +55,9 @@ export class PlatformSkillReview extends PlatformSkillLifecycle {
     }
     page(who, { ownerKind, cursor, limit = 20 }, now) {
         const rows = sqliteAll(this.store, `${selectItem} WHERE (a.role IS NOT NULL OR s.owner_id=? OR (s.owner_kind='builtin' AND ?))
-      AND (? IS NULL OR s.owner_kind=?) ORDER BY s.slug, s.owner_kind='personal' DESC, s.skill_id`, who.accountId, who.accountId, Number(who.admin), ownerKind ?? null, ownerKind ?? null);
+      AND (? IS NULL OR s.owner_kind=?) ORDER BY s.slug, s.owner_kind='personal' DESC, s.skill_id`, who.accountId, who.accountId, Number(who.admin), ownerKind ?? null, ownerKind ?? null)
+            // The library identity sees only its owner's personal skills.
+            .filter(row => !who.library || (row.owner_kind === 'personal' && row.owner_id === who.accountId));
         const token = (row) => digest({ subject: who.subject, ownerKind: ownerKind ?? null, skillId: row.skill_id });
         const start = cursor ? rows.findIndex(row => token(row) === cursor) + 1 : 0;
         requirePlatform(!cursor || start > 0, 'revision/conflict');
@@ -169,8 +172,11 @@ export class PlatformSkillReview extends PlatformSkillLifecycle {
     async manage(actor, method, input, reauthenticate) {
         const transact = (fn) => this.store.transaction(now => {
             reauthenticate();
-            return fn(resourceSubject(this.store, actor, now), now);
+            return fn('hostId' in actor ? this.librarySubject(actor, now) : resourceSubject(this.store, actor, now), now);
         });
+        if (method === 'kind' || (method === 'preview' && 'action' in input && input.action === 'kind')) {
+            return this.kindChange(transact, method, input);
+        }
         // Local uninstall receipts are readable by the target's own account. All other receipts need maintenance.
         const role = (receipt) => receipt.local ? 'use' : 'maintain';
         if ('method' in input)

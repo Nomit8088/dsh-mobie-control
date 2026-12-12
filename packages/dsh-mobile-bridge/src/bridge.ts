@@ -64,6 +64,7 @@ import { botDshEndpointFor, BotDshTransport, type BotDshRequestScope } from "./b
 import { sha256Hex } from "./platform-http.ts";
 import { PlatformPlane, type PlatformPlaneOptions } from "./platform-plane.ts";
 import { startHostSkills } from './platform-skills.ts';
+import { resolveSkillLibraryConfig, startHostLibrary } from './platform-skill-library.ts';
 import { PlatformNasFiles } from "./platform-nas.ts";
 import { PlatformSessionError, platformSessionHostRequestId, type PlatformBusinessOperationResult, type PlatformSessionActor } from "./platform-session-service.ts";
 import { CAP_PLATFORM_SESSION_ACCESS, SESSION_ACCESS_REVOKED_EVENT, isPlatformBusinessOperationId, parseSessionAccessSetArgs } from "@dsh-mobile/protocol";
@@ -193,7 +194,7 @@ export class Bridge {
   private commandCatalog: CommandCatalogService | undefined;
   private transport: MobileTransport | undefined;
   private platformPlane: PlatformPlane | undefined;
-  private stopHostSkills?: (() => Promise<void>) & { edits?(): unknown };
+  private stopHostSkills?: (() => Promise<void>) & { edits?(): unknown; library?(): unknown };
   private readonly nas: PlatformNasFiles;
   private admin: AdminServer | undefined;
   /** Bearer token guarding every /admin/* route (docs/shared/security.md). */
@@ -613,7 +614,17 @@ export class Bridge {
 
     const platformPlane = await this.startPlatformPlane();
     this.platformPlane = platformPlane;
-    if (platformPlane && this.config.platformControlEnabled !== false && this.config.platformSkillRoot) {
+    // Personal library mode replaces the provider and the edit copies. Off: the original path below, unchanged.
+    const skillLibrary = platformPlane && this.config.platformControlEnabled !== false
+      ? resolveSkillLibraryConfig(this.config, (level, message) => this.log(level, message)) : undefined;
+    if (platformPlane && skillLibrary) {
+      this.stopHostSkills = startHostLibrary(platformPlane, skillLibrary, {
+        ...(toolsRuntime ? { tools: toolsRuntime } : {}),
+        ...(typeof this.ctx.on === "function" ? { on: (event: string, handler: (exec: unknown, next: () => unknown) => unknown) =>
+          this.ctx.on(event, handler as (...args: never[]) => unknown) } : {}),
+        log: (level, message) => this.log(level, message),
+      });
+    } else if (platformPlane && this.config.platformControlEnabled !== false && this.config.platformSkillRoot) {
       this.stopHostSkills = startHostSkills(this.ctx, platformPlane, this.config.platformSkillRoot,
         () => this.log('warn', 'managed skill synchronization unavailable'),
         { edit: this.config.platformSkillEditEnabled === true, log: (level, message) => this.log(level, message) });
@@ -2080,6 +2091,8 @@ export class Bridge {
       platform: this.platformPlane?.businessAvailabilityDiagnostics() ?? null,
       // Redacted: slugs, IDs, states and reason categories only.
       managedSkillEdits: this.stopHostSkills?.edits?.() ?? null,
+      // Library mode only. Pause reason and per-slug states; no path or content.
+      ...(this.stopHostSkills?.library ? { managedSkillLibrary: this.stopHostSkills.library() } : {}),
     };
   }
 

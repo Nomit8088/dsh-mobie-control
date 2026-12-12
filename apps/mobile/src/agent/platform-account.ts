@@ -192,6 +192,7 @@ import {
 } from "@dsh-mobile/protocol";
 import {
   APP_SKILL_RESOURCES_PATH,
+  SKILL_REQUEST_HEADERS,
   SKILL_RESOURCES_HEADERS,
   parseSkillResult,
   type AppSkillMethod,
@@ -1890,7 +1891,7 @@ export class PlatformAccountClient {
     if (!current()) return fail("stale-generation", true);
     const result = await this.proven({
       path: `${APP_SKILL_RESOURCES_PATH}${method}`, method: "POST", body, signal: options.signal, timeoutMs: options.timeoutMs,
-      headers: SKILL_RESOURCES_HEADERS, challengeHeaders: SKILL_RESOURCES_HEADERS, echoHeaders: SKILL_RESOURCES_HEADERS,
+      headers: SKILL_REQUEST_HEADERS, challengeHeaders: SKILL_RESOURCES_HEADERS, echoHeaders: SKILL_RESOURCES_HEADERS,
       identity: { deviceId: session.deviceId, publicKey: null, hostId: null, registrationId },
       credential: { scheme: "bearer", token: session.accessToken },
       expectedProfileLogin: session.loginSessionId,

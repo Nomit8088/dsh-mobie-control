@@ -22,6 +22,8 @@ export declare class PlatformWeb {
     private readonly webhooks;
     private readonly bots;
     private readonly trust?;
+    /** Personal library mode shows the simplified skill console. Set by the API from the Gateway switch. */
+    skillLibrary: boolean;
     constructor(store: PlatformStore, auth: PlatformAuth, control: PlatformControl, versions?: PlatformVersionInventory, overlay?: PlatformOverlay, webhooks?: PlatformWebhook, bots?: PlatformBots, trust?: TrustAuthority);
     private renderWebhooksPage;
     private parseWebhookForm;

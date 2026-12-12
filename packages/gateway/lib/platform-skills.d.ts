@@ -3,7 +3,13 @@ import { SkillFiles, type ArtifactFacts } from './platform-skill-files.ts';
 import { type ControlStore } from './platform-control-helpers.ts';
 import { skillSubject, type SkillActor } from './platform-skill-access.ts';
 import type { PlatformSigning } from './platform-signing.ts';
-export type Subject = ReturnType<typeof skillSubject>;
+/** `library` marks the personal-library host identity: it may only touch its owner's personal skills. */
+export type Subject = ReturnType<typeof skillSubject> & {
+    library?: boolean;
+};
+export type SkillLibraryOptions = {
+    library?: boolean;
+};
 type Edit = {
     operationId: string;
     expectedRevision: number;
@@ -80,8 +86,40 @@ export declare class PlatformSkills {
     protected readonly store: ControlStore;
     protected readonly files: SkillFiles;
     protected readonly signing: PlatformSigning;
-    constructor(store: ControlStore, signing: PlatformSigning);
+    /** Personal library mode (Gateway switch `skillLibrary`). Off keeps every P1 rule unchanged. */
+    protected readonly library: boolean;
+    constructor(store: ControlStore, signing: PlatformSigning, options?: SkillLibraryOptions);
     protected item(who: Subject, skillId: string, minimum?: SkillRole): Item;
+    /** In library mode the owner's personal skills publish automatically to all of the owner's eligible computers. */
+    protected libraryOwned(who: Pick<Subject, 'accountId'>, item: Pick<Item, 'owner_kind' | 'owner_id'>): boolean;
+    /**
+     * The owner's host identity in library mode: exclusive, owner member enabled and policy applied, as for a delivery.
+     * The subject binds only stable fields, so routine policy renewal keeps previews and receipts valid.
+     */
+    protected librarySubject(actor: {
+        hostId: string;
+        keyFingerprint: string;
+    }, now: number): Subject;
+    /** Delivery authority, or null for a library target that is not authorized right now. */
+    protected bindings(targets: SkillTarget[], now: number, lenient: boolean): ({
+        fingerprint: string | number | bigint | NodeJS.NonSharedUint8Array | null;
+        endpointEpoch: number;
+        grantEpoch: number;
+    } | null)[];
+    /**
+     * Library targets: every host the owner holds by fixed claim that is eligible now or already targeted, sorted, then the
+     * recorded node targets. Unauthorized entries stay recorded but receive nothing until they are eligible again.
+     */
+    protected libraryTargets(item: Pick<Item, 'owner_id' | 'targets'>, now: number): SkillTarget[];
+    /** Run one target's writes atomically, skipping it on a refusal. Library distribution must not let one host block the rest. */
+    protected attempt(run: () => void): boolean;
+    /**
+     * Library mode: bring one host up to date with every live personal skill of its owner. Called after the host's policy
+     * ACK and on each of its plans. Retired skills and local uninstalls are left alone. Never throws for one skill.
+     */
+    syncLibraryHost(hostId: string, now: number): void;
+    /** Content ignoring the version, i.e. the manifest fields and every file except `manifest.yaml` itself. */
+    protected contentKey(manifest: SkillManifest): string;
     list(actor: SkillActor): {
         skillId: string;
         slug: string;
@@ -154,7 +192,18 @@ export declare class PlatformSkills {
         state: "pending" | "conflict";
         revision: number;
     };
-    protected checkDependencies(who: Subject, skillId: string, manifest: SkillManifest): (ArtifactFacts & {
+    /**
+     * Library: a candidate whose content equals the current release, whatever its baseline, is already in sync. It is kept
+     * as a published record of that release, no version is created and no other candidate changes state.
+     */
+    protected syncedCandidate(who: Subject, request: Candidate): {
+        skillId: string;
+        candidateId: string;
+        state: "published";
+        revision: number;
+        releaseId: string;
+    } | undefined;
+    protected checkDependencies(subject: Subject, skillId: string, manifest: SkillManifest): (ArtifactFacts & {
         skill_id: string;
         release_id: string;
         revision: number;
@@ -164,11 +213,11 @@ export declare class PlatformSkills {
         candidate: CandidateRow | undefined;
         changeDigest: string;
         targets: SkillTarget[];
-        authorities: {
+        authorities: ({
             fingerprint: string | number | bigint | NodeJS.NonSharedUint8Array | null;
             endpointEpoch: number;
             grantEpoch: number;
-        }[];
+        } | null)[];
         artifacts: ArtifactFacts[];
         baseline: CandidateRow | undefined;
         existing: Record<string, import("node:sqlite").SQLOutputValue>[];
@@ -178,6 +227,7 @@ export declare class PlatformSkills {
             release_id: string;
             revision: number;
         })[];
+        library: boolean;
     };
     preview(actor: SkillActor, change: Change): {
         skillId: string;
@@ -253,12 +303,19 @@ export declare class PlatformSkills {
         state?: undefined;
         releaseId?: undefined;
     } | undefined;
+    /**
+     * Library: the owner's candidate on the current baseline (or the first import) publishes once its dependencies resolve.
+     * Host origin, scripts, names, the configured scope and unknown installs elsewhere do not hold it back.
+     */
+    private autoPublishLibrary;
     private publishChange;
     /**
      * Point each target at `releaseId` with a higher target revision. `kept` lists previous targets whose unchanged
      * install stays as is. A locally uninstalled scope gets nothing until its owner restores it.
      */
     protected distribute(item: Pick<Item, 'skill_id' | 'slug'>, releaseId: string, targets: SkillTarget[], authorities: unknown[], now: number, kept?: SkillTarget[], action?: 'install' | 'rollback'): void;
+    /** Library distribution: each target independently, so a busy name slot on one computer does not block the others. */
+    protected distributeLibrary(item: Pick<Item, 'skill_id' | 'slug'>, releaseId: string, targets: SkillTarget[], authorities: unknown[], now: number, kept?: SkillTarget[], action?: 'install' | 'rollback'): void;
     protected slotOf(target: SkillTarget): string;
     protected nextRevision(target: SkillTarget): number;
     /**

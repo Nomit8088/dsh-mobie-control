@@ -17,6 +17,7 @@
 import { type HostPolicySnapshot, type PlatformTime, type PlatformVerify } from "@dsh-mobile/protocol";
 import type { SkillConsumerOptions } from '@dsh-mobile/protocol/skill-consumer';
 import type { SkillUploadRequest } from './platform-skill-sync.ts';
+import type { SkillLibraryRequest } from './platform-skill-library.ts';
 import { AuthorityStore } from "./platform-authority.ts";
 import { PlatformTrustStore } from "./platform-trust.ts";
 import { PlatformControlClient, type WireControlPoll } from "./platform-control.ts";
@@ -166,8 +167,17 @@ export declare class PlatformPlane {
     constructor(options: PlatformPlaneOptions);
     createPushReporter(readyRegistrations: () => ReadonlySet<string>, pendingCurrent: (pendingId: string) => boolean, readyAccounts?: () => ReadonlySet<string>): BridgePushReporter;
     private currentBusinessPolicy;
-    skillChannel(): Pick<SkillConsumerOptions, 'targetId' | 'kind' | 'trust' | 'request' | 'authority' | 'capabilities'> & {
+    /**
+     * Host skill channel. `library` is personal library mode: Bridge registers no provider there, so Bot v1 prompts
+     * cannot reach a managed entry through it and `botHostGrants` no longer closes the channel. Every request then also
+     * carries the library header, and the `library` methods are served only by a Gateway that echoes it.
+     */
+    skillChannel(options?: {
+        library?: boolean;
+    }): Pick<SkillConsumerOptions, 'targetId' | 'kind' | 'trust' | 'request' | 'authority' | 'capabilities'> & {
         upload: SkillUploadRequest;
+        library: SkillLibraryRequest;
+        accountId(): string | undefined;
     };
     private authorizePush;
     /** Load durable state and, on first boot, bootstrap trust from the origin. */

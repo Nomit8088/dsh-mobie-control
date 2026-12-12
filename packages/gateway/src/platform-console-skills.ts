@@ -1,8 +1,9 @@
-import { CAP_RESOURCES_V1 } from '@dsh-mobile/protocol';
+import { CAP_RESOURCES_V1, CAP_SKILL_LIBRARY_V1, SKILL_LIBRARY_HEADER } from '@dsh-mobile/protocol';
 import { sha256 } from './platform-common.ts';
 import { CONSOLE_ROUTES, escape, page, type ConsoleContext } from './platform-console.ts';
 
-export function consoleSkills({ principal, csrf }: ConsoleContext) {
+export function consoleSkills({ principal, csrf }: ConsoleContext, library = false) {
+  if (library) return consoleLibrary({ principal, csrf });
   return page('技能中心', `<p class="muted">只列出当前账号可见的技能。发布或变更权限前，请核对候选、风险和分发范围。</p>
     <div id="skills" data-account="${escape(principal.account.accountId)}" data-csrf="${escape(csrf)}" data-session="${sha256(principal.loginSessionId)}">
       <div class="actions"><label>归属 <select id="ownership"><option value="">全部</option><option value="personal">个人</option><option value="shared">共享</option><option value="builtin">内置</option></select></label>
@@ -335,6 +336,262 @@ export const SKILLS_SCRIPT = `(() => {
   }
   byId('next').onclick = () => perform(() => load(cursor));
   byId('ownership').onchange = byId('reload').onclick = () => perform(() => load());
+  byId('reconcile').onclick = () => perform(reconcile);
+  perform(() => load());
+})();`;
+
+/**
+ * Personal library view. Only the owner's personal skills, published automatically to all of the owner's computers.
+ * Ownership filter, grants, per-target editing, publish mode, forks, upstream tracking and review rejection stay hidden.
+ */
+function consoleLibrary({ principal, csrf }: ConsoleContext) {
+  return page('技能库', `<p class="muted">本人技能自动发布到本人所有电脑。修改种类、回退或删除前请核对预览。</p>
+    <div id="skills" data-account="${escape(principal.account.accountId)}" data-csrf="${escape(csrf)}" data-session="${sha256(principal.loginSessionId)}">
+      <div class="actions"><button id="reload">刷新</button><button id="reconcile" hidden>查询原操作</button></div>
+      <p id="feedback" role="status" class="notice">正在读取技能…</p><div id="preview"></div><div id="catalog"></div>
+      <button id="next" hidden>下一页</button></div>`, { principal, csrf }, CONSOLE_ROUTES.skills, `<script>${LIBRARY_SCRIPT}</script>`);
+}
+
+export const LIBRARY_SCRIPT = `(() => {
+  const byId = id => document.getElementById(id);
+  const {account, csrf, session} = byId('skills').dataset;
+  const catalog = byId('catalog'), preview = byId('preview'), feedback = byId('feedback');
+  const storage = 'skill-operation-' + session;
+  let busy = false, cursor, pending = JSON.parse(sessionStorage.getItem(storage) || 'null');
+  const actionLabel = {publish:'发布本机版', reject:'保留 Gateway 版', rollback:'回退', remove:'删除', restore:'恢复', kind:'修改种类'};
+  const status = {applied:'已实装', deferred:'已延后', pending:'等待实装', failed:'失败', unknown:'结果未知', revoked:'授权已失效', conflict:'冲突或依赖不可用', removed:'已移除'};
+  const kindLabel = {computer:'仅电脑', bot:'Bot 直接执行', dispatch:'Bot 发起、电脑执行'};
+  const changes = {added:'新增', removed:'移除', modified:'修改'};
+  const risks = {targets:'分发范围', dependencies:'依赖', executors:'执行端', resources:'资源', scripts:'脚本', metadata:'基本信息', connectors:'连接器', platforms:'平台', modelInvocable:'模型入口'};
+  const errors = {'permission/denied':'权限、目标或技能内容不允许此操作，请刷新并核对。', 'revision/conflict':'修订冲突，请刷新并重新预览。', 'operation/conflict':'操作参数冲突，请核对原操作。', 'request/invalid':'请检查输入，种类可能没有变化。', 'auth/invalid':'登录已失效，请重新登录。'};
+  function add(parent, tag, text = '', css = '') {
+    const node = document.createElement(tag);
+    node.textContent = text;
+    node.className = css;
+    parent.append(node);
+    return node;
+  }
+  function button(parent, label, run, css = '') {
+    const btn = add(parent,'button',label,css);
+    btn.type = 'button';
+    btn.onclick = () => perform(run);
+    return btn;
+  }
+  function field(parent, label, value, options) {
+    const line = add(parent,'label',label + ' ');
+    const input = add(line,options ? 'select' : 'input');
+    if (options) for (const [key,text] of Object.entries(options)) add(input,'option',text).value = key;
+    input.value = value;
+    return input;
+  }
+  function note(text) { feedback.textContent = text; }
+  async function perform(run) {
+    if (busy) return;
+    busy = true;
+    byId('skills').setAttribute('aria-busy','true');
+    try { await run(); }
+    catch (error) {
+      if (error.code === 'auth/invalid') catalog.replaceChildren();
+      preview.replaceChildren();
+      note((errors[error.code] || '未能取得可靠结果。') + (pending ? ' 请查询原操作，勿重复提交。' + pending.operationId : ''));
+      feedback.scrollIntoView({block:'nearest'});
+    } finally {
+      byId('reconcile').hidden = !pending;
+      byId('skills').removeAttribute('aria-busy');
+      busy = false;
+    }
+  }
+  const canonical = data => JSON.stringify(data,(_,v) => !v || typeof v !== 'object' || Array.isArray(v)
+    ? v : Object.fromEntries(Object.keys(v).sort().map(key => [key,v[key]])));
+  async function request(method, data) {
+    const response = await fetch('/api/v1/admin/resources/skills/' + method, {
+      method:'POST', credentials:'same-origin', redirect:'error', signal:AbortSignal.timeout(15000),
+      headers:{'content-type':'application/json','x-csrf-token':csrf,'x-cetus-resources':'${CAP_RESOURCES_V1}','${SKILL_LIBRARY_HEADER}':'${CAP_SKILL_LIBRARY_V1}'}, body:canonical(data)
+    });
+    const result = await response.json();
+    if (!response.ok) throw {code: result.error, definitive: response.status >= 400 && response.status < 500};
+    if (response.headers.get('x-cetus-resources') !== '${CAP_RESOURCES_V1}') throw Error();
+    return result;
+  }
+  function clearOperation() {
+    sessionStorage.removeItem(storage);
+    pending = null;
+  }
+  async function write(method, fields) {
+    if (pending) throw Error();
+    const operationId = 'operation_' + crypto.randomUUID().replaceAll('-','');
+    const body = {...fields,operationId};
+    const hash = await crypto.subtle.digest('SHA-256',new TextEncoder().encode(canonical(body)));
+    const parameterDigest = Array.from(new Uint8Array(hash),byte => byte.toString(16).padStart(2,'0')).join('');
+    pending = {method,operationId,parameterDigest};
+    sessionStorage.setItem(storage,JSON.stringify(pending));
+    try {
+      const result = await request(method,body);
+      clearOperation();
+      return result;
+    } catch (error) {
+      if (error.definitive) clearOperation();
+      throw error;
+    }
+  }
+  async function reconcile() {
+    if (!pending) return;
+    const {method, operationId, parameterDigest} = pending;
+    const result = await request('status',{method,operationId});
+    if (result.state !== 'succeeded') {
+      const labels = {unknown:'结果未知',pending:'仍在处理',cancelled:'已取消',failed:'失败'};
+      if (result.state === 'cancelled' || result.state === 'failed') clearOperation();
+      note((labels[result.state] || '结果未知') + ' · ' + operationId);
+      return;
+    }
+    const receipt = result.receipt;
+    if (receipt.method !== method || receipt.operationId !== operationId || receipt.parameterDigest !== parameterDigest) throw Error();
+    clearOperation();
+    await load();
+    note(method === 'preview' ? '原预览已生成，尚未提交。请重新预览并确认。' : '已核实原操作成功 · 修订 ' + receipt.result.revision);
+  }
+  const targetName = t => t.targetKind === 'host' ? '电脑 ' + t.targetId : 'Bot ' + t.botId + ' · 节点 ' + t.targetId + ' · 空间 ' + t.spaceId;
+  const kindOf = (executors, targets) => executors.includes('bot') ? 'bot' : targets.some(t => t.targetKind === 'node') ? 'dispatch' : 'computer';
+  function showDiff(item, diff, title) {
+    preview.replaceChildren();
+    const panel = add(preview,'section');
+    add(panel,'h2',item.slug + ' · ' + title);
+    add(panel,'code',item.skillId + ' · 编辑修订 ' + item.revision);
+    if (diff.scopeChanges.length) add(panel,'p','需核对 · ' + diff.scopeChanges.map(key => risks[key] || key).join('、'),'confirm');
+    const grid = add(panel,'div','','cards');
+    for (const [label, snapshot] of [['原值',diff.before],['新值',diff.after]]) {
+      if (!snapshot) continue;
+      const card = add(grid,'div','','card');
+      add(card,'h3',label);
+      add(card,'strong',snapshot.name + ' · ' + snapshot.version);
+      add(card,'div','执行端 · ' + snapshot.executors.join('，'));
+      add(card,'div','模型入口 · ' + (snapshot.modelInvocable ? '开放' : '禁止'));
+    }
+    if (diff.targets) add(panel,'p','本次分发 · ' + (diff.targets.map(targetName).join('，') || '无'));
+    if (diff.threeWay) {
+      const three = diff.threeWay;
+      add(panel,'p','三方核对 · 基线 ' + (three.baseId || '无') + ' · Gateway 版 ' + three.theirsId + ' · 本机版 ' + three.oursId,'confirm');
+      for (const [label, list] of [['基线 → Gateway 版',three.theirs],['基线 → 本机版',three.ours]]) {
+        add(panel,'div',label + ' · ' + (list.map(file => changes[file.change] + ' ' + file.path).join('，') || '无变化'));
+      }
+    }
+    for (const file of diff.files) add(panel,'div',changes[file.change] + ' · ' + file.path,file.path.startsWith('scripts/') ? 'confirm' : '');
+    panel.scrollIntoView({block:'start'});
+    return panel;
+  }
+  async function propose(item, action, change) {
+    const expectedRevision = item.revision;
+    preview.replaceChildren();
+    const result = await write('preview',{action, change, expectedRevision});
+    const panel = showDiff(item,result.diff,'预览' + actionLabel[action]);
+    const {confirmationId, changeDigest, expiresAt} = result;
+    add(panel,'p','变更摘要 · ' + changeDigest);
+    add(panel,'p','确认有效至 ' + new Date(expiresAt).toLocaleString());
+    const buttons = add(panel,'div','','actions');
+    button(buttons,'确认' + actionLabel[action],async () => {
+      if (!panel.isConnected) return;
+      preview.replaceChildren();
+      if (Date.now() >= expiresAt) { note('确认已过期，请重新预览。'); return; }
+      const saved = action === 'publish' || action === 'reject'
+        ? await write('review',{expectedRevision,changeDigest,confirmationId,...change,action})
+        : await write(action,{expectedRevision,confirmationId,...change,...(action === 'kind' ? {changeDigest} : {})});
+      await load();
+      note(actionLabel[action] + '成功 · 修订 ' + saved.revision + (saved.releaseId ? ' · 新版本 ' + saved.releaseId : ''));
+    },action === 'remove' ? 'button-danger-solid' : 'button-primary');
+    button(buttons,'取消',() => { preview.replaceChildren(); note('已取消，未提交。'); });
+    note('请核对预览后确认。');
+  }
+  function kindEditor(parent, item, executors) {
+    const box = add(parent,'details','','fold');
+    add(box,'summary','修改种类');
+    box.oninput = () => preview.replaceChildren();
+    const current = kindOf(executors,item.targets);
+    const kind = field(box,'种类',current,kindLabel);
+    add(box,'p','Bot 直接执行需技能无脚本且允许模型调用。Bot 发起、电脑执行只记录可发起的 Bot，由电脑执行。','muted');
+    const list = add(box,'div');
+    const rows = new Map();
+    function insert(t) {
+      const row = add(list,'p','','actions');
+      const node = field(row,'节点 ID',t.targetId || '');
+      const bot = field(row,'Bot ID',t.botId || '');
+      const space = field(row,'空间 ID',t.spaceId || '');
+      rows.set(row,() => ({targetKind:'node',targetId:node.value.trim(),accountId:account,botId:bot.value.trim(),spaceId:space.value.trim()}));
+      button(row,'移除 Bot',() => { row.remove(); rows.delete(row); preview.replaceChildren(); });
+    }
+    item.targets.filter(t => t.targetKind === 'node').forEach(insert);
+    const more = button(box,'添加 Bot',() => { preview.replaceChildren(); insert({}); });
+    kind.onchange = () => { list.hidden = more.hidden = kind.value === 'computer'; };
+    kind.onchange();
+    button(add(box,'p'),'预览修改种类',() => propose(item,'kind',{skillId:item.skillId,
+      executors:kind.value === 'bot' ? ['bot','dsh'] : ['dsh'], bots:kind.value === 'computer' ? [] : Array.from(rows.values(),read => read())}),'button-primary');
+  }
+  async function render(item) {
+    const card = add(catalog,'section');
+    add(card,'h2',item.name + ' · ' + item.slug);
+    add(card,'p',item.description);
+    add(card,'code',item.skillId + ' · 编辑修订 ' + item.revision);
+    add(card,'p',item.currentReleaseId ? '当前版本 ' + item.currentVersion : '尚未发布');
+    let executors = [];
+    if (item.currentReleaseId) {
+      executors = (await request('diff',{skillId:item.skillId,fromId:item.currentReleaseId,toId:item.currentReleaseId})).after.executors;
+      add(card,'p','种类 · ' + kindLabel[kindOf(executors,item.targets)],'pill');
+    }
+    if (item.retiredRevision) {
+      add(card,'p','已删除 · 删除修订 ' + item.retiredRevision,'pill off');
+      button(add(card,'div','','actions'),'预览恢复',() => propose(item,'restore',{skillId:item.skillId,mode:'retire'}),'button-primary');
+    }
+    for (const candidate of item.candidates || []) {
+      const row = add(card,'div','','panel');
+      const conflict = candidate.state === 'conflict';
+      add(row,'strong',(conflict ? '冲突 · 本机版 ' : '未发布的本机版 · ') + candidate.version,conflict ? 'pill off' : 'pill pending');
+      add(row,'p',candidate.candidateId + ' · 基线 ' + (candidate.baseReleaseId || '无'));
+      const actions = add(row,'div','','actions');
+      const {candidateId} = candidate;
+      if (item.currentReleaseId) button(actions,'与 Gateway 版比较',async () => {
+        const diff = await request('diff',{skillId:item.skillId,fromId:item.currentReleaseId,toId:candidateId});
+        showDiff(item,diff,'差异 · ' + candidate.version);
+      });
+      if (!item.retiredRevision) {
+        button(actions,'预览发布本机版',() => propose(item,'publish',{candidateId}),'button-primary');
+        if (conflict) button(actions,'预览保留 Gateway 版',() => propose(item,'reject',{candidateId}));
+      }
+    }
+    for (const install of item.installs || []) {
+      if (install.target.targetKind !== 'host') continue;
+      const row = add(card,'div','','panel');
+      const removing = install.action === 'remove';
+      add(row,'strong',(removing && install.state === 'pending' ? '等待移除' : status[install.state]),
+        install.state === 'applied' ? 'pill active' : ['pending','deferred'].includes(install.state) ? 'pill pending' : 'pill off');
+      add(row,'p',targetName(install.target));
+      add(row,'div',install.appliedVersion ? '已装版本 ' + install.appliedVersion : '暂无成功实装回报');
+      if (install.error) add(row,'p','失败原因 · ' + install.error,'confirm');
+    }
+    if (!item.retiredRevision && item.currentReleaseId) {
+      kindEditor(card,item,executors);
+      const box = add(card,'details','','fold');
+      add(box,'summary','历史版本与删除');
+      for (const release of item.releases || []) {
+        const row = add(box,'p',release.version + ' · ' + new Date(release.createdAt).toLocaleString(),'actions');
+        if (release.releaseId === item.currentReleaseId) add(row,'span','当前版本','pill active');
+        else button(row,'预览回退至 ' + release.version,() => propose(item,'rollback',{skillId:item.skillId,releaseId:release.releaseId}));
+      }
+      add(box,'p','删除会从所有电脑移除，保留版本与恢复记录。','muted');
+      button(add(box,'p'),'预览删除',() => propose(item,'remove',{skillId:item.skillId,mode:'retire'}),'button-danger-solid');
+    }
+  }
+  async function load(next) {
+    preview.replaceChildren();
+    catalog.replaceChildren();
+    byId('next').hidden = true;
+    const data = await request('list',{ownerKind:'personal',...(next ? {cursor:next} : {})});
+    const items = data.items.filter(item => item.ownerId === account);
+    for (const item of items) await render(item);
+    cursor = data.nextCursor;
+    byId('next').hidden = !cursor;
+    note(pending ? '上次操作结果待核对 · ' + pending.operationId : items.length ? '本页共 ' + items.length + ' 项' : '暂无技能。');
+  }
+  byId('next').onclick = () => perform(() => load(cursor));
+  byId('reload').onclick = () => perform(() => load());
   byId('reconcile').onclick = () => perform(reconcile);
   perform(() => load());
 })();`;

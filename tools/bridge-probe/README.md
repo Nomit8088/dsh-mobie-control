@@ -35,6 +35,10 @@ node --test tools/bridge-probe/phase-c-fixed-owner-integration.test.mjs
 - **状态丢失补装**：只补装一次，不恢复已卸载或已下架的项。
 - **回退演练**：v23 → v22 的回退前检查与成对备份恢复。
 
+### 个人技能库模式
+
+[库模式联调](p1h-library.test.mjs)由同一命令执行。Gateway 用临时 SQLite 和随机端口的 HTTPS，开启 `skillLibrary`。两个库模式 Bridge 各有临时用户根与私有根，其中一个用户根是软链，走真实的 `library` 通道和主机签名。节点用签名请求读取 `inventory`。审批由模拟的 DSH 工具流程放行一次。覆盖接管与备份、同名同内容认作已装、同名不同内容冲突且本地不被覆盖、修改自动发布且落地后不再上传、同基线并改先到先发布、选择 Gateway 版后两份都可取回、单目录删除待确认后经确认下架与恢复、拔盘暂停且不发请求、Gateway 停机时文件不变、修改种类不出新版本且 `inventory` 显示两机已装，以及库模式关闭的 Gateway 搭配库模式 Bridge 时显示不支持、P1 原路径 Bridge 对库模式 Gateway 照常拉取。
+
 [E01 安装版演练](e01-installed-drill.mjs)不在 `pnpm verify` 中，须设置 `DSH_SKILL_RUNTIME_ROOT` 和经本人确认的空目录 `CETUS_E01_ROOT`，命令见 [Bridge 开发](../../docs/bridge/development.md#受管技能同步)。
 
 > 已移除随 `mobile/v2` 废弃的独立探针脚本（原 `bridge-probe.mjs`、`admin-api-check.mjs`、`admin-page-render.mjs`、`pairing-fixture.mjs`）。

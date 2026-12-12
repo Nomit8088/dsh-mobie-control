@@ -2016,6 +2016,18 @@ Phase 4a 在现有已认证的 `/bot/v1` 上提供可选能力 `bot/v1/groups`�
 
 [包实现](../../packages/mobile-protocol/src/skill-bundle.ts)要求根目录有非空 `SKILL.md` 和 `manifest.yaml`，其余文件仅在 `references/`、`templates/`、`scripts/` 下。清单源是去掉 `files` 的 v1 元数据，接受 JSON 对象或扁平 YAML 标量和行内列表。文件保留 UTF-8 原始字节，换行变化会改变摘要。相对路径使用 NFC、正斜线，按 UTF-16 码元升序排列。打包失败附带原因类别 `link`、`sensitive`、`too-large`、`path`、`manifest`、`content` 或 `unreadable`，不含路径。编辑区打包可忽略 `.DS_Store` 等系统和编辑器元数据。`files` 每项为 `path,bytes,digest`。传输包是规范 JSON 对象，`contents` 为同序无填充 base64url 字符串数组，`manifest` 为含 `files` 的完整清单。文件和包分别对原始字节取 SHA-256，清单和实装树分别对规范 JSON 的 `manifest` 和 `manifest.files` 取 SHA-256，均用小写十六进制。详见[存储与限额](../gateway/operations.md#skill-上传存储)。
 
+### 个人技能库模式
+
+只有一个人使用时，Gateway 与 Bridge 分别开启库模式（Gateway `CETUS_SKILL_LIBRARY=1`，Bridge [`platformSkillLibrary`](../bridge/development.md#个人技能库模式)），默认都关闭。关闭时下列路径、字段和行为都不存在，旧端收到的请求和响应与 P1-G 一致。[类型与校验](../../packages/mobile-protocol/src/skill-resources.ts) · [Gateway 测试](../../packages/gateway/test/platform-skill-library.test.mjs) · [Bridge 测试](../../packages/dsh-mobile-bridge/test/platform-skill-library.test.mjs)
+
+- **协商**：客户端在技能请求上带 `x-cetus-skill-library: resources/library/v1`。该头不在签名范围内，旧 Gateway 忽略它。Gateway 开启库模式时，`library` 通道总回显该头；`app`、`admin`、`bridge` 通道只在请求带头时回显。拿不到响应头的客户端（当前 Android 传输）看 `list` 响应正文的可选 `library: true`，该字段也只在请求带头且库模式开启时出现。
+- **`library` 通道**：路径 `POST /api/v1/bridge/resources/skills/library/{list|diff|preview|review|rollback|remove|restore|kind|status}`，认证与 `bridge` 通道相同（`host-control` 挑战绑定路径和正文摘要）。Gateway 把主机身份映射为该主机固定所有者，要求独占、所有者成员启用、策略已应用，只能操作所有者的个人技能。`preview` 只接受 `publish`、`reject`、`rollback`、`remove`、`restore`、`kind`，`remove`、`restore` 只接受 `mode: "retire"`。`configure`、`fork`、`track`、本机卸载和上传、拉取不在该通道。库模式关闭时这些路径及其挑战申请与未知路径的响应完全相同。
+- **自动发布与目标**：库模式下所有者的个人技能视为自动发布，主机上传与首次导入一样处理。基线等于当前版本或首次导入、且依赖可解析即发布。去掉 `version` 后清单与文件树都与当前版本相同的候选返回 `state: "published"` 和当前 `releaseId`，不新建版本，也不把其他候选转为冲突。目标是所有者名下所有满足主机授权条件的电脑，主机策略回执成功和 `plan` 时补齐新电脑，已下架和本机卸载过的除外。
+- **`kind`**（`app`、`admin`、`library`）：先 `preview(action: "kind", change: {skillId, executors, bots})`，再提交 `{operationId, expectedRevision, skillId, executors, bots, changeDigest, confirmationId}`，结果 `{revision, releaseId?}`。`bots` 是 node 型目标。库模式要求 `executors` 含 `dsh`。执行端变化时 Gateway 从当前制品解包，改写 `manifest.yaml` 的执行端和版本（`k.<UTC 时间>.<树摘要前 8 位>`），重新打包并签名发布；加 `bot` 要求没有 `scripts/` 且允许模型调用。只改 `bots` 不发新版本。只含 `dsh` 的技能的 node 目标只记录「允许 Bot 发起」，不生成分发。
+- **`inventory`**（`bot-nodes`）：`{targetId}` → `{items: [{skillId, accountId, slug, name, description, version, requiredConnectors, bots: [{botId, spaceId}], hosts: [{hostId, installed}]}]}`，最多 200 项。只含以本节点为目标、执行端只有 `dsh` 的个人技能，按节点目标当前授权过滤。`installed` 表示该电脑最新分发不是移除，且已回报成功或仍装有旧版。旧 Gateway 返回 404，节点记为未知。
+- **Bot 状态行**：节点与 App 协商 `bot/v1/managed-skills-dispatch`（须同时有 `bot/v1/managed-skills`）后，受管技能列表追加 `mode: "dispatch"` 行，带 `missing`（`connector`、`dsh-host`、`not-installed`、`unknown`）、`missingConnectors` 和 `hosts: [{hostId, name, installed}]`。这类行固定 `enabled: false`，`available` 只表示没有缺项，写入返回 `permission/denied`，不进入提示词目录，也不挂调度工具。未协商的连接收不到这类行。[帧校验](../../packages/mobile-protocol/src/bot-managed-skills.ts)
+- **打包**：用户根里的技能没有 `manifest.yaml`。Bridge 用 [`readSkillDirectory`](../../packages/mobile-protocol/src/skill-bundle.ts) 按同样的包规则读取目录，用 `skillManifestText` 生成清单（版本 `p.<UTC 时间>.<树摘要前 8 位>`），再用 `packSkillFiles` 打包。落地时去掉 `manifest.yaml`。包格式、清单字段、签名用途和 `plan/download/report` 不变。
+
 ## APK 更新分发
 
 托管 Android App 使用构建时配置的 `EXPO_PUBLIC_PLATFORM_ORIGIN`，从同一 Gateway 匿名读取当前发布的签名清单和 APK。发布目录每次公开一个 App 制品，发布时要求递增 `versionCode`。当前没有公开版本，或有效清单的构建号小于等于设备已安装构建号时，无可用更新。

@@ -6,12 +6,14 @@ import {
   type SkillRequestMap, type SkillResourceKind, type SkillRole, type SkillTarget,
 } from '@dsh-mobile/protocol';
 import { SkillFiles, type ArtifactFacts } from './platform-skill-files.ts';
-import { requirePlatform } from './platform-common.ts';
+import { PlatformHttpError, requirePlatform } from './platform-common.ts';
 import { increment, sqliteAll, sqliteGet, type ControlStore } from './platform-control-helpers.ts';
 import { deliveryAuthority, deliveryBinding, skillSubject, type SkillActor } from './platform-skill-access.ts';
 import type { PlatformSigning } from './platform-signing.ts';
 
-export type Subject = ReturnType<typeof skillSubject>;
+/** `library` marks the personal-library host identity: it may only touch its owner's personal skills. */
+export type Subject = ReturnType<typeof skillSubject> & { library?: boolean };
+export type SkillLibraryOptions = { library?: boolean };
 type Edit = { operationId: string; expectedRevision: number };
 type Candidate = Edit & { skillId: string; baseReleaseId?: string; manifest: SkillManifest; bundleDigest: string; treeDigest: string; bytes: number };
 export type Change = Edit & { skillId: string } & ({ action: 'publish' | 'reject'; candidateId: string }
@@ -61,13 +63,108 @@ export class PlatformSkills {
   protected readonly store: ControlStore;
   protected readonly files: SkillFiles;
   protected readonly signing: PlatformSigning;
-  constructor(store: ControlStore, signing: PlatformSigning) { this.store = store; this.signing = signing; this.files = new SkillFiles(store.db.location()!); }
+  /** Personal library mode (Gateway switch `skillLibrary`). Off keeps every P1 rule unchanged. */
+  protected readonly library: boolean;
+  constructor(store: ControlStore, signing: PlatformSigning, options: SkillLibraryOptions = {}) {
+    this.store = store; this.signing = signing; this.files = new SkillFiles(store.db.location()!); this.library = options.library === true;
+  }
 
   protected item(who: Subject, skillId: string, minimum: SkillRole = 'use') {
     const row = sqliteGet<Item>(this.store, `${selectItem} WHERE s.skill_id=?`, who.accountId, skillId);
     const role = row && access(who, row);
     requirePlatform(row && role && (minimum === 'use' || role === 'maintain' || role === minimum), 'permission/denied');
+    requirePlatform(!who.library || (row.owner_kind === 'personal' && row.owner_id === who.accountId), 'permission/denied');
     return row;
+  }
+
+  /** In library mode the owner's personal skills publish automatically to all of the owner's eligible computers. */
+  protected libraryOwned(who: Pick<Subject, 'accountId'>, item: Pick<Item, 'owner_kind' | 'owner_id'>) {
+    return this.library && item.owner_kind === 'personal' && item.owner_id === who.accountId;
+  }
+
+  /**
+   * The owner's host identity in library mode: exclusive, owner member enabled and policy applied, as for a delivery.
+   * The subject binds only stable fields, so routine policy renewal keeps previews and receipts valid.
+   */
+  protected librarySubject(actor: { hostId: string; keyFingerprint: string }, now: number): Subject {
+    requirePlatform(this.library, 'resource/not-found');
+    const row = this.store.db.prepare('SELECT owner_id FROM platform_fixed_claims WHERE host_id=?').get(actor.hostId);
+    requirePlatform(row, 'permission/denied');
+    const accountId = String(row.owner_id);
+    const binding = deliveryBinding(this.store, { targetKind: 'host', targetId: actor.hostId, accountId }, now);
+    requirePlatform(binding.fingerprint === actor.keyFingerprint, 'permission/denied');
+    return { accountId, admin: false, library: true, subject: json({ library: { hostId: actor.hostId, accountId, binding } }) };
+  }
+
+  /** Delivery authority, or null for a library target that is not authorized right now. */
+  protected bindings(targets: SkillTarget[], now: number, lenient: boolean) {
+    return targets.map(target => {
+      try { return deliveryBinding(this.store, target, now); } catch (error) {
+        if (!lenient || !(error instanceof PlatformHttpError) || error.code !== 'permission/denied') throw error;
+        return null;
+      }
+    });
+  }
+
+  /**
+   * Library targets: every host the owner holds by fixed claim that is eligible now or already targeted, sorted, then the
+   * recorded node targets. Unauthorized entries stay recorded but receive nothing until they are eligible again.
+   */
+  protected libraryTargets(item: Pick<Item, 'owner_id' | 'targets'>, now: number): SkillTarget[] {
+    const previous: SkillTarget[] = JSON.parse(item.targets);
+    const targeted = new Set(previous.filter(t => t.targetKind === 'host').map(t => t.targetId));
+    const hosts = sqliteAll<{ host_id: string }>(this.store, 'SELECT host_id FROM platform_fixed_claims WHERE owner_id=? ORDER BY host_id', item.owner_id)
+      .map(({ host_id }): SkillTarget => ({ targetKind: 'host', targetId: host_id, accountId: item.owner_id }))
+      .filter(target => targeted.has(target.targetId) || this.bindings([target], now, true)[0] !== null);
+    return [...hosts, ...previous.filter(t => t.targetKind === 'node')];
+  }
+
+  /** Run one target's writes atomically, skipping it on a refusal. Library distribution must not let one host block the rest. */
+  protected attempt(run: () => void): boolean {
+    const name = `skill_${randomBytes(8).toString('hex')}`;
+    this.store.db.exec(`SAVEPOINT ${name}`);
+    try { run(); } catch (error) {
+      this.store.db.exec(`ROLLBACK TO ${name}`);
+      this.store.db.exec(`RELEASE ${name}`);
+      if (error instanceof PlatformHttpError) return false;
+      throw error;
+    }
+    this.store.db.exec(`RELEASE ${name}`);
+    return true;
+  }
+
+  /**
+   * Library mode: bring one host up to date with every live personal skill of its owner. Called after the host's policy
+   * ACK and on each of its plans. Retired skills and local uninstalls are left alone. Never throws for one skill.
+   */
+  syncLibraryHost(hostId: string, now: number) {
+    if (!this.library) return;
+    const claim = this.store.db.prepare('SELECT owner_id FROM platform_fixed_claims WHERE host_id=?').get(hostId);
+    if (!claim) return;
+    const host: SkillTarget = { targetKind: 'host', targetId: hostId, accountId: String(claim.owner_id) };
+    const [binding] = this.bindings([host], now, true);
+    if (!binding) return;
+    const items = sqliteAll<Item>(this.store, `SELECT s.*,NULL AS role,NULL AS allow_fork FROM platform_skills s WHERE owner_kind='personal' AND owner_id=?
+      AND retired_revision IS NULL AND current_release_id IS NOT NULL ORDER BY slug,skill_id`, host.accountId);
+    const scope = json(host), authority = digest(binding);
+    // Already targeted and holding the current release under the current authority, or locally uninstalled: nothing to do.
+    const settled = this.store.db.prepare(`SELECT 1 FROM platform_skills s WHERE s.skill_id=? AND EXISTS (SELECT 1 FROM json_each(s.targets) WHERE value=?)
+      AND (EXISTS (SELECT 1 FROM platform_skill_installs i JOIN platform_skill_deliveries d USING(delivery_id,skill_id)
+        WHERE i.skill_id=s.skill_id AND d.scope=? AND d.release_id=s.current_release_id AND d.authority_digest=?)
+      OR EXISTS (SELECT 1 FROM platform_skill_removals x WHERE x.skill_id=s.skill_id AND x.scope=? AND x.mode='local' AND x.restored_at IS NULL))`);
+    for (const item of items) if (!settled.get(item.skill_id, scope, scope, authority, scope)) this.attempt(() => {
+      const targets: SkillTarget[] = JSON.parse(item.targets);
+      if (!targets.some(target => json(target) === scope)) {
+        this.store.db.prepare('UPDATE platform_skills SET targets=? WHERE skill_id=?').run(json(this.libraryTargets(item, now)), item.skill_id);
+      }
+      this.distribute(item, item.current_release_id!, [host], [binding], now, [host]);
+    });
+  }
+
+  /** Content ignoring the version, i.e. the manifest fields and every file except `manifest.yaml` itself. */
+  protected contentKey(manifest: SkillManifest) {
+    const { version: _version, files, ...fields } = manifest;
+    return digest({ fields, files: files.filter(file => file.path !== 'manifest.yaml') });
   }
 
   list(actor: SkillActor) {
@@ -132,9 +229,11 @@ export class PlatformSkills {
   protected insert(input: SkillNew, upstreamId?: string, baseReleaseId?: string) {
     const { slug, name, description, ownerKind, ownerId } = input;
     const skillId = id('skill');
-    const result = this.store.db.prepare(`INSERT INTO platform_skills(skill_id,slug,name,description,owner_kind,owner_id,upstream_id,base_release_id,revision)
-      VALUES (?,?,?,?,?,?,?,?,1) ON CONFLICT(owner_kind,owner_id,slug) DO NOTHING`)
-      .run(skillId,slug,name,description,ownerKind,ownerId,upstreamId ?? null,baseReleaseId ?? null);
+    // A library is published automatically. The column default stays 'confirm' for every other skill.
+    const mode = this.library && ownerKind === 'personal' ? 'auto' : 'confirm';
+    const result = this.store.db.prepare(`INSERT INTO platform_skills(skill_id,slug,name,description,owner_kind,owner_id,upstream_id,base_release_id,revision,publish_mode)
+      VALUES (?,?,?,?,?,?,?,?,1,?) ON CONFLICT(owner_kind,owner_id,slug) DO NOTHING`)
+      .run(skillId,slug,name,description,ownerKind,ownerId,upstreamId ?? null,baseReleaseId ?? null,mode);
     requirePlatform(result.changes === 1, 'revision/conflict');
     return { skillId, revision: 1, ...(upstreamId ? { upstreamId, baseReleaseId } : {}) };
   }
@@ -213,7 +312,27 @@ export class PlatformSkills {
     return { skillId: item.skill_id, candidateId, state, revision: item.revision };
   }
 
-  protected checkDependencies(who: Subject, skillId: string, manifest: SkillManifest) {
+  /**
+   * Library: a candidate whose content equals the current release, whatever its baseline, is already in sync. It is kept
+   * as a published record of that release, no version is created and no other candidate changes state.
+   */
+  protected syncedCandidate(who: Subject, request: Candidate) {
+    const item = this.item(who,request.skillId,'suggest');
+    if (!this.libraryOwned(who,item) || !item.current_release_id || item.retired_revision !== null) return;
+    requirePlatform(isSkillManifest(request.manifest) && request.manifest.slug === item.slug && request.treeDigest === digest(request.manifest.files));
+    if (this.contentKey(this.releaseManifest(item.current_release_id)) !== this.contentKey(request.manifest)) return;
+    if (request.baseReleaseId) requirePlatform(this.store.db.prepare('SELECT 1 FROM platform_skill_releases WHERE skill_id=? AND release_id=?')
+      .get(item.skill_id,request.baseReleaseId), 'permission/denied');
+    const candidateId = id('candidate');
+    this.store.db.prepare(`INSERT INTO platform_skill_candidates VALUES (?,?,?,?,?,?,?,?,?,'published')`)
+      .run(candidateId,item.skill_id,who.accountId,request.baseReleaseId ?? null,json(request.manifest),digest(request.manifest),
+        request.bundleDigest,request.treeDigest,request.bytes);
+    return { skillId: item.skill_id, candidateId, state: 'published' as const, revision: item.revision, releaseId: item.current_release_id };
+  }
+
+  protected checkDependencies(subject: Subject, skillId: string, manifest: SkillManifest) {
+    // Dependencies resolve with the account's ordinary visibility, also for the library identity.
+    const who = subject.library ? { ...subject, library: false } : subject;
     const dependencies: (ArtifactFacts & { skill_id: string; release_id: string; revision: number })[] = [];
     const entries = new Map([[skillId, manifest]]);
     for (const current of entries.values()) {
@@ -267,7 +386,8 @@ export class PlatformSkills {
       requirePlatform(candidate && (candidate.state === 'pending' || candidate.state === 'conflict'), 'revision/conflict');
       if (action === 'publish') {
         requirePlatform(candidate.state === 'conflict' || candidate.base_release_id === (item.current_release_id ?? item.base_release_id), 'revision/conflict');
-        if (!item.current_release_id) {
+        if (this.libraryOwned(who,item)) targets = this.libraryTargets(item,now);
+        else if (!item.current_release_id) {
           const upload = this.store.db.prepare(`SELECT receipt FROM platform_skill_operations WHERE skill_id=? AND method='candidate'
             AND json_extract(receipt,'$.result.candidateId')=?`).get(skillId,candidate.candidate_id);
           if (upload) targets = JSON.parse(String(upload.receipt)).targets;
@@ -276,7 +396,7 @@ export class PlatformSkills {
       }
       else targets = [];
     }
-    const authorities = targets.map(target => deliveryBinding(this.store,target,now));
+    const authorities = this.bindings(targets,now,action === 'publish' && this.libraryOwned(who,item));
     const baseline = sqliteGet<CandidateRow>(this.store, `SELECT c.* FROM platform_skill_candidates c JOIN platform_skill_releases r
       USING(candidate_id,skill_id) WHERE r.release_id=?`,item.current_release_id ?? item.base_release_id);
     const source = action === 'publish' ? candidate : action === 'configure' && (targets.length || publishMode === 'auto') ? baseline : undefined;
@@ -294,7 +414,8 @@ export class PlatformSkills {
       candidate: candidate ? { candidateId: candidate.candidate_id, author: candidate.author_id, base: candidate.base_release_id,
         state: candidate.state, manifest: candidate.manifest_digest,
         bundle: candidate.bundle_digest, tree: candidate.tree_digest, bytes: candidate.bytes } : null });
-    return { item, candidate, changeDigest, targets, authorities, artifacts, baseline, existing, autoScope, dependencies };
+    return { item, candidate, changeDigest, targets, authorities, artifacts, baseline, existing, autoScope, dependencies,
+      library: action === 'publish' && this.libraryOwned(who,item) };
   }
 
   preview(actor: SkillActor, change: Change) {
@@ -364,6 +485,7 @@ export class PlatformSkills {
 
   protected autoPublish(who: Subject, change: Change, now: number) {
     const item = this.item(who,change.skillId,'suggest');
+    if (change.action === 'publish' && this.libraryOwned(who,item)) return this.autoPublishLibrary(who,change,item,now);
     if (change.action !== 'publish' || item.publish_mode !== 'auto' || !item.current_release_id || access(who,item) !== 'maintain') return;
     const policy = this.store.db.prepare(`SELECT json_extract(receipt,'$.autoScope') AS scope FROM platform_skill_operations
       WHERE skill_id=? AND method='configure' ORDER BY json_extract(receipt,'$.revision') DESC LIMIT 1`).get(item.skill_id);
@@ -380,7 +502,22 @@ export class PlatformSkills {
     return release;
   }
 
-  private publishChange(change: Change, facts: Pick<ReturnType<PlatformSkills['prepare']>, 'item' | 'candidate' | 'targets' | 'authorities'>,
+  /**
+   * Library: the owner's candidate on the current baseline (or the first import) publishes once its dependencies resolve.
+   * Host origin, scripts, names, the configured scope and unknown installs elsewhere do not hold it back.
+   */
+  private autoPublishLibrary(who: Subject, change: Change, item: Item, now: number) {
+    const facts = this.prepare(who,change,now);
+    const candidate = facts.candidate;
+    if (!candidate || candidate.state !== 'pending' || (candidate.base_release_id ?? null) !== (item.current_release_id ?? null)) return;
+    const after: SkillManifest = JSON.parse(candidate.manifest);
+    if (this.store.db.prepare('SELECT 1 FROM platform_skill_releases WHERE skill_id=? AND version=?').get(item.skill_id,after.version)) return;
+    const release = this.publishChange(change,facts,increment(item.revision),now);
+    this.store.audit(now,'skill.autoPublish',digest(who.subject),item.skill_id);
+    return release;
+  }
+
+  private publishChange(change: Change, facts: Pick<ReturnType<PlatformSkills['prepare']>, 'item' | 'candidate' | 'targets' | 'authorities' | 'library'>,
     revision: number, now: number) {
     const { item, candidate, targets, authorities } = facts;
     const skillId = item.skill_id;
@@ -409,7 +546,8 @@ export class PlatformSkills {
       }
     }
     this.store.db.prepare('UPDATE platform_skills SET revision=? WHERE skill_id=?').run(revision,skillId);
-    if (releaseId) this.distribute(item, releaseId, targets, authorities, now, change.action === 'configure' ? JSON.parse(item.targets) : []);
+    if (releaseId && facts.library) this.distributeLibrary(item, releaseId, targets, authorities, now);
+    else if (releaseId) this.distribute(item, releaseId, targets, authorities, now, change.action === 'configure' ? JSON.parse(item.targets) : []);
     if (change.action === 'publish') {
       requirePlatform(releaseId);
       return { skillId, revision, state: 'published' as const, releaseId };
@@ -426,6 +564,8 @@ export class PlatformSkills {
     kept: SkillTarget[] = [], action: 'install' | 'rollback' = 'install') {
     const skillId = item.skill_id;
     for (const [index,target] of targets.entries()) {
+      // Library targets that are not authorized now stay recorded and are filled in once they are eligible again.
+      if (authorities[index] === null) continue;
       const authority = digest(authorities[index]);
       const unchanged = kept.some(old => json(old) === json(target))
         && this.store.db.prepare(`SELECT 1 FROM platform_skill_installs JOIN platform_skill_deliveries USING(delivery_id,skill_id)
@@ -444,6 +584,12 @@ export class PlatformSkills {
         }
       }
     }
+  }
+
+  /** Library distribution: each target independently, so a busy name slot on one computer does not block the others. */
+  protected distributeLibrary(item: Pick<Item, 'skill_id' | 'slug'>, releaseId: string, targets: SkillTarget[], authorities: unknown[], now: number,
+    kept: SkillTarget[] = [], action: 'install' | 'rollback' = 'install') {
+    for (const [index,target] of targets.entries()) this.attempt(() => this.distribute(item,releaseId,[target],[authorities[index]],now,kept,action));
   }
 
   protected slotOf(target: SkillTarget) {
@@ -485,6 +631,8 @@ export class PlatformSkills {
       WHERE release_id=?`).get(releaseId);
     requirePlatform(row);
     const manifest: SkillManifest = JSON.parse(String(row.manifest));
+    // Library: a node target of a DSH-only skill only records that the Bot may start it on a computer.
+    if (this.library && targetKind === 'node' && !manifest.executors.includes('bot')) return false;
     requirePlatform(targetKind === 'host' ? manifest.executors.includes('dsh') : manifest.executors.includes('bot') && manifest.modelInvocable
       && !manifest.files.some(file => file.path.startsWith('scripts/')), 'permission/denied');
     const deliveryId = id('delivery');

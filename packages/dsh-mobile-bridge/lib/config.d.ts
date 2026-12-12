@@ -88,6 +88,28 @@ export declare const Config: z<Schemastery.ObjectS<NoInfer<{
     platformSkillRoot: z<string, string, "plain">;
     /** Opt in to editable copies under `platformSkillRoot/workspace` whose changes are uploaded as candidates. */
     platformSkillEditEnabled: z<boolean, boolean, "defined">;
+    /**
+     * Personal skill library mode. Off unless `enabled` is true. `userRoot` must be given explicitly; it is never derived
+     * from a DSH home. Edit copies are ignored while this mode is on.
+     */
+    platformSkillLibrary: z<({
+        enabled?: boolean | null | undefined;
+        userRoot?: string | null | undefined;
+        missingThreshold?: ({
+            count?: number | null | undefined;
+            ratio?: number | null | undefined;
+        } & import("@deepseek-ai/cosmokit").Dict) | null | undefined;
+    } & import("@deepseek-ai/cosmokit").Dict) | undefined, Schemastery.ObjectT<NoInfer<{
+        enabled: z<boolean, boolean, "plain">;
+        userRoot: z<string, string, "plain">;
+        missingThreshold: z<Schemastery.ObjectS<NoInfer<{
+            count: z<number, number, "plain">;
+            ratio: z<number, number, "plain">;
+        }>>, Schemastery.ObjectT<NoInfer<{
+            count: z<number, number, "plain">;
+            ratio: z<number, number, "plain">;
+        }>>, "plain">;
+    }>> | undefined, "plain">;
     platformProviderEnabled: z<boolean, boolean, "defined">;
     platformHistoryRoot: z<string, string, "plain">;
     /** Operator-managed NAS resource IDs and absolute read-only mount directories. */
@@ -170,6 +192,28 @@ export declare const Config: z<Schemastery.ObjectS<NoInfer<{
     platformSkillRoot: z<string, string, "plain">;
     /** Opt in to editable copies under `platformSkillRoot/workspace` whose changes are uploaded as candidates. */
     platformSkillEditEnabled: z<boolean, boolean, "defined">;
+    /**
+     * Personal skill library mode. Off unless `enabled` is true. `userRoot` must be given explicitly; it is never derived
+     * from a DSH home. Edit copies are ignored while this mode is on.
+     */
+    platformSkillLibrary: z<({
+        enabled?: boolean | null | undefined;
+        userRoot?: string | null | undefined;
+        missingThreshold?: ({
+            count?: number | null | undefined;
+            ratio?: number | null | undefined;
+        } & import("@deepseek-ai/cosmokit").Dict) | null | undefined;
+    } & import("@deepseek-ai/cosmokit").Dict) | undefined, Schemastery.ObjectT<NoInfer<{
+        enabled: z<boolean, boolean, "plain">;
+        userRoot: z<string, string, "plain">;
+        missingThreshold: z<Schemastery.ObjectS<NoInfer<{
+            count: z<number, number, "plain">;
+            ratio: z<number, number, "plain">;
+        }>>, Schemastery.ObjectT<NoInfer<{
+            count: z<number, number, "plain">;
+            ratio: z<number, number, "plain">;
+        }>>, "plain">;
+    }>> | undefined, "plain">;
     platformProviderEnabled: z<boolean, boolean, "defined">;
     platformHistoryRoot: z<string, string, "plain">;
     /** Operator-managed NAS resource IDs and absolute read-only mount directories. */

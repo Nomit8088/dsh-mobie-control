@@ -5,6 +5,8 @@
  */
 import {
   CAP_RESOURCES_V1,
+  CAP_SKILL_LIBRARY_V1,
+  SKILL_LIBRARY_HEADER,
   isSkillListResponse,
   isSkillStatus,
   isSkillWriteResult,
@@ -15,6 +17,11 @@ import {
 
 export const SKILL_RESOURCES_HEADER = "x-cetus-resources";
 export const SKILL_RESOURCES_HEADERS: Readonly<Record<string, string>> = { [SKILL_RESOURCES_HEADER]: CAP_RESOURCES_V1 };
+/**
+ * Skill requests also ask for personal library mode. Older Gateways ignore the header. The mode is read only from
+ * `library: true` in the list body, because the Android transport does not expose response headers.
+ */
+export const SKILL_REQUEST_HEADERS: Readonly<Record<string, string>> = { ...SKILL_RESOURCES_HEADERS, [SKILL_LIBRARY_HEADER]: CAP_SKILL_LIBRARY_V1 };
 export const APP_SKILL_RESOURCES_PATH = "/api/v1/app/resources/skills/";
 
 /** Methods the App uses. Uploads, review and configuration stay in the management console. */

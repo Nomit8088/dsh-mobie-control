@@ -34,6 +34,7 @@ import {
   BOT_CAP_RECENT_HISTORY,
   BOT_CAP_SKILLS,
   BOT_CAP_MANAGED_SKILLS,
+  BOT_CAP_MANAGED_SKILLS_DISPATCH,
   type BotManagedSkillSummary,
   parseBotManagedSkillListResponse,
   parseBotManagedSkillSetResponse,
@@ -3199,7 +3200,8 @@ export class BotStore {
     const state = this.snapshot.active?.managedSkills;
     if (!conn || !this.isCurrentManagedSkillConnection(context) || state?.busy) return;
     // Only the exact row shown on this connection can be submitted, once, with its displayed revision.
-    if (change && (!state?.items.includes(change.skill) || change.skill.enabled === change.enabled)) return;
+    // Dispatch rows (Bot starts, computer runs) are status only and have no switch.
+    if (change && (!state?.items.includes(change.skill) || change.skill.enabled === change.enabled || change.skill.mode === "dispatch")) return;
     const pending = { busy: true, items: change ? state!.items : [] };
     this.updateActive(a => ({ ...a, managedSkills: pending }));
     const current = () => this.snapshot.active?.managedSkills === pending && this.isCurrentManagedSkillConnection(context);
@@ -3228,7 +3230,8 @@ export class BotStore {
     if (!current()) return;
     try {
       const result = parseBotManagedSkillListResponse(await conn.rpc("bot/skill/managed/list", {}));
-      if (!result || result.skills.some(s => s.spaceId !== context.managedSkillSpaceId)) {
+      const dispatch = this.isCurrentCapabilityConnection(BOT_CAP_MANAGED_SKILLS_DISPATCH, conn);
+      if (!result || result.skills.some(s => s.spaceId !== context.managedSkillSpaceId || (!dispatch && Object.hasOwn(s, "mode")))) {
         return finish([], "技能列表与当前空间不符或格式无效，请重新读取。");
       }
       finish(result.skills, notice);

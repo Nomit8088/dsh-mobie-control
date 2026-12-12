@@ -1,7 +1,7 @@
 import { randomBytes, sign as cryptoSign } from "node:crypto";
 import { join } from "node:path";
 import { SkillConsumer } from "@dsh-mobile/protocol/skill-consumer";
-import { botManifestAllowed, botSkillAuthority, projectBotSkill } from "./managed-skills.js";
+import { BotSkillInventoryCache, botManifestAllowed, botSkillAuthority, projectBotSkill } from "./managed-skills.js";
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { BOT_CONTROL_MAX_WAIT_MS, CAP_RESOURCES_V1, skillMethodForPath, BOT_NODE_IDENTITY_HEADER, BOT_NODE_POLL_HEADER, BOT_NODE_PROOF_HEADER, BOT_PERSONAL_SYNC_BATCH, BotError, PLATFORM_BOT_NODE_CHALLENGES_PATH, PLATFORM_BOT_NODE_CONTROL_ACKS_PATH, PLATFORM_BOT_NODE_CONTROL_PATH, PLATFORM_BOT_NODE_DSH_LEASES_PATH, PLATFORM_BOT_NODE_PERSONAL_SYNC_PATH, PLATFORM_BOT_NODE_PUSH_EVENTS_PATH, PLATFORM_BOT_NODE_REGISTER_PATH, PLATFORM_BOT_NODE_REPORT_PATH, PLATFORM_BOT_NODE_USAGE_PATH, PLATFORM_TIME_PATH, advancePlatformTime, b64urlDecode, b64urlEncode, botCanonicalJson, botNodeControlAckDigestBytes, botNodeHttpProofSigningBytes, botPersonalCommandSigningBytes, checkPlatformWindow, parseBotNodeControlAckRequest, parseBotNodeControlPollResponse, parseBotNodeHttpChallenge, parseBotNodeRegisterResponse, parseBotNodeReportResponse, parseBotNodeUsageReportResponse, parseBotPersonalNodeSyncResponse, parseBotPushEventResponse, parseBotSigned, parseBotDshSignedLease, parsePlatformSigned, verifyPlatformSigned, platformCanonicalJson, verifyBotSigned, verifyPlatformTimeResponse, PLATFORM_TRUST_KEYS_PATH, applyTrustBundle, bootstrapTrust, trustEffectiveKeyset, verifyBotPersonalCommand, } from "@dsh-mobile/protocol";
@@ -77,6 +77,7 @@ export class BotPlatformSync {
     #personalSyncUnsupported = false;
     #personalSyncInFlight = null;
     #skillConsumer;
+    #skillInventory;
     #skillSync;
     #running = false;
     #abortController = null;
@@ -124,7 +125,15 @@ export class BotPlatformSync {
                     return false;
                 } },
             });
+            this.#skillInventory = new BotSkillInventoryCache(this.#config.nodeId, async (body) => (await this.authenticatedNodeRequest({
+                method: "POST", purpose: "bot-node-control", path: "/api/v1/bot-nodes/resources/skills/inventory",
+                body, signal: this.#abortController?.signal,
+            })).body);
         }
+    }
+    /** Skills this node's Bots may start on a computer. `unknown` until the Gateway answers, and after any failure. */
+    skillInventory() {
+        return this.#skillInventory?.current() ?? { state: "unknown", items: [] };
     }
     managedSkills() {
         return this.#skillConsumer?.active() ?? [];
@@ -137,7 +146,9 @@ export class BotPlatformSync {
         if (!this.#skillConsumer)
             return;
         if (!this.#skillSync) {
-            this.#skillSync = this.#skillConsumer.sync().then(() => { }).finally(() => { this.#skillSync = undefined; });
+            // Inventory follows every round, whatever the sync result. It never throws, so sync errors pass through unchanged.
+            this.#skillSync = this.#skillConsumer.sync().then(() => { }).finally(() => this.#skillInventory?.refresh())
+                .finally(() => { this.#skillSync = undefined; });
         }
         await this.#skillSync;
     }

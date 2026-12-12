@@ -27,7 +27,7 @@ import {
   PLATFORM_PUSH_CAPABILITIES_VERSION, PLATFORM_PUSH_CAPABILITIES_VERSION_HEADER,
   parsePushChannelRequest, parsePushPreferencesRequest, parsePushResolveRequest, parsePushStatusRequest, parsePushEventRequest, parsePushRecipientsRequest,
   parseWebhookDeleteRequest, parseWebhookSaveRequest, parseWebhookTestRequest,
-  CAP_RESOURCES_V1, parseSkillRequest, skillMethodForPath,
+  CAP_RESOURCES_V1, CAP_SKILL_LIBRARY_V1, SKILL_LIBRARY_HEADER, parseSkillRequest, skillMethodForPath,
   type BotNodeProofPurpose, type BusinessLease, type HostPolicySnapshot,
 } from '@dsh-mobile/protocol';
 /** Unauthenticated trust health for external monitors. */
@@ -59,7 +59,11 @@ const resourcePoll = '/api/v1/bridge/resources/poll';
 const resourceAck = '/api/v1/bridge/resources/ack';
 const skillHeader = 'x-cetus-resources';
 const skillMethods = ['begin', 'upload', 'candidate', 'status', 'list', 'diff', 'preview', 'review', 'configure', 'plan', 'download', 'report',
-  'fork', 'rollback', 'remove', 'restore', 'track'] as const;
+  'fork', 'rollback', 'remove', 'restore', 'track', 'kind', 'inventory'] as const;
+const libraryPath = (method: string) => `/api/v1/bridge/resources/skills/library/${method}`;
+/** Served only in personal library mode. Off, they are unknown paths, for challenges as well. */
+const libraryOnlyPaths = new Set<string>([...['list', 'diff', 'preview', 'review', 'rollback', 'remove', 'restore', 'kind', 'status'].map(libraryPath),
+  '/api/v1/app/resources/skills/kind', '/api/v1/admin/resources/skills/kind', '/api/v1/bot-nodes/resources/skills/inventory']);
 function skillHeaders(req: IncomingMessage, res: ServerResponse, proof?: 'platform' | 'node'): void {
   requirePlatform(header(req, skillHeader) === CAP_RESOURCES_V1 && header(req, BOT_NODE_POLL_HEADER) === undefined
     && header(req, 'x-platform-poll') === undefined);
@@ -89,6 +93,16 @@ const proofRoutes = {
   '/api/v1/app/resources/skills/remove': ['app-register', 'POST', false],
   '/api/v1/app/resources/skills/restore': ['app-register', 'POST', false],
   '/api/v1/app/resources/skills/track': ['app-register', 'POST', false],
+  '/api/v1/app/resources/skills/kind': ['app-register', 'POST', false],
+  '/api/v1/bridge/resources/skills/library/list': ['host-control', 'POST', true],
+  '/api/v1/bridge/resources/skills/library/diff': ['host-control', 'POST', true],
+  '/api/v1/bridge/resources/skills/library/preview': ['host-control', 'POST', true],
+  '/api/v1/bridge/resources/skills/library/review': ['host-control', 'POST', true],
+  '/api/v1/bridge/resources/skills/library/rollback': ['host-control', 'POST', true],
+  '/api/v1/bridge/resources/skills/library/remove': ['host-control', 'POST', true],
+  '/api/v1/bridge/resources/skills/library/restore': ['host-control', 'POST', true],
+  '/api/v1/bridge/resources/skills/library/kind': ['host-control', 'POST', true],
+  '/api/v1/bridge/resources/skills/library/status': ['host-control', 'POST', true],
   [enrollPath]: ['app-register', 'POST', false],
   [nodePath]: ['app-register', 'POST', false],
   [resourceReport]: ['host-control', 'POST', true],
@@ -149,6 +163,7 @@ const botNodeRoutes: Record<string, readonly [BotNodeProofPurpose, 'POST' | 'GET
   '/api/v1/bot-nodes/resources/skills/download': ['bot-node-control', 'POST'],
   '/api/v1/bot-nodes/resources/skills/report': ['bot-node-control', 'POST'],
   '/api/v1/bot-nodes/resources/skills/status': ['bot-node-control', 'POST'],
+  '/api/v1/bot-nodes/resources/skills/inventory': ['bot-node-control', 'POST'],
   [PLATFORM_BOT_NODE_REGISTER_PATH]: ['bot-node-register', 'POST'],
   [PLATFORM_BOT_NODE_REPORT_PATH]: ['bot-node-control', 'POST'],
   [PLATFORM_BOT_NODE_DSH_LEASES_PATH]: ['bot-node-control', 'POST'],
@@ -205,10 +220,16 @@ export class PlatformApi {
   private readonly push: PlatformPush;
   private readonly bots: PlatformBots;
   private readonly botPush: PlatformBotPush;
+  /** Gateway switch `skillLibrary`, personal library mode. Off by default; off keeps every route and response unchanged. */
+  private readonly library: boolean;
+  private readonly routeCheck = (p: unknown): p is keyof typeof proofRoutes => pathCheck(p) && (this.library || !libraryOnlyPaths.has(p));
+  private readonly botRouteCheck = (p: unknown): p is keyof typeof botNodeRoutes => botNodePathCheck(p) && (this.library || !libraryOnlyPaths.has(p));
 
   constructor(store: PlatformStore, auth: PlatformAuth, control: PlatformControl, signing: PlatformSigning,
     releases?: PlatformReleaseCatalog, overlay = new PlatformOverlay(store), push = new PlatformPush(store, control),
-    bots = new PlatformBots(store, control, signing), botPush = new PlatformBotPush(store, control, bots, null, push.webhooks)) {
+    bots = new PlatformBots(store, control, signing), botPush = new PlatformBotPush(store, control, bots, null, push.webhooks),
+    options: { skillLibrary?: boolean } = {}) {
+    this.library = options.skillLibrary === true;
     this.push = push;
     this.bots = bots;
     this.botPush = botPush;
@@ -218,12 +239,14 @@ export class PlatformApi {
     this.control = control;
     this.signing = signing;
     this.resources = new PlatformResources(store, control);
-    this.skillUploads = new PlatformSkillUploads(store, signing);
+    this.skillUploads = new PlatformSkillUploads(store, signing, { library: this.library });
+    if (this.library) control.skillHostApplied = (hostId, now) => this.skillUploads.syncLibraryHost(hostId, now);
     this.nas = new PlatformNas(store, control);
     this.proofs = new PlatformProofs(store);
     this.botProofs = new PlatformBotProofs(store);
     this.versions = new PlatformVersionInventory(store, control);
     this.web = new PlatformWeb(store, auth, control, this.versions, overlay, push.webhooks, bots, signing.trust);
+    this.web.skillLibrary = this.library;
     this.releaseWeb = new PlatformReleaseWeb(store, auth, control, this.versions, releases);
   }
 
@@ -232,7 +255,8 @@ export class PlatformApi {
     const kind = proofRoutes[path][0];
     if (proofRoutes[path][2]) {
       requirePlatform(hostId && !deviceId && !registrationId);
-      const metadataRoute = skillMethodForPath('host', path) !== null || path === PLATFORM_SHARE_AUTHORIZATIONS_PATH || path === PLATFORM_BRIDGE_SESSION_REPORTS_PATH
+      const metadataRoute = skillMethodForPath('host', path) !== null || skillMethodForPath('library', path) !== null
+        || path === PLATFORM_SHARE_AUTHORIZATIONS_PATH || path === PLATFORM_BRIDGE_SESSION_REPORTS_PATH
         || path === resourceReport || path === resourcePoll || path === resourceAck
         || path === PLATFORM_NAS_REPORT_PATH || path === PLATFORM_NAS_AUTHORIZE_PATH
         || path === PLATFORM_BRIDGE_PUSH_RECIPIENTS_PATH || path === PLATFORM_BRIDGE_PUSH_EVENTS_PATH;
@@ -288,6 +312,17 @@ export class PlatformApi {
     return { issuer: deviceId, publicKey: row.public_key, keyFingerprint: row.key_fingerprint, loginSessionId: principal.loginSessionId, subject,
       ...((skillMethodForPath('app', path) || isAppPersonalBotPath(path) || isAppBotDshPath(path) || isAppBotGroupPath(path) || path === PLATFORM_BOT_GROUP_CONNECT_PATH)
          && registrationId ? { registrationId } : {}) };
+  }
+
+  /** Library mode echo: always on the library channel, on other skill channels when the client asked for it. */
+  private libraryHeader(req: IncomingMessage, res: ServerResponse, always = false): void {
+    if (this.library && (always || header(req, SKILL_LIBRARY_HEADER) === CAP_SKILL_LIBRARY_V1)) res.setHeader(SKILL_LIBRARY_HEADER, CAP_SKILL_LIBRARY_V1);
+  }
+
+  /** Native Android transport cannot read response headers, so a requested list also says so in its body. */
+  private libraryList(req: IncomingMessage, method: string, result: unknown): unknown {
+    return method === 'list' && this.library && header(req, SKILL_LIBRARY_HEADER) === CAP_SKILL_LIBRARY_V1 && result && typeof result === 'object'
+      ? { ...result, library: true } : result;
   }
 
   private signPolicy(snapshot: HostPolicySnapshot | null) {
@@ -369,7 +404,7 @@ export class PlatformApi {
       requirePlatform(header(req, 'authorization') === undefined && header(req, 'cookie') === undefined, 'auth/invalid');
       this.store.rate('bot:proof:issue', 600, 60_000);
       const target = parseBotNodeChallengeRequest(await jsonBody(req));
-      requirePlatform(target && botNodePathCheck(target.path));
+      requirePlatform(target && this.botRouteCheck(target.path));
       if (skillMethodForPath('node', target.path)) skillHeaders(req, res);
       this.store.rate(`bot:proof:issue:${target.nodeId}`, 180, 60_000);
       const [purpose, expectedMethod] = botNodeRoutes[target.path]!;
@@ -379,13 +414,14 @@ export class PlatformApi {
       ));
       return;
     }
-    if (botNodePathCheck(path) && method === botNodeRoutes[path]![1] && header(req, BOT_NODE_PROOF_HEADER) !== undefined) {
+    if (this.botRouteCheck(path) && method === botNodeRoutes[path]![1] && header(req, BOT_NODE_PROOF_HEADER) !== undefined) {
       await this.provenBotNode(req, res, path); return;
     }
     const adminMethod = skillMethodForPath('admin', path);
-    const adminSkill = skillMethods.find(name => name === adminMethod);
+    const adminSkill = skillMethods.find(name => name === adminMethod && (this.library || !libraryOnlyPaths.has(path)));
     if (method === 'POST' && adminSkill) {
       skillHeaders(req, res);
+      this.libraryHeader(req, res);
       requirePlatform(header(req, 'origin') === this.store.origin && header(req, 'authorization') === undefined, 'permission/denied');
       const session = platformWebSession(req);
       requirePlatform(session, 'auth/invalid');
@@ -401,14 +437,18 @@ export class PlatformApi {
         requirePlatform(live && live.loginSessionId === actor.loginSessionId && live.account.accountId === actor.accountId, 'auth/invalid');
         requirePlatform(live.account.role === 'admin', 'permission/denied');
       };
-      jsonResponse(res, 200, await this.skillUploads.execute(actor, adminSkill, input, reauthenticate)); return;
+      jsonResponse(res, 200, this.libraryList(req, adminSkill, await this.skillUploads.execute(actor, adminSkill, input, reauthenticate))); return;
     }
     if (method === 'POST' && path === '/api/v1/auth/challenges') {
       this.store.rate('proof:issue:ingress', 6_600, 60_000);
-      const target = exact(await jsonBody(req), { path: pathCheck, bodyDigest: fingerprintCheck, ...targetFields });
+      const target = exact(await jsonBody(req), { path: this.routeCheck, bodyDigest: fingerprintCheck, ...targetFields });
       const [purpose, defaultMethod, host] = proofRoutes[target.path];
       if (skillMethodForPath(host ? 'host' : 'app', target.path)) {
         skillHeaders(req, res);
+        this.libraryHeader(req, res);
+      } else if (skillMethodForPath('library', target.path)) {
+        skillHeaders(req, res);
+        this.libraryHeader(req, res, true);
       }
       // The directory and creation share a path. Empty GET and canonical POST bodies have distinct proof digests.
       const method = target.path === PLATFORM_APP_BOT_GROUPS_PATH && target.bodyDigest !== sha256('') ? 'POST' : defaultMethod;
@@ -423,13 +463,13 @@ export class PlatformApi {
       }
       jsonResponse(res, 201, this.proofs.create({ path: target.path, bodyDigest: target.bodyDigest, purpose, method, host }, () => this.identity(target, req))); return;
     }
-    if (pathCheck(path) && (method === proofRoutes[path][1] || (path === PLATFORM_APP_BOT_GROUPS_PATH && method === 'POST'))
+    if (this.routeCheck(path) && (method === proofRoutes[path][1] || (path === PLATFORM_APP_BOT_GROUPS_PATH && method === 'POST'))
       && header(req, 'x-platform-proof') !== undefined) {
       await this.proven(req, res, path); return;
     }
     if (await this.releaseWeb.handle(req, res, path) || await this.web.handle(req, res, path)) return;
-    if ((pathCheck(path) && (method === proofRoutes[path][1] || (path === PLATFORM_APP_BOT_GROUPS_PATH && method === 'POST')))
-      || (botNodePathCheck(path) && method === botNodeRoutes[path]![1])) {
+    if ((this.routeCheck(path) && (method === proofRoutes[path][1] || (path === PLATFORM_APP_BOT_GROUPS_PATH && method === 'POST')))
+      || (this.botRouteCheck(path) && method === botNodeRoutes[path]![1])) {
       throw new PlatformHttpError('auth/invalid');
     }
     throw new PlatformHttpError('resource/not-found');
@@ -457,10 +497,26 @@ export class PlatformApi {
     const identity = () => this.identity({ path, bodyDigest, ...context }, req);
     const id = proof.payload.challenge.challengeId;
     const consume = <T>(fn: (now: number) => T): T => this.proofs.consume(id, proof, request, identity, fn);
+    const libraryMethod = this.library ? skillMethodForPath('library', path) : null;
+    if (libraryMethod) {
+      // Personal library: the host's own proof, mapped by the service to its owner while the host authority holds.
+      skillHeaders(req, res, 'platform');
+      this.libraryHeader(req, res, true);
+      const input = parseSkillRequest('library', libraryMethod, body);
+      requirePlatform(input);
+      const verified = consume(identity);
+      const actor = { hostId: verified.issuer, keyFingerprint: verified.keyFingerprint, library: true as const };
+      const reauthenticate = () => {
+        const live = identity();
+        requirePlatform(live.issuer === verified.issuer && live.publicKey === verified.publicKey && live.keyFingerprint === verified.keyFingerprint, 'auth/invalid');
+      };
+      jsonResponse(res, 200, this.libraryList(req, libraryMethod, await this.skillUploads.execute(actor, libraryMethod, input, reauthenticate))); return;
+    }
     const channel = host ? 'host' : 'app';
     const skillMethod = skillMethodForPath(channel, path);
     if (skillMethod) {
       skillHeaders(req, res, 'platform');
+      this.libraryHeader(req, res);
       const operation = skillMethods.find(name => name === skillMethod);
       requirePlatform(operation, 'resource/not-found');
       const input = parseSkillRequest(channel, operation, body);
@@ -479,7 +535,7 @@ export class PlatformApi {
         requirePlatform(live.issuer === verified.issuer && live.publicKey === verified.publicKey && live.keyFingerprint === verified.keyFingerprint
           && live.loginSessionId === verified.loginSessionId && live.registrationId === verified.registrationId, 'auth/invalid');
       };
-      jsonResponse(res, 200, await this.skillUploads.execute(actor, operation, input, reauthenticate)); return;
+      jsonResponse(res, 200, this.libraryList(req, operation, await this.skillUploads.execute(actor, operation, input, reauthenticate))); return;
     }
     const pushIdentity = (registrationId: string): PushAppIdentity => {
       const device = identity();
@@ -1004,7 +1060,8 @@ export class PlatformApi {
     const operation = skillMethodForPath('node', path);
     if (operation) {
       skillHeaders(req, res, 'node');
-      requirePlatform(operation === 'plan' || operation === 'download' || operation === 'report' || operation === 'status');
+      requirePlatform(operation === 'plan' || operation === 'download' || operation === 'report' || operation === 'status'
+        || (this.library && operation === 'inventory'));
       const input = parseSkillRequest('node', operation, body);
       requirePlatform(input);
       const verified = consume(identity);

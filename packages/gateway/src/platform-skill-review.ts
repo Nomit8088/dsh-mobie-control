@@ -7,11 +7,12 @@ import { PlatformHttpError, requirePlatform } from './platform-common.ts';
 import { sqliteAll } from './platform-control-helpers.ts';
 import { deliveryBinding, resourceSubject, type SkillActor } from './platform-skill-access.ts';
 import { access, manifestDiff, selectItem, type Change, type InstallState, type Item, type Subject } from './platform-skills.ts';
-import { lifecycleMethod, lifecycleRole, PlatformSkillLifecycle, type LifecycleChange, type LifecycleFacts, type LifecycleMethod } from './platform-skill-lifecycle.ts';
+import { PlatformSkillKind } from './platform-skill-kind.ts';
+import { lifecycleMethod, lifecycleRole, type LifecycleChange, type LifecycleFacts, type LifecycleMethod } from './platform-skill-lifecycle.ts';
 
 // Endpoints can supply arbitrary token-shaped strings. Never echo an unrecognized one.
 const safeInstallErrors = new Set(['digest-mismatch','signature-invalid','dependency-missing','invalid-bundle','unsupported-platform','storage-full','install-failed']);
-export type Management = 'list' | 'diff' | 'preview' | 'configure' | 'review' | LifecycleMethod;
+export type Management = 'list' | 'diff' | 'preview' | 'configure' | 'review' | 'kind' | LifecycleMethod;
 type Mutation = SkillRequestMap['preview' | 'configure' | 'review'];
 type Lifecycle = SkillRequestMap['rollback' | 'remove' | 'restore' | 'track'];
 // Only a fork returns the ID it created. Every other result is bound to the request's own skill.
@@ -19,7 +20,7 @@ function result({ skillId, autoScope, local, ...fields }: { skillId: string; rev
   return method === 'fork' ? { ...fields, skillId } : fields;
 }
 
-export class PlatformSkillReview extends PlatformSkillLifecycle {
+export class PlatformSkillReview extends PlatformSkillKind {
   private installs(item: SkillSummary, now: number, eligible: Map<string, Set<string>>): SkillSummary['installs'] {
     const rows = sqliteAll<{ scope: string; authority_digest: string; delivery_id: string; desiredReleaseId: string | null; desiredRevision: number;
       desiredVersion: string | null; state: InstallState; error: string | null; appliedReleaseId: string | null; appliedVersion: string | null;
@@ -63,7 +64,9 @@ export class PlatformSkillReview extends PlatformSkillLifecycle {
   private page(who: Subject, { ownerKind, cursor, limit = 20 }: SkillRequestMap['list'], now: number): SkillResponseMap['list'] {
     const rows = sqliteAll<Item>(this.store, `${selectItem} WHERE (a.role IS NOT NULL OR s.owner_id=? OR (s.owner_kind='builtin' AND ?))
       AND (? IS NULL OR s.owner_kind=?) ORDER BY s.slug, s.owner_kind='personal' DESC, s.skill_id`,
-      who.accountId, who.accountId, Number(who.admin), ownerKind ?? null, ownerKind ?? null);
+      who.accountId, who.accountId, Number(who.admin), ownerKind ?? null, ownerKind ?? null)
+      // The library identity sees only its owner's personal skills.
+      .filter(row => !who.library || (row.owner_kind === 'personal' && row.owner_id === who.accountId));
     const token = (row: Item) => digest({ subject: who.subject, ownerKind: ownerKind ?? null, skillId: row.skill_id });
     const start = cursor ? rows.findIndex(row => token(row) === cursor) + 1 : 0;
     requirePlatform(!cursor || start > 0, 'revision/conflict');
@@ -178,11 +181,15 @@ export class PlatformSkillReview extends PlatformSkillLifecycle {
     }
   }
 
-  protected async manage(actor: SkillActor, method: Management | 'status', input: SkillRequestMap[Management | 'status'], reauthenticate: () => void) {
+  protected async manage(actor: SkillActor | { hostId: string; keyFingerprint: string; library: true }, method: Management | 'status',
+    input: SkillRequestMap[Management | 'status'], reauthenticate: () => void) {
     const transact = <T>(fn: (who: Subject, now: number) => T) => this.store.transaction(now => {
       reauthenticate();
-      return fn(resourceSubject(this.store,actor,now),now);
+      return fn('hostId' in actor ? this.librarySubject(actor,now) : resourceSubject(this.store,actor,now),now);
     });
+    if (method === 'kind' || (method === 'preview' && 'action' in input && input.action === 'kind')) {
+      return this.kindChange(transact,method as 'preview' | 'kind',input as SkillRequestMap['preview' | 'kind']);
+    }
     // Local uninstall receipts are readable by the target's own account. All other receipts need maintenance.
     const role = (receipt: { local?: boolean }): SkillRole => receipt.local ? 'use' : 'maintain';
     if ('method' in input) return transact(who => {

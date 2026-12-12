@@ -22,6 +22,7 @@ import {
   BOT_CAP_MCP_CONNECTIONS,
   BOT_CAP_SKILLS,
   BOT_CAP_MANAGED_SKILLS,
+  BOT_CAP_MANAGED_SKILLS_DISPATCH,
   BOT_CAP_MODEL_OPTIONS,
   BOT_CAP_PERSONAL_SETTINGS,
   BOT_CAP_REASONING,
@@ -1158,6 +1159,36 @@ test("only a negotiated personal space exposes managed settings and accepts a cu
   assert.equal(legacy.context.managedSkillSpaceId, undefined);
   assert.equal((await old.rpc("bot/skill/managed/list")).error.code, "capability/unavailable");
   assert.deepEqual((await old.rpc("bot/skill/list")).value.skills, []);
+});
+
+test("dispatch rows need the negotiated view and stay read-only next to managed skills", async t => {
+  const spaceId = `space_${"1".repeat(32)}`;
+  const fx = createE2eHarness(async () => {}, { personal: true, managedSpaceId: spaceId, platformSync: { enabled: true, autoStart: false } });
+  t.after(() => fx.cleanup());
+  const { accountId, botId, runtime } = fx;
+  const skillId = `skill_${"3".repeat(32)}`;
+  t.mock.method(runtime.platformSync, "skillInventory", () => ({ state: "ok", items: [{ skillId, accountId, slug: "remote", name: "Remote",
+    description: "Runs on a computer", version: "p.1", requiredConnectors: [], bots: [{ botId, spaceId }], hosts: [] }] }));
+  const listening = await runtime.start();
+  const connect = async caps => {
+    const ws = createWsTestClient(listening.url);
+    t.after(() => ws.close());
+    await ws.waitOpen();
+    return { ws, accepted: await ws.handshake(fx.makeAppClient(), caps) };
+  };
+  const view = await connect([BOT_CAP_CORE, BOT_CAP_SKILLS, BOT_CAP_MANAGED_SKILLS, BOT_CAP_MANAGED_SKILLS_DISPATCH]);
+  assert.ok(view.accepted.context.negotiatedCaps.includes(BOT_CAP_MANAGED_SKILLS_DISPATCH));
+  const [row] = (await view.ws.rpc("bot/skill/managed/list")).value.skills;
+  assert.deepEqual([row.skillId, row.mode, row.enabled, row.available, row.missing, row.hosts], [skillId, "dispatch", false, false, ["dsh-host"], []]);
+  assert.equal((await view.ws.rpc("bot/skill/managed/set", { spaceId, skillId, enabled: true, expectedRevision: 0 })).error.code, "permission/denied");
+  assert.deepEqual((await view.ws.rpc("bot/skill/list")).value.skills, []);
+  const managedOnly = await connect([BOT_CAP_CORE, BOT_CAP_SKILLS, BOT_CAP_MANAGED_SKILLS]);
+  assert.ok(!managedOnly.accepted.context.negotiatedCaps.includes(BOT_CAP_MANAGED_SKILLS_DISPATCH));
+  assert.deepEqual((await managedOnly.ws.rpc("bot/skill/managed/list")).value.skills, []);
+  assert.equal((await managedOnly.ws.rpc("bot/skill/managed/set", { spaceId, skillId, enabled: true, expectedRevision: 0 })).error.code, "skill/not-found");
+  const alone = await connect([BOT_CAP_CORE, BOT_CAP_SKILLS, BOT_CAP_MANAGED_SKILLS_DISPATCH]);
+  assert.ok(!alone.accepted.context.negotiatedCaps.includes(BOT_CAP_MANAGED_SKILLS_DISPATCH));
+  assert.equal((await alone.ws.rpc("bot/skill/managed/list")).error.code, "capability/unavailable");
 });
 
 test("personal Bot negotiates owner settings, enforces account permissions, and applies metered instructions", async t => {

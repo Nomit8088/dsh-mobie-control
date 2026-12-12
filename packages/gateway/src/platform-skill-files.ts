@@ -91,6 +91,14 @@ export class SkillFiles {
     await put(stage, join(objects, digest), bytes, digest);
   }
 
+  /** Store a bundle built by the Gateway itself, e.g. a manifest rewrite. Same content addressing as an upload. */
+  async save(bytes: Buffer, digest: string) {
+    requirePlatform(isSkillDigest(digest) && sha256(bytes) === digest && bytes.length > 0 && bytes.length <= MAX_BUNDLE_BYTES);
+    const root = await directory(this.root);
+    const stage = await directory(join(root, 'staging'));
+    await put(stage, join(await directory(join(root, 'sha256')), digest), bytes, digest);
+  }
+
   async inspect(facts: ArtifactFacts) {
     try {
       const { bundle_digest, bytes } = facts;

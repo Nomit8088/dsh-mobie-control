@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- 个人技能库模式：受管技能页协商 `bot/v1/managed-skills-dispatch`，「Bot 发起、电脑执行」的技能只显示可用状态和缺少的条件（连接器、DSH 电脑分配、各电脑安装情况），没有开关。平台技能请求附带 `x-cetus-skill-library` 头，Gateway 在列表正文返回 `library: true` 时改为「个人技能库」视图：只列个人技能，隐藏上游、跟踪、版本切换和逐台卸载或恢复，保留冲突提示与安装状态。旧 Gateway 与旧节点下界面不变。[受管技能](../../docs/app/usage.md#受管技能)
+
 - 平台技能的列表与写入结果校验改为复用共享协议，重复的技能、授权主体、目标、版本和候选会被拒绝。原生平台传输的 JS 适配支持按允许表接收 `x-cetus-resources` 响应头，当前 APK 不返回响应头，行为不变。[App 开发](../../docs/app/development.md)
 
 - 个人 Bot 的「我的 Skills」与「连接应用」共用[受管技能开关](../../docs/app/usage.md#受管技能)，显示版本、依赖、连接条件和不可用原因。修订冲突或保存结果未知时重新读取，旧节点沿用原有 Skills 管理。

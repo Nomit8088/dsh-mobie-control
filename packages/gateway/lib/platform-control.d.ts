@@ -18,6 +18,8 @@ export declare class PlatformControl {
     private readonly onPhoneChanged?;
     private readonly sessionInventories;
     private readonly hostContacts;
+    /** Personal library mode only: runs inside an applied policy ACK, so a newly eligible host gets its owner's skills. */
+    skillHostApplied?: (hostId: string, now: number) => void;
     /** Record only authenticated Bridge contact, after the proof transaction commits. */
     noteHostContact(hostId: string, now: number): void;
     constructor(store: ControlStore, fixture?: PlatformControlTestCapability, policySigningDeadline?: () => number, onPhoneChanged?: (now: number, accountId: string, registrationId: string, restrictive: boolean, parentOperationId?: string) => void);

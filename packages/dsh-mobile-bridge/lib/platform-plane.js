@@ -14,7 +14,7 @@
  * This object is deliberately side-effect light so it can be exercised in
  * isolation against a real in-process gateway control plane.
  */
-import { advancePlatformTime, CAP_RESOURCES_V1, parseSkillRequest, isPlatformBase64url, platformCanonicalJson, parseBotDshEndpoint, verifyPlatformTimeResponse, verifyPlatformSigned, PLATFORM_TIME_PATH, } from "@dsh-mobile/protocol";
+import { advancePlatformTime, CAP_RESOURCES_V1, CAP_SKILL_LIBRARY_V1, parseSkillRequest, SKILL_LIBRARY_HEADER, isPlatformBase64url, platformCanonicalJson, parseBotDshEndpoint, verifyPlatformTimeResponse, verifyPlatformSigned, PLATFORM_TIME_PATH, } from "@dsh-mobile/protocol";
 import { resolve } from "node:path";
 import { FixedOwnerDomain } from "./platform-fixed-owner.js";
 import { createHash, randomBytes } from "node:crypto";
@@ -591,18 +591,43 @@ export class PlatformPlane {
             return null;
         return { policy, checkedAt: time.now };
     }
-    skillChannel() {
+    /**
+     * Host skill channel. `library` is personal library mode: Bridge registers no provider there, so Bot v1 prompts
+     * cannot reach a managed entry through it and `botHostGrants` no longer closes the channel. Every request then also
+     * carries the library header, and the `library` methods are served only by a Gateway that echoes it.
+     */
+    skillChannel(options = {}) {
         const hostId = this.hostId;
+        const libraryMode = options.library === true;
         const owner = () => {
             const policy = this.currentBusinessPolicy()?.policy;
             // Bot v1 prompts arrive as user messages. This registry cannot distinguish their origin.
-            if (!policy || policy.hostId !== hostId || policy.mode !== 'exclusive' || !this.claim || policy.botHostGrants?.length
+            if (!policy || policy.hostId !== hostId || policy.mode !== 'exclusive' || !this.claim || (!libraryMode && policy.botHostGrants?.length)
                 || policy.exclusiveOwnerAccountId !== this.claim.ownerId)
                 return;
             const member = policy.members.find(m => m.accountId === policy.exclusiveOwnerAccountId);
             if (member?.status === 'enabled')
                 return { accountId: member.accountId,
                     grantEpoch: member.membershipEpoch, policyRevision: policy.policyRevision };
+        };
+        const signed = async (path, payload) => {
+            const current = owner();
+            const unchanged = () => {
+                const next = owner();
+                return next && current.accountId === next.accountId && current.grantEpoch === next.grantEpoch
+                    && current.policyRevision === next.policyRevision;
+            };
+            const request = await signPlatformRequest(this.shortRequestTransport, this.hostSigner, {
+                method: 'POST', path, payload, identity: { hostId, deviceId: null, publicKey: null, registrationId: null },
+                resources: { platformId: this.platformId, time: () => this.time() },
+            });
+            if (!unchanged())
+                throw new Error('skill: authority changed');
+            const headers = libraryMode ? { ...request.headers, [SKILL_LIBRARY_HEADER]: CAP_SKILL_LIBRARY_V1 } : request.headers;
+            const response = await this.shortRequestTransport.send({ method: 'POST', path, ...request, headers });
+            if (!unchanged())
+                throw new Error('skill: request unavailable');
+            return response;
         };
         const send = async (method, data, methods, statuses) => {
             const current = owner();
@@ -611,21 +636,7 @@ export class PlatformPlane {
                 || ('targetId' in payload && payload.targetId !== hostId) || ('method' in payload && !statuses.includes(payload.method))) {
                 throw new Error('skill: request denied');
             }
-            const unchanged = () => {
-                const next = owner();
-                return next && current.accountId === next.accountId && current.grantEpoch === next.grantEpoch
-                    && current.policyRevision === next.policyRevision;
-            };
-            const path = `/api/v1/bridge/resources/skills/${method}`;
-            const request = await signPlatformRequest(this.shortRequestTransport, this.hostSigner, {
-                method: 'POST', path, payload, identity: { hostId, deviceId: null, publicKey: null, registrationId: null },
-                resources: { platformId: this.platformId, time: () => this.time() },
-            });
-            if (!unchanged())
-                throw new Error('skill: authority changed');
-            const response = await this.shortRequestTransport.send({ method: 'POST', path, ...request });
-            if (!unchanged())
-                throw new Error('skill: request unavailable');
+            const response = await signed(`/api/v1/bridge/resources/skills/${method}`, payload);
             if (response.status !== 200 || response.headers['x-cetus-resources'] !== CAP_RESOURCES_V1) {
                 // Only a negotiated Gateway answer may carry a code. Everything else is transient.
                 let code;
@@ -636,6 +647,38 @@ export class PlatformPlane {
                 throw Object.assign(new Error('skill: request unavailable'), typeof code === 'string' ? { code } : {});
             }
             return response.json();
+        };
+        const library = async (method, data) => {
+            const payload = parseSkillRequest('library', method, data);
+            if (!libraryMode || !owner() || !payload)
+                throw new Error('skill: request denied');
+            let response;
+            try {
+                response = await signed(`/api/v1/bridge/resources/skills/library/${method}`, payload);
+            }
+            catch (error) {
+                // A Gateway without library mode rejects the unknown path already at the challenge, without the resources header.
+                const { challengeStatus: status, challengeResources: negotiated } = (error ?? {});
+                if (typeof status === 'number' && status >= 400 && status < 500 && status !== 429 && negotiated !== true) {
+                    throw Object.assign(new Error('skill: library unsupported'), { unsupported: true });
+                }
+                throw error;
+            }
+            const echoed = response.headers[SKILL_LIBRARY_HEADER] === CAP_SKILL_LIBRARY_V1;
+            if (echoed && response.status === 200)
+                return response.json();
+            if (echoed) {
+                let code;
+                try {
+                    code = response.json().error;
+                }
+                catch { /* transient */ }
+                throw Object.assign(new Error('skill: library request refused'), typeof code === 'string' ? { code } : {});
+            }
+            // A Gateway without library mode answers the unknown path without the header. Server errors stay transient.
+            if (response.status >= 500 || response.status === 429)
+                throw new Error('skill: request unavailable');
+            throw Object.assign(new Error('skill: library unsupported'), { unsupported: true });
         };
         return {
             kind: 'host', targetId: hostId,
@@ -655,6 +698,8 @@ export class PlatformPlane {
             request: (method, data) => send(method, data, ['plan', 'download', 'report', 'status'], ['report']),
             // Local edits: the same host identity and checks, limited to the upload methods and their status.
             upload: (method, data) => send(method, data, ['begin', 'upload', 'candidate', 'status'], ['begin', 'upload', 'candidate']),
+            library,
+            accountId: () => owner()?.accountId,
         };
     }
     authorizePush(sessionId, recipients, online, accountRecipients, onlineAccounts = new Set()) {

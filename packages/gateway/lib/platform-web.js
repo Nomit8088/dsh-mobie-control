@@ -87,6 +87,8 @@ export class PlatformWeb {
     webhooks;
     bots;
     trust;
+    /** Personal library mode shows the simplified skill console. Set by the API from the Gateway switch. */
+    skillLibrary = false;
     constructor(store, auth, control, versions = new PlatformVersionInventory(store, control), overlay, webhooks = new PlatformWebhook(store, control), bots = new PlatformBots(store, control), trust) {
         this.trust = trust;
         this.overlay = overlay;
@@ -788,7 +790,7 @@ export class PlatformWeb {
             else if (path === PLATFORM_WEB_WEBHOOKS_PATH)
                 jsonResponse(res, 200, this.webhooks.list(accountId));
             else if (path === CONSOLE_ROUTES.skills)
-                htmlResponse(res, 200, consoleSkills(context));
+                htmlResponse(res, 200, consoleSkills(context, this.skillLibrary));
             else if (path === CONSOLE_ROUTES.trust) {
                 requirePlatform(this.trust, 'resource/not-found');
                 htmlResponse(res, 200, consoleTrust(context, this.trust.status()));

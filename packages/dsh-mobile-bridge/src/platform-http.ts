@@ -251,7 +251,11 @@ export async function signPlatformRequest(
     }),
   });
   if (challengeResponse.status !== 201) {
-    throw new Error(`platform-http: challenge failed (${challengeResponse.status}) ${challengeResponse.text}`);
+    // `challengeStatus` and `challengeResources` let a caller tell an unknown path from a negotiated refusal.
+    throw Object.assign(new Error(`platform-http: challenge failed (${challengeResponse.status}) ${challengeResponse.text}`), {
+      challengeStatus: challengeResponse.status,
+      challengeResources: challengeResponse.headers?.['x-cetus-resources'] === CAP_RESOURCES_V1,
+    });
   }
   const challenge = challengeResponse.json<PlatformChallenge>();
   if (input.resources && (challengeResponse.headers['x-cetus-resources'] !== CAP_RESOURCES_V1

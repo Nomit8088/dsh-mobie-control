@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- 个人技能库模式：每轮受管技能同步后调用 Gateway 节点通道 `inventory`，结果缓存在内存，旧 Gateway 或任何失败都记为未知，不影响技能同步。新增可选能力 `bot/v1/managed-skills-dispatch`（须同时协商 `bot/v1/managed-skills`）。协商后受管技能列表追加「Bot 发起、电脑执行」状态行，列出缺少的连接器、未分配 DSH 电脑、电脑未安装或状态未知。这类行始终关闭且无开关，写入返回 `permission/denied`，不进入提示词目录，不挂工具。未协商的连接列表不变。[受管技能](../../docs/bot/architecture.md#受管技能)
+
 - 共享消费端随 protocol 更新。节点数据目录丢失后补装一次当前已授权的受管技能，Gateway 拒绝计划时立即停止投影。本机卸载和下架在状态丢失后仍然有效。[受管技能](../../docs/bot/architecture.md#受管技能)
 
 - [受管技能](../../docs/bot/architecture.md#受管技能)支持回退与移除。移除后立即停止投影，名称保持保留，目录和按名读取不会回落到同名私有或公共技能，重启后仍然有效。

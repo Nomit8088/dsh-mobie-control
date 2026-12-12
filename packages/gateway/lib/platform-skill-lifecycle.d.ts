@@ -48,6 +48,12 @@ export declare class PlatformSkillLifecycle extends PlatformSkills {
     private authorities;
     /** Desired targets that may receive an install now: not locally uninstalled. */
     private reachable;
+    /**
+     * Targets of a rollback or restore. Library: all of the owner's eligible computers plus the recorded node targets, with
+     * unauthorized ones kept as null authorities. `record` stores the full set, `targets` excludes local uninstalls.
+     */
+    private redistribution;
+    private redistribute;
     forkFacts(who: Subject, request: SkillRequestMap['fork'], now: number): LifecycleFacts;
     lifecycle(who: Subject, change: LifecycleChange, now: number): LifecycleFacts;
     private rollback;

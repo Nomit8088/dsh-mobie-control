@@ -333,6 +333,7 @@ function fixture() {
     setDshConnectionHandler: fn => { handleDshConnection = fn; },
     setDshSettingsAuthorized: allowed => { dshSettingsAuthorized = allowed; },
     get, lookup, text, press, typeText, confirm, back, appState, flush,
+    labels: () => nodes().flatMap(node => typeof node.props?.label === "string" ? [node.props.label] : []),
     getAlert: () => alert,
     openSettings: target => { settingsTarget = target; settingsOpen = true; },
     botStore,
@@ -380,7 +381,42 @@ test("managed skill switches are scoped to the explicitly selected Bot, never a 
   } finally { f.dispose(); }
 });
 
-function gatewaySkills({ supported = true } = {}) {
+test("dispatch rows show the run mode and missing conditions without a switch", async () => {
+  const f = fixture();
+  try {
+    const spaceId = `space_${"1".repeat(32)}`;
+    const context = fullContext({ managedSkillSpaceId: spaceId });
+    const host = (n, name, installed) => ({ hostId: `h_${String(n).repeat(32)}`, name, installed });
+    const dispatch = { spaceId, name: "Remote", slug: "remote", version: "p.1", description: "", enabled: false, revision: 0,
+      requiredConnectors: ["gitlab", "dsh"], requiresSkills: [], resources: [], mode: "dispatch" };
+    const items = [
+      { ...dispatch, skillId: `skill_${"c".repeat(32)}`, available: false, missing: ["connector", "not-installed"], missingConnectors: ["gitlab"],
+        hosts: [host(1, "Office Mac", false), host(2, "Home PC", false)] },
+      { ...dispatch, skillId: `skill_${"d".repeat(32)}`, name: "Lonely", slug: "lonely", available: false, missing: ["dsh-host", "unknown"],
+        missingConnectors: [], hosts: [] },
+      { ...dispatch, skillId: `skill_${"e".repeat(32)}`, name: "Ready", slug: "ready", available: true, missing: [], missingConnectors: [],
+        hosts: [host(1, "Office Mac", true)] },
+    ];
+    const requests = [];
+    f.botStore.isCurrentManagedSkillConnection = c => c === context;
+    f.botStore.refreshManagedSkills = (c, change) => requests.push({ c, change });
+    f.setActiveBot({ ...research, managedSkills: { items, busy: false } }, context);
+    f.openSettings(research);
+    await f.flush();
+    await f.press("连接应用");
+    const text = f.text();
+    assert.match(text, /Remote.*p\.1.*缺连接器 gitlab.*电脑未安装：Office Mac、Home PC.*执行电脑 · Office Mac（未安装）、Home PC（未安装）/);
+    assert.match(text, /Lonely.*p\.1.*未分配 DSH 电脑.*电脑安装状态未知/);
+    assert.match(text, /Ready.*p\.1.*执行电脑 · Office Mac（已安装）/);
+    const badges = f.labels().filter(label => ["Bot 发起、电脑执行", "可用", "不可用"].includes(label));
+    assert.deepEqual(badges, ["Bot 发起、电脑执行", "不可用", "Bot 发起、电脑执行", "不可用", "Bot 发起、电脑执行", "可用"]);
+    assert.doesNotMatch(text, /此 Bot 已关闭/);
+    for (const item of items) assert.equal(f.lookup(`为 研究 Bot 启用受管技能 ${item.name} ${item.slug}`), undefined);
+    assert.deepEqual(requests, [{ c: context, change: undefined }]);
+  } finally { f.dispose(); }
+});
+
+function gatewaySkills({ supported = true, library = false } = {}) {
   const hex = c => c.repeat(32);
   const accountId = "alice";
   const own = { targetKind: "node", targetId: `bn_${hex("1")}`, accountId, botId: "research", spaceId: `space_${hex("5")}` };
@@ -404,7 +440,7 @@ function gatewaySkills({ supported = true } = {}) {
     async skillResource(method, registrationId, body) {
       calls.push({ method, body });
       if (!supported) return { ok: true, value: { supported: false } };
-      if (method === "list") return { ok: true, value: { supported: true, value: { items: [used, fork] } } };
+      if (method === "list") return { ok: true, value: { supported: true, value: { items: [used, fork], ...(library ? { library: true } : {}) } } };
       if (method === "preview") {
         await previewGate?.promise;
         return { ok: true, value: { supported: true, value: { revision: 7, changeDigest: "d".repeat(64), confirmationId: `confirmation_${hex("c")}`,
@@ -466,6 +502,22 @@ test("Gateway skills render upstream, conflict and removal states with role-gate
     assert.deepEqual(gateway.calls.map(call => call.method), ["list", "preview", "remove", "list"]);
     assert.equal(gateway.calls[2].body.confirmationId, `confirmation_${"c".repeat(32)}`);
     assert.match(f.text(), /已在本机卸载/);
+  } finally { f.dispose(); }
+});
+
+test("library mode lists only personal skills with conflicts and install states, without multi-user controls", async () => {
+  const f = fixture();
+  try {
+    const gateway = gatewaySkills({ library: true });
+    await openManagedSkills(f, gateway);
+    const text = f.text();
+    assert.match(text, /个人技能库/);
+    assert.doesNotMatch(text, /平台技能|Roadmap|上游|切换到|忽略本次更新|采用上游/);
+    assert.match(text, /Drafts · v2\.0/);
+    assert.ok(f.get("已卸载"));
+    for (const label of ["恢复 Drafts · v2.0 Bot research", "本机卸载 Drafts · v2.0 Bot research", "Drafts · v2.0 切换到 v1.0",
+      "Drafts · v2.0 忽略本次更新", "Drafts · v2.0 采用上游 v3.0"]) assert.equal(f.lookup(label), undefined, label);
+    assert.deepEqual(gateway.calls.map(call => call.method), ["list"]);
   } finally { f.dispose(); }
 });
 

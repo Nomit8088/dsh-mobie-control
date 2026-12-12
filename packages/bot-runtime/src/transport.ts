@@ -7,6 +7,7 @@ import {
   BOT_CAP_COMPUTER,
   BOT_CAP_MODEL_OPTIONS,
   BOT_CAP_MANAGED_SKILLS,
+  BOT_CAP_MANAGED_SKILLS_DISPATCH,
   BOT_CAP_PERSONAL_SETTINGS,
   BOT_CAP_REASONING,
   BOT_CAP_SCHEDULES,
@@ -1087,6 +1088,7 @@ export class BotWssServer {
       permissions: effectivePerms,
       ...(session.context.negotiatedCaps.includes(BOT_CAP_MANAGED_SKILLS) && session.context.managedSkillSpaceId ? {
         managedSkillSpaceId: session.context.managedSkillSpaceId,
+        ...(session.context.negotiatedCaps.includes(BOT_CAP_MANAGED_SKILLS_DISPATCH) ? { managedDispatch: true } : {}),
         managedAccess: () => this.#admission.checkRuntimeAccess(session).allowed,
         managedConnector: (id: string) => {
           if (id === "google") return !!session.context.googleConnection && !!this.#options.google?.availableServices(session).length;

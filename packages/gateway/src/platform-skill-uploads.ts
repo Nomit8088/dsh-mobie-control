@@ -13,6 +13,8 @@ import { PlatformSkillReview, type Management } from './platform-skill-review.ts
 import { assertSkillText, MAX_BUNDLE_BYTES, verifySkillBundle } from './skill-bundle.ts';
 
 type Actor = SkillActor | { hostId: string; keyFingerprint: string };
+/** A host calling the personal-library channel. Library mode maps it to its owner. */
+export type LibraryActor = { hostId: string; keyFingerprint: string; library: true };
 type Method = 'begin' | 'upload' | 'candidate';
 type Upload = { upload_id: string; skill_id: string; subject: string; total_bytes: number; bundle_digest: string;
   next_offset: number; expires_at: number };
@@ -118,15 +120,25 @@ export class PlatformSkillUploads extends PlatformSkillReview {
     }
   }
 
-  async execute(actor: Actor | { nodeId: string; keyFingerprint: string }, method: SkillMethod, data: unknown, reauthenticate: () => void) {
-    const channel = 'nodeId' in actor ? 'node' : 'hostId' in actor ? 'host' : actor.deviceId ? 'app' : 'admin';
+  async execute(actor: Actor | LibraryActor | { nodeId: string; keyFingerprint: string }, method: SkillMethod, data: unknown, reauthenticate: () => void) {
+    const library = 'library' in actor && actor.library === true;
+    const channel = 'nodeId' in actor ? 'node' : library ? 'library' : 'hostId' in actor ? 'host' : actor.deviceId ? 'app' : 'admin';
+    // Library-only methods do not exist while the switch is off.
+    requirePlatform(this.library || (!library && method !== 'kind' && method !== 'inventory'), 'resource/not-found');
     const request = parseSkillRequest(channel,method,data);
     requirePlatform(request);
+    // Off, previews and receipts of `kind` are as unknown as before the method existed.
+    requirePlatform(this.library || !(('action' in request && request.action === 'kind') || ('method' in request && request.method === 'kind')));
+    const managed = ['preview','configure','review','fork','rollback','remove','restore','track','kind'];
+    if (library) {
+      requirePlatform(method !== 'status' || ('method' in request && managed.includes(request.method)));
+      return this.manage(actor,method as Management | 'status',request as SkillRequestMap[Management | 'status'],reauthenticate);
+    }
     if ('nodeId' in actor || method === 'plan' || method === 'download' || method === 'report' || ('method' in request && request.method === 'report')) {
       requirePlatform('hostId' in actor || 'nodeId' in actor,'permission/denied');
-      return new PlatformSkillDelivery(this.store,this.signing).pull(actor,method as 'plan' | 'download' | 'report' | 'status',request,reauthenticate);
+      return new PlatformSkillDelivery(this.store,this.signing,{ library: this.library })
+        .pull(actor,method as 'plan' | 'download' | 'report' | 'status' | 'inventory',request,reauthenticate);
     }
-    const managed = ['preview','configure','review','fork','rollback','remove','restore','track'];
     if (['list','diff',...managed].includes(method) || ('method' in request && managed.includes(request.method))) {
       requirePlatform(!('hostId' in actor),'permission/denied');
       return this.manage(actor,method as Management | 'status',request as SkillRequestMap[Management | 'status'],reauthenticate);
@@ -223,7 +235,10 @@ export class PlatformSkillUploads extends PlatformSkillReview {
       const auto = transact(ctx => {
         if (lookup(ctx)) return;
         const { item } = this.active(ctx,uploadId);
-        if (ctx.host || item.publish_mode !== 'auto' || item.current_release_id !== input.baseReleaseId) return;
+        // Library: the owner's personal skill on the current baseline, or its first import, publishes automatically.
+        if (this.libraryOwned(ctx.who,item)) {
+          if ((item.current_release_id ?? null) !== (input.baseReleaseId ?? null)) return;
+        } else if (ctx.host || item.publish_mode !== 'auto' || item.current_release_id !== input.baseReleaseId) return;
         return this.checkDependencies(ctx.who,item.skill_id,facts.manifest);
       });
       const checks: (() => void)[] = [];
@@ -238,6 +253,14 @@ export class PlatformSkillUploads extends PlatformSkillReview {
         const { item, binding } = this.active(ctx, uploadId);
         const base = item.current_release_id ?? item.base_release_id;
         requirePlatform(item.revision === binding.revision || (input.baseReleaseId ?? null) !== base, 'revision/conflict');
+        const candidate = { ...facts, skillId: item.skill_id, operationId, expectedRevision: item.revision,
+          bytes: bytes.length, ...(input.baseReleaseId ? { baseReleaseId: input.baseReleaseId } : {}) };
+        const synced = this.syncedCandidate(ctx.who, candidate);
+        if (synced) {
+          save(ctx, item.skill_id, synced, binding.targets);
+          this.store.db.prepare('UPDATE platform_skill_uploads SET expires_at=0 WHERE upload_id=?').run(uploadId);
+          return synced;
+        }
         const deps = this.checkDependencies(ctx.who, item.skill_id, facts.manifest);
         const result = this.insertCandidate(ctx.who, { ...facts, skillId: item.skill_id, operationId, expectedRevision: item.revision,
           bytes: bytes.length, ...(input.baseReleaseId ? { baseReleaseId: input.baseReleaseId } : {}) });

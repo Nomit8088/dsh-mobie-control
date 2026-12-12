@@ -55,6 +55,7 @@ import { botDshEndpointFor, BotDshTransport } from "./bot-dsh-transport.js";
 import { sha256Hex } from "./platform-http.js";
 import { PlatformPlane } from "./platform-plane.js";
 import { startHostSkills } from "./platform-skills.js";
+import { resolveSkillLibraryConfig, startHostLibrary } from "./platform-skill-library.js";
 import { PlatformNasFiles } from "./platform-nas.js";
 import { PlatformSessionError, platformSessionHostRequestId } from "./platform-session-service.js";
 import { CAP_PLATFORM_SESSION_ACCESS, SESSION_ACCESS_REVOKED_EVENT, isPlatformBusinessOperationId, parseSessionAccessSetArgs } from "@dsh-mobile/protocol";
@@ -549,7 +550,17 @@ export class Bridge {
         this.pending = pending;
         const platformPlane = await this.startPlatformPlane();
         this.platformPlane = platformPlane;
-        if (platformPlane && this.config.platformControlEnabled !== false && this.config.platformSkillRoot) {
+        // Personal library mode replaces the provider and the edit copies. Off: the original path below, unchanged.
+        const skillLibrary = platformPlane && this.config.platformControlEnabled !== false
+            ? resolveSkillLibraryConfig(this.config, (level, message) => this.log(level, message)) : undefined;
+        if (platformPlane && skillLibrary) {
+            this.stopHostSkills = startHostLibrary(platformPlane, skillLibrary, {
+                ...(toolsRuntime ? { tools: toolsRuntime } : {}),
+                ...(typeof this.ctx.on === "function" ? { on: (event, handler) => this.ctx.on(event, handler) } : {}),
+                log: (level, message) => this.log(level, message),
+            });
+        }
+        else if (platformPlane && this.config.platformControlEnabled !== false && this.config.platformSkillRoot) {
             this.stopHostSkills = startHostSkills(this.ctx, platformPlane, this.config.platformSkillRoot, () => this.log('warn', 'managed skill synchronization unavailable'), { edit: this.config.platformSkillEditEnabled === true, log: (level, message) => this.log(level, message) });
         }
         if (platformPlane && this.config.platformPushEnabled === true && this.config.platformControlEnabled !== false) {
@@ -2089,6 +2100,8 @@ export class Bridge {
             platform: this.platformPlane?.businessAvailabilityDiagnostics() ?? null,
             // Redacted: slugs, IDs, states and reason categories only.
             managedSkillEdits: this.stopHostSkills?.edits?.() ?? null,
+            // Library mode only. Pause reason and per-slug states; no path or content.
+            ...(this.stopHostSkills?.library ? { managedSkillLibrary: this.stopHostSkills.library() } : {}),
         };
     }
     adminInfo() {

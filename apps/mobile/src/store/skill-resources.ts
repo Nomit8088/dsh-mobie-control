@@ -52,6 +52,11 @@ export interface SkillResourcesSnapshot {
   readonly pendingCheck: SkillPendingCheck | null;
   readonly message: string | null;
   readonly notice: string | null;
+  /**
+   * Present only while the Gateway reports personal library mode (`library: true` in the list body).
+   * Items are then only personal skills, and the view hides copies, upstream, tracking, version switches and per-target actions.
+   */
+  readonly library?: true;
 }
 
 export const EMPTY_SKILL_RESOURCES: SkillResourcesSnapshot = {
@@ -237,6 +242,7 @@ export class SkillResourcesStore {
     if (this.snapshot.status !== "ready") this.publish({ status: "loading" });
     const items: SkillSummary[] = [];
     let cursor: string | undefined;
+    let library = true;
     try {
       for (let page = 0; page < LIST_MAX_PAGES; page++) {
         const result = await this.call("list", { limit: LIST_PAGE_LIMIT, ...(cursor ? { cursor } : {}) }, run.signal);
@@ -252,10 +258,15 @@ export class SkillResourcesStore {
           return;
         }
         items.push(...result.value.value.items);
+        library &&= result.value.value.library === true;
         cursor = result.value.value.nextCursor;
         if (!cursor) break;
       }
-      this.publish({ busy: false, status: "ready", items, lifecycle: !this.unsupportedWrites && skillListHasLifecycle(items) });
+      const shown = library ? items.filter(item => item.ownerKind === "personal") : items;
+      const { library: _previous, ...rest } = this.snapshot;
+      this.snapshot = rest;
+      this.publish({ busy: false, status: "ready", items: shown, lifecycle: !this.unsupportedWrites && skillListHasLifecycle(shown),
+        ...(library ? { library: true as const } : {}) });
     } finally {
       this.finish(run);
     }
@@ -263,9 +274,9 @@ export class SkillResourcesStore {
 
   /** Requests a confirmation for one action the current list still allows. */
   async preview(action: SkillLifecycleAction): Promise<void> {
-    const { items, lifecycle, pendingCheck, accountId } = this.snapshot;
+    const { items, lifecycle, pendingCheck, accountId, library } = this.snapshot;
     const item = items.find(entry => entry.skillId === action.skillId);
-    if (!lifecycle || pendingCheck || !item || !accountId || !skillActionAllowed(item, accountId, action)) return;
+    if (!lifecycle || pendingCheck || !item || !accountId || !skillActionAllowed(item, accountId, action, library === true)) return;
     const run = this.begin(true);
     if (!run) return;
     try {

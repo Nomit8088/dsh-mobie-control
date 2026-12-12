@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { parseBotManagedSkillListResponse } from "@dsh-mobile/protocol";
-import { BotLedger, BotManagedSkills, BotSkillManager, projectBotSkill } from "../lib/index.js";
+import { BotLedger, BotManagedSkills, BotPlatformSync, BotSkillInventoryCache, BotSkillManager, PlatformSyncHttpError, projectBotSkill } from "../lib/index.js";
 
 const id = n => `skill_${String(n).padStart(32, "0")}`;
 const space = { accountId: "acc_A", botId: "bot_A", spaceId: `space_${"1".repeat(32)}`, resources: ["notes.read"] };
@@ -19,7 +19,7 @@ function fixture(n, slug, patch = {}) {
   };
 }
 
-function setup(t, items) {
+function setup(t, items, dispatch) {
   const dir = mkdtempSync(join(tmpdir(), "managed-bot-"));
   const live = { session: true, allowed: true, epoch: 1, connector: true };
   const admission = {
@@ -33,7 +33,8 @@ function setup(t, items) {
   function open() {
     ledger?.close();
     ledger = new BotLedger(join(dir, "ledger.sqlite"));
-    const managed = new BotManagedSkills(admission, ledger.skills, () => items);
+    const managed = dispatch ? new BotManagedSkills(admission, ledger.skills, () => items, () => [], dispatch)
+      : new BotManagedSkills(admission, ledger.skills, () => items);
     const skills = new BotSkillManager({ store: ledger.skills, managed });
     return { skills, managed, ledger };
   }
@@ -112,4 +113,137 @@ test("stable choice survives restart and disabled entries cannot fall back to a 
   assert.equal(reopened.managed.list(ctx)[0].revision, 2);
   reopened.ledger.purgeUserRecords(ctx.botId, ctx.accountId);
   assert.equal(reopened.managed.list(ctx)[0].revision, 0);
+});
+
+const hostId = n => `h_${String(n).repeat(32).slice(0, 32)}`;
+function dispatchItem(n, slug, patch = {}) {
+  return { skillId: id(n), accountId: space.accountId, slug, name: slug, description: "Runs on a computer", version: "p.1",
+    requiredConnectors: [], bots: [{ botId: space.botId, spaceId: space.spaceId }], hosts: [], ...patch };
+}
+
+function dispatchSetup(t, items, inventory) {
+  const state = { inventory, hosts: [{ hostId: hostId(1), displayName: "Office Mac", displayAlias: null },
+    { hostId: hostId(2), displayName: "raw-name", displayAlias: "  Home PC  " }] };
+  const source = { inventory: () => state.inventory, hosts: (account, bot) => account === space.accountId && bot === space.botId ? state.hosts : [] };
+  const base = setup(t, items, source);
+  return { ...base, state, dctx: { ...base.ctx, managedDispatch: true } };
+}
+
+test("dispatch rows appear only for connections that negotiated the dispatch view", t => {
+  const items = [fixture(1, "direct")];
+  const inventory = { state: "ok", items: [dispatchItem(2, "remote", { hosts: [{ hostId: hostId(1), installed: true }] })] };
+  const { ctx, dctx, managed } = dispatchSetup(t, items, inventory);
+  const legacy = setup(t, items);
+  assert.deepEqual(managed.list(ctx), legacy.managed.list(legacy.ctx));
+  assert.equal(JSON.stringify(managed.list(ctx)), JSON.stringify(legacy.managed.list(legacy.ctx)));
+  assert.throws(() => managed.set(ctx, { spaceId: space.spaceId, skillId: id(2), enabled: true, expectedRevision: 0 }), { code: "skill/not-found" });
+  const list = managed.list(dctx);
+  assert.equal(list.length, 2);
+  assert.ok(parseBotManagedSkillListResponse({ skills: list }));
+  assert.deepEqual(list[1], { skillId: id(2), slug: "remote", spaceId: space.spaceId, name: "remote", description: "Runs on a computer",
+    version: "p.1", enabled: false, available: true, revision: 0, requiredConnectors: [], resources: [], requiresSkills: [],
+    mode: "dispatch", missing: [], missingConnectors: [], hosts: [{ hostId: hostId(1), name: "Office Mac", installed: true },
+      { hostId: hostId(2), name: "Home PC", installed: false }] });
+});
+
+test("dispatch rows report missing connectors, computers and installs", t => {
+  const inventory = { state: "ok", items: [
+    dispatchItem(1, "needs-git", { requiredConnectors: ["gitlab", "dsh"], hosts: [{ hostId: hostId(1), installed: true }] }),
+    dispatchItem(2, "not-installed", { hosts: [{ hostId: hostId(1), installed: false }, { hostId: hostId(9), installed: true }] }),
+    dispatchItem(3, "other-account", { accountId: "acc_B" }),
+    dispatchItem(4, "other-bot", { bots: [{ botId: "bot_B", spaceId: space.spaceId }] }),
+    dispatchItem(5, "other-space", { bots: [{ botId: space.botId, spaceId: `space_${"2".repeat(32)}` }] }),
+  ] };
+  const { dctx, managed, live, state } = dispatchSetup(t, [], inventory);
+  const row = slug => {
+    const list = managed.list(dctx);
+    assert.ok(parseBotManagedSkillListResponse({ skills: list }));
+    return list.find(item => item.slug === slug);
+  };
+  assert.deepEqual(managed.list(dctx).map(item => item.slug), ["needs-git", "not-installed"]);
+  assert.deepEqual([row("needs-git").missing, row("needs-git").available], [[], true]);
+  assert.deepEqual(row("not-installed").missing, ["not-installed"]);
+  assert.deepEqual(row("not-installed").hosts.map(h => h.installed), [false, false]);
+  live.connector = false;
+  assert.deepEqual([row("needs-git").missing, row("needs-git").missingConnectors, row("needs-git").available], [["connector"], ["gitlab"], false]);
+  assert.deepEqual(row("needs-git").requiredConnectors, ["gitlab", "dsh"]);
+  state.hosts = [];
+  assert.deepEqual([row("needs-git").missing, row("needs-git").hosts], [["connector", "dsh-host"], []]);
+  assert.deepEqual(row("not-installed").missing, ["dsh-host"]);
+  live.connector = true;
+  assert.deepEqual(row("needs-git").missing, ["dsh-host"]);
+  assert.equal(row("needs-git").unavailableReason, undefined);
+});
+
+test("dispatch rows have no switch and never enter the prompt catalog", t => {
+  const inventory = { state: "ok", items: [dispatchItem(2, "remote", { hosts: [{ hostId: hostId(1), installed: true }] })] };
+  const { dctx, managed, skills } = dispatchSetup(t, [fixture(1, "direct")], inventory);
+  for (const enabled of [true, false]) {
+    assert.throws(() => managed.set(dctx, { spaceId: space.spaceId, skillId: id(2), enabled, expectedRevision: 0 }), { code: "permission/denied" });
+  }
+  assert.equal(managed.list(dctx).find(item => item.slug === "remote").revision, 0);
+  assert.deepEqual(skills.getPromptCatalog(dctx, []).map(s => s.slug), ["direct"]);
+  for (const key of ["remote", id(2)]) assert.throws(() => skills.readForTool(dctx, [], key));
+  assert.equal(managed.set(dctx, { spaceId: space.spaceId, skillId: id(1), enabled: false, expectedRevision: 0 }).revision, 1);
+});
+
+test("dispatch rows skip installed managed skills and report unknown inventory", t => {
+  const inventory = { state: "unknown", items: [dispatchItem(1, "direct"), dispatchItem(2, "stale", { hosts: [{ hostId: hostId(1), installed: true }] })] };
+  const { dctx, managed, state } = dispatchSetup(t, [fixture(1, "direct")], inventory);
+  const list = managed.list(dctx);
+  assert.ok(parseBotManagedSkillListResponse({ skills: list }));
+  assert.deepEqual(list.map(item => [item.slug, item.mode]), [["direct", undefined], ["stale", "dispatch"]]);
+  assert.deepEqual([list[1].missing, list[1].available], [["unknown"], false]);
+  state.hosts = [];
+  assert.deepEqual(managed.list(dctx)[1].missing, ["dsh-host", "unknown"]);
+});
+
+test("inventory cache marks failures unknown without dropping the last known rows", async () => {
+  const nodeId = `bn_${"c".repeat(32)}`;
+  const item = { skillId: id(7), accountId: `acc_${"A".repeat(22)}`, slug: "remote", name: "Remote", description: "Runs on a computer",
+    version: "p.1", requiredConnectors: [], bots: [{ botId: "bot_A", spaceId: space.spaceId }], hosts: [{ hostId: hostId(1), installed: true }] };
+  const calls = [];
+  let reply = () => { const error = new Error("not found"); error.status = 404; throw error; };
+  const cache = new BotSkillInventoryCache(nodeId, async body => { calls.push(body); return reply(); });
+  assert.deepEqual(cache.current(), { state: "unknown", items: [] });
+  await cache.refresh();
+  assert.deepEqual(cache.current(), { state: "unknown", items: [] });
+  assert.deepEqual(calls, [{ targetId: nodeId }]);
+  reply = () => ({ items: [item] });
+  await cache.refresh();
+  assert.deepEqual(cache.current(), { state: "ok", items: [item] });
+  for (const bad of [{ items: [{ ...item, extra: 1 }] }, null, { items: "x" }]) {
+    reply = () => bad;
+    await cache.refresh();
+    assert.deepEqual(cache.current(), { state: "unknown", items: [item] });
+  }
+  reply = () => { throw Object.assign(new Error("bad request"), { status: 400 }); };
+  await cache.refresh();
+  assert.equal(cache.current().state, "unknown");
+  reply = () => ({ items: [] });
+  await cache.refresh();
+  assert.deepEqual(cache.current(), { state: "ok", items: [] });
+});
+
+test("node sync asks the inventory after every skill round and keeps the sync result", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "managed-inventory-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const nodeId = `bn_${"d".repeat(32)}`;
+  const sync = new BotPlatformSync({
+    config: { nodeId, dataDir: dir, platformId: "plat", platformOrigin: "https://gateway.invalid", skills: { managedSpaces: [space] } },
+    nodeKeyPair: {}, ledger: {}, admission: { modelCatalog: {}, getKeyset: () => null, getNodeCapabilities: () => ({}) },
+  });
+  const calls = [];
+  let reply = () => { throw new PlatformSyncHttpError(404, "http_404"); };
+  t.mock.method(sync, "authenticatedNodeRequest", async opts => { calls.push([opts.path, opts.body]); return { status: 200, body: reply() }; });
+  assert.deepEqual(sync.skillInventory(), { state: "unknown", items: [] });
+  // An old Gateway fails the round with 404. The inventory still runs after it and the sync error still surfaces.
+  await assert.rejects(sync.syncSkillsOnce());
+  assert.deepEqual(calls.map(([path]) => path.split("/").pop()), ["plan", "inventory"]);
+  assert.deepEqual(calls[1], ["/api/v1/bot-nodes/resources/skills/inventory", { targetId: nodeId }]);
+  assert.equal(sync.skillInventory().state, "unknown");
+  reply = () => ({ items: [] });
+  await assert.rejects(sync.syncSkillsOnce());
+  assert.deepEqual(sync.skillInventory(), { state: "ok", items: [] });
+  assert.deepEqual(calls.map(([path]) => path.split("/").pop()), ["plan", "inventory", "plan", "inventory"]);
 });

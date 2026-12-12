@@ -29,8 +29,18 @@ export declare class PlatformApi {
     private readonly push;
     private readonly bots;
     private readonly botPush;
-    constructor(store: PlatformStore, auth: PlatformAuth, control: PlatformControl, signing: PlatformSigning, releases?: PlatformReleaseCatalog, overlay?: PlatformOverlay, push?: PlatformPush, bots?: PlatformBots, botPush?: PlatformBotPush);
+    /** Gateway switch `skillLibrary`, personal library mode. Off by default; off keeps every route and response unchanged. */
+    private readonly library;
+    private readonly routeCheck;
+    private readonly botRouteCheck;
+    constructor(store: PlatformStore, auth: PlatformAuth, control: PlatformControl, signing: PlatformSigning, releases?: PlatformReleaseCatalog, overlay?: PlatformOverlay, push?: PlatformPush, bots?: PlatformBots, botPush?: PlatformBotPush, options?: {
+        skillLibrary?: boolean;
+    });
     private identity;
+    /** Library mode echo: always on the library channel, on other skill channels when the client asked for it. */
+    private libraryHeader;
+    /** Native Android transport cannot read response headers, so a requested list also says so in its body. */
+    private libraryList;
     private signPolicy;
     private controlResult;
     private delivery;

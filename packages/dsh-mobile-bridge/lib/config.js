@@ -138,6 +138,19 @@ export const Config = z.object({
     platformSkillRoot: z.string(),
     /** Opt in to editable copies under `platformSkillRoot/workspace` whose changes are uploaded as candidates. */
     platformSkillEditEnabled: z.boolean().default(false),
+    /**
+     * Personal skill library mode. Off unless `enabled` is true. `userRoot` must be given explicitly; it is never derived
+     * from a DSH home. Edit copies are ignored while this mode is on.
+     */
+    // A union with `undefined` keeps an absent field absent, so profiles without it resolve exactly as before.
+    platformSkillLibrary: z.union([
+        z.object({
+            enabled: z.boolean(),
+            userRoot: z.string(),
+            missingThreshold: z.object({ count: z.number(), ratio: z.number() }),
+        }),
+        z.const(undefined),
+    ]),
     platformProviderEnabled: z.boolean().default(false),
     platformHistoryRoot: z.string(),
     /** Operator-managed NAS resource IDs and absolute read-only mount directories. */

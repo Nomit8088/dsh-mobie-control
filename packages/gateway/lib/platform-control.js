@@ -19,6 +19,8 @@ export class PlatformControl {
     onPhoneChanged;
     sessionInventories = new Map();
     hostContacts = new Map();
+    /** Personal library mode only: runs inside an applied policy ACK, so a newly eligible host gets its owner's skills. */
+    skillHostApplied;
     /** Record only authenticated Bridge contact, after the proof transaction commits. */
     noteHostContact(hostId, now) {
         this.hostContacts.set(hostId, Math.max(now, this.hostContacts.get(hostId) ?? now));
@@ -1219,6 +1221,8 @@ export class PlatformControl {
             const hasDshOwner = this.botDsh.hasAppliedOwner(hostId, now);
             if (hadDshOwner !== hasDshOwner)
                 this.botDsh.refreshNodeForHost(hostId, now, !hasDshOwner);
+            if (ack.status === 'applied')
+                this.skillHostApplied?.(hostId, now);
             this.store.audit(now, 'control.ack', hostId, delivery.operationId, ack.status);
             this.cleanupRevocations(hostId, now);
             return { delivery, ack, operation };

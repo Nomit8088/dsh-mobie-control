@@ -162,14 +162,55 @@ function readBundle(bytes) {
 }
 export async function packSkillBundle(root, options = {}) {
     try {
-        return await packDirectory(root, options);
+        const entries = await readDirectory(root, options);
+        const paths = [...entries.keys()].sort(), contents = paths.map(path => entries.get(path));
+        return encode(describe(paths, contents), contents);
     }
     catch (error) {
-        const reason = error?.reason;
-        invalid(typeof reason === 'string' ? skillBundleReason(error) : 'unreadable');
+        rethrow(error);
     }
 }
-async function packDirectory(root, options) {
+function rethrow(error) {
+    const reason = error?.reason;
+    invalid(typeof reason === 'string' ? skillBundleReason(error) : 'unreadable');
+}
+/**
+ * Files of one skill folder under the same rules as `packSkillBundle`, without requiring `manifest.yaml`.
+ * Personal library mode reads DSH-native folders this way and supplies the manifest itself.
+ */
+export async function readSkillDirectory(root, options = {}) {
+    try {
+        const entries = await readDirectory(root, options);
+        return [...entries.keys()].sort().map(path => {
+            const data = Buffer.from(entries.get(path), 'base64url');
+            safePath(path, false);
+            check(data.length <= limit(path), 'too-large');
+            textFile(data);
+            return { path, data };
+        });
+    }
+    catch (error) {
+        rethrow(error);
+    }
+}
+/** Canonical bundle for in-memory files, e.g. after Gateway rewrites `manifest.yaml`. Same checks as a packed folder. */
+export function packSkillFiles(files) {
+    check(Array.isArray(files) && files.length <= MAX_FILES, 'too-large');
+    const sorted = [...files].sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
+    check(sorted.every((file, i) => typeof file?.path === 'string' && Buffer.isBuffer(file.data) && (!i || sorted[i - 1].path !== file.path)), 'path');
+    const contents = sorted.map(file => file.data.toString('base64url'));
+    return encode(describe(sorted.map(file => file.path), contents), contents);
+}
+/** `manifest.yaml` text for the given v1 fields, as canonical JSON. Rejects anything the verifier would not read back. */
+export function skillManifestText(fields) {
+    const text = platformCanonicalJson(fields) + '\n';
+    const parsed = metadata(text);
+    check(isSkillManifest({ ...parsed, files: [{ path: 'SKILL.md', bytes: 1, digest: '0'.repeat(64) },
+            { path: metadataPath, bytes: 1, digest: '0'.repeat(64) }] }), 'manifest');
+    assertSkillText(text);
+    return text;
+}
+async function readDirectory(root, options) {
     check(typeof root === 'string' && root.trim(), 'unreadable');
     const source = resolve(root);
     check((await lstat(source)).isDirectory(), 'link');
@@ -217,6 +258,5 @@ async function packDirectory(root, options) {
         }
     }
     await walk('');
-    const paths = [...entries.keys()].sort(), contents = paths.map(path => entries.get(path));
-    return encode(describe(paths, contents), contents);
+    return entries;
 }

@@ -29,6 +29,12 @@ export const platformTimeoutCliOptions = Object.fromEntries(timeoutOptions.map((
 export const platformTimeoutHelp = timeoutOptions.map(({ flag, env, key }) =>
   `    --${flag} <ms>  ${env} (default ${DEFAULT_PLATFORM_TIMEOUTS[key]} ms)`).join('\n');
 
+/** Personal skill library mode, off unless `CETUS_SKILL_LIBRARY` is 1, true or yes. */
+export function skillLibraryEnabledFromEnv(env: NodeJS.ProcessEnv = process.env): boolean {
+  const value = env.CETUS_SKILL_LIBRARY?.trim().toLowerCase();
+  return value === '1' || value === 'true' || value === 'yes';
+}
+
 export function platformTimeoutValuesFromEnv(env: NodeJS.ProcessEnv): TimeoutValues {
   const values: TimeoutValues = {};
   for (const option of timeoutOptions) values[option.flag] = env[option.env];
@@ -103,7 +109,7 @@ export async function runPlatformCommand(cmd: string, values: PlatformCliOptions
     const uploadKeyFile = process.env.CETUS_APK_UPLOAD_KEY_FILE;
     const apkUploadKey = uploadKeyFile === undefined ? undefined : readFileSync(uploadKeyFile, 'utf8').trim();
     const live = await startPlatform({ ...options, overlayCloud: overlayCloudFromEnv(), pushProvider: pushProviderFromEnv(),
-      webhookPush: { enabled: webhookPushEnabledFromEnv() },
+      webhookPush: { enabled: webhookPushEnabledFromEnv() }, skillLibrary: skillLibraryEnabledFromEnv(),
       signingKey: readFileSync(resolve(keyFile!)), port, timeouts,
       distribution: { root: resolve(dataDir, 'release-catalog'), updatePublicKey: values['update-public-key'], https, apkSignature, apkUploadKey } });
     console.log(JSON.stringify({ host: '127.0.0.1', port: live.port, origin: options.origin, distributionPort: live.distributionPort, timeouts: live.timeouts }));

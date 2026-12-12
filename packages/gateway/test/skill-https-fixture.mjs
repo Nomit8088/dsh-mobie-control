@@ -38,7 +38,7 @@ const currentProgram = { PlatformApi, PlatformSigning, PlatformStore, platformSe
  * `program` swaps in another Gateway build with the same module shape, e.g. an older tracked `lib` for
  * mixed-version and rollback drills. `reopen(program)` closes the store and opens the same files again.
  */
-export async function fixture(t, withNode = false, { program = currentProgram } = {}) {
+export async function fixture(t, withNode = false, { program = currentProgram, skillLibrary = false } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'cetus-skill-https-'));
   const dbPath = join(root, 'data/platform.sqlite'), witnessPath = join(root, 'witness.sqlite');
   let store = new program.PlatformStore({ origin, dbPath, witnessPath, initialize: true });
@@ -53,7 +53,9 @@ export async function fixture(t, withNode = false, { program = currentProgram } 
   let signing = new program.PlatformSigning(store, pemKey);
   signing.initialize();
   let { auth, control } = program.platformServices(store, undefined, signing);
-  let api = new program.PlatformApi(store, auth, control, signing);
+  // Personal library mode is a constructor option; older programs are always built without it.
+  const library = skillLibrary ? [undefined, undefined, undefined, undefined, undefined, { skillLibrary: true }] : [];
+  let api = new program.PlatformApi(store, auth, control, signing, ...library);
   const accountId = platformId('acc_'), hostId = `h_${'1'.repeat(32)}`, deviceId = `d_${'2'.repeat(32)}`;
   const hosts = new Map([[hostId, key()], [`h_${'3'.repeat(32)}`, key()]]);
   const targets = [...hosts.keys()].map(targetId => ({ targetKind: 'host', targetId, accountId }));
@@ -172,7 +174,7 @@ export async function fixture(t, withNode = false, { program = currentProgram } 
       signing = new next.PlatformSigning(store, pemKey);
       signing.initialize();
       ({ auth, control } = next.platformServices(store, undefined, signing));
-      api = new next.PlatformApi(store, auth, control, signing);
+      api = new next.PlatformApi(store, auth, control, signing, ...(next === currentProgram ? library : []));
       Object.assign(result, { store, signing, control, api });
     } };
   return result;

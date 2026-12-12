@@ -1,6 +1,12 @@
 import { type PlatformErrorCode } from './platform.ts';
 import type { SkillSigned } from './skill-sign.ts';
 export declare const CAP_RESOURCES_V1 = "resources/v1";
+/**
+ * Personal library mode. A separate request header that older Gateways ignore. Gateway echoes it only while the mode is on,
+ * and only then serves the `library` channel. Older peers keep every existing path and shape.
+ */
+export declare const CAP_SKILL_LIBRARY_V1 = "resources/library/v1";
+export declare const SKILL_LIBRARY_HEADER = "x-cetus-skill-library";
 export declare const SKILL_MAX_CHUNK_BYTES: number;
 export declare function supportsSkillResources(local: unknown, peer: unknown): boolean;
 export type SkillResourceKind = 'skill' | 'release' | 'candidate' | 'confirmation' | 'delivery' | 'upload' | 'operation' | 'space';
@@ -100,6 +106,17 @@ export interface SkillTrack {
     upstreamReleaseId: string;
     decision: SkillTrackDecision;
 }
+/**
+ * Personal library mode: executors change the manifest and create a release; `bots` are node targets. For a DSH-only skill
+ * a node target only records that this Bot may start it on a computer. It never creates a delivery.
+ */
+export interface SkillKind {
+    skillId: string;
+    executors: SkillManifest['executors'];
+    bots: Extract<SkillTarget, {
+        targetKind: 'node';
+    }>[];
+}
 type Preview = {
     action: 'publish' | 'reject';
     change: {
@@ -120,6 +137,9 @@ type Preview = {
 } | {
     action: 'track';
     change: SkillTrack;
+} | {
+    action: 'kind';
+    change: SkillKind;
 };
 export type SkillReport = Write & {
     deliveryId: string;
@@ -199,6 +219,14 @@ export interface SkillRequestMap {
     track: Edit & SkillTrack & {
         confirmationId: string;
     };
+    kind: Edit & SkillKind & {
+        changeDigest: string;
+        confirmationId: string;
+    };
+    /** Node only. Skills this node's Bots may start on a computer, with the owner's computers that installed them. */
+    inventory: {
+        targetId: string;
+    };
     /** `inspectDeliveryId` re-authorizes one known delivery, including an applied one, without moving the cursor. */
     plan: {
         targetId: string;
@@ -219,8 +247,9 @@ export interface SkillRequestMap {
     };
 }
 export type SkillMethod = keyof SkillRequestMap;
-export type SkillWriteMethod = Exclude<SkillMethod, 'list' | 'diff' | 'plan' | 'download' | 'status'>;
-export type SkillChannel = 'host' | 'node' | 'app' | 'admin';
+export type SkillWriteMethod = Exclude<SkillMethod, 'list' | 'diff' | 'plan' | 'download' | 'status' | 'inventory'>;
+/** `library` is the host identity in personal library mode, on its own path prefix. */
+export type SkillChannel = 'host' | 'node' | 'app' | 'admin' | 'library';
 export declare const SKILL_CHANNEL_METHODS: Record<SkillChannel, readonly SkillMethod[]>;
 export declare function skillMethodForPath(channel: SkillChannel, path: string): SkillMethod | null;
 export declare function isSkillReport(value: unknown): value is SkillReport;
@@ -332,9 +361,14 @@ interface Revision {
     revision: number;
 }
 export interface SkillResponseMap {
+    /**
+     * `library: true` only when personal library mode is on and the request carried the library header.
+     * Clients that cannot read response headers (the Android transport) use this instead of the echo.
+     */
     list: {
         items: SkillSummary[];
         nextCursor?: string;
+        library?: true;
     };
     diff: SkillDiff;
     begin: Revision & {
@@ -385,6 +419,13 @@ export interface SkillResponseMap {
         state: 'adopted';
         releaseId?: string;
     });
+    /** `releaseId` is present only when the executors changed and a new release was published. */
+    kind: Revision & {
+        releaseId?: string;
+    };
+    inventory: {
+        items: SkillInventoryItem[];
+    };
     plan: {
         signedChanges: Exclude<SkillSigned, {
             purpose: 'skill-release';
@@ -404,6 +445,26 @@ export interface SkillResponseMap {
     report: Revision;
     status: SkillStatus;
 }
+/** A skill the node's Bots may start on one of the owner's computers. Status only: no artifact, no host path, no permit. */
+export interface SkillInventoryItem {
+    skillId: string;
+    accountId: string;
+    slug: string;
+    name: string;
+    description: string;
+    version: string;
+    requiredConnectors: string[];
+    bots: {
+        botId: string;
+        spaceId: string;
+    }[];
+    hosts: {
+        hostId: string;
+        installed: boolean;
+    }[];
+}
+export declare const SKILL_MAX_INVENTORY_ITEMS = 200;
+export declare function isSkillInventoryResponse(value: unknown): value is SkillResponseMap['inventory'];
 /** Returned only for `inspectDeliveryId`. Authenticated, unsigned. Signatures still bind the artifact and target. */
 export interface SkillInspection {
     ownerKind: SkillOwnerKind;

@@ -665,6 +665,7 @@ App 与节点协商 `bot/v1/mail-connection` 与握手上下文中的 `mailConne
 - `bot/skill/managed/set` 提交空间、稳定 `skillId`、`enabled` 和 `expectedRevision`。同名只选一个 ID，显式选择优先，其次是个人版。默认选择有歧义时须本人选择。开关修订从 0 开始，同名项共享修订，冲突时重新读取。关闭只影响当前账号、Bot 和空间，保留选择记录以阻止同名回落。
 - 回退与安装一样更新投影。移除分发到达后，节点立即停止投影该项，并在消费端状态中记录墓碑。墓碑中的名称保持保留，目录和按名读取不会回落到同名私有或公共技能，重启后仍然有效，直到恢复后重新安装。
 - 模型目录与 `bot_skill_read` 每次按当前会话、有效策略、授权代次与空间筛选，再按 ID 求依赖闭包。依赖停用、缺失或循环，执行端、平台、资源或连接器不满足时，目录和直接读取都拒绝该项。节点无法确认连接状态时按不可用处理。[投影与权限测试](../../packages/bot-runtime/test/managed-skills.test.mjs)及[握手与修订测试](../../packages/bot-runtime/test/transport-e2e.test.mjs)使用临时合成数据。
+- **Bot 发起、电脑执行（只读状态）。** Gateway 开启[个人技能库模式](../shared/protocol.md#个人技能库模式)后，节点每轮受管同步后调用节点通道 `inventory`，结果只存内存，失败或旧 Gateway 时记为未知并保留上次结果。连接同时协商 `bot/v1/managed-skills` 与 `bot/v1/managed-skills-dispatch` 时，列表追加当前账号、Bot 和空间获准发起的技能行，列出缺少的条件：`connector`（该空间缺所需连接器，`dsh` 由下一项判断）、`dsh-host`（本 Bot 没有分配 DSH 电脑，即账号无 `dshDispatch` 权限、单 Bot 调度开关关闭或策略中无 `dshHosts`）、`not-installed`（分配的电脑都没装）、`unknown`（状态未知）。电脑上的凭据不在此检查。这类行没有开关，写入返回 `permission/denied`，不进入模型目录，不挂工具。真正把任务转给电脑属于[任务调度](../开发设计/Cetus多端智能调度与资源管理/03-DSH能力发现与任务调度.md)，尚未开放。
 
 #### 节点公共与账号私有技能
 

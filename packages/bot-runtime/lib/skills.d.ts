@@ -37,6 +37,8 @@ export interface BotSkillPermissionContext {
     readonly managedSkillSpaceId?: string;
     readonly managedAccess?: () => boolean;
     readonly managedConnector?: (id: string) => boolean;
+    /** The connection negotiated `bot/v1/managed-skills-dispatch`: the managed list also shows read-only dispatch rows. */
+    readonly managedDispatch?: boolean;
 }
 /**
  * Reserved Phase 2 extension point for resolving logical path placeholders

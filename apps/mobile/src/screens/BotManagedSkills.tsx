@@ -14,6 +14,19 @@ const reasons: Record<NonNullable<BotManagedSkillSummary["unavailableReason"]>, 
   conflict: "同名技能冲突", unavailable: "暂不可用",
 };
 
+/** Status lines of a dispatch row: what this Bot still lacks before it could start the skill on a computer. */
+function dispatchLines(skill: BotManagedSkillSummary): string[] {
+  const lines: string[] = [];
+  for (const kind of skill.missing ?? []) {
+    if (kind === "connector") lines.push(`缺连接器 ${skill.missingConnectors?.join("、") ?? ""}`);
+    else if (kind === "dsh-host") lines.push("未分配 DSH 电脑");
+    else if (kind === "not-installed") lines.push(`电脑未安装：${skill.hosts?.map(host => host.name).join("、") ?? ""}`);
+    else lines.push("电脑安装状态未知");
+  }
+  if (skill.hosts?.length) lines.push(`执行电脑 · ${skill.hosts.map(host => `${host.name}（${host.installed ? "已安装" : "未安装"}）`).join("、")}`);
+  return lines;
+}
+
 export function BotManagedSkills({ store, context, refreshTick }: {
   store: BotStore;
   context: BotContextV1;
@@ -41,13 +54,17 @@ export function BotManagedSkills({ store, context, refreshTick }: {
         <Card key={skill.skillId} style={{ gap: metrics.space.xs }}>
           <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm }}>
             <Text style={text(fonts.body, { flex: 1, color: colors.text, weight: "600" })}>{skill.name} · v{skill.version}</Text>
+            {skill.mode === "dispatch" ? <Badge label="Bot 发起、电脑执行" tone="idle" /> : null}
             <Badge label={skill.available ? "可用" : "不可用"} tone={skill.available ? "online" : "idle"} />
-            <CodexSwitch accessibilityLabel={`为 ${active.displayName} 启用受管技能 ${skill.name} ${skill.slug}`}
-              value={skill.enabled} disabled={busy} onValueChange={enabled => void store.refreshManagedSkills(context, { skill, enabled })} />
+            {skill.mode === "dispatch" ? null : (
+              <CodexSwitch accessibilityLabel={`为 ${active.displayName} 启用受管技能 ${skill.name} ${skill.slug}`}
+                value={skill.enabled} disabled={busy} onValueChange={enabled => void store.refreshManagedSkills(context, { skill, enabled })} />
+            )}
           </View>
           <Hint>{skill.slug} · {skill.skillId}</Hint>
           {skill.description ? <Hint>{skill.description}</Hint> : null}
-          {!skill.available ? <Hint>{reasons[skill.unavailableReason ?? (skill.enabled ? "unavailable" : "disabled")]}</Hint> : null}
+          {skill.mode === "dispatch" ? dispatchLines(skill).map(line => <Hint key={line}>{line}</Hint>)
+            : !skill.available ? <Hint>{reasons[skill.unavailableReason ?? (skill.enabled ? "unavailable" : "disabled")]}</Hint> : null}
           {skill.requiredConnectors.length ? <Hint>需连接应用 · {skill.requiredConnectors.join("、")}</Hint> : null}
           {skill.resources.length ? <Hint>需资源 · {skill.resources.join("、")}</Hint> : null}
           {skill.requiresSkills.length ? <Hint>依赖技能 · {skill.requiresSkills.map(id => state.items.find(s => s.skillId === id)?.name ?? id).join("、")}</Hint> : null}
@@ -68,13 +85,15 @@ export function GatewaySkillResources({ store, viewKey }: { store: SkillResource
   if (!accountId || state.status === "idle" || state.status === "unsupported") return null;
   const { busy, confirmation, pendingCheck } = state;
   const locked = busy || !!confirmation || !!pendingCheck;
-  const rows = state.items.map(item => skillResourceRow(item, accountId, state.lifecycle && !pendingCheck));
+  // Personal library mode: only personal skills, no copies, upstream, tracking, version switches or per-target actions.
+  const library = state.library === true;
+  const rows = state.items.map(item => skillResourceRow(item, accountId, state.lifecycle && !pendingCheck, library));
   const summary = confirmation ? skillConfirmationSummary(confirmation.action, confirmation.skillName, confirmation.diff, confirmation.expiresAt) : null;
   return (
     <View style={{ gap: metrics.space.sm }}>
       <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm }}>
-        <Text style={text(fonts.body, { flex: 1, color: colors.text, weight: "600" })}>平台技能</Text>
-        <ActionButton label={busy ? "处理中…" : "刷新平台技能"} size="sm" disabled={busy} onPress={() => void store.refresh()} />
+        <Text style={text(fonts.body, { flex: 1, color: colors.text, weight: "600" })}>{library ? "个人技能库" : "平台技能"}</Text>
+        <ActionButton label={busy ? "处理中…" : library ? "刷新技能库" : "刷新平台技能"} size="sm" disabled={busy} onPress={() => void store.refresh()} />
       </View>
       {state.message ? <Text accessibilityLiveRegion="polite" style={text(fonts.small, { color: colors.danger })}>{state.message}</Text> : null}
       {state.notice ? <Hint accessibilityLiveRegion="polite">{state.notice}</Hint> : null}
@@ -97,7 +116,7 @@ export function GatewaySkillResources({ store, viewKey }: { store: SkillResource
         </Card>
       ) : null}
       {state.status === "loading" ? <Hint>正在读取平台技能…</Hint> : null}
-      {state.status === "ready" && !rows.length ? <Hint>当前账号没有平台技能。</Hint> : null}
+      {state.status === "ready" && !rows.length ? <Hint>{library ? "个人技能库还没有技能。" : "当前账号没有平台技能。"}</Hint> : null}
       {rows.map(row => (
         <Card key={row.skillId} style={{ gap: metrics.space.xs }}>
           <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm }}>

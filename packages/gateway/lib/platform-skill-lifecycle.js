@@ -58,6 +58,25 @@ export class PlatformSkillLifecycle extends PlatformSkills {
         const removed = new Set(this.localRemovals(item.skill_id));
         return JSON.parse(item.targets).filter(target => !removed.has(json(target)));
     }
+    /**
+     * Targets of a rollback or restore. Library: all of the owner's eligible computers plus the recorded node targets, with
+     * unauthorized ones kept as null authorities. `record` stores the full set, `targets` excludes local uninstalls.
+     */
+    redistribution(who, item, now) {
+        if (!this.libraryOwned(who, item)) {
+            const targets = this.reachable(item);
+            return { library: false, record: null, targets, authorities: this.authorities(targets, now) };
+        }
+        const record = this.libraryTargets(item, now), removed = new Set(this.localRemovals(item.skill_id));
+        const targets = record.filter(target => !removed.has(json(target)));
+        return { library: true, record, targets, authorities: this.bindings(targets, now, true) };
+    }
+    redistribute(item, plan, releaseId, now, action = 'install') {
+        if (!plan.library)
+            return this.distribute(item, releaseId, plan.targets, plan.authorities, now, [], action);
+        this.store.db.prepare('UPDATE platform_skills SET targets=? WHERE skill_id=?').run(json(plan.record), item.skill_id);
+        this.distributeLibrary(item, releaseId, plan.targets, plan.authorities, now, [], action);
+    }
     forkFacts(who, request, now) {
         const fork = this.forkCopy(who, request, now);
         return { skillId: fork.skillId, changeDigest: digest(request), diff: { files: [], scopeChanges: [] }, artifacts: fork.artifacts, commit: fork.commit };
@@ -81,7 +100,7 @@ export class PlatformSkillLifecycle extends PlatformSkills {
         const target = this.release(item.skill_id, change.releaseId);
         const manifest = JSON.parse(target.manifest);
         const dependencies = this.checkDependencies(who, item.skill_id, manifest);
-        const targets = this.reachable(item), authorities = this.authorities(targets, now);
+        const plan = this.redistribution(who, item, now), { targets, authorities } = plan;
         const diff = manifestDiff(this.releaseManifest(item.current_release_id), manifest);
         diff.targets = targets;
         if (dependencies.length)
@@ -95,7 +114,7 @@ export class PlatformSkillLifecycle extends PlatformSkills {
                     .run(change.releaseId, manifest.name, manifest.description, item.skill_id);
                 this.store.db.prepare(`UPDATE platform_skill_candidates SET state='conflict' WHERE skill_id=? AND state='pending'`).run(item.skill_id);
                 // Every target gets a new, higher delivery revision. An old delivery of the same release never resumes.
-                this.distribute(item, change.releaseId, targets, authorities, now, [], 'rollback');
+                this.redistribute(item, plan, change.releaseId, now, 'rollback');
                 return { skillId: item.skill_id, revision };
             } };
     }
@@ -135,8 +154,8 @@ export class PlatformSkillLifecycle extends PlatformSkills {
         const restoring = change.action === 'restore';
         requirePlatform(restoring ? item.retired_revision !== null : item.retired_revision === null, 'revision/conflict');
         const removing = this.slots(item.skill_id).filter(slot => slot.action !== 'remove');
-        const reinstall = restoring && item.current_release_id ? this.reachable(item) : [];
-        const authorities = this.authorities(reinstall, now);
+        const plan = restoring && item.current_release_id ? this.redistribution(who, item, now) : null;
+        const reinstall = plan?.targets ?? [], authorities = plan?.authorities ?? [];
         const targets = restoring ? reinstall : removing.map(slot => JSON.parse(slot.scope));
         return { skillId: item.skill_id, artifacts: [], diff: { files: [], scopeChanges: ['targets'], targets },
             changeDigest: digest({ ...base, mode: 'retire', removing: removing.map(slot => slot.delivery_id), authorities }),
@@ -146,8 +165,8 @@ export class PlatformSkillLifecycle extends PlatformSkills {
                     this.store.db.prepare(`UPDATE platform_skill_removals SET restored_at=?,restore_revision=?,restore_actor=?
             WHERE skill_id=? AND mode='retire' AND restored_at IS NULL`).run(now, revision, actor, item.skill_id);
                     this.store.db.prepare('UPDATE platform_skills SET retired_revision=NULL WHERE skill_id=?').run(item.skill_id);
-                    if (reinstall.length)
-                        this.distribute(item, item.current_release_id, reinstall, authorities, now);
+                    if (plan && reinstall.length)
+                        this.redistribute(item, plan, item.current_release_id, now);
                 }
                 else {
                     this.store.db.prepare('UPDATE platform_skills SET retired_revision=? WHERE skill_id=?').run(revision, item.skill_id);

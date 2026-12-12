@@ -97,6 +97,8 @@ export class PlatformControl {
   private readonly onPhoneChanged?: (now: number, accountId: string, registrationId: string, restrictive: boolean, parentOperationId?: string) => void;
   private readonly sessionInventories = new Map<string, SessionInventory>();
   private readonly hostContacts = new Map<string, number>();
+  /** Personal library mode only: runs inside an applied policy ACK, so a newly eligible host gets its owner's skills. */
+  skillHostApplied?: (hostId: string, now: number) => void;
 
   /** Record only authenticated Bridge contact, after the proof transaction commits. */
   noteHostContact(hostId: string, now: number): void {
@@ -1345,6 +1347,7 @@ export class PlatformControl {
       this.writeHost(host);
       const hasDshOwner = this.botDsh.hasAppliedOwner(hostId, now);
       if (hadDshOwner !== hasDshOwner) this.botDsh.refreshNodeForHost(hostId, now, !hasDshOwner);
+      if (ack.status === 'applied') this.skillHostApplied?.(hostId, now);
       this.store.audit(now, 'control.ack', hostId, delivery.operationId, ack.status);
       this.cleanupRevocations(hostId, now);
       return { delivery, ack, operation };
