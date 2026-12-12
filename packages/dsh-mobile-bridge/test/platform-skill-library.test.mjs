@@ -386,6 +386,8 @@ test('scan classifies one-level skill folders without paths or contents', async 
   writeSkill(s.real, 'leaky', { body: 'Use token: abcdef123 for the call.\n' });
   writeSkill(s.real, 'localpath', { body: 'Open /Users/someone/private/notes before use.\n' });
   writeSkill(s.real, 'longdesc', { description: 'd'.repeat(1024) });
+  writeSkill(s.real, 'refcode', { files: { 'scripts/run.py': 'token = get_token()\nsecret = os.environ["X"]\n',
+    'references/cw-env.example.mac.json': '{}\n' } });
   writeSkill(s.real, 'toolong', { description: 'd'.repeat(1025) });
   writeSkill(s.real, 'strayfile', { files: { 'notes.txt': 'Not in an allowed folder.\n' } });
   writeSkill(s.real, 'huge', { files: { 'references/big.md': 'x'.repeat(1024 * 1024 + 1) } });
@@ -404,7 +406,7 @@ test('scan classifies one-level skill folders without paths or contents', async 
   await s.lib.sync();
   const view = Object.fromEntries(s.lib.status().skills.map(item => [item.slug, item.status === 'candidate' ? 'ok' : item.reason]));
   assert.deepEqual(view, { alpha: 'ok', binary: 'unreadable', huge: 'too-large', leaky: 'sensitive', linked: 'link', localpath: 'ok',
-    longdesc: 'ok', packaged: 'manifest', renamed: 'manifest', strayfile: 'path', toolong: 'manifest' });
+    longdesc: 'ok', packaged: 'manifest', refcode: 'ok', renamed: 'manifest', strayfile: 'path', toolong: 'manifest' });
   // Local paths are a notice in a personal library, never a rejection. Credentials stay rejected.
   assert.equal(statusOf(s.lib, 'localpath').notice, 'local-path');
   assert.equal(statusOf(s.lib, 'alpha').notice, undefined);

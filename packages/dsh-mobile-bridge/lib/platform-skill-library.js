@@ -55,7 +55,7 @@ const junk = (name) => name === '.DS_Store' || name === 'Thumbs.db' || name === 
 const localFile = (name) => junk(name) || name === '.gitignore' || /\.py[co]$/.test(name);
 const localDirectory = (name) => name === '__pycache__' || name === '.pytest_cache';
 /** A personal library runs on the owner's own computers: local paths in contents are a notice, not a rejection. */
-const RULES = { localPaths: true };
+const RULES = { localPaths: true, credentialReferences: true };
 const LOCAL = { ignore: localFile, ignoreDirectory: localDirectory, ...RULES };
 const sha = (data) => createHash('sha256').update(data).digest('hex');
 const facts = (files) => files.filter(file => file.path !== MANIFEST)

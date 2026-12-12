@@ -18,6 +18,7 @@ disable-model-invocation: true
 ## 只读与立即同步（直接执行）
 
 - 查看状态：`{"action":"status"}`。关注 `paused`（全部暂停的原因）、`revoked`（本机授权已撤销）、`gateway`（`unsupported` 表示 Gateway 未开启库模式）以及每个技能的 `status` 和 `reason`。
+- 技能状态带 `notice: "local-path"` 表示内容里有本机路径，只是提示，照常同步。
 - 重新扫描：`{"action":"scan"}`。`unmanaged` 的技能留在本机、不纳管，`reason` 为原因类别：`link`、`sensitive`、`path`、`too-large`、`manifest`、`unreadable`。
 - 立即同步：`{"action":"sync"}`。
 - 查看冲突差异：`{"action":"diff","slug":"技能名"}`。结果列出本机和 Gateway 两边相对上次已装版本的文件变化，并给出两份只读副本的位置，可读取它们来比较或合并。不要修改这两个只读副本。

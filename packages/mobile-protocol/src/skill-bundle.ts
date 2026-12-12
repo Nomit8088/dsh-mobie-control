@@ -10,7 +10,15 @@ import { isSkillManifest, SKILL_DIRECTORIES, SKILL_ROOT_FILES, skillCanonicalDig
  * Optional relaxations. `localPaths` accepts local file system paths inside file contents. Only a personal library opts in:
  * its skills run on the owner's own computers. Credentials, metadata and path names keep the strict rules.
  */
-export interface SkillBundleRules { localPaths?: boolean }
+export interface SkillBundleRules {
+  localPaths?: boolean;
+  /**
+   * A credential key followed by a reference instead of a value (a variable, call, environment lookup, placeholder or constant
+   * name), and restricted file names marked `.example`, `.sample` or `.template`, are allowed. Literal values, key material,
+   * inline URL passwords and known token prefixes stay rejected.
+   */
+  credentialReferences?: boolean;
+}
 
 export const MAX_BUNDLE_BYTES = 8 * 1024 * 1024;
 const MAX_FILE = 1024 * 1024, MAX_TOTAL = 5 * MAX_FILE, MAX_FILES = 256;
@@ -66,10 +74,41 @@ function metadata(text: string) {
 const forbiddenName = /^(?:node_modules|__pycache__|cache|env|cw-env|config|settings|credentials?|secrets?|passwords?|tokens?|id_(?:rsa|ed25519|ecdsa|dsa))(?:[._-]|$)|\.(?:pem|key|p12|pfx|jks|keystore|env|pyc|log|sqlite|db|zip|tar|gz|7z|rar|exe|dll)$/i;
 const localPath = /(?:\b[a-z]:[\\/]|\\\\|~\/|file:\/\/|(?:^|[\s"'`(=：:])\/[^/\s]+\/|\/(?:Users|Volumes|home|root|private|tmp|etc|mnt|opt|var|usr|data|storage|media)\/)/i;
 const credential = /-----BEGIN [\w ]*PRIVATE KEY-----|(?:token|password|passwd|secret|api[_-]?key|authorization)["']?\s*[:=]\s*\S|\bBearer\s+\S+|:\/\/[^/:\s]+:[^/\s]+@|\b(?:gh[pousr]_|github_pat_|sk-|AKIA)[\w-]{12,}/i;
+const keyMaterial = /-----BEGIN [\w ]*PRIVATE KEY-----|:\/\/[^/:\s]+:[^/\s]+@|\b(?:gh[pousr]_|github_pat_|sk-|AKIA)[\w-]{12,}/i;
+const keyedValue = /(?:token|password|passwd|secret|api[_-]?key|authorization)["']?\s*(?::|=(?![=>]))\s*(?:["']?(?:Bearer|Basic|Token)\s+)?(\S+)|\bBearer\s+(\S+)/gi;
+const placeholderWord = /^$|^[<{$%]|^(?:x+|\*+|\.+|_+|-+)$|^(?:your|example|placeholder|changeme|redacted|dummy|test|fake|mock|sample)/i;
+const placeholder = { test: (v: string) => placeholderWord.test(v) || /^[A-Z][A-Z0-9_]*$/.test(v) };
+/** True when the value after a credential key refers to something instead of carrying a secret. */
+function credentialReference(raw: string): boolean {
+  if (/^\{[A-Za-z_]\w*\}$/.test(raw.replace(/[,;)\]]+$/, ''))) return /^\{[A-Z_][A-Z0-9_]*\}/.test(raw);
+  const value = raw.replace(/^\(+/, '').replace(/[,;)\]}]+$/, '');
+  // Nothing on this line, e.g. `authorization = (`, or the key used as a variable name, e.g. `"Authorization": authorization`.
+  if (!value || /^(?:[a-z]+_)*(?:token|secret|password|passwd|authorization|api_?key)(?:_[a-z]+)*$/i.test(value)
+    || /^[a-z]+(?:Token|Secret|Password|Authorization|ApiKey)$/.test(value)) return true;
+  const quote = value[0];
+  if (quote === '"' || quote === "'" || quote === '`') {
+    const end = value.indexOf(quote, 1);
+    return placeholder.test(end > 0 ? value.slice(1, end) : value.slice(1));
+  }
+  if (/^(?:process\.env|os\.environ|os\.getenv|getenv\(|env\.|\$|\{\{|<|%\()/.test(value)) return true;
+  if (/^(?:None|null|undefined|nil|true|false|self|this)$/.test(value) || /^[A-Z][A-Z0-9_]*$/.test(value)) return true;
+  // A member access, index or call, e.g. `get_token()`, `self.api_key`, `headers.get("x")`.
+  if (/^[A-Za-z_$][\w$]*(?:\??\.[A-Za-z_$][\w$]*|\[[^\]]*\]?|\(.*)+$/.test(value)) return true;
+  // A plain variable name such as `token`, `jump_secret` or `jumpSecret`. A long all-lowercase word reads as a literal.
+  if (/^(?:x+|\*+)$/i.test(value)) return true;
+  if (!/^[a-z_][A-Za-z_]*\d{0,2}$/.test(value) || value.length < 3 || value.length > 40) return false;
+  return value.includes('_') || /[a-z][A-Z]/.test(value) || value.length <= 10;
+}
+function credentialText(text: string, rules: SkillBundleRules): boolean {
+  if (!rules.credentialReferences) return credential.test(text);
+  if (keyMaterial.test(text)) return true;
+  for (const match of text.matchAll(keyedValue)) if (!credentialReference(match[1] ?? match[2] ?? '')) return true;
+  return false;
+}
 export function assertSkillText(text: string, rules: SkillBundleRules = {}): void {
   check(typeof text === 'string' && !/[\x00-\x08\x0b-\x0c\x0e-\x1f\x7f]/.test(text), 'content');
   const normalized = text.normalize('NFKC');
-  check((rules.localPaths === true || !localPath.test(normalized)) && !credential.test(normalized), 'sensitive');
+  check((rules.localPaths === true || !localPath.test(normalized)) && !credentialText(normalized, rules), 'sensitive');
 }
 /** Whether text contains a local file system path under the strict rule. For notices only. */
 export function skillTextHasLocalPath(text: string): boolean {
@@ -81,7 +120,8 @@ function textFile(data: Buffer, rules: SkillBundleRules = {}) {
   assertSkillText(text, rules);
   return text;
 }
-function safePath(path: string, directory: boolean) {
+const exampleName = /\.(?:example|sample|template)(?:\.|$)/i;
+function safePath(path: string, directory: boolean, rules: SkillBundleRules = {}) {
   check(Buffer.byteLength(path) <= 240 && path.normalize('NFC') === path, 'path');
   const parts = path.split('/');
   check(parts.length <= 8, 'path');
@@ -90,7 +130,7 @@ function safePath(path: string, directory: boolean) {
   for (const segment of parts) {
     const part = segment.normalize('NFKC');
     assertSkillText(part);
-    check(!forbiddenName.test(part), 'sensitive');
+    check(!forbiddenName.test(part) || (rules.credentialReferences === true && exampleName.test(part)), 'sensitive');
     check(part && part.trim() === part && !part.startsWith('.') && !part.endsWith('.')
       && !/[/\\:\p{Cc}\p{Cs}\p{Cf}<>"|?*]/u.test(part) && !/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(part), 'path');
   }
@@ -110,7 +150,7 @@ function describe(paths: string[], contents: string[], rules: SkillBundleRules =
   const names = new Map<string, string>();
   let total = 0, fields: Record<string, unknown> | undefined;
   const files = paths.map((path, i) => {
-    safePath(path, false);
+    safePath(path, false, rules);
     let prefix = '';
     for (const part of path.split('/')) {
       prefix += '/' + part;
@@ -196,7 +236,7 @@ export async function readSkillDirectory(root: string, options: SkillPackOptions
     const entries = await readDirectory(root, options);
     return [...entries.keys()].sort().map(path => {
       const data = Buffer.from(entries.get(path)!, 'base64url');
-      safePath(path, false);
+      safePath(path, false, options);
       check(data.length <= limit(path), 'too-large');
       textFile(data, options);
       return { path, data };
@@ -241,7 +281,7 @@ async function readDirectory(root: string, options: SkillPackOptions): Promise<M
       if (!entry.isDirectory() && !entry.isSymbolicLink() && options.ignore?.(name)) continue;
       if (entry.isDirectory() && options.ignoreDirectory?.(name)) continue;
       check(!entry.isSymbolicLink(), 'link');
-      safePath(path, entry.isDirectory());
+      safePath(path, entry.isDirectory(), options);
       if (entry.isDirectory()) {
         await walk(path);
         continue;

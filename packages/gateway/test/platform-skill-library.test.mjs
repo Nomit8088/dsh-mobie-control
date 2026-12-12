@@ -287,6 +287,11 @@ test('library package rules: agents/, assets/, README.md and local paths publish
   const plain = await strict.upload(strict.hostA, { slug: 'plain', files: { 'README.md': 'Readme\n', 'agents/a.yaml': 'x: 1\n' } });
   assert.equal(plain.state, 'pending');
   await assert.rejects(strict.upload(strict.hostA, { slug: 'leaky', body: 'Run from /Volumes/EXT/tool\n', rules: local }), invalid);
+  // Credential references and example file names: library mode only. Literal values stay refused.
+  const refs = { localPaths: true, credentialReferences: true };
+  const coded = { 'scripts/run.py': 'token = get_token()\n', 'references/cw-env.example.json': '{}\n' };
+  assert.equal((await f.upload(f.hostA, { slug: 'coded', files: coded, rules: refs })).state, 'published');
+  await assert.rejects(strict.upload(strict.hostA, { slug: 'coded', files: coded, rules: refs }), invalid);
 });
 
 test('identical content is already published and a stale concurrent edit stays as a retrievable conflict', async t => {

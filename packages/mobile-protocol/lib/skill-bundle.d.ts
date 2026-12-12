@@ -5,6 +5,12 @@ import { type SkillManifest } from './skill-resources.ts';
  */
 export interface SkillBundleRules {
     localPaths?: boolean;
+    /**
+     * A credential key followed by a reference instead of a value (a variable, call, environment lookup, placeholder or constant
+     * name), and restricted file names marked `.example`, `.sample` or `.template`, are allowed. Literal values, key material,
+     * inline URL passwords and known token prefixes stay rejected.
+     */
+    credentialReferences?: boolean;
 }
 export declare const MAX_BUNDLE_BYTES: number;
 /** Redacted rejection class. Never carries a path, name or file content. */

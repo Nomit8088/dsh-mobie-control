@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import * as p from '../src/index.ts';
-import { packSkillFiles, readSkillDirectory, skillManifestText, skillTextHasLocalPath, unpackSkillBundle, verifySkillBundle } from '../src/skill-bundle.ts';
+import { assertSkillText, packSkillFiles, readSkillDirectory, skillManifestText, skillTextHasLocalPath, unpackSkillBundle, verifySkillBundle } from '../src/skill-bundle.ts';
 
 const id = kind => `${kind}_${'a'.repeat(32)}`;
 const accountId = `acc_${'A'.repeat(22)}`;
@@ -223,6 +223,35 @@ test('local paths in file contents are allowed only when the caller opts in; cre
   // The file predicate never skips a directory.
   assert.equal(await reason(readSkillDirectory(cached, { ignore: name => name === '.gitignore' || name.endsWith('.pyc') || name === '__pycache__' })), 'sensitive');
   assert.deepEqual(kept.map(f => f.path), ['SKILL.md', 'scripts/a.py']);
+});
+
+test('credential references pass only with the library rule; literal values, key material and inline passwords never do', async t => {
+  const relaxed = { credentialReferences: true };
+  const references = ['token = get_token()', 'secret=os.environ["JUMP_SECRET"]', "token: '<token>'", 'token: "${DEVOPS_TOKEN}"',
+    'password=PASSWORD', 'token: ""', 'authorization: headers.get("x")', 'Authorization: Bearer ${token}', 'api_key = self.api_key',
+    'token=token,', '"token": process.env.CTEAM_TOKEN', 'secret: {{ vault_secret }}', 'token=None', 'token: xxx',
+    'token: "your-token"', 'secret: "fake-secret-1"', 'headers = {"Authorization": "Bearer <token>"}',
+    'X-DEVOPS-ACCESS-TOKEN: {DEVOPS_ACCESS_TOKEN}', '.map(token => {', 'if (token == expected)', 'authorization = (', '"Authorization": authorization,', 'secret = jump_secret'];
+  for (const text of references) {
+    assert.throws(() => assertSkillText(text), e => e.reason === 'sensitive', text);
+    assert.doesNotThrow(() => assertSkillText(text, relaxed), text);
+  }
+  const literals = ['token: "abcdef123456"', 'token: abc123def456', 'password = "hunter2"', "secret='s3cr3t-value'",
+    'Authorization: Bearer abcdefghijkl0123', 'https://user:pass@example.com/x', 'ghp_abcdefghijklmnopqrstu', 'sk-abcdefghijklmnop',
+    '-----BEGIN OPENSSH PRIVATE KEY-----', 'token=a1', 'token: token-9f8e7d6c5b', 'token: abcdefabcdef', 'Bearer abcdefghijklmnop', 'token = {"a": "b1c2d3e4"}', 'token: {abc123def}', 'token: mysecrettoken', 'token: tokenvalueabc'];
+  for (const text of literals) assert.throws(() => assertSkillText(text, relaxed), e => e.reason === 'sensitive', text);
+  // Example configuration files may carry a restricted name only with the library rule.
+  const reason = async (files, rules) => { try { await readSkillDirectory(await folder(t, files), rules); return 'ok'; } catch (e) { return e.reason; } };
+  const example = { 'SKILL.md': '# A\n', 'references/cw-env.example.mac.json': '{}\n' };
+  assert.equal(await reason(example), 'sensitive');
+  assert.equal(await reason(example, relaxed), 'ok');
+  assert.equal(await reason({ 'SKILL.md': '# A\n', 'references/cw-env.json': '{}\n' }, relaxed), 'sensitive');
+  assert.equal(await reason({ 'SKILL.md': '# A\n', 'references/id_rsa.sample': 'x\n' }, relaxed), 'ok');
+  assert.equal(await reason({ 'SKILL.md': '# A\n', 'references/key.pem': 'x\n' }, relaxed), 'sensitive');
+  const files = await readSkillDirectory(await folder(t, { ...example, 'SKILL.md': 'token = get_token()\n' }), relaxed);
+  const bundle = packSkillFiles([...files, { path: 'manifest.yaml', data: Buffer.from(skillManifestText(fields)) }], relaxed);
+  assert.throws(() => verifySkillBundle(bundle), e => e.reason === 'sensitive');
+  assert.ok(verifySkillBundle(bundle, relaxed));
 });
 
 test('directory reads keep the package rules: links, paths, sensitive text and a missing manifest are rejected', async t => {

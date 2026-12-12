@@ -68,7 +68,7 @@ export class PlatformSkills {
   constructor(store: ControlStore, signing: PlatformSigning, options: SkillLibraryOptions = {}) {
     this.store = store; this.signing = signing; this.library = options.library === true;
     // A personal library runs only on the owner's computers: local paths in contents are allowed there.
-    this.files = new SkillFiles(store.db.location()!, this.library ? { localPaths: true } : {});
+    this.files = new SkillFiles(store.db.location()!, this.library ? { localPaths: true, credentialReferences: true } : {});
   }
 
   protected item(who: Subject, skillId: string, minimum: SkillRole = 'use') {
