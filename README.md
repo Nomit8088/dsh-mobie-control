@@ -55,7 +55,7 @@ Cetus 是一个面向 DSH 工作台和个人 Bot 的 Android 客户端。你可�
 
 ### 管理员 Mac 电脑控制
 
-在单独启用 Mac 控制的部署上，获授权的管理员可通过 Bot 查询宿主配置、执行受授权策略约束的本机命令，并让 Bot 在专用虚拟副屏操作。App 可实时观看副屏，切换人工接管、交还 Bot 或急停。会话控制通过 Bot 节点与宿主的回环连接，手机上的屏幕流经 Tailnet 直连 Mac 守护进程。[使用步骤](docs/app/usage.md#mac-mini-电脑控制与实时屏幕仅-admin) · [Mac 控制架构与验收](docs/bot/mac-computer.md)
+在单独启用 Mac 控制的部署上，获授权的管理员可通过 Bot 查询宿主配置、执行受授权策略约束的本机命令，并让 Bot 在专用虚拟副屏操作。Mac 安装 Google Chrome 并更新守护进程和 Bot 节点后，网页交互可使用按账号和 Bot 隔离的后台实例。App 可切换专属 Chrome 页面与副屏画面，人工接管、交还 Bot 或急停。会话控制通过 Bot 节点与宿主的回环连接，手机上的屏幕流经 Tailnet 直连 Mac 守护进程。[使用步骤](docs/app/usage.md#mac-mini-电脑控制与实时屏幕仅-admin) · [Mac 控制架构与验收](docs/bot/mac-computer.md)
 
 ## 系统架构
 

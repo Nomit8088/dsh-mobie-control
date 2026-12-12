@@ -28,6 +28,22 @@ struct HelperError: Error {
     }
 }
 
+// release_modifiers is also the emergency stop signal for pending native input.
+final class NativeCancellation {
+    private let lock = NSLock()
+    private var generation: UInt64 = 0
+
+    func ticket() -> UInt64 { lock.withLock { generation } }
+    func cancel() { lock.withLock { generation &+= 1 } }
+
+    func perform(_ ticket: UInt64, _ body: () -> Void) throws {
+        try lock.withLock {
+            guard ticket == generation else { throw HelperError("computer/unavailable", "Native input cancelled") }
+            body()
+        }
+    }
+}
+
 struct HelperConfig {
     let socketPath: String
     let primaryWidth: Int
@@ -457,10 +473,7 @@ final class StatusInspector {
             let ownerName = (entry[kCGWindowOwnerName as String] as? String) ?? pidMap[pid]?.name ?? ""
             let bundleId = pidMap[pid]?.bundleId ?? ""
             let windowId = (entry[kCGWindowNumber as String] as? NSNumber)?.intValue ?? 0
-            var title = (entry[kCGWindowName as String] as? String) ?? ""
-            if title.isEmpty && AXIsProcessTrusted() {
-                title = WindowManager.readFocusedWindowTitle(pid: pid) ?? ""
-            }
+            let title = (entry[kCGWindowName as String] as? String) ?? ""
             windows.append([
                 "windowId": windowId,
                 "pid": pid,
@@ -510,271 +523,199 @@ final class WindowManager {
         self.displays = displays
     }
 
-    static func readFocusedWindowTitle(pid: pid_t) -> String? {
-        let appEl = AXUIElementCreateApplication(pid)
-        var focusedRef: CFTypeRef?
-        if AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute as CFString, &focusedRef) == .success,
-           let win = focusedRef {
-            var titleRef: CFTypeRef?
-            if AXUIElementCopyAttributeValue(win as! AXUIElement, kAXTitleAttribute as CFString, &titleRef) == .success,
-               let title = titleRef as? String, !title.isEmpty {
-                return title
-            }
-        }
-        return nil
+    private struct Window {
+        let app: NSRunningApplication
+        let element: AXUIElement
+        let id: NativeWindowID
+        let frame: CGRect
     }
 
-    func openOrFocusApp(
-        appName: String?,
-        bundleId: String?,
-        urlString: String?,
-        moveToBotDisplay: Bool
-    ) throws -> [String: Any] {
-        var targetApp: NSRunningApplication?
-        var resolvedBundleId = bundleId ?? ""
-        var resolvedName = appName ?? ""
+    // Accessed only on the serial native RPC queue. Never reconstruct ownership
+    // from names, foreground state, or windows discovered after a helper restart.
+    let cancellation = NativeCancellation()
+    private var owned = [String: Window]()
+    private var selected: String?
+    private let denied = HelperError("computer/blocked-app", "Cannot verify an isolated Bot window on the secondary display")
 
-        // 1. Check already-running applications first.
-        let findRunning: () -> NSRunningApplication? = {
-            let running = NSWorkspace.shared.runningApplications
-            if let bid = bundleId, !bid.isEmpty {
-                if let match = running.first(where: { $0.bundleIdentifier?.caseInsensitiveCompare(bid) == .orderedSame }) {
-                    return match
-                }
-            }
-            if let name = appName, !name.isEmpty {
-                if let match = running.first(where: { $0.localizedName?.caseInsensitiveCompare(name) == .orderedSame }) {
-                    return match
-                }
-            }
-            return nil
+    private var currentTicket: UInt64 = 0
+
+    func beginAction(_ ticket: UInt64) throws {
+        try cancellation.perform(ticket) { currentTicket = ticket }
+    }
+
+    private func checkedDisplay() throws -> CGRect {
+        try cancellation.perform(currentTicket) {}
+        let id = displays.botDisplayID
+        let bounds = displays.botBounds()
+        let active = DisplayManager.activeDisplayIDs()
+        guard displays.virtualReady, active.contains(id), id != CGMainDisplayID(), id != displays.primaryDisplayID,
+              CGDisplayIsInMirrorSet(id) == 0, !bounds.isEmpty,
+              active.allSatisfy({ $0 == id || !bounds.intersects(CGDisplayBounds($0)) }),
+              AXIsProcessTrusted(), CGPreflightScreenCaptureAccess() else { throw denied }
+        return bounds
+    }
+
+    private func attribute(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success else { return nil }
+        return value
+    }
+
+    // Require agreement between AX and WindowServer. Multiple windows, sheets,
+    // restored documents and ambiguous AX/CG associations are not safe targets.
+    private func inspect(_ app: NSRunningApplication) -> Window? {
+        let pid = app.processIdentifier
+        guard pid > 0, !app.isTerminated, let launch = app.launchDate,
+              let live = NSRunningApplication(processIdentifier: pid), live.isEqual(app), live.launchDate == launch,
+              let list = attribute(AXUIElementCreateApplication(pid), kAXWindowsAttribute) as? [AXUIElement],
+              list.count == 1, let win = list.first,
+              attribute(win, kAXSubroleAttribute) as? String == kAXStandardWindowSubrole,
+              (attribute(win, kAXDocumentAttribute) as? String ?? "").isEmpty,
+              let pos = attribute(win, kAXPositionAttribute), CFGetTypeID(pos) == AXValueGetTypeID(),
+              let size = attribute(win, kAXSizeAttribute), CFGetTypeID(size) == AXValueGetTypeID(),
+              let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]
+        else { return nil }
+        var origin = CGPoint.zero, dimensions = CGSize.zero
+        var owner: pid_t = 0
+        guard AXUIElementGetPid(win, &owner) == .success, owner == pid,
+              AXValueGetValue(pos as! AXValue, .cgPoint, &origin), AXValueGetValue(size as! AXValue, .cgSize, &dimensions) else { return nil }
+        let frame = CGRect(origin: origin, size: dimensions)
+        let windows = rows.filter { $0[kCGWindowOwnerPID as String] as? pid_t == pid && $0[kCGWindowLayer as String] as? Int == 0 }
+        guard windows.count == 1, let row = windows.first,
+              let number = row[kCGWindowNumber as String] as? CGWindowID,
+              let rect = row[kCGWindowBounds as String] as? NSDictionary,
+              CGRect(dictionaryRepresentation: rect) == frame else { return nil }
+        return Window(app: app, element: win, id: NativeWindowID(pid: pid, launch: launch, number: number), frame: frame)
+    }
+
+    private func verified(_ window: Window, at point: CGPoint? = nil) throws -> Window {
+        let display = try checkedDisplay()
+        guard let live = inspect(window.app),
+              window.id.accepts(current: live.id, sameElement: CFEqual(window.element, live.element),
+                                frame: live.frame, display: display, point: point) else {
+            owned = owned.filter { $0.value.id != window.id }
+            throw denied
         }
+        return live
+    }
 
-        targetApp = Thread.isMainThread ? findRunning() : DispatchQueue.main.sync(execute: findRunning)
+    func openOrFocusApp(appName: String?, bundleId: String?, urlString: String?, moveToBotDisplay: Bool,
+                        allowLaunch: Bool) throws -> [String: Any] {
+        selected = nil
+        guard let spec = NativeApplication.resolve(name: appName, bundle: bundleId, url: urlString, move: moveToBotDisplay),
+              Bundle(url: spec.url)?.bundleIdentifier == spec.bundle else {
+            throw HelperError("computer/blocked-app", "Unsupported native app or URL. Use the isolated headless browser for web tasks.")
+        }
+        let display = try checkedDisplay()
+        let window: Window
+        if let old = owned[spec.bundle], !old.app.isTerminated {
+            window = try verified(old)
+        } else {
+            guard allowLaunch else { throw denied }
+            window = try launch(spec, display: display)
+            owned[spec.bundle] = window
+        }
+        selected = spec.bundle
+        let frame = window.frame
+        return ["ok": true, "bundleId": spec.bundle, "app": spec.name, "pid": window.id.pid,
+                "movedToBotDisplay": true, "window": ["x": frame.minX - display.minX, "y": frame.minY - display.minY,
+                "width": frame.width, "height": frame.height, "title": attribute(window.element, kAXTitleAttribute) as? String ?? ""]]
+    }
 
-        // 2. Launch application if not already running (or open URL with app).
-        let appURL = resolveApplicationURL(appName: appName, bundleId: bundleId)
-        if let urlStr = urlString, !urlStr.isEmpty, let targetURL = URL(string: urlStr) {
-            if let appURL = appURL {
-                let sem = DispatchSemaphore(value: 0)
-                var launched: NSRunningApplication?
-                var launchErr: Error?
-                DispatchQueue.main.async {
-                    let cfg = NSWorkspace.OpenConfiguration()
-                    cfg.activates = true
-                    NSWorkspace.shared.open([targetURL], withApplicationAt: appURL, configuration: cfg) { app, err in
-                        launched = app
-                        launchErr = err
-                        sem.signal()
-                    }
-                }
-                _ = sem.wait(timeout: .now() + 8.0)
-                if let err = launchErr {
-                    throw HelperError("computer/unavailable", "Failed to open URL in application: \(err.localizedDescription)")
-                }
-                if let app = launched { targetApp = app }
+    private func launch(_ spec: NativeApplication, display: CGRect) throws -> Window {
+        let running = DispatchQueue.main.sync { NSWorkspace.shared.runningApplications }
+        guard !running.contains(where: { $0.bundleIdentifier == spec.bundle }) else { throw denied }
+        let existing = Set(running.map(\.processIdentifier))
+        let start = Date()
+        let semaphore = DispatchSemaphore(value: 0)
+        var launched: NSRunningApplication?
+        DispatchQueue.main.async {
+            let config = NSWorkspace.OpenConfiguration()
+            config.activates = false
+            config.createsNewApplicationInstance = true
+            config.addsToRecentItems = false
+            config.promptsUserIfNeeded = false
+            config.arguments = ["-ApplePersistenceIgnoreState", "YES"]
+            NSWorkspace.shared.openApplication(at: spec.url, configuration: config) { app, error in
+                if error == nil { launched = app }
+                semaphore.signal()
+            }
+        }
+        guard semaphore.wait(timeout: .now() + 6) == .success, let app = launched,
+              app.bundleIdentifier == spec.bundle, app.bundleURL?.path == spec.url.path else { throw denied }
+        let deadline = Date().addingTimeInterval(2.5)
+        while Date() < deadline {
+            guard let candidate = inspect(app) else { usleep(80_000); continue }
+            guard candidate.id.isFresh(start: start, existing: existing), try checkedDisplay() == display else { throw denied }
+            // Position this new window once. Never move it back if the user takes it away.
+            var size = CGSize(width: min(candidate.frame.width, display.width - 40), height: min(candidate.frame.height, display.height - 80))
+            var pos = CGPoint(x: display.minX + 20, y: display.minY + 45)
+            if size != candidate.frame.size, let value = AXValueCreate(.cgSize, &size) {
+                guard AXUIElementSetAttributeValue(candidate.element, kAXSizeAttribute as CFString, value) == .success else { throw denied }
+            }
+            guard let value = AXValueCreate(.cgPoint, &pos),
+                  AXUIElementSetAttributeValue(candidate.element, kAXPositionAttribute as CFString, value) == .success else { throw denied }
+            usleep(100_000)
+            return try verified(candidate)
+        }
+        throw denied
+    }
+
+    private func hitWindow(_ point: CGPoint) throws -> CFTypeRef {
+        var hit: AXUIElement?
+        guard AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(point.x), Float(point.y), &hit) == .success,
+              let hit else { throw denied }
+        if attribute(hit, kAXRoleAttribute) as? String == kAXWindowRole { return hit }
+        guard let parent = attribute(hit, kAXWindowAttribute) else { throw denied }
+        return parent
+    }
+
+    // Pin the entire operation to one instance and recheck every event.
+    func sender(at point: CGPoint? = nil, end: CGPoint? = nil, select: Bool = false) throws -> (CGEvent) throws -> Void {
+        let window: Window
+        var selection: String?
+        if let point {
+            if select { selected = nil }
+            let hit = try hitWindow(point)
+            guard let (bundle, candidate) = owned.first(where: { CFEqual(hit, $0.value.element) }) else { throw denied }
+            window = try verified(candidate, at: point)
+            if let end {
+                guard window.frame.contains(end), CFEqual(try hitWindow(end), window.element) else { throw denied }
+            }
+            if select { selection = bundle }
+        } else {
+            guard let key = selected, let candidate = owned[key] else { throw denied }
+            window = try verified(candidate)
+        }
+        let ticket = currentTicket
+        return { [self] event in
+            let location = point == nil ? nil : event.location
+            let target = try verified(window, at: location)
+            if let location {
+                guard CFEqual(try hitWindow(location), target.element) else { throw denied }
+                event.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(target.id.number))
+                event.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(target.id.number))
             } else {
-                let opened = DispatchQueue.main.sync { NSWorkspace.shared.open(targetURL) }
-                if !opened {
-                    throw HelperError("computer/unavailable", "Failed to open URL: \(urlStr)")
-                }
+                guard let focused = attribute(AXUIElementCreateApplication(target.id.pid), kAXFocusedWindowAttribute),
+                      CFEqual(focused, target.element) else { throw denied }
             }
-        } else if targetApp == nil {
-            guard let appURL = appURL else {
-                throw HelperError("computer/invalid-argument", "Application not found: \(bundleId ?? appName ?? "(empty)")")
-            }
-            let sem = DispatchSemaphore(value: 0)
-            var launched: NSRunningApplication?
-            var launchErr: Error?
-            DispatchQueue.main.async {
-                let cfg = NSWorkspace.OpenConfiguration()
-                cfg.activates = true
-                NSWorkspace.shared.openApplication(at: appURL, configuration: cfg) { app, err in
-                    launched = app
-                    launchErr = err
-                    sem.signal()
-                }
-            }
-            _ = sem.wait(timeout: .now() + 8.0)
-            if let err = launchErr {
-                throw HelperError("computer/unavailable", "Failed to launch application: \(err.localizedDescription)")
-            }
-            targetApp = launched
-        } else if let existing = targetApp {
-            DispatchQueue.main.sync {
-                existing.unhide()
-                _ = existing.activate(options: [.activateAllWindows])
+            try cancellation.perform(ticket) {
+                event.postToPid(target.id.pid)
+                if let selection { selected = selection }
             }
         }
-
-        if let app = targetApp {
-            resolvedBundleId = app.bundleIdentifier ?? resolvedBundleId
-            resolvedName = app.localizedName ?? resolvedName
-        }
-
-        var moved = false
-        var windowBoundsInfo: [String: Any]?
-        if moveToBotDisplay, let app = targetApp, displays.virtualReady {
-            // Poll briefly for standard window creation after app launch/activation.
-            let deadline = Date().addingTimeInterval(2.5)
-            while Date() < deadline {
-                if let info = moveAppWindowToBotDisplay(pid: app.processIdentifier) {
-                    moved = true
-                    windowBoundsInfo = info
-                    break
-                }
-                usleep(120_000)
-            }
-        }
-
-        var out: [String: Any] = [
-            "ok": true,
-            "bundleId": resolvedBundleId,
-            "app": resolvedName,
-            "pid": targetApp?.processIdentifier ?? 0,
-            "movedToBotDisplay": moved,
-        ]
-        if let wb = windowBoundsInfo {
-            out["window"] = wb
-        }
-        return out
-    }
-
-    private func resolveApplicationURL(appName: String?, bundleId: String?) -> URL? {
-        if let bid = bundleId, !bid.isEmpty {
-            if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bid) {
-                return url
-            }
-        }
-        guard let rawName = appName, !rawName.isEmpty else {
-            return nil
-        }
-        let cleaned = rawName.hasSuffix(".app") ? rawName : "\(rawName).app"
-        let roots = [
-            "/Applications",
-            "/System/Applications",
-            "/System/Applications/Utilities",
-            (NSHomeDirectory() as NSString).appendingPathComponent("Applications"),
-        ]
-        let fm = FileManager.default
-        for root in roots {
-            let candidate = (root as NSString).appendingPathComponent(cleaned)
-            if fm.fileExists(atPath: candidate) {
-                return URL(fileURLWithPath: candidate)
-            }
-        }
-        return nil
-    }
-
-    func moveAppWindowToBotDisplay(pid: pid_t) -> [String: Any]? {
-        guard AXIsProcessTrusted() else { return nil }
-        let bBounds = displays.botBounds()
-        guard bBounds.width > 0, bBounds.height > 0 else { return nil }
-
-        let appEl = AXUIElementCreateApplication(pid)
-        guard let window = selectTargetWindow(appElement: appEl) else {
-            return nil
-        }
-
-        // Compute target size fitting comfortably inside Bot display.
-        var currentSize = CGSize(width: min(1200, bBounds.width - 40), height: min(740, bBounds.height - 40))
-        var sizeRef: CFTypeRef?
-        if AXUIElementCopyAttributeValue(window, kAXSizeAttribute as CFString, &sizeRef) == .success,
-           let val = sizeRef, CFGetTypeID(val) == AXValueGetTypeID() {
-            var s = CGSize.zero
-            if AXValueGetValue(val as! AXValue, .cgSize, &s), s.width > 100, s.height > 100 {
-                currentSize = CGSize(
-                    width: min(s.width, bBounds.width - 20),
-                    height: min(s.height, bBounds.height - 30)
-                )
-            }
-        }
-
-        var targetPos = CGPoint(
-            x: bBounds.origin.x + max(10, floor((bBounds.width - currentSize.width) / 2.0)),
-            y: bBounds.origin.y + max(25, floor((bBounds.height - currentSize.height) / 2.0))
-        )
-        var targetSize = currentSize
-
-        // Set position -> size -> position again (some macOS apps constrain size against previous screen before move).
-        if let posVal = AXValueCreate(.cgPoint, &targetPos) {
-            AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, posVal)
-        }
-        if let sizeVal = AXValueCreate(.cgSize, &targetSize) {
-            AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, sizeVal)
-        }
-        if let posVal = AXValueCreate(.cgPoint, &targetPos) {
-            AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, posVal)
-        }
-        AXUIElementPerformAction(window, kAXRaiseAction as CFString)
-
-        // Read back actual frame.
-        var actualPos = targetPos
-        var actualSize = targetSize
-        var posRead: CFTypeRef?
-        if AXUIElementCopyAttributeValue(window, kAXPositionAttribute as CFString, &posRead) == .success,
-           let val = posRead, CFGetTypeID(val) == AXValueGetTypeID() {
-            AXValueGetValue(val as! AXValue, .cgPoint, &actualPos)
-        }
-        var sizeRead: CFTypeRef?
-        if AXUIElementCopyAttributeValue(window, kAXSizeAttribute as CFString, &sizeRead) == .success,
-           let val = sizeRead, CFGetTypeID(val) == AXValueGetTypeID() {
-            AXValueGetValue(val as! AXValue, .cgSize, &actualSize)
-        }
-        var title = ""
-        var titleRead: CFTypeRef?
-        if AXUIElementCopyAttributeValue(window, kAXTitleAttribute as CFString, &titleRead) == .success,
-           let t = titleRead as? String {
-            title = t
-        }
-
-        return [
-            "title": String(title.prefix(200)),
-            "x": Int(round(actualPos.x - bBounds.origin.x)),
-            "y": Int(round(actualPos.y - bBounds.origin.y)),
-            "width": Int(round(actualSize.width)),
-            "height": Int(round(actualSize.height)),
-        ]
-    }
-
-    private func selectTargetWindow(appElement: AXUIElement) -> AXUIElement? {
-        var focusedRef: CFTypeRef?
-        if AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &focusedRef) == .success,
-           let win = focusedRef {
-            return (win as! AXUIElement)
-        }
-        var mainRef: CFTypeRef?
-        if AXUIElementCopyAttributeValue(appElement, kAXMainWindowAttribute as CFString, &mainRef) == .success,
-           let win = mainRef {
-            return (win as! AXUIElement)
-        }
-        var windowsRef: CFTypeRef?
-        if AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &windowsRef) == .success,
-           let list = windowsRef as? [AXUIElement], !list.isEmpty {
-            for win in list {
-                var subroleRef: CFTypeRef?
-                if AXUIElementCopyAttributeValue(win, kAXSubroleAttribute as CFString, &subroleRef) == .success,
-                   let subrole = subroleRef as? String, subrole == (kAXStandardWindowSubrole as String) {
-                    return win
-                }
-            }
-            return list[0]
-        }
-        return nil
     }
 }
 
-// MARK: - Input Manager (CGEvent Mouse/Keyboard, Dual-Mode Chinese Input, Cursor Restore, E-Stop)
+// MARK: - Process-directed input (shared by Bot and human takeover)
 
 final class InputManager {
     private let displays: DisplayManager
-    private let lock = NSLock()
-    private var lastSyntheticEndUptime: TimeInterval = 0
-    private var lastRealHumanUptime: TimeInterval = 0
-    private var lastRestoredCursor: CGPoint?
+    private let windows: WindowManager
 
-    init(displays: DisplayManager) {
+    init(displays: DisplayManager, windows: WindowManager) {
         self.displays = displays
+        self.windows = windows
     }
 
     struct HidIdleSnapshot {
@@ -796,428 +737,107 @@ final class InputManager {
             rawMin = 3600.0
         }
 
-        let now = ProcessInfo.processInfo.systemUptime
-        let lastHidUptime = now - rawMin
-
-        lock.lock()
-        // If HID activity occurred AFTER our last synthetic input settling window, attribute to real host user.
-        if lastHidUptime > lastSyntheticEndUptime + 0.15 {
-            if lastHidUptime > lastRealHumanUptime {
-                lastRealHumanUptime = lastHidUptime
-            }
-        } else if let restored = lastRestoredCursor, now > lastSyntheticEndUptime + 0.15 {
-            // Also detect if cursor moved significantly away from our restored position.
-            if let current = CGEvent(source: nil)?.location {
-                let dist = hypot(current.x - restored.x, current.y - restored.y)
-                if dist > 6.0 && lastHidUptime > lastRealHumanUptime {
-                    lastRealHumanUptime = lastHidUptime
-                }
-            }
-        }
-
-        let humanIdle: Double
-        if lastRealHumanUptime > 0 {
-            humanIdle = max(0.0, now - lastRealHumanUptime)
-        } else if lastSyntheticEndUptime > 0 {
-            // Only our synthetic events have ever happened since startup.
-            humanIdle = max(rawMin, now - lastSyntheticEndUptime + thresholdSeconds + 1.0)
-        } else {
-            humanIdle = rawMin
-        }
-        lock.unlock()
-
-        return HidIdleSnapshot(
-            rawIdleSeconds: round(rawMin * 1000.0) / 1000.0,
-            humanIdleSeconds: round(humanIdle * 1000.0) / 1000.0,
-            humanActive: humanIdle < thresholdSeconds
-        )
+        // Process-directed events do not need a global synthetic activity exemption.
+        return HidIdleSnapshot(rawIdleSeconds: rawMin, humanIdleSeconds: rawMin, humanActive: rawMin < thresholdSeconds)
     }
 
-    private func markSyntheticEnd(restoredCursor: CGPoint? = nil) {
-        let now = ProcessInfo.processInfo.systemUptime
-        lock.lock()
-        lastSyntheticEndUptime = now
-        if let rc = restoredCursor {
-            lastRestoredCursor = rc
+    func performMouse(action: String, x: Double, y: Double, toX: Double?, toY: Double?, button: String?,
+                      deltaX: Double?, deltaY: Double?) throws -> [String: Any] {
+        guard CGPreflightPostEventAccess(), let source = CGEventSource(stateID: .privateState) else {
+            throw HelperError("computer/permission-missing", "PostEvent access unavailable")
         }
-        lock.unlock()
-    }
-
-    func performMouse(
-        action: String,
-        x: Double,
-        y: Double,
-        toX: Double?,
-        toY: Double?,
-        button: String?,
-        deltaX: Double?,
-        deltaY: Double?,
-        restoreCursor: Bool
-    ) throws -> [String: Any] {
-        guard CGPreflightPostEventAccess() else {
-            throw HelperError("computer/permission-missing", "Accessibility / PostEvent permission is not granted")
+        let point = try displays.mapBotPoint(x: x, y: y)
+        let dragEnd: CGPoint?
+        if action == "drag", let toX, let toY { dragEnd = try displays.mapBotPoint(x: toX, y: toY) }
+        else { dragEnd = nil }
+        let send = try windows.sender(at: point, end: dragEnd, select: ["click", "double_click", "drag", "right_click"].contains(action))
+        let invalid = HelperError("computer/invalid-argument", "Invalid mouse operation")
+        func emit(_ type: CGEventType, _ position: CGPoint, _ btn: CGMouseButton = .left, _ count: Int64 = 1) throws {
+            guard let event = CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: position, mouseButton: btn) else { throw invalid }
+            event.flags = []
+            event.setIntegerValueField(.mouseEventClickState, value: count)
+            try send(event)
         }
-
-        let targetPt = try displays.mapBotPoint(x: x, y: y)
-        let savedCursor = restoreCursor ? CGEvent(source: nil)?.location : nil
-        let source = CGEventSource(stateID: .hidSystemState)
-
         switch action {
-        case "move":
-            postMouse(source: source, type: .mouseMoved, point: targetPt, button: .left, clickState: 0)
-
-        case "click":
-            let btn = (button ?? "left").lowercased()
-            if btn == "right" {
-                postMouse(source: source, type: .mouseMoved, point: targetPt, button: .right, clickState: 0)
-                usleep(12_000)
-                postMouse(source: source, type: .rightMouseDown, point: targetPt, button: .right, clickState: 1)
-                usleep(20_000)
-                postMouse(source: source, type: .rightMouseUp, point: targetPt, button: .right, clickState: 1)
-            } else if btn == "middle" || btn == "center" {
-                postMouse(source: source, type: .mouseMoved, point: targetPt, button: .center, clickState: 0)
-                usleep(12_000)
-                postMouse(source: source, type: .otherMouseDown, point: targetPt, button: .center, clickState: 1)
-                usleep(20_000)
-                postMouse(source: source, type: .otherMouseUp, point: targetPt, button: .center, clickState: 1)
-            } else {
-                postMouse(source: source, type: .mouseMoved, point: targetPt, button: .left, clickState: 0)
-                usleep(12_000)
-                postMouse(source: source, type: .leftMouseDown, point: targetPt, button: .left, clickState: 1)
-                usleep(20_000)
-                postMouse(source: source, type: .leftMouseUp, point: targetPt, button: .left, clickState: 1)
+        case "move": try emit(.mouseMoved, point, .left, 0)
+        case "click", "right_click", "double_click":
+            let btn = action == "right_click" ? "right" : (button ?? "left").lowercased()
+            switch btn {
+            case "right":
+                try emit(.rightMouseDown, point, .right)
+                try emit(.rightMouseUp, point, .right)
+            case "middle", "center":
+                try emit(.otherMouseDown, point, .center)
+                try emit(.otherMouseUp, point, .center)
+            case "left":
+                try emit(.leftMouseDown, point)
+                try emit(.leftMouseUp, point)
+                if action == "double_click" {
+                    try emit(.leftMouseDown, point, .left, 2)
+                    try emit(.leftMouseUp, point, .left, 2)
+                }
+            default: throw invalid
             }
-
-        case "right_click":
-            postMouse(source: source, type: .mouseMoved, point: targetPt, button: .right, clickState: 0)
-            usleep(12_000)
-            postMouse(source: source, type: .rightMouseDown, point: targetPt, button: .right, clickState: 1)
-            usleep(20_000)
-            postMouse(source: source, type: .rightMouseUp, point: targetPt, button: .right, clickState: 1)
-
-        case "double_click":
-            postMouse(source: source, type: .mouseMoved, point: targetPt, button: .left, clickState: 0)
-            usleep(12_000)
-            postMouse(source: source, type: .leftMouseDown, point: targetPt, button: .left, clickState: 1)
-            usleep(15_000)
-            postMouse(source: source, type: .leftMouseUp, point: targetPt, button: .left, clickState: 1)
-            usleep(35_000)
-            postMouse(source: source, type: .leftMouseDown, point: targetPt, button: .left, clickState: 2)
-            usleep(15_000)
-            postMouse(source: source, type: .leftMouseUp, point: targetPt, button: .left, clickState: 2)
-
         case "drag":
-            guard let endX = toX, let endY = toY else {
-                throw HelperError("computer/invalid-argument", "drag requires toX and toY")
+            guard let end = dragEnd else { throw invalid }
+            try emit(.leftMouseDown, point)
+            for step in 1...12 {
+                let t = Double(step) / 12
+                try emit(.leftMouseDragged, CGPoint(x: point.x + (end.x - point.x) * t, y: point.y + (end.y - point.y) * t))
             }
-            let endPt = try displays.mapBotPoint(x: endX, y: endY)
-            postMouse(source: source, type: .mouseMoved, point: targetPt, button: .left, clickState: 0)
-            usleep(15_000)
-            postMouse(source: source, type: .leftMouseDown, point: targetPt, button: .left, clickState: 1)
-            usleep(20_000)
-            let steps = 12
-            for s in 1...steps {
-                let frac = Double(s) / Double(steps)
-                let ix = targetPt.x + (endPt.x - targetPt.x) * frac
-                let iy = targetPt.y + (endPt.y - targetPt.y) * frac
-                postMouse(source: source, type: .leftMouseDragged, point: CGPoint(x: ix, y: iy), button: .left, clickState: 1)
-                usleep(12_000)
-            }
-            postMouse(source: source, type: .leftMouseUp, point: endPt, button: .left, clickState: 1)
-
+            try emit(.leftMouseUp, end)
         case "scroll":
-            postMouse(source: source, type: .mouseMoved, point: targetPt, button: .left, clickState: 0)
-            usleep(10_000)
-            let dy = Int32(clamping: Int(round(deltaY ?? 0)))
-            let dx = Int32(clamping: Int(round(deltaX ?? 0)))
-            if let ev = CGEvent(scrollWheelEvent2Source: source, units: .pixel, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0) {
-                ev.location = targetPt
-                ev.post(tap: .cghidEventTap)
-            }
-
-        default:
-            throw HelperError("computer/invalid-argument", "Unsupported mouse action: \(action)")
+            guard let dy = Int32(exactly: (deltaY ?? 0).rounded()), let dx = Int32(exactly: (deltaX ?? 0).rounded()),
+                  let event = CGEvent(scrollWheelEvent2Source: source, units: .pixel, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0) else { throw invalid }
+            event.location = point
+            event.flags = []
+            try send(event)
+        default: throw invalid
         }
-
-        var cursorRestored = false
-        if restoreCursor, let saved = savedCursor {
-            usleep(20_000) // keep well under 50ms restore SLA
-            CGWarpMouseCursorPosition(saved)
-            CGAssociateMouseAndMouseCursorPosition(1)
-            cursorRestored = true
-            markSyntheticEnd(restoredCursor: saved)
-        } else {
-            markSyntheticEnd(restoredCursor: nil)
-        }
-
-        return [
-            "ok": true,
-            "action": action,
-            "x": x,
-            "y": y,
-            "cursorRestored": cursorRestored,
-        ]
+        return ["ok": true, "action": action, "x": x, "y": y, "cursorRestored": false]
     }
 
-    private func postMouse(source: CGEventSource?, type: CGEventType, point: CGPoint, button: CGMouseButton, clickState: Int64) {
-        if let ev = CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: point, mouseButton: button) {
-            if clickState > 0 {
-                ev.setIntegerValueField(.mouseEventClickState, value: clickState)
-            }
-            ev.post(tap: .cghidEventTap)
+    func performKeyboard(action: String, text: String?, key: String?, modifiers: [String]) throws -> [String: Any] {
+        guard CGPreflightPostEventAccess(), let source = CGEventSource(stateID: .privateState) else {
+            throw HelperError("computer/permission-missing", "PostEvent access unavailable")
         }
-    }
-
-    func performKeyboard(
-        action: String,
-        text: String?,
-        mode: String?,
-        key: String?,
-        modifiers: [String]
-    ) throws -> [String: Any] {
-        guard CGPreflightPostEventAccess() else {
-            throw HelperError("computer/permission-missing", "Accessibility / PostEvent permission is not granted")
+        let send = try windows.sender()
+        let invalid = HelperError("computer/invalid-argument", "Invalid keyboard operation")
+        func emit(_ code: CGKeyCode, _ down: Bool, flags: CGEventFlags = [], units: [UInt16] = []) throws {
+            guard let event = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: down) else { throw invalid }
+            event.flags = flags
+            if !units.isEmpty { event.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units) }
+            try send(event)
         }
-
-        let source = CGEventSource(stateID: .hidSystemState)
         switch action {
         case "type":
-            guard let content = text, !content.isEmpty else {
-                throw HelperError("computer/invalid-argument", "keyboard type requires non-empty text")
+            guard let text, !text.isEmpty else { throw invalid }
+            // Legacy auto/clipboard requests use Unicode too, including takeover.
+            var units: [UInt16] = []
+            func flush() throws {
+                guard !units.isEmpty else { return }
+                try emit(0, true, units: units)
+                try emit(0, false, units: units)
+                units.removeAll(keepingCapacity: true)
             }
-            let selectedMode = resolveInputMode(text: content, requested: mode)
-            if selectedMode == "unicode" {
-                try typeUnicode(content, source: source)
-            } else {
-                try typeViaClipboard(content, source: source)
+            for scalar in text.unicodeScalars {
+                if units.count + scalar.utf16.count > 20 { try flush() }
+                units.append(contentsOf: scalar.utf16)
             }
-            markSyntheticEnd()
-            return [
-                "ok": true,
-                "action": "type",
-                "mode": selectedMode,
-                "length": content.count,
-            ]
-
-        case "hotkey", "key_press":
-            guard let keyName = key, !keyName.isEmpty else {
-                throw HelperError("computer/invalid-argument", "hotkey requires key name")
+            try flush()
+            return ["ok": true, "action": action, "mode": "unicode", "length": text.count]
+        case "hotkey", "key_press", "key_down", "key_up":
+            guard let key, let code = Self.keyCode(for: key) else { throw invalid }
+            // Carry modifiers only as event flags. Never hold a global modifier or
+            // permit clipboard/application switching shortcuts.
+            guard let flags = NativeInput.flags(key: key, modifiers: modifiers) else {
+                throw HelperError("computer/blocked-app", "Shortcut unavailable for isolated input")
             }
-            guard let keyCode = InputManager.keyCode(for: keyName) else {
-                throw HelperError("computer/invalid-argument", "Unsupported key: \(keyName)")
-            }
-            let (flags, modCodes) = InputManager.parseModifiers(modifiers)
-            for mc in modCodes {
-                if let ev = CGEvent(keyboardEventSource: source, virtualKey: mc, keyDown: true) {
-                    ev.flags = flags
-                    ev.post(tap: .cghidEventTap)
-                }
-            }
-            if !modCodes.isEmpty { usleep(10_000) }
-            if let down = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true) {
-                down.flags = flags
-                down.post(tap: .cghidEventTap)
-            }
-            usleep(18_000)
-            if let up = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false) {
-                up.flags = flags
-                up.post(tap: .cghidEventTap)
-            }
-            if !modCodes.isEmpty { usleep(10_000) }
-            for mc in modCodes.reversed() {
-                if let ev = CGEvent(keyboardEventSource: source, virtualKey: mc, keyDown: false) {
-                    ev.flags = []
-                    ev.post(tap: .cghidEventTap)
-                }
-            }
-            markSyntheticEnd()
-            return [
-                "ok": true,
-                "action": action,
-                "key": keyName,
-                "modifiers": modifiers,
-            ]
-
-        case "key_down", "key_up":
-            guard let keyName = key, !keyName.isEmpty, let keyCode = InputManager.keyCode(for: keyName) else {
-                throw HelperError("computer/invalid-argument", "Unsupported key: \(key ?? "(nil)")")
-            }
-            let (flags, _) = InputManager.parseModifiers(modifiers)
-            if let ev = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: action == "key_down") {
-                ev.flags = flags
-                ev.post(tap: .cghidEventTap)
-            }
-            markSyntheticEnd()
-            return ["ok": true, "action": action, "key": keyName]
-
-        default:
-            throw HelperError("computer/invalid-argument", "Unsupported keyboard action: \(action)")
+            if action != "key_up" { try emit(code, true, flags: flags) }
+            if action != "key_down" { try emit(code, false, flags: flags) }
+            return ["ok": true, "action": action, "key": key, "modifiers": modifiers]
+        default: throw invalid
         }
-    }
-
-    private func resolveInputMode(text: String, requested: String?) -> String {
-        switch (requested ?? "auto").lowercased() {
-        case "unicode":
-            return "unicode"
-        case "clipboard":
-            return "clipboard"
-        default:
-            let hasControl = text.contains("\n") || text.contains("\r") || text.contains("\t")
-            return (!hasControl && text.utf16.count <= 64) ? "unicode" : "clipboard"
-        }
-    }
-
-    private func typeUnicode(_ text: String, source: CGEventSource?) throws {
-        let utf16 = Array(text.utf16)
-        let chunkSize = 16 // macOS CGEventKeyboardSetUnicodeString safely accepts <= 20 UTF-16 units per event
-        var offset = 0
-        while offset < utf16.count {
-            let end = min(offset + chunkSize, utf16.count)
-            var slice = Array(utf16[offset..<end])
-            if let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true) {
-                down.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
-                down.post(tap: .cghidEventTap)
-            }
-            usleep(6_000)
-            if let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false) {
-                up.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
-                up.post(tap: .cghidEventTap)
-            }
-            usleep(8_000)
-            offset = end
-        }
-    }
-
-    private func typeViaClipboard(_ text: String, source: CGEventSource?) throws {
-        var backup: [[(NSPasteboard.PasteboardType, Data)]] = []
-        var expectedChangeCount: Int = 0
-
-        DispatchQueue.main.sync {
-            let pb = NSPasteboard.general
-            if let items = pb.pasteboardItems {
-                for item in items {
-                    var pairs: [(NSPasteboard.PasteboardType, Data)] = []
-                    for t in item.types {
-                        if let data = item.data(forType: t) {
-                            pairs.append((t, data))
-                        }
-                    }
-                    if !pairs.isEmpty {
-                        backup.append(pairs)
-                    }
-                }
-            }
-            pb.clearContents()
-            pb.setString(text, forType: .string)
-            expectedChangeCount = pb.changeCount
-        }
-
-        // Post Cmd+V (kVK_ANSI_V = 9)
-        usleep(15_000)
-        if let cmdDown = CGEvent(keyboardEventSource: source, virtualKey: 0x37, keyDown: true) {
-            cmdDown.flags = .maskCommand
-            cmdDown.post(tap: .cghidEventTap)
-        }
-        usleep(10_000)
-        if let vDown = CGEvent(keyboardEventSource: source, virtualKey: 0x09, keyDown: true) {
-            vDown.flags = .maskCommand
-            vDown.post(tap: .cghidEventTap)
-        }
-        usleep(20_000)
-        if let vUp = CGEvent(keyboardEventSource: source, virtualKey: 0x09, keyDown: false) {
-            vUp.flags = .maskCommand
-            vUp.post(tap: .cghidEventTap)
-        }
-        usleep(10_000)
-        if let cmdUp = CGEvent(keyboardEventSource: source, virtualKey: 0x37, keyDown: false) {
-            cmdUp.flags = []
-            cmdUp.post(tap: .cghidEventTap)
-        }
-
-        // Wait for target app to consume clipboard before restoring previous content.
-        usleep(130_000)
-
-        DispatchQueue.main.sync {
-            let pb = NSPasteboard.general
-            guard pb.changeCount == expectedChangeCount else {
-                return
-            }
-            pb.clearContents()
-            if !backup.isEmpty {
-                var restoredItems: [NSPasteboardItem] = []
-                for pairs in backup {
-                    let item = NSPasteboardItem()
-                    for (t, data) in pairs {
-                        item.setData(data, forType: t)
-                    }
-                    restoredItems.append(item)
-                }
-                pb.writeObjects(restoredItems)
-            }
-        }
-    }
-
-    /// Emergency Stop: release all modifier keys (left & right Cmd/Ctrl/Alt/Shift) and mouse buttons.
-    func releaseAllModifiers() -> [String: Any] {
-        let source = CGEventSource(stateID: .hidSystemState)
-        let modifierKeyCodes: [CGKeyCode] = [
-            0x37, // Left Command
-            0x36, // Right Command
-            0x38, // Left Shift
-            0x3C, // Right Shift
-            0x3A, // Left Option/Alt
-            0x3D, // Right Option/Alt
-            0x3B, // Left Control
-            0x3E, // Right Control
-        ]
-        for code in modifierKeyCodes {
-            if let ev = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: false) {
-                ev.flags = []
-                ev.post(tap: .cghidEventTap)
-            }
-        }
-        if let cur = CGEvent(source: nil)?.location {
-            if let leftUp = CGEvent(mouseEventSource: source, mouseType: .leftMouseUp, mouseCursorPosition: cur, mouseButton: .left) {
-                leftUp.post(tap: .cghidEventTap)
-            }
-            if let rightUp = CGEvent(mouseEventSource: source, mouseType: .rightMouseUp, mouseCursorPosition: cur, mouseButton: .right) {
-                rightUp.post(tap: .cghidEventTap)
-            }
-        }
-        markSyntheticEnd()
-        return ["ok": true, "releasedModifiers": modifierKeyCodes.count]
-    }
-
-    static func parseModifiers(_ mods: [String]) -> (CGEventFlags, [CGKeyCode]) {
-        var flags: CGEventFlags = []
-        var codes: [CGKeyCode] = []
-        for raw in mods {
-            switch raw.lowercased() {
-            case "cmd", "command", "meta", "super":
-                if !flags.contains(.maskCommand) {
-                    flags.insert(.maskCommand)
-                    codes.append(0x37)
-                }
-            case "ctrl", "control":
-                if !flags.contains(.maskControl) {
-                    flags.insert(.maskControl)
-                    codes.append(0x3B)
-                }
-            case "alt", "option", "opt":
-                if !flags.contains(.maskAlternate) {
-                    flags.insert(.maskAlternate)
-                    codes.append(0x3A)
-                }
-            case "shift":
-                if !flags.contains(.maskShift) {
-                    flags.insert(.maskShift)
-                    codes.append(0x38)
-                }
-            default:
-                break
-            }
-        }
-        return (flags, codes)
     }
 
     static func keyCode(for name: String) -> CGKeyCode? {
@@ -1769,15 +1389,16 @@ final class HelperApp {
     let status: StatusInspector
     let windows: WindowManager
     let capture: CaptureManager
+    private let nativeQueue = DispatchQueue(label: "dev.cetus.computer-helper.native")
     private var server: UnixSocketServer!
     private var signalSources: [DispatchSourceSignal] = []
 
     init(config: HelperConfig) {
         self.config = config
         self.displays = DisplayManager(config: config)
-        self.input = InputManager(displays: displays)
-        self.status = StatusInspector(displays: displays, input: input)
         self.windows = WindowManager(displays: displays)
+        self.input = InputManager(displays: displays, windows: windows)
+        self.status = StatusInspector(displays: displays, input: input)
         self.capture = CaptureManager(displays: displays)
     }
 
@@ -1823,7 +1444,6 @@ final class HelperApp {
     func shutdownAndExit() {
         Task {
             await capture.stopStream()
-            _ = input.releaseAllModifiers()
             server?.stop()
             displays.teardown()
             DispatchQueue.main.async {
@@ -1896,6 +1516,31 @@ final class HelperApp {
             await capture.stopStream()
             return ["ok": true, "streaming": false]
 
+        case "mouse", "keyboard", "open_app", "focus_app":
+            let ticket = windows.cancellation.ticket()
+            return try await withCheckedThrowingContinuation { continuation in
+                nativeQueue.async(execute: DispatchWorkItem { [self] in
+                    continuation.resume(with: Result {
+                        try windows.beginAction(ticket)
+                        return try nativeAction(method: method, params: params)
+                    })
+                })
+            }
+        case "release_modifiers":
+            // Also stop remaining chunks of an in-flight gesture/Unicode input.
+            windows.cancellation.cancel()
+            return ["ok": true]
+
+        case "shutdown":
+            return ["ok": true, "shuttingDown": true]
+
+        default:
+            throw HelperError("computer/invalid-argument", "Unknown RPC method: \(method)")
+        }
+    }
+
+    private func nativeAction(method: String, params: [String: Any]) throws -> [String: Any] {
+        switch method {
         case "mouse":
             if status.isScreenLocked() {
                 throw HelperError("computer/screen-locked", "Mac screen is locked")
@@ -1912,7 +1557,6 @@ final class HelperApp {
             let button = params["button"] as? String
             let deltaX = (params["deltaX"] as? NSNumber)?.doubleValue
             let deltaY = (params["deltaY"] as? NSNumber)?.doubleValue
-            let restoreCursor = (params["restoreCursor"] as? Bool) ?? true
             return try input.performMouse(
                 action: action,
                 x: x,
@@ -1921,8 +1565,7 @@ final class HelperApp {
                 toY: toY,
                 button: button,
                 deltaX: deltaX,
-                deltaY: deltaY,
-                restoreCursor: restoreCursor
+                deltaY: deltaY
             )
 
         case "keyboard":
@@ -1933,13 +1576,9 @@ final class HelperApp {
                 throw HelperError("computer/invalid-argument", "keyboard requires action")
             }
             let text = params["text"] as? String
-            let mode = params["mode"] as? String
             let key = params["key"] as? String
             let modifiers = (params["modifiers"] as? [String]) ?? []
-            return try input.performKeyboard(action: action, text: text, mode: mode, key: key, modifiers: modifiers)
-
-        case "release_modifiers":
-            return input.releaseAllModifiers()
+            return try input.performKeyboard(action: action, text: text, key: key, modifiers: modifiers)
 
         case "open_app", "focus_app":
             if status.isScreenLocked() {
@@ -1949,13 +1588,9 @@ final class HelperApp {
             let bundleId = params["bundleId"] as? String
             let urlStr = params["url"] as? String
             let moveToBot = (params["moveToBotDisplay"] as? Bool) ?? true
-            return try windows.openOrFocusApp(appName: appName, bundleId: bundleId, urlString: urlStr, moveToBotDisplay: moveToBot)
+            return try windows.openOrFocusApp(appName: appName, bundleId: bundleId, urlString: urlStr, moveToBotDisplay: moveToBot, allowLaunch: method == "open_app")
 
-        case "shutdown":
-            return ["ok": true, "shuttingDown": true]
-
-        default:
-            throw HelperError("computer/invalid-argument", "Unknown RPC method: \(method)")
+        default: throw HelperError("computer/invalid-argument", "Unknown native operation")
         }
     }
 }

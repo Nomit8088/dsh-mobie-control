@@ -6,6 +6,8 @@
  * and ping/pong heartbeat, serves bot-runtime tool RPCs, issues/revokes stream tickets,
  * and pushes real-time state transitions.
  */
+import { parseMacBrowserAction } from "@dsh-mobile/protocol";
+import type { BrowserManager } from "./browser-manager.ts";
 import { randomBytes } from "node:crypto";
 import { hostname } from "node:os";
 import { WebSocket, type RawData } from "ws";
@@ -33,6 +35,7 @@ import {
 } from "./types.ts";
 
 export interface ReverseBridgeOptions {
+  readonly browser?: BrowserManager;
   readonly url: string;
   readonly authToken: string;
   readonly daemonId?: string;
@@ -55,6 +58,8 @@ export interface ReverseBridgeOptions {
 }
 
 export class ReverseBridgeClient {
+  private readonly browser?: BrowserManager;
+  private readonly browserCalls = new Map<unknown, { controller: AbortController; accountId: string; botId: string }>();
   private readonly url: string;
   private readonly authToken: string;
   private readonly daemonId: string;
@@ -86,6 +91,7 @@ export class ReverseBridgeClient {
   private lastHelperStatus: HelperStatusSnapshot | null = null;
 
   constructor(options: ReverseBridgeOptions) {
+    this.browser = options.browser;
     this.url = validateLoopbackWsUrl(options.url);
     this.authToken = validateSharedSecret(options.authToken);
     this.daemonId = options.daemonId ?? "mcd_" + randomBytes(8).toString("hex");
@@ -122,6 +128,7 @@ export class ReverseBridgeClient {
 
   async stop(): Promise<void> {
     this.running = false;
+    this.cancelBrowserCalls();
     this.unsubState?.();
     this.unsubState = null;
     this.clearTimers();
@@ -203,6 +210,7 @@ export class ReverseBridgeClient {
       this.ws = null;
       this.connected = false;
       this.clearTimers();
+      this.cancelBrowserCalls();
       this.controlState.onBridgeDisconnected();
       if (wasConnected) {
         this.audit?.log({
@@ -286,6 +294,7 @@ export class ReverseBridgeClient {
     const state = await this.buildContextSnapshot();
     this.sendJson(ws, {
       t: "hello",
+      ...(this.browser ? { browserReady: true } : {}),
       protocolVersion: 1,
       daemonId: this.daemonId,
       hostName: this.hostName,
@@ -341,8 +350,13 @@ export class ReverseBridgeClient {
       return;
     }
 
+    if (msg.t === "rpc_cancel") {
+      this.browserCalls.get(msg.id)?.controller.abort();
+      return;
+    }
     if (msg.t === "auth_epoch") {
       if (msg.authEpoch !== undefined) {
+        this.revokeBrowsers(msg);
         this.controlState.revokeStaleAuthEpoch(msg.authEpoch as AuthEpochValue, {
           accountId: typeof msg.accountId === "string" ? msg.accountId : undefined,
           reason: typeof msg.reason === "string" ? msg.reason : "auth-epoch-updated",
@@ -359,7 +373,7 @@ export class ReverseBridgeClient {
     const params = (typeof msg.params === "object" && msg.params !== null ? msg.params : {}) as Record<string, unknown>;
 
     try {
-      const result = await this.dispatchRpc(msg.method, params);
+      const result = await this.dispatchRpc(msg.method, params, id);
       this.sendJson(ws, { t: "rpc_result", id, ok: true, result });
     } catch (err) {
       const wireErr = err instanceof ComputerError
@@ -370,6 +384,7 @@ export class ReverseBridgeClient {
   }
 
   private handleRevokePayload(payload: Record<string, unknown>): { revokedSessionIds: string[] } {
+    if (!payload.sessionId) this.revokeBrowsers(payload);
     if (payload.currentAuthEpoch !== undefined) {
       const revokedSessionIds = this.controlState.revokeStaleAuthEpoch(
         payload.currentAuthEpoch as AuthEpochValue,
@@ -382,6 +397,7 @@ export class ReverseBridgeClient {
     }
 
     const filter: RevokeFilter = {
+      botId: typeof payload.botId === "string" ? payload.botId : undefined,
       sessionId: typeof payload.sessionId === "string" ? payload.sessionId : undefined,
       accountId: typeof payload.accountId === "string" ? payload.accountId : undefined,
       deviceId: typeof payload.deviceId === "string" ? payload.deviceId : undefined,
@@ -398,9 +414,64 @@ export class ReverseBridgeClient {
     return { revokedSessionIds };
   }
 
+  private cancelBrowserCalls(accountId?: string, botId?: string): void {
+    for (const call of this.browserCalls.values()) {
+      if ((!accountId || accountId === call.accountId) && (!botId || botId === call.botId)) call.controller.abort();
+    }
+  }
+
+  private revokeBrowsers(payload: Record<string, unknown>): void {
+    const accountId = typeof payload.accountId === "string" ? payload.accountId : undefined;
+    const botId = typeof payload.botId === "string" ? payload.botId : undefined;
+    this.cancelBrowserCalls(accountId, botId);
+    void this.browser?.close(accountId ? { accountId, botId } : undefined).catch(() => {
+      this.audit?.log({ event: "browser.close", outcome: "error" });
+    });
+  }
+
+  private async browserAction(params: Record<string, unknown>, id: unknown): Promise<unknown> {
+    if (!this.browser) throw new ComputerError("computer/unavailable", "Dedicated Chrome unavailable");
+    const { accountId, botId, threadId } = params;
+    const input = parseMacBrowserAction(params.input, "runtime");
+    if (!input || !validId(accountId) || !validId(botId) || !validId(threadId) || this.browserCalls.has(id)) {
+      throw new ComputerError("computer/invalid-argument", "Invalid browser request");
+    }
+    const controller = new AbortController();
+    const { signal } = controller;
+    this.browserCalls.set(id, { controller, accountId, botId });
+    const unsubscribe = this.controlState.onStateChange(mode => {
+      if (mode === "human_takeover") controller.abort("takeover");
+      if (mode === "estop") controller.abort();
+    });
+    try {
+      const lease = await this.controlState.beginBotAction(async () => {
+        const status = await this.helper.getStatus();
+        return { screenLocked: status.screenLocked, tccReady: status.tcc.screenCapture, hidIdleSeconds: status.hidIdleSeconds };
+      }, { owner: extractBotOwner(params), signal, skipHidYield: true });
+      try {
+        signal.throwIfAborted();
+        const result = await this.browser.run({ accountId, botId, threadId }, input, signal);
+        signal.throwIfAborted();
+        this.audit?.log({ event: `browser.${input.action}`, actor: botId, outcome: result.approvalRequired ? "info" : "ok" });
+        return result;
+      } finally {
+        lease.release();
+      }
+    } catch (err) {
+      this.audit?.log({ event: `browser.${input.action}`, actor: botId, outcome: "error" });
+      if (this.controlState.mode === "human_takeover") throw new ComputerError("computer/takeover-active", "Human takeover active");
+      if (err instanceof ComputerError) throw err;
+      throw new ComputerError("computer/unavailable", signal.aborted ? "Browser action cancelled" : "Browser action failed");
+    } finally {
+      unsubscribe();
+      this.browserCalls.delete(id);
+    }
+  }
+
   /** Directly dispatch an RPC method (also exposed for unit/smoke testing). */
-  async dispatchRpc(method: string, params: Record<string, unknown>): Promise<unknown> {
+  async dispatchRpc(method: string, params: Record<string, unknown>, id: unknown = Symbol()): Promise<unknown> {
     switch (method) {
+      case "computer/browser": return this.browserAction(params, id);
       case "computer/status": {
         const context = await this.buildContextSnapshot();
         return {
@@ -475,6 +546,7 @@ export class ReverseBridgeClient {
 
       case "computer/stream/open": {
         const binding: StreamTicketBinding = {
+          ...(validId(params.botId) ? { botId: params.botId } : {}),
           accountId: String(params.accountId ?? ""),
           deviceId: String(params.deviceId ?? ""),
           registrationId: String(params.registrationId ?? ""),
@@ -533,6 +605,7 @@ export class ReverseBridgeClient {
         }
         if (action === "estop") {
           const mode = this.controlState.triggerEstop("rpc-estop");
+          this.revokeBrowsers({ all: true });
           const abortedExecs = this.execRunner.abortAll("estop");
           const modRes = await this.safeReleaseModifiers();
           this.audit?.log({
@@ -785,6 +858,10 @@ export class ReverseBridgeClient {
       lease.release();
     }
   }
+}
+
+function validId(value: unknown): value is string {
+  return typeof value === "string" && value.length <= 128 && value.trim().length > 0 && value.trim() === value;
 }
 
 function extractBotOwner(params: Record<string, unknown>): BotActionOwner | undefined {

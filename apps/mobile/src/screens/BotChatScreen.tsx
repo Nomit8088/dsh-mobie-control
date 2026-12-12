@@ -62,6 +62,7 @@ import {
   startNativeBotComputerSnapshot,
   stopNativeBotComputerStream,
 } from "../computer/native.ts";
+import { isChromeTool } from "../computer/browser.ts";
 import { saveBytesToPhone } from "../preview/save-to-phone.ts";
 import type { ViewerMode } from "../preview/viewer/model.ts";
 import { createNativeSpeechInput } from "../speech/native.ts";
@@ -482,10 +483,14 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
     () => new Map((active?.computerTurnRecords ?? []).map(record => [record.messageId, record] as const)),
     [active?.computerTurnRecords],
   );
-  const activeThumbnailTurnId = streamingHasComputerActivity
+  const preferChrome = streamingHasComputerActivity
+    ? isChromeTool(streamingComputerTools.at(-1)?.toolName)
+    : latestLiveComputerRecord?.browser === true;
+  const activeThumbnailTurnId = preferChrome ? null : streamingHasComputerActivity
     ? (active?.streaming?.turnId ?? null)
     : latestLiveComputerRecord?.turnId ?? null;
   const canPollInlineThumbnail = Boolean(
+    !preferChrome &&
     botStore &&
     canShowComputerEntry &&
     isConnected &&
@@ -1313,10 +1318,10 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
                   mode="live_operating"
                   stateMode={active.computerStateMode}
                   display={active.computer.display}
-                  thumbnailUri={liveThumb?.turnId === active.streaming?.turnId ? liveThumb.dataUri : null}
+                  thumbnailUri={!preferChrome && liveThumb?.turnId === active.streaming?.turnId ? liveThumb.dataUri : null}
                   syncingLive={thumbSyncing}
                   summary={previewSummary}
-                  tailnetHint={tailnetHint}
+                  tailnetHint={preferChrome ? "点击查看 Mac 专属 Chrome，接管后可登录" : tailnetHint}
                   onPress={openComputerModal}
                 />
               );
@@ -1384,10 +1389,10 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
                 mode={canOpenLive ? "live_completed" : "expired_locked"}
                 stateMode={canOpenLive ? active?.computerStateMode : null}
                 display={active?.computer?.display ?? null}
-                thumbnailUri={canOpenLive && liveThumb?.turnId === computerRecord.turnId ? liveThumb.dataUri : null}
+                thumbnailUri={canOpenLive && !computerRecord.browser && liveThumb?.turnId === computerRecord.turnId ? liveThumb.dataUri : null}
                 summary={computerRecord.summary}
                 tailnetHint={
-                  canOpenLive && platformOverlay && overlayState !== "ready"
+                  canOpenLive && computerRecord.browser ? "点击查看 Mac 专属 Chrome" : canOpenLive && platformOverlay && overlayState !== "ready"
                     ? "点击按需接入 Tailnet 查看实时屏幕"
                     : null
                 }
@@ -2448,6 +2453,8 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
       {/* Admin Mac Computer Fullscreen Watch & Takeover Modal */}
       {computerModalOpen && canShowComputerEntry && active?.computer ? (
         <BotComputerModal
+          key={`${nodeId}:${botId}`}
+          preferChrome={preferChrome}
           currentBotId={botId}
           computer={active.computer}
           stateMode={active.computerStateMode}

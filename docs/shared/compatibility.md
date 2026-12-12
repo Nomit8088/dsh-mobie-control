@@ -4,6 +4,8 @@
 
 ## 部署与升级组合
 
+[专属 Chrome](../bot/mac-computer.md#专属-chrome)要求更新 Mac Daemon、Swift Helper 和 Bot Runtime，并在 Mac 的「应用程序」中安装正式版 Google Chrome。新版 App 仅在 P2P `ready` 声明 `browserReady: true` 时提供切源。旧端仍可使用桌面流，旧版 Helper 缺少窗口归属保护，升级 Daemon 时须同时替换并核验 Helper。无需迁移个人 Chrome 数据或调整 Gateway 权限。
+
 | 场景 | 需要配套的能力 | 数据与准入 |
 | --- | --- | --- |
 | 托管 App | 系统网络 HTTPS、平台代发 overlay、`mobile/v3` App 与 Bridge、当前 Gateway | 三端使用同一公网 origin。旧平台世代须用新 authority/见证并重新登记。实例、手机、登录及模式均需有效，生产共享仍受宿主协调门控。 |

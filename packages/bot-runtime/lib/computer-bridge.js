@@ -128,6 +128,7 @@ export class ComputerBridgeServer {
     #port;
     #daemonWs = null;
     #daemonReady = false;
+    #browserReady = false;
     #rpcSeq = 1;
     #daemonId = null;
     #hostName = null;
@@ -185,6 +186,9 @@ export class ComputerBridgeServer {
     }
     get isListening() {
         return this.#listening;
+    }
+    get browserReady() {
+        return this.isDaemonOnline && this.#browserReady;
     }
     get isDaemonOnline() {
         return this.#daemonReady && this.#daemonWs !== null && this.#daemonWs.readyState === WebSocket.OPEN;
@@ -393,6 +397,7 @@ export class ComputerBridgeServer {
             this.#daemonId = typeof msg.daemonId === "string" ? msg.daemonId : null;
             this.#hostName = typeof msg.hostName === "string" ? msg.hostName : null;
             this.applyIncomingState(msg.state, msg.controlMode);
+            this.#browserReady = msg.browserReady === true;
             this.#daemonReady = true;
             this.#context = { ...this.#context, daemonOnline: true };
             this.audit("computer.bridge.connected", this.#daemonId ?? "daemon");
@@ -497,12 +502,17 @@ export class ComputerBridgeServer {
         const id = this.#rpcSeq++;
         const timeoutMs = options.timeoutMs ?? this.#defaultRpcTimeoutMs;
         return new Promise((resolve, reject) => {
+            const cancelBrowser = () => {
+                if (method === "computer/browser")
+                    this.sendJson(ws, { t: "rpc_cancel", id });
+            };
             const onAbort = () => {
                 const entry = this.#pendingRpcs.get(id);
                 if (!entry)
                     return;
                 this.#pendingRpcs.delete(id);
                 clearTimeout(entry.timer);
+                cancelBrowser();
                 reject(new BotError("turn/cancelled", `computer RPC ${method} aborted`));
             };
             const cleanupAbort = options.signal
@@ -515,6 +525,7 @@ export class ComputerBridgeServer {
                     return;
                 this.#pendingRpcs.delete(id);
                 cleanupAbort?.();
+                cancelBrowser();
                 const code = method === "computer/exec" ? "computer/exec-timeout" : "computer/unavailable";
                 reject(new BotError(code, `computer RPC ${method} timed out after ${timeoutMs}ms`));
             }, timeoutMs);
@@ -587,6 +598,24 @@ export class ComputerBridgeServer {
         const observe = raw && typeof raw === "object" ? parseObservePayload(raw.observe) : null;
         return { raw: raw && typeof raw === "object" ? raw : { ok: true }, observe };
     }
+    async browser(params, signal) {
+        if (params.accountId !== this.#config.ownerAccountId || !params.botId || !params.threadId) {
+            throw new BotError("permission/denied", "Missing or invalid Mac browser owner");
+        }
+        if (!this.browserReady)
+            throw new BotError("computer/unavailable", "Dedicated Mac Chrome unavailable");
+        const raw = await this.callRpc("computer/browser", params, { signal });
+        if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+            throw new BotError("computer/unavailable", "Invalid Mac browser response");
+        }
+        const { jpegBase64, ...result } = raw;
+        const observe = jpegBase64 === undefined ? null : parseObservePayload({
+            ...raw, frameSeq: raw.frameSeq ?? this.#now(), frontmostApp: "Bot Chrome",
+        });
+        if (jpegBase64 !== undefined && !observe)
+            throw new BotError("computer/unavailable", "Invalid Chrome frame");
+        return { result, observe };
+    }
     async app(params, signal) {
         const raw = await this.callRpc("computer/app", { ...params }, { signal });
         const observe = raw && typeof raw === "object" ? parseObservePayload(raw.observe) : null;
@@ -639,6 +668,7 @@ export class ComputerBridgeServer {
         }
         const raw = await this.callRpc("computer/stream/open", {
             accountId: binding.accountId,
+            botId: binding.botId,
             deviceId: binding.deviceId,
             registrationId: binding.registrationId,
             authEpoch: binding.authEpoch,
@@ -778,6 +808,9 @@ export class ComputerBridgeServer {
                 }
             }
         }
+        // Browser processes can outlive all viewing sessions. Only capable daemons understand bot-scoped revocation.
+        if (this.browserReady)
+            this.pushRevoke({ botId, accountId, reason });
         return pushed;
     }
     revokeAllForAccount(accountId, reason = "account_revoked") {

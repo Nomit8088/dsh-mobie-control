@@ -1,6 +1,17 @@
 # Mac mini Admin 专属 Bot 电脑控制（Computer Use + 远程观看与接管）架构设计
 
-状态：**M1–M4 已实施部署并通过真机验收（2026-12-07）**。本文定义在现有独立 Bot 架构（[Bot 架构设计](architecture.md)）之上，面向 **Admin 单人独占** 的 Mac mini 物理宿主机控制能力：包含本机软硬件配置感知、审批制本机命令执行、基于虚拟副屏的 macOS GUI 视觉操控（Computer Use），以及 Android App 经内嵌 Tailscale P2P 直连的实时观看与人工接管闭环。
+状态：M1–M4 基线于 2026-12-07 完成部署与真机验收。下文的专属 Chrome 与原生窗口保护属于后续升级，部署与真机验收单独记录。适用于获准的唯一管理员及其启用电脑控制的 Bot。
+
+## 专属 Chrome
+
+交互网页优先走 [Bot 浏览器工具](../../packages/bot-runtime/src/capabilities/mac-browser.ts)和 [Mac 浏览器管理器](../../packages/mac-computer-daemon/src/browser-manager.ts)。普通公开资料仍可用节点的只读浏览器。后台实例采用本机正式版 Google Chrome、Playwright 持久化上下文和独立页面流，不打开可见窗口，不连接已有 Chrome，也不向外暴露调试端口。手机在「电脑屏幕」内切换页面和副屏，具体见[操作说明](../app/usage.md#mac-mini-电脑控制与实时屏幕仅-admin)。
+
+- **部署**。在 Mac 安装 `/Applications/Google Chrome.app`。从仓库根目录运行 `pnpm install --frozen-lockfile`、`pnpm --filter @dsh-mobile/protocol build`、`pnpm --filter @dsh-mobile/bot-runtime build` 和 `pnpm --filter @dsh-mobile/mac-computer-daemon build`。更新运行环境的 `playwright-core` 与 `@dsh-mobile/protocol` 依赖及 `lib`，同步用原有稳定签名构建并更新 Helper，核对 TCC 和实际加载版本。单独替换 TypeScript 文件不会改变运行中的服务。能力协商见[协议参考](../shared/protocol.md#mac-专属浏览器扩展)。
+- **存储**。`<dataDir>/browsers/<账号和 Bot 的组合哈希>/` 内分别保存 `profile`、`uploads`、`downloads` 和设置。复用的是同一 Bot 的站点数据。不同话题各自管理标签，手机可查看本 Bot 全部标签。闲置关闭或重启会结束当前页面，重新访问时站点可能要求再次登录。清除浏览器数据只处理该实例的配置目录。
+- **动作与审批**。页面快照给出元素引用，可执行导航、填写、滚动、切换标签、截图和文件传输。普通导航和可识别的低风险交互直接执行。可能提交的点击、坐标点击、敏感输入、上传等需单次确认。审批与页面、操作参数及目标绑定，页面变化或超时后重新获取快照。控件语义只能辅助判断，登录账号应仅有任务所需权限。无法自动处理的登录或系统交互须由用户接管，不回退到个人 Chrome。
+- **网络与文件**。仅支持公共域名 HTTP(S) 默认端口。每个实例使用独立的认证回环代理，禁止私网、回环及本地文件访问。下载工具接收直接文件 URL，限制扩展名、响应类型及大小（默认自动下载，单件上限 32 MiB，每 Bot 总计 512 MiB、最多 1000 件），不覆盖同名文件。仅从该 Bot 上传区选取允许类型的普通文件。站点脚本生成的 Blob、需要 POST 的导出及重定向链接不一定可下载。
+- **原生应用**。Helper 仅尝试新建[已适配的系统应用](../../packages/mac-computer-daemon/swift/NativePolicy.swift)。进程、单个窗口及区域需经核验，已有未登记实例、无法确认归属的窗口和直接打开 URL 均拒绝。原生输入只投递至登记的副屏目标进程。登记仅在当前 Helper 进程有效，所有获准 Bot 仍共用同一原生副屏。启动弹窗、多个文档和不接受后台事件的应用可能无法使用。
+- **上线验收**。先用测试账号在主屏持续输入并保留个人标签，同时让 Bot 打开网页、填写和滚动，检查焦点、剪贴板、光标、标签及窗口位置。再从手机切源、接管登录、交还、重启验证登录状态，检查其他话题的标签隔离。最后核实取消、锁屏、撤权和急停。测试不能使用个人浏览器配置目录。
 
 - **日期**：2026-12-07
 - **适用范围**：新增宿主机原生包 `packages/mac-computer-daemon`（含极薄 Swift `CetusComputerHelper.app`），以及 `packages/mobile-protocol`、`packages/bot-runtime`、`packages/gateway`、`apps/mobile`（含 Android 原生 Tailnet 流桥接）的最小增量；`packages/dsh-mobile-bridge`、`deploy/Caddyfile` 与 `tx_server` 公网反代**保持零改动**。
@@ -16,7 +27,7 @@
    - **控制信令（容器 ↔ 宿主机）**：经 M0 实测，Colima `vz` 容器主动连宿主机不通，而宿主机访问容器回环端口瞬通；因此 `bot-runtime` 新增**仅限宿主机回环的内部端口**（如 `127.0.0.1:8789`，不经 `tailscale serve` 暴露），由宿主机 `mac-computer-daemon` 带 256-bit 共享密钥**主动建立反向 WebSocket**；
    - **实时画面与人工接管（手机 ↔ 宿主机）**：不经 `tx_server` 公网中转。App 通过 `/bot/v1` 向 `bot-runtime` 换取 30 秒一次性流票据后，经内嵌 Tailscale（`cetus-tailnet-go`）**P2P 直连**宿主机绑定在 Tailscale 网卡（如 `100.102.47.126:<streamPort>`）的 TLS + SPKI Pin 端点，复用 [DevPreviewLocalProxy.kt](../../apps/mobile/modules/dsh-mobile-native/android/src/main/java/dev/dshmobile/nativemod/DevPreviewLocalProxy.kt) 模式将原始二进制帧零损耗透传至 Android WebView Canvas。
 3. **三层 Admin 独占硬锁**：Gateway 仅允许 `role === "admin"` 的账号开启 `computer` 权限；`bot-runtime` 本地配置额外硬绑定唯一 `ownerAccountId`；宿主机 daemon 独立校验密钥、敏感应用黑名单与退权信号。非 admin 账号在 UI、协议、工具集与网络层均 100% 不可见、不可达。
-4. **双虚拟屏画布隔离 + 分层防冲突**：无物理显示器时，Daemon 维护 **主屏 `1920×1080`（保留给用户通过 UU 远程等工具正常使用）+ 副屏 `1280×800` 固定在 `(1920, 0)`（专供 Bot）**；`ScreenCaptureKit` 仅抓取副屏，零泄漏主屏隐私。本机配置感知、审批制本机命令与浏览器自动化 100% 并发零冲突；原生 macOS GUI `CGEvent` 操作叠加 **HID 活跃检测自动礼让**（检测到用户近 3 秒有鼠键活动即暂停礼让）与点击后光标归位。
+4. **分层防冲突**。原生副屏与主屏共享登录会话，窗口归属核验和按进程投递降低冲突。专属 Chrome 独立运行，画面直接从页面获取。
 5. **不锁屏常驻假设与视觉闭环防爆**：按已拍板的 **Layer 2 模式 A**，无屏 Mac mini 保持防休眠不锁屏（外围由 FileVault + Tailscale ACL + SPKI Pin + Gateway Ed25519 + Admin 硬锁守门；一旦锁屏，Layer 1 感知与审批制命令继续可用，Layer 2 GUI 明确返回 `computer/screen-locked`）。`MastraEngine` 采用与 [attachment-content.ts](../../packages/bot-runtime/src/engine/attachment-content.ts) 同构的 `inputProcessors` 机制，仅将最近 2–3 帧截图注入实时模型请求并按像素公式修正 `prepareStep` Token 预算，避免 `mastra.sqlite` 膨胀与配额误杀。
 
 ---
@@ -28,7 +39,7 @@
 | **ADR-C1** | 执行形态与容器解耦 | 保留 `bot-runtime` 在 Colima 非 root 只读容器内；宿主机能力独立为 `packages/mac-computer-daemon`（Node 24 控制层 + 极薄 Swift `CetusComputerHelper.app`），绝不将宿主家目录或 `docker.sock` 挂入 `bot-runtime` |
 | **ADR-C2** | 反向控制通道 + Tailnet P2P 画面流 | 宿主机 daemon 主动反向连接 `bot-runtime` 独立回环端口 `127.0.0.1:8789`（不经 `tailscale serve`）；实时画面与人工接管走手机内嵌 Tailscale 直连宿主机 `utun` Tailscale IPv4 + 自签 TLS SPKI Pin + 30s 一次性票据，零 `tx_server` 流量与零公网桌面端口 |
 | **ADR-C3** | 三层 Admin 独占硬锁 | ① Gateway 仅允许 `role === "admin"` 账号授予 `permissions.computer`；② `bot-runtime` 本地 `bots.json` 硬锁 `computer.ownerAccountId`；③ 宿主机 daemon 仅接受带独立密钥的本地桥接调用与有效票据的 Tailnet 连接，并内置敏感应用黑名单 |
-| **ADR-C4** | 双虚拟屏画布隔离与防冲突 | 无物理显示器时创建 `1920×1080` 主屏（供用户）+ `1280×800` 副屏（固定 `(1920, 0)` 专供 Bot）；只捕获副屏。Shell/文件/浏览器走零冲突通道；原生 GUI `CGEvent` 叠加 `CGEventSource.secondsSinceLastEventType(.hidSystemState)` 活跃检测自动礼让与光标归位 |
+| **ADR-C4** | 双虚拟屏与页面流 | 无物理显示器时创建主屏与副屏，原生 GUI 在副屏核验窗口，专属 Chrome 使用独立页面流。 |
 | **ADR-C5** | 无屏不锁屏常驻模式（Layer 2 模式 A） | Layer 1（配置感知 + 审批制 `bot_computer_exec`）锁屏期仍可用；Layer 2（GUI Computer Use + 远程观看接管）运行在常驻解锁会话中，锁屏时 fail-closed 返回 `computer/screen-locked`，绝不尝试绕过 macOS 锁屏或 TCC |
 | **ADR-C6** | 视觉闭环防爆与步数预算 | 截屏原图不持久化到 `mastra.sqlite` 工具结果 JSON；回合内内存暂存最新 2–3 帧，由 `inputProcessors.processLLMRequest` 动态注入；修正 `prepareStep` 图片像素估算公式；开启 `computer` 工具的回合将 `maxSteps` 默认提升至 `30` 并要求所选模型具备 `image` 输入模态 |
 | **ADR-C7** | Android 端流传输与交互接管 | 复用 `DevPreviewLocalProxy` 模式新建 `BotComputerLocalProxy`（`127.0.0.1:<ephemeralPort>` + 256-bit Bootstrap Nonce + `HttpOnly` Cookie + 原始二进制 WS 透传至 WebView Canvas），避免帧数据经 RN JS 桥导致 GC 卡顿；支持横屏、默认只读观看、一键接管（挂起 Bot 防抢鼠）、触控板/直点双模式、双指缩放、虚拟快捷键栏与红色急停释键 |
@@ -55,7 +66,7 @@
 
 1. **无物理屏时必须创建双虚拟屏并显式固定副屏原点**：无物理显示器时，仅创建 1 块 `1280×800` 虚拟屏会顶掉 macOS 原有的 `1920×1080` 无头帧缓冲，导致远程桌面分辨率突变；且 macOS 默认会把第 2 块屏摆在负坐标 `x = -1280`。M1 必须通过 `CGConfigureDisplayOrigin` 将 Bot 副屏显式固定在 `(mainWidth, 0)`，对外统一使用相对副屏逻辑坐标 `0..1280 × 0..800`，投递事件前统一叠加副屏原点，并在拉起目标 App 时经 `AXUIElement` 将窗口移入副屏。
 2. **Helper 必须使用本机 Keychain 稳定自签代码签名证书**：`codesign --sign -`（ad-hoc 签名）的 CDHash 随二进制重编译变化，会导致 macOS 重置 TCC 权限；且 macOS 26 首次/周期性会弹出 `ScreenCaptureKit` 系统确认框（“绕过系统无痕浏览窗口选择器”）。正式方案要求：① 用本机持久自签代码签名证书签署 `CetusComputerHelper.app`（`LSUIElement=true`、固定 `dev.cetus.computer-helper`）；② Swift Helper 只做极薄原生桥接，业务全部留在 Node 24 守护进程中减少重编；③ Daemon 健康检查实时上报权限态与系统授权引导提示。
-3. **中文输入采用双模式（Unicode 直注 + 剪贴板安全粘贴）**：M0 发现无标准 `Edit → Paste (⌘V)` 菜单的轻量窗口不响应 `⌘V`。M1 的 `bot_computer_keyboard` 须同时支持：① `CGEventKeyboardSetUnicodeString` 短文本直接注入（不触碰剪贴板，规避输入法干扰）；② 多行/长文本回退为剪贴板备份 → 写入 → `⌘V` → 延迟恢复原剪贴板。
+3. **中文输入**。当前 Helper 将短文本与长文本一律通过 Unicode 投递到已登记进程，兼容旧请求中的 `clipboard` 字段。网页输入直接使用 Playwright。
 4. **宿主机主动反向连容器独立回环端口**：不在容器内尝试反连宿主机 `host.docker.internal`，也不在宿主机监听 `0.0.0.0`；由宿主机 daemon 主动连接 `bot-runtime` 的本地回环专属端口 `127.0.0.1:8789`。
 
 ---
@@ -150,10 +161,10 @@
 ### 4.3 防冲突与无屏不锁屏运维边界
 
 - **分层冲突控制**：
-  - **零冲突层**：`bot_computer_profile`、`bot_computer_exec`、以及（后续可选）放副屏的 Playwright/CDP 浏览器操作不触碰系统全局光标与前台焦点，可与你在主屏办公 100% 并行；
+  - **浏览器**通过 Playwright 直接操作页面，不移动桌面窗口。普通宿主机命令仍受各自的权限策略约束。
   - **礼让层（原生 GUI `CGEvent`）**：每次 Bot 执行 `mouse / keyboard` 前，Helper 检查 `CGEventSource.secondsSinceLastEventType(.hidSystemState, ...)`：
     - 若近 **3 秒** 内存在非本进程触发的物理/UU 远程鼠键活动，Daemon 自动进入 `yielding_to_host_user` 状态（最多等待 15 秒重试，超时向模型返回 `computer/host-busy` 并通知手机端「主人正在操作 Mac，Bot 已自动礼让」）；
-    - 每次点击/输入结束后，记录并在 50 ms 内将光标恢复到主屏原位置（仅当用户未处于接管态时）。
+     - 每次原生输入复核登记的窗口，按进程投递，长文本也不写系统剪贴板。
 - **常驻不锁屏运维前提（Layer 2 模式 A）**：
   - Mac mini 建议保持开启 **FileVault 磁盘加密**（防物理盗取重启），系统能源设置禁用整机休眠（`pmset -a sleep 0 displaysleep 0` 或运行期由 Daemon 托管 `caffeinate -di`），并关闭空闲自动锁屏；
   - Daemon 每次收到 Layer 2 请求均实时核查 `CGSessionCopyCurrentDictionary().CGSSessionScreenIsLocked`：若意外锁屏，直接返回结构化错误 `computer/screen-locked` 并在 App 提示，绝不静默黑屏空点。
@@ -198,7 +209,7 @@ packages/mac-computer-daemon/
 - **双虚拟屏与坐标约定**：
   - 启动时检测物理显示器：若无物理显示器，创建 `Display A (1920×1080, main)` + `Display B (1280×800, 1x, 经 CGConfigureDisplayOrigin 固定至 (1920, 0))`；若已接物理显示器，仅在主屏右侧 `(mainW, 0)` 创建 `Display B (1280×800, 1x)`；
   - 对外一切坐标均为 **`0..1280 × 0..800` 相对副屏坐标**；越界坐标在 Helper 层直接拒绝（绝不误点到用户主屏！）；
-  - 每次 `open_app` / `focus_app` 可选将应用主窗口经 `AXUIElement` 移动并适配到副屏区域内。
+   - `open_app` / `focus_app` 仅允许核验过的原生实例。拒绝按应用名称选择已有的个人窗口。
 - **自适应 JPEG 推流**：
   - `SCStream` 仅绑定 `Display B`（`1280×800`, `showsCursor: true`），利用 Apple M4 GPU `CIContext` 编码 JPEG（观看模式默认 `4 FPS, Q55–60`；接管模式自动提至 `10 FPS, Q65`）；
   - 利用 `ScreenCaptureKit` 原生静帧跳过 + 帧哈希去重，静止时零发送、操作时带宽约 `1–3 Mbps`（Tailnet P2P 轻松承载）。
@@ -390,5 +401,4 @@ export interface MacHostProfile {
 
 ### 9.2 二期可选演进
 1. **高帧率硬件编码流**：基于 Apple M4 VideoToolbox H.264 硬编 + Android WebView WebCodecs（或 WebRTC），在相同 Tailnet 带宽下将流畅度提升至 30–60 FPS。
-2. **副屏独立浏览器零冲突通道**：为 `mac-computer-daemon` 增加副屏可见 Chromium CDP 桥，网页类操作优先走 DOM/CDP（完全不占系统光标，与用户在主屏打字 100% 并发），仅在原生 Mac 软件场景回退 `CGEvent`。
-3. **可选 `Virtualization.framework` 独立 VM 后端**：在统一 `ComputerBackend` 接口下扩展独立 Linux/macOS VM 后端，供未来需要多用户云桌面或 100% 绝对双光标并发的场景复用。
+2. **可选 `Virtualization.framework` 独立 VM 后端**：在统一 `ComputerBackend` 接口下扩展独立 Linux/macOS VM 后端，供未来需要多用户云桌面或 100% 绝对双光标并发的场景复用。

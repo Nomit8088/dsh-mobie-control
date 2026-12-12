@@ -31,6 +31,7 @@ import type { ResolvedBotComputerConfig } from "../config.ts";
 import type { BotAccessRequirement } from "../engine/types.ts";
 import type { BotLedger } from "../ledger.ts";
 import type { BotActorScope } from "../types.ts";
+import { MAC_BROWSER, MAC_BROWSER_CONFIRM, mountMacBrowser, type BrowserApprovalDetails } from "./mac-browser.ts";
 import type { BotToolMap } from "./registry.ts";
 
 // ---------------------------------------------------------------------------
@@ -1021,6 +1022,11 @@ export function formatComputerToolProgressSummary(
       : {};
   const errCode = typeof rec.code === "string" ? rec.code : undefined;
 
+  if (toolName === MAC_BROWSER || toolName === MAC_BROWSER_CONFIRM) {
+    const action = toolName === MAC_BROWSER_CONFIRM ? "确认操作" : String(args.action ?? "浏览");
+    return sanitizeToolProgressText(`Mac Chrome · ${action}${rec.approvalRequired ? " · 需要确认" : ""}`, 120);
+  }
+
   if (toolName === "bot_computer_exec") {
     const cmd = summarizeExecCommandShort(args, 84);
     if (phase === "started") {
@@ -1196,6 +1202,7 @@ export interface MountAdminComputerToolsOptions {
   readonly signal: AbortSignal;
   readonly now: () => number;
   readonly assertAccess?: (require?: BotAccessRequirement) => void;
+  readonly consumeApproval?: (tool: string, callId: string | undefined, args: unknown, binding?: Record<string, unknown>) => void;
   readonly onFrame: (observe: ComputerObservePayload, source: string) => void;
   readonly waitForTakeoverRelease: (signal: AbortSignal) => Promise<{
     readonly waited: boolean;
@@ -1208,6 +1215,7 @@ export interface MountedAdminComputerTools {
   readonly mounted: boolean;
   readonly visionToolsMounted: boolean;
   readonly execMounted: boolean;
+  readonly browserApproval?: BrowserApprovalDetails;
 }
 
 /**
@@ -1382,6 +1390,8 @@ export function mountAdminComputerTools(options: MountAdminComputerToolsOptions)
     });
   }
 
+  const browserApproval = bridge.browserReady ? mountMacBrowser(tools, options, bridge, recordAudit, sanitizeToolProgressText) : undefined;
+
   // 3-6. Layer 2: Vision GUI tools (mounted ONLY when selected model supports image input)
   if (supportsImages) {
     const buildObserveResult = (obs: ComputerObservePayload, prefix = "Captured Bot display screenshot") => {
@@ -1554,7 +1564,7 @@ export function mountAdminComputerTools(options: MountAdminComputerToolsOptions)
     tools.bot_computer_app = createTool({
       id: "bot_computer_app",
       description:
-        "Open or focus an application (moving its window to the Bot virtual display by default) or wait briefly on the Mac mini. Automatically captures an updated screenshot after the action.",
+        "Open or focus a non-browser application on the Mac mini Bot display or wait briefly. Never open URLs or user browser windows here. Automatically captures an updated screenshot after the action.",
       inputSchema: z.strictObject({
         action: z.enum(["open", "focus", "wait"]),
         appName: z.string().min(1).max(160).optional(),
@@ -1567,6 +1577,9 @@ export function mountAdminComputerTools(options: MountAdminComputerToolsOptions)
       execute: async inputData => {
         assertAccess?.("computer");
         signal.throwIfAborted();
+        if (inputData.url || /chrome|chromium|safari|firefox|msedge|microsoft[ .]?edge|brave/i.test(`${inputData.appName} ${inputData.bundleId}`)) {
+          return { error: true, code: "computer/blocked-app", message: "Use dedicated Mac Chrome or public sandbox tools. Do not activate personal browsers." };
+        }
         const takeover = await waitForTakeoverRelease(signal);
         assertAccess?.("computer");
         signal.throwIfAborted();
@@ -1622,5 +1635,6 @@ export function mountAdminComputerTools(options: MountAdminComputerToolsOptions)
     mounted: true,
     visionToolsMounted: supportsImages,
     execMounted,
+    browserApproval,
   };
 }

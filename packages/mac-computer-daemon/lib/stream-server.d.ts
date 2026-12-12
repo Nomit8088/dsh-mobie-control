@@ -1,3 +1,4 @@
+import type { BrowserManager } from "./browser-manager.ts";
 import type { AuditLogger } from "./audit.ts";
 import type { ControlStateMachine } from "./control-state.ts";
 import type { HelperRpcClient } from "./helper-client.ts";
@@ -8,6 +9,7 @@ export declare const VIDEO_FRAME_HEADER_BYTES = 17;
 export declare function encodeStreamVideoFrame(frame: BinaryVideoFrame): Buffer;
 export declare function decodeStreamVideoFrame(packet: Buffer): BinaryVideoFrame;
 export interface StreamServerOptions {
+    readonly browser?: BrowserManager;
     readonly bindHost: string;
     readonly port: number;
     readonly tls: TlsMaterial;
@@ -27,6 +29,7 @@ export interface StreamServerOptions {
     readonly allowTestLoopback?: boolean;
 }
 export declare class StreamServer {
+    private readonly browser?;
     private readonly bindHost;
     private readonly requestedPort;
     private readonly tls;
@@ -69,6 +72,11 @@ export declare class StreamServer {
     private ensureHelperStreamRunning;
     private stopHelperStreamIfIdle;
     private handleConnection;
+    private inputGeneration;
+    private hasDesktopViewer;
+    private endBrowserView;
+    private assertBrowserAvailable;
+    private streamBrowser;
     private handleClientMessage;
     /** Broadcast a binary video frame to all authenticated viewers with size and backpressure guards. */
     broadcastFrame(frame: BinaryVideoFrame): boolean;

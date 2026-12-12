@@ -1,3 +1,14 @@
+/**
+ * Tailscale-only TLS + SPKI WebSocket desktop stream server.
+ *
+ * Wire contract (docs/bot/mac-computer.md §6.1):
+ *  - Endpoint: wss://<tailnet-ipv4>:<streamPort>/computer/v1/stream
+ *  - Client first frame (text JSON): { t: "auth", sessionId, ticket }
+ *  - Server auth ok (text JSON):     { t: "ready", width, height, mode, fps }
+ *  - Server video frame (binary):    [1B 0x01][4B seq uint32BE][8B tsMs float64BE][2B w uint16BE][2B h uint16BE][JPEG]
+ *  - Client upstream (text JSON):    mouse / key (accepted ONLY in human_takeover, otherwise silently dropped), mode, ping
+ */
+import { parseMacBrowserAction } from "@dsh-mobile/protocol";
 import { createServer as createHttpsServer } from "node:https";
 import { WebSocket, WebSocketServer } from "ws";
 import { isTailnetIpv4 } from "./tls.js";
@@ -34,6 +45,7 @@ export function decodeStreamVideoFrame(packet) {
     return { seq, timestampMs, width, height, jpeg };
 }
 export class StreamServer {
+    browser;
     bindHost;
     requestedPort;
     tls;
@@ -73,6 +85,7 @@ export class StreamServer {
         this.tls = options.tls;
         this.controlState = options.controlState;
         this.helper = options.helper;
+        this.browser = options.browser;
         this.displayWidth = options.displayWidth;
         this.displayHeight = options.displayHeight;
         this.watchFps = options.watchFps ?? 4;
@@ -180,6 +193,7 @@ export class StreamServer {
         this.pendingSockets.clear();
         for (const [, client] of this.clients) {
             try {
+                this.endBrowserView(client);
                 client.ws.close(1001, "server-shutdown");
             }
             catch {
@@ -216,7 +230,7 @@ export class StreamServer {
         };
     }
     async ensureHelperStreamRunning(forceKeyframe = false) {
-        if (this.clients.size === 0 || !this.helper.isConnected)
+        if (!this.hasDesktopViewer() || !this.helper.isConnected)
             return;
         const { fps, quality } = this.targetStreamProfile();
         try {
@@ -238,7 +252,7 @@ export class StreamServer {
         }
     }
     async stopHelperStreamIfIdle() {
-        if (this.clients.size > 0 || !this.helperStreaming)
+        if (this.hasDesktopViewer() || !this.helperStreaming)
             return;
         this.helperStreaming = false;
         if (this.helper.isConnected) {
@@ -298,6 +312,7 @@ export class StreamServer {
                     // Replace any stale socket with same sessionId.
                     const existing = this.clients.get(session.sessionId);
                     if (existing) {
+                        this.endBrowserView(existing);
                         existing.ws.close(4009, "session-replaced");
                         this.clients.delete(session.sessionId);
                     }
@@ -307,6 +322,7 @@ export class StreamServer {
                     const { fps } = this.targetStreamProfile();
                     this.sendJson(ws, {
                         t: "ready",
+                        ...(session.botId && this.browser ? { browserReady: true } : {}),
                         sessionId: session.sessionId,
                         width: this.displayWidth,
                         height: this.displayHeight,
@@ -335,7 +351,26 @@ export class StreamServer {
                 }
                 return;
             }
-            void this.handleClientMessage(authenticated, msg);
+            const client = authenticated;
+            if ((client.pendingInputs ?? 0) >= 64) {
+                ws.close(4002, "input-overflow");
+                return;
+            }
+            const mayControl = this.controlState.canAcceptRemoteInput();
+            const generation = this.inputGeneration;
+            client.pendingInputs = (client.pendingInputs ?? 0) + 1;
+            client.queue = (client.queue ?? Promise.resolve()).then(async () => {
+                if (this.clients.get(client.session.sessionId) !== client)
+                    return;
+                const input = msg.t === "key" || msg.t === "mouse" || (msg.t === "browser" && msg.input?.action !== "status");
+                if (input && (!mayControl || generation !== this.inputGeneration)) {
+                    this.droppedInputsCount++;
+                    return;
+                }
+                await this.handleClientMessage(client, msg);
+            }).catch(() => {
+                this.sendJson(ws, { t: "browser", error: "浏览器操作失败，请检查连接和页面状态" });
+            }).finally(() => { client.pendingInputs = (client.pendingInputs ?? 1) - 1; });
         });
         ws.on("close", () => {
             clearTimeout(authTimer);
@@ -343,6 +378,7 @@ export class StreamServer {
             if (authenticated) {
                 const current = this.clients.get(authenticated.session.sessionId);
                 if (current?.ws === ws) {
+                    this.endBrowserView(authenticated);
                     this.clients.delete(authenticated.session.sessionId);
                     this.controlState.unregisterStreamSession(authenticated.session.sessionId);
                     void this.stopHelperStreamIfIdle();
@@ -352,6 +388,55 @@ export class StreamServer {
         ws.on("error", () => {
             // Close event handles cleanup.
         });
+    }
+    inputGeneration = 0;
+    hasDesktopViewer() {
+        return Array.from(this.clients.values()).some(c => !c.browserView);
+    }
+    endBrowserView(client) {
+        client.browserInput?.abort("takeover");
+        client.browserView?.abort();
+        client.browserView = undefined;
+    }
+    async assertBrowserAvailable(signal) {
+        const status = await this.helper.getStatus();
+        signal.throwIfAborted();
+        if (status.screenLocked || !status.tcc.screenCapture || this.controlState.mode === "estop") {
+            throw new ComputerError("computer/unavailable", "浏览器已暂停，请检查锁屏、录屏权限和急停状态");
+        }
+    }
+    async streamBrowser(client, owner, signal) {
+        if (!this.browser)
+            return;
+        let failed = false;
+        while (!signal.aborted && client.ws.readyState === WebSocket.OPEN) {
+            try {
+                if (client.ws.bufferedAmount <= this.maxBufferedBytes) {
+                    await this.assertBrowserAvailable(signal);
+                    const frame = await this.browser.frame(owner);
+                    await this.assertBrowserAvailable(signal);
+                    if (signal.aborted)
+                        return;
+                    if (frame.jpeg.length > 0 && frame.jpeg.length <= this.maxFrameBytes) {
+                        client.ws.send(encodeStreamVideoFrame(frame), { binary: true });
+                        this.broadcastFramesCount++;
+                        failed = false;
+                    }
+                    else
+                        this.droppedFramesCount++;
+                }
+                else
+                    this.droppedFramesCount++;
+            }
+            catch {
+                if (signal.aborted)
+                    return;
+                if (!failed)
+                    this.sendJson(client.ws, { t: "browser", error: "浏览器画面暂停，请检查 Chrome、锁屏状态和权限" });
+                failed = true;
+            }
+            await new Promise(resolve => setTimeout(resolve, failed ? 1500 : 1000 / this.targetStreamProfile().fps));
+        }
     }
     async handleClientMessage(client, msg) {
         const type = msg.t;
@@ -367,6 +452,55 @@ export class StreamServer {
                 this.sendJson(client.ws, { t: "state", mode: this.controlState.mode, fps });
             }
             return;
+        }
+        const { accountId, botId } = client.session;
+        const owner = botId && this.browser ? { accountId, botId } : undefined;
+        if (type === "source") {
+            if (!owner || (msg.source !== "desktop" && msg.source !== "browser")) {
+                this.sendJson(client.ws, { t: "browser", error: "当前连接不支持专属浏览器" });
+                return;
+            }
+            this.endBrowserView(client);
+            if (msg.source === "browser")
+                client.browserView = new AbortController();
+            this.sendJson(client.ws, { t: "source", source: msg.source });
+            if (client.browserView) {
+                void this.streamBrowser(client, owner, client.browserView.signal);
+                await this.stopHelperStreamIfIdle();
+            }
+            else
+                await this.ensureHelperStreamRunning(true);
+            return;
+        }
+        if (type !== "mouse" && type !== "key" && type !== "browser")
+            return;
+        const browser = client.browserView && owner ? this.browser : undefined;
+        if (type === "browser" && !browser)
+            return;
+        if (type !== "browser" && (msg.source ?? "desktop") !== (browser ? "browser" : "desktop")) {
+            this.droppedInputsCount++;
+            return;
+        }
+        if (browser && owner && client.browserView) {
+            const watching = type === "browser" && msg.input?.action === "status";
+            const signal = watching ? client.browserView.signal : (client.browserInput = new AbortController()).signal;
+            await this.assertBrowserAvailable(signal);
+            if (type === "browser") {
+                const input = parseMacBrowserAction(msg.input, "phone");
+                if (!input || (input.action !== "status" && !this.controlState.canAcceptRemoteInput())) {
+                    this.sendJson(client.ws, { t: "browser", error: "请先接管浏览器并检查请求参数" });
+                    return;
+                }
+                if (input.action !== "status") {
+                    await browser.run(owner, input, signal);
+                    signal.throwIfAborted();
+                }
+                const status = await browser.run(owner, { action: "status" }, signal);
+                await this.assertBrowserAvailable(signal);
+                if (!signal.aborted)
+                    this.sendJson(client.ws, { t: "browser", status });
+                return;
+            }
         }
         if (type === "mouse") {
             // Strictly accept mouse input ONLY in human_takeover mode; silently drop otherwise.
@@ -401,9 +535,14 @@ export class StreamServer {
                 restoreCursor: false,
             };
             try {
-                await this.helper.mouse(params);
+                if (browser && owner)
+                    await browser.mouse(owner, params, client.browserInput?.signal);
+                else
+                    await this.helper.mouse(params);
             }
             catch (err) {
+                if (browser)
+                    throw err;
                 const code = err instanceof ComputerError ? err.code : "computer/unavailable";
                 this.sendJson(client.ws, { t: "error", code, message: err.message });
             }
@@ -432,9 +571,14 @@ export class StreamServer {
             };
             try {
                 // Note: typed text during takeover (passwords/2FA) is NEVER logged or sent to bot-runtime.
-                await this.helper.keyboard(params);
+                if (browser && owner)
+                    await browser.keyboard(owner, params, client.browserInput?.signal);
+                else
+                    await this.helper.keyboard(params);
             }
             catch (err) {
+                if (browser)
+                    throw err;
                 const code = err instanceof ComputerError ? err.code : "computer/unavailable";
                 this.sendJson(client.ws, { t: "error", code, message: err.message });
             }
@@ -452,7 +596,7 @@ export class StreamServer {
         const packet = encodeStreamVideoFrame(frame);
         let sent = 0;
         for (const client of this.clients.values()) {
-            if (client.ws.readyState !== WebSocket.OPEN)
+            if (client.browserView || client.ws.readyState !== WebSocket.OPEN)
                 continue;
             if (client.ws.bufferedAmount > this.maxBufferedBytes) {
                 this.droppedFramesCount += 1;
@@ -468,6 +612,11 @@ export class StreamServer {
         return false;
     }
     handleModeChange(mode) {
+        this.inputGeneration++;
+        if (mode === "idle" || mode === "estop") {
+            for (const client of this.clients.values())
+                client.browserInput?.abort(mode === "idle" ? "takeover" : "estop");
+        }
         const { fps } = this.targetStreamProfile();
         this.broadcastJson({ t: "state", mode, fps });
         if (this.clients.size > 0) {
@@ -479,6 +628,7 @@ export class StreamServer {
             const client = this.clients.get(sessionId);
             if (!client)
                 continue;
+            this.endBrowserView(client);
             this.clients.delete(sessionId);
             this.sendJson(client.ws, { t: "revoked", sessionId, reason });
             try {
@@ -488,9 +638,7 @@ export class StreamServer {
                 // Ignore.
             }
         }
-        if (this.clients.size === 0) {
-            void this.stopHelperStreamIfIdle();
-        }
+        void this.stopHelperStreamIfIdle();
         this.audit?.log({
             event: "stream.sessions_revoked",
             outcome: "info",

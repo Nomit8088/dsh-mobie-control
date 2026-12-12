@@ -15,6 +15,7 @@ import {
   type BotPersonaPreset,
   type BotSchedule,
 } from "@dsh-mobile/protocol";
+import { isChromeTool } from "../../computer/browser.ts";
 import type { BotToolActivity } from "../../store/bot-store.ts";
 import { botDshApprovalTarget, isBotDshWriteTool } from "../../store/bot-dsh-view.ts";
 
@@ -413,6 +414,16 @@ export function humanizeBotTool(tool: Pick<BotToolActivity, "toolName" | "phase"
     BLOCKED_PATTERN.test(summary),
   );
 
+  if (isChromeTool(name)) {
+    return {
+      kind: "computer",
+      label: tool.phase === "completed" ? "已操作 Mac 专属 Chrome"
+        : tool.phase === "failed" ? "专属 Chrome 操作未完成"
+          : tool.phase === "awaiting_confirmation" ? "等待确认专属 Chrome 操作" : "正在操作 Mac 专属 Chrome",
+      ...(summary ? { detail: summary } : {}),
+      blocked,
+    };
+  }
   if (name === "bot_computer_profile") {
     return {
       kind: "computer",
@@ -839,6 +850,23 @@ export function formatBotConfirmation(confirmation: BotPendingConfirmation): For
       confirmAgainLabel: "再次点击 · 确认写入",
       rows: connectorWriteRows(tool, args),
       ...(rawJson ? { rawJson } : {}),
+    };
+  }
+
+  if (tool === "bot_computer_browser_confirm") {
+    for (const [key, label] of Object.entries({
+      action: "操作", host: "网站", tabId: "标签页", ref: "页面元素", key: "按键", fileName: "文件名",
+      textLength: "输入字符数", x: "横坐标", y: "纵坐标",
+    })) {
+      const value = args[key];
+      if (typeof value === "number" || typeof value === "string") rows.push({ label, value: String(value) });
+    }
+    return {
+      title: confirmation.title || "确认 Mac 专属 Chrome 操作",
+      ...(confirmation.summary ? { summary: confirmation.summary } : {}),
+      approveLabel: "允许本次操作",
+      confirmAgainLabel: "再次点击 · 确认操作",
+      rows,
     };
   }
 

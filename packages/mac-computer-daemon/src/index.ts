@@ -4,6 +4,9 @@
  * loopback reverse WebSocket bridge to bot-runtime, control state machine,
  * exec runner, audit logger, optional caffeinate keep-awake, and graceful teardown.
  */
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+import { BrowserManager } from "./browser-manager.ts";
 import { spawn, type ChildProcess } from "node:child_process";
 import { pathToFileURL } from "node:url";
 import { AuditLogger } from "./audit.ts";
@@ -49,6 +52,7 @@ export class MacComputerDaemon {
   readonly execRunner: ExecRunner;
   readonly helper: HelperRpcClient;
 
+  private readonly browser?: BrowserManager;
   private tlsMaterial: TlsMaterial | null = null;
   private streamServerImpl: StreamServer | null = null;
   private reverseBridgeImpl: ReverseBridgeClient | null = null;
@@ -64,6 +68,13 @@ export class MacComputerDaemon {
     this.shouldStartHelper = options.startHelper ?? true;
     this.shouldStartBridge = options.startBridge ?? true;
 
+    if (existsSync("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")) {
+      this.browser = new BrowserManager({
+        rootDir: join(this.config.dataDir, "browsers"),
+        width: this.config.display.botWidth,
+        height: this.config.display.botHeight,
+      });
+    }
     this.audit = new AuditLogger({
       filePath: this.config.auditLogPath,
       secrets: [this.config.authToken],
@@ -151,6 +162,7 @@ export class MacComputerDaemon {
       tls: this.tlsMaterial,
       controlState: this.controlState,
       helper: this.helper,
+      browser: this.browser,
       displayWidth: this.config.display.botWidth,
       displayHeight: this.config.display.botHeight,
       watchFps: this.config.stream.watchFps,
@@ -172,6 +184,7 @@ export class MacComputerDaemon {
       displayHeight: this.config.display.botHeight,
       controlState: this.controlState,
       helper: this.helper,
+      browser: this.browser,
       sensitiveAppPolicy: this.sensitiveAppPolicy,
       execRunner: this.execRunner,
       streamServer: this.streamServerImpl,
@@ -225,6 +238,7 @@ export class MacComputerDaemon {
         // Ignore.
       }
     }
+    await this.browser?.close();
     await this.helper.stop();
 
     if (this.caffeinateProc) {

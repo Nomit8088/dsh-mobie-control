@@ -538,7 +538,7 @@ function createComputerHarness(modelHandler, {
 }
 
 /** Lightweight mock daemon WS client speaking M1 wire protocol directly to ComputerBridgeServer. */
-async function connectMockDaemon(bridgeUrl, authToken, onRpc) {
+async function connectMockDaemon(bridgeUrl, authToken, onRpc, browserReady) {
   const receivedFrames = [];
   const ws = new WebSocket(bridgeUrl, {
     headers: {
@@ -574,6 +574,7 @@ async function connectMockDaemon(bridgeUrl, authToken, onRpc) {
     t: "hello",
     protocolVersion: 1,
     daemonId: "mcd_mock01",
+    browserReady,
     hostName: "mac-mini-test",
     controlMode: "idle",
     state: {
@@ -1020,6 +1021,129 @@ describe("M2 Mac mini computer control (config, bridge, isolation, vision loop, 
       "bot_computer_observe",
       "bot_computer_profile",
     ]);
+  });
+
+  test("dedicated Chrome routes text interactions and binds one explicit confirmation to the original action", async t => {
+    const calls = [];
+    let step = 0;
+    const harness = createComputerHarness((controller, options) => {
+      const prompt = JSON.stringify(options.prompt);
+      if (++step === 1) {
+        assert.match(prompt, /Prefer bot_computer_browser/);
+        emitToolCallTurn(controller, "tc_snapshot", "bot_computer_browser", { action: "snapshot" });
+      } else if (step === 2) {
+        emitToolCallTurn(controller, "tc_click", "bot_computer_browser", { action: "click", ref: "e12" });
+      } else if (step === 3) {
+        const requestId = prompt.match(/requestId.{1,10}?([a-f0-9-]{36})/)?.[1];
+        assert.ok(requestId);
+        emitToolCallTurn(controller, "tc_confirm", "bot_computer_browser_confirm", { requestId });
+      } else {
+        emitTextTurn(controller, "browser-done");
+      }
+    });
+    t.after(() => harness.cleanup());
+    const { url } = await harness.runtime.start();
+    const daemon = await connectMockDaemon(harness.runtime.computerBridge.url, STRONG_SECRET, (method, params) => {
+      assert.equal(method, "computer/browser");
+      calls.push(params);
+      return params.input.action === "click" && !params.input.approved
+        ? { approvalRequired: true, reason: "Submit order", host: "shop.example", label: "Pay\nTOKEN=secret" } : { ok: true };
+    }, true);
+    t.after(() => daemon.close());
+    const client = createWsTestClient(url);
+    await client.waitOpen();
+    t.after(() => client.close());
+    await client.handshake(harness.createAppClient("admin").appClient);
+    const turn = await client.rpc("bot/turn/send", {
+      requestId: "req_mac_browser", text: "use Chrome", modelOverride: "deepseek/deepseek-reasoner-text",
+    });
+    const frame = await client.waitForFrame(f => f.t === "bot/confirm/request" || f.t === "bot/turn/terminal");
+    assert.equal(frame.t, "bot/confirm/request", JSON.stringify(frame));
+    const { confirmation } = frame;
+    assert.equal(confirmation.toolCallId, "tc_confirm");
+    assert.equal(confirmation.allowTurnGrant, undefined);
+    assert.deepEqual(confirmation.argsPreview, { action: "click", ref: "e12", host: "shop.example", label: "Pay TOKEN=[REDACTED]" });
+    assert.match(confirmation.summary, /shop\.example.*Pay/);
+    assert.doesNotMatch(JSON.stringify(confirmation), /secret/);
+    assert.match(confirmation.summary, /Submit order/);
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1].accountId, ADMIN_ACCOUNT_ID);
+    assert.equal(calls[1].botId, harness.adminBotId);
+    assert.equal(calls[1].threadId, botMainThreadId(harness.adminBotId, ADMIN_ACCOUNT_ID));
+    assert.equal(calls[1].input.approved, undefined);
+    const response = await client.rpc("bot/confirm/respond", {
+      confirmId: confirmation.confirmId, turnId: frame.turnId, toolCallId: confirmation.toolCallId,
+      argsDigest: confirmation.argsDigest, decision: { approved: true },
+    });
+    assert.equal(response.ok, true);
+    const terminal = await client.waitForFrame(f => f.t === "bot/turn/terminal" && f.turnId === turn.value.turnId);
+    assert.equal(terminal.status, "completed");
+    assert.deepEqual(calls[2]?.input, { action: "click", ref: "e12", approved: true });
+    assert.equal(calls.length, 3);
+  });
+
+  test("Chrome denies scripts, management and forged approvals and skips stale actions", async () => {
+    const calls = [], frames = [];
+    let takeover = false;
+    const options = {
+      scope: { accountId: ADMIN_ACCOUNT_ID, botId: "bot", threadId: "thread", permissions: { computer: true } },
+      computerConfig: { enabled: true, ownerAccountId: ADMIN_ACCOUNT_ID, execEnabled: false },
+      bridge: { browserReady: true, browser: async params => { calls.push(params); return { result: { ok: true } }; } },
+      ledger: { appendAudit() {} }, supportsImages: false, unattended: false, signal: new AbortController().signal,
+      now: Date.now, onFrame: obs => frames.push(obs), consumeApproval: () => assert.fail("forged confirmation"),
+      waitForTakeoverRelease: async () => ({ waited: takeover, observe: null }),
+    };
+    const { tools } = mountAdminComputerTools(options);
+    const browser = tools.bot_computer_browser;
+    for (const args of [
+      { action: "settings", autoDownload: true }, { action: "clear" }, { action: "evaluate", script: "1" },
+      { action: "close_tab" }, { action: "switch_tab" }, { action: "select", ref: "e1", text: "" },
+      { action: "open", url: "javascript:alert(1)" }, { action: "open", url: "file:///etc/passwd" },
+      { action: "open", url: "http://user:pass@example.org" }, { action: "snapshot", approved: true },
+      { action: "upload", ref: "e1", fileName: "../file" }, { action: "click", x: 1, y: 2 }, { action: "screenshot" },
+    ]) assert.equal((await browser.execute(args)).error, true);
+    assert.equal((await tools.bot_computer_browser_confirm.beforeApproval({ requestId: "invalid" })).proceed, false);
+    takeover = true;
+    assert.equal((await browser.execute({ action: "click", ref: "e1" })).actionSkipped, true);
+    assert.equal(calls.length, 0);
+    assert.equal(frames.length, 0);
+  });
+
+  test("Chrome strips screenshot payloads, forwards rpc_cancel and revokes a Bot without a stream", async t => {
+    const harness = createComputerHarness(controller => emitTextTurn(controller, "done"));
+    t.after(() => harness.cleanup());
+    await harness.runtime.start();
+    const bridge = harness.runtime.computerBridge;
+    const started = Promise.withResolvers();
+    const daemon = await connectMockDaemon(bridge.url, STRONG_SECRET, async (method, params) => {
+      if (params.input.action === "screenshot") return makeFakeObserve(1);
+      started.resolve();
+      return new Promise(() => {});
+    }, true);
+    t.after(() => daemon.close());
+    const ac = new AbortController();
+    const owner = { accountId: ADMIN_ACCOUNT_ID, botId: harness.adminBotId, threadId: "topic" };
+    const screenshot = await bridge.browser({ ...owner, input: { action: "screenshot" } }, ac.signal);
+    assert.ok(screenshot.observe.jpegBase64);
+    assert.equal(Object.hasOwn(screenshot.result, "jpegBase64"), false);
+    const task = bridge.browser({ ...owner, input: { action: "wait" } }, ac.signal);
+    await started.promise;
+    ac.abort();
+    await assert.rejects(task, { code: "turn/cancelled" });
+    await assert.rejects(bridge.callRpc("computer/browser", { ...owner, input: { action: "snapshot" } }, { timeoutMs: 20 }),
+      { code: "computer/unavailable" });
+    bridge.revokeForBot(owner.botId, owner.accountId);
+    await delay(30);
+    for (const action of ["wait", "snapshot"]) {
+      const rpc = daemon.receivedFrames.find(f => f.params?.input?.action === action);
+      assert.ok(daemon.receivedFrames.some(f => f.t === "rpc_cancel" && f.id === rpc.id));
+    }
+    assert.ok(daemon.receivedFrames.some(f => f.t === "revoke" && f.accountId === owner.accountId && f.botId === owner.botId));
+    await daemon.close();
+    const legacy = await connectMockDaemon(bridge.url, STRONG_SECRET, () => ({ ok: true }));
+    t.after(() => legacy.close());
+    assert.equal(bridge.browserReady, false);
+    await assert.rejects(bridge.browser({ ...owner, input: { action: "snapshot" } }, new AbortController().signal), { code: "computer/unavailable" });
   });
 
   test("bot_computer_exec beforeApproval blocks privilege/TCC/Keychain/secret paths fail-closed WITHOUT confirmation card; benign command requires approval", async t => {

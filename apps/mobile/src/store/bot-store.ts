@@ -152,6 +152,7 @@ import {
   type BotVerify,
   type MacHostProfile,
 } from "@dsh-mobile/protocol";
+import { isChromeTool } from "../computer/browser.ts";
 import type {
   AppBotsDirectoryResult,
   PlatformAccountClient,
@@ -267,6 +268,7 @@ export interface BotLoadedDeliverable {
  *    scrolling card turns into a grayed-out locked non-clickable box.
  */
 export interface BotComputerTurnRecord {
+  readonly browser?: boolean;
   readonly messageId: string;
   readonly turnId: string;
   readonly live: boolean;
@@ -1995,7 +1997,7 @@ export class BotStore {
             const lastTool = computerTools.length > 0 ? computerTools[computerTools.length - 1] : null;
             const summary = lastTool?.summary?.trim()
               || (computerTools.length > 0
-                ? `本轮已完成 ${computerTools.length} 步 Mac 桌面操作`
+                ? `本轮已完成 ${computerTools.length} 步 Mac ${isChromeTool(lastTool?.toolName) ? "专属 Chrome" : "桌面"}操作`
                 : "本轮已完成 Mac 桌面操作");
             const retired = a.computerTurnRecords
               .filter(r => r.messageId !== assistantMsgId && r.turnId !== frame.turnId)
@@ -2006,6 +2008,7 @@ export class BotStore {
                 messageId: assistantMsgId,
                 turnId: frame.turnId,
                 live: true,
+                ...(isChromeTool(lastTool?.toolName) ? { browser: true } : {}),
                 summary,
                 toolCount: Math.max(1, computerTools.length),
                 finishedAt: frame.finishedAt,

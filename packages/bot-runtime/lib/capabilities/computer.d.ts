@@ -3,6 +3,7 @@ import type { ResolvedBotComputerConfig } from "../config.ts";
 import type { BotAccessRequirement } from "../engine/types.ts";
 import type { BotLedger } from "../ledger.ts";
 import type { BotActorScope } from "../types.ts";
+import { type BrowserApprovalDetails } from "./mac-browser.ts";
 import type { BotToolMap } from "./registry.ts";
 export interface ComputerExecPrecheckResult {
     readonly allowed: boolean;
@@ -53,6 +54,7 @@ export interface MountAdminComputerToolsOptions {
     readonly signal: AbortSignal;
     readonly now: () => number;
     readonly assertAccess?: (require?: BotAccessRequirement) => void;
+    readonly consumeApproval?: (tool: string, callId: string | undefined, args: unknown, binding?: Record<string, unknown>) => void;
     readonly onFrame: (observe: ComputerObservePayload, source: string) => void;
     readonly waitForTakeoverRelease: (signal: AbortSignal) => Promise<{
         readonly waited: boolean;
@@ -64,6 +66,7 @@ export interface MountedAdminComputerTools {
     readonly mounted: boolean;
     readonly visionToolsMounted: boolean;
     readonly execMounted: boolean;
+    readonly browserApproval?: BrowserApprovalDetails;
 }
 /**
  * Single audited mount point for admin-only `bot_computer_*` tools.

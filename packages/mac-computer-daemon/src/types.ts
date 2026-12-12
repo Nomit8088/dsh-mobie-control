@@ -54,6 +54,7 @@ export interface AuthEpochTuple {
 export type AuthEpochValue = string | number | AuthEpochTuple;
 
 export interface StreamTicketBinding {
+  readonly botId?: string;
   readonly accountId: string;
   readonly deviceId: string;
   readonly registrationId: string;
@@ -62,6 +63,7 @@ export interface StreamTicketBinding {
 }
 
 export interface IssuedStreamTicket {
+  readonly botId?: string;
   readonly sessionId: string;
   readonly ticket: string;
   readonly expiresAt: number;
@@ -72,6 +74,7 @@ export interface IssuedStreamTicket {
 }
 
 export interface ActiveStreamSession {
+  readonly botId?: string;
   readonly sessionId: string;
   readonly accountId: string;
   readonly deviceId: string;
@@ -81,6 +84,7 @@ export interface ActiveStreamSession {
 }
 
 export interface RevokeFilter {
+  readonly botId?: string;
   readonly sessionId?: string;
   readonly accountId?: string;
   readonly deviceId?: string;

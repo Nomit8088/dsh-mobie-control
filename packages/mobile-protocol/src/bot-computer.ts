@@ -17,6 +17,60 @@ export type BotComputerControlAction = (typeof BOT_COMPUTER_CONTROL_ACTIONS)[num
 export const BOT_COMPUTER_EXEC_POLICIES = ["smart", "auto_safe", "always_ask"] as const;
 export type BotComputerExecPolicy = (typeof BOT_COMPUTER_EXEC_POLICIES)[number];
 
+// The runtime and daemon negotiate this channel in hello. A phone discovers it
+// separately in the authenticated P2P ready frame, keeping v1 RPCs unchanged.
+export const MAC_BROWSER_PHONE_ACTIONS = [
+  "status", "tabs", "new_tab", "switch_tab", "close_tab", "open", "back", "forward", "reload", "restart", "clear", "settings",
+] as const;
+export const MAC_BROWSER_ACTIONS = [
+  ...MAC_BROWSER_PHONE_ACTIONS, "snapshot", "click", "fill", "type", "select", "press", "scroll", "wait", "screenshot", "download", "upload",
+] as const;
+export interface MacBrowserAction {
+  readonly action: (typeof MAC_BROWSER_ACTIONS)[number];
+  readonly url?: string;
+  readonly tabId?: string;
+  readonly ref?: string;
+  readonly text?: string;
+  readonly key?: string;
+  readonly fileName?: string;
+  readonly x?: number;
+  readonly y?: number;
+  readonly deltaX?: number;
+  readonly deltaY?: number;
+  readonly waitMs?: number;
+  readonly idleMinutes?: number;
+  readonly autoDownload?: boolean;
+  /** Only the trusted runtime may set this after an explicit approval. */
+  readonly approved?: boolean;
+}
+
+export function parseMacBrowserAction(value: unknown, source: "runtime" | "phone"): MacBrowserAction | null {
+  return parseSnapshot<MacBrowserAction>(value, v => {
+    if (!isPlainObj(v) || typeof v.action !== "string") return false;
+    const phone = source === "phone";
+    const allowed: readonly string[] = phone ? MAC_BROWSER_PHONE_ACTIONS : MAC_BROWSER_ACTIONS;
+    if (!allowed.includes(v.action) || (!phone && ["clear", "settings", "restart", "status"].includes(v.action))) return false;
+    const checks: Record<string, (field: unknown) => boolean> = {
+      url: x => isSafeText(x, 4096), tabId: x => isSafeText(x, 128),
+    };
+    if (phone && v.action === "settings") {
+      checks.autoDownload = isBool;
+      checks.idleMinutes = x => isPosInt(x, 120);
+    }
+    if (!phone) {
+      const delta = (x: unknown) => typeof x === "number" && Number.isFinite(x) && Math.abs(x) <= 100_000;
+      Object.assign(checks, {
+        approved: isBool, x: isNonNegFinite, y: isNonNegFinite, deltaX: delta, deltaY: delta,
+        ref: (x: unknown) => isSafeText(x, 256), key: (x: unknown) => isSafeText(x, 128),
+        fileName: (x: unknown) => isSafeText(x, 255) && !/[\\/]/u.test(x) && x !== "." && x !== "..",
+        text: (x: unknown) => typeof x === "string" && x.length <= 16_384,
+        waitMs: (x: unknown) => isNonNegFinite(x, 30_000),
+      });
+    }
+    return Object.keys(v).every(key => key === "action" || (Object.hasOwn(checks, key) && checks[key]!(v[key])));
+  });
+}
+
 export interface BotComputerSettings {
   readonly enabled: boolean;
   readonly execPolicy: BotComputerExecPolicy;

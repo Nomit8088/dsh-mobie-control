@@ -86,6 +86,12 @@ html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#
   var cursorX = Math.round(displayW / 2);
   var cursorY = Math.round(displayH / 2);
 
+  var browserReady = false;
+  var source = "desktop";
+  var requestedSource = null;
+  var sourceTimer = null;
+  var awaitingPage = false;
+  var frameGeneration = 0;
   var ws = null;
   var pingTimer = null;
   var decoding = false;
@@ -106,6 +112,10 @@ html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#
   function sendWs(payload) {
     if (!ws || ws.readyState !== 1) return false;
     try {
+      if (payload.t === "mouse" || payload.t === "key") {
+        if (!isTakeover() || requestedSource || awaitingPage || !hasRenderedFirstFrame) return false;
+        if (source === "browser") payload.source = "browser";
+      }
       ws.send(JSON.stringify(payload));
       return true;
     } catch (_) {
@@ -186,6 +196,7 @@ html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#
     decoding = true;
 
     function commitSize() {
+      if (next.generation !== frameGeneration) return false;
       if (next.width > 0 && next.height > 0 && (canvas.width !== next.width || canvas.height !== next.height)) {
         canvas.width = next.width;
         canvas.height = next.height;
@@ -195,6 +206,7 @@ html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#
       }
       if (!hasRenderedFirstFrame) {
         hasRenderedFirstFrame = true;
+        postToRn({ t: "viewer/painted", source: source });
         hintEl.classList.add("hidden");
       }
       lastFrameSeq = next.seq;
@@ -213,6 +225,7 @@ html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#
         framesInWindow = 0;
         statsWindowStart = now;
       }
+      return true;
     }
 
     function done() {
@@ -222,8 +235,7 @@ html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#
 
     if (typeof createImageBitmap === "function") {
       createImageBitmap(next.blob).then(function(bitmap) {
-        commitSize();
-        if (ctx) ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+        if (commitSize() && ctx) ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
         if (typeof bitmap.close === "function") bitmap.close();
         done();
       }).catch(function() {
@@ -233,8 +245,7 @@ html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#
       var url = URL.createObjectURL(next.blob);
       var img = new Image();
       img.onload = function() {
-        commitSize();
-        if (ctx) ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        if (commitSize() && ctx) ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
         URL.revokeObjectURL(url);
         done();
       };
@@ -256,6 +267,7 @@ html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#
     if (width <= 0 || height <= 0) return;
     var jpegBytes = new Uint8Array(buffer, HEADER_BYTES);
     pendingFrame = {
+      generation: frameGeneration,
       seq: seq,
       width: width,
       height: height,
@@ -536,10 +548,44 @@ html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#
     gesture.dragging = false;
   });
 
+  // Drop queued frames and asynchronous decodes from the prior surface, even at equal resolutions.
+  function resetSurface() {
+    frameGeneration++;
+    pendingFrame = null;
+    hasRenderedFirstFrame = false;
+    postToRn({ t: "viewer/blank" });
+    if (ctx) ctx.clearRect(0, 0, canvas.width, canvas.height);
+    hintEl.textContent = source === "browser" ? "正在等待 Chrome 页面…" : "正在等待 Mac 副屏首帧…";
+    hintEl.classList.remove("hidden");
+    clearLongPress();
+    gesture.mode = "none";
+    gesture.dragging = false;
+    lastTapCoord = null;
+    lastTapAt = 0;
+    zoom = 1;
+    panX = panY = 0;
+    fitCanvas();
+  }
+
   // ----- RN -> WebView command receiver -----
   window.__cetusComputerReceive = function(cmd) {
     if (!cmd || typeof cmd !== "object") return;
-    if (cmd.t === "setControlMode" && typeof cmd.mode === "string") {
+    if (cmd.t === "source") {
+      if (!browserReady || requestedSource || cmd.source === source ||
+          (cmd.source !== "desktop" && cmd.source !== "browser")) return;
+      requestedSource = cmd.source;
+      sendWs({ t: "source", source: requestedSource });
+      // No acknowledgement means the input destination is ambiguous. Force a fresh session.
+      sourceTimer = setTimeout(function() { ws.close(4010, "source timeout"); }, 30000);
+    } else if (cmd.t === "browser") {
+      if (!browserReady || requestedSource || source !== "browser" || !cmd.input) return;
+      if (cmd.input.action !== "status" && !isTakeover()) {
+        postToRn({ t: "viewer/browserError", error: "请先接管浏览器" });
+        return;
+      }
+      if (cmd.input.action !== "status" && cmd.input.action !== "settings") awaitingPage = true;
+      sendWs({ t: "browser", input: cmd.input });
+    } else if (cmd.t === "setControlMode" && typeof cmd.mode === "string") {
       var wasTakeover = isTakeover();
       controlMode = cmd.mode;
       updateCursorOverlay();
@@ -590,17 +636,40 @@ html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#
       try { msg = JSON.parse(ev.data); } catch (_) { return; }
       if (!msg || typeof msg !== "object") return;
       if (msg.t === "ready") {
+        browserReady = msg.browserReady === true;
         if (typeof msg.width === "number" && msg.width > 0) displayW = msg.width;
         if (typeof msg.height === "number" && msg.height > 0) displayH = msg.height;
         if (typeof msg.mode === "string") controlMode = msg.mode;
         fitCanvas();
         postToRn({
           t: "viewer/ready",
+          browserReady: browserReady,
           width: displayW,
           height: displayH,
           mode: controlMode,
           fps: typeof msg.fps === "number" ? msg.fps : 4,
         });
+      } else if (browserReady && msg.t === "source" && requestedSource && msg.source === requestedSource) {
+        clearTimeout(sourceTimer);
+        awaitingPage = false;
+        source = requestedSource;
+        requestedSource = null;
+        resetSurface();
+        postToRn({ t: "viewer/source", source: source });
+      } else if (browserReady && msg.t === "browser") {
+        if (typeof msg.error === "string") {
+          // An old browser frame error can race the desktop acknowledgement.
+          if (requestedSource === "desktop") return;
+          clearTimeout(sourceTimer);
+          requestedSource = null;
+          awaitingPage = false;
+          if (source === "browser") resetSurface();
+          postToRn({ t: "viewer/browserError", error: msg.error.slice(0, 512) || "Chrome 操作失败" });
+        } else if (source === "browser" && !requestedSource && msg.status && ev.data.length <= 1048576) {
+          if (awaitingPage) resetSurface();
+          awaitingPage = false;
+          postToRn({ t: "viewer/browser", status: msg.status });
+        }
       } else if (msg.t === "state") {
         if (typeof msg.mode === "string") {
           controlMode = msg.mode;
@@ -623,6 +692,7 @@ html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#
     };
 
     ws.onclose = function(ev) {
+      clearTimeout(sourceTimer);
       if (pingTimer) { clearInterval(pingTimer); pingTimer = null; }
       var code = typeof ev.code === "number" ? ev.code : 1006;
       var reason = typeof ev.reason === "string" ? ev.reason : "";

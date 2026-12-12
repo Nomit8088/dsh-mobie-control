@@ -1,4 +1,4 @@
-import { type BotAuthEpoch, type BotComputerContext, type BotComputerControlAction, type BotComputerControlResult, type BotComputerStateFrame, type BotComputerStateMode, type BotComputerStatusResult, type BotComputerStreamCloseResult, type BotComputerStreamOpenResult, type MacHostProfile } from "@dsh-mobile/protocol";
+import { type BotAuthEpoch, type BotComputerContext, type BotComputerControlAction, type BotComputerControlResult, type BotComputerStateFrame, type BotComputerStateMode, type BotComputerStatusResult, type BotComputerStreamCloseResult, type BotComputerStreamOpenResult, type MacBrowserAction, type MacHostProfile } from "@dsh-mobile/protocol";
 import { type ResolvedBotComputerConfig } from "./config.ts";
 import type { BotLedger } from "./ledger.ts";
 export declare const COMPUTER_INTERNAL_BRIDGE_PATH: "/internal/computer/v1";
@@ -102,6 +102,7 @@ export declare class ComputerBridgeServer {
     get port(): number;
     get url(): string;
     get isListening(): boolean;
+    get browserReady(): boolean;
     get isDaemonOnline(): boolean;
     get daemonId(): string | null;
     get hostName(): string | null;
@@ -146,6 +147,16 @@ export declare class ComputerBridgeServer {
         readonly raw: Record<string, unknown>;
         readonly observe: ComputerObservePayload | null;
     }>;
+    browser(params: {
+        accountId: string;
+        botId: string;
+        botName?: string;
+        threadId: string;
+        input: MacBrowserAction;
+    }, signal: AbortSignal): Promise<{
+        result: Record<string, unknown>;
+        observe: ComputerObservePayload | null;
+    }>;
     app(params: ComputerAppParams, signal?: AbortSignal): Promise<{
         readonly raw: Record<string, unknown>;
         readonly observe: ComputerObservePayload | null;
@@ -175,6 +186,7 @@ export declare class ComputerBridgeServer {
         readonly reason?: string;
     }): boolean;
     pushRevoke(params: {
+        readonly botId?: string;
         readonly sessionId?: string;
         readonly accountId?: string;
         readonly deviceId?: string;

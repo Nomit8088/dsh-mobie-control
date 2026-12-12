@@ -249,7 +249,7 @@ swiftc \
   -framework Foundation \
   -framework ScreenCaptureKit \
   -o "$BIN_PATH" \
-  "$SCRIPT_DIR/main.swift"
+  "$SCRIPT_DIR/NativePolicy.swift" "$SCRIPT_DIR/main.swift"
 
 chmod 755 "$BIN_PATH"
 

@@ -563,6 +563,7 @@ export class ControlStateMachine {
       ticketBuf: Buffer.from(ticket, "utf8"),
       expiresAt,
       accountId: binding.accountId,
+      ...(binding.botId ? { botId: binding.botId } : {}),
       deviceId: binding.deviceId,
       registrationId: binding.registrationId,
       authEpoch: binding.authEpoch,
@@ -574,6 +575,7 @@ export class ControlStateMachine {
       ticket: stored.ticket,
       expiresAt: stored.expiresAt,
       accountId: stored.accountId,
+      ...(stored.botId ? { botId: stored.botId } : {}),
       deviceId: stored.deviceId,
       registrationId: stored.registrationId,
       authEpoch: stored.authEpoch,
@@ -611,6 +613,7 @@ export class ControlStateMachine {
     const session: ActiveStreamSession = {
       sessionId: stored.sessionId,
       accountId: stored.accountId,
+      ...(stored.botId ? { botId: stored.botId } : {}),
       deviceId: stored.deviceId,
       registrationId: stored.registrationId,
       authEpoch: stored.authEpoch,
@@ -646,6 +649,7 @@ export class ControlStateMachine {
   revokeStreams(filter: RevokeFilter): string[] {
     const reason = filter.reason ?? "revoked";
     const matches = (entry: {
+      botId?: string;
       sessionId: string;
       accountId: string;
       deviceId: string;
@@ -653,13 +657,15 @@ export class ControlStateMachine {
       authEpoch: AuthEpochValue;
     }): boolean => {
       if (filter.all) return true;
+      if (filter.botId !== undefined && entry.botId !== filter.botId) return false;
       if (filter.sessionId !== undefined && entry.sessionId !== filter.sessionId) return false;
       if (filter.accountId !== undefined && entry.accountId !== filter.accountId) return false;
       if (filter.deviceId !== undefined && entry.deviceId !== filter.deviceId) return false;
       if (filter.registrationId !== undefined && entry.registrationId !== filter.registrationId) return false;
       if (filter.authEpoch !== undefined && !authEpochsEqual(entry.authEpoch, filter.authEpoch)) return false;
       return (
-        filter.sessionId !== undefined
+        filter.botId !== undefined
+        || filter.sessionId !== undefined
         || filter.accountId !== undefined
         || filter.deviceId !== undefined
         || filter.registrationId !== undefined

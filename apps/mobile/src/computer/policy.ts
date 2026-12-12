@@ -3,7 +3,8 @@
  * for Admin Mac Computer Control (`bot/v1/computer`). Zero React Native imports so
  * `node --test` verifies every invariant directly.
  */
-import { isBotComputerStateMode, type BotComputerStateMode } from "@dsh-mobile/protocol";
+import { isBotComputerStateMode, parseMacBrowserAction, type BotComputerStateMode } from "@dsh-mobile/protocol";
+import { normalizeBrowserInput, parseBrowserStatus, type BrowserInput, type BrowserStatus, type WatchSource } from "./browser.ts";
 
 export const BOT_COMPUTER_AUTH_PATH = "/__cetus_computer_auth" as const;
 export const BOT_COMPUTER_LOCAL_STREAM_PATH = "/stream" as const;
@@ -130,8 +131,14 @@ export function clampDisplayCoord(
 
 export type ViewerInboundMessage =
   | { readonly t: "viewer/connecting" }
+  | { readonly t: "viewer/blank" }
+  | { readonly t: "viewer/painted"; readonly source: WatchSource }
+  | { readonly t: "viewer/source"; readonly source: WatchSource }
+  | { readonly t: "viewer/browser"; readonly status: BrowserStatus }
+  | { readonly t: "viewer/browserError"; readonly error: string }
   | {
       readonly t: "viewer/ready";
+      readonly browserReady?: true;
       readonly width: number;
       readonly height: number;
       readonly mode: BotComputerStateMode;
@@ -164,7 +171,7 @@ function isFiniteNonNeg(value: unknown, max: number): value is number {
 
 /** Strictly parses WebView -> RN postMessage payloads; drops malformed or unknown shapes. */
 export function parseViewerInboundMessage(raw: string): ViewerInboundMessage | null {
-  if (typeof raw !== "string" || raw.length === 0 || raw.length > 8_192) return null;
+  if (typeof raw !== "string" || raw.length === 0 || raw.length > 1_048_576) return null;
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
@@ -174,7 +181,19 @@ export function parseViewerInboundMessage(raw: string): ViewerInboundMessage | n
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
   const msg = parsed as Record<string, unknown>;
 
+  if (msg.t !== "viewer/browser" && raw.length > 8_192) return null;
   switch (msg.t) {
+    case "viewer/blank":
+      return { t: msg.t };
+    case "viewer/painted":
+    case "viewer/source":
+      return msg.source === "browser" || msg.source === "desktop" ? { t: msg.t, source: msg.source } : null;
+    case "viewer/browser": {
+      const status = parseBrowserStatus(msg.status);
+      return status ? { t: msg.t, status } : null;
+    }
+    case "viewer/browserError":
+      return isSafeString(msg.error, 512) && msg.error ? { t: msg.t, error: msg.error } : null;
     case "viewer/connecting":
       return { t: "viewer/connecting" };
     case "viewer/ready":
@@ -188,6 +207,7 @@ export function parseViewerInboundMessage(raw: string): ViewerInboundMessage | n
       }
       return {
         t: "viewer/ready",
+        ...(msg.browserReady === true ? { browserReady: true as const } : {}),
         width: Math.round(msg.width),
         height: Math.round(msg.height),
         mode: msg.mode,
@@ -251,6 +271,8 @@ export function parseViewerInboundMessage(raw: string): ViewerInboundMessage | n
 }
 
 export type ViewerOutboundCommand =
+  | { readonly t: "source"; readonly source: WatchSource }
+  | { readonly t: "browser"; readonly input: BrowserInput }
   | { readonly t: "setControlMode"; readonly mode: BotComputerStateMode }
   | { readonly t: "setInputMode"; readonly inputMode: BotComputerInputMode }
   | { readonly t: "resetView" }
@@ -271,6 +293,16 @@ const ALLOWED_MODIFIERS = new Set(["cmd", "ctrl", "alt", "shift"]);
 export function buildViewerCommandScript(cmd: ViewerOutboundCommand): string | null {
   let normalized: ViewerOutboundCommand;
   switch (cmd.t) {
+    case "source":
+      if (cmd.source !== "desktop" && cmd.source !== "browser") return null;
+      normalized = { t: cmd.t, source: cmd.source };
+      break;
+    case "browser": {
+      const input = normalizeBrowserInput(cmd.input);
+      if (!input || !parseMacBrowserAction(input, "phone")) return null;
+      normalized = { t: cmd.t, input };
+      break;
+    }
     case "setControlMode":
       if (!isBotComputerStateMode(cmd.mode)) return null;
       normalized = { t: "setControlMode", mode: cmd.mode };

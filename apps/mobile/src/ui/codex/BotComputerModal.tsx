@@ -51,10 +51,12 @@ import {
   type ComputerStreamCloseNotice,
   type ViewerOutboundCommand,
 } from "../../computer/policy.ts";
+import type { BrowserInput, BrowserStatus, WatchSource } from "../../computer/browser.ts";
 import { buildBotComputerViewerHtml } from "../../computer/viewer.ts";
 import type { BotConfirmationEntry, BotStore, BotStreamingTurn } from "../../store/bot-store.ts";
 import { screenEdges, useScreenInsets } from "../hooks/useScreenInsets.ts";
 import { useModalOrientation } from "../hooks/useScreenOrientation.ts";
+import { BotChromeBar } from "./BotChromeBar.tsx";
 import { BotConfirmationCard } from "./BotConfirmationCard.tsx";
 import {
   describeBotComputerModalStatus,
@@ -76,6 +78,7 @@ import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
 
 export interface BotComputerModalProps {
   currentBotId?: string;
+  preferChrome?: boolean;
   computer: BotComputerContext;
   stateMode: BotComputerStateMode | null;
   stateReason: string | null;
@@ -100,6 +103,7 @@ const BACKGROUND_GRACE_MS = 15_000;
 
 export function BotComputerModal({
   currentBotId,
+  preferChrome,
   computer,
   stateMode,
   stateReason,
@@ -131,6 +135,13 @@ export function BotComputerModal({
   const [localStream, setLocalStream] = useState<ActiveLocalStream | null>(null);
   const [connectingStream, setConnectingStream] = useState(false);
   const [viewerReady, setViewerReady] = useState(false);
+  const [paintedSource, setPaintedSource] = useState<WatchSource | null>(null);
+  const [browserReady, setBrowserReady] = useState(false);
+  const [source, setSource] = useState<WatchSource>("desktop");
+  const [switching, setSwitching] = useState(false);
+  const [browserBusy, setBrowserBusy] = useState(false);
+  const [browserStatus, setBrowserStatus] = useState<BrowserStatus | null>(null);
+  const initialChrome = useRef(preferChrome);
   const [viewerZoom, setViewerZoom] = useState(1);
   const [viewerFps, setViewerFps] = useState<number | null>(null);
   const [streamError, setStreamError] = useState<string | null>(null);
@@ -172,11 +183,36 @@ export function BotComputerModal({
     }
   }, []);
 
+  const browserAction = useCallback((input: BrowserInput) => {
+    if (switching || browserBusy || source !== "browser" || (input.action !== "status" && !isTakeover)) return;
+    if (input.action !== "status" && input.action !== "settings") setTextInput("");
+    setBrowserBusy(true);
+    setBanner(null);
+    dispatchToViewer({ t: "browser", input });
+  }, [browserBusy, dispatchToViewer, isTakeover, source, switching]);
+
+  const switchSource = useCallback((target: WatchSource) => {
+    if (switching || browserBusy || source === target) return;
+    Keyboard.dismiss();
+    setTextInput("");
+    setBanner(null);
+    setSwitching(true);
+    dispatchToViewer({ t: "source", source: target });
+  }, [browserBusy, dispatchToViewer, source, switching]);
+
   const teardownLocalStream = useCallback((notifyServer: boolean) => {
     const current = activeStreamRef.current;
     activeStreamRef.current = null;
     setLocalStream(null);
     setViewerReady(false);
+    setPaintedSource(null);
+    setBrowserReady(false);
+    setSource("desktop");
+    setSwitching(false);
+    setBrowserBusy(false);
+    setBrowserStatus(null);
+    setTextInput("");
+    setBanner(null);
     setViewerFps(null);
     setViewerZoom(1);
     if (current) {
@@ -186,6 +222,19 @@ export function BotComputerModal({
       }
     }
   }, [botStore]);
+
+  useEffect(() => {
+    if (!browserBusy) return;
+    const timer = setTimeout(() => {
+      teardownLocalStream(true);
+      setStreamError("专属 Chrome 响应超时，操作结果未知。请重新连接并检查页面。");
+    }, 45_000);
+    return () => clearTimeout(timer);
+  }, [browserBusy, teardownLocalStream]);
+
+  useEffect(() => {
+    if (!isTakeover) setTextInput("");
+  }, [isTakeover]);
 
   const handleClose = useCallback(() => {
     if (closedRef.current) return;
@@ -387,9 +436,39 @@ export function BotComputerModal({
     switch (parsed.t) {
       case "viewer/ready":
         setViewerReady(true);
+        setBrowserReady(parsed.browserReady === true);
+        if (parsed.browserReady && initialChrome.current) switchSource("browser");
         setViewerFps(parsed.fps);
         setStreamError(null);
         setCloseNotice(null);
+        return;
+      case "viewer/blank":
+        setPaintedSource(null);
+        setTextInput("");
+        return;
+      case "viewer/painted":
+        setPaintedSource(parsed.source);
+        return;
+      case "viewer/source":
+        initialChrome.current = parsed.source === "browser";
+        setSource(parsed.source);
+        setSwitching(false);
+        setBrowserStatus(null);
+        setViewerZoom(1);
+        setTextInput("");
+        if (parsed.source === "browser") {
+          setBrowserBusy(true);
+          dispatchToViewer({ t: "browser", input: { action: "status" } });
+        }
+        return;
+      case "viewer/browser":
+        setBrowserBusy(false);
+        setBrowserStatus(parsed.status);
+        return;
+      case "viewer/browserError":
+        setBrowserBusy(false);
+        setSwitching(false);
+        setBanner(`专属 Chrome 操作失败 · ${parsed.error}`);
         return;
       case "viewer/state":
         if (parsed.fps !== undefined) setViewerFps(parsed.fps);
@@ -419,7 +498,7 @@ export function BotComputerModal({
       default:
         return;
     }
-  }, [teardownLocalStream]);
+  }, [dispatchToViewer, switchSource, teardownLocalStream]);
 
   const handleSendText = useCallback(() => {
     const trimmed = textInput;
@@ -722,6 +801,12 @@ export function BotComputerModal({
         </View>
       ) : null}
 
+      {browserReady && localStream && !blocker ? (
+        <BotChromeBar key={localStream.proxy.localSessionId} source={source} switching={switching}
+          busy={browserBusy} status={browserStatus} takeover={isTakeover} error={banner}
+          onSwitch={switchSource} onAction={browserAction} />
+      ) : null}
+
       {/* Main desktop canvas viewport */}
       <View style={styles.canvasWrap}>
         {localStream && !blocker ? (
@@ -742,7 +827,9 @@ export function BotComputerModal({
             mixedContentMode="never"
             setSupportMultipleWindows={false}
             onShouldStartLoadWithRequest={onShouldStartLoad}
-            onMessage={handleViewerMessage}
+            onMessage={event => {
+              if (activeStreamRef.current === localStream) handleViewerMessage(event);
+            }}
             onError={(event: { nativeEvent: { description?: string } }) => {
               setStreamError(event.nativeEvent.description || "查看器页面加载失败");
             }}
@@ -889,7 +976,7 @@ export function BotComputerModal({
       ) : null}
 
       {/* Takeover-mode collapsible touch & keyboard auxiliary bar */}
-      {isTakeover ? (
+      {isTakeover && !switching && paintedSource === source ? (
         <View
           style={[
             styles.auxPanel,
@@ -981,7 +1068,7 @@ export function BotComputerModal({
                 keyboardShouldPersistTaps="handled"
                 contentContainerStyle={styles.shortcutRow}
               >
-                {BOT_COMPUTER_QUICK_KEYS.map(item => (
+                {BOT_COMPUTER_QUICK_KEYS.filter(item => source !== "browser" || !["cmd_c", "cmd_v", "cmd_space"].includes(item.id)).map(item => (
                   <Pressable
                     key={item.id}
                     accessibilityRole="button"
@@ -1005,7 +1092,11 @@ export function BotComputerModal({
               <View style={styles.textInputRow}>
                 <TextInput
                   accessibilityLabel="输入发送到 Mac 的文本"
-                  placeholder="输入中英文整句后直接发送到 Mac（不进入聊天记录）…"
+                  autoCorrect={false}
+                  autoComplete="off"
+                  maxLength={4000}
+                  secureTextEntry={source === "browser"}
+                  placeholder={source === "browser" ? "发送到当前网页输入框（隐藏文字）" : "输入中英文整句后直接发送到 Mac（不进入聊天记录）…"}
                   placeholderTextColor={colors.textTertiary}
                   value={textInput}
                   onChangeText={setTextInput}

@@ -1,3 +1,4 @@
+import type { BrowserManager } from "./browser-manager.ts";
 import type { AuditLogger } from "./audit.ts";
 import { type ControlStateMachine } from "./control-state.ts";
 import type { ExecRunner } from "./exec-runner.ts";
@@ -5,6 +6,7 @@ import type { HelperRpcClient, SensitiveAppPolicy } from "./helper-client.ts";
 import type { StreamServer } from "./stream-server.ts";
 import { type TlsMaterial } from "./types.ts";
 export interface ReverseBridgeOptions {
+    readonly browser?: BrowserManager;
     readonly url: string;
     readonly authToken: string;
     readonly daemonId?: string;
@@ -26,6 +28,8 @@ export interface ReverseBridgeOptions {
     readonly postActionCaptureDelayMs?: number;
 }
 export declare class ReverseBridgeClient {
+    private readonly browser?;
+    private readonly browserCalls;
     private readonly url;
     private readonly authToken;
     private readonly daemonId;
@@ -68,8 +72,11 @@ export declare class ReverseBridgeClient {
     private sendJson;
     private handleIncomingMessage;
     private handleRevokePayload;
+    private cancelBrowserCalls;
+    private revokeBrowsers;
+    private browserAction;
     /** Directly dispatch an RPC method (also exposed for unit/smoke testing). */
-    dispatchRpc(method: string, params: Record<string, unknown>): Promise<unknown>;
+    dispatchRpc(method: string, params: Record<string, unknown>, id?: unknown): Promise<unknown>;
     private safeReleaseModifiers;
     private performBotObserveLocked;
     private performBotObserve;

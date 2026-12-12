@@ -10,6 +10,12 @@
 
 源码依据：[常量](../../packages/mobile-protocol/src/constants.ts)、[帧](../../packages/mobile-protocol/src/frames.ts)、[签名](../../packages/mobile-protocol/src/sign.ts)、[端点校验](../../packages/mobile-protocol/src/tailnet.ts)。
 
+### Mac 专属浏览器扩展
+
+`bot/v1/computer` 的既有上下文和开流结果不变。Daemon 的反向桥 `hello.browserReady` 告知 Runtime 是否支持 `computer/browser`。Runtime 绑定账号、Bot 和话题，发送[受限操作](../../packages/mobile-protocol/src/bot-computer.ts)，取消和超时时按原请求 ID 发 `rpc_cancel`。浏览器审批仅能由 Runtime 写入 `approved`，手机管理操作与模型可调用的动作分开校验。
+
+开流时 Runtime 将 `botId` 绑定至一次性票据。通过鉴权后，支持独立浏览器的 P2P `ready` 追加 `browserReady: true`。初始源为 `desktop`，客户端发送 `{t:"source",source:"browser"}` 或 `desktop`，收到同名确认后清除旧画面。二进制 JPEG 帧格式不变。页面输入必须有 `source:"browser"`，旧桌面输入可省略来源。浏览器控制用 `{t:"browser",input:{action:…}}`，回复 `status` 或 `error`。只读可查询 `status`，标签、导航、设置、重启与清理要求已接管。服务端仅使用票据身份，忽略消息中自报的账号及 Bot。
+
 ## 2. 传输与生命周期
 
 ### 2.1 业务传输路径

@@ -30,6 +30,7 @@ export declare class MacComputerDaemon {
     readonly controlState: ControlStateMachine;
     readonly execRunner: ExecRunner;
     readonly helper: HelperRpcClient;
+    private readonly browser?;
     private tlsMaterial;
     private streamServerImpl;
     private reverseBridgeImpl;

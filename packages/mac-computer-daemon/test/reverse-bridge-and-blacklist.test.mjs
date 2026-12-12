@@ -315,3 +315,49 @@ test("reverse-bridge: rejects non-loopback URL, serves RPCs, enforces blacklist,
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('dedicated browser respects cancellation, takeover, screen lock, bot identity and management boundaries', async t => {
+  const sm = new ControlStateMachine();
+  t.after(() => sm.dispose());
+  let locked = false;
+  const helper = { getStatus: async () => ({ screenLocked: locked, tcc: { screenCapture: true }, hidIdleSeconds: 0 }) };
+  const calls = [];
+  let started;
+  const browser = {
+    async run(owner, input, signal) {
+      calls.push({ owner, input });
+      if (input.action === 'wait') {
+        started();
+        await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+      }
+      return { ok: true };
+    },
+    async close() {},
+  };
+  const bridge = new ReverseBridgeClient({ url: 'ws://127.0.0.1:8789/internal/computer/v1',
+    authToken: randomBytes(32).toString('hex'), controlState: sm, helper, browser });
+  const owner = { botId: 'bot1', accountId: 'owner', threadId: 'thread' };
+  const run = (input, id) => bridge.dispatchRpc('computer/browser', { ...owner, input }, id);
+  for (const action of ['clear', 'settings', 'restart', 'evaluate']) {
+    await assert.rejects(run({ action }), { code: 'computer/invalid-argument' });
+  }
+  await assert.rejects(run({ action: 'open', arbitrary: 'script' }), { code: 'computer/invalid-argument' });
+  await assert.rejects(bridge.dispatchRpc('computer/browser', { input: { action: 'tabs' } }), { code: 'computer/invalid-argument' });
+  locked = true;
+  await assert.rejects(run({ action: 'tabs' }), { code: 'computer/screen-locked' });
+  locked = false;
+  assert.deepEqual(await run({ action: 'tabs' }), { ok: true });
+  assert.deepEqual(calls, [{ owner, input: { action: 'tabs' } }]);
+  for (const cancel of ['takeover', 'rpc_cancel', 'revoke']) {
+    const ready = new Promise(resolve => { started = resolve; });
+    const pending = run({ action: 'wait' }, 'op');
+    await ready;
+    if (cancel === 'takeover') sm.requestTakeover('owner');
+    else await bridge.handleIncomingMessage({}, JSON.stringify({ t: cancel, id: 'op', ...owner }));
+    await assert.rejects(pending, { code: cancel === 'takeover' ? 'computer/takeover-active' : 'computer/unavailable' });
+    if (cancel === 'takeover') {
+      await assert.rejects(run({ action: 'snapshot' }), { code: 'computer/takeover-active' });
+      sm.releaseTakeover('owner');
+    }
+  }
+});

@@ -7,6 +7,42 @@ export const BOT_COMPUTER_CONTROL_MODES = ["idle", "bot_active", "human_takeover
 export const BOT_COMPUTER_STATE_MODES = ["idle", "bot_active", "human_takeover", "yielding", "estop"];
 export const BOT_COMPUTER_CONTROL_ACTIONS = ["takeover", "release", "estop"];
 export const BOT_COMPUTER_EXEC_POLICIES = ["smart", "auto_safe", "always_ask"];
+// The runtime and daemon negotiate this channel in hello. A phone discovers it
+// separately in the authenticated P2P ready frame, keeping v1 RPCs unchanged.
+export const MAC_BROWSER_PHONE_ACTIONS = [
+    "status", "tabs", "new_tab", "switch_tab", "close_tab", "open", "back", "forward", "reload", "restart", "clear", "settings",
+];
+export const MAC_BROWSER_ACTIONS = [
+    ...MAC_BROWSER_PHONE_ACTIONS, "snapshot", "click", "fill", "type", "select", "press", "scroll", "wait", "screenshot", "download", "upload",
+];
+export function parseMacBrowserAction(value, source) {
+    return parseSnapshot(value, v => {
+        if (!isPlainObj(v) || typeof v.action !== "string")
+            return false;
+        const phone = source === "phone";
+        const allowed = phone ? MAC_BROWSER_PHONE_ACTIONS : MAC_BROWSER_ACTIONS;
+        if (!allowed.includes(v.action) || (!phone && ["clear", "settings", "restart", "status"].includes(v.action)))
+            return false;
+        const checks = {
+            url: x => isSafeText(x, 4096), tabId: x => isSafeText(x, 128),
+        };
+        if (phone && v.action === "settings") {
+            checks.autoDownload = isBool;
+            checks.idleMinutes = x => isPosInt(x, 120);
+        }
+        if (!phone) {
+            const delta = (x) => typeof x === "number" && Number.isFinite(x) && Math.abs(x) <= 100_000;
+            Object.assign(checks, {
+                approved: isBool, x: isNonNegFinite, y: isNonNegFinite, deltaX: delta, deltaY: delta,
+                ref: (x) => isSafeText(x, 256), key: (x) => isSafeText(x, 128),
+                fileName: (x) => isSafeText(x, 255) && !/[\\/]/u.test(x) && x !== "." && x !== "..",
+                text: (x) => typeof x === "string" && x.length <= 16_384,
+                waitMs: (x) => isNonNegFinite(x, 30_000),
+            });
+        }
+        return Object.keys(v).every(key => key === "action" || (Object.hasOwn(checks, key) && checks[key](v[key])));
+    });
+}
 // ---------------------------------------------------------------------------
 // Accessor-safe snapshot helper allowing finite non-negative floats (e.g. GB)
 // ---------------------------------------------------------------------------

@@ -435,6 +435,7 @@ export class ControlStateMachine {
             ticketBuf: Buffer.from(ticket, "utf8"),
             expiresAt,
             accountId: binding.accountId,
+            ...(binding.botId ? { botId: binding.botId } : {}),
             deviceId: binding.deviceId,
             registrationId: binding.registrationId,
             authEpoch: binding.authEpoch,
@@ -445,6 +446,7 @@ export class ControlStateMachine {
             ticket: stored.ticket,
             expiresAt: stored.expiresAt,
             accountId: stored.accountId,
+            ...(stored.botId ? { botId: stored.botId } : {}),
             deviceId: stored.deviceId,
             registrationId: stored.registrationId,
             authEpoch: stored.authEpoch,
@@ -478,6 +480,7 @@ export class ControlStateMachine {
         const session = {
             sessionId: stored.sessionId,
             accountId: stored.accountId,
+            ...(stored.botId ? { botId: stored.botId } : {}),
             deviceId: stored.deviceId,
             registrationId: stored.registrationId,
             authEpoch: stored.authEpoch,
@@ -511,6 +514,8 @@ export class ControlStateMachine {
         const matches = (entry) => {
             if (filter.all)
                 return true;
+            if (filter.botId !== undefined && entry.botId !== filter.botId)
+                return false;
             if (filter.sessionId !== undefined && entry.sessionId !== filter.sessionId)
                 return false;
             if (filter.accountId !== undefined && entry.accountId !== filter.accountId)
@@ -521,7 +526,8 @@ export class ControlStateMachine {
                 return false;
             if (filter.authEpoch !== undefined && !authEpochsEqual(entry.authEpoch, filter.authEpoch))
                 return false;
-            return (filter.sessionId !== undefined
+            return (filter.botId !== undefined
+                || filter.sessionId !== undefined
                 || filter.accountId !== undefined
                 || filter.deviceId !== undefined
                 || filter.registrationId !== undefined

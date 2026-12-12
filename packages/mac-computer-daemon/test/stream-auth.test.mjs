@@ -331,3 +331,65 @@ test("stream-auth: TLS SPKI pinning, single-use ticket auth, binary frames, size
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('browser stream binds ticket identity, isolates video and rejects stale desktop or browser input', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'cetus-stream-browser-'));
+  const sm = new ControlStateMachine();
+  const helper = createFakeHelper();
+  const calls = [];
+  const frame = { seq: 9, timestampMs: 1, width: 1280, height: 800, jpeg: Buffer.from('browser') };
+  const browser = {
+    async frame() { return frame; },
+    async run(owner, input) { calls.push({ owner, input }); return { tabs: [] }; },
+    async keyboard(owner, input) { calls.push({ owner, input }); },
+  };
+  const tls = await loadOrGenerateTlsMaterial({
+    certPath: join(dir, 'cert.pem'), keyPath: join(dir, 'key.pem'), metaPath: join(dir, 'meta.json'),
+    tailnetAddresses: ['100.102.47.126'],
+  });
+  const server = new StreamServer({ bindHost: '127.0.0.1', port: 0, tls, controlState: sm, helper, browser,
+    displayWidth: 1280, displayHeight: 800, allowTestLoopback: true });
+  t.after(async () => { await server.stop(); sm.dispose(); await rm(dir, { recursive: true, force: true }); });
+  const bound = await server.start();
+  const binding = { accountId: 'owner', deviceId: 'device', registrationId: 'reg', authEpoch: 1, botId: 'myBot' };
+  const ticket = sm.issueStreamTicket(binding);
+  const other = sm.issueStreamTicket({ ...binding, botId: 'other' });
+  const ws = await connectPinnedWs(bound.tailnetUrl, tls.spkiFingerprint);
+  const send = msg => ws.send(JSON.stringify(msg));
+  const receive = kind => new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`missing ${kind}`)), 5000);
+    function listener(data, binary) {
+      const msg = binary ? { t: 'frame', ...decodeStreamVideoFrame(data) } : JSON.parse(data);
+      if (msg.t !== kind) return;
+      clearTimeout(timer);
+      ws.off('message', listener);
+      resolve(msg);
+    }
+    ws.on('message', listener);
+  });
+  send({ t: 'auth', sessionId: ticket.sessionId, ticket: ticket.ticket });
+  assert.equal((await receive('ready')).browserReady, true);
+  const firstFrame = receive('frame');
+  send({ t: 'source', source: 'browser', botId: 'other' });
+  assert.equal((await receive('source')).source, 'browser');
+  assert.deepEqual((await firstFrame).jpeg, frame.jpeg);
+  assert.equal(server.broadcastFrame(frame), false);
+  send({ t: 'browser', input: { action: 'clear' } });
+  send({ t: 'browser', input: { action: 'status' } });
+  assert.deepEqual((await receive('browser')).status, { tabs: [] });
+  assert.deepEqual(calls, [{ owner: { accountId: 'owner', botId: 'myBot' }, input: { action: 'status' } }]);
+  sm.requestTakeover('owner');
+  await receive('state');
+  send({ t: 'key', action: 'type', text: 'stale desktop' });
+  send({ t: 'key', source: 'browser', action: 'type', text: 'right page' });
+  send({ t: 'source', source: 'desktop' });
+  assert.equal((await receive('source')).source, 'desktop');
+  send({ t: 'key', source: 'browser', action: 'type', text: 'stale browser' });
+  send({ t: 'ping' });
+  await receive('pong');
+  assert.deepEqual(calls.map(c => c.input.action), ['status', 'type']);
+  assert.equal(calls[1].input.text, 'right page');
+  assert.equal(helper.calls.keyboard.length, 0);
+  assert.deepEqual(sm.revokeStreams({ botId: 'myBot', accountId: 'owner' }), [ticket.sessionId]);
+  assert.equal(sm.consumeStreamTicket(other.sessionId, other.ticket).botId, 'other');
+});

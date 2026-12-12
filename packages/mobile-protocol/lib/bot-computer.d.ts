@@ -8,6 +8,27 @@ export declare const BOT_COMPUTER_CONTROL_ACTIONS: readonly ["takeover", "releas
 export type BotComputerControlAction = (typeof BOT_COMPUTER_CONTROL_ACTIONS)[number];
 export declare const BOT_COMPUTER_EXEC_POLICIES: readonly ["smart", "auto_safe", "always_ask"];
 export type BotComputerExecPolicy = (typeof BOT_COMPUTER_EXEC_POLICIES)[number];
+export declare const MAC_BROWSER_PHONE_ACTIONS: readonly ["status", "tabs", "new_tab", "switch_tab", "close_tab", "open", "back", "forward", "reload", "restart", "clear", "settings"];
+export declare const MAC_BROWSER_ACTIONS: readonly ["status", "tabs", "new_tab", "switch_tab", "close_tab", "open", "back", "forward", "reload", "restart", "clear", "settings", "snapshot", "click", "fill", "type", "select", "press", "scroll", "wait", "screenshot", "download", "upload"];
+export interface MacBrowserAction {
+    readonly action: (typeof MAC_BROWSER_ACTIONS)[number];
+    readonly url?: string;
+    readonly tabId?: string;
+    readonly ref?: string;
+    readonly text?: string;
+    readonly key?: string;
+    readonly fileName?: string;
+    readonly x?: number;
+    readonly y?: number;
+    readonly deltaX?: number;
+    readonly deltaY?: number;
+    readonly waitMs?: number;
+    readonly idleMinutes?: number;
+    readonly autoDownload?: boolean;
+    /** Only the trusted runtime may set this after an explicit approval. */
+    readonly approved?: boolean;
+}
+export declare function parseMacBrowserAction(value: unknown, source: "runtime" | "phone"): MacBrowserAction | null;
 export interface BotComputerSettings {
     readonly enabled: boolean;
     readonly execPolicy: BotComputerExecPolicy;

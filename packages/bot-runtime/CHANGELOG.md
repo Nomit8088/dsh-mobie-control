@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- 为已授权的管理员 Bot 增加 [Mac 专属 Chrome](../../docs/bot/mac-computer.md#专属-chrome)。支持按话题操作网页、单次确认高影响动作、手机切源接管和取消。原生 Helper 不再复用未登记的应用窗口，更新时需同步编译安装 Helper。
+
 - 使用更新后的共享头像契约处理奶龙、Gemini、Grok 与呆猫预设。个人 Bot 的节点同步和群聊头像字段接受新增取值。[升级兼容](../../docs/shared/compatibility.md#宿主能力与可选扩展)
 
 - 群聊每只 Bot 的单个回合最多重试一次尚未建立流的模型请求，覆盖暂时性连接错误和部分上游 HTTP 错误。已执行的工具和已开始的回复流不会因这次重试重放。在节点台账按原回合 ID 记录脱敏的模型重试和失败类别。[节点排查](../../deploy/bot-runtime/README.md#群聊模型故障排查)

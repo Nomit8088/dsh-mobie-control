@@ -22,6 +22,7 @@ import { basename, resolve } from "node:path";
 import { createTool } from "@mastra/core/tools";
 import { BotError } from "@dsh-mobile/protocol";
 import { z } from "zod";
+import { MAC_BROWSER, MAC_BROWSER_CONFIRM, mountMacBrowser } from "./mac-browser.js";
 const PRIVILEGE_BIN_NAMES = new Set([
     "sudo",
     "su",
@@ -931,6 +932,10 @@ export function formatComputerToolProgressSummary(toolName, phase, args = {}, re
         ? resultOrError
         : {};
     const errCode = typeof rec.code === "string" ? rec.code : undefined;
+    if (toolName === MAC_BROWSER || toolName === MAC_BROWSER_CONFIRM) {
+        const action = toolName === MAC_BROWSER_CONFIRM ? "确认操作" : String(args.action ?? "浏览");
+        return sanitizeToolProgressText(`Mac Chrome · ${action}${rec.approvalRequired ? " · 需要确认" : ""}`, 120);
+    }
     if (toolName === "bot_computer_exec") {
         const cmd = summarizeExecCommandShort(args, 84);
         if (phase === "started") {
@@ -1215,6 +1220,7 @@ export function mountAdminComputerTools(options) {
             },
         });
     }
+    const browserApproval = bridge.browserReady ? mountMacBrowser(tools, options, bridge, recordAudit, sanitizeToolProgressText) : undefined;
     // 3-6. Layer 2: Vision GUI tools (mounted ONLY when selected model supports image input)
     if (supportsImages) {
         const buildObserveResult = (obs, prefix = "Captured Bot display screenshot") => {
@@ -1379,7 +1385,7 @@ export function mountAdminComputerTools(options) {
         });
         tools.bot_computer_app = createTool({
             id: "bot_computer_app",
-            description: "Open or focus an application (moving its window to the Bot virtual display by default) or wait briefly on the Mac mini. Automatically captures an updated screenshot after the action.",
+            description: "Open or focus a non-browser application on the Mac mini Bot display or wait briefly. Never open URLs or user browser windows here. Automatically captures an updated screenshot after the action.",
             inputSchema: z.strictObject({
                 action: z.enum(["open", "focus", "wait"]),
                 appName: z.string().min(1).max(160).optional(),
@@ -1392,6 +1398,9 @@ export function mountAdminComputerTools(options) {
             execute: async (inputData) => {
                 assertAccess?.("computer");
                 signal.throwIfAborted();
+                if (inputData.url || /chrome|chromium|safari|firefox|msedge|microsoft[ .]?edge|brave/i.test(`${inputData.appName} ${inputData.bundleId}`)) {
+                    return { error: true, code: "computer/blocked-app", message: "Use dedicated Mac Chrome or public sandbox tools. Do not activate personal browsers." };
+                }
                 const takeover = await waitForTakeoverRelease(signal);
                 assertAccess?.("computer");
                 signal.throwIfAborted();
@@ -1443,5 +1452,6 @@ export function mountAdminComputerTools(options) {
         mounted: true,
         visionToolsMounted: supportsImages,
         execMounted,
+        browserApproval,
     };
 }

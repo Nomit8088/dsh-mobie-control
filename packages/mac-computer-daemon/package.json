@@ -32,6 +32,8 @@
     "start": "node lib/index.js"
   },
   "dependencies": {
+    "@dsh-mobile/protocol": "workspace:*",
+    "playwright-core": "1.65.1",
     "selfsigned": "^5.5.0",
     "ws": "^8.22.0"
   },
