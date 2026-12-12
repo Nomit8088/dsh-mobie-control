@@ -24,6 +24,8 @@ P1-E 不改 schema。`plan` 新增可选 `inspectDeliveryId`，响应增加可�
 
 P1-F 把平台库升到 v23，见[回退前检查](../gateway/operations.md#回退前检查)。新增 `restore` 与 `track` 两个 App 和管理台操作，开放 `fork`、`rollback`、`remove`，预览增加相应动作，差异增加可选 `threeWay`，列表增加可选的下架、复制、版本、上游和删除记录字段，安装状态增加 `removed` 与可选 `action`。旧管理端不会调用新操作。移除分发不带发布证据，`releases` 按发布 ID 匹配而非逐项对位。P1-E 消费端跳过 `remove` 信封，下一轮复查原安装许可被拒后停止提供该技能并保留文件，不回报，Gateway 一直显示等待移除，直到当前消费端完成。P1-E 消费端按安装处理 `rollback`。主机 `begin` 对已有技能接受 `expectedRevision: 0`，候选仍以 `baseReleaseId` 判定冲突，旧 Bridge 不发起上传。Bridge 编辑区由 `platformSkillEditEnabled` 显式开启，默认保持 P1-E 行为。消费端可用 `createRoot: false` 要求受控根已存在，Bridge 使用该设置，Bot 节点仍在数据目录下创建。
 
+P1-G 不改 schema、线格式和能力位，只放宽 Gateway 对当前 `applied` 分发的处理：`sinceRevision: 0` 的计划会重新下发它，原目标可重新下载并再次回报。P1-E、P1-F 消费端在新根或状态丢失后因此会补装一次，原有状态的旧端不受影响。当前消费端在 `state.json` 写入 `consumer` 格式字段，旧端读取时忽略并保留。加载没有该字段的旧状态时游标归零重核一次，原地升级的 P1-E 主机借此完成此前跳过的移除。protocol 新导出列表摘要与写入结果校验器，App 改为复用，校验比原 App 副本多拒绝重复的 `skillId`、授权主体、目标、版本与候选 ID。[兼容证据](../../tools/bridge-probe/p1g-acceptance.test.mjs)以 P1-E、P1-F 提交的已跟踪构建对接当前 Gateway，并用 P1-E 程序演练 v23 → v22 回退。
+
 Bridge 声明 DSH `>=0.2.1-rc.2 <0.3.0`。升级宿主时按[宿主实现事实](implementation-facts.md)与[平台准入](platform.md#生产准入与验收)检查实际服务、已加载产物和物理历史域。平台固定 owner 的 provider 适配按具体版本和运行产物验证，见[Bridge 开发](../bridge/development.md)。
 
 | 能力 | 缺失时的行为 |

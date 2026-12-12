@@ -226,6 +226,8 @@ export interface NativePlatformResponse {
   status: number;
   body: string;
   connectionGeneration: number;
+  /** Not returned by current APKs. A later build may return allow-listed lower-case headers, see `PLATFORM_EXPOSED_RESPONSE_HEADERS`. */
+  headers?: Record<string, string>;
 }
 
 /** Persistent single-account scope identity (mirrors `store/platform-scope.ts`). */

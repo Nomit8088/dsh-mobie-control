@@ -17,7 +17,8 @@ export class PlatformSkillDelivery extends PlatformSkills {
     if (request.inspectDeliveryId) {
       const change = this.lookup(endpoint,now,request.inspectDeliveryId);
       const { state, ownerKind } = change;
-      // A failed or unknown update still proves the skill is authorized here. Downloads stay limited to pending work.
+      // A failed or unknown update still proves the skill is authorized here. Downloads stay limited to pending
+      // work and to re-acquiring a current applied release.
       const { signed, release } = this.issue(subject,change,now);
       // A removal has no artifact, so no release evidence accompanies it. Releases are matched by ID.
       return { signedChanges: [signed], releases: release ? [release] : [], inspection: { state: state === 'removed' ? 'removed' : state, ownerKind },
@@ -25,14 +26,18 @@ export class PlatformSkillDelivery extends PlatformSkills {
     }
     const cursor = this.store.db.prepare(`SELECT coalesce(max(revision),0) AS latest,max(revision=? AND i.delivery_id IS NOT NULL) AS known
       FROM platform_skill_deliveries LEFT JOIN platform_skill_installs i USING(delivery_id) WHERE target_kind=? AND target_id=?`).get(sinceRevision,endpoint.kind,targetId);
+    // Cursor 0 means the endpoint holds no local install evidence, e.g. a new or replaced root or lost state.
+    // Current applied installs are then offered again, so the target converges without a new release.
+    // Removed, failed and unknown deliveries are never re-offered.
+    const wanted = sinceRevision === 0 ? ['pending','deferred','applied'] : ['pending','deferred'];
     const scopes = sqliteAll<{ scope: string }>(this.store,`SELECT DISTINCT d.scope FROM platform_skill_deliveries d
-      JOIN platform_skill_installs i USING(delivery_id) WHERE d.target_kind=? AND d.target_id=? AND i.state IN ('pending','deferred')`,
-      endpoint.kind,targetId);
+      JOIN platform_skill_installs i USING(delivery_id) WHERE d.target_kind=? AND d.target_id=? AND i.state IN (${wanted.map(() => '?').join(',')})`,
+      endpoint.kind,targetId,...wanted);
     const changes = scopes.flatMap(({ scope }) => {
       const target: SkillTarget = JSON.parse(scope);
       if (!endpoint.allows(target)) return [];
       try {
-        return this.current(target,0,now).filter(change => change.state === 'pending' || change.state === 'deferred');
+        return this.current(target,0,now).filter(change => wanted.includes(change.state) && (change.state !== 'applied' || change.payload.action !== 'remove'));
       } catch (error) {
         // A revoked account on a shared node must not block other accounts' plans.
         if (error instanceof PlatformHttpError && error.code === 'permission/denied') return [];
@@ -102,7 +107,9 @@ export class PlatformSkillDelivery extends PlatformSkills {
     const authorize = (endpoint: Projection, now: number) => {
       const change = this.lookup(endpoint,now,deliveryId);
       const { state, payload } = change;
-      requirePlatform((state === 'pending' || state === 'deferred') && payload.action !== 'remove' && payload.releaseId === releaseId,'permission/denied');
+      // An applied delivery may be fetched again by its own target after local state was lost. Same release, same permit.
+      requirePlatform((state === 'pending' || state === 'deferred' || state === 'applied') && payload.action !== 'remove'
+        && payload.releaseId === releaseId,'permission/denied');
       this.checkPermit(subject,change,now);
       requirePlatform(offset < payload.bytes);
       return { manifest_digest: payload.manifestDigest, bundle_digest: payload.bundleDigest, tree_digest: payload.treeDigest, bytes: payload.bytes };

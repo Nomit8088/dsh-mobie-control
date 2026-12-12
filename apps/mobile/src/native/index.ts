@@ -20,6 +20,7 @@ import {
   PlatformTransportError,
   assertPlatformApiRequest,
   createPlatformGeneration,
+  pickPlatformResponseHeaders,
   platformGenerationMatches,
   resolvePlatformOrigin,
 } from "../contracts/platform-transport.ts";
@@ -731,10 +732,12 @@ export async function createNativePlatformTransport(options: NativePlatformTrans
         if (!platformGenerationMatches(generationAtSend, generation)) {
           throw new PlatformTransportError("generation-stale", "stale platform generation after send");
         }
+        const headers = pickPlatformResponseHeaders(native.headers);
         return {
           origin: native.origin,
           status: native.status,
           body: native.body,
+          ...(headers ? { headers } : {}),
           generation: {
             bootId: generationAtSend.bootId,
             connectionGeneration: native.connectionGeneration,

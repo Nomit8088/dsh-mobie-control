@@ -147,3 +147,21 @@ test("native platform requests retain the original native network failure code",
       { code: "network", nativeCode: code });
   }
 });
+
+test("native platform responses expose only allow-listed headers, and none when the APK returns none", async () => {
+  const cases = [
+    [undefined, undefined],
+    [{ "X-Cetus-Resources": "resources/v1", "set-cookie": "secret", authorization: "x" }, { "x-cetus-resources": "resources/v1" }],
+    [{ "x-cetus-resources": 1 }, {}],
+    ["x-cetus-resources: resources/v1", {}],
+  ];
+  for (const [headers, expected] of cases) {
+    native({ platformTransportConfigure: async () => {}, platformTransportSetGeneration: async value => value,
+      platformRequest: async () => ({ origin: "https://gateway.test.example.com", status: 200, body: "{}", connectionGeneration: 0,
+        ...(headers === undefined ? {} : { headers }) }) });
+    const transport = await createNativePlatformTransport({ origin: "https://gateway.test.example.com", bootId: "boot-1" });
+    const response = await transport.request({ method: "GET", path: "/api/v1/trust/keys", generation: transport.currentGeneration() });
+    assert.deepEqual(response.headers, expected);
+    assert.equal(Object.hasOwn(response, "headers"), expected !== undefined);
+  }
+});

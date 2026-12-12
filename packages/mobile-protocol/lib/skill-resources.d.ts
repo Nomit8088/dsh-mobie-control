@@ -297,6 +297,9 @@ export interface SkillInstallStatus {
     observedDigest?: string;
     error?: string;
 }
+export declare function isSkillSummary(value: unknown): value is SkillSummary;
+/** One page of `list`: at most 50 exact summaries with distinct skill IDs. */
+export declare function isSkillListResponse(value: unknown): value is SkillResponseMap['list'];
 export interface SkillDiff {
     files: {
         path: string;
@@ -424,6 +427,8 @@ export type SkillStatus = {
     state: 'succeeded';
     receipt: SkillReceipt;
 };
+/** The exact result of one write method, as returned directly or wrapped in a receipt. */
+export declare function isSkillWriteResult<M extends SkillWriteMethod>(method: M, value: unknown): value is SkillResponseMap[M];
 export declare function isSkillReceipt(value: unknown): value is SkillReceipt;
 export declare function isSkillStatus(value: unknown, request: SkillRequestMap['status']): value is SkillStatus;
 export {};

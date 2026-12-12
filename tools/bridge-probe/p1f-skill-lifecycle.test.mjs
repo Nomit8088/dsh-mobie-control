@@ -144,11 +144,23 @@ test('missed watch events and restarts are caught by scans; an unavailable root 
   renameSync(root, away);
   mkdirSync(root);
   const swapped = host(t, f, 0, root, { watch: noWatch });
+  const swappedUploads = count(swapped);
+  const applied = await deliveryOf(p, one.skillId, first.targetId);
   await swapped.h.sync();
-  // A fresh consumer state does not reinstall an applied delivery. Nothing is seeded, deleted or reported as removed.
-  assert.deepEqual(readdirSync(join(root, 'workspace')).filter(name => !name.startsWith('.')), []);
-  assert.equal((await deliveryOf(p, one.skillId, first.targetId)).state, 'applied');
+  await scan(swapped);
+  // P1-G: without local evidence the consumer starts from cursor 0 and Gateway re-offers the applied delivery.
+  // It is installed once into the new root and seeded as a clean copy. Nothing is uploaded, deleted or removed.
+  assert.equal(swapped.h.phase(await deliveryId(f, one.skillId, first.targetId)), 'done');
+  assert.ok(await body(swapped, 'cw-design'));
+  assert.deepEqual(readdirSync(join(root, 'workspace')).filter(name => !name.startsWith('.')), ['cw-design']);
+  assert.equal(edit(swapped, 'cw-design').status, 'clean');
+  assert.equal(swappedUploads.calls.length, 0);
+  const reacquired = await deliveryOf(p, one.skillId, first.targetId);
+  assert.deepEqual([reacquired.state, reacquired.desiredRevision, reacquired.observedDigest], ['applied', applied.desiredRevision, applied.observedDigest]);
   assert.deepEqual((await p.item(one.skillId)).removals, []);
+  const downloadsOnce = swapped.downloads();
+  await swapped.h.sync();
+  assert.equal(swapped.downloads(), downloadsOnce, 'a later pass does not fetch it again');
   await swapped.h();
   rmSync(root, { recursive: true });
   renameSync(away, root);

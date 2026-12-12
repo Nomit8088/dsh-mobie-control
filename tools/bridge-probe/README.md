@@ -23,6 +23,20 @@ node --test tools/bridge-probe/phase-c-fixed-owner-integration.test.mjs
 
 [生命周期联调](p1f-skill-lifecycle.test.mjs)由同一命令执行，与上节共用 [探针夹具](skill-probe-fixture.mjs)。在临时受控根上运行 Bridge 编辑区，macOS 用真实文件监听，另用无事件的监听器验证扫描补漏。覆盖编辑器式保存合并为一次上传、发布后回装不再上传、重启补扫、受控根拔出与替换、不可读目录、敏感文件、链接、越界和超限的脱敏原因，两台主机同基线并改及三方确认，个人副本跟踪上游、忽略一次更新和撤权，回退中断续传，本机卸载回报丢失后重启补报、旧回报和缓存许可不能复活、恢复，全局下架时忙碌主机延后清理、重启不复活和恢复上架，Bot 回退与移除后不回落同名公共技能，上传响应丢失经原操作对账，以及回退下载中和移除执行前撤权、恢复授权后完成。另从 P1-E 提交 `14b9a6d` 的已跟踪构建加载旧消费端，验证其按安装处理回退、跳过移除且停止提供。
 
+### 验收与回退
+
+[验收联调](p1g-acceptance.test.mjs)由同一命令执行，复用上述夹具。[探针夹具](skill-probe-fixture.mjs)的 `legacyBuild` 用 `git archive` 取出 P1-E（`14b9a6d`）和 P1-F（`7562605`）提交的已跟踪 protocol、Gateway、Bridge、Bot Runtime 构建，以及按需的 App 源文件，放入临时目录。进程内解析钩子让其中的 `@dsh-mobile/protocol` 指向同一提交，其余依赖按工作区包解析。[HTTPS 夹具](../../packages/gateway/test/skill-https-fixture.mjs)可换用旧 Gateway 程序，并用 `reopen` 在同一库文件上切换程序。覆盖范围：
+
+- **旧端混用**：两版 Bridge、P1-E Bot Runtime、P1-F 与当前 App 解析器对接 v23 Gateway。
+- **离线补齐**：离线期间多次发布、下架和恢复上架，上线后只下载并回报最终版本一次。
+- **安装失败与回退**：安装失败保留上一版，与本人回退分开记录。
+- **授权收回**：账号、成员、端点、授权代次和节点授权分别撤销后，在 Gateway 侧验证停用。
+- **原入口恢复**：停用受管同步或本机卸载后，原入口和其他 Agent 入口恢复可用，原目录的字节、权限和 mtime 不变。
+- **状态丢失补装**：只补装一次，不恢复已卸载或已下架的项。
+- **回退演练**：v23 → v22 的回退前检查与成对备份恢复。
+
+[E01 安装版演练](e01-installed-drill.mjs)不在 `pnpm verify` 中，须设置 `DSH_SKILL_RUNTIME_ROOT` 和经本人确认的空目录 `CETUS_E01_ROOT`，命令见 [Bridge 开发](../../docs/bridge/development.md#受管技能同步)。
+
 > 已移除随 `mobile/v2` 废弃的独立探针脚本（原 `bridge-probe.mjs`、`admin-api-check.mjs`、`admin-page-render.mjs`、`pairing-fixture.mjs`）。
 > 下文 `## 测试实例说明` 中若有提及，均只针对当前宿主夹具规则。
 

@@ -285,6 +285,45 @@ export interface SkillInstallStatus {
   action?: 'install' | 'rollback' | 'remove';
   appliedReleaseId?: string; appliedVersion?: string; appliedRevision?: number; observedDigest?: string; error?: string;
 }
+const capped = (check: Check, max: number): Check => v => Array.isArray(v) && v.length <= max && check(v);
+const each = (check: Check): Check => v => Array.isArray(v) && v.every(item => check(item));
+const errorCode: Check = v => typeof v === 'string' && /^[a-z][a-z0-9-]{0,63}$/.test(v);
+const summaryCandidate: Check = v => !!v && typeof v === 'object' && platformExact(v, { ...optional(v, { baseReleaseId: releaseId }),
+  candidateId, state: oneOf('pending', 'conflict'), version: isSkillVersion });
+const install: Check = v => !!v && typeof v === 'object' && platformExact(v, {
+  ...optional(v, { desiredReleaseId: releaseId, desiredVersion: isSkillVersion, action: oneOf('install', 'rollback', 'remove'),
+    appliedReleaseId: releaseId, appliedVersion: isSkillVersion, appliedRevision: platformInteger, observedDigest: isSkillDigest, error: errorCode }),
+  target: isSkillTarget, desiredRevision: platformInteger,
+  state: oneOf('pending', 'deferred', 'applied', 'failed', 'unknown', 'removed', 'revoked', 'conflict'),
+});
+const releaseSummary: Check = v => platformExact(v, { releaseId, version: isSkillVersion, createdAt: platformInteger });
+const upstream: Check = v => platformExact(v, { state: oneOf('current', 'available', 'ignored'), releaseId, version: isSkillVersion, modified: bool })
+  || platformExact(v, { state: oneOf('unavailable'), modified: bool });
+const removalRecord: Check = v => !!v && typeof v === 'object' && platformExact(v, {
+  ...optional(v, { target: isSkillTarget, restoredAt: platformInteger, restoreRevision: platformInteger }),
+  mode: oneOf('local', 'retire'), revision: platformInteger, removedAt: platformInteger,
+});
+const summary: Check = v => !!v && typeof v === 'object' && platformExact(v, {
+  ...optional(v, {
+    role: oneOf('use', 'suggest', 'maintain'), candidates: capped(unique(summaryCandidate, x => (x as { candidateId: string }).candidateId), 200),
+    currentReleaseId: releaseId, upstreamId: skillId, baseReleaseId: releaseId, currentVersion: isSkillVersion,
+    grants: capped(config.grants, 500), targets: capped(targets, 500), installs: capped(each(install), 500),
+    retiredRevision: platformInteger, canFork: bool, releases: capped(unique(releaseSummary, x => (x as SkillReleaseSummary).releaseId), 50),
+    upstream, removals: capped(each(removalRecord), 50),
+  }),
+  ...metadata, ownerKind, ownerId: x => x === 'platform' || isPlatformAccountId(x),
+  skillId, revision: platformInteger, publishMode: oneOf('confirm', 'auto'),
+});
+const listResponse: Check = v => !!v && typeof v === 'object' && platformExact(v, {
+  ...optional(v, { nextCursor: cursor }), items: capped(unique(summary, x => (x as SkillSummary).skillId), 50),
+});
+export function isSkillSummary(value: unknown): value is SkillSummary {
+  return platformParseData(value, summary) !== null;
+}
+/** One page of `list`: at most 50 exact summaries with distinct skill IDs. */
+export function isSkillListResponse(value: unknown): value is SkillResponseMap['list'] {
+  return platformParseData(value, listResponse) !== null;
+}
 export interface SkillDiff {
   files: { path: string; change: 'added' | 'modified' | 'removed' }[];
   scopeChanges: ('grants' | 'targets' | 'dependencies' | 'publishMode' | 'executors' | 'resources' | 'scripts' | 'metadata' | 'connectors' | 'platforms' | 'modelInvocable')[];
@@ -357,11 +396,14 @@ const resultChecks: Record<SkillWriteMethod, Check> = {
   track: v => platformExact(v, { ...revision, state: oneOf('ignored') }) || platformExact(v, { ...revision, state: oneOf('adopted'), ...optional(v as object, { releaseId }) }),
   report: v => platformExact(v, revision),
 };
+const writeResult = (method: unknown, value: unknown) => isWrite(method) && resultChecks[method](value);
+/** The exact result of one write method, as returned directly or wrapped in a receipt. */
+export function isSkillWriteResult<M extends SkillWriteMethod>(method: M, value: unknown): value is SkillResponseMap[M] {
+  return platformParseData(value, v => writeResult(method, v)) !== null;
+}
 export function isSkillReceipt(value: unknown): value is SkillReceipt {
-  return platformParseData(value, v => platformExact(v, { method: isWrite, operationId, parameterDigest: isSkillDigest, result: x => {
-    const { method } = v as SkillReceipt;
-    return isWrite(method) && resultChecks[method](x);
-  } })) !== null;
+  return platformParseData(value, v => platformExact(v, { method: isWrite, operationId, parameterDigest: isSkillDigest,
+    result: x => writeResult((v as SkillReceipt).method, x) })) !== null;
 }
 export function isSkillStatus(value: unknown, request: SkillRequestMap['status']): value is SkillStatus {
   return platformExact(value, { state: oneOf('pending', 'unknown', 'cancelled') })

@@ -10,6 +10,7 @@ import { platformCanonicalJson as json } from "./platform-sign.js";
 import { packSkillBundle, unpackSkillBundle, verifySkillBundle } from "./skill-bundle.js";
 import { CAP_RESOURCES_V1, isSkillResourceId, isSkillStatus, resolveSkillDependencies, SKILL_MAX_CHUNK_BYTES, } from "./skill-resources.js";
 import { parseSkillSigned, verifySkillDelivery, verifySkillRelease } from "./skill-sign.js";
+const CONSUMER_FORMAT = 2;
 const installing = (entry) => entry.delivery.action !== 'remove';
 class Transient extends Error {
 }
@@ -101,7 +102,15 @@ export class SkillConsumer {
             return;
         await this.load();
         await this.flushReports();
-        await this.pull();
+        try {
+            await this.pull();
+        }
+        catch (error) {
+            // Gateway refused this endpoint as a whole. Cached permits stop at once instead of running to their expiry.
+            if (error instanceof Revoked)
+                this.invalidate();
+            throw error;
+        }
         await this.renew();
         for (const entry of this.pending()) {
             try {
@@ -154,7 +163,7 @@ export class SkillConsumer {
         this.base = base;
         await mkdir(this.path('staging'), { recursive: true });
         await mkdir(this.path('releases'), { recursive: true });
-        let state = { schema: 1, cursor: 0, entries: {}, active: {} };
+        let state = { schema: 1, cursor: 0, entries: {}, active: {}, consumer: CONSUMER_FORMAT };
         try {
             state = JSON.parse(await readFile(this.path('state.json'), 'utf8'));
         }
@@ -164,6 +173,10 @@ export class SkillConsumer {
         }
         if (state?.schema !== 1 || !platformInteger(state.cursor) || typeof state.entries !== 'object' || typeof state.active !== 'object') {
             throw new Error('skill: unreadable state');
+        }
+        if (typeof state.consumer !== 'number' || !platformInteger(state.consumer) || state.consumer < CONSUMER_FORMAT) {
+            // Cursor 0 re-offers pending removals and current installs. Known deliveries only refresh their permits.
+            Object.assign(state, { cursor: 0, consumer: CONSUMER_FORMAT });
         }
         this.state = state;
         for (const entry of Object.values(state.entries)) {

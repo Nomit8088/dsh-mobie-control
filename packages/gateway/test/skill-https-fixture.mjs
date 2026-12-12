@@ -32,19 +32,28 @@ export function key() {
   return { privateKey: pair.privateKey, publicKey: raw.toString('base64url'), fingerprint: sha256(raw) };
 }
 
-export async function fixture(t, withNode = false) {
+const currentProgram = { PlatformApi, PlatformSigning, PlatformStore, platformServices };
+
+/**
+ * `program` swaps in another Gateway build with the same module shape, e.g. an older tracked `lib` for
+ * mixed-version and rollback drills. `reopen(program)` closes the store and opens the same files again.
+ */
+export async function fixture(t, withNode = false, { program = currentProgram } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'cetus-skill-https-'));
-  const store = new PlatformStore({ origin, dbPath: join(root, 'data/platform.sqlite'), witnessPath: join(root, 'witness.sqlite'), initialize: true });
+  const dbPath = join(root, 'data/platform.sqlite'), witnessPath = join(root, 'witness.sqlite');
+  let store = new program.PlatformStore({ origin, dbPath, witnessPath, initialize: true });
+  let open = true;
   let server;
   t.after(async () => {
     if (server?.listening) await new Promise(resolve => server.close(resolve));
-    store.close();
+    if (open) store.close();
     rmSync(root, { recursive: true, force: true });
   });
-  const signing = new PlatformSigning(store, key().privateKey.export({ type: 'pkcs8', format: 'pem' }));
+  const pemKey = key().privateKey.export({ type: 'pkcs8', format: 'pem' });
+  let signing = new program.PlatformSigning(store, pemKey);
   signing.initialize();
-  const { auth, control } = platformServices(store, undefined, signing);
-  const api = new PlatformApi(store, auth, control, signing);
+  let { auth, control } = program.platformServices(store, undefined, signing);
+  let api = new program.PlatformApi(store, auth, control, signing);
   const accountId = platformId('acc_'), hostId = `h_${'1'.repeat(32)}`, deviceId = `d_${'2'.repeat(32)}`;
   const hosts = new Map([[hostId, key()], [`h_${'3'.repeat(32)}`, key()]]);
   const targets = [...hosts.keys()].map(targetId => ({ targetKind: 'host', targetId, accountId }));
@@ -104,7 +113,8 @@ export async function fixture(t, withNode = false) {
     { stdio: ['ignore', 'pipe', 'pipe'] });
   server = createServer({ cert, key: readFileSync(pem) }, (req, res) => {
     api.handle(req, res, req.url).catch(error => {
-      res.writeHead(error instanceof PlatformHttpError ? error.status : 500);
+      // Duck-typed so that an older Gateway build's error class maps the same way.
+      res.writeHead(error instanceof PlatformHttpError || Number.isInteger(error?.status) ? error.status : 500);
       res.end(JSON.stringify({ error: error.code ?? error.message }));
     });
   });
@@ -148,8 +158,24 @@ export async function fixture(t, withNode = false) {
   const app = async (method, body) => (await prepare('app', method, body))();
   const endpoint = async (target, method, body) => target.targetKind === 'node'
     ? (await prepareNode(method, body))() : (await prepare('bridge', method, body, target.targetId))();
-  return { root, accountId, hostId, registrationId, post, prepare, admin, control, api, store, signing,
-    targets, nodeTarget, prepareNode, app, endpoint, hosts, node, cert, port: server.address().port };
+  const result = { root, dbPath, witnessPath, accountId, hostId, registrationId, post, prepare, admin, control, api, store, signing,
+    targets, nodeTarget, prepareNode, app, endpoint, hosts, node, cert, port: server.address().port,
+    /** Stop serving and close both SQLite files, e.g. before a paired backup or a restore. */
+    close() {
+      if (open) store.close();
+      open = false;
+    },
+    reopen(next = currentProgram) {
+      result.close();
+      store = new next.PlatformStore({ origin, dbPath, witnessPath });
+      open = true;
+      signing = new next.PlatformSigning(store, pemKey);
+      signing.initialize();
+      ({ auth, control } = next.platformServices(store, undefined, signing));
+      api = new next.PlatformApi(store, auth, control, signing);
+      Object.assign(result, { store, signing, control, api });
+    } };
+  return result;
 }
 export function ok(response, status = 200) {
   assert.equal(response.status, status, response.text);

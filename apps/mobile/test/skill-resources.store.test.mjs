@@ -394,6 +394,10 @@ test("response parsers accept the Gateway shapes and reject unknown fields", () 
   const remove = { operationId: `operation_${hex("8")}`, expectedRevision: 7, skillId: SKILL, mode: "local", targetId: NODE, confirmationId: CONFIRM };
   assert.ok(parseSkillResult("remove", remove, { revision: 8, state: "uninstalled" }));
   assert.equal(parseSkillResult("remove", remove, { revision: 8, state: "restored" }), null);
+  const track = { operationId: `operation_${hex("8")}`, expectedRevision: 7, skillId: SKILL, upstreamReleaseId: R1, decision: "adopt", confirmationId: CONFIRM };
+  assert.deepEqual(parseSkillResult("track", track, { revision: 8, state: "adopted", releaseId: R1 }), { revision: 8, state: "adopted", releaseId: R1 });
+  assert.equal(parseSkillResult("track", track, { revision: 8, state: "adopted", releaseId: SKILL }), null);
+  assert.equal(parseSkillResult("rollback", { ...track, releaseId: R1 }, { revision: 8, state: "ignored" }), null, "another method's result is rejected");
   const status = { method: "remove", operationId: remove.operationId };
   assert.ok(parseSkillResult("status", status, { state: "pending" }));
   assert.equal(parseSkillResult("status", status, { state: "succeeded", receipt: { method: "remove", operationId: `operation_${hex("9")}`,

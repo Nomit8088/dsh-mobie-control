@@ -109,6 +109,8 @@ if eligibleForAutoPublish or confirmedExactChange: compareAndPublish(expectedRev
 - [ ] `grill-me` 连同 `grilling` 一起验证，前者不能被模型直接调用。
 - [ ] 拔盘不触发下架，失权的主机不能获取新制品。
 
+以上各项已有隔离证据和安装版演练证据（目录改名模拟拔盘，Windows 端为模拟），Windows 真机与在用部署尚未验证，因此暂不勾选。
+
 ## 影响范围
 
 Gateway 控制台、制品目录、策略签名、协议、Bridge 本机安装适配、Bot 声明式目录和 App 两个配置入口。沿用现有身份与许可边界，不增加外部技能平台依赖。
@@ -133,7 +135,15 @@ Gateway 控制台、制品目录、策略签名、协议、Bridge 本机安装�
 
 **2026-12-12 进度**　A、B 已在 Mac 隔离库验证，见[协议测试](../../../packages/mobile-protocol/test/skill-resources.test.mjs)、[迁移测试](../../../packages/gateway/test/platform-storage.test.mjs)和[元数据测试](../../../packages/gateway/test/platform-skills.test.mjs)。两台虚构主机使用临时密钥和模拟字节核验个人候选、确认、签发和精确回报。C 已在 Mac 用[合成目录](../../../packages/gateway/test/skill-bundle.test.mjs)、[独立 HTTPS](../../../packages/gateway/test/platform-skill-api.test.mjs)和 v22 分块日志验证[实际包与候选](../../shared/protocol.md#受控包与上传)。D 已在 Mac 通过[四端 HTTPS](../../../packages/gateway/test/platform-skill-api.test.mjs)、[审核与恢复](../../../packages/gateway/test/platform-skills.test.mjs)及[分发回归](../../../packages/gateway/test/platform-skill-delivery.test.mjs)。真实文件由虚构端点下载验签，回报为模拟结果。E 已在 Mac 隔离环境实现并验证。Bridge 与 Bot 共用[消费端](../../../packages/mobile-protocol/src/skill-consumer.ts)和[包校验](../../../packages/mobile-protocol/src/skill-bundle.ts)，[跨端 HTTPS 联调](../../../tools/bridge-probe/p1e-skill-install.test.mjs)覆盖两台虚构主机、一个节点、断点、篡改、忙闲、丢回报、重启和各阶段撤权。管理台见 [Chromium 测试](../../../packages/gateway/test/platform-console-skills.test.mjs)，App 双入口见[界面测试](../../../apps/mobile/test/ui.app-connections.test.mjs)。DSH 注册表由内存夹具替代，安装版 `SkillRegistry` 另行只读验证发现与撤回。未验证 Windows Junction 与文件占用、在用 DSH 热加载、多进程忙闲、真机和部署。DSH 提供者没有调用主体，受管技能仅在独占实例启用，Bot 调度宿主保持关闭。
 
-**P1-F 进度**　F 已在 Mac 隔离环境实现并验证，G 未开始。平台库升至 v23，增加删除修订与安装状态 `removed`，见[生命周期服务](../../../packages/gateway/src/platform-skill-lifecycle.ts)与[迁移测试](../../../packages/gateway/test/platform-storage.test.mjs)。回退以 `rollback` 动作和更高修订下发；本机卸载只作用于本人目标，之后的发布与配置不再安装，直到本人恢复；全局下架让所有目标收到移除，旧回报、旧回执和缓存许可都不能复活；恢复保留原记录。个人副本复用上游制品生成首个发布，按上游状态提示更新，可忽略一次或采用，上游失权后停止比较。同基线候选都保留，较晚者经三方预览确认才可发布。Bridge 编辑区默认关闭，只监听受控根内的 `workspace/`，见[编辑区](../../../packages/dsh-mobile-bridge/src/platform-skill-sync.ts)。共享消费端处理移除、墓碑和清理，Bot 投影保留已移除名称。[生命周期联调](../../../tools/bridge-probe/p1f-skill-lifecycle.test.mjs)在临时 HTTPS 上用两台虚构主机、一个节点和 P1-E 旧消费端验证，管理台与 App 入口各有界面测试。macOS 文件监听为实测，Windows Junction 与文件占用、Linux 监听差异、在用 DSH 热加载、多进程忙闲、真机和部署未验证。
+**P1-F 进度**　F 已在 Mac 隔离环境实现并验证。平台库升至 v23，增加删除修订与安装状态 `removed`，见[生命周期服务](../../../packages/gateway/src/platform-skill-lifecycle.ts)与[迁移测试](../../../packages/gateway/test/platform-storage.test.mjs)。回退以 `rollback` 动作和更高修订下发；本机卸载只作用于本人目标，之后的发布与配置不再安装，直到本人恢复；全局下架让所有目标收到移除，旧回报、旧回执和缓存许可都不能复活；恢复保留原记录。个人副本复用上游制品生成首个发布，按上游状态提示更新，可忽略一次或采用，上游失权后停止比较。同基线候选都保留，较晚者经三方预览确认才可发布。Bridge 编辑区默认关闭，只监听受控根内的 `workspace/`，见[编辑区](../../../packages/dsh-mobile-bridge/src/platform-skill-sync.ts)。共享消费端处理移除、墓碑和清理，Bot 投影保留已移除名称。[生命周期联调](../../../tools/bridge-probe/p1f-skill-lifecycle.test.mjs)在临时 HTTPS 上用两台虚构主机、一个节点和 P1-E 旧消费端验证，管理台与 App 入口各有界面测试。macOS 文件监听为实测，Windows Junction 与文件占用、Linux 监听差异、在用 DSH 热加载、多进程忙闲、真机和部署未验证。
+
+**P1-G 进度**　G 已在 Mac 完成隔离验收和安装版 E01 演练，未接入在用环境。
+
+- **隔离验收**：[验收联调](../../../tools/bridge-probe/p1g-acceptance.test.mjs)用 P1-E、P1-F 提交的已跟踪构建验证旧端混用。离线补齐、安装失败与回退的区分、五类授权收回、原入口恢复、状态丢失补装和 v23 → v22 回退演练各有用例，9/9 通过。
+- **缺口修复**：protocol 导出列表与写入结果校验器，App 改为复用。补装方案的结论是：端侧没有本地实装证据时以游标 0 拉取，Gateway 只对原目标重发当前 `applied` 分发，并接受其下载和再次回报，不改协议字段和 schema。消费端另记状态格式，读到旧状态时归零重核一次，以补上 P1-E 原地升级后漏掉的移除。计划返回 403 时立即作废已发许可。
+- **E01 演练**：[安装版演练](../../../tools/bridge-probe/e01-installed-drill.mjs)在外置盘的独立目录中加载已安装的 DSH `SkillRegistry`，第二台主机为模拟端，见[实测记录](../../shared/implementation-facts.md#mac-上的宿主与消息受理)。
+- **实测发现**：DSH 用户根中的同名条目优先于受管条目。接管前须由本人移走对应入口。
+- **未验证**：Windows Junction 与文件占用、Linux 监听、在用 profile 热加载、多进程忙闲、在用 Gateway 部署、Android 响应头和真机。DSH 提供者没有调用主体，Bot 调度宿主保持关闭。
 
 **A 步需要固定的接口细节**
 

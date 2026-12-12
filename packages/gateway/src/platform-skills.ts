@@ -596,7 +596,9 @@ export class PlatformSkills {
           .run(report.state, report.state === 'failed' ? report.error : null, report.state, report.state, report.deliveryId);
         return { skillId: payload.skillId, revision: payload.desiredRevision };
       }
-      requirePlatform(matchesSkillReport(report,payload) && (state === 'pending' || state === 'deferred'
+      // `applied` accepts a new report only for the same current delivery, i.e. a target re-acquiring it after its
+      // local state was lost (plan from cursor 0). Older deliveries were already refused by the caller's lookup.
+      requirePlatform(matchesSkillReport(report,payload) && (state === 'pending' || state === 'deferred' || state === 'applied'
         || (state === 'unknown' && (applied || report.state === 'failed'))),'revision/conflict');
       this.store.db.prepare(`UPDATE platform_skill_installs SET state=?,error=?,applied_release_id=coalesce(?,applied_release_id),
         observed_digest=coalesce(?,observed_digest) WHERE delivery_id=?`).run(report.state, report.state === 'failed' ? report.error : null,

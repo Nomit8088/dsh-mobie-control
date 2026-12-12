@@ -94,7 +94,10 @@ test('console scopes install evidence, redacts failure text and rechecks exact d
   const report = ({deliveryId,desiredRevision,releaseId},fields) => pull('report',{deliveryId,desiredRevision,releaseId,operationId:operationId(),...fields});
   const one = await current();
   await report(one,{state:'applied',observedDigest:one.treeDigest});
-  assert.deepEqual((await pull('plan',plan)).signedChanges,[]);
+  // P1-G: cursor 0 (no local evidence) re-offers the applied delivery; the stream cursor itself returns nothing.
+  const again = await pull('plan',plan);
+  assert.deepEqual(again.signedChanges.map(change => change.payload.deliveryId),[one.deliveryId]);
+  assert.deepEqual((await pull('plan',{...plan,sinceRevision:again.nextRevision})).signedChanges,[]);
   const proof = await inspect(one);
   assert.deepEqual(proof.inspection,{ownerKind:'personal',state:'applied'});
   assert.equal(proof.signedChanges.length,1);

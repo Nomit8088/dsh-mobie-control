@@ -64,18 +64,24 @@ Web 配置页展示 `.volatile()` 字段。基础设施和平台身份用 DSH pr
 
 [同步队列](../../packages/dsh-mobile-bridge/src/platform-skills.ts)与平台控制轮询独立。启用平台控制、固定所有者和有效成员策略后，Bridge 以登记主机钥在同一平台 origin 申请 `host-control` 挑战，挑战与业务响应均须回显 `resources/v1`。计划、逐块下载和回报复核授权，签名与回执约定见[共享协议](../shared/protocol.md#审核与签名分发)。当前只接受本机可满足的 DSH 依赖。无法确认额外连接器或逻辑资源时不激活。旧 Bot 调度消息可以作为用户消息进入宿主，因此策略存在 `botHostGrants` 时关闭该通道，保留原有 Bot 调度功能。
 
-宿主适配按 DSH `0.2.2-rc.4` 的 `agents.list()` 检查本进程所有活跃 Agent，要求均为 `idle` 且 `inbox.nextStep`、`nextTurn` 为空。缺少接口、状态未知或有待处理输入时延后。Bridge 通过 `skills.registerProvider` 注册低优先级提供者，变更后让缓存失效，用 `snapshot()` 和 `get()` 核对默认作用域下实际选中的来源、内容及调用限制。同名本机项优先。工作区和预设仍可有自己的覆盖项。读取时复核授权，目录刷新不能撤回已经进入上下文的内容。忙闲检查只反映当前进程的观察结果，不保证其他进程或后台脚本已经退出。
+宿主适配按 DSH `0.2.2-rc.4` 的 `agents.list()` 检查本进程所有活跃 Agent，要求均为 `idle` 且 `inbox.nextStep`、`nextTurn` 为空。缺少接口、状态未知或有待处理输入时延后。Bridge 通过 `skills.registerProvider` 注册低优先级提供者，变更后让缓存失效，用 `snapshot()` 和 `get()` 核对默认作用域下实际选中的来源、内容及调用限制。同名本机项优先，E01 安装版演练已确认：与用户根 rank 相同的同名条目会遮蔽受管条目，此时安装一直延后。接管某个技能前，须由本人先移走 DSH 中的对应入口。工作区和预设仍可有自己的覆盖项。读取时复核授权，目录刷新不能撤回已经进入上下文的内容。忙闲检查只反映当前进程的观察结果，不保证其他进程或后台脚本已经退出。
 
-下载、验签、暂存、切换和回报由[共享消费端](../shared/protocol.md#端侧安装)完成。受控根下有消费端的 `state.json`、`staging/` 和 `releases/<deliveryId>/`，开启编辑区时另有 `workspace-state.json`、`outbox/` 和 `workspace/<slug>/`。除 `workspace/<slug>/` 供本人编辑外，其余只由 Bridge 写入。重启后先从磁盘重算实装树，再向 Gateway 复查许可，通过后才重新注册。已回报成功的版本只补报，不重新下载。目录或摘要异常的版本停用并保留现场。忙碌、未知忙闲、同名占用、依赖未就绪和重新发现未确认均保留当前版本并回报延后。重新发现抛错时恢复上一版并回报 `unknown`，需人工核对，Bridge 不自动重试。
+下载、验签、暂存、切换和回报由[共享消费端](../shared/protocol.md#端侧安装)完成。受控根下有消费端的 `state.json`、`staging/` 和 `releases/<deliveryId>/`，开启编辑区时另有 `workspace-state.json`、`outbox/` 和 `workspace/<slug>/`。除 `workspace/<slug>/` 供本人编辑外，其余只由 Bridge 写入。重启后先从磁盘重算实装树，再向 Gateway 复查许可，通过后才重新注册。已回报成功的版本只补报，不重新下载。受控根换成空目录或 `state.json` 丢失时，消费端从游标 0 拉取，Gateway 重新下发当前已实装的版本，补装一次并再次回报。已卸载或下架的项不会重装。P1-G 之前写入的状态在首次加载时游标归零重核一次。Gateway 对计划返回 403 时，已发许可立即作废。目录或摘要异常的版本停用并保留现场。忙碌、未知忙闲、同名占用、依赖未就绪和重新发现未确认均保留当前版本并回报延后。重新发现抛错时恢复上一版并回报 `unknown`，需人工核对，Bridge 不自动重试。
 
 回退按安装流程切换。移除分发到达后立即注销提供者，写入墓碑并回报 `removed`。被取代或移除的版本目录在本进程所有 Agent 空闲时删除，撤权和结果未知的版本保留。
 
-开启 `platformSkillEditEnabled` 后，Bridge 只监听和扫描 `workspace/`，从已验证的实装版本复制副本。修改须同时更新 `manifest.yaml` 的 `version`，否则显示 `version-unchanged`。连续保存在静默期后合并扫描，同一内容两次扫描一致才上传，启动和每轮同步按摘要补漏。上传以当前实装版本为基线，走主机身份的 `begin`、`upload` 和 `candidate`，候选默认待审。新版本到达时干净副本跟随更新，有本地修改的副本保留并标为冲突，由维护者在管理台三方核对。要放弃本地修改，删除该副本目录，受控根完好时会从当前实装版本重建。受控根缺失或被替换时暂停，不创建目录、不上传，也不会让 Gateway 卸载或下架。状态见 `/admin/debug` 的 `managedSkillEdits`，只含 slug、ID、状态与原因类别。[编辑区实现](../../packages/dsh-mobile-bridge/src/platform-skill-sync.ts)
+开启 `platformSkillEditEnabled` 后，Bridge 只监听和扫描 `workspace/`，从已验证的实装版本复制副本。修改须同时更新 `manifest.yaml` 的 `version`，否则显示 `version-unchanged`。连续保存在静默期后合并扫描，同一内容两次扫描一致才上传，启动和每轮同步按摘要补漏。上传以当前实装版本为基线，走主机身份的 `begin`、`upload` 和 `candidate`，候选默认待审。新版本到达时干净副本跟随更新，有本地修改的副本保留并标为冲突，由维护者在管理台三方核对。要放弃本地修改，删除该副本目录，受控根完好时会从当前实装版本重建。受控根缺失时暂停，不创建目录、不上传。换成其他目录时，按上一段补装当前版本并生成干净副本，同样不上传。两种情况都不会让 Gateway 卸载或下架。状态见 `/admin/debug` 的 `managedSkillEdits`，只含 slug、ID、状态与原因类别。[编辑区实现](../../packages/dsh-mobile-bridge/src/platform-skill-sync.ts)
 
 可通过以下命令在隔离上下文中核对安装版 DSH 的目录行为。测试只加载宿主模块与合成数据，不加载用户 profile 和文件系统 Skill 提供者。
 
 ```sh
 DSH_SKILL_RUNTIME_ROOT="$DSH_INSTALL_DIR" node --test packages/dsh-mobile-bridge/test/platform-skills.test.mjs
+```
+
+E01 安装版演练使用同一安装目录，并需要本人事先确认一个新的空目录。脚本在该目录中运行受控根、编辑区和文件监听，证据写入其中的 `evidence/e01.json`。脚本不读取 profile、个人 Skill 根和其他 Agent 目录。[演练脚本](../../tools/bridge-probe/e01-installed-drill.mjs)
+
+```sh
+DSH_SKILL_RUNTIME_ROOT="$DSH_INSTALL_DIR" CETUS_E01_ROOT=<新的空目录> node --test tools/bridge-probe/e01-installed-drill.mjs
 ```
 
 ### NAS 共享只读挂载

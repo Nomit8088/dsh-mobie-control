@@ -220,3 +220,75 @@ test('lifecycle previews and confirmations are exact; P1-E fields stay valid and
   assert.equal(p.matchesSkillReport({ operationId, deliveryId, desiredRevision: 4, state: 'applied', releaseId, observedDigest: treeDigest }, removal), false);
   assert.equal(p.matchesSkillReport({ operationId, deliveryId, desiredRevision: 4, state: 'removed' }, { ...removal, ...artifact, action: 'rollback' }), false);
 });
+
+test('list summaries and write results are exact, bounded and method-bound', () => {
+  const upstreamId = id('skill').replace(/a+$/, 'c'.repeat(32));
+  const summary = { ...metadata, skillId, ownerKind: 'personal', ownerId: accountId, revision: 7, publishMode: 'confirm', role: 'maintain',
+    currentReleaseId: releaseId, currentVersion: '1.0.0', upstreamId, baseReleaseId: releaseId,
+    grants: [{ subjectId: accountId, role: 'use', allowFork: true }], targets: [host, node],
+    installs: [{ target: host, desiredReleaseId: releaseId, desiredVersion: '1.0.0', desiredRevision: 3, state: 'applied', action: 'install',
+      appliedReleaseId: releaseId, appliedVersion: '1.0.0', appliedRevision: 3, observedDigest: treeDigest },
+    { target: node, desiredRevision: 4, state: 'revoked', action: 'remove' }, { target: node, desiredRevision: 5, state: 'conflict' },
+    { target: host, desiredRevision: 6, state: 'failed', error: 'install-failed' }],
+    retiredRevision: 9, canFork: false, releases: [{ releaseId, version: '1.0.0', createdAt: 10 }],
+    upstream: { state: 'available', releaseId, version: '1.1.0', modified: true },
+    removals: [{ mode: 'local', target: host, revision: 8, removedAt: 20, restoredAt: 30, restoreRevision: 9 }, { mode: 'retire', revision: 9, removedAt: 40 }],
+    candidates: [{ candidateId, state: 'conflict', version: '1.2.0', baseReleaseId: releaseId }] };
+  const page = { items: [summary], nextCursor: 'abc_DEF-1' };
+  assert.ok(p.isSkillSummary(summary));
+  assert.ok(p.isSkillListResponse(page));
+  assert.ok(p.isSkillListResponse({ items: [] }));
+  const builtin = { ...metadata, skillId, ownerKind: 'builtin', ownerId: 'platform', revision: 1, publishMode: 'auto' };
+  assert.ok(p.isSkillListResponse({ items: [builtin, { ...builtin, skillId: upstreamId, upstream: { state: 'unavailable', modified: false } }] }));
+  const other = n => `skill_${n.toString(16).padStart(32, '0')}`;
+  assert.ok(p.isSkillListResponse({ items: Array.from({ length: 50 }, (_, n) => ({ ...builtin, skillId: other(n) })) }));
+  assert.equal(p.isSkillListResponse({ items: Array.from({ length: 51 }, (_, n) => ({ ...builtin, skillId: other(n) })) }), false);
+  assert.equal(p.isSkillListResponse({ items: [builtin, builtin] }), false, 'duplicate skill');
+  for (const nextCursor of ['', 'a/b', 'x'.repeat(513), 1]) assert.equal(p.isSkillListResponse({ items: [], nextCursor }), false, String(nextCursor));
+  assert.equal(p.isSkillListResponse({ items: [], extra: true }), false);
+  assert.equal(p.isSkillListResponse({ items: [], nextCursor: undefined }), false);
+  for (const patch of [{ extra: true }, { ownerKind: 'team' }, { ownerId: 'someone' }, { revision: -1 }, { publishMode: 'manual' },
+    { role: 'owner' }, { canFork: 1 }, { currentReleaseId: candidateId }, { upstreamId: releaseId },
+    { installs: [{ ...summary.installs[0], state: 'installed' }] }, { installs: [{ ...summary.installs[1], extra: 1 }] },
+    { installs: [{ target: host, state: 'pending' }] }, { installs: [{ ...summary.installs[3], error: '/private/path' }] },
+    { installs: Array(501).fill(summary.installs[2]) }, { targets: [host, host] }, { grants: [...summary.grants, ...summary.grants] },
+    { releases: Array.from({ length: 51 }, (_, n) => ({ releaseId: `release_${n.toString(16).padStart(32, '0')}`, version: '1', createdAt: n })) },
+    { removals: [{ mode: 'purge', revision: 1, removedAt: 1 }] }, { removals: [{ mode: 'local', revision: 1 }] },
+    { removals: Array(51).fill(summary.removals[1]) }, { upstream: { state: 'unavailable', modified: false, releaseId } },
+    { upstream: { state: 'current', releaseId, modified: false } }, { candidates: [{ candidateId, state: 'published', version: '1' }] },
+    { candidates: [summary.candidates[0], summary.candidates[0]] }]) {
+    assert.equal(p.isSkillSummary({ ...summary, ...patch }), false, JSON.stringify(patch).slice(0, 80));
+    assert.equal(p.isSkillListResponse({ items: [{ ...summary, ...patch }] }), false);
+  }
+  const { slug: _, ...noSlug } = summary;
+  assert.equal(p.isSkillSummary(noSlug), false);
+  assert.equal(p.isSkillListResponse({ items: [Object.defineProperty({ ...builtin }, 'name', { get: () => 'Demo', enumerable: true })] }), false);
+
+  const results = {
+    begin: [{ uploadId, maxChunkBytes: p.SKILL_MAX_CHUNK_BYTES, expiresAt: 200 }, { uploadId, maxChunkBytes: p.SKILL_MAX_CHUNK_BYTES + 1, expiresAt: 200 }],
+    upload: [{ nextOffset: 8 }, { nextOffset: 0 }],
+    candidate: [{ skillId, candidateId, state: 'published', releaseId }, { skillId, candidateId, state: 'pending', releaseId }],
+    preview: [{ changeDigest: digest, diff: { files: [], scopeChanges: ['grants'] }, confirmationId, expiresAt: 300 }, { changeDigest: digest, diff: { files: [] }, confirmationId, expiresAt: 300 }],
+    review: [{ state: 'rejected' }, { state: 'published' }],
+    configure: [{}, { state: 'configured' }],
+    fork: [{ skillId, baseReleaseId: releaseId }, { skillId, baseReleaseId: candidateId }],
+    rollback: [{}, { releaseId }],
+    remove: [{ state: 'uninstalled' }, { state: 'restored' }],
+    restore: [{ state: 'restored' }, { state: 'retired' }],
+    track: [{ state: 'adopted' }, { state: 'ignored', releaseId }],
+    report: [{}, { state: 'applied' }],
+  };
+  for (const [method, [good, bad]] of Object.entries(results)) {
+    assert.ok(p.isSkillWriteResult(method, { ...good, revision: 1 }), method);
+    assert.equal(p.isSkillWriteResult(method, { ...bad, revision: 1 }), false, `${method} bad`);
+    assert.equal(p.isSkillWriteResult(method, good), false, `${method} without revision`);
+    assert.equal(p.isSkillWriteResult(method, { ...good, revision: 1, extra: true }), false, `${method} extra`);
+    assert.equal(p.isSkillWriteResult(method, null), false);
+    for (const [other, [result]] of Object.entries(results)) {
+      if (JSON.stringify(result) !== JSON.stringify(good)) assert.equal(p.isSkillWriteResult(other, { ...good, revision: 1 }), false, `${method} as ${other}`);
+    }
+  }
+  for (const method of ['list', 'diff', 'plan', 'download', 'status', 'constructor', 'toString']) {
+    assert.equal(p.isSkillWriteResult(method, { revision: 1 }), false, method);
+  }
+});

@@ -118,6 +118,28 @@ export interface PlatformApiResponse {
   readonly headers?: Readonly<Record<string, string>>;
 }
 
+/**
+ * Response headers a transport may expose to JS. The current Android transport returns none; a later native
+ * build may return exactly these, so the capability echo check turns on without further JS changes.
+ */
+export const PLATFORM_EXPOSED_RESPONSE_HEADERS: readonly string[] = ["x-cetus-resources"];
+
+/**
+ * Normalise headers reported by a native transport. Absent stays absent (echo checks are skipped). Anything
+ * else counts as exposed: only allow-listed names with short string values survive, so a malformed or
+ * missing echo fails closed instead of passing.
+ */
+export function pickPlatformResponseHeaders(value: unknown): Readonly<Record<string, string>> | undefined {
+  if (value === undefined || value === null) return undefined;
+  const out: Record<string, string> = {};
+  if (typeof value !== "object" || Array.isArray(value)) return out;
+  for (const [name, text] of Object.entries(value as Record<string, unknown>)) {
+    const key = name.toLowerCase();
+    if (PLATFORM_EXPOSED_RESPONSE_HEADERS.includes(key) && typeof text === "string" && text.length <= 256) out[key] = text;
+  }
+  return out;
+}
+
 export interface PlatformApiTransport {
   readonly kind: "node" | "android";
   readonly origin: string;

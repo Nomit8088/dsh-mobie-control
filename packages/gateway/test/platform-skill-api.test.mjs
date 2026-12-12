@@ -212,8 +212,16 @@ test('HTTPS phone publishes to two hosts and one Bot, recipients verify each rel
     assert.deepEqual(ok(await endpoint(target, 'report', report)), receipt);
     const status = { method: 'report', operationId: report.operationId };
     assert.deepEqual(ok(await endpoint(target, 'status', status)).receipt.result, receipt);
-    assert.equal((await endpoint(target, 'download', request)).status, 403);
-    if (target === first) continue;
+    // P1-G: an applied delivery may be fetched again by its own target only (state loss recovery). Others stay refused.
+    assert.deepEqual(ok(await endpoint(target, 'download', request)), start);
+    assert.equal((await endpoint(other, 'download', request)).status, 403);
+    // Cursor 0 re-offers the applied delivery; a later cursor does not.
+    const again = ok(await endpoint(target, 'plan', { ...plan(target), limit: 20 }));
+    assert.ok(again.signedChanges.some(change => change.payload.deliveryId === deliveryId));
+    if (target === first) {
+      assert.deepEqual(ok(await endpoint(target, 'plan', { ...plan(target), sinceRevision: page.nextRevision })).signedChanges, []);
+      continue;
+    }
     const nextPage = ok(await endpoint(target, 'plan', { ...plan(target), sinceRevision: page.nextRevision }));
     assert.equal(nextPage.hasMore, false);
     assert.ok(nextPage.nextRevision > page.nextRevision);
@@ -233,8 +241,9 @@ test('HTTPS phone publishes to two hosts and one Bot, recipients verify each rel
     assert.equal((await endpoint(target, 'download', { ...partial, offset: 32 })).status, 403);
     assert.equal((await endpoint(target, 'report', { operationId: operationId(), deliveryId: partial.deliveryId,
       releaseId: more.releaseId, desiredRevision, state: 'applied', observedDigest: extra.treeDigest })).status, 403);
-    const page = ok(await endpoint(target, 'plan', plan(target)));
-    assert.deepEqual(page.releases, []);
-    assert.ok(page.signedChanges.every(change => change.payload.action === 'remove'));
+    const page = ok(await endpoint(target, 'plan', { ...plan(target), limit: 20 }));
+    // Only the applied cw-design install is re-offered from cursor 0. The untargeted skill sends removal only.
+    assert.deepEqual(page.releases.map(release => release.payload.skillId), [skillId]);
+    assert.ok(page.signedChanges.filter(change => change.payload.skillId === extra.skillId).every(change => change.payload.action === 'remove'));
   }
 });
