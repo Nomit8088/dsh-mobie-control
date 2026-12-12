@@ -64,6 +64,7 @@ export declare class Bridge {
     private commandCatalog;
     private transport;
     private platformPlane;
+    private stopHostSkills?;
     private readonly nas;
     private admin;
     /** Bearer token guarding every /admin/* route (docs/shared/security.md). */

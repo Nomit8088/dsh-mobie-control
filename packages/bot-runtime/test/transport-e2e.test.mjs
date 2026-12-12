@@ -20,6 +20,8 @@ import {
   BOT_CAP_GROUPS,
   BOT_CAP_GROUP_SENDER_NAME,
   BOT_CAP_MCP_CONNECTIONS,
+  BOT_CAP_SKILLS,
+  BOT_CAP_MANAGED_SKILLS,
   BOT_CAP_MODEL_OPTIONS,
   BOT_CAP_PERSONAL_SETTINGS,
   BOT_CAP_REASONING,
@@ -193,7 +195,7 @@ function createSlowOrScriptedModel(handler) {
 
 function createE2eHarness(modelHandler, {
   personal = false, ownerAccountId, defaultQuotas, accountPermissions, botPatch, providers, realModels = false, platformSync, google, cli, mcp, defaultSearch, searchByBot,
-  moreBots = [], memory, browserToolsProvider,
+  moreBots = [], memory, browserToolsProvider, managedSpaceId,
 } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "cetus-m1-e2e-"));
   const baseNow = Date.now();
@@ -395,6 +397,7 @@ function createE2eHarness(modelHandler, {
       ...(providers === undefined ? {} : { providers }),
       models: configModels,
       ...(memory ? { memory } : {}),
+      ...(managedSpaceId ? { skills: { managedSpaces: [{ accountId, botId, spaceId: managedSpaceId, resources: [] }] } } : {}),
       ...(browserToolsProvider ? { browser: { enabled: true } } : {}),
     },
     nodeKeyPair: nodeKey,
@@ -1120,6 +1123,41 @@ test("Google OAuth on the Bot node grants read tools explicitly and revocation f
   await legacy.waitOpen();
   assert.equal((await legacy.handshake(fx.makeAppClient())).context.googleConnection, undefined);
   assert.equal((await legacy.rpc("bot/google/connection", { action: "view" })).error.code, "capability/unavailable");
+});
+
+test("only a negotiated personal space exposes managed settings and accepts a current revision", async t => {
+  const spaceId = `space_${"1".repeat(32)}`;
+  const fx = createE2eHarness(async () => {}, { personal: true, managedSpaceId: spaceId, platformSync: { enabled: true, autoStart: false } });
+  t.after(() => fx.cleanup());
+  const { accountId, botId, runtime } = fx;
+  const skillId = `skill_${"2".repeat(32)}`;
+  const target = { targetKind: "node", targetId: runtime.admission.nodeId, accountId, botId, spaceId };
+  const files = ["SKILL.md", "manifest.yaml"].map(path => ({ path, digest: "a".repeat(64), bytes: 10 }));
+  t.mock.method(runtime.platformSync, "managedSkills", () => [{
+    delivery: { target, skillId, grantEpoch: 1, policyRevision: runtime.ledger.getSignedPolicy().payload.policyRevision },
+    ownerKind: "personal", body: "Private instructions", manifest: { schema: 1, slug: "demo", name: "Demo", version: "1", description: "Read only",
+      platforms: ["linux", "darwin", "windows"], executors: ["bot"], modelInvocable: true, resources: [], requiresSkills: [], requiredConnectors: [], files },
+  }]);
+  const listening = await runtime.start();
+  const ws = createWsTestClient(listening.url);
+  t.after(() => ws.close());
+  await ws.waitOpen();
+  const accepted = await ws.handshake(fx.makeAppClient(), [BOT_CAP_CORE, BOT_CAP_SKILLS, BOT_CAP_MANAGED_SKILLS]);
+  assert.equal(accepted.context.managedSkillSpaceId, spaceId);
+  const list = await ws.rpc("bot/skill/managed/list");
+  assert.equal(list.value.skills[0].skillId, skillId);
+  assert.ok(!JSON.stringify(list).includes("Private instructions"));
+  const change = { spaceId, skillId, enabled: false, expectedRevision: 0 };
+  assert.equal((await ws.rpc("bot/skill/managed/set", change)).value.skill.revision, 1);
+  assert.equal((await ws.rpc("bot/skill/managed/set", change)).error.code, "skill/conflict");
+  assert.equal((await ws.rpc("bot/skill/managed/list")).value.skills[0].enabled, false);
+  const old = createWsTestClient(listening.url);
+  t.after(() => old.close());
+  await old.waitOpen();
+  const legacy = await old.handshake(fx.makeAppClient(), [BOT_CAP_CORE, BOT_CAP_SKILLS]);
+  assert.equal(legacy.context.managedSkillSpaceId, undefined);
+  assert.equal((await old.rpc("bot/skill/managed/list")).error.code, "capability/unavailable");
+  assert.deepEqual((await old.rpc("bot/skill/list")).value.skills, []);
 });
 
 test("personal Bot negotiates owner settings, enforces account permissions, and applies metered instructions", async t => {

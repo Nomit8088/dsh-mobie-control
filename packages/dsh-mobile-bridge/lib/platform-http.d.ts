@@ -14,7 +14,7 @@
  * layer is not allowed to fork.
  */
 import { createPrivateKey, createPublicKey } from "node:crypto";
-import { type PlatformVerify } from "@dsh-mobile/protocol";
+import { type PlatformTime, type PlatformVerify } from "@dsh-mobile/protocol";
 /** Raw Ed25519 SubjectPublicKeyInfo prefix (everything before the 32 raw bytes). */
 export declare const ED25519_SPKI_PREFIX: Buffer<ArrayBuffer>;
 /** Raw Ed25519 PKCS#8 prefix (everything before the 32-byte seed). */
@@ -111,6 +111,10 @@ export declare function signPlatformRequest(transport: PlatformHttpTransport, ke
     payload: unknown;
     identity: PlatformIdentityFields;
     bearer?: string;
+    resources?: {
+        platformId: string;
+        time(): PlatformTime;
+    };
 }): Promise<{
     headers: Record<string, string>;
     body?: string;

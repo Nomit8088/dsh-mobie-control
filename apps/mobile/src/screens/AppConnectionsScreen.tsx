@@ -37,6 +37,7 @@ import {
   type ConnectionBotTarget,
   type GoogleAppScreenId,
 } from "./bot-connector-types.ts";
+import { BotManagedSkills } from "./BotManagedSkills.tsx";
 import { BotAppConnectionScreen } from "./BotAppConnectionScreen.tsx";
 import { BOT_APP_CONNECTOR_CATALOG, isBotAppConnector, visibleBotAppConnectors } from "./bot-app-connector-catalog.ts";
 import { BotCliConnectionScreen } from "./BotCliConnectionScreen.tsx";
@@ -417,6 +418,7 @@ export function AppConnectionsModal({ client, target, initialConnectorId, onClos
       key={pageKey}
       store={botStore ?? null}
       target={resolvedTarget}
+      hasBotTarget={hasBotTarget}
       dshDirectory={visibleDshDirectory}
       onRefreshDsh={refreshDsh}
       onOpenConnector={setSelectedPage}
@@ -451,9 +453,10 @@ function hostSummary(rawUrl: string): string {
   }
 }
 
-function ConnectorHubScreen({ store, target, dshDirectory, onRefreshDsh, onOpenConnector, isCurrent, onClose }: {
+function ConnectorHubScreen({ store, target, hasBotTarget, dshDirectory, onRefreshDsh, onOpenConnector, isCurrent, onClose }: {
   store: BotStore | null;
   target: ConnectionBotTarget | null;
+  hasBotTarget: boolean;
   dshDirectory: BotDshHostsDirectory | null;
   onRefreshDsh: () => void;
   onOpenConnector: (id: BotConnectorScreenId) => void;
@@ -796,6 +799,10 @@ function ConnectorHubScreen({ store, target, dshDirectory, onRefreshDsh, onOpenC
                 ) : null}
               </View>
             </ConnectorInfoCard>
+          ) : null}
+
+          {hasBotTarget && current && store && context.managedSkillSpaceId && category === "all" && !query.trim() ? (
+            <BotManagedSkills store={store} context={context} refreshTick={refreshTick} />
           ) : null}
 
           {availableBuiltins.length > 0 ? (

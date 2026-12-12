@@ -11,6 +11,14 @@
       "types": "./lib/index.d.ts",
       "default": "./lib/index.js"
     },
+    "./skill-bundle": {
+      "types": "./lib/skill-bundle.d.ts",
+      "default": "./lib/skill-bundle.js"
+    },
+    "./skill-consumer": {
+      "types": "./lib/skill-consumer.d.ts",
+      "default": "./lib/skill-consumer.js"
+    },
     "./src/*": "./src/*",
     "./package.json": "./package.json"
   },

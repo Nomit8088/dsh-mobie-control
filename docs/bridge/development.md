@@ -45,6 +45,7 @@ Web 配置页展示 `.volatile()` 字段。基础设施和平台身份用 DSH pr
 | `deviceWriteEnabled` | 默认 `false`，控制 `device_fs_write` 的注册。 |
 | `platformOrigin` / `platformId` | 平台公网 HTTPS 域名 origin 与平台身份。两项均须配置。`/mobile/v3` 在实例具备当前平台准入后接受连接。 |
 | `platformControlEnabled` | 默认 `true`，启动平台控制轮询和信任刷新。 |
+| `platformSkillRoot` | 默认留空，关闭[受管技能同步](#受管技能同步)。启用时指定已存在的独立受控目录绝对路径。 |
 | `platformPushEnabled` | 默认 `false`。启用后依赖当前平台控制、可信时间、已生效的宿主策略及同 origin Gateway 的 `push/v1`。 |
 | `platformProviderEnabled` / `platformHistoryRoot` | provider 默认关闭，启用时必须指定既有会话历史目录的绝对路径。 |
 | `botDshTailnetHost` | 可选，留空时 Bot 调度端点使用监听的 Tailnet IP。填写本机 MagicDNS 名称（必须以 `.ts.net` 结尾）后，以该名称向 Gateway 登记 `wss://<name>:<port>/mobile/bot-v1`，Bot 节点使用 `relay` 模式时必须填写。端口和 TLS 证书与 `/mobile/v3` 相同，手机业务端点不受影响。[Bot 调度协议](../shared/protocol.md#bot-dsh-调度协议) |
@@ -55,6 +56,22 @@ Web 配置页展示 `.volatile()` 字段。基础设施和平台身份用 DSH pr
 ## 平台控制消费端
 
 电脑通过官方 Tailscale 客户端入网。`platformOrigin` 和 `platformId` 分别与 Gateway 和 App 所用的公网 HTTPS origin 和身份一致。Bridge 从该 origin 获取签名密钥并轮询策略。模式 `applied` 只在本地持久化中心签名的完整提案后 ACK。`/mobile/v3` 升级前检查实例授权，连接中每次业务请求及发布也要核对 binding、证书、租约、登录期限和当前策略。[共享协议](../shared/protocol.md) · [安全模型](../shared/security.md)
+
+### 受管技能同步
+
+仅在本人信任的独占 DSH 实例上启用。`platformSkillRoot` 应是该实例单独使用的空目录，放在所有 DSH 和其他 Agent 自动扫描目录之外。保留原有 Skill 入口，禁止指向个人 Skill 根、工作区或历史目录。停用时清空配置并重启对应 profile。Bridge 注销动态提供者，保留受控目录中的恢复数据。
+
+[同步队列](../../packages/dsh-mobile-bridge/src/platform-skills.ts)与平台控制轮询独立。启用平台控制、固定所有者和有效成员策略后，Bridge 以登记主机钥在同一平台 origin 申请 `host-control` 挑战，挑战与业务响应均须回显 `resources/v1`。计划、逐块下载和回报复核授权，签名与回执约定见[共享协议](../shared/protocol.md#审核与签名分发)。当前只接受本机可满足的 DSH 依赖。无法确认额外连接器或逻辑资源时不激活。旧 Bot 调度消息可以作为用户消息进入宿主，因此策略存在 `botHostGrants` 时关闭该通道，保留原有 Bot 调度功能。
+
+宿主适配按 DSH `0.2.2-rc.4` 的 `agents.list()` 检查本进程所有活跃 Agent，要求均为 `idle` 且 `inbox.nextStep`、`nextTurn` 为空。缺少接口、状态未知或有待处理输入时延后。Bridge 通过 `skills.registerProvider` 注册低优先级提供者，变更后让缓存失效，用 `snapshot()` 和 `get()` 核对默认作用域下实际选中的来源、内容及调用限制。同名本机项优先。工作区和预设仍可有自己的覆盖项。读取时复核授权，目录刷新不能撤回已经进入上下文的内容。忙闲检查只反映当前进程的观察结果，不保证其他进程或后台脚本已经退出。
+
+下载、验签、暂存、切换和回报由[共享消费端](../shared/protocol.md#端侧安装)完成。受控根下只有 `state.json`、`staging/` 和 `releases/<deliveryId>/`，目录只由 Bridge 写入。重启后先从磁盘重算实装树，再向 Gateway 复查许可，通过后才重新注册。已回报成功的版本只补报，不重新下载。目录或摘要异常的版本停用并保留现场。忙碌、未知忙闲、同名占用、依赖未就绪和重新发现未确认均保留当前版本并回报延后。重新发现抛错时恢复上一版并回报 `unknown`，需人工核对，Bridge 不自动重试。
+
+可通过以下命令在隔离上下文中核对安装版 DSH 的目录行为。测试只加载宿主模块与合成数据，不加载用户 profile 和文件系统 Skill 提供者。
+
+```sh
+DSH_SKILL_RUNTIME_ROOT="$DSH_INSTALL_DIR" node --test packages/dsh-mobile-bridge/test/platform-skills.test.mjs
+```
 
 ### NAS 共享只读挂载
 

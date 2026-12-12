@@ -6,6 +6,10 @@ import {
   BOT_CAP_AGENT_PROFILE,
   BOT_CAP_CORE,
   BOT_CAP_MEMORY,
+  BOT_CAP_MANAGED_SKILLS,
+  parseBotManagedSkillListResponse,
+  parseBotManagedSkillSetResponse,
+  parseBotRpcArgs,
   BOT_CAP_SKILLS,
   BOT_CAP_THREADS,
   BOT_CAP_THREAD_SUGGEST,
@@ -161,6 +165,32 @@ describe("bot Phase 1 protocol contracts", () => {
     assert.equal(full.threadsSummary?.totalCount, 3);
     assert.equal(full.agentProfile, true);
     assert.equal(full.skills?.privateCount, 1);
+  });
+
+  it("binds managed skill switches to the negotiated space and stable ID without extending legacy frames", () => {
+    const spaceId = `space_${"1".repeat(32)}`;
+    const skillId = `skill_${"2".repeat(32)}`;
+    const negotiatedCaps = [BOT_CAP_CORE, BOT_CAP_MANAGED_SKILLS];
+    assert.equal(parseBotContextV1(baseContext({ managedSkillSpaceId: spaceId })), null);
+    assert.equal(parseBotContextV1(baseContext({ negotiatedCaps, managedSkillSpaceId: skillId })), null);
+    assert.ok(parseBotContextV1(baseContext({ negotiatedCaps, managedSkillSpaceId: spaceId })));
+    assert.ok(parseBotContextV1(baseContext({ negotiatedCaps }))); // Old nodes can echo unknown capabilities.
+    const args = { skillId, spaceId, enabled: true, expectedRevision: 0 };
+    assert.deepEqual(parseBotRpcArgs("bot/skill/managed/list", {}), {});
+    assert.throws(() => parseBotRpcArgs("bot/skill/managed/list", { spaceId }));
+    assert.deepEqual(parseBotClientFrame(JSON.stringify({ t: "req", id: "r1", method: "bot/skill/managed/set", args })).args, args);
+    for (const bad of [{ skillId: "foo" }, { slug: "foo" }, { spaceId: skillId }, { expectedRevision: -1 }, { enabled: 1 }]) {
+      assert.throws(() => parseBotRpcArgs("bot/skill/managed/set", { ...args, ...bad }));
+    }
+    const skill = { skillId, spaceId, slug: "foo", name: "Foo", description: "", version: "1.2", enabled: true,
+      revision: 1, requiredConnectors: ["gitlab"], requiresSkills: [], resources: ["project.root"], available: false, unavailableReason: "connector" };
+    assert.ok(parseBotManagedSkillSetResponse({ skill }));
+    assert.ok(parseBotManagedSkillListResponse({ skills: [skill] }));
+    assert.equal(parseBotSkillListResponse({ skills: [skill], maxPrivateSkills: 64 }), null);
+    assert.equal(parseBotManagedSkillListResponse({ skills: [skill, skill] }), null);
+    for (const bad of [{ content: "hidden" }, { resources: ["/private"] }, { requiresSkills: ["foo"] }, { available: true }, { unavailableReason: "raw error" }]) {
+      assert.equal(parseBotManagedSkillSetResponse({ skill: { ...skill, ...bad } }), null);
+    }
   });
 
   it("validates extended personal settings while preserving legacy exact payload", () => {

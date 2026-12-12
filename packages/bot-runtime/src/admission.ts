@@ -30,6 +30,7 @@ import {
   BOT_CAP_SCHEDULES,
   BOT_CAP_SEARCH,
   BOT_CAP_SKILLS,
+  BOT_CAP_MANAGED_SKILLS,
   BOT_CAP_THREADS,
   BOT_CAP_THREAD_SUGGEST,
   BOT_CAP_TURN_SOURCES,
@@ -236,6 +237,7 @@ export interface BotAdmissionControllerOptions {
   readonly getSignedPolicy?: () => BotSigned<"bot-policy"> | null;
   readonly getActiveTurnSnapshot?: (botId: string, accountId: string) => BotActiveTurnSnapshot | null;
   readonly getPublicWebReadiness?: (bot: EffectiveBotDefinition) => { search: boolean; read: boolean };
+  readonly managedSkillsEnabled?: boolean;
   readonly getSkillContext?: (scope: BotActorScope, authEpoch: BotAuthEpoch, caps: readonly string[]) => {
     readonly maxPrivateSkills: number;
     readonly publicCount: number;
@@ -282,6 +284,7 @@ export class BotAdmissionController {
   readonly #getSignedPolicyOverride?: () => BotSigned<"bot-policy"> | null;
   readonly #getActiveTurnSnapshot?: (botId: string, accountId: string) => BotActiveTurnSnapshot | null;
   readonly #getPublicWebReadiness?: BotAdmissionControllerOptions["getPublicWebReadiness"];
+  readonly #managedSkillsEnabled: boolean;
   readonly #getSkillContext?: BotAdmissionControllerOptions["getSkillContext"];
   readonly #allowedAttachmentMimeTypes?: readonly string[];
   #sharedRestrictionRevision = 0;
@@ -306,6 +309,7 @@ export class BotAdmissionController {
     this.#getSignedPolicyOverride = options.getSignedPolicy;
     this.#getActiveTurnSnapshot = options.getActiveTurnSnapshot;
     this.#getPublicWebReadiness = options.getPublicWebReadiness;
+    this.#managedSkillsEnabled = options.managedSkillsEnabled === true;
     this.#getSkillContext = options.getSkillContext;
     this.#allowedAttachmentMimeTypes = options.allowedAttachmentMimeTypes;
   }
@@ -1191,6 +1195,12 @@ export class BotAdmissionController {
     return Math.min(cfg.maxAccountMemories, cfg.maxBotMemories);
   }
 
+  managedSkillSpace(accountId: string, botId: string) {
+    return this.#managedSkillsEnabled && this.getBotConfig(botId)?.ownerAccountId === accountId
+      ? this.#config.skills?.managedSpaces?.find(space => space.accountId === accountId && space.botId === botId)
+      : undefined;
+  }
+
   supportsSkills(): boolean {
     return this.#getSkillContext !== undefined;
   }
@@ -1530,6 +1540,8 @@ export class BotNodeHandshakeSession {
           }
         : null;
     const nodeCaps = this.#controller.getNodeCapabilities();
+    const managedSpace = this.#offeredCaps.includes(BOT_CAP_MANAGED_SKILLS) && this.#offeredCaps.includes(BOT_CAP_SKILLS)
+      && this.#controller.supportsSkills() ? this.#controller.managedSkillSpace(lease.accountId, lease.botId) : undefined;
     const negotiatedCaps = this.#offeredCaps.filter(cap => {
       if (admission.kind === "shared") return cap === BOT_CAP_CORE || cap === BOT_CAP_GROUPS || cap === BOT_CAP_MULTI_USER_GROUPS;
       if (cap === BOT_CAP_MULTI_USER_GROUPS) return false;
@@ -1542,6 +1554,7 @@ export class BotNodeHandshakeSession {
       if (cap === BOT_CAP_THREADS) return true;
       if (cap === BOT_CAP_THREAD_SUGGEST) return this.#offeredCaps.includes(BOT_CAP_THREADS);
       if (cap === BOT_CAP_AGENT_PROFILE) return true;
+      if (cap === BOT_CAP_MANAGED_SKILLS) return !!managedSpace;
       if (cap === BOT_CAP_SKILLS) return this.#controller.supportsSkills();
       if (cap === BOT_CAP_SEARCH) return scope.permissions.search;
       if (cap === BOT_CAP_BROWSER) return scope.permissions.browser;
@@ -1605,6 +1618,7 @@ export class BotNodeHandshakeSession {
         ? { threadsSummary: { activeThreadId: scope.threadId, totalCount: threadsTotalCount } }
         : {}),
       ...(negotiatedCaps.includes(BOT_CAP_AGENT_PROFILE) ? { agentProfile: true as const } : {}),
+      ...(managedSpace && negotiatedCaps.includes(BOT_CAP_MANAGED_SKILLS) ? { managedSkillSpaceId: managedSpace.spaceId } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_SKILLS) && skillCounts
         ? {
             skills: {

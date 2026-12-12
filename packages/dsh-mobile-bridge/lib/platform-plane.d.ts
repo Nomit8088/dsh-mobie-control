@@ -15,6 +15,7 @@
  * isolation against a real in-process gateway control plane.
  */
 import { type HostPolicySnapshot, type PlatformTime, type PlatformVerify } from "@dsh-mobile/protocol";
+import type { SkillConsumerOptions } from '@dsh-mobile/protocol/skill-consumer';
 import { AuthorityStore } from "./platform-authority.ts";
 import { PlatformTrustStore } from "./platform-trust.ts";
 import { PlatformControlClient, type WireControlPoll } from "./platform-control.ts";
@@ -163,7 +164,8 @@ export declare class PlatformPlane {
     private healthy;
     constructor(options: PlatformPlaneOptions);
     createPushReporter(readyRegistrations: () => ReadonlySet<string>, pendingCurrent: (pendingId: string) => boolean, readyAccounts?: () => ReadonlySet<string>): BridgePushReporter;
-    private currentPushPolicy;
+    private currentBusinessPolicy;
+    skillChannel(): Pick<SkillConsumerOptions, 'targetId' | 'kind' | 'trust' | 'request' | 'authority' | 'capabilities'>;
     private authorizePush;
     /** Load durable state and, on first boot, bootstrap trust from the origin. */
     start(options?: {

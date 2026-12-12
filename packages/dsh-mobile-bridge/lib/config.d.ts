@@ -85,6 +85,7 @@ export declare const Config: z<Schemastery.ObjectS<NoInfer<{
      */
     platformControlEnabled: z<boolean, boolean, "defined">;
     platformPushEnabled: z<boolean, boolean, "defined">;
+    platformSkillRoot: z<string, string, "plain">;
     platformProviderEnabled: z<boolean, boolean, "defined">;
     platformHistoryRoot: z<string, string, "plain">;
     /** Operator-managed NAS resource IDs and absolute read-only mount directories. */
@@ -164,6 +165,7 @@ export declare const Config: z<Schemastery.ObjectS<NoInfer<{
      */
     platformControlEnabled: z<boolean, boolean, "defined">;
     platformPushEnabled: z<boolean, boolean, "defined">;
+    platformSkillRoot: z<string, string, "plain">;
     platformProviderEnabled: z<boolean, boolean, "defined">;
     platformHistoryRoot: z<string, string, "plain">;
     /** Operator-managed NAS resource IDs and absolute read-only mount directories. */

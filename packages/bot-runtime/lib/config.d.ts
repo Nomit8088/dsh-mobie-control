@@ -94,7 +94,14 @@ export interface BotMemoryConfig {
     readonly autoExtract: boolean;
 }
 export declare const DEFAULT_BOT_MEMORY_CONFIG: BotMemoryConfig;
+export interface BotManagedSpace {
+    readonly accountId: string;
+    readonly botId: string;
+    readonly spaceId: string;
+    readonly resources: readonly string[];
+}
 export interface BotSkillsConfig {
+    readonly managedSpaces?: readonly BotManagedSpace[];
     /** Optional node-level read-only directory containing public declarative Markdown Skills. */
     readonly publicDir?: string;
     /** Max private skills per account in `ledger.sqlite` (default 64). */

@@ -13,6 +13,10 @@ import {
   BotError,
   DEFAULT_BOT_ACCOUNT_QUOTAS,
   isBotNodeId,
+  isBotId,
+  isSkillResourceId,
+  isSkillResourceName,
+  platformExact,
   isPlatformAccountId,
   isPlatformBase64url,
   isPublicPlatformOrigin,
@@ -154,7 +158,15 @@ export const DEFAULT_BOT_MEMORY_CONFIG: BotMemoryConfig = {
   autoExtract: true,
 };
 
+export interface BotManagedSpace {
+  readonly accountId: string;
+  readonly botId: string;
+  readonly spaceId: string;
+  readonly resources: readonly string[];
+}
+
 export interface BotSkillsConfig {
+  readonly managedSpaces?: readonly BotManagedSpace[];
   /** Optional node-level read-only directory containing public declarative Markdown Skills. */
   readonly publicDir?: string;
   /** Max private skills per account in `ledger.sqlite` (default 64). */
@@ -648,6 +660,7 @@ export function resolveBotMemoryConfig(config: BotRuntimeConfig): BotMemoryConfi
 export function resolveBotSkillsConfig(config: BotRuntimeConfig): BotSkillsConfig {
   const raw = config.skills ?? {};
   return {
+    ...(raw.managedSpaces !== undefined ? { managedSpaces: raw.managedSpaces } : {}),
     ...(raw.publicDir !== undefined ? { publicDir: raw.publicDir } : {}),
     maxPrivatePerAccount: raw.maxPrivatePerAccount ?? DEFAULT_BOT_SKILLS_CONFIG.maxPrivatePerAccount,
   };
@@ -812,6 +825,12 @@ export function validateBotRuntimeConfig(config: BotRuntimeConfig): BotRuntimeCo
       throw new BotError("protocol/args-invalid", "skills config must be an object");
     }
     const s = resolveBotSkillsConfig(config);
+    if (s.managedSpaces !== undefined && (!Array.isArray(s.managedSpaces) || !s.managedSpaces.every(space => platformExact(space, {
+      accountId: isPlatformAccountId, botId: isBotId, spaceId: id => isSkillResourceId(id, "space"),
+      resources: ids => Array.isArray(ids) && ids.every(isSkillResourceName) && new Set(ids).size === ids.length,
+    })) || new Set(s.managedSpaces.map(space => `${space.accountId}:${space.botId}`)).size !== s.managedSpaces.length)) {
+      throw new BotError("protocol/args-invalid", "skills.managedSpaces requires one explicit space per account and Bot");
+    }
     if (s.publicDir !== undefined && (typeof s.publicDir !== "string" || s.publicDir.trim().length === 0)) {
       throw new BotError("protocol/args-invalid", "skills.publicDir must be a non-empty string when provided");
     }

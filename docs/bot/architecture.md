@@ -655,6 +655,18 @@ App 与节点协商 `bot/v1/mail-connection` 与握手上下文中的 `mailConne
 
 ### 12.5 轻量只读 Skill 系统
 
+#### 受管技能
+
+节点开启平台同步后，可在 [skills.managedSpaces](../../packages/bot-runtime/src/config.ts) 为每对账号和个人 Bot 指定一个空间。每项填写 `accountId`、`botId`、`spaceId` 和 `resources`。三项身份值须与 Gateway 分发目标一致。`resources` 是当前空间允许声明的资源名列表，空数组只接受无资源需求的调用。这个列表不会授予文件、连接器或宿主执行权限。省略配置时不请求分发，也不协商受管能力。
+
+[节点同步](../../packages/bot-runtime/src/platform-sync.ts)用节点挑战和 `resources/v1` 访问[签名分发](../shared/protocol.md#审核与签名分发)，独立使用数据目录下的 `managed-skills`。模型只接收通过 [Bot 声明式检查](../../packages/bot-runtime/src/managed-skills.ts) 的 Markdown，禁止脚本目录、宿主绝对路径和仅限用户或 DSH 的入口。受管项不写入账号私有表或公共目录，也不随群聊或无人值守任务加载。
+
+- 本人交互会话同时协商 `bot/v1/skills`、`bot/v1/managed-skills` 并收到 `managedSkillSpaceId` 后，两个 App 入口共享 [查询和设置](../../packages/mobile-protocol/src/bot-managed-skills.ts)。管理摘要可显示停用、同名冲突、缺少依赖、资源或连接器的原因，不含正文。旧端仍只看到原技能。
+- `bot/skill/managed/set` 提交空间、稳定 `skillId`、`enabled` 和 `expectedRevision`。同名只选一个 ID，显式选择优先，其次是个人版。默认选择有歧义时须本人选择。开关修订从 0 开始，同名项共享修订，冲突时重新读取。关闭只影响当前账号、Bot 和空间，保留选择记录以阻止同名回落。
+- 模型目录与 `bot_skill_read` 每次按当前会话、有效策略、授权代次与空间筛选，再按 ID 求依赖闭包。依赖停用、缺失或循环，执行端、平台、资源或连接器不满足时，目录和直接读取都拒绝该项。节点无法确认连接状态时按不可用处理。[投影与权限测试](../../packages/bot-runtime/test/managed-skills.test.mjs)及[握手与修订测试](../../packages/bot-runtime/test/transport-e2e.test.mjs)使用临时合成数据。
+
+#### 节点公共与账号私有技能
+
 - [skills.ts](../../packages/bot-runtime/src/skills.ts) 与 [skill-store.ts](../../packages/bot-runtime/src/skill-store.ts) 实现纯声明式 Markdown Skill（受控 YAML frontmatter 白名单：`slug / name / description / tags / requiredConnectors / version`；单篇 ≤ 16 KiB；严禁脚本、shebang 或可执行标签；保持 `assertNoForbiddenTools` 与 `*/ee` 守卫）。
 - 两层来源：节点只读目录 `skills.publicDir`（按权限过滤可见性并防软链逃逸）与账号私有表 `account_skills`（按 `account_id` 隔离，默认上限 `64` 条，同名 `slug` 私有优先覆盖公共；单 Bot 可在 `disabledSkillIds` 停用）。对话工具 `bot_skill_read({ slug })` 按需读取正文，并将 `{{VAULT_ROOT}}` 等占位符安全替换为相对逻辑路径提示，绝不暴露宿主机绝对路径。
 - `account_skills.source` 区分 `manual` 与 `obsidian`。Obsidian 同步复用 `BotSkillStore.syncObsidianSkills` 写入派生 Skill，通过实时连接状态和单 Bot 权限控制可见性。同步规则见 [Phase 2](#132-obsidian-vault-与-skills)。

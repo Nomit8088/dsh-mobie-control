@@ -55,6 +55,7 @@ type Receipt = {
     skillId: string;
     revision: number;
 };
+export type InstallState = 'pending' | 'deferred' | 'applied' | 'failed' | 'unknown';
 export declare function manifestDiff(before: SkillManifest | null, after: SkillManifest): SkillDiff;
 type Operation = {
     skill_id: string;
@@ -135,8 +136,6 @@ export declare class PlatformSkills {
             fingerprint: string | number | bigint | NodeJS.NonSharedUint8Array | null;
             endpointEpoch: number;
             grantEpoch: number;
-            policyRevision: number;
-            expiresAt: number;
         }[];
         artifacts: ArtifactFacts[];
         baseline: CandidateRow | undefined;
@@ -222,7 +221,8 @@ export declare class PlatformSkills {
     private install;
     protected current(target: SkillTarget, since: number, now: number): Array<{
         payload: SkillDelivery;
-        state: string;
+        state: InstallState;
+        ownerKind: SkillOwnerKind;
         signature: string;
         selection: string;
         dependencyIds: string[];
@@ -263,10 +263,12 @@ export declare class PlatformSkills {
         signature: string;
     })[];
     report(target: SkillTarget, report: SkillReport): {
+        appliedDeliveryId?: string | undefined;
         skillId: string;
         revision: number;
     };
     protected recordReport(subject: string, report: SkillReport, current: ReturnType<PlatformSkills['current']>[number], now: number): {
+        appliedDeliveryId?: string | undefined;
         skillId: string;
         revision: number;
     };

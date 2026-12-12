@@ -14,6 +14,14 @@ export class PlatformSkillDelivery extends PlatformSkills {
   private page(endpoint: Projection, subject: string, request: SkillRequestMap['plan'], now: number): SkillResponseMap['plan'] {
     const { targetId, sinceRevision, limit = 20 } = request;
     requirePlatform(targetId === endpoint.id,'permission/denied');
+    if (request.inspectDeliveryId) {
+      const change = this.lookup(endpoint,now,request.inspectDeliveryId);
+      const { state, ownerKind } = change;
+      // A failed or unknown update still proves the skill is authorized here. Downloads stay limited to pending work.
+      const { signed, release } = this.issue(subject,change,now);
+      return { signedChanges: [signed], releases: [release], inspection: { state, ownerKind },
+        nextRevision: sinceRevision, resetRequired: false, hasMore: false };
+    }
     const cursor = this.store.db.prepare(`SELECT coalesce(max(revision),0) AS latest,max(revision=? AND i.delivery_id IS NOT NULL) AS known
       FROM platform_skill_deliveries LEFT JOIN platform_skill_installs i USING(delivery_id) WHERE target_kind=? AND target_id=?`).get(sinceRevision,endpoint.kind,targetId);
     const scopes = sqliteAll<{ scope: string }>(this.store,`SELECT DISTINCT d.scope FROM platform_skill_deliveries d

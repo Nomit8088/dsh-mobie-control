@@ -1,7 +1,10 @@
 import { randomBytes, sign as cryptoSign } from "node:crypto";
+import { join } from "node:path";
+import { SkillConsumer } from "@dsh-mobile/protocol/skill-consumer";
+import { botManifestAllowed, botSkillAuthority, projectBotSkill } from "./managed-skills.js";
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
-import { BOT_CONTROL_MAX_WAIT_MS, BOT_NODE_IDENTITY_HEADER, BOT_NODE_POLL_HEADER, BOT_NODE_PROOF_HEADER, BOT_PERSONAL_SYNC_BATCH, BotError, PLATFORM_BOT_NODE_CHALLENGES_PATH, PLATFORM_BOT_NODE_CONTROL_ACKS_PATH, PLATFORM_BOT_NODE_CONTROL_PATH, PLATFORM_BOT_NODE_DSH_LEASES_PATH, PLATFORM_BOT_NODE_PERSONAL_SYNC_PATH, PLATFORM_BOT_NODE_PUSH_EVENTS_PATH, PLATFORM_BOT_NODE_REGISTER_PATH, PLATFORM_BOT_NODE_REPORT_PATH, PLATFORM_BOT_NODE_USAGE_PATH, PLATFORM_TIME_PATH, advancePlatformTime, b64urlDecode, b64urlEncode, botCanonicalJson, botNodeControlAckDigestBytes, botNodeHttpProofSigningBytes, botPersonalCommandSigningBytes, checkPlatformWindow, parseBotNodeControlAckRequest, parseBotNodeControlPollResponse, parseBotNodeHttpChallenge, parseBotNodeRegisterResponse, parseBotNodeReportResponse, parseBotNodeUsageReportResponse, parseBotPersonalNodeSyncResponse, parseBotPushEventResponse, parseBotSigned, parseBotDshSignedLease, parsePlatformSigned, verifyPlatformSigned, platformCanonicalJson, verifyBotSigned, verifyPlatformTimeResponse, PLATFORM_TRUST_KEYS_PATH, applyTrustBundle, bootstrapTrust, trustEffectiveKeyset, verifyBotPersonalCommand, } from "@dsh-mobile/protocol";
+import { BOT_CONTROL_MAX_WAIT_MS, CAP_RESOURCES_V1, skillMethodForPath, BOT_NODE_IDENTITY_HEADER, BOT_NODE_POLL_HEADER, BOT_NODE_PROOF_HEADER, BOT_PERSONAL_SYNC_BATCH, BotError, PLATFORM_BOT_NODE_CHALLENGES_PATH, PLATFORM_BOT_NODE_CONTROL_ACKS_PATH, PLATFORM_BOT_NODE_CONTROL_PATH, PLATFORM_BOT_NODE_DSH_LEASES_PATH, PLATFORM_BOT_NODE_PERSONAL_SYNC_PATH, PLATFORM_BOT_NODE_PUSH_EVENTS_PATH, PLATFORM_BOT_NODE_REGISTER_PATH, PLATFORM_BOT_NODE_REPORT_PATH, PLATFORM_BOT_NODE_USAGE_PATH, PLATFORM_TIME_PATH, advancePlatformTime, b64urlDecode, b64urlEncode, botCanonicalJson, botNodeControlAckDigestBytes, botNodeHttpProofSigningBytes, botPersonalCommandSigningBytes, checkPlatformWindow, parseBotNodeControlAckRequest, parseBotNodeControlPollResponse, parseBotNodeHttpChallenge, parseBotNodeRegisterResponse, parseBotNodeReportResponse, parseBotNodeUsageReportResponse, parseBotPersonalNodeSyncResponse, parseBotPushEventResponse, parseBotSigned, parseBotDshSignedLease, parsePlatformSigned, verifyPlatformSigned, platformCanonicalJson, verifyBotSigned, verifyPlatformTimeResponse, PLATFORM_TRUST_KEYS_PATH, applyTrustBundle, bootstrapTrust, trustEffectiveKeyset, verifyBotPersonalCommand, } from "@dsh-mobile/protocol";
 import { nodeSha256Hex, nodeVerifyEd25519, } from "./admission.js";
 import { utcDayKey } from "./ledger.js";
 import { BOT_RUNTIME_VERSION } from "./types.js";
@@ -73,6 +76,8 @@ export class BotPlatformSync {
     #nodeApproved = false;
     #personalSyncUnsupported = false;
     #personalSyncInFlight = null;
+    #skillConsumer;
+    #skillSync;
     #running = false;
     #abortController = null;
     #loopPromise = null;
@@ -95,6 +100,42 @@ export class BotPlatformSync {
         this.#onLoginRevoked = options.onLoginRevoked;
         this.#onSyncError = options.onSyncError;
         this.#onPersonalDefinition = options.onPersonalDefinition;
+        if (this.#config.skills?.managedSpaces?.length) {
+            this.#skillConsumer = new SkillConsumer({
+                kind: "node", targetId: this.#config.nodeId, root: join(this.#config.dataDir, "managed-skills"),
+                capabilities: () => [CAP_RESOURCES_V1],
+                trust: () => {
+                    const keyset = this.#admission.getKeyset();
+                    if (!keyset)
+                        throw new BotError("authority/unavailable");
+                    return { keyset, issuer: this.#config.platformId, time: this.#admission.getEffectiveTime(), verify: nodeVerifyEd25519 };
+                },
+                request: async (method, body) => (await this.authenticatedNodeRequest({
+                    method: "POST", purpose: "bot-node-control", path: `/api/v1/bot-nodes/resources/skills/${method}`,
+                    body, signal: this.#abortController?.signal,
+                })).body,
+                authority: target => botSkillAuthority(this.#admission, target),
+                available: (_target, manifest) => botManifestAllowed(manifest),
+                validate: skill => { try {
+                    projectBotSkill(skill);
+                    return true;
+                }
+                catch {
+                    return false;
+                } },
+            });
+        }
+    }
+    managedSkills() {
+        return this.#skillConsumer?.active() ?? [];
+    }
+    async syncSkillsOnce() {
+        if (!this.#skillConsumer)
+            return;
+        if (!this.#skillSync) {
+            this.#skillSync = this.#skillConsumer.sync().then(() => { }).finally(() => { this.#skillSync = undefined; });
+        }
+        await this.#skillSync;
     }
     get isRunning() {
         return this.#running;
@@ -188,6 +229,10 @@ export class BotPlatformSync {
                         }
                     }
                     if (status >= 200 && status < 300) {
+                        if (opts.headers?.["x-cetus-resources"] && res.headers["x-cetus-resources"] !== CAP_RESOURCES_V1) {
+                            reject(new PlatformSyncHttpError(400, "resources/unsupported"));
+                            return;
+                        }
                         resolve({ status, body: parsed });
                         return;
                     }
@@ -305,7 +350,10 @@ export class BotPlatformSync {
             nodeId: this.#config.nodeId,
             publicKey: isRegister ? this.#nodeKeyPair.publicKeyB64Url : null,
         };
+        const resourceHeaders = skillMethodForPath("node", opts.path)
+            ? { "x-cetus-resources": CAP_RESOURCES_V1 } : {};
         const chRes = await this.requestJson({
+            headers: resourceHeaders,
             method: "POST",
             path: PLATFORM_BOT_NODE_CHALLENGES_PATH,
             bodyText: botCanonicalJson(chReq),
@@ -348,6 +396,7 @@ export class BotPlatformSync {
             signature: b64urlEncode(sig),
         };
         const headers = {
+            ...resourceHeaders,
             [BOT_NODE_PROOF_HEADER]: encodeHeaderJson(proof),
             [BOT_NODE_IDENTITY_HEADER]: encodeHeaderJson({
                 nodeId: this.#config.nodeId,
@@ -757,6 +806,7 @@ export class BotPlatformSync {
             this.#usageTimer = null;
         }
         this.#abortController?.abort();
+        await this.#skillSync?.catch(() => { });
         if (this.#loopPromise) {
             await this.#loopPromise.catch(() => { });
             this.#loopPromise = null;
@@ -813,6 +863,13 @@ export class BotPlatformSync {
                         if (!signal.aborted)
                             this.#onSyncError?.(error, "personal-sync");
                     }
+                }
+                // Package download must not postpone policy revocation or login checks.
+                if (this.#nodeApproved && this.#skillConsumer && !this.#skillSync && !signal.aborted) {
+                    void this.syncSkillsOnce().catch(error => {
+                        if (!signal.aborted)
+                            this.#onSyncError?.(error, "managed-skills");
+                    });
                 }
                 // If we got deliveries, immediately poll again without waiting
                 if (polled.deliveries.length > 0) {

@@ -52,6 +52,8 @@ export declare class PlatformSyncHttpError extends Error {
 export declare class BotPlatformSync {
     #private;
     constructor(options: BotPlatformSyncOptions);
+    managedSkills(): import("@dsh-mobile/protocol/skill-consumer").ManagedSkill[];
+    syncSkillsOnce(): Promise<void>;
     get isRunning(): boolean;
     get nodeApproved(): boolean;
     private sampleClock;

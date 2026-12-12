@@ -135,6 +135,7 @@ export const Config = z.object({
      */
     platformControlEnabled: z.boolean().default(true),
     platformPushEnabled: z.boolean().default(false),
+    platformSkillRoot: z.string(),
     platformProviderEnabled: z.boolean().default(false),
     platformHistoryRoot: z.string(),
     /** Operator-managed NAS resource IDs and absolute read-only mount directories. */

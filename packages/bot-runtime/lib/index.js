@@ -18,6 +18,7 @@ import { BotMcpConnections } from "./mcp-connections.js";
 import { BotLedger } from "./ledger.js";
 import { BotModelCatalogManager } from "./model-catalog.js";
 import { BotNotificationPublisher } from "./notifications.js";
+import { BotManagedSkills } from "./managed-skills.js";
 import { BotPlatformSync } from "./platform-sync.js";
 import { BotSkillManager, } from "./skills.js";
 import { BotWssServer } from "./transport.js";
@@ -49,6 +50,7 @@ export * from "./thread-store.js";
 export * from "./thread-titles.js";
 export * from "./skill-store.js";
 export * from "./skills.js";
+export * from "./managed-skills.js";
 export * from "./connector-status.js";
 export * from "./computer-bridge.js";
 export * from "./capabilities/sandbox-fs.js";
@@ -163,16 +165,7 @@ export function createBotRuntimeServer(options) {
     };
     let serverRef = null;
     let notificationsRef = null;
-    const skills = new BotSkillManager({
-        store: ledger.skills,
-        publicDir: skillsConfig.publicDir,
-        maxPrivatePerAccount: skillsConfig.maxPrivatePerAccount,
-        placeholderResolver: scope => ({
-            VAULT_ROOT: "vault:/",
-            ...options.skillPlaceholderResolver?.(scope),
-        }),
-        now: () => getTime().now,
-    });
+    const managedSkillsEnabled = syncEnabled && !!skillsConfig.managedSpaces?.length;
     const configuredSkillConnectors = new Set(configuredAppConnectors);
     if (options.google)
         configuredSkillConnectors.add("google");
@@ -206,6 +199,7 @@ export function createBotRuntimeServer(options) {
             const web = resolveBotSearchOptions(bot.botId, options.searchByBot, options.defaultSearch);
             return { search: Boolean(web?.backend), read: Boolean(web?.fetchReader) };
         },
+        managedSkillsEnabled,
         getSkillContext: (scope, authEpoch, caps) => {
             const negotiated = appKinds.filter(kind => caps.includes({
                 gitlab: BOT_CAP_GITLAB_CONNECTION, cteam: BOT_CAP_CTEAM_CONNECTION, obsidian: BOT_CAP_OBSIDIAN_CONNECTION,
@@ -232,6 +226,17 @@ export function createBotRuntimeServer(options) {
             };
         },
         getActiveTurnSnapshot: (botId, accountId) => serverRef ? serverRef.getActiveTurnSnapshot(botId, accountId) : null,
+    });
+    const skills = new BotSkillManager({
+        store: ledger.skills,
+        managed: managedSkillsEnabled ? new BotManagedSkills(admission, ledger.skills, () => platformSyncRef?.managedSkills() ?? []) : undefined,
+        publicDir: skillsConfig.publicDir,
+        maxPrivatePerAccount: skillsConfig.maxPrivatePerAccount,
+        placeholderResolver: scope => ({
+            VAULT_ROOT: "vault:/",
+            ...options.skillPlaceholderResolver?.(scope),
+        }),
+        now: () => getTime().now,
     });
     const assertConnectorsAccess = (session) => {
         const access = admission.checkRuntimeAccess(session);

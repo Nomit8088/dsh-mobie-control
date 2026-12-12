@@ -1,6 +1,6 @@
 import { lstatSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { basename, extname, join, relative, resolve, sep } from "node:path";
-import { BOT_SKILL_DEFAULT_MAX_PER_ACCOUNT, BOT_SKILL_MAX_CONTENT_BYTES, BOT_SKILL_MAX_DESCRIPTION, BOT_SKILL_MAX_NAME, BotError, isBotSkillContent, isBotSkillDescription, isBotSkillName, isBotSkillRequiredConnectors, isBotSkillSlug, isBotSkillTags, } from "@dsh-mobile/protocol";
+import { BOT_SKILL_DEFAULT_MAX_PER_ACCOUNT, BOT_SKILL_MAX_CONTENT_BYTES, BOT_SKILL_MAX_DESCRIPTION, BOT_SKILL_MAX_NAME, BotError, isBotSkillContent, isSkillResourceId, isBotSkillDescription, isBotSkillName, isBotSkillRequiredConnectors, isBotSkillSlug, isBotSkillTags, } from "@dsh-mobile/protocol";
 const ALLOWED_FRONTMATTER_KEYS = new Set([
     "slug",
     "name",
@@ -345,12 +345,14 @@ export function loadPublicSkillsFromDir(publicDir) {
  */
 export class BotSkillManager {
     #store;
+    managed;
     #publicDir;
     #maxPrivatePerAccount;
     #placeholderResolver;
     #now;
     constructor(options) {
         this.#store = options.store;
+        this.managed = options.managed;
         this.#publicDir = options.publicDir;
         this.#maxPrivatePerAccount = options.maxPrivatePerAccount ?? BOT_SKILL_DEFAULT_MAX_PER_ACCOUNT;
         this.#placeholderResolver = options.placeholderResolver;
@@ -426,10 +428,14 @@ export class BotSkillManager {
     getPromptCatalog(ctx, disabledSkillIds) {
         const disabledSet = new Set(disabledSkillIds);
         const out = [];
-        const seenSlugs = new Set();
+        const managed = ctx.managedSkillSpaceId && !ctx.publicOnly ? this.managed?.catalog(ctx) : undefined;
+        const seenSlugs = new Set(managed?.reserved);
+        for (const { manifest: { slug, name, description } } of managed?.active.values() ?? []) {
+            out.push({ slug, name, description });
+        }
         if (!ctx.publicOnly) {
             for (const priv of this.#store.listByAccount(ctx.accountId)) {
-                if (disabledSet.has(priv.slug) || disabledSet.has(priv.skillId))
+                if (seenSlugs.has(priv.slug) || disabledSet.has(priv.slug) || disabledSet.has(priv.skillId))
                     continue;
                 if (!this.privateVisible(priv, ctx) || !isSkillAuthorizedForScope(priv.requiredConnectors, ctx))
                     continue;
@@ -480,13 +486,23 @@ export class BotSkillManager {
      */
     readForTool(ctx, disabledSkillIds, slug) {
         const disabledSet = new Set(disabledSkillIds);
-        if (disabledSet.has(slug)) {
-            throw new BotError("skill/not-found", `skill "${slug}" is disabled for this Bot`);
-        }
         const placeholders = ctx.publicOnly ? undefined : this.#placeholderResolver?.({
             accountId: ctx.accountId,
             botId: ctx.botId,
         });
+        if (!ctx.publicOnly && ctx.managedSkillSpaceId && this.managed) {
+            const { active, reserved } = this.managed.catalog(ctx);
+            const byId = isSkillResourceId(slug, "skill");
+            const item = byId ? [...active.values()].find(s => s.skillId === slug) : active.get(slug);
+            if (item) {
+                const { slug, name, description } = item.manifest;
+                return { slug, name, description, source: "managed", content: resolveSkillPlaceholders(item.content) };
+            }
+            if (byId || reserved.has(slug))
+                throw new BotError("skill/not-found");
+        }
+        if (disabledSet.has(slug))
+            throw new BotError("skill/not-found", `skill "${slug}" is disabled for this Bot`);
         const priv = ctx.publicOnly ? null : this.#store.getBySlug(ctx.accountId, slug);
         if (priv && this.privateVisible(priv, ctx)) {
             if (disabledSet.has(priv.skillId)) {

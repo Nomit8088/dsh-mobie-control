@@ -1,4 +1,5 @@
 import { type BotAccountPermissions, type BotSkillDetail, type BotSkillSource, type BotSkillSummary, type BotSkillUpsertArgs } from "@dsh-mobile/protocol";
+import type { BotManagedSkills } from "./managed-skills.ts";
 import type { BotSkillStore } from "./skill-store.ts";
 export interface ParsedSkillDocument {
     readonly slug: string;
@@ -33,6 +34,9 @@ export interface BotSkillPermissionContext {
     readonly isConnectorAuthorized?: (connectorId: string) => boolean;
     /** Shared groups can use node public skills backed only by public web tools. */
     readonly publicOnly?: boolean;
+    readonly managedSkillSpaceId?: string;
+    readonly managedAccess?: () => boolean;
+    readonly managedConnector?: (id: string) => boolean;
 }
 /**
  * Reserved Phase 2 extension point for resolving logical path placeholders
@@ -74,6 +78,7 @@ export declare function isSkillAuthorizedForScope(requiredConnectors: readonly s
 export declare function loadPublicSkillsFromDir(publicDir: string): PublicSkillRecord[];
 export interface BotSkillManagerOptions {
     readonly store: BotSkillStore;
+    readonly managed?: BotManagedSkills;
     readonly publicDir?: string;
     readonly maxPrivatePerAccount?: number;
     readonly placeholderResolver?: BotSkillPlaceholderResolver;
@@ -86,6 +91,7 @@ export interface BotSkillManagerOptions {
  */
 export declare class BotSkillManager {
     #private;
+    readonly managed?: BotManagedSkills;
     constructor(options: BotSkillManagerOptions);
     get maxPrivatePerAccount(): number;
     private loadPublicSkills;
@@ -128,7 +134,7 @@ export declare class BotSkillManager {
         readonly slug: string;
         readonly name: string;
         readonly description: string;
-        readonly source: BotSkillSource;
+        readonly source: BotSkillSource | "managed";
         readonly content: string;
     };
     upsertPrivateSkill(ctx: BotSkillPermissionContext, disabledSkillIds: readonly string[], args: BotSkillUpsertArgs): {

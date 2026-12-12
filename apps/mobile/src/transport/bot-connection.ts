@@ -41,6 +41,7 @@ import {
   BOT_CAP_SCHEDULES,
   BOT_CAP_SEARCH,
   BOT_CAP_SKILLS,
+  BOT_CAP_MANAGED_SKILLS,
   BOT_CAP_THREADS,
   BOT_CAP_THREAD_SUGGEST,
   BOT_CAP_TURN_STATUS,
@@ -126,6 +127,7 @@ export const BOT_CLIENT_CAPS = [
   BOT_CAP_THREAD_SUGGEST,
   BOT_CAP_AGENT_PROFILE,
   BOT_CAP_SKILLS,
+  BOT_CAP_MANAGED_SKILLS,
 ] as const;
 
 /** Older nodes echo unknown capability names, so the handshake marker is checked as well. */

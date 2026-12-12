@@ -17,6 +17,10 @@ import { createHash, createPrivateKey, createPublicKey, sign as nodeSign, verify
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import {
+  CAP_RESOURCES_V1,
+  checkPlatformWindow,
+  parsePlatformChallenge,
+  type PlatformTime,
   PLATFORM_MAX_HTTP_BODY_BYTES,
   isPublicPlatformOrigin,
   platformCanonicalJson,
@@ -228,13 +232,15 @@ export async function signPlatformRequest(
     payload: unknown;
     identity: PlatformIdentityFields;
     bearer?: string;
+    resources?: { platformId: string; time(): PlatformTime };
   },
 ): Promise<{ headers: Record<string, string>; body?: string }> {
   const bodyDigest = sha256Hex(platformCanonicalJson(input.payload));
+  const resourceHeaders = input.resources ? { 'x-cetus-resources': CAP_RESOURCES_V1 } : undefined;
   const challengeResponse = await transport.send({
     method: "POST",
     path: "/api/v1/auth/challenges",
-    headers: input.bearer === undefined ? undefined : { Authorization: `Bearer ${input.bearer}` },
+    headers: input.bearer === undefined ? resourceHeaders : { Authorization: `Bearer ${input.bearer}` },
     body: platformCanonicalJson({
       path: input.path,
       bodyDigest,
@@ -248,6 +254,16 @@ export async function signPlatformRequest(
     throw new Error(`platform-http: challenge failed (${challengeResponse.status}) ${challengeResponse.text}`);
   }
   const challenge = challengeResponse.json<PlatformChallenge>();
+  if (input.resources && (challengeResponse.headers['x-cetus-resources'] !== CAP_RESOURCES_V1
+    || !parsePlatformChallenge(challenge) || challenge.purpose !== 'host-control'
+    || challenge.issuer !== input.identity.hostId || challenge.origin !== transport.origin
+    || challenge.audience.kind !== 'platform' || challenge.audience.platformId !== input.resources.platformId
+    || challenge.subject !== null || challenge.connectionNonce !== null || challenge.loginSessionId !== null
+    || challenge.leaseId !== null || challenge.bindingId !== null || challenge.method !== input.method
+    || challenge.path !== input.path || challenge.bodyDigest !== bodyDigest
+    || !checkPlatformWindow(challenge.issuedAt, challenge.expiresAt, input.resources.time()).ok)) {
+    throw new Error('platform-http: invalid resource challenge');
+  }
   const purpose: "app-proof" | "host-proof" = input.identity.deviceId !== null ? "app-proof" : "host-proof";
   const issuer = input.identity.deviceId ?? input.identity.hostId;
   const unsigned = {
@@ -260,6 +276,7 @@ export async function signPlatformRequest(
   } as unknown as PlatformUnsigned;
   const signature = Buffer.from(key.sign(platformSigningBytes(unsigned))).toString("base64url");
   const headers: Record<string, string> = {
+    ...resourceHeaders,
     "X-Platform-Proof": encodeHeader({ ...unsigned, signature }),
     "X-Platform-Identity": encodeHeader({
       deviceId: input.identity.deviceId,

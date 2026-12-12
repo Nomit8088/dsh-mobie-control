@@ -555,6 +555,10 @@ export declare const BOT_ERROR_DEFINITIONS: {
         readonly retryable: false;
         readonly message: "the owner must dissolve the group to leave";
     };
+    readonly "skill/conflict": {
+        readonly retryable: false;
+        readonly message: "managed skill settings changed; reload and try again";
+    };
     readonly "skill/limit-exceeded": {
         readonly retryable: false;
         readonly message: "maximum private skills reached for this account";
@@ -970,6 +974,8 @@ export interface BotContextV1 {
     readonly agentProfile?: true;
     /** Explicit node support. Requires {@link BOT_CAP_SKILLS}. */
     readonly skills?: BotSkillsContext;
+    /** Explicit node support and current space for bot/v1/managed-skills. */
+    readonly managedSkillSpaceId?: string;
     /** Present only after negotiating `bot/v1/groups` on a personal Bot connection. */
     readonly groups?: BotGroupsContext;
     /** Explicit node support. Requires `bot/v1/group-sender-name` and {@link groups}. */

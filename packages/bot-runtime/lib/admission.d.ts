@@ -95,6 +95,7 @@ export interface BotAdmissionControllerOptions {
         search: boolean;
         read: boolean;
     };
+    readonly managedSkillsEnabled?: boolean;
     readonly getSkillContext?: (scope: BotActorScope, authEpoch: BotAuthEpoch, caps: readonly string[]) => {
         readonly maxPrivateSkills: number;
         readonly publicCount: number;
@@ -252,6 +253,7 @@ export declare class BotAdmissionController {
     describeChatFeatures(bot: EffectiveBotDefinition, scope: BotActorScope): BotChatFeatures;
     getActiveTurnSnapshot(botId: string, accountId: string): BotActiveTurnSnapshot | null;
     getMemoryMaxPerScope(): number;
+    managedSkillSpace(accountId: string, botId: string): import("./config.ts").BotManagedSpace | undefined;
     supportsSkills(): boolean;
     getSkillContextCounts(scope: BotActorScope, authEpoch: BotAuthEpoch, caps: readonly string[]): {
         readonly maxPrivateSkills: number;

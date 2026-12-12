@@ -3,6 +3,7 @@ import { type SkillActor } from './platform-skill-access.ts';
 import { PlatformSkills } from './platform-skills.ts';
 export type Management = 'list' | 'diff' | 'preview' | 'configure' | 'review';
 export declare class PlatformSkillReview extends PlatformSkills {
+    private installs;
     private page;
     private compare;
     private change;

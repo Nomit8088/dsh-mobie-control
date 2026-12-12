@@ -358,6 +358,7 @@ export const BOT_ERROR_DEFINITIONS = {
   "group/conflict": { retryable: false, message: "group revision or request conflicts" },
   "group/invite-invalid": { retryable: false, message: "group invitation is unavailable" },
   "group/owner-must-dissolve": { retryable: false, message: "the owner must dissolve the group to leave" },
+  "skill/conflict": { retryable: false, message: "managed skill settings changed; reload and try again" },
   "skill/limit-exceeded": { retryable: false, message: "maximum private skills reached for this account" },
   "skill/invalid": { retryable: false, message: "skill definition is invalid or contains disallowed content" },
   "connector/target-blocked": { retryable: false, message: "destination is blocked by connector network policy" },
@@ -822,6 +823,8 @@ export interface BotContextV1 {
   readonly agentProfile?: true;
   /** Explicit node support. Requires {@link BOT_CAP_SKILLS}. */
   readonly skills?: BotSkillsContext;
+  /** Explicit node support and current space for bot/v1/managed-skills. */
+  readonly managedSkillSpaceId?: string;
   /** Present only after negotiating `bot/v1/groups` on a personal Bot connection. */
   readonly groups?: BotGroupsContext;
   /** Explicit node support. Requires `bot/v1/group-sender-name` and {@link groups}. */

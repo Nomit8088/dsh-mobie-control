@@ -63,6 +63,7 @@ import { MobileTransport, type MobileConnection } from "./transport.ts";
 import { botDshEndpointFor, BotDshTransport, type BotDshRequestScope } from "./bot-dsh-transport.ts";
 import { sha256Hex } from "./platform-http.ts";
 import { PlatformPlane, type PlatformPlaneOptions } from "./platform-plane.ts";
+import { startHostSkills } from './platform-skills.ts';
 import { PlatformNasFiles } from "./platform-nas.ts";
 import { PlatformSessionError, platformSessionHostRequestId, type PlatformBusinessOperationResult, type PlatformSessionActor } from "./platform-session-service.ts";
 import { CAP_PLATFORM_SESSION_ACCESS, SESSION_ACCESS_REVOKED_EVENT, isPlatformBusinessOperationId, parseSessionAccessSetArgs } from "@dsh-mobile/protocol";
@@ -192,6 +193,7 @@ export class Bridge {
   private commandCatalog: CommandCatalogService | undefined;
   private transport: MobileTransport | undefined;
   private platformPlane: PlatformPlane | undefined;
+  private stopHostSkills?: () => Promise<void>;
   private readonly nas: PlatformNasFiles;
   private admin: AdminServer | undefined;
   /** Bearer token guarding every /admin/* route (docs/shared/security.md). */
@@ -611,6 +613,10 @@ export class Bridge {
 
     const platformPlane = await this.startPlatformPlane();
     this.platformPlane = platformPlane;
+    if (platformPlane && this.config.platformControlEnabled !== false && this.config.platformSkillRoot) {
+      this.stopHostSkills = startHostSkills(this.ctx, platformPlane, this.config.platformSkillRoot,
+        () => this.log('warn', 'managed skill synchronization unavailable'));
+    }
     if (platformPlane && this.config.platformPushEnabled === true && this.config.platformControlEnabled !== false) {
       this.push = platformPlane.createPushReporter(
         () => this.readyRegistrations(),
@@ -2149,6 +2155,7 @@ export class Bridge {
     this.notifications?.dispose();
     this.pendingFreshness?.disconnect();
     this.push?.dispose();
+    const skillsStopped = this.stopHostSkills?.().catch(() => undefined);
     this.deviceControl?.dispose();
     this.pending?.dispose();
     this.sessions?.dispose();
@@ -2156,6 +2163,7 @@ export class Bridge {
     // (3) flush/drain the platform plane: an in-flight durable commit/ACK round
     // finishes and the authority file is fsynced per commit (nothing buffered),
     // then (4) the listeners/transport are closed last.
+    await skillsStopped;
     await this.platformPlane?.stop().catch(() => undefined);
     this.platformPlane = undefined;
     await this.transport?.stop().catch(() => undefined);

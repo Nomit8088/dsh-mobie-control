@@ -136,6 +136,7 @@ import { MessageColumn } from "../ui/hooks/MessageColumn.tsx";
 import { screenEdges, useScreenInsets } from "../ui/hooks/useScreenInsets.ts";
 import { AppConnectionsModal, BotConnectorSettingsRows, type BotConnectorRoute } from "./AppConnectionsScreen.tsx";
 import { BotMemoryScreen } from "./BotMemoryScreen.tsx";
+import { BotManagedSkills } from "./BotManagedSkills.tsx";
 import { BotSkillsScreen } from "./BotSkillsScreen.tsx";
 import { PersonalBotSettings } from "./PersonalBotSettings.tsx";
 import { TopBarBackButton } from "../ui/codex/TopBar.tsx";
@@ -2435,6 +2436,8 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
       {/* Read-only Declarative Markdown Skills Manager (`/bot/v1/skills`) */}
       <BotSkillsScreen
         visible={skillsOpen && supportsSkills && !revoked}
+        managedSkills={isConnected && !offlineReadOnly && active?.context?.managedSkillSpaceId
+          ? <BotManagedSkills store={botStore} context={active.context} /> : null}
         store={botStore}
         nodeId={nodeId}
         botId={botId}

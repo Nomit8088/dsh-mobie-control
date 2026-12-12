@@ -2063,6 +2063,7 @@ export class BotLedger {
             this.#db.prepare("DELETE FROM user_model_prefs WHERE bot_id = ? AND account_id = ?").run(botId, accountId);
             this.#db.prepare("DELETE FROM bot_computer_settings WHERE bot_id = ? AND account_id = ?").run(botId, accountId);
             this.#db.prepare("DELETE FROM bot_dsh_dispatch_settings WHERE bot_id = ? AND account_id = ?").run(botId, accountId);
+            this.#db.prepare("DELETE FROM managed_skill_choices WHERE bot_id = ? AND account_id = ?").run(botId, accountId);
             // Account-level daily usage (account_daily_usage), L1 account_memories, and account_skills
             // are intentionally preserved across single-Bot deletions!
             this.#db.prepare("DELETE FROM turn_intents WHERE bot_id = ? AND account_id = ?").run(botId, accountId);
@@ -2084,6 +2085,7 @@ export class BotLedger {
         this.threads.purgeAccountThreads(accountId);
         this.skills.purgeAccountSkills(accountId);
         this.runTransaction(() => {
+            this.#db.prepare("DELETE FROM managed_skill_choices WHERE account_id = ?").run(accountId);
             this.groups.purgeOwnedSingleAccountGroups(accountId);
             this.#db.prepare("DELETE FROM user_model_prefs WHERE account_id = ?").run(accountId);
             this.#db.prepare("DELETE FROM bot_computer_settings WHERE account_id = ?").run(accountId);

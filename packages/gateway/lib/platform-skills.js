@@ -3,7 +3,7 @@ import { isSkillDigest, isSkillManifest, isSkillNew, isSkillReport, isSkillReque
 import { SkillFiles } from "./platform-skill-files.js";
 import { requirePlatform } from "./platform-common.js";
 import { increment, sqliteAll, sqliteGet } from "./platform-control-helpers.js";
-import { deliveryAuthority, skillSubject } from "./platform-skill-access.js";
+import { deliveryAuthority, deliveryBinding, skillSubject } from "./platform-skill-access.js";
 export function manifestDiff(before, after) {
     const original = new Map(before?.files.map(file => [file.path, file.digest]));
     const files = [];
@@ -217,7 +217,7 @@ export class PlatformSkills {
             else
                 targets = [];
         }
-        const authorities = targets.map(target => deliveryAuthority(this.store, target, now));
+        const authorities = targets.map(target => deliveryBinding(this.store, target, now));
         const baseline = sqliteGet(this.store, `SELECT c.* FROM platform_skill_candidates c JOIN platform_skill_releases r
       USING(candidate_id,skill_id) WHERE r.release_id=?`, item.current_release_id ?? item.base_release_id);
         const source = action === 'publish' ? candidate : action === 'configure' && (targets.length || publishMode === 'auto') ? baseline : undefined;
@@ -382,7 +382,7 @@ export class PlatformSkills {
     }
     current(target, since, now) {
         const authority = deliveryAuthority(this.store, target, now);
-        const rows = sqliteAll(this.store, `SELECT c.manifest,d.delivery_id,d.revision,d.skill_id,d.release_id,r.signature,
+        const rows = sqliteAll(this.store, `SELECT s.owner_kind,c.manifest,d.delivery_id,d.revision,d.skill_id,d.release_id,r.signature,
       r.manifest_digest,r.bundle_digest,r.tree_digest,r.bytes,i.state FROM platform_skill_deliveries d
       JOIN platform_skill_installs i USING(delivery_id,skill_id) JOIN platform_skill_releases r USING(release_id,skill_id)
       JOIN platform_skill_candidates c USING(candidate_id,skill_id)
@@ -390,7 +390,7 @@ export class PlatformSkills {
       AND d.action='install' AND s.current_release_id=d.release_id AND c.state='published'
       AND EXISTS (SELECT 1 FROM json_each(s.targets) WHERE value=d.scope)
       AND (s.owner_id=? OR s.owner_kind='builtin' OR EXISTS (SELECT 1 FROM platform_skill_access a WHERE a.skill_id=s.skill_id AND a.subject_id=?))
-      ORDER BY d.revision`, json(target), digest(authority), target.accountId, target.accountId);
+      ORDER BY d.revision`, json(target), digest(deliveryBinding(this.store, target, now)), target.accountId, target.accountId);
         // Resolve against the whole authorized selection, including dependencies before the caller's cursor.
         const entries = rows.map(row => ({ skillId: row.skill_id, manifest: JSON.parse(row.manifest) }));
         const executor = target.targetKind === 'host' ? 'dsh' : 'bot';
@@ -411,7 +411,7 @@ export class PlatformSkills {
                 issuedAt: now, expiresAt: Math.min(authority.expiresAt, now + 60_000), deliveryId: row.delivery_id, skillId: row.skill_id,
                 desiredRevision: row.revision, releaseId: row.release_id, manifestDigest: row.manifest_digest, bundleDigest: row.bundle_digest,
                 treeDigest: row.tree_digest, bytes: row.bytes };
-            return [{ payload, state: row.state, signature: row.signature, dependencyIds: closure.skillIds, slug: manifest.slug, selection: digest(dependencies.map(dep => dep.delivery_id)) }];
+            return [{ payload, state: row.state, ownerKind: row.owner_kind, signature: row.signature, dependencyIds: closure.skillIds, slug: manifest.slug, selection: digest(dependencies.map(dep => dep.delivery_id)) }];
         });
     }
     issue(subject, change, now) {
@@ -457,7 +457,8 @@ export class PlatformSkills {
                 || (state === 'unknown' && (applied || report.state === 'failed'))), 'revision/conflict');
             this.store.db.prepare(`UPDATE platform_skill_installs SET state=?,error=?,applied_release_id=coalesce(?,applied_release_id),
         observed_digest=coalesce(?,observed_digest) WHERE delivery_id=?`).run(report.state, report.state === 'failed' ? report.error : null, applied ? report.releaseId : null, applied ? report.observedDigest : null, report.deliveryId);
-            return { skillId: payload.skillId, revision: payload.desiredRevision };
+            // Successful installs keep their exact delivery evidence even after the slot moves on.
+            return { skillId: payload.skillId, revision: payload.desiredRevision, ...(applied ? { appliedDeliveryId: report.deliveryId } : {}) };
         }, key => requirePlatform(key === payload.skillId, 'permission/denied'));
     }
 }

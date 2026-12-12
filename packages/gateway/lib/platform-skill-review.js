@@ -1,17 +1,57 @@
 import { isSkillResourceId, platformCanonicalJson as json, skillCanonicalDigest as digest, } from '@dsh-mobile/protocol';
-import { requirePlatform } from "./platform-common.js";
+import { PlatformHttpError, requirePlatform } from "./platform-common.js";
 import { sqliteAll } from "./platform-control-helpers.js";
-import { resourceSubject } from "./platform-skill-access.js";
+import { deliveryBinding, resourceSubject } from "./platform-skill-access.js";
 import { access, manifestDiff, PlatformSkills, selectItem } from "./platform-skills.js";
+// Endpoints can supply arbitrary token-shaped strings. Never echo an unrecognized one.
+const safeInstallErrors = new Set(['digest-mismatch', 'signature-invalid', 'dependency-missing', 'invalid-bundle', 'unsupported-platform', 'storage-full', 'install-failed']);
 function result({ skillId, autoScope, ...fields }) { return fields; }
 export class PlatformSkillReview extends PlatformSkills {
-    page(who, { ownerKind, cursor, limit = 20 }) {
+    installs(item, now, eligible) {
+        const rows = sqliteAll(this.store, `SELECT d.scope,d.authority_digest,d.delivery_id,
+        d.release_id AS desiredReleaseId,d.revision AS desiredRevision,r.version AS desiredVersion,i.state,i.error,
+        i.applied_release_id AS appliedReleaseId,a.version AS appliedVersion,i.observed_digest AS observedDigest,
+        (SELECT max(old.revision) FROM platform_skill_deliveries old JOIN platform_skill_operations o
+          ON o.skill_id=old.skill_id AND o.method='report' AND json_extract(o.receipt,'$.appliedDeliveryId')=old.delivery_id
+          WHERE old.skill_id=d.skill_id AND old.scope=d.scope AND old.release_id=i.applied_release_id) AS appliedRevision
+      FROM platform_skill_deliveries d JOIN platform_skill_installs i USING(delivery_id,skill_id)
+      JOIN platform_skill_releases r USING(skill_id,release_id) LEFT JOIN platform_skill_releases a ON a.release_id=i.applied_release_id
+      WHERE d.skill_id=? ORDER BY d.scope`, item.skillId);
+        const scopes = new Set(item.targets?.map(json));
+        return rows.filter(row => scopes.has(row.scope)).map(row => {
+            const target = JSON.parse(row.scope);
+            let state = row.state;
+            try {
+                // A page often contains many skills on the same target. Resolve its dependency graph once per transaction.
+                let active = eligible.get(row.scope);
+                if (!active) {
+                    active = new Set(this.current(target, 0, now).map(change => change.payload.deliveryId));
+                    eligible.set(row.scope, active);
+                }
+                if (!active.has(row.delivery_id))
+                    state = digest(deliveryBinding(this.store, target, now)) === row.authority_digest ? 'conflict' : 'revoked';
+            }
+            catch (error) {
+                if (!(error instanceof PlatformHttpError && error.code === 'permission/denied'))
+                    throw error;
+                state = 'revoked';
+            }
+            const { desiredReleaseId, desiredRevision, desiredVersion, appliedReleaseId, appliedVersion, observedDigest } = row;
+            const appliedRevision = row.state === 'applied' ? desiredRevision : row.appliedRevision;
+            return { target, desiredReleaseId, desiredRevision, desiredVersion, state,
+                ...(appliedReleaseId && appliedVersion ? { appliedReleaseId, appliedVersion } : {}),
+                ...(appliedRevision ? { appliedRevision } : {}), ...(observedDigest ? { observedDigest } : {}),
+                ...(state === 'failed' ? { error: row.error && safeInstallErrors.has(row.error) ? row.error : 'install-failed' } : {}) };
+        });
+    }
+    page(who, { ownerKind, cursor, limit = 20 }, now) {
         const rows = sqliteAll(this.store, `${selectItem} WHERE (a.role IS NOT NULL OR s.owner_id=? OR (s.owner_kind='builtin' AND ?))
       AND (? IS NULL OR s.owner_kind=?) ORDER BY s.slug, s.owner_kind='personal' DESC, s.skill_id`, who.accountId, who.accountId, Number(who.admin), ownerKind ?? null, ownerKind ?? null);
         const token = (row) => digest({ subject: who.subject, ownerKind: ownerKind ?? null, skillId: row.skill_id });
         const start = cursor ? rows.findIndex(row => token(row) === cursor) + 1 : 0;
         requirePlatform(!cursor || start > 0, 'revision/conflict');
         const items = [];
+        const eligible = new Map();
         let size = 0;
         for (const row of rows.slice(start, start + limit)) {
             const role = access(who, row);
@@ -20,6 +60,17 @@ export class PlatformSkillReview extends PlatformSkills {
                 revision: row.revision, ownerId: row.owner_id, ownerKind: row.owner_kind, publishMode: row.publish_mode, role,
                 ...(row.current_release_id ? { currentReleaseId: row.current_release_id } : {}),
                 ...(row.upstream_id && row.base_release_id ? { upstreamId: row.upstream_id, baseReleaseId: row.base_release_id } : {}) };
+            if (item.currentReleaseId) {
+                const release = this.store.db.prepare('SELECT version FROM platform_skill_releases WHERE skill_id=? AND release_id=?').get(item.skillId, item.currentReleaseId);
+                requirePlatform(release);
+                item.currentVersion = String(release.version);
+            }
+            if (role === 'maintain') {
+                item.grants = sqliteAll(this.store, 'SELECT subject_id AS subjectId,role,allow_fork AS allowFork FROM platform_skill_access WHERE skill_id=? ORDER BY subject_id', item.skillId)
+                    .map(grant => ({ ...grant, allowFork: !!grant.allowFork }));
+            }
+            item.targets = JSON.parse(row.targets).filter(target => role === 'maintain' || target.accountId === who.accountId);
+            item.installs = item.targets.length ? this.installs(item, now, eligible) : [];
             if (role !== 'use') {
                 item.candidates = sqliteAll(this.store, `SELECT candidate_id AS candidateId,state,json_extract(manifest,'$.version') AS version,base_release_id AS base
            FROM platform_skill_candidates WHERE skill_id=? AND state IN ('pending','conflict') AND (? OR author_id=?)
@@ -27,7 +78,8 @@ export class PlatformSkillReview extends PlatformSkills {
                     .map(({ base, ...fields }) => base ? { ...fields, baseReleaseId: base } : fields);
             }
             size += Buffer.byteLength(json(item));
-            if (size > 60_000)
+            // Never split a configuration across pages or silently drop grants on the next save.
+            if (size > 60_000 && items.length)
                 break;
             items.push(item);
         }
@@ -76,7 +128,7 @@ export class PlatformSkillReview extends PlatformSkills {
         if ('fromId' in input)
             return transact(who => this.compare(who, input));
         if (!('operationId' in input))
-            return transact(who => this.page(who, input));
+            return transact((who, now) => this.page(who, input, now));
         const lookup = (who) => {
             const old = this.operation(who.subject, method, input.operationId);
             if (!old)

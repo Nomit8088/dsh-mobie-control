@@ -6,6 +6,7 @@ import { WebSocket, WebSocketServer, type RawData } from "ws";
 import {
   BOT_CAP_COMPUTER,
   BOT_CAP_MODEL_OPTIONS,
+  BOT_CAP_MANAGED_SKILLS,
   BOT_CAP_PERSONAL_SETTINGS,
   BOT_CAP_REASONING,
   BOT_CAP_SCHEDULES,
@@ -1084,6 +1085,23 @@ export class BotWssServer {
       accountId: session.accountId,
       botId: session.botId,
       permissions: effectivePerms,
+      ...(session.context.negotiatedCaps.includes(BOT_CAP_MANAGED_SKILLS) && session.context.managedSkillSpaceId ? {
+        managedSkillSpaceId: session.context.managedSkillSpaceId,
+        managedAccess: () => this.#admission.checkRuntimeAccess(session).allowed,
+        managedConnector: (id: string) => {
+          if (id === "google") return !!session.context.googleConnection && !!this.#options.google?.availableServices(session).length;
+          if (id === "mail" || id === "qq") return !!session.context.mailConnection && !!this.#options.mail?.isAvailable(session, "qq");
+          const cli = BOT_CLI_CONNECTORS.find(kind => kind === id);
+          if (cli) return !!session.context.cliConnectors && this.#options.cli?.isEnabledForBot(session, cli) === true;
+          if (id === "computer") return !!session.context.computer && this.#ledger.getBotComputerSettings(session.botId, session.accountId).enabled;
+          if (id === "search" || id === "web") {
+            const caps = this.#admission.getNodeCapabilities();
+            return id === "search" ? caps.webSearch : caps.webRead;
+          }
+          if (id === "browser" || id === "schedules") return effectivePerms[id];
+          return (id === "gitlab" || id === "obsidian" || id === "cteam") && this.#options.isSkillConnectorAuthorized?.(id, session) === true;
+        },
+      } : {}),
       configuredConnectors: configured,
       ...(this.#options.isSkillConnectorAuthorized
         ? { isConnectorAuthorized: (id: string) => this.#options.isSkillConnectorAuthorized!(id, session) }
@@ -1566,6 +1584,14 @@ export class BotWssServer {
             );
           }
           value = { threadId: frame.args.threadId, deleted: true };
+          break;
+        }
+        case "bot/skill/managed/list":
+        case "bot/skill/managed/set": {
+          const managed = this.#options.skills?.managed;
+          const ctx = this.buildSkillPermissionContext(session, livePerms);
+          if (!managed || !ctx.managedSkillSpaceId || !session.context.skills) throw new BotError("capability/unavailable");
+          value = frame.method === "bot/skill/managed/list" ? { skills: managed.list(ctx) } : { skill: managed.set(ctx, frame.args) };
           break;
         }
         case "bot/skill/list": {

@@ -31,6 +31,9 @@ const metadata = { slug: isBotSkillSlug, name: isBotSkillName, description: isBo
 const skillId = id('skill'), releaseId = id('release'), candidateId = id('candidate'), deliveryId = id('delivery');
 const uploadId = id('upload'), confirmationId = id('confirmation'), operationId = id('operation');
 const versionId = v => releaseId(v) || candidateId(v);
+export function isSkillResourceName(v) {
+    return typeof v === 'string' && /^[a-zA-Z][\w-]*(\.[a-zA-Z][\w-]*)*$/.test(v);
+}
 const unique = (check, key = x => x, min = 0) => v => Array.isArray(v) && v.length >= min && v.every(item => check(item)) && new Set(v.map(key)).size === v.length;
 export function isSkillGrant(v) {
     return platformExact(v, { subjectId: isPlatformAccountId, role: oneOf('use', 'suggest', 'maintain'), allowFork: bool });
@@ -80,7 +83,7 @@ function files(v) {
 }
 const manifestFields = { ...metadata, schema: x => x === 1, version: isSkillVersion,
     executors: unique(oneOf('bot', 'dsh'), undefined, 1), requiredConnectors: isBotSkillRequiredConnectors,
-    requiresSkills: unique(skillId), resources: unique(x => typeof x === 'string' && /^[a-zA-Z][\w-]*(\.[a-zA-Z][\w-]*)*$/.test(x)),
+    requiresSkills: unique(skillId), resources: unique(isSkillResourceName),
     platforms: unique(oneOf('windows', 'darwin', 'linux'), undefined, 1), modelInvocable: bool };
 export function isSkillManifest(v) {
     return platformParseData(v, value => platformExact(value, { ...manifestFields, files })) !== null;
@@ -183,7 +186,7 @@ const checks = {
     fork: v => platformExact(v, { ...edit, skillId, releaseId }),
     rollback: v => platformExact(v, { ...edit, skillId, releaseId, confirmationId }),
     remove: v => removal(v, { ...edit, confirmationId }),
-    plan: (v, channel) => platformExact(v, { targetId: channel === 'node' ? isBotNodeId : hostId, sinceRevision: platformInteger, ...optional(v, { limit: x => positive(x) && Number(x) <= 20 }) }),
+    plan: (v, channel) => platformExact(v, { targetId: channel === 'node' ? isBotNodeId : hostId, sinceRevision: platformInteger, ...optional(v, { limit: x => positive(x) && Number(x) <= 20, inspectDeliveryId: deliveryId }) }),
     download: v => platformExact(v, { deliveryId, releaseId, offset: platformInteger, length: x => positive(x) && Number(x) <= SKILL_MAX_CHUNK_BYTES }),
     report: isSkillReport,
     status: (v, channel) => platformExact(v, { method: x => isWrite(x) && SKILL_CHANNEL_METHODS[channel].includes(x), operationId }),

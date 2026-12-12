@@ -1,8 +1,13 @@
 import { randomBytes, sign as cryptoSign } from "node:crypto";
+import { join } from "node:path";
+import { SkillConsumer } from "@dsh-mobile/protocol/skill-consumer";
+import { botManifestAllowed, botSkillAuthority, projectBotSkill } from "./managed-skills.ts";
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import {
   BOT_CONTROL_MAX_WAIT_MS,
+  CAP_RESOURCES_V1,
+  skillMethodForPath,
   BOT_NODE_IDENTITY_HEADER,
   BOT_NODE_POLL_HEADER,
   BOT_NODE_PROOF_HEADER,
@@ -187,6 +192,8 @@ export class BotPlatformSync {
   #nodeApproved = false;
   #personalSyncUnsupported = false;
   #personalSyncInFlight: Promise<void> | null = null;
+  readonly #skillConsumer?: SkillConsumer;
+  #skillSync?: Promise<void>;
   #running = false;
   #abortController: AbortController | null = null;
   #loopPromise: Promise<void> | null = null;
@@ -210,6 +217,36 @@ export class BotPlatformSync {
     this.#onLoginRevoked = options.onLoginRevoked;
     this.#onSyncError = options.onSyncError;
     this.#onPersonalDefinition = options.onPersonalDefinition;
+    if (this.#config.skills?.managedSpaces?.length) {
+      this.#skillConsumer = new SkillConsumer({
+        kind: "node", targetId: this.#config.nodeId, root: join(this.#config.dataDir, "managed-skills"),
+        capabilities: () => [CAP_RESOURCES_V1],
+        trust: () => {
+          const keyset = this.#admission.getKeyset();
+          if (!keyset) throw new BotError("authority/unavailable");
+          return { keyset, issuer: this.#config.platformId, time: this.#admission.getEffectiveTime(), verify: nodeVerifyEd25519 };
+        },
+        request: async (method, body) => (await this.authenticatedNodeRequest({
+          method: "POST", purpose: "bot-node-control", path: `/api/v1/bot-nodes/resources/skills/${method}`,
+          body, signal: this.#abortController?.signal,
+        })).body,
+        authority: target => botSkillAuthority(this.#admission, target),
+        available: (_target, manifest) => botManifestAllowed(manifest),
+        validate: skill => { try { projectBotSkill(skill); return true; } catch { return false; } },
+      });
+    }
+  }
+
+  managedSkills() {
+    return this.#skillConsumer?.active() ?? [];
+  }
+
+  async syncSkillsOnce(): Promise<void> {
+    if (!this.#skillConsumer) return;
+    if (!this.#skillSync) {
+      this.#skillSync = this.#skillConsumer.sync().then(() => {}).finally(() => { this.#skillSync = undefined; });
+    }
+    await this.#skillSync;
   }
 
   get isRunning(): boolean {
@@ -320,6 +357,10 @@ export class BotPlatformSync {
               }
             }
             if (status >= 200 && status < 300) {
+              if (opts.headers?.["x-cetus-resources"] && res.headers["x-cetus-resources"] !== CAP_RESOURCES_V1) {
+                reject(new PlatformSyncHttpError(400, "resources/unsupported"));
+                return;
+              }
               resolve({ status, body: parsed });
               return;
             }
@@ -459,7 +500,10 @@ export class BotPlatformSync {
       nodeId: this.#config.nodeId,
       publicKey: isRegister ? this.#nodeKeyPair.publicKeyB64Url : null,
     };
+    const resourceHeaders: Record<string, string> = skillMethodForPath("node", opts.path)
+      ? { "x-cetus-resources": CAP_RESOURCES_V1 } : {};
     const chRes = await this.requestJson({
+      headers: resourceHeaders,
       method: "POST",
       path: PLATFORM_BOT_NODE_CHALLENGES_PATH,
       bodyText: botCanonicalJson(chReq),
@@ -506,6 +550,7 @@ export class BotPlatformSync {
     };
 
     const headers: Record<string, string> = {
+      ...resourceHeaders,
       [BOT_NODE_PROOF_HEADER]: encodeHeaderJson(proof),
       [BOT_NODE_IDENTITY_HEADER]: encodeHeaderJson({
         nodeId: this.#config.nodeId,
@@ -920,6 +965,7 @@ export class BotPlatformSync {
       this.#usageTimer = null;
     }
     this.#abortController?.abort();
+    await this.#skillSync?.catch(() => {});
     if (this.#loopPromise) {
       await this.#loopPromise.catch(() => {});
       this.#loopPromise = null;
@@ -978,6 +1024,12 @@ export class BotPlatformSync {
           } catch (error) {
             if (!signal.aborted) this.#onSyncError?.(error, "personal-sync");
           }
+        }
+        // Package download must not postpone policy revocation or login checks.
+        if (this.#nodeApproved && this.#skillConsumer && !this.#skillSync && !signal.aborted) {
+          void this.syncSkillsOnce().catch(error => {
+            if (!signal.aborted) this.#onSyncError?.(error, "managed-skills");
+          });
         }
         // If we got deliveries, immediately poll again without waiting
         if (polled.deliveries.length > 0) {

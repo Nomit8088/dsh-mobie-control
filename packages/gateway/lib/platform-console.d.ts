@@ -11,6 +11,7 @@ export declare const CONSOLE_ROUTES: {
     readonly devices: "/console/devices";
     readonly instances: "/console/instances";
     readonly bots: "/console/bots";
+    readonly skills: "/console/skills";
     readonly nas: "/console/nas";
     readonly operations: "/console/operations";
     readonly audit: "/console/audit";

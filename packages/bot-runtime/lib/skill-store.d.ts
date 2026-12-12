@@ -1,5 +1,12 @@
 import type { DatabaseSync } from "node:sqlite";
 import { type BotPrivateSkillSource } from "@dsh-mobile/protocol";
+import type { BotManagedSpace } from "./config.ts";
+export interface ManagedChoice {
+    slug: string;
+    skillId: string;
+    enabled: boolean;
+    revision: number;
+}
 export interface StoredAccountSkill {
     readonly skillId: string;
     readonly accountId: string;
@@ -35,6 +42,8 @@ export declare class BotSkillStore {
     #private;
     constructor(db: DatabaseSync);
     private runTransaction;
+    managedChoices(space: BotManagedSpace): Map<string, ManagedChoice>;
+    setManagedChoice(space: BotManagedSpace, choice: ManagedChoice): void;
     listByAccount(accountId: string): StoredAccountSkill[];
     countByAccount(accountId: string): number;
     getBySlug(accountId: string, slug: string): StoredAccountSkill | null;

@@ -14,7 +14,7 @@
  * This object is deliberately side-effect light so it can be exercised in
  * isolation against a real in-process gateway control plane.
  */
-import { advancePlatformTime, isPlatformBase64url, platformCanonicalJson, parseBotDshEndpoint, verifyPlatformTimeResponse, verifyPlatformSigned, PLATFORM_TIME_PATH, } from "@dsh-mobile/protocol";
+import { advancePlatformTime, CAP_RESOURCES_V1, parseSkillRequest, isPlatformBase64url, platformCanonicalJson, parseBotDshEndpoint, verifyPlatformTimeResponse, verifyPlatformSigned, PLATFORM_TIME_PATH, } from "@dsh-mobile/protocol";
 import { resolve } from "node:path";
 import { FixedOwnerDomain } from "./platform-fixed-owner.js";
 import { createHash, randomBytes } from "node:crypto";
@@ -25,7 +25,7 @@ import { PlatformSessionService } from "./platform-session-service.js";
 import { BridgePushReporter } from "./push.js";
 import { PlatformAdmissionGate, } from "./platform-admission.js";
 import { PlatformHandshakeSession, } from "./platform-handshake.js";
-import { createNodePlatformTransport, ed25519SignerFromIdentity, verifyEd25519, } from "./platform-http.js";
+import { createNodePlatformTransport, signPlatformRequest, ed25519SignerFromIdentity, verifyEd25519, } from "./platform-http.js";
 function b64(bytes) {
     return randomBytes(bytes).toString("base64url");
 }
@@ -578,10 +578,10 @@ export class PlatformPlane {
     }
     createPushReporter(readyRegistrations, pendingCurrent, readyAccounts = () => new Set()) {
         return new BridgePushReporter({ hostId: this.hostId, signer: this.hostSigner, transport: this.shortRequestTransport, now: this.now, pendingCurrent,
-            currentPolicyRevision: () => this.currentPushPolicy()?.policy.policyRevision ?? null,
+            currentPolicyRevision: () => this.currentBusinessPolicy()?.policy.policyRevision ?? null,
             authorize: (event, recipients, accountRecipients) => this.authorizePush(event.sessionId, recipients, readyRegistrations(), accountRecipients, readyAccounts()) });
     }
-    currentPushPolicy() {
+    currentBusinessPolicy() {
         if (this.stopped || !this.businessAvailable || this.authority.unavailable !== undefined)
             return null;
         const policy = this.authority.effectivePolicy();
@@ -591,8 +591,71 @@ export class PlatformPlane {
             return null;
         return { policy, checkedAt: time.now };
     }
+    skillChannel() {
+        const hostId = this.hostId;
+        const owner = () => {
+            const policy = this.currentBusinessPolicy()?.policy;
+            // Bot v1 prompts arrive as user messages. This registry cannot distinguish their origin.
+            if (!policy || policy.hostId !== hostId || policy.mode !== 'exclusive' || !this.claim || policy.botHostGrants?.length
+                || policy.exclusiveOwnerAccountId !== this.claim.ownerId)
+                return;
+            const member = policy.members.find(m => m.accountId === policy.exclusiveOwnerAccountId);
+            if (member?.status === 'enabled')
+                return { accountId: member.accountId,
+                    grantEpoch: member.membershipEpoch, policyRevision: policy.policyRevision };
+        };
+        return {
+            kind: 'host', targetId: hostId,
+            capabilities: () => owner() ? [CAP_RESOURCES_V1] : [],
+            authority: target => {
+                const current = owner();
+                if (current && target.targetKind === 'host' && target.targetId === hostId && target.accountId === current.accountId) {
+                    return { grantEpoch: current.grantEpoch, policyRevision: current.policyRevision };
+                }
+            },
+            trust: () => {
+                const keyset = this.trust.keyset;
+                if (!keyset || !owner())
+                    throw new Error('skill: authority unavailable');
+                return { issuer: this.platformId, keyset, time: this.time(), verify: this.verify };
+            },
+            request: async (method, data) => {
+                const current = owner();
+                const payload = parseSkillRequest('host', method, data);
+                if (!current || !['plan', 'download', 'report', 'status'].includes(method) || !payload
+                    || ('targetId' in payload && payload.targetId !== hostId) || ('method' in payload && payload.method !== 'report')) {
+                    throw new Error('skill: request denied');
+                }
+                const unchanged = () => {
+                    const next = owner();
+                    return next && current.accountId === next.accountId && current.grantEpoch === next.grantEpoch
+                        && current.policyRevision === next.policyRevision;
+                };
+                const path = `/api/v1/bridge/resources/skills/${method}`;
+                const request = await signPlatformRequest(this.shortRequestTransport, this.hostSigner, {
+                    method: 'POST', path, payload, identity: { hostId, deviceId: null, publicKey: null, registrationId: null },
+                    resources: { platformId: this.platformId, time: () => this.time() },
+                });
+                if (!unchanged())
+                    throw new Error('skill: authority changed');
+                const response = await this.shortRequestTransport.send({ method: 'POST', path, ...request });
+                if (!unchanged())
+                    throw new Error('skill: request unavailable');
+                if (response.status !== 200 || response.headers['x-cetus-resources'] !== CAP_RESOURCES_V1) {
+                    // Only a negotiated Gateway answer may carry a code. Everything else is transient.
+                    let code;
+                    try {
+                        code = response.headers['x-cetus-resources'] === CAP_RESOURCES_V1 ? response.json().error : undefined;
+                    }
+                    catch { /* transient */ }
+                    throw Object.assign(new Error('skill: request unavailable'), typeof code === 'string' ? { code } : {});
+                }
+                return response.json();
+            },
+        };
+    }
     authorizePush(sessionId, recipients, online, accountRecipients, onlineAccounts = new Set()) {
-        const current = this.currentPushPolicy();
+        const current = this.currentBusinessPolicy();
         if (!current)
             return null;
         const { policy, checkedAt } = current;

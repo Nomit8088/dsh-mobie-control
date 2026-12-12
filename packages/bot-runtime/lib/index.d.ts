@@ -47,6 +47,7 @@ export * from "./thread-store.ts";
 export * from "./thread-titles.ts";
 export * from "./skill-store.ts";
 export * from "./skills.ts";
+export * from "./managed-skills.ts";
 export * from "./connector-status.ts";
 export * from "./computer-bridge.ts";
 export * from "./capabilities/sandbox-fs.ts";

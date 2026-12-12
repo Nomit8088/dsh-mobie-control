@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { createServer as createHttpServer } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
 import { WebSocket, WebSocketServer } from "ws";
-import { BOT_CAP_COMPUTER, BOT_CAP_MODEL_OPTIONS, BOT_CAP_PERSONAL_SETTINGS, BOT_CAP_REASONING, BOT_CAP_SCHEDULES, BOT_CAP_THREAD_SUGGEST, BOT_CLI_CONNECTORS, BOT_DEFAULT_LIMITS, BOT_CAP_GROUPS, BOT_SHARED_GROUP_ANCHOR, isBotGroupRpcMethod, isBotPersonalAvatar, BOT_GOOGLE_CALLBACK_PATH, BOT_GOOGLE_SERVICES, BOT_MAIL_PROVIDERS, BOT_MCP_CLIENT_METADATA_PATH, BOT_MCP_OAUTH_CALLBACK_PATH, BOT_PROTOCOL_PATH, BOT_PROTOCOL_VERSION, BotError, botMainThreadId, botValueCanonicalJson, checkBotPersonalLegacyInstructions, encodeBotFrame, parseBotClientFrame, toBotWireError, } from "@dsh-mobile/protocol";
+import { BOT_CAP_COMPUTER, BOT_CAP_MODEL_OPTIONS, BOT_CAP_MANAGED_SKILLS, BOT_CAP_PERSONAL_SETTINGS, BOT_CAP_REASONING, BOT_CAP_SCHEDULES, BOT_CAP_THREAD_SUGGEST, BOT_CLI_CONNECTORS, BOT_DEFAULT_LIMITS, BOT_CAP_GROUPS, BOT_SHARED_GROUP_ANCHOR, isBotGroupRpcMethod, isBotPersonalAvatar, BOT_GOOGLE_CALLBACK_PATH, BOT_GOOGLE_SERVICES, BOT_MAIL_PROVIDERS, BOT_MCP_CLIENT_METADATA_PATH, BOT_MCP_OAUTH_CALLBACK_PATH, BOT_PROTOCOL_PATH, BOT_PROTOCOL_VERSION, BotError, botMainThreadId, botValueCanonicalJson, checkBotPersonalLegacyInstructions, encodeBotFrame, parseBotClientFrame, toBotWireError, } from "@dsh-mobile/protocol";
 import { nodeSha256Hex, } from "./admission.js";
 import { appConnectorAccessForSession } from "./app-connector-access.js";
 import { isDshWriteTool } from "./capabilities/dsh-dispatch.js";
@@ -843,6 +843,28 @@ export class BotWssServer {
             accountId: session.accountId,
             botId: session.botId,
             permissions: effectivePerms,
+            ...(session.context.negotiatedCaps.includes(BOT_CAP_MANAGED_SKILLS) && session.context.managedSkillSpaceId ? {
+                managedSkillSpaceId: session.context.managedSkillSpaceId,
+                managedAccess: () => this.#admission.checkRuntimeAccess(session).allowed,
+                managedConnector: (id) => {
+                    if (id === "google")
+                        return !!session.context.googleConnection && !!this.#options.google?.availableServices(session).length;
+                    if (id === "mail" || id === "qq")
+                        return !!session.context.mailConnection && !!this.#options.mail?.isAvailable(session, "qq");
+                    const cli = BOT_CLI_CONNECTORS.find(kind => kind === id);
+                    if (cli)
+                        return !!session.context.cliConnectors && this.#options.cli?.isEnabledForBot(session, cli) === true;
+                    if (id === "computer")
+                        return !!session.context.computer && this.#ledger.getBotComputerSettings(session.botId, session.accountId).enabled;
+                    if (id === "search" || id === "web") {
+                        const caps = this.#admission.getNodeCapabilities();
+                        return id === "search" ? caps.webSearch : caps.webRead;
+                    }
+                    if (id === "browser" || id === "schedules")
+                        return effectivePerms[id];
+                    return (id === "gitlab" || id === "obsidian" || id === "cteam") && this.#options.isSkillConnectorAuthorized?.(id, session) === true;
+                },
+            } : {}),
             configuredConnectors: configured,
             ...(this.#options.isSkillConnectorAuthorized
                 ? { isConnectorAuthorized: (id) => this.#options.isSkillConnectorAuthorized(id, session) }
@@ -1318,6 +1340,15 @@ export class BotWssServer {
                         this.#ledger.threads.deleteThreadRecord(session.botId, session.accountId, frame.args.threadId, this.#now());
                     }
                     value = { threadId: frame.args.threadId, deleted: true };
+                    break;
+                }
+                case "bot/skill/managed/list":
+                case "bot/skill/managed/set": {
+                    const managed = this.#options.skills?.managed;
+                    const ctx = this.buildSkillPermissionContext(session, livePerms);
+                    if (!managed || !ctx.managedSkillSpaceId || !session.context.skills)
+                        throw new BotError("capability/unavailable");
+                    value = frame.method === "bot/skill/managed/list" ? { skills: managed.list(ctx) } : { skill: managed.set(ctx, frame.args) };
                     break;
                 }
                 case "bot/skill/list": {

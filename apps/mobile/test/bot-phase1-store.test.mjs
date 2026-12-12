@@ -19,6 +19,7 @@ import {
   BOT_CAP_AGENT_PROFILE,
   BOT_CAP_CORE,
   BOT_CAP_MEMORY,
+  BOT_CAP_MANAGED_SKILLS,
   BOT_CAP_PERSONAL_SETTINGS,
   BOT_CAP_SCHEDULES,
   BOT_CAP_SKILLS,
@@ -120,6 +121,7 @@ async function createPhase1Harness(t, options = {}) {
         BOT_CAP_THREADS,
         BOT_CAP_AGENT_PROFILE,
         BOT_CAP_SKILLS,
+        ...(options.managed ? [BOT_CAP_MANAGED_SKILLS] : []),
       ]
     : [BOT_CAP_CORE, BOT_CAP_PERSONAL_SETTINGS, BOT_CAP_SCHEDULES];
 
@@ -324,6 +326,7 @@ async function createPhase1Harness(t, options = {}) {
                     memory: { enabled: true, maxPerScope: 500 },
                     threadsSummary: { activeThreadId: mainThreadId, totalCount: threads.size },
                     agentProfile: true,
+                    ...(options.spaceId ? { managedSkillSpaceId: options.spaceId } : {}),
                     skills: { enabled: true, maxPrivateSkills: 64, publicCount: 1, privateCount: 0 },
                   }
                 : {}),
@@ -471,6 +474,10 @@ async function createPhase1Harness(t, options = {}) {
           deletedCount += 1;
         }
         ok({ scope: a.scope, deletedCount });
+        return;
+      }
+      if (m.startsWith("bot/skill/managed/")) {
+        options.managed(m, a, ok, fail);
         return;
       }
       if (m === "bot/skill/list") {
@@ -787,6 +794,85 @@ test("BotCache preserves 96 KiB cap (evicting thread metadata first) and retires
   await cache.flush();
   assert.equal(cache.getActiveThreads(makeScope(5).nodeId, "bot_5"), null);
   assert.equal(cache.getActiveHistory(makeScope(5).nodeId, "bot_5"), null);
+});
+
+test("managed Skills share one displayed revision, reject stale rows and reconcile without replay", async t => {
+  const spaceId = `space_${"a".repeat(32)}`;
+  const skillId = `skill_${"1".repeat(32)}`;
+  let row = { skillId, spaceId, slug: "same-name", name: "Guide", description: "", version: "1.0", requiresSkills: [],
+    requiredConnectors: ["gitlab"], resources: [], enabled: true, available: true, revision: 2 };
+  let mode = "normal";
+  let delayed;
+  const h = await createPhase1Harness(t, { spaceId, managed(method, args, ok, fail) {
+    if (method === "bot/skill/managed/list") {
+      if (mode === "delay") { delayed = ok; return; }
+      if (mode === "denied") return fail("permission/denied", "private diagnostics");
+      if (mode === "empty") return ok({ skills: [] });
+      if (mode === "space") return ok({ skills: [{ ...row, spaceId: `space_${"b".repeat(32)}` }] });
+      return ok({ skills: [row] });
+    }
+    if (mode === "conflict") {
+      row = { ...row, revision: row.revision + 1 };
+      return fail("skill/conflict", "changed");
+    }
+    row = { ...row, enabled: args.enabled, available: args.enabled, revision: row.revision + 1 };
+    return ok({ skill: mode === "unknown" ? { ...row, skillId: `skill_${"2".repeat(32)}` } : row });
+  } });
+  await h.store.openBot(h.nodeId, h.botId);
+  await waitFor(() => h.store.getSnapshot().active?.connectionState === "connected");
+  const context = h.store.getSnapshot().active.context;
+  const state = () => h.store.getSnapshot().active?.managedSkills;
+  const writes = () => h.rpcCalls.filter(c => c.m === "bot/skill/managed/set");
+  const refresh = change => h.store.refreshManagedSkills(context, change);
+  assert.ok(h.getObservedOfferCaps().includes(BOT_CAP_MANAGED_SKILLS));
+  await Promise.all([refresh(), refresh()]);
+  assert.equal(h.rpcCalls.filter(c => c.m === "bot/skill/managed/list").length, 1);
+  const change = { skill: state().items[0], enabled: false };
+  await Promise.all([refresh(change), refresh(change)]);
+  await refresh(change);
+  assert.deepEqual(writes().map(c => c.a), [{ skillId, spaceId, enabled: false, expectedRevision: 2 }]);
+  assert.equal(state().items[0].enabled, false);
+  mode = "conflict";
+  await refresh({ skill: state().items[0], enabled: true });
+  assert.match(state().message, /其他位置/);
+  assert.equal(state().items[0].revision, 4);
+  mode = "unknown";
+  await refresh({ skill: state().items[0], enabled: true });
+  assert.match(state().message, /未能确认/);
+  assert.equal(state().items[0].enabled, true);
+  assert.equal(writes().length, 3);
+  assert.ok(!h.rpcCalls.some(c => c.m === "bot/personal/settings/set"));
+  mode = "space";
+  await refresh();
+  assert.deepEqual(state().items, []);
+  assert.match(state().message, /空间/);
+  mode = "empty";
+  await refresh();
+  assert.deepEqual(state().items, []);
+  assert.equal(state().message, undefined);
+  mode = "denied";
+  await refresh();
+  assert.equal(state().message, "授权已变化，请重新连接此 Bot。");
+  mode = "delay";
+  const pending = refresh();
+  await waitFor(() => !!delayed);
+  h.store.confirmRegistration(null);
+  delayed({ skills: [row] });
+  await pending;
+  await refresh();
+  assert.equal(state(), undefined);
+  assert.equal(h.store.isCurrentManagedSkillConnection(context), false);
+});
+
+test("echoing the managed capability without an explicit space never sends new RPCs", async t => {
+  const h = await createPhase1Harness(t, { managed: () => assert.fail("unexpected managed RPC") });
+  await h.store.openBot(h.nodeId, h.botId);
+  await waitFor(() => h.store.getSnapshot().active?.connectionState === "connected");
+  const context = h.store.getSnapshot().active.context;
+  assert.equal(h.store.isCurrentManagedSkillConnection(context), false);
+  await h.store.refreshManagedSkills(context);
+  assert.equal(h.store.getSnapshot().active.managedSkills, undefined);
+  assert.ok((await h.store.listSkills()).skills.length > 0);
 });
 
 test("BotStore Phase 1 multi-threads, memoryEvents + undo, memory/skill RPCs, and extended personalSettings", async t => {

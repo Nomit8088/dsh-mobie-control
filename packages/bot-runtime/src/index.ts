@@ -45,6 +45,7 @@ import { BotMcpConnections, type BotMcpOptions } from "./mcp-connections.ts";
 import { BotLedger, type SchedulePrepareDecisionEvent } from "./ledger.ts";
 import { BotModelCatalogManager } from "./model-catalog.ts";
 import { BotNotificationPublisher } from "./notifications.ts";
+import { BotManagedSkills } from "./managed-skills.ts";
 import { BotPlatformSync } from "./platform-sync.ts";
 import {
   BotSkillManager,
@@ -83,6 +84,7 @@ export * from "./thread-store.ts";
 export * from "./thread-titles.ts";
 export * from "./skill-store.ts";
 export * from "./skills.ts";
+export * from "./managed-skills.ts";
 export * from "./connector-status.ts";
 export * from "./computer-bridge.ts";
 export * from "./capabilities/sandbox-fs.ts";
@@ -306,17 +308,7 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
   let serverRef: BotWssServer | null = null;
   let notificationsRef: BotNotificationPublisher | null = null;
 
-  const skills = new BotSkillManager({
-    store: ledger.skills,
-    publicDir: skillsConfig.publicDir,
-    maxPrivatePerAccount: skillsConfig.maxPrivatePerAccount,
-    placeholderResolver: scope => ({
-      VAULT_ROOT: "vault:/",
-      ...options.skillPlaceholderResolver?.(scope),
-    }),
-    now: () => getTime().now,
-  });
-
+  const managedSkillsEnabled = syncEnabled && !!skillsConfig.managedSpaces?.length;
   const configuredSkillConnectors = new Set<string>(configuredAppConnectors);
   if (options.google) configuredSkillConnectors.add("google");
   if (options.cli?.github) configuredSkillConnectors.add("github");
@@ -345,6 +337,7 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
       const web = resolveBotSearchOptions(bot.botId, options.searchByBot, options.defaultSearch);
       return { search: Boolean(web?.backend), read: Boolean(web?.fetchReader) };
     },
+    managedSkillsEnabled,
     getSkillContext: (scope, authEpoch, caps) => {
       const negotiated = appKinds.filter(kind => caps.includes({
         gitlab: BOT_CAP_GITLAB_CONNECTION, cteam: BOT_CAP_CTEAM_CONNECTION, obsidian: BOT_CAP_OBSIDIAN_CONNECTION,
@@ -370,6 +363,18 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
     },
     getActiveTurnSnapshot: (botId, accountId) =>
       serverRef ? serverRef.getActiveTurnSnapshot(botId, accountId) : null,
+  });
+
+  const skills: BotSkillManager = new BotSkillManager({
+    store: ledger.skills,
+    managed: managedSkillsEnabled ? new BotManagedSkills(admission, ledger.skills, () => platformSyncRef?.managedSkills() ?? []) : undefined,
+    publicDir: skillsConfig.publicDir,
+    maxPrivatePerAccount: skillsConfig.maxPrivatePerAccount,
+    placeholderResolver: scope => ({
+      VAULT_ROOT: "vault:/",
+      ...options.skillPlaceholderResolver?.(scope),
+    }),
+    now: () => getTime().now,
   });
 
   const assertConnectorsAccess = (session: import("./admission.ts").BotSessionActor) => {

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { ActivityIndicator, Modal, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 import {
   BOT_SKILL_MAX_CONTENT_BYTES,
@@ -49,6 +49,7 @@ export interface BotSkillsScreenProps {
   readonly canToggleForBot: boolean;
   readonly title?: string;
   readonly subtitle?: string;
+  readonly managedSkills?: ReactNode;
   readonly onClose: () => void;
   readonly onToast: (message: string, tone?: "info" | "success" | "warn" | "error") => void;
 }
@@ -69,6 +70,7 @@ export function BotSkillsScreen({
   canToggleForBot,
   title = "我的 Skills",
   subtitle,
+  managedSkills,
   onClose,
   onToast,
 }: BotSkillsScreenProps) {
@@ -346,6 +348,7 @@ export function BotSkillsScreen({
           ) : undefined
         }
       >
+        {visible ? managedSkills : null}
         {subtitle ? <Hint>{subtitle}</Hint> : null}
         <Hint>
           Skill 为只读声明式 Markdown 指南（≤ 16 KiB，禁止脚本执行）。模型在对话中只看目录摘要，需要时再按需读取正文。同名 slug 下你的私有 Skill 优先于节点公共 Skill。

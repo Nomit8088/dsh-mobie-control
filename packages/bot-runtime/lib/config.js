@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { normalizeConnectorHost, parseConnectorBaseUrl } from "./connector-http.js";
 import { cteamOpenApiSchema } from "./cteam-api.js";
-import { BOT_ALLOWED_ATTACHMENT_MIME_TYPES, BOT_DEFAULT_LIMITS, BOT_MEMORY_DEFAULT_LIMIT, BOT_MAX_GITLAB_INSTANCES, BOT_QUOTA_BOUNDS, BOT_SKILL_DEFAULT_MAX_PER_ACCOUNT, BOT_THREAD_MAX_PER_BOT, BotError, DEFAULT_BOT_ACCOUNT_QUOTAS, isBotNodeId, isPlatformAccountId, isPlatformBase64url, isPublicPlatformOrigin, parseBotModelMetadata, parseBotSocketUrl, } from "@dsh-mobile/protocol";
+import { BOT_ALLOWED_ATTACHMENT_MIME_TYPES, BOT_DEFAULT_LIMITS, BOT_MEMORY_DEFAULT_LIMIT, BOT_MAX_GITLAB_INSTANCES, BOT_QUOTA_BOUNDS, BOT_SKILL_DEFAULT_MAX_PER_ACCOUNT, BOT_THREAD_MAX_PER_BOT, BotError, DEFAULT_BOT_ACCOUNT_QUOTAS, isBotNodeId, isBotId, isSkillResourceId, isSkillResourceName, platformExact, isPlatformAccountId, isPlatformBase64url, isPublicPlatformOrigin, parseBotModelMetadata, parseBotSocketUrl, } from "@dsh-mobile/protocol";
 export const DEFAULT_MAX_DAILY_SEARCHES = DEFAULT_BOT_ACCOUNT_QUOTAS.maxDailySearches;
 export const DEFAULT_MAX_DAILY_BROWSER_PAGES = DEFAULT_BOT_ACCOUNT_QUOTAS.maxDailyBrowserPages;
 export const DEFAULT_BOT_ACTOR_QUOTAS = DEFAULT_BOT_ACCOUNT_QUOTAS;
@@ -356,6 +356,7 @@ export function resolveBotMemoryConfig(config) {
 export function resolveBotSkillsConfig(config) {
     const raw = config.skills ?? {};
     return {
+        ...(raw.managedSpaces !== undefined ? { managedSpaces: raw.managedSpaces } : {}),
         ...(raw.publicDir !== undefined ? { publicDir: raw.publicDir } : {}),
         maxPrivatePerAccount: raw.maxPrivatePerAccount ?? DEFAULT_BOT_SKILLS_CONFIG.maxPrivatePerAccount,
     };
@@ -501,6 +502,12 @@ export function validateBotRuntimeConfig(config) {
             throw new BotError("protocol/args-invalid", "skills config must be an object");
         }
         const s = resolveBotSkillsConfig(config);
+        if (s.managedSpaces !== undefined && (!Array.isArray(s.managedSpaces) || !s.managedSpaces.every(space => platformExact(space, {
+            accountId: isPlatformAccountId, botId: isBotId, spaceId: id => isSkillResourceId(id, "space"),
+            resources: ids => Array.isArray(ids) && ids.every(isSkillResourceName) && new Set(ids).size === ids.length,
+        })) || new Set(s.managedSpaces.map(space => `${space.accountId}:${space.botId}`)).size !== s.managedSpaces.length)) {
+            throw new BotError("protocol/args-invalid", "skills.managedSpaces requires one explicit space per account and Bot");
+        }
         if (s.publicDir !== undefined && (typeof s.publicDir !== "string" || s.publicDir.trim().length === 0)) {
             throw new BotError("protocol/args-invalid", "skills.publicDir must be a non-empty string when provided");
         }

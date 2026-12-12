@@ -11,6 +11,7 @@ import {
 import { consoleRelationships, relationshipControlPath, relationshipsPath } from './platform-console-relationships.ts';
 import { consoleAccountBots } from './platform-console-personal-bots.ts';
 import { consoleBots } from './platform-console-bots.ts';
+import { consoleSkills } from './platform-console-skills.ts';
 import { consoleNasDirectory } from './platform-console-nas.ts';
 import { PlatformBots, type SetAccountBotPolicyInput } from './platform-bots.ts';
 import { adminBotGroupDissolvePath, consoleBotGroupDissolvePath } from './platform-bot-groups.ts';
@@ -44,7 +45,7 @@ const review = (v: unknown): v is 'yes' | 'no' => v === 'yes' || v === 'no';
 const revision = (v: unknown): v is string => typeof v === 'string' && Number.isSafeInteger(Number(v)) && Number(v) >= 0 && v === String(Number(v));
 const positiveRevision = (v: unknown): v is string => revision(v) && v !== '0';
 const consolePages = new Set<string>([CONSOLE_ROUTES.overview, CONSOLE_ROUTES.trust, CONSOLE_ROUTES.users, CONSOLE_ROUTES.devices,
-  CONSOLE_ROUTES.instances, CONSOLE_ROUTES.bots, CONSOLE_ROUTES.nas, CONSOLE_ROUTES.operations, CONSOLE_ROUTES.audit]);
+  CONSOLE_ROUTES.instances, CONSOLE_ROUTES.bots, CONSOLE_ROUTES.skills, CONSOLE_ROUTES.nas, CONSOLE_ROUTES.operations, CONSOLE_ROUTES.audit]);
 const instanceDetail = /^\/console\/instances\/(h_[0-9a-f]{32})\/(?:(members|operations)|(resources)(?:\/(res_[A-Za-z0-9_-]{22}))?)$/;
 const instanceMembersReceipt = /^\/console\/instances\/(h_[0-9a-f]{32})\/members\/receipt\/(op_[A-Za-z0-9_-]{22})$/;
 const consoleDetail = /^\/console\/(users|devices|instances|operations|audit)\/([A-Za-z0-9_-]+)$/;
@@ -820,6 +821,7 @@ export class PlatformWeb {
     if (method === 'GET') {
       if (webhookPage) htmlResponse(res, 200, this.renderWebhooksPage(context, webhookEdit?.[1]));
       else if (path === PLATFORM_WEB_WEBHOOKS_PATH) jsonResponse(res, 200, this.webhooks.list(accountId));
+      else if (path === CONSOLE_ROUTES.skills) htmlResponse(res, 200, consoleSkills(context));
       else if (path === CONSOLE_ROUTES.trust) {
         requirePlatform(this.trust, 'resource/not-found');
         htmlResponse(res, 200, consoleTrust(context, this.trust.status()));

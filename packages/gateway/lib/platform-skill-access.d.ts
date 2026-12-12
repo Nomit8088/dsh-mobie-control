@@ -32,6 +32,15 @@ export declare function deliveryAuthority(store: ControlStore, target: SkillTarg
     policyRevision: number;
     expiresAt: number;
 };
+/**
+ * Stable part of an authority. Routine policy renewal changes `policyRevision` and `expiresAt` but must not
+ * revoke installed skills. Each permit still binds the live revision and expiry.
+ */
+export declare function deliveryBinding(store: ControlStore, target: SkillTarget, now: number): {
+    fingerprint: string | number | bigint | NodeJS.NonSharedUint8Array | null;
+    endpointEpoch: number;
+    grantEpoch: number;
+};
 export type SkillEndpoint = {
     hostId: string;
     keyFingerprint: string;

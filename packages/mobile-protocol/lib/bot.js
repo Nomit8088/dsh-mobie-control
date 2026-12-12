@@ -11,5 +11,6 @@ export * from "./bot-personal.js";
 export * from "./bot-memory.js";
 export * from "./bot-threads.js";
 export * from "./bot-skills.js";
+export * from "./bot-managed-skills.js";
 export * from "./bot-push.js";
 export { PLATFORM_CHALLENGE_LIFETIME_MS, PLATFORM_CLOCK_TOLERANCE_MS, PLATFORM_MAX_LIFETIME_MS } from "./platform.js";

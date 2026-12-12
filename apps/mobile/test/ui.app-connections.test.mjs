@@ -21,6 +21,7 @@ const modules = new Set([
   new URL("screens/bot-connector-types.ts", source).href,
   new URL("screens/connector-ui.tsx", source).href,
   new URL("screens/mcp-presets.ts", source).href,
+  new URL("screens/BotManagedSkills.tsx", source).href,
   new URL("screens/BotAppConnectionScreen.tsx", source).href,
   new URL("screens/BotCliConnectionScreen.tsx", source).href,
   new URL("screens/BotDshHostsScreen.tsx", source).href,
@@ -54,7 +55,7 @@ const mocks = {
   "Sheet.tsx": "export const SheetRow = 'SheetRow';",
   "icons.tsx": ["ChatBubbleIcon", "ChevronLeftIcon", "ClockIcon", "CloseIcon", "CodeBracketsIcon", "ConnectorsIcon", "FileIcon", "GlobeIcon", "MailIcon", "SearchIcon"]
     .map(name => `export const ${name} = '${name}';`).join("\n"),
-  "Primitives.tsx": `export const ActionButton = 'ActionButton', Card = 'Card', Hint = 'Hint', Pill = 'Pill'; export const text = () => ({});`,
+  "Primitives.tsx": `export const ActionButton = 'ActionButton', Card = 'Card', Badge = 'Badge', Hint = 'Hint', Pill = 'Pill'; export const text = () => ({});`,
   "tokens.ts": `export const metrics = { space:{ xs:4, sm:8, md:12, lg:16, xl:20, xxl:24 }, radius:{ card:12, capsule:28 } };
     export const useCodexColors = () => ({
       bg: '#FFFFFF', bgElevated: '#F7F7F8', bgRow: '#F4F4F5', bgPill: '#EDEDEE', border: '#E4E4E7', hairline: '#F0F0F1',
@@ -334,6 +335,7 @@ function fixture() {
     get, lookup, text, press, typeText, confirm, back, appState, flush,
     getAlert: () => alert,
     openSettings: target => { settingsTarget = target; settingsOpen = true; },
+    botStore,
     setDirectoryBots: bots => { directoryBots = bots; },
     setActiveBot: (target, context = fullContext()) => { active = target ? { ...target, context, connectionState: "connected" } : null; },
     setCliHandler: fn => { handleCli = fn; },
@@ -348,6 +350,35 @@ function fixture() {
     dispose: () => { closed = true; repaint(); delete globalThis.connectionTest; },
   };
 }
+
+test("managed skill switches are scoped to the explicitly selected Bot, never a borrowed channel", async () => {
+  const f = fixture();
+  try {
+    const spaceId = `space_${"1".repeat(32)}`;
+    const context = fullContext({ managedSkillSpaceId: spaceId });
+    const skill = { spaceId, skillId: `skill_${"a".repeat(32)}`, name: "Roadmap", slug: "plan", version: "2.0",
+      enabled: true, available: false, unavailableReason: "connector", revision: 7, requiredConnectors: ["gitlab"],
+      requiresSkills: [`skill_${"b".repeat(32)}`], resources: ["project.root"] };
+    const requests = [];
+    f.botStore.isCurrentManagedSkillConnection = c => c === context;
+    f.botStore.refreshManagedSkills = (c, change) => requests.push({ c, change });
+    f.setActiveBot({ ...research, managedSkills: { items: [skill], busy: false } }, context);
+    await f.flush();
+    assert.doesNotMatch(f.text(), /受管技能/);
+    assert.equal(requests.length, 0);
+    f.openSettings(research);
+    await f.flush();
+    await f.press("连接应用");
+    assert.match(f.text(), /Roadmap.*2.0.*所需应用未连接.*gitlab.*project.root.*依赖技能/);
+    const toggle = f.get("为 研究 Bot 启用受管技能 Roadmap plan");
+    assert.equal(toggle.value, true);
+    toggle.onValueChange(false);
+    assert.deepEqual(requests, [{ c: context, change: undefined }, { c: context, change: { skill, enabled: false } }]);
+    f.setActiveBot(support);
+    await f.flush();
+    assert.doesNotMatch(f.text(), /受管技能|Roadmap/);
+  } finally { f.dispose(); }
+});
 
 test("account-level connector hub hides Bot topology, lists Gmail/Drive/Calendar flat, and supports category filtering", async () => {
   const f = fixture();

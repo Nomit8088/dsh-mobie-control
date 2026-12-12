@@ -250,6 +250,7 @@ export const BOT_ERROR_DEFINITIONS = {
     "group/conflict": { retryable: false, message: "group revision or request conflicts" },
     "group/invite-invalid": { retryable: false, message: "group invitation is unavailable" },
     "group/owner-must-dissolve": { retryable: false, message: "the owner must dissolve the group to leave" },
+    "skill/conflict": { retryable: false, message: "managed skill settings changed; reload and try again" },
     "skill/limit-exceeded": { retryable: false, message: "maximum private skills reached for this account" },
     "skill/invalid": { retryable: false, message: "skill definition is invalid or contains disallowed content" },
     "connector/target-blocked": { retryable: false, message: "destination is blocked by connector network policy" },

@@ -113,6 +113,14 @@ import {
   parseBotSkillUpsertArgs,
 } from "./bot-skills.ts";
 import {
+  BOT_CAP_MANAGED_SKILLS,
+  type BotManagedSkillListArgs,
+  type BotManagedSkillSetArgs,
+  parseBotManagedSkillListArgs,
+  parseBotManagedSkillSetArgs,
+} from "./bot-managed-skills.ts";
+import { isSkillResourceId } from "./skill-resources.ts";
+import {
   BOT_CAP_GOOGLE_CONNECTION,
   type BotGoogleConnectionRequest,
   parseBotGoogleConnectionRequest,
@@ -381,6 +389,8 @@ export interface BotRpcArgsMap extends BotGroupRpcArgsMap {
   "bot/thread/update": BotThreadUpdateArgs;
   "bot/thread/clear": BotThreadClearArgs;
   "bot/thread/delete": BotThreadDeleteArgs;
+  "bot/skill/managed/list": BotManagedSkillListArgs;
+  "bot/skill/managed/set": BotManagedSkillSetArgs;
   "bot/skill/list": BotSkillListArgs;
   "bot/skill/get": BotSkillGetArgs;
   "bot/skill/upsert": BotSkillUpsertArgs;
@@ -434,6 +444,8 @@ export const BOT_RPC_METHODS: readonly BotRpcMethod[] = [
   "bot/thread/update",
   "bot/thread/clear",
   "bot/thread/delete",
+  "bot/skill/managed/list",
+  "bot/skill/managed/set",
   "bot/skill/list",
   "bot/skill/get",
   "bot/skill/upsert",
@@ -943,6 +955,7 @@ const checkBotContextV1: Check = v => {
     threadsSummary,
     agentProfile,
     skills,
+    managedSkillSpaceId,
     groups,
     groupSenderName,
     multiUserGroups,
@@ -966,6 +979,8 @@ const checkBotContextV1: Check = v => {
   if (Object.hasOwn(v, "memory") && (!context.negotiatedCaps.includes(BOT_CAP_MEMORY) || !isBotMemoryContext(memory))) return false;
   if (Object.hasOwn(v, "threadsSummary") && (!context.negotiatedCaps.includes(BOT_CAP_THREADS) || !isBotThreadsContext(threadsSummary))) return false;
   if (Object.hasOwn(v, "agentProfile") && (agentProfile !== true || !context.negotiatedCaps.includes(BOT_CAP_AGENT_PROFILE))) return false;
+  if (Object.hasOwn(v, "managedSkillSpaceId") && (!context.negotiatedCaps.includes(BOT_CAP_MANAGED_SKILLS)
+    || !isSkillResourceId(managedSkillSpaceId, "space") || context.botId === BOT_SHARED_GROUP_ANCHOR)) return false;
   if (Object.hasOwn(v, "skills") && (!context.negotiatedCaps.includes(BOT_CAP_SKILLS) || !isBotSkillsContext(skills))) return false;
   if (Object.hasOwn(v, "groups") && (!context.negotiatedCaps.includes(BOT_CAP_GROUPS) || !isBotGroupsContext(groups))) return false;
   if (Object.hasOwn(v, "groupSenderName") && (groupSenderName !== true || groups === undefined
@@ -1373,6 +1388,13 @@ export function parseBotRpcArgs(method: BotRpcMethod, rawArgs: unknown): unknown
     case "bot/thread/delete": {
       const parsed = parseBotThreadDeleteArgs(args);
       if (!parsed) throw new BotError("protocol/args-invalid", "invalid bot/thread/delete args");
+      return parsed;
+    }
+
+    case "bot/skill/managed/list":
+    case "bot/skill/managed/set": {
+      const parsed = method === "bot/skill/managed/list" ? parseBotManagedSkillListArgs(args) : parseBotManagedSkillSetArgs(args);
+      if (!parsed) throw new BotError("protocol/args-invalid", `invalid ${method} args`);
       return parsed;
     }
 

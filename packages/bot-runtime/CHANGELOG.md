@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- 增加[受管技能](../../docs/bot/architecture.md#受管技能)。节点按已配置的账号、Bot 与空间接收 Gateway 签名分发，向本人提供独立的查询和开关修订。模型目录及按需读取复核当前授权、依赖、连接器与资源，原公共、手工和 Obsidian 数据保持独立。
+
 - 为已授权的管理员 Bot 增加 [Mac 专属 Chrome](../../docs/bot/mac-computer.md#专属-chrome)。支持按话题操作网页、单次确认高影响动作、手机切源接管和取消。原生 Helper 不再复用未登记的应用窗口，更新时需同步编译安装 Helper。
 
 - 使用更新后的共享头像契约处理奶龙、Gemini、Grok 与呆猫预设。个人 Bot 的节点同步和群聊头像字段接受新增取值。[升级兼容](../../docs/shared/compatibility.md#宿主能力与可选扩展)

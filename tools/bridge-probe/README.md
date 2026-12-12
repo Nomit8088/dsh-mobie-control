@@ -15,6 +15,10 @@ node --test tools/bridge-probe/phase-*.test.mjs
 node --test tools/bridge-probe/phase-c-fixed-owner-integration.test.mjs
 ```
 
+### 端侧技能安装
+
+[安装联调](p1e-skill-install.test.mjs)同样由 `pnpm test:bridge:probe` 执行，需要先构建 Bot Runtime 的 `lib`（`pnpm verify` 已包含）。Gateway 使用临时 SQLite、密钥、自签证书和随机端口的 HTTPS。两台虚构主机走 Bridge 的资源通道和 `startHostSkills`，一个虚构节点走 Bot Runtime 的投影与授权。DSH 注册表和 Agent 列表是内存夹具，本地策略直接注入。合成技能名只是测试数据，不读取本机同名技能。覆盖多块下载、重复块、断点、篡改、错误密钥、过期许可、忙碌与未知忙闲、重新发现失败、回报丢失、重启恢复、各阶段撤权、例行策略续期、精确依赖和未协商 `resources/v1` 的旧端。
+
 > 已移除随 `mobile/v2` 废弃的独立探针脚本（原 `bridge-probe.mjs`、`admin-api-check.mjs`、`admin-page-render.mjs`、`pairing-fixture.mjs`）。
 > 下文 `## 测试实例说明` 中若有提及，均只针对当前宿主夹具规则。
 

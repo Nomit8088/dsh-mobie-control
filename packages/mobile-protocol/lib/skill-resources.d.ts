@@ -52,6 +52,7 @@ export interface SkillManifest extends SkillMetadata {
     modelInvocable: boolean;
     files: SkillFile[];
 }
+export declare function isSkillResourceName(v: unknown): v is string;
 export declare function isSkillGrant(v: unknown): v is SkillGrant;
 export declare function isSkillTarget(v: unknown): v is SkillTarget;
 export declare function isSkillNew(v: unknown): v is SkillNew;
@@ -180,10 +181,12 @@ export interface SkillRequestMap {
     remove: Edit & Removal & {
         confirmationId: string;
     };
+    /** `inspectDeliveryId` re-authorizes one known delivery, including an applied one, without moving the cursor. */
     plan: {
         targetId: string;
         sinceRevision: number;
         limit?: number;
+        inspectDeliveryId?: string;
     };
     download: {
         deliveryId: string;
@@ -222,6 +225,25 @@ export interface SkillSummary extends SkillMetadata {
     currentReleaseId?: string;
     upstreamId?: string;
     baseReleaseId?: string;
+    currentVersion?: string;
+    /** Maintainers only. */
+    grants?: SkillGrant[];
+    /** Maintainers see every target. Other readers see only their own. */
+    targets?: SkillTarget[];
+    installs?: SkillInstallStatus[];
+}
+export type SkillInstallState = 'pending' | 'deferred' | 'applied' | 'failed' | 'unknown' | 'revoked' | 'conflict';
+export interface SkillInstallStatus {
+    target: SkillTarget;
+    desiredReleaseId: string;
+    desiredRevision: number;
+    desiredVersion: string;
+    state: SkillInstallState;
+    appliedReleaseId?: string;
+    appliedVersion?: string;
+    appliedRevision?: number;
+    observedDigest?: string;
+    error?: string;
 }
 export interface SkillDiff {
     files: {
@@ -300,6 +322,7 @@ export interface SkillResponseMap {
         releases?: Extract<SkillSigned, {
             purpose: 'skill-release';
         }>[];
+        inspection?: SkillInspection;
     };
     download: {
         bytes: string;
@@ -307,6 +330,11 @@ export interface SkillResponseMap {
     };
     report: Revision;
     status: SkillStatus;
+}
+/** Returned only for `inspectDeliveryId`. Authenticated, unsigned. Signatures still bind the artifact and target. */
+export interface SkillInspection {
+    ownerKind: SkillOwnerKind;
+    state: 'pending' | 'deferred' | 'applied' | 'failed' | 'unknown';
 }
 export type SkillReceipt = {
     [M in SkillWriteMethod]: {

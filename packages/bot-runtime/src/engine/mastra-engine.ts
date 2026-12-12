@@ -1994,7 +1994,7 @@ export class MastraEngine implements BotEngine {
       };
       const skillPermCtx = groupPrivacy
         ? groupPrivacy.privateSkills
-          ? { ...input.skillPermissionContext, ...defaultSkillContext }
+          ? { ...input.skillPermissionContext, ...defaultSkillContext, managedSkillSpaceId: undefined }
           : { ...defaultSkillContext, publicOnly: true }
         : input.skillPermissionContext ?? defaultSkillContext;
       const readMemory = !groupPrivacy || (groupPrivacy.personalMemory && memoryEnabled);

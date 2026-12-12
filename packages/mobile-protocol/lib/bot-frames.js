@@ -4,6 +4,8 @@ import { parseBotPersonalSettingsSetArgs, } from "./bot-personal.js";
 import { BOT_CAP_MEMORY, isBotMemoryChangeEvents, isBotMemoryContext, parseBotMemoryClearArgs, parseBotMemoryDeleteArgs, parseBotMemoryListArgs, parseBotMemorySearchArgs, parseBotMemoryUpsertArgs, } from "./bot-memory.js";
 import { BOT_CAP_THREADS, isBotThreadSuggestion, isBotThreadsContext, parseBotThreadClearArgs, parseBotThreadCreateArgs, parseBotThreadDeleteArgs, parseBotThreadListArgs, parseBotThreadUpdateArgs, } from "./bot-threads.js";
 import { BOT_CAP_SKILLS, isBotSkillsContext, parseBotSkillDeleteArgs, parseBotSkillGetArgs, parseBotSkillListArgs, parseBotSkillUpsertArgs, } from "./bot-skills.js";
+import { BOT_CAP_MANAGED_SKILLS, parseBotManagedSkillListArgs, parseBotManagedSkillSetArgs, } from "./bot-managed-skills.js";
+import { isSkillResourceId } from "./skill-resources.js";
 import { BOT_CAP_GOOGLE_CONNECTION, parseBotGoogleConnectionRequest, } from "./bot-google.js";
 import { BOT_CAP_CLI_CONNECTORS, isBotCliConnectorsContext, parseBotCliConnectionRequest, } from "./bot-cli-connectors.js";
 import { BOT_CAP_MCP_CONNECTIONS, isBotMcpConnectionsContext, parseBotMcpConnectionRequest, } from "./bot-mcp.js";
@@ -38,6 +40,8 @@ export const BOT_RPC_METHODS = [
     "bot/thread/update",
     "bot/thread/clear",
     "bot/thread/delete",
+    "bot/skill/managed/list",
+    "bot/skill/managed/set",
     "bot/skill/list",
     "bot/skill/get",
     "bot/skill/upsert",
@@ -330,7 +334,7 @@ const checkBotChatFeatures = v => platformExact(v, {
 const checkBotContextV1 = v => {
     if (!isPlainRecord(v))
         return false;
-    const { modelEfforts, selectedReasoningEffort, modelOptions, googleConnection, cliConnectors, mcpConnections, mailConnection, gitlabConnection, cteamConnection, obsidianConnection, dshDispatch, computer, chatFeatures, turnStatus, recentHistory, turnSources, memory, threadsSummary, agentProfile, skills, groups, groupSenderName, multiUserGroups, ...rest } = v;
+    const { modelEfforts, selectedReasoningEffort, modelOptions, googleConnection, cliConnectors, mcpConnections, mailConnection, gitlabConnection, cteamConnection, obsidianConnection, dshDispatch, computer, chatFeatures, turnStatus, recentHistory, turnSources, memory, threadsSummary, agentProfile, skills, managedSkillSpaceId, groups, groupSenderName, multiUserGroups, ...rest } = v;
     if (!checkBotContextBase(rest))
         return false;
     const context = rest;
@@ -365,6 +369,9 @@ const checkBotContextV1 = v => {
     if (Object.hasOwn(v, "threadsSummary") && (!context.negotiatedCaps.includes(BOT_CAP_THREADS) || !isBotThreadsContext(threadsSummary)))
         return false;
     if (Object.hasOwn(v, "agentProfile") && (agentProfile !== true || !context.negotiatedCaps.includes(BOT_CAP_AGENT_PROFILE)))
+        return false;
+    if (Object.hasOwn(v, "managedSkillSpaceId") && (!context.negotiatedCaps.includes(BOT_CAP_MANAGED_SKILLS)
+        || !isSkillResourceId(managedSkillSpaceId, "space") || context.botId === BOT_SHARED_GROUP_ANCHOR))
         return false;
     if (Object.hasOwn(v, "skills") && (!context.negotiatedCaps.includes(BOT_CAP_SKILLS) || !isBotSkillsContext(skills)))
         return false;
@@ -745,6 +752,13 @@ export function parseBotRpcArgs(method, rawArgs) {
             const parsed = parseBotThreadDeleteArgs(args);
             if (!parsed)
                 throw new BotError("protocol/args-invalid", "invalid bot/thread/delete args");
+            return parsed;
+        }
+        case "bot/skill/managed/list":
+        case "bot/skill/managed/set": {
+            const parsed = method === "bot/skill/managed/list" ? parseBotManagedSkillListArgs(args) : parseBotManagedSkillSetArgs(args);
+            if (!parsed)
+                throw new BotError("protocol/args-invalid", `invalid ${method} args`);
             return parsed;
         }
         case "bot/skill/list": {

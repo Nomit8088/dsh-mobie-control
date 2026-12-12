@@ -39,6 +39,12 @@ export class BotSkillStore {
     constructor(db) {
         this.#db = db;
         this.#db.exec(`
+      CREATE TABLE IF NOT EXISTS managed_skill_choices (
+        account_id TEXT NOT NULL, bot_id TEXT NOT NULL, space_id TEXT NOT NULL,
+        slug TEXT NOT NULL, skill_id TEXT NOT NULL, enabled INTEGER NOT NULL, revision INTEGER NOT NULL,
+        PRIMARY KEY (account_id, bot_id, space_id, skill_id),
+        UNIQUE (account_id, bot_id, space_id, slug)
+      );
       CREATE TABLE IF NOT EXISTS account_skills (
         skill_id TEXT PRIMARY KEY,
         account_id TEXT NOT NULL,
@@ -71,6 +77,24 @@ export class BotSkillStore {
             this.#db.exec("ROLLBACK;");
             throw error;
         }
+    }
+    managedChoices(space) {
+        const rows = this.#db.prepare(`SELECT slug, skill_id, enabled, revision FROM managed_skill_choices
+      WHERE account_id=? AND bot_id=? AND space_id=?`).all(space.accountId, space.botId, space.spaceId);
+        return new Map(rows.map(row => {
+            const slug = String(row.slug);
+            return [slug, { slug, skillId: String(row.skill_id), enabled: !!row.enabled, revision: Number(row.revision) }];
+        }));
+    }
+    setManagedChoice(space, choice) {
+        this.runTransaction(() => {
+            const previous = this.managedChoices(space).get(choice.slug);
+            if ((previous?.revision ?? 0) !== choice.revision)
+                throw new BotError("skill/conflict");
+            this.#db.prepare(`INSERT OR REPLACE INTO managed_skill_choices
+        (account_id,bot_id,space_id,slug,skill_id,enabled,revision) VALUES (?,?,?,?,?,?,?)`)
+                .run(space.accountId, space.botId, space.spaceId, choice.slug, choice.skillId, Number(choice.enabled), choice.revision + 1);
+        });
     }
     listByAccount(accountId) {
         const rows = this.#db

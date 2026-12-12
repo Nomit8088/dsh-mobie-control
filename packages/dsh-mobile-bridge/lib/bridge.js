@@ -54,6 +54,7 @@ import { MobileTransport } from "./transport.js";
 import { botDshEndpointFor, BotDshTransport } from "./bot-dsh-transport.js";
 import { sha256Hex } from "./platform-http.js";
 import { PlatformPlane } from "./platform-plane.js";
+import { startHostSkills } from "./platform-skills.js";
 import { PlatformNasFiles } from "./platform-nas.js";
 import { PlatformSessionError, platformSessionHostRequestId } from "./platform-session-service.js";
 import { CAP_PLATFORM_SESSION_ACCESS, SESSION_ACCESS_REVOKED_EVENT, isPlatformBusinessOperationId, parseSessionAccessSetArgs } from "@dsh-mobile/protocol";
@@ -140,6 +141,7 @@ export class Bridge {
     commandCatalog;
     transport;
     platformPlane;
+    stopHostSkills;
     nas;
     admin;
     /** Bearer token guarding every /admin/* route (docs/shared/security.md). */
@@ -547,6 +549,9 @@ export class Bridge {
         this.pending = pending;
         const platformPlane = await this.startPlatformPlane();
         this.platformPlane = platformPlane;
+        if (platformPlane && this.config.platformControlEnabled !== false && this.config.platformSkillRoot) {
+            this.stopHostSkills = startHostSkills(this.ctx, platformPlane, this.config.platformSkillRoot, () => this.log('warn', 'managed skill synchronization unavailable'));
+        }
         if (platformPlane && this.config.platformPushEnabled === true && this.config.platformControlEnabled !== false) {
             this.push = platformPlane.createPushReporter(() => this.readyRegistrations(), (id) => pending?.reminderCurrent(id) === true, () => this.readyAccounts());
             this.push.start();
@@ -2168,6 +2173,7 @@ export class Bridge {
         this.notifications?.dispose();
         this.pendingFreshness?.disconnect();
         this.push?.dispose();
+        const skillsStopped = this.stopHostSkills?.().catch(() => undefined);
         this.deviceControl?.dispose();
         this.pending?.dispose();
         this.sessions?.dispose();
@@ -2175,6 +2181,7 @@ export class Bridge {
         // (3) flush/drain the platform plane: an in-flight durable commit/ACK round
         // finishes and the authority file is fsynced per commit (nothing buffered),
         // then (4) the listeners/transport are closed last.
+        await skillsStopped;
         await this.platformPlane?.stop().catch(() => undefined);
         this.platformPlane = undefined;
         await this.transport?.stop().catch(() => undefined);

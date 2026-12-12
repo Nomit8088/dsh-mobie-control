@@ -11,5 +11,6 @@ export * from "./bot-personal.ts";
 export * from "./bot-memory.ts";
 export * from "./bot-threads.ts";
 export * from "./bot-skills.ts";
+export * from "./bot-managed-skills.ts";
 export * from "./bot-push.ts";
 export { PLATFORM_CHALLENGE_LIFETIME_MS, PLATFORM_CLOCK_TOLERANCE_MS, PLATFORM_MAX_LIFETIME_MS } from "./platform.ts";

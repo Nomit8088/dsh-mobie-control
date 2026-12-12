@@ -56,6 +56,14 @@ export function deliveryAuthority(store, target, now) {
         : store.db.prepare('SELECT key_fingerprint AS fingerprint FROM platform_bot_nodes WHERE node_id=?').get(target.targetId);
     return { ...skillAuthority(store, target, now), fingerprint: endpoint?.fingerprint ?? null };
 }
+/**
+ * Stable part of an authority. Routine policy renewal changes `policyRevision` and `expiresAt` but must not
+ * revoke installed skills. Each permit still binds the live revision and expiry.
+ */
+export function deliveryBinding(store, target, now) {
+    const { policyRevision, expiresAt, ...binding } = deliveryAuthority(store, target, now);
+    return binding;
+}
 /** Compare current database grants with what the authenticated endpoint actually applied. */
 export function skillProjection(store, actor, now) {
     if ('hostId' in actor) {

@@ -8,7 +8,7 @@ import type { CredentialIssue, PlatformAccount, PlatformPrincipal } from './plat
 export const CONSOLE_ROUTES = {
   home: '/', login: '/login', activate: '/activate', reset: '/reset', logout: '/logout',
   overview: '/console', relationships: '/console/relationships', users: '/console/users', devices: '/console/devices',
-  instances: '/console/instances', bots: '/console/bots', nas: '/console/nas', operations: '/console/operations',
+  instances: '/console/instances', bots: '/console/bots', skills: '/console/skills', nas: '/console/nas', operations: '/console/operations',
   audit: '/console/audit', me: '/me', releases: '/console/releases', versions: '/console/versions',
   myVersions: '/me/versions', myWebhooks: '/me/webhooks', control: '/admin/control',
   changeProfile: '/me/profile', changePassword: '/me/password', createAccount: '/admin/users/create',
@@ -81,6 +81,7 @@ const adminNavGroups: readonly NavGroup[] = [
   ['电脑与 AI 资产', [
     [routes.instances, 'DSH 电脑', 'computer'],
     [routes.bots, 'Bot 与节点', 'bot'],
+    [routes.skills, '技能中心', 'releases'],
     [routes.nas, 'NAS 共享目录', 'nas'],
   ]],
   ['系统运维', [

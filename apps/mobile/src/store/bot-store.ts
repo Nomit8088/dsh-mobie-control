@@ -33,6 +33,10 @@ import {
   BOT_CAP_REASONING,
   BOT_CAP_RECENT_HISTORY,
   BOT_CAP_SKILLS,
+  BOT_CAP_MANAGED_SKILLS,
+  type BotManagedSkillSummary,
+  parseBotManagedSkillListResponse,
+  parseBotManagedSkillSetResponse,
   BOT_CAP_THREADS,
   BOT_CAP_TURN_STATUS,
   BOT_REASONING_EFFORTS,
@@ -287,6 +291,11 @@ export interface ActiveBotSessionSnapshot {
   readonly offlineReadOnly: boolean;
   readonly offlineSavedAt: number | null;
   readonly context: BotContextV1 | null;
+  readonly managedSkills?: {
+    readonly items: readonly BotManagedSkillSummary[];
+    readonly busy: boolean;
+    readonly message?: string;
+  };
   readonly activeThreadId: string | null;
   readonly threads: readonly BotThreadSummary[];
   readonly threadsLoading: boolean;
@@ -695,6 +704,9 @@ export class BotStore {
   };
 
   private publish(next: BotStoreSnapshot): void {
+    if (next.active?.managedSkills && (next.active.connectionState !== "connected" || next.active.context !== this.snapshot.active?.context)) {
+      next = { ...next, active: { ...next.active, managedSkills: undefined } };
+    }
     this.snapshot = next;
     for (const listener of this.listeners) {
       try { listener(); } catch { /* UI observer */ }
@@ -3168,6 +3180,56 @@ export class BotStore {
         ? a
         : { ...a, undoneMemoryEventIds: [...a.undoneMemoryEventIds, event.eventId] },
     );
+  }
+
+  isCurrentManagedSkillConnection(context: BotContextV1): boolean {
+    return this.connection?.context === context && !!context.managedSkillSpaceId && context.skills?.enabled === true
+      && this.findPersonalBot(context.nodeId, context.botId)?.state === "ready"
+      && this.snapshot.active?.offlineReadOnly === false && this.isCurrentCapabilityConnection(BOT_CAP_MANAGED_SKILLS);
+  }
+
+  async refreshManagedSkills(context: BotContextV1, change?: { skill: BotManagedSkillSummary; enabled: boolean }): Promise<void> {
+    const conn = this.connection;
+    const state = this.snapshot.active?.managedSkills;
+    if (!conn || !this.isCurrentManagedSkillConnection(context) || state?.busy) return;
+    // Only the exact row shown on this connection can be submitted, once, with its displayed revision.
+    if (change && (!state?.items.includes(change.skill) || change.skill.enabled === change.enabled)) return;
+    const pending = { busy: true, items: change ? state!.items : [] };
+    this.updateActive(a => ({ ...a, managedSkills: pending }));
+    const current = () => this.snapshot.active?.managedSkills === pending && this.isCurrentManagedSkillConnection(context);
+    const finish = (items: readonly BotManagedSkillSummary[], message?: string) => {
+      if (current()) this.updateActive(a => ({ ...a, managedSkills: { items, busy: false, message } }));
+    };
+    let notice: string | undefined;
+    if (change) {
+      const { skill: { skillId, spaceId, revision }, enabled } = change;
+      try {
+        const raw = await conn.rpc("bot/skill/managed/set", { skillId, spaceId, enabled, expectedRevision: revision });
+        const saved = parseBotManagedSkillSetResponse(raw)?.skill;
+        if (!saved || saved.skillId !== skillId || saved.spaceId !== spaceId || saved.enabled !== enabled || saved.revision <= revision) {
+          notice = "未能确认保存结果，请核对当前开关。";
+        }
+      } catch (error) {
+        const code = error instanceof BotError ? error.code : null;
+        if (code === "permission/denied" || code === "capability/unavailable" || code === "auth/expired") {
+          return finish([], "授权已变化，请重新连接此 Bot。");
+        }
+        notice = code === "skill/conflict" ? "开关已在其他位置修改，请核对后再操作。"
+          : code === "skill/not-found" ? "此技能已不可用。" : "保存结果未知，请核对当前开关。";
+      }
+    }
+    // Changing one switch can also change dependency availability. Never retry a write.
+    if (!current()) return;
+    try {
+      const result = parseBotManagedSkillListResponse(await conn.rpc("bot/skill/managed/list", {}));
+      if (!result || result.skills.some(s => s.spaceId !== context.managedSkillSpaceId)) {
+        return finish([], "技能列表与当前空间不符或格式无效，请重新读取。");
+      }
+      finish(result.skills, notice);
+    } catch (error) {
+      const denied = error instanceof BotError && ["permission/denied", "auth/expired", "capability/unavailable"].includes(error.code);
+      finish([], denied ? "授权已变化，请重新连接此 Bot。" : `${notice ?? ""}未能读取技能，请刷新。`);
+    }
   }
 
   async listSkills(includePublic = true, signal?: AbortSignal): Promise<BotSkillListResponse> {

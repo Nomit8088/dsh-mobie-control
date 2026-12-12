@@ -50,6 +50,9 @@ const metadata = { slug: isBotSkillSlug, name: isBotSkillName, description: isBo
 const skillId = id('skill'), releaseId = id('release'), candidateId = id('candidate'), deliveryId = id('delivery');
 const uploadId = id('upload'), confirmationId = id('confirmation'), operationId = id('operation');
 const versionId: Check = v => releaseId(v) || candidateId(v);
+export function isSkillResourceName(v: unknown): v is string {
+  return typeof v === 'string' && /^[a-zA-Z][\w-]*(\.[a-zA-Z][\w-]*)*$/.test(v);
+}
 const unique = (check: Check, key: (item: unknown) => unknown = x => x, min = 0): Check => v =>
   Array.isArray(v) && v.length >= min && v.every(item => check(item)) && new Set(v.map(key)).size === v.length;
 
@@ -94,7 +97,7 @@ function files(v: unknown): boolean {
 }
 const manifestFields: Record<string, Check> = { ...metadata, schema: x => x === 1, version: isSkillVersion,
     executors: unique(oneOf('bot', 'dsh'), undefined, 1), requiredConnectors: isBotSkillRequiredConnectors,
-    requiresSkills: unique(skillId), resources: unique(x => typeof x === 'string' && /^[a-zA-Z][\w-]*(\.[a-zA-Z][\w-]*)*$/.test(x)),
+    requiresSkills: unique(skillId), resources: unique(isSkillResourceName),
     platforms: unique(oneOf('windows', 'darwin', 'linux'), undefined, 1), modelInvocable: bool };
 export function isSkillManifest(v: unknown): v is SkillManifest {
   return platformParseData(v, value => platformExact(value, { ...manifestFields, files })) !== null;
@@ -158,7 +161,8 @@ export interface SkillRequestMap {
   fork: Edit & { skillId: string; releaseId: string };
   rollback: Edit & { skillId: string; releaseId: string; confirmationId: string };
   remove: Edit & Removal & { confirmationId: string };
-  plan: { targetId: string; sinceRevision: number; limit?: number };
+  /** `inspectDeliveryId` re-authorizes one known delivery, including an applied one, without moving the cursor. */
+  plan: { targetId: string; sinceRevision: number; limit?: number; inspectDeliveryId?: string };
   download: { deliveryId: string; releaseId: string; offset: number; length: number };
   report: SkillReport;
   status: { method: SkillWriteMethod; operationId: string };
@@ -223,7 +227,7 @@ const checks: Record<SkillMethod, (v: Record<string, unknown>, channel: SkillCha
   fork: v => platformExact(v, { ...edit, skillId, releaseId }),
   rollback: v => platformExact(v, { ...edit, skillId, releaseId, confirmationId }),
   remove: v => removal(v, { ...edit, confirmationId }),
-  plan: (v, channel) => platformExact(v, { targetId: channel === 'node' ? isBotNodeId : hostId, sinceRevision: platformInteger, ...optional(v, { limit: x => positive(x) && Number(x) <= 20 }) }),
+  plan: (v, channel) => platformExact(v, { targetId: channel === 'node' ? isBotNodeId : hostId, sinceRevision: platformInteger, ...optional(v, { limit: x => positive(x) && Number(x) <= 20, inspectDeliveryId: deliveryId }) }),
   download: v => platformExact(v, { deliveryId, releaseId, offset: platformInteger, length: x => positive(x) && Number(x) <= SKILL_MAX_CHUNK_BYTES }),
   report: isSkillReport,
   status: (v, channel) => platformExact(v, { method: x => isWrite(x) && SKILL_CHANNEL_METHODS[channel].includes(x), operationId }),
@@ -241,7 +245,16 @@ export function isSkillRequest<M extends SkillMethod>(channel: SkillChannel, met
 export interface SkillSummary extends SkillMetadata {
   ownerKind: SkillOwnerKind; ownerId: string; skillId: string; revision: number; publishMode: SkillPublishMode;
   role?: SkillRole; candidates?: { candidateId: string; state: 'pending' | 'conflict'; version: string; baseReleaseId?: string }[];
-  currentReleaseId?: string; upstreamId?: string; baseReleaseId?: string;
+  currentReleaseId?: string; upstreamId?: string; baseReleaseId?: string; currentVersion?: string;
+  /** Maintainers only. */
+  grants?: SkillGrant[];
+  /** Maintainers see every target. Other readers see only their own. */
+  targets?: SkillTarget[]; installs?: SkillInstallStatus[];
+}
+export type SkillInstallState = 'pending' | 'deferred' | 'applied' | 'failed' | 'unknown' | 'revoked' | 'conflict';
+export interface SkillInstallStatus {
+  target: SkillTarget; desiredReleaseId: string; desiredRevision: number; desiredVersion: string; state: SkillInstallState;
+  appliedReleaseId?: string; appliedVersion?: string; appliedRevision?: number; observedDigest?: string; error?: string;
 }
 export interface SkillDiff {
   files: { path: string; change: 'added' | 'modified' | 'removed' }[];
@@ -264,11 +277,14 @@ export interface SkillResponseMap {
   fork: Revision & { skillId: string; baseReleaseId: string };
   rollback: Revision;
   remove: Revision & { state: 'uninstalled' | 'retired' };
-  plan: { signedChanges: Exclude<SkillSigned, { purpose: 'skill-release' }>[]; nextRevision: number; resetRequired: boolean; hasMore?: boolean; releases?: Extract<SkillSigned, { purpose: 'skill-release' }>[] };
+  plan: { signedChanges: Exclude<SkillSigned, { purpose: 'skill-release' }>[]; nextRevision: number; resetRequired: boolean; hasMore?: boolean;
+    releases?: Extract<SkillSigned, { purpose: 'skill-release' }>[]; inspection?: SkillInspection };
   download: { bytes: string; eof: boolean };
   report: Revision;
   status: SkillStatus;
 }
+/** Returned only for `inspectDeliveryId`. Authenticated, unsigned. Signatures still bind the artifact and target. */
+export interface SkillInspection { ownerKind: SkillOwnerKind; state: 'pending' | 'deferred' | 'applied' | 'failed' | 'unknown' }
 export type SkillReceipt = { [M in SkillWriteMethod]: {
   method: M; operationId: string; parameterDigest: string; result: SkillResponseMap[M];
 } }[SkillWriteMethod];

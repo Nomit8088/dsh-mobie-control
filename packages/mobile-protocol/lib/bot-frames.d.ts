@@ -4,6 +4,7 @@ import { type BotPersonalSettingsSetArgs } from "./bot-personal.ts";
 import { type BotMemoryChangeEvent, type BotMemoryClearArgs, type BotMemoryDeleteArgs, type BotMemoryListArgs, type BotMemorySearchArgs, type BotMemoryUpsertArgs } from "./bot-memory.ts";
 import { type BotThreadClearArgs, type BotThreadCreateArgs, type BotThreadDeleteArgs, type BotThreadListArgs, type BotThreadSuggestion, type BotThreadUpdateArgs } from "./bot-threads.ts";
 import { type BotSkillDeleteArgs, type BotSkillGetArgs, type BotSkillListArgs, type BotSkillUpsertArgs } from "./bot-skills.ts";
+import { type BotManagedSkillListArgs, type BotManagedSkillSetArgs } from "./bot-managed-skills.ts";
 import { type BotGoogleConnectionRequest } from "./bot-google.ts";
 import { type BotCliConnectionRequest } from "./bot-cli-connectors.ts";
 import { type BotMcpConnectionRequest } from "./bot-mcp.ts";
@@ -185,6 +186,8 @@ export interface BotRpcArgsMap extends BotGroupRpcArgsMap {
     "bot/thread/update": BotThreadUpdateArgs;
     "bot/thread/clear": BotThreadClearArgs;
     "bot/thread/delete": BotThreadDeleteArgs;
+    "bot/skill/managed/list": BotManagedSkillListArgs;
+    "bot/skill/managed/set": BotManagedSkillSetArgs;
     "bot/skill/list": BotSkillListArgs;
     "bot/skill/get": BotSkillGetArgs;
     "bot/skill/upsert": BotSkillUpsertArgs;
