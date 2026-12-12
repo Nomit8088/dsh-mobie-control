@@ -8,6 +8,8 @@ Gateway 是独立的 Node.js + SQLite 服务。`platform-start` 运行账号、�
 
 Gateway 使用 Node.js 24 内置的 `node:sqlite`，依赖 `@dsh-mobile/protocol` 的编译产物。构建先编译 protocol，再生成 Gateway 的 `lib/*.js` 和 `lib/*.d.ts`。[构建与检查命令](../../docs/gateway/operations.md#构建与运行) · [库入口](src/index.ts) · [CLI](src/cli.ts)
 
+[Skill 元数据服务](src/platform-skills.ts)仅供内部调用。用 `node --test packages/gateway/test/platform-{skills,storage}.test.mjs` 在仓库根目录的 Bash 验证独立库与临时密钥。升级前查看[回退前检查](../../docs/gateway/operations.md#回退前检查)。
+
 ## 运行入口
 
 可选的 GitHub App 连接器支持账号级授权和逐 Bot 仓库访问。Gateway 持有加密凭据并校验设备证明、Bot 租约和访问范围。[连接器配置](../../docs/gateway/operations.md#github-连接器)

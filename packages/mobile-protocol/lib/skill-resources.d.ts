@@ -1,0 +1,302 @@
+import { type PlatformErrorCode } from './platform.ts';
+import type { SkillSigned } from './skill-sign.ts';
+export declare const CAP_RESOURCES_V1 = "resources/v1";
+export declare const SKILL_MAX_CHUNK_BYTES: number;
+export declare function supportsSkillResources(local: unknown, peer: unknown): boolean;
+export type SkillResourceKind = 'skill' | 'release' | 'candidate' | 'confirmation' | 'delivery' | 'upload' | 'operation' | 'space';
+export declare function isSkillResourceId(value: unknown, kind: SkillResourceKind): value is string;
+export declare function isSkillDigest(value: unknown): value is string;
+export declare function skillCanonicalDigest(value: unknown): string;
+export type SkillOwnerKind = 'builtin' | 'shared' | 'personal';
+export type SkillRole = 'use' | 'suggest' | 'maintain';
+export type SkillPublishMode = 'confirm' | 'auto';
+export interface SkillGrant {
+    subjectId: string;
+    role: SkillRole;
+    allowFork: boolean;
+}
+export type SkillTarget = {
+    targetKind: 'host';
+    targetId: string;
+    accountId: string;
+} | {
+    targetKind: 'node';
+    targetId: string;
+    accountId: string;
+    botId: string;
+    spaceId: string;
+};
+interface SkillMetadata {
+    slug: string;
+    name: string;
+    description: string;
+}
+export interface SkillNew extends SkillMetadata {
+    ownerKind: SkillOwnerKind;
+    ownerId: string;
+    targets: SkillTarget[];
+}
+export interface SkillFile {
+    path: string;
+    bytes: number;
+    digest: string;
+}
+export interface SkillManifest extends SkillMetadata {
+    schema: 1;
+    version: string;
+    executors: ('bot' | 'dsh')[];
+    requiredConnectors: string[];
+    requiresSkills: string[];
+    resources: string[];
+    platforms: ('windows' | 'darwin' | 'linux')[];
+    modelInvocable: boolean;
+    files: SkillFile[];
+}
+export declare function isSkillGrant(v: unknown): v is SkillGrant;
+export declare function isSkillTarget(v: unknown): v is SkillTarget;
+export declare function isSkillNew(v: unknown): v is SkillNew;
+export declare function isSkillVersion(v: unknown): v is string;
+export declare function isSkillManifest(v: unknown): v is SkillManifest;
+export interface SkillDependencyContext {
+    executor: SkillManifest['executors'][number];
+    platform: SkillManifest['platforms'][number];
+    invocation: 'user' | 'model';
+}
+/** Input is the current authorized selection for one target. A slug never substitutes for a missing ID. */
+export declare function resolveSkillDependencies(root: string, entries: readonly {
+    skillId: string;
+    manifest: SkillManifest;
+}[], ctx: SkillDependencyContext): {
+    skillIds: string[];
+    requiredConnectors: string[];
+    resources: string[];
+} | null;
+interface Write {
+    operationId: string;
+}
+interface Edit extends Write {
+    expectedRevision: number;
+}
+interface Configuration {
+    skillId: string;
+    grants: SkillGrant[];
+    targets: SkillTarget[];
+    publishMode: SkillPublishMode;
+}
+type Removal = {
+    skillId: string;
+} & ({
+    mode: 'local';
+    targetId: string;
+} | {
+    mode: 'retire';
+});
+type Preview = {
+    action: 'publish' | 'reject';
+    change: {
+        candidateId: string;
+    };
+} | {
+    action: 'configure';
+    change: Configuration;
+} | {
+    action: 'rollback';
+    change: {
+        skillId: string;
+        releaseId: string;
+    };
+} | {
+    action: 'remove';
+    change: Removal;
+};
+export type SkillReport = Write & {
+    deliveryId: string;
+    desiredRevision: number;
+} & ({
+    state: 'applied';
+    releaseId: string;
+    observedDigest: string;
+} | {
+    state: 'removed';
+} | {
+    state: 'failed';
+    error: string;
+    releaseId?: string;
+} | {
+    state: 'deferred' | 'unknown';
+    releaseId?: string;
+});
+export interface SkillRequestMap {
+    list: {
+        ownerKind?: SkillOwnerKind;
+        cursor?: string;
+        limit?: number;
+    };
+    diff: {
+        skillId: string;
+        fromId: string;
+        toId: string;
+    };
+    begin: Edit & {
+        totalBytes: number;
+        bundleDigest: string;
+    } & ({
+        skillId: string;
+    } | {
+        newSkill: SkillNew;
+    });
+    upload: Write & {
+        uploadId: string;
+        offset: number;
+        chunk: string;
+        chunkDigest: string;
+    };
+    candidate: Edit & {
+        baseReleaseId?: string;
+        uploadId: string;
+        manifest: SkillManifest;
+        manifestDigest: string;
+    };
+    preview: Edit & Preview;
+    review: Edit & {
+        candidateId: string;
+        action: 'publish' | 'reject';
+        changeDigest: string;
+        confirmationId?: string;
+    };
+    configure: Edit & Configuration & {
+        changeDigest: string;
+        confirmationId?: string;
+    };
+    fork: Edit & {
+        skillId: string;
+        releaseId: string;
+    };
+    rollback: Edit & {
+        skillId: string;
+        releaseId: string;
+        confirmationId: string;
+    };
+    remove: Edit & Removal & {
+        confirmationId: string;
+    };
+    plan: {
+        targetId: string;
+        sinceRevision: number;
+    };
+    download: {
+        deliveryId: string;
+        releaseId: string;
+        offset: number;
+        length: number;
+    };
+    report: SkillReport;
+    status: {
+        method: SkillWriteMethod;
+        operationId: string;
+    };
+}
+export type SkillMethod = keyof SkillRequestMap;
+export type SkillWriteMethod = Exclude<SkillMethod, 'list' | 'diff' | 'plan' | 'download' | 'status'>;
+export type SkillChannel = 'host' | 'node' | 'app' | 'admin';
+export declare const SKILL_CHANNEL_METHODS: Record<SkillChannel, readonly SkillMethod[]>;
+export declare function skillMethodForPath(channel: SkillChannel, path: string): SkillMethod | null;
+export declare function isSkillReport(value: unknown): value is SkillReport;
+/** Channel comes from the verified transport. Gateway must still check ownership, target and current ACL. */
+export declare function parseSkillRequest<M extends SkillMethod>(channel: SkillChannel, method: M, value: unknown): SkillRequestMap[M] | null;
+export declare function isSkillRequest<M extends SkillMethod>(channel: SkillChannel, method: M, value: unknown): value is SkillRequestMap[M];
+export interface SkillSummary extends SkillMetadata {
+    ownerKind: SkillOwnerKind;
+    ownerId: string;
+    skillId: string;
+    revision: number;
+    publishMode: SkillPublishMode;
+    currentReleaseId?: string;
+    upstreamId?: string;
+    baseReleaseId?: string;
+}
+export interface SkillDiff {
+    files: {
+        path: string;
+        change: 'added' | 'modified' | 'removed';
+    }[];
+    scopeChanges: ('grants' | 'targets' | 'dependencies' | 'publishMode' | 'executors' | 'resources' | 'scripts')[];
+}
+interface Revision {
+    revision: number;
+}
+export interface SkillResponseMap {
+    list: {
+        items: SkillSummary[];
+        nextCursor?: string;
+    };
+    diff: SkillDiff;
+    begin: Revision & {
+        uploadId: string;
+        maxChunkBytes: number;
+        expiresAt: number;
+    };
+    upload: Revision & {
+        nextOffset: number;
+    };
+    candidate: Revision & {
+        skillId: string;
+        candidateId: string;
+        state: 'pending' | 'conflict';
+    };
+    preview: Revision & {
+        changeDigest: string;
+        diff: SkillDiff;
+        confirmationId: string;
+        expiresAt: number;
+    };
+    review: Revision & ({
+        state: 'published';
+        releaseId: string;
+    } | {
+        state: 'rejected' | 'conflict';
+    });
+    configure: Revision;
+    fork: Revision & {
+        skillId: string;
+        baseReleaseId: string;
+    };
+    rollback: Revision;
+    remove: Revision & {
+        state: 'uninstalled' | 'retired';
+    };
+    plan: {
+        signedChanges: Exclude<SkillSigned, {
+            purpose: 'skill-release';
+        }>[];
+        nextRevision: number;
+        resetRequired: boolean;
+    };
+    download: {
+        bytes: string;
+        eof: boolean;
+    };
+    report: Revision;
+    status: SkillStatus;
+}
+export type SkillReceipt = {
+    [M in SkillWriteMethod]: {
+        method: M;
+        operationId: string;
+        parameterDigest: string;
+        result: SkillResponseMap[M];
+    };
+}[SkillWriteMethod];
+export type SkillErrorCode = PlatformErrorCode | 'scope/denied' | 'capability/unavailable' | 'target/changed' | 'result/unknown';
+export type SkillStatus = {
+    state: 'pending' | 'unknown' | 'cancelled';
+} | {
+    state: 'failed';
+    error: SkillErrorCode;
+} | {
+    state: 'succeeded';
+    receipt: SkillReceipt;
+};
+export declare function isSkillReceipt(value: unknown): value is SkillReceipt;
+export declare function isSkillStatus(value: unknown, request: SkillRequestMap['status']): value is SkillStatus;
+export {};

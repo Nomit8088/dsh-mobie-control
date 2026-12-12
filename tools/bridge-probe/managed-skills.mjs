@@ -11,6 +11,7 @@ const [, , option, root] = process.argv;
 assert.ok(option === '--runtime-root' && root, 'Expected --runtime-root <installed @deepseek-ai/dsh directory>');
 const manifest = async dir => JSON.parse(await readFile(join(dir, 'package.json'), 'utf8'));
 const host = await manifest(root);
+const usesInboxLog = host.version === '0.2.2-rc.4';
 assert.equal(host.name, '@deepseek-ai/dsh');
 const bridgeDir = new URL('../../packages/dsh-mobile-bridge/', import.meta.url);
 const bridgePackage = JSON.parse(await readFile(new URL('package.json', bridgeDir), 'utf8'));
@@ -45,6 +46,7 @@ const inbox = { nextTurn: [], nextStep: [] };
 const agent = { id: sessionId, session, status: 'idle', inbox, followup: message => inbox.nextTurn.push(message) };
 let live = false;
 const ctx = {
+  fiber: new Context().fiber,
   reflect: { provide() {} }, effect: callback => callback(), on() {}, plugin() {}, emit() {},
   get: name => name === 'skills' ? skills : undefined,
   typert: { resources: { register() {} }, lookups: { configure() {} }, contexts: { configureHost() {} } },
@@ -127,7 +129,11 @@ try {
   assert.deepEqual(await preStep(message), []);
   assert.deepEqual((await catalog.list({ sessionId }, signal)).skills, []);
 
-  // Replace only the Bridge cache. The controller sees the accepted RPC first in the queue, then in history.
+  // rc.4 indexes inbox insertion events. Earlier baselines must still dedupe the queue alone.
+  if (usesInboxLog) {
+    events.push({ type: 'agent/inbox/spliced', seq: 0, data: { inserted: [message] } });
+  }
+  // Replace only the Bridge cache. Verify dedupe with the queue evidence of the installed version.
   bridge.sessions.dispose();
   bridge.sessions = new SessionService(controller);
   assert.equal((await send(text)).value.accepted, true);
@@ -144,6 +150,13 @@ try {
     assert.equal((await send(historyAvailable ? 'changed' : text)).value.accepted, true);
     assert.equal(inbox.nextTurn.length, historyAvailable ? 0 : 1);
     if (historyAvailable) assert.equal(events[0].data.content[0].text, text);
+    if (!historyAvailable && usesInboxLog) {
+      // The synthetic followup left one queued message without any log entry.
+      bridge.sessions.dispose();
+      bridge.sessions = new SessionService(restarted);
+      assert.equal((await send(text)).value.accepted, true);
+      assert.equal(inbox.nextTurn.length, 2);
+    }
   }
 } finally {
   bridge.sessions.dispose();
@@ -152,5 +165,6 @@ console.log(JSON.stringify({ platform: process.platform, node: process.version, 
   fixture: 'in-memory agent, queue and events; no profile or model', coldAndLiveCatalog: true,
   modelDeniedUserEntry: true, agentGuardDeniedTool: true, preStepUsedToolGuard: false,
   botTextResolvedUserEntry: true, unregisteredEntryAbsent: true,
-  queueDedupe: true, sameIdChangedTextAcknowledgedWithoutEnqueue: true, requeuedWithoutHistory: true,
+  queueDedupe: !usesInboxLog, inboxSpliceDedupe: usesInboxLog ? true : 'not tested',
+  sameIdChangedTextAcknowledgedWithoutEnqueue: true, requeuedWithoutHistory: true,
   managedExecution: 'unproven' }, null, 2));

@@ -1,5 +1,5 @@
 import { createPublicKey, sign, verify } from 'node:crypto';
-import { BOT_PERSONAL_COMMAND_LIFETIME_MS, PLATFORM_CHALLENGE_LIFETIME_MS, authorizeTrustKey, botCanonicalJson, botPersonalCommandSigningBytes, botSignedLifetime, botSigningBytes, parseBotSigned, parsePlatformSigned, platformCanonicalJson, platformSignedLifetime, platformSigningBytes, trustDomainOf, verifyPlatformSigned, } from '@dsh-mobile/protocol';
+import { BOT_PERSONAL_COMMAND_LIFETIME_MS, PLATFORM_CHALLENGE_LIFETIME_MS, authorizeTrustKey, botCanonicalJson, botPersonalCommandSigningBytes, botSignedLifetime, botSigningBytes, parseBotSigned, parsePlatformSigned, platformCanonicalJson, platformSignedLifetime, platformSigningBytes, trustDomainOf, verifyPlatformSigned, skillSigningBytes, } from '@dsh-mobile/protocol';
 import { requirePlatform, sha256 } from "./platform-common.js";
 import { SigningUnavailableError, TrustAuthority } from "./trust-authority.js";
 const SPKI_ED25519 = Buffer.from('302a300506032b6570032100', 'hex');
@@ -44,6 +44,17 @@ export class PlatformSigning {
         const domain = trustDomainOf(purpose);
         requirePlatform(domain, 'request/invalid');
         return domain;
+    }
+    signSkill(body) {
+        return this.store.transaction(now => {
+            const lifetime = 'createdAt' in body.payload
+                ? { issuedAt: body.payload.createdAt, expiresAt: body.payload.createdAt } : body.payload;
+            requirePlatform(lifetime.issuedAt === now);
+            const key = this.trust.signingKey(this.domainOf(body.purpose), now, lifetime, body.purpose);
+            this.selfCheck(key.kid, body.purpose, lifetime, now);
+            const unsigned = { ...body, schemaVersion: 1, issuer: this.store.issuer, kid: key.kid };
+            return { ...unsigned, signature: sign(null, skillSigningBytes(unsigned), key.privateKey).toString('base64url') };
+        });
     }
     verifyBusinessLease(value, hostId) {
         return this.store.transaction(now => {

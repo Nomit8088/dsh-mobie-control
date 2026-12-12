@@ -1,0 +1,269 @@
+import assert from 'node:assert/strict';
+import { generateKeyPairSync, randomBytes } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { platformCanonicalJson, verifySkillDelivery, verifySkillRelease } from '@dsh-mobile/protocol';
+import { platformId, sha256 } from '../src/platform-common.ts';
+import { PlatformSigning, verifyEd25519 } from '../src/platform-signing.ts';
+import { PlatformStore } from '../src/platform-store.ts';
+import { PlatformSkills } from '../src/platform-skills.ts';
+
+const id = prefix => `${prefix}_${randomBytes(16).toString('hex')}`;
+const write = expectedRevision => ({ expectedRevision, operationId: id('operation') });
+const denied = { code: 'permission/denied' };
+const conflict = { code: 'revision/conflict' };
+const account = () => ({ accountId: platformId('acc_'), loginSessionId: platformId('login_') });
+const alice = account(), bob = account(), admin = account();
+const host = { targetKind: 'host', targetId: id('h'), accountId: alice.accountId };
+const other = { ...host, targetId: id('h') };
+const node = { targetKind: 'node', targetId: id('bn'), accountId: alice.accountId, botId: 'demo', spaceId: id('space') };
+const skill = (slug = 'review-commit', owner = alice, ownerKind = 'personal') => ({ slug, name: slug, description: 'fixture',
+  ownerId: ownerKind === 'builtin' ? 'platform' : owner.accountId, ownerKind, targets: [] });
+function artifact(slug, extra = {}) {
+  const entries = ['SKILL.md', 'manifest.yaml'];
+  if (slug === 'cw-design') entries.push('templates/design.md');
+  const files = entries.map(path => ({ path, digest: sha256(path), bytes: path.length }));
+  const manifest = { schema: 1, name: slug, slug, description: 'fixture', version: '1.0.0', executors: ['dsh'], platforms: ['darwin'],
+    requiredConnectors: ['dsh'], requiresSkills: [], resources: [], modelInvocable: true, files, ...extra };
+  const bytes = Buffer.from(platformCanonicalJson(manifest));
+  return { manifest, bundleDigest: sha256(bytes), bytes: bytes.length, treeDigest: sha256(platformCanonicalJson(files)) };
+}
+function fixture(t) {
+  const root = mkdtempSync(join(tmpdir(), 'cetus-skills-'));
+  const options = { dbPath: join(root, 'data/platform.sqlite'), witnessPath: join(root, 'witness.sqlite'), origin: 'https://fixture.example.com' };
+  const pem = generateKeyPairSync('ed25519').privateKey.export({ type: 'pkcs8', format: 'pem' });
+  const f = { open(initialize = false) {
+    f.store = new PlatformStore({ ...options, initialize });
+    f.signing = new PlatformSigning(f.store, pem);
+    f.signing.initialize();
+    f.skills = new PlatformSkills(f.store, f.signing);
+  } };
+  f.open(true);
+  t.after(() => { f.store.close(); rmSync(root, { recursive: true, force: true }); });
+  const db = f.store.db;
+  for (const actor of [alice, bob, admin]) {
+    db.prepare(`INSERT INTO platform_users VALUES (?,?,?,?,'active',1,1,'fixture',1,1)`).run(actor.accountId, actor.accountId, 'user', actor === admin ? 'admin' : 'user');
+    db.prepare(`INSERT INTO platform_login_sessions VALUES (?,?,'web',NULL,?,NULL,1,1,1,?,?,NULL)`).run(actor.loginSessionId, actor.accountId, actor.loginSessionId, Date.now()+600000, Date.now()+700000);
+  }
+  for (const { targetId, accountId } of [host, other]) {
+    db.prepare('INSERT INTO platform_control_hosts(host_id,entity) VALUES (?,?)').run(targetId, JSON.stringify({ approval: 'approved', status: 'enabled',
+      mode: 'exclusive', exclusiveOwnerAccountId: accountId, pendingModeOperationId: null, hostEpoch: 1, desiredRevision: 1, appliedRevision: 1, policyExpiresAt: Date.now()+600000 }));
+    db.prepare('INSERT INTO platform_fixed_claims VALUES (?,?,?,?,?,1)').run(targetId, targetId, accountId, targetId, admin.accountId);
+    db.prepare('INSERT INTO platform_control_members VALUES (?,?,?)').run(targetId, accountId, JSON.stringify({ status: 'enabled', membershipEpoch: 1 }));
+  }
+  db.prepare(`INSERT INTO platform_bot_nodes(node_id,public_key,key_fingerprint,transport,endpoint,display_name,approval,status,node_epoch,runtime_version,created_at,updated_at)
+    VALUES (?,'key','fingerprint','public-wss','wss://example.com','node','approved','enabled',1,'test',1,1)`).run(node.targetId);
+  db.prepare('UPDATE platform_bot_nodes SET desired_revision=1, applied_revision=1, policy_expires_at=?').run(Date.now()+600000);
+  for (const [owner, bot] of [[alice, 'demo'], [bob, 'second']]) {
+    db.prepare(`INSERT INTO platform_bot_account_policies VALUES (?,?,'enabled',1,1,'{}','[]',NULL,'{}',1,1)`).run(owner.accountId,node.targetId);
+    db.prepare(`INSERT INTO platform_bot_personal_items VALUES (?,?,?,'bot','icon','op','ready',1,1,1,1)`).run(node.targetId,bot,owner.accountId);
+    db.prepare(`INSERT INTO platform_bot_registrations VALUES (?,?,'bot','',NULL,'{}','[]','enabled',1,1,1)`).run(node.targetId,bot);
+    db.prepare(`INSERT INTO platform_bot_grants VALUES (?,?,?,'user','enabled',1,1,?,1)`).run(node.targetId,bot,owner.accountId,owner.accountId);
+  }
+  return f;
+}
+function confirmed(s, actor, change) {
+  const preview = s.preview(actor, { ...change, operationId: id('operation') });
+  return { ...change, confirmationId: preview.confirmationId, changeDigest: preview.changeDigest };
+}
+const config = (item, targets, grants = []) => ({ ...write(item.revision), skillId: item.skillId, action: 'configure', targets, grants, publishMode: 'confirm' });
+function publish(s, actor, item, pack) {
+  const candidate = s.candidate(actor, { ...write(item.revision), skillId: item.skillId, ...pack });
+  const review = confirmed(s, actor, { ...write(candidate.revision), skillId: item.skillId, candidateId: candidate.candidateId, action: 'publish' });
+  return s.commit(actor, review);
+}
+
+test('personal metadata and durable receipts are isolated by authenticated subject, login and parameters', t => {
+  const f = fixture(t), request = { ...write(0), newSkill: skill() };
+  const item = f.skills.create(alice, request);
+  f.store.close(); f.open();
+  const s = f.skills;
+  assert.deepEqual(s.create(alice, request), item);
+  assert.throws(() => s.create(alice, { ...request, newSkill: skill('other') }), { code: 'operation/conflict' });
+  assert.deepEqual(s.status(alice, 'create', request.operationId), item);
+  assert.equal(s.status(bob, 'create', request.operationId), null);
+  assert.equal(s.list(alice).length, 1);
+  for (const actor of [bob, admin]) {
+    assert.deepEqual(s.list(actor), []);
+    assert.throws(() => s.create(actor, request), denied);
+    assert.throws(() => s.candidate(actor, { ...write(1), skillId: item.skillId, ...artifact('review-commit') }), denied);
+  }
+  assert.throws(() => s.list({ ...alice, loginSessionId: bob.loginSessionId }), denied);
+  f.store.db.prepare('UPDATE platform_login_sessions SET revoked_at=1 WHERE login_session_id=?').run(alice.loginSessionId);
+  assert.throws(() => s.create(alice, request), denied);
+});
+
+test('exact confirmation, immutable evidence, target-specific signatures and report after restart', t => {
+  const f = fixture(t), s = f.skills;
+  const item = s.create(alice, { ...write(0), newSkill: skill() });
+  const pack = artifact('review-commit');
+  const release = publish(s, alice, item, pack);
+  const change = confirmed(s, alice, config(release, [host]));
+  assert.throws(() => s.commit(alice, { ...change, targets: [other] }), denied);
+  const result = s.commit(alice, change);
+  assert.deepEqual(s.commit(alice, change), result);
+  assert.throws(() => s.commit(alice, { ...change, operationId: id('operation') }));
+  const db = f.store.db;
+  assert.throws(() => db.exec("UPDATE platform_skill_releases SET version='2.0.0'"), /immutable/);
+  assert.throws(() => db.exec('DELETE FROM platform_skill_releases'), /immutable/);
+  const now = f.store.trustedNow();
+  const context = { issuer: f.store.issuer, keyset: f.signing.trust.currentKeyset(), verify: verifyEd25519, time: { now, lastTrustedNow: now, trusted: true } };
+  const evidence = JSON.parse(db.prepare('SELECT signature FROM platform_skill_releases').get().signature);
+  assert.ok(verifySkillRelease(evidence, context).ok);
+  const [delivery] = s.plan(host, 0);
+  const { grantEpoch, policyRevision, deliveryId, desiredRevision, releaseId } = delivery.payload;
+  assert.equal(releaseId, release.releaseId);
+  assert.ok(verifySkillDelivery(delivery, { ...context, target: host, grantEpoch, policyRevision }).ok);
+  assert.equal(verifySkillDelivery(delivery, { ...context, target: other, grantEpoch, policyRevision }).ok, false);
+  assert.deepEqual(s.plan(other, 0), []);
+  assert.deepEqual(s.plan(host, desiredRevision), []);
+  const report = { operationId: id('operation'), deliveryId, desiredRevision, releaseId, state: 'applied', observedDigest: pack.treeDigest };
+  assert.throws(() => s.report(other, report), denied);
+  assert.throws(() => s.report(host, { ...report, observedDigest: pack.bundleDigest }));
+  const receipt = s.report(host, report);
+  assert.equal(db.prepare('SELECT applied_release_id FROM platform_skill_installs').get().applied_release_id, releaseId);
+  f.store.close(); f.open();
+  assert.deepEqual(f.skills.report(host, report), receipt);
+  f.store.db.exec('UPDATE platform_control_members SET entity=\'{}\'');
+  assert.throws(() => f.skills.report(host, report), denied);
+  assert.throws(() => f.skills.plan(host, 0), denied);
+});
+
+test('shared access, upstream revocation and same-name host conflict do not replace a personal copy', t => {
+  const { skills: s } = fixture(t);
+  const shared = s.create(bob, { ...write(0), newSkill: skill('cw-design', bob, 'shared') });
+  const release = publish(s, bob, shared, artifact('cw-design', { requiredConnectors: ['dsh','cteam'] }));
+  const grant = { subjectId: alice.accountId, role: 'suggest', allowFork: true };
+  const visible = s.commit(bob, confirmed(s, bob, config(release, [], [grant])));
+  const fork = { ...write(visible.revision), skillId: shared.skillId, releaseId: release.releaseId };
+  const copy = s.fork(alice, fork);
+  assert.equal(copy.baseReleaseId, release.releaseId);
+  assert.equal(copy.upstreamId, shared.skillId);
+  assert.notEqual(copy.skillId, shared.skillId);
+  assert.throws(() => s.preview(alice, config(visible, [])), denied);
+  const mine = publish(s, alice, copy, { ...artifact('cw-design'), baseReleaseId: release.releaseId });
+  s.commit(alice, confirmed(s, alice, config(mine, [host])));
+  const elevated = s.commit(bob, confirmed(s, bob, config(visible, [], [{ ...grant, role: 'maintain' }])));
+  assert.throws(() => s.commit(alice, confirmed(s, alice, config(elevated, [host], [{ ...grant, role: 'maintain' }]))), conflict);
+  s.commit(bob, confirmed(s, bob, config(elevated, [])));
+  assert.throws(() => s.fork(alice, fork), denied);
+  assert.deepEqual(s.list(alice).map(row => row.skillId), [copy.skillId]);
+  assert.equal(s.plan(host, 0)[0].payload.skillId, copy.skillId);
+});
+
+test('node deliveries are scoped by owner, Bot and space, then fenced by grant epoch', t => {
+  const { skills: s, store } = fixture(t);
+  const item = s.create(alice, { ...write(0), newSkill: skill('grilling') });
+  const release = publish(s, alice, item, artifact('grilling', { executors: ['bot'], requiredConnectors: [] }));
+  for (const bad of [{ ...node, botId: 'second' }, { ...node, accountId: bob.accountId, botId: 'second' }]) {
+    assert.throws(() => s.commit(alice, confirmed(s, alice, config(release, [bad]))), denied);
+  }
+  s.commit(alice, confirmed(s, alice, config(release, [node])));
+  assert.equal(s.plan(node, 0).length, 1);
+  assert.deepEqual(s.plan({ ...node, spaceId: id('space') }, 0), []);
+  assert.deepEqual(s.plan({ ...node, accountId: bob.accountId, botId: 'second' }, 0), []);
+  store.db.exec('UPDATE platform_bot_grants SET grant_epoch=2');
+  assert.deepEqual(s.plan(node, 0), []);
+});
+
+test('builtin publication requires admin and concurrent candidates preserve stale baselines', t => {
+  const { skills: s } = fixture(t);
+  const create = { ...write(0), newSkill: skill('cw-dev-env', admin, 'builtin') };
+  assert.throws(() => s.create(alice, create), denied);
+  const item = s.create(admin, create);
+  const release = publish(s, admin, item, artifact('cw-dev-env'));
+  const stale = s.candidate(admin, { ...write(release.revision), skillId: item.skillId, ...artifact('cw-dev-env') });
+  assert.equal(stale.state, 'conflict');
+  assert.throws(() => s.preview(admin, { ...write(stale.revision), skillId: item.skillId, candidateId: stale.candidateId, action: 'publish' }), conflict);
+});
+
+test('App proofs cannot cross devices, revive an old confirmation or confer builtin maintenance', t => {
+  const { skills: s, store } = fixture(t);
+  const app = { ...account(), accountId: admin.accountId, deviceId: id('device'), registrationId: id('registration'), deviceKeyFingerprint: sha256('phone') };
+  const { accountId, loginSessionId, deviceId, registrationId, deviceKeyFingerprint } = app;
+  store.db.prepare(`INSERT INTO platform_login_sessions VALUES (?,?,'app',?,?,?,1,1,1,?,?,NULL)`)
+    .run(loginSessionId,accountId,deviceKeyFingerprint,loginSessionId,loginSessionId,Date.now()+600000,Date.now()+700000);
+  store.db.prepare(`INSERT INTO platform_control_phones(registration_id,account_id,device_id,status,entity) VALUES (?,?,?,'enabled',?)`)
+    .run(registrationId,accountId,deviceId,JSON.stringify({ status: 'enabled', approval: 'approved', registrationEpoch: 1, deviceKeyFingerprint }));
+  assert.throws(() => s.create(app, { ...write(0), newSkill: skill('demo', admin, 'builtin') }), denied);
+  const item = s.create(app, { ...write(0), newSkill: skill('demo', admin) });
+  const change = confirmed(s, app, config(item, []));
+  assert.throws(() => s.list({ ...app, deviceId: id('device') }), denied);
+  assert.throws(() => s.commit(admin, change), denied);
+  store.db.exec("UPDATE platform_control_phones SET entity=json_set(entity,'$.registrationEpoch',2)");
+  assert.throws(() => s.commit(app, change), denied);
+  store.db.exec("UPDATE platform_control_phones SET status='disabled'");
+  assert.throws(() => s.list(app), denied);
+});
+
+for (const [slug, dependency] of [['grill-me','grilling'], ['cw-bugfix','cw-dev-env']]) {
+  test(`${slug} requires the exact authorized ${dependency} on each target`, t => {
+    const { skills: s } = fixture(t);
+    const create = name => s.create(alice, { ...write(0), newSkill: skill(name) });
+    const dep = publish(s,alice,create(dependency),artifact(dependency));
+    const release = publish(s,alice,create(slug),artifact(slug,{ requiresSkills: [dep.skillId], modelInvocable: slug !== 'grill-me',
+      requiredConnectors: slug === 'cw-bugfix' ? ['dsh','cteam'] : ['dsh'] }));
+    assert.throws(() => s.commit(alice,confirmed(s,alice,config(release,[host]))),denied);
+    const installed = s.commit(alice,confirmed(s,alice,config(dep,[host,other])));
+    s.commit(alice,confirmed(s,alice,config(release,[host])));
+    const changes = s.plan(host,0).map(row => row.payload);
+    assert.deepEqual(changes.map(change => change.skillId), [dep.skillId,release.skillId]);
+    assert.deepEqual(changes.map(change => change.desiredRevision), [1,2]);
+    assert.equal(s.plan(other,0).length,1);
+    assert.equal(s.plan(host,1).length,1);
+    s.commit(alice,confirmed(s,alice,config(installed,[])));
+    assert.deepEqual(s.plan(host,0),[]);
+  });
+}
+
+test('mock package verifies bytes before report, stale and unknown results never cause automatic redispatch', t => {
+  const { skills: s, store, signing } = fixture(t);
+  const item = s.create(alice, { ...write(0), newSkill: skill() });
+  const pack = artifact('review-commit');
+  const bundle = Buffer.from(platformCanonicalJson(pack.manifest));
+  const release = publish(s,alice,item,pack);
+  const config1 = s.commit(alice,confirmed(s,alice,config(release,[host])));
+  const [signed] = s.plan(host,0);
+  const now = store.trustedNow();
+  function verifyMock(bytes) {
+    const result = verifySkillDelivery(signed,{ issuer: store.issuer, keyset: signing.trust.currentKeyset(), verify: verifyEd25519,
+      time: { now, lastTrustedNow: now, trusted: true }, target: host, grantEpoch: 1, policyRevision: 1 });
+    assert.ok(result.ok);
+    const d = result.value;
+    assert.equal(bytes.length,d.bytes);
+    assert.equal(sha256(bytes),d.bundleDigest);
+    const manifest = JSON.parse(bytes.toString());
+    assert.equal(sha256(platformCanonicalJson(manifest)),d.manifestDigest);
+    const files = manifest.files.map(({ path }) => ({ path, bytes: Buffer.byteLength(path), digest: sha256(Buffer.from(path)) }));
+    const observedDigest = sha256(platformCanonicalJson(files));
+    assert.equal(observedDigest,d.treeDigest);
+    return { deliveryId: d.deliveryId, desiredRevision: d.desiredRevision, releaseId: d.releaseId, observedDigest, state: 'applied', operationId: id('operation') };
+  }
+  assert.throws(() => verifyMock(Buffer.alloc(bundle.length)));
+  const report = verifyMock(bundle);
+  const unknown = { deliveryId: report.deliveryId, desiredRevision: report.desiredRevision, releaseId: report.releaseId, state: 'unknown', operationId: id('operation') };
+  s.report(host,unknown);
+  assert.deepEqual(s.plan(host,0),[]);
+  s.report(host,report);
+  assert.throws(() => s.report(host,{ ...report, observedDigest: sha256('wrong') }),{ code: 'operation/conflict' });
+  const next = publish(s,alice,config1,{ ...artifact('review-commit',{ version: '1.1.0' }), baseReleaseId: release.releaseId });
+  assert.equal(s.plan(host,0)[0].payload.releaseId,next.releaseId);
+  assert.throws(() => s.report(host,{ ...report, operationId: id('operation') }),denied);
+});
+
+test('role downgrade blocks maintenance receipts and fork permission is independent of role', t => {
+  const { skills: s, store } = fixture(t);
+  const item = s.create(bob, { ...write(0), newSkill: skill('cw-design', bob, 'shared') });
+  const release = publish(s,bob,item,artifact('cw-design'));
+  assert.throws(() => store.db.exec("UPDATE platform_skill_candidates SET manifest='{}'"), /immutable/);
+  const grant = { subjectId: alice.accountId, role: 'maintain', allowFork: false };
+  const shared = s.commit(bob,confirmed(s,bob,config(release,[],[grant])));
+  assert.throws(() => s.fork(alice,{ ...write(shared.revision), skillId: shared.skillId, releaseId: release.releaseId }),denied);
+  const change = config(shared,[host],[grant]);
+  assert.deepEqual(s.preview(alice,change).diff.scopeChanges,['targets']);
+  s.commit(bob,confirmed(s,bob,config(shared,[],[{ ...grant, role: 'use' }])));
+  assert.throws(() => s.preview(alice,change),denied);
+  assert.throws(() => s.status(alice,'preview',change.operationId),denied);
+});

@@ -18,6 +18,8 @@
 
 ## 宿主能力与可选扩展
 
+[Skill 资源契约](protocol.md#skill-资源契约)为可选扩展。未协商 `resources/v1` 时关闭相关操作，保持 `/mobile/bot-v1`、原节点挑战和既有策略字段不变。旧密钥集可读取，缺少对应新用途时拒绝资源签名。平台库迁移独立于能力协商，见[回退前检查](../gateway/operations.md#回退前检查)。
+
 Bridge 声明 DSH `>=0.2.1-rc.2 <0.3.0`。升级宿主时按[宿主实现事实](implementation-facts.md)与[平台准入](platform.md#生产准入与验收)检查实际服务、已加载产物和物理历史域。平台固定 owner 的 provider 适配按具体版本和运行产物验证，见[Bridge 开发](../bridge/development.md)。
 
 | 能力 | 缺失时的行为 |

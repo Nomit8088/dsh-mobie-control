@@ -3,7 +3,7 @@ import {
   BOT_PERSONAL_COMMAND_LIFETIME_MS, PLATFORM_CHALLENGE_LIFETIME_MS,
   authorizeTrustKey, botCanonicalJson, botPersonalCommandSigningBytes, botSignedLifetime, botSigningBytes,
   parseBotSigned, parsePlatformSigned, platformCanonicalJson, platformSignedLifetime, platformSigningBytes, trustDomainOf,
-  verifyPlatformSigned,
+  verifyPlatformSigned, skillSigningBytes, type SkillSigned, type SkillUnsigned,
   type BotLease, type BotLoginRevocation, type BotNodePolicySnapshot,
   type BotPersonalCommand, type BotPersonalSignedCommand, type BotSigned, type BotSignedPayloadMap, type BotUnsigned,
   type PlatformAudience, type PlatformPurpose, type PlatformSigned, type PlatformTimeRequest, type PlatformUnsigned, type PlatformVerify,
@@ -61,6 +61,18 @@ export class PlatformSigning {
     const domain = trustDomainOf(purpose);
     requirePlatform(domain, 'request/invalid');
     return domain;
+  }
+
+  signSkill(body: Omit<SkillUnsigned, 'issuer' | 'kid' | 'schemaVersion'>): SkillSigned {
+    return this.store.transaction(now => {
+      const lifetime = 'createdAt' in body.payload
+        ? { issuedAt: body.payload.createdAt, expiresAt: body.payload.createdAt } : body.payload;
+      requirePlatform(lifetime.issuedAt === now);
+      const key = this.trust.signingKey(this.domainOf(body.purpose), now, lifetime, body.purpose);
+      this.selfCheck(key.kid, body.purpose, lifetime, now);
+      const unsigned = { ...body, schemaVersion: 1, issuer: this.store.issuer, kid: key.kid } as SkillUnsigned;
+      return { ...unsigned, signature: sign(null, skillSigningBytes(unsigned), key.privateKey).toString('base64url') };
+    });
   }
 
   verifyBusinessLease(value: unknown, hostId: string): PlatformSigned<'business-lease'> {

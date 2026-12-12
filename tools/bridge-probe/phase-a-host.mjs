@@ -24,7 +24,7 @@ const controllerPath = artifact('dsh-api-session-controller');
 const queryPath = artifact('dsh-session-query');
 const { SessionController } = await import(pathToFileURL(controllerPath).href);
 const { SessionQueryEngine, SessionQueryError } = await import(pathToFileURL(queryPath).href);
-const { Service } = await import(pathToFileURL(artifact('cordis')).href);
+const { Context, Service } = await import(pathToFileURL(artifact('cordis')).href);
 const reportRoot = path.join(path.dirname(self), 'phase-a-host-runs');
 const workerDir = option('--crash-worker');
 function assertOwnPath(value) {
@@ -61,6 +61,7 @@ async function fixture(name, behavior = {}) {
   const services = new Map();
   const persistence = { async list() { return [...cold.values()].map(value => ({ header: value.header, formatStatus: 'current' })); } };
   const ctx = {
+    fiber: new Context().fiber,
     reflect: { provide(name, service) { services.set(name, service); } },
     get(name) { return services.get(name); },
     // Optional persistence injection is executed only against the synthetic corpus.

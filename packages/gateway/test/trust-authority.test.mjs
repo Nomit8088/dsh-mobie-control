@@ -96,7 +96,7 @@ test('schema 17 upgrades without changing the legacy DSH key descriptor or exist
   const migrated = new PlatformStore(f.options);
   t.after(() => migrated.close());
   assert.equal(migrated.issuer, oldConsumer.value.keyset.issuer);
-  assert.equal(migrated.db.prepare('PRAGMA user_version').get().user_version, 20);
+  assert.equal(migrated.db.prepare('PRAGMA user_version').get().user_version, 21);
   assert.equal(migrated.db.prepare('SELECT account_epoch FROM platform_users WHERE account_id=?').get(account).account_epoch, 4);
   assert.equal(migrated.db.prepare('SELECT count(*) AS total FROM platform_bot_host_grants').get().total, 0);
   const grantColumns = migrated.db.prepare('PRAGMA table_info(platform_bot_host_grants)').all();

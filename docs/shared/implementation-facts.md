@@ -18,6 +18,15 @@
 - [Bot 文本](../../packages/dsh-mobile-bridge/src/bridge.ts)经 `prompt` 进入收件箱时来源为 `user`，携带 `bot_dsh_` 开头的 `rpcId`。模型直接读取用户专用项被拒绝，但模拟用户调用在 `agent/pre-step` 生成了 `skill-invocation`，上述守卫调用次数没有增加。注销夹具项后目录和展开结果均为空。仅观察到指令展开，未运行模型或脚本。请求号用于关联，不能作为授权证明。
 - [SessionService](../../packages/dsh-mobile-bridge/src/sessions.ts) 合并在途请求，已受理摘要缓存 60 秒、最多 2000 条。缓存内同号异参返回 `session/request-id-conflict`。重建服务后，宿主检查队列或 `user/message` 的 `source.rpcId`。模拟恢复同号历史且文本不同时仍返回 `accepted`，没有再次入队。模拟两种证据都缺失时原请求再次入队。重建对象未覆盖真实日志落盘和崩溃恢复，业务去重仍需持久化摘要与执行回执。
 
+## Mac 上的宿主与消息受理
+
+2026-12-12（UTC+8），macOS `26.6.2` arm64，`master` / `9eca19c`。当前 Web 环境的 `DSH_INSTALL_DIR` 指向 Homebrew 前缀下 npm 安装的 `@deepseek-ai/dsh` `0.2.2-rc.4`，运行时 Node `26.13.1`。按[本机工具链](local-toolchain.md#通用工具链)另用 Node `24.22.3`、pnpm `11.7.0` 运行[多端调度基线](../../tools/bridge-probe/README.md#多端调度基线)，两个宿主脚本的 `--runtime-root` 均传 `"$DSH_INSTALL_DIR"`。
+
+- **Web 配置与来源**。profile 中 `@dsh-mobile/bridge` 链接本仓库 [Bridge 包](../../packages/dsh-mobile-bridge/package.json) `0.2.0`。从 profile 解析的 [Bridge](../../packages/dsh-mobile-bridge/lib/index.js) 和 [provider](../../packages/dsh-mobile-bridge/lib/platform-provider.js) 入口 SHA-256 前 16 位分别为 `cebf5f3b669099e6`、`7473e31b93bbe42b`。覆盖层启用 `mobile-platform-provider`，禁用独立的 `session-persistence-jsonl`。当前会话可见 [Bridge 手机发现工具](../../packages/dsh-mobile-bridge/src/device-control.ts)。无 Cordis Inspect，不能据此确认在用进程内的产物摘要、provider 身份或有效授权。
+- **独立加载**。从上述链接加载编译版 provider，在 Cordis `4.1.0` 新上下文和临时空目录绑定成功，列举为空，卸载后身份失效。绑定返回 Bridge `0.2.0`、JSONL `0.2.2-rc.4`，后端入口 SHA-256 前 16 位为 `69efef5f84dddf94`。另用 `DSH_PHASE_A_RUNTIME_ROOT="$DSH_INSTALL_DIR" node --test --test-isolation=none packages/dsh-mobile-bridge/test/platform-provider.test.mjs` 验证 [provider 源码](../../packages/dsh-mobile-bridge/test/platform-provider.test.mjs)，6/6 通过，无跳过。
+- **入口隔离**。[技能探针](../../tools/bridge-probe/managed-skills.mjs)加载同版控制器（`c6ce8f8014d943c8`）、Skill 和工具模块，以及仓库 `bridge.js`（`1a4a7f0c63e44a08`）与 `sessions.js`（`0fb79840b940a3c8`）。冷、热目录与注销行为同 Windows。工具守卫拒绝指定 Agent 的调用，Bot 文本仍以 `user` 进入并展开用户专用项，守卫未再次运行。`managedExecution` 仍为 `unproven`。
+- **受理差异**。两个宿主夹具初次均缺少控制器初始化所需的 `ctx.fiber.assertActive()`，补入独立 Cordis 上下文的 fiber 后，[创建探针](../../tools/bridge-probe/phase-a-host.mjs)从 0/18 恢复至 18/18。技能探针随后在旧队列断言得到 2 条而非 1 条。核对 `rc.4` 控制器的 `hasPromptRequest` 并分开复测，重建 Bridge 缓存后仅有内存队列时同号再次入队，补入 `agent/inbox/spliced` 的 `inserted` 证据后只保留 1 条。旧版本仍检查原队列断言。模拟重建两层服务时，恢复 `user/message` 后同号异文仍获受理且不再入队，无历史则再次入队。未模拟真实落盘时序，不能推断在用宿主已经重复执行。
+
 ## 审批、提问和 owner 会话
 
 Host approval / question 服务负责 pending 仲裁，Bridge 通过宿主内部 loopback 的 `$events` 注册远端 owner 参与仲裁。宿主的持久会话事件才提供已解决的证据。`$events` 取消消息可来自 claimant 手动响应、归属变化或失效；Bridge 先等待可靠投影或持久事件，再结算，无法确认时保留不确定状态。`open` 提问从待答仲裁回答，进入 `continued` 后使用 `userQuestions.answer`，同一个请求只在实际权威状态下回答。

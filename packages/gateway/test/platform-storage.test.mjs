@@ -151,6 +151,33 @@ for (const journal of ['rollback journal', 'live WAL', 'closed WAL']) {
   });
 }
 
+test('v20 without any skill tables migrates once, preserves identity and rejects incomplete v21', t => {
+  const { options } = fixture(t);
+  const initial = new PlatformStore({ ...options, initialize: true });
+  const issuer = initial.issuer;
+  const names = db => db.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name GLOB 'platform_skill*' ORDER BY name").all().map(r => r.name);
+  const tables = names(initial.db);
+  initial.close();
+  assert.ok(tables.includes('platform_skill_releases'));
+  withSqlite(options.dbPath, db => {
+    db.exec('PRAGMA foreign_keys=OFF');
+    for (const name of tables) db.exec(`DROP TABLE ${name}`);
+    db.exec('PRAGMA user_version=20');
+    assert.deepEqual(names(db), []);
+  });
+  for (let i = 0; i < 2; i++) {
+    const store = new PlatformStore(options);
+    try {
+      assert.equal(store.issuer, issuer);
+      assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 21);
+      assert.deepEqual(names(store.db), tables);
+      assert.deepEqual(store.db.prepare('PRAGMA foreign_key_check').all(), []);
+    } finally { store.close(); }
+  }
+  withSqlite(options.dbPath, db => db.exec('DROP TABLE platform_skill_operations'));
+  assert.throws(() => new PlatformStore({ ...options, initialize: true }), /unsupported or foreign/);
+});
+
 test('version 1 authority stores migrate the fixed-domain and version inventory schemas on open', async t => {
   const f = fixture(t);
   const store = new PlatformStore({ ...f.options, initialize: true });
@@ -177,7 +204,7 @@ test('version 1 authority stores migrate the fixed-domain and version inventory 
       version: Number(db.prepare('PRAGMA user_version').get()?.user_version),
       tables: db.prepare(`SELECT name FROM sqlite_schema WHERE type='table'
         AND (name LIKE 'platform_fixed_%' OR name LIKE 'platform_%_versions') ORDER BY name`).all().map(row => row.name),
-    })), { version: 20, tables: ['platform_app_versions', 'platform_fixed_claims', 'platform_fixed_hosts', 'platform_host_versions'] });
+    })), { version: 21, tables: ['platform_app_versions', 'platform_fixed_claims', 'platform_fixed_hosts', 'platform_host_versions'] });
   } finally { reopened.close(); }
 });
 
@@ -193,7 +220,7 @@ test('version 8 authority acquires empty push tables and retains the same author
   const migrated = new PlatformStore(f.options);
   try {
     assert.equal(migrated.issuer, issuer);
-    assert.equal(migrated.db.prepare('PRAGMA user_version').get().user_version, 20);
+    assert.equal(migrated.db.prepare('PRAGMA user_version').get().user_version, 21);
     assert.equal(migrated.db.prepare('SELECT count(*) AS n FROM platform_push_deliveries').get().n, 0);
     assert.equal(migrated.db.prepare('SELECT count(*) AS n FROM platform_push_channels').get().n, 0);
   } finally { migrated.close(); }
@@ -212,7 +239,7 @@ test('version 9 authorities migrate to the NAS catalog without importing grants'
   const migrated = new PlatformStore(f.options);
   try {
     assert.equal(migrated.issuer, issuer);
-    assert.equal(migrated.db.prepare('PRAGMA user_version').get().user_version, 20);
+    assert.equal(migrated.db.prepare('PRAGMA user_version').get().user_version, 21);
     for (const table of ['platform_nas_resources', 'platform_nas_paths', 'platform_nas_grants']) {
       assert.equal(migrated.db.prepare(`SELECT count(*) AS total FROM ${table}`).get().total, 0);
     }
@@ -231,7 +258,7 @@ test('version 10 authorities migrate to the webhook push tables cleanly', t => {
   const migrated = new PlatformStore(f.options);
   try {
     assert.equal(migrated.issuer, issuer);
-    assert.equal(migrated.db.prepare('PRAGMA user_version').get().user_version, 20);
+    assert.equal(migrated.db.prepare('PRAGMA user_version').get().user_version, 21);
     for (const table of ['platform_push_webhooks', 'platform_webhook_deliveries']) {
       assert.equal(migrated.db.prepare(`SELECT count(*) AS total FROM ${table}`).get().total, 0);
     }

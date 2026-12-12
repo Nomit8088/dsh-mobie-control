@@ -11,6 +11,12 @@
 
 实现见[公网 origin 与对象契约](../../packages/mobile-protocol/src/platform.ts)、[时间校验](../../packages/mobile-protocol/src/platform-time.ts)和 [Gateway HTTP](../../packages/gateway/src/platform-api.ts)。
 
+## Skill 元数据
+
+平台库 v21 新增归属、授权、上传占位、候选、不可变发布、确认、操作回执、定向分发和安装记录。见[迁移与回退](../gateway/operations.md#回退前检查)。[内部服务](../../packages/gateway/src/platform-skills.ts)在写事务中复核当前身份、授权与期望修订。相同主体、方法和操作号只接受相同规范参数，重开后仍能对账。确认绑定变更摘要和本人，五分钟内可消费一次。
+
+编辑修订归单个 Skill，目标流按主机或节点独立递增。主机同名只占一个位置，节点按账号、Bot、空间隔离。安装回报须匹配当前分发、期望修订、版本和实装树摘要。未知结果等待原操作补报，撤销目标后停止签发。当前只验证内存模拟包，尚无文件上传、卸载或回退处理。
+
 ## 签名信任与密钥轮换
 
 | 常量 | 值 | 含义 |
@@ -158,7 +164,7 @@ App 与 Bridge 从同一 HTTPS origin 的 `GET /api/v1/trust/push` 协商 `push/
 
 ## 应用连接器与节点边界
 
-当前 Gateway SQLite schema 为 17，账号级治理从 v16 引入。v17 移除了平台侧 GitHub App 连接接口（`/api/v1/app/connections`、`/api/v1/connectors/github/callback` 与 `/api/v1/bot-nodes/connections/search`）。连接器凭据、查询和执行由 Bot 节点负责。
+账号级治理从 Gateway SQLite schema 16 引入。v17 移除了平台侧 GitHub App 连接接口（`/api/v1/app/connections`、`/api/v1/connectors/github/callback` 与 `/api/v1/bot-nodes/connections/search`）。连接器凭据、查询和执行由 Bot 节点负责。
 
 Phase 2 扩展现有控制接口与签名策略。`GET/POST /api/v1/admin/bot-accounts/<accountId>` 和账号详情「Bot 权限」表单可设置两个可选布尔权限，经 `BotNodePolicySnapshot.accountPolicies[].permissions` 下发。缺失按关闭处理，Gateway 序列化时省略未开启项。节点上报至少一个 Phase 2 能力布尔字段后，Gateway 才向该节点签发已开启的新权限位，使旧节点继续收到可精确解析的签名策略。
 

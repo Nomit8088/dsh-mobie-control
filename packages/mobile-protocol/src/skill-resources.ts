@@ -1,0 +1,299 @@
+import { isBotId } from './bot-contracts.ts';
+import { isBotSkillDescription, isBotSkillName, isBotSkillRequiredConnectors, isBotSkillSlug } from './bot-skills.ts';
+import { isBotNodeId, isPlatformAccountId, isPlatformBase64url, platformExact, platformInteger,
+  PLATFORM_MAX_HTTP_BODY_BYTES, PLATFORM_ERROR_CODES, type PlatformErrorCode } from './platform.ts';
+import type { SkillSigned } from './skill-sign.ts';
+import { platformParseData } from './platform-data.ts';
+import { platformCanonicalJson } from './platform-sign.ts';
+import { trustSha256Hex } from './trust-keys.ts';
+import { utf8 } from './util.ts';
+
+export const CAP_RESOURCES_V1 = 'resources/v1';
+// 32 KiB becomes 43,691 base64url characters, leaving room for the signed HTTP envelope.
+export const SKILL_MAX_CHUNK_BYTES = 32 * 1024;
+export function supportsSkillResources(local: unknown, peer: unknown): boolean {
+  return [local, peer].every(caps => Array.isArray(caps) && caps.includes(CAP_RESOURCES_V1));
+}
+export type SkillResourceKind = 'skill' | 'release' | 'candidate' | 'confirmation' | 'delivery' | 'upload' | 'operation' | 'space';
+export function isSkillResourceId(value: unknown, kind: SkillResourceKind): value is string {
+  return typeof value === 'string' && value.startsWith(`${kind}_`) && /^[0-9a-f]{32}$/.test(value.slice(kind.length + 1));
+}
+export function isSkillDigest(value: unknown): value is string {
+  return typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
+}
+export function skillCanonicalDigest(value: unknown): string {
+  return trustSha256Hex(utf8(platformCanonicalJson(value)));
+}
+export type SkillOwnerKind = 'builtin' | 'shared' | 'personal';
+export type SkillRole = 'use' | 'suggest' | 'maintain';
+export type SkillPublishMode = 'confirm' | 'auto';
+export interface SkillGrant { subjectId: string; role: SkillRole; allowFork: boolean }
+export type SkillTarget = { targetKind: 'host'; targetId: string; accountId: string }
+  | { targetKind: 'node'; targetId: string; accountId: string; botId: string; spaceId: string };
+interface SkillMetadata { slug: string; name: string; description: string }
+export interface SkillNew extends SkillMetadata { ownerKind: SkillOwnerKind; ownerId: string; targets: SkillTarget[] }
+export interface SkillFile { path: string; bytes: number; digest: string }
+export interface SkillManifest extends SkillMetadata {
+  schema: 1; version: string; executors: ('bot' | 'dsh')[]; requiredConnectors: string[]; requiresSkills: string[];
+  resources: string[]; platforms: ('windows' | 'darwin' | 'linux')[]; modelInvocable: boolean; files: SkillFile[];
+}
+
+type Check = (v: unknown) => boolean;
+const oneOf = (...items: string[]): Check => v => typeof v === 'string' && items.includes(v);
+const id = (kind: SkillResourceKind): Check => v => isSkillResourceId(v, kind);
+const bool: Check = v => typeof v === 'boolean';
+const positive: Check = v => platformInteger(v) && Number(v) > 0;
+const hostId: Check = v => typeof v === 'string' && /^h_[0-9a-f]{32}$/.test(v);
+const targetId: Check = v => hostId(v) || isBotNodeId(v);
+const ownerKind = oneOf('builtin', 'shared', 'personal');
+const metadata = { slug: isBotSkillSlug, name: isBotSkillName, description: isBotSkillDescription };
+const skillId = id('skill'), releaseId = id('release'), candidateId = id('candidate'), deliveryId = id('delivery');
+const uploadId = id('upload'), confirmationId = id('confirmation'), operationId = id('operation');
+const versionId: Check = v => releaseId(v) || candidateId(v);
+const unique = (check: Check, key: (item: unknown) => unknown = x => x, min = 0): Check => v =>
+  Array.isArray(v) && v.length >= min && v.every(item => check(item)) && new Set(v.map(key)).size === v.length;
+
+export function isSkillGrant(v: unknown): v is SkillGrant {
+  return platformExact(v, { subjectId: isPlatformAccountId, role: oneOf('use', 'suggest', 'maintain'), allowFork: bool });
+}
+export function isSkillTarget(v: unknown): v is SkillTarget {
+  return platformExact(v, { targetKind: oneOf('host'), targetId: hostId, accountId: isPlatformAccountId })
+    || platformExact(v, { targetKind: oneOf('node'), targetId: isBotNodeId, accountId: isPlatformAccountId, botId: isBotId, spaceId: id('space') });
+}
+const targets = unique(isSkillTarget, platformCanonicalJson);
+export function isSkillNew(v: unknown): v is SkillNew {
+  return platformParseData(v, value => {
+    const s = value as SkillNew;
+    return platformExact(value, { ...metadata, ownerKind, ownerId: x => s.ownerKind === 'builtin' ? x === 'platform' : isPlatformAccountId(x), targets });
+  }) !== null;
+}
+export function isSkillVersion(v: unknown): v is string {
+  return typeof v === 'string' && /^[A-Za-z0-9._+-]{1,32}$/.test(v);
+}
+function filePath(v: unknown): v is string {
+  if (v === 'SKILL.md' || v === 'manifest.yaml') return true;
+  if (typeof v !== 'string' || v.normalize('NFC') !== v || !/^(references|templates|scripts)\//.test(v)) return false;
+  return v.split('/').every(part => part && part.trim() === part && !part.startsWith('.') && !part.endsWith('.')
+    && !/[\p{Cc}\p{Cs}<>:"\\|?*]/u.test(part) && !/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i.test(part));
+}
+function files(v: unknown): boolean {
+  if (!Array.isArray(v)) return false;
+  const paths = new Set<string>();
+  let previous = '';
+  for (const entry of v) {
+    if (!platformExact(entry, { path: filePath, bytes: platformInteger, digest: isSkillDigest }) || entry.path <= previous) return false;
+    const folded = entry.path.toLowerCase();
+    if (paths.has(folded)) return false;
+    paths.add(folded);
+    previous = entry.path;
+  }
+  for (const path of paths) {
+    for (let i = path.indexOf('/'); i >= 0; i = path.indexOf('/', i + 1)) if (paths.has(path.slice(0, i))) return false;
+  }
+  return paths.has('skill.md') && paths.has('manifest.yaml');
+}
+export function isSkillManifest(v: unknown): v is SkillManifest {
+  return platformParseData(v, value => platformExact(value, { ...metadata, schema: x => x === 1, version: isSkillVersion,
+    executors: unique(oneOf('bot', 'dsh'), undefined, 1), requiredConnectors: isBotSkillRequiredConnectors,
+    requiresSkills: unique(skillId), resources: unique(x => typeof x === 'string' && /^[a-zA-Z][\w-]*(\.[a-zA-Z][\w-]*)*$/.test(x)),
+    platforms: unique(oneOf('windows', 'darwin', 'linux'), undefined, 1), modelInvocable: bool, files })) !== null;
+}
+
+export interface SkillDependencyContext {
+  executor: SkillManifest['executors'][number]; platform: SkillManifest['platforms'][number]; invocation: 'user' | 'model';
+}
+/** Input is the current authorized selection for one target. A slug never substitutes for a missing ID. */
+export function resolveSkillDependencies(root: string, entries: readonly { skillId: string; manifest: SkillManifest }[], ctx: SkillDependencyContext) {
+  const selected = new Map<string, SkillManifest>();
+  for (const entry of entries) {
+    if (!skillId(entry.skillId) || selected.has(entry.skillId)) return null;
+    selected.set(entry.skillId, entry.manifest);
+  }
+  const visiting = new Set<string>(), done = new Set<string>(), slugs = new Set<string>();
+  const connectors = new Set<string>(), resources = new Set<string>();
+  const stack = [{ key: root, finish: false }];
+  while (stack.length) {
+    const { key, finish } = stack.pop()!;
+    if (done.has(key)) continue;
+    const manifest = selected.get(key);
+    if (!manifest) return null;
+    if (finish) {
+      visiting.delete(key);
+      done.add(key);
+      for (const connector of manifest.requiredConnectors) connectors.add(connector);
+      for (const resource of manifest.resources) resources.add(resource);
+      continue;
+    }
+    if (visiting.has(key) || !isSkillManifest(manifest) || slugs.has(manifest.slug)
+      || !manifest.executors.includes(ctx.executor) || !manifest.platforms.includes(ctx.platform)
+      || (!manifest.modelInvocable && (ctx.executor !== 'dsh' || ctx.invocation !== 'user' || key !== root))) return null;
+    slugs.add(manifest.slug);
+    visiting.add(key);
+    stack.push({ key, finish: true });
+    for (let i = manifest.requiresSkills.length - 1; i >= 0; i--) stack.push({ key: manifest.requiresSkills[i]!, finish: false });
+  }
+  return { skillIds: [...done], requiredConnectors: [...connectors].sort(), resources: [...resources].sort() };
+}
+
+interface Write { operationId: string }
+interface Edit extends Write { expectedRevision: number }
+interface Configuration { skillId: string; grants: SkillGrant[]; targets: SkillTarget[]; publishMode: SkillPublishMode }
+type Removal = { skillId: string } & ({ mode: 'local'; targetId: string } | { mode: 'retire' });
+type Preview = { action: 'publish' | 'reject'; change: { candidateId: string } }
+  | { action: 'configure'; change: Configuration } | { action: 'rollback'; change: { skillId: string; releaseId: string } }
+  | { action: 'remove'; change: Removal };
+export type SkillReport = Write & { deliveryId: string; desiredRevision: number } & (
+  { state: 'applied'; releaseId: string; observedDigest: string } | { state: 'removed' }
+  | { state: 'failed'; error: string; releaseId?: string } | { state: 'deferred' | 'unknown'; releaseId?: string });
+export interface SkillRequestMap {
+  list: { ownerKind?: SkillOwnerKind; cursor?: string; limit?: number };
+  diff: { skillId: string; fromId: string; toId: string };
+  begin: Edit & { totalBytes: number; bundleDigest: string } & ({ skillId: string } | { newSkill: SkillNew });
+  upload: Write & { uploadId: string; offset: number; chunk: string; chunkDigest: string };
+  candidate: Edit & { baseReleaseId?: string; uploadId: string; manifest: SkillManifest; manifestDigest: string };
+  preview: Edit & Preview;
+  review: Edit & { candidateId: string; action: 'publish' | 'reject'; changeDigest: string; confirmationId?: string };
+  configure: Edit & Configuration & { changeDigest: string; confirmationId?: string };
+  fork: Edit & { skillId: string; releaseId: string };
+  rollback: Edit & { skillId: string; releaseId: string; confirmationId: string };
+  remove: Edit & Removal & { confirmationId: string };
+  plan: { targetId: string; sinceRevision: number };
+  download: { deliveryId: string; releaseId: string; offset: number; length: number };
+  report: SkillReport;
+  status: { method: SkillWriteMethod; operationId: string };
+}
+export type SkillMethod = keyof SkillRequestMap;
+export type SkillWriteMethod = Exclude<SkillMethod, 'list' | 'diff' | 'plan' | 'download' | 'status'>;
+export type SkillChannel = 'host' | 'node' | 'app' | 'admin';
+const management = ['list', 'diff', 'begin', 'upload', 'candidate', 'preview', 'review', 'configure', 'fork', 'rollback', 'remove', 'status'] as const;
+const pull = ['plan', 'download', 'report', 'status'] as const;
+export const SKILL_CHANNEL_METHODS: Record<SkillChannel, readonly SkillMethod[]> = {
+  host: ['begin', 'upload', 'candidate', ...pull], node: pull, app: management, admin: management,
+};
+const prefixes = { host: '/api/v1/bridge/', node: '/api/v1/bot-nodes/', app: '/api/v1/app/' };
+export function skillMethodForPath(channel: SkillChannel, path: string): SkillMethod | null {
+  if (channel === 'admin' || !Object.hasOwn(prefixes, channel)) return null;
+  return SKILL_CHANNEL_METHODS[channel].find(method => path === `${prefixes[channel]}resources/skills/${method}`) ?? null;
+}
+const edit = { operationId, expectedRevision: platformInteger };
+const config = { skillId, grants: unique(isSkillGrant, x => (x as SkillGrant).subjectId), targets, publishMode: oneOf('confirm', 'auto') };
+const chunk: Check = v => typeof v === 'string' && v.length <= Math.ceil(SKILL_MAX_CHUNK_BYTES * 4 / 3)
+  && isPlatformBase64url(v, Math.floor(v.length * 3 / 4));
+const cursor: Check = v => typeof v === 'string' && /^[A-Za-z0-9_-]{1,512}$/.test(v);
+function optional(value: object, fields: Record<string, Check>): Record<string, Check> {
+  return Object.fromEntries(Object.entries(fields).filter(([key]) => Object.hasOwn(value, key)));
+}
+function removal(v: unknown, fields: Record<string, Check>): boolean {
+  return platformExact(v, { ...fields, skillId, mode: oneOf('local'), targetId }) || platformExact(v, { ...fields, skillId, mode: oneOf('retire') });
+}
+export function isSkillReport(value: unknown): value is SkillReport {
+  const base = { operationId, deliveryId, desiredRevision: positive };
+  return platformParseData(value, v => {
+    if (!v || typeof v !== 'object') return false;
+    const pending = { ...base, ...optional(v, { releaseId }) };
+    return platformExact(v, { ...base, state: oneOf('applied'), releaseId, observedDigest: isSkillDigest })
+      || platformExact(v, { ...base, state: oneOf('removed') })
+      || platformExact(v, { ...pending, state: oneOf('deferred', 'unknown') })
+      || platformExact(v, { ...pending, state: oneOf('failed'), error: x => typeof x === 'string' && /^[a-z][a-z0-9-]{0,63}$/.test(x) });
+  }) !== null;
+}
+const isWrite = (m: unknown): m is SkillWriteMethod => typeof m === 'string' && Object.hasOwn(checks, m)
+  && !['list', 'diff', 'plan', 'download', 'status'].includes(m);
+const checks: Record<SkillMethod, (v: Record<string, unknown>, channel: SkillChannel) => boolean> = {
+  list: v => platformExact(v, optional(v, { ownerKind, cursor, limit: x => positive(x) && Number(x) <= 50 })),
+  diff: v => platformExact(v, { skillId, fromId: versionId, toId: versionId }),
+  begin: (v, channel) => {
+    const base = { ...edit, totalBytes: positive, bundleDigest: isSkillDigest };
+    return platformExact(v, { ...base, skillId }) || (v.expectedRevision === 0 && platformExact(v, { ...base,
+      newSkill: x => isSkillNew(x) && (channel !== 'host' || (x.ownerKind === 'personal' && x.targets.length === 1 && x.targets[0]!.targetKind === 'host')) }));
+  },
+  upload: v => platformExact(v, { operationId, uploadId, offset: platformInteger, chunk, chunkDigest: isSkillDigest }),
+  candidate: v => platformExact(v, { ...edit, ...optional(v, { baseReleaseId: releaseId }), uploadId, manifest: isSkillManifest, manifestDigest: isSkillDigest }),
+  preview: v => platformExact(v, { ...edit, action: oneOf('publish', 'reject', 'configure', 'rollback', 'remove'), change: x => {
+    switch (v.action) {
+      case 'configure': return platformExact(x, config);
+      case 'rollback': return platformExact(x, { skillId, releaseId });
+      case 'remove': return removal(x, {});
+      default: return platformExact(x, { candidateId });
+    }
+  } }),
+  review: v => platformExact(v, { ...edit, candidateId, action: oneOf('publish', 'reject'), changeDigest: isSkillDigest, ...optional(v, { confirmationId }) }),
+  configure: v => platformExact(v, { ...edit, ...config, changeDigest: isSkillDigest, ...optional(v, { confirmationId }) }),
+  fork: v => platformExact(v, { ...edit, skillId, releaseId }),
+  rollback: v => platformExact(v, { ...edit, skillId, releaseId, confirmationId }),
+  remove: v => removal(v, { ...edit, confirmationId }),
+  plan: (v, channel) => platformExact(v, { targetId: channel === 'node' ? isBotNodeId : hostId, sinceRevision: platformInteger }),
+  download: v => platformExact(v, { deliveryId, releaseId, offset: platformInteger, length: x => positive(x) && Number(x) <= SKILL_MAX_CHUNK_BYTES }),
+  report: isSkillReport,
+  status: (v, channel) => platformExact(v, { method: x => isWrite(x) && SKILL_CHANNEL_METHODS[channel].includes(x), operationId }),
+};
+/** Channel comes from the verified transport. Gateway must still check ownership, target and current ACL. */
+export function parseSkillRequest<M extends SkillMethod>(channel: SkillChannel, method: M, value: unknown): SkillRequestMap[M] | null {
+  if (!Object.hasOwn(SKILL_CHANNEL_METHODS, channel) || !SKILL_CHANNEL_METHODS[channel].includes(method)) return null;
+  return platformParseData<SkillRequestMap[M]>(value, v => !!v && typeof v === 'object' && !Array.isArray(v)
+    && checks[method](v as Record<string, unknown>, channel) && utf8(platformCanonicalJson(v)).length <= PLATFORM_MAX_HTTP_BODY_BYTES);
+}
+export function isSkillRequest<M extends SkillMethod>(channel: SkillChannel, method: M, value: unknown): value is SkillRequestMap[M] {
+  return parseSkillRequest(channel, method, value) !== null;
+}
+
+export interface SkillSummary extends SkillMetadata {
+  ownerKind: SkillOwnerKind; ownerId: string; skillId: string; revision: number; publishMode: SkillPublishMode;
+  currentReleaseId?: string; upstreamId?: string; baseReleaseId?: string;
+}
+export interface SkillDiff {
+  files: { path: string; change: 'added' | 'modified' | 'removed' }[];
+  scopeChanges: ('grants' | 'targets' | 'dependencies' | 'publishMode' | 'executors' | 'resources' | 'scripts')[];
+}
+interface Revision { revision: number }
+export interface SkillResponseMap {
+  list: { items: SkillSummary[]; nextCursor?: string };
+  diff: SkillDiff;
+  begin: Revision & { uploadId: string; maxChunkBytes: number; expiresAt: number };
+  upload: Revision & { nextOffset: number };
+  candidate: Revision & { skillId: string; candidateId: string; state: 'pending' | 'conflict' };
+  preview: Revision & { changeDigest: string; diff: SkillDiff; confirmationId: string; expiresAt: number };
+  review: Revision & ({ state: 'published'; releaseId: string } | { state: 'rejected' | 'conflict' });
+  configure: Revision;
+  fork: Revision & { skillId: string; baseReleaseId: string };
+  rollback: Revision;
+  remove: Revision & { state: 'uninstalled' | 'retired' };
+  plan: { signedChanges: Exclude<SkillSigned, { purpose: 'skill-release' }>[]; nextRevision: number; resetRequired: boolean };
+  download: { bytes: string; eof: boolean };
+  report: Revision;
+  status: SkillStatus;
+}
+export type SkillReceipt = { [M in SkillWriteMethod]: {
+  method: M; operationId: string; parameterDigest: string; result: SkillResponseMap[M];
+} }[SkillWriteMethod];
+export type SkillErrorCode = PlatformErrorCode | 'scope/denied' | 'capability/unavailable' | 'target/changed' | 'result/unknown';
+export type SkillStatus = { state: 'pending' | 'unknown' | 'cancelled' } | { state: 'failed'; error: SkillErrorCode }
+  | { state: 'succeeded'; receipt: SkillReceipt };
+const diff: Check = v => platformExact(v, {
+  files: unique(x => platformExact(x, { path: filePath, change: oneOf('added', 'modified', 'removed') }), x => (x as SkillFile).path),
+  scopeChanges: unique(oneOf('grants', 'targets', 'dependencies', 'publishMode', 'executors', 'resources', 'scripts')),
+});
+const revision = { revision: platformInteger };
+const resultChecks: Record<SkillWriteMethod, Check> = {
+  begin: v => platformExact(v, { ...revision, uploadId, maxChunkBytes: x => positive(x) && Number(x) <= SKILL_MAX_CHUNK_BYTES, expiresAt: positive }),
+  upload: v => platformExact(v, { ...revision, nextOffset: positive }),
+  candidate: v => platformExact(v, { ...revision, skillId, candidateId, state: oneOf('pending', 'conflict') }),
+  preview: v => platformExact(v, { ...revision, changeDigest: isSkillDigest, diff, confirmationId, expiresAt: positive }),
+  review: v => platformExact(v, { ...revision, state: oneOf('published'), releaseId }) || platformExact(v, { ...revision, state: oneOf('conflict', 'rejected') }),
+  configure: v => platformExact(v, revision),
+  fork: v => platformExact(v, { ...revision, skillId, baseReleaseId: releaseId }),
+  rollback: v => platformExact(v, revision),
+  remove: v => platformExact(v, { ...revision, state: oneOf('uninstalled', 'retired') }),
+  report: v => platformExact(v, revision),
+};
+export function isSkillReceipt(value: unknown): value is SkillReceipt {
+  return platformParseData(value, v => platformExact(v, { method: isWrite, operationId, parameterDigest: isSkillDigest, result: x => {
+    const { method } = v as SkillReceipt;
+    return isWrite(method) && resultChecks[method](x);
+  } })) !== null;
+}
+export function isSkillStatus(value: unknown, request: SkillRequestMap['status']): value is SkillStatus {
+  return platformExact(value, { state: oneOf('pending', 'unknown', 'cancelled') })
+    || platformExact(value, { state: oneOf('failed'), error: oneOf(...PLATFORM_ERROR_CODES, 'scope/denied', 'capability/unavailable', 'target/changed', 'result/unknown') })
+    || platformExact(value, { state: oneOf('succeeded'), receipt: x => isSkillReceipt(x) && x.method === request.method && x.operationId === request.operationId });
+}

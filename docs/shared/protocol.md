@@ -1951,6 +1951,12 @@ Phase 4a 在现有已认证的 `/bot/v1` 上提供可选能力 `bot/v1/groups`�
 - 默认「仅 @」下没有点名时，`turn/send` 仍返回已保存消息和结算状态，同时向在线群连接发送 `bot/group/message/created {groupId,message}`。这条消息不启动模型链。点名、自动和全员模式的模型链沿用各阶段的群推帧。发送请求按群和触发账号独立去重，正文由同一时间线的持久 `seq` 排序，作者名由签名成员投影确定。
 - 退权后，节点拒绝群 RPC，并以 `bot/group/changed` 的 `change: "deleted"` 退役受影响的在线手机数据。临时失联或授权过期也会切断连接。App 重新通过 Gateway 核实仍有群访问权限后才可恢复历史。共用错误包括 `group/forbidden`、`group/not-found` 与 `turn/model-not-allowed`，邀请错误由 Gateway 返回。[群推帧](../../packages/mobile-protocol/src/bot-groups.ts) · [运行时扇出](../../packages/bot-runtime/src/transport.ts)
 
+## Skill 资源契约
+
+[资源类型与校验](../../packages/mobile-protocol/src/skill-resources.ts)定义可选 `resources/v1`、按调用端区分的操作允许表、精确请求字段、操作回执和状态。仅有双方协商通过才能使用。当前尚未接通 HTTPS 资源端点。清单用有序相对路径数组，依赖按 `skillId` 解析。调用方须先按目标和授权选择活动版本，再检查执行端、平台、入口、连接器与资源。用户专用别名仅限 DSH 用户显式调用。
+
+[签名验证](../../packages/mobile-protocol/src/skill-sign.ts)将 `skill-release` 发布证据与 `host-skill-delivery`、`bot-skill-delivery` 限时许可隔离。前两者使用 dsh 域，节点许可使用 bot 域。验签核对 issuer、密钥用途与可信时间，许可还核对目标、范围、授权代次和策略修订。清单、传输包、实装树和变更分别计算摘要。[平台状态](platform.md#skill-元数据)
+
 ## APK 更新分发
 
 托管 Android App 使用构建时配置的 `EXPO_PUBLIC_PLATFORM_ORIGIN`，从同一 Gateway 匿名读取当前发布的签名清单和 APK。发布目录每次公开一个 App 制品，发布时要求递增 `versionCode`。当前没有公开版本，或有效清单的构建号小于等于设备已安装构建号时，无可用更新。

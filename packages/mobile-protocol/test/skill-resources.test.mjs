@@ -1,0 +1,174 @@
+import assert from 'node:assert/strict';
+import { sign } from 'node:crypto';
+import { test } from 'node:test';
+import * as p from '../src/index.ts';
+import { newKey, trustKey, trustKeyset, verifyRaw } from './trust-fixtures.mjs';
+
+const id = kind => `${kind}_${'a'.repeat(32)}`;
+const accountId = `acc_${'A'.repeat(22)}`;
+const host = { targetKind: 'host', targetId: id('h'), accountId };
+const node = { targetKind: 'node', targetId: id('bn'), accountId, botId: 'demo', spaceId: id('space') };
+const skillId = id('skill'), releaseId = id('release'), candidateId = id('candidate'), uploadId = id('upload');
+const deliveryId = id('delivery'), confirmationId = id('confirmation'), operationId = id('operation');
+const digest = '1'.repeat(64), manifestDigest = '2'.repeat(64), bundleDigest = '3'.repeat(64), treeDigest = '4'.repeat(64);
+const metadata = { slug: 'demo', name: 'Demo', description: 'example' };
+const newSkill = { ...metadata, ownerKind: 'personal', ownerId: accountId, targets: [host] };
+const files = ['SKILL.md', 'manifest.yaml', 'templates/example.md'].map(path => ({ path, bytes: 5, digest }));
+const manifest = { ...metadata, schema: 1, version: '1.0.0', executors: ['dsh'], requiredConnectors: ['dsh'],
+  requiresSkills: [skillId], resources: ['project.root'], platforms: ['windows', 'darwin'], modelInvocable: false, files };
+const write = { operationId, expectedRevision: 0 };
+const requests = {
+  list: { limit: 50 }, diff: { skillId, fromId: releaseId, toId: candidateId },
+  begin: { ...write, newSkill, totalBytes: 15, bundleDigest },
+  upload: { operationId, uploadId, offset: 0, chunk: 'YQ', chunkDigest: digest },
+  candidate: { ...write, uploadId, manifest, manifestDigest },
+  preview: { ...write, action: 'publish', change: { candidateId } },
+  review: { ...write, action: 'publish', candidateId, changeDigest: digest, confirmationId },
+  configure: { ...write, skillId, grants: [{ subjectId: accountId, role: 'use', allowFork: false }], targets: [node], publishMode: 'confirm', changeDigest: digest },
+  fork: { ...write, skillId, releaseId }, rollback: { ...write, skillId, releaseId, confirmationId },
+  remove: { ...write, skillId, mode: 'local', targetId: host.targetId, confirmationId },
+  plan: { targetId: host.targetId, sinceRevision: 0 }, download: { deliveryId, releaseId, offset: 0, length: 1 },
+  report: { operationId, deliveryId, desiredRevision: 2, releaseId, state: 'applied', observedDigest: treeDigest },
+  status: { method: 'report', operationId },
+};
+
+test('resources/v1 requires both peers and an exact method on the authenticated channel', () => {
+  const caps = ['resources/v1'];
+  assert.equal(p.supportsSkillResources(caps, caps), true);
+  for (const old of [undefined, [], ['bot/v1/skills'], ['resources/v10'], 'resources/v1']) {
+    assert.equal(p.supportsSkillResources(old, caps), false);
+    assert.equal(p.supportsSkillResources(caps, old), false);
+  }
+  const management = 'list diff begin upload candidate preview review configure fork rollback remove status';
+  const methods = { host: 'begin upload candidate plan download report status', node: 'plan download report status', app: management, admin: management };
+  for (const [channel, allowed] of Object.entries(methods)) {
+    for (const [method, args] of Object.entries(requests)) {
+      const value = method === 'status' && ['admin', 'app'].includes(channel) ? { operationId, method: 'review' }
+        : method === 'plan' && channel === 'node' ? { ...args, targetId: node.targetId } : args;
+      assert.equal(p.isSkillRequest(channel, method, value), allowed.split(' ').includes(method), `${channel}/${method}`);
+      assert.equal(p.isSkillRequest(channel, method, { ...value, accountId }), false);
+    }
+  }
+  assert.equal(p.isSkillRequest('node', 'plan', requests.plan), false);
+  assert.equal(p.isSkillRequest('node', 'status', { method: 'review', operationId }), false);
+  assert.equal(p.isSkillRequest('app', 'constructor', {}), false);
+  for (const [channel, prefix, method] of [['host', 'bridge', 'plan'], ['node', 'bot-nodes', 'report'], ['app', 'app', 'review']]) {
+    const path = `/api/v1/${prefix}/resources/skills/${method}`;
+    assert.equal(p.skillMethodForPath(channel, path), method);
+    for (const bad of [path + '/', path + '?x', path + '/..', path.replace(prefix, 'other')]) assert.equal(p.skillMethodForPath(channel, bad), null);
+  }
+  assert.equal(p.skillMethodForPath('node', '/api/v1/bot-nodes/resources/skills/review'), null);
+  assert.deepEqual(p.parseBotSkillListArgs({ includePublic: false }), { includePublic: false });
+  assert.equal(p.parseBotSkillListArgs({ resources: true }), null);
+});
+
+test('ownership, exact scope, canonical manifest paths, IDs and bounded chunks', () => {
+  assert.ok(p.isSkillNew(newSkill));
+  assert.ok(p.isSkillNew({ ...newSkill, ownerKind: 'builtin', ownerId: 'platform' }));
+  for (const invalid of [{ ownerId: 'platform' }, { targets: [host, host] }, { targets: [{ ...node, spaceId: undefined }] },
+    { targets: [{ ...host, botId: 'demo' }] }, { targets: [{ ...node, accountId: 'invalid' }] }]) assert.equal(p.isSkillNew({ ...newSkill, ...invalid }), false);
+  for (const invalid of [{ files: files.toReversed() }, { files: [] }, { executors: ['both'] }, { requiresSkills: ['demo'] },
+    { platforms: ['darwin', 'darwin'] }, { resources: ['/home'] }, { schema: 2 }, { root: '/tmp' }]) assert.equal(p.isSkillManifest({ ...manifest, ...invalid }), false);
+  for (const path of ['../x', 'templates/../x', 'templates//x', 'templates/a\\b', 'templates/.git/x', 'templates/example.md', 'templates/example.MD', 'templates/example.md/x', 'templates/x:ads']) {
+    const entries = [...files, { path, bytes: 1, digest }].sort((a, b) => a.path < b.path ? -1 : 1);
+    assert.equal(p.isSkillManifest({ ...manifest, files: entries }), false, path);
+  }
+  assert.equal(p.isSkillRequest('host', 'begin', { ...requests.begin, skillId }), false);
+  assert.equal(p.isSkillRequest('host', 'begin', { ...requests.begin, newSkill: { ...newSkill, targets: [node] } }), false);
+  assert.equal(p.isSkillRequest('app', 'list', { limit: 51 }), false);
+  for (const chunk of ['', 'YR', 'YQ==', 'A'.repeat(65536)]) assert.equal(p.isSkillRequest('host', 'upload', { ...requests.upload, chunk }), false);
+  assert.ok(p.isSkillRequest('host', 'upload', { ...requests.upload, chunk: Buffer.alloc(p.SKILL_MAX_CHUNK_BYTES).toString('base64url') }));
+  assert.equal(p.isSkillRequest('app', 'preview', { ...requests.preview, change: { candidateId, target: node } }), false);
+  const { observedDigest, ...missing } = requests.report;
+  assert.equal(p.isSkillRequest('host', 'report', missing), false);
+  assert.equal(p.isSkillRequest('host', 'report', { ...missing, state: 'failed', error: '/local/secret' }), false);
+  assert.equal(p.isSkillRequest('app', 'list', Object.defineProperty({}, 'limit', { get() { throw Error(); }, enumerable: true })), false);
+});
+
+test('explicit alias resolves exact transitive dependencies without enabling model or Bot access', () => {
+  const aliasId = `skill_${'b'.repeat(32)}`, envId = `skill_${'c'.repeat(32)}`;
+  const alias = { skillId: aliasId, manifest: { ...manifest, slug: 'grill-me', executors: ['dsh', 'bot'] } };
+  const dependency = { skillId, manifest: { ...manifest, slug: 'grilling', modelInvocable: true, requiresSkills: [envId], requiredConnectors: ['cteam'] } };
+  const env = { skillId: envId, manifest: { ...manifest, slug: 'cw-dev-env', modelInvocable: true, requiresSkills: [], resources: ['project.python'] } };
+  const entries = [alias, dependency, env];
+  const options = { executor: 'dsh', platform: 'darwin', invocation: 'user' };
+  const resolve = (items, opts = {}) => p.resolveSkillDependencies(aliasId, items, { ...options, ...opts });
+  assert.deepEqual(resolve(entries), { skillIds: [envId, skillId, aliasId], requiredConnectors: ['cteam', 'dsh'], resources: ['project.python', 'project.root'] });
+  assert.equal(resolve(entries, { invocation: 'model' }), null);
+  assert.equal(resolve(entries.map(e => ({ ...e, manifest: { ...e.manifest, executors: ['bot'] } })), { executor: 'bot' }), null);
+  assert.equal(resolve([alias, dependency]), null);
+  assert.equal(resolve([...entries, dependency]), null);
+  for (const patch of [{ requiresSkills: [aliasId] }, { platforms: ['linux'] }, { executors: ['bot'] }, { slug: 'grilling' }]) {
+    assert.equal(resolve([alias, dependency, { ...env, manifest: { ...env.manifest, ...patch } }]), null);
+  }
+});
+
+test('status distinguishes unknown from an exact, method-bound write receipt', () => {
+  const results = {
+    begin: { uploadId, maxChunkBytes: p.SKILL_MAX_CHUNK_BYTES, expiresAt: 200 }, upload: { nextOffset: 8 },
+    candidate: { skillId, candidateId, state: 'conflict' }, preview: { changeDigest: digest, diff: { files: [], scopeChanges: [] }, confirmationId, expiresAt: 300 },
+    review: { releaseId, state: 'published' }, configure: {}, fork: { skillId, baseReleaseId: releaseId }, rollback: {},
+    remove: { state: 'retired' }, report: {},
+  };
+  for (const [method, result] of Object.entries(results)) {
+    const receipt = { method, operationId, parameterDigest: p.skillCanonicalDigest(requests[method]), result: { ...result, revision: 1 } };
+    assert.ok(p.isSkillReceipt(receipt), method);
+    assert.equal(p.isSkillReceipt({ ...receipt, result: { ...receipt.result, extra: true } }), false);
+    assert.ok(p.isSkillStatus({ state: 'succeeded', receipt }, { method, operationId }));
+    assert.equal(p.isSkillStatus({ state: 'succeeded', receipt }, { method, operationId: `operation_${'b'.repeat(32)}` }), false);
+    assert.equal(p.isSkillStatus({ state: 'unknown', receipt }, { method, operationId }), false);
+  }
+  assert.ok(p.isSkillStatus({ state: 'unknown' }, requests.status));
+  assert.equal(p.isSkillStatus({ state: 'succeeded' }, requests.status), false);
+  assert.equal(p.isSkillStatus({ state: 'failed', error: 'revision/conflict' }, requests.status), true);
+  assert.equal(p.isSkillStatus({ state: 'failed', error: 'opaque private detail' }, requests.status), false);
+});
+
+const issuer = 'test-platform', time = { now: 100, lastTrustedNow: 99, trusted: true };
+const artifact = { skillId, releaseId, manifestDigest, bundleDigest, treeDigest, bytes: 15 };
+const release = { ...artifact, version: '1.0.0', createdAt: 10 };
+function fixture(domain) {
+  const key = newKey();
+  const context = { issuer, time, verify: verifyRaw, keyset: trustKeyset(issuer, [trustKey(key.publicKey, { domain })]) };
+  return { context, signed(purpose, payload) {
+    const unsigned = { schemaVersion: 1, issuer, purpose, kid: key.kid, payload };
+    return { ...unsigned, signature: sign(null, p.skillSigningBytes(unsigned), key.privateKey).toString('base64url') };
+  } };
+}
+
+test('release evidence does not authorize delivery and old domain keys cannot sign new purposes', () => {
+  const { signed, context } = fixture('dsh');
+  const evidence = signed('skill-release', release);
+  assert.deepEqual(p.verifySkillRelease(evidence, context), { ok: true, value: release });
+  assert.equal(p.verifySkillRelease({ ...evidence, payload: { ...release, bytes: 16 } }, context).ok, false);
+  context.keyset.keys[0].purposes = ['host-policy'];
+  assert.equal(p.verifySkillRelease(evidence, context).error, 'auth/purpose');
+});
+
+for (const [target, domain, purpose] of [[host, 'dsh', 'host-skill-delivery'], [node, 'bot', 'bot-skill-delivery']]) {
+  test(`${domain} permit binds target, scope, epoch, policy, revision, content and trusted expiry`, () => {
+    const { signed, context } = fixture(domain);
+    const binding = { target, grantEpoch: 1, policyRevision: 3 };
+    const ctx = { ...context, ...binding };
+    const base = { ...binding, skillId, deliveryId, desiredRevision: 2, issuedAt: 90, expiresAt: 110 };
+    const payload = { ...base, ...artifact, action: 'install' };
+    const permit = signed(purpose, payload);
+    assert.deepEqual(p.verifySkillDelivery(permit, ctx), { ok: true, value: payload });
+    assert.ok(p.verifySkillDelivery(signed(purpose, { ...base, action: 'remove' }), ctx).ok);
+    assert.equal(p.verifySkillDelivery(permit, { ...ctx, time: { ...time, now: 110 } }).error, 'auth/expired');
+    for (const patch of [{ target: { ...target, accountId: `acc_${'Q'.repeat(22)}` } }, { grantEpoch: 2 }, { policyRevision: 4 },
+      { target: { ...target, targetId: target.targetId.replaceAll('a', 'b') } }, { issuer: 'other' }, { time: { ...time, trusted: false } }]) {
+      assert.equal(p.verifySkillDelivery(permit, { ...ctx, ...patch }).ok, false);
+    }
+    for (const patch of [{ desiredRevision: 3 }, { treeDigest: digest }, { action: 'rollback' }, { extra: 1 }]) {
+      assert.equal(p.verifySkillDelivery({ ...permit, payload: { ...payload, ...patch } }, ctx).ok, false);
+    }
+    const wrong = fixture(domain === 'bot' ? 'dsh' : 'bot');
+    assert.equal(p.verifySkillDelivery(wrong.signed(purpose, payload), { ...wrong.context, ...binding }).error, 'auth/purpose');
+    assert.equal(p.verifySkillDelivery(signed('skill-release', release), ctx).ok, false);
+    assert.ok(p.matchesSkillReport(requests.report, payload));
+    for (const patch of [{ desiredRevision: 3 }, { observedDigest: digest }, { releaseId: id('release').replace(/a+$/, 'b'.repeat(32)) }]) {
+      assert.equal(p.matchesSkillReport({ ...requests.report, ...patch }, payload), false);
+    }
+  });
+}

@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- 平台库升级到 schema 21，见证保持 2。新增 Skill 元数据、授权、持久操作回执和独立签名用途。仅在隔离夹具验证定向分发，尚未开放资源路由。[回退前检查](../../docs/gateway/operations.md#回退前检查)
+
 - 验证与运维文档更新。Bot 逐机授权测试在删除临时目录前关闭平台服务，避免 Windows 下 SQLite 文件占用。校正[回退检查](../../docs/gateway/operations.md#回退前检查)中的平台库与见证版本。本次未变更数据库或授权接口。
 
 - 个人 Bot 和账号头像接口接受奶龙、Gemini、Grok 与呆猫预设。同步个人 Bot 时请使用对应的 App 和 Bot Runtime。[升级兼容](../../docs/shared/compatibility.md#宿主能力与可选扩展)

@@ -1,4 +1,4 @@
-import { type BotLease, type BotLoginRevocation, type BotNodePolicySnapshot, type BotPersonalCommand, type BotPersonalSignedCommand, type BotSigned, type PlatformAudience, type PlatformPurpose, type PlatformSigned, type PlatformTimeRequest, type PlatformVerify, type TrustBundle } from '@dsh-mobile/protocol';
+import { type SkillSigned, type SkillUnsigned, type BotLease, type BotLoginRevocation, type BotNodePolicySnapshot, type BotPersonalCommand, type BotPersonalSignedCommand, type BotSigned, type PlatformAudience, type PlatformPurpose, type PlatformSigned, type PlatformTimeRequest, type PlatformVerify, type TrustBundle } from '@dsh-mobile/protocol';
 import type { PlatformStore } from './platform-store.ts';
 import { TrustAuthority } from './trust-authority.ts';
 export declare const verifyEd25519: PlatformVerify;
@@ -19,6 +19,7 @@ export declare class PlatformSigning {
     /** Self-check against the document consumers currently hold: never hand out an object they would reject. */
     private selfCheck;
     private domainOf;
+    signSkill(body: Omit<SkillUnsigned, 'issuer' | 'kid' | 'schemaVersion'>): SkillSigned;
     verifyBusinessLease(value: unknown, hostId: string): PlatformSigned<'business-lease'>;
     time(request: PlatformTimeRequest): PlatformSigned;
     /** Policies may last up to the protocol maximum; the active key always covers that. */
