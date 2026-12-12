@@ -281,6 +281,7 @@ test("TLS Bot route has separate slots, a hard dispatcher whitelist, and fenced 
   const { transport, open } = await listener(t, f, { onRequest: (scope, frame) => b.bridge.handleBotDshRequest(scope, frame) });
   await assert.rejects(open(BOT_DSH_PATH, nonce()), /SPKI mismatch/);
   await assert.rejects(open(`${BOT_DSH_PATH}?extra=1`), /404/);
+  await assert.rejects(open("/mobile/bot-v2"), /404/);
   const early = await open();
   const earlyReply = await send(early, { t: "req", id: "early", method: "session/list", args: {} });
   assert.equal(earlyReply.t, "platform/bot-rejected");
@@ -307,7 +308,8 @@ test("TLS Bot route has separate slots, a hard dispatcher whitelist, and fenced 
   assert.equal((await rpc(client, "session/activity", { sessionId: "s1" })).value.support.jobKill, false);
   assert.equal((await rpc(client, "session/settings/get", { sessionId: "s1" })).value.running, false);
   assert.deepEqual((await rpc(client, "pending/snapshot")).value, { items: [{ sessionId: "s1", kind: "approval" }] });
-  const unsupported = ["host/info", "command/execute", "session/subscribe", "session/queue/update", "session/settings/update",
+  const unsupported = ["skill/list", "pending/list", "task/discover", "task/bind", "task/submit", "task/status",
+    "host/info", "command/execute", "session/subscribe", "session/queue/update", "session/settings/update",
     "file/read", "attachment/begin", "dev-preview/start", "approval/respond", "question/respond", "workspace/create", "device/fs/read",
     "dev-preview/open", "device/capabilities", "session/access/get", "session/access/update", "workspace/rename", "workspace/remove",
     "workspace/file/read", "workspace/tree", "workspace/git-diff/summary", "workspace/git-diff/patch", "session/turn-diff/summary",
@@ -322,11 +324,14 @@ test("TLS Bot route has separate slots, a hard dispatcher whitelist, and fenced 
   const validSend = { sessionId: "created", requestId: "bot-original-id", content: [{ type: "text", text: "hello" }] };
   for (const args of [
     { ...validSend, mode: "steer" },
+    { ...validSend, taskId: "fixture-task" },
     { ...validSend, content: [{ type: "file", attachmentId: "att_attachment" }] },
     { ...validSend, content: [{ type: "text", text: "hello", filePath: "/not/a/receipt" }] },
   ]) assert.equal((await rpc(client, "session/send", args)).error.code, "protocol/args-invalid");
   assert.equal((await rpc(client, "session/send", validSend)).value.accepted, true);
   assert.equal((await rpc(client, "session/send", validSend)).value.duplicate, true);
+  const changed = { ...validSend, content: [{ type: "text", text: "changed" }] };
+  assert.equal((await rpc(client, "session/send", changed)).error.code, "session/request-id-conflict");
   const prompts = b.calls.filter(([method]) => method === "prompt");
   assert.equal(prompts.length, 1);
   assert.equal(prompts[0][1].mode, "queue");

@@ -9,6 +9,15 @@
 - 重连从新快照和可读分页恢复。宿主不公开支持按任意 `lastSeq` 订阅历史尾部；流断口用新流基线处理。`control` 和 `projections` 提供当前状态，API 的字段及可选行为见[业务协议](protocol.md)。
 - 搜索沿用宿主相关度；分叉由宿主建立新会话，已显示列表不能据以确认一次丢失响应的创建或分叉。平台的原操作证据及隔离见[平台协议](platform.md#共享会话与原操作)。
 
+## Windows 上的 Skill 目录与消息受理
+
+2026-12-12 在 Windows、Node.js `24.14.1`、DSH `0.2.2-rc.1`、Cordis `4.1.0` 上，用 [Bridge 编译产物](../../packages/dsh-mobile-bridge/lib/bridge.js) `0.2.0`（`f3f9d2a`）和安装目录中的宿主模块执行[隔离探针](../../tools/bridge-probe/README.md#多端调度基线)。Agent、队列、事件与技能内容由夹具提供。结论只适用于该组合。
+
+- `SessionSkillCatalog.list({sessionId})` 在有、无活跃 Agent 时均列出允许用户调用的夹具项，保留 `modelInvocable: false`，不列仅模型可用的项。未测目录提供者、预设差异和热更新。现有工作台 [Skill 目录](../../packages/dsh-mobile-bridge/src/command-catalog.ts)另走 `ctx.skills.list`。受管发现还需核对实际工作区、实装 ID 与授权，并过滤本机路径。
+- 宿主 `ToolsService.guard` 能在 `ToolExecutionPipeline.prepare` 中按 Agent 拒绝 `skill` 工具，其他 Agent 的准备结果不变。`tools.restrict` 的类型约定只收窄继承的工具，当前作用域自行注册的工具不受其限制。两者都没有为 `SessionPromptRequest` 提供任务来源字段。
+- [Bot 文本](../../packages/dsh-mobile-bridge/src/bridge.ts)经 `prompt` 进入收件箱时来源为 `user`，携带 `bot_dsh_` 开头的 `rpcId`。模型直接读取用户专用项被拒绝，但模拟用户调用在 `agent/pre-step` 生成了 `skill-invocation`，上述守卫调用次数没有增加。注销夹具项后目录和展开结果均为空。仅观察到指令展开，未运行模型或脚本。请求号用于关联，不能作为授权证明。
+- [SessionService](../../packages/dsh-mobile-bridge/src/sessions.ts) 合并在途请求，已受理摘要缓存 60 秒、最多 2000 条。缓存内同号异参返回 `session/request-id-conflict`。重建服务后，宿主检查队列或 `user/message` 的 `source.rpcId`。模拟恢复同号历史且文本不同时仍返回 `accepted`，没有再次入队。模拟两种证据都缺失时原请求再次入队。重建对象未覆盖真实日志落盘和崩溃恢复，业务去重仍需持久化摘要与执行回执。
+
 ## 审批、提问和 owner 会话
 
 Host approval / question 服务负责 pending 仲裁，Bridge 通过宿主内部 loopback 的 `$events` 注册远端 owner 参与仲裁。宿主的持久会话事件才提供已解决的证据。`$events` 取消消息可来自 claimant 手动响应、归属变化或失效；Bridge 先等待可靠投影或持久事件，再结算，无法确认时保留不确定状态。`open` 提问从待答仲裁回答，进入 `continued` 后使用 `userQuestions.answer`，同一个请求只在实际权威状态下回答。

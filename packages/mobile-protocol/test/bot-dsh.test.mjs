@@ -36,6 +36,12 @@ test('Bot DSH lease has its own purpose, host audience and 25-second upper bound
   const nonce = 'A'.repeat(43);
   const offer = { t: 'platform/bot-offer', schemaVersion: 1, lease, connectionNonce: nonce };
   assert.deepEqual(p.parseBotDshOffer(offer), offer);
+  assert.equal(p.parseBotDshOffer({ ...offer, schemaVersion: 2 }), null);
+  assert.equal(p.parseBotDshOffer({ ...offer, requestedCaps: ['dsh/tasks/v1'] }), null);
+  const request = { accountId, hostId, grantEpoch: 1 };
+  assert.deepEqual(p.parseBotDshLeaseRequest(request), request);
+  assert.equal(p.parseBotDshLeaseRequest({ ...request, purpose: 'discover' }), null);
+  assert.equal(p.parseBotDshSignedLease({ ...lease, payload: { ...lease.payload, taskId: 'fixture' } }), null);
   const digest = createHash('sha256').update(p.platformCanonicalJson(offer)).digest('hex');
   assert.notDeepEqual(p.botDshProofSigningBytes('host-proof', digest, nonce), p.botDshProofSigningBytes('bot-node-proof', digest, nonce));
 });
@@ -58,7 +64,7 @@ test('Node policy and app responses carry only the agreed scoped DSH coordinates
   assert.equal(p.parseBotDshEndpoint(endpoint), endpoint);
   for (const candidate of [endpoint.replace('host.example', 'HOST.example'), `${endpoint}?token=x`,
     endpoint.replace('host.example.ts.net', 'example.com'), endpoint.replace('host.example.ts.net', '127.0.0.1'),
-    endpoint.replace(p.BOT_DSH_PATH, '/mobile/v3')]) assert.equal(p.parseBotDshEndpoint(candidate), null);
+    endpoint.replace(p.BOT_DSH_PATH, '/mobile/bot-v2'), endpoint.replace(p.BOT_DSH_PATH, '/mobile/v3')]) assert.equal(p.parseBotDshEndpoint(candidate), null);
   const dshHosts = [{ ...hostLabel, grantEpoch: 1, tailnetEndpoint: endpoint, tlsSpkiSha256B64: spki }];
   const policy = { accountId, status: 'enabled', permissions: { ...p.DEFAULT_BOT_ACCOUNT_PERMISSIONS, dshDispatch: true },
     allowedModels: [], defaultModel: null, quotas: p.DEFAULT_BOT_ACCOUNT_QUOTAS, policyRevision: 1, dshHosts };
