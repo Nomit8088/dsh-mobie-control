@@ -45,7 +45,8 @@ Web 配置页展示 `.volatile()` 字段。基础设施和平台身份用 DSH pr
 | `deviceWriteEnabled` | 默认 `false`，控制 `device_fs_write` 的注册。 |
 | `platformOrigin` / `platformId` | 平台公网 HTTPS 域名 origin 与平台身份。两项均须配置。`/mobile/v3` 在实例具备当前平台准入后接受连接。 |
 | `platformControlEnabled` | 默认 `true`，启动平台控制轮询和信任刷新。 |
-| `platformSkillRoot` | 默认留空，关闭[受管技能同步](#受管技能同步)。启用时指定已存在的独立受控目录绝对路径。 |
+| `platformSkillRoot` | 默认留空，关闭[受管技能同步](#受管技能同步)。启用时指定已存在的独立受控目录绝对路径，Bridge 不会创建该目录。 |
+| `platformSkillEditEnabled` | 默认 `false`。开启后在受控根的 `workspace/` 下维护可编辑副本，把本机修改上传为候选。 |
 | `platformPushEnabled` | 默认 `false`。启用后依赖当前平台控制、可信时间、已生效的宿主策略及同 origin Gateway 的 `push/v1`。 |
 | `platformProviderEnabled` / `platformHistoryRoot` | provider 默认关闭，启用时必须指定既有会话历史目录的绝对路径。 |
 | `botDshTailnetHost` | 可选，留空时 Bot 调度端点使用监听的 Tailnet IP。填写本机 MagicDNS 名称（必须以 `.ts.net` 结尾）后，以该名称向 Gateway 登记 `wss://<name>:<port>/mobile/bot-v1`，Bot 节点使用 `relay` 模式时必须填写。端口和 TLS 证书与 `/mobile/v3` 相同，手机业务端点不受影响。[Bot 调度协议](../shared/protocol.md#bot-dsh-调度协议) |
@@ -65,7 +66,11 @@ Web 配置页展示 `.volatile()` 字段。基础设施和平台身份用 DSH pr
 
 宿主适配按 DSH `0.2.2-rc.4` 的 `agents.list()` 检查本进程所有活跃 Agent，要求均为 `idle` 且 `inbox.nextStep`、`nextTurn` 为空。缺少接口、状态未知或有待处理输入时延后。Bridge 通过 `skills.registerProvider` 注册低优先级提供者，变更后让缓存失效，用 `snapshot()` 和 `get()` 核对默认作用域下实际选中的来源、内容及调用限制。同名本机项优先。工作区和预设仍可有自己的覆盖项。读取时复核授权，目录刷新不能撤回已经进入上下文的内容。忙闲检查只反映当前进程的观察结果，不保证其他进程或后台脚本已经退出。
 
-下载、验签、暂存、切换和回报由[共享消费端](../shared/protocol.md#端侧安装)完成。受控根下只有 `state.json`、`staging/` 和 `releases/<deliveryId>/`，目录只由 Bridge 写入。重启后先从磁盘重算实装树，再向 Gateway 复查许可，通过后才重新注册。已回报成功的版本只补报，不重新下载。目录或摘要异常的版本停用并保留现场。忙碌、未知忙闲、同名占用、依赖未就绪和重新发现未确认均保留当前版本并回报延后。重新发现抛错时恢复上一版并回报 `unknown`，需人工核对，Bridge 不自动重试。
+下载、验签、暂存、切换和回报由[共享消费端](../shared/protocol.md#端侧安装)完成。受控根下有消费端的 `state.json`、`staging/` 和 `releases/<deliveryId>/`，开启编辑区时另有 `workspace-state.json`、`outbox/` 和 `workspace/<slug>/`。除 `workspace/<slug>/` 供本人编辑外，其余只由 Bridge 写入。重启后先从磁盘重算实装树，再向 Gateway 复查许可，通过后才重新注册。已回报成功的版本只补报，不重新下载。目录或摘要异常的版本停用并保留现场。忙碌、未知忙闲、同名占用、依赖未就绪和重新发现未确认均保留当前版本并回报延后。重新发现抛错时恢复上一版并回报 `unknown`，需人工核对，Bridge 不自动重试。
+
+回退按安装流程切换。移除分发到达后立即注销提供者，写入墓碑并回报 `removed`。被取代或移除的版本目录在本进程所有 Agent 空闲时删除，撤权和结果未知的版本保留。
+
+开启 `platformSkillEditEnabled` 后，Bridge 只监听和扫描 `workspace/`，从已验证的实装版本复制副本。修改须同时更新 `manifest.yaml` 的 `version`，否则显示 `version-unchanged`。连续保存在静默期后合并扫描，同一内容两次扫描一致才上传，启动和每轮同步按摘要补漏。上传以当前实装版本为基线，走主机身份的 `begin`、`upload` 和 `candidate`，候选默认待审。新版本到达时干净副本跟随更新，有本地修改的副本保留并标为冲突，由维护者在管理台三方核对。要放弃本地修改，删除该副本目录，受控根完好时会从当前实装版本重建。受控根缺失或被替换时暂停，不创建目录、不上传，也不会让 Gateway 卸载或下架。状态见 `/admin/debug` 的 `managedSkillEdits`，只含 slug、ID、状态与原因类别。[编辑区实现](../../packages/dsh-mobile-bridge/src/platform-skill-sync.ts)
 
 可通过以下命令在隔离上下文中核对安装版 DSH 的目录行为。测试只加载宿主模块与合成数据，不加载用户 profile 和文件系统 Skill 提供者。
 

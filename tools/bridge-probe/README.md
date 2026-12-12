@@ -19,6 +19,10 @@ node --test tools/bridge-probe/phase-c-fixed-owner-integration.test.mjs
 
 [安装联调](p1e-skill-install.test.mjs)同样由 `pnpm test:bridge:probe` 执行，需要先构建 Bot Runtime 的 `lib`（`pnpm verify` 已包含）。Gateway 使用临时 SQLite、密钥、自签证书和随机端口的 HTTPS。两台虚构主机走 Bridge 的资源通道和 `startHostSkills`，一个虚构节点走 Bot Runtime 的投影与授权。DSH 注册表和 Agent 列表是内存夹具，本地策略直接注入。合成技能名只是测试数据，不读取本机同名技能。覆盖多块下载、重复块、断点、篡改、错误密钥、过期许可、忙碌与未知忙闲、重新发现失败、回报丢失、重启恢复、各阶段撤权、例行策略续期、精确依赖和未协商 `resources/v1` 的旧端。
 
+### 双向更新与撤销
+
+[生命周期联调](p1f-skill-lifecycle.test.mjs)由同一命令执行，与上节共用 [探针夹具](skill-probe-fixture.mjs)。在临时受控根上运行 Bridge 编辑区，macOS 用真实文件监听，另用无事件的监听器验证扫描补漏。覆盖编辑器式保存合并为一次上传、发布后回装不再上传、重启补扫、受控根拔出与替换、不可读目录、敏感文件、链接、越界和超限的脱敏原因，两台主机同基线并改及三方确认，个人副本跟踪上游、忽略一次更新和撤权，回退中断续传，本机卸载回报丢失后重启补报、旧回报和缓存许可不能复活、恢复，全局下架时忙碌主机延后清理、重启不复活和恢复上架，Bot 回退与移除后不回落同名公共技能，上传响应丢失经原操作对账，以及回退下载中和移除执行前撤权、恢复授权后完成。另从 P1-E 提交 `14b9a6d` 的已跟踪构建加载旧消费端，验证其按安装处理回退、跳过移除且停止提供。
+
 > 已移除随 `mobile/v2` 废弃的独立探针脚本（原 `bridge-probe.mjs`、`admin-api-check.mjs`、`admin-page-render.mjs`、`pairing-fixture.mjs`）。
 > 下文 `## 测试实例说明` 中若有提及，均只针对当前宿主夹具规则。
 

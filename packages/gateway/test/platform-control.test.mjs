@@ -123,7 +123,7 @@ test('schema 7 phone registrations migrate and keep console aliases separate fro
   assert.equal(initial.alias, null);
   control.setPhoneAlias(accountId, registration.registrationId, '  值班手机 🐋  ');
   const migrated = reopen();
-  assert.equal(migrated.store.db.prepare('PRAGMA user_version').get().user_version, 22);
+  assert.equal(migrated.store.db.prepare('PRAGMA user_version').get().user_version, 23);
   assert.equal(migrated.control.consolePhones(accountId, true)[0].alias, '值班手机 🐋');
   assert.deepEqual(migrated.control.registrations(accountId, true), [{ ...registration, revision: 0 }]);
   migrated.control.setPhoneAlias(accountId, registration.registrationId, ' ');
@@ -200,7 +200,7 @@ test('phone restrictions track exact deliveries and preserve historical evidence
     ALTER TABLE platform_control_operations DROP COLUMN delivery_tracking;
     PRAGMA user_version=3;`);
   const migrated = reopen();
-  assert.equal(migrated.store.db.prepare('PRAGMA user_version').get().user_version, 22);
+  assert.equal(migrated.store.db.prepare('PRAGMA user_version').get().user_version, 23);
   const legacyResult = operationId => migrated.control.consoleOperation(accountId, operationId, NOW + 30);
   assert.deepEqual(legacyResult(restriction.operationId), { operation: restriction, deliveries: [], deliveryTracking: 'historical' });
   const legacyDirect = legacyResult(direct.operationId);

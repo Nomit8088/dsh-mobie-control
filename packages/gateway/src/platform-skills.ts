@@ -18,11 +18,14 @@ export type Change = Edit & { skillId: string } & ({ action: 'publish' | 'reject
   | ({ action: 'configure' } & Omit<SkillRequestMap['configure'], 'changeDigest' | 'confirmationId'>));
 export type Item = { skill_id: string; slug: string; name: string; description: string; owner_kind: SkillOwnerKind; owner_id: string;
   upstream_id: string | null; base_release_id: string | null; current_release_id: string | null; revision: number; targets: string;
-  publish_mode: 'auto' | 'confirm'; role: SkillRole | null; allow_fork: number | null };
+  publish_mode: 'auto' | 'confirm'; role: SkillRole | null; allow_fork: number | null;
+  retired_revision: number | null; ignored_upstream_release_id: string | null };
 type CandidateRow = { author_id: string; candidate_id: string; manifest: string; manifest_digest: string; bundle_digest: string; tree_digest: string;
   bytes: number; base_release_id: string | null; state: string };
 type Receipt = { skillId: string; revision: number };
-export type InstallState = 'pending' | 'deferred' | 'applied' | 'failed' | 'unknown';
+export type InstallState = 'pending' | 'deferred' | 'applied' | 'failed' | 'unknown' | 'removed';
+type CurrentChange = { payload: SkillDelivery; state: InstallState; ownerKind: SkillOwnerKind; signature: string; selection: string;
+  dependencyIds: string[]; slug: string };
 export function manifestDiff(before: SkillManifest | null, after: SkillManifest): SkillDiff {
   const original = new Map(before?.files.map(file => [file.path,file.digest]));
   const files: SkillDiff['files'] = [];
@@ -146,13 +149,48 @@ export class PlatformSkills {
   }
 
   fork(actor: SkillActor, request: SkillRequestMap['fork']) {
-    return this.write(actor, 'fork', request, who => {
+    return this.write(actor, 'fork', request, (who, now) => {
       requirePlatform(isSkillRequest('app','fork',request));
-      const item = this.forkSource(who,request.skillId);
-      requirePlatform(item.revision === request.expectedRevision && this.store.db.prepare('SELECT 1 FROM platform_skill_releases WHERE skill_id=? AND release_id=?')
-        .get(item.skill_id,request.releaseId), 'revision/conflict');
-      return this.insert({ ownerKind: 'personal', ownerId: who.accountId, targets: [], slug: item.slug, name: item.name, description: item.description },item.skill_id,request.releaseId);
+      return this.forkCopy(who, request, now).commit();
     });
+  }
+
+  /**
+   * A fork is a new personal skill whose first release reuses the exact upstream artifact. Upstream access is
+   * checked now and on every later difference request. The copy is never installed until its owner chooses targets.
+   */
+  protected forkCopy(who: Subject, request: SkillRequestMap['fork'], now: number) {
+    const item = this.forkSource(who,request.skillId);
+    requirePlatform(item.revision === request.expectedRevision && item.retired_revision === null, 'revision/conflict');
+    const source = sqliteGet<ArtifactFacts & { manifest: string; version: string; candidate_id: string }>(this.store,
+      `SELECT c.manifest,r.version,r.candidate_id,r.manifest_digest,r.bundle_digest,r.tree_digest,r.bytes FROM platform_skill_releases r
+       JOIN platform_skill_candidates c USING(candidate_id,skill_id) WHERE r.skill_id=? AND r.release_id=?`,item.skill_id,request.releaseId);
+    requirePlatform(source, 'revision/conflict');
+    const manifest: SkillManifest = JSON.parse(source.manifest);
+    return { artifacts: [source], skillId: item.skill_id, commit: () => {
+      const created = this.insert({ ownerKind: 'personal', ownerId: who.accountId, targets: [], slug: item.slug,
+        name: manifest.name, description: manifest.description },item.skill_id,request.releaseId);
+      this.copyRelease(who, created.skillId, request.releaseId, source, now);
+      return { skillId: created.skillId, revision: created.revision, baseReleaseId: request.releaseId };
+    } };
+  }
+
+  /** New immutable release of `skillId` that reuses an already verified artifact, e.g. a fork or a fast-forward. */
+  protected copyRelease(who: Subject, skillId: string, baseReleaseId: string, source: ArtifactFacts & { manifest: string; version: string }, now: number) {
+    const candidateId = id('candidate'), releaseId = id('release');
+    this.store.db.prepare(`INSERT INTO platform_skill_candidates VALUES (?,?,?,?,?,?,?,?,?,'published')`)
+      .run(candidateId,skillId,who.accountId,baseReleaseId,source.manifest,source.manifest_digest,source.bundle_digest,source.tree_digest,source.bytes);
+    const payload = { skillId, releaseId, version: source.version, bytes: source.bytes, createdAt: now,
+      manifestDigest: source.manifest_digest, bundleDigest: source.bundle_digest, treeDigest: source.tree_digest };
+    const evidence = this.signing.signSkill({ purpose: 'skill-release', payload });
+    requirePlatform(this.store.db.prepare(`INSERT INTO platform_skill_releases VALUES (?,?,?,?,?,?,?,?,?,?)
+      ON CONFLICT(skill_id,version) DO NOTHING`).run(releaseId,skillId,candidateId,source.version,source.manifest_digest,
+      source.bundle_digest,source.tree_digest,source.bytes,json(evidence),now).changes === 1,'revision/conflict');
+    const manifest: SkillManifest = JSON.parse(source.manifest);
+    this.store.db.prepare('UPDATE platform_skills SET current_release_id=?,name=?,description=? WHERE skill_id=?')
+      .run(releaseId,manifest.name,manifest.description,skillId);
+    this.store.db.prepare(`UPDATE platform_skill_candidates SET state='conflict' WHERE skill_id=? AND state='pending'`).run(skillId);
+    return releaseId;
   }
 
   candidate(actor: SkillActor, request: Candidate) {
@@ -161,6 +199,7 @@ export class PlatformSkills {
 
   protected insertCandidate(who: Subject, request: Candidate) {
     const item = this.item(who,request.skillId,'suggest');
+    requirePlatform(item.retired_revision === null, 'revision/conflict');
     const { manifest, baseReleaseId, bundleDigest, treeDigest, bytes } = request;
     requirePlatform(isSkillManifest(manifest) && manifest.slug === item.slug && isSkillDigest(bundleDigest)
       && treeDigest === digest(manifest.files) && platformInteger(bytes) && bytes > 0);
@@ -201,7 +240,7 @@ export class PlatformSkills {
   protected prepare(who: Subject, change: Change, now: number) {
     const { skillId, action, expectedRevision, operationId } = change;
     const item = this.item(who,skillId,'maintain');
-    requirePlatform(item.revision === expectedRevision, 'revision/conflict');
+    requirePlatform(item.revision === expectedRevision && (action === 'reject' || item.retired_revision === null), 'revision/conflict');
     let candidate: CandidateRow | undefined;
     const existing = this.store.db.prepare(`SELECT subject_id AS subjectId,a.role,allow_fork AS allowFork,a.revision,u.account_epoch AS accountEpoch,u.status FROM platform_skill_access a
       JOIN platform_users u ON u.account_id=a.subject_id WHERE skill_id=? ORDER BY subject_id`).all(skillId);
@@ -224,9 +263,10 @@ export class PlatformSkills {
     } else {
       requirePlatform(action === 'publish' || action === 'reject');
       candidate = sqliteGet<CandidateRow>(this.store,'SELECT * FROM platform_skill_candidates WHERE candidate_id=? AND skill_id=?',change.candidateId,skillId);
-      requirePlatform(candidate && (candidate.state === 'pending' || (action === 'reject' && candidate.state === 'conflict')), 'revision/conflict');
+      // A conflict keeps both sides. Publishing it is an explicit override after the three-way preview, never automatic.
+      requirePlatform(candidate && (candidate.state === 'pending' || candidate.state === 'conflict'), 'revision/conflict');
       if (action === 'publish') {
-        requirePlatform(candidate.base_release_id === (item.current_release_id ?? item.base_release_id), 'revision/conflict');
+        requirePlatform(candidate.state === 'conflict' || candidate.base_release_id === (item.current_release_id ?? item.base_release_id), 'revision/conflict');
         if (!item.current_release_id) {
           const upload = this.store.db.prepare(`SELECT receipt FROM platform_skill_operations WHERE skill_id=? AND method='candidate'
             AND json_extract(receipt,'$.result.candidateId')=?`).get(skillId,candidate.candidate_id);
@@ -248,9 +288,11 @@ export class PlatformSkills {
       : existing.map(g => [g.subjectId,g.role,!!g.allowFork,g.accountEpoch,g.status]);
     const autoScope = digest({ targets, authorities, selection, audience: audience.sort((a,b) => String(a[0]).localeCompare(String(b[0]))) });
     const changeDigest = digest({ skillId, action, expectedRevision, current: item.current_release_id, base: item.base_release_id,
+      removals: this.localRemovals(skillId),
       previous: baseline?.manifest_digest ?? null, existing, previousTargets: item.targets, previousMode: item.publish_mode,
       grants, grantEpochs, targets, publishMode, authorities, selection,
-      candidate: candidate ? { candidateId: candidate.candidate_id, author: candidate.author_id, base: candidate.base_release_id, manifest: candidate.manifest_digest,
+      candidate: candidate ? { candidateId: candidate.candidate_id, author: candidate.author_id, base: candidate.base_release_id,
+        state: candidate.state, manifest: candidate.manifest_digest,
         bundle: candidate.bundle_digest, tree: candidate.tree_digest, bytes: candidate.bytes } : null });
     return { item, candidate, changeDigest, targets, authorities, artifacts, baseline, existing, autoScope, dependencies };
   }
@@ -273,6 +315,13 @@ export class PlatformSkills {
       if (item.publish_mode !== change.publishMode) diff.scopeChanges.push('publishMode');
     } else if (candidate) {
       diff = manifestDiff(baseline ? JSON.parse(baseline.manifest) : null, JSON.parse(candidate.manifest));
+      if (candidate.state === 'conflict' && item.current_release_id) {
+        // Base, current and the proposed local version, so a later submitter never overwrites silently.
+        const base = candidate.base_release_id ? this.releaseManifest(candidate.base_release_id) : null;
+        diff.threeWay = { ...(candidate.base_release_id ? { baseId: candidate.base_release_id } : {}),
+          theirsId: item.current_release_id, oursId: candidate.candidate_id,
+          theirs: manifestDiff(base, JSON.parse(baseline!.manifest)).files, ours: manifestDiff(base, JSON.parse(candidate.manifest)).files };
+      }
       if (change.action === 'publish') {
         diff.targets = targets;
         if (item.targets !== json(targets)) diff.scopeChanges.push('targets');
@@ -283,6 +332,20 @@ export class PlatformSkills {
     this.store.db.prepare('INSERT INTO platform_skill_confirmations VALUES (?,?,?,?,?,NULL)')
       .run(confirmationId,who.subject,change.skillId,changeDigest,expiresAt);
     return { skillId: change.skillId, revision: change.expectedRevision, diff, confirmationId, changeDigest, expiresAt };
+  }
+
+  /** Manifest of any release by ID. Internal lineage only: callers check visibility of upstream releases. */
+  protected releaseManifest(releaseId: string): SkillManifest {
+    const row = this.store.db.prepare(`SELECT c.manifest FROM platform_skill_releases r JOIN platform_skill_candidates c
+      USING(candidate_id,skill_id) WHERE r.release_id=?`).get(releaseId);
+    requirePlatform(row, 'revision/conflict');
+    return JSON.parse(String(row.manifest));
+  }
+
+  /** Scopes with an active local uninstall. Maintainer configuration never reinstalls them. */
+  protected localRemovals(skillId: string): string[] {
+    return sqliteAll<{ scope: string }>(this.store, `SELECT scope FROM platform_skill_removals WHERE skill_id=? AND mode='local'
+      AND restored_at IS NULL ORDER BY scope`, skillId).map(row => row.scope);
   }
 
   commit(actor: SkillActor, change: Change & { confirmationId: string; changeDigest: string }) {
@@ -346,24 +409,7 @@ export class PlatformSkills {
       }
     }
     this.store.db.prepare('UPDATE platform_skills SET revision=? WHERE skill_id=?').run(revision,skillId);
-    if (releaseId) for (const [index,target] of targets.entries()) {
-      const authority = digest(authorities[index]);
-      const unchanged = change.action === 'configure' && (JSON.parse(item.targets) as SkillTarget[]).some(old => json(old) === json(target))
-        && this.store.db.prepare(`SELECT 1 FROM platform_skill_installs JOIN platform_skill_deliveries USING(delivery_id,skill_id)
-          WHERE skill_id=? AND scope=? AND release_id=? AND authority_digest=?`).get(skillId,json(target),releaseId,authority);
-      if (!unchanged) this.install(item,releaseId,target,authority);
-      const current = this.current(target,0,now);
-      requirePlatform(current.some(change => change.payload.skillId === skillId),'permission/denied');
-      // The dependency selection is part of a permit. Give every affected pending item a durable cursor,
-      // even if a client loses the first page returned after access is restored.
-      if (!unchanged) for (const dependent of current) {
-        const { payload, state, dependencyIds, slug } = dependent;
-        if (payload.action === 'install' && payload.skillId !== skillId && dependencyIds.includes(skillId)
-          && (state === 'pending' || state === 'deferred')) {
-          this.install({ skill_id: payload.skillId, slug },payload.releaseId,target,authority);
-        }
-      }
-    }
+    if (releaseId) this.distribute(item, releaseId, targets, authorities, now, change.action === 'configure' ? JSON.parse(item.targets) : []);
     if (change.action === 'publish') {
       requirePlatform(releaseId);
       return { skillId, revision, state: 'published' as const, releaseId };
@@ -372,9 +418,69 @@ export class PlatformSkills {
     return { skillId, revision };
   }
 
-  private install(item: Pick<Item, 'skill_id' | 'slug'>, releaseId: string, target: SkillTarget, authority: string) {
+  /**
+   * Point each target at `releaseId` with a higher target revision. `kept` lists previous targets whose unchanged
+   * install stays as is. A locally uninstalled scope gets nothing until its owner restores it.
+   */
+  protected distribute(item: Pick<Item, 'skill_id' | 'slug'>, releaseId: string, targets: SkillTarget[], authorities: unknown[], now: number,
+    kept: SkillTarget[] = [], action: 'install' | 'rollback' = 'install') {
+    const skillId = item.skill_id;
+    for (const [index,target] of targets.entries()) {
+      const authority = digest(authorities[index]);
+      const unchanged = kept.some(old => json(old) === json(target))
+        && this.store.db.prepare(`SELECT 1 FROM platform_skill_installs JOIN platform_skill_deliveries USING(delivery_id,skill_id)
+          WHERE skill_id=? AND scope=? AND release_id=? AND authority_digest=?`).get(skillId,json(target),releaseId,authority);
+      const created = !unchanged && this.install(item,releaseId,target,authority,action);
+      if (!unchanged && !created) continue;
+      const current = this.current(target,0,now);
+      requirePlatform(current.some(change => change.payload.skillId === skillId),'permission/denied');
+      // The dependency selection is part of a permit. Give every affected pending item a durable cursor,
+      // even if a client loses the first page returned after access is restored.
+      if (!unchanged) for (const dependent of current) {
+        const { payload, state, dependencyIds, slug } = dependent;
+        if (payload.action !== 'remove' && payload.skillId !== skillId && dependencyIds.includes(skillId)
+          && (state === 'pending' || state === 'deferred')) {
+          this.install({ skill_id: payload.skillId, slug },payload.releaseId,target,authority,payload.action);
+        }
+      }
+    }
+  }
+
+  protected slotOf(target: SkillTarget) {
+    return target.targetKind === 'host' ? target.targetId : json(target);
+  }
+
+  protected nextRevision(target: SkillTarget) {
+    const cursor = this.store.db.prepare(`SELECT coalesce(max(revision),0) AS revision FROM platform_skill_deliveries
+      WHERE target_kind=? AND target_id=?`).get(target.targetKind,target.targetId);
+    return increment(Number(cursor?.revision));
+  }
+
+  /**
+   * Replace this skill's install on one scope by a removal with a higher target revision. The slot stays owned by
+   * the skill until the endpoint reports removed, so a same-name skill never displaces an unconfirmed one.
+   */
+  protected removeFrom(item: Pick<Item, 'skill_id' | 'slug'>, target: SkillTarget, now: number): boolean {
+    const slot = this.slotOf(target);
+    const row = this.store.db.prepare(`SELECT i.state,d.action FROM platform_skill_installs i JOIN platform_skill_deliveries d USING(delivery_id)
+      WHERE i.slot=? AND i.slug=? AND i.skill_id=? AND d.scope=?`).get(slot,item.slug,item.skill_id,json(target));
+    if (!row || row.action === 'remove') return false;
+    let authority: string;
+    try { authority = digest(deliveryBinding(this.store,target,now)); } catch { authority = digest(null); }
+    const deliveryId = id('delivery');
+    this.store.db.prepare("INSERT INTO platform_skill_deliveries VALUES (?,?,?,?,?,NULL,?,'remove',?)")
+      .run(deliveryId,target.targetKind,target.targetId,json(target),item.skill_id,authority,this.nextRevision(target));
+    this.store.db.prepare(`UPDATE platform_skill_installs SET delivery_id=?,state='pending',error=NULL WHERE slot=? AND slug=? AND skill_id=?`)
+      .run(deliveryId,slot,item.slug,item.skill_id);
+    return true;
+  }
+
+  private install(item: Pick<Item, 'skill_id' | 'slug'>, releaseId: string, target: SkillTarget, authority: string,
+    action: 'install' | 'rollback' = 'install'): boolean {
+    if (this.store.db.prepare(`SELECT 1 FROM platform_skill_removals WHERE skill_id=? AND scope=? AND mode='local' AND restored_at IS NULL`)
+      .get(item.skill_id,json(target))) return false;
     const { targetKind, targetId } = target;
-    const slot = targetKind === 'host' ? targetId : json(target);
+    const slot = this.slotOf(target);
     const row = this.store.db.prepare(`SELECT c.manifest FROM platform_skill_releases r JOIN platform_skill_candidates c USING(candidate_id)
       WHERE release_id=?`).get(releaseId);
     requirePlatform(row);
@@ -382,28 +488,30 @@ export class PlatformSkills {
     requirePlatform(targetKind === 'host' ? manifest.executors.includes('dsh') : manifest.executors.includes('bot') && manifest.modelInvocable
       && !manifest.files.some(file => file.path.startsWith('scripts/')), 'permission/denied');
     const deliveryId = id('delivery');
-    const cursor = this.store.db.prepare(`SELECT coalesce(max(revision),0) AS revision FROM platform_skill_deliveries
-      WHERE target_kind=? AND target_id=?`).get(targetKind,targetId);
-    const revision = increment(Number(cursor?.revision));
-    this.store.db.prepare("INSERT INTO platform_skill_deliveries VALUES (?,?,?,?,?,?,?,'install',?)")
-      .run(deliveryId,targetKind,targetId,json(target),item.skill_id,releaseId,authority,revision);
+    const revision = this.nextRevision(target);
+    this.store.db.prepare("INSERT INTO platform_skill_deliveries VALUES (?,?,?,?,?,?,?,?,?)")
+      .run(deliveryId,targetKind,targetId,json(target),item.skill_id,releaseId,authority,action,revision);
+    // One active skill per host name. Another skill takes the slot only after the endpoint confirmed removal.
     requirePlatform(this.store.db.prepare(`INSERT INTO platform_skill_installs(slot,slug,skill_id,delivery_id,state) VALUES (?,?,?,?,'pending')
-      ON CONFLICT(slot,slug) DO UPDATE SET delivery_id=excluded.delivery_id,state='pending',error=NULL
-      WHERE skill_id=excluded.skill_id`).run(slot,item.slug,item.skill_id,deliveryId).changes === 1,'revision/conflict');
+      ON CONFLICT(slot,slug) DO UPDATE SET delivery_id=excluded.delivery_id,state='pending',error=NULL,skill_id=excluded.skill_id,
+        applied_release_id=CASE WHEN skill_id=excluded.skill_id THEN applied_release_id END,
+        observed_digest=CASE WHEN skill_id=excluded.skill_id THEN observed_digest END
+      WHERE skill_id=excluded.skill_id OR state='removed'`).run(slot,item.slug,item.skill_id,deliveryId).changes === 1,'revision/conflict');
+    return true;
   }
 
-  protected current(target: SkillTarget, since: number, now: number): Array<{
-    payload: SkillDelivery; state: InstallState; ownerKind: SkillOwnerKind; signature: string; selection: string; dependencyIds: string[]; slug: string;
-  }> {
+  protected current(target: SkillTarget, since: number, now: number): CurrentChange[] {
     const authority = deliveryAuthority(this.store,target,now);
     const rows = sqliteAll<{ delivery_id: string; revision: number; skill_id: string; release_id: string; manifest_digest: string;
-      bundle_digest: string; tree_digest: string; bytes: number; state: InstallState; owner_kind: SkillOwnerKind; manifest: string; signature: string }>(this.store,
-      `SELECT s.owner_kind,c.manifest,d.delivery_id,d.revision,d.skill_id,d.release_id,r.signature,
+      bundle_digest: string; tree_digest: string; bytes: number; state: InstallState; owner_kind: SkillOwnerKind; manifest: string; signature: string;
+      action: 'install' | 'rollback' }>(this.store,
+      `SELECT s.owner_kind,c.manifest,d.delivery_id,d.revision,d.skill_id,d.release_id,d.action,r.signature,
       r.manifest_digest,r.bundle_digest,r.tree_digest,r.bytes,i.state FROM platform_skill_deliveries d
       JOIN platform_skill_installs i USING(delivery_id,skill_id) JOIN platform_skill_releases r USING(release_id,skill_id)
       JOIN platform_skill_candidates c USING(candidate_id,skill_id)
       JOIN platform_skills s USING(skill_id) WHERE d.scope=? AND d.authority_digest=?
-      AND d.action='install' AND s.current_release_id=d.release_id AND c.state='published'
+      AND d.action IN ('install','rollback') AND s.current_release_id=d.release_id AND c.state='published' AND s.retired_revision IS NULL
+      AND NOT EXISTS (SELECT 1 FROM platform_skill_removals x WHERE x.skill_id=d.skill_id AND x.scope=d.scope AND x.mode='local' AND x.restored_at IS NULL)
       AND EXISTS (SELECT 1 FROM json_each(s.targets) WHERE value=d.scope)
       AND (s.owner_id=? OR s.owner_kind='builtin' OR EXISTS (SELECT 1 FROM platform_skill_access a WHERE a.skill_id=s.skill_id AND a.subject_id=?))
       ORDER BY d.revision`,json(target),digest(deliveryBinding(this.store,target,now)),target.accountId,target.accountId);
@@ -411,7 +519,15 @@ export class PlatformSkills {
     const entries = rows.map(row => ({ skillId: row.skill_id, manifest: JSON.parse(row.manifest) as SkillManifest }));
     const executor = target.targetKind === 'host' ? 'dsh' : 'bot';
     const selected = new Map(rows.map(row => [row.skill_id,row]));
-    return rows.flatMap((row,index) => {
+    // A removal needs only the endpoint's current authority. Losing access to the skill must not strand it.
+    const removals = sqliteAll<{ delivery_id: string; revision: number; skill_id: string; state: InstallState; owner_kind: SkillOwnerKind; slug: string }>(this.store,
+      `SELECT d.delivery_id,d.revision,d.skill_id,i.state,s.owner_kind,s.slug FROM platform_skill_deliveries d
+       JOIN platform_skill_installs i USING(delivery_id,skill_id) JOIN platform_skills s USING(skill_id)
+       WHERE d.scope=? AND d.action='remove' AND d.revision>? ORDER BY d.revision`,json(target),since)
+      .map((row): CurrentChange => ({ state: row.state, ownerKind: row.owner_kind, signature: '', selection: digest(['remove',row.delivery_id]),
+        dependencyIds: [], slug: row.slug, payload: { action: 'remove', target, grantEpoch: authority.grantEpoch, policyRevision: authority.policyRevision,
+          issuedAt: now, expiresAt: Math.min(authority.expiresAt, now + 60_000), deliveryId: row.delivery_id, skillId: row.skill_id, desiredRevision: row.revision } }));
+    return rows.flatMap((row,index): CurrentChange[] => {
       if (row.revision <= since) return [];
       const manifest = entries[index]!.manifest;
       if (executor === 'bot' && manifest.files.some(file => file.path.startsWith('scripts/'))) return [];
@@ -420,17 +536,17 @@ export class PlatformSkills {
       if (!closure) return [];
       const dependencies = closure.skillIds.map(key => selected.get(key)!);
       if (dependencies.some(dep => dep !== row && (dep.state === 'failed' || dep.state === 'unknown'))) return [];
-      const payload: SkillDelivery = { action: 'install', target, grantEpoch: authority.grantEpoch, policyRevision: authority.policyRevision,
+      const payload: SkillDelivery = { action: row.action, target, grantEpoch: authority.grantEpoch, policyRevision: authority.policyRevision,
         issuedAt: now, expiresAt: Math.min(authority.expiresAt, now + 60_000), deliveryId: row.delivery_id, skillId: row.skill_id,
         desiredRevision: row.revision, releaseId: row.release_id, manifestDigest: row.manifest_digest, bundleDigest: row.bundle_digest,
         treeDigest: row.tree_digest, bytes: row.bytes };
       return [{ payload, state: row.state, ownerKind: row.owner_kind, signature: row.signature, dependencyIds: closure.skillIds, slug: manifest.slug, selection: digest(dependencies.map(dep => dep.delivery_id)) }];
-    });
+    }).concat(removals).sort((a,b) => a.payload.desiredRevision - b.payload.desiredRevision);
   }
 
-  protected issue(subject: string, change: ReturnType<PlatformSkills['current']>[number], now: number) {
+  protected issue(subject: string, change: CurrentChange, now: number) {
     const { payload, selection, signature } = change;
-    const release = this.signing.skillRelease(signature,payload,now);
+    const release = payload.action === 'remove' ? undefined : this.signing.skillRelease(signature,payload,now);
     const signed = this.signing.signSkill({ purpose: payload.target.targetKind === 'host' ? 'host-skill-delivery' : 'bot-skill-delivery', payload });
     requirePlatform(signed.purpose !== 'skill-release');
     // Keep only the latest permit. A download identifies the delivery, not a client-provided envelope.
@@ -441,13 +557,13 @@ export class PlatformSkills {
     return { signed, release };
   }
 
-  protected checkPermit(subject: string, change: ReturnType<PlatformSkills['current']>[number], now: number) {
+  protected checkPermit(subject: string, change: CurrentChange, now: number) {
     const { payload, selection, signature } = change;
     const permit = sqliteGet<Operation>(this.store, `SELECT * FROM platform_skill_operations
       WHERE subject=? AND method='permit' AND operation_id=?`,subject,payload.deliveryId);
     requirePlatform(permit && permit.parameter_digest === selection,'permission/denied');
     this.signing.checkSkillDelivery(permit.receipt,payload,now);
-    this.signing.skillRelease(signature,payload,now);
+    if (payload.action !== 'remove') this.signing.skillRelease(signature,payload,now);
   }
 
   /** Target must be resolved from the enrolled endpoint and its granted projection. */
@@ -466,11 +582,20 @@ export class PlatformSkills {
     });
   }
 
-  protected recordReport(subject: string, report: SkillReport, current: ReturnType<PlatformSkills['current']>[number], now: number) {
+  protected recordReport(subject: string, report: SkillReport, current: CurrentChange, now: number) {
     const { payload, state } = current;
     return this.record(subject,'report',report,now,() => {
       this.checkPermit(subject,current,now);
       const applied = report.state === 'applied';
+      if (payload.action === 'remove') {
+        // Removal is final for this delivery. A later install needs a new delivery and a higher revision.
+        requirePlatform(matchesSkillReport(report,payload) && (report.state === 'removed' || report.state === 'failed')
+          && (state === 'pending' || state === 'failed'),'revision/conflict');
+        this.store.db.prepare(`UPDATE platform_skill_installs SET state=?,error=?,applied_release_id=CASE WHEN ?='removed' THEN NULL ELSE applied_release_id END,
+          observed_digest=CASE WHEN ?='removed' THEN NULL ELSE observed_digest END WHERE delivery_id=?`)
+          .run(report.state, report.state === 'failed' ? report.error : null, report.state, report.state, report.deliveryId);
+        return { skillId: payload.skillId, revision: payload.desiredRevision };
+      }
       requirePlatform(matchesSkillReport(report,payload) && (state === 'pending' || state === 'deferred'
         || (state === 'unknown' && (applied || report.state === 'failed'))),'revision/conflict');
       this.store.db.prepare(`UPDATE platform_skill_installs SET state=?,error=?,applied_release_id=coalesce(?,applied_release_id),

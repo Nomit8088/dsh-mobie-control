@@ -1,5 +1,5 @@
 import { type BotManagedSkillSetArgs, type BotManagedSkillSummary, type SkillManifest, type SkillTarget } from "@dsh-mobile/protocol";
-import type { ManagedSkill } from "@dsh-mobile/protocol/skill-consumer";
+import type { ManagedSkill, RemovedSkill } from "@dsh-mobile/protocol/skill-consumer";
 import type { BotAdmissionController } from "./admission.ts";
 import type { BotSkillStore } from "./skill-store.ts";
 import { type BotSkillPermissionContext } from "./skills.ts";
@@ -19,7 +19,9 @@ export declare class BotManagedSkills {
     private readonly admission;
     private readonly store;
     private readonly installed;
-    constructor(admission: BotAdmissionController, store: BotSkillStore, installed: () => readonly ManagedSkill[]);
+    private readonly removed;
+    /** `removed` lists completed removals of this node. Their names stay reserved so a same-name public skill never takes over. */
+    constructor(admission: BotAdmissionController, store: BotSkillStore, installed: () => readonly ManagedSkill[], removed?: () => readonly RemovedSkill[]);
     private evaluate;
     list(ctx: BotSkillPermissionContext): BotManagedSkillSummary[];
     set(ctx: BotSkillPermissionContext, args: BotManagedSkillSetArgs): {

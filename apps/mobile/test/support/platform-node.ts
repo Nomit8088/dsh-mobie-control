@@ -172,6 +172,7 @@ export class NodePlatformTransport implements PlatformApiTransport {
             status: res.statusCode ?? 0,
             body: Buffer.concat(chunks).toString("utf8"),
             generation,
+            headers: Object.fromEntries(Object.entries(res.headers).filter((entry): entry is [string, string] => typeof entry[1] === "string")),
           });
         });
         res.on("error", () => fail(new PlatformTransportError("network", "platform response stream failed")));

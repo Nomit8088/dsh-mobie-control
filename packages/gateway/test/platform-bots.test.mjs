@@ -346,7 +346,7 @@ test('Schema v11->v19 migration preserves accounts, drops single-key keysets and
 
   const checkDb = new DatabaseSync(dbPath, { readOnly: true });
   try {
-    assert.equal(checkDb.prepare('PRAGMA user_version').get().user_version, 22);
+    assert.equal(checkDb.prepare('PRAGMA user_version').get().user_version, 23);
     assert.equal(checkDb.prepare('SELECT count(*) AS n FROM platform_users').get().n, 1);
     assert.equal(checkDb.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE name IN ('platform_trust','platform_keysets','platform_bot_trust','platform_bot_keysets','platform_bot_personal_nodes','platform_bot_personal_accounts','platform_connections','platform_connection_grants','platform_connection_attempts')").get().n, 0);
     assert.equal(checkDb.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE type='table' AND name IN ('platform_bot_node_catalogs','platform_bot_account_policies','platform_bot_account_usage')").get().n, 3);
@@ -1147,7 +1147,7 @@ test('Schema v16->v17 drops legacy Gateway connector tables and keeps connectors
 
   const checkDb = new DatabaseSync(dbPath, { readOnly: true });
   try {
-    assert.equal(checkDb.prepare('PRAGMA user_version').get().user_version, 22);
+    assert.equal(checkDb.prepare('PRAGMA user_version').get().user_version, 23);
     assert.equal(checkDb.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE type='table' AND name IN ('platform_connections','platform_connection_grants','platform_connection_attempts')").get().n, 0);
   } finally {
     checkDb.close();
@@ -1732,7 +1732,7 @@ test('shared Bot groups enforce membership, one-time invitations, moderation, an
   initial.close();
   const migrated = new PlatformStore(options);
   assert.equal(migrated.issuer, legacyIssuer);
-  assert.equal(migrated.db.prepare('PRAGMA user_version').get().user_version, 22);
+  assert.equal(migrated.db.prepare('PRAGMA user_version').get().user_version, 23);
   assert.deepEqual(migrated.db.prepare('SELECT * FROM platform_users').all(), legacyAccounts);
   assert.deepEqual(migrated.db.prepare('SELECT * FROM platform_bot_nodes').all(), legacyNodes);
   for (const table of ['platform_bot_groups', 'platform_bot_group_members', 'platform_bot_group_bots', 'platform_bot_group_invites']) {

@@ -31,7 +31,7 @@
     "build:app:macos": "bash tools/android-env/build-android.sh",
     "build:gateway": "pnpm --filter @dsh-mobile/gateway build",
     "test:bridge": "pnpm --filter @dsh-mobile/bridge test",
-    "test:bridge:probe": "node --test tools/bridge-probe/phase-c-fixed-owner-integration.test.mjs tools/bridge-probe/p1e-skill-install.test.mjs",
+    "test:bridge:probe": "node --test tools/bridge-probe/phase-c-fixed-owner-integration.test.mjs tools/bridge-probe/p1e-skill-install.test.mjs tools/bridge-probe/p1f-skill-lifecycle.test.mjs",
     "test:app": "pnpm --filter @dsh-mobile/mobile test",
     "typecheck:bridge": "pnpm --filter @dsh-mobile/bridge typecheck",
     "typecheck:app": "pnpm --filter @dsh-mobile/mobile typecheck",

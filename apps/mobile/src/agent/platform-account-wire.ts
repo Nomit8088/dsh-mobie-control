@@ -56,6 +56,7 @@ import {
   PLATFORM_TRUST_TIME_PATH,
   PlatformTransportError,
   type PlatformApiRequest,
+  type PlatformApiResponse,
   type PlatformApiTransport,
   type PlatformTransportGeneration,
 } from "../contracts/platform-transport.ts";
@@ -233,6 +234,13 @@ export interface ProvenTarget {
   readonly method: "GET" | "POST";
   readonly body?: unknown;
   readonly headers?: PlatformApiRequest["headers"];
+  /** Also sent on the challenge request, for routes whose challenge negotiates a capability header. */
+  readonly challengeHeaders?: PlatformApiRequest["headers"];
+  /**
+   * Headers a 2xx challenge and target response must echo. Checked only when the transport exposes
+   * response headers; a mismatch fails with `PLATFORM_ECHO_MISSING`.
+   */
+  readonly echoHeaders?: PlatformApiRequest["headers"];
   readonly identity: {
     readonly deviceId: string;
     readonly publicKey: string | null;
@@ -254,6 +262,14 @@ export interface PendingRefresh {
   readonly requestId: string;
   readonly deadline: number;
   readonly token: string;
+}
+
+/** Failure code of a 2xx response whose exposed headers lack a required capability echo. */
+export const PLATFORM_ECHO_MISSING = "header/echo-missing";
+
+export function missingEcho(response: PlatformApiResponse, expected: PlatformApiRequest["headers"]): boolean {
+  if (!expected || response.headers === undefined) return false;
+  return Object.entries(expected).some(([name, value]) => response.headers?.[name.toLowerCase()] !== value);
 }
 
 export function ok<T>(value: T): PlatformAccountSuccess<T> {

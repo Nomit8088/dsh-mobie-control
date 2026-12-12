@@ -27,6 +27,8 @@ const requests = {
   configure: { ...write, skillId, grants: [{ subjectId: accountId, role: 'use', allowFork: false }], targets: [node], publishMode: 'confirm', changeDigest: digest },
   fork: { ...write, skillId, releaseId }, rollback: { ...write, skillId, releaseId, confirmationId },
   remove: { ...write, skillId, mode: 'local', targetId: host.targetId, confirmationId },
+  restore: { ...write, skillId, mode: 'retire', confirmationId },
+  track: { ...write, skillId, upstreamReleaseId: releaseId, decision: 'ignore', confirmationId },
   plan: { targetId: host.targetId, sinceRevision: 0 }, download: { deliveryId, releaseId, offset: 0, length: 1 },
   report: { operationId, deliveryId, desiredRevision: 2, releaseId, state: 'applied', observedDigest: treeDigest },
   status: { method: 'report', operationId },
@@ -39,7 +41,7 @@ test('resources/v1 requires both peers and an exact method on the authenticated 
     assert.equal(p.supportsSkillResources(old, caps), false);
     assert.equal(p.supportsSkillResources(caps, old), false);
   }
-  const management = 'list diff begin upload candidate preview review configure fork rollback remove status';
+  const management = 'list diff begin upload candidate preview review configure fork rollback remove restore track status';
   const methods = { host: 'begin upload candidate plan download report status', node: 'plan download report status', app: management, admin: management };
   for (const [channel, allowed] of Object.entries(methods)) {
     for (const [method, args] of Object.entries(requests)) {
@@ -108,7 +110,7 @@ test('status distinguishes unknown from an exact, method-bound write receipt', (
     begin: { uploadId, maxChunkBytes: p.SKILL_MAX_CHUNK_BYTES, expiresAt: 200 }, upload: { nextOffset: 8 },
     candidate: { skillId, candidateId, state: 'conflict' }, preview: { changeDigest: digest, diff: { files: [], scopeChanges: [] }, confirmationId, expiresAt: 300 },
     review: { releaseId, state: 'published' }, configure: {}, fork: { skillId, baseReleaseId: releaseId }, rollback: {},
-    remove: { state: 'retired' }, report: {},
+    remove: { state: 'retired' }, report: {}, restore: { state: 'restored' }, track: { state: 'adopted', releaseId },
   };
   for (const [method, result] of Object.entries(results)) {
     const receipt = { method, operationId, parameterDigest: p.skillCanonicalDigest(requests[method]), result: { ...result, revision: 1 } };
@@ -184,4 +186,37 @@ test('resource plan page and admin path stay bounded and exact', () => {
   assert.equal(p.skillMethodForPath('admin', '/api/v1/admin/resources/skills/review'), 'review');
   assert.equal(p.skillMethodForPath('admin', '/api/v1/admin/resources/skills/download'), null);
   for (const limit of [0,1,20,21,1.5]) assert.equal(p.isSkillRequest('host','plan',{ ...requests.plan, limit }), [1,20].includes(limit));
+});
+
+test('lifecycle previews and confirmations are exact; P1-E fields stay valid and new diff parts are optional', () => {
+  const preview = action => change => p.isSkillRequest('app', 'preview', { ...write, action, change });
+  assert.ok(preview('remove')({ skillId, mode: 'local', targetId: node.targetId }));
+  assert.ok(preview('restore')({ skillId, mode: 'retire' }));
+  assert.ok(preview('track')({ skillId, upstreamReleaseId: releaseId, decision: 'adopt' }));
+  assert.ok(preview('rollback')({ skillId, releaseId }));
+  for (const [action, change] of [['remove', { skillId, mode: 'retire', targetId: host.targetId }], ['restore', { skillId, mode: 'local' }],
+    ['track', { skillId, upstreamReleaseId: candidateId, decision: 'adopt' }], ['track', { skillId, upstreamReleaseId: releaseId, decision: 'merge' }],
+    ['rollback', { skillId, releaseId: candidateId }], ['fork', { skillId, releaseId }]]) assert.equal(preview(action)(change), false, action);
+  for (const method of ['rollback', 'remove', 'restore', 'track']) {
+    const { confirmationId: _, ...missing } = requests[method];
+    assert.equal(p.isSkillRequest('admin', method, missing), false, method);
+    assert.equal(p.isSkillRequest('host', method, requests[method]), false, method);
+    assert.equal(p.isSkillRequest('node', method, requests[method]), false, method);
+  }
+  const files = [{ path: 'SKILL.md', change: 'modified' }];
+  const threeWay = { baseId: releaseId, theirsId: releaseId, oursId: candidateId, theirs: files, ours: [] };
+  const receipt = diff => ({ method: 'preview', operationId, parameterDigest: digest,
+    result: { revision: 1, changeDigest: digest, diff, confirmationId, expiresAt: 3 } });
+  assert.ok(p.isSkillReceipt(receipt({ files: [], scopeChanges: [] })));
+  assert.ok(p.isSkillReceipt(receipt({ files: [], scopeChanges: [], threeWay })));
+  assert.ok(p.isSkillReceipt(receipt({ files: [], scopeChanges: [], threeWay: { ...threeWay, baseId: undefined } })) === false);
+  const { baseId, ...firstImport } = threeWay;
+  assert.ok(p.isSkillReceipt(receipt({ files: [], scopeChanges: [], threeWay: firstImport })));
+  assert.equal(p.isSkillReceipt(receipt({ files: [], scopeChanges: [], threeWay: { ...threeWay, theirs: [{ path: '../x', change: 'added' }] } })), false);
+  assert.equal(p.isSkillReceipt({ ...receipt({ files: [], scopeChanges: [] }), method: 'track', result: { revision: 1, state: 'ignored', releaseId } }), false);
+  // Removal reports never carry a release. An install report never claims removal.
+  const removal = { target: host, grantEpoch: 1, policyRevision: 3, skillId, deliveryId, desiredRevision: 4, issuedAt: 90, expiresAt: 110, action: 'remove' };
+  assert.ok(p.matchesSkillReport({ operationId, deliveryId, desiredRevision: 4, state: 'removed' }, removal));
+  assert.equal(p.matchesSkillReport({ operationId, deliveryId, desiredRevision: 4, state: 'applied', releaseId, observedDigest: treeDigest }, removal), false);
+  assert.equal(p.matchesSkillReport({ operationId, deliveryId, desiredRevision: 4, state: 'removed' }, { ...removal, ...artifact, action: 'rollback' }), false);
 });

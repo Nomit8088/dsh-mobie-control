@@ -31,10 +31,13 @@ export class BotManagedSkills {
     admission;
     store;
     installed;
-    constructor(admission, store, installed) {
+    removed;
+    /** `removed` lists completed removals of this node. Their names stay reserved so a same-name public skill never takes over. */
+    constructor(admission, store, installed, removed = () => []) {
         this.admission = admission;
         this.store = store;
         this.installed = installed;
+        this.removed = removed;
     }
     evaluate(ctx, proposed) {
         const space = this.admission.managedSkillSpace(ctx.accountId, ctx.botId);
@@ -103,7 +106,9 @@ export class BotManagedSkills {
             }
         if (summaries.length > BOT_SKILL_MAX_LIST_ITEMS)
             throw new BotError("skill/invalid");
-        return { summaries, active, space, reserved: new Set([...choices.keys(), ...groups.keys()]) };
+        const retired = this.removed().flatMap(({ target, slug }) => target.targetKind === "node" && target.accountId === ctx.accountId
+            && target.botId === ctx.botId && target.spaceId === space.spaceId && slug ? [slug] : []);
+        return { summaries, active, space, reserved: new Set([...choices.keys(), ...groups.keys(), ...retired]) };
     }
     list(ctx) {
         return this.evaluate(ctx).summaries;

@@ -2,7 +2,7 @@ import {
   BOT_SKILL_MAX_LIST_ITEMS, BotError, resolveSkillDependencies,
   type BotManagedSkillSetArgs, type BotManagedSkillSummary, type SkillManifest, type SkillTarget,
 } from "@dsh-mobile/protocol";
-import type { ManagedSkill } from "@dsh-mobile/protocol/skill-consumer";
+import type { ManagedSkill, RemovedSkill } from "@dsh-mobile/protocol/skill-consumer";
 import type { BotAdmissionController } from "./admission.ts";
 import type { BotSkillStore } from "./skill-store.ts";
 import { isSkillAuthorizedForScope, parseSkillMarkdown, type BotSkillPermissionContext } from "./skills.ts";
@@ -42,10 +42,12 @@ interface Projection {
 }
 
 export class BotManagedSkills {
+  /** `removed` lists completed removals of this node. Their names stay reserved so a same-name public skill never takes over. */
   constructor(
     private readonly admission: BotAdmissionController,
     private readonly store: BotSkillStore,
     private readonly installed: () => readonly ManagedSkill[],
+    private readonly removed: () => readonly RemovedSkill[] = () => [],
   ) {}
 
   private evaluate(ctx: BotSkillPermissionContext, proposed?: BotManagedSkillSetArgs) {
@@ -99,7 +101,9 @@ export class BotManagedSkills {
         requiresSkills: m.requiresSkills, ...(unavailableReason ? { unavailableReason } : {}) });
     }
     if (summaries.length > BOT_SKILL_MAX_LIST_ITEMS) throw new BotError("skill/invalid");
-    return { summaries, active, space, reserved: new Set([...choices.keys(), ...groups.keys()]) };
+    const retired = this.removed().flatMap(({ target, slug }) => target.targetKind === "node" && target.accountId === ctx.accountId
+      && target.botId === ctx.botId && target.spaceId === space.spaceId && slug ? [slug] : []);
+    return { summaries, active, space, reserved: new Set([...choices.keys(), ...groups.keys(), ...retired]) };
   }
 
   list(ctx: BotSkillPermissionContext) {

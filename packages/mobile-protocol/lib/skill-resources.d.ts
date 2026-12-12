@@ -84,7 +84,7 @@ interface Configuration {
     targets: SkillTarget[];
     publishMode: SkillPublishMode;
 }
-type Removal = {
+export type SkillRemoval = {
     skillId: string;
 } & ({
     mode: 'local';
@@ -92,6 +92,14 @@ type Removal = {
 } | {
     mode: 'retire';
 });
+type Removal = SkillRemoval;
+/** `ignore` skips one upstream release. `adopt` moves the fork baseline, fast-forwarding only an unmodified copy. */
+export type SkillTrackDecision = 'ignore' | 'adopt';
+export interface SkillTrack {
+    skillId: string;
+    upstreamReleaseId: string;
+    decision: SkillTrackDecision;
+}
 type Preview = {
     action: 'publish' | 'reject';
     change: {
@@ -107,8 +115,11 @@ type Preview = {
         releaseId: string;
     };
 } | {
-    action: 'remove';
+    action: 'remove' | 'restore';
     change: Removal;
+} | {
+    action: 'track';
+    change: SkillTrack;
 };
 export type SkillReport = Write & {
     deliveryId: string;
@@ -181,6 +192,13 @@ export interface SkillRequestMap {
     remove: Edit & Removal & {
         confirmationId: string;
     };
+    /** Clears the active removal record of the same mode and scope. A retired skill cannot be restored locally. */
+    restore: Edit & Removal & {
+        confirmationId: string;
+    };
+    track: Edit & SkillTrack & {
+        confirmationId: string;
+    };
     /** `inspectDeliveryId` re-authorizes one known delivery, including an applied one, without moving the cursor. */
     plan: {
         targetId: string;
@@ -231,14 +249,48 @@ export interface SkillSummary extends SkillMetadata {
     /** Maintainers see every target. Other readers see only their own. */
     targets?: SkillTarget[];
     installs?: SkillInstallStatus[];
+    /** Deletion revision of an active global retirement. */
+    retiredRevision?: number;
+    /** Whether the caller may fork the current release now. */
+    canFork?: boolean;
+    /** Maintainers only: newest published versions, for rollback. */
+    releases?: SkillReleaseSummary[];
+    /** Forks only. Unavailable means the upstream is no longer visible and nothing else is disclosed. */
+    upstream?: SkillUpstream;
+    /** Removal records visible to the caller, newest first: their own local uninstalls, and retirement. */
+    removals?: SkillRemovalRecord[];
 }
-export type SkillInstallState = 'pending' | 'deferred' | 'applied' | 'failed' | 'unknown' | 'revoked' | 'conflict';
+export interface SkillReleaseSummary {
+    releaseId: string;
+    version: string;
+    createdAt: number;
+}
+export type SkillUpstream = {
+    state: 'current' | 'available' | 'ignored';
+    releaseId: string;
+    version: string;
+    modified: boolean;
+} | {
+    state: 'unavailable';
+    modified: boolean;
+};
+export interface SkillRemovalRecord {
+    mode: 'local' | 'retire';
+    target?: SkillTarget;
+    revision: number;
+    removedAt: number;
+    restoredAt?: number;
+    restoreRevision?: number;
+}
+export type SkillInstallState = 'pending' | 'deferred' | 'applied' | 'failed' | 'unknown' | 'removed' | 'revoked' | 'conflict';
 export interface SkillInstallStatus {
+    /** `desiredReleaseId` and `desiredVersion` are absent for a removal. */
     target: SkillTarget;
-    desiredReleaseId: string;
+    desiredReleaseId?: string;
     desiredRevision: number;
-    desiredVersion: string;
+    desiredVersion?: string;
     state: SkillInstallState;
+    action?: 'install' | 'rollback' | 'remove';
     appliedReleaseId?: string;
     appliedVersion?: string;
     appliedRevision?: number;
@@ -263,6 +315,15 @@ export interface SkillDiff {
         releaseId: string;
         revision: number;
     }[];
+    /** Conflicts and fork updates: changes from the common base to the other side and to this side. */
+    threeWay?: SkillThreeWay;
+}
+export interface SkillThreeWay {
+    baseId?: string;
+    theirsId: string;
+    oursId: string;
+    theirs: SkillDiff['files'];
+    ours: SkillDiff['files'];
 }
 interface Revision {
     revision: number;
@@ -312,6 +373,15 @@ export interface SkillResponseMap {
     remove: Revision & {
         state: 'uninstalled' | 'retired';
     };
+    restore: Revision & {
+        state: 'restored';
+    };
+    track: Revision & ({
+        state: 'ignored';
+    } | {
+        state: 'adopted';
+        releaseId?: string;
+    });
     plan: {
         signedChanges: Exclude<SkillSigned, {
             purpose: 'skill-release';
@@ -334,7 +404,7 @@ export interface SkillResponseMap {
 /** Returned only for `inspectDeliveryId`. Authenticated, unsigned. Signatures still bind the artifact and target. */
 export interface SkillInspection {
     ownerKind: SkillOwnerKind;
-    state: 'pending' | 'deferred' | 'applied' | 'failed' | 'unknown';
+    state: 'pending' | 'deferred' | 'applied' | 'failed' | 'unknown' | 'removed';
 }
 export type SkillReceipt = {
     [M in SkillWriteMethod]: {

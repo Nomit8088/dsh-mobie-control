@@ -241,6 +241,11 @@ export class BotPlatformSync {
     return this.#skillConsumer?.active() ?? [];
   }
 
+  /** Tombstones of completed removals, used to keep removed names reserved. */
+  removedManagedSkills() {
+    return this.#skillConsumer?.removed() ?? [];
+  }
+
   async syncSkillsOnce(): Promise<void> {
     if (!this.#skillConsumer) return;
     if (!this.#skillSync) {

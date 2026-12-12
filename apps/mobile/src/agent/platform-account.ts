@@ -186,7 +186,17 @@ import {
   trustEffectiveKeyset,
   type TrustKeyset,
   type TrustState,
+  parseSkillRequest,
+  type SkillRequestMap,
+  type SkillResponseMap,
 } from "@dsh-mobile/protocol";
+import {
+  APP_SKILL_RESOURCES_PATH,
+  SKILL_RESOURCES_HEADERS,
+  parseSkillResult,
+  type AppSkillMethod,
+  type SkillResourceReply,
+} from "./skill-resources.ts";
 
 /** Refresh the root-signed trust bundle when the local document is older than this. */
 const APP_TRUST_REFRESH_MS = 6 * 3_600_000;
@@ -247,10 +257,12 @@ import {
   type PlatformScope,
 } from "../store/platform-scope.ts";
 import {
+  PLATFORM_ECHO_MISSING,
   PLATFORM_RETIREMENT_STORAGE_KEY,
   PLATFORM_TIME_STORAGE_KEY,
   PLATFORM_TRUST_STORAGE_KEY,
   canonicalHeaderValue,
+  missingEcho,
   diagnosticPaths,
   errorCodeFrom,
   fail,
@@ -1859,6 +1871,40 @@ export class PlatformAccountClient {
     }, signal, body);
   }
 
+  /**
+   * One Gateway Skill resource request on the App channel with `app-register` proof. The challenge and
+   * the request both carry `x-cetus-resources`; a 2xx without the echo (when the transport exposes
+   * headers), 404/405/501 or a challenge `400 request/invalid` means this Gateway lacks the route.
+   * The Android transport does not expose headers, so on device strict result validation also applies.
+   */
+  async skillResource<M extends AppSkillMethod>(method: M, registrationId: string, input: SkillRequestMap[M],
+    options: { signal?: AbortSignal; timeoutMs?: number } = {}): Promise<PlatformAccountResult<SkillResourceReply<SkillResponseMap[M]>>> {
+    const body = parseSkillRequest("app", method, input);
+    if (!body) return fail("invalid-input", false);
+    const generation = this.generation;
+    const access = await this.ensureAccess();
+    if (!access.ok) return access;
+    const session = access.value;
+    const current = () => !options.signal?.aborted && platformGenerationMatches(generation, this.generation)
+      && this.getAuthorizedSession()?.loginSessionId === session.loginSessionId;
+    if (!current()) return fail("stale-generation", true);
+    const result = await this.proven({
+      path: `${APP_SKILL_RESOURCES_PATH}${method}`, method: "POST", body, signal: options.signal, timeoutMs: options.timeoutMs,
+      headers: SKILL_RESOURCES_HEADERS, challengeHeaders: SKILL_RESOURCES_HEADERS, echoHeaders: SKILL_RESOURCES_HEADERS,
+      identity: { deviceId: session.deviceId, publicKey: null, hostId: null, registrationId },
+      credential: { scheme: "bearer", token: session.accessToken },
+      expectedProfileLogin: session.loginSessionId,
+    });
+    if (!current()) return fail("stale-generation", true);
+    if (!result.ok) {
+      const unsupported = result.code === PLATFORM_ECHO_MISSING || result.status === 404 || result.status === 405 || result.status === 501
+        || (result.status === 400 && result.code === "request/invalid");
+      return unsupported ? ok({ supported: false }) : result;
+    }
+    const value = result.value.origin === this.origin ? parseSkillResult(method, body, safeJson(result.value.body)) : null;
+    return value === null ? fail("invalid-response", false) : ok({ supported: true, value });
+  }
+
   private async registeredAppRequest<T>(path: string, registrationId: string, parseResponse: (input: unknown) => T | null,
     signal?: AbortSignal, body?: object): Promise<PlatformAccountResult<T>> {
     const generation = this.generation;
@@ -2567,6 +2613,7 @@ export class PlatformAccountClient {
       path: PLATFORM_CHALLENGE_PATH,
       method: "POST",
       body: platformCanonicalJson(challengeBody),
+      headers: target.challengeHeaders,
       credential: target.credential,
       generation,
       signal: target.signal,
@@ -2576,6 +2623,7 @@ export class PlatformAccountClient {
     if (challengeRes.value.status < 200 || challengeRes.value.status >= 300) {
       return statusFailure(challengeRes.value.status, challengeRes.value.body);
     }
+    if (missingEcho(challengeRes.value, target.echoHeaders)) return fail("invalid-response", false, { code: PLATFORM_ECHO_MISSING });
     const challenge = parsePlatformChallenge(safeJson(challengeRes.value.body));
     if (challenge === null) return fail("invalid-response", false);
     if (target.expectedProfileLogin !== undefined && (challenge.loginSessionId !== target.expectedProfileLogin
@@ -2632,6 +2680,7 @@ export class PlatformAccountClient {
     if (targetRes.value.status < 200 || targetRes.value.status >= 300) {
       return statusFailure(targetRes.value.status, targetRes.value.body);
     }
+    if (missingEcho(targetRes.value, target.echoHeaders)) return fail("invalid-response", false, { code: PLATFORM_ECHO_MISSING });
     return ok(targetRes.value);
   }
 }

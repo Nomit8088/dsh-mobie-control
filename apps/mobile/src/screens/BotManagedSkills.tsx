@@ -2,6 +2,8 @@ import { useEffect, useSyncExternalStore } from "react";
 import { Text, View } from "react-native";
 import type { BotContextV1, BotManagedSkillSummary } from "@dsh-mobile/protocol";
 import type { BotStore } from "../store/bot-store.ts";
+import type { SkillResourcesStore } from "../store/skill-resources.ts";
+import { skillConfirmationSummary, skillResourceRow } from "../store/skill-resources-view.ts";
 import { CodexSwitch } from "../ui/codex/Controls.tsx";
 import { ActionButton, Badge, Card, Hint, text } from "../ui/codex/Primitives.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
@@ -49,6 +51,84 @@ export function BotManagedSkills({ store, context, refreshTick }: {
           {skill.requiredConnectors.length ? <Hint>需连接应用 · {skill.requiredConnectors.join("、")}</Hint> : null}
           {skill.resources.length ? <Hint>需资源 · {skill.resources.join("、")}</Hint> : null}
           {skill.requiresSkills.length ? <Hint>依赖技能 · {skill.requiresSkills.map(id => state.items.find(s => s.skillId === id)?.name ?? id).join("、")}</Hint> : null}
+        </Card>
+      ))}
+      {store.skillResources ? <GatewaySkillResources store={store.skillResources} viewKey={context} /> : null}
+    </View>
+  );
+}
+
+/** Gateway Skill resources of the current account. Hidden when the Gateway lacks the API. */
+export function GatewaySkillResources({ store, viewKey }: { store: SkillResourcesStore; viewKey: object }) {
+  const colors = useCodexColors();
+  const fonts = useCodexFonts();
+  const state = useSyncExternalStore(store.subscribe, store.getSnapshot);
+  useEffect(() => store.attach(viewKey), [store, viewKey]);
+  const accountId = state.accountId;
+  if (!accountId || state.status === "idle" || state.status === "unsupported") return null;
+  const { busy, confirmation, pendingCheck } = state;
+  const locked = busy || !!confirmation || !!pendingCheck;
+  const rows = state.items.map(item => skillResourceRow(item, accountId, state.lifecycle && !pendingCheck));
+  const summary = confirmation ? skillConfirmationSummary(confirmation.action, confirmation.skillName, confirmation.diff, confirmation.expiresAt) : null;
+  return (
+    <View style={{ gap: metrics.space.sm }}>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm }}>
+        <Text style={text(fonts.body, { flex: 1, color: colors.text, weight: "600" })}>平台技能</Text>
+        <ActionButton label={busy ? "处理中…" : "刷新平台技能"} size="sm" disabled={busy} onPress={() => void store.refresh()} />
+      </View>
+      {state.message ? <Text accessibilityLiveRegion="polite" style={text(fonts.small, { color: colors.danger })}>{state.message}</Text> : null}
+      {state.notice ? <Hint accessibilityLiveRegion="polite">{state.notice}</Hint> : null}
+      {pendingCheck ? (
+        <Card style={{ gap: metrics.space.xs }}>
+          <Hint>「{pendingCheck.skillName}」的操作结果未知，核对前不会重新提交。</Hint>
+          <ActionButton label="核对原操作" size="sm" disabled={busy} onPress={() => void store.reconcile()} />
+        </Card>
+      ) : null}
+      {confirmation && summary ? (
+        <Card accent style={{ gap: metrics.space.xs }}>
+          <Text style={text(fonts.body, { color: colors.text, weight: "600" })}>{summary.title}</Text>
+          {summary.lines.map(line => <Hint key={line}>{line}</Hint>)}
+          <View style={{ flexDirection: "row", gap: metrics.space.sm }}>
+            {confirmation.expired
+              ? <ActionButton label="重新预览" size="sm" variant="primary" disabled={busy} onPress={() => void store.preview(confirmation.action)} />
+              : <ActionButton label="确认" size="sm" variant={confirmation.action.kind === "remove" ? "danger" : "primary"} disabled={busy} onPress={() => void store.confirm()} />}
+            <ActionButton label="取消" size="sm" disabled={busy} onPress={() => store.cancelConfirmation()} />
+          </View>
+        </Card>
+      ) : null}
+      {state.status === "loading" ? <Hint>正在读取平台技能…</Hint> : null}
+      {state.status === "ready" && !rows.length ? <Hint>当前账号没有平台技能。</Hint> : null}
+      {rows.map(row => (
+        <Card key={row.skillId} style={{ gap: metrics.space.xs }}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm }}>
+            <Text style={text(fonts.body, { flex: 1, color: colors.text, weight: "600" })}>{row.title}</Text>
+            {row.retired ? <Badge label="已停用" tone="idle" /> : null}
+          </View>
+          {row.notices.map(notice => <Hint key={notice}>{notice}</Hint>)}
+          {row.targets.map(target => (
+            <View key={target.key} style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: metrics.space.sm }}>
+              <Text style={text(fonts.small, { flex: 1, color: colors.textSecondary })}>{target.label}</Text>
+              <Badge label={target.state} tone={target.tone} />
+              {target.remove ? <ActionButton label="本机卸载" accessibilityLabel={`本机卸载 ${row.title} ${target.label}`} size="sm" variant="danger"
+                disabled={locked} onPress={() => void store.preview(target.remove!)} /> : null}
+              {target.restore ? <ActionButton label="恢复" accessibilityLabel={`恢复 ${row.title} ${target.label}`} size="sm"
+                disabled={locked || target.restoreBlocked} onPress={() => void store.preview(target.restore!)} /> : null}
+            </View>
+          ))}
+          {row.targets.some(target => target.restoreBlocked) ? <Hint>技能已停用，暂不能恢复。</Hint> : null}
+          {row.versions.length ? <Hint>版本选择</Hint> : null}
+          {row.versions.length ? (
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: metrics.space.sm }}>
+              {row.versions.map(entry => <ActionButton key={entry.label} label={entry.label} accessibilityLabel={`${row.title} ${entry.label}`}
+                size="sm" disabled={locked} onPress={() => void store.preview(entry.action)} />)}
+            </View>
+          ) : null}
+          {row.track.length ? (
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: metrics.space.sm }}>
+              {row.track.map(entry => <ActionButton key={entry.label} label={entry.label} accessibilityLabel={`${row.title} ${entry.label}`}
+                size="sm" disabled={locked} onPress={() => void store.preview(entry.action)} />)}
+            </View>
+          ) : null}
         </Card>
       ))}
     </View>

@@ -367,7 +367,8 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
 
   const skills: BotSkillManager = new BotSkillManager({
     store: ledger.skills,
-    managed: managedSkillsEnabled ? new BotManagedSkills(admission, ledger.skills, () => platformSyncRef?.managedSkills() ?? []) : undefined,
+    managed: managedSkillsEnabled ? new BotManagedSkills(admission, ledger.skills, () => platformSyncRef?.managedSkills() ?? [],
+      () => platformSyncRef?.removedManagedSkills() ?? []) : undefined,
     publicDir: skillsConfig.publicDir,
     maxPrivatePerAccount: skillsConfig.maxPrivatePerAccount,
     placeholderResolver: scope => ({

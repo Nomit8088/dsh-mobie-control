@@ -19,7 +19,8 @@ export class PlatformSkillDelivery extends PlatformSkills {
       const { state, ownerKind } = change;
       // A failed or unknown update still proves the skill is authorized here. Downloads stay limited to pending work.
       const { signed, release } = this.issue(subject,change,now);
-      return { signedChanges: [signed], releases: [release], inspection: { state, ownerKind },
+      // A removal has no artifact, so no release evidence accompanies it. Releases are matched by ID.
+      return { signedChanges: [signed], releases: release ? [release] : [], inspection: { state: state === 'removed' ? 'removed' : state, ownerKind },
         nextRevision: sinceRevision, resetRequired: false, hasMore: false };
     }
     const cursor = this.store.db.prepare(`SELECT coalesce(max(revision),0) AS latest,max(revision=? AND i.delivery_id IS NOT NULL) AS known
@@ -46,7 +47,7 @@ export class PlatformSkillDelivery extends PlatformSkills {
     const pending = resetRequired ? changes : changes.filter(change => change.payload.desiredRevision > sinceRevision);
     const page = pending.slice(0,limit).map(change => this.issue(subject,change,now));
     const hasMore = pending.length > limit;
-    return { signedChanges: page.map(entry => entry.signed), releases: page.map(entry => entry.release), resetRequired, hasMore,
+    return { signedChanges: page.map(entry => entry.signed), releases: page.flatMap(entry => entry.release ? [entry.release] : []), resetRequired, hasMore,
       nextRevision: hasMore ? page[page.length-1]!.signed.payload.desiredRevision : Number(cursor?.latest) };
   }
 
@@ -101,7 +102,7 @@ export class PlatformSkillDelivery extends PlatformSkills {
     const authorize = (endpoint: Projection, now: number) => {
       const change = this.lookup(endpoint,now,deliveryId);
       const { state, payload } = change;
-      requirePlatform((state === 'pending' || state === 'deferred') && payload.action === 'install' && payload.releaseId === releaseId,'permission/denied');
+      requirePlatform((state === 'pending' || state === 'deferred') && payload.action !== 'remove' && payload.releaseId === releaseId,'permission/denied');
       this.checkPermit(subject,change,now);
       requirePlatform(offset < payload.bytes);
       return { manifest_digest: payload.manifestDigest, bundle_digest: payload.bundleDigest, tree_digest: payload.treeDigest, bytes: payload.bytes };

@@ -66,6 +66,8 @@ export interface BridgeConfig {
   platformPushEnabled?: boolean;
   /** Explicit opt-in. Existing absolute managed root outside every DSH discovery directory. */
   platformSkillRoot?: string;
+  /** Explicit opt-in. Watches only `platformSkillRoot/workspace` and uploads changed copies as candidates. */
+  platformSkillEditEnabled?: boolean;
   /** Opt in to observing the mounted same-package provider for this existing history root. */
   platformProviderEnabled?: boolean;
   platformHistoryRoot?: string;

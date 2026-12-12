@@ -1,21 +1,26 @@
+import { randomBytes } from 'node:crypto';
 import { isSkillResourceId, platformCanonicalJson as json, skillCanonicalDigest as digest, } from '@dsh-mobile/protocol';
 import { PlatformHttpError, requirePlatform } from "./platform-common.js";
 import { sqliteAll } from "./platform-control-helpers.js";
 import { deliveryBinding, resourceSubject } from "./platform-skill-access.js";
-import { access, manifestDiff, PlatformSkills, selectItem } from "./platform-skills.js";
+import { access, manifestDiff, selectItem } from "./platform-skills.js";
+import { lifecycleMethod, lifecycleRole, PlatformSkillLifecycle } from "./platform-skill-lifecycle.js";
 // Endpoints can supply arbitrary token-shaped strings. Never echo an unrecognized one.
 const safeInstallErrors = new Set(['digest-mismatch', 'signature-invalid', 'dependency-missing', 'invalid-bundle', 'unsupported-platform', 'storage-full', 'install-failed']);
-function result({ skillId, autoScope, ...fields }) { return fields; }
-export class PlatformSkillReview extends PlatformSkills {
+// Only a fork returns the ID it created. Every other result is bound to the request's own skill.
+function result({ skillId, autoScope, local, ...fields }, method) {
+    return method === 'fork' ? { ...fields, skillId } : fields;
+}
+export class PlatformSkillReview extends PlatformSkillLifecycle {
     installs(item, now, eligible) {
-        const rows = sqliteAll(this.store, `SELECT d.scope,d.authority_digest,d.delivery_id,
+        const rows = sqliteAll(this.store, `SELECT d.scope,d.authority_digest,d.delivery_id,d.action,
         d.release_id AS desiredReleaseId,d.revision AS desiredRevision,r.version AS desiredVersion,i.state,i.error,
         i.applied_release_id AS appliedReleaseId,a.version AS appliedVersion,i.observed_digest AS observedDigest,
         (SELECT max(old.revision) FROM platform_skill_deliveries old JOIN platform_skill_operations o
           ON o.skill_id=old.skill_id AND o.method='report' AND json_extract(o.receipt,'$.appliedDeliveryId')=old.delivery_id
           WHERE old.skill_id=d.skill_id AND old.scope=d.scope AND old.release_id=i.applied_release_id) AS appliedRevision
       FROM platform_skill_deliveries d JOIN platform_skill_installs i USING(delivery_id,skill_id)
-      JOIN platform_skill_releases r USING(skill_id,release_id) LEFT JOIN platform_skill_releases a ON a.release_id=i.applied_release_id
+      LEFT JOIN platform_skill_releases r USING(skill_id,release_id) LEFT JOIN platform_skill_releases a ON a.release_id=i.applied_release_id
       WHERE d.skill_id=? ORDER BY d.scope`, item.skillId);
         const scopes = new Set(item.targets?.map(json));
         return rows.filter(row => scopes.has(row.scope)).map(row => {
@@ -28,17 +33,20 @@ export class PlatformSkillReview extends PlatformSkills {
                     active = new Set(this.current(target, 0, now).map(change => change.payload.deliveryId));
                     eligible.set(row.scope, active);
                 }
-                if (!active.has(row.delivery_id))
+                // A completed removal stays 'removed'. Everything else not currently deliverable is conflict or revoked.
+                if (!active.has(row.delivery_id) && row.state !== 'removed') {
                     state = digest(deliveryBinding(this.store, target, now)) === row.authority_digest ? 'conflict' : 'revoked';
+                }
             }
             catch (error) {
                 if (!(error instanceof PlatformHttpError && error.code === 'permission/denied'))
                     throw error;
-                state = 'revoked';
+                if (row.state !== 'removed')
+                    state = 'revoked';
             }
-            const { desiredReleaseId, desiredRevision, desiredVersion, appliedReleaseId, appliedVersion, observedDigest } = row;
+            const { desiredReleaseId, desiredRevision, desiredVersion, appliedReleaseId, appliedVersion, observedDigest, action } = row;
             const appliedRevision = row.state === 'applied' ? desiredRevision : row.appliedRevision;
-            return { target, desiredReleaseId, desiredRevision, desiredVersion, state,
+            return { target, ...(desiredReleaseId && desiredVersion ? { desiredReleaseId, desiredVersion } : {}), desiredRevision, state, action,
                 ...(appliedReleaseId && appliedVersion ? { appliedReleaseId, appliedVersion } : {}),
                 ...(appliedRevision ? { appliedRevision } : {}), ...(observedDigest ? { observedDigest } : {}),
                 ...(state === 'failed' ? { error: row.error && safeInstallErrors.has(row.error) ? row.error : 'install-failed' } : {}) };
@@ -71,6 +79,34 @@ export class PlatformSkillReview extends PlatformSkills {
             }
             item.targets = JSON.parse(row.targets).filter(target => role === 'maintain' || target.accountId === who.accountId);
             item.installs = item.targets.length ? this.installs(item, now, eligible) : [];
+            if (row.retired_revision)
+                item.retiredRevision = row.retired_revision;
+            item.canFork = row.owner_id !== who.accountId && !!row.current_release_id && !row.retired_revision
+                && (row.allow_fork === 1 || (row.owner_kind === 'builtin' && who.admin));
+            if (role === 'maintain') {
+                item.releases = sqliteAll(this.store, `SELECT release_id AS releaseId,version,
+          created_at AS createdAt FROM platform_skill_releases WHERE skill_id=? ORDER BY created_at DESC,rowid DESC LIMIT 20`, row.skill_id).map(r => ({ ...r }));
+            }
+            if (row.upstream_id) {
+                const modified = this.modified(row), upstream = this.upstreamOf(who, row);
+                if (!upstream)
+                    item.upstream = { state: 'unavailable', modified };
+                else {
+                    const version = String(this.store.db.prepare('SELECT version FROM platform_skill_releases WHERE release_id=?').get(upstream.current_release_id)?.version);
+                    const releaseId = upstream.current_release_id;
+                    item.upstream = { releaseId, version, modified, state: releaseId === row.base_release_id ? 'current'
+                            : releaseId === row.ignored_upstream_release_id ? 'ignored' : 'available' };
+                }
+            }
+            // Removal history: retirements for every reader, local uninstalls for maintainers or the target's account.
+            item.removals = sqliteAll(this.store, `SELECT mode,scope,revision,removed_at AS removedAt,restored_at AS restoredAt,
+          restore_revision AS restoreRevision FROM platform_skill_removals WHERE skill_id=? ORDER BY removed_at DESC,rowid DESC LIMIT 50`, row.skill_id)
+                .flatMap(({ scope, restoredAt, restoreRevision, ...record }) => {
+                const target = scope ? JSON.parse(scope) : undefined;
+                if (target && role !== 'maintain' && target.accountId !== who.accountId)
+                    return [];
+                return [{ ...record, ...(target ? { target } : {}), ...(restoredAt ? { restoredAt, restoreRevision: restoreRevision } : {}) }];
+            }).slice(0, 20);
             if (role !== 'use') {
                 item.candidates = sqliteAll(this.store, `SELECT candidate_id AS candidateId,state,json_extract(manifest,'$.version') AS version,base_release_id AS base
            FROM platform_skill_candidates WHERE skill_id=? AND state IN ('pending','conflict') AND (? OR author_id=?)
@@ -87,8 +123,14 @@ export class PlatformSkillReview extends PlatformSkills {
         return { items, ...(end < rows.length ? { nextCursor: token(rows[end - 1]) } : {}) };
     }
     compare(who, { skillId, fromId, toId }) {
-        const role = access(who, this.item(who, skillId));
+        const owner = this.item(who, skillId), role = access(who, owner);
         const read = (id) => {
+            // A fork may compare its base with the upstream's current release while the upstream stays visible to it.
+            if (owner.upstream_id && isSkillResourceId(id, 'release') && !this.store.db.prepare('SELECT 1 FROM platform_skill_releases WHERE skill_id=? AND release_id=?').get(skillId, id)) {
+                const upstream = this.upstreamOf(who, owner);
+                requirePlatform(upstream && (id === owner.base_release_id || id === upstream.current_release_id), 'permission/denied');
+                return this.releaseManifest(id);
+            }
             const row = isSkillResourceId(id, 'release') ? this.store.db.prepare(`SELECT manifest FROM platform_skill_candidates
         JOIN platform_skill_releases USING(skill_id,candidate_id) WHERE skill_id=? AND release_id=?`).get(skillId, id)
                 : this.store.db.prepare(`SELECT manifest FROM platform_skill_candidates WHERE skill_id=? AND candidate_id=?
@@ -111,19 +153,35 @@ export class PlatformSkillReview extends PlatformSkills {
         requirePlatform(row, 'permission/denied');
         return { operationId, expectedRevision, action, candidateId: value.candidateId, skillId: String(row.skill_id) };
     }
+    /** Lifecycle requests map to one confirmed change, a preview of it, or a fork that needs no confirmation. */
+    lifecycleInput(method, input) {
+        if (method === 'fork')
+            return { kind: 'fork' };
+        if (method === 'preview' && 'change' in input && 'action' in input && lifecycleMethod(String(input.action))) {
+            const { operationId, expectedRevision, action, change } = input;
+            return { kind: 'preview', change: { operationId, expectedRevision, action, ...change } };
+        }
+        if (method === 'rollback' || method === 'remove' || method === 'restore' || method === 'track') {
+            const { confirmationId, ...fields } = input;
+            return { kind: 'commit', confirmationId, change: { ...fields, action: method } };
+        }
+    }
     async manage(actor, method, input, reauthenticate) {
         const transact = (fn) => this.store.transaction(now => {
             reauthenticate();
             return fn(resourceSubject(this.store, actor, now), now);
         });
+        // Local uninstall receipts are readable by the target's own account. All other receipts need maintenance.
+        const role = (receipt) => receipt.local ? 'use' : 'maintain';
         if ('method' in input)
             return transact(who => {
                 const { operationId, method } = input;
                 const old = this.operation(who.subject, method, operationId);
                 if (!old)
                     return { state: 'unknown' };
-                this.item(who, old.skill_id, 'maintain');
-                return { state: 'succeeded', receipt: { operationId, method, parameterDigest: old.parameter_digest, result: result(JSON.parse(old.receipt)) } };
+                const stored = JSON.parse(old.receipt);
+                this.item(who, old.skill_id, role(stored));
+                return { state: 'succeeded', receipt: { operationId, method, parameterDigest: old.parameter_digest, result: result(stored, method) } };
             });
         if ('fromId' in input)
             return transact(who => this.compare(who, input));
@@ -133,20 +191,74 @@ export class PlatformSkillReview extends PlatformSkills {
             const old = this.operation(who.subject, method, input.operationId);
             if (!old)
                 return;
-            this.item(who, old.skill_id, 'maintain');
+            const stored = JSON.parse(old.receipt);
+            this.item(who, old.skill_id, role(stored));
             requirePlatform(old.parameter_digest === digest(input), 'operation/conflict');
-            return result(JSON.parse(old.receipt));
+            return result(stored, method);
         };
+        const life = this.lifecycleInput(method, input);
+        if (life) {
+            const facts = (who, now) => life.kind === 'fork'
+                ? this.forkFacts(who, input, now) : this.lifecycle(who, life.change, now);
+            const local = life.kind !== 'fork' && lifecycleRole(life.change) === 'use';
+            const confirmation = (who, facts, now) => life.kind !== 'commit' ? undefined
+                : this.store.db.prepare(`SELECT 1 FROM platform_skill_confirmations WHERE confirmation_id=? AND subject=? AND skill_id=?
+          AND change_digest=? AND expires_at>? AND consumed_at IS NULL`).get(life.confirmationId, who.subject, facts.skillId, facts.changeDigest, now);
+            const prepared = transact((who, now) => {
+                const previous = lookup(who);
+                if (previous)
+                    return { previous };
+                const current = facts(who, now);
+                if (life.kind === 'commit')
+                    requirePlatform(confirmation(who, current, now), 'permission/denied');
+                return { changeDigest: current.changeDigest, artifacts: current.artifacts, subject: who.subject };
+            });
+            if (prepared.previous)
+                return prepared.previous;
+            const checks = [];
+            for (const artifact of prepared.artifacts)
+                checks.push((await this.files.inspect(artifact)).recheck);
+            return transact((who, now) => {
+                requirePlatform(prepared.subject === who.subject, 'permission/denied');
+                const previous = lookup(who);
+                if (previous)
+                    return previous;
+                for (const check of checks)
+                    check();
+                const current = facts(who, now);
+                requirePlatform(current.changeDigest === prepared.changeDigest, 'revision/conflict');
+                const receipt = this.record(who.subject, method, input, now, () => {
+                    const marker = local ? { local: true } : {};
+                    if (life.kind === 'preview') {
+                        const confirmationId = `confirmation_${randomBytes(16).toString('hex')}`, expiresAt = now + 300_000;
+                        this.store.db.prepare('INSERT INTO platform_skill_confirmations VALUES (?,?,?,?,?,NULL)')
+                            .run(confirmationId, who.subject, current.skillId, current.changeDigest, expiresAt);
+                        return { skillId: current.skillId, revision: life.change.expectedRevision, diff: current.diff, confirmationId,
+                            changeDigest: current.changeDigest, expiresAt, ...marker };
+                    }
+                    if (life.kind === 'commit') {
+                        requirePlatform(this.store.db.prepare(`UPDATE platform_skill_confirmations SET consumed_at=? WHERE confirmation_id=? AND subject=?
+              AND skill_id=? AND change_digest=? AND expires_at>? AND consumed_at IS NULL`)
+                            .run(now, life.confirmationId, who.subject, current.skillId, current.changeDigest, now).changes === 1, 'permission/denied');
+                    }
+                    return { ...current.commit(), ...marker };
+                }, key => this.item(who, key, 'use'));
+                for (const check of checks)
+                    check();
+                return result(receipt, method);
+            });
+        }
+        const mutation = input;
         const prepared = transact((who, now) => {
             const previous = lookup(who);
             if (previous)
                 return { previous };
-            const change = this.change(input);
+            const change = this.change(mutation);
             const facts = this.prepare(who, change, now);
-            if ('changeDigest' in input) {
-                requirePlatform(input.confirmationId && input.changeDigest === facts.changeDigest && this.store.db.prepare(`SELECT 1
+            if ('changeDigest' in mutation) {
+                requirePlatform(mutation.confirmationId && mutation.changeDigest === facts.changeDigest && this.store.db.prepare(`SELECT 1
           FROM platform_skill_confirmations WHERE confirmation_id=? AND subject=? AND skill_id=? AND change_digest=?
-          AND expires_at>? AND consumed_at IS NULL`).get(input.confirmationId, who.subject, change.skillId, input.changeDigest, now), 'permission/denied');
+          AND expires_at>? AND consumed_at IS NULL`).get(mutation.confirmationId, who.subject, change.skillId, mutation.changeDigest, now), 'permission/denied');
             }
             return { change, facts, subject: who.subject };
         });
@@ -165,10 +277,10 @@ export class PlatformSkillReview extends PlatformSkills {
                 check();
             requirePlatform(this.prepare(who, change, now).changeDigest === facts.changeDigest, 'revision/conflict');
             const receipt = this.record(subject, method, input, now, () => {
-                if ('change' in input)
+                if ('change' in mutation)
                     return this.issueConfirmation(who, change, now);
-                requirePlatform(input.confirmationId, 'permission/denied');
-                const saved = this.apply(who, { ...change, confirmationId: input.confirmationId, changeDigest: input.changeDigest }, now);
+                requirePlatform(mutation.confirmationId, 'permission/denied');
+                const saved = this.apply(who, { ...change, confirmationId: mutation.confirmationId, changeDigest: mutation.changeDigest }, now);
                 return change.action === 'configure' && change.publishMode === 'auto' ? { ...saved, autoScope: facts.autoScope } : saved;
             }, key => this.item(who, key, 'maintain'));
             for (const check of checks)

@@ -11,12 +11,21 @@ const MAX_FILE = 1024 * 1024, MAX_TOTAL = 5 * MAX_FILE, MAX_FILES = 256;
 const metadataPath = 'manifest.yaml';
 const sha = (data: Buffer) => createHash('sha256').update(data).digest('hex');
 const limit = (path: string) => path === metadataPath ? 32 * 1024 : MAX_FILE;
-function invalid(): never { throw new Error('Invalid or unsafe skill bundle'); }
-function check(ok: unknown): asserts ok {
-  if (!ok) invalid();
+/** Redacted rejection class. Never carries a path, name or file content. */
+export type SkillBundleReason = 'link' | 'sensitive' | 'too-large' | 'path' | 'manifest' | 'content' | 'unreadable' | 'invalid';
+function invalid(reason: SkillBundleReason = 'invalid'): never {
+  throw Object.assign(new Error('Invalid or unsafe skill bundle'), { reason });
+}
+function check(ok: unknown, reason?: SkillBundleReason): asserts ok {
+  if (!ok) invalid(reason);
+}
+/** Reason attached by `packSkillBundle` and the verifiers. Unknown errors map to `invalid`. */
+export function skillBundleReason(error: unknown): SkillBundleReason {
+  const reason = (error as { reason?: unknown } | null)?.reason;
+  return ['link', 'sensitive', 'too-large', 'path', 'manifest', 'content', 'unreadable'].includes(reason as string) ? reason as SkillBundleReason : 'invalid';
 }
 function parse(text: string) {
-  try { return JSON.parse(text); } catch { invalid(); }
+  try { return JSON.parse(text); } catch { invalid('manifest'); }
 }
 
 // Only a flat mapping of scalars and inline arrays. No tags, aliases or implicit YAML coercions.
@@ -26,25 +35,25 @@ function metadata(text: string) {
     const parsed = parse(text);
     // All values are scalars or arrays of scalars. Count keys before duplicate names can disappear.
     const keys = text.replace(/"(?:[^"\\]|\\.)*"/g, '').match(/:/g);
-    check(keys?.length === Object.keys(parsed).length);
+    check(keys?.length === Object.keys(parsed).length, 'manifest');
     Object.assign(fields, parsed);
   } else {
     for (const line of text.split(/\r?\n/)) {
       if (!line.trim() || line.startsWith('#')) continue;
       const match = /^([A-Za-z]+): +(.+)$/.exec(line);
-      check(match && !Object.hasOwn(fields, match[1]));
+      check(match && !Object.hasOwn(fields, match[1]), 'manifest');
       const [, key, raw] = match, value = raw.trim();
       if (key === 'schema' || key === 'modelInvocable' || value.startsWith('"')) fields[key] = parse(value);
       else if (value.startsWith('[') && value.endsWith(']')) {
         const list = value.slice(1, -1).trim();
         fields[key] = list ? list.split(',').map(item => item.trim()) : [];
       } else {
-        check(!/^[!&*|>'{\[]| #|: /.test(value));
+        check(!/^[!&*|>'{\[]| #|: /.test(value), 'manifest');
         fields[key] = value;
       }
     }
   }
-  check(!Object.hasOwn(fields, 'files'));
+  check(!Object.hasOwn(fields, 'files'), 'manifest');
   return fields;
 }
 
@@ -52,41 +61,42 @@ const forbiddenName = /^(?:node_modules|__pycache__|cache|env|cw-env|config|sett
 const localPath = /(?:\b[a-z]:[\\/]|\\\\|~\/|file:\/\/|(?:^|[\s"'`(=：:])\/[^/\s]+\/|\/(?:Users|Volumes|home|root|private|tmp|etc|mnt|opt|var|usr|data|storage|media)\/)/i;
 const credential = /-----BEGIN [\w ]*PRIVATE KEY-----|(?:token|password|passwd|secret|api[_-]?key|authorization)["']?\s*[:=]\s*\S|\bBearer\s+\S+|:\/\/[^/:\s]+:[^/\s]+@|\b(?:gh[pousr]_|github_pat_|sk-|AKIA)[\w-]{12,}/i;
 export function assertSkillText(text: string): void {
-  check(typeof text === 'string' && !/[\x00-\x08\x0b-\x0c\x0e-\x1f\x7f]/.test(text));
+  check(typeof text === 'string' && !/[\x00-\x08\x0b-\x0c\x0e-\x1f\x7f]/.test(text), 'content');
   const normalized = text.normalize('NFKC');
-  check(!localPath.test(normalized) && !credential.test(normalized));
+  check(!localPath.test(normalized) && !credential.test(normalized), 'sensitive');
 }
 function textFile(data: Buffer) {
   const text = data.toString('utf8');
-  check(Buffer.from(text).equals(data));
+  check(Buffer.from(text).equals(data), 'content');
   assertSkillText(text);
   return text;
 }
 function safePath(path: string, directory: boolean) {
-  check(Buffer.byteLength(path) <= 240 && path.normalize('NFC') === path);
+  check(Buffer.byteLength(path) <= 240 && path.normalize('NFC') === path, 'path');
   const parts = path.split('/');
-  check(parts.length <= 8);
+  check(parts.length <= 8, 'path');
   if (!directory && (path === 'SKILL.md' || path === metadataPath)) return;
-  check(['references', 'scripts', 'templates'].includes(parts[0]) && (directory || parts.length > 1));
+  check(['references', 'scripts', 'templates'].includes(parts[0]) && (directory || parts.length > 1), 'path');
   for (const segment of parts) {
     const part = segment.normalize('NFKC');
     assertSkillText(part);
-    check(part && part.trim() === part && !part.startsWith('.') && !part.endsWith('.') && !forbiddenName.test(part)
-      && !/[/\\:\p{Cc}\p{Cs}\p{Cf}<>"|?*]/u.test(part) && !/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(part));
+    check(!forbiddenName.test(part), 'sensitive');
+    check(part && part.trim() === part && !part.startsWith('.') && !part.endsWith('.')
+      && !/[/\\:\p{Cc}\p{Cs}\p{Cf}<>"|?*]/u.test(part) && !/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(part), 'path');
   }
 }
 
 // Encode the base64url array separately because the protocol canonicalizer bounds individual objects at 1 MiB.
 function encode(manifest: SkillManifest, contents: string[]) {
   const canonical = platformCanonicalJson(manifest);
-  check(Buffer.byteLength(canonical) <= PLATFORM_MAX_HTTP_BODY_BYTES - 1024);
+  check(Buffer.byteLength(canonical) <= PLATFORM_MAX_HTTP_BODY_BYTES - 1024, 'too-large');
   const bytes = Buffer.from(`{"contents":${JSON.stringify(contents)},"manifest":${canonical}}`);
-  check(bytes.length <= MAX_BUNDLE_BYTES);
+  check(bytes.length <= MAX_BUNDLE_BYTES, 'too-large');
   return bytes;
 }
 
 function describe(paths: string[], contents: string[]): SkillManifest {
-  check(paths.length <= MAX_FILES && contents.length === paths.length);
+  check(paths.length <= MAX_FILES && contents.length === paths.length, 'too-large');
   const names = new Map<string, string>();
   let total = 0, fields: Record<string, unknown> | undefined;
   const files = paths.map((path, i) => {
@@ -95,21 +105,22 @@ function describe(paths: string[], contents: string[]): SkillManifest {
     for (const part of path.split('/')) {
       prefix += '/' + part;
       const key = prefix.normalize('NFKC').toUpperCase();
-      check(!names.has(key) || names.get(key) === prefix);
+      check(!names.has(key) || names.get(key) === prefix, 'path');
       names.set(key, prefix);
     }
     const value = contents[i];
     check(typeof value === 'string' && value.length <= Math.ceil(limit(path) * 4 / 3));
     const data = Buffer.from(value, 'base64url');
     total += data.length;
-    check(data.toString('base64url') === value && data.length <= limit(path) && total <= MAX_TOTAL);
+    check(data.toString('base64url') === value, 'content');
+    check(data.length <= limit(path) && total <= MAX_TOTAL, 'too-large');
     const text = textFile(data);
-    if (path === 'SKILL.md') check(text.trim());
+    if (path === 'SKILL.md') check(text.trim(), 'manifest');
     if (path === metadataPath) fields = metadata(text);
     return { path, bytes: data.length, digest: sha(data) };
   });
   const manifest = { ...fields, files };
-  check(isSkillManifest(manifest));
+  check(isSkillManifest(manifest), 'manifest');
   for (const field of [manifest.slug, manifest.version, ...manifest.resources]) assertSkillText(field);
   assertSkillText(manifest.name);
   assertSkillText(manifest.description);
@@ -146,24 +157,34 @@ function readBundle(bytes: Buffer) {
   return { manifest, manifestDigest: skillCanonicalDigest(manifest), treeDigest: skillCanonicalDigest(manifest.files), bundleDigest: sha(bytes), contents };
 }
 
-export async function packSkillBundle(root: string): Promise<Buffer> {
-  try { return await packDirectory(root); } catch { invalid(); }
+export interface SkillPackOptions {
+  /** Local editor or OS metadata names to leave out, e.g. `.DS_Store`. Never applied to release trees. */
+  ignore?(name: string): boolean;
+}
+export async function packSkillBundle(root: string, options: SkillPackOptions = {}): Promise<Buffer> {
+  try { return await packDirectory(root, options); } catch (error) {
+    const reason = (error as { reason?: unknown } | null)?.reason;
+    invalid(typeof reason === 'string' ? skillBundleReason(error) : 'unreadable');
+  }
 }
 
-async function packDirectory(root: string): Promise<Buffer> {
-  check(typeof root === 'string' && root.trim());
+async function packDirectory(root: string, options: SkillPackOptions): Promise<Buffer> {
+  check(typeof root === 'string' && root.trim(), 'unreadable');
   const source = resolve(root);
-  check((await lstat(source)).isDirectory());
+  check((await lstat(source)).isDirectory(), 'link');
   const base = await realpath(source), entries = new Map<string, string>();
   let total = 0, visited = 0;
   async function walk(dir: string) {
     const folder = join(base, dir);
-    check((await lstat(folder)).isDirectory() && await realpath(folder) === folder);
+    check((await lstat(folder)).isDirectory() && await realpath(folder) === folder, 'link');
     for await (const entry of await opendir(folder)) {
       const name = entry.name;
-      check(!name.includes('\uFFFD') && ++visited <= MAX_FILES * 8);
+      check(!name.includes('\uFFFD'), 'path');
+      check(++visited <= MAX_FILES * 8, 'too-large');
       const path = dir ? `${dir}/${name}` : name;
       const absolute = join(base, path);
+      if (!entry.isDirectory() && !entry.isSymbolicLink() && options.ignore?.(name)) continue;
+      check(!entry.isSymbolicLink(), 'link');
       safePath(path, entry.isDirectory());
       if (entry.isDirectory()) {
         await walk(path);
@@ -171,12 +192,12 @@ async function packDirectory(root: string): Promise<Buffer> {
       }
       const before = await lstat(absolute);
       total += before.size;
-      check(before.isFile() && before.nlink === 1 && before.size <= limit(path) && total <= MAX_TOTAL
-        && entries.size < MAX_FILES && await realpath(absolute) === absolute);
+      check(before.isFile() && before.nlink === 1 && await realpath(absolute) === absolute, 'link');
+      check(before.size <= limit(path) && total <= MAX_TOTAL && entries.size < MAX_FILES, 'too-large');
       const handle = await open(absolute, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
       try {
         const stat = await handle.stat();
-        check(stat.isFile() && stat.nlink === 1 && stat.dev === before.dev && stat.ino === before.ino && stat.size === before.size);
+        check(stat.isFile() && stat.nlink === 1 && stat.dev === before.dev && stat.ino === before.ino && stat.size === before.size, 'unreadable');
         const data = Buffer.alloc(stat.size + 1);
         let offset = 0;
         while (offset < data.length) {
@@ -184,7 +205,7 @@ async function packDirectory(root: string): Promise<Buffer> {
           if (!bytesRead) break;
           offset += bytesRead;
         }
-        check(offset === stat.size && (await handle.stat()).ctimeMs === stat.ctimeMs && await realpath(absolute) === absolute);
+        check(offset === stat.size && (await handle.stat()).ctimeMs === stat.ctimeMs && await realpath(absolute) === absolute, 'unreadable');
         entries.set(path, data.toString('base64url', 0, offset));
       } finally { await handle.close(); }
     }

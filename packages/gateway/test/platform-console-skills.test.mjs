@@ -74,7 +74,7 @@ function fixture(t) {
     const {confirmationId,changeDigest} = service.preview(admin.actor,request);
     return service.commit(admin.actor,{...request,confirmationId,changeDigest,operationId:operationId()});
   }
-  return { root,db,admin,user,candidate,list,confirm,target,pull,api:new PlatformApi(store,auth,control,signing) };
+  return { root,db,admin,user,candidate,list,confirm,target,pull,service,item,api:new PlatformApi(store,auth,control,signing) };
 }
 
 test('console scopes install evidence, redacts failure text and rechecks exact deliveries without advancing the stream',async t => {
@@ -113,7 +113,7 @@ test('console scopes install evidence, redacts failure text and rechecks exact d
   assert.equal(item.currentVersion,'2');
   assert.deepEqual(item.grants,grants);
   assert.deepEqual(item.installs,[{target,desiredVersion:'2',desiredReleaseId:two.releaseId,desiredRevision:two.desiredRevision,
-    appliedVersion:'1',appliedReleaseId:one.releaseId,appliedRevision:one.desiredRevision,observedDigest:one.treeDigest,state:'failed',error:'install-failed'}]);
+    appliedVersion:'1',appliedReleaseId:one.releaseId,appliedRevision:one.desiredRevision,observedDigest:one.treeDigest,state:'failed',action:'install',error:'install-failed'}]);
   await publish('3');
   const three = await current();
   await report(three,{state:'unknown'});
@@ -229,5 +229,149 @@ test('Chromium exercises the authenticated console, exact confirmation, lost res
   await click('刷新');
   await page.getByText('授权已失效').waitFor();
   assert.equal((await list())[0].currentVersion,'2');
+  assert.deepEqual(errors,[]);
+});
+
+/** Serve the console over HTTPS to Chromium. `lose(url)` drops one acknowledgement after the server committed. */
+async function browse(t, f, lose = () => false) {
+  const {chromium} = createRequire(new URL('../../bot-runtime/package.json',import.meta.url))('playwright-core');
+  const key = join(f.root,'browse.pem');
+  const cert = execFileSync('openssl',['req','-x509','-newkey','rsa:2048','-nodes','-days','1','-subj',`/CN=${hostname}`,'-keyout',key],{stdio:['ignore','pipe','ignore']});
+  const server = createServer({cert,key:readFileSync(key)},(req,res) => {
+    safeHeaders(res);
+    if (lose(req.url)) { res.writeHead = () => res; res.end = () => res.destroy(); }
+    f.api.handle(req,res,req.url).catch(error => { res.writeHead(error.status || 500); res.end(JSON.stringify({error:error.code})); });
+  });
+  server.listen(0,'127.0.0.1');
+  await once(server,'listening');
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const context = await browser.newContext({ignoreHTTPSErrors:true});
+  await context.route('**/*',async route => {
+    const url = new URL(route.request().url());
+    if (url.origin !== origin) return route.abort();
+    try {
+      const response = await route.fetch({url:`https://127.0.0.1:${server.address().port}${url.pathname}`,headers:await route.request().allHeaders(),maxRedirects:0});
+      await route.fulfill({response});
+    } catch { await route.abort(); }
+  });
+  await context.addCookies([{name:'__Host-cetus-platform',url:origin,value:f.admin.token,secure:true,httpOnly:true}]);
+  const page = await context.newPage();
+  page.setDefaultTimeout(5000);
+  const errors = [];
+  page.on('pageerror',err => errors.push(err.message));
+  assert.equal((await page.goto(origin + '/console/skills')).status(),200);
+  return { page, errors, click: name => page.getByRole('button',{name,exact:true}).first().click(),
+    feedback: text => page.locator('#feedback').filter({hasText:text}).waitFor() };
+}
+
+test('Chromium console rolls back, uninstalls and restores a target, retires and restores, forks, and reconciles a lost lifecycle response',async t => {
+  const f = fixture(t), {db,pull,list,confirm,target} = f;
+  const publish = async version => {
+    const candidate = await f.candidate(version);
+    confirm({action:'publish',candidateId:candidate.candidateId});
+  };
+  await publish('1');
+  confirm({action:'configure',targets:[target],grants:[],publishMode:'confirm'});
+  await publish('2');
+  const apply = async () => {
+    const plan = await pull('plan',{targetId:target.targetId,sinceRevision:0});
+    for (const {payload} of plan.signedChanges) await pull('report',payload.action === 'remove'
+      ? {operationId:operationId(),deliveryId:payload.deliveryId,desiredRevision:payload.desiredRevision,state:'removed'}
+      : {operationId:operationId(),deliveryId:payload.deliveryId,desiredRevision:payload.desiredRevision,releaseId:payload.releaseId,state:'applied',observedDigest:payload.treeDigest});
+  };
+  await apply();
+  let lost = 0;
+  const {page,errors,click,feedback} = await browse(t,f,url => url.endsWith('/rollback') && ++lost === 1);
+  await feedback('本页共 1 项');
+  // Rollback: preview shows both versions; the acknowledgement is lost and reconciled without a second rollback.
+  await page.getByText('版本历史、回退与下架').click();
+  await click('预览回退至 1');
+  await page.getByRole('button',{name:'确认回退'}).waitFor();
+  const preview = await page.locator('#preview').innerText();
+  for (const text of ['原值','新值','本次分发',target.targetId]) assert.ok(preview.includes(text),text);
+  await page.getByRole('button',{name:'确认回退'}).evaluate(button => {button.click(); button.click();});
+  await feedback('请查询原操作');
+  await click('查询原操作');
+  await feedback('已核实原操作成功');
+  assert.equal(lost,1);
+  assert.equal((await list())[0].currentVersion,'1');
+  assert.equal(db.prepare("SELECT count(*) AS n FROM platform_skill_deliveries WHERE action='rollback'").get().n,1);
+  await apply();
+  await click('刷新');
+  await page.getByText('已实装 · 回退').waitFor();
+
+  // Local uninstall of this account's own target, then restore from the removal record.
+  await click('预览本机卸载');
+  await click('确认移除');
+  await feedback('移除成功');
+  await page.getByText('等待移除').waitFor();
+  await apply();
+  await click('刷新');
+  await page.getByText('已移除 · 移除').waitFor();
+  await page.getByText('本机卸载 · 生效中').waitFor();
+  await publish('3');
+  await click('刷新');
+  assert.equal((await list())[0].installs[0].state,'removed','a new version does not reinstall a local uninstall');
+  await click('预览恢复本机安装');
+  // A concurrent change between preview and confirmation is a revision conflict.
+  await page.getByRole('button',{name:'确认恢复'}).waitFor();
+  db.exec('UPDATE platform_skills SET revision=revision+1');
+  await click('确认恢复');
+  await feedback('修订冲突');
+  await click('刷新');
+  await click('预览恢复本机安装');
+  await click('确认恢复');
+  await feedback('恢复成功');
+  await page.getByText('本机卸载 · 已恢复').waitFor();
+  await apply();
+
+  // Retirement removes every target and hides publishing; restore puts it back.
+  await click('刷新');
+  await page.getByText('版本历史、回退与下架').click();
+  await click('预览全局下架');
+  await page.locator('#preview').getByText(target.targetId).waitFor();
+  await click('确认移除');
+  await feedback('移除成功');
+  await page.getByText(/已全局下架 · 删除修订/).waitFor();
+  assert.equal(await page.getByRole('button',{name:'预览全局下架'}).count(),0);
+  await apply();
+  await click('预览恢复上架');
+  await click('确认恢复');
+  await feedback('恢复成功');
+  const [after] = await list();
+  assert.equal(after.retiredRevision,undefined);
+  assert.equal(after.installs[0].state,'pending');
+
+  // Fork: another account shares a skill with fork permission. The copy is owned by this account and not installed.
+  const shared = f.service.create(f.user.actor,{operationId:operationId(),expectedRevision:0,
+    newSkill:{slug:'shared-fixture',name:'Shared',description:'Synthetic fixture',ownerKind:'personal',ownerId:f.user.actor.accountId,targets:[]}});
+  const source = join(f.root,'shared');
+  mkdirSync(source);
+  writeFileSync(join(source,'SKILL.md'),'Shared synthetic');
+  writeFileSync(join(source,'manifest.yaml'),JSON.stringify({slug:'shared-fixture',name:'Shared',description:'Synthetic fixture',schema:1,executors:['dsh'],version:'1',platforms:['darwin'],resources:[],requiredConnectors:[],requiresSkills:[],modelInvocable:true}));
+  const bytes = await packSkillBundle(source), facts = verifySkillBundle(bytes);
+  writeFileSync(join(f.root,'data/platform.sqlite.skills','sha256',facts.bundleDigest),bytes);
+  const pending = f.service.candidate(f.user.actor,{operationId:operationId(),expectedRevision:1,skillId:shared.skillId,manifest:facts.manifest,
+    treeDigest:facts.treeDigest,bundleDigest:facts.bundleDigest,bytes:bytes.length});
+  const review = {skillId:shared.skillId,operationId:operationId(),expectedRevision:1,action:'publish',candidateId:pending.candidateId};
+  const p1 = f.service.preview(f.user.actor,review);
+  const published = f.service.commit(f.user.actor,{...review,operationId:operationId(),confirmationId:p1.confirmationId,changeDigest:p1.changeDigest});
+  const share = {skillId:shared.skillId,operationId:operationId(),expectedRevision:published.revision,action:'configure',targets:[],publishMode:'confirm',
+    grants:[{subjectId:f.admin.actor.accountId,role:'use',allowFork:true}]};
+  const p2 = f.service.preview(f.user.actor,share);
+  f.service.commit(f.user.actor,{...share,operationId:operationId(),confirmationId:p2.confirmationId,changeDigest:p2.changeDigest});
+  await click('刷新');
+  await click('创建个人副本');
+  await page.locator('#preview').getByText('不会自动安装').waitFor();
+  await click('确认创建副本');
+  await feedback('已创建个人副本');
+  const copies = (await list()).filter(entry => entry.slug === 'shared-fixture');
+  assert.deepEqual(copies.map(entry => entry.ownerId).sort(),[f.admin.actor.accountId,f.user.actor.accountId].sort());
+  const mine = copies.find(entry => entry.ownerId === f.admin.actor.accountId);
+  assert.deepEqual(mine.upstream,{state:'current',releaseId:published.releaseId,version:'1',modified:false});
+  assert.deepEqual(mine.targets,[]);
+  await page.getByText('已跟踪最新上游').waitFor();
   assert.deepEqual(errors,[]);
 });

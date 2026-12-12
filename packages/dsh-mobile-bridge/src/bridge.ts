@@ -193,7 +193,7 @@ export class Bridge {
   private commandCatalog: CommandCatalogService | undefined;
   private transport: MobileTransport | undefined;
   private platformPlane: PlatformPlane | undefined;
-  private stopHostSkills?: () => Promise<void>;
+  private stopHostSkills?: (() => Promise<void>) & { edits?(): unknown };
   private readonly nas: PlatformNasFiles;
   private admin: AdminServer | undefined;
   /** Bearer token guarding every /admin/* route (docs/shared/security.md). */
@@ -615,7 +615,8 @@ export class Bridge {
     this.platformPlane = platformPlane;
     if (platformPlane && this.config.platformControlEnabled !== false && this.config.platformSkillRoot) {
       this.stopHostSkills = startHostSkills(this.ctx, platformPlane, this.config.platformSkillRoot,
-        () => this.log('warn', 'managed skill synchronization unavailable'));
+        () => this.log('warn', 'managed skill synchronization unavailable'),
+        { edit: this.config.platformSkillEditEnabled === true, log: (level, message) => this.log(level, message) });
     }
     if (platformPlane && this.config.platformPushEnabled === true && this.config.platformControlEnabled !== false) {
       this.push = platformPlane.createPushReporter(
@@ -2077,6 +2078,8 @@ export class Bridge {
       pending: this.pending?.debugState() ?? null,
       subscriptions: this.sessions?.activeSubscriptionIds() ?? [],
       platform: this.platformPlane?.businessAvailabilityDiagnostics() ?? null,
+      // Redacted: slugs, IDs, states and reason categories only.
+      managedSkillEdits: this.stopHostSkills?.edits?.() ?? null,
     };
   }
 

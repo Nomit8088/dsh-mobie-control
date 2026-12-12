@@ -132,7 +132,7 @@ test('exact confirmation, immutable evidence, target-specific signatures and rep
 });
 
 test('shared access, upstream revocation and same-name host conflict do not replace a personal copy', t => {
-  const { skills: s } = fixture(t);
+  const { skills: s, store } = fixture(t);
   const shared = s.create(bob, { ...write(0), newSkill: skill('cw-design', bob, 'shared') });
   const release = publish(s, bob, shared, artifact('cw-design', { requiredConnectors: ['dsh','cteam'] }));
   const grant = { subjectId: alice.accountId, role: 'suggest', allowFork: true };
@@ -140,10 +140,13 @@ test('shared access, upstream revocation and same-name host conflict do not repl
   const fork = { ...write(visible.revision), skillId: shared.skillId, releaseId: release.releaseId };
   const copy = s.fork(alice, fork);
   assert.equal(copy.baseReleaseId, release.releaseId);
-  assert.equal(copy.upstreamId, shared.skillId);
+  assert.equal(store.db.prepare('SELECT upstream_id FROM platform_skills WHERE skill_id=?').get(copy.skillId).upstream_id, shared.skillId);
   assert.notEqual(copy.skillId, shared.skillId);
+  // The copy starts with its own immutable release of the exact upstream artifact.
+  const copied = s.list(alice).find(row => row.skillId === copy.skillId).releaseId;
+  assert.notEqual(copied, release.releaseId);
   assert.throws(() => s.preview(alice, config(visible, [])), denied);
-  const mine = publish(s, alice, copy, { ...artifact('cw-design'), baseReleaseId: release.releaseId });
+  const mine = publish(s, alice, copy, { ...artifact('cw-design', { version: '1.1.0' }), baseReleaseId: copied });
   s.commit(alice, confirmed(s, alice, config(mine, [host])));
   const elevated = s.commit(bob, confirmed(s, bob, config(visible, [], [{ ...grant, role: 'maintain' }])));
   assert.throws(() => s.commit(alice, confirmed(s, alice, config(elevated, [host], [{ ...grant, role: 'maintain' }]))), conflict);
@@ -176,7 +179,17 @@ test('builtin publication requires admin and concurrent candidates preserve stal
   const release = publish(s, admin, item, artifact('cw-dev-env'));
   const stale = s.candidate(admin, { ...write(release.revision), skillId: item.skillId, ...artifact('cw-dev-env') });
   assert.equal(stale.state, 'conflict');
-  assert.throws(() => s.preview(admin, { ...write(stale.revision), skillId: item.skillId, candidateId: stale.candidateId, action: 'publish' }), conflict);
+  // A stale baseline is never published silently. Its preview shows base, current and local side by side.
+  const change = { ...write(stale.revision), skillId: item.skillId, candidateId: stale.candidateId, action: 'publish' };
+  const preview = s.preview(admin, change);
+  assert.deepEqual({ theirs: preview.diff.threeWay.theirsId, ours: preview.diff.threeWay.oursId, base: preview.diff.threeWay.baseId },
+    { theirs: release.releaseId, ours: stale.candidateId, base: undefined });
+  // Same version as the current release: confirmation cannot overwrite it.
+  assert.throws(() => s.commit(admin, { ...change, confirmationId: preview.confirmationId, changeDigest: preview.changeDigest }), conflict);
+  const merged = s.candidate(admin, { ...write(release.revision), skillId: item.skillId, ...artifact('cw-dev-env', { version: '1.1.0' }) });
+  assert.equal(merged.state, 'conflict');
+  const confirmedMerge = confirmed(s, admin, { ...write(merged.revision), skillId: item.skillId, candidateId: merged.candidateId, action: 'publish' });
+  assert.equal(s.commit(admin, confirmedMerge).state, 'published');
 });
 
 test('App proofs cannot cross devices, revive an old confirmation or confer builtin maintenance', t => {

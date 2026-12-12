@@ -39,6 +39,8 @@ export type Item = {
     publish_mode: 'auto' | 'confirm';
     role: SkillRole | null;
     allow_fork: number | null;
+    retired_revision: number | null;
+    ignored_upstream_release_id: string | null;
 };
 type CandidateRow = {
     author_id: string;
@@ -55,7 +57,16 @@ type Receipt = {
     skillId: string;
     revision: number;
 };
-export type InstallState = 'pending' | 'deferred' | 'applied' | 'failed' | 'unknown';
+export type InstallState = 'pending' | 'deferred' | 'applied' | 'failed' | 'unknown' | 'removed';
+type CurrentChange = {
+    payload: SkillDelivery;
+    state: InstallState;
+    ownerKind: SkillOwnerKind;
+    signature: string;
+    selection: string;
+    dependencyIds: string[];
+    slug: string;
+};
 export declare function manifestDiff(before: SkillManifest | null, after: SkillManifest): SkillDiff;
 type Operation = {
     skill_id: string;
@@ -105,11 +116,32 @@ export declare class PlatformSkills {
         revision: number;
     };
     fork(actor: SkillActor, request: SkillRequestMap['fork']): {
-        upstreamId?: string | undefined;
-        baseReleaseId?: string | undefined;
         skillId: string;
         revision: number;
+        baseReleaseId: string;
     };
+    /**
+     * A fork is a new personal skill whose first release reuses the exact upstream artifact. Upstream access is
+     * checked now and on every later difference request. The copy is never installed until its owner chooses targets.
+     */
+    protected forkCopy(who: Subject, request: SkillRequestMap['fork'], now: number): {
+        artifacts: (ArtifactFacts & {
+            manifest: string;
+            version: string;
+            candidate_id: string;
+        })[];
+        skillId: string;
+        commit: () => {
+            skillId: string;
+            revision: number;
+            baseReleaseId: string;
+        };
+    };
+    /** New immutable release of `skillId` that reuses an already verified artifact, e.g. a fork or a fast-forward. */
+    protected copyRelease(who: Subject, skillId: string, baseReleaseId: string, source: ArtifactFacts & {
+        manifest: string;
+        version: string;
+    }, now: number): string;
     candidate(actor: SkillActor, request: Candidate): {
         skillId: string;
         candidateId: string;
@@ -163,6 +195,10 @@ export declare class PlatformSkills {
         changeDigest: string;
         expiresAt: number;
     };
+    /** Manifest of any release by ID. Internal lineage only: callers check visibility of upstream releases. */
+    protected releaseManifest(releaseId: string): SkillManifest;
+    /** Scopes with an active local uninstall. Maintainer configuration never reinstalls them. */
+    protected localRemovals(skillId: string): string[];
     commit(actor: SkillActor, change: Change & {
         confirmationId: string;
         changeDigest: string;
@@ -218,17 +254,21 @@ export declare class PlatformSkills {
         releaseId?: undefined;
     } | undefined;
     private publishChange;
+    /**
+     * Point each target at `releaseId` with a higher target revision. `kept` lists previous targets whose unchanged
+     * install stays as is. A locally uninstalled scope gets nothing until its owner restores it.
+     */
+    protected distribute(item: Pick<Item, 'skill_id' | 'slug'>, releaseId: string, targets: SkillTarget[], authorities: unknown[], now: number, kept?: SkillTarget[], action?: 'install' | 'rollback'): void;
+    protected slotOf(target: SkillTarget): string;
+    protected nextRevision(target: SkillTarget): number;
+    /**
+     * Replace this skill's install on one scope by a removal with a higher target revision. The slot stays owned by
+     * the skill until the endpoint reports removed, so a same-name skill never displaces an unconfirmed one.
+     */
+    protected removeFrom(item: Pick<Item, 'skill_id' | 'slug'>, target: SkillTarget, now: number): boolean;
     private install;
-    protected current(target: SkillTarget, since: number, now: number): Array<{
-        payload: SkillDelivery;
-        state: InstallState;
-        ownerKind: SkillOwnerKind;
-        signature: string;
-        selection: string;
-        dependencyIds: string[];
-        slug: string;
-    }>;
-    protected issue(subject: string, change: ReturnType<PlatformSkills['current']>[number], now: number): {
+    protected current(target: SkillTarget, since: number, now: number): CurrentChange[];
+    protected issue(subject: string, change: CurrentChange, now: number): {
         signed: {
             schemaVersion: 1;
             issuer: string;
@@ -239,7 +279,7 @@ export declare class PlatformSkills {
         } & {
             signature: string;
         };
-        release: {
+        release: ({
             schemaVersion: 1;
             issuer: string;
             kid: string;
@@ -248,9 +288,9 @@ export declare class PlatformSkills {
             payload: import("@dsh-mobile/protocol").SkillReleaseEvidence;
         } & {
             signature: string;
-        };
+        }) | undefined;
     };
-    protected checkPermit(subject: string, change: ReturnType<PlatformSkills['current']>[number], now: number): void;
+    protected checkPermit(subject: string, change: CurrentChange, now: number): void;
     /** Target must be resolved from the enrolled endpoint and its granted projection. */
     plan(target: SkillTarget, sinceRevision: number): ({
         schemaVersion: 1;
@@ -267,7 +307,7 @@ export declare class PlatformSkills {
         skillId: string;
         revision: number;
     };
-    protected recordReport(subject: string, report: SkillReport, current: ReturnType<PlatformSkills['current']>[number], now: number): {
+    protected recordReport(subject: string, report: SkillReport, current: CurrentChange, now: number): {
         appliedDeliveryId?: string | undefined;
         skillId: string;
         revision: number;

@@ -18,6 +18,7 @@ import {
   advancePlatformTime,
   CAP_RESOURCES_V1,
   parseSkillRequest,
+  type SkillMethod,
   isPlatformBase64url,
   platformCanonicalJson,
   parseBotDshEndpoint,
@@ -32,6 +33,7 @@ import {
   type PushRecipient,
 } from "@dsh-mobile/protocol";
 import type { SkillConsumerOptions } from '@dsh-mobile/protocol/skill-consumer';
+import type { SkillUploadRequest } from './platform-skill-sync.ts';
 import { resolve } from "node:path";
 import { FixedOwnerDomain, type FixedOwnerClaim } from "./platform-fixed-owner.ts";
 import { createHash, randomBytes } from "node:crypto";
@@ -639,7 +641,8 @@ export class PlatformPlane {
     return { policy, checkedAt: time.now };
   }
 
-  skillChannel(): Pick<SkillConsumerOptions, 'targetId' | 'kind' | 'trust' | 'request' | 'authority' | 'capabilities'> {
+  skillChannel(): Pick<SkillConsumerOptions, 'targetId' | 'kind' | 'trust' | 'request' | 'authority' | 'capabilities'>
+    & { upload: SkillUploadRequest } {
     const hostId = this.hostId;
     const owner = () => {
       const policy = this.currentBusinessPolicy()?.policy;
@@ -649,6 +652,34 @@ export class PlatformPlane {
       const member = policy.members.find(m => m.accountId === policy.exclusiveOwnerAccountId);
       if (member?.status === 'enabled') return { accountId: member.accountId,
         grantEpoch: member.membershipEpoch, policyRevision: policy.policyRevision };
+    };
+    const send = async (method: SkillMethod, data: unknown, methods: readonly SkillMethod[], statuses: readonly SkillMethod[]) => {
+      const current = owner();
+      const payload = parseSkillRequest('host', method, data);
+      if (!current || !methods.includes(method) || !payload
+        || ('targetId' in payload && payload.targetId !== hostId) || ('method' in payload && !statuses.includes(payload.method))) {
+        throw new Error('skill: request denied');
+      }
+      const unchanged = () => {
+        const next = owner();
+        return next && current.accountId === next.accountId && current.grantEpoch === next.grantEpoch
+          && current.policyRevision === next.policyRevision;
+      };
+      const path = `/api/v1/bridge/resources/skills/${method}`;
+      const request = await signPlatformRequest(this.shortRequestTransport, this.hostSigner, {
+        method: 'POST', path, payload, identity: { hostId, deviceId: null, publicKey: null, registrationId: null },
+        resources: { platformId: this.platformId, time: () => this.time() },
+      });
+      if (!unchanged()) throw new Error('skill: authority changed');
+      const response = await this.shortRequestTransport.send({ method: 'POST', path, ...request });
+      if (!unchanged()) throw new Error('skill: request unavailable');
+      if (response.status !== 200 || response.headers['x-cetus-resources'] !== CAP_RESOURCES_V1) {
+        // Only a negotiated Gateway answer may carry a code. Everything else is transient.
+        let code: unknown;
+        try { code = response.headers['x-cetus-resources'] === CAP_RESOURCES_V1 ? response.json<{ error?: unknown }>().error : undefined; } catch { /* transient */ }
+        throw Object.assign(new Error('skill: request unavailable'), typeof code === 'string' ? { code } : {});
+      }
+      return response.json();
     };
     return {
       kind: 'host', targetId: hostId,
@@ -664,34 +695,9 @@ export class PlatformPlane {
         if (!keyset || !owner()) throw new Error('skill: authority unavailable');
         return { issuer: this.platformId, keyset, time: this.time(), verify: this.verify };
       },
-      request: async (method, data) => {
-        const current = owner();
-        const payload = parseSkillRequest('host', method, data);
-        if (!current || !['plan', 'download', 'report', 'status'].includes(method) || !payload
-          || ('targetId' in payload && payload.targetId !== hostId) || ('method' in payload && payload.method !== 'report')) {
-          throw new Error('skill: request denied');
-        }
-        const unchanged = () => {
-          const next = owner();
-          return next && current.accountId === next.accountId && current.grantEpoch === next.grantEpoch
-            && current.policyRevision === next.policyRevision;
-        };
-        const path = `/api/v1/bridge/resources/skills/${method}`;
-        const request = await signPlatformRequest(this.shortRequestTransport, this.hostSigner, {
-          method: 'POST', path, payload, identity: { hostId, deviceId: null, publicKey: null, registrationId: null },
-          resources: { platformId: this.platformId, time: () => this.time() },
-        });
-        if (!unchanged()) throw new Error('skill: authority changed');
-        const response = await this.shortRequestTransport.send({ method: 'POST', path, ...request });
-        if (!unchanged()) throw new Error('skill: request unavailable');
-        if (response.status !== 200 || response.headers['x-cetus-resources'] !== CAP_RESOURCES_V1) {
-          // Only a negotiated Gateway answer may carry a code. Everything else is transient.
-          let code: unknown;
-          try { code = response.headers['x-cetus-resources'] === CAP_RESOURCES_V1 ? response.json<{ error?: unknown }>().error : undefined; } catch { /* transient */ }
-          throw Object.assign(new Error('skill: request unavailable'), typeof code === 'string' ? { code } : {});
-        }
-        return response.json();
-      },
+      request: (method, data) => send(method, data, ['plan', 'download', 'report', 'status'], ['report']),
+      // Local edits: the same host identity and checks, limited to the upload methods and their status.
+      upload: (method, data) => send(method, data, ['begin', 'upload', 'candidate', 'status'], ['begin', 'upload', 'candidate']),
     };
   }
 

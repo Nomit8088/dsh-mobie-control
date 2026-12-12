@@ -22,6 +22,8 @@
 
 P1-E 不改 schema。`plan` 新增可选 `inspectDeliveryId`，响应增加可选 `inspection`，`list` 摘要增加可选的版本、目标、授权和实装字段。P1-D 的 Gateway 会以 `request/invalid` 拒绝该复查。端侧因此拿不到许可，已安装版本保持不可用，也不会推进游标。分发的授权绑定不再包含策略修订与有效期，按旧绑定写入的分发显示为 `revoked`，需重新配置目标后再签发。Bridge 默认不启用受管技能，旧宿主和未配置 `platformSkillRoot` 的实例不发起资源请求。Bot 节点只在配置 `skills.managedSpaces` 并开启平台同步时请求分发。App 须同时取得 `bot/v1/skills`、`bot/v1/managed-skills` 与握手中的 `managedSkillSpaceId` 才显示受管开关，旧节点沿用原 Skills。
 
+P1-F 把平台库升到 v23，见[回退前检查](../gateway/operations.md#回退前检查)。新增 `restore` 与 `track` 两个 App 和管理台操作，开放 `fork`、`rollback`、`remove`，预览增加相应动作，差异增加可选 `threeWay`，列表增加可选的下架、复制、版本、上游和删除记录字段，安装状态增加 `removed` 与可选 `action`。旧管理端不会调用新操作。移除分发不带发布证据，`releases` 按发布 ID 匹配而非逐项对位。P1-E 消费端跳过 `remove` 信封，下一轮复查原安装许可被拒后停止提供该技能并保留文件，不回报，Gateway 一直显示等待移除，直到当前消费端完成。P1-E 消费端按安装处理 `rollback`。主机 `begin` 对已有技能接受 `expectedRevision: 0`，候选仍以 `baseReleaseId` 判定冲突，旧 Bridge 不发起上传。Bridge 编辑区由 `platformSkillEditEnabled` 显式开启，默认保持 P1-E 行为。消费端可用 `createRoot: false` 要求受控根已存在，Bridge 使用该设置，Bot 节点仍在数据目录下创建。
+
 Bridge 声明 DSH `>=0.2.1-rc.2 <0.3.0`。升级宿主时按[宿主实现事实](implementation-facts.md)与[平台准入](platform.md#生产准入与验收)检查实际服务、已加载产物和物理历史域。平台固定 owner 的 provider 适配按具体版本和运行产物验证，见[Bridge 开发](../bridge/development.md)。
 
 | 能力 | 缺失时的行为 |

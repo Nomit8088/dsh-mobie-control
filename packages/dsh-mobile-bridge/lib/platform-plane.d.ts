@@ -16,6 +16,7 @@
  */
 import { type HostPolicySnapshot, type PlatformTime, type PlatformVerify } from "@dsh-mobile/protocol";
 import type { SkillConsumerOptions } from '@dsh-mobile/protocol/skill-consumer';
+import type { SkillUploadRequest } from './platform-skill-sync.ts';
 import { AuthorityStore } from "./platform-authority.ts";
 import { PlatformTrustStore } from "./platform-trust.ts";
 import { PlatformControlClient, type WireControlPoll } from "./platform-control.ts";
@@ -165,7 +166,9 @@ export declare class PlatformPlane {
     constructor(options: PlatformPlaneOptions);
     createPushReporter(readyRegistrations: () => ReadonlySet<string>, pendingCurrent: (pendingId: string) => boolean, readyAccounts?: () => ReadonlySet<string>): BridgePushReporter;
     private currentBusinessPolicy;
-    skillChannel(): Pick<SkillConsumerOptions, 'targetId' | 'kind' | 'trust' | 'request' | 'authority' | 'capabilities'>;
+    skillChannel(): Pick<SkillConsumerOptions, 'targetId' | 'kind' | 'trust' | 'request' | 'authority' | 'capabilities'> & {
+        upload: SkillUploadRequest;
+    };
     private authorizePush;
     /** Load durable state and, on first boot, bootstrap trust from the origin. */
     start(options?: {

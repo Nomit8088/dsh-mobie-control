@@ -550,7 +550,7 @@ export class Bridge {
         const platformPlane = await this.startPlatformPlane();
         this.platformPlane = platformPlane;
         if (platformPlane && this.config.platformControlEnabled !== false && this.config.platformSkillRoot) {
-            this.stopHostSkills = startHostSkills(this.ctx, platformPlane, this.config.platformSkillRoot, () => this.log('warn', 'managed skill synchronization unavailable'));
+            this.stopHostSkills = startHostSkills(this.ctx, platformPlane, this.config.platformSkillRoot, () => this.log('warn', 'managed skill synchronization unavailable'), { edit: this.config.platformSkillEditEnabled === true, log: (level, message) => this.log(level, message) });
         }
         if (platformPlane && this.config.platformPushEnabled === true && this.config.platformControlEnabled !== false) {
             this.push = platformPlane.createPushReporter(() => this.readyRegistrations(), (id) => pending?.reminderCurrent(id) === true, () => this.readyAccounts());
@@ -2087,6 +2087,8 @@ export class Bridge {
             pending: this.pending?.debugState() ?? null,
             subscriptions: this.sessions?.activeSubscriptionIds() ?? [],
             platform: this.platformPlane?.businessAvailabilityDiagnostics() ?? null,
+            // Redacted: slugs, IDs, states and reason categories only.
+            managedSkillEdits: this.stopHostSkills?.edits?.() ?? null,
         };
     }
     adminInfo() {

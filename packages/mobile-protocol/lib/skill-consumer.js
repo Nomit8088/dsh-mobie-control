@@ -3,13 +3,14 @@
  * staging, durable recovery and exact reports. Hosts decide only idleness, discovery and local availability.
  */
 import { createHash, randomBytes } from 'node:crypto';
-import { lstat, mkdir, open, readFile, realpath, rename, rm } from 'node:fs/promises';
+import { lstat, mkdir, open, readdir, readFile, realpath, rename, rm } from 'node:fs/promises';
 import { join, resolve, sep } from 'node:path';
 import { platformExact, platformInteger } from "./platform.js";
 import { platformCanonicalJson as json } from "./platform-sign.js";
 import { packSkillBundle, unpackSkillBundle, verifySkillBundle } from "./skill-bundle.js";
-import { CAP_RESOURCES_V1, isSkillStatus, resolveSkillDependencies, SKILL_MAX_CHUNK_BYTES, } from "./skill-resources.js";
+import { CAP_RESOURCES_V1, isSkillResourceId, isSkillStatus, resolveSkillDependencies, SKILL_MAX_CHUNK_BYTES, } from "./skill-resources.js";
 import { parseSkillSigned, verifySkillDelivery, verifySkillRelease } from "./skill-sign.js";
+const installing = (entry) => entry.delivery.action !== 'remove';
 class Transient extends Error {
 }
 class Revoked extends Error {
@@ -23,7 +24,7 @@ class Failure extends Error {
 }
 // Local trust or clock problems. Hold the cursor and retry instead of reporting a delivery failure.
 const transientAuth = new Set(['auth/expired', 'auth/time-untrusted', 'trust/stale', 'auth/unknown-kid', 'auth/audience', 'auth/issuer']);
-const working = ['downloading', 'downloaded', 'verified', 'waiting', 'switching'];
+const working = ['downloading', 'downloaded', 'verified', 'waiting', 'switching', 'removing'];
 const sha = (data) => createHash('sha256').update(data).digest('hex');
 const gatewayCode = (error) => {
     const code = error?.code;
@@ -76,7 +77,10 @@ export class SkillConsumer {
                 return [];
             const lease = this.leases.get(leaseKey(skill.delivery));
             const live = this.options.authority(skill.delivery.target);
-            if (!lease || now < lease.issuedAt - 60_000 || now >= lease.expiresAt || !live || live.grantEpoch !== lease.grantEpoch
+            const tombstone = state.removed?.[leaseKey(skill.delivery)];
+            // A removal permit is never a lease: it blocks the skill immediately, before files are cleaned.
+            if (!lease || lease.action === 'remove' || (tombstone && tombstone.revision >= skill.delivery.desiredRevision)
+                || now < lease.issuedAt - 60_000 || now >= lease.expiresAt || !live || live.grantEpoch !== lease.grantEpoch
                 || live.policyRevision !== lease.policyRevision || !this.options.available(skill.delivery.target, skill.manifest))
                 return [];
             const { grantEpoch, policyRevision, issuedAt, expiresAt } = lease;
@@ -87,6 +91,10 @@ export class SkillConsumer {
     /** Local phase for diagnostics and tests. Contains no host paths. */
     phase(deliveryId) {
         return this.state?.entries[deliveryId]?.phase;
+    }
+    /** Completed removals. A projection keeps their names reserved so a same-name fallback cannot appear. */
+    removed() {
+        return Object.values(this.state?.removed ?? {});
     }
     async run() {
         if (!this.options.capabilities().includes(CAP_RESOURCES_V1))
@@ -107,6 +115,7 @@ export class SkillConsumer {
         }
         await this.flushReports();
         await this.present();
+        await this.cleanup();
     }
     pending() {
         return Object.values(this.state.entries).filter(entry => working.includes(entry.phase))
@@ -122,7 +131,22 @@ export class SkillConsumer {
     async load() {
         if (this.state)
             return;
-        await mkdir(this.options.root, { recursive: true });
+        // Never create a substitute for a missing volume or parent. Only the final directory may be created, if allowed.
+        if (this.options.createRoot !== false) {
+            try {
+                await mkdir(this.options.root);
+            }
+            catch (error) {
+                if (error.code !== 'EEXIST')
+                    throw new Error('skill: root unavailable');
+            }
+        }
+        try {
+            await lstat(this.options.root);
+        }
+        catch {
+            throw new Error('skill: root unavailable');
+        }
         const info = await lstat(this.options.root);
         const base = await realpath(this.options.root);
         if (!info.isDirectory() || info.isSymbolicLink())
@@ -150,7 +174,7 @@ export class SkillConsumer {
         for (const [key, id] of Object.entries(state.active)) {
             const entry = state.entries[id];
             try {
-                if (!entry)
+                if (!entry || !installing(entry))
                     throw new Failure('install-failed');
                 this.loaded.set(id, await this.read(entry));
             }
@@ -217,7 +241,7 @@ export class SkillConsumer {
         if (!delivery.ok)
             return { ...delivery, report: !transientAuth.has(delivery.error) };
         if (delivery.value.action === 'remove')
-            return { ok: false, error: 'auth/purpose' };
+            return { ok: true, value: delivery.value };
         const value = delivery.value;
         const evidence = (Array.isArray(releases) ? releases : []).map(release => verifySkillRelease(release, context))
             .find(result => result.ok && result.value.releaseId === value.releaseId);
@@ -228,7 +252,11 @@ export class SkillConsumer {
         return { ok: true, value };
     }
     same(a, b) {
-        return a.deliveryId === b.deliveryId && a.skillId === b.skillId && a.desiredRevision === b.desiredRevision
+        if (a.action === 'remove' || b.action === 'remove') {
+            return a.action === b.action && a.deliveryId === b.deliveryId && a.skillId === b.skillId
+                && a.desiredRevision === b.desiredRevision && json(a.target) === json(b.target);
+        }
+        return a.action === b.action && a.deliveryId === b.deliveryId && a.skillId === b.skillId && a.desiredRevision === b.desiredRevision
             && a.releaseId === b.releaseId && a.treeDigest === b.treeDigest && a.bundleDigest === b.bundleDigest
             && a.manifestDigest === b.manifestDigest && a.bytes === b.bytes && json(a.target) === json(b.target);
     }
@@ -296,30 +324,37 @@ export class SkillConsumer {
                 throw new Transient();
             for (const signed of plan.signedChanges) {
                 const parsed = parseSkillSigned(signed);
-                // Removal belongs to P1-F. Another endpoint's envelope is ignored rather than reported as ours.
-                if (!parsed || parsed.purpose === 'skill-release' || parsed.payload.action === 'remove'
+                // Another endpoint's envelope is ignored rather than reported as ours.
+                if (!parsed || parsed.purpose === 'skill-release'
                     || parsed.payload.target.targetKind !== this.options.kind || parsed.payload.target.targetId !== this.options.targetId)
                     continue;
                 const result = this.verify(signed, plan.releases);
                 const id = parsed.payload.deliveryId, entry = state.entries[id];
                 if (!result.ok) {
                     if (result.report && !entry) {
-                        // Never stage anything from an envelope that failed verification. Record only the exact rejection.
-                        state.entries[id] = { delivery: parsed.payload, phase: 'failed', error: 'signature-invalid' };
-                        this.queue(state.entries[id], { state: 'failed', error: 'signature-invalid', releaseId: parsed.payload.releaseId });
+                        // Never stage or remove anything for an envelope that failed verification. Record only the exact rejection.
+                        const payload = parsed.payload;
+                        state.entries[id] = { delivery: payload, phase: 'failed', error: 'signature-invalid' };
+                        this.queue(state.entries[id], payload.action === 'remove' ? { state: 'failed', error: 'signature-invalid' }
+                            : { state: 'failed', error: 'signature-invalid', releaseId: payload.releaseId });
                     }
                     else if (!result.report)
                         hold = Math.min(hold, parsed.payload.desiredRevision - 1);
                     continue;
                 }
+                const tombstone = state.removed?.[leaseKey(result.value)];
+                // A delivery older than a completed removal cannot revive the skill.
+                if (!entry && tombstone && tombstone.revision >= result.value.desiredRevision)
+                    continue;
+                const start = result.value.action === 'remove' ? 'removing' : 'downloading';
                 this.leases.set(leaseKey(result.value), result.value);
                 if (!entry)
-                    state.entries[id] = { delivery: result.value, phase: 'downloading' };
+                    state.entries[id] = { delivery: result.value, phase: start };
                 else if (this.same(entry.delivery, result.value)) {
                     entry.delivery = result.value;
                     // A fresh verified permit for the same delivery supersedes a local revocation.
                     if (entry.phase === 'revoked')
-                        Object.assign(entry, { phase: 'downloading', attempts: 0 });
+                        Object.assign(entry, { phase: start, attempts: 0 });
                 }
             }
             since = plan.nextRevision;
@@ -351,7 +386,7 @@ export class SkillConsumer {
                     continue;
                 break;
             }
-            Object.assign(entry, { phase: 'downloading', attempts: 0 });
+            Object.assign(entry, { phase: installing(entry) ? 'downloading' : 'removing', attempts: 0 });
         }
         for (const id of new Set(Object.values(state.active))) {
             const entry = state.entries[id];
@@ -373,6 +408,18 @@ export class SkillConsumer {
     async advance(entry) {
         try {
             await this.authorize(entry);
+            if (!installing(entry)) {
+                if (entry.phase === 'removing')
+                    await this.remove(entry);
+                return;
+            }
+            const tombstone = this.state.removed?.[leaseKey(entry.delivery)];
+            if (tombstone && tombstone.revision >= entry.delivery.desiredRevision) {
+                // Superseded by a removal while queued. Nothing was switched, so nothing is reported.
+                entry.phase = 'removed';
+                await this.save();
+                return;
+            }
             if (entry.phase === 'downloading')
                 await this.download(entry);
             if (entry.phase === 'downloaded')
@@ -397,7 +444,7 @@ export class SkillConsumer {
     }
     async fail(entry, error) {
         Object.assign(entry, { phase: 'failed', error });
-        this.queue(entry, { state: 'failed', error, releaseId: entry.delivery.releaseId });
+        this.queue(entry, entry.delivery.action === 'remove' ? { state: 'failed', error } : { state: 'failed', error, releaseId: entry.delivery.releaseId });
         await this.save();
         await this.send(entry);
     }
@@ -582,6 +629,96 @@ export class SkillConsumer {
             this.queue(entry, { state: 'deferred', releaseId: entry.delivery.releaseId });
         await this.save();
         await this.send(entry);
+    }
+    /**
+     * Stop exposing the skill on this exact target, commit a tombstone, then report. Older entries of the same
+     * skill are superseded. Trees are deleted later by `cleanup`, only below this consumer's own root.
+     */
+    async remove(entry) {
+        const state = this.state;
+        const { delivery } = entry;
+        const key = leaseKey(delivery), target = json(delivery.target);
+        const older = (other) => other !== entry && json(other.delivery.target) === target
+            && other.delivery.skillId === delivery.skillId && other.delivery.desiredRevision < delivery.desiredRevision;
+        let slug = state.removed?.[key]?.slug;
+        for (const [name, id] of Object.entries(state.active)) {
+            const current = state.entries[id];
+            if (!current || !older(current))
+                continue;
+            const skill = this.loaded.get(id);
+            slug = skill?.manifest.slug ?? current.slug ?? slug;
+            if (skill) {
+                try {
+                    await this.options.retire?.(skill);
+                }
+                catch { /* The live view below already excludes it. */ }
+            }
+            delete state.active[name];
+            this.loaded.delete(id);
+            this.presented.delete(id);
+        }
+        for (const other of Object.values(state.entries)) {
+            if (!older(other))
+                continue;
+            slug ??= other.slug;
+            // Gateway has superseded these deliveries. Their pending reports would only be refused.
+            Object.assign(other, { phase: 'removed', report: undefined });
+        }
+        const revision = Math.max(state.removed?.[key]?.revision ?? 0, delivery.desiredRevision);
+        state.removed = { ...state.removed, [key]: { target: delivery.target, skillId: delivery.skillId, revision, ...(slug ? { slug } : {}) } };
+        entry.phase = 'removed';
+        this.queue(entry, { state: 'removed' });
+        await this.save();
+        await this.send(entry);
+    }
+    /** Delete inactive trees that a newer success or removal superseded. Revoked and unknown entries stay for inspection. */
+    async cleanup() {
+        const state = this.state;
+        const active = new Set(Object.values(state.active));
+        const newest = new Map();
+        for (const entry of Object.values(state.entries)) {
+            if (entry.phase !== 'done' && entry.phase !== 'applied' && entry.phase !== 'removed')
+                continue;
+            const key = leaseKey(entry.delivery);
+            newest.set(key, Math.max(newest.get(key) ?? 0, entry.delivery.desiredRevision));
+        }
+        const stale = Object.entries(state.entries).filter(([id, entry]) => !entry.cleaned && !active.has(id) && !entry.report
+            && isSkillResourceId(id, 'delivery') && id === entry.delivery.deliveryId
+            && (entry.phase === 'removed' || ((entry.phase === 'done' || entry.phase === 'failed')
+                && (newest.get(leaseKey(entry.delivery)) ?? 0) > entry.delivery.desiredRevision)));
+        if (!stale.length)
+            return;
+        const quiet = this.options.quiet ? await this.options.quiet().catch(() => undefined) === true : !this.options.idle;
+        if (!quiet)
+            return;
+        for (const [id, entry] of stale) {
+            try {
+                await this.discard(id);
+                entry.cleaned = true;
+            }
+            catch { /* A locked file or changed tree is retried on the next pass. */ }
+        }
+        await this.save();
+    }
+    /** Remove only `releases/<deliveryId>` and the staging files named after that delivery. */
+    async discard(deliveryId) {
+        const release = this.path('releases', deliveryId);
+        try {
+            const info = await lstat(release);
+            if (info.isSymbolicLink() || !info.isDirectory() || await realpath(release) !== release)
+                throw new Failure('install-failed');
+            await rm(release, { recursive: true });
+            await syncDirectory(this.path('releases'));
+        }
+        catch (error) {
+            if (error.code !== 'ENOENT')
+                throw error;
+        }
+        for (const name of await readdir(this.path('staging'))) {
+            if (name === `${deliveryId}.bundle` || name.startsWith(`${deliveryId}.tree-`)) {
+                await rm(this.path('staging', name), { recursive: true, force: true });
+            }
+        }
     }
     /** Re-register recovered versions after a restart, once Gateway has re-authorized them. */
     async present() {

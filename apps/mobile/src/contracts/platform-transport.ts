@@ -111,6 +111,11 @@ export interface PlatformApiResponse {
   readonly status: number;
   readonly body: string;
   readonly generation: PlatformTransportGeneration;
+  /**
+   * Lower-case response headers, when the transport exposes them. The Android transport does not,
+   * so callers must not require a header unless it is present here.
+   */
+  readonly headers?: Readonly<Record<string, string>>;
 }
 
 export interface PlatformApiTransport {

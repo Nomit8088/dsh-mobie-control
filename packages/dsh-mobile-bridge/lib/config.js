@@ -136,6 +136,8 @@ export const Config = z.object({
     platformControlEnabled: z.boolean().default(true),
     platformPushEnabled: z.boolean().default(false),
     platformSkillRoot: z.string(),
+    /** Opt in to editable copies under `platformSkillRoot/workspace` whose changes are uploaded as candidates. */
+    platformSkillEditEnabled: z.boolean().default(false),
     platformProviderEnabled: z.boolean().default(false),
     platformHistoryRoot: z.string(),
     /** Operator-managed NAS resource IDs and absolute read-only mount directories. */

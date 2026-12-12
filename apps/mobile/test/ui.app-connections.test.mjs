@@ -380,6 +380,105 @@ test("managed skill switches are scoped to the explicitly selected Bot, never a 
   } finally { f.dispose(); }
 });
 
+function gatewaySkills({ supported = true } = {}) {
+  const hex = c => c.repeat(32);
+  const accountId = "alice";
+  const own = { targetKind: "node", targetId: `bn_${hex("1")}`, accountId, botId: "research", spaceId: `space_${hex("5")}` };
+  const release = c => `release_${hex(c)}`;
+  const base = { slug: "plan", description: "", ownerKind: "shared", ownerId: "owner", publishMode: "confirm", canFork: false, removals: [],
+    targets: [own], currentVersion: "2.0", currentReleaseId: release("2"), revision: 7 };
+  const used = { ...base, skillId: `skill_${hex("a")}`, name: "Roadmap", role: "use",
+    candidates: [{ candidateId: `candidate_${hex("e")}`, state: "conflict", version: "2.1" }],
+    releases: [{ releaseId: release("1"), version: "1.0", createdAt: 1 }],
+    installs: [{ target: own, desiredReleaseId: release("2"), desiredVersion: "2.0", desiredRevision: 3, state: "applied", action: "install", appliedVersion: "2.0", appliedReleaseId: release("2") }] };
+  const fork = { ...base, skillId: `skill_${hex("b")}`, name: "Drafts", role: "maintain", ownerKind: "personal", ownerId: accountId,
+    upstreamId: `skill_${hex("a")}`, baseReleaseId: release("1"), upstream: { state: "available", releaseId: release("9"), version: "3.0", modified: false },
+    releases: [{ releaseId: release("2"), version: "2.0", createdAt: 2 }, { releaseId: release("1"), version: "1.0", createdAt: 1 }],
+    installs: [{ target: own, desiredRevision: 4, state: "removed", action: "remove" }], removals: [{ mode: "local", target: own, revision: 6, removedAt: 1 }] };
+  const calls = [];
+  let previewGate = null;
+  const account = {
+    getAuthorizedSession: () => ({ platformOrigin: "https://cetus.example", platformId: "platform", accountId, loginSessionId: "alice-login",
+      deviceId: "device", deviceKeyFingerprint: "key" }),
+    currentGeneration: () => ({ bootId: "boot", taskGeneration: 1, connectionGeneration: 1 }),
+    async skillResource(method, registrationId, body) {
+      calls.push({ method, body });
+      if (!supported) return { ok: true, value: { supported: false } };
+      if (method === "list") return { ok: true, value: { supported: true, value: { items: [used, fork] } } };
+      if (method === "preview") {
+        await previewGate?.promise;
+        return { ok: true, value: { supported: true, value: { revision: 7, changeDigest: "d".repeat(64), confirmationId: `confirmation_${hex("c")}`,
+          expiresAt: Date.now() + 300_000, diff: { files: [], scopeChanges: ["targets"], targets: [own] } } } };
+      }
+      return { ok: true, value: { supported: true, value: { revision: 8, state: "uninstalled" } } };
+    },
+  };
+  let n = 0;
+  return { account, calls, crypto: { randomBytes: async size => Uint8Array.from({ length: size }, () => ++n) },
+    holdPreview: () => { let release; previewGate = { promise: new Promise(r => { release = r; }) }; return () => { release(); previewGate = null; }; } };
+}
+
+async function openManagedSkills(f, gateway) {
+  const { SkillResourcesStore } = await import("../src/store/skill-resources.ts");
+  const store = new SkillResourcesStore({ account: gateway.account, crypto: gateway.crypto });
+  store.reset({ registrationId: "registration", epoch: 1 });
+  const context = fullContext({ managedSkillSpaceId: `space_${"1".repeat(32)}` });
+  f.botStore.isCurrentManagedSkillConnection = c => c === context;
+  f.botStore.refreshManagedSkills = () => {};
+  f.botStore.skillResources = store;
+  f.setActiveBot({ ...research, managedSkills: { items: [], busy: false } }, context);
+  f.openSettings(research);
+  await f.flush();
+  await f.press("连接应用");
+  return store;
+}
+
+test("Gateway skills render upstream, conflict and removal states with role-gated preview and confirmation", async () => {
+  const f = fixture();
+  try {
+    const gateway = gatewaySkills();
+    await openManagedSkills(f, gateway);
+    const text = f.text();
+    assert.match(text, /平台技能/);
+    assert.match(text, /Roadmap · v2\.0.*候选 v2\.1 与当前版本冲突，需在管理端三方核对/);
+    assert.match(text, /Drafts · v2\.0.*上游有更新 v3\.0/);
+    assert.ok(f.get("已安装 · v2.0"));
+    assert.ok(f.get("已卸载"));
+    // Rollback and upstream tracking are maintainer-only.
+    assert.equal(f.lookup("Roadmap · v2.0 切换到 v1.0"), undefined);
+    assert.ok(f.get("Drafts · v2.0 切换到 v1.0"));
+    assert.ok(f.get("Drafts · v2.0 忽略本次更新"));
+    assert.ok(f.get("Drafts · v2.0 采用上游 v3.0"));
+    assert.ok(f.get("恢复 Drafts · v2.0 Bot research"));
+    assert.equal(f.lookup("本机卸载 Drafts · v2.0 Bot research"), undefined);
+
+    const release = gateway.holdPreview();
+    f.get("本机卸载 Roadmap · v2.0 Bot research").onPress();
+    await f.flush();
+    assert.equal(f.get("本机卸载 Roadmap · v2.0 Bot research").disabled, true, "busy disables every action");
+    f.get("本机卸载 Roadmap · v2.0 Bot research").onPress();
+    release();
+    await f.flush();
+    assert.deepEqual(gateway.calls.map(call => call.method), ["list", "preview"]);
+    assert.match(f.text(), /本机卸载 · Roadmap.*影响目标 · Bot research.*有效至/);
+    assert.equal(f.get("恢复 Drafts · v2.0 Bot research").disabled, true, "one confirmation at a time");
+    await f.press("确认");
+    assert.deepEqual(gateway.calls.map(call => call.method), ["list", "preview", "remove", "list"]);
+    assert.equal(gateway.calls[2].body.confirmationId, `confirmation_${"c".repeat(32)}`);
+    assert.match(f.text(), /已在本机卸载/);
+  } finally { f.dispose(); }
+});
+
+test("Gateway skills section is hidden when the Gateway lacks the resource API", async () => {
+  const f = fixture();
+  try {
+    const gateway = gatewaySkills({ supported: false });
+    await openManagedSkills(f, gateway);
+    assert.deepEqual(gateway.calls.map(call => call.method), ["list"]);
+    assert.doesNotMatch(f.text(), /平台技能/);
+  } finally { f.dispose(); }
+});
+
 test("account-level connector hub hides Bot topology, lists Gmail/Drive/Calendar flat, and supports category filtering", async () => {
   const f = fixture();
   try {

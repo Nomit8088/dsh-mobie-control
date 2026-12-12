@@ -179,6 +179,7 @@ import {
   type CachedBotSummary,
 } from "./bot-cache.ts";
 import { BotGroupStore } from "./bot-group-store.ts";
+import { SkillResourcesStore } from "./skill-resources.ts";
 import { botPrefKey, getBotHomePrefsStore } from "./bot-home-prefs.ts";
 import { botDshApprovalTarget, isBotDshWriteTool } from "./bot-dsh-view.ts";
 
@@ -426,7 +427,7 @@ export interface BotStoreOptions {
     | "sampleTrustedTime"
     | "currentGeneration"
   > & Partial<Pick<PlatformAccountClient, "getAccountProfile" | "listPersonalBots" | "mutatePersonalBot" | "listSharedBotGroups" | "saveSharedBotGroup"
-    | "retireSharedBotGroup" | "sharedBotGroupInvites" | "connectSharedBotGroup">>;
+    | "retireSharedBotGroup" | "sharedBotGroupInvites" | "connectSharedBotGroup" | "skillResource">>;
   readonly personalStorage?: Pick<KeyValueStore, "get" | "set" | "delete">;
   readonly appearanceStorage?: KeyValueStore;
   readonly crypto: DeviceCrypto;
@@ -634,6 +635,8 @@ function toHistoryItemsForCache(messages: readonly BotChatMessage[]): BotHistory
 
 export class BotStore {
   readonly groups: BotGroupStore;
+  /** Gateway Skill resources of the current account, scoped to the same login and registration. */
+  readonly skillResources: SkillResourcesStore;
   private groupDirectory: readonly AppBotDirectoryItem[] = [];
   private readonly options: BotStoreOptions;
   private readonly sha256Hex: BotSha256Hex;
@@ -675,6 +678,7 @@ export class BotStore {
   constructor(options: BotStoreOptions) {
     this.options = options;
     this.groups = new BotGroupStore(options);
+    this.skillResources = new SkillResourcesStore({ account: options.account, crypto: options.crypto, now: options.now });
     this.sha256Hex = options.sha256Hex ?? defaultSha256Hex;
     this.now = options.now ?? Date.now;
     this.snapshot = {
@@ -765,6 +769,7 @@ export class BotStore {
     if (changed) {
       this.groupDirectory = [];
       this.groups.reset(registration);
+      this.skillResources.reset(registration);
       this.resetPersonalAuthorization();
       if (registration && this.owner && this.options.account.listPersonalBots) {
         this.setPersonal({ scope: this.personalScope });
@@ -851,6 +856,7 @@ export class BotStore {
     this.options.cache.setSession(session);
     this.groupDirectory = [];
     this.groups.reset(null);
+    this.skillResources.reset(null);
     this.publish({
       directoryStatus: "idle",
       bots: [],

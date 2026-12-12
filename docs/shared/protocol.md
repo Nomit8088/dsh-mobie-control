@@ -1953,17 +1953,17 @@ Phase 4a 在现有已认证的 `/bot/v1` 上提供可选能力 `bot/v1/groups`�
 
 ## Skill 资源契约
 
-[资源类型与校验](../../packages/mobile-protocol/src/skill-resources.ts)定义可选 `resources/v1`、按调用端区分的操作允许表、精确请求字段、操作回执和状态。仅有双方协商通过才能使用。当前开放上传、审核与签名分发，节点无上传或维护入口。清单用有序相对路径数组，依赖按 `skillId` 解析。调用方须先按目标和授权选择活动版本，再检查执行端、平台、入口、连接器与资源。用户专用别名仅限 DSH 用户显式调用。
+[资源类型与校验](../../packages/mobile-protocol/src/skill-resources.ts)定义可选 `resources/v1`、按调用端区分的操作允许表、精确请求字段、操作回执和状态。仅有双方协商通过才能使用。当前开放上传、审核、签名分发以及复制、回退、移除、恢复和上游跟踪，节点无上传或维护入口。清单用有序相对路径数组，依赖按 `skillId` 解析。调用方须先按目标和授权选择活动版本，再检查执行端、平台、入口、连接器与资源。用户专用别名仅限 DSH 用户显式调用。
 
 [签名验证](../../packages/mobile-protocol/src/skill-sign.ts)将 `skill-release` 发布证据与 `host-skill-delivery`、`bot-skill-delivery` 限时许可隔离。前两者使用 dsh 域，节点许可使用 bot 域。验签核对 issuer、密钥用途与可信时间，许可还核对目标、范围、授权代次和策略修订。清单、传输包、实装树和变更分别计算摘要。[平台状态](platform.md#skill-元数据)
 
 ### 审核与签名分发
 
-精确路径为 `POST /api/v1/{端}/resources/skills/{操作}`。沿用下节的协商头，每次请求重新认证。`fork`、`rollback`、`remove` 仍只预留契约。
+精确路径为 `POST /api/v1/{端}/resources/skills/{操作}`。沿用下节的协商头，每次请求重新认证。
 
 | 端 | 已开放操作 | 认证 |
 | --- | --- | --- |
-| `app`、`admin` | `list`、`diff`、`begin`、`upload`、`candidate`、`preview`、`review`、`configure`、`status` | 手机登录与登记证明，或管理员网页会话、同源与 CSRF |
+| `app`、`admin` | `list`、`diff`、`begin`、`upload`、`candidate`、`preview`、`review`、`configure`、`fork`、`rollback`、`remove`、`restore`、`track`、`status` | 手机登录与登记证明，或管理员网页会话、同源与 CSRF |
 | `bridge` | `begin`、`upload`、`candidate`、`plan`、`download`、`report`、`status` | `host-control`，绑定固定主机 |
 | `bot-nodes` | `plan`、`download`、`report`、`status` | `bot-node-control`，在 `/api/v1/bot-nodes/challenges` 申请，绑定节点密钥、路径与正文 |
 
@@ -1971,7 +1971,21 @@ Phase 4a 在现有已认证的 `/bot/v1` 上提供可选能力 `bot/v1/groups`�
 2. [审核](../../packages/gateway/src/platform-skill-review.ts)的 `preview` 提交 `operationId,expectedRevision,action,change`。发布和拒绝传 `candidateId`，配置传 `skillId,grants,targets,publishMode`。核对返回的 `diff`、目标、依赖和配置差异，再以新操作号、原修订、`confirmationId,changeDigest` 调用 `review`（附 `candidateId,action`）或 `configure`（附完整配置）。预览有效五分钟，确认单次消费。事实变化须重新预览，操作响应丢失先查 `status`。
 3. [分发](../../packages/gateway/src/platform-skill-delivery.ts)的 `plan(targetId,sinceRevision,limit?)` 默认和最大均为 20。`0` 拉取全部待发或延后项。`resetRequired` 为真时本页已是全量首页，丢弃旧游标，按 `hasMore,nextRevision` 续取。`signedChanges` 与 `releases` 按序配对。核对双方签名及相同的 Skill、版本 ID、大小和三项摘要。目标许可最长 60 秒且不超过策略有效期，过期重新拉全量获取许可。可选 `inspectDeliveryId` 只为该分发重签当前许可并附 `inspection {ownerKind,state}`，不推进游标。已实装、失败或结果未知的分发也可复查，用于证明当前授权。下载仍只接受待发或延后项。分发的授权绑定只包含账号、端点、授权代次与密钥等稳定字段，例行策略续期不再使分发失效，每次许可仍签入当前策略修订和有效期。
 4. `download(deliveryId,releaseId,offset,length)` 按原始字节从零开始，偏移须小于包长，长度 1～32,768。返回无填充 base64url `bytes`，末块可短读且 `eof=true`。恢复时从已校验的下一偏移继续，整包复核后才能使用。
-5. `report` 提交 `operationId,deliveryId,desiredRevision,releaseId,state`。`applied` 须带匹配的 `observedDigest`，`failed` 只接受枚举错误，`deferred` 可继续拉取，`unknown` 停发。原许可仍有效时可用新操作号补报确切成功或失败。`status` 回执成功表示已记录该次回报，安装结果以回报内容为准。`removed` 留给后续移除动作。
+5. `report` 提交 `operationId,deliveryId,desiredRevision,releaseId,state`。`applied` 须带匹配的 `observedDigest`，`failed` 只接受枚举错误，`deferred` 可继续拉取，`unknown` 停发。原许可仍有效时可用新操作号补报确切成功或失败。`status` 回执成功表示已记录该次回报，安装结果以回报内容为准。移除分发只接受不带 `releaseId` 的 `removed` 或 `failed`。
+
+### 生命周期操作
+
+[生命周期服务](../../packages/gateway/src/platform-skill-lifecycle.ts)的写操作都带 `operationId` 和当前编辑修订，复用上面的对账与 `status`。除 `fork` 外，先调用 `preview(action,change)` 取得 `confirmationId` 与 `diff`，再以新操作号、原修订和 `confirmationId` 提交。服务端复算变更摘要，事实变化返回 `revision/conflict`，确认过期或已消费返回 `permission/denied`。
+
+| 操作 | `change` 与提交字段 → 结果 | 权限与效果 |
+| --- | --- | --- |
+| `fork` | `skillId,releaseId` → `skillId,baseReleaseId,revision` | 上游可见且允许复制、本人拥有或管理员复制内置项。新个人技能复用同一制品生成首个发布，没有目标。同名个人项已存在时冲突 |
+| `rollback` | `skillId,releaseId` → `revision` | 维护者。目标须为同一技能的其他历史发布，重新核对依赖与授权后以 `rollback` 和更高修订下发 |
+| `remove` | `skillId,mode=local,targetId` 或 `skillId,mode=retire` → `revision,state=uninstalled/retired` | 本机卸载限目标所属账号，作用于该端点上本人的所有范围。下架须维护权，作用于所有安装位 |
+| `restore` | 同 `remove` → `revision,state=restored` | 恢复同一模式的生效记录。本机恢复重新安装当前发布，下架期间拒绝 |
+| `track` | `skillId,upstreamReleaseId,decision=ignore/adopt` → `revision,state=ignored/adopted,releaseId?` | 副本维护者，`upstreamReleaseId` 须为上游当前发布。未修改的副本 `adopt` 时快进并返回新的 `releaseId` |
+
+`diff.threeWay` 给出 `baseId?,theirsId,oursId` 及基线到双方的文件变化，用于冲突候选的发布预览和上游跟踪。冲突候选可以预览发布，但须按三方差异确认。副本的 `diff` 可在上游仍可见时比较其基线与上游当前发布。列表的 `upstream.state` 为 `current`、`available`、`ignored` 或不含 ID 的 `unavailable`，`modified` 表示副本当前树不同于基线。`removals` 返回调用者可见的删除修订与恢复修订，`installs[].action` 区分安装、回退与移除，`state=removed` 表示端侧已确认移除。
 
 ### 端侧安装
 
@@ -1981,7 +1995,15 @@ Phase 4a 在现有已认证的 `/bot/v1` 上提供可选能力 `bot/v1/groups`�
 2. 下载写入受控根下的同卷 `staging`，按偏移写入，重复块幂等，断点从已有字节继续。整包摘要不符时清空重下一次，再不符回报 `digest-mismatch`。[包实现](../../packages/mobile-protocol/src/skill-bundle.ts)重新校验后，只把清单声明的文件写入新目录，不执行包内内容，再改名为 `releases/<deliveryId>`，并从磁盘重新打包核对实装树、清单和整包摘要。
 3. 激活前依次检查同名占用、按 `skillId` 的依赖闭包、执行端与平台、端侧环境、内容规则和宿主空闲，再向 Gateway 复查该分发。任何一项不能确认都保留当前版本并回报 `deferred`。本地状态文件以原子改名提交，记录 `downloading`、`downloaded`、`verified`、`waiting`、`switching`、`applied`（已切换待确认）、`done`、`failed`、`unknown` 和 `revoked`。中断在 `switching` 的记录重启后回到 `verified`，不会重新下载。
 4. 重新发现抛错时恢复上一版并回报 `unknown`，之后不自动重试。成功回报带 `observedDigest`，操作号和参数持久保存，响应丢失时先查 `status`，查不到再按原样补报，不重新安装。
-5. 已激活版本只在内存中的租约有效期内可用。租约来自同一 Skill 和目标的最新许可，本地策略变化后立即失效，每轮同步再用 `inspectDeliveryId` 续期。重启后须先取得新许可才重新提供。被拒绝的许可立即撤销租约，目录保留以便后续阶段清理。
+5. 已激活版本只在内存中的租约有效期内可用。租约来自同一 Skill 和目标的最新许可，本地策略变化后立即失效，每轮同步再用 `inspectDeliveryId` 续期。重启后须先取得新许可才重新提供。被拒绝的许可立即撤销租约。
+6. 移除许可不作为租约，验签后立即停止提供该 Skill。处理时调用宿主的注销钩子，删除活动指针，在 `state.json` 的 `removed` 中写入 `目标|skillId` 的墓碑，再回报 `removed`。修订不高于墓碑的分发不再激活。阶段增加 `removing` 和 `removed`。`rollback` 与安装同样验签、暂存、切换和回报。
+7. 清理只删除不在活动指针中、已被更新的成功版本或移除取代的 `releases/<deliveryId>` 与对应 `staging` 文件。撤权和结果未知的目录保留。宿主提供 `quiet` 时仅在其确认空闲后删除。Bridge 以 `createRoot: false` 要求受控根已存在。
+
+### 本机编辑与上传
+
+开启 `platformSkillEditEnabled` 后，[Bridge 编辑区](../../packages/dsh-mobile-bridge/src/platform-skill-sync.ts)为每个已激活的主机技能在 `workspace/<slug>/` 写一份已验证版本的副本，只监听和扫描该目录。文件事件合并为一次扫描，同一摘要须相隔静默期出现两次才上传。启动、每轮同步及事件丢失后的周期扫描按摘要补漏。副本等于当前实装树为干净，等于最近一次上传为已提交，均不再上传。Bridge 自己写入的副本、安装和回报都不会产生候选。
+
+上传以当前实装版本为 `baseReleaseId`，先把传输包和全部操作号写入受控根，再依次调用 `begin`、`upload` 和 `candidate`，`begin` 对已有技能发送 `expectedRevision: 0`。响应丢失时查询原操作，未确认的结果标记为 `unknown`，下一轮只重发同一操作号，不为同一快照创建新操作。`permission/denied` 等拒绝保留本地修改，同一内容不再重试。新版本到达时，干净副本跟随更新，本地已改的副本保留原基线并标为冲突，已上传的待审候选按 Gateway 的规则转为冲突。删除副本目录且受控根完好时，从当前实装版本重建。受控根缺失、被替换或状态丢失时暂停，不发出任何请求。状态只包含 slug、ID、状态与原因类别，经 Bridge `/admin/debug` 的 `managedSkillEdits` 查看。
 
 ### 受控包与上传
 
@@ -1992,7 +2014,7 @@ Phase 4a 在现有已认证的 `/bot/v1` 上提供可选能力 `bot/v1/groups`�
 3. `candidate` 提交 `operationId,uploadId,expectedRevision,manifest,manifestDigest`，修订沿用 `begin` 返回值，更新另带 `baseReleaseId`。Gateway 重新计算文件事实和依赖闭包，返回 `skillId,candidateId,revision,state`。基线匹配默认进入 `pending`，过时进入 `conflict`。符合已确认的自动策略时返回 `published`、`releaseId` 和新修订。
 4. `status` 带原写方法 `method` 与 `operationId`，成功回执含规范请求摘要 `parameterDigest` 和原结果。操作处理中、取消、失败和未知分开表达。相同主体同方法的操作号不得改参。响应丢失先查原操作，未知结果不自动重试。
 
-[包实现](../../packages/mobile-protocol/src/skill-bundle.ts)要求根目录有非空 `SKILL.md` 和 `manifest.yaml`，其余文件仅在 `references/`、`templates/`、`scripts/` 下。清单源是去掉 `files` 的 v1 元数据，接受 JSON 对象或扁平 YAML 标量和行内列表。文件保留 UTF-8 原始字节，换行变化会改变摘要。相对路径使用 NFC、正斜线，按 UTF-16 码元升序排列。`files` 每项为 `path,bytes,digest`。传输包是规范 JSON 对象，`contents` 为同序无填充 base64url 字符串数组，`manifest` 为含 `files` 的完整清单。文件和包分别对原始字节取 SHA-256，清单和实装树分别对规范 JSON 的 `manifest` 和 `manifest.files` 取 SHA-256，均用小写十六进制。详见[存储与限额](../gateway/operations.md#skill-上传存储)。
+[包实现](../../packages/mobile-protocol/src/skill-bundle.ts)要求根目录有非空 `SKILL.md` 和 `manifest.yaml`，其余文件仅在 `references/`、`templates/`、`scripts/` 下。清单源是去掉 `files` 的 v1 元数据，接受 JSON 对象或扁平 YAML 标量和行内列表。文件保留 UTF-8 原始字节，换行变化会改变摘要。相对路径使用 NFC、正斜线，按 UTF-16 码元升序排列。打包失败附带原因类别 `link`、`sensitive`、`too-large`、`path`、`manifest`、`content` 或 `unreadable`，不含路径。编辑区打包可忽略 `.DS_Store` 等系统和编辑器元数据。`files` 每项为 `path,bytes,digest`。传输包是规范 JSON 对象，`contents` 为同序无填充 base64url 字符串数组，`manifest` 为含 `files` 的完整清单。文件和包分别对原始字节取 SHA-256，清单和实装树分别对规范 JSON 的 `manifest` 和 `manifest.files` 取 SHA-256，均用小写十六进制。详见[存储与限额](../gateway/operations.md#skill-上传存储)。
 
 ## APK 更新分发
 

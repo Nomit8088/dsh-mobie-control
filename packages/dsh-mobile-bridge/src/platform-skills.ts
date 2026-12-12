@@ -1,6 +1,7 @@
 import { isAbsolute } from 'node:path';
 import type { ManagedSkill, SkillConsumerOptions } from '@dsh-mobile/protocol/skill-consumer';
 import type { PlatformPlane } from './platform-plane.ts';
+import { HostSkillSync, type SkillSyncOptions } from './platform-skill-sync.ts';
 import type { BridgeContext } from './bridge.ts';
 
 const provider = 'cetus-managed';
@@ -108,6 +109,13 @@ export class HostSkillProvider {
     }
   }
 
+  /** A removal stops exposing this exact skill at once. A same-name local entry is never touched. */
+  retire(skill: ManagedSkill) {
+    const current = this.active.get(skill.manifest.slug);
+    if (current?.delivery.skillId === skill.delivery.skillId) this.active.delete(skill.manifest.slug);
+    this.control?.invalidate();
+  }
+
   async restore(previous: ManagedSkill | undefined, attempted: ManagedSkill) {
     if (this.active.get(attempted.manifest.slug) === attempted) this.active.delete(attempted.manifest.slug);
     if (previous && !this.stopped) this.active.set(previous.manifest.slug, previous);
@@ -124,8 +132,17 @@ export class HostSkillProvider {
 }
 
 /** Single flight independent of control polling. Shutdown revokes access before waiting for I/O. */
+export interface HostSkillsOptions {
+  /** Opt in to the editable copies and candidate uploads. Off keeps P1-E behavior. */
+  edit?: boolean;
+  log?: SkillSyncOptions['log'];
+  /** Test timing only. */
+  sync?: Pick<SkillSyncOptions, 'quietMs' | 'maxDelayMs' | 'now' | 'watch'>;
+  scanMs?: number;
+}
+
 export function startHostSkills(ctx: Pick<BridgeContext, 'get'>, plane: Pick<PlatformPlane, 'skillChannel'>,
-  root: string, warn: () => void) {
+  root: string, warn: () => void, settings: HostSkillsOptions = {}) {
   if (!isAbsolute(root)) { warn(); return; }
   const channel = plane.skillChannel();
   let stopped = false;
@@ -135,14 +152,22 @@ export function startHostSkills(ctx: Pick<BridgeContext, 'get'>, plane: Pick<Pla
   const provider = new HostSkillProvider(ctx, skill => !stopped && !!consumer?.active().some(current =>
     current.delivery.deliveryId === skill.delivery.deliveryId && current.delivery.treeDigest === skill.delivery.treeDigest));
   const options: SkillConsumerOptions = {
-    ...channel, root,
+    ...channel, root, createRoot: false,
     authority: target => stopped ? undefined : channel.authority(target),
     available: (target, manifest) => !stopped && !!channel.authority(target)
       && manifest.requiredConnectors.every(id => id === 'dsh') && !manifest.resources.length,
     idle: () => provider.idle(),
     discover: skill => provider.discover(skill),
     restore: (previous, attempted) => provider.restore(previous, attempted),
+    retire: skill => provider.retire(skill),
+    // Old trees are deleted only while every agent of this process is idle. Other processes are not observed.
+    quiet: async () => hostIdle(ctx),
   };
+  const edits = settings.edit ? new HostSkillSync({ root, ...settings.sync,
+    active: () => stopped ? [] : consumer?.active() ?? [],
+    authorized: () => !stopped && channel.capabilities().length > 0,
+    request: (method, data) => channel.upload(method, data),
+    log: settings.log ?? (() => undefined) }) : undefined;
   async function poll() {
     if (stopped || !channel.capabilities().length) return;
     if (!consumer) {
@@ -151,13 +176,14 @@ export function startHostSkills(ctx: Pick<BridgeContext, 'get'>, plane: Pick<Pla
       consumer = new SkillConsumer(options);
     }
     await consumer.sync();
+    await edits?.sync();
   }
   function run() {
     clearTimeout(timer);
     flight ??= poll().catch(warn).finally(() => {
       flight = undefined;
       if (!stopped) {
-        schedule(30_000);
+        schedule(settings.scanMs ?? 30_000);
         provider.invalidate();
       }
     });
@@ -172,9 +198,12 @@ export function startHostSkills(ctx: Pick<BridgeContext, 'get'>, plane: Pick<Pla
     stopped = true;
     clearTimeout(timer);
     provider.stop();
+    edits?.stop();
     await flight;
   };
-  /** `sync` runs one pass now. `phase` exposes only local install phases, never paths. */
+  /** `sync` runs one pass now. `phase` and `edits` expose only redacted local state, never paths. */
   return Object.assign(stop, { sync: run, active: () => stopped ? [] : consumer?.active() ?? [],
-    phase: (deliveryId: string) => consumer?.phase(deliveryId) });
+    phase: (deliveryId: string) => consumer?.phase(deliveryId), edits: () => edits?.status(),
+    /** Run only the edit scan, as a watch event or the periodic timer would. */
+    scan: () => edits?.sync() });
 }

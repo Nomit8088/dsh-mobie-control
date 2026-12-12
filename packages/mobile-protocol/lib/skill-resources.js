@@ -127,7 +127,7 @@ export function resolveSkillDependencies(root, entries, ctx) {
     }
     return { skillIds: [...done], requiredConnectors: [...connectors].sort(), resources: [...resources].sort() };
 }
-const management = ['list', 'diff', 'begin', 'upload', 'candidate', 'preview', 'review', 'configure', 'fork', 'rollback', 'remove', 'status'];
+const management = ['list', 'diff', 'begin', 'upload', 'candidate', 'preview', 'review', 'configure', 'fork', 'rollback', 'remove', 'restore', 'track', 'status'];
 const pull = ['plan', 'download', 'report', 'status'];
 export const SKILL_CHANNEL_METHODS = {
     host: ['begin', 'upload', 'candidate', ...pull], node: pull, app: management, admin: management,
@@ -139,6 +139,7 @@ export function skillMethodForPath(channel, path) {
     return SKILL_CHANNEL_METHODS[channel].find(method => path === `${prefixes[channel]}resources/skills/${method}`) ?? null;
 }
 const edit = { operationId, expectedRevision: platformInteger };
+const track = { skillId, upstreamReleaseId: releaseId, decision: oneOf('ignore', 'adopt') };
 const config = { skillId, grants: unique(isSkillGrant, x => x.subjectId), targets, publishMode: oneOf('confirm', 'auto') };
 const chunk = v => typeof v === 'string' && v.length <= Math.ceil(SKILL_MAX_CHUNK_BYTES * 4 / 3)
     && isPlatformBase64url(v, Math.floor(v.length * 3 / 4));
@@ -173,11 +174,13 @@ const checks = {
     },
     upload: v => platformExact(v, { operationId, uploadId, offset: platformInteger, chunk, chunkDigest: isSkillDigest }),
     candidate: v => platformExact(v, { ...edit, ...optional(v, { baseReleaseId: releaseId }), uploadId, manifest: isSkillManifest, manifestDigest: isSkillDigest }),
-    preview: v => platformExact(v, { ...edit, action: oneOf('publish', 'reject', 'configure', 'rollback', 'remove'), change: x => {
+    preview: v => platformExact(v, { ...edit, action: oneOf('publish', 'reject', 'configure', 'rollback', 'remove', 'restore', 'track'), change: x => {
             switch (v.action) {
                 case 'configure': return platformExact(x, config);
                 case 'rollback': return platformExact(x, { skillId, releaseId });
-                case 'remove': return removal(x, {});
+                case 'remove':
+                case 'restore': return removal(x, {});
+                case 'track': return platformExact(x, track);
                 default: return platformExact(x, { candidateId });
             }
         } }),
@@ -186,6 +189,8 @@ const checks = {
     fork: v => platformExact(v, { ...edit, skillId, releaseId }),
     rollback: v => platformExact(v, { ...edit, skillId, releaseId, confirmationId }),
     remove: v => removal(v, { ...edit, confirmationId }),
+    restore: v => removal(v, { ...edit, confirmationId }),
+    track: v => platformExact(v, { ...edit, ...track, confirmationId }),
     plan: (v, channel) => platformExact(v, { targetId: channel === 'node' ? isBotNodeId : hostId, sinceRevision: platformInteger, ...optional(v, { limit: x => positive(x) && Number(x) <= 20, inspectDeliveryId: deliveryId }) }),
     download: v => platformExact(v, { deliveryId, releaseId, offset: platformInteger, length: x => positive(x) && Number(x) <= SKILL_MAX_CHUNK_BYTES }),
     report: isSkillReport,
@@ -203,12 +208,15 @@ export function isSkillRequest(channel, method, value) {
 }
 const configuration = x => platformExact(x, config);
 const snapshot = x => platformExact(x, manifestFields);
+const fileChanges = unique(x => platformExact(x, { path: filePath, change: oneOf('added', 'modified', 'removed') }), x => x.path);
+const threeWay = x => !!x && typeof x === 'object' && platformExact(x, { ...optional(x, { baseId: versionId }),
+    theirsId: versionId, oursId: versionId, theirs: fileChanges, ours: fileChanges });
 const diff = v => !!v && typeof v === 'object' && platformExact(v, {
-    ...optional(v, { before: snapshot, after: snapshot, targets,
+    ...optional(v, { before: snapshot, after: snapshot, targets, threeWay,
         configuration: x => platformExact(x, { previous: configuration, proposed: configuration }),
         dependencies: unique(x => platformExact(x, { skillId, releaseId, revision: positive }), x => x.skillId),
     }),
-    files: unique(x => platformExact(x, { path: filePath, change: oneOf('added', 'modified', 'removed') }), x => x.path),
+    files: fileChanges,
     scopeChanges: unique(oneOf('grants', 'targets', 'dependencies', 'publishMode', 'executors', 'resources', 'scripts', 'metadata', 'connectors', 'platforms', 'modelInvocable')),
 });
 const revision = { revision: platformInteger };
@@ -223,6 +231,8 @@ const resultChecks = {
     fork: v => platformExact(v, { ...revision, skillId, baseReleaseId: releaseId }),
     rollback: v => platformExact(v, revision),
     remove: v => platformExact(v, { ...revision, state: oneOf('uninstalled', 'retired') }),
+    restore: v => platformExact(v, { ...revision, state: oneOf('restored') }),
+    track: v => platformExact(v, { ...revision, state: oneOf('ignored') }) || platformExact(v, { ...revision, state: oneOf('adopted'), ...optional(v, { releaseId }) }),
     report: v => platformExact(v, revision),
 };
 export function isSkillReceipt(value) {

@@ -18,8 +18,11 @@ export const SKILLS_SCRIPT = `(() => {
   const role = {use:'使用', suggest:'建议', maintain:'维护'};
   const owner = {personal:'个人', shared:'共享', builtin:'内置'};
   const mode = {confirm:'逐次确认', auto:'低风险自动发布'};
-  const actionLabel = {publish:'发布', reject:'拒绝', configure:'保存配置'};
-  const status = {applied:'已实装', deferred:'已延后', pending:'等待实装', failed:'失败', unknown:'结果未知', revoked:'授权已失效', conflict:'冲突或依赖不可用'};
+  const actionLabel = {publish:'发布', reject:'拒绝', configure:'保存配置', rollback:'回退', remove:'移除', restore:'恢复', track:'处理上游更新'};
+  const status = {applied:'已实装', deferred:'已延后', pending:'等待实装', failed:'失败', unknown:'结果未知', revoked:'授权已失效', conflict:'冲突或依赖不可用', removed:'已移除'};
+  const kinds = {install:'安装', rollback:'回退', remove:'移除'};
+  const upstreamState = {current:'已跟踪最新上游', available:'上游有新版本', ignored:'已忽略本次上游更新', unavailable:'上游不可访问，已停止比较'};
+  const lifecycle = ['rollback','remove','restore','track'];
   const changes = {added:'新增', removed:'移除', modified:'修改'};
   const risks = {grants:'授权', targets:'分发范围', dependencies:'依赖', publishMode:'发布模式', executors:'执行端', resources:'资源', scripts:'脚本', metadata:'基本信息', connectors:'连接器', platforms:'平台', modelInvocable:'模型入口'};
   const errors = {'permission/denied':'权限或目标已失效，请刷新并核对授权。', 'revision/conflict':'修订冲突，请刷新并重新预览。', 'operation/conflict':'操作参数冲突，请核对原操作。', 'request/invalid':'请检查 ID、重复项和配置格式。', 'auth/invalid':'登录已失效，请重新登录。'};
@@ -109,7 +112,8 @@ export const SKILLS_SCRIPT = `(() => {
     if (receipt.method !== method || receipt.operationId !== operationId || receipt.parameterDigest !== parameterDigest) throw Error();
     clearOperation();
     await load();
-    note(method === 'preview' ? '原预览已生成，尚未提交。请重新预览并确认。' : '已核实原操作成功 · 修订 ' + receipt.result.revision);
+    note(method === 'preview' ? '原预览已生成，尚未提交。请重新预览并确认。'
+      : '已核实原操作成功 · 修订 ' + receipt.result.revision + (receipt.result.state ? ' · ' + receipt.result.state : ''));
   }
   const targetName = t => (t.targetKind === 'host' ? '主机 ' : '节点 ') + t.targetId + ' · ' + t.accountId + (t.botId ? ' · Bot ' + t.botId + ' · ' + t.spaceId : '');
   const grantName = g => g.subjectId + ' · ' + role[g.role] + (g.allowFork ? ' · 可复制' : ' · 禁止复制');
@@ -140,6 +144,13 @@ export const SKILLS_SCRIPT = `(() => {
       }
     }
     if (diff.targets) add(panel,'p','本次分发 · ' + (diff.targets.map(targetName).join('，') || '无'));
+    if (diff.threeWay) {
+      const three = diff.threeWay;
+      add(panel,'p','三方核对 · 基线 ' + (three.baseId || '无') + ' · 对方 ' + three.theirsId + ' · 本方 ' + three.oursId,'confirm');
+      for (const [label, list] of [['基线 → 对方',three.theirs],['基线 → 本方',three.ours]]) {
+        add(panel,'div',label + ' · ' + (list.map(file => changes[file.change] + ' ' + file.path).join('，') || '无变化'));
+      }
+    }
     for (const dep of diff.dependencies || []) add(panel,'p','依赖 · ' + dep.skillId + ' · ' + dep.releaseId + ' · 修订 ' + dep.revision);
     for (const file of diff.files) add(panel,'div',changes[file.change] + ' · ' + file.path,file.path.startsWith('scripts/') ? 'confirm' : '');
     panel.scrollIntoView({block:'start'});
@@ -160,10 +171,12 @@ export const SKILLS_SCRIPT = `(() => {
       preview.replaceChildren();
       if (Date.now() >= expiresAt) { note('确认已过期，请重新预览。'); return; }
       const config = action === 'configure';
-      const saved = await write(config ? 'configure' : 'review',{expectedRevision,changeDigest,confirmationId,...change,...(config ? {} : {action})});
+      // Lifecycle commits carry only the confirmation. The server recomputes and compares the full change.
+      const saved = lifecycle.includes(action) ? await write(action,{expectedRevision,confirmationId,...change})
+        : await write(config ? 'configure' : 'review',{expectedRevision,changeDigest,confirmationId,...change,...(config ? {} : {action})});
       await load();
-      note(actionLabel[action] + '成功 · 修订 ' + saved.revision);
-    },action === 'reject' ? 'button-danger-solid' : 'button-primary');
+      note(actionLabel[action] + '成功 · 修订 ' + saved.revision + (saved.state ? ' · ' + saved.state : ''));
+    },['reject','remove'].includes(action) ? 'button-danger-solid' : 'button-primary');
     button(buttons,'取消',() => { preview.replaceChildren(); note('已取消，未提交。'); });
     note('请核对预览。配置变更后请重新预览。');
   }
@@ -212,7 +225,46 @@ export const SKILLS_SCRIPT = `(() => {
     add(card,'p',owner[item.ownerKind] + ' · ' + item.ownerId + ' · ' + role[item.role] + ' · ' + mode[item.publishMode]);
     add(card,'code',item.skillId + ' · 编辑修订 ' + item.revision);
     add(card,'p',item.currentReleaseId ? '当前版本 ' + item.currentVersion + ' · ' + item.currentReleaseId : '尚未发布');
-    if (item.upstreamId) add(card,'p','上游 · ' + item.upstreamId + ' · 基线 ' + item.baseReleaseId);
+    const maintain = item.role === 'maintain';
+    if (item.retiredRevision) {
+      add(card,'p','已全局下架 · 删除修订 ' + item.retiredRevision,'pill off');
+      if (maintain) button(add(card,'div','','actions'),'预览恢复上架',() => propose(item,'restore',{skillId:item.skillId,mode:'retire'}),'button-primary');
+    }
+    if (item.upstreamId) {
+      add(card,'p','上游 · ' + item.upstreamId + ' · 基线 ' + item.baseReleaseId);
+      const up = item.upstream;
+      if (up) {
+        add(card,'p',upstreamState[up.state] + (up.version ? ' · ' + up.version : '') + (up.modified ? ' · 副本有本地修改' : ''),up.state === 'available' ? 'pill pending' : '');
+        if (up.state === 'available' && maintain && !item.retiredRevision) {
+          const row = add(card,'div','','actions');
+          button(row,'比较上游',async () => {
+            const diff = await request('diff',{skillId:item.skillId,fromId:item.baseReleaseId,toId:up.releaseId});
+            showDiff(item,diff,'上游变化 · ' + up.version);
+          });
+          const change = decision => ({skillId:item.skillId,upstreamReleaseId:up.releaseId,decision});
+          button(row,'预览忽略本次更新',() => propose(item,'track',change('ignore')));
+          button(row,'预览采用上游',() => propose(item,'track',change('adopt')),'button-primary');
+        }
+      }
+    }
+    if (item.canFork) button(add(card,'div','','actions'),'创建个人副本',() => {
+      // A fork changes no existing content or distribution. Show its exact source before the single write.
+      preview.replaceChildren();
+      const panel = add(preview,'section');
+      add(panel,'h2',item.slug + ' · 创建个人副本');
+      add(panel,'p','来源 ' + item.skillId + ' · 版本 ' + item.currentVersion + ' · ' + item.currentReleaseId);
+      add(panel,'p','副本获得独立 ID，归本人所有，不会自动安装或替换原版。','muted');
+      const row = add(panel,'div','','actions');
+      button(row,'确认创建副本',async () => {
+        if (!panel.isConnected) return;
+        preview.replaceChildren();
+        const saved = await write('fork',{skillId:item.skillId,releaseId:item.currentReleaseId,expectedRevision:item.revision});
+        await load();
+        note('已创建个人副本 · ' + saved.skillId);
+      },'button-primary');
+      button(row,'取消',() => { preview.replaceChildren(); note('已取消，未提交。'); });
+      panel.scrollIntoView({block:'start'});
+    });
     for (const candidate of item.candidates || []) {
       const row = add(card,'div','','panel');
       const conflict = candidate.state === 'conflict';
@@ -224,21 +276,49 @@ export const SKILLS_SCRIPT = `(() => {
         const diff = await request('diff',{skillId:item.skillId,fromId:item.currentReleaseId,toId:candidateId});
         showDiff(item,diff,'文件与范围差异 · ' + candidate.version);
       });
-      if (item.role === 'maintain') {
-        if (!conflict) button(actions,'预览发布',() => propose(item,'publish',{candidateId}),'button-primary');
-        button(actions,'预览拒绝',() => propose(item,'reject',{candidateId}));
+      if (item.role === 'maintain' && !item.retiredRevision) {
+        // A conflict keeps both versions. Publishing it requires the three-way preview and explicit confirmation.
+        button(actions,conflict ? '预览三方核对发布' : '预览发布',() => propose(item,'publish',{candidateId}),'button-primary');
       }
+      if (item.role === 'maintain') button(actions,'预览拒绝',() => propose(item,'reject',{candidateId}));
     }
     for (const install of item.installs || []) {
       const row = add(card,'div','','panel');
-      add(row,'strong',status[install.state],install.state === 'applied' ? 'pill active' : ['pending','deferred'].includes(install.state) ? 'pill pending' : 'pill off');
+      const removing = install.action === 'remove';
+      add(row,'strong',(removing && install.state === 'pending' ? '等待移除' : status[install.state]) + (install.action ? ' · ' + kinds[install.action] : ''),
+        install.state === 'applied' ? 'pill active' : ['pending','deferred'].includes(install.state) ? 'pill pending' : 'pill off');
       add(row,'p',targetName(install.target));
-      add(row,'div','期望版本 ' + install.desiredVersion + ' · 修订 ' + install.desiredRevision + ' · ' + install.desiredReleaseId);
+      add(row,'div',removing ? '移除修订 ' + install.desiredRevision : '期望版本 ' + install.desiredVersion + ' · 修订 ' + install.desiredRevision + ' · ' + install.desiredReleaseId);
+      // Only the target's own account can uninstall it locally.
+      if (!removing && install.target.accountId === account) {
+        button(add(row,'div','','actions'),'预览本机卸载',() => propose(item,'remove',{skillId:item.skillId,mode:'local',targetId:install.target.targetId}));
+      }
       add(row,'div',install.appliedReleaseId ? '最近实装 ' + install.appliedVersion + ' · 修订 ' + (install.appliedRevision || '未知') + ' · ' + install.appliedReleaseId : '暂无成功实装回报');
       if (install.observedDigest) add(row,'code',install.observedDigest);
       if (install.error) add(row,'p','失败原因 · ' + install.error,'confirm');
     }
-    if (item.role === 'maintain' && item.grants && item.targets) editor(card,item);
+    for (const record of item.removals || []) {
+      const row = add(card,'div','','panel');
+      add(row,'strong',(record.mode === 'retire' ? '全局下架' : '本机卸载') + (record.restoredAt ? ' · 已恢复' : ' · 生效中'),record.restoredAt ? 'pill' : 'pill off');
+      if (record.target) add(row,'p',targetName(record.target));
+      add(row,'div','删除修订 ' + record.revision + ' · ' + new Date(record.removedAt).toLocaleString()
+        + (record.restoredAt ? ' · 恢复修订 ' + record.restoreRevision + ' · ' + new Date(record.restoredAt).toLocaleString() : ''));
+      if (record.mode === 'local' && !record.restoredAt && !item.retiredRevision && record.target?.accountId === account) {
+        button(add(row,'div','','actions'),'预览恢复本机安装',() => propose(item,'restore',{skillId:item.skillId,mode:'local',targetId:record.target.targetId}),'button-primary');
+      }
+    }
+    if (maintain && !item.retiredRevision) {
+      const box = add(card,'details','','fold');
+      add(box,'summary','版本历史、回退与下架');
+      for (const release of item.releases || []) {
+        const row = add(box,'p',release.version + ' · ' + release.releaseId + ' · ' + new Date(release.createdAt).toLocaleString(),'actions');
+        if (release.releaseId === item.currentReleaseId) add(row,'span','当前版本','pill active');
+        else button(row,'预览回退至 ' + release.version,() => propose(item,'rollback',{skillId:item.skillId,releaseId:release.releaseId}));
+      }
+      add(box,'p','回退以更高的分发修订重新下发历史版本。全局下架会移除所有目标，保留版本与恢复记录。','muted');
+      button(add(box,'p'),'预览全局下架',() => propose(item,'remove',{skillId:item.skillId,mode:'retire'}),'button-danger-solid');
+    }
+    if (item.role === 'maintain' && item.grants && item.targets && !item.retiredRevision) editor(card,item);
   }
   async function load(next) {
     preview.replaceChildren();

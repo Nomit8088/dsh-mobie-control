@@ -3,6 +3,16 @@ import { type SkillDelivery, type SkillVerifyContext } from './skill-sign.ts';
 export type ManagedDelivery = Extract<SkillDelivery, {
     action: 'install' | 'rollback';
 }>;
+export type RemovalDelivery = Extract<SkillDelivery, {
+    action: 'remove';
+}>;
+/** Tombstone of a completed removal. Older deliveries of the same skill and target never activate again. */
+export interface RemovedSkill {
+    target: SkillTarget;
+    skillId: string;
+    slug?: string;
+    revision: number;
+}
 export interface ManagedSkill {
     /** The installed artifact. Binding fields reflect the live permit that currently authorizes it. */
     delivery: ManagedDelivery;
@@ -14,6 +24,8 @@ export interface ManagedSkill {
 }
 export interface SkillConsumerOptions {
     root: string;
+    /** False when the root must already exist, e.g. an operator-chosen directory on a removable volume. Default true. */
+    createRoot?: boolean;
     targetId: string;
     kind: SkillTarget['targetKind'];
     capabilities(): readonly string[];
@@ -33,9 +45,16 @@ export interface SkillConsumerOptions {
     /** Make the verified tree current and confirm the host now resolves it. Throwing leaves an unknown result. */
     discover?(skill: ManagedSkill, previous?: ManagedSkill): Promise<boolean>;
     restore?(previous: ManagedSkill | undefined, attempted: ManagedSkill): Promise<void>;
+    /** Stop exposing a removed skill. Called before the removal is committed and reported. Errors are ignored. */
+    retire?(skill: ManagedSkill): Promise<void> | void;
+    /**
+     * True only when no host process may still read an inactive release tree. Undefined or false postpones
+     * deleting old trees. Without this option and without `idle`, trees are deleted as soon as they are inactive.
+     */
+    quiet?(): Promise<boolean | undefined>;
 }
 /** Persisted phases. `applied` means switched locally but not yet acknowledged by Gateway. */
-export type SkillInstallPhase = 'downloading' | 'downloaded' | 'verified' | 'waiting' | 'switching' | 'applied' | 'done' | 'failed' | 'unknown' | 'revoked';
+export type SkillInstallPhase = 'downloading' | 'downloaded' | 'verified' | 'waiting' | 'switching' | 'applied' | 'done' | 'failed' | 'unknown' | 'revoked' | 'removing' | 'removed';
 export declare class SkillConsumer {
     private state?;
     private base?;
@@ -55,6 +74,8 @@ export declare class SkillConsumer {
     active(): ManagedSkill[];
     /** Local phase for diagnostics and tests. Contains no host paths. */
     phase(deliveryId: string): SkillInstallPhase | undefined;
+    /** Completed removals. A projection keeps their names reserved so a same-name fallback cannot appear. */
+    removed(): RemovedSkill[];
     private run;
     private pending;
     private path;
@@ -84,6 +105,15 @@ export declare class SkillConsumer {
     private dependencies;
     private activate;
     private defer;
+    /**
+     * Stop exposing the skill on this exact target, commit a tombstone, then report. Older entries of the same
+     * skill are superseded. Trees are deleted later by `cleanup`, only below this consumer's own root.
+     */
+    private remove;
+    /** Delete inactive trees that a newer success or removal superseded. Revoked and unknown entries stay for inspection. */
+    private cleanup;
+    /** Remove only `releases/<deliveryId>` and the staging files named after that delivery. */
+    private discard;
     /** Re-register recovered versions after a restart, once Gateway has re-authorized them. */
     private present;
     private queue;

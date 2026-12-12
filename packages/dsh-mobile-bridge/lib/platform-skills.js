@@ -1,4 +1,5 @@
 import { isAbsolute } from 'node:path';
+import { HostSkillSync } from "./platform-skill-sync.js";
 const provider = 'cetus-managed';
 function candidate({ delivery, manifest }) {
     return { name: manifest.slug, description: manifest.description, source: provider, provider,
@@ -104,6 +105,13 @@ export class HostSkillProvider {
             this.control.invalidate();
         }
     }
+    /** A removal stops exposing this exact skill at once. A same-name local entry is never touched. */
+    retire(skill) {
+        const current = this.active.get(skill.manifest.slug);
+        if (current?.delivery.skillId === skill.delivery.skillId)
+            this.active.delete(skill.manifest.slug);
+        this.control?.invalidate();
+    }
     async restore(previous, attempted) {
         if (this.active.get(attempted.manifest.slug) === attempted)
             this.active.delete(attempted.manifest.slug);
@@ -118,8 +126,7 @@ export class HostSkillProvider {
         this.disposeProvider?.();
     }
 }
-/** Single flight independent of control polling. Shutdown revokes access before waiting for I/O. */
-export function startHostSkills(ctx, plane, root, warn) {
+export function startHostSkills(ctx, plane, root, warn, settings = {}) {
     if (!isAbsolute(root)) {
         warn();
         return;
@@ -131,14 +138,22 @@ export function startHostSkills(ctx, plane, root, warn) {
     let consumer;
     const provider = new HostSkillProvider(ctx, skill => !stopped && !!consumer?.active().some(current => current.delivery.deliveryId === skill.delivery.deliveryId && current.delivery.treeDigest === skill.delivery.treeDigest));
     const options = {
-        ...channel, root,
+        ...channel, root, createRoot: false,
         authority: target => stopped ? undefined : channel.authority(target),
         available: (target, manifest) => !stopped && !!channel.authority(target)
             && manifest.requiredConnectors.every(id => id === 'dsh') && !manifest.resources.length,
         idle: () => provider.idle(),
         discover: skill => provider.discover(skill),
         restore: (previous, attempted) => provider.restore(previous, attempted),
+        retire: skill => provider.retire(skill),
+        // Old trees are deleted only while every agent of this process is idle. Other processes are not observed.
+        quiet: async () => hostIdle(ctx),
     };
+    const edits = settings.edit ? new HostSkillSync({ root, ...settings.sync,
+        active: () => stopped ? [] : consumer?.active() ?? [],
+        authorized: () => !stopped && channel.capabilities().length > 0,
+        request: (method, data) => channel.upload(method, data),
+        log: settings.log ?? (() => undefined) }) : undefined;
     async function poll() {
         if (stopped || !channel.capabilities().length)
             return;
@@ -149,13 +164,14 @@ export function startHostSkills(ctx, plane, root, warn) {
             consumer = new SkillConsumer(options);
         }
         await consumer.sync();
+        await edits?.sync();
     }
     function run() {
         clearTimeout(timer);
         flight ??= poll().catch(warn).finally(() => {
             flight = undefined;
             if (!stopped) {
-                schedule(30_000);
+                schedule(settings.scanMs ?? 30_000);
                 provider.invalidate();
             }
         });
@@ -170,9 +186,12 @@ export function startHostSkills(ctx, plane, root, warn) {
         stopped = true;
         clearTimeout(timer);
         provider.stop();
+        edits?.stop();
         await flight;
     };
-    /** `sync` runs one pass now. `phase` exposes only local install phases, never paths. */
+    /** `sync` runs one pass now. `phase` and `edits` expose only redacted local state, never paths. */
     return Object.assign(stop, { sync: run, active: () => stopped ? [] : consumer?.active() ?? [],
-        phase: (deliveryId) => consumer?.phase(deliveryId) });
+        phase: (deliveryId) => consumer?.phase(deliveryId), edits: () => edits?.status(),
+        /** Run only the edit scan, as a watch event or the periodic timer would. */
+        scan: () => edits?.sync() });
 }

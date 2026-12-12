@@ -61,7 +61,9 @@ export class PlatformSkillUploads extends PlatformSkillReview {
             targets = host ? [host] : [];
         }
         const { authority, item } = this.authority(ctx, skillId, targets);
-        requirePlatform('newSkill' in input || input.expectedRevision === item.revision, 'revision/conflict');
+        requirePlatform(item.retired_revision === null, 'revision/conflict');
+        // A host does not list skills, so it may send 0 for an existing one. Its candidate is fenced by baseReleaseId instead.
+        requirePlatform('newSkill' in input || input.expectedRevision === item.revision || (host && input.expectedRevision === 0), 'revision/conflict');
         const binding = { subject: who.subject, accountId: who.accountId, revision: item.revision,
             first: 'newSkill' in input, baseline: item.current_release_id ?? item.base_release_id, targets, authority };
         const uploadId = `upload_${randomBytes(16).toString('hex')}`, expiresAt = now + lifetime;
@@ -115,7 +117,8 @@ export class PlatformSkillUploads extends PlatformSkillReview {
             requirePlatform('hostId' in actor || 'nodeId' in actor, 'permission/denied');
             return new PlatformSkillDelivery(this.store, this.signing).pull(actor, method, request, reauthenticate);
         }
-        if (['list', 'diff', 'preview', 'configure', 'review'].includes(method) || ('method' in request && ['preview', 'configure', 'review'].includes(request.method))) {
+        const managed = ['preview', 'configure', 'review', 'fork', 'rollback', 'remove', 'restore', 'track'];
+        if (['list', 'diff', ...managed].includes(method) || ('method' in request && managed.includes(request.method))) {
             requirePlatform(!('hostId' in actor), 'permission/denied');
             return this.manage(actor, method, request, reauthenticate);
         }

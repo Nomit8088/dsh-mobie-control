@@ -169,7 +169,7 @@ test('v20 without any skill tables migrates once, preserves identity and rejects
     const store = new PlatformStore(options);
     try {
       assert.equal(store.issuer, issuer);
-      assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 22);
+      assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 23);
       assert.deepEqual(names(store.db), tables);
       assert.deepEqual(store.db.prepare('PRAGMA foreign_key_check').all(), []);
     } finally { store.close(); }
@@ -204,7 +204,7 @@ test('version 1 authority stores migrate the fixed-domain and version inventory 
       version: Number(db.prepare('PRAGMA user_version').get()?.user_version),
       tables: db.prepare(`SELECT name FROM sqlite_schema WHERE type='table'
         AND (name LIKE 'platform_fixed_%' OR name LIKE 'platform_%_versions') ORDER BY name`).all().map(row => row.name),
-    })), { version: 22, tables: ['platform_app_versions', 'platform_fixed_claims', 'platform_fixed_hosts', 'platform_host_versions'] });
+    })), { version: 23, tables: ['platform_app_versions', 'platform_fixed_claims', 'platform_fixed_hosts', 'platform_host_versions'] });
   } finally { reopened.close(); }
 });
 
@@ -220,7 +220,7 @@ test('version 8 authority acquires empty push tables and retains the same author
   const migrated = new PlatformStore(f.options);
   try {
     assert.equal(migrated.issuer, issuer);
-    assert.equal(migrated.db.prepare('PRAGMA user_version').get().user_version, 22);
+    assert.equal(migrated.db.prepare('PRAGMA user_version').get().user_version, 23);
     assert.equal(migrated.db.prepare('SELECT count(*) AS n FROM platform_push_deliveries').get().n, 0);
     assert.equal(migrated.db.prepare('SELECT count(*) AS n FROM platform_push_channels').get().n, 0);
   } finally { migrated.close(); }
@@ -239,7 +239,7 @@ test('version 9 authorities migrate to the NAS catalog without importing grants'
   const migrated = new PlatformStore(f.options);
   try {
     assert.equal(migrated.issuer, issuer);
-    assert.equal(migrated.db.prepare('PRAGMA user_version').get().user_version, 22);
+    assert.equal(migrated.db.prepare('PRAGMA user_version').get().user_version, 23);
     for (const table of ['platform_nas_resources', 'platform_nas_paths', 'platform_nas_grants']) {
       assert.equal(migrated.db.prepare(`SELECT count(*) AS total FROM ${table}`).get().total, 0);
     }
@@ -258,7 +258,7 @@ test('version 10 authorities migrate to the webhook push tables cleanly', t => {
   const migrated = new PlatformStore(f.options);
   try {
     assert.equal(migrated.issuer, issuer);
-    assert.equal(migrated.db.prepare('PRAGMA user_version').get().user_version, 22);
+    assert.equal(migrated.db.prepare('PRAGMA user_version').get().user_version, 23);
     for (const table of ['platform_push_webhooks', 'platform_webhook_deliveries']) {
       assert.equal(migrated.db.prepare(`SELECT count(*) AS total FROM ${table}`).get().total, 0);
     }
@@ -579,11 +579,53 @@ test('v21 adds the chunk journal once and a missing v22 journal fails closed', t
     const store = new PlatformStore(options);
     try {
       assert.equal(store.issuer, issuer);
-      assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 22);
+      assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 23);
       assert.deepEqual(store.db.prepare('SELECT * FROM platform_skill_chunks').all(), []);
     } finally { store.close(); }
   }
   withSqlite(options.dbPath, db => db.exec('DROP TABLE platform_skill_chunks'));
   assert.throws(() => new PlatformStore(options), /unsupported or foreign/);
   assert.throws(() => PlatformStore.inspect(options.dbPath), /unsupported or foreign/);
+});
+
+test('v22 skill installs gain removal records and the removed state without losing rows; newer schemas fail closed', t => {
+  const { options } = fixture(t);
+  const initial = new PlatformStore({ ...options, initialize: true });
+  const issuer = initial.issuer;
+  initial.close();
+  const row = { slot: 'h_fixture', slug: 'review-commit', skill: `skill_${'a'.repeat(32)}`, delivery: `delivery_${'b'.repeat(32)}` };
+  // Reconstruct the exact v22 shape: old CHECK, no lifecycle columns and no removal journal.
+  withSqlite(options.dbPath, db => db.exec(`PRAGMA foreign_keys=OFF;
+    DROP TABLE platform_skill_removals; DROP TABLE platform_skill_installs;
+    ALTER TABLE platform_skills DROP COLUMN retired_revision; ALTER TABLE platform_skills DROP COLUMN ignored_upstream_release_id;
+    CREATE TABLE platform_skill_installs (
+      slot TEXT NOT NULL, slug TEXT NOT NULL, skill_id TEXT NOT NULL, delivery_id TEXT NOT NULL UNIQUE REFERENCES platform_skill_deliveries(delivery_id),
+      applied_release_id TEXT, observed_digest TEXT, state TEXT NOT NULL CHECK(state IN ('pending','applied','failed','deferred','unknown')), error TEXT,
+      PRIMARY KEY(slot,slug), FOREIGN KEY(skill_id,slug) REFERENCES platform_skills(skill_id,slug),
+      FOREIGN KEY(skill_id,applied_release_id) REFERENCES platform_skill_releases(skill_id,release_id)) STRICT;
+    INSERT INTO platform_skills(skill_id,slug,name,description,owner_kind,owner_id,revision) VALUES ('${row.skill}','${row.slug}','n','d','builtin','platform',1);
+    INSERT INTO platform_skill_deliveries VALUES ('${row.delivery}','host','${row.slot}','{}','${row.skill}',NULL,'x','remove',1);
+    INSERT INTO platform_skill_installs(slot,slug,skill_id,delivery_id,state) VALUES ('${row.slot}','${row.slug}','${row.skill}','${row.delivery}','pending');
+    PRAGMA user_version=22;`));
+  assert.throws(() => withSqlite(options.dbPath, db => db.exec(`UPDATE platform_skill_installs SET state='removed'`)), /CHECK/);
+  for (let i = 0; i < 2; i++) {
+    const store = new PlatformStore(options);
+    try {
+      assert.equal(store.issuer, issuer);
+      assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 23);
+      assert.deepEqual({ ...store.db.prepare('SELECT slot,state FROM platform_skill_installs').get() }, { slot: row.slot, state: i ? 'removed' : 'pending' });
+      assert.deepEqual(store.db.prepare('PRAGMA foreign_key_check').all(), []);
+      store.transaction(() => store.db.exec(`UPDATE platform_skill_installs SET state='removed'`));
+      assert.equal(store.db.prepare('SELECT count(*) AS n FROM platform_skill_removals').get().n, i);
+      store.transaction(() => store.db.prepare(`INSERT INTO platform_skill_removals(removal_id,skill_id,mode,scope,revision,actor,removed_at)
+        VALUES (?,?,'retire',NULL,2,'a',1)`).run(`removal_${i}`, row.skill));
+      assert.throws(() => store.transaction(() => store.db.exec('DELETE FROM platform_skill_removals')), /immutable/);
+      store.transaction(() => store.db.prepare(`UPDATE platform_skill_removals SET restored_at=2,restore_revision=3,restore_actor='a' WHERE removal_id=?`).run(`removal_${i}`));
+      assert.throws(() => store.transaction(() => store.db.exec(`UPDATE platform_skill_removals SET restored_at=5`)), /immutable/);
+    } finally { store.close(); }
+  }
+  withSqlite(options.dbPath, db => db.exec('PRAGMA user_version=24'));
+  assert.throws(() => new PlatformStore(options), /unsupported or foreign/);
+  withSqlite(options.dbPath, db => db.exec('PRAGMA foreign_keys=OFF; DROP TABLE platform_skill_removals; PRAGMA user_version=23'));
+  assert.throws(() => new PlatformStore(options), /unsupported or foreign/);
 });

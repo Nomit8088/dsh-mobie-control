@@ -142,10 +142,14 @@ export function resolveSkillDependencies(root: string, entries: readonly { skill
 interface Write { operationId: string }
 interface Edit extends Write { expectedRevision: number }
 interface Configuration { skillId: string; grants: SkillGrant[]; targets: SkillTarget[]; publishMode: SkillPublishMode }
-type Removal = { skillId: string } & ({ mode: 'local'; targetId: string } | { mode: 'retire' });
+export type SkillRemoval = { skillId: string } & ({ mode: 'local'; targetId: string } | { mode: 'retire' });
+type Removal = SkillRemoval;
+/** `ignore` skips one upstream release. `adopt` moves the fork baseline, fast-forwarding only an unmodified copy. */
+export type SkillTrackDecision = 'ignore' | 'adopt';
+export interface SkillTrack { skillId: string; upstreamReleaseId: string; decision: SkillTrackDecision }
 type Preview = { action: 'publish' | 'reject'; change: { candidateId: string } }
   | { action: 'configure'; change: Configuration } | { action: 'rollback'; change: { skillId: string; releaseId: string } }
-  | { action: 'remove'; change: Removal };
+  | { action: 'remove' | 'restore'; change: Removal } | { action: 'track'; change: SkillTrack };
 export type SkillReport = Write & { deliveryId: string; desiredRevision: number } & (
   { state: 'applied'; releaseId: string; observedDigest: string } | { state: 'removed' }
   | { state: 'failed'; error: string; releaseId?: string } | { state: 'deferred' | 'unknown'; releaseId?: string });
@@ -161,6 +165,9 @@ export interface SkillRequestMap {
   fork: Edit & { skillId: string; releaseId: string };
   rollback: Edit & { skillId: string; releaseId: string; confirmationId: string };
   remove: Edit & Removal & { confirmationId: string };
+  /** Clears the active removal record of the same mode and scope. A retired skill cannot be restored locally. */
+  restore: Edit & Removal & { confirmationId: string };
+  track: Edit & SkillTrack & { confirmationId: string };
   /** `inspectDeliveryId` re-authorizes one known delivery, including an applied one, without moving the cursor. */
   plan: { targetId: string; sinceRevision: number; limit?: number; inspectDeliveryId?: string };
   download: { deliveryId: string; releaseId: string; offset: number; length: number };
@@ -170,7 +177,7 @@ export interface SkillRequestMap {
 export type SkillMethod = keyof SkillRequestMap;
 export type SkillWriteMethod = Exclude<SkillMethod, 'list' | 'diff' | 'plan' | 'download' | 'status'>;
 export type SkillChannel = 'host' | 'node' | 'app' | 'admin';
-const management = ['list', 'diff', 'begin', 'upload', 'candidate', 'preview', 'review', 'configure', 'fork', 'rollback', 'remove', 'status'] as const;
+const management = ['list', 'diff', 'begin', 'upload', 'candidate', 'preview', 'review', 'configure', 'fork', 'rollback', 'remove', 'restore', 'track', 'status'] as const;
 const pull = ['plan', 'download', 'report', 'status'] as const;
 export const SKILL_CHANNEL_METHODS: Record<SkillChannel, readonly SkillMethod[]> = {
   host: ['begin', 'upload', 'candidate', ...pull], node: pull, app: management, admin: management,
@@ -181,6 +188,7 @@ export function skillMethodForPath(channel: SkillChannel, path: string): SkillMe
   return SKILL_CHANNEL_METHODS[channel].find(method => path === `${prefixes[channel]}resources/skills/${method}`) ?? null;
 }
 const edit = { operationId, expectedRevision: platformInteger };
+const track = { skillId, upstreamReleaseId: releaseId, decision: oneOf('ignore', 'adopt') };
 const config = { skillId, grants: unique(isSkillGrant, x => (x as SkillGrant).subjectId), targets, publishMode: oneOf('confirm', 'auto') };
 const chunk: Check = v => typeof v === 'string' && v.length <= Math.ceil(SKILL_MAX_CHUNK_BYTES * 4 / 3)
   && isPlatformBase64url(v, Math.floor(v.length * 3 / 4));
@@ -214,11 +222,12 @@ const checks: Record<SkillMethod, (v: Record<string, unknown>, channel: SkillCha
   },
   upload: v => platformExact(v, { operationId, uploadId, offset: platformInteger, chunk, chunkDigest: isSkillDigest }),
   candidate: v => platformExact(v, { ...edit, ...optional(v, { baseReleaseId: releaseId }), uploadId, manifest: isSkillManifest, manifestDigest: isSkillDigest }),
-  preview: v => platformExact(v, { ...edit, action: oneOf('publish', 'reject', 'configure', 'rollback', 'remove'), change: x => {
+  preview: v => platformExact(v, { ...edit, action: oneOf('publish', 'reject', 'configure', 'rollback', 'remove', 'restore', 'track'), change: x => {
     switch (v.action) {
       case 'configure': return platformExact(x, config);
       case 'rollback': return platformExact(x, { skillId, releaseId });
-      case 'remove': return removal(x, {});
+      case 'remove': case 'restore': return removal(x, {});
+      case 'track': return platformExact(x, track);
       default: return platformExact(x, { candidateId });
     }
   } }),
@@ -227,6 +236,8 @@ const checks: Record<SkillMethod, (v: Record<string, unknown>, channel: SkillCha
   fork: v => platformExact(v, { ...edit, skillId, releaseId }),
   rollback: v => platformExact(v, { ...edit, skillId, releaseId, confirmationId }),
   remove: v => removal(v, { ...edit, confirmationId }),
+  restore: v => removal(v, { ...edit, confirmationId }),
+  track: v => platformExact(v, { ...edit, ...track, confirmationId }),
   plan: (v, channel) => platformExact(v, { targetId: channel === 'node' ? isBotNodeId : hostId, sinceRevision: platformInteger, ...optional(v, { limit: x => positive(x) && Number(x) <= 20, inspectDeliveryId: deliveryId }) }),
   download: v => platformExact(v, { deliveryId, releaseId, offset: platformInteger, length: x => positive(x) && Number(x) <= SKILL_MAX_CHUNK_BYTES }),
   report: isSkillReport,
@@ -250,10 +261,28 @@ export interface SkillSummary extends SkillMetadata {
   grants?: SkillGrant[];
   /** Maintainers see every target. Other readers see only their own. */
   targets?: SkillTarget[]; installs?: SkillInstallStatus[];
+  /** Deletion revision of an active global retirement. */
+  retiredRevision?: number;
+  /** Whether the caller may fork the current release now. */
+  canFork?: boolean;
+  /** Maintainers only: newest published versions, for rollback. */
+  releases?: SkillReleaseSummary[];
+  /** Forks only. Unavailable means the upstream is no longer visible and nothing else is disclosed. */
+  upstream?: SkillUpstream;
+  /** Removal records visible to the caller, newest first: their own local uninstalls, and retirement. */
+  removals?: SkillRemovalRecord[];
 }
-export type SkillInstallState = 'pending' | 'deferred' | 'applied' | 'failed' | 'unknown' | 'revoked' | 'conflict';
+export interface SkillReleaseSummary { releaseId: string; version: string; createdAt: number }
+export type SkillUpstream = { state: 'current' | 'available' | 'ignored'; releaseId: string; version: string; modified: boolean }
+  | { state: 'unavailable'; modified: boolean };
+export interface SkillRemovalRecord {
+  mode: 'local' | 'retire'; target?: SkillTarget; revision: number; removedAt: number; restoredAt?: number; restoreRevision?: number;
+}
+export type SkillInstallState = 'pending' | 'deferred' | 'applied' | 'failed' | 'unknown' | 'removed' | 'revoked' | 'conflict';
 export interface SkillInstallStatus {
-  target: SkillTarget; desiredReleaseId: string; desiredRevision: number; desiredVersion: string; state: SkillInstallState;
+  /** `desiredReleaseId` and `desiredVersion` are absent for a removal. */
+  target: SkillTarget; desiredReleaseId?: string; desiredRevision: number; desiredVersion?: string; state: SkillInstallState;
+  action?: 'install' | 'rollback' | 'remove';
   appliedReleaseId?: string; appliedVersion?: string; appliedRevision?: number; observedDigest?: string; error?: string;
 }
 export interface SkillDiff {
@@ -263,6 +292,12 @@ export interface SkillDiff {
   targets?: SkillTarget[];
   configuration?: { previous: Configuration; proposed: Configuration };
   dependencies?: { skillId: string; releaseId: string; revision: number }[];
+  /** Conflicts and fork updates: changes from the common base to the other side and to this side. */
+  threeWay?: SkillThreeWay;
+}
+export interface SkillThreeWay {
+  baseId?: string; theirsId: string; oursId: string;
+  theirs: SkillDiff['files']; ours: SkillDiff['files'];
 }
 interface Revision { revision: number }
 export interface SkillResponseMap {
@@ -277,6 +312,8 @@ export interface SkillResponseMap {
   fork: Revision & { skillId: string; baseReleaseId: string };
   rollback: Revision;
   remove: Revision & { state: 'uninstalled' | 'retired' };
+  restore: Revision & { state: 'restored' };
+  track: Revision & ({ state: 'ignored' } | { state: 'adopted'; releaseId?: string });
   plan: { signedChanges: Exclude<SkillSigned, { purpose: 'skill-release' }>[]; nextRevision: number; resetRequired: boolean; hasMore?: boolean;
     releases?: Extract<SkillSigned, { purpose: 'skill-release' }>[]; inspection?: SkillInspection };
   download: { bytes: string; eof: boolean };
@@ -284,7 +321,7 @@ export interface SkillResponseMap {
   status: SkillStatus;
 }
 /** Returned only for `inspectDeliveryId`. Authenticated, unsigned. Signatures still bind the artifact and target. */
-export interface SkillInspection { ownerKind: SkillOwnerKind; state: 'pending' | 'deferred' | 'applied' | 'failed' | 'unknown' }
+export interface SkillInspection { ownerKind: SkillOwnerKind; state: 'pending' | 'deferred' | 'applied' | 'failed' | 'unknown' | 'removed' }
 export type SkillReceipt = { [M in SkillWriteMethod]: {
   method: M; operationId: string; parameterDigest: string; result: SkillResponseMap[M];
 } }[SkillWriteMethod];
@@ -293,12 +330,15 @@ export type SkillStatus = { state: 'pending' | 'unknown' | 'cancelled' } | { sta
   | { state: 'succeeded'; receipt: SkillReceipt };
 const configuration: Check = x => platformExact(x, config);
 const snapshot: Check = x => platformExact(x, manifestFields);
+const fileChanges = unique(x => platformExact(x, { path: filePath, change: oneOf('added', 'modified', 'removed') }), x => (x as SkillFile).path);
+const threeWay: Check = x => !!x && typeof x === 'object' && platformExact(x, { ...optional(x, { baseId: versionId }),
+  theirsId: versionId, oursId: versionId, theirs: fileChanges, ours: fileChanges });
 const diff: Check = v => !!v && typeof v === 'object' && platformExact(v, {
-  ...optional(v, { before: snapshot, after: snapshot, targets,
+  ...optional(v, { before: snapshot, after: snapshot, targets, threeWay,
     configuration: x => platformExact(x, { previous: configuration, proposed: configuration }),
     dependencies: unique(x => platformExact(x, { skillId, releaseId, revision: positive }), x => (x as { skillId: string }).skillId),
   }),
-  files: unique(x => platformExact(x, { path: filePath, change: oneOf('added', 'modified', 'removed') }), x => (x as SkillFile).path),
+  files: fileChanges,
   scopeChanges: unique(oneOf('grants', 'targets', 'dependencies', 'publishMode', 'executors', 'resources', 'scripts', 'metadata', 'connectors', 'platforms', 'modelInvocable')),
 });
 const revision = { revision: platformInteger };
@@ -313,6 +353,8 @@ const resultChecks: Record<SkillWriteMethod, Check> = {
   fork: v => platformExact(v, { ...revision, skillId, baseReleaseId: releaseId }),
   rollback: v => platformExact(v, revision),
   remove: v => platformExact(v, { ...revision, state: oneOf('uninstalled', 'retired') }),
+  restore: v => platformExact(v, { ...revision, state: oneOf('restored') }),
+  track: v => platformExact(v, { ...revision, state: oneOf('ignored') }) || platformExact(v, { ...revision, state: oneOf('adopted'), ...optional(v as object, { releaseId }) }),
   report: v => platformExact(v, revision),
 };
 export function isSkillReceipt(value: unknown): value is SkillReceipt {

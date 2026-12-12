@@ -133,6 +133,11 @@ async function exerciseRegistry(registry) {
     assert.equal(await provider.discover(update), true);
     await provider.restore(skill, update);
     assert.equal((await registry.get('fixture')).content, skill.body);
+    // A removal retires only this exact skill. Another skill of the same name is left alone.
+    provider.retire({ ...skill, delivery: { ...skill.delivery, skillId: `skill_${'f'.repeat(32)}` } });
+    assert.equal((await registry.get('fixture')).content, skill.body);
+    provider.retire(skill);
+    assert.equal(await registry.get('fixture'), undefined, 'removed at once, although the consumer still allows it');
   } finally { provider.stop(); }
   assert.equal(await registry.get('fixture'), undefined);
 }

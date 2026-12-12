@@ -663,6 +663,7 @@ App 与节点协商 `bot/v1/mail-connection` 与握手上下文中的 `mailConne
 
 - 本人交互会话同时协商 `bot/v1/skills`、`bot/v1/managed-skills` 并收到 `managedSkillSpaceId` 后，两个 App 入口共享 [查询和设置](../../packages/mobile-protocol/src/bot-managed-skills.ts)。管理摘要可显示停用、同名冲突、缺少依赖、资源或连接器的原因，不含正文。旧端仍只看到原技能。
 - `bot/skill/managed/set` 提交空间、稳定 `skillId`、`enabled` 和 `expectedRevision`。同名只选一个 ID，显式选择优先，其次是个人版。默认选择有歧义时须本人选择。开关修订从 0 开始，同名项共享修订，冲突时重新读取。关闭只影响当前账号、Bot 和空间，保留选择记录以阻止同名回落。
+- 回退与安装一样更新投影。移除分发到达后，节点立即停止投影该项，并在消费端状态中记录墓碑。墓碑中的名称保持保留，目录和按名读取不会回落到同名私有或公共技能，重启后仍然有效，直到恢复后重新安装。
 - 模型目录与 `bot_skill_read` 每次按当前会话、有效策略、授权代次与空间筛选，再按 ID 求依赖闭包。依赖停用、缺失或循环，执行端、平台、资源或连接器不满足时，目录和直接读取都拒绝该项。节点无法确认连接状态时按不可用处理。[投影与权限测试](../../packages/bot-runtime/test/managed-skills.test.mjs)及[握手与修订测试](../../packages/bot-runtime/test/transport-e2e.test.mjs)使用临时合成数据。
 
 #### 节点公共与账号私有技能

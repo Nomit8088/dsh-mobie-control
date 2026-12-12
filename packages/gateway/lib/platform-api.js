@@ -25,7 +25,8 @@ const resourceReport = '/api/v1/bridge/resources/report';
 const resourcePoll = '/api/v1/bridge/resources/poll';
 const resourceAck = '/api/v1/bridge/resources/ack';
 const skillHeader = 'x-cetus-resources';
-const skillMethods = ['begin', 'upload', 'candidate', 'status', 'list', 'diff', 'preview', 'review', 'configure', 'plan', 'download', 'report'];
+const skillMethods = ['begin', 'upload', 'candidate', 'status', 'list', 'diff', 'preview', 'review', 'configure', 'plan', 'download', 'report',
+    'fork', 'rollback', 'remove', 'restore', 'track'];
 function skillHeaders(req, res, proof) {
     requirePlatform(header(req, skillHeader) === CAP_RESOURCES_V1 && header(req, BOT_NODE_POLL_HEADER) === undefined
         && header(req, 'x-platform-poll') === undefined);
@@ -52,6 +53,11 @@ const proofRoutes = {
     '/api/v1/app/resources/skills/review': ['app-register', 'POST', false],
     '/api/v1/app/resources/skills/configure': ['app-register', 'POST', false],
     '/api/v1/app/resources/skills/status': ['app-register', 'POST', false],
+    '/api/v1/app/resources/skills/fork': ['app-register', 'POST', false],
+    '/api/v1/app/resources/skills/rollback': ['app-register', 'POST', false],
+    '/api/v1/app/resources/skills/remove': ['app-register', 'POST', false],
+    '/api/v1/app/resources/skills/restore': ['app-register', 'POST', false],
+    '/api/v1/app/resources/skills/track': ['app-register', 'POST', false],
     [enrollPath]: ['app-register', 'POST', false],
     [nodePath]: ['app-register', 'POST', false],
     [resourceReport]: ['host-control', 'POST', true],

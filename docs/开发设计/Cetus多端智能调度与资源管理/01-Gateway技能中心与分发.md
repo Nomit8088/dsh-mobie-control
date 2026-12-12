@@ -131,7 +131,9 @@ Gateway 控制台、制品目录、策略签名、协议、Bridge 本机安装�
 | F 双向更新、分叉与撤销 | D、E | 文件监听合并保存，启动和周期扫描补漏。实现上游跟踪、冲突、回退、本机卸载和全局下架。保留恢复入口与删除修订 | 同基线并改保留两份。实装回报不触发再上传。拔盘不下架，本机卸载不重装，下架后旧报告不能复活，回退仍用更高分发修订 |
 | G 验收与回退 | A～F | 先跑独立夹具，待两端安装与授权核实且本人选择后，在独立受控目录演练 E01。同步协议、平台说明、兼容表、变更记录并构建审阅跟踪产物 | 旧客户端混用、断网补齐、安装失败恢复、授权收回和原入口恢复各留证。未验证主机执行限制时不向 Bot 暴露受限执行 |
 
-**2026-12-12 进度**　A、B 已在 Mac 隔离库验证，见[协议测试](../../../packages/mobile-protocol/test/skill-resources.test.mjs)、[迁移测试](../../../packages/gateway/test/platform-storage.test.mjs)和[元数据测试](../../../packages/gateway/test/platform-skills.test.mjs)。两台虚构主机使用临时密钥和模拟字节核验个人候选、确认、签发和精确回报。C 已在 Mac 用[合成目录](../../../packages/gateway/test/skill-bundle.test.mjs)、[独立 HTTPS](../../../packages/gateway/test/platform-skill-api.test.mjs)和 v22 分块日志验证[实际包与候选](../../shared/protocol.md#受控包与上传)。D 已在 Mac 通过[四端 HTTPS](../../../packages/gateway/test/platform-skill-api.test.mjs)、[审核与恢复](../../../packages/gateway/test/platform-skills.test.mjs)及[分发回归](../../../packages/gateway/test/platform-skill-delivery.test.mjs)。真实文件由虚构端点下载验签，回报为模拟结果。E 已在 Mac 隔离环境实现并验证。Bridge 与 Bot 共用[消费端](../../../packages/mobile-protocol/src/skill-consumer.ts)和[包校验](../../../packages/mobile-protocol/src/skill-bundle.ts)，[跨端 HTTPS 联调](../../../tools/bridge-probe/p1e-skill-install.test.mjs)覆盖两台虚构主机、一个节点、断点、篡改、忙闲、丢回报、重启和各阶段撤权。管理台见 [Chromium 测试](../../../packages/gateway/test/platform-console-skills.test.mjs)，App 双入口见[界面测试](../../../apps/mobile/test/ui.app-connections.test.mjs)。DSH 注册表由内存夹具替代，安装版 `SkillRegistry` 另行只读验证发现与撤回。未验证 Windows Junction 与文件占用、在用 DSH 热加载、多进程忙闲、真机和部署。DSH 提供者没有调用主体，受管技能仅在独占实例启用，Bot 调度宿主保持关闭。F、G 未开始。
+**2026-12-12 进度**　A、B 已在 Mac 隔离库验证，见[协议测试](../../../packages/mobile-protocol/test/skill-resources.test.mjs)、[迁移测试](../../../packages/gateway/test/platform-storage.test.mjs)和[元数据测试](../../../packages/gateway/test/platform-skills.test.mjs)。两台虚构主机使用临时密钥和模拟字节核验个人候选、确认、签发和精确回报。C 已在 Mac 用[合成目录](../../../packages/gateway/test/skill-bundle.test.mjs)、[独立 HTTPS](../../../packages/gateway/test/platform-skill-api.test.mjs)和 v22 分块日志验证[实际包与候选](../../shared/protocol.md#受控包与上传)。D 已在 Mac 通过[四端 HTTPS](../../../packages/gateway/test/platform-skill-api.test.mjs)、[审核与恢复](../../../packages/gateway/test/platform-skills.test.mjs)及[分发回归](../../../packages/gateway/test/platform-skill-delivery.test.mjs)。真实文件由虚构端点下载验签，回报为模拟结果。E 已在 Mac 隔离环境实现并验证。Bridge 与 Bot 共用[消费端](../../../packages/mobile-protocol/src/skill-consumer.ts)和[包校验](../../../packages/mobile-protocol/src/skill-bundle.ts)，[跨端 HTTPS 联调](../../../tools/bridge-probe/p1e-skill-install.test.mjs)覆盖两台虚构主机、一个节点、断点、篡改、忙闲、丢回报、重启和各阶段撤权。管理台见 [Chromium 测试](../../../packages/gateway/test/platform-console-skills.test.mjs)，App 双入口见[界面测试](../../../apps/mobile/test/ui.app-connections.test.mjs)。DSH 注册表由内存夹具替代，安装版 `SkillRegistry` 另行只读验证发现与撤回。未验证 Windows Junction 与文件占用、在用 DSH 热加载、多进程忙闲、真机和部署。DSH 提供者没有调用主体，受管技能仅在独占实例启用，Bot 调度宿主保持关闭。
+
+**P1-F 进度**　F 已在 Mac 隔离环境实现并验证，G 未开始。平台库升至 v23，增加删除修订与安装状态 `removed`，见[生命周期服务](../../../packages/gateway/src/platform-skill-lifecycle.ts)与[迁移测试](../../../packages/gateway/test/platform-storage.test.mjs)。回退以 `rollback` 动作和更高修订下发；本机卸载只作用于本人目标，之后的发布与配置不再安装，直到本人恢复；全局下架让所有目标收到移除，旧回报、旧回执和缓存许可都不能复活；恢复保留原记录。个人副本复用上游制品生成首个发布，按上游状态提示更新，可忽略一次或采用，上游失权后停止比较。同基线候选都保留，较晚者经三方预览确认才可发布。Bridge 编辑区默认关闭，只监听受控根内的 `workspace/`，见[编辑区](../../../packages/dsh-mobile-bridge/src/platform-skill-sync.ts)。共享消费端处理移除、墓碑和清理，Bot 投影保留已移除名称。[生命周期联调](../../../tools/bridge-probe/p1f-skill-lifecycle.test.mjs)在临时 HTTPS 上用两台虚构主机、一个节点和 P1-E 旧消费端验证，管理台与 App 入口各有界面测试。macOS 文件监听为实测，Windows Junction 与文件占用、Linux 监听差异、在用 DSH 热加载、多进程忙闲、真机和部署未验证。
 
 **A 步需要固定的接口细节**
 
@@ -150,7 +152,7 @@ Gateway 控制台、制品目录、策略签名、协议、Bridge 本机安装�
 
 ## 接口文档
 
-下表用 `/api/v1/resources/skills/{操作}` 表示逻辑操作。Gateway HTTPS `POST` 已接通[审核与签名分发](../../shared/protocol.md#审核与签名分发)，`fork/rollback/remove` 留待 F，实际路径按 [P1 实施顺序](#p1-实施顺序) 的身份前缀区分，沿用 [00](00-总体架构与产品设计.md) 的身份、分页和写入约定。控制台通过管理服务调用同一权限检查，主机只能以已登记身份操作自己的目标。包上传和下载使用有界分块，二进制不进入 Bot 提示词。
+下表用 `/api/v1/resources/skills/{操作}` 表示逻辑操作。Gateway HTTPS `POST` 已接通[审核与签名分发](../../shared/protocol.md#审核与签名分发)和[生命周期操作](../../shared/protocol.md#生命周期操作)，实际路径按 [P1 实施顺序](#p1-实施顺序) 的身份前缀区分，沿用 [00](00-总体架构与产品设计.md) 的身份、分页和写入约定。控制台通过管理服务调用同一权限检查，主机只能以已登记身份操作自己的目标。包上传和下载使用有界分块，二进制不进入 Bot 提示词。
 
 | 操作 | 输入 → 返回 | 关键条件 |
 | --- | --- | --- |
@@ -161,7 +163,8 @@ Gateway 控制台、制品目录、策略签名、协议、Bridge 本机安装�
 | `review` | `candidateId,action=publish/reject,changeDigest,confirmationId? → releaseId?,state` | 仅有权维护者，本人确认时匹配预览并单次消费。自动发布由服务执行同一基线及风险校验 |
 | `configure` | `skillId,grants,targets,publishMode,changeDigest,confirmationId? → revision` | 扩权须确认，普通使用者不能提升权限 |
 | `fork`、`rollback` | `fork(skillId,releaseId) → skillId,baseReleaseId`，`rollback(skillId,releaseId,confirmationId) → revision` | 回退保留版本历史 |
-| `remove` | `skillId,mode=local/retire,targetId?,confirmationId → state` | 本机卸载必须指定目标，退役须维护权 |
+| `remove`、`restore` | `skillId,mode=local/retire,targetId?,confirmationId → state` | 本机卸载与恢复必须指定目标且限本人，退役与恢复上架须维护权 |
+| `track` | `skillId,upstreamReleaseId,decision=ignore/adopt,confirmationId → state,releaseId?` | 副本维护者，上游须仍可见。未修改的副本采用时快进 |
 | `plan` | `targetId,sinceRevision,limit? → signedChanges,releases,nextRevision,resetRequired,hasMore` | 每条变更绑定 `deliveryId,skillId,desiredRevision,action,releaseId?`。删除动作无需版本包 |
 | `download`、`report` | `download(deliveryId,releaseId,offset,length) → bytes,eof`，`report(deliveryId,desiredRevision,releaseId?,state,observedDigest?,error?) → revision` | 仅服务自身授权的目标。安装成功必填版本与实装摘要，错误脱敏 |
 | `status` | `method,operationId → state,receipt?` | 限原主体，仍须当前可见。未知不可当作未执行 |

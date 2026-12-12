@@ -3,6 +3,7 @@ export const SKILL_TABLES = [
   'platform_skill_releases', 'platform_skill_confirmations', 'platform_skill_operations',
   'platform_skill_deliveries', 'platform_skill_installs',
 ] as const;
+export const SKILL_REMOVAL_TABLES = ['platform_skill_removals'] as const;
 
 export const SKILL_SCHEMA = `
   CREATE TABLE IF NOT EXISTS platform_skills (
@@ -11,6 +12,7 @@ export const SKILL_SCHEMA = `
     upstream_id TEXT REFERENCES platform_skills(skill_id), base_release_id TEXT,
     targets TEXT NOT NULL DEFAULT '[]', publish_mode TEXT NOT NULL DEFAULT 'confirm' CHECK(publish_mode IN ('confirm','auto')),
     revision INTEGER NOT NULL CHECK(revision > 0), current_release_id TEXT,
+    retired_revision INTEGER CHECK(retired_revision > 0), ignored_upstream_release_id TEXT,
     UNIQUE(owner_kind,owner_id,slug), UNIQUE(skill_id,slug),
     CHECK((upstream_id IS NULL) = (base_release_id IS NULL)),
     FOREIGN KEY(upstream_id,base_release_id) REFERENCES platform_skill_releases(skill_id,release_id),
@@ -67,7 +69,8 @@ export const SKILL_SCHEMA = `
   ) STRICT;
   CREATE TABLE IF NOT EXISTS platform_skill_installs (
     slot TEXT NOT NULL, slug TEXT NOT NULL, skill_id TEXT NOT NULL, delivery_id TEXT NOT NULL UNIQUE REFERENCES platform_skill_deliveries(delivery_id),
-    applied_release_id TEXT, observed_digest TEXT, state TEXT NOT NULL CHECK(state IN ('pending','applied','failed','deferred','unknown')), error TEXT,
+    applied_release_id TEXT, observed_digest TEXT,
+    state TEXT NOT NULL CHECK(state IN ('pending','applied','failed','deferred','unknown','removed')), error TEXT,
     PRIMARY KEY(slot,slug), FOREIGN KEY(skill_id,slug) REFERENCES platform_skills(skill_id,slug),
     FOREIGN KEY(skill_id,applied_release_id) REFERENCES platform_skill_releases(skill_id,release_id)
   ) STRICT;
@@ -80,4 +83,45 @@ export const SKILL_CHUNK_SCHEMA = `
     digest TEXT NOT NULL, PRIMARY KEY(upload_id,offset)
   ) STRICT;
   CREATE INDEX IF NOT EXISTS platform_skill_expiry ON platform_skill_uploads(expires_at);
+`;
+
+/**
+ * v23: deletion revisions. Local uninstalls and retirements are append-only. Restoring stamps the same row once.
+ * An active local uninstall blocks every later install on that exact scope until its owner restores it.
+ */
+export const SKILL_REMOVAL_SCHEMA = `
+  CREATE TABLE IF NOT EXISTS platform_skill_removals (
+    removal_id TEXT PRIMARY KEY, skill_id TEXT NOT NULL REFERENCES platform_skills(skill_id),
+    mode TEXT NOT NULL CHECK(mode IN ('local','retire')), scope TEXT, revision INTEGER NOT NULL CHECK(revision > 0),
+    actor TEXT NOT NULL, removed_at INTEGER NOT NULL, restored_at INTEGER, restore_revision INTEGER, restore_actor TEXT,
+    CHECK((mode='retire') = (scope IS NULL)),
+    CHECK((restored_at IS NULL) = (restore_revision IS NULL) AND (restored_at IS NULL) = (restore_actor IS NULL))
+  ) STRICT;
+  CREATE UNIQUE INDEX IF NOT EXISTS platform_skill_removal_active
+    ON platform_skill_removals(skill_id,coalesce(scope,'')) WHERE restored_at IS NULL;
+  CREATE TRIGGER IF NOT EXISTS platform_skill_removal_fixed BEFORE UPDATE ON platform_skill_removals
+    WHEN OLD.restored_at IS NOT NULL OR NEW.removal_id<>OLD.removal_id OR NEW.skill_id<>OLD.skill_id OR NEW.mode<>OLD.mode
+      OR NEW.scope IS NOT OLD.scope OR NEW.revision<>OLD.revision OR NEW.actor<>OLD.actor OR NEW.removed_at<>OLD.removed_at
+    BEGIN SELECT RAISE(ABORT, 'immutable skill removal'); END;
+  CREATE TRIGGER IF NOT EXISTS platform_skill_removal_retained BEFORE DELETE ON platform_skill_removals
+    BEGIN SELECT RAISE(ABORT, 'immutable skill removal'); END;
+`;
+
+/** Columns added to v21/v22 platform_skills by the v23 upgrade. */
+export const SKILL_REMOVAL_COLUMNS = [
+  ['retired_revision', 'INTEGER CHECK(retired_revision > 0)'], ['ignored_upstream_release_id', 'TEXT'],
+] as const;
+/** Install states gain 'removed'. SQLite cannot alter a CHECK, so v21/v22 rows move into a rebuilt table. */
+export const SKILL_INSTALL_REBUILD = `
+  CREATE TABLE IF NOT EXISTS platform_skill_installs_v23 (
+    slot TEXT NOT NULL, slug TEXT NOT NULL, skill_id TEXT NOT NULL, delivery_id TEXT NOT NULL UNIQUE REFERENCES platform_skill_deliveries(delivery_id),
+    applied_release_id TEXT, observed_digest TEXT,
+    state TEXT NOT NULL CHECK(state IN ('pending','applied','failed','deferred','unknown','removed')), error TEXT,
+    PRIMARY KEY(slot,slug), FOREIGN KEY(skill_id,slug) REFERENCES platform_skills(skill_id,slug),
+    FOREIGN KEY(skill_id,applied_release_id) REFERENCES platform_skill_releases(skill_id,release_id)
+  ) STRICT;
+  INSERT INTO platform_skill_installs_v23(slot,slug,skill_id,delivery_id,applied_release_id,observed_digest,state,error)
+    SELECT slot,slug,skill_id,delivery_id,applied_release_id,observed_digest,state,error FROM platform_skill_installs;
+  DROP TABLE platform_skill_installs;
+  ALTER TABLE platform_skill_installs_v23 RENAME TO platform_skill_installs;
 `;

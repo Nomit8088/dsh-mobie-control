@@ -53,6 +53,8 @@ export declare class BotPlatformSync {
     #private;
     constructor(options: BotPlatformSyncOptions);
     managedSkills(): import("@dsh-mobile/protocol/skill-consumer").ManagedSkill[];
+    /** Tombstones of completed removals, used to keep removed names reserved. */
+    removedManagedSkills(): import("@dsh-mobile/protocol/skill-consumer").RemovedSkill[];
     syncSkillsOnce(): Promise<void>;
     get isRunning(): boolean;
     get nodeApproved(): boolean;

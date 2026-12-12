@@ -264,8 +264,13 @@ class FakeGateway {
     return h.slice(7);
   }
 
+  skillPath(path) {
+    return this.skillResources && typeof path === "string" && path.startsWith("/api/v1/app/resources/skills/");
+  }
+
   createChallenge(req, body) {
-    const route = ROUTES.get(body.path);
+    if (this.skillPath(body.path) && req.headers["x-cetus-resources"] !== "resources/v1") throw new HttpError(400, "request/invalid");
+    const route = ROUTES.get(body.path) ?? (this.skillPath(body.path) ? ["app-register", "POST"] : undefined);
     if (!route) throw new HttpError(400, "request/invalid");
     const [purpose, method] = route;
     let session = null;
@@ -590,6 +595,10 @@ class FakeGateway {
     }
     const session = this.resolveSession(this.bearer(req), stored.purpose === "app-refresh" ? "refresh" : "access");
     if (!session) throw new HttpError(401, "auth/expired");
+    if (this.skillPath(path)) {
+      if (req.headers["x-cetus-resources"] !== "resources/v1") throw new HttpError(400, "request/invalid");
+      return { status: 200, body: this.skillResources.handle(path.slice("/api/v1/app/resources/skills/".length), body, verified.identity) };
+    }
     switch (path) {
       case "/api/v1/auth/refresh":
         return { status: 200, body: this.handleRefresh(req, body ?? {}, bodyBuf) };
@@ -699,7 +708,9 @@ class FakeGateway {
             result = this.dispatch(req, req.url, bodyBuf);
           }
           const text = JSON.stringify(result.body);
-          res.writeHead(result.status, { "content-type": "application/json" });
+          const skill = this.skillPath(req.url) || (req.url === "/api/v1/auth/challenges" && this.skillPath(JSON.parse(fromUtf8(bodyBuf)).path));
+          res.writeHead(result.status, { "content-type": "application/json",
+            ...(skill && this.skillResources.echo !== false ? { "x-cetus-resources": "resources/v1" } : {}) });
           res.end(text);
         } catch (error) {
           const status = error instanceof HttpError ? error.status : 500;
@@ -1633,6 +1644,70 @@ test("Bot DSH host reads and CAS writes use approved registration proof and exac
     assert.equal(revoked.value.revision, 2);
     const fakeRegistration = "reg_" + b64urlEncode(randomBytes(16));
     assert.equal((await client.listBotDshHosts(fakeRegistration)).code, "device/not-approved");
+  });
+});
+
+test("Gateway Skill resources send the capability header on challenge and request and require its echo", async () => {
+  const clock = { value: 1_700_000_000_000 };
+  await withGateway({ clock }, async gateway => {
+    const accountId = gateway.addAccount("alice", "pw");
+    const { client } = await makeClient({ gateway, clock, store: makeStore(), seed: await makeSeedIdentity() });
+    await client.init();
+    assert.equal((await client.login({ username: "alice", password: "pw" })).ok, true);
+    const { registrationId } = (await client.registerPhone()).value;
+
+    // An older Gateway has no such proof route: its challenge answers 400 request/invalid.
+    assert.deepEqual(await client.skillResource("list", registrationId, { limit: 50 }), { ok: true, value: { supported: false } });
+
+    const id = c => c.repeat(32);
+    const target = { targetKind: "host", targetId: gateway.hostId, accountId };
+    const item = { skillId: `skill_${id("a")}`, slug: "plan", name: "Roadmap", description: "", ownerKind: "personal", ownerId: accountId,
+      revision: 3, publishMode: "confirm", role: "maintain", currentReleaseId: `release_${id("2")}`, currentVersion: "2.0", grants: [],
+      targets: [target], installs: [{ target, desiredReleaseId: `release_${id("2")}`, desiredVersion: "2.0", desiredRevision: 2, state: "applied",
+        action: "install", appliedReleaseId: `release_${id("2")}`, appliedVersion: "2.0", appliedRevision: 2 }],
+      canFork: false, releases: [{ releaseId: `release_${id("2")}`, version: "2.0", createdAt: 2 }], removals: [] };
+    const requests = [];
+    let listReply = { items: [item] };
+    gateway.skillResources = {
+      handle(method, body, identity) {
+        requests.push({ method, body, identity });
+        if (method === "list") return listReply;
+        if (method === "preview") return { revision: 3, changeDigest: "d".repeat(64), diff: { files: [], scopeChanges: ["targets"], targets: [target] },
+          confirmationId: `confirmation_${id("c")}`, expiresAt: clock.value + 300_000 };
+        return { revision: 4, state: "uninstalled" };
+      },
+    };
+    const start = gateway.requestLog.length;
+    assert.deepEqual(await client.skillResource("list", registrationId, { limit: 50 }), { ok: true, value: { supported: true, value: listReply } });
+    const [challenge, list] = gateway.requestLog.slice(start);
+    assert.equal(challenge.headers["x-cetus-resources"], "resources/v1");
+    assert.equal(list.headers["x-cetus-resources"], "resources/v1");
+    assert.deepEqual([list.method, list.path, list.body], ["POST", "/api/v1/app/resources/skills/list", platformCanonicalJson({ limit: 50 })]);
+    const challengeBody = JSON.parse(challenge.body);
+    assert.equal(challengeBody.path, list.path);
+    assert.equal(challengeBody.registrationId, registrationId);
+    assert.equal(challengeBody.bodyDigest, sha256Hex(list.body));
+
+    const preview = { operationId: `operation_${id("1")}`, expectedRevision: 3, action: "remove",
+      change: { skillId: item.skillId, mode: "local", targetId: gateway.hostId } };
+    const previewed = await client.skillResource("preview", registrationId, preview);
+    assert.equal(previewed.value.value.confirmationId, `confirmation_${id("c")}`);
+    const commit = { operationId: `operation_${id("2")}`, expectedRevision: 3, skillId: item.skillId, mode: "local", targetId: gateway.hostId,
+      confirmationId: `confirmation_${id("c")}` };
+    assert.deepEqual(await client.skillResource("remove", registrationId, commit), { ok: true, value: { supported: true, value: { revision: 4, state: "uninstalled" } } });
+    assert.deepEqual(requests.slice(1).map(r => [r.method, r.body, r.identity.registrationId]), [["preview", preview, registrationId], ["remove", commit, registrationId]]);
+
+    // Invalid input is refused locally; an unexpected result shape is never accepted.
+    const count = gateway.requestLog.length;
+    assert.equal((await client.skillResource("remove", registrationId, { ...commit, confirmationId: "nope" })).error, "invalid-input");
+    assert.equal(gateway.requestLog.length, count);
+    listReply = { items: [{ ...item, extra: true }] };
+    assert.equal((await client.skillResource("list", registrationId, { limit: 50 })).error, "invalid-response");
+
+    // A 2xx without the echoed header is treated as a Gateway without this API.
+    listReply = { items: [item] };
+    gateway.skillResources.echo = false;
+    assert.deepEqual(await client.skillResource("list", registrationId, { limit: 50 }), { ok: true, value: { supported: false } });
   });
 });
 
