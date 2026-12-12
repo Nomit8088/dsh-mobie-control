@@ -85,6 +85,7 @@ export declare const Config: z<Schemastery.ObjectS<NoInfer<{
      */
     platformControlEnabled: z<boolean, boolean, "defined">;
     platformPushEnabled: z<boolean, boolean, "defined">;
+    platformEnvironmentFile: z<string, string, "plain">;
     platformSkillRoot: z<string, string, "plain">;
     /** Opt in to editable copies under `platformSkillRoot/workspace` whose changes are uploaded as candidates. */
     platformSkillEditEnabled: z<boolean, boolean, "defined">;
@@ -189,6 +190,7 @@ export declare const Config: z<Schemastery.ObjectS<NoInfer<{
      */
     platformControlEnabled: z<boolean, boolean, "defined">;
     platformPushEnabled: z<boolean, boolean, "defined">;
+    platformEnvironmentFile: z<string, string, "plain">;
     platformSkillRoot: z<string, string, "plain">;
     /** Opt in to editable copies under `platformSkillRoot/workspace` whose changes are uploaded as candidates. */
     platformSkillEditEnabled: z<boolean, boolean, "defined">;

@@ -38,7 +38,7 @@ const currentProgram = { PlatformApi, PlatformSigning, PlatformStore, platformSe
  * `program` swaps in another Gateway build with the same module shape, e.g. an older tracked `lib` for
  * mixed-version and rollback drills. `reopen(program)` closes the store and opens the same files again.
  */
-export async function fixture(t, withNode = false, { program = currentProgram, skillLibrary = false } = {}) {
+export async function fixture(t, withNode = false, { program = currentProgram, skillLibrary = false, environment = false } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'cetus-skill-https-'));
   const dbPath = join(root, 'data/platform.sqlite'), witnessPath = join(root, 'witness.sqlite');
   let store = new program.PlatformStore({ origin, dbPath, witnessPath, initialize: true });
@@ -124,7 +124,7 @@ export async function fixture(t, withNode = false, { program = currentProgram, s
   await once(server, 'listening');
   const post = (url, body, headers = {}) => new Promise((resolve, reject) => {
     const req = request({ host: '127.0.0.1', servername: hostname, port: server.address().port, ca: cert, agent: false,
-      method: 'POST', path: url, headers: { host: hostname, 'content-type': 'application/json', [cap]: CAP_RESOURCES_V1, ...headers } }, res => {
+      method: 'POST', path: url, headers: { host: hostname, 'content-type': 'application/json', ...(environment ? {} : { [cap]: CAP_RESOURCES_V1 }), ...headers } }, res => {
       let text = '';
       res.setEncoding('utf8').on('data', chunk => { text += chunk; }).on('error', reject);
       res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, text }));

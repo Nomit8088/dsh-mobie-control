@@ -2138,3 +2138,17 @@ node tools/release/publish.mjs --apk <release.apk> --secrets <密钥目录> --ve
 - 历史上 release 构建一直用 `debug.keystore`。切换到正式 key 后，**老安装包必须卸载重装一次**
   （卸载会清除 Keystore 包装的设备身份，需经 Gateway 重新登记）。此后可用同签名 APK 原地升级。
 - 丢失 keystore ⇒ 今后只能卸载重装（等同换 key）。口令与私钥均在仓库外备份。
+
+## 环境检测
+
+[共享类型和严格校验](../../packages/mobile-protocol/src/environments.ts)使用独立请求头 `x-cetus-environments: environments/v1`。下表均为 POST，需服务端回显。主机、节点的挑战也须携带并核对回显，证明绑定精确路径及规范 JSON 摘要。
+
+| 通道 | 路径 | 内容 |
+| --- | --- | --- |
+| 本人 Web | `/api/v1/me/resources/environments/save` | `kind=template/host/instance`、`value`、`expectedRevision` 和 `operationId`。新建修订为 0，成功返回 ID 与修订 |
+| 本人 Web | `/api/v1/me/resources/environments/list` | 可按主机与项目筛选，返回候选主机、模板、主机、实例及本人检测详情 |
+| 主机证明 | `/api/v1/bridge/resources/environments/plan` | 每页至多一个 `host-environment-config`，签名绑定平台、账号、主机、主机及成员代次、应用策略、配置摘要、环境修订、探测序号和时间窗。相同修订仍刷新观测 |
+| 主机证明 | `/api/v1/bridge/resources/environments/report` | 实例 ID、环境预期修订、配置摘要、序号、操作号与具名事实，回执含修订和序号 |
+| 节点证明 | `/api/v1/bot-nodes/resources/environments/list` | 绑定本人账号、个人 Bot、空间、目标主机及授权代次。仅返回项目、版本族、按动作结论及缺项名 |
+
+列表默认 20 条，最多 50 条。用 `nextCursor` 原样续页，作用域变化时重新读取。写入按主体、方法、操作号核对，请求体变化返回 `operation/conflict`，旧修订或旧序号返回 `revision/conflict`。客户端遇到不确定结果沿用原请求和操作号，重新取得证明。计划最长五分钟，受策略到期时间限制。缺少证据为 `unknown`，明确缺项为 `blocked`，全部满足为 `ready`，可分析但后续动作未齐时整体为 `partial`。`test` 表示测试条件，`deliver` 还要求完整项目测试证据。

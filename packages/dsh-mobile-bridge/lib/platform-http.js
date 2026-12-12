@@ -16,7 +16,7 @@
 import { createHash, createPrivateKey, createPublicKey, sign as nodeSign, verify as nodeVerify } from "node:crypto";
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
-import { CAP_RESOURCES_V1, checkPlatformWindow, parsePlatformChallenge, PLATFORM_MAX_HTTP_BODY_BYTES, isPublicPlatformOrigin, platformCanonicalJson, platformSigningBytes, } from "@dsh-mobile/protocol";
+import { CAP_RESOURCES_V1, ENVIRONMENT_HEADER, CAP_ENVIRONMENTS_V1, ENVIRONMENT_PATHS, checkPlatformWindow, parsePlatformChallenge, PLATFORM_MAX_HTTP_BODY_BYTES, isPublicPlatformOrigin, platformCanonicalJson, platformSigningBytes, } from "@dsh-mobile/protocol";
 /** Raw Ed25519 SubjectPublicKeyInfo prefix (everything before the 32 raw bytes). */
 export const ED25519_SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
 /** Raw Ed25519 PKCS#8 prefix (everything before the 32-byte seed). */
@@ -158,7 +158,10 @@ function encodeHeader(value) {
  */
 export async function signPlatformRequest(transport, key, input) {
     const bodyDigest = sha256Hex(platformCanonicalJson(input.payload));
-    const resourceHeaders = input.resources ? { 'x-cetus-resources': CAP_RESOURCES_V1 } : undefined;
+    const environment = input.path === ENVIRONMENT_PATHS.plan || input.path === ENVIRONMENT_PATHS.report;
+    const capability = environment ? CAP_ENVIRONMENTS_V1 : CAP_RESOURCES_V1;
+    const header = environment ? ENVIRONMENT_HEADER : 'x-cetus-resources';
+    const resourceHeaders = input.resources ? { [header]: capability } : undefined;
     const challengeResponse = await transport.send({
         method: "POST",
         path: "/api/v1/auth/challenges",
@@ -180,7 +183,7 @@ export async function signPlatformRequest(transport, key, input) {
         });
     }
     const challenge = challengeResponse.json();
-    if (input.resources && (challengeResponse.headers['x-cetus-resources'] !== CAP_RESOURCES_V1
+    if (input.resources && (challengeResponse.headers[header] !== capability
         || !parsePlatformChallenge(challenge) || challenge.purpose !== 'host-control'
         || challenge.issuer !== input.identity.hostId || challenge.origin !== transport.origin
         || challenge.audience.kind !== 'platform' || challenge.audience.platformId !== input.resources.platformId

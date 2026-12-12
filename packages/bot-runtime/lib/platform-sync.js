@@ -4,7 +4,7 @@ import { SkillConsumer } from "@dsh-mobile/protocol/skill-consumer";
 import { BotSkillInventoryCache, botManifestAllowed, botSkillAuthority, projectBotSkill } from "./managed-skills.js";
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
-import { BOT_CONTROL_MAX_WAIT_MS, CAP_RESOURCES_V1, skillMethodForPath, BOT_NODE_IDENTITY_HEADER, BOT_NODE_POLL_HEADER, BOT_NODE_PROOF_HEADER, BOT_PERSONAL_SYNC_BATCH, BotError, PLATFORM_BOT_NODE_CHALLENGES_PATH, PLATFORM_BOT_NODE_CONTROL_ACKS_PATH, PLATFORM_BOT_NODE_CONTROL_PATH, PLATFORM_BOT_NODE_DSH_LEASES_PATH, PLATFORM_BOT_NODE_PERSONAL_SYNC_PATH, PLATFORM_BOT_NODE_PUSH_EVENTS_PATH, PLATFORM_BOT_NODE_REGISTER_PATH, PLATFORM_BOT_NODE_REPORT_PATH, PLATFORM_BOT_NODE_USAGE_PATH, PLATFORM_TIME_PATH, advancePlatformTime, b64urlDecode, b64urlEncode, botCanonicalJson, botNodeControlAckDigestBytes, botNodeHttpProofSigningBytes, botPersonalCommandSigningBytes, checkPlatformWindow, parseBotNodeControlAckRequest, parseBotNodeControlPollResponse, parseBotNodeHttpChallenge, parseBotNodeRegisterResponse, parseBotNodeReportResponse, parseBotNodeUsageReportResponse, parseBotPersonalNodeSyncResponse, parseBotPushEventResponse, parseBotSigned, parseBotDshSignedLease, parsePlatformSigned, verifyPlatformSigned, platformCanonicalJson, verifyBotSigned, verifyPlatformTimeResponse, PLATFORM_TRUST_KEYS_PATH, applyTrustBundle, bootstrapTrust, trustEffectiveKeyset, verifyBotPersonalCommand, } from "@dsh-mobile/protocol";
+import { BOT_CONTROL_MAX_WAIT_MS, CAP_RESOURCES_V1, BOT_CAP_DSH_DISPATCH, BOT_CAP_MANAGED_SKILLS, CAP_ENVIRONMENTS_V1, ENVIRONMENT_HEADER, ENVIRONMENT_NODE_LIST_PATH, isEnvironmentSummaryList, parseEnvironmentRequest, skillMethodForPath, BOT_NODE_IDENTITY_HEADER, BOT_NODE_POLL_HEADER, BOT_NODE_PROOF_HEADER, BOT_PERSONAL_SYNC_BATCH, BotError, PLATFORM_BOT_NODE_CHALLENGES_PATH, PLATFORM_BOT_NODE_CONTROL_ACKS_PATH, PLATFORM_BOT_NODE_CONTROL_PATH, PLATFORM_BOT_NODE_DSH_LEASES_PATH, PLATFORM_BOT_NODE_PERSONAL_SYNC_PATH, PLATFORM_BOT_NODE_PUSH_EVENTS_PATH, PLATFORM_BOT_NODE_REGISTER_PATH, PLATFORM_BOT_NODE_REPORT_PATH, PLATFORM_BOT_NODE_USAGE_PATH, PLATFORM_TIME_PATH, advancePlatformTime, b64urlDecode, b64urlEncode, botCanonicalJson, botNodeControlAckDigestBytes, botNodeHttpProofSigningBytes, botPersonalCommandSigningBytes, checkPlatformWindow, parseBotNodeControlAckRequest, parseBotNodeControlPollResponse, parseBotNodeHttpChallenge, parseBotNodeRegisterResponse, parseBotNodeReportResponse, parseBotNodeUsageReportResponse, parseBotPersonalNodeSyncResponse, parseBotPushEventResponse, parseBotSigned, parseBotDshSignedLease, parsePlatformSigned, verifyPlatformSigned, platformCanonicalJson, verifyBotSigned, verifyPlatformTimeResponse, PLATFORM_TRUST_KEYS_PATH, applyTrustBundle, bootstrapTrust, trustEffectiveKeyset, verifyBotPersonalCommand, } from "@dsh-mobile/protocol";
 import { nodeSha256Hex, nodeVerifyEd25519, } from "./admission.js";
 import { utcDayKey } from "./ledger.js";
 import { BOT_RUNTIME_VERSION } from "./types.js";
@@ -248,6 +248,10 @@ export class BotPlatformSync {
                             reject(new PlatformSyncHttpError(400, "resources/unsupported"));
                             return;
                         }
+                        if (opts.headers?.[ENVIRONMENT_HEADER] && res.headers[ENVIRONMENT_HEADER] !== CAP_ENVIRONMENTS_V1) {
+                            reject(new PlatformSyncHttpError(400, "environments/unsupported"));
+                            return;
+                        }
                         resolve({ status, body: parsed });
                         return;
                     }
@@ -366,7 +370,8 @@ export class BotPlatformSync {
             publicKey: isRegister ? this.#nodeKeyPair.publicKeyB64Url : null,
         };
         const resourceHeaders = skillMethodForPath("node", opts.path)
-            ? { "x-cetus-resources": CAP_RESOURCES_V1 } : {};
+            ? { "x-cetus-resources": CAP_RESOURCES_V1 }
+            : opts.path === ENVIRONMENT_NODE_LIST_PATH ? { [ENVIRONMENT_HEADER]: CAP_ENVIRONMENTS_V1 } : {};
         const chRes = await this.requestJson({
             headers: resourceHeaders,
             method: "POST",
@@ -392,6 +397,7 @@ export class BotPlatformSync {
             challenge.bodyDigest !== bodyDigest) {
             throw new BotError("auth/invalid", "Gateway returned mismatched bot-node challenge");
         }
+        opts.reauthorize?.();
         // 2. Sign Ed25519 node HTTP proof
         const unsigned = {
             schemaVersion: 1,
@@ -429,6 +435,56 @@ export class BotPlatformSync {
             signal: opts.signal,
             timeoutMs: opts.timeoutMs,
         });
+    }
+    /** Read only Gateway observations. No host connection, dispatch lease or cached fallback. */
+    async listEnvironments(session, input, signal) {
+        const filter = parseEnvironmentRequest("list", input);
+        if (!filter?.hostId)
+            throw new BotError("permission/denied");
+        const { nodeId, accountId, botId, scope, context } = session;
+        const spaceId = context.managedSkillSpaceId;
+        const authorize = () => {
+            signal.throwIfAborted();
+            const access = this.#admission.checkRuntimeAccess(session);
+            if (!access.allowed || session.groupScope || nodeId !== this.#config.nodeId || access.policy.nodeId !== nodeId
+                || [scope, context].some(actor => actor.nodeId !== nodeId || actor.accountId !== accountId || actor.botId !== botId)
+                || scope.botGrantEpoch !== session.authEpoch.botGrant || scope.permissions.dshDispatch !== true || !context.dshDispatch
+                || !context.negotiatedCaps.includes(BOT_CAP_DSH_DISPATCH) || !context.negotiatedCaps.includes(BOT_CAP_MANAGED_SKILLS)
+                || !spaceId || context.managedSkillSpaceId !== spaceId || this.#admission.managedSkillSpace(accountId, botId)?.spaceId !== spaceId) {
+                throw new BotError("permission/denied");
+            }
+            const account = this.#admission.getAccountPolicy(access.policy, accountId);
+            const host = account?.dshHosts?.find(h => h.hostId === filter.hostId);
+            const settings = this.#ledger.getDshDispatchSettings(botId, accountId);
+            if (!settings.enabled || !host || account?.status !== "enabled" || account.accountId !== accountId
+                || account.permissions.dshDispatch !== true || account.policyRevision !== scope.accountPolicyRevision) {
+                throw new BotError("permission/denied");
+            }
+            return { grantEpoch: host.grantEpoch, switchRevision: settings.revision, policyRevision: access.policy.policyRevision };
+        };
+        const original = authorize();
+        const reauthorize = () => {
+            const live = authorize();
+            if (live.grantEpoch !== original.grantEpoch || live.switchRevision !== original.switchRevision
+                || live.policyRevision !== original.policyRevision)
+                throw new BotError("dsh/target-changed");
+        };
+        const body = parseEnvironmentRequest("nodeList", { ...filter, accountId, botId, spaceId, grantEpoch: original.grantEpoch });
+        if (!body)
+            throw new BotError("permission/denied");
+        const response = await this.authenticatedNodeRequest({ path: ENVIRONMENT_NODE_LIST_PATH, method: "POST",
+            purpose: "bot-node-control", body, signal, reauthorize, timeoutMs: 4_000 }).catch(error => {
+            signal.throwIfAborted();
+            if (error instanceof PlatformSyncHttpError && error.status === 403)
+                throw new BotError("permission/denied");
+            throw new BotError("capability/unavailable");
+        });
+        reauthorize();
+        if (!isEnvironmentSummaryList(response.body) || response.body.items.length > (filter.limit ?? 20)
+            || response.body.items.some(item => filter.projectId && item.projectId !== filter.projectId)) {
+            throw new BotError("capability/unavailable");
+        }
+        return response.body;
     }
     async issueDshLease(body, signal) {
         const response = await this.authenticatedNodeRequest({ path: PLATFORM_BOT_NODE_DSH_LEASES_PATH,

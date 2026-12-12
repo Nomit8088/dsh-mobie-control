@@ -65,6 +65,8 @@ import type { BotAppConnections } from "../app-connections.ts";
 import { createAppConnectorTools } from "../capabilities/app-connections.ts";
 import { createDshDispatchTools, isDshWriteTool } from "../capabilities/dsh-dispatch.ts";
 import type { BotDshDispatch } from "../dsh-dispatch.ts";
+import { createEnvironmentTools } from "../capabilities/environments.ts";
+import type { BotPlatformSync } from "../platform-sync.ts";
 import type { BotGoogleConnections } from "../google-connections.ts";
 import type { BotMailConnections } from "../mail-connections.ts";
 import { createMailConnectorTools } from "../capabilities/mail.ts";
@@ -152,6 +154,7 @@ export interface MastraEngineOptions {
   readonly skillManager?: BotSkillManager;
   readonly appConnections?: BotAppConnections;
   readonly dshDispatch?: BotDshDispatch;
+  readonly listEnvironments?: BotPlatformSync["listEnvironments"];
   readonly scheduledGoogle?: BotGoogleConnections;
   readonly scheduledMail?: BotMailConnections;
   readonly configuredSkillConnectors?: ReadonlySet<string>;
@@ -1677,7 +1680,7 @@ export class MastraEngine implements BotEngine {
         signal.throwIfAborted();
       }
 
-      for (const tool of ["bot_dsh_read", "bot_dsh_dispatch", "bot_dsh_stop"]) delete assembled[tool];
+      for (const tool of ["bot_dsh_read", "bot_dsh_dispatch", "bot_dsh_stop", "bot_dsh_environments"]) delete assembled[tool];
       if (!unattended && dshTools) Object.assign(assembled, dshTools);
 
       // Single audited mount point for admin-only Mac computer tools (NEVER mounted on unattended runs)
@@ -2091,6 +2094,9 @@ export class MastraEngine implements BotEngine {
             if (!groupContext) this.#ledger.recordTurnEvidence(turnId, `user:${turnId}`, { dshDispatches });
           },
         }) : undefined;
+      if (dsh && dshSession && !groupContext && this.#options.listEnvironments) {
+        Object.assign(dsh.tools, createEnvironmentTools(dshSession, turnController.signal, this.#options.listEnvironments));
+      }
       const allowConnectors = !groupPrivacy || scope.permissions.connectors;
       const assembled = await this.assembleTurnTools(
         bot,

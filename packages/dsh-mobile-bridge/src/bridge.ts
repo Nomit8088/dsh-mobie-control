@@ -63,6 +63,7 @@ import { MobileTransport, type MobileConnection } from "./transport.ts";
 import { botDshEndpointFor, BotDshTransport, type BotDshRequestScope } from "./bot-dsh-transport.ts";
 import { sha256Hex } from "./platform-http.ts";
 import { PlatformPlane, type PlatformPlaneOptions } from "./platform-plane.ts";
+import { startEnvironmentSync } from './platform-environments.ts';
 import { startHostSkills } from './platform-skills.ts';
 import { resolveSkillLibraryConfig, startHostLibrary } from './platform-skill-library.ts';
 import { PlatformNasFiles } from "./platform-nas.ts";
@@ -194,6 +195,7 @@ export class Bridge {
   private commandCatalog: CommandCatalogService | undefined;
   private transport: MobileTransport | undefined;
   private platformPlane: PlatformPlane | undefined;
+  private stopEnvironmentSync?: () => Promise<void>;
   private stopHostSkills?: (() => Promise<void>) & { edits?(): unknown; library?(): unknown };
   private readonly nas: PlatformNasFiles;
   private admin: AdminServer | undefined;
@@ -614,6 +616,10 @@ export class Bridge {
 
     const platformPlane = await this.startPlatformPlane();
     this.platformPlane = platformPlane;
+    if (platformPlane && this.config.platformControlEnabled !== false && this.config.platformEnvironmentFile) {
+      this.stopEnvironmentSync = startEnvironmentSync(platformPlane.environmentChannel(), this.config.platformEnvironmentFile,
+        id => this.requireWorkspaces().pathFor(id));
+    }
     // Personal library mode replaces the provider and the edit copies. Off: the original path below, unchanged.
     const skillLibrary = platformPlane && this.config.platformControlEnabled !== false
       ? resolveSkillLibraryConfig(this.config, (level, message) => this.log(level, message)) : undefined;
@@ -2171,6 +2177,7 @@ export class Bridge {
     this.notifications?.dispose();
     this.pendingFreshness?.disconnect();
     this.push?.dispose();
+    const environmentsStopped = this.stopEnvironmentSync?.();
     const skillsStopped = this.stopHostSkills?.().catch(() => undefined);
     this.deviceControl?.dispose();
     this.pending?.dispose();
@@ -2179,6 +2186,7 @@ export class Bridge {
     // (3) flush/drain the platform plane: an in-flight durable commit/ACK round
     // finishes and the authority file is fsynced per commit (nothing buffered),
     // then (4) the listeners/transport are closed last.
+    await environmentsStopped;
     await skillsStopped;
     await this.platformPlane?.stop().catch(() => undefined);
     this.platformPlane = undefined;

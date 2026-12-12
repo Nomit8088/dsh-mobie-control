@@ -17,7 +17,7 @@ import { createHash, createPrivateKey, createPublicKey, sign as nodeSign, verify
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import {
-  CAP_RESOURCES_V1,
+  CAP_RESOURCES_V1, ENVIRONMENT_HEADER, CAP_ENVIRONMENTS_V1, ENVIRONMENT_PATHS,
   checkPlatformWindow,
   parsePlatformChallenge,
   type PlatformTime,
@@ -236,7 +236,10 @@ export async function signPlatformRequest(
   },
 ): Promise<{ headers: Record<string, string>; body?: string }> {
   const bodyDigest = sha256Hex(platformCanonicalJson(input.payload));
-  const resourceHeaders = input.resources ? { 'x-cetus-resources': CAP_RESOURCES_V1 } : undefined;
+  const environment = input.path === ENVIRONMENT_PATHS.plan || input.path === ENVIRONMENT_PATHS.report;
+  const capability = environment ? CAP_ENVIRONMENTS_V1 : CAP_RESOURCES_V1;
+  const header = environment ? ENVIRONMENT_HEADER : 'x-cetus-resources';
+  const resourceHeaders = input.resources ? { [header]: capability } : undefined;
   const challengeResponse = await transport.send({
     method: "POST",
     path: "/api/v1/auth/challenges",
@@ -258,7 +261,7 @@ export async function signPlatformRequest(
     });
   }
   const challenge = challengeResponse.json<PlatformChallenge>();
-  if (input.resources && (challengeResponse.headers['x-cetus-resources'] !== CAP_RESOURCES_V1
+  if (input.resources && (challengeResponse.headers[header] !== capability
     || !parsePlatformChallenge(challenge) || challenge.purpose !== 'host-control'
     || challenge.issuer !== input.identity.hostId || challenge.origin !== transport.origin
     || challenge.audience.kind !== 'platform' || challenge.audience.platformId !== input.resources.platformId

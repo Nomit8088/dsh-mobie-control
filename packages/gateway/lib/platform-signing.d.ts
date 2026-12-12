@@ -1,3 +1,4 @@
+import { type EnvironmentPlan, type EnvironmentSigned } from '@dsh-mobile/protocol';
 import { type SkillDelivery, type SkillSigned, type SkillUnsigned, type BotLease, type BotLoginRevocation, type BotNodePolicySnapshot, type BotPersonalCommand, type BotPersonalSignedCommand, type BotSigned, type PlatformAudience, type PlatformPurpose, type PlatformSigned, type PlatformTimeRequest, type PlatformVerify, type TrustBundle } from '@dsh-mobile/protocol';
 import type { PlatformStore } from './platform-store.ts';
 import { TrustAuthority } from './trust-authority.ts';
@@ -19,6 +20,7 @@ export declare class PlatformSigning {
     /** Self-check against the document consumers currently hold: never hand out an object they would reject. */
     private selfCheck;
     private domainOf;
+    signEnvironment(payload: EnvironmentPlan): EnvironmentSigned;
     signSkill(body: Omit<SkillUnsigned, 'issuer' | 'kid' | 'schemaVersion'>): SkillSigned;
     private skillContext;
     skillRelease(signature: string, expected: SkillDelivery, now: number): {

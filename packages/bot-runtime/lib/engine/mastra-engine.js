@@ -23,6 +23,7 @@ import { createCliConnectorTools } from "../capabilities/cli.js";
 import { appConnectorAccessForSchedule } from "../app-connector-access.js";
 import { createAppConnectorTools } from "../capabilities/app-connections.js";
 import { createDshDispatchTools, isDshWriteTool } from "../capabilities/dsh-dispatch.js";
+import { createEnvironmentTools } from "../capabilities/environments.js";
 import { createMailConnectorTools } from "../capabilities/mail.js";
 import { THREAD_SUGGEST_GUIDANCE, createThreadSuggestTool, isThreadSuggestionEligible, } from "../capabilities/thread-suggest.js";
 import { createGoogleConnectionTool, loadPublicReadOnlyMcpTools, resolveBotSearchOptions, } from "../capabilities/search.js";
@@ -1385,7 +1386,7 @@ export class MastraEngine {
                 Object.assign(assembled, (await loadingUserMcp).tools);
                 signal.throwIfAborted();
             }
-            for (const tool of ["bot_dsh_read", "bot_dsh_dispatch", "bot_dsh_stop"])
+            for (const tool of ["bot_dsh_read", "bot_dsh_dispatch", "bot_dsh_stop", "bot_dsh_environments"])
                 delete assembled[tool];
             if (!unattended && dshTools)
                 Object.assign(assembled, dshTools);
@@ -1770,6 +1771,9 @@ export class MastraEngine {
                             this.#ledger.recordTurnEvidence(turnId, `user:${turnId}`, { dshDispatches });
                     },
                 }) : undefined;
+            if (dsh && dshSession && !groupContext && this.#options.listEnvironments) {
+                Object.assign(dsh.tools, createEnvironmentTools(dshSession, turnController.signal, this.#options.listEnvironments));
+            }
             const allowConnectors = !groupPrivacy || scope.permissions.connectors;
             const assembled = await this.assembleTurnTools(bot, scope, turnController.signal, assertAccess, allowConnectors ? input.google : undefined, allowConnectors ? input.cli : undefined, allowConnectors ? input.loadUserMcpTools : undefined, allowConnectors ? input.mail : undefined, false, computerTurnState ? { supportsImages: effectiveModelSupportsImages, state: computerTurnState } : undefined, {
                 threadId,

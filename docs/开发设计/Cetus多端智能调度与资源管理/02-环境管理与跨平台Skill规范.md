@@ -1,6 +1,6 @@
 # 02 环境管理与跨平台 Skill 规范
 
-[总体设计](00-总体架构与产品设计.md) · P2 配置和检测，P8 授权初始化 · 目标设计
+[总体设计](00-总体架构与产品设计.md) · P2 配置和检测，P8 授权初始化 · P2 已有隔离实现，P8 为目标设计
 
 ## 需求功能简述
 
@@ -31,13 +31,15 @@
 
 | 对象 | 关键字段 | 写入与约束 |
 | --- | --- | --- |
-| `environment_template` | `templateId,revision,projectId,versionFamily,platforms,requirements[],recipeId?` | Gateway 维护。版本族是选项，具体分支须另验 |
-| `host_environment` | `hostId,revision,platform,arch,roots[],worktreeRootRef,maxParallel,maxWriters` | 每台电脑一份。根为用户确认的目录或卷引用，正整数并发上限满足 `maxWriters ≤ maxParallel` |
-| `project_instance` | `hostId,projectId,workspaceId,repoKey,rootRef,templateId,runtime,revision,preferred` | `runtime=native/native-rosetta/container/none`，按需记录 `pythonArch`。`none` 仅提供源码。每个项目可登记多份，仅一个默认，歧义时列候选 |
-| `probe` | `instanceId,environmentRevision,observedAt,head?,branch?,checks[],readiness` | Bridge 上报。`checks` 含检查名、结论、脱敏原因、可选版本，环境变更立即过期 |
+| `platform_environment_templates` | `templateId,revision,projectId,versionFamily,platforms,requirements{inspect,test,deliver}` | Gateway 维护。版本族是选项，具体分支须另验 |
+| `platform_environment_hosts` | `hostId,revision,platform,arch,roots[],worktreeRootRef,maxParallel,maxWriters` | 每台电脑一份。根为用户确认的目录或卷引用，正整数并发上限满足 `maxWriters ≤ maxParallel` |
+| `platform_environment_instances` | `instanceId,hostId,projectId,workspaceId,repoKey,rootRef,templateId,runtime,revision,preferred` | `runtime=native/native-rosetta/container/none`，按需记录 `pythonArch`。`none` 仅提供源码。每个项目可登记多份，仅一个默认，歧义时列候选 |
+| `platform_environment_probes` | `instanceId,environmentRevision,probeSeq,observedAt,head?,branch?,dirty?,checks[]` | Bridge 上报事实，Gateway 计算动作状态。`checks` 含检查名、结论、脱敏原因、可选版本，环境变更立即过期 |
 | `setup_run` | `runId,instanceId,recipeDigest,approvalId,step,state,receipt?` | P8。按主机、配方摘要和步骤记录，用于中断核对 |
 
-**本机映射适配。** Mac 的 `cw-dev-env` 先取 `CW_ENV_FILE`，未指定时使用 `~/.config/cw-dev/cw-env.json`。配置和 Skill 根通过软链指向外置盘。P2 优先复用这套逻辑键，Gateway 持有映射关系、模板修订和脱敏状态，本机提供实际值。
+**P2 实现边界。** 固定所有者在个人中心维护本人已获批独占主机，每个账号、主机、项目和工作区组合唯一，默认项按账号、主机和项目限制为至多一个。Gateway 随机生成稳定实例 ID。模板、主机或实例变化使相关环境修订递增。共享模板修改须覆盖所有关联主机的当前授权。五分钟、离线、Gateway 重启和修订失配均使旧观测失效，恢复联络后须逐实例重新探测。撤权即时收回访问。分支和版本文件等证据须一致，结束复核发生漂移时丢弃旧样本。分析要求卷、路径、工作区、Git、仓库、版本、分支和工作树全部核实。测试再核对解释器、Task 和模板前置项。交付再要求 glab、登录、完整测试证据及模板附加项。任何动作均不授权 [03](03-DSH能力发现与任务调度.md) 的 `writeCode` 或 `publishMR`。并发限制只校验配置。
+
+**本机映射适配。** P2 仅使用[显式配置的端侧映射](../../bridge/development.md#环境检测)，不自动发现配置、不展开变量、不加载 Skill。下列内容说明参考语义。 Mac 的 `cw-dev-env` 先取 `CW_ENV_FILE`，未指定时使用 `~/.config/cw-dev/cw-env.json`。配置和 Skill 根通过软链指向外置盘。P2 优先复用这套逻辑键，Gateway 持有映射关系、模板修订和脱敏状态，本机提供实际值。
 
 - 按已授权的 `projectId` 将 `project.*` 绑定到 `projects.<id>.*`。例如 `kingeye-v5.root` 指向 5.x 主仓库。`branch`、`version` 仅作预期值。`depTool`、`pythonVersion`、`pythonArch` 按实际解释器复核。`envFiles` 只核对存在性，`testCommand` 与 `services` 仅匹配受信任入口，不远程执行任意配置字符串。
 - `cw_env.py project` 可用 Git 公共目录识别 Worktree。实际工作树路径与主仓库根分开，解析器在独立解释器缺失时可能回落主仓库，受管测试仍须验证隔离。`workspace.worktreeRoot` 可由项目覆盖，`stateRoot`、`reportsRoot` 留在主机。`knowledge.vaultRoot` 必须与获准库一致。
@@ -50,7 +52,7 @@ projectId: kingeye-v4
 versionFamily: 4.5.x
 requirements:
   inspect: [git, repoIdentity, versionMatch]
-  test: [project.python, poetry, go-task, privateDependencies, testConfig, testDb]
+  test: [python, poetry, task, privateDependencies, testConfig, testDb]
   deliver: [gitlabAuth, glab, suiteEvidence]
 ```
 
@@ -119,12 +121,12 @@ P2 **32 人时**。模板与映射 6，探针 8，配置页 6，跨平台资源�
 
 ## 接口文档
 
-拟新增 `POST /api/v1/resources/environments/{操作}`，身份、摘要与修订遵守 [00](00-总体架构与产品设计.md)。
+P2 按 Web、Bridge、Bot 节点分通道，见[环境检测协议](../../shared/protocol.md#环境检测)。`platform_environment_operations` 按主体、操作和操作号保存请求摘要及回执。P8 仍为设计。
 
 | 操作 | 输入 → 输出 | 失败处理 |
 | --- | --- | --- |
-| `save` | `template,hostId,instance,roots → environmentRevision` | 外部根未授权或同项目多默认时拒绝 |
-| `plan`、`report` | `plan(hostId,sinceRevision) → signedConfig`，`report(instanceId,probe) → revision` | 旧检测不得覆盖新配置 |
+| `save` | `kind,value,expectedRevision,operationId → id,revision` | 外部根未授权或同项目多默认时拒绝 |
+| `plan`、`report` | `plan(cursor?) → items,nextCursor?`，`report(instanceId,expectedRevision,configDigest,probeSeq,operationId,probe) → revision,probeSeq` | 旧检测不得覆盖新配置 |
 | `list` | `hostId?,projectId? → items` | 摘要仅包含可见的项目和动作 |
 | `prepare`、`apply`、`status` | `prepare(instanceId,recipeId) → runId,steps,recipeDigest`，`apply(runId,recipeDigest,approvalId) → state`，`status(runId) → state,step,receipt?` | P8，重复提交不重复初始化，配方变化重新预览 |
 

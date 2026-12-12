@@ -1,4 +1,4 @@
-import { type BotDshGrantRequest, type BotDshHostGrant, type BotDshHostGrantView, type BotDshHostSummary, type BotDshHostsDirectory, type BotDshLeaseRequest, type PlatformSigned } from '@dsh-mobile/protocol';
+import { type BotDshAuthEpoch, type BotDshGrantRequest, type BotDshHostGrant, type BotDshHostGrantView, type BotDshHostSummary, type BotDshHostsDirectory, type BotDshLeaseRequest, type HostPolicySnapshot, type PlatformSigned } from '@dsh-mobile/protocol';
 import { type ControlStore } from './platform-control-helpers.ts';
 import { type BusinessEndpoint } from './platform-fixed-domain.ts';
 type Projection = (now: number, id: string, restrictive: boolean) => void;
@@ -8,6 +8,33 @@ type GrantScope = {
     nodeId: string;
 } | {
     accountId: string;
+};
+type GrantKey = {
+    account_id: string;
+    node_id: string;
+    host_id: string;
+};
+type GrantRow = GrantKey & {
+    status: 'enabled' | 'revoked';
+    grant_epoch: number;
+    revision: number;
+    account_epoch: number;
+    host_epoch: number;
+    membership_epoch: number;
+    node_epoch: number;
+};
+type HostAuthority = {
+    host_id: string;
+    display_name: string;
+    display_alias: string | null;
+    public_key: string;
+    account_epoch: number;
+    host_epoch: number;
+    membership_epoch: number;
+    applied_revision: number;
+    domain_id: string;
+    endpoint: string;
+    tls_spki_sha256_b64: string;
 };
 /** The per-host delegation ledger shared by the App, host control, and Bot node control planes. */
 export declare class PlatformBotDsh {
@@ -43,6 +70,12 @@ export declare class PlatformBotDsh {
     hostGrants(hostId: string): BotDshHostGrant[];
     /** Null means the node has no DSH dispatch permission; an empty list carries no host metadata. */
     nodeHosts(accountId: string, nodeId: string, now: number): BotDshHostSummary[] | null;
+    checkAppliedGrant(nodeId: string, nodeKeyFingerprint: string, input: Pick<BotDshLeaseRequest, 'accountId' | 'hostId' | 'grantEpoch'>, now: number): {
+        host: HostAuthority;
+        policy: HostPolicySnapshot;
+        authEpoch: BotDshAuthEpoch;
+        row: GrantRow;
+    };
     lease(nodeId: string, nodeKeyFingerprint: string, input: BotDshLeaseRequest, now: number): PlatformSigned<'bot-dsh-lease'>['payload'];
 }
 export {};

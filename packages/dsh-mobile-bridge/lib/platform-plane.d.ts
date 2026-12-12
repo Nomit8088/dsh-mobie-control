@@ -166,6 +166,7 @@ export declare class PlatformPlane {
     private healthy;
     constructor(options: PlatformPlaneOptions);
     createPushReporter(readyRegistrations: () => ReadonlySet<string>, pendingCurrent: (pendingId: string) => boolean, readyAccounts?: () => ReadonlySet<string>): BridgePushReporter;
+    environmentChannel(): import('./platform-environments.ts').EnvironmentChannel;
     private currentBusinessPolicy;
     /**
      * Host skill channel. `library` is personal library mode: Bridge registers no provider there, so Bot v1 prompts

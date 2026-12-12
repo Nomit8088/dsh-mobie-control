@@ -635,6 +635,20 @@ export class PlatformPlane {
         this.authorizePush(event.sessionId, recipients, readyRegistrations(), accountRecipients, readyAccounts()) });
   }
 
+  environmentChannel(): import('./platform-environments.ts').EnvironmentChannel {
+    return { transport: this.shortRequestTransport, signer: this.hostSigner, authority: () => {
+      const policy = this.currentBusinessPolicy()?.policy;
+      const keyset = this.trust.keyset;
+      if (!policy || !keyset || policy.hostId !== this.hostId || !this.claim || policy.mode !== 'exclusive'
+        || !this.domain || policy.fixedOwnerDomainId !== this.domain.domainId
+        || policy.exclusiveOwnerAccountId !== this.claim.ownerId) return;
+      const member = policy.members.find(m => m.accountId === policy.exclusiveOwnerAccountId);
+      if (member?.status !== 'enabled') return;
+      return { issuer: this.platformId, hostId: this.hostId, accountId: member.accountId, hostEpoch: policy.hostEpoch,
+        grantEpoch: member.membershipEpoch, policyRevision: policy.policyRevision, keyset, time: this.time(), verify: this.verify };
+    } };
+  }
+
   private currentBusinessPolicy(): { policy: HostPolicySnapshot; checkedAt: number } | null {
     if (this.stopped || !this.businessAvailable || this.authority.unavailable !== undefined) return null;
     const policy = this.authority.effectivePolicy();

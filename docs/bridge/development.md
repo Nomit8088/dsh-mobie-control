@@ -180,3 +180,26 @@ Bridge 在支持 `ctx.provide` 的宿主上提供 `mobileInteractions` v1 服务
 Handler 接收 actionId、校验后的 values 与 `{sessionId, deviceId, signal}`，须落实业务权限和幂等并响应取消信号。Bridge 在租约签发及调用前后核对绑定、操作权限、连接代次、本地授权和可见会话。租约有效 60 秒，handler 限时 3 秒，结果未知时由调用者核对原请求，超时取消无法回滚已发生的操作。[演示 provider](../../packages/dsh-mobile-bridge/src/plugin-interaction-demo.ts)可显式加载。
 
 `skill/list` 按 `sessionId` 返回当前会话的手动调用技能。无 Agent 的新会话草稿传 `{draft:true, workspaceId?}`，按选中的工作区目录查询技能，未分组时省略目录。旧 Bridge 仍要求 `sessionId`，命令列表和命令执行使用各自能力。
+
+## 环境检测
+
+通过 `platformEnvironmentFile` 指定宿主可读的独立 JSON 绝对路径，默认关闭。仅在平台控制开启且固定所有者授权有效时工作。不扫描个人技能目录，不自动读取 `CW_ENV_FILE`。参考 `cw-dev-env` 逻辑键，以下为需要替换占位值的脱敏样例。
+
+```json
+{
+  "roots": { "ext": { "path": "/example disk", "identity": "<根身份的64位十六进制摘要>" } },
+  "workspace": { "worktreeRoot": "/example disk/trees" },
+  "projects": {
+    "sample4": {
+      "root": "/example disk/sample4", "repoKey": "<仓库摘要>", "version": "4.5.x",
+      "runtime": "native-rosetta", "python": "/example disk/sample4/.venv/bin/python",
+      "pythonVersion": "3.6.15", "pythonArch": "x86_64", "pythonSha256": "<已核实解释器摘要>",
+      "envFiles": [".env"], "dependencyPaths": [".venv/lib/python3.6/site-packages/example"]
+    }
+  }
+}
+```
+
+`roots` 必须事先固定。用[本机辅助函数](../../packages/dsh-mobile-bridge/src/environment-probe.ts) `environmentRootIdentity` 对本人核实的目录生成身份，`environmentRepoKey` 对去凭据远端生成摘要。禁止按轮询结果自动换绑。映射文件放在项目及下载目录外，仅本人可写。`projects` 优先匹配实例 ID，再取项目 ID，项目级 `worktreeRoot` 优先于全局值。主仓库与关联 Worktree 分别注册，解释器必须位于当前工作区，Windows 用 `Scripts/python.exe`，macOS 用 `bin/python`。链接越界、同路径换盘或版本冲突阻止相关动作。
+
+[同步器](../../packages/dsh-mobile-bridge/src/platform-environments.ts)启动时及每分钟尝试一次，串行处理本机签名计划。版本核对覆盖模板、本机映射、分支中的版本段和工作区 `VERSION` 文件（最多 64 字节）。`release/5.x` 与 `4.5.2` 冲突时阻断，仅有 `4.x` 无法证实 `4.5.x`。非版本分支可用有效版本文件确认。探测结束时重新核对读取边界和内容，版本漂移时丢弃本次样本。工具可见性以宿主 PATH 为准。解释器摘要核实后只用固定隔离参数查询版本与架构。无可信摘要时保持未知。依赖路径仅提供存在性证据，不导入包。Git 通过索引、文件元数据和未跟踪清单核对修改，超过检查上限或证据不足时省略 `dirty`。默认没有测试库、容器、GitLab 登录或完整套件的可信观察器，相关项保持未知。试运行、单独 pytest 和工具存在均不能证明项目完整测试通过。停用配置不删除本地资源。[协议](../shared/protocol.md#环境检测)

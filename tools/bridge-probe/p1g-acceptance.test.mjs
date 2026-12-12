@@ -44,7 +44,7 @@ function tree(dir) {
 
 // ---- 1. mixed old clients -------------------------------------------------------------------------------------
 
-test('P1-E and P1-F Bridge builds install, roll back, stop on removal and re-acquire lost state on the v23 Gateway', async t => {
+test('P1-E and P1-F Bridge builds install, roll back, stop on removal and re-acquire lost state on the current Gateway', async t => {
   const f = await fixture(t);
   const p = publisher(f);
   const [first, second] = f.targets;
@@ -432,7 +432,7 @@ function restorePair(f, dir, paths = [f.dbPath, f.witnessPath, `${f.dbPath}.skil
   }
 }
 
-test('Gateway v23 to v22 rollback drill: the check lists v23-only records, the v22 program needs the paired backup', async t => {
+test('Gateway v24 to v22 rollback drill: the check lists v23-only records, the v22 program needs the paired backup', async t => {
   const e = await legacyModules(legacyBuild(t, P1E));
   // Phase 1: the P1-E program (schema 22) serves a release to two hosts running the current Bridge.
   const f = await fixture(t, false, { program: e.gateway });
@@ -446,7 +446,7 @@ test('Gateway v23 to v22 rollback drill: the check lists v23-only records, the v
   assert.deepEqual(rollbackCheck(f), { platform: 22, witness: 2 });
   const backup = backupPair(f);
 
-  // Phase 2: upgrade in place to the current program (v23), then a v23-only local uninstall.
+  // Phase 2: upgrade in place to the current program (v24), then a v23-only local uninstall.
   f.reopen();
   await a.h.sync();
   await p.lifecycle('remove', { skillId: one.skillId, mode: 'local', targetId: first.targetId });
@@ -454,10 +454,10 @@ test('Gateway v23 to v22 rollback drill: the check lists v23-only records, the v
   assert.equal(await body(a, 'review-commit'), undefined);
   assert.equal((await deliveryOf(p, one.skillId, first.targetId)).state, 'removed');
 
-  // Pre-rollback check on the stopped files. The P1-E program refuses v23; a DB restored without its witness is refused.
+  // Pre-rollback check on the stopped files. The P1-E program refuses v24; a DB restored without its witness is refused.
   f.close();
   const check = rollbackCheck(f);
-  assert.deepEqual(check, { platform: 23, witness: 2, retired: 0, actions: { remove: 1 },
+  assert.deepEqual(check, { platform: 24, witness: 2, retired: 0, actions: { remove: 1 },
     removals: [{ skillId: one.skillId, mode: 'local', scope: platformCanonicalJson(first) }] });
   assert.throws(() => new e.gateway.PlatformStore({ origin, dbPath: f.dbPath, witnessPath: f.witnessPath }),
     /unsupported or foreign platform SQLite schema/);

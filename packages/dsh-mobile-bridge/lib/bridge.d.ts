@@ -64,6 +64,7 @@ export declare class Bridge {
     private commandCatalog;
     private transport;
     private platformPlane;
+    private stopEnvironmentSync?;
     private stopHostSkills?;
     private readonly nas;
     private admin;

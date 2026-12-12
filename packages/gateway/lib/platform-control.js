@@ -21,9 +21,21 @@ export class PlatformControl {
     hostContacts = new Map();
     /** Personal library mode only: runs inside an applied policy ACK, so a newly eligible host gets its owner's skills. */
     skillHostApplied;
+    contactGenerations = new Map();
+    contactGeneration(hostId, now) {
+        return this.hostContact(hostId, now).contact === 'online' ? this.contactGenerations.get(hostId) : undefined;
+    }
+    // A plan needs the generation before commit. Publish it only after proof consumption succeeds.
+    prepareHostContact(hostId, now) {
+        const generation = this.contactGeneration(hostId, now) ?? platformId('contact_');
+        return { generation, commit: () => {
+                this.contactGenerations.set(hostId, generation);
+                this.hostContacts.set(hostId, Math.max(now, this.hostContacts.get(hostId) ?? now));
+            } };
+    }
     /** Record only authenticated Bridge contact, after the proof transaction commits. */
     noteHostContact(hostId, now) {
-        this.hostContacts.set(hostId, Math.max(now, this.hostContacts.get(hostId) ?? now));
+        this.prepareHostContact(hostId, now).commit();
     }
     constructor(store, fixture, policySigningDeadline = () => Infinity, onPhoneChanged) {
         this.store = store;

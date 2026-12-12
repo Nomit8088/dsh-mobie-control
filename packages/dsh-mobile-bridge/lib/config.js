@@ -135,6 +135,7 @@ export const Config = z.object({
      */
     platformControlEnabled: z.boolean().default(true),
     platformPushEnabled: z.boolean().default(false),
+    platformEnvironmentFile: z.string(),
     platformSkillRoot: z.string(),
     /** Opt in to editable copies under `platformSkillRoot/workspace` whose changes are uploaded as candidates. */
     platformSkillEditEnabled: z.boolean().default(false),

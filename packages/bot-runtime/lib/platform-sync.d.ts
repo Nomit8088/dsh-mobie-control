@@ -1,5 +1,5 @@
 import { type BotDshLeaseRequest, type BotDescriptor, type BotNodeCapabilitiesReport, type BotNodeControlPollResponse, type BotNodeRegisterResponse, type BotNodeReportResponse, type BotNodeUsageReportResponse, type BotPushEventRequest, type BotPushEventResponse, type PlatformTime, type TrustKeyset } from "@dsh-mobile/protocol";
-import { type BotAdmissionController, type Ed25519KeyPair, type PolicyApplyDiff } from "./admission.ts";
+import { type BotAdmissionController, type BotSessionActor, type Ed25519KeyPair, type PolicyApplyDiff } from "./admission.ts";
 import type { BotRuntimeConfig } from "./config.ts";
 import { type BotLedger, type PersonalBotDefinition } from "./ledger.ts";
 import type { BotModelCatalogManager } from "./model-catalog.ts";
@@ -83,6 +83,8 @@ export declare class BotPlatformSync {
     syncTrustedTime(signal?: AbortSignal): Promise<PlatformTime>;
     bootstrapTrust(signal?: AbortSignal): Promise<void>;
     private authenticatedNodeRequest;
+    /** Read only Gateway observations. No host connection, dispatch lease or cached fallback. */
+    listEnvironments(session: BotSessionActor, input: unknown, signal: AbortSignal): Promise<import("@dsh-mobile/protocol").EnvironmentSummaryList>;
     issueDshLease(body: BotDshLeaseRequest, signal: AbortSignal): Promise<{
         schemaVersion: 1;
         purpose: "bot-dsh-lease";

@@ -1,3 +1,4 @@
+import { environmentSigningBytes } from '@dsh-mobile/protocol';
 import { createPublicKey, sign, verify } from 'node:crypto';
 import { BOT_PERSONAL_COMMAND_LIFETIME_MS, PLATFORM_CHALLENGE_LIFETIME_MS, authorizeTrustKey, botCanonicalJson, botPersonalCommandSigningBytes, botSignedLifetime, botSigningBytes, parseBotSigned, parsePlatformSigned, platformCanonicalJson, platformSignedLifetime, platformSigningBytes, trustDomainOf, verifyPlatformSigned, skillSigningBytes, verifySkillDelivery, verifySkillRelease, } from '@dsh-mobile/protocol';
 import { requirePlatform, sha256 } from "./platform-common.js";
@@ -44,6 +45,16 @@ export class PlatformSigning {
         const domain = trustDomainOf(purpose);
         requirePlatform(domain, 'request/invalid');
         return domain;
+    }
+    signEnvironment(payload) {
+        return this.store.transaction(now => {
+            requirePlatform(payload.issuedAt === now);
+            const purpose = 'host-environment-config';
+            const key = this.trust.signingKey('dsh', now, payload, purpose);
+            this.selfCheck(key.kid, purpose, payload, now);
+            const unsigned = { schemaVersion: 1, issuer: this.store.issuer, kid: key.kid, purpose, payload };
+            return { ...unsigned, signature: sign(null, environmentSigningBytes(unsigned), key.privateKey).toString('base64url') };
+        });
     }
     signSkill(body) {
         return this.store.transaction(now => {

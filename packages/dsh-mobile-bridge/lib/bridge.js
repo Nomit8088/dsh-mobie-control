@@ -54,6 +54,7 @@ import { MobileTransport } from "./transport.js";
 import { botDshEndpointFor, BotDshTransport } from "./bot-dsh-transport.js";
 import { sha256Hex } from "./platform-http.js";
 import { PlatformPlane } from "./platform-plane.js";
+import { startEnvironmentSync } from "./platform-environments.js";
 import { startHostSkills } from "./platform-skills.js";
 import { resolveSkillLibraryConfig, startHostLibrary } from "./platform-skill-library.js";
 import { PlatformNasFiles } from "./platform-nas.js";
@@ -142,6 +143,7 @@ export class Bridge {
     commandCatalog;
     transport;
     platformPlane;
+    stopEnvironmentSync;
     stopHostSkills;
     nas;
     admin;
@@ -550,6 +552,9 @@ export class Bridge {
         this.pending = pending;
         const platformPlane = await this.startPlatformPlane();
         this.platformPlane = platformPlane;
+        if (platformPlane && this.config.platformControlEnabled !== false && this.config.platformEnvironmentFile) {
+            this.stopEnvironmentSync = startEnvironmentSync(platformPlane.environmentChannel(), this.config.platformEnvironmentFile, id => this.requireWorkspaces().pathFor(id));
+        }
         // Personal library mode replaces the provider and the edit copies. Off: the original path below, unchanged.
         const skillLibrary = platformPlane && this.config.platformControlEnabled !== false
             ? resolveSkillLibraryConfig(this.config, (level, message) => this.log(level, message)) : undefined;
@@ -2188,6 +2193,7 @@ export class Bridge {
         this.notifications?.dispose();
         this.pendingFreshness?.disconnect();
         this.push?.dispose();
+        const environmentsStopped = this.stopEnvironmentSync?.();
         const skillsStopped = this.stopHostSkills?.().catch(() => undefined);
         this.deviceControl?.dispose();
         this.pending?.dispose();
@@ -2196,6 +2202,7 @@ export class Bridge {
         // (3) flush/drain the platform plane: an in-flight durable commit/ACK round
         // finishes and the authority file is fsynced per commit (nothing buffered),
         // then (4) the listeners/transport are closed last.
+        await environmentsStopped;
         await skillsStopped;
         await this.platformPlane?.stop().catch(() => undefined);
         this.platformPlane = undefined;

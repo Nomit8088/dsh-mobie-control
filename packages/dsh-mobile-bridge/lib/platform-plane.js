@@ -581,6 +581,21 @@ export class PlatformPlane {
             currentPolicyRevision: () => this.currentBusinessPolicy()?.policy.policyRevision ?? null,
             authorize: (event, recipients, accountRecipients) => this.authorizePush(event.sessionId, recipients, readyRegistrations(), accountRecipients, readyAccounts()) });
     }
+    environmentChannel() {
+        return { transport: this.shortRequestTransport, signer: this.hostSigner, authority: () => {
+                const policy = this.currentBusinessPolicy()?.policy;
+                const keyset = this.trust.keyset;
+                if (!policy || !keyset || policy.hostId !== this.hostId || !this.claim || policy.mode !== 'exclusive'
+                    || !this.domain || policy.fixedOwnerDomainId !== this.domain.domainId
+                    || policy.exclusiveOwnerAccountId !== this.claim.ownerId)
+                    return;
+                const member = policy.members.find(m => m.accountId === policy.exclusiveOwnerAccountId);
+                if (member?.status !== 'enabled')
+                    return;
+                return { issuer: this.platformId, hostId: this.hostId, accountId: member.accountId, hostEpoch: policy.hostEpoch,
+                    grantEpoch: member.membershipEpoch, policyRevision: policy.policyRevision, keyset, time: this.time(), verify: this.verify };
+            } };
+    }
     currentBusinessPolicy() {
         if (this.stopped || !this.businessAvailable || this.authority.unavailable !== undefined)
             return null;

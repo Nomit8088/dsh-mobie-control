@@ -236,3 +236,7 @@ Gateway SQLite schema 19 在 18 的基础上增加 `platform_bot_groups`、`plat
 所有 App 路径需要当前登录、获批登记与设备签名。群主的定址写入按 `expectedRevision` 比较后提交，冲突返回 `revision/conflict`。群、成员和邀请变化在 Gateway 事务中更新并记审计。邀请使用 256 位随机令牌、默认有效 24 小时、最多使用 20 次。库中只存令牌的 SHA-256，已入群成员再次提交同一邀请不会重复计次。被移出的账号只能用移出后签发的新邀请重新加入，判断依据为群写修订，即使两次操作发生在同一毫秒也能区分先后。控制面按邀请和当前群成员工作，成员显示名取自 Gateway 资料。节点暂时不可用时，群主仍可从控制面管理已有群并解散。群作用域不授予个人 Bot 访问权限。[Gateway 实现](../../packages/gateway/src/platform-bot-groups.ts)
 
 支持的节点从签名 `BotNodePolicySnapshot.sharedGroups` 读取 `{groupId, ownerAccountId, title, groupEpoch, membershipRevision, members, botIds}`，成员带 `accountId`、角色、显示名、账号代次与成员代次。非空群清单在控制轮询中每 10 秒续签，授权有效期由签名 `sharedGroupsExpiresAt` 独立限制到 25 秒。常规 Bot 策略保留自身有效期。节点正常轮询收到限制修订后即时停用旧权限，失联时等群授权到期关闭。退群、移出、解散、账号禁用、收回权限及群内 Bot 去除会入队限制策略。已接收且清单为空的权威快照也会触发节点清理。签名策略受总字节预算限制，超过预算的建群或加入会拒绝并回滚。限制操作在基础策略仍可签发时可以先提交省略群扩展的签名策略，暂停群访问，直到完整群清单可重新签发。[数据面协议](protocol.md#多人协作群数据面)
+
+## 个人研发环境
+
+[个人中心](../../packages/gateway/src/platform-environment-web.ts)的 `/me/environments` 按账号隔离模板和主机配置。[Gateway 服务](../../packages/gateway/src/platform-environments.ts)通过[独立通道](protocol.md#环境检测)下发配置，按实例保存最近观测和操作回执。主机、模板或实例更新在同一事务内递增受影响的环境修订并作废在途计划。Gateway 将计划和观测绑定到本次连续联络。联络间隔达到 60 秒或 Gateway 重启后，旧计划不得首次上报，旧观测仅本人可参考，Bot 获得未知状态。普通联络或原回执对账不会恢复就绪，须逐实例获取新计划并重新上报。管理台按主机联络期限和五分钟观测上限中较早者过期。

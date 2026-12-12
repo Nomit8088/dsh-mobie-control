@@ -52,3 +52,7 @@ NAS 读取走当前 `mobile/v3` 业务连接。Gateway 保存共享目录、账�
 | `tools/docs`、`tools/release` | 仓库检查、独立版本和 APK 清单签署 |
 
 开发联调使用独立端口和数据目录。实际环境的验证范围见[现状表](feature-matrix.md)。
+
+## 研发环境职责
+
+Gateway 维护[本人配置、授权和观测](platform.md#个人研发环境)。Bridge 用[本机映射](../bridge/development.md#环境检测)和宿主的只读工作区注册表核对实际资源。Bot Runtime 仅投影[已授权摘要](../bot/architecture.md#环境摘要)。App、现有技能分发与任务执行链路不依赖此能力。

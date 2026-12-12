@@ -64,6 +64,8 @@ export interface BridgeConfig {
   platformControlEnabled?: boolean;
   /** Opt in to sending independently delivered live alerts to this same platform. */
   platformPushEnabled?: boolean;
+  /** Explicit opt-in. Existing local allowlist of pinned roots and projects. */
+  platformEnvironmentFile?: string;
   /** Explicit opt-in. Existing absolute managed root outside every DSH discovery directory. */
   platformSkillRoot?: string;
   /** Explicit opt-in. Watches only `platformSkillRoot/workspace` and uploads changed copies as candidates. */

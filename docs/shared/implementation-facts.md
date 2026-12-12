@@ -45,3 +45,7 @@ Host approval / question 服务负责 pending 仲裁，Bridge 通过宿主内部
 - 文件附件经宿主 `fileUploads` 的流式接口生成 receipt，绑定 Agent 与 Session 后作为 prompt 文件 part 使用。图片 part、上传 receipt、宿主历史图片引用、`present` 交付物坐标各自应用其作用域。历史读取核对持久会话引用，交付物定位到实际事件和索引。见[业务协议](protocol.md)。
 - 固定 owner 需要实际加载的 provider、原物理历史目录、稳定域标识和当前 checkpoint。Cordis `4.0.x` 的服务实现记录直接给出所属 `fiber`，`4.1.x` 改为 `ctx.fiber`；provider 同时接受两种形态，仍要求归属为其挂载的 JSONL 子 fiber。旧宿主 `list()` 不返回 `location` 时按后端 `locate()` 补齐绝对产物路径再交给目录扫描；无法解析的行保持未匹配并阻断。物理域身份取 inode 与创建时间，不含会随挂载变化的 `st_dev`；旧记录在挂载号区间内核对同一 inode/创建时间后沿用原域 ID。受控组合的注册或进程测试仅覆盖其运行环境。共享、转换和跨写者恢复需要对应独立运行证据。[平台准入](platform.md#生产准入与验收)
 - 平台历史目录扫描只认日志代次 `session[.v3|.v4].jsonl[.zstd]` 和普通 `session.lock` 租约文件（`0.2.2` POSIX，后者不计入计数与指纹）；只有 `session.lock` 无日志仍按 `no-artifact` 阻断，别名/链接按 `aliased-artifact` 阻断。见[目录扫描](../../packages/dsh-mobile-bridge/src/platform-domain-catalog.ts)。
+
+## 环境检测验证边界
+
+基线 `8c35abb`。`pnpm verify` 包含[端侧临时 Git 样本](../../packages/dsh-mobile-bridge/test/environment-probe.test.mjs)、[独立 SQLite 与 HTTPS 验证](../../packages/gateway/test/platform-environments.test.mjs)、Chromium 合成响应交互和 Bot 本地测试。Windows `Scripts`、macOS `bin`、Rosetta、包管理器与认证为隔离样本。安装版 DSH、个人技能目录、双机实联和真实项目套件未在 P2 验证。

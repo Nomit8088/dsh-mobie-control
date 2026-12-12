@@ -12,6 +12,7 @@ import { consoleRelationships, relationshipControlPath, relationshipsPath } from
 import { consoleAccountBots } from './platform-console-personal-bots.ts';
 import { consoleBots } from './platform-console-bots.ts';
 import { consoleSkills } from './platform-console-skills.ts';
+import { environmentPage, renderEnvironmentPage } from './platform-environment-web.ts';
 import { consoleNasDirectory } from './platform-console-nas.ts';
 import { PlatformBots, type SetAccountBotPolicyInput } from './platform-bots.ts';
 import { adminBotGroupDissolvePath, consoleBotGroupDissolvePath } from './platform-bot-groups.ts';
@@ -269,7 +270,8 @@ export class PlatformWeb {
             ['最终到期时间', time(session.absolute_expires_at)], ...(session.device_key_fingerprint ? [['手机指纹', code(session.device_key_fingerprint)] as [string, string]] : [])]);
         }), '暂无登录会话。')}</details>`;
         const instances = this.control.consoleHosts(accountId, now).map(view => ({ view, access: this.control.consoleHostAccess(accountId, view) }));
-        return consolePersonal(context, logins + personalAccess(accountId, this.control.consolePhones(accountId), instances, this.appVersions(accountId)) + accountResources(accountId, this.resources.list(accountId),
+        return consolePersonal(context, `<section><h2>研发环境</h2><p>管理项目模板、电脑映射和检测结果。</p><a class="button" href="${environmentPage}">管理我的环境</a></section>`
+          + logins + personalAccess(accountId, this.control.consolePhones(accountId), instances, this.appVersions(accountId)) + accountResources(accountId, this.resources.list(accountId),
           new Map(instances.map(({ view }) => [view.host.hostId, view.displayName])), false), profileError);
       }
 
@@ -796,7 +798,7 @@ export class PlatformWeb {
       || sectionReceiptDetail.test(path) || nasSavedPage.test(path) || botsRouteDetail.test(path)
       || relationshipDetail.test(path);
     const groupDissolve = path === adminBotGroupDissolvePath || path === consoleBotGroupDissolvePath;
-    const known = adminPage || groupDissolve || webhookPage || webhookFormAction || path === PLATFORM_WEB_WEBHOOKS_PATH || webhookApi !== null
+    const known = path === environmentPage || adminPage || groupDissolve || webhookPage || webhookFormAction || path === PLATFORM_WEB_WEBHOOKS_PATH || webhookApi !== null
       || path === CONSOLE_ROUTES.me || path === '/' || path === '/api/v1/me' || path === '/api/v1/me/instances' || path === '/api/v1/me/registrations'
       || path === CONSOLE_ROUTES.logout || path === '/api/v1/auth/logout' || path === CONSOLE_ROUTES.changePassword || path === '/api/v1/me/password'
       || path === CONSOLE_ROUTES.changeProfile || path === PLATFORM_WEB_PROFILE_PATH
@@ -805,7 +807,7 @@ export class PlatformWeb {
       || ['/api/v1/admin/instances', '/api/v1/admin/registrations', '/api/v1/admin/bot-nodes', '/api/v1/admin/bot-operations', '/api/v1/admin/audit', '/admin/control', '/api/v1/admin/control-operations', relationshipControlPath].includes(path);
     if (!known) return false;
     const session = cookie(req, sessionCookie);
-    if (method === 'GET' && (path === '/' || path === CONSOLE_ROUTES.me || webhookPage || adminPage)
+    if (method === 'GET' && (path === '/' || path === CONSOLE_ROUTES.me || path === environmentPage || webhookPage || adminPage)
       && (!session || !this.auth.webPrincipal(session, false))) { this.redirect(res, CONSOLE_ROUTES.login); return true; }
     requirePlatform(session, 'auth/invalid');
     const csrf = webCsrf(session);
@@ -822,7 +824,8 @@ export class PlatformWeb {
     const adminPath = adminPage || groupDissolve || /^\/(?:api\/v1\/)?admin\//.test(path);
     if (adminPath) requirePlatform(actor.account.role === 'admin', 'permission/denied');
     if (method === 'GET') {
-      if (webhookPage) htmlResponse(res, 200, this.renderWebhooksPage(context, webhookEdit?.[1]));
+      if (path === environmentPage) renderEnvironmentPage(res, context);
+      else if (webhookPage) htmlResponse(res, 200, this.renderWebhooksPage(context, webhookEdit?.[1]));
       else if (path === PLATFORM_WEB_WEBHOOKS_PATH) jsonResponse(res, 200, this.webhooks.list(accountId));
       else if (path === CONSOLE_ROUTES.skills) htmlResponse(res, 200, consoleSkills(context, this.skillLibrary));
       else if (path === CONSOLE_ROUTES.trust) {

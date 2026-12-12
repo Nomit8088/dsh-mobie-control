@@ -222,7 +222,7 @@ export class PlatformBotDsh {
             return [{ ...display(host), grantEpoch: row.grant_epoch, tailnetEndpoint: host.endpoint, tlsSpkiSha256B64: host.tls_spki_sha256_b64 }];
         });
     }
-    lease(nodeId, nodeKeyFingerprint, input, now) {
+    checkAppliedGrant(nodeId, nodeKeyFingerprint, input, now) {
         const node = this.node(input.accountId);
         const row = this.grant(input.accountId, nodeId, input.hostId);
         const [host] = this.hosts(input.accountId, input.hostId);
@@ -236,6 +236,10 @@ export class PlatformBotDsh {
         requirePlatform(policy && policy.botHostGrants?.some(grant => grant.accountId === input.accountId && grant.nodeId === nodeId
             && grant.nodePublicKey === node.public_key && grant.nodeKeyFingerprint === nodeKeyFingerprint
             && grant.grantEpoch === row.grant_epoch && platformCanonicalJson(grant.authEpoch) === platformCanonicalJson(authEpoch)), 'permission/denied');
+        return { host, policy, authEpoch, row };
+    }
+    lease(nodeId, nodeKeyFingerprint, input, now) {
+        const { host, policy, authEpoch, row } = this.checkAppliedGrant(nodeId, nodeKeyFingerprint, input, now);
         return { schemaVersion: 1, leaseId: platformId('lease_'), accountId: input.accountId, nodeId, nodeKeyFingerprint,
             hostId: input.hostId, hostPublicKey: host.public_key, authEpoch, botHostGrantEpoch: row.grant_epoch,
             issuedAt: now, expiresAt: Math.min(now + BOT_DSH_LEASE_MAX_MS, policy.expiresAt) };

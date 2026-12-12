@@ -431,6 +431,10 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
     skillManager: skills,
     appConnections,
     dshDispatch,
+    listEnvironments: (session, filter, signal) => {
+      if (!platformSyncRef) throw new BotError("capability/unavailable");
+      return platformSyncRef.listEnvironments(session, filter, signal);
+    },
     scheduledGoogle: google,
     scheduledMail: mail,
     configuredSkillConnectors,
