@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- 落地 U5 受管任务生产发送与只读对账调用方：新增独立可选能力位 `bot/v1/tasks-execute`（对应 `context.tasksExecute: true`）、客户端显式 RPC `bot/task/send` 与 `bot/task/status`、`createDshTaskLookup` 摘要查证与可选 `dshDispatch.taskActions`（写开关 `dshDispatch.taskWrites` 维持默认关闭，开启后通过 `BotDshDispatch.trackTaskOperation` 在策略变更/撤权时立即中止在途 TLS 调用并保留 `duringFirstCall` / `duringStatusCheck` 待查证锁）。
+
+- 首次发送也复核原文及目录快照，采用绑定须匹配原创建回执。首次调用尚未返回时仍能核对原请求，同时阻止新上下文覆盖在途命令。
+
+- 显式重试和独立查证统一复核来源、目录与到期时间。绑定查证中断后禁止仅凭缓存继续首发。历史命令缺少原始元数据或回执不一致时保留阻断。
+
+- 节点新增内部原命令查证入口。绑定丢响应后可以单独保存原回执，查证不会认领会话或提交首条消息。绑定和消息共用中断保护。
+
 - 其他任务不能直接追加已被拒绝并保存限制的消息。本人可重新预览并确认合法的历史引用。受管命令仅允许主线程调用，同进程的其他模块实例无法替换活动查询。
 
 - 选择或清单答复校验失败后，已核实的权限限制仍生效。原命令查询期间保留对账入口，中断后允许本人继续只读核对。

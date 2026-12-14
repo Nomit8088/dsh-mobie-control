@@ -63,6 +63,20 @@
 
 ## 多端智能调度验证范围
 
+2026-12-14，P3 第九轮按决策调整（单人全原生能力、Gateway 统一技能库、方案一零改 DSH 源码）在隔离副本落地生产代码并完成全栈验证：在 Bridge 插件内新增 [CordisTaskHost](../../packages/dsh-mobile-bridge/src/task-cordis-host.ts)（基于现用 DSH `0.2.2-rc.4` 公开 Cordis API 实现真实持久化、U1/P0-05 原生崩溃收尾与按根隔离、U2 35 秒单调执行租约止损、逐根撤权与 1 秒重试、目录发现与原生会话续接，开放全量原生能力），并在 `BridgeConfig` 挂载默认关闭的 `platformTaskDiscoveryEnabled` / `platformTaskWritesEnabled`（保持 D2 v1/v2 互斥）；在共享协议与 Bot Runtime 落地 U5 生产发送调用方（新增独立可选能力位 `bot/v1/tasks-execute`、`bot/task/send`、`bot/task/status`、`createDshTaskLookup` 与可选 `dshDispatch.taskActions`，写开关仍默认关闭），通过 `BotDshDispatch.trackTaskOperation` 在策略变更/撤权时立即中止在途 TLS 调用并保留待查证锁；端到端链路直连未修改的 DSH `0.2.2-rc.4` `JsonlSessionPersistence` 与 `Session` 验证所有原生落盘及崩溃收尾事件合法。真实账号/设备/Tailnet/多宿主联调与移动端 UI 仍待真实环境验收。[Bridge Cordis 适配器测试](../../packages/dsh-mobile-bridge/test/task-cordis-host.test.mjs) · [U5 发送 RPC 测试](../../packages/bot-runtime/test/task-send-rpc.test.mjs)
+
+2026-12-14，P3 第八轮在隔离副本处理未决问题并补齐链路验收：只入队未开回合中断映射为不带 `turnId` 但带取消事件递增 `sourceSeq` 的 `cancelled` 终态，解除 `accepted`/`queued` 阻塞并允许 `detach`；宿主启动恢复按根隔离错误；隔离宿主引入锚定最近控制面成功轮询 35 秒的短执行租约与续期，实测断联超 60 秒时宿主在 35 秒内自主停机；大载荷只读 `task/status` 改走摘要查证零分片重传；分片缓冲改用可信时间加单调时钟、独立超时回收并在撤权时立即清除；生产任务源补齐同步 `matchesSnapshot`，`DSH_TASK_WRITE_METHODS` 纳入 `task/context/put`（生产发送调用方仍只出设计未接入）；在节点、Bridge 与接入 `TaskOrigin` 门控的隔离宿主层补齐 `03-1`、`03-2`、`03-3`、`03-场景-1/2/3` 自动化验证（真实安装版 DSH 来源门控与纯 App 界面交互仍未覆盖）。[分片路由测试](../../packages/dsh-mobile-bridge/test/task-route.test.mjs) · [发现开关测试](../../packages/bot-runtime/test/dsh-dispatch-tasks.test.mjs) · [节点调用测试](../../packages/bot-runtime/test/dsh-task-call.test.mjs)
+
+2026-12-13，P3 第七轮在隔离副本补充四项验证。宿主重启后，已开始的回合用原生 `interrupted` 收尾，并返回 `failed`。只入队的输入会被取消，状态保持 `unknown`。约 900 KiB 的正文经真实租约分片上传，正文摘要与原文一致。节点生产发现路径开启 `dshDispatch.taskWrites` 后完成一轮，关闭时宿主零效果。改用 Bridge 真实控制循环后，连通状态下从撤权到宿主撤权约 0.7 秒。断联约 25 秒时，宿主撤权约 31 秒后才确认。[分片路由测试](../../packages/dsh-mobile-bridge/test/task-route.test.mjs) · [发现开关测试](../../packages/bot-runtime/test/dsh-dispatch-tasks.test.mjs)
+
+2026-12-13，P3 第六轮在 macOS 隔离副本串联节点任务服务、本机回环上的真实 Gateway 租约、TLS 回环 Bridge 写路由和独立宿主进程。同一会话三轮追加的终态序号分别为 7、20、28。覆盖丢失回执后的只读对账、重放原帧、载荷篡改、跨任务复用、模型或工具等待期间撤权、撤权投递失败重试、宿主强杀与策略推进。宿主使用离线模型和工具，节点调度仍保持 `enforceableActions` 为空，插件入口未开启写路由。[Bridge 路由测试](../../packages/dsh-mobile-bridge/test/task-route.test.mjs) · [节点调用测试](../../packages/bot-runtime/test/dsh-task-call.test.mjs)
+
+2026-12-13，P3 第三轮在 macOS 隔离副本验证[只读历史原型](../../tools/bridge-probe/task-history.mjs)。版本 4 独占根会话须有外部可信创建坐标、全部输入坐标和物理快照摘要。默认逐步核对助手消息、成功的串行文本工具结果与手动整段压缩，保留压缩前的终态序号。缺少助手消息、输入混杂、继承、未知事件或终态不完整时返回未知。仅旧测试夹具显式使用 `syntheticFixture`，禁止用于真实查证或订阅。重接时从最新快照向前分页，核对物理前缀后只提供事件序号提示。运行 `node --test tools/bridge-probe/task-history.test.mjs` 可复核[解析与通知测试](../../tools/bridge-probe/task-history.test.mjs)。未接入线上查询、持久通知或回执更新。
+
+2026-12-13，P3 D2 基于 `f8caf12` 加第六轮及 D1 快照，在 macOS 独立副本验证[两进程争用、撤权和进程退出](../../packages/dsh-mobile-bridge/test/task-commit.test.mjs)，并用[两端临时库](../../tools/bridge-probe/task-commit.test.mjs)验证先后丢失绑定及消息回执后的只读核对。节点覆盖重试竞态、同步快照与异常历史。使用合成来源和临时签名密钥，未验证真实宿主效果点、真机及部署。
+
+2026-12-13，P3 D1 基于 `f8caf12` 加第六轮快照，在独立副本使用临时 SQLite、合成来源和模拟查询验证[节点原命令查证](../../packages/bot-runtime/test/task-service.test.mjs)。覆盖丢响应、查证期间撤权、并发排斥、子进程退出及显式续发。真实宿主证据、历史端点和真机仍待验证。
+
 2026-12-13，P3 第六轮基于 `f8caf12` 在隔离副本用合成来源、临时双端 SQLite 和模拟宿主核对[任务来源和并发查询](../../packages/bot-runtime/test/task-service.test.mjs)。覆盖被拒消息的跨任务直接追加、本人重新确认、旧库限制、双连接竞争、Worker 拒绝及同进程不同模块实例。双端查证原命令完成后显式续发，各投一次。未验证真实宿主、安装版或真机。
 
 2026-12-13，P3 第五轮在 `f8caf12` 隔离副本使用合成来源、临时 SQLite 和模拟宿主验证[任务回归](../../packages/bot-runtime/test/task-service.test.mjs)。覆盖选项和清单答复被拒后的禁写、已纳入上下文的限制隔离、查询与上下文变更的两种顺序、双连接写入、子进程中断和原命令恢复。未验证真实宿主和真机。

@@ -9,6 +9,12 @@
 3. **单写者约束**：`ledger.sqlite` 与 `mastra.sqlite` 均使用本地 SQLite WAL，同一数据卷严禁多副本并发写入（`replicas: 1`）。
 4. **零敏感信息外泄**：Bot 系统提示词（`systemPrompt`）与模型供应商 API Key 仅存放于 Bot 节点本地 `/etc/cetus-bot/` 与本地环境变量中，绝不上传至 Gateway。
 
+## DSH 任务派发的前置条件与排障
+
+1. 在节点的 `bots.json` 手工配置 `skills.managedSpaces`，按[受管技能](../../docs/bot/architecture.md#受管技能)填写测试账号、个人 Bot、空间和资源列表。Gateway 不会自动下发这个映射。检查平台同步和目标宿主授权，只有经批准的写入环境才开启节点 `dshDispatch.taskWrites` 和 Bridge 的 `platformTaskWritesEnabled`。
+2. App 握手须声明 `bot/v1/core`、`bot/v1/threads`、`bot/v1/skills`、`bot/v1/managed-skills`、`bot/v1/dsh-dispatch` 和 `bot/v1/tasks`，执行还需 `bot/v1/tasks-execute`。在 `bot/accepted` 核实协商结果。通过 `bot/dsh/connection` 的 `toggle` 打开连接后再 resolve。任务能力缺失时先查空间映射和能力位，`permission/denied` 时核实开关和授权，勿自动重投写入。
+3. 遇到 `dsh/unavailable` 时，从容器内多次计时解析 Gateway 域名，例如 `docker compose exec bot-runtime node -e "console.time('dns');require('node:dns').lookup('www.timonstack.cloud',e=>{console.timeEnd('dns');if(e)throw e})"`。Colima 下失效的首选 DNS 可能让每次查询耗时约 4 秒，耗尽 `taskAuthority` 的 4 秒预算。选择本网络允许且可达的解析器，通过 Compose 覆盖文件配置服务的 `dns`。重建时始终带上该覆盖文件，复测解析和任务发现。只用基础编排重建会丢失覆盖。
+
 ## 首次部署步骤
 
 1. **准备配置目录（宿主机）**：
