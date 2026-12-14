@@ -225,9 +225,28 @@ export interface BotDshRelayConfig {
   readonly authTokenFile: string;
 }
 
+import { taskAction, type TaskAction } from "./task-context.ts";
+
 export interface BotDshDispatchConfig {
   readonly enabled: boolean;
   readonly mode?: "direct" | "relay";
+  /** Opt-in managed task execution switch (defaults to off). Gates `bot/v1/tasks-execute`, `bot/task/send`, `bot/task/status`, and host write actions. */
+  readonly taskWrites?: boolean;
+  /** Optional explicit task action allowlist. When omitted and `taskWrites` is enabled, defaults to all 5 native DSH actions per single-user decision D8. */
+  readonly taskActions?: readonly TaskAction[];
+}
+
+export const ALL_DSH_TASK_ACTIONS: readonly TaskAction[] = ["discuss", "inspect", "test", "writeCode", "publishMR"];
+
+/** Task writes stay off unless dispatch is enabled and the node configuration sets exactly true. */
+export function dshTaskWritesEnabled(config: Pick<BotRuntimeConfig, "dshDispatch">): boolean {
+  return config.dshDispatch?.enabled === true && config.dshDispatch.taskWrites === true;
+}
+
+/** Resolve configured task actions for `BotDshDispatch` (returns explicit list or all 5 actions under D8 when `taskWrites` is enabled). */
+export function dshTaskActions(config: Pick<BotRuntimeConfig, "dshDispatch">): readonly TaskAction[] {
+  if (config.dshDispatch?.taskActions?.length) return [...config.dshDispatch.taskActions];
+  return dshTaskWritesEnabled(config) ? [...ALL_DSH_TASK_ACTIONS] : ["inspect"];
 }
 
 export function resolveDshRelayConfig(config: BotRuntimeConfig) {
@@ -948,6 +967,16 @@ export function validateBotRuntimeConfig(config: BotRuntimeConfig): BotRuntimeCo
   if (dsh !== undefined && (!dsh || typeof dsh !== "object" || Array.isArray(dsh) || typeof dsh.enabled !== "boolean"
     || (dsh.mode !== undefined && dsh.mode !== "direct" && dsh.mode !== "relay"))) {
     throw new BotError("protocol/args-invalid", "dshDispatch requires an enabled flag and a direct or relay mode");
+  }
+  if (dsh?.taskWrites !== undefined && typeof dsh.taskWrites !== "boolean") {
+    throw new BotError("protocol/args-invalid", "dshDispatch.taskWrites must be a boolean");
+  }
+  if (dsh?.taskActions !== undefined) {
+    if (!Array.isArray(dsh.taskActions) || dsh.taskActions.length === 0 || dsh.taskActions.length > ALL_DSH_TASK_ACTIONS.length
+      || new Set(dsh.taskActions).size !== dsh.taskActions.length
+      || !dsh.taskActions.every(action => taskAction.safeParse(action).success)) {
+      throw new BotError("protocol/args-invalid", "dshDispatch.taskActions must be a non-empty list of unique task actions");
+    }
   }
   resolveDshRelayConfig(config);
   validateConnectorConfig(config);

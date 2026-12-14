@@ -2,14 +2,14 @@ import { randomBytes, sign } from "node:crypto";
 import {
   BotError, botDshProofSigningBytes, parseBotDshChallenge, platformCanonicalJson, b64urlDecode,
   type BotDshConnectionRequest, type BotDshConnectionView, type BotDshDispatchReceipt, type BotDshHostSummary,
-  type BotDshLeaseRequest, type BotDshMethod, type BotDshOffer, type PlatformSigned,
+  type BotDshLeaseRequest, type BotDshMethod, type BotDshOffer, type BotTaskMethod, type PlatformSigned,
 } from "@dsh-mobile/protocol";
 import { nodeSha256Hex, nodeVerifyEd25519, type BotAdmissionController, type BotSessionActor, type Ed25519KeyPair } from "./admission.ts";
 import type { DshDialer, DshSocket } from "./dsh-transport.ts";
 import type { BotLedger } from "./ledger.ts";
 import type { BotPlatformSync } from "./platform-sync.ts";
 import { requestDshTask } from "./dsh-task-client.ts";
-import { candidateSchema, type TaskCandidate, type TaskFilter, type TaskScope } from "./task-context.ts";
+import { candidateSchema, taskAction, type TaskAction, type TaskCandidate, type TaskFilter, type TaskScope } from "./task-context.ts";
 import { taskHash } from "@dsh-mobile/protocol/task-journal";
 
 const PROBE_MS = 2_500;
@@ -60,6 +60,24 @@ interface ActiveOperation { readonly controller: AbortController; readonly autho
 
 type LeaseIssuer = (input: BotDshLeaseRequest, signal: AbortSignal) => Promise<PlatformSigned<"bot-dsh-lease">>;
 
+/** Every method a task write needs, including chunked context upload. Discovery alone never confers execution authority. */
+export const DSH_TASK_WRITE_METHODS: readonly BotTaskMethod[] = ["task/bind", "task/submit", "task/status", "task/context/put"];
+const DEFAULT_TASK_ACTIONS: readonly TaskAction[] = ["inspect"];
+
+/** Keep host-reported actions only with the node switch on and a signed directory advertising every write method.
+ * The result is the ordered intersection with the node's own allowance. Unknown names are dropped. */
+export function enforceableTaskActions(enabled: boolean, capabilities: readonly string[] | undefined, reported: unknown,
+  allowed: readonly TaskAction[] = DEFAULT_TASK_ACTIONS): TaskAction[] {
+  if (enabled !== true || !capabilities || !DSH_TASK_WRITE_METHODS.every(method => capabilities.includes(method))
+    || !Array.isArray(reported)) return [];
+  const result: TaskAction[] = [];
+  for (const value of reported) {
+    const action = taskAction.safeParse(value);
+    if (action.success && allowed.includes(action.data) && !result.includes(action.data)) result.push(action.data);
+  }
+  return result;
+}
+
 export class BotDshDispatch {
   readonly #active = new Set<ActiveOperation>();
   readonly #probes = new Map<string, { expires: number; online: boolean }>();
@@ -68,14 +86,18 @@ export class BotDshDispatch {
     admission: BotAdmissionController; ledger: BotLedger; nodeKeyPair: Ed25519KeyPair;
     issueLease: LeaseIssuer; dial: DshDialer;
     taskSync?: () => BotPlatformSync | null | undefined;
+    /** Node configuration only. Never derived from a peer, a phone request or a host report. */
+    taskWrites?: boolean;
+    /** Actions this node permits for task writes. Defaults to inspect only. */
+    taskActions?: readonly TaskAction[];
   }) {}
 
-  async discoverTasks(session: BotSessionActor, scope: TaskScope, filter: TaskFilter, authorize: () => void) {
+  async discoverTasks(session: BotSessionActor, scope: TaskScope, filter: TaskFilter, authorize: () => void, parentSignal?: AbortSignal) {
     const sync = this.options.taskSync?.();
     if (!sync || session.groupScope || !session.context.tasks || !this.usable(session)
       || scope.accountId !== session.accountId || scope.botId !== session.botId || scope.nodeId !== session.nodeId
       || scope.spaceId !== session.context.managedSkillSpaceId) throw new BotError("permission/denied");
-    const signal = AbortSignal.timeout(25_000);
+    const baseSignal = parentSignal ? AbortSignal.any([parentSignal, AbortSignal.timeout(25_000)]) : AbortSignal.timeout(25_000);
     const result: TaskCandidate[] = [];
     const checks: Array<() => void> = [];
     for (const host of this.hosts(session)) {
@@ -88,37 +110,50 @@ export class BotDshDispatch {
       };
       checks.push(check);
       let policyRevision: number | undefined;
+      let capabilities: readonly BotTaskMethod[] | undefined;
       const seen = new Set<string>();
       let cursor: string | undefined;
-      do {
-        check();
-        const page: { items: unknown[]; nextCursor?: string } = await requestDshTask({sync,signal,authorize:check,
-          dial:this.options.dial,nodeKeyPair:this.options.nodeKeyPair,method:"task/discover",
-          onDirectory: revision => {
-            if (policyRevision !== undefined && policyRevision !== revision) throw new BotError("dsh/target-changed");
-            policyRevision = revision;
-          },
-          request:{accountId:scope.accountId,hostId,grantEpoch,purpose:"discover",scopeDigest:taskHash(scope)},
-          args:{scope,filter,limit:50,...(cursor ? {cursor} : {})},
-        }).then(value => {
-          const page = row(value);
-          if (!Array.isArray(page.items) || page.items.length > 50 || (page.nextCursor !== undefined && !id(page.nextCursor))) {
-            throw new BotError("dsh/target-changed");
+      await this.trackTaskOperation(check, baseSignal, async signal => {
+        do {
+          check();
+          const page: { items: unknown[]; nextCursor?: string } = await requestDshTask({sync,signal,authorize:check,
+            dial:this.options.dial,nodeKeyPair:this.options.nodeKeyPair,method:"task/discover",
+            onDirectory: (revision, caps) => {
+              if (policyRevision !== undefined && policyRevision !== revision) throw new BotError("dsh/target-changed");
+              if (this.options.taskWrites === true && capabilities !== undefined && platformCanonicalJson([...capabilities].sort()) !== platformCanonicalJson([...caps].sort())) {
+                throw new BotError("dsh/target-changed");
+              }
+              policyRevision = revision;
+              capabilities = [...caps];
+            },
+            request:{accountId:scope.accountId,hostId,grantEpoch,purpose:"discover",scopeDigest:taskHash(scope)},
+            args:{scope,filter,limit:50,...(cursor ? {cursor} : {})},
+          }).then(value => {
+            const page = row(value);
+            if (!Array.isArray(page.items) || page.items.length > 50 || (page.nextCursor !== undefined && !id(page.nextCursor))) {
+              throw new BotError("dsh/target-changed");
+            }
+            return {items:page.items,nextCursor:id(page.nextCursor)};
+          });
+          const writes = this.options.taskWrites === true;
+          for (const raw of page.items) {
+            const item = row(raw);
+            // With writes on, drop unknown or disallowed names before validation instead of failing the page.
+            const actions = writes ? enforceableTaskActions(true,capabilities,item.enforceableActions,
+              this.options.taskActions ?? DEFAULT_TASK_ACTIONS) : [];
+            const parsed = candidateSchema.safeParse(writes ? {...item,enforceableActions:actions,switchRevision:settings.revision}
+              : {...item,switchRevision:settings.revision});
+            if (!parsed.success || parsed.data.hostId !== hostId || parsed.data.grantEpoch !== grantEpoch
+              || parsed.data.policyRevision !== policyRevision || !parsed.data.expiresAt
+              || parsed.data.expiresAt <= sync.getTrustedTime().now) throw new BotError("dsh/target-changed");
+            // Inventory alone cannot confer execution authority. Off by default.
+            result.push({...parsed.data,enforceableActions:actions});
           }
-          return {items:page.items,nextCursor:id(page.nextCursor)};
-        });
-        for (const raw of page.items) {
-          const parsed = candidateSchema.safeParse({...row(raw),switchRevision:settings.revision});
-          if (!parsed.success || parsed.data.hostId !== hostId || parsed.data.grantEpoch !== grantEpoch
-            || parsed.data.policyRevision !== policyRevision || !parsed.data.expiresAt
-            || parsed.data.expiresAt <= sync.getTrustedTime().now) throw new BotError("dsh/target-changed");
-          // Inventory cannot confer execution authority. The production origin adapter is unavailable.
-          result.push({...parsed.data,enforceableActions:[]});
-        }
-        cursor = page.nextCursor;
-        if (cursor && (seen.has(cursor) || !page.items.length || seen.size >= 200)) throw new BotError("dsh/target-changed");
-        if (cursor) seen.add(cursor);
-      } while (cursor);
+          cursor = page.nextCursor;
+          if (cursor && (seen.has(cursor) || !page.items.length || seen.size >= 200)) throw new BotError("dsh/target-changed");
+          if (cursor) seen.add(cursor);
+        } while (cursor);
+      });
       check();
     }
     for (const check of checks) check();
@@ -142,6 +177,54 @@ export class BotDshDispatch {
 
   canSee(session: BotSessionActor, hostId: unknown): boolean {
     try { return this.hosts(session).some(host => host.hostId === hostId); } catch { return false; }
+  }
+
+  /** Return the currently authorized grant epoch for `hostId`, or undefined if revoked/unavailable. */
+  grantEpochForHost(session: BotSessionActor, hostId: string): number | undefined {
+    try {
+      if (session.groupScope || session.context.tasks !== true || !this.settings(session).enabled) return undefined;
+      return this.hosts(session).find(host => host.hostId === hostId)?.grantEpoch;
+    } catch { return undefined; }
+  }
+
+  /**
+   * Track an in-flight managed task operation (`bot/task/send` or `bot/task/status`) so
+   * `enforcePolicy()`, switch toggles, revocation, or shutdown immediately abort its TLS channel.
+   */
+  async trackTaskOperation<T>(
+    authorize: () => void,
+    parent: AbortSignal,
+    run: (signal: AbortSignal) => Promise<T>,
+  ): Promise<T> {
+    authorize();
+    const controller = new AbortController();
+    const operation: ActiveOperation = { authorize, controller };
+    const signal = AbortSignal.any([parent, controller.signal]);
+    signal.throwIfAborted();
+    this.#active.add(operation);
+    const fence = setInterval(() => {
+      try { authorize(); } catch (error) { controller.abort(error); }
+    }, 1_000).unref();
+    try {
+      return await run(signal);
+    } finally {
+      clearInterval(fence);
+      this.#active.delete(operation);
+    }
+  }
+
+  /** Synchronously verify that the private task scope, host grant epoch, and trusted target window still hold. */
+  matchesAuthorizedTarget(session: BotSessionActor, target: Pick<TaskCandidate, "hostId" | "grantEpoch" | "switchRevision" | "expiresAt">): boolean {
+    try {
+      if (session.groupScope || session.context.tasks !== true) return false;
+      const sync = this.options.taskSync?.();
+      if (!sync) return false;
+      const time = sync.getTrustedTime();
+      if (!time.trusted || typeof target.expiresAt !== "number" || !Number.isFinite(target.expiresAt) || time.now >= target.expiresAt) return false;
+      const settings = this.settings(session);
+      if (!settings.enabled || settings.revision !== target.switchRevision) return false;
+      return this.hosts(session).some(host => host.hostId === target.hostId && host.grantEpoch === target.grantEpoch);
+    } catch { return false; }
   }
 
   private settings(session: BotSessionActor) {

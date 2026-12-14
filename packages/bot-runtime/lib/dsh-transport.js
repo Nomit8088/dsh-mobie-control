@@ -5,7 +5,7 @@ import { createServer } from "node:http";
 import { isIP } from "node:net";
 import { connect as connectTls } from "node:tls";
 import { WebSocket, WebSocketServer } from "ws";
-import { BOT_DSH_PATH, MAX_INBOUND_FRAME_BYTES, OUTBOUND_BUFFER_MAX_BYTES, isPlatformBase64url, isTailnetHost, parseBotDshEndpoint, } from "@dsh-mobile/protocol";
+import { BOT_DSH_PATH, BOT_TASK_PATH, parseBotTaskEndpoint, MAX_INBOUND_FRAME_BYTES, OUTBOUND_BUFFER_MAX_BYTES, isPlatformBase64url, isTailnetHost, parseBotDshEndpoint, } from "@dsh-mobile/protocol";
 export const DSH_TAILNET_RELAY_PATH = "/internal/dsh-relay/v1";
 export const DSH_TAILNET_RELAY_SLOTS = 8;
 export const DSH_TAILNET_RELAY_READY = "ready";
@@ -72,12 +72,14 @@ function waitForConnection(socket, event, signal) {
     });
 }
 function targetUrl(target, requireDns) {
-    const endpoint = parseBotDshEndpoint(target.tailnetEndpoint);
+    const path = target.taskVersion === 2 ? BOT_TASK_PATH : BOT_DSH_PATH;
+    const endpoint = path === BOT_TASK_PATH ? parseBotTaskEndpoint(target.tailnetEndpoint)
+        : target.taskVersion === undefined ? parseBotDshEndpoint(target.tailnetEndpoint) : null;
     if (!endpoint || !isPlatformBase64url(target.tlsSpkiSha256B64, 32)) {
         throw new Error("Invalid DSH Tailnet endpoint or SPKI pin");
     }
     const url = new URL(endpoint);
-    if (url.pathname !== BOT_DSH_PATH || url.port === "0" || (requireDns && !url.hostname.endsWith(".ts.net"))) {
+    if (url.pathname !== path || url.port === "0" || (requireDns && !url.hostname.endsWith(".ts.net"))) {
         throw new Error("Invalid DSH Tailnet target");
     }
     return url;
@@ -86,7 +88,7 @@ export function parseDshRelayRequest(text) {
     if (Buffer.byteLength(text) > 1024)
         throw new Error("Invalid DSH relay request size");
     const target = JSON.parse(text);
-    if (!target || typeof target !== "object" || Object.keys(target).length !== 2) {
+    if (!target || typeof target !== "object" || Object.keys(target).length !== (target.taskVersion === 2 ? 3 : 2)) {
         throw new Error("Invalid DSH relay request");
     }
     targetUrl(target, true);
@@ -358,7 +360,9 @@ export class DshTailnetRelayServer {
             });
         });
         this.dial = async (target, signal) => {
-            targetUrl(target, true);
+            const open = { tailnetEndpoint: target.tailnetEndpoint, tlsSpkiSha256B64: target.tlsSpkiSha256B64,
+                ...(target.taskVersion === undefined ? {} : { taskVersion: target.taskVersion }) };
+            targetUrl(open, true);
             const lifetime = AbortSignal.any([signal, this.#closed.signal]);
             const deadline = connectionDeadline(lifetime, dependencies.connectTimeoutMs);
             let channel;
@@ -368,7 +372,7 @@ export class DshTailnetRelayServer {
                 channel.closed.throwIfAborted();
                 channel.own(lifetime);
                 this.#slots.set(channel, true);
-                channel.send(JSON.stringify({ tailnetEndpoint: target.tailnetEndpoint, tlsSpkiSha256B64: target.tlsSpkiSha256B64 }));
+                channel.send(JSON.stringify(open));
                 if (await channel.next(deadline.signal) !== DSH_TAILNET_RELAY_READY)
                     throw new Error("Invalid DSH relay response");
                 deadline.check();

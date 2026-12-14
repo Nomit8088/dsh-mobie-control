@@ -6,6 +6,7 @@ export interface DshSocket {
     close(): void;
 }
 type DshTarget = {
+    readonly taskVersion?: 2;
     readonly tailnetEndpoint: string;
     readonly tlsSpkiSha256B64: string;
 };

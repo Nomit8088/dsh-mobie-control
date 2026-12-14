@@ -142,6 +142,7 @@ export declare class MastraEngine implements BotEngine {
     cancelTurn(scope: BotActorScope, turnId: string, reason?: string): Promise<void>;
     respondConfirmation(input: BotRespondConfirmationInput): Promise<void>;
     listHistory(scope: BotActorScope, cursor?: string, limit?: number, order?: BotHistoryArgs["order"]): Promise<BotHistoryPage>;
+    readTaskText(scope: BotActorScope, messageId: string): string | null;
     private annotateHistory;
     private listRecentHistory;
     listThreads(scope: BotActorScope, options?: {

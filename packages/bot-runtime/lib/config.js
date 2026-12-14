@@ -44,6 +44,18 @@ export const DEFAULT_BOT_SKILLS_CONFIG = {
 export const DEFAULT_BOT_THREADS_CONFIG = {
     maxPerBot: BOT_THREAD_MAX_PER_BOT,
 };
+import { taskAction } from "./task-context.js";
+export const ALL_DSH_TASK_ACTIONS = ["discuss", "inspect", "test", "writeCode", "publishMR"];
+/** Task writes stay off unless dispatch is enabled and the node configuration sets exactly true. */
+export function dshTaskWritesEnabled(config) {
+    return config.dshDispatch?.enabled === true && config.dshDispatch.taskWrites === true;
+}
+/** Resolve configured task actions for `BotDshDispatch` (returns explicit list or all 5 actions under D8 when `taskWrites` is enabled). */
+export function dshTaskActions(config) {
+    if (config.dshDispatch?.taskActions?.length)
+        return [...config.dshDispatch.taskActions];
+    return dshTaskWritesEnabled(config) ? [...ALL_DSH_TASK_ACTIONS] : ["inspect"];
+}
 export function resolveDshRelayConfig(config) {
     const raw = config.dshRelay;
     if (config.dshDispatch?.enabled !== true || config.dshDispatch.mode !== "relay")
@@ -615,6 +627,16 @@ export function validateBotRuntimeConfig(config) {
     if (dsh !== undefined && (!dsh || typeof dsh !== "object" || Array.isArray(dsh) || typeof dsh.enabled !== "boolean"
         || (dsh.mode !== undefined && dsh.mode !== "direct" && dsh.mode !== "relay"))) {
         throw new BotError("protocol/args-invalid", "dshDispatch requires an enabled flag and a direct or relay mode");
+    }
+    if (dsh?.taskWrites !== undefined && typeof dsh.taskWrites !== "boolean") {
+        throw new BotError("protocol/args-invalid", "dshDispatch.taskWrites must be a boolean");
+    }
+    if (dsh?.taskActions !== undefined) {
+        if (!Array.isArray(dsh.taskActions) || dsh.taskActions.length === 0 || dsh.taskActions.length > ALL_DSH_TASK_ACTIONS.length
+            || new Set(dsh.taskActions).size !== dsh.taskActions.length
+            || !dsh.taskActions.every(action => taskAction.safeParse(action).success)) {
+            throw new BotError("protocol/args-invalid", "dshDispatch.taskActions must be a non-empty list of unique task actions");
+        }
     }
     resolveDshRelayConfig(config);
     validateConnectorConfig(config);

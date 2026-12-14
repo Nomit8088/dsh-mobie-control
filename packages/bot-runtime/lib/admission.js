@@ -1,6 +1,6 @@
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, sign as cryptoSign, verify as cryptoVerify, } from "node:crypto";
-import { BOT_CAP_AGENT_PROFILE, BOT_CAP_BROWSER, BOT_CAP_CHAT_FEATURES, BOT_CAP_CORE, BOT_CAP_COMPUTER, BOT_CAP_MEMORY, BOT_CAP_PERSONAL_SETTINGS, BOT_CAP_GOOGLE_CONNECTION, BOT_CAP_CLI_CONNECTORS, BOT_CAP_MCP_CONNECTIONS, BOT_CAP_MAIL_CONNECTION, BOT_CAP_GITLAB_CONNECTION, BOT_CAP_CTEAM_CONNECTION, BOT_CAP_DSH_DISPATCH, BOT_CAP_OBSIDIAN_CONNECTION, BOT_CAP_MODEL_OPTIONS, BOT_CAP_REASONING, BOT_CAP_RECENT_HISTORY, BOT_CAP_SCHEDULES, BOT_CAP_SEARCH, BOT_CAP_SKILLS, BOT_CAP_MANAGED_SKILLS, BOT_CAP_MANAGED_SKILLS_DISPATCH, BOT_CAP_THREADS, BOT_CAP_THREAD_SUGGEST, BOT_CAP_TURN_SOURCES, BOT_CAP_TURN_STATUS, BOT_CHAT_ATTACHMENT_MIME_TYPES, BOT_DEFAULT_LIMITS, BOT_CAP_GROUPS, BOT_CAP_GROUP_SENDER_NAME, BOT_CAP_MULTI_USER_GROUPS, BOT_SHARED_GROUP_ANCHOR, BOT_SHARED_GROUP_MAX_PER_ACCOUNT, BOT_GROUP_MAX_BOTS, BOT_GROUP_MAX_CHAIN_REPLIES, BOT_GROUP_MAX_GROUPS_PER_ACCOUNT, BOT_PROTOCOL_PATH, BOT_PROTOCOL_VERSION, BotError, PLATFORM_CHALLENGE_LIFETIME_MS, b64urlDecode, b64urlEncode, botAuthEpochsEqual, botMainThreadId, botSigningBytes, checkPlatformTime, computeBotBindingId, sameBotSharedGroupScope, computeBotOfferDigest, isBotChatImageMimeType, parseBotHandshakeFrame, verifyBotAppProof, verifyBotNodeProof, verifyBotSigned, } from "@dsh-mobile/protocol";
-import { getEffectiveBotDefinition, resolveBotMemoryConfig, resolveEffectiveQuotas, } from "./config.js";
+import { BOT_CAP_AGENT_PROFILE, BOT_CAP_BROWSER, BOT_CAP_CHAT_FEATURES, BOT_CAP_CORE, BOT_CAP_COMPUTER, BOT_CAP_MEMORY, BOT_CAP_PERSONAL_SETTINGS, BOT_CAP_GOOGLE_CONNECTION, BOT_CAP_CLI_CONNECTORS, BOT_CAP_MCP_CONNECTIONS, BOT_CAP_MAIL_CONNECTION, BOT_CAP_GITLAB_CONNECTION, BOT_CAP_CTEAM_CONNECTION, BOT_CAP_DSH_DISPATCH, BOT_CAP_TASKS, BOT_CAP_TASKS_EXECUTE, BOT_CAP_OBSIDIAN_CONNECTION, BOT_CAP_MODEL_OPTIONS, BOT_CAP_REASONING, BOT_CAP_RECENT_HISTORY, BOT_CAP_SCHEDULES, BOT_CAP_SEARCH, BOT_CAP_SKILLS, BOT_CAP_MANAGED_SKILLS, BOT_CAP_MANAGED_SKILLS_DISPATCH, BOT_CAP_THREADS, BOT_CAP_THREAD_SUGGEST, BOT_CAP_TURN_SOURCES, BOT_CAP_TURN_STATUS, BOT_CHAT_ATTACHMENT_MIME_TYPES, BOT_DEFAULT_LIMITS, BOT_CAP_GROUPS, BOT_CAP_GROUP_SENDER_NAME, BOT_CAP_MULTI_USER_GROUPS, BOT_SHARED_GROUP_ANCHOR, BOT_SHARED_GROUP_MAX_PER_ACCOUNT, BOT_GROUP_MAX_BOTS, BOT_GROUP_MAX_CHAIN_REPLIES, BOT_GROUP_MAX_GROUPS_PER_ACCOUNT, BOT_PROTOCOL_PATH, BOT_PROTOCOL_VERSION, BotError, PLATFORM_CHALLENGE_LIFETIME_MS, b64urlDecode, b64urlEncode, botAuthEpochsEqual, botMainThreadId, botSigningBytes, checkPlatformTime, computeBotBindingId, sameBotSharedGroupScope, computeBotOfferDigest, isBotChatImageMimeType, parseBotHandshakeFrame, verifyBotAppProof, verifyBotNodeProof, verifyBotSigned, } from "@dsh-mobile/protocol";
+import { dshTaskWritesEnabled, getEffectiveBotDefinition, resolveBotMemoryConfig, resolveEffectiveQuotas, } from "./config.js";
 import { BotModelCatalogManager } from "./model-catalog.js";
 // ---------------------------------------------------------------------------
 // Node.js Ed25519 / SHA-256 adapters for @dsh-mobile/protocol callbacks
@@ -110,6 +110,10 @@ export class BotAdmissionController {
     }
     get modelCatalog() {
         return this.#modelCatalog;
+    }
+    /** True only when node config explicitly opts into `dshDispatch.enabled && dshDispatch.taskWrites`. */
+    taskWritesEnabled() {
+        return dshTaskWritesEnabled(this.#config);
     }
     getNodeCapabilities() {
         return this.#getNodeCapabilities();
@@ -1157,6 +1161,13 @@ export class BotNodeHandshakeSession {
                 return nodeCaps.cteamConnector === true && scope.permissions.connectors && scope.permissions.enterpriseConnectors === true;
             if (cap === BOT_CAP_OBSIDIAN_CONNECTION)
                 return nodeCaps.obsidianConnector === true && scope.permissions.connectors;
+            if (cap === BOT_CAP_TASKS)
+                return !!managedSpace && scope.permissions.dshDispatch === true
+                    && this.#offeredCaps.includes(BOT_CAP_DSH_DISPATCH) && this.#offeredCaps.includes(BOT_CAP_THREADS);
+            if (cap === BOT_CAP_TASKS_EXECUTE)
+                return this.#controller.taskWritesEnabled() && !!managedSpace
+                    && scope.permissions.dshDispatch === true && this.#offeredCaps.includes(BOT_CAP_TASKS)
+                    && this.#offeredCaps.includes(BOT_CAP_DSH_DISPATCH) && this.#offeredCaps.includes(BOT_CAP_THREADS);
             if (cap === BOT_CAP_DSH_DISPATCH)
                 return scope.permissions.dshDispatch === true;
             if (cap === BOT_CAP_COMPUTER)
@@ -1197,6 +1208,8 @@ export class BotNodeHandshakeSession {
             ...(negotiatedCaps.includes(BOT_CAP_GITLAB_CONNECTION) ? { gitlabConnection: true } : {}),
             ...(negotiatedCaps.includes(BOT_CAP_CTEAM_CONNECTION) ? { cteamConnection: true } : {}),
             ...(negotiatedCaps.includes(BOT_CAP_OBSIDIAN_CONNECTION) ? { obsidianConnection: true } : {}),
+            ...(negotiatedCaps.includes(BOT_CAP_TASKS) ? { tasks: true } : {}),
+            ...(negotiatedCaps.includes(BOT_CAP_TASKS_EXECUTE) ? { tasksExecute: true } : {}),
             ...(negotiatedCaps.includes(BOT_CAP_DSH_DISPATCH) ? { dshDispatch: true } : {}),
             ...(negotiatedCaps.includes(BOT_CAP_COMPUTER) && computerContext ? { computer: computerContext } : {}),
             ...(negotiatedCaps.includes(BOT_CAP_TURN_STATUS) ? { turnStatus: true } : {}),

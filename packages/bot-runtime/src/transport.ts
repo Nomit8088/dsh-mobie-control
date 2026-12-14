@@ -1,9 +1,13 @@
+import { isMainThread } from "node:worker_threads";
 import { detectMemorySecret } from "./memory-guard.ts";
-import { BOT_CAP_TASKS, isTaskRpcMethod, type TaskRpcArgs } from "@dsh-mobile/protocol";
+import { BOT_CAP_TASKS, BOT_CAP_TASKS_EXECUTE, isTaskExecuteRpcMethod, isTaskRpcMethod, type TaskRpcArgs } from "@dsh-mobile/protocol";
+import type { TaskCall, TaskLookup } from "./task-command.ts";
 import { randomBytes } from "node:crypto";
 import { createServer as createHttpServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { Duplex } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
+import { isDeepStrictEqual } from "node:util";
+import type { TaskCandidate, TaskScope, TaskSources } from "./task-context.ts";
 import { WebSocket, WebSocketServer, type RawData } from "ws";
 import {
   BOT_CAP_COMPUTER,
@@ -103,6 +107,20 @@ export interface BotWssServerOptions {
   readonly mail?: BotMailConnections;
   readonly appConnections?: BotAppConnections;
   readonly dshDispatch?: BotDshDispatch;
+  /** Node-config-only write switch (`dshTaskWritesEnabled(config)`). Default false. */
+  readonly dshTaskWrites?: boolean;
+  readonly createTaskCall?: (params: {
+    readonly session: BotAuthenticatedSession;
+    readonly scope: TaskScope;
+    readonly authorize: () => void;
+    readonly signal: AbortSignal;
+  }) => TaskCall;
+  readonly createTaskLookup?: (params: {
+    readonly session: BotAuthenticatedSession;
+    readonly scope: TaskScope;
+    readonly authorize: () => void;
+    readonly signal: AbortSignal;
+  }) => TaskLookup;
   readonly computer?: ComputerBridgeServer;
   readonly skills?: BotSkillManager;
   readonly connectorStatusRegistry?: BotConnectorStatusRegistry;
@@ -190,6 +208,14 @@ function rawDataToUtf8(data: RawData, maxBytes: number): string {
   if (view.byteLength > maxBytes) throw new BotError("transport/frame-too-large");
   return Buffer.from(view).toString("utf8");
 }
+
+/**
+ * Curated, user-facing managed task RPC messages that may pass through wire sanitization (R2 N-10).
+ * Every other `BotError` message on the task RPC path is replaced by its code's default text.
+ */
+const TASK_RPC_SAFE_MESSAGES: ReadonlySet<string> = new Set([
+  "任务完整载荷超出编码限制或包含不支持的字段",
+]);
 
 function isAccountOrGrantRevoke(reason: BotAccessRevokedReason): boolean {
   return (
@@ -1386,6 +1412,55 @@ export class BotWssServer {
       deviceEpoch:authEpoch.registration,accountEpoch:authEpoch.account,nodeEpoch:authEpoch.node,botGrantEpoch:authEpoch.botGrant};
   }
 
+  /** Build the production TaskSources for one authenticated private session/thread, including synchronous matchesSnapshot. */
+  createTaskSources(
+    session: BotAuthenticatedSession,
+    threadId: string,
+    scope: TaskScope,
+    assertAccess: () => void,
+    signal?: AbortSignal,
+  ): TaskSources {
+    const discovered = new Map<string, TaskCandidate>();
+    const targetKey = (candidate: Pick<TaskCandidate, "hostId" | "projectId" | "versionFamily" | "workspaceId" | "sessionId">) =>
+      JSON.stringify([candidate.hostId, candidate.projectId, candidate.versionFamily, candidate.workspaceId, candidate.sessionId ?? null]);
+    const readMessageSync = (id: string) => {
+      const text = this.#engine.readTaskText?.({ ...session.scope, threadId }, id) ?? null;
+      return text && !detectMemorySecret(text).rejected ? this.#ledger.taskInput(scope, id, text) : null;
+    };
+    return {
+      assertAccess,
+      readMessage: async id => readMessageSync(id),
+      matchesSnapshot: (messages, target) => {
+        assertAccess();
+        if (!messages.length) return false;
+        const dispatch = this.#options.dshDispatch;
+        if (!dispatch?.matchesAuthorizedTarget(session, target)) return false;
+        const currentTarget = discovered.get(targetKey(target));
+        if (!currentTarget || !isDeepStrictEqual(currentTarget, target)) return false;
+        return messages.every(message => {
+          const current = readMessageSync(message.messageId);
+          return current !== null && isDeepStrictEqual(current, message);
+        });
+      },
+      discover: async filter => {
+        const dispatch = this.#options.dshDispatch;
+        if (!dispatch) throw new BotError("permission/denied");
+        const items = await dispatch.discoverTasks(session, scope, filter, assertAccess, signal);
+        for (const [key, prior] of discovered) {
+          if ((!filter.hostId || prior.hostId === filter.hostId)
+            && (!filter.projectId || prior.projectId === filter.projectId)
+            && (!filter.versionFamily || prior.versionFamily === filter.versionFamily)
+            && (!filter.workspaceId || prior.workspaceId === filter.workspaceId)
+            && (!filter.sessionId || prior.sessionId === filter.sessionId)) {
+            discovered.delete(key);
+          }
+        }
+        for (const item of items) discovered.set(targetKey(item), item);
+        return items;
+      },
+    };
+  }
+
   private async handleRpc(
     conn: ConnectionContext,
     session: BotAuthenticatedSession,
@@ -1396,25 +1471,64 @@ export class BotWssServer {
       if (session.groupScope && !isBotGroupRpcMethod(frame.method)) throw new BotError("group/forbidden");
       const livePerms = this.#admission.getAccountPolicy(livePolicy, session.accountId)?.permissions;
       if (isTaskRpcMethod(frame.method)) {
-        const {threadId,...args} = frame.args as TaskRpcArgs;
-        const scope = this.taskScope(session,threadId);
-        const revision = this.#ledger.getDshDispatchSettings(scope.botId,scope.accountId).revision;
-        const assertAccess = () => {
-          const current = this.taskScope(session,threadId);
-          if (conn.closed || current.spaceId !== scope.spaceId || !this.#admission.checkRuntimeAccess(session).allowed
-            || revision !== this.#ledger.getDshDispatchSettings(scope.botId,scope.accountId).revision) throw new BotError("permission/denied");
-        };
-        const value = await this.#ledger.tasks.handle(scope,frame.method,args,{
-          assertAccess,
-          readMessage: async id => {
-            const text = this.#engine.readTaskText?.({...session.scope,threadId},id) ?? null;
-            return text && !detectMemorySecret(text).rejected ? this.#ledger.taskInput(scope,id,text) : null;
-          },
-          discover: filter => this.#options.dshDispatch!.discoverTasks(session,scope,filter,assertAccess),
-        });
-        assertAccess();
-        this.sendFrame(conn,{ t:"res",id:frame.id,ok:true,value });
-        return;
+        try {
+          const {threadId,...args} = frame.args as TaskRpcArgs;
+          if (isTaskExecuteRpcMethod(frame.method)) {
+            if (this.#options.dshTaskWrites !== true || !this.#options.dshDispatch
+              || session.context.tasksExecute !== true || !session.context.negotiatedCaps.includes(BOT_CAP_TASKS_EXECUTE)) {
+              throw new BotError("capability/unavailable");
+            }
+            if (!isMainThread) throw new BotError("dsh/target-changed");
+            if (frame.method === "bot/task/send" && !this.#options.createTaskCall) {
+              throw new BotError("capability/unavailable");
+            }
+            if (frame.method === "bot/task/status" && !this.#options.createTaskLookup) {
+              throw new BotError("capability/unavailable");
+            }
+          }
+          const scope = this.taskScope(session,threadId);
+          const revision = this.#ledger.getDshDispatchSettings(scope.botId,scope.accountId).revision;
+          const assertAccess = () => {
+            const current = this.taskScope(session,threadId);
+            if (conn.closed || current.spaceId !== scope.spaceId || !this.#admission.checkRuntimeAccess(session).allowed
+              || revision !== this.#ledger.getDshDispatchSettings(scope.botId,scope.accountId).revision) throw new BotError("permission/denied");
+          };
+          let value: unknown;
+          if (isTaskExecuteRpcMethod(frame.method)) {
+            const timeoutSignal = AbortSignal.any([conn.closedSignal.signal, AbortSignal.timeout(60_000)]);
+            value = await this.#options.dshDispatch!.trackTaskOperation(assertAccess, timeoutSignal, async signal => {
+              const sources = this.createTaskSources(session, threadId, scope, assertAccess, signal);
+              if (frame.method === "bot/task/send") {
+                const call = this.#options.createTaskCall!({ session, scope, authorize: assertAccess, signal });
+                return await this.#ledger.commands.send(scope, String(args.taskId), sources, call);
+              }
+              const lookup = this.#options.createTaskLookup!({ session, scope, authorize: assertAccess, signal });
+              return await this.#ledger.commands.status(
+                scope,
+                { taskId: String(args.taskId), commandId: String(args.commandId), requestId: String(args.requestId) },
+                sources,
+                lookup,
+              );
+            });
+          } else {
+            const sources = this.createTaskSources(session, threadId, scope, assertAccess, conn.closedSignal.signal);
+            value = await this.#ledger.tasks.handle(scope,frame.method,args,sources);
+          }
+          assertAccess();
+          this.sendFrame(conn,{ t:"res",id:frame.id,ok:true,value });
+          return;
+        } catch (error) {
+          // P1-6: Never leak internal SQLite/runtime/DOMException messages on managed task RPC wire errors.
+          // R2 N-10: keep only messages from the curated allow-list below; everything else gets the code default.
+          if (error instanceof BotError) {
+            throw TASK_RPC_SAFE_MESSAGES.has(error.message) ? new BotError(error.code, error.message) : new BotError(error.code);
+          }
+          const errName = error instanceof Error ? error.name : "";
+          if (isTaskExecuteRpcMethod(frame.method) && (errName === "TimeoutError" || errName === "AbortError")) {
+            throw new BotError("dsh/result-unknown");
+          }
+          throw new BotError("internal/error");
+        }
       }
       if (frame.method.startsWith("bot/schedule/") && (!session.scope.permissions.schedules || !livePerms?.schedules)) {
         throw new BotError("capability/unavailable", "定时任务未对该账号开放");

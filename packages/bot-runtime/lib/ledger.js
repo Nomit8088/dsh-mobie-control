@@ -1,3 +1,6 @@
+import { TaskService } from "./task-service.js";
+import { TaskCommands } from "./task-command.js";
+import { TaskJournal, taskHash } from "@dsh-mobile/protocol/task-journal";
 import { DatabaseSync } from "node:sqlite";
 import { BOT_DEFAULT_LIMITS, BOT_REASONING_EFFORTS, BotError, DEFAULT_BOT_ACCOUNT_QUOTAS, checkBotPersonalLegacyInstructions, isBotConnectorHints, isBotMemoryChangeEvents, isBotThreadSuggestion, isBotPersonaPreset, isBotTurnSources, parseBotComputerSettings, parseBotDshDispatches, parseBotLoginRevocation, parseBotPersonalSettings, parseBotPersonalSettingsSetArgs, parseBotSigned, parseTrustState, trustEffectiveKeyset, } from "@dsh-mobile/protocol";
 import { BotGoogleStore } from "./google-store.js";
@@ -209,6 +212,26 @@ export class BotLedger {
     groups;
     memories;
     threads;
+    #taskNow;
+    #tasks;
+    get tasks() { return this.#tasks ??= new TaskService({ db: this.#db, ...(this.#taskNow ? { now: this.#taskNow } : {}) }); }
+    get commands() { return new TaskCommands(new TaskJournal(this.#db), this.tasks); }
+    taskSourceKey(scope, messageId) {
+        const { platformId, nodeId, accountId, botId, spaceId, threadId } = scope;
+        return taskHash([platformId, nodeId, accountId, botId, spaceId, threadId, messageId, scope.accountEpoch, scope.nodeEpoch, scope.botGrantEpoch]);
+    }
+    // No second copy of private history. A removed or transformed Mastra row cannot be reconstructed.
+    rememberTaskInput(scope, messageId, text) {
+        this.#db.prepare("INSERT INTO task_inputs VALUES (?,?)").run(this.taskSourceKey(scope, messageId), taskHash(text));
+    }
+    taskInput(scope, messageId, text) {
+        if (!text || !text.trim())
+            return null;
+        const row = this.#db.prepare("SELECT digest FROM task_inputs WHERE source_key=?").get(this.taskSourceKey(scope, messageId));
+        if (row?.digest !== taskHash(text))
+            return null;
+        return { messageId, threadId: scope.threadId, spaceId: scope.spaceId, source: "human", sourceRevision: 1, text };
+    }
     skills;
     #closed = false;
     #onUsageChanged;
@@ -218,7 +241,8 @@ export class BotLedger {
     notifyUsageChanged() {
         this.#onUsageChanged?.();
     }
-    constructor(dbPath) {
+    constructor(dbPath, options) {
+        this.#taskNow = options?.now;
         this.#db = new DatabaseSync(dbPath);
         this.#db.exec("PRAGMA journal_mode = WAL;");
         this.#db.exec("PRAGMA foreign_keys = ON;");
@@ -233,6 +257,7 @@ export class BotLedger {
         this.threads = new BotThreadStore(this.#db);
         this.skills = new BotSkillStore(this.#db);
         this.#db.exec(`
+      CREATE TABLE IF NOT EXISTS task_inputs (source_key TEXT PRIMARY KEY, digest TEXT NOT NULL) STRICT;
       CREATE TABLE IF NOT EXISTS node_trust_state (
         id INTEGER PRIMARY KEY CHECK (id = 1),
         signed_policy_json TEXT,

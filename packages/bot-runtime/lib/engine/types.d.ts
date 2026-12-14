@@ -148,6 +148,7 @@ export interface BotRespondConfirmationInput {
     readonly decision: BotConfirmDecision;
 }
 export interface BotEngine {
+    readTaskText?(scope: BotActorScope, messageId: string): string | null;
     start(): Promise<void>;
     stop(): Promise<void>;
     sendTurnStream(input: BotSendTurnInput): AsyncIterable<BotStreamEvent>;

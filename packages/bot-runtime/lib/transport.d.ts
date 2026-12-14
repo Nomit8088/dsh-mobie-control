@@ -1,5 +1,7 @@
+import type { TaskCall, TaskLookup } from "./task-command.ts";
+import type { TaskScope, TaskSources } from "./task-context.ts";
 import { type BotActiveTurnSnapshot, type BotTurnTerminalStatus } from "@dsh-mobile/protocol";
-import { type BotAdmissionController, type BotSessionActor } from "./admission.ts";
+import { type BotAdmissionController, type BotAuthenticatedSession, type BotSessionActor } from "./admission.ts";
 import type { BotAppConnections } from "./app-connections.ts";
 import type { BotSandboxFs } from "./capabilities/sandbox-fs.ts";
 import type { BotCliConnections } from "./cli-connections.ts";
@@ -33,6 +35,20 @@ export interface BotWssServerOptions {
     readonly mail?: BotMailConnections;
     readonly appConnections?: BotAppConnections;
     readonly dshDispatch?: BotDshDispatch;
+    /** Node-config-only write switch (`dshTaskWritesEnabled(config)`). Default false. */
+    readonly dshTaskWrites?: boolean;
+    readonly createTaskCall?: (params: {
+        readonly session: BotAuthenticatedSession;
+        readonly scope: TaskScope;
+        readonly authorize: () => void;
+        readonly signal: AbortSignal;
+    }) => TaskCall;
+    readonly createTaskLookup?: (params: {
+        readonly session: BotAuthenticatedSession;
+        readonly scope: TaskScope;
+        readonly authorize: () => void;
+        readonly signal: AbortSignal;
+    }) => TaskLookup;
     readonly computer?: ComputerBridgeServer;
     readonly skills?: BotSkillManager;
     readonly connectorStatusRegistry?: BotConnectorStatusRegistry;
@@ -126,6 +142,9 @@ export declare class BotWssServer {
     private broadcastGroupFrame;
     private refreshGroupWatches;
     private handleGroupRpc;
+    private taskScope;
+    /** Build the production TaskSources for one authenticated private session/thread, including synchronous matchesSnapshot. */
+    createTaskSources(session: BotAuthenticatedSession, threadId: string, scope: TaskScope, assertAccess: () => void, signal?: AbortSignal): TaskSources;
     private handleRpc;
     private resolveTurnTools;
     private rpcTurnSend;

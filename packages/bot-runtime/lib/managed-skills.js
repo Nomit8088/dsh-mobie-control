@@ -120,12 +120,14 @@ export class BotManagedSkills {
             (proposed && proposed.spaceId !== space.spaceId))
             throw new BotError("permission/denied");
         const choices = this.store.managedChoices(space);
+        const installedNames = new Set();
         const groups = new Map();
         for (const item of this.installed()) {
             const { delivery, manifest } = item;
             const { target, skillId } = delivery;
             if (target.targetKind !== "node" || target.accountId !== ctx.accountId || target.botId !== ctx.botId || target.spaceId !== space.spaceId)
                 continue;
+            installedNames.add(manifest.slug);
             const authority = botSkillAuthority(this.admission, target);
             if (authority?.grantEpoch !== delivery.grantEpoch || authority.policyRevision !== delivery.policyRevision)
                 continue;
@@ -183,7 +185,7 @@ export class BotManagedSkills {
             throw new BotError("skill/invalid");
         const retired = this.removed().flatMap(({ target, slug }) => target.targetKind === "node" && target.accountId === ctx.accountId
             && target.botId === ctx.botId && target.spaceId === space.spaceId && slug ? [slug] : []);
-        return { summaries, active, space, reserved: new Set([...choices.keys(), ...groups.keys(), ...retired]) };
+        return { summaries, active, space, reserved: new Set([...choices.keys(), ...installedNames, ...retired]) };
     }
     list(ctx) {
         const { summaries, space } = this.evaluate(ctx);

@@ -87,6 +87,12 @@ export async function requestDshTask(options: DshTaskRequest): Promise<unknown> 
       sent = false;
       throw new BotError("permission/denied");
     }
+    // The Bridge refused a part upload for capacity before buffering anything. Keep it apart from a revoked grant.
+    // Other methods keep the conservative unknown result.
+    if (!response.ok && method === "task/context/put" && response.error?.code === "transport/rate-limited") {
+      sent = false;
+      throw new BotError("transport/rate-limited");
+    }
     throw new BotError("dsh/unavailable");
   } catch (error) {
     if (sent && method !== "task/discover" && method !== "task/status") throw new BotError("dsh/result-unknown");

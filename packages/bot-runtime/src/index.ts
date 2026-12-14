@@ -25,6 +25,8 @@ import {
   resolveBotComputerConfig,
   resolveBotMemoryConfig,
   resolveBotSkillsConfig,
+  dshTaskActions,
+  dshTaskWritesEnabled,
   resolveDshRelayConfig,
   validateBotRuntimeConfig,
   type BotBrowserConfig,
@@ -32,6 +34,7 @@ import {
 } from "./config.ts";
 import { ComputerBridgeServer } from "./computer-bridge.ts";
 import { BotDshDispatch } from "./dsh-dispatch.ts";
+import { createDshTaskCall, createDshTaskLookup } from "./dsh-task-call.ts";
 import { DshTailnetRelayServer, openDirectDshSocket, type DshDialer } from "./dsh-transport.ts";
 import {
   BotConnectorStatusRegistry,
@@ -213,7 +216,10 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
   const dshRelay = relayConfig ? new DshTailnetRelayServer(relayConfig) : null;
   mkdirSync(config.dataDir, { recursive: true });
 
-  const ledger = new BotLedger(options.ledgerDbPath ?? join(config.dataDir, "ledger.sqlite"));
+  let getTimeRef: (() => PlatformTime) | null = null;
+  const ledger = new BotLedger(options.ledgerDbPath ?? join(config.dataDir, "ledger.sqlite"), {
+    now: () => (getTimeRef ? getTimeRef().now : Date.now()),
+  });
   const sandbox = new BotSandboxFs(config.dataDir, options.sandboxLimits);
 
   let platformSyncRef: BotPlatformSync | null = null;
@@ -229,6 +235,7 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
           const now = Date.now();
           return { now, lastTrustedNow: ledger.getTrustedClockHighWater(), trusted: true };
         });
+  getTimeRef = getTime;
 
   const resolvedBrowserConfig = resolveBotBrowserConfig(config);
   const effectiveBrowserConfig: BotBrowserConfig = options.browser?.config
@@ -412,9 +419,13 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
     options.mail, ledger.mail, config.platformId, config.platformOrigin, assertConnectorsAccess, () => getTime().now,
   );
 
+  const dshDialer: DshDialer = options.dshDialer ?? (dshRelay ? dshRelay.dial.bind(dshRelay) : openDirectDshSocket);
+  const dshTaskWrites = dshEnabled && dshTaskWritesEnabled(config);
   const dshDispatch = dshEnabled ? new BotDshDispatch({ admission, ledger, nodeKeyPair: options.nodeKeyPair,
-    dial: options.dshDialer ?? (dshRelay ? dshRelay.dial.bind(dshRelay) : openDirectDshSocket),
+    dial: dshDialer,
     taskSync: () => platformSyncRef,
+    taskWrites: dshTaskWrites,
+    ...(dshTaskWrites ? { taskActions: dshTaskActions(config) } : {}),
     issueLease: (body, signal) => {
       if (!platformSyncRef) throw new BotError("dsh/unavailable");
       return platformSyncRef.issueDshLease(body, signal);
@@ -495,6 +506,39 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
     mail,
     appConnections,
     dshDispatch,
+    dshTaskWrites: dshTaskWrites && Boolean(dshDispatch),
+    ...(dshTaskWrites && dshDispatch ? {
+      createTaskCall: ({ session, scope, authorize, signal }: Parameters<NonNullable<import("./transport.ts").BotWssServerOptions["createTaskCall"]>>[0]) => {
+        if (!platformSyncRef) throw new BotError("dsh/unavailable");
+        return createDshTaskCall({
+          sync: platformSyncRef,
+          nodeKeyPair: options.nodeKeyPair,
+          dial: dshDialer,
+          scope,
+          authorize,
+          signal,
+          verifyHostGrant: (hostId, grantEpoch) => {
+            const current = dshDispatch.grantEpochForHost(session, hostId);
+            if (current === undefined) throw new BotError("permission/denied");
+            if (current !== grantEpoch) throw new BotError("dsh/target-changed");
+          },
+          trackOperation: dshDispatch.trackTaskOperation.bind(dshDispatch),
+        });
+      },
+      createTaskLookup: ({ session, scope, authorize, signal }: Parameters<NonNullable<import("./transport.ts").BotWssServerOptions["createTaskLookup"]>>[0]) => {
+        if (!platformSyncRef) throw new BotError("dsh/unavailable");
+        return createDshTaskLookup({
+          sync: platformSyncRef,
+          nodeKeyPair: options.nodeKeyPair,
+          dial: dshDialer,
+          scope,
+          authorize,
+          signal,
+          resolveGrantEpoch: hostId => dshDispatch.grantEpochForHost(session, hostId),
+          trackOperation: dshDispatch.trackTaskOperation.bind(dshDispatch),
+        });
+      },
+    } : {}),
     computer: computerBridge ?? undefined,
     skills,
     connectorStatusRegistry,

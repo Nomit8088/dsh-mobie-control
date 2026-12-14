@@ -1,6 +1,9 @@
 import { randomBytes, sign } from "node:crypto";
 import { BotError, botDshProofSigningBytes, parseBotDshChallenge, platformCanonicalJson, b64urlDecode, } from "@dsh-mobile/protocol";
 import { nodeSha256Hex, nodeVerifyEd25519 } from "./admission.js";
+import { requestDshTask } from "./dsh-task-client.js";
+import { candidateSchema, taskAction } from "./task-context.js";
+import { taskHash } from "@dsh-mobile/protocol/task-journal";
 const PROBE_MS = 2_500;
 const SETUP_MS = 6_000;
 const RPC_MS = 8_000;
@@ -22,12 +25,106 @@ export function redactDshText(value, max) {
         .replace(/\b(https?:\/\/)[^/\s@]+:[^/\s@]+@/gu, "$1[redacted]@")
         .replace(/[^\S\n]+/gu, " ").replace(/[\p{Cc}\p{Cf}\p{Cs}]/gu, " ").trim().slice(0, max);
 }
+/** Every method a task write needs, including chunked context upload. Discovery alone never confers execution authority. */
+export const DSH_TASK_WRITE_METHODS = ["task/bind", "task/submit", "task/status", "task/context/put"];
+const DEFAULT_TASK_ACTIONS = ["inspect"];
+/** Keep host-reported actions only with the node switch on and a signed directory advertising every write method.
+ * The result is the ordered intersection with the node's own allowance. Unknown names are dropped. */
+export function enforceableTaskActions(enabled, capabilities, reported, allowed = DEFAULT_TASK_ACTIONS) {
+    if (enabled !== true || !capabilities || !DSH_TASK_WRITE_METHODS.every(method => capabilities.includes(method))
+        || !Array.isArray(reported))
+        return [];
+    const result = [];
+    for (const value of reported) {
+        const action = taskAction.safeParse(value);
+        if (action.success && allowed.includes(action.data) && !result.includes(action.data))
+            result.push(action.data);
+    }
+    return result;
+}
 export class BotDshDispatch {
     options;
     #active = new Set();
     #probes = new Map();
     constructor(options) {
         this.options = options;
+    }
+    async discoverTasks(session, scope, filter, authorize, parentSignal) {
+        const sync = this.options.taskSync?.();
+        if (!sync || session.groupScope || !session.context.tasks || !this.usable(session)
+            || scope.accountId !== session.accountId || scope.botId !== session.botId || scope.nodeId !== session.nodeId
+            || scope.spaceId !== session.context.managedSkillSpaceId)
+            throw new BotError("permission/denied");
+        const baseSignal = parentSignal ? AbortSignal.any([parentSignal, AbortSignal.timeout(25_000)]) : AbortSignal.timeout(25_000);
+        const result = [];
+        const checks = [];
+        for (const host of this.hosts(session)) {
+            const { hostId, grantEpoch } = host;
+            if (filter.hostId && hostId !== filter.hostId)
+                continue;
+            const settings = this.settings(session);
+            const check = () => {
+                authorize();
+                if (this.target(session, hostId, settings.revision).grantEpoch !== grantEpoch)
+                    throw new BotError("dsh/target-changed");
+            };
+            checks.push(check);
+            let policyRevision;
+            let capabilities;
+            const seen = new Set();
+            let cursor;
+            await this.trackTaskOperation(check, baseSignal, async (signal) => {
+                do {
+                    check();
+                    const page = await requestDshTask({ sync, signal, authorize: check,
+                        dial: this.options.dial, nodeKeyPair: this.options.nodeKeyPair, method: "task/discover",
+                        onDirectory: (revision, caps) => {
+                            if (policyRevision !== undefined && policyRevision !== revision)
+                                throw new BotError("dsh/target-changed");
+                            if (this.options.taskWrites === true && capabilities !== undefined && platformCanonicalJson([...capabilities].sort()) !== platformCanonicalJson([...caps].sort())) {
+                                throw new BotError("dsh/target-changed");
+                            }
+                            policyRevision = revision;
+                            capabilities = [...caps];
+                        },
+                        request: { accountId: scope.accountId, hostId, grantEpoch, purpose: "discover", scopeDigest: taskHash(scope) },
+                        args: { scope, filter, limit: 50, ...(cursor ? { cursor } : {}) },
+                    }).then(value => {
+                        const page = row(value);
+                        if (!Array.isArray(page.items) || page.items.length > 50 || (page.nextCursor !== undefined && !id(page.nextCursor))) {
+                            throw new BotError("dsh/target-changed");
+                        }
+                        return { items: page.items, nextCursor: id(page.nextCursor) };
+                    });
+                    const writes = this.options.taskWrites === true;
+                    for (const raw of page.items) {
+                        const item = row(raw);
+                        // With writes on, drop unknown or disallowed names before validation instead of failing the page.
+                        const actions = writes ? enforceableTaskActions(true, capabilities, item.enforceableActions, this.options.taskActions ?? DEFAULT_TASK_ACTIONS) : [];
+                        const parsed = candidateSchema.safeParse(writes ? { ...item, enforceableActions: actions, switchRevision: settings.revision }
+                            : { ...item, switchRevision: settings.revision });
+                        if (!parsed.success || parsed.data.hostId !== hostId || parsed.data.grantEpoch !== grantEpoch
+                            || parsed.data.policyRevision !== policyRevision || !parsed.data.expiresAt
+                            || parsed.data.expiresAt <= sync.getTrustedTime().now)
+                            throw new BotError("dsh/target-changed");
+                        // Inventory alone cannot confer execution authority. Off by default.
+                        result.push({ ...parsed.data, enforceableActions: actions });
+                    }
+                    cursor = page.nextCursor;
+                    if (cursor && (seen.has(cursor) || !page.items.length || seen.size >= 200))
+                        throw new BotError("dsh/target-changed");
+                    if (cursor)
+                        seen.add(cursor);
+                } while (cursor);
+            });
+            check();
+        }
+        for (const check of checks)
+            check();
+        const time = sync.getTrustedTime();
+        if (!time.trusted || result.some(item => item.expiresAt <= time.now))
+            throw new BotError("dsh/target-changed");
+        return result;
     }
     hosts(session) {
         if (session.context.dshDispatch !== true || session.scope.permissions.dshDispatch !== true)
@@ -51,6 +148,64 @@ export class BotDshDispatch {
     canSee(session, hostId) {
         try {
             return this.hosts(session).some(host => host.hostId === hostId);
+        }
+        catch {
+            return false;
+        }
+    }
+    /** Return the currently authorized grant epoch for `hostId`, or undefined if revoked/unavailable. */
+    grantEpochForHost(session, hostId) {
+        try {
+            if (session.groupScope || session.context.tasks !== true || !this.settings(session).enabled)
+                return undefined;
+            return this.hosts(session).find(host => host.hostId === hostId)?.grantEpoch;
+        }
+        catch {
+            return undefined;
+        }
+    }
+    /**
+     * Track an in-flight managed task operation (`bot/task/send` or `bot/task/status`) so
+     * `enforcePolicy()`, switch toggles, revocation, or shutdown immediately abort its TLS channel.
+     */
+    async trackTaskOperation(authorize, parent, run) {
+        authorize();
+        const controller = new AbortController();
+        const operation = { authorize, controller };
+        const signal = AbortSignal.any([parent, controller.signal]);
+        signal.throwIfAborted();
+        this.#active.add(operation);
+        const fence = setInterval(() => {
+            try {
+                authorize();
+            }
+            catch (error) {
+                controller.abort(error);
+            }
+        }, 1_000).unref();
+        try {
+            return await run(signal);
+        }
+        finally {
+            clearInterval(fence);
+            this.#active.delete(operation);
+        }
+    }
+    /** Synchronously verify that the private task scope, host grant epoch, and trusted target window still hold. */
+    matchesAuthorizedTarget(session, target) {
+        try {
+            if (session.groupScope || session.context.tasks !== true)
+                return false;
+            const sync = this.options.taskSync?.();
+            if (!sync)
+                return false;
+            const time = sync.getTrustedTime();
+            if (!time.trusted || typeof target.expiresAt !== "number" || !Number.isFinite(target.expiresAt) || time.now >= target.expiresAt)
+                return false;
+            const settings = this.settings(session);
+            if (!settings.enabled || settings.revision !== target.switchRevision)
+                return false;
+            return this.hosts(session).some(host => host.hostId === target.hostId && host.grantEpoch === target.grantEpoch);
         }
         catch {
             return false;

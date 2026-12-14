@@ -1,3 +1,5 @@
+import { TaskService, type TaskScope } from "./task-service.ts";
+import { TaskCommands } from "./task-command.ts";
 import { type BotAccountUsageItem, type BotComputerExecPolicy, type BotComputerSettings, type BotHistoryItem, type BotGrantStatus, type BotLoginRevocation, type BotPendingConfirmation, type BotPersonaPreset, type BotPersonalCommand, type BotPersonalNodeAck, type BotPersonalSettings, type BotPersonalSettingsSetArgs, type BotReasoningEffort, type BotSigned, type BotTurnTerminalStatus, type BotTurnUsage, type TrustKeyset, type TrustState } from "@dsh-mobile/protocol";
 import { BotGoogleStore } from "./google-store.ts";
 import { BotCliStore } from "./cli-store.ts";
@@ -159,10 +161,24 @@ export declare class BotLedger {
     readonly groups: BotGroupStore;
     readonly memories: BotMemoryStore;
     readonly threads: BotThreadStore;
+    get tasks(): TaskService;
+    get commands(): TaskCommands;
+    private taskSourceKey;
+    rememberTaskInput(scope: TaskScope, messageId: string, text: string): void;
+    taskInput(scope: TaskScope, messageId: string, text: string | null): {
+        messageId: string;
+        threadId: string;
+        spaceId: string;
+        source: "human";
+        sourceRevision: number;
+        text: string;
+    } | null;
     readonly skills: BotSkillStore;
     setOnUsageChanged(handler: (() => void) | undefined): void;
     private notifyUsageChanged;
-    constructor(dbPath: string);
+    constructor(dbPath: string, options?: {
+        readonly now?: () => number;
+    });
     private runTransaction;
     getPersonalBotDefinition(botId: string): PersonalBotDefinition | null;
     listPersonalBotDefinitions(): PersonalBotDefinition[];

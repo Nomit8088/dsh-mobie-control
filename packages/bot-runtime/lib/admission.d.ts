@@ -123,6 +123,8 @@ export declare class BotAdmissionController {
     get nodeKeyPair(): Ed25519KeyPair;
     get ledger(): BotLedger;
     get modelCatalog(): BotModelCatalogManager;
+    /** True only when node config explicitly opts into `dshDispatch.enabled && dshDispatch.taskWrites`. */
+    taskWritesEnabled(): boolean;
     getNodeCapabilities(): BotNodeCapabilitiesReport;
     observeSharedRestriction(revision: number | null): void;
     getBotConfig(botId: string): EffectiveBotDefinition | undefined;

@@ -149,10 +149,20 @@ export interface BotDshRelayConfig {
     readonly allowContainerBind?: boolean;
     readonly authTokenFile: string;
 }
+import { type TaskAction } from "./task-context.ts";
 export interface BotDshDispatchConfig {
     readonly enabled: boolean;
     readonly mode?: "direct" | "relay";
+    /** Opt-in managed task execution switch (defaults to off). Gates `bot/v1/tasks-execute`, `bot/task/send`, `bot/task/status`, and host write actions. */
+    readonly taskWrites?: boolean;
+    /** Optional explicit task action allowlist. When omitted and `taskWrites` is enabled, defaults to all 5 native DSH actions per single-user decision D8. */
+    readonly taskActions?: readonly TaskAction[];
 }
+export declare const ALL_DSH_TASK_ACTIONS: readonly TaskAction[];
+/** Task writes stay off unless dispatch is enabled and the node configuration sets exactly true. */
+export declare function dshTaskWritesEnabled(config: Pick<BotRuntimeConfig, "dshDispatch">): boolean;
+/** Resolve configured task actions for `BotDshDispatch` (returns explicit list or all 5 actions under D8 when `taskWrites` is enabled). */
+export declare function dshTaskActions(config: Pick<BotRuntimeConfig, "dshDispatch">): readonly TaskAction[];
 export declare function resolveDshRelayConfig(config: BotRuntimeConfig): {
     host: string;
     port: number;

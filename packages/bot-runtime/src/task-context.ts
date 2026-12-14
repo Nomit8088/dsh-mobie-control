@@ -43,6 +43,8 @@ export interface TaskSources {
   assertAccess(): void;
   /** Exact persistent version, already filtered to the authenticated account, bot, thread and space. */
   readMessage(id: string): Promise<TaskMessage | null>;
+  /** Synchronously check the full ordered evidence and refreshed target against current sources. Required for dispatch, binding adoption and status. */
+  matchesSnapshot?(messages: readonly TaskMessage[], target: Readonly<TaskCandidate>): boolean;
   /** Complete authorized inventory, never just the first page. Empty on missing capability. */
   discover(filter: TaskFilter): Promise<readonly TaskCandidate[]>;
 }

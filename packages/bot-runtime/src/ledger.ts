@@ -394,8 +394,9 @@ export class BotLedger {
   readonly groups: BotGroupStore;
   readonly memories: BotMemoryStore;
   readonly threads: BotThreadStore;
+  readonly #taskNow?: () => number;
   #tasks?: TaskService;
-  get tasks() { return this.#tasks ??= new TaskService({db:this.#db}); }
+  get tasks() { return this.#tasks ??= new TaskService({db:this.#db,...(this.#taskNow ? {now:this.#taskNow} : {})}); }
   get commands() { return new TaskCommands(new TaskJournal(this.#db),this.tasks); }
 
   private taskSourceKey(scope: TaskScope, messageId: string) {
@@ -426,7 +427,8 @@ export class BotLedger {
     this.#onUsageChanged?.();
   }
 
-  constructor(dbPath: string) {
+  constructor(dbPath: string, options?: { readonly now?: () => number }) {
+    this.#taskNow = options?.now;
     this.#db = new DatabaseSync(dbPath);
     this.#db.exec("PRAGMA journal_mode = WAL;");
     this.#db.exec("PRAGMA foreign_keys = ON;");

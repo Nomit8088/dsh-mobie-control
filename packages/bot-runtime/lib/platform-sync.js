@@ -4,7 +4,7 @@ import { SkillConsumer } from "@dsh-mobile/protocol/skill-consumer";
 import { BotSkillInventoryCache, botManifestAllowed, botSkillAuthority, projectBotSkill } from "./managed-skills.js";
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
-import { BOT_CONTROL_MAX_WAIT_MS, CAP_RESOURCES_V1, BOT_CAP_DSH_DISPATCH, BOT_CAP_MANAGED_SKILLS, CAP_ENVIRONMENTS_V1, ENVIRONMENT_HEADER, ENVIRONMENT_NODE_LIST_PATH, isEnvironmentSummaryList, parseEnvironmentRequest, skillMethodForPath, BOT_NODE_IDENTITY_HEADER, BOT_NODE_POLL_HEADER, BOT_NODE_PROOF_HEADER, BOT_PERSONAL_SYNC_BATCH, BotError, PLATFORM_BOT_NODE_CHALLENGES_PATH, PLATFORM_BOT_NODE_CONTROL_ACKS_PATH, PLATFORM_BOT_NODE_CONTROL_PATH, PLATFORM_BOT_NODE_DSH_LEASES_PATH, PLATFORM_BOT_NODE_PERSONAL_SYNC_PATH, PLATFORM_BOT_NODE_PUSH_EVENTS_PATH, PLATFORM_BOT_NODE_REGISTER_PATH, PLATFORM_BOT_NODE_REPORT_PATH, PLATFORM_BOT_NODE_USAGE_PATH, PLATFORM_TIME_PATH, advancePlatformTime, b64urlDecode, b64urlEncode, botCanonicalJson, botNodeControlAckDigestBytes, botNodeHttpProofSigningBytes, botPersonalCommandSigningBytes, checkPlatformWindow, parseBotNodeControlAckRequest, parseBotNodeControlPollResponse, parseBotNodeHttpChallenge, parseBotNodeRegisterResponse, parseBotNodeReportResponse, parseBotNodeUsageReportResponse, parseBotPersonalNodeSyncResponse, parseBotPushEventResponse, parseBotSigned, parseBotDshSignedLease, parsePlatformSigned, verifyPlatformSigned, platformCanonicalJson, verifyBotSigned, verifyPlatformTimeResponse, PLATFORM_TRUST_KEYS_PATH, applyTrustBundle, bootstrapTrust, trustEffectiveKeyset, verifyBotPersonalCommand, } from "@dsh-mobile/protocol";
+import { BOT_CONTROL_MAX_WAIT_MS, CAP_RESOURCES_V1, BOT_CAP_DSH_DISPATCH, BOT_CAP_MANAGED_SKILLS, CAP_ENVIRONMENTS_V1, ENVIRONMENT_HEADER, ENVIRONMENT_NODE_LIST_PATH, isEnvironmentSummaryList, parseEnvironmentRequest, skillMethodForPath, BOT_NODE_IDENTITY_HEADER, BOT_NODE_POLL_HEADER, BOT_NODE_PROOF_HEADER, BOT_PERSONAL_SYNC_BATCH, BotError, PLATFORM_BOT_NODE_CHALLENGES_PATH, PLATFORM_BOT_NODE_CONTROL_ACKS_PATH, PLATFORM_BOT_NODE_CONTROL_PATH, PLATFORM_BOT_NODE_DSH_LEASES_PATH, PLATFORM_BOT_NODE_TASK_DIRECTORY_PATH, PLATFORM_BOT_NODE_TASK_LEASES_PATH, parseBotTaskDirectoryRequest, parseBotTaskLeaseRequest, parseBotTaskSignedDirectory, parseBotTaskSignedLease, verifyBotTaskDirectory, verifyBotTaskLease, PLATFORM_BOT_NODE_PERSONAL_SYNC_PATH, PLATFORM_BOT_NODE_PUSH_EVENTS_PATH, PLATFORM_BOT_NODE_REGISTER_PATH, PLATFORM_BOT_NODE_REPORT_PATH, PLATFORM_BOT_NODE_USAGE_PATH, PLATFORM_TIME_PATH, advancePlatformTime, b64urlDecode, b64urlEncode, botCanonicalJson, botNodeControlAckDigestBytes, botNodeHttpProofSigningBytes, botPersonalCommandSigningBytes, checkPlatformWindow, parseBotNodeControlAckRequest, parseBotNodeControlPollResponse, parseBotNodeHttpChallenge, parseBotNodeRegisterResponse, parseBotNodeReportResponse, parseBotNodeUsageReportResponse, parseBotPersonalNodeSyncResponse, parseBotPushEventResponse, parseBotSigned, parseBotDshSignedLease, parsePlatformSigned, verifyPlatformSigned, platformCanonicalJson, verifyBotSigned, verifyPlatformTimeResponse, PLATFORM_TRUST_KEYS_PATH, applyTrustBundle, bootstrapTrust, trustEffectiveKeyset, verifyBotPersonalCommand, } from "@dsh-mobile/protocol";
 import { nodeSha256Hex, nodeVerifyEd25519, } from "./admission.js";
 import { utcDayKey } from "./ledger.js";
 import { BOT_RUNTIME_VERSION } from "./types.js";
@@ -485,6 +485,54 @@ export class BotPlatformSync {
             throw new BotError("capability/unavailable");
         }
         return response.body;
+    }
+    async taskAuthority(body, signal, reauthorize) {
+        signal.throwIfAborted();
+        reauthorize();
+        const path = "purpose" in body ? PLATFORM_BOT_NODE_TASK_LEASES_PATH : PLATFORM_BOT_NODE_TASK_DIRECTORY_PATH;
+        const response = await this.authenticatedNodeRequest({ path, method: "POST", purpose: "bot-node-control",
+            body, signal, reauthorize, timeoutMs: 4_000 }).catch(error => {
+            signal.throwIfAborted();
+            if (error instanceof BotError)
+                throw error;
+            if (error instanceof PlatformSyncHttpError && (error.status === 403 || error.status === 409))
+                throw new BotError("dsh/target-changed");
+            throw new BotError("dsh/unavailable");
+        });
+        const kid = ("purpose" in body ? parseBotTaskSignedLease : parseBotTaskSignedDirectory)(response.body)?.kid;
+        if (!kid)
+            throw new BotError("auth/invalid");
+        let keyset = this.#ledger.getKeyset();
+        if (!keyset?.keys.some(key => key.kid === kid))
+            keyset = (await this.syncKeysets(signal)).keyset;
+        signal.throwIfAborted();
+        reauthorize();
+        return { signed: response.body, ctx: { issuer: this.#config.platformId, keyset, time: this.getTrustedTime(), verify: nodeVerifyEd25519,
+                hostId: body.hostId, accountId: body.accountId, grantEpoch: body.grantEpoch, nodeId: this.#config.nodeId,
+                nodeKeyFingerprint: this.#nodeKeyPair.fingerprint } };
+    }
+    async taskDirectory(input, signal, reauthorize) {
+        const body = parseBotTaskDirectoryRequest(input);
+        if (!body)
+            throw new BotError("permission/denied");
+        const { signed, ctx } = await this.taskAuthority(body, signal, reauthorize);
+        const directory = parseBotTaskSignedDirectory(signed);
+        if (!directory || !verifyBotTaskDirectory(directory, ctx))
+            throw new BotError("auth/invalid");
+        return directory;
+    }
+    async issueTaskLease(input, signal, reauthorize) {
+        const body = parseBotTaskLeaseRequest(input);
+        if (!body)
+            throw new BotError("permission/denied");
+        const { signed, ctx } = await this.taskAuthority(body, signal, reauthorize);
+        const lease = parseBotTaskSignedLease(signed);
+        const p = verifyBotTaskLease(lease, ctx);
+        if (!lease || !p || p.purpose !== body.purpose || p.taskId !== body.taskId || p.scopeDigest !== body.scopeDigest
+            || p.policyRevision !== body.policyRevision || p.tailnetEndpoint !== body.tailnetEndpoint || p.tlsSpkiSha256B64 !== body.tlsSpkiSha256B64
+            || platformCanonicalJson(p.requestedCaps) !== platformCanonicalJson(body.requestedCaps))
+            throw new BotError("auth/invalid");
+        return lease;
     }
     async issueDshLease(body, signal) {
         const response = await this.authenticatedNodeRequest({ path: PLATFORM_BOT_NODE_DSH_LEASES_PATH,

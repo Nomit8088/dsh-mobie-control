@@ -22,7 +22,7 @@ import {
   BOT_CAP_MAIL_CONNECTION,
   BOT_CAP_GITLAB_CONNECTION,
   BOT_CAP_CTEAM_CONNECTION,
-  BOT_CAP_DSH_DISPATCH, BOT_CAP_TASKS,
+  BOT_CAP_DSH_DISPATCH, BOT_CAP_TASKS, BOT_CAP_TASKS_EXECUTE,
   BOT_CAP_OBSIDIAN_CONNECTION,
   BOT_CAP_MODEL_OPTIONS,
   BOT_CAP_REASONING,
@@ -100,6 +100,7 @@ import {
   type PlatformTime,
 } from "@dsh-mobile/protocol";
 import {
+  dshTaskWritesEnabled,
   getEffectiveBotDefinition,
   resolveBotMemoryConfig,
   resolveEffectiveQuotas,
@@ -337,6 +338,11 @@ export class BotAdmissionController {
 
   get modelCatalog(): BotModelCatalogManager {
     return this.#modelCatalog;
+  }
+
+  /** True only when node config explicitly opts into `dshDispatch.enabled && dshDispatch.taskWrites`. */
+  taskWritesEnabled(): boolean {
+    return dshTaskWritesEnabled(this.#config);
   }
 
   getNodeCapabilities(): BotNodeCapabilitiesReport {
@@ -1571,6 +1577,9 @@ export class BotNodeHandshakeSession {
       if (cap === BOT_CAP_OBSIDIAN_CONNECTION) return nodeCaps.obsidianConnector === true && scope.permissions.connectors;
       if (cap === BOT_CAP_TASKS) return !!managedSpace && scope.permissions.dshDispatch === true
         && this.#offeredCaps.includes(BOT_CAP_DSH_DISPATCH) && this.#offeredCaps.includes(BOT_CAP_THREADS);
+      if (cap === BOT_CAP_TASKS_EXECUTE) return this.#controller.taskWritesEnabled() && !!managedSpace
+        && scope.permissions.dshDispatch === true && this.#offeredCaps.includes(BOT_CAP_TASKS)
+        && this.#offeredCaps.includes(BOT_CAP_DSH_DISPATCH) && this.#offeredCaps.includes(BOT_CAP_THREADS);
       if (cap === BOT_CAP_DSH_DISPATCH) return scope.permissions.dshDispatch === true;
       if (cap === BOT_CAP_COMPUTER) return scope.permissions.computer === true && computerContext !== null;
       return true;
@@ -1612,6 +1621,7 @@ export class BotNodeHandshakeSession {
       ...(negotiatedCaps.includes(BOT_CAP_CTEAM_CONNECTION) ? { cteamConnection: true as const } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_OBSIDIAN_CONNECTION) ? { obsidianConnection: true as const } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_TASKS) ? { tasks: true as const } : {}),
+      ...(negotiatedCaps.includes(BOT_CAP_TASKS_EXECUTE) ? { tasksExecute: true as const } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_DSH_DISPATCH) ? { dshDispatch: true as const } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_COMPUTER) && computerContext ? { computer: computerContext } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_TURN_STATUS) ? { turnStatus: true as const } : {}),

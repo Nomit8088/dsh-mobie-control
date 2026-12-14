@@ -1,7 +1,9 @@
-import { type BotDshConnectionRequest, type BotDshConnectionView, type BotDshDispatchReceipt, type BotDshHostSummary, type BotDshLeaseRequest, type PlatformSigned } from "@dsh-mobile/protocol";
+import { type BotDshConnectionRequest, type BotDshConnectionView, type BotDshDispatchReceipt, type BotDshHostSummary, type BotDshLeaseRequest, type BotTaskMethod, type PlatformSigned } from "@dsh-mobile/protocol";
 import { type BotAdmissionController, type BotSessionActor, type Ed25519KeyPair } from "./admission.ts";
 import type { DshDialer } from "./dsh-transport.ts";
 import type { BotLedger } from "./ledger.ts";
+import type { BotPlatformSync } from "./platform-sync.ts";
+import { type TaskAction, type TaskCandidate, type TaskFilter, type TaskScope } from "./task-context.ts";
 /** Keep snippets textual and bounded. Remove common secret formats before truncating. */
 export declare function redactDshText(value: unknown, max: number): string;
 export type DshReadRequest = {
@@ -44,6 +46,11 @@ export interface DshPreparedTarget {
     readonly sessionName: string | null;
 }
 type LeaseIssuer = (input: BotDshLeaseRequest, signal: AbortSignal) => Promise<PlatformSigned<"bot-dsh-lease">>;
+/** Every method a task write needs, including chunked context upload. Discovery alone never confers execution authority. */
+export declare const DSH_TASK_WRITE_METHODS: readonly BotTaskMethod[];
+/** Keep host-reported actions only with the node switch on and a signed directory advertising every write method.
+ * The result is the ordered intersection with the node's own allowance. Unknown names are dropped. */
+export declare function enforceableTaskActions(enabled: boolean, capabilities: readonly string[] | undefined, reported: unknown, allowed?: readonly TaskAction[]): TaskAction[];
 export declare class BotDshDispatch {
     #private;
     private readonly options;
@@ -53,10 +60,47 @@ export declare class BotDshDispatch {
         nodeKeyPair: Ed25519KeyPair;
         issueLease: LeaseIssuer;
         dial: DshDialer;
+        taskSync?: () => BotPlatformSync | null | undefined;
+        /** Node configuration only. Never derived from a peer, a phone request or a host report. */
+        taskWrites?: boolean;
+        /** Actions this node permits for task writes. Defaults to inspect only. */
+        taskActions?: readonly TaskAction[];
     });
+    discoverTasks(session: BotSessionActor, scope: TaskScope, filter: TaskFilter, authorize: () => void, parentSignal?: AbortSignal): Promise<{
+        hostId: string;
+        projectId: string;
+        versionFamily: string;
+        workspaceId: string;
+        title: string;
+        registered: boolean;
+        archived: boolean;
+        online: boolean;
+        environmentRevision: number;
+        catalogRevision: number;
+        grantEpoch: number;
+        policyRevision: number;
+        switchRevision: number;
+        enforceableActions: ("discuss" | "inspect" | "writeCode" | "test" | "publishMR")[];
+        skillIds: string[];
+        connectorRevisions: Record<string, number>;
+        sessionId?: string | undefined;
+        skillDigest?: string | undefined;
+        running?: boolean | undefined;
+        updatedAt?: number | undefined;
+        expiresAt?: number | undefined;
+    }[]>;
     private hosts;
     usable(session: BotSessionActor): boolean;
     canSee(session: BotSessionActor, hostId: unknown): boolean;
+    /** Return the currently authorized grant epoch for `hostId`, or undefined if revoked/unavailable. */
+    grantEpochForHost(session: BotSessionActor, hostId: string): number | undefined;
+    /**
+     * Track an in-flight managed task operation (`bot/task/send` or `bot/task/status`) so
+     * `enforcePolicy()`, switch toggles, revocation, or shutdown immediately abort its TLS channel.
+     */
+    trackTaskOperation<T>(authorize: () => void, parent: AbortSignal, run: (signal: AbortSignal) => Promise<T>): Promise<T>;
+    /** Synchronously verify that the private task scope, host grant epoch, and trusted target window still hold. */
+    matchesAuthorizedTarget(session: BotSessionActor, target: Pick<TaskCandidate, "hostId" | "grantEpoch" | "switchRevision" | "expiresAt">): boolean;
     private settings;
     private target;
     enforcePolicy(): void;

@@ -2695,6 +2695,20 @@ export class MastraEngine {
             hasMore,
         };
     }
+    readTaskText(scope, messageId) {
+        const db = this.#historyDb ??= new DatabaseSync(this.#mastraDbPath, { readOnly: true });
+        const row = db.prepare(`SELECT content FROM ${TABLE_MESSAGES}
+      WHERE thread_id = ? AND "resourceId" = ? AND id = ? AND role = 'user'`)
+            .get(scope.threadId, botResourceId(scope.botId, scope.accountId), messageId);
+        if (typeof row?.content !== "string")
+            return null;
+        try {
+            return extractMessageText({ content: JSON.parse(row.content) });
+        }
+        catch {
+            return null;
+        }
+    }
     annotateHistory(botId, accountId, threadId, items) {
         const evidence = this.#ledger.readTurnEvidence(botId, accountId, threadId, items.map(item => item.messageId));
         return items.map(item => {

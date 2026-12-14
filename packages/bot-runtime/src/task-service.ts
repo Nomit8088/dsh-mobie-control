@@ -1,7 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import { BotError } from "@dsh-mobile/protocol";
-import { TaskJournal, taskHash, type TaskCommand } from '@dsh-mobile/protocol/task-journal';
-import { encodeTaskCommand, preflightMessage } from './task-command.ts';
+import { TaskJournal, taskHash, type TaskCommand, type TaskReceipt } from '@dsh-mobile/protocol/task-journal';
+import { encodeTaskCommand, preflightMessage, type TaskStatusRef } from './task-command.ts';
 import { z } from "zod";
 import {
   candidateSchema, digest, filterFields, newId, readEvidence, readSources, validateReplies, requireTask, scopeSchema, taskAction, taskId,
@@ -50,15 +50,28 @@ function usable(target: TaskCandidate, actions: TaskAction[], now: number) {
 
 // TaskCommands instances are short-lived. Coordinate callers across ledger handles.
 // A closed handle cannot write a late response. The durable record survives a crash.
-type StatusCheck = { commandId: string; contextId: string; token: string; pid?: number };
+type Progress = Pick<TaskReceipt,'phase' | 'turnId' | 'sourceSeq'>;
+type StatusCheck = { commandId: string; contextId: string; token: string; pid?: number; requireProgress?: boolean; floor?: Progress };
+
+// An unprojected reply is only a lower bound. It never supplies a successful status by itself.
+function covers(next: Progress, floor: Progress) {
+  if (next.phase === 'accepted' || (floor.turnId && next.turnId !== floor.turnId)) return false;
+  if (floor.phase === 'completed' || floor.phase === 'failed' || floor.phase === 'cancelled')
+    return next.phase === floor.phase && next.sourceSeq === floor.sourceSeq && next.turnId === floor.turnId;
+  if (floor.phase === 'running' && next.phase === 'queued') return false;
+  if (floor.sourceSeq === undefined) return true;
+  return next.sourceSeq !== undefined && (next.sourceSeq > floor.sourceSeq
+    || (next.sourceSeq === floor.sourceSeq && next.phase === floor.phase));
+}
+
 // Keep explicit completion evidence if cleanup failed. A different module instance
 // with an empty registry must not infer that the original caller has stopped.
-const localChecks = new Map<string, {token: string; db: DatabaseSync | null}>();
+const localChecks = new Map<string, {db: DatabaseSync | null}>();
 function inFlight(check: StatusCheck) {
   if (!check.pid) return false;
   if (check.pid === process.pid) {
-    const local = localChecks.get(check.commandId);
-    return local?.token !== check.token || (local.db !== null && local.db.isOpen);
+    const local = localChecks.get(check.token);
+    return !local || (local.db !== null && local.db.isOpen);
   }
   // Signal zero checks existence without delivering a signal. Fail closed on access errors.
   try { process.kill(check.pid,0); return true; }
@@ -69,6 +82,8 @@ function inFlight(check: StatusCheck) {
 export class TaskService {
   private readonly db: DatabaseSync;
   private readonly journal: TaskJournal;
+  // Preserve full evidence (including an accepted prefix) off the wire and out of the ledger.
+  private readonly snapshots = new WeakMap<TaskAuthority, () => void>();
   private readonly now: () => number;
   constructor(options: { db: DatabaseSync; now?: () => number }) {
     this.db = options.db;
@@ -82,7 +97,47 @@ export class TaskService {
       CREATE TABLE IF NOT EXISTS task_bindings (
         session_key TEXT PRIMARY KEY, owner TEXT NOT NULL, task_id TEXT NOT NULL, UNIQUE(owner,task_id)
       ) STRICT;
+      CREATE TABLE IF NOT EXISTS task_binding_proofs (
+        command_id TEXT PRIMARY KEY, digest TEXT NOT NULL
+      ) STRICT;
     `);
+  }
+
+  // The unbound task has no session coordinate to compare against a cached receipt.
+  private bindingVerified(command: TaskCommand, receipt: TaskReceipt) {
+    const row = this.db.prepare('SELECT digest FROM task_binding_proofs WHERE command_id=?').get(command.commandId);
+    if (!row) return false;
+    requireTask(receipt.phase === 'bound' && row.digest === taskHash([command,receipt.requestId,receipt.sessionId]),
+      'dsh/target-changed');
+    return true;
+  }
+
+  private project(owner: string, command: TaskCommand, reply: TaskReceipt, grant: TaskAuthority,
+    kind: 'firstCall' | 'statusCheck', token: string) {
+    if (command.kind === 'message') {
+      // Persist before projection. A crash or failed write must not let an old accepted reply release the task.
+      const current = this.journal.status(command);
+      const {phase,sourceSeq,turnId} = reply;
+      const valid = current && reply.requestId === current.requestId && reply.sessionId === grant.target.sessionId
+        && ['queued','running','completed','failed','cancelled'].includes(phase)
+        && sourceSeq !== undefined && Number.isSafeInteger(sourceSeq) && sourceSeq >= 0
+        && (taskId.safeParse(turnId).success || ((phase === 'queued' || phase === 'cancelled') && turnId === undefined)) && covers(reply,current);
+      const patch = {requireProgress:true,...(valid ? {floor:{phase,sourceSeq,turnId}} : {})};
+      const marked = this.db.prepare(`UPDATE task_records SET data=json_patch(data,?)
+        WHERE owner=? AND kind=? AND id=? AND json_extract(data,'$.token')=?`)
+        .run(JSON.stringify(patch),owner,kind,command.taskId,token);
+      requireTask(marked.changes === 1 && reply.sessionId === grant.target.sessionId,'dsh/target-changed');
+    }
+    const saved = this.journal.record(command,reply);
+    const durable = this.journal.status(command);
+    requireTask(durable && taskHash(durable) === taskHash(saved),'dsh/target-changed');
+    if (saved.phase === 'bound') {
+      // Only a validated external reply can supply a missing coordinate after interruption.
+      this.db.prepare('INSERT INTO task_binding_proofs VALUES(?,?) ON CONFLICT(command_id) DO NOTHING')
+        .run(command.commandId,taskHash([command,reply.requestId,reply.sessionId]));
+      requireTask(this.bindingVerified(command,saved),'dsh/target-changed');
+    }
+    return saved;
   }
 
   private atomic<T>(fn: () => T): T {
@@ -147,6 +202,22 @@ export class TaskService {
     this.save(owner,'restrictions',taskId,[...new Set([...this.restrictions(owner,taskId),...restrictions])]);
   }
 
+  private checkSnapshot(owner: string, task: Task, messages: TaskMessage[], target: TaskCandidate, sources: TaskSources) {
+    sources.assertAccess();
+    requireTask(sources.matchesSnapshot?.(structuredClone(messages),structuredClone(target)) === true,'dsh/target-changed');
+    sources.assertAccess();
+    this.current(owner,task);
+    const now = this.now();
+    requireTask(now < task.expiresAt && !this.load<Context>(owner,'context',task.contextId).replacedBy,'dsh/target-changed');
+    usable(target,task.actions,now);
+  }
+
+  private checkGrantSnapshot(grant: TaskAuthority) {
+    const check = this.snapshots.get(grant);
+    requireTask(check,'dsh/target-changed');
+    check();
+  }
+
   // Runs inside the journal write transaction, after competing append/detach transactions.
   checkCurrentGrant(scope: TaskScope, grant: TaskAuthority, command: TaskCommand) {
     const owner = digest(scope);
@@ -156,27 +227,92 @@ export class TaskService {
       && !this.load<Context>(owner, 'context', task.contextId).replacedBy, 'dsh/target-changed');
     const existing = this.journal.status(command);
     this.history(owner,task,existing ? 'send' : 'change');
-    if (existing && command.kind === 'message') {
+    if (existing) {
+      // A dead first caller cannot deliver a late reply. Replace its guard with
+      // the exact status check in this transaction, never just on a timeout.
+      const first = this.get<StatusCheck>(owner,'firstCall',task.taskId);
+      if (first) {
+        requireTask(first.commandId === command.commandId && first.contextId === task.contextId,'dsh/target-changed');
+        requireTask(first.pid === undefined || (Number.isSafeInteger(first.pid) && first.pid > 0),'dsh/target-changed');
+      }
+      const recovering = first && !inFlight(first);
+      if (recovering) this.db.prepare("DELETE FROM task_records WHERE owner=? AND kind='firstCall' AND id=?").run(owner,task.taskId);
       const prior = this.get<StatusCheck>(owner,'statusCheck',task.taskId);
-      if (!prior && ['completed','failed','cancelled'].includes(existing.phase)) return;
+      const bound = existing.phase === 'bound' && this.bindingVerified(command,existing);
+      if (!prior && !recovering && (bound || ['completed','failed','cancelled'].includes(existing.phase))) return;
       if (prior) requireTask(prior.commandId === command.commandId && prior.contextId === task.contextId
         && !inFlight(prior),'dsh/target-changed');
-      const check = {commandId:command.commandId,contextId:task.contextId,token:newId('check'),pid:process.pid};
+      const requireProgress = command.kind === 'message' && (prior?.requireProgress
+        || (recovering && (first.pid === undefined || first.requireProgress)));
+      let floor = prior?.floor;
+      if (recovering && first.floor) {
+        if (!floor || covers(first.floor,floor)) floor = first.floor;
+        else requireTask(covers(floor,first.floor),'dsh/target-changed');
+      }
+      const check = {commandId:command.commandId,contextId:task.contextId,token:newId('check'),pid:process.pid,
+        ...(requireProgress ? {requireProgress:true} : {}),floor};
       this.save(owner,'statusCheck',task.taskId,check);
+      requireTask(this.get<StatusCheck>(owner,'statusCheck',task.taskId)?.token === check.token,'dsh/target-changed');
       return check.token;
     }
-    if (!existing) {
-      requireTask(!task.actions.some(action => this.restrictions(owner,task.taskId).includes(action)));
-      // Consumed atomically with the first command intent. A rollback restores the guard.
-      if (grant.target.sessionId && this.get<{requireIdle:boolean}>(owner,'firstWrite',task.taskId)?.requireIdle !== false) {
-        this.save(owner,'firstWrite',task.taskId,{requireIdle:false});
+    requireTask(!this.failedOnSession(owner,task),'dsh/target-changed');
+    requireTask(!task.actions.some(action => this.restrictions(owner,task.taskId).includes(action)));
+    this.checkGrantSnapshot(grant);
+    // Keep original metadata across grant/context replacement, without copying the message body.
+    this.save(owner,'command',command.commandId,{command,contextId:task.contextId});
+    // Consumed atomically with the first command intent. A rollback restores the guard.
+    if (grant.target.sessionId && this.get<{requireIdle:boolean}>(owner,'firstWrite',task.taskId)?.requireIdle !== false) {
+      this.save(owner,'firstWrite',task.taskId,{requireIdle:false});
+    }
+    const first = {commandId:command.commandId,contextId:task.contextId,token:newId('call'),pid:process.pid};
+    this.save(owner,'firstCall',task.taskId,first);
+    requireTask(this.get<StatusCheck>(owner,'firstCall',task.taskId)?.token === first.token,'dsh/target-changed');
+    return first.token;
+  }
+
+  async duringFirstCall(scope: TaskScope, grant: TaskAuthority, command: TaskCommand, token: string,
+    run: () => Promise<TaskReceipt | null>) {
+    const owner = digest(scope);
+    const checkOwner = () => {
+      const current = this.get<StatusCheck>(owner,'firstCall',command.taskId);
+      requireTask(current?.token === token && current.commandId === command.commandId && current.pid === process.pid
+        && current.contextId === grant.contextId,'dsh/target-changed');
+    };
+    checkOwner();
+    requireTask(!localChecks.has(token),'dsh/target-changed');
+    const local: {db: DatabaseSync | null} = {db:this.db};
+    localChecks.set(token,local);
+    let projecting = false;
+    try {
+      // The write lock might have delayed COMMIT past the grant deadline.
+      this.checkGrantSnapshot(grant);
+      const response = await run();
+      // A closed handle can be reopened after another handle recovered its guard.
+      checkOwner();
+      projecting = true;
+      let receipt: TaskReceipt | undefined;
+      if (response && response.phase !== 'unknown') {
+        const prior = this.get<StatusCheck>(owner,'statusCheck',command.taskId);
+        requireTask(!prior?.floor || covers(response,prior.floor),'dsh/target-changed');
+        receipt = this.project(owner,command,response,grant,'firstCall',token);
+        // A discarded older running reply cannot turn accepted into proof of idleness.
+        requireTask(receipt.phase !== 'accepted' || response.phase === 'accepted','dsh/target-changed');
+      } else {
+        receipt = this.journal.status(command);
+        requireTask(receipt,'dsh/target-changed');
       }
+      projecting = false;
+      return receipt;
+    } finally {
+      local.db = null;
+      // A failed projection must outlive even a successful concurrent status check.
+      this.finishCheck(owner,command,token,'firstCall',!projecting);
     }
   }
 
   async duringStatusCheck(scope: TaskScope, command: TaskCommand, token: string, run: () => Promise<boolean | undefined>) {
-    const local: {token: string; db: DatabaseSync | null} = {token,db:this.db};
-    localChecks.set(command.commandId,local);
+    const local: {db: DatabaseSync | null} = {db:this.db};
+    localChecks.set(token,local);
     let recorded = false;
     try {
       recorded = await run() === true;
@@ -184,14 +320,17 @@ export class TaskService {
       local.db = null;
       // Record first. A crash between commits leaves the exact check recoverable.
       // On interruption release the live owner only. Context changes stay blocked.
-      if (this.db.isOpen) {
-        const finish = recorded ? 'DELETE FROM task_records' : `UPDATE task_records SET data=json_remove(data,'$.pid')`;
-        this.db.prepare(`${finish} WHERE owner=? AND kind='statusCheck' AND id=?
-          AND json_extract(data,'$.token')=? AND json_extract(data,'$.commandId')=?`)
-          .run(digest(scope),command.taskId,token,command.commandId);
-        localChecks.delete(command.commandId);
-      }
+      this.finishCheck(digest(scope),command,token,'statusCheck',recorded);
     }
+  }
+
+  private finishCheck(owner: string, command: TaskCommand, token: string, kind: 'firstCall' | 'statusCheck', release: boolean) {
+    if (!this.db.isOpen) return;
+    const finish = release ? 'DELETE FROM task_records' : `UPDATE task_records SET data=json_remove(data,'$.pid')`;
+    this.db.prepare(`${finish} WHERE owner=? AND kind=? AND id=?
+      AND json_extract(data,'$.token')=? AND json_extract(data,'$.commandId')=?`)
+      .run(owner,kind,command.taskId,token,command.commandId);
+    localChecks.delete(token);
   }
 
   private acceptedCount(context: Context) {
@@ -209,16 +348,31 @@ export class TaskService {
   // Initial preparations and append receipts both carry the task/context pair. Early
   // databases did not create a prepared row for every appended context.
   private history(owner: string, task: Task, mode: 'change' | 'send' = 'change') {
-    if (mode === 'change') requireTask(!this.get(owner,'statusCheck',task.taskId),'dsh/target-changed');
+    if (mode === 'change') requireTask(!this.get(owner,'statusCheck',task.taskId)
+      && !this.get(owner,'firstCall',task.taskId),'dsh/target-changed');
     const ids = this.db.prepare(`SELECT id FROM task_records
         WHERE owner=? AND kind='prepared' AND json_extract(data,'$.taskId')=?
       UNION SELECT json_extract(data,'$.response.contextId') AS id FROM task_records
         WHERE owner=? AND kind='receipt' AND json_extract(data,'$.response.taskId')=?
-          AND json_type(data,'$.response.contextId')='text'`).all(owner,task.taskId,owner,task.taskId);
-    const lookup = this.db.prepare('SELECT receipt FROM task_commands WHERE command_id=?');
-    const phase = (kind: string, ref: string) => {
-      const row = lookup.get(taskHash([task.taskId,kind,ref]));
-      return row && JSON.parse(String(row.receipt)).phase as string;
+          AND json_type(data,'$.response.contextId')='text'
+      UNION SELECT json_extract(data,'$.contextId') AS id FROM task_records
+        WHERE owner=? AND kind='command' AND json_extract(data,'$.command.taskId')=?`)
+      .all(owner,task.taskId,owner,task.taskId,owner,task.taskId);
+    const phase = (kind: TaskCommand['kind'], ref: string) => {
+      const id = taskHash([task.taskId,kind,ref]);
+      const original = this.get<{command:TaskCommand;contextId:string}>(owner,'command',id);
+      if (!original) {
+        // An uncorroborated legacy intent cannot prove either submission or absence.
+        if (this.db.prepare('SELECT 1 FROM task_commands WHERE command_id=?').get(id)) throw new BotError('dsh/result-unknown');
+        return;
+      }
+      const {command,contextId} = original;
+      requireTask(command.commandId === id && command.kind === kind && command.taskId === task.taskId
+        && command.hostId === task.target.hostId && (kind === 'bind' || contextId === ref),'dsh/target-changed');
+      const receipt = this.journal.status(command);
+      requireTask(receipt && (!receipt.sessionId || !task.target.sessionId || receipt.sessionId === task.target.sessionId),
+        'dsh/target-changed');
+      return receipt.phase;
     };
     const binding = phase('bind','initial');
     if (binding && (task.target.sessionId ? binding !== 'bound' : mode !== 'send')) throw new BotError('dsh/result-unknown');
@@ -232,10 +386,22 @@ export class TaskService {
       // Only the current command can be reconciled by a status-only call.
       if (state === 'unknown' && !(mode === 'send' && id === task.contextId)) throw new BotError('dsh/result-unknown');
       // Replacing the active context would strand the only exact status-only request.
-      if (mode !== 'send') requireTask(state !== 'running' && state !== 'queued', 'dsh/target-changed');
+      if (mode !== 'send' || id !== task.contextId) requireTask(state !== 'running' && state !== 'queued', 'dsh/target-changed');
       if (['accepted','queued','running','completed','failed','cancelled'].includes(state)) accepted.push(context);
     }
     return accepted;
+  }
+
+  // A failed or pre-turn cancelled command stays submitted. The host may refuse further input on that
+  // session, so the task cannot continue there without detaching and choosing a target again.
+  // Check every message command of the task: an earlier context may fail or cancel after a later append.
+  private failedOnSession(owner: string, task: Task) {
+    const rows = this.db.prepare(`SELECT data FROM task_records WHERE owner=? AND kind='command'
+      AND json_extract(data,'$.command.taskId')=? AND json_extract(data,'$.command.kind')='message'`).all(owner,task.taskId);
+    return rows.some(row => {
+      const phase = this.journal.status((JSON.parse(String(row.data)) as {command:TaskCommand}).command)?.phase;
+      return phase === 'failed' || phase === 'cancelled';
+    });
   }
 
   private verifiedPrefix(scope: TaskScope, owner: string, task: Task, evidence: Awaited<ReturnType<typeof readEvidence>>,
@@ -314,10 +480,21 @@ export class TaskService {
     requireTask(new Set(keys).size === keys.length, "dsh/target-changed");
     return candidates;
   }
-  private async refresh(target: TaskCandidate, sources: TaskSources) {
+  private refreshTask(owner: string, task: Task, sources: TaskSources) {
+    // A host write (including bind) changes the domain-wide JSONL catalog. Keep
+    // previews, takeovers and a resumed session's first write strictly pinned.
+    // A lost create reply leaves only the original bind intent, which can be queried but never reissued.
+    const dispatched = task.target.sessionId ? !!this.db.prepare(`SELECT 1 FROM task_records
+      WHERE owner=? AND kind='command' AND json_extract(data,'$.command.taskId')=? LIMIT 1`).get(owner,task.taskId)
+      : !!this.get(owner, 'command', taskHash([task.taskId, 'bind', 'initial']));
+    return this.refresh(task.target, sources, dispatched);
+  }
+  private async refresh(target: TaskCandidate, sources: TaskSources, dispatched = false) {
     const items = await this.directory(coordinate(target), sources);
     const current = items.find(t => t.sessionId === target.sessionId);
-    requireTask(current && fingerprint(current) === fingerprint(target), "dsh/target-changed");
+    const expected = dispatched && current && current.catalogRevision > target.catalogRevision
+      ? { ...target, catalogRevision: current.catalogRevision } : target;
+    requireTask(current && fingerprint(current) === fingerprint(expected), "dsh/target-changed");
     return current;
   }
   private async evidence(scope: TaskScope, owner: string, context: Context, sources: TaskSources) {
@@ -415,7 +592,7 @@ export class TaskService {
       const task = this.load<Task>(owner, "task", req.taskId);
       requireTask(task.target.sessionId && (task.state === "authorized" || (replay && task.state === "review-required")));
       const context = this.load<Context>(owner, "context", task.contextId);
-      await this.refresh(task.target, sources);
+      await this.refreshTask(owner, task, sources);
       const ids = replay ? context.messageIds : [...context.messageIds, ...req.messageIds];
       requireTask(ids.length <= 200, "protocol/args-invalid");
       const evidence = await readSources(scope, ids, sources);
@@ -427,6 +604,7 @@ export class TaskService {
         requireTask(task.contextId === replay.contextId && task.contextDigest === evidence.digest, "dsh/target-changed");
         return replay;
       }
+      requireTask(!this.failedOnSession(owner,task),'dsh/target-changed');
       const start = context.messageIds.length;
       const delta = evidence.messages.slice(start);
       requireTask(task.revision === req.expectedRevision && task.contextDigest === digest({ scope, refs: evidence.refs.slice(0, start) }), "dsh/target-changed");
@@ -448,6 +626,7 @@ export class TaskService {
       validateReplies(evidence.messages);
       return commit(() => {
         this.current(owner, task);
+        requireTask(!this.failedOnSession(owner,task),'dsh/target-changed');
         // Check every direct append even if a newer source revision omits deniedActions.
         for (const m of delta) this.checkRestrictionSource(owner,task.taskId,m);
         const denied = new Set([...evidence.deniedActions,...this.restrictions(owner,task.taskId)]);
@@ -496,6 +675,7 @@ export class TaskService {
         this.current(owner, task);
         requireTask(task.state === "confirming", "dsh/target-changed");
         if (req.decision === "allow") {
+          requireTask(!this.failedOnSession(owner,task),'dsh/target-changed');
           requireTask(this.bindingVersion(scope,task.target) === priorBinding,'dsh/target-changed');
           requireTask(!this.load<Context>(owner,'context',task.contextId).replacedBy, 'dsh/target-changed');
           requireTask(!task.actions.some(action => this.restrictions(owner,task.taskId).includes(action)));
@@ -531,6 +711,7 @@ export class TaskService {
         const previous = route.taskId ? this.load<Task>(owner, "task", route.taskId) : undefined;
         requireTask(previous?.revision === route.taskRevision && !this.get(owner, "prepared", context.contextId), "dsh/target-changed");
         if (previous) {
+          requireTask(!this.failedOnSession(owner,previous),'dsh/target-changed');
           for (const action of this.restrictions(owner,previous.taskId)) {
             requireTask(!actions.includes(action));
             if (!evidence.deniedActions.includes(action)) evidence.deniedActions.push(action);
@@ -573,25 +754,76 @@ export class TaskService {
     });
   }
 
-  async authorized(input: TaskScope, id: string, sources: TaskSources): Promise<TaskAuthority> {
+  private async verifyTask(input: TaskScope, id: string, sources: TaskSources, mode: 'send' | 'status') {
     const scope = scopeSchema.parse(input);
     const owner = digest(scope);
     sources.assertAccess();
     const task = this.load<Task>(owner, "task", id);
-    requireTask((task.state === "authorized" || task.state === "created") && task.grantId);
+    requireTask((task.state === "authorized" || (mode === 'send' && task.state === "created")) && task.grantId);
     const context = this.load<Context>(owner, "context", task.contextId);
     const result = await this.evidence(scope, owner, context, sources);
-    const target = await this.refresh(task.target, sources);
+    const target = await this.refreshTask(owner, task, sources);
     requireTask(!this.load<Context>(owner,'context',task.contextId).replacedBy,'dsh/target-changed');
     this.current(owner, task);
     requireTask(task.contextDigest === result.digest && this.now() < task.expiresAt);
     usable(target, task.actions, this.now());
+    return {scope,owner,task,result,target};
+  }
+
+  // Reconstruct the original payload from verified sources. No claim, first-write guard or intent creation.
+  private async withStatus<T>(input: TaskScope, ref: TaskStatusRef, sources: TaskSources, operation: 'acquire' | 'record',
+    run: (scope: TaskScope, grant: TaskAuthority, command: TaskCommand, receipt: TaskReceipt, check: () => void) => T) {
+    const {scope,owner,task,result,target} = await this.verifyTask(input,ref.taskId,sources,'status');
+    const check = () => this.checkSnapshot(owner,task,result.messages,target,sources);
+    const verify = () => {
+      const count = this.verifiedPrefix(scope,owner,task,result,'send');
+      const grant = this.authority(task,result.messages.slice(count));
+      const {command} = encodeTaskCommand(scope,grant,task.target.sessionId ? 'message' : 'bind');
+      requireTask(command.commandId === ref.commandId,'dsh/target-changed');
+      const receipt = this.journal.status(command);
+      requireTask(receipt && receipt.requestId === ref.requestId,'dsh/target-changed');
+      requireTask(command.kind !== 'message' || receipt.phase === 'unknown' || receipt.sessionId === grant.target.sessionId,
+        'dsh/target-changed');
+      check();
+      return run(scope,grant,command,receipt,check);
+    };
+    // Only acquisition needs a transaction. The durable check pins the task while
+    // TaskJournal.record performs its own autocommit compare-and-swap.
+    return operation === 'acquire' ? this.atomic(verify) : verify();
+  }
+
+  statusCommand(input: TaskScope, ref: TaskStatusRef, sources: TaskSources) {
+    return this.withStatus(input,ref,sources,'acquire',(scope,grant,command,receipt,check) => ({
+      command,receipt,check,token:this.checkCurrentGrant(scope,grant,command),
+    }));
+  }
+
+  recordStatus(input: TaskScope, ref: TaskStatusRef, sources: TaskSources, token: string, reply: TaskReceipt) {
+    return this.withStatus(input,ref,sources,'record',(scope,grant,command) => {
+      const owner = digest(scope);
+      const check = this.get<StatusCheck>(owner,'statusCheck',command.taskId);
+      requireTask(check?.token === token && check.commandId === command.commandId && check.contextId === grant.contextId
+        && reply.requestId === ref.requestId,'dsh/target-changed');
+      const first = this.get<StatusCheck>(owner,'firstCall',command.taskId);
+      if (command.kind === 'message' && ((reply.phase === 'accepted' && (check.requireProgress || first?.requireProgress))
+        || (check.floor && !covers(reply,check.floor)) || (first?.floor && !covers(reply,first.floor)))) {
+        requireTask(reply.sessionId === grant.target.sessionId,'dsh/target-changed');
+        return;
+      }
+      const saved = this.project(owner,command,reply,grant,'statusCheck',token);
+      return saved.phase === reply.phase && saved.sourceSeq === reply.sourceSeq ? saved : undefined;
+    });
+  }
+
+  async authorized(input: TaskScope, id: string, sources: TaskSources): Promise<TaskAuthority> {
+    const {scope,owner,task,result,target} = await this.verifyTask(input,id,sources,'send');
     if (task.state === "created") {
       this.atomic(() => {
-        sources.assertAccess();
-        this.current(owner, task);
+        this.checkSnapshot(owner,task,result.messages,target,sources);
         this.claim(scope, owner, task, target);
-        this.save(owner, "task", task.taskId, { ...task, state: "authorized", revision: task.revision + 1 });
+        task.state = 'authorized';
+        task.revision++;
+        this.save(owner, "task", task.taskId, task);
       });
     }
     const count = this.verifiedPrefix(scope,owner,task,result,'send');
@@ -603,6 +835,7 @@ export class TaskService {
       // Pre-upgrade bindings have no origin marker. Require positive idle evidence for the first write.
       if (guard?.requireIdle ?? (count === 0)) requireTask(target.running === false,'dsh/target-changed');
     }
+    this.snapshots.set(grant,() => this.checkSnapshot(owner,task,result.messages,target,sources));
     return grant;
   }
 
@@ -612,7 +845,16 @@ export class TaskService {
     const owner = digest(scope);
     requireTask(taskId.safeParse(sessionId).success, "protocol/args-invalid");
     const task = this.atomic(() => {
+      sources.assertAccess();
       const t = this.load<Task>(owner, "task", authority.taskId);
+      requireTask(this.now() < t.expiresAt && !this.load<Context>(owner,'context',t.contextId).replacedBy,'dsh/target-changed');
+      requireTask(!this.get(owner,'statusCheck',t.taskId) && !this.get(owner,'firstCall',t.taskId),'dsh/target-changed');
+      const {command} = encodeTaskCommand(scope,authority,'bind');
+      const receipt = this.journal.status(command);
+      requireTask(!authority.target.sessionId && receipt?.phase === 'bound' && receipt.sessionId === sessionId
+        && this.bindingVerified(command,receipt),'dsh/target-changed');
+      this.history(owner,t,'send');
+      this.checkGrantSnapshot(authority);
       requireTask(t.grantId === authority.grantId && t.contextDigest === authority.contextDigest);
       if (t.target.sessionId) {
         requireTask(t.target.sessionId === sessionId, "dsh/target-changed");

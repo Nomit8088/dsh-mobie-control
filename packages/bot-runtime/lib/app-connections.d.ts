@@ -68,7 +68,7 @@ export declare class BotAppConnections {
     }): Promise<{
         action: string;
         items: {
-            kind: "project" | "file" | "issue" | "branch" | "tree_entry" | "commit" | "merge_request" | "pipeline" | "job" | "note" | "blob";
+            kind: "file" | "project" | "issue" | "branch" | "tree_entry" | "commit" | "merge_request" | "pipeline" | "job" | "note" | "blob";
             id?: string | number | undefined;
             iid?: number | undefined;
             projectId?: number | undefined;
@@ -84,7 +84,7 @@ export declare class BotAppConnections {
             sourceBranch?: string | undefined;
             targetBranch?: string | undefined;
             updatedAt?: string | undefined;
-            contentStatus?: "binary" | "text" | "too_large" | undefined;
+            contentStatus?: "text" | "binary" | "too_large" | undefined;
             contentTruncated?: boolean | undefined;
             startLine?: number | undefined;
         }[];

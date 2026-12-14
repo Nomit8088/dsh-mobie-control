@@ -516,8 +516,8 @@ export declare const gitlabResultSchema: z.ZodObject<{
     action: z.ZodString;
     items: z.ZodArray<z.ZodObject<{
         kind: z.ZodEnum<{
-            project: "project";
             file: "file";
+            project: "project";
             issue: "issue";
             branch: "branch";
             tree_entry: "tree_entry";
@@ -544,8 +544,8 @@ export declare const gitlabResultSchema: z.ZodObject<{
         targetBranch: z.ZodOptional<z.ZodString>;
         updatedAt: z.ZodOptional<z.ZodString>;
         contentStatus: z.ZodOptional<z.ZodEnum<{
-            binary: "binary";
             text: "text";
+            binary: "binary";
             too_large: "too_large";
         }>>;
         contentTruncated: z.ZodOptional<z.ZodBoolean>;
