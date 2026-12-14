@@ -19,7 +19,9 @@ import { platformParseData } from "./platform-data.js";
 import { checkPlatformWindow } from "./platform-sign.js";
 import { isPlatformBase64url, platformExact, platformInteger } from "./platform.js";
 import { b64urlDecode, base64Decode, utf8 } from "./util.js";
+import { BOT_CAP_TASKS, BOT_CAP_TASKS_EXECUTE, TASK_RPC_METHODS, isTaskRpcMethod, checkTaskArgs } from "./bot-tasks.js";
 export const BOT_RPC_METHODS = [
+    ...TASK_RPC_METHODS,
     "bot/turn/send",
     "bot/turn/cancel",
     "bot/turn/subscribe",
@@ -334,7 +336,7 @@ const checkBotChatFeatures = v => platformExact(v, {
 const checkBotContextV1 = v => {
     if (!isPlainRecord(v))
         return false;
-    const { modelEfforts, selectedReasoningEffort, modelOptions, googleConnection, cliConnectors, mcpConnections, mailConnection, gitlabConnection, cteamConnection, obsidianConnection, dshDispatch, computer, chatFeatures, turnStatus, recentHistory, turnSources, memory, threadsSummary, agentProfile, skills, managedSkillSpaceId, groups, groupSenderName, multiUserGroups, ...rest } = v;
+    const { modelEfforts, selectedReasoningEffort, modelOptions, googleConnection, cliConnectors, mcpConnections, mailConnection, gitlabConnection, cteamConnection, obsidianConnection, dshDispatch, tasks, tasksExecute, computer, chatFeatures, turnStatus, recentHistory, turnSources, memory, threadsSummary, agentProfile, skills, managedSkillSpaceId, groups, groupSenderName, multiUserGroups, ...rest } = v;
     if (!checkBotContextBase(rest))
         return false;
     const context = rest;
@@ -353,6 +355,10 @@ const checkBotContextV1 = v => {
     if (Object.hasOwn(v, "cteamConnection") && (cteamConnection !== true || !context.negotiatedCaps.includes(BOT_CAP_CTEAM_CONNECTION)))
         return false;
     if (Object.hasOwn(v, "obsidianConnection") && (obsidianConnection !== true || !context.negotiatedCaps.includes(BOT_CAP_OBSIDIAN_CONNECTION)))
+        return false;
+    if (Object.hasOwn(v, "tasks") && (tasks !== true || !context.negotiatedCaps.includes(BOT_CAP_TASKS) || !managedSkillSpaceId || dshDispatch !== true))
+        return false;
+    if (Object.hasOwn(v, "tasksExecute") && (tasksExecute !== true || !context.negotiatedCaps.includes(BOT_CAP_TASKS_EXECUTE) || tasks !== true || !managedSkillSpaceId || dshDispatch !== true))
         return false;
     if (Object.hasOwn(v, "dshDispatch") && (dshDispatch !== true || !context.negotiatedCaps.includes(BOT_CAP_DSH_DISPATCH)))
         return false;
@@ -543,6 +549,11 @@ export function parseBotRpcArgs(method, rawArgs) {
     }
     if (!isPlainRecord(args)) {
         throw new BotError("protocol/args-invalid", `${method} args must be a plain object`);
+    }
+    if (isTaskRpcMethod(method)) {
+        if (!checkTaskArgs(method, args))
+            throw new BotError("protocol/args-invalid");
+        return args;
     }
     if (isBotGroupRpcMethod(method)) {
         const parsed = parseBotGroupRpcArgs(method, args);

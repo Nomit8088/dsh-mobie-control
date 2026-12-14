@@ -1,0 +1,73 @@
+import type { DatabaseSync } from 'node:sqlite';
+export interface CommandKey {
+    platformId: string;
+    accountId: string;
+    nodeId: string;
+    botId: string;
+    spaceId: string;
+    hostId: string;
+    taskId: string;
+    commandId: string;
+}
+export interface TaskCommand extends CommandKey {
+    kind: 'bind' | 'message';
+    revision: number;
+    payloadDigest: string;
+}
+export interface TaskReceipt {
+    requestId: string;
+    phase: 'unknown' | 'bound' | 'accepted' | 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
+    sessionId?: string;
+    turnId?: string;
+    sourceSeq?: number;
+}
+export declare const taskHash: (value: unknown) => string;
+export declare function isTaskCommand(value: unknown): value is TaskCommand;
+export declare function isTaskReceipt(command: TaskCommand, value: unknown): value is TaskReceipt;
+/** A newly inserted intent is the only token to attempt an external effect. A crash consumes it too. */
+export declare class TaskJournal {
+    private readonly db;
+    constructor(db: DatabaseSync);
+    private readRow;
+    status(c: TaskCommand): TaskReceipt | undefined;
+    begin(c: TaskCommand, check?: () => void): {
+        fresh: boolean;
+        receipt: TaskReceipt;
+    };
+    record(c: TaskCommand, next: TaskReceipt): TaskReceipt;
+}
+/** Bytes in one context part before base64url encoding. */
+export declare const TASK_CONTEXT_PART_BYTES: number;
+/** platformCanonicalJson refuses values above PLATFORM_MAX_SIGNED_BYTES, so no task payload can be larger.
+ * Node splitting, host buffers and Bridge quotas all derive from this one limit. */
+export declare const TASK_CONTEXT_MAX_BYTES = 1048576;
+export declare const TASK_CONTEXT_MAX_PARTS: number;
+export interface ContextManifest {
+    taskId: string;
+    contextId: string;
+    digest: string;
+    partCount: number;
+}
+export interface ContextPart extends ContextManifest {
+    partIndex: number;
+    partDigest: string;
+    data: string;
+}
+/** The digest covers the exact canonical payload (including scope and evidence digest). */
+export declare function contextParts(taskId: string, contextId: string, payload: unknown): {
+    manifest: {
+        taskId: string;
+        contextId: string;
+        digest: string;
+        partCount: number;
+    };
+    parts: {
+        partIndex: number;
+        partDigest: string;
+        data: string;
+        taskId: string;
+        contextId: string;
+        digest: string;
+        partCount: number;
+    }[];
+};

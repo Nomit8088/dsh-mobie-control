@@ -1,4 +1,5 @@
 export const BOT_CAP_TASKS = 'bot/v1/tasks' as const;
+export const BOT_CAP_TASKS_EXECUTE = 'bot/v1/tasks-execute' as const;
 const fields = {
   'bot/task/resolve': ['messageIds','hostId','projectId','versionFamily','workspaceId','sessionId','taskId','cursor','limit'],
   'bot/task/context/build': ['operationId','routeId','messageIds'],
@@ -8,12 +9,19 @@ const fields = {
   'bot/task/confirm': ['operationId','taskId','previewId','digest','decision'],
   'bot/task/message': ['operationId','taskId','expectedRevision','messageIds','actions'],
   'bot/task/detach': ['operationId','taskId','expectedRevision'],
+  'bot/task/send': ['taskId'],
+  'bot/task/status': ['taskId','commandId','requestId'],
 } as const;
 export type TaskRpcMethod = keyof typeof fields;
 export const TASK_RPC_METHODS = Object.keys(fields) as TaskRpcMethod[];
+export const TASK_EXECUTE_RPC_METHODS = ['bot/task/send','bot/task/status'] as const;
+export type TaskExecuteRpcMethod = (typeof TASK_EXECUTE_RPC_METHODS)[number];
 export interface TaskRpcArgs { threadId: string; [key: string]: unknown }
 export type TaskRpcArgsMap = Record<TaskRpcMethod,TaskRpcArgs>;
 export function isTaskRpcMethod(method: string): method is TaskRpcMethod { return Object.hasOwn(fields,method); }
+export function isTaskExecuteRpcMethod(method: string): method is TaskExecuteRpcMethod {
+  return method === 'bot/task/send' || method === 'bot/task/status';
+}
 const id = (value: unknown) => typeof value === 'string' && /^[\w.:@+-]{1,256}$/.test(value);
 export function checkTaskArgs(method: TaskRpcMethod,args: Record<string,unknown>) {
   const keys: readonly string[] = fields[method];

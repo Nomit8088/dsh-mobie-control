@@ -958,6 +958,9 @@ export interface BotContextV1 {
     readonly cteamConnection?: true;
     readonly obsidianConnection?: true;
     readonly dshDispatch?: true;
+    readonly tasks?: true;
+    /** Explicit managed task execution (`bot/task/send` and `bot/task/status`). Requires {@link BOT_CAP_TASKS_EXECUTE} and node `dshDispatch.taskWrites`. */
+    readonly tasksExecute?: true;
     /** Explicit admin computer control state. Requires {@link BOT_CAP_COMPUTER} plus node and account double-lock. */
     readonly computer?: BotComputerContext;
     /** Explicit node support. Requires {@link BOT_CAP_TURN_STATUS}. */

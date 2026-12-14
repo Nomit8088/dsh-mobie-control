@@ -48,3 +48,5 @@ export * from "./bot-skills.js";
 export * from "./skill-resources.js";
 export * from "./skill-sign.js";
 export * from "./environments.js";
+export * from "./bot-tasks.js";
+export * from "./task-wire.js";

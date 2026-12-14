@@ -1,5 +1,5 @@
 import { b64urlDecode, utf8 } from "./util.js";
-import { PLATFORM_CLOCK_TOLERANCE_MS, isPlatformBase64url, parsePlatformChallenge, parsePlatformSigned, platformInteger } from "./platform.js";
+import { PLATFORM_CLOCK_TOLERANCE_MS, PLATFORM_MAX_SIGNED_BYTES, isPlatformBase64url, parsePlatformChallenge, parsePlatformSigned, platformInteger } from "./platform.js";
 import { platformDataSnapshot } from "./platform-data.js";
 import { authorizeTrustKey, parseTrustKeyset } from "./trust-keys.js";
 /** Deliberately smaller than JSON/JCS: ASCII member names, integer numbers, no lossy values or hooks. */
@@ -61,7 +61,7 @@ export function platformCanonicalJson(value) {
         return result;
     }
     const result = encode(platformDataSnapshot(value), 0);
-    if (utf8(result).length > 1_048_576)
+    if (utf8(result).length > PLATFORM_MAX_SIGNED_BYTES)
         throw new TypeError('Platform canonical value too large');
     return result;
 }

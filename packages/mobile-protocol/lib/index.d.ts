@@ -48,3 +48,5 @@ export * from "./bot-skills.ts";
 export * from "./skill-resources.ts";
 export * from "./skill-sign.ts";
 export * from "./environments.ts";
+export * from "./bot-tasks.ts";
+export * from "./task-wire.ts";

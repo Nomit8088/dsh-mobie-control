@@ -1,5 +1,5 @@
 import { b64urlDecode, utf8 } from './util.ts';
-import { PLATFORM_CLOCK_TOLERANCE_MS, isPlatformBase64url, parsePlatformChallenge, parsePlatformSigned, platformInteger,
+import { PLATFORM_CLOCK_TOLERANCE_MS, PLATFORM_MAX_SIGNED_BYTES, isPlatformBase64url, parsePlatformChallenge, parsePlatformSigned, platformInteger,
   type PlatformChallenge, type PlatformAudience, type PlatformPurpose, type PlatformResult, type PlatformSigned } from './platform.ts';
 import { platformDataSnapshot } from './platform-data.ts';
 import { authorizeTrustKey, parseTrustKeyset, type TrustKeyset } from './trust-keys.ts';
@@ -48,7 +48,7 @@ export function platformCanonicalJson(value: unknown): string {
     active.delete(v); return result;
   }
   const result = encode(platformDataSnapshot(value), 0);
-  if (utf8(result).length > 1_048_576) throw new TypeError('Platform canonical value too large');
+  if (utf8(result).length > PLATFORM_MAX_SIGNED_BYTES) throw new TypeError('Platform canonical value too large');
   return result;
 }
 export type PlatformUnsigned = PlatformSigned extends infer S ? S extends PlatformSigned ? Omit<S, 'signature'> : never : never;

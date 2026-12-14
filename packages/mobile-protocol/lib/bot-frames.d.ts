@@ -165,7 +165,8 @@ export interface BotDeliverableReadArgs {
     readonly offset?: number;
     readonly length?: number;
 }
-export interface BotRpcArgsMap extends BotGroupRpcArgsMap {
+import { type TaskRpcArgsMap } from "./bot-tasks.ts";
+export interface BotRpcArgsMap extends BotGroupRpcArgsMap, TaskRpcArgsMap {
     "bot/turn/send": BotTurnSendArgs;
     "bot/turn/cancel": BotTurnCancelArgs;
     "bot/turn/subscribe": BotTurnSubscribeArgs;
