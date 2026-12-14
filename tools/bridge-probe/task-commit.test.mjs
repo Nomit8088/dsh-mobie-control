@@ -8,7 +8,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { TaskJournal, taskHash } from '../../packages/mobile-protocol/lib/task-journal.js';
 import { TaskService } from '../../packages/bot-runtime/lib/task-service.js';
 import { TaskCommands, encodeTaskCommand } from '../../packages/bot-runtime/lib/task-command.js';
-import { IsolatedHostCommands } from '../../packages/dsh-mobile-bridge/lib/task-commit.js';
+import { IsolatedHostCommands } from '../../packages/dsh-mobile-bridge/test/task-commit.fixture.ts';
 
 test('lost bind then lost submit: reopen both sides and read each original command without replay',async t=>{
   const dir=mkdtempSync(join(tmpdir(),'two-journals-'));

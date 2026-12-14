@@ -32,7 +32,13 @@ function requireAccess(value: unknown): asserts value {
  * This cannot serialize an external controller.prompt/create or an external authority store. */
 export class IsolatedHostCommands {
   private readonly journal: TaskJournal;
-  constructor(private readonly db: DatabaseSync, private readonly hostId: string, private readonly authority: HostCommitAuthority) {
+  private readonly db: DatabaseSync;
+  private readonly hostId: string;
+  private readonly authority: HostCommitAuthority;
+  constructor(db: DatabaseSync, hostId: string, authority: HostCommitAuthority) {
+    this.db = db;
+    this.hostId = hostId;
+    this.authority = authority;
     this.journal = new TaskJournal(db);
     db.exec(`CREATE TABLE IF NOT EXISTS host_authority (
       host TEXT PRIMARY KEY, generation INTEGER NOT NULL, enabled INTEGER NOT NULL

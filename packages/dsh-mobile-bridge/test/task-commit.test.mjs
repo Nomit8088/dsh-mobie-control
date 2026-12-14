@@ -7,10 +7,10 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { TaskJournal, taskHash } from '@dsh-mobile/protocol/task-journal';
-import { IsolatedHostCommands } from '../lib/task-commit.js';
+import { IsolatedHostCommands } from './task-commit.fixture.ts';
 
 const denied = {code:'permission/denied'};
-const hostModule = new URL('../lib/task-commit.js',import.meta.url).href;
+const hostModule = new URL('./task-commit.fixture.ts',import.meta.url).href;
 const journalModule = import.meta.resolve('@dsh-mobile/protocol/task-journal');
 const body = {contextId:'ctx', actions:['inspect'], text:'合成原文，不可复制进命令库'};
 function fixture(t,kind) {

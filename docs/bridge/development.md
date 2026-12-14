@@ -4,7 +4,7 @@
 
 [受管任务](../shared/protocol.md#受管任务协议)默认关闭，常规实例没有 `/mobile/bot-v2` 监听入口，个人工作台 `/mobile/v3` 保持原有边界。在配置中显式开启 `platformTaskDiscoveryEnabled` 或 `platformTaskWritesEnabled`（均默认 `false`，且不在 Web 表单暴露）或构造注入时才挂出 `/mobile/bot-v2`，并在同一实例上与普通 `/mobile/bot-v1` 保持互斥。开启 `platformTaskWritesEnabled` 时，Bridge 在 `start()` 阶段构造内置 [CordisTaskHost](../../packages/dsh-mobile-bridge/src/task-cordis-host.ts)（数据落盘 `<dataDir>/task-host.sqlite`），在开放监听前完成按根隔离的启动崩溃恢复（U1 入队取消与 P0-05 原生 `interrupted` 回合收尾；已撤权或过期根绝不写日志），并基于 DSH `0.2.2-rc.4+` 公开 Cordis API 提供 35 秒单调执行租约止损、逐根撤权与 1 秒重试，开放单人全量原生能力。连接的有效写开关仍由接纳它的 plane 写入请求作用域，对端字段不能改变。只读 `task/status` 支持仅含摘要的 `{scope, command}`，不占用分片缓冲。分片上下文缓冲只存于内存。单个上下文最多 22 片，由协议的 1 MiB 规范编码上限推出（`TASK_CONTEXT_MAX_PARTS`）。配额按账号和节点计算，每组最多 2 个，按片数预留，最多两个完整上下文；换会话、设备或 Bot 不能增加份额。全局最多 8 个，至少要 4 组账号和节点才能占满；按片数计算的字节预留作为附加保护。配额不足时返回 `transport/rate-limited`，与撤权的 `permission/denied` 区分。缓冲期限按可信时间投影到单调时钟计算并由独立定时器自动清理（最长 120 秒），分片校验失败、同键换清单、策略变更、撤权或 Bridge 停止时立即释放，Bridge 重启后需要重新上传。
 
-[IsolatedHostCommands](../../packages/dsh-mobile-bridge/src/task-commit.ts) 只用于独立验证，未接入监听器或普通会话。每台合成宿主共用一份临时 SQLite。可信控制方调用 `changeAuthority` 按预期代次变更授权，撤权和再授权均递增。`prepare` 只能异步准备，不能改变会话。`verify` 必须同步核实当前生效策略、签名租约、本人和设备、任务动作与目标，返回独立核准的命令摘要。不得使用对端自报的授权。
+[IsolatedHostCommands](../../packages/dsh-mobile-bridge/test/task-commit.fixture.ts) 只用于独立验证，位于测试目录，未随插件发布或接入监听器。每台合成宿主共用一份临时 SQLite。可信控制方调用 `changeAuthority` 按预期代次变更授权，撤权和再授权均递增。`prepare` 只能异步准备，不能改变会话。`verify` 必须同步核实当前生效策略、签名租约、本人和设备、任务动作与目标，返回独立核准的命令摘要。不得使用对端自报的授权。
 
 最终复核与模拟创建或消息受理在同一写事务内完成。提交记录持久后再更新命令日志，读证只访问原记录。未知意图不能重新执行。该事务无法保护其他数据库或 DSH 内部的异步创建与入队。真实接口须在宿主最终效果点与撤权共用互斥机制。
 
