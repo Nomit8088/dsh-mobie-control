@@ -23,7 +23,7 @@ import {
   type SkillMethod,
   isPlatformBase64url,
   platformCanonicalJson,
-  parseBotDshEndpoint,
+  parseBotDshEndpoint, BOT_TASK_PATH, verifyBotTaskLease,
   verifyPlatformTimeResponse,
   verifyPlatformSigned,
   PLATFORM_TIME_PATH,
@@ -165,6 +165,7 @@ export interface PlatformClockSample {
 }
 
 export interface PlatformPlaneOptions {
+  taskDiscovery?: boolean;
   hostId: string;
   hostName: string;
   hostIdentity: { publicKey: Uint8Array; privateKey: Uint8Array };
@@ -253,6 +254,8 @@ export class PlatformPlane {
   private readonly logFn: PlatformPlaneOptions["log"];
   private readonly dataDir: string;
   private endpoint: PlatformPlaneOptions['endpoint'];
+  private taskEndpoint?: string;
+  private readonly taskDiscovery: boolean;
   private botDshEndpoint: string | undefined;
   /** True after a host registration was accepted; late endpoints then re-register. */
   private registered = false;
@@ -528,6 +531,7 @@ export class PlatformPlane {
   private healthy = false;
 
   constructor(options: PlatformPlaneOptions) {
+    this.taskDiscovery = options.taskDiscovery === true;
     this.hostId = options.hostId;
     this.hostName = options.hostName;
     this.dshVersion = options.dshVersion;
@@ -597,7 +601,15 @@ export class PlatformPlane {
       },
       botDsh: {
         hostPublicKey: this.hostSigner.publicKey,
+        taskLeaseValid: (lease,time) => {
+          const keyset = this.trust.keyset;
+          const payload = keyset && verifyBotTaskLease(lease,{hostId:this.hostId,issuer:this.platformId,keyset,time,verify:this.verify});
+          return !!payload && !!this.taskEndpoint && payload.tailnetEndpoint === this.taskEndpoint
+            && !!this.endpoint && payload.tlsSpkiSha256B64 === Buffer.from(this.endpoint.tlsSpkiSha256B64,"base64").toString("base64url")
+            && payload.purpose === "discover" && payload.requestedCaps.every(m => m === "task/discover");
+        },
         leaseError: (lease, time) => {
+          if (this.taskDiscovery) return "permission/denied";
           const keyset = this.trust.keyset;
           if (!keyset) return "authority/unavailable";
           const checked = verifyPlatformSigned(lease, { purpose: "bot-dsh-lease", issuer: this.platformId,
@@ -896,6 +908,7 @@ export class PlatformPlane {
       description: "DSH Mobile bridge",
       // The fixed-owner domain and mobile endpoint are sent together.
       ...(domainId && this.endpoint ? { fixedOwnerDomainId: domainId, endpoint: this.endpoint,
+        ...(this.taskEndpoint ? {botTaskEndpoint:this.taskEndpoint,botTaskCapabilities:["task/discover"] as const} : {}),
         ...(this.botDshEndpoint ? { botDshEndpoint: this.botDshEndpoint } : {}) } : {}),
       osVersion: process.platform,
       dshVersion: this.dshVersion,
@@ -918,6 +931,7 @@ export class PlatformPlane {
     const botEndpoint = parseBotDshEndpoint(botDshEndpoint);
     this.endpoint = valid;
     this.botDshEndpoint = botEndpoint ?? undefined;
+    this.taskEndpoint = botEndpoint && this.taskDiscovery ? new URL(botEndpoint).origin + BOT_TASK_PATH : undefined;
     if (this.registered && ((this.domain && this.providerIdentity && this.catalogRevision !== undefined) || this.hasCoordinatedTestAuthority())) {
       await this.registerHost();
     }
@@ -950,8 +964,8 @@ export class PlatformPlane {
   }
 
   /** A fresh proof transcript on the independent Bot socket. */
-  createBotDshHandshake(): BotDshHandshake {
-    return new BotDshHandshake(this.admission, this.hostSigner);
+  createBotDshHandshake(tasks = false): BotDshHandshake {
+    return new BotDshHandshake(this.admission, this.hostSigner,tasks);
   }
 
   /** A fresh handshake session for one mobile/v3 connection. */

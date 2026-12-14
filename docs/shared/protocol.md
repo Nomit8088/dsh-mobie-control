@@ -1922,6 +1922,26 @@ Bridge 按连接类型硬编码方法白名单（`BOT_DSH_METHODS`），白名�
 
 [契约](../../packages/mobile-protocol/src/bot-dsh.ts) · [节点调度](../../packages/bot-runtime/src/dsh-dispatch.ts) · [模型工具](../../packages/bot-runtime/src/capabilities/dsh-dispatch.ts)
 
+### 受管任务协议
+
+`bot/v1/tasks` 仅用于个人 Bot 私聊。节点要求本人空间、话题和 DSH 调度能力，客户端同时检查 `tasks: true`。请求必须携带本人 `threadId`，写请求另带 `operationId`。共享群和个人群均拒绝。方法和字段见[请求契约](../../packages/mobile-protocol/src/bot-tasks.ts)。
+
+- `bot/task/resolve` 接受消息标识和可选的主机、项目、版本族、工作区、会话及已有任务标识。节点逐页查询，目录不完整时失败。分页游标绑定身份、原文和候选快照，结果可为 `ready`、`ambiguous`、`offline`、`unavailable`。当前产品发现结果没有可执行动作。
+- `bot/task/context/build`、`read`、`revise` 以来源标识定位原文，读取时逐页复核权限和摘要。首尾空白、换行和 Unicode 保持原样。历史缺失、变更、敏感内容或来源归属不符时阻断。正式接线只接受可核对摘要的本人纯文本。问题选项、清单、显式否定动作及纠正关系仅在结构化来源夹具中验证。
+- `bot/task/prepare`、`confirm`、`message`、`detach` 维护节点本地状态。确认绑定预览、目标、版本、原文摘要与动作。续发只能缩小动作，变更或撤空需要复核。确认不触发电脑执行。
+- 按原问题或清单的消息标识逐项核对待答对象。答复必须关联该对象及其有效选项或条目标识。答完一题、刷新清单、补充代码、明确收窄权限或纠正原话都不解除其他待答对象的约束。无明确归属的答复需要澄清。
+- `deniedActions` 只收窄权限。仍有待答项时，可信持久来源可将独立限制标为 `nonAnswer: "restriction"`，与来源修订、原文摘要一起校验。该标记仅在内部合成来源验证，客户端不能通过任务 RPC 指定。未关联且无法证明是独立限制的混合消息返回 `protocol/args-invalid`，不转发原文。有效任务追加时，先核实本人来源、作用域、原文版本和任务关联，再独立保存明确拒绝的动作。选项或清单标识缺失、无效、重复、引用已答对象时拒绝答复，原待答状态不变。重开、补答及同任务重新准备均保留限制。用户可另行明确引用原问题和选项，其他待答项保留。
+- 同一主体在 `bot/task/message` 中首次核实限制后，节点将该来源与原任务关联。即使答复被拒、未进入上下文，其他任务也不能直接追加该消息以改变授权或转发正文。原任务重试仍核对来源版本和摘要，纠错须用新的有效消息。本人可在授权范围内为另一任务明确选取可引用的历史内容，重新准备并确认目标、原文摘要、限制和动作。准备本身不授权，确认不转移原限制的归属。缺失原问题或纠正对象的引用仍然拒绝。
+- 准备、确认和追加都按实际命令的规范编码校验待发送原文及目标、范围和授权字段。完整载荷上限 1 MiB，连接器修订键须符合平台成员名规则。超限或非法成员返回 `protocol/args-invalid`，不推进上下文。此前已独立核实并保存的权限收窄继续生效。新建会话预留最长合法会话标识。
+- 仅有对应命令的持久 `accepted`、`queued`、`running` 或 `completed` 回执才能推进已受理的原文条数。没有发送过的原文按原顺序累计。回执未知时只能查询原命令，不允许追加、改写或释放占用绕过对账。旧版按编辑次数生成的增量起点不能作为受理证据，须重新核实。
+- `queued` 和 `running` 表明原文已提交，但原回合尚未结束。此时追加、替换上下文、重新准备、解除或接管返回 `dsh/target-changed`，保留原命令查询入口。本人在授权有效期内按原命令只读核对，终态满足同一请求、会话、已知回合和序号递增要求后才可继续。单纯 `accepted` 仍允许增量续发。节点不自动查询或重投。
+- 节点仅允许在 Node.js 主线程提交受管命令和查询宿主状态，Worker 调用在登记命令前返回 `dsh/target-changed`。未终结的原命令开始只读查询后，节点暂时拒绝同一命令的重叠查询和会替换查询入口的操作（`dsh/target-changed`）。收到并保存匹配回执后按实际状态恢复。中断、缺证或回执校验失败时，即使本地原先是 `accepted`，也须在有效授权内主动查证原命令。确认终态后可以显式追加新消息。
+- 原任务重新准备时从历史准备记录和操作回执找回各版上下文。复核完整有序前缀的来源、修订、原文摘要、选择、纠正和限制。预览保留全部历史，发送只取已核实受理范围之后的原文。失败或取消的回合仍保留已提交事实，不能当作未发送重投。无新增原文、删改历史或旧预览进度不符时阻断。重复调用原命令仍只查状态。
+- 节点向 Gateway 的 `POST /api/v1/bot-nodes/task-directory` 和 `POST /api/v1/bot-nodes/task-leases` 请求分别使用节点和主机受众的独立签名。期限不超过 25 秒，绑定目标、授权代次、策略版本和证书指纹。租约另绑定范围摘要和方法。`discover` 限目录，`task` 必须指定任务。Gateway 不接收消息正文。
+- `/mobile/bot-v2` 使用独立双向证明。当前 Bridge 仅显式注入目录时登记 `task/discover`。`task/bind`、`task/context/put`、`task/submit`、`task/status` 预留在线协议中，分片核验、绑定、消息和状态对账通过隔离适配器验证。重复命令只查状态，证据不足保留 `unknown`。不自动重试或改走旧协议。
+
+[签名契约](../../packages/mobile-protocol/src/task-wire.ts) · [节点状态](../../packages/bot-runtime/src/task-service.ts) · [宿主边界](../../packages/dsh-mobile-bridge/src/task-host.ts)
+
 ## Bot 群聊协议
 
 Phase 4a 在现有已认证的 `/bot/v1` 上提供可选能力 `bot/v1/groups`。客户端需在 `negotiatedCaps` 中看到该能力，并核对 `bot/accepted.context.groups` 中的 `enabled: true`、`maxGroupsPerAccount`、`maxBotsPerGroup` 和 `maxChainReplies`。当前上限分别为 32、8 和 5。群仅对同节点的所有者账号可见。客户端选择已获授权的同账号个人 Bot 连接节点，消息中的身份字段由服务端设置。[能力与消息契约](../../packages/mobile-protocol/src/bot-groups.ts) · [节点准入](../../packages/bot-runtime/src/admission.ts)

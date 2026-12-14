@@ -60,6 +60,7 @@ import { BridgeStore, identityFromStored, newStoreData, type StoreData } from ".
 import { generateTlsMaterial, localTailnetAddresses, pickTailnetAddress, validateTlsMaterial } from "./tls.ts";
 import { BRIDGE_VERSION, plainBridgeConfig, type BridgeConfig, type HostDescriptor } from "./types.ts";
 import { MobileTransport, type MobileConnection } from "./transport.ts";
+import { taskHash } from "@dsh-mobile/protocol/task-journal";
 import { botDshEndpointFor, BotDshTransport, type BotDshRequestScope } from "./bot-dsh-transport.ts";
 import { sha256Hex } from "./platform-http.ts";
 import { PlatformPlane, type PlatformPlaneOptions } from "./platform-plane.ts";
@@ -224,7 +225,11 @@ export class Bridge {
 
   private readonly platformTest: Pick<PlatformPlaneOptions, "coordinatedTest" | "transport" | "clock" | "now"> | undefined;
 
-  constructor(ctx: BridgeContext, config: BridgeConfig, platformTest?: Pick<PlatformPlaneOptions, "coordinatedTest" | "transport" | "clock" | "now">) {
+  // Only an explicitly injected inventory may enter discovery. No product execution adapter yet.
+  private readonly taskInventory?: (scope: BotDshRequestScope, args: Record<string,unknown>) => Promise<unknown>;
+  constructor(ctx: BridgeContext, config: BridgeConfig, platformTest?: Pick<PlatformPlaneOptions, "coordinatedTest" | "transport" | "clock" | "now">,
+    inventory?: Bridge["taskInventory"]) {
+    this.taskInventory = inventory;
     this.platformTest = platformTest;
     this.ctx = ctx;
     this.goals = new GoalService(ctx, ctx.sessionController);
@@ -658,10 +663,22 @@ export class Bridge {
     if (platformPlane && botDshTransport) {
       this.shutdownDisposers.push(platformPlane.authority.onPolicyChange(() => botDshTransport.recheckConnections()));
     }
+    const botTaskTransport = this.taskInventory && platformPlane && botEndpointConfigured ? new BotDshTransport({
+      admission: platformPlane.admission,
+      available: () => !this.stopped && platformPlane.businessAvailable,
+      createHandshake: () => platformPlane.createBotDshHandshake(true),
+      maxFrameBytes: this.config.outboundMaxBytes ?? DEFAULT_LIMITS.maxFrameBytes,
+      onRequest: (scope,frame) => this.handleTaskRequest(scope,frame),
+      onClose: id => this.sessions?.closeConnection(id),
+    }) : undefined;
+    if (platformPlane && botTaskTransport) {
+      this.shutdownDisposers.push(platformPlane.authority.onPolicyChange(() => botTaskTransport.recheckConnections()));
+    }
     const transport = new MobileTransport(
       {
         tls,
         ...(botDshTransport ? { botDshTransport } : {}),
+        ...(botTaskTransport ? { botTaskTransport } : {}),
         bindHost,
         port,
         ...(this.config.outboundMaxBytes === undefined ? {} : { maxFrameBytes: this.config.outboundMaxBytes }),
@@ -897,6 +914,7 @@ export class Bridge {
       ...(provider ? { provider } : {}),
       ...(this.config.platformProviderEnabled === true ? { rebindProvider: () => this.bindProviderOnce() } : {}),
       ...this.platformTest,
+      taskDiscovery: !!this.taskInventory,
       onRecipientRetired: (sessionId, accountId) => this.retireSessionRecipient(accountId, sessionId),
     });
     try {
@@ -940,7 +958,37 @@ export class Bridge {
     return plane;
   }
 
+  private async handleTaskRequest(scope: BotDshRequestScope, frame: ReqFrame): Promise<ResFrame> {
+    scope.authorize();
+    const lease = scope.taskLease?.payload;
+    if (!this.taskInventory || !lease || lease.purpose !== "discover" || frame.method !== "task/discover"
+      || !lease.requestedCaps.includes(frame.method)) throw new BridgeError("permission/denied");
+    const args = frame.args as Record<string,unknown>;
+    botDshArgs(args,"scope","filter","cursor","limit");
+    const actor = args.scope as Record<string,unknown>;
+    const filter = args.filter as Record<string,unknown>;
+    const validId = (v: unknown) => typeof v === "string" && /^[\w.:@+-]{1,256}$/.test(v);
+    if (!actor || !filter || typeof actor !== "object" || typeof filter !== "object" || Array.isArray(actor) || Array.isArray(filter)) {
+      throw new BridgeError("protocol/bad-frame");
+    }
+    botDshArgs(actor,"platformId","accountId","nodeId","botId","spaceId","threadId","deviceId","deviceEpoch","accountEpoch","nodeEpoch","botGrantEpoch");
+    botDshArgs(filter,"hostId","projectId","versionFamily","workspaceId","sessionId");
+    if (![actor.botId,actor.spaceId,actor.threadId,actor.deviceId,...Object.values(filter)].every(validId)
+      || actor.accountEpoch !== lease.authEpoch.account || actor.nodeEpoch !== lease.authEpoch.node
+      || ![actor.deviceEpoch,actor.botGrantEpoch].every(value => Number.isSafeInteger(value) && Number(value) >= 0)
+      || (filter.hostId !== undefined && filter.hostId !== lease.hostId) || (args.cursor !== undefined && !validId(args.cursor))
+      || taskHash(actor) !== lease.scopeDigest || actor.accountId !== scope.accountId || actor.nodeId !== scope.nodeId
+      || actor.platformId !== scope.taskLease?.issuer || typeof actor.threadId !== "string" || actor.threadId.startsWith("group:")
+      || typeof args.limit !== "number" || !Number.isInteger(args.limit) || args.limit < 1 || args.limit > 50) {
+      throw new BridgeError("permission/denied");
+    }
+    const value = await this.taskInventory(scope,args);
+    scope.authorize();
+    return makeResOk(frame.id,value);
+  }
+
   private async handleBotDshRequest(scope: BotDshRequestScope, frame: ReqFrame): Promise<ResFrame> {
+    if (this.taskInventory || scope.taskLease) throw new BridgeError("permission/denied");
     scope.authorize();
     if (!BOT_DSH_METHOD_SET.has(frame.method)) throw new BridgeError("protocol/unknown-method");
     const method = frame.method as BotDshMethod;

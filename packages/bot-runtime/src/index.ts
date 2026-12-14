@@ -414,6 +414,7 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
 
   const dshDispatch = dshEnabled ? new BotDshDispatch({ admission, ledger, nodeKeyPair: options.nodeKeyPair,
     dial: options.dshDialer ?? (dshRelay ? dshRelay.dial.bind(dshRelay) : openDirectDshSocket),
+    taskSync: () => platformSyncRef,
     issueLease: (body, signal) => {
       if (!platformSyncRef) throw new BotError("dsh/unavailable");
       return platformSyncRef.issueDshLease(body, signal);

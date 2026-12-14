@@ -624,7 +624,9 @@ test('v22 skill installs gain removal records and the removed state without losi
       assert.throws(() => store.transaction(() => store.db.exec(`UPDATE platform_skill_removals SET restored_at=5`)), /immutable/);
     } finally { store.close(); }
   }
-  withSqlite(options.dbPath, db => db.exec('PRAGMA user_version=25'));
+  withSqlite(options.dbPath, db => db.exec('CREATE TABLE platform_bot_task_hosts (host_id TEXT PRIMARY KEY); PRAGMA user_version=24'));
+  assert.throws(() => new PlatformStore(options), /unsupported or foreign/);
+  withSqlite(options.dbPath, db => db.exec('DROP TABLE platform_bot_task_hosts; PRAGMA user_version=25'));
   assert.throws(() => new PlatformStore(options), /unsupported or foreign/);
   withSqlite(options.dbPath, db => db.exec('PRAGMA foreign_keys=OFF; DROP TABLE platform_skill_removals; PRAGMA user_version=23'));
   assert.throws(() => new PlatformStore(options), /unsupported or foreign/);

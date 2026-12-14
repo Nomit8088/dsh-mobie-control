@@ -2,6 +2,8 @@
 
 状态：当前维护。适用 `@dsh-mobile/bridge` 的构建、DSH 安装与托管连接。命令从仓库根目录执行，推荐 Node.js 24，使用根锁文件与 pnpm 工作区。本机 macOS 的工具链入口见[本机 macOS 工具链](../shared/local-toolchain.md)。
 
+[受管任务](../shared/protocol.md#受管任务协议)的目录只允许构造时注入。常规实例没有 `/mobile/bot-v2` 监听入口。注入时仅允许发现，拒绝旧 Bot 租约，个人工作台 `/mobile/v3` 保持原有边界。
+
 ## 构建与检查
 
 ```powershell

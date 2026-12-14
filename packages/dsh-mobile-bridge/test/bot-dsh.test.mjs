@@ -9,7 +9,7 @@ import test from "node:test";
 import { WebSocket } from "ws";
 import {
   BOT_DSH_PATH, BOT_DSH_LEASE_MAX_MS, CLOSE_CODES, botDshProofSigningBytes, deriveHostId, parseBotDshChallenge,
-  platformCanonicalJson, platformSigningBytes,
+  platformCanonicalJson, platformSigningBytes, botTaskSigningBytes, botTaskProofSigningBytes,
 } from "@dsh-mobile/protocol";
 import { BotDshTransport, botDshEndpointFor } from "../src/bot-dsh-transport.ts";
 import { Bridge } from "../src/bridge.ts";
@@ -40,7 +40,7 @@ function deferred() {
   return { promise, resolve };
 }
 
-async function fixture(t) {
+async function fixture(t, taskDiscovery = false) {
   const dataDir = mkdtempSync(join(tmpdir(), "bridge-bot-dsh-"));
   const host = keypair();
   const node = keypair();
@@ -60,7 +60,7 @@ async function fixture(t) {
   }
   const plane = new FixturePlane({
     hostId, hostName: "Fixture", hostIdentity: { publicKey: host.raw, privateKey: host.privateKey.export({ type: "pkcs8", format: "der" }) },
-    origin, platformId: issuer, dataDir, dshVersion: "fixture", bridgeVersion: "fixture",
+    origin, platformId: issuer, dataDir, dshVersion: "fixture", bridgeVersion: "fixture", taskDiscovery,
   });
   t.after(async () => {
     await plane.stop();
@@ -97,7 +97,7 @@ async function fixture(t) {
   function offer(signed = lease()) {
     return { t: "platform/bot-offer", schemaVersion: 1, lease: signed, connectionNonce: nonce() };
   }
-  return { plane, host, node, now, hostId, accountId, anotherAccount, authEpoch, install, lease, offer,
+  return { plane, host, node, gateway, now, hostId, accountId, anotherAccount, authEpoch, install, lease, offer,
     setTime: time => { trustedNow = time; }, setTrusted: current => { trusted = current; }, setVerified: current => { verified = current; } };
 }
 
@@ -180,11 +180,12 @@ async function listener(t, f, callbacks) {
   const sockets = new Set();
   const botDshTransport = new BotDshTransport({
     admission: f.plane.admission, available: () => f.plane.businessAvailable,
-    createHandshake: () => f.plane.createBotDshHandshake(), maxFrameBytes: 1024 * 1024,
+    createHandshake: () => f.plane.createBotDshHandshake(callbacks.tasks), maxFrameBytes: 1024 * 1024,
     onRequest: callbacks.onRequest, onClose: callbacks.onClose ?? (() => {}),
   });
   const unsubscribe = f.plane.authority.onPolicyChange(() => botDshTransport.recheckConnections());
-  const transport = new MobileTransport({ tls, bindHost: "100.64.0.1", port: 0, isPlatformAvailable: () => true, botDshTransport },
+  const transport = new MobileTransport({ tls, bindHost: "100.64.0.1", port: 0, isPlatformAvailable: () => true,
+    ...(callbacks.tasks ? {botTaskTransport:botDshTransport} : {botDshTransport}) },
     { onRequest() { assert.fail("unexpected mobile dispatch"); }, onClose() {} }, () => {});
   // Exercise the original HTTPS upgrade router without requiring a Tailnet device.
   const listen = HttpsServer.prototype.listen;
@@ -417,4 +418,58 @@ test("the Bot registration endpoint retains the original TLS port and requires a
   for (const host of ["", "127.0.0.1", "public.example.com", "box.ts.net:13", "box.ts.net/path"]) {
     assert.equal(botDshEndpointFor("wss://100.64.1.20:8443/mobile/v3", host), null);
   }
+});
+
+test('task-only Bridge requires a v2 proof and rechecks the exact discovery target and applied policy', async t => {
+  const f = await fixture(t,true);
+  const pin = randomBytes(32);
+  const origin = 'wss://fixture.ts.net:8877';
+  await f.plane.reportBusinessEndpoint({socketUrl:origin+'/mobile/v3',tlsSpkiSha256B64:pin.toString('base64')},origin+BOT_DSH_PATH);
+  const legacy = f.lease();
+  const makeOffer = patch => {
+    const {signature, ...base} = legacy;
+    const unsigned = {...base,purpose:'bot-task-lease',payload:{...legacy.payload,policyRevision:1,
+      tlsSpkiSha256B64:pin.toString('base64url'),tailnetEndpoint:origin+'/mobile/bot-v2',capabilities:['task/discover'],
+      requestedCaps:['task/discover'],purpose:'discover',scopeDigest:'a'.repeat(64),...patch}};
+    return {t:'platform/task-offer',schemaVersion:2,connectionNonce:nonce(),lease:{...unsigned,
+      signature:sign(null,botTaskSigningBytes(unsigned),f.gateway.privateKey).toString('base64url')}};
+  };
+  assert.equal(f.plane.createBotDshHandshake().offer(f.offer()).code,'permission/denied');
+  const handshake = () => f.plane.createBotDshHandshake(true);
+  assert.equal(handshake().offer(f.offer()).code,'protocol/bad-frame');
+  for (const patch of [{policyRevision:2},{tlsSpkiSha256B64:nonce()},{tailnetEndpoint:'wss://other.ts.net/mobile/bot-v2'},
+    {purpose:'task',taskId:'task_1',capabilities:['task/submit'],requestedCaps:['task/submit']}]) {
+    assert.equal(handshake().offer(makeOffer(patch)).code,'permission/denied');
+  }
+  const h = handshake(), offer = makeOffer({}), challenge = h.offer(offer);
+  assert.equal(challenge.t,'platform/task-challenge');
+  const digest = sha256Hex(platformCanonicalJson(offer));
+  const proof = botTaskProofSigningBytes('bot-node-proof',digest,challenge.nonce);
+  const hello = {t:'platform/task-hello',schemaVersion:2,botNodeProof:sign(null,proof,f.node.privateKey).toString('base64url')};
+  assert.deepEqual(h.hello(hello),{lease:offer.lease});
+  assert.equal(h.hello(hello).code,'protocol/bad-frame');
+  const actor = {platformId:issuer,nodeId:legacy.payload.nodeId,accountId:f.accountId,threadId:'main',botId:'demo',spaceId:'space',deviceId:'device',deviceEpoch:1,
+    accountEpoch:f.authEpoch.account,nodeEpoch:f.authEpoch.node,botGrantEpoch:1};
+  const wireOffer = makeOffer({scopeDigest:sha256Hex(platformCanonicalJson(actor))});
+  let calls = 0;
+  const bridge = new Bridge({get:()=>undefined},{},undefined,async () => { calls++; return {items:[]}; });
+  const {open} = await listener(t,f,{tasks:true,onRequest:(scope,frame)=>bridge.handleTaskRequest(scope,frame)});
+  const socket = await open('/mobile/bot-v2');
+  const response = await send(socket,wireOffer);
+  const transcript = sha256Hex(platformCanonicalJson(wireOffer));
+  assert.ok(verify(null,botTaskProofSigningBytes('host-proof',transcript,response.nonce),f.host.publicKey,Buffer.from(response.hostProof,'base64url')));
+  const bytes = botTaskProofSigningBytes('bot-node-proof',transcript,response.nonce);
+  assert.deepEqual(await send(socket,{...hello,botNodeProof:sign(null,bytes,f.node.privateKey).toString('base64url')}),
+    {t:'platform/task-accepted',schemaVersion:2});
+  const args = {scope:actor,filter:{},limit:50};
+  assert.deepEqual((await rpc(socket,'task/discover',args)).value,{items:[]});
+  for (const method of ['task/bind','task/submit','session/prompt','session/stop']) {
+    assert.equal((await rpc(socket,method,args)).ok,false);
+  }
+  assert.equal((await rpc(socket,'task/discover',{...args,scope:{...actor,botId:'other'}})).ok,false);
+  assert.equal(calls,1);
+  const closed = once(socket,'close');
+  f.install();
+  await closed;
+  assert.equal(f.plane.admission.recheckBotDsh(offer.lease).admit,false);
 });

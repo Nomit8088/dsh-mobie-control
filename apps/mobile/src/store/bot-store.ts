@@ -22,7 +22,7 @@ import {
   BOT_CAP_CLI_CONNECTORS,
   BOT_CAP_COMPUTER,
   BOT_CAP_CTEAM_CONNECTION,
-  BOT_CAP_DSH_DISPATCH,
+  BOT_CAP_DSH_DISPATCH, BOT_CAP_TASKS, type TaskRpcMethod,
   BOT_CAP_GITLAB_CONNECTION,
   BOT_CAP_GOOGLE_CONNECTION,
   BOT_CAP_MAIL_CONNECTION,
@@ -2140,6 +2140,7 @@ export class BotStore {
       return { ok: false, code: "turn/busy", message: "当前已有回合正在执行" };
     }
     const trimmed = text.trim();
+    const original = conn.context.tasks && conn.context.negotiatedCaps.includes(BOT_CAP_TASKS) ? text : trimmed;
     const attachments = options.attachments ?? [];
     if (!trimmed && attachments.length === 0) {
       return { ok: false, code: "protocol/args-invalid", message: "请输入内容或添加附件" };
@@ -2166,7 +2167,7 @@ export class BotStore {
     const userMessage: BotChatMessage = {
       messageId: `local:${requestId}`,
       role: "user",
-      text: trimmed || `[附件 ${attachments.map(a => a.fileName).join("、")}]`,
+      text: original || `[附件 ${attachments.map(a => a.fileName).join("、")}]`,
       createdAt: this.now(),
     };
 
@@ -2202,7 +2203,7 @@ export class BotStore {
       const targetThreadId = this.currentThreadId(conn);
       const res = (await conn.rpc("bot/turn/send", {
         requestId,
-        text: trimmed,
+        text: original,
         threadId: targetThreadId,
         ...(attachments.length > 0 ? { attachments } : {}),
         ...(options.modelOverride ? { modelOverride: options.modelOverride } : {}),
@@ -2662,6 +2663,18 @@ export class BotStore {
     }
     const result = parseBotMailConnectionResponse(raw);
     if (!result || result.action !== request.action) throw new Error("Invalid mail connector response");
+    return result;
+  }
+
+  async taskRequest(context: BotContextV1, method: TaskRpcMethod, args: Record<string, unknown>, signal?: AbortSignal) {
+    const conn = this.connection;
+    if (!conn || context.tasks !== true || !this.isCurrentDshConnection(context)
+      || !this.isCurrentCapabilityConnection(BOT_CAP_TASKS)) throw new BotError("capability/unavailable");
+    const threadId = this.currentThreadId(conn);
+    const result = await conn.rpc(method, {...args,threadId}, { signal });
+    if (signal?.aborted || !this.isCurrentDshConnection(context) || threadId !== this.currentThreadId(conn)) {
+      throw new BotError("turn/cancelled");
+    }
     return result;
   }
 

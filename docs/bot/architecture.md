@@ -2,6 +2,8 @@
 
 本文记录独立 Bot 运行时、工作台与 Bot 的权限模型，以及各阶段实现与验收。M0–M4 落地 `/bot/v1` 线协议、`ledger.sqlite`、只读隔离浏览器、Gateway 双轨控制面及零正文推送，并在 Android 提供双形态首页和免 Tailnet 的 Bot 会话。M4.5 增加个人 Bot 自建，账号级治理随后在 Gateway v16 引入。当前 Gateway schema 为 19，增加多人协作群（见 [§16](#16-phase-4b-多人协作群)）。Phase 2 在 Phase 1 基线 `200f7ab` 上接入应用连接器和无人值守只读能力。Phase 3 在 `2c982d9` 上接入 Bot 调度 DSH 主机（见 [§14](#14-phase-3bot-调度-dsh-开发主机)）。真实环境验收见[功能现状](../shared/feature-matrix.md#phase-3-验收状态)。[系统架构](../shared/architecture.md) · [公网平台协议](../shared/platform.md) · [安全与权限](../shared/security.md)
 
+[受管任务](../shared/protocol.md#受管任务协议)使用独立的私聊状态和短租约。节点只保存来源摘要，按原账号、Bot、话题从 Mastra 回读本人消息。当前未挂载受管执行工具。受管命令仅支持 Node.js 主线程，查询中断后由本人主动核对原命令。直接追加和明确重新确认的区别见[权限与恢复边界](../shared/security.md)。
+
 - **日期**：2026-12-01
 - **适用范围**：新增独立模块 `packages/bot-runtime`（规划为独立第四产品 `bot/vX.Y.Z`），以及 `packages/mobile-protocol`、`packages/gateway`、`apps/mobile`（含 Android 原生公网 WSS 通道增量）的对接；`packages/dsh-mobile-bridge` 保持零改动。
 - **关联文档**：[系统架构](../shared/architecture.md) · [公网平台与 mobile/v3](../shared/platform.md) · [安全与权限模型](../shared/security.md) · [业务与更新协议](../shared/protocol.md) · [兼容与依赖](../shared/compatibility.md) · [独立发布规范](../releases.md) · [本机 macOS 工具链](../shared/local-toolchain.md) · [App 视觉与交互规范](../app/ui-style.md) · [手机控制](../app/device-control.md)

@@ -3148,6 +3148,16 @@ export class MastraEngine implements BotEngine {
     };
   }
 
+  readTaskText(scope: BotActorScope, messageId: string): string | null {
+    const db = this.#historyDb ??= new DatabaseSync(this.#mastraDbPath, { readOnly: true });
+    const row = db.prepare(`SELECT content FROM ${TABLE_MESSAGES}
+      WHERE thread_id = ? AND "resourceId" = ? AND id = ? AND role = 'user'`)
+      .get(scope.threadId, botResourceId(scope.botId, scope.accountId), messageId);
+    if (typeof row?.content !== "string") return null;
+    try { return extractMessageText({content: JSON.parse(row.content)}); }
+    catch { return null; }
+  }
+
   private annotateHistory(botId: string, accountId: string, threadId: string, items: readonly BotHistoryItem[]) {
     const evidence = this.#ledger.readTurnEvidence(botId, accountId, threadId, items.map(item => item.messageId));
     return items.map(item => {

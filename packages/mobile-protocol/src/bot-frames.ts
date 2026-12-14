@@ -368,7 +368,9 @@ export interface BotDeliverableReadArgs {
   readonly length?: number;
 }
 
-export interface BotRpcArgsMap extends BotGroupRpcArgsMap {
+import { BOT_CAP_TASKS, TASK_RPC_METHODS, isTaskRpcMethod, checkTaskArgs, type TaskRpcArgsMap } from "./bot-tasks.ts";
+
+export interface BotRpcArgsMap extends BotGroupRpcArgsMap, TaskRpcArgsMap {
   "bot/turn/send": BotTurnSendArgs;
   "bot/turn/cancel": BotTurnCancelArgs;
   "bot/turn/subscribe": BotTurnSubscribeArgs;
@@ -424,6 +426,7 @@ export interface BotRpcArgsMap extends BotGroupRpcArgsMap {
 export type BotRpcMethod = keyof BotRpcArgsMap;
 
 export const BOT_RPC_METHODS: readonly BotRpcMethod[] = [
+  ...TASK_RPC_METHODS,
   "bot/turn/send",
   "bot/turn/cancel",
   "bot/turn/subscribe",
@@ -945,7 +948,7 @@ const checkBotContextV1: Check = v => {
     gitlabConnection,
     cteamConnection,
     obsidianConnection,
-    dshDispatch,
+    dshDispatch, tasks,
     computer,
     chatFeatures,
     turnStatus,
@@ -971,6 +974,7 @@ const checkBotContextV1: Check = v => {
   if (Object.hasOwn(v, "gitlabConnection") && (gitlabConnection !== true || !context.negotiatedCaps.includes(BOT_CAP_GITLAB_CONNECTION))) return false;
   if (Object.hasOwn(v, "cteamConnection") && (cteamConnection !== true || !context.negotiatedCaps.includes(BOT_CAP_CTEAM_CONNECTION))) return false;
   if (Object.hasOwn(v, "obsidianConnection") && (obsidianConnection !== true || !context.negotiatedCaps.includes(BOT_CAP_OBSIDIAN_CONNECTION))) return false;
+  if (Object.hasOwn(v, "tasks") && (tasks !== true || !context.negotiatedCaps.includes(BOT_CAP_TASKS) || !managedSkillSpaceId || dshDispatch !== true)) return false;
   if (Object.hasOwn(v, "dshDispatch") && (dshDispatch !== true || !context.negotiatedCaps.includes(BOT_CAP_DSH_DISPATCH))) return false;
   if (Object.hasOwn(v, "computer") && (!context.negotiatedCaps.includes(BOT_CAP_COMPUTER) || !isBotComputerContext(computer))) return false;
   if (Object.hasOwn(v, "turnStatus") && (turnStatus !== true || !context.negotiatedCaps.includes(BOT_CAP_TURN_STATUS))) return false;
@@ -1164,6 +1168,10 @@ export function parseBotRpcArgs(method: BotRpcMethod, rawArgs: unknown): unknown
     throw new BotError("protocol/args-invalid", `${method} args must be a plain object`);
   }
 
+  if (isTaskRpcMethod(method)) {
+    if (!checkTaskArgs(method, args)) throw new BotError("protocol/args-invalid");
+    return args;
+  }
   if (isBotGroupRpcMethod(method)) {
     const parsed = parseBotGroupRpcArgs(method, args);
     if (!parsed) throw new BotError("protocol/args-invalid", `invalid ${method} args`);

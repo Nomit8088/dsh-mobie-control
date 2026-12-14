@@ -1,3 +1,5 @@
+import { detectMemorySecret } from "./memory-guard.ts";
+import { BOT_CAP_TASKS, isTaskRpcMethod, type TaskRpcArgs } from "@dsh-mobile/protocol";
 import { randomBytes } from "node:crypto";
 import { createServer as createHttpServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { Duplex } from "node:stream";
@@ -1371,6 +1373,19 @@ export class BotWssServer {
     }
   }
 
+  private taskScope(session: BotAuthenticatedSession, threadId: string) {
+    const {nodeId,botId,accountId,context,deviceId,authEpoch} = session;
+    const spaceId = context.managedSkillSpaceId;
+    if (!spaceId || session.groupScope || threadId.startsWith("group:") || context.tasks !== true
+      || !context.negotiatedCaps.includes(BOT_CAP_TASKS) || !context.dshDispatch
+      || this.#admission.managedSkillSpace(accountId,botId)?.spaceId !== spaceId
+      || !this.#options.dshDispatch?.usable(session) || this.resolveSessionThreadId(session,threadId) !== threadId) {
+      throw new BotError("permission/denied");
+    }
+    return {platformId:this.#admission.platformId,nodeId,accountId,botId,threadId,spaceId,deviceId,
+      deviceEpoch:authEpoch.registration,accountEpoch:authEpoch.account,nodeEpoch:authEpoch.node,botGrantEpoch:authEpoch.botGrant};
+  }
+
   private async handleRpc(
     conn: ConnectionContext,
     session: BotAuthenticatedSession,
@@ -1380,6 +1395,27 @@ export class BotWssServer {
     try {
       if (session.groupScope && !isBotGroupRpcMethod(frame.method)) throw new BotError("group/forbidden");
       const livePerms = this.#admission.getAccountPolicy(livePolicy, session.accountId)?.permissions;
+      if (isTaskRpcMethod(frame.method)) {
+        const {threadId,...args} = frame.args as TaskRpcArgs;
+        const scope = this.taskScope(session,threadId);
+        const revision = this.#ledger.getDshDispatchSettings(scope.botId,scope.accountId).revision;
+        const assertAccess = () => {
+          const current = this.taskScope(session,threadId);
+          if (conn.closed || current.spaceId !== scope.spaceId || !this.#admission.checkRuntimeAccess(session).allowed
+            || revision !== this.#ledger.getDshDispatchSettings(scope.botId,scope.accountId).revision) throw new BotError("permission/denied");
+        };
+        const value = await this.#ledger.tasks.handle(scope,frame.method,args,{
+          assertAccess,
+          readMessage: async id => {
+            const text = this.#engine.readTaskText?.({...session.scope,threadId},id) ?? null;
+            return text && !detectMemorySecret(text).rejected ? this.#ledger.taskInput(scope,id,text) : null;
+          },
+          discover: filter => this.#options.dshDispatch!.discoverTasks(session,scope,filter,assertAccess),
+        });
+        assertAccess();
+        this.sendFrame(conn,{ t:"res",id:frame.id,ok:true,value });
+        return;
+      }
       if (frame.method.startsWith("bot/schedule/") && (!session.scope.permissions.schedules || !livePerms?.schedules)) {
         throw new BotError("capability/unavailable", "定时任务未对该账号开放");
       }
@@ -2174,6 +2210,9 @@ export class BotWssServer {
 
     assertAccess();
     const tools = await this.resolveTurnTools(session, assertAccess, livePerms);
+    if (session.context.tasks && !args.attachments?.length && this.#options.dshDispatch?.usable(session)) {
+      this.#ledger.rememberTaskInput(this.taskScope(session,threadId),`user:${turnId}`,args.text);
+    }
     const iterable = this.#engine.sendTurnStream({
       scope: threadId === session.scope.threadId ? session.scope : { ...session.scope, threadId },
       turnId,

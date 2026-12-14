@@ -2,6 +2,7 @@ import { environmentSigningBytes, type EnvironmentPlan, type EnvironmentSigned }
 import { createPublicKey, sign, verify } from 'node:crypto';
 import {
   BOT_PERSONAL_COMMAND_LIFETIME_MS, PLATFORM_CHALLENGE_LIFETIME_MS,
+  botTaskSigningBytes, type BotTaskDirectory, type BotTaskLease, type BotTaskUnsigned,
   authorizeTrustKey, botCanonicalJson, botPersonalCommandSigningBytes, botSignedLifetime, botSigningBytes,
   parseBotSigned, parsePlatformSigned, platformCanonicalJson, platformSignedLifetime, platformSigningBytes, trustDomainOf,
   verifyPlatformSigned, skillSigningBytes, verifySkillDelivery, verifySkillRelease, type SkillDelivery, type SkillSigned, type SkillUnsigned,
@@ -62,6 +63,19 @@ export class PlatformSigning {
     const domain = trustDomainOf(purpose);
     requirePlatform(domain, 'request/invalid');
     return domain;
+  }
+
+  signTask(payload: BotTaskDirectory | BotTaskLease) {
+    return this.store.transaction(now => {
+      requirePlatform(payload.issuedAt === now);
+      const body = 'leaseId' in payload
+        ? { purpose: 'bot-task-lease', audience: { kind: 'host', hostId: payload.hostId }, payload } as const
+        : { purpose: 'bot-task-directory', audience: { kind: 'node', nodeId: payload.nodeId }, payload } as const;
+      const key = this.trust.signingKey('dsh', now, payload, body.purpose);
+      this.selfCheck(key.kid, body.purpose, payload, now);
+      const unsigned: BotTaskUnsigned = { ...body, schemaVersion: 1, issuer: this.store.issuer, kid: key.kid };
+      return { ...unsigned, signature: sign(null, botTaskSigningBytes(unsigned), key.privateKey).toString('base64url') };
+    });
   }
 
   signEnvironment(payload: EnvironmentPlan): EnvironmentSigned {

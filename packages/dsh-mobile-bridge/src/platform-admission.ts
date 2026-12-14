@@ -185,6 +185,7 @@ export class PlatformAdmissionGate {
   private readonly leaseCurrent: ((lease: PlatformSigned<"business-lease">) => boolean) | undefined;
   private readonly botDsh: {
     hostPublicKey: string;
+    taskLeaseValid?(lease: import("@dsh-mobile/protocol").BotTaskSignedLease, time: PlatformTime): boolean;
     leaseError(lease: PlatformSigned<"bot-dsh-lease">, time: PlatformTime): PlatformErrorCode | undefined;
   } | undefined;
   /** Set by `stopAdmission()`; once stopping, every fresh admit/recheck denies. */
@@ -354,14 +355,16 @@ export class PlatformAdmissionGate {
   }
 
   /** Re-authorize the node against the applied exclusive policy and current signing trust. */
-  recheckBotDsh(signed: PlatformSigned<"bot-dsh-lease">): BotDshAdmissionDecision {
+  recheckBotDsh(signed: PlatformSigned<"bot-dsh-lease"> | import("@dsh-mobile/protocol").BotTaskSignedLease): BotDshAdmissionDecision {
     try {
       if (this.stopped || this.authorityUnavailable() || !this.botDsh || this.halted?.() === true) {
         return { admit: false, code: "authority/unavailable" };
       }
       const time = this.time?.();
       if (!time?.trusted) return { admit: false, code: "auth/time-untrusted" };
-      const leaseError = this.botDsh.leaseError(signed, time);
+      const leaseError = signed.purpose === "bot-task-lease"
+        ? this.botDsh.taskLeaseValid?.(signed,time) ? undefined : "permission/denied"
+        : this.botDsh.leaseError(signed, time);
       if (leaseError) return { admit: false, code: leaseError };
       const lease = signed.payload;
       if (lease.hostId !== this.hostId || lease.hostPublicKey !== this.botDsh.hostPublicKey) {
@@ -377,6 +380,9 @@ export class PlatformAdmissionGate {
       if (this.verified?.() !== true) return { admit: false, code: "authority/unavailable" };
       const member = policy.members.find(({ accountId }) => accountId === lease.accountId);
       const grant = policy.botHostGrants?.find(({ accountId, nodeId }) => accountId === lease.accountId && nodeId === lease.nodeId);
+      if (signed.purpose === "bot-task-lease" && signed.payload.policyRevision !== policy.policyRevision) {
+        return { admit:false, code:"permission/denied" };
+      }
       if (policy.hostId !== lease.hostId || policy.hostStatus !== "enabled" || policy.hostApproval !== "approved"
         || policy.exclusiveOwnerAccountId !== lease.accountId || policy.hostEpoch !== lease.authEpoch.host
         || member?.status !== "enabled" || member.membershipEpoch !== lease.authEpoch.membership

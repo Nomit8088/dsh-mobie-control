@@ -326,6 +326,7 @@ async function createBotTestHarness(t, options = {}) {
         case "bot/gitlab/connection":
         case "bot/cteam/connection":
         case "bot/obsidian/connection":
+        case "bot/task/resolve":
         case "bot/dsh/connection":
           return options.appConnections?.handle(clientFrame, replyOk, replyErr);
         case "bot/schedule/list":
@@ -964,6 +965,29 @@ test("BotStore completes 4-step Ed25519 handshake, streams turns, persists BotCa
   assert.equal(offlineActive?.connectionState, "offline");
   assert.ok(offlineActive?.messages.some(m => m.text.includes("一切顺利")));
   assert.equal(offlineActive?.completedTurnId, null);
+});
+
+test("task-capable chat preserves exact bytes only with explicit server support", async t => {
+  for (const supported of [false,true]) {
+    const h = await createBotTestHarness(t, {appConnections:{caps:[BOT_CAP_DSH_DISPATCH,"bot/v1/tasks","bot/v1/managed-skills"],
+      handle: ({args},reply) => {
+        assert.deepEqual(args,{threadId:'thr_main',messageIds:['user:turn']});
+        reply({routes:[],reason:'unavailable'});
+      },
+      markers:{dshDispatch:true,managedSkillSpaceId:`space_${"a".repeat(32)}`,...(supported ? {tasks:true} : {})}}});
+    await h.store.openBot(h.nodeId,h.botId);
+    let value;
+    h.setTurnHandler((_ws,frame,reply) => { value=frame.args.text; reply({turnId:"task_test",status:"completed"}); });
+    const text = "  分析\r\n`e\u0301`\n禁止推送  ";
+    assert.equal((await h.store.sendMessage(text)).ok,true);
+    assert.equal(value,supported ? text : text.trim());
+    const context = h.store.getSnapshot().active.context;
+    const resolve = () => h.store.taskRequest(context,'bot/task/resolve',{messageIds:['user:turn'],threadId:'other'});
+    if (supported) assert.deepEqual(await resolve(),{routes:[],reason:'unavailable'});
+    else await assert.rejects(resolve(),{code:'capability/unavailable'});
+    h.bumpGeneration();
+    await assert.rejects(resolve(),{code:'capability/unavailable'});
+  }
 });
 
 test("BotStore sends a visual attachment only on an advertised image route", async t => {

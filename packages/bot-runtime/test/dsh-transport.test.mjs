@@ -10,10 +10,10 @@ import { test, before, after } from "node:test";
 import { connect as connectTls } from "node:tls";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
-import { BOT_DSH_PATH } from "@dsh-mobile/protocol";
+import { BOT_DSH_PATH, BOT_TASK_PATH } from "@dsh-mobile/protocol";
 import { WebSocket, WebSocketServer } from "ws";
 import {
-  DSH_TAILNET_RELAY_PATH, DSH_TAILNET_RELAY_SLOTS, DshTailnetRelayServer, openDirectDshSocket,
+  DSH_TAILNET_RELAY_PATH, DSH_TAILNET_RELAY_SLOTS, DshTailnetRelayServer, openDirectDshSocket, parseDshRelayRequest,
 } from "../lib/dsh-transport.js";
 import { startDshTailnetRelay } from "../../../deploy/bot-runtime/dsh-tailnet-relay.mjs";
 
@@ -53,7 +53,7 @@ function localTls(expected = TAILNET_ADDRESS) {
   };
 }
 
-async function bridge(t, upgrade, onConnection) {
+async function bridge(t, upgrade, onConnection, path = BOT_DSH_PATH) {
   const server = createHttpsServer(tls);
   const wss = new WebSocketServer({ noServer: true });
   const sockets = new Set();
@@ -64,7 +64,7 @@ async function bridge(t, upgrade, onConnection) {
   const metrics = { upgrades: 0, sockets };
   server.on("upgrade", (req, socket, head) => {
     metrics.upgrades++;
-    assert.equal(req.url, BOT_DSH_PATH);
+    assert.equal(req.url, path);
     if (upgrade) return upgrade(socket, req);
     wss.handleUpgrade(req, socket, head, ws => {
       ws.send("first opaque bridge text ﷺ");
@@ -80,8 +80,39 @@ async function bridge(t, upgrade, onConnection) {
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   const { port } = server.address();
-  return { metrics, target: { tailnetEndpoint: `wss://${HOST}:${port}${BOT_DSH_PATH}`, tlsSpkiSha256B64: pin } };
+  return { metrics, target: { tailnetEndpoint: `wss://${HOST}:${port}${path}`, tlsSpkiSha256B64: pin } };
 }
+
+test("task mode is explicit on both relay hops and direct TLS, and pins the exact v2 path", { timeout: 5000 }, async t => {
+  const { metrics, target } = await bridge(t, undefined, undefined, BOT_TASK_PATH);
+  const { server, port } = await relayServer(t);
+  let lookups = 0;
+  const deps = { lookup: name => { lookups++; return lookupTailnet(name); }, connectTls: localTls() };
+  const task = { ...target, taskVersion: 2 };
+  for (const bad of [target, { ...task, taskVersion: 1 }, { ...task, tlsSpkiSha256B64: "wrong" },
+    { ...task, tailnetEndpoint: task.tailnetEndpoint.replace(BOT_TASK_PATH, BOT_DSH_PATH) },
+    { ...task, tailnetEndpoint: `${task.tailnetEndpoint}?` }, { ...task, tailnetEndpoint: `${task.tailnetEndpoint}/` }]) {
+    assert.throws(() => parseDshRelayRequest(JSON.stringify(bad)), /Invalid DSH/);
+    await assert.rejects(openDirectDshSocket(bad, noAbort, deps), /Invalid DSH/);
+    await assert.rejects(server.dial(bad, noAbort), /Invalid DSH/);
+  }
+  assert.equal(lookups, 0);
+  assert.throws(() => parseDshRelayRequest(JSON.stringify({ ...task, tailnetEndpoint: task.tailnetEndpoint.replace(HOST, TAILNET_ADDRESS) })), /Invalid DSH/);
+  await assert.rejects(openDirectDshSocket(task, noAbort, { lookup: async () => [
+    { address: TAILNET_ADDRESS, family: 4 }, { address: "8.8.8.8", family: 4 },
+  ] }), /Tailnet/);
+  const relay = startDshTailnetRelay({ port, authToken }, deps);
+  t.after(() => relay.close());
+  const wrongPin = { ...task, tlsSpkiSha256B64: randomBytes(32).toString("base64url") };
+  await assert.rejects(openDirectDshSocket(wrongPin, noAbort, deps), /pin mismatch/);
+  await assert.rejects(server.dial(wrongPin, noAbort), /closed/);
+  assert.equal(metrics.upgrades, 0);
+  for (const socket of [await openDirectDshSocket(task, noAbort, deps), await server.dial(task, noAbort)]) {
+    assert.equal(await socket.next(noAbort), "first opaque bridge text ﷺ");
+    socket.close();
+  }
+  assert.equal(metrics.upgrades, 2);
+});
 
 async function relayServer(t, dependencies) {
   const server = new DshTailnetRelayServer({ host: "127.0.0.1", port: 0, authToken }, dependencies);

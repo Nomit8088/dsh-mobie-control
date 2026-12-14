@@ -4,7 +4,7 @@ import { createRequire } from "node:module";
 import type { Duplex } from "node:stream";
 import type { WebSocket, WebSocketServer } from "ws";
 import {
-  BOT_DSH_PATH, BridgeError, CLOSE_CODES, DEFAULT_LIMITS, MAX_INBOUND_FRAME_BYTES, OUTBOUND_BUFFER_MAX_BYTES,
+  BOT_DSH_PATH, botTaskProofSigningBytes, parseBotTaskOffer, parseBotTaskHello, type BotTaskSignedLease, type BotTaskChallenge, BridgeError, CLOSE_CODES, DEFAULT_LIMITS, MAX_INBOUND_FRAME_BYTES, OUTBOUND_BUFFER_MAX_BYTES,
   botDshProofSigningBytes, isTailnetHost, makeResError, parseBotDshEndpoint, parseBotDshHello, parseBotDshOffer,
   parsePlatformCanonicalWire, platformCanonicalJson, platformExact,
   type BotDshBridgeReply, type PlatformErrorCode, type PlatformSigned, type ReqFrame, type ResFrame,
@@ -21,6 +21,7 @@ const HANDSHAKE_TIMEOUT_MS = 5_000;
 const FENCE_INTERVAL_MS = 1_000;
 const CLOSE_TIMEOUT_MS = 1_000;
 
+type BotLease = PlatformSigned<"bot-dsh-lease"> | BotTaskSignedLease;
 type BotDshRejectCode = PlatformErrorCode | "protocol/bad-frame";
 
 export function botDshEndpointFor(mobileEndpoint: string, dnsHost?: string): string | null {
@@ -32,35 +33,38 @@ export function botDshEndpointFor(mobileEndpoint: string, dnsHost?: string): str
 
 /** The node proves possession of the key in the current persisted grant. */
 export class BotDshHandshake {
-  private transcript?: { lease: PlatformSigned<"bot-dsh-lease">; digest: string; nonce: string };
+  private transcript?: { lease: BotLease; digest: string; nonce: string };
   private readonly admission: PlatformAdmissionGate;
   private readonly signer: Ed25519Signer;
 
-  constructor(admission: PlatformAdmissionGate, signer: Ed25519Signer) {
+  readonly tasks: boolean;
+  constructor(admission: PlatformAdmissionGate, signer: Ed25519Signer, tasks = false) {
+    this.tasks = tasks;
     this.admission = admission;
     this.signer = signer;
   }
 
-  offer(raw: unknown): BotDshBridgeReply {
-    const offer = parseBotDshOffer(raw);
+  offer(raw: unknown): BotDshBridgeReply | BotTaskChallenge {
+    const offer = this.tasks ? parseBotTaskOffer(raw) : parseBotDshOffer(raw);
     if (!offer || this.transcript) return this.rejected("protocol/bad-frame");
     const decision = this.admission.recheckBotDsh(offer.lease);
     if (!decision.admit) return this.rejected(decision.code);
     const digest = sha256Hex(platformCanonicalJson(offer));
     const nonce = randomBytes(32).toString("base64url");
-    const hostProof = this.signer.sign(botDshProofSigningBytes("host-proof", digest, nonce));
+    const hostProof = this.signer.sign((this.tasks ? botTaskProofSigningBytes : botDshProofSigningBytes)("host-proof", digest, nonce));
     this.transcript = { lease: offer.lease, digest, nonce };
+    if (this.tasks) return { t:"platform/task-challenge", schemaVersion:2, nonce, hostProof:Buffer.from(hostProof).toString("base64url") };
     return { t: "platform/bot-challenge", schemaVersion: 1, nonce, hostProof: Buffer.from(hostProof).toString("base64url") };
   }
 
-  hello(raw: unknown): { lease: PlatformSigned<"bot-dsh-lease"> } | { code: BotDshRejectCode } {
+  hello(raw: unknown): { lease: BotLease } | { code: BotDshRejectCode } {
     const transcript = this.transcript;
     delete this.transcript;
-    const hello = parseBotDshHello(raw);
+    const hello = this.tasks ? parseBotTaskHello(raw) : parseBotDshHello(raw);
     if (!transcript || !hello) return { code: "protocol/bad-frame" };
     const decision = this.admission.recheckBotDsh(transcript.lease);
     if (!decision.admit) return { code: decision.code };
-    const message = botDshProofSigningBytes("bot-node-proof", transcript.digest, transcript.nonce);
+    const message = (this.tasks ? botTaskProofSigningBytes : botDshProofSigningBytes)("bot-node-proof", transcript.digest, transcript.nonce);
     if (!verifyEd25519(Buffer.from(decision.grant.nodePublicKey, "base64url"), message, Buffer.from(hello.botNodeProof, "base64url"))) {
       return { code: "auth/invalid" };
     }
@@ -77,6 +81,7 @@ export class BotDshHandshake {
 }
 
 export interface BotDshRequestScope {
+  readonly taskLease?: BotTaskSignedLease;
   readonly connectionId: string;
   readonly accountId: string;
   readonly nodeId: string;
@@ -160,7 +165,7 @@ function isRequest(value: unknown): value is ReqFrame {
 class BotDshConnection {
   readonly id = "bot-dsh-" + randomBytes(16).toString("hex");
   private readonly handshake: BotDshHandshake;
-  private lease?: PlatformSigned<"bot-dsh-lease">;
+  private lease?: BotLease;
   private closing = false;
   private offered = false;
   private handshakeTimer?: NodeJS.Timeout;
@@ -288,16 +293,17 @@ class BotDshConnection {
     }
     this.lease = hello.lease;
     clearTimeout(this.handshakeTimer);
-    if (this.recheck()) this.send(platformCanonicalJson({ t: "platform/bot-accepted", schemaVersion: 1 }));
+    if (this.recheck()) this.send(platformCanonicalJson(this.handshake.tasks ? { t:"platform/task-accepted", schemaVersion:2 } : { t: "platform/bot-accepted", schemaVersion: 1 }));
   }
 
-  private async dispatch(lease: PlatformSigned<"bot-dsh-lease">, frame: ReqFrame): Promise<void> {
+  private async dispatch(lease: BotLease, frame: ReqFrame): Promise<void> {
     if (this.inFlight.size >= DEFAULT_LIMITS.maxInFlight || !this.transport.acquireRequest()) {
       this.send(JSON.stringify(makeResError(frame.id, new BridgeError("transport/rate-limited").toWire())));
       return;
     }
     this.inFlight.add(frame.id);
     const scope: BotDshRequestScope = {
+      ...(lease.purpose === "bot-task-lease" ? {taskLease:lease} : {}),
       connectionId: this.id,
       accountId: lease.payload.accountId,
       nodeId: lease.payload.nodeId,

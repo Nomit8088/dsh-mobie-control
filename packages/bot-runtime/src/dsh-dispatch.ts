@@ -7,6 +7,10 @@ import {
 import { nodeSha256Hex, nodeVerifyEd25519, type BotAdmissionController, type BotSessionActor, type Ed25519KeyPair } from "./admission.ts";
 import type { DshDialer, DshSocket } from "./dsh-transport.ts";
 import type { BotLedger } from "./ledger.ts";
+import type { BotPlatformSync } from "./platform-sync.ts";
+import { requestDshTask } from "./dsh-task-client.ts";
+import { candidateSchema, type TaskCandidate, type TaskFilter, type TaskScope } from "./task-context.ts";
+import { taskHash } from "@dsh-mobile/protocol/task-journal";
 
 const PROBE_MS = 2_500;
 const SETUP_MS = 6_000;
@@ -63,7 +67,65 @@ export class BotDshDispatch {
   constructor(private readonly options: {
     admission: BotAdmissionController; ledger: BotLedger; nodeKeyPair: Ed25519KeyPair;
     issueLease: LeaseIssuer; dial: DshDialer;
+    taskSync?: () => BotPlatformSync | null | undefined;
   }) {}
+
+  async discoverTasks(session: BotSessionActor, scope: TaskScope, filter: TaskFilter, authorize: () => void) {
+    const sync = this.options.taskSync?.();
+    if (!sync || session.groupScope || !session.context.tasks || !this.usable(session)
+      || scope.accountId !== session.accountId || scope.botId !== session.botId || scope.nodeId !== session.nodeId
+      || scope.spaceId !== session.context.managedSkillSpaceId) throw new BotError("permission/denied");
+    const signal = AbortSignal.timeout(25_000);
+    const result: TaskCandidate[] = [];
+    const checks: Array<() => void> = [];
+    for (const host of this.hosts(session)) {
+      const {hostId,grantEpoch} = host;
+      if (filter.hostId && hostId !== filter.hostId) continue;
+      const settings = this.settings(session);
+      const check = () => {
+        authorize();
+        if (this.target(session,hostId,settings.revision).grantEpoch !== grantEpoch) throw new BotError("dsh/target-changed");
+      };
+      checks.push(check);
+      let policyRevision: number | undefined;
+      const seen = new Set<string>();
+      let cursor: string | undefined;
+      do {
+        check();
+        const page: { items: unknown[]; nextCursor?: string } = await requestDshTask({sync,signal,authorize:check,
+          dial:this.options.dial,nodeKeyPair:this.options.nodeKeyPair,method:"task/discover",
+          onDirectory: revision => {
+            if (policyRevision !== undefined && policyRevision !== revision) throw new BotError("dsh/target-changed");
+            policyRevision = revision;
+          },
+          request:{accountId:scope.accountId,hostId,grantEpoch,purpose:"discover",scopeDigest:taskHash(scope)},
+          args:{scope,filter,limit:50,...(cursor ? {cursor} : {})},
+        }).then(value => {
+          const page = row(value);
+          if (!Array.isArray(page.items) || page.items.length > 50 || (page.nextCursor !== undefined && !id(page.nextCursor))) {
+            throw new BotError("dsh/target-changed");
+          }
+          return {items:page.items,nextCursor:id(page.nextCursor)};
+        });
+        for (const raw of page.items) {
+          const parsed = candidateSchema.safeParse({...row(raw),switchRevision:settings.revision});
+          if (!parsed.success || parsed.data.hostId !== hostId || parsed.data.grantEpoch !== grantEpoch
+            || parsed.data.policyRevision !== policyRevision || !parsed.data.expiresAt
+            || parsed.data.expiresAt <= sync.getTrustedTime().now) throw new BotError("dsh/target-changed");
+          // Inventory cannot confer execution authority. The production origin adapter is unavailable.
+          result.push({...parsed.data,enforceableActions:[]});
+        }
+        cursor = page.nextCursor;
+        if (cursor && (seen.has(cursor) || !page.items.length || seen.size >= 200)) throw new BotError("dsh/target-changed");
+        if (cursor) seen.add(cursor);
+      } while (cursor);
+      check();
+    }
+    for (const check of checks) check();
+    const time = sync.getTrustedTime();
+    if (!time.trusted || result.some(item => item.expiresAt! <= time.now)) throw new BotError("dsh/target-changed");
+    return result;
+  }
 
   private hosts(session: BotSessionActor): readonly BotDshHostSummary[] {
     if (session.context.dshDispatch !== true || session.scope.permissions.dshDispatch !== true) throw new BotError("permission/denied");

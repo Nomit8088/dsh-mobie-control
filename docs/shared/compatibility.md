@@ -2,6 +2,8 @@
 
 状态：当前维护。适用于仓库中各产品的升级、协商与交付。版本和命令见[独立发布规范](../releases.md)。
 
+[受管任务](protocol.md#受管任务协议)要求独立协商。旧节点仅回显能力名时沿用普通聊天。节点旧库原有限制继续生效，其他任务引入归属不明的限制需要本人重新确认，详见[安全说明](security.md)。普通平台保持 v24，显式受管登记后必须使用能读取 v25 的 Gateway，详见[运维说明](../gateway/operations.md)。
+
 ## 部署与升级组合
 
 [专属 Chrome](../bot/mac-computer.md#专属-chrome)要求更新 Mac Daemon、Swift Helper 和 Bot Runtime，并在 Mac 的「应用程序」中安装正式版 Google Chrome。新版 App 仅在 P2P `ready` 声明 `browserReady: true` 时提供切源。旧端仍可使用桌面流，旧版 Helper 缺少窗口归属保护，升级 Daemon 时须同时替换并核验 Helper。无需迁移个人 Chrome 数据或调整 Gateway 权限。

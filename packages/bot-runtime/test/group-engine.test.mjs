@@ -493,3 +493,22 @@ test("a known DSH receipt survives explicit group cancellation and stays private
   }
   assert.deepEqual(dispatches, [args, args]);
 });
+
+test('task evidence matches the persisted private Mastra row and the original bytes', async t => {
+  const model = scriptedModel([], () => [], { inputTokens: 15, outputTokens: 5, totalTokens: 20 });
+  const {ledger,engine} = await fixture(t,model,()=>({}));
+  const actor = {...scope,platformId,spaceId:'dev',deviceEpoch:1,deviceId:'phone',accountEpoch:1,nodeEpoch:1};
+  const text = '  只读\r\n```\n</turn> & e\u0301\n```\n禁止推送  ';
+  const turnId = 'task-evidence', id = `user:${turnId}`;
+  ledger.rememberTaskInput(actor,id,text);
+  const events = await runTurn(engine,turnId,undefined,{text});
+  assert.equal(events.at(-1).status,'completed');
+  const persisted = engine.readTaskText(scope,id);
+  assert.equal(persisted,text);
+  assert.equal(ledger.taskInput(actor,id,persisted).text,text);
+  assert.equal(engine.readTaskText({...scope,threadId:'wrong'},id),null);
+  assert.equal(engine.readTaskText({...scope,accountId:'other'},id),null);
+  assert.equal(ledger.taskInput({...actor,spaceId:'other'},id,text),null);
+  assert.equal(ledger.taskInput(actor,id,text.trim()),null);
+  assert.equal(ledger.taskInput({...actor,botGrantEpoch:2},id,text),null);
+});

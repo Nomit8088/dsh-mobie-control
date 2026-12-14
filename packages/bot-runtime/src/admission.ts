@@ -22,7 +22,7 @@ import {
   BOT_CAP_MAIL_CONNECTION,
   BOT_CAP_GITLAB_CONNECTION,
   BOT_CAP_CTEAM_CONNECTION,
-  BOT_CAP_DSH_DISPATCH,
+  BOT_CAP_DSH_DISPATCH, BOT_CAP_TASKS,
   BOT_CAP_OBSIDIAN_CONNECTION,
   BOT_CAP_MODEL_OPTIONS,
   BOT_CAP_REASONING,
@@ -1569,6 +1569,8 @@ export class BotNodeHandshakeSession {
       if (cap === BOT_CAP_GITLAB_CONNECTION) return nodeCaps.gitlabConnector === true && scope.permissions.connectors;
       if (cap === BOT_CAP_CTEAM_CONNECTION) return nodeCaps.cteamConnector === true && scope.permissions.connectors && scope.permissions.enterpriseConnectors === true;
       if (cap === BOT_CAP_OBSIDIAN_CONNECTION) return nodeCaps.obsidianConnector === true && scope.permissions.connectors;
+      if (cap === BOT_CAP_TASKS) return !!managedSpace && scope.permissions.dshDispatch === true
+        && this.#offeredCaps.includes(BOT_CAP_DSH_DISPATCH) && this.#offeredCaps.includes(BOT_CAP_THREADS);
       if (cap === BOT_CAP_DSH_DISPATCH) return scope.permissions.dshDispatch === true;
       if (cap === BOT_CAP_COMPUTER) return scope.permissions.computer === true && computerContext !== null;
       return true;
@@ -1609,6 +1611,7 @@ export class BotNodeHandshakeSession {
       ...(negotiatedCaps.includes(BOT_CAP_GITLAB_CONNECTION) ? { gitlabConnection: true as const } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_CTEAM_CONNECTION) ? { cteamConnection: true as const } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_OBSIDIAN_CONNECTION) ? { obsidianConnection: true as const } : {}),
+      ...(negotiatedCaps.includes(BOT_CAP_TASKS) ? { tasks: true as const } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_DSH_DISPATCH) ? { dshDispatch: true as const } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_COMPUTER) && computerContext ? { computer: computerContext } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_TURN_STATUS) ? { turnStatus: true as const } : {}),

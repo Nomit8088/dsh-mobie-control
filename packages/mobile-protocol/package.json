@@ -11,6 +11,10 @@
       "types": "./lib/index.d.ts",
       "default": "./lib/index.js"
     },
+    "./task-journal": {
+      "types": "./lib/task-journal.d.ts",
+      "default": "./lib/task-journal.js"
+    },
     "./skill-bundle": {
       "types": "./lib/skill-bundle.d.ts",
       "default": "./lib/skill-bundle.js"

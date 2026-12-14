@@ -15,7 +15,7 @@ import { PUSH_SCHEMA, WEBHOOK_SCHEMA } from './platform-push-schema.ts';
 import { NAS_SCHEMA } from './platform-nas.ts';
 import {
   BOT_DSH_SCHEMA,
-  BOT_DSH_TABLES,
+  BOT_DSH_TABLES, BOT_TASK_VERSION,
   BOT_SHARED_GROUP_SCHEMA,
   BOT_SHARED_GROUP_TABLES,
   BOT_MANAGEMENT_TABLES,
@@ -98,8 +98,11 @@ function checkSchema(db: DatabaseSync, id: number): 'empty' | 'ready' {
   const version = Number(db.prepare('PRAGMA user_version').get()?.user_version);
   const app = Number(db.prepare('PRAGMA application_id').get()?.application_id);
   if (app === id) {
+    if (id === APPLICATION_ID && hasTables(db, ['platform_bot_task_hosts']) !== (version === BOT_TASK_VERSION)) {
+      throw new Error('unsupported or foreign platform SQLite schema');
+    }
     if (version === 1 || (id === WITNESS_ID && version === WITNESS_VERSION)) return 'ready';
-    if (id === APPLICATION_ID && version >= 2 && version <= VERSION
+    if (id === APPLICATION_ID && version >= 2 && version <= BOT_TASK_VERSION
       && hasTables(db, ['platform_fixed_hosts', 'platform_fixed_claims'])
       && (version === 2 || hasTables(db, ['platform_host_versions', 'platform_app_versions']))) {
       if (version < 4) return 'ready';

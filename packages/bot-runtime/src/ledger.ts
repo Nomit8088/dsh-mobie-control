@@ -1,3 +1,6 @@
+import { TaskService, type TaskScope } from "./task-service.ts";
+import { TaskCommands } from "./task-command.ts";
+import { TaskJournal, taskHash } from "@dsh-mobile/protocol/task-journal";
 import { DatabaseSync } from "node:sqlite";
 import {
   BOT_DEFAULT_LIMITS,
@@ -391,6 +394,26 @@ export class BotLedger {
   readonly groups: BotGroupStore;
   readonly memories: BotMemoryStore;
   readonly threads: BotThreadStore;
+  #tasks?: TaskService;
+  get tasks() { return this.#tasks ??= new TaskService({db:this.#db}); }
+  get commands() { return new TaskCommands(new TaskJournal(this.#db),this.tasks); }
+
+  private taskSourceKey(scope: TaskScope, messageId: string) {
+    const {platformId,nodeId,accountId,botId,spaceId,threadId} = scope;
+    return taskHash([platformId,nodeId,accountId,botId,spaceId,threadId,messageId,scope.accountEpoch,scope.nodeEpoch,scope.botGrantEpoch]);
+  }
+
+  // No second copy of private history. A removed or transformed Mastra row cannot be reconstructed.
+  rememberTaskInput(scope: TaskScope, messageId: string, text: string) {
+    this.#db.prepare("INSERT INTO task_inputs VALUES (?,?)").run(this.taskSourceKey(scope,messageId),taskHash(text));
+  }
+
+  taskInput(scope: TaskScope, messageId: string, text: string | null) {
+    if (!text || !text.trim()) return null;
+    const row = this.#db.prepare("SELECT digest FROM task_inputs WHERE source_key=?").get(this.taskSourceKey(scope,messageId));
+    if (row?.digest !== taskHash(text)) return null;
+    return {messageId,threadId:scope.threadId,spaceId:scope.spaceId,source:"human" as const,sourceRevision:1,text};
+  }
   readonly skills: BotSkillStore;
   #closed = false;
   #onUsageChanged?: () => void;
@@ -418,6 +441,7 @@ export class BotLedger {
     this.threads = new BotThreadStore(this.#db);
     this.skills = new BotSkillStore(this.#db);
     this.#db.exec(`
+      CREATE TABLE IF NOT EXISTS task_inputs (source_key TEXT PRIMARY KEY, digest TEXT NOT NULL) STRICT;
       CREATE TABLE IF NOT EXISTS node_trust_state (
         id INTEGER PRIMARY KEY CHECK (id = 1),
         signed_policy_json TEXT,

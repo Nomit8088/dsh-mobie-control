@@ -41,7 +41,7 @@ import {
   type AccountContextV2,
   type Principal,
   type PlatformBusinessHandshake,
-  BOT_DSH_PATH,
+  BOT_DSH_PATH, BOT_TASK_PATH,
   PLATFORM_BUSINESS_PATH,
   PLATFORM_REQUIRED_CAPABILITIES,
   parsePlatformCanonicalWire,
@@ -73,6 +73,7 @@ export interface TransportDeps {
   /** Present only when the platform business plane is configured. */
   platformTransport?: PlatformTransportOptions;
   botDshTransport?: BotDshTransport;
+  botTaskTransport?: BotDshTransport;
   /** True when a platform origin/platform id is configured (503 vs 404 when temporarily unavailable). */
   platformRequired?: boolean;
   /** Live availability probe for the platform business plane. */
@@ -585,6 +586,10 @@ export class MobileTransport {
     httpsServer.on("upgrade", (request, socket, head) => {
       if (this.deps.devPreviewUpgrade?.(request, socket, head) === true) return;
       const rawTarget = request.url ?? "/";
+      if (rawTarget === BOT_TASK_PATH && this.deps.botTaskTransport) {
+        this.deps.botTaskTransport.handleUpgrade(request, socket, head);
+        return;
+      }
       if (rawTarget === BOT_DSH_PATH && this.deps.botDshTransport) {
         this.deps.botDshTransport.handleUpgrade(request, socket, head);
         return;
@@ -650,6 +655,7 @@ export class MobileTransport {
 
   async stop(): Promise<void> {
     this.deps.botDshTransport?.stop();
+    this.deps.botTaskTransport?.stop();
     for (const connection of [...this.connections]) connection.close(CLOSE_CODES.hostRestart, "host-restart", false);
     this.connections.clear();
     const server = this.httpServer;

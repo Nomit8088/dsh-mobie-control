@@ -2,6 +2,8 @@
 
 状态：当前维护。适用 `apps/mobile`。源码分层见[模块说明](../../apps/mobile/README.md)，版本规则见[独立发布](../releases.md)。
 
+[受管任务](../shared/protocol.md#受管任务协议)使用私聊连接和当前话题。发送端保留协商后的原始输入，未接入任务界面或后台发送。
+
 ## 环境与入口
 
 推荐 Node.js 24、pnpm 11.7.0。App 使用 Expo 58、React Native 0.88、React 19 和 Zustand 5，Kotlin 通过 Expo Modules 接入。运行原生能力需要 development build 或正式 APK。

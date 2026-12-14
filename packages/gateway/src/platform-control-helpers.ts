@@ -6,7 +6,7 @@ import {
   PLATFORM_ERROR_CODES, isPlatformBase64url, parseControlOperation, parseHostPolicySnapshot,
   parseLoginRevocation, parsePhoneInstanceGrant, parsePhoneRegistration, parsePlatformInstance,
   platformCanonicalJson, platformExact, platformInteger,
-  type BusinessLease, type ControlOperation, type HostPolicySnapshot, type LoginRevocation,
+  type BotTaskMethod, type BusinessLease, type ControlOperation, type HostPolicySnapshot, type LoginRevocation,
   type PhoneInstanceGrant, type PhoneRegistration, type PlatformErrorCode, type PlatformInstance,
   type PlatformRole, type PlatformSessionInventoryReport, type PlatformStatus,
 } from '@dsh-mobile/protocol';
@@ -28,6 +28,8 @@ export type HostRegistrationInput = Pick<PlatformInstance, 'hostId' | 'publicKey
   fixedOwnerDomainId?: string;
   endpoint?: BusinessEndpoint;
   botDshEndpoint?: string;
+  botTaskEndpoint?: string;
+  botTaskCapabilities?: readonly BotTaskMethod[];
 };
 export type PhoneRegistrationInput = Pick<PhoneRegistration, 'deviceId' | 'publicKey'>;
 export type LeaseEligibilityInput = Pick<BusinessLease, 'hostId' | 'registrationId' | 'accountId' | 'loginSessionId'>;

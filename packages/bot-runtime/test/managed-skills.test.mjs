@@ -82,6 +82,7 @@ test("management and direct reads share scope, live dependencies, resource and c
   dep.delivery.target = target;
   live.epoch++;
   deny();
+  assert.ok(managed.catalog(ctx).reserved.has("root"), "expired managed authority still excludes a public namesake");
   live.epoch--;
   live.allowed = false;
   deny();

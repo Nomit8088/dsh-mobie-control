@@ -182,6 +182,7 @@ export interface BotRespondConfirmationInput {
 }
 
 export interface BotEngine {
+  readTaskText?(scope: BotActorScope, messageId: string): string | null;
   start(): Promise<void>;
   stop(): Promise<void>;
 

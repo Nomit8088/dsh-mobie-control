@@ -2,6 +2,8 @@
 
 状态：当前维护。`@dsh-mobile/bridge` 是加载到电脑 DSH 的 Cordis 插件。源码版本为 `0.2.0`，发布与 tag 规则见[独立发布](../../docs/releases.md)。`engines.dsh` 要求 `>=0.2.1-rc.2 <0.3.0`，宿主服务的可用范围以实际协商和[宿主实现事实](../../docs/shared/implementation-facts.md)为准。
 
+[受管任务](../../docs/shared/protocol.md#受管任务协议)默认关闭，仅提供隔离发现和授权测试。
+
 | 连接 | 身份与业务 |
 | --- | --- |
 | 托管 `/mobile/v3` | 托管 App 经内嵌 Tailnet 直连。平台授予 binding 与租约，Bridge 按有效平台授权和宿主会话域准入。固定 owner 独享要求完成原会话域认领。共享由隔离回归覆盖。 |

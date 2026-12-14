@@ -29,6 +29,7 @@ import {
   PLATFORM_APP_BOT_DSH_HOSTS_PATH,
   PLATFORM_APP_BOT_DSH_GRANTS_PATH,
   PLATFORM_BOT_NODE_DSH_LEASES_PATH,
+  PLATFORM_BOT_NODE_TASK_DIRECTORY_PATH, PLATFORM_BOT_NODE_TASK_LEASES_PATH, verifyBotTaskDirectory, verifyBotTaskLease,
   BOT_DSH_LEASE_MAX_MS,
   PLATFORM_APP_PERSONAL_BOTS_PATH,
   PLATFORM_APP_PERSONAL_BOT_OPERATIONS_PATH,
@@ -1466,9 +1467,9 @@ test('Bot DSH grants use owner device PoP and CAS, project only approved hosts, 
 
   async function makeWorkbench(optIn) {
     const key = generateKeyPairSync('ed25519');
-    const hostId = `h_${randomBytes(16).toString('hex')}`;
-    const domainId = randomBytes(32).toString('hex');
     const publicKey = rawKey(key.publicKey);
+    const hostId = `h_${ed25519Fingerprint(publicKey).slice(0, 32)}`;
+    const domainId = randomBytes(32).toString('hex');
     const pin = Buffer.alloc(32, 255);
     const botDshEndpoint = 'wss://host.tailnet.ts.net:8443/mobile/bot-v1';
     const registration = { hostId, publicKey, displayName: optIn ? 'Dispatch Host' : 'Legacy Host', description: '',
@@ -1488,8 +1489,8 @@ test('Bot DSH grants use owner device PoP and CAS, project only approved hosts, 
         ...(method === 'GET' ? { 'X-Platform-Poll': b64Header(body) } : {}),
       });
     }
-    const register = endpoint => hostCall('POST', '/api/v1/bridge/registrations',
-      { ...registration, ...(endpoint ? { botDshEndpoint: endpoint } : {}) }, true);
+    const register = (endpoint, task = {}) => hostCall('POST', '/api/v1/bridge/registrations',
+      { ...registration, ...(endpoint ? { botDshEndpoint: endpoint } : {}), ...task }, true);
     const { fixedOwnerDomainId: _domain, endpoint: _endpoint, ...metadata } = registration;
     const registerMetadata = () => hostCall('POST', '/api/v1/bridge/registrations', metadata, true);
     let cursor = 0;
@@ -1507,11 +1508,22 @@ test('Bot DSH grants use owner device PoP and CAS, project only approved hosts, 
       return { policy: delivery.snapshot, poll: poll.json };
     }
     if (optIn) assert.equal((await register(botDshEndpoint.replace(':8443', ':9443'))).status, 400);
+    else {
+      assert.equal((await register(botDshEndpoint, { botTaskEndpoint: botDshEndpoint.replace('bot-v1', 'bot-v2'),
+        botTaskCapabilities: ['task/discover'] })).status, 202);
+      const db = new DatabaseSync(options.dbPath, { readOnly: true });
+      try {
+        assert.equal(db.prepare('PRAGMA user_version').get().user_version, 24);
+        assert.equal(db.prepare('SELECT 1 FROM platform_bot_dsh_endpoints WHERE host_id=?').get(hostId), undefined);
+      } finally { db.close(); }
+    }
     assert.equal((await register(optIn ? botDshEndpoint : undefined)).status, 202);
     const adminControl = (type, expectedRevision, payload) => sendHttp(port, 'POST', '/api/v1/admin/control-operations', {
       operationId: platformId('op_'), type, expectedRevision, payload: { hostId, ...payload },
     }, admin.headers);
     assert.equal((await adminControl('instance.approval.set', 0, { approved: true })).status, 200);
+    if (!optIn) assert.equal((await register(botDshEndpoint, { botTaskEndpoint: botDshEndpoint.replace('bot-v1', 'bot-v2'),
+      botTaskCapabilities: ['task/discover'] })).status, 202, 'approval alone does not confer a fixed owner');
     assert.equal((await sendHttp(port, 'POST', '/api/v1/admin/control-operations', {
       operationId: platformId('op_'), type: 'fixed-owner.claim', expectedRevision: 1,
       hostId, ownerAccountId: owner.accountId, domainId, consent: wholeDomainConsent,
@@ -1684,7 +1696,60 @@ test('Bot DSH grants use owner device PoP and CAS, project only approved hosts, 
   await host.nextHostPolicy();
   assert.equal((await appGrant(owner, true, 10)).status, 200);
   await host.nextHostPolicy();
+  const taskTarget = { hostId: host.hostId, accountId: owner.accountId, grantEpoch: 11 };
+  const directory = () => nodeCall('POST', PLATFORM_BOT_NODE_TASK_DIRECTORY_PATH, { body: taskTarget });
+  const taskLease = body => nodeCall('POST', PLATFORM_BOT_NODE_TASK_LEASES_PATH, { body });
+  const taskReport = { botTaskEndpoint: host.botDshEndpoint.replace('bot-v1', 'bot-v2'), botTaskCapabilities: ['task/discover', 'task/bind'] };
+  const schema = () => {
+    const db = new DatabaseSync(options.dbPath, { readOnly: true });
+    try { return db.prepare('PRAGMA user_version').get().user_version; } finally { db.close(); }
+  };
+  assert.equal((await directory()).status, 403, 'no implicit upgrade from a v1 grant');
+  assert.equal((await host.register(host.botDshEndpoint, { ...taskReport, botTaskEndpoint: taskReport.botTaskEndpoint.replace('host.', 'other.') })).status, 400);
+  assert.equal(schema(), 24);
+  assert.equal((await host.register(host.botDshEndpoint, taskReport)).status, 202);
+  assert.equal(schema(), 25);
+  assert.equal((await lease(owner.accountId, 11)).status, 403);
+  const listing = await directory();
+  assert.equal(listing.status, 200, listing.text);
+  const verifyCtx = { ...taskTarget, issuer: trust.issuer, nodeId, keyset: trust, verify: verifyEd25519,
+    time: { now, lastTrustedNow: now, trusted: true }, nodeKeyFingerprint: ed25519Fingerprint(rawKey(nodeKey.publicKey)) };
+  const d = verifyBotTaskDirectory(listing.json, verifyCtx);
+  assert.equal(d.tailnetEndpoint, taskReport.botTaskEndpoint);
+  assert.deepEqual(d.capabilities, taskReport.botTaskCapabilities);
+  const discover = { ...taskTarget, tailnetEndpoint: d.tailnetEndpoint, tlsSpkiSha256B64: d.tlsSpkiSha256B64,
+    policyRevision: d.policyRevision, scopeDigest: 'e'.repeat(64), purpose: 'discover', requestedCaps: ['task/discover'] };
+  const bind = { ...discover, purpose: 'task', taskId: 'task_1', requestedCaps: ['task/bind'] };
+  for (const request of [discover, bind]) {
+    const response = await taskLease(request);
+    assert.equal(response.status, 200, response.text);
+    const verified = verifyBotTaskLease(response.json, verifyCtx);
+    assert.equal(verified.purpose, request.purpose);
+    assert.equal(verified.taskId, request.taskId);
+    assert.equal(verified.scopeDigest, request.scopeDigest);
+    assert.ok(verified.expiresAt - verified.issuedAt <= BOT_DSH_LEASE_MAX_MS);
+    assert.equal(verifyPlatformSigned(response.json, { ...verifyCtx, purpose: 'bot-dsh-lease', audience: response.json.audience }).ok, false);
+  }
+  assert.equal((await taskLease({ ...discover, taskId: bind.taskId })).status, 400);
+  assert.equal((await taskLease({ ...discover, requestedCaps: ['task/bind'] })).status, 400);
+  for (const change of [{ requestedCaps: ['task/submit'] }, { accountId: outsider.accountId }, { grantEpoch: 10 },
+    { policyRevision: d.policyRevision + 1 }, { tlsSpkiSha256B64: 'A'.repeat(43) }, { tailnetEndpoint: d.tailnetEndpoint.replace('host.', 'other.') }]) {
+    assert.equal((await taskLease({ ...bind, ...change })).status, 403);
+  }
+  assert.equal((await host.register(host.botDshEndpoint)).status, 202);
+  assert.equal((await directory()).status, 403);
+  assert.equal((await taskLease(bind)).status, 403);
+  assert.equal((await lease(owner.accountId, 11)).status, 403, 'downgrading the Bridge cannot restore unrestricted v1');
+  const reopened = new PlatformStore(options);
+  try {
+    assert.equal(reopened.db.prepare('PRAGMA user_version').get().user_version, 25);
+    assert.equal(reopened.db.prepare('SELECT endpoint FROM platform_bot_task_hosts WHERE host_id=?').get(host.hostId).endpoint, null);
+    assert.throws(() => platformServices(reopened).control.botDsh.lease(nodeId, verifyCtx.nodeKeyFingerprint, taskTarget, now),
+      error => error.code === 'permission/denied');
+  } finally { reopened.close(); }
+  assert.equal((await host.register(host.botDshEndpoint, taskReport)).status, 202);
   assert.equal((await host.setMembership('disabled')).status, 202);
+  assert.equal((await taskLease(bind)).status, 403, 'pending restriction blocks v2 before host ACK');
   assert.equal((await lease(owner.accountId, 11)).status, 403);
   assert.deepEqual((await appDirectory(owner)).json.hosts, []);
   await host.nextHostPolicy();

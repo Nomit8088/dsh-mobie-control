@@ -206,8 +206,7 @@ export class PlatformControl {
         const hasEndpointReport = input.fixedOwnerDomainId !== undefined || input.endpoint !== undefined || input.botDshEndpoint !== undefined;
         if (hasEndpointReport) this.domains.report(host.hostId, input.fixedOwnerDomainId, input.endpoint);
         this.writeHost(updated);
-        // Bridge starts with a metadata-only registration while it binds the listener.
-        const endpointChanged = hasEndpointReport && this.botDsh.reportEndpoint(host.hostId, input.botDshEndpoint, input.endpoint);
+        const endpointChanged = this.botDsh.reportBotEndpoints(input, now);
         if (endpointChanged) this.botDsh.reconcile(now, { hostId: host.hostId }, true, true);
         if (endpointChanged) {
           this.botDsh.refreshNodeForHost(host.hostId, now, true, input.botDshEndpoint === undefined);
@@ -226,7 +225,7 @@ export class PlatformControl {
       requirePlatform(host);
       this.run('INSERT INTO platform_control_hosts(host_id,entity) VALUES(?,?)', host.hostId, platformCanonicalJson(host));
       this.domains.report(host.hostId, input.fixedOwnerDomainId, input.endpoint);
-      this.botDsh.reportEndpoint(host.hostId, input.botDshEndpoint, input.endpoint);
+      this.botDsh.reportBotEndpoints(input, now);
       this.store.audit(now, 'instance.register', host.hostId, host.hostId);
       return host;
     });

@@ -3,10 +3,12 @@ import {
   BOT_DSH_LEASE_MAX_MS, BOT_DSH_MAX_HOSTS, parseBotDshEndpoint, parseHostPolicySnapshot, platformCanonicalJson,
   type BotDshAuthEpoch, type BotDshGrantRequest, type BotDshHostGrant, type BotDshHostGrantView,
   type BotDshHostSummary, type BotDshHostsDirectory, type BotDshLeaseRequest, type HostPolicySnapshot,
+  isBotTaskCapabilities, parseBotTaskEndpoint, trustKeyFingerprint, type BotTaskDirectory, type BotTaskLease, type BotTaskLeaseRequest,
   type PlatformSigned,
 } from '@dsh-mobile/protocol';
+import { BOT_TASK_SCHEMA, BOT_TASK_VERSION } from './platform-bot-schema.ts';
 import { platformId, requirePlatform } from './platform-common.ts';
-import { increment, type ControlStore } from './platform-control-helpers.ts';
+import { increment, type ControlStore, type HostRegistrationInput } from './platform-control-helpers.ts';
 import { validEndpoint, type BusinessEndpoint } from './platform-fixed-domain.ts';
 
 type Projection = (now: number, id: string, restrictive: boolean) => void;
@@ -134,6 +136,36 @@ export class PlatformBotDsh {
     this.store.db.prepare(`INSERT INTO platform_bot_dsh_endpoints VALUES (?,?,?) ON CONFLICT(host_id)
       DO UPDATE SET endpoint=excluded.endpoint,tls_spki_sha256_b64=excluded.tls_spki_sha256_b64`).run(hostId, endpoint, pin);
     return true;
+  }
+
+  private hasTaskSchema(): boolean {
+    return this.store.db.prepare('PRAGMA user_version').get()?.user_version === BOT_TASK_VERSION;
+  }
+
+  reportBotEndpoints(input: HostRegistrationInput, now: number): boolean {
+    const { hostId, botDshEndpoint, botTaskEndpoint, botTaskCapabilities } = input;
+    if (botTaskEndpoint === undefined && botTaskCapabilities === undefined) {
+      if (this.hasTaskSchema()) this.store.db.prepare('UPDATE platform_bot_task_hosts SET endpoint=NULL, capabilities=NULL WHERE host_id=?').run(hostId);
+      // A metadata-only registration precedes listener startup. Preserve the legacy directory during this interval.
+      const full = input.fixedOwnerDomainId !== undefined || input.endpoint !== undefined || botDshEndpoint !== undefined;
+      return full && this.reportEndpoint(hostId, botDshEndpoint, input.endpoint);
+    }
+    requirePlatform(botDshEndpoint && input.fixedOwnerDomainId && botTaskEndpoint && isBotTaskCapabilities(botTaskCapabilities));
+    // hasAppliedOwner checks the approved host, its fixed-domain claim, enabled owner and applied policy.
+    // It joins the reported endpoint, so stage it within this same registration transaction.
+    const previouslyReported = !!this.get('SELECT 1 FROM platform_bot_dsh_endpoints WHERE host_id=?', hostId);
+    const changed = this.reportEndpoint(hostId, botDshEndpoint, input.endpoint);
+    if (!this.hasAppliedOwner(hostId, now)) {
+      this.reportEndpoint(hostId, undefined);
+      return previouslyReported;
+    }
+    requirePlatform(hostId === `h_${trustKeyFingerprint(input.publicKey).slice(0, 32)}`
+      && parseBotTaskEndpoint(botTaskEndpoint) && new URL(botTaskEndpoint).origin === new URL(botDshEndpoint).origin);
+    // Opt-in and the downgrade barrier commit atomically. Unmanaged databases stay at v24.
+    if (!this.hasTaskSchema()) this.store.db.exec(BOT_TASK_SCHEMA);
+    this.store.db.prepare(`INSERT INTO platform_bot_task_hosts VALUES (?,?,?) ON CONFLICT(host_id)
+      DO UPDATE SET endpoint=excluded.endpoint, capabilities=excluded.capabilities`).run(hostId, botTaskEndpoint, platformCanonicalJson(botTaskCapabilities));
+    return changed;
   }
 
   directory(accountId: string, now: number): BotDshHostsDirectory {
@@ -271,7 +303,30 @@ export class PlatformBotDsh {
     return { host, policy, authEpoch, row };
   }
 
+  taskDirectory(nodeId: string, nodeKeyFingerprint: string, input: BotDshLeaseRequest, now: number): BotTaskDirectory {
+    const { host, policy, authEpoch, row } = this.checkAppliedGrant(nodeId, nodeKeyFingerprint, input, now);
+    const report = this.hasTaskSchema() && this.get<{ endpoint: string | null; capabilities: string | null }>(
+      'SELECT endpoint,capabilities FROM platform_bot_task_hosts WHERE host_id=?', input.hostId);
+    requirePlatform(report && report.endpoint && report.capabilities && parseBotTaskEndpoint(report.endpoint)
+      && new URL(report.endpoint).origin === new URL(host.endpoint).origin, 'permission/denied');
+    const capabilities: unknown = JSON.parse(report.capabilities);
+    requirePlatform(isBotTaskCapabilities(capabilities), 'permission/denied');
+    return { schemaVersion: 1, accountId: input.accountId, nodeId, nodeKeyFingerprint, hostId: input.hostId,
+      hostPublicKey: host.public_key, authEpoch, botHostGrantEpoch: row.grant_epoch, policyRevision: policy.policyRevision,
+      tailnetEndpoint: report.endpoint, tlsSpkiSha256B64: host.tls_spki_sha256_b64, capabilities,
+      issuedAt: now, expiresAt: Math.min(now + BOT_DSH_LEASE_MAX_MS, policy.expiresAt) };
+  }
+
+  taskLease(nodeId: string, nodeKeyFingerprint: string, input: BotTaskLeaseRequest, now: number): BotTaskLease {
+    const target = this.taskDirectory(nodeId, nodeKeyFingerprint, input, now);
+    requirePlatform(input.tailnetEndpoint === target.tailnetEndpoint && input.tlsSpkiSha256B64 === target.tlsSpkiSha256B64
+      && input.policyRevision === target.policyRevision && input.requestedCaps.every(m => target.capabilities.includes(m)), 'permission/denied');
+    return { ...target, leaseId: platformId('lease_'), scopeDigest: input.scopeDigest, requestedCaps: input.requestedCaps,
+      ...(input.purpose === 'task' ? { purpose: 'task', taskId: input.taskId } : { purpose: 'discover' }) };
+  }
+
   lease(nodeId: string, nodeKeyFingerprint: string, input: BotDshLeaseRequest, now: number): PlatformSigned<'bot-dsh-lease'>['payload'] {
+    requirePlatform(!this.hasTaskSchema() || !this.get('SELECT 1 FROM platform_bot_task_hosts WHERE host_id=?', input.hostId), 'permission/denied');
     const { host, policy, authEpoch, row } = this.checkAppliedGrant(nodeId, nodeKeyFingerprint, input, now);
     return { schemaVersion: 1, leaseId: platformId('lease_'), accountId: input.accountId, nodeId, nodeKeyFingerprint,
       hostId: input.hostId, hostPublicKey: host.public_key, authEpoch, botHostGrantEpoch: row.grant_epoch,

@@ -11,6 +11,8 @@ import {
   PLATFORM_APP_PERSONAL_BOTS_PATH, PLATFORM_APP_PERSONAL_BOT_OPERATIONS_PATH, PLATFORM_BOT_NODE_PERSONAL_SYNC_PATH,
   PLATFORM_APP_BOT_GROUPS_PATH, PLATFORM_BOT_GROUP_CONNECT_PATH, parseBotSharedGroupConnectRequest,
   PLATFORM_APP_BOT_DSH_HOSTS_PATH, PLATFORM_APP_BOT_DSH_GRANTS_PATH, PLATFORM_BOT_NODE_DSH_LEASES_PATH,
+  PLATFORM_BOT_NODE_TASK_DIRECTORY_PATH, PLATFORM_BOT_NODE_TASK_LEASES_PATH,
+  isBotTaskCapabilities, parseBotTaskEndpoint, parseBotTaskDirectoryRequest, parseBotTaskLeaseRequest,
   parseBotDshEndpoint, parseBotDshGrantRequest, parseBotDshLeaseRequest, parseBotPersonalMutation, parseBotPersonalNodeSyncRequest,
   botCanonicalJson, isBotNodeId, isPlatformBase64url,
   parseBotConnectRequest, parseBotNodeChallengeRequest, parseBotNodeControlPollRequest, parseBotNodeHttpSignedProof,
@@ -178,6 +180,8 @@ const botNodeRoutes: Record<string, readonly [BotNodeProofPurpose, 'POST' | 'GET
   '/api/v1/bot-nodes/resources/skills/inventory': ['bot-node-control', 'POST'],
   [PLATFORM_BOT_NODE_REGISTER_PATH]: ['bot-node-register', 'POST'],
   [PLATFORM_BOT_NODE_REPORT_PATH]: ['bot-node-control', 'POST'],
+  [PLATFORM_BOT_NODE_TASK_DIRECTORY_PATH]: ['bot-node-control', 'POST'],
+  [PLATFORM_BOT_NODE_TASK_LEASES_PATH]: ['bot-node-control', 'POST'],
   [PLATFORM_BOT_NODE_DSH_LEASES_PATH]: ['bot-node-control', 'POST'],
   [PLATFORM_BOT_NODE_USAGE_PATH]: ['bot-node-control', 'POST'],
   [PLATFORM_BOT_NODE_PERSONAL_SYNC_PATH]: ['bot-node-control', 'POST'],
@@ -997,6 +1001,8 @@ export class PlatformApi {
           osVersion: textCheck, dshVersion: textCheck, bridgeVersion: textCheck }, {
           fixedOwnerDomainId: fingerprintCheck,
           endpoint: (v): v is BusinessEndpoint => validEndpoint(v),
+          botTaskEndpoint: (v): v is string => parseBotTaskEndpoint(v) !== null,
+          botTaskCapabilities: isBotTaskCapabilities,
           botDshEndpoint: (v): v is string => parseBotDshEndpoint(v) !== null,
         });
         // An endpoint only has meaning for the domain the host declares; a lonely endpoint is a
@@ -1041,6 +1047,7 @@ export class PlatformApi {
     requirePlatform(isBotNodeId(nodeId));
     const pinned = (path === PLATFORM_BOT_NODE_REPORT_PATH || path === PLATFORM_BOT_NODE_USAGE_PATH
       || path === PLATFORM_BOT_NODE_PUSH_EVENTS_PATH || path === PLATFORM_BOT_NODE_DSH_LEASES_PATH
+      || path === PLATFORM_BOT_NODE_TASK_DIRECTORY_PATH || path === PLATFORM_BOT_NODE_TASK_LEASES_PATH
       || path === envPaths.nodeList || path === PLATFORM_BOT_NODE_PERSONAL_SYNC_PATH || skillMethodForPath('node', path))
       ? this.bots.approvedNodeKey(nodeId)
       : this.bots.nodeKey(nodeId);
@@ -1153,6 +1160,21 @@ export class PlatformApi {
         });
         this.bots.noteNodeContact(nodeId, now);
         jsonResponse(res, 200, result); return;
+      }
+      case PLATFORM_BOT_NODE_TASK_DIRECTORY_PATH:
+      case PLATFORM_BOT_NODE_TASK_LEASES_PATH: {
+        const signed = consume(now => {
+          const { nodeId, keyFingerprint } = identity();
+          if (path === PLATFORM_BOT_NODE_TASK_LEASES_PATH) {
+            const input = parseBotTaskLeaseRequest(body);
+            requirePlatform(input);
+            return this.signing.signTask(this.control.botDsh.taskLease(nodeId, keyFingerprint, input, now));
+          }
+          const input = parseBotTaskDirectoryRequest(body);
+          requirePlatform(input);
+          return this.signing.signTask(this.control.botDsh.taskDirectory(nodeId, keyFingerprint, input, now));
+        });
+        jsonResponse(res, 200, signed); return;
       }
       case PLATFORM_BOT_NODE_DSH_LEASES_PATH: {
         const input = parseBotDshLeaseRequest(body);
