@@ -2,7 +2,7 @@
  * Shared types, wire validators, and pure formatting helpers for PlatformControl.
  */
 import type { SQLInputValue } from 'node:sqlite';
-import { type BusinessLease, type ControlOperation, type HostPolicySnapshot, type LoginRevocation, type PhoneInstanceGrant, type PhoneRegistration, type PlatformErrorCode, type PlatformInstance, type PlatformRole, type PlatformSessionInventoryReport, type PlatformStatus } from '@dsh-mobile/protocol';
+import { type BotTaskMethod, type BusinessLease, type ControlOperation, type HostPolicySnapshot, type LoginRevocation, type PhoneInstanceGrant, type PhoneRegistration, type PlatformErrorCode, type PlatformInstance, type PlatformRole, type PlatformSessionInventoryReport, type PlatformStatus } from '@dsh-mobile/protocol';
 import { PlatformHttpError } from './platform-common.ts';
 import type { BusinessEndpoint } from './platform-fixed-domain.ts';
 import type { OverlayView } from './platform-overlay.ts';
@@ -17,6 +17,8 @@ export type HostRegistrationInput = Pick<PlatformInstance, 'hostId' | 'publicKey
     fixedOwnerDomainId?: string;
     endpoint?: BusinessEndpoint;
     botDshEndpoint?: string;
+    botTaskEndpoint?: string;
+    botTaskCapabilities?: readonly BotTaskMethod[];
 };
 export type PhoneRegistrationInput = Pick<PhoneRegistration, 'deviceId' | 'publicKey'>;
 export type LeaseEligibilityInput = Pick<BusinessLease, 'hostId' | 'registrationId' | 'accountId' | 'loginSessionId'>;

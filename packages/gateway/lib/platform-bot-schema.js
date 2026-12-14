@@ -19,6 +19,16 @@ export const BOT_TABLES = [
     'platform_bot_push_deliveries',
     'platform_bot_webhook_deliveries',
 ];
+// A null endpoint disables v2 without ever restoring unrestricted v1 issuance.
+export const BOT_TASK_VERSION = 25;
+export const BOT_TASK_SCHEMA = `
+  CREATE TABLE platform_bot_task_hosts (
+    host_id TEXT PRIMARY KEY REFERENCES platform_control_hosts(host_id),
+    endpoint TEXT, capabilities TEXT,
+    CHECK ((endpoint IS NULL) = (capabilities IS NULL))
+  ) STRICT;
+  PRAGMA user_version=${BOT_TASK_VERSION};
+`;
 export const BOT_DSH_SCHEMA = `
   CREATE TABLE platform_bot_dsh_endpoints (
     host_id TEXT PRIMARY KEY REFERENCES platform_control_hosts(host_id),

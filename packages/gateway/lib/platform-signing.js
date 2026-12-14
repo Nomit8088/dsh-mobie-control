@@ -1,6 +1,6 @@
 import { environmentSigningBytes } from '@dsh-mobile/protocol';
 import { createPublicKey, sign, verify } from 'node:crypto';
-import { BOT_PERSONAL_COMMAND_LIFETIME_MS, PLATFORM_CHALLENGE_LIFETIME_MS, authorizeTrustKey, botCanonicalJson, botPersonalCommandSigningBytes, botSignedLifetime, botSigningBytes, parseBotSigned, parsePlatformSigned, platformCanonicalJson, platformSignedLifetime, platformSigningBytes, trustDomainOf, verifyPlatformSigned, skillSigningBytes, verifySkillDelivery, verifySkillRelease, } from '@dsh-mobile/protocol';
+import { BOT_PERSONAL_COMMAND_LIFETIME_MS, PLATFORM_CHALLENGE_LIFETIME_MS, botTaskSigningBytes, authorizeTrustKey, botCanonicalJson, botPersonalCommandSigningBytes, botSignedLifetime, botSigningBytes, parseBotSigned, parsePlatformSigned, platformCanonicalJson, platformSignedLifetime, platformSigningBytes, trustDomainOf, verifyPlatformSigned, skillSigningBytes, verifySkillDelivery, verifySkillRelease, } from '@dsh-mobile/protocol';
 import { requirePlatform, sha256 } from "./platform-common.js";
 import { SigningUnavailableError, TrustAuthority } from "./trust-authority.js";
 const SPKI_ED25519 = Buffer.from('302a300506032b6570032100', 'hex');
@@ -45,6 +45,18 @@ export class PlatformSigning {
         const domain = trustDomainOf(purpose);
         requirePlatform(domain, 'request/invalid');
         return domain;
+    }
+    signTask(payload) {
+        return this.store.transaction(now => {
+            requirePlatform(payload.issuedAt === now);
+            const body = 'leaseId' in payload
+                ? { purpose: 'bot-task-lease', audience: { kind: 'host', hostId: payload.hostId }, payload }
+                : { purpose: 'bot-task-directory', audience: { kind: 'node', nodeId: payload.nodeId }, payload };
+            const key = this.trust.signingKey('dsh', now, payload, body.purpose);
+            this.selfCheck(key.kid, body.purpose, payload, now);
+            const unsigned = { ...body, schemaVersion: 1, issuer: this.store.issuer, kid: key.kid };
+            return { ...unsigned, signature: sign(null, botTaskSigningBytes(unsigned), key.privateKey).toString('base64url') };
+        });
     }
     signEnvironment(payload) {
         return this.store.transaction(now => {

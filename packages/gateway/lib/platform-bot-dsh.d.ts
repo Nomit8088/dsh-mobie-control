@@ -1,5 +1,5 @@
-import { type BotDshAuthEpoch, type BotDshGrantRequest, type BotDshHostGrant, type BotDshHostGrantView, type BotDshHostSummary, type BotDshHostsDirectory, type BotDshLeaseRequest, type HostPolicySnapshot, type PlatformSigned } from '@dsh-mobile/protocol';
-import { type ControlStore } from './platform-control-helpers.ts';
+import { type BotDshAuthEpoch, type BotDshGrantRequest, type BotDshHostGrant, type BotDshHostGrantView, type BotDshHostSummary, type BotDshHostsDirectory, type BotDshLeaseRequest, type HostPolicySnapshot, type BotTaskDirectory, type BotTaskLease, type BotTaskLeaseRequest, type PlatformSigned } from '@dsh-mobile/protocol';
+import { type ControlStore, type HostRegistrationInput } from './platform-control-helpers.ts';
 import { type BusinessEndpoint } from './platform-fixed-domain.ts';
 type Projection = (now: number, id: string, restrictive: boolean) => void;
 type GrantScope = {
@@ -54,6 +54,8 @@ export declare class PlatformBotDsh {
     hasAppliedOwner(hostId: string, now: number): boolean;
     /** A full listener registration has to explicitly advertise the separate Bot endpoint. */
     reportEndpoint(hostId: string, endpoint: string | undefined, mobileEndpoint?: BusinessEndpoint): boolean;
+    private hasTaskSchema;
+    reportBotEndpoints(input: HostRegistrationInput, now: number): boolean;
     directory(accountId: string, now: number): BotDshHostsDirectory;
     setGrant(accountId: string, input: BotDshGrantRequest, now: number, requireHostSettled: () => void): BotDshHostGrantView;
     private revoke;
@@ -76,6 +78,8 @@ export declare class PlatformBotDsh {
         authEpoch: BotDshAuthEpoch;
         row: GrantRow;
     };
+    taskDirectory(nodeId: string, nodeKeyFingerprint: string, input: BotDshLeaseRequest, now: number): BotTaskDirectory;
+    taskLease(nodeId: string, nodeKeyFingerprint: string, input: BotTaskLeaseRequest, now: number): BotTaskLease;
     lease(nodeId: string, nodeKeyFingerprint: string, input: BotDshLeaseRequest, now: number): PlatformSigned<'bot-dsh-lease'>['payload'];
 }
 export {};

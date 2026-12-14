@@ -49,7 +49,7 @@ export declare class PlatformEnvironments {
             projectId: string;
             versionFamily: string;
             readiness: import("@dsh-mobile/protocol").EnvironmentReadiness;
-            missing: ("path" | "branch" | "volume" | "workspace" | "git" | "repoIdentity" | "versionMatch" | "worktree" | "python" | "poetry" | "uv" | "task" | "privateDependencies" | "testConfig" | "testDb" | "gitlabAuth" | "glab" | "suiteEvidence")[];
+            missing: ("path" | "task" | "branch" | "volume" | "workspace" | "git" | "repoIdentity" | "versionMatch" | "worktree" | "python" | "poetry" | "uv" | "privateDependencies" | "testConfig" | "testDb" | "gitlabAuth" | "glab" | "suiteEvidence")[];
         }[];
         nextCursor?: string | undefined;
     };
