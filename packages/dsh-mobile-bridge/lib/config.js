@@ -156,6 +156,10 @@ export const Config = z.object({
     platformHistoryRoot: z.string(),
     /** Operator-managed NAS resource IDs and absolute read-only mount directories. */
     platformNasRoots: z.transform(z.any(), (value) => Object.fromEntries(parsePlatformNasRoots(value))),
+    /** Opt in to exposing `/mobile/bot-v2` task discovery (default false; mutually exclusive with ordinary `/mobile/bot-v1`). */
+    platformTaskDiscoveryEnabled: z.boolean().default(false),
+    /** Opt in to enabling Plan 1 managed task execution on `/mobile/bot-v2` via CordisTaskHost (default false; mutually exclusive with ordinary `/mobile/bot-v1`). */
+    platformTaskWritesEnabled: z.boolean().default(false),
     /** Enable controlled loopback dev-server preview over Tailnet (exclusive mode only). */
     devPreviewEnabled: z
         .boolean()

@@ -153,6 +153,7 @@ export declare class AuthorityStore {
      */
     private unavailableReason;
     constructor(options: AuthorityStoreOptions);
+    get isLoaded(): boolean;
     get current(): AuthoritySnapshot;
     /**
      * Non-undefined when the last durable commit failed. Consumers that gate

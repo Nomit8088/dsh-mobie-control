@@ -44,7 +44,8 @@ export class TaskOrigin {
 
 export interface HostCommandAdapter {
   // Must verify owner, lease, current revisions, actual workspace, full context and enforceability.
-  authorize(command: TaskCommand, payload: unknown): void;
+  // For digest-only status checks, payload is undefined and actor carries the verified scope.
+  authorize(command: TaskCommand, payload: unknown, actor?: Readonly<Record<string, unknown>>): void;
   bind(command: TaskCommand, requestId: string, payload: unknown): Promise<string>;
   submit(command: TaskCommand, requestId: string, payload: unknown, recheck: () => void): Promise<{accepted: true; sessionId: string}>;
   evidence(command: TaskCommand, requestId: string): Promise<TaskReceipt | undefined>;
@@ -55,9 +56,14 @@ export class HostCommands {
   private readonly host: HostCommandAdapter;
   constructor(journal: TaskJournal, host: HostCommandAdapter) { this.journal = journal; this.host = host; }
 
-  async run(command: TaskCommand, payload: unknown, statusOnly = false): Promise<TaskReceipt | null> {
-    if (taskHash(payload) !== command.payloadDigest) denied();
-    const check = () => this.host.authorize(command, payload);
+  async run(command: TaskCommand, payload: unknown, statusOnly = false, actor?: Readonly<Record<string, unknown>>): Promise<TaskReceipt | null> {
+    const digestOnly = statusOnly && payload === undefined;
+    if (digestOnly) {
+      if (!actor || typeof actor !== 'object' || Array.isArray(actor)) denied();
+    } else if (payload === undefined || taskHash(payload) !== command.payloadDigest) {
+      denied();
+    }
+    const check = () => this.host.authorize(command, payload, actor);
     check();
     const {fresh,receipt} = statusOnly ? {fresh:false,receipt:this.journal.status(command)} : this.journal.begin(command);
     if (!receipt) return null;
@@ -85,7 +91,9 @@ export class HostCommands {
 }
 
 import { createHash } from 'node:crypto';
-import type { ContextManifest, ContextPart } from '@dsh-mobile/protocol/task-journal';
+import { TASK_CONTEXT_MAX_PARTS, TASK_CONTEXT_PART_BYTES, type ContextManifest, type ContextPart } from '@dsh-mobile/protocol/task-journal';
+/** Unpadded base64url length of one full part (65536 for 48 KiB). */
+const PART_BASE64_CHARS = Math.ceil(TASK_CONTEXT_PART_BYTES * 4 / 3);
 
 /** One short-lived buffer per authorized manifest. No unverified bytes reach the adapter. */
 export class HostContext {
@@ -97,7 +105,7 @@ export class HostContext {
   constructor(manifest: ContextManifest, authorize: () => void, ttlMs: number) {
     authorize();
     if (!Number.isSafeInteger(ttlMs) || ttlMs < 1 || ttlMs > 300_000 || !Number.isSafeInteger(manifest.partCount)
-      || manifest.partCount < 1 || manifest.partCount > 256 || !/^[a-f0-9]{64}$/.test(manifest.digest)) denied();
+      || manifest.partCount < 1 || manifest.partCount > TASK_CONTEXT_MAX_PARTS || !/^[a-f0-9]{64}$/.test(manifest.digest)) denied();
     this.manifest = {...manifest};
     const deadline = performance.now() + ttlMs;
     this.authorize = () => {
@@ -115,7 +123,7 @@ export class HostContext {
     this.authorize();
     const {partIndex,partDigest,data,...manifest} = part;
     if (taskHash(manifest) !== taskHash(this.manifest) || !Number.isSafeInteger(partIndex)
-      || partIndex < 0 || partIndex >= manifest.partCount || typeof data !== 'string' || !data.length || data.length > 65536) denied();
+      || partIndex < 0 || partIndex >= manifest.partCount || typeof data !== 'string' || !data.length || data.length > PART_BASE64_CHARS) denied();
     const bytes = Buffer.from(data,'base64url');
     const prior = this.chunks.get(partIndex);
     if (bytes.toString('base64url') !== data || createHash('sha256').update(bytes).digest('hex') !== partDigest

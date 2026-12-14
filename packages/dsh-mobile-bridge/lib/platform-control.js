@@ -101,6 +101,7 @@ export class PlatformControlClient {
             bridgeVersion: input.bridgeVersion,
             ...(input.fixedOwnerDomainId ? { fixedOwnerDomainId: input.fixedOwnerDomainId } : {}),
             ...(input.endpoint ? { endpoint: input.endpoint } : {}),
+            ...(input.botTaskEndpoint ? { botTaskEndpoint: input.botTaskEndpoint, botTaskCapabilities: input.botTaskCapabilities } : {}),
             ...(input.botDshEndpoint ? { botDshEndpoint: input.botDshEndpoint } : {}),
         };
         const { headers, body } = await signPlatformRequest(this.transport, this.signer, {
@@ -111,7 +112,7 @@ export class PlatformControlClient {
         });
         const response = await this.transport.send({ method: "POST", path: "/api/v1/bridge/registrations", headers, body });
         if (response.status !== 202 && response.status !== 200) {
-            if (input.botDshEndpoint && response.status === 400) {
+            if (!input.botTaskEndpoint && input.botDshEndpoint && response.status === 400) {
                 // Old Gateway exact-schema validation reports unknown fields as request/invalid.
                 let failure;
                 try {

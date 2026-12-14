@@ -146,6 +146,8 @@ export declare class PlatformControlClient {
             tlsSpkiSha256B64: string;
         };
         botDshEndpoint?: string;
+        botTaskEndpoint?: string;
+        botTaskCapabilities?: readonly import("@dsh-mobile/protocol").BotTaskMethod[];
     }): Promise<{
         approval: string;
         hostId: string;

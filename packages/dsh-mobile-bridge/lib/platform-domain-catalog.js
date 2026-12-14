@@ -13,6 +13,19 @@ async function directory(input) {
     }
     return canonical;
 }
+// POSIX DSH can stop after link(tmp, final) but before removing tmp. Only final is provider-visible.
+async function publicationTemp(dir, entries, final) {
+    const logs = entries.filter(e => e.name !== "session.lock");
+    if (process.platform === "win32" || logs.length !== 2 ||
+        !logs[1].isFile() || !/^session\.v4\.jsonl\.zstd\.[0-9a-f]{12}\.tmp$/.test(logs[1].name) ||
+        final.ino <= 0n || final.size <= 0n)
+        return;
+    const tmp = await lstat(join(dir, logs[1].name), { bigint: true });
+    if (tmp.isFile() && tmp.nlink === 2n && tmp.dev === final.dev && tmp.ino === final.ino &&
+        tmp.size === final.size && tmp.ctimeNs === final.ctimeNs && tmp.mtimeNs === final.mtimeNs &&
+        tmp.birthtimeNs === final.birthtimeNs)
+        return logs[1].name;
+}
 async function physical(root) {
     const artifacts = new Map();
     const counts = { legacy: 0, v3: 0, v4: 0 };
@@ -51,7 +64,12 @@ async function physical(root) {
             }
             const sessionPath = join(projectPath, session.name);
             const files = new Set();
-            for (const file of await names(sessionPath)) {
+            const entries = await names(sessionPath);
+            let publishedTemp;
+            for (const file of entries) {
+                // names() sorts the final log before its temporary hard link.
+                if (file.name === publishedTemp)
+                    continue;
                 // DSH >= 0.2.2 POSIX persistence keeps a session.lock lease file beside logs.
                 if (file.name === "session.lock") {
                     const st = await lstat(join(sessionPath, file.name), { bigint: true });
@@ -66,9 +84,19 @@ async function physical(root) {
                 }
                 const filePath = join(sessionPath, file.name);
                 const st = await lstat(filePath, { bigint: true });
-                if (!st.isFile() || st.nlink !== 1n) {
+                if (!st.isFile()) {
                     issues.add("aliased-artifact");
                     continue;
+                }
+                if (st.nlink !== 1n) {
+                    if (file.name === "session.v4.jsonl.zstd" && st.nlink === 2n && st.dev === rootStat.dev) {
+                        publishedTemp = await publicationTemp(sessionPath, entries, st);
+                    }
+                    if (!publishedTemp) {
+                        issues.add("aliased-artifact");
+                        continue;
+                    }
+                    hash.update(JSON.stringify([publishedTemp, String(st.nlink)]));
                 }
                 if (st.size === 0n)
                     issues.add("empty-artifact");

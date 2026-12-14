@@ -164,8 +164,11 @@ export interface PlatformClockSample {
   wallClockMs: number;
 }
 
+const taskCommandMethods = ["task/bind", "task/submit", "task/status", "task/context/put"] as const;
+
 export interface PlatformPlaneOptions {
   taskDiscovery?: boolean;
+  taskWrites?: boolean;
   hostId: string;
   hostName: string;
   hostIdentity: { publicKey: Uint8Array; privateKey: Uint8Array };
@@ -256,6 +259,7 @@ export class PlatformPlane {
   private endpoint: PlatformPlaneOptions['endpoint'];
   private taskEndpoint?: string;
   private readonly taskDiscovery: boolean;
+  private readonly taskWrites: boolean;
   private botDshEndpoint: string | undefined;
   /** True after a host registration was accepted; late endpoints then re-register. */
   private registered = false;
@@ -265,6 +269,7 @@ export class PlatformPlane {
   private bindings = new Map<string, LocalBinding>();
   private checkpoint?: WireControlPoll['fixedOwnerCheckpoint'];
   private checkpointTime = 0;
+  private lastPollSuccessMono: number | undefined;
   private catalogRevision: number | undefined;
   private lastRebindAttemptMs = 0;
   private recoveringProvider: Promise<boolean> | undefined;
@@ -272,6 +277,11 @@ export class PlatformPlane {
   private lastPollError: string | undefined;
   get providerIdentity() { return this.verifiedProvider?.identity(); }
   get observedCatalogRevision() { return this.providerIdentity ? this.catalogRevision : undefined; }
+  /** Monotonic age in ms since the last completed control-plane poll, or null when unavailable/stopped or before the first poll. */
+  get controlPollAgeMs(): number | null {
+    if (this.stopped || !this.available || this.authority.unavailable !== undefined || this.lastPollSuccessMono === undefined) return null;
+    return Math.max(0, this.clock().monotonicMs - this.lastPollSuccessMono);
+  }
 
   async observeCatalog(): Promise<void> {
     const provider = this.verifiedProvider;
@@ -532,6 +542,7 @@ export class PlatformPlane {
 
   constructor(options: PlatformPlaneOptions) {
     this.taskDiscovery = options.taskDiscovery === true;
+    this.taskWrites = options.taskWrites === true;
     this.hostId = options.hostId;
     this.hostName = options.hostName;
     this.dshVersion = options.dshVersion;
@@ -606,10 +617,12 @@ export class PlatformPlane {
           const payload = keyset && verifyBotTaskLease(lease,{hostId:this.hostId,issuer:this.platformId,keyset,time,verify:this.verify});
           return !!payload && !!this.taskEndpoint && payload.tailnetEndpoint === this.taskEndpoint
             && !!this.endpoint && payload.tlsSpkiSha256B64 === Buffer.from(this.endpoint.tlsSpkiSha256B64,"base64").toString("base64url")
-            && payload.purpose === "discover" && payload.requestedCaps.every(m => m === "task/discover");
+            && (payload.purpose === "discover" ? this.taskDiscovery && payload.requestedCaps.every(m => m === "task/discover")
+              : this.taskWrites && payload.purpose === "task" && payload.requestedCaps.length === 1
+                && taskCommandMethods.some(m => m === payload.requestedCaps[0]));
         },
         leaseError: (lease, time) => {
-          if (this.taskDiscovery) return "permission/denied";
+          if (this.taskDiscovery || this.taskWrites) return "permission/denied";
           const keyset = this.trust.keyset;
           if (!keyset) return "authority/unavailable";
           const checked = verifyPlatformSigned(lease, { purpose: "bot-dsh-lease", issuer: this.platformId,
@@ -908,7 +921,9 @@ export class PlatformPlane {
       description: "DSH Mobile bridge",
       // The fixed-owner domain and mobile endpoint are sent together.
       ...(domainId && this.endpoint ? { fixedOwnerDomainId: domainId, endpoint: this.endpoint,
-        ...(this.taskEndpoint ? {botTaskEndpoint:this.taskEndpoint,botTaskCapabilities:["task/discover"] as const} : {}),
+        ...(this.taskEndpoint ? {botTaskEndpoint:this.taskEndpoint,botTaskCapabilities:[
+          ...(this.taskDiscovery ? ["task/discover" as const] : []), ...(this.taskWrites ? taskCommandMethods : []),
+        ]} : {}),
         ...(this.botDshEndpoint ? { botDshEndpoint: this.botDshEndpoint } : {}) } : {}),
       osVersion: process.platform,
       dshVersion: this.dshVersion,
@@ -931,7 +946,7 @@ export class PlatformPlane {
     const botEndpoint = parseBotDshEndpoint(botDshEndpoint);
     this.endpoint = valid;
     this.botDshEndpoint = botEndpoint ?? undefined;
-    this.taskEndpoint = botEndpoint && this.taskDiscovery ? new URL(botEndpoint).origin + BOT_TASK_PATH : undefined;
+    this.taskEndpoint = botEndpoint && (this.taskDiscovery || this.taskWrites) ? new URL(botEndpoint).origin + BOT_TASK_PATH : undefined;
     if (this.registered && ((this.domain && this.providerIdentity && this.catalogRevision !== undefined) || this.hasCoordinatedTestAuthority())) {
       await this.registerHost();
     }
@@ -965,7 +980,7 @@ export class PlatformPlane {
 
   /** A fresh proof transcript on the independent Bot socket. */
   createBotDshHandshake(tasks = false): BotDshHandshake {
-    return new BotDshHandshake(this.admission, this.hostSigner,tasks);
+    return new BotDshHandshake(this.admission, this.hostSigner, tasks, this.taskWrites);
   }
 
   /** A fresh handshake session for one mobile/v3 connection. */
@@ -1025,7 +1040,9 @@ export class PlatformPlane {
       await this.control.applyAndAck(delivery);
     }
     this.checkpoint = checkpoint;
-    this.checkpointTime = this.clock().monotonicMs;
+    const pollMono = this.clock().monotonicMs;
+    this.checkpointTime = pollMono;
+    this.lastPollSuccessMono = pollMono;
     const policy = this.authority.current.policy;
     const bindings = new Map<string, LocalBinding>();
     if (policy && this.hasDomainAuthority() && Array.isArray(poll.phoneBindings)) {
@@ -1220,6 +1237,7 @@ export class PlatformPlane {
     this.admission.stopAdmission();
     this.stopped = true;
     this.healthy = false;
+    this.lastPollSuccessMono = undefined;
     this.verifiedProvider?.close();
     if (this.controlTimer !== undefined) {
       clearTimeout(this.controlTimer);

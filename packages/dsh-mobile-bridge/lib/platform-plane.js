@@ -14,7 +14,7 @@
  * This object is deliberately side-effect light so it can be exercised in
  * isolation against a real in-process gateway control plane.
  */
-import { advancePlatformTime, CAP_RESOURCES_V1, CAP_SKILL_LIBRARY_V1, parseSkillRequest, SKILL_LIBRARY_HEADER, isPlatformBase64url, platformCanonicalJson, parseBotDshEndpoint, verifyPlatformTimeResponse, verifyPlatformSigned, PLATFORM_TIME_PATH, } from "@dsh-mobile/protocol";
+import { advancePlatformTime, CAP_RESOURCES_V1, CAP_SKILL_LIBRARY_V1, parseSkillRequest, SKILL_LIBRARY_HEADER, isPlatformBase64url, platformCanonicalJson, parseBotDshEndpoint, BOT_TASK_PATH, verifyBotTaskLease, verifyPlatformTimeResponse, verifyPlatformSigned, PLATFORM_TIME_PATH, } from "@dsh-mobile/protocol";
 import { resolve } from "node:path";
 import { FixedOwnerDomain } from "./platform-fixed-owner.js";
 import { createHash, randomBytes } from "node:crypto";
@@ -129,6 +129,7 @@ function parsePhoneBinding(raw) {
         publicKey: phone.publicKey,
     };
 }
+const taskCommandMethods = ["task/bind", "task/submit", "task/status", "task/context/put"];
 import { BotDshHandshake } from "./bot-dsh-transport.js";
 /**
  * The Bridge-facing platform runtime. Construct, then `start()`.
@@ -154,6 +155,9 @@ export class PlatformPlane {
     logFn;
     dataDir;
     endpoint;
+    taskEndpoint;
+    taskDiscovery;
+    taskWrites;
     botDshEndpoint;
     /** True after a host registration was accepted; late endpoints then re-register. */
     registered = false;
@@ -163,6 +167,7 @@ export class PlatformPlane {
     bindings = new Map();
     checkpoint;
     checkpointTime = 0;
+    lastPollSuccessMono;
     catalogRevision;
     lastRebindAttemptMs = 0;
     recoveringProvider;
@@ -170,6 +175,12 @@ export class PlatformPlane {
     lastPollError;
     get providerIdentity() { return this.verifiedProvider?.identity(); }
     get observedCatalogRevision() { return this.providerIdentity ? this.catalogRevision : undefined; }
+    /** Monotonic age in ms since the last completed control-plane poll, or null when unavailable/stopped or before the first poll. */
+    get controlPollAgeMs() {
+        if (this.stopped || !this.available || this.authority.unavailable !== undefined || this.lastPollSuccessMono === undefined)
+            return null;
+        return Math.max(0, this.clock().monotonicMs - this.lastPollSuccessMono);
+    }
     async observeCatalog() {
         const provider = this.verifiedProvider;
         const identity = provider?.identity();
@@ -477,6 +488,8 @@ export class PlatformPlane {
     /** True only after `start()` fully succeeded; fail-closed until then. */
     healthy = false;
     constructor(options) {
+        this.taskDiscovery = options.taskDiscovery === true;
+        this.taskWrites = options.taskWrites === true;
         this.hostId = options.hostId;
         this.hostName = options.hostName;
         this.dshVersion = options.dshVersion;
@@ -547,7 +560,18 @@ export class PlatformPlane {
             },
             botDsh: {
                 hostPublicKey: this.hostSigner.publicKey,
+                taskLeaseValid: (lease, time) => {
+                    const keyset = this.trust.keyset;
+                    const payload = keyset && verifyBotTaskLease(lease, { hostId: this.hostId, issuer: this.platformId, keyset, time, verify: this.verify });
+                    return !!payload && !!this.taskEndpoint && payload.tailnetEndpoint === this.taskEndpoint
+                        && !!this.endpoint && payload.tlsSpkiSha256B64 === Buffer.from(this.endpoint.tlsSpkiSha256B64, "base64").toString("base64url")
+                        && (payload.purpose === "discover" ? this.taskDiscovery && payload.requestedCaps.every(m => m === "task/discover")
+                            : this.taskWrites && payload.purpose === "task" && payload.requestedCaps.length === 1
+                                && taskCommandMethods.some(m => m === payload.requestedCaps[0]));
+                },
                 leaseError: (lease, time) => {
+                    if (this.taskDiscovery || this.taskWrites)
+                        return "permission/denied";
                     const keyset = this.trust.keyset;
                     if (!keyset)
                         return "authority/unavailable";
@@ -859,6 +883,9 @@ export class PlatformPlane {
             description: "DSH Mobile bridge",
             // The fixed-owner domain and mobile endpoint are sent together.
             ...(domainId && this.endpoint ? { fixedOwnerDomainId: domainId, endpoint: this.endpoint,
+                ...(this.taskEndpoint ? { botTaskEndpoint: this.taskEndpoint, botTaskCapabilities: [
+                        ...(this.taskDiscovery ? ["task/discover"] : []), ...(this.taskWrites ? taskCommandMethods : []),
+                    ] } : {}),
                 ...(this.botDshEndpoint ? { botDshEndpoint: this.botDshEndpoint } : {}) } : {}),
             osVersion: process.platform,
             dshVersion: this.dshVersion,
@@ -881,6 +908,7 @@ export class PlatformPlane {
         const botEndpoint = parseBotDshEndpoint(botDshEndpoint);
         this.endpoint = valid;
         this.botDshEndpoint = botEndpoint ?? undefined;
+        this.taskEndpoint = botEndpoint && (this.taskDiscovery || this.taskWrites) ? new URL(botEndpoint).origin + BOT_TASK_PATH : undefined;
         if (this.registered && ((this.domain && this.providerIdentity && this.catalogRevision !== undefined) || this.hasCoordinatedTestAuthority())) {
             await this.registerHost();
         }
@@ -910,8 +938,8 @@ export class PlatformPlane {
             ? this.bindings.get(bindingId) : undefined;
     }
     /** A fresh proof transcript on the independent Bot socket. */
-    createBotDshHandshake() {
-        return new BotDshHandshake(this.admission, this.hostSigner);
+    createBotDshHandshake(tasks = false) {
+        return new BotDshHandshake(this.admission, this.hostSigner, tasks, this.taskWrites);
     }
     /** A fresh handshake session for one mobile/v3 connection. */
     createHandshakeSession() {
@@ -968,7 +996,9 @@ export class PlatformPlane {
             await this.control.applyAndAck(delivery);
         }
         this.checkpoint = checkpoint;
-        this.checkpointTime = this.clock().monotonicMs;
+        const pollMono = this.clock().monotonicMs;
+        this.checkpointTime = pollMono;
+        this.lastPollSuccessMono = pollMono;
         const policy = this.authority.current.policy;
         const bindings = new Map();
         if (policy && this.hasDomainAuthority() && Array.isArray(poll.phoneBindings)) {
@@ -1175,6 +1205,7 @@ export class PlatformPlane {
         this.admission.stopAdmission();
         this.stopped = true;
         this.healthy = false;
+        this.lastPollSuccessMono = undefined;
         this.verifiedProvider?.close();
         if (this.controlTimer !== undefined) {
             clearTimeout(this.controlTimer);

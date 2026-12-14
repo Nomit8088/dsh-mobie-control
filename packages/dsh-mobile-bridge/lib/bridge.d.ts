@@ -1,9 +1,24 @@
+import { type HostPolicySnapshot } from "@dsh-mobile/protocol";
 import { type MobileInteractionsService } from "./plugin-interactions.ts";
 import { type SessionControllerLike } from "./sessions.ts";
 import { type BridgeConfig, type HostDescriptor } from "./types.ts";
+import { type TaskCommand, type TaskReceipt } from "@dsh-mobile/protocol/task-journal";
+import { CordisTaskHost } from "./task-cordis-host.ts";
 import { type PlatformPlaneOptions } from "./platform-plane.ts";
 import { platformBusinessEndpointReport, preExecuteAdapter } from "./bridge-rpc-helpers.ts";
 export { preExecuteAdapter, platformBusinessEndpointReport };
+export interface BridgeTaskCommands {
+    run(command: TaskCommand, payload: unknown, statusOnly: boolean, recheck: () => void, actor?: Readonly<Record<string, unknown>>): Promise<TaskReceipt | null>;
+}
+export declare const TASK_CONTEXT_LIMITS: {
+    readonly contexts: 8;
+    readonly perAccountNode: 2;
+    readonly bytes: number;
+    readonly accountNodeBytes: number;
+    readonly partBytes: number;
+    readonly maxParts: number;
+    readonly ttlMs: 120000;
+};
 export interface BridgeContext {
     sessionController: SessionControllerLike;
     userQuestions: {
@@ -90,7 +105,11 @@ export declare class Bridge {
     private boundBridgePort;
     private boundAdminPort;
     private readonly platformTest;
-    constructor(ctx: BridgeContext, config: BridgeConfig, platformTest?: Pick<PlatformPlaneOptions, "coordinatedTest" | "transport" | "clock" | "now">);
+    private readonly taskCommands?;
+    private readonly taskContexts;
+    private readonly taskInventory?;
+    private cordisTaskHost;
+    constructor(ctx: BridgeContext, config: BridgeConfig, platformTest?: Pick<PlatformPlaneOptions, "coordinatedTest" | "transport" | "clock" | "now" | "taskWrites">, inventory?: Bridge["taskInventory"], taskCommands?: BridgeTaskCommands);
     get hostDescriptor(): HostDescriptor;
     start(): Promise<void>;
     private initializeStore;
@@ -104,6 +123,24 @@ export declare class Bridge {
      * from starting (upgrades then answer 503 until a provider is verified).
      */
     private startPlatformPlane;
+    private get activeTaskCommands();
+    private get activeTaskInventory();
+    private get taskModeActive();
+    private handleTaskRequest;
+    /** Number of currently buffered chunked task contexts in memory (diagnostics/tests). */
+    get activeTaskContextCount(): number;
+    /** Active Bridge-native Plan 1 CordisTaskHost when task mode is configured (diagnostics/tests). */
+    get activeCordisTaskHost(): CordisTaskHost | undefined;
+    /** Immediately purge buffered task contexts whose grant or policy revision is no longer active. */
+    reconcileTaskContexts(policy?: HostPolicySnapshot | null): number;
+    private taskContextKey;
+    private dropTaskContext;
+    private scheduleTaskContextExpiry;
+    private taskTrustedNow;
+    /** Remaining lease/policy time on the trusted clock, projected onto the monotonic clock (never local wall clock). */
+    private taskContextDeadlines;
+    private putTaskContext;
+    private takeTaskContext;
     private handleBotDshRequest;
     private handleRequest;
     private handleNasRequest;

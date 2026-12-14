@@ -1,0 +1,2343 @@
+/**
+ * Plan 1 real host adapter inside `@dsh-mobile/bridge` (decisions D7–D9). R11 simplifies the temporary authority
+ * fence (no active stop; the execution lease bounds live Bot work) and cancels only the Bot's own running turn (N5-3).
+ *
+ *
+ * - Zero DeepSeek Harness source modifications; operates solely on public Cordis
+ *   APIs shipped in DSH 0.2.2-rc.4 (`ctx.sessionController`, `ctx.sessions`,
+ *   `ctx.agents`, `ctx.sessionPersistence`, `ctx.workspaceRegistry`) while
+ *   remaining compatible with 0.3.0-rc.1.
+ * - Single-user full native capability model (D7/D8): skills are governed
+ *   uniformly by Gateway skill sync, and Bot-dispatched sessions retain full
+ *   native DSH capabilities (no kernel `TaskOrigin` action/skill/bash narrowing).
+ * - Retains the complete R8 reliability & fail-closed safety skeleton:
+ *   - `TaskJournal` idempotent dedup, argument conflict refusal, and digest-only
+ *     read-only status parity (U3);
+ *   - U1 pre-turn queued cancellation (`agent/inbox/spliced { outcome: 'canceled' }`
+ *     mapped to turnless `cancelled` with monotonic `sourceSeq`) and P0-05 crash
+ *     recovery native `interrupted` turn closers (with per-root error isolation;
+ *     withdrawn/expired roots never write to session logs);
+ *   - U2 35 s monotonic execution lease anchored to `PlatformPlane.controlPollAgeMs`
+ *     with autonomous disconnect stop, live `agent.inbox.remove`/`agent.cancel` +
+ *     `whenIdle()` drain, pre-delivery tombstones, and 1 s withdrawal retry.
+ */
+import { createHash, randomUUID } from "node:crypto";
+import { mkdirSync } from "node:fs";
+import { dirname } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { isDeepStrictEqual } from "node:util";
+import { BridgeError } from "@dsh-mobile/protocol";
+import { TaskJournal, taskHash, type TaskCommand, type TaskReceipt } from "@dsh-mobile/protocol/task-journal";
+import type { BotDshRequestScope } from "./bot-dsh-transport.ts";
+import { HostCommands, type HostCommandAdapter, type TaskAction } from "./task-host.ts";
+import type { WorkspaceRegistryLike } from "./workspaces.ts";
+
+export const DEFAULT_CORDIS_TASK_LEASE_WINDOW_MS = 35_000;
+export const MAX_CORDIS_TASK_LEASE_TTL_MS = 60_000;
+export const ALL_TASK_ACTIONS: readonly TaskAction[] = ["discuss", "inspect", "test", "writeCode", "publishMR"];
+
+const SCOPE_FIELDS = ["platformId", "accountId", "nodeId", "botId", "spaceId"] as const;
+const VALID_TOKEN = /^[\w.:@+-]{1,256}$/;
+const UNSAFE_TITLE = /(?:^|\s)(?:\/|[a-z]:[\\/]|\\\\)|[\x00-\x1f]/iu;
+const TERMINAL_PHASES = new Set(["completed", "failed", "cancelled"]);
+const MAX_DIAGNOSTIC_ERRORS = 200;
+const CANCEL_IDLE_DRAIN_MS = 3_000;
+/** Retry schedule for roots recovery had to skip (R3 N3-2): exponential backoff capped at 5 minutes. */
+const UNRECOVERED_RETRY_INITIAL_MS = 5_000;
+const UNRECOVERED_RETRY_MAX_MS = 300_000;
+const CLOSER_TEXT_INTERRUPTED = {
+  started:
+    "The tool call was interrupted after it was recorded, but no result was durably recorded. Its outcome is unknown. Decide whether to retry from the tool semantics: retry only if the operation is read-only or idempotent; if it may have side effects, first verify external state or ask the user. Do not retry blindly.",
+  notStarted: "The tool call was interrupted before the Harness recorded it as started. Retry it if it is still needed.",
+} as const;
+
+const denied = (): never => { throw new BridgeError("permission/denied"); };
+function need(ok: unknown): asserts ok { if (!ok) denied(); }
+const sha256 = (text: string): string => createHash("sha256").update(text, "utf8").digest("hex");
+
+function pushBounded<T>(target: T[], item: T, max = MAX_DIAGNOSTIC_ERRORS): void {
+  target.push(item);
+  if (target.length > max) target.splice(0, target.length - max);
+}
+
+/** Minimal Cordis `SessionEvent` shape read from / appended to DSH 0.2.2-rc.4+. */
+export interface CordisSessionEventLike {
+  readonly type: string;
+  readonly seq: number;
+  readonly time: number;
+  readonly data: Record<string, unknown>;
+  readonly surfaceOp?: string;
+  readonly sourceEventSeqs?: readonly number[];
+  readonly ignorable?: true;
+}
+
+export interface CordisUserMessageLike {
+  readonly id: string;
+  readonly role?: string;
+  readonly source?: { readonly kind?: string; readonly rpcId?: string };
+  readonly content?: unknown;
+}
+
+export interface TaskSessionLike {
+  readonly id: string;
+  readonly seq: number;
+  readonly inheritedEventCount?: number;
+  snapshotEvents?(offset?: number): readonly CordisSessionEventLike[];
+}
+
+export interface TaskSessionStoreLike {
+  get(sessionId: string): TaskSessionLike | undefined;
+  flush?(session: TaskSessionLike): Promise<boolean | void>;
+}
+
+export interface TaskAgentInboxLike {
+  readonly nextTurn: readonly CordisUserMessageLike[];
+  readonly nextStep: readonly CordisUserMessageLike[];
+  remove(messageId: string): boolean;
+  clear?(): void;
+}
+
+export interface TaskAgentLike {
+  readonly id: string;
+  readonly session: TaskSessionLike;
+  readonly status: "idle" | "running";
+  readonly inbox: TaskAgentInboxLike;
+  cancel(cause: { readonly kind: "user" }, options?: { readonly keepInbox?: boolean }): void;
+  whenIdle?(): Promise<void>;
+}
+
+export interface TaskAgentRegistryLike {
+  get(sessionId: string): TaskAgentLike | undefined;
+}
+
+export interface TaskSessionHandleLike {
+  readonly id: string;
+  readonly header?: { readonly id?: string; readonly cwd?: string; readonly createdAt?: number };
+  readonly inheritedEventCount?: number;
+  readonly access: "read" | "write";
+  read(offset?: number, length?: number): Promise<{ readonly events: readonly CordisSessionEventLike[] }>;
+  append(events: readonly CordisSessionEventLike[]): Promise<void>;
+  flush(): Promise<void>;
+  close(): Promise<void>;
+}
+
+export interface TaskSessionPersistenceLike {
+  open(sessionId: string, access: "read" | "write"): Promise<TaskSessionHandleLike>;
+  flush?(): Promise<void>;
+}
+
+export interface TaskSessionControllerPageRecordLike {
+  readonly type?: string;
+  readonly event?: CordisSessionEventLike;
+}
+
+export interface TaskSessionControllerLike {
+  create(request: Record<string, unknown>): Promise<{ sessionId: string }>;
+  prompt(
+    request: {
+      sessionId: string;
+      requestId: string;
+      mode: "queue" | "steer";
+      content: readonly { type: "text"; text: string }[];
+    },
+    signal: AbortSignal,
+  ): Promise<{ accepted?: boolean }>;
+  cancel?(request: { sessionId: string }): Promise<unknown>;
+  updateQueue?(request: { sessionId: string; itemId: string; action: { kind: "remove" } }): Promise<unknown>;
+  list?(request: unknown, signal: AbortSignal): Promise<{ items: readonly Record<string, unknown>[] }>;
+  /**
+   * Real DSH 0.2.2-rc.4 `SessionController.page` (deprecated alias of `events`): one backwards, message-aligned page.
+   * `throughSeq` is the inclusive cut, `beforeSeq` the exclusive upper offset of an older page; `cursor` echoes the cut.
+   */
+  page?(
+    request: {
+      address: { kind: "session"; sessionId: string };
+      throughSeq?: number;
+      beforeSeq?: number;
+      maxMessages?: number;
+    },
+    signal: AbortSignal,
+  ): Promise<{
+    records?: readonly TaskSessionControllerPageRecordLike[];
+    cursor?: number;
+    hasMore?: boolean;
+  }>;
+}
+
+export interface TrustedClockSample {
+  readonly now: number;
+  readonly trusted: boolean;
+}
+
+/**
+ * Applied grant state for one `(accountId, nodeId)`.
+ * - `granted`: a committed, in-window policy carries this grant epoch.
+ * - `revoked`: a committed, in-window policy definitely no longer grants this pair (permanent withdrawal).
+ * - `unavailable`: authority is fenced, halted, unloaded, outside its window, or time is untrusted (temporary).
+ *   R11: a temporary fence takes no active step. New work is refused by `authorize()` and grant checks, leases are
+ *   not renewed, and live Bot work stops when its 35 s monotonic execution lease runs out. Nothing is tombstoned
+ *   unless the lease expires.
+ */
+export type CordisGrantState =
+  | { readonly state: "granted"; readonly epoch: number }
+  | { readonly state: "revoked" }
+  | { readonly state: "unavailable" };
+
+export interface CordisTaskHostOptions {
+  tools?: { guard?(fn: (exec: { name: string; agent?: { session: TaskSessionLike } }) => string | undefined): () => void };
+  /** Absolute path to the durable SQLite database (`<dataDir>/task-host.sqlite`). */
+  dbPath: string;
+  hostId: string;
+  sessionController: TaskSessionControllerLike;
+  sessions?: () => TaskSessionStoreLike | undefined;
+  agents?: () => TaskAgentRegistryLike | undefined;
+  sessionPersistence?: () => TaskSessionPersistenceLike | undefined;
+  workspaceRegistry?: () => WorkspaceRegistryLike | undefined;
+  /** Currently applied Bot host grant epoch for `(accountId, nodeId)`, or undefined when revoked/unavailable/untrusted. */
+  grant: (accountId: string, nodeId: string) => number | undefined;
+  /**
+   * Optional three-state grant classifier (R2 N-1). When provided it decides between a definite revocation
+   * (tombstone) and a temporary authority fence (no renewal; the execution lease bounds live work). Without it, an undefined `grant()` under
+   * ready authority and trusted time is treated as a definite revocation.
+   */
+  grantState?: (accountId: string, nodeId: string) => CordisGrantState;
+  /** Monotonic age in ms since the last completed Gateway control-plane poll, or null when stale/stopped. */
+  controlPollAgeMs: () => number | null;
+  /** Effective policy expiry epoch ms (used for `discover` candidate expiry), or null when unavailable/untrusted. */
+  policyExpiresAt?: () => number | null;
+  /** Observed catalog revision for `discover` projection (defaults to 0). */
+  catalogRevision?: () => number;
+  /**
+   * Trusted platform clock provider. When provided, every authorization, lease calculation,
+   * and crash recovery fails closed whenever `trusted !== true` (never falls back to local `Date.now`).
+   */
+  time?: () => TrustedClockSample;
+  /**
+   * Indicates whether the platform authority store is loaded and non-halted so `recover()` can safely evaluate grants.
+   * When false at boot, `recover()` defers without mass-tombstoning healthy roots and keeps `/mobile/bot-v2` fail-closed until ready.
+   */
+  authorityReady?: () => boolean;
+  /** Simple wall clock for standalone unit tests when `time` is not supplied (defaults to `Date.now`). */
+  now?: () => number;
+  /** Monotonic clock in ms (defaults to `performance.now`). */
+  monoNow?: () => number;
+  /** Allowed actions advertised and accepted (D8 default: all 5 native task actions). */
+  actions?: readonly TaskAction[];
+  /** Host execution lease window anchored to last control poll (U2 default: 35 s). */
+  leaseWindowMs?: number;
+  /** Optional fallback workspace ids when no `workspaceRegistry` is composed (primarily tests). */
+  allowedWorkspaceIds?: () => ReadonlySet<string>;
+  /** Optional logger / error observer for background renewal & withdrawal retries. */
+  onError?: (phase: string, sessionId: string | null, error: unknown) => void;
+  /** Optional recovery hook for deterministic crash-point testing (`recover.intent`, `recover.physical`). */
+  onRecoverStep?: (stage: "recover.intent" | "recover.physical", sessionId: string) => Promise<void> | void;
+}
+
+export interface CordisRecoveryEntry {
+  sessionId: string;
+  commandId?: string;
+  closed: boolean;
+  phase?: "failed" | "cancelled";
+  turnId?: string;
+  sourceSeq?: number;
+  reason?: string;
+  error?: string;
+}
+
+export interface CordisEventTrace {
+  status: "missing" | "corrupted" | "queued" | "running" | "completed" | "failed" | "cancelled";
+  messageId?: string;
+  insertSeq?: number;
+  sourceSeq?: number;
+  turnId?: string;
+  inboxTarget?: "next-turn" | "next-step";
+  inboxIndex?: number;
+  openTurn?: number | null;
+}
+
+function transaction<T>(db: DatabaseSync, run: () => T): T {
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const out = run();
+    db.exec("COMMIT");
+    return out;
+  } catch (error) {
+    if (db.isTransaction) db.exec("ROLLBACK");
+    throw error;
+  }
+}
+
+function extractUserMessageText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .filter((p): p is { type: string; text: string } =>
+      Boolean(p && typeof p === "object" && (p as Record<string, unknown>).type === "text" && typeof (p as Record<string, unknown>).text === "string"))
+    .map(p => p.text)
+    .join("");
+}
+
+function extractSummaryTitle(item: Record<string, unknown>): unknown {
+  if (typeof item.title === "string") return item.title;
+  const proj = item.projections as { values?: { title?: unknown } } | undefined;
+  return proj?.values?.title;
+}
+
+function sanitizeDisplayTitle(raw: unknown, fallback: string): string {
+  const cleaned = typeof raw === "string" ? raw.replace(/[\x00-\x1f]/gu, " ").trim() : "";
+  if (!cleaned || cleaned.length > 512 || UNSAFE_TITLE.test(cleaned)) return fallback;
+  return cleaned;
+}
+
+function sanitizeProjectId(raw: unknown, fallback: string): string {
+  if (typeof raw === "string" && VALID_TOKEN.test(raw)) return raw;
+  const slug = typeof raw === "string" ? raw.trim().replace(/[^\w.:@+-]+/gu, "-").replace(/^-+|-+$/gu, "").slice(0, 128) : "";
+  return slug && VALID_TOKEN.test(slug) ? slug : fallback;
+}
+
+function isAlreadyOwnedError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const rec = error as { name?: unknown; code?: unknown; message?: unknown };
+  const name = typeof rec.name === "string" ? rec.name : "";
+  const code = typeof rec.code === "string" ? rec.code : "";
+  const msg = typeof rec.message === "string" ? rec.message : "";
+  return name === "SessionAlreadyOwnedError" || code === "SESSION_ALREADY_OWNED" || /already owned/iu.test(msg);
+}
+
+function isSessionNotFoundError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const rec = error as { code?: unknown; message?: unknown };
+  return rec.code === "session/not-found" || (typeof rec.message === "string" && /session\/not-found|not found/iu.test(rec.message));
+}
+
+/**
+ * Pure TypeScript equivalent of `@deepseek-ai/dsh-session/repair`'s `interruptedTurnClosers`.
+ * Emits DSH 0.2.2-rc.4+ wire-valid synthetic `tool/result`, `step/end`, and `turn/end` events.
+ */
+export function buildInterruptedTurnClosers(events: readonly CordisSessionEventLike[]): CordisSessionEventLike[] {
+  let openTurn: number | null = null;
+  let openStep: number | null = null;
+  const pendingCalls = new Map<string, { turn: number; step: number; callSeq?: number }>();
+
+  for (const event of events) {
+    switch (event.type) {
+      case "turn/start":
+        openTurn = typeof event.data.turn === "number" ? event.data.turn : null;
+        openStep = null;
+        pendingCalls.clear();
+        break;
+      case "turn/end":
+        openTurn = null;
+        openStep = null;
+        pendingCalls.clear();
+        break;
+      case "step/start":
+        openStep = typeof event.data.step === "number" ? event.data.step : null;
+        break;
+      case "step/end":
+        openStep = null;
+        pendingCalls.clear();
+        break;
+      case "assistant/message": {
+        const turn = event.data.turn;
+        const step = event.data.step;
+        const msg = event.data.message as { content?: unknown } | undefined;
+        if (typeof turn === "number" && typeof step === "number" && Array.isArray(msg?.content)) {
+          for (const block of msg.content) {
+            if (block && typeof block === "object" && (block as Record<string, unknown>).type === "tool-call") {
+              const callId = (block as Record<string, unknown>).id;
+              if (typeof callId === "string" && callId.length > 0) {
+                pendingCalls.set(callId, { turn, step });
+              }
+            }
+          }
+        }
+        break;
+      }
+      case "tool/call": {
+        const callId = event.data.callId;
+        if (typeof callId === "string") {
+          const entry = pendingCalls.get(callId);
+          if (entry) entry.callSeq = event.seq;
+        }
+        break;
+      }
+      case "tool/result": {
+        const msg = event.data.message as { source?: { callId?: unknown }; toolCallId?: unknown } | undefined;
+        const callId = typeof msg?.source?.callId === "string" ? msg.source.callId
+          : typeof msg?.toolCallId === "string" ? msg.toolCallId : undefined;
+        if (callId !== undefined) {
+          const entry = pendingCalls.get(callId);
+          if (event.surfaceOp === "append" && entry && entry.turn === event.data.turn && entry.step === event.data.step) {
+            pendingCalls.delete(callId);
+          }
+        }
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  const last = events.at(-1);
+  if (openTurn === null || !last) return [];
+
+  let seq = last.seq + 1;
+  const time = last.time;
+  const closers: CordisSessionEventLike[] = [];
+
+  for (const [callId, { turn, step, callSeq }] of pendingCalls) {
+    const started = callSeq !== undefined;
+    const message = {
+      id: `interrupted-tool-result-${callId}-${seq}`,
+      role: "tool",
+      toolCallId: callId,
+      isError: true,
+      source: { kind: "tool", callId },
+      content: [{ type: "text", text: started ? CLOSER_TEXT_INTERRUPTED.started : CLOSER_TEXT_INTERRUPTED.notStarted }],
+    };
+    closers.push({
+      type: "tool/result",
+      seq: seq++,
+      time,
+      data: {
+        turn,
+        step,
+        message,
+        error: started
+          ? { name: "ToolOutcomeUnknownError", code: "TOOL_OUTCOME_UNKNOWN" }
+          : { name: "ToolNotStartedError", code: "TOOL_NOT_STARTED" },
+      },
+      surfaceOp: "append",
+      ...(started ? { sourceEventSeqs: [callSeq] } : {}),
+    });
+  }
+
+  if (openStep !== null) {
+    closers.push({ type: "step/end", seq: seq++, time, data: { turn: openTurn, step: openStep } });
+  }
+  closers.push({ type: "turn/end", seq: seq++, time, data: { turn: openTurn, reason: { kind: "interrupted" } } });
+  return closers;
+}
+
+/**
+ * Inspect a DSH 0.2.2-rc.4+ session event log for one exact `(requestId, textDigest)`.
+ * Replays inbox splices and turn boundaries without relying on private DSH internals.
+ */
+export function inspectCordisTaskEvents(
+  events: readonly CordisSessionEventLike[],
+  requestId: string,
+  textDigest: string,
+  inheritedEventCount = 0,
+): CordisEventTrace {
+  const inbox: Record<"next-turn" | "next-step", CordisUserMessageLike[]> = { "next-turn": [], "next-step": [] };
+  let openTurn: number | null = null;
+  let matchedMessageId: string | undefined;
+  let insertSeq: number | undefined;
+  let cancelSeq: number | undefined;
+  let claimedTurn: number | undefined;
+  let claimedSeq: number | undefined;
+  let turnEnd: { turn: number; seq: number; reasonKind: string } | undefined;
+
+  for (let i = 0; i < events.length; i++) {
+    const event = events[i]!;
+    if (!Number.isSafeInteger(event.seq) || event.seq !== i) return { status: "corrupted" };
+    const own = event.seq >= inheritedEventCount;
+    const data = event.data;
+    if (!data || typeof data !== "object") return { status: "corrupted" };
+
+    switch (event.type) {
+      case "turn/start": {
+        if (typeof data.turn !== "number" || !Number.isSafeInteger(data.turn)) return { status: "corrupted" };
+        openTurn = data.turn;
+        break;
+      }
+      case "agent/inbox/spliced": {
+        const target = data.target;
+        if (target !== "next-turn" && target !== "next-step") return { status: "corrupted" };
+        const start = data.start;
+        const removedCount = data.removedCount === undefined ? 0 : data.removedCount;
+        const inserted = data.inserted;
+        if (typeof start !== "number" || !Number.isSafeInteger(start) || start < 0
+          || typeof removedCount !== "number" || !Number.isSafeInteger(removedCount) || removedCount < 0
+          || start + removedCount > inbox[target].length || !Array.isArray(inserted)) {
+          return { status: "corrupted" };
+        }
+        const removed = inbox[target].splice(start, removedCount, ...(inserted as CordisUserMessageLike[]));
+        if (own) {
+          if (matchedMessageId !== undefined && removed.some(m => m?.id === matchedMessageId)) {
+            if (data.outcome === "canceled") {
+              if (claimedTurn === undefined) cancelSeq = event.seq;
+            } else if (openTurn !== null && claimedTurn === undefined) {
+              claimedTurn = openTurn;
+              claimedSeq = event.seq;
+            }
+          }
+          for (const rawMsg of inserted as CordisUserMessageLike[]) {
+            if (!rawMsg || typeof rawMsg !== "object") continue;
+            const src = rawMsg.source;
+            if ((src?.kind === "user" || src?.kind === "retry") && src.rpcId === requestId) {
+              if (sha256(extractUserMessageText(rawMsg.content)) !== textDigest) return { status: "corrupted" };
+              if (matchedMessageId === undefined) {
+                matchedMessageId = rawMsg.id;
+                insertSeq = event.seq;
+              }
+            }
+          }
+        }
+        break;
+      }
+      case "user/message": {
+        if (!own) break;
+        const msg = data as unknown as CordisUserMessageLike;
+        const src = msg.source;
+        if ((src?.kind === "user" || src?.kind === "retry") && src.rpcId === requestId) {
+          if (sha256(extractUserMessageText(msg.content)) !== textDigest) return { status: "corrupted" };
+          if (matchedMessageId === undefined) {
+            matchedMessageId = msg.id;
+            insertSeq = event.seq;
+          }
+          if (openTurn !== null && claimedTurn === undefined) {
+            claimedTurn = openTurn;
+            claimedSeq = event.seq;
+          }
+        }
+        break;
+      }
+      case "turn/end": {
+        if (typeof data.turn !== "number" || !Number.isSafeInteger(data.turn)) return { status: "corrupted" };
+        if (own && claimedTurn !== undefined && data.turn === claimedTurn && turnEnd === undefined) {
+          const reason = data.reason as { kind?: unknown } | undefined;
+          turnEnd = {
+            turn: data.turn,
+            seq: event.seq,
+            reasonKind: typeof reason?.kind === "string" ? reason.kind : "error",
+          };
+        }
+        openTurn = null;
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  if (turnEnd !== undefined && claimedTurn !== undefined) {
+    const status = turnEnd.reasonKind === "completed" ? "completed"
+      : turnEnd.reasonKind === "aborted" ? "cancelled" : "failed";
+    return { status, messageId: matchedMessageId, insertSeq, sourceSeq: turnEnd.seq, turnId: String(claimedTurn), openTurn };
+  }
+  if (claimedTurn !== undefined && claimedSeq !== undefined) {
+    return { status: "running", messageId: matchedMessageId, insertSeq, sourceSeq: claimedSeq, turnId: String(claimedTurn), openTurn };
+  }
+  if (cancelSeq !== undefined) {
+    return { status: "cancelled", messageId: matchedMessageId, insertSeq, sourceSeq: cancelSeq, openTurn };
+  }
+  if (matchedMessageId !== undefined && insertSeq !== undefined) {
+    const nextTurnIdx = inbox["next-turn"].findIndex(m => m?.id === matchedMessageId);
+    if (nextTurnIdx >= 0) {
+      return { status: "queued", messageId: matchedMessageId, insertSeq, sourceSeq: insertSeq, inboxTarget: "next-turn", inboxIndex: nextTurnIdx, openTurn };
+    }
+    const nextStepIdx = inbox["next-step"].findIndex(m => m?.id === matchedMessageId);
+    if (nextStepIdx >= 0) {
+      return { status: "queued", messageId: matchedMessageId, insertSeq, sourceSeq: insertSeq, inboxTarget: "next-step", inboxIndex: nextStepIdx, openTurn };
+    }
+    return { status: "missing", messageId: matchedMessageId, insertSeq, openTurn };
+  }
+  return { status: "missing", openTurn };
+}
+
+/**
+ * Build the native DSH `agent/inbox/spliced` cancel closer for a pre-turn queued command (U1).
+ */
+export function buildCanceledInboxClosers(
+  events: readonly CordisSessionEventLike[],
+  requestId: string,
+  textDigest: string,
+  inheritedEventCount = 0,
+): CordisSessionEventLike[] | null {
+  const trace = inspectCordisTaskEvents(events, requestId, textDigest, inheritedEventCount);
+  const last = events.at(-1);
+  if (trace.status !== "queued" || trace.openTurn !== null || trace.inboxTarget === undefined
+    || trace.inboxIndex === undefined || !last) {
+    return null;
+  }
+  return [{
+    type: "agent/inbox/spliced",
+    seq: last.seq + 1,
+    time: last.time,
+    data: {
+      target: trace.inboxTarget,
+      start: trace.inboxIndex,
+      removedCount: 1,
+      inserted: [],
+      outcome: "canceled",
+    },
+  }];
+}
+
+interface BindingRow {
+  session_id: string;
+  command_id: string;
+  request_id: string;
+  owner: string;
+  actor: string;
+  account_id: string;
+  node_id: string;
+  task_id: string;
+  workspace: string;
+  expires_at: number;
+  grant_epoch: number;
+  actions: string;
+  payload_digest: string;
+  created_on_host: number;
+}
+
+interface RootRow {
+  session_id: string;
+  account_id: string;
+  node_id: string;
+  owner: string;
+  actor: string;
+  workspace: string;
+  grant_epoch: number;
+  instance: string;
+  lease_expires: number | null;
+  withdrawn: number;
+  expired: number;
+  failed: number;
+  interrupted: string | null;
+}
+
+interface OpRow {
+  command_id: string;
+  request_id: string;
+  session_id: string;
+  owner: string;
+  account_id: string;
+  node_id: string;
+  task_id: string;
+  workspace: string;
+  grant_epoch: number;
+  expires_at: number;
+  payload_digest: string;
+  text_digest: string;
+  actions: string;
+  closure: string | null;
+  closed: number;
+}
+
+interface ActiveLease {
+  deadlineMono: number;
+  expiresAt: number;
+  epoch: number;
+  accountId: string;
+  nodeId: string;
+  timer: NodeJS.Timeout;
+}
+
+/**
+ * Bridge-native Plan 1 host adapter backed directly by DSH's public Cordis APIs.
+ * Implements `BridgeTaskCommands` (`run`) and `task/discover` inventory projection.
+ */
+export class CordisTaskHost {
+  readonly db: DatabaseSync;
+  readonly journal: TaskJournal;
+  readonly instance: string = randomUUID();
+  readonly retryErrors: Array<{ at: number; sessionId: string | null; error: string }> = [];
+  readonly renewErrors: Array<{ at: number; sessionId: string | null; error: string }> = [];
+
+  private readonly options: CordisTaskHostOptions;
+  private readonly disposeQuestionGuard?: () => void;
+  private readonly monoNow: () => number;
+  private readonly actions: readonly TaskAction[];
+  private readonly leaseWindowMs: number;
+  private readonly leases = new Map<string, ActiveLease>();
+  private readonly inFlightSubmits = new Map<string, AbortController>();
+  private readonly pendingWithdrawals = new Set<string>();
+  /** Roots that recovery could not process yet (`no-persistence`, `already-owned`) and retries with backoff (R2 N-9 / R3 N3-2). */
+  private readonly unrecoveredRoots = new Set<string>();
+  private unrecoveredRetryAt = 0;
+  private unrecoveredBackoffMs = UNRECOVERED_RETRY_INITIAL_MS;
+  private lastSkipped = new Set<string>();
+  private lastSkippedKey = "";
+  private readonly sessionLocks = new Map<string, Promise<unknown>>();
+  private renewTimer?: NodeJS.Timeout;
+  private retryTimer?: NodeJS.Timeout;
+  private renewing = false;
+  private retrying = false;
+  private recovering = false;
+  private recovered = false;
+  private closed = false;
+
+  constructor(options: CordisTaskHostOptions) {
+    this.options = options;
+    this.monoNow = options.monoNow ?? (() => performance.now());
+    this.actions = options.actions?.length ? [...options.actions] : [...ALL_TASK_ACTIONS];
+    this.leaseWindowMs = options.leaseWindowMs ?? DEFAULT_CORDIS_TASK_LEASE_WINDOW_MS;
+    if (!Number.isSafeInteger(this.leaseWindowMs) || this.leaseWindowMs < 1 || this.leaseWindowMs > MAX_CORDIS_TASK_LEASE_TTL_MS) {
+      throw new Error("CordisTaskHost: invalid leaseWindowMs");
+    }
+
+    mkdirSync(dirname(options.dbPath), { recursive: true });
+    this.db = new DatabaseSync(options.dbPath, { timeout: 5_000 });
+    this.db.exec("PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL");
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS cordis_task_bindings (
+        session_id TEXT PRIMARY KEY,
+        command_id TEXT NOT NULL UNIQUE,
+        request_id TEXT NOT NULL UNIQUE,
+        owner TEXT NOT NULL,
+        actor TEXT NOT NULL,
+        account_id TEXT NOT NULL,
+        node_id TEXT NOT NULL,
+        task_id TEXT NOT NULL,
+        workspace TEXT NOT NULL,
+        expires_at INTEGER NOT NULL,
+        grant_epoch INTEGER NOT NULL,
+        actions TEXT NOT NULL,
+        payload_digest TEXT NOT NULL,
+        created_on_host INTEGER NOT NULL DEFAULT 0
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS cordis_task_roots (
+        session_id TEXT PRIMARY KEY,
+        account_id TEXT NOT NULL,
+        node_id TEXT NOT NULL,
+        owner TEXT NOT NULL,
+        actor TEXT NOT NULL,
+        workspace TEXT NOT NULL,
+        grant_epoch INTEGER NOT NULL,
+        instance TEXT NOT NULL,
+        lease_expires INTEGER,
+        withdrawn INTEGER NOT NULL DEFAULT 0,
+        expired INTEGER NOT NULL DEFAULT 0,
+        failed INTEGER NOT NULL DEFAULT 0,
+        interrupted TEXT
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS cordis_task_ops (
+        command_id TEXT PRIMARY KEY,
+        request_id TEXT NOT NULL UNIQUE,
+        session_id TEXT NOT NULL,
+        owner TEXT NOT NULL,
+        account_id TEXT NOT NULL,
+        node_id TEXT NOT NULL,
+        task_id TEXT NOT NULL,
+        workspace TEXT NOT NULL,
+        grant_epoch INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL,
+        payload_digest TEXT NOT NULL,
+        text_digest TEXT NOT NULL,
+        actions TEXT NOT NULL,
+        closure TEXT,
+        closed INTEGER NOT NULL DEFAULT 0
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS cordis_task_tombstones (
+        session_id TEXT PRIMARY KEY,
+        account_id TEXT NOT NULL,
+        node_id TEXT NOT NULL,
+        reason TEXT NOT NULL CHECK(reason IN ('withdrawn','expired','recover-error')),
+        created_at INTEGER NOT NULL
+      ) STRICT;
+    `);
+    this.journal = new TaskJournal(this.db);
+    this.disposeQuestionGuard = options.tools?.guard?.(({ name, agent }) => {
+      if (name !== "ask_user_question" && name !== "request_user_input_async") return;
+      const session = agent?.session;
+      if (!session || !this.isDbOpen()) return;
+      const ops = this.db.prepare("SELECT request_id, text_digest FROM cordis_task_ops WHERE session_id=? AND closed=0")
+        .all(session.id) as unknown as Pick<OpRow, "request_id" | "text_digest">[];
+      if (!ops.length) return;
+      // A queued Bot message can share a session with an owner turn.
+      const live = session.snapshotEvents ? session : this.options.sessions?.()?.get(session.id) ?? this.options.agents?.()?.get(session.id)?.session;
+      const events = live?.snapshotEvents?.(0);
+      if (events && ops.some(op => inspectCordisTaskEvents(events, op.request_id, op.text_digest, live?.inheritedEventCount).status === "running")) {
+        return "Interactive questions are unavailable during a Bot turn. Return any clarification request in your final response.";
+      }
+    });
+  }
+
+  /** True once startup crash recovery has completed under valid authority and trusted time. */
+  get isRecovered(): boolean {
+    return this.recovered;
+  }
+
+  private isDbOpen(): boolean {
+    return !this.closed && this.db.isOpen;
+  }
+
+  private trustedTime(): TrustedClockSample {
+    if (this.options.time) {
+      const sample = this.options.time();
+      return { now: sample.now, trusted: sample.trusted === true && Number.isSafeInteger(sample.now) };
+    }
+    const now = (this.options.now ?? Date.now)();
+    return { now, trusted: Number.isSafeInteger(now) };
+  }
+
+  private requireTrustedNow(): number {
+    const sample = this.trustedTime();
+    need(sample.trusted);
+    return sample.now;
+  }
+
+  private diagnosticNow(): number {
+    const sample = this.trustedTime();
+    return Number.isSafeInteger(sample.now) ? sample.now : Date.now();
+  }
+
+  private isAuthorityReady(): boolean {
+    if (this.options.authorityReady) {
+      try { return this.options.authorityReady() === true; } catch { return false; }
+    }
+    return true;
+  }
+
+  private safeGrant(accountId: string, nodeId: string): number | undefined {
+    const state = this.grantState(accountId, nodeId);
+    return state.state === "granted" ? state.epoch : undefined;
+  }
+
+  /** Classify the applied grant; temporary fences never read as revocations (R2 N-1). */
+  private grantState(accountId: string, nodeId: string): CordisGrantState {
+    if (!this.isAuthorityReady() || !this.trustedTime().trusted) return { state: "unavailable" };
+    if (this.options.grantState) {
+      try {
+        const state = this.options.grantState(accountId, nodeId);
+        if (state?.state === "granted") {
+          return Number.isSafeInteger(state.epoch) ? state : { state: "unavailable" };
+        }
+        return state?.state === "revoked" ? state : { state: "unavailable" };
+      } catch {
+        return { state: "unavailable" };
+      }
+    }
+    let epoch: number | undefined;
+    try { epoch = this.options.grant(accountId, nodeId); } catch { return { state: "unavailable" }; }
+    return typeof epoch === "number" && Number.isSafeInteger(epoch) ? { state: "granted", epoch } : { state: "revoked" };
+  }
+
+  /** `same` while the expected epoch is applied, `changed` on a definite revocation or rotation, else `unavailable`. */
+  private grantMatch(accountId: string, nodeId: string, expectedEpoch: number): "same" | "changed" | "unavailable" {
+    const state = this.grantState(accountId, nodeId);
+    if (state.state === "unavailable") return "unavailable";
+    return state.state === "granted" && state.epoch === expectedEpoch ? "same" : "changed";
+  }
+
+  private withSessionLock<T>(sessionId: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.sessionLocks.get(sessionId) ?? Promise.resolve();
+    const next = prev.then(fn, fn);
+    // The chain tail must never reject: callers own `next`, so an unhandled `cleanup` rejection
+    // would surface as a process-level unhandledRejection inside the DSH host.
+    const cleanup = next.then(() => undefined, () => undefined).finally(() => {
+      if (this.sessionLocks.get(sessionId) === cleanup) this.sessionLocks.delete(sessionId);
+    });
+    this.sessionLocks.set(sessionId, cleanup);
+    return next;
+  }
+
+  private isWorkspaceKnown(workspaceId: string): boolean {
+    const reg = this.options.workspaceRegistry?.();
+    if (reg) return reg.get(workspaceId) !== undefined;
+    return this.options.allowedWorkspaceIds?.().has(workspaceId) === true;
+  }
+
+  private isSessionArchived(sessionId: string): boolean {
+    const reg = this.options.workspaceRegistry?.();
+    return reg ? reg.archivedSessionIds.includes(sessionId) : false;
+  }
+
+  private isSessionInWorkspace(workspaceId: string, sessionId: string): boolean {
+    const reg = this.options.workspaceRegistry?.();
+    if (!reg) return this.options.allowedWorkspaceIds?.().has(workspaceId) === true;
+    const ws = reg.get(workspaceId);
+    return Boolean(ws && ws.sessionIds.includes(sessionId));
+  }
+
+  private getBindingByCommand(commandId: string): BindingRow | undefined {
+    if (!this.isDbOpen()) return undefined;
+    const row = this.db.prepare("SELECT * FROM cordis_task_bindings WHERE command_id=?").get(commandId);
+    return row ? { ...(row as unknown as BindingRow) } : undefined;
+  }
+
+  private getBindingBySession(sessionId: string): BindingRow | undefined {
+    if (!this.isDbOpen()) return undefined;
+    const row = this.db.prepare("SELECT * FROM cordis_task_bindings WHERE session_id=?").get(sessionId);
+    return row ? { ...(row as unknown as BindingRow) } : undefined;
+  }
+
+  private getRoot(sessionId: string): RootRow | undefined {
+    if (!this.isDbOpen()) return undefined;
+    const row = this.db.prepare("SELECT * FROM cordis_task_roots WHERE session_id=?").get(sessionId);
+    return row ? { ...(row as unknown as RootRow) } : undefined;
+  }
+
+  private getOpByCommand(commandId: string): OpRow | undefined {
+    if (!this.isDbOpen()) return undefined;
+    const row = this.db.prepare("SELECT * FROM cordis_task_ops WHERE command_id=?").get(commandId);
+    return row ? { ...(row as unknown as OpRow) } : undefined;
+  }
+
+  private getTombstone(sessionId: string): { session_id: string; reason: string } | undefined {
+    if (!this.isDbOpen()) return undefined;
+    const row = this.db.prepare("SELECT session_id, reason FROM cordis_task_tombstones WHERE session_id=?").get(sessionId);
+    return row ? { session_id: String(row.session_id), reason: String(row.reason) } : undefined;
+  }
+
+  private rootStoppedReason(root: RootRow | undefined): string | null {
+    if (!root) return null;
+    if (root.expired) return "expired";
+    if (root.withdrawn) return "withdrawn";
+    if (root.failed) return "failed";
+    return null;
+  }
+
+  private effectiveDeadline(root: RootRow | undefined, opExpiresAt: number): number {
+    return root?.lease_expires == null ? opExpiresAt : Math.min(opExpiresAt, root.lease_expires);
+  }
+
+  /** Compute fail-closed relative execution lease TTL anchored to last successful Gateway control poll and trusted clock (U2 + P0-1). */
+  leaseTtlMs(expiresAt: number): number | null {
+    const clock = this.trustedTime();
+    if (!clock.trusted) return null;
+    const age = this.options.controlPollAgeMs();
+    if (age === null || !Number.isFinite(age) || age < 0 || age >= this.leaseWindowMs) return null;
+    const windowRemaining = Math.floor(this.leaseWindowMs - age);
+    const authRemaining = Math.floor(expiresAt - clock.now);
+    const ttl = Math.min(windowRemaining, authRemaining, MAX_CORDIS_TASK_LEASE_TTL_MS);
+    return ttl > 0 ? ttl : null;
+  }
+
+  private ownerKey(scope: Readonly<Record<string, unknown>>, taskId: string): string {
+    return taskHash([scope, taskId]);
+  }
+
+  private async readSessionEvents(sessionId: string): Promise<{ events: readonly CordisSessionEventLike[]; inheritedEventCount: number } | null> {
+    const liveSession = this.options.sessions?.()?.get(sessionId) ?? this.options.agents?.()?.get(sessionId)?.session;
+    if (liveSession?.snapshotEvents) {
+      return {
+        events: liveSession.snapshotEvents(0),
+        inheritedEventCount: liveSession.inheritedEventCount ?? 0,
+      };
+    }
+    const persistence = this.options.sessionPersistence?.();
+    if (persistence) {
+      let handle: TaskSessionHandleLike | undefined;
+      try {
+        handle = await persistence.open(sessionId, "read");
+        const slice = await handle.read(0);
+        return { events: slice.events, inheritedEventCount: handle.inheritedEventCount ?? 0 };
+      } catch {
+        return null;
+      } finally {
+        await handle?.close().catch(() => undefined);
+      }
+    }
+    // R2 N-4: real DSH 0.2.2-rc.4 `page()` is a backwards, message-aligned history read:
+    // `{ address, throughSeq?, beforeSeq?, maxMessages? }` -> `{ cursor: number (inclusive cut), records, hasMore }`.
+    // Pin `throughSeq` to the first page's cut, then walk older pages with `beforeSeq = oldest seq seen` until
+    // `hasMore` is false, so the result is the contiguous prefix from seq 0 that `inspectCordisTaskEvents` requires.
+    // R3 N3-5 / R4 N4-5: `page()` does not report the inherited prefix length; it is derived below from DSH's own
+    // `session/end-seed { inherited: true }` cut marker. Subagent children are additionally rejected (their history
+    // belongs to the durable parent address in DSH).
+    if (this.options.sessionController.page && await this.pageSafeForOwnership(sessionId)) {
+      try {
+        const pages: CordisSessionEventLike[][] = [];
+        let throughSeq: number | undefined;
+        let beforeSeq: number | undefined;
+        for (let pageIndex = 0; pageIndex < 1_000; pageIndex++) {
+          const res = await this.options.sessionController.page(
+            {
+              address: { kind: "session", sessionId },
+              maxMessages: 1000,
+              ...(throughSeq !== undefined ? { throughSeq } : {}),
+              ...(beforeSeq !== undefined ? { beforeSeq } : {}),
+            },
+            AbortSignal.timeout(5_000),
+          );
+          if (!Array.isArray(res.records)) return null;
+          if (throughSeq === undefined) {
+            if (typeof res.cursor !== "number" || !Number.isSafeInteger(res.cursor) || res.cursor < -1) return null;
+            throughSeq = res.cursor;
+          }
+          const pageEvents = res.records
+            .filter((r): r is { type: "event"; event: CordisSessionEventLike } => r?.type === "event" && Boolean(r.event))
+            .map(r => r.event);
+          if (res.hasMore !== true) {
+            pages.unshift(pageEvents);
+            const events = pages.flat();
+            // R4 N4-5: DSH marks a seeded (forked) child's inherited cut with `session/end-seed { inherited: true }`
+            // at seq == inheritedEventCount, and the final such marker identifies the cut (dsh-session Session ctor).
+            let inheritedEventCount = 0;
+            for (const ev of events) {
+              if (ev.type === "session/end-seed" && (ev.data as { inherited?: unknown } | undefined)?.inherited === true) {
+                inheritedEventCount = ev.seq;
+              }
+            }
+            return { events, inheritedEventCount };
+          }
+          const oldest = pageEvents[0]?.seq;
+          // Fail closed on a page that cannot make backward progress.
+          if (typeof oldest !== "number" || !Number.isSafeInteger(oldest) || oldest <= 0
+            || (beforeSeq !== undefined && oldest >= beforeSeq)) return null;
+          pages.unshift(pageEvents);
+          beforeSeq = oldest;
+        }
+        return null;
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * R3 N3-5 / R4 N4-5: the `page()` fallback is used only for sessions DSH lists as visible, not a subagent child
+   * (`origin`) and not a legacy fork reporting `parentSessionId`. Ordinary DSH 0.2.2-rc.4 forks carry no
+   * `parentSessionId`, so their inherited prefix is derived from the `session/end-seed { inherited: true }` marker in
+   * `readSessionEvents` rather than from the summary. An unknown or missing summary fails closed.
+   */
+  private async pageSafeForOwnership(sessionId: string): Promise<boolean> {
+    if (!this.options.sessionController.list) return false;
+    try {
+      // Real DSH 0.2.2-rc.4 `list()` ignores its request and returns every visible SessionSummary in one value.
+      const listed = await this.options.sessionController.list({}, AbortSignal.timeout(5_000));
+      const item = listed?.items?.find(i => i?.sessionId === sessionId);
+      // Legacy forks that report `parentSessionId` may predate the inherited cut marker: fail closed for them too.
+      return item !== undefined && item.parentSessionId === undefined && item.origin === undefined;
+    } catch {
+      return false;
+    }
+  }
+
+  private async hasPersistedSession(sessionId: string): Promise<boolean> {
+    if (this.options.sessions?.()?.get(sessionId) !== undefined) return true;
+    const persistence = this.options.sessionPersistence?.();
+    if (persistence) {
+      let handle: TaskSessionHandleLike | undefined;
+      try {
+        handle = await persistence.open(sessionId, "read");
+        return true;
+      } catch {
+        return false;
+      } finally {
+        await handle?.close().catch(() => undefined);
+      }
+    }
+    return false;
+  }
+
+  private async flushDurability(sessionId: string): Promise<void> {
+    const sessions = this.options.sessions?.();
+    const liveSession = sessions?.get(sessionId) ?? this.options.agents?.()?.get(sessionId)?.session;
+    if (liveSession && sessions?.flush) {
+      await sessions.flush(liveSession);
+      return;
+    }
+    const persistence = this.options.sessionPersistence?.();
+    if (persistence?.flush) {
+      await persistence.flush();
+    }
+  }
+
+  private clearLease(sessionId: string): void {
+    const existing = this.leases.get(sessionId);
+    if (!existing) return;
+    clearTimeout(existing.timer);
+    this.leases.delete(sessionId);
+  }
+
+  private armLease(sessionId: string, ttlMs: number, expiresAt: number, accountId: string, nodeId: string, epoch: number): void {
+    if (this.closed) return;
+    this.clearLease(sessionId);
+    const deadlineMono = this.monoNow() + ttlMs;
+    const timer = setTimeout(() => {
+      void this.onLeaseExpired(sessionId).catch(error => {
+        pushBounded(this.renewErrors, { at: this.diagnosticNow(), sessionId, error: error instanceof Error ? error.message : String(error) });
+        this.options.onError?.("lease-expire", sessionId, error);
+      });
+    }, Math.max(1, Math.ceil(ttlMs)));
+    timer.unref();
+    this.leases.set(sessionId, { deadlineMono, expiresAt, epoch, accountId, nodeId, timer });
+  }
+
+  /** Persist completion/closure of a settled op and clear its active execution lease (P0-2). */
+  private markOpClosedIfOpen(sessionId: string, commandId: string): void {
+    if (!this.isDbOpen()) return;
+    transaction(this.db, () => {
+      this.db.prepare("UPDATE cordis_task_ops SET closed=1 WHERE command_id=? AND closed=0").run(commandId);
+      const remainingOpen = this.db.prepare("SELECT 1 FROM cordis_task_ops WHERE session_id=? AND closed=0 LIMIT 1").get(sessionId);
+      if (!remainingOpen) {
+        this.db.prepare("UPDATE cordis_task_roots SET lease_expires=NULL WHERE session_id=?").run(sessionId);
+      }
+    });
+  }
+
+  /**
+   * Check whether a tracked session is currently idle (all recorded ops are terminal and no live agent work).
+   * P1-4 & P0-2 invariant: idle completed multi-turn sessions must never be expired by background renewal or restart.
+   */
+  private async isSessionIdle(sessionId: string): Promise<boolean> {
+    if (this.inFlightSubmits.has(sessionId) || !this.isDbOpen()) return false;
+    const agent = this.options.agents?.()?.get(sessionId);
+    const ops = this.db.prepare("SELECT * FROM cordis_task_ops WHERE session_id=? ORDER BY rowid DESC").all(sessionId) as unknown as OpRow[];
+    if (!ops.length) return true;
+    const opReqIds = new Set(ops.map(o => o.request_id));
+    if (agent) {
+      const pending = [...agent.inbox.nextTurn, ...agent.inbox.nextStep];
+      if (pending.some(m => m?.source?.rpcId && opReqIds.has(m.source.rpcId))) return false;
+    }
+    // R4 N4-1: decide from the latest Bot op, never from `agent.status`. A running agent may be executing a turn the
+    // owner started after the Bot turn ended; that must not keep the Bot lease alive or be cancelled as Bot work.
+    const latest = ops[0]!;
+    if (latest.closed === 1) return true;
+    const journalPhase = (this.db.prepare("SELECT json_extract(receipt,'$.phase') AS phase FROM task_commands WHERE command_id=?").get(latest.command_id) as { phase?: string } | undefined)?.phase;
+    if (journalPhase && TERMINAL_PHASES.has(journalPhase)) {
+      this.markOpClosedIfOpen(sessionId, latest.command_id);
+      return true;
+    }
+    const snapshot = await this.readSessionEvents(sessionId);
+    if (!snapshot) return false;
+    const trace = inspectCordisTaskEvents(snapshot.events, latest.request_id, latest.text_digest, snapshot.inheritedEventCount);
+    if (TERMINAL_PHASES.has(trace.status)) {
+      this.markOpClosedIfOpen(sessionId, latest.command_id);
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * Synchronously abort any in-flight `prompt()` and persist the durable tombstone/withdrawn mark
+   * WITHOUT waiting for `withSessionLock` (P1-2: eliminates 20 s abort lag & head-of-line blocking).
+   */
+  private markTerminatedImmediate(
+    sessionId: string,
+    accountId: string,
+    nodeId: string,
+    reason: "withdrawn" | "expired",
+  ): void {
+    this.clearLease(sessionId);
+    const inFlight = this.inFlightSubmits.get(sessionId);
+    if (inFlight) inFlight.abort(new BridgeError("permission/denied"));
+    if (!this.isDbOpen()) return;
+    transaction(this.db, () => {
+      this.db.prepare(
+        "INSERT INTO cordis_task_tombstones(session_id,account_id,node_id,reason,created_at) VALUES(?,?,?,?,?) ON CONFLICT(session_id) DO NOTHING",
+      ).run(sessionId, accountId, nodeId, reason, this.diagnosticNow());
+      if (reason === "expired") {
+        this.db.prepare(
+          "UPDATE cordis_task_roots SET expired=1, withdrawn=1, lease_expires=NULL, interrupted=coalesce(interrupted,'expired') WHERE session_id=?",
+        ).run(sessionId);
+      } else {
+        this.db.prepare(
+          "UPDATE cordis_task_roots SET withdrawn=1, lease_expires=NULL, interrupted=coalesce(interrupted,'withdrawn') WHERE session_id=?",
+        ).run(sessionId);
+      }
+    });
+  }
+
+  private leaseEntryExpired(entry: ActiveLease): boolean {
+    const clock = this.trustedTime();
+    return this.monoNow() >= entry.deadlineMono || (clock.trusted && clock.now >= entry.expiresAt);
+  }
+
+  private async onLeaseExpired(sessionId: string): Promise<void> {
+    if (this.closed) return;
+    const entry = this.leases.get(sessionId);
+    if (!entry) return;
+    if (!this.leaseEntryExpired(entry)) {
+      const clock = this.trustedTime();
+      const rem = clock.trusted
+        ? Math.min(entry.deadlineMono - this.monoNow(), entry.expiresAt - clock.now)
+        : entry.deadlineMono - this.monoNow();
+      if (rem > 0) {
+        this.armLease(sessionId, rem, entry.expiresAt, entry.accountId, entry.nodeId, entry.epoch);
+        return;
+      }
+    }
+    // P1-2: if a prompt() is currently hung in-flight while the lease expired, abort & tombstone immediately before locking!
+    if (this.inFlightSubmits.has(sessionId)) {
+      this.markTerminatedImmediate(sessionId, entry.accountId, entry.nodeId, "expired");
+    }
+    await this.withSessionLock(sessionId, async () => {
+      if (this.closed) return;
+      if (!this.getTombstone(sessionId)) {
+        // R2 N-3: renewLeases may have re-armed (or cleared) this lease while we waited for the lock.
+        if (this.leases.get(sessionId) !== entry || !this.leaseEntryExpired(entry)) return;
+        if (await this.isSessionIdle(sessionId)) {
+          this.clearLease(sessionId);
+          return;
+        }
+      }
+      await this.terminateSessionUnlocked(sessionId, entry.accountId, entry.nodeId, "expired");
+    });
+  }
+
+
+  /** The grant epoch this session was authorized under (root first, then binding). */
+  private expectedEpoch(sessionId: string): { accountId: string; nodeId: string; epoch: number } | undefined {
+    const root = this.getRoot(sessionId);
+    if (root) return { accountId: root.account_id, nodeId: root.node_id, epoch: root.grant_epoch };
+    const binding = this.getBindingBySession(sessionId);
+    return binding ? { accountId: binding.account_id, nodeId: binding.node_id, epoch: binding.grant_epoch } : undefined;
+  }
+
+  /**
+   * Tombstone a root in SQLite and cancel any live DSH Agent / pending inbox items.
+   * Safe to invoke both before delivery (pre-delivery tombstone) and during an active turn.
+   */
+  private async terminateSessionUnlocked(
+    sessionId: string,
+    accountId: string,
+    nodeId: string,
+    reason: "withdrawn" | "expired",
+  ): Promise<void> {
+    this.markTerminatedImmediate(sessionId, accountId, nodeId, reason);
+    try {
+      await this.stopLiveSession(sessionId);
+      this.pendingWithdrawals.delete(sessionId);
+    } catch (error) {
+      this.pendingWithdrawals.add(sessionId);
+      throw error;
+    }
+  }
+
+  /**
+   * N5-3: true unless every open Bot op is terminal or still queued in the session log. Missing or corrupted traces and
+   * an unreadable log count as running, so a Bot turn is never left running (fail-closed toward stopping Bot work).
+   */
+  private async latestBotTurnRunning(sessionId: string): Promise<boolean> {
+    if (!this.isDbOpen()) return true;
+    const open = (this.db.prepare("SELECT * FROM cordis_task_ops WHERE session_id=? AND closed=0 ORDER BY rowid DESC").all(sessionId) as unknown as OpRow[])
+      .filter(op => {
+        const phase = (this.db.prepare("SELECT json_extract(receipt,'$.phase') AS phase FROM task_commands WHERE command_id=?").get(op.command_id) as { phase?: string } | undefined)?.phase;
+        return !(phase && TERMINAL_PHASES.has(phase));
+      });
+    if (!open.length) return false;
+    const snapshot = await this.readSessionEvents(sessionId);
+    if (!snapshot) return true;
+    // Only a terminal or still-queued trace proves the Bot is not running. A missing trace with no matched message and
+    // no in-flight submit means the Bot input never reached the live log (for example a failed prompt), so it is not
+    // running either. Any other missing or corrupted evidence counts as running.
+    const submitting = this.inFlightSubmits.has(sessionId);
+    const live = !!(this.options.sessions?.()?.get(sessionId)?.snapshotEvents ?? this.options.agents?.()?.get(sessionId)?.session?.snapshotEvents);
+    return open.some(op => {
+      const trace = inspectCordisTaskEvents(snapshot.events, op.request_id, op.text_digest, snapshot.inheritedEventCount);
+      if (TERMINAL_PHASES.has(trace.status) || trace.status === "queued") return false;
+      if (trace.status === "missing" && trace.messageId === undefined && !submitting && live) return false;
+      return true;
+    });
+  }
+
+  private async stopLiveSession(sessionId: string): Promise<void> {
+    const ops = this.isDbOpen()
+      ? (this.db.prepare("SELECT request_id FROM cordis_task_ops WHERE session_id=?").all(sessionId) as Array<{ request_id: string }>)
+      : [];
+    const trackedReqIds = new Set(ops.map(r => r.request_id));
+    // P1-1: When `options.agents` is supplied (all real DSH hosts), only cancel if a live in-process Agent exists;
+    // cold/unattached sessions have no live driver and must NOT invoke `sessionController.cancel` (which throws `session/not-found`).
+    if (this.options.agents !== undefined) {
+      const registry = this.options.agents();
+      if (registry) {
+        const agent = registry.get(sessionId);
+        if (!agent) return;
+        for (const msg of [...agent.inbox.nextTurn, ...agent.inbox.nextStep]) {
+          if (msg?.source?.rpcId && trackedReqIds.has(msg.source.rpcId)) {
+            agent.inbox.remove(msg.id);
+          }
+        }
+        // R2 N-8: only the Bot-tracked inbox items were removed above; keep the owner's own queued prompts.
+        // Real DSH `Agent.cancel` aborts the active phase regardless of `keepInbox`, so cancel only when that phase is
+        // the Bot's own turn (N5-3). The owner's running turn is never aborted to stop queued Bot input.
+        // N5-3: decide only after the Bot inputs are gone, so one taken out by DSH meanwhile is seen as running.
+        const botTurnRunning = await this.latestBotTurnRunning(sessionId);
+        if (!botTurnRunning) {
+          await this.flushDurability(sessionId);
+          return;
+        }
+        agent.cancel({ kind: "user" }, { keepInbox: true });
+        if (typeof agent.whenIdle === "function") {
+          let drainTimer: NodeJS.Timeout | undefined;
+          try {
+            await Promise.race([
+              agent.whenIdle().catch(() => undefined),
+              new Promise<void>(resolve => {
+                drainTimer = setTimeout(resolve, CANCEL_IDLE_DRAIN_MS);
+                drainTimer.unref();
+              }),
+            ]);
+          } finally {
+            clearTimeout(drainTimer);
+          }
+        }
+        await this.flushDurability(sessionId);
+        return;
+      }
+    }
+    if (this.options.sessionController.cancel) {
+      try {
+        await this.options.sessionController.cancel({ sessionId });
+      } catch (error) {
+        if (!isSessionNotFoundError(error)) throw error;
+      }
+    }
+  }
+
+  /**
+   * R11: while recovery is deferred by a fence, a Bot turn that survived a Bridge restart in the same DSH process would
+   * otherwise run without any execution lease. Arm a lease for every live, unstopped root that still has an open Bot op
+   * and no lease: what is left of the persisted lease when time is trusted, else one full monotonic window. It never
+   * extends an existing lease; on expiry the normal idle check decides. A Bridge that stops and never restarts leaves
+   * such a turn unbounded, as in R9.
+   */
+  private armDeferredLeases(): void {
+    if (this.closed || !this.isDbOpen()) return;
+    const registry = this.options.agents?.();
+    const sessions = this.options.sessions?.();
+    const rows = this.db.prepare(
+      `SELECT r.session_id, r.account_id, r.node_id, r.grant_epoch, r.lease_expires, max(o.expires_at) AS expires_at FROM cordis_task_roots r
+       JOIN cordis_task_ops o ON o.session_id=r.session_id AND o.closed=0
+       LEFT JOIN cordis_task_tombstones t ON t.session_id=r.session_id
+       WHERE r.withdrawn=0 AND r.expired=0 AND r.failed=0 AND t.session_id IS NULL GROUP BY r.session_id`,
+    ).all() as Array<{ session_id: string; account_id: string; node_id: string; grant_epoch: number; lease_expires: number | null; expires_at: number }>;
+    const clock = this.trustedTime();
+    for (const row of rows) {
+      if (this.leases.has(row.session_id)) continue;
+      // Only a session that is live in this DSH process can still be running. A cold root left by a crash is not
+      // touched here; recovery closes it natively once authority is back.
+      const live = registry ? registry.get(row.session_id) !== undefined : sessions?.get(row.session_id) !== undefined;
+      if (!live) continue;
+      // With trusted time, keep what is left of the persisted lease; an already elapsed lease ends at once.
+      let ttl = this.leaseWindowMs;
+      if (clock.trusted && typeof row.lease_expires === "number") ttl = Math.min(ttl, Math.max(1, row.lease_expires - clock.now));
+      this.armLease(row.session_id, ttl, row.expires_at, row.account_id, row.node_id, row.grant_epoch);
+    }
+  }
+
+
+  /**
+   * Startup crash recovery (U1 + P0-05 + V-2 per-root isolation + V-8 revoked/expired never write logs).
+   * Must succeed under valid authority and trusted time before accepting `/mobile/bot-v2` requests (P0-1).
+   */
+  async recover(): Promise<CordisRecoveryEntry[]> {
+    if (this.closed || !this.isDbOpen()) return [];
+    if (this.recovering) return [];
+    // P0-1: Never run cold-root grant/expiry decisions while authority is unloaded/halted or trusted time is unavailable.
+    // Deferring leaves `this.recovered === false` (fail-closed on `/mobile/bot-v2`) without mass-tombstoning healthy roots.
+    if (!this.isAuthorityReady() || !this.trustedTime().trusted) {
+      this.armDeferredLeases();
+      return [];
+    }
+    this.recovering = true;
+    const report: CordisRecoveryEntry[] = [];
+    let incompleteAuthority = false;
+    try {
+      const roots = this.db.prepare("SELECT session_id FROM cordis_task_roots ORDER BY session_id").all() as Array<{ session_id: string }>;
+
+      for (const { session_id: sessionId } of roots) {
+        if (!this.isDbOpen()) break;
+        this.unrecoveredRoots.delete(sessionId);
+        const entry = await this.withSessionLock(sessionId, async (): Promise<CordisRecoveryEntry | undefined> => {
+          try {
+            if (!this.isDbOpen()) return undefined;
+            let root = this.getRoot(sessionId);
+            if (!root || root.instance === this.instance) return undefined;
+
+            const clock = this.trustedTime();
+            if (!clock.trusted || !this.isAuthorityReady()) {
+              incompleteAuthority = true;
+              return { sessionId, closed: false, reason: "authority-unready" };
+            }
+            // R2 N-1: a temporarily fenced grant (e.g. a pending restriction) defers this root; it is never tombstoned.
+            const grantMatch = this.grantMatch(root.account_id, root.node_id, root.grant_epoch);
+            if (grantMatch === "unavailable") {
+              incompleteAuthority = true;
+              return { sessionId, closed: false, reason: "authority-unready" };
+            }
+            const grantChanged = grantMatch === "changed";
+            const latestOp = this.db.prepare(
+              "SELECT * FROM cordis_task_ops WHERE session_id=? ORDER BY rowid DESC LIMIT 1",
+            ).get(sessionId) as unknown as OpRow | undefined;
+
+            // Live in-process agent (e.g. plugin reload without DSH exit): never open persistence for write.
+            const liveAgent = this.options.agents?.()?.get(sessionId);
+            if (liveAgent) {
+              const tomb = this.getTombstone(sessionId);
+              const stopped = this.rootStoppedReason(root) ?? tomb?.reason ?? (grantChanged ? "withdrawn" : null);
+              if (stopped) {
+                await this.terminateSessionUnlocked(sessionId, root.account_id, root.node_id, stopped === "expired" ? "expired" : "withdrawn");
+                return { sessionId, commandId: latestOp?.command_id, closed: false, reason: stopped };
+              }
+              if (latestOp && !latestOp.closed && !(await this.isSessionIdle(sessionId))) {
+                const ttl = this.leaseTtlMs(latestOp.expires_at);
+                if (ttl === null) {
+                  await this.terminateSessionUnlocked(sessionId, root.account_id, root.node_id, "expired");
+                  return { sessionId, commandId: latestOp.command_id, closed: false, reason: "expired" };
+                }
+                if (!this.isDbOpen()) return undefined;
+                transaction(this.db, () => {
+                  this.db.prepare("UPDATE cordis_task_roots SET instance=?, lease_expires=? WHERE session_id=?")
+                    .run(this.instance, clock.now + ttl, sessionId);
+                });
+                this.armLease(sessionId, ttl, latestOp.expires_at, root.account_id, root.node_id, root.grant_epoch);
+              } else if (this.isDbOpen()) {
+                transaction(this.db, () => {
+                  this.db.prepare("UPDATE cordis_task_roots SET instance=?, lease_expires=NULL WHERE session_id=?").run(this.instance, sessionId);
+                });
+              }
+              return undefined;
+            }
+
+            if (!latestOp || latestOp.closed === 1) {
+              if (grantChanged && !this.rootStoppedReason(root)) {
+                await this.terminateSessionUnlocked(sessionId, root.account_id, root.node_id, "withdrawn");
+              } else if (!this.rootStoppedReason(root) && this.isDbOpen()) {
+                transaction(this.db, () => {
+                  this.db.prepare("UPDATE cordis_task_roots SET instance=?, lease_expires=NULL WHERE session_id=?").run(this.instance, sessionId);
+                });
+              }
+              return undefined;
+            }
+
+            // P0-2 + R2 N-2: before judging a stale 35 s `lease_expires` or an elapsed `op.expires_at` on a cold root
+            // with `closed = 0`, inspect the session log read-only. A turn that already reached `completed` is closed in
+            // SQLite only (zero log writes, preserving V-8), so Turn N+1 with fresh authorization stays resumable.
+            const preTomb = this.getTombstone(sessionId);
+            if (!this.rootStoppedReason(root) && !preTomb && !grantChanged) {
+              const roSnap = await this.readSessionEvents(sessionId);
+              if (roSnap) {
+                const roTrace = inspectCordisTaskEvents(roSnap.events, latestOp.request_id, latestOp.text_digest, roSnap.inheritedEventCount);
+                if (roTrace.status === "completed") {
+                  if (!this.isDbOpen()) return undefined;
+                  transaction(this.db, () => {
+                    this.db.prepare("UPDATE cordis_task_ops SET closed=1 WHERE command_id=?").run(latestOp.command_id);
+                    this.db.prepare("UPDATE cordis_task_roots SET instance=?, lease_expires=NULL WHERE session_id=?").run(this.instance, sessionId);
+                  });
+                  return undefined;
+                }
+              }
+            }
+
+            // Cold root with an unclosed command: check withdrawn/expired/revoked BEFORE opening persistence for write.
+            const tomb = this.getTombstone(sessionId);
+            if (grantChanged && !root.withdrawn) {
+              transaction(this.db, () => {
+                this.db.prepare("UPDATE cordis_task_roots SET withdrawn=1, lease_expires=NULL, interrupted=coalesce(interrupted,'withdrawn') WHERE session_id=?").run(sessionId);
+                this.db.prepare("INSERT INTO cordis_task_tombstones(session_id,account_id,node_id,reason,created_at) VALUES(?,?,?,?,?) ON CONFLICT(session_id) DO NOTHING")
+                  .run(sessionId, root!.account_id, root!.node_id, "withdrawn", clock.now);
+              });
+            } else if (!this.rootStoppedReason(root) && !(clock.now < this.effectiveDeadline(root, latestOp.expires_at))) {
+              transaction(this.db, () => {
+                this.db.prepare("UPDATE cordis_task_roots SET expired=1, withdrawn=1, lease_expires=NULL, interrupted=coalesce(interrupted,'expired') WHERE session_id=?").run(sessionId);
+                this.db.prepare("INSERT INTO cordis_task_tombstones(session_id,account_id,node_id,reason,created_at) VALUES(?,?,?,?,?) ON CONFLICT(session_id) DO NOTHING")
+                  .run(sessionId, root!.account_id, root!.node_id, "expired", clock.now);
+              });
+            }
+
+            root = this.getRoot(sessionId)!;
+            const stopReason = this.rootStoppedReason(root) ?? tomb?.reason ?? null;
+            if (stopReason) {
+              transaction(this.db, () => {
+                this.db.prepare("UPDATE cordis_task_roots SET interrupted=coalesce(interrupted,?) WHERE session_id=?").run(stopReason, sessionId);
+              });
+              return { sessionId, commandId: latestOp.command_id, closed: false, reason: stopReason };
+            }
+
+            const persistence = this.options.sessionPersistence?.();
+            if (!persistence) {
+              this.unrecoveredRoots.add(sessionId);
+              return { sessionId, commandId: latestOp.command_id, closed: false, reason: "no-persistence" };
+            }
+
+            let handle: TaskSessionHandleLike;
+            try {
+              handle = await persistence.open(sessionId, "write");
+            } catch (error) {
+              if (isAlreadyOwnedError(error)) {
+                this.unrecoveredRoots.add(sessionId);
+                return { sessionId, commandId: latestOp.command_id, closed: false, reason: "already-owned" };
+              }
+              throw error;
+            }
+
+            try {
+              const { events } = await handle.read(0);
+              if (!this.isDbOpen()) return undefined;
+              const inherited = handle.inheritedEventCount ?? 0;
+              const trace = inspectCordisTaskEvents(events, latestOp.request_id, latestOp.text_digest, inherited);
+
+              if (trace.status === "corrupted") {
+                transaction(this.db, () => {
+                  this.db.prepare("UPDATE cordis_task_roots SET failed=1, lease_expires=NULL, interrupted='mismatch' WHERE session_id=?").run(sessionId);
+                  this.db.prepare("INSERT INTO cordis_task_tombstones(session_id,account_id,node_id,reason,created_at) VALUES(?,?,?,?,?) ON CONFLICT(session_id) DO NOTHING")
+                    .run(sessionId, root!.account_id, root!.node_id, "recover-error", clock.now);
+                });
+                return { sessionId, commandId: latestOp.command_id, closed: false, reason: "mismatch" };
+              }
+
+              if (TERMINAL_PHASES.has(trace.status)) {
+                const priorClosure = latestOp.closure ? (JSON.parse(latestOp.closure) as CordisSessionEventLike[]) : null;
+                if (priorClosure && priorClosure.length > 0 && isDeepStrictEqual(events.slice(-priorClosure.length), priorClosure)) {
+                  transaction(this.db, () => {
+                    this.db.prepare("UPDATE cordis_task_ops SET closed=1 WHERE command_id=?").run(latestOp.command_id);
+                    this.db.prepare("UPDATE cordis_task_roots SET lease_expires=NULL, interrupted=coalesce(interrupted,'crash-closed') WHERE session_id=?").run(sessionId);
+                  });
+                  const phase = trace.status === "cancelled" ? "cancelled" : "failed";
+                  return {
+                    sessionId,
+                    commandId: latestOp.command_id,
+                    closed: true,
+                    phase,
+                    ...(trace.turnId ? { turnId: trace.turnId } : {}),
+                    sourceSeq: trace.sourceSeq,
+                  };
+                }
+                if (trace.status === "completed") {
+                  transaction(this.db, () => {
+                    this.db.prepare("UPDATE cordis_task_ops SET closed=1 WHERE command_id=?").run(latestOp.command_id);
+                    this.db.prepare("UPDATE cordis_task_roots SET instance=?, lease_expires=NULL WHERE session_id=?").run(this.instance, sessionId);
+                  });
+                  return undefined;
+                }
+                transaction(this.db, () => {
+                  this.db.prepare("UPDATE cordis_task_ops SET closed=1 WHERE command_id=?").run(latestOp.command_id);
+                  this.db.prepare("UPDATE cordis_task_roots SET lease_expires=NULL WHERE session_id=?").run(sessionId);
+                });
+                return undefined;
+              }
+
+              if (trace.status === "missing") {
+                return { sessionId, commandId: latestOp.command_id, closed: false, reason: "missing" };
+              }
+
+              // Build deterministic native closer plan for `running` (P0-05) or `queued` (U1).
+              let plan: CordisSessionEventLike[] | null = null;
+              let finalPhase: "failed" | "cancelled";
+              let finalTurnId: string | undefined;
+
+              if (trace.status === "running") {
+                const closers = buildInterruptedTurnClosers(events);
+                const end = closers.at(-1);
+                if (end?.type === "turn/end" && String(end.data.turn) === trace.turnId && (end.data.reason as { kind?: unknown })?.kind === "interrupted") {
+                  plan = closers;
+                  finalPhase = "failed";
+                  finalTurnId = trace.turnId;
+                } else {
+                  return { sessionId, commandId: latestOp.command_id, closed: false, reason: "unsupported" };
+                }
+              } else {
+                const closers = buildCanceledInboxClosers(events, latestOp.request_id, latestOp.text_digest, inherited);
+                if (!closers) {
+                  return { sessionId, commandId: latestOp.command_id, closed: false, reason: "unsupported" };
+                }
+                plan = closers;
+                finalPhase = "cancelled";
+                finalTurnId = undefined;
+              }
+
+              const usable = (): string | null => {
+                if (!this.isDbOpen()) return "closed";
+                const nowSample = this.trustedTime();
+                // R2 N-1: a temporary fence defers (never writes a closer and never tombstones).
+                if (!nowSample.trusted || !this.isAuthorityReady()) return "deferred";
+                const cur = this.getRoot(sessionId);
+                const curTomb = this.getTombstone(sessionId);
+                if (curTomb) return curTomb.reason;
+                const stopped = this.rootStoppedReason(cur);
+                if (stopped) return stopped;
+                const match = this.grantMatch(root!.account_id, root!.node_id, root!.grant_epoch);
+                if (match === "unavailable") return "deferred";
+                if (match === "changed") return "withdrawn";
+                if (!(nowSample.now < this.effectiveDeadline(cur, latestOp.expires_at))) return "expired";
+                return null;
+              };
+
+              const priorPlan = latestOp.closure ? (JSON.parse(latestOp.closure) as CordisSessionEventLike[]) : null;
+              if (priorPlan && !isDeepStrictEqual(priorPlan, plan)) {
+                return { sessionId, commandId: latestOp.command_id, closed: false, reason: "mismatch" };
+              }
+
+              if (!priorPlan) {
+                const halted = usable();
+                if (halted) {
+                  if (halted === "deferred") {
+                    incompleteAuthority = true;
+                    return { sessionId, commandId: latestOp.command_id, closed: false, reason: "authority-unready" };
+                  }
+                  if (halted !== "closed") {
+                    await this.terminateSessionUnlocked(sessionId, root.account_id, root.node_id, halted === "expired" ? "expired" : "withdrawn");
+                  }
+                  return { sessionId, commandId: latestOp.command_id, closed: false, reason: halted };
+                }
+                transaction(this.db, () => {
+                  const res = this.db.prepare("UPDATE cordis_task_ops SET closure=? WHERE command_id=? AND closed=0 AND closure IS NULL")
+                    .run(JSON.stringify(plan), latestOp.command_id);
+                  if (res.changes !== 1) throw new Error("failed to persist recovery intent");
+                });
+                await this.options.onRecoverStep?.("recover.intent", sessionId);
+              }
+
+              // V-8: recheck authorization, trusted clock & expiry after persisting intent and before touching the physical log.
+              const haltedAfterIntent = usable();
+              if (haltedAfterIntent) {
+                if (haltedAfterIntent === "deferred") {
+                  // The persisted intent is idempotent: the next recovery pass re-validates and appends it.
+                  incompleteAuthority = true;
+                  return { sessionId, commandId: latestOp.command_id, closed: false, reason: "authority-unready" };
+                }
+                if (haltedAfterIntent !== "closed") {
+                  await this.terminateSessionUnlocked(sessionId, root.account_id, root.node_id, haltedAfterIntent === "expired" ? "expired" : "withdrawn");
+                }
+                return { sessionId, commandId: latestOp.command_id, closed: false, reason: haltedAfterIntent };
+              }
+
+              await handle.append(plan);
+              await handle.flush();
+              await this.options.onRecoverStep?.("recover.physical", sessionId);
+
+              if (!this.isDbOpen()) return undefined;
+              transaction(this.db, () => {
+                this.db.prepare("UPDATE cordis_task_ops SET closed=1 WHERE command_id=?").run(latestOp.command_id);
+                this.db.prepare("UPDATE cordis_task_roots SET lease_expires=NULL, interrupted=coalesce(interrupted,'crash-closed') WHERE session_id=?").run(sessionId);
+              });
+
+              const finalSeq = plan.at(-1)!.seq;
+              return {
+                sessionId,
+                commandId: latestOp.command_id,
+                closed: true,
+                phase: finalPhase,
+                ...(finalTurnId ? { turnId: finalTurnId } : {}),
+                sourceSeq: finalSeq,
+              };
+            } finally {
+              await handle.close();
+            }
+          } catch (error) {
+            // V-2: per-root error isolation — mark only the damaged root failed/tombstoned so healthy roots keep running.
+            const msg = error instanceof Error ? error.message : String(error);
+            if (this.isDbOpen()) {
+              try {
+                const cur = this.getRoot(sessionId);
+                transaction(this.db, () => {
+                  this.db.prepare("UPDATE cordis_task_roots SET failed=1, lease_expires=NULL, interrupted=coalesce(interrupted,'recover-error') WHERE session_id=?").run(sessionId);
+                  if (cur) {
+                    this.db.prepare("INSERT INTO cordis_task_tombstones(session_id,account_id,node_id,reason,created_at) VALUES(?,?,?,?,?) ON CONFLICT(session_id) DO NOTHING")
+                      .run(sessionId, cur.account_id, cur.node_id, "recover-error", this.diagnosticNow());
+                  }
+                });
+              } catch {
+                // Best-effort fail-closed mark.
+              }
+            }
+            return { sessionId, closed: false, reason: "recover-error", error: msg };
+          }
+        });
+
+        if (entry) report.push(entry);
+        if (incompleteAuthority) break;
+      }
+
+      // R2 N-9 / R3 N3-2: surface skipped roots once per state change and retry them with exponential backoff.
+      const skippedNow = [...this.unrecoveredRoots].sort();
+      const skippedKey = skippedNow.join("\n");
+      if (skippedKey !== this.lastSkippedKey) {
+        for (const sessionId of skippedNow) {
+          if (!this.lastSkipped.has(sessionId)) {
+            this.options.onError?.("recover-skipped", sessionId, new Error("root awaiting persistence or ownership"));
+          }
+        }
+        this.lastSkipped = new Set(skippedNow);
+        this.lastSkippedKey = skippedKey;
+      }
+      if (skippedNow.length > 0) {
+        const mono = this.monoNow();
+        this.unrecoveredRetryAt = mono + this.unrecoveredBackoffMs;
+        this.unrecoveredBackoffMs = Math.min(this.unrecoveredBackoffMs * 2, UNRECOVERED_RETRY_MAX_MS);
+      } else {
+        this.unrecoveredBackoffMs = UNRECOVERED_RETRY_INITIAL_MS;
+        this.unrecoveredRetryAt = 0;
+      }
+      if (!incompleteAuthority && this.isDbOpen() && this.isAuthorityReady() && this.trustedTime().trusted) {
+        this.recovered = true;
+      } else {
+        this.armDeferredLeases();
+      }
+      return report;
+    } finally {
+      this.recovering = false;
+    }
+  }
+
+  /**
+   * Reconcile all tracked roots and bindings against current applied grants.
+   * Immediately writes tombstones and aborts in-flight submits before concurrently canceling live DSH Agents (P1-2).
+   */
+  async reconcileGrants(): Promise<{ confirmed: string[]; failed: Array<{ sessionId: string; error: string }> }> {
+    if (!this.isDbOpen()) return { confirmed: [], failed: [] };
+    // R2 N-1: a DEFINITE revocation (committed in-window policy without the matching grant) tombstones the root.
+    // R11: a TEMPORARY fence (pending restriction, trust halt, unloaded authority, untrusted time) takes no active
+    // step here. New work is refused by `authorize()` and the grant checks, `renewLeases` stops renewing, and live
+    // Bot work ends when its 35 s monotonic execution lease runs out. No tombstone, suspension set or stop retry.
+    const withdraw = new Map<string, { accountId: string; nodeId: string }>();
+    const classify = (sessionId: string, accountId: string, nodeId: string, epoch: number) => {
+      if (withdraw.has(sessionId)) return;
+      if (this.grantMatch(accountId, nodeId, epoch) === "changed") withdraw.set(sessionId, { accountId, nodeId });
+    };
+
+    if (this.isAuthorityReady() && this.trustedTime().trusted) {
+      const activeRoots = this.db.prepare(
+        "SELECT session_id, account_id, node_id, grant_epoch FROM cordis_task_roots WHERE withdrawn=0 AND expired=0",
+      ).all() as Array<{ session_id: string; account_id: string; node_id: string; grant_epoch: number }>;
+      for (const r of activeRoots) classify(r.session_id, r.account_id, r.node_id, r.grant_epoch);
+
+      const activeBindings = this.db.prepare(
+        "SELECT b.session_id, b.account_id, b.node_id, b.grant_epoch FROM cordis_task_bindings b LEFT JOIN cordis_task_tombstones t ON b.session_id=t.session_id WHERE t.session_id IS NULL",
+      ).all() as Array<{ session_id: string; account_id: string; node_id: string; grant_epoch: number }>;
+      for (const b of activeBindings) classify(b.session_id, b.account_id, b.node_id, b.grant_epoch);
+    }
+
+    for (const sessionId of this.pendingWithdrawals) {
+      if (withdraw.has(sessionId)) continue;
+      const expected = this.expectedEpoch(sessionId);
+      if (expected) withdraw.set(sessionId, { accountId: expected.accountId, nodeId: expected.nodeId });
+    }
+
+    // Phase 1 (P1-2 + R2 N-7): definite revocations are tombstoned and their in-flight prompts aborted synchronously.
+    // Each target is isolated so one SQLite failure never skips the remaining targets; a failed write is retried.
+    const failed: Array<{ sessionId: string; error: string }> = [];
+    for (const [sessionId, { accountId, nodeId }] of withdraw) {
+      try {
+        this.markTerminatedImmediate(sessionId, accountId, nodeId, "withdrawn");
+      } catch (error) {
+        this.inFlightSubmits.get(sessionId)?.abort(new BridgeError("permission/denied"));
+        this.pendingWithdrawals.add(sessionId);
+        const msg = error instanceof Error ? error.message : String(error);
+        pushBounded(this.retryErrors, { at: this.diagnosticNow(), sessionId, error: msg });
+        this.options.onError?.("withdraw-mark", sessionId, error);
+      }
+    }
+
+    // Phase 2 (P1-2): concurrently stop live Bot work so a slow session never head-of-line blocks others.
+    const confirmed: string[] = [];
+    await Promise.allSettled([...withdraw.keys()].map(sessionId => this.withSessionLock(sessionId, async () => {
+      try {
+        await this.stopLiveSession(sessionId);
+        if (this.getTombstone(sessionId)) {
+          this.pendingWithdrawals.delete(sessionId);
+          confirmed.push(sessionId);
+        }
+      } catch (error) {
+        this.pendingWithdrawals.add(sessionId);
+        const msg = error instanceof Error ? error.message : String(error);
+        pushBounded(this.retryErrors, { at: this.diagnosticNow(), sessionId, error: msg });
+        this.options.onError?.("withdraw-retry", sessionId, error);
+        failed.push({ sessionId, error: msg });
+      }
+    })));
+
+    confirmed.sort();
+    failed.sort((a, b) => a.sessionId.localeCompare(b.sessionId));
+    return { confirmed, failed };
+  }
+
+  /**
+   * Renew monotonic execution leases for active sessions while control-plane poll freshness,
+   * trusted clock, and exact grant hold. Skips idle completed multi-turn sessions (P1-4 & P0-2).
+   */
+  async renewLeases(): Promise<{
+    renewed: Array<{ sessionId: string; leaseTtlMs: number }>;
+    skipped: Array<{ sessionId: string; reason: string }>;
+    expired: string[];
+  }> {
+    const renewed: Array<{ sessionId: string; leaseTtlMs: number }> = [];
+    const skipped: Array<{ sessionId: string; reason: string }> = [];
+    const expired: string[] = [];
+
+    if (!this.isDbOpen()) return { renewed, skipped, expired };
+
+    // P0-1: Retry deferred startup recovery automatically once authority + trusted time become ready.
+    // R2 N-9 / R3 N3-2: also retry roots that were skipped for missing persistence or foreign ownership, with backoff.
+    const unrecoveredDue = this.unrecoveredRoots.size > 0 && this.monoNow() >= this.unrecoveredRetryAt;
+    if ((!this.recovered || unrecoveredDue) && this.isAuthorityReady() && this.trustedTime().trusted) {
+      await this.recover().catch(error => {
+        pushBounded(this.renewErrors, { at: this.diagnosticNow(), sessionId: null, error: error instanceof Error ? error.message : String(error) });
+        this.options.onError?.("deferred-recover", null, error);
+      });
+    }
+
+    const entries = [...this.leases.entries()];
+    // Pre-check definite revocations synchronously so a hung prompt() on Session A never blocks Session B (P1-2).
+    // R11: a temporary fence is not handled here at all; the lease is simply not renewed (see the locked phase).
+    // R4 N4-3: remember which sessions THIS pass withdrew, so the locked phase stops only those, once.
+    const stoppedHere = new Set<string>();
+    for (const [sessionId, entry] of entries) {
+      if (this.grantMatch(entry.accountId, entry.nodeId, entry.epoch) !== "changed") continue;
+      try {
+        this.markTerminatedImmediate(sessionId, entry.accountId, entry.nodeId, "withdrawn");
+        stoppedHere.add(sessionId);
+      } catch (error) {
+        this.inFlightSubmits.get(sessionId)?.abort(new BridgeError("permission/denied"));
+        this.clearLease(sessionId);
+        this.pendingWithdrawals.add(sessionId);
+        pushBounded(this.renewErrors, { at: this.diagnosticNow(), sessionId, error: error instanceof Error ? error.message : String(error) });
+      }
+    }
+
+    await Promise.allSettled(entries.map(async ([sessionId]) => {
+      await this.withSessionLock(sessionId, async () => {
+        if (!this.isDbOpen()) return;
+        const current = this.leases.get(sessionId);
+        const root = this.getRoot(sessionId);
+        if (!current) {
+          // The pre-check above withdrew this session: stop its live Bot work once (R4 N4-3: only when this pass
+          // did it, never a session another pass already stopped).
+          if (stoppedHere.has(sessionId)) {
+            try {
+              await this.stopLiveSession(sessionId);
+            } catch {
+              this.pendingWithdrawals.add(sessionId);
+            }
+            skipped.push({ sessionId, reason: "grant-changed" });
+          }
+          return;
+        }
+        if (!root || this.rootStoppedReason(root) || this.getTombstone(sessionId)) {
+          this.clearLease(sessionId);
+          skipped.push({ sessionId, reason: "stopped" });
+          return;
+        }
+        if (await this.isSessionIdle(sessionId)) {
+          this.clearLease(sessionId);
+          skipped.push({ sessionId, reason: "idle" });
+          return;
+        }
+        const match = this.grantMatch(current.accountId, current.nodeId, current.epoch);
+        if (match === "changed") {
+          await this.terminateSessionUnlocked(sessionId, current.accountId, current.nodeId, "withdrawn").catch(() => undefined);
+          skipped.push({ sessionId, reason: "grant-changed" });
+          return;
+        }
+        if (match === "unavailable") {
+          // R11: temporary fence. Do not renew; the armed lease timer ends live Bot work at its deadline.
+          skipped.push({ sessionId, reason: "authority-unavailable" });
+          return;
+        }
+        const clock = this.trustedTime();
+        const ttl = this.leaseTtlMs(current.expiresAt);
+        if (ttl === null) {
+          if (this.monoNow() >= current.deadlineMono || clock.now >= current.expiresAt) {
+            await this.terminateSessionUnlocked(sessionId, current.accountId, current.nodeId, "expired").catch(() => undefined);
+            expired.push(sessionId);
+          } else {
+            skipped.push({ sessionId, reason: "stale-control" });
+          }
+          return;
+        }
+        if (!this.isDbOpen()) return;
+        transaction(this.db, () => {
+          this.db.prepare("UPDATE cordis_task_roots SET lease_expires=? WHERE session_id=?").run(clock.now + ttl, sessionId);
+        });
+        this.armLease(sessionId, ttl, current.expiresAt, current.accountId, current.nodeId, current.epoch);
+        renewed.push({ sessionId, leaseTtlMs: ttl });
+      });
+    }));
+
+    return { renewed, skipped, expired };
+  }
+
+  startLoops(options: { renewIntervalMs?: number; retryIntervalMs?: number } = {}): void {
+    const renewMs = options.renewIntervalMs ?? 5_000;
+    const retryMs = options.retryIntervalMs ?? 1_000;
+    if (!this.renewTimer) {
+      this.renewTimer = setInterval(() => {
+        if (this.renewing || this.closed) return;
+        this.renewing = true;
+        void this.renewLeases()
+          .catch(error => {
+            pushBounded(this.renewErrors, { at: this.diagnosticNow(), sessionId: null, error: error instanceof Error ? error.message : String(error) });
+            this.options.onError?.("renew-loop", null, error);
+          })
+          .finally(() => { this.renewing = false; });
+      }, renewMs);
+      this.renewTimer.unref();
+    }
+    if (!this.retryTimer) {
+      this.retryTimer = setInterval(() => {
+        if (this.retrying || this.closed) return;
+        this.retrying = true;
+        void this.reconcileGrants()
+          .catch(error => {
+            pushBounded(this.retryErrors, { at: this.diagnosticNow(), sessionId: null, error: error instanceof Error ? error.message : String(error) });
+            this.options.onError?.("withdraw-loop", null, error);
+          })
+          .finally(() => { this.retrying = false; });
+      }, retryMs);
+      this.retryTimer.unref();
+    }
+  }
+
+  private authorize(
+    command: TaskCommand,
+    payload: unknown,
+    recheck: () => void,
+    actor?: Readonly<Record<string, unknown>>,
+    statusOnly = false,
+  ): void {
+    need(this.isDbOpen() && this.recovered && this.isAuthorityReady());
+    const now = this.requireTrustedNow();
+    recheck();
+
+    if (payload === undefined) {
+      // U3 + P1-4: digest-only read-only status with full auth parity (including archived, failed, and workspace membership).
+      const liveGrant = this.safeGrant(command.accountId, command.nodeId);
+      need(actor && SCOPE_FIELDS.every(k => actor[k] === command[k])
+        && command.hostId === this.options.hostId
+        && Number.isSafeInteger(liveGrant));
+      const owner = this.ownerKey(actor, command.taskId);
+      if (command.kind === "bind") {
+        const row = this.getBindingByCommand(command.commandId);
+        if (row) {
+          const actions = JSON.parse(row.actions) as unknown;
+          const root = this.getRoot(row.session_id);
+          need(row.owner === owner && row.task_id === command.taskId && this.isWorkspaceKnown(row.workspace)
+            && !this.isSessionArchived(row.session_id)
+            && row.payload_digest === command.payloadDigest
+            && Number.isSafeInteger(row.expires_at) && now < row.expires_at
+            && liveGrant === row.grant_epoch
+            && Array.isArray(actions) && actions.length > 0 && actions.every(a => this.actions.includes(a as TaskAction))
+            && !this.getTombstone(row.session_id)
+            && !root?.withdrawn && !root?.expired && !root?.failed);
+        }
+        try { this.journal.status(command); } catch { denied(); }
+        return;
+      }
+      const op = this.getOpByCommand(command.commandId);
+      if (!op) {
+        try { this.journal.status(command); } catch { denied(); }
+        return;
+      }
+      const actions = JSON.parse(op.actions) as unknown;
+      const root = this.getRoot(op.session_id);
+      const bound = this.getBindingBySession(op.session_id);
+      need(op.owner === owner && op.task_id === command.taskId && op.payload_digest === command.payloadDigest
+        && this.isWorkspaceKnown(op.workspace)
+        && !this.isSessionArchived(op.session_id)
+        && Number.isSafeInteger(op.expires_at) && now < op.expires_at
+        && liveGrant === op.grant_epoch
+        && Array.isArray(actions) && actions.length > 0 && actions.every(a => this.actions.includes(a as TaskAction))
+        && (bound
+          ? (bound.owner === owner && bound.task_id === command.taskId && bound.workspace === op.workspace)
+          : this.isSessionInWorkspace(op.workspace, op.session_id))
+        && !this.getTombstone(op.session_id)
+        && !root?.withdrawn && !root?.expired && !root?.failed);
+      try { this.journal.status(command); } catch { denied(); }
+      return;
+    }
+
+    const body = payload as {
+      scope?: Readonly<Record<string, unknown>>;
+      target?: { hostId?: unknown; workspaceId?: unknown; sessionId?: unknown; grantEpoch?: unknown };
+      actions?: unknown;
+      expiresAt?: unknown;
+      messages?: unknown;
+    } | null;
+
+    const scope = body?.scope;
+    const target = body?.target;
+    const actions = body?.actions;
+    const expiresAt = body?.expiresAt;
+    const liveGrant = this.safeGrant(command.accountId, command.nodeId);
+    need(scope && target && SCOPE_FIELDS.every(k => scope[k] === command[k])
+      && target.hostId === command.hostId && command.hostId === this.options.hostId
+      && typeof target.workspaceId === "string" && this.isWorkspaceKnown(target.workspaceId)
+      && Array.isArray(actions) && actions.length > 0 && actions.every(a => this.actions.includes(a as TaskAction))
+      && typeof expiresAt === "number" && Number.isSafeInteger(expiresAt) && now < expiresAt
+      && typeof target.grantEpoch === "number" && Number.isSafeInteger(target.grantEpoch)
+      && liveGrant === target.grantEpoch);
+
+    const owner = this.ownerKey(scope, command.taskId);
+    if (command.kind === "message") {
+      need(typeof target.sessionId === "string" && VALID_TOKEN.test(target.sessionId)
+        && Array.isArray(body?.messages) && body.messages.length > 0);
+      const sessionId = target.sessionId;
+      need(!this.isSessionArchived(sessionId));
+      need(!this.getTombstone(sessionId));
+      const root = this.getRoot(sessionId);
+      if (root) {
+        need(!root.withdrawn && !root.expired && !root.failed
+          && (statusOnly || root.interrupted === null)
+          && root.owner === owner && root.workspace === target.workspaceId && root.grant_epoch === target.grantEpoch);
+      }
+      const bound = this.getBindingBySession(sessionId);
+      if (bound) {
+        need(bound.owner === owner && bound.task_id === command.taskId && bound.workspace === target.workspaceId);
+      } else {
+        // Resuming an existing native DSH session: must be an unarchived member of the exact workspace.
+        need(this.isSessionInWorkspace(target.workspaceId, sessionId));
+      }
+    } else {
+      need(target.sessionId === undefined);
+    }
+  }
+
+  private adapter(recheck: () => void, statusOnly: boolean): HostCommandAdapter {
+    const self = this;
+    return {
+      authorize: (command, payload, actor) => self.authorize(command, payload, recheck, actor, statusOnly),
+      async bind(command, requestId, payload) {
+        const body = payload as {
+          scope: Readonly<Record<string, unknown>>;
+          target: { workspaceId: string; grantEpoch: number };
+          actions: readonly TaskAction[];
+          expiresAt: number;
+        };
+        const sessionId = `s_${sha256(`${command.commandId}\0${requestId}`).slice(0, 32)}`;
+        return self.withSessionLock(sessionId, async () => {
+          need(self.isDbOpen());
+          recheck();
+          need(!self.getTombstone(sessionId) && !self.isSessionArchived(sessionId));
+          const owner = self.ownerKey(body.scope, command.taskId);
+          const actorDigest = taskHash(body.scope);
+          transaction(self.db, () => {
+            self.db.prepare(
+              `INSERT INTO cordis_task_bindings(
+                session_id,command_id,request_id,owner,actor,account_id,node_id,task_id,workspace,expires_at,grant_epoch,actions,payload_digest,created_on_host
+              ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,0) ON CONFLICT DO NOTHING`,
+            ).run(
+              sessionId, command.commandId, requestId, owner, actorDigest, command.accountId, command.nodeId,
+              command.taskId, body.target.workspaceId, body.expiresAt, body.target.grantEpoch,
+              JSON.stringify(body.actions), command.payloadDigest,
+            );
+            const row = self.getBindingByCommand(command.commandId);
+            need(row?.session_id === sessionId && row.request_id === requestId);
+          });
+          recheck();
+          const created = await self.options.sessionController.create({ workspaceId: body.target.workspaceId, sessionId });
+          need(created?.sessionId === sessionId);
+          // P0-3: Force header materialization onto disk before marking `created_on_host = 1` and returning `bound`
+          // so real DSH 0.2.2-rc.4 lazy JsonlSessionPersistence survives a pre-submit crash.
+          await self.flushDurability(sessionId);
+          need(self.isDbOpen());
+          recheck();
+          need(!self.getTombstone(sessionId));
+          transaction(self.db, () => {
+            self.db.prepare("UPDATE cordis_task_bindings SET created_on_host=1 WHERE command_id=?").run(command.commandId);
+          });
+          return sessionId;
+        });
+      },
+      async submit(command, requestId, payload, check) {
+        const body = payload as {
+          scope: Readonly<Record<string, unknown>>;
+          target: { workspaceId: string; sessionId: string; grantEpoch: number };
+          actions: readonly TaskAction[];
+          expiresAt: number;
+          messages: readonly { text: string }[];
+        };
+        const sessionId = body.target.sessionId;
+        const text = body.messages.map(m => m.text).join("\n\n");
+        need(typeof text === "string" && !/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(text) && text.trim().length > 0);
+        const textDigest = sha256(text);
+        const owner = self.ownerKey(body.scope, command.taskId);
+
+        return self.withSessionLock(sessionId, async () => {
+          need(self.isDbOpen());
+          check();
+          const now = self.requireTrustedNow();
+          need(!self.getTombstone(sessionId) && !self.isSessionArchived(sessionId));
+          const existingRoot = self.getRoot(sessionId);
+          need(!existingRoot || (!existingRoot.withdrawn && !existingRoot.expired && !existingRoot.failed && existingRoot.interrupted === null));
+
+          // Enforce single-flight per session: reject while a previous op on this session is still open.
+          const openOps = self.db.prepare(
+            "SELECT * FROM cordis_task_ops WHERE session_id=? AND command_id<>? AND closed=0 ORDER BY rowid DESC",
+          ).all(sessionId, command.commandId) as unknown as OpRow[];
+          if (openOps.length > 0) {
+            const latestPrior = openOps[0]!;
+            const snap = await self.readSessionEvents(sessionId);
+            need(self.isDbOpen());
+            const priorTrace = snap
+              ? inspectCordisTaskEvents(snap.events, latestPrior.request_id, latestPrior.text_digest, snap.inheritedEventCount)
+              : null;
+            need(priorTrace && priorTrace.status === "completed");
+            transaction(self.db, () => {
+              self.db.prepare("UPDATE cordis_task_ops SET closed=1 WHERE command_id=?").run(latestPrior.command_id);
+            });
+          }
+
+          // R11: re-check after the awaited log read and before any op row or lease is written. From here to the
+          // prompt there is no await, so a fence that starts meanwhile leaves no op and no lease behind.
+          check();
+          const ttl = self.leaseTtlMs(body.expiresAt);
+          need(ttl !== null);
+          const leaseExpires = now + ttl;
+
+          transaction(self.db, () => {
+            need(!self.getTombstone(sessionId));
+            const root = self.getRoot(sessionId);
+            if (root) {
+              need(!root.withdrawn && !root.expired && !root.failed && root.interrupted === null
+                && root.owner === owner && root.workspace === body.target.workspaceId && root.grant_epoch === body.target.grantEpoch);
+              self.db.prepare("UPDATE cordis_task_roots SET instance=?, lease_expires=? WHERE session_id=?")
+                .run(self.instance, leaseExpires, sessionId);
+            } else {
+              self.db.prepare(
+                `INSERT INTO cordis_task_roots(session_id,account_id,node_id,owner,actor,workspace,grant_epoch,instance,lease_expires)
+                 VALUES(?,?,?,?,?,?,?,?,?)`,
+              ).run(sessionId, command.accountId, command.nodeId, owner, taskHash(body.scope), body.target.workspaceId, body.target.grantEpoch, self.instance, leaseExpires);
+            }
+            self.db.prepare(
+              `INSERT INTO cordis_task_ops(
+                command_id,request_id,session_id,owner,account_id,node_id,task_id,workspace,grant_epoch,expires_at,payload_digest,text_digest,actions
+              ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING`,
+            ).run(
+              command.commandId, requestId, sessionId, owner, command.accountId, command.nodeId,
+              command.taskId, body.target.workspaceId, body.target.grantEpoch, body.expiresAt,
+              command.payloadDigest, textDigest, JSON.stringify(body.actions),
+            );
+            const saved = self.getOpByCommand(command.commandId);
+            need(saved?.request_id === requestId && saved.text_digest === textDigest && saved.payload_digest === command.payloadDigest);
+          });
+
+          // Arm the monotonic 35 s execution lease BEFORE waking DSH so even an immediate disconnect stops the turn.
+          self.armLease(sessionId, ttl, body.expiresAt, command.accountId, command.nodeId, body.target.grantEpoch);
+          const controller = new AbortController();
+          self.inFlightSubmits.set(sessionId, controller);
+          try {
+            check();
+            const res = await self.options.sessionController.prompt(
+              { sessionId, requestId, mode: "queue", content: [{ type: "text", text }] },
+              AbortSignal.any([controller.signal, AbortSignal.timeout(20_000)]),
+            );
+            need(res?.accepted === true);
+            await self.flushDurability(sessionId);
+            need(self.isDbOpen());
+            const rootAfter = self.getRoot(sessionId);
+            if (self.getTombstone(sessionId) || rootAfter?.withdrawn || rootAfter?.expired) {
+              await self.stopLiveSession(sessionId).catch(() => undefined);
+              denied();
+            }
+            check();
+            return { accepted: true as const, sessionId };
+          } finally {
+            if (self.inFlightSubmits.get(sessionId) === controller) self.inFlightSubmits.delete(sessionId);
+          }
+        });
+      },
+      async evidence(command, requestId) {
+        if (!self.isDbOpen()) return undefined;
+        if (command.kind === "bind") {
+          const row = self.getBindingByCommand(command.commandId);
+          if (!row || row.request_id !== requestId) return undefined;
+          if (self.getTombstone(row.session_id)) return undefined;
+          // P0-3: Verify real host/persistence artifact existence rather than blindly trusting `created_on_host === 1`.
+          const existsLiveOrWorkspace = self.options.sessions?.()?.get(row.session_id) !== undefined
+            || self.isSessionInWorkspace(row.workspace, row.session_id);
+          const hasPersistence = self.options.sessionPersistence?.() !== undefined;
+          const verifiedOnHost = hasPersistence
+            ? await self.hasPersistedSession(row.session_id)
+            : (row.created_on_host === 1 && existsLiveOrWorkspace) || existsLiveOrWorkspace;
+          return verifiedOnHost ? { requestId, phase: "bound", sessionId: row.session_id } : undefined;
+        }
+
+        const op = self.getOpByCommand(command.commandId);
+        if (!op) return undefined;
+        need(op.request_id === requestId && op.payload_digest === command.payloadDigest);
+        const root = self.getRoot(op.session_id);
+        if (!root || self.getTombstone(op.session_id) || root.withdrawn || root.expired || root.failed) {
+          return undefined;
+        }
+
+        const snapshot = await self.readSessionEvents(op.session_id);
+        recheck();
+        if (!snapshot) return undefined;
+        const trace = inspectCordisTaskEvents(snapshot.events, op.request_id, op.text_digest, snapshot.inheritedEventCount);
+        if (trace.status === "missing" || trace.status === "corrupted") return undefined;
+
+        // P0-2: Opportunistically record closed=1 and clear active lease_expires whenever evidence observes a terminal phase.
+        if (TERMINAL_PHASES.has(trace.status)) {
+          self.markOpClosedIfOpen(op.session_id, op.command_id);
+          // R11: a status read for an earlier turn must not drop the lease of a later, still open Bot turn.
+          const stillOpen = self.db.prepare("SELECT 1 FROM cordis_task_ops WHERE session_id=? AND closed=0 LIMIT 1").get(op.session_id);
+          if (!stillOpen) self.clearLease(op.session_id);
+        }
+
+        if (trace.status === "queued" || (trace.status === "cancelled" && trace.turnId === undefined)) {
+          need(typeof trace.sourceSeq === "number" && Number.isSafeInteger(trace.sourceSeq) && trace.sourceSeq >= 0);
+          return { requestId, phase: trace.status, sessionId: op.session_id, sourceSeq: trace.sourceSeq };
+        }
+        need(typeof trace.turnId === "string" && VALID_TOKEN.test(trace.turnId)
+          && typeof trace.sourceSeq === "number" && Number.isSafeInteger(trace.sourceSeq) && trace.sourceSeq >= 0);
+        return { requestId, phase: trace.status, sessionId: op.session_id, turnId: trace.turnId, sourceSeq: trace.sourceSeq };
+      },
+    };
+  }
+
+  /** `BridgeTaskCommands.run` entry point for `/mobile/bot-v2`. */
+  run(
+    command: TaskCommand,
+    payload: unknown,
+    statusOnly: boolean,
+    recheck: () => void,
+    actor?: Readonly<Record<string, unknown>>,
+  ): Promise<TaskReceipt | null> {
+    return new HostCommands(this.journal, this.adapter(recheck, statusOnly)).run(command, payload, statusOnly, actor);
+  }
+
+  /**
+   * Real `task/discover` inventory projection over `ctx.workspaceRegistry` + `ctx.agents` + `cordis_task_bindings`.
+   * Exposes only sanitized titles (never absolute host paths) and isolates bound sessions per actor.
+   */
+  async discover(scope: BotDshRequestScope, args: Record<string, unknown>): Promise<{ items: Record<string, unknown>[]; nextCursor?: string }> {
+    need(this.isDbOpen() && this.recovered && this.isAuthorityReady());
+    scope.authorize();
+    const lease = scope.taskLease?.payload;
+    need(lease && lease.purpose === "discover");
+
+    const actorObj = args.scope as Record<string, unknown>;
+    const actorDigest = taskHash(actorObj);
+    const filter = (args.filter ?? {}) as Record<string, string | undefined>;
+    const limit = typeof args.limit === "number" && Number.isInteger(args.limit) && args.limit >= 1 && args.limit <= 50 ? args.limit : 50;
+    const cursor = typeof args.cursor === "string" ? args.cursor : undefined;
+    let offset = 0;
+    if (cursor !== undefined) {
+      const m = /^p_(\d+)$/.exec(cursor);
+      need(m !== null);
+      offset = Number(m[1]);
+      need(Number.isSafeInteger(offset) && offset >= 0);
+    }
+
+    const trustedNow = scope.trustedNow ? scope.trustedNow() : this.requireTrustedNow();
+    const policyExp = this.options.policyExpiresAt?.();
+    // Use the stable signed policy expiry so repeated TaskService.refresh() calls produce an identical target fingerprint within one policyRevision.
+    const candidateExpiresAt = policyExp && policyExp > trustedNow ? policyExp : lease.expiresAt;
+    const catalogRevision = this.options.catalogRevision?.() ?? 0;
+    const enforceableActions = scope.taskWrites ? [...this.actions] : [];
+    const reg = this.options.workspaceRegistry?.();
+    const agents = this.options.agents?.();
+
+    const bindingsBySession = new Map<string, BindingRow>();
+    for (const row of this.db.prepare("SELECT * FROM cordis_task_bindings").all() as unknown as BindingRow[]) {
+      bindingsBySession.set(row.session_id, { ...row });
+    }
+    const rootsBySession = new Map<string, RootRow>();
+    for (const row of this.db.prepare("SELECT * FROM cordis_task_roots").all() as unknown as RootRow[]) {
+      rootsBySession.set(row.session_id, { ...row });
+    }
+
+    // P1-3: Extract titles from real DSH 0.2.2-rc.4 `SessionSummary.projections.values.title` as well as flat `item.title`.
+    const titles = new Map<string, string>();
+    if (this.options.sessionController.list) {
+      try {
+        const listed = await this.options.sessionController.list({}, AbortSignal.timeout(3_000));
+        for (const item of listed.items ?? []) {
+          const sid = typeof item.sessionId === "string" ? item.sessionId : typeof item.id === "string" ? item.id : undefined;
+          const rawTitle = extractSummaryTitle(item);
+          if (sid && typeof rawTitle === "string") titles.set(sid, rawTitle);
+        }
+      } catch {
+        // Non-fatal: fallback to sanitized sessionId.
+      }
+    }
+
+    const all: Record<string, unknown>[] = [];
+    const archivedSet = new Set(reg?.archivedSessionIds ?? []);
+    const workspaces = reg ? reg.list() : [];
+
+    for (const ws of workspaces) {
+      if (!VALID_TOKEN.test(ws.id)) continue;
+      const projectId = sanitizeProjectId(ws.title, ws.id);
+      const versionFamily = "default";
+      const wsTitle = sanitizeDisplayTitle(ws.title, ws.id);
+
+      const base = {
+        hostId: this.options.hostId,
+        projectId,
+        versionFamily,
+        workspaceId: ws.id,
+        registered: true,
+        online: true,
+        environmentRevision: 0,
+        catalogRevision,
+        grantEpoch: lease.botHostGrantEpoch,
+        policyRevision: lease.policyRevision,
+        switchRevision: 0,
+        enforceableActions,
+        skillIds: [] as string[],
+        connectorRevisions: {} as Record<string, number>,
+        expiresAt: candidateExpiresAt,
+      };
+
+      if (!filter.sessionId) {
+        all.push({ ...base, title: wsTitle, archived: false, running: false });
+      }
+
+      for (const sid of ws.sessionIds) {
+        if (!VALID_TOKEN.test(sid)) continue;
+        const bound = bindingsBySession.get(sid);
+        if (bound && bound.actor !== actorDigest) continue;
+        const root = rootsBySession.get(sid);
+        if (root && root.actor !== actorDigest) continue;
+        const liveAgent = agents?.get(sid);
+        all.push({
+          ...base,
+          sessionId: sid,
+          title: sanitizeDisplayTitle(titles.get(sid), sid),
+          archived: archivedSet.has(sid),
+          running: liveAgent?.status === "running",
+        });
+      }
+    }
+
+    const filtered = all.filter(item =>
+      (!filter.hostId || item.hostId === filter.hostId)
+      && (!filter.projectId || item.projectId === filter.projectId)
+      && (!filter.versionFamily || item.versionFamily === filter.versionFamily)
+      && (!filter.workspaceId || item.workspaceId === filter.workspaceId)
+      && (!filter.sessionId || item.sessionId === filter.sessionId));
+
+    const slice = filtered.slice(offset, offset + limit);
+    const nextCursor = offset + slice.length < filtered.length ? `p_${offset + slice.length}` : undefined;
+    scope.authorize();
+    return nextCursor ? { items: slice, nextCursor } : { items: slice };
+  }
+
+  /** Sessions bound for this exact actor (diagnostics & tests). */
+  sessionsForActor(actor: Readonly<Record<string, unknown>>): string[] {
+    if (!this.isDbOpen()) return [];
+    const rows = this.db.prepare("SELECT session_id FROM cordis_task_bindings WHERE actor=? ORDER BY session_id")
+      .all(taskHash(actor)) as Array<{ session_id: string }>;
+    return rows.map(r => r.session_id);
+  }
+
+  /** Pending unconfirmed withdrawal session IDs (diagnostics & tests). */
+  pendingWithdrawalSessions(): string[] {
+    return [...this.pendingWithdrawals].sort();
+  }
+
+
+  /** Roots recovery skipped (`no-persistence`, `already-owned`) and keeps retrying (diagnostics & tests). */
+  unrecoveredRootSessions(): string[] {
+    return [...this.unrecoveredRoots].sort();
+  }
+
+  /** Active monotonic execution lease count (diagnostics & tests). */
+  get activeLeaseCount(): number {
+    return this.leases.size;
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.disposeQuestionGuard?.();
+    clearInterval(this.renewTimer);
+    this.renewTimer = undefined;
+    clearInterval(this.retryTimer);
+    this.retryTimer = undefined;
+    for (const { timer } of this.leases.values()) clearTimeout(timer);
+    this.leases.clear();
+    for (const controller of this.inFlightSubmits.values()) controller.abort(new BridgeError("permission/denied"));
+    this.inFlightSubmits.clear();
+    if (this.db.isOpen) this.db.close();
+  }
+}

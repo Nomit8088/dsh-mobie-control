@@ -33,6 +33,8 @@ export interface PlatformClockSample {
     wallClockMs: number;
 }
 export interface PlatformPlaneOptions {
+    taskDiscovery?: boolean;
+    taskWrites?: boolean;
     hostId: string;
     hostName: string;
     hostIdentity: {
@@ -126,6 +128,9 @@ export declare class PlatformPlane {
     private readonly logFn;
     private readonly dataDir;
     private endpoint;
+    private taskEndpoint?;
+    private readonly taskDiscovery;
+    private readonly taskWrites;
     private botDshEndpoint;
     /** True after a host registration was accepted; late endpoints then re-register. */
     private registered;
@@ -135,6 +140,7 @@ export declare class PlatformPlane {
     private bindings;
     private checkpoint?;
     private checkpointTime;
+    private lastPollSuccessMono;
     private catalogRevision;
     private lastRebindAttemptMs;
     private recoveringProvider;
@@ -142,6 +148,8 @@ export declare class PlatformPlane {
     private lastPollError;
     get providerIdentity(): Readonly<import("./platform-provider.ts").ProviderIdentity> | undefined;
     get observedCatalogRevision(): number | undefined;
+    /** Monotonic age in ms since the last completed control-plane poll, or null when unavailable/stopped or before the first poll. */
+    get controlPollAgeMs(): number | null;
     observeCatalog(): Promise<void>;
     tryRecoverProvider(force?: boolean): Promise<boolean>;
     businessAvailabilityDiagnostics(): PlatformBusinessAvailabilityDiagnostics;
@@ -226,7 +234,7 @@ export declare class PlatformPlane {
      */
     protected resolvePlatformBinding(bindingId: string): LocalBinding | undefined;
     /** A fresh proof transcript on the independent Bot socket. */
-    createBotDshHandshake(): BotDshHandshake;
+    createBotDshHandshake(tasks?: boolean): BotDshHandshake;
     /** A fresh handshake session for one mobile/v3 connection. */
     createHandshakeSession(): PlatformHandshakeSession;
     /** One poll → reconcile outstanding ACKs → apply/commit/ACK deliveries. */

@@ -223,6 +223,16 @@ export class PlatformAdmissionGate {
     this.stopped = true;
   }
 
+  /** Current trusted clock in ms, or null if time is untrusted or unavailable. */
+  trustedNow(): number | null {
+    try {
+      const time = this.time?.();
+      return time?.trusted === true ? time.now : null;
+    } catch {
+      return null;
+    }
+  }
+
   private authorityUnavailable(): boolean {
     try {
       return this.authority.unavailable !== undefined;

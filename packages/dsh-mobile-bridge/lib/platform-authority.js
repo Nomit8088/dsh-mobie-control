@@ -242,6 +242,9 @@ export class AuthorityStore {
         this.data = emptySnapshot(options.hostId);
         this.durability = { fileFsync: false, atomicRename: false, dirFsync: false };
     }
+    get isLoaded() {
+        return this.loaded;
+    }
     get current() {
         if (!this.loaded)
             throw new Error("authority: store not loaded");

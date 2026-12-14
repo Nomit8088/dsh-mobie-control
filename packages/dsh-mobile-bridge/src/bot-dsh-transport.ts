@@ -38,7 +38,9 @@ export class BotDshHandshake {
   private readonly signer: Ed25519Signer;
 
   readonly tasks: boolean;
-  constructor(admission: PlatformAdmissionGate, signer: Ed25519Signer, tasks = false) {
+  readonly taskWrites: boolean;
+  constructor(admission: PlatformAdmissionGate, signer: Ed25519Signer, tasks = false, taskWrites = false) {
+    this.taskWrites = taskWrites;
     this.tasks = tasks;
     this.admission = admission;
     this.signer = signer;
@@ -81,11 +83,16 @@ export class BotDshHandshake {
 }
 
 export interface BotDshRequestScope {
+  readonly taskWrites: boolean;
   readonly taskLease?: BotTaskSignedLease;
   readonly connectionId: string;
   readonly accountId: string;
   readonly nodeId: string;
   authorize(): void;
+  /** Trusted wall clock from the admission gate's time anchor (throws fail-closed when untrusted). */
+  trustedNow?(): number;
+  /** Remaining ms on the lesser of lease.expiresAt and policy.expiresAt from admission recheck. */
+  leaseRemainingMs?(): number;
 }
 
 export interface BotDshTransportOptions {
@@ -303,12 +310,23 @@ class BotDshConnection {
     }
     this.inFlight.add(frame.id);
     const scope: BotDshRequestScope = {
+      taskWrites: this.handshake.taskWrites,
       ...(lease.purpose === "bot-task-lease" ? {taskLease:lease} : {}),
       connectionId: this.id,
       accountId: lease.payload.accountId,
       nodeId: lease.payload.nodeId,
       authorize: () => {
         if (!this.recheck()) throw new BridgeError("permission/denied");
+      },
+      trustedNow: () => {
+        const now = this.transport.options.admission.trustedNow();
+        if (now === null) throw new BridgeError("permission/denied");
+        return now;
+      },
+      leaseRemainingMs: () => {
+        const decision = this.transport.options.admission.recheckBotDsh(lease);
+        if (!decision.admit || !(decision.expiresInMs > 0)) throw new BridgeError("permission/denied");
+        return decision.expiresInMs;
       },
     };
     try {

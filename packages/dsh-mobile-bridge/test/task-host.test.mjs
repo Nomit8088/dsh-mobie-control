@@ -71,7 +71,7 @@ for (const point of ['create','send','ack']) for (const restart of ['node','host
   });
 }
 
-import { contextParts } from '@dsh-mobile/protocol/task-journal';
+import { contextParts, TASK_CONTEXT_MAX_BYTES, TASK_CONTEXT_MAX_PARTS, TASK_CONTEXT_PART_BYTES } from '@dsh-mobile/protocol/task-journal';
 import { HostContext } from '../lib/task-host.js';
 import { spawnSync } from 'node:child_process';
 
@@ -125,4 +125,47 @@ for (const point of ['create','send','ack']) test(`abrupt child exit at ${point}
     assert.equal((await commands.run(command,payload)).phase,point === 'ack' ? 'accepted':'unknown');
     assert.equal(host.prepare('SELECT count(*) n FROM effects').get().n,1);
   } finally { node.close(); host.close(); }
+});
+
+test('r8 U3: HostCommands supports digest-only statusOnly with verified actor and refuses payloadless writes', async t => {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  const journal = new TaskJournal(db);
+  const command = {...key,kind:'message',commandId:'digest-status'};
+  const actor = {platformId:'p',nodeId:'n',accountId:'a',botId:'b',spaceId:'sp',threadId:'main',deviceId:'d'};
+  const seen = [];
+  let evidence;
+  const adapter = {
+    authorize(cmd, p, act) { seen.push({cmd, hasPayload: p !== undefined, act}); },
+    async bind() { return 's'; },
+    async submit() { return {accepted:true,sessionId:'s'}; },
+    async evidence() { return evidence; },
+  };
+  const commands = new HostCommands(journal, adapter);
+  // Writes without payload are always refused.
+  await assert.rejects(commands.run(command, undefined, false, actor), {code:'permission/denied'});
+  // Digest-only status requires an actor object.
+  await assert.rejects(commands.run(command, undefined, true), {code:'permission/denied'});
+  assert.equal(await commands.run(command, undefined, true, actor), null);
+  assert.deepEqual(seen.pop(), {cmd: command, hasPayload: false, act: actor});
+  const first = await commands.run(command, payload, false, actor);
+  assert.equal(first.phase, 'accepted');
+  evidence = {requestId: first.requestId, phase: 'completed', sessionId: 's', turnId: '1', sourceSeq: 7};
+  const done = await commands.run(command, undefined, true, actor);
+  assert.deepEqual(done, evidence);
+  assert.deepEqual(seen.at(-1), {cmd: command, hasPayload: false, act: actor});
+});
+
+test('V-6: node splitting and host buffers share one part limit derived from the canonical size cap', () => {
+  assert.equal(TASK_CONTEXT_PART_BYTES,48*1024);assert.equal(TASK_CONTEXT_MAX_BYTES,1_048_576);
+  assert.equal(TASK_CONTEXT_MAX_PARTS,Math.ceil(1_048_576/(48*1024)));assert.equal(TASK_CONTEXT_MAX_PARTS,22);
+  const at = n => ({text:'x'.repeat(n)});
+  const overhead = Buffer.byteLength(JSON.stringify(at(0)));
+  // The largest encodable payload splits into exactly the maximum number of parts.
+  assert.equal(contextParts('t','ctx',at(TASK_CONTEXT_MAX_BYTES-overhead)).manifest.partCount,TASK_CONTEXT_MAX_PARTS);
+  // One byte more cannot even be encoded, so no node can produce a larger manifest.
+  assert.throws(() => contextParts('t','ctx',at(TASK_CONTEXT_MAX_BYTES-overhead+1)),/too large/);
+  const manifest = {taskId:'t',contextId:'ctx',digest:'0'.repeat(64)};
+  new HostContext({...manifest,partCount:TASK_CONTEXT_MAX_PARTS},()=>{},5000).close();
+  assert.throws(() => new HostContext({...manifest,partCount:TASK_CONTEXT_MAX_PARTS+1},()=>{},5000));
 });

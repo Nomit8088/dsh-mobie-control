@@ -132,6 +132,16 @@ export class PlatformAdmissionGate {
     stopAdmission() {
         this.stopped = true;
     }
+    /** Current trusted clock in ms, or null if time is untrusted or unavailable. */
+    trustedNow() {
+        try {
+            const time = this.time?.();
+            return time?.trusted === true ? time.now : null;
+        }
+        catch {
+            return null;
+        }
+    }
     authorityUnavailable() {
         try {
             return this.authority.unavailable !== undefined;
@@ -285,7 +295,9 @@ export class PlatformAdmissionGate {
             const time = this.time?.();
             if (!time?.trusted)
                 return { admit: false, code: "auth/time-untrusted" };
-            const leaseError = this.botDsh.leaseError(signed, time);
+            const leaseError = signed.purpose === "bot-task-lease"
+                ? this.botDsh.taskLeaseValid?.(signed, time) ? undefined : "permission/denied"
+                : this.botDsh.leaseError(signed, time);
             if (leaseError)
                 return { admit: false, code: leaseError };
             const lease = signed.payload;
@@ -303,6 +315,9 @@ export class PlatformAdmissionGate {
                 return { admit: false, code: "authority/unavailable" };
             const member = policy.members.find(({ accountId }) => accountId === lease.accountId);
             const grant = policy.botHostGrants?.find(({ accountId, nodeId }) => accountId === lease.accountId && nodeId === lease.nodeId);
+            if (signed.purpose === "bot-task-lease" && signed.payload.policyRevision !== policy.policyRevision) {
+                return { admit: false, code: "permission/denied" };
+            }
             if (policy.hostId !== lease.hostId || policy.hostStatus !== "enabled" || policy.hostApproval !== "approved"
                 || policy.exclusiveOwnerAccountId !== lease.accountId || policy.hostEpoch !== lease.authEpoch.host
                 || member?.status !== "enabled" || member.membershipEpoch !== lease.authEpoch.membership

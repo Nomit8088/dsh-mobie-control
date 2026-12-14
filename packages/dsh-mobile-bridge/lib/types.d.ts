@@ -86,6 +86,10 @@ export interface BridgeConfig {
     platformHistoryRoot?: string;
     /** Operator-managed NAS resource IDs and absolute read-only mount directories. */
     platformNasRoots?: Record<string, string>;
+    /** Opt in to exposing `/mobile/bot-v2` task discovery (default false; mutually exclusive with ordinary `/mobile/bot-v1` per D2). */
+    platformTaskDiscoveryEnabled?: boolean;
+    /** Opt in to enabling Plan 1 managed task execution on `/mobile/bot-v2` via CordisTaskHost (default false; mutually exclusive with ordinary `/mobile/bot-v1` per D2). */
+    platformTaskWritesEnabled?: boolean;
     /** Allow exclusive mobile/v3 connections to preview host loopback dev servers (default true). */
     devPreviewEnabled?: boolean;
     /** Optional allowed port list / ranges (e.g. "3000-3999,5173"); hard-denied ports remain blocked. */

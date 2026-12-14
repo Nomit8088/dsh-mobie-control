@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createHash } from "node:crypto";
 import { statSync } from "node:fs";
-import { mkdtemp, mkdir, writeFile, rm, realpath, readdir } from "node:fs/promises";
+import { link, mkdtemp, mkdir, writeFile, rename, rm, realpath, readdir, symlink } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
 import { DatabaseSync } from "node:sqlite";
@@ -171,6 +171,112 @@ test("a cursor for a different directory still blocks", async t => {
   const db = new DatabaseSync(file);
   try { db.prepare("UPDATE cursor SET domain=?").run(legacyCatalogId(f.root, { ino: st.ino + 1n })); } finally { db.close(); }
   await assert.rejects(observeDomainCatalog(f), /binding-changed/);
+});
+
+const nativeLog = "session.v4.jsonl.zstd";
+const tempSuffix = ".85c3f791cdb0.tmp";
+const posix = { skip: process.platform === "win32" };
+
+test("POSIX interrupted publication counts one native log, preserves both links and requires the provider's final path", posix, async t => {
+  const f = await fixture(t);
+  await f.add("a", nativeLog);
+  const path = f.listed.get("a").location.path;
+  const tmp = path + tempSuffix;
+  await link(path, tmp);
+  await writeFile(join(f.root, "project", "a", "session.lock"), "");
+  const before = statSync(path, { bigint: true });
+  const first = await observeDomainCatalog(f);
+  assert.deepEqual(first.observation.counts, { legacy: 0, v3: 0, v4: 1 });
+  assert.equal(first.observation.onDiskCount, 1);
+  assert.equal(first.observation.contentStatus, "unverified");
+  assert.equal((await observeDomainCatalog(f)).revision, first.revision);
+  assert.ok(!JSON.stringify(first).includes(tempSuffix));
+  for (const name of [path, tmp]) {
+    const st = statSync(name, { bigint: true });
+    assert.deepEqual([st.ino, st.ctimeNs, st.nlink], [before.ino, before.ctimeNs, 2n]);
+  }
+  for (const row of [{ header: { id: "a" }, location: { path: tmp } }, { header: { id: "other" }, location: { path } }]) {
+    await assert.rejects(observeDomainCatalog({ ...f, list: async () => [row] }), /unmatched-location/);
+  }
+  await assert.rejects(observeDomainCatalog({ ...f, list: async () => [] }), /inventory-mismatch/);
+  await link(path, join(f.root, ".cetus-fixed-owner.v1"));
+  await assert.rejects(observeDomainCatalog(f), /aliased-owner-marker/);
+});
+
+test("POSIX cleanup between scans rejects the mixed observation and the next stable scan recovers", posix, async t => {
+  const f = await fixture(t);
+  await f.add("a", nativeLog);
+  const path = f.listed.get("a").location.path;
+  const temp = path + tempSuffix;
+  await link(path, temp);
+  const first = await observeDomainCatalog(f);
+  await assert.rejects(observeDomainCatalog({ ...f, list: async () => {
+    assert.equal(await realpath(temp), join(f.root, "project", "a", nativeLog + tempSuffix));
+    assert.equal(statSync(temp).ino, statSync(path).ino);
+    await rm(temp);
+    return f.list();
+  } }), /blocked\/disk-changed$/);
+  const stable = await observeDomainCatalog(f);
+  assert.equal(stable.revision, first.revision + 1);
+  assert.deepEqual(stable.observation.issues, []);
+  assert.equal(statSync(path).nlink, 1);
+});
+
+test("POSIX temporary name is fingerprinted across both scans, and a new external alias blocks", posix, async t => {
+  const f = await fixture(t);
+  await f.add("a", nativeLog);
+  const path = f.listed.get("a").location.path;
+  await link(path, path + tempSuffix);
+  const first = await observeDomainCatalog(f);
+  await assert.rejects(observeDomainCatalog({ ...f, list: async () => {
+    await rename(path + tempSuffix, path + ".000000000000.tmp");
+    return f.list();
+  } }), /disk-changed/);
+  const second = await observeDomainCatalog(f);
+  assert.equal(second.revision, first.revision + 1);
+  await assert.rejects(observeDomainCatalog({ ...f, list: async () => {
+    await link(path, join(f.dataDir, "external"));
+    return f.list();
+  } }), /aliased-artifact/);
+});
+
+test("POSIX only accepts an exact native temporary hard link pair in one session directory", posix, async t => {
+  for (const [name, suffix] of [
+    ["session.v3.jsonl.zstd", tempSuffix], ["session.jsonl.zstd", tempSuffix], ["session.v4.jsonl", tempSuffix],
+    [nativeLog, ".85C3F791CDB0.tmp"], [nativeLog, ".85c3f791cdb.tmp"], [nativeLog, ".85c3f791cdb00.tmp"],
+    [nativeLog, ".85c3f791cdbg.tmp"], [nativeLog, tempSuffix + ".bak"],
+  ]) {
+    const f = await fixture(t);
+    await f.add("a", name);
+    const path = f.listed.get("a").location.path;
+    await link(path, path + suffix);
+    await assert.rejects(observeDomainCatalog(f), /blocked/, name + suffix);
+  }
+  for (const kind of ["orphan", "empty", "copy", "symlink", "directory", "multiple", "other-domain", "other-session",
+    "different-inodes", "other-generation", "lock"]) {
+    const f = await fixture(t);
+    await f.add("a", nativeLog);
+    const path = f.listed.get("a").location.path;
+    const tmp = path + tempSuffix;
+    switch (kind) {
+      case "orphan": await rename(path, tmp); break;
+      case "empty": await writeFile(path, ""); await link(path, tmp); break;
+      case "copy": await writeFile(tmp, "fixture"); break;
+      case "symlink": await symlink(path, tmp); break;
+      case "directory": await mkdir(tmp); break;
+      case "multiple": await link(path, tmp); await link(path, path + ".0123456789ab.tmp"); break;
+      case "other-domain": await link(path, join(f.dataDir, nativeLog + tempSuffix)); break;
+      case "other-session": await f.add("b", nativeLog); await link(path, f.listed.get("b").location.path + tempSuffix); break;
+      case "different-inodes":
+        await writeFile(tmp, "fixture");
+        await link(path, join(f.dataDir, "external-log"));
+        await link(tmp, join(f.dataDir, "external-temp"));
+        break;
+      case "other-generation": await f.add("a", "session.v3.jsonl.zstd"); await link(path, tmp); break;
+      case "lock": await link(path, tmp); await link(path, join(f.root, "project", "a", "session.lock")); break;
+    }
+    await assert.rejects(observeDomainCatalog(f), /blocked/, kind);
+  }
 });
 
 test("POSIX session.lock lease file alongside logs does not block catalog observation", async t => {

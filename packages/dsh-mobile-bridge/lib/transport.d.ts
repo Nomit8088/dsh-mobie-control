@@ -26,6 +26,7 @@ export interface TransportDeps {
     /** Present only when the platform business plane is configured. */
     platformTransport?: PlatformTransportOptions;
     botDshTransport?: BotDshTransport;
+    botTaskTransport?: BotDshTransport;
     /** True when a platform origin/platform id is configured (503 vs 404 when temporarily unavailable). */
     platformRequired?: boolean;
     /** Live availability probe for the platform business plane. */

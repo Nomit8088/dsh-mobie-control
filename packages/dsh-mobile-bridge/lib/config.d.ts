@@ -117,6 +117,10 @@ export declare const Config: z<Schemastery.ObjectS<NoInfer<{
     platformNasRoots: z<Record<string, string>, {
         [k: string]: string;
     }, "plain">;
+    /** Opt in to exposing `/mobile/bot-v2` task discovery (default false; mutually exclusive with ordinary `/mobile/bot-v1`). */
+    platformTaskDiscoveryEnabled: z<boolean, boolean, "defined">;
+    /** Opt in to enabling Plan 1 managed task execution on `/mobile/bot-v2` via CordisTaskHost (default false; mutually exclusive with ordinary `/mobile/bot-v1`). */
+    platformTaskWritesEnabled: z<boolean, boolean, "defined">;
     /** Enable controlled loopback dev-server preview over Tailnet (exclusive mode only). */
     devPreviewEnabled: z<boolean, boolean, "volatile-defined">;
     /** Optional comma-separated allowed ports or min-max ranges (e.g. "3000-3999,5173"). */
@@ -222,6 +226,10 @@ export declare const Config: z<Schemastery.ObjectS<NoInfer<{
     platformNasRoots: z<Record<string, string>, {
         [k: string]: string;
     }, "plain">;
+    /** Opt in to exposing `/mobile/bot-v2` task discovery (default false; mutually exclusive with ordinary `/mobile/bot-v1`). */
+    platformTaskDiscoveryEnabled: z<boolean, boolean, "defined">;
+    /** Opt in to enabling Plan 1 managed task execution on `/mobile/bot-v2` via CordisTaskHost (default false; mutually exclusive with ordinary `/mobile/bot-v1`). */
+    platformTaskWritesEnabled: z<boolean, boolean, "defined">;
     /** Enable controlled loopback dev-server preview over Tailnet (exclusive mode only). */
     devPreviewEnabled: z<boolean, boolean, "volatile-defined">;
     /** Optional comma-separated allowed ports or min-max ranges (e.g. "3000-3999,5173"). */

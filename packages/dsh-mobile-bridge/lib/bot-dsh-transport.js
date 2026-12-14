@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { createRequire } from "node:module";
-import { BOT_DSH_PATH, BridgeError, CLOSE_CODES, DEFAULT_LIMITS, MAX_INBOUND_FRAME_BYTES, OUTBOUND_BUFFER_MAX_BYTES, botDshProofSigningBytes, isTailnetHost, makeResError, parseBotDshEndpoint, parseBotDshHello, parseBotDshOffer, parsePlatformCanonicalWire, platformCanonicalJson, platformExact, } from "@dsh-mobile/protocol";
+import { BOT_DSH_PATH, botTaskProofSigningBytes, parseBotTaskOffer, parseBotTaskHello, BridgeError, CLOSE_CODES, DEFAULT_LIMITS, MAX_INBOUND_FRAME_BYTES, OUTBOUND_BUFFER_MAX_BYTES, botDshProofSigningBytes, isTailnetHost, makeResError, parseBotDshEndpoint, parseBotDshHello, parseBotDshOffer, parsePlatformCanonicalWire, platformCanonicalJson, platformExact, } from "@dsh-mobile/protocol";
 import { sha256Hex, verifyEd25519 } from "./platform-http.js";
 const require = createRequire(import.meta.url);
 const BotWebSocketServer = require("ws").WebSocketServer;
@@ -23,12 +23,16 @@ export class BotDshHandshake {
     transcript;
     admission;
     signer;
-    constructor(admission, signer) {
+    tasks;
+    taskWrites;
+    constructor(admission, signer, tasks = false, taskWrites = false) {
+        this.taskWrites = taskWrites;
+        this.tasks = tasks;
         this.admission = admission;
         this.signer = signer;
     }
     offer(raw) {
-        const offer = parseBotDshOffer(raw);
+        const offer = this.tasks ? parseBotTaskOffer(raw) : parseBotDshOffer(raw);
         if (!offer || this.transcript)
             return this.rejected("protocol/bad-frame");
         const decision = this.admission.recheckBotDsh(offer.lease);
@@ -36,20 +40,22 @@ export class BotDshHandshake {
             return this.rejected(decision.code);
         const digest = sha256Hex(platformCanonicalJson(offer));
         const nonce = randomBytes(32).toString("base64url");
-        const hostProof = this.signer.sign(botDshProofSigningBytes("host-proof", digest, nonce));
+        const hostProof = this.signer.sign((this.tasks ? botTaskProofSigningBytes : botDshProofSigningBytes)("host-proof", digest, nonce));
         this.transcript = { lease: offer.lease, digest, nonce };
+        if (this.tasks)
+            return { t: "platform/task-challenge", schemaVersion: 2, nonce, hostProof: Buffer.from(hostProof).toString("base64url") };
         return { t: "platform/bot-challenge", schemaVersion: 1, nonce, hostProof: Buffer.from(hostProof).toString("base64url") };
     }
     hello(raw) {
         const transcript = this.transcript;
         delete this.transcript;
-        const hello = parseBotDshHello(raw);
+        const hello = this.tasks ? parseBotTaskHello(raw) : parseBotDshHello(raw);
         if (!transcript || !hello)
             return { code: "protocol/bad-frame" };
         const decision = this.admission.recheckBotDsh(transcript.lease);
         if (!decision.admit)
             return { code: decision.code };
-        const message = botDshProofSigningBytes("bot-node-proof", transcript.digest, transcript.nonce);
+        const message = (this.tasks ? botTaskProofSigningBytes : botDshProofSigningBytes)("bot-node-proof", transcript.digest, transcript.nonce);
         if (!verifyEd25519(Buffer.from(decision.grant.nodePublicKey, "base64url"), message, Buffer.from(hello.botNodeProof, "base64url"))) {
             return { code: "auth/invalid" };
         }
@@ -258,7 +264,7 @@ class BotDshConnection {
         this.lease = hello.lease;
         clearTimeout(this.handshakeTimer);
         if (this.recheck())
-            this.send(platformCanonicalJson({ t: "platform/bot-accepted", schemaVersion: 1 }));
+            this.send(platformCanonicalJson(this.handshake.tasks ? { t: "platform/task-accepted", schemaVersion: 2 } : { t: "platform/bot-accepted", schemaVersion: 1 }));
     }
     async dispatch(lease, frame) {
         if (this.inFlight.size >= DEFAULT_LIMITS.maxInFlight || !this.transport.acquireRequest()) {
@@ -267,12 +273,26 @@ class BotDshConnection {
         }
         this.inFlight.add(frame.id);
         const scope = {
+            taskWrites: this.handshake.taskWrites,
+            ...(lease.purpose === "bot-task-lease" ? { taskLease: lease } : {}),
             connectionId: this.id,
             accountId: lease.payload.accountId,
             nodeId: lease.payload.nodeId,
             authorize: () => {
                 if (!this.recheck())
                     throw new BridgeError("permission/denied");
+            },
+            trustedNow: () => {
+                const now = this.transport.options.admission.trustedNow();
+                if (now === null)
+                    throw new BridgeError("permission/denied");
+                return now;
+            },
+            leaseRemainingMs: () => {
+                const decision = this.transport.options.admission.recheckBotDsh(lease);
+                if (!decision.admit || !(decision.expiresInMs > 0))
+                    throw new BridgeError("permission/denied");
+                return decision.expiresInMs;
             },
         };
         try {

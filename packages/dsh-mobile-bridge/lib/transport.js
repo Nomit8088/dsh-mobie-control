@@ -9,7 +9,7 @@ const require = createRequire(import.meta.url);
 const wsModule = require("ws");
 const RealWebSocket = (wsModule.WebSocket ?? wsModule);
 const RealWebSocketServer = (wsModule.WebSocketServer ?? wsModule.Server);
-import { CLOSE_CODES, DEFAULT_LIMITS, MAX_CONNECTIONS_PER_HOST, OUTBOUND_BUFFER_MAX_BYTES, OUTBOUND_BUFFER_MAX_FRAMES, BridgeError, toWireError, encodeFrame, frameByteLength, makeBye, makeErrorFrame, makePong, makeResError, parseInboundFrame, isTailnetHost, BOT_DSH_PATH, PLATFORM_BUSINESS_PATH, PLATFORM_REQUIRED_CAPABILITIES, parsePlatformCanonicalWire, platformCanonicalJson, } from "@dsh-mobile/protocol";
+import { CLOSE_CODES, DEFAULT_LIMITS, MAX_CONNECTIONS_PER_HOST, OUTBOUND_BUFFER_MAX_BYTES, OUTBOUND_BUFFER_MAX_FRAMES, BridgeError, toWireError, encodeFrame, frameByteLength, makeBye, makeErrorFrame, makePong, makeResError, parseInboundFrame, isTailnetHost, BOT_DSH_PATH, BOT_TASK_PATH, PLATFORM_BUSINESS_PATH, PLATFORM_REQUIRED_CAPABILITIES, parsePlatformCanonicalWire, platformCanonicalJson, } from "@dsh-mobile/protocol";
 /**
  * Pure, side-effect-free upgrade routing. Matches `rawTarget` byte-exactly
  * (no `new URL` normalization) and accepts only `/mobile/v3` when available.
@@ -466,6 +466,10 @@ export class MobileTransport {
             if (this.deps.devPreviewUpgrade?.(request, socket, head) === true)
                 return;
             const rawTarget = request.url ?? "/";
+            if (rawTarget === BOT_TASK_PATH && this.deps.botTaskTransport) {
+                this.deps.botTaskTransport.handleUpgrade(request, socket, head);
+                return;
+            }
             if (rawTarget === BOT_DSH_PATH && this.deps.botDshTransport) {
                 this.deps.botDshTransport.handleUpgrade(request, socket, head);
                 return;
@@ -527,6 +531,7 @@ export class MobileTransport {
     }
     async stop() {
         this.deps.botDshTransport?.stop();
+        this.deps.botTaskTransport?.stop();
         for (const connection of [...this.connections])
             connection.close(CLOSE_CODES.hostRestart, "host-restart", false);
         this.connections.clear();

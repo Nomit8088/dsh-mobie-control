@@ -1,9 +1,10 @@
 import type { IncomingMessage } from "node:http";
 import type { Duplex } from "node:stream";
 import type { WebSocket } from "ws";
-import { type BotDshBridgeReply, type PlatformErrorCode, type PlatformSigned, type ReqFrame, type ResFrame } from "@dsh-mobile/protocol";
+import { type BotTaskSignedLease, type BotTaskChallenge, type BotDshBridgeReply, type PlatformErrorCode, type PlatformSigned, type ReqFrame, type ResFrame } from "@dsh-mobile/protocol";
 import type { PlatformAdmissionGate } from "./platform-admission.ts";
 import { type Ed25519Signer } from "./platform-http.ts";
+type BotLease = PlatformSigned<"bot-dsh-lease"> | BotTaskSignedLease;
 type BotDshRejectCode = PlatformErrorCode | "protocol/bad-frame";
 export declare function botDshEndpointFor(mobileEndpoint: string, dnsHost?: string): string | null;
 /** The node proves possession of the key in the current persisted grant. */
@@ -11,10 +12,12 @@ export declare class BotDshHandshake {
     private transcript?;
     private readonly admission;
     private readonly signer;
-    constructor(admission: PlatformAdmissionGate, signer: Ed25519Signer);
-    offer(raw: unknown): BotDshBridgeReply;
+    readonly tasks: boolean;
+    readonly taskWrites: boolean;
+    constructor(admission: PlatformAdmissionGate, signer: Ed25519Signer, tasks?: boolean, taskWrites?: boolean);
+    offer(raw: unknown): BotDshBridgeReply | BotTaskChallenge;
     hello(raw: unknown): {
-        lease: PlatformSigned<"bot-dsh-lease">;
+        lease: BotLease;
     } | {
         code: BotDshRejectCode;
     };
@@ -22,10 +25,16 @@ export declare class BotDshHandshake {
     private rejected;
 }
 export interface BotDshRequestScope {
+    readonly taskWrites: boolean;
+    readonly taskLease?: BotTaskSignedLease;
     readonly connectionId: string;
     readonly accountId: string;
     readonly nodeId: string;
     authorize(): void;
+    /** Trusted wall clock from the admission gate's time anchor (throws fail-closed when untrusted). */
+    trustedNow?(): number;
+    /** Remaining ms on the lesser of lease.expiresAt and policy.expiresAt from admission recheck. */
+    leaseRemainingMs?(): number;
 }
 export interface BotDshTransportOptions {
     available(): boolean;

@@ -358,6 +358,10 @@ export class AuthorityStore {
     this.durability = { fileFsync: false, atomicRename: false, dirFsync: false };
   }
 
+  get isLoaded(): boolean {
+    return this.loaded;
+  }
+
   get current(): AuthoritySnapshot {
     if (!this.loaded) throw new Error("authority: store not loaded");
     return this.data;

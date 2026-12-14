@@ -117,6 +117,8 @@ export declare class PlatformAdmissionGate {
      * admission→drain→flush→close order can be enforced (C-03). Idempotent.
      */
     stopAdmission(): void;
+    /** Current trusted clock in ms, or null if time is untrusted or unavailable. */
+    trustedNow(): number | null;
     private authorityUnavailable;
     private evaluate;
     admit(principal: Principal | null, inventoryComplete?: boolean, coordinationAvailable?: boolean): AdmissionDecision;
@@ -132,7 +134,7 @@ export declare class PlatformAdmissionGate {
      */
     recheckConnection(authz: PlatformConnectionAuthorization): AdmissionDecision;
     /** Re-authorize the node against the applied exclusive policy and current signing trust. */
-    recheckBotDsh(signed: PlatformSigned<"bot-dsh-lease">): BotDshAdmissionDecision;
+    recheckBotDsh(signed: PlatformSigned<"bot-dsh-lease"> | import("@dsh-mobile/protocol").BotTaskSignedLease): BotDshAdmissionDecision;
     /** Capture a fence bound to a principal + entry for later re-checks. */
     fence(capture: PublicationCapture): () => void;
 }

@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { mkdir } from "node:fs/promises";
 import { parsePublicPlatformOrigin, BRIDGE_CAPABILITIES, CAP_ATTACHMENT, CAP_DEVICE, CAP_FILE, CAP_FILE_PREVIEW, CAP_FILE_RESOURCE, CAP_SESSION_QUEUE, DEFAULT_LIMITS, DEFAULT_SNAPSHOT_MAX_BYTES } from "@dsh-mobile/protocol";
 import { BridgeError, toWireError } from "@dsh-mobile/protocol";
-import { BOT_DSH_METHODS, isTailnetHost, makeResError, makeResOk } from "@dsh-mobile/protocol";
+import { BOT_DSH_METHODS, isTailnetHost, makeResError, makeResOk, platformCanonicalJson } from "@dsh-mobile/protocol";
 import { CAP_NAS, NAS_LIMITS, parseNasTarget, parseNasReadRequest } from "@dsh-mobile/protocol";
 import { b64urlEncode, deriveHostId, newHostBootId, nowMs } from "@dsh-mobile/protocol";
 import { generateEd25519Identity } from "@dsh-mobile/protocol";
@@ -51,6 +51,9 @@ import { BridgeStore, identityFromStored, newStoreData } from "./store.js";
 import { generateTlsMaterial, localTailnetAddresses, pickTailnetAddress, validateTlsMaterial } from "./tls.js";
 import { BRIDGE_VERSION, plainBridgeConfig } from "./types.js";
 import { MobileTransport } from "./transport.js";
+import { isTaskCommand, taskHash, TASK_CONTEXT_MAX_PARTS, TASK_CONTEXT_PART_BYTES } from "@dsh-mobile/protocol/task-journal";
+import { HostContext } from "./task-host.js";
+import { CordisTaskHost, } from "./task-cordis-host.js";
 import { botDshEndpointFor, BotDshTransport } from "./bot-dsh-transport.js";
 import { sha256Hex } from "./platform-http.js";
 import { PlatformPlane } from "./platform-plane.js";
@@ -64,6 +67,37 @@ import { bindPlatformProvider, serviceName } from "./platform-provider.js";
 import { dispatchExtensionRpc } from "./bridge-rpc-extensions.js";
 import { ORGANIZATION_CAPS, PLATFORM_COLLECTION_METHODS, PLATFORM_SESSION_METHODS, PLATFORM_SHARED_METHODS, optionalBoolean, optionalNumber, optionalString, parseArchivedFilter, parseQueueAction, parseSendArgs, parseSettingsPatch, platformBusinessEndpointReport, platformBusinessError, preExecuteAdapter, requireString, } from "./bridge-rpc-helpers.js";
 export { preExecuteAdapter, platformBusinessEndpointReport };
+const validTaskId = (v) => typeof v === "string" && /^[\w.:@+-]{1,256}$/.test(v);
+/** Short-lived context buffers for one authenticated actor, task and command. Never persisted.
+ * Quotas are charged to the (accountId, nodeId) pair, so other session, device or Bot fields cannot multiply them.
+ * One pair holds at most a quarter of the global count, so it takes four pairs to fill the Bridge.
+ * Byte reservations follow the part count and stay as a second guard; with these values the count limits bind first. */
+const TASK_CONTEXT_PAIR_BYTES = 2 * TASK_CONTEXT_MAX_PARTS * TASK_CONTEXT_PART_BYTES;
+export const TASK_CONTEXT_LIMITS = { contexts: 8, perAccountNode: 2, bytes: 4 * TASK_CONTEXT_PAIR_BYTES, accountNodeBytes: TASK_CONTEXT_PAIR_BYTES,
+    partBytes: TASK_CONTEXT_PART_BYTES, maxParts: TASK_CONTEXT_MAX_PARTS, ttlMs: 120_000 };
+function isContextManifest(v) {
+    if (!v || typeof v !== "object" || Array.isArray(v))
+        return false;
+    const m = v;
+    return Object.keys(m).length === 4 && validTaskId(m.taskId) && validTaskId(m.contextId)
+        && typeof m.digest === "string" && /^[a-f0-9]{64}$/.test(m.digest)
+        && Number.isSafeInteger(m.partCount) && Number(m.partCount) >= 1 && Number(m.partCount) <= TASK_CONTEXT_MAX_PARTS;
+}
+function taskActor(scope, value) {
+    const lease = scope.taskLease?.payload;
+    if (!value || typeof value !== "object" || Array.isArray(value))
+        throw new BridgeError("protocol/bad-frame");
+    const actor = value;
+    botDshArgs(actor, "platformId", "accountId", "nodeId", "botId", "spaceId", "threadId", "deviceId", "deviceEpoch", "accountEpoch", "nodeEpoch", "botGrantEpoch");
+    if (!lease || ![actor.botId, actor.spaceId, actor.threadId, actor.deviceId].every(validTaskId)
+        || actor.accountEpoch !== lease.authEpoch.account || actor.nodeEpoch !== lease.authEpoch.node
+        || ![actor.deviceEpoch, actor.botGrantEpoch].every(value => Number.isSafeInteger(value) && Number(value) >= 0)
+        || taskHash(actor) !== lease.scopeDigest || actor.accountId !== scope.accountId || actor.nodeId !== scope.nodeId
+        || actor.platformId !== scope.taskLease?.issuer || typeof actor.threadId !== "string" || actor.threadId.startsWith("group:")) {
+        throw new BridgeError("permission/denied");
+    }
+    return actor;
+}
 const BOT_DSH_METHOD_SET = new Set(BOT_DSH_METHODS);
 function botDshArgs(args, ...allowed) {
     if (Object.keys(args).some(key => !allowed.includes(key)))
@@ -169,7 +203,13 @@ export class Bridge {
     boundBridgePort = 3780;
     boundAdminPort = 3781;
     platformTest;
-    constructor(ctx, config, platformTest) {
+    taskCommands;
+    taskContexts = new Map();
+    taskInventory;
+    cordisTaskHost;
+    constructor(ctx, config, platformTest, inventory, taskCommands) {
+        this.taskCommands = taskCommands;
+        this.taskInventory = inventory;
         this.platformTest = platformTest;
         this.ctx = ctx;
         this.goals = new GoalService(ctx, ctx.sessionController);
@@ -572,6 +612,84 @@ export class Bridge {
             this.push = platformPlane.createPushReporter(() => this.readyRegistrations(), (id) => pending?.reminderCurrent(id) === true, () => this.readyAccounts());
             this.push.start();
         }
+        const configTaskWrites = this.config.platformTaskWritesEnabled === true;
+        const configTaskDiscovery = this.config.platformTaskDiscoveryEnabled === true;
+        const taskWritesEnabled = (Boolean(this.taskCommands) && this.platformTest?.taskWrites === true) || configTaskWrites;
+        const taskDiscoveryEnabled = Boolean(this.taskInventory) || configTaskDiscovery || configTaskWrites;
+        if (platformPlane && (configTaskDiscovery || configTaskWrites) && (!this.taskInventory || (!this.taskCommands && configTaskWrites))) {
+            const authorityReady = () => platformPlane.available
+                && !platformPlane.trust.isHalted()
+                && platformPlane.authority.isLoaded
+                && platformPlane.authority.unavailable === undefined;
+            // R2 N-1: three-state grant classification for CordisTaskHost.
+            // - `unavailable`: authority not ready, untrusted time, a pending restriction fence, no committed policy, or a
+            //   policy outside its signed window. These are temporary; live work stops but roots are never tombstoned.
+            // - `revoked`: a committed, in-window policy that no longer authorizes this owner/node (definite).
+            const grantStateFor = (accountId, nodeId) => {
+                if (!authorityReady())
+                    return { state: "unavailable" };
+                const t = platformPlane.time();
+                if (!t.trusted)
+                    return { state: "unavailable" };
+                const snapshot = platformPlane.authority.current;
+                if (snapshot.pendingRestrictionRevision !== undefined)
+                    return { state: "unavailable" };
+                const active = platformPlane.authority.effectivePolicy();
+                if (!active || t.now < active.issuedAt || t.now >= active.expiresAt)
+                    return { state: "unavailable" };
+                if (active.mode !== "exclusive" || active.hostStatus !== "enabled" || active.hostApproval !== "approved")
+                    return { state: "revoked" };
+                if (active.exclusiveOwnerAccountId !== accountId)
+                    return { state: "revoked" };
+                const member = active.members.find(m => m.accountId === accountId);
+                if (member?.status !== "enabled")
+                    return { state: "revoked" };
+                const epoch = active.botHostGrants?.find(g => g.accountId === accountId && g.nodeId === nodeId)?.grantEpoch;
+                return typeof epoch === "number" ? { state: "granted", epoch } : { state: "revoked" };
+            };
+            const host = new CordisTaskHost({
+                tools: this.optionalService("tools"),
+                dbPath: join(this.dataDir, "task-host.sqlite"),
+                hostId: this.hostId,
+                sessionController: this.ctx.sessionController,
+                sessions: () => this.optionalService("sessions"),
+                agents: () => this.optionalService("agents"),
+                sessionPersistence: () => this.optionalService("sessionPersistence"),
+                workspaceRegistry: () => this.optionalService("workspaceRegistry"),
+                authorityReady,
+                time: () => platformPlane.time(),
+                grant: (accountId, nodeId) => {
+                    const state = grantStateFor(accountId, nodeId);
+                    return state.state === "granted" ? state.epoch : undefined;
+                },
+                // R2 N-1: distinguish a definite revocation (tombstone) from a temporary authority fence (stop live work only).
+                grantState: (accountId, nodeId) => grantStateFor(accountId, nodeId),
+                controlPollAgeMs: () => platformPlane.controlPollAgeMs,
+                policyExpiresAt: () => {
+                    if (!authorityReady())
+                        return null;
+                    const t = platformPlane.time();
+                    if (!t.trusted)
+                        return null;
+                    const active = platformPlane.authority.effectivePolicy();
+                    if (!active || t.now < active.issuedAt || t.now >= active.expiresAt)
+                        return null;
+                    return active.expiresAt;
+                },
+                catalogRevision: () => platformPlane.observedCatalogRevision ?? 0,
+                onError: (phase, sessionId, error) => {
+                    this.log("warn", `cordis task ${phase}${sessionId ? ` (${sessionId})` : ""}: ${error instanceof Error ? error.message : String(error)}`);
+                },
+            });
+            this.cordisTaskHost = host;
+            await host.recover();
+            if (host.isRecovered) {
+                await host.reconcileGrants().catch(error => {
+                    this.log("warn", "cordis task startup grant reconciliation failed: " + (error instanceof Error ? error.message : String(error)));
+                });
+            }
+            host.startLoops();
+        }
         const botDns = this.config.botDshTailnetHost;
         const botEndpointConfigured = botDns === undefined || (botDns.endsWith(".ts.net") && isTailnetHost(botDns));
         if (!botEndpointConfigured)
@@ -587,9 +705,42 @@ export class Bridge {
         if (platformPlane && botDshTransport) {
             this.shutdownDisposers.push(platformPlane.authority.onPolicyChange(() => botDshTransport.recheckConnections()));
         }
+        const botTaskTransport = (taskDiscoveryEnabled || taskWritesEnabled) && platformPlane && botEndpointConfigured ? new BotDshTransport({
+            admission: platformPlane.admission,
+            available: () => !this.stopped && platformPlane.businessAvailable,
+            createHandshake: () => platformPlane.createBotDshHandshake(true),
+            maxFrameBytes: this.config.outboundMaxBytes ?? DEFAULT_LIMITS.maxFrameBytes,
+            onRequest: (scope, frame) => this.handleTaskRequest(scope, frame),
+            onClose: id => this.sessions?.closeConnection(id),
+        }) : undefined;
+        if (platformPlane && botTaskTransport) {
+            this.shutdownDisposers.push(platformPlane.authority.onPolicyChange(() => {
+                try {
+                    const active = platformPlane.authority.isLoaded && platformPlane.authority.unavailable === undefined
+                        ? platformPlane.authority.effectivePolicy()
+                        : null;
+                    this.reconcileTaskContexts(active);
+                    if (this.cordisTaskHost) {
+                        const host = this.cordisTaskHost;
+                        const run = async () => {
+                            if (!host.isRecovered)
+                                await host.recover();
+                            await host.reconcileGrants();
+                        };
+                        void run().catch(error => {
+                            this.log("warn", "cordis task grant reconciliation failed: " + (error instanceof Error ? error.message : String(error)));
+                        });
+                    }
+                }
+                finally {
+                    botTaskTransport.recheckConnections();
+                }
+            }));
+        }
         const transport = new MobileTransport({
             tls,
             ...(botDshTransport ? { botDshTransport } : {}),
+            ...(botTaskTransport ? { botTaskTransport } : {}),
             bindHost,
             port,
             ...(this.config.outboundMaxBytes === undefined ? {} : { maxFrameBytes: this.config.outboundMaxBytes }),
@@ -818,6 +969,8 @@ export class Bridge {
             ...(provider ? { provider } : {}),
             ...(this.config.platformProviderEnabled === true ? { rebindProvider: () => this.bindProviderOnce() } : {}),
             ...this.platformTest,
+            taskDiscovery: Boolean(this.taskInventory) || this.config.platformTaskDiscoveryEnabled === true || this.config.platformTaskWritesEnabled === true,
+            taskWrites: (Boolean(this.taskCommands) && this.platformTest?.taskWrites === true) || this.config.platformTaskWritesEnabled === true,
             onRecipientRetired: (sessionId, accountId) => this.retireSessionRecipient(accountId, sessionId),
         });
         try {
@@ -866,7 +1019,288 @@ export class Bridge {
         }
         return plane;
     }
+    get activeTaskCommands() {
+        if (this.taskCommands)
+            return this.taskCommands;
+        if (this.config.platformTaskWritesEnabled === true && this.cordisTaskHost)
+            return this.cordisTaskHost;
+        return undefined;
+    }
+    get activeTaskInventory() {
+        if (this.taskInventory)
+            return this.taskInventory;
+        if ((this.config.platformTaskDiscoveryEnabled === true || this.config.platformTaskWritesEnabled === true) && this.cordisTaskHost) {
+            return (scope, args) => this.cordisTaskHost.discover(scope, args);
+        }
+        return undefined;
+    }
+    get taskModeActive() {
+        return Boolean(this.taskInventory)
+            || (Boolean(this.taskCommands) && this.platformTest?.taskWrites === true)
+            || this.config.platformTaskDiscoveryEnabled === true
+            || this.config.platformTaskWritesEnabled === true;
+    }
+    async handleTaskRequest(scope, frame) {
+        scope.authorize();
+        const lease = scope.taskLease?.payload;
+        const args = frame.args;
+        if (lease?.purpose === "task") {
+            const commands = this.activeTaskCommands;
+            if (scope.taskWrites !== true || !commands)
+                throw new BridgeError("permission/denied");
+            if (lease.requestedCaps.length !== 1 || lease.requestedCaps[0] !== frame.method
+                || !args || typeof args !== "object" || Array.isArray(args))
+                throw new BridgeError("permission/denied");
+            const keys = Object.keys(args).sort().join(",");
+            const put = frame.method === "task/context/put";
+            const statusMethod = frame.method === "task/status";
+            const viaManifest = !put && keys === "command,manifest,scope";
+            const digestOnly = statusMethod && keys === "command,scope";
+            if (!(put ? keys === "command,manifest,part,scope" : viaManifest || digestOnly || keys === "command,payload,scope")) {
+                throw new BridgeError("permission/denied");
+            }
+            let actor;
+            try {
+                actor = taskActor(scope, args.scope);
+            }
+            catch {
+                throw new BridgeError("permission/denied");
+            }
+            const { command } = args;
+            if (!isTaskCommand(command) || command.hostId !== lease.hostId || command.taskId !== lease.taskId
+                || command.platformId !== actor.platformId || command.accountId !== actor.accountId || command.nodeId !== actor.nodeId
+                || command.botId !== actor.botId || command.spaceId !== actor.spaceId
+                || (!put && !statusMethod && frame.method !== (command.kind === "bind" ? "task/bind" : "task/submit"))) {
+                throw new BridgeError("permission/denied");
+            }
+            if (put) {
+                const value = this.putTaskContext(scope, actor, command, args.manifest, args.part);
+                scope.authorize();
+                return makeResOk(frame.id, value);
+            }
+            if (digestOnly) {
+                const value = await commands.run(command, undefined, true, scope.authorize, actor);
+                scope.authorize();
+                return makeResOk(frame.id, value);
+            }
+            // A manifest replaces the inline payload only with a complete, verified buffer for this exact command.
+            const payload = viaManifest ? this.takeTaskContext(scope, actor, command, args.manifest) : args.payload;
+            try {
+                if (!payload || typeof payload !== "object" || Array.isArray(payload) || !Object.hasOwn(payload, "scope")
+                    || platformCanonicalJson(payload.scope) !== platformCanonicalJson(actor)) {
+                    throw new BridgeError("permission/denied");
+                }
+            }
+            catch {
+                throw new BridgeError("permission/denied");
+            }
+            const value = await commands.run(command, payload, statusMethod, scope.authorize, actor);
+            scope.authorize();
+            return makeResOk(frame.id, value);
+        }
+        const inventory = this.activeTaskInventory;
+        if (!inventory || !lease || lease.purpose !== "discover" || frame.method !== "task/discover"
+            || !lease.requestedCaps.includes(frame.method))
+            throw new BridgeError("permission/denied");
+        botDshArgs(args, "scope", "filter", "cursor", "limit");
+        const filter = args.filter;
+        if (!filter || typeof filter !== "object" || Array.isArray(filter))
+            throw new BridgeError("protocol/bad-frame");
+        taskActor(scope, args.scope);
+        botDshArgs(filter, "hostId", "projectId", "versionFamily", "workspaceId", "sessionId");
+        if (!Object.values(filter).every(validTaskId)
+            || (filter.hostId !== undefined && filter.hostId !== lease.hostId) || (args.cursor !== undefined && !validTaskId(args.cursor))
+            || typeof args.limit !== "number" || !Number.isInteger(args.limit) || args.limit < 1 || args.limit > 50) {
+            throw new BridgeError("permission/denied");
+        }
+        const value = await inventory(scope, args);
+        scope.authorize();
+        return makeResOk(frame.id, value);
+    }
+    /** Number of currently buffered chunked task contexts in memory (diagnostics/tests). */
+    get activeTaskContextCount() {
+        return this.taskContexts.size;
+    }
+    /** Active Bridge-native Plan 1 CordisTaskHost when task mode is configured (diagnostics/tests). */
+    get activeCordisTaskHost() {
+        return this.cordisTaskHost;
+    }
+    /** Immediately purge buffered task contexts whose grant or policy revision is no longer active. */
+    reconcileTaskContexts(policy) {
+        const active = policy === undefined
+            ? (this.platformPlane?.authority.unavailable === undefined ? this.platformPlane?.authority.effectivePolicy() ?? null : null)
+            : policy;
+        const planeTime = active ? this.platformPlane?.time() : undefined;
+        let dropped = 0;
+        const now = performance.now();
+        for (const [key, entry] of this.taskContexts) {
+            const member = active?.members.find(m => m.accountId === entry.accountId);
+            const grant = active?.botHostGrants?.find(g => g.accountId === entry.accountId && g.nodeId === entry.nodeId);
+            const timeValid = !planeTime || (planeTime.trusted && !!active && planeTime.now >= active.issuedAt && planeTime.now < active.expiresAt);
+            const stillAuthorized = !!active && timeValid && active.mode === "exclusive"
+                && active.hostStatus === "enabled" && active.hostApproval === "approved"
+                && active.exclusiveOwnerAccountId === entry.accountId
+                && active.policyRevision === entry.policyRevision
+                && member?.status === "enabled"
+                && !!grant && grant.grantEpoch === entry.grantEpoch;
+            if (!stillAuthorized || now >= entry.deadline) {
+                this.dropTaskContext(key);
+                dropped++;
+            }
+        }
+        return dropped;
+    }
+    taskContextKey(actor, command) {
+        return taskHash([taskHash(actor), command.taskId, command.commandId]);
+    }
+    dropTaskContext(key) {
+        const entry = this.taskContexts.get(key);
+        if (!entry)
+            return;
+        clearTimeout(entry.timer);
+        entry.context?.close();
+        this.taskContexts.delete(key);
+    }
+    scheduleTaskContextExpiry(key, entry) {
+        clearTimeout(entry.timer);
+        const delayMs = Math.max(1, Math.ceil(entry.deadline - performance.now()));
+        entry.timer = setTimeout(() => this.dropTaskContext(key), delayMs).unref();
+    }
+    taskTrustedNow(scope) {
+        if (scope.trustedNow)
+            return scope.trustedNow();
+        if (this.platformPlane) {
+            const t = this.platformPlane.time();
+            if (!t.trusted)
+                throw new BridgeError("permission/denied");
+            return t.now;
+        }
+        if (this.platformTest?.now)
+            return this.platformTest.now();
+        throw new BridgeError("permission/denied");
+    }
+    /** Remaining lease/policy time on the trusted clock, projected onto the monotonic clock (never local wall clock). */
+    taskContextDeadlines(scope, entry, nowMono) {
+        const lease = scope.taskLease.payload;
+        const trusted = this.taskTrustedNow(scope);
+        if (trusted < lease.issuedAt || trusted >= lease.expiresAt)
+            throw new BridgeError("permission/denied");
+        const policy = this.platformPlane?.authority.unavailable === undefined ? this.platformPlane?.authority.effectivePolicy() : null;
+        if (this.platformPlane && !policy)
+            throw new BridgeError("permission/denied");
+        const effectiveExpiresAt = policy ? Math.min(lease.expiresAt, policy.expiresAt) : lease.expiresAt;
+        let remaining = Math.min(effectiveExpiresAt - trusted, lease.expiresAt - lease.issuedAt);
+        if (scope.leaseRemainingMs)
+            remaining = Math.min(remaining, scope.leaseRemainingMs());
+        if (!(remaining > 0))
+            throw new BridgeError("permission/denied");
+        const leaseDeadline = nowMono + remaining;
+        const deadline = Math.min(entry.created + TASK_CONTEXT_LIMITS.ttlMs, leaseDeadline);
+        if (!(deadline > nowMono))
+            throw new BridgeError("permission/denied");
+        return { deadline, leaseDeadline };
+    }
+    putTaskContext(scope, actor, command, manifest, part) {
+        if (!isContextManifest(manifest) || manifest.taskId !== command.taskId || manifest.digest !== command.payloadDigest) {
+            throw new BridgeError("permission/denied");
+        }
+        const lease = scope.taskLease.payload;
+        const now = performance.now();
+        for (const [id, entry] of this.taskContexts)
+            if (now >= entry.deadline)
+                this.dropTaskContext(id);
+        const key = this.taskContextKey(actor, command), quota = taskHash([actor.accountId, actor.nodeId]);
+        let entry = this.taskContexts.get(key);
+        // A new manifest on the same key releases the unfinished buffer at once. The owner must start again.
+        if (entry && (entry.command !== taskHash(command) || entry.manifest !== taskHash(manifest)
+            || entry.grantEpoch !== lease.botHostGrantEpoch || entry.policyRevision !== lease.policyRevision)) {
+            this.dropTaskContext(key);
+            throw new BridgeError("permission/denied");
+        }
+        if (!entry) {
+            // Reclaim this pair's unfinished buffers whose last lease has ended before charging a new one.
+            for (const [id, e] of this.taskContexts) {
+                if (e.quota === quota && (now >= e.deadline || (now >= e.leaseDeadline && !e.complete)))
+                    this.dropTaskContext(id);
+            }
+            const reserved = manifest.partCount * TASK_CONTEXT_LIMITS.partBytes;
+            const live = [...this.taskContexts.values()], mine = live.filter(e => e.quota === quota);
+            if (live.length >= TASK_CONTEXT_LIMITS.contexts || mine.length >= TASK_CONTEXT_LIMITS.perAccountNode
+                || mine.reduce((sum, e) => sum + e.reserved, reserved) > TASK_CONTEXT_LIMITS.accountNodeBytes
+                || live.reduce((sum, e) => sum + e.reserved, reserved) > TASK_CONTEXT_LIMITS.bytes) {
+                // Capacity, not authority: the connection passed scope.authorize() and nothing was buffered.
+                // Time and policy windows are checked after this, so a full Bridge may answer an out-of-window request this way.
+                throw new BridgeError("transport/rate-limited");
+            }
+            const created = {
+                quota, accountId: lease.accountId, nodeId: lease.nodeId, grantEpoch: lease.botHostGrantEpoch,
+                policyRevision: lease.policyRevision, command: taskHash(command), manifest: taskHash(manifest),
+                reserved, created: now, deadline: now, leaseDeadline: now, complete: false, check: scope.authorize,
+            };
+            const bounds = this.taskContextDeadlines(scope, created, now);
+            created.deadline = bounds.deadline;
+            created.leaseDeadline = bounds.leaseDeadline;
+            created.context = new HostContext(manifest, () => {
+                if (performance.now() >= created.deadline)
+                    throw new BridgeError("permission/denied");
+                created.check();
+            }, TASK_CONTEXT_LIMITS.ttlMs);
+            this.taskContexts.set(key, created);
+            this.scheduleTaskContextExpiry(key, created);
+            entry = created;
+        }
+        else {
+            entry.check = scope.authorize;
+            try {
+                const bounds = this.taskContextDeadlines(scope, entry, now);
+                entry.deadline = bounds.deadline;
+                entry.leaseDeadline = bounds.leaseDeadline;
+                this.scheduleTaskContextExpiry(key, entry);
+            }
+            catch (error) {
+                this.dropTaskContext(key);
+                throw error;
+            }
+        }
+        try {
+            const result = entry.context.put(part);
+            entry.complete = result.verified;
+            return result;
+        }
+        catch {
+            // Any rejected part releases the slot and its bytes immediately.
+            this.dropTaskContext(key);
+            throw new BridgeError("permission/denied");
+        }
+    }
+    takeTaskContext(scope, actor, command, manifest) {
+        const lease = scope.taskLease.payload;
+        const key = this.taskContextKey(actor, command), entry = this.taskContexts.get(key);
+        this.taskContexts.delete(key);
+        clearTimeout(entry?.timer);
+        try {
+            if (!entry || performance.now() >= entry.deadline || !isContextManifest(manifest)
+                || entry.command !== taskHash(command) || entry.manifest !== taskHash(manifest)
+                || entry.grantEpoch !== lease.botHostGrantEpoch || entry.policyRevision !== lease.policyRevision
+                || manifest.digest !== command.payloadDigest)
+                throw new BridgeError("permission/denied");
+            entry.check = scope.authorize;
+            const payload = entry.context.read();
+            if (!payload || typeof payload !== "object" || Array.isArray(payload)
+                || payload.contextId !== manifest.contextId)
+                throw new BridgeError("permission/denied");
+            return payload;
+        }
+        catch {
+            throw new BridgeError("permission/denied");
+        }
+        finally {
+            entry?.context?.close();
+        }
+    }
     async handleBotDshRequest(scope, frame) {
+        if (this.taskModeActive || scope.taskLease)
+            throw new BridgeError("permission/denied");
         scope.authorize();
         if (!BOT_DSH_METHOD_SET.has(frame.method))
             throw new BridgeError("protocol/unknown-method");
@@ -2172,6 +2606,10 @@ export class Bridge {
         }
         // (2) drain: dispose every producer/queue before the durable authority is
         // drained, so no in-flight producer can enqueue new work.
+        for (const key of [...this.taskContexts.keys()])
+            this.dropTaskContext(key);
+        this.cordisTaskHost?.close();
+        this.cordisTaskHost = undefined;
         this.pluginInteractions.dispose();
         if (this.ownerRetryTimer !== undefined)
             clearTimeout(this.ownerRetryTimer);
