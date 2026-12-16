@@ -284,7 +284,7 @@ DSH_TAILNET_RELAY_AUTH_TOKEN_FILE="$HOME/.cetus-bot/dsh-relay.token" \
 
 `DSH_TAILNET_RELAY_HOST` 可选，默认 `127.0.0.1`。中继只接受规范 `*.ts.net` 目标和 43 字符 base64url SPKI pin，解析结果必须是 Tailnet 地址。TLS 握手阶段证书不匹配时，中继不发送 HTTP 请求。退权、超时或取消时，中继立即关闭对应的目标套接字。因此使用 relay 模式的 Bridge 须设置 `botDshTailnetHost`，向 Gateway 登记 MagicDNS 名称。[中继实现](dsh-tailnet-relay.mjs) · [传输测试](../../packages/bot-runtime/test/dsh-transport.test.mjs)
 
-## 一致性在线备份与恢复
+## 在线单库快照
 
 使用 Node 24 内置 `node:sqlite` 对运行中的 `ledger.sqlite` 与 `mastra.sqlite` 生成一致性快照并执行 `PRAGMA integrity_check`：
 
@@ -294,4 +294,11 @@ node deploy/bot-runtime/backup-sqlite.mjs \
   --output-dir /var/backups/cetus-bot/$(date +%Y%m%d-%H%M%S)
 ```
 
-恢复时**必须先停止 `bot-runtime` 容器**，再将备份目录中的 `ledger.sqlite`、`mastra.sqlite`（清理旧 `-wal`/`-shm` 残留文件）还原到数据卷后重新启动。恢复旧快照后，`bot-runtime` 会基于持久化单调时钟高水位和 Gateway 控制面重新对齐策略修订与撤销状态。
+在线快照只保证各单库内部一致，不能直接覆盖运行数据或作为跨库恢复点。
+
+## 节点停写恢复点
+
+1. 停止全部写者，冻结任务领取并核对未结命令。使用 [restore-point.mjs](restore-point.mjs) 的 `create` 建立独立恢复点，`verify` 检查清单与文件摘要。核对 `ledger.sqlite`、`mastra.sqlite`、`knowledge.sqlite`、`task-files`、`managed-skills` 和 `knowledge-git` 的存在状态。保护配置与备份，另行保全连接器主密钥，工具仅核对该密钥摘要。
+2. `restore` 要求相同节点与 Runtime 版本，默认要求配置一致。核对实际构建和数据库兼容性，版本号相同也可能有不同代码。创建和运行入口持有共享恢复锁，恢复独占 `.restore-lock.sqlite`。创建另锁定各库，不能代替停写。遇忙、目录替换、旧锁或锁丢失时暂停排查，禁止删锁抢占。
+3. 中断时保留 `.restore-journal.json`、暂存目录和原恢复点，核实没有其他恢复进程后用同一恢复点继续。新容器入口阻止未完成恢复时启动，旧入口或直接启动不能假定有此保护。文件系统需支持可靠的 SQLite 锁、重命名和同步落盘。
+4. 保持写入关闭，核对 Gateway 当前授权、原主机回执及资源占用。不得联退 Bot 和宿主命令日志，不能从快照缺项推断从未发送。冲突或无法证明时保留未知，禁止重发。参见[兼容规则](../../docs/shared/compatibility.md)。

@@ -2,6 +2,12 @@
 
 状态：当前维护。适用于当前 App、Bridge、Gateway 及共享协议。
 
+## 受管任务链路
+
+Android 经 Gateway HTTPS 管理本人身份、设备和逐机授权。任务原文和操作经 `/bot/v1` 到 Bot 节点，节点核实消息、记录命令，凭独立短租约经 Tailnet `/mobile/bot-v2` 访问 Bridge。平台不转发任务正文。本人经 `/mobile/v3` 查看原会话、回答提问和审批。普通 Bot `/mobile/bot-v1` 与受管入口在同一实例互斥，不能作为失败后的备用写通道。
+
+生产受管链路止于发现。[隔离用例](../../tools/bridge-probe/m1-task-e2e.test.mjs)另行注入宿主与资源证据。参见[命令约束](protocol.md#受管任务协议)及[验收前提](feature-matrix.md#受管任务现场验收)。
+
 ## 模块职责
 
 | 模块 | 职责 | 源码入口 |

@@ -144,3 +144,9 @@ R2 已在[隔离夹具](implementation-facts.md#环境初始化验证边界)实�
 | 宿主 provider 与持久域 | Bridge 固定 owner 生产模式依赖兼容的 DSH `0.2.x`、Cordis `4.x`、`sessionPersistence` 后端摘要与唯一原历史目录；NAS 读取依赖本机只读目录挂载。 |
 | 独立推送（可选） | FCM 离线推送仅在配置服务端密钥、Google Play 服务与客户端启用开关后生效；未配置时自动降级为在线连接提醒。 |
 | APK 更新构建与安装 | 原生 Android Kotlin/APK 编译依赖 JDK 17、Android SDK 与匹配原包签名的密钥库。 |
+
+## 受管任务现场验收
+
+[手机首派和续发](../app/usage.md#bot-任务中心)、[资源竞争与撤权](../bridge/development.md#主机资源互斥)和[节点恢复](../../deploy/bot-runtime/README.md#节点停写恢复点)仅有隔离验证路径。生产写入、自动调度、重试、并发写和附件输入保持关闭。绑定拒绝只到协议层。
+
+M1 仍需核实安装版 DSH 实际加载产物、签名 APK 真机操作、本人授权与审批、Mac 和 Windows 双机目录别名与外部竞争、真实 Tailnet 断线、撤权、冷会话重开及后代终止证据。另需验证目标文件系统锁、物理断电恢复和附件真实输入读取。M1～M3、E01～E11 均未据此签收。

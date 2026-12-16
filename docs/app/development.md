@@ -2,7 +2,7 @@
 
 状态：当前维护。适用 `apps/mobile`。源码分层见[模块说明](../../apps/mobile/README.md)，版本规则见[独立发布](../releases.md)。
 
-[受管任务](../shared/protocol.md#受管任务协议)使用私聊连接和当前话题。发送端保留协商后的原始输入，未接入任务界面或后台发送。
+[派发面板](../../apps/mobile/src/ui/codex/BotTaskDispatchPanel.tsx)通过 [store](../../apps/mobile/src/store/bot-task-dispatch.ts)分开处理目标发现、原文修订、授权和发送。检查本人私聊主话题、连接上下文和[协商能力](../shared/protocol.md#受管任务协议)，切换后丢弃过期响应。已有任务走[节点暂存](../../apps/mobile/src/store/bot-task-queue.ts)，重连不触发提交。回环验证见[联合用例](../../tools/bridge-probe/m1-task-e2e.test.mjs)，另需签名 APK 和真机验证。
 
 ## 环境与入口
 

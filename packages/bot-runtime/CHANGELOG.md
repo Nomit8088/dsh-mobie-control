@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- 收紧主话题派发、命令查证和拒绝后续发。增加独立附件引用适配器和[停写恢复点](../../deploy/bot-runtime/README.md#节点停写恢复点)，附件输入未接入生产。
+
 - 修复 P7 跨空间转移：仅在 `check()` 提交点成功并记录 `unknown → written` 后报写入成功，未过提交点转 `invalidated`；修复 P6 共享知识副本目录正文与 commit 错配，查询前后核对当前 published commit，不一致抛 `knowledge/unverified`。
 
 - 减少 Git 更新普通文件时知识库限额扫描的 `unsafe-vault` 误报。仅在复查证实特定链接数变化已结束后重新全量计数一次。保留配额和最终扫描校验，遇到瞬时符号链接仍拒绝，同步仍可能偶发失败。[复查条件](../../docs/bot/architecture.md#p6-隔离知识库服务)

@@ -2,7 +2,7 @@
 
 状态：当前维护。覆盖公网平台、Bridge 业务连接、App 本机权限、文件及 APK。协议细节见[平台](platform.md)与[业务和更新](protocol.md)。
 
-[受管任务](protocol.md#受管任务协议)面向本人单人使用场景：技能统一由 Gateway 现有 `platform-skill-library` / `platform-skill-sync` 管理，不再按任务区分技能版本或设置 `beforeExpansion` 拦截；取消 DSH 内核侧 `TaskOrigin` 动作分级、`bash`/脚本审查与子代理权限单调收窄，Bot 调度的 DSH 会话开放 DSH 全量原生能力（文件读写、bash、子代理、MCP 与统一同步技能）。可靠投递、崩溃原生收尾、35 秒单调执行租约与逐根撤权收进 Bridge 插件内的 [CordisTaskHost](../../packages/dsh-mobile-bridge/src/task-cordis-host.ts) 实现，DSH 源码零改动；受管写入开关（Bridge `platformTaskWritesEnabled` 与节点 `dshDispatch.taskWrites`）默认保持关闭。
+[受管任务](protocol.md#受管任务协议)限本人使用，技能由 Gateway 统一同步。`inspect` 是动作声明，无法约束 DSH 的文件写入、脚本、子代理或 MCP。现有宿主缺少操作系统级独占和原回合原子停止能力。生产 Bridge 写配置仅允许发现，节点写入与队列默认关闭。禁止用合成探针、空闲快照或本人确认替代隔离证据。
 
 会话占用跨授权代次互斥。旧授权过期后，同一平台、节点、账号、设备、Bot、空间和话题须重新核对同一主机、项目、版本族、工作区和会话，并重新确认。授权代次不得回退。节点在同一事务内撤销旧授权并登记新占用。只有确认时重新取得同一目标明确的 `running: false` 才能接管。若历史回执仍为排队或运行中，空闲标记不足以解除占用。运行回执须由同一命令、会话和回合的更新序号终态回执取代。缺少原身份代次、旧版增量依据不可靠或任一历史命令未知时保留占用，不能通过解除或重新确认绕过。
 
@@ -122,7 +122,7 @@ Bridge 只在固定所有者的独占实例、成员有效且没有 `botHostGran
 - **职责与凭据**：节点只负责调度，代码修改、测试与提交由目标主机上的 DSH 执行。节点持 Ed25519 节点钥申请 25 秒的 `bot-dsh-lease`，不接触手机私钥、`business-lease` 或手机 `LocalBinding`。Bot 连接使用独立的 `/mobile/bot-v1` 路径和独立的连接预算，Bridge 按白名单只开放只读观测与 `session/create|send|stop`。审批、提问、权限模式、文件、Diff、开发预览和手机控制均不开放。宿主机审批只能由用户在工作台确认。
 - **传输**：`direct` 模式只拨号签名策略中的 Tailnet 端点，DNS 结果必须全部为 Tailnet 地址，在 TLS 握手阶段比对 SPKI pin，比对通过后才发送 HTTP 请求，拒绝重定向。`relay` 模式的节点只在回环地址监听（显式 `allowContainerBind` 时可绑定 `0.0.0.0` 并映射到宿主机 `127.0.0.1`），使用 256-bit 共享密钥常量时间校验并拒绝转发头。宿主机中继只接受规范 `*.ts.net` 目标与 SPKI pin，不解析业务帧。退权、超时或取消时，两端都立即关闭底层套接字。[传输实现](../../packages/bot-runtime/src/dsh-transport.ts)
 - **确认与防重放**：派发和停止工具必须经确认卡片，卡片摘要同时绑定参数和执行前核实的主机、授权代次、单 Bot 开关修订、工作区与会话，批准一次只能执行一次。确认后、执行前再次核实目标，状态变化时不执行。写操作结果未知时返回 `dsh/result-unknown`，不自动重放。主机离线时 Prompt 要求先告知用户其他在线主机，经用户确认后才能改用备选主机，禁止静默切换。
-- **退权时限**：撤销授权、关闭账号权限、主机模式变化或固定 owner 变化时，Gateway 立即拒绝签发租约，Bridge 在收到新策略时关闭 Bot 连接并立即清除受影响账号/节点的内存分片上下文缓冲，空闲连接每秒复核一次，租约最长 25 秒，因此在途调用最晚 30 秒内中断。Bridge 与 Gateway 断联时会沿用旧策略（控制面检查点满 60 秒失鲜后停止业务准入），撤权前签发的租约在剩余有效期内仍可新建连接，最长 25 秒。受管任务模式下，Bridge 内置 [CordisTaskHost](../../packages/dsh-mobile-bridge/src/task-cordis-host.ts) 基于现用 DSH `0.2.2-rc.4` 公开 Cordis API 实现逐根撤权、预投递墓碑、1 秒退权失败重试与 35 秒单调时钟执行租约（锚定 `PlatformPlane.controlPollAgeMs`，免疫本机墙钟回拨、不误杀已完成的空闲多轮会话）：策略撤权或断联超 35 秒时经 `agent.inbox.remove` 移除 Bot 入队项，只有正在运行的是 Bot 回合时才调用 `agent.cancel({ kind: 'user' }, { keepInbox: true })` 中止，然后落盘，本人自己的回合不受影响；待生效限制、信任暂停等暂时围栏不主动停止会话，在途 Bot 回合由同一 35 秒执行租约兜底；按单人使用决策不再要求 DSH 上游提供内核来源门控。节点收到新策略或切换单 Bot 开关后立即通过 `dshDispatch.enforcePolicy()` 中止在途的 `bot/task/send` / `bot/task/status` 及普通 DSH 操作，并收回相关确认卡片的可见性。无人值守定时任务不挂载任何 DSH 工具。
+- **退权时限**：撤销授权、关闭账号权限、主机模式变化或固定 owner 变化时，Gateway 立即拒绝签发租约，Bridge 在收到新策略时关闭 Bot 连接并立即清除受影响账号/节点的内存分片上下文缓冲，空闲连接每秒复核一次，租约最长 25 秒，因此在途调用最晚 30 秒内中断。Bridge 与 Gateway 断联时会沿用旧策略（控制面检查点满 60 秒失鲜后停止业务准入），撤权前签发的租约在剩余有效期内仍可新建连接，最长 25 秒。以上时限约束连接。受管宿主明确撤权时按根写墓碑，可信时间或权威策略暂不可用时暂停续租，不据此永久撤权。35 秒单调执行租约约束继续投递，不能保证已发出的工作停止。带占用保护的根可能报告 `stop-undelivered`，不得取消整个会话或本人回合。详见[资源释放条件](../bridge/development.md#主机资源互斥)。节点收到新策略或切换单 Bot 开关后立即通过 `dshDispatch.enforcePolicy()` 中止在途的 `bot/task/send` / `bot/task/status` 及普通 DSH 操作，并收回相关确认卡片的可见性。无人值守定时任务不挂载任何 DSH 工具。
 
 ### 任务中心、离线快照与交付物（P4）
 

@@ -12,6 +12,8 @@
 
 ## 共享规范
 
+- 受管任务可从[手机操作](app/usage.md#bot-任务中心)、[命令与回执](shared/protocol.md#受管任务协议)、[主机互斥](bridge/development.md#主机资源互斥)和[节点恢复](../deploy/bot-runtime/README.md#节点停写恢复点)分别查阅。
+
 - [系统架构](shared/architecture.md)覆盖模块职责、数据流和工具归属。
 - [公网平台与 mobile/v3](shared/platform.md)覆盖登录、审核、overlay、权限、握手与生产准入。
 - [Bridge 业务与 APK 更新协议](shared/protocol.md)覆盖共用业务方法及独立更新分发。

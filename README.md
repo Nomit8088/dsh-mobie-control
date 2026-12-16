@@ -163,4 +163,6 @@ pnpm release:check
 | Bot 调度 DSH 开发主机（Phase 3） | 固定所有者的逐机授权、Bridge 独立准入与方法白名单、确认卡片派发和撤销断流已通过回环自动化验证。真实 Tailnet 派发（含容器中继）、真机授权页与工作台跳转待验收。[调度架构](docs/bot/architecture.md#14-phase-3bot-调度-dsh-开发主机) |
 | 管理员 Mac 电脑控制 | 仓库记录了与 Android `0.7.6` 配套的一轮部署及真机验收，覆盖 Tailnet 副屏流、审批执行和人工接管。 |
 
+[受管任务](docs/app/usage.md#bot-任务中心)的手机首派与续发仅供隔离验证。生产 Bridge 只允许受管发现，写入和附件输入未开放。[现场验收范围](docs/shared/feature-matrix.md#受管任务现场验收)
+
 [功能现状与验收明细](docs/shared/feature-matrix.md) · [全部文档](docs/README.md)

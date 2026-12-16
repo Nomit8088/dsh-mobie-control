@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- 生产写配置降为发现。隔离适配器核对目录别名、占用与原运行终止证据，停止未送达时保留占用。新增独立附件暂存与关联回执，未开放生产输入。[互斥规则](../../docs/bridge/development.md#主机资源互斥)
+
 - 增加本人本机核实、持久封存和可选单步登录代理。回退将本次创建的资源移入同卷隔离区，保留外部修改。生产执行仍关闭。[初始化协议](../../docs/shared/protocol.md#环境初始化)
 
 - 修复 P8 初始化回执：`continue|cancel|stop` 必须显式给出，缺失不再当作 `continue`；树摘要纳入 inode、ctime 与内容 sha256，等长同 mtime 改写或文件/目录替换判 `external-change` 并保留待核实。[环境初始化](../../docs/bridge/development.md#环境初始化)
